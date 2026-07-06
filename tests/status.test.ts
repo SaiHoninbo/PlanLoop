@@ -95,9 +95,17 @@ test("http app exposes compatible /health and extended /status endpoints", async
 
       assert.equal(statusPayload.active_profile.name, "default");
       assert.equal(statusPayload.server.name, "readonly-filesystem-mcp");
-      assert.equal(statusPayload.server.version, "0.1.0");
       assert.equal(statusPayload.transport.mcp_path, "/mcp");
       assert.equal(statusPayload.audit.root_realpath_resolved, true);
+      assert.equal(typeof statusPayload.server.version, "string");
+
+      assert.equal("git" in statusPayload, false);
+      assert.equal("executor" in statusPayload, false);
+      assert.equal("orchestrator" in statusPayload, false);
+      assert.equal("write_capability" in statusPayload, false);
+      assert.equal("profiles" in statusPayload, false);
+      assert.equal("root_realpath" in statusPayload, false);
+      assert.equal("secret" in statusPayload, false);
     } finally {
       await new Promise<void>((resolve, reject) => {
         server.close(error => {
