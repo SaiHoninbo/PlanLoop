@@ -9,6 +9,7 @@
     "check": "tsc --noEmit -p tsconfig.json",
     "dev": "tsx src/index.ts",
     "orchestrator:new": "tsx src/orchestrator/cli.ts new",
+    "orchestrator:review-request": "tsx src/orchestrator/reviewRequestCli.ts",
     "start": "node dist/index.js",
     "test": "tsx --test tests/**/*.test.ts",
     "root:switch": "./scripts/switch-root.sh",
