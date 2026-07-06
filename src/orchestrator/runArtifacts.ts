@@ -15,7 +15,7 @@ const FILE_NAMES = {
 } satisfies Record<keyof OrchestratorRunArtifactPaths, string>;
 
 function formatUtcRunTimestamp(date: Date): string {
-  return date.toISOString().replace(/[-:]/g, "").replace(".000", "");
+  return date.toISOString().replace(/\.\d{3}Z$/, "Z").replace(/[-:]/g, "");
 }
 
 function normalizeRandomHex(randomHex: string): string {

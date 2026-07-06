@@ -6,6 +6,7 @@ import path from "node:path";
 import { createOrchestratorRunArtifacts } from "../src/orchestrator/runArtifacts.js";
 
 const FIXED_DATE = new Date("2026-07-07T12:34:56.000Z");
+const FIXED_DATE_WITH_MS = new Date("2026-07-07T12:34:56.842Z");
 const FIXED_SUFFIX = "deadbeef";
 
 async function withTempDir<T>(run: (tempDir: string) => Promise<T>): Promise<T> {
@@ -109,5 +110,27 @@ test("createOrchestratorRunArtifacts fails clearly when the target run directory
       ),
       "request",
     );
+  });
+});
+
+test("createOrchestratorRunArtifacts normalizes non-zero milliseconds out of the run id", async () => {
+  await withTempDir(async tempDir => {
+    const previousCwd = process.cwd();
+    process.chdir(tempDir);
+
+    try {
+      const result = await createOrchestratorRunArtifacts({
+        requestMarkdown: "# Request\n",
+        repoContextPackMarkdown: "# Repo Context\n",
+        planDraftMarkdown: "# Plan Draft\n",
+        now: () => FIXED_DATE_WITH_MS,
+        randomHex: () => FIXED_SUFFIX,
+      });
+
+      assert.equal(result.runId, "20260707T123456Z-deadbeef");
+      assert.equal(path.basename(result.runDir), "20260707T123456Z-deadbeef");
+    } finally {
+      process.chdir(previousCwd);
+    }
   });
 });
