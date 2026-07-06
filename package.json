@@ -8,6 +8,7 @@
     "build": "tsc -p tsconfig.json",
     "check": "tsc --noEmit -p tsconfig.json",
     "dev": "tsx src/index.ts",
+    "orchestrator:handoff-route": "tsx src/orchestrator/handoffRouterCli.ts",
     "orchestrator:new": "tsx src/orchestrator/cli.ts new",
     "orchestrator:decision-normalize": "tsx src/orchestrator/decisionNormalizeCli.ts",
     "orchestrator:review-request": "tsx src/orchestrator/reviewRequestCli.ts",
