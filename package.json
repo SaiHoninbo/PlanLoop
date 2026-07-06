@@ -8,6 +8,7 @@
     "build": "tsc -p tsconfig.json",
     "check": "tsc --noEmit -p tsconfig.json",
     "dev": "tsx src/index.ts",
+    "orchestrator:new": "tsx src/orchestrator/cli.ts new",
     "start": "node dist/index.js",
     "test": "tsx --test tests/**/*.test.ts",
     "root:switch": "./scripts/switch-root.sh",
