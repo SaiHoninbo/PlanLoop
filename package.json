@@ -12,6 +12,7 @@
     "orchestrator:handoff-route": "tsx src/orchestrator/handoffRouterCli.ts",
     "orchestrator:new": "tsx src/orchestrator/cli.ts new",
     "orchestrator:decision-normalize": "tsx src/orchestrator/decisionNormalizeCli.ts",
+    "orchestrator:execution-gate": "tsx src/orchestrator/executionGateCli.ts",
     "orchestrator:verify-artifacts": "tsx src/orchestrator/artifactVerificationCli.ts",
     "orchestrator:review-request": "tsx src/orchestrator/reviewRequestCli.ts",
     "orchestrator:review-import": "tsx src/orchestrator/reviewImportCli.ts",
