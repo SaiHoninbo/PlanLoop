@@ -1,5 +1,9 @@
 # Read-only Filesystem MCP
 
+Language:
+- English
+- [繁體中文](README.zh-TW.md)
+
 Single-root, read-only filesystem MCP server for ChatGPT Mac app testing through a supported MCP connector or Secure MCP Tunnel path.
 
 ## What v1 includes
