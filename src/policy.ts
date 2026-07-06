@@ -36,8 +36,13 @@ export class PolicyError extends Error {
 
 export interface PolicyContext {
   config: AppConfig;
+  serverMode: "readonly";
   rootPath: string;
   rootRealPath: string;
+  rootExists: boolean;
+  rootIsDirectory: boolean;
+  rootRealpathResolved: boolean;
+  denyPatternCount: number;
   denyMatchers: Minimatch[];
 }
 
@@ -82,8 +87,13 @@ export async function createPolicyContext(config: AppConfig): Promise<PolicyCont
 
   return {
     config,
+    serverMode: "readonly",
     rootPath,
     rootRealPath,
+    rootExists: true,
+    rootIsDirectory: true,
+    rootRealpathResolved: true,
+    denyPatternCount: DENY_PATTERNS.length,
     denyMatchers: DENY_PATTERNS.map(
       pattern =>
         new Minimatch(pattern, {

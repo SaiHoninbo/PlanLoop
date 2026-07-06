@@ -1,0 +1,113 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { parseConfig } from "../src/config.js";
+import { createReadonlyApp } from "../src/index.js";
+import { createPolicyContext } from "../src/policy.js";
+import { buildHealthPayload, buildStatusPayload } from "../src/status.js";
+
+async function withPolicyContext<T>(
+  run: (input: {
+    cleanup: () => Promise<void>;
+    rootPath: string;
+    policyContext: Awaited<ReturnType<typeof createPolicyContext>>;
+  }) => Promise<T>,
+): Promise<T> {
+  const rootPath = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-status-"));
+  await fs.writeFile(path.join(rootPath, "hello.txt"), "hello\n", "utf8");
+
+  const config = parseConfig(["--root", rootPath]);
+  const policyContext = await createPolicyContext(config);
+
+  try {
+    return await run({
+      rootPath,
+      policyContext,
+      cleanup: async () => {
+        await fs.rm(rootPath, { recursive: true, force: true });
+      },
+    });
+  } finally {
+    await fs.rm(rootPath, { recursive: true, force: true });
+  }
+}
+
+test("status payload includes the required single-profile audit keys", async () => {
+  await withPolicyContext(async ({ policyContext }) => {
+    const payload = buildStatusPayload(policyContext);
+
+    assert.equal(payload.status, "ok");
+    assert.equal(payload.mode, "readonly");
+    assert.equal(payload.active_profile.name, "default");
+    assert.equal(payload.active_profile.root_label, "MCP_TEST");
+    assert.equal(payload.transport.mcp_path, "/mcp");
+    assert.equal(payload.limits.max_file_bytes, 256 * 1024);
+    assert.equal(payload.limits.max_output_bytes, 64 * 1024);
+    assert.equal(payload.limits.max_search_results, 50);
+    assert.equal(payload.limits.max_query_length, 256);
+    assert.equal(payload.audit.deny_pattern_count > 0, true);
+    assert.equal(payload.audit.root_exists, true);
+    assert.equal(payload.audit.root_is_directory, true);
+    assert.equal(payload.audit.root_realpath_resolved, true);
+  });
+});
+
+test("health payload preserves the existing compatibility fields", async () => {
+  await withPolicyContext(async ({ policyContext }) => {
+    const payload = buildHealthPayload(policyContext);
+
+    assert.deepEqual(payload, {
+      status: "ok",
+      mode: "readonly",
+      root_label: "MCP_TEST",
+    });
+  });
+});
+
+test("http app exposes compatible /health and extended /status endpoints", async () => {
+  await withPolicyContext(async ({ policyContext }) => {
+    const app = createReadonlyApp(policyContext);
+    const server = await new Promise<import("node:http").Server>(resolve => {
+      const httpServer = app.listen(0, "127.0.0.1", () => resolve(httpServer));
+    });
+
+    try {
+      const address = server.address();
+      if (!address || typeof address === "string") {
+        throw new Error("Server did not provide a TCP address.");
+      }
+
+      const baseUrl = `http://127.0.0.1:${address.port}`;
+
+      const healthResponse = await fetch(`${baseUrl}/health`);
+      assert.equal(healthResponse.status, 200);
+      assert.deepEqual(await healthResponse.json(), {
+        status: "ok",
+        mode: "readonly",
+        root_label: "MCP_TEST",
+      });
+
+      const statusResponse = await fetch(`${baseUrl}/status`);
+      assert.equal(statusResponse.status, 200);
+      const statusPayload = await statusResponse.json();
+
+      assert.equal(statusPayload.active_profile.name, "default");
+      assert.equal(statusPayload.server.name, "readonly-filesystem-mcp");
+      assert.equal(statusPayload.server.version, "0.1.0");
+      assert.equal(statusPayload.transport.mcp_path, "/mcp");
+      assert.equal(statusPayload.audit.root_realpath_resolved, true);
+    } finally {
+      await new Promise<void>((resolve, reject) => {
+        server.close(error => {
+          if (error) {
+            reject(error);
+            return;
+          }
+          resolve();
+        });
+      });
+    }
+  });
+});

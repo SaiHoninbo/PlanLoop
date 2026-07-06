@@ -2,6 +2,7 @@ import os from "node:os";
 import path from "node:path";
 
 export interface AppConfig {
+  profileName: string;
   root: string;
   rootLabel: string;
   port: number;
@@ -18,6 +19,7 @@ export interface AppConfig {
 }
 
 const DEFAULT_ROOT = "~/mcp-test";
+const DEFAULT_PROFILE_NAME = "default";
 const DEFAULT_ROOT_LABEL = "MCP_TEST";
 const DEFAULT_PORT = 8787;
 const DEFAULT_HOST = "127.0.0.1";
@@ -115,6 +117,7 @@ export function parseConfig(argv: string[]): AppConfig {
   }
 
   return {
+    profileName: DEFAULT_PROFILE_NAME,
     root: expandedRoot,
     rootLabel: DEFAULT_ROOT_LABEL,
     port,

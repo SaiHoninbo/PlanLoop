@@ -3,8 +3,15 @@ import { createMcpExpressApp } from "@modelcontextprotocol/sdk/server/express.js
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import type { Request, Response } from "express";
 import type { Server as HttpServer } from "node:http";
+import { pathToFileURL } from "node:url";
 import { parseConfig } from "./config.js";
 import { createPolicyContext } from "./policy.js";
+import {
+  buildHealthPayload,
+  buildStatusPayload,
+  SERVER_NAME,
+  SERVER_VERSION,
+} from "./status.js";
 import { registerListDirTool } from "./tools/listDir.js";
 import { registerReadFileTool } from "./tools/readFile.js";
 import { registerSearchTextTool } from "./tools/searchText.js";
@@ -12,8 +19,8 @@ import { registerSearchTextTool } from "./tools/searchText.js";
 function buildMcpServer(policyContext: Awaited<ReturnType<typeof createPolicyContext>>): McpServer {
   const server = new McpServer(
     {
-      name: "readonly-filesystem-mcp",
-      version: "0.1.0",
+      name: SERVER_NAME,
+      version: SERVER_VERSION,
     },
     {
       capabilities: {
@@ -29,17 +36,18 @@ function buildMcpServer(policyContext: Awaited<ReturnType<typeof createPolicyCon
   return server;
 }
 
-async function main(): Promise<void> {
-  const config = parseConfig(process.argv.slice(2));
-  const policyContext = await createPolicyContext(config);
+export function createReadonlyApp(
+  policyContext: Awaited<ReturnType<typeof createPolicyContext>>,
+) {
+  const { config } = policyContext;
   const app = createMcpExpressApp({ host: config.host });
 
   app.get("/health", (_req: Request, res: Response) => {
-    res.json({
-      status: "ok",
-      mode: "readonly",
-      root_label: config.rootLabel,
-    });
+    res.json(buildHealthPayload(policyContext));
+  });
+
+  app.get("/status", (_req: Request, res: Response) => {
+    res.json(buildStatusPayload(policyContext));
   });
 
   app.post(config.mcpPath, async (req: Request, res: Response) => {
@@ -92,6 +100,14 @@ async function main(): Promise<void> {
     });
   });
 
+  return app;
+}
+
+async function main(): Promise<void> {
+  const config = parseConfig(process.argv.slice(2));
+  const policyContext = await createPolicyContext(config);
+  const app = createReadonlyApp(policyContext);
+
   const httpServer = await new Promise<HttpServer>((resolve, reject) => {
     const server = app.listen(config.port, config.host, () => {
       console.log(
@@ -115,7 +131,9 @@ async function main(): Promise<void> {
   process.on("SIGTERM", shutdown);
 }
 
-main().catch(error => {
-  console.error(error instanceof Error ? error.message : String(error));
-  process.exit(1);
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch(error => {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exit(1);
+  });
+}

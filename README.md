@@ -228,6 +228,52 @@ Expected response:
 }
 ```
 
+`/health` remains the minimal liveness endpoint used by the local helper scripts.
+
+## Status endpoint
+
+Use `GET /status` when you need readonly server configuration and audit metadata in one response:
+
+```bash
+curl http://127.0.0.1:8787/status
+```
+
+Example response:
+
+```json
+{
+  "status": "ok",
+  "mode": "readonly",
+  "server": {
+    "name": "readonly-filesystem-mcp",
+    "version": "0.1.0"
+  },
+  "active_profile": {
+    "name": "default",
+    "root_label": "MCP_TEST"
+  },
+  "transport": {
+    "host": "127.0.0.1",
+    "port": 8787,
+    "mcp_path": "/mcp"
+  },
+  "limits": {
+    "max_file_bytes": 262144,
+    "max_output_bytes": 65536,
+    "max_search_results": 50,
+    "max_query_length": 256
+  },
+  "audit": {
+    "deny_pattern_count": 14,
+    "root_exists": true,
+    "root_is_directory": true,
+    "root_realpath_resolved": true
+  }
+}
+```
+
+`active_profile` currently formalizes the existing single read-only root as one profile named `default`. This is not multi-profile support, and the current root switching scripts continue to operate on that same single-root model.
+
 ## MCP endpoint
 
 The MCP endpoint is:

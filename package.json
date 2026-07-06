@@ -9,6 +9,7 @@
     "check": "tsc --noEmit -p tsconfig.json",
     "dev": "tsx src/index.ts",
     "start": "node dist/index.js",
+    "test": "tsx --test tests/**/*.test.ts",
     "root:switch": "./scripts/switch-root.sh",
     "tunnel:restart": "./scripts/restart-tunnel.sh",
     "tunnel:stop": "./scripts/stop-tunnel.sh",
