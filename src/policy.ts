@@ -1,0 +1,279 @@
+import type { Dirent, Stats } from "node:fs";
+import fs from "node:fs/promises";
+import path from "node:path";
+import { Minimatch } from "minimatch";
+import type { AppConfig } from "./config.js";
+import type { ErrorEnvelope, WarningEnvelope } from "./types.js";
+
+const DENY_PATTERNS = [
+  ".env",
+  ".env.*",
+  "*.pem",
+  "*.key",
+  "id_rsa",
+  ".git",
+  ".git/**",
+  "node_modules",
+  "node_modules/**",
+  "dist",
+  "dist/**",
+  "build",
+  "build/**",
+  ".next",
+  ".next/**",
+];
+
+const TEXT_DECODER = new TextDecoder("utf-8", { fatal: false });
+
+export class PolicyError extends Error {
+  readonly code: string;
+
+  constructor(code: string, message: string) {
+    super(message);
+    this.code = code;
+  }
+}
+
+export interface PolicyContext {
+  config: AppConfig;
+  rootPath: string;
+  rootRealPath: string;
+  denyMatchers: Minimatch[];
+}
+
+export interface ToolState {
+  warnings: WarningEnvelope[];
+  errors: ErrorEnvelope[];
+  truncated: boolean;
+}
+
+export interface ResolvedPath {
+  absolutePath: string;
+  realPath: string;
+  relativePath: string;
+  stat: Stats;
+}
+
+export function createToolState(): ToolState {
+  return {
+    warnings: [],
+    errors: [],
+    truncated: false,
+  };
+}
+
+export async function createPolicyContext(config: AppConfig): Promise<PolicyContext> {
+  const rootPath = path.resolve(config.root);
+  let rootStat: Stats;
+
+  try {
+    rootStat = await fs.stat(rootPath);
+  } catch (error) {
+    throw new Error(
+      `Configured root does not exist or is not accessible: ${rootPath}`,
+    );
+  }
+
+  if (!rootStat.isDirectory()) {
+    throw new Error(`Configured root is not a directory: ${rootPath}`);
+  }
+
+  const rootRealPath = await fs.realpath(rootPath);
+
+  return {
+    config,
+    rootPath,
+    rootRealPath,
+    denyMatchers: DENY_PATTERNS.map(
+      pattern =>
+        new Minimatch(pattern, {
+          dot: true,
+          nocase: false,
+          matchBase: true,
+        }),
+    ),
+  };
+}
+
+export function normalizeRelativePath(input: string): string {
+  const trimmed = input.trim();
+  if (trimmed === "" || trimmed === ".") {
+    return ".";
+  }
+
+  if (path.isAbsolute(trimmed)) {
+    throw new PolicyError("absolute_path", "Absolute paths are not allowed.");
+  }
+
+  const normalized = path.posix.normalize(trimmed.replaceAll("\\", "/"));
+  if (normalized === ".." || normalized.startsWith("../")) {
+    throw new PolicyError("path_traversal", "Path escapes the allowed root.");
+  }
+
+  return normalized;
+}
+
+function ensureInsideRoot(rootRealPath: string, candidateRealPath: string): void {
+  const relative = path.relative(rootRealPath, candidateRealPath);
+  if (relative === "" || relative === ".") {
+    return;
+  }
+
+  if (relative === ".." || relative.startsWith(`..${path.sep}`)) {
+    throw new PolicyError(
+      "symlink_escape",
+      "Resolved path escapes the allowed root.",
+    );
+  }
+}
+
+function isDenied(relativePath: string, denyMatchers: Minimatch[]): boolean {
+  const target = relativePath.replaceAll(path.sep, "/");
+  return denyMatchers.some(matcher => matcher.match(target));
+}
+
+export async function resolvePath(
+  context: PolicyContext,
+  rawPath: string,
+): Promise<ResolvedPath> {
+  const normalized = normalizeRelativePath(rawPath);
+  const absolutePath =
+    normalized === "."
+      ? context.rootPath
+      : path.resolve(context.rootPath, normalized);
+
+  const relativeToRoot = path.relative(context.rootPath, absolutePath);
+  if (
+    relativeToRoot === ".." ||
+    relativeToRoot.startsWith(`..${path.sep}`) ||
+    path.isAbsolute(relativeToRoot)
+  ) {
+    throw new PolicyError("path_traversal", "Path escapes the allowed root.");
+  }
+
+  if (normalized !== "." && isDenied(normalized, context.denyMatchers)) {
+    throw new PolicyError("deny_pattern", `Access denied for path: ${normalized}`);
+  }
+
+  let stat: Stats;
+  let realPath: string;
+
+  try {
+    realPath = await fs.realpath(absolutePath);
+    stat = await fs.stat(realPath);
+  } catch (error) {
+    throw new PolicyError("not_found", `Path not found: ${normalized}`);
+  }
+
+  ensureInsideRoot(context.rootRealPath, realPath);
+
+  return {
+    absolutePath,
+    realPath,
+    relativePath: normalized,
+    stat,
+  };
+}
+
+export async function readTextFile(
+  context: PolicyContext,
+  resolved: ResolvedPath,
+): Promise<{ content: string; byteLength: number }> {
+  if (resolved.stat.size > context.config.maxFileBytes) {
+    throw new PolicyError(
+      "file_too_large",
+      `File exceeds max size of ${context.config.maxFileBytes} bytes.`,
+    );
+  }
+
+  const buffer = await fs.readFile(resolved.realPath);
+  if (isBinaryBuffer(buffer)) {
+    throw new PolicyError("binary_file", "Binary files are not allowed.");
+  }
+
+  return {
+    content: TEXT_DECODER.decode(buffer),
+    byteLength: buffer.byteLength,
+  };
+}
+
+export function truncateText(
+  input: string,
+  maxBytes: number,
+  state: ToolState,
+): string {
+  const rawBytes = Buffer.byteLength(input, "utf8");
+  if (rawBytes <= maxBytes) {
+    return input;
+  }
+
+  state.truncated = true;
+  state.warnings.push({
+    code: "truncated_output",
+    message: `Output truncated to ${maxBytes} bytes.`,
+  });
+
+  let current = input;
+  while (Buffer.byteLength(current, "utf8") > maxBytes) {
+    current = current.slice(0, Math.max(0, current.length - 128));
+  }
+
+  return `${current}\n...[truncated]`;
+}
+
+export function isBinaryBuffer(buffer: Buffer): boolean {
+  const sample = buffer.subarray(0, Math.min(buffer.length, 1024));
+  if (sample.includes(0)) {
+    return true;
+  }
+
+  let suspicious = 0;
+  for (const value of sample) {
+    const isTab = value === 9;
+    const isLineBreak = value === 10 || value === 13;
+    const isPrintable = value >= 32 && value <= 126;
+    if (!isTab && !isLineBreak && !isPrintable) {
+      suspicious += 1;
+    }
+  }
+
+  return sample.length > 0 && suspicious / sample.length > 0.1;
+}
+
+export async function safeReaddir(
+  context: PolicyContext,
+  resolved: ResolvedPath,
+): Promise<Dirent[]> {
+  if (!resolved.stat.isDirectory()) {
+    throw new PolicyError("not_directory", "Target path is not a directory.");
+  }
+
+  return fs.readdir(resolved.realPath, {
+    withFileTypes: true,
+    encoding: "utf8",
+  });
+}
+
+export function toErrorEnvelope(error: unknown): ErrorEnvelope {
+  if (error instanceof PolicyError) {
+    return { code: error.code, message: error.message };
+  }
+
+  if (error instanceof Error) {
+    return { code: "internal_error", message: error.message };
+  }
+
+  return { code: "internal_error", message: "Unknown error" };
+}
+
+export function relativeFromRoot(context: PolicyContext, absolutePath: string): string {
+  const relative = path.relative(context.rootPath, absolutePath);
+  return relative === "" ? "." : relative.replaceAll(path.sep, "/");
+}
+
+export function isDeniedRelativePath(
+  context: PolicyContext,
+  relativePath: string,
+): boolean {
+  return isDenied(relativePath, context.denyMatchers);
+}

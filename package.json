@@ -1,0 +1,33 @@
+{
+  "name": "readonly-filesystem-mcp",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Single-root read-only filesystem MCP server for ChatGPT Mac app testing.",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "check": "tsc --noEmit -p tsconfig.json",
+    "dev": "tsx src/index.ts",
+    "start": "node dist/index.js",
+    "root:switch": "./scripts/switch-root.sh",
+    "tunnel:restart": "./scripts/restart-tunnel.sh",
+    "tunnel:stop": "./scripts/stop-tunnel.sh",
+    "tunnel:named:validate": "./scripts/validate-named-tunnel.sh",
+    "tunnel:named:run": "./scripts/run-named-tunnel.sh",
+    "package:zip": "rm -f readonly-filesystem-mcp.zip && COPYFILE_DISABLE=1 zip -r readonly-filesystem-mcp.zip . -x \"__MACOSX/*\" -x \"*/__MACOSX/*\" -x \"*.DS_Store\" -x \"node_modules/*\" -x \"*.zip\""
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.29.0",
+    "minimatch": "^10.2.5",
+    "zod": "^4.4.3"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.6",
+    "@types/node": "^26.1.0",
+    "tsx": "^4.23.0",
+    "typescript": "^6.0.3"
+  }
+}
