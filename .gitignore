@@ -3,6 +3,7 @@ dist/
 .DS_Store
 __MACOSX/
 .mcp-runtime/
+.orchestrator/
 .playwright-mcp/
 *.log
 *.pid

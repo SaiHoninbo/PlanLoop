@@ -15,7 +15,7 @@
     "tunnel:stop": "./scripts/stop-tunnel.sh",
     "tunnel:named:validate": "./scripts/validate-named-tunnel.sh",
     "tunnel:named:run": "./scripts/run-named-tunnel.sh",
-    "package:zip": "rm -f readonly-filesystem-mcp.zip && COPYFILE_DISABLE=1 zip -r readonly-filesystem-mcp.zip . -x \"__MACOSX/*\" -x \"*/__MACOSX/*\" -x \"*.DS_Store\" -x \"node_modules/*\" -x \"*.zip\""
+    "package:zip": "rm -f readonly-filesystem-mcp.zip && COPYFILE_DISABLE=1 zip -r readonly-filesystem-mcp.zip . -x \"__MACOSX/*\" -x \"*/__MACOSX/*\" -x \"*.DS_Store\" -x \"node_modules/*\" -x \"*.zip\" -x \".orchestrator/*\""
   },
   "engines": {
     "node": ">=20"
