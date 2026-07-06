@@ -2,3 +2,14 @@ node_modules/
 dist/
 .DS_Store
 __MACOSX/
+.mcp-runtime/
+.playwright-mcp/
+*.log
+*.pid
+*.zip
+cloudflared/config.yml
+
+# Intentionally tracked shared graph artifacts:
+# .codebase-memory/.gitattributes
+# .codebase-memory/artifact.json
+# .codebase-memory/graph.db.zst
