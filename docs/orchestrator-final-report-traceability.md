@@ -1,0 +1,204 @@
+# Orchestrator Final Report Traceability
+
+## Purpose
+
+This document defines how a future Codex final report should trace execution
+evidence back to the governed PlanLoopMCP readiness chain.
+
+It is downstream of:
+
+- `docs/orchestrator-tool-assisted-plan-consensus-gate.md`
+- `docs/planloop-product-boundary.md`
+- `docs/orchestrator-execution-lane-contract.md`
+- `docs/orchestrator-execution-gate.md`
+- `docs/orchestrator-artifact-verification.md`
+
+A final report is evidence. It is not authorization and it is not closeout
+authority.
+
+This document does not implement a final-report parser, schema validator, CLI,
+runtime behavior, executor, or automation.
+
+## Traceability Sources
+
+A governed final report should trace to:
+
+- tool-assisted consensus evidence
+- `plan-consensus.json`, when present
+- `execution-lane-contract.json`, when present
+- Human approval evidence
+- `execution-gate-decision.json`, when present
+- `execution-prep-handoff.md`
+- artifact verifier result or equivalent evidence
+- observed execution evidence
+- deferred decision debt, if any
+
+The report should preserve enough references for GPT, a Human, Codex, New Pixiu,
+or another downstream system to determine whether execution stayed inside the
+approved boundary.
+
+## Final Report Is Not Authorization
+
+A final report must not be treated as:
+
+- authorization to execute
+- proof that execution was approved
+- a replacement for Human approval
+- a replacement for `execution-gate-decision.json`
+- a replacement for artifact verification
+- a replacement for live repository evidence
+- lane closeout authority
+
+The final report can state what happened. It cannot grant permission after the
+fact.
+
+## Final Report Is Not Closeout
+
+Lane closure still requires:
+
+- Codex final report evidence
+- GPT post-execution review
+- resolution of blocking deviations
+- Human closeout or an explicit closeout policy
+
+If the final report includes unresolved deviations, failed checks,
+unapproved scope changes, dirty baseline mismatch, forbidden files, or missing
+evidence, the lane is not closed.
+
+## Required Traceability Fields
+
+This field set is documentation only. It is not a runtime schema validator.
+
+```yaml
+final_report_required_fields:
+  - result
+  - branch
+  - base_head
+  - head_after_execution
+  - files_changed
+  - forbidden_diff_result
+  - checks_run
+  - test_result
+  - stop_conditions_triggered
+  - deviations_from_contract
+  - unapproved_scope_changes
+  - commit_hash
+  - push_performed
+  - pr_created
+  - working_tree_clean_after
+  - plan_consensus_reference
+  - execution_lane_contract_reference
+  - human_approval_reference
+  - execution_gate_decision_reference
+```
+
+Missing traceability fields should be treated as review risk. A downstream
+validator may later enforce this shape, but this document only defines the
+contract.
+
+## Evidence Boundary
+
+A final report may include observed evidence such as:
+
+- commands run
+- check results
+- test results
+- changed files
+- commit hash
+- push status
+- PR status
+- final working tree status
+- stop conditions triggered
+
+Those evidence fields are not equivalent to live enforcement. If live
+repository verification is required, Codex, New Pixiu, or another downstream
+governance system must produce that evidence explicitly.
+
+## Deviations From Contract
+
+The final report must explicitly report:
+
+- deviations from the execution lane contract
+- unapproved scope changes
+- files changed outside allowed files
+- package manifest or lockfile drift
+- missing required checks
+- skipped checks and reasons
+- dirty baseline mismatch
+- runtime artifacts tracked unexpectedly
+- stop conditions triggered
+
+Deviations must not be silently accepted during closeout.
+
+If an execution requires a material scope change, execution should stop and
+return to consensus or Human decision rather than documenting the expansion only
+after the fact.
+
+## Product Boundary
+
+PlanLoopMCP may record and validate declared final-report traceability. It must
+not become the live repository enforcement layer.
+
+The final report should support downstream review, but it must not imply that
+PlanLoopMCP can:
+
+- repair live Git state
+- enforce a live diff
+- stage files
+- commit
+- push
+- create a PR
+- run CI governance
+- manage MCP permissions
+- act as executor
+
+## Consensus And Execution Gate Boundary
+
+Consensus means safe to request Human approval. It does not authorize
+execution.
+
+`execution-prep-handoff.md` is not authorization.
+
+`execution-gate-decision.json` is separate authorization evidence.
+
+The existing execution gate records `no_execution_performed: true`; this
+remains meaningful. A future final report must not blur execution gate evidence
+with actual execution behavior.
+
+## Artifact Verification Boundary
+
+Artifact verification checks artifact contracts and produces evidence. It does
+not:
+
+- authorize execution
+- repair artifacts
+- replace Human approval
+- replace the execution gate
+- enforce live repository state
+
+A final report may reference an artifact verifier result, but it must not treat
+the verifier as execution authority.
+
+## Deferred Decision Debt
+
+Deferred decision debt may be referenced when execution intentionally leaves
+follow-up work outside the active lane.
+
+Decision debt is not authorization, not backlog execution permission, and not a
+reason to expand the current lane. It is traceability for later planning.
+
+## Non-Goals
+
+This document does not implement:
+
+- final-report schema validation
+- final-report parsing
+- closeout automation
+- executor behavior
+- Codex invocation
+- live Git inspection
+- live allowed-files enforcement
+- CI governance
+- MCP/server/API/status/health/executor surfaces
+- package changes
+- tests
