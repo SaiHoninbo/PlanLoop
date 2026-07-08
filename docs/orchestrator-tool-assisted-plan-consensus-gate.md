@@ -283,6 +283,42 @@ Tool-assisted evidence is selected by lane type and risk level, not by default
 volume. Consensus should produce the minimum evidence needed to safely request
 Human execution approval, not maximum documentation by default.
 
+## Bounded Batch Gate Generation
+
+This gate preserves the requirement for explicit boundaries and reviewability.
+It does not require every future execution lane to be decomposed into
+micro-gates when a bounded batch is safer and clearer.
+
+When a future lane is low-risk or already reviewed, GPT and Codex should not
+split it into unnecessary micro-gates if all of the following are explicit in
+the lane contract:
+
+- objective
+- allowed files
+- forbidden files
+- verification commands
+- stop conditions
+- requested commit and push behavior
+
+In those cases, the lane may be prepared as a bounded batch that runs to
+completion unless a stop condition is hit.
+
+Bounded batching must not be used when the lane has:
+
+- dirty baseline ambiguity
+- unknown authority
+- secret or token exposure risk
+- destructive cleanup
+- auth or security boundary changes
+- cross-lane scope drift
+- failed verification that requires replanning
+- unclear allowed files
+- unclear Human approval boundary
+
+This rule changes execution batching policy only. It does not weaken consensus,
+Human approval, execution-gate decision, or final-report traceability
+requirements.
+
 ## Stale Consensus Rule
 
 Consensus is valid only against the reviewed branch, HEAD, dirty baseline,

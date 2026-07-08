@@ -293,6 +293,56 @@ conditions include:
 Stop conditions are contract declarations. They do not run checks by
 themselves.
 
+## Bounded Batch Execution
+
+PlanLoopMCP governance requires execution boundaries, traceability, Human
+approval, allowed files, forbidden files, required checks, and stop
+conditions. It does not require every execution step inside a low-risk lane to
+be split into a separate micro-gate.
+
+When a lane is explicitly authorized and all of the following are true, Codex
+should execute the lane as a bounded batch to completion unless a stop
+condition is hit:
+
+- the lane is low-risk or already reviewed
+- the objective is explicit
+- exact allowed files are known
+- forbidden files are known
+- stop conditions are explicit
+- verification commands are known
+- the lane does not cross into auth, secret, destructive cleanup, or other
+  unreviewed high-risk scope
+
+A bounded batch may include:
+
+- preflight
+- exact file verification
+- approved docs or code change
+- check, build, or test execution
+- staged-file verification
+- commit
+- push
+- post-push verification
+- lane close report
+
+Bounded batch execution does not weaken any existing authority boundary. It
+does not collapse plan review, Human approval, execution gate, implementation,
+and final report into one step. It only clarifies that an already-approved
+lane may complete multiple execution phases without unnecessary relay between
+micro-gates when the contract is explicit and risk remains low.
+
+Micro-gates remain required when execution involves:
+
+- dirty baseline ambiguity
+- unknown authority
+- secret or token exposure risk
+- destructive cleanup
+- cross-lane scope drift
+- failed verification
+- unclear allowed files
+- unclear approval boundary
+- auth or security boundary change
+
 ## Commit And Push Boundary
 
 The execution lane contract may request commit or push permission, but it must

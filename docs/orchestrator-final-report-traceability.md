@@ -180,6 +180,22 @@ Passing tests do not erase unresolved risks, missing manual QA, or forbidden
 path drift. Those items must remain visible even when automated verification
 passes.
 
+## Bounded Batch Closeout
+
+A final report may represent the closeout of a bounded batch execution lane
+when the governing contract explicitly allowed batching.
+
+In that case, the report should still distinguish:
+
+- whether the batch completed without a stop condition
+- whether the batch halted because a stop condition was triggered
+- the last completed phase inside the batch, such as preflight, edit, verify,
+  stage, commit, push, or post-push verification
+
+Bounded batch closeout does not turn the final report into execution
+authorization or lane closeout authority. It remains evidence about what
+happened inside the approved boundary.
+
 ## Product Boundary
 
 PlanLoopMCP may record and validate declared final-report traceability. It must
