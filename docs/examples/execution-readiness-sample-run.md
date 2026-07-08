@@ -39,9 +39,16 @@ It does not introduce a second route taxonomy.
 5. `execution-prep-handoff.md` is created as preparation evidence only.
 6. Artifact verification checks the completed handoff run and produces evidence.
 7. A future execution lane contract may be declared.
-8. Human approval may be requested.
-9. `execution-gate-decision.json` may later provide separate authorization evidence.
-10. A future final report may trace what happened after execution.
+8. The declared lane records:
+   - `allowed_files`
+   - `forbidden_files`
+   - dirty baseline status
+   - verification commands
+   - commit and push rules
+9. Human approval may be requested.
+10. `execution-gate-decision.json` may later provide separate authorization evidence.
+11. Verification may pass for the declared lane.
+12. A final report may record implementation result, commit state, and push state.
 
 ## Boundary Map
 
@@ -66,9 +73,18 @@ sample_run:
     execution_authorized: false
   execution_lane_contract:
     execution_authorized: false
+    allowed_files:
+      - "docs/example-a.md"
+    forbidden_files:
+      - "package-lock.json"
+    dirty_baseline:
+      status: clean
+    verification_commands:
+      - "git diff --check"
+      - "npm test"
     requested_permissions:
-      commit_allowed: false
-      push_allowed: false
+      commit_allowed: true
+      push_allowed: true
       pr_allowed: false
   artifact_verifier:
     verification_result: PASS
@@ -77,9 +93,14 @@ sample_run:
     required: true
     granted: false
   execution_gate_decision:
-    present: false
+    present: true
+    execution_authorized: true
+  implementation:
+    verification_passed: true
+    commit_state: COMMITTED_NOT_PUSHED
   final_report:
-    present: false
+    present: true
+    formal_state: COMMITTED_NOT_PUSHED
 ```
 
 This trace shows evidence progression only. It does not describe a runnable

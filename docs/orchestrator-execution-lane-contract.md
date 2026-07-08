@@ -106,6 +106,30 @@ true` evidence remains meaningful and must not be weakened by this contract.
 `execution-prep-handoff.md` is not authorization. It is execution preparation
 only and still requires Human approval plus a separate execution gate decision.
 
+## Execution Phase Separation
+
+An execution lane must preserve a strict phase boundary between:
+
+- plan review
+- execution handoff
+- Human approval
+- execution gate
+- implementation
+- final report
+
+Those phases may reference one another, but they must not be collapsed into a
+single authority step.
+
+- plan review determines whether a lane is safe to request approval
+- execution handoff prepares downstream execution evidence
+- Human approval remains the authority source
+- execution gate records explicit execution authorization evidence
+- implementation performs the approved work
+- final report records what actually happened
+
+No upstream planning or handoff artifact may silently become implementation
+authorization.
+
 ## Route Semantics
 
 The execution readiness contract must preserve the existing route vocabulary:
@@ -168,6 +192,43 @@ execution_lane_contract:
 The contract should be treated as append-only evidence for the reviewed
 boundary. Later approval artifacts should reference it rather than mutate it.
 
+## Required Execution Gate Metadata
+
+Every governed execution lane should declare, at minimum:
+
+- gate name
+- objective and scope
+- reviewed branch
+- base commit
+- allowed files
+- forbidden files
+- runtime allowed or not
+- verification commands
+- commit rules
+- push rules
+- stop conditions
+- dirty baseline declaration
+
+The contract may represent these as documentation fields, JSON fields, or
+other structured evidence, but the meaning must stay stable across lanes.
+
+Suggested documentation vocabulary:
+
+```yaml
+gate_metadata:
+  gate_name: ""
+  scope: []
+  base_commit: "<sha>"
+  allowed_files: []
+  forbidden_files: []
+  runtime_change_allowed: false
+  verification_commands: []
+  commit_rules: []
+  push_rules: []
+  stop_conditions: []
+  dirty_baseline_declared: "clean | declared_dirty"
+```
+
 ## Stale Consensus Handling
 
 The contract is valid only for the reviewed branch, reviewed HEAD, dirty
@@ -189,6 +250,13 @@ check.
 The current execution gate MVP supports `dirty_baseline: clean` only.
 `declared_dirty` may be documented as a future declaration, but it does not
 make the current execution gate support dirty execution.
+
+Dirty baseline declaration is mandatory whenever a lane is prepared for
+execution. A lane must state whether dirty files are expected, which files they
+are, and whether they are inside or outside the allowed execution boundary.
+
+Dirty baseline must not be normalized, cleaned, reverted, or silently ignored
+unless the gate explicitly permits that action.
 
 Package state must be declared separately because package manifest or
 lockfile drift can materially change execution risk. A package change requires
@@ -224,6 +292,28 @@ conditions include:
 
 Stop conditions are contract declarations. They do not run checks by
 themselves.
+
+## Commit And Push Boundary
+
+The execution lane contract may request commit or push permission, but it must
+not grant those permissions by itself.
+
+Commit rules should declare:
+
+- whether commit is allowed
+- which files may be staged
+- whether explicit staging is required
+- whether package or lockfile changes are forbidden
+
+Push rules should declare:
+
+- whether push is allowed
+- whether remote alignment must be verified
+- whether push depends on a clean index
+- whether pre-existing dirty baseline must remain untouched
+
+Implementation may proceed only after separate Human approval and execution gate
+decision evidence align with the declared boundary.
 
 ## Product Boundary
 

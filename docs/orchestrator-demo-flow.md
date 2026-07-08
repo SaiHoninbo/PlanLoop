@@ -40,7 +40,9 @@ It must not imply:
    - review normalization
    - route handoff
    - artifact verification
+   - Human approval boundary
    - execution gate
+   - final report traceability
 4. Show how Batch B extends usage without changing authority:
    - decision debt records deferred follow-up
    - sample run illustrates artifact flow

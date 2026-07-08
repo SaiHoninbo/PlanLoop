@@ -72,6 +72,7 @@ This field set is documentation only. It is not a runtime schema validator.
 ```yaml
 final_report_required_fields:
   - result
+  - source_execution_gate
   - branch
   - base_head
   - head_after_execution
@@ -79,12 +80,18 @@ final_report_required_fields:
   - forbidden_diff_result
   - checks_run
   - test_result
+  - verification_command_results
+  - dirty_baseline_handling
   - stop_conditions_triggered
   - deviations_from_contract
   - unapproved_scope_changes
   - commit_hash
+  - committed
   - push_performed
+  - remote_aligned
   - pr_created
+  - unresolved_risks
+  - manual_qa_gaps
   - working_tree_clean_after
   - plan_consensus_reference
   - execution_lane_contract_reference
@@ -95,6 +102,22 @@ final_report_required_fields:
 Missing traceability fields should be treated as review risk. A downstream
 validator may later enforce this shape, but this document only defines the
 contract.
+
+## Formal State Vocabulary
+
+Final reports should use a stable formal state vocabulary so implementation
+result is not confused with publication result.
+
+Recommended values:
+
+- `IMPLEMENTED_NOT_COMMITTED`
+- `COMMITTED_NOT_PUSHED`
+- `PUSHED_REMOTE_ALIGNED`
+- `BLOCKED`
+- `FAILED`
+
+The report should make clear whether the lane stopped before commit, stopped
+before push, or completed push and remote alignment.
 
 ## Evidence Boundary
 
@@ -109,6 +132,9 @@ A final report may include observed evidence such as:
 - PR status
 - final working tree status
 - stop conditions triggered
+- forbidden-path check result
+- dirty baseline handling result
+- remote alignment result
 
 Those evidence fields are not equivalent to live enforcement. If live
 repository verification is required, Codex, New Pixiu, or another downstream
@@ -133,6 +159,26 @@ Deviations must not be silently accepted during closeout.
 If an execution requires a material scope change, execution should stop and
 return to consensus or Human decision rather than documenting the expansion only
 after the fact.
+
+## Commit, Push, And Remote Alignment
+
+The final report must distinguish:
+
+- implemented but not committed
+- committed but not pushed
+- pushed and remote aligned
+
+It should record:
+
+- base commit
+- final commit, when committed
+- whether push was attempted
+- whether push succeeded
+- whether `HEAD` equals upstream after push
+
+Passing tests do not erase unresolved risks, missing manual QA, or forbidden
+path drift. Those items must remain visible even when automated verification
+passes.
 
 ## Product Boundary
 

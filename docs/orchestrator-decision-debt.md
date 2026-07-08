@@ -40,6 +40,17 @@ Decision debt may record:
 
 It preserves why an item was not handled now and where it should be revisited.
 
+## What Does Not Count As Decision Debt
+
+Decision debt does not include:
+
+- granted execution permission
+- silent scope expansion
+- skipped verification without disclosure
+- already-approved runtime behavior
+- hidden cleanup tasks performed outside the lane
+- unreported dirty baseline handling
+
 ## Relationship to Batch A Vocabulary
 
 Decision debt must preserve the Batch A authority vocabulary:
@@ -59,8 +70,14 @@ This shape is documentation only. It is not a runtime schema validator.
 
 ```yaml
 decision_debt:
+  decision_id: ""
   item: ""
+  source_artifact: ""
   reason_deferred: ""
+  owner_or_next_reviewer: ""
+  unblock_condition: ""
+  allowed_future_lane: ""
+  risk_level: "low | medium | high"
   active_lane_expansion_allowed: false
   execution_authorized: false
   granted_permissions: []
@@ -70,6 +87,12 @@ decision_debt:
 
 The point of the record is to preserve context for later planning, not to
 queue execution automatically.
+
+## Required Reporting Rule
+
+Unresolved decision debt must be surfaced in the final report whenever the
+active lane completes, blocks, fails, commits, or pushes. Deferred decisions
+must not disappear simply because implementation succeeded.
 
 ## Scope Preservation Rule
 
