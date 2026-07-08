@@ -4,8 +4,10 @@ import type { PolicyContext } from "../policy.js";
 import {
   PolicyError,
   createToolState,
+  formatScopedPath,
+  isMultiRoot,
   readTextFile,
-  resolvePath,
+  resolveScopedPath,
   toErrorEnvelope,
   truncateText,
 } from "../policy.js";
@@ -42,13 +44,19 @@ export function registerReadFileTool(server: McpServer, context: PolicyContext):
 
       try {
         if (relative_path.trim() === "" || relative_path.trim() === ".") {
+          if (isMultiRoot(context)) {
+            throw new PolicyError(
+              "missing_root_alias",
+              "Multi-root paths must start with a configured root alias.",
+            );
+          }
           throw new PolicyError(
             "invalid_file_path",
             'read_file requires a file path; "" and "." are not allowed.',
           );
         }
 
-        const resolved = await resolvePath(context, relative_path);
+        const resolved = await resolveScopedPath(context, relative_path);
         if (!resolved.stat.isFile()) {
           throw new PolicyError("not_file", "Target path is not a regular file.");
         }
@@ -62,13 +70,13 @@ export function registerReadFileTool(server: McpServer, context: PolicyContext):
 
         const output: ToolEnvelope<FileReadRecord> = {
           tool: "read_file",
-          root_label: context.config.rootLabel,
-          path_scope: resolved.relativePath,
+          root_label: resolved.rootLabel,
+          path_scope: formatScopedPath(context, resolved.alias, resolved.relativePath),
           truncated: state.truncated,
           warnings: state.warnings,
           errors: state.errors,
           data: {
-            path: resolved.relativePath,
+            path: formatScopedPath(context, resolved.alias, resolved.relativePath),
             content,
             byte_length: readResult.byteLength,
           },

@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Single-root read-only filesystem MCP server for ChatGPT Mac app testing.",
+  "description": "Read-only filesystem MCP server for ChatGPT Mac app testing, with optional multi-root support.",
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "check": "tsc --noEmit -p tsconfig.json",

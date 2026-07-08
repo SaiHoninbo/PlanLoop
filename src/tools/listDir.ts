@@ -6,9 +6,10 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { PolicyContext } from "../policy.js";
 import {
   createToolState,
+  formatScopedPath,
   isDeniedRelativePath,
-  relativeFromRoot,
-  resolvePath,
+  isMultiRoot,
+  resolveScopedPath,
   safeReaddir,
   toErrorEnvelope,
 } from "../policy.js";
@@ -62,7 +63,33 @@ export function registerListDirTool(server: McpServer, context: PolicyContext): 
       const state = createToolState();
 
       try {
-        const resolved = await resolvePath(context, relative_path);
+        if (isMultiRoot(context) && (relative_path.trim() === "" || relative_path.trim() === ".")) {
+          const output: ToolEnvelope<{ entries: DirEntryRecord[] }> = {
+            tool: "list_dir",
+            root_label: context.config.rootLabel,
+            path_scope: ".",
+            truncated: false,
+            warnings: state.warnings,
+            errors: state.errors,
+            data: {
+              entries: context.roots
+                .map(rootContext => ({
+                  name: rootContext.alias,
+                  type: "directory" as const,
+                  size: 0,
+                  modified_at: new Date(0).toISOString(),
+                }))
+                .sort((left, right) => left.name.localeCompare(right.name)),
+            },
+          };
+
+          return {
+            content: [{ type: "text", text: JSON.stringify(output, null, 2) }],
+            structuredContent: output,
+          };
+        }
+
+        const resolved = await resolveScopedPath(context, relative_path);
         const entries = await safeReaddir(context, resolved);
 
         const visibleEntries = entries.filter(dirent => {
@@ -96,8 +123,8 @@ export function registerListDirTool(server: McpServer, context: PolicyContext): 
 
         const output: ToolEnvelope<{ entries: DirEntryRecord[] }> = {
           tool: "list_dir",
-          root_label: context.config.rootLabel,
-          path_scope: relativeFromRoot(context, resolved.absolutePath),
+          root_label: resolved.rootLabel,
+          path_scope: formatScopedPath(context, resolved.alias, resolved.relativePath),
           truncated: state.truncated,
           warnings: state.warnings,
           errors: state.errors,

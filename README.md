@@ -4,14 +4,14 @@ Language:
 - English
 - [繁體中文](README.zh-TW.md)
 
-Single-root, read-only filesystem MCP server for ChatGPT Mac app testing through a supported MCP connector or Secure MCP Tunnel path.
+Read-only filesystem MCP server for ChatGPT Mac app testing through a supported MCP connector or Secure MCP Tunnel path. It can expose either one repo root or multiple readonly roots behind the same connector URL.
 
 ## What v1 includes
 
 - HTTP-capable MCP server
 - SDK-supported MCP over HTTP endpoint at `/mcp`
 - Local debug endpoint at `GET /health`
-- Single allowlisted root only
+- Configurable single-root or multi-root readonly scope
 - Read-only tools:
   - `list_dir`
   - `read_file`
@@ -22,7 +22,6 @@ Single-root, read-only filesystem MCP server for ChatGPT Mac app testing through
 - No custom REST tool endpoints such as `POST /tools/*`
 - No write, edit, delete, move, or create-directory tools
 - No repo-aware or git tools
-- No multi-root support
 - No arbitrary shell
 
 ## Install
@@ -50,6 +49,30 @@ The server will refuse to start if the root is missing. It will not create the r
 npm run build
 npm start -- --root ~/mcp-test --port 8787
 ```
+
+## Expose multiple repos through one connector
+
+You can expose multiple readonly roots through the same MCP endpoint by repeating `--root-map`:
+
+```bash
+npm start -- \
+  --root-map planloop="/Users/md/Antigravity MD/PlanLoopMCP" \
+  --root-map pixiu="/Users/md/Antigravity MD/Pixiu Harness 3280 Swarm Mode" \
+  --port 8787 \
+  --allowed-host mcp.foodiebro.tech
+```
+
+The MCP tools keep the same names, but paths become alias-prefixed:
+
+- `planloop/README.md`
+- `pixiu/package.json`
+
+Behavior:
+
+- `list_dir` with `relative_path="."` lists the configured aliases.
+- `list_dir`, `read_file`, and `search_text` require alias-scoped paths such as `planloop/src`.
+- Missing or unknown aliases return an error; multi-root mode never falls back to the first root.
+- Single-root mode keeps accepting legacy unscoped paths.
 
 ## Switch to a different local repo root
 
@@ -79,14 +102,20 @@ Useful flags:
 
 ```bash
 --root <path>
+--root-map <alias=path>
 --port <number>
 --host <host>
+--allowed-host <hostname>
 --unsafe-allow-public-bind
 ```
 
 Notes:
 
 - Default host is `127.0.0.1`.
+- Repeat `--root-map` to expose multiple repos through one connector.
+- You can also set `MCP_ROOTS` as a comma-separated list such as `MCP_ROOTS=planloop=/repo/a,pixiu=/repo/b`.
+- Repeat `--allowed-host` to allow fixed tunnel hostnames such as `mcp.foodiebro.tech`.
+- You can also set `MCP_ALLOWED_HOSTS` with a comma-separated list such as `MCP_ALLOWED_HOSTS=mcp.foodiebro.tech`.
 - `--host 0.0.0.0` is rejected unless `--unsafe-allow-public-bind` is also provided.
 - `0.0.0.0` is not the recommended default mode for v1.
 - For source-mode local development, use `npm run dev -- --root ~/mcp-test --port 8787`.
@@ -197,7 +226,7 @@ npm run tunnel:named:run
 1. Start the MCP server:
 
 ```bash
-npm start -- --root ~/mcp-test --port 8787
+npm start -- --root ~/mcp-test --port 8787 --allowed-host mcp.foodiebro.tech
 ```
 
 2. Start the named tunnel:
@@ -215,6 +244,8 @@ On macOS you can also double-click:
 ```text
 https://mcp.foodiebro.tech/mcp
 ```
+
+If you use a different public hostname, replace `mcp.foodiebro.tech` in both the tunnel route and `--allowed-host`.
 
 ## Health check
 

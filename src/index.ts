@@ -40,7 +40,9 @@ export function createReadonlyApp(
   policyContext: Awaited<ReturnType<typeof createPolicyContext>>,
 ) {
   const { config } = policyContext;
-  const app = createMcpExpressApp({ host: config.host });
+  const localhostHosts = ["127.0.0.1", "localhost", "[::1]"];
+  const allowedHosts = [...new Set([...localhostHosts, ...config.allowedHosts])];
+  const app = createMcpExpressApp({ host: config.host, allowedHosts });
 
   app.get("/health", (_req: Request, res: Response) => {
     res.json(buildHealthPayload(policyContext));

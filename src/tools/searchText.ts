@@ -3,14 +3,21 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import * as z from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import type { PolicyContext, ResolvedPath, ToolState } from "../policy.js";
+import type {
+  PolicyContext,
+  ResolvedPath,
+  RootPolicyContext,
+  ToolState,
+} from "../policy.js";
 import {
   PolicyError,
   createToolState,
+  formatScopedPath,
   isBinaryBuffer,
   isDeniedRelativePath,
   normalizeRelativePath,
-  resolvePath,
+  parseScopedPath,
+  resolveScopedPath,
   toErrorEnvelope,
   truncateText,
 } from "../policy.js";
@@ -84,6 +91,10 @@ function parseRgOutput(stdout: string): SearchMatchRecord[] {
       };
     })
     .filter(match => Number.isFinite(match.line) && Number.isFinite(match.column));
+}
+
+function scopeRealPathForRipgrep(scope: ResolvedPath, root: RootPolicyContext): string {
+  return scope.relativePath === "." ? root.rootRealPath : scope.realPath;
 }
 
 function formatRipgrepMaxFilesize(bytes: number): string {
@@ -170,6 +181,7 @@ async function runRipgrep(
   scope: ResolvedPath,
   context: PolicyContext,
   state: ToolState,
+  root: RootPolicyContext,
 ): Promise<SearchMatchRecord[] | null> {
   const hasRg = await commandExists("rg");
   if (!hasRg) {
@@ -220,7 +232,7 @@ async function runRipgrep(
     "--glob",
     "!.next/**",
     query,
-    scope.realPath,
+    scopeRealPathForRipgrep(scope, root),
   ];
 
   return new Promise((resolve, reject) => {
@@ -241,7 +253,15 @@ async function runRipgrep(
       if (code === 0 || code === 1) {
         const matches = parseRgOutput(stdout).map(match => ({
           ...match,
-          path: path.relative(context.rootPath, match.path).replaceAll(path.sep, "/"),
+          path: formatScopedPath(context, root.alias, (() => {
+            const absoluteMatchPath = path.isAbsolute(match.path)
+              ? match.path
+              : path.resolve(process.cwd(), match.path);
+            return (
+              path.relative(root.rootRealPath, absoluteMatchPath).replaceAll(path.sep, "/") ||
+              "."
+            );
+          })()),
         }));
         resolve(matches);
         return;
@@ -257,6 +277,7 @@ async function runRipgrep(
 async function fallbackSearchDirectory(
   directory: string,
   context: PolicyContext,
+  root: RootPolicyContext,
   query: string,
   state: ToolState,
   matches: SearchMatchRecord[],
@@ -278,7 +299,7 @@ async function fallbackSearchDirectory(
 
     const absolutePath = path.join(directory, entry.name);
     const relativePath = path
-      .relative(context.rootPath, absolutePath)
+      .relative(root.rootPath, absolutePath)
       .replaceAll(path.sep, "/");
 
     if (isDeniedRelativePath(context, relativePath)) {
@@ -288,7 +309,7 @@ async function fallbackSearchDirectory(
     if (entry.isSymbolicLink()) {
       try {
         const realPath = await fs.realpath(absolutePath);
-        const relativeToRoot = path.relative(context.rootRealPath, realPath);
+        const relativeToRoot = path.relative(root.rootRealPath, realPath);
         if (relativeToRoot === ".." || relativeToRoot.startsWith(`..${path.sep}`)) {
           continue;
         }
@@ -298,7 +319,7 @@ async function fallbackSearchDirectory(
     }
 
     if (entry.isDirectory()) {
-      await fallbackSearchDirectory(absolutePath, context, query, state, matches);
+      await fallbackSearchDirectory(absolutePath, context, root, query, state, matches);
       continue;
     }
 
@@ -322,7 +343,7 @@ async function fallbackSearchDirectory(
       const column = lines[lineIndex].indexOf(query);
       if (column !== -1) {
         matches.push({
-          path: relativePath,
+          path: formatScopedPath(context, root.alias, relativePath),
           line: lineIndex + 1,
           column: column + 1,
           preview: lines[lineIndex],
@@ -346,12 +367,13 @@ async function fallbackSearch(
   scope: ResolvedPath,
   context: PolicyContext,
   state: ToolState,
+  root: RootPolicyContext,
 ): Promise<SearchMatchRecord[]> {
   const matches: SearchMatchRecord[] = [];
 
   if (scope.stat.isFile()) {
     const relativePath = path
-      .relative(context.rootPath, scope.absolutePath)
+      .relative(root.rootPath, scope.absolutePath)
       .replaceAll(path.sep, "/");
     if (!isDeniedRelativePath(context, relativePath) && scope.stat.size <= context.config.maxFileBytes) {
       const buffer = await fs.readFile(scope.realPath);
@@ -361,7 +383,7 @@ async function fallbackSearch(
           const column = lines[lineIndex].indexOf(query);
           if (column !== -1) {
             matches.push({
-              path: relativePath,
+              path: formatScopedPath(context, root.alias, relativePath),
               line: lineIndex + 1,
               column: column + 1,
               preview: lines[lineIndex],
@@ -373,7 +395,7 @@ async function fallbackSearch(
     return matches.slice(0, context.config.maxSearchResults);
   }
 
-  await fallbackSearchDirectory(scope.realPath, context, query, state, matches);
+  await fallbackSearchDirectory(scope.realPath, context, root, query, state, matches);
   return matches;
 }
 
@@ -390,12 +412,24 @@ export function registerSearchTextTool(server: McpServer, context: PolicyContext
 
       try {
         const normalizedQuery = validateQuery(query, context);
-        const scopeInput = normalizeRelativePath(relative_path ?? "");
-        const scope = await resolvePath(context, scopeInput);
-
+        const rawScope = relative_path ?? "";
+        const scopeInput = normalizeRelativePath(rawScope);
+        const parsedScope = parseScopedPath(context, scopeInput);
+        if (parsedScope.virtualRoot) {
+          throw new PolicyError(
+            "missing_root_alias",
+            "Multi-root paths must start with a configured root alias.",
+          );
+        }
+        const scope = await resolveScopedPath(context, scopeInput);
+        const pathScope = formatScopedPath(
+          context,
+          parsedScope.root.alias,
+          scope.relativePath,
+        );
         const matches =
-          (await runRipgrep(normalizedQuery, scope, context, state)) ??
-          (await fallbackSearch(normalizedQuery, scope, context, state));
+          (await runRipgrep(normalizedQuery, scope, context, state, parsedScope.root)) ??
+          (await fallbackSearch(normalizedQuery, scope, context, state, parsedScope.root));
 
         const budgetedData = enforceSearchOutputBudget(
           normalizedQuery,
@@ -407,7 +441,7 @@ export function registerSearchTextTool(server: McpServer, context: PolicyContext
         const output: ToolEnvelope<SearchResultRecord> = {
           tool: "search_text",
           root_label: context.config.rootLabel,
-          path_scope: scope.relativePath,
+          path_scope: pathScope,
           truncated: state.truncated,
           warnings: state.warnings,
           errors: state.errors,

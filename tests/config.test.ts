@@ -22,3 +22,73 @@ test("parseConfig preserves dangerous root protection", () => {
     /Refusing to use dangerous root path:/,
   );
 });
+
+test("parseConfig supports multi-root mappings", () => {
+  const config = parseConfig([
+    "--root-map",
+    "planloop=/tmp/planloop",
+    "--root-map",
+    "pixiu=/tmp/pixiu",
+  ]);
+
+  assert.equal(config.roots.length, 2);
+  assert.equal(config.rootLabel, "MULTI_ROOT");
+  assert.deepEqual(
+    config.roots.map(root => [root.alias, root.path]),
+    [
+      ["planloop", "/tmp/planloop"],
+      ["pixiu", "/tmp/pixiu"],
+    ],
+  );
+});
+
+test("parseConfig rejects duplicate root aliases", () => {
+  assert.throws(
+    () =>
+      parseConfig([
+        "--root-map",
+        "repo=/tmp/one",
+        "--root-map",
+        "repo=/tmp/two",
+      ]),
+    /Duplicate root alias: repo/,
+  );
+});
+
+test("parseConfig rejects invalid root aliases", () => {
+  assert.throws(
+    () => parseConfig(["--root-map", "invalid alias=/tmp/repo"]),
+    /Invalid root alias:/,
+  );
+});
+
+test("parseConfig reads roots and allowed hosts from the environment", () => {
+  const previousRoots = process.env.MCP_ROOTS;
+  const previousAllowedHosts = process.env.MCP_ALLOWED_HOSTS;
+  process.env.MCP_ROOTS = "one=/tmp/one,two=/tmp/two";
+  process.env.MCP_ALLOWED_HOSTS = "mcp.example.test, second.example.test ";
+
+  try {
+    const config = parseConfig([]);
+
+    assert.deepEqual(
+      config.roots.map(root => root.alias),
+      ["one", "two"],
+    );
+    assert.deepEqual(config.allowedHosts, [
+      "mcp.example.test",
+      "second.example.test",
+    ]);
+  } finally {
+    if (previousRoots === undefined) {
+      delete process.env.MCP_ROOTS;
+    } else {
+      process.env.MCP_ROOTS = previousRoots;
+    }
+    if (previousAllowedHosts === undefined) {
+      delete process.env.MCP_ALLOWED_HOSTS;
+    } else {
+      process.env.MCP_ALLOWED_HOSTS = previousAllowedHosts;
+    }
+  }
+});

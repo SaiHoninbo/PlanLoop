@@ -5,8 +5,10 @@ export interface AppConfig {
   profileName: string;
   root: string;
   rootLabel: string;
+  roots: RootConfig[];
   port: number;
   host: string;
+  allowedHosts: string[];
   allowPublicBind: boolean;
   mcpPath: string;
   maxFileBytes: number;
@@ -18,9 +20,17 @@ export interface AppConfig {
   maxStructuredContentBytes: number;
 }
 
+export interface RootConfig {
+  alias: string;
+  path: string;
+  rootLabel: string;
+}
+
 const DEFAULT_ROOT = "~/mcp-test";
 const DEFAULT_PROFILE_NAME = "default";
 const DEFAULT_ROOT_LABEL = "MCP_TEST";
+const DEFAULT_ROOT_ALIAS = "default";
+const MULTI_ROOT_LABEL = "MULTI_ROOT";
 const DEFAULT_PORT = 8787;
 const DEFAULT_HOST = "127.0.0.1";
 const DEFAULT_MCP_PATH = "/mcp";
@@ -51,6 +61,62 @@ function parsePort(raw: string | undefined): number {
   return port;
 }
 
+function parseAllowedHosts(raw: string | undefined): string[] {
+  if (!raw) {
+    return [];
+  }
+
+  return raw
+    .split(",")
+    .map(hostname => hostname.trim())
+    .filter(Boolean);
+}
+
+function normalizeRootAlias(input: string): string {
+  const alias = input.trim();
+  if (!/^[a-zA-Z0-9_-]+$/.test(alias)) {
+    throw new Error(
+      `Invalid root alias: ${input}. Use only letters, numbers, "_" or "-".`,
+    );
+  }
+
+  return alias;
+}
+
+function buildRootLabelFromAlias(alias: string): string {
+  return alias.replaceAll("-", "_").toUpperCase();
+}
+
+function parseRootMapping(raw: string): RootConfig {
+  const separatorIndex = raw.indexOf("=");
+  if (separatorIndex <= 0 || separatorIndex === raw.length - 1) {
+    throw new Error(
+      `Invalid --root-map value: ${raw}. Expected alias=/absolute/path/to/repo`,
+    );
+  }
+
+  const alias = normalizeRootAlias(raw.slice(0, separatorIndex));
+  const rootPath = expandHome(raw.slice(separatorIndex + 1));
+
+  return {
+    alias,
+    path: rootPath,
+    rootLabel: buildRootLabelFromAlias(alias),
+  };
+}
+
+function parseRootMappings(raw: string | undefined): RootConfig[] {
+  if (!raw) {
+    return [];
+  }
+
+  return raw
+    .split(",")
+    .map(item => item.trim())
+    .filter(Boolean)
+    .map(parseRootMapping);
+}
+
 function isDangerousRootCandidate(rootPath: string): boolean {
   const normalized = path.resolve(rootPath);
   const home = path.resolve(os.homedir());
@@ -74,6 +140,8 @@ export function parseConfig(argv: string[]): AppConfig {
   let root = DEFAULT_ROOT;
   let port = DEFAULT_PORT;
   let host = DEFAULT_HOST;
+  const allowedHosts = parseAllowedHosts(process.env.MCP_ALLOWED_HOSTS);
+  const configuredRoots = parseRootMappings(process.env.MCP_ROOTS);
   let allowPublicBind = false;
 
   for (let index = 0; index < argv.length; index += 1) {
@@ -89,6 +157,14 @@ export function parseConfig(argv: string[]): AppConfig {
         break;
       case "--host":
         host = argv[index + 1] ?? "";
+        index += 1;
+        break;
+      case "--allowed-host":
+        allowedHosts.push(argv[index + 1] ?? "");
+        index += 1;
+        break;
+      case "--root-map":
+        configuredRoots.push(parseRootMapping(argv[index + 1] ?? ""));
         index += 1;
         break;
       case "--unsafe-allow-public-bind":
@@ -110,18 +186,41 @@ export function parseConfig(argv: string[]): AppConfig {
   }
 
   const expandedRoot = expandHome(root);
-  if (isDangerousRootCandidate(expandedRoot)) {
-    throw new Error(
-      `Refusing to use dangerous root path: ${path.resolve(expandedRoot)}`,
-    );
+  const roots =
+    configuredRoots.length > 0
+      ? configuredRoots
+      : [
+          {
+            alias: DEFAULT_ROOT_ALIAS,
+            path: expandedRoot,
+            rootLabel: DEFAULT_ROOT_LABEL,
+          },
+        ];
+
+  const seenAliases = new Set<string>();
+  for (const configuredRoot of roots) {
+    if (seenAliases.has(configuredRoot.alias)) {
+      throw new Error(`Duplicate root alias: ${configuredRoot.alias}`);
+    }
+    seenAliases.add(configuredRoot.alias);
+
+    if (isDangerousRootCandidate(configuredRoot.path)) {
+      throw new Error(
+        `Refusing to use dangerous root path: ${path.resolve(configuredRoot.path)}`,
+      );
+    }
   }
 
   return {
     profileName: DEFAULT_PROFILE_NAME,
-    root: expandedRoot,
-    rootLabel: DEFAULT_ROOT_LABEL,
+    root: roots[0].path,
+    rootLabel: roots.length > 1 ? MULTI_ROOT_LABEL : roots[0].rootLabel,
+    roots,
     port,
     host,
+    allowedHosts: allowedHosts
+      .map(hostname => hostname.trim())
+      .filter(Boolean),
     allowPublicBind,
     mcpPath: DEFAULT_MCP_PATH,
     maxFileBytes: 256 * 1024,

@@ -4,14 +4,14 @@
 - [English](README.md)
 - 繁體中文
 
-這是一個單一根目錄、唯讀的 filesystem MCP server，供 ChatGPT Mac app 透過支援的 MCP connector 或 Secure MCP Tunnel 路徑進行測試。
+這是一個唯讀的 filesystem MCP server，供 ChatGPT Mac app 透過支援的 MCP connector 或 Secure MCP Tunnel 路徑進行測試。它可以只暴露單一 repo root，也可以用同一個 connector URL 同時暴露多個唯讀 roots。
 
 ## v1 包含內容
 
 - 支援 HTTP 的 MCP server
 - 透過 `/mcp` 提供 SDK 支援的 MCP over HTTP endpoint
 - 本機除錯 endpoint：`GET /health`
-- 僅允許單一 allowlisted root
+- 可設定單一或多個唯讀 root scope
 - 唯讀工具：
   - `list_dir`
   - `read_file`
@@ -22,7 +22,6 @@
 - 不提供像 `POST /tools/*` 這類自訂 REST tool endpoint
 - 不提供 write、edit、delete、move 或 create-directory 工具
 - 不提供 repo-aware 或 git 工具
-- 不支援 multi-root
 - 不提供任意 shell
 
 ## 安裝
@@ -51,6 +50,30 @@ npm run build
 npm start -- --root ~/mcp-test --port 8787
 ```
 
+## 用同一個 connector 暴露多個 repo
+
+如果你想用同一個 MCP endpoint 同時讀多個唯讀 root，可以重複使用 `--root-map`：
+
+```bash
+npm start -- \
+  --root-map planloop="/Users/md/Antigravity MD/PlanLoopMCP" \
+  --root-map pixiu="/Users/md/Antigravity MD/Pixiu Harness 3280 Swarm Mode" \
+  --port 8787 \
+  --allowed-host mcp.foodiebro.tech
+```
+
+工具名稱不變，但路徑會改成帶 alias 前綴：
+
+- `planloop/README.md`
+- `pixiu/package.json`
+
+行為：
+
+- `list_dir` 在 `relative_path="."` 時，會列出所有設定的 aliases
+- `list_dir`、`read_file` 與 `search_text` 必須使用 alias scope，例如 `planloop/src`
+- 缺少 alias 或使用未知 alias 時會回傳錯誤；multi-root 模式不會 fallback 到第一個 root
+- single-root 模式仍接受既有的 unscoped path
+
 ## 切換到不同的本機 repo root
 
 如果固定 connector URL 已經設定完成，而你只想切換 MCP server 可讀取的本機 repo，不需要動 Cloudflare：
@@ -72,21 +95,27 @@ pbpaste | npm run root:switch
 - `Switch MCP Root.command`
 - `Use Copied Repo.command`
 
-它會把剪貼簿內容當成本機路徑，並自動執行相同的 root switch 流程。  
+它會把剪貼簿內容當成本機路徑，並自動執行相同的 root switch 流程。
 `Use Copied Repo.command` 也會在 named tunnel 尚未啟動時一併啟動。
 
 常用 flags：
 
 ```bash
 --root <path>
+--root-map <alias=path>
 --port <number>
 --host <host>
+--allowed-host <hostname>
 --unsafe-allow-public-bind
 ```
 
 說明：
 
 - 預設 host 是 `127.0.0.1`
+- 可重複使用 `--root-map`，讓同一個 connector 同時暴露多個 repo
+- 也可以設定 `MCP_ROOTS` 環境變數，使用逗號分隔，例如 `MCP_ROOTS=planloop=/repo/a,pixiu=/repo/b`
+- 若要讓固定 tunnel hostname（例如 `mcp.foodiebro.tech`）通過 Host 驗證，可重複加入 `--allowed-host`
+- 也可以設定 `MCP_ALLOWED_HOSTS` 環境變數，使用逗號分隔多個 hostname，例如 `MCP_ALLOWED_HOSTS=mcp.foodiebro.tech`
 - 若未同時提供 `--unsafe-allow-public-bind`，`--host 0.0.0.0` 會被拒絕
 - `0.0.0.0` 不是 v1 建議的預設模式
 - 若要用 source mode 本機開發，可使用 `npm run dev -- --root ~/mcp-test --port 8787`
@@ -197,7 +226,7 @@ npm run tunnel:named:run
 1. 啟動 MCP server：
 
 ```bash
-npm start -- --root ~/mcp-test --port 8787
+npm start -- --root ~/mcp-test --port 8787 --allowed-host mcp.foodiebro.tech
 ```
 
 2. 啟動 named tunnel：
@@ -215,6 +244,8 @@ npm run tunnel:named:run
 ```text
 https://mcp.foodiebro.tech/mcp
 ```
+
+如果你用的是不同的公開 hostname，請同步替換 tunnel route 與 `--allowed-host` 參數。
 
 ## Health check
 

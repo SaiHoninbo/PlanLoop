@@ -44,6 +44,15 @@ export interface PolicyContext {
   rootRealpathResolved: boolean;
   denyPatternCount: number;
   denyMatchers: Minimatch[];
+  roots: RootPolicyContext[];
+  rootByAlias: Map<string, RootPolicyContext>;
+}
+
+export interface RootPolicyContext {
+  alias: string;
+  rootLabel: string;
+  rootPath: string;
+  rootRealPath: string;
 }
 
 export interface ToolState {
@@ -53,6 +62,8 @@ export interface ToolState {
 }
 
 export interface ResolvedPath {
+  alias: string;
+  rootLabel: string;
   absolutePath: string;
   realPath: string;
   relativePath: string;
@@ -68,32 +79,46 @@ export function createToolState(): ToolState {
 }
 
 export async function createPolicyContext(config: AppConfig): Promise<PolicyContext> {
-  const rootPath = path.resolve(config.root);
-  let rootStat: Stats;
+  const roots: RootPolicyContext[] = [];
+  for (const configuredRoot of config.roots) {
+    const rootPath = path.resolve(configuredRoot.path);
+    let rootStat: Stats;
 
-  try {
-    rootStat = await fs.stat(rootPath);
-  } catch (error) {
-    throw new Error(
-      `Configured root does not exist or is not accessible: ${rootPath}`,
-    );
+    try {
+      rootStat = await fs.stat(rootPath);
+    } catch {
+      throw new Error(
+        `Configured root does not exist or is not accessible: ${rootPath}`,
+      );
+    }
+
+    if (!rootStat.isDirectory()) {
+      throw new Error(`Configured root is not a directory: ${rootPath}`);
+    }
+
+    const rootRealPath = await fs.realpath(rootPath);
+    roots.push({
+      alias: configuredRoot.alias,
+      rootLabel: configuredRoot.rootLabel,
+      rootPath,
+      rootRealPath,
+    });
   }
 
-  if (!rootStat.isDirectory()) {
-    throw new Error(`Configured root is not a directory: ${rootPath}`);
-  }
-
-  const rootRealPath = await fs.realpath(rootPath);
+  const primaryRoot = roots[0];
+  const rootByAlias = new Map(roots.map(rootContext => [rootContext.alias, rootContext]));
 
   return {
     config,
     serverMode: "readonly",
-    rootPath,
-    rootRealPath,
+    rootPath: primaryRoot.rootPath,
+    rootRealPath: primaryRoot.rootRealPath,
     rootExists: true,
     rootIsDirectory: true,
     rootRealpathResolved: true,
     denyPatternCount: DENY_PATTERNS.length,
+    roots,
+    rootByAlias,
     denyMatchers: DENY_PATTERNS.map(
       pattern =>
         new Minimatch(pattern, {
@@ -146,13 +171,108 @@ export async function resolvePath(
   context: PolicyContext,
   rawPath: string,
 ): Promise<ResolvedPath> {
+  const rootContext = context.roots[0];
+  return resolvePathWithinRoot(context, rootContext, rawPath);
+}
+
+export function isMultiRoot(context: PolicyContext): boolean {
+  return context.roots.length > 1;
+}
+
+export function formatScopedPath(
+  context: PolicyContext,
+  alias: string,
+  relativePath: string,
+): string {
+  if (!isMultiRoot(context)) {
+    return relativePath;
+  }
+
+  if (relativePath === "." || relativePath === "") {
+    return alias;
+  }
+
+  return `${alias}/${relativePath}`;
+}
+
+export function parseScopedPath(
+  context: PolicyContext,
+  rawPath: string,
+): { root: RootPolicyContext; relativePath: string; virtualRoot: boolean } {
+  const trimmed = rawPath.trim();
+  if (trimmed === "" || trimmed === ".") {
+    return {
+      root: context.roots[0],
+      relativePath: ".",
+      virtualRoot: isMultiRoot(context),
+    };
+  }
+
+  const normalized = normalizeRelativePath(rawPath);
+  if (!isMultiRoot(context)) {
+    return {
+      root: context.roots[0],
+      relativePath: normalized,
+      virtualRoot: false,
+    };
+  }
+
+  const [firstSegment, ...restSegments] = normalized.split("/");
+  const matchedRoot = context.rootByAlias.get(firstSegment);
+
+  if (matchedRoot) {
+    return {
+      root: matchedRoot,
+      relativePath: restSegments.length === 0 ? "." : restSegments.join("/"),
+      virtualRoot: false,
+    };
+  }
+
+  if (restSegments.length === 0) {
+    throw new PolicyError(
+      "missing_root_alias",
+      "Multi-root paths must start with a configured root alias.",
+    );
+  }
+
+  throw new PolicyError(
+    "unknown_root_alias",
+    `Unknown root alias: ${firstSegment}`,
+  );
+}
+
+export async function resolveScopedPath(
+  context: PolicyContext,
+  rawPath: string,
+): Promise<ResolvedPath> {
+  const scope = parseScopedPath(context, rawPath);
+  if (scope.virtualRoot) {
+    const stat = await fs.stat(scope.root.rootRealPath);
+    return {
+      alias: scope.root.alias,
+      rootLabel: scope.root.rootLabel,
+      absolutePath: scope.root.rootPath,
+      realPath: scope.root.rootRealPath,
+      relativePath: ".",
+      stat,
+    };
+  }
+
+  return resolvePathWithinRoot(context, scope.root, scope.relativePath);
+}
+
+async function resolvePathWithinRoot(
+  context: PolicyContext,
+  rootContext: RootPolicyContext,
+  rawPath: string,
+): Promise<ResolvedPath> {
   const normalized = normalizeRelativePath(rawPath);
   const absolutePath =
     normalized === "."
-      ? context.rootPath
-      : path.resolve(context.rootPath, normalized);
+      ? rootContext.rootPath
+      : path.resolve(rootContext.rootPath, normalized);
 
-  const relativeToRoot = path.relative(context.rootPath, absolutePath);
+  const relativeToRoot = path.relative(rootContext.rootPath, absolutePath);
   if (
     relativeToRoot === ".." ||
     relativeToRoot.startsWith(`..${path.sep}`) ||
@@ -175,9 +295,11 @@ export async function resolvePath(
     throw new PolicyError("not_found", `Path not found: ${normalized}`);
   }
 
-  ensureInsideRoot(context.rootRealPath, realPath);
+  ensureInsideRoot(rootContext.rootRealPath, realPath);
 
   return {
+    alias: rootContext.alias,
+    rootLabel: rootContext.rootLabel,
     absolutePath,
     realPath,
     relativePath: normalized,
