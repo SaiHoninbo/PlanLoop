@@ -9,6 +9,7 @@ __MACOSX/
 *.pid
 *.zip
 cloudflared/config.yml
+cloudflared/tunnel-token.txt
 
 # Intentionally tracked shared graph artifacts:
 # .codebase-memory/.gitattributes

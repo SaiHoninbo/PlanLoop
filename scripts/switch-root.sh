@@ -10,6 +10,7 @@ CURRENT_ROOT_FILE="$RUNTIME_DIR/current-root.txt"
 
 PORT="${PORT:-8787}"
 HOST="${HOST:-127.0.0.1}"
+ALLOWED_HOSTS="${ALLOWED_HOSTS:-${MCP_ALLOWED_HOSTS:-mcp.foodiebro.tech}}"
 ROOT_PATH="${1:-}"
 
 usage() {
@@ -103,9 +104,26 @@ stop_pid_file
 
 echo "Starting MCP server with root: $ROOT_PATH"
 : > "$SERVER_LOG"
+declare -a SERVER_ARGS=(
+  "dist/index.js"
+  "--root" "$ROOT_PATH"
+  "--port" "$PORT"
+  "--host" "$HOST"
+)
+
+if [[ -n "$ALLOWED_HOSTS" ]]; then
+  IFS=',' read -r -a ALLOWED_HOST_ENTRIES <<< "$ALLOWED_HOSTS"
+  for allowed_host in "${ALLOWED_HOST_ENTRIES[@]}"; do
+    allowed_host="$(printf '%s' "$allowed_host" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+    if [[ -n "$allowed_host" ]]; then
+      SERVER_ARGS+=("--allowed-host" "$allowed_host")
+    fi
+  done
+fi
+
 (
   cd "$ROOT_DIR"
-  nohup node dist/index.js --root "$ROOT_PATH" --port "$PORT" --host "$HOST" >"$SERVER_LOG" 2>&1 &
+  nohup node "${SERVER_ARGS[@]}" >"$SERVER_LOG" 2>&1 &
   echo $! > "$SERVER_PID_FILE"
 )
 

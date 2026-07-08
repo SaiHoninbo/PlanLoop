@@ -92,11 +92,9 @@ pbpaste | npm run root:switch
 
 在 macOS 上也可以直接雙擊：
 
-- `Switch MCP Root.command`
-- `Use Copied Repo.command`
+- `MCP Root Manager.command`
 
-它會把剪貼簿內容當成本機路徑，並自動執行相同的 root switch 流程。
-`Use Copied Repo.command` 也會在 named tunnel 尚未啟動時一併啟動。
+固定網址模式請直接使用單一啟動器。如果你要先切換成剪貼簿中的本機 repo 路徑，再啟動 tunnel，可改用 `scripts/mcp-command.sh` 的 `use-copied-repo` 模式。
 
 常用 flags：
 
@@ -153,6 +151,20 @@ npm run tunnel:stop
 
 如果你要的是像 `https://mcp.foodiebro.tech/mcp` 這樣的固定 connector URL，就不要使用 `trycloudflare.com`。  
 應改用 named tunnel，並綁定到你在 Cloudflare 管理的網域主機名。
+
+### 建議優先使用 token 模式
+
+如果 Cloudflare Zero Trust 已經提供 connector token，你可以完全略過本機 `cloudflared tunnel login` 流程。
+
+1. 在 Cloudflare Zero Trust 打開 named tunnel，按 `Add a connector`
+2. 從產生的 `cloudflared tunnel run --token ...` 指令中取出 token
+3. 只把 raw token 存到：
+
+```text
+cloudflared/tunnel-token.txt
+```
+
+之後照常使用固定網址啟動流程即可。專案內的腳本現在會優先使用 token 模式；只有在沒有 token 時才會 fallback 到 `cloudflared/config.yml`。
 
 ### 前置條件
 
@@ -237,7 +249,7 @@ npm run tunnel:named:run
 
 在 macOS 上也可以直接雙擊：
 
-- `Run Named Tunnel.command`
+- `MCP Root Manager.command`
 
 3. 在 ChatGPT 中把 connector URL 設為：
 

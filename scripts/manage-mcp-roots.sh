@@ -1,0 +1,357 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+CONFIG_PATH="${MCP_ROOTS_FILE:-$ROOT_DIR/mcp-roots.conf}"
+RUNTIME_DIR="$ROOT_DIR/.mcp-runtime"
+DEFAULT_TUNNEL_URL="https://mcp.foodiebro.tech/mcp"
+HEALTH_URL="http://127.0.0.1:8787/health"
+TUNNEL_MATCH="cloudflared tunnel run|cloudflared tunnel --config .*cloudflared/config.yml run"
+
+ensure_config() {
+  if [[ ! -f "$CONFIG_PATH" ]]; then
+    cat > "$CONFIG_PATH" <<EOF
+# One repo per line: alias=/absolute/path
+# Lines starting with # are ignored.
+
+EOF
+  fi
+}
+
+normalize_alias() {
+  printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9_-]/_/g; s/__*/_/g; s/^_//; s/_$//'
+}
+
+trim_line() {
+  printf '%s' "$1" | tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//'
+}
+
+expand_home_path() {
+  local repo_path="$1"
+  if [[ "$repo_path" == "~/"* ]]; then
+    printf '%s\n' "$HOME/${repo_path#~/}"
+  elif [[ "$repo_path" == "~" ]]; then
+    printf '%s\n' "$HOME"
+  else
+    printf '%s\n' "$repo_path"
+  fi
+}
+
+ensure_runtime_dir() {
+  mkdir -p "$RUNTIME_DIR"
+}
+
+print_header() {
+  clear || true
+  echo "========================================"
+  echo "MCP 本機管理器"
+  echo "========================================"
+  echo "設定檔: $CONFIG_PATH"
+  echo "固定網址: $DEFAULT_TUNNEL_URL"
+  echo
+}
+
+load_roots() {
+  ensure_config
+  ROOT_ALIASES=()
+  ROOT_PATHS=()
+
+  while IFS= read -r raw_line; do
+    local line
+    line="$(trim_line "$raw_line")"
+    if [[ -z "$line" || "$line" == \#* ]]; then
+      continue
+    fi
+
+    local alias_name="${line%%=*}"
+    local repo_path="${line#*=}"
+    ROOT_ALIASES+=("$alias_name")
+    ROOT_PATHS+=("$repo_path")
+  done < "$CONFIG_PATH"
+}
+
+list_roots() {
+  load_roots
+  echo "目前 repo 清單："
+  if [[ "${#ROOT_ALIASES[@]}" -eq 0 ]]; then
+    echo "(空)"
+  else
+    local index
+    for index in "${!ROOT_ALIASES[@]}"; do
+      printf '%d. %s -> %s\n' "$((index + 1))" "${ROOT_ALIASES[$index]}" "${ROOT_PATHS[$index]}"
+    done
+  fi
+  echo
+}
+
+append_repo_mapping() {
+  local alias_name="$1"
+  local repo_path="$2"
+
+  if grep -Eq "^${alias_name}=" "$CONFIG_PATH"; then
+    echo "Alias 已存在：$alias_name"
+    echo "請換一個 alias。"
+    return 1
+  fi
+
+  printf '%s=%s\n' "$alias_name" "$repo_path" >> "$CONFIG_PATH"
+  echo "已加入：$alias_name -> $repo_path"
+}
+
+collect_alias_for_path() {
+  local repo_path="$1"
+  local alias_input
+  local alias_name
+
+  read -r -p "請輸入 alias（留空自動產生）: " alias_input
+  alias_input="$(trim_line "$alias_input")"
+
+  if [[ -z "$alias_input" ]]; then
+    alias_name="$(normalize_alias "$(basename "$repo_path")")"
+  else
+    alias_name="$(normalize_alias "$alias_input")"
+  fi
+
+  if [[ -z "$alias_name" ]]; then
+    echo "Alias 正規化後為空，請重新命名。"
+    return 1
+  fi
+
+  append_repo_mapping "$alias_name" "$repo_path"
+}
+
+add_repo_from_path() {
+  ensure_config
+
+  local repo_path="$1"
+  repo_path="$(trim_line "$repo_path")"
+  repo_path="$(expand_home_path "$repo_path")"
+
+  if [[ -z "$repo_path" ]]; then
+    echo "沒有輸入路徑。"
+    return 1
+  fi
+
+  if [[ ! -d "$repo_path" ]]; then
+    echo "路徑不存在：$repo_path"
+    return 1
+  fi
+
+  collect_alias_for_path "$repo_path"
+}
+
+add_repo_from_clipboard() {
+  if ! command -v pbpaste >/dev/null 2>&1; then
+    echo "這台 Mac 無法使用 pbpaste。"
+    return 1
+  fi
+
+  local repo_path
+  repo_path="$(pbpaste)"
+  repo_path="$(trim_line "$repo_path")"
+
+  if [[ -z "$repo_path" ]]; then
+    echo "剪貼簿是空的。先複製 repo 路徑再試一次。"
+    return 1
+  fi
+
+  echo "剪貼簿路徑：$repo_path"
+  add_repo_from_path "$repo_path"
+}
+
+add_repo_manually() {
+  local repo_path
+  read -r -p "請輸入 repo 路徑: " repo_path
+  add_repo_from_path "$repo_path"
+}
+
+remove_repo() {
+  ensure_config
+  load_roots
+
+  if [[ "${#ROOT_ALIASES[@]}" -eq 0 ]]; then
+    echo "目前沒有任何 repo 可刪除。"
+    return 0
+  fi
+
+  list_roots
+
+  local target
+  local alias_name
+  read -r -p "請輸入要刪除的 alias 或編號: " target
+  target="$(trim_line "$target")"
+
+  if [[ -z "$target" ]]; then
+    echo "沒有輸入內容。"
+    return 1
+  fi
+
+  if [[ "$target" =~ ^[0-9]+$ ]]; then
+    local index=$((target - 1))
+    if (( index < 0 || index >= ${#ROOT_ALIASES[@]} )); then
+      echo "編號不存在：$target"
+      return 1
+    fi
+    alias_name="${ROOT_ALIASES[$index]}"
+  else
+    alias_name="$target"
+    if ! grep -Eq "^${alias_name}=" "$CONFIG_PATH"; then
+      echo "Alias 不存在：$alias_name"
+      return 1
+    fi
+  fi
+
+  local temp_file
+  temp_file="$(mktemp)"
+  awk -v alias_name="$alias_name" 'index($0, alias_name "=") == 1 { next } { print }' "$CONFIG_PATH" > "$temp_file"
+  mv "$temp_file" "$CONFIG_PATH"
+
+  echo "已刪除：$alias_name"
+}
+
+start_server() {
+  ensure_config
+  echo "正在啟動全部常用 repo..."
+  (cd "$ROOT_DIR" && npm run roots:start:file)
+}
+
+tunnel_running() {
+  pgrep -f "$TUNNEL_MATCH" >/dev/null 2>&1
+}
+
+start_named_tunnel() {
+  ensure_runtime_dir
+
+  if tunnel_running; then
+    echo "Named tunnel 已經在執行。"
+    return 0
+  fi
+
+  echo "正在背景啟動 named tunnel..."
+  nohup "$ROOT_DIR/scripts/run-named-tunnel.sh" >/tmp/llm-mcp-named-tunnel.log 2>&1 &
+  sleep 2
+  echo "已送出 named tunnel 啟動。"
+}
+
+restart_named_tunnel() {
+  echo "正在重啟 tunnel..."
+  (cd "$ROOT_DIR" && ./scripts/stop-tunnel.sh >/dev/null 2>&1 || true)
+  start_named_tunnel
+}
+
+start_server_and_tunnel() {
+  echo "正在啟動固定網址模式..."
+  (cd "$ROOT_DIR" && ./scripts/start-fixed-url.sh)
+}
+
+open_config_in_editor() {
+  ensure_config
+  open -a TextEdit "$CONFIG_PATH"
+  echo "已用 TextEdit 打開設定檔。"
+}
+
+show_connector_url() {
+  echo "固定 connector URL："
+  echo "$DEFAULT_TUNNEL_URL"
+}
+
+switch_to_copied_repo_and_tunnel() {
+  echo "正在使用剪貼簿路徑切換 root 並確保 tunnel 啟動..."
+  (cd "$ROOT_DIR" && ./scripts/mcp-command.sh use-copied-repo)
+}
+
+show_health_status() {
+  echo "健康檢查："
+  if curl -fsS "$HEALTH_URL" >/dev/null 2>&1; then
+    echo "- MCP localhost /health: OK"
+    curl -fsS "$HEALTH_URL"
+    echo
+  else
+    echo "- MCP localhost /health: 無法連線"
+  fi
+
+  if tunnel_running; then
+    echo "- Named tunnel: 執行中"
+  else
+    echo "- Named tunnel: 未執行"
+  fi
+}
+
+show_menu() {
+  cat <<EOF
+1. 啟動全部常用 repo
+2. 啟動固定網址（repo + tunnel）
+3. 顯示目前 repo 清單
+4. 從剪貼簿加入 repo
+5. 手動輸入路徑加入 repo
+6. 刪除 repo
+7. 用 TextEdit 編輯設定檔
+8. 重啟 tunnel
+9. 顯示 connector URL
+10. 健康檢查
+11. 用剪貼簿路徑切換 root 並啟動
+12. 離開
+EOF
+}
+
+pause_screen() {
+  echo
+  read -r -p "按 Enter 繼續..."
+}
+
+main() {
+  ensure_config
+
+  while true; do
+    print_header
+    show_menu
+    echo
+    read -r -p "請選擇 [1-12]: " choice
+    case "$choice" in
+      1)
+        start_server
+        ;;
+      2)
+        start_server_and_tunnel
+        ;;
+      3)
+        list_roots
+        ;;
+      4)
+        add_repo_from_clipboard
+        ;;
+      5)
+        add_repo_manually
+        ;;
+      6)
+        remove_repo
+        ;;
+      7)
+        open_config_in_editor
+        ;;
+      8)
+        restart_named_tunnel
+        ;;
+      9)
+        show_connector_url
+        ;;
+      10)
+        show_health_status
+        ;;
+      11)
+        switch_to_copied_repo_and_tunnel
+        ;;
+      12)
+        exit 0
+        ;;
+      *)
+        echo "無效選項。"
+        ;;
+    esac
+
+    pause_screen
+  done
+}
+
+main "$@"

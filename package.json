@@ -18,6 +18,7 @@
     "orchestrator:review-import": "tsx src/orchestrator/reviewImportCli.ts",
     "start": "node dist/index.js",
     "test": "tsx --test tests/**/*.test.ts",
+    "roots:start:file": "./scripts/start-multi-root-from-file.sh",
     "root:switch": "./scripts/switch-root.sh",
     "tunnel:restart": "./scripts/restart-tunnel.sh",
     "tunnel:stop": "./scripts/stop-tunnel.sh",

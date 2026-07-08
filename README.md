@@ -56,8 +56,8 @@ You can expose multiple readonly roots through the same MCP endpoint by repeatin
 
 ```bash
 npm start -- \
-  --root-map planloop="/Users/md/Antigravity MD/PlanLoopMCP" \
-  --root-map pixiu="/Users/md/Antigravity MD/Pixiu Harness 3280 Swarm Mode" \
+  --root-map planloop="/absolute/path/to/planloop" \
+  --root-map pixiu="/absolute/path/to/pixiu" \
   --port 8787 \
   --allowed-host mcp.foodiebro.tech
 ```
@@ -92,11 +92,9 @@ This only restarts the local MCP server on the same port. Your named tunnel and 
 
 On macOS you can also double-click:
 
-- `Switch MCP Root.command`
-- `Use Copied Repo.command`
+- `MCP Root Manager.command`
 
-It reads the clipboard as a local path and runs the same root switch flow automatically.
-`Use Copied Repo.command` also starts the named tunnel if it is not already running.
+Use the single launcher to start the fixed URL flow. If you want to switch to a copied local repo path first, use the internal `use-copied-repo` mode in `scripts/mcp-command.sh`.
 
 Useful flags:
 
@@ -153,6 +151,20 @@ npm run tunnel:stop
 
 If you want a stable connector URL such as `https://mcp.foodiebro.tech/mcp`, do not use `trycloudflare.com`.
 Use a named tunnel bound to a hostname under a domain you control in Cloudflare.
+
+### Recommended: token-based run mode
+
+If Cloudflare Zero Trust already gives you a connector token, you can avoid the local `cloudflared tunnel login` flow entirely.
+
+1. In Cloudflare Zero Trust, open your named tunnel and click `Add a connector`.
+2. Copy the token from the generated `cloudflared tunnel run --token ...` command.
+3. Save only the raw token to:
+
+```text
+cloudflared/tunnel-token.txt
+```
+
+Then start the fixed URL flow as usual. The local scripts now prefer token mode automatically and fall back to `cloudflared/config.yml` only when no token is present.
 
 ### Prerequisites
 
@@ -237,7 +249,7 @@ npm run tunnel:named:run
 
 On macOS you can also double-click:
 
-- `Run Named Tunnel.command`
+- `MCP Root Manager.command`
 
 3. In ChatGPT, set the connector URL to:
 
@@ -277,7 +289,7 @@ curl http://127.0.0.1:8787/status
 
 `active_profile` currently formalizes the existing single read-only root as one profile named `default`. This is not multi-profile support, and the current root switching scripts continue to operate on that same single-root model.
 
-For the canonical payload example, stable-field guidance, forbidden fields, and future consumer boundary, see [docs/status-contract.md](/Users/md/Antigravity%20MD/PlanLoopMCP/docs/status-contract.md).
+For the canonical payload example, stable-field guidance, forbidden fields, and future consumer boundary, see [docs/status-contract.md](docs/status-contract.md).
 
 ## MCP endpoint
 
