@@ -67,7 +67,7 @@ test("health payload preserves the existing compatibility fields", async () => {
 });
 
 test("http app exposes compatible /health and extended /status endpoints", async () => {
-  await withPolicyContext(async ({ policyContext }) => {
+  await withPolicyContext(async ({ policyContext, rootPath }) => {
     const app = createReadonlyApp(policyContext);
     const server = await new Promise<import("node:http").Server>(resolve => {
       const httpServer = app.listen(0, "127.0.0.1", () => resolve(httpServer));
@@ -88,6 +88,21 @@ test("http app exposes compatible /health and extended /status endpoints", async
         mode: "readonly",
         root_label: "MCP_TEST",
       });
+
+      const consoleResponse = await fetch(`${baseUrl}/`);
+      assert.equal(consoleResponse.status, 200);
+      assert.match(consoleResponse.headers.get("content-type") ?? "", /text\/html/);
+      const consoleHtml = await consoleResponse.text();
+
+      assert.match(consoleHtml, /Readonly Operator Console/);
+      assert.match(consoleHtml, /localhost-only, readonly, metadata-only operator surface/i);
+      assert.match(consoleHtml, /Status Summary/);
+      assert.match(consoleHtml, /MCP path/);
+      assert.match(consoleHtml, /\/status/);
+      assert.equal(consoleHtml.includes(rootPath), false);
+      assert.equal(consoleHtml.includes("hello.txt"), false);
+      assert.equal(consoleHtml.includes("root_realpath"), false);
+      assert.equal(consoleHtml.includes("BEGIN PRIVATE KEY"), false);
 
       const statusResponse = await fetch(`${baseUrl}/status`);
       assert.equal(statusResponse.status, 200);
