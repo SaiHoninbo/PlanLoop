@@ -26,11 +26,12 @@ This is a routing and planning capability, not execution authorization.
 
 ## What The MVP Produces
 
-The MVP produces one deterministic markdown artifact:
+The MVP now produces two deterministic markdown artifacts:
 
 - `cross-repo-execution-plan.md`
+- `cross-repo-acceleration-candidate-pack.md`
 
-That artifact records:
+The plan artifact records:
 
 - the product or engineering objective
 - GPT's aggressive but plausible acceleration candidate
@@ -44,24 +45,46 @@ That artifact records:
 - closure requirements
 - the non-authorization boundary
 
+The acceleration candidate pack records:
+
+- the objective
+- GPT attack summary
+- target repo candidates
+- preferred target repo
+- fastest plausible path
+- safer fallback path
+- split fallback path
+- work type classification
+- candidate allowed files
+- negative scope
+- evidence ladder
+- Codex narrowing rules
+- execution closure requirements
+
 ## CLI Entry Point
 
 Use:
 
 ```bash
 npm run orchestrator:cross-repo-plan -- --request request.md
+npm run orchestrator:cross-repo-pack -- --request request.md
 ```
 
 Optional flags:
 
 ```bash
 --target-repo <repo>
+--preferred-target-repo <repo>
+--target-repo-candidate <repo>
 --known-baseline <line>
 --candidate-scope <file-or-scope>
+--negative-scope <file-or-scope>
+--evidence-default <evidence-step>
 --output <markdown-path>
 ```
 
-Repeated `--known-baseline` and `--candidate-scope` values are allowed.
+Repeated `--known-baseline`, `--candidate-scope`, `--target-repo-candidate`,
+`--negative-scope`, and `--evidence-default` values are allowed.
 
 ## Product Boundary
 
@@ -70,6 +93,7 @@ This capability is intentionally narrow.
 It does:
 
 - generate a deterministic cross-repo planning artifact
+- generate a deterministic acceleration candidate pack
 - frame GPT output as an acceleration candidate
 - require Codex to perform repo-local validation before execution
 - keep actual implementation inside one validated target repo

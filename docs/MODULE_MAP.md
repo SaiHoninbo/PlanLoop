@@ -213,6 +213,14 @@
 - 主要輸出：`cross-repo-execution-plan.md`
 - 邊界：這是 cross-repo planning、repo-local execution 的 product / implementation planning capability，不是 repo-wide enforcement framework，不直接讀外部 repo，也不授權 execution
 
+#### Cross-repo acceleration candidate pack
+
+- 檔案：`src/orchestrator/crossRepoAccelerationCandidatePack.ts`、`src/orchestrator/crossRepoAccelerationCandidatePackCli.ts`
+- 責任：產出 `cross-repo-acceleration-candidate-pack.md`，把 GPT attack zone 的 fastest path、fallback path、negative scope、evidence ladder 預先整理成可交給 Codex 收斂的 handoff
+- 主要輸入：`request.md`、preferred target repo、target repo candidates、known baseline、candidate scope、negative scope、evidence defaults
+- 主要輸出：`cross-repo-acceleration-candidate-pack.md`
+- 邊界：這是更積極的 planning artifact，不是 execution authorization，不直接跨 repo 修改檔案，真正 execution 仍只發生在一個 validated target repo
+
 ### 模組邊界
 
 - orchestrator 依賴 markdown / JSON artifact 契約運作

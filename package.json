@@ -13,6 +13,7 @@
     "orchestrator:new": "tsx src/orchestrator/cli.ts new",
     "orchestrator:decision-normalize": "tsx src/orchestrator/decisionNormalizeCli.ts",
     "orchestrator:execution-gate": "tsx src/orchestrator/executionGateCli.ts",
+    "orchestrator:cross-repo-pack": "tsx src/orchestrator/crossRepoAccelerationCandidatePackCli.ts",
     "orchestrator:cross-repo-plan": "tsx src/orchestrator/crossRepoExecutionRouterPlanCli.ts",
     "orchestrator:verify-artifacts": "tsx src/orchestrator/artifactVerificationCli.ts",
     "orchestrator:review-request": "tsx src/orchestrator/reviewRequestCli.ts",
