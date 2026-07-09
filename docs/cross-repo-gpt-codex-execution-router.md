@@ -1,4 +1,4 @@
-# Cross-Repo GPT <> Codex Execution Router
+# Cross-Repo Planning, Repo-Local Execution
 
 ## Purpose
 
@@ -9,12 +9,17 @@ The capability does not turn PlanLoopMCP into a repo-wide enforcement layer. It
 produces a planning artifact that helps GPT propose acceleration candidates and
 helps Codex narrow them into repo-compliant execution.
 
+The key boundary is:
+
+- planning across repos
+- execution inside one validated target repo
+
 ## Operating Model
 
 The operating model is:
 
-- GPT expands the solution space.
-- Codex enforces the repo boundary.
+- GPT routes across repos.
+- Codex executes inside the validated target repo.
 - Final execution is the fastest path that survives repo-local validation.
 
 This is a routing and planning capability, not execution authorization.
@@ -67,10 +72,12 @@ It does:
 - generate a deterministic cross-repo planning artifact
 - frame GPT output as an acceleration candidate
 - require Codex to perform repo-local validation before execution
+- keep actual implementation inside one validated target repo
 
 It does not:
 
 - read external repos automatically
+- execute changes across multiple repos
 - authorize execution
 - replace AGENTS.md, README, docs, tests, or repo-local review patterns
 - bypass dirty baseline, staged file, or remote divergence checks

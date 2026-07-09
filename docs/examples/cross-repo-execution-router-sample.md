@@ -33,5 +33,5 @@ The generator writes `cross-repo-execution-plan.md` containing:
 - stop conditions and verification requirements
 - explicit non-authorization language
 
-The artifact does not authorize execution. Codex must still validate the target
-repo before any implementation begins.
+The artifact does not authorize execution. It supports planning across repos,
+but Codex must still validate one target repo before any implementation begins.

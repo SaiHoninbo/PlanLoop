@@ -54,7 +54,8 @@ function buildCrossRepoExecutionPlanMarkdown(input: {
   knownBaseline: string[];
   candidateScope: string[];
 }): string {
-  const targetRepo = input.targetRepo ?? "Codex must route the target repo during repo-local validation.";
+  const targetRepo =
+    input.targetRepo ?? "Codex must identify the validated target repo during repo-local validation.";
   const baselineLines = buildBulletList(
     input.knownBaseline,
     "No baseline was predeclared. Codex must derive it from live repo truth.",
@@ -65,14 +66,14 @@ function buildCrossRepoExecutionPlanMarkdown(input: {
   );
 
   return [
-    "# Cross-Repo GPT <> Codex Execution Plan",
+    "# Cross-Repo Planning, Repo-Local Execution",
     "",
     "## Objective",
     input.objectiveMarkdown.trim(),
     "",
     "## Operating Model",
-    "GPT expands the solution space.",
-    "Codex enforces the repo boundary.",
+    "GPT routes across repos.",
+    "Codex executes inside the validated target repo.",
     "Final execution is the fastest path that survives repo-local validation.",
     "",
     "## GPT Acceleration Candidate",
@@ -88,6 +89,7 @@ function buildCrossRepoExecutionPlanMarkdown(input: {
     "Reason:",
     "- Choose the repo where the primary product or engineering outcome actually lands.",
     "- Treat repo-specific governance rules as adapter input, not as the global process.",
+    "- Planning may compare multiple repos, but execution must happen inside one validated target repo only.",
     "Alternative repos considered:",
     "- Defer any repo that adds governance density without being the true implementation target.",
     "",
@@ -172,6 +174,7 @@ function buildCrossRepoExecutionPlanMarkdown(input: {
     "",
     "## Non-Authorization Boundary",
     "This plan is a product and implementation planning artifact.",
+    "It supports planning across repos and execution inside one validated target repo.",
     "It is not execution authorization.",
     "GPT may propose aggressive acceleration candidates.",
     "Codex must still enforce repo-local constraints before execution.",

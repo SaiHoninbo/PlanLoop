@@ -211,7 +211,7 @@
 - 責任：產出 `cross-repo-execution-plan.md`，把 GPT acceleration candidate 轉成可交給 Codex 收斂的 planning artifact
 - 主要輸入：`request.md`、optional target repo、known baseline、candidate scope
 - 主要輸出：`cross-repo-execution-plan.md`
-- 邊界：這是 product / implementation planning capability，不是 repo-wide enforcement framework，不直接讀外部 repo，也不授權 execution
+- 邊界：這是 cross-repo planning、repo-local execution 的 product / implementation planning capability，不是 repo-wide enforcement framework，不直接讀外部 repo，也不授權 execution
 
 ### 模組邊界
 

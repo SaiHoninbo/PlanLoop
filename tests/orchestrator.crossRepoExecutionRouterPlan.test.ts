@@ -75,11 +75,12 @@ test("runCrossRepoExecutionRouterPlanCli creates a cross-repo execution plan and
       });
 
       const generated = await fs.readFile(path.join(tempDir, "cross-repo-execution-plan.md"), "utf8");
-      assert.match(generated, /# Cross-Repo GPT <> Codex Execution Plan/);
-      assert.match(generated, /GPT expands the solution space\./);
-      assert.match(generated, /Codex enforces the repo boundary\./);
+      assert.match(generated, /# Cross-Repo Planning, Repo-Local Execution/);
+      assert.match(generated, /GPT routes across repos\./);
+      assert.match(generated, /Codex executes inside the validated target repo\./);
       assert.match(generated, /This section is an acceleration candidate, not authorization\./);
       assert.match(generated, /Recommended target repo: Pixiu/);
+      assert.match(generated, /Planning may compare multiple repos, but execution must happen inside one validated target repo only\./);
       assert.match(generated, /main == origin\/main/);
       assert.match(generated, /src\/app\.ts/);
       assert.match(generated, /tests\/app\.test\.ts/);
@@ -110,7 +111,7 @@ test("runCrossRepoExecutionRouterPlanCli supports explicit output path", async (
       const payload = JSON.parse(capture.stdout.join(""));
       assert.equal(payload.output, "artifacts/router-plan.md");
       const generated = await fs.readFile(path.join(tempDir, "artifacts", "router-plan.md"), "utf8");
-      assert.match(generated, /# Cross-Repo GPT <> Codex Execution Plan/);
+      assert.match(generated, /# Cross-Repo Planning, Repo-Local Execution/);
     } finally {
       process.chdir(previousCwd);
     }
