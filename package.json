@@ -16,6 +16,7 @@
     "orchestrator:feedback-intake": "tsx src/orchestrator/executionFeedbackIntakeCli.ts",
     "orchestrator:cross-repo-pack": "tsx src/orchestrator/crossRepoAccelerationCandidatePackCli.ts",
     "orchestrator:cross-repo-plan": "tsx src/orchestrator/crossRepoExecutionRouterPlanCli.ts",
+    "orchestrator:codex-handoff-compiler": "tsx src/orchestrator/codexHandoffCompilerCli.ts",
     "orchestrator:execution-mode-selector": "tsx src/orchestrator/executionModeSelectorCli.ts",
     "orchestrator:repo-adapter-profile": "tsx src/orchestrator/repoAdapterProfileCli.ts",
     "orchestrator:repo-visibility-pack": "tsx src/orchestrator/repoVisibilityPackCli.ts",

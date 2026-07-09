@@ -253,6 +253,14 @@
 - 主要輸出：`execution-mode-decision.md`
 - 邊界：這是 suggestion artifact，不是 authorization，不是 live repo truth，不是 target repo governance enforcement，也不是 cross-repo execution；Codex 仍需在 target repo 內重新驗證選定 mode
 
+#### Codex handoff compiler
+
+- 檔案：`src/orchestrator/codexHandoffCompiler.ts`、`src/orchestrator/codexHandoffCompilerCli.ts`
+- 責任：產出 `codex-execution-handoff.md`，把 candidate、profile、visibility、mode decision 等 planning artifact 編譯成一份 Codex 可直接消費的 execution handoff
+- 主要輸入：`request.md`、optional `repo-adapter-profile.md`、optional `cross-repo-acceleration-candidate-pack.md`、optional repo visibility summary、optional `execution-mode-decision.md`
+- 主要輸出：`codex-execution-handoff.md`
+- 邊界：這是 handoff artifact，不是 authorization，不是 live repo truth，不是 target repo governance enforcement，也不是 cross-repo execution；Codex 仍需在 target repo 內重新驗證 repo state 與 allowed-files boundary
+
 ### 模組邊界
 
 - orchestrator 依賴 markdown / JSON artifact 契約運作
