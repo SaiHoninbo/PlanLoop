@@ -163,6 +163,58 @@ async function createCompletedRun(input: {
   );
 }
 
+async function createUnresolvedRun(input: {
+  tempDir: string;
+  runId: string;
+  requestHeading: string;
+  reviewResult: "BLOCKED" | "NEEDS_REVISION" | "REJECTED" | "PASS";
+  safeToProceed: boolean;
+  recommendedNextGate: string | null;
+}): Promise<void> {
+  const [timestampPart, randomHex] = input.runId.split("-");
+  if (!timestampPart || !randomHex) {
+    throw new Error(`Invalid test run id: ${input.runId}`);
+  }
+
+  const runArtifacts = await createOrchestratorRunArtifacts({
+    baseDir: path.join(input.tempDir, ".orchestrator", "runs"),
+    now: () =>
+      new Date(
+        `${timestampPart.slice(0, 4)}-${timestampPart.slice(4, 6)}-${timestampPart.slice(6, 8)}T${timestampPart.slice(9, 11)}:${timestampPart.slice(11, 13)}:${timestampPart.slice(13, 15)}.000Z`,
+      ),
+    randomHex: () => randomHex,
+    requestMarkdown: [
+      `# ${input.requestHeading}`,
+      "",
+      ...UNSAFE_VALUES,
+      "",
+    ].join("\n"),
+    repoContextPackMarkdown: "# Repo Context\n\nCurrent unresolved route chain exists.\n",
+    planDraftMarkdown: "# Plan Draft\n\n1. Prepare unresolved route visibility evidence.\n",
+  });
+
+  const runDir = runArtifacts.runDir;
+  await createCodexPlanReviewRequest({ runDir });
+
+  const reviewPath = path.join(input.tempDir, `${input.runId}-codex-review.md`);
+  await fs.writeFile(
+    reviewPath,
+    `# Codex Review\n\n${input.reviewResult}. Preserve unresolved route visibility.\n`,
+    "utf8",
+  );
+
+  await importCodexPlanReview({
+    runDir,
+    reviewPath,
+    reviewResult: input.reviewResult,
+    safeToProceed: input.safeToProceed,
+    recommendedNextGate: input.recommendedNextGate,
+  });
+  await normalizeCodexPlanReviewDecision({ runDir });
+  await routeDecisionToHandoff({ runDir });
+  await consumeHandoffToDownstreamArtifact({ runDir });
+}
+
 async function withViewerApp<T>(
   run: (input: {
     port: number;
@@ -267,6 +319,127 @@ async function withEmptyViewerApp<T>(
 
       return await run({
         port: address.port,
+      });
+    } finally {
+      await new Promise<void>((resolve, reject) => {
+        server.close(error => {
+          if (error) {
+            reject(error);
+            return;
+          }
+          resolve();
+        });
+      });
+    }
+  } finally {
+    process.chdir(originalCwd);
+    await fs.rm(tempDir, { recursive: true, force: true });
+  }
+}
+
+async function withDecisionDebtViewerApp<T>(
+  run: (input: {
+    port: number;
+    holdRunId: string;
+    blockedRunId: string;
+    revisionRunId: string;
+    rejectedRunId: string;
+    skippedRunId: string;
+    completedRunId: string;
+  }) => Promise<T>,
+): Promise<T> {
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-level1-decision-debt-"));
+  const originalCwd = process.cwd();
+
+  try {
+    await initGitRepo(tempDir);
+    process.chdir(tempDir);
+
+    const workspaceRoot = path.join(tempDir, "workspace-root");
+    await fs.mkdir(workspaceRoot, { recursive: true });
+    await fs.writeFile(path.join(workspaceRoot, "hello.txt"), "hello\n", "utf8");
+
+    const completedRunId = "20260710T120000Z-deadbeef";
+    const holdRunId = "20260711T120000Z-aa11aa11";
+    const blockedRunId = "20260712T120000Z-bb22bb22";
+    const revisionRunId = "20260713T120000Z-cc33cc33";
+    const rejectedRunId = "20260714T120000Z-dd44dd44";
+    const skippedRunId = "20260715T120000Z-ee55ee55";
+
+    await createCompletedRun({
+      tempDir,
+      runId: completedRunId,
+      requestHeading: "Completed execution handoff run",
+      recommendedNextGate: "PLANLOOP_IMPLEMENTATION_GATE",
+      formalState: "COMPLETED_GATE_CLOSED_REMOTE_ALIGNED",
+      result: "PASS",
+    });
+    await createUnresolvedRun({
+      tempDir,
+      runId: holdRunId,
+      requestHeading: "Hold unresolved run",
+      reviewResult: "PASS",
+      safeToProceed: false,
+      recommendedNextGate: null,
+    });
+    await createUnresolvedRun({
+      tempDir,
+      runId: blockedRunId,
+      requestHeading: "Blocked unresolved run",
+      reviewResult: "BLOCKED",
+      safeToProceed: false,
+      recommendedNextGate: null,
+    });
+    await createUnresolvedRun({
+      tempDir,
+      runId: revisionRunId,
+      requestHeading: "Revision unresolved run",
+      reviewResult: "NEEDS_REVISION",
+      safeToProceed: false,
+      recommendedNextGate: null,
+    });
+    await createUnresolvedRun({
+      tempDir,
+      runId: rejectedRunId,
+      requestHeading: "Rejected unresolved run",
+      reviewResult: "REJECTED",
+      safeToProceed: false,
+      recommendedNextGate: "PLANLOOP_REJECTION_REVIEW_GATE",
+    });
+    await createUnresolvedRun({
+      tempDir,
+      runId: skippedRunId,
+      requestHeading: "Skipped unresolved run",
+      reviewResult: "BLOCKED",
+      safeToProceed: false,
+      recommendedNextGate: null,
+    });
+    await fs.rm(
+      path.join(tempDir, ".orchestrator", "runs", skippedRunId, "blocked-path.md"),
+      { force: true },
+    );
+
+    const config = parseConfig(["--root", workspaceRoot, "--allowed-host", "console.example.test"]);
+    const policyContext = await createPolicyContext(config);
+    const app = createReadonlyApp(policyContext);
+    const server = await new Promise<http.Server>(resolve => {
+      const httpServer = app.listen(0, "127.0.0.1", () => resolve(httpServer));
+    });
+
+    try {
+      const address = server.address();
+      if (!address || typeof address === "string") {
+        throw new Error("Server did not provide a TCP address.");
+      }
+
+      return await run({
+        port: address.port,
+        holdRunId,
+        blockedRunId,
+        revisionRunId,
+        rejectedRunId,
+        skippedRunId,
+        completedRunId,
       });
     } finally {
       await new Promise<void>((resolve, reject) => {
@@ -483,7 +656,54 @@ test(
 );
 
 test(
-  "artifacts and evidence routes return safe empty states when no review-pack artifacts exist",
+  "GET /console/decision-debt exposes unresolved-route visibility only",
+  { concurrency: false },
+  async () => {
+    await withDecisionDebtViewerApp(
+      async ({ port, holdRunId, blockedRunId, revisionRunId, rejectedRunId, skippedRunId, completedRunId }) => {
+        const response = await requestWithHostHeader({
+          host: "127.0.0.1",
+          port,
+          path: "/console/decision-debt",
+          hostHeader: "127.0.0.1",
+        });
+
+        assert.equal(response.statusCode, 200);
+        assert.match(response.contentType, /^text\/html;\s*charset=utf-8/i);
+        assert.match(response.body, /Level 1 Readonly Decision Debt/);
+        assert.match(response.body, /readonly visibility surface over existing unresolved route artifacts/i);
+        assert.match(response.body, /does not authorize execution, mutation, dismissal, resolution, queue processing, or continuation of any gate/i);
+        assert.match(response.body, /does not create or formalize a decision-debt artifact schema/i);
+        assert.match(response.body, />hold</);
+        assert.match(response.body, />blocked</);
+        assert.match(response.body, />revision</);
+        assert.match(response.body, />rejected</);
+        assert.match(response.body, /PLANLOOP_REJECTION_REVIEW_GATE/);
+        assert.match(response.body, /<dd>unavailable<\/dd>/);
+        assert.match(response.body, /Some unresolved runs were skipped because required readonly artifacts were unavailable\./);
+        assert.equal(response.body.includes(completedRunId), false);
+        assert.equal(response.body.includes(skippedRunId), false);
+        assert.equal(response.body.includes("EXECUTION_HANDOFF"), false);
+        assertNoUnsafeValues(response.body);
+
+        const rejectedIndex = response.body.indexOf(rejectedRunId);
+        const revisionIndex = response.body.indexOf(revisionRunId);
+        const blockedIndex = response.body.indexOf(blockedRunId);
+        const holdIndex = response.body.indexOf(holdRunId);
+        assert.notEqual(rejectedIndex, -1);
+        assert.notEqual(revisionIndex, -1);
+        assert.notEqual(blockedIndex, -1);
+        assert.notEqual(holdIndex, -1);
+        assert.equal(rejectedIndex < revisionIndex, true);
+        assert.equal(revisionIndex < blockedIndex, true);
+        assert.equal(blockedIndex < holdIndex, true);
+      },
+    );
+  },
+);
+
+test(
+  "artifacts, evidence, and decision-debt routes return safe empty states when no review-pack artifacts exist",
   { concurrency: false },
   async () => {
     await withEmptyViewerApp(async ({ port }) => {
@@ -504,6 +724,15 @@ test(
       });
       assert.equal(evidenceResponse.statusCode, 200);
       assert.match(evidenceResponse.body, /No recorded evidence references are currently available\./);
+
+      const decisionDebtResponse = await requestWithHostHeader({
+        host: "127.0.0.1",
+        port,
+        path: "/console/decision-debt",
+        hostHeader: "127.0.0.1",
+      });
+      assert.equal(decisionDebtResponse.statusCode, 200);
+      assert.match(decisionDebtResponse.body, /No unresolved route artifacts are currently available for readonly visibility\./);
     });
   },
 );
@@ -513,7 +742,7 @@ test(
   { concurrency: false },
   async () => {
     await withViewerApp(async ({ port }) => {
-      for (const route of ["/console", "/console/runs", "/console/gates", "/console/artifacts", "/console/evidence"]) {
+      for (const route of ["/console", "/console/runs", "/console/gates", "/console/artifacts", "/console/evidence", "/console/decision-debt"]) {
         const nonLocalResponse = await requestWithHostHeader({
           host: "127.0.0.1",
           port,

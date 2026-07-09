@@ -14,6 +14,7 @@ import {
 } from "./status.js";
 import {
   renderArtifactsPage,
+  renderDecisionDebtPage,
   renderEvidencePage,
   renderGatesPage,
   renderRunDetailPage,
@@ -284,6 +285,10 @@ export function createReadonlyApp(
 
   app.get("/console/evidence", async (req: Request, res: Response) => {
     await sendRenderedViewerPage(req, res, async () => await renderEvidencePage());
+  });
+
+  app.get("/console/decision-debt", async (req: Request, res: Response) => {
+    await sendRenderedViewerPage(req, res, async () => await renderDecisionDebtPage());
   });
 
   app.get("/health", (_req: Request, res: Response) => {

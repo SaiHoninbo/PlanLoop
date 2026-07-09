@@ -307,15 +307,26 @@ Rules:
 
 ### `/console/decision-debt`
 
-- purpose: preserve readonly visibility into blockers, unresolved decisions,
-  and follow-up references
-- stable readonly data source: final-report traceability artifacts,
-  decision-debt references, gate artifacts, and bounded follow-up artifacts
+- purpose: preserve readonly unresolved-route visibility over existing
+  orchestrator artifacts only
+- `FOLLOWUP` in this lane means UI visibility follow-up only. It does not
+  authorize a follow-up artifact model, decision-debt schema, queue,
+  resolver, owner, or lifecycle state.
+- stable readonly data source: existing run artifacts only:
+  `codex-plan-review-summary.json`, `codex-plan-review-decision.json`,
+  `codex-plan-review-handoff.json`, and canonical downstream unresolved route
+  artifacts
 - directly rendered fields:
   - blocker labels
   - unresolved decision summaries
   - follow-up references
   - affected gate names
+- accepted unresolved route types are exactly:
+  - `HOLD_PATH`
+  - `BLOCKED_PATH`
+  - `REVISION_PATH`
+  - `REJECTED_PATH`
+- `EXECUTION_HANDOFF` must remain excluded
 - derived summary fields:
   - bounded blocker-type labels
   - bounded follow-up status labels
@@ -324,12 +335,24 @@ Rules:
   - auto-approval
   - auto-dismissal
   - execution continuation trigger
+- bounded markdown extraction rules:
+  - read only the first safe intro paragraph or explicit `route_reason`
+    snapshot
+  - do not parse arbitrary markdown sections as semantic state
+  - do not infer missing blocker, owner, resolver, status, lifecycle, queue
+    position, authority, or execution eligibility
 - non-authorization wording: visibility only; no mutation, no auto-resolution,
-  and no silent state normalization
+  and no silent state normalization; this route does not create or formalize a
+  decision-debt artifact schema
 - redaction requirements: display references and bounded summaries only; do not
   surface raw local implementation notes with sensitive machine-local detail
+- missing artifact handling:
+  - runs missing required readonly artifacts may be skipped
+  - a bounded skipped-count note may be shown
+  - do not expose paths or attempt repair
 - stop conditions: stop if the route requires queue mutation, execution
-  continuation, hidden governance state, or auto-dismissal logic
+  continuation, hidden governance state, auto-dismissal logic, new schema, or
+  arbitrary filesystem discovery
 
 ## Render Shape Policy
 

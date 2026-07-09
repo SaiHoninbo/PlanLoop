@@ -246,8 +246,11 @@ Safety boundary:
 
 Purpose:
 
-- show readonly blocker and unresolved decision summaries
-- preserve follow-up visibility for deferred governance or implementation work
+- show readonly unresolved-route visibility over existing orchestrator
+  artifacts only
+- `FOLLOWUP` in this lane means UI visibility follow-up only. It does not
+  authorize a follow-up artifact model, decision-debt schema, queue,
+  resolver, owner, or lifecycle state.
 
 Allowed readonly data:
 
@@ -255,6 +258,11 @@ Allowed readonly data:
 - unresolved decision summaries
 - follow-up references
 - affected gate names
+- accepted unresolved route types only:
+  - `HOLD_PATH`
+  - `BLOCKED_PATH`
+  - `REVISION_PATH`
+  - `REJECTED_PATH`
 
 Forbidden data/actions:
 
@@ -262,17 +270,18 @@ Forbidden data/actions:
 - auto-approval
 - auto-dismissal
 - execution continuation trigger
+- `EXECUTION_HANDOFF`
 
 Dependencies:
 
-- existing decision-debt / final-report traceability conventions
-- future follow-up queue planning
+- existing unresolved-route artifacts only
 
 Safety boundary:
 
 - visibility only
 - no mutation
 - no silent state normalization
+- does not create or formalize a decision-debt artifact schema
 
 ## Global Level 1 Non-Goals
 

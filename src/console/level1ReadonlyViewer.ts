@@ -52,6 +52,20 @@ interface EvidenceSummary {
   boundedSummary: string;
 }
 
+interface DecisionDebtSummary {
+  runId: string;
+  createdAt: string;
+  blockerLabel: string;
+  unresolvedDecisionSummary: string;
+  followUpReference: string;
+  affectedGateName: string;
+}
+
+interface DecisionDebtCollection {
+  entries: DecisionDebtSummary[];
+  skippedCount: number;
+}
+
 const TIMESTAMP_RUN_ID_PATTERN = /^\d{8}T\d{6}Z-[0-9a-f]{8}$/i;
 const FORBIDDEN_RUN_ID_PATTERN = /[\/\\\0]|(?:^|[.-])\.\.(?:[.-]|$)|%2f|%5c|%2e%2e/i;
 const SENSITIVE_VALUE_PATTERNS = [
@@ -82,6 +96,12 @@ const EVIDENCE_BOUNDARY_LINE_PREFIXES = [
   "This file reports declared execution closeout scope only when a final report is explicitly supplied.",
   "It does not infer changed source files from planning or handoff artifacts alone.",
 ] as const;
+const UNRESOLVED_ROUTE_FILE_NAMES = {
+  HOLD_PATH: "hold-path.md",
+  BLOCKED_PATH: "blocked-path.md",
+  REVISION_PATH: "revision-request.md",
+  REJECTED_PATH: "rejected-path.md",
+} as const;
 
 function escapeHtml(value: string): string {
   return value
@@ -240,6 +260,31 @@ function extractBoundedLines(markdown: string | null, prefixes: readonly string[
   }
 
   return matchedLines.join(" ");
+}
+
+function extractFirstSafeParagraph(markdown: string | null): string {
+  if (!markdown) {
+    return "unavailable";
+  }
+
+  const paragraphs = markdown
+    .split(/\n\s*\n/)
+    .map(section => section.trim())
+    .filter(Boolean);
+
+  for (const paragraph of paragraphs) {
+    if (paragraph.startsWith("#") || paragraph.startsWith("run_id:") || paragraph.startsWith("## ")) {
+      continue;
+    }
+
+    if (paragraph.includes("\n")) {
+      continue;
+    }
+
+    return paragraph;
+  }
+
+  return "unavailable";
 }
 
 async function statExists(filePath: string): Promise<boolean> {
@@ -614,6 +659,113 @@ async function buildEvidenceSummary(runId: string): Promise<EvidenceSummary | nu
   };
 }
 
+function getCanonicalUnresolvedRouteFileName(routeType: string): string | null {
+  return routeType in UNRESOLVED_ROUTE_FILE_NAMES
+    ? UNRESOLVED_ROUTE_FILE_NAMES[routeType as keyof typeof UNRESOLVED_ROUTE_FILE_NAMES]
+    : null;
+}
+
+function mapRouteTypeToBlockerLabel(routeType: string): string {
+  switch (routeType) {
+    case "HOLD_PATH":
+      return "hold";
+    case "BLOCKED_PATH":
+      return "blocked";
+    case "REVISION_PATH":
+      return "revision";
+    case "REJECTED_PATH":
+      return "rejected";
+    default:
+      return "unavailable";
+  }
+}
+
+async function buildDecisionDebtSummary(runId: string): Promise<DecisionDebtSummary | "skip" | null> {
+  if (!isSafeRunId(runId)) {
+    return null;
+  }
+
+  const runDir = safeJoin(getRunsRoot(), runId);
+  if (!runDir) {
+    return null;
+  }
+
+  let runDirStat;
+  try {
+    runDirStat = await fs.stat(runDir);
+  } catch {
+    return null;
+  }
+
+  if (!runDirStat.isDirectory()) {
+    return null;
+  }
+
+  const [reviewSummary, decision, handoff] = await Promise.all([
+    readOptionalJsonRecord(path.join(runDir, "codex-plan-review-summary.json")),
+    readOptionalJsonRecord(path.join(runDir, "codex-plan-review-decision.json")),
+    readOptionalJsonRecord(path.join(runDir, "codex-plan-review-handoff.json")),
+  ]);
+
+  if (!reviewSummary || !decision || !handoff) {
+    return "skip";
+  }
+
+  const routeType = typeof handoff.route_type === "string" ? handoff.route_type : null;
+  if (!routeType) {
+    return "skip";
+  }
+
+  const downstreamFileName = getCanonicalUnresolvedRouteFileName(routeType);
+  if (!downstreamFileName) {
+    return null;
+  }
+
+  const downstreamMarkdown = await readOptionalText(path.join(runDir, downstreamFileName));
+  if (!downstreamMarkdown) {
+    return "skip";
+  }
+
+  const recommendedNextGate =
+    typeof decision.recommended_next_gate === "string"
+      ? decision.recommended_next_gate
+      : typeof reviewSummary.recommended_next_gate === "string"
+        ? reviewSummary.recommended_next_gate
+        : null;
+  const routeReason = typeof handoff.route_reason === "string" ? handoff.route_reason : null;
+  const summaryParagraph = extractFirstSafeParagraph(downstreamMarkdown);
+  const unresolvedDecisionSummary = summaryParagraph !== "unavailable" ? summaryParagraph : routeReason;
+
+  return {
+    runId,
+    createdAt: parseTimestampFromRunId(runId),
+    blockerLabel: mapRouteTypeToBlockerLabel(routeType),
+    unresolvedDecisionSummary: redactValue(unresolvedDecisionSummary),
+    followUpReference: redactValue(recommendedNextGate),
+    affectedGateName: redactValue(recommendedNextGate),
+  };
+}
+
+async function collectDecisionDebtSummaries(): Promise<DecisionDebtCollection> {
+  const runIds = await listDirectoryNames(getRunsRoot());
+  const results = await Promise.all(runIds.map(runId => buildDecisionDebtSummary(runId)));
+  const entries: DecisionDebtSummary[] = [];
+  let skippedCount = 0;
+
+  for (const result of results) {
+    if (result === "skip") {
+      skippedCount += 1;
+      continue;
+    }
+
+    if (result) {
+      entries.push(result);
+    }
+  }
+
+  return { entries, skippedCount };
+}
+
 function renderPage(input: {
   title: string;
   eyebrow: string;
@@ -732,6 +884,21 @@ function renderEvidenceSummaryCard(summary: EvidenceSummary): string {
     `          <div><dt>Closeout Evidence</dt><dd>${toDisplayValue(summary.closeoutEvidence)}</dd></div>`,
     "        </dl>",
     `        <p><strong>Bounded summary:</strong> ${toDisplayValue(summary.boundedSummary)}</p>`,
+    "      </section>",
+  ].join("\n");
+}
+
+function renderDecisionDebtSummaryCard(summary: DecisionDebtSummary): string {
+  return [
+    '      <section class="panel">',
+    `        <h2><code>${escapeHtml(summary.runId)}</code></h2>`,
+    '        <dl class="meta">',
+    `          <div><dt>Created</dt><dd>${toDisplayValue(summary.createdAt)}</dd></div>`,
+    `          <div><dt>Blocker Label</dt><dd>${toDisplayValue(summary.blockerLabel)}</dd></div>`,
+    `          <div><dt>Follow-Up Reference</dt><dd>${toDisplayValue(summary.followUpReference)}</dd></div>`,
+    `          <div><dt>Affected Gate</dt><dd>${toDisplayValue(summary.affectedGateName)}</dd></div>`,
+    "        </dl>",
+    `        <p><strong>Unresolved summary:</strong> ${toDisplayValue(summary.unresolvedDecisionSummary)}</p>`,
     "      </section>",
   ].join("\n");
 }
@@ -891,6 +1058,27 @@ export async function renderEvidencePage(): Promise<RenderedViewerPage> {
       eyebrow: "Protected internal evidence viewer",
       lede: "A bounded readonly evidence summary derived from recorded review-pack artifacts.",
       notice: "This is recorded evidence review only. It does not synthesize PASS, certify live repo truth, or authorize gate changes.",
+      body,
+    }),
+  };
+}
+
+export async function renderDecisionDebtPage(): Promise<RenderedViewerPage> {
+  const { entries, skippedCount } = await collectDecisionDebtSummaries();
+  const skippedNote = skippedCount > 0
+    ? '<section class="panel"><p>Some unresolved runs were skipped because required readonly artifacts were unavailable.</p></section>'
+    : "";
+  const body = entries.length === 0
+    ? `${skippedNote}<section class="panel"><p class="empty">No unresolved route artifacts are currently available for readonly visibility.</p></section>`
+    : `${skippedNote}<div class="panel-grid">\n${entries.map(entry => renderDecisionDebtSummaryCard(entry)).join("\n")}\n    </div>`;
+
+  return {
+    statusCode: 200,
+    html: renderPage({
+      title: "Level 1 Readonly Decision Debt",
+      eyebrow: "Protected internal unresolved-route viewer",
+      lede: "A readonly unresolved-route visibility surface over existing orchestrator artifacts only.",
+      notice: "This page is a readonly visibility surface over existing unresolved route artifacts. It does not authorize execution, mutation, dismissal, resolution, queue processing, or continuation of any gate. It does not create or formalize a decision-debt artifact schema.",
       body,
     }),
   };
