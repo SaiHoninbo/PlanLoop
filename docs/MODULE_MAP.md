@@ -245,6 +245,14 @@
 - 主要輸出：`repo-truth.md`、`repo-tree.txt`、`safe-files-index.json`、`full-repo-context-part-*.md`、`excluded-files.md`、`sensitive-paths-blocked.md`、`bootstrap-summary.md`
 - 邊界：這是 GPT-initiated Step 0 bootstrap artifact，不是 implementation authorization，不是 MCP public API change，不是 target repo governance enforcement，也不是 cross-repo execution
 
+#### Execution mode selector
+
+- 檔案：`src/orchestrator/executionModeSelector.ts`、`src/orchestrator/executionModeSelectorCli.ts`
+- 責任：產出 `execution-mode-decision.md`，把 request 與既有 planning artifact 收斂成一個 deterministic execution mode suggestion
+- 主要輸入：`request.md`、optional `repo-adapter-profile.md`、optional `cross-repo-acceleration-candidate-pack.md`、optional repo visibility summary、optional risk inputs / stop conditions
+- 主要輸出：`execution-mode-decision.md`
+- 邊界：這是 suggestion artifact，不是 authorization，不是 live repo truth，不是 target repo governance enforcement，也不是 cross-repo execution；Codex 仍需在 target repo 內重新驗證選定 mode
+
 ### 模組邊界
 
 - orchestrator 依賴 markdown / JSON artifact 契約運作
