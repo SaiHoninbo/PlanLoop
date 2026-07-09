@@ -2,13 +2,7 @@
 
 set -euo pipefail
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-RUNTIME_DIR="$ROOT_DIR/.mcp-runtime"
-SERVER_LOG="$RUNTIME_DIR/server.log"
-SERVER_PID_FILE="$RUNTIME_DIR/server.pid"
-TUNNEL_LOG="$RUNTIME_DIR/cloudflared.log"
-TUNNEL_PID_FILE="$RUNTIME_DIR/cloudflared.pid"
-URL_FILE="$RUNTIME_DIR/connector-url.txt"
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/runtime-common.sh"
 
 ROOT_PATH="${ROOT_PATH:-$HOME/mcp-test}"
 PORT="${PORT:-8787}"
@@ -70,46 +64,14 @@ require_command() {
 
 require_command curl
 require_command lsof
-require_command cloudflared
-require_command node
+find_cloudflared_bin >/dev/null
+find_node_bin >/dev/null
 require_command npm
 
 if [[ ! -d "$ROOT_PATH" ]]; then
   echo "Root path does not exist: $ROOT_PATH" >&2
   exit 1
 fi
-
-is_pid_running() {
-  local pid="$1"
-  kill -0 "$pid" >/dev/null 2>&1
-}
-
-stop_pid_file() {
-  local pid_file="$1"
-  local label="$2"
-
-  if [[ ! -f "$pid_file" ]]; then
-    return 0
-  fi
-
-  local pid
-  pid="$(cat "$pid_file")"
-  if [[ -n "$pid" ]] && is_pid_running "$pid"; then
-    kill "$pid" >/dev/null 2>&1 || true
-    for _ in {1..20}; do
-      if ! is_pid_running "$pid"; then
-        break
-      fi
-      sleep 0.5
-    done
-    if is_pid_running "$pid"; then
-      kill -9 "$pid" >/dev/null 2>&1 || true
-    fi
-    echo "Stopped $label (pid $pid)."
-  fi
-
-  rm -f "$pid_file"
-}
 
 find_listener_pid() {
   lsof -tiTCP:"$PORT" -sTCP:LISTEN 2>/dev/null | head -n 1
@@ -154,7 +116,7 @@ restart_server_if_needed() {
     return 0
   fi
 
-  stop_pid_file "$SERVER_PID_FILE" "MCP server"
+  stop_launchctl_job "$SERVER_LAUNCHD_LABEL" "$SERVER_PID_FILE" "MCP server"
 
   local listener_pid
   listener_pid="$(find_listener_pid || true)"
@@ -177,14 +139,18 @@ restart_server_if_needed() {
   ensure_build
 
   echo "Starting MCP server on $local_mcp_url"
-  : > "$SERVER_LOG"
-  (
-    cd "$ROOT_DIR"
-    nohup node dist/index.js --root "$ROOT_PATH" --port "$PORT" --host "$HOST" >"$SERVER_LOG" 2>&1 &
-    echo $! > "$SERVER_PID_FILE"
-  )
+  submit_launchctl_job \
+    "$SERVER_LAUNCHD_LABEL" \
+    "$SERVER_LOG" \
+    "$SERVER_LOG" \
+    "$(find_node_bin)" \
+    "$ROOT_DIR/dist/index.js" \
+    --root "$ROOT_PATH" \
+    --port "$PORT" \
+    --host "$HOST"
 
   wait_for_health
+  write_pid_file_for_label "$SERVER_LAUNCHD_LABEL" "$SERVER_PID_FILE" || true
   echo "MCP server is healthy."
 }
 
@@ -197,13 +163,19 @@ extract_tunnel_url() {
 }
 
 restart_tunnel() {
-  stop_pid_file "$TUNNEL_PID_FILE" "Cloudflare tunnel"
+  stop_launchctl_job "$TUNNEL_LAUNCHD_LABEL" "$TUNNEL_PID_FILE" "Cloudflare tunnel"
   rm -f "$URL_FILE"
 
   echo "Starting Cloudflare tunnel for $local_mcp_url" >&2
-  : > "$TUNNEL_LOG"
-  nohup cloudflared tunnel --url "http://$HOST:$PORT" --no-autoupdate >"$TUNNEL_LOG" 2>&1 &
-  echo $! > "$TUNNEL_PID_FILE"
+  submit_launchctl_job \
+    "$TUNNEL_LAUNCHD_LABEL" \
+    "$TUNNEL_LOG" \
+    "$TUNNEL_LOG" \
+    "$(find_cloudflared_bin)" \
+    tunnel \
+    --url "http://$HOST:$PORT" \
+    --no-autoupdate
+  write_pid_file_for_label "$TUNNEL_LAUNCHD_LABEL" "$TUNNEL_PID_FILE" || true
 
   for _ in {1..60}; do
     local url
@@ -214,9 +186,7 @@ restart_tunnel() {
       return 0
     fi
 
-    local pid
-    pid="$(cat "$TUNNEL_PID_FILE")"
-    if ! is_pid_running "$pid"; then
+    if ! launchctl_job_running "$TUNNEL_LAUNCHD_LABEL"; then
       echo "Cloudflare tunnel exited unexpectedly." >&2
       tail -n 60 "$TUNNEL_LOG" >&2 || true
       exit 1

@@ -2,9 +2,8 @@
 
 set -euo pipefail
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/runtime-common.sh"
 FIXED_URL="https://mcp.foodiebro.tech/mcp"
-TUNNEL_MATCH="cloudflared tunnel run|cloudflared tunnel --config .*cloudflared/config.yml run"
 
 pause_and_exit() {
   local code="${1:-0}"
@@ -49,11 +48,11 @@ use_copied_repo() {
   echo
   echo "Checking whether the named tunnel needs to be started..."
 
-  if pgrep -f "$TUNNEL_MATCH" >/dev/null 2>&1; then
+  if tunnel_job_running; then
     echo "Named tunnel is already running."
   else
-    echo "Starting named tunnel in the background..."
-    nohup "$ROOT_DIR/scripts/run-named-tunnel.sh" >/tmp/llm-mcp-named-tunnel.log 2>&1 &
+    echo "Starting named tunnel via launchctl..."
+    start_named_tunnel_job
     sleep 2
   fi
 

@@ -2,11 +2,10 @@
 
 set -euo pipefail
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/runtime-common.sh"
 CONFIG_PATH="${CLOUDFLARED_CONFIG:-$ROOT_DIR/cloudflared/config.yml}"
 TOKEN_PATH="${CLOUDFLARE_TUNNEL_TOKEN_FILE:-$ROOT_DIR/cloudflared/tunnel-token.txt}"
 FIXED_URL="https://mcp.foodiebro.tech/mcp"
-TUNNEL_MATCH="cloudflared tunnel run"
 
 print_missing_config_help() {
   cat <<EOF
@@ -14,7 +13,7 @@ print_missing_config_help() {
 
 優先建議使用 token 模式：
 1. 在 Cloudflare Zero Trust 的 mcp-local 頁面按 Add a connector
-2. 取得 cloudflared tunnel run --token ... 裡的 token
+2. 準備一個 tunnel token file
 3. 將 token 存到：
    $TOKEN_PATH
 
@@ -28,7 +27,7 @@ print_missing_config_help() {
 EOF
 }
 
-if ! command -v cloudflared >/dev/null 2>&1; then
+if ! find_cloudflared_bin >/dev/null; then
   echo "Missing required command: cloudflared" >&2
   exit 1
 fi
@@ -59,11 +58,11 @@ echo "Validating named tunnel config..."
 (cd "$ROOT_DIR" && ./scripts/validate-named-tunnel.sh)
 
 echo
-if pgrep -f "$TUNNEL_MATCH" >/dev/null 2>&1; then
+if tunnel_job_running; then
   echo "Named tunnel is already running."
 else
-  echo "Starting named tunnel in the background..."
-  nohup "$ROOT_DIR/scripts/run-named-tunnel.sh" >/tmp/llm-mcp-named-tunnel.log 2>&1 &
+  echo "Starting named tunnel via launchctl..."
+  start_named_tunnel_job
   sleep 2
 fi
 

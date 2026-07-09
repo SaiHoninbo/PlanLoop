@@ -2,12 +2,10 @@
 
 set -euo pipefail
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/runtime-common.sh"
 CONFIG_PATH="${MCP_ROOTS_FILE:-$ROOT_DIR/mcp-roots.conf}"
-RUNTIME_DIR="$ROOT_DIR/.mcp-runtime"
 DEFAULT_TUNNEL_URL="https://mcp.foodiebro.tech/mcp"
 HEALTH_URL="http://127.0.0.1:8787/health"
-TUNNEL_MATCH="cloudflared tunnel run|cloudflared tunnel --config .*cloudflared/config.yml run"
 
 ensure_config() {
   if [[ ! -f "$CONFIG_PATH" ]]; then
@@ -217,7 +215,7 @@ start_server() {
 }
 
 tunnel_running() {
-  pgrep -f "$TUNNEL_MATCH" >/dev/null 2>&1
+  tunnel_job_running
 }
 
 start_named_tunnel() {
@@ -228,8 +226,8 @@ start_named_tunnel() {
     return 0
   fi
 
-  echo "正在背景啟動 named tunnel..."
-  nohup "$ROOT_DIR/scripts/run-named-tunnel.sh" >/tmp/llm-mcp-named-tunnel.log 2>&1 &
+  echo "正在用 launchctl 啟動 named tunnel..."
+  start_named_tunnel_job
   sleep 2
   echo "已送出 named tunnel 啟動。"
 }
@@ -243,6 +241,11 @@ restart_named_tunnel() {
 start_server_and_tunnel() {
   echo "正在啟動固定網址模式..."
   (cd "$ROOT_DIR" && ./scripts/start-fixed-url.sh)
+}
+
+stop_server_and_tunnel() {
+  echo "正在停止 MCP server 與 tunnel..."
+  (cd "$ROOT_DIR" && ./scripts/stop-tunnel.sh)
 }
 
 open_config_in_editor() {
@@ -280,18 +283,24 @@ show_health_status() {
 
 show_menu() {
   cat <<EOF
-1. 啟動全部常用 repo
-2. 啟動固定網址（repo + tunnel）
-3. 顯示目前 repo 清單
-4. 從剪貼簿加入 repo
-5. 手動輸入路徑加入 repo
-6. 刪除 repo
-7. 用 TextEdit 編輯設定檔
-8. 重啟 tunnel
-9. 顯示 connector URL
-10. 健康檢查
-11. 用剪貼簿路徑切換 root 並啟動
-12. 離開
+[常用]
+1. 啟動固定網址（repo + tunnel）
+2. 健康檢查
+3. 顯示 connector URL
+4. 用剪貼簿路徑切換 root 並啟動
+5. 停止 MCP + tunnel
+6. 重啟 tunnel
+
+[Repo 管理]
+7. 顯示目前 repo 清單
+8. 從剪貼簿加入 repo
+9. 手動輸入路徑加入 repo
+10. 刪除 repo
+11. 用 TextEdit 編輯設定檔
+
+[進階]
+12. 啟動全部常用 repo
+13. 離開
 EOF
 }
 
@@ -307,42 +316,45 @@ main() {
     print_header
     show_menu
     echo
-    read -r -p "請選擇 [1-12]: " choice
+    read -r -p "請選擇 [1-13]: " choice
     case "$choice" in
       1)
-        start_server
-        ;;
-      2)
         start_server_and_tunnel
         ;;
-      3)
-        list_roots
-        ;;
-      4)
-        add_repo_from_clipboard
-        ;;
-      5)
-        add_repo_manually
-        ;;
-      6)
-        remove_repo
-        ;;
-      7)
-        open_config_in_editor
-        ;;
-      8)
-        restart_named_tunnel
-        ;;
-      9)
-        show_connector_url
-        ;;
-      10)
+      2)
         show_health_status
         ;;
-      11)
+      3)
+        show_connector_url
+        ;;
+      4)
         switch_to_copied_repo_and_tunnel
         ;;
+      5)
+        stop_server_and_tunnel
+        ;;
+      6)
+        restart_named_tunnel
+        ;;
+      7)
+        list_roots
+        ;;
+      8)
+        add_repo_from_clipboard
+        ;;
+      9)
+        add_repo_manually
+        ;;
+      10)
+        remove_repo
+        ;;
+      11)
+        open_config_in_editor
+        ;;
       12)
+        start_server
+        ;;
+      13)
         exit 0
         ;;
       *)

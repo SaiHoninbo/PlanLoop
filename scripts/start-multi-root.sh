@@ -2,11 +2,7 @@
 
 set -euo pipefail
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-RUNTIME_DIR="$ROOT_DIR/.mcp-runtime"
-SERVER_LOG="$RUNTIME_DIR/server.log"
-SERVER_PID_FILE="$RUNTIME_DIR/server.pid"
-CURRENT_ROOTS_FILE="$RUNTIME_DIR/current-roots.txt"
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/runtime-common.sh"
 
 PORT="${PORT:-8787}"
 HOST="${HOST:-127.0.0.1}"
@@ -80,35 +76,6 @@ if [[ ! -f "$ROOT_DIR/dist/index.js" ]]; then
   (cd "$ROOT_DIR" && npm run build)
 fi
 
-is_pid_running() {
-  local pid="$1"
-  kill -0 "$pid" >/dev/null 2>&1
-}
-
-stop_pid_file() {
-  if [[ ! -f "$SERVER_PID_FILE" ]]; then
-    return 0
-  fi
-
-  local pid
-  pid="$(cat "$SERVER_PID_FILE")"
-  if [[ -n "$pid" ]] && is_pid_running "$pid"; then
-    kill "$pid" >/dev/null 2>&1 || true
-    for _ in {1..20}; do
-      if ! is_pid_running "$pid"; then
-        break
-      fi
-      sleep 0.5
-    done
-    if is_pid_running "$pid"; then
-      kill -9 "$pid" >/dev/null 2>&1 || true
-    fi
-    echo "Stopped existing MCP server (pid $pid)."
-  fi
-
-  rm -f "$SERVER_PID_FILE"
-}
-
 wait_for_health() {
   local health_url="http://$HOST:$PORT/health"
   for _ in {1..40}; do
@@ -145,18 +112,24 @@ for mapping in "${ROOT_MAPPINGS[@]}"; do
   SERVER_ARGS+=("--root-map" "$mapping")
 done
 
-stop_pid_file
+stop_launchctl_job "$SERVER_LAUNCHD_LABEL" "$SERVER_PID_FILE" "MCP server"
 
 echo "Starting MCP server with roots:"
 printf '  - %s\n' "${ROOT_MAPPINGS[@]}"
 : > "$SERVER_LOG"
+NODE_BIN="$(find_node_bin)"
 (
-  cd "$ROOT_DIR"
-  nohup node "${SERVER_ARGS[@]}" >"$SERVER_LOG" 2>&1 &
-  echo $! > "$SERVER_PID_FILE"
+  submit_launchctl_job \
+    "$SERVER_LAUNCHD_LABEL" \
+    "$SERVER_LOG" \
+    "$SERVER_LOG" \
+    "$NODE_BIN" \
+    "$ROOT_DIR/${SERVER_ARGS[0]}" \
+    "${SERVER_ARGS[@]:1}"
 )
 
 wait_for_health
+write_pid_file_for_label "$SERVER_LAUNCHD_LABEL" "$SERVER_PID_FILE" || true
 printf '%s\n' "${ROOT_MAPPINGS[@]}" > "$CURRENT_ROOTS_FILE"
 
 cat <<EOF
