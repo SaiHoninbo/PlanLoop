@@ -102,8 +102,14 @@ It summarizes declared closure facts such as:
 - browser evidence status
 - next recommendation changes
 
+When declared in a closeout, token / efficiency evidence may also be
+summarized for future acceleration analysis. Such evidence may include actual
+Codex token usage, estimated Codex-only baseline tokens, elapsed time, rework
+counts, and confidence markers.
+
 If a field is missing in the closure record, the summary should say it was not
-declared rather than inventing it.
+declared rather than inventing it. This remains feedback evidence only, not
+routing authority or live repo truth.
 
 ## Pattern Library
 

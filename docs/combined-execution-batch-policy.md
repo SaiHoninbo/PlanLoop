@@ -155,6 +155,13 @@ Minimum combined-batch evidence should include:
 - `push_result`
 - `remote_alignment_result`
 
+When declared by a lane, final reports may also include
+`Token / Efficiency Evidence` as bounded closeout evidence. This evidence may
+record actual Codex token usage, estimated Codex-only baseline tokens, elapsed
+time, rework counts, and confidence markers. These metrics remain evidence
+only and must not be treated as execution authorization, pricing truth,
+billing truth, or proof of actual Codex-only usage.
+
 The final report remains evidence only. It must not be described as execution
 authorization, Human approval, or a replacement for the execution gate.
 

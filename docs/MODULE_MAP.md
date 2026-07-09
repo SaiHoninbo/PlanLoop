@@ -224,10 +224,18 @@
 #### Execution feedback intake
 
 - 檔案：`src/orchestrator/executionFeedbackIntake.ts`、`src/orchestrator/executionFeedbackIntakeCli.ts`
-- 責任：讀取 Codex closure record，產出 `execution-feedback-summary.md`，把已發生的 narrowing、verification、browser evidence 狀態轉成下一輪 GPT acceleration 的可學習輸入
+- 責任：讀取 Codex closure record，產出 `execution-feedback-summary.md`，把已發生的 narrowing、verification、browser evidence 狀態，以及已宣告的 token / efficiency evidence 轉成下一輪 GPT acceleration 的可學習輸入
 - 主要輸入：`closure.md`
 - 主要輸出：`execution-feedback-summary.md`
 - 邊界：這是 feedback intake，不是 live repo truth 驗證，不覆寫 Codex closure evidence，也不授權 execution
+
+#### Token savings evidence layer
+
+- 檔案：`docs/token-savings-evidence-layer.md`
+- 責任：定義 closeout evidence / execution feedback intake / acceleration traceability 所需的 token savings 與效率 metrics contract、公式、confidence 規則與 aggregate summary contract
+- 主要輸入：lane closeout evidence 欄位、final-report traceability 需求、execution feedback intake 的 declared fields
+- 主要輸出：token savings docs contract，供後續人工 closeout 與未來 calculator implementation 使用
+- 邊界：這是 docs contract only，不是 runtime 功能，不是 CLI implementation，不是 dashboard，也不是 pricing / billing truth
 
 #### Repo adapter profile
 
