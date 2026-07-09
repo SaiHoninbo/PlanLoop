@@ -269,6 +269,14 @@
 - 主要輸出：`pattern-library.md`
 - 邊界：這是 reusable pattern artifact，不是 authorization，不是 live repo truth，不是 target repo governance enforcement，也不是 cross-repo execution；Codex 仍需在 target repo 內依當前 repo truth 做最終判斷
 
+#### Acceleration chain dogfood walkthrough
+
+- 檔案：`docs/acceleration-chain-dogfood-walkthrough.md`
+- 責任：提供完成後 acceleration chain 的 end-to-end 使用 walkthrough，說明 artifact 順序、命名、邊界與 dogfood friction logging
+- 主要輸入：已完成的 acceleration chain capability 與其 CLI 命名
+- 主要輸出：walkthrough 文件本身，供真實 request dogfood 使用
+- 邊界：這是 docs-only dogfood walkthrough，不是新核心模組，不是 target repo governance enforcement，也不是 execution authorization
+
 ### 模組邊界
 
 - orchestrator 依賴 markdown / JSON artifact 契約運作
