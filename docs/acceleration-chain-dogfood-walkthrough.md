@@ -107,6 +107,13 @@ Typical optional inputs:
 - `--acceleration-candidate-pack cross-repo-acceleration-candidate-pack.md`
 - `--repo-visibility-summary .orchestrator/repo-visibility/<timestamp>/bootstrap-summary.md`
 
+The decision artifact may also include Fast Lane assessment metadata. Fast Lane
+is selector-level guidance only:
+
+- it is not `FAST_IMPLEMENT_VERIFY_COMMIT_PUSH_CLOSE`
+- it maps eligible low-risk work to `COMBINED_IMPLEMENT_VERIFY_COMMIT_PUSH_CLOSE`
+- it does not certify live repo truth
+
 ### 5. Compile Codex execution handoff
 
 ```bash
@@ -191,6 +198,7 @@ The handoff is considered consumable if Codex can read:
 - objective
 - selected candidate mode
 - fallback mode
+- Fast Lane decision and mapping or rejection context
 - allowed-files candidate
 - forbidden scope candidate
 - stop conditions

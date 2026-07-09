@@ -82,13 +82,17 @@ test("runExecutionModeSelectorCli creates an execution mode decision and prints 
         result: "PASS",
         request: "request.md",
         output: "execution-mode-decision.md",
-        selected_mode: "FAST_IMPLEMENT_VERIFY_COMMIT_PUSH_CLOSE",
-        fallback_mode: "COMBINED_IMPLEMENT_VERIFY_COMMIT_PUSH_CLOSE",
+        selected_mode: "COMBINED_IMPLEMENT_VERIFY_COMMIT_PUSH_CLOSE",
+        fallback_mode: "PLAN_THEN_IMPLEMENT",
       });
 
       const generated = await fs.readFile(path.join(tempDir, "execution-mode-decision.md"), "utf8");
       assert.match(generated, /# Execution Mode Decision/);
-      assert.match(generated, /FAST_IMPLEMENT_VERIFY_COMMIT_PUSH_CLOSE/);
+      assert.match(generated, /COMBINED_IMPLEMENT_VERIFY_COMMIT_PUSH_CLOSE/);
+      assert.match(generated, /fast_lane_decision: ELIGIBLE/);
+      assert.match(generated, /fast_lane_mapping: COMBINED_IMPLEMENT_VERIFY_COMMIT_PUSH_CLOSE/);
+      assert.match(generated, /fast_lane_repo_truth_requirement: REQUIRED_AT_EXECUTION_PREFLIGHT/);
+      assert.match(generated, /FAST_IMPLEMENT_VERIFY_COMMIT_PUSH_CLOSE is an existing execution mode/);
       assert.match(generated, /Repo adapter profile: .*repo-adapter-profile\.md/);
       assert.match(generated, /Acceleration candidate pack: .*cross-repo-acceleration-candidate-pack\.md/);
       assert.match(generated, /suggestion artifact only/);
@@ -135,6 +139,9 @@ test("runExecutionModeSelectorCli selects split mode for high-risk inputs", asyn
     const payload = JSON.parse(capture.stdout.join(""));
     assert.equal(payload.selected_mode, "SPLIT_GATE_ONLY_WHEN_NEEDED");
     assert.equal(payload.fallback_mode, "PLAN_THEN_IMPLEMENT");
+    const generated = await fs.readFile(path.join(tempDir, "execution-mode-decision.md"), "utf8");
+    assert.match(generated, /fast_lane_decision: REJECTED/);
+    assert.match(generated, /fast_lane_rejection_code: BLOCKED_FAST_LANE_NOT_ELIGIBLE/);
   });
 });
 
@@ -150,6 +157,33 @@ test("runExecutionModeSelectorCli selects blocked mode only on repo-truth blocke
     assert.equal(exitCode, 0);
     const payload = JSON.parse(capture.stdout.join(""));
     assert.equal(payload.selected_mode, "BLOCKED_ONLY_ON_REAL_REPO_TRUTH_RISK");
+    const generated = await fs.readFile(path.join(tempDir, "execution-mode-decision.md"), "utf8");
+    assert.match(generated, /fast_lane_decision: REJECTED/);
+    assert.match(generated, /fast_lane_rejection_code: BLOCKED_FAST_LANE_NOT_ELIGIBLE/);
+    assert.match(generated, /does not certify live repo truth/i);
+  });
+});
+
+test("runExecutionModeSelectorCli rejects Fast Lane for secret and authority signals", async () => {
+  await withTempDir(async tempDir => {
+    await fs.writeFile(path.join(tempDir, "request.md"), "# Objective\n\nProceed if safe.\n", "utf8");
+    const capture = createIoCapture();
+    const exitCode = await runExecutionModeSelectorCli(
+      [
+        "--request",
+        path.join(tempDir, "request.md"),
+        "--risk-input",
+        "secret token tunnel credential filesystem permission execution authority",
+      ],
+      capture.io,
+    );
+
+    assert.equal(exitCode, 0);
+    const payload = JSON.parse(capture.stdout.join(""));
+    assert.equal(payload.selected_mode, "SPLIT_GATE_ONLY_WHEN_NEEDED");
+    const generated = await fs.readFile(path.join(tempDir, "execution-mode-decision.md"), "utf8");
+    assert.match(generated, /fast_lane_decision: REJECTED/);
+    assert.match(generated, /fast_lane_rejection_code: BLOCKED_FAST_LANE_NOT_ELIGIBLE/);
   });
 });
 

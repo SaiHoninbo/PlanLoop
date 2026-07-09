@@ -39,6 +39,10 @@ interface ModeDecision {
   fallbackMode: ExecutionMode;
   decisionReason: string;
   rejectedModes: Array<{ mode: ExecutionMode; reason: string }>;
+  fastLaneDecision: "ELIGIBLE" | "REJECTED";
+  fastLaneMapping: ExecutionMode | "none";
+  fastLaneRejectionCode: "BLOCKED_FAST_LANE_NOT_ELIGIBLE" | "none";
+  fastLaneReason: string;
 }
 
 const DEFAULT_STOP_CONDITIONS = [
@@ -98,11 +102,15 @@ function analyzeModeDecision(allText: string): ModeDecision {
     "remote diverged",
     "repo truth changed",
     "dirty tracked",
+    "dirty tracked files",
     "dirty baseline ambiguity",
+    "dirty baseline",
     "staged files exist unexpectedly",
     "origin/main unavailable",
     "head unavailable",
     "branch unavailable",
+    "unclassified local/operator files",
+    "unclassified local operator files",
   ]);
 
   if (blockedRepoTruth) {
@@ -111,6 +119,11 @@ function analyzeModeDecision(allText: string): ModeDecision {
       fallbackMode: "PLAN_THEN_IMPLEMENT",
       decisionReason:
         "The provided inputs already indicate a real repo-truth blocker. This artifact must recommend blocking rather than pretending planning can continue safely.",
+      fastLaneDecision: "REJECTED",
+      fastLaneMapping: "none",
+      fastLaneRejectionCode: "BLOCKED_FAST_LANE_NOT_ELIGIBLE",
+      fastLaneReason:
+        "Fast Lane is rejected because repo-truth evidence or dirty-baseline safety is not clean enough for a bounded combined closeout.",
       rejectedModes: [
         {
           mode: "FAST_IMPLEMENT_VERIFY_COMMIT_PUSH_CLOSE",
@@ -143,6 +156,12 @@ function analyzeModeDecision(allText: string): ModeDecision {
     "contract change",
     "security-sensitive",
     "security sensitive",
+    "secret",
+    "token",
+    "tunnel",
+    "credential",
+    "filesystem permission",
+    "execution authority",
   ]);
 
   if (splitRisk) {
@@ -151,6 +170,11 @@ function analyzeModeDecision(allText: string): ModeDecision {
       fallbackMode: "PLAN_THEN_IMPLEMENT",
       decisionReason:
         "The inputs include high-risk contract, data, or security signals. The selector should bias toward split execution boundaries rather than force a combined closeout.",
+      fastLaneDecision: "REJECTED",
+      fastLaneMapping: "none",
+      fastLaneRejectionCode: "BLOCKED_FAST_LANE_NOT_ELIGIBLE",
+      fastLaneReason:
+        "Fast Lane is rejected because the slice touches auth, secret, tunnel, authority, filesystem permission, or other security-sensitive surface.",
       rejectedModes: [
         {
           mode: "FAST_IMPLEMENT_VERIFY_COMMIT_PUSH_CLOSE",
@@ -191,6 +215,11 @@ function analyzeModeDecision(allText: string): ModeDecision {
       fallbackMode: "COMBINED_IMPLEMENT_VERIFY_COMMIT_PUSH_CLOSE",
       decisionReason:
         "The inputs suggest scope or boundary ambiguity. The selector should require a short narrowing step before implementation instead of assuming a one-pass batch is already safe.",
+      fastLaneDecision: "REJECTED",
+      fastLaneMapping: "none",
+      fastLaneRejectionCode: "BLOCKED_FAST_LANE_NOT_ELIGIBLE",
+      fastLaneReason:
+        "Fast Lane is rejected because the slice is not yet narrow enough for one bounded combined closeout review.",
       rejectedModes: [
         {
           mode: "FAST_IMPLEMENT_VERIFY_COMMIT_PUSH_CLOSE",
@@ -225,14 +254,20 @@ function analyzeModeDecision(allText: string): ModeDecision {
 
   if (fastSignals) {
     return {
-      selectedMode: "FAST_IMPLEMENT_VERIFY_COMMIT_PUSH_CLOSE",
-      fallbackMode: "COMBINED_IMPLEMENT_VERIFY_COMMIT_PUSH_CLOSE",
+      selectedMode: "COMBINED_IMPLEMENT_VERIFY_COMMIT_PUSH_CLOSE",
+      fallbackMode: "PLAN_THEN_IMPLEMENT",
       decisionReason:
-        "The inputs describe a small, bounded, low-risk slice. The selector can recommend the fastest closeout mode while still preserving repo-local validation.",
+        "The inputs describe a small, bounded, low-risk slice with explicit scope signals. The selector can mark Fast Lane as eligible while still requiring repo-truth evidence at execution preflight.",
+      fastLaneDecision: "ELIGIBLE",
+      fastLaneMapping: "COMBINED_IMPLEMENT_VERIFY_COMMIT_PUSH_CLOSE",
+      fastLaneRejectionCode: "none",
+      fastLaneReason:
+        "Fast Lane is eligible because the slice looks small enough for a single bounded combined closeout review with explicit allowed-files and verification expectations.",
       rejectedModes: [
         {
-          mode: "COMBINED_IMPLEMENT_VERIFY_COMMIT_PUSH_CLOSE",
-          reason: "Rejected as the primary mode because the slice looks even smaller than a typical combined batch.",
+          mode: "FAST_IMPLEMENT_VERIFY_COMMIT_PUSH_CLOSE",
+          reason:
+            "Rejected because Fast Lane is a selector label that maps eligible work to COMBINED_IMPLEMENT_VERIFY_COMMIT_PUSH_CLOSE, not to every fast-looking execution mode.",
         },
         {
           mode: "PLAN_THEN_IMPLEMENT",
@@ -255,6 +290,11 @@ function analyzeModeDecision(allText: string): ModeDecision {
     fallbackMode: "PLAN_THEN_IMPLEMENT",
     decisionReason:
       "The inputs suggest a bounded implementation slice without hard repo-truth blockers or high-risk contract changes. Combined execution is the default recommendation until Codex reruns repo-local validation.",
+    fastLaneDecision: "REJECTED",
+    fastLaneMapping: "none",
+    fastLaneRejectionCode: "BLOCKED_FAST_LANE_NOT_ELIGIBLE",
+    fastLaneReason:
+      "Fast Lane is rejected because the current inputs do not explicitly prove a small enough low-risk slice for one bounded combined closeout review.",
     rejectedModes: [
       {
         mode: "FAST_IMPLEMENT_VERIFY_COMMIT_PUSH_CLOSE",
@@ -323,8 +363,21 @@ function buildExecutionModeDecisionMarkdown(input: {
     "## Fallback Mode",
     input.decision.fallbackMode,
     "",
+    "## Fast Lane Assessment",
+    `fast_lane_decision: ${input.decision.fastLaneDecision}`,
+    "fast_lane_repo_truth_requirement: REQUIRED_AT_EXECUTION_PREFLIGHT",
+    `fast_lane_mapping: ${input.decision.fastLaneMapping}`,
+    `fast_lane_rejection_code: ${input.decision.fastLaneRejectionCode}`,
+    "",
+    "Fast Lane is a selector-level operational label for eligible low-risk combined slices.",
+    "FAST_IMPLEMENT_VERIFY_COMMIT_PUSH_CLOSE is an existing execution mode / closeout shape and is not a synonym for Fast Lane.",
+    "Fast Lane does not certify live repo truth. Repo truth evidence is required at execution preflight.",
+    "",
     "## Decision Reason",
     input.decision.decisionReason,
+    "",
+    "## Fast Lane Reason",
+    input.decision.fastLaneReason,
     "",
     "## Rejected Modes",
     ...rejectedModes,

@@ -38,6 +38,7 @@ The handoff contains at minimum:
 - objective
 - selected candidate mode
 - fallback mode
+- Fast Lane assessment and guidance
 - narrowed allowed-files candidate
 - forbidden scope candidate
 - risk inputs
@@ -52,6 +53,7 @@ This capability:
 - is a handoff artifact only
 - compiles prior planning artifacts into one Codex-facing document
 - reduces repeated manual stitching between planning and execution
+- may carry Fast Lane guidance as selector metadata only
 
 This capability does not:
 
@@ -61,3 +63,25 @@ This capability does not:
 - execute across repos
 
 Codex must still validate target repo state before execution.
+
+## Fast Lane Guidance
+
+When `execution-mode-decision.md` marks Fast Lane as eligible, the compiled
+handoff should preserve:
+
+- `fast_lane_decision: ELIGIBLE`
+- `fast_lane_repo_truth_requirement: REQUIRED_AT_EXECUTION_PREFLIGHT`
+- `fast_lane_mapping: COMBINED_IMPLEMENT_VERIFY_COMMIT_PUSH_CLOSE`
+- the fixed combined closeout checklist:
+  - precheck repo truth
+  - lock allowed files
+  - implement within allowed files only
+  - verify
+  - forbidden diff / scope check
+  - commit
+  - push
+  - final closeout evidence
+
+When Fast Lane is rejected, the handoff should preserve the rejection code and
+fallback guidance without claiming any live repo truth certification or
+execution authority.

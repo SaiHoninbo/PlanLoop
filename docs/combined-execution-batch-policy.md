@@ -35,6 +35,11 @@ The intended rule is:
 for a lane that is already safe to execute inside a narrow, predeclared
 boundary.
 
+Fast Lane is a selector-level operational label for eligible low-risk combined
+slices. It is not a new execution mode, not a new CLI, and not a new artifact.
+When eligible, it maps to `COMBINED_IMPLEMENT_VERIFY_COMMIT_PUSH_CLOSE`.
+Fast Lane is not a synonym for `FAST_IMPLEMENT_VERIFY_COMMIT_PUSH_CLOSE`.
+
 ## Standard Phase Sequence
 
 The standard bounded batch sequence is:
@@ -77,6 +82,10 @@ A combined gate may be used only when all of the following are explicit:
 
 If any of those items is unclear, the lane must be split or blocked rather than
 promoted into a combined closeout.
+
+For Fast Lane usage, `limited` means small enough for a single bounded combined
+closeout review, and the allowed files must be explicitly enumerated before
+implementation.
 
 ## Split-Gate Triggers
 

@@ -66,6 +66,15 @@ test("runCodexHandoffCompilerCli creates a codex execution handoff and prints st
           "## Fallback Mode",
           "PLAN_THEN_IMPLEMENT",
           "",
+          "## Fast Lane Assessment",
+          "fast_lane_decision: ELIGIBLE",
+          "fast_lane_repo_truth_requirement: REQUIRED_AT_EXECUTION_PREFLIGHT",
+          "fast_lane_mapping: COMBINED_IMPLEMENT_VERIFY_COMMIT_PUSH_CLOSE",
+          "fast_lane_rejection_code: none",
+          "",
+          "## Fast Lane Reason",
+          "Fast Lane is eligible because the slice is bounded and low risk.",
+          "",
           "## Risk Inputs",
           "- bounded scope",
           "- exact allowed files",
@@ -112,6 +121,59 @@ test("runCodexHandoffCompilerCli creates a codex execution handoff and prints st
       assert.match(generated, /not live repo truth/);
       assert.match(generated, /no-secret handoff only/);
       assert.match(generated, /must not be used to shuttle secret material/);
+      assert.match(generated, /fast_lane_decision: ELIGIBLE/);
+      assert.match(generated, /fast_lane_mapping: COMBINED_IMPLEMENT_VERIFY_COMMIT_PUSH_CLOSE/);
+      assert.match(generated, /REQUIRED_AT_EXECUTION_PREFLIGHT/);
+      assert.match(generated, /precheck repo truth/);
+      assert.match(generated, /final closeout evidence/);
+    } finally {
+      process.chdir(previousCwd);
+    }
+  });
+});
+
+test("runCodexHandoffCompilerCli includes Fast Lane rejection context and fallback guidance when rejected", async () => {
+  await withTempDir(async tempDir => {
+    const previousCwd = process.cwd();
+    process.chdir(tempDir);
+
+    try {
+      await fs.writeFile(path.join(tempDir, "request.md"), "# Objective\n\nImplement the next bounded slice.\n", "utf8");
+      await fs.writeFile(
+        path.join(tempDir, "execution-mode-decision.md"),
+        [
+          "# Execution Mode Decision",
+          "",
+          "## Selected Candidate Mode",
+          "PLAN_THEN_IMPLEMENT",
+          "",
+          "## Fallback Mode",
+          "COMBINED_IMPLEMENT_VERIFY_COMMIT_PUSH_CLOSE",
+          "",
+          "## Fast Lane Assessment",
+          "fast_lane_decision: REJECTED",
+          "fast_lane_repo_truth_requirement: REQUIRED_AT_EXECUTION_PREFLIGHT",
+          "fast_lane_mapping: none",
+          "fast_lane_rejection_code: BLOCKED_FAST_LANE_NOT_ELIGIBLE",
+          "",
+          "## Fast Lane Reason",
+          "Fast Lane is rejected because the scope is still broad.",
+        ].join("\n"),
+        "utf8",
+      );
+
+      const capture = createIoCapture();
+      const exitCode = await runCodexHandoffCompilerCli(
+        ["--request", "request.md", "--execution-mode-decision", "execution-mode-decision.md"],
+        capture.io,
+      );
+
+      assert.equal(exitCode, 0);
+      const generated = await fs.readFile(path.join(tempDir, "codex-execution-handoff.md"), "utf8");
+      assert.match(generated, /fast_lane_decision: REJECTED/);
+      assert.match(generated, /BLOCKED_FAST_LANE_NOT_ELIGIBLE/);
+      assert.match(generated, /Use safer fallback guidance: COMBINED_IMPLEMENT_VERIFY_COMMIT_PUSH_CLOSE/);
+      assert.doesNotMatch(generated, /certif(y|ies) live repo truth/i);
     } finally {
       process.chdir(previousCwd);
     }
