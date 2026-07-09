@@ -16,6 +16,7 @@
     "orchestrator:feedback-intake": "tsx src/orchestrator/executionFeedbackIntakeCli.ts",
     "orchestrator:cross-repo-pack": "tsx src/orchestrator/crossRepoAccelerationCandidatePackCli.ts",
     "orchestrator:cross-repo-plan": "tsx src/orchestrator/crossRepoExecutionRouterPlanCli.ts",
+    "orchestrator:repo-adapter-profile": "tsx src/orchestrator/repoAdapterProfileCli.ts",
     "orchestrator:verify-artifacts": "tsx src/orchestrator/artifactVerificationCli.ts",
     "orchestrator:review-request": "tsx src/orchestrator/reviewRequestCli.ts",
     "orchestrator:review-import": "tsx src/orchestrator/reviewImportCli.ts",

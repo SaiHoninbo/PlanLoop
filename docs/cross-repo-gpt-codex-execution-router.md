@@ -26,10 +26,11 @@ This is a routing and planning capability, not execution authorization.
 
 ## What The MVP Produces
 
-The MVP now produces two deterministic markdown artifacts:
+The MVP now produces three deterministic markdown artifacts:
 
 - `cross-repo-execution-plan.md`
 - `cross-repo-acceleration-candidate-pack.md`
+- `repo-adapter-profile.md`
 
 The plan artifact records:
 
@@ -68,6 +69,7 @@ Use:
 ```bash
 npm run orchestrator:cross-repo-plan -- --request request.md
 npm run orchestrator:cross-repo-pack -- --request request.md
+npm run orchestrator:repo-adapter-profile -- --repo Pixiu
 ```
 
 Optional flags:
@@ -94,6 +96,7 @@ It does:
 
 - generate a deterministic cross-repo planning artifact
 - generate a deterministic acceleration candidate pack
+- generate a deterministic repo adapter profile
 - frame GPT output as an acceleration candidate
 - require Codex to perform repo-local validation before execution
 - keep actual implementation inside one validated target repo

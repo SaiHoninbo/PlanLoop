@@ -229,6 +229,14 @@
 - 主要輸出：`execution-feedback-summary.md`
 - 邊界：這是 feedback intake，不是 live repo truth 驗證，不覆寫 Codex closure evidence，也不授權 execution
 
+#### Repo adapter profile
+
+- 檔案：`src/orchestrator/repoAdapterProfile.ts`、`src/orchestrator/repoAdapterProfileCli.ts`
+- 責任：產出 `repo-adapter-profile.md`，把單一 target repo 的 routing prior、偏好 mode、常見風險與 verification defaults 整理成可重用 planning artifact
+- 主要輸入：repo 名稱與 optional routing prior / preferred mode / risk / verification default / avoid pattern / Codex reminder
+- 主要輸出：`repo-adapter-profile.md`
+- 邊界：這是 routing prior，不是 live repo truth，不是 target repo governance enforcement，不是 cross-repo execution；Codex 仍需在 target repo 內做 repo-local validation
+
 ### 模組邊界
 
 - orchestrator 依賴 markdown / JSON artifact 契約運作
