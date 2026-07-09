@@ -20,6 +20,7 @@
     "orchestrator:execution-mode-selector": "tsx src/orchestrator/executionModeSelectorCli.ts",
     "orchestrator:pattern-library": "tsx src/orchestrator/patternLibraryCli.ts",
     "orchestrator:repo-adapter-profile": "tsx src/orchestrator/repoAdapterProfileCli.ts",
+    "orchestrator:review-pack-export": "tsx src/orchestrator/reviewPackExportCli.ts",
     "orchestrator:repo-visibility-pack": "tsx src/orchestrator/repoVisibilityPackCli.ts",
     "orchestrator:verify-artifacts": "tsx src/orchestrator/artifactVerificationCli.ts",
     "orchestrator:review-request": "tsx src/orchestrator/reviewRequestCli.ts",
