@@ -269,6 +269,14 @@
 - 主要輸出：`pattern-library.md`
 - 邊界：這是 reusable pattern artifact，不是 authorization，不是 live repo truth，不是 target repo governance enforcement，也不是 cross-repo execution；Codex 仍需在 target repo 內依當前 repo truth 做最終判斷
 
+#### Personal security hardening guide
+
+- 檔案：`docs/personal-security-hardening.md`
+- 責任：定義個人長期使用 GPT to Codex acceleration CLI 的最低安全邊界，特別是 secret denylist、artifact no-secret boundary、以及安全 handoff 消費規則
+- 主要輸入：既有 repo visibility / handoff / pattern artifact 邊界
+- 主要輸出：personal-use hardening guide 與 checklist
+- 邊界：這是 personal-use hardening guidance，不是 enterprise security model，不是 DMG / installer work，也不是 MCP public API change
+
 #### Acceleration chain dogfood walkthrough
 
 - 檔案：`docs/acceleration-chain-dogfood-walkthrough.md`

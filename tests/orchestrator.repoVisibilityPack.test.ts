@@ -59,8 +59,11 @@ async function setupSampleRepo(rootDir: string): Promise<void> {
     fs.writeFile(path.join(rootDir, ".mcp-runtime", "state.txt"), "runtime\n", "utf8"),
     fs.writeFile(path.join(rootDir, ".superpowers", "notes.txt"), "helper\n", "utf8"),
     fs.writeFile(path.join(rootDir, "cloudflared", "tunnel-token.txt"), "secret-token\n", "utf8"),
+    fs.writeFile(path.join(rootDir, "cloudflared", "credentials.json"), '{ "AccountTag": "secret" }\n', "utf8"),
     fs.writeFile(path.join(rootDir, "cloudflared", "config.yml"), "credentials-file: /tmp/secret\n", "utf8"),
     fs.writeFile(path.join(rootDir, ".env.local"), "SECRET=1\n", "utf8"),
+    fs.writeFile(path.join(rootDir, ".npmrc"), "//registry.npmjs.org/:_authToken=secret\n", "utf8"),
+    fs.writeFile(path.join(rootDir, "id_ed25519"), "PRIVATE KEY\n", "utf8"),
     fs.writeFile(path.join(rootDir, "binary.txt"), Buffer.from([0, 1, 2, 3])),
     fs.writeFile(path.join(rootDir, "large.md"), "A".repeat(220 * 1024), "utf8"),
     fs.writeFile(path.join(rootDir, ".orchestrator", "repo-visibility", "old-pack", "context.md"), "old\n", "utf8"),
@@ -127,7 +130,10 @@ test("runRepoVisibilityPackCli creates a pack dir and prints stable JSON", async
         "utf8",
       );
       assert.match(blocked, /cloudflared\/tunnel-token\.txt — blocked: secret path/);
+      assert.match(blocked, /cloudflared\/credentials\.json — blocked: secret path/);
       assert.match(blocked, /\.env\.local — blocked: secret path/);
+      assert.match(blocked, /\.npmrc — blocked: secret path/);
+      assert.match(blocked, /id_ed25519 — blocked: secret path/);
       assert.match(blocked, /escape-link — blocked: symlink escapes repo root/);
 
       const part = await fs.readFile(
@@ -139,6 +145,7 @@ test("runRepoVisibilityPackCli creates a pack dir and prints stable JSON", async
       assert.match(part, /## File: src\/index\.ts/);
       assert.doesNotMatch(part, /node_modules/);
       assert.doesNotMatch(part, /secret-token/);
+      assert.doesNotMatch(part, /_authToken/);
       assert.doesNotMatch(part, /credentials-file/);
 
       const index = JSON.parse(
@@ -149,6 +156,11 @@ test("runRepoVisibilityPackCli creates a pack dir and prints stable JSON", async
         .map((entry: { path: string }) => entry.path);
       assert.ok(includedPaths.includes("src/index.ts"));
       assert.ok(includedPaths.includes("package.json"));
+      const blockedPaths = index.files
+        .filter((entry: { kind: string }) => entry.kind === "blocked")
+        .map((entry: { path: string }) => entry.path);
+      assert.ok(blockedPaths.includes(".npmrc"));
+      assert.ok(blockedPaths.includes("cloudflared/credentials.json"));
     } finally {
       process.chdir(previousCwd);
     }

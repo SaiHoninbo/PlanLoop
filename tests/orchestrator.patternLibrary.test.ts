@@ -121,6 +121,8 @@ test("runPatternLibraryCli creates a pattern library and prints stable JSON", as
       assert.match(generated, /Allowed-files narrowing first/);
       assert.match(generated, /Artifact chain compilation/);
       assert.match(generated, /not authorization/);
+      assert.match(generated, /no-secret pattern artifact only/);
+      assert.match(generated, /must not retain secret material/);
     } finally {
       process.chdir(previousCwd);
     }

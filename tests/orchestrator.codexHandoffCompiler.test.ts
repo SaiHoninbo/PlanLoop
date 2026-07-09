@@ -110,6 +110,8 @@ test("runCodexHandoffCompilerCli creates a codex execution handoff and prints st
       assert.match(generated, /handoff artifact only/);
       assert.match(generated, /not authorization/);
       assert.match(generated, /not live repo truth/);
+      assert.match(generated, /no-secret handoff only/);
+      assert.match(generated, /must not be used to shuttle secret material/);
     } finally {
       process.chdir(previousCwd);
     }

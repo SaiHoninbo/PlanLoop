@@ -43,16 +43,26 @@ const EXCLUDED_PATH_REASONS = new Map<string, string>([
 
 const BLOCKED_PATH_REASONS = new Map<string, string>([
   ["cloudflared/tunnel-token.txt", "secret path"],
+  ["cloudflared/credentials.json", "secret path"],
 ]);
 
 const SENSITIVE_SUFFIX_REASONS = new Map<string, string>([
   [".pem", "secret path"],
   [".key", "secret path"],
   [".p12", "secret path"],
+  [".pfx", "secret path"],
   [".sqlite", "database file"],
   [".db", "database file"],
   [".dump", "dump file"],
   [".zip", "archive file"],
+]);
+
+const SENSITIVE_BASENAME_REASONS = new Map<string, string>([
+  [".npmrc", "secret path"],
+  [".pypirc", "secret path"],
+  [".netrc", "secret path"],
+  ["id_rsa", "secret path"],
+  ["id_ed25519", "secret path"],
 ]);
 
 export interface CreateRepoVisibilityPackInput {
@@ -211,6 +221,10 @@ function classifyStaticPath(relativePath: string, isDirectory: boolean): {
 
   if (basename.startsWith(".env")) {
     return { kind: "blocked", reason: "secret path" };
+  }
+
+  if (SENSITIVE_BASENAME_REASONS.has(basename)) {
+    return { kind: "blocked", reason: SENSITIVE_BASENAME_REASONS.get(basename) ?? "secret path" };
   }
 
   for (const [suffix, reason] of SENSITIVE_SUFFIX_REASONS.entries()) {
@@ -489,6 +503,7 @@ function buildRepoTruthMarkdown(rootPath: string, mode: string, repoTruth: RepoT
     "## Non-Authorization Boundary",
     "This repo visibility pack is read context only.",
     "It does not authorize implementation.",
+    "Secret, credential, and token material must remain blocked or excluded rather than inlined.",
     "Codex still owns live repo truth and execution.",
     "",
   ].join("\n");
@@ -547,6 +562,7 @@ function buildBootstrapSummaryMarkdown(
     "## Non-Authorization Boundary",
     "This repo visibility pack is read context only.",
     "It does not authorize implementation.",
+    "Secret, credential, and token material must remain blocked or excluded rather than inlined.",
     "Codex still owns live repo truth and execution.",
     "",
   ].join("\n");
