@@ -192,6 +192,24 @@ In that case, the report should still distinguish:
 - the last completed phase inside the batch, such as preflight, edit, verify,
   stage, commit, push, or post-push verification
 
+For `COMBINED_IMPLEMENT_VERIFY_COMMIT_PUSH_CLOSE`, the final report should also
+include:
+
+- `batch_mode`
+- `batch_completed_without_stop_condition`
+- `halt_phase`
+- `last_completed_phase`
+- `repo_truth_precheck_result`
+- `scope_check_before_stage_result`
+- `scope_check_after_stage_result`
+- `verification_result`
+- `commit_result`
+- `push_result`
+- `remote_alignment_result`
+
+If a stop condition occurs, the report must stop at the last completed phase
+and must not claim lane close success.
+
 Bounded batch closeout does not turn the final report into execution
 authorization or lane closeout authority. It remains evidence about what
 happened inside the approved boundary.

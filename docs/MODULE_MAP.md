@@ -199,6 +199,12 @@
 - 責任：在 human approval 存在時，建立執行授權邊界決策
 - 邊界：建立的是 authorization artifact，不是實際 execution
 
+#### Execution governance docs contract
+
+- 檔案：`docs/combined-execution-batch-policy.md`
+- 責任：定義何時可使用 bounded combined execution closeout，並固定其治理證據欄位
+- 邊界：這是 orchestrator / execution governance / docs contract，不是 runtime performance 工作，不是 MCP runtime 行為，不是 HTTP endpoint 行為，也不是 operator console feature work
+
 ### 模組邊界
 
 - orchestrator 依賴 markdown / JSON artifact 契約運作

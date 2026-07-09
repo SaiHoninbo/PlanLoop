@@ -229,6 +229,36 @@ gate_metadata:
   dirty_baseline_declared: "clean | declared_dirty"
 ```
 
+For a combined batch closeout shape, the contract should also declare:
+
+- `batch_mode`
+- `combined_gate_eligible`
+- `last_completed_phase`
+- `halt_phase`
+- `scope_check_before_stage_result`
+- `scope_check_after_stage_result`
+- `repo_truth_precheck_result`
+
+Those fields document bounded batch evidence only. They do not authorize a
+lane to skip Human approval, skip the execution gate, or reinterpret
+`execution-prep-handoff.md` as authorization.
+
+## Combined Batch Closeout Shape
+
+`COMBINED_IMPLEMENT_VERIFY_COMMIT_PUSH_CLOSE` is an allowed execution lane
+closeout shape when a governed lane has already been bounded by explicit scope,
+explicit stop conditions, explicit verification, and exact allowed files.
+
+That closeout shape:
+
+- does not override execution gate separation
+- does not change Human approval requirements
+- does not turn `execution-prep-handoff.md` into authorization
+- does not turn the final report into authorization
+
+Combined batching changes cadence only. It does not change the authority model
+or the requirement to verify live repository reality before execution.
+
 ## Stale Consensus Handling
 
 The contract is valid only for the reviewed branch, reviewed HEAD, dirty
