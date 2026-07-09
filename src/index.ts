@@ -34,6 +34,12 @@ function renderReadonlyConsole(policyContext: Awaited<ReturnType<typeof createPo
     "Readonly",
     "Metadata only",
   ];
+  const routeItems = [
+    ["Canonical route", "/console"],
+    ["Compatibility route", "/"],
+    ["Machine-readable status", "/status"],
+    ["Liveness check", "/health"],
+  ];
   const boundaryItems = [
     "Localhost-only surface",
     "Readonly mode only",
@@ -77,6 +83,11 @@ function renderReadonlyConsole(policyContext: Awaited<ReturnType<typeof createPo
       return `<li><strong>${escapeHtml(label)}:</strong> ${escapeHtml(value)}</li>`;
     })
     .join("");
+  const routeList = routeItems
+    .map(([label, value]) => {
+      return `<li><strong>${escapeHtml(label)}:</strong> <code>${escapeHtml(value)}</code></li>`;
+    })
+    .join("");
   const boundaryList = boundaryItems
     .map(item => `<li>${escapeHtml(item)}</li>`)
     .join("");
@@ -102,6 +113,9 @@ function renderReadonlyConsole(policyContext: Awaited<ReturnType<typeof createPo
     "    .lede { max-width: 66ch; margin: 0; font-size: 1.04rem; line-height: 1.7; color: #44403c; }",
     "    .mode-pills { display: flex; flex-wrap: wrap; gap: 10px; padding: 0; margin: 0; list-style: none; }",
     "    .mode-pills li { margin: 0; padding: 8px 12px; border: 1px solid #d9ccb3; border-radius: 999px; background: rgba(255, 251, 242, 0.85); font-size: 0.9rem; color: #6b5c45; }",
+    "    .notice { display: grid; gap: 8px; padding: 16px 18px; border-radius: 16px; border: 1px solid #dfd1b1; background: linear-gradient(180deg, rgba(255, 250, 240, 0.96) 0%, rgba(251, 243, 222, 0.96) 100%); box-shadow: 0 10px 24px rgba(120, 84, 24, 0.08); }",
+    "    .notice strong { font-size: 0.98rem; color: #6b4f1d; }",
+    "    .notice p { margin: 0; line-height: 1.6; color: #5b4c36; }",
     "    .layout { display: grid; gap: 20px; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); align-items: start; }",
     "    .panel { background: rgba(255, 253, 248, 0.94); border: 1px solid #d6d3d1; border-radius: 18px; padding: 22px; box-shadow: 0 14px 34px rgba(28, 25, 23, 0.08); }",
     "    .panel h2 { margin-top: 0; margin-bottom: 12px; font-size: 1.2rem; }",
@@ -133,6 +147,10 @@ function renderReadonlyConsole(policyContext: Awaited<ReturnType<typeof createPo
     "      <h1>Readonly Operator Console</h1>",
     "      <p class=\"lede\">A localhost-only, metadata-only operator surface for reviewing current readonly server context. This page summarizes existing state without adding execution authority, approval authority, or root-management capability.</p>",
     `      <ul class="mode-pills">${modePillMarkup}</ul>`,
+    '      <div class="notice">',
+    "        <strong>Localhost-only review surface</strong>",
+    "        <p><code>/console</code> is the canonical Level 0 route. <code>/</code> remains a compatibility route for the same readonly surface. Neither route adds control actions, root switching, or secret exposure.</p>",
+    "      </div>",
     "    </section>",
     '    <div class="layout">',
     '      <section class="panel summary">',
@@ -147,6 +165,11 @@ function renderReadonlyConsole(policyContext: Awaited<ReturnType<typeof createPo
     `            <ul>${telemetryList}</ul>`,
     "          </aside>",
     "        </div>",
+    "      </section>",
+    '      <section class="panel">',
+    "        <h2>Route Map</h2>",
+    "        <p>The Level 0 operator surface stays intentionally narrow. Use the canonical route for direct review and the compatibility route only when older bookmarks or local habits still point to it.</p>",
+    `        <ul>${routeList}</ul>`,
     "      </section>",
     '      <section class="panel">',
     "        <h2>Safety Boundary</h2>",

@@ -139,9 +139,14 @@ test("http app exposes compatible /health and extended /status endpoints", async
         /localhost-only, metadata-only operator surface for reviewing current readonly server context/i,
       );
       assert.match(consoleHtml, /Status Summary/);
+      assert.match(consoleHtml, /Route Map/);
       assert.match(consoleHtml, /MCP path/);
       assert.match(consoleHtml, /\/status/);
+      assert.match(consoleHtml, /\/console/);
+      assert.match(consoleHtml, /Canonical route/i);
+      assert.match(consoleHtml, /Compatibility route/i);
       assert.match(consoleHtml, /Level 0 personal local console/);
+      assert.match(consoleHtml, /Localhost-only review surface/i);
       assert.match(consoleHtml, /Safety Boundary/);
       assert.match(consoleHtml, /Next Gate Guidance/);
       assert.match(consoleHtml, /Transport and Limits/);
