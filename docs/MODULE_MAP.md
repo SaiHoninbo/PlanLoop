@@ -221,6 +221,14 @@
 - 主要輸出：`cross-repo-acceleration-candidate-pack.md`
 - 邊界：這是更積極的 planning artifact，不是 execution authorization，不直接跨 repo 修改檔案，真正 execution 仍只發生在一個 validated target repo
 
+#### Execution feedback intake
+
+- 檔案：`src/orchestrator/executionFeedbackIntake.ts`、`src/orchestrator/executionFeedbackIntakeCli.ts`
+- 責任：讀取 Codex closure record，產出 `execution-feedback-summary.md`，把已發生的 narrowing、verification、browser evidence 狀態轉成下一輪 GPT acceleration 的可學習輸入
+- 主要輸入：`closure.md`
+- 主要輸出：`execution-feedback-summary.md`
+- 邊界：這是 feedback intake，不是 live repo truth 驗證，不覆寫 Codex closure evidence，也不授權 execution
+
 ### 模組邊界
 
 - orchestrator 依賴 markdown / JSON artifact 契約運作
