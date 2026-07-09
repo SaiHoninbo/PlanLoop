@@ -285,6 +285,14 @@
 - 主要輸出：walkthrough 文件本身，供真實 request dogfood 使用
 - 邊界：這是 docs-only dogfood walkthrough，不是新核心模組，不是 target repo governance enforcement，也不是 execution authorization
 
+#### Level 1 readonly viewer implementation planning
+
+- 檔案：`docs/level1-protected-internal-operator-surface.md`、`docs/level1-readonly-viewer-implementation-planning.md`
+- 責任：把 Level 1 protected internal operator surface 的 product boundary 收斂成 route-by-route readonly viewer planning spec，固定資料來源分類、欄位 allowlist / denylist、redaction 與 stop conditions
+- 主要輸入：Level 0 readonly console baseline、orchestrator run artifacts、review-pack / handoff / final-report evidence boundaries
+- 主要輸出：Level 1 readonly viewer implementation planning 文件本身
+- 邊界：這是 docs-only implementation planning，不是 route implementation，不是 runtime 授權，不是 auth / tunnel / remote-access work，也不是 execution / approval / write-control expansion
+
 ### 模組邊界
 
 - orchestrator 依賴 markdown / JSON artifact 契約運作

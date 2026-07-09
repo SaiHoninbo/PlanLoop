@@ -326,6 +326,9 @@ A later Level 1 implementation-planning lane should define:
 - how viewer boundaries remain separate from execution, approval, and control
   planes
 
+That planning work is currently captured in
+`docs/level1-readonly-viewer-implementation-planning.md`.
+
 ## Stop Conditions For Future Level 1 Implementation
 
 Any later Level 1 implementation gate must stop and replan if it requires:
