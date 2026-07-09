@@ -18,6 +18,7 @@
     "orchestrator:cross-repo-plan": "tsx src/orchestrator/crossRepoExecutionRouterPlanCli.ts",
     "orchestrator:codex-handoff-compiler": "tsx src/orchestrator/codexHandoffCompilerCli.ts",
     "orchestrator:execution-mode-selector": "tsx src/orchestrator/executionModeSelectorCli.ts",
+    "orchestrator:pattern-library": "tsx src/orchestrator/patternLibraryCli.ts",
     "orchestrator:repo-adapter-profile": "tsx src/orchestrator/repoAdapterProfileCli.ts",
     "orchestrator:repo-visibility-pack": "tsx src/orchestrator/repoVisibilityPackCli.ts",
     "orchestrator:verify-artifacts": "tsx src/orchestrator/artifactVerificationCli.ts",

@@ -261,6 +261,14 @@
 - 主要輸出：`codex-execution-handoff.md`
 - 邊界：這是 handoff artifact，不是 authorization，不是 live repo truth，不是 target repo governance enforcement，也不是 cross-repo execution；Codex 仍需在 target repo 內重新驗證 repo state 與 allowed-files boundary
 
+#### Pattern library
+
+- 檔案：`src/orchestrator/patternLibrary.ts`、`src/orchestrator/patternLibraryCli.ts`
+- 責任：產出 `pattern-library.md`，把 prior planning / feedback / handoff artifact 沉澱成可重用的 acceleration pattern
+- 主要輸入：`request.md`、optional `execution-feedback-summary.md`、optional `cross-repo-acceleration-candidate-pack.md`、optional `execution-mode-decision.md`、optional `codex-execution-handoff.md`
+- 主要輸出：`pattern-library.md`
+- 邊界：這是 reusable pattern artifact，不是 authorization，不是 live repo truth，不是 target repo governance enforcement，也不是 cross-repo execution；Codex 仍需在 target repo 內依當前 repo truth 做最終判斷
+
 ### 模組邊界
 
 - orchestrator 依賴 markdown / JSON artifact 契約運作
