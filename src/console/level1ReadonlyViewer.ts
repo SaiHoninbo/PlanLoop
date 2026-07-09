@@ -66,6 +66,21 @@ interface DecisionDebtCollection {
   skippedCount: number;
 }
 
+type Level1PageKey =
+  | "runs"
+  | "run-detail"
+  | "gates"
+  | "artifacts"
+  | "evidence"
+  | "decision-debt";
+
+interface Level1ReviewPageDefinition {
+  key: Level1PageKey;
+  href: string;
+  label: string;
+  role: string;
+}
+
 const TIMESTAMP_RUN_ID_PATTERN = /^\d{8}T\d{6}Z-[0-9a-f]{8}$/i;
 const FORBIDDEN_RUN_ID_PATTERN = /[\/\\\0]|(?:^|[.-])\.\.(?:[.-]|$)|%2f|%5c|%2e%2e/i;
 const SENSITIVE_VALUE_PATTERNS = [
@@ -102,6 +117,14 @@ const UNRESOLVED_ROUTE_FILE_NAMES = {
   REVISION_PATH: "revision-request.md",
   REJECTED_PATH: "rejected-path.md",
 } as const;
+const LEVEL1_REVIEW_CHAIN: readonly Level1ReviewPageDefinition[] = [
+  { key: "runs", href: "/console/runs", label: "Runs", role: "chain entry / run inventory" },
+  { key: "run-detail", href: "/console/runs", label: "Run Detail", role: "active run context" },
+  { key: "gates", href: "/console/gates", label: "Gates", role: "governance status layer" },
+  { key: "artifacts", href: "/console/artifacts", label: "Artifacts", role: "source/derived reference layer" },
+  { key: "evidence", href: "/console/evidence", label: "Evidence", role: "verification/closeout evidence layer" },
+  { key: "decision-debt", href: "/console/decision-debt", label: "Decision Debt", role: "unresolved-route visibility layer" },
+] as const;
 
 function escapeHtml(value: string): string {
   return value
@@ -771,8 +794,13 @@ function renderPage(input: {
   eyebrow: string;
   lede: string;
   notice: string;
+  pageKey?: Level1PageKey;
+  currentHref?: string;
   body: string;
 }): string {
+  const reviewChain = input.pageKey
+    ? renderReadonlyReviewNavigation(input.pageKey, input.currentHref ?? null)
+    : "";
   return [
     "<!doctype html>",
     '<html lang="en">',
@@ -816,10 +844,44 @@ function renderPage(input: {
     `        <p>${escapeHtml(input.notice)}</p>`,
     "      </div>",
     "    </section>",
+    reviewChain,
     input.body,
     "  </main>",
     "</body>",
     "</html>",
+  ].join("\n");
+}
+
+function getLevel1PageDefinition(pageKey: Level1PageKey): Level1ReviewPageDefinition {
+  const entry = LEVEL1_REVIEW_CHAIN.find(candidate => candidate.key === pageKey);
+  if (!entry) {
+    throw new Error(`Unknown Level 1 page key: ${pageKey}`);
+  }
+  return entry;
+}
+
+function renderReadonlyReviewNavigation(pageKey: Level1PageKey, currentHref: string | null): string {
+  const current = getLevel1PageDefinition(pageKey);
+  const currentIndex = LEVEL1_REVIEW_CHAIN.findIndex(candidate => candidate.key === pageKey);
+  const previous = currentIndex > 0 ? LEVEL1_REVIEW_CHAIN[currentIndex - 1] : null;
+  const next = currentIndex < LEVEL1_REVIEW_CHAIN.length - 1 ? LEVEL1_REVIEW_CHAIN[currentIndex + 1] : null;
+  const links = LEVEL1_REVIEW_CHAIN.map(entry => {
+    const isCurrent = entry.key === pageKey;
+    const href = entry.key === "run-detail" ? (currentHref ?? "/console/runs") : entry.href;
+    return isCurrent
+      ? `<li><strong>${escapeHtml(entry.label)}</strong> <span>(current)</span></li>`
+      : `<li><a href="${escapeHtml(href)}">${escapeHtml(entry.label)}</a></li>`;
+  }).join("");
+
+  return [
+    '    <section class="panel">',
+    "      <h2>Review Chain Navigation</h2>",
+    `      <p><strong>Current role:</strong> ${escapeHtml(current.role)}</p>`,
+    "      <p>This navigation is a reviewer-orientation affordance only. It does not authorize execution, approval, queue processing, decision resolution, gate continuation, or repo-truth certification.</p>",
+    `      <p><strong>Upstream context:</strong> ${escapeHtml(previous ? previous.role : "start of readonly review chain")}</p>`,
+    `      <p><strong>Downstream context:</strong> ${escapeHtml(next ? next.role : "end of readonly review chain")}</p>`,
+    `      <ul>${links}</ul>`,
+    "    </section>",
   ].join("\n");
 }
 
@@ -920,6 +982,8 @@ export async function renderRunsPage(): Promise<RenderedViewerPage> {
       eyebrow: "Protected internal run viewer",
       lede: "A bounded readonly run list for existing orchestrator artifacts.",
       notice: "This is a readonly artifact summary. It does not authorize execution, approval, or repo-truth certification.",
+      pageKey: "runs",
+      currentHref: "/console/runs",
       body,
     }),
   };
@@ -934,6 +998,8 @@ export async function renderRunDetailPage(runId: string): Promise<RenderedViewer
         eyebrow: "Protected internal run viewer",
         lede: "The requested run detail is not available.",
         notice: "This is a safe not-found response. It does not expose filesystem detail or route internals.",
+        pageKey: "run-detail",
+        currentHref: "/console/runs",
         body: '<section class="panel"><p class="empty">The requested readonly run detail could not be found.</p></section>',
       }),
     };
@@ -948,6 +1014,8 @@ export async function renderRunDetailPage(runId: string): Promise<RenderedViewer
         eyebrow: "Protected internal run viewer",
         lede: "The requested run detail is not available.",
         notice: "This is a safe not-found response. It does not expose filesystem detail or route internals.",
+        pageKey: "run-detail",
+        currentHref: "/console/runs",
         body: '<section class="panel"><p class="empty">The requested readonly run detail could not be found.</p></section>',
       }),
     };
@@ -986,6 +1054,8 @@ export async function renderRunDetailPage(runId: string): Promise<RenderedViewer
       eyebrow: "Protected internal run viewer",
       lede: "A bounded reference-only detail page for one orchestrator run.",
       notice: "This is a reference-only run detail view. It does not certify live repo truth or authorize execution, approval, or write/control actions.",
+      pageKey: "run-detail",
+      currentHref: `/console/runs/${detail.runId}`,
       body,
     }),
   };
@@ -1014,6 +1084,8 @@ export async function renderGatesPage(): Promise<RenderedViewerPage> {
       eyebrow: "Protected internal gate viewer",
       lede: "A bounded governance summary derived from review-pack and run artifacts.",
       notice: "This is status review only. It does not mutate governance state. It does not approve, reopen, or override gates.",
+      pageKey: "gates",
+      currentHref: "/console/gates",
       body,
     }),
   };
@@ -1036,6 +1108,8 @@ export async function renderArtifactsPage(): Promise<RenderedViewerPage> {
       eyebrow: "Protected internal artifact viewer",
       lede: "A bounded readonly artifact reference view for existing review-pack outputs.",
       notice: "This is a readonly artifact reference view. It does not edit, regenerate, delete, or authorize artifacts.",
+      pageKey: "artifacts",
+      currentHref: "/console/artifacts",
       body,
     }),
   };
@@ -1058,6 +1132,8 @@ export async function renderEvidencePage(): Promise<RenderedViewerPage> {
       eyebrow: "Protected internal evidence viewer",
       lede: "A bounded readonly evidence summary derived from recorded review-pack artifacts.",
       notice: "This is recorded evidence review only. It does not synthesize PASS, certify live repo truth, or authorize gate changes.",
+      pageKey: "evidence",
+      currentHref: "/console/evidence",
       body,
     }),
   };
@@ -1079,6 +1155,8 @@ export async function renderDecisionDebtPage(): Promise<RenderedViewerPage> {
       eyebrow: "Protected internal unresolved-route viewer",
       lede: "A readonly unresolved-route visibility surface over existing orchestrator artifacts only.",
       notice: "This page is a readonly visibility surface over existing unresolved route artifacts. It does not authorize execution, mutation, dismissal, resolution, queue processing, or continuation of any gate. It does not create or formalize a decision-debt artifact schema.",
+      pageKey: "decision-debt",
+      currentHref: "/console/decision-debt",
       body,
     }),
   };

@@ -464,6 +464,18 @@ function assertNoUnsafeValues(body: string): void {
   }
 }
 
+function assertSharedReviewChain(body: string, roleLabel: string): void {
+  assert.match(body, /Review Chain Navigation/);
+  assert.match(body, new RegExp(`Current role:</strong>\\s*${roleLabel.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`, "i"));
+  assert.match(body, /reviewer-orientation affordance only/i);
+  assert.match(body, /Runs/);
+  assert.match(body, /Run Detail/);
+  assert.match(body, /Gates/);
+  assert.match(body, /Artifacts/);
+  assert.match(body, /Evidence/);
+  assert.match(body, /Decision Debt/);
+}
+
 test(
   "GET /console/runs exposes a bounded readonly run summary list",
   { concurrency: false },
@@ -483,6 +495,7 @@ test(
       assert.match(response.body, /It does not authorize execution, approval, or repo-truth certification\./);
       assert.match(response.body, /PLANLOOP_IMPLEMENTATION_GATE/);
       assert.match(response.body, /5\/5 artifacts available/);
+      assertSharedReviewChain(response.body, "chain entry / run inventory");
       assert.equal(response.body.includes("execute"), false);
       assert.equal(response.body.includes("approve"), false);
       assert.equal(response.body.includes("retry"), false);
@@ -518,6 +531,11 @@ test(
       assert.match(detailResponse.body, /It does not authorize execution, approval, or write\/control actions\./);
       assert.match(detailResponse.body, /Newest readonly run/);
       assert.match(detailResponse.body, /PLANLOOP_IMPLEMENTATION_GATE/);
+      assertSharedReviewChain(detailResponse.body, "active run context");
+      assert.match(detailResponse.body, /href="\/console\/gates"/);
+      assert.match(detailResponse.body, /href="\/console\/artifacts"/);
+      assert.match(detailResponse.body, /href="\/console\/evidence"/);
+      assert.match(detailResponse.body, /href="\/console\/decision-debt"/);
       assert.equal(detailResponse.body.includes("# Newest readonly run"), false);
       assertNoUnsafeValues(detailResponse.body);
 
@@ -571,6 +589,7 @@ test(
       assert.match(response.body, /PLANLOOP_IMPLEMENTATION_GATE/);
       assert.match(response.body, /NEWER_GATE_CLOSED_REMOTE_ALIGNED/);
       assert.match(response.body, /PASS/);
+      assertSharedReviewChain(response.body, "governance status layer");
       assert.equal(response.body.includes("commit"), false);
       assert.equal(response.body.includes("push"), false);
       assertNoUnsafeValues(response.body);
@@ -606,6 +625,7 @@ test(
       assert.match(response.body, /derived summary/);
       assert.match(response.body, /non-authorizing handoff/);
       assert.match(response.body, /PASS \/ NEWER_GATE_CLOSED_REMOTE_ALIGNED/);
+      assertSharedReviewChain(response.body, "source/derived reference layer");
       assert.equal(response.body.includes("filesystem browse"), false);
       assert.equal(response.body.includes("approve"), false);
       assert.equal(response.body.includes("commit"), false);
@@ -642,6 +662,7 @@ test(
       assert.match(response.body, /artifact_presence/);
       assert.match(response.body, /execution_boundary/);
       assert.match(response.body, /recorded closeout scope/);
+      assertSharedReviewChain(response.body, "verification/closeout evidence layer");
       assert.equal(response.body.includes("reopen"), false);
       assert.equal(response.body.includes("gate reopening"), false);
       assertNoUnsafeValues(response.body);
@@ -674,6 +695,7 @@ test(
         assert.match(response.body, /readonly visibility surface over existing unresolved route artifacts/i);
         assert.match(response.body, /does not authorize execution, mutation, dismissal, resolution, queue processing, or continuation of any gate/i);
         assert.match(response.body, /does not create or formalize a decision-debt artifact schema/i);
+        assertSharedReviewChain(response.body, "unresolved-route visibility layer");
         assert.match(response.body, />hold</);
         assert.match(response.body, />blocked</);
         assert.match(response.body, />revision</);
@@ -715,6 +737,7 @@ test(
       });
       assert.equal(artifactsResponse.statusCode, 200);
       assert.match(artifactsResponse.body, /No bounded artifact references are currently available\./);
+      assertSharedReviewChain(artifactsResponse.body, "source/derived reference layer");
 
       const evidenceResponse = await requestWithHostHeader({
         host: "127.0.0.1",
@@ -724,6 +747,7 @@ test(
       });
       assert.equal(evidenceResponse.statusCode, 200);
       assert.match(evidenceResponse.body, /No recorded evidence references are currently available\./);
+      assertSharedReviewChain(evidenceResponse.body, "verification/closeout evidence layer");
 
       const decisionDebtResponse = await requestWithHostHeader({
         host: "127.0.0.1",
@@ -733,6 +757,7 @@ test(
       });
       assert.equal(decisionDebtResponse.statusCode, 200);
       assert.match(decisionDebtResponse.body, /No unresolved route artifacts are currently available for readonly visibility\./);
+      assertSharedReviewChain(decisionDebtResponse.body, "unresolved-route visibility layer");
     });
   },
 );

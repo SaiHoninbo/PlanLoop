@@ -2,15 +2,15 @@
 
 ## Purpose
 
-This document is a docs-only implementation planning spec for the future Level
-1 readonly viewer surface described in
+This document is a docs-and-implementation alignment spec for the existing
+Level 1 readonly viewer surface described in
 `docs/level1-protected-internal-operator-surface.md`.
 
 Its purpose is to define the route-by-route readonly data plan, render-shape
-constraints, field safety boundaries, redaction rules, dependency map, and stop
-conditions required before any future MVP lane is considered.
+constraints, field safety boundaries, redaction rules, dependency map, and
+review-chain coherence rules for the existing six Level 1 pages.
 
-This document does not authorize implementation.
+It does not authorize new control behavior.
 
 ## Authority Basis
 
@@ -25,17 +25,17 @@ already-closed baselines:
 - `DOCS_CONSOLIDATION_CLOSED_REMOTE_ALIGNED`
 
 The protected internal operator surface remains the product-surface authority.
-This document only translates that boundary into a pre-implementation planning
-artifact for a later, separately bounded lane.
+This document records the current readonly viewer shape and the bounded rules
+for extending reviewer navigation and trace orientation without widening
+authority.
 
 ## Non-Authorization Boundary
 
-This is an implementation planning spec only.
+This is a readonly viewer coherence and alignment spec only.
 
 It does not:
 
-- authorize implementation
-- authorize route creation
+- authorize new route creation
 - authorize runtime changes
 - authorize UI changes
 - authorize auth, tunnel, or remote-access work
@@ -44,28 +44,30 @@ It does not:
 - authorize filesystem-control capability
 - authorize write/control capability
 
-Any implementation must happen in a later separately bounded lane.
+Navigation and trace wording remain reviewer affordances only.
 
 ## Level 1 Readonly Viewer Scope
 
-The Level 1 readonly viewer is planned as an internal-only, reviewer-oriented,
+The Level 1 readonly viewer is an internal-only, reviewer-oriented,
 artifact-driven surface for inspecting bounded run, gate, artifact, evidence,
 and decision-debt summaries.
 
-This planning lane only decides:
+This coherence lane decides:
 
 - which stable readonly artifact references may feed each route
 - which fields may be rendered directly
 - which fields may be derived as bounded summaries
 - which fields must be denied or redacted
 - which dependencies are stable versus out of scope
-- which conditions force a later implementation lane to stop and split
+- which current-state wording must be preserved across pages
 
-This planning lane does not claim that any Level 1 routes already exist.
+The six Level 1 readonly viewer routes already exist as bounded internal
+readonly pages. This module improves navigation, reviewer orientation, and
+trace wording over that existing review chain only.
 
 ## Public Interfaces Not Changed
 
-This planning lane does not change:
+This coherence lane does not change:
 
 - MCP tools: `list_dir`, `read_file`, `search_text`
 - HTTP routes: `/mcp`, `/health`, `/status`, `/console`, `/`
@@ -76,7 +78,7 @@ This planning lane does not change:
 
 ## Route Inventory
 
-This planning spec covers exactly these six conceptual Level 1 readonly routes:
+This document covers exactly these six existing Level 1 readonly routes:
 
 - `/console/runs`
 - `/console/runs/:id`
@@ -85,9 +87,8 @@ This planning spec covers exactly these six conceptual Level 1 readonly routes:
 - `/console/evidence`
 - `/console/decision-debt`
 
-These are planned readonly viewer surfaces only. This document does not imply
-that the routes already exist, nor that they are authorized for implementation
-by this lane.
+These are existing readonly viewer pages. This document does not authorize new
+control behavior, filtering contracts, schema changes, or authority expansion.
 
 ## Data Source Classification
 

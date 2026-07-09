@@ -2,11 +2,11 @@
 
 ## Purpose
 
-This docs-only specification defines the Level 1 protected internal operator
+This specification defines the existing Level 1 protected internal operator
 surface for PlanLoopMCP.
 
 It builds on the already-closed Level 0 readonly console and review-pack export
-baselines. It does not authorize implementation, route creation, runtime
+baselines. It does not authorize new route creation, runtime
 behavior, UI code, remote exposure, or any write/control capability.
 
 ## Authority Basis
@@ -71,7 +71,7 @@ It is out of scope for this document.
 
 ## Allowed Level 1 Readonly Surfaces
 
-The Level 1 conceptual surface may define the following readonly routes:
+The existing Level 1 surface includes the following readonly routes:
 
 ### `/console/runs`
 
@@ -100,7 +100,7 @@ Forbidden data/actions:
 Dependencies:
 
 - existing `.orchestrator/runs/<run-id>/...` layout
-- future readonly viewer implementation planning
+- readonly review-chain navigation and trace orientation
 
 Safety boundary:
 
@@ -135,7 +135,7 @@ Forbidden data/actions:
 Dependencies:
 
 - existing run artifact contracts
-- future artifact trust-boundary planning
+- current artifact trust-boundary rules
 
 Safety boundary:
 
@@ -167,7 +167,7 @@ Forbidden data/actions:
 Dependencies:
 
 - existing gate and closeout artifacts
-- future formal-state aggregation planning
+- current formal-state aggregation rules
 
 Safety boundary:
 
@@ -299,6 +299,27 @@ Level 1 does not authorize:
 - Cloudflare / remote access model implementation
 - commit / push operations
 - hidden repo-state normalization
+
+## Review Chain Orientation
+
+The six Level 1 readonly viewer pages form an existing internal review chain:
+
+- `/console/runs`
+- `/console/runs/:id`
+- `/console/gates`
+- `/console/artifacts`
+- `/console/evidence`
+- `/console/decision-debt`
+
+Navigation and trace labels across these pages are reviewer affordances only.
+They must not be interpreted as:
+
+- execution authority
+- approval authority
+- queue processing
+- decision resolution
+- gate continuation
+- live repo truth certification
 
 Level 1 also must not expose:
 
