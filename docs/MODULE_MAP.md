@@ -237,6 +237,14 @@
 - 主要輸出：`repo-adapter-profile.md`
 - 邊界：這是 routing prior，不是 live repo truth，不是 target repo governance enforcement，不是 cross-repo execution；Codex 仍需在 target repo 內做 repo-local validation
 
+#### Repo visibility bootstrap pack
+
+- 檔案：`src/orchestrator/repoVisibilityPack.ts`、`src/orchestrator/repoVisibilityPackCli.ts`
+- 責任：產出 `.orchestrator/repo-visibility/<timestamp>/` read-only bootstrap pack，讓 GPT 在真正 planning 前先取得穩定完整的 safe repo context
+- 主要輸入：repo root、mode、optional output dir
+- 主要輸出：`repo-truth.md`、`repo-tree.txt`、`safe-files-index.json`、`full-repo-context-part-*.md`、`excluded-files.md`、`sensitive-paths-blocked.md`、`bootstrap-summary.md`
+- 邊界：這是 GPT-initiated Step 0 bootstrap artifact，不是 implementation authorization，不是 MCP public API change，不是 target repo governance enforcement，也不是 cross-repo execution
+
 ### 模組邊界
 
 - orchestrator 依賴 markdown / JSON artifact 契約運作
