@@ -277,10 +277,10 @@
 - 主要輸出：personal-use hardening guide 與 checklist
 - 邊界：這是 personal-use hardening guidance，不是 enterprise security model，不是 DMG / installer work，也不是 MCP public API change
 
-#### Acceleration chain dogfood walkthrough
+#### Acceleration chain walkthroughs
 
-- 檔案：`docs/acceleration-chain-dogfood-walkthrough.md`
-- 責任：提供完成後 acceleration chain 的 end-to-end 使用 walkthrough，說明 artifact 順序、命名、邊界與 dogfood friction logging
+- 檔案：`docs/orchestrator-walkthroughs.md`
+- 責任：提供 orchestrator chain 與 acceleration chain 的 end-to-end 使用 walkthrough，說明 artifact 順序、命名、邊界與 dogfood friction logging
 - 主要輸入：已完成的 acceleration chain capability 與其 CLI 命名
 - 主要輸出：walkthrough 文件本身，供真實 request dogfood 使用
 - 邊界：這是 docs-only dogfood walkthrough，不是新核心模組，不是 target repo governance enforcement，也不是 execution authorization
