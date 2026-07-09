@@ -27,6 +27,19 @@ function escapeHtml(value: string): string {
 
 function renderReadonlyConsole(policyContext: Awaited<ReturnType<typeof createPolicyContext>>): string {
   const status = buildStatusPayload(policyContext);
+  const boundaryItems = [
+    "Localhost-only surface",
+    "Readonly mode only",
+    "No execution authority",
+    "No approval authority",
+    "No root management controls",
+  ];
+  const nextGateItems = [
+    "Use /status for machine-readable metadata",
+    "Use /health for liveness checks",
+    "Human approval remains required for mutating work",
+    "A separate execution gate remains required before any file changes",
+  ];
   const summaryItems = [
     ["Mode", status.mode],
     ["Server", `${status.server.name} ${status.server.version}`],
@@ -48,6 +61,12 @@ function renderReadonlyConsole(policyContext: Awaited<ReturnType<typeof createPo
       return `<li><strong>${escapeHtml(label)}:</strong> ${escapeHtml(value)}</li>`;
     })
     .join("");
+  const boundaryList = boundaryItems
+    .map(item => `<li>${escapeHtml(item)}</li>`)
+    .join("");
+  const nextGateList = nextGateItems
+    .map(item => `<li>${escapeHtml(item)}</li>`)
+    .join("");
 
   return [
     "<!doctype html>",
@@ -58,32 +77,58 @@ function renderReadonlyConsole(policyContext: Awaited<ReturnType<typeof createPo
     "  <title>Readonly Operator Console</title>",
     "  <style>",
     "    :root { color-scheme: light; }",
-    "    body { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; margin: 0; background: #f5f1e8; color: #1c1917; }",
-    "    main { max-width: 880px; margin: 0 auto; padding: 40px 24px 56px; }",
-    "    h1 { font-size: 2rem; margin-bottom: 0.25rem; }",
-    "    p { line-height: 1.6; }",
-    "    .panel { background: #fffdf8; border: 1px solid #d6d3d1; border-radius: 16px; padding: 20px; margin-top: 24px; box-shadow: 0 8px 24px rgba(28, 25, 23, 0.08); }",
-    "    ul { padding-left: 20px; }",
-    "    li { margin: 8px 0; }",
-    "    code { background: #292524; color: #fafaf9; padding: 2px 6px; border-radius: 6px; }",
+    "    * { box-sizing: border-box; }",
+    "    body { font-family: \"Iowan Old Style\", \"Palatino Linotype\", serif; margin: 0; background: linear-gradient(180deg, #f5f1e8 0%, #efe7d7 100%); color: #1c1917; }",
+    "    main { max-width: 1040px; margin: 0 auto; padding: 48px 24px 64px; }",
+    "    .hero { display: grid; gap: 12px; margin-bottom: 24px; }",
+    "    .eyebrow { margin: 0; font-size: 0.78rem; letter-spacing: 0.14em; text-transform: uppercase; color: #78716c; }",
+    "    h1 { font-size: clamp(2.3rem, 4vw, 3.4rem); line-height: 1; margin: 0; }",
+    "    .lede { max-width: 66ch; margin: 0; font-size: 1.04rem; line-height: 1.7; color: #44403c; }",
+    "    .layout { display: grid; gap: 20px; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); align-items: start; }",
+    "    .panel { background: rgba(255, 253, 248, 0.94); border: 1px solid #d6d3d1; border-radius: 18px; padding: 22px; box-shadow: 0 14px 34px rgba(28, 25, 23, 0.08); }",
+    "    .panel h2 { margin-top: 0; margin-bottom: 12px; font-size: 1.2rem; }",
+    "    .panel p { margin: 0 0 12px; line-height: 1.65; }",
+    "    ul { padding-left: 20px; margin: 0; }",
+    "    li { margin: 8px 0; line-height: 1.5; }",
+    "    .summary { grid-column: 1 / -1; }",
+    "    .status-grid { display: grid; gap: 14px 20px; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); margin: 0; }",
+    "    .status-grid div { padding: 12px 14px; background: #f8f5ed; border-radius: 12px; border: 1px solid #e7e0d0; }",
+    "    .status-grid dt { font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.08em; color: #78716c; margin-bottom: 6px; }",
+    "    .status-grid dd { margin: 0; font-size: 1.04rem; font-weight: 600; color: #1c1917; }",
+    "    code { background: #292524; color: #fafaf9; padding: 2px 6px; border-radius: 6px; font-size: 0.92em; }",
+    "    @media (max-width: 640px) { main { padding: 32px 18px 44px; } }",
     "  </style>",
     "</head>",
     "<body>",
     "  <main>",
-    "    <h1>Readonly Operator Console</h1>",
-    "    <p>Localhost-only, readonly, metadata-only operator surface. No execution authority, no approval authority, and no root management authority.</p>",
-    '    <section class="panel">',
-    "      <h2>Status Summary</h2>",
-    `      <ul>${listItems}</ul>`,
+    '    <section class="hero">',
+    "      <p class=\"eyebrow\">Level 0 personal local console</p>",
+    "      <h1>Readonly Operator Console</h1>",
+    "      <p class=\"lede\">A localhost-only, metadata-only operator surface for reviewing current readonly server context. This page summarizes existing state without adding execution authority, approval authority, or root-management capability.</p>",
     "    </section>",
-    '    <section class="panel">',
-    "      <h2>Safety Boundary</h2>",
-    "      <p>This surface summarizes existing readonly server context only. It must not expose raw root paths, realpath strings, mutable config, secrets, or root-management controls.</p>",
-    "    </section>",
-    '    <section class="panel">',
-    "      <h2>Next Gate Guidance</h2>",
-    "      <p>Human approval and a separate execution gate remain required for any mutating work. Use <code>/status</code> for machine-readable metadata and <code>/health</code> for liveness checks.</p>",
-    "    </section>",
+    '    <div class="layout">',
+    '      <section class="panel summary">',
+    "        <h2>Status Summary</h2>",
+    "        <p>Machine-readable metadata continues to come from <code>/status</code>. This page presents the same readonly context in a more operator-readable layout.</p>",
+    '        <dl class="status-grid">',
+    summaryItems
+      .map(([label, value]) => {
+        return `          <div><dt>${escapeHtml(label)}</dt><dd>${escapeHtml(value)}</dd></div>`;
+      })
+      .join("\n"),
+    "        </dl>",
+    "      </section>",
+    '      <section class="panel">',
+    "        <h2>Safety Boundary</h2>",
+    "        <p>The current Level 0 boundary stays strictly readonly and localhost-only. This surface must not reveal raw root paths, realpath strings, mutable config, secrets, or root-management controls.</p>",
+    `        <ul>${boundaryList}</ul>`,
+    "      </section>",
+    '      <section class="panel">',
+    "        <h2>Next Gate Guidance</h2>",
+    "        <p>Operationally, this page is a handoff and review surface rather than a control plane.</p>",
+    `        <ul>${nextGateList}</ul>`,
+    "      </section>",
+    "    </div>",
     "  </main>",
     "</body>",
     "</html>",

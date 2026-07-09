@@ -95,10 +95,19 @@ test("http app exposes compatible /health and extended /status endpoints", async
       const consoleHtml = await consoleResponse.text();
 
       assert.match(consoleHtml, /Readonly Operator Console/);
-      assert.match(consoleHtml, /localhost-only, readonly, metadata-only operator surface/i);
+      assert.match(
+        consoleHtml,
+        /localhost-only, metadata-only operator surface for reviewing current readonly server context/i,
+      );
       assert.match(consoleHtml, /Status Summary/);
       assert.match(consoleHtml, /MCP path/);
       assert.match(consoleHtml, /\/status/);
+      assert.match(consoleHtml, /Level 0 personal local console/);
+      assert.match(consoleHtml, /Safety Boundary/);
+      assert.match(consoleHtml, /Next Gate Guidance/);
+      assert.match(consoleHtml, /No execution authority/i);
+      assert.match(consoleHtml, /No approval authority/i);
+      assert.match(consoleHtml, /No root management controls/i);
       assert.equal(consoleHtml.includes(rootPath), false);
       assert.equal(consoleHtml.includes("hello.txt"), false);
       assert.equal(consoleHtml.includes("root_realpath"), false);
