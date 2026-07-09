@@ -30,6 +30,28 @@ interface GateSummary {
   routeType: string;
 }
 
+interface ArtifactSummary {
+  runId: string;
+  artifactCategory: string;
+  availability: string;
+  reviewPackReference: string;
+  sourceTrust: string;
+  derivedTrust: string;
+  finalReportReference: string;
+  handoffReference: string;
+  boundedDescription: string;
+}
+
+interface EvidenceSummary {
+  runId: string;
+  verificationResult: string;
+  verificationChecks: string;
+  reviewPackReference: string;
+  finalReportEvidence: string;
+  closeoutEvidence: string;
+  boundedSummary: string;
+}
+
 const TIMESTAMP_RUN_ID_PATTERN = /^\d{8}T\d{6}Z-[0-9a-f]{8}$/i;
 const FORBIDDEN_RUN_ID_PATTERN = /[\/\\\0]|(?:^|[.-])\.\.(?:[.-]|$)|%2f|%5c|%2e%2e/i;
 const SENSITIVE_VALUE_PATTERNS = [
@@ -47,6 +69,18 @@ const BOUNDARY_LINE_PREFIXES = [
   "It does not authorize",
   "Human approval and a separate execution gate are required",
   "route_reason:",
+] as const;
+const ARTIFACT_BOUNDARY_LINE_PREFIXES = [
+  "This snapshot is reviewer-facing context only.",
+  "It does not modify upstream handoff artifacts and it does not authorize execution.",
+  "A final report remains evidence only.",
+  "This reference file does not parse, validate, or authorize execution closeout on its own.",
+] as const;
+const EVIDENCE_BOUNDARY_LINE_PREFIXES = [
+  "This is export-time verification evidence for the completed execution-handoff chain only.",
+  "It is not execution authorization and it does not replace later repo-local validation.",
+  "This file reports declared execution closeout scope only when a final report is explicitly supplied.",
+  "It does not infer changed source files from planning or handoff artifacts alone.",
 ] as const;
 
 function escapeHtml(value: string): string {
@@ -186,6 +220,10 @@ function extractRequestSummary(markdown: string | null): string {
 }
 
 function extractBoundarySnippet(markdown: string | null): string {
+  return extractBoundedLines(markdown, BOUNDARY_LINE_PREFIXES);
+}
+
+function extractBoundedLines(markdown: string | null, prefixes: readonly string[]): string {
   if (!markdown) {
     return "unavailable";
   }
@@ -194,7 +232,7 @@ function extractBoundarySnippet(markdown: string | null): string {
     .split("\n")
     .map(line => line.trim())
     .filter(Boolean)
-    .filter(line => BOUNDARY_LINE_PREFIXES.some(prefix => line.startsWith(prefix)))
+    .filter(line => prefixes.some(prefix => line.startsWith(prefix)))
     .slice(0, 2);
 
   if (matchedLines.length === 0) {
@@ -211,6 +249,104 @@ async function statExists(filePath: string): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" ? value as Record<string, unknown> : null;
+}
+
+function hasAnyStringValue(value: Record<string, unknown> | null): boolean {
+  if (!value) {
+    return false;
+  }
+
+  return Object.values(value).some(entry => typeof entry === "string" && entry.trim().length > 0);
+}
+
+function extractHeadingBullets(markdown: string | null, heading: string): string[] {
+  if (!markdown) {
+    return [];
+  }
+
+  const lines = markdown.split("\n");
+  const startIndex = lines.findIndex(line => line.trim() === heading);
+  if (startIndex === -1) {
+    return [];
+  }
+
+  const items: string[] = [];
+  for (let index = startIndex + 1; index < lines.length; index += 1) {
+    const line = lines[index].trim();
+    if (!line) {
+      continue;
+    }
+    if (line.startsWith("#")) {
+      break;
+    }
+    if (line.startsWith("- ")) {
+      items.push(line.slice(2).trim());
+      continue;
+    }
+    if (items.length > 0) {
+      break;
+    }
+  }
+
+  return items;
+}
+
+function extractVerificationResult(markdown: string | null): string {
+  if (!markdown) {
+    return "unavailable";
+  }
+
+  const lines = markdown.split("\n");
+  const startIndex = lines.findIndex(line => line.trim() === "## Verification Result");
+  if (startIndex === -1) {
+    return "unavailable";
+  }
+
+  for (let index = startIndex + 1; index < lines.length; index += 1) {
+    const line = lines[index].trim();
+    if (!line) {
+      continue;
+    }
+    if (/^(PASS|BLOCKED|FAIL|UNAVAILABLE)$/i.test(line)) {
+      return line.toUpperCase();
+    }
+    break;
+  }
+
+  return "unavailable";
+}
+
+function summarizeList(items: string[], fallback: string): string {
+  if (items.length === 0) {
+    return fallback;
+  }
+
+  return items.slice(0, 2).join(" | ");
+}
+
+function stripUnavailableBullets(items: string[]): string[] {
+  return items.filter(item => !/did not declare|unavailable until/i.test(item));
+}
+
+function summarizeVerificationChecks(items: string[]): string {
+  if (items.length === 0) {
+    return "unavailable";
+  }
+
+  const preferredOrder = ["artifact_presence", "execution_boundary", "transport_metadata"];
+  const ordered = preferredOrder.filter(label => items.includes(label));
+
+  for (const item of items) {
+    if (!ordered.includes(item)) {
+      ordered.push(item);
+    }
+  }
+
+  return ordered.slice(0, 2).join(" | ");
 }
 
 async function buildRunSummary(runId: string): Promise<RunSummary | null> {
@@ -342,6 +478,142 @@ async function buildFallbackGateSummary(runId: string): Promise<GateSummary | nu
   };
 }
 
+async function buildArtifactSummary(runId: string): Promise<ArtifactSummary | null> {
+  if (!isSafeRunId(runId)) {
+    return null;
+  }
+
+  const reviewPackDir = safeJoin(getReviewPacksRoot(), runId);
+  if (!reviewPackDir) {
+    return null;
+  }
+
+  let reviewPackStat;
+  try {
+    reviewPackStat = await fs.stat(reviewPackDir);
+  } catch {
+    return null;
+  }
+
+  if (!reviewPackStat.isDirectory()) {
+    return null;
+  }
+
+  const [manifest, verificationMarkdown, changedFilesMarkdown, handoffSnapshotMarkdown, finalReportMarkdown] =
+    await Promise.all([
+      readOptionalJsonRecord(path.join(reviewPackDir, "review-pack-manifest.json")),
+      readOptionalText(path.join(reviewPackDir, "verification.md")),
+      readOptionalText(path.join(reviewPackDir, "changed-files.md")),
+      readOptionalText(path.join(reviewPackDir, "handoff-snapshot.md")),
+      readOptionalText(path.join(reviewPackDir, "final-report-reference.md")),
+    ]);
+
+  const availableCount = [
+    manifest !== null,
+    verificationMarkdown !== null,
+    changedFilesMarkdown !== null,
+    handoffSnapshotMarkdown !== null,
+    finalReportMarkdown !== null,
+  ].filter(Boolean).length;
+
+  const manifestRecord = asRecord(manifest);
+  const sourceArtifacts = asRecord(manifestRecord?.source_artifacts);
+  const generatedArtifacts = asRecord(manifestRecord?.generated_artifacts);
+  const finalReportResult = extractScalar(finalReportMarkdown ?? "", "result");
+  const finalReportState = extractScalar(finalReportMarkdown ?? "", "formal_state");
+  const finalReportReference = finalReportResult || finalReportState
+    ? [finalReportResult, finalReportState].filter(Boolean).join(" / ")
+    : finalReportMarkdown
+      ? "final-report reference"
+      : "unavailable";
+
+  return {
+    runId,
+    artifactCategory: manifestRecord ? "review-pack export" : "unavailable",
+    availability: `${availableCount}/5 bounded artifact references available`,
+    reviewPackReference: manifestRecord ? "review-pack export" : "unavailable",
+    sourceTrust: hasAnyStringValue(sourceArtifacts) ? "source artifact" : "unavailable",
+    derivedTrust: hasAnyStringValue(generatedArtifacts) ? "derived summary" : "unavailable",
+    finalReportReference: redactValue(finalReportReference),
+    handoffReference: handoffSnapshotMarkdown ? "non-authorizing handoff" : "unavailable",
+    boundedDescription: redactValue(
+      extractBoundedLines(handoffSnapshotMarkdown, ARTIFACT_BOUNDARY_LINE_PREFIXES),
+    ),
+  };
+}
+
+async function buildEvidenceSummary(runId: string): Promise<EvidenceSummary | null> {
+  if (!isSafeRunId(runId)) {
+    return null;
+  }
+
+  const reviewPackDir = safeJoin(getReviewPacksRoot(), runId);
+  if (!reviewPackDir) {
+    return null;
+  }
+
+  let reviewPackStat;
+  try {
+    reviewPackStat = await fs.stat(reviewPackDir);
+  } catch {
+    return null;
+  }
+
+  if (!reviewPackStat.isDirectory()) {
+    return null;
+  }
+
+  const [verificationMarkdown, changedFilesMarkdown, handoffSnapshotMarkdown, finalReportMarkdown] =
+    await Promise.all([
+      readOptionalText(path.join(reviewPackDir, "verification.md")),
+      readOptionalText(path.join(reviewPackDir, "changed-files.md")),
+      readOptionalText(path.join(reviewPackDir, "handoff-snapshot.md")),
+      readOptionalText(path.join(reviewPackDir, "final-report-reference.md")),
+    ]);
+
+  const finalReportResult = extractScalar(finalReportMarkdown ?? "", "result");
+  const finalReportState = extractScalar(finalReportMarkdown ?? "", "formal_state");
+  const verificationChecks = extractHeadingBullets(verificationMarkdown, "## Checks Passed");
+  const closeoutPasses = stripUnavailableBullets(
+    extractHeadingBullets(changedFilesMarkdown, "## Declared Verification Passes"),
+  );
+  const closeoutFiles = stripUnavailableBullets(
+    extractHeadingBullets(changedFilesMarkdown, "## Declared Changed Files"),
+  );
+
+  return {
+    runId,
+    verificationResult: redactValue(extractVerificationResult(verificationMarkdown)),
+    verificationChecks: redactValue(summarizeVerificationChecks(verificationChecks)),
+    reviewPackReference: redactValue(
+      verificationMarkdown ? "recorded evidence references only" : "unavailable",
+    ),
+    finalReportEvidence: redactValue(
+      finalReportResult || finalReportState
+        ? [finalReportResult, finalReportState].filter(Boolean).join(" / ")
+        : "unavailable",
+    ),
+    closeoutEvidence: redactValue(
+      closeoutPasses.length > 0
+        ? summarizeList(closeoutPasses, "unavailable")
+        : closeoutFiles.length > 0
+          ? "recorded closeout scope"
+          : changedFilesMarkdown
+            ? "recorded closeout scope"
+            : "unavailable",
+    ),
+    boundedSummary: redactValue(
+      summarizeList(
+        [
+          extractBoundedLines(verificationMarkdown, EVIDENCE_BOUNDARY_LINE_PREFIXES),
+          extractBoundedLines(handoffSnapshotMarkdown, ARTIFACT_BOUNDARY_LINE_PREFIXES),
+        ].filter(line => line !== "unavailable"),
+        "unavailable",
+      ),
+    ),
+  };
+}
+
 function renderPage(input: {
   title: string;
   eyebrow: string;
@@ -426,6 +698,40 @@ function renderGateSummaryCard(gate: GateSummary): string {
     `          <div><dt>Review Result</dt><dd>${toDisplayValue(gate.reviewResult)}</dd></div>`,
     `          <div><dt>Route Type</dt><dd>${toDisplayValue(gate.routeType)}</dd></div>`,
     "        </dl>",
+    "      </section>",
+  ].join("\n");
+}
+
+function renderArtifactSummaryCard(summary: ArtifactSummary): string {
+  return [
+    '      <section class="panel">',
+    `        <h2><code>${escapeHtml(summary.runId)}</code></h2>`,
+    '        <dl class="meta">',
+    `          <div><dt>Artifact Category</dt><dd>${toDisplayValue(summary.artifactCategory)}</dd></div>`,
+    `          <div><dt>Availability</dt><dd>${toDisplayValue(summary.availability)}</dd></div>`,
+    `          <div><dt>Review-Pack Reference</dt><dd>${toDisplayValue(summary.reviewPackReference)}</dd></div>`,
+    `          <div><dt>Source Trust</dt><dd>${toDisplayValue(summary.sourceTrust)}</dd></div>`,
+    `          <div><dt>Derived Trust</dt><dd>${toDisplayValue(summary.derivedTrust)}</dd></div>`,
+    `          <div><dt>Final Report Reference</dt><dd>${toDisplayValue(summary.finalReportReference)}</dd></div>`,
+    `          <div><dt>Handoff Reference</dt><dd>${toDisplayValue(summary.handoffReference)}</dd></div>`,
+    "        </dl>",
+    `        <p><strong>Bounded description:</strong> ${toDisplayValue(summary.boundedDescription)}</p>`,
+    "      </section>",
+  ].join("\n");
+}
+
+function renderEvidenceSummaryCard(summary: EvidenceSummary): string {
+  return [
+    '      <section class="panel">',
+    `        <h2><code>${escapeHtml(summary.runId)}</code></h2>`,
+    '        <dl class="meta">',
+    `          <div><dt>Verification Result</dt><dd>${toDisplayValue(summary.verificationResult)}</dd></div>`,
+    `          <div><dt>Verification Checks</dt><dd>${toDisplayValue(summary.verificationChecks)}</dd></div>`,
+    `          <div><dt>Review-Pack Reference</dt><dd>${toDisplayValue(summary.reviewPackReference)}</dd></div>`,
+    `          <div><dt>Final Report Evidence</dt><dd>${toDisplayValue(summary.finalReportEvidence)}</dd></div>`,
+    `          <div><dt>Closeout Evidence</dt><dd>${toDisplayValue(summary.closeoutEvidence)}</dd></div>`,
+    "        </dl>",
+    `        <p><strong>Bounded summary:</strong> ${toDisplayValue(summary.boundedSummary)}</p>`,
     "      </section>",
   ].join("\n");
 }
@@ -541,6 +847,50 @@ export async function renderGatesPage(): Promise<RenderedViewerPage> {
       eyebrow: "Protected internal gate viewer",
       lede: "A bounded governance summary derived from review-pack and run artifacts.",
       notice: "This is status review only. It does not mutate governance state. It does not approve, reopen, or override gates.",
+      body,
+    }),
+  };
+}
+
+export async function renderArtifactsPage(): Promise<RenderedViewerPage> {
+  const reviewPackRunIds = await listDirectoryNames(getReviewPacksRoot());
+  const artifactEntries = (
+    await Promise.all(reviewPackRunIds.map(runId => buildArtifactSummary(runId)))
+  ).filter((entry): entry is ArtifactSummary => entry !== null);
+
+  const body = artifactEntries.length === 0
+    ? '<section class="panel"><p class="empty">No bounded artifact references are currently available.</p></section>'
+    : `<div class="panel-grid">\n${artifactEntries.map(entry => renderArtifactSummaryCard(entry)).join("\n")}\n    </div>`;
+
+  return {
+    statusCode: 200,
+    html: renderPage({
+      title: "Level 1 Readonly Artifacts",
+      eyebrow: "Protected internal artifact viewer",
+      lede: "A bounded readonly artifact reference view for existing review-pack outputs.",
+      notice: "This is a readonly artifact reference view. It does not edit, regenerate, delete, or authorize artifacts.",
+      body,
+    }),
+  };
+}
+
+export async function renderEvidencePage(): Promise<RenderedViewerPage> {
+  const reviewPackRunIds = await listDirectoryNames(getReviewPacksRoot());
+  const evidenceEntries = (
+    await Promise.all(reviewPackRunIds.map(runId => buildEvidenceSummary(runId)))
+  ).filter((entry): entry is EvidenceSummary => entry !== null);
+
+  const body = evidenceEntries.length === 0
+    ? '<section class="panel"><p class="empty">No recorded evidence references are currently available.</p></section>'
+    : `<div class="panel-grid">\n${evidenceEntries.map(entry => renderEvidenceSummaryCard(entry)).join("\n")}\n    </div>`;
+
+  return {
+    statusCode: 200,
+    html: renderPage({
+      title: "Level 1 Readonly Evidence",
+      eyebrow: "Protected internal evidence viewer",
+      lede: "A bounded readonly evidence summary derived from recorded review-pack artifacts.",
+      notice: "This is recorded evidence review only. It does not synthesize PASS, certify live repo truth, or authorize gate changes.",
       body,
     }),
   };

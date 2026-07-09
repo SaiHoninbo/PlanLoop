@@ -236,6 +236,55 @@ async function withViewerApp<T>(
   }
 }
 
+async function withEmptyViewerApp<T>(
+  run: (input: {
+    port: number;
+  }) => Promise<T>,
+): Promise<T> {
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-level1-viewer-empty-"));
+  const originalCwd = process.cwd();
+
+  try {
+    await initGitRepo(tempDir);
+    process.chdir(tempDir);
+
+    const workspaceRoot = path.join(tempDir, "workspace-root");
+    await fs.mkdir(workspaceRoot, { recursive: true });
+    await fs.writeFile(path.join(workspaceRoot, "hello.txt"), "hello\n", "utf8");
+
+    const config = parseConfig(["--root", workspaceRoot, "--allowed-host", "console.example.test"]);
+    const policyContext = await createPolicyContext(config);
+    const app = createReadonlyApp(policyContext);
+    const server = await new Promise<http.Server>(resolve => {
+      const httpServer = app.listen(0, "127.0.0.1", () => resolve(httpServer));
+    });
+
+    try {
+      const address = server.address();
+      if (!address || typeof address === "string") {
+        throw new Error("Server did not provide a TCP address.");
+      }
+
+      return await run({
+        port: address.port,
+      });
+    } finally {
+      await new Promise<void>((resolve, reject) => {
+        server.close(error => {
+          if (error) {
+            reject(error);
+            return;
+          }
+          resolve();
+        });
+      });
+    }
+  } finally {
+    process.chdir(originalCwd);
+    await fs.rm(tempDir, { recursive: true, force: true });
+  }
+}
+
 function assertNoUnsafeValues(body: string): void {
   for (const value of UNSAFE_VALUES) {
     assert.equal(body.includes(value), false, `Response leaked unsafe value: ${value}`);
@@ -363,11 +412,108 @@ test(
 );
 
 test(
+  "GET /console/artifacts exposes bounded readonly artifact references",
+  { concurrency: false },
+  async () => {
+    await withViewerApp(async ({ port, newerRunId, olderRunId }) => {
+      const response = await requestWithHostHeader({
+        host: "127.0.0.1",
+        port,
+        path: "/console/artifacts",
+        hostHeader: "127.0.0.1",
+      });
+
+      assert.equal(response.statusCode, 200);
+      assert.match(response.contentType, /^text\/html;\s*charset=utf-8/i);
+      assert.match(response.body, /Level 1 Readonly Artifacts/);
+      assert.match(response.body, /This is a readonly artifact reference view\./);
+      assert.match(response.body, /It does not edit, regenerate, delete, or authorize artifacts\./);
+      assert.match(response.body, /review-pack export/);
+      assert.match(response.body, /source artifact/);
+      assert.match(response.body, /derived summary/);
+      assert.match(response.body, /non-authorizing handoff/);
+      assert.match(response.body, /PASS \/ NEWER_GATE_CLOSED_REMOTE_ALIGNED/);
+      assert.equal(response.body.includes("filesystem browse"), false);
+      assert.equal(response.body.includes("approve"), false);
+      assert.equal(response.body.includes("commit"), false);
+      assertNoUnsafeValues(response.body);
+
+      const newerIndex = response.body.indexOf(newerRunId);
+      const olderIndex = response.body.indexOf(olderRunId);
+      assert.notEqual(newerIndex, -1);
+      assert.notEqual(olderIndex, -1);
+      assert.equal(newerIndex < olderIndex, true);
+    });
+  },
+);
+
+test(
+  "GET /console/evidence exposes bounded recorded evidence summaries",
+  { concurrency: false },
+  async () => {
+    await withViewerApp(async ({ port, newerRunId, olderRunId }) => {
+      const response = await requestWithHostHeader({
+        host: "127.0.0.1",
+        port,
+        path: "/console/evidence",
+        hostHeader: "127.0.0.1",
+      });
+
+      assert.equal(response.statusCode, 200);
+      assert.match(response.contentType, /^text\/html;\s*charset=utf-8/i);
+      assert.match(response.body, /Level 1 Readonly Evidence/);
+      assert.match(response.body, /This is recorded evidence review only\./);
+      assert.match(response.body, /It does not synthesize PASS, certify live repo truth, or authorize gate changes\./);
+      assert.match(response.body, />PASS</);
+      assert.match(response.body, /recorded evidence references only/);
+      assert.match(response.body, /artifact_presence/);
+      assert.match(response.body, /execution_boundary/);
+      assert.match(response.body, /recorded closeout scope/);
+      assert.equal(response.body.includes("reopen"), false);
+      assert.equal(response.body.includes("gate reopening"), false);
+      assertNoUnsafeValues(response.body);
+
+      const newerIndex = response.body.indexOf(newerRunId);
+      const olderIndex = response.body.indexOf(olderRunId);
+      assert.notEqual(newerIndex, -1);
+      assert.notEqual(olderIndex, -1);
+      assert.equal(newerIndex < olderIndex, true);
+    });
+  },
+);
+
+test(
+  "artifacts and evidence routes return safe empty states when no review-pack artifacts exist",
+  { concurrency: false },
+  async () => {
+    await withEmptyViewerApp(async ({ port }) => {
+      const artifactsResponse = await requestWithHostHeader({
+        host: "127.0.0.1",
+        port,
+        path: "/console/artifacts",
+        hostHeader: "127.0.0.1",
+      });
+      assert.equal(artifactsResponse.statusCode, 200);
+      assert.match(artifactsResponse.body, /No bounded artifact references are currently available\./);
+
+      const evidenceResponse = await requestWithHostHeader({
+        host: "127.0.0.1",
+        port,
+        path: "/console/evidence",
+        hostHeader: "127.0.0.1",
+      });
+      assert.equal(evidenceResponse.statusCode, 200);
+      assert.match(evidenceResponse.body, /No recorded evidence references are currently available\./);
+    });
+  },
+);
+
+test(
   "new Level 1 routes reuse the existing localhost-only boundary and do not regress /console",
   { concurrency: false },
   async () => {
     await withViewerApp(async ({ port }) => {
-      for (const route of ["/console", "/console/runs", "/console/gates"]) {
+      for (const route of ["/console", "/console/runs", "/console/gates", "/console/artifacts", "/console/evidence"]) {
         const nonLocalResponse = await requestWithHostHeader({
           host: "127.0.0.1",
           port,

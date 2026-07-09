@@ -13,6 +13,8 @@ import {
   SERVER_VERSION,
 } from "./status.js";
 import {
+  renderArtifactsPage,
+  renderEvidencePage,
   renderGatesPage,
   renderRunDetailPage,
   renderRunsPage,
@@ -274,6 +276,14 @@ export function createReadonlyApp(
 
   app.get("/console/gates", async (req: Request, res: Response) => {
     await sendRenderedViewerPage(req, res, async () => await renderGatesPage());
+  });
+
+  app.get("/console/artifacts", async (req: Request, res: Response) => {
+    await sendRenderedViewerPage(req, res, async () => await renderArtifactsPage());
+  });
+
+  app.get("/console/evidence", async (req: Request, res: Response) => {
+    await sendRenderedViewerPage(req, res, async () => await renderEvidencePage());
   });
 
   app.get("/health", (_req: Request, res: Response) => {
