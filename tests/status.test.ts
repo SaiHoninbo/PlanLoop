@@ -105,6 +105,9 @@ test("http app exposes compatible /health and extended /status endpoints", async
       assert.match(consoleHtml, /Level 0 personal local console/);
       assert.match(consoleHtml, /Safety Boundary/);
       assert.match(consoleHtml, /Next Gate Guidance/);
+      assert.match(consoleHtml, /Transport and Limits/);
+      assert.match(consoleHtml, /Local only/);
+      assert.match(consoleHtml, /Metadata only/);
       assert.match(consoleHtml, /No execution authority/i);
       assert.match(consoleHtml, /No approval authority/i);
       assert.match(consoleHtml, /No root management controls/i);
