@@ -1,0 +1,393 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { execFile as execFileCallback } from "node:child_process";
+import fs from "node:fs/promises";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { promisify } from "node:util";
+import { parseConfig } from "../src/config.js";
+import { createReadonlyApp } from "../src/index.js";
+import { createPolicyContext } from "../src/policy.js";
+import { createOrchestratorRunArtifacts } from "../src/orchestrator/runArtifacts.js";
+import { createCodexPlanReviewRequest } from "../src/orchestrator/reviewRequest.js";
+import { importCodexPlanReview } from "../src/orchestrator/reviewImport.js";
+import { normalizeCodexPlanReviewDecision } from "../src/orchestrator/decisionNormalize.js";
+import { routeDecisionToHandoff } from "../src/orchestrator/handoffRouter.js";
+import { consumeHandoffToDownstreamArtifact } from "../src/orchestrator/handoffConsumer.js";
+import { createReviewPackExport } from "../src/orchestrator/reviewPackExport.js";
+
+const execFile = promisify(execFileCallback);
+const UNSAFE_VALUES = [
+  "/tmp/planloop-secret-root",
+  "/Users/example/private-root",
+  "realpath: /Users/example/private-root",
+  "token: sk-test-secret",
+  "credential: hunter2",
+  "tunnel: https://example.trycloudflare.com",
+  "env: OPENAI_API_KEY=secret",
+  "shell: git status --short",
+];
+
+async function requestWithHostHeader(input: {
+  host: string;
+  port: number;
+  path: string;
+  hostHeader: string;
+}): Promise<{ statusCode: number; contentType: string; body: string }> {
+  return await new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        host: input.host,
+        port: input.port,
+        path: input.path,
+        method: "GET",
+        headers: {
+          Host: input.hostHeader,
+        },
+      },
+      res => {
+        const chunks: Buffer[] = [];
+        res.on("data", chunk => {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        });
+        res.on("end", () => {
+          resolve({
+            statusCode: res.statusCode ?? 0,
+            contentType: String(res.headers["content-type"] ?? ""),
+            body: Buffer.concat(chunks).toString("utf8"),
+          });
+        });
+      },
+    );
+
+    req.on("error", reject);
+    req.end();
+  });
+}
+
+async function initGitRepo(tempDir: string): Promise<void> {
+  await execFile("git", ["init", "-b", "main"], { cwd: tempDir });
+  await execFile("git", ["config", "user.name", "Codex Test"], { cwd: tempDir });
+  await execFile("git", ["config", "user.email", "codex@example.com"], { cwd: tempDir });
+  await fs.writeFile(path.join(tempDir, "README.md"), "# temp\n", "utf8");
+  await execFile("git", ["add", "README.md"], { cwd: tempDir });
+  await execFile("git", ["commit", "-m", "init"], { cwd: tempDir });
+}
+
+async function createCompletedRun(input: {
+  tempDir: string;
+  runId: string;
+  requestHeading: string;
+  recommendedNextGate: string;
+  formalState: string;
+  result: string;
+}): Promise<void> {
+  const [timestampPart, randomHex] = input.runId.split("-");
+  if (!timestampPart || !randomHex) {
+    throw new Error(`Invalid test run id: ${input.runId}`);
+  }
+
+  const runArtifacts = await createOrchestratorRunArtifacts({
+    baseDir: path.join(input.tempDir, ".orchestrator", "runs"),
+    now: () =>
+      new Date(
+        `${timestampPart.slice(0, 4)}-${timestampPart.slice(4, 6)}-${timestampPart.slice(6, 8)}T${timestampPart.slice(9, 11)}:${timestampPart.slice(11, 13)}:${timestampPart.slice(13, 15)}.000Z`,
+      ),
+    randomHex: () => randomHex,
+    requestMarkdown: [
+      `# ${input.requestHeading}`,
+      "",
+      ...UNSAFE_VALUES,
+      "",
+    ].join("\n"),
+    repoContextPackMarkdown: "# Repo Context\n\nCurrent orchestrator chain exists.\n",
+    planDraftMarkdown: "# Plan Draft\n\n1. Prepare readonly viewer evidence.\n",
+  });
+
+  const runDir = runArtifacts.runDir;
+  await createCodexPlanReviewRequest({ runDir });
+
+  const reviewPath = path.join(input.tempDir, `${input.runId}-codex-review.md`);
+  await fs.writeFile(
+    reviewPath,
+    "# Codex Review\n\nPASS. Proceed with readonly viewer preparation.\n",
+    "utf8",
+  );
+
+  await importCodexPlanReview({
+    runDir,
+    reviewPath,
+    reviewResult: "PASS",
+    safeToProceed: true,
+    recommendedNextGate: input.recommendedNextGate,
+  });
+  await normalizeCodexPlanReviewDecision({ runDir });
+  await routeDecisionToHandoff({ runDir });
+  await consumeHandoffToDownstreamArtifact({ runDir });
+
+  await fs.appendFile(
+    path.join(runDir, "execution-prep-handoff.md"),
+    `\n${UNSAFE_VALUES.join("\n")}\n`,
+    "utf8",
+  );
+
+  const finalReportPath = path.join(input.tempDir, `${input.runId}-closure.md`);
+  await fs.writeFile(
+    finalReportPath,
+    [
+      `result: ${input.result}`,
+      `formal_state: ${input.formalState}`,
+      "",
+      ...UNSAFE_VALUES,
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+
+  await createReviewPackExport({
+    runDir,
+    finalReportPath,
+    outputDir: path.join(input.tempDir, ".orchestrator", "review-packs", input.runId),
+  });
+
+  await fs.appendFile(
+    path.join(input.tempDir, ".orchestrator", "review-packs", input.runId, "gate-summary.md"),
+    `\n${UNSAFE_VALUES.join("\n")}\n`,
+    "utf8",
+  );
+  await fs.appendFile(
+    path.join(input.tempDir, ".orchestrator", "review-packs", input.runId, "final-report-reference.md"),
+    `\n${UNSAFE_VALUES.join("\n")}\n`,
+    "utf8",
+  );
+}
+
+async function withViewerApp<T>(
+  run: (input: {
+    port: number;
+    newerRunId: string;
+    olderRunId: string;
+  }) => Promise<T>,
+): Promise<T> {
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-level1-viewer-"));
+  const originalCwd = process.cwd();
+
+  try {
+    await initGitRepo(tempDir);
+    process.chdir(tempDir);
+
+    const workspaceRoot = path.join(tempDir, "workspace-root");
+    await fs.mkdir(workspaceRoot, { recursive: true });
+    await fs.writeFile(path.join(workspaceRoot, "hello.txt"), "hello\n", "utf8");
+
+    const newerRunId = "20260710T120000Z-deadbeef";
+    const olderRunId = "20260709T120000Z-beadfeed";
+
+    await createCompletedRun({
+      tempDir,
+      runId: olderRunId,
+      requestHeading: "Older readonly run",
+      recommendedNextGate: "PLANLOOP_REVIEW_PACK_EXPORT_MVP_GATE",
+      formalState: "OLDER_GATE_CLOSED_REMOTE_ALIGNED",
+      result: "PASS",
+    });
+    await createCompletedRun({
+      tempDir,
+      runId: newerRunId,
+      requestHeading: "Newest readonly run",
+      recommendedNextGate: "PLANLOOP_IMPLEMENTATION_GATE",
+      formalState: "NEWER_GATE_CLOSED_REMOTE_ALIGNED",
+      result: "PASS",
+    });
+
+    const config = parseConfig(["--root", workspaceRoot, "--allowed-host", "console.example.test"]);
+    const policyContext = await createPolicyContext(config);
+    const app = createReadonlyApp(policyContext);
+    const server = await new Promise<http.Server>(resolve => {
+      const httpServer = app.listen(0, "127.0.0.1", () => resolve(httpServer));
+    });
+
+    try {
+      const address = server.address();
+      if (!address || typeof address === "string") {
+        throw new Error("Server did not provide a TCP address.");
+      }
+
+      return await run({
+        port: address.port,
+        newerRunId,
+        olderRunId,
+      });
+    } finally {
+      await new Promise<void>((resolve, reject) => {
+        server.close(error => {
+          if (error) {
+            reject(error);
+            return;
+          }
+          resolve();
+        });
+      });
+    }
+  } finally {
+    process.chdir(originalCwd);
+    await fs.rm(tempDir, { recursive: true, force: true });
+  }
+}
+
+function assertNoUnsafeValues(body: string): void {
+  for (const value of UNSAFE_VALUES) {
+    assert.equal(body.includes(value), false, `Response leaked unsafe value: ${value}`);
+  }
+}
+
+test(
+  "GET /console/runs exposes a bounded readonly run summary list",
+  { concurrency: false },
+  async () => {
+    await withViewerApp(async ({ port, newerRunId, olderRunId }) => {
+      const response = await requestWithHostHeader({
+        host: "127.0.0.1",
+        port,
+        path: "/console/runs",
+        hostHeader: "127.0.0.1",
+      });
+
+      assert.equal(response.statusCode, 200);
+      assert.match(response.contentType, /^text\/html;\s*charset=utf-8/i);
+      assert.match(response.body, /Level 1 Readonly Runs/);
+      assert.match(response.body, /This is a readonly artifact summary\./);
+      assert.match(response.body, /It does not authorize execution, approval, or repo-truth certification\./);
+      assert.match(response.body, /PLANLOOP_IMPLEMENTATION_GATE/);
+      assert.match(response.body, /5\/5 artifacts available/);
+      assert.equal(response.body.includes("execute"), false);
+      assert.equal(response.body.includes("approve"), false);
+      assert.equal(response.body.includes("retry"), false);
+      assert.equal(response.body.includes("rerun"), false);
+      assertNoUnsafeValues(response.body);
+
+      const newerIndex = response.body.indexOf(newerRunId);
+      const olderIndex = response.body.indexOf(olderRunId);
+      assert.notEqual(newerIndex, -1);
+      assert.notEqual(olderIndex, -1);
+      assert.equal(newerIndex < olderIndex, true);
+    });
+  },
+);
+
+test(
+  "GET /console/runs/:id exposes bounded detail and safe not-found behavior",
+  { concurrency: false },
+  async () => {
+    await withViewerApp(async ({ port, newerRunId }) => {
+      const detailResponse = await requestWithHostHeader({
+        host: "127.0.0.1",
+        port,
+        path: `/console/runs/${newerRunId}`,
+        hostHeader: "127.0.0.1",
+      });
+
+      assert.equal(detailResponse.statusCode, 200);
+      assert.match(detailResponse.contentType, /^text\/html;\s*charset=utf-8/i);
+      assert.match(detailResponse.body, /Level 1 Readonly Run Detail/);
+      assert.match(detailResponse.body, /This is a reference-only run detail view\./);
+      assert.match(detailResponse.body, /It does not certify live repo truth\./);
+      assert.match(detailResponse.body, /It does not authorize execution, approval, or write\/control actions\./);
+      assert.match(detailResponse.body, /Newest readonly run/);
+      assert.match(detailResponse.body, /PLANLOOP_IMPLEMENTATION_GATE/);
+      assert.equal(detailResponse.body.includes("# Newest readonly run"), false);
+      assertNoUnsafeValues(detailResponse.body);
+
+      const unknownResponse = await requestWithHostHeader({
+        host: "127.0.0.1",
+        port,
+        path: "/console/runs/20260701T000000Z-aaaaaaaa",
+        hostHeader: "127.0.0.1",
+      });
+      assert.equal(unknownResponse.statusCode, 404);
+      assert.match(unknownResponse.contentType, /^text\/html;\s*charset=utf-8/i);
+      assert.match(unknownResponse.body, /Run Not Found/);
+
+      for (const traversalPath of [
+        "/console/runs/..",
+        "/console/runs/%2e%2e",
+        "/console/runs/..%2Fsecret",
+        "/console/runs/%2Fetc%2Fpasswd",
+        "/console/runs/%5Cwindows",
+      ]) {
+        const traversalResponse = await requestWithHostHeader({
+          host: "127.0.0.1",
+          port,
+          path: traversalPath,
+          hostHeader: "127.0.0.1",
+        });
+        assert.equal(traversalResponse.statusCode, 404, `Expected safe 404 for ${traversalPath}`);
+      }
+    });
+  },
+);
+
+test(
+  "GET /console/gates exposes bounded gate summaries with deterministic ordering",
+  { concurrency: false },
+  async () => {
+    await withViewerApp(async ({ port, newerRunId, olderRunId }) => {
+      const response = await requestWithHostHeader({
+        host: "127.0.0.1",
+        port,
+        path: "/console/gates",
+        hostHeader: "127.0.0.1",
+      });
+
+      assert.equal(response.statusCode, 200);
+      assert.match(response.contentType, /^text\/html;\s*charset=utf-8/i);
+      assert.match(response.body, /Level 1 Readonly Gates/);
+      assert.match(response.body, /This is status review only\./);
+      assert.match(response.body, /It does not mutate governance state\./);
+      assert.match(response.body, /It does not approve, reopen, or override gates\./);
+      assert.match(response.body, /PLANLOOP_IMPLEMENTATION_GATE/);
+      assert.match(response.body, /NEWER_GATE_CLOSED_REMOTE_ALIGNED/);
+      assert.match(response.body, /PASS/);
+      assert.equal(response.body.includes("commit"), false);
+      assert.equal(response.body.includes("push"), false);
+      assertNoUnsafeValues(response.body);
+
+      const newerIndex = response.body.indexOf(newerRunId);
+      const olderIndex = response.body.indexOf(olderRunId);
+      assert.notEqual(newerIndex, -1);
+      assert.notEqual(olderIndex, -1);
+      assert.equal(newerIndex < olderIndex, true);
+    });
+  },
+);
+
+test(
+  "new Level 1 routes reuse the existing localhost-only boundary and do not regress /console",
+  { concurrency: false },
+  async () => {
+    await withViewerApp(async ({ port }) => {
+      for (const route of ["/console", "/console/runs", "/console/gates"]) {
+        const nonLocalResponse = await requestWithHostHeader({
+          host: "127.0.0.1",
+          port,
+          path: route,
+          hostHeader: "console.example.test",
+        });
+        assert.equal(nonLocalResponse.statusCode, 404);
+        assert.match(nonLocalResponse.contentType, /^text\/plain/i);
+        assert.equal(nonLocalResponse.body.trim(), "Not found.");
+      }
+
+      const consoleResponse = await requestWithHostHeader({
+        host: "127.0.0.1",
+        port,
+        path: "/console",
+        hostHeader: "127.0.0.1",
+      });
+      assert.equal(consoleResponse.statusCode, 200);
+      assert.match(consoleResponse.body, /Readonly Operator Console/);
+      assert.match(consoleResponse.body, /Level 0 personal local console/);
+    });
+  },
+);

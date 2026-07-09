@@ -12,6 +12,11 @@ import {
   SERVER_NAME,
   SERVER_VERSION,
 } from "./status.js";
+import {
+  renderGatesPage,
+  renderRunDetailPage,
+  renderRunsPage,
+} from "./console/level1ReadonlyViewer.js";
 import { registerListDirTool } from "./tools/listDir.js";
 import { registerReadFileTool } from "./tools/readFile.js";
 import { registerSearchTextTool } from "./tools/searchText.js";
@@ -205,6 +210,20 @@ function sendReadonlyConsole(
   res.type("html").send(renderReadonlyConsole(policyContext));
 }
 
+async function sendRenderedViewerPage(
+  req: Request,
+  res: Response,
+  renderPage: () => Promise<{ statusCode: number; html: string }>,
+): Promise<void> {
+  if (!isLocalConsoleRequest(req)) {
+    res.status(404).type("text/plain").send("Not found.");
+    return;
+  }
+
+  const rendered = await renderPage();
+  res.status(rendered.statusCode).type("html").send(rendered.html);
+}
+
 function buildMcpServer(policyContext: Awaited<ReturnType<typeof createPolicyContext>>): McpServer {
   const server = new McpServer(
     {
@@ -239,6 +258,22 @@ export function createReadonlyApp(
 
   app.get("/console", (req: Request, res: Response) => {
     sendReadonlyConsole(req, res, policyContext);
+  });
+
+  app.get("/console/runs", async (req: Request, res: Response) => {
+    await sendRenderedViewerPage(req, res, async () => await renderRunsPage());
+  });
+
+  app.get("/console/runs/:id", async (req: Request, res: Response) => {
+    await sendRenderedViewerPage(
+      req,
+      res,
+      async () => await renderRunDetailPage(String(req.params.id ?? "")),
+    );
+  });
+
+  app.get("/console/gates", async (req: Request, res: Response) => {
+    await sendRenderedViewerPage(req, res, async () => await renderGatesPage());
   });
 
   app.get("/health", (_req: Request, res: Response) => {
