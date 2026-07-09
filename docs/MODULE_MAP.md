@@ -237,6 +237,14 @@
 - 主要輸出：token savings docs contract，供後續人工 closeout 與未來 calculator implementation 使用
 - 邊界：這是 docs contract only，不是 runtime 功能，不是 CLI implementation，不是 dashboard，也不是 pricing / billing truth
 
+#### Token savings calculator
+
+- 檔案：`src/orchestrator/tokenSavings.ts`、`src/orchestrator/tokenSavingsCli.ts`
+- 責任：消費已宣告的 closeout token / efficiency evidence，產出 aggregate token savings / efficiency summary，供 execution feedback aggregation 與 acceleration traceability 使用
+- 主要輸入：單一 closeout markdown 或 runs directory 內的 markdown artifacts
+- 主要輸出：aggregate evidence summary markdown
+- 邊界：這屬於 orchestrator artifact workflow，不是 runtime，不是 dashboard，不是 pricing / billing，也不是 execution authority
+
 #### Repo adapter profile
 
 - 檔案：`src/orchestrator/repoAdapterProfile.ts`、`src/orchestrator/repoAdapterProfileCli.ts`

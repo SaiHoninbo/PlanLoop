@@ -280,6 +280,14 @@ It does not implement:
 
 Those changes require a separate implementation gate.
 
+## Calculator CLI
+
+`orchestrator:token-savings` reads declared `Token / Efficiency Evidence`
+sections and produces an aggregate summary.
+It is fail-soft for missing optional evidence and does not mutate source
+artifacts. The summary remains evidence only and does not provide
+authorization, pricing truth, or billing truth.
+
 ## Stop Conditions
 
 Stop and replan if any follow-up work requires:
