@@ -53,6 +53,29 @@ Typical artifact names in that flow include:
 - `execution-feedback-summary.md`
 - `pattern-library.md`
 
+## Token Savings Measurement Cycle
+
+After the token savings contract and calculator are in place, the next
+operational step is a forward-only measurement cycle.
+
+That cycle means:
+
+1. future lanes add `## Token / Efficiency Evidence` when available
+2. missing evidence stays `not declared`
+3. old artifacts are not backfilled
+4. aggregate review uses `npm run orchestrator:token-savings -- --runs .orchestrator/runs`
+
+The first provisional review should happen after 5 closed lanes.
+The first-cycle review should happen after 10 closed lanes.
+
+During this measurement cycle:
+
+- no new implementation work is implied
+- no dashboard work is implied
+- no pricing or billing work is implied
+- no `.orchestrator` artifact mutation is implied
+- multiplier changes are deferred until the 10-lane review
+
 ## Walkthrough Boundaries
 
 All walkthroughs remain:

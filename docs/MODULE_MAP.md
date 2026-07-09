@@ -245,6 +245,14 @@
 - 主要輸出：aggregate evidence summary markdown
 - 邊界：這屬於 orchestrator artifact workflow，不是 runtime，不是 dashboard，不是 pricing / billing，也不是 execution authority
 
+#### Token savings first measurement cycle
+
+- 檔案：`docs/token-savings-evidence-layer.md`、`docs/orchestrator-walkthroughs.md`
+- 責任：定義 Phase 2 之後的 forward-only evidence adoption 與 first aggregate review protocol，要求未來 lane 盡量填寫 `Token / Efficiency Evidence` 並在 5-10 條 lane 後執行 aggregate review
+- 主要輸入：未來 closeout evidence、既有 token savings calculator、calculator 的 aggregate evidence output
+- 主要輸出：measurement-cycle protocol 與 aggregate review adoption guidance
+- 邊界：這是 docs-only adoption protocol，不是新 implementation gate，不是 dashboard，不是 pricing / billing，不回填舊 artifacts，也不改 execution authority
+
 #### Repo adapter profile
 
 - 檔案：`src/orchestrator/repoAdapterProfile.ts`、`src/orchestrator/repoAdapterProfileCli.ts`
