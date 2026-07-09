@@ -16,6 +16,8 @@ import { registerListDirTool } from "./tools/listDir.js";
 import { registerReadFileTool } from "./tools/readFile.js";
 import { registerSearchTextTool } from "./tools/searchText.js";
 
+const LOCALHOST_CONSOLE_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
+
 function escapeHtml(value: string): string {
   return value
     .replaceAll("&", "&amp;")
@@ -163,6 +165,23 @@ function renderReadonlyConsole(policyContext: Awaited<ReturnType<typeof createPo
   ].join("\n");
 }
 
+function isLocalConsoleRequest(req: Request): boolean {
+  return LOCALHOST_CONSOLE_HOSTS.has(req.hostname.toLowerCase());
+}
+
+function sendReadonlyConsole(
+  req: Request,
+  res: Response,
+  policyContext: Awaited<ReturnType<typeof createPolicyContext>>,
+): void {
+  if (!isLocalConsoleRequest(req)) {
+    res.status(404).type("text/plain").send("Not found.");
+    return;
+  }
+
+  res.type("html").send(renderReadonlyConsole(policyContext));
+}
+
 function buildMcpServer(policyContext: Awaited<ReturnType<typeof createPolicyContext>>): McpServer {
   const server = new McpServer(
     {
@@ -191,8 +210,12 @@ export function createReadonlyApp(
   const allowedHosts = [...new Set([...localhostHosts, ...config.allowedHosts])];
   const app = createMcpExpressApp({ host: config.host, allowedHosts });
 
-  app.get("/", (_req: Request, res: Response) => {
-    res.type("html").send(renderReadonlyConsole(policyContext));
+  app.get("/", (req: Request, res: Response) => {
+    sendReadonlyConsole(req, res, policyContext);
+  });
+
+  app.get("/console", (req: Request, res: Response) => {
+    sendReadonlyConsole(req, res, policyContext);
   });
 
   app.get("/health", (_req: Request, res: Response) => {

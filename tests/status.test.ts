@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { parseConfig } from "../src/config.js";
@@ -9,6 +10,7 @@ import { createPolicyContext } from "../src/policy.js";
 import { buildHealthPayload, buildStatusPayload } from "../src/status.js";
 
 async function withPolicyContext<T>(
+  configArgs: string[],
   run: (input: {
     cleanup: () => Promise<void>;
     rootPath: string;
@@ -18,7 +20,7 @@ async function withPolicyContext<T>(
   const rootPath = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-status-"));
   await fs.writeFile(path.join(rootPath, "hello.txt"), "hello\n", "utf8");
 
-  const config = parseConfig(["--root", rootPath]);
+  const config = parseConfig(["--root", rootPath, ...configArgs]);
   const policyContext = await createPolicyContext(config);
 
   try {
@@ -34,8 +36,45 @@ async function withPolicyContext<T>(
   }
 }
 
+async function requestWithHostHeader(input: {
+  host: string;
+  port: number;
+  path: string;
+  hostHeader: string;
+}): Promise<{ statusCode: number; contentType: string; body: string }> {
+  return await new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        host: input.host,
+        port: input.port,
+        path: input.path,
+        method: "GET",
+        headers: {
+          Host: input.hostHeader,
+        },
+      },
+      res => {
+        const chunks: Buffer[] = [];
+        res.on("data", chunk => {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        });
+        res.on("end", () => {
+          resolve({
+            statusCode: res.statusCode ?? 0,
+            contentType: String(res.headers["content-type"] ?? ""),
+            body: Buffer.concat(chunks).toString("utf8"),
+          });
+        });
+      },
+    );
+
+    req.on("error", reject);
+    req.end();
+  });
+}
+
 test("status payload includes the required single-profile audit keys", async () => {
-  await withPolicyContext(async ({ policyContext }) => {
+  await withPolicyContext([], async ({ policyContext }) => {
     const payload = buildStatusPayload(policyContext);
 
     assert.equal(payload.status, "ok");
@@ -55,7 +94,7 @@ test("status payload includes the required single-profile audit keys", async () 
 });
 
 test("health payload preserves the existing compatibility fields", async () => {
-  await withPolicyContext(async ({ policyContext }) => {
+  await withPolicyContext([], async ({ policyContext }) => {
     const payload = buildHealthPayload(policyContext);
 
     assert.deepEqual(payload, {
@@ -67,7 +106,7 @@ test("health payload preserves the existing compatibility fields", async () => {
 });
 
 test("http app exposes compatible /health and extended /status endpoints", async () => {
-  await withPolicyContext(async ({ policyContext, rootPath }) => {
+  await withPolicyContext(["--allowed-host", "console.example.test"], async ({ policyContext, rootPath }) => {
     const app = createReadonlyApp(policyContext);
     const server = await new Promise<import("node:http").Server>(resolve => {
       const httpServer = app.listen(0, "127.0.0.1", () => resolve(httpServer));
@@ -115,6 +154,29 @@ test("http app exposes compatible /health and extended /status endpoints", async
       assert.equal(consoleHtml.includes("hello.txt"), false);
       assert.equal(consoleHtml.includes("root_realpath"), false);
       assert.equal(consoleHtml.includes("BEGIN PRIVATE KEY"), false);
+
+      const canonicalConsoleResponse = await fetch(`${baseUrl}/console`);
+      assert.equal(canonicalConsoleResponse.status, 200);
+      assert.match(canonicalConsoleResponse.headers.get("content-type") ?? "", /text\/html/);
+      const canonicalConsoleHtml = await canonicalConsoleResponse.text();
+      assert.match(canonicalConsoleHtml, /Readonly Operator Console/);
+      assert.equal(canonicalConsoleHtml.includes(rootPath), false);
+
+      const nonLocalRootResponse = await requestWithHostHeader({
+        host: "127.0.0.1",
+        port: address.port,
+        path: "/",
+        hostHeader: "console.example.test",
+      });
+      assert.equal(nonLocalRootResponse.statusCode, 404);
+
+      const nonLocalConsoleResponse = await requestWithHostHeader({
+        host: "127.0.0.1",
+        port: address.port,
+        path: "/console",
+        hostHeader: "console.example.test",
+      });
+      assert.equal(nonLocalConsoleResponse.statusCode, 404);
 
       const statusResponse = await fetch(`${baseUrl}/status`);
       assert.equal(statusResponse.status, 200);
