@@ -205,6 +205,14 @@
 - 責任：定義何時可使用 bounded combined execution closeout，並固定其治理證據欄位
 - 邊界：這是 orchestrator / execution governance / docs contract，不是 runtime performance 工作，不是 MCP runtime 行為，不是 HTTP endpoint 行為，也不是 operator console feature work
 
+#### Cross-repo execution router plan
+
+- 檔案：`src/orchestrator/crossRepoExecutionRouterPlan.ts`、`src/orchestrator/crossRepoExecutionRouterPlanCli.ts`
+- 責任：產出 `cross-repo-execution-plan.md`，把 GPT acceleration candidate 轉成可交給 Codex 收斂的 planning artifact
+- 主要輸入：`request.md`、optional target repo、known baseline、candidate scope
+- 主要輸出：`cross-repo-execution-plan.md`
+- 邊界：這是 product / implementation planning capability，不是 repo-wide enforcement framework，不直接讀外部 repo，也不授權 execution
+
 ### 模組邊界
 
 - orchestrator 依賴 markdown / JSON artifact 契約運作
