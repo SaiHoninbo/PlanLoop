@@ -25,6 +25,16 @@ trim_line() {
   printf '%s' "$1" | tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//'
 }
 
+strip_wrapping_quotes() {
+  local value="$1"
+
+  if [[ "$value" == \'*\' || "$value" == \"*\" ]]; then
+    value="${value:1:${#value}-2}"
+  fi
+
+  printf '%s' "$value"
+}
+
 expand_home_path() {
   local repo_path="$1"
   if [[ "$repo_path" == "~/"* ]]; then
@@ -123,6 +133,8 @@ add_repo_from_path() {
   ensure_config
 
   local repo_path="$1"
+  repo_path="$(trim_line "$repo_path")"
+  repo_path="$(strip_wrapping_quotes "$repo_path")"
   repo_path="$(trim_line "$repo_path")"
   repo_path="$(expand_home_path "$repo_path")"
 
@@ -319,40 +331,40 @@ main() {
     read -r -p "請選擇 [1-13]: " choice
     case "$choice" in
       1)
-        start_server_and_tunnel
+        start_server_and_tunnel || true
         ;;
       2)
-        show_health_status
+        show_health_status || true
         ;;
       3)
-        show_connector_url
+        show_connector_url || true
         ;;
       4)
-        switch_to_copied_repo_and_tunnel
+        switch_to_copied_repo_and_tunnel || true
         ;;
       5)
-        stop_server_and_tunnel
+        stop_server_and_tunnel || true
         ;;
       6)
-        restart_named_tunnel
+        restart_named_tunnel || true
         ;;
       7)
-        list_roots
+        list_roots || true
         ;;
       8)
-        add_repo_from_clipboard
+        add_repo_from_clipboard || true
         ;;
       9)
-        add_repo_manually
+        add_repo_manually || true
         ;;
       10)
-        remove_repo
+        remove_repo || true
         ;;
       11)
-        open_config_in_editor
+        open_config_in_editor || true
         ;;
       12)
-        start_server
+        start_server || true
         ;;
       13)
         exit 0
