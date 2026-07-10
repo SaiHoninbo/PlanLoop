@@ -6,7 +6,12 @@ export interface AppConfig {
   root: string;
   rootLabel: string;
   roots: RootConfig[];
+  explicitConfiguredRoots: RootConfig[];
+  fallbackRoot: RootConfig;
+  activeStartupRoots: RootConfig[];
   deviceRepoMappingsFile?: string;
+  localRootApprovalsFile?: string;
+  explicitRootMappingsConfigured: boolean;
   port: number;
   host: string;
   allowedHosts: string[];
@@ -84,7 +89,7 @@ export function normalizeRootAlias(input: string): string {
   return alias;
 }
 
-function buildRootLabelFromAlias(alias: string): string {
+export function buildRootLabelFromAlias(alias: string): string {
   return alias.replaceAll("-", "_").toUpperCase();
 }
 
@@ -134,7 +139,7 @@ function parseAbsoluteLocalJsonPath(
   return expanded;
 }
 
-function isDangerousRootCandidate(rootPath: string): boolean {
+export function isDangerousRootCandidate(rootPath: string): boolean {
   const normalized = path.resolve(rootPath);
   const home = path.resolve(os.homedir());
 
@@ -162,6 +167,10 @@ export function parseConfig(argv: string[]): AppConfig {
   let deviceRepoMappingsFile = parseAbsoluteLocalJsonPath(
     process.env.MCP_DEVICE_REPO_MAPPINGS_FILE,
     "MCP_DEVICE_REPO_MAPPINGS_FILE",
+  );
+  let localRootApprovalsFile = parseAbsoluteLocalJsonPath(
+    process.env.MCP_LOCAL_ROOT_APPROVALS_FILE,
+    "MCP_LOCAL_ROOT_APPROVALS_FILE",
   );
   let allowPublicBind = false;
 
@@ -195,6 +204,13 @@ export function parseConfig(argv: string[]): AppConfig {
         );
         index += 1;
         break;
+      case "--local-root-approvals-file":
+        localRootApprovalsFile = parseAbsoluteLocalJsonPath(
+          argv[index + 1] ?? "",
+          "--local-root-approvals-file",
+        );
+        index += 1;
+        break;
       case "--unsafe-allow-public-bind":
         allowPublicBind = true;
         break;
@@ -214,16 +230,15 @@ export function parseConfig(argv: string[]): AppConfig {
   }
 
   const expandedRoot = expandHome(root);
+  const fallbackRoot = {
+    alias: DEFAULT_ROOT_ALIAS,
+    path: expandedRoot,
+    rootLabel: DEFAULT_ROOT_LABEL,
+  };
   const roots =
     configuredRoots.length > 0
       ? configuredRoots
-      : [
-          {
-            alias: DEFAULT_ROOT_ALIAS,
-            path: expandedRoot,
-            rootLabel: DEFAULT_ROOT_LABEL,
-          },
-        ];
+      : [fallbackRoot];
 
   const seenAliases = new Set<string>();
   for (const configuredRoot of roots) {
@@ -244,7 +259,12 @@ export function parseConfig(argv: string[]): AppConfig {
     root: roots[0].path,
     rootLabel: roots.length > 1 ? MULTI_ROOT_LABEL : roots[0].rootLabel,
     roots,
+    explicitConfiguredRoots: [...configuredRoots],
+    fallbackRoot,
+    activeStartupRoots: roots,
     deviceRepoMappingsFile,
+    localRootApprovalsFile,
+    explicitRootMappingsConfigured: configuredRoots.length > 0,
     port,
     host,
     allowedHosts: allowedHosts

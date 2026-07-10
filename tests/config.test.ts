@@ -92,3 +92,12 @@ test("parseConfig reads roots and allowed hosts from the environment", () => {
     }
   }
 });
+
+test("parseConfig accepts an explicit local root approvals file", () => {
+  const config = parseConfig([
+    "--local-root-approvals-file",
+    "/tmp/local-root-approvals.json",
+  ]);
+
+  assert.equal(config.localRootApprovalsFile, "/tmp/local-root-approvals.json");
+});

@@ -7,7 +7,6 @@ import { pathToFileURL } from "node:url";
 import { parseConfig } from "./config.js";
 import {
   buildSafeDeviceRepoMappingsOverview,
-  validateConfiguredDeviceRepoMappings,
 } from "./deviceRepoMappings.js";
 import { createPolicyContext } from "./policy.js";
 import {
@@ -16,6 +15,7 @@ import {
   SERVER_NAME,
   SERVER_VERSION,
 } from "./status.js";
+import { activateApprovedStartupRoots } from "./startupRootActivation.js";
 import {
   renderArtifactsPage,
   renderDecisionDebtPage,
@@ -415,8 +415,7 @@ export function createReadonlyApp(
 }
 
 async function main(): Promise<void> {
-  const config = parseConfig(process.argv.slice(2));
-  await validateConfiguredDeviceRepoMappings(config.deviceRepoMappingsFile);
+  const config = await activateApprovedStartupRoots(parseConfig(process.argv.slice(2)));
   const policyContext = await createPolicyContext(config);
   const app = createReadonlyApp(policyContext);
 
