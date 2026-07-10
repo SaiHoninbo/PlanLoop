@@ -213,3 +213,76 @@ test("http app exposes compatible /health and extended /status endpoints", async
     }
   });
 });
+
+test("console displays safe device repo mapping summary without expanding /status", async () => {
+  await withPolicyContext(["--allowed-host", "console.example.test"], async ({ policyContext, rootPath }) => {
+    const mappingRepoPath = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-mapping-repo-"));
+    const mappingsPath = path.join(rootPath, "device-repo-mappings.json");
+    await fs.writeFile(
+      mappingsPath,
+      `${JSON.stringify(
+        {
+          schemaVersion: 1,
+          mappings: [
+            {
+              deviceId: "device-a",
+              workspaceId: "workspace-a",
+              logicalRepoId: "repo-a",
+              alias: "planloop",
+              absolutePath: mappingRepoPath,
+              status: "ACTIVE",
+              updatedAt: "2026-07-10T12:00:00.000Z",
+            },
+          ],
+        },
+        null,
+        2,
+      )}\n`,
+      "utf8",
+    );
+    policyContext.config.deviceRepoMappingsFile = mappingsPath;
+
+    const app = createReadonlyApp(policyContext);
+    const server = await new Promise<import("node:http").Server>(resolve => {
+      const httpServer = app.listen(0, "127.0.0.1", () => resolve(httpServer));
+    });
+
+    try {
+      const address = server.address();
+      if (!address || typeof address === "string") {
+        throw new Error("Server did not provide a TCP address.");
+      }
+
+      const baseUrl = `http://127.0.0.1:${address.port}`;
+      const consoleResponse = await fetch(`${baseUrl}/console`);
+      assert.equal(consoleResponse.status, 200);
+      const consoleHtml = await consoleResponse.text();
+
+      assert.match(consoleHtml, /Local Device Repo Mappings/);
+      assert.match(consoleHtml, /logical repo: repo-a/);
+      assert.match(consoleHtml, /workspace: workspace-a/);
+      assert.match(consoleHtml, /device: device-a/);
+      assert.match(consoleHtml, /effective status: ACTIVE/);
+      assert.equal(consoleHtml.includes(mappingRepoPath), false);
+      assert.equal(consoleHtml.includes(mappingsPath), false);
+
+      const statusResponse = await fetch(`${baseUrl}/status`);
+      assert.equal(statusResponse.status, 200);
+      const statusPayload = await statusResponse.json();
+      assert.equal("device_repo_mappings" in statusPayload, false);
+      assert.equal("mapping_file" in statusPayload, false);
+      assert.equal(statusPayload.active_profile.name, "default");
+    } finally {
+      await new Promise<void>((resolve, reject) => {
+        server.close(error => {
+          if (error) {
+            reject(error);
+            return;
+          }
+          resolve();
+        });
+      });
+      await fs.rm(mappingRepoPath, { recursive: true, force: true });
+    }
+  });
+});

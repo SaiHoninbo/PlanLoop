@@ -5,6 +5,10 @@ import type { Request, Response } from "express";
 import type { Server as HttpServer } from "node:http";
 import { pathToFileURL } from "node:url";
 import { parseConfig } from "./config.js";
+import {
+  buildSafeDeviceRepoMappingsOverview,
+  validateConfiguredDeviceRepoMappings,
+} from "./deviceRepoMappings.js";
 import { createPolicyContext } from "./policy.js";
 import {
   buildHealthPayload,
@@ -35,8 +39,63 @@ function escapeHtml(value: string): string {
     .replaceAll("'", "&#39;");
 }
 
-function renderReadonlyConsole(policyContext: Awaited<ReturnType<typeof createPolicyContext>>): string {
+function renderMappingDetails(overview: Awaited<ReturnType<typeof buildSafeDeviceRepoMappingsOverview>>): string {
+  if (!overview.configured) {
+    return [
+      '<aside class="detail-panel">',
+      "  <h3>Local Device Repo Mappings</h3>",
+      "  <p>Not configured. Device-local mapping metadata is currently unset.</p>",
+      "</aside>",
+    ].join("\n");
+  }
+
+  const metrics = [
+    ["Configured", "yes"],
+    ["Schema version", String(overview.schemaVersion ?? 1)],
+    ["Total mappings", String(overview.totalMappings)],
+    ["Active mappings", String(overview.activeMappings)],
+    ["Issue mappings", String(overview.issueMappings)],
+  ]
+    .map(([label, value]) => `<li><strong>${escapeHtml(label)}:</strong> ${escapeHtml(value)}</li>`)
+    .join("");
+
+  const mappingRows =
+    overview.mappings.length === 0
+      ? "<li>No mappings declared.</li>"
+      : overview.mappings
+          .map(summary => {
+            return [
+              "<li>",
+              `<strong>${escapeHtml(summary.alias)}</strong>`,
+              `<div>logical repo: ${escapeHtml(summary.logicalRepoId)}</div>`,
+              `<div>workspace: ${escapeHtml(summary.workspaceId)}</div>`,
+              `<div>device: ${escapeHtml(summary.deviceId)}</div>`,
+              `<div>effective status: ${escapeHtml(summary.status)}</div>`,
+              `<div>path configured: ${escapeHtml(String(summary.pathConfigured))}</div>`,
+              `<div>updated: ${escapeHtml(summary.updatedAt)}</div>`,
+              "</li>",
+            ].join("");
+          })
+          .join("");
+
+  return [
+    '<aside class="detail-panel">',
+    "  <h3>Local Device Repo Mappings</h3>",
+    "  <p>Safe local metadata only. Absolute paths and mapping-file paths remain hidden.</p>",
+    `  <ul>${metrics}</ul>`,
+    "  <h3>Declared Mappings</h3>",
+    `  <ul>${mappingRows}</ul>`,
+    "</aside>",
+  ].join("\n");
+}
+
+async function renderReadonlyConsole(
+  policyContext: Awaited<ReturnType<typeof createPolicyContext>>,
+): Promise<string> {
   const status = buildStatusPayload(policyContext);
+  const deviceRepoMappings = await buildSafeDeviceRepoMappingsOverview(
+    policyContext.config.deviceRepoMappingsFile,
+  );
   const modePills = [
     "Local only",
     "Readonly",
@@ -102,6 +161,8 @@ function renderReadonlyConsole(policyContext: Awaited<ReturnType<typeof createPo
   const nextGateList = nextGateItems
     .map(item => `<li>${escapeHtml(item)}</li>`)
     .join("");
+
+  const mappingPanel = renderMappingDetails(deviceRepoMappings);
 
   return [
     "<!doctype html>",
@@ -172,6 +233,7 @@ function renderReadonlyConsole(policyContext: Awaited<ReturnType<typeof createPo
     "            <h3>Transport and Limits</h3>",
     `            <ul>${telemetryList}</ul>`,
     "          </aside>",
+    mappingPanel,
     "        </div>",
     "      </section>",
     '      <section class="panel">',
@@ -200,17 +262,17 @@ function isLocalConsoleRequest(req: Request): boolean {
   return LOCALHOST_CONSOLE_HOSTS.has(req.hostname.toLowerCase());
 }
 
-function sendReadonlyConsole(
+async function sendReadonlyConsole(
   req: Request,
   res: Response,
   policyContext: Awaited<ReturnType<typeof createPolicyContext>>,
-): void {
+): Promise<void> {
   if (!isLocalConsoleRequest(req)) {
     res.status(404).type("text/plain").send("Not found.");
     return;
   }
 
-  res.type("html").send(renderReadonlyConsole(policyContext));
+  res.type("html").send(await renderReadonlyConsole(policyContext));
 }
 
 async function sendRenderedViewerPage(
@@ -255,12 +317,12 @@ export function createReadonlyApp(
   const allowedHosts = [...new Set([...localhostHosts, ...config.allowedHosts])];
   const app = createMcpExpressApp({ host: config.host, allowedHosts });
 
-  app.get("/", (req: Request, res: Response) => {
-    sendReadonlyConsole(req, res, policyContext);
+  app.get("/", async (req: Request, res: Response) => {
+    await sendReadonlyConsole(req, res, policyContext);
   });
 
-  app.get("/console", (req: Request, res: Response) => {
-    sendReadonlyConsole(req, res, policyContext);
+  app.get("/console", async (req: Request, res: Response) => {
+    await sendReadonlyConsole(req, res, policyContext);
   });
 
   app.get("/console/runs", async (req: Request, res: Response) => {
@@ -354,6 +416,7 @@ export function createReadonlyApp(
 
 async function main(): Promise<void> {
   const config = parseConfig(process.argv.slice(2));
+  await validateConfiguredDeviceRepoMappings(config.deviceRepoMappingsFile);
   const policyContext = await createPolicyContext(config);
   const app = createReadonlyApp(policyContext);
 

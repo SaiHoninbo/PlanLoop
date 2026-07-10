@@ -6,6 +6,7 @@ export interface AppConfig {
   root: string;
   rootLabel: string;
   roots: RootConfig[];
+  deviceRepoMappingsFile?: string;
   port: number;
   host: string;
   allowedHosts: string[];
@@ -72,7 +73,7 @@ function parseAllowedHosts(raw: string | undefined): string[] {
     .filter(Boolean);
 }
 
-function normalizeRootAlias(input: string): string {
+export function normalizeRootAlias(input: string): string {
   const alias = input.trim();
   if (!/^[a-zA-Z0-9_-]+$/.test(alias)) {
     throw new Error(
@@ -117,6 +118,22 @@ function parseRootMappings(raw: string | undefined): RootConfig[] {
     .map(parseRootMapping);
 }
 
+function parseAbsoluteLocalJsonPath(
+  raw: string | undefined,
+  optionName: string,
+): string | undefined {
+  if (!raw) {
+    return undefined;
+  }
+
+  const expanded = expandHome(raw.trim());
+  if (!path.isAbsolute(expanded)) {
+    throw new Error(`${optionName} must be an absolute local path.`);
+  }
+
+  return expanded;
+}
+
 function isDangerousRootCandidate(rootPath: string): boolean {
   const normalized = path.resolve(rootPath);
   const home = path.resolve(os.homedir());
@@ -142,6 +159,10 @@ export function parseConfig(argv: string[]): AppConfig {
   let host = DEFAULT_HOST;
   const allowedHosts = parseAllowedHosts(process.env.MCP_ALLOWED_HOSTS);
   const configuredRoots = parseRootMappings(process.env.MCP_ROOTS);
+  let deviceRepoMappingsFile = parseAbsoluteLocalJsonPath(
+    process.env.MCP_DEVICE_REPO_MAPPINGS_FILE,
+    "MCP_DEVICE_REPO_MAPPINGS_FILE",
+  );
   let allowPublicBind = false;
 
   for (let index = 0; index < argv.length; index += 1) {
@@ -165,6 +186,13 @@ export function parseConfig(argv: string[]): AppConfig {
         break;
       case "--root-map":
         configuredRoots.push(parseRootMapping(argv[index + 1] ?? ""));
+        index += 1;
+        break;
+      case "--device-repo-mappings-file":
+        deviceRepoMappingsFile = parseAbsoluteLocalJsonPath(
+          argv[index + 1] ?? "",
+          "--device-repo-mappings-file",
+        );
         index += 1;
         break;
       case "--unsafe-allow-public-bind":
@@ -216,6 +244,7 @@ export function parseConfig(argv: string[]): AppConfig {
     root: roots[0].path,
     rootLabel: roots.length > 1 ? MULTI_ROOT_LABEL : roots[0].rootLabel,
     roots,
+    deviceRepoMappingsFile,
     port,
     host,
     allowedHosts: allowedHosts
