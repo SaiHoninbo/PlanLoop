@@ -1,7 +1,7 @@
 export const BENCHMARK_SCHEMA_VERSION = "PLANLOOP_COMPANION_GATE2_BENCHMARK_EVIDENCE_V1";
 export const BENCHMARK_ORDER_SEED = "planloop-g2-v1";
 export const WARMUP_RUNS_DISCARDED = 3;
-export const MEASURED_BLOCKS = 10;
+export const MEASURED_BLOCKS = 20;
 
 export const BENCHMARK_CONDITIONS = [
   "native_control",

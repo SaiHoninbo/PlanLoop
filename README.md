@@ -74,14 +74,14 @@ Gate 2 closeout 已完成：
 Benchmark run：
 
 ```yaml
-run_id: gate2-2026-07-11T11-39-36-723Z
-total_trials: 52
-measured_trials: 40
+run_id: gate2-2026-07-11T14-20-23-729Z
+total_trials: 92
+measured_trials: 80
 invalid_measured: 0
 retained_40:
-  long_task_improvement: 96.88_percent
+  long_task_improvement: 96.08_percent
   interaction_p95_improvement: 50_percent
-  positive_blocks: 10_of_10
+  positive_blocks: 20_of_20
 ```
 
 ## 尚未包含的功能

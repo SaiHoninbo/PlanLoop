@@ -204,7 +204,7 @@ test("formal Gate 2 synthetic benchmark evidence", async () => {
     longTaskImprovementPercent,
     interactionP95ImprovementPercent,
     positiveBlocks,
-    totalBlocks: 10,
+    totalBlocks: 20,
     regressions: [],
     blockedReasons,
   });
@@ -227,6 +227,6 @@ test("formal Gate 2 synthetic benchmark evidence", async () => {
     classification,
   };
   await fs.writeFile(path.join(runRoot, "summary.json"), `${JSON.stringify(summary, null, 2)}\n`);
-  expect(measured).toHaveLength(40);
+  expect(measured).toHaveLength(80);
   expect(classification.result).not.toBe("BLOCKED");
 });

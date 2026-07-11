@@ -9,8 +9,8 @@ describe("Gate 2 benchmark classifier", () => {
       measurableImprovement: true,
       longTaskImprovementPercent: 31,
       interactionP95ImprovementPercent: 26,
-      positiveBlocks: 8,
-      totalBlocks: 10,
+      positiveBlocks: 16,
+      totalBlocks: 20,
       regressions: [],
       blockedReasons: [],
     })).toMatchObject({ result: "PASS" });
@@ -23,8 +23,8 @@ describe("Gate 2 benchmark classifier", () => {
       measurableImprovement: true,
       longTaskImprovementPercent: 8,
       interactionP95ImprovementPercent: 6,
-      positiveBlocks: 8,
-      totalBlocks: 10,
+      positiveBlocks: 16,
+      totalBlocks: 20,
       regressions: [],
       blockedReasons: [],
     })).toMatchObject({ result: "PARTIAL_PASS" });
@@ -37,8 +37,8 @@ describe("Gate 2 benchmark classifier", () => {
       measurableImprovement: true,
       longTaskImprovementPercent: 40,
       interactionP95ImprovementPercent: 30,
-      positiveBlocks: 9,
-      totalBlocks: 10,
+      positiveBlocks: 18,
+      totalBlocks: 20,
       regressions: [],
       blockedReasons: [],
     })).toMatchObject({ result: "FAIL", reasons: ["restore_not_lossless"] });
@@ -51,8 +51,8 @@ describe("Gate 2 benchmark classifier", () => {
       measurableImprovement: true,
       longTaskImprovementPercent: 40,
       interactionP95ImprovementPercent: 30,
-      positiveBlocks: 9,
-      totalBlocks: 10,
+      positiveBlocks: 18,
+      totalBlocks: 20,
       regressions: [],
       blockedReasons: ["BLOCKED_EVENT_TIMING_SAMPLE_INCOMPLETE"],
     })).toMatchObject({ result: "BLOCKED", reasons: ["BLOCKED_EVENT_TIMING_SAMPLE_INCOMPLETE"] });
