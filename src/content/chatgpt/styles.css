@@ -1,0 +1,32 @@
+[data-planloop-companion-collapsed-v1="true"] {
+  display: none !important;
+}
+
+[data-planloop-companion-restore-control-v1][hidden] {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 2147483647;
+  display: block !important;
+  max-width: min(360px, calc(100vw - 32px));
+  padding: 12px;
+  border: 1px solid CanvasText;
+  border-radius: 10px;
+  background: Canvas;
+  color: CanvasText;
+  font: 14px system-ui, sans-serif;
+}
+
+[data-planloop-companion-restore-control-v1] p {
+  margin: 0 0 8px;
+  white-space: pre-line;
+}
+
+[data-planloop-companion-restore-control-v1] button {
+  padding: 6px 10px;
+  border: 1px solid CanvasText;
+  border-radius: 6px;
+  background: ButtonFace;
+  color: ButtonText;
+  cursor: pointer;
+}

@@ -1,0 +1,2 @@
+export type SelectorHealth="HEALTHY"|"UNHEALTHY";export type ConversationIdentity={kind:"ROUTE";key:string}|{kind:"ROOT_GENERATION";key:string};export interface IndexedMessage{id:string;element:HTMLElement;ordinal:number;collapsed:boolean;}export interface CollapseMetrics{observerCallbackCount:number;observerWorkTotalMs:number;collapseDurationMs:number;restoreDurationMs:number;}
+declare global{const __PLANLOOP_RETAINED_MESSAGES__:number;const __PLANLOOP_BENCHMARK__:boolean;const __PLANLOOP_BUILD_HASH__:string;}

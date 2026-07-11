@@ -1,0 +1,2 @@
+import{JSDOM}from"jsdom";import{describe,expect,it}from"vitest";import{inspectSelectorHealth,verifiedConversationRoute}from"../../src/content/chatgpt/selectorContract.js";
+describe("selectors",()=>{it("fails open without root",()=>{expect(inspectSelectorHealth(new JSDOM("<p>x</p>").window.document).health).toBe("UNHEALTHY");});it("trusts only verified conversation routes",()=>{expect(verifiedConversationRoute("/c/abc-123")).toBe("abc-123");expect(verifiedConversationRoute("/new")).toBeNull();expect(verifiedConversationRoute("/auth/login")).toBeNull();});});

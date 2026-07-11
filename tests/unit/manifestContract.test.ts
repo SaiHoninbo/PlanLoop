@@ -1,0 +1,2 @@
+import{describe,expect,it}from"vitest";import fs from"node:fs";
+describe("manifest contract",()=>{it("uses only a static Chrome content script",()=>{const manifest=JSON.parse(fs.readFileSync("manifests/manifest.chrome.json","utf8"));expect(manifest.content_scripts[0]).toMatchObject({matches:["https://chatgpt.com/*"],run_at:"document_idle",all_frames:false});expect(manifest).not.toHaveProperty("background");expect(manifest).not.toHaveProperty("permissions");});});

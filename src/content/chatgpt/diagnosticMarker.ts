@@ -1,0 +1,2 @@
+import { NAMESPACE,type DiagnosticCode } from "../../shared/diagnostics.js";
+export function setDiagnosticMarker(document:Document,code:DiagnosticCode):HTMLElement{let marker=document.querySelector<HTMLElement>("[data-planloop-companion-marker]");if(!marker){marker=document.createElement("meta");marker.dataset.planloopCompanionMarker=NAMESPACE;document.documentElement.append(marker);}marker.dataset.planloopState=code;marker.dataset.planloopBuildHash=__PLANLOOP_BUILD_HASH__;return marker;}

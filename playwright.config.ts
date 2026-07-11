@@ -1,0 +1,11 @@
+import { defineConfig } from "@playwright/test";
+
+export default defineConfig({
+  testDir: "tests/e2e",
+  timeout: 60_000,
+  expect: { timeout: 5_000 },
+  use: { trace: "retain-on-failure" },
+  outputDir: "test-results",
+  reporter: [["list"], ["html", { outputFolder: "playwright-report", open: "never" }]],
+  workers: 1,
+});

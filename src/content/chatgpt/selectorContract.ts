@@ -1,0 +1,4 @@
+import type { SelectorHealth } from "../../shared/chatgptTypes.js";
+export const SELECTORS={conversationRoot:"main",message:"[data-message-author-role]",composer:"textarea, [contenteditable='true'][data-lexical-editor='true']"} as const;
+export function inspectSelectorHealth(document:Document):{health:SelectorHealth;root:HTMLElement|null;messages:HTMLElement[]}{const root=document.querySelector<HTMLElement>(SELECTORS.conversationRoot);if(!root)return{health:"UNHEALTHY",root:null,messages:[]};const messages=[...root.querySelectorAll<HTMLElement>(SELECTORS.message)];if(messages.some(message=>!message.dataset.messageAuthorRole))return{health:"UNHEALTHY",root,messages:[]};return{health:"HEALTHY",root,messages};}
+export function verifiedConversationRoute(pathname:string):string|null{const match=/^(?:\/g\/[A-Za-z0-9_-]+)?\/c\/([A-Za-z0-9_-]+)\/?$/.exec(pathname);return match?.[1]||null;}

@@ -1,0 +1,6 @@
+{
+  "manifest_version": 3,
+  "name": "PlanLoop Companion Safe Collapse Spike",
+  "version": "0.0.0",
+  "description": "Local Chrome-only safe-collapse performance spike for ChatGPT conversations."
+}
