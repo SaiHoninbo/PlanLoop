@@ -5,6 +5,7 @@ import { buildMessageIndex, collapsibleMessages } from "./messageIndex.js";
 import { collapseMessages, type CollapseSession } from "./safeCollapse.js";
 import { ConversationLifecycle } from "./conversationLifecycle.js";
 import { setDiagnosticMarker } from "./diagnosticMarker.js";
+import { createContextCaptureController } from "./contextCapture.js";
 import {
   createBenchmarkInstrumentation,
   type BenchmarkInstrumentation,
@@ -12,10 +13,12 @@ import {
 } from "./benchmarkInstrumentation.js";
 
 const lifecycle = new ConversationLifecycle();
+const contextCapture = createContextCaptureController(document);
 let observer: MutationObserver | null = null;
 let idleHandle: number | null = null;
 let rafHandle: number | null = null;
 let session: CollapseSession | null = null;
+let activeIdentityKey: string | null = null;
 let observerCallbackCount = 0;
 let observerWorkTotalMs = 0;
 
@@ -119,11 +122,15 @@ function reconcile(): void {
   const startedAt = performance.now();
   const health = inspectSelectorHealth(document);
   if (health.health !== "HEALTHY" || !health.root) {
+    contextCapture.routeChanged();
     setDiagnosticMarker(document, "FAIL_OPEN_SELECTOR_UNHEALTHY");
     closeBootstrap();
     return;
   }
   const identity = lifecycle.identity(location.pathname, health.root);
+  const identityKey = lifecycle.key(identity);
+  if (activeIdentityKey !== null && activeIdentityKey !== identityKey) contextCapture.routeChanged();
+  activeIdentityKey = identityKey;
   if (lifecycle.isRestoreLatched(identity)) {
     closeBootstrap();
     return;
@@ -242,6 +249,7 @@ document.addEventListener("visibilitychange", () => {
 
 window.addEventListener("pagehide", event => {
   disconnect();
+  contextCapture.clear();
   if (!event.persisted) {
     session?.restore();
     session = null;
