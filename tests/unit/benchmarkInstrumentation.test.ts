@@ -182,6 +182,25 @@ describe("benchmark instrumentation", () => {
     });
   });
 
+  it("reports applicable and not-applicable phase manifests for each condition", () => {
+    const clock = createClock();
+    const instrumentation = createBenchmarkInstrumentation({
+      identity: { trialId: "trial-5b", condition: "extension_no_collapse_control", buildHash: "build-5b" },
+      applicablePhases: ["bootstrap", "steady_state_input", "steady_state_scroll", "integrity_assertions"],
+      now: clock.now,
+      requestFrame: clock.requestFrame,
+      cancelFrame: clock.cancelFrame,
+      setTimer: clock.setTimer,
+      clearTimer: clock.clearTimer,
+    });
+
+    expect(instrumentation.snapshot().phaseManifest).toEqual({
+      applicable: ["bootstrap", "steady_state_input", "steady_state_scroll", "integrity_assertions"],
+      notApplicable: ["initial_collapse", "restore"],
+      validation: "PASS",
+    });
+  });
+
   it("requires exactly fifty completed input samples before finalizing a trial", () => {
     const clock = createClock();
     const instrumentation = createBenchmarkInstrumentation({

@@ -1,6 +1,6 @@
 # Product Boundary
 
-PlanLoop Companion is a Chromium web productivity extension. Its first module is the Gate 2 ChatGPT Long Conversation Safe Collapse spike: a Chrome-only, local, MV3 static content script that safely collapses older ChatGPT conversation messages. It is independent from PlanLoopMCP.
+PlanLoop Companion is a Chromium web productivity extension. Gate 2 established the local safe-collapse module; 0.3.0 adds a local-only MV3 browser UI runtime with tab-specific Side Panel conversation navigation. It is independent from PlanLoopMCP.
 
 Gate 2 is implemented, verified, and closed locally. The repository remains local-uncommitted until separate commit authorization is granted:
 
@@ -17,14 +17,15 @@ git_actions_authorized: false
 
 ## Gate 2 Current Module
 
-Gate 2 has no service worker, background page, toolbar/action, Side Panel, storage, activeTab, scripting permission, connector, telemetry, login automation, cookie reuse, or private API. It never removes, detaches, reparents, or reorders ChatGPT-owned nodes. Failure is fail-open. Restore is available for a collapsed conversation and is latched per verified conversation identity.
+Gate 2 baseline has no service worker, background page, toolbar/action, Side Panel, activeTab, scripting permission, connector, telemetry, login automation, cookie reuse, or private API. It uses `chrome.storage.local` only for explicit user-local settings such as safe-collapse preferences and Quick Actions; it performs no background collection. It never removes, detaches, reparents, or reorders ChatGPT-owned nodes. Failure is fail-open. Restore is available for a collapsed conversation and is latched per verified conversation identity.
 
 Current permissions are limited to the static content script site access:
 
 ```yaml
 permission_policy:
   gate_2_current:
-    named_api_permissions: []
+    named_api_permissions:
+      - storage
     host_permissions: []
     site_access:
       - https://chatgpt.com/*
@@ -32,6 +33,26 @@ permission_policy:
 ```
 
 Synthetic benchmark evidence applies only to the locked synthetic benchmark fixture and does not establish production ChatGPT improvement on every device, conversation, or website. Generated output is untracked evidence, not source of truth.
+
+## 0.3.0 Browser UI Module
+
+0.3.0 adds a service worker, toolbar action, tab-specific Side Panel and content-script floating logo. The service worker owns pin mutations through a bounded queue; content scripts and the Side Panel send requests and receive local updates. Conversation snapshots, active-node events and pending navigation are tab-scoped. Stable message IDs are required for persistent pinning and cross-conversation navigation; ephemeral nodes remain visible but cannot be pinned or persistently navigated.
+
+```yaml
+runtime_permissions:
+  named_api_permissions:
+    - storage
+    - sidePanel
+    - activeTab
+  host_permissions:
+    - https://chatgpt.com/*
+  tabs_permission: forbidden
+  minimum_chrome_version: "116"
+release_state:
+  implementation: locally_verified
+  chrome_runtime_smoke: pending_manual_acceptance
+  git_closeout: not_authorized
+```
 
 ## Product Master Plan Relock
 
@@ -82,11 +103,12 @@ permission_policy:
     - no_arbitrary_network_submission
 ```
 
-Any browser action popup, Side Panel, storage, activeTab use, new host permission, or store disclosure change requires a separate gate:
+Any future browser action popup, new host permission, or store disclosure change requires a separate gate:
 
 ```yaml
 browser_action_popup_or_side_panel:
-  requires_separate_gate: true
+  side_panel_0_3_0: implemented_under_explicit_authorization
+  future_popup_or_scope_change_requires_separate_gate: true
   requires_permission_and_store_disclosure_review: true
 ```
 
@@ -98,4 +120,4 @@ browser_action_popup_or_side_panel:
 - Page context is not filesystem authorization.
 - Generic Page Capture may only use user-selected or explicitly confirmed context.
 - Edge compatibility must not be claimed from Chromium similarity alone.
-- Gate 2 must close before Phase 1+ implementation expands product scope.
+- 0.3.0 must retain local-only storage, stable identity fail-closed rules and tab-scoped context.

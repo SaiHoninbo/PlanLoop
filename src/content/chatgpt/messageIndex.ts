@@ -26,7 +26,15 @@ export function buildMessageIndex(elements: readonly HTMLElement[]): MessageInde
   return { ok: true, messages };
 }
 
-export function collapsibleMessages(messages: readonly IndexedMessage[], retained: number): IndexedMessage[] {
+export function collapsibleMessages(
+  messages: readonly IndexedMessage[],
+  retained: number,
+  collapseThreshold = 0,
+  excludedIds: ReadonlySet<string> = new Set(),
+): IndexedMessage[] {
   const settled = messages.filter(message => message.element.dataset.messageStreaming !== "true");
-  return settled.slice(0, Math.max(0, settled.length - Math.max(0, retained)));
+  if (settled.length < Math.max(0, collapseThreshold)) return [];
+  const candidates = settled.filter(message => !excludedIds.has(message.id));
+  const targetCount = Math.max(0, settled.length - Math.max(0, retained) - (settled.length - candidates.length));
+  return candidates.slice(0, targetCount);
 }

@@ -1,6 +1,12 @@
 {
   "manifest_version": 3,
-  "name": "PlanLoop Companion Safe Collapse Spike",
-  "version": "0.0.0",
-  "description": "Local Chrome-only safe-collapse performance spike for ChatGPT conversations."
+  "name": "PlanLoop Extension",
+  "version": "0.3.1",
+  "minimum_chrome_version": "116",
+  "description": "改善 ChatGPT 長對話效能，提供安全折疊、快速處理按鈕、釘選回覆與分頁對話導航 Side Panel。",
+  "icons": {
+    "16": "icon16.png",
+    "48": "icon48.png",
+    "128": "icon128.png"
+  }
 }

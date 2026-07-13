@@ -1,3 +1,7 @@
+/**
+ * Legacy Gate 2 trace helpers retained for historical unit-test coverage.
+ * This module is not part of the extension runtime or current relock path.
+ */
 export interface TraceEventLike {
   name?: string;
   ph?: string;

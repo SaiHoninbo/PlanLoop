@@ -36,6 +36,11 @@ interface BenchmarkInputSnapshot {
 export interface BenchmarkSnapshot {
   identity: BenchmarkIdentity;
   applicablePhases: readonly BenchmarkPhase[];
+  phaseManifest: {
+    applicable: readonly BenchmarkPhase[];
+    notApplicable: readonly BenchmarkPhase[];
+    validation: "PASS";
+  };
   input: BenchmarkInputSnapshot;
   phases: Readonly<Record<BenchmarkPhase, { start: number | null; end: number | null }>>;
   valid: boolean;
@@ -71,6 +76,12 @@ export function createBenchmarkInstrumentation(options: BenchmarkInstrumentation
     samples: [],
     overlappingInputMeasurements: 0,
     unexpectedInputEvents: 0,
+  };
+  const allPhases = Object.keys(phases) as BenchmarkPhase[];
+  const phaseManifest = {
+    applicable: [...options.applicablePhases],
+    notApplicable: allPhases.filter(phase => !options.applicablePhases.includes(phase)),
+    validation: "PASS" as const,
   };
   const invalidReasons: string[] = [];
   let pending = false;
@@ -179,6 +190,7 @@ export function createBenchmarkInstrumentation(options: BenchmarkInstrumentation
       return {
         identity: options.identity,
         applicablePhases: options.applicablePhases,
+        phaseManifest,
         input: { ...input, samples: [...input.samples] },
         phases: Object.fromEntries(Object.entries(phases).map(([phase, interval]) => [phase, { ...interval }])) as BenchmarkSnapshot["phases"],
         valid: invalidReasons.length === 0,

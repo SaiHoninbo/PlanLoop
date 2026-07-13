@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-Hant">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>PlanLoop 對話面板</title>
+  </head>
+  <body>
+    <main class="sidepanel-shell">
+      <header class="panel-header">
+        <div>
+          <p class="eyebrow">PLANLOOP</p>
+          <h1>對話導航</h1>
+          <p id="context-label" class="context-label">正在連線目前分頁…</p>
+        </div>
+        <button id="settings-toggle" class="icon-button" type="button" aria-expanded="false" aria-controls="settings-drawer" title="開啟設定">⚙</button>
+      </header>
+
+      <section class="panel-section pinned-section" aria-labelledby="pinned-heading">
+        <div class="section-heading">
+          <h2 id="pinned-heading">釘選 <span id="pinned-count">0 / 5</span></h2>
+          <button id="clear-pins" type="button" class="text-button">清除</button>
+        </div>
+        <div id="pinned-list" class="pinned-list"><p class="empty-state">尚未釘選 GPT 回覆。</p></div>
+      </section>
+
+      <div class="jump-controls" aria-label="快速跳轉">
+        <button id="jump-earliest" type="button">最早</button>
+        <button id="jump-latest" type="button">最新</button>
+      </div>
+
+      <section class="panel-section conversation-section" aria-labelledby="conversation-heading">
+        <div class="section-heading">
+          <h2 id="conversation-heading">溝通節點</h2>
+          <span id="node-count" class="count-badge">0</span>
+        </div>
+        <p class="conversation-hint">黑色節點是目前閱讀位置；右側聊天預覽軌會同步跟隨。</p>
+        <div id="conversation-list" class="conversation-list" role="list"></div>
+      </section>
+
+      <aside id="settings-drawer" class="settings-drawer" hidden>
+        <div class="section-heading">
+          <h2>完整設定</h2>
+          <button id="settings-close" type="button" class="text-button">關閉</button>
+        </div>
+        <form id="sidepanel-settings-form">
+          <label>保留最新訊息數<input id="retainedMessages" name="retainedMessages" type="number" min="0" max="200" /></label>
+          <label>開始折疊門檻<input id="collapseThreshold" name="collapseThreshold" type="number" min="0" max="1000" /></label>
+          <label>DOM 變化延遲（毫秒）<input id="mutationDebounceMs" name="mutationDebounceMs" type="number" min="0" max="5000" /></label>
+          <label>釘選預覽長度<input id="pinnedPreviewLength" name="pinnedPreviewLength" type="number" min="40" max="300" /></label>
+          <label class="check-label"><input id="safeCollapseEnabled" name="safeCollapseEnabled" type="checkbox" /> 啟用安全折疊</label>
+          <label class="check-label"><input id="skipWhileStreaming" name="skipWhileStreaming" type="checkbox" /> 回答串流中暫停檢查</label>
+          <label class="check-label"><input id="diagnosticsEnabled" name="diagnosticsEnabled" type="checkbox" /> 開啟診斷資訊</label>
+          <label class="check-label"><input id="replyToolbarCollapsed" name="replyToolbarCollapsed" type="checkbox" /> 收合回覆快速鈕</label>
+          <label class="check-label"><input id="composerToolbarCollapsed" name="composerToolbarCollapsed" type="checkbox" /> 收合輸入框快速鈕</label>
+          <section class="sidepanel-quick-actions" aria-labelledby="sidepanel-quick-actions-heading">
+            <div class="section-heading">
+              <h3 id="sidepanel-quick-actions-heading">快速鈕管理</h3>
+              <span id="sidepanel-quick-action-count" class="count-badge">0 / 24</span>
+            </div>
+            <div class="quick-action-template-row">
+              <select id="sidepanel-template-pack" aria-label="部門快速鈕範本"></select>
+              <button id="sidepanel-template-replace" data-sidepanel-action="template-replace" type="button" class="secondary">取代</button>
+              <button id="sidepanel-template-append" data-sidepanel-action="template-append" type="button" class="secondary">附加</button>
+            </div>
+            <div class="quick-actions-toolbar">
+              <button id="sidepanel-add-quick-action" data-sidepanel-action="add-quick-action" type="button" class="secondary">新增快速鈕</button>
+              <button id="sidepanel-reset-quick-actions" data-sidepanel-action="reset-quick-actions" type="button" class="secondary">恢復預設</button>
+              <button id="sidepanel-reset-all" data-sidepanel-action="reset-all" type="button" class="secondary">恢復全部設定</button>
+            </div>
+            <div id="sidepanel-quick-actions-list" class="quick-actions-list"></div>
+          </section>
+          <p id="quick-actions-summary" class="section-note"></p>
+          <div class="drawer-actions">
+            <button type="submit">儲存設定</button>
+            <button id="open-options" type="button" class="secondary">開啟完整 Options 頁</button>
+          </div>
+          <p id="settings-status" class="status" role="status" aria-live="polite"></p>
+        </form>
+      </aside>
+    </main>
+    <script type="module" src="./src/sidepanel/sidepanel.ts"></script>
+  </body>
+</html>

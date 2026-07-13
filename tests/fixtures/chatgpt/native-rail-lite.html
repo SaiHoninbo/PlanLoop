@@ -1,0 +1,61 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Native Rail Lite Fixture</title>
+<style>
+  :root { color-scheme: light; font: 16px/1.5 system-ui, sans-serif; }
+  body { margin: 0; background: #fff; color: #111827; }
+  main { min-height: 100vh; padding: 28px 120px 240px 28px; }
+  article { max-width: 720px; margin: 0 auto 28px; padding: 20px; border-radius: 16px; background: #f3f4f6; }
+  article[data-message-author-role="assistant"] { background: #eef2ff; }
+  article[data-message-author-role="user"] { background: #ecfdf5; }
+  article strong { display: block; margin-bottom: 6px; }
+  textarea { display: block; width: min(720px, 100%); min-height: 80px; margin: 24px auto; }
+  .convSearchResultHighlightRoot { position: fixed; top: 72px; right: 22px; bottom: 72px; width: 34px; }
+  .no-scrollbar { position: absolute; inset: 0; display: flex; flex-direction: column; justify-content: space-between; align-items: center; }
+  .no-scrollbar button { width: 22px; height: 5px; padding: 0; border: 0; border-radius: 999px; background: #9ad7d0; cursor: pointer; }
+  .no-scrollbar button[aria-current="true"] { background: #111827; }
+</style>
+<main>
+  <div class="convSearchResultHighlightRoot" aria-label="Prompt rail">
+    <div class="no-scrollbar">
+      <button type="button" aria-label="Prompt 1" data-target="m0"></button>
+      <button type="button" aria-label="Prompt 2" data-target="m1"></button>
+      <button type="button" aria-label="Prompt 3" data-target="m2"></button>
+      <button type="button" aria-label="Prompt 4" data-target="m3"></button>
+      <button type="button" aria-label="Prompt 5" data-target="m4"></button>
+      <button type="button" aria-label="Prompt 6" data-target="m5"></button>
+      <button type="button" aria-label="Prompt 7" data-target="m6"></button>
+      <button type="button" aria-label="Prompt 8" data-target="m7"></button>
+      <button type="button" aria-label="Prompt 9" data-target="m8"></button>
+      <button type="button" aria-label="Prompt 10" data-target="m9"></button>
+      <button type="button" aria-label="Prompt 11" data-target="m10"></button>
+      <button type="button" aria-label="Prompt 12" data-target="m11"></button>
+    </div>
+  </div>
+
+  <article data-message-author-role="user" data-message-id="m0"><strong>我</strong>請整理這個專案的重點。</article>
+  <article data-message-author-role="assistant" data-message-id="m1"><strong>GPT</strong>這是第一段回覆，保留原生 rail 的互動。</article>
+  <article data-message-author-role="user" data-message-id="m2"><strong>我</strong>請再說明資料流。</article>
+  <article data-message-author-role="assistant" data-message-id="m3"><strong>GPT</strong>資料流從訊息索引開始，並維持穩定 identity。</article>
+  <article data-message-author-role="user" data-message-id="m4"><strong>我</strong>還需要確認虛擬化行為。</article>
+  <article data-message-author-role="assistant" data-message-id="m5"><strong>GPT</strong>虛擬化視窗可以變動，但不應用局部 ordinal 推算全域位置。</article>
+  <article data-message-author-role="user" data-message-id="m6"><strong>我</strong>請確認 hover 不會觸發捲動。</article>
+  <article data-message-author-role="assistant" data-message-id="m7"><strong>GPT</strong>Hover 只更新局部 scale 與 opacity，native navigation 仍由頁面處理。</article>
+  <article data-message-author-role="user" data-message-id="m8"><strong>我</strong>請確認未知 marker 的預覽狀態。</article>
+  <article data-message-author-role="assistant" data-message-id="m9"><strong>GPT</strong>未知 marker 只保留原生 tooltip，不建立自訂三卡預覽。</article>
+  <article data-message-author-role="user" data-message-id="m10"><strong>我</strong>最後確認 route replacement。</article>
+  <article data-message-author-role="assistant" data-message-id="m11"><strong>GPT</strong>Rail replacement 會清除舊 binding 與 extension attributes。</article>
+  <textarea aria-label="Message" placeholder="Message"></textarea>
+</main>
+<script>
+  let nativeClicks = 0;
+  document.querySelectorAll('.no-scrollbar button').forEach(button => {
+    button.addEventListener('click', () => {
+      nativeClicks += 1;
+      document.body.dataset.nativeClicks = String(nativeClicks);
+      document.querySelectorAll('.no-scrollbar button').forEach(candidate => candidate.removeAttribute('aria-current'));
+      button.setAttribute('aria-current', 'true');
+      document.querySelector(`[data-message-id="${button.dataset.target}"]`)?.scrollIntoView({ block: 'center' });
+    });
+  });
+</script>

@@ -2,6 +2,11 @@ import { describe, expect, it } from "vitest";
 import {
   BENCHMARK_CONDITIONS,
   BENCHMARK_ORDER_SEED,
+  MEASUREMENT_RELOCK_CLOSEOUT_SCHEMA_VERSION,
+  MEASUREMENT_RELOCK_CONDITIONS,
+  MEASUREMENT_RELOCK_MEASURED_BLOCKS,
+  MEASUREMENT_RELOCK_ORDER_SEED,
+  MEASUREMENT_RELOCK_SCHEMA_VERSION,
   MEASURED_BLOCKS,
   WARMUP_RUNS_DISCARDED,
   seededBenchmarkBlocks,
@@ -21,5 +26,16 @@ describe("benchmark evidence schema", () => {
     for (const block of blocks) {
       expect([...block.order].sort()).toEqual([...BENCHMARK_CONDITIONS].sort());
     }
+  });
+
+  it("locks the measurement relock evidence identity", () => {
+    expect(MEASUREMENT_RELOCK_SCHEMA_VERSION).toBe("PLANLOOP_COMPANION_MEASUREMENT_RELOCK_EVIDENCE_V1");
+    expect(MEASUREMENT_RELOCK_CLOSEOUT_SCHEMA_VERSION).toBe("PLANLOOP_COMPANION_MEASUREMENT_RELOCK_CLOSEOUT_INTEGRITY_V1");
+    expect(MEASUREMENT_RELOCK_ORDER_SEED).toBe("planloop-measurement-relock-v1");
+    expect(MEASUREMENT_RELOCK_MEASURED_BLOCKS).toBe(10);
+    expect(MEASUREMENT_RELOCK_CONDITIONS).toEqual([
+      "extension_no_collapse_control",
+      "retained_40_current_strategy",
+    ]);
   });
 });

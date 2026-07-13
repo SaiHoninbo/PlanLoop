@@ -24,4 +24,21 @@ describe("message index", () => {
     if (!result.ok) throw Error("expected indexed messages");
     expect(collapsibleMessages(result.messages, 1).map(message => message.id)).toEqual(["1"]);
   });
+
+  it("does not collapse below the configured threshold", () => {
+    const document = new JSDOM('<i data-message-id="1"></i><i data-message-id="2"></i>').window.document;
+    const result = buildMessageIndex([...document.querySelectorAll<HTMLElement>("i")]);
+
+    if (!result.ok) throw Error("expected indexed messages");
+    expect(collapsibleMessages(result.messages, 1, 3)).toEqual([]);
+    expect(collapsibleMessages(result.messages, 1, 2).map(message => message.id)).toEqual(["1"]);
+  });
+
+  it("keeps pinned messages visible while selecting collapse targets", () => {
+    const document = new JSDOM('<i data-message-id="1"></i><i data-message-id="2"></i><i data-message-id="3"></i><i data-message-id="4"></i>').window.document;
+    const result = buildMessageIndex([...document.querySelectorAll<HTMLElement>("i")]);
+
+    if (!result.ok) throw Error("expected indexed messages");
+    expect(collapsibleMessages(result.messages, 1, 2, new Set(["1"])).map(message => message.id)).toEqual(["2", "3"]);
+  });
 });

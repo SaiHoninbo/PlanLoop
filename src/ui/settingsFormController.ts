@@ -1,0 +1,161 @@
+import {
+  createQuickActionId,
+  normalizeQuickActionClickMode,
+  normalizeQuickActions,
+  type QuickAction,
+} from "../shared/quickActions.js";
+import type { ExtensionSettings } from "../shared/settingsSchema.js";
+
+const numberFields = ["retainedMessages", "collapseThreshold", "mutationDebounceMs", "pinnedPreviewLength"] as const;
+const booleanFields = ["skipWhileStreaming", "safeCollapseEnabled", "diagnosticsEnabled", "replyToolbarCollapsed", "composerToolbarCollapsed"] as const;
+
+function inputElement(value: Element | RadioNodeList | null): HTMLInputElement | null {
+  return value && "tagName" in value && value.tagName === "INPUT" ? value as HTMLInputElement : null;
+}
+
+function editorList(form: HTMLFormElement): HTMLElement | null {
+  return form.querySelector<HTMLElement>("#sidepanel-quick-actions-list");
+}
+
+function createEditor(action: QuickAction, index: number, ownerDocument: Document): HTMLElement {
+  const card = ownerDocument.createElement("article");
+  card.className = "quick-action-editor";
+  card.dataset.actionId = action.id;
+
+  const heading = ownerDocument.createElement("strong");
+  heading.textContent = `快速鈕 ${index + 1}`;
+  const order = ownerDocument.createElement("span");
+  order.className = "quick-action-order";
+  order.textContent = "⠿";
+  const header = ownerDocument.createElement("div");
+  header.className = "quick-action-editor-header";
+  header.append(order, heading);
+  for (const [label, command] of [["↑", "move-up"], ["↓", "move-down"], ["刪除", "remove"]] as const) {
+    const button = ownerDocument.createElement("button");
+    button.type = "button";
+    button.className = "quick-action-editor-button";
+    button.dataset.quickActionCommand = command;
+    button.textContent = label;
+    button.title = command === "remove" ? "刪除快速鈕" : command === "move-up" ? "上移" : "下移";
+    header.append(button);
+  }
+
+  const label = ownerDocument.createElement("input");
+  label.type = "text";
+  label.maxLength = 32;
+  label.value = action.label;
+  label.dataset.field = "label";
+  label.setAttribute("aria-label", "快速鈕名稱");
+
+  const prompt = ownerDocument.createElement("textarea");
+  prompt.rows = 3;
+  prompt.maxLength = 4000;
+  prompt.value = action.prompt;
+  prompt.dataset.field = "prompt";
+  prompt.setAttribute("aria-label", "快速鈕提示詞");
+
+  const enabledLabel = ownerDocument.createElement("label");
+  enabledLabel.className = "check-label";
+  const enabled = ownerDocument.createElement("input");
+  enabled.type = "checkbox";
+  enabled.checked = action.enabled;
+  enabled.dataset.field = "enabled";
+  enabledLabel.append(enabled, ownerDocument.createTextNode("啟用"));
+
+  const mode = ownerDocument.createElement("select");
+  mode.dataset.field = "clickMode";
+  mode.setAttribute("aria-label", "快速鈕點擊模式");
+  for (const [value, text] of [["fill", "插入游標"], ["send", "插入後送出"]] as const) {
+    const option = ownerDocument.createElement("option");
+    option.value = value;
+    option.textContent = text;
+    option.selected = action.clickMode === value;
+    mode.append(option);
+  }
+
+  card.append(header, label, prompt, enabledLabel, mode);
+  return card;
+}
+
+export function renderQuickActionEditors(form: HTMLFormElement, actions: readonly QuickAction[]): void {
+  const list = editorList(form);
+  if (!list) return;
+  list.replaceChildren(...actions.map((action, index) => createEditor(action, index, list.ownerDocument)));
+  const count = form.querySelector<HTMLElement>("#sidepanel-quick-action-count");
+  if (count) count.textContent = `${actions.length} / 24`;
+}
+
+export function readQuickActionEditors(form: HTMLFormElement): QuickAction[] {
+  const list = editorList(form);
+  if (!list) return [];
+  const raw = [...list.querySelectorAll<HTMLElement>(".quick-action-editor")].map(card => ({
+    id: card.dataset.actionId ?? createQuickActionId(),
+    label: card.querySelector<HTMLInputElement>('[data-field="label"]')?.value ?? "",
+    prompt: card.querySelector<HTMLTextAreaElement>('[data-field="prompt"]')?.value ?? "",
+    enabled: card.querySelector<HTMLInputElement>('[data-field="enabled"]')?.checked === true,
+    clickMode: normalizeQuickActionClickMode(card.querySelector<HTMLSelectElement>('[data-field="clickMode"]')?.value),
+  }));
+  return normalizeQuickActions(raw, []);
+}
+
+export function renderSettingsDrawer(form: HTMLFormElement, settings: ExtensionSettings): void {
+  for (const id of numberFields) {
+    const input = form.elements.namedItem(id);
+    const element = inputElement(input);
+    if (element) element.value = String(settings[id]);
+  }
+  const values: Record<(typeof booleanFields)[number], boolean> = {
+    skipWhileStreaming: settings.skipWhileStreaming,
+    safeCollapseEnabled: settings.safeCollapseEnabled,
+    diagnosticsEnabled: settings.diagnosticsEnabled,
+    replyToolbarCollapsed: settings.quickActionToolbarCollapse.reply,
+    composerToolbarCollapsed: settings.quickActionToolbarCollapse.composer,
+  };
+  for (const id of booleanFields) {
+    const input = form.elements.namedItem(id);
+    const element = inputElement(input);
+    if (element) element.checked = values[id];
+  }
+  const quickActions = settings.quickActions.map(action => ({ ...action }));
+  renderQuickActionEditors(form, quickActions);
+}
+
+export function readSettingsDrawer(form: HTMLFormElement, current: ExtensionSettings): Record<string, unknown> {
+  const value = (id: string): string => {
+    const input = form.elements.namedItem(id);
+    const element = inputElement(input);
+    return element ? element.value : "";
+  };
+  const checked = (id: string): boolean => {
+    const input = form.elements.namedItem(id);
+    const element = inputElement(input);
+    return Boolean(element?.checked);
+  };
+  const retainedMessages = Number(value("retainedMessages"));
+  const collapseThreshold = Number(value("collapseThreshold"));
+  const mutationDebounceMs = Number(value("mutationDebounceMs"));
+  const pinnedPreviewRaw = value("pinnedPreviewLength");
+  const pinnedPreviewLength = pinnedPreviewRaw === "" ? current.pinnedPreviewLength : Number(pinnedPreviewRaw);
+  if (![retainedMessages, collapseThreshold, mutationDebounceMs, pinnedPreviewLength].every(Number.isInteger)) {
+    throw new Error("設定數值必須是整數。");
+  }
+  if (retainedMessages < 0 || retainedMessages > 200) throw new Error("保留訊息數必須介於 0 到 200。");
+  if (collapseThreshold < 0 || collapseThreshold > 1000) throw new Error("折疊門檻必須介於 0 到 1000。");
+  if (mutationDebounceMs < 0 || mutationDebounceMs > 5000) throw new Error("DOM 延遲必須介於 0 到 5000 毫秒。");
+  if (pinnedPreviewLength < 40 || pinnedPreviewLength > 300) throw new Error("釘選預覽長度必須介於 40 到 300。");
+  return {
+    safeCollapseEnabled: checked("safeCollapseEnabled"),
+    retainedMessages,
+    collapseThreshold,
+    mutationDebounceMs,
+    skipWhileStreaming: checked("skipWhileStreaming"),
+    diagnosticsEnabled: checked("diagnosticsEnabled"),
+    quickActionToolbarCollapse: {
+      ...current.quickActionToolbarCollapse,
+      reply: checked("replyToolbarCollapsed"),
+      composer: checked("composerToolbarCollapsed"),
+    },
+    quickActions: readQuickActionEditors(form),
+    pinnedPreviewLength,
+  };
+}

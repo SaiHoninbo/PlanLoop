@@ -1,3 +1,7 @@
+/**
+ * Legacy benchmark-only Event Timing helpers. This module is retained for
+ * historical unit tests and is not imported by the extension runtime.
+ */
 export const EVENT_TIMING_DURATION_THRESHOLD_MS = 16;
 export const REQUIRED_DISTINCT_INTERACTIONS = 20;
 
@@ -51,25 +55,4 @@ export function summarizeEventTiming(
     };
   }
   return { ...base, result: "PASS" };
-}
-
-export function createMainWorldInstrumentationInitScript(): string {
-  return `(() => {
-    const entries = [];
-    const eventObserver = new PerformanceObserver(list => {
-      for (const entry of list.getEntries()) {
-        entries.push({ interactionId: entry.interactionId || 0, duration: entry.duration });
-      }
-    });
-    eventObserver.observe({ type: "event", durationThreshold: ${EVENT_TIMING_DURATION_THRESHOLD_MS}, buffered: true });
-    const longTasks = [];
-    const longTaskObserver = new PerformanceObserver(list => {
-      for (const entry of list.getEntries()) longTasks.push({ startTime: entry.startTime, duration: entry.duration });
-    });
-    longTaskObserver.observe({ type: "longtask", buffered: true });
-    Object.defineProperty(window, "__planloopMainWorldMetrics", {
-      value: () => ({ eventTimingEntries: [...entries], longTasks: [...longTasks] }),
-      configurable: false,
-    });
-  })();`;
 }

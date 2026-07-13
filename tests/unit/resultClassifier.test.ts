@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { classifyGate2Benchmark } from "../../src/benchmark/resultClassifier.js";
+import { classifyGate2Benchmark, classifyMeasurementRelock } from "../../src/benchmark/resultClassifier.js";
 
 describe("Gate 2 benchmark classifier", () => {
   it("passes only when safety, restore, targets, and directional consistency pass", () => {
@@ -56,5 +56,32 @@ describe("Gate 2 benchmark classifier", () => {
       regressions: [],
       blockedReasons: ["BLOCKED_EVENT_TIMING_SAMPLE_INCOMPLETE"],
     })).toMatchObject({ result: "BLOCKED", reasons: ["BLOCKED_EVENT_TIMING_SAMPLE_INCOMPLETE"] });
+  });
+});
+
+describe("measurement relock classifier", () => {
+  it("fails strategy classification when a comparable phase guardrail regresses over ten percent", () => {
+    expect(classifyMeasurementRelock({
+      runValidity: "PASS",
+      ciLowerBoundMs: 55,
+      nonNegativeBlocks: 10,
+      totalBlocks: 10,
+      comparablePhaseGuardrails: [
+        {
+          phase: "bootstrap",
+          metric: "runTaskTotalMs",
+          controlMedian: 41.801,
+          candidateMedian: 53.314,
+          regressionPercent: 27.542,
+        },
+      ],
+      closeoutIntegrity: "PASS",
+    })).toMatchObject({
+      primaryMetricResult: "PASS",
+      phaseGuardrailResult: "FAIL",
+      strategyClassification: "FAIL",
+      publicationReadiness: "BLOCKED",
+      reasons: ["phase_guardrail_regression:bootstrap:runTaskTotalMs"],
+    });
   });
 });

@@ -17,8 +17,42 @@ export interface Gate2BenchmarkClassification {
   reasons: string[];
 }
 
+export type MeasurementRelockPassFail = "PASS" | "FAIL";
+export type MeasurementRelockStrategyClassification = "PASS" | "FAIL" | "INCONCLUSIVE";
+export type MeasurementRelockPublicationReadiness = "READY" | "BLOCKED";
+
+export interface MeasurementRelockPhaseGuardrail {
+  phase: string;
+  metric: string;
+  controlMedian: number;
+  candidateMedian: number;
+  regressionPercent: number;
+}
+
+export interface MeasurementRelockInput {
+  runValidity: MeasurementRelockPassFail;
+  ciLowerBoundMs: number;
+  nonNegativeBlocks: number;
+  totalBlocks: number;
+  comparablePhaseGuardrails: readonly MeasurementRelockPhaseGuardrail[];
+  closeoutIntegrity: MeasurementRelockPassFail;
+}
+
+export interface MeasurementRelockClassification {
+  runValidity: MeasurementRelockPassFail;
+  primaryMetricResult: MeasurementRelockPassFail;
+  phaseGuardrailResult: MeasurementRelockPassFail;
+  strategyClassification: MeasurementRelockStrategyClassification;
+  publicationReadiness: MeasurementRelockPublicationReadiness;
+  reasons: string[];
+}
+
 const MINIMUM_MEASURED_BLOCKS = 20;
 
+/**
+ * @deprecated Legacy Gate 2 classifier retained for historical unit tests.
+ * Use classifyMeasurementRelock for the current benchmark path.
+ */
 export function classifyGate2Benchmark(input: Gate2BenchmarkInput): Gate2BenchmarkClassification {
   const reasons: string[] = [];
   if (input.blockedReasons.length > 0) return { result: "BLOCKED", reasons: [...input.blockedReasons] };
@@ -42,4 +76,43 @@ export function classifyGate2Benchmark(input: Gate2BenchmarkInput): Gate2Benchma
     };
   }
   return { result: "FAIL", reasons: ["performance_regression"] };
+}
+
+export function classifyMeasurementRelock(input: MeasurementRelockInput): MeasurementRelockClassification {
+  const reasons: string[] = [];
+  const requiredNonNegativeBlocks = Math.ceil(input.totalBlocks * 0.8);
+  const primaryMetricResult =
+    input.ciLowerBoundMs >= 0 && input.nonNegativeBlocks >= requiredNonNegativeBlocks
+      ? "PASS"
+      : "FAIL";
+  if (primaryMetricResult === "FAIL") reasons.push("primary_metric_threshold_not_met");
+
+  const failedGuardrails = input.comparablePhaseGuardrails.filter(guardrail => guardrail.regressionPercent > 10);
+  const phaseGuardrailResult = failedGuardrails.length === 0 ? "PASS" : "FAIL";
+  reasons.push(...failedGuardrails.map(guardrail => `phase_guardrail_regression:${guardrail.phase}:${guardrail.metric}`));
+
+  let strategyClassification: MeasurementRelockStrategyClassification = "INCONCLUSIVE";
+  if (input.runValidity === "FAIL") {
+    strategyClassification = "INCONCLUSIVE";
+    reasons.push("run_validity_failed");
+  } else if (primaryMetricResult === "FAIL" || phaseGuardrailResult === "FAIL") {
+    strategyClassification = "FAIL";
+  } else {
+    strategyClassification = "PASS";
+  }
+
+  const publicationReadiness =
+    strategyClassification === "PASS" && input.closeoutIntegrity === "PASS"
+      ? "READY"
+      : "BLOCKED";
+  if (input.closeoutIntegrity === "FAIL") reasons.push("closeout_integrity_failed");
+
+  return {
+    runValidity: input.runValidity,
+    primaryMetricResult,
+    phaseGuardrailResult,
+    strategyClassification,
+    publicationReadiness,
+    reasons,
+  };
 }
