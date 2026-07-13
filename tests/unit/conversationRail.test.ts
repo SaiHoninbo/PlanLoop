@@ -144,7 +144,7 @@ describe("Native Rail Lite preview navigator", () => {
     rail.destroy();
   });
 
-  it("shows five cards from a stable native target on hover and suppresses only its native tooltip", async () => {
+  it("shows five cards after a stable native click changes the active node", async () => {
     const dom = new JSDOM(`<!doctype html><body>${railMarkup(5, "main", true)}</body>`);
     installRects(dom);
     const rail = createConversationRail(dom.window.document);
@@ -158,6 +158,8 @@ describe("Native Rail Lite preview navigator", () => {
     ]);
     rail.sync(currentIndex, "m0");
 
+    buttons[2].click();
+    rail.setActive("m2");
     pointerMove(dom, buttons[2].parentElement!, 105);
     await flush();
 

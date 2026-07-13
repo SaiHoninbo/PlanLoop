@@ -261,34 +261,6 @@ export function createConversationRail(document: Document): ConversationRailHand
     return root;
   }
 
-  function nativeTargetCandidates(button: HTMLButtonElement): string[] {
-    return [
-      button.dataset.messageId,
-      button.getAttribute("data-message-id"),
-      button.dataset.target,
-      button.getAttribute("data-target"),
-      button.dataset.nodeKey,
-      button.getAttribute("data-node-key"),
-    ]
-      .map(value => value?.trim() ?? "")
-      .filter(Boolean);
-  }
-
-  function learnStableNativeTarget(button: HTMLButtonElement): LearnedRailAnchor | null {
-    if (!latestIndex) return null;
-    const nodeKey = nativeTargetCandidates(button).find(candidate => {
-      const node = latestIndex!.nodes.find(item => item.nodeKey === candidate);
-      return Boolean(node?.identityQuality === "stable" && node.messageId);
-    });
-    if (!nodeKey) return null;
-    const cards = previewCards(latestIndex, nodeKey);
-    if (!cards) return null;
-    const anchor = { nodeKey, cards } satisfies LearnedRailAnchor;
-    learnedAnchors.set(button, anchor);
-    learnedButtons.add(button);
-    return anchor;
-  }
-
   function suppressNativePreview(button: HTMLButtonElement): void {
     if (!binding) return;
     const buttonRect = button.getBoundingClientRect();
@@ -327,7 +299,7 @@ export function createConversationRail(document: Document): ConversationRailHand
   }
 
   function showPreview(button: HTMLButtonElement): void {
-    const anchor = learnedAnchors.get(button) ?? learnStableNativeTarget(button);
+    const anchor = learnedAnchors.get(button);
     if (!anchor) {
       hidePreview();
       return;

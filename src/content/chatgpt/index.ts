@@ -25,6 +25,7 @@ import {
   type QuickActionUiHandle,
 } from "./quickActionBar.js";
 import type { QuickAction } from "../../shared/quickActions.js";
+import { createContextCaptureController } from "./contextCapture.js";
 import {
   createBenchmarkInstrumentation,
   type BenchmarkInstrumentation,
@@ -32,6 +33,7 @@ import {
 } from "./benchmarkInstrumentation.js";
 
 const lifecycle = new ConversationLifecycle();
+const contextCapture = createContextCaptureController(document);
 let observer: MutationObserver | null = null;
 let rootDiscoveryObserver: MutationObserver | null = null;
 let debounceHandle: number | null = null;
@@ -419,6 +421,7 @@ function reconcile(): void {
   const startedAt = performance.now();
   const health = inspectSelectorHealth(document);
   if (health.health !== "HEALTHY" || !health.root) {
+    contextCapture.routeChanged();
     markState("FAIL_OPEN_SELECTOR_UNHEALTHY");
     closeBootstrap();
     return;
@@ -438,6 +441,7 @@ function reconcile(): void {
   }
   activeConversationIdentityKey = identityKey;
   activeConversationRoot = health.root;
+  if (conversationChanged) contextCapture.routeChanged();
   const streaming = health.messages.some(message => message.dataset.messageStreaming === "true");
   if (extensionSettings.skipWhileStreaming && streaming) {
     renderQuickActionUi(health.root, health.messages, streaming);
@@ -725,6 +729,7 @@ document.addEventListener("visibilitychange", () => {
 
 window.addEventListener("pagehide", event => {
   disconnect();
+  contextCapture.clear();
   if (!event.persisted) {
     session?.restore();
     session = null;

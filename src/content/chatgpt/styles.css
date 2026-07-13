@@ -384,3 +384,61 @@
 [data-planloop-floating-logo]:active {
   cursor: grabbing;
 }
+
+[data-planloop-companion-context-capture-v1] {
+  box-sizing: border-box;
+  width: min(640px, calc(100vw - 32px));
+  max-width: calc(100vw - 32px);
+  max-height: calc(100vh - 32px);
+  overflow: auto;
+  padding: 20px;
+  border: 1px solid CanvasText;
+  border-radius: 12px;
+  background: Canvas;
+  color: CanvasText;
+  font: 14px system-ui, sans-serif;
+}
+
+[data-planloop-companion-context-capture-v1]::backdrop {
+  background: rgb(0 0 0 / 35%);
+}
+
+[data-planloop-companion-context-capture-v1] h2 {
+  margin: 0 0 8px;
+  font-size: 18px;
+}
+
+[data-planloop-companion-context-capture-v1] p {
+  margin: 0 0 12px;
+}
+
+[data-planloop-companion-context-capture-preview] {
+  box-sizing: border-box;
+  display: block;
+  width: 100%;
+  min-height: 160px;
+  resize: vertical;
+  padding: 8px;
+  border: 1px solid CanvasText;
+  border-radius: 6px;
+  background: Canvas;
+  color: CanvasText;
+  font: inherit;
+  line-height: 1.45;
+}
+
+[data-planloop-companion-context-capture-actions] {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+[data-planloop-companion-context-capture-actions] button {
+  padding: 6px 10px;
+  border: 1px solid CanvasText;
+  border-radius: 6px;
+  background: ButtonFace;
+  color: ButtonText;
+  cursor: pointer;
+}
