@@ -31,7 +31,29 @@
   cursor: pointer;
 }
 
+:root {
+  --planloop-accent: #2563eb;
+  --planloop-accent-soft: color-mix(in srgb, var(--planloop-accent) 14%, Canvas);
+  --planloop-glass-surface: color-mix(in srgb, Canvas 42%, transparent);
+  --planloop-glass-shadow:
+    0 10px 18px rgb(15 23 42 / 11%),
+    0 2px 5px rgb(15 23 42 / 7%),
+    inset 0 1px 0 rgb(255 255 255 / 72%);
+  --planloop-glass-hover-shadow:
+    0 14px 26px rgb(15 23 42 / 15%),
+    0 3px 8px rgb(15 23 42 / 9%),
+    inset 0 1px 0 rgb(255 255 255 / 84%);
+  --planloop-radius-sm: 8px;
+  --planloop-radius-md: 12px;
+  --planloop-focus-ring: 0 0 0 3px color-mix(in srgb, var(--planloop-accent) 24%, transparent);
+}
+
 [data-planloop-quick-actions="true"] {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: 7px;
+  row-gap: 7px;
   margin: 12px 0 4px;
   padding: 8px 0;
   border-top: 1px solid color-mix(in srgb, CanvasText 16%, transparent);
@@ -47,6 +69,7 @@
 }
 
 .planloop-quick-action-header {
+  flex: 1 0 100%;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -62,21 +85,28 @@
 }
 
 .planloop-quick-action-collapse {
-  min-width: 28px;
-  padding: 2px 7px;
-  border: 1px solid color-mix(in srgb, CanvasText 22%, transparent);
-  border-radius: 6px;
-  background: Canvas;
-  color: CanvasText;
+  position: relative;
+  z-index: 0;
+  align-self: center;
+  min-width: 32px;
+  min-height: 30px;
+  padding: 3px 8px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--planloop-glass-surface);
+  color: color-mix(in srgb, CanvasText 64%, transparent);
   cursor: pointer;
   font: 15px system-ui, sans-serif;
   line-height: 1.2;
+  box-shadow: var(--planloop-glass-shadow);
+  isolation: isolate;
+  -webkit-backdrop-filter: blur(1px) saturate(1.08);
+  backdrop-filter: blur(1px) saturate(1.08);
+  transition: transform 160ms ease, box-shadow 160ms ease;
 }
 
 .planloop-quick-action-content {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 7px;
+  display: contents;
 }
 
 .planloop-quick-action-content[hidden] {
@@ -84,24 +114,52 @@
 }
 
 .planloop-quick-action-group {
+  position: relative;
   display: inline-flex;
   align-items: stretch;
   overflow: hidden;
-  border: 1px solid color-mix(in srgb, CanvasText 24%, transparent);
-  border-radius: 7px;
-  background: Canvas;
-  cursor: grab;
-  transition: box-shadow 120ms ease, opacity 120ms ease, transform 120ms ease;
+  z-index: 0;
+  border: 0;
+  border-radius: 999px;
+  background: var(--planloop-glass-surface);
+  box-shadow: var(--planloop-glass-shadow);
+  isolation: isolate;
+  -webkit-backdrop-filter: blur(1px) saturate(1.08);
+  backdrop-filter: blur(1px) saturate(1.08);
+  transition: transform 160ms ease, box-shadow 160ms ease;
 }
 
-.planloop-quick-action-group:active {
-  cursor: grabbing;
+.planloop-quick-action-group::before,
+.planloop-quick-action-collapse::before,
+[data-planloop-pin-control="true"]::before {
+  position: absolute;
+  z-index: 0;
+  inset: 0;
+  padding: 1px;
+  border-radius: inherit;
+  background: linear-gradient(135deg, rgb(255 255 255 / 78%), rgb(255 255 255 / 28%) 34%, rgb(15 23 42 / 4%) 72%, rgb(15 23 42 / 12%));
+  content: "";
+  pointer-events: none;
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
 }
 
-.planloop-quick-action-group.is-dragging {
-  opacity: .55;
-  box-shadow: 0 4px 12px rgb(0 0 0 / 16%);
-  transform: translateY(-1px);
+.planloop-quick-action-group:hover,
+.planloop-quick-action-group:focus-within,
+.planloop-quick-action-collapse:hover,
+[data-planloop-pin-control="true"]:hover {
+  box-shadow: var(--planloop-glass-hover-shadow);
+  -webkit-backdrop-filter: blur(3px) saturate(1.12);
+  backdrop-filter: blur(3px) saturate(1.12);
+  transform: translateY(-1px) scale(1.015);
+}
+
+.planloop-quick-action-group:hover::before,
+.planloop-quick-action-group:focus-within::before,
+.planloop-quick-action-collapse:hover::before,
+[data-planloop-pin-control="true"]:hover::before {
+  background: linear-gradient(135deg, rgb(255 255 255 / 92%), rgb(255 255 255 / 42%) 34%, rgb(15 23 42 / 7%) 72%, rgb(15 23 42 / 18%));
 }
 
 [data-planloop-quick-actions="true"] button {
@@ -111,43 +169,48 @@
 }
 
 .planloop-quick-action-main {
+  position: relative;
+  z-index: 1;
   padding: 7px 10px;
   border: 0;
-  background: Canvas;
+  border-right: 1px solid color-mix(in srgb, CanvasText 11%, transparent);
+  background: transparent;
+  color: CanvasText !important;
   min-width: 3.5em;
-  cursor: text !important;
-  font-weight: 500;
-}
-
-.planloop-quick-action-mode:first-child {
-  border-right: 1px solid color-mix(in srgb, CanvasText 15%, transparent);
+  cursor: pointer !important;
+  font-weight: 600;
 }
 
 .planloop-quick-action-mode {
+  position: relative;
+  z-index: 1;
   min-width: 25px;
   padding: 5px 5px;
   border: 0;
-  background: Canvas;
-  color: color-mix(in srgb, CanvasText 54%, transparent);
+  background: transparent;
+  color: color-mix(in srgb, CanvasText 64%, transparent) !important;
   cursor: pointer;
   font-size: 14px;
   line-height: 1;
+  font-weight: 600;
 }
 
 .planloop-quick-action-mode:last-child {
-  border-left: 1px solid color-mix(in srgb, CanvasText 15%, transparent);
-}
-
-.planloop-quick-action-mode.is-active {
-  background: color-mix(in srgb, Highlight 18%, Canvas);
-  color: Highlight;
-  font-weight: 700;
+  border-left: 0;
 }
 
 .planloop-quick-action-main:hover,
 .planloop-quick-action-collapse:hover,
 .planloop-quick-action-mode:hover {
-  background: ButtonFace;
+  background: color-mix(in srgb, CanvasText 6%, transparent);
+}
+
+.planloop-quick-action-main:active,
+.planloop-quick-action-mode:active,
+.planloop-quick-action-collapse:active,
+[data-planloop-pin-control="true"]:active {
+  background: color-mix(in srgb, CanvasText 12%, transparent);
+  transform: translateY(0) scale(.99);
 }
 
 .planloop-quick-action-mode:disabled {
@@ -155,60 +218,38 @@
   opacity: .45;
 }
 
-.planloop-quick-action-editor {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 3px 5px;
-  background: color-mix(in srgb, Highlight 8%, Canvas);
-}
-
-.planloop-quick-action-editor input,
-.planloop-quick-action-editor textarea {
-  box-sizing: border-box;
-  min-width: 0;
-  border: 1px solid color-mix(in srgb, CanvasText 24%, transparent);
-  border-radius: 4px;
-  background: Canvas;
-  color: CanvasText;
-  font: 12px system-ui, sans-serif;
-}
-
-.planloop-quick-action-editor input {
-  width: 6em;
-}
-
-.planloop-quick-action-editor textarea {
-  width: 18em;
-  resize: horizontal;
-}
-
-.planloop-quick-action-editor-status {
-  max-width: 9em;
-  color: color-mix(in srgb, CanvasText 62%, transparent);
-  font-size: 11px;
-  white-space: nowrap;
-}
 
 [data-planloop-quick-actions="true"] button:focus-visible {
-  outline: 2px solid Highlight;
+  outline: 2px solid var(--planloop-accent);
   outline-offset: -2px;
+  box-shadow: var(--planloop-focus-ring);
 }
 
 [data-planloop-pin-control="true"] {
+  position: relative;
+  z-index: 0;
   padding: 7px 12px;
-  border: 1px solid color-mix(in srgb, CanvasText 24%, transparent);
-  border-radius: 7px;
-  background: Canvas;
+  border: 0;
+  border-radius: 999px;
+  background: var(--planloop-glass-surface);
   color: CanvasText;
   cursor: pointer;
   font: 13px system-ui, sans-serif;
+  box-shadow: var(--planloop-glass-shadow);
+  isolation: isolate;
+  -webkit-backdrop-filter: blur(1px) saturate(1.08);
+  backdrop-filter: blur(1px) saturate(1.08);
+  transition: transform 160ms ease, box-shadow 160ms ease;
+}
+
+[data-planloop-pin-control="true"]:hover {
+  color: CanvasText;
 }
 
 [data-planloop-pin-control="true"] {
   position: fixed;
   z-index: 2147483646;
-  box-shadow: 0 3px 12px rgb(0 0 0 / 14%);
+  box-shadow: var(--planloop-glass-shadow);
 }
 
 [data-planloop-pin-control="true"][disabled] {
@@ -217,8 +258,27 @@
 }
 
 [data-planloop-pinned="true"] {
-  outline: 2px solid color-mix(in srgb, Highlight 48%, transparent);
+  outline: 2px solid color-mix(in srgb, var(--planloop-accent) 48%, transparent);
   outline-offset: 2px;
+}
+
+[data-planloop-transient-status="true"] {
+  position: fixed;
+  right: 18px;
+  bottom: 18px;
+  z-index: 2147483647;
+  max-width: min(360px, calc(100vw - 36px));
+  padding: 9px 12px;
+  border: 1px solid color-mix(in srgb, var(--planloop-accent) 28%, CanvasText 18%);
+  border-radius: 8px;
+  background: Canvas;
+  color: CanvasText;
+  box-shadow: 0 10px 24px rgb(15 23 42 / 16%);
+  font: 12px/1.45 system-ui, sans-serif;
+}
+
+[data-planloop-transient-status="true"][data-tone="error"] {
+  border-color: #dc2626;
 }
 
 /* Native Rail Lite: only hover feedback is extension-owned. Native marker
@@ -306,6 +366,23 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .planloop-quick-action-group,
+  .planloop-quick-action-collapse,
+  [data-planloop-pin-control="true"] {
+    transition: none;
+  }
+
+  .planloop-quick-action-group:hover,
+  .planloop-quick-action-group:focus-within,
+  .planloop-quick-action-collapse:hover,
+  [data-planloop-pin-control="true"]:hover,
+  .planloop-quick-action-main:active,
+  .planloop-quick-action-mode:active,
+  .planloop-quick-action-collapse:active,
+  [data-planloop-pin-control="true"]:active {
+    transform: none;
+  }
+
   [data-planloop-native-conversation-track="true"] [data-planloop-rail-button="true"][data-planloop-hover-distance] {
     transition: none;
   }
@@ -316,7 +393,7 @@
   z-index: 2147483646;
   box-sizing: border-box;
   width: 68px;
-  height: 48px;
+  height: 68px;
   padding: 0;
   appearance: none;
   display: grid;
@@ -333,7 +410,7 @@
   line-height: 0;
   -webkit-backdrop-filter: blur(1px) saturate(1.08);
   backdrop-filter: blur(1px) saturate(1.08);
-  overflow: hidden;
+  overflow: visible;
   touch-action: none;
   transition: transform 160ms ease, box-shadow 160ms ease;
   user-select: none;
@@ -381,64 +458,136 @@
   background: linear-gradient(135deg, rgb(255 255 255 / 62%), rgb(255 255 255 / 12%) 34%, rgb(15 23 42 / 14%) 72%, rgb(15 23 42 / 42%));
 }
 
+[data-planloop-floating-logo][data-planloop-panel-open="true"] {
+  box-shadow:
+    0 0 0 2px color-mix(in srgb, var(--planloop-accent) 30%, transparent),
+    0 12px 26px color-mix(in srgb, var(--planloop-accent) 24%, transparent),
+    0 3px 9px rgb(15 23 42 / 11%);
+}
+
+[data-planloop-floating-logo][data-planloop-panel-open="true"]::before {
+  background: linear-gradient(135deg, color-mix(in srgb, var(--planloop-accent) 58%, white), color-mix(in srgb, var(--planloop-accent) 20%, white) 52%, color-mix(in srgb, var(--planloop-accent) 46%, #111827));
+}
+
+[data-planloop-floating-logo][aria-expanded="true"] {
+  box-shadow:
+    0 0 0 2px color-mix(in srgb, var(--planloop-accent) 24%, transparent),
+    0 14px 30px rgb(15 23 42 / 16%),
+    0 3px 9px rgb(15 23 42 / 10%);
+}
+
+[data-planloop-floating-logo]:focus-visible {
+  outline: 0;
+  box-shadow: var(--planloop-focus-ring), 0 10px 22px rgb(15 23 42 / 10%);
+}
+
 [data-planloop-floating-logo]:active {
   cursor: grabbing;
 }
 
-[data-planloop-companion-context-capture-v1] {
+[data-planloop-floating-tool-menu] {
+  position: fixed;
+  z-index: 2147483647;
   box-sizing: border-box;
-  width: min(640px, calc(100vw - 32px));
-  max-width: calc(100vw - 32px);
-  max-height: calc(100vh - 32px);
-  overflow: auto;
-  padding: 20px;
-  border: 1px solid CanvasText;
-  border-radius: 12px;
-  background: Canvas;
-  color: CanvasText;
-  font: 14px system-ui, sans-serif;
+  width: 250px;
+  height: 190px;
+  border: 1px solid rgb(255 255 255 / 58%);
+  border-radius: 46px;
+  background: color-mix(in srgb, Canvas 48%, transparent);
+  box-shadow:
+    0 22px 48px rgb(15 23 42 / 16%),
+    0 5px 14px rgb(15 23 42 / 9%),
+    inset 0 1px 0 rgb(255 255 255 / 74%);
+  -webkit-backdrop-filter: blur(15px) saturate(1.14);
+  backdrop-filter: blur(15px) saturate(1.14);
+  isolation: isolate;
+  pointer-events: none;
+  transition: opacity 140ms ease, transform 160ms ease;
 }
 
-[data-planloop-companion-context-capture-v1]::backdrop {
-  background: rgb(0 0 0 / 35%);
+[data-planloop-floating-tool-menu][hidden] {
+  display: none;
 }
 
-[data-planloop-companion-context-capture-v1] h2 {
-  margin: 0 0 8px;
-  font-size: 18px;
+[data-planloop-floating-tool-menu]::before {
+  position: absolute;
+  z-index: -1;
+  inset: 0;
+  border-radius: inherit;
+  background: linear-gradient(135deg, rgb(255 255 255 / 34%), transparent 42%, rgb(15 23 42 / 5%));
+  content: "";
+  pointer-events: none;
 }
 
-[data-planloop-companion-context-capture-v1] p {
-  margin: 0 0 12px;
-}
-
-[data-planloop-companion-context-capture-preview] {
-  box-sizing: border-box;
-  display: block;
-  width: 100%;
-  min-height: 160px;
-  resize: vertical;
-  padding: 8px;
-  border: 1px solid CanvasText;
-  border-radius: 6px;
-  background: Canvas;
-  color: CanvasText;
-  font: inherit;
-  line-height: 1.45;
-}
-
-[data-planloop-companion-context-capture-actions] {
+.planloop-floating-tool-menu__item {
+  position: absolute;
   display: flex;
-  justify-content: flex-end;
-  gap: 8px;
-  margin-top: 12px;
+  width: 76px;
+  height: 94px;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: color-mix(in srgb, CanvasText 78%, transparent);
+  cursor: pointer;
+  font: 600 12px/1.2 system-ui, sans-serif;
+  pointer-events: auto;
+  text-align: center;
 }
 
-[data-planloop-companion-context-capture-actions] button {
-  padding: 6px 10px;
-  border: 1px solid CanvasText;
-  border-radius: 6px;
-  background: ButtonFace;
-  color: ButtonText;
-  cursor: pointer;
+.planloop-floating-tool-menu__item[data-destination="overview"] { left: 87px; top: 4px; }
+.planloop-floating-tool-menu__item[data-destination="quick_actions"] { left: 4px; top: 92px; }
+.planloop-floating-tool-menu__item[data-destination="performance"] { left: 170px; top: 92px; }
+
+[data-planloop-floating-tool-menu][data-placement^="down"] .planloop-floating-tool-menu__item[data-destination="overview"] { top: 92px; }
+[data-planloop-floating-tool-menu][data-placement^="down"] .planloop-floating-tool-menu__item[data-destination="quick_actions"],
+[data-planloop-floating-tool-menu][data-placement^="down"] .planloop-floating-tool-menu__item[data-destination="performance"] { top: 4px; }
+
+.planloop-floating-tool-menu__circle {
+  display: grid;
+  width: 62px;
+  height: 62px;
+  place-items: center;
+  border: 1px solid rgb(255 255 255 / 72%);
+  border-radius: 50%;
+  background: color-mix(in srgb, Canvas 58%, transparent);
+  box-shadow:
+    0 10px 20px rgb(15 23 42 / 13%),
+    inset 0 1px 0 rgb(255 255 255 / 84%);
+  color: color-mix(in srgb, CanvasText 68%, transparent);
+  font-size: 28px;
+  font-weight: 400;
+  line-height: 1;
+  -webkit-backdrop-filter: blur(8px) saturate(1.1);
+  backdrop-filter: blur(8px) saturate(1.1);
+  transition: transform 150ms ease, box-shadow 150ms ease, background 150ms ease;
+}
+
+.planloop-floating-tool-menu__label {
+  white-space: nowrap;
+  text-shadow: 0 1px 2px rgb(255 255 255 / 72%);
+}
+
+.planloop-floating-tool-menu__item:hover .planloop-floating-tool-menu__circle,
+.planloop-floating-tool-menu__item:focus-visible .planloop-floating-tool-menu__circle {
+  background: color-mix(in srgb, Canvas 72%, transparent);
+  box-shadow:
+    0 14px 26px rgb(15 23 42 / 18%),
+    0 0 0 3px color-mix(in srgb, var(--planloop-accent) 22%, transparent),
+    inset 0 1px 0 rgb(255 255 255 / 92%);
+  transform: translateY(-2px) scale(1.04);
+}
+
+.planloop-floating-tool-menu__item:focus-visible {
+  outline: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-planloop-floating-logo],
+  [data-planloop-floating-tool-menu],
+  .planloop-floating-tool-menu__circle {
+    transition: none;
+  }
 }

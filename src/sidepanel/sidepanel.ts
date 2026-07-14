@@ -1,13 +1,13 @@
 import "./sidepanel.css";
 import { applySnapshotEvent, createEmptySnapshotState, type SnapshotState } from "../shared/snapshotProtocol.js";
-import type { PanelContext, PanelSnapshot, PanelPortMessage, RuntimeMessage } from "../shared/panelProtocol.js";
+import type { PanelContext, PanelDestination, PanelSnapshot, PanelPortMessage, RuntimeMessage } from "../shared/panelProtocol.js";
 import { createChromeLocalSettingsStorage, loadSharedSettings, saveSharedSettings } from "../shared/settingsStorage.js";
 import { createSettingsDefaults } from "../shared/settingsDefaults.js";
 import { renderSettingsDrawer, readSettingsDrawer } from "../ui/settingsFormController.js";
 import { renderQuickActionEditors, readQuickActionEditors } from "../ui/settingsFormController.js";
 import { applyQuickActionTemplatePack, getQuickActionTemplatePack, QUICK_ACTION_TEMPLATE_PACKS } from "../shared/quickActionTemplatePacks.js";
 import { createQuickActionId } from "../shared/quickActions.js";
-import { normalizePinnedAssistantMessages } from "../shared/quickActions.js";
+import { MAX_PINNED_MESSAGES, normalizePinnedAssistantMessages } from "../shared/quickActions.js";
 import { EXTENSION_SETTING_KEYS } from "../shared/settingsSchema.js";
 import type { ExtensionSettings } from "../shared/settingsSchema.js";
 
@@ -16,10 +16,10 @@ const pinnedCount = document.querySelector<HTMLElement>("#pinned-count")!;
 const pinnedList = document.querySelector<HTMLElement>("#pinned-list")!;
 const nodeCount = document.querySelector<HTMLElement>("#node-count")!;
 const conversationList = document.querySelector<HTMLElement>("#conversation-list")!;
-const drawer = document.querySelector<HTMLElement>("#settings-drawer")!;
-const settingsToggle = document.querySelector<HTMLButtonElement>("#settings-toggle")!;
-const settingsClose = document.querySelector<HTMLButtonElement>("#settings-close")!;
 const settingsForm = document.querySelector<HTMLFormElement>("#sidepanel-settings-form")!;
+const conversationPanel = document.querySelector<HTMLElement>("#conversation-panel")!;
+const settingsPanel = document.querySelector<HTMLElement>("#settings-panel")!;
+const quickActionsPanel = document.querySelector<HTMLElement>("#quick-actions-panel")!;
 const settingsStatus = document.querySelector<HTMLElement>("#settings-status")!;
 const quickActionsSummary = document.querySelector<HTMLElement>("#quick-actions-summary")!;
 
@@ -32,6 +32,7 @@ const nodeByKey = new Map<string, PanelSnapshot["nodes"][number]>();
 const DISTANCE_CLASSES = ["distance-0", "distance-1", "distance-2", "distance-3", "distance-4", "distance-5", "distance-6", "distance-7", "distance-far"] as const;
 let autoFollow = true;
 let autoFollowResumeHandle: number | null = null;
+type PanelTab = "conversation" | "settings" | "quick-actions";
 
 function send(message: RuntimeMessage): Promise<unknown> {
   return chrome.runtime.sendMessage(message).catch(() => undefined);
@@ -50,11 +51,15 @@ function clearConversationState(): void {
 function setContext(next: PanelContext): boolean {
   const changed = context?.tabId !== next.tabId
     || context?.conversationKey !== next.conversationKey
-    || context?.supportedChatGptPage !== next.supportedChatGptPage;
+    || context?.supportedChatGptPage !== next.supportedChatGptPage
+    || context?.syncState !== next.syncState
+    || context?.contentRuntimeId !== next.contentRuntimeId;
   context = next;
-  contextLabel.textContent = next.supportedChatGptPage
-    ? `${next.conversationKey ?? "目前 ChatGPT 分頁"}`
-    : "目前分頁不是 ChatGPT";
+  contextLabel.textContent = !next.supportedChatGptPage
+    ? "目前分頁不是 ChatGPT"
+    : next.syncState === "loading"
+      ? "正在同步目前 ChatGPT 對話…"
+      : "目前對話";
   if (changed) {
     clearConversationState();
     renderPinned();
@@ -83,9 +88,9 @@ function navigatePinned(pin: PanelSnapshot["pinned"][number]): void {
 }
 
 function renderPinned(): void {
-  pinnedCount.textContent = `${state.pinned.length} / 5`;
+  pinnedCount.textContent = `${state.pinned.length} / ${MAX_PINNED_MESSAGES}`;
   if (state.pinned.length === 0) {
-    pinnedList.replaceChildren(Object.assign(document.createElement("p"), { className: "empty-state", textContent: "尚未釘選 GPT 回覆。" }));
+    pinnedList.replaceChildren(Object.assign(document.createElement("p"), { className: "empty-state", textContent: "滑過 GPT 回覆後按收藏，收藏內容會出現在這裡。" }));
     return;
   }
   pinnedList.replaceChildren(...state.pinned.map(pin => {
@@ -109,9 +114,16 @@ function updateDistanceClass(button: HTMLButtonElement, node: PanelSnapshot["nod
   for (const className of DISTANCE_CLASSES) button.classList.remove(className);
   const activeNode = activeKey ? nodeByKey.get(activeKey) : undefined;
   const distance = activeNode ? Math.abs(node.ordinal - activeNode.ordinal) : Number.POSITIVE_INFINITY;
+  const isActive = node.nodeKey === activeKey;
   button.classList.add(distance <= 7 ? `distance-${distance}` : "distance-far");
-  button.classList.toggle("active", node.nodeKey === activeKey);
-  button.setAttribute("aria-current", node.nodeKey === activeKey ? "true" : "false");
+  button.classList.toggle("active", isActive);
+  button.setAttribute("aria-current", isActive ? "true" : "false");
+
+  const roleLabel = button.querySelector<HTMLElement>(".node-role-label");
+  const role = node.role === "assistant" ? "GPT" : "我";
+  const label = isActive ? "目前" : role;
+  if (roleLabel) roleLabel.textContent = label;
+  button.setAttribute("aria-label", `${label}：${node.preview || "訊息載入中…"}`);
 }
 
 function nearbyNodeKeys(key: string | undefined): string[] {
@@ -161,9 +173,9 @@ function renderNodes(): void {
     role.append(roleIcon, roleLabel);
     const preview = document.createElement("span");
     preview.className = "node-preview";
-    preview.textContent = node.preview || "（沒有可顯示的文字）";
+    preview.textContent = node.preview || "訊息載入中…";
     button.append(role, preview);
-    button.setAttribute("aria-label", `${node.role === "assistant" ? "GPT" : "我"}：${node.preview || "沒有可顯示的文字"}`);
+    button.setAttribute("aria-label", `${node.role === "assistant" ? "GPT" : "我"}：${node.preview || "訊息載入中…"}`);
     button.addEventListener("click", () => navigate(node.nodeKey));
     nodeButtons.set(node.nodeKey, button);
     updateDistanceClass(button, node, state.activeNodeKey);
@@ -174,7 +186,7 @@ function renderNodes(): void {
 
 function renderSettingsSurface(): void {
   renderPinned();
-  quickActionsSummary.textContent = `目前共有 ${settings.quickActions.filter(action => action.enabled).length} / ${settings.quickActions.length} 顆啟用中的快速鈕。釘選上限為 5 筆。`;
+  quickActionsSummary.textContent = `目前共有 ${settings.quickActions.filter(action => action.enabled).length} / ${settings.quickActions.length} 顆啟用中的快速鈕。稍後查看最多保留 ${MAX_PINNED_MESSAGES} 則收藏。`;
   if (!settingsFormDirty) renderSettingsDrawer(settingsForm, settings);
 }
 
@@ -188,6 +200,8 @@ function applySnapshot(snapshot: PanelSnapshot): boolean {
     tabId: snapshot.tabId,
     conversationKey: snapshot.conversationKey,
     supportedChatGptPage: snapshot.supportedChatGptPage,
+    syncState: "ready",
+    contentRuntimeId: snapshot.contentRuntimeId,
   });
   const result = applySnapshotEvent(state, { type: "FULL_SNAPSHOT", snapshot });
   if (!result.accepted) return false;
@@ -213,21 +227,56 @@ function jumpTo(edge: "earliest" | "latest"): void {
   if (node) navigate(node.nodeKey);
 }
 
-settingsToggle.addEventListener("click", () => {
-  drawer.hidden = !drawer.hidden;
-  settingsToggle.setAttribute("aria-expanded", String(!drawer.hidden));
-});
-settingsClose.addEventListener("click", () => {
-  drawer.hidden = true;
-  settingsToggle.setAttribute("aria-expanded", "false");
-});
+function setActivePanelTab(tab: PanelTab): void {
+  const panels: Record<PanelTab, HTMLElement> = {
+    conversation: conversationPanel,
+    settings: settingsPanel,
+    "quick-actions": quickActionsPanel,
+  };
+  for (const button of document.querySelectorAll<HTMLButtonElement>("[data-panel-tab]")) {
+    const selected = button.dataset.panelTab === tab;
+    button.setAttribute("aria-selected", String(selected));
+    button.tabIndex = selected ? 0 : -1;
+  }
+  conversationPanel.hidden = tab !== "conversation";
+  settingsForm.hidden = tab === "conversation";
+  for (const [panelTab, panel] of Object.entries(panels) as [PanelTab, HTMLElement][]) {
+    panel.hidden = panelTab !== tab;
+  }
+}
+
+const destinationToPanelTab: Record<PanelDestination, PanelTab> = {
+  overview: "conversation",
+  quick_actions: "quick-actions",
+  performance: "settings",
+};
+
+const destinationFocusSelector: Record<PanelDestination, string> = {
+  overview: "#conversation-heading",
+  quick_actions: "#quick-actions-heading",
+  performance: "#performance-heading",
+};
+
+export function applyPanelDestination(destination: PanelDestination): boolean {
+  setActivePanelTab(destinationToPanelTab[destination]);
+  const target = document.querySelector<HTMLElement>(destinationFocusSelector[destination]);
+  if (!target) return false;
+  target.focus({ preventScroll: false });
+  return document.activeElement === target && !target.closest<HTMLElement>("[hidden]");
+}
+
+for (const button of document.querySelectorAll<HTMLButtonElement>("[data-panel-tab]")) {
+  button.addEventListener("click", () => setActivePanelTab(button.dataset.panelTab as PanelTab));
+}
+for (const button of document.querySelectorAll<HTMLButtonElement>("[data-panel-tab-target]")) {
+  button.addEventListener("click", () => setActivePanelTab(button.dataset.panelTabTarget as PanelTab));
+}
+setActivePanelTab("conversation");
+
 document.querySelector<HTMLButtonElement>("#jump-earliest")!.addEventListener("click", () => jumpTo("earliest"));
 document.querySelector<HTMLButtonElement>("#jump-latest")!.addEventListener("click", () => jumpTo("latest"));
 document.querySelector<HTMLButtonElement>("#clear-pins")!.addEventListener("click", () => {
   void send({ type: "CLEAR_PINS" });
-});
-document.querySelector<HTMLButtonElement>("#open-options")!.addEventListener("click", () => {
-  void chrome.runtime.openOptionsPage();
 });
 
 function pauseAutoFollow(): void {
@@ -333,6 +382,18 @@ settingsForm.addEventListener("change", () => {
 });
 
 function handlePanelRuntimeMessage(message: RuntimeMessage): void {
+  if (message.type === "PANEL_DESTINATION_REQUEST") {
+    if (context && context.tabId !== message.tabId) return;
+    if (!applyPanelDestination(message.destination)) return;
+    panelPort.postMessage({
+      type: "PANEL_DESTINATION_ACK",
+      requestId: message.requestId,
+      tabId: message.tabId,
+      destination: message.destination,
+      applied: true,
+    });
+    return;
+  }
   if (message.type === "PANEL_CONTEXT" || message.type === "PANEL_CONTEXT_CHANGED") {
     const changed = setContext(message.context);
     if (changed) {

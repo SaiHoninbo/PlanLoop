@@ -5,12 +5,52 @@ test("loads the MV3 background runtime for Side Panel routing", async ({ extensi
   expect(new URL(worker.url()).pathname).toContain("background.js");
 });
 
+test("keeps conversation, performance settings, and quick actions in one tabbed Side Panel", async ({ extensionContext, loadFixture }) => {
+  await loadFixture("short.html", "/c/sidepanel-tabs");
+  const worker = extensionContext.serviceWorkers()[0] ?? await extensionContext.waitForEvent("serviceworker");
+  const extensionId = new URL(worker.url()).hostname;
+  const panel = await extensionContext.newPage();
+  await panel.goto(`chrome-extension://${extensionId}/sidepanel.html`);
+
+  await expect(panel.locator("#conversation-panel")).toBeVisible();
+  await expect(panel.locator("#context-label")).toHaveText("目前對話");
+  await expect(panel.locator("#context-label")).not.toContainText("/c/");
+  await expect(panel.locator("#settings-form")).toHaveCount(0);
+  await expect(panel.locator("#sidepanel-settings-form")).toBeHidden();
+
+  await panel.locator("#settings-tab").click();
+  await expect(panel.locator("#conversation-panel")).toBeHidden();
+  await expect(panel.locator("#sidepanel-settings-form")).toBeVisible();
+  await expect(panel.locator("#settings-panel")).toBeVisible();
+  await expect(panel.locator("#retainedMessages")).toHaveValue("20");
+
+  await panel.locator("#quick-actions-tab").click();
+  await expect(panel.locator("#settings-panel")).toBeHidden();
+  await expect(panel.locator("#quick-actions-panel")).toBeVisible();
+  await expect(panel.locator("#sidepanel-quick-actions-list .quick-action-editor")).toHaveCount(13);
+  await panel.close();
+});
+
+test("keeps the quick-action count badge on one line", async ({ extensionContext, loadFixture }) => {
+  await loadFixture("short.html", "/c/sidepanel-count-badge");
+  const worker = extensionContext.serviceWorkers()[0] ?? await extensionContext.waitForEvent("serviceworker");
+  const extensionId = new URL(worker.url()).hostname;
+  const panel = await extensionContext.newPage();
+  await panel.goto(`chrome-extension://${extensionId}/sidepanel.html`);
+  await panel.locator("#quick-actions-tab").click();
+
+  const badge = panel.locator("#sidepanel-quick-action-count");
+  await expect(badge).toHaveCSS("white-space", "nowrap");
+  await expect(badge).toHaveCSS("flex-shrink", "0");
+  await panel.close();
+});
+
 test("renders one draggable floating logo and persists its position", async ({ loadFixture }, testInfo) => {
   const page = await loadFixture("short.html", "/c/sidepanel-logo");
   const logo = page.locator("[data-planloop-floating-logo]");
   await expect(logo).toHaveCount(1);
   await expect(logo).toHaveCSS("width", "68px");
-  await expect(logo).toHaveCSS("height", "48px");
+  await expect(logo).toHaveCSS("height", "68px");
   const icon = logo.locator(".planloop-floating-logo__icon");
   await expect(icon).toHaveCount(1);
   await expect(icon).toHaveCSS("width", "32px");
@@ -42,7 +82,9 @@ test("renders one draggable floating logo and persists its position", async ({ l
   expect(idleMaterial.backdropFilter).toContain("blur(1px)");
   expect(idleMaterial.backdropFilter).toContain("saturate(1.08)");
   expect(idleMaterial.afterContent).toBe("none");
-  await logo.hover();
+  const idleBox = await logo.boundingBox();
+  expect(idleBox).not.toBeNull();
+  await page.mouse.move(idleBox!.x + idleBox!.width / 2, idleBox!.y + idleBox!.height / 2);
   const selectedMaterial = await readMaterial();
   expect(selectedMaterial.backdropFilter).toContain("blur(3px)");
   expect(selectedMaterial.backdropFilter).toContain("saturate(1.12)");
@@ -53,7 +95,7 @@ test("renders one draggable floating logo and persists its position", async ({ l
 
   await logo.evaluate(button => {
     button.style.left = "calc(50% - 34px)";
-    button.style.top = "calc(50% - 24px)";
+    button.style.top = "calc(50% - 34px)";
     button.style.right = "auto";
     button.style.bottom = "auto";
   });
@@ -133,6 +175,49 @@ test("renders one draggable floating logo and persists its position", async ({ l
   expect(Math.abs(restored!.x - after!.x) + Math.abs(restored!.y - after!.y)).toBeLessThan(8);
 });
 
+test("opens the radial tool menu without toggling the native Side Panel", async ({ extensionContext, loadFixture }) => {
+  const page = await loadFixture("short.html", "/c/sidepanel-toggle");
+  const logo = page.locator("[data-planloop-floating-logo]");
+
+  await expect(logo).toHaveAttribute("data-planloop-panel-open", "false");
+  await logo.click();
+  await expect(logo).toHaveAttribute("aria-expanded", "true");
+  await expect(logo).toHaveAttribute("aria-label", "收合 PlanLoop 工具盤");
+  await expect(logo).toHaveAttribute("data-planloop-panel-open", "false");
+  await expect(page.locator("#planloop-floating-tool-menu")).toBeVisible();
+  await expect(page.locator("[role='menuitem']")).toHaveCount(3);
+
+  await page.locator("[role='menuitem'][data-destination='overview']").click();
+  await expect(logo).toHaveAttribute("aria-expanded", "false");
+  await expect(logo).toHaveAttribute("data-planloop-panel-open", "true", { timeout: 5000 });
+});
+
+test("routes radial tools to existing Side Panel tabs and focuses their headings", async ({ extensionContext, loadFixture }) => {
+  const page = await loadFixture("short.html", "/c/radial-destinations");
+  const worker = extensionContext.serviceWorkers()[0] ?? await extensionContext.waitForEvent("serviceworker");
+  const extensionId = new URL(worker.url()).hostname;
+  const panel = await extensionContext.newPage();
+  await panel.goto(`chrome-extension://${extensionId}/sidepanel.html`);
+  await page.bringToFront();
+  const logo = page.locator("[data-planloop-floating-logo]");
+
+  await expect(panel.locator("#conversation-heading")).toBeVisible();
+  await expect(logo).toHaveAttribute("data-planloop-panel-open", "true", { timeout: 5000 });
+
+  for (const [destination, heading, panelSelector] of [
+    ["quick_actions", "#quick-actions-heading", "#quick-actions-panel"],
+    ["performance", "#performance-heading", "#settings-panel"],
+    ["overview", "#conversation-heading", "#conversation-panel"],
+  ] as const) {
+    await logo.click();
+    await page.locator(`[role='menuitem'][data-destination='${destination}']`).click();
+    await expect(panel.locator(panelSelector)).toBeVisible();
+    await expect(panel.locator(heading)).toBeFocused();
+  }
+
+  await panel.close();
+});
+
 test("targeted navigation reveals one collapsed message without restoring the session", async ({ extensionContext, loadFixture }) => {
   const page = await loadFixture("long-300plus.html", "/c/targeted-reveal");
   await expect(page.locator('[data-planloop-companion-collapsed-v1="true"]')).toHaveCount(300);
@@ -184,7 +269,7 @@ test("loads 300 plus conversation nodes and preserves node elements during activ
   await worker.evaluate(async () => {
     await chrome.storage.local.set({ pinnedAssistantMessages: [{ conversationKey: "/c/sidepanel-300", messageId: "m319", preview: "latest" }] });
   });
-  await expect(panel.locator("#pinned-count")).toHaveText("1 / 5");
+  await expect(panel.locator("#pinned-count")).toHaveText("1 / 10");
   await expect(targetButton).toHaveAttribute("data-preserved", "true");
   await expect(panel.locator("#conversation-list .node-button")).toHaveCount(320);
   await panel.close();
@@ -201,9 +286,72 @@ test("keeps the new snapshot after a conversation route switch", async ({ extens
 
   await page.goto("https://chatgpt.com/c/route-two");
   await page.locator("[data-planloop-companion-marker]").waitFor({ state: "attached" });
-  await expect(panel.locator("#context-label")).toContainText("/c/route-two", { timeout: 5000 });
+  await expect(panel.locator("#context-label")).toHaveText("目前對話", { timeout: 5000 });
+  await expect(panel.locator("#context-label")).not.toContainText("/c/");
   await expect(panel.locator("#node-count")).toHaveText("2", { timeout: 5000 });
   await expect(panel.locator("#conversation-list .node-button")).toHaveCount(2);
+  await panel.close();
+});
+
+test("replaces the Side Panel snapshot after a same-url page reload", async ({ extensionContext, chatPage }) => {
+  const firstHtml = `<!doctype html><main>
+    <article data-message-author-role="user" data-message-id="old-user">舊問題</article>
+    <article data-message-author-role="assistant" data-message-id="old-assistant">舊回答</article>
+    <textarea aria-label="Message"></textarea>
+  </main>`;
+  const secondHtml = `<!doctype html><main>
+    <article data-message-author-role="user" data-message-id="new-user">新問題</article>
+    <article data-message-author-role="assistant" data-message-id="new-assistant">新回答</article>
+    <textarea aria-label="Message"></textarea>
+  </main>`;
+  let responseCount = 0;
+  await chatPage.route("https://chatgpt.com/**", route => route.fulfill({
+    status: 200,
+    contentType: "text/html",
+    body: responseCount++ === 0 ? firstHtml : secondHtml,
+  }));
+  await chatPage.goto("https://chatgpt.com/c/reload-sync");
+  await chatPage.locator("[data-planloop-companion-marker]").waitFor({ state: "attached" });
+
+  const worker = extensionContext.serviceWorkers()[0] ?? await extensionContext.waitForEvent("serviceworker");
+  const extensionId = new URL(worker.url()).hostname;
+  const panel = await extensionContext.newPage();
+  await panel.goto(`chrome-extension://${extensionId}/sidepanel.html`);
+  await expect(panel.locator("#node-count")).toHaveText("2");
+  await expect(panel.locator('[data-node-key="old-assistant"]')).toHaveCount(1);
+
+  await chatPage.reload();
+  await chatPage.locator("[data-planloop-companion-marker]").waitFor({ state: "attached" });
+  await expect(panel.locator("#node-count")).toHaveText("2", { timeout: 5000 });
+  await expect(panel.locator('[data-node-key="new-assistant"]')).toHaveCount(1);
+  await expect(panel.locator('[data-node-key="old-assistant"]')).toHaveCount(0);
+  await expect(panel.locator("#context-label")).toHaveText("目前對話");
+  await expect(panel.locator("#context-label")).not.toContainText("/c/");
+  await panel.close();
+});
+
+test("syncs a newly mounted message shell and its delayed text preview", async ({ extensionContext, loadFixture }) => {
+  const page = await loadFixture("short.html", "/c/delayed-node");
+  const worker = extensionContext.serviceWorkers()[0] ?? await extensionContext.waitForEvent("serviceworker");
+  const extensionId = new URL(worker.url()).hostname;
+  const panel = await extensionContext.newPage();
+  await panel.goto(`chrome-extension://${extensionId}/sidepanel.html`);
+  await expect(panel.locator("#node-count")).toHaveText("2");
+
+  await page.evaluate(() => {
+    const shell = document.createElement("article");
+    shell.dataset.messageAuthorRole = "user";
+    shell.dataset.messageId = "delayed-user";
+    document.querySelector("main")?.append(shell);
+  });
+  await expect(panel.locator('[data-node-key="delayed-user"]')).toHaveCount(1, { timeout: 5000 });
+  await expect(panel.locator('[data-node-key="delayed-user"]')).toContainText("訊息載入中…");
+
+  await page.evaluate(() => {
+    const shell = document.querySelector<HTMLElement>('[data-message-id="delayed-user"]');
+    if (shell) shell.textContent = "延遲載入的使用者訊息";
+  });
+  await expect(panel.locator('[data-node-key="delayed-user"]')).toContainText("延遲載入的使用者訊息", { timeout: 5000 });
   await panel.close();
 });
 
@@ -257,14 +405,14 @@ test("isolates context delivery between two Chrome windows", async ({ extensionC
   const panelB = extensionContext.pages().find(page => page.url().includes("sidepanel.html?window=b"));
   expect(panelA).toBeDefined();
   expect(panelB).toBeDefined();
-  await expect(panelA!.locator("#context-label")).toContainText("/c/window-a");
-  await expect(panelB!.locator("#context-label")).toContainText("/c/window-b");
+  await expect(panelA!.locator("#context-label")).toHaveText("目前對話");
+  await expect(panelB!.locator("#context-label")).toHaveText("目前對話");
 
   await pageA.bringToFront();
   await pageA.goto("https://chatgpt.com/c/window-a-next");
   await pageA.locator("[data-planloop-companion-marker]").waitFor({ state: "attached" });
-  await expect(panelA!.locator("#context-label")).toContainText("/c/window-a-next");
-  await expect(panelB!.locator("#context-label")).toContainText("/c/window-b");
+  await expect(panelA!.locator("#context-label")).toHaveText("目前對話");
+  await expect(panelB!.locator("#context-label")).toHaveText("目前對話");
 
   await panelA!.close();
   await panelB!.close();

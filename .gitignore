@@ -3,4 +3,5 @@ dist/
 test-results/
 playwright-report/
 benchmark-results/
+/.codebase-memory/
 .DS_Store
