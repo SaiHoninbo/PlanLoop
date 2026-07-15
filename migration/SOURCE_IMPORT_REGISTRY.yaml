@@ -44,7 +44,7 @@ imports:
     remote_url: "https://github.com/SaiHoninbo/PlanLoopExtension.git"
     source_branch: main
     destination: apps/browser-extension
-    state: READY_FOR_COMPONENT_IMPORT_EXECUTION
+    state: IMPORTED_COMMITTED_SNAPSHOT
     source_head: 5411b85f7f63dad4f4e39a3e0c0fe548f81cff8b
     origin_main_head: 5411b85f7f63dad4f4e39a3e0c0fe548f81cff8b
     source_tree_sha: b40d0254cb6ba8dfc026ac2feb3c14f0da4a676d
@@ -57,6 +57,15 @@ imports:
     working_tree_included: false
     import_source: EXACT_COMMITTED_TREE
     history_strategy: GIT_SUBTREE_FULL_HISTORY
+    import_result:
+      destination: apps/browser-extension
+      source_head: 5411b85f7f63dad4f4e39a3e0c0fe548f81cff8b
+      source_tree_sha: b40d0254cb6ba8dfc026ac2feb3c14f0da4a676d
+      imported_tree_sha: b40d0254cb6ba8dfc026ac2feb3c14f0da4a676d
+      history_preserved: true
+      squash: false
+      working_tree_included: false
+      import_commit: 28ba8ebfeb31b5c2b0dd95401e05b47ef90a134b
 
   - component: codex_companion
     source_path: UNKNOWN
