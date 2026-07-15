@@ -124,7 +124,7 @@ test("runReviewPackExportCli creates a reviewer bundle and prints stable JSON", 
       );
 
       const exitCode = await runReviewPackExportCli(
-        ["--run", path.relative(tempDir, runDir), "--final-report", path.relative(tempDir, finalReportPath)],
+        ["--root", tempDir, "--run", path.relative(tempDir, runDir), "--final-report", path.relative(tempDir, finalReportPath)],
         capture.io,
       );
 
@@ -203,7 +203,7 @@ test("runReviewPackExportCli supports explicit output path and no final report",
       const capture = createIoCapture();
 
       const exitCode = await runReviewPackExportCli(
-        ["--run", path.relative(tempDir, runDir), "--output", "artifacts/review-pack"],
+        ["--root", tempDir, "--run", path.relative(tempDir, runDir), "--output", "artifacts/review-pack"],
         capture.io,
       );
 
@@ -228,7 +228,7 @@ test("runReviewPackExportCli fails when --run is missing", async () => {
   const exitCode = await runReviewPackExportCli([], capture.io);
 
   assert.equal(exitCode, 1);
-  assert.match(capture.stderr.join(""), /missing required --run/i);
+  assert.match(capture.stderr.join(""), /missing required --root/i);
   assert.equal(capture.stdout.join(""), "");
 });
 
@@ -241,7 +241,7 @@ test("runReviewPackExportCli fails when run directory does not exist", async () 
     try {
       const capture = createIoCapture();
       const exitCode = await runReviewPackExportCli(
-        ["--run", ".orchestrator/runs/missing"],
+        ["--root", tempDir, "--run", ".orchestrator/runs/missing"],
         capture.io,
       );
 
@@ -266,7 +266,7 @@ test("runReviewPackExportCli fails closed when output directory already exists",
       const capture = createIoCapture();
 
       const exitCode = await runReviewPackExportCli(
-        ["--run", path.relative(tempDir, runDir)],
+        ["--root", tempDir, "--run", path.relative(tempDir, runDir)],
         capture.io,
       );
 
@@ -290,7 +290,7 @@ test("runReviewPackExportCli fails when final report path does not exist", async
       const capture = createIoCapture();
 
       const exitCode = await runReviewPackExportCli(
-        ["--run", path.relative(tempDir, runDir), "--final-report", "missing.md"],
+        ["--root", tempDir, "--run", path.relative(tempDir, runDir), "--final-report", "missing.md"],
         capture.io,
       );
 

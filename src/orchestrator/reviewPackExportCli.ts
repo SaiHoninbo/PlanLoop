@@ -42,6 +42,10 @@ function toRepoRelativePath(filePath: string): string {
 }
 
 export async function runReviewPackExportCli(argv: string[], io: CliIo = defaultIo()): Promise<number> {
+  const rootPath = readSingleFlag(argv, "--root");
+  if (!rootPath) {
+    return fail(io, "Missing required --root <path>.");
+  }
   const runDir = readSingleFlag(argv, "--run");
   if (!runDir) {
     return fail(io, "Missing required --run <run-dir>.");
@@ -52,6 +56,7 @@ export async function runReviewPackExportCli(argv: string[], io: CliIo = default
 
   try {
     const result = await createReviewPackExport({
+      rootPath,
       runDir,
       outputDir,
       finalReportPath,

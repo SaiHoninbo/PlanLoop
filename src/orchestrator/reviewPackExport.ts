@@ -1,8 +1,9 @@
-import { execFile } from "node:child_process";
 import { realpathSync } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { verifyCompletedExecutionHandoffArtifacts } from "./artifactVerification.js";
+import { observeReadonlyGit } from "./readonlyGitObservation.js";
+import { projectReadonlyGitSnapshot, type ProjectedSection } from "./readonlyGitMarkdownProjection.js";
 
 interface ReviewSummary {
   run_id: string;
@@ -52,9 +53,14 @@ interface RepoTruth {
   branch: string;
   head: string;
   originMain: string | null;
-  statusShort: string[];
-  trackedDiff: string[];
-  stagedDiff: string[];
+  observationCompleteness: "COMPLETE" | "PARTIAL";
+  cleanliness: "CLEAN" | "DIRTY" | "UNKNOWN";
+  headStability: "STABLE" | "CHANGED" | "UNKNOWN";
+  comparisonRefStability: "STABLE" | "CHANGED" | "UNKNOWN";
+  alignment: "EQUAL" | "DIFFERENT" | "UNKNOWN";
+  statusSection: ProjectedSection;
+  trackedSection: ProjectedSection;
+  stagedSection: ProjectedSection;
 }
 
 interface FinalReportReference {
@@ -77,6 +83,7 @@ interface ReviewPackManifest {
 }
 
 export interface CreateReviewPackExportInput {
+  rootPath: string;
   runDir: string;
   outputDir?: string;
   finalReportPath?: string;
@@ -112,6 +119,12 @@ function buildBulletList(items: string[], fallback: string): string[] {
   }
 
   return items.map(item => `- ${item}`);
+}
+
+function buildObservationSection(section: ProjectedSection, emptyText: string): string[] {
+  if (section.state === "COMPLETE_EMPTY") return [`- ${emptyText}`];
+  if (section.state === "COMPLETE_WITH_RECORDS") return section.lines.map(line => `- ${line}`);
+  return [`- Observation ${section.state.toLowerCase()}.`, ...section.commandStatus.map(line => `  - ${line}`)];
 }
 
 function extractScalar(markdown: string, key: string): string | null {
@@ -158,41 +171,22 @@ function extractVerificationPasses(markdown: string): string[] {
     .map(line => line.replace(/: PASS.*$/i, "").trim());
 }
 
-function execGit(args: string[]): Promise<{ stdout: string; exitCode: number }> {
-  return new Promise((resolve, reject) => {
-    execFile("git", args, { cwd: process.cwd() }, (error, stdout) => {
-      if (error) {
-        const execError = error as NodeJS.ErrnoException & { code?: number };
-        if (typeof execError.code === "number") {
-          resolve({ stdout: String(stdout ?? ""), exitCode: execError.code });
-          return;
-        }
-        reject(error);
-        return;
-      }
-
-      resolve({ stdout: String(stdout ?? ""), exitCode: 0 });
-    });
-  });
-}
-
-async function collectRepoTruth(): Promise<RepoTruth> {
-  const [branch, head, originMain, statusShort, trackedDiff, stagedDiff] = await Promise.all([
-    execGit(["branch", "--show-current"]),
-    execGit(["rev-parse", "HEAD"]),
-    execGit(["rev-parse", "origin/main"]),
-    execGit(["status", "--short", "--untracked-files=all"]),
-    execGit(["diff", "--name-status"]),
-    execGit(["diff", "--cached", "--name-status"]),
-  ]);
-
+async function collectRepoTruth(rootPath: string): Promise<RepoTruth> {
+  const snapshot = await observeReadonlyGit({ rootPath, comparisonRef: "origin/main" });
+  const projection = projectReadonlyGitSnapshot(snapshot);
+  const scalar = (result: typeof snapshot.branch): string | null => result.semanticOutputUsable && result.semanticOutcome === "RESOLVED" ? result.stdout.toString("utf8").trim() || null : null;
   return {
-    branch: branch.stdout.trim(),
-    head: head.stdout.trim(),
-    originMain: originMain.exitCode === 0 ? originMain.stdout.trim() : null,
-    statusShort: statusShort.stdout.split("\n").map(normalizeLine).filter(Boolean),
-    trackedDiff: trackedDiff.stdout.split("\n").map(normalizeLine).filter(Boolean),
-    stagedDiff: stagedDiff.stdout.split("\n").map(normalizeLine).filter(Boolean),
+    branch: scalar(snapshot.branch) ?? "",
+    head: scalar(snapshot.headBefore) ?? "",
+    originMain: scalar(snapshot.comparisonBefore),
+    observationCompleteness: snapshot.completeness,
+    cleanliness: snapshot.cleanliness,
+    headStability: snapshot.headStability,
+    comparisonRefStability: snapshot.comparisonRefStability,
+    alignment:snapshot.alignment,
+    statusSection:projection.status,
+    trackedSection:projection.unstagedDiff,
+    stagedSection:projection.stagedDiff,
   };
 }
 
@@ -288,17 +282,21 @@ function buildRepoTruthMarkdown(input: { runId: string; repoTruth: RepoTruth }):
     `head: ${input.repoTruth.head || "UNAVAILABLE"}`,
     `origin_main: ${input.repoTruth.originMain ?? "UNAVAILABLE"}`,
     "",
+    "## Observation Status",
+    `repository_observation_completeness: ${input.repoTruth.observationCompleteness}`,
+    `repository_cleanliness: ${input.repoTruth.cleanliness}`,
+    `commit_anchor_stability: ${input.repoTruth.headStability}`,
+    `comparison_ref_stability: ${input.repoTruth.comparisonRefStability}`,
+    `alignment: ${input.repoTruth.alignment}`,
+    "",
     "## Working Tree Snapshot",
-    ...buildBulletList(
-      input.repoTruth.statusShort,
-      "No working-tree entries reported by git status --short --untracked-files=all.",
-    ),
+    ...buildObservationSection(input.repoTruth.statusSection,"No working-tree entries reported by git status --short --untracked-files=all."),
     "",
     "## Tracked Diff",
-    ...buildBulletList(input.repoTruth.trackedDiff, "No tracked diff reported by git diff --name-status."),
+    ...buildObservationSection(input.repoTruth.trackedSection,"No tracked diff reported by git diff --name-status."),
     "",
     "## Staged Diff",
-    ...buildBulletList(input.repoTruth.stagedDiff, "No staged diff reported by git diff --cached --name-status."),
+    ...buildObservationSection(input.repoTruth.stagedSection,"No staged diff reported by git diff --cached --name-status."),
     "",
     "## Non-Authorization Boundary",
     "This repo truth is export-time evidence only.",
@@ -487,7 +485,7 @@ export async function createReviewPackExport(
     input.outputDir ?? path.join(process.cwd(), ".orchestrator", "review-packs", runId),
   );
 
-  const repoTruth = await collectRepoTruth();
+  const repoTruth = await collectRepoTruth(input.rootPath);
   const verification = await verifyCompletedExecutionHandoffArtifacts({ runDir });
   const [reviewSummary, decision, handoff, executionPrepMarkdown, finalReport] = await Promise.all([
     readRequiredJson<ReviewSummary>(reviewSummaryPath, "review summary"),

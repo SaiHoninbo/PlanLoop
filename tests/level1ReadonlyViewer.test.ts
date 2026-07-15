@@ -146,6 +146,7 @@ async function createCompletedRun(input: {
   );
 
   await createReviewPackExport({
+    rootPath: input.tempDir,
     runDir,
     finalReportPath,
     outputDir: path.join(input.tempDir, ".orchestrator", "review-packs", input.runId),

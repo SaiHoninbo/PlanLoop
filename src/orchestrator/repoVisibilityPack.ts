@@ -1,9 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { promisify } from "node:util";
-import { execFile as execFileCallback } from "node:child_process";
-
-const execFile = promisify(execFileCallback);
+import { observeReadonlyGit } from "./readonlyGitObservation.js";
+import { projectReadonlyGitSnapshot, type ProjectedSection } from "./readonlyGitMarkdownProjection.js";
 
 const SUPPORTED_MODE = "personal-full";
 const SINGLE_FILE_INLINE_MAX_BYTES = 200 * 1024;
@@ -93,9 +91,14 @@ interface RepoTruth {
   branch: string;
   head: string;
   originMain: string;
-  trackedDirty: string[];
-  staged: string[];
-  untracked: string[];
+  observationCompleteness: "COMPLETE" | "PARTIAL";
+  cleanliness: "CLEAN" | "DIRTY" | "UNKNOWN";
+  headStability: "STABLE" | "CHANGED" | "UNKNOWN";
+  comparisonRefStability: "STABLE" | "CHANGED" | "UNKNOWN";
+  alignment: "EQUAL" | "DIFFERENT" | "UNKNOWN";
+  trackedSection: ProjectedSection;
+  stagedSection: ProjectedSection;
+  untrackedSection: ProjectedSection;
 }
 
 interface IndexedEntry {
@@ -143,49 +146,20 @@ async function ensureOutputDoesNotExist(filePath: string): Promise<void> {
   }
 }
 
-async function runGitCommand(rootPath: string, args: string[]): Promise<string> {
-  try {
-    const { stdout } = await execFile("git", args, {
-      cwd: rootPath,
-      encoding: "utf8",
-    });
-    return stdout.trimEnd();
-  } catch {
-    return "UNAVAILABLE";
-  }
-}
-
 async function collectRepoTruth(rootPath: string): Promise<RepoTruth> {
-  const [branch, head, originMain, statusShort, trackedDirtyOutput, stagedOutput] = await Promise.all([
-    runGitCommand(rootPath, ["branch", "--show-current"]),
-    runGitCommand(rootPath, ["rev-parse", "HEAD"]),
-    runGitCommand(rootPath, ["rev-parse", "origin/main"]),
-    runGitCommand(rootPath, ["status", "--short", "--untracked-files=all"]),
-    runGitCommand(rootPath, ["diff", "--name-status"]),
-    runGitCommand(rootPath, ["diff", "--cached", "--name-status"]),
-  ]);
-
-  const statusLines =
-    statusShort === "UNAVAILABLE"
-      ? []
-      : statusShort
-          .split("\n")
-          .map(line => line.trimEnd())
-          .filter(line => line.length > 0);
+  const snapshot = await observeReadonlyGit({ rootPath, comparisonRef: "origin/main" });
+  const projection = projectReadonlyGitSnapshot(snapshot);
+  const scalar = (result: typeof snapshot.branch): string => result.semanticOutputUsable && result.semanticOutcome === "RESOLVED" ? result.stdout.toString("utf8").trim() || "UNAVAILABLE" : "UNAVAILABLE";
+  const branch = scalar(snapshot.branch), head = scalar(snapshot.headBefore), originMain = scalar(snapshot.comparisonBefore);
+  const statusRecords = snapshot.status.records;
+  const untrackedLines=projection.status.lines.filter((_,index)=>statusRecords?.[index]?.indexStatus==="?"&&statusRecords[index]?.worktreeStatus==="?");
+  const untrackedSection: ProjectedSection = projection.status.state === "COMPLETE_WITH_RECORDS" && untrackedLines.length === 0 ? {...projection.status,state:"COMPLETE_EMPTY",lines:[]} : {...projection.status,lines:untrackedLines};
 
   return {
-    branch: branch === "" ? "UNAVAILABLE" : branch,
-    head: head === "" ? "UNAVAILABLE" : head,
-    originMain: originMain === "" ? "UNAVAILABLE" : originMain,
-    trackedDirty:
-      trackedDirtyOutput === "UNAVAILABLE"
-        ? ["UNAVAILABLE"]
-        : trackedDirtyOutput.split("\n").filter(line => line.trim().length > 0),
-    staged:
-      stagedOutput === "UNAVAILABLE"
-        ? ["UNAVAILABLE"]
-        : stagedOutput.split("\n").filter(line => line.trim().length > 0),
-    untracked: statusLines.filter(line => line.startsWith("?? ")),
+    branch, head, originMain, observationCompleteness: snapshot.completeness, cleanliness: snapshot.cleanliness, headStability: snapshot.headStability, comparisonRefStability: snapshot.comparisonRefStability, alignment:snapshot.alignment,
+    trackedSection:projection.unstagedDiff,
+    stagedSection:projection.stagedDiff,
+    untrackedSection,
   };
 }
 
@@ -251,6 +225,12 @@ function buildBulletList(items: string[], fallback: string): string[] {
   }
 
   return items.map(item => `- ${item}`);
+}
+
+function buildObservationSection(section: ProjectedSection, emptyText: string): string[] {
+  if (section.state === "COMPLETE_EMPTY") return [`- ${emptyText}`];
+  if (section.state === "COMPLETE_WITH_RECORDS") return section.lines.map(line => `- ${line}`);
+  return [`- Observation ${section.state.toLowerCase()}.`, ...section.commandStatus.map(line => `  - ${line}`)];
 }
 
 function createEmptyScanState(): ScanState {
@@ -491,14 +471,21 @@ function buildRepoTruthMarkdown(rootPath: string, mode: string, repoTruth: RepoT
     `HEAD: ${repoTruth.head}`,
     `origin/main: ${repoTruth.originMain}`,
     "",
+    "## Observation Status",
+    `repository_observation_completeness: ${repoTruth.observationCompleteness}`,
+    `repository_cleanliness: ${repoTruth.cleanliness}`,
+    `commit_anchor_stability: ${repoTruth.headStability}`,
+    `comparison_ref_stability: ${repoTruth.comparisonRefStability}`,
+    `alignment: ${repoTruth.alignment}`,
+    "",
     "## Tracked Dirty",
-    ...buildBulletList(repoTruth.trackedDirty, "NONE"),
+    ...buildObservationSection(repoTruth.trackedSection, "NONE"),
     "",
     "## Staged",
-    ...buildBulletList(repoTruth.staged, "NONE"),
+    ...buildObservationSection(repoTruth.stagedSection, "NONE"),
     "",
     "## Untracked",
-    ...buildBulletList(repoTruth.untracked, "NONE"),
+    ...buildObservationSection(repoTruth.untrackedSection, "NONE"),
     "",
     "## Non-Authorization Boundary",
     "This repo visibility pack is read context only.",
@@ -588,12 +575,13 @@ export async function createRepoVisibilityPack(
   const now = input.now?.() ?? new Date();
   const outputPath = path.resolve(input.outputPath ?? resolveDefaultOutputPath(rootPath, now));
 
+  await ensureOutputDoesNotExist(outputPath);
+
   const repoTruth = await collectRepoTruth(rootPath);
   const scanState = createEmptyScanState();
   await walkRepo(rootPath, rootPath, "", scanState);
   const contextParts = assignChunks(scanState);
 
-  await ensureOutputDoesNotExist(outputPath);
   await fs.mkdir(outputPath, { recursive: true });
 
   const repoTruthPath = path.join(outputPath, "repo-truth.md");
