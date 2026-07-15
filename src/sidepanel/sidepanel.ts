@@ -1,6 +1,6 @@
 import "./sidepanel.css";
 import { applySnapshotEvent, createEmptySnapshotState, type SnapshotState } from "../shared/snapshotProtocol.js";
-import type { PanelContext, PanelDestination, PanelSnapshot, PanelPortMessage, RuntimeMessage } from "../shared/panelProtocol.js";
+import type { PanelContext, PanelSnapshot, PanelPortMessage, RuntimeMessage } from "../shared/panelProtocol.js";
 import { createChromeLocalSettingsStorage, loadSharedSettings, saveSharedSettings } from "../shared/settingsStorage.js";
 import { createSettingsDefaults } from "../shared/settingsDefaults.js";
 import { renderSettingsDrawer, readSettingsDrawer } from "../ui/settingsFormController.js";
@@ -245,26 +245,6 @@ function setActivePanelTab(tab: PanelTab): void {
   }
 }
 
-const destinationToPanelTab: Record<PanelDestination, PanelTab> = {
-  overview: "conversation",
-  quick_actions: "quick-actions",
-  performance: "settings",
-};
-
-const destinationFocusSelector: Record<PanelDestination, string> = {
-  overview: "#conversation-heading",
-  quick_actions: "#quick-actions-heading",
-  performance: "#performance-heading",
-};
-
-export function applyPanelDestination(destination: PanelDestination): boolean {
-  setActivePanelTab(destinationToPanelTab[destination]);
-  const target = document.querySelector<HTMLElement>(destinationFocusSelector[destination]);
-  if (!target) return false;
-  target.focus({ preventScroll: false });
-  return document.activeElement === target && !target.closest<HTMLElement>("[hidden]");
-}
-
 for (const button of document.querySelectorAll<HTMLButtonElement>("[data-panel-tab]")) {
   button.addEventListener("click", () => setActivePanelTab(button.dataset.panelTab as PanelTab));
 }
@@ -382,18 +362,6 @@ settingsForm.addEventListener("change", () => {
 });
 
 function handlePanelRuntimeMessage(message: RuntimeMessage): void {
-  if (message.type === "PANEL_DESTINATION_REQUEST") {
-    if (context && context.tabId !== message.tabId) return;
-    if (!applyPanelDestination(message.destination)) return;
-    panelPort.postMessage({
-      type: "PANEL_DESTINATION_ACK",
-      requestId: message.requestId,
-      tabId: message.tabId,
-      destination: message.destination,
-      applied: true,
-    });
-    return;
-  }
   if (message.type === "PANEL_CONTEXT" || message.type === "PANEL_CONTEXT_CHANGED") {
     const changed = setContext(message.context);
     if (changed) {

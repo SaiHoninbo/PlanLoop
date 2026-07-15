@@ -9,10 +9,8 @@ import { buildConversationNavigationIndex, type ConversationNavigationIndex } fr
 import { createConversationRail, type ConversationRailHandle } from "./conversationRail.js";
 import { createFloatingLogo, type FloatingLogoHandle } from "./floatingLogo.js";
 import type {
-  OpenPanelDestinationResponse,
   PanelSnapshot,
   PinMutationResponse,
-  PanelDestination,
   RuntimeMessage,
 } from "../../shared/panelProtocol.js";
 import {
@@ -63,11 +61,6 @@ let conversationRail: ConversationRailHandle | null = null;
 function createContentRuntimeId(): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") return crypto.randomUUID();
   return `content-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-}
-
-function createPanelDestinationRequestId(): string {
-  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") return crypto.randomUUID();
-  return `panel-destination-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 }
 
 const contentRuntimeId = createContentRuntimeId();
@@ -315,13 +308,11 @@ function ensureFloatingLogo(): void {
   } : undefined;
   floatingLogo = createFloatingLogo(document, {
     storage,
-    onDestination: (destination: PanelDestination) => {
-      void sendRuntimeRequest<OpenPanelDestinationResponse>({
+    onOpen: () => {
+      void sendRuntimeRequest<{ ok?: boolean; message?: string }>({
         type: "OPEN_SIDE_PANEL_REQUEST",
-        requestId: createPanelDestinationRequestId(),
-        destination,
       }).then(response => {
-        if (!response?.ok) {
+        if (response?.ok === false) {
           showTransientStatus(response?.message ?? "無法開啟 PlanLoop 面板，請再試一次。", "error");
         }
       });

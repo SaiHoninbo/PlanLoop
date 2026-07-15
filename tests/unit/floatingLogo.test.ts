@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { JSDOM } from "jsdom";
 import { createFloatingLogo } from "../../src/content/chatgpt/floatingLogo.js";
 
-describe("floating logo tool menu state", () => {
+describe("floating logo direct Side Panel entry", () => {
   let dom: JSDOM | undefined;
 
   afterEach(() => {
@@ -10,57 +10,47 @@ describe("floating logo tool menu state", () => {
     dom = undefined;
   });
 
-  it("keeps menu state separate from native Side Panel state", () => {
+  it("opens directly and does not create a radial menu", () => {
     dom = new JSDOM("<!doctype html><body></body>", { pretendToBeVisual: true, url: "https://chatgpt.com/c/test" });
-    const onDestination = vi.fn();
-    const handle = createFloatingLogo(dom.window.document, { onDestination });
+    const onOpen = vi.fn();
+    const handle = createFloatingLogo(dom.window.document, { onOpen });
     expect(handle).not.toBeNull();
 
     const button = handle!.element;
     expect(button.dataset.planloopPanelOpen).toBe("false");
-    expect(button.getAttribute("aria-pressed")).toBeNull();
-    expect(button.getAttribute("aria-expanded")).toBe("false");
-    expect(button.getAttribute("aria-label")).toBe("展開 PlanLoop 工具盤");
+    expect(button.title).toBe("開啟 PlanLoop 對話面板");
+    expect(button.getAttribute("aria-label")).toBe("開啟 PlanLoop 對話面板");
+    expect(button.getAttribute("aria-haspopup")).toBeNull();
+    expect(button.getAttribute("aria-controls")).toBeNull();
+    expect(button.getAttribute("aria-expanded")).toBeNull();
+    expect(dom.window.document.querySelector("[role='menu']")).toBeNull();
+    expect(dom.window.document.querySelector("[role='menuitem']")).toBeNull();
+
+    button.click();
+    expect(onOpen).toHaveBeenCalledOnce();
+    expect(dom.window.document.querySelector("#planloop-floating-tool-menu")).toBeNull();
+  });
+
+  it("keeps panel halo state separate from the direct-open label", () => {
+    dom = new JSDOM("<!doctype html><body></body>", { pretendToBeVisual: true, url: "https://chatgpt.com/c/test" });
+    const handle = createFloatingLogo(dom.window.document, { onOpen: vi.fn() });
+    const button = handle!.element;
 
     handle!.setPanelOpen(true);
     expect(button.dataset.planloopPanelOpen).toBe("true");
-    expect(button.getAttribute("aria-label")).toBe("展開 PlanLoop 工具盤");
-
-    button.click();
-    expect(button.getAttribute("aria-expanded")).toBe("true");
-    expect(button.getAttribute("aria-label")).toBe("收合 PlanLoop 工具盤");
-    expect(dom.window.document.querySelector("#planloop-floating-tool-menu")).not.toHaveProperty("hidden", true);
+    expect(button.getAttribute("aria-label")).toBe("開啟 PlanLoop 對話面板");
 
     handle!.setPanelOpen(false);
-    expect(button.getAttribute("aria-expanded")).toBe("true");
-    expect(button.getAttribute("aria-label")).toBe("收合 PlanLoop 工具盤");
-    handle!.destroy();
+    expect(button.dataset.planloopPanelOpen).toBe("false");
+    expect(button.title).toBe("開啟 PlanLoop 對話面板");
   });
 
-  it("uses the locked DOM order and routes a tool selection", () => {
+  it("uses cumulative pointer distance and suppresses the post-drag open", () => {
     dom = new JSDOM("<!doctype html><body></body>", { pretendToBeVisual: true, url: "https://chatgpt.com/c/test" });
-    const onDestination = vi.fn();
-    const handle = createFloatingLogo(dom.window.document, { onDestination });
-    const button = handle!.element;
-
-    button.click();
-    const items = [...dom.window.document.querySelectorAll<HTMLButtonElement>("[role='menuitem']")];
-    expect(items.map(item => item.dataset.destination)).toEqual(["quick_actions", "overview", "performance"]);
-    expect(dom.window.document.activeElement).toBe(items[0]);
-
-    items[1]!.click();
-    expect(onDestination).toHaveBeenCalledOnce();
-    expect(onDestination).toHaveBeenCalledWith("overview");
-    expect(button.getAttribute("aria-expanded")).toBe("false");
-    expect(dom.window.document.activeElement).toBe(button);
-  });
-
-  it("uses cumulative pointer distance and suppresses the post-drag click", () => {
-    dom = new JSDOM("<!doctype html><body></body>", { pretendToBeVisual: true, url: "https://chatgpt.com/c/test" });
-    const onDestination = vi.fn();
+    const onOpen = vi.fn();
     const write = vi.fn(async () => undefined);
     const handle = createFloatingLogo(dom.window.document, {
-      onDestination,
+      onOpen,
       storage: { read: async () => undefined, write },
     });
     const button = handle!.element;
@@ -80,20 +70,16 @@ describe("floating logo tool menu state", () => {
     button.dispatchEvent(pointer("pointerup", 15, 15));
     button.click();
 
-    expect(onDestination).not.toHaveBeenCalled();
-    expect(button.getAttribute("aria-expanded")).toBe("false");
+    expect(onOpen).not.toHaveBeenCalled();
     expect(write).toHaveBeenCalledOnce();
   });
 
-  it("closes on Escape and restores focus to the logo", () => {
-    dom = new JSDOM("<!doctype html><body></body>", { pretendToBeVisual: true, url: "https://chatgpt.com/c/test" });
-    const handle = createFloatingLogo(dom.window.document, { onDestination: vi.fn() });
-    const button = handle!.element;
-    button.click();
-    const firstItem = dom.window.document.querySelector<HTMLButtonElement>("[role='menuitem']");
-    firstItem!.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  it("destroys only the logo element", () => {
+    dom = new JSDOM("<!doctype html><body><div id='existing'></div></body>", { pretendToBeVisual: true, url: "https://chatgpt.com/c/test" });
+    const handle = createFloatingLogo(dom.window.document, { onOpen: vi.fn() });
+    handle!.destroy();
 
-    expect(button.getAttribute("aria-expanded")).toBe("false");
-    expect(dom.window.document.activeElement).toBe(button);
+    expect(dom.window.document.querySelector("[data-planloop-floating-logo]")).toBeNull();
+    expect(dom.window.document.querySelector("#existing")).not.toBeNull();
   });
 });

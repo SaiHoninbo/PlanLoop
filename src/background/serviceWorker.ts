@@ -1,11 +1,8 @@
 import { createPinAuthority } from "./pinAuthority.js";
 import { createPendingNavigationStore, targetPathForConversation } from "./pendingNavigation.js";
-import { createPendingPanelDestination, createPendingPanelDestinationStore } from "./pendingPanelDestination.js";
-import { createPanelToggleController, createPanelToggleState, isSupportedChatGptUrl, tabSpecificSidePanelOptions } from "./panelBinding.js";
+import { actionRoute, createPanelToggleController, createPanelToggleState, isSupportedChatGptUrl, tabSpecificSidePanelOptions } from "./panelBinding.js";
 import type {
-  OpenPanelDestinationResponse,
   PanelContext,
-  PanelDestination,
   PinRequest,
   PinMutationResponse,
   RuntimeMessage,
@@ -47,14 +44,7 @@ const pendingNavigation = createPendingNavigationStore({
   write: async value => { await chrome.storage.session.set({ planloopPendingNavigationTargets: value }); },
 });
 
-const pendingPanelDestinations = createPendingPanelDestinationStore({
-  read: async () => (await chrome.storage.session.get("planloopPendingPanelDestinations")).planloopPendingPanelDestinations,
-  write: async value => { await chrome.storage.session.set({ planloopPendingPanelDestinations: value }); },
-});
-
 const openInFlight = new Map<number, Promise<void>>();
-
-void pendingPanelDestinations.purgeExpired().catch(() => undefined);
 
 const pinAuthority = createPinAuthority({
   read: async () => (await chrome.storage.local.get("pinnedAssistantMessages")).pinnedAssistantMessages,
@@ -154,15 +144,6 @@ const panelToggleController = createPanelToggleController(panelToggleState, {
   close: async tabId => { await sidePanelApi.close({ tabId }); },
 });
 
-function isPanelDestination(value: unknown): value is PanelDestination {
-  return value === "overview" || value === "quick_actions" || value === "performance";
-}
-
-function createRequestId(): string {
-  if (typeof crypto.randomUUID === "function") return crypto.randomUUID();
-  return `panel-destination-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-}
-
 function ensureSidePanelOpen(tabId: number): Promise<void> {
   if (panelToggleState.isOpen(tabId)) return Promise.resolve();
   const existing = openInFlight.get(tabId);
@@ -177,74 +158,25 @@ function ensureSidePanelOpen(tabId: number): Promise<void> {
   return opening;
 }
 
-function postDestinationToConnection(connection: PanelConnection, pending: ReturnType<typeof createPendingPanelDestination>): boolean {
-  try {
-    connection.port.postMessage({
-      type: "PANEL_DESTINATION_REQUEST",
-      requestId: pending.requestId,
-      tabId: pending.tabId,
-      destination: pending.destination,
-    });
-    return true;
-  } catch {
-    panelConnections.delete(connection);
-    return false;
-  }
-}
-
-async function deliverPendingDestination(tabId: number, targetPort?: chrome.runtime.Port): Promise<boolean> {
-  const pending = pendingPanelDestinations.peek(tabId);
-  if (!pending) return false;
-
-  let delivered = false;
-  if (targetPort) {
-    const connection = [...panelConnections].find(candidate => candidate.port === targetPort && candidate.tabId === tabId);
-    delivered = Boolean(connection && postDestinationToConnection(connection, pending));
-  } else {
-    for (const connection of panelConnections) {
-      if (connection.tabId === tabId) delivered = postDestinationToConnection(connection, pending) || delivered;
-    }
-  }
-  if (delivered) void pendingPanelDestinations.markDelivered(tabId, pending.requestId).catch(() => undefined);
-  return delivered;
-}
-
-async function openSidePanelForDestination(
-  tab: chrome.tabs.Tab,
-  request: { requestId: string; destination: PanelDestination },
-): Promise<OpenPanelDestinationResponse> {
-  const requestId = request.requestId || createRequestId();
+async function openForTab(tab: chrome.tabs.Tab): Promise<{ ok: true } | { ok: false; message: string }> {
   if (typeof tab.id !== "number") {
-    return { ok: false, requestId, code: "TAB_UNAVAILABLE", message: "找不到目前 ChatGPT 分頁。" };
+    return { ok: false, message: "找不到目前 ChatGPT 分頁。" };
   }
-  if (!isSupportedChatGptUrl(tab.url)) {
-    return { ok: false, requestId, code: "UNSUPPORTED_PAGE", message: "目前分頁不是支援的 ChatGPT 頁面。" };
-  }
-  if (!isPanelDestination(request.destination)) {
-    return { ok: false, requestId, code: "OPEN_REJECTED", message: "無法開啟 PlanLoop 面板，請再試一次。" };
+  if (actionRoute(tab.url) !== "side_panel") {
+    return { ok: false, message: "目前分頁不是支援的 ChatGPT 頁面。" };
   }
 
-  void pendingPanelDestinations.purgeExpired().catch(() => undefined);
-  const pending = pendingPanelDestinations.set(createPendingPanelDestination(
-    tab.id,
-    requestId,
-    request.destination,
-  ));
-  const persistPromise = pendingPanelDestinations.persist(pending);
+  // Start the open call before awaiting any other Chrome operation so a click
+  // from the content script keeps the browser's user-gesture context.
   const openPromise = ensureSidePanelOpen(tab.id);
-
   try {
-    // Keep the first awaited browser operation as the user-gesture-sensitive open call.
     await openPromise;
+    await setTabPanel(tab.id, true);
     rememberPanelTab(tab);
     publishPanelVisibility(tab.id, true);
-    await persistPromise;
-    await deliverPendingDestination(tab.id);
-    return { ok: true, requestId, open: true };
+    return { ok: true };
   } catch {
-    await persistPromise.catch(() => undefined);
-    await pendingPanelDestinations.clearIfMatches(tab.id, requestId).catch(() => undefined);
-    return { ok: false, requestId, code: "OPEN_REJECTED", message: "無法自動開啟 PlanLoop 面板，請再試一次。" };
+    return { ok: false, message: "無法自動開啟 PlanLoop 面板，請再試一次。" };
   }
 }
 
@@ -358,27 +290,7 @@ chrome.runtime.onConnect.addListener(port => {
   });
   port.onMessage.addListener(message => {
     if (message && typeof message === "object" && (message as { type?: unknown }).type === "PANEL_PORT_READY") {
-      void bindPanelConnection(connection).then(async () => {
-        await pendingPanelDestinations.hydrate().catch(() => undefined);
-        if (typeof connection.tabId === "number") await deliverPendingDestination(connection.tabId, connection.port);
-      });
-      return;
-    }
-    if (message && typeof message === "object" && (message as { type?: unknown }).type === "PANEL_DESTINATION_ACK") {
-      const ack = message as {
-        type: "PANEL_DESTINATION_ACK";
-        requestId?: unknown;
-        tabId?: unknown;
-        destination?: unknown;
-        applied?: unknown;
-      };
-      if (ack.applied === true
-        && typeof ack.requestId === "string"
-        && typeof ack.tabId === "number"
-        && ack.tabId === connection.tabId
-        && isPanelDestination(ack.destination)) {
-        void pendingPanelDestinations.acknowledge(ack.tabId, ack.requestId).catch(() => undefined);
-      }
+      void bindPanelConnection(connection);
     }
   });
 });
@@ -396,13 +308,8 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, sender, sendRespo
 
     if (message.type === "OPEN_SIDE_PANEL_REQUEST") {
       sendResponse(sender.tab
-        ? await openSidePanelForDestination(sender.tab, message)
-        : {
-            ok: false,
-            requestId: message.requestId,
-            code: "TAB_UNAVAILABLE",
-            message: "找不到目前 ChatGPT 分頁。",
-          } satisfies OpenPanelDestinationResponse);
+        ? await openForTab(sender.tab)
+        : { ok: false, message: "找不到目前 ChatGPT 分頁。" });
       return;
     }
 
@@ -560,7 +467,6 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, sender, sendRespo
 chrome.runtime.onInstalled.addListener(() => {
   void chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: false }).catch(() => undefined);
   void pendingNavigation.purgeExpired();
-  void pendingPanelDestinations.purgeExpired();
   void chrome.tabs.query({}).then(tabs => {
     for (const tab of tabs) if (typeof tab.id === "number" && isSupportedChatGptUrl(tab.url)) void setTabPanel(tab.id, true).catch(() => undefined);
   }).catch(() => undefined);
@@ -568,7 +474,6 @@ chrome.runtime.onInstalled.addListener(() => {
 
 chrome.runtime.onStartup.addListener(() => {
   void pendingNavigation.purgeExpired();
-  void pendingPanelDestinations.purgeExpired();
   void chrome.tabs.query({}).then(tabs => {
     for (const tab of tabs) if (typeof tab.id === "number" && isSupportedChatGptUrl(tab.url)) void setTabPanel(tab.id, true).catch(() => undefined);
   }).catch(() => undefined);
@@ -606,5 +511,4 @@ chrome.tabs.onRemoved.addListener(tabId => {
     if (mappedTabId === tabId) panelTabsByWindow.delete(windowId);
   }
   void pendingNavigation.clear(tabId);
-  void pendingPanelDestinations.clearTab(tabId);
 });

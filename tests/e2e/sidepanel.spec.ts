@@ -175,47 +175,18 @@ test("renders one draggable floating logo and persists its position", async ({ l
   expect(Math.abs(restored!.x - after!.x) + Math.abs(restored!.y - after!.y)).toBeLessThan(8);
 });
 
-test("opens the radial tool menu without toggling the native Side Panel", async ({ extensionContext, loadFixture }) => {
+test("opens the Side Panel directly from the floating logo without toggling it closed", async ({ loadFixture }) => {
   const page = await loadFixture("short.html", "/c/sidepanel-toggle");
   const logo = page.locator("[data-planloop-floating-logo]");
 
   await expect(logo).toHaveAttribute("data-planloop-panel-open", "false");
   await logo.click();
-  await expect(logo).toHaveAttribute("aria-expanded", "true");
-  await expect(logo).toHaveAttribute("aria-label", "收合 PlanLoop 工具盤");
-  await expect(logo).toHaveAttribute("data-planloop-panel-open", "false");
-  await expect(page.locator("#planloop-floating-tool-menu")).toBeVisible();
-  await expect(page.locator("[role='menuitem']")).toHaveCount(3);
-
-  await page.locator("[role='menuitem'][data-destination='overview']").click();
-  await expect(logo).toHaveAttribute("aria-expanded", "false");
   await expect(logo).toHaveAttribute("data-planloop-panel-open", "true", { timeout: 5000 });
-});
-
-test("routes radial tools to existing Side Panel tabs and focuses their headings", async ({ extensionContext, loadFixture }) => {
-  const page = await loadFixture("short.html", "/c/radial-destinations");
-  const worker = extensionContext.serviceWorkers()[0] ?? await extensionContext.waitForEvent("serviceworker");
-  const extensionId = new URL(worker.url()).hostname;
-  const panel = await extensionContext.newPage();
-  await panel.goto(`chrome-extension://${extensionId}/sidepanel.html`);
-  await page.bringToFront();
-  const logo = page.locator("[data-planloop-floating-logo]");
-
-  await expect(panel.locator("#conversation-heading")).toBeVisible();
-  await expect(logo).toHaveAttribute("data-planloop-panel-open", "true", { timeout: 5000 });
-
-  for (const [destination, heading, panelSelector] of [
-    ["quick_actions", "#quick-actions-heading", "#quick-actions-panel"],
-    ["performance", "#performance-heading", "#settings-panel"],
-    ["overview", "#conversation-heading", "#conversation-panel"],
-  ] as const) {
-    await logo.click();
-    await page.locator(`[role='menuitem'][data-destination='${destination}']`).click();
-    await expect(panel.locator(panelSelector)).toBeVisible();
-    await expect(panel.locator(heading)).toBeFocused();
-  }
-
-  await panel.close();
+  await logo.click();
+  await expect(logo).toHaveAttribute("data-planloop-panel-open", "true");
+  await expect(logo).not.toHaveAttribute("aria-expanded", /./);
+  await expect(page.locator("#planloop-floating-tool-menu")).toHaveCount(0);
+  await expect(page.locator("[role='menu'], [role='menuitem']")).toHaveCount(0);
 });
 
 test("targeted navigation reveals one collapsed message without restoring the session", async ({ extensionContext, loadFixture }) => {

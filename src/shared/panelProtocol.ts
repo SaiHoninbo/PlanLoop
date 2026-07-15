@@ -41,17 +41,6 @@ export type ToggleSidePanelResponse =
       message: string;
     };
 
-export type PanelDestination = "overview" | "quick_actions" | "performance";
-
-export type OpenPanelDestinationResponse =
-  | { ok: true; requestId: string; open: true }
-  | {
-      ok: false;
-      requestId: string;
-      code: "TAB_UNAVAILABLE" | "UNSUPPORTED_PAGE" | "PANEL_NOT_ENABLED" | "OPEN_REJECTED";
-      message: string;
-    };
-
 export type PinMutationResponse =
   | {
       ok: true;
@@ -80,9 +69,7 @@ export type RuntimeMessage =
   | { type: "NAVIGATE_TO_MESSAGE"; messageId: string; requestId?: string }
   | { type: "NAVIGATE_TO_PIN"; request: PinRequest }
   | { type: "TOGGLE_SIDE_PANEL_REQUEST" }
-  | { type: "OPEN_SIDE_PANEL_REQUEST"; requestId: string; destination: PanelDestination }
-  | { type: "PANEL_DESTINATION_REQUEST"; requestId: string; tabId: number; destination: PanelDestination }
-  | { type: "PANEL_DESTINATION_ACK"; requestId: string; tabId: number; destination: PanelDestination; applied: true }
+  | { type: "OPEN_SIDE_PANEL_REQUEST" }
   | { type: "PANEL_VISIBILITY_CHANGED"; tabId: number; open: boolean }
   | { type: "PANEL_CONTEXT"; context: PanelContext }
   | { type: "PANEL_CONTEXT_CHANGED"; context: PanelContext }
