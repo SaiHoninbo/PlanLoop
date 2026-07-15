@@ -16,7 +16,7 @@ is not contacted, proxied, or managed by the PlanLoop runtime.
 
 | Server | Role | Authority |
 | --- | --- | --- |
-| PlanLoop MCP | Live filesystem truth provider | Canonical live-source evidence within its readonly scope |
+| PlanLoop MCP | Live filesystem truth provider | Canonical live-source evidence within its readonly scope; not a live Git evidence provider |
 | Codebase Memory MCP | Readonly graph advisory provider | Advisory evidence only |
 | Client workflow | Freshness decision and cross-validation owner | Determines whether graph results may be used |
 
@@ -36,19 +36,20 @@ from the connected provider and must not be invented by this contract.
 Before using a graph result in an analysis, the client must:
 
 1. Obtain the live Git HEAD and working-tree state from authorised live-repository
-   evidence.
+   evidence as defined in [Live repository evidence ownership](#live-repository-evidence-ownership).
 2. Obtain the Codebase Memory project's exact identifier, index status, indexed
-   commit, source fingerprint, and index generation identity.
+   commit, indexed-source fingerprint, and index generation identity.
 3. Confirm the requested project binding exactly matches the target repository;
    project fallback is forbidden.
-4. Apply the dirty-aware freshness decision below.
-5. Only if freshness passes, query the graph.
-6. Verify every conclusion material to a decision against live source, Git, or
+4. Apply the source freshness decision below.
+5. Bind the graph query to the observed index generation.
+6. Only if freshness and generation binding pass, query the graph.
+7. Verify every conclusion material to a decision against live source, Git, or
    runtime evidence.
 
 Graph output cannot supersede conflicting live source, Git, or runtime evidence.
 
-## Dirty-aware freshness decision
+## Source freshness decision
 
 The following preconditions are always required:
 
@@ -56,17 +57,54 @@ The following preconditions are always required:
 - project identifier exactly matches the intended repository;
 - `indexed_commit` equals the live HEAD.
 
-If the working tree is clean, these preconditions make the index usable as
-advisory evidence.
+Matching HEAD and a currently clean worktree are not source-provenance proof.
+They do not establish that the index was built from the clean contents of that
+HEAD, because an index may previously have been built from dirty contents.
 
-If the working tree is dirty, both the provider's indexed-source fingerprint and
-a comparable live-source fingerprint are required, and they must match exactly.
-Without comparable fingerprints, graph evidence is unavailable with
-`INDEX_FRESHNESS_UNPROVEN_DIRTY_WORKTREE`.
+For V1, both the provider's indexed-source fingerprint and a comparable
+live-source fingerprint are required for every material graph use, regardless
+of current working-tree state. They must describe the same declared source
+scope and match exactly. A client must not substitute `HEAD`, a clean status,
+or an artifact timestamp for either fingerprint.
 
-If the provider cannot return an indexed-source fingerprint or generation
-identity, record `PROVIDER_METADATA_GAP`. Do not infer freshness from a matching
-HEAD alone.
+If either fingerprint is missing, uses a non-comparable scope or algorithm, or
+does not match, graph evidence is unavailable with
+`INDEX_SOURCE_PROVENANCE_UNPROVEN` or `LIVE_SOURCE_CROSS_VALIDATION_FAILED`, as
+applicable. If required provider metadata is absent, surface
+`PROVIDER_METADATA_GAP`; it is not an informational warning when it prevents
+freshness verification.
+
+## Query generation binding
+
+The client must record the provider's `pre_query_generation_id` after the
+freshness decision and immediately before issuing each graph query.
+
+- A graph response that carries a generation ID is usable only when that ID
+  exactly matches `pre_query_generation_id`.
+- When a graph response does not carry a generation ID, the client must perform
+  an immediate post-query provider-status read and require the observed
+  generation ID to exactly match `pre_query_generation_id`.
+- A missing, changed, duplicate, or otherwise ambiguous generation result makes
+  graph evidence unavailable with `INDEX_GENERATION_CHANGED_DURING_QUERY`.
+
+The client must not apply a freshness decision from one index generation to a
+graph response obtained from another generation.
+
+## Live repository evidence ownership
+
+The client must obtain both `live_head` and `working_tree_state` before using
+graph advisory evidence. Acceptable owners are:
+
+- a client-native Git capability;
+- a separately authorised readonly Git observer; or
+- a trusted host-side evidence artifact with explicit repository binding.
+
+PlanLoop's public filesystem tools alone are insufficient for this requirement.
+They may provide live-source cross-validation within their readonly scope, but
+they do not establish Git HEAD or working-tree state. If live repository
+evidence cannot be obtained, graph evidence is unavailable with
+`LIVE_REPOSITORY_EVIDENCE_UNAVAILABLE`. If the working-tree result is ambiguous,
+use `WORKTREE_STATE_AMBIGUOUS`.
 
 ## Advisory metadata
 
@@ -80,6 +118,12 @@ graph_advisory:
   indexed_commit: required
   live_head: required
   worktree_state: required
+  indexed_source_fingerprint: required
+  live_source_fingerprint: required
+  source_fingerprint_scope: required
+  source_fingerprint_algorithm: required
+  pre_query_generation_id: required
+  response_or_post_query_generation_id: required
   freshness_result: required
   verified_against_live_source: required
 ```
@@ -95,8 +139,12 @@ PlanLoop filesystem provider as unavailable, when any of these applies:
 - `PROJECT_NOT_FOUND`
 - `INDEX_NOT_READY`
 - `INDEX_HEAD_MISMATCH`
-- `INDEX_FRESHNESS_UNPROVEN_DIRTY_WORKTREE`
-- `SOURCE_FINGERPRINT_MISMATCH`
+- `LIVE_REPOSITORY_EVIDENCE_UNAVAILABLE`
+- `WORKTREE_STATE_AMBIGUOUS`
+- `PROVIDER_METADATA_GAP`
+- `INDEX_SOURCE_PROVENANCE_UNPROVEN`
+- `LIVE_SOURCE_CROSS_VALIDATION_FAILED`
+- `INDEX_GENERATION_CHANGED_DURING_QUERY`
 - `TOOL_SURFACE_UNSUPPORTED`
 - `GRAPH_QUERY_FAILED`
 
@@ -111,6 +159,25 @@ This contract does not authorise:
 - automatic reindexing;
 - automatic project selection or stale-index acceptance; or
 - a new PlanLoop runtime configuration for an external graph provider.
+
+## Implementation boundary
+
+This contract authorises client-side integration planning only:
+
+```yaml
+implementation_boundary:
+  client_configuration_planning: allowed
+  client_workflow_validator_planning: allowed
+  provider_metadata_extension_planning: separate_lane_required
+
+  planloop_runtime_changes: forbidden
+  planloop_public_tool_changes: forbidden
+  planloop_proxy_changes: forbidden
+```
+
+In particular, this contract does not authorise changes under `src/**`,
+`package.json`, `tsconfig.json`, PlanLoop runtime configuration, a graph proxy,
+provider runtime changes, or automatic reindexing.
 
 Future central enforcement, provider identity pinning, result redaction, audit,
 or a shared failure schema requires a separate
@@ -131,4 +198,7 @@ They must not present both as a single undifferentiated set of “Repo tools”.
 
 This review authorises only the direct dual-MCP client integration contract. It
 does not authorise a PlanLoop implementation change. Its sole passing outcome is
-`PASS_DIRECT_DUAL_MCP_SERVER_CONTRACT_LOCKED`.
+`PASS_DIRECT_DUAL_MCP_SERVER_CONTRACT_LOCKED`. Client-side integration
+implementation planning may begin only after this contract is accepted; any
+PlanLoop runtime, proxy, provider-runtime, or public-tool change requires a
+separate gate.
