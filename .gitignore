@@ -5,13 +5,11 @@ __MACOSX/
 .mcp-runtime/
 .orchestrator/
 .playwright-mcp/
+.codebase-memory/
+.superpowers/
+mcp-roots.conf
 *.log
 *.pid
 *.zip
 cloudflared/config.yml
 cloudflared/tunnel-token.txt
-
-# Intentionally tracked shared graph artifacts:
-# .codebase-memory/.gitattributes
-# .codebase-memory/artifact.json
-# .codebase-memory/graph.db.zst
