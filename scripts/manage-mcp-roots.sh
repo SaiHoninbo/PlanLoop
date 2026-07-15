@@ -46,6 +46,58 @@ expand_home_path() {
   fi
 }
 
+canonicalize_repo_path() {
+  local repo_path="$1"
+
+  if [[ -d "$repo_path" ]]; then
+    (cd "$repo_path" && pwd -P)
+  else
+    printf '%s\n' "$repo_path"
+  fi
+}
+
+find_existing_repo_alias_by_path() {
+  local repo_path="$1"
+  local canonical_repo_path
+  canonical_repo_path="$(canonicalize_repo_path "$repo_path")"
+
+  while IFS= read -r raw_line; do
+    local line
+    local alias_name
+    local existing_path
+
+    line="$(trim_line "$raw_line")"
+    if [[ -z "$line" || "$line" == \#* ]]; then
+      continue
+    fi
+
+    alias_name="${line%%=*}"
+    existing_path="${line#*=}"
+    existing_path="$(strip_wrapping_quotes "$existing_path")"
+    existing_path="$(expand_home_path "$existing_path")"
+
+    if [[ "$(canonicalize_repo_path "$existing_path")" == "$canonical_repo_path" ]]; then
+      printf '%s\n' "$alias_name"
+      return 0
+    fi
+  done < "$CONFIG_PATH"
+
+  return 1
+}
+
+next_available_alias() {
+  local base_alias="$1"
+  local candidate="$base_alias"
+  local suffix=2
+
+  while grep -Eq "^${candidate}=" "$CONFIG_PATH"; do
+    candidate="${base_alias}_${suffix}"
+    suffix=$((suffix + 1))
+  done
+
+  printf '%s\n' "$candidate"
+}
+
 ensure_runtime_dir() {
   mkdir -p "$RUNTIME_DIR"
 }
@@ -96,6 +148,12 @@ list_roots() {
 append_repo_mapping() {
   local alias_name="$1"
   local repo_path="$2"
+  local existing_alias
+
+  if existing_alias="$(find_existing_repo_alias_by_path "$repo_path")"; then
+    echo "Repo 已存在：$existing_alias -> $repo_path"
+    return 1
+  fi
 
   if grep -Eq "^${alias_name}=" "$CONFIG_PATH"; then
     echo "Alias 已存在：$alias_name"
@@ -117,6 +175,7 @@ collect_alias_for_path() {
 
   if [[ -z "$alias_input" ]]; then
     alias_name="$(normalize_alias "$(basename "$repo_path")")"
+    alias_name="$(next_available_alias "$alias_name")"
   else
     alias_name="$(normalize_alias "$alias_input")"
   fi
