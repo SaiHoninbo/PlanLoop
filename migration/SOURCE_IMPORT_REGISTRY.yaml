@@ -1,0 +1,82 @@
+schema_version: 1
+
+target_repository:
+  path: /Users/md/Antigravity MD/PlanLoop
+  branch: main
+  source_imported: false
+
+imports:
+  - component: planloop_mcp
+    source: CONFIRMED_OUTSIDE_MONOREPO
+    current_shape: MIXED_RUNTIME_ORCHESTRATOR_EVIDENCE_DOCS
+    current_source_boundary:
+      preserved_as_history: true
+      canonical_for_new_planloop_platform: false
+    destination_candidate: components/planloop-mcp
+    destination_state: PENDING_INTERNAL_BOUNDARY_CLASSIFICATION
+    first_import_policy:
+      preserve_whole_history: true
+      split_during_import: false
+      refactor_during_import: false
+    classification_buckets:
+      - RETAIN_RUNTIME
+      - RETAIN_EVIDENCE
+      - MIGRATE_TO_CLOUD_LATER
+      - REWRITE
+      - ARCHIVE_HISTORY
+      - RETIRE
+    source_path: "/Users/md/Antigravity MD/PlanLoopMCP"
+    remote_url: "https://github.com/SaiHoninbo/PlanLoopMCP.git"
+    source_branch: main
+    state: BLOCKED_DIRTY_BASELINE
+    source_head: 5cf1b227ea990f04c873628a6a67f48b6c41926c
+    origin_main_head: dade737c1736fd11bcfc52aa89b0e7c3e689b228
+    ahead_behind: "2/0"
+    status_raw_sha256: 0deb82ce53d855414f6dfcbe971c39bff962258134bfb33d5a5f7634299ca717
+    staged_tracked_count: 0
+    unstaged_tracked_count: 16
+    tracked_changed_unique_count: 16
+    untracked_recursive_count: 54
+
+  - component: browser_extension
+    source: CONFIRMED_OUTSIDE_MONOREPO
+    source_path: "/Users/md/Antigravity MD/PlanLoopExtension"
+    remote_url: "https://github.com/SaiHoninbo/PlanLoopExtension.git"
+    source_branch: main
+    destination: apps/browser-extension
+    state: READY_FOR_COMPONENT_IMPORT_EXECUTION
+    source_head: 5411b85f7f63dad4f4e39a3e0c0fe548f81cff8b
+    origin_main_head: 5411b85f7f63dad4f4e39a3e0c0fe548f81cff8b
+    source_tree_sha: b40d0254cb6ba8dfc026ac2feb3c14f0da4a676d
+    ahead_behind: "0/0"
+    status_raw_sha256: 4a368142f212a928770115d68947da61852dd153c6ecf27505b26f30c794d7d3
+    staged_tracked_count: 0
+    unstaged_tracked_count: 43
+    tracked_changed_unique_count: 43
+    untracked_recursive_count: 3
+    working_tree_included: false
+    import_source: EXACT_COMMITTED_TREE
+    history_strategy: GIT_SUBTREE_FULL_HISTORY
+
+  - component: codex_companion
+    source_path: UNKNOWN
+    destination: runtimes/codex-companion
+    state: DEFER_SOURCE_REPOSITORY_NOT_CONFIRMED
+
+  - component: desktop_macos
+    source_path: UNKNOWN
+    destination: apps/desktop-macos
+    state: DEFER_SOURCE_REPOSITORY_NOT_CONFIRMED
+
+  - component: cloud
+    source_path: UNKNOWN
+    destination: apps/cloud
+    state: DEFER_SOURCE_REPOSITORY_NOT_CONFIRMED
+
+excluded:
+  - component: pixiu
+    source_path: "/Users/md/Antigravity MD/Pixiu Harness 3280 Swarm Mode"
+    excluded_from_planloop: true
+    state: DO_NOT_IMPORT_FULL_REPOSITORY
+    full_repo_import: FORBIDDEN
+    selective_capability_migration: FUTURE_REVIEW_ONLY

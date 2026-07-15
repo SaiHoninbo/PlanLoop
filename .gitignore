@@ -1,0 +1,27 @@
+# Operating-system and editor files
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Dependencies and generated outputs
+node_modules/
+dist/
+build/
+out/
+coverage/
+*.vsix
+
+# Logs and process state
+*.log
+*.pid
+
+# Local secrets and runtime state
+.env
+.env.*
+!.env.example
+.mcp-runtime/
+.playwright-mcp/
+cloudflared/config.yml
+cloudflared/tunnel-token.txt
