@@ -1,12 +1,14 @@
 # Component Ownership
 
-Ownership below describes intended monorepo ownership. It does not transfer
-authority from any current source repository.
+Ownership below describes intended monorepo ownership. The imported Browser
+Extension snapshot is authoritative in this monorepo; external repositories
+remain authoritative for unimported working-tree changes until a separate
+sync gate passes.
 
 | Component | Future owner | Current source | Current state |
 | --- | --- | --- | --- |
 | Cloud backend / Zeabur | PlanLoop Cloud | UNKNOWN | source not confirmed |
-| Browser Extension | PlanLoop Cloud client surface | `/Users/md/Antigravity MD/PlanLoopExtension` | import blocked by dirty baseline |
+| Browser Extension | PlanLoop Cloud client surface | `apps/browser-extension` | exact committed snapshot imported; external source contains later unimported working-tree changes |
 | macOS App / DMG | PlanLoop Desktop | UNKNOWN | source not confirmed |
 | PlanLoopMCP | Transitional mixed component | `/Users/md/Antigravity MD/PlanLoopMCP` | internal classification pending; import blocked by dirty baseline |
 | Codex Companion | PlanLoop Desktop internal runtime | UNKNOWN | source not confirmed |
@@ -25,6 +27,5 @@ authority from any current source repository.
 - Tunnel Runtime remains embedded in PlanLoopMCP for the first import; no
   separate Tunnel Runtime destination is established.
 - Current source repository authority is not transferred by this document.
-- No component listed here is imported by the skeleton or correction batch.
-  Ownership becomes effective only after a component-specific import gate
-  passes.
+- Browser Extension has passed its component-specific import gate.
+- Other components remain external until their own import gates pass.

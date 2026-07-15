@@ -3,15 +3,18 @@
 ## Current phase
 
 ```yaml
-phase: SKELETON_ONLY
-source_imported: false
+phase: PARTIAL_COMPONENT_IMPORT
+source_imported: true
+imported_components:
+  - BROWSER_EXTENSION
 source_repositories_modified: false
 shared_contracts_extracted: false
 pixiu_imported: false
 ```
 
-The new root is a neutral control surface. Existing repositories remain the
-source of truth until each import is separately reviewed and authorized.
+The new root is a controlled migration surface. Repositories for components
+not yet imported remain the source of truth until each import is separately
+reviewed and authorized.
 
 ## Import rules
 
@@ -58,12 +61,26 @@ PlanLoopMCP source file is classified or disposed of by this document.
 
 | Source | Destination candidate | Current state |
 | --- | --- | --- |
-| PlanLoopMCP | `components/planloop-mcp` | `PENDING_INTERNAL_BOUNDARY_CLASSIFICATION`; import blocked by dirty baseline |
-| PlanLoopExtension | `apps/browser-extension` | `BLOCKED_DIRTY_BASELINE` |
+| PlanLoopMCP | `components/planloop-mcp` | `BLOCKED_DIRTY_BASELINE`; does not block Browser Extension |
+| PlanLoopExtension | `apps/browser-extension` | `IMPORTED_COMMITTED_SNAPSHOT` |
 | Codex Companion | `runtimes/codex-companion` | `DEFER_SOURCE_REPOSITORY_NOT_CONFIRMED` |
 | macOS Desktop | `apps/desktop-macos` | `DEFER_SOURCE_REPOSITORY_NOT_CONFIRMED` |
 | PlanLoop Cloud | `apps/cloud` | `DEFER_SOURCE_REPOSITORY_NOT_CONFIRMED` |
 | Pixiu | none | `DO_NOT_IMPORT_FULL_REPOSITORY` |
+
+```yaml
+browser_extension_import:
+  source_head: 5411b85f7f63dad4f4e39a3e0c0fe548f81cff8b
+  source_tree_sha: b40d0254cb6ba8dfc026ac2feb3c14f0da4a676d
+  history_preserved: true
+  working_tree_included: false
+```
+
+```yaml
+planloop_mcp_import:
+  state: BLOCKED_DIRTY_BASELINE
+  blocks_browser_extension_import: false
+```
 
 ## Required import gate evidence
 

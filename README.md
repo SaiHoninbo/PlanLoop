@@ -5,8 +5,8 @@
 1. PlanLoop Cloud
 2. PlanLoop Desktop
 
-These are the target product boundaries. Their implementation repositories are
-not yet confirmed in this skeleton.
+These are the target product boundaries. Cloud and Desktop implementation
+repositories remain unconfirmed.
 
 ## Deployables
 
@@ -27,11 +27,15 @@ not a third commercial product.
 
 ## Current state
 
-- Skeleton only
-- No source repositories imported
-- Existing repositories remain authoritative until individual import gates pass
+- PlanLoop monorepo initialized on `main`
+- Browser Extension imported under `apps/browser-extension`
+- Imported from exact committed snapshot
+  `5411b85f7f63dad4f4e39a3e0c0fe548f81cff8b`
+- Extension source working-tree changes were not imported
+- PlanLoopMCP has not been imported
+- Cloud, Desktop, and Codex Companion implementation sources remain unconfirmed
 - No shared contract is canonical yet
-- Pixiu is excluded from the PlanLoop monorepo import path
+- Pixiu full-repository import remains forbidden
 
 See [`docs/PRODUCT_BOUNDARY.md`](docs/PRODUCT_BOUNDARY.md),
 [`docs/COMPONENT_OWNERSHIP.md`](docs/COMPONENT_OWNERSHIP.md), and

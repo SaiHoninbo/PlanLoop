@@ -3,7 +3,7 @@ schema_version: 1
 target_repository:
   path: /Users/md/Antigravity MD/PlanLoop
   branch: main
-  source_imported: false
+  source_imported: true
 
 imports:
   - component: planloop_mcp
