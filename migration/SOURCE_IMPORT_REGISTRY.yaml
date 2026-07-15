@@ -12,8 +12,8 @@ imports:
     current_source_boundary:
       preserved_as_history: true
       canonical_for_new_planloop_platform: false
-    destination_candidate: components/planloop-mcp
-    destination_state: PENDING_INTERNAL_BOUNDARY_CLASSIFICATION
+    destination: components/planloop-mcp
+    destination_state: IMPORTED_COMMITTED_SNAPSHOT
     first_import_policy:
       preserve_whole_history: true
       split_during_import: false
@@ -28,15 +28,30 @@ imports:
     source_path: "/Users/md/Antigravity MD/PlanLoopMCP"
     remote_url: "https://github.com/SaiHoninbo/PlanLoopMCP.git"
     source_branch: main
-    state: BLOCKED_DIRTY_BASELINE
-    source_head: 5cf1b227ea990f04c873628a6a67f48b6c41926c
+    state: IMPORTED_COMMITTED_SNAPSHOT
+    source_head: 6f2607eb49b20234d531186d804a99f1806d05bd
+    source_tree_sha: 5c9bcdf008cc51b02cb71d3859329183bf30fb9f
     origin_main_head: dade737c1736fd11bcfc52aa89b0e7c3e689b228
-    ahead_behind: "2/0"
-    status_raw_sha256: 0deb82ce53d855414f6dfcbe971c39bff962258134bfb33d5a5f7634299ca717
+    ahead_behind: "8/0"
+    status_raw_sha256: e3beef8a33d133c73d3b2b1082041f91181d35fbad531791aeebded7f8ae26fe
     staged_tracked_count: 0
-    unstaged_tracked_count: 16
-    tracked_changed_unique_count: 16
-    untracked_recursive_count: 54
+    unstaged_tracked_count: 2
+    tracked_changed_unique_count: 2
+    untracked_recursive_count: 36
+    import_source: EXACT_COMMITTED_TREE
+    working_tree_included: false
+    history_strategy: GIT_SUBTREE_FULL_HISTORY
+    import_result:
+      destination: components/planloop-mcp
+      source_head: 6f2607eb49b20234d531186d804a99f1806d05bd
+      source_tree_sha: 5c9bcdf008cc51b02cb71d3859329183bf30fb9f
+      imported_tree_sha: 5c9bcdf008cc51b02cb71d3859329183bf30fb9f
+      history_preserved: true
+      source_history_count: 82
+      source_head_ancestor: true
+      squash: false
+      working_tree_included: false
+      import_commit: c5795ebfd3bbb89bd9e50f31ee45cc826c23469e
 
   - component: browser_extension
     source: CONFIRMED_OUTSIDE_MONOREPO
