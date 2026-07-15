@@ -72,6 +72,8 @@ Behavior:
 - `list_dir` with `relative_path="."` lists the configured aliases.
 - `list_dir`, `read_file`, and `search_text` require alias-scoped paths such as `planloop/src`.
 - Missing or unknown aliases return an error; multi-root mode never falls back to the first root.
+- Root Manager compares canonical paths for duplicate detection, so similarly named directories at different paths remain distinct repos.
+- When an auto-generated alias collides, Root Manager adds a suffix such as `planloop_2`; explicitly entered alias collisions still require a different alias.
 - Single-root mode keeps accepting legacy unscoped paths.
 
 ## Switch to a different local repo root

@@ -72,6 +72,8 @@ npm start -- \
 - `list_dir` 在 `relative_path="."` 時，會列出所有設定的 aliases
 - `list_dir`、`read_file` 與 `search_text` 必須使用 alias scope，例如 `planloop/src`
 - 缺少 alias 或使用未知 alias 時會回傳錯誤；multi-root 模式不會 fallback 到第一個 root
+- Root Manager 會用 canonical path 判斷 repo 是否重複；資料夾名稱相近但實際路徑不同時，仍會視為不同 repo
+- 留空 alias 且產生名稱衝突時，會自動使用後綴，例如 `planloop_2`；手動輸入的 alias 衝突仍需重新命名
 - single-root 模式仍接受既有的 unscoped path
 
 ## 切換到不同的本機 repo root

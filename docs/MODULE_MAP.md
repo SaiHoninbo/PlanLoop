@@ -8,7 +8,9 @@
 2. 每個模組負責什麼
 3. 每個模組對應哪些主要檔案、輸入輸出與邊界
 
-本文件不重新定義專案定位；專案總覽、非目標與高層資料流以 `PROJECT_CONTEXT` 為準。
+本文件不重新定義專案定位或產品邊界；目前能力摘要以
+`PROJECT_CONTEXT` 為準，canonical product / authorization / execution
+boundary 以 `planloop-product-boundary.md` 為準。
 
 ## 模組總覽
 
@@ -32,20 +34,27 @@
 
 - 解析啟動參數與環境變數
 - 決定 single-root 或 multi-root 模式
+- 載入 device-local mapping 與 local approval declarations
+- 在 startup 階段評估並合併 approved roots
 - 建立 HTTP MCP server
-- 暴露 `/mcp`、`/health`、`/status`
+- 暴露 `/mcp`、`/health`、`/status` 與 readonly console routes
 
 ### 主要檔案
 
 - `src/index.ts`
 - `src/config.ts`
+- `src/deviceRepoMappings.ts`
+- `src/localRootApprovals.ts`
+- `src/startupRootActivation.ts`
 - `src/status.ts`
 - `package.json`
 
 ### 主要輸入
 
-- CLI flags：`--root`、`--root-map`、`--port`、`--host`、`--allowed-host`
-- env vars：`MCP_ROOTS`、`MCP_ALLOWED_HOSTS`
+- CLI flags：fallback `--root`、explicit `--root-map`、device mapping / local
+  approval file、host 與 limits flags
+- env vars：`MCP_ROOTS`、`MCP_DEVICE_REPO_MAPPINGS_FILE`、
+  `MCP_LOCAL_ROOT_APPROVALS_FILE`、`MCP_ALLOWED_HOSTS`
 
 ### 主要輸出
 
@@ -58,6 +67,51 @@
 - 只處理 server 啟動、設定與 endpoint 裝配
 - 不直接負責檔案內容安全判斷，該責任交給 `policy`
 - 不直接實作工具邏輯，該責任交給 `tools/*`
+
+### Local root configuration paths
+
+#### Explicit root configuration
+
+- `MCP_ROOTS` 與 repeated `--root-map` 形成 `explicitConfiguredRoots`
+- explicit configured roots 非空時為 primary active roots
+- `--root` 只形成 `fallbackRoot`，在 explicit configured roots 為空時啟用
+- `mcp-roots.conf` 由 `scripts/manage-mcp-roots.sh`、
+  `scripts/start-multi-root-from-file.sh`、`scripts/start-multi-root.sh` 轉成
+  repeated `--root-map`
+- 此路徑不需要 local approval file
+
+`mcp-roots.conf` 是 device-local operations configuration，不是 approval
+store、device mapping store、cloud sync record、runtime authority 或 tracked
+product data。
+
+#### Device mapping activation
+
+- owners：`deviceRepoMappings.ts`、`localRootApprovals.ts`、
+  `startupRootActivation.ts`
+- inputs：`deviceRepoMappingsFile`、`localRootApprovalsFile`
+- approval：required when the activation input pair is evaluated
+- activation mode：startup only
+
+Configured mapping file 存在時一律載入驗證。Approval file 只在 mapping 與
+approval pair 同時存在時載入；單獨設定 approval file 不進入 activation。
+Required source load / schema failure 會讓 startup fail closed。Source 成功後，
+candidate failure 只拒絕 affected proposal；eligible duplicate logical repo /
+canonical path conflict 會拒絕所有 affected eligible proposals，並保留 unrelated
+valid proposals 與 explicit roots。
+
+### Startup owner chain
+
+`parseConfig()` → `activateApprovedStartupRoots()` →
+`createPolicyContext()` → `createReadonlyApp()`
+
+主要 regression surfaces：
+
+- `tests/config.test.ts`
+- `tests/deviceRepoMappings.test.ts`
+- `tests/localRootApprovals.test.ts`
+- `tests/startupRootActivation.test.ts`
+- `tests/multiRoot.test.ts`
+- `tests/root-manager.test.sh`
 
 ## 2. 路徑安全與唯讀政策模組
 
@@ -196,7 +250,11 @@
 #### Execution gate
 
 - 檔案：`executionGate.ts`、`executionGateCli.ts`
-- 責任：在 human approval 存在時，建立執行授權邊界決策
+- parser：`parseApprovalMarkdown()` 驗證 strict predefined Human approval
+  sections、fields、allowed files、clean baseline、stop conditions、forbidden
+  operations 與 exact boundary acknowledgement
+- materializer：`runExecutionGate()` 驗證 prerequisite artifacts、綁定 matching
+  `run_id`，並建立執行授權邊界決策
 - 邊界：建立的是 authorization artifact，不是實際 execution
 
 #### Execution governance docs contract
@@ -264,10 +322,27 @@
 #### Repo visibility bootstrap pack
 
 - 檔案：`src/orchestrator/repoVisibilityPack.ts`、`src/orchestrator/repoVisibilityPackCli.ts`
-- 責任：產出 `.orchestrator/repo-visibility/<timestamp>/` read-only bootstrap pack，讓 GPT 在真正 planning 前先取得穩定完整的 safe repo context
+- 責任：產出 read-only bootstrap pack，讓 GPT 在真正 planning 前先取得穩定完整的 safe repo context
 - 主要輸入：repo root、mode、optional output dir
 - 主要輸出：`repo-truth.md`、`repo-tree.txt`、`safe-files-index.json`、`full-repo-context-part-*.md`、`excluded-files.md`、`sensitive-paths-blocked.md`、`bootstrap-summary.md`
+- Git observation owner：`runGitCommand(rootPath, args)`、
+  `collectRepoTruth(rootPath)`，使用 explicit target root，command failure 折疊為
+  `UNAVAILABLE`
+- output：預設 `.orchestrator/repo-visibility/<timestamp>/`，CLI `--output`
+  可指定其他 explicit output path
 - 邊界：這是 GPT-initiated Step 0 bootstrap artifact，不是 implementation authorization，不是 MCP public API change，不是 target repo governance enforcement，也不是 cross-repo execution
+
+#### Review-pack export
+
+- 檔案：`src/orchestrator/reviewPackExport.ts`、
+  `src/orchestrator/reviewPackExportCli.ts`
+- 責任：輸出 review-pack repo truth、gate、verification、changed-files、handoff
+  與 final-report reference artifacts
+- Git observation owner：`execGit(args)`、`collectRepoTruth()`，綁定
+  `process.cwd()` 並保留 command exit code
+- output：預設 `.orchestrator/review-packs/<runId>/`，CLI `--output` 可指定
+  other explicit output path
+- 邊界：這是 export-time evidence，不是 live enforcement 或 final repo authority
 
 #### Execution mode selector
 
@@ -321,7 +396,8 @@
 
 - orchestrator 依賴 markdown / JSON artifact 契約運作
 - 它是 repo 內部 workflow，不是 customer-facing MCP tool surface
-- 這個模組雖然會寫入 `.orchestrator` 產物，但不代表它提供一般檔案編輯能力
+- 這個模組會在 explicitly designated output paths 寫 artifact；current local
+  defaults 位於 `.orchestrator/**`，但不代表它提供一般 target-source 編輯能力
 
 ## 5. 部署 / 本機運維輔助模組
 
@@ -348,6 +424,8 @@
 ### 模組邊界
 
 - 這些檔案支援本機開發與連線
+- `mcp-roots.conf` 只保存 explicit root configuration，不保存 approval 或
+  `DeviceRepoMapping`
 - 不應被視為 MCP runtime 業務邏輯
 - 不應被誤認為對外 API 契約的一部分
 
@@ -355,11 +433,11 @@
 
 ### 主產品鏈
 
-`config/status/index` → `policy` → `tools/*`
+`config` → optional `startupRootActivation` → `policy` → `index/status/tools/*`
 
 說明：
 
-- `index` 負責把 server 與 tools 組起來
+- `index` 依序執行 config、startup activation、policy materialization 與 app assembly
 - `tools/*` 都依賴 `policy`
 - `policy` 依賴 `config` 提供的 limits 與 roots
 
@@ -371,6 +449,35 @@
 
 - 每一步都依賴前一步輸出的 artifacts
 - 這是一條 artifact-driven workflow，不是共享資料庫 workflow
+
+### PA-1 existing Git observation inventory surfaces
+
+- Git observation owners：
+  - `repoVisibilityPack.ts#runGitCommand`
+  - `repoVisibilityPack.ts#collectRepoTruth`
+  - `reviewPackExport.ts#execGit`
+  - `reviewPackExport.ts#collectRepoTruth`
+- supporting CLIs：
+  - `repoVisibilityPackCli.ts`
+  - `reviewPackExportCli.ts`
+- regression surfaces：
+  - `tests/orchestrator.repoVisibilityPack.test.ts`
+  - `tests/orchestrator.reviewPackExport.test.ts`
+- declared scope validator：`executionGate.ts#validateAllowedFiles`，只驗
+  approval artifact，不是 Git owner 或 live-diff enforcement
+- handoff consumer：`codexHandoffCompiler.ts`，不是 live-truth owner
+- visibility consumer：`console/level1ReadonlyViewer.ts`，不是 authority owner
+
+PA-1 必須先 inventory command、root/cwd、failure、branch、output、redaction 與
+freshness semantics，再決定 canonical owner；implementation 未被本文件預先授權。
+
+### Codebase-memory structural index
+
+`.codebase-memory/artifact.json` 與 `.codebase-memory/graph.db.zst` 是 derived
+structural index，可用於 owner candidate、caller/callee 與 impact candidate
+discovery。Graph 不是 canonical authority；任何結論都必須由 direct source、
+current tests 與 canonical contracts 確認，並檢查 indexed commit、timestamp 與
+project provenance。
 
 ## 明確不屬於模組的一些項目
 
@@ -391,3 +498,127 @@
 - 若只是本機啟停、Cloudflare、腳本包裝，應歸入「部署 / 本機運維輔助模組」
 
 若未來模組數量再增加，應同步更新 `PROJECT_CONTEXT.md` 的高層描述與本文件的責任對照，避免兩份文件漂移。
+
+## PA-1 shared readonly Git observation implementation delta
+
+Status: `IMPLEMENTED_VERIFIED_LOCAL_UNCOMMITTED`.
+
+This additive PA-1 delta records the implementation that followed the
+review-first inventory above. It does not rewrite or reattribute the earlier
+PA-0 inventory evidence.
+
+### Canonical owners
+
+- `src/orchestrator/readonlyGitObservation.ts`
+  - owns the sanitized Git process envelope, native executable acceptance,
+    success-only capability probe cache, exact-root preflight, bounded command
+    runner, raw-byte parsers, commit anchors, and normalized snapshot
+- `src/orchestrator/readonlyGitMarkdownProjection.ts`
+  - owns the one-way Markdown projection, snapshot-wide pathname display
+    collision handling, role-specific byte tags, and incomplete/invalid
+    section presentation
+
+Raw pathname bytes in the normalized snapshot remain canonical identity.
+Markdown pathname text and byte tags are non-authoritative display output.
+
+### Integration owners and consumers
+
+- `src/orchestrator/repoVisibilityPack.ts` consumes the shared snapshot and
+  projection; it no longer executes Git or parses Git text output locally
+- `src/orchestrator/reviewPackExport.ts` consumes the same shared snapshot and
+  projection; it no longer executes Git or parses Git text output locally
+- `src/orchestrator/reviewPackExportCli.ts` requires an explicit `--root`
+  repository top-level and forwards it to the exporter
+- `src/console/level1ReadonlyViewer.ts` remains a visibility consumer, not a
+  Git owner or repository authority
+
+### Regression surfaces
+
+- `tests/orchestrator.readonlyGitObservation.test.ts`
+- `tests/orchestrator.readonlyGitMarkdownProjection.test.ts`
+- `tests/orchestrator.repoVisibilityPack.test.ts`
+- `tests/orchestrator.reviewPackExport.test.ts`
+- `tests/level1ReadonlyViewer.test.ts`
+
+Phase A closeout evidence: `npm run check` passed, `npm test` passed with
+228 of 228 tests, and `git diff --check` passed. No public MCP Git tool or Git
+mutation owner was added.
+
+## External repository: PlanLoopExtension
+
+PlanLoopExtension is tracked here only as an external companion repository
+status record. It is not a module inside PlanLoopMCP.
+
+- repository: `SaiHoninbo/PlanLoopExtension`
+- current aligned commit: `2545bc2f16dd3f55a54f012c0ade1c00632b193e`
+- current closed gate: `PLANLOOP_EXTENSION_GATE_2_SAFE_COLLAPSE_CLOSED_REMOTE_ALIGNED`
+
+Module responsibility split:
+
+- PlanLoopMCP owns governance artifacts, approval boundaries, repo truth
+  handoff, and evidence contracts.
+- PlanLoopExtension owns Chrome/ChatGPT page interaction for the safe-collapse
+  browser module.
+- A future Execution Companion or local bridge would own constrained execution
+  transport only after a separate contract gate.
+
+The Extension benchmark closeout is not a PlanLoopMCP Agent Acceleration
+Quality sample, token-savings sample, or MCP runtime benchmark.
+
+## Local Reader productization lane
+
+`PLANLOOP_LOCAL_READER` is a future productization lane built around the
+existing readonly Filesystem MCP modules. It is not a new filesystem policy,
+not an executor, and not an orchestrator submodule.
+
+### Existing runtime owners retained
+
+- `src/config.ts` owns CLI and environment configuration.
+- `src/deviceRepoMappings.ts`, `src/localRootApprovals.ts`, and
+  `src/startupRootActivation.ts` own device-local proposal and startup-only
+  root approval activation.
+- `src/policy.ts` remains the sole path, realpath, symlink, deny-pattern, and
+  read-safety owner.
+- `src/tools/listDir.ts`, `src/tools/readFile.ts`, and
+  `src/tools/searchText.ts` remain the sole public readonly tool owners.
+- `src/index.ts` and `src/status.ts` remain the HTTP/MCP lifecycle and status
+  assembly owners.
+
+No source relocation or duplicate policy is authorized by the LR0 contract.
+
+### Future productization ownership
+
+The planned `apps/planloop-local-reader-macos/` surface may own SwiftUI UI,
+local lifecycle requests, local approval presentation, Keychain-backed local
+installation identity, and diagnostics. It must not read user files directly.
+
+Logical package boundaries such as `readonly-mcp-runtime`,
+`tunnel-connector`, and `device-enrollment-contracts` are planning boundaries;
+they do not authorize package creation or source duplication during LR0.
+
+### Staged integration surfaces
+
+- LR1 uses local runtime lifecycle plus `/mcp`, `/health`, and `/status`.
+- LR1 local revoke stops the managed runtime and requires approval
+  revalidation on the next start.
+- LR1.5 covers reproducible local bundling and unsigned/ad-hoc install smoke.
+- LR2 covers formal macOS signing, notarization, DMG, and clean-Mac install.
+- LR3 covers authenticated remote readonly access, device/workspace binding,
+  and remote revoke.
+
+Cloudflare Tunnel is a reachability helper, not an authorization owner. Cloud
+metadata must not include absolute local paths, file content, full listings, or
+raw credentials. Local Reader does not depend on B1 or the Codex execution
+lane.
+
+### Local Reader status projection
+
+```yaml
+Local_Reader:
+  LR0:
+    state: PASS_CLOSED
+  LR1:
+    state: READY_NOT_AUTHORIZED
+    implementation_authorized: false
+    app_scaffold_created: false
+```
