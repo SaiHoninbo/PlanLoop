@@ -1,0 +1,67 @@
+import { describe, expect, it } from "vitest";
+import { JSDOM } from "jsdom";
+import { createSettingsDefaults } from "../../src/shared/settingsDefaults.js";
+import { readSettingsDrawer, renderSettingsDrawer } from "../../src/ui/settingsFormController.js";
+
+describe("settings drawer controller", () => {
+  it("renders and reads shared performance and toolbar settings", () => {
+    const document = new JSDOM(`<form>
+      <input name="retainedMessages" />
+      <input name="collapseThreshold" />
+      <input name="mutationDebounceMs" />
+      <input name="skipWhileStreaming" type="checkbox" />
+      <input name="safeCollapseEnabled" type="checkbox" />
+      <input name="diagnosticsEnabled" type="checkbox" />
+      <input name="replyToolbarCollapsed" type="checkbox" />
+      <input name="composerToolbarCollapsed" type="checkbox" />
+    </form>`).window.document;
+    const form = document.querySelector<HTMLFormElement>("form")!;
+    const settings = createSettingsDefaults({ retainedMessages: 40, quickActionToolbarCollapse: { reply: true, composer: false } });
+
+    renderSettingsDrawer(form, settings);
+    expect((form.elements.namedItem("retainedMessages") as HTMLInputElement).value).toBe("40");
+    expect((form.elements.namedItem("replyToolbarCollapsed") as HTMLInputElement).checked).toBe(true);
+
+    (form.elements.namedItem("retainedMessages") as HTMLInputElement).value = "25";
+    (form.elements.namedItem("composerToolbarCollapsed") as HTMLInputElement).checked = true;
+    expect(readSettingsDrawer(form, settings)).toMatchObject({
+      retainedMessages: 25,
+      quickActionToolbarCollapse: { reply: true, composer: true },
+    });
+  });
+
+  it("renders and reads quick-action CRUD fields and pinned preview length", () => {
+    const document = new JSDOM(`<form>
+      <input name="retainedMessages" />
+      <input name="collapseThreshold" />
+      <input name="mutationDebounceMs" />
+      <input name="pinnedPreviewLength" />
+      <input name="skipWhileStreaming" type="checkbox" />
+      <input name="safeCollapseEnabled" type="checkbox" />
+      <input name="diagnosticsEnabled" type="checkbox" />
+      <input name="replyToolbarCollapsed" type="checkbox" />
+      <input name="composerToolbarCollapsed" type="checkbox" />
+      <span id="sidepanel-quick-action-count"></span>
+      <div id="sidepanel-quick-actions-list"></div>
+    </form>`).window.document;
+    const form = document.querySelector<HTMLFormElement>("form")!;
+    const settings = createSettingsDefaults({
+      pinnedPreviewLength: 180,
+      quickActions: [{ id: "a", label: "摘要", prompt: "整理重點", enabled: true, clickMode: "send" }],
+    });
+
+    renderSettingsDrawer(form, settings);
+    expect(form.querySelectorAll(".quick-action-editor")).toHaveLength(1);
+    expect((form.elements.namedItem("pinnedPreviewLength") as HTMLInputElement).value).toBe("180");
+
+    (form.elements.namedItem("pinnedPreviewLength") as HTMLInputElement).value = "220";
+    const label = form.querySelector<HTMLInputElement>('[data-field="label"]')!;
+    label.value = "重答";
+    const mode = form.querySelector<HTMLSelectElement>('[data-field="clickMode"]')!;
+    mode.value = "fill";
+    expect(readSettingsDrawer(form, settings)).toMatchObject({
+      pinnedPreviewLength: 220,
+      quickActions: [{ id: "a", label: "重答", clickMode: "fill", enabled: true }],
+    });
+  });
+});

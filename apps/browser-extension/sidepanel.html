@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="zh-Hant">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>PlanLoop 對話面板</title>
+  </head>
+  <body>
+    <main class="sidepanel-shell">
+      <header class="panel-header">
+        <div>
+          <p class="eyebrow">PLANLOOP</p>
+          <h1>對話導航</h1>
+          <p id="context-label" class="context-label">正在連線目前分頁…</p>
+        </div>
+      </header>
+
+      <nav class="panel-tabs" role="tablist" aria-label="PlanLoop 功能頁籤">
+        <button id="conversation-tab" class="panel-tab" data-panel-tab="conversation" type="button" role="tab" aria-selected="true" aria-controls="conversation-panel">對話</button>
+        <button id="settings-tab" class="panel-tab" data-panel-tab="settings" type="button" role="tab" aria-selected="false" aria-controls="settings-panel">效能設定</button>
+        <button id="quick-actions-tab" class="panel-tab" data-panel-tab="quick-actions" type="button" role="tab" aria-selected="false" aria-controls="quick-actions-panel">快速鈕</button>
+      </nav>
+
+      <section id="conversation-panel" class="panel-tab-panel conversation-panel" role="tabpanel" aria-labelledby="conversation-tab">
+        <section class="panel-section pinned-section" aria-labelledby="pinned-heading">
+          <div class="section-heading">
+            <h2 id="pinned-heading">稍後查看 <span id="pinned-count">0 / 10</span></h2>
+            <button id="clear-pins" type="button" class="text-button">清除收藏</button>
+          </div>
+          <p class="section-note">點擊收藏項目即可回到原本的 GPT 回覆；收藏內容不會被安全折疊隱藏。</p>
+          <div id="pinned-list" class="pinned-list"><p class="empty-state">滑過 GPT 回覆後按收藏，收藏內容會出現在這裡。</p></div>
+        </section>
+
+        <div class="jump-controls" aria-label="快速跳轉">
+          <button id="jump-earliest" type="button" class="secondary">最早</button>
+          <button id="jump-latest" type="button" class="secondary">最新</button>
+        </div>
+
+        <section class="panel-section conversation-section" aria-labelledby="conversation-heading">
+          <div class="section-heading">
+            <h2 id="conversation-heading" tabindex="-1">已載入節點</h2>
+            <span id="node-count" class="count-badge">0</span>
+          </div>
+          <p class="conversation-hint">顯示 ChatGPT 目前已掛載的節點；滑動後若有新節點，會自動同步。</p>
+          <div id="conversation-list" class="conversation-list" role="list"></div>
+        </section>
+      </section>
+
+      <form id="sidepanel-settings-form" class="settings-surface" hidden>
+        <h2 id="performance-heading" tabindex="-1">效能設定</h2>
+        <section id="settings-panel" class="panel-tab-panel settings-panel" role="tabpanel" aria-labelledby="settings-tab">
+          <section class="setting-group">
+            <h2>折疊範圍</h2>
+            <label class="setting-row">
+              <span>
+                <strong>保留最新訊息數</strong>
+                <small>保留在畫面上的最新訊息；數字越小，長對話越省資源。</small>
+              </span>
+              <input id="retainedMessages" name="retainedMessages" type="number" min="0" max="200" step="1" />
+            </label>
+            <label class="setting-row">
+              <span>
+                <strong>開始折疊門檻</strong>
+                <small>訊息數低於此值時不會啟動折疊。</small>
+              </span>
+              <input id="collapseThreshold" name="collapseThreshold" type="number" min="0" max="1000" step="1" />
+            </label>
+          </section>
+
+          <section class="setting-group">
+            <h2>更新節流</h2>
+            <label class="setting-row">
+              <span>
+                <strong>DOM 變化延遲（毫秒）</strong>
+                <small>最後一次 DOM 變化後等待多久再檢查；數字越大越省 CPU，但反應較慢。</small>
+              </span>
+              <input id="mutationDebounceMs" name="mutationDebounceMs" type="number" min="0" max="5000" step="50" />
+            </label>
+            <label class="check-row">
+              <input id="skipWhileStreaming" name="skipWhileStreaming" type="checkbox" />
+              <span><strong>回答串流中暫停檢查</strong><small>建議開啟，避免 ChatGPT 生成回答時反覆掃描頁面。</small></span>
+            </label>
+          </section>
+
+          <section class="setting-group">
+            <h2>功能與診斷</h2>
+            <label class="check-row">
+              <input id="safeCollapseEnabled" name="safeCollapseEnabled" type="checkbox" />
+              <span><strong>啟用安全折疊</strong><small>關閉後不會折疊訊息；重新整理 ChatGPT 分頁後生效。</small></span>
+            </label>
+            <label class="check-row">
+              <input id="diagnosticsEnabled" name="diagnosticsEnabled" type="checkbox" />
+              <span><strong>開啟診斷資訊</strong><small>在頁面診斷 marker 中記錄 observer 次數與耗時。</small></span>
+            </label>
+            <label class="setting-row">
+              <span>
+                <strong>稍後查看預覽長度</strong>
+                <small>收藏回覆在「稍後查看」中的文字長度。</small>
+              </span>
+              <input id="pinnedPreviewLength" name="pinnedPreviewLength" type="number" min="40" max="300" step="10" />
+            </label>
+          </section>
+
+          <section class="setting-group">
+            <h2>快速鈕顯示</h2>
+            <label class="check-row">
+              <input id="replyToolbarCollapsed" name="replyToolbarCollapsed" type="checkbox" />
+              <span><strong>收合回覆快速鈕</strong><small>隱藏回覆下方的快速鈕列，需要時再展開。</small></span>
+            </label>
+            <label class="check-row">
+              <input id="composerToolbarCollapsed" name="composerToolbarCollapsed" type="checkbox" />
+              <span><strong>收合輸入框快速鈕</strong><small>隱藏輸入框上方的快速鈕列，需要時再展開。</small></span>
+            </label>
+          </section>
+        </section>
+
+        <section id="quick-actions-panel" class="panel-tab-panel quick-actions-panel" role="tabpanel" aria-labelledby="quick-actions-tab" hidden>
+          <div class="section-heading">
+            <div>
+              <h2 id="quick-actions-heading" tabindex="-1">快速鈕管理</h2>
+              <p class="section-note">按文字插入到游標；沒有游標時加到內容最後。右側「↵」會插入後送出。</p>
+            </div>
+            <span id="sidepanel-quick-action-count" class="count-badge">0 / 24</span>
+          </div>
+
+          <div class="template-pack-controls">
+            <label class="setting-row select-row">
+              <span>
+                <strong>部門快速鈕範本</strong>
+                <small>選擇一組範本，快速建立適合該工作情境的快捷鈕。</small>
+              </span>
+              <select id="sidepanel-template-pack" name="quickActionTemplatePack" aria-label="部門快速鈕範本"></select>
+            </label>
+            <div class="quick-actions-toolbar template-pack-actions">
+              <button id="sidepanel-template-replace" data-sidepanel-action="template-replace" type="button" class="secondary">套用並取代</button>
+              <button id="sidepanel-template-append" data-sidepanel-action="template-append" type="button" class="secondary">套用並附加</button>
+            </div>
+          </div>
+
+          <div class="quick-actions-toolbar panel-actions">
+            <button id="sidepanel-add-quick-action" data-sidepanel-action="add-quick-action" type="button" class="secondary">新增快速鈕</button>
+            <button id="sidepanel-reset-quick-actions" data-sidepanel-action="reset-quick-actions" type="button" class="secondary">恢復預設</button>
+            <button id="sidepanel-reset-all" data-sidepanel-action="reset-all" type="button" class="secondary">恢復全部設定</button>
+          </div>
+          <div id="sidepanel-quick-actions-list" class="quick-actions-list"></div>
+          <p id="quick-actions-summary" class="section-note"></p>
+        </section>
+
+        <div class="settings-actions">
+          <button type="submit">儲存設定</button>
+          <button type="button" class="secondary" data-panel-tab-target="conversation">返回對話</button>
+        </div>
+        <p id="settings-status" class="status" role="status" aria-live="polite"></p>
+      </form>
+    </main>
+    <script type="module" src="./src/sidepanel/sidepanel.ts"></script>
+  </body>
+</html>

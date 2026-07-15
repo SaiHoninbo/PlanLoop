@@ -1,0 +1,485 @@
+[data-planloop-companion-collapsed-v1="true"] {
+  display: none !important;
+}
+
+[data-planloop-companion-restore-control-v1][hidden] {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 2147483647;
+  display: block !important;
+  max-width: min(360px, calc(100vw - 32px));
+  padding: 12px;
+  border: 1px solid CanvasText;
+  border-radius: 10px;
+  background: Canvas;
+  color: CanvasText;
+  font: 14px system-ui, sans-serif;
+}
+
+[data-planloop-companion-restore-control-v1] p {
+  margin: 0 0 8px;
+  white-space: pre-line;
+}
+
+[data-planloop-companion-restore-control-v1] button {
+  padding: 6px 10px;
+  border: 1px solid CanvasText;
+  border-radius: 6px;
+  background: ButtonFace;
+  color: ButtonText;
+  cursor: pointer;
+}
+
+:root {
+  --planloop-accent: #2563eb;
+  --planloop-accent-soft: color-mix(in srgb, var(--planloop-accent) 14%, Canvas);
+  --planloop-glass-surface: color-mix(in srgb, Canvas 42%, transparent);
+  --planloop-glass-shadow:
+    0 10px 18px rgb(15 23 42 / 11%),
+    0 2px 5px rgb(15 23 42 / 7%),
+    inset 0 1px 0 rgb(255 255 255 / 72%);
+  --planloop-glass-hover-shadow:
+    0 14px 26px rgb(15 23 42 / 15%),
+    0 3px 8px rgb(15 23 42 / 9%),
+    inset 0 1px 0 rgb(255 255 255 / 84%);
+  --planloop-radius-sm: 8px;
+  --planloop-radius-md: 12px;
+  --planloop-focus-ring: 0 0 0 3px color-mix(in srgb, var(--planloop-accent) 24%, transparent);
+}
+
+[data-planloop-quick-actions="true"] {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: 7px;
+  row-gap: 7px;
+  margin: 12px 0 4px;
+  padding: 8px 0;
+  border-top: 1px solid color-mix(in srgb, CanvasText 16%, transparent);
+  color: CanvasText;
+  font: 13px system-ui, sans-serif;
+}
+
+[data-planloop-quick-action-location="composer"] {
+  margin: 8px 0 10px;
+  padding: 8px 0;
+  border-top: 0;
+  border-bottom: 1px solid color-mix(in srgb, CanvasText 16%, transparent);
+}
+
+.planloop-quick-action-header {
+  flex: 1 0 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 30px;
+  padding: 0 2px 6px;
+}
+
+.planloop-quick-action-title {
+  color: color-mix(in srgb, CanvasText 62%, transparent);
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.planloop-quick-action-collapse {
+  position: relative;
+  z-index: 0;
+  align-self: center;
+  min-width: 32px;
+  min-height: 30px;
+  padding: 3px 8px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--planloop-glass-surface);
+  color: color-mix(in srgb, CanvasText 64%, transparent);
+  cursor: pointer;
+  font: 15px system-ui, sans-serif;
+  line-height: 1.2;
+  box-shadow: var(--planloop-glass-shadow);
+  isolation: isolate;
+  -webkit-backdrop-filter: blur(1px) saturate(1.08);
+  backdrop-filter: blur(1px) saturate(1.08);
+  transition: transform 160ms ease, box-shadow 160ms ease;
+}
+
+.planloop-quick-action-content {
+  display: contents;
+}
+
+.planloop-quick-action-content[hidden] {
+  display: none;
+}
+
+.planloop-quick-action-group {
+  position: relative;
+  display: inline-flex;
+  align-items: stretch;
+  overflow: hidden;
+  z-index: 0;
+  border: 0;
+  border-radius: 999px;
+  background: var(--planloop-glass-surface);
+  box-shadow: var(--planloop-glass-shadow);
+  isolation: isolate;
+  -webkit-backdrop-filter: blur(1px) saturate(1.08);
+  backdrop-filter: blur(1px) saturate(1.08);
+  transition: transform 160ms ease, box-shadow 160ms ease;
+}
+
+.planloop-quick-action-group::before,
+.planloop-quick-action-collapse::before,
+[data-planloop-pin-control="true"]::before {
+  position: absolute;
+  z-index: 0;
+  inset: 0;
+  padding: 1px;
+  border-radius: inherit;
+  background: linear-gradient(135deg, rgb(255 255 255 / 78%), rgb(255 255 255 / 28%) 34%, rgb(15 23 42 / 4%) 72%, rgb(15 23 42 / 12%));
+  content: "";
+  pointer-events: none;
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+}
+
+.planloop-quick-action-group:hover,
+.planloop-quick-action-group:focus-within,
+.planloop-quick-action-collapse:hover,
+[data-planloop-pin-control="true"]:hover {
+  box-shadow: var(--planloop-glass-hover-shadow);
+  -webkit-backdrop-filter: blur(3px) saturate(1.12);
+  backdrop-filter: blur(3px) saturate(1.12);
+  transform: translateY(-1px) scale(1.015);
+}
+
+.planloop-quick-action-group:hover::before,
+.planloop-quick-action-group:focus-within::before,
+.planloop-quick-action-collapse:hover::before,
+[data-planloop-pin-control="true"]:hover::before {
+  background: linear-gradient(135deg, rgb(255 255 255 / 92%), rgb(255 255 255 / 42%) 34%, rgb(15 23 42 / 7%) 72%, rgb(15 23 42 / 18%));
+}
+
+[data-planloop-quick-actions="true"] button {
+  color: CanvasText;
+  cursor: pointer;
+  font: 13px system-ui, sans-serif;
+}
+
+.planloop-quick-action-main {
+  position: relative;
+  z-index: 1;
+  padding: 7px 10px;
+  border: 0;
+  border-right: 1px solid color-mix(in srgb, CanvasText 11%, transparent);
+  background: transparent;
+  color: CanvasText !important;
+  min-width: 3.5em;
+  cursor: pointer !important;
+  font-weight: 600;
+}
+
+.planloop-quick-action-mode {
+  position: relative;
+  z-index: 1;
+  min-width: 25px;
+  padding: 5px 5px;
+  border: 0;
+  background: transparent;
+  color: color-mix(in srgb, CanvasText 64%, transparent) !important;
+  cursor: pointer;
+  font-size: 14px;
+  line-height: 1;
+  font-weight: 600;
+}
+
+.planloop-quick-action-mode:last-child {
+  border-left: 0;
+}
+
+.planloop-quick-action-main:hover,
+.planloop-quick-action-collapse:hover,
+.planloop-quick-action-mode:hover {
+  background: color-mix(in srgb, CanvasText 6%, transparent);
+}
+
+.planloop-quick-action-main:active,
+.planloop-quick-action-mode:active,
+.planloop-quick-action-collapse:active,
+[data-planloop-pin-control="true"]:active {
+  background: color-mix(in srgb, CanvasText 12%, transparent);
+  transform: translateY(0) scale(.99);
+}
+
+.planloop-quick-action-mode:disabled {
+  cursor: not-allowed;
+  opacity: .45;
+}
+
+
+[data-planloop-quick-actions="true"] button:focus-visible {
+  outline: 2px solid var(--planloop-accent);
+  outline-offset: -2px;
+  box-shadow: var(--planloop-focus-ring);
+}
+
+[data-planloop-pin-control="true"] {
+  position: relative;
+  z-index: 0;
+  padding: 7px 12px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--planloop-glass-surface);
+  color: CanvasText;
+  cursor: pointer;
+  font: 13px system-ui, sans-serif;
+  box-shadow: var(--planloop-glass-shadow);
+  isolation: isolate;
+  -webkit-backdrop-filter: blur(1px) saturate(1.08);
+  backdrop-filter: blur(1px) saturate(1.08);
+  transition: transform 160ms ease, box-shadow 160ms ease;
+}
+
+[data-planloop-pin-control="true"]:hover {
+  color: CanvasText;
+}
+
+[data-planloop-pin-control="true"] {
+  position: fixed;
+  z-index: 2147483646;
+  box-shadow: var(--planloop-glass-shadow);
+}
+
+[data-planloop-pin-control="true"][disabled] {
+  cursor: not-allowed;
+  opacity: .55;
+}
+
+[data-planloop-pinned="true"] {
+  outline: 2px solid color-mix(in srgb, var(--planloop-accent) 48%, transparent);
+  outline-offset: 2px;
+}
+
+[data-planloop-transient-status="true"] {
+  position: fixed;
+  right: 18px;
+  bottom: 18px;
+  z-index: 2147483647;
+  max-width: min(360px, calc(100vw - 36px));
+  padding: 9px 12px;
+  border: 1px solid color-mix(in srgb, var(--planloop-accent) 28%, CanvasText 18%);
+  border-radius: 8px;
+  background: Canvas;
+  color: CanvasText;
+  box-shadow: 0 10px 24px rgb(15 23 42 / 16%);
+  font: 12px/1.45 system-ui, sans-serif;
+}
+
+[data-planloop-transient-status="true"][data-tone="error"] {
+  border-color: #dc2626;
+}
+
+/* Native Rail Lite: only hover feedback is extension-owned. Native marker
+   geometry, order, active visual, and background remain untouched. */
+[data-planloop-native-conversation-track="true"] [data-planloop-rail-button="true"][data-planloop-hover-distance] {
+  scale: var(--planloop-rail-hover-scale, 1) 1;
+  opacity: var(--planloop-rail-hover-opacity, 1);
+  transition: scale 150ms ease, opacity 150ms ease;
+}
+
+[data-planloop-rail-preview="true"] {
+  position: fixed;
+  z-index: 2147483645;
+  display: flex;
+  width: min(320px, calc(100vw - 24px));
+  max-height: min(420px, calc(100vh - 24px));
+  flex-direction: column;
+  gap: 7px;
+  overflow: hidden;
+  pointer-events: none;
+  user-select: none;
+}
+
+/* When a native marker exposes a stable message target, the PlanLoop
+   five-card overlay is the focused preview surface. Hide only the native
+   tooltip opened for that rail; unrelated ChatGPT tooltips remain untouched. */
+[data-planloop-native-preview-suppressed="true"] {
+  display: none !important;
+  visibility: hidden !important;
+  pointer-events: none !important;
+}
+
+[data-planloop-rail-preview="true"][hidden],
+[data-planloop-preview-card="true"][hidden] {
+  display: none !important;
+}
+
+[data-planloop-preview-card="true"] {
+  min-height: 46px;
+  max-height: 132px;
+  padding: 10px 12px;
+  overflow: hidden;
+  border: 1px solid color-mix(in srgb, CanvasText 14%, transparent);
+  border-radius: 16px;
+  box-shadow: 0 10px 24px rgb(15 23 42 / 12%);
+  color: CanvasText;
+  font: 13px/1.4 system-ui, sans-serif;
+}
+
+[data-planloop-preview-card="true"][data-role="assistant"] {
+  align-self: flex-start;
+  background: color-mix(in srgb, #ddd6fe 72%, Canvas);
+}
+
+[data-planloop-preview-card="true"][data-role="user"] {
+  align-self: flex-end;
+  background: color-mix(in srgb, #d1fae5 72%, Canvas);
+}
+
+[data-planloop-preview-card="true"] [data-planloop-preview-header] {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 4px;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+[data-planloop-preview-card="true"][data-role="assistant"] [data-planloop-preview-header] {
+  color: #5b5ce2;
+}
+
+[data-planloop-preview-card="true"][data-role="user"] [data-planloop-preview-header] {
+  justify-content: flex-end;
+  color: #087f70;
+}
+
+[data-planloop-preview-card="true"] [data-planloop-preview-text] {
+  margin: 0;
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 4;
+  white-space: normal;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .planloop-quick-action-group,
+  .planloop-quick-action-collapse,
+  [data-planloop-pin-control="true"] {
+    transition: none;
+  }
+
+  .planloop-quick-action-group:hover,
+  .planloop-quick-action-group:focus-within,
+  .planloop-quick-action-collapse:hover,
+  [data-planloop-pin-control="true"]:hover,
+  .planloop-quick-action-main:active,
+  .planloop-quick-action-mode:active,
+  .planloop-quick-action-collapse:active,
+  [data-planloop-pin-control="true"]:active {
+    transform: none;
+  }
+
+  [data-planloop-native-conversation-track="true"] [data-planloop-rail-button="true"][data-planloop-hover-distance] {
+    transition: none;
+  }
+}
+
+[data-planloop-floating-logo] {
+  position: fixed;
+  z-index: 2147483646;
+  box-sizing: border-box;
+  width: 68px;
+  height: 68px;
+  padding: 0;
+  appearance: none;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  box-shadow:
+    0 10px 22px rgb(15 23 42 / 10%),
+    0 2px 6px rgb(15 23 42 / 6%);
+  cursor: grab;
+  font-size: 0;
+  isolation: isolate;
+  line-height: 0;
+  -webkit-backdrop-filter: blur(1px) saturate(1.08);
+  backdrop-filter: blur(1px) saturate(1.08);
+  overflow: visible;
+  touch-action: none;
+  transition: transform 160ms ease, box-shadow 160ms ease;
+  user-select: none;
+  will-change: transform;
+}
+
+[data-planloop-floating-logo] .planloop-floating-logo__icon {
+  position: relative;
+  z-index: 2;
+  display: block;
+  width: 32px;
+  height: 32px;
+  background-position: center;
+  background-repeat: no-repeat;
+  background-size: 32px 32px;
+  pointer-events: none;
+}
+
+[data-planloop-floating-logo]::before {
+  position: absolute;
+  z-index: 1;
+  inset: 0;
+  padding: 1px;
+  border-radius: inherit;
+  background: linear-gradient(135deg, rgb(255 255 255 / 36%), rgb(255 255 255 / 7%) 34%, rgb(15 23 42 / 8%) 72%, rgb(15 23 42 / 28%));
+  content: "";
+  pointer-events: none;
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+}
+
+[data-planloop-floating-logo]:hover,
+[data-planloop-floating-logo]:active {
+  box-shadow:
+    0 16px 32px rgb(15 23 42 / 18%),
+    0 3px 9px rgb(15 23 42 / 11%);
+  -webkit-backdrop-filter: blur(3px) saturate(1.12);
+  backdrop-filter: blur(3px) saturate(1.12);
+  transform: translateY(-1px) scale(1.025);
+}
+
+[data-planloop-floating-logo]:hover::before,
+[data-planloop-floating-logo]:active::before {
+  background: linear-gradient(135deg, rgb(255 255 255 / 62%), rgb(255 255 255 / 12%) 34%, rgb(15 23 42 / 14%) 72%, rgb(15 23 42 / 42%));
+}
+
+[data-planloop-floating-logo][data-planloop-panel-open="true"] {
+  box-shadow:
+    0 0 0 2px color-mix(in srgb, var(--planloop-accent) 30%, transparent),
+    0 12px 26px color-mix(in srgb, var(--planloop-accent) 24%, transparent),
+    0 3px 9px rgb(15 23 42 / 11%);
+}
+
+[data-planloop-floating-logo][data-planloop-panel-open="true"]::before {
+  background: linear-gradient(135deg, color-mix(in srgb, var(--planloop-accent) 58%, white), color-mix(in srgb, var(--planloop-accent) 20%, white) 52%, color-mix(in srgb, var(--planloop-accent) 46%, #111827));
+}
+
+[data-planloop-floating-logo]:focus-visible {
+  outline: 0;
+  box-shadow: var(--planloop-focus-ring), 0 10px 22px rgb(15 23 42 / 10%);
+}
+
+[data-planloop-floating-logo]:active {
+  cursor: grabbing;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-planloop-floating-logo] {
+    transition: none;
+  }
+}
