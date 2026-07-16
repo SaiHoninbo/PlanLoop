@@ -37,7 +37,9 @@ not a third commercial product.
   `6f2607eb49b20234d531186d804a99f1806d05bd`
 - Imported tree `5c9bcdf008cc51b02cb71d3859329183bf30fb9f`; 82 source commits preserved
 - PlanLoopMCP source working-tree changes were not imported
-- PlanLoopMCP local import is closed; remote alignment remains pending
+- PlanLoopMCP local import is closed; remote alignment is verified and aligned
+  with `https://github.com/SaiHoninbo/PlanLoop.git` at
+  `e44e468141a6372aa501d5cf88ad3ff92ffdc79a`
 - Cloud, Desktop, and Codex Companion implementation sources remain unconfirmed
 - No shared contract is canonical yet
 - Pixiu full-repository import remains forbidden

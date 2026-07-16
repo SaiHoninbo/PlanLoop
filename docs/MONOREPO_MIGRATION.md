@@ -42,7 +42,9 @@ history_preserved: true
 history_count: 82
 working_tree_included: false
 local_import: CLOSED
-remote_alignment: PENDING_REMOTE_CONFIGURATION_AND_PUSH_GATE
+remote_alignment: VERIFIED_AND_ALIGNED
+target_remote: https://github.com/SaiHoninbo/PlanLoop.git
+aligned_head: e44e468141a6372aa501d5cf88ad3ff92ffdc79a
 
 current_source_boundary:
   preserved_as_history: true
@@ -94,7 +96,9 @@ planloop_mcp_import:
   history_count: 82
   working_tree_included: false
   local_import: CLOSED
-  remote_alignment: PENDING_REMOTE_CONFIGURATION_AND_PUSH_GATE
+  remote_alignment: VERIFIED_AND_ALIGNED
+  target_remote: https://github.com/SaiHoninbo/PlanLoop.git
+  aligned_head: e44e468141a6372aa501d5cf88ad3ff92ffdc79a
 ```
 
 ## Required import gate evidence
