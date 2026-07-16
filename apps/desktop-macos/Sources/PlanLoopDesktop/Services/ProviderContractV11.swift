@@ -1,0 +1,64 @@
+import CryptoKit
+import Foundation
+
+enum ProviderContractV11 {
+    static func canonicalBytes(domain: String, fields: [(String, String)]) -> Data {
+        var data = Data("PLANLOOP_\(domain)_V1.1\n".utf8)
+        for (name, value) in fields {
+            appendLengthPrefixed(name, to: &data)
+            appendLengthPrefixed(value, to: &data)
+        }
+        return data
+    }
+
+    static func deviceProofBytes(
+        organizationId: String,
+        workspaceId: String,
+        deviceId: String,
+        challengeId: String,
+        nonce: String,
+        issuedAt: String,
+    ) -> Data {
+        canonicalBytes(domain: "DEVICE_PROOF", fields: [
+            ("organization_id", organizationId),
+            ("workspace_id", workspaceId),
+            ("device_id", deviceId),
+            ("challenge_id", challengeId),
+            ("nonce", nonce),
+            ("issued_at", issuedAt),
+        ])
+    }
+
+    static func heartbeatBytes(
+        organizationId: String,
+        deviceId: String,
+        issuedAt: String,
+        nonce: String,
+        status: String,
+        runtimeVersion: String,
+    ) -> Data {
+        canonicalBytes(domain: "HEARTBEAT", fields: [
+            ("organization_id", organizationId),
+            ("device_id", deviceId),
+            ("issued_at", issuedAt),
+            ("nonce", nonce),
+            ("status", status),
+            ("runtime_version", runtimeVersion),
+        ])
+    }
+
+    private static func appendLengthPrefixed(_ value: String, to data: inout Data) {
+        let bytes = Data(value.utf8)
+        data.append(Data("\(bytes.count):".utf8))
+        data.append(bytes)
+    }
+}
+
+extension Data {
+    var base64URL: String {
+        base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+}

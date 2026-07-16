@@ -21,6 +21,12 @@ Cloudflare Tunnel 只提供 HTTPS reachability。GPT Web 的 PlanLoop MCP app �
 
 因此「Cloudflare Tunnel 已連線」與「GPT Web PlanLoop app 已授權」是兩個不同狀態。Desktop 只提供設定入口與狀態提示，不會偽造 GPT Web authorization。
 
+Desktop 對 PlanLoop Cloud 使用 public-native OAuth 2.0 Authorization Code +
+PKCE（S256）流程，透過 `ASWebAuthenticationSession` 完成登入；不保存
+client secret，也不把 ID token 當作 PlanLoop identity authority。Enrollment
+以 human access token 加 device-key signature 完成，背景 heartbeat 只使用
+Keychain-backed device proof，不要求 human bearer token。
+
 ## 建置與執行
 
 ```bash
