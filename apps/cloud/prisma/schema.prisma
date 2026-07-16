@@ -1,0 +1,184 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum MembershipStatus {
+  ACTIVE
+  INVITED
+  SUSPENDED
+  REVOKED
+}
+
+enum DeviceStatus {
+  PENDING
+  ACTIVE
+  INACTIVE
+  REVOKED
+}
+
+enum ProviderResolutionMode {
+  ISSUER_AUDIENCE_UNIQUE
+  ISSUER_AUDIENCE_TENANT_CLAIM
+}
+
+model User {
+  id          String       @id @default(uuid()) @db.Uuid
+  subjectHash String       @unique
+  createdAt   DateTime     @default(now())
+  updatedAt   DateTime     @updatedAt
+  memberships Membership[]
+  invitations Invitation[]
+  auditEvents  AuditEvent[]
+}
+
+model Organization {
+  id               String                        @id @default(uuid()) @db.Uuid
+  slug             String                        @unique
+  displayName      String
+  active           Boolean                       @default(true)
+  createdAt        DateTime                      @default(now())
+  updatedAt        DateTime                      @updatedAt
+  workspaces       Workspace[]
+  providerBindings OrganizationIdentityProvider[]
+  devices          Device[]
+  invitations      Invitation[]
+  auditEvents      AuditEvent[]
+}
+
+model Workspace {
+  id          String                    @id @default(uuid()) @db.Uuid
+  organizationId String                  @db.Uuid
+  slug        String
+  displayName String
+  active      Boolean                   @default(true)
+  createdAt   DateTime                  @default(now())
+  updatedAt   DateTime                  @updatedAt
+  organization Organization             @relation(fields: [organizationId], references: [id])
+  memberships Membership[]
+  devices     Device[]
+  challenges  EnrollmentChallenge[]
+  invitations Invitation[]
+  @@unique([organizationId, slug])
+  @@index([organizationId, active])
+}
+
+model Membership {
+  id          String           @id @default(uuid()) @db.Uuid
+  userId      String           @db.Uuid
+  workspaceId String           @db.Uuid
+  role        String
+  status      MembershipStatus @default(ACTIVE)
+  createdAt   DateTime         @default(now())
+  updatedAt   DateTime         @updatedAt
+  user        User             @relation(fields: [userId], references: [id])
+  workspace   Workspace        @relation(fields: [workspaceId], references: [id])
+  @@unique([userId, workspaceId])
+  @@index([workspaceId, status])
+}
+
+model Invitation {
+  id          String           @id @default(uuid()) @db.Uuid
+  organizationId String        @db.Uuid
+  workspaceId String           @db.Uuid
+  inviteeEmailHash String
+  invitedUserId String?        @db.Uuid
+  status      MembershipStatus @default(INVITED)
+  expiresAt   DateTime
+  acceptedAt  DateTime?
+  revokedAt   DateTime?
+  createdAt   DateTime         @default(now())
+  organization Organization    @relation(fields: [organizationId], references: [id])
+  workspace   Workspace        @relation(fields: [workspaceId], references: [id])
+  invitedUser User?            @relation(fields: [invitedUserId], references: [id])
+  @@index([workspaceId, status, expiresAt])
+}
+
+model OrganizationIdentityProvider {
+  id                         String                 @id @default(uuid()) @db.Uuid
+  organizationId             String                 @db.Uuid
+  normalizedIssuer           String
+  canonicalAudience          String
+  resolutionMode             ProviderResolutionMode
+  tenantClaimName            String?
+  canonicalTenantClaimValue  String?
+  jwksUri                    String
+  allowedAlgorithms          String[]
+  enabled                    Boolean                @default(true)
+  createdAt                  DateTime               @default(now())
+  updatedAt                  DateTime               @updatedAt
+  organization               Organization           @relation(fields: [organizationId], references: [id])
+  @@index([normalizedIssuer, canonicalAudience, enabled])
+  @@index([organizationId, enabled])
+}
+
+model Device {
+  id             String       @id @default(uuid()) @db.Uuid
+  organizationId String       @db.Uuid
+  workspaceId    String       @db.Uuid
+  publicKeyPem   String
+  status         DeviceStatus @default(PENDING)
+  lastHeartbeatAt DateTime?
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+  organization   Organization @relation(fields: [organizationId], references: [id])
+  workspace      Workspace    @relation(fields: [workspaceId], references: [id])
+  enrollments    DeviceEnrollment[]
+  heartbeats     Heartbeat[]
+  @@index([organizationId, workspaceId, status])
+}
+
+model EnrollmentChallenge {
+  id          String    @id @default(uuid()) @db.Uuid
+  workspaceId String    @db.Uuid
+  nonce       String    @unique
+  expiresAt   DateTime
+  consumedAt  DateTime?
+  createdAt   DateTime  @default(now())
+  workspace   Workspace @relation(fields: [workspaceId], references: [id])
+  enrollments DeviceEnrollment[]
+  @@index([workspaceId, expiresAt, consumedAt])
+}
+
+model DeviceEnrollment {
+  id          String              @id @default(uuid()) @db.Uuid
+  deviceId    String              @db.Uuid
+  challengeId String              @db.Uuid
+  approvedByUserId String?        @db.Uuid
+  createdAt   DateTime            @default(now())
+  device      Device              @relation(fields: [deviceId], references: [id])
+  challenge   EnrollmentChallenge @relation(fields: [challengeId], references: [id])
+  @@unique([deviceId, challengeId])
+}
+
+model Heartbeat {
+  id          String   @id @default(uuid()) @db.Uuid
+  deviceId    String   @db.Uuid
+  organizationId String @db.Uuid
+  issuedAt    DateTime
+  nonce       String
+  status      String
+  runtimeVersion String
+  receivedAt  DateTime @default(now())
+  device      Device   @relation(fields: [deviceId], references: [id])
+  @@unique([deviceId, nonce])
+  @@index([organizationId, receivedAt])
+}
+
+model AuditEvent {
+  id             String       @id @default(uuid()) @db.Uuid
+  organizationId String       @db.Uuid
+  actorUserId    String?      @db.Uuid
+  action         String
+  resourceType   String
+  resourceId     String?
+  metadata       Json
+  createdAt      DateTime     @default(now())
+  organization   Organization @relation(fields: [organizationId], references: [id])
+  actorUser      User?        @relation(fields: [actorUserId], references: [id])
+  @@index([organizationId, createdAt])
+}
