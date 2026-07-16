@@ -80,7 +80,7 @@ PlanLoopMCP source file is classified or disposed of by this document.
 | Source | Destination candidate | Current state |
 | --- | --- | --- |
 | PlanLoopMCP | `components/planloop-mcp` | `IMPORTED_COMMITTED_SNAPSHOT`; post-import boundary classification pending |
-| PlanLoopExtension | `apps/browser-extension` | `IMPORTED_COMMITTED_SNAPSHOT` |
+| PlanLoopExtension | `apps/browser-extension` | `RECONCILED_AND_COMMITTED` (1.0; temporal sync boundary recorded as unproven) |
 | Codex Companion | `runtimes/codex-companion` | `DEFER_SOURCE_REPOSITORY_NOT_CONFIRMED` |
 | macOS Desktop | `apps/desktop-macos` | `DEFER_SOURCE_REPOSITORY_NOT_CONFIRMED` |
 | PlanLoop Cloud | `apps/cloud` | `DEFER_SOURCE_REPOSITORY_NOT_CONFIRMED` |
@@ -92,6 +92,36 @@ browser_extension_import:
   source_tree_sha: b40d0254cb6ba8dfc026ac2feb3c14f0da4a676d
   history_preserved: true
   working_tree_included: false
+  followup_working_tree_sync:
+    date: 2026-07-16
+    source_release: 1.0
+    recorded_destination_state: WORKING_TREE_SYNCED_UNCOMMITTED
+    normalized_destination_state: WORKING_TREE_SYNC_APPLIED_UNREVIEWED
+    generated_outputs_included: false
+    destination_local_changes_preserved: true
+  post_sync_reconciliation:
+    review_date: 2026-07-17
+    result: PASS_CURRENT_CONTENT_RECONCILIATION_PROVEN
+    temporal_boundary: UNPROVEN_RECORDED_PROVENANCE_LIMITATION
+    source_missing_in_destination: 0
+    divergent_files_reviewed: 3
+    destination_only_items_reviewed: 10
+    both_deleted_paths_reviewed: 9
+    true_conflicts: 0
+    exact_hunk_repair: NOT_REQUIRED
+  verification:
+    npm_run_check: PASS
+    npm_test: PASS (29 files / 128 tests)
+    npm_run_build: PASS
+    npm_run_test_e2e: PASS (31 passed / 1 skipped)
+    git_diff_check: PASS
+  closeout:
+    result: RECONCILED_AND_COMMITTED
+    push: NOT_PERFORMED
+  asset_scope:
+    referenced_assets_included: 3
+    unreferenced_assets_excluded_and_preserved: 5
+    declarations_included: true
 ```
 
 ```yaml

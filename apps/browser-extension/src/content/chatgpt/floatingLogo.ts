@@ -1,4 +1,6 @@
-import floatingLogoIconUrl from "../../../assets/PlanLoop-Option-2-GPT-Web-256.png?inline";
+import floatingLogoLogoUrl from "../../../assets/planloop-apple-logo-transparent.png?inline";
+import floatingLogoIdleUrl from "../../../assets/planloop-apple-idle-particles-transparent.gif?inline";
+import floatingLogoPressUrl from "../../../assets/planloop-apple-press-particles-transparent.gif?inline";
 
 export interface FloatingLogoPosition {
   left: number;
@@ -17,9 +19,10 @@ export interface FloatingLogoHandle {
 }
 
 const LOGO_SELECTOR = "[data-planloop-floating-logo]";
-const LOGO_SIZE = 68;
+const LOGO_SIZE = 52;
 const SAFE_MARGIN = 12;
 const DRAG_THRESHOLD = 6;
+const PRESS_FEEDBACK_MS = 800;
 
 interface ViewportRect {
   left: number;
@@ -77,6 +80,8 @@ export function createFloatingLogo(
   let pointerStartY = 0;
   let offsetX = 0;
   let offsetY = 0;
+  let pressAssetTimer: number | undefined;
+  let pressFeedbackTimer: number | undefined;
 
   const setPanelOpen = (open: boolean): void => {
     button.dataset.planloopPanelOpen = String(open);
@@ -85,8 +90,40 @@ export function createFloatingLogo(
   const icon = document.createElement("span");
   icon.className = "planloop-floating-logo__icon";
   icon.setAttribute("aria-hidden", "true");
-  icon.style.backgroundImage = `url("${floatingLogoIconUrl}")`;
-  button.append(icon);
+  const center = document.createElement("span");
+  center.className = "planloop-floating-logo__center";
+  center.setAttribute("aria-hidden", "true");
+  const idleBackground = `url("${floatingLogoIdleUrl}")`;
+  const pressBackground = `url("${floatingLogoPressUrl}")`;
+  center.style.backgroundImage = `url("${floatingLogoLogoUrl}")`;
+  icon.style.backgroundImage = idleBackground;
+  button.append(icon, center);
+
+  const clearPressFeedback = (): void => {
+    if (pressAssetTimer !== undefined) {
+      view.clearTimeout(pressAssetTimer);
+      pressAssetTimer = undefined;
+    }
+    if (pressFeedbackTimer !== undefined) {
+      view.clearTimeout(pressFeedbackTimer);
+      pressFeedbackTimer = undefined;
+    }
+    delete button.dataset.planloopPressFeedback;
+    icon.style.backgroundImage = idleBackground;
+  };
+
+  const beginPressFeedback = (): void => {
+    clearPressFeedback();
+    if (view.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
+
+    button.dataset.planloopPressFeedback = "true";
+    icon.style.backgroundImage = "none";
+    pressAssetTimer = view.setTimeout(() => {
+      icon.style.backgroundImage = pressBackground;
+      pressAssetTimer = undefined;
+    }, 0);
+    pressFeedbackTimer = view.setTimeout(clearPressFeedback, PRESS_FEEDBACK_MS);
+  };
 
   button.style.left = "auto";
   button.style.top = "auto";
@@ -111,11 +148,15 @@ export function createFloatingLogo(
     offsetX = event.clientX - rect.left;
     offsetY = event.clientY - rect.top;
     button.setPointerCapture?.(event.pointerId);
+    beginPressFeedback();
   };
 
   const move = (event: PointerEvent): void => {
     if (!dragging || event.pointerId !== pointerId) return;
-    if (!dragged && Math.hypot(event.clientX - pointerStartX, event.clientY - pointerStartY) >= DRAG_THRESHOLD) dragged = true;
+    if (!dragged && Math.hypot(event.clientX - pointerStartX, event.clientY - pointerStartY) >= DRAG_THRESHOLD) {
+      dragged = true;
+      clearPressFeedback();
+    }
     if (dragged) applyPosition({ left: event.clientX - offsetX, top: event.clientY - offsetY });
   };
 
@@ -126,10 +167,16 @@ export function createFloatingLogo(
     pointerId = -1;
     suppressClick = dragged;
     if (dragged) {
+      clearPressFeedback();
       const rect = button.getBoundingClientRect();
-      void options.storage?.write({ left: rect.left, top: rect.top });
+      void options.storage?.write({ left: rect.left, top: rect.top }).catch(() => undefined);
     }
     dragged = false;
+  };
+
+  const cancel = (): void => {
+    clearPressFeedback();
+    end();
   };
 
   const click = (): void => {
@@ -143,7 +190,7 @@ export function createFloatingLogo(
   button.addEventListener("pointerdown", start);
   button.addEventListener("pointermove", move);
   button.addEventListener("pointerup", end);
-  button.addEventListener("pointercancel", end);
+  button.addEventListener("pointercancel", cancel);
   button.addEventListener("click", click);
 
   setPanelOpen(false);
@@ -151,12 +198,13 @@ export function createFloatingLogo(
 
   void options.storage?.read().then(position => {
     if (position) applyPosition(position);
-  });
+  }).catch(() => undefined);
 
   return {
     element: button,
     setPanelOpen,
     destroy: () => {
+      clearPressFeedback();
       if (pointerId >= 0) button.releasePointerCapture?.(pointerId);
       button.remove();
     },

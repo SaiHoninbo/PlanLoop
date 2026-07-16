@@ -8,12 +8,15 @@ import { setDiagnosticMarker } from "./diagnosticMarker.js";
 import { buildConversationNavigationIndex, type ConversationNavigationIndex } from "./navigationIndex.js";
 import { createConversationRail, type ConversationRailHandle } from "./conversationRail.js";
 import { createFloatingLogo, type FloatingLogoHandle } from "./floatingLogo.js";
+import { createRouteObserver } from "./routeObserver.js";
+import { shouldProcessStreamingMutation } from "./mutationPolicy.js";
 import type {
   PanelSnapshot,
   PinMutationResponse,
   RuntimeMessage,
 } from "../../shared/panelProtocol.js";
 import {
+  applyPinnedAssistantMessages,
   extensionSettings,
   loadExtensionSettings,
   persistQuickActionToolbarCollapse,
@@ -57,6 +60,7 @@ let activeNodeKey: string | undefined;
 let contentReadySent = false;
 let floatingLogo: FloatingLogoHandle | null = null;
 let conversationRail: ConversationRailHandle | null = null;
+let routeObserverCleanup: (() => void) | null = null;
 
 function createContentRuntimeId(): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") return crypto.randomUUID();
@@ -66,13 +70,17 @@ function createContentRuntimeId(): string {
 const contentRuntimeId = createContentRuntimeId();
 
 function sendRuntimeMessage(message: RuntimeMessage): void {
-  if (typeof chrome === "undefined" || !chrome.runtime?.sendMessage) return;
-  void chrome.runtime.sendMessage(message).catch(() => undefined);
+  try {
+    if (typeof chrome === "undefined" || !chrome.runtime?.sendMessage) return;
+    void chrome.runtime.sendMessage(message).catch(() => undefined);
+  } catch {
+    // The page can outlive a reloaded extension context. Ignore stale sends.
+  }
 }
 
 async function sendRuntimeRequest<T>(message: RuntimeMessage): Promise<T | undefined> {
-  if (typeof chrome === "undefined" || !chrome.runtime?.sendMessage) return undefined;
   try {
+    if (typeof chrome === "undefined" || !chrome.runtime?.sendMessage) return undefined;
     return await chrome.runtime.sendMessage(message) as T;
   } catch {
     return undefined;
@@ -144,6 +152,16 @@ async function togglePinnedMessage(message: HTMLElement): Promise<void> {
     showTransientStatus(response?.message ?? "收藏失敗，請稍後再試。", "error");
     return;
   }
+  applyPinnedAssistantMessages(response.pinned);
+  const health = inspectSelectorHealth(document);
+  if (health.root) {
+    renderQuickActionUi(
+      health.root,
+      health.messages,
+      health.messages.some(candidate => candidate.dataset.messageStreaming === "true"),
+    );
+  }
+  schedule();
   if (response.evictedCount > 0) {
     showTransientStatus(`已加入稍後查看，並移除最舊 ${response.evictedCount} 則收藏。`);
   } else if (response.operation === "removed") {
@@ -153,10 +171,14 @@ async function togglePinnedMessage(message: HTMLElement): Promise<void> {
   }
 }
 
-function currentPanelSnapshot(): PanelSnapshot | null {
-  const health = inspectSelectorHealth(document);
+type SelectorInspection = ReturnType<typeof inspectSelectorHealth>;
+
+function currentPanelSnapshot(
+  health: SelectorInspection = inspectSelectorHealth(document),
+  knownIndex: ConversationNavigationIndex | null = null,
+): PanelSnapshot | null {
   if (!health.root) return null;
-  const index = navigationIndex ?? buildConversationNavigationIndex(health.messages);
+  const index = knownIndex ?? navigationIndex ?? buildConversationNavigationIndex(health.messages);
   return {
     tabId: -1,
     conversationKey: location.pathname,
@@ -245,8 +267,8 @@ function initialVisibleNodeKey(index: ConversationNavigationIndex): string | und
   return best?.key;
 }
 
-function publishNavigationSnapshot(force = false): void {
-  const health = inspectSelectorHealth(document);
+function publishNavigationSnapshot(force = false, knownHealth?: SelectorInspection): void {
+  const health = knownHealth ?? inspectSelectorHealth(document);
   if (health.health !== "HEALTHY" || !health.root) return;
   const nextIndex = buildConversationNavigationIndex(health.messages);
   const nextSignature = JSON.stringify(nextIndex.nodes.map(node => ({
@@ -277,7 +299,7 @@ function publishNavigationSnapshot(force = false): void {
   }
   navigationStructureSignature = nextSignature;
   navigationRevision += 1;
-  const snapshot = currentPanelSnapshot();
+  const snapshot = currentPanelSnapshot(health, nextIndex);
   if (!snapshot) return;
   sendRuntimeMessage({ type: "FULL_SNAPSHOT", snapshot });
   if (!contentReadySent) {
@@ -291,33 +313,45 @@ function publishNavigationSnapshot(force = false): void {
 }
 
 function ensureFloatingLogo(): void {
-  if (floatingLogo || typeof chrome === "undefined") return;
-  const storage = chrome.storage?.local ? {
-    read: async () => {
-      const result = await chrome.storage.local.get("floatingLogoPosition");
-      const position = result.floatingLogoPosition;
-      if (!position || typeof position !== "object") return undefined;
-      const candidate = position as { left?: unknown; top?: unknown };
-      return typeof candidate.left === "number" && typeof candidate.top === "number"
-        ? { left: candidate.left, top: candidate.top }
-        : undefined;
-    },
-    write: async (position: { left: number; top: number }) => {
-      await chrome.storage.local.set({ floatingLogoPosition: position });
-    },
-  } : undefined;
-  floatingLogo = createFloatingLogo(document, {
-    storage,
-    onOpen: () => {
-      void sendRuntimeRequest<{ ok?: boolean; message?: string }>({
-        type: "OPEN_SIDE_PANEL_REQUEST",
-      }).then(response => {
-        if (response?.ok === false) {
-          showTransientStatus(response?.message ?? "無法開啟 PlanLoop 面板，請再試一次。", "error");
+  try {
+    if (floatingLogo || typeof chrome === "undefined") return;
+    const storage = chrome.storage?.local ? {
+      read: async () => {
+        try {
+          const result = await chrome.storage.local.get("floatingLogoPosition");
+          const position = result.floatingLogoPosition;
+          if (!position || typeof position !== "object") return undefined;
+          const candidate = position as { left?: unknown; top?: unknown };
+          return typeof candidate.left === "number" && typeof candidate.top === "number"
+            ? { left: candidate.left, top: candidate.top }
+            : undefined;
+        } catch {
+          return undefined;
         }
-      });
-    },
-  });
+      },
+      write: async (position: { left: number; top: number }) => {
+        try {
+          await chrome.storage.local.set({ floatingLogoPosition: position });
+        } catch {
+          // Ignore writes after the extension has been reloaded.
+        }
+      },
+    } : undefined;
+    floatingLogo = createFloatingLogo(document, {
+      storage,
+      onOpen: () => {
+        void sendRuntimeRequest<{ ok?: boolean; message?: string }>({
+          type: "OPEN_SIDE_PANEL_REQUEST",
+        }).then(response => {
+          if (response?.ok === false) {
+            showTransientStatus(response?.message ?? "無法開啟 PlanLoop 面板，請再試一次。", "error");
+          }
+        });
+      },
+    });
+  } catch {
+    // The content page may still be alive while its extension context is gone.
+  }
 }
 
 export function executeQuickAction(
@@ -336,12 +370,13 @@ export function executeQuickAction(
 }
 
 function quickActionResultMessage(result: QuickActionCommandResult): string | null {
-  if (result.status !== "BLOCKED") return null;
+  if (typeof result === "string" || result.status !== "BLOCKED") return null;
   switch (result.reason) {
     case "SELECTOR_UNHEALTHY": return "目前無法插入。";
     case "COMPOSER_UNAVAILABLE": return "找不到可輸入的位置。";
     case "STREAMING": return "回答串流中，暫時不能送出。";
     case "SEND_UNAVAILABLE": return "已插入，但目前無法自動送出。";
+    default: return null;
   }
 }
 
@@ -525,7 +560,7 @@ function reconcile(): void {
     closeBootstrap();
     return;
   }
-  publishNavigationSnapshot(conversationChanged || rootChanged);
+  publishNavigationSnapshot(conversationChanged || rootChanged, health);
   renderQuickActionUi(health.root, health.messages, streaming);
   if (!extensionSettings.safeCollapseEnabled) {
     session?.dispose();
@@ -627,6 +662,8 @@ function mutationAffectsConversation(record: MutationRecord): boolean {
     return record.attributeName === "data-message-id";
   }
 
+  if (!shouldProcessStreamingMutation(record, extensionSettings.skipWhileStreaming)) return false;
+
   if (target?.closest?.(SELECTORS.message)) {
     if (record.type === "characterData") return true;
     return [...record.addedNodes, ...record.removedNodes].some(containsReadableText);
@@ -656,7 +693,7 @@ function setConversationObserver(root: HTMLElement | null): void {
 }
 
 function connect(): void {
-  if (observer || document.hidden || !runtimeEnabled()) return;
+  if (observer || routeObserverCleanup || document.hidden || !runtimeEnabled()) return;
   rootDiscoveryObserver = new MutationObserver(records => {
     const relevant = records.some(record =>
       [...record.addedNodes, ...record.removedNodes].some(containsConversationBoundary),
@@ -678,6 +715,7 @@ function connect(): void {
   const discoveryTarget = document.body ?? document.documentElement;
   rootDiscoveryObserver.observe(discoveryTarget, { childList: true });
   setConversationObserver(document.querySelector<HTMLElement>(SELECTORS.conversationRoot));
+  routeObserverCleanup = createRouteObserver(window, schedule);
   schedule();
 }
 
@@ -686,6 +724,8 @@ function disconnect(): void {
   observer = null;
   rootDiscoveryObserver?.disconnect();
   rootDiscoveryObserver = null;
+  routeObserverCleanup?.();
+  routeObserverCleanup = null;
   activeConversationRoot = null;
   if (debounceHandle !== null) {
     clearTimeout(debounceHandle);
@@ -758,17 +798,16 @@ if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
       return false;
     }
     if (message.type === "PIN_CHANGED") {
-      void loadExtensionSettings().then(() => {
-        const health = inspectSelectorHealth(document);
-        if (health.root) {
-          renderQuickActionUi(
-            health.root,
-            health.messages,
-            health.messages.some(candidate => candidate.dataset.messageStreaming === "true"),
-          );
-        }
-        schedule();
-      });
+      applyPinnedAssistantMessages(message.pinned);
+      const health = inspectSelectorHealth(document);
+      if (health.root) {
+        renderQuickActionUi(
+          health.root,
+          health.messages,
+          health.messages.some(candidate => candidate.dataset.messageStreaming === "true"),
+        );
+      }
+      schedule();
     }
     return false;
   });

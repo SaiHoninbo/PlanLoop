@@ -5,7 +5,7 @@
  * - 提供不同部門可直接套用的快速鈕範本。
  * - 與既有 QuickAction storage schema 相容。
  * - 每個範本最多 24 個按鈕。
- * - 建議由 Options page / Side Panel 以「取代」或「附加」方式套用。
+ * - 由 Side Panel 以「取代」或「附加」方式套用。
  */
 
 import type { QuickAction, QuickActionClickMode } from "./quickActions.js";

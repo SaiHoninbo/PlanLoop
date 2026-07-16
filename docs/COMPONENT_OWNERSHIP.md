@@ -1,14 +1,14 @@
 # Component Ownership
 
-Ownership below describes intended monorepo ownership. The imported Browser
-Extension snapshot is authoritative in this monorepo; external repositories
-remain authoritative for unimported working-tree changes until a separate
-sync gate passes.
+Ownership below describes intended monorepo ownership. The Browser Extension
+1.0 follow-up working-tree sync has passed current-content reconciliation and
+has been committed in the monorepo; its historical sync-time boundary remains
+recorded as unproven.
 
 | Component | Future owner | Current source | Current state |
 | --- | --- | --- | --- |
 | Cloud backend / Zeabur | PlanLoop Cloud | UNKNOWN | source not confirmed |
-| Browser Extension | PlanLoop Cloud client surface | `apps/browser-extension` | exact committed snapshot imported; external source contains later unimported working-tree changes |
+| Browser Extension | PlanLoop Cloud client surface | `apps/browser-extension` | 1.0 reconciled and committed; 3 referenced assets included; 5 unreferenced assets preserved outside closeout |
 | macOS App / DMG | PlanLoop Desktop | UNKNOWN | source not confirmed |
 | PlanLoopMCP | Transitional mixed component | `components/planloop-mcp` (source: `/Users/md/Antigravity MD/PlanLoopMCP`) | exact committed snapshot imported; internal boundary classification pending; later unimported source changes remain external |
 | Codex Companion | PlanLoop Desktop internal runtime | UNKNOWN | source not confirmed |
@@ -26,8 +26,8 @@ sync gate passes.
   authority in the PlanLoopMCP runtime until a later boundary review.
 - Tunnel Runtime remains embedded in PlanLoopMCP for the first import; no
   separate Tunnel Runtime destination is established.
-- The monorepo is authoritative for imported committed snapshots; external
-  source repositories remain authoritative for later unimported changes until
-  a separate sync gate passes.
+- The original committed import remains preserved as history; the Browser
+  Extension destination now includes the reconciled external 1.0 working-tree
+  changes plus destination-local changes.
 - Browser Extension has passed its component-specific import gate.
 - Other components remain external until their own import gates pass.

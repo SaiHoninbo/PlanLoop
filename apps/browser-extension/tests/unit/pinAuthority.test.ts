@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { createPinAuthority } from "../../src/background/pinAuthority.js";
 
 describe("service worker pin authority", () => {
-  it("serializes concurrent mutations and keeps at most five normalized pins", async () => {
+  it("serializes concurrent mutations and keeps at most ten normalized pins", async () => {
     let stored: unknown[] = [];
     const authority = createPinAuthority({
       read: async () => stored,
@@ -12,7 +12,7 @@ describe("service worker pin authority", () => {
       },
     });
 
-    await Promise.all(Array.from({ length: 7 }, (_, index) => authority.setPin({
+    await Promise.all(Array.from({ length: 12 }, (_, index) => authority.setPin({
       role: "assistant",
       conversationKey: "/c/demo",
       messageId: `m${index}`,
@@ -25,6 +25,11 @@ describe("service worker pin authority", () => {
       { conversationKey: "/c/demo", messageId: "m4", preview: "回覆 4" },
       { conversationKey: "/c/demo", messageId: "m5", preview: "回覆 5" },
       { conversationKey: "/c/demo", messageId: "m6", preview: "回覆 6" },
+      { conversationKey: "/c/demo", messageId: "m7", preview: "回覆 7" },
+      { conversationKey: "/c/demo", messageId: "m8", preview: "回覆 8" },
+      { conversationKey: "/c/demo", messageId: "m9", preview: "回覆 9" },
+      { conversationKey: "/c/demo", messageId: "m10", preview: "回覆 10" },
+      { conversationKey: "/c/demo", messageId: "m11", preview: "回覆 11" },
     ]);
   });
 

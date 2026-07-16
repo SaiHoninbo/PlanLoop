@@ -42,12 +42,23 @@ describe("quick action contracts", () => {
     expect(result.map(action => action.clickMode)).toEqual(["send", "send", "fill"]);
   });
 
-  it("keeps only the newest five valid pinned messages", () => {
-    const result = normalizePinnedAssistantMessages(Array.from({ length: 7 }, (_, index) => ({
+  it("keeps only the newest ten valid pinned messages", () => {
+    const result = normalizePinnedAssistantMessages(Array.from({ length: 12 }, (_, index) => ({
       conversationKey: "/c/demo",
       messageId: `m${index}`,
     })));
-    expect(result.map(item => item.messageId)).toEqual(["m2", "m3", "m4", "m5", "m6"]);
+    expect(result.map(item => item.messageId)).toEqual(["m2", "m3", "m4", "m5", "m6", "m7", "m8", "m9", "m10", "m11"]);
+  });
+
+  it("keeps the latest duplicate occurrence and moves it to the newest position", () => {
+    expect(normalizePinnedAssistantMessages([
+      { conversationKey: "/c/demo", messageId: "m1", preview: "舊內容" },
+      { conversationKey: "/c/demo", messageId: "m2", preview: "第二則" },
+      { conversationKey: "/c/demo", messageId: "m1", preview: "新內容" },
+    ])).toEqual([
+      { conversationKey: "/c/demo", messageId: "m2", preview: "第二則" },
+      { conversationKey: "/c/demo", messageId: "m1", preview: "新內容" },
+    ]);
   });
 
   it("fails closed to fill mode", () => {

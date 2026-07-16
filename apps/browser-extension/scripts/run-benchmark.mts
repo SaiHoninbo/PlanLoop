@@ -40,7 +40,6 @@ for (const [condition, settings] of conditions) {
     PLANLOOP_BUILD_ID: `${condition}-${runId}`,
   };
   await run("node_modules/.bin/vite", ["build", "--config", "vite.content.config.ts"], buildEnvironment);
-  await run("node_modules/.bin/vite", ["build", "--config", "vite.options.config.ts"], buildEnvironment);
   await run("node_modules/.bin/vite", ["build", "--config", "vite.config.ts"], buildEnvironment);
   await run(process.execPath, ["scripts/build-manifest.mts"], buildEnvironment);
   await copyDirectory("dist", path.join(runRoot, "builds", condition));

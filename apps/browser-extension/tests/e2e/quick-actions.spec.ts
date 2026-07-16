@@ -1,27 +1,27 @@
 import { expect, test } from "./extension.fixture.js";
 
-test("renders quick-action toolbars under the reply and above the composer", async ({ loadFixture }) => {
+test("renders only the input quick-action toolbar above the composer", async ({ loadFixture }) => {
   const page = await loadFixture("long-300plus.html", "/c/quick-actions");
   const panels = page.locator('[data-planloop-quick-actions="true"]');
-  const replyPanel = page.locator('[data-planloop-quick-action-location="reply"]');
   const composerPanel = page.locator('[data-planloop-quick-action-location="composer"]');
 
-  await expect(panels).toHaveCount(2);
-  await expect(replyPanel.locator('[data-quick-action-main="true"]')).toHaveCount(13);
+  await expect(panels).toHaveCount(1);
+  await expect(page.locator('[data-planloop-quick-action-location="reply"]')).toHaveCount(0);
   await expect(composerPanel.locator('[data-quick-action-main="true"]')).toHaveCount(13);
-  await expect(replyPanel.locator('[data-quick-action-main="true"]', { hasText: "重答" })).toBeVisible();
   const firstGroup = composerPanel.locator(".planloop-quick-action-group").first();
-  await expect(firstGroup.locator("[data-quick-action-mode='fill']")).toHaveText("➤");
   await expect(firstGroup.locator("[data-quick-action-main='true']")).toHaveText("記事");
   await expect(firstGroup.locator("[data-quick-action-mode='send']")).toHaveText("↵");
+  await expect(firstGroup.locator("[data-quick-action-mode='fill']")).toHaveCount(0);
+  await expect(composerPanel.locator("[data-quick-action-edit='true']")).toHaveCount(0);
+  await expect(composerPanel.locator(".planloop-quick-action-group[draggable='true']")).toHaveCount(0);
   await expect(composerPanel).toBeVisible();
   await expect(composerPanel.locator("xpath=following-sibling::textarea")).toHaveCount(1);
 });
 
-test("inserts a quick action at the composer caret with the direct ➤ control", async ({ loadFixture }) => {
+test("inserts a quick action at the composer caret by clicking its text label", async ({ loadFixture }) => {
   const page = await loadFixture("long-300plus.html", "/c/quick-actions-fill");
   const composer = page.locator("textarea[aria-label='Message']");
-  const action = page.locator('[data-planloop-quick-action-location="composer"] [data-quick-action-id="summary"][data-quick-action-mode="fill"]');
+  const action = page.locator('[data-planloop-quick-action-location="composer"] [data-quick-action-id="summary"][data-quick-action-main="true"]');
   const prompt = await page.locator('[data-planloop-quick-action-location="composer"] [data-quick-action-id="summary"][data-quick-action-main="true"]').getAttribute("data-quick-action-prompt");
 
   await composer.fill("原始草稿");
@@ -34,31 +34,92 @@ test("inserts a quick action at the composer caret with the direct ➤ control",
   await expect(composer).toHaveValue(`原始${prompt}草稿`);
 });
 
-test("keeps reply and composer collapse states independently across reloads", async ({ loadFixture }) => {
-  const page = await loadFixture("long-300plus.html", "/c/quick-actions-collapse");
-  const replyPanel = page.locator('[data-planloop-quick-action-location="reply"]');
-  const composerPanel = page.locator('[data-planloop-quick-action-location="composer"]');
+test("appends a quick action when the composer has no cursor", async ({ loadFixture }) => {
+  const page = await loadFixture("long-300plus.html", "/c/quick-actions-append");
+  const composer = page.locator("textarea[aria-label='Message']");
+  const action = page.locator('[data-planloop-quick-action-location="composer"] [data-quick-action-id="summary"][data-quick-action-main="true"]');
+  const prompt = await action.getAttribute("data-quick-action-prompt");
 
-  await replyPanel.locator("[data-planloop-quick-action-collapse='reply']").click();
-  await expect(replyPanel.locator("[data-planloop-quick-actions-content]")).toBeHidden();
-  await expect(replyPanel.locator("[data-quick-action-main='true']").first()).toBeHidden();
-  await expect(composerPanel.locator("[data-quick-action-main='true']").first()).toBeVisible();
-
-  await page.reload();
-  await page.locator('[data-planloop-quick-action-location="reply"]').waitFor();
-  await expect(page.locator('[data-planloop-quick-action-location="reply"] [data-quick-action-main="true"]').first()).toBeHidden();
-  await expect(page.locator('[data-planloop-quick-action-location="composer"] [data-quick-action-main="true"]').first()).toBeVisible();
+  await composer.fill("原始草稿");
+  await composer.blur();
+  await action.click();
+  await expect(composer).toHaveValue(`原始草稿${prompt}`);
 });
 
-test("direct controls do not require changing the persisted clickMode", async ({ loadFixture }) => {
+test("inserts into the visible composer when a hidden textarea remains in the DOM", async ({ loadFixture }) => {
+  const page = await loadFixture("long-300plus.html", "/c/quick-actions-hidden-composer");
+  await page.evaluate(() => {
+    const visible = document.querySelector<HTMLTextAreaElement>("textarea[aria-label='Message']");
+    if (!visible) throw new Error("visible composer missing");
+    const hidden = document.createElement("textarea");
+    hidden.setAttribute("aria-label", "Message");
+    hidden.style.display = "none";
+    visible.before(hidden);
+  });
+
+  const composers = page.locator("textarea[aria-label='Message']");
+  const visibleComposer = composers.last();
+  await visibleComposer.fill("原始草稿");
+  await visibleComposer.focus();
+  await visibleComposer.evaluate(element => element.setSelectionRange(element.value.length, element.value.length));
+  await page.locator('[data-planloop-quick-action-location="composer"] [data-quick-action-id="summary"][data-quick-action-main="true"]').click();
+
+  await expect(visibleComposer).toHaveValue(/原始草稿請將上一則回答整理成清楚的條列摘要/);
+  await expect(composers.first()).toHaveValue("");
+});
+
+test("inserts into a current-style prompt contenteditable", async ({ loadFixture }) => {
+  const page = await loadFixture("long-300plus.html", "/c/quick-actions-contenteditable");
+  const textarea = page.locator("textarea[aria-label='Message']");
+  await textarea.evaluate(element => {
+    const composer = document.createElement("div");
+    composer.id = "prompt-textarea";
+    composer.contentEditable = "true";
+    composer.textContent = "原始草稿";
+    element.replaceWith(composer);
+  });
+
+  const composer = page.locator("#prompt-textarea");
+  await composer.focus();
+  await composer.evaluate(element => {
+    const text = element.firstChild;
+    if (!text) throw new Error("contenteditable text missing");
+    const range = document.createRange();
+    range.setStart(text, 2);
+    range.setEnd(text, 2);
+    const selection = window.getSelection();
+    if (!selection) throw new Error("selection unavailable");
+    selection.removeAllRanges();
+    selection.addRange(range);
+  });
+  await page.locator('[data-planloop-quick-action-location="composer"] [data-quick-action-id="summary"][data-quick-action-main="true"]').click();
+
+  await expect(composer).toHaveText(/原始.*草稿/);
+  await expect(composer).toContainText("請將上一則回答整理成清楚的條列摘要");
+});
+
+test("keeps the input toolbar collapse state across reloads", async ({ loadFixture }) => {
+  const page = await loadFixture("long-300plus.html", "/c/quick-actions-collapse");
+  const composerPanel = page.locator('[data-planloop-quick-action-location="composer"]');
+
+  await composerPanel.locator("[data-planloop-quick-action-collapse='composer']").click();
+  await expect(composerPanel.locator("[data-planloop-quick-actions-content]")).toBeHidden();
+  await expect(composerPanel.locator("[data-quick-action-main='true']").first()).toBeHidden();
+
+  await page.reload();
+  await page.locator('[data-planloop-quick-action-location="composer"]').waitFor();
+  await expect(page.locator('[data-planloop-quick-action-location="reply"]')).toHaveCount(0);
+  await expect(page.locator('[data-planloop-quick-action-location="composer"] [data-quick-action-main="true"]').first()).toBeHidden();
+});
+
+test("the text label inserts and the right control remains insert-and-execute", async ({ loadFixture }) => {
   const page = await loadFixture("long-300plus.html", "/c/quick-actions-mode");
-  const summaryFill = page.locator('[data-planloop-quick-action-location="composer"] [data-quick-action-id="summary"][data-quick-action-mode="fill"]');
+  const summaryLabel = page.locator('[data-planloop-quick-action-location="composer"] [data-quick-action-id="summary"][data-quick-action-main="true"]');
   const summarySend = page.locator('[data-planloop-quick-action-location="composer"] [data-quick-action-id="summary"][data-quick-action-mode="send"]');
-  await expect(summaryFill).toHaveAttribute("aria-pressed", "true");
-  await expect(summarySend).toHaveAttribute("aria-pressed", "false");
-  await summaryFill.click();
-  await expect(summaryFill).toHaveAttribute("aria-pressed", "true");
-  await expect(summarySend).toHaveAttribute("aria-pressed", "false");
+  await expect(page.locator('[data-planloop-quick-action-location="composer"] [data-quick-action-id="summary"][data-quick-action-mode="fill"]')).toHaveCount(0);
+  await expect(summaryLabel).toHaveAttribute("data-quick-action-label", "true");
+  await expect(summaryLabel).toHaveAttribute("title", "插入到游標；沒有游標時加到內容最後");
+  await expect(summarySend).toHaveText("↵");
 });
 
 test("inserts and sends once with the direct ↵ control", async ({ loadFixture }) => {
@@ -66,7 +127,7 @@ test("inserts and sends once with the direct ↵ control", async ({ loadFixture 
   await page.evaluate(() => {
     const button = document.createElement("button");
     button.type = "button";
-    button.dataset.testid = "send-button";
+    button.setAttribute("aria-label", "傳送訊息");
     button.addEventListener("click", () => { document.body.dataset.quickActionSent = "true"; });
     document.body.append(button);
   });
@@ -82,40 +143,17 @@ test("inserts and sends once with the direct ↵ control", async ({ loadFixture 
   await expect(composer).toHaveValue(/草稿請將上一則回答整理成清楚的條列摘要/);
 });
 
-test("edits a quick action label and prompt inline", async ({ loadFixture }) => {
-  const page = await loadFixture("long-300plus.html", "/c/quick-actions-inline-edit");
-  const panel = page.locator('[data-planloop-quick-action-location="composer"]');
-  await panel.locator('[data-quick-action-id="summary"][data-quick-action-main="true"]').click();
-  const editor = panel.locator('[data-quick-action-editor="true"]');
-  await editor.locator('[data-quick-action-edit-label="true"]').fill("快速摘要");
-  await editor.locator('[data-quick-action-edit-prompt="true"]').fill("請用三點摘要");
-  await editor.locator('[data-quick-action-edit-prompt="true"]').press("Enter");
-  await expect(panel.locator('[data-quick-action-id="summary"][data-quick-action-main="true"]')).toHaveText("快速摘要");
-  await page.reload();
-  await expect(page.locator('[data-planloop-quick-action-location="composer"] [data-quick-action-id="summary"][data-quick-action-main="true"]')).toHaveText("快速摘要");
-});
-
-test("reorders a whole quick-action group and persists the order", async ({ loadFixture }) => {
-  const page = await loadFixture("long-300plus.html", "/c/quick-actions-reorder");
-  const content = page.locator('[data-planloop-quick-action-location="composer"] [data-planloop-quick-actions-content]');
-  const source = content.locator('[data-quick-action-id="note"].planloop-quick-action-group');
-  const target = content.locator(".planloop-quick-action-group").first();
-  await source.dragTo(target);
-  await expect(content.locator(".planloop-quick-action-group").first()).toHaveAttribute("data-quick-action-id", "note");
-  await page.reload();
-  await expect(page.locator('[data-planloop-quick-action-location="composer"] [data-planloop-quick-actions-content] .planloop-quick-action-group').first()).toHaveAttribute("data-quick-action-id", "note");
-});
-
-test("pins an assistant reply with one floating control", async ({ loadFixture }) => {
+test("saves an assistant reply for later viewing with one floating control", async ({ loadFixture }) => {
   const page = await loadFixture("long-300plus.html", "/c/quick-actions-pin");
   await page.getByRole("button", { name: "恢復全部" }).click();
   await expect(page.locator('[data-planloop-companion-collapsed-v1="true"]')).toHaveCount(0);
 
   const message = page.locator("[data-message-author-role='assistant']").first();
   await message.hover();
-  const pin = page.locator('[data-planloop-pin-control="true"]');
-  await expect(pin).toBeVisible();
-  await pin.click();
+  const save = page.locator('[data-planloop-pin-control="true"]');
+  await expect(save).toBeVisible();
+  await expect(save).toHaveText("收藏");
+  await save.click();
   await expect(message).toHaveAttribute("data-planloop-pinned", "true");
 });
 

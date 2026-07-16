@@ -2,7 +2,7 @@
 
 PlanLoop Extension 是一個 Chrome-first 的 Manifest V3 擴充功能，用來改善 ChatGPT 長對話的使用體驗。
 
-目前版本為 0.3.1：在 Gate 2 safe-collapse、Quick Actions 與本機釘選之上，新增 Chrome Side Panel 對話導航、可移動浮動 logo、分頁隔離 snapshot 與設定抽屜。
+目前版本為 1.0：在 Gate 2 safe-collapse、Quick Actions 與本機收藏之上，提供 Chrome Side Panel 對話導航、浮動 logo／toolbar 雙入口 toggle、分頁隔離 snapshot，以及集中在同一個 Side Panel 的頁籤設定介面。
 
 ## 目前狀態
 
@@ -12,11 +12,11 @@ gate_2:
   status: implemented_verified_pushed
   browser: system_Google_Chrome_local_QA_passed
   repository: SaiHoninbo/PlanLoopExtension
-release_0_3_1:
-  module: Chrome Side Panel conversation navigation
-  status: implemented_verified_local_closeout_pending
-  version: 0.3.1
-  git_closeout: not_authorized
+release_1_0:
+  module: Chrome Side Panel toggle and unified control surface
+  status: implemented_verified_local_closeout_committed
+  version: 1.0
+  git_closeout: reconciled_and_committed
 ```
 
 ## 功能範圍
@@ -24,15 +24,15 @@ release_0_3_1:
 - Chrome-first。
 - 目前只支援 ChatGPT。
 - 使用 Manifest V3 content script、service worker、toolbar action 與 tab-specific Side Panel。
-- Side Panel 顯示「我」與「GPT」節點、最多 5 筆 GPT 釘選、最早／最新跳轉與完整設定抽屜。
-- ChatGPT 頁面提供可拖曳且持久化位置的 PlanLoop 浮動 logo；非 ChatGPT toolbar action 會開啟 Options 頁。
+- Side Panel 顯示目前已掛載的「我」與「GPT」節點、最多 10 筆 GPT 收藏、最早／最新跳轉，並以「對話／效能設定／快速鈕」頁籤集中所有設定。
+- ChatGPT 頁面提供可拖曳且持久化位置的 PlanLoop 浮動 logo；浮動 logo 與 ChatGPT toolbar action 都以第一次點擊開啟、第二次點擊關閉目前分頁的 Side Panel。
 - 不使用 telemetry、connector 或 ChatGPT private API；資料只儲存在本機 `chrome.storage.local`。
 - 不刪除、不替換、不重新掛載、不重新排序 ChatGPT-owned message nodes。
 - 快速鈕與釘選控制都是 extension-owned UI；快速鈕只處理最新已完成助手回覆，並在輸入框上方提供插入入口。
 
 ## 權限
 
-0.3.1 使用最小 runtime 權限：`storage`、`sidePanel`、`activeTab`，並只宣告 ChatGPT host access。
+1.0 使用最小 runtime 權限：`storage`、`sidePanel`、`activeTab`，並只宣告 ChatGPT host access；Side Panel toggle 需要 Chrome 141 以上。
 
 ```yaml
 named_api_permissions:
@@ -72,19 +72,19 @@ npm run benchmark
 4. 選擇「Load unpacked」。
 5. 選擇產生出的 `dist/` 目錄。
 
-Chrome toolbar action 或 ChatGPT 頁面的浮動 logo 可開啟目前分頁專屬的 Side Panel。
+Chrome toolbar action 或 ChatGPT 頁面的浮動 logo 可切換目前分頁專屬的 Side Panel：第一次點擊開啟，第二次點擊關閉；若使用原生關閉按鈕，浮動 logo 也會同步恢復未開啟狀態。
+
+「對話」頁籤的節點數代表 ChatGPT 目前已掛載且被辨識的 DOM 節點，不會強制捲動載入完整歷史。ChatGPT 頁面重新整理時，Side Panel 會先清除舊節點並在新的 Content runtime ready 後重新同步，避免保留已失效的節點。
 
 開啟常用設定：
 
-1. 在 `chrome://extensions` 找到 PlanLoop Extension。
-2. 按「詳細資料」。
-3. 按「選項」。
-4. 在「效能設定」與「快速鈕」兩個頁籤調整內容。
-5. 儲存後重新整理 ChatGPT 分頁。
+1. 在 ChatGPT 頁面點擊 PlanLoop 浮動 logo，或點擊 Chrome toolbar action。
+2. 在 Side Panel 的「效能設定」或「快速鈕」頁籤調整內容。
+3. 儲存後重新整理 ChatGPT 分頁。
 
 ## 可調整設定
 
-一般使用直接從 Chrome 的「選項」頁調整；建置時環境變數則保留給測試與進階預設值。設定會透過 `chrome.storage.local` 保存在本機，儲存後請重新整理 ChatGPT 分頁。
+一般使用直接從 Side Panel 調整；建置時環境變數則保留給測試與進階預設值。設定會透過 `chrome.storage.local` 保存在本機，儲存後請重新整理 ChatGPT 分頁。
 
 進階建置預設值範例：
 
@@ -108,9 +108,9 @@ npm run build
 - `PLANLOOP_DIAGNOSTICS`：在頁面 marker 上輸出 observer 次數、耗時與設定，預設關閉。
 - `PLANLOOP_BUILD_ID`：人工指定 build identity，避免無法分辨舊 dist，預設 `perf-hardening-v1`。
 
-「快速鈕」頁籤可以新增、修改、刪除、啟用與排序快速提示；預設包含記事、繼續、品質、總結、反思、重答、翻中、翻英、臉書、短點、長點、重寫與心智圖。ChatGPT 頁面會在最新助手回覆下方與輸入框上方顯示兩組快捷鈕，兩組都可獨立收合並記住狀態。每顆快捷鈕直接顯示為 `➤文字↵`：左側 `➤` 只把提示插入游標位置（沒有選取時附加到草稿尾端），右側 `↵` 插入後送出；串流回答中右側會暫停。點中間文字可直接編輯名稱與提示詞，整顆快捷鈕可拖曳排序，儲存不必離開對話頁。插入會保留既有草稿，選取文字則由提示詞取代。
+「快速鈕」頁籤可以新增、修改、刪除、啟用與排序快速提示；預設包含記事、繼續、品質、總結、反思、重答、翻中、翻英、臉書、短點、長點、重寫與心智圖。ChatGPT 頁面會在最新助手回覆下方與輸入框上方顯示兩組快捷鈕，兩組都可獨立收合並記住狀態。每顆快捷鈕直接顯示為 `文字↵`：點文字會把提示插入游標位置，沒有游標時附加到草稿尾端；右側 `↵` 插入後送出，串流回答中會暫停。快捷鈕的編輯、排序與啟用管理只在 Side Panel 的「快速鈕」頁籤進行。插入會保留既有草稿，選取文字則由提示詞取代。
 
-快速鈕設定頁另提供 10 組部門範本，涵蓋經營管理、工程／AI、產品／專案、業務／商務、客服／客戶成功、行銷／內容、營運／行政、財務／採購、人資／招募與餐飲 SaaS。範本可選擇「套用並取代」或「套用並附加」；取代需要確認，附加會依固定 ID 去重並遵守最多 24 顆限制。範本套用後仍需按「儲存設定」才會寫入本機設定。
+Side Panel 的「快速鈕」頁籤另提供 10 組部門範本，涵蓋經營管理、工程／AI、產品／專案、業務／商務、客服／客戶成功、行銷／內容、營運／行政、財務／採購、人資／招募與餐飲 SaaS。範本可選擇「套用並取代」或「套用並附加」；取代需要確認，附加會依固定 ID 去重並遵守最多 24 顆限制。範本套用後仍需按「儲存設定」才會寫入本機設定。
 
 對工具輸出很多的長對話，建議先用 `20 / 21 / 500 / 1`；如果仍然卡，再試 `12 / 13 / 750 / 1`。
 
@@ -120,17 +120,17 @@ Gate 2 closeout 已完成：
 
 - Build: PASS
 - TypeScript check: PASS
-- Unit tests: PASS，14 files / 46 tests
+- Unit tests: PASS，29 files / 128 tests
 - Extension E2E: PASS，10 tests / 1 skipped
 - Formal benchmark: PASS
 - Manual system Chrome QA: PASS
 
-0.3.1 local runtime verification：
+1.0 local runtime verification：
 
 - TypeScript check: PASS
-- Unit tests: PASS，22 files / 67 tests
+- Unit tests: PASS，25 files / 100 tests
 - Production build and artifact verifier: PASS
-- Chrome E2E: PASS，15 tests / 1 skipped
+- Chrome E2E: PASS，31 tests / 1 skipped
 - Side Panel background runtime load: PASS
 - Floating logo drag and position persistence: PASS
 
@@ -154,7 +154,6 @@ retained_40:
 - Edge compatibility。
 - Store packaging and submission。
 - Popup UI。
-- Context Capture。
 - PlanLoop handoff。
 - Multi-site adapters。
 

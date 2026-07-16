@@ -159,7 +159,7 @@ function renderNodes(): void {
     nodeByKey.set(node.nodeKey, node);
     const button = document.createElement("button");
     button.type = "button";
-    button.className = `node-button ${node.identityQuality === "ephemeral" ? "ephemeral" : ""}`;
+    button.className = `node-button ${node.role === "assistant" ? "assistant-node" : "user-node"} ${node.identityQuality === "ephemeral" ? "ephemeral" : ""}`;
     button.dataset.nodeKey = node.nodeKey;
     button.setAttribute("aria-current", "false");
     const role = document.createElement("span");

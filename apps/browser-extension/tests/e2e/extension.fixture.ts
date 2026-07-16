@@ -1,6 +1,7 @@
 import { test as base, chromium, type BrowserContext, type Page } from "@playwright/test";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { createExtensionLaunchOptions } from "./launchOptions.js";
 
 type Fixtures = {
   extensionContext: BrowserContext;
@@ -13,10 +14,7 @@ export const test = base.extend<Fixtures>({
     const userData = path.join("test-results", `profile-${testInfo.workerIndex}-${Date.now()}`);
     const extension = path.resolve("dist");
     const context = await chromium.launchPersistentContext(userData, {
-      channel: "chromium",
-      headless: false,
-      ignoreDefaultArgs: ["--disable-extensions"],
-      args: [`--disable-extensions-except=${extension}`, `--load-extension=${extension}`, "--no-first-run", "--no-default-browser-check"],
+      ...createExtensionLaunchOptions(extension),
     });
     await use(context);
     await context.close();

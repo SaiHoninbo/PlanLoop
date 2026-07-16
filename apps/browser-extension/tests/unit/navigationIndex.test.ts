@@ -56,4 +56,26 @@ describe("tolerant conversation navigation index", () => {
     expect(result.nodes.every(node => !node.canPin && !node.canNavigateAcrossConversation)).toBe(true);
     expect(result.nodes.map(node => node.nodeKey)).toEqual(["ephemeral-0", "ephemeral-1"]);
   });
+
+  it("can refresh a preview after ChatGPT fills an initially empty message shell", () => {
+    const document = new JSDOM().window.document;
+    const message = document.createElement("article");
+    message.dataset.messageAuthorRole = "user";
+    message.dataset.messageId = "u1";
+    document.body.append(message);
+
+    expect(buildConversationNavigationIndex([message]).nodes[0]?.preview).toBe("訊息載入中…");
+    message.textContent = "稍後才載入的使用者訊息";
+    expect(buildConversationNavigationIndex([message]).nodes[0]?.preview).toBe("稍後才載入的使用者訊息");
+  });
+
+  it("labels a stable message with only media as a non-text message", () => {
+    const document = new JSDOM().window.document;
+    const message = document.createElement("article");
+    message.dataset.messageAuthorRole = "user";
+    message.dataset.messageId = "u-media";
+    message.append(document.createElement("img"));
+
+    expect(buildConversationNavigationIndex([message]).nodes[0]?.preview).toBe("非文字訊息");
+  });
 });

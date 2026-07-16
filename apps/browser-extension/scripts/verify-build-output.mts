@@ -2,7 +2,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { createHash } from "node:crypto";
 
-const allowed = new Set(["content.js", "options.js", "options.html", "background.js", "sidepanel.js", "sidepanel.css", "sidepanel.html", "shared-quickActions.js", "manifest.json", "icon16.png", "icon48.png", "icon128.png"]);
+const allowed = new Set(["content.js", "background.js", "sidepanel.js", "sidepanel.css", "sidepanel.html", "shared-quickActions.js", "manifest.json", "icon16.png", "icon48.png", "icon128.png"]);
 const files = (await fs.readdir("dist")).sort();
 for (const file of files) if (!allowed.has(file)) throw new Error(`Unexpected build output: ${file}`);
 for (const expected of allowed) if (!files.includes(expected)) throw new Error(`Missing build output: ${expected}`);
@@ -10,7 +10,7 @@ const manifest = JSON.parse(await fs.readFile("dist/manifest.json", "utf8"));
 const packageJson = JSON.parse(await fs.readFile("package.json", "utf8"));
 const packageLock = JSON.parse(await fs.readFile("package-lock.json", "utf8"));
 const baseManifest = JSON.parse(await fs.readFile("manifests/manifest.base.json", "utf8"));
-const releaseVersion = "0.3.1";
+const releaseVersion = "1.0";
 const versionSources = {
   "package.json#/version": packageJson.version,
   "package-lock.json#/version": packageLock.version,
@@ -25,7 +25,7 @@ if (!manifest.background || !manifest.action || !manifest.side_panel || manifest
 if (JSON.stringify(manifest.permissions) !== JSON.stringify(["storage", "sidePanel", "activeTab"])) throw new Error("Unexpected permissions");
 if (JSON.stringify(manifest.host_permissions) !== JSON.stringify(["https://chatgpt.com/*"])) throw new Error("Unexpected host permissions");
 if (manifest.side_panel.default_path !== "sidepanel.html") throw new Error("Unexpected side panel path");
-if (JSON.stringify(manifest.options_ui) !== JSON.stringify({ page: "options.html", open_in_tab: true })) throw new Error("Unexpected options page");
+if (Object.hasOwn(manifest, "options_ui")) throw new Error("Options page must not be shipped; settings are Side Panel only");
 if (manifest.name !== "PlanLoop Extension") throw new Error("Unexpected extension name");
 if (JSON.stringify(manifest.icons) !== JSON.stringify({ "16": "icon16.png", "48": "icon48.png", "128": "icon128.png" })) throw new Error("Unexpected extension icons");
 if (JSON.stringify(manifest.action.default_icon) !== JSON.stringify({ "16": "icon16.png", "48": "icon48.png", "128": "icon128.png" })) throw new Error("Unexpected toolbar icons");

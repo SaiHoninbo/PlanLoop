@@ -57,11 +57,29 @@ describe("settings drawer controller", () => {
     (form.elements.namedItem("pinnedPreviewLength") as HTMLInputElement).value = "220";
     const label = form.querySelector<HTMLInputElement>('[data-field="label"]')!;
     label.value = "重答";
-    const mode = form.querySelector<HTMLSelectElement>('[data-field="clickMode"]')!;
-    mode.value = "fill";
     expect(readSettingsDrawer(form, settings)).toMatchObject({
       pinnedPreviewLength: 220,
-      quickActions: [{ id: "a", label: "重答", clickMode: "fill", enabled: true }],
+      quickActions: [{ id: "a", label: "重答", clickMode: "send", enabled: true }],
     });
+  });
+
+  it("does not render the obsolete execution mode setting and preserves legacy data", () => {
+    const document = new JSDOM(`
+      <form>
+        <div id="sidepanel-quick-actions-list"></div>
+        <span id="sidepanel-quick-action-count"></span>
+      </form>
+    `, { url: "https://chatgpt.com" }).window.document;
+    const form = document.querySelector<HTMLFormElement>("form")!;
+    const settings = createSettingsDefaults({
+      quickActions: [{ id: "a", label: "摘要", prompt: "整理重點", enabled: true, clickMode: "send" }],
+    });
+
+    renderSettingsDrawer(form, settings);
+
+    expect(form.querySelector('[data-field="clickMode"]')).toBeNull();
+    expect(readSettingsDrawer(form, settings).quickActions).toEqual([
+      { id: "a", label: "摘要", prompt: "整理重點", enabled: true, clickMode: "send" },
+    ]);
   });
 });

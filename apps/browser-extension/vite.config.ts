@@ -69,7 +69,6 @@ export default defineConfig({
         chunkFileNames: "shared-[name].js",
         assetFileNames: asset => {
           if (asset.name === "styles.css") return "content.css";
-          if (asset.name === "options.css") return "options.css";
           if (asset.name === "sidepanel.css") return "sidepanel.css";
           return "[name][extname]";
         },

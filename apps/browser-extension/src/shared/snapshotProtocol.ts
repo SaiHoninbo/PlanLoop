@@ -5,6 +5,7 @@ export interface ConversationSnapshot {
   tabId: number;
   conversationKey: string;
   supportedChatGptPage: boolean;
+  contentRuntimeId: string;
   snapshotRevision: number;
   nodes: ConversationNode[];
   pinned: PinnedAssistantMessage[];
@@ -12,10 +13,11 @@ export interface ConversationSnapshot {
 
 export type SnapshotEvent =
   | { type: "FULL_SNAPSHOT"; snapshot: ConversationSnapshot }
-  | { type: "ACTIVE_MESSAGE_CHANGED"; tabId?: number; snapshotRevision: number; nodeKey: string }
+  | { type: "ACTIVE_MESSAGE_CHANGED"; contentRuntimeId: string; tabId?: number; snapshotRevision: number; nodeKey: string }
   | { type: "PIN_CHANGED"; tabId?: number; snapshotRevision: number; pinned: PinnedAssistantMessage[] };
 
 export interface SnapshotState {
+  contentRuntimeId?: string;
   snapshotRevision: number;
   snapshot?: ConversationSnapshot;
   activeNodeKey?: string;
@@ -37,14 +39,17 @@ export function applySnapshotEvent(state: SnapshotState, event: SnapshotEvent): 
     if (state.snapshot && event.snapshot.tabId !== state.snapshot.tabId) {
       return { state, accepted: false, requestFullResync: false };
     }
-    if (event.snapshot.snapshotRevision <= state.snapshotRevision) {
+    const runtimeChanged = state.contentRuntimeId !== undefined
+      && event.snapshot.contentRuntimeId !== state.contentRuntimeId;
+    if (!runtimeChanged && event.snapshot.snapshotRevision <= state.snapshotRevision) {
       return { state, accepted: false, requestFullResync: false };
     }
     return {
       state: {
+        contentRuntimeId: event.snapshot.contentRuntimeId,
         snapshotRevision: event.snapshot.snapshotRevision,
         snapshot: event.snapshot,
-        activeNodeKey: state.activeNodeKey,
+        activeNodeKey: runtimeChanged ? undefined : state.activeNodeKey,
         pinned: event.snapshot.pinned,
       },
       accepted: true,
@@ -54,6 +59,10 @@ export function applySnapshotEvent(state: SnapshotState, event: SnapshotEvent): 
 
   if (state.snapshot && typeof event.tabId === "number" && event.tabId !== state.snapshot.tabId) {
     return { state, accepted: false, requestFullResync: false };
+  }
+
+  if (event.type === "ACTIVE_MESSAGE_CHANGED" && event.contentRuntimeId !== state.contentRuntimeId) {
+    return { state, accepted: false, requestFullResync: true };
   }
 
   if (event.snapshotRevision <= state.snapshotRevision) {

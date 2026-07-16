@@ -5,15 +5,12 @@ describe("build output contract", () => {
     it("declares deterministic fixed filenames", () => {
       const source = fs.readFileSync("vite.config.ts", "utf8");
       expect(source).toContain('return `${chunk.name}.js`;');
-      expect(source).toContain('"options.css"');
+      expect(source).toContain('"sidepanel.css"');
       const contentSource = fs.readFileSync("vite.content.config.ts", "utf8");
       expect(contentSource).toContain('input: "src/content/chatgpt/index.ts"');
       expect(contentSource).toContain('format: "iife"');
       expect(contentSource).toContain('entryFileNames: "content.js"');
-      const optionsSource = fs.readFileSync("vite.options.config.ts", "utf8");
-      expect(optionsSource).toContain('input: "options.html"');
-      expect(optionsSource).toContain('format: "iife"');
-      expect(optionsSource).toContain('entryFileNames: "options.js"');
+      expect(fs.existsSync("vite.options.config.ts")).toBe(false);
     });
 
   it("audits production bundles for benchmark mark names", () => {
@@ -23,23 +20,22 @@ describe("build output contract", () => {
     expect(source).toContain("Benchmark instrumentation leaked into production bundle");
   });
 
-  it("declares the two-tab options and quick-action management surface", () => {
-    const source = fs.readFileSync("options.html", "utf8");
-    expect(source).toContain('id="performance-tab"');
+  it("declares the Side Panel tabbed settings and quick-action surface", () => {
+    const source = fs.readFileSync("sidepanel.html", "utf8");
+    expect(source).toContain('id="settings-tab"');
     expect(source).toContain('id="quick-actions-tab"');
-    expect(source).toContain('id="quick-actions-list"');
-    expect(source).toContain("↵／➤");
-    expect(source).toContain('id="quick-action-template-pack"');
-    expect(source).toContain('id="apply-quick-action-template-replace"');
-    expect(source).toContain('id="apply-quick-action-template-append"');
+    expect(source).toContain('id="sidepanel-quick-actions-list"');
+    expect(source).toContain("按文字插入到游標；沒有游標時加到內容最後。右側「↵」會插入後送出。");
+    expect(source).toContain('id="sidepanel-template-pack"');
+    expect(source).toContain('id="sidepanel-template-replace"');
+    expect(source).toContain('id="sidepanel-template-append"');
   });
 
-  it("keeps shared settings authority in content, options, and side panel entries", () => {
+  it("keeps shared settings authority in content and Side Panel entries", () => {
     const contentSettings = fs.readFileSync("src/content/chatgpt/settings.ts", "utf8");
-    const optionsSource = fs.readFileSync("src/options/options.ts", "utf8");
     const sidepanelSource = fs.readFileSync("src/sidepanel/sidepanel.ts", "utf8");
     expect(contentSettings).toContain("settingsNormalization.js");
-    expect(optionsSource).toContain("quickActions.js?options");
     expect(sidepanelSource).toContain("settingsStorage.js");
+    expect(sidepanelSource).toContain("setActivePanelTab");
   });
 });

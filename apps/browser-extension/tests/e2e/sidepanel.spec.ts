@@ -49,12 +49,12 @@ test("renders one draggable floating logo and persists its position", async ({ l
   const page = await loadFixture("short.html", "/c/sidepanel-logo");
   const logo = page.locator("[data-planloop-floating-logo]");
   await expect(logo).toHaveCount(1);
-  await expect(logo).toHaveCSS("width", "68px");
-  await expect(logo).toHaveCSS("height", "68px");
+  await expect(logo).toHaveCSS("width", "52px");
+  await expect(logo).toHaveCSS("height", "52px");
   const icon = logo.locator(".planloop-floating-logo__icon");
   await expect(icon).toHaveCount(1);
-  await expect(icon).toHaveCSS("width", "32px");
-  await expect(icon).toHaveCSS("height", "32px");
+  await expect(icon).toHaveCSS("width", "108px");
+  await expect(icon).toHaveCSS("height", "108px");
 
   const structure = await logo.evaluate(button => {
     const icon = button.querySelector(".planloop-floating-logo__icon");
@@ -94,8 +94,8 @@ test("renders one draggable floating logo and persists its position", async ({ l
   expect(viewport).not.toBeNull();
 
   await logo.evaluate(button => {
-    button.style.left = "calc(50% - 34px)";
-    button.style.top = "calc(50% - 34px)";
+    button.style.left = "calc(50% - 26px)";
+    button.style.top = "calc(50% - 26px)";
     button.style.right = "auto";
     button.style.bottom = "auto";
   });

@@ -8,7 +8,11 @@ export interface ConversationNavigationIndex {
 }
 
 function previewFor(element: HTMLElement): string {
-  return (element.textContent ?? "").replace(/\s+/g, " ").trim().slice(0, 300);
+  const text = (element.textContent ?? "").replace(/\s+/g, " ").trim().slice(0, 300);
+  if (text) return text;
+  return element.querySelector("img, video, audio, canvas, [aria-label*='圖片'], [data-testid*='file']")
+    ? "非文字訊息"
+    : "訊息載入中…";
 }
 
 export function buildConversationNavigationIndex(elements: readonly HTMLElement[]): ConversationNavigationIndex {

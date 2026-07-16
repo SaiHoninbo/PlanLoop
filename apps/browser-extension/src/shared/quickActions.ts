@@ -22,7 +22,7 @@ export interface PinnedAssistantMessage {
 const MAX_QUICK_ACTIONS = 24;
 const MAX_LABEL_LENGTH = 32;
 const MAX_PROMPT_LENGTH = 4000;
-const MAX_PINNED_MESSAGES = 5;
+export const MAX_PINNED_MESSAGES = 10;
 
 export const DEFAULT_QUICK_ACTIONS: readonly QuickAction[] = [
   {
@@ -181,8 +181,7 @@ export function normalizeQuickActionToolbarCollapse(input: unknown): QuickAction
 
 export function normalizePinnedAssistantMessages(input: unknown): PinnedAssistantMessage[] {
   if (!Array.isArray(input)) return [];
-  const seen = new Set<string>();
-  const normalized: PinnedAssistantMessage[] = [];
+  const normalizedByIdentity = new Map<string, PinnedAssistantMessage>();
   for (const candidate of input) {
     if (!candidate || typeof candidate !== "object") continue;
     const record = candidate as Record<string, unknown>;
@@ -190,14 +189,16 @@ export function normalizePinnedAssistantMessages(input: unknown): PinnedAssistan
     const messageId = stringValue(record.messageId);
     if (!conversationKey || !messageId) continue;
     const key = `${conversationKey}\u0000${messageId}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
     const preview = stringValue(record.preview)?.replace(/\s+/g, " ").slice(0, 300);
-    normalized.push({
+    const normalized: PinnedAssistantMessage = {
       conversationKey,
       messageId,
       ...(preview ? { preview } : {}),
-    });
+    };
+    // Move duplicates to the end so the latest occurrence owns both its
+    // preview and its position in the oldest-to-newest ordering.
+    normalizedByIdentity.delete(key);
+    normalizedByIdentity.set(key, normalized);
   }
-  return normalized.slice(-MAX_PINNED_MESSAGES);
+  return [...normalizedByIdentity.values()].slice(-MAX_PINNED_MESSAGES);
 }

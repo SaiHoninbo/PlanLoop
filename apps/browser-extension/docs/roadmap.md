@@ -27,14 +27,43 @@ git_closeout: separately_authorized
 目前實作範圍：
 
 - tab-specific Chrome Side Panel，使用 `setOptions({ tabId })` 後再 `open({ tabId })`。
-- toolbar action：ChatGPT tab 開 Side Panel，其他頁面開 Options。
+- toolbar action：ChatGPT tab 開目前分頁的 Side Panel；設定不再另外維護 Options 頁。
 - ChatGPT 頁面的可拖曳浮動 logo，位置儲存於本機。
-- 「我／GPT」tolerant conversation navigation index；缺少 stable ID 的節點仍可顯示，但不能釘選或跨對話持久導航。
-- service worker pin authority、最多 5 筆 GPT pin、preview normalization 與 bounded mutation queue。
-- full snapshot／incremental active-node and pin events，revision gap 觸發 resync。
-- Side Panel settings drawer 與 Options page 共用 settings normalization、defaults、migration 與 storage adapter。
+- 「我／GPT」tolerant conversation navigation index；缺少 stable ID 的節點仍可顯示，但不能收藏或跨對話持久導航。
+- service worker pin authority、最多 10 筆 GPT 收藏、preview normalization 與 bounded mutation queue。
+- full snapshot／incremental active-node and pin events，revision gap 觸發 resync；Content runtime 更換時會重置 Side Panel snapshot，避免頁面重新整理後沿用失效節點。
+- Side Panel 的「對話／效能設定／快速鈕」頁籤共用 settings normalization、defaults、migration 與 storage adapter，設定只有一個 UI 入口。
 
-目前 local evidence：TypeScript、67 unit tests、production build、15 E2E tests pass；1 benchmark E2E 依既有條件 skip。Chrome 手動 Side Panel acceptance 與 Git closeout 仍是獨立 gate。
+目前 local evidence：TypeScript、100 unit tests、production build；Chrome 手動 Side Panel acceptance 與 Git closeout 仍是獨立 gate。
+
+## 0.4.0：Side Panel unified control surface
+
+```yaml
+status: implemented_local
+settings_surface: sidepanel_only
+options_page: removed
+```
+
+目前實作範圍：
+
+- Side Panel 以「對話／效能設定／快速鈕」三個頁籤集中所有使用者操作。
+- 完整設定與快速鈕管理共用同一個 Side Panel form、storage adapter 與 validation；不再維護獨立 Options 頁。
+- 稍後查看上限統一為 10 筆，保留原本的 pin storage/protocol key 以維持資料相容。
+
+## 1.0：雙入口 Side Panel 與 ChatGPT 串流效能
+
+```yaml
+status: implementation_in_progress
+minimum_chrome_version: "141"
+settings_surface: sidepanel_only
+```
+
+目前實作範圍：
+
+- 浮動 logo 與 toolbar action 共用開啟／關閉 Side Panel 的 toggle 流程。
+- Chrome 原生關閉 Side Panel 後，同步更新 ChatGPT 頁面的浮動 logo 狀態。
+- ChatGPT 頁面只保留快捷鈕執行與區塊收合；快捷鈕管理集中在 Side Panel。
+- Side Panel 隱藏原始對話路徑，對話節點保留目前已掛載 DOM 的保守索引策略。
 
 ## Gate 3：Trust and control UX
 
@@ -61,15 +90,6 @@ requires_separate_authorization: true
 ```
 
 Edge 支援必須另外驗證，不能因為 Chromium 共通性就提前宣稱支援。
-
-## Future：Context Capture
-
-```yaml
-status: deferred
-requires_separate_authorization: true
-```
-
-Capture 必須由使用者選取或明確確認。Gate 2 不授權 generic page capture。
 
 ## Future：PlanLoop handoff
 

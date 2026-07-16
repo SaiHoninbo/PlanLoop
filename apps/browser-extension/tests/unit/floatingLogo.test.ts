@@ -6,6 +6,7 @@ describe("floating logo direct Side Panel entry", () => {
   let dom: JSDOM | undefined;
 
   afterEach(() => {
+    vi.useRealTimers();
     dom?.window.close();
     dom = undefined;
   });
@@ -17,6 +18,8 @@ describe("floating logo direct Side Panel entry", () => {
     expect(handle).not.toBeNull();
 
     const button = handle!.element;
+    expect(button.querySelector(".planloop-floating-logo__center")).not.toBeNull();
+    expect(button.querySelector(".planloop-floating-logo__icon")).not.toBeNull();
     expect(button.dataset.planloopPanelOpen).toBe("false");
     expect(button.title).toBe("開啟 PlanLoop 對話面板");
     expect(button.getAttribute("aria-label")).toBe("開啟 PlanLoop 對話面板");
@@ -72,6 +75,93 @@ describe("floating logo direct Side Panel entry", () => {
 
     expect(onOpen).not.toHaveBeenCalled();
     expect(write).toHaveBeenCalledOnce();
+  });
+
+  it("starts click-only press feedback and restores the idle asset after playback", () => {
+    vi.useFakeTimers();
+    dom = new JSDOM("<!doctype html><body></body>", { pretendToBeVisual: true, url: "https://chatgpt.com/c/test" });
+    const handle = createFloatingLogo(dom.window.document, { onOpen: vi.fn() });
+    const button = handle!.element;
+    const icon = button.querySelector(".planloop-floating-logo__icon") as HTMLElement;
+    const idleAsset = icon.style.backgroundImage;
+    const pointer = new dom.window.Event("pointerdown", { bubbles: true });
+    Object.defineProperty(pointer, "pointerId", { value: 7 });
+    Object.defineProperty(pointer, "clientX", { value: 10 });
+    Object.defineProperty(pointer, "clientY", { value: 10 });
+
+    button.dispatchEvent(pointer);
+
+    expect(button.dataset.planloopPressFeedback).toBe("true");
+    expect(icon.style.backgroundImage).not.toBe(idleAsset);
+
+    vi.advanceTimersByTime(900);
+
+    expect(button.dataset.planloopPressFeedback).toBeUndefined();
+    expect(icon.style.backgroundImage).toBe(idleAsset);
+  });
+
+  it("cancels press feedback when the pointer becomes a drag", () => {
+    dom = new JSDOM("<!doctype html><body></body>", { pretendToBeVisual: true, url: "https://chatgpt.com/c/test" });
+    const handle = createFloatingLogo(dom.window.document, { onOpen: vi.fn() });
+    const button = handle!.element;
+    const icon = button.querySelector(".planloop-floating-logo__icon") as HTMLElement;
+    const idleAsset = icon.style.backgroundImage;
+    const pointer = (type: string, clientX: number, clientY: number): PointerEvent => {
+      const event = new dom!.window.Event(type, { bubbles: true }) as PointerEvent;
+      Object.defineProperties(event, {
+        pointerId: { value: 7 },
+        clientX: { value: clientX },
+        clientY: { value: clientY },
+      });
+      return event;
+    };
+
+    button.dispatchEvent(pointer("pointerdown", 10, 10));
+    expect(button.dataset.planloopPressFeedback).toBe("true");
+    button.dispatchEvent(pointer("pointermove", 30, 30));
+
+    expect(button.dataset.planloopPressFeedback).toBeUndefined();
+    expect(icon.style.backgroundImage).toBe(idleAsset);
+  });
+
+  it("swallows invalidated extension storage errors", async () => {
+    dom = new JSDOM("<!doctype html><body></body>", { pretendToBeVisual: true, url: "https://chatgpt.com/c/test" });
+    const unhandled: unknown[] = [];
+    const onUnhandledRejection = (reason: unknown): void => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandledRejection);
+
+    const handle = createFloatingLogo(dom.window.document, {
+      onOpen: vi.fn(),
+      storage: {
+        read: async () => {
+          throw new Error("Extension context invalidated");
+        },
+        write: async () => {
+          throw new Error("Extension context invalidated");
+        },
+      },
+    });
+    const button = handle!.element;
+    const pointer = (type: string, clientX: number, clientY: number): PointerEvent => {
+      const event = new dom!.window.Event(type, { bubbles: true }) as PointerEvent;
+      Object.defineProperties(event, {
+        pointerId: { value: 7 },
+        clientX: { value: clientX },
+        clientY: { value: clientY },
+      });
+      return event;
+    };
+
+    button.dispatchEvent(pointer("pointerdown", 10, 10));
+    button.dispatchEvent(pointer("pointermove", 30, 30));
+    button.dispatchEvent(pointer("pointerup", 30, 30));
+    await new Promise(resolve => setTimeout(resolve, 0));
+    process.off("unhandledRejection", onUnhandledRejection);
+
+    expect(unhandled).toEqual([]);
+    handle?.destroy();
   });
 
   it("destroys only the logo element", () => {

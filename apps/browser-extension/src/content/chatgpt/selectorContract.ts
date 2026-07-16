@@ -1,5 +1,5 @@
 import type { SelectorHealth } from "../../shared/chatgptTypes.js";
-export const SELECTORS={conversationRoot:"main",message:"[data-message-author-role]",composer:"textarea, [contenteditable='true'][data-lexical-editor='true']"} as const;
+export const SELECTORS={conversationRoot:"main",message:"[data-message-author-role]",composer:"textarea, [contenteditable='true']"} as const;
 function topLevelConversationMessages(root: HTMLElement): HTMLElement[] {
   const auxiliarySurfaceSelector = [
     "aside",

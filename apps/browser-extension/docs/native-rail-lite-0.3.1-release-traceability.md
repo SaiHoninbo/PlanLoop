@@ -1,5 +1,9 @@
 # Native Rail Lite 0.3.1 Release Traceability
 
+> Status: SUPERSEDED_NOT_ACCEPTED. The release-alignment evidence below is retained
+> as the 0.3.1 baseline; the content runtime sentinel was blocked and the next
+> user-visible release is 0.4.0.
+
 ## Scope
 
 This evidence records the 0.3.1 release-alignment gate only. It does not

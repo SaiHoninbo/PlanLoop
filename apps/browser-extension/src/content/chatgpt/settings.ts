@@ -5,7 +5,7 @@ import {
   saveSharedSettings,
 } from "../../shared/settingsStorage.js";
 import type { ExtensionSettings } from "../../shared/settingsSchema.js";
-import type { QuickAction, QuickActionClickMode, QuickActionToolbarCollapse } from "../../shared/quickActions.js";
+import type { QuickAction, QuickActionToolbarCollapse } from "../../shared/quickActions.js";
 
 export type { ExtensionSettings } from "../../shared/settingsSchema.js";
 
@@ -34,17 +34,15 @@ export const EXTENSION_SETTING_KEYS = [
 
 export let extensionSettings: ExtensionSettings = compiledExtensionSettings;
 
-export async function persistQuickActionClickMode(actionId: string, clickMode: QuickActionClickMode): Promise<void> {
-  const quickActions = extensionSettings.quickActions.map(action =>
-    action.id === actionId ? { ...action, clickMode } : action,
-  );
-  extensionSettings = Object.freeze({ ...extensionSettings, quickActions });
-  await saveSharedSettings(createChromeLocalSettingsStorage(), { quickActions });
+export function applyPinnedAssistantMessages(
+  pinnedAssistantMessages: ExtensionSettings["pinnedAssistantMessages"],
+): void {
+  extensionSettings = Object.freeze({ ...extensionSettings, pinnedAssistantMessages });
 }
 
 export async function persistQuickActionDefinition(
   actionId: string,
-  patch: Pick<QuickAction, "label" | "prompt">,
+  patch: Pick<QuickAction, "label" | "prompt" | "enabled" | "clickMode">,
 ): Promise<boolean> {
   const label = patch.label.trim();
   const prompt = patch.prompt.trim();
@@ -53,7 +51,7 @@ export async function persistQuickActionDefinition(
   if (!current) return false;
   const previous = extensionSettings;
   const quickActions = extensionSettings.quickActions.map(action =>
-    action.id === actionId ? { ...action, label, prompt } : action,
+    action.id === actionId ? { ...action, ...patch, label, prompt } : action,
   );
   extensionSettings = Object.freeze({ ...extensionSettings, quickActions });
   try {

@@ -36,7 +36,7 @@ Synthetic benchmark evidence applies only to the locked synthetic benchmark fixt
 
 ## 0.3.0 Browser UI Module
 
-0.3.0 adds a service worker, toolbar action, tab-specific Side Panel and content-script floating logo. The service worker owns pin mutations through a bounded queue; content scripts and the Side Panel send requests and receive local updates. Conversation snapshots, active-node events and pending navigation are tab-scoped. Stable message IDs are required for persistent pinning and cross-conversation navigation; ephemeral nodes remain visible but cannot be pinned or persistently navigated.
+0.3.0 adds a service worker, toolbar action, tab-specific Side Panel and content-script floating logo. The service worker owns saved-reply mutations through a bounded queue; content scripts and the Side Panel send requests and receive local updates. Conversation snapshots, active-node events and pending navigation are tab-scoped and carry a Content runtime identity so a page reload can replace stale state. The navigation index is intentionally limited to currently mounted ChatGPT DOM nodes; it does not fetch private APIs or force-load the complete transcript. Stable message IDs are required for persistent saved-reply navigation; ephemeral nodes remain visible but cannot be saved or persistently navigated. The user-facing label for this saved-reply list is “稍後查看”; the internal storage and protocol names remain pin-compatible for data stability.
 
 ```yaml
 runtime_permissions:
@@ -47,16 +47,16 @@ runtime_permissions:
   host_permissions:
     - https://chatgpt.com/*
   tabs_permission: forbidden
-  minimum_chrome_version: "116"
+  minimum_chrome_version: "141"
 release_state:
   implementation: locally_verified
   chrome_runtime_smoke: pending_manual_acceptance
-  git_closeout: not_authorized
+  git_closeout: reconciled_and_committed
 ```
 
 ## Product Master Plan Relock
 
-Adopt `PLANLOOP_COMPANION_WEB_PRODUCTIVITY_EXTENSION_MASTER_PLAN` as the product-level direction without changing Gate 2 authority. The master plan positions Safe Collapse as the first web performance module, with later gated modules for product UX, browser context capture, PlanLoop handoff, workflow status, Edge compatibility, and additional adapters.
+Adopt `PLANLOOP_COMPANION_WEB_PRODUCTIVITY_EXTENSION_MASTER_PLAN` as the product-level direction without changing Gate 2 authority. The master plan positions Safe Collapse as the first web performance module, with later gated modules for product UX, PlanLoop handoff, workflow status, Edge compatibility, and additional adapters.
 
 Chrome Gate 2 local support is verified. This is not browser store release approval:
 
@@ -80,7 +80,7 @@ store_identity:
     - packaging_and_store_submission_gate
 ```
 
-The current store-facing name should stay narrow until Context Capture or Quick Actions passes a separate gate:
+The current store-facing name should stay narrow until Quick Actions passes a separate gate:
 
 ```text
 PlanLoop Companion - ChatGPT Long Conversation Helper

@@ -5,6 +5,7 @@ import {
   fillComposer,
   isMessageOccluded,
   isPinEligible,
+  submitComposer,
   type QuickActionCommandResult,
 } from "../../src/content/chatgpt/quickActionBar.js";
 import type { QuickAction } from "../../src/shared/quickActions.js";
@@ -90,6 +91,57 @@ describe("quick action composer insertion", () => {
     expect(fillComposer(dom.window.document, "X")).toBe(true);
     expect(composer.textContent).toBe("heXllo");
   });
+
+  it("inserts into the current ChatGPT prompt contenteditable without a Lexical marker", () => {
+    const dom = createDom(`<main><div id="prompt-textarea" contenteditable="true">hello</div></main>`);
+    const composer = dom.window.document.querySelector<HTMLElement>("#prompt-textarea")!;
+    Object.defineProperty(composer, "isContentEditable", { value: true });
+    composer.focus();
+    const range = dom.window.document.createRange();
+    range.setStart(composer.firstChild!, 2);
+    range.setEnd(composer.firstChild!, 2);
+    const selection = dom.window.getSelection()!;
+    selection.removeAllRanges();
+    selection.addRange(range);
+
+    expect(fillComposer(dom.window.document, "X")).toBe(true);
+    expect(composer.textContent).toBe("heXllo");
+  });
+
+  it("uses the visible contenteditable when an old hidden textarea remains in the DOM", () => {
+    const dom = createDom(`
+      <main>
+        <textarea aria-label="Message" style="display:none"></textarea>
+        <div contenteditable="true" data-lexical-editor="true"></div>
+      </main>
+    `);
+    const composer = dom.window.document.querySelector<HTMLElement>("[contenteditable='true']")!;
+    Object.defineProperty(composer, "isContentEditable", { value: true });
+
+    expect(fillComposer(dom.window.document, "提示")).toBe(true);
+    expect(composer.textContent).toBe("提示");
+    expect(dom.window.document.querySelector("textarea")?.value).toBe("");
+  });
+
+  it("submits a contenteditable composer through a localized send button", () => {
+    const dom = createDom(`
+      <main>
+        <div id="prompt-textarea" contenteditable="true">草稿</div>
+        <section data-planloop-owned="quick-actions">
+          <button aria-label="記事：一次插入後送出" type="button">↵</button>
+        </section>
+        <button aria-label="傳送訊息" type="button">送出</button>
+      </main>
+    `);
+    const composer = dom.window.document.querySelector<HTMLElement>("#prompt-textarea")!;
+    Object.defineProperty(composer, "isContentEditable", { value: true });
+    const send = dom.window.document.querySelector<HTMLButtonElement>("button[aria-label='傳送訊息']")!;
+    let clicked = false;
+    send.addEventListener("click", () => { clicked = true; });
+
+    expect(submitComposer(dom.window.document)).toBe(true);
+    expect(clicked).toBe(true);
+  });
 });
 
 describe("pin visibility", () => {
@@ -141,8 +193,6 @@ describe("direct quick-action toolbar", () => {
     const root = dom.window.document.querySelector("main") as HTMLElement;
     const assistant = root.querySelector("article") as HTMLElement;
     const commands: Array<{ actionId: string; mode: "fill" | "send" }> = [];
-    const edit = vi.fn(async () => true);
-    const reorder = vi.fn(async () => true);
     const results: QuickActionCommandResult[] = [];
     const handle = createQuickActionUi(
       dom.window.document,
@@ -154,32 +204,58 @@ describe("direct quick-action toolbar", () => {
       {
         onCommand: (nextAction, mode) => {
           commands.push({ actionId: nextAction.id, mode });
-          const result: QuickActionCommandResult = mode === "send" ? "SENT" : "FILLED";
+          const result: QuickActionCommandResult = mode === "send" ? { status: "SENT" } : { status: "FILLED" };
           results.push(result);
           return result;
         },
-        onEditAction: edit,
-        onReorder: reorder,
         onToolbarCollapseChange: vi.fn(),
         canPin: () => false,
         isPinned: () => false,
         onTogglePin: vi.fn(),
       },
     );
-    return { dom, root, handle, commands, edit, reorder, results };
+    return { dom, root, handle, commands, results };
   }
 
-  it("renders each group in direct ↵ label ➤ order and executes the clicked command", () => {
-    const { dom, root, handle, commands } = createToolbarTest();
+  it("renders only the input toolbar", () => {
+    const { dom, root, handle } = createToolbarTest();
+
+    expect(root.querySelector("[data-planloop-quick-action-location='reply']")).toBeNull();
+    expect(root.querySelector("[data-planloop-quick-action-location='composer']")).not.toBeNull();
+
+    handle.dispose();
+    dom.window.close();
+  });
+
+  it("uses the downward arrow while expanded and upward arrow while collapsed", () => {
+    const { dom, root, handle } = createToolbarTest();
+    const panel = root.querySelector<HTMLElement>("[data-planloop-quick-action-location='composer']")!;
+    const collapse = panel.querySelector<HTMLButtonElement>("[data-planloop-quick-action-collapse='composer']")!;
+
+    expect(collapse.textContent).toBe("⌄");
+    collapse.click();
+    expect(collapse.textContent).toBe("⌃");
+
+    handle.dispose();
+    dom.window.close();
+  });
+
+  it("renders an insert label and an execute control", () => {
+    const { dom, root, handle, commands } = createToolbarTest(false, [
+      action("summary", "總結", "請整理", "send"),
+      action("note", "記事", "請記錄"),
+    ]);
     const group = root.querySelector<HTMLElement>("[data-planloop-quick-action-location='composer'] .planloop-quick-action-group")!;
-    expect([...group.children].map(child => child.getAttribute("data-quick-action-mode") ?? ((child as HTMLElement).dataset.quickActionMain === "true" ? "label" : "unknown"))).toEqual([
-      "fill",
+    expect([...group.children].map(child => child.getAttribute("data-quick-action-mode") ?? ((child as HTMLElement).dataset.quickActionMain === "true" ? "label" : ((child as HTMLElement).dataset.quickActionEdit === "true" ? "edit" : "unknown")))).toEqual([
       "label",
       "send",
     ]);
-    expect([...group.querySelectorAll<HTMLButtonElement>("button")].map(button => button.textContent)).toEqual(["➤", "總結", "↵"]);
+    expect([...group.querySelectorAll<HTMLButtonElement>("button")].map(button => button.textContent)).toEqual(["總結", "↵"]);
+    expect(group.draggable).toBe(false);
+    expect(group.querySelector("[data-quick-action-edit='true']")).toBeNull();
+    expect(group.querySelector("[data-quick-action-mode='fill']")).toBeNull();
 
-    group.querySelector<HTMLButtonElement>("[data-quick-action-mode='fill']")!.click();
+    group.querySelector<HTMLButtonElement>("[data-quick-action-main='true']")!.click();
     group.querySelector<HTMLButtonElement>("[data-quick-action-mode='send']")!.click();
     expect(commands).toEqual([
       { actionId: "summary", mode: "fill" },
@@ -189,10 +265,44 @@ describe("direct quick-action toolbar", () => {
     dom.window.close();
   });
 
-  it("keeps fill enabled while streaming and disables send with an explicit hint", () => {
+  it("reports blocked command results through the feedback callback", () => {
+    const dom = createDom(`
+      <main>
+        <article data-message-author-role="assistant" data-message-id="assistant-1">reply</article>
+        <form><textarea aria-label="Message"></textarea></form>
+      </main>
+    `);
+    const root = dom.window.document.querySelector("main") as HTMLElement;
+    const assistant = root.querySelector("article") as HTMLElement;
+    const feedback = vi.fn();
+    const handle = createQuickActionUi(
+      dom.window.document,
+      root,
+      assistant,
+      [action("summary", "總結", "請整理")],
+      { reply: false, composer: false },
+      false,
+      {
+        onCommand: () => ({ status: "BLOCKED", reason: "STREAMING" }),
+        onCommandFeedback: feedback,
+        onToolbarCollapseChange: vi.fn(),
+        canPin: () => false,
+        isPinned: () => false,
+        onTogglePin: vi.fn(),
+      },
+    );
+
+    root.querySelector<HTMLButtonElement>("[data-quick-action-main='true']")!.click();
+
+    expect(feedback).toHaveBeenCalledWith({ status: "BLOCKED", reason: "STREAMING" });
+    handle.dispose();
+    dom.window.close();
+  });
+
+  it("keeps insertion enabled while streaming and disables send with an explicit hint", () => {
     const { dom, root, handle } = createToolbarTest(true);
     const panel = root.querySelector<HTMLElement>("[data-planloop-quick-action-location='composer']")!;
-    expect(panel.querySelector<HTMLButtonElement>("[data-quick-action-mode='fill']")!.disabled).toBe(false);
+    expect(panel.querySelector<HTMLButtonElement>("[data-quick-action-main='true']")!.disabled).toBe(false);
     const send = panel.querySelector<HTMLButtonElement>("[data-quick-action-mode='send']")!;
     expect(send.disabled).toBe(true);
     expect(send.title).toContain("等待目前回答完成");
@@ -200,33 +310,4 @@ describe("direct quick-action toolbar", () => {
     dom.window.close();
   });
 
-  it("opens an inline label/prompt editor and saves on Enter", async () => {
-    const { dom, root, handle, edit } = createToolbarTest();
-    const label = root.querySelector<HTMLButtonElement>("[data-planloop-quick-action-location='composer'] [data-quick-action-main='true']")!;
-    label.click();
-    const editor = root.querySelector<HTMLElement>("[data-quick-action-editor='true']")!;
-    editor.querySelector<HTMLInputElement>("[data-quick-action-edit-label='true']")!.value = "新名稱";
-    editor.querySelector<HTMLTextAreaElement>("[data-quick-action-edit-prompt='true']")!.value = "新提示";
-    editor.querySelector<HTMLTextAreaElement>("[data-quick-action-edit-prompt='true']")!.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
-    await new Promise(resolve => setTimeout(resolve, 0));
-    expect(edit).toHaveBeenCalledWith("summary", { label: "新名稱", prompt: "新提示" });
-    expect(root.querySelector<HTMLElement>("[data-planloop-quick-action-location='composer'] [data-quick-action-main='true']")?.textContent).toBe("新名稱");
-    handle.dispose();
-    dom.window.close();
-  });
-
-  it("persists a whole-group drag reorder through the callback", async () => {
-    const { dom, root, handle, reorder } = createToolbarTest();
-    const content = root.querySelector<HTMLElement>("[data-planloop-quick-action-location='composer'] [data-planloop-quick-actions-content]")!;
-    const groups = [...content.querySelectorAll<HTMLElement>(":scope > .planloop-quick-action-group")];
-    const dragStart = new dom.window.Event("dragstart", { bubbles: true });
-    Object.defineProperty(dragStart, "dataTransfer", { value: { effectAllowed: "move", setData: vi.fn() } });
-    groups[1].dispatchEvent(dragStart);
-    groups[0].dispatchEvent(new dom.window.Event("dragover", { bubbles: true, cancelable: true }));
-    groups[0].dispatchEvent(new dom.window.Event("drop", { bubbles: true, cancelable: true }));
-    await new Promise(resolve => setTimeout(resolve, 0));
-    expect(reorder).toHaveBeenCalledWith(["note", "summary"]);
-    handle.dispose();
-    dom.window.close();
-  });
 });

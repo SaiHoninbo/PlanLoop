@@ -59,17 +59,75 @@ imports:
     remote_url: "https://github.com/SaiHoninbo/PlanLoopExtension.git"
     source_branch: main
     destination: apps/browser-extension
-    state: IMPORTED_COMMITTED_SNAPSHOT
+    state: RECONCILED_AND_COMMITTED
     source_head: 5411b85f7f63dad4f4e39a3e0c0fe548f81cff8b
     origin_main_head: 5411b85f7f63dad4f4e39a3e0c0fe548f81cff8b
     source_tree_sha: b40d0254cb6ba8dfc026ac2feb3c14f0da4a676d
     ahead_behind: "0/0"
-    status_raw_sha256: 4a368142f212a928770115d68947da61852dd153c6ecf27505b26f30c794d7d3
+    status_raw_sha256: d52ba8508351ad1e600a6f6dfcef6258104e51d094ae65b1610032bc8a0bc4d3
     staged_tracked_count: 0
-    unstaged_tracked_count: 43
-    tracked_changed_unique_count: 43
-    untracked_recursive_count: 3
+    unstaged_tracked_count: 44
+    tracked_changed_unique_count: 44
+    untracked_recursive_count: 7
     working_tree_included: false
+    followup_working_tree_sync:
+      date: 2026-07-16
+      source_release: 1.0
+      recorded_destination_state: WORKING_TREE_SYNCED_UNCOMMITTED
+      normalized_destination_state: WORKING_TREE_SYNC_APPLIED_UNREVIEWED
+      generated_outputs_included: false
+      destination_local_changes_preserved: true
+    post_sync_reconciliation:
+      review_date: 2026-07-17
+      result: PASS_CURRENT_CONTENT_RECONCILIATION_PROVEN
+      destination_state_before_commit: WORKING_TREE_RECONCILED_UNCOMMITTED
+      temporal_boundary: UNPROVEN_RECORDED_PROVENANCE_LIMITATION
+      further_timestamp_investigation_required: false
+      source_missing_in_destination: 0
+      divergent_files_reviewed: 3
+      destination_only_items_reviewed: 10
+      both_deleted_paths_reviewed: 9
+      all_source_hunks_accounted_for: true
+      true_conflicts: 0
+      exact_hunk_repair: NOT_REQUIRED
+    verification:
+      npm_ci: PASS
+      npm_run_check: PASS
+      npm_test: PASS
+      unit_test_files: 29
+      unit_tests: 128
+      npm_run_build: PASS
+      build_output_contract: PASS
+      npm_run_test_e2e: PASS
+      e2e_passed: 31
+      e2e_skipped: 1
+      git_diff_check: PASS
+      generated_outputs_included: false
+    closeout:
+      result: RECONCILED_AND_COMMITTED
+      commit_message: "feat(migration): reconcile browser extension 1.0 working tree"
+      push: NOT_PERFORMED
+    asset_scope:
+      included_referenced_assets:
+        - path: apps/browser-extension/assets/planloop-apple-logo-transparent.png
+          sha256: f34b2a8b44e5e9ba2620b66bdba91f7768d2ff7d313378c5f54f4b0eb8259272
+        - path: apps/browser-extension/assets/planloop-apple-idle-particles-transparent.gif
+          sha256: 6303b7ceeed12851616b6f7f870a18937afc1d5a28fc88f4d674095bcfa9d2b8
+        - path: apps/browser-extension/assets/planloop-apple-press-particles-transparent.gif
+          sha256: 9707b75bd82467a5799cda1274d7ae2fae693ab3aeb4a58eae6c048ad1a6a2eb
+      included_declarations:
+        - apps/browser-extension/src/assets.d.ts
+      excluded_unreferenced_assets:
+        - apps/browser-extension/assets/planloop-a-locked-orbit-black.gif
+        - apps/browser-extension/assets/planloop-a-locked-radial-transparent.gif
+        - apps/browser-extension/assets/planloop-apple-center-transparent.png
+        - apps/browser-extension/assets/planloop-apple-idle-orbit-transparent.gif
+        - apps/browser-extension/assets/planloop-apple-press-radial-transparent.gif
+      excluded_asset_policy: CHECKPOINT_PRESERVED_NO_DELETE_NO_CLOSEOUT_COMMIT
+    preservation_checkpoint:
+      result: COMPLETE
+      branch_ref: codex/migration-checkpoint-20260717
+      checkout_performed: false
     import_source: EXACT_COMMITTED_TREE
     history_strategy: GIT_SUBTREE_FULL_HISTORY
     import_result:

@@ -13,16 +13,16 @@ export interface ComposerSelection {
   range?: Range;
 }
 
-export type QuickActionCommandResult = "FILLED" | "SENT" | "NOOP";
-
-export interface QuickActionEdit {
-  label: string;
-  prompt: string;
-}
+export type QuickActionCommandResult =
+  | { status: "FILLED" }
+  | { status: "SENT" }
+  | {
+      status: "BLOCKED";
+      reason: "SELECTOR_UNHEALTHY" | "COMPOSER_UNAVAILABLE" | "STREAMING" | "SEND_UNAVAILABLE";
+    };
 
 export interface QuickActionUiHandle {
   dispose(): void;
-  syncActionMode(actionId: string, clickMode: QuickActionClickMode): void;
 }
 
 export interface QuickActionUiCallbacks {
@@ -31,8 +31,7 @@ export interface QuickActionUiCallbacks {
     mode: QuickActionClickMode,
     selection: ComposerSelection | null,
   ): QuickActionCommandResult;
-  onEditAction(actionId: string, patch: QuickActionEdit): Promise<boolean>;
-  onReorder(actionIds: readonly string[]): Promise<boolean>;
+  onCommandFeedback?(result: QuickActionCommandResult): void;
   onToolbarCollapseChange(location: QuickActionToolbarLocation, collapsed: boolean): void;
   canPin(message: HTMLElement): boolean;
   isPinned(message: HTMLElement): boolean;
@@ -44,10 +43,7 @@ interface ToolbarCallbacks {
   onBeforeInteraction(): void;
   consumeSelection(): ComposerSelection | null;
   onCommand(action: QuickAction, mode: QuickActionClickMode, selection: ComposerSelection | null): QuickActionCommandResult;
-  onEditAction(actionId: string, patch: QuickActionEdit): Promise<boolean>;
-  onReorder(actionIds: readonly string[]): Promise<boolean>;
-  onActionUpdated(actionId: string, patch: QuickActionEdit): void;
-  onOrderUpdated(actionIds: readonly string[]): void;
+  onCommandFeedback?(result: QuickActionCommandResult): void;
   onCollapseChange(location: QuickActionToolbarLocation, collapsed: boolean): void;
 }
 
@@ -55,8 +51,20 @@ function enabledActions(actions: readonly QuickAction[]): QuickAction[] {
   return actions.filter(action => action.enabled && action.label.trim() && action.prompt.trim());
 }
 
+function isUsableComposer(composer: HTMLElement): boolean {
+  if ("disabled" in composer && Boolean((composer as HTMLInputElement).disabled)) return false;
+  const view = composer.ownerDocument.defaultView;
+  if (!view) return true;
+  const style = view.getComputedStyle(composer);
+  return style.display !== "none" && style.visibility !== "hidden";
+}
+
 function activeComposer(document: Document): HTMLElement | null {
-  return document.querySelector<HTMLElement>(SELECTORS.composer);
+  const candidates = [...document.querySelectorAll<HTMLElement>(SELECTORS.composer)];
+  return candidates.find(composer => composer === document.activeElement && isUsableComposer(composer))
+    ?? candidates.find(isUsableComposer)
+    ?? candidates.find(composer => !("disabled" in composer) || !Boolean((composer as HTMLInputElement).disabled))
+    ?? null;
 }
 
 function isTextComposer(composer: HTMLElement): composer is HTMLTextAreaElement | HTMLInputElement {
@@ -148,8 +156,12 @@ export function submitComposer(document: Document): boolean {
     else form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
     return true;
   }
-  const button = document.querySelector<HTMLButtonElement>(
-    "button[data-testid='send-button']:not([disabled]), button[aria-label*='Send']:not([disabled])",
+  const button = [...document.querySelectorAll<HTMLButtonElement>(
+    "button[data-testid='send-button'], button[data-testid*='send'], button[aria-label*='Send' i], button[aria-label*='傳送'], button[aria-label*='送出'], button[title*='Send' i], button[title*='傳送'], button[title*='送出'], button[type='submit']",
+  )].find(candidate =>
+    !candidate.closest("[data-planloop-owned], [data-planloop-quick-actions='true']")
+      && !candidate.disabled
+      && candidate.getAttribute("aria-disabled") !== "true",
   );
   if (!button) return false;
   button.click();
@@ -169,6 +181,7 @@ function createModeButton(
   onBeforeInteraction: () => void,
   onCommand: (action: QuickAction, mode: QuickActionClickMode, selection: ComposerSelection | null) => QuickActionCommandResult,
   consumeSelection: () => ComposerSelection | null,
+  onCommandFeedback?: (result: QuickActionCommandResult) => void,
 ): HTMLButtonElement {
   const button = document.createElement("button");
   button.type = "button";
@@ -176,10 +189,9 @@ function createModeButton(
   button.dataset.quickActionId = action.id;
   button.dataset.quickActionMode = mode;
   button.textContent = mode === "send" ? "↵" : "➤";
-  button.setAttribute("aria-label", `${action.label}：${modeLabel(mode)}`);
-  button.title = modeLabel(mode);
-  button.setAttribute("aria-pressed", String(action.clickMode === mode));
-  button.classList.toggle("is-active", action.clickMode === mode);
+  const onceLabel = `一次${modeLabel(mode)}`;
+  button.setAttribute("aria-label", `${action.label}：${onceLabel}`);
+  button.title = onceLabel;
   if (mode === "send" && streaming) {
     button.disabled = true;
     button.setAttribute("aria-label", `${action.label}：等待目前回答完成`);
@@ -189,7 +201,8 @@ function createModeButton(
   button.addEventListener("pointerdown", onBeforeInteraction);
   button.addEventListener("click", () => {
     if (button.disabled) return;
-    onCommand(getAction(action.id) ?? action, mode, consumeSelection());
+    const result = onCommand(getAction(action.id) ?? action, mode, consumeSelection());
+    onCommandFeedback?.(result);
   });
   return button;
 }
@@ -197,84 +210,8 @@ function createModeButton(
 function updateActionLabelElement(element: HTMLElement, action: QuickAction): void {
   element.textContent = action.label;
   element.dataset.quickActionPrompt = action.prompt;
-  element.title = "點擊編輯名稱與提示詞";
-  element.setAttribute("aria-label", `${action.label}（編輯快捷鈕）`);
-}
-
-function createInlineEditor(
-  document: Document,
-  action: QuickAction,
-  onSave: (patch: QuickActionEdit) => Promise<boolean>,
-  onCancel: () => void,
-): HTMLElement {
-  const editor = document.createElement("span");
-  editor.className = "planloop-quick-action-editor";
-  editor.dataset.quickActionEditor = "true";
-
-  const labelInput = document.createElement("input");
-  labelInput.type = "text";
-  labelInput.value = action.label;
-  labelInput.maxLength = 32;
-  labelInput.dataset.quickActionEditLabel = "true";
-  labelInput.setAttribute("aria-label", "快捷鈕名稱");
-
-  const promptInput = document.createElement("textarea");
-  promptInput.value = action.prompt;
-  promptInput.rows = 2;
-  promptInput.maxLength = 4000;
-  promptInput.dataset.quickActionEditPrompt = "true";
-  promptInput.setAttribute("aria-label", "快捷鈕提示詞");
-
-  const status = document.createElement("span");
-  status.className = "planloop-quick-action-editor-status";
-  status.setAttribute("aria-live", "polite");
-
-  let saving = false;
-  let closed = false;
-  const save = async (): Promise<void> => {
-    if (saving || closed) return;
-    const patch = { label: labelInput.value.trim(), prompt: promptInput.value.trim() };
-    if (!patch.label || !patch.prompt) {
-      status.textContent = "名稱與提示詞不可空白";
-      labelInput.setAttribute("aria-invalid", String(!patch.label));
-      promptInput.setAttribute("aria-invalid", String(!patch.prompt));
-      return;
-    }
-    saving = true;
-    status.textContent = "儲存中…";
-    if (await onSave(patch)) {
-      closed = true;
-      onCancel();
-    } else {
-      saving = false;
-      status.textContent = "儲存失敗，請重試";
-    }
-  };
-
-  const scheduleBlurSave = (event: FocusEvent): void => {
-    const nextTarget = event.relatedTarget;
-    if (nextTarget instanceof Node && editor.contains(nextTarget)) return;
-    globalThis.setTimeout(() => {
-      if (!closed && !editor.contains(document.activeElement)) void save();
-    }, 0);
-  };
-  const onKeyDown = (event: KeyboardEvent): void => {
-    if (event.key === "Escape") {
-      event.preventDefault();
-      closed = true;
-      onCancel();
-    } else if (event.key === "Enter") {
-      event.preventDefault();
-      void save();
-    }
-  };
-  labelInput.addEventListener("keydown", onKeyDown);
-  promptInput.addEventListener("keydown", onKeyDown);
-  labelInput.addEventListener("focusout", scheduleBlurSave);
-  promptInput.addEventListener("focusout", scheduleBlurSave);
-  editor.append(labelInput, promptInput, status);
-  globalThis.setTimeout(() => labelInput.focus(), 0);
-  return editor;
+  element.title = "插入到游標；沒有游標時加到內容最後";
+  element.setAttribute("aria-label", `${action.label}（插入到游標；沒有游標時加到內容最後）`);
 }
 
 function createToolbar(
@@ -318,7 +255,7 @@ function createToolbar(
   const updateCollapse = (nextCollapsed: boolean): void => {
     content.hidden = nextCollapsed;
     collapse.setAttribute("aria-expanded", String(!nextCollapsed));
-    collapse.textContent = nextCollapsed ? "⌄" : "⌃";
+    collapse.textContent = nextCollapsed ? "⌃" : "⌄";
     collapse.setAttribute("aria-label", nextCollapsed ? `展開${title.textContent}` : `收合${title.textContent}`);
     collapse.title = collapse.getAttribute("aria-label")!;
     container.dataset.planloopCollapsed = String(nextCollapsed);
@@ -334,7 +271,6 @@ function createToolbar(
     const group = document.createElement("div");
     group.className = "planloop-quick-action-group";
     group.dataset.quickActionId = action.id;
-    group.draggable = true;
 
     const label = document.createElement("button");
     label.type = "button";
@@ -344,41 +280,15 @@ function createToolbar(
     label.dataset.quickActionLabel = "true";
     updateActionLabelElement(label, action);
 
-    const closeEditor = (editor: HTMLElement): void => {
-      editor.replaceWith(label);
-      delete group.dataset.editing;
-    };
+    label.addEventListener("pointerdown", callbacks.onBeforeInteraction);
     label.addEventListener("click", event => {
       event.stopPropagation();
-      if (group.dataset.editing === "true") return;
-      group.dataset.editing = "true";
+      callbacks.onBeforeInteraction();
       const currentAction = callbacks.getAction(action.id) ?? action;
-      const editor = createInlineEditor(
-        document,
-        currentAction,
-        async patch => {
-          const saved = await callbacks.onEditAction(action.id, patch);
-          if (saved) {
-            updateActionLabelElement(label, { ...action, ...patch });
-            callbacks.onActionUpdated(action.id, patch);
-          }
-          return saved;
-        },
-        () => closeEditor(editor),
-      );
-      label.replaceWith(editor);
+      const result = callbacks.onCommand(currentAction, "fill", callbacks.consumeSelection());
+      callbacks.onCommandFeedback?.(result);
     });
 
-    const fillButton = createModeButton(
-      document,
-      action,
-      "fill",
-      streaming,
-      callbacks.getAction,
-      callbacks.onBeforeInteraction,
-      callbacks.onCommand,
-      callbacks.consumeSelection,
-    );
     const sendButton = createModeButton(
       document,
       action,
@@ -388,69 +298,14 @@ function createToolbar(
       callbacks.onBeforeInteraction,
       callbacks.onCommand,
       callbacks.consumeSelection,
+      callbacks.onCommandFeedback,
     );
-    group.append(fillButton, label, sendButton);
+    group.append(label, sendButton);
     content.append(group);
   }
 
-  let draggingId: string | null = null;
-  let dragOrderBefore: string[] | null = null;
-  const groupForTarget = (target: EventTarget | null): HTMLElement | null => {
-    if (!(target instanceof Element)) return null;
-    const candidate = target.closest<HTMLElement>(".planloop-quick-action-group");
-    return candidate && candidate.parentElement === content ? candidate : null;
-  };
-  const readOrder = (): string[] => [...content.querySelectorAll<HTMLElement>(":scope > .planloop-quick-action-group")]
-    .map(element => element.dataset.quickActionId)
-    .filter((id): id is string => Boolean(id));
-
-  content.addEventListener("dragstart", event => {
-    const groupTarget = groupForTarget(event.target);
-    if (!groupTarget || groupTarget.dataset.editing === "true") {
-      event.preventDefault();
-      return;
-    }
-    if (event.target instanceof Element && event.target !== groupTarget && event.target.closest("input, textarea")) {
-      event.preventDefault();
-      return;
-    }
-    draggingId = groupTarget.dataset.quickActionId ?? null;
-    dragOrderBefore = readOrder();
-    groupTarget.classList.add("is-dragging");
-    if (typeof DragEvent !== "undefined" && event instanceof DragEvent && event.dataTransfer) event.dataTransfer.effectAllowed = "move";
-  });
-  content.addEventListener("dragover", event => {
-    if (!draggingId || !groupForTarget(event.target)) return;
-    event.preventDefault();
-  });
-  content.addEventListener("drop", event => {
-    const targetGroup = groupForTarget(event.target);
-    if (!draggingId || !targetGroup || targetGroup.dataset.quickActionId === draggingId) return;
-    event.preventDefault();
-    const sourceGroup = [...content.querySelectorAll<HTMLElement>(":scope > .planloop-quick-action-group")]
-      .find(group => group.dataset.quickActionId === draggingId);
-    if (!sourceGroup) return;
-    const targetRect = targetGroup.getBoundingClientRect();
-    const clientX = "clientX" in event && typeof event.clientX === "number" ? event.clientX : 0;
-    const placeAfter = clientX > targetRect.left + targetRect.width / 2;
-    sourceGroup.remove();
-    if (placeAfter) targetGroup.after(sourceGroup);
-    else targetGroup.before(sourceGroup);
-    const nextOrder = readOrder();
-    void callbacks.onReorder(nextOrder).then(saved => {
-      if (saved) callbacks.onOrderUpdated(nextOrder);
-      else if (dragOrderBefore) callbacks.onOrderUpdated(dragOrderBefore);
-    });
-  });
-  content.addEventListener("dragend", event => {
-    const groupTarget = groupForTarget(event.target);
-    groupTarget?.classList.remove("is-dragging");
-    draggingId = null;
-    dragOrderBefore = null;
-  });
-
-  header.append(title, collapse);
-  container.append(header, content);
+  header.append(title);
+  container.append(header, content, collapse);
   updateCollapse(collapsed);
   if (placement === "before") anchor.before(container);
   else anchor.after(container);
@@ -494,8 +349,6 @@ export function createQuickActionUi(
   streaming: boolean,
   callbacks: QuickActionUiCallbacks,
 ): QuickActionUiHandle {
-  const actionState = new Map(actions.map(action => [action.id, { ...action }]));
-  let actionOrder = actions.map(action => action.id);
   let pendingSelection: ComposerSelection | null = null;
   const rememberSelection = (): void => {
     const selection = captureComposerSelection(document);
@@ -506,88 +359,17 @@ export function createQuickActionUi(
     pendingSelection = null;
     return selection;
   };
-  let replyToolbar: HTMLElement | null = null;
   let composerToolbar: HTMLElement | null = null;
-  let pinVisibilityObserver: MutationObserver | null = null;
   let pinRecalculateRaf: number | null = null;
-  const orderedActions = (): QuickAction[] => actionOrder
-    .map(actionId => actionState.get(actionId))
-    .filter((action): action is QuickAction => Boolean(action));
-
-  const syncActionDefinition = (actionId: string): void => {
-    const action = actionState.get(actionId);
-    if (!action) return;
-    for (const toolbar of [replyToolbar, composerToolbar]) {
-      if (!toolbar) continue;
-      for (const label of toolbar.querySelectorAll<HTMLElement>("[data-quick-action-label='true']")) {
-        if (label.dataset.quickActionId === actionId) updateActionLabelElement(label, action);
-      }
-      for (const button of toolbar.querySelectorAll<HTMLButtonElement>("[data-quick-action-mode]")) {
-        if (button.dataset.quickActionId !== actionId) continue;
-        button.setAttribute("aria-label", `${action.label}：${button.dataset.quickActionMode === "send" ? modeLabel("send") : modeLabel("fill")}`);
-      }
-    }
-  };
-
-  const syncActionOrder = (): void => {
-    for (const toolbar of [replyToolbar, composerToolbar]) {
-      const content = toolbar?.querySelector<HTMLElement>("[data-planloop-quick-actions-content]");
-      if (!content) continue;
-      const groups = new Map(
-        [...content.querySelectorAll<HTMLElement>(":scope > .planloop-quick-action-group")]
-          .map(group => [group.dataset.quickActionId, group] as const),
-      );
-      for (const actionId of actionOrder) {
-        const group = groups.get(actionId);
-        if (group) content.append(group);
-      }
-    }
-  };
 
   const toolbarCallbacks: ToolbarCallbacks = {
-    getAction: actionId => actionState.get(actionId),
+    getAction: actionId => actions.find(action => action.id === actionId),
     onBeforeInteraction: rememberSelection,
     consumeSelection,
     onCommand: callbacks.onCommand,
-    onEditAction: callbacks.onEditAction,
-    onReorder: callbacks.onReorder,
-    onActionUpdated: (actionId, patch) => {
-      const action = actionState.get(actionId);
-      if (!action) return;
-      actionState.set(actionId, { ...action, ...patch });
-      syncActionDefinition(actionId);
-    },
-    onOrderUpdated: nextOrder => {
-      actionOrder = [...nextOrder];
-      syncActionOrder();
-    },
+    onCommandFeedback: callbacks.onCommandFeedback,
     onCollapseChange: callbacks.onToolbarCollapseChange,
   };
-
-  const syncActionMode = (actionId: string, clickMode: QuickActionClickMode): void => {
-    for (const toolbar of [replyToolbar, composerToolbar]) {
-      if (!toolbar) continue;
-      for (const button of toolbar.querySelectorAll<HTMLButtonElement>("[data-quick-action-mode]")) {
-        if (button.dataset.quickActionId !== actionId) continue;
-        const active = button.dataset.quickActionMode === clickMode;
-        button.setAttribute("aria-pressed", String(active));
-        button.classList.toggle("is-active", active);
-      }
-    }
-  };
-
-  replyToolbar = latestAssistant
-    ? createToolbar(
-      document,
-      latestAssistant,
-      "after",
-      "reply",
-      orderedActions(),
-      collapseState.reply,
-      streaming,
-      toolbarCallbacks,
-    )
-    : null;
 
   const composer = activeComposer(document);
   const composerAnchor = composer?.closest("form") ?? composer;
@@ -597,7 +379,7 @@ export function createQuickActionUi(
       composerAnchor,
       "before",
       "composer",
-      orderedActions(),
+      actions,
       collapseState.composer,
       streaming,
       toolbarCallbacks,
@@ -610,7 +392,7 @@ export function createQuickActionUi(
   pin.dataset.planloopPinControl = "true";
   pin.hidden = true;
   pin.className = "planloop-pin-control";
-  pin.setAttribute("aria-label", "釘選回覆");
+  pin.setAttribute("aria-label", "收藏 GPT 回覆");
   document.body.append(pin);
 
   let activeMessage: HTMLElement | null = null;
@@ -643,9 +425,7 @@ export function createQuickActionUi(
   };
 
   const handle: QuickActionUiHandle = {
-    syncActionMode,
     dispose: () => {
-      replyToolbar?.remove();
       composerToolbar?.remove();
       pin.remove();
       root.removeEventListener("pointerover", onPointerOver, true);
@@ -654,8 +434,7 @@ export function createQuickActionUi(
       root.removeEventListener("focusout", onFocusOut, true);
       window.removeEventListener("scroll", onScroll, true);
       window.removeEventListener("resize", onResize, true);
-      pinVisibilityObserver?.disconnect();
-      pinVisibilityObserver = null;
+      document.removeEventListener("visibilitychange", onVisibilityChange, true);
       if (pinRecalculateRaf !== null) {
         (document.defaultView?.cancelAnimationFrame ?? window.clearTimeout)(pinRecalculateRaf);
         pinRecalculateRaf = null;
@@ -673,8 +452,10 @@ export function createQuickActionUi(
     activeMessage = message;
     const id = message.dataset.messageId?.trim();
     pin.disabled = false;
-    pin.textContent = id && callbacks.isPinned(message) ? "取消釘選" : "釘選";
-    pin.title = id ? (callbacks.isPinned(message) ? "取消釘選此回覆" : "釘選此回覆") : "此回覆沒有穩定 ID，無法釘選";
+    pin.textContent = id && callbacks.isPinned(message) ? "取消收藏" : "收藏";
+    pin.title = id
+      ? (callbacks.isPinned(message) ? "取消收藏此 GPT 回覆" : "收藏這則 GPT 回覆；之後可從 PlanLoop 面板查看")
+      : "此回覆沒有穩定 ID，無法收藏";
     recalculatePin();
   };
 
@@ -704,6 +485,9 @@ export function createQuickActionUi(
   const onResize = (): void => {
     if (activeMessage && !hidden) recalculatePin();
   };
+  const onVisibilityChange = (): void => {
+    if (document.hidden) hidePin();
+  };
 
   root.addEventListener("pointerover", onPointerOver, true);
   root.addEventListener("pointerout", onPointerOut, true);
@@ -711,15 +495,7 @@ export function createQuickActionUi(
   root.addEventListener("focusout", onFocusOut, true);
   window.addEventListener("scroll", onScroll, true);
   window.addEventListener("resize", onResize, true);
-  const overlaySelector = "aside, [role='dialog'], [aria-modal='true'], [aria-label*='activity' i], [aria-label*='活動'], [aria-label*='files' i], [aria-label*='檔案']";
-  const Observer = document.defaultView?.MutationObserver
-    ?? (typeof MutationObserver !== "undefined" ? MutationObserver : undefined);
-  if (Observer && document.body) {
-    pinVisibilityObserver = new Observer(records => {
-      if (records.some(record => [...record.addedNodes, ...record.removedNodes].some(node => node instanceof Element && (node.matches(overlaySelector) || Boolean(node.querySelector(overlaySelector)))))) recalculatePin();
-    });
-    pinVisibilityObserver.observe(document.body, { childList: true, subtree: true });
-  }
+  document.addEventListener("visibilitychange", onVisibilityChange, true);
   pin.addEventListener("click", () => {
     if (activeMessage && !pin.disabled) callbacks.onTogglePin(activeMessage);
   });

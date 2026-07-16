@@ -16,10 +16,6 @@
   "side_panel": {
     "default_path": "sidepanel.html"
   },
-  "options_ui": {
-    "page": "options.html",
-    "open_in_tab": true
-  },
   "content_scripts": [{
     "matches": ["https://chatgpt.com/*"],
     "js": ["content.js"],

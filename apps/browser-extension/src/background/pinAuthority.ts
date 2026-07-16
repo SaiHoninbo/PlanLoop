@@ -1,4 +1,4 @@
-import { normalizePinnedAssistantMessages, type PinnedAssistantMessage } from "../shared/quickActions.js";
+import { MAX_PINNED_MESSAGES, normalizePinnedAssistantMessages, type PinnedAssistantMessage } from "../shared/quickActions.js";
 import type { PinRequest } from "../shared/panelProtocol.js";
 
 export type PinMutationRequest = PinRequest;
@@ -38,13 +38,15 @@ export function createPinAuthority(storage: PinStorage, options: PinAuthorityOpt
       return enqueue(async () => {
         validate(request);
         const current = normalizePinnedAssistantMessages(await storage.read());
-        const next = current.filter(pin => !(pin.conversationKey === request.conversationKey && pin.messageId === request.messageId));
+        const conversationKey = request.conversationKey.trim();
+        const messageId = request.messageId.trim();
+        const next = current.filter(pin => !(pin.conversationKey === conversationKey && pin.messageId === messageId));
         next.push({
-          conversationKey: request.conversationKey.trim(),
-          messageId: request.messageId.trim(),
+          conversationKey,
+          messageId,
           ...(request.preview?.trim() ? { preview: request.preview.replace(/\s+/g, " ").trim().slice(0, 300) } : {}),
         });
-        return commit(next.slice(-5));
+        return commit(next.slice(-MAX_PINNED_MESSAGES));
       });
     },
     removePin(request: PinMutationRequest): Promise<PinnedAssistantMessage[]> {

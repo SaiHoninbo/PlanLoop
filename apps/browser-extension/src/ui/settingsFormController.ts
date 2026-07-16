@@ -5,6 +5,7 @@ import {
   type QuickAction,
 } from "../shared/quickActions.js";
 import type { ExtensionSettings } from "../shared/settingsSchema.js";
+import { QUICK_ACTION_PROMPT_HELP } from "./quickActionEditor.js";
 
 const numberFields = ["retainedMessages", "collapseThreshold", "mutationDebounceMs", "pinnedPreviewLength"] as const;
 const booleanFields = ["skipWhileStreaming", "safeCollapseEnabled", "diagnosticsEnabled", "replyToolbarCollapsed", "composerToolbarCollapsed"] as const;
@@ -21,6 +22,7 @@ function createEditor(action: QuickAction, index: number, ownerDocument: Documen
   const card = ownerDocument.createElement("article");
   card.className = "quick-action-editor";
   card.dataset.actionId = action.id;
+  card.dataset.clickMode = action.clickMode;
 
   const heading = ownerDocument.createElement("strong");
   heading.textContent = `快速鈕 ${index + 1}`;
@@ -46,13 +48,21 @@ function createEditor(action: QuickAction, index: number, ownerDocument: Documen
   label.value = action.label;
   label.dataset.field = "label";
   label.setAttribute("aria-label", "快速鈕名稱");
+  const labelField = ownerDocument.createElement("label");
+  labelField.className = "quick-action-editor-field";
+  labelField.append(Object.assign(ownerDocument.createElement("span"), { textContent: "快捷鈕名稱" }), label);
 
   const prompt = ownerDocument.createElement("textarea");
   prompt.rows = 3;
   prompt.maxLength = 4000;
   prompt.value = action.prompt;
   prompt.dataset.field = "prompt";
-  prompt.setAttribute("aria-label", "快速鈕提示詞");
+  prompt.setAttribute("aria-label", "指令內容");
+  const promptField = ownerDocument.createElement("label");
+  promptField.className = "quick-action-editor-field";
+  const promptHelp = ownerDocument.createElement("small");
+  promptHelp.textContent = QUICK_ACTION_PROMPT_HELP;
+  promptField.append(Object.assign(ownerDocument.createElement("span"), { textContent: "指令內容" }), prompt, promptHelp);
 
   const enabledLabel = ownerDocument.createElement("label");
   enabledLabel.className = "check-label";
@@ -62,18 +72,7 @@ function createEditor(action: QuickAction, index: number, ownerDocument: Documen
   enabled.dataset.field = "enabled";
   enabledLabel.append(enabled, ownerDocument.createTextNode("啟用"));
 
-  const mode = ownerDocument.createElement("select");
-  mode.dataset.field = "clickMode";
-  mode.setAttribute("aria-label", "快速鈕點擊模式");
-  for (const [value, text] of [["fill", "插入游標"], ["send", "插入後送出"]] as const) {
-    const option = ownerDocument.createElement("option");
-    option.value = value;
-    option.textContent = text;
-    option.selected = action.clickMode === value;
-    mode.append(option);
-  }
-
-  card.append(header, label, prompt, enabledLabel, mode);
+  card.append(header, labelField, promptField, enabledLabel);
   return card;
 }
 
@@ -93,7 +92,7 @@ export function readQuickActionEditors(form: HTMLFormElement): QuickAction[] {
     label: card.querySelector<HTMLInputElement>('[data-field="label"]')?.value ?? "",
     prompt: card.querySelector<HTMLTextAreaElement>('[data-field="prompt"]')?.value ?? "",
     enabled: card.querySelector<HTMLInputElement>('[data-field="enabled"]')?.checked === true,
-    clickMode: normalizeQuickActionClickMode(card.querySelector<HTMLSelectElement>('[data-field="clickMode"]')?.value),
+    clickMode: normalizeQuickActionClickMode(card.dataset.clickMode),
   }));
   return normalizeQuickActions(raw, []);
 }
@@ -142,7 +141,7 @@ export function readSettingsDrawer(form: HTMLFormElement, current: ExtensionSett
   if (retainedMessages < 0 || retainedMessages > 200) throw new Error("保留訊息數必須介於 0 到 200。");
   if (collapseThreshold < 0 || collapseThreshold > 1000) throw new Error("折疊門檻必須介於 0 到 1000。");
   if (mutationDebounceMs < 0 || mutationDebounceMs > 5000) throw new Error("DOM 延遲必須介於 0 到 5000 毫秒。");
-  if (pinnedPreviewLength < 40 || pinnedPreviewLength > 300) throw new Error("釘選預覽長度必須介於 40 到 300。");
+  if (pinnedPreviewLength < 40 || pinnedPreviewLength > 300) throw new Error("稍後查看預覽長度必須介於 40 到 300。");
   return {
     safeCollapseEnabled: checked("safeCollapseEnabled"),
     retainedMessages,

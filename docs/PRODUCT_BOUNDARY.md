@@ -68,9 +68,10 @@ extension:
   imported_source_head: 5411b85f7f63dad4f4e39a3e0c0fe548f81cff8b
   imported_source_tree: b40d0254cb6ba8dfc026ac2feb3c14f0da4a676d
   external_source_repo: /Users/md/Antigravity MD/PlanLoopExtension
-  external_dirty_worktree_included: false
+  external_dirty_worktree_included: true
+  external_working_tree_sync: PLANLOOP_EXTENSION_1_0_APPLIED_2026_07_16
   imported_snapshot_authority: PLANLOOP_MONOREPO
-  future_unimported_source_changes_authority: EXTERNAL_SOURCE_REPO_UNTIL_SEPARATE_SYNC_GATE
+  future_unimported_source_changes_authority: EXTERNAL_SOURCE_REPO_UNTIL_NEXT_SYNC
 
 pixiu:
   excluded_from_planloop: true
