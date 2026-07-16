@@ -44,10 +44,12 @@ working_tree_included: false
 local_import: CLOSED
 remote_binding: VERIFIED
 target_remote: https://github.com/SaiHoninbo/PlanLoop.git
+# 歷史 checkpoint：當時 local 與 remote 的 main 已確認一致。
 remote_alignment_checkpoint:
   local_head: e44e468141a6372aa501d5cf88ad3ff92ffdc79a
   remote_head: e44e468141a6372aa501d5cf88ad3ff92ffdc79a
   result: MATCH
+# 目前是否對齊，必須以即時 Git evidence 判定。
 current_remote_alignment:
   authority: LIVE_GIT_EVIDENCE
   static_document_binding: NOT_APPLICABLE
@@ -104,10 +106,12 @@ planloop_mcp_import:
   local_import: CLOSED
   remote_binding: VERIFIED
   target_remote: https://github.com/SaiHoninbo/PlanLoop.git
+  # 歷史 checkpoint：當時 local 與 remote 的 main 已確認一致。
   remote_alignment_checkpoint:
     local_head: e44e468141a6372aa501d5cf88ad3ff92ffdc79a
     remote_head: e44e468141a6372aa501d5cf88ad3ff92ffdc79a
     result: MATCH
+  # 目前是否對齊，必須以即時 Git evidence 判定。
   current_remote_alignment:
     authority: LIVE_GIT_EVIDENCE
     static_document_binding: NOT_APPLICABLE

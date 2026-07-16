@@ -37,10 +37,10 @@ not a third commercial product.
   `6f2607eb49b20234d531186d804a99f1806d05bd`
 - Imported tree `5c9bcdf008cc51b02cb71d3859329183bf30fb9f`; 82 source commits preserved
 - PlanLoopMCP source working-tree changes were not imported
-- The target remote binding is verified. Local and remote `main` were confirmed
-  aligned at checkpoint `e44e468141a6372aa501d5cf88ad3ff92ffdc79a`.
-- Current branch alignment is determined from live Git evidence rather than a
-  self-referential commit hash stored in this document.
+- 目標 remote binding 已完成驗證。Local 與 remote 的 `main` 曾於 checkpoint
+  `e44e468141a6372aa501d5cf88ad3ff92ffdc79a` 確認一致。
+- 目前分支是否對齊，應以即時 Git evidence 判定，不應依賴本文件內自我參照的
+  commit hash。
 - Cloud, Desktop, and Codex Companion implementation sources remain unconfirmed
 - No shared contract is canonical yet
 - Pixiu full-repository import remains forbidden
