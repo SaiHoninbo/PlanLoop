@@ -1,0 +1,12 @@
+{
+  "contract": "DEVICE_PROOF_V1.1",
+  "payload": {
+    "organizationId": "org-1",
+    "workspaceId": "workspace-1",
+    "deviceId": "device-1",
+    "challengeId": "challenge-1",
+    "nonce": "nonce-1",
+    "issuedAt": "2026-07-17T00:00:00.000Z"
+  },
+  "canonicalBytesBase64": "UExBTkxPT1BfREVWSUNFX1BST09GX1YxLjEKMTU6b3JnYW5pemF0aW9uX2lkNTpvcmctMTEyOndvcmtzcGFjZV9pZDExOndvcmtzcGFjZS0xOTpkZXZpY2VfaWQ4OmRldmljZS0xMTI6Y2hhbGxlbmdlX2lkMTE6Y2hhbGxlbmdlLTE1Om5vbmNlNzpub25jZS0xOTppc3N1ZWRfYXQyNDoyMDI2LTA3LTE3VDAwOjAwOjAwLjAwMFo="
+}

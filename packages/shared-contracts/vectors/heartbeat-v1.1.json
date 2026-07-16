@@ -1,0 +1,12 @@
+{
+  "contract": "HEARTBEAT_V1.1",
+  "payload": {
+    "organizationId": "org-1",
+    "deviceId": "device-1",
+    "issuedAt": "2026-07-17T00:00:00.000Z",
+    "nonce": "nonce-1",
+    "status": "ONLINE",
+    "runtimeVersion": "1.0.0"
+  },
+  "canonicalBytesBase64": "UExBTkxPT1BfSEVBUlRCRUFUX1YxLjEKMTU6b3JnYW5pemF0aW9uX2lkNTpvcmctMTk6ZGV2aWNlX2lkODpkZXZpY2UtMTk6aXNzdWVkX2F0MjQ6MjAyNi0wNy0xN1QwMDowMDowMC4wMDBaNTpub25jZTc6bm9uY2UtMTY6c3RhdHVzNjpPTkxJTkUxNTpydW50aW1lX3ZlcnNpb241OjEuMC4w"
+}

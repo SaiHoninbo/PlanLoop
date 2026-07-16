@@ -1,0 +1,22 @@
+const encoder = new TextEncoder();
+
+function lengthPrefixed(value: string): string {
+  const bytes = encoder.encode(value);
+  return `${bytes.byteLength}:${value}`;
+}
+
+export function canonicalContractBytes(
+  domain: string,
+  fields: readonly (readonly [string, string])[],
+): Uint8Array {
+  const body = fields
+    .map(([name, value]) => `${lengthPrefixed(name)}${lengthPrefixed(value)}`)
+    .join("");
+  return encoder.encode(`PLANLOOP_${domain}_V1.1\n${body}`);
+}
+
+export function bytesToBase64(bytes: Uint8Array): string {
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary);
+}
