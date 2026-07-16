@@ -147,15 +147,82 @@ imports:
     destination: runtimes/codex-companion
     state: DEFER_SOURCE_REPOSITORY_NOT_CONFIRMED
 
+  - component: shared_contracts
+    source: MONOREPO_AUTHORED
+    source_path: packages/shared-contracts
+    destination: packages/shared-contracts
+    state: CONTRACT_V1_1_IMPLEMENTED_AND_COMMITTED
+    canonical: true
+    contract_version: 1.1
+    commit: 612a5e9
+    golden_vectors:
+      device_proof: packages/shared-contracts/vectors/device-proof-v1.1.json
+      heartbeat: packages/shared-contracts/vectors/heartbeat-v1.1.json
+    verification:
+      npm_run_check: PASS
+      npm_test: PASS
+      tests: 3
+      cross_language_device_proof_vector: PASS
+    push: NOT_PERFORMED
+
   - component: desktop_macos
-    source_path: UNKNOWN
+    source_path: MONOREPO_AUTHORED
     destination: apps/desktop-macos
-    state: DEFER_SOURCE_REPOSITORY_NOT_CONFIRMED
+    state: BASELINE_AND_IDENTITY_CLIENT_IMPLEMENTED
+    canonical: true
+    baseline_commit: bf0b0c2
+    identity_client_commits:
+      - adf78be
+      - d09b186
+    runtime_manifest:
+      source_commit: 2437ec615ce9f845bb86060e44383ef674694685
+      source_tree: 5e6abe9c8ecef30db4547a0a820179756469d260
+    capabilities:
+      oauth_protocol: OAUTH_2_0_AUTHORIZATION_CODE_WITH_PKCE
+      pkce_method: S256
+      native_browser_session: ASWebAuthenticationSession
+      client_secret: FORBIDDEN
+      id_token_identity_authority: false
+      heartbeat_human_bearer_required: false
+      device_key_storage: MACOS_KEYCHAIN
+      device_signature: ED25519
+    verification:
+      package_fallback_build: PASS
+      gate_0b_launch: PASS
+      cross_language_device_proof_vector: PASS
+      swift_test: BLOCKED_TOOLCHAIN_MISSING_BUILDSERVERPROTOCOL
+    generated_outputs_staged: false
+    push: NOT_PERFORMED
 
   - component: cloud
-    source_path: UNKNOWN
+    source_path: MONOREPO_AUTHORED
     destination: apps/cloud
-    state: DEFER_SOURCE_REPOSITORY_NOT_CONFIRMED
+    state: FOUNDATION_IMPLEMENTED_AND_COMMITTED
+    canonical: true
+    commit: 63f07fe
+    contract_dependency: packages/shared-contracts@1.1.0
+    toolchain:
+      runtime: NODE_24_LTS_TARGET
+      framework: FASTIFY
+      database: POSTGRESQL
+      orm: PRISMA
+    capabilities:
+      metadata_only: true
+      unverified_jwt_claims: CANDIDATE_LOOKUP_ONLY
+      organization_authority: AFTER_FULL_TOKEN_VALIDATION_ONLY
+      provider_resolution: EXACTLY_ONE_VALIDATED_BINDING
+      heartbeat_authentication: DEVICE_PROOF
+      human_bearer_for_heartbeat: false
+    verification:
+      npm_run_check: PASS
+      npm_test: PASS
+      tests: 9
+      npm_run_build: PASS
+      prisma_validate: PASS
+      prisma_generate: PASS
+      production_database_touched: false
+      deployment_performed: false
+    push: NOT_PERFORMED
 
 excluded:
   - component: pixiu

@@ -9,7 +9,7 @@ imported_components:
   - BROWSER_EXTENSION
   - PLANLOOP_MCP
 source_repositories_modified: false
-shared_contracts_extracted: false
+shared_contracts_extracted: true
 pixiu_imported: false
 ```
 
@@ -27,7 +27,9 @@ reviewed and authorized.
   boundary classification remains a separate review.
 - Do not split or refactor PlanLoopMCP during its first history-preserving
   import.
-- Do not create shared contracts before duplicate-contract ownership is agreed.
+- Shared Contracts V1.1 is now canonical at `packages/shared-contracts`; Cloud
+  and Desktop consume its provider, device-proof, heartbeat, and golden-vector
+  definitions.
 - Pixiu is inventory-only for this migration and is not a source import.
 
 ## PlanLoopMCP boundary and first-import policy
@@ -96,8 +98,9 @@ runtime inputs, current product specifications, or execution authorization.
 | PlanLoopMCP | `components/planloop-mcp` | runtime `IMPORTED_COMMITTED_SNAPSHOT`; documents reconciled and committed; archive non-canonical |
 | PlanLoopExtension | `apps/browser-extension` | `RECONCILED_AND_COMMITTED` (1.0; temporal sync boundary recorded as unproven) |
 | Codex Companion | `runtimes/codex-companion` | `DEFER_SOURCE_REPOSITORY_NOT_CONFIRMED` |
-| macOS Desktop | `apps/desktop-macos` | `DEFER_SOURCE_REPOSITORY_NOT_CONFIRMED` |
-| PlanLoop Cloud | `apps/cloud` | `DEFER_SOURCE_REPOSITORY_NOT_CONFIRMED` |
+| macOS Desktop | `apps/desktop-macos` | `BASELINE_AND_IDENTITY_CLIENT_IMPLEMENTED_LOCAL_ONLY` |
+| PlanLoop Cloud | `apps/cloud` | `FOUNDATION_IMPLEMENTED_LOCAL_ONLY` |
+| Shared Contracts | `packages/shared-contracts` | `CONTRACT_V1_1_CANONICAL` |
 | Pixiu | none | `DO_NOT_IMPORT_FULL_REPOSITORY` |
 
 ```yaml
@@ -190,6 +193,38 @@ planloop_mcp_import:
       committed: false
     push: NOT_PERFORMED
 ```
+
+## Progressive implementation closeout
+
+The following bounded local implementation lanes are closed for this run:
+
+```yaml
+shared_contracts:
+  destination: packages/shared-contracts
+  commit: 612a5e9
+  state: CONTRACT_V1_1_IMPLEMENTED_AND_COMMITTED
+
+desktop_macos:
+  destination: apps/desktop-macos
+  commits:
+    baseline: bf0b0c2
+    identity_client: adf78be
+    vector_test_fix: d09b186
+  state: BASELINE_AND_IDENTITY_CLIENT_IMPLEMENTED
+  distribution: NOT_CLOSED
+
+cloud:
+  destination: apps/cloud
+  commit: 63f07fe
+  state: FOUNDATION_IMPLEMENTED_AND_COMMITTED
+  deployment: NOT_PERFORMED
+
+push: NOT_PERFORMED
+```
+
+Cloud identity resolution is fail-closed: unverified JWT issuer and audience
+claims are candidate lookup hints only, and organization authority is created
+only after full token validation and exactly-one provider binding resolution.
 
 ## Required import gate evidence
 

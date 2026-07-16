@@ -15,14 +15,14 @@ deployables:
   - BROWSER_EXTENSION
 
 implementation_status:
-  PLANLOOP_CLOUD: NOT_CONFIRMED
-  PLANLOOP_DESKTOP: NOT_CONFIRMED
+  PLANLOOP_CLOUD: INTERNAL_BETA_FOUNDATION_IMPLEMENTED_LOCAL_ONLY
+  PLANLOOP_DESKTOP: BASELINE_AND_IDENTITY_CLIENT_IMPLEMENTED_LOCAL_ONLY
   BROWSER_EXTENSION: IMPORTED_COMMITTED_SNAPSHOT_IN_MONOREPO
   PLANLOOP_MCP: IMPORTED_COMMITTED_SNAPSHOT_IN_MONOREPO
   CODEX_COMPANION: SOURCE_NOT_CONFIRMED
   LOCAL_READER: PARTIALLY_DOCUMENTED_OUTSIDE_MONOREPO
   TUNNEL_RUNTIME: CURRENTLY_EMBEDDED_IN_PLANLOOP_MCP
-  SHARED_CONTRACTS: NOT_CANONICAL
+  SHARED_CONTRACTS: CONTRACT_V1_1_CANONICAL
 
 PLANLOOP_MCP:
   source: IMPORTED_COMMITTED_SNAPSHOT
@@ -49,11 +49,14 @@ PLANLOOP_MCP:
 
 PLANLOOP_DESKTOP:
   architecture_docs: CONFIRMED_IN_PLANLOOP_MCP
-  implementation_source: NOT_CONFIRMED
+  implementation_source: apps/desktop-macos
+  implementation_state: BASELINE_AND_OAUTH_DEVICE_CLIENT_COMMITTED
+  distribution_state: NOT_CLOSED
 
 PLANLOOP_CLOUD:
   architecture_docs: PARTIALLY_CONFIRMED_IN_PLANLOOP_MCP
-  implementation_source: NOT_CONFIRMED
+  implementation_source: apps/cloud
+  implementation_state: INTERNAL_BETA_METADATA_FOUNDATION_COMMITTED
   deployment_source: NOT_CONFIRMED
 
 local_reader:
@@ -91,7 +94,9 @@ pixiu:
   its first whole-history import is complete without split or refactor.
 - Local Reader is a PlanLoop Desktop capability, not a third commercial
   product.
-- No Cloud, Desktop, or Companion implementation source is claimed to exist.
+- Cloud and Desktop implementation now exist locally in bounded monorepo
+  scopes; this does not claim production deployment, public readiness, or
+  distribution closure.
 - Browser Extension is an imported deployable client surface, not a third
   commercial product.
 - No database, API, authentication, payment, invoice, POS, LINE, or other

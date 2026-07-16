@@ -7,14 +7,14 @@ recorded as unproven.
 
 | Component | Future owner | Current source | Current state |
 | --- | --- | --- | --- |
-| Cloud backend / Zeabur | PlanLoop Cloud | UNKNOWN | source not confirmed |
+| Cloud backend / Zeabur | PlanLoop Cloud | `apps/cloud` | internal-beta metadata foundation implemented; deployment not performed |
 | Browser Extension | PlanLoop Cloud client surface | `apps/browser-extension` | 1.0 reconciled and committed; 3 referenced assets included; 5 unreferenced assets preserved outside closeout |
-| macOS App / DMG | PlanLoop Desktop | UNKNOWN | source not confirmed |
+| macOS App / DMG | PlanLoop Desktop | `apps/desktop-macos` | baseline, OAuth PKCE, enrollment, heartbeat client implemented; distribution not closed |
 | PlanLoopMCP | Transitional mixed component | `components/planloop-mcp` (source: `/Users/md/Antigravity MD/PlanLoopMCP`) | runtime remains exact committed snapshot; 2 canonical docs reconciled; 36 source working-tree docs preserved in non-canonical archive; source working tree remains external |
 | Codex Companion | PlanLoop Desktop internal runtime | UNKNOWN | source not confirmed |
 | Local Reader | PlanLoop Desktop capability | partially documented in PlanLoopMCP | `PLANLOOP_DESKTOP_CAPABILITY`; source boundary not confirmed |
 | Tunnel Runtime | PlanLoop Desktop capability | embedded in PlanLoopMCP | retained embedded for first import; no separate destination |
-| Shared Contracts | PlanLoop Cloud / Desktop integration boundary | NONE | no canonical package yet |
+| Shared Contracts | PlanLoop Cloud / Desktop integration boundary | `packages/shared-contracts` | Contract V1.1 canonical; golden vectors committed |
 | Pixiu safety concepts | Desktop / Cloud selective migration | `/Users/md/Antigravity MD/Pixiu Harness 3280 Swarm Mode` | full repository import forbidden |
 
 ## Boundary rules
@@ -37,4 +37,6 @@ recorded as unproven.
   Extension destination now includes the reconciled external 1.0 working-tree
   changes plus destination-local changes.
 - Browser Extension has passed its component-specific import gate.
-- Other components remain external until their own import gates pass.
+- Cloud and Desktop are now monorepo-authored implementation surfaces. Cloud
+  deployment and Desktop distribution remain separate gates.
+- Other source repositories remain external until their own import gates pass.
