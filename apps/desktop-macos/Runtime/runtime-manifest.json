@@ -1,0 +1,21 @@
+{
+  "manifest_version": 1,
+  "node": {
+    "source": "Homebrew:/opt/homebrew/bin/node",
+    "version": "v26.5.0",
+    "architecture": "arm64",
+    "sha256": "19fa44ac565968cd4dbf38277854c829e441598f0872223881002efb471b40e9"
+  },
+  "cloudflared": {
+    "source": "Cloudflare official binary:/opt/homebrew/bin/cloudflared",
+    "version": "2026.6.1",
+    "architecture": "arm64",
+    "sha256": "dc91c8e5e2c02b802c5daa06867e1d74a909af2a89f83c5ac5ac1703222edcc0"
+  },
+  "planloop_mcp": {
+    "source_commit": "2437ec615ce9f845bb86060e44383ef674694685",
+    "source_tree": "5e6abe9c8ecef30db4547a0a820179756469d260",
+    "package_lock_sha256": "d512cf1993eb9678d9be2166c23fbd3e25e1c47c19b178ba5e1f9194e73f86c3",
+    "artifact_sha256": "1aa01ebc9b59cbcc594e11b01fca48d1cf31923a900444efa6a8287ad4166517"
+  }
+}

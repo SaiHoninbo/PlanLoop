@@ -1,0 +1,154 @@
+import Foundation
+
+@MainActor
+final class PlanLoopRuntimeService: ObservableObject {
+    @Published private(set) var snapshot = RuntimeSnapshot()
+    @Published private(set) var logs: String = ""
+
+    private let process = ManagedProcess()
+    private let locator: BundleRuntimeLocator
+    private var healthTask: Task<Void, Never>?
+
+    init(bundle: Bundle = .main) {
+        locator = BundleRuntimeLocator(bundle: bundle)
+        if locator.missingResources().isEmpty {
+            snapshot.state = .installed
+            snapshot.message = "bundled runtime 可用"
+        } else {
+            snapshot.state = .notInstalled
+            snapshot.message = "缺少：" + locator.missingResources().joined(separator: "、")
+        }
+    }
+
+    func start(configuration: DesktopConfiguration) {
+        guard !configuration.roots.isEmpty else {
+            fail("請先選擇至少一個本地 repo")
+            return
+        }
+        guard locator.missingResources().isEmpty,
+              let nodeURL = locator.nodeURL,
+              let runtimeDirectory = locator.mcpRuntimeDirectory else {
+            snapshot.state = .notInstalled
+            snapshot.message = "bundled runtime 尚未準備完成"
+            return
+        }
+        guard configuration.roots.allSatisfy({ FileManager.default.fileExists(atPath: $0.path) }) else {
+            fail("至少一個本地 repo 路徑已不存在")
+            return
+        }
+
+        guard !process.isRunning else {
+            snapshot.message = "runtime 已在執行中"
+            return
+        }
+        snapshot = RuntimeSnapshot(state: .starting, message: "正在啟動 readonly MCP runtime…")
+        logs = ""
+
+        let builder = RuntimeCommandBuilder(
+            port: configuration.localPort,
+            host: "127.0.0.1",
+            allowedHost: configuration.tunnelHostname,
+        )
+        do {
+            try process.start(
+                executableURL: nodeURL,
+                arguments: builder.arguments(for: configuration.roots),
+                environment: ["PATH": runtimeDirectory.path],
+                currentDirectoryURL: runtimeDirectory,
+                onOutput: { [weak self] output in
+                    self?.logs.append(output)
+                    if let self, self.logs.count > 20_000 {
+                        self.logs = String(self.logs.suffix(20_000))
+                    }
+                },
+                onExit: { [weak self] status in
+                    guard let self else { return }
+                    self.healthTask?.cancel()
+                    if self.snapshot.state == .stopping {
+                        self.snapshot = RuntimeSnapshot(state: .stopped, message: "readonly MCP runtime 已停止")
+                    } else {
+                        self.snapshot = RuntimeSnapshot(state: .failed, message: "runtime 已結束，exit code \(status)")
+                    }
+                },
+            )
+            beginReadinessChecks(port: configuration.localPort)
+        } catch {
+            fail("runtime 啟動失敗：\(error.localizedDescription)")
+        }
+    }
+
+    func stop() {
+        healthTask?.cancel()
+        healthTask = nil
+        guard process.isRunning else {
+            if snapshot.state != .notInstalled { snapshot.state = .stopped }
+            return
+        }
+        snapshot.state = .stopping
+        snapshot.message = "正在停止 readonly MCP runtime…"
+        process.stop()
+    }
+
+    private func beginReadinessChecks(port: Int) {
+        healthTask?.cancel()
+        healthTask = Task { [weak self] in
+            guard let self else { return }
+            for _ in 0..<30 {
+                if Task.isCancelled { return }
+                let liveness = await Self.probe(url: "http://127.0.0.1:\(port)/health")
+                await MainActor.run {
+                    self.snapshot.liveness = liveness
+                    self.snapshot.message = liveness ? "本機 liveness 已通過，檢查 MCP protocol readiness…" : "等待本機 liveness…"
+                }
+                if liveness {
+                    let protocolReady = await Self.probeMCP(url: "http://127.0.0.1:\(port)/mcp")
+                    await MainActor.run {
+                        self.snapshot.protocolReady = protocolReady
+                        self.snapshot.state = protocolReady ? .running : .degraded
+                        self.snapshot.message = protocolReady ? "readonly MCP runtime 已可用" : "runtime 存活，但 MCP protocol readiness 尚未通過"
+                    }
+                    if protocolReady { return }
+                }
+                try? await Task.sleep(for: .milliseconds(500))
+            }
+            await MainActor.run {
+                self.snapshot.state = .failed
+                self.snapshot.message = "runtime 啟動逾時"
+            }
+        }
+    }
+
+    nonisolated private static func probe(url: String) async -> Bool {
+        guard let endpoint = URL(string: url) else { return false }
+        var request = URLRequest(url: endpoint)
+        request.timeoutInterval = 2
+        do {
+            let (_, response) = try await URLSession.shared.data(for: request)
+            return (response as? HTTPURLResponse)?.statusCode == 200
+        } catch {
+            return false
+        }
+    }
+
+    nonisolated private static func probeMCP(url: String) async -> Bool {
+        guard let endpoint = URL(string: url) else { return false }
+        var request = URLRequest(url: endpoint)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 3
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json, text/event-stream", forHTTPHeaderField: "Accept")
+        request.httpBody = Data("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"planloop-desktop\",\"version\":\"0.1.0\"}}}".utf8)
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { return false }
+            return String(data: data, encoding: .utf8)?.contains("result") == true
+        } catch {
+            return false
+        }
+    }
+
+    private func fail(_ message: String) {
+        snapshot.state = .failed
+        snapshot.message = message
+    }
+}
