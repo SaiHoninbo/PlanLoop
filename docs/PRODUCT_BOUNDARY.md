@@ -35,9 +35,15 @@ PLANLOOP_MCP:
   history_count: 82
   working_tree_included: false
   local_import: CLOSED
-  remote_alignment: VERIFIED_AND_ALIGNED
+  remote_binding: VERIFIED
   target_remote: https://github.com/SaiHoninbo/PlanLoop.git
-  aligned_head: e44e468141a6372aa501d5cf88ad3ff92ffdc79a
+  remote_alignment_checkpoint:
+    local_head: e44e468141a6372aa501d5cf88ad3ff92ffdc79a
+    remote_head: e44e468141a6372aa501d5cf88ad3ff92ffdc79a
+    result: MATCH
+  current_remote_alignment:
+    authority: LIVE_GIT_EVIDENCE
+    static_document_binding: NOT_APPLICABLE
 
 PLANLOOP_DESKTOP:
   architecture_docs: CONFIRMED_IN_PLANLOOP_MCP
