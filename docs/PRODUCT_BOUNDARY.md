@@ -18,17 +18,24 @@ implementation_status:
   PLANLOOP_CLOUD: NOT_CONFIRMED
   PLANLOOP_DESKTOP: NOT_CONFIRMED
   BROWSER_EXTENSION: IMPORTED_COMMITTED_SNAPSHOT_IN_MONOREPO
-  PLANLOOP_MCP: SOURCE_CONFIRMED_OUTSIDE_MONOREPO
+  PLANLOOP_MCP: IMPORTED_COMMITTED_SNAPSHOT_IN_MONOREPO
   CODEX_COMPANION: SOURCE_NOT_CONFIRMED
   LOCAL_READER: PARTIALLY_DOCUMENTED_OUTSIDE_MONOREPO
   TUNNEL_RUNTIME: CURRENTLY_EMBEDDED_IN_PLANLOOP_MCP
   SHARED_CONTRACTS: NOT_CANONICAL
 
 PLANLOOP_MCP:
-  source: CONFIRMED_OUTSIDE_MONOREPO
+  source: IMPORTED_COMMITTED_SNAPSHOT
+  destination: components/planloop-mcp
+  source_head: 6f2607eb49b20234d531186d804a99f1806d05bd
+  source_tree: 5c9bcdf008cc51b02cb71d3859329183bf30fb9f
   current_shape: MIXED_RUNTIME_ORCHESTRATOR_EVIDENCE_DOCS
   current_product_boundary_canonical_for_new_platform: false
-  internal_classification_required_before_import: true
+  history_preserved: true
+  history_count: 82
+  working_tree_included: false
+  local_import: CLOSED
+  remote_alignment: PENDING_REMOTE_CONFIGURATION_AND_PUSH_GATE
 
 PLANLOOP_DESKTOP:
   architecture_docs: CONFIRMED_IN_PLANLOOP_MCP
@@ -63,12 +70,14 @@ pixiu:
 
 ## Authority rules
 
-- Existing source repositories remain authoritative until their individual
-  import gates pass.
+- The monorepo is authoritative for imported committed snapshots; external
+  source repositories remain authoritative for later unimported changes until
+  a separate sync gate passes.
 - Existing PlanLoopMCP product-boundary documents remain preserved source
   history; they do not automatically become the canonical boundary of this
   new PlanLoop monorepo.
-- PlanLoopMCP must be internally classified before its first source import.
+- PlanLoopMCP remains subject to post-import internal boundary classification;
+  its first whole-history import is complete without split or refactor.
 - Local Reader is a PlanLoop Desktop capability, not a third commercial
   product.
 - No Cloud, Desktop, or Companion implementation source is claimed to exist.

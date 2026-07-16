@@ -10,7 +10,7 @@ sync gate passes.
 | Cloud backend / Zeabur | PlanLoop Cloud | UNKNOWN | source not confirmed |
 | Browser Extension | PlanLoop Cloud client surface | `apps/browser-extension` | exact committed snapshot imported; external source contains later unimported working-tree changes |
 | macOS App / DMG | PlanLoop Desktop | UNKNOWN | source not confirmed |
-| PlanLoopMCP | Transitional mixed component | `/Users/md/Antigravity MD/PlanLoopMCP` | internal classification pending; import blocked by dirty baseline |
+| PlanLoopMCP | Transitional mixed component | `components/planloop-mcp` (source: `/Users/md/Antigravity MD/PlanLoopMCP`) | exact committed snapshot imported; internal boundary classification pending; later unimported source changes remain external |
 | Codex Companion | PlanLoop Desktop internal runtime | UNKNOWN | source not confirmed |
 | Local Reader | PlanLoop Desktop capability | partially documented in PlanLoopMCP | `PLANLOOP_DESKTOP_CAPABILITY`; source boundary not confirmed |
 | Tunnel Runtime | PlanLoop Desktop capability | embedded in PlanLoopMCP | retained embedded for first import; no separate destination |
@@ -26,6 +26,8 @@ sync gate passes.
   authority in the PlanLoopMCP runtime until a later boundary review.
 - Tunnel Runtime remains embedded in PlanLoopMCP for the first import; no
   separate Tunnel Runtime destination is established.
-- Current source repository authority is not transferred by this document.
+- The monorepo is authoritative for imported committed snapshots; external
+  source repositories remain authoritative for later unimported changes until
+  a separate sync gate passes.
 - Browser Extension has passed its component-specific import gate.
 - Other components remain external until their own import gates pass.

@@ -7,6 +7,7 @@ phase: PARTIAL_COMPONENT_IMPORT
 source_imported: true
 imported_components:
   - BROWSER_EXTENSION
+  - PLANLOOP_MCP
 source_repositories_modified: false
 shared_contracts_extracted: false
 pixiu_imported: false
@@ -22,8 +23,8 @@ reviewed and authorized.
 - Do not import generated outputs, local runtime state, tunnel tokens,
   credentials, logs, or dependency directories.
 - Preserve source Git history for each approved import.
-- Do not create a PlanLoopMCP destination before internal boundary
-  classification is complete.
+- PlanLoopMCP's first whole-history import is complete; post-import internal
+  boundary classification remains a separate review.
 - Do not split or refactor PlanLoopMCP during its first history-preserving
   import.
 - Do not create shared contracts before duplicate-contract ownership is agreed.
@@ -33,8 +34,15 @@ reviewed and authorized.
 
 ```yaml
 current_shape: MIXED_RUNTIME_ORCHESTRATOR_EVIDENCE_DOCS
-destination_candidate: components/planloop-mcp
-destination_state: PENDING_INTERNAL_BOUNDARY_CLASSIFICATION
+destination: components/planloop-mcp
+destination_state: IMPORTED_COMMITTED_SNAPSHOT
+source_head: 6f2607eb49b20234d531186d804a99f1806d05bd
+source_tree: 5c9bcdf008cc51b02cb71d3859329183bf30fb9f
+history_preserved: true
+history_count: 82
+working_tree_included: false
+local_import: CLOSED
+remote_alignment: PENDING_REMOTE_CONFIGURATION_AND_PUSH_GATE
 
 current_source_boundary:
   preserved_as_history: true
@@ -61,7 +69,7 @@ PlanLoopMCP source file is classified or disposed of by this document.
 
 | Source | Destination candidate | Current state |
 | --- | --- | --- |
-| PlanLoopMCP | `components/planloop-mcp` | `BLOCKED_DIRTY_BASELINE`; does not block Browser Extension |
+| PlanLoopMCP | `components/planloop-mcp` | `IMPORTED_COMMITTED_SNAPSHOT`; post-import boundary classification pending |
 | PlanLoopExtension | `apps/browser-extension` | `IMPORTED_COMMITTED_SNAPSHOT` |
 | Codex Companion | `runtimes/codex-companion` | `DEFER_SOURCE_REPOSITORY_NOT_CONFIRMED` |
 | macOS Desktop | `apps/desktop-macos` | `DEFER_SOURCE_REPOSITORY_NOT_CONFIRMED` |
@@ -78,8 +86,15 @@ browser_extension_import:
 
 ```yaml
 planloop_mcp_import:
-  state: BLOCKED_DIRTY_BASELINE
-  blocks_browser_extension_import: false
+  state: IMPORTED_COMMITTED_SNAPSHOT
+  destination: components/planloop-mcp
+  source_head: 6f2607eb49b20234d531186d804a99f1806d05bd
+  source_tree: 5c9bcdf008cc51b02cb71d3859329183bf30fb9f
+  history_preserved: true
+  history_count: 82
+  working_tree_included: false
+  local_import: CLOSED
+  remote_alignment: PENDING_REMOTE_CONFIGURATION_AND_PUSH_GATE
 ```
 
 ## Required import gate evidence
