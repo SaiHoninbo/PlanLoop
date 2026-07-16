@@ -10,7 +10,7 @@ recorded as unproven.
 | Cloud backend / Zeabur | PlanLoop Cloud | UNKNOWN | source not confirmed |
 | Browser Extension | PlanLoop Cloud client surface | `apps/browser-extension` | 1.0 reconciled and committed; 3 referenced assets included; 5 unreferenced assets preserved outside closeout |
 | macOS App / DMG | PlanLoop Desktop | UNKNOWN | source not confirmed |
-| PlanLoopMCP | Transitional mixed component | `components/planloop-mcp` (source: `/Users/md/Antigravity MD/PlanLoopMCP`) | exact committed snapshot imported; internal boundary classification pending; later unimported source changes remain external |
+| PlanLoopMCP | Transitional mixed component | `components/planloop-mcp` (source: `/Users/md/Antigravity MD/PlanLoopMCP`) | runtime remains exact committed snapshot; 2 canonical docs reconciled; 36 source working-tree docs preserved in non-canonical archive; source working tree remains external |
 | Codex Companion | PlanLoop Desktop internal runtime | UNKNOWN | source not confirmed |
 | Local Reader | PlanLoop Desktop capability | partially documented in PlanLoopMCP | `PLANLOOP_DESKTOP_CAPABILITY`; source boundary not confirmed |
 | Tunnel Runtime | PlanLoop Desktop capability | embedded in PlanLoopMCP | retained embedded for first import; no separate destination |
@@ -22,6 +22,13 @@ recorded as unproven.
 - PlanLoopMCP is not classified as only a PlanLoop Desktop runtime. Its
   current source shape combines runtime, orchestrator, evidence, and related
   documentation concerns.
+- PlanLoopMCP archive documents under
+  `components/planloop-mcp/docs/superpowers/archive/` are provenance and
+  handoff history only. They are not runtime authority, current product
+  specification, or execution authorization.
+- The complete PlanLoopMCP document reconciliation inventory is owned by
+  `migration/SOURCE_IMPORT_REGISTRY.yaml`; migration prose is a human-readable
+  summary and must not duplicate the full item list.
 - Local Reader remains a PlanLoop Desktop capability and keeps filesystem
   authority in the PlanLoopMCP runtime until a later boundary review.
 - Tunnel Runtime remains embedded in PlanLoopMCP for the first import; no

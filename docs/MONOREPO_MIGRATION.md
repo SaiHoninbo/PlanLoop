@@ -72,14 +72,28 @@ classification_buckets:
   - RETIRE
 ```
 
-The classification buckets are a future review framework only. No individual
-PlanLoopMCP source file is classified or disposed of by this document.
+PlanLoopMCP working-tree document reconciliation is now closed as a
+docs-only migration lane. Runtime source remains the imported committed
+snapshot; the two canonical documents were updated exactly, while the 36
+working-tree documents were preserved under the non-canonical archive boundary
+described below. The complete per-file inventory is authoritative in
+`migration/SOURCE_IMPORT_REGISTRY.yaml`.
+
+Archive boundary:
+
+- `components/planloop-mcp/docs/superpowers/archive/README.md`
+- `components/planloop-mcp/docs/superpowers/archive/review-gates/`
+- `components/planloop-mcp/docs/superpowers/archive/execution-handoffs/`
+- `components/planloop-mcp/docs/superpowers/archive/historical-artifacts/`
+
+Archive files preserve provenance and handoff traceability only. They are not
+runtime inputs, current product specifications, or execution authorization.
 
 ## Planned destinations
 
 | Source | Destination candidate | Current state |
 | --- | --- | --- |
-| PlanLoopMCP | `components/planloop-mcp` | `IMPORTED_COMMITTED_SNAPSHOT`; post-import boundary classification pending |
+| PlanLoopMCP | `components/planloop-mcp` | runtime `IMPORTED_COMMITTED_SNAPSHOT`; documents reconciled and committed; archive non-canonical |
 | PlanLoopExtension | `apps/browser-extension` | `RECONCILED_AND_COMMITTED` (1.0; temporal sync boundary recorded as unproven) |
 | Codex Companion | `runtimes/codex-companion` | `DEFER_SOURCE_REPOSITORY_NOT_CONFIRMED` |
 | macOS Desktop | `apps/desktop-macos` | `DEFER_SOURCE_REPOSITORY_NOT_CONFIRMED` |
@@ -114,7 +128,11 @@ browser_extension_import:
     npm_test: PASS (29 files / 128 tests)
     npm_run_build: PASS
     npm_run_test_e2e: PASS (31 passed / 1 skipped)
-    git_diff_check: PASS
+    git_diff_check: PASS_WITH_SOURCE_PRESERVED_EOF_BLANK_LINE
+    git_diff_check_mode: core.whitespace=blank-at-eol,-blank-at-eof
+    preserved_source_whitespace_warning:
+      count: 1
+      source_and_destination_equal: true
   closeout:
     result: RECONCILED_AND_COMMITTED
     push: NOT_PERFORMED
@@ -126,7 +144,9 @@ browser_extension_import:
 
 ```yaml
 planloop_mcp_import:
-  state: IMPORTED_COMMITTED_SNAPSHOT
+  state: DOCUMENTS_RECONCILED_AND_COMMITTED
+  runtime_state: IMPORTED_COMMITTED_SNAPSHOT
+  runtime_changed: false
   destination: components/planloop-mcp
   source_head: 6f2607eb49b20234d531186d804a99f1806d05bd
   source_tree: 5c9bcdf008cc51b02cb71d3859329183bf30fb9f
@@ -145,6 +165,30 @@ planloop_mcp_import:
   current_remote_alignment:
     authority: LIVE_GIT_EVIDENCE
     static_document_binding: NOT_APPLICABLE
+  document_reconciliation:
+    result: DOCUMENTS_RECONCILED_AND_COMMITTED
+    source_status_sha256: 9e3c6d1c6df10e0b91c9fa6ca5cc44f51a0f8164a00ceb27139cd27717c4c20d
+    source_tracked_modified: 2
+    source_untracked_docs: 36
+    canonical_documents_updated: 2
+    archived_review_gates: 8
+    archived_execution_handoffs: 17
+    archived_historical_artifacts: 11
+    archive_canonical: false
+    inventory_authority: migration/SOURCE_IMPORT_REGISTRY.yaml
+    npm_run_check: PASS
+    npm_test: PASS (228 tests)
+    npm_run_build: PASS
+    git_diff_check: PASS
+    runtime_diff: NONE
+    verification_dist:
+      before_state: PRESENT_51_FILES
+      after_state: PRESENT_51_FILES
+      after_manifest_sha256: 97a6ce2d9651c200a709d08a9de3302c5167722cd1477fb912f9bacd144b4912
+      cleanup: NOT_PERFORMED
+      staged: false
+      committed: false
+    push: NOT_PERFORMED
 ```
 
 ## Required import gate evidence

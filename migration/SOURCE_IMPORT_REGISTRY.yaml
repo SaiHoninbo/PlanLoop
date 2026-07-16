@@ -13,7 +13,9 @@ imports:
       preserved_as_history: true
       canonical_for_new_planloop_platform: false
     destination: components/planloop-mcp
-    destination_state: IMPORTED_COMMITTED_SNAPSHOT
+    destination_state: DOCUMENTS_RECONCILED_AND_COMMITTED
+    runtime_state: IMPORTED_COMMITTED_SNAPSHOT
+    runtime_changed: false
     first_import_policy:
       preserve_whole_history: true
       split_during_import: false
@@ -28,12 +30,12 @@ imports:
     source_path: "/Users/md/Antigravity MD/PlanLoopMCP"
     remote_url: "https://github.com/SaiHoninbo/PlanLoopMCP.git"
     source_branch: main
-    state: IMPORTED_COMMITTED_SNAPSHOT
+    state: DOCUMENTS_RECONCILED_AND_COMMITTED
     source_head: 6f2607eb49b20234d531186d804a99f1806d05bd
     source_tree_sha: 5c9bcdf008cc51b02cb71d3859329183bf30fb9f
     origin_main_head: dade737c1736fd11bcfc52aa89b0e7c3e689b228
     ahead_behind: "8/0"
-    status_raw_sha256: e3beef8a33d133c73d3b2b1082041f91181d35fbad531791aeebded7f8ae26fe
+    status_raw_sha256: 9e3c6d1c6df10e0b91c9fa6ca5cc44f51a0f8164a00ceb27139cd27717c4c20d
     staged_tracked_count: 0
     unstaged_tracked_count: 2
     tracked_changed_unique_count: 2
@@ -162,3 +164,644 @@ excluded:
     state: DO_NOT_IMPORT_FULL_REPOSITORY
     full_repo_import: FORBIDDEN
     selective_capability_migration: FUTURE_REVIEW_ONLY
+
+document_reconciliation:
+  gate: PLANLOOP_MCP_DOCUMENT_RECONCILIATION_EXECUTION_V1
+  result: DOCUMENTS_RECONCILED_AND_COMMITTED
+  inventory_authority: migration/SOURCE_IMPORT_REGISTRY.yaml
+  source_repository:
+    path: "/Users/md/Antigravity MD/PlanLoopMCP"
+    branch: main
+    head: 6f2607eb49b20234d531186d804a99f1806d05bd
+    status_raw_sha256: 9e3c6d1c6df10e0b91c9fa6ca5cc44f51a0f8164a00ceb27139cd27717c4c20d
+    live_worktree_state: DIRTY_EXPECTED
+    tracked_modified: 2
+    untracked_docs: 36
+    staged_files: 0
+    writes_performed_this_gate: false
+    commit_created_this_gate: false
+  destination:
+    component: components/planloop-mcp
+    runtime_state: IMPORTED_COMMITTED_SNAPSHOT
+    runtime_changed: false
+    canonical_documents_updated: 2
+    archive_documents_added: 36
+    archive_readme_added: true
+  metadata_preimages:
+    migration/SOURCE_IMPORT_REGISTRY.yaml: 4645ceb0adda5284e4fa9b837c598bd15001c8080b7bb05f05368231c7df48cd
+    docs/MONOREPO_MIGRATION.md: 358d95ed23768990d75f5b39e8fc73d42f493def43d110211612348f10bd49ba
+    docs/COMPONENT_OWNERSHIP.md: 17deff39260a4232a35e88a8f589766d025cc76462d2caa0b72eb3cdf5ab2430
+  archive_boundary:
+    review_gates: components/planloop-mcp/docs/superpowers/archive/review-gates
+    execution_handoffs: components/planloop-mcp/docs/superpowers/archive/execution-handoffs
+    historical_artifacts: components/planloop-mcp/docs/superpowers/archive/historical-artifacts
+    canonical: false
+    runtime_authority: NONE
+    execution_authorization: NONE
+  verification:
+    npm_run_check: PASS
+    npm_test: PASS
+    npm_test_count: 228
+    npm_run_build: PASS
+    git_diff_check: PASS_WITH_SOURCE_PRESERVED_EOF_BLANK_LINE
+    git_diff_check_mode: core.whitespace=blank-at-eol,-blank-at-eof
+    preserved_source_whitespace_warning:
+      count: 1
+      path: components/planloop-mcp/docs/superpowers/archive/execution-handoffs/2026-07-12-local-codex-mcp-disposable-fixture-project-root-authorization-binding-package.md
+      source_and_destination_equal: true
+    runtime_diff: NONE
+    package_diff: NONE
+    tests_diff: NONE
+    scripts_diff: NONE
+  verification_dist:
+    before_state: PRESENT
+    before_file_count: 51
+    after_state: PRESENT
+    after_file_count: 51
+    after_manifest_sha256: 97a6ce2d9651c200a709d08a9de3302c5167722cd1477fb912f9bacd144b4912
+    cleanup: NOT_PERFORMED
+    staged: false
+    committed: false
+  staging:
+    path_bounded: true
+    broad_git_add: false
+    add_dot: false
+    add_all: false
+    force_add_ignored: false
+    generated_output_staged: false
+    extension_desktop_cloud_output_staged: false
+  commit:
+    message: "docs(migration): reconcile PlanLoopMCP working tree documents"
+    push: NOT_PERFORMED
+  item_count: 38
+  items:
+    - source_path: docs/PROJECT_ROADMAP.md
+      destination_path: components/planloop-mcp/docs/PROJECT_ROADMAP.md
+      destination_exists_before: true
+      destination_exists_after: true
+      source_sha256: 34ee1be2af9bb84d1358104a07cd15215eff6dba3c830adb2b06c02d541e6e22
+      destination_preimage_sha256: 40016b6816703a8780e101ff4561ad76ac8542347e9892a10abdd947e7d12c34
+      destination_postimage_sha256: 34ee1be2af9bb84d1358104a07cd15215eff6dba3c830adb2b06c02d541e6e22
+      common_base: COMMITTED_IMPORT_BASE
+      classification: AUTHORITATIVE_SPEC
+      canonical_status: CANONICAL_ROADMAP
+      merge_method: EXACT_FILE_UPDATE
+      conflict: NONE
+      recommended_disposition: IMPORT_SOURCE_CURRENT
+      content_rewritten: false
+      filename_changed: false
+    - source_path: docs/planloop-product-boundary.md
+      destination_path: components/planloop-mcp/docs/planloop-product-boundary.md
+      destination_exists_before: true
+      destination_exists_after: true
+      source_sha256: fadef2f3d959fae8c5de940a2747f339e837c93b6f237d98d14cdb314f689e99
+      destination_preimage_sha256: f3c09a243b5ad60637033d4e4a049c185ce5bd348a99047a6aebaf9782490ef3
+      destination_postimage_sha256: fadef2f3d959fae8c5de940a2747f339e837c93b6f237d98d14cdb314f689e99
+      common_base: COMMITTED_IMPORT_BASE
+      classification: AUTHORITATIVE_SPEC
+      canonical_status: CANONICAL_PRODUCT_BOUNDARY
+      merge_method: EXACT_FILE_UPDATE
+      conflict: NONE
+      recommended_disposition: IMPORT_SOURCE_CURRENT
+      content_rewritten: false
+      filename_changed: false
+    - source_path: docs/superpowers/specs/2026-07-11-local-codex-mcp-server-agent-network-and-session-state-boundary-relock-review.md
+      destination_path: components/planloop-mcp/docs/superpowers/archive/review-gates/2026-07-11-local-codex-mcp-server-agent-network-and-session-state-boundary-relock-review.md
+      destination_exists_before: false
+      destination_exists_after: true
+      source_sha256: 12eccdd170d11d26ec272c0a56ed861cc9ace9950eef32953276f742e7416b6b
+      destination_preimage_sha256: null
+      destination_postimage_sha256: 12eccdd170d11d26ec272c0a56ed861cc9ace9950eef32953276f742e7416b6b
+      common_base: NONE_NEW_FILE
+      classification: REVIEW_GATE
+      canonical_status: NON_CANONICAL_REVIEW_GATE
+      merge_method: EXACT_FILE_IMPORT_TO_ARCHIVE
+      conflict: NONE
+      recommended_disposition: RETAIN_NON_CANONICAL_REVIEW_ARCHIVE
+      content_rewritten: false
+      filename_changed: false
+    - source_path: docs/superpowers/specs/2026-07-11-local-codex-mcp-server-custom-permission-profile-binding-proof-gate-design-review.md
+      destination_path: components/planloop-mcp/docs/superpowers/archive/review-gates/2026-07-11-local-codex-mcp-server-custom-permission-profile-binding-proof-gate-design-review.md
+      destination_exists_before: false
+      destination_exists_after: true
+      source_sha256: 5d46cb437add72de9037a612da6b670ec615ad6bcbb43664e1ae861b047cc9d6
+      destination_preimage_sha256: null
+      destination_postimage_sha256: 5d46cb437add72de9037a612da6b670ec615ad6bcbb43664e1ae861b047cc9d6
+      common_base: NONE_NEW_FILE
+      classification: REVIEW_GATE
+      canonical_status: NON_CANONICAL_REVIEW_GATE
+      merge_method: EXACT_FILE_IMPORT_TO_ARCHIVE
+      conflict: NONE
+      recommended_disposition: RETAIN_NON_CANONICAL_REVIEW_ARCHIVE
+      content_rewritten: false
+      filename_changed: false
+    - source_path: docs/superpowers/specs/2026-07-11-local-codex-mcp-server-dedicated-codex-home-write-boundary-relock-gate.md
+      destination_path: components/planloop-mcp/docs/superpowers/archive/review-gates/2026-07-11-local-codex-mcp-server-dedicated-codex-home-write-boundary-relock-gate.md
+      destination_exists_before: false
+      destination_exists_after: true
+      source_sha256: f8b9e9750df95e1e3d0da46f47bb88842669b796012874824759a7b79ffe5672
+      destination_preimage_sha256: null
+      destination_postimage_sha256: f8b9e9750df95e1e3d0da46f47bb88842669b796012874824759a7b79ffe5672
+      common_base: NONE_NEW_FILE
+      classification: REVIEW_GATE
+      canonical_status: NON_CANONICAL_REVIEW_GATE
+      merge_method: EXACT_FILE_IMPORT_TO_ARCHIVE
+      conflict: NONE
+      recommended_disposition: RETAIN_NON_CANONICAL_REVIEW_ARCHIVE
+      content_rewritten: false
+      filename_changed: false
+    - source_path: docs/superpowers/specs/2026-07-11-local-codex-mcp-server-disposable-allowed-project-root-layout-execution-gate.md
+      destination_path: components/planloop-mcp/docs/superpowers/archive/execution-handoffs/2026-07-11-local-codex-mcp-server-disposable-allowed-project-root-layout-execution-gate.md
+      destination_exists_before: false
+      destination_exists_after: true
+      source_sha256: 213bd7fd1993aadd2d58f29cfb27ccbb3a51242034d839cbc9c57dc3628b3c79
+      destination_preimage_sha256: null
+      destination_postimage_sha256: 213bd7fd1993aadd2d58f29cfb27ccbb3a51242034d839cbc9c57dc3628b3c79
+      common_base: NONE_NEW_FILE
+      classification: EXECUTION_HANDOFF
+      canonical_status: NON_CANONICAL_EXECUTION_HANDOFF
+      merge_method: EXACT_FILE_IMPORT_TO_ARCHIVE
+      conflict: NONE
+      recommended_disposition: RETAIN_NON_CANONICAL_HANDOFF_ARCHIVE
+      content_rewritten: false
+      filename_changed: false
+    - source_path: docs/superpowers/specs/2026-07-11-local-codex-mcp-server-disposable-allowed-project-root-layout-relock-review.md
+      destination_path: components/planloop-mcp/docs/superpowers/archive/review-gates/2026-07-11-local-codex-mcp-server-disposable-allowed-project-root-layout-relock-review.md
+      destination_exists_before: false
+      destination_exists_after: true
+      source_sha256: 49657b8f9207c9c182860118be48ccd888bd3be6b302b43eaa73e5bf4b665374
+      destination_preimage_sha256: null
+      destination_postimage_sha256: 49657b8f9207c9c182860118be48ccd888bd3be6b302b43eaa73e5bf4b665374
+      common_base: NONE_NEW_FILE
+      classification: REVIEW_GATE
+      canonical_status: NON_CANONICAL_REVIEW_GATE
+      merge_method: EXACT_FILE_IMPORT_TO_ARCHIVE
+      conflict: NONE
+      recommended_disposition: RETAIN_NON_CANONICAL_REVIEW_ARCHIVE
+      content_rewritten: false
+      filename_changed: false
+    - source_path: docs/superpowers/specs/2026-07-11-local-codex-mcp-server-project-root-and-invocation-boundary-relock-review.md
+      destination_path: components/planloop-mcp/docs/superpowers/archive/review-gates/2026-07-11-local-codex-mcp-server-project-root-and-invocation-boundary-relock-review.md
+      destination_exists_before: false
+      destination_exists_after: true
+      source_sha256: b3b13edaad4e8b03b15d37ae0e7f42a9dce4220e77561764112c1750b69577af
+      destination_preimage_sha256: null
+      destination_postimage_sha256: b3b13edaad4e8b03b15d37ae0e7f42a9dce4220e77561764112c1750b69577af
+      common_base: NONE_NEW_FILE
+      classification: REVIEW_GATE
+      canonical_status: NON_CANONICAL_REVIEW_GATE
+      merge_method: EXACT_FILE_IMPORT_TO_ARCHIVE
+      conflict: NONE
+      recommended_disposition: RETAIN_NON_CANONICAL_REVIEW_ARCHIVE
+      content_rewritten: false
+      filename_changed: false
+    - source_path: docs/superpowers/specs/2026-07-12-local-codex-mcp-disposable-fixture-project-root-authorization-binding-package.md
+      destination_path: components/planloop-mcp/docs/superpowers/archive/execution-handoffs/2026-07-12-local-codex-mcp-disposable-fixture-project-root-authorization-binding-package.md
+      destination_exists_before: false
+      destination_exists_after: true
+      source_sha256: 3f5908cdb8edde8996411ff6360a95ffeabc5acb7062a131ee616c2e6181c2bf
+      destination_preimage_sha256: null
+      destination_postimage_sha256: 3f5908cdb8edde8996411ff6360a95ffeabc5acb7062a131ee616c2e6181c2bf
+      common_base: NONE_NEW_FILE
+      classification: EXECUTION_HANDOFF
+      canonical_status: NON_CANONICAL_EXECUTION_HANDOFF
+      merge_method: EXACT_FILE_IMPORT_TO_ARCHIVE
+      conflict: NONE
+      recommended_disposition: RETAIN_NON_CANONICAL_HANDOFF_ARCHIVE
+      content_rewritten: false
+      filename_changed: false
+    - source_path: docs/superpowers/specs/2026-07-12-local-codex-mcp-disposable-fixture-project-root-execution-gate.md
+      destination_path: components/planloop-mcp/docs/superpowers/archive/execution-handoffs/2026-07-12-local-codex-mcp-disposable-fixture-project-root-execution-gate.md
+      destination_exists_before: false
+      destination_exists_after: true
+      source_sha256: 1e37386e579cfb558f152e5a939f9393dd1048ce0596aa5af76f107db12731bf
+      destination_preimage_sha256: null
+      destination_postimage_sha256: 1e37386e579cfb558f152e5a939f9393dd1048ce0596aa5af76f107db12731bf
+      common_base: NONE_NEW_FILE
+      classification: EXECUTION_HANDOFF
+      canonical_status: NON_CANONICAL_EXECUTION_HANDOFF
+      merge_method: EXACT_FILE_IMPORT_TO_ARCHIVE
+      conflict: NONE
+      recommended_disposition: RETAIN_NON_CANONICAL_HANDOFF_ARCHIVE
+      content_rewritten: false
+      filename_changed: false
+    - source_path: docs/superpowers/specs/2026-07-12-local-codex-mcp-executor-binding-lane-decision-review.md
+      destination_path: components/planloop-mcp/docs/superpowers/archive/review-gates/2026-07-12-local-codex-mcp-executor-binding-lane-decision-review.md
+      destination_exists_before: false
+      destination_exists_after: true
+      source_sha256: e90f1d721320050abe71e62036f7b3d3c4cc145663de220ca74324181d0e662c
+      destination_preimage_sha256: null
+      destination_postimage_sha256: e90f1d721320050abe71e62036f7b3d3c4cc145663de220ca74324181d0e662c
+      common_base: NONE_NEW_FILE
+      classification: REVIEW_GATE
+      canonical_status: NON_CANONICAL_REVIEW_GATE
+      merge_method: EXACT_FILE_IMPORT_TO_ARCHIVE
+      conflict: NONE
+      recommended_disposition: RETAIN_NON_CANONICAL_REVIEW_ARCHIVE
+      content_rewritten: false
+      filename_changed: false
+    - source_path: docs/superpowers/specs/2026-07-12-local-codex-mcp-server-binding-package-commit-retain-fixture-proof-controller-build-authorization-envelope.md
+      destination_path: components/planloop-mcp/docs/superpowers/archive/execution-handoffs/2026-07-12-local-codex-mcp-server-binding-package-commit-retain-fixture-proof-controller-build-authorization-envelope.md
+      destination_exists_before: false
+      destination_exists_after: true
+      source_sha256: 43e2c02e379e6ccaa0bb8ffbe4ca65042c3dd6fa997a9ee7c145d095b1d03605
+      destination_preimage_sha256: null
+      destination_postimage_sha256: 43e2c02e379e6ccaa0bb8ffbe4ca65042c3dd6fa997a9ee7c145d095b1d03605
+      common_base: NONE_NEW_FILE
+      classification: EXECUTION_HANDOFF
+      canonical_status: NON_CANONICAL_EXECUTION_HANDOFF
+      merge_method: EXACT_FILE_IMPORT_TO_ARCHIVE
+      conflict: NONE
+      recommended_disposition: RETAIN_NON_CANONICAL_HANDOFF_ARCHIVE
+      content_rewritten: false
+      filename_changed: false
+    - source_path: docs/superpowers/specs/2026-07-12-local-codex-mcp-server-binding-package-commit-retain-writer-build-authorization-envelope.md
+      destination_path: components/planloop-mcp/docs/superpowers/archive/execution-handoffs/2026-07-12-local-codex-mcp-server-binding-package-commit-retain-writer-build-authorization-envelope.md
+      destination_exists_before: false
+      destination_exists_after: true
+      source_sha256: 49ec26402d103f648d1c6a0fe14da0f4b161b15fdca4c5ad45158b8e45b008d7
+      destination_preimage_sha256: null
+      destination_postimage_sha256: 49ec26402d103f648d1c6a0fe14da0f4b161b15fdca4c5ad45158b8e45b008d7
+      common_base: NONE_NEW_FILE
+      classification: EXECUTION_HANDOFF
+      canonical_status: NON_CANONICAL_EXECUTION_HANDOFF
+      merge_method: EXACT_FILE_IMPORT_TO_ARCHIVE
+      conflict: NONE
+      recommended_disposition: RETAIN_NON_CANONICAL_HANDOFF_ARCHIVE
+      content_rewritten: false
+      filename_changed: false
+    - source_path: docs/superpowers/specs/2026-07-12-local-codex-mcp-server-binding-package-commit-retain-writer-fixture-proof-authorization-envelope.md
+      destination_path: components/planloop-mcp/docs/superpowers/archive/execution-handoffs/2026-07-12-local-codex-mcp-server-binding-package-commit-retain-writer-fixture-proof-authorization-envelope.md
+      destination_exists_before: false
+      destination_exists_after: true
+      source_sha256: fe6addb9daa0e0bbfcaf5715c2e03a3513bce0bebc17986bfc3ca611da123eb0
+      destination_preimage_sha256: null
+      destination_postimage_sha256: fe6addb9daa0e0bbfcaf5715c2e03a3513bce0bebc17986bfc3ca611da123eb0
+      common_base: NONE_NEW_FILE
+      classification: EXECUTION_HANDOFF
+      canonical_status: NON_CANONICAL_EXECUTION_HANDOFF
+      merge_method: EXACT_FILE_IMPORT_TO_ARCHIVE
+      conflict: NONE
+      recommended_disposition: RETAIN_NON_CANONICAL_HANDOFF_ARCHIVE
+      content_rewritten: false
+      filename_changed: false
+    - source_path: docs/superpowers/specs/2026-07-12-local-codex-mcp-server-binding-package-commit-retain-writer-implementation-gate.md
+      destination_path: components/planloop-mcp/docs/superpowers/archive/execution-handoffs/2026-07-12-local-codex-mcp-server-binding-package-commit-retain-writer-implementation-gate.md
+      destination_exists_before: false
+      destination_exists_after: true
+      source_sha256: 71aad81fe836fcdb7c3e57fd6fc3ae59f0db51a8e0317d5ffa42cfbb65c1d44c
+      destination_preimage_sha256: null
+      destination_postimage_sha256: 71aad81fe836fcdb7c3e57fd6fc3ae59f0db51a8e0317d5ffa42cfbb65c1d44c
+      common_base: NONE_NEW_FILE
+      classification: EXECUTION_HANDOFF
+      canonical_status: NON_CANONICAL_EXECUTION_HANDOFF
+      merge_method: EXACT_FILE_IMPORT_TO_ARCHIVE
+      conflict: NONE
+      recommended_disposition: RETAIN_NON_CANONICAL_HANDOFF_ARCHIVE
+      content_rewritten: false
+      filename_changed: false
+    - source_path: docs/superpowers/specs/2026-07-12-local-codex-mcp-server-disposable-allowed-project-root-layout-authorization-binding-package.md
+      destination_path: components/planloop-mcp/docs/superpowers/archive/execution-handoffs/2026-07-12-local-codex-mcp-server-disposable-allowed-project-root-layout-authorization-binding-package.md
+      destination_exists_before: false
+      destination_exists_after: true
+      source_sha256: dbae71647335c663dd58796e397acfb17f794747fae733692ed01324617ed3c8
+      destination_preimage_sha256: null
+      destination_postimage_sha256: dbae71647335c663dd58796e397acfb17f794747fae733692ed01324617ed3c8
+      common_base: NONE_NEW_FILE
+      classification: EXECUTION_HANDOFF
+      canonical_status: NON_CANONICAL_EXECUTION_HANDOFF
+      merge_method: EXACT_FILE_IMPORT_TO_ARCHIVE
+      conflict: NONE
+      recommended_disposition: RETAIN_NON_CANONICAL_HANDOFF_ARCHIVE
+      content_rewritten: false
+      filename_changed: false
+    - source_path: docs/superpowers/specs/2026-07-12-planloop-extension-local-only-context-capture-bounded-implementation-gate.md
+      destination_path: components/planloop-mcp/docs/superpowers/archive/execution-handoffs/2026-07-12-planloop-extension-local-only-context-capture-bounded-implementation-gate.md
+      destination_exists_before: false
+      destination_exists_after: true
+      source_sha256: fbb7af3934ec8f560b33f155a465ad22c0b8940e591ea6c2aba7d1df0f81a1c2
+      destination_preimage_sha256: null
+      destination_postimage_sha256: fbb7af3934ec8f560b33f155a465ad22c0b8940e591ea6c2aba7d1df0f81a1c2
+      common_base: NONE_NEW_FILE
+      classification: EXECUTION_HANDOFF
+      canonical_status: NON_CANONICAL_EXECUTION_HANDOFF
+      merge_method: EXACT_FILE_IMPORT_TO_ARCHIVE
+      conflict: NONE
+      recommended_disposition: RETAIN_NON_CANONICAL_HANDOFF_ARCHIVE
+      content_rewritten: false
+      filename_changed: false
+    - source_path: docs/superpowers/specs/2026-07-12-planloop-extension-local-only-fast-lane-clean-worktree-preparation-gate.md
+      destination_path: components/planloop-mcp/docs/superpowers/archive/execution-handoffs/2026-07-12-planloop-extension-local-only-fast-lane-clean-worktree-preparation-gate.md
+      destination_exists_before: false
+      destination_exists_after: true
+      source_sha256: 276d2e04305dfbf883b1e574585ba9e1d16f900d0c62e58059d21a2e24e34ad2
+      destination_preimage_sha256: null
+      destination_postimage_sha256: 276d2e04305dfbf883b1e574585ba9e1d16f900d0c62e58059d21a2e24e34ad2
+      common_base: NONE_NEW_FILE
+      classification: EXECUTION_HANDOFF
+      canonical_status: NON_CANONICAL_EXECUTION_HANDOFF
+      merge_method: EXACT_FILE_IMPORT_TO_ARCHIVE
+      conflict: NONE
+      recommended_disposition: RETAIN_NON_CANONICAL_HANDOFF_ARCHIVE
+      content_rewritten: false
+      filename_changed: false
+    - source_path: docs/superpowers/specs/2026-07-12-planloop-extension-narrow-roadmap-docs-update-binding-package.md
+      destination_path: components/planloop-mcp/docs/superpowers/archive/execution-handoffs/2026-07-12-planloop-extension-narrow-roadmap-docs-update-binding-package.md
+      destination_exists_before: false
+      destination_exists_after: true
+      source_sha256: bb9b50aa0b3af46dd2fa4c53830cc1fc0952be803b06341400b6e4b4b98bcbbd
+      destination_preimage_sha256: null
+      destination_postimage_sha256: bb9b50aa0b3af46dd2fa4c53830cc1fc0952be803b06341400b6e4b4b98bcbbd
+      common_base: NONE_NEW_FILE
+      classification: EXECUTION_HANDOFF
+      canonical_status: NON_CANONICAL_EXECUTION_HANDOFF
+      merge_method: EXACT_FILE_IMPORT_TO_ARCHIVE
+      conflict: NONE
+      recommended_disposition: RETAIN_NON_CANONICAL_HANDOFF_ARCHIVE
+      content_rewritten: false
+      filename_changed: false
+    - source_path: docs/superpowers/specs/2026-07-12-planloop-extension-narrow-roadmap-docs-update-gate.md
+      destination_path: components/planloop-mcp/docs/superpowers/archive/execution-handoffs/2026-07-12-planloop-extension-narrow-roadmap-docs-update-gate.md
+      destination_exists_before: false
+      destination_exists_after: true
+      source_sha256: 43478ec5f3f1c22c81fd218d0adf6f2cd0930da9b7c95ec3754bda6da68e23c7
+      destination_preimage_sha256: null
+      destination_postimage_sha256: 43478ec5f3f1c22c81fd218d0adf6f2cd0930da9b7c95ec3754bda6da68e23c7
+      common_base: NONE_NEW_FILE
+      classification: EXECUTION_HANDOFF
+      canonical_status: NON_CANONICAL_EXECUTION_HANDOFF
+      merge_method: EXACT_FILE_IMPORT_TO_ARCHIVE
+      conflict: NONE
+      recommended_disposition: RETAIN_NON_CANONICAL_HANDOFF_ARCHIVE
+      content_rewritten: false
+      filename_changed: false
+    - source_path: docs/superpowers/specs/2026-07-13-local-codex-mcp-b1-bound-sandbox-execution-binding-recovery-r1.md
+      destination_path: components/planloop-mcp/docs/superpowers/archive/execution-handoffs/2026-07-13-local-codex-mcp-b1-bound-sandbox-execution-binding-recovery-r1.md
+      destination_exists_before: false
+      destination_exists_after: true
+      source_sha256: 1913a442294a8e010b747c80af38619097e71c80fac428862b7f7cab9d543121
+      destination_preimage_sha256: null
+      destination_postimage_sha256: 1913a442294a8e010b747c80af38619097e71c80fac428862b7f7cab9d543121
+      common_base: NONE_NEW_FILE
+      classification: EXECUTION_HANDOFF
+      canonical_status: NON_CANONICAL_EXECUTION_HANDOFF
+      merge_method: EXACT_FILE_IMPORT_TO_ARCHIVE
+      conflict: NONE
+      recommended_disposition: RETAIN_NON_CANONICAL_HANDOFF_ARCHIVE
+      content_rewritten: false
+      filename_changed: false
+    - source_path: docs/superpowers/specs/2026-07-13-local-codex-mcp-b1-codex-runtime-state-sandbox-execution-binding-recovery-r3.md
+      destination_path: components/planloop-mcp/docs/superpowers/archive/execution-handoffs/2026-07-13-local-codex-mcp-b1-codex-runtime-state-sandbox-execution-binding-recovery-r3.md
+      destination_exists_before: false
+      destination_exists_after: true
+      source_sha256: 822a0b8556de141710a71d926b17a9b47780f9627a1b2c94df0c36ec7f213a87
+      destination_preimage_sha256: null
+      destination_postimage_sha256: 822a0b8556de141710a71d926b17a9b47780f9627a1b2c94df0c36ec7f213a87
+      common_base: NONE_NEW_FILE
+      classification: EXECUTION_HANDOFF
+      canonical_status: NON_CANONICAL_EXECUTION_HANDOFF
+      merge_method: EXACT_FILE_IMPORT_TO_ARCHIVE
+      conflict: NONE
+      recommended_disposition: RETAIN_NON_CANONICAL_HANDOFF_ARCHIVE
+      content_rewritten: false
+      filename_changed: false
+    - source_path: docs/superpowers/specs/2026-07-13-planloop-b1-codex-runtime-state-sandbox-profile-binding-r3.md
+      destination_path: components/planloop-mcp/docs/superpowers/archive/execution-handoffs/2026-07-13-planloop-b1-codex-runtime-state-sandbox-profile-binding-r3.md
+      destination_exists_before: false
+      destination_exists_after: true
+      source_sha256: f5681e56d4392624d1eb969c9e6d965610777b8134e287861915285f4dd7216f
+      destination_preimage_sha256: null
+      destination_postimage_sha256: f5681e56d4392624d1eb969c9e6d965610777b8134e287861915285f4dd7216f
+      common_base: NONE_NEW_FILE
+      classification: EXECUTION_HANDOFF
+      canonical_status: NON_CANONICAL_EXECUTION_HANDOFF
+      merge_method: EXACT_FILE_IMPORT_TO_ARCHIVE
+      conflict: NONE
+      recommended_disposition: RETAIN_NON_CANONICAL_HANDOFF_ARCHIVE
+      content_rewritten: false
+      filename_changed: false
+    - source_path: docs/superpowers/specs/2026-07-13-planloop-local-codex-mcp-b1-effective-permission-binding-execution-capsule-r1.md
+      destination_path: components/planloop-mcp/docs/superpowers/archive/execution-handoffs/2026-07-13-planloop-local-codex-mcp-b1-effective-permission-binding-execution-capsule-r1.md
+      destination_exists_before: false
+      destination_exists_after: true
+      source_sha256: 2dceb95d3c9011602e56e06e6d3e33a0ec7c04a139d98acc6ec6c3791abab049
+      destination_preimage_sha256: null
+      destination_postimage_sha256: 2dceb95d3c9011602e56e06e6d3e33a0ec7c04a139d98acc6ec6c3791abab049
+      common_base: NONE_NEW_FILE
+      classification: EXECUTION_HANDOFF
+      canonical_status: NON_CANONICAL_EXECUTION_HANDOFF
+      merge_method: EXACT_FILE_IMPORT_TO_ARCHIVE
+      conflict: NONE
+      recommended_disposition: RETAIN_NON_CANONICAL_HANDOFF_ARCHIVE
+      content_rewritten: false
+      filename_changed: false
+    - source_path: docs/superpowers/specs/2026-07-13-planloop-phase-0c-disposable-project-root-layout-execution-capsule-r1.md
+      destination_path: components/planloop-mcp/docs/superpowers/archive/execution-handoffs/2026-07-13-planloop-phase-0c-disposable-project-root-layout-execution-capsule-r1.md
+      destination_exists_before: false
+      destination_exists_after: true
+      source_sha256: 84cae3315dbb216a525ef571a9720c8be09c27dd126b0d2f45c8652aeea6d64d
+      destination_preimage_sha256: null
+      destination_postimage_sha256: 84cae3315dbb216a525ef571a9720c8be09c27dd126b0d2f45c8652aeea6d64d
+      common_base: NONE_NEW_FILE
+      classification: EXECUTION_HANDOFF
+      canonical_status: NON_CANONICAL_EXECUTION_HANDOFF
+      merge_method: EXACT_FILE_IMPORT_TO_ARCHIVE
+      conflict: NONE
+      recommended_disposition: RETAIN_NON_CANONICAL_HANDOFF_ARCHIVE
+      content_rewritten: false
+      filename_changed: false
+    - source_path: docs/superpowers/specs/2026-07-13-planloop-phase-8a-master-goal-start-gate-r1.md
+      destination_path: components/planloop-mcp/docs/superpowers/archive/review-gates/2026-07-13-planloop-phase-8a-master-goal-start-gate-r1.md
+      destination_exists_before: false
+      destination_exists_after: true
+      source_sha256: 928a72de11b9465f825df6afe97a6280ba500746dab8dc5d37080272619b3c90
+      destination_preimage_sha256: null
+      destination_postimage_sha256: 928a72de11b9465f825df6afe97a6280ba500746dab8dc5d37080272619b3c90
+      common_base: NONE_NEW_FILE
+      classification: REVIEW_GATE
+      canonical_status: NON_CANONICAL_REVIEW_GATE
+      merge_method: EXACT_FILE_IMPORT_TO_ARCHIVE
+      conflict: NONE
+      recommended_disposition: RETAIN_NON_CANONICAL_REVIEW_ARCHIVE
+      content_rewritten: false
+      filename_changed: false
+    - source_path: docs/superpowers/specs/2026-07-13-planloop-phase-8a-master-goal-start-gate.md
+      destination_path: components/planloop-mcp/docs/superpowers/archive/review-gates/2026-07-13-planloop-phase-8a-master-goal-start-gate.md
+      destination_exists_before: false
+      destination_exists_after: true
+      source_sha256: e957b55ed369b367b0daab8e3d3301bef5897a1caf50ce39640521ed75a9063f
+      destination_preimage_sha256: null
+      destination_postimage_sha256: e957b55ed369b367b0daab8e3d3301bef5897a1caf50ce39640521ed75a9063f
+      common_base: NONE_NEW_FILE
+      classification: REVIEW_GATE
+      canonical_status: NON_CANONICAL_REVIEW_GATE
+      merge_method: EXACT_FILE_IMPORT_TO_ARCHIVE
+      conflict: NONE
+      recommended_disposition: RETAIN_NON_CANONICAL_REVIEW_ARCHIVE
+      content_rewritten: false
+      filename_changed: false
+    - source_path: docs/superpowers/specs/2026-07-13-local-codex-mcp-commit-retain-writer-fixture-proof-r2-execution-authorization-envelope.md
+      destination_path: components/planloop-mcp/docs/superpowers/archive/historical-artifacts/2026-07-13-local-codex-mcp-commit-retain-writer-fixture-proof-r2-execution-authorization-envelope.md
+      destination_exists_before: false
+      destination_exists_after: true
+      source_sha256: a8837ef955ef767866173fbae39e85f082e020e2bf3e7d2d11de10e1d879c9f3
+      destination_preimage_sha256: null
+      destination_postimage_sha256: a8837ef955ef767866173fbae39e85f082e020e2bf3e7d2d11de10e1d879c9f3
+      common_base: NONE_NEW_FILE
+      classification: HISTORICAL_ARTIFACT
+      canonical_status: HISTORICAL_NON_CANONICAL
+      merge_method: EXACT_FILE_IMPORT_TO_ARCHIVE
+      conflict: NONE
+      recommended_disposition: RETAIN_HISTORICAL_ARCHIVE
+      content_rewritten: false
+      filename_changed: false
+    - source_path: docs/superpowers/specs/2026-07-13-local-codex-mcp-commit-retain-writer-fixture-proof-r3-execution-authorization-envelope.md
+      destination_path: components/planloop-mcp/docs/superpowers/archive/historical-artifacts/2026-07-13-local-codex-mcp-commit-retain-writer-fixture-proof-r3-execution-authorization-envelope.md
+      destination_exists_before: false
+      destination_exists_after: true
+      source_sha256: 6a42acb30f39cc473477f3259999881c1097b63c34384e8b2c4c054de6d12d77
+      destination_preimage_sha256: null
+      destination_postimage_sha256: 6a42acb30f39cc473477f3259999881c1097b63c34384e8b2c4c054de6d12d77
+      common_base: NONE_NEW_FILE
+      classification: HISTORICAL_ARTIFACT
+      canonical_status: HISTORICAL_NON_CANONICAL
+      merge_method: EXACT_FILE_IMPORT_TO_ARCHIVE
+      conflict: NONE
+      recommended_disposition: RETAIN_HISTORICAL_ARCHIVE
+      content_rewritten: false
+      filename_changed: false
+    - source_path: docs/superpowers/specs/2026-07-13-local-codex-mcp-commit-retain-writer-fixture-proof-r3-source-fix-rebind-build-envelope-r1.md
+      destination_path: components/planloop-mcp/docs/superpowers/archive/historical-artifacts/2026-07-13-local-codex-mcp-commit-retain-writer-fixture-proof-r3-source-fix-rebind-build-envelope-r1.md
+      destination_exists_before: false
+      destination_exists_after: true
+      source_sha256: 20c5da448a0c9c994ed806eb928e123069d65c98bb964089752f6b88b89c7a4e
+      destination_preimage_sha256: null
+      destination_postimage_sha256: 20c5da448a0c9c994ed806eb928e123069d65c98bb964089752f6b88b89c7a4e
+      common_base: NONE_NEW_FILE
+      classification: HISTORICAL_ARTIFACT
+      canonical_status: HISTORICAL_NON_CANONICAL
+      merge_method: EXACT_FILE_IMPORT_TO_ARCHIVE
+      conflict: NONE
+      recommended_disposition: RETAIN_HISTORICAL_ARCHIVE
+      content_rewritten: false
+      filename_changed: false
+    - source_path: docs/superpowers/specs/2026-07-13-local-codex-mcp-commit-retain-writer-fixture-proof-r3-source-fix-rebind-build-envelope.md
+      destination_path: components/planloop-mcp/docs/superpowers/archive/historical-artifacts/2026-07-13-local-codex-mcp-commit-retain-writer-fixture-proof-r3-source-fix-rebind-build-envelope.md
+      destination_exists_before: false
+      destination_exists_after: true
+      source_sha256: 31203f1aed922b3255ebea134cc8b0332c123892729b914fff9068e81184d6c6
+      destination_preimage_sha256: null
+      destination_postimage_sha256: 31203f1aed922b3255ebea134cc8b0332c123892729b914fff9068e81184d6c6
+      common_base: NONE_NEW_FILE
+      classification: HISTORICAL_ARTIFACT
+      canonical_status: HISTORICAL_NON_CANONICAL
+      merge_method: EXACT_FILE_IMPORT_TO_ARCHIVE
+      conflict: NONE
+      recommended_disposition: RETAIN_HISTORICAL_ARCHIVE
+      content_rewritten: false
+      filename_changed: false
+    - source_path: docs/superpowers/specs/2026-07-13-local-codex-mcp-commit-retain-writer-fixture-proof-r4-xattr-source-fix-rebind-envelope.md
+      destination_path: components/planloop-mcp/docs/superpowers/archive/historical-artifacts/2026-07-13-local-codex-mcp-commit-retain-writer-fixture-proof-r4-xattr-source-fix-rebind-envelope.md
+      destination_exists_before: false
+      destination_exists_after: true
+      source_sha256: c9f584036c407fafcdd4562b9db58b0ccaee09a1fc31ed0746a09ac30749df53
+      destination_preimage_sha256: null
+      destination_postimage_sha256: c9f584036c407fafcdd4562b9db58b0ccaee09a1fc31ed0746a09ac30749df53
+      common_base: NONE_NEW_FILE
+      classification: HISTORICAL_ARTIFACT
+      canonical_status: HISTORICAL_NON_CANONICAL
+      merge_method: EXACT_FILE_IMPORT_TO_ARCHIVE
+      conflict: NONE
+      recommended_disposition: RETAIN_HISTORICAL_ARCHIVE
+      content_rewritten: false
+      filename_changed: false
+    - source_path: docs/superpowers/specs/2026-07-13-local-codex-mcp-commit-retain-writer-fixture-proof-r5-execution-authorization-envelope.md
+      destination_path: components/planloop-mcp/docs/superpowers/archive/historical-artifacts/2026-07-13-local-codex-mcp-commit-retain-writer-fixture-proof-r5-execution-authorization-envelope.md
+      destination_exists_before: false
+      destination_exists_after: true
+      source_sha256: 15219d0effc84d18672de7d9395930a54953e19dee67ff2dc7215757cca39bd6
+      destination_preimage_sha256: null
+      destination_postimage_sha256: 15219d0effc84d18672de7d9395930a54953e19dee67ff2dc7215757cca39bd6
+      common_base: NONE_NEW_FILE
+      classification: HISTORICAL_ARTIFACT
+      canonical_status: HISTORICAL_NON_CANONICAL
+      merge_method: EXACT_FILE_IMPORT_TO_ARCHIVE
+      conflict: NONE
+      recommended_disposition: RETAIN_HISTORICAL_ARCHIVE
+      content_rewritten: false
+      filename_changed: false
+    - source_path: docs/superpowers/specs/2026-07-13-local-codex-mcp-commit-retain-writer-fixture-proof-r5-xattr-source-fix-rebind-envelope.md
+      destination_path: components/planloop-mcp/docs/superpowers/archive/historical-artifacts/2026-07-13-local-codex-mcp-commit-retain-writer-fixture-proof-r5-xattr-source-fix-rebind-envelope.md
+      destination_exists_before: false
+      destination_exists_after: true
+      source_sha256: a2286dc02c5bbd3eefa0aa946f826386587445c87f7541a53fe883ea3f7c2e3c
+      destination_preimage_sha256: null
+      destination_postimage_sha256: a2286dc02c5bbd3eefa0aa946f826386587445c87f7541a53fe883ea3f7c2e3c
+      common_base: NONE_NEW_FILE
+      classification: HISTORICAL_ARTIFACT
+      canonical_status: HISTORICAL_NON_CANONICAL
+      merge_method: EXACT_FILE_IMPORT_TO_ARCHIVE
+      conflict: NONE
+      recommended_disposition: RETAIN_HISTORICAL_ARCHIVE
+      content_rewritten: false
+      filename_changed: false
+    - source_path: docs/superpowers/specs/2026-07-13-local-codex-mcp-commit-retain-writer-fixture-proof-r6-execution-authorization-envelope.md
+      destination_path: components/planloop-mcp/docs/superpowers/archive/historical-artifacts/2026-07-13-local-codex-mcp-commit-retain-writer-fixture-proof-r6-execution-authorization-envelope.md
+      destination_exists_before: false
+      destination_exists_after: true
+      source_sha256: ef65535832b1563f9d8c5998581314de37b2db1a1ff721aa06bf5e4f8274b72e
+      destination_preimage_sha256: null
+      destination_postimage_sha256: ef65535832b1563f9d8c5998581314de37b2db1a1ff721aa06bf5e4f8274b72e
+      common_base: NONE_NEW_FILE
+      classification: HISTORICAL_ARTIFACT
+      canonical_status: HISTORICAL_NON_CANONICAL
+      merge_method: EXACT_FILE_IMPORT_TO_ARCHIVE
+      conflict: NONE
+      recommended_disposition: RETAIN_HISTORICAL_ARCHIVE
+      content_rewritten: false
+      filename_changed: false
+    - source_path: docs/superpowers/specs/2026-07-13-local-codex-mcp-commit-retain-writer-fixture-proof-r6-fault-shim-source-fix-rebind-envelope.md
+      destination_path: components/planloop-mcp/docs/superpowers/archive/historical-artifacts/2026-07-13-local-codex-mcp-commit-retain-writer-fixture-proof-r6-fault-shim-source-fix-rebind-envelope.md
+      destination_exists_before: false
+      destination_exists_after: true
+      source_sha256: 339f46555afe48de9f430149d83bd588b8b7200d78260cbf39a3517840a14181
+      destination_preimage_sha256: null
+      destination_postimage_sha256: 339f46555afe48de9f430149d83bd588b8b7200d78260cbf39a3517840a14181
+      common_base: NONE_NEW_FILE
+      classification: HISTORICAL_ARTIFACT
+      canonical_status: HISTORICAL_NON_CANONICAL
+      merge_method: EXACT_FILE_IMPORT_TO_ARCHIVE
+      conflict: NONE
+      recommended_disposition: RETAIN_HISTORICAL_ARCHIVE
+      content_rewritten: false
+      filename_changed: false
+    - source_path: docs/superpowers/specs/2026-07-13-local-codex-mcp-commit-retain-writer-fixture-proof-r7-execution-authorization-envelope.md
+      destination_path: components/planloop-mcp/docs/superpowers/archive/historical-artifacts/2026-07-13-local-codex-mcp-commit-retain-writer-fixture-proof-r7-execution-authorization-envelope.md
+      destination_exists_before: false
+      destination_exists_after: true
+      source_sha256: 435e1f8cd3591ea06dbab5daa533b646f6756c3f5a881e4666317decfcb4d9a2
+      destination_preimage_sha256: null
+      destination_postimage_sha256: 435e1f8cd3591ea06dbab5daa533b646f6756c3f5a881e4666317decfcb4d9a2
+      common_base: NONE_NEW_FILE
+      classification: HISTORICAL_ARTIFACT
+      canonical_status: HISTORICAL_NON_CANONICAL
+      merge_method: EXACT_FILE_IMPORT_TO_ARCHIVE
+      conflict: NONE
+      recommended_disposition: RETAIN_HISTORICAL_ARCHIVE
+      content_rewritten: false
+      filename_changed: false
+    - source_path: docs/superpowers/specs/2026-07-13-local-codex-mcp-commit-retain-writer-fixture-proof-r7-fault-shim-source-fix-rebind-envelope.md
+      destination_path: components/planloop-mcp/docs/superpowers/archive/historical-artifacts/2026-07-13-local-codex-mcp-commit-retain-writer-fixture-proof-r7-fault-shim-source-fix-rebind-envelope.md
+      destination_exists_before: false
+      destination_exists_after: true
+      source_sha256: 306a0c5f51d620ceed28174b1571c2115cf2e026c22e8ff9990fdc20c3c7c771
+      destination_preimage_sha256: null
+      destination_postimage_sha256: 306a0c5f51d620ceed28174b1571c2115cf2e026c22e8ff9990fdc20c3c7c771
+      common_base: NONE_NEW_FILE
+      classification: HISTORICAL_ARTIFACT
+      canonical_status: HISTORICAL_NON_CANONICAL
+      merge_method: EXACT_FILE_IMPORT_TO_ARCHIVE
+      conflict: NONE
+      recommended_disposition: RETAIN_HISTORICAL_ARCHIVE
+      content_rewritten: false
+      filename_changed: false

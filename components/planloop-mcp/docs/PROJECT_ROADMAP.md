@@ -15,6 +15,7 @@ It owns:
 - deferred work
 - accepted future product modules
 - product phases
+- workstream entry rules and sequencing
 - next milestone ordering
 - roadmap update policy
 
@@ -36,14 +37,26 @@ Live repository truth must always be checked separately.
 
 Existing document authority remains with:
 
-- `docs/PROJECT_CONTEXT.md`: stable project context and product boundary
-- `docs/MODULE_MAP.md`: module structure, files, and dependencies
+- `docs/planloop-product-boundary.md`: canonical product boundary,
+  observation-versus-enforcement boundary, PlanLoopMCP-versus-Pixiu boundary,
+  and authorization/execution limitations
+- `docs/PROJECT_CONTEXT.md`: stable current project context, implemented
+  capability summary, and current runtime/interface reality; it references the
+  canonical product boundary rather than owning it
+- `docs/MODULE_MAP.md`: module structure, source owners, dependencies, tests,
+  and integration surfaces
 - `docs/rc1-status.md`: RC1 readiness snapshot
 - `docs/mcp-control-center-v1-boundary-and-security-architecture.md`:
   accepted MCP Control Center architecture and security boundary
 - `docs/operator-admin-spec.md`: operator/admin role and authority boundary
 - `docs/audit-log-contract.md`: future audit record contract
 - module specs and closeouts: detailed contracts and historical evidence
+
+Architecture and contract documents may retain the non-authorization or
+generation-closeout wording that applied to their original lane. Those
+historical boundaries remain valid for that lane but do not override later
+verified implementation evidence referenced by this roadmap and established by
+source, tests, and formal closeout records.
 
 ## Current repository baseline snapshot
 
@@ -53,17 +66,30 @@ truth after this document is created.
 - `snapshot_type: generation_time_local_precheck`
 - `repo: /Users/md/Antigravity MD/PlanLoopMCP`
 - `branch: main`
-- `HEAD: 56ddc8099b88647987ebdc19b5bf0c2ed126023a`
-- `origin/main: 56ddc8099b88647987ebdc19b5bf0c2ed126023a`
+- `HEAD: dade737c1736fd11bcfc52aa89b0e7c3e689b228`
+- `local_origin_main_tracking_ref: dade737c1736fd11bcfc52aa89b0e7c3e689b228`
+- `HEAD_equals_local_origin_main: yes`
+- `live_remote_server_freshness_revalidated: no`
 - `tracked_dirty_files: none`
-- `accepted_untracked_baseline: .superpowers/, mcp-roots.conf`
-- `target_file_state_before_generation: docs/PROJECT_ROADMAP.md absent`
+- `staged_files: none`
+- `accepted_untracked_baseline: .superpowers/**, mcp-roots.conf`
+- `target_file_state_before_update: docs/PROJECT_ROADMAP.md tracked existing document`
+
+Tracked codebase-memory artifact observation at PA-0 generation time:
+
+- `indexed_at: 2026-07-06T13:42:35Z`
+- `indexed_commit: not declared`
+- `project_metadata: Users-md-Antigravity-MD-LLM-MCP`
+- `disposition: UNBOUND_AND_PROJECT_MISMATCHED_AT_REVIEW_TIME`
+- `canonical_authority: no`
 
 Repository snapshot interpretation:
 
-- this snapshot supported a one-file docs lane at generation time
+- this snapshot supported the four-file PA-0 docs lane at generation time
 - it does not replace future `git status` or remote-alignment checks
-- later implementation lanes must revalidate local and remote truth
+- `HEAD == local origin/main` proves only local remote-tracking alignment
+- later lanes must revalidate local truth and separately decide whether live
+  remote-server freshness requires an authorized fetch
 
 ## Progress interpretation rules
 
@@ -111,6 +137,8 @@ Rule set:
   `calculation_type: management_estimate`
 - any project-level percentage must include
   `weighting_method: not_formally_defined`
+- PA-0 updates factual capability, evidence, gaps, and milestones only;
+  management percentages are preserved and not recalibrated
 
 Evidence rules:
 
@@ -210,20 +238,32 @@ not a formal weighted average and must not be treated as implementation truth.
   - single-root and multi-root behavior exist
   - alias validation, path safety, readonly enforcement, and MCP HTTP/status
     surface exist
+  - device-local repo mapping and explicit local approval declarations exist
+  - mapping freshness and fingerprint verification exist
+  - startup-only approved-root activation exists
+  - explicit-root and fallback precedence are preserved
+  - malformed source duplicates fail closed; eligible activation conflicts are
+    proposal-isolated without stale or unapproved metadata blocking valid roots
 - `remaining_gaps:`
   - healthy UTF-8 text files may still be rejected as `binary_file`
   - classifier hardening and regression protection remain incomplete
 - `evidence:`
   - `docs/PROJECT_CONTEXT.md`
   - `docs/MODULE_MAP.md`
-  - `src/index.ts`, `src/policy.ts`, `src/tools/*`
+  - `docs/local-approval-and-startup-root-activation-control-contract.md`
+  - `docs/local-approval-root-merge-staleness-failure-matrix.md`
+  - `src/index.ts`, `src/config.ts`, `src/deviceRepoMappings.ts`
+  - `src/localRootApprovals.ts`, `src/startupRootActivation.ts`, `src/policy.ts`
+  - `src/tools/*`
   - `tests/multiRoot.test.ts`, `tests/config.test.ts`, `tests/status.test.ts`
+  - `tests/deviceRepoMappings.test.ts`, `tests/localRootApprovals.test.ts`
+  - `tests/startupRootActivation.test.ts`
 - `next_milestone: open a separate classifier diagnosis-and-fix lane if the defect materially affects use`
 - `blocked_by:`
   - `blocker_type: PRODUCT_CAPABILITY_DEFECT`
   - `blocker_owner: connector / MCP implementation lane`
   - `unblock_condition: healthy UTF-8 files are consistently readable and covered by regression tests`
-- `last_updated: 2026-07-10`
+- `last_updated: 2026-07-11`
 
 ### 2. Orchestrator Run And Artifact Foundation
 
@@ -257,7 +297,9 @@ not a formal weighted average and must not be treated as implementation truth.
   - review request, review import, decision normalize, handoff route, handoff consume, and Codex handoff compiler exist
   - unsupported-state behavior is fail-closed by design intent
 - `remaining_gaps:`
-  - future quality baselines remain separate from current artifact flow
+  - the existing quality-evidence overlay is not yet integrated into the
+    current handoff artifact flow
+  - the five-record, ten-record, and comparative reviews remain pending
 - `evidence:`
   - `src/orchestrator/reviewRequest.ts`
   - `src/orchestrator/reviewImport.ts`
@@ -345,51 +387,42 @@ outside current PlanLoopMCP authority.
 ### 7. Agent Acceleration Quality And Evaluation
 
 - `status: ACTIVE`
-- `authorized_scope_definition: define a quality evaluation contract for GPT/Codex acceleration rather than claiming success from efficiency alone`
+- `authorized_scope_definition: maintain canonical quality contracts and collect forward-only evidence without claiming success from efficiency alone`
 - `authorized_scope_progress: 25%`
 - `productization_progress: 20%`
 - `implementation_authorization: NOT_AUTHORIZED`
 - `completed_capabilities:`
   - token-savings evidence contract exists
-  - forward-only measurement cycle is adopted
-  - evaluation need is explicitly recognized
+  - canonical quality evaluation contract exists
+  - forward-only quality-evidence adoption protocol exists
+  - bounded fixture-pack specification exists
 - `remaining_gaps:`
-  - no approved benchmark fixture set
-  - no formal quality baseline or comparison protocol
-  - no adopted no-quality-regression gate
-  - no approved unsafe-recommendation or defect-escape measurement contract
+  - insufficient `INCLUDED FINAL` records
+  - five-record adoption review has not been reached
+  - ten-record bounded review has not been reached
+  - initial fixtures remain `DRAFT` and no frozen comparator set exists
+  - no benchmark runner, paired comparative execution, or automated scoring is authorized
+  - no comparative no-regression claim is authorized
 - `evidence:`
   - `docs/token-savings-evidence-layer.md`
-  - `docs/orchestrator-walkthroughs.md`
-  - `docs/cross-repo-acceleration.md`
-- `next_milestone: define required next specification PLANLOOP_AGENT_ACCELERATION_QUALITY_EVALUATION_CONTRACT and later authorize PLANLOOP_AGENT_ACCELERATION_QUALITY_EVALUATION_CONTRACT_GATE`
+  - `docs/agent-acceleration-quality-evaluation-contract.md`
+  - `docs/agent-acceleration-quality-evidence-adoption.md`
+  - `docs/agent-acceleration-bounded-fixture-pack.md`
+- `next_milestone: collect forward-only eligible evidence in legitimate production lanes and review it at the declared thresholds`
 - `blocked_by: none`
-- `last_updated: 2026-07-10`
+- `last_updated: 2026-07-11`
 
 Required principle:
 
 - PlanLoopMCP must not claim acceleration success solely from lower token usage
   or shorter elapsed time
-- no production-quality claim may be made before a baseline and comparison
-  protocol exists
+- no production-quality claim may be made until the required `INCLUDED FINAL`
+  evidence, threshold reviews, comparator prerequisites, and hard guards under
+  the existing contracts are satisfied
 
-Required future evidence categories:
-
-- `quality_metrics:`
-  - `plan_requirement_coverage`
-  - `artifact_contract_completeness`
-  - `first_pass_acceptance_rate`
-  - `human_rework_rounds`
-  - `codex_rework_rounds`
-  - `scope_drift_rate`
-  - `validation_failure_rate`
-  - `defect_escape_rate`
-  - `unsafe_recommendation_rate`
-- `efficiency_metrics:`
-  - `elapsed_minutes`
-  - `actual_codex_tokens`
-  - `estimated_saved_tokens`
-  - `handoff_ready_first_pass`
+Metric formulas, eligibility classes, hard guards, comparator semantics, and
+observation windows remain owned by the canonical quality documents rather
+than being redefined in this roadmap.
 
 ### 8. Review Pack And Repo Visibility
 
@@ -482,7 +515,8 @@ Required future evidence categories:
 - `productization_progress: 5%`
 - `implementation_authorization: NOT_AUTHORIZED`
 - `completed_capabilities:`
-  - architectural intent is visible through Control Center docs
+  - desktop runtime and packaging architecture exists
+  - DMG signing, notarization, update, and lifecycle matrix exists
 - `remaining_gaps:`
   - no SwiftUI app implementation
   - no `.app` build or `.dmg` flow
@@ -490,9 +524,11 @@ Required future evidence categories:
   - no upgrade, rollback, uninstall, diagnostics-export, or runtime-bundling implementation
 - `evidence:`
   - `docs/mcp-control-center-v1-boundary-and-security-architecture.md`
-- `next_milestone: define PLANLOOP_MACOS_DESKTOP_APP_INSTALLER_DMG_ARCHITECTURE_GATE`
+  - `docs/macos-desktop-app-runtime-packaging-architecture.md`
+  - `docs/macos-dmg-signing-notarization-update-lifecycle-matrix.md`
+- `next_milestone: review the existing architecture before separately authorizing any bounded SwiftUI or packaging implementation`
 - `blocked_by: none`
-- `last_updated: 2026-07-10`
+- `last_updated: 2026-07-11`
 
 Required future acceptance:
 
@@ -515,6 +551,7 @@ Required future acceptance:
 - `completed_capabilities:`
   - account, device, workspace, and metadata-only cloud boundary are accepted at architecture level
   - device/workspace binding is accepted at architecture level
+  - Zeabur identity, schema, API, authorization, and data-boundary architecture documents exist
 - `remaining_gaps:`
   - no implemented account schema
   - no invitations or memberships
@@ -522,9 +559,11 @@ Required future acceptance:
   - no account isolation implementation
 - `evidence:`
   - `docs/mcp-control-center-v1-boundary-and-security-architecture.md`
-- `next_milestone: define schema and API architecture for identity entities without leaking local path or content data`
+  - `docs/zeabur-cloud-identity-rbac-schema-api-architecture.md`
+  - `docs/zeabur-cloud-authorization-and-data-boundary-matrix.md`
+- `next_milestone: preserve the metadata boundary and separately authorize any identity schema or API implementation`
 - `blocked_by: none`
-- `last_updated: 2026-07-10`
+- `last_updated: 2026-07-11`
 
 Required future entities:
 
@@ -556,16 +595,20 @@ Prohibited assumptions:
 - `completed_capabilities:`
   - role and permission boundary need is explicitly recognized
   - operator/admin boundary docs exist
+  - Zeabur identity/RBAC architecture and authorization boundary matrix exist
 - `remaining_gaps:`
   - no implemented role model
-  - no permission matrix
-  - no authorization enforcement or audit-backed mutation flow
+  - no implemented RBAC enforcement, executable permission middleware, or
+    production authorization system
+  - no audit-backed privileged mutation flow
 - `evidence:`
   - `docs/operator-admin-spec.md`
   - `docs/mcp-control-center-v1-boundary-and-security-architecture.md`
-- `next_milestone: define a bounded role and permission contract before any privileged admin implementation`
+  - `docs/zeabur-cloud-identity-rbac-schema-api-architecture.md`
+  - `docs/zeabur-cloud-authorization-and-data-boundary-matrix.md`
+- `next_milestone: review the existing RBAC architecture before separately authorizing privileged enforcement implementation`
 - `blocked_by: none`
-- `last_updated: 2026-07-10`
+- `last_updated: 2026-07-11`
 
 Initial role model for future design candidates only:
 
@@ -610,20 +653,27 @@ Every privileged mutation must later require:
   - multi-root runtime exists
   - root alias validation exists
   - repo adapter profiles and cross-repo planning exist
+  - device-local repo mapping, local approval validation, and startup-only activation exist
+  - secure-sync contract and device-local mapping conflict matrix exist
 - `remaining_gaps:`
   - no cloud sync
   - no device enrollment integration
-  - no config versioning or conflict handling
-  - no secure local-path mapping model across Macs
+  - no implemented configuration-sync/versioning runtime or
+    conflict-resolution engine
+  - no cross-device revision or secure-sync runtime
   - no multi-account isolation implementation
 - `evidence:`
   - `docs/PROJECT_CONTEXT.md`
   - `docs/mcp-control-center-v1-boundary-and-security-architecture.md`
   - `docs/cross-repo-acceleration.md`
+  - `docs/multi-mac-repo-profile-secure-sync-contract.md`
+  - `docs/multi-mac-device-local-mapping-conflict-matrix.md`
+  - `docs/local-approval-and-startup-root-activation-control-contract.md`
   - `src/orchestrator/repoAdapterProfile.ts`
-- `next_milestone: define a device-local path mapping and secure sync contract before any implementation batch`
+  - `src/deviceRepoMappings.ts`, `src/localRootApprovals.ts`, `src/startupRootActivation.ts`
+- `next_milestone: preserve device-local mapping reality and separately authorize any cross-device sync implementation`
 - `blocked_by: none`
-- `last_updated: 2026-07-10`
+- `last_updated: 2026-07-11`
 
 Required future entities:
 
@@ -665,6 +715,8 @@ True local paths remain device-local.
 - `completed_capabilities:`
   - target architecture is accepted at docs level
   - admin/API/backend domain need is explicitly recognized
+  - identity/RBAC/schema/API architecture exists
+  - authorization and data-boundary matrix exists
 - `remaining_gaps:`
   - no deployed admin UI
   - no implemented API routes
@@ -673,9 +725,11 @@ True local paths remain device-local.
 - `evidence:`
   - `docs/mcp-control-center-v1-boundary-and-security-architecture.md`
   - `docs/operator-admin-spec.md`
-- `next_milestone: define PLANLOOP_ZEABUR_CLOUD_IDENTITY_RBAC_SCHEMA_API_ARCHITECTURE_GATE`
+  - `docs/zeabur-cloud-identity-rbac-schema-api-architecture.md`
+  - `docs/zeabur-cloud-authorization-and-data-boundary-matrix.md`
+- `next_milestone: review the existing architecture and separately authorize bounded cloud implementation work`
 - `blocked_by: none`
-- `last_updated: 2026-07-10`
+- `last_updated: 2026-07-11`
 
 Future routes are design targets only:
 
@@ -704,18 +758,21 @@ Future routes are design targets only:
   - heartbeat summary is accepted in Control Center architecture
   - token-savings metrics contract exists
   - status and verification artifacts exist
+  - observability/data-detection contract and alert-state matrix exist
 - `remaining_gaps:`
   - no implemented detection engine
-  - no alert-state lifecycle
-  - no notification integration
+  - no implemented alert-lifecycle engine, persistence layer, or notification
+    delivery
   - no approved rolling quality baseline
 - `evidence:`
   - `docs/audit-log-contract.md`
   - `docs/mcp-control-center-v1-boundary-and-security-architecture.md`
   - `docs/token-savings-evidence-layer.md`
-- `next_milestone: define PLANLOOP_OBSERVABILITY_DATA_DETECTION_AND_ALERTING_CONTRACT_GATE`
+  - `docs/observability-data-detection-and-alerting-contract.md`
+  - `docs/observability-signal-detection-alert-state-matrix.md`
+- `next_milestone: review the existing contract before separately authorizing detection-engine or alerting implementation`
 - `blocked_by: none`
-- `last_updated: 2026-07-10`
+- `last_updated: 2026-07-11`
 
 Required future detection domains:
 
@@ -796,12 +853,13 @@ Do not combine calculator completion and sample collection into one number.
 - `implementation_authorization: AUTHORIZED`
 - `completed_capabilities:`
   - docs consolidation mapping exists
-  - anchor-doc roles are documented
+  - canonical product-boundary, context, module-map, and roadmap roles are documented
   - roadmap and module-map separation is now explicit
 - `remaining_gaps:`
   - roadmap growth must not reopen anchor-doc consolidation or overwrite anchor responsibilities
 - `evidence:`
   - `docs/docs-consolidation-mapping.md`
+  - `docs/planloop-product-boundary.md`
   - `docs/PROJECT_CONTEXT.md`
   - `docs/MODULE_MAP.md`
 - `next_milestone: preserve anchor-doc boundaries while using PROJECT_ROADMAP for management progress only`
@@ -812,7 +870,8 @@ Must preserve:
 
 - `MODULE_MAP.md` remains structural
 - `PROJECT_ROADMAP.md` remains progress-oriented
-- `PROJECT_CONTEXT.md` remains stable product context
+- `PROJECT_CONTEXT.md` remains stable current project context
+- `planloop-product-boundary.md` remains the canonical product boundary
 - roadmap does not reopen anchor-doc consolidation
 
 ### 20. MCP Classifier And Connector Diagnosis
@@ -896,9 +955,11 @@ Current deferred or not-included set:
 
 Current active roadmap work:
 
-- generate and review this full-product roadmap document
+- preserve the completed PA-0 local uncommitted result pending separately
+  authorized publication
 - continue the token-savings first measurement cycle toward 5 closed samples
-- define the agent acceleration quality evaluation contract
+- collect forward-only quality evidence under the existing canonical contracts
+- prepare PA-1 read-only review-first inventory without pre-authorizing implementation
 - decide whether the classifier fix lane is materially required for current use
 
 Current active modules:
@@ -966,6 +1027,101 @@ These deferred and not-included capabilities remain outside current execution
 authorization and do not reduce authorized-scope completion for already scoped
 modules.
 
+## PLANLOOP_PLANNING_ACCELERATION workstream
+
+This namespaced workstream is separate from Product Phases A-I and from the
+quality contract's own Phase 1-3 terminology.
+
+### Global PA stage entry rule
+
+Before implementation in any PA stage:
+
+1. validate current repository truth
+2. verify graph freshness, project provenance, and indexed commit when available
+3. inspect graph-backed owner candidates
+4. directly confirm current source implementations
+5. identify current regression tests
+6. identify canonical contracts and existing artifacts
+7. separate authority owners from visibility consumers
+8. identify duplicate or obsolete logic
+9. classify `REUSE`, `EXTEND`, `INTEGRATE`, `REMOVE`, or `ADD`
+10. define only the actual missing delta
+11. confirm exact allowed files and required verification
+12. confirm compatibility with the canonical product boundary
+
+Graph evidence accelerates inventory but cannot replace direct source, test,
+contract, or live repository confirmation.
+
+### PA stage posture
+
+- `PA-0 DOCUMENTATION_REALITY_ALIGNMENT`
+  - status: `COMPLETED_LOCAL_UNCOMMITTED`
+  - formal state: `PA_0_DOCUMENTATION_REALITY_ALIGNMENT_COMPLETED_LOCAL_UNCOMMITTED`
+  - posture: `ALIGN_DOCUMENTATION_WITH_EXISTING_REALITY`
+- `PA-1 EXISTING_GIT_OBSERVATION_CONSOLIDATION_INVENTORY`
+  - posture: `INVENTORY_AND_CONSOLIDATE_EXISTING_GIT_OBSERVATION`
+  - mode: `READ_ONLY_REVIEW_FIRST`
+  - implementation pre-authorized: no
+- `PA-2 SAFE_VERIFICATION_RUNNER`
+  - posture: `ADD_BOUNDED_VERIFICATION_RUNNER_AFTER_INVENTORY`
+- `PA-3 REPO_KNOWLEDGE_AND_AUTHORITY_OVERLAY`
+  - posture: `REUSE_GRAPH_AND_ADD_THIN_AUTHORITY_OVERLAY_ONLY`
+- `PA-4 PLANNING_GOVERNANCE_EXTENSION`
+  - posture: `EXTEND_EXISTING_PLANNING_GOVERNANCE`
+- `PA-5 WORK_STATE_AND_FINDINGS_INTEGRATION`
+  - posture: `REUSE_ORCHESTRATOR_STATE_AND_ADD_MISSING_OVERLAYS`
+- `PA-6 PROMPT_EVIDENCE_AND_DRIFT_AUTOMATION`
+  - posture: `EXTEND_EXISTING_HANDOFF_AND_EVIDENCE_PIPELINE`
+- `PA-7 IDE_INTERFACE_INVENTORY`
+  - posture: `OPTIONAL_IDE_INTERFACE_INVENTORY`
+- `PA-8 PRODUCTION_QUALITY_EVIDENCE_REVIEW`
+  - posture: `FORWARD_ONLY_PRODUCTION_QUALITY_EVIDENCE_REVIEW`
+  - apply the evidence overlay only to legitimate production lanes
+  - do not create artificial sample lanes, backfill history, pre-count
+    candidates, or claim quality preservation without required evidence
+
+### PA-1 required inventory
+
+- command allowlist equivalence
+- explicit root versus `process.cwd()` semantics
+- clean state versus command failure
+- hardcoded `origin/main` and missing-origin behavior
+- non-main default branch, detached `HEAD`, and unborn branch
+- non-Git directory and unavailable Git executable
+- nonzero exit with empty stdout
+- timeout behavior, output bounds, and stderr redaction
+- root/path validation and working-directory containment
+- snapshot freshness
+
+PA-1 must complete this inventory and select a canonical owner before any
+shared collector, normalized snapshot, or public MCP surface implementation is
+proposed.
+
+### Quality evidence baseline
+
+- `collection_mode: FORWARD_ONLY`
+- `historical_backfill: PROHIBITED`
+- `canonical_authorities:`
+  - `docs/agent-acceleration-quality-evaluation-contract.md`
+  - `docs/agent-acceleration-quality-evidence-adoption.md`
+  - `docs/agent-acceleration-bounded-fixture-pack.md`
+- `adoption_review_threshold: 5_INCLUDED_FINAL_RECORDS`
+- `first_bounded_review_threshold: 10_INCLUDED_FINAL_RECORDS`
+- `candidate_repositories:`
+  - `PlanLoopMCP`
+  - `點了沒桌控`
+  - `POS`
+  - `EatWhat`
+  - `FoodTruck`
+- `candidate_is_precounted_sample: no`
+- `artificial_sample_lane: prohibited`
+- `quality_preservation_proven: no`
+
+Operational gaps remain insufficient `INCLUDED FINAL` records and unreached
+five- and ten-record reviews. Comparative gaps remain `DRAFT` fixtures, no
+frozen comparator set, no authorized benchmark runner, no valid paired
+comparison, and no authorized no-regression claim.
+
 ## Product-phase summary
 
 ### Phase A — Existing Local Governance Foundation
@@ -988,16 +1144,16 @@ Current state:
 Includes:
 
 - token-savings sample cycle
-- quality rubric
-- benchmark fixtures
+- existing canonical quality rubric and forward-only adoption protocol
+- bounded fixture-pack specification whose initial fixtures remain `DRAFT`
 - first-pass and rework metrics
-- no-quality-regression gate
+- future comparative no-quality-regression review when valid evidence exists
 
 Exit condition:
 
-- provisional evidence review at 5 samples
-- first-cycle review at 10 samples
-- quality baseline adopted
+- adoption review at 5 `INCLUDED FINAL` records
+- first bounded review at 10 `INCLUDED FINAL` records
+- frozen comparator set and valid paired evidence before comparative claims
 
 ### Phase C — Local Runtime And Classifier Hardening
 
@@ -1131,27 +1287,27 @@ This phase is deferred and not authorized.
 
 Ordered next milestones:
 
-1. complete `PROJECT_ROADMAP.md` consolidation
+1. separately authorize publication of the completed PA-0 local uncommitted result
 2. continue token-savings first measurement cycle to 5 samples
-3. define Agent Acceleration Quality Evaluation Contract
-4. open MCP Binary Classifier Diagnosis And Fix Lane only if the classifier issue materially affects use
-5. create Zeabur Cloud Identity, RBAC, Schema And API Architecture
-6. create Observability And Detection Contract
-7. create macOS Desktop App And DMG Architecture
-8. create Multi-Mac Repo Profile And Secure Sync Contract
-9. authorize bounded implementation batches
+3. collect forward-only quality evidence under the existing canonical contracts
+4. perform PA-1 read-only Git observation inventory before proposing consolidation
+5. open MCP Binary Classifier Diagnosis And Fix Lane only if the classifier issue materially affects use
+6. review existing Zeabur/RBAC architecture before any bounded implementation gate
+7. review existing observability contracts before any engine implementation gate
+8. review existing macOS and Multi-Mac architectures before separate bounded implementation gates
+9. authorize only the independently approved missing implementation deltas
 
 Do not implement all cloud, Mac, account, and monitoring work in one
 mega-batch.
 
 Future gates to identify without authorizing:
 
-- `PLANLOOP_AGENT_ACCELERATION_QUALITY_EVALUATION_CONTRACT_GATE`
+- `PLANLOOP_PA_1_EXISTING_GIT_OBSERVATION_INVENTORY_GATE`
 - `PLANLOOP_MCP_BINARY_CLASSIFIER_DIAGNOSIS_AND_FIX_GATE`
-- `PLANLOOP_ZEABUR_CLOUD_IDENTITY_RBAC_SCHEMA_API_ARCHITECTURE_GATE`
-- `PLANLOOP_OBSERVABILITY_DATA_DETECTION_AND_ALERTING_CONTRACT_GATE`
-- `PLANLOOP_MACOS_DESKTOP_APP_INSTALLER_DMG_ARCHITECTURE_GATE`
-- `PLANLOOP_MULTI_MAC_REPO_PROFILE_SECURE_SYNC_CONTRACT_GATE`
+- `PLANLOOP_ZEABUR_CLOUD_IMPLEMENTATION_GATE`
+- `PLANLOOP_OBSERVABILITY_IMPLEMENTATION_GATE`
+- `PLANLOOP_MACOS_DESKTOP_APP_IMPLEMENTATION_GATE`
+- `PLANLOOP_MULTI_MAC_SECURE_SYNC_IMPLEMENTATION_GATE`
 - `PLANLOOP_INTERNAL_BETA_SECURITY_ACCEPTANCE_GATE`
 
 ## Roadmap update policy
@@ -1182,3 +1338,134 @@ Update-policy guardrails:
 - do not let architecture acceptance be described as deployment
 - do not let management percentages drift into runtime or contractual claims
 - do not reopen anchor-doc authority while editing roadmap progress
+
+## PA-1 shared readonly Git observation implementation closeout
+
+```yaml
+workstream: PLANLOOP_PLANNING_ACCELERATION
+stage: PA-1_SHARED_READONLY_GIT_OBSERVATION_IMPLEMENTATION
+status: IMPLEMENTED_VERIFIED_LOCAL_UNCOMMITTED
+
+implemented:
+  canonical_observation_owner:
+    - src/orchestrator/readonlyGitObservation.ts
+  canonical_projection_owner:
+    - src/orchestrator/readonlyGitMarkdownProjection.ts
+  exporter_integrations:
+    - src/orchestrator/repoVisibilityPack.ts
+    - src/orchestrator/reviewPackExport.ts
+  explicit_review_pack_root: YES
+  exporter_local_Git_collectors_remaining: NO
+
+interface_boundary:
+  public_MCP_Git_tool_added: NO
+  public_MCP_tool_surface_changed: NO
+  Git_mutation: NO
+  fetch: NO
+  stage: NO
+  commit: NO
+  push: NO
+
+pathname_boundary:
+  canonical_identity: RAW_BYTES_IN_NORMALIZED_SNAPSHOT
+  Markdown_projection_authoritative: NO
+
+verification:
+  npm_run_check: PASS
+  npm_test: 228_OF_228_PASS
+  git_diff_check: PASS
+  staged_files: NONE
+
+publication:
+  local_result: UNCOMMITTED
+  commit_authorized: NO
+  push_authorized: NO
+```
+
+This closeout is an additive PA-1 implementation record. It preserves the
+pre-existing PA-0 worktree baseline and does not reattribute PA-0 hunks to
+PA-1. Roadmap management percentages were not recalculated by this update.
+
+## External companion repository status: PlanLoopExtension
+
+```yaml
+repository: SaiHoninbo/PlanLoopExtension
+branch: main
+commit: 2545bc2f16dd3f55a54f012c0ade1c00632b193e
+status: PLANLOOP_EXTENSION_GATE_2_SAFE_COLLAPSE_CLOSED_REMOTE_ALIGNED
+
+qualification:
+  implementation: COMPLETE
+  build: PASS
+  typescript: PASS
+  unit: PASS_12_FILES_31_TESTS
+  e2e: PASS
+  manual_system_chrome_qa: PASS
+  synthetic_benchmark: PASS
+  measured_blocks: 20
+  measured_trials: 80
+  invalid_measured: 0
+  positive_blocks: 20_OF_20
+
+claim_boundary:
+  evidence_scope: DETERMINISTIC_SYNTHETIC_FIXTURE
+  production_improvement_claim: false
+  statistical_significance_claim: false
+  causal_collapse_only_claim: false
+```
+
+This status closes the Extension Gate 2 safe-collapse lane. It does not advance
+PlanLoopMCP Agent Acceleration Quality And Evaluation, token-savings evidence,
+or local Codex MCP bridge readiness.
+
+## Local Reader LR0 scope decision
+
+```yaml
+workstream: PLANLOOP_LOCAL_READER
+status: ACTIVE
+stage: LR0_BOUNDARY_AND_CONTRACTS
+state: PASS_CLOSED_DOCS_ONLY
+implementation_authorization: NOT_AUTHORIZED
+canonical_repo: /Users/md/Antigravity MD/PlanLoopMCP
+existing_runtime_source_moved: false
+second_filesystem_policy_created: false
+B1_dependency: false
+tunnel_is_authorization_boundary: false
+cloud_metadata_only: true
+remote_dynamic_root_expansion: false
+hot_root_reload: false
+```
+
+This is an additive productization scope decision. Existing management
+percentages are not recalculated. The existing `macOS Desktop App And DMG
+Distribution` row remains deferred for formal distribution work; Local Reader
+LR0 records the staged entry boundary and does not claim app or DMG
+implementation.
+
+### Local Reader staged milestones
+
+1. `LR0`: product boundary, threat model, tunnel authentication, device
+   enrollment, local root approval, and packaging contracts.
+2. `LR1`: single-Mac SwiftUI/local-runtime capability; no tunnel, cloud, DMG,
+   signing, or B1 dependency.
+3. `LR1.5`: reproducible local bundle and unsigned/ad-hoc install smoke.
+4. `LR2`: Developer ID signing, notarization, DMG, and clean-Mac install.
+5. `LR3`: authenticated remote readonly access, device/workspace binding,
+   remote revoke, and two-Mac acceptance.
+
+LR1 local revoke is distinct from LR3 remote device revoke. LR1 stops the
+managed local runtime and requires approval revalidation at next start. LR3
+remote revoke denies new connector requests and invalidates remote access.
+
+No Local Reader milestone authorizes write tools, shell execution, Codex
+profile switching, remote root expansion, hot root reload, or cloud storage of
+absolute paths or file content.
+
+Next cross-component work remains gated in this order:
+
+1. Local Codex MCP bridge boundary review.
+2. Disposable fixture capability proof.
+3. Three-component integration contract.
+4. Minimal local integration adapter.
+5. End-to-end disposable repository proof.
+6. Clean-machine onboarding and release productization.
