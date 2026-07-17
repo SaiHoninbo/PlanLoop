@@ -203,6 +203,7 @@ shared_contracts:
   destination: packages/shared-contracts
   commit: 612a5e9
   state: CONTRACT_V1_1_IMPLEMENTED_AND_COMMITTED
+  current_push_state: PUSHED_TO_ORIGIN_MAIN
 
 desktop_macos:
   destination: apps/desktop-macos
@@ -212,14 +213,26 @@ desktop_macos:
     vector_test_fix: d09b186
   state: BASELINE_AND_IDENTITY_CLIENT_IMPLEMENTED
   distribution: NOT_CLOSED
+  current_push_state: PUSHED_TO_ORIGIN_MAIN
 
 cloud:
   destination: apps/cloud
   commit: 63f07fe
   state: FOUNDATION_IMPLEMENTED_AND_COMMITTED
   deployment: NOT_PERFORMED
+  current_push_state: PUSHED_TO_ORIGIN_MAIN
 
 push: NOT_PERFORMED
+current_push_state: PUSHED_TO_ORIGIN_MAIN
+master_run_remote_closeout:
+  pushed_head: a4d749c
+  target: origin/main
+  result: PUSHED_AND_REMOTE_ALIGNED
+  ahead_after_push: 0
+  behind_after_push: 0
+  force_push: false
+  deployment_performed: false
+  current_alignment_authority: LIVE_GIT_EVIDENCE
 ```
 
 Cloud identity resolution is fail-closed: unverified JWT issuer and audience

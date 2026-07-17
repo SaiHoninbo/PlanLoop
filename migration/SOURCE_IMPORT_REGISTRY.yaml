@@ -5,6 +5,16 @@ target_repository:
   branch: main
   source_imported: true
 
+master_run_remote_closeout:
+  pushed_head: a4d749c
+  target: origin/main
+  result: PUSHED_AND_REMOTE_ALIGNED
+  ahead_after_push: 0
+  behind_after_push: 0
+  force_push: false
+  deployment_performed: false
+  current_alignment_authority: LIVE_GIT_EVIDENCE
+
 imports:
   - component: planloop_mcp
     source: CONFIRMED_OUTSIDE_MONOREPO
@@ -164,6 +174,7 @@ imports:
       tests: 3
       cross_language_device_proof_vector: PASS
     push: NOT_PERFORMED
+    current_push_state: PUSHED_TO_ORIGIN_MAIN
 
   - component: desktop_macos
     source_path: MONOREPO_AUTHORED
@@ -193,6 +204,7 @@ imports:
       swift_test: BLOCKED_TOOLCHAIN_MISSING_BUILDSERVERPROTOCOL
     generated_outputs_staged: false
     push: NOT_PERFORMED
+    current_push_state: PUSHED_TO_ORIGIN_MAIN
 
   - component: cloud
     source_path: MONOREPO_AUTHORED
@@ -223,6 +235,7 @@ imports:
       production_database_touched: false
       deployment_performed: false
     push: NOT_PERFORMED
+    current_push_state: PUSHED_TO_ORIGIN_MAIN
 
 excluded:
   - component: pixiu
