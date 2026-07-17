@@ -1,4 +1,4 @@
-import { createPublicKey, verify as verifySignature } from "node:crypto";
+import { createHash, createPublicKey, randomBytes, randomUUID, verify as verifySignature } from "node:crypto";
 import {
   canonicalDeviceProofBytes,
   canonicalHeartbeatBytes,
@@ -13,6 +13,8 @@ export interface EnrollmentChallengeRecord {
   id: string;
   organizationId: string;
   workspaceId: string;
+  deviceId?: string;
+  createdByUserId?: string | null;
   nonce: string;
   expiresAt: number;
   consumedAt: number | null;
@@ -23,16 +25,89 @@ export interface DeviceRecord {
   organizationId: string;
   workspaceId: string;
   publicKeyPem: string;
+  publicKeyHash?: string;
   status: DeviceStatus;
   lastHeartbeatAt: number | null;
+  revokedAt?: number | null;
+  revokedByUserId?: string | null;
 }
 
-export interface DeviceStore {
+export interface EnrollmentChallengeRequest {
+  deviceId: string;
+  organizationId: string;
+  workspaceId: string;
+  createdByUserId: string | null;
+  now?: number;
+}
+
+export interface EnrollmentChallengeResult {
+  challengeId: string;
+  deviceId: string;
+  organizationId: string;
+  workspaceId: string;
+  nonce: string;
+  expiresAt: number;
+  reused: boolean;
+}
+
+export interface AtomicEnrollmentRequest {
+  human: ValidatedCloudIdentity & { membershipActive: boolean; role: string; userId?: string | null };
+  request: EnrollDeviceRequest;
+  publicKeyHash: string;
+  now: number;
+}
+
+export interface DeviceRevocationRequest {
+  deviceId: string;
+  organizationId: string;
+  workspaceId: string;
+  actorUserId: string;
+  reason: string | null;
+  now?: number;
+}
+
+export interface DeviceRevocationResult {
+  deviceId: string;
+  status: DeviceStatus;
+  revokedAt: number | null;
+  stateChanged: boolean;
+}
+
+export interface DeviceReadStore {
   getChallenge(id: string): Promise<EnrollmentChallengeRecord | null>;
+  getDevice(id: string): Promise<DeviceRecord | null>;
+}
+
+export interface AtomicDeviceStore extends DeviceReadStore {
+  createOrReturnEnrollmentChallenge(request: EnrollmentChallengeRequest): Promise<EnrollmentChallengeResult>;
+  enrollDeviceAtomically(request: AtomicEnrollmentRequest): Promise<DeviceRecord>;
+  recordHeartbeatAtomically(request: HeartbeatRequest, now: number): Promise<{ deviceId: string; receivedAt: number }>;
+  revokeDeviceAtomically(request: DeviceRevocationRequest): Promise<DeviceRevocationResult>;
+}
+
+export interface LegacyInMemoryDeviceStore extends DeviceReadStore {
   consumeChallenge(id: string, consumedAt: number): Promise<void>;
   saveDevice(device: DeviceRecord): Promise<void>;
-  getDevice(id: string): Promise<DeviceRecord | null>;
   recordHeartbeat(deviceId: string, nonce: string, receivedAt: number): Promise<void>;
+}
+
+export type DeviceStore = AtomicDeviceStore;
+
+function isAtomicDeviceStore(store: DeviceReadStore): store is AtomicDeviceStore {
+  const candidate = store as Partial<AtomicDeviceStore>;
+  return typeof candidate.createOrReturnEnrollmentChallenge === "function" &&
+    typeof candidate.enrollDeviceAtomically === "function" &&
+    typeof candidate.recordHeartbeatAtomically === "function" &&
+    typeof candidate.revokeDeviceAtomically === "function";
+}
+
+export function publicKeyHashFromPem(publicKeyPem: string): string {
+  try {
+    const der = createPublicKey(publicKeyPem).export({ type: "spki", format: "der" });
+    return createHash("sha256").update(der).digest("base64url");
+  } catch {
+    throw new CloudDomainError("INVALID_DEVICE_KEY", "device public key cannot be parsed", 401);
+  }
 }
 
 function decodeSignature(value: string): Buffer {
@@ -74,11 +149,14 @@ export interface EnrollDeviceRequest {
 }
 
 export async function enrollDevice(
-  human: ValidatedCloudIdentity & { membershipActive: boolean; role: string },
+  human: ValidatedCloudIdentity & { membershipActive: boolean; role: string; userId?: string | null },
   request: EnrollDeviceRequest,
-  store: DeviceStore,
+  store: DeviceReadStore,
   now = Date.now(),
 ): Promise<DeviceRecord> {
+  if (!isAtomicDeviceStore(store)) {
+    throw new CloudDomainError("ATOMIC_DEVICE_STORE_REQUIRED", "atomic device persistence is required", 500);
+  }
   if (!human.membershipActive || !["workspace_owner", "workspace_admin"].includes(human.role)) {
     throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
   }
@@ -103,17 +181,8 @@ export async function enrollDevice(
     issuedAt: request.issuedAt,
   }), request.deviceKeySignature);
 
-  const device: DeviceRecord = {
-    id: request.deviceId,
-    organizationId: request.organizationId,
-    workspaceId: request.workspaceId,
-    publicKeyPem: request.publicKeyPem,
-    status: "ACTIVE",
-    lastHeartbeatAt: null,
-  };
-  await store.saveDevice(device);
-  await store.consumeChallenge(request.challengeId, now);
-  return device;
+  const publicKeyHash = publicKeyHashFromPem(request.publicKeyPem);
+  return store.enrollDeviceAtomically({ human, request, publicKeyHash, now });
 }
 
 export interface HeartbeatRequest {
@@ -128,9 +197,12 @@ export interface HeartbeatRequest {
 
 export async function recordHeartbeat(
   request: HeartbeatRequest,
-  store: DeviceStore,
+  store: DeviceReadStore,
   now = Date.now(),
 ): Promise<{ deviceId: string; receivedAt: number }> {
+  if (!isAtomicDeviceStore(store)) {
+    throw new CloudDomainError("ATOMIC_DEVICE_STORE_REQUIRED", "atomic device persistence is required", 500);
+  }
   const device = await store.getDevice(request.deviceId);
   if (!device || device.status !== "ACTIVE") {
     throw new CloudDomainError("DEVICE_NOT_ACTIVE", "device is not active", 403);
@@ -147,11 +219,10 @@ export async function recordHeartbeat(
     status: request.status,
     runtimeVersion: request.runtimeVersion,
   }), request.deviceKeySignature);
-  await store.recordHeartbeat(request.deviceId, request.nonce, now);
-  return { deviceId: request.deviceId, receivedAt: now };
+  return store.recordHeartbeatAtomically(request, now);
 }
 
-export class InMemoryDeviceStore implements DeviceStore {
+export class InMemoryDeviceStore implements AtomicDeviceStore, LegacyInMemoryDeviceStore {
   private readonly challenges = new Map<string, EnrollmentChallengeRecord>();
   private readonly devices = new Map<string, DeviceRecord>();
   private readonly heartbeatNonces = new Map<string, Set<string>>();
@@ -171,5 +242,123 @@ export class InMemoryDeviceStore implements DeviceStore {
     this.heartbeatNonces.set(deviceId, nonces);
     const device = this.devices.get(deviceId);
     if (device) this.devices.set(deviceId, { ...device, lastHeartbeatAt: receivedAt });
+  }
+
+  async createOrReturnEnrollmentChallenge(request: EnrollmentChallengeRequest): Promise<EnrollmentChallengeResult> {
+    const now = request.now ?? Date.now();
+    const existingDevice = this.devices.get(request.deviceId);
+    if (existingDevice && (existingDevice.organizationId !== request.organizationId || existingDevice.workspaceId !== request.workspaceId)) {
+      throw new CloudDomainError("DEVICE_BINDING_CONFLICT", "device is bound to another organization or workspace", 409);
+    }
+    if (existingDevice?.status === "REVOKED") {
+      throw new CloudDomainError("DEVICE_REVOKED", "device is revoked", 409);
+    }
+    const existing = [...this.challenges.values()].find((challenge) =>
+      challenge.deviceId === request.deviceId &&
+      challenge.organizationId === request.organizationId &&
+      challenge.workspaceId === request.workspaceId &&
+      challenge.consumedAt === null &&
+      challenge.expiresAt > now,
+    );
+    if (existing) {
+      return {
+        challengeId: existing.id,
+        deviceId: request.deviceId,
+        organizationId: request.organizationId,
+        workspaceId: request.workspaceId,
+        nonce: existing.nonce,
+        expiresAt: existing.expiresAt,
+        reused: true,
+      };
+    }
+    const challenge: EnrollmentChallengeRecord = {
+      id: randomUUID(),
+      deviceId: request.deviceId,
+      organizationId: request.organizationId,
+      workspaceId: request.workspaceId,
+      createdByUserId: request.createdByUserId,
+      nonce: randomBytes(32).toString("base64url"),
+      expiresAt: now + 5 * 60_000,
+      consumedAt: null,
+    };
+    this.challenges.set(challenge.id, challenge);
+    return {
+      challengeId: challenge.id,
+      deviceId: challenge.deviceId!,
+      organizationId: challenge.organizationId,
+      workspaceId: challenge.workspaceId,
+      nonce: challenge.nonce,
+      expiresAt: challenge.expiresAt,
+      reused: false,
+    };
+  }
+
+  async enrollDeviceAtomically(request: AtomicEnrollmentRequest): Promise<DeviceRecord> {
+    const challenge = await this.getChallenge(request.request.challengeId);
+    if (!challenge || challenge.consumedAt !== null || challenge.expiresAt <= request.now) {
+      throw new CloudDomainError("ENROLLMENT_CHALLENGE_INVALID", "enrollment challenge is invalid or expired", 409);
+    }
+    if (
+      challenge.organizationId !== request.request.organizationId ||
+      challenge.workspaceId !== request.request.workspaceId ||
+      challenge.nonce !== request.request.nonce ||
+      (challenge.deviceId !== undefined && challenge.deviceId !== request.request.deviceId)
+    ) {
+      throw new CloudDomainError("ENROLLMENT_BINDING_MISMATCH", "enrollment challenge binding does not match", 403);
+    }
+
+    const existingDevice = this.devices.get(request.request.deviceId);
+    if (existingDevice) {
+      if (existingDevice.organizationId !== request.request.organizationId || existingDevice.workspaceId !== request.request.workspaceId) {
+        throw new CloudDomainError("DEVICE_BINDING_CONFLICT", "device is bound to another organization or workspace", 409);
+      }
+      if (existingDevice.status === "REVOKED") {
+        throw new CloudDomainError("DEVICE_REVOKED", "device is revoked", 409);
+      }
+      if (existingDevice.publicKeyHash && existingDevice.publicKeyHash !== request.publicKeyHash) {
+        throw new CloudDomainError("DEVICE_KEY_MISMATCH", "device key does not match the existing installation identity", 409);
+      }
+      await this.consumeChallenge(challenge.id, request.now);
+      return existingDevice;
+    }
+
+    const duplicateKey = [...this.devices.values()].find((device) => device.publicKeyHash === request.publicKeyHash);
+    if (duplicateKey) {
+      throw new CloudDomainError("PUBLIC_KEY_ALREADY_REGISTERED", "public key is already registered", 409);
+    }
+    const device: DeviceRecord = {
+      id: request.request.deviceId,
+      organizationId: request.request.organizationId,
+      workspaceId: request.request.workspaceId,
+      publicKeyPem: request.request.publicKeyPem,
+      publicKeyHash: request.publicKeyHash,
+      status: "ACTIVE",
+      lastHeartbeatAt: null,
+      revokedAt: null,
+      revokedByUserId: null,
+    };
+    this.devices.set(device.id, device);
+    await this.consumeChallenge(challenge.id, request.now);
+    return device;
+  }
+
+  async recordHeartbeatAtomically(request: HeartbeatRequest, now: number): Promise<{ deviceId: string; receivedAt: number }> {
+    await this.recordHeartbeat(request.deviceId, request.nonce, now);
+    return { deviceId: request.deviceId, receivedAt: now };
+  }
+
+  async revokeDeviceAtomically(request: DeviceRevocationRequest): Promise<DeviceRevocationResult> {
+    const device = this.devices.get(request.deviceId);
+    if (!device) throw new CloudDomainError("DEVICE_NOT_FOUND", "device was not found", 404);
+    if (device.organizationId !== request.organizationId || device.workspaceId !== request.workspaceId) {
+      throw new CloudDomainError("ORGANIZATION_MISMATCH", "device does not belong to this organization", 403);
+    }
+    if (device.status === "REVOKED") {
+      return { deviceId: device.id, status: device.status, revokedAt: device.revokedAt ?? null, stateChanged: false };
+    }
+    const revokedAt = request.now ?? Date.now();
+    const next = { ...device, status: "REVOKED" as const, revokedAt, revokedByUserId: request.actorUserId };
+    this.devices.set(device.id, next);
+    return { deviceId: next.id, status: next.status, revokedAt, stateChanged: true };
   }
 }

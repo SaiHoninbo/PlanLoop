@@ -34,6 +34,8 @@ model User {
   memberships Membership[]
   invitations Invitation[]
   auditEvents  AuditEvent[]
+  createdChallenges EnrollmentChallenge[] @relation("EnrollmentChallengeCreators")
+  revokedDevices Device[] @relation("DeviceRevocations")
 }
 
 model Organization {
@@ -46,6 +48,7 @@ model Organization {
   workspaces       Workspace[]
   providerBindings OrganizationIdentityProvider[]
   devices          Device[]
+  enrollmentChallenges EnrollmentChallenge[]
   invitations      Invitation[]
   auditEvents      AuditEvent[]
 }
@@ -108,6 +111,12 @@ model OrganizationIdentityProvider {
   canonicalTenantClaimValue  String?
   jwksUri                    String
   allowedAlgorithms          String[]
+  authorizationEndpoint      String
+  tokenEndpoint              String
+  oauthClientId              String
+  oauthScopes                String[]
+  pkceMethod                 String
+  redirectUri                String
   enabled                    Boolean                @default(true)
   createdAt                  DateTime               @default(now())
   updatedAt                  DateTime               @updatedAt
@@ -121,25 +130,34 @@ model Device {
   organizationId String       @db.Uuid
   workspaceId    String       @db.Uuid
   publicKeyPem   String
+  publicKeyHash  String       @unique
   status         DeviceStatus @default(PENDING)
   lastHeartbeatAt DateTime?
+  revokedAt      DateTime?
+  revokedByUserId String?     @db.Uuid
   createdAt      DateTime     @default(now())
   updatedAt      DateTime     @updatedAt
   organization   Organization @relation(fields: [organizationId], references: [id])
   workspace      Workspace    @relation(fields: [workspaceId], references: [id])
+  revokedByUser  User?        @relation("DeviceRevocations", fields: [revokedByUserId], references: [id], onDelete: SetNull)
   enrollments    DeviceEnrollment[]
   heartbeats     Heartbeat[]
   @@index([organizationId, workspaceId, status])
 }
 
 model EnrollmentChallenge {
-  id          String    @id @default(uuid()) @db.Uuid
-  workspaceId String    @db.Uuid
-  nonce       String    @unique
-  expiresAt   DateTime
-  consumedAt  DateTime?
-  createdAt   DateTime  @default(now())
-  workspace   Workspace @relation(fields: [workspaceId], references: [id])
+  id              String    @id @default(uuid()) @db.Uuid
+  organizationId  String    @db.Uuid
+  workspaceId     String    @db.Uuid
+  deviceId        String    @db.Uuid
+  createdByUserId String?   @db.Uuid
+  nonce           String    @unique
+  expiresAt       DateTime
+  consumedAt      DateTime?
+  createdAt       DateTime  @default(now())
+  organization    Organization @relation(fields: [organizationId], references: [id])
+  workspace        Workspace @relation(fields: [workspaceId], references: [id])
+  createdByUser   User?     @relation("EnrollmentChallengeCreators", fields: [createdByUserId], references: [id], onDelete: SetNull)
   enrollments DeviceEnrollment[]
   @@index([workspaceId, expiresAt, consumedAt])
 }

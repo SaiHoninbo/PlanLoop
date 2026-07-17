@@ -1,0 +1,87 @@
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { PrismaClient } from "@prisma/client";
+import { JwksResolver } from "../src/jwksResolver.js";
+import { PrismaMembershipStore } from "../src/stores/prismaMembershipStore.js";
+import { PrismaProviderCandidateStore } from "../src/stores/prismaProviderCandidateStore.js";
+import { cleanupPrismaFixture, createPrismaFixture, TEST_SUBJECT_HASH_SECRET, type PrismaFixture } from "./helpers/prismaFixtures.js";
+
+const databaseUrl = process.env.TEST_DATABASE_URL;
+let prisma: PrismaClient | null = null;
+
+function db(): PrismaClient {
+  if (!prisma) throw new Error("TEST_DATABASE_URL is required for Prisma integration tests");
+  return prisma;
+}
+
+async function withFixture<T>(callback: (fixture: PrismaFixture) => Promise<T>): Promise<T> {
+  const fixture = await createPrismaFixture(db());
+  try {
+    return await callback(fixture);
+  } finally {
+    await cleanupPrismaFixture(db(), fixture);
+  }
+}
+
+describe.skipIf(!databaseUrl)("Prisma provider and membership integration", () => {
+  beforeAll(() => {
+    prisma = new PrismaClient({ datasources: { db: { url: databaseUrl! } } });
+  });
+
+  afterAll(async () => {
+    await prisma?.$disconnect();
+    prisma = null;
+  });
+
+  it("provider_metadata_lookup reads only public OAuth metadata", async () => {
+    await withFixture(async (fixture) => {
+      const store = new PrismaProviderCandidateStore(db(), new JwksResolver());
+      const discovery = await store.findPublicProviders(fixture.organizationSlug);
+      expect(discovery).toMatchObject({ organizationId: fixture.organizationId, organizationSlug: fixture.organizationSlug });
+      expect(discovery?.providers).toEqual([expect.objectContaining({
+        authorizationIssuer: fixture.issuer,
+        authorizationEndpoint: `${fixture.issuer}/authorize`,
+        tokenEndpoint: `${fixture.issuer}/token`,
+        clientId: expect.stringContaining("client-"),
+        scopes: ["openid", "profile"],
+        pkceMethod: "S256",
+        redirectUri: "planloop://oauth/callback",
+      })]);
+    });
+  });
+
+  it("provider_candidate_lookup resolves a real row through bounded JWKS", async () => {
+    await withFixture(async (fixture) => {
+      const jwk = { kty: "oct", alg: "HS256", kid: "integration-key", k: "YjFhLWludGVncmF0aW9uLWtleS0zMi1ieXRlcw" } as const;
+      const resolver = new JwksResolver({ fetchImpl: async () => new Response(JSON.stringify({ keys: [jwk] }), { status: 200 }) });
+      const store = new PrismaProviderCandidateStore(db(), resolver);
+      const candidates = await store.findCandidates({ unverifiedIssuer: fixture.issuer, unverifiedAudiences: [fixture.audience], unverifiedKeyId: jwk.kid });
+      expect(candidates).toHaveLength(1);
+      expect(candidates[0]).toMatchObject({ organizationId: fixture.organizationId, normalizedIssuer: fixture.issuer, canonicalAudience: fixture.audience });
+      expect(candidates[0]?.verificationKey).toBeDefined();
+    });
+  });
+
+  it("membership_resolution accepts an active membership", async () => {
+    await withFixture(async (fixture) => {
+      const store = new PrismaMembershipStore(db(), TEST_SUBJECT_HASH_SECRET);
+      await expect(store.resolveMembership(fixture.identity, fixture.workspaceId)).resolves.toEqual({ membershipActive: true, role: "workspace_owner", userId: fixture.userId });
+    });
+  });
+
+  it("inactive_membership_rejection fails closed", async () => {
+    await withFixture(async (fixture) => {
+      await db().membership.update({ where: { userId_workspaceId: { userId: fixture.userId, workspaceId: fixture.workspaceId } }, data: { status: "SUSPENDED" } });
+      const store = new PrismaMembershipStore(db(), TEST_SUBJECT_HASH_SECRET);
+      await expect(store.resolveMembership(fixture.identity, fixture.workspaceId)).resolves.toMatchObject({ membershipActive: false, role: "" });
+    });
+  });
+
+  it("workspace_organization_mismatch and issuer separation fail closed", async () => {
+    await withFixture(async (fixture) => {
+      const store = new PrismaMembershipStore(db(), TEST_SUBJECT_HASH_SECRET);
+      const wrongIssuer = { ...fixture.identity, normalizedIssuer: "https://wrong-issuer.example" };
+      await expect(store.resolveMembership(wrongIssuer, fixture.workspaceId)).resolves.toMatchObject({ membershipActive: false });
+      await expect(store.resolveMembership(fixture.identity, "00000000-0000-4000-8000-000000000099")).resolves.toMatchObject({ membershipActive: false });
+    });
+  });
+});

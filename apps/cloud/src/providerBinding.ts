@@ -12,15 +12,35 @@ export interface ProviderCandidate extends ProviderBindingDescriptor {
   verificationKey: VerificationKey;
 }
 
+export interface PublicProviderMetadata {
+  providerBindingId: string;
+  authorizationIssuer: string;
+  authorizationEndpoint: string;
+  tokenEndpoint: string;
+  clientId: string;
+  scopes: readonly string[];
+  pkceMethod: "S256";
+  redirectUri: string;
+}
+
+export interface PublicProviderDiscovery {
+  organizationId: string;
+  organizationSlug: string;
+  providers: readonly PublicProviderMetadata[];
+}
+
 export interface ProviderCandidateStore {
   findCandidates(input: {
     unverifiedIssuer: string;
     unverifiedAudiences: readonly string[];
+    unverifiedKeyId?: string;
   }): Promise<readonly ProviderCandidate[]>;
+  findPublicProviders?(organizationSlug: string): Promise<PublicProviderDiscovery | null>;
 }
 
 export interface ValidatedCloudIdentity {
   subject: string;
+  normalizedIssuer: string;
   organizationId: string;
   providerBindingId: string;
   tenantClaimValue: string | null;
@@ -72,7 +92,8 @@ export async function validateCloudAccessToken(
 
   // iss/aud are used only to bound the candidate lookup. No organization or
   // membership context is obtained until a candidate passes full validation.
-  const candidates = await store.findCandidates({ unverifiedIssuer, unverifiedAudiences });
+  const unverifiedKeyId = typeof unverifiedHeader.kid === "string" ? unverifiedHeader.kid : undefined;
+  const candidates = await store.findCandidates({ unverifiedIssuer, unverifiedAudiences, unverifiedKeyId });
   const validated: ValidatedCloudIdentity[] = [];
 
   for (const candidate of candidates) {
@@ -97,6 +118,7 @@ export async function validateCloudAccessToken(
 
       validated.push({
         subject: result.payload.sub,
+        normalizedIssuer: candidate.normalizedIssuer,
         organizationId: candidate.organizationId,
         providerBindingId: candidate.id,
         tenantClaimValue,
@@ -123,6 +145,7 @@ export class InMemoryProviderCandidateStore implements ProviderCandidateStore {
   async findCandidates(input: {
     unverifiedIssuer: string;
     unverifiedAudiences: readonly string[];
+    unverifiedKeyId?: string;
   }): Promise<readonly ProviderCandidate[]> {
     let normalizedIssuer: string;
     try {

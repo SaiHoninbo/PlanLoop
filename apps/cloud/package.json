@@ -14,7 +14,11 @@
     "prebuild": "npm --prefix ../../packages/shared-contracts run build",
     "build": "tsc -p tsconfig.build.json",
     "start": "node dist/server.js",
-    "prisma:generate": "prisma generate"
+    "prisma:generate": "prisma generate",
+    "prisma:validate": "prisma validate",
+    "prisma:migrate:status": "prisma migrate status",
+    "prisma:migrate:deploy": "prisma migrate deploy",
+    "test:integration": "vitest run tests/prismaStores.integration.test.ts"
   },
   "dependencies": {
     "@planloop/shared-contracts": "file:../../packages/shared-contracts",
