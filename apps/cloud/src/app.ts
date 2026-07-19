@@ -3,6 +3,19 @@ import { z } from "zod";
 import { CloudDomainError } from "./errors.js";
 import { validateCloudAccessToken, type ProviderCandidateStore, type ValidatedCloudIdentity } from "./providerBinding.js";
 import { enrollDevice, recordHeartbeat, type DeviceStore } from "./deviceService.js";
+import { issueAuthoritySnapshot, type AuthoritySnapshotStore } from "./authoritySnapshotService.js";
+import { parseAuthoritySnapshotRequest } from "@planloop/shared-contracts";
+import {
+  bindRepository,
+  closeControlSession,
+  createControlSession,
+  initializeProjectRef,
+  introspectReadonlyCapability,
+  issueReadonlyCapability,
+  revokeReadonlyCapability,
+  setActiveGoal,
+  type ControlPlaneStore,
+} from "./controlPlaneService.js";
 
 const uuid = z.string().uuid();
 const enrollmentSchema = z.object({
@@ -40,6 +53,13 @@ const revokeSchema = z.object({
 }).strict();
 
 const devicePathSchema = z.object({ deviceId: uuid }).strict();
+const controlSessionPathSchema = z.object({ sessionId: uuid }).strict();
+const capabilityPathSchema = z.object({ capabilityId: uuid }).strict();
+const controlSessionCreateSchema = z.object({ deviceId: uuid, workspaceId: uuid, projectRef: z.string().trim().min(1).max(256) }).strict();
+const projectRefSchema = z.object({ projectRef: z.string().trim().min(1).max(256) }).strict();
+const repositoryBindSchema = z.object({ repositoryId: uuid }).strict();
+const activeGoalSchema = z.object({ activeGoalRef: z.string().trim().min(1).max(256) }).strict();
+const capabilityIssueSchema = z.object({ ttlSeconds: z.number().int().min(1).max(900).optional() }).strict();
 
 function bearer(request: { headers: { authorization?: unknown } }): string {
   const raw = request.headers.authorization;
@@ -47,6 +67,16 @@ function bearer(request: { headers: { authorization?: unknown } }): string {
     throw new CloudDomainError("MISSING_BEARER_TOKEN", "bearer access token is required", 401);
   }
   return raw.slice("Bearer ".length);
+}
+
+function capabilityBearer(request: { headers: { authorization?: unknown } }): string {
+  const raw = request.headers.authorization;
+  if (typeof raw !== "string") {
+    throw new CloudDomainError("CAPABILITY_REQUIRED", "readonly capability is required", 401);
+  }
+  const match = /^Bearer ([A-Za-z0-9_-]{20,})$/.exec(raw);
+  if (!match) throw new CloudDomainError("CAPABILITY_INVALID", "readonly capability is invalid", 401);
+  return match[1];
 }
 
 function asCloudError(error: unknown, fallbackCode: string, fallbackStatus = 400): CloudDomainError {
@@ -58,6 +88,8 @@ function asCloudError(error: unknown, fallbackCode: string, fallbackStatus = 400
 export interface CloudAppDependencies {
   providerStore: ProviderCandidateStore;
   deviceStore: DeviceStore;
+  controlPlaneStore?: ControlPlaneStore;
+  authoritySnapshotStore?: AuthoritySnapshotStore;
   resolveMembership(identity: ValidatedCloudIdentity, workspaceId: string): Promise<{ membershipActive: boolean; role: string; userId?: string | null }>;
   readiness?: () => Promise<void>;
 }
@@ -194,5 +226,166 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       return reply.code(domain.httpStatus).send({ error: domain.code });
     }
   });
+  app.post("/v1/control-sessions", async (request, reply) => {
+    try {
+      if (!dependencies.controlPlaneStore) throw new CloudDomainError("RUNTIME_NOT_READY", "control-plane persistence is not configured", 503);
+      const body = controlSessionCreateSchema.parse(request.body);
+      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      const membership = await dependencies.resolveMembership(identity, body.workspaceId);
+      if (!membership.membershipActive || !["workspace_owner", "workspace_admin"].includes(membership.role) || !membership.userId) {
+        throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
+      }
+      const session = await createControlSession({ ...identity, userId: membership.userId }, body, dependencies.controlPlaneStore, dependencies.deviceStore);
+      return reply.code(201).send({ sessionId: session.id, workspaceId: session.workspaceId, deviceId: session.deviceId, projectRef: session.projectRef, repositoryId: session.repositoryId, activeGoalRef: session.activeGoalRef, authorityRevision: session.authorityRevision, status: session.status });
+    } catch (error) {
+      const domain = asCloudError(error, "CONTROL_SESSION_CREATE_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.put<{ Params: { sessionId: string } }>("/v1/control-sessions/:sessionId/project-ref", async (request, reply) => {
+    try {
+      if (!dependencies.controlPlaneStore) throw new CloudDomainError("RUNTIME_NOT_READY", "control-plane persistence is not configured", 503);
+      const params = controlSessionPathSchema.parse(request.params);
+      const body = projectRefSchema.parse(request.body);
+      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      const session = await dependencies.controlPlaneStore.getSession(params.sessionId);
+      if (!session) throw new CloudDomainError("SESSION_NOT_FOUND", "control session was not found", 404);
+      const membership = await dependencies.resolveMembership(identity, session.workspaceId);
+      if (!membership.membershipActive || !["workspace_owner", "workspace_admin"].includes(membership.role) || !membership.userId) {
+        throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
+      }
+      const updated = await initializeProjectRef(session.id, body.projectRef, membership.userId, dependencies.controlPlaneStore);
+      return reply.send({ sessionId: updated.id, projectRef: updated.projectRef, authorityRevision: updated.authorityRevision, status: updated.status });
+    } catch (error) {
+      const domain = asCloudError(error, "PROJECT_REF_INITIALIZATION_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post<{ Params: { sessionId: string } }>("/v1/control-sessions/:sessionId/authority-snapshot", async (request, reply) => {
+    try {
+      if (!dependencies.authoritySnapshotStore) {
+        throw new CloudDomainError("RUNTIME_NOT_READY", "authority snapshot persistence is not configured", 503);
+      }
+      const params = controlSessionPathSchema.parse(request.params);
+      let body;
+      try {
+        body = parseAuthoritySnapshotRequest(request.body);
+      } catch {
+        throw new CloudDomainError("INVALID_AUTHORITY_SNAPSHOT_REQUEST", "authority snapshot request is invalid", 400);
+      }
+      if (body.sessionId !== params.sessionId) {
+        throw new CloudDomainError("INVALID_DEVICE_PROOF", "device proof session does not match the request path", 401);
+      }
+      const snapshot = await issueAuthoritySnapshot(body, dependencies.authoritySnapshotStore);
+      return reply.send(snapshot);
+    } catch (error) {
+      const domain = asCloudError(error, "AUTHORITY_SNAPSHOT_REJECTED", 401);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.put<{ Params: { sessionId: string } }>("/v1/control-sessions/:sessionId/repository", async (request, reply) => {
+    try {
+      if (!dependencies.controlPlaneStore) throw new CloudDomainError("RUNTIME_NOT_READY", "control-plane persistence is not configured", 503);
+      const params = controlSessionPathSchema.parse(request.params);
+      const body = repositoryBindSchema.parse(request.body);
+      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      const session = await dependencies.controlPlaneStore.getSession(params.sessionId);
+      if (!session) throw new CloudDomainError("SESSION_NOT_FOUND", "control session was not found", 404);
+      const membership = await dependencies.resolveMembership(identity, session.workspaceId);
+      if (!membership.membershipActive || !["workspace_owner", "workspace_admin"].includes(membership.role) || !membership.userId) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
+      const updated = await bindRepository(session.id, body.repositoryId, dependencies.controlPlaneStore, Date.now(), membership.userId);
+      return reply.send({ sessionId: updated.id, repositoryId: updated.repositoryId, authorityRevision: updated.authorityRevision, status: updated.status });
+    } catch (error) {
+      const domain = asCloudError(error, "REPOSITORY_BIND_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.put<{ Params: { sessionId: string } }>("/v1/control-sessions/:sessionId/active-goal", async (request, reply) => {
+    try {
+      if (!dependencies.controlPlaneStore) throw new CloudDomainError("RUNTIME_NOT_READY", "control-plane persistence is not configured", 503);
+      const params = controlSessionPathSchema.parse(request.params);
+      const body = activeGoalSchema.parse(request.body);
+      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      const session = await dependencies.controlPlaneStore.getSession(params.sessionId);
+      if (!session) throw new CloudDomainError("SESSION_NOT_FOUND", "control session was not found", 404);
+      const membership = await dependencies.resolveMembership(identity, session.workspaceId);
+      if (!membership.membershipActive || !["workspace_owner", "workspace_admin"].includes(membership.role) || !membership.userId) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
+      const updated = await setActiveGoal(session.id, body.activeGoalRef, dependencies.controlPlaneStore, Date.now(), membership.userId);
+      return reply.send({ sessionId: updated.id, activeGoalRef: updated.activeGoalRef, authorityRevision: updated.authorityRevision, status: updated.status });
+    } catch (error) {
+      const domain = asCloudError(error, "ACTIVE_GOAL_UPDATE_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post<{ Params: { sessionId: string } }>("/v1/control-sessions/:sessionId/capabilities", async (request, reply) => {
+    try {
+      if (!dependencies.controlPlaneStore) throw new CloudDomainError("RUNTIME_NOT_READY", "control-plane persistence is not configured", 503);
+      const params = controlSessionPathSchema.parse(request.params);
+      const body = capabilityIssueSchema.parse(request.body ?? {});
+      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      const session = await dependencies.controlPlaneStore.getSession(params.sessionId);
+      if (!session) throw new CloudDomainError("SESSION_NOT_FOUND", "control session was not found", 404);
+      const membership = await dependencies.resolveMembership(identity, session.workspaceId);
+      if (!membership.membershipActive || !["workspace_owner", "workspace_admin"].includes(membership.role)) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
+      const capability = await issueReadonlyCapability(session.id, body, dependencies.controlPlaneStore);
+      return reply.code(201).send({ capabilityId: capability.capabilityId, token: capability.token, scope: capability.scope, expiresAt: capability.expiresAt });
+    } catch (error) {
+      const domain = asCloudError(error, "CAPABILITY_ISSUE_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post("/v1/control-capabilities/introspect", async (request, reply) => {
+    try {
+      if (!dependencies.controlPlaneStore) throw new CloudDomainError("RUNTIME_NOT_READY", "control-plane persistence is not configured", 503);
+      const snapshot = await introspectReadonlyCapability(capabilityBearer(request), dependencies.controlPlaneStore);
+      return reply.send({ ...snapshot, scope: [...snapshot.scope] });
+    } catch (error) {
+      const domain = asCloudError(error, "CAPABILITY_INTROSPECTION_REJECTED", 401);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post<{ Params: { capabilityId: string } }>("/v1/control-capabilities/:capabilityId/revoke", async (request, reply) => {
+    try {
+      if (!dependencies.controlPlaneStore) throw new CloudDomainError("RUNTIME_NOT_READY", "control-plane persistence is not configured", 503);
+      const params = capabilityPathSchema.parse(request.params);
+      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      const capability = await dependencies.controlPlaneStore.getCapabilityById(params.capabilityId);
+      if (!capability) throw new CloudDomainError("CAPABILITY_NOT_FOUND", "capability was not found", 404);
+      const session = await dependencies.controlPlaneStore.getSession(capability.sessionId);
+      if (!session || session.organizationId !== identity.organizationId) throw new CloudDomainError("CAPABILITY_NOT_FOUND", "capability was not found", 404);
+      const membership = await dependencies.resolveMembership(identity, session.workspaceId);
+      if (!membership.membershipActive || !["workspace_owner", "workspace_admin"].includes(membership.role)) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
+      await revokeReadonlyCapability(capability.id, dependencies.controlPlaneStore);
+      return reply.send({ capabilityId: capability.id, revoked: true });
+    } catch (error) {
+      const domain = asCloudError(error, "CAPABILITY_REVOKE_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post<{ Params: { sessionId: string } }>("/v1/control-sessions/:sessionId/close", async (request, reply) => {
+    try {
+      if (!dependencies.controlPlaneStore) throw new CloudDomainError("RUNTIME_NOT_READY", "control-plane persistence is not configured", 503);
+      const params = controlSessionPathSchema.parse(request.params);
+      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      const session = await dependencies.controlPlaneStore.getSession(params.sessionId);
+      if (!session) throw new CloudDomainError("SESSION_NOT_FOUND", "control session was not found", 404);
+      const membership = await dependencies.resolveMembership(identity, session.workspaceId);
+      if (!membership.membershipActive || !["workspace_owner", "workspace_admin"].includes(membership.role) || !membership.userId) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
+      const closed = await closeControlSession(session.id, dependencies.controlPlaneStore, Date.now(), membership.userId);
+      return reply.send({ sessionId: closed.id, status: closed.status, authorityRevision: closed.authorityRevision, closedAt: closed.closedAt === null ? null : new Date(closed.closedAt).toISOString() });
+    } catch (error) {
+      const domain = asCloudError(error, "CONTROL_SESSION_CLOSE_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
   return app;
 }

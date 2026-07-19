@@ -72,6 +72,10 @@ export async function createPrismaFixture(prisma: PrismaClient): Promise<PrismaF
 
 export async function cleanupPrismaFixture(prisma: PrismaClient, fixture: PrismaFixture): Promise<void> {
   await prisma.$transaction(async (tx) => {
+    await tx.authoritySnapshotNonce.deleteMany({ where: { device: { organizationId: fixture.organizationId } } });
+    await tx.readonlyCapability.deleteMany({ where: { workspace: { organizationId: fixture.organizationId } } });
+    await tx.controlSession.deleteMany({ where: { organizationId: fixture.organizationId } });
+    await tx.logicalRepository.deleteMany({ where: { organizationId: fixture.organizationId } });
     await tx.auditEvent.deleteMany({ where: { organizationId: fixture.organizationId } });
     await tx.deviceEnrollment.deleteMany({ where: { challenge: { organizationId: fixture.organizationId } } });
     await tx.heartbeat.deleteMany({ where: { organizationId: fixture.organizationId } });

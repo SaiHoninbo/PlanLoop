@@ -1,0 +1,424 @@
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import {
+  READONLY_CAPABILITY_SCOPE,
+  parseProjectRef,
+  type ControlAuthoritySnapshot,
+  type ReadonlyCapabilityScope,
+} from "@planloop/shared-contracts";
+import { CloudDomainError } from "./errors.js";
+import type { DeviceReadStore, DeviceRecord } from "./deviceService.js";
+import type { ValidatedCloudIdentity } from "./providerBinding.js";
+
+export type LogicalRepositoryStatus = "ACTIVE" | "INACTIVE";
+export type ControlSessionStatus = "ACTIVE" | "CLOSED";
+
+export interface LogicalRepositoryRecord {
+  id: string;
+  organizationId: string;
+  workspaceId: string;
+  logicalKey: string;
+  displayName: string;
+  normalizedRemoteIdentity: string | null;
+  status: LogicalRepositoryStatus;
+}
+
+export interface ControlSessionRecord {
+  id: string;
+  organizationId: string;
+  workspaceId: string;
+  deviceId: string;
+  projectRef: string | null;
+  repositoryId: string | null;
+  activeGoalRef: string | null;
+  authorityRevision: number;
+  status: ControlSessionStatus;
+  createdByUserId: string | null;
+  closedAt: number | null;
+}
+
+export interface ControlPlaneAuditEvent {
+  id: string;
+  organizationId: string;
+  actorUserId: string | null;
+  action: string;
+  resourceType: string;
+  resourceId: string | null;
+  metadata: Record<string, string | number | boolean | null>;
+}
+
+export interface ReadonlyCapabilityRecord {
+  id: string;
+  sessionId: string;
+  workspaceId: string;
+  deviceId: string;
+  repositoryId: string;
+  activeGoalRef: string;
+  authorityRevision: number;
+  tokenHash: string;
+  scope: readonly [ReadonlyCapabilityScope];
+  expiresAt: number;
+  revokedAt: number | null;
+}
+
+export interface ControlPlaneStore {
+  getRepository(id: string): Promise<LogicalRepositoryRecord | null>;
+  createSession(input: Omit<ControlSessionRecord, "id">): Promise<ControlSessionRecord>;
+  getSession(id: string): Promise<ControlSessionRecord | null>;
+  bindRepository(sessionId: string, repositoryId: string, now: number, actorUserId?: string | null): Promise<ControlSessionRecord>;
+  setActiveGoal(sessionId: string, activeGoalRef: string, now: number, actorUserId?: string | null): Promise<ControlSessionRecord>;
+  initializeProjectRef(sessionId: string, projectRef: string, actorUserId: string, now: number): Promise<ControlSessionRecord>;
+  createCapability(input: Omit<ReadonlyCapabilityRecord, "id" | "revokedAt">): Promise<ReadonlyCapabilityRecord>;
+  getCapabilityByTokenHash(tokenHash: string): Promise<ReadonlyCapabilityRecord | null>;
+  getCapabilityById(id: string): Promise<ReadonlyCapabilityRecord | null>;
+  introspectCapability(tokenHash: string, now: number): Promise<ControlAuthoritySnapshot>;
+  isDeviceActive?(deviceId: string, workspaceId: string): Promise<boolean>;
+  revokeCapability(capabilityId: string, now: number): Promise<void>;
+  closeSession(sessionId: string, now: number, actorUserId?: string | null): Promise<ControlSessionRecord>;
+}
+
+export interface CreateControlSessionInput {
+  workspaceId: string;
+  deviceId: string;
+  projectRef: string;
+}
+
+export interface IssueReadonlyCapabilityInput {
+  ttlSeconds?: number;
+}
+
+export interface IssuedReadonlyCapability {
+  capabilityId: string;
+  token: string;
+  scope: readonly [ReadonlyCapabilityScope];
+  expiresAt: string;
+}
+
+function tokenHash(token: string): string {
+  return createHash("sha256").update(token, "utf8").digest("base64url");
+}
+
+function assertActiveSession(session: ControlSessionRecord): void {
+  if (session.status !== "ACTIVE") {
+    throw new CloudDomainError("SESSION_NOT_ACTIVE", "control session is not active", 409);
+  }
+}
+
+function assertValidGoal(goalRef: string): string {
+  const normalized = goalRef.trim();
+  if (normalized.length === 0 || normalized.length > 256) {
+    throw new CloudDomainError("INVALID_ACTIVE_GOAL", "active goal reference is invalid", 400);
+  }
+  return normalized;
+}
+
+function assertTtl(ttlSeconds: number | undefined): number {
+  const value = ttlSeconds ?? 300;
+  if (!Number.isInteger(value) || value < 1 || value > 900) {
+    throw new CloudDomainError("INVALID_CAPABILITY_TTL", "capability lifetime is outside the allowed bound", 400);
+  }
+  return value;
+}
+
+function assertProjectRef(projectRef: string): string {
+  try {
+    return parseProjectRef(projectRef);
+  } catch {
+    throw new CloudDomainError("INVALID_PROJECT_REF", "projectRef is invalid", 400);
+  }
+}
+
+export async function createControlSession(
+  human: ValidatedCloudIdentity & { userId?: string | null },
+  input: CreateControlSessionInput,
+  store: ControlPlaneStore,
+  devices: DeviceReadStore,
+  now = Date.now(),
+): Promise<ControlSessionRecord> {
+  const device = await devices.getDevice(input.deviceId);
+  if (!device || device.status !== "ACTIVE") {
+    throw new CloudDomainError("DEVICE_NOT_ACTIVE", "device is not active", 403);
+  }
+  if (device.organizationId !== human.organizationId || device.workspaceId !== input.workspaceId) {
+    throw new CloudDomainError("DEVICE_BINDING_MISMATCH", "device is not bound to the requested workspace", 403);
+  }
+
+  const projectRef = assertProjectRef(input.projectRef);
+
+  return store.createSession({
+    organizationId: human.organizationId,
+    workspaceId: input.workspaceId,
+    deviceId: input.deviceId,
+    projectRef,
+    repositoryId: null,
+    activeGoalRef: null,
+    authorityRevision: 1,
+    status: "ACTIVE",
+    createdByUserId: human.userId ?? null,
+    closedAt: null,
+  });
+}
+
+export async function bindRepository(
+  sessionId: string,
+  repositoryId: string,
+  store: ControlPlaneStore,
+  now = Date.now(),
+  actorUserId: string | null = null,
+): Promise<ControlSessionRecord> {
+  const session = await store.getSession(sessionId);
+  if (!session) throw new CloudDomainError("SESSION_NOT_FOUND", "control session was not found", 404);
+  assertActiveSession(session);
+  const repository = await store.getRepository(repositoryId);
+  if (!repository || repository.status !== "ACTIVE") {
+    throw new CloudDomainError("REPOSITORY_NOT_FOUND", "logical repository was not found", 404);
+  }
+  if (repository.organizationId !== session.organizationId || repository.workspaceId !== session.workspaceId) {
+    throw new CloudDomainError("REPOSITORY_BINDING_MISMATCH", "repository is not in the session workspace", 403);
+  }
+  return store.bindRepository(sessionId, repositoryId, now, actorUserId);
+}
+
+export async function setActiveGoal(
+  sessionId: string,
+  goalRef: string,
+  store: ControlPlaneStore,
+  now = Date.now(),
+  actorUserId: string | null = null,
+): Promise<ControlSessionRecord> {
+  const session = await store.getSession(sessionId);
+  if (!session) throw new CloudDomainError("SESSION_NOT_FOUND", "control session was not found", 404);
+  assertActiveSession(session);
+  return store.setActiveGoal(sessionId, assertValidGoal(goalRef), now, actorUserId);
+}
+
+export async function initializeProjectRef(
+  sessionId: string,
+  projectRef: string,
+  actorUserId: string,
+  store: ControlPlaneStore,
+  now = Date.now(),
+): Promise<ControlSessionRecord> {
+  if (!actorUserId.trim()) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "a human actor is required", 403);
+  const session = await store.getSession(sessionId);
+  if (!session) throw new CloudDomainError("SESSION_NOT_FOUND", "control session was not found", 404);
+  assertActiveSession(session);
+  return store.initializeProjectRef(sessionId, assertProjectRef(projectRef), actorUserId, now);
+}
+
+export async function issueReadonlyCapability(
+  sessionId: string,
+  input: IssueReadonlyCapabilityInput,
+  store: ControlPlaneStore,
+  now = Date.now(),
+): Promise<IssuedReadonlyCapability> {
+  const session = await store.getSession(sessionId);
+  if (!session) throw new CloudDomainError("SESSION_NOT_FOUND", "control session was not found", 404);
+  assertActiveSession(session);
+  if (!session.repositoryId) throw new CloudDomainError("REPOSITORY_SELECTION_REQUIRED", "a repository must be bound before issuing a capability", 409);
+  if (!session.activeGoalRef) throw new CloudDomainError("ACTIVE_GOAL_REQUIRED", "an active goal must be set before issuing a capability", 409);
+
+  const ttlSeconds = assertTtl(input.ttlSeconds);
+  const token = randomBytes(32).toString("base64url");
+  const expiresAt = now + ttlSeconds * 1000;
+  const capability = await store.createCapability({
+    sessionId: session.id,
+    workspaceId: session.workspaceId,
+    deviceId: session.deviceId,
+    repositoryId: session.repositoryId,
+    activeGoalRef: session.activeGoalRef,
+    authorityRevision: session.authorityRevision,
+    tokenHash: tokenHash(token),
+    scope: [READONLY_CAPABILITY_SCOPE],
+    expiresAt,
+  });
+  return {
+    capabilityId: capability.id,
+    token,
+    scope: [READONLY_CAPABILITY_SCOPE],
+    expiresAt: new Date(expiresAt).toISOString(),
+  };
+}
+
+export async function introspectReadonlyCapability(
+  token: string,
+  store: ControlPlaneStore,
+  now = Date.now(),
+): Promise<ControlAuthoritySnapshot> {
+  if (typeof token !== "string" || token.length < 20) {
+    throw new CloudDomainError("CAPABILITY_INVALID", "capability is invalid", 401);
+  }
+  return store.introspectCapability(tokenHash(token), now);
+}
+
+export async function revokeReadonlyCapability(
+  capabilityId: string,
+  store: ControlPlaneStore,
+  now = Date.now(),
+): Promise<void> {
+  await store.revokeCapability(capabilityId, now);
+}
+
+export async function closeControlSession(
+  sessionId: string,
+  store: ControlPlaneStore,
+  now = Date.now(),
+  actorUserId: string | null = null,
+): Promise<ControlSessionRecord> {
+  const session = await store.getSession(sessionId);
+  if (!session) throw new CloudDomainError("SESSION_NOT_FOUND", "control session was not found", 404);
+  return store.closeSession(sessionId, now, actorUserId);
+}
+
+export class InMemoryControlPlaneStore implements ControlPlaneStore {
+  private readonly repositories = new Map<string, LogicalRepositoryRecord>();
+  private readonly sessions = new Map<string, ControlSessionRecord>();
+  private readonly capabilities = new Map<string, ReadonlyCapabilityRecord>();
+  private readonly auditEvents: ControlPlaneAuditEvent[] = [];
+
+  addRepository(repository: LogicalRepositoryRecord): void { this.repositories.set(repository.id, { ...repository }); }
+
+  addLegacySession(session: ControlSessionRecord): void { this.sessions.set(session.id, { ...session, projectRef: null }); }
+
+  getAuditEvents(): ControlPlaneAuditEvent[] { return this.auditEvents.map(event => ({ ...event, metadata: { ...event.metadata } })); }
+
+  private audit(session: ControlSessionRecord, actorUserId: string | null, action: string, before: number, after: number): void {
+    this.auditEvents.push({
+      id: randomUUID(),
+      organizationId: session.organizationId,
+      actorUserId,
+      action,
+      resourceType: "CONTROL_SESSION",
+      resourceId: session.id,
+      metadata: { authorityRevisionBefore: before, authorityRevisionAfter: after },
+    });
+  }
+
+  async getRepository(id: string): Promise<LogicalRepositoryRecord | null> {
+    const repository = this.repositories.get(id);
+    return repository ? { ...repository } : null;
+  }
+
+  async createSession(input: Omit<ControlSessionRecord, "id">): Promise<ControlSessionRecord> {
+    const session = { id: randomUUID(), ...input };
+    this.sessions.set(session.id, { ...session });
+    this.audit(session, session.createdByUserId, "CONTROL_SESSION_CREATED", session.authorityRevision, session.authorityRevision);
+    return { ...session };
+  }
+
+  async getSession(id: string): Promise<ControlSessionRecord | null> {
+    const session = this.sessions.get(id);
+    return session ? { ...session } : null;
+  }
+
+  private revokeSessionCapabilities(sessionId: string, now: number): void {
+    for (const [hash, capability] of this.capabilities.entries()) {
+      if (capability.sessionId === sessionId && capability.revokedAt === null) {
+        this.capabilities.set(hash, { ...capability, revokedAt: now });
+      }
+    }
+  }
+
+  async bindRepository(sessionId: string, repositoryId: string, now: number, actorUserId: string | null = null): Promise<ControlSessionRecord> {
+    const current = this.sessions.get(sessionId);
+    if (!current) throw new CloudDomainError("SESSION_NOT_FOUND", "control session was not found", 404);
+    this.revokeSessionCapabilities(sessionId, now);
+    const next = { ...current, repositoryId, authorityRevision: current.authorityRevision + 1 };
+    this.sessions.set(sessionId, next);
+    this.audit(next, actorUserId, "CONTROL_SESSION_REPOSITORY_BOUND", current.authorityRevision, next.authorityRevision);
+    return { ...next };
+  }
+
+  async setActiveGoal(sessionId: string, activeGoalRef: string, now: number, actorUserId: string | null = null): Promise<ControlSessionRecord> {
+    const current = this.sessions.get(sessionId);
+    if (!current) throw new CloudDomainError("SESSION_NOT_FOUND", "control session was not found", 404);
+    this.revokeSessionCapabilities(sessionId, now);
+    const next = { ...current, activeGoalRef, authorityRevision: current.authorityRevision + 1 };
+    this.sessions.set(sessionId, next);
+    this.audit(next, actorUserId, "CONTROL_SESSION_GOAL_SET", current.authorityRevision, next.authorityRevision);
+    return { ...next };
+  }
+
+  async initializeProjectRef(sessionId: string, projectRef: string, actorUserId: string, now: number): Promise<ControlSessionRecord> {
+    const current = this.sessions.get(sessionId);
+    if (!current) throw new CloudDomainError("SESSION_NOT_FOUND", "control session was not found", 404);
+    if (current.status !== "ACTIVE") throw new CloudDomainError("SESSION_NOT_ACTIVE", "control session is not active", 409);
+    if (current.projectRef !== null) throw new CloudDomainError("PROJECT_REF_IMMUTABLE", "projectRef is already initialized", 409);
+    this.revokeSessionCapabilities(sessionId, now);
+    const next = { ...current, projectRef, authorityRevision: current.authorityRevision + 1 };
+    this.sessions.set(sessionId, next);
+    this.audit(next, actorUserId, "CONTROL_SESSION_PROJECT_INITIALIZED", current.authorityRevision, next.authorityRevision);
+    return { ...next };
+  }
+
+  async createCapability(input: Omit<ReadonlyCapabilityRecord, "id" | "revokedAt">): Promise<ReadonlyCapabilityRecord> {
+    const session = this.sessions.get(input.sessionId);
+    if (!session || session.status !== "ACTIVE") throw new CloudDomainError("SESSION_NOT_ACTIVE", "control session is not active", 409);
+    if (session.authorityRevision !== input.authorityRevision || session.repositoryId !== input.repositoryId || session.activeGoalRef !== input.activeGoalRef) {
+      throw new CloudDomainError("CAPABILITY_STALE", "capability authority is stale", 409);
+    }
+    const repository = this.repositories.get(input.repositoryId);
+    if (!repository || repository.status !== "ACTIVE") throw new CloudDomainError("REPOSITORY_NOT_ACTIVE", "repository is not active", 409);
+    const capability = { id: randomUUID(), ...input, revokedAt: null };
+    this.capabilities.set(capability.tokenHash, { ...capability });
+    return { ...capability };
+  }
+
+  async getCapabilityByTokenHash(hash: string): Promise<ReadonlyCapabilityRecord | null> {
+    const capability = this.capabilities.get(hash);
+    return capability ? { ...capability } : null;
+  }
+
+  async getCapabilityById(id: string): Promise<ReadonlyCapabilityRecord | null> {
+    for (const capability of this.capabilities.values()) {
+      if (capability.id === id) return { ...capability };
+    }
+    return null;
+  }
+
+  async introspectCapability(hash: string, now: number): Promise<ControlAuthoritySnapshot> {
+    const capability = this.capabilities.get(hash);
+    if (!capability) throw new CloudDomainError("CAPABILITY_INVALID", "capability is invalid", 401);
+    const session = this.sessions.get(capability.sessionId);
+    if (!session || session.status !== "ACTIVE") throw new CloudDomainError("SESSION_NOT_ACTIVE", "control session is not active", 401);
+    if (session.authorityRevision !== capability.authorityRevision || session.repositoryId !== capability.repositoryId || session.activeGoalRef !== capability.activeGoalRef || session.workspaceId !== capability.workspaceId || session.deviceId !== capability.deviceId) {
+      throw new CloudDomainError("CAPABILITY_STALE", "capability authority is stale", 401);
+    }
+    if (capability.revokedAt !== null) throw new CloudDomainError("CAPABILITY_REVOKED", "capability has been revoked", 401);
+    if (capability.expiresAt <= now) throw new CloudDomainError("CAPABILITY_EXPIRED", "capability has expired", 401);
+    if (this.isDeviceActive && !(await this.isDeviceActive(session.deviceId, session.workspaceId))) throw new CloudDomainError("DEVICE_NOT_ACTIVE", "device is not active", 401);
+    const repository = this.repositories.get(session.repositoryId!);
+    if (!repository || repository.status !== "ACTIVE") throw new CloudDomainError("REPOSITORY_NOT_ACTIVE", "repository is not active", 401);
+    return { snapshotVersion: 1, sessionId: session.id, workspaceId: session.workspaceId, deviceId: session.deviceId, repositoryId: repository.id, activeGoalRef: session.activeGoalRef!, authorityRevision: session.authorityRevision, scope: [READONLY_CAPABILITY_SCOPE], expiresAt: new Date(capability.expiresAt).toISOString() };
+  }
+
+  async isDeviceActive(_deviceId: string, _workspaceId: string): Promise<boolean> {
+    return true;
+  }
+
+  async revokeCapability(capabilityId: string, now: number): Promise<void> {
+    for (const [hash, capability] of this.capabilities.entries()) {
+      if (capability.id === capabilityId && capability.revokedAt === null) {
+        this.capabilities.set(hash, { ...capability, revokedAt: now });
+        return;
+      }
+    }
+  }
+
+  async closeSession(sessionId: string, now: number, actorUserId: string | null = null): Promise<ControlSessionRecord> {
+    const current = this.sessions.get(sessionId);
+    if (!current) throw new CloudDomainError("SESSION_NOT_FOUND", "control session was not found", 404);
+    this.revokeSessionCapabilities(sessionId, now);
+    const next = { ...current, status: "CLOSED" as const, authorityRevision: current.authorityRevision + 1, closedAt: now };
+    this.sessions.set(sessionId, next);
+    this.audit(next, actorUserId, "CONTROL_SESSION_CLOSED", current.authorityRevision, next.authorityRevision);
+    return { ...next };
+  }
+}
+
+export function hashReadonlyCapabilityToken(token: string): string {
+  return tokenHash(token);
+}
+
+export function deviceMatchesSession(device: DeviceRecord, session: ControlSessionRecord): boolean {
+  return device.id === session.deviceId && device.organizationId === session.organizationId && device.workspaceId === session.workspaceId;
+}

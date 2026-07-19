@@ -26,6 +26,16 @@ enum ProviderResolutionMode {
   ISSUER_AUDIENCE_TENANT_CLAIM
 }
 
+enum LogicalRepositoryStatus {
+  ACTIVE
+  INACTIVE
+}
+
+enum ControlSessionStatus {
+  ACTIVE
+  CLOSED
+}
+
 model User {
   id          String       @id @default(uuid()) @db.Uuid
   subjectHash String       @unique
@@ -36,6 +46,7 @@ model User {
   auditEvents  AuditEvent[]
   createdChallenges EnrollmentChallenge[] @relation("EnrollmentChallengeCreators")
   revokedDevices Device[] @relation("DeviceRevocations")
+  createdControlSessions ControlSession[] @relation("ControlSessionCreators")
 }
 
 model Organization {
@@ -51,6 +62,8 @@ model Organization {
   enrollmentChallenges EnrollmentChallenge[]
   invitations      Invitation[]
   auditEvents      AuditEvent[]
+  logicalRepositories LogicalRepository[]
+  controlSessions ControlSession[]
 }
 
 model Workspace {
@@ -66,6 +79,9 @@ model Workspace {
   devices     Device[]
   challenges  EnrollmentChallenge[]
   invitations Invitation[]
+  logicalRepositories LogicalRepository[]
+  controlSessions ControlSession[]
+  capabilities ReadonlyCapability[]
   @@unique([organizationId, slug])
   @@index([organizationId, active])
 }
@@ -142,6 +158,9 @@ model Device {
   revokedByUser  User?        @relation("DeviceRevocations", fields: [revokedByUserId], references: [id], onDelete: SetNull)
   enrollments    DeviceEnrollment[]
   heartbeats     Heartbeat[]
+  controlSessions ControlSession[]
+  capabilities ReadonlyCapability[]
+  authoritySnapshotNonces AuthoritySnapshotNonce[]
   @@index([organizationId, workspaceId, status])
 }
 
@@ -185,6 +204,88 @@ model Heartbeat {
   device      Device   @relation(fields: [deviceId], references: [id])
   @@unique([deviceId, nonce])
   @@index([organizationId, receivedAt])
+}
+
+model LogicalRepository {
+  id                     String                  @id @default(uuid()) @db.Uuid
+  organizationId         String                  @db.Uuid
+  workspaceId            String                  @db.Uuid
+  logicalKey             String
+  displayName            String
+  normalizedRemoteIdentity String?
+  status                 LogicalRepositoryStatus @default(ACTIVE)
+  createdAt              DateTime                @default(now())
+  updatedAt              DateTime                @updatedAt
+  organization           Organization            @relation(fields: [organizationId], references: [id])
+  workspace              Workspace               @relation(fields: [workspaceId], references: [id])
+  controlSessions        ControlSession[]
+  capabilities           ReadonlyCapability[]
+  @@unique([workspaceId, logicalKey])
+  @@index([organizationId, workspaceId, status])
+}
+
+model ControlSession {
+  id                String              @id @default(uuid()) @db.Uuid
+  organizationId    String              @db.Uuid
+  workspaceId       String              @db.Uuid
+  deviceId          String              @db.Uuid
+  projectRef        String?
+  repositoryId      String?             @db.Uuid
+  activeGoalRef     String?
+  authorityRevision Int                 @default(1)
+  status            ControlSessionStatus @default(ACTIVE)
+  createdByUserId   String?             @db.Uuid
+  closedAt          DateTime?
+  createdAt         DateTime            @default(now())
+  updatedAt         DateTime            @updatedAt
+  organization      Organization        @relation(fields: [organizationId], references: [id])
+  workspace         Workspace           @relation(fields: [workspaceId], references: [id])
+  device            Device              @relation(fields: [deviceId], references: [id])
+  repository        LogicalRepository?  @relation(fields: [repositoryId], references: [id], onDelete: SetNull)
+  createdByUser     User?               @relation("ControlSessionCreators", fields: [createdByUserId], references: [id], onDelete: SetNull)
+  capabilities      ReadonlyCapability[]
+  @@index([workspaceId, status])
+  @@index([deviceId, status])
+}
+
+model AuthoritySnapshotNonce {
+  id                         String         @id @default(uuid()) @db.Uuid
+  deviceId                   String         @db.Uuid
+  sessionId                  String
+  nonce                      String
+  requestId                  String
+  runId                      String
+  purpose                    String
+  expectedAuthorityRevision Int?
+  issuedAt                   DateTime
+  retentionExpiresAt         DateTime
+  consumedAt                 DateTime       @default(now())
+  createdAt                  DateTime       @default(now())
+  device                     Device         @relation(fields: [deviceId], references: [id], onDelete: Restrict)
+  @@unique([deviceId, nonce])
+  @@index([retentionExpiresAt])
+  @@index([sessionId, createdAt])
+}
+
+model ReadonlyCapability {
+  id                String            @id @default(uuid()) @db.Uuid
+  sessionId         String            @db.Uuid
+  workspaceId       String            @db.Uuid
+  deviceId          String            @db.Uuid
+  repositoryId      String            @db.Uuid
+  activeGoalRef     String
+  authorityRevision Int
+  tokenHash         String            @unique
+  scope             String[]
+  expiresAt         DateTime
+  revokedAt         DateTime?
+  createdAt         DateTime          @default(now())
+  session           ControlSession    @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  workspace         Workspace         @relation(fields: [workspaceId], references: [id])
+  device            Device            @relation(fields: [deviceId], references: [id])
+  repository        LogicalRepository @relation(fields: [repositoryId], references: [id])
+  @@index([sessionId, revokedAt, expiresAt])
+  @@index([workspaceId, deviceId, repositoryId])
 }
 
 model AuditEvent {

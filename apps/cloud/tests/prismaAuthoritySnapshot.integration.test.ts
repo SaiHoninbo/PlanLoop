@@ -1,0 +1,147 @@
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { generateKeyPairSync, randomUUID, sign } from "node:crypto";
+import { PrismaClient } from "@prisma/client";
+import {
+  canonicalAuthoritySnapshotRequestBytes,
+  type AuthoritySnapshotRequest,
+} from "@planloop/shared-contracts";
+import {
+  bindRepository,
+  createControlSession,
+  setActiveGoal,
+} from "../src/controlPlaneService.js";
+import { issueAuthoritySnapshot } from "../src/authoritySnapshotService.js";
+import { publicKeyHashFromPem } from "../src/deviceService.js";
+import { PrismaDeviceStore } from "../src/stores/prismaDeviceStore.js";
+import { PrismaControlPlaneStore } from "../src/stores/prismaControlPlaneStore.js";
+import { PrismaAuthoritySnapshotStore } from "../src/stores/prismaAuthoritySnapshotStore.js";
+import { cleanupPrismaFixture, createPrismaFixture, type PrismaFixture } from "./helpers/prismaFixtures.js";
+
+const databaseUrl = process.env.TEST_DATABASE_URL;
+let prisma: PrismaClient | null = null;
+
+function db(): PrismaClient {
+  if (!prisma) throw new Error("TEST_DATABASE_URL is required for Prisma integration tests");
+  return prisma;
+}
+
+function signedRequest(
+  privateKey: ReturnType<typeof generateKeyPairSync>["privateKey"],
+  request: Omit<AuthoritySnapshotRequest, "deviceKeySignature">,
+): AuthoritySnapshotRequest {
+  return {
+    ...request,
+    deviceKeySignature: sign(null, Buffer.from(canonicalAuthoritySnapshotRequestBytes(request)), privateKey).toString("base64url"),
+  };
+}
+
+async function setup(fixture: PrismaFixture) {
+  const keyPair = generateKeyPairSync("ed25519");
+  const deviceId = randomUUID();
+  const repositoryId = randomUUID();
+  const now = Date.now();
+
+  await db().device.create({
+    data: {
+      id: deviceId,
+      organizationId: fixture.organizationId,
+      workspaceId: fixture.workspaceId,
+      publicKeyPem: keyPair.publicKey.export({ type: "spki", format: "pem" }).toString(),
+      publicKeyHash: publicKeyHashFromPem(keyPair.publicKey.export({ type: "spki", format: "pem" }).toString()),
+      status: "ACTIVE",
+    },
+  });
+  await db().logicalRepository.create({
+    data: {
+      id: repositoryId,
+      organizationId: fixture.organizationId,
+      workspaceId: fixture.workspaceId,
+      logicalKey: `planloop-${repositoryId}`,
+      displayName: "PlanLoop",
+      status: "ACTIVE",
+    },
+  });
+
+  const controlPlane = new PrismaControlPlaneStore(db());
+  const session = await createControlSession(
+    { ...fixture.identity, userId: fixture.userId },
+    { workspaceId: fixture.workspaceId, deviceId, projectRef: "project_ref-01" },
+    controlPlane,
+    new PrismaDeviceStore(db()),
+    now,
+  );
+  await bindRepository(session.id, repositoryId, controlPlane, now);
+  await setActiveGoal(session.id, "PL_CONTROL_PLANE_G1", controlPlane, now);
+
+  const request = (overrides: Partial<Omit<AuthoritySnapshotRequest, "deviceKeySignature">> = {}) => signedRequest(keyPair.privateKey, {
+    snapshotRequestVersion: 1,
+    deviceId,
+    sessionId: session.id,
+    requestId: randomUUID(),
+    runId: "PLCP-20260719-S2A-01",
+    purpose: "PLAN_IDENTITY_VERIFY",
+    expectedAuthorityRevision: 3,
+    issuedAt: new Date(now).toISOString(),
+    nonce: randomUUID(),
+    httpMethod: "POST",
+    requestPath: `/v1/control-sessions/${session.id}/authority-snapshot`,
+    ...overrides,
+  });
+
+  return {
+    deviceId,
+    session,
+    request,
+    authority: new PrismaAuthoritySnapshotStore(db()),
+  };
+}
+
+describe.skipIf(!databaseUrl)("Prisma S2A authority snapshot integration", () => {
+  beforeAll(() => {
+    prisma = new PrismaClient({ datasources: { db: { url: databaseUrl! } } });
+  });
+
+  afterAll(async () => {
+    await prisma?.$disconnect();
+    prisma = null;
+  });
+
+  it("commits valid-proof nonce consumption for active and rejected authority", async () => {
+    const fixture = await createPrismaFixture(db());
+    try {
+      const state = await setup(fixture);
+      const active = await issueAuthoritySnapshot(state.request(), state.authority);
+      expect(active.snapshotKind).toBe("ACTIVE_AUTHORITY");
+      expect(await db().authoritySnapshotNonce.count({ where: { deviceId: state.deviceId } })).toBe(1);
+
+      const rejected = state.request({ expectedAuthorityRevision: 2 });
+      await expect(issueAuthoritySnapshot(rejected, state.authority)).rejects.toMatchObject({ code: "STALE_AUTHORITY_REVISION" });
+      expect(await db().authoritySnapshotNonce.count({ where: { deviceId: state.deviceId } })).toBe(2);
+      await expect(issueAuthoritySnapshot(rejected, state.authority)).rejects.toMatchObject({ code: "AUTHORITY_SNAPSHOT_REPLAY" });
+    } finally {
+      await cleanupPrismaFixture(db(), fixture);
+    }
+  });
+
+  it("does not commit a nonce when the transaction cannot insert its device foreign key", async () => {
+    const fixture = await createPrismaFixture(db());
+    try {
+      const authority = new PrismaAuthoritySnapshotStore(db());
+      const deviceId = randomUUID();
+      await expect(authority.consumeNonceAndReadAuthority({
+        deviceId,
+        sessionId: randomUUID(),
+        requestId: randomUUID(),
+        runId: "PLCP-20260719-S2A-01",
+        purpose: "PLAN_IDENTITY_VERIFY",
+        expectedAuthorityRevision: 1,
+        issuedAt: Date.now(),
+        nonce: randomUUID(),
+        retentionExpiresAt: Date.now() + 900_000,
+      })).rejects.toBeDefined();
+      expect(await db().authoritySnapshotNonce.count({ where: { deviceId } })).toBe(0);
+    } finally {
+      await cleanupPrismaFixture(db(), fixture);
+    }
+  });
+});

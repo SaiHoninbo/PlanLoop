@@ -8,6 +8,10 @@ import {
   canonicalHeartbeatBytes,
   normalizeIssuer,
 } from "../src/index.js";
+import {
+  parseControlAuthoritySnapshot,
+  READONLY_CAPABILITY_SCOPE,
+} from "../src/controlPlane.js";
 
 describe("provider-neutral contract v1.1", () => {
   it("normalizes issuer without changing its authority semantics", () => {
@@ -51,5 +55,34 @@ describe("provider-neutral contract v1.1", () => {
     expect(bytesToBase64(device)).toBe(deviceVector.canonicalBytesBase64);
     expect(bytesToBase64(heartbeat)).toBe(heartbeatVector.canonicalBytesBase64);
     expect(device).not.toEqual(heartbeat);
+  });
+
+  it("parses a strict readonly control authority snapshot", () => {
+    expect(parseControlAuthoritySnapshot({
+      snapshotVersion: 1,
+      sessionId: "session-1",
+      workspaceId: "workspace-1",
+      deviceId: "device-1",
+      repositoryId: "repo-1",
+      activeGoalRef: "goal-1",
+      authorityRevision: 2,
+      scope: [READONLY_CAPABILITY_SCOPE],
+      expiresAt: "2026-07-19T00:05:00.000Z",
+    })).toMatchObject({ sessionId: "session-1", authorityRevision: 2 });
+  });
+
+  it("rejects unknown identity fields and non-readonly scope", () => {
+    expect(() => parseControlAuthoritySnapshot({
+      snapshotVersion: 1,
+      sessionId: "session-1",
+      workspaceId: "workspace-1",
+      deviceId: "device-1",
+      repositoryId: "repo-1",
+      activeGoalRef: "goal-1",
+      authorityRevision: 1,
+      scope: ["write_filesystem"],
+      expiresAt: "2026-07-19T00:05:00.000Z",
+      token: "must-not-be-carried",
+    })).toThrow();
   });
 });

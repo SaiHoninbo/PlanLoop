@@ -4,6 +4,8 @@ import { createPrismaClient, assertDatabaseReady } from "./prismaClient.js";
 import { PrismaDeviceStore } from "./stores/prismaDeviceStore.js";
 import { PrismaMembershipStore } from "./stores/prismaMembershipStore.js";
 import { PrismaProviderCandidateStore } from "./stores/prismaProviderCandidateStore.js";
+import { PrismaControlPlaneStore } from "./stores/prismaControlPlaneStore.js";
+import { PrismaAuthoritySnapshotStore } from "./stores/prismaAuthoritySnapshotStore.js";
 import { loadRuntimeConfig } from "./runtimeConfig.js";
 
 export async function createProductionServer(env: NodeJS.ProcessEnv = process.env) {
@@ -19,6 +21,8 @@ export async function createProductionServer(env: NodeJS.ProcessEnv = process.en
   const app = buildCloudApp({
     providerStore,
     deviceStore: new PrismaDeviceStore(prisma),
+    controlPlaneStore: new PrismaControlPlaneStore(prisma),
+    authoritySnapshotStore: new PrismaAuthoritySnapshotStore(prisma),
     resolveMembership: (identity, workspaceId) => membershipStore.resolveMembership(identity, workspaceId),
     readiness: () => assertDatabaseReady(prisma),
   });
