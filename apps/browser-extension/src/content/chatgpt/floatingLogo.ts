@@ -19,7 +19,7 @@ export interface FloatingLogoHandle {
 }
 
 const LOGO_SELECTOR = "[data-planloop-floating-logo]";
-const LOGO_SIZE = 52;
+const LOGO_SIZE = 42;
 const SAFE_MARGIN = 12;
 const DRAG_THRESHOLD = 6;
 const PRESS_FEEDBACK_MS = 800;

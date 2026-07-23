@@ -27,6 +27,7 @@ export interface ControlSessionRecord {
   organizationId: string;
   workspaceId: string;
   deviceId: string;
+  membershipId: string | null;
   projectRef: string | null;
   repositoryId: string | null;
   activeGoalRef: string | null;
@@ -51,6 +52,7 @@ export interface ReadonlyCapabilityRecord {
   sessionId: string;
   workspaceId: string;
   deviceId: string;
+  membershipId: string | null;
   repositoryId: string;
   activeGoalRef: string;
   authorityRevision: number;
@@ -62,6 +64,7 @@ export interface ReadonlyCapabilityRecord {
 
 export interface ControlPlaneStore {
   getRepository(id: string): Promise<LogicalRepositoryRecord | null>;
+  isRepositoryAssignedToMembership(membershipId: string, repositoryId: string, workspaceId: string): Promise<boolean>;
   createSession(input: Omit<ControlSessionRecord, "id">): Promise<ControlSessionRecord>;
   getSession(id: string): Promise<ControlSessionRecord | null>;
   bindRepository(sessionId: string, repositoryId: string, now: number, actorUserId?: string | null): Promise<ControlSessionRecord>;
@@ -80,6 +83,7 @@ export interface CreateControlSessionInput {
   workspaceId: string;
   deviceId: string;
   projectRef: string;
+  membershipId: string;
 }
 
 export interface IssueReadonlyCapabilityInput {
@@ -128,7 +132,7 @@ function assertProjectRef(projectRef: string): string {
 }
 
 export async function createControlSession(
-  human: ValidatedCloudIdentity & { userId?: string | null },
+  human: ValidatedCloudIdentity & { userId?: string | null; membershipId?: string | null; membershipActive?: boolean },
   input: CreateControlSessionInput,
   store: ControlPlaneStore,
   devices: DeviceReadStore,
@@ -141,6 +145,9 @@ export async function createControlSession(
   if (device.organizationId !== human.organizationId || device.workspaceId !== input.workspaceId) {
     throw new CloudDomainError("DEVICE_BINDING_MISMATCH", "device is not bound to the requested workspace", 403);
   }
+  if (!human.membershipActive || !human.membershipId || human.membershipId !== input.membershipId || device.membershipId !== input.membershipId) {
+    throw new CloudDomainError("MEMBERSHIP_DEVICE_BINDING_INVALID", "device is not actively bound to the requesting membership", 403);
+  }
 
   const projectRef = assertProjectRef(input.projectRef);
 
@@ -148,6 +155,7 @@ export async function createControlSession(
     organizationId: human.organizationId,
     workspaceId: input.workspaceId,
     deviceId: input.deviceId,
+    membershipId: input.membershipId,
     projectRef,
     repositoryId: null,
     activeGoalRef: null,
@@ -174,6 +182,9 @@ export async function bindRepository(
   }
   if (repository.organizationId !== session.organizationId || repository.workspaceId !== session.workspaceId) {
     throw new CloudDomainError("REPOSITORY_BINDING_MISMATCH", "repository is not in the session workspace", 403);
+  }
+  if (!session.membershipId || !(await store.isRepositoryAssignedToMembership(session.membershipId, repositoryId, session.workspaceId))) {
+    throw new CloudDomainError("REPOSITORY_ASSIGNMENT_REQUIRED", "repository is not explicitly assigned to the session membership", 403);
   }
   return store.bindRepository(sessionId, repositoryId, now, actorUserId);
 }
@@ -216,6 +227,7 @@ export async function issueReadonlyCapability(
   assertActiveSession(session);
   if (!session.repositoryId) throw new CloudDomainError("REPOSITORY_SELECTION_REQUIRED", "a repository must be bound before issuing a capability", 409);
   if (!session.activeGoalRef) throw new CloudDomainError("ACTIVE_GOAL_REQUIRED", "an active goal must be set before issuing a capability", 409);
+  if (!session.membershipId) throw new CloudDomainError("MEMBERSHIP_AUTHORITY_INVALID", "legacy session membership authority is invalid", 409);
 
   const ttlSeconds = assertTtl(input.ttlSeconds);
   const token = randomBytes(32).toString("base64url");
@@ -224,6 +236,7 @@ export async function issueReadonlyCapability(
     sessionId: session.id,
     workspaceId: session.workspaceId,
     deviceId: session.deviceId,
+    membershipId: session.membershipId,
     repositoryId: session.repositoryId,
     activeGoalRef: session.activeGoalRef,
     authorityRevision: session.authorityRevision,
@@ -274,8 +287,16 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
   private readonly sessions = new Map<string, ControlSessionRecord>();
   private readonly capabilities = new Map<string, ReadonlyCapabilityRecord>();
   private readonly auditEvents: ControlPlaneAuditEvent[] = [];
+  private readonly assignments = new Set<string>();
+  private readonly membershipStatuses = new Map<string, "ACTIVE" | "SUSPENDED" | "REVOKED">();
 
   addRepository(repository: LogicalRepositoryRecord): void { this.repositories.set(repository.id, { ...repository }); }
+
+  addMembership(membershipId: string, status: "ACTIVE" | "SUSPENDED" | "REVOKED" = "ACTIVE"): void { this.membershipStatuses.set(membershipId, status); }
+
+  setMembershipStatus(membershipId: string, status: "ACTIVE" | "SUSPENDED" | "REVOKED"): void { this.membershipStatuses.set(membershipId, status); }
+
+  addMembershipRepositoryAssignment(membershipId: string, repositoryId: string): void { this.assignments.add(`${membershipId}\u0000${repositoryId}`); }
 
   addLegacySession(session: ControlSessionRecord): void { this.sessions.set(session.id, { ...session, projectRef: null }); }
 
@@ -298,7 +319,12 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
     return repository ? { ...repository } : null;
   }
 
+  async isRepositoryAssignedToMembership(membershipId: string, repositoryId: string, _workspaceId: string): Promise<boolean> {
+    return this.membershipStatuses.get(membershipId) === "ACTIVE" && this.assignments.has(`${membershipId}\u0000${repositoryId}`);
+  }
+
   async createSession(input: Omit<ControlSessionRecord, "id">): Promise<ControlSessionRecord> {
+    if (!input.membershipId || this.membershipStatuses.get(input.membershipId) !== "ACTIVE") throw new CloudDomainError("MEMBERSHIP_AUTHORITY_INVALID", "membership authority is invalid", 403);
     const session = { id: randomUUID(), ...input };
     this.sessions.set(session.id, { ...session });
     this.audit(session, session.createdByUserId, "CONTROL_SESSION_CREATED", session.authorityRevision, session.authorityRevision);
@@ -321,6 +347,7 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
   async bindRepository(sessionId: string, repositoryId: string, now: number, actorUserId: string | null = null): Promise<ControlSessionRecord> {
     const current = this.sessions.get(sessionId);
     if (!current) throw new CloudDomainError("SESSION_NOT_FOUND", "control session was not found", 404);
+    if (!current.membershipId || !(await this.isRepositoryAssignedToMembership(current.membershipId, repositoryId, current.workspaceId))) throw new CloudDomainError("REPOSITORY_ASSIGNMENT_REQUIRED", "repository is not explicitly assigned to the session membership", 403);
     this.revokeSessionCapabilities(sessionId, now);
     const next = { ...current, repositoryId, authorityRevision: current.authorityRevision + 1 };
     this.sessions.set(sessionId, next);
@@ -353,11 +380,13 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
   async createCapability(input: Omit<ReadonlyCapabilityRecord, "id" | "revokedAt">): Promise<ReadonlyCapabilityRecord> {
     const session = this.sessions.get(input.sessionId);
     if (!session || session.status !== "ACTIVE") throw new CloudDomainError("SESSION_NOT_ACTIVE", "control session is not active", 409);
-    if (session.authorityRevision !== input.authorityRevision || session.repositoryId !== input.repositoryId || session.activeGoalRef !== input.activeGoalRef) {
+    if (!session.membershipId || input.membershipId !== session.membershipId || this.membershipStatuses.get(session.membershipId) !== "ACTIVE") throw new CloudDomainError("MEMBERSHIP_AUTHORITY_INVALID", "membership authority is invalid", 409);
+    if (session.authorityRevision !== input.authorityRevision || session.repositoryId !== input.repositoryId || session.activeGoalRef !== input.activeGoalRef || session.workspaceId !== input.workspaceId || session.deviceId !== input.deviceId) {
       throw new CloudDomainError("CAPABILITY_STALE", "capability authority is stale", 409);
     }
     const repository = this.repositories.get(input.repositoryId);
     if (!repository || repository.status !== "ACTIVE") throw new CloudDomainError("REPOSITORY_NOT_ACTIVE", "repository is not active", 409);
+    if (!(await this.isRepositoryAssignedToMembership(session.membershipId, input.repositoryId, session.workspaceId))) throw new CloudDomainError("REPOSITORY_ASSIGNMENT_REQUIRED", "repository is not explicitly assigned to the session membership", 409);
     const capability = { id: randomUUID(), ...input, revokedAt: null };
     this.capabilities.set(capability.tokenHash, { ...capability });
     return { ...capability };
@@ -380,6 +409,7 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
     if (!capability) throw new CloudDomainError("CAPABILITY_INVALID", "capability is invalid", 401);
     const session = this.sessions.get(capability.sessionId);
     if (!session || session.status !== "ACTIVE") throw new CloudDomainError("SESSION_NOT_ACTIVE", "control session is not active", 401);
+    if (!session.membershipId || capability.membershipId !== session.membershipId || this.membershipStatuses.get(session.membershipId) !== "ACTIVE") throw new CloudDomainError("MEMBERSHIP_AUTHORITY_INVALID", "membership authority is invalid", 401);
     if (session.authorityRevision !== capability.authorityRevision || session.repositoryId !== capability.repositoryId || session.activeGoalRef !== capability.activeGoalRef || session.workspaceId !== capability.workspaceId || session.deviceId !== capability.deviceId) {
       throw new CloudDomainError("CAPABILITY_STALE", "capability authority is stale", 401);
     }
@@ -388,6 +418,7 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
     if (this.isDeviceActive && !(await this.isDeviceActive(session.deviceId, session.workspaceId))) throw new CloudDomainError("DEVICE_NOT_ACTIVE", "device is not active", 401);
     const repository = this.repositories.get(session.repositoryId!);
     if (!repository || repository.status !== "ACTIVE") throw new CloudDomainError("REPOSITORY_NOT_ACTIVE", "repository is not active", 401);
+    if (!(await this.isRepositoryAssignedToMembership(session.membershipId, repository.id, session.workspaceId))) throw new CloudDomainError("REPOSITORY_ASSIGNMENT_REQUIRED", "repository is not explicitly assigned to the session membership", 401);
     return { snapshotVersion: 1, sessionId: session.id, workspaceId: session.workspaceId, deviceId: session.deviceId, repositoryId: repository.id, activeGoalRef: session.activeGoalRef!, authorityRevision: session.authorityRevision, scope: [READONLY_CAPABILITY_SCOPE], expiresAt: new Date(capability.expiresAt).toISOString() };
   }
 

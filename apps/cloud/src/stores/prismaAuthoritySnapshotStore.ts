@@ -22,6 +22,7 @@ function toDevice(row: {
   publicKeyPem: string;
   publicKeyHash: string;
   status: PrismaDeviceStatus;
+  membershipId: string | null;
   lastHeartbeatAt: Date | null;
   revokedAt: Date | null;
   revokedByUserId: string | null;
@@ -33,6 +34,7 @@ function toDevice(row: {
     publicKeyPem: row.publicKeyPem,
     publicKeyHash: row.publicKeyHash,
     status: row.status,
+    membershipId: row.membershipId,
     lastHeartbeatAt: row.lastHeartbeatAt?.getTime() ?? null,
     revokedAt: row.revokedAt?.getTime() ?? null,
     revokedByUserId: row.revokedByUserId,
@@ -44,6 +46,7 @@ function toSession(row: {
   organizationId: string;
   workspaceId: string;
   deviceId: string;
+  membershipId: string | null;
   projectRef: string | null;
   repositoryId: string | null;
   activeGoalRef: string | null;
@@ -57,6 +60,7 @@ function toSession(row: {
     organizationId: row.organizationId,
     workspaceId: row.workspaceId,
     deviceId: row.deviceId,
+    membershipId: row.membershipId,
     projectRef: row.projectRef,
     repositoryId: row.repositoryId,
     activeGoalRef: row.activeGoalRef,
@@ -132,11 +136,25 @@ export class PrismaAuthoritySnapshotStore implements AuthoritySnapshotStore {
         const repository = session?.repositoryId
           ? await tx.logicalRepository.findUnique({ where: { id: session.repositoryId } })
           : null;
+        const assignment = session?.membershipId && session.repositoryId
+          ? await tx.membershipRepositoryAssignment.findUnique({ where: { membershipId_repositoryId: { membershipId: session.membershipId, repositoryId: session.repositoryId } }, select: { workspaceId: true, membership: { select: { status: true, workspaceId: true } }, repository: { select: { status: true, workspaceId: true } } } })
+          : null;
+        const authorityBindingValid = Boolean(
+          session?.membershipId &&
+          device.membershipId === session.membershipId &&
+          assignment &&
+          assignment.workspaceId === session.workspaceId &&
+          assignment.membership.status === "ACTIVE" &&
+          assignment.membership.workspaceId === session.workspaceId &&
+          assignment.repository.status === "ACTIVE" &&
+          assignment.repository.workspaceId === session.workspaceId,
+        );
 
         return {
           device: toDevice(device),
           session: session ? toSession(session) : null,
           repository: repository ? toRepository(repository) : null,
+          authorityBindingValid,
         };
       });
     } catch (error) {

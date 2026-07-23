@@ -10,6 +10,7 @@ export interface PrismaFixture {
   organizationSlug: string;
   workspaceId: string;
   userId: string;
+  membershipId: string;
   subject: string;
   issuer: string;
   audience: string;
@@ -23,6 +24,7 @@ export async function createPrismaFixture(prisma: PrismaClient): Promise<PrismaF
   const workspaceId = randomUUID();
   const userId = randomUUID();
   const providerId = randomUUID();
+  const membershipId = randomUUID();
   const organizationSlug = `b1a-${suffix}`;
   const subject = `subject-${suffix}`;
   const issuer = `https://idp-${suffix}.example`;
@@ -31,7 +33,7 @@ export async function createPrismaFixture(prisma: PrismaClient): Promise<PrismaF
   await prisma.organization.create({ data: { id: organizationId, slug: organizationSlug, displayName: "B1a Integration Organization" } });
   await prisma.workspace.create({ data: { id: workspaceId, organizationId, slug: `workspace-${suffix}`, displayName: "B1a Integration Workspace" } });
   await prisma.user.create({ data: { id: userId, subjectHash: deriveSubjectHash(issuer, subject, TEST_SUBJECT_HASH_SECRET) } });
-  await prisma.membership.create({ data: { userId, workspaceId, role: "workspace_owner", status: MembershipStatus.ACTIVE } });
+  await prisma.membership.create({ data: { id: membershipId, userId, workspaceId, role: "workspace_owner", status: MembershipStatus.ACTIVE } });
   await prisma.organizationIdentityProvider.create({ data: {
     id: providerId,
     organizationId,
@@ -55,6 +57,7 @@ export async function createPrismaFixture(prisma: PrismaClient): Promise<PrismaF
     organizationSlug,
     workspaceId,
     userId,
+    membershipId,
     subject,
     issuer,
     audience,
@@ -73,8 +76,11 @@ export async function createPrismaFixture(prisma: PrismaClient): Promise<PrismaF
 export async function cleanupPrismaFixture(prisma: PrismaClient, fixture: PrismaFixture): Promise<void> {
   await prisma.$transaction(async (tx) => {
     await tx.authoritySnapshotNonce.deleteMany({ where: { device: { organizationId: fixture.organizationId } } });
+    await tx.deviceEndpointRegistration.deleteMany({ where: { device: { organizationId: fixture.organizationId } } });
+    await tx.enrollmentRequest.deleteMany({ where: { organizationId: fixture.organizationId } });
     await tx.readonlyCapability.deleteMany({ where: { workspace: { organizationId: fixture.organizationId } } });
     await tx.controlSession.deleteMany({ where: { organizationId: fixture.organizationId } });
+    await tx.membershipRepositoryAssignment.deleteMany({ where: { organizationId: fixture.organizationId } });
     await tx.logicalRepository.deleteMany({ where: { organizationId: fixture.organizationId } });
     await tx.auditEvent.deleteMany({ where: { organizationId: fixture.organizationId } });
     await tx.deviceEnrollment.deleteMany({ where: { challenge: { organizationId: fixture.organizationId } } });

@@ -33,6 +33,7 @@ function toSession(row: {
   organizationId: string;
   workspaceId: string;
   deviceId: string;
+  membershipId: string | null;
   projectRef: string | null;
   repositoryId: string | null;
   activeGoalRef: string | null;
@@ -46,6 +47,7 @@ function toSession(row: {
     organizationId: row.organizationId,
     workspaceId: row.workspaceId,
     deviceId: row.deviceId,
+    membershipId: row.membershipId,
     projectRef: row.projectRef,
     repositoryId: row.repositoryId,
     activeGoalRef: row.activeGoalRef,
@@ -61,6 +63,7 @@ function toCapability(row: {
   sessionId: string;
   workspaceId: string;
   deviceId: string;
+  membershipId: string | null;
   repositoryId: string;
   activeGoalRef: string;
   authorityRevision: number;
@@ -77,6 +80,7 @@ function toCapability(row: {
     sessionId: row.sessionId,
     workspaceId: row.workspaceId,
     deviceId: row.deviceId,
+    membershipId: row.membershipId,
     repositoryId: row.repositoryId,
     activeGoalRef: row.activeGoalRef,
     authorityRevision: row.authorityRevision,
@@ -95,12 +99,22 @@ export class PrismaControlPlaneStore implements ControlPlaneStore {
     return row ? toRepository(row) : null;
   }
 
+  async isRepositoryAssignedToMembership(membershipId: string, repositoryId: string, workspaceId: string): Promise<boolean> {
+    const assignment = await this.prisma.membershipRepositoryAssignment.findUnique({ where: { membershipId_repositoryId: { membershipId, repositoryId } }, select: { workspaceId: true, membership: { select: { status: true, workspaceId: true } }, repository: { select: { status: true, workspaceId: true } } } });
+    return Boolean(assignment && assignment.workspaceId === workspaceId && assignment.membership.workspaceId === workspaceId && assignment.membership.status === "ACTIVE" && assignment.repository.workspaceId === workspaceId && assignment.repository.status === "ACTIVE");
+  }
+
   async createSession(input: Omit<ControlSessionRecord, "id">): Promise<ControlSessionRecord> {
     return this.prisma.$transaction(async tx => {
+      if (!input.membershipId) throw new CloudDomainError("MEMBERSHIP_AUTHORITY_INVALID", "membership authority is required", 403);
+      const membership = await tx.membership.findUnique({ where: { id: input.membershipId }, select: { id: true, workspaceId: true, status: true, workspace: { select: { organizationId: true, active: true, organization: { select: { active: true } } } } } });
+      const device = await tx.device.findUnique({ where: { id: input.deviceId }, select: { organizationId: true, workspaceId: true, membershipId: true, status: true } });
+      if (!membership || membership.status !== "ACTIVE" || membership.workspaceId !== input.workspaceId || !membership.workspace.active || !membership.workspace.organization.active || !device || device.organizationId !== input.organizationId || device.workspaceId !== input.workspaceId || device.membershipId !== input.membershipId || device.status !== "ACTIVE") throw new CloudDomainError("MEMBERSHIP_DEVICE_BINDING_INVALID", "session device is not actively bound to the membership", 403);
       const row = await tx.controlSession.create({ data: {
         organizationId: input.organizationId,
         workspaceId: input.workspaceId,
         deviceId: input.deviceId,
+        membershipId: input.membershipId,
         projectRef: input.projectRef,
         repositoryId: input.repositoryId,
         activeGoalRef: input.activeGoalRef,
@@ -135,6 +149,7 @@ export class PrismaControlPlaneStore implements ControlPlaneStore {
       const current = await tx.controlSession.findUnique({ where: { id: sessionId } });
       if (!current) throw new CloudDomainError("SESSION_NOT_FOUND", "control session was not found", 404);
       if (current.status !== PrismaControlSessionStatus.ACTIVE) throw new CloudDomainError("SESSION_NOT_ACTIVE", "control session is not active", 409);
+      if (!current.membershipId || !(await this.isRepositoryAssignedToMembership(current.membershipId, repositoryId, current.workspaceId))) throw new CloudDomainError("REPOSITORY_ASSIGNMENT_REQUIRED", "repository is not explicitly assigned to the session membership", 403);
       await tx.readonlyCapability.updateMany({ where: { sessionId, revokedAt: null }, data: { revokedAt: new Date(now) } });
       const updated = await tx.controlSession.update({ where: { id: sessionId }, data: { repositoryId, authorityRevision: { increment: 1 } } });
       await tx.auditEvent.create({ data: {
@@ -196,17 +211,21 @@ export class PrismaControlPlaneStore implements ControlPlaneStore {
         await tx.$queryRaw`SELECT "id" FROM "ControlSession" WHERE "id" = ${input.sessionId}::uuid FOR UPDATE`;
         const session = await tx.controlSession.findUnique({ where: { id: input.sessionId } });
         if (!session || session.status !== PrismaControlSessionStatus.ACTIVE) throw new CloudDomainError("SESSION_NOT_ACTIVE", "control session is not active", 409);
-        if (session.authorityRevision !== input.authorityRevision || session.repositoryId !== input.repositoryId || session.activeGoalRef !== input.activeGoalRef || session.workspaceId !== input.workspaceId || session.deviceId !== input.deviceId) {
+        if (!session.membershipId || input.membershipId !== session.membershipId || session.authorityRevision !== input.authorityRevision || session.repositoryId !== input.repositoryId || session.activeGoalRef !== input.activeGoalRef || session.workspaceId !== input.workspaceId || session.deviceId !== input.deviceId) {
           throw new CloudDomainError("CAPABILITY_STALE", "capability authority is stale", 409);
         }
-        const device = await tx.device.findUnique({ where: { id: input.deviceId }, select: { workspaceId: true, status: true } });
-        if (!device || device.workspaceId !== input.workspaceId || device.status !== "ACTIVE") throw new CloudDomainError("DEVICE_NOT_ACTIVE", "device is not active", 409);
+        const device = await tx.device.findUnique({ where: { id: input.deviceId }, select: { organizationId: true, workspaceId: true, membershipId: true, status: true } });
+        const membership = await tx.membership.findUnique({ where: { id: session.membershipId }, select: { status: true, workspaceId: true, workspace: { select: { organizationId: true, active: true, organization: { select: { active: true } } } } } });
+        if (!device || device.organizationId !== session.organizationId || device.workspaceId !== input.workspaceId || device.membershipId !== session.membershipId || device.status !== "ACTIVE") throw new CloudDomainError("DEVICE_NOT_ACTIVE", "device is not active", 409);
+        if (!membership || membership.status !== "ACTIVE" || membership.workspaceId !== input.workspaceId || membership.workspace.organizationId !== session.organizationId || !membership.workspace.active || !membership.workspace.organization.active) throw new CloudDomainError("MEMBERSHIP_AUTHORITY_INVALID", "membership authority is invalid", 409);
         const repository = await tx.logicalRepository.findUnique({ where: { id: input.repositoryId } });
         if (!repository || repository.status !== PrismaLogicalRepositoryStatus.ACTIVE) throw new CloudDomainError("REPOSITORY_NOT_ACTIVE", "repository is not active", 409);
+        if (!(await this.isRepositoryAssignedToMembership(session.membershipId, input.repositoryId, session.workspaceId))) throw new CloudDomainError("REPOSITORY_ASSIGNMENT_REQUIRED", "repository is not explicitly assigned to the session membership", 409);
         const row = await tx.readonlyCapability.create({ data: {
           sessionId: input.sessionId,
           workspaceId: input.workspaceId,
           deviceId: input.deviceId,
+          membershipId: input.membershipId,
           repositoryId: input.repositoryId,
           activeGoalRef: input.activeGoalRef,
           authorityRevision: input.authorityRevision,
@@ -240,13 +259,17 @@ export class PrismaControlPlaneStore implements ControlPlaneStore {
       if (!capability) throw new CloudDomainError("CAPABILITY_INVALID", "capability is invalid", 401);
       const session = await tx.controlSession.findUnique({ where: { id: capability.sessionId } });
       if (!session || session.status !== PrismaControlSessionStatus.ACTIVE) throw new CloudDomainError("SESSION_NOT_ACTIVE", "control session is not active", 401);
-      if (session.authorityRevision !== capability.authorityRevision || session.repositoryId !== capability.repositoryId || session.activeGoalRef !== capability.activeGoalRef || session.workspaceId !== capability.workspaceId || session.deviceId !== capability.deviceId) throw new CloudDomainError("CAPABILITY_STALE", "capability authority is stale", 401);
+      if (!session.membershipId || capability.membershipId !== session.membershipId || session.authorityRevision !== capability.authorityRevision || session.repositoryId !== capability.repositoryId || session.activeGoalRef !== capability.activeGoalRef || session.workspaceId !== capability.workspaceId || session.deviceId !== capability.deviceId) throw new CloudDomainError("CAPABILITY_STALE", "capability authority is stale", 401);
       if (capability.revokedAt !== null) throw new CloudDomainError("CAPABILITY_REVOKED", "capability has been revoked", 401);
       if (capability.expiresAt.getTime() <= now) throw new CloudDomainError("CAPABILITY_EXPIRED", "capability has expired", 401);
-      const device = await tx.device.findUnique({ where: { id: session.deviceId }, select: { workspaceId: true, status: true } });
-      if (!device || device.workspaceId !== session.workspaceId || device.status !== "ACTIVE") throw new CloudDomainError("DEVICE_NOT_ACTIVE", "device is not active", 401);
+      const device = await tx.device.findUnique({ where: { id: session.deviceId }, select: { organizationId: true, workspaceId: true, membershipId: true, status: true } });
+      const membership = await tx.membership.findUnique({ where: { id: session.membershipId }, select: { status: true, workspaceId: true, workspace: { select: { organizationId: true, active: true, organization: { select: { active: true } } } } } });
+      if (!device || device.organizationId !== session.organizationId || device.workspaceId !== session.workspaceId || device.membershipId !== session.membershipId || device.status !== "ACTIVE") throw new CloudDomainError("DEVICE_NOT_ACTIVE", "device is not active", 401);
+      if (!membership || membership.status !== "ACTIVE" || membership.workspaceId !== session.workspaceId || membership.workspace.organizationId !== session.organizationId || !membership.workspace.active || !membership.workspace.organization.active) throw new CloudDomainError("MEMBERSHIP_AUTHORITY_INVALID", "membership authority is invalid", 401);
       const repository = await tx.logicalRepository.findUnique({ where: { id: session.repositoryId! } });
       if (!repository || repository.status !== PrismaLogicalRepositoryStatus.ACTIVE) throw new CloudDomainError("REPOSITORY_NOT_ACTIVE", "repository is not active", 401);
+      const assignment = await tx.membershipRepositoryAssignment.findUnique({ where: { membershipId_repositoryId: { membershipId: session.membershipId, repositoryId: repository.id } }, select: { workspaceId: true } });
+      if (!assignment || assignment.workspaceId !== session.workspaceId) throw new CloudDomainError("REPOSITORY_ASSIGNMENT_REQUIRED", "repository is not explicitly assigned to the session membership", 401);
       if (capability.scope.length !== 1 || capability.scope[0] !== READONLY_CAPABILITY_SCOPE) throw new CloudDomainError("CAPABILITY_SCOPE_INVALID", "capability scope is invalid", 401);
       return { snapshotVersion: 1 as const, sessionId: session.id, workspaceId: session.workspaceId, deviceId: session.deviceId, repositoryId: repository.id, activeGoalRef: session.activeGoalRef!, authorityRevision: session.authorityRevision, scope: [READONLY_CAPABILITY_SCOPE] as const, expiresAt: capability.expiresAt.toISOString() };
     });

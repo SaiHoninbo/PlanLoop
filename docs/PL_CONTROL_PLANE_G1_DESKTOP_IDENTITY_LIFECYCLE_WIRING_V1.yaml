@@ -1,0 +1,250 @@
+artifact: PL_CONTROL_PLANE_G1_DESKTOP_IDENTITY_LIFECYCLE_WIRING_V1
+artifact_version: 1
+artifact_status: FORMAL_SLICE_ACCEPTANCE_BLOCKED
+authorization_id: G1_DESKTOP_IDENTITY_LIFECYCLE_WIRING_V1
+approval_provenance: CHAT_LEVEL_HUMAN_AUTHORITY_DECISION
+
+goal_id: PL_CONTROL_PLANE_G1
+plan_version: PL_CONTROL_PLANE_G1_REPLACEMENT_MASTER_PLAN_V1
+formal_slice_name: PL_CONTROL_PLANE_G1_DESKTOP_IDENTITY_LIFECYCLE_WIRING_V1
+result: BLOCKED_G1_DESKTOP_IDENTITY_LIFECYCLE_WIRING
+formal_slice_acceptance: NOT_PASSED
+next_state: G1_DESKTOP_IDENTITY_LIFECYCLE_WIRING_ENVIRONMENT_PREREQUISITE_REVIEW_PENDING
+
+objective:
+  source_repairs: PRESENT
+  verification: BLOCKED_AT_SWIFT_TEST_COMPILATION
+  production_or_external_operations: NOT_PERFORMED
+
+repo:
+  canonical_path: /Users/md/Antigravity MD/PlanLoop
+  git_root: /Users/md/Antigravity MD/PlanLoop
+  branch: main
+  head: 75aea88b54135637866b62606ee49b3f47570698
+  remote: https://github.com/SaiHoninbo/PlanLoop.git
+  worktree_identity: MATCHED_CANONICAL_REPO
+  pre_execution_git_status:
+    tracked_unstaged: 51
+    staged: 0
+    untracked: 33
+    pre_existing_changes_preserved: true
+  linked_worktree:
+    path: /private/tmp/planloop-s2b-clean.OxwuMj
+    head: 75aea88b54135637866b62606ee49b3f47570698
+    pre_existing_desktop_dirty_paths: true
+    active_writer_observed: false
+    interpretation: PRE_EXISTING_STALE_BASELINE_NOT_TAKEN_OVER
+  pre_execution_allowed_path_preimage_hashes:
+    apps/desktop-macos/Sources/PlanLoopDesktop/Models/AppModels.swift: a310aacbeaf9427405173fef852d9a0157479856f895af6dde02fea68414a44f
+    apps/desktop-macos/Sources/PlanLoopDesktop/Stores/DesktopStore.swift: d1bdbf51bd46f22496051f9d64790d605369dda04730fad5404098fc4e91badf
+    apps/desktop-macos/Sources/PlanLoopDesktop/Views/SettingsView.swift: f32ffed4998e465c8924358d1b6f4a1ca80e0ce004207900de07581bde4d70a1
+    apps/desktop-macos/Sources/PlanLoopDesktop/Services/OAuthPKCEClient.swift: 7482ebb1fe01f0ed246d60adbf1d370890112b3b195cd4e2f8df66430f0d577d
+    apps/desktop-macos/Sources/PlanLoopDesktop/Services/CloudDeviceClient.swift: cde5dddb6e96d34ed57bb63db09542529b9c752a7ce12484d4ee38f9941160ce
+    apps/desktop-macos/Sources/PlanLoopDesktop/Services/DeviceIdentityStore.swift: 47a566522840125d11150c4b651546c90407088285bb5b0cccb2de3b1132d6f9
+    apps/desktop-macos/Sources/PlanLoopDesktop/Services/KeychainStore.swift: 22f8d4edbe95ff1cd2e9e08235f5162b4fd1a46f328edbc97b8f5b14ee49c1f4
+    apps/desktop-macos/Sources/PlanLoopDesktop/Services/AuthorityBrokerService.swift: a7a0a9740b8f22cc748c9fd499bead81a1af788e2cb804ef36de0358496d000d
+    apps/desktop-macos/Sources/PlanLoopDesktop/Services/DesktopIdentityLifecycleService.swift: ABSENT
+    apps/desktop-macos/Tests/PlanLoopDesktopTests/CloudDeviceClientContractTests.swift: ABSENT
+    apps/desktop-macos/Tests/PlanLoopDesktopTests/DesktopIdentityLifecycleServiceTests.swift: ABSENT
+  post_execution_allowed_path_diff:
+    - apps/desktop-macos/Sources/PlanLoopDesktop/Models/AppModels.swift
+    - apps/desktop-macos/Sources/PlanLoopDesktop/Services/CloudDeviceClient.swift
+    - apps/desktop-macos/Sources/PlanLoopDesktop/Services/DeviceIdentityStore.swift
+    - apps/desktop-macos/Sources/PlanLoopDesktop/Services/KeychainStore.swift
+    - apps/desktop-macos/Sources/PlanLoopDesktop/Services/OAuthPKCEClient.swift
+    - apps/desktop-macos/Sources/PlanLoopDesktop/Services/DesktopIdentityLifecycleService.swift
+    - apps/desktop-macos/Sources/PlanLoopDesktop/Stores/DesktopStore.swift
+    - apps/desktop-macos/Sources/PlanLoopDesktop/Views/SettingsView.swift
+    - apps/desktop-macos/Tests/PlanLoopDesktopTests/CloudDeviceClientContractTests.swift
+    - apps/desktop-macos/Tests/PlanLoopDesktopTests/DesktopIdentityLifecycleServiceTests.swift
+  changed_file_hashes:
+    apps/desktop-macos/Sources/PlanLoopDesktop/Models/AppModels.swift: 37592771903a5606f5162729eaa6caaff0304e4fb5cf2a0226b13772c26ad39e
+    apps/desktop-macos/Sources/PlanLoopDesktop/Services/CloudDeviceClient.swift: c1c94699d1842cb3efcfe2379a6a9c8950e99776399602ea7e6818db0322ae4c
+    apps/desktop-macos/Sources/PlanLoopDesktop/Services/DeviceIdentityStore.swift: 5a8b86a1b7cf1640799feb31fb1ccb42265ab426fe110f9e902d00b834de4963
+    apps/desktop-macos/Sources/PlanLoopDesktop/Services/KeychainStore.swift: b04c6f56e552a38810f874fb99bc748d1c2dccf4b9f2e95729468239e78b78c4
+    apps/desktop-macos/Sources/PlanLoopDesktop/Services/OAuthPKCEClient.swift: 07390dc1784569dca4002620976a097732c98719f941a23f1e3db279b54ccc55
+    apps/desktop-macos/Sources/PlanLoopDesktop/Services/DesktopIdentityLifecycleService.swift: 0cc38afc2a3fa9815572863af5265995ba4b20cefefda479d8a221748c26d7e7
+    apps/desktop-macos/Sources/PlanLoopDesktop/Stores/DesktopStore.swift: 73bb9832bda9cb9e178ba745a0f2e3485d74f3a97db7cb90fb26ccafcd87c0c8
+    apps/desktop-macos/Sources/PlanLoopDesktop/Views/SettingsView.swift: 49c78728c522fe4d70b3f72a93c58217a57612ca91ddc726d750eb1143c9455c
+    apps/desktop-macos/Tests/PlanLoopDesktopTests/CloudDeviceClientContractTests.swift: c1e87dfc22b1984293b09ae0777e6854cf8fc5173b2421dc642fd07d2ca9137e
+    apps/desktop-macos/Tests/PlanLoopDesktopTests/DesktopIdentityLifecycleServiceTests.swift: a17d5890dacede2aa26697222d0c804766e7f1cc6a957ec2e1cd14cae8073aac
+  aggregate_digest: 9e78b6f5d134df866f732df9a64760386ab377fc7b5111fb378643f6d731795c
+  git_mutation:
+    commit: NOT_PERFORMED
+    push: NOT_PERFORMED
+    merge: NOT_PERFORMED
+    deployment: NOT_PERFORMED
+
+agents:
+  coordinator_id: main-thread
+  reviewer_agent_ids:
+    - 019f8d2e-e16d-7bb3-88f8-fb7b5522802b
+    - 019f8d2e-eff5-7453-b7ef-122433800cb2
+    - 019f8d2e-e4e7-7e50-9452-c346a7a70292
+  writer_agent_id: main-thread
+  acceptance_writer_id: main-thread
+  execution_model: GPL_MA_READ_PARALLEL_WRITE_SERIAL
+  reviewer_barrier: COMPLETED_BEFORE_SOURCE_WRITE
+  per_agent_result:
+    REVIEWER_A:
+      result: FINDINGS_REQUIRING_SOURCE_REPAIR
+      edits: NONE
+      execution: NONE
+      focus: OAUTH_CALLER_KEYCHAIN_FAIL_CLOSED_BOUNDARY
+    REVIEWER_B:
+      result: REVIEW_COMPLETE_WITH_CONTRACT_RISKS
+      edits: NONE
+      execution: NONE
+      focus: CLOUD_ENROLLMENT_MEMBERSHIP_IDEMPOTENCY_HEARTBEAT_CONTRACT
+    REVIEWER_C:
+      result: PASS_WITH_INTEGRATION_GAPS
+      edits: NONE
+      execution: NONE
+      focus: DESKTOPSTORE_BROKER_SESSION_LIFECYCLE_AND_OVERLAP
+
+changes:
+  - path: apps/desktop-macos/Sources/PlanLoopDesktop/Services/DesktopIdentityLifecycleService.swift
+    result: ADDED
+    summary: OAuth discovery/caller, Keychain token boundary, challenge/enrollment/approval, Cloud session binding, heartbeat scheduler, and fail-closed stop.
+  - path: apps/desktop-macos/Sources/PlanLoopDesktop/Services/CloudDeviceClient.swift
+    result: UPDATED
+    summary: Added current Cloud discovery, membershipId/idempotencyKey enrollment, approval, session, and heartbeat callers.
+  - path: apps/desktop-macos/Sources/PlanLoopDesktop/Services/KeychainStore.swift
+    result: UPDATED
+    summary: Added generic delete and OAuth token persistence; tokens are not part of DesktopConfiguration.
+  - path: apps/desktop-macos/Sources/PlanLoopDesktop/Services/DeviceIdentityStore.swift
+    result: UPDATED
+    summary: Added Keychain-backed device UUID and stable enrollment idempotency key.
+  - path: apps/desktop-macos/Sources/PlanLoopDesktop/Services/OAuthPKCEClient.swift
+    result: UPDATED
+    summary: Added Codable token model and refresh-token caller.
+  - path: apps/desktop-macos/Sources/PlanLoopDesktop/Stores/DesktopStore.swift
+    result: UPDATED_ON_PREEXISTING_DIRTY_FILE
+    summary: Identity lifecycle now owns startup/shutdown and binds broker only after Cloud ACTIVE response.
+  - path: apps/desktop-macos/Sources/PlanLoopDesktop/Models/AppModels.swift
+    result: UPDATED_ON_PREEXISTING_DIRTY_FILE
+    summary: Added explicit Cloud scope configuration and lifecycle snapshot types.
+  - path: apps/desktop-macos/Sources/PlanLoopDesktop/Views/SettingsView.swift
+    result: UPDATED_ON_PREEXISTING_DIRTY_FILE
+    summary: Removed manual enrolledDeviceId/activeSessionId inputs and exposed lifecycle status/actions.
+  - path: apps/desktop-macos/Tests/PlanLoopDesktopTests/CloudDeviceClientContractTests.swift
+    result: ADDED
+    summary: Static request-body coverage for membershipId/idempotencyKey.
+  - path: apps/desktop-macos/Tests/PlanLoopDesktopTests/DesktopIdentityLifecycleServiceTests.swift
+    result: ADDED
+    summary: Controlled mock positive, pending approval, heartbeat fail-closed, and sign-out coverage.
+
+commands:
+  - exact_command: swift build --package-path .
+    working_directory: /Users/md/Antigravity MD/PlanLoop/apps/desktop-macos
+    exit_code: 1
+    summarized_output: >-
+      Preflight build did not reach project compilation because the sandbox
+      could not write the default clang module cache and the active compiler
+      and SDK build versions differ.
+  - exact_command: env CLANG_MODULE_CACHE_PATH=/private/tmp/planloop-desktop-clang-module-cache swift build --package-path .
+    working_directory: /Users/md/Antigravity MD/PlanLoop/apps/desktop-macos
+    exit_code: 0
+    summarized_output: Build complete; Desktop source compiled and linked.
+  - exact_command: env CLANG_MODULE_CACHE_PATH=/private/tmp/planloop-desktop-clang-module-cache swift test --package-path .
+    working_directory: /Users/md/Antigravity MD/PlanLoop/apps/desktop-macos
+    exit_code: 1
+    summarized_output: >-
+      Test compilation stopped before executing tests: no module named
+      Testing. Package.swift has no Testing dependency and no compatible full
+      Xcode toolchain/module was present.
+  - exact_command: find Sources/PlanLoopDesktop Tests/PlanLoopDesktopTests -name '*.swift' -print0 | xargs -0 swiftc -parse
+    working_directory: /Users/md/Antigravity MD/PlanLoop/apps/desktop-macos
+    exit_code: 0
+    summarized_output: Swift source and test syntax parse passed.
+  - exact_command: static scope assertions for Settings and Cloud enrollment/heartbeat symbols
+    working_directory: /Users/md/Antigravity MD/PlanLoop/apps/desktop-macos
+    exit_code: 0
+    summarized_output: No manual device/session labels; membership/idempotency and lifecycle symbols present.
+  - exact_command: git diff --check on coordinator-touched allowed files
+    working_directory: /Users/md/Antigravity MD/PlanLoop
+    exit_code: 0
+    summarized_output: No whitespace errors.
+
+database:
+  runtime: NOT_USED
+  production_database_used: false
+  shared_database_used: false
+  cleanup_result: NOT_APPLICABLE
+
+acceptance_criteria:
+  oauth_pkce_runtime_caller: SOURCE_PRESENT_TEST_BLOCKED
+  access_refresh_tokens_keychain_only: SOURCE_PRESENT_TEST_BLOCKED
+  enrollment_challenge_and_request_contract: SOURCE_PRESENT_STATIC_PASS_TEST_BLOCKED
+  membership_id_and_idempotency_key: SOURCE_PRESENT_STATIC_PASS_TEST_BLOCKED
+  cloud_response_controls_device_state: SOURCE_PRESENT_TEST_BLOCKED
+  active_device_heartbeat_lifecycle: SOURCE_PRESENT_TEST_BLOCKED
+  revoke_signout_invalid_fail_closed: SOURCE_PRESENT_TEST_BLOCKED
+  active_session_cloud_created_and_broker_bound: SOURCE_PRESENT_BUILD_PASS_TEST_BLOCKED
+  no_manual_device_or_session_input: STATIC_PASS
+  ipc_cannot_switch_session: EXISTING_GUARD_PRESERVED_TEST_BLOCKED
+  controlled_mock_positive_negative_tests: ADDED_NOT_EXECUTED
+  swift_build: PASS
+  full_desktop_tests: BLOCKED
+  production_or_shared_database_used: false
+  content_addressed_acceptance_artifact: PASS
+
+chronology:
+  preflight: COMPLETED
+  reviewer_barrier: COMPLETED
+  repair_iteration_1:
+    result: COMPLETED
+    actions:
+      - Added Desktop identity lifecycle source and Cloud callers.
+      - Added Keychain-backed OAuth/device identity boundaries.
+      - Added controlled mock and request contract tests.
+      - Repaired Swift 6 strict-concurrency Sendable boundaries.
+  repair_iteration_2: NOT_USED
+  unresolved_findings:
+    - >-
+      Full Desktop test suite cannot compile in the available CommandLineTools
+      environment because the Testing module is unavailable. Adding a package
+      dependency, downloading a dependency, or changing Package.swift is not
+      authorized by this slice.
+  final_acceptance_decision: BLOCKED_NOT_PASSED
+
+learning_feedback:
+  failure_class: DESKTOP_TEST_TOOLCHAIN_AND_TEST_MODULE_UNAVAILABLE
+  gate_that_detected_failure: SWIFT_TEST_COMPILATION
+  prevention_recommendation: >-
+    Preflight SwiftPM test-module availability and the selected Xcode/toolchain
+    before dispatching Desktop source writers; keep Testing dependency/toolchain
+    selection explicit in the project baseline.
+  project_profile_candidate: DESKTOP_SWIFTPM_TEST_TOOLCHAIN_PRECHECK
+  authority_changed: false
+
+stop:
+  stop_condition: VALIDATION_FAILURE_REASON_OUTSIDE_ALLOWED_SCOPE
+  exact_reason: >-
+    The authorized full Desktop Swift test gate cannot start because the
+    repository's Package.swift does not declare a Testing dependency and the
+    available CommandLineTools toolchain has no Testing module. The package
+    forbids dependency changes and network downloads, and no compatible full
+    Xcode toolchain is installed locally.
+  completed_operations:
+    - repo identity and dirty baseline captured
+    - three read-only reviews completed before writer dispatch
+    - bounded Desktop source and test changes written
+    - Swift build passed
+    - Swift parser and static scope checks passed
+    - no production/shared DB, deployment, stage, commit, push, or merge
+  unexecuted_operations:
+    - Swift test execution and full Desktop test suite
+    - formal acceptance PASS
+  cleanup_state:
+    disposable_database: NOT_CREATED
+    temporary_clang_module_cache: REMOVED_AFTER_VALIDATION
+    active_writer: NONE_OBSERVED
+
+closure:
+  artifact_content_addressing: SHA256_REPORTED_AFTER_WRITE
+  source_write_authority: CONSUMED_AND_STOPPED
+  test_authority: STOPPED_AT_ENVIRONMENT_GATE
+  required_stop_state: >-
+    Execution stopped at the authorized validation prerequisite; no acceptance
+    PASS is asserted.

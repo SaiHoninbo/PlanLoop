@@ -1,0 +1,663 @@
+{
+  "artifactType": "PL_GOAL_DRIVEN_EXECUTION_G2_CONTRACT",
+  "artifactVersion": 1,
+  "specificationStatus": "FROZEN",
+  "contractReview": {
+    "gate": "PL_GOAL_DRIVEN_EXECUTION_G2_CONTRACT_COMPLETION_GATE",
+    "result": "PASS",
+    "reviewedAt": "2026-07-21",
+    "reviewBasis": [
+      "strict_json_parse",
+      "authority_and_compatibility_invariants",
+      "state_machine_and_terminal_transition_review",
+      "evidence_freshness_and_replay_review",
+      "verifier_registry_scope_review",
+      "multi_repository_run_boundary_review",
+      "runtime_projection_cas_review",
+      "completion_idempotency_review",
+      "plan_runtime_projection_state_authority_review",
+      "completion_attempt_durable_reservation_review",
+      "completion_outcome_taxonomy_separation_review"
+    ],
+    "implementationAuthorizationChanged": false
+  },
+  "goalId": "PL_GOAL_DRIVEN_EXECUTION_G2",
+  "goalVersion": 1,
+  "strategy": "ENGINE_FIRST",
+  "goalAuthority": "CLOUD",
+  "humanAuthoringEntry": "WEB_UI_VIA_CLOUD_API",
+  "implementation": "NOT_AUTHORIZED",
+  "implementationDependency": {
+    "requiredGate": "PL_CONTROL_PLANE_G1_CLOSEOUT_GATE",
+    "requiredResult": "PASS"
+  },
+  "checkpoint": {
+    "g2Spec": "FROZEN",
+    "implementationReadiness": "PENDING_G1_CLOSEOUT",
+    "implementation": "NOT_AUTHORIZED",
+    "nextOperationalGate": "PL_CONTROL_PLANE_G1_CLOSEOUT_GATE"
+  },
+  "authorityDomains": {
+    "goalVersion": "IMMUTABLE_GOAL_SEMANTIC_AUTHORITY",
+    "goalBinding": "AUTHORITATIVE_SESSION_TO_GOAL_VERSION_BINDING",
+    "cloud": [
+      "goalVersion",
+      "goalBinding",
+      "planVersion",
+      "goalRuntimeProjection",
+      "planRuntimeProjection",
+      "criterionEvaluation",
+      "goalCompletionDecision"
+    ],
+    "localRuntime": [
+      "liveRepositoryTruth",
+      "verifierExecutionEvidence",
+      "executionRunClosureEvidence"
+    ]
+  },
+  "goalVersionContract": {
+    "immutableFields": [
+      "goalId",
+      "goalVersion",
+      "objective",
+      "acceptanceCriteria",
+      "constraints",
+      "nonGoals",
+      "stopConditions",
+      "verificationPolicy",
+      "contentDigest"
+    ],
+    "requiredFields": [
+      "goalVersionId",
+      "goalId",
+      "goalVersion",
+      "objective",
+      "acceptanceCriteria",
+      "constraints",
+      "nonGoals",
+      "stopConditions",
+      "verificationPolicy",
+      "status",
+      "contentDigest",
+      "createdByUserId",
+      "createdAt"
+    ],
+    "acceptanceCriterionDefinition": {
+      "requiredFields": [
+        "criterionId",
+        "description",
+        "required",
+        "verification"
+      ],
+      "verificationRequiredFields": [
+        "verifierId",
+        "verifierVersion",
+        "verifierPolicyVersion",
+        "typedParameters",
+        "expectedResult"
+      ],
+      "freeFormCommand": false,
+      "expectedResultValidation": "verifier_registry_output_json_schema"
+    },
+    "versionChangePolicy": {
+      "requiresNewGoalVersion": true,
+      "requiresHumanActor": true,
+      "requiresChangeReason": true,
+      "requiresDiffDigest": true,
+      "requiresEvidenceValidityImpact": true,
+      "requiresPlanInvalidationAssessment": true
+    }
+  },
+  "goalBinding": {
+    "requiredFields": [
+      "bindingId",
+      "workspaceId",
+      "sessionId",
+      "goalId",
+      "goalVersionId",
+      "goalVersion",
+      "legacyActiveGoalRef",
+      "authorityRevision",
+      "boundAt",
+      "boundByUserId"
+    ],
+    "canonicalIdentity": [
+      "goalId",
+      "goalVersionId",
+      "goalVersion"
+    ],
+    "legacyCompatibility": {
+      "storageAndLegacyApiField": "activeGoalRef",
+      "contractAlias": "legacyActiveGoalRef",
+      "canonicalAuthority": false,
+      "automaticGoalVersionInference": false,
+      "physicalFieldRename": false
+    },
+    "mutationRequest": {
+      "requiredFields": [
+        "goalVersionId",
+        "expectedAuthorityRevision",
+        "actorUserId"
+      ],
+      "actor": "VALIDATED_HUMAN_IDENTITY",
+      "deviceProofAsHumanSubstitute": false
+    },
+    "successfulTransaction": [
+      "lock_control_session",
+      "cas_expected_authority_revision",
+      "validate_goal_version_is_activatable",
+      "update_goal_binding_goal_version_id",
+      "update_activeGoalRef_compatibility_projection",
+      "increment_authority_revision",
+      "revoke_existing_capabilities",
+      "append_success_audit_event",
+      "commit"
+    ],
+    "revisionMismatch": {
+      "errorCode": "STALE_AUTHORITY_REVISION",
+      "bindingUpdated": false,
+      "legacyProjectionUpdated": false,
+      "newCapabilityRevocation": false,
+      "successAuditWritten": false,
+      "transactionCommitted": false
+    },
+    "legacyEndpointPolicy": {
+      "route": "PUT /v1/control-sessions/:sessionId/active-goal",
+      "legacySession": "RETAIN_EXISTING_S1_BEHAVIOR",
+      "g2Session": "FAIL_CLOSED",
+      "g2ErrorCode": "G2_GOAL_BINDING_REQUIRED",
+      "canonicalBindingMutationRequired": true
+    },
+    "g2ModeDetection": {
+      "authoritativePredicate": "GoalBinding_exists_for_control_session",
+      "activeGoalRefAloneActivatesG2": false,
+      "bindingExistenceAndLegacyProjectionUpdate": "same_transaction"
+    }
+  },
+  "goalVersionLifecycle": {
+    "statuses": [
+      "DRAFT",
+      "ACTIVE",
+      "SUPERSEDED",
+      "ARCHIVED"
+    ],
+    "transitions": [
+      "DRAFT -> ACTIVE",
+      "DRAFT -> ARCHIVED",
+      "ACTIVE -> SUPERSEDED",
+      "ACTIVE -> ARCHIVED"
+    ],
+    "terminalStatuses": [
+      "SUPERSEDED",
+      "ARCHIVED"
+    ],
+    "reopenPolicy": "NO_REOPEN_CREATE_NEW_GOAL_VERSION",
+    "completionStateLocation": "GOAL_RUNTIME_PROJECTION_NOT_GOAL_VERSION_STATUS"
+  },
+  "planVersionLifecycle": {
+    "stateAuthority": "PLAN_RUNTIME_PROJECTION",
+    "semanticContent": "IMMUTABLE_PLAN_VERSION",
+    "lifecycleStateIsNotStoredOnSemanticPlanVersion": true,
+    "statuses": [
+      "DRAFT",
+      "ACTIVE",
+      "COMPLETED",
+      "INVALIDATED",
+      "SUPERSEDED",
+      "ARCHIVED"
+    ],
+    "transitions": [
+      "DRAFT -> ACTIVE",
+      "DRAFT -> ARCHIVED",
+      "ACTIVE -> COMPLETED",
+      "ACTIVE -> INVALIDATED",
+      "ACTIVE -> SUPERSEDED",
+      "ACTIVE -> ARCHIVED"
+    ],
+    "terminalStatuses": [
+      "COMPLETED",
+      "INVALIDATED",
+      "SUPERSEDED",
+      "ARCHIVED"
+    ],
+    "reopenPolicy": "NO_REOPEN_CREATE_NEW_PLAN_VERSION"
+  },
+  "executionRunLifecycle": {
+    "statuses": [
+      "CREATED",
+      "RUNNING",
+      "CLOSED",
+      "BLOCKED",
+      "STALE"
+    ],
+    "transitions": [
+      "CREATED -> RUNNING",
+      "RUNNING -> CLOSED",
+      "RUNNING -> BLOCKED",
+      "RUNNING -> STALE"
+    ],
+    "terminalStatuses": [
+      "CLOSED",
+      "BLOCKED",
+      "STALE"
+    ],
+    "reopenPolicy": "NO_REOPEN_CREATE_NEW_EXECUTION_RUN"
+  },
+  "criterionEvaluation": {
+    "requiredFields": [
+      "criterionEvaluationId",
+      "goalVersionId",
+      "planVersionId",
+      "criterionId",
+      "state",
+      "evidenceIds",
+      "evaluationInputDigest",
+      "evaluatedAt"
+    ],
+    "states": [
+      "NOT_EVALUATED",
+      "PASS",
+      "FAIL",
+      "BLOCKED",
+      "NOT_APPLICABLE"
+    ],
+    "authority": "CLOUD_DETERMINISTIC_EVALUATOR",
+    "modelMaySubmitEvidence": true,
+    "modelMayDeclareCompletion": false
+  },
+  "runtimeProjections": {
+    "goalRuntimeProjection": {
+      "mutableFields": [
+        "revision",
+        "currentDecision",
+        "lastEvaluatedAt",
+        "activePlanVersionId"
+      ],
+      "revisionSemantics": "positive_monotonic_integer",
+      "casName": "expectedGoalProjectionRevision"
+    },
+    "planRuntimeProjection": {
+      "mutableFields": [
+        "revision",
+        "status",
+        "currentSliceId",
+        "lastDecisionId",
+        "lastEvaluatedAt"
+      ],
+      "revisionSemantics": "positive_monotonic_integer",
+      "casName": "expectedPlanProjectionRevision"
+    }
+  },
+  "planModel": {
+    "planVersionRequiredFields": [
+      "planId",
+      "goalId",
+      "goalVersionId",
+      "goalVersion",
+      "planVersion",
+      "repositoryBindings",
+      "tracks",
+      "slices",
+      "dependencyGraph",
+      "verificationMap"
+    ],
+    "singleTopLevelTargetRepo": false,
+    "repositoryBindings": {
+      "immutable": true,
+      "requiredFields": [
+        "repositoryBindingId",
+        "repoId"
+      ]
+    },
+    "sliceInvariants": {
+      "requiredFields": [
+        "sliceId",
+        "repositoryBindingId",
+        "allowedScope",
+        "criterionIds"
+      ],
+      "oneRepositoryPerSlice": true,
+      "oneAuthorityBoundaryPerSlice": true,
+      "crossRepositoryRawEvidence": false
+    },
+    "criterionBinding": {
+      "repoSpecificCriterion": "exactly_one_repositoryBindingId",
+      "aggregateCriterion": "repositoryBindingId_null_and_references_verified_criterion_results_only"
+    }
+  },
+  "executionRun": {
+    "requiredFields": [
+      "executionRunId",
+      "sessionId",
+      "goalVersionId",
+      "planVersionId",
+      "repositoryBindingId",
+      "authorityRevision"
+    ],
+    "invariants": [
+      "exactly_one_session",
+      "exactly_one_repositoryBinding",
+      "exactly_one_authorityRevision",
+      "exactly_one_planVersion"
+    ],
+    "crossRepositoryHandoff": false,
+    "crossRepositoryCapability": false,
+    "crossRepositorySandbox": false
+  },
+  "evidenceEnvelope": {
+    "schemaVersion": 1,
+    "requiredFields": [
+      "schemaVersion",
+      "evidenceId",
+      "workspaceId",
+      "sessionId",
+      "goalVersionId",
+      "planVersionId",
+      "executionRunId",
+      "repositoryBindingId",
+      "criterionId",
+      "subjectDigest",
+      "producedAt",
+      "receivedAt",
+      "verifiedAt",
+      "expiresAt",
+      "verifierId",
+      "verifierVersion",
+      "verifierPolicyVersion",
+      "evidenceType",
+      "payloadDigest",
+      "artifactRefs",
+      "authorityRevision",
+      "idempotencyKey"
+    ],
+    "immutable": true,
+    "callerControlledFields": [
+      "producedAt",
+      "subjectDigest",
+      "evidenceType",
+      "payloadDigest",
+      "artifactRefs"
+    ],
+    "cloudControlledFields": [
+      "receivedAt",
+      "verifiedAt",
+      "expiresAt",
+      "verifierPolicyVersion"
+    ],
+    "expiresAtPolicy": "CLOUD_CALCULATED_MINIMUM_OF_AUTHORITY_SNAPSHOT_EXPIRY_AND_VERIFIER_FRESHNESS_DEADLINE",
+    "callerMaySetExpiresAt": false,
+    "expiredEvidence": {
+      "auditRetained": true,
+      "newCompletionEligibility": false,
+      "historicalDecisionValidity": "UNCHANGED"
+    },
+    "authorityBinding": "evidence.authorityRevision_must_match_originating_executionRun",
+    "replayPolicy": "idempotencyKey_and_payloadDigest_are_checked_by_cloud",
+    "artifactRefs": {
+      "requiredFieldsPerReference": [
+        "artifactId",
+        "artifactType",
+        "artifactDigest"
+      ],
+      "rawMarkdownAuthority": false
+    }
+  },
+  "verifierRegistry": {
+    "owner": "CLOUD",
+    "commandRefIs": "verifierId_plus_verifierVersion",
+    "registryEntryRequiredFields": [
+      "verifierId",
+      "verifierVersion",
+      "verifierDigest",
+      "runnerIdentity",
+      "parameterSchema",
+      "workingDirectoryPolicy",
+      "filesystemScope",
+      "networkScope",
+      "timeoutMs",
+      "acceptedExitCodes",
+      "outputJsonSchema",
+      "status"
+    ],
+    "forbidden": [
+      "shell_command_string",
+      "free_form_arguments",
+      "caller_selected_working_directory",
+      "caller_selected_filesystem_scope",
+      "caller_selected_network_scope"
+    ],
+    "executionBoundary": "verifier_runs_outside_completion_database_transaction",
+    "completionTransactionMayCall": [
+      "pure_deterministic_evaluator",
+      "database_reads",
+      "database_writes"
+    ],
+    "completionTransactionMayNotCall": [
+      "shell",
+      "MCP",
+      "CI",
+      "GitHub",
+      "external_API",
+      "verifier_runner"
+    ]
+  },
+  "completionDecision": {
+    "persistedStatuses": [
+      "COMPLETE",
+      "CRITERIA_UNSATISFIED",
+      "RETRYABLE",
+      "PLAN_INVALIDATED",
+      "BLOCKED"
+    ],
+    "nonPersistedAttemptOutcomes": [
+      "STALE_EVALUATION"
+    ],
+    "statuses": [
+      "COMPLETE",
+      "CRITERIA_UNSATISFIED",
+      "RETRYABLE",
+      "PLAN_INVALIDATED",
+      "BLOCKED"
+    ],
+    "semantics": {
+      "COMPLETE": "all_required_criteria_and_constraints_pass",
+      "CRITERIA_UNSATISFIED": "evaluation_succeeded_but_required_criteria_are_not_all_pass",
+      "RETRYABLE": "temporary_evaluator_verifier_or_dependency_failure",
+      "PLAN_INVALIDATED": "plan_is_incompatible_with_still_valid_goal",
+      "BLOCKED": "external_or_policy_blocker_prevents_completion"
+    },
+    "completeRequirements": [
+      "all_required_criteria_PASS",
+      "no_unresolved_blocker",
+      "all_evidence_identity_scope_authority_and_freshness_checks_PASS",
+      "no_constraint_violation",
+      "goalVersion_and_planVersion_remain_valid"
+    ]
+  },
+  "completionAttempt": {
+    "recordName": "CompletionAttempt",
+    "immutableAfterCommit": true,
+    "permanentRequestReservation": true,
+    "requiredFields": [
+      "attemptId",
+      "workspaceId",
+      "completionRequestId",
+      "evaluationInputDigest",
+      "result",
+      "decisionId",
+      "createdAt"
+    ],
+    "nullableFields": [
+      "decisionId"
+    ],
+    "resultValues": [
+      "COMPLETE",
+      "CRITERIA_UNSATISFIED",
+      "RETRYABLE",
+      "PLAN_INVALIDATED",
+      "BLOCKED",
+      "STALE_EVALUATION"
+    ],
+    "databaseConstraint": "UNIQUE(workspaceId, completionRequestId)",
+    "staleAttempt": {
+      "result": "STALE_EVALUATION",
+      "decisionId": null,
+      "goalCompletionDecisionWritten": false,
+      "goalRuntimeProjectionUpdated": false,
+      "planRuntimeProjectionUpdated": false
+    }
+  },
+  "completionCAS": {
+    "inputRequiredFields": [
+      "completionRequestId",
+      "workspaceId",
+      "goalVersionId",
+      "planVersionId",
+      "goalBindingId",
+      "expectedGoalProjectionRevision",
+      "expectedPlanProjectionRevision",
+      "expectedAuthorityRevision",
+      "evaluationInputDigest"
+    ],
+    "evaluationInputDigest": {
+      "canonicalInputs": [
+        "goalVersionId",
+        "planVersionId",
+        "goalBindingId",
+        "criterionEvaluationIds_and_states",
+        "verifiedEvidenceIds_and_digests",
+        "constraintResults",
+        "verifierPolicyVersions"
+      ],
+      "callerSuppliedDigestAcceptedWithoutRecomputation": false
+    },
+    "transactionSteps": [
+      "read_immutable_goal_version_and_plan_version",
+      "read_goal_binding",
+      "verify_expected_goal_projection_revision",
+      "verify_expected_plan_projection_revision",
+      "verify_expected_authority_revision",
+      "verify_evaluation_input_digest",
+      "persist_immutable_completion_attempt",
+      "write_append_only_goal_completion_decision",
+      "update_goal_runtime_projection",
+      "update_plan_runtime_projection",
+      "append_audit_event",
+      "commit"
+    ],
+    "staleResult": {
+      "outcome": "STALE_EVALUATION",
+      "goalCompletionDecisionStatus": null,
+      "completionAttemptPersisted": true,
+      "completionAttemptResult": "STALE_EVALUATION",
+      "completionDecisionCommitted": false,
+      "projectionModified": false,
+      "successfulAuditWritten": false
+    },
+    "externalExecutionInTransaction": false
+  },
+  "completionIdempotency": {
+    "durableRecord": "CompletionAttempt",
+    "requestReservationOccursBeforeDecisionReplay": true,
+    "requiredFields": [
+      "completionRequestId",
+      "workspaceId",
+      "goalVersionId",
+      "planVersionId",
+      "evaluationInputDigest"
+    ],
+    "databaseConstraint": "UNIQUE(workspaceId, completionRequestId)",
+    "sameRequestAndSameDigest": {
+      "result": "RETURN_EXISTING_COMPLETION_ATTEMPT_AND_DECISION_IF_PRESENT",
+      "rerunEvaluator": false,
+      "rewriteProjection": false,
+      "duplicateAudit": false
+    },
+    "sameRequestAndDifferentDigest": {
+      "errorCode": "COMPLETION_REQUEST_CONFLICT",
+      "decisionWritten": false,
+      "projectionModified": false
+    },
+    "casStale": {
+      "attemptTerminates": true,
+      "attemptPersisted": true,
+      "attemptResult": "STALE_EVALUATION",
+      "decisionId": null,
+      "retryRequiresNewCompletionRequestId": true,
+      "completeDecisionWritten": false,
+      "projectionModified": false
+    }
+  },
+  "legacyPolicy": {
+    "activeGoalRef": {
+      "preserved": true,
+      "canonicalForG2": false,
+      "automaticGoalVersionInference": false
+    },
+    "legacyEvidence": {
+      "classification": "LEGACY_EVIDENCE_CANDIDATE",
+      "automaticCriterionPass": false,
+      "manualLinkRequired": true,
+      "strictAdapterRequired": true,
+      "freshVerificationRequired": true
+    },
+    "markdownIntake": {
+      "advisoryAdapterOnly": true,
+      "authorityEvidence": false,
+      "completionAuthority": false
+    }
+  },
+  "contractCompletionGate": {
+    "gate": "PL_GOAL_DRIVEN_EXECUTION_G2_CONTRACT_COMPLETION_GATE",
+    "passRequires": [
+      "goalVersion_and_goalBinding_authority_separation",
+      "activeGoalRef_compatibility_only_policy",
+      "goalBinding_expectedAuthorityRevision_CAS_transaction",
+      "planVersion_lifecycle_state_authority_is_plan_runtime_projection",
+      "goalVersion_planVersion_executionRun_transition_matrices",
+      "completionDecision_includes_CRITERIA_UNSATISFIED",
+      "strict_evidence_envelope_with_cloud_freshness_policy",
+      "verifier_registry_version_and_scope_binding",
+      "multiRepository_plan_repositoryBindings_model",
+      "singleRepository_executionRun_invariant",
+      "canonical_evaluationInputDigest",
+      "runtime_projection_revision_completion_CAS",
+      "completionAttempt_durable_unique_stale_semantics",
+      "completionDecision_and_completionAttempt_outcome_taxonomy_separation",
+      "completionRequestId_database_uniqueness_and_conflict_semantics",
+      "terminal_state_non_reopen_policy",
+      "g1_closeout_dependency_defined_as_verifiable_gate",
+      "s2b_blocker_marked_as_non_canonical_external_gate_state"
+    ],
+    "failIf": [
+      "markdown_is_treated_as_authority_evidence",
+      "activeGoalRef_is_used_as_G2_goal_identity",
+      "caller_can_set_or_extend_evidence_expiresAt",
+      "executionRun_crosses_repository_boundaries",
+      "blocked_or_retryable_is_mixed_into_goal_version_lifecycle",
+      "cas_failure_can_produce_complete",
+      "duplicate_completion_request_reruns_evaluator",
+      "implementation_schema_migration_or_runtime_wiring_starts_before_gate_pass"
+    ]
+  },
+  "implementationBoundary": {
+    "allowedBeforeG1Closeout": [
+      "strict_contract_artifact_review"
+    ],
+    "forbiddenBeforeG1Closeout": [
+      "schema_changes",
+      "prisma_migrations",
+      "API_changes",
+      "runtime_wiring",
+      "Desktop_changes",
+      "MCP_orchestrator_changes",
+      "verifier_execution",
+      "completion_evaluator_runtime"
+    ],
+    "commit": "NOT_AUTHORIZED",
+    "push": "NOT_AUTHORIZED",
+    "merge": "NOT_AUTHORIZED",
+    "deploy": "NOT_AUTHORIZED",
+    "productionMigration": "NOT_AUTHORIZED"
+  }
+}

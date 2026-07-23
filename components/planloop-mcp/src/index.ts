@@ -8,7 +8,9 @@ import { parseConfig } from "./config.js";
 import {
   buildSafeDeviceRepoMappingsOverview,
 } from "./deviceRepoMappings.js";
-import { createPolicyContext } from "./policy.js";
+import { createControlledPolicyContext, createPolicyContext } from "./policy.js";
+import { ControlledAuthorityError, parseCapabilityBearer } from "./controlledAuthority.js";
+import { HttpControlPlaneClient, type ControlPlaneClient } from "./controlPlaneClient.js";
 import {
   buildHealthPayload,
   buildStatusPayload,
@@ -309,10 +311,20 @@ function buildMcpServer(policyContext: Awaited<ReturnType<typeof createPolicyCon
   return server;
 }
 
+export interface ReadonlyAppDependencies {
+  controlPlaneClient?: ControlPlaneClient;
+}
+
 export function createReadonlyApp(
   policyContext: Awaited<ReturnType<typeof createPolicyContext>>,
+  dependencies: ReadonlyAppDependencies = {},
 ) {
   const { config } = policyContext;
+  const controlPlaneClient = dependencies.controlPlaneClient ?? (
+    config.controlPlaneUrl
+      ? new HttpControlPlaneClient(config.controlPlaneUrl, config.controlPlaneTimeoutMs)
+      : undefined
+  );
   const localhostHosts = ["127.0.0.1", "localhost", "[::1]"];
   const allowedHosts = [...new Set([...localhostHosts, ...config.allowedHosts])];
   const app = createMcpExpressApp({ host: config.host, allowedHosts });
@@ -362,30 +374,43 @@ export function createReadonlyApp(
   });
 
   app.post(config.mcpPath, async (req: Request, res: Response) => {
-    const server = buildMcpServer(policyContext);
-    const transport = new StreamableHTTPServerTransport({
-      sessionIdGenerator: undefined,
-    });
+    let requestPolicyContext = policyContext;
 
     try {
+      if (config.controlledMode) {
+        if (!controlPlaneClient) {
+          throw new ControlledAuthorityError("CONTROL_PLANE_UNAVAILABLE", "Control authority is unavailable.", 503);
+        }
+        const capability = parseCapabilityBearer(req.headers);
+        const authority = await controlPlaneClient.introspectCapability(capability);
+        requestPolicyContext = await createControlledPolicyContext(config, authority);
+      }
+
+      const server = buildMcpServer(requestPolicyContext);
+      const transport = new StreamableHTTPServerTransport({
+        sessionIdGenerator: undefined,
+      });
       await server.connect(transport);
       await transport.handleRequest(req, res, req.body);
-    } catch (error) {
-      if (!res.headersSent) {
-        res.status(500).json({
-          jsonrpc: "2.0",
-          error: {
-            code: -32603,
-            message: error instanceof Error ? error.message : "Internal server error",
-          },
-          id: null,
-        });
-      }
-    } finally {
       res.on("close", () => {
         void transport.close();
         void server.close();
       });
+    } catch (error) {
+      if (!res.headersSent) {
+        if (error instanceof ControlledAuthorityError) {
+          res.status(error.httpStatus).json({ error: error.code });
+        } else {
+          res.status(500).json({
+            jsonrpc: "2.0",
+            error: {
+              code: -32603,
+              message: "Internal server error",
+            },
+            id: null,
+          });
+        }
+      }
     }
   });
 

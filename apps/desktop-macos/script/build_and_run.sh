@@ -109,24 +109,20 @@ compile_with_swiftc_fallback() {
   local sdk_path
   sdk_path="${PLANLOOP_MACOS_SDK:-$(xcrun --sdk macosx26.5 --show-sdk-path 2>/dev/null || xcrun --sdk macosx --show-sdk-path)}"
   local module_cache="${TMPDIR:-/tmp}/planloop-desktop-swift-module-cache"
+  local source
+  local swift_sources=()
   mkdir -p "$module_cache"
+
+  while IFS= read -r source; do
+    swift_sources+=("$source")
+  done < <(find "$ROOT_DIR/Sources/PlanLoopDesktop" -type f -name '*.swift' -print | sort)
+  [[ "${#swift_sources[@]}" -gt 0 ]] || { echo "No Desktop Swift sources found for direct swiftc fallback." >&2; exit 1; }
 
   swiftc \
     -sdk "$sdk_path" \
     -module-cache-path "$module_cache" \
     -o "$APP_BINARY" \
-    "$ROOT_DIR/Sources/PlanLoopDesktop/App/PlanLoopDesktopApp.swift" \
-    "$ROOT_DIR/Sources/PlanLoopDesktop/Models/AppModels.swift" \
-    "$ROOT_DIR/Sources/PlanLoopDesktop/Services/BundleRuntimeLocator.swift" \
-    "$ROOT_DIR/Sources/PlanLoopDesktop/Services/CloudflareTunnelService.swift" \
-    "$ROOT_DIR/Sources/PlanLoopDesktop/Services/EphemeralTokenFileStore.swift" \
-    "$ROOT_DIR/Sources/PlanLoopDesktop/Services/KeychainStore.swift" \
-    "$ROOT_DIR/Sources/PlanLoopDesktop/Services/ManagedProcess.swift" \
-    "$ROOT_DIR/Sources/PlanLoopDesktop/Services/PlanLoopRuntimeService.swift" \
-    "$ROOT_DIR/Sources/PlanLoopDesktop/Services/RuntimeCommandBuilder.swift" \
-    "$ROOT_DIR/Sources/PlanLoopDesktop/Stores/DesktopStore.swift" \
-    "$ROOT_DIR/Sources/PlanLoopDesktop/Views/ContentView.swift" \
-    "$ROOT_DIR/Sources/PlanLoopDesktop/Views/SettingsView.swift" \
+    "${swift_sources[@]}" \
     -framework SwiftUI \
     -framework AppKit \
     -framework Security

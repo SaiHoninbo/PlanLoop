@@ -2,7 +2,9 @@ import type { Dirent, Stats } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { Minimatch } from "minimatch";
+import type { ControlAuthoritySnapshot } from "@planloop/shared-contracts";
 import type { AppConfig } from "./config.js";
+import { loadDeviceRepoMappings } from "./deviceRepoMappings.js";
 import type { ErrorEnvelope, WarningEnvelope } from "./types.js";
 
 const DENY_PATTERNS = [
@@ -36,7 +38,7 @@ export class PolicyError extends Error {
 
 export interface PolicyContext {
   config: AppConfig;
-  serverMode: "readonly";
+  serverMode: "readonly" | "controlled_readonly";
   rootPath: string;
   rootRealPath: string;
   rootExists: boolean;
@@ -46,6 +48,7 @@ export interface PolicyContext {
   denyMatchers: Minimatch[];
   roots: RootPolicyContext[];
   rootByAlias: Map<string, RootPolicyContext>;
+  authority?: ControlAuthoritySnapshot;
 }
 
 export interface RootPolicyContext {
@@ -110,7 +113,7 @@ export async function createPolicyContext(config: AppConfig): Promise<PolicyCont
 
   return {
     config,
-    serverMode: "readonly",
+    serverMode: config.controlledMode ? "controlled_readonly" : "readonly",
     rootPath: primaryRoot.rootPath,
     rootRealPath: primaryRoot.rootRealPath,
     rootExists: true,
@@ -128,6 +131,55 @@ export async function createPolicyContext(config: AppConfig): Promise<PolicyCont
         }),
     ),
   };
+}
+
+export async function createControlledPolicyContext(
+  config: AppConfig,
+  authority: ControlAuthoritySnapshot,
+): Promise<PolicyContext> {
+  if (!config.controlledMode) {
+    throw new PolicyError("CONTROLLED_MODE_REQUIRED", "Controlled mode is not enabled.");
+  }
+  if (!config.deviceRepoMappingsFile) {
+    throw new PolicyError("REPOSITORY_SELECTION_REQUIRED", "No device repository mapping is configured.");
+  }
+  if (Date.parse(authority.expiresAt) <= Date.now()) {
+    throw new PolicyError("CAPABILITY_EXPIRED", "Readonly capability has expired.");
+  }
+
+  const loaded = await loadDeviceRepoMappings(config.deviceRepoMappingsFile);
+  if (!loaded.ok) {
+    throw new PolicyError("REPOSITORY_MAPPING_UNAVAILABLE", "Bound repository mapping could not be loaded.");
+  }
+
+  const matches = loaded.mappings.filter(mapping =>
+    mapping.deviceId === authority.deviceId &&
+    mapping.workspaceId === authority.workspaceId &&
+    mapping.logicalRepoId === authority.repositoryId,
+  );
+  const activeMatches = matches.filter(mapping => {
+    const summary = loaded.summaries.find(candidate => candidate.alias === mapping.alias);
+    return mapping.status === "ACTIVE" && summary?.status === "ACTIVE";
+  });
+  if (matches.length === 0) {
+    throw new PolicyError("REPOSITORY_CONTEXT_REQUIRED", "No local mapping matches the authorized repository.");
+  }
+  if (matches.length !== 1 || activeMatches.length !== 1) {
+    throw new PolicyError("REPOSITORY_MAPPING_AMBIGUOUS", "Authorized repository mapping is not unique and active.");
+  }
+
+  const mapping = activeMatches[0];
+  const scopedConfig: AppConfig = {
+    ...config,
+    root: mapping.absolutePath,
+    rootLabel: "BOUND_REPOSITORY",
+    roots: [{ alias: "bound", path: mapping.absolutePath, rootLabel: "BOUND_REPOSITORY" }],
+    explicitConfiguredRoots: [{ alias: "bound", path: mapping.absolutePath, rootLabel: "BOUND_REPOSITORY" }],
+    activeStartupRoots: [{ alias: "bound", path: mapping.absolutePath, rootLabel: "BOUND_REPOSITORY" }],
+    controlledMode: true,
+  };
+  const context = await createPolicyContext(scopedConfig);
+  return { ...context, serverMode: "controlled_readonly", authority };
 }
 
 export function normalizeRelativePath(input: string): string {
@@ -176,7 +228,7 @@ export async function resolvePath(
 }
 
 export function isMultiRoot(context: PolicyContext): boolean {
-  return context.roots.length > 1;
+  return context.serverMode !== "controlled_readonly" && context.roots.length > 1;
 }
 
 export function formatScopedPath(

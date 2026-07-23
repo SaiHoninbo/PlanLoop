@@ -1,0 +1,42 @@
+[
+  {
+    "file": "planloop-apple-idle-orbit-transparent.gif",
+    "size": [
+      320,
+      320
+    ],
+    "frames_requested": 30,
+    "duration_ms": 40,
+    "loop": true,
+    "center_motion": "locked",
+    "particle_count": 70
+  },
+  {
+    "file": "planloop-apple-press-radial-transparent.gif",
+    "size": [
+      320,
+      320
+    ],
+    "frames_requested": 20,
+    "duration_ms": 40,
+    "loop": false,
+    "center_motion": "press-rebound",
+    "particle_count": 112
+  },
+  {
+    "file": "planloop-apple-logo-transparent.png",
+    "role": "static-transparent-logo"
+  },
+  {
+    "file": "planloop-apple-idle-particles-transparent.gif",
+    "role": "idle-particles-only",
+    "loop": true,
+    "particle_count": 70
+  },
+  {
+    "file": "planloop-apple-press-particles-transparent.gif",
+    "role": "press-particles-only",
+    "loop": false,
+    "particle_count": 112
+  }
+]

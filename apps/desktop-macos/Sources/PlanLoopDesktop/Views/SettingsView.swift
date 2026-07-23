@@ -35,6 +35,50 @@ struct SettingsView: View {
                 Button("開啟 GPT Web") { store.openGPTWebSettings() }
             }
 
+            Section("Desktop Identity Lifecycle") {
+                Text("OAuth、device enrollment、Cloud session 與 heartbeat 由 Desktop lifecycle 串接；device ID 與 session ID 只接受 Cloud 回應，不由人工作業輸入。")
+                    .foregroundStyle(.secondary)
+                TextField("Cloud base URL（HTTPS）", text: $store.configuration.cloudBaseURL)
+                    .textFieldStyle(.roundedBorder)
+                TextField("Organization slug", text: $store.configuration.organizationSlug)
+                    .textFieldStyle(.roundedBorder)
+                TextField("Organization ID", text: $store.configuration.organizationId)
+                    .textFieldStyle(.roundedBorder)
+                TextField("Workspace ID", text: $store.configuration.workspaceId)
+                    .textFieldStyle(.roundedBorder)
+                TextField("Membership ID", text: $store.configuration.membershipId)
+                    .textFieldStyle(.roundedBorder)
+                TextField("Project ref", text: $store.configuration.projectRef)
+                    .textFieldStyle(.roundedBorder)
+                StatusLine(
+                    label: "identity",
+                    value: store.identityLifecycleService.snapshot.state.title,
+                    tint: store.identityLifecycleService.snapshot.state == .active ? .green : .orange,
+                )
+                HStack {
+                    Button("登入並建立 authority") { store.startIdentityLifecycle() }
+                    Button("登出並停止 authority", role: .destructive) { store.signOutIdentity() }
+                        .buttonStyle(.bordered)
+                }
+                Text(store.identityLifecycleService.snapshot.message)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Text("Cloud response 未確認 ACTIVE 前，heartbeat 與 broker 都保持停止；IPC caller 不能切換 Desktop 綁定的 session。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section("Desktop Authority Broker") {
+                StatusLine(
+                    label: "broker",
+                    value: store.authorityBrokerService.snapshot.state.title,
+                    tint: store.authorityBrokerService.snapshot.state == .ready ? .green : .orange,
+                )
+                Text(store.authorityBrokerService.snapshot.message)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
             Section("安全邊界") {
                 Label("Local MCP runtime 只提供 readonly filesystem tools", systemImage: "checkmark.shield")
                 Label("Cloudflare Tunnel 是 reachability layer，不是 authorization proof", systemImage: "checkmark.shield")

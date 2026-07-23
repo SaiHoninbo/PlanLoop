@@ -24,6 +24,8 @@ const human = {
   subject: "user-1",
   normalizedIssuer: "https://idp.example",
   organizationId: "org-1",
+  membershipId: "membership-1",
+  membershipActive: true,
   providerBindingId: "binding-1",
   tenantClaimValue: null,
   claims: {},
@@ -48,11 +50,13 @@ async function setup() {
     id: deviceId,
     organizationId: "org-1",
     workspaceId: "workspace-1",
+    membershipId: "membership-1",
     publicKeyPem: keyPair.publicKey.export({ type: "spki", format: "pem" }).toString(),
     status: "ACTIVE",
     lastHeartbeatAt: null,
   });
   const store = new InMemoryControlPlaneStore();
+  store.addMembership("membership-1");
   const repositoryId = randomUUID();
   store.addRepository({
     id: repositoryId,
@@ -63,9 +67,11 @@ async function setup() {
     normalizedRemoteIdentity: null,
     status: "ACTIVE",
   });
+  store.addMembershipRepositoryAssignment("membership-1", repositoryId);
   const session = await createControlSession(human, {
     workspaceId: "workspace-1",
     deviceId,
+    membershipId: "membership-1",
     projectRef: "project_ref-01",
   }, store, devices);
   await bindRepository(session.id, repositoryId, store);

@@ -36,6 +36,7 @@ export interface AuthoritySnapshotState {
   device: DeviceRecord | null;
   session: ControlSessionRecord | null;
   repository: LogicalRepositoryRecord | null;
+  authorityBindingValid: boolean;
 }
 
 export interface AuthoritySnapshotStore {
@@ -71,7 +72,13 @@ export class InMemoryAuthoritySnapshotStore implements AuthoritySnapshotStore {
       const repository = session?.repositoryId
         ? await this.controlPlane.getRepository(session.repositoryId)
         : null;
-      return { device, session, repository };
+      const authorityBindingValid = Boolean(
+        session?.membershipId &&
+        device?.membershipId === session.membershipId &&
+        session.repositoryId &&
+        await this.controlPlane.isRepositoryAssignedToMembership(session.membershipId, session.repositoryId, session.workspaceId),
+      );
+      return { device, session, repository, authorityBindingValid };
     } catch (error) {
       this.consumedNonces.delete(nonceKey);
       throw error;
@@ -109,8 +116,8 @@ function parseRequest(input: unknown): AuthoritySnapshotRequest {
   }
 }
 
-function isIdentityComplete(session: ControlSessionRecord, repository: LogicalRepositoryRecord | null): boolean {
-  if (!session.projectRef || !session.activeGoalRef || !repository || repository.status !== "ACTIVE") return false;
+function isIdentityComplete(session: ControlSessionRecord, repository: LogicalRepositoryRecord | null, authorityBindingValid: boolean): boolean {
+  if (!session.membershipId || !session.projectRef || !session.activeGoalRef || !repository || repository.status !== "ACTIVE" || !authorityBindingValid) return false;
   try {
     parseProjectRef(session.projectRef);
     return true;
@@ -206,7 +213,7 @@ export async function issueAuthoritySnapshot(
     throw new CloudDomainError("DEVICE_SESSION_BINDING_MISMATCH", "device is not bound to the authority session", 401);
   }
 
-  const identityComplete = isIdentityComplete(state.session, state.repository);
+  const identityComplete = isIdentityComplete(state.session, state.repository, state.authorityBindingValid);
   const revisionMismatch = request.expectedAuthorityRevision !== null && request.expectedAuthorityRevision !== state.session.authorityRevision;
   const active = state.session.status === "ACTIVE" && state.device.status === "ACTIVE" && identityComplete && !revisionMismatch;
 

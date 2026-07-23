@@ -1,0 +1,464 @@
+artifact: PL_CONTROL_PLANE_G1_S2B_DUAL_LANE_VERIFICATION_HANDOFF_V1
+artifact_version: 1
+artifact_status: CANONICAL_CLOSEOUT_PASS
+
+goal_id: PL_CONTROL_PLANE_G1
+plan_version: PL_CONTROL_PLANE_MASTER_PLAN_V1_4
+current_slice: S2B_DESKTOP_AUTHORITY_BROKER_VERIFICATION
+target_repo:
+  canonical_path: /Users/md/Antigravity MD/PlanLoop
+  remote: https://github.com/SaiHoninbo/PlanLoop.git
+  base_commit_at_handoff: 75aea88b54135637866b62606ee49b3f47570698
+  command_working_directory: apps/desktop-macos
+  execution_from_repo_root_without_explicit_chdir: BLOCKED
+
+authorization:
+  create_this_handoff: AUTHORIZED
+  modify_s2b_source: AUTHORIZED_FOR_DECLARED_S2B_REPAIRS
+  modify_g1_contract: NOT_AUTHORIZED
+  modify_build_script: NOT_AUTHORIZED
+  modify_schema: NOT_AUTHORIZED
+  modify_migration: NOT_AUTHORIZED
+  add_dmg_slice: NOT_AUTHORIZED
+  commit: NOT_AUTHORIZED
+  push: NOT_AUTHORIZED
+  merge: NOT_AUTHORIZED
+  deploy: NOT_AUTHORIZED
+
+verification_authority:
+  local_lane: SUPPORTING_EVIDENCE_ONLY
+  canonical_lane: S2B_ACCEPTANCE_AUTHORITY
+  local_full_xcode_required: false
+  canonical_full_xcode_required: false
+  canonical_runner: COMPATIBLE_LOCAL_MAC_OR_REMOTE_MAC_OR_CI
+
+repair_gate:
+  gate: S2B_MANAGED_PROCESS_SWIFT6_CONCURRENCY_REPAIR
+  status: SOURCE_AND_TEST_REPAIR_COMPLETE
+  allowed_files:
+    - apps/desktop-macos/Sources/PlanLoopDesktop/Services/ManagedProcess.swift
+    - apps/desktop-macos/Tests/PlanLoopDesktopTests/ManagedProcessTests.swift
+  intent:
+    - make_on_output_callback_main_actor_isolated_and_sendable
+    - make_on_exit_callback_main_actor_isolated_and_sendable
+    - retain_main_actor_callback_delivery
+    - preserve_output_truncation
+    - preserve_termination_cleanup
+  forbidden:
+    - unchecked_sendable_escape
+    - removing_main_actor_isolation
+    - changing_process_lifecycle_semantics
+    - modifying_callers_without_a_new_compile_blocker
+    - modifying_build_script_or_package_manifest
+  verification:
+    swift_build: PASS
+    swift_test: PASS_26_OF_26_AFTER_SWIFT_TESTING_MIGRATION
+    swift_testing_viability_probe: PASS_STANDALONE_SWIFT_6_3_3
+    app_packaging: PASS_ISOLATED_CLEAN_WORKSPACE
+    codesign_verification: PASS
+    sigpipe_repair: PASS
+
+additional_repair_gates:
+  - gate: S2B_XCTEST_TO_SWIFT_TESTING_MIGRATION
+    status: COMPLETE
+    allowed_files:
+      - apps/desktop-macos/Tests/PlanLoopDesktopTests/AuthorityBrokerServiceTests.swift
+      - apps/desktop-macos/Tests/PlanLoopDesktopTests/AuthorityBrokerSocketTests.swift
+      - apps/desktop-macos/Tests/PlanLoopDesktopTests/AuthoritySnapshotCloudClientTests.swift
+      - apps/desktop-macos/Tests/PlanLoopDesktopTests/AuthoritySnapshotContractTests.swift
+      - apps/desktop-macos/Tests/PlanLoopDesktopTests/EphemeralTokenFileStoreTests.swift
+      - apps/desktop-macos/Tests/PlanLoopDesktopTests/ManagedProcessTests.swift
+      - apps/desktop-macos/Tests/PlanLoopDesktopTests/OAuthPKCEClientTests.swift
+      - apps/desktop-macos/Tests/PlanLoopDesktopTests/ProviderContractV11Tests.swift
+      - apps/desktop-macos/Tests/PlanLoopDesktopTests/RuntimeCommandBuilderTests.swift
+    import_xctest_remaining: 0
+    import_testing_files: 9
+    production_behavior_change: FORBIDDEN
+  - gate: S2B_AUTHORITY_BROKER_SOCKET_SIGPIPE_REPAIR
+    status: COMPLETE
+    allowed_files:
+      - apps/desktop-macos/Sources/PlanLoopDesktop/Services/AuthorityBrokerSocket.swift
+    accepted_client_option: SO_NOSIGPIPE
+    epipe_behavior: SAFE_RETURN
+    process_wide_sigpipe_ignore: FORBIDDEN
+    protocol_or_schema_changed: false
+
+packaging_precondition:
+  status: RESOLVED_IN_ISOLATED_CLEAN_WORKSPACE
+  inventory_root: components/planloop-mcp
+  tracked_modified_files:
+    - components/planloop-mcp/package-lock.json
+    - components/planloop-mcp/package.json
+    - components/planloop-mcp/src/config.ts
+    - components/planloop-mcp/src/index.ts
+    - components/planloop-mcp/src/policy.ts
+    - components/planloop-mcp/src/status.ts
+  untracked_files:
+    - components/planloop-mcp/docs/control-plane-s1.md
+    - components/planloop-mcp/src/controlPlaneClient.ts
+    - components/planloop-mcp/src/controlledAuthority.ts
+    - components/planloop-mcp/tests/controlPlaneClient.test.ts
+    - components/planloop-mcp/tests/controlledAuthority.test.ts
+  user_changes_preserved: true
+  isolated_workspace: /private/tmp/planloop-s2b-clean.OxwuMj
+  isolated_workspace_head: 75aea88b54135637866b62606ee49b3f47570698
+  isolated_packaging_evidence: docs/PL_CONTROL_PLANE_G1_S2B_SUPPORTING_EVIDENCE_V1.yaml
+  forbidden_remediation:
+    - restore_user_changes
+    - weaken_dirty_guard
+  required_remediation:
+    - clean_execution_workspace
+    - or_complete_content_addressed_source_snapshot
+
+local_lane:
+  status: SUPPORTING_EVIDENCE_COMPLETE_NON_AUTHORITATIVE
+  consumes_third_verification_attempt: false
+  may_validate:
+    - production_source_compilation
+    - app_bundle_packaging
+    - local_launch_smoke
+    - packaging_script_syntax
+    - production_source_inventory
+  may_not:
+    - close_s2b
+    - consume_third_verification_attempt
+    - replace_canonical_swiftpm_build
+    - replace_canonical_swiftpm_test
+  commands:
+    - command_ref: LOCAL_SCRIPT_SYNTAX
+      command: bash -n script/build_and_run.sh
+      expected: exit_0
+    - command_ref: LOCAL_APP_PACKAGE
+      command: ./script/build_and_run.sh --package
+      expected: apps/desktop-macos/dist/PlanLoop Desktop.app_exists
+    - command_ref: LOCAL_LAUNCH_SMOKE
+      command: /usr/bin/open -n "/private/tmp/planloop-s2b-clean.OxwuMj/apps/desktop-macos/dist/PlanLoop Desktop.app"
+      expected: process_launches_successfully
+      rebuild: FORBIDDEN
+      digest_before_and_after: REQUIRED
+      optional: false
+  launch_verification:
+    status: PASS_SAME_APP_NO_REBUILD
+    artifact: /private/tmp/planloop-s2b-clean.OxwuMj/apps/desktop-macos/dist/PlanLoop Desktop.app
+    process_name: PlanLoopDesktop
+    process_observed: true
+    immediate_crash: false
+    digest_before_launch: 073f16edb3067aa2f60c1c39d8ed216e0584108a4a180d13697ac36a54861cba
+    digest_after_launch: 073f16edb3067aa2f60c1c39d8ed216e0584108a4a180d13697ac36a54861cba
+    digest_unchanged: true
+    rebuild: false
+    authority: SUPPORTING_EVIDENCE_ONLY
+  fallback_policy:
+    swiftpm_failure: use_existing_swiftc_plus_macos_sdk_fallback
+    fallback_is_release_authority: false
+    fallback_must_not_modify_source: true
+  output:
+    app_bundle: apps/desktop-macos/dist/PlanLoop Desktop.app
+    isolated_app_bundle: /private/tmp/planloop-s2b-clean.OxwuMj/apps/desktop-macos/dist/PlanLoop Desktop.app
+    isolated_app_bundle_sha256: 073f16edb3067aa2f60c1c39d8ed216e0584108a4a180d13697ac36a54861cba
+    isolated_executable_sha256: 6c67d8331e8dd63f3f59f12d8f97b7f2e541afe9dbe9d66ad359c58d9d0d766b
+    dmg: OUT_OF_SCOPE
+
+canonical_runner_preflight:
+  consumes_third_verification_attempt: false
+  command_working_directory: apps/desktop-macos
+  execution_from_repo_root_without_explicit_chdir: BLOCKED
+  required_before_gate_b:
+    compatible_swiftpm_loadable: true
+    source_identity_reproducible: true
+    required_secrets_and_runner_available: true
+    clean_execution_workspace: true
+    target_repo_identity_verified: true
+    no_forbidden_scope_changes: true
+  commands:
+    - command_ref: CANONICAL_SWIFT_VERSION
+      command: swift --version
+      records:
+        - swift_compiler_version
+        - target_triple
+    - command_ref: CANONICAL_SDK_VERSION
+      command: xcrun --sdk macosx --show-sdk-version
+      records:
+        - macos_sdk_version
+    - command_ref: CANONICAL_SWIFTPM_LOADABILITY
+      command: swift package --version
+      expected: exit_0_and_version_recorded
+      failure: BLOCKED_SWIFTPM_UNLOADABLE
+    - command_ref: CANONICAL_SOURCE_IDENTITY
+      command: verify_source_identity_manifest
+      expected: exact_manifest_and_aggregate_digest_match
+    - command_ref: CANONICAL_WORKSPACE_CLEAN
+      command: verify_clean_execution_workspace
+      expected: no_untracked_or_uncommitted_changes_outside_declared_snapshot
+  runner_identity:
+    required_fields:
+      - runner_id
+      - environment_type
+      - architecture
+      - macos_version
+      - developer_directory
+      - swift_compiler_version
+      - macos_sdk_version
+      - swiftpm_version
+      - toolchain_identity_digest
+    unrecorded_pinned_identity: BLOCKED
+    global_xcode_select_switch: FORBIDDEN
+  required_secret_policy:
+    secret_values_in_artifact: FORBIDDEN
+    secret_values_in_logs: FORBIDDEN
+    required_secret_refs: record_named_refs_only_at_runner_preflight
+    missing_required_secret: BLOCKED
+  graphical_session:
+    logged_in_user_session: required
+    window_server_available: required
+    app_launch_capable: required
+    failure_consumes_attempt: false
+
+source_identity:
+  base_commit: required
+  implementation_snapshot_digest: required
+  accepted_inputs:
+    - COMMITTED_IMPLEMENTATION_COMMIT
+    - COMPLETE_CONTENT_ADDRESSED_SOURCE_SNAPSHOT
+  forbidden_inputs:
+    - DIRTY_WORKTREE_WITHOUT_SNAPSHOT
+    - CHECKOUT_MAIN_ONLY
+    - INFERRED_LOCAL_CHANGES
+    - PARTIAL_PATCH_WITHOUT_MANIFEST
+  implementation_snapshot:
+    status: CAPTURED_CANONICALLY_VERIFIED_SNAPSHOT
+    required_fields:
+      - base_commit
+      - included_files_manifest
+      - deleted_files_manifest
+      - file_sha256_map
+      - aggregate_digest
+      - creation_method
+      - source_scope
+    creation_method:
+      accepted:
+        - COMMITTED_IMPLEMENTATION_COMMIT
+        - CONTENT_ADDRESSED_ARCHIVE_WITH_MANIFEST
+      rejected:
+        - UNMANIFESTED_PATCH
+        - PARTIAL_FILE_COPY
+        - MANUAL_UNTRACKED_SELECTION
+    digest_policy:
+      file_digest: SHA256
+      aggregate_digest: canonical_sorted_path_and_file_digest_manifest
+      manifest_mutation_after_capture: BLOCKED
+    aggregate_digest: 3c450f194dfa5f8b3aca2951d2074722c1f9b6c9b0f7408869f671aab20686d5
+    excluded_from_snapshot:
+      - .swift-version
+      - components/planloop-mcp/**
+      - apps/desktop-macos/.build/**
+      - apps/desktop-macos/dist/**
+
+source_scope:
+  repository_root: /Users/md/Antigravity MD/PlanLoop
+  allowed_paths:
+    - apps/desktop-macos/Sources/PlanLoopDesktop/Models/AppModels.swift
+    - apps/desktop-macos/Sources/PlanLoopDesktop/Stores/DesktopStore.swift
+    - apps/desktop-macos/Sources/PlanLoopDesktop/Views/ContentView.swift
+    - apps/desktop-macos/Sources/PlanLoopDesktop/Views/SettingsView.swift
+    - apps/desktop-macos/Sources/PlanLoopDesktop/Services/AuthorityBrokerProtocol.swift
+    - apps/desktop-macos/Sources/PlanLoopDesktop/Services/AuthorityBrokerService.swift
+    - apps/desktop-macos/Sources/PlanLoopDesktop/Services/AuthorityBrokerSocket.swift
+    - apps/desktop-macos/Sources/PlanLoopDesktop/Services/AuthoritySnapshotCloudClient.swift
+    - apps/desktop-macos/Sources/PlanLoopDesktop/Services/AuthoritySnapshotContract.swift
+    - apps/desktop-macos/Sources/PlanLoopDesktop/Services/ManagedProcess.swift
+    - apps/desktop-macos/Tests/PlanLoopDesktopTests/AuthorityBrokerServiceTests.swift
+    - apps/desktop-macos/Tests/PlanLoopDesktopTests/AuthorityBrokerSocketTests.swift
+    - apps/desktop-macos/Tests/PlanLoopDesktopTests/AuthoritySnapshotCloudClientTests.swift
+    - apps/desktop-macos/Tests/PlanLoopDesktopTests/AuthoritySnapshotContractTests.swift
+    - apps/desktop-macos/Tests/PlanLoopDesktopTests/EphemeralTokenFileStoreTests.swift
+    - apps/desktop-macos/Tests/PlanLoopDesktopTests/ManagedProcessTests.swift
+    - apps/desktop-macos/Tests/PlanLoopDesktopTests/OAuthPKCEClientTests.swift
+    - apps/desktop-macos/Tests/PlanLoopDesktopTests/ProviderContractV11Tests.swift
+    - apps/desktop-macos/Tests/PlanLoopDesktopTests/RuntimeCommandBuilderTests.swift
+    - apps/desktop-macos/script/build_and_run.sh
+  manifest_policy:
+    every_included_file_must_be_listed: true
+    every_deleted_file_must_be_listed: true
+    unlisted_file: BLOCKED
+    inferred_file: BLOCKED
+  forbidden_scope:
+    - apps/cloud/**
+    - packages/shared-contracts/**
+    - components/planloop-mcp/**
+    - apps/browser-extension/**
+    - apps/desktop-macos/Package.swift
+    - docs/PL_GOAL_DRIVEN_EXECUTION_G2_CONTRACT_V1.json
+    - any_path_outside_target_repo
+
+canonical_gate_b:
+  starts_at: FIRST_CANONICAL_BUILD_OR_TEST_COMMAND
+  consumes_third_verification_attempt: true
+  current_attempt_number: 8
+  current_result: PASS_ATTEMPT_8
+  preflight_commands_do_not_consume_attempt: true
+  command_working_directory: apps/desktop-macos
+  execution_from_repo_root_without_explicit_chdir: BLOCKED
+  swiftc_fallback: FORBIDDEN
+  required_build_provenance: SWIFTPM
+  fallback_marker:
+    exact_text: "SwiftPM unavailable; using direct swiftc fallback with the installed macOS SDK."
+    observed_result: S2B_NOT_ACCEPTED
+  commands:
+    - command_ref: CANONICAL_SWIFTPM_CLEAN
+      command: swift package clean
+      attempt_consumed: false
+    - command_ref: CANONICAL_SWIFT_BUILD
+      command: swift build
+      attempt_consumed: true
+      expected: exit_0
+    - command_ref: CANONICAL_SWIFT_TEST
+      command: swift test
+      attempt_consumed: true
+      expected: exit_0
+    - command_ref: CANONICAL_APP_PACKAGE
+      command: ./script/build_and_run.sh --package
+      attempt_consumed: true
+      expected:
+        - app_bundle_created_and_digest_recorded
+        - swiftpm_provenance_confirmed
+        - fallback_marker_absent
+    - command_ref: CANONICAL_APP_LAUNCH
+      command: /usr/bin/open -n "dist/PlanLoop Desktop.app"
+      superseded_handoff_command: ./script/build_and_run.sh --verify
+      launch_override: DIRECT_OPEN_EXISTING_PACKAGED_APP
+      attempt_consumed: true
+      expected:
+        - graphical_session_preflight_passed
+        - app_launches_and_process_is_observed
+  acceptance:
+    all_required_commands_exit_0: true
+    source_identity_matches: true
+    app_bundle_digest_recorded: true
+    launch_evidence_recorded: true
+    forbidden_scope_unchanged: true
+    swiftc_fallback_marker_absent: true
+  failure:
+    any_required_command_failure: S2B_NOT_ACCEPTED
+    attempt_is_consumed_after_gate_start: true
+    retry_requires_new_authorized_attempt: true
+
+evidence_contract:
+  artifact_type: S2B_DUAL_LANE_VERIFICATION_EVIDENCE
+  supporting_evidence_artifact: docs/PL_CONTROL_PLANE_G1_S2B_SUPPORTING_EVIDENCE_V1.yaml
+  canonical_closeout_artifact: docs/PL_CONTROL_PLANE_G1_S2B_CANONICAL_CLOSEOUT_EVIDENCE_V1.yaml
+  required_fields:
+    - artifact_version
+    - handoff_artifact
+    - goal_id
+    - plan_version
+    - lane
+    - runner_identity
+    - source_identity
+    - command_records
+    - output_artifacts
+    - result
+    - attempt_consumption
+    - blockers
+    - remaining_risks
+  command_record_required_fields:
+    - command_ref
+    - command_digest
+    - started_at
+    - completed_at
+    - exit_code
+    - stdout_digest
+    - stderr_digest
+  output_artifact_required_fields:
+    - artifact_ref
+    - path_relative_to_repo_or_runner
+    - sha256
+    - created_by_command_ref
+  secret_redaction: required
+  markdown_only_evidence: insufficient
+
+stop_conditions:
+  - swift_package_loadability_not_confirmed
+  - source_identity_not_reproducible
+  - base_commit_missing
+  - implementation_snapshot_digest_missing
+  - incomplete_source_manifest
+  - dirty_execution_workspace
+  - checkout_main_only
+  - partial_patch_without_manifest
+  - runner_identity_not_pinned
+  - required_secret_or_runner_missing
+  - target_repo_mismatch
+  - forbidden_scope_changed
+  - canonical_command_requests_unapproved_scope
+  - execution_from_repo_root_without_explicit_chdir
+  - canonical_packaging_uses_swiftc_fallback
+  - graphical_session_preflight_failed
+  - user_authorization_boundary_expanded
+
+third_verification_attempt:
+  local_lane:
+    consumes_attempt: false
+  canonical_runner_preflight:
+    consumes_attempt: false
+  canonical_gate_b_start:
+    consumes_attempt: true
+    start_boundary: FIRST_CANONICAL_BUILD_OR_TEST_COMMAND
+  historical_attempt_number: 3
+  historical_state: FAILED_CONSUMED
+  current_canonical_attempt_number: 8
+  current_canonical_result: PASS_ATTEMPT_8
+  current_state: CLOSED_BY_CANONICAL_ATTEMPT_8
+
+current_checkpoint:
+  s1: CLOSED_PASS
+  s2a: CLOSED_PASS_WITH_DB_ROLLOUT_GATE_OPEN
+  s2b_implementation: PRESENT
+  s2b_supporting_evidence: PASS_COMPLETE
+  s2b_acceptance: CLOSED_PASS
+  formal_state: S2B_CLOSED_PASS
+  gate_a: CLOSED_PASS_SWIFTPM_LOADABLE
+  gate_b: PASS_ATTEMPT_8
+  third_attempt: FAILED_CONSUMED
+  fourth_attempt: FAILED_CONSUMED
+  fifth_attempt: FAILED_CONSUMED
+  sixth_attempt: FAILED_CONSUMED
+  seventh_attempt: FAILED_CONSUMED
+  eighth_attempt: PASS_CONSUMED
+  g2_spec: FROZEN
+  g2_implementation: NOT_STARTED
+  implementation_readiness: G1_REMAINING_SLICE_READONLY_INVENTORY_PENDING
+
+review_status:
+  static_schema_review: PASS
+  static_reviewed_at: 2026-07-22
+  supporting_evidence_reconciliation: PASS
+  launch_verification: PASS_SUPPORTING_NO_REBUILD
+  canonical_runner_selected: true
+  canonical_verification_started: true
+  canonical_attempt_number: 8
+  canonical_gate_b: PASS_ATTEMPT_8
+  eighth_attempt_consumed: true
+  source_write_after_handoff_creation: true
+  bounded_repair_review: PASS_BUILD_TEST_PACKAGING_AND_CODESIGN
+  commit: NOT_AUTHORIZED
+  push: NOT_AUTHORIZED
+  merge: NOT_AUTHORIZED
+
+closeout:
+  result: PASS_S2B_CLOSEOUT_EVIDENCE_REVIEW
+  canonical_gate_b: PASS_ATTEMPT_8
+  s2b_acceptance: CLOSED_PASS
+  formal_state: S2B_CLOSED_PASS
+  canonical_closeout_artifact: docs/PL_CONTROL_PLANE_G1_S2B_CANONICAL_CLOSEOUT_EVIDENCE_V1.yaml
+  supporting_evidence_authority: SUPPORTING_EVIDENCE_ONLY
+  acceptance_authority: CANONICAL_CLOSEOUT_ARTIFACT
+  next_state: G1_REMAINING_SLICE_READONLY_INVENTORY_PENDING
+  prohibited_claims:
+    - G1_COMPLETED
+    - CLOUD_DB_ROLLOUT_COMPLETED
+    - G2_IMPLEMENTED
+    - DMG_OR_NOTARIZATION_COMPLETED
+    - DEPLOYMENT_COMPLETED
+  deploy: NOT_AUTHORIZED
+  dmg_slice: NOT_AUTHORIZED

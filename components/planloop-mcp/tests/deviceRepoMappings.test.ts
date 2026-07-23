@@ -159,6 +159,47 @@ test("rejects duplicate aliases", async () => {
   });
 });
 
+test("rejects duplicate logical mapping identities", async () => {
+  await withTempDir(async tempDir => {
+    const firstRepoPath = path.join(tempDir, "repo-a");
+    const secondRepoPath = path.join(tempDir, "repo-b");
+    const mappingsPath = path.join(tempDir, "mappings.json");
+    await fs.mkdir(firstRepoPath);
+    await fs.mkdir(secondRepoPath);
+    await writeMappingsFile(mappingsPath, {
+      schemaVersion: 1,
+      mappings: [
+        {
+          deviceId: "device-a",
+          workspaceId: "workspace-a",
+          logicalRepoId: "repo-a",
+          alias: "first",
+          absolutePath: firstRepoPath,
+          status: "ACTIVE",
+          updatedAt: "2026-07-10T12:00:00.000Z",
+        },
+        {
+          deviceId: "device-a",
+          workspaceId: "workspace-a",
+          logicalRepoId: "repo-a",
+          alias: "second",
+          absolutePath: secondRepoPath,
+          status: "ACTIVE",
+          updatedAt: "2026-07-10T12:00:00.000Z",
+        },
+      ],
+    });
+
+    const result = await loadDeviceRepoMappings(mappingsPath);
+
+    assert.deepEqual(result, {
+      ok: false,
+      errorCode: "INVALID_MAPPING_RECORD",
+      safeMessage: "Device repo mappings file contains duplicate logical mapping identities.",
+    });
+  });
+});
+
 test("missing path produces PATH_MISSING effective status", async () => {
   await withTempDir(async tempDir => {
     const missingRepoPath = path.join(tempDir, "missing");

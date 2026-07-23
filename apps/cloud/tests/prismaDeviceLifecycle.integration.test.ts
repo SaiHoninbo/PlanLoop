@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { generateKeyPairSync, randomUUID, sign, type KeyObject } from "node:crypto";
 import { PrismaClient } from "@prisma/client";
 import { canonicalDeviceProofBytes, canonicalHeartbeatBytes } from "@planloop/shared-contracts";
-import { enrollDevice, recordHeartbeat, type EnrollDeviceRequest, type HeartbeatRequest } from "../src/deviceService.js";
+import { approveEnrollmentRequest, enrollDevice, recordHeartbeat, requestDeviceEnrollment, type EnrollDeviceRequest, type HeartbeatRequest } from "../src/deviceService.js";
 import { PrismaDeviceStore } from "../src/stores/prismaDeviceStore.js";
 import { cleanupPrismaFixture, createPrismaFixture, type PrismaFixture } from "./helpers/prismaFixtures.js";
 
@@ -56,6 +56,8 @@ async function enrollOne(
     deviceId,
     organizationId: fixture.organizationId,
     workspaceId: fixture.workspaceId,
+    membershipId: fixture.membershipId,
+    idempotencyKey: `idempotency-${deviceId}`,
     challengeId: challenge.challengeId,
     nonce: challenge.nonce,
     issuedAt: new Date(now).toISOString(),
@@ -63,8 +65,9 @@ async function enrollOne(
     deviceKeySignature: "",
   };
   request.deviceKeySignature = signDeviceProof(key.privateKey, request);
-  const device = await enrollDevice({ ...fixture.identity, membershipActive: true, role: "workspace_owner", userId: humanUserId }, request, store, now);
-  return { device, request, key, challenge };
+  const pending = await requestDeviceEnrollment({ ...fixture.identity, membershipActive: true, membershipId: fixture.membershipId, role: "member", userId: humanUserId }, request, store, now);
+  const device = await approveEnrollmentRequest({ ...fixture.identity, membershipActive: true, role: "workspace_owner", userId: humanUserId }, { requestId: pending.request.id, organizationId: fixture.organizationId, workspaceId: fixture.workspaceId, now }, store, now);
+  return { device, request, enrollmentRequest: pending.request, key, challenge };
 }
 
 function heartbeatRequest(fixture: PrismaFixture, enrolled: Awaited<ReturnType<typeof enrollOne>>, nonce: string = randomUUID()): HeartbeatRequest {
@@ -144,36 +147,76 @@ describe.skipIf(!databaseUrl)("Prisma device lifecycle integration", () => {
     });
   });
 
-  it("enrollment_atomicity rolls back device and challenge consumption when enrollment audit linkage fails", async () => {
+  it("approval failure preserves the pending request and device without consuming the challenge", async () => {
     await withFixture(async (fixture, store) => {
       const deviceId = randomUUID();
       await expect(enrollOne(fixture, store, newDeviceKey(), deviceId, "not-a-valid-uuid")).rejects.toBeDefined();
-      expect(await db().device.findUnique({ where: { id: deviceId } })).toBeNull();
+      expect(await db().device.findUnique({ where: { id: deviceId } })).toMatchObject({ status: "PENDING", membershipId: null });
+      expect(await db().enrollmentRequest.findFirst({ where: { deviceId } })).toMatchObject({ status: "PENDING", membershipId: fixture.membershipId });
       expect((await db().enrollmentChallenge.findFirst({ where: { deviceId } }))?.consumedAt).toBeNull();
+      expect(await db().deviceEnrollment.count({ where: { deviceId } })).toBe(0);
     });
   });
 
   it("same_device_same_key_idempotency succeeds without replacing the key", async () => {
     await withFixture(async (fixture, store) => {
       const first = await enrollOne(fixture, store);
-      const second = await enrollOne(fixture, store, first.key, first.device.id);
+      const second = await requestDeviceEnrollment(
+        { ...fixture.identity, membershipActive: true, membershipId: fixture.membershipId, role: "member", userId: fixture.userId },
+        first.request,
+        store,
+        Date.now(),
+      );
       expect(second.device.id).toBe(first.device.id);
       expect(second.device.publicKeyHash).toBe(first.device.publicKeyHash);
+      expect(second.request.id).toBe(first.enrollmentRequest.id);
       expect((await db().device.count({ where: { id: first.device.id } }))).toBe(1);
     });
   });
 
-  it("challenge_single_use rejects a second enrollment attempt", async () => {
+  it("approved enrollment retry with the consumed original challenge is stable", async () => {
     await withFixture(async (fixture, store) => {
       const first = await enrollOne(fixture, store);
-      await expect(enrollDevice({ ...fixture.identity, membershipActive: true, role: "workspace_owner", userId: fixture.userId }, first.request, store)).rejects.toMatchObject({ code: "ENROLLMENT_CHALLENGE_INVALID" });
+      const retry = await requestDeviceEnrollment(
+        { ...fixture.identity, membershipActive: true, membershipId: fixture.membershipId, role: "member", userId: fixture.userId },
+        first.request,
+        store,
+        Date.now(),
+      );
+      const duplicateApproval = await approveEnrollmentRequest(
+        { ...fixture.identity, membershipActive: true, role: "workspace_owner", userId: fixture.userId },
+        { requestId: first.enrollmentRequest.id, organizationId: fixture.organizationId, workspaceId: fixture.workspaceId, now: Date.now() },
+        store,
+      );
+
+      expect(retry.request.id).toBe(first.enrollmentRequest.id);
+      expect(retry.device).toMatchObject({ id: first.device.id, status: "ACTIVE", membershipId: fixture.membershipId });
+      expect(duplicateApproval).toEqual(first.device);
+      expect(await db().deviceEnrollment.count({ where: { deviceId: first.device.id } })).toBe(1);
     });
   });
 
-  it("same_device_new_key_rejection rejects key replacement", async () => {
+  it("active device rejects a new idempotency request even with a consumed challenge", async () => {
     await withFixture(async (fixture, store) => {
       const first = await enrollOne(fixture, store);
-      await expect(enrollOne(fixture, store, newDeviceKey(), first.device.id)).rejects.toMatchObject({ code: "DEVICE_KEY_MISMATCH" });
+      await expect(enrollDevice(
+        { ...fixture.identity, membershipActive: true, membershipId: fixture.membershipId, role: "workspace_owner", userId: fixture.userId },
+        { ...first.request, idempotencyKey: `new-${first.device.id}` },
+        store,
+      )).rejects.toMatchObject({ code: "ACTIVE_DEVICE_REENROLLMENT_FORBIDDEN" });
+    });
+  });
+
+  it("same_idempotency_key_new_key_rejection rejects changed identity", async () => {
+    await withFixture(async (fixture, store) => {
+      const first = await enrollOne(fixture, store);
+      const replacementKey = newDeviceKey();
+      await expect(requestDeviceEnrollment(
+        { ...fixture.identity, membershipActive: true, membershipId: fixture.membershipId, role: "member", userId: fixture.userId },
+        { ...first.request, publicKeyPem: replacementKey.publicKeyPem, deviceKeySignature: "" },
+        store,
+        Date.now(),
+      )).rejects.toMatchObject({ code: "ENROLLMENT_IDEMPOTENCY_CONFLICT" });
     });
   });
 

@@ -15,6 +15,8 @@ const human = {
   subject: "user-1",
   normalizedIssuer: "https://idp.example",
   organizationId: "org-1",
+  membershipId: "membership-1",
+  membershipActive: true,
   providerBindingId: "binding-1",
   tenantClaimValue: null,
   claims: {},
@@ -27,6 +29,7 @@ async function devices(): Promise<InMemoryDeviceStore> {
     id: "device-1",
     organizationId: "org-1",
     workspaceId: "workspace-1",
+    membershipId: "membership-1",
     publicKeyPem: "pem",
     status: "ACTIVE",
     lastHeartbeatAt: null,
@@ -38,16 +41,19 @@ describe("S2A project identity and mutation audit", () => {
   it("requires a valid projectRef for new sessions and audits creation", async () => {
     const deviceStore = await devices();
     const store = new InMemoryControlPlaneStore();
+    store.addMembership("membership-1");
 
     await expect(createControlSession(human, {
       workspaceId: "workspace-1",
       deviceId: "device-1",
+      membershipId: "membership-1",
       projectRef: "https://invalid.example",
     }, store, deviceStore)).rejects.toMatchObject({ code: "INVALID_PROJECT_REF" });
 
     const session = await createControlSession(human, {
       workspaceId: "workspace-1",
       deviceId: "device-1",
+      membershipId: "membership-1",
       projectRef: "project_ref-01",
     }, store, deviceStore);
     expect(session.projectRef).toBe("project_ref-01");
@@ -60,11 +66,13 @@ describe("S2A project identity and mutation audit", () => {
   it("initializes a legacy null projectRef session exactly once with atomic authority changes", async () => {
     const deviceStore = await devices();
     const store = new InMemoryControlPlaneStore();
+    store.addMembership("membership-1");
     store.addLegacySession({
       id: "session-legacy",
       organizationId: "org-1",
       workspaceId: "workspace-1",
       deviceId: "device-1",
+      membershipId: "membership-1",
       projectRef: null,
       repositoryId: "repo-1",
       activeGoalRef: "goal-1",
@@ -82,6 +90,7 @@ describe("S2A project identity and mutation audit", () => {
       normalizedRemoteIdentity: null,
       status: "ACTIVE",
     });
+    store.addMembershipRepositoryAssignment("membership-1", "repo-1");
     const issued = await issueReadonlyCapability("session-legacy", {}, store);
 
     const initialized = await initializeProjectRef("session-legacy", "project_ref-01", "user-1", store);
@@ -97,11 +106,13 @@ describe("S2A project identity and mutation audit", () => {
 
   it("allows only one concurrent legacy projectRef initialization", async () => {
     const store = new InMemoryControlPlaneStore();
+    store.addMembership("membership-1");
     store.addLegacySession({
       id: "session-concurrent",
       organizationId: "org-1",
       workspaceId: "workspace-1",
       deviceId: "device-1",
+      membershipId: "membership-1",
       projectRef: null,
       repositoryId: null,
       activeGoalRef: null,
@@ -122,6 +133,7 @@ describe("S2A project identity and mutation audit", () => {
   it("audits repository, goal, and close mutations with actor identity", async () => {
     const deviceStore = await devices();
     const store = new InMemoryControlPlaneStore();
+    store.addMembership("membership-1");
     store.addRepository({
       id: "repo-1",
       organizationId: "org-1",
@@ -131,9 +143,11 @@ describe("S2A project identity and mutation audit", () => {
       normalizedRemoteIdentity: null,
       status: "ACTIVE",
     });
+    store.addMembershipRepositoryAssignment("membership-1", "repo-1");
     const session = await createControlSession(human, {
       workspaceId: "workspace-1",
       deviceId: "device-1",
+      membershipId: "membership-1",
       projectRef: "project_ref-01",
     }, store, deviceStore);
     await bindRepository(session.id, "repo-1", store, Date.now(), "user-1");

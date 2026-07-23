@@ -15,8 +15,8 @@ final class ManagedProcess {
         arguments: [String],
         environment: [String: String] = [:],
         currentDirectoryURL: URL? = nil,
-        onOutput: ((String) -> Void)? = nil,
-        onExit: ((Int32) -> Void)? = nil,
+        onOutput: (@MainActor @Sendable (String) -> Void)? = nil,
+        onExit: (@MainActor @Sendable (Int32) -> Void)? = nil,
     ) throws {
         guard !isRunning else { return }
 
@@ -43,10 +43,11 @@ final class ManagedProcess {
         }
 
         process.terminationHandler = { [weak self] process in
+            let terminationStatus = process.terminationStatus
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.outputPipe?.fileHandleForReading.readabilityHandler = nil
-                onExit?(process.terminationStatus)
+                onExit?(terminationStatus)
             }
         }
 

@@ -1,0 +1,177 @@
+artifact: PL_CONTROL_PLANE_G1_PHASE1_POLICY_ADDENDUM_V1
+artifact_version: 1
+artifact_status: CANONICAL_PHASE1_POLICY_ADDENDUM
+authority: HUMAN_APPROVED_G1_PHASE1_POLICY
+approval_provenance: CHAT_LEVEL_HUMAN_AUTHORITY_DECISION
+
+goal_id: PL_CONTROL_PLANE_G1
+plan_version: PL_CONTROL_PLANE_G1_REPLACEMENT_MASTER_PLAN_V1
+parent_authority: docs/PL_CONTROL_PLANE_G1_REPLACEMENT_MASTER_PLAN_V1.yaml
+implementation_status: NOT_EXECUTED
+formal_slice_name: NOT_ASSIGNED
+g1_closeout_status: NOT_PASSED
+
+scope:
+  purpose: DURABLE_G1_PHASE1_POLICY_AUTHORITY
+  policy_only: true
+  new_goal: false
+  replacement_plan_v2: false
+  implementation_authorized: false
+  schema_or_migration_authorized: false
+  build_test_db_external_operations_authorized: false
+
+employee_identity:
+  account_identity: User
+  authorization_principal: Membership
+  device_owner: Membership
+  multi_device_per_membership: ALLOWED
+  cross_membership_device_sharing: FORBIDDEN
+  device_transfer: REVOKE_AND_REENROLL
+  device_identity: PLANLOOP_DESKTOP_INSTALLATION_IDENTITY
+  scope_consistency:
+    organization_match: REQUIRED
+    workspace_match: REQUIRED
+    cross_workspace_owner_binding: FORBIDDEN
+  derived_owner_user_id:
+    allowed: true
+    replaces_owner_membership_id: false
+
+enrollment_and_approval:
+  request_states:
+    - PENDING
+    - APPROVED
+    - REJECTED
+    - EXPIRED
+    - CANCELLED
+  device_states:
+    - PENDING
+    - ACTIVE
+    - INACTIVE
+    - REVOKED
+  direct_active_enrollment: FORBIDDEN
+  requester: ACTIVE_MEMBERSHIP
+  approver_roles:
+    - workspace_owner
+    - workspace_admin
+  retryable: true
+  idempotent: true
+  approval_and_device_activation:
+    transaction: SAME_CLOUD_AUTHORITY_TRANSACTION
+    partial_success: FORBIDDEN
+  challenge_expiry_is_approval: false
+  rejected_or_expired_request_authority: NONE
+  audit_chronology:
+    required: true
+    fields:
+      - requester
+      - approver
+      - decision_time
+      - decision_reason
+
+repository_assignment:
+  authority_entity: MembershipRepositoryAssignment
+  principal: Membership
+  explicit_assignment_required: true
+  implicit_workspace_fallback: FORBIDDEN
+  downstream_authority: SHRINK_ONLY
+  local_mapping_is_authority: false
+  local_mapping_scope: LOGICAL_REPOSITORY_ID_TO_DEVICE_LOCAL_PATH
+  cloud_local_path_sync: FORBIDDEN
+  assignment_change:
+    authority_revision_increment: REQUIRED
+    old_session_and_capability_invalidation: IMMEDIATE
+
+membership_lifecycle:
+  suspended:
+    new_authority: DENIED
+    active_sessions: INVALIDATED
+    active_capabilities: INVALIDATED
+    device_record: RETAINED
+    restoration: ADMIN_CONTROLLED
+    automatic_authority_restore: FORBIDDEN
+  revoked:
+    owned_devices: REVOKED
+    active_sessions: CLOSED
+    active_capabilities: REVOKED
+    pending_enrollments: CANCELLED
+    new_enrollment: FORBIDDEN
+    automatic_restore: FORBIDDEN
+    reenrollment_required: true
+  local_repo_or_file_deletion: FORBIDDEN
+  append_only_audit_chronology: REQUIRED
+
+endpoint_model:
+  cardinality: ONE_ENDPOINT_TO_ONE_DEVICE
+  identity: UNIQUE_OPAQUE_DEVICE_BOUND_ENDPOINT
+  authority_source: CLOUD_REGISTRATION
+  shared_hostname_multi_mac: FORBIDDEN
+  centralized_gateway_phase1: EXCLUDED
+  endpoint_identity_is_authorization: false
+  cloud_capability_remains_authorization_boundary: true
+  collision_unknown_or_wrong_device: FAIL_CLOSED
+  production_dns_or_cloudflare_configuration: EXCLUDED_FROM_THIS_ADDENDUM
+
+web_gpt:
+  included_in_g1: true
+  surface: CHATGPT_WEB_CUSTOM_MCP_APP
+  criterion: BOUNDED_READONLY_CANONICAL_E2E
+  connector_setup: MANUAL
+  automated_connector_provisioning: EXCLUDED
+  production_oauth_registration: EXCLUDED
+  production_cloudflare_configuration: EXCLUDED
+  supported_workspace_plan_evidence: REQUIRED
+  oauth_to_capability:
+    explicit_exchange_or_introspection_boundary: REQUIRED
+    oauth_access_token_is_mcp_capability: false
+    raw_oauth_token_to_local_runtime: FORBIDDEN
+    static_long_lived_bearer: FORBIDDEN
+    manual_capability_paste: FORBIDDEN
+  device_binding:
+    oauth_principal_to_device_binding: MUST_BE_EXPLICIT
+    endpoint_identity_is_authorization: false
+    cloud_capability_binding_required: true
+  required_e2e_evidence:
+    - manual_connector_setup
+    - supported_workspace_or_account_eligibility
+    - correct_device_bound_endpoint
+    - authenticated_oauth_principal
+    - oauth_to_planloop_capability_exchange_or_introspection
+    - workspace_device_repository_revision_binding
+    - successful_readonly_mcp_call
+    - revoked_capability_rejection
+    - expired_capability_rejection
+    - stale_revision_rejection
+    - wrong_device_or_repository_rejection
+
+parallel_loop_policy:
+  location: THIS_ADDENDUM
+  separate_artifact: FORBIDDEN
+  schema_and_migration_writer: SINGLE_WRITER
+  shared_contract_writer: SINGLE_WRITER
+  desktop_and_mcp_parallelism: CONDITIONAL_AFTER_CONTRACT_FREEZE
+  verification_before_source_completion: FORBIDDEN
+  final_convergence_with_source_write: FORBIDDEN
+  overlapping_allowed_paths: FORBIDDEN
+
+authority_boundaries:
+  docs_only_canonicalization: COMPLETE_AFTER_THIS_ADDENDUM_AND_REFERENCES_ARE_WRITTEN
+  application_source_write: FORBIDDEN
+  schema_or_migration_write: FORBIDDEN
+  formal_slice_creation: FORBIDDEN
+  build_test_package_launch: FORBIDDEN
+  database_operation: FORBIDDEN
+  external_operation: FORBIDDEN
+  stage_commit_push_merge: FORBIDDEN
+
+prohibited_claims:
+  - implementation_completed
+  - migration_completed
+  - canonical_e2e_completed
+  - g1_closeout_passed
+  - formal_slice_created
+  - historical_master_plan_recovered
+  - replacement_equivalent_to_historical_master_plan
+
+history_policy:
+  historical_artifacts_must_not_be_rewritten: true
+  existing_failure_chronology_preserved: true

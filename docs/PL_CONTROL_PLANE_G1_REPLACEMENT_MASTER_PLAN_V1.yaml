@@ -1,0 +1,318 @@
+artifact: PL_CONTROL_PLANE_G1_REPLACEMENT_MASTER_PLAN_V1
+artifact_version: 1
+artifact_status: CANONICAL_REPLACEMENT_AUTHORITY
+authority: HUMAN_APPROVED_REPLACEMENT_G1_AUTHORITY
+
+goal_id: PL_CONTROL_PLANE_G1
+plan_version: PL_CONTROL_PLANE_G1_REPLACEMENT_MASTER_PLAN_V1
+phase1_policy_addendum:
+  artifact: docs/PL_CONTROL_PLANE_G1_PHASE1_POLICY_ADDENDUM_V1.yaml
+  artifact_status: CANONICAL_PHASE1_POLICY_ADDENDUM
+  authority: HUMAN_APPROVED_G1_PHASE1_POLICY
+  implementation_status: NOT_EXECUTED
+  formal_slice_name: NOT_ASSIGNED
+  scope: DURABLE_G1_PHASE1_POLICY_AUTHORITY
+objective: "Cloud as the canonical authority constraining two fail-closed lanes: the Desktop authority lane and the PlanLoopMCP controlled capability lane, with cross-lane identity and revision convergence."
+
+historical_reference:
+  artifact: PL_CONTROL_PLANE_MASTER_PLAN_V1_4
+  recovery_result: NOT_RECOVERABLE
+  content_equivalence_claimed: false
+  silently_reconstructed: false
+  historical_s2b_plan_reference_preserved: true
+
+policy_decision:
+  decision_id: PL_CONTROL_PLANE_G1_REPLACEMENT_AUTHORITY_POLICY_DECISION_V1
+  result: PASS_G1_REPLACEMENT_AUTHORITY_POLICY_DECISION
+  approved_by: HUMAN_AUTHORITY
+  approved_at: 2026-07-22
+  approval_scope:
+    - g1_target_maturity
+    - production_external_operations_exclusion
+    - managed_controlled_mode_policy
+    - historical_authority_replacement_policy
+  policy_payload_canonicalization:
+    format: UTF8_LF_SORTED_KEY_VALUE_LINES
+    boolean_encoding: lowercase
+    field_order: LEXICOGRAPHIC_KEY_ORDER
+    line_separator: LF
+  policy_payload:
+    target_maturity: INTERNAL_BETA_IMPLEMENTATION_AND_CANONICAL_E2E_ACCEPTANCE
+    production_db_rollout_required_for_g1_closeout: false
+    production_oauth_provider_registration_required_for_g1_closeout: false
+    zeabur_deployment_required_for_g1_closeout: false
+    controlled_mode_required_for_managed_runtime: true
+    legacy_readonly_allowed_for_explicit_unmanaged_local_reader: true
+    legacy_readonly_accepted_as_managed_g1_authority: false
+    historical_master_plan_recovery_result: NOT_RECOVERABLE
+    replacement_content_equivalence_claimed: false
+  policy_payload_sha256: dbb9f5c585dfbe8e30faf1f224ce91f30db86938496c5bb85ce41199d47dadcd
+  production_db_rollout_required_for_g1_closeout: false
+  production_oauth_provider_registration_required_for_g1_closeout: false
+  zeabur_deployment_required_for_g1_closeout: false
+  controlled_mode_required_for_managed_runtime: true
+  legacy_readonly_allowed_for_explicit_unmanaged_local_reader: true
+  legacy_readonly_accepted_as_managed_g1_authority: false
+
+final_doc_review:
+  review_id: G1_REPLACEMENT_AUTHORITY_FINAL_DOC_REVIEW_V1
+  result: PASS_G1_REPLACEMENT_AUTHORITY_FINAL_DOC_REVIEW
+  reviewed_at: 2026-07-22
+  policy_payload_sha256: dbb9f5c585dfbe8e30faf1f224ce91f30db86938496c5bb85ce41199d47dadcd
+
+gpl_state:
+  mode: MANUAL_HUMAN_GOVERNED
+  goal_id: PL_CONTROL_PLANE_G1
+  plan_version: PL_CONTROL_PLANE_G1_REPLACEMENT_MASTER_PLAN_V1
+  loop:
+    phase: SELECT_NEXT_UNSATISFIED_CRITERION
+    mode: READ_ONLY
+    may_define_slice: false
+    may_execute: false
+  next_state: G1_NEXT_LOOP_SELECTION_REVIEW_PENDING
+
+target_repo:
+  canonical_path: /Users/md/Antigravity MD/PlanLoop
+  remote: https://github.com/SaiHoninbo/PlanLoop.git
+  branch: main
+  authority_creation_baseline_commit: 75aea88b54135637866b62606ee49b3f47570698
+  live_source_identity_authority: PER_SLICE_CANONICAL_EVIDENCE
+  final_head_must_equal_authority_creation_baseline_commit: false
+
+authority_model:
+  lanes:
+    desktop_authority_lane:
+      flow: Client_or_Orchestrator -> Desktop_authority.sock -> Desktop_Authority_Broker -> Cloud_authority_snapshot
+      authority_source: CLOUD
+    mcp_capability_lane:
+      flow: MCP_Client -> PlanLoopMCP -> Cloud_capability_introspection -> Unique_local_repository_mapping
+      authority_source: CLOUD
+    cross_lane_authority_convergence:
+      positive_convergence:
+        desktop_snapshot:
+          sessionId: equals_mcp_introspection.sessionId
+          workspaceId: equals_mcp_introspection.workspaceId
+          deviceId: equals_mcp_introspection.deviceId
+          repositoryId: equals_mcp_introspection.repositoryId
+          activeGoalRef: equals_mcp_introspection.activeGoalRef
+          authorityRevision: equals_mcp_introspection.authorityRevision
+        mcp_introspection:
+          repositoryId: equals_mcp_local_mapping.logicalRepoId
+        validity:
+          desktop_snapshot.expiresAt: greater_than_observation_time
+          mcp_introspection.expiresAt: greater_than_observation_time
+          expiresAt_exact_equality_required: false
+      negative_convergence:
+        revoked_capability:
+          desktop_lane: MUST_NOT_AUTHORIZE_STALE_OR_REVOKED_AUTHORITY
+          mcp_lane: MUST_REJECT
+        closed_session:
+          desktop_lane: FAIL_CLOSED
+          mcp_lane: FAIL_CLOSED
+        inactive_or_revoked_device:
+          desktop_lane: FAIL_CLOSED
+          mcp_lane: FAIL_CLOSED
+        stale_authority_revision:
+          desktop_lane: FAIL_CLOSED
+          mcp_lane: FAIL_CLOSED
+        wrong_or_inactive_repository:
+          desktop_lane: FAIL_CLOSED
+          mcp_lane: FAIL_CLOSED
+        ambiguous_local_mapping:
+          desktop_lane: FAIL_CLOSED
+          mcp_lane: FAIL_CLOSED
+      mismatch_result: FAIL_CLOSED
+  cloud:
+    authority:
+      - control_session
+      - organization_workspace_membership
+      - device_enrollment_state
+      - logical_repository_binding
+      - project_ref
+      - active_goal_ref
+      - authority_revision
+      - readonly_capability
+      - authority_snapshot
+    local_paths_or_file_content: FORBIDDEN
+    tunnel_reachability_is_authority: false
+  desktop:
+    role: BIND_LOCAL_RUNTIME_TO_CLOUD_AUTHORITY
+    binding:
+      - human_oauth_identity
+      - enrolled_device
+      - active_control_session
+      - authority_snapshot
+    broker_policy: FIXED_DESKTOP_SESSION_ONLY
+  planloop_mcp:
+    role: FAIL_CLOSED_CONTROLLED_READONLY_RUNTIME
+    required_inputs:
+      - opaque_readonly_capability
+      - cloud_introspection
+      - unique_active_device_repository_mapping
+    legacy_mode: EXPLICIT_UNMANAGED_LOCAL_READER_ONLY
+  shared_contracts:
+    role: PROVIDER_NEUTRAL_CROSS_COMPONENT_CONTRACT_V1_1
+
+component_boundaries:
+  cloud:
+    source_scope: apps/cloud/**
+    responsibilities:
+      - S1 control-plane lifecycle
+      - S2A projectRef and authority snapshot
+      - device proof and heartbeat verification
+      - readonly capability lifecycle
+    excluded:
+      - production deployment
+      - production provider registration
+      - remote local-runtime control
+  desktop:
+    source_scope: apps/desktop-macos/**
+    responsibilities:
+      - OAuth PKCE caller wiring
+      - device enrollment caller wiring
+      - heartbeat lifecycle
+      - session and device binding
+      - authority broker
+    excluded:
+      - DMG distribution
+      - notarization
+      - auto-update
+  shared_contracts:
+    source_scope: packages/shared-contracts/**
+    responsibilities:
+      - contract V1.1 canonical bytes
+      - authority snapshot parsing
+      - device-proof and heartbeat vectors
+  planloop_mcp:
+    source_scope: components/planloop-mcp/**
+    responsibilities:
+      - controlled capability intake
+      - Cloud introspection
+      - unique bound repository selection
+      - fail-closed readonly policy
+    excluded:
+      - live repository governance enforcement
+      - target implementation execution
+  forbidden_or_out_of_g1:
+    - apps/browser-extension/**
+    - G2 implementation
+    - production DB rollout
+    - production OAuth provider registration
+    - production secrets configuration
+    - Zeabur deployment
+    - DMG packaging
+    - notarization
+    - auto-update
+    - release deployment
+
+completed_work:
+  shared_contracts:
+    state: CONTRACT_V1_1_IMPLEMENTED_AND_CANONICAL
+    evidence:
+      - packages/shared-contracts/README.md
+      - packages/shared-contracts/vectors/**
+  s1:
+    implementation: PRESENT
+    formal_acceptance: MISSING
+    state: ACCEPTANCE_RECONCILIATION_REQUIRED
+  s2a:
+    implementation: PRESENT
+    validation: LOCAL_ONLY
+    state: CANONICAL_E2E_ACCEPTANCE_REQUIRED
+  s2b:
+    implementation: PRESENT
+    formal_state: CLOSED_PASS
+    acceptance_authority: docs/PL_CONTROL_PLANE_G1_S2B_CANONICAL_CLOSEOUT_EVIDENCE_V1.yaml
+    rerun_required: false
+  planloop_mcp_controlled_path:
+    implementation: PRESENT
+    formal_g1_acceptance: PENDING
+
+remaining_work_groups:
+  - candidate_id: S1_ACCEPTANCE_RECONCILIATION
+    formal_slice_name: NOT_ASSIGNED
+    objective: Establish a durable S1 acceptance authority.
+  - candidate_id: S2A_CANONICAL_CLOUD_INTEGRATION
+    formal_slice_name: NOT_ASSIGNED
+    objective: Validate migrations, Prisma integration, projectRef, device proof, and authority snapshot in disposable or staging Postgres.
+  - candidate_id: DESKTOP_IDENTITY_LIFECYCLE_WIRING
+    formal_slice_name: NOT_ASSIGNED
+    objective: Connect OAuth, enrollment, heartbeat, account, device, and session lifecycle callers.
+  - candidate_id: CONTROLLED_AUTHORITY_E2E
+    formal_slice_name: NOT_ASSIGNED
+    objective: Prove the Desktop authority lane and MCP capability lane resolve to the same Cloud-authoritative identity and revision, with both lanes failing closed.
+  - candidate_id: G1_FINAL_CLOSEOUT
+    formal_slice_name: NOT_ASSIGNED
+    objective: Evaluate the replacement closeout gate after all required evidence exists.
+
+slice_definition_rules:
+  formal_slice_name_requires: HUMAN_APPROVED_PLAN_AND_SCOPE
+  each_slice_must_declare:
+    - goal_id
+    - plan_version
+    - allowed_paths
+    - forbidden_paths
+    - source_write_authorization
+    - schema_or_migration_authorization
+    - deployment_authorization
+    - acceptance_criteria
+    - evidence_contract
+    - stop_conditions
+  no_implicit_s2c_naming: true
+  no_cross_boundary_import: true
+
+evidence_requirements:
+  source_identity: REQUIRED
+  per_slice_source_identity:
+    required_fields:
+      - source_commit_or_complete_content_addressed_snapshot
+      - allowed_path_manifest
+      - file_digest_map
+      - aggregate_digest
+      - acceptance_artifact
+    final_closeout_uses: ACCEPTED_SLICE_EVIDENCE_CHAIN
+    final_head_must_equal_authority_creation_baseline_commit: false
+  command_records: REQUIRED_FOR_EXECUTION_GATES
+  cross_component_lineage: REQUIRED
+  contract_vectors: REQUIRED
+  positive_and_negative_cases: REQUIRED
+  fail_closed_cases:
+    - revoked_capability
+    - expired_capability
+    - stale_authority_revision
+    - wrong_device
+    - wrong_repository
+    - ambiguous_repository_mapping
+  production_external_operations: NOT_REQUIRED_FOR_G1_CLOSEOUT
+  staging_or_disposable_db: REQUIRED_FOR_S2A_ACCEPTANCE
+  historical_artifacts_must_not_be_rewritten: true
+
+authorization_boundaries:
+  replacement_authority_docs: HUMAN_APPROVED
+  production_source_write: NOT_AUTHORIZED_BY_THIS_PLAN
+  schema_or_migration_write: NOT_AUTHORIZED_BY_THIS_PLAN
+  production_db_operation: NOT_AUTHORIZED_BY_THIS_PLAN
+  deployment: NOT_AUTHORIZED_BY_THIS_PLAN
+  g2_implementation: NOT_AUTHORIZED
+  release_packaging: NOT_AUTHORIZED
+  commit: NOT_AUTHORIZED
+  push: NOT_AUTHORIZED
+  merge: NOT_AUTHORIZED
+
+stop_conditions:
+  - historical_plan_equivalence_is_asserted_without_evidence
+  - required_authority_artifact_is_missing
+  - source_or_scope_identity_mismatch
+  - controlled_authority_bypass_is_observed_in_managed_runtime
+  - any_negative_authority_case_does_not_fail_closed
+  - work_requires_g2_or_write_execution_authority
+  - production_external_operation_is_required_without_separate_authority
+
+current_state:
+  replacement_plan: ESTABLISHED_CANONICAL
+  phase1_policy_addendum: ESTABLISHED_CANONICAL_POLICY_ONLY
+  g1_closeout_gate: DEFINED_NOT_PASSED
+  g1_acceptance: PENDING
+  s2b: CLOSED_PASS
+  g2_specification: FROZEN
+  g2_implementation: NOT_AUTHORIZED

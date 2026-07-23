@@ -1,0 +1,332 @@
+artifact: PL_CONTROL_PLANE_G1_S1_CONTROLLED_READONLY_AUTHORITY_ACCEPTANCE_V1
+artifact_version: 1
+artifact_status: CANONICAL_FORMAL_SLICE_ACCEPTANCE
+authority: HUMAN_APPROVED_G1_S1_CONTROLLED_READONLY_ACCEPTANCE_RECONCILIATION
+approval_provenance: CHAT_LEVEL_HUMAN_AUTHORITY_DECISION
+authorization_id: G1_S1_CONTROLLED_READONLY_ACCEPTANCE_RECONCILIATION_V1
+
+goal_id: PL_CONTROL_PLANE_G1
+plan_version: PL_CONTROL_PLANE_G1_REPLACEMENT_MASTER_PLAN_V1
+formal_slice_name: PL_CONTROL_PLANE_G1_S1_CONTROLLED_READONLY_AUTHORITY_ACCEPTANCE_V1
+
+authority_state:
+  human_authority: GRANTED_IN_CHAT
+  execution_authority: GRANTED_WITHIN_APPROVED_SCOPE
+  execution_model: PARALLEL_DISJOINT_TEST_LANES_FINAL_SERIAL_ACCEPTANCE
+  reviewer_agents: 3
+  writer_agents: 1
+  source_write: NONE
+  test_write: CONSUMED_AND_STOPPED
+  schema_or_migration_write: NONE
+  build_test_db_external_operation: NONE
+  git_mutation: NONE
+
+reconciliation_result:
+  implementation: PASS
+  source_evidence: ACCEPTED_CONTENT_ADDRESSED_SNAPSHOT
+  test_evidence: PASS
+  negative_authority_coverage: PASS
+  formal_slice_acceptance: CLOSED_PASS
+  result: PL_CONTROL_PLANE_G1_S1_CONTROLLED_READONLY_AUTHORITY_ACCEPTANCE_V1_CLOSED_PASS
+  g1_closeout: NOT_READY
+  next_formal_slice: NOT_CREATED
+
+repo_identity:
+  provenance: COORDINATOR_LOCAL_SHELL_EVIDENCE
+  canonical_path: /Users/md/Antigravity MD/PlanLoop
+  git_root: /Users/md/Antigravity MD/PlanLoop
+  branch: main
+  head: 75aea88b54135637866b62606ee49b3f47570698
+  remote:
+    origin_fetch: https://github.com/SaiHoninbo/PlanLoop.git
+    origin_push: https://github.com/SaiHoninbo/PlanLoop.git
+  worktree_identity: MATCHED_CANONICAL_REPO
+
+preflight:
+  existing_s1_acceptance_artifact_before_write: ABSENT
+  coordinator_dirty_baseline:
+    total_status_entries: 79
+    tracked_unstaged: 47
+    staged: 0
+    untracked: 32
+    provenance: COORDINATOR_LOCAL_SHELL_EVIDENCE
+    pre_existing_changes_preserved: true
+  git_locks:
+    .git/index.lock: ABSENT
+    .git/HEAD.lock: ABSENT
+    .git/refs/heads/main.lock: ABSENT
+    .git/shallow.lock: ABSENT
+  other_writer_check:
+    git_lock_result: NONE_FOUND
+    desktop_build_lock: PRESENT
+    desktop_build_lock_path: apps/desktop-macos/.build/.lock
+    desktop_build_lock_contents: "14066"
+    process_identity_check: INCONCLUSIVE_PROCESS_ENUMERATION_DENIED
+  codebase_memory_mcp: UNAVAILABLE_TRANSPORT_CLOSED
+  fallback_discovery: LOCAL_SHELL_READ_ONLY
+
+reviewer_lineage:
+  execution_model: THREE_READ_ONLY_REVIEWERS
+  reviewers:
+    - agent_id: 019f8ae7-73b8-7691-bf42-34372a6d8433
+      role: AUTHORITY_AND_ACCEPTANCE_CRITERIA_REVIEW
+      result: BLOCKED_FOR_ACCEPTANCE
+      edits: NONE
+      operations: READ_ONLY
+    - agent_id: 019f8ae7-7120-7280-bd12-6d11390b0137
+      role: IMPLEMENTATION_AND_TEST_EVIDENCE_REVIEW
+      result: BLOCKED_FOR_ACCEPTANCE
+      edits: NONE
+      operations: READ_ONLY
+    - agent_id: 019f8ae7-7016-7f50-8eca-de03a40ca584
+      role: PROVENANCE_AND_SOURCE_IDENTITY_REVIEW
+      result: BLOCKED_FOR_ACCEPTANCE
+      edits: NONE
+      operations: READ_ONLY
+  writer:
+    role: SINGLE_SERIAL_RECONCILIATION_WRITER
+    edits: THIS_ARTIFACT_ONLY
+
+test_only_completion_lineage:
+  authorization_id: G1_S1_CONTROLLED_READONLY_ACCEPTANCE_EVIDENCE_COMPLETION_V1
+  execution_model: PARALLEL_DISJOINT_TEST_LANES_FINAL_SERIAL_ACCEPTANCE
+  lanes:
+    lane_a:
+      agent_id: 019f8afa-7375-7db3-ad29-bfb79c9e6fa6
+      allowed_files:
+        - components/planloop-mcp/tests/controlPlaneClient.test.ts
+        - components/planloop-mcp/tests/config.test.ts
+      result: PASS
+      targeted_tests: 13_PASS
+      check: PASS
+      source_write: NONE
+      cleanup: PASS
+    lane_b:
+      agent_id: 019f8afa-7653-7443-ad8e-6bb34e5a7fec
+      allowed_files:
+        - apps/cloud/tests/controlPlane.test.ts
+        - packages/shared-contracts/tests/contracts.test.ts
+      result: PASS
+      cloud_tests: 8_PASS
+      contract_tests: 5_PASS
+      cloud_typecheck: PASS
+      contracts_check: PASS
+      diff_check: PASS
+      source_write: NONE
+    lane_c:
+      agent_id: 019f8afa-721e-7e93-83ed-8a4dade5027e
+      allowed_files:
+        - components/planloop-mcp/tests/controlledAuthority.test.ts
+        - components/planloop-mcp/tests/deviceRepoMappings.test.ts
+        - components/planloop-mcp/tests/multiRoot.test.ts
+        - components/planloop-mcp/tests/startupRootActivation.test.ts
+        - components/planloop-mcp/tests/status.test.ts
+      agent_result: SHUTDOWN_AFTER_NO_FINAL_REPORT
+      coordinator_completion: APPROVED_SAME_SCOPE
+      targeted_tests: 47_PASS
+      check: PASS
+      source_write: NONE
+      temporary_resource_cleanup: NONE_OBSERVED
+  final_serial_verification:
+    shared_contracts_check: PASS
+    shared_contracts_tests: 5_PASS
+    cloud_typecheck: PASS
+    cloud_control_plane_tests: 8_PASS
+    mcp_check: PASS
+    mcp_full_suite: 244_PASS
+    git_diff_check: PASS
+    localhost_ephemeral_cleanup: PASS
+    database_operation: NONE
+    external_network: NONE
+  scope_reconciliation:
+    prohibited_source_schema_migration_paths_modified_by_this_authorization: false
+    allowed_test_paths_modified:
+      - components/planloop-mcp/tests/controlPlaneClient.test.ts
+      - apps/cloud/tests/controlPlane.test.ts
+      - packages/shared-contracts/tests/contracts.test.ts
+      - components/planloop-mcp/tests/controlledAuthority.test.ts
+      - components/planloop-mcp/tests/deviceRepoMappings.test.ts
+      - components/planloop-mcp/tests/startupRootActivation.test.ts
+      - components/planloop-mcp/tests/status.test.ts
+    allowed_test_paths_unchanged:
+      - components/planloop-mcp/tests/config.test.ts
+      - components/planloop-mcp/tests/multiRoot.test.ts
+    post_execution_dirty_state:
+      total_status_entries: 84
+      tracked_unstaged: 51
+      staged: 0
+      untracked: 33
+      existing_dirty_changes_preserved: true
+
+acceptance_criteria_review:
+  durable_s1_acceptance_artifact:
+    required: true
+    result: THIS_ARTIFACT_CANONICALIZED_AND_ACCEPTED
+    authority: docs/PL_CONTROL_PLANE_G1_CLOSEOUT_GATE_V1.yaml
+  controlled_mode_bearer_introspection:
+    source_present: true
+    every_post_introspection_gate: SOURCE_PRESENT
+    executed_evidence: PASS
+  single_active_mapping_scope_match:
+    source_present: true
+    executed_evidence: PASS
+  fail_closed_authority_cases:
+    source_present: true
+    required_cases:
+      - missing_capability
+      - malformed_capability
+      - expired_capability
+      - revoked_capability
+      - stale_authority_revision
+      - unavailable_cloud_authority
+      - wrong_device
+      - wrong_workspace
+      - wrong_repository
+      - inactive_or_revoked_device
+      - ambiguous_local_mapping
+    evidence_result: PASS_TARGETED_AND_FULL_MCP_SUITE
+  legacy_readonly_managed_authority:
+    result: FORBIDDEN_BY_POLICY
+  s1_scope_exclusions:
+    desktop_authority_brokering: OUT_OF_SCOPE
+    device_proof_transport: OUT_OF_SCOPE
+    plan_handoff_identity: OUT_OF_SCOPE
+    write_containment: OUT_OF_SCOPE
+
+implementation_evidence:
+  provenance: READ_ONLY_SOURCE_REVIEW_PLUS_TARGETED_TEST_EXECUTION
+  present_paths:
+    - components/planloop-mcp/src/config.ts
+    - components/planloop-mcp/src/controlledAuthority.ts
+    - components/planloop-mcp/src/controlPlaneClient.ts
+    - components/planloop-mcp/src/policy.ts
+    - components/planloop-mcp/src/index.ts
+    - components/planloop-mcp/src/status.ts
+    - components/planloop-mcp/src/deviceRepoMappings.ts
+    - components/planloop-mcp/src/startupRootActivation.ts
+    - components/planloop-mcp/src/tools/listDir.ts
+    - components/planloop-mcp/src/tools/readFile.ts
+    - components/planloop-mcp/src/tools/searchText.ts
+    - apps/cloud/src/app.ts
+    - apps/cloud/src/controlPlaneService.ts
+    - apps/cloud/src/stores/prismaControlPlaneStore.ts
+    - packages/shared-contracts/src/controlPlane.ts
+  source_findings:
+    bearer_capability_parsing: PRESENT
+    cloud_introspection_client: PRESENT
+    per_post_controlled_gate: PRESENT
+    device_workspace_repository_matching: PRESENT
+    cloud_authority_lifecycle: PRESENT
+    prisma_scope_and_status_checks: PRESENT
+    controlled_status_payload: PRESENT
+  known_evidence_gaps: NONE_WITHIN_S1_SCOPE
+
+test_intent_manifest:
+  provenance: CODEX_RUNTIME_AND_LOCAL_SHELL_EVIDENCE
+  executed_by_this_authorization:
+    - components/planloop-mcp/tests/controlledAuthority.test.ts
+    - components/planloop-mcp/tests/controlPlaneClient.test.ts
+    - components/planloop-mcp/tests/config.test.ts
+    - components/planloop-mcp/tests/deviceRepoMappings.test.ts
+    - components/planloop-mcp/tests/startupRootActivation.test.ts
+    - components/planloop-mcp/tests/status.test.ts
+    - components/planloop-mcp/tests/multiRoot.test.ts
+    - apps/cloud/tests/controlPlane.test.ts
+    - packages/shared-contracts/tests/contracts.test.ts
+  execution_result:
+    lane_a: 13_PASS
+    lane_b: 13_PASS
+    lane_c: 47_PASS
+    full_mcp_suite: 244_PASS
+    shared_contracts_check: PASS
+    cloud_typecheck: PASS
+    mcp_check: PASS
+
+reviewed_content_addressed_snapshot:
+  status: ACCEPTED_COMPLETE_CONTENT_ADDRESSED_SNAPSHOT
+  aggregate_method: >-
+    Compute SHA-256 for each listed raw file, emit one UTF-8 LF record
+    '<sha256><two spaces><repo-relative-path>', bytewise sort complete records,
+    join with one LF and no trailing LF, then SHA-256 the resulting bytes.
+  aggregate_sha256: 482c3f2fe0053a1371267454dbc7803da6dcafdccf203d175d5791c7b5ff6973
+  files:
+    - path: components/planloop-mcp/src/config.ts
+      sha256: 8fedaa4e3105af7f7b5894eb8e447a8a704e3767d5c3a9c8561e06f62710bed9
+    - path: components/planloop-mcp/src/controlPlaneClient.ts
+      sha256: 0e191306be55eb1c8481e939cb755f0aff591ee748a467afb269628e2759fa3d
+    - path: components/planloop-mcp/src/controlledAuthority.ts
+      sha256: 5f604d12fc64bf71d70926ac1debf1faddb60f5b00a7b59e6572788201062a90
+    - path: components/planloop-mcp/src/deviceRepoMappings.ts
+      sha256: b5b3be0fb66d8d00633c9d556f241dca2d01ebee7609b082c7130649f999bd39
+    - path: components/planloop-mcp/src/index.ts
+      sha256: 99e6da35bab1cb73805b0f943d8682e09f0d5d6058d57801eeda613728d6f4e9
+    - path: components/planloop-mcp/src/policy.ts
+      sha256: 2a07631a1ccd41f0d3d3f72fccc890b4fc71214f01b0ae52575270f7f5a548fe
+    - path: components/planloop-mcp/src/startupRootActivation.ts
+      sha256: d114ffb27bffdc6a74b58593b5466ad6c4d93438ccfb5defe00ccfdbd432b451
+    - path: components/planloop-mcp/src/status.ts
+      sha256: 85e53309af048d13206db0b88764b662ac0440085187dbd37697805f2fa7bfe8
+    - path: components/planloop-mcp/src/tools/listDir.ts
+      sha256: 6d2cbd01b4d5f43202d7032f955f96d1a22caf399128d00c72ed9ae0236cb691
+    - path: components/planloop-mcp/src/tools/readFile.ts
+      sha256: 3ea8d1b491714284ad32a8f604d70bce18d4bae87653c268cce4e86d19eefeba
+    - path: components/planloop-mcp/src/tools/searchText.ts
+      sha256: 22e58c4024ceab73c1fb28cb13eb51622dc1061ed52aa4fa9bb729b41d412126
+    - path: apps/cloud/src/app.ts
+      sha256: ec792776d320c9143a831b10b003bfd98c0ca9b5ec96e08ba0239b050eea9179
+    - path: apps/cloud/src/controlPlaneService.ts
+      sha256: 1d672bc83ab0f05f86803c8b4ab592a9348c6c3b91377130559dd2ff389ed344
+    - path: apps/cloud/src/stores/prismaControlPlaneStore.ts
+      sha256: ce930da85bb0e831674c7a9fbc26d9870195c2064d1b74f6fe5552b4dda94a2c
+    - path: packages/shared-contracts/src/controlPlane.ts
+      sha256: 578e4aa71b011d9a9847012348f9c13037c198fe5712c332a0387e547d76ab50
+    - path: components/planloop-mcp/tests/config.test.ts
+      sha256: 73ad53b28d626ae5b2ba7b11d504f0b70a11381ed03d68d2803bb47ed4b6bc09
+    - path: components/planloop-mcp/tests/controlPlaneClient.test.ts
+      sha256: 3bc3b4f53840db4a3d550e1b43a2c974eea71283fa027aed9dc20bf241523711
+    - path: components/planloop-mcp/tests/controlledAuthority.test.ts
+      sha256: f99ba62df20b375577b7fa48581cec22594fe7f4b26820035839fd5308c62898
+    - path: components/planloop-mcp/tests/deviceRepoMappings.test.ts
+      sha256: 401205e0b43e82e36dfdfce0d1e26aeb138d6554fe92553c40e82988f75fea21
+    - path: components/planloop-mcp/tests/multiRoot.test.ts
+      sha256: 484e94943ab78bdfd347d0e13fcb48ed7eb3763e930b5a8af80541bf80baac1d
+    - path: components/planloop-mcp/tests/startupRootActivation.test.ts
+      sha256: e6ca06321b858a056e82df82c784e409d42033ef3a015620cfb837f01f69fc0f
+    - path: components/planloop-mcp/tests/status.test.ts
+      sha256: 4d34cbf14b7a8823e27434d508daeea5679bcc411858d537c6efd74c37f58c49
+    - path: apps/cloud/tests/controlPlane.test.ts
+      sha256: 66a32b476510e7f4d41c4beb808c81f71097e9ffbb4cfde3931ce8d2a43a5205
+    - path: packages/shared-contracts/tests/contracts.test.ts
+      sha256: 416f7956ae83a0e037c9dd55bbd6730a51f7f083c1a50b39378c5719e6bd5493
+
+stop_conditions:
+  triggered: NONE
+  desktop_build_lock:
+    location: apps/desktop-macos/.build/.lock
+    overlaps_s1_allowed_test_paths: false
+    blocker: false
+  mixed_dirty_worktree:
+    complete_content_addressed_snapshot: accepted
+    clean_worktree_required: false
+
+prohibited_claims:
+  - G1_CLOSEOUT_PASS
+  - PRODUCTION_DEPLOYMENT_COMPLETE
+  - DESKTOP_AUTHORITY_BROKERING_COMPLETE
+  - DEVICE_PROOF_TRANSPORT_COMPLETE
+  - PLAN_HANDOFF_IDENTITY_COMPLETE
+  - WRITE_CONTAINMENT_COMPLETE
+
+closure:
+  artifact_write: THIS_ARTIFACT_ONLY
+  source_write_authority: NONE
+  test_write_authority: CONSUMED_AND_STOPPED
+  formal_slice_acceptance: CLOSED_PASS
+  g1_closeout: NOT_READY
+  required_stop: true
+  durability: WORKING_TREE_ONLY
+  git_tracking_status: UNTRACKED
+  committed_durability: NOT_ESTABLISHED_COMMIT_FORBIDDEN
+  remote_durability: NOT_VERIFIED
+  stop_reason: S1_ACCEPTANCE_CLOSED_WAIT_FOR_G1_CLOSEOUT
+  next_state: G1_NEXT_LOOP_SELECTION_REVIEW_PENDING

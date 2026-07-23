@@ -64,7 +64,7 @@ describe.skipIf(!databaseUrl)("Prisma provider and membership integration", () =
   it("membership_resolution accepts an active membership", async () => {
     await withFixture(async (fixture) => {
       const store = new PrismaMembershipStore(db(), TEST_SUBJECT_HASH_SECRET);
-      await expect(store.resolveMembership(fixture.identity, fixture.workspaceId)).resolves.toEqual({ membershipActive: true, role: "workspace_owner", userId: fixture.userId });
+      await expect(store.resolveMembership(fixture.identity, fixture.workspaceId)).resolves.toEqual({ membershipActive: true, role: "workspace_owner", membershipId: fixture.membershipId, userId: fixture.userId });
     });
   });
 

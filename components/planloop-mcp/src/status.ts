@@ -5,13 +5,13 @@ export const SERVER_VERSION = "0.1.0";
 
 export interface HealthPayload {
   status: "ok";
-  mode: "readonly";
+  mode: "readonly" | "controlled_readonly";
   root_label: string;
 }
 
 export interface StatusPayload {
   status: "ok";
-  mode: "readonly";
+  mode: "readonly" | "controlled_readonly";
   server: {
     name: string;
     version: string;

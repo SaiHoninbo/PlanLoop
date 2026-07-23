@@ -24,6 +24,9 @@ export interface AppConfig {
   readPreviewBytes: number;
   maxPreviewBytesPerMatch: number;
   maxStructuredContentBytes: number;
+  controlledMode: boolean;
+  controlPlaneUrl?: string;
+  controlPlaneTimeoutMs: number;
 }
 
 export interface RootConfig {
@@ -76,6 +79,26 @@ function parseAllowedHosts(raw: string | undefined): string[] {
     .split(",")
     .map(hostname => hostname.trim())
     .filter(Boolean);
+}
+
+function parseControlPlaneUrl(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  try {
+    const url = new URL(raw);
+    if (url.protocol !== "http:" && url.protocol !== "https:") throw new Error();
+    return url.toString().replace(/\/$/, "");
+  } catch {
+    throw new Error("MCP_CONTROL_PLANE_URL must be an absolute HTTP(S) URL.");
+  }
+}
+
+function parseControlPlaneTimeout(raw: string | undefined): number {
+  if (!raw) return 5_000;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < 100 || value > 30_000) {
+    throw new Error("MCP_CONTROL_PLANE_TIMEOUT_MS must be between 100 and 30000.");
+  }
+  return value;
 }
 
 export function normalizeRootAlias(input: string): string {
@@ -173,6 +196,9 @@ export function parseConfig(argv: string[]): AppConfig {
     "MCP_LOCAL_ROOT_APPROVALS_FILE",
   );
   let allowPublicBind = false;
+  let controlledMode = process.env.MCP_CONTROLLED_MODE === "true";
+  let controlPlaneUrl = parseControlPlaneUrl(process.env.MCP_CONTROL_PLANE_URL);
+  const controlPlaneTimeoutMs = parseControlPlaneTimeout(process.env.MCP_CONTROL_PLANE_TIMEOUT_MS);
 
   for (let index = 0; index < argv.length; index += 1) {
     const token = argv[index];
@@ -214,6 +240,13 @@ export function parseConfig(argv: string[]): AppConfig {
       case "--unsafe-allow-public-bind":
         allowPublicBind = true;
         break;
+      case "--controlled":
+        controlledMode = true;
+        break;
+      case "--control-plane-url":
+        controlPlaneUrl = parseControlPlaneUrl(argv[index + 1] ?? "");
+        index += 1;
+        break;
       default:
         throw new Error(`Unknown argument: ${token}`);
     }
@@ -227,6 +260,10 @@ export function parseConfig(argv: string[]): AppConfig {
     throw new Error(
       "Refusing to bind to 0.0.0.0 without --unsafe-allow-public-bind.",
     );
+  }
+
+  if (controlledMode && !controlPlaneUrl) {
+    throw new Error("Controlled mode requires --control-plane-url or MCP_CONTROL_PLANE_URL.");
   }
 
   const expandedRoot = expandHome(root);
@@ -279,5 +316,8 @@ export function parseConfig(argv: string[]): AppConfig {
     readPreviewBytes: 8 * 1024,
     maxPreviewBytesPerMatch: 512,
     maxStructuredContentBytes: 64 * 1024,
+    controlledMode,
+    controlPlaneUrl,
+    controlPlaneTimeoutMs,
   };
 }

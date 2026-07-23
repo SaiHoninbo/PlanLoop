@@ -3,7 +3,7 @@ import { generateKeyPairSync, randomUUID, sign, type KeyObject } from "node:cryp
 import { readFileSync } from "node:fs";
 import { PrismaClient } from "@prisma/client";
 import { canonicalDeviceProofBytes, canonicalHeartbeatBytes } from "@planloop/shared-contracts";
-import { enrollDevice, recordHeartbeat, type EnrollDeviceRequest, type HeartbeatRequest } from "../src/deviceService.js";
+import { approveEnrollmentRequest, enrollDevice, recordHeartbeat, requestDeviceEnrollment, type EnrollDeviceRequest, type HeartbeatRequest } from "../src/deviceService.js";
 import { PrismaDeviceStore } from "../src/stores/prismaDeviceStore.js";
 import { cleanupPrismaFixture, createPrismaFixture, type PrismaFixture } from "./helpers/prismaFixtures.js";
 
@@ -63,6 +63,8 @@ async function enrollOne(
     deviceId,
     organizationId: fixture.organizationId,
     workspaceId: fixture.workspaceId,
+    membershipId: fixture.membershipId,
+    idempotencyKey: `idempotency-${deviceId}`,
     challengeId: challenge.challengeId,
     nonce: challenge.nonce,
     issuedAt: new Date(now).toISOString(),
@@ -70,13 +72,19 @@ async function enrollOne(
     deviceKeySignature: "",
   };
   request.deviceKeySignature = signDeviceProof(key.privateKey, request);
-  const device = await enrollDevice(
-    { ...fixture.identity, membershipActive: true, role: "workspace_owner", userId: humanUserId },
+  const pending = await requestDeviceEnrollment(
+    { ...fixture.identity, membershipActive: true, membershipId: fixture.membershipId, role: "member", userId: humanUserId },
     request,
     store,
     now,
   );
-  return { device, request, key, challenge };
+  const device = await approveEnrollmentRequest(
+    { ...fixture.identity, membershipActive: true, role: "workspace_owner", userId: humanUserId },
+    { requestId: pending.request.id, organizationId: fixture.organizationId, workspaceId: fixture.workspaceId, now },
+    store,
+    now,
+  );
+  return { device, request, enrollmentRequest: pending.request, key, challenge };
 }
 
 function heartbeatRequest(
@@ -168,18 +176,19 @@ describe.skipIf(!databaseUrl)("Prisma store disposable PostgreSQL integration", 
     });
   });
 
-  it("enrollment atomicity rolls back device and challenge consumption when the enrollment link fails", async () => {
+  it("approval failure preserves the pending request and device without consuming the challenge", async () => {
     await withFixture(async (fixture, store) => {
       const deviceId = randomUUID();
       await expect(enrollOne(fixture, store, newDeviceKey(), deviceId, "not-a-valid-uuid")).rejects.toBeDefined();
 
-      expect(await db().device.findUnique({ where: { id: deviceId } })).toBeNull();
+      expect(await db().device.findUnique({ where: { id: deviceId } })).toMatchObject({ status: "PENDING", membershipId: null });
+      expect(await db().enrollmentRequest.findFirst({ where: { deviceId } })).toMatchObject({ status: "PENDING", membershipId: fixture.membershipId });
       expect((await db().enrollmentChallenge.findFirst({ where: { deviceId } }))?.consumedAt).toBeNull();
       expect(await db().deviceEnrollment.count({ where: { deviceId } })).toBe(0);
     });
   });
 
-  it("concurrent enrollment consumes a challenge once and creates one device enrollment", async () => {
+  it("concurrent enrollment requests converge before one approval transaction", async () => {
     await withFixture(async (fixture, store) => {
       const key = newDeviceKey();
       const now = Date.now();
@@ -195,6 +204,8 @@ describe.skipIf(!databaseUrl)("Prisma store disposable PostgreSQL integration", 
         deviceId,
         organizationId: fixture.organizationId,
         workspaceId: fixture.workspaceId,
+        membershipId: fixture.membershipId,
+        idempotencyKey: `concurrent-${deviceId}`,
         challengeId: challenge.challengeId,
         nonce: challenge.nonce,
         issuedAt: new Date(now).toISOString(),
@@ -202,28 +213,74 @@ describe.skipIf(!databaseUrl)("Prisma store disposable PostgreSQL integration", 
         deviceKeySignature: "",
       };
       request.deviceKeySignature = signDeviceProof(key.privateKey, request);
-      const human = { ...fixture.identity, membershipActive: true, role: "workspace_owner", userId: fixture.userId };
+      const human = { ...fixture.identity, membershipActive: true, membershipId: fixture.membershipId, role: "member", userId: fixture.userId };
       const outcomes = await Promise.allSettled([
-        enrollDevice(human, request, store, now),
-        enrollDevice(human, request, store, now),
+        requestDeviceEnrollment(human, request, store, now),
+        requestDeviceEnrollment(human, request, store, now),
       ]);
 
-      expect(outcomes.filter((outcome) => outcome.status === "fulfilled")).toHaveLength(1);
-      expect(outcomes.filter((outcome) => outcome.status === "rejected")).toHaveLength(1);
+      expect(outcomes.every((outcome) => outcome.status === "fulfilled")).toBe(true);
+      const pendingResults = outcomes.flatMap((outcome) => outcome.status === "fulfilled" ? [outcome.value] : []);
+      expect(new Set(pendingResults.map((result) => result.request.id)).size).toBe(1);
+      const pending = pendingResults[0];
+      if (!pending) throw new Error("concurrent enrollment did not return a pending request");
       expect(await db().device.count({ where: { id: deviceId } })).toBe(1);
+      expect((await db().device.findUnique({ where: { id: deviceId } }))?.status).toBe("PENDING");
+      expect(await db().enrollmentRequest.count({ where: { deviceId } })).toBe(1);
+      expect(await db().deviceEnrollment.count({ where: { deviceId, challengeId: challenge.challengeId } })).toBe(0);
+      expect((await db().enrollmentChallenge.findUnique({ where: { id: challenge.challengeId } }))?.consumedAt).toBeNull();
+
+      const approved = await approveEnrollmentRequest(
+        { ...fixture.identity, membershipActive: true, role: "workspace_owner", userId: fixture.userId },
+        { requestId: pending.request.id, organizationId: fixture.organizationId, workspaceId: fixture.workspaceId, now },
+        store,
+        now,
+      );
+      expect(approved).toMatchObject({ id: deviceId, status: "ACTIVE", membershipId: fixture.membershipId });
       expect(await db().deviceEnrollment.count({ where: { deviceId, challengeId: challenge.challengeId } })).toBe(1);
       expect((await db().enrollmentChallenge.findUnique({ where: { id: challenge.challengeId } }))?.consumedAt).not.toBeNull();
+
+      await expect(approveEnrollmentRequest(
+        { ...fixture.identity, membershipActive: true, role: "workspace_owner", userId: fixture.userId },
+        { requestId: pending.request.id, organizationId: fixture.organizationId, workspaceId: fixture.workspaceId, now: now + 1 },
+        store,
+        now + 1,
+      )).resolves.toEqual(approved);
+      expect(await db().deviceEnrollment.count({ where: { deviceId, challengeId: challenge.challengeId } })).toBe(1);
     });
   });
 
   it("repeated enrollment request is idempotent for the same device key", async () => {
     await withFixture(async (fixture, store) => {
       const first = await enrollOne(fixture, store);
-      const second = await enrollOne(fixture, store, first.key, first.device.id);
+      const second = await requestDeviceEnrollment(
+        { ...fixture.identity, membershipActive: true, membershipId: fixture.membershipId, role: "member", userId: fixture.userId },
+        first.request,
+        store,
+        Date.now(),
+      );
 
       expect(second.device.id).toBe(first.device.id);
       expect(second.device.publicKeyHash).toBe(first.device.publicKeyHash);
+      expect(second.request.id).toBe(first.enrollmentRequest.id);
       expect(await db().device.count({ where: { id: first.device.id } })).toBe(1);
+    });
+  });
+
+  it("approved enrollment retry with the consumed original challenge does not create another row", async () => {
+    await withFixture(async (fixture, store) => {
+      const first = await enrollOne(fixture, store);
+      const retry = await requestDeviceEnrollment(
+        { ...fixture.identity, membershipActive: true, membershipId: fixture.membershipId, role: "member", userId: fixture.userId },
+        first.request,
+        store,
+        Date.now(),
+      );
+
+      expect(retry.request.id).toBe(first.enrollmentRequest.id);
+      expect(retry.device).toMatchObject({ id: first.device.id, status: "ACTIVE", membershipId: fixture.membershipId });
+      expect(await db().enrollmentRequest.count({ where: { idempotencyKey: first.request.idempotencyKey } })).toBe(1);
+      expect(await db().deviceEnrollment.count({ where: { deviceId: first.device.id } })).toBe(1);
     });
   });
 
@@ -380,53 +437,41 @@ describe.skipIf(!databaseUrl)("Prisma store disposable PostgreSQL integration", 
     });
   });
 
-  it("failure after challenge and device work leaves no partial enrollment state", async () => {
+  it("approval failure preserves pending enrollment state after challenge and device work", async () => {
     await withFixture(async (fixture, store) => {
       const deviceId = randomUUID();
       await expect(enrollOne(fixture, store, newDeviceKey(), deviceId, "not-a-valid-uuid")).rejects.toBeDefined();
 
       const challenge = await db().enrollmentChallenge.findFirst({ where: { deviceId } });
       expect(challenge?.consumedAt).toBeNull();
-      expect(await db().device.findUnique({ where: { id: deviceId } })).toBeNull();
+      expect(await db().device.findUnique({ where: { id: deviceId } })).toMatchObject({ status: "PENDING", membershipId: null });
+      expect(await db().enrollmentRequest.findFirst({ where: { deviceId } })).toMatchObject({ status: "PENDING", membershipId: fixture.membershipId });
       expect(await db().deviceEnrollment.count({ where: { deviceId } })).toBe(0);
     });
   });
 
-  it("existing-device enrollment rollback preserves the device and leaves the challenge unconsumed", async () => {
+  it("active device rejects new challenges and new idempotency keys without state changes", async () => {
     await withFixture(async (fixture, store) => {
       const existing = await enrollOne(fixture, store);
-      const challenge = await store.createOrReturnEnrollmentChallenge({
+      const before = await db().device.findUnique({ where: { id: existing.device.id } });
+      await expect(store.createOrReturnEnrollmentChallenge({
         deviceId: existing.device.id,
         organizationId: fixture.organizationId,
         workspaceId: fixture.workspaceId,
         createdByUserId: fixture.userId,
         now: Date.now(),
-      });
-      await db().deviceEnrollment.create({
-        data: { deviceId: existing.device.id, challengeId: challenge.challengeId, approvedByUserId: fixture.userId },
-      });
-      const before = await db().device.findUnique({ where: { id: existing.device.id } });
-      const request: EnrollDeviceRequest = {
-        deviceId: existing.device.id,
-        organizationId: fixture.organizationId,
-        workspaceId: fixture.workspaceId,
-        challengeId: challenge.challengeId,
-        nonce: challenge.nonce,
-        issuedAt: new Date().toISOString(),
-        publicKeyPem: existing.key.publicKeyPem,
-        deviceKeySignature: "",
-      };
-      request.deviceKeySignature = signDeviceProof(existing.key.privateKey, request);
+      })).rejects.toMatchObject({ code: "ACTIVE_DEVICE_REENROLLMENT_FORBIDDEN" });
 
       await expect(enrollDevice(
-        { ...fixture.identity, membershipActive: true, role: "workspace_owner", userId: fixture.userId },
-        request,
+        { ...fixture.identity, membershipActive: true, membershipId: fixture.membershipId, role: "workspace_owner", userId: fixture.userId },
+        { ...existing.request, idempotencyKey: `new-${existing.device.id}` },
         store,
-      )).rejects.toBeDefined();
+      )).rejects.toMatchObject({ code: "ACTIVE_DEVICE_REENROLLMENT_FORBIDDEN" });
 
-      expect(await db().enrollmentChallenge.findUnique({ where: { id: challenge.challengeId } })).toMatchObject({ consumedAt: null });
       expect(await db().device.findUnique({ where: { id: existing.device.id } })).toEqual(before);
-      expect(await db().deviceEnrollment.count({ where: { deviceId: existing.device.id, challengeId: challenge.challengeId } })).toBe(1);
+      expect(await db().enrollmentRequest.count({ where: { deviceId: existing.device.id } })).toBe(1);
+      expect(await db().deviceEnrollment.count({ where: { deviceId: existing.device.id } })).toBe(1);
+      expect(await db().enrollmentChallenge.count({ where: { deviceId: existing.device.id } })).toBe(1);
     });
   });
 });

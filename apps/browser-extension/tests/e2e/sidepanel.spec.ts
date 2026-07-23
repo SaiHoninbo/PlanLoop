@@ -49,12 +49,12 @@ test("renders one draggable floating logo and persists its position", async ({ l
   const page = await loadFixture("short.html", "/c/sidepanel-logo");
   const logo = page.locator("[data-planloop-floating-logo]");
   await expect(logo).toHaveCount(1);
-  await expect(logo).toHaveCSS("width", "52px");
-  await expect(logo).toHaveCSS("height", "52px");
+  await expect(logo).toHaveCSS("width", "42px");
+  await expect(logo).toHaveCSS("height", "42px");
   const icon = logo.locator(".planloop-floating-logo__icon");
   await expect(icon).toHaveCount(1);
-  await expect(icon).toHaveCSS("width", "108px");
-  await expect(icon).toHaveCSS("height", "108px");
+  await expect(icon).toHaveCSS("width", "96px");
+  await expect(icon).toHaveCSS("height", "96px");
 
   const structure = await logo.evaluate(button => {
     const icon = button.querySelector(".planloop-floating-logo__icon");
@@ -94,8 +94,8 @@ test("renders one draggable floating logo and persists its position", async ({ l
   expect(viewport).not.toBeNull();
 
   await logo.evaluate(button => {
-    button.style.left = "calc(50% - 26px)";
-    button.style.top = "calc(50% - 26px)";
+    button.style.left = "calc(50% - 21px)";
+    button.style.top = "calc(50% - 21px)";
     button.style.right = "auto";
     button.style.bottom = "auto";
   });
@@ -175,7 +175,7 @@ test("renders one draggable floating logo and persists its position", async ({ l
   expect(Math.abs(restored!.x - after!.x) + Math.abs(restored!.y - after!.y)).toBeLessThan(8);
 });
 
-test("opens the Side Panel directly from the floating logo without toggling it closed", async ({ loadFixture }) => {
+test("toggles the Side Panel from the floating logo", async ({ loadFixture }) => {
   const page = await loadFixture("short.html", "/c/sidepanel-toggle");
   const logo = page.locator("[data-planloop-floating-logo]");
 
@@ -183,7 +183,9 @@ test("opens the Side Panel directly from the floating logo without toggling it c
   await logo.click();
   await expect(logo).toHaveAttribute("data-planloop-panel-open", "true", { timeout: 5000 });
   await logo.click();
-  await expect(logo).toHaveAttribute("data-planloop-panel-open", "true");
+  await expect(logo).toHaveAttribute("data-planloop-panel-open", "false", { timeout: 5000 });
+  await logo.click();
+  await expect(logo).toHaveAttribute("data-planloop-panel-open", "true", { timeout: 5000 });
   await expect(logo).not.toHaveAttribute("aria-expanded", /./);
   await expect(page.locator("#planloop-floating-tool-menu")).toHaveCount(0);
   await expect(page.locator("[role='menu'], [role='menuitem']")).toHaveCount(0);
@@ -301,7 +303,7 @@ test("replaces the Side Panel snapshot after a same-url page reload", async ({ e
   await panel.close();
 });
 
-test("syncs a newly mounted message shell and its delayed text preview", async ({ extensionContext, loadFixture }) => {
+test("syncs delayed text previews during continuous streaming without interaction", async ({ extensionContext, loadFixture }) => {
   const page = await loadFixture("short.html", "/c/delayed-node");
   const worker = extensionContext.serviceWorkers()[0] ?? await extensionContext.waitForEvent("serviceworker");
   const extensionId = new URL(worker.url()).hostname;
@@ -313,16 +315,38 @@ test("syncs a newly mounted message shell and its delayed text preview", async (
     const shell = document.createElement("article");
     shell.dataset.messageAuthorRole = "user";
     shell.dataset.messageId = "delayed-user";
-    document.querySelector("main")?.append(shell);
+    const mediaShell = document.createElement("article");
+    mediaShell.dataset.messageAuthorRole = "user";
+    mediaShell.dataset.messageId = "delayed-media";
+    mediaShell.append(document.createElement("img"));
+    document.querySelector("main")?.append(shell, mediaShell);
   });
   await expect(panel.locator('[data-node-key="delayed-user"]')).toHaveCount(1, { timeout: 5000 });
   await expect(panel.locator('[data-node-key="delayed-user"]')).toContainText("訊息載入中…");
+  await expect(panel.locator('[data-node-key="delayed-media"]')).toContainText("非文字訊息");
 
   await page.evaluate(() => {
+    const streaming = document.createElement("article");
+    streaming.dataset.messageAuthorRole = "assistant";
+    streaming.dataset.messageId = "streaming-assistant";
+    streaming.dataset.messageStreaming = "true";
+    document.querySelector("main")?.append(streaming);
+    let token = 0;
+    (window as typeof window & { planloopStreamingTimer?: number }).planloopStreamingTimer = window.setInterval(() => {
+      streaming.textContent = `token ${token++}`;
+    }, 40);
+
     const shell = document.querySelector<HTMLElement>('[data-message-id="delayed-user"]');
     if (shell) shell.textContent = "延遲載入的使用者訊息";
+    const mediaShell = document.querySelector<HTMLElement>('[data-message-id="delayed-media"]');
+    if (mediaShell) mediaShell.textContent = "含附件的使用者訊息";
   });
-  await expect(panel.locator('[data-node-key="delayed-user"]')).toContainText("延遲載入的使用者訊息", { timeout: 5000 });
+  await expect(panel.locator('[data-node-key="delayed-user"]')).toContainText("延遲載入的使用者訊息", { timeout: 1500 });
+  await expect(panel.locator('[data-node-key="delayed-media"]')).toContainText("含附件的使用者訊息", { timeout: 1500 });
+  await page.evaluate(() => {
+    const timer = (window as typeof window & { planloopStreamingTimer?: number }).planloopStreamingTimer;
+    if (timer !== undefined) window.clearInterval(timer);
+  });
   await panel.close();
 });
 

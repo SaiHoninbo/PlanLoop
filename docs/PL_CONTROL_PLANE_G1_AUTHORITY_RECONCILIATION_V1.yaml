@@ -1,0 +1,170 @@
+artifact: PL_CONTROL_PLANE_G1_AUTHORITY_RECONCILIATION_V1
+artifact_version: 1
+artifact_status: CANONICAL_HISTORICAL_RECONCILIATION
+authority: PL_CONTROL_PLANE_G1_REPLACEMENT_MASTER_PLAN_V1
+
+goal_id: PL_CONTROL_PLANE_G1
+replacement_plan_version: PL_CONTROL_PLANE_G1_REPLACEMENT_MASTER_PLAN_V1
+closeout_gate_id: PL_CONTROL_PLANE_G1_CLOSEOUT_GATE
+
+historical_master_plan:
+  artifact: PL_CONTROL_PLANE_MASTER_PLAN_V1_4
+  recovery_result: NOT_RECOVERABLE
+  complete_original_text_found: false
+  canonicality_proven: false
+  content_equivalence_claimed: false
+  silently_reconstructed: false
+  replacement_is_new_authority: true
+
+historical_artifact_policy:
+  preserve_existing_s2b_plan_version: true
+  rewrite_existing_s2b_plan_version: false
+  rewrite_existing_s2b_evidence: false
+  rerun_s2b: false
+  s2b_adoption:
+    artifact: docs/PL_CONTROL_PLANE_G1_S2B_CANONICAL_CLOSEOUT_EVIDENCE_V1.yaml
+    result: S2B_CLOSED_PASS
+    adoption_scope: ACCEPTED_BY_REPLACEMENT_G1_AUTHORITY
+
+state_reconciliation:
+  phase1_policy_addendum:
+    artifact: docs/PL_CONTROL_PLANE_G1_PHASE1_POLICY_ADDENDUM_V1.yaml
+    artifact_status: CANONICAL_PHASE1_POLICY_ADDENDUM
+    authority: HUMAN_APPROVED_G1_PHASE1_POLICY
+    approval_provenance: CHAT_LEVEL_HUMAN_AUTHORITY_DECISION
+    parent_authority: docs/PL_CONTROL_PLANE_G1_REPLACEMENT_MASTER_PLAN_V1.yaml
+    implementation_status: NOT_EXECUTED
+    formal_slice_name: NOT_ASSIGNED
+    lineage: ADDITIVE_POLICY_ONLY; HISTORICAL_ARTIFACTS_UNCHANGED
+  s1:
+    implementation: PRESENT
+    formal_acceptance: MISSING
+    evidence_boundary: components/planloop-mcp/docs/control-plane-s1.md
+    reconciled_state: ACCEPTANCE_RECONCILIATION_REQUIRED
+  s2a:
+    implementation: PRESENT
+    migration_and_api: LOCAL_ONLY
+    production_rollout: EXCLUDED_FROM_G1_CLOSEOUT
+    reconciled_state: CANONICAL_E2E_ACCEPTANCE_REQUIRED
+  s2b:
+    implementation: PRESENT
+    formal_state: CLOSED_PASS
+    rerun_required: false
+    reconciled_state: ADOPTED_CLOSED_PASS
+  shared_contracts:
+    contract_version: V1.1
+    state: CANONICAL_IMPLEMENTATION_PRESENT
+    reconciled_state: CROSS_COMPONENT_ACCEPTANCE_REQUIRED
+  planloop_mcp:
+    controlled_path: PRESENT
+    managed_enforcement: NOT_FORMALLY_ACCEPTED
+    legacy_readonly: EXPLICIT_UNMANAGED_ONLY
+    reconciled_state: CONTROLLED_E2E_ACCEPTANCE_REQUIRED
+  g2:
+    specification: FROZEN
+    implementation: NOT_AUTHORIZED
+    dependency: PL_CONTROL_PLANE_G1_CLOSEOUT_GATE
+    reconciled_state: BLOCKED_UNTIL_G1_CLOSEOUT_PASS
+
+evidence_adoption:
+  authoritative_inputs:
+    - docs/PRODUCT_BOUNDARY.md
+    - apps/cloud/README.md
+    - components/planloop-mcp/docs/control-plane-s1.md
+    - docs/PL_CONTROL_PLANE_G1_S2B_DUAL_LANE_VERIFICATION_HANDOFF_V1.yaml
+    - docs/PL_CONTROL_PLANE_G1_S2B_CANONICAL_CLOSEOUT_EVIDENCE_V1.yaml
+    - docs/PL_GOAL_DRIVEN_EXECUTION_G2_CONTRACT_V1.json
+  supporting_only:
+    - docs/PL_CONTROL_PLANE_G1_S2B_SUPPORTING_EVIDENCE_V1.yaml
+  historical_gap_recorded: true
+  unsupported_inference_used: false
+  markdown_only_evidence_promoted_to_acceptance: false
+
+conflicts_and_resolution:
+  - conflict: The approved Phase 1 policy did not previously have a durable Repo artifact.
+    resolution: Add the Phase 1 policy addendum and reference it from the replacement plan and closeout gate; do not create a new Goal, Plan V2, formal slice, or implementation authority.
+  - conflict: S2B documents reference an unrecoverable historical plan version.
+    resolution: Preserve the historical string and bind new work to the replacement plan version.
+  - conflict: G2 declares a G1 closeout dependency without a recovered G1 gate artifact.
+    resolution: Define PL_CONTROL_PLANE_G1_CLOSEOUT_GATE_V1 as the new explicit dependency authority; do not modify G2 in this reconciliation.
+  - conflict: S1 has a runtime contract but no formal acceptance artifact.
+    resolution: Require S1 acceptance evidence in the replacement closeout gate.
+  - conflict: S2A is implemented locally but production rollout is absent.
+    resolution: Require disposable or staging DB validation; keep production rollout outside G1.
+
+policy_decision:
+  decision_id: PL_CONTROL_PLANE_G1_REPLACEMENT_AUTHORITY_POLICY_DECISION_V1
+  result: PASS_G1_REPLACEMENT_AUTHORITY_POLICY_DECISION
+  approved_by: HUMAN_AUTHORITY
+  approved_at: 2026-07-22
+  approval_scope:
+    - g1_target_maturity
+    - production_external_operations_exclusion
+    - managed_controlled_mode_policy
+    - historical_authority_replacement_policy
+  policy_payload_canonicalization:
+    format: UTF8_LF_SORTED_KEY_VALUE_LINES
+    boolean_encoding: lowercase
+    field_order: LEXICOGRAPHIC_KEY_ORDER
+    line_separator: LF
+  policy_payload:
+    target_maturity: INTERNAL_BETA_IMPLEMENTATION_AND_CANONICAL_E2E_ACCEPTANCE
+    production_db_rollout_required_for_g1_closeout: false
+    production_oauth_provider_registration_required_for_g1_closeout: false
+    zeabur_deployment_required_for_g1_closeout: false
+    controlled_mode_required_for_managed_runtime: true
+    legacy_readonly_allowed_for_explicit_unmanaged_local_reader: true
+    legacy_readonly_accepted_as_managed_g1_authority: false
+    historical_master_plan_recovery_result: NOT_RECOVERABLE
+    replacement_content_equivalence_claimed: false
+  policy_payload_sha256: dbb9f5c585dfbe8e30faf1f224ce91f30db86938496c5bb85ce41199d47dadcd
+  target_maturity: INTERNAL_BETA_IMPLEMENTATION_AND_CANONICAL_E2E_ACCEPTANCE
+  production_db_rollout_required_for_g1_closeout: false
+  production_oauth_provider_registration_required_for_g1_closeout: false
+  zeabur_deployment_required_for_g1_closeout: false
+  controlled_mode_required: true
+  legacy_readonly_allowed_for_explicit_unmanaged_local_reader: true
+  legacy_readonly_accepted_as_managed_g1_authority: false
+
+final_doc_review:
+  review_id: G1_REPLACEMENT_AUTHORITY_FINAL_DOC_REVIEW_V1
+  result: PASS_G1_REPLACEMENT_AUTHORITY_FINAL_DOC_REVIEW
+  reviewed_at: 2026-07-22
+  policy_payload_sha256: dbb9f5c585dfbe8e30faf1f224ce91f30db86938496c5bb85ce41199d47dadcd
+
+gpl_state:
+  mode: MANUAL_HUMAN_GOVERNED
+  goal_id: PL_CONTROL_PLANE_G1
+  plan_version: PL_CONTROL_PLANE_G1_REPLACEMENT_MASTER_PLAN_V1
+  loop:
+    phase: SELECT_NEXT_UNSATISFIED_CRITERION
+    mode: READ_ONLY
+    may_define_slice: false
+    may_execute: false
+  next_state: G1_NEXT_LOOP_SELECTION_REVIEW_PENDING
+
+formal_status:
+  replacement_authority: ESTABLISHED_CANONICAL
+  g1_closeout_gate: DEFINED_NOT_PASSED
+  g1_acceptance: PENDING
+  next_slice: NOT_FORMALLY_DETERMINED
+
+prohibited_claims:
+  - historical_master_plan_recovered
+  - replacement_equivalent_to_historical_master_plan
+  - g1_closed_pass
+  - production_db_rollout_completed
+  - production_oauth_registration_completed
+  - zeabur_deployment_completed
+  - g2_implemented
+  - dmg_or_notarization_completed
+
+authorization:
+  this_artifact_is_docs_only: true
+  source_write: NOT_AUTHORIZED
+  schema_or_migration_write: NOT_AUTHORIZED
+  database_operation: NOT_AUTHORIZED
+  deployment: NOT_AUTHORIZED
+  g2_implementation: NOT_AUTHORIZED
+  commit: NOT_AUTHORIZED
+  push: NOT_AUTHORIZED

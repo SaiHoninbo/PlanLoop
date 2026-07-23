@@ -1,0 +1,171 @@
+artifact: PL_CONTROL_PLANE_G1_S2B_CANONICAL_CLOSEOUT_EVIDENCE_V1
+artifact_version: 1
+artifact_status: CANONICAL_ACCEPTANCE_AUTHORITY
+handoff_artifact: PL_CONTROL_PLANE_G1_S2B_DUAL_LANE_VERIFICATION_HANDOFF_V1
+supporting_evidence_artifact: PL_CONTROL_PLANE_G1_S2B_SUPPORTING_EVIDENCE_V1
+
+goal_id: PL_CONTROL_PLANE_G1
+plan_version: PL_CONTROL_PLANE_MASTER_PLAN_V1_4
+current_slice: S2B_DESKTOP_AUTHORITY_BROKER_VERIFICATION
+lane: CANONICAL_S2B
+authority: S2B_ACCEPTANCE_AUTHORITY
+result: S2B_CLOSED_PASS
+closeout_review_result: PASS_S2B_CLOSEOUT_EVIDENCE_REVIEW
+canonical_gate_b: PASS_ATTEMPT_8
+s2b_acceptance: CLOSED_PASS
+formal_state: S2B_CLOSED_PASS
+next_state: G1_REMAINING_SLICE_READONLY_INVENTORY_PENDING
+
+target_repo:
+  canonical_path: /Users/md/Antigravity MD/PlanLoop
+  remote: https://github.com/SaiHoninbo/PlanLoop.git
+  base_commit: 75aea88b54135637866b62606ee49b3f47570698
+  command_working_directory: apps/desktop-macos
+
+source_identity:
+  base_commit: 75aea88b54135637866b62606ee49b3f47570698
+  source_path_count: 20
+  aggregate_digest: 3c450f194dfa5f8b3aca2951d2074722c1f9b6c9b0f7408869f671aab20686d5
+  manifest_algorithm: CANONICAL_SORTED_RELATIVE_PATH_AND_FILE_SHA256
+  preflight_source_matches: 20
+  post_execution_source_matches: 20
+  source_mismatches: 0
+  post_execution_aggregate_unchanged: true
+
+runner_identity:
+  architecture: arm64
+  swift_executable: /Users/md/Library/Developer/Toolchains/swift-6.3.3-RELEASE.xctoolchain/usr/bin/swift
+  swift_version: 6.3.3
+  swiftpm_version: 6.3.3
+  sdk_version: 26.5
+  target_triple: arm64-apple-macosx26.0
+  node_runtime: /opt/homebrew/bin/node
+  node_version: v26.5.0
+  cloudflared_bin: /opt/homebrew/bin/cloudflared
+  cloudflared_version: 2026.6.1
+  environment_digest: 53d8f36c5c5f71c7cacc16dc4b6300f02320b6ab50640552a63c37f6baea51df
+  cache_root: /private/tmp/planloop-s2b-eighth.1ZWEvj/runner-cache
+
+evidence:
+  root: /private/tmp/planloop-s2b-eighth.1ZWEvj/evidence/gate-b-eighth
+  attempt_state_sha256: 8fdd85b30e91aba7de1a6813911f00223ab2cef3c971a0fbeb69348cbff2be9c
+  gate_b_result_sha256: 371f4e03ce4f99f7fc5f265728a06a5b479b3e8263b60e3f2ef949718a87fad6
+  source_manifest_sha256: 3c450f194dfa5f8b3aca2951d2074722c1f9b6c9b0f7408869f671aab20686d5
+  source_post_execution_sha256: 4e6303dfe40e826f0ffaa07ad0a36a20f47f4680c7e84ebc6b7a748b935938c7
+  v2_provenance_sha256: 791b1e0638a7b0c2a5b1ae2cffeede771b58fd03f3775f88bd10d32c66ba9b1f
+  launch_evidence_sha256: b53960950640873679d27667b807e2981176fc891d2f6a04106b885ab6f42285
+  prior_evidence_postcheck_sha256: 4bc44f3fc7af50f66229d3831fb6e8ae935f77481e077ed72a3dde7e97501ee1
+
+attempt_history:
+  attempt_3:
+    result: S2B_NOT_ACCEPTED
+    consumed: true
+    failure_class: RUNNER_CACHE_PERMISSION
+    source_failure: NOT_INDICATED
+  runner_cache_preflight:
+    result: PASS_RUNNER_MODULE_CACHE_PREFLIGHT
+    consumed_attempt: false
+  attempt_4:
+    execution_result: PASS_REPORTED
+    evidence_result: INCOMPLETE_COMMAND_RECORDS
+    consumed: true
+  attempt_5:
+    result: S2B_NOT_ACCEPTED
+    consumed: true
+    failure_class: INTEGRITY_CHECK_FALSE_NEGATIVE
+    failure_stage: CANONICAL_POST_EXECUTION_REPO_INTEGRITY
+  attempt_6:
+    result: S2B_NOT_ACCEPTED
+    consumed: true
+    failure_class: SUMMARY_SCHEMA_MISMATCH
+  attempt_7:
+    result: S2B_NOT_ACCEPTED
+    consumed: true
+    failure_class: SIGNATURE_NORMALIZATION_FALSE_NEGATIVE
+  attempt_8_preflight:
+    initial_result: BLOCKED_EIGHTH_ATTEMPT_PREFLIGHT
+    failure_command_ref: PREFLIGHT_REPAIR_IDENTITY
+    consumed: false
+    history_preserved: true
+    final_preflight_result: PREFLIGHT_READY
+    final_preflight_consumed: false
+  attempt_8:
+    result: PASS_CANONICAL_GATE_B
+    canonical_gate_b: PASS
+    consumed: true
+    attempt_number: 8
+
+canonical_command_chain:
+  command_record_count: 37
+  command_record_contract: PASS
+  required_fields:
+    - command_ref
+    - command_digest
+    - started_at
+    - completed_at
+    - exit_code
+    - stdout_digest
+    - stderr_digest
+    - environment_digest
+  all_exit_codes_zero: true
+  command_digests_recomputed: 37
+  stdout_digests_recomputed: 37
+  stderr_digests_recomputed: 37
+  timestamp_order_valid: 37
+  swift_build: PASS
+  swift_test: PASS_26_OF_26
+  package: PASS
+  fallback_marker: ABSENT
+  build_and_run_verify_used: false
+
+binary_provenance:
+  required_provenance: SWIFTPM
+  mode: V2_STRUCTURAL_MACHO_NORMALIZATION
+  architecture: arm64
+  uuid_equal: true
+  signature_removed_only_on_evidence_copies: true
+  normalized_digest_equal: true
+  unexpected_binary_differences: 0
+  original_artifacts_mutated: false
+
+codesign_and_launch:
+  codesign_prelaunch: PASS
+  direct_launch: PASS
+  launch_method: DIRECT_OPEN_EXISTING_PACKAGED_APP
+  launch_pid: 7244
+  launch_pid_was_unique_new_process: true
+  launch_pid_cleaned: true
+  codesign_postlaunch: PASS
+  bundle_manifest_equal: true
+  executable_digest_equal: true
+
+integrity:
+  assertion_count: 12
+  passed_count: 12
+  failed_count: 0
+  unknown_count: 0
+  first_failure: null
+  result_source: EXIT_CODE
+
+immutability:
+  formal_repo_modified: false
+  formal_repo_status_digest_unchanged: true
+  prior_attempt_evidence_modified: false
+  forbidden_scope_unchanged: true
+  source_and_build_script_modified_by_closeout: false
+
+supporting_boundary:
+  supporting_evidence_authority: SUPPORTING_EVIDENCE_ONLY
+  canonical_authority: false
+  dmg: OUT_OF_SCOPE
+  notarization: OUT_OF_SCOPE
+  deployment: NOT_PERFORMED
+  commit: NOT_PERFORMED
+  push: NOT_PERFORMED
+
+prohibited_claims:
+  - G1_COMPLETED
+  - CLOUD_DB_ROLLOUT_COMPLETED
+  - G2_IMPLEMENTED
+  - DMG_OR_NOTARIZATION_COMPLETED
+  - DEPLOYMENT_COMPLETED

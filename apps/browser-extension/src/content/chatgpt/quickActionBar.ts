@@ -233,11 +233,7 @@ function createToolbar(
   container.dataset.planloopQuickActionLocation = location;
   container.className = `planloop-quick-action-panel planloop-quick-action-panel-${location}`;
 
-  const header = document.createElement("div");
-  header.className = "planloop-quick-action-header";
-  const title = document.createElement("span");
-  title.className = "planloop-quick-action-title";
-  title.textContent = location === "reply" ? "回覆快捷鈕" : "輸入快捷鈕";
+  const toolbarLabel = location === "reply" ? "回覆快捷鈕" : "輸入快捷鈕";
 
   const collapse = document.createElement("button");
   collapse.type = "button";
@@ -250,13 +246,13 @@ function createToolbar(
   content.dataset.planloopQuickActionsContent = "true";
   content.className = "planloop-quick-action-content";
   content.setAttribute("role", "toolbar");
-  content.setAttribute("aria-label", `${title.textContent}`);
+  content.setAttribute("aria-label", toolbarLabel);
 
   const updateCollapse = (nextCollapsed: boolean): void => {
     content.hidden = nextCollapsed;
     collapse.setAttribute("aria-expanded", String(!nextCollapsed));
     collapse.textContent = nextCollapsed ? "⌃" : "⌄";
-    collapse.setAttribute("aria-label", nextCollapsed ? `展開${title.textContent}` : `收合${title.textContent}`);
+    collapse.setAttribute("aria-label", nextCollapsed ? `展開${toolbarLabel}` : `收合${toolbarLabel}`);
     collapse.title = collapse.getAttribute("aria-label")!;
     container.dataset.planloopCollapsed = String(nextCollapsed);
   };
@@ -304,8 +300,7 @@ function createToolbar(
     content.append(group);
   }
 
-  header.append(title);
-  container.append(header, content, collapse);
+  container.append(content, collapse);
   updateCollapse(collapsed);
   if (placement === "before") anchor.before(container);
   else anchor.after(container);

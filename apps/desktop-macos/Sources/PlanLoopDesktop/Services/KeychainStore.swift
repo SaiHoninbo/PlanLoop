@@ -12,7 +12,7 @@ enum KeychainStoreError: LocalizedError {
     }
 }
 
-final class KeychainStore {
+final class KeychainStore: @unchecked Sendable {
     private let service = "com.planloop.desktop.cloudflare"
     private let account = "tunnel-token"
 
@@ -102,5 +102,57 @@ final class KeychainStore {
         if status == errSecItemNotFound { return nil }
         guard status == errSecSuccess else { throw KeychainStoreError.unexpectedStatus(status) }
         return result as? Data
+    }
+
+    func deleteData(service: String, account: String) throws {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        let status = SecItemDelete(query as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            throw KeychainStoreError.unexpectedStatus(status)
+        }
+    }
+}
+
+struct StoredOAuthTokens: Codable {
+    let tokens: OAuthTokens
+    let savedAt: Date
+
+    var isExpired: Bool {
+        guard let expiresIn = tokens.expiresIn else { return false }
+        return savedAt.addingTimeInterval(TimeInterval(expiresIn)) <= Date()
+    }
+}
+
+final class OAuthTokenStore: @unchecked Sendable {
+    private let keychain: KeychainStore
+    private let service: String
+    private let account: String
+
+    init(
+        keychain: KeychainStore = KeychainStore(),
+        service: String = "com.planloop.desktop.oauth",
+        account: String = "human-access-token-v1",
+    ) {
+        self.keychain = keychain
+        self.service = service
+        self.account = account
+    }
+
+    func save(_ tokens: OAuthTokens, savedAt: Date = Date()) throws {
+        let data = try JSONEncoder().encode(StoredOAuthTokens(tokens: tokens, savedAt: savedAt))
+        try keychain.saveData(data, service: service, account: account)
+    }
+
+    func read() throws -> StoredOAuthTokens? {
+        guard let data = try keychain.readData(service: service, account: account) else { return nil }
+        return try JSONDecoder().decode(StoredOAuthTokens.self, from: data)
+    }
+
+    func delete() throws {
+        try keychain.deleteData(service: service, account: account)
     }
 }

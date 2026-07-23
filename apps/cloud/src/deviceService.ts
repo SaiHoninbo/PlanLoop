@@ -8,6 +8,8 @@ import { CloudDomainError } from "./errors.js";
 import type { ValidatedCloudIdentity } from "./providerBinding.js";
 
 export type DeviceStatus = "PENDING" | "ACTIVE" | "INACTIVE" | "REVOKED";
+export type EnrollmentRequestStatus = "PENDING" | "APPROVED" | "REJECTED" | "EXPIRED" | "CANCELLED";
+export type DeviceEndpointStatus = "ACTIVE" | "REVOKED";
 
 export interface EnrollmentChallengeRecord {
   id: string;
@@ -27,6 +29,7 @@ export interface DeviceRecord {
   publicKeyPem: string;
   publicKeyHash?: string;
   status: DeviceStatus;
+  membershipId?: string | null;
   lastHeartbeatAt: number | null;
   revokedAt?: number | null;
   revokedByUserId?: string | null;
@@ -48,6 +51,59 @@ export interface EnrollmentChallengeResult {
   nonce: string;
   expiresAt: number;
   reused: boolean;
+}
+
+export interface EnrollmentRequestRecord {
+  id: string;
+  idempotencyKey: string;
+  organizationId: string;
+  workspaceId: string;
+  membershipId: string;
+  deviceId: string;
+  status: EnrollmentRequestStatus;
+  expiresAt: number | null;
+  decidedAt: number | null;
+  approvedByUserId: string | null;
+}
+
+export interface EnrollmentRequestCreate {
+  idempotencyKey: string;
+  organizationId: string;
+  workspaceId: string;
+  membershipId: string;
+  deviceId: string;
+  publicKeyPem: string;
+  publicKeyHash: string;
+  challengeId: string;
+  now: number;
+}
+
+export interface EnrollmentRequestResult {
+  request: EnrollmentRequestRecord;
+  device: DeviceRecord;
+}
+
+export interface EnrollmentApprovalRequest {
+  requestId: string;
+  organizationId: string;
+  workspaceId: string;
+  actorUserId: string;
+  now?: number;
+}
+
+export interface DeviceEndpointRegistrationRecord {
+  deviceId: string;
+  endpointIdentity: string;
+  status: DeviceEndpointStatus;
+  revokedAt: number | null;
+}
+
+export interface DeviceEndpointRegistrationRequest {
+  deviceId: string;
+  organizationId: string;
+  workspaceId: string;
+  endpointIdentity: string;
+  now?: number;
 }
 
 export interface AtomicEnrollmentRequest {
@@ -80,9 +136,14 @@ export interface DeviceReadStore {
 
 export interface AtomicDeviceStore extends DeviceReadStore {
   createOrReturnEnrollmentChallenge(request: EnrollmentChallengeRequest): Promise<EnrollmentChallengeResult>;
+  getEnrollmentRequestByIdempotencyKey(idempotencyKey: string): Promise<EnrollmentRequestRecord | null>;
+  createEnrollmentRequestAtomically(request: EnrollmentRequestCreate): Promise<EnrollmentRequestResult>;
+  getEnrollmentRequest(id: string): Promise<EnrollmentRequestRecord | null>;
+  approveEnrollmentRequestAtomically(request: EnrollmentApprovalRequest): Promise<DeviceRecord>;
   enrollDeviceAtomically(request: AtomicEnrollmentRequest): Promise<DeviceRecord>;
   recordHeartbeatAtomically(request: HeartbeatRequest, now: number): Promise<{ deviceId: string; receivedAt: number }>;
   revokeDeviceAtomically(request: DeviceRevocationRequest): Promise<DeviceRevocationResult>;
+  registerEndpointAtomically(request: DeviceEndpointRegistrationRequest): Promise<DeviceEndpointRegistrationRecord>;
 }
 
 export interface LegacyInMemoryDeviceStore extends DeviceReadStore {
@@ -96,9 +157,14 @@ export type DeviceStore = AtomicDeviceStore;
 function isAtomicDeviceStore(store: DeviceReadStore): store is AtomicDeviceStore {
   const candidate = store as Partial<AtomicDeviceStore>;
   return typeof candidate.createOrReturnEnrollmentChallenge === "function" &&
+    typeof candidate.getEnrollmentRequestByIdempotencyKey === "function" &&
+    typeof candidate.createEnrollmentRequestAtomically === "function" &&
+    typeof candidate.getEnrollmentRequest === "function" &&
+    typeof candidate.approveEnrollmentRequestAtomically === "function" &&
     typeof candidate.enrollDeviceAtomically === "function" &&
     typeof candidate.recordHeartbeatAtomically === "function" &&
-    typeof candidate.revokeDeviceAtomically === "function";
+    typeof candidate.revokeDeviceAtomically === "function" &&
+    typeof candidate.registerEndpointAtomically === "function";
 }
 
 export function publicKeyHashFromPem(publicKeyPem: string): string {
@@ -141,6 +207,8 @@ export interface EnrollDeviceRequest {
   deviceId: string;
   organizationId: string;
   workspaceId: string;
+  membershipId: string;
+  idempotencyKey: string;
   challengeId: string;
   nonce: string;
   issuedAt: string;
@@ -149,26 +217,68 @@ export interface EnrollDeviceRequest {
 }
 
 export async function enrollDevice(
-  human: ValidatedCloudIdentity & { membershipActive: boolean; role: string; userId?: string | null },
+  human: ValidatedCloudIdentity & { membershipActive: boolean; role: string; membershipId?: string | null; userId?: string | null },
   request: EnrollDeviceRequest,
   store: DeviceReadStore,
   now = Date.now(),
 ): Promise<DeviceRecord> {
+  return (await requestDeviceEnrollment(human, request, store, now)).device;
+}
+
+export async function requestDeviceEnrollment(
+  human: ValidatedCloudIdentity & { membershipActive: boolean; role: string; membershipId?: string | null; userId?: string | null },
+  request: EnrollDeviceRequest,
+  store: DeviceReadStore,
+  now = Date.now(),
+): Promise<EnrollmentRequestResult> {
   if (!isAtomicDeviceStore(store)) {
     throw new CloudDomainError("ATOMIC_DEVICE_STORE_REQUIRED", "atomic device persistence is required", 500);
   }
-  if (!human.membershipActive || !["workspace_owner", "workspace_admin"].includes(human.role)) {
-    throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
+  if (!human.membershipActive || !human.membershipId) {
+    throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "an active membership is required", 403);
   }
   if (human.organizationId !== request.organizationId) {
     throw new CloudDomainError("ORGANIZATION_MISMATCH", "human identity is not in the requested organization", 403);
+  }
+  if (human.membershipId !== request.membershipId) {
+    throw new CloudDomainError("MEMBERSHIP_BINDING_MISMATCH", "enrollment must target the requesting membership", 403);
+  }
+  const publicKeyHash = publicKeyHashFromPem(request.publicKeyPem);
+  const existing = await store.getEnrollmentRequestByIdempotencyKey(request.idempotencyKey);
+  if (existing) {
+    if (
+      existing.organizationId !== request.organizationId ||
+      existing.workspaceId !== request.workspaceId ||
+      existing.membershipId !== request.membershipId ||
+      existing.deviceId !== request.deviceId
+    ) {
+      throw new CloudDomainError("ENROLLMENT_IDEMPOTENCY_CONFLICT", "idempotency key is bound to different enrollment data", 409);
+    }
+    const device = await store.getDevice(existing.deviceId);
+    if (!device) throw new CloudDomainError("DEVICE_NOT_FOUND", "device was not found", 409);
+    if (
+      device.organizationId !== request.organizationId ||
+      device.workspaceId !== request.workspaceId ||
+      (device.membershipId !== null && device.membershipId !== request.membershipId) ||
+      device.publicKeyHash !== publicKeyHash
+    ) {
+      throw new CloudDomainError("ENROLLMENT_IDEMPOTENCY_CONFLICT", "idempotency key is bound to different enrollment data", 409);
+    }
+    return { request: existing, device };
+  }
+  const existingDevice = await store.getDevice(request.deviceId);
+  if (existingDevice && (existingDevice.organizationId !== request.organizationId || existingDevice.workspaceId !== request.workspaceId)) {
+    throw new CloudDomainError("DEVICE_BINDING_CONFLICT", "device is bound to another organization or workspace", 409);
+  }
+  if (existingDevice?.status === "ACTIVE") {
+    throw new CloudDomainError("ACTIVE_DEVICE_REENROLLMENT_FORBIDDEN", "an active device must be revoked before reenrollment", 409);
   }
   assertIssuedAt(request.issuedAt, now);
   const challenge = await store.getChallenge(request.challengeId);
   if (!challenge || challenge.consumedAt !== null || challenge.expiresAt <= now) {
     throw new CloudDomainError("ENROLLMENT_CHALLENGE_INVALID", "enrollment challenge is invalid or expired", 409);
   }
-  if (challenge.organizationId !== request.organizationId || challenge.workspaceId !== request.workspaceId || challenge.nonce !== request.nonce) {
+  if (challenge.organizationId !== request.organizationId || challenge.workspaceId !== request.workspaceId || (challenge.deviceId !== undefined && challenge.deviceId !== request.deviceId) || challenge.nonce !== request.nonce) {
     throw new CloudDomainError("ENROLLMENT_BINDING_MISMATCH", "enrollment challenge binding does not match", 403);
   }
 
@@ -181,8 +291,35 @@ export async function enrollDevice(
     issuedAt: request.issuedAt,
   }), request.deviceKeySignature);
 
-  const publicKeyHash = publicKeyHashFromPem(request.publicKeyPem);
-  return store.enrollDeviceAtomically({ human, request, publicKeyHash, now });
+  return store.createEnrollmentRequestAtomically({
+    idempotencyKey: request.idempotencyKey,
+    organizationId: request.organizationId,
+    workspaceId: request.workspaceId,
+    membershipId: request.membershipId,
+    deviceId: request.deviceId,
+    publicKeyPem: request.publicKeyPem,
+    publicKeyHash,
+    challengeId: request.challengeId,
+    now,
+  });
+}
+
+export async function approveEnrollmentRequest(
+  human: ValidatedCloudIdentity & { membershipActive: boolean; role: string; userId?: string | null },
+  request: Omit<EnrollmentApprovalRequest, "actorUserId">,
+  store: DeviceReadStore,
+  now = Date.now(),
+): Promise<DeviceRecord> {
+  if (!isAtomicDeviceStore(store)) {
+    throw new CloudDomainError("ATOMIC_DEVICE_STORE_REQUIRED", "atomic device persistence is required", 500);
+  }
+  if (!human.membershipActive || !["workspace_owner", "workspace_admin"].includes(human.role) || !human.userId) {
+    throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
+  }
+  if (human.organizationId !== request.organizationId) {
+    throw new CloudDomainError("ORGANIZATION_MISMATCH", "human identity is not in the requested organization", 403);
+  }
+  return store.approveEnrollmentRequestAtomically({ ...request, actorUserId: human.userId, now });
 }
 
 export interface HeartbeatRequest {
@@ -225,6 +362,9 @@ export async function recordHeartbeat(
 export class InMemoryDeviceStore implements AtomicDeviceStore, LegacyInMemoryDeviceStore {
   private readonly challenges = new Map<string, EnrollmentChallengeRecord>();
   private readonly devices = new Map<string, DeviceRecord>();
+  private readonly enrollmentRequests = new Map<string, EnrollmentRequestRecord>();
+  private readonly enrollmentRequestsByIdempotency = new Map<string, string>();
+  private readonly endpoints = new Map<string, DeviceEndpointRegistrationRecord>();
   private readonly heartbeatNonces = new Map<string, Set<string>>();
 
   addChallenge(challenge: EnrollmentChallengeRecord): void { this.challenges.set(challenge.id, challenge); }
@@ -252,6 +392,9 @@ export class InMemoryDeviceStore implements AtomicDeviceStore, LegacyInMemoryDev
     }
     if (existingDevice?.status === "REVOKED") {
       throw new CloudDomainError("DEVICE_REVOKED", "device is revoked", 409);
+    }
+    if (existingDevice?.status === "ACTIVE") {
+      throw new CloudDomainError("ACTIVE_DEVICE_REENROLLMENT_FORBIDDEN", "an active device must be revoked before reenrollment", 409);
     }
     const existing = [...this.challenges.values()].find((challenge) =>
       challenge.deviceId === request.deviceId &&
@@ -293,6 +436,100 @@ export class InMemoryDeviceStore implements AtomicDeviceStore, LegacyInMemoryDev
     };
   }
 
+  async getEnrollmentRequest(id: string): Promise<EnrollmentRequestRecord | null> {
+    const request = this.enrollmentRequests.get(id);
+    return request ? { ...request } : null;
+  }
+
+  async getEnrollmentRequestByIdempotencyKey(idempotencyKey: string): Promise<EnrollmentRequestRecord | null> {
+    const id = this.enrollmentRequestsByIdempotency.get(idempotencyKey);
+    const request = id ? this.enrollmentRequests.get(id) : undefined;
+    return request ? { ...request } : null;
+  }
+
+  async createEnrollmentRequestAtomically(request: EnrollmentRequestCreate): Promise<EnrollmentRequestResult> {
+    const existingId = this.enrollmentRequestsByIdempotency.get(request.idempotencyKey);
+    if (existingId) {
+      const existing = this.enrollmentRequests.get(existingId)!;
+      if (existing.organizationId !== request.organizationId || existing.workspaceId !== request.workspaceId || existing.membershipId !== request.membershipId || existing.deviceId !== request.deviceId) {
+        throw new CloudDomainError("ENROLLMENT_IDEMPOTENCY_CONFLICT", "idempotency key is bound to different enrollment data", 409);
+      }
+      const device = this.devices.get(existing.deviceId);
+      if (!device) throw new CloudDomainError("DEVICE_NOT_FOUND", "device was not found", 409);
+      if (
+        device.organizationId !== request.organizationId ||
+        device.workspaceId !== request.workspaceId ||
+        (device.membershipId !== null && device.membershipId !== request.membershipId) ||
+        device.publicKeyHash !== request.publicKeyHash
+      ) {
+        throw new CloudDomainError("ENROLLMENT_IDEMPOTENCY_CONFLICT", "idempotency key is bound to different enrollment data", 409);
+      }
+      return { request: { ...existing }, device: { ...device } };
+    }
+    const existingDevice = this.devices.get(request.deviceId);
+    if (existingDevice && (existingDevice.organizationId !== request.organizationId || existingDevice.workspaceId !== request.workspaceId)) {
+      throw new CloudDomainError("DEVICE_BINDING_CONFLICT", "device is bound to another organization or workspace", 409);
+    }
+    if (existingDevice?.status === "REVOKED") throw new CloudDomainError("DEVICE_REVOKED", "device is revoked", 409);
+    if (existingDevice?.status === "ACTIVE") throw new CloudDomainError("ACTIVE_DEVICE_REENROLLMENT_FORBIDDEN", "an active device must be revoked before reenrollment", 409);
+    if (existingDevice?.publicKeyHash && existingDevice.publicKeyHash !== request.publicKeyHash) {
+      throw new CloudDomainError("DEVICE_KEY_MISMATCH", "device key does not match the existing installation identity", 409);
+    }
+    const duplicateKey = [...this.devices.values()].find(device => device.id !== request.deviceId && device.publicKeyHash === request.publicKeyHash);
+    if (duplicateKey) throw new CloudDomainError("PUBLIC_KEY_ALREADY_REGISTERED", "public key is already registered", 409);
+    const device = existingDevice ?? {
+      id: request.deviceId,
+      organizationId: request.organizationId,
+      workspaceId: request.workspaceId,
+      publicKeyPem: request.publicKeyPem,
+      publicKeyHash: request.publicKeyHash,
+      status: "PENDING" as const,
+      membershipId: null,
+      lastHeartbeatAt: null,
+      revokedAt: null,
+      revokedByUserId: null,
+    };
+    this.devices.set(device.id, device);
+    const enrollment: EnrollmentRequestRecord = {
+      id: randomUUID(),
+      idempotencyKey: request.idempotencyKey,
+      organizationId: request.organizationId,
+      workspaceId: request.workspaceId,
+      membershipId: request.membershipId,
+      deviceId: request.deviceId,
+      status: "PENDING",
+      expiresAt: request.now + 10 * 60_000,
+      decidedAt: null,
+      approvedByUserId: null,
+    };
+    this.enrollmentRequests.set(enrollment.id, enrollment);
+    this.enrollmentRequestsByIdempotency.set(enrollment.idempotencyKey, enrollment.id);
+    return { request: { ...enrollment }, device: { ...device } };
+  }
+
+  async approveEnrollmentRequestAtomically(request: EnrollmentApprovalRequest): Promise<DeviceRecord> {
+    const enrollment = this.enrollmentRequests.get(request.requestId);
+    if (!enrollment) throw new CloudDomainError("ENROLLMENT_REQUEST_NOT_FOUND", "enrollment request was not found", 404);
+    if (enrollment.organizationId !== request.organizationId || enrollment.workspaceId !== request.workspaceId) throw new CloudDomainError("ENROLLMENT_BINDING_MISMATCH", "enrollment request is outside the requested scope", 403);
+    if (enrollment.status === "APPROVED") {
+      const approved = this.devices.get(enrollment.deviceId);
+      if (!approved) throw new CloudDomainError("DEVICE_NOT_FOUND", "device was not found", 409);
+      return { ...approved };
+    }
+    if (enrollment.status !== "PENDING" || (enrollment.expiresAt !== null && enrollment.expiresAt <= (request.now ?? Date.now()))) throw new CloudDomainError("ENROLLMENT_REQUEST_NOT_APPROVABLE", "enrollment request is not pending", 409);
+    const device = this.devices.get(enrollment.deviceId);
+    if (!device) throw new CloudDomainError("DEVICE_NOT_FOUND", "device was not found", 409);
+    if (device.status === "REVOKED") throw new CloudDomainError("DEVICE_REVOKED", "device is revoked", 409);
+    const challenge = [...this.challenges.values()].find(candidate => candidate.deviceId === enrollment.deviceId && candidate.organizationId === enrollment.organizationId && candidate.workspaceId === enrollment.workspaceId && candidate.consumedAt === null && candidate.expiresAt > (request.now ?? Date.now()));
+    if (!challenge) throw new CloudDomainError("ENROLLMENT_CHALLENGE_INVALID", "enrollment challenge is invalid or expired", 409);
+    challenge.consumedAt = request.now ?? Date.now();
+    const next = { ...device, status: "ACTIVE" as const, membershipId: enrollment.membershipId };
+    this.devices.set(next.id, next);
+    const approvedAt = request.now ?? Date.now();
+    this.enrollmentRequests.set(enrollment.id, { ...enrollment, status: "APPROVED", decidedAt: approvedAt, approvedByUserId: request.actorUserId });
+    return { ...next };
+  }
+
   async enrollDeviceAtomically(request: AtomicEnrollmentRequest): Promise<DeviceRecord> {
     const challenge = await this.getChallenge(request.request.challengeId);
     if (!challenge || challenge.consumedAt !== null || challenge.expiresAt <= request.now) {
@@ -332,7 +569,8 @@ export class InMemoryDeviceStore implements AtomicDeviceStore, LegacyInMemoryDev
       workspaceId: request.request.workspaceId,
       publicKeyPem: request.request.publicKeyPem,
       publicKeyHash: request.publicKeyHash,
-      status: "ACTIVE",
+      status: "PENDING",
+      membershipId: null,
       lastHeartbeatAt: null,
       revokedAt: null,
       revokedByUserId: null,
@@ -359,6 +597,25 @@ export class InMemoryDeviceStore implements AtomicDeviceStore, LegacyInMemoryDev
     const revokedAt = request.now ?? Date.now();
     const next = { ...device, status: "REVOKED" as const, revokedAt, revokedByUserId: request.actorUserId };
     this.devices.set(device.id, next);
+    const endpoint = this.endpoints.get(device.id);
+    if (endpoint) this.endpoints.set(device.id, { ...endpoint, status: "REVOKED", revokedAt });
     return { deviceId: next.id, status: next.status, revokedAt, stateChanged: true };
+  }
+
+  async registerEndpointAtomically(request: DeviceEndpointRegistrationRequest): Promise<DeviceEndpointRegistrationRecord> {
+    const device = this.devices.get(request.deviceId);
+    if (!device) throw new CloudDomainError("DEVICE_NOT_FOUND", "device was not found", 404);
+    if (device.organizationId !== request.organizationId || device.workspaceId !== request.workspaceId) throw new CloudDomainError("DEVICE_BINDING_CONFLICT", "device is outside the requested scope", 403);
+    if (device.status !== "ACTIVE") throw new CloudDomainError("DEVICE_NOT_ACTIVE", "device is not active", 409);
+    const existing = this.endpoints.get(device.id);
+    if (existing) {
+      if (existing.endpointIdentity !== request.endpointIdentity) throw new CloudDomainError("ENDPOINT_REASSIGNMENT_FORBIDDEN", "device endpoint identity cannot be reassigned", 409);
+      if (existing.status !== "ACTIVE") throw new CloudDomainError("ENDPOINT_REVOKED", "device endpoint is revoked", 409);
+      return { ...existing };
+    }
+    if ([...this.endpoints.values()].some(endpoint => endpoint.endpointIdentity === request.endpointIdentity)) throw new CloudDomainError("ENDPOINT_IDENTITY_CONFLICT", "endpoint identity is already registered", 409);
+    const registration = { deviceId: device.id, endpointIdentity: request.endpointIdentity, status: "ACTIVE" as const, revokedAt: null };
+    this.endpoints.set(device.id, registration);
+    return { ...registration };
   }
 }

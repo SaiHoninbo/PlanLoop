@@ -58,7 +58,7 @@ describe("provider-neutral contract v1.1", () => {
   });
 
   it("parses a strict readonly control authority snapshot", () => {
-    expect(parseControlAuthoritySnapshot({
+    const snapshot = parseControlAuthoritySnapshot({
       snapshotVersion: 1,
       sessionId: "session-1",
       workspaceId: "workspace-1",
@@ -68,7 +68,30 @@ describe("provider-neutral contract v1.1", () => {
       authorityRevision: 2,
       scope: [READONLY_CAPABILITY_SCOPE],
       expiresAt: "2026-07-19T00:05:00.000Z",
-    })).toMatchObject({ sessionId: "session-1", authorityRevision: 2 });
+    });
+
+    expect(snapshot).toEqual({
+      snapshotVersion: 1,
+      sessionId: "session-1",
+      workspaceId: "workspace-1",
+      deviceId: "device-1",
+      repositoryId: "repo-1",
+      activeGoalRef: "goal-1",
+      authorityRevision: 2,
+      scope: [READONLY_CAPABILITY_SCOPE],
+      expiresAt: "2026-07-19T00:05:00.000Z",
+    });
+    expect(Object.keys(snapshot).sort()).toEqual([
+      "activeGoalRef",
+      "authorityRevision",
+      "deviceId",
+      "expiresAt",
+      "repositoryId",
+      "scope",
+      "sessionId",
+      "snapshotVersion",
+      "workspaceId",
+    ]);
   });
 
   it("rejects unknown identity fields and non-readonly scope", () => {

@@ -1,0 +1,242 @@
+artifact: PL_CONTROL_PLANE_G1_S2A_CANONICAL_CLOUD_INTEGRATION_ACCEPTANCE_V1
+artifact_version: 1
+artifact_status: FORMAL_SLICE_ACCEPTANCE_BLOCKED
+authority: HUMAN_APPROVED_G1_S2A_CANONICAL_CLOUD_INTEGRATION_ACCEPTANCE_V1
+approval_provenance: CHAT_LEVEL_HUMAN_AUTHORITY_DECISION
+authorization_id: G1_S2A_CANONICAL_CLOUD_INTEGRATION_ACCEPTANCE_V1
+
+goal_id: PL_CONTROL_PLANE_G1
+plan_version: PL_CONTROL_PLANE_G1_REPLACEMENT_MASTER_PLAN_V1
+formal_slice_name: PL_CONTROL_PLANE_G1_S2A_CANONICAL_CLOUD_INTEGRATION_ACCEPTANCE_V1
+
+authority_state:
+  human_authority: GRANTED_IN_CHAT
+  execution_authority: GRANTED_WITHIN_APPROVED_SCOPE
+  execution_model: GPL_MA_READ_PARALLEL_DB_SERIAL
+  source_write: NONE
+  test_write: NONE
+  schema_or_migration_write: NONE
+  database_operation: NONE
+  external_operation: NONE
+  git_mutation: NONE
+  formal_slice_acceptance: NOT_PASSED
+
+reconciliation_result:
+  implementation: PRESENT_LOCALLY_NOT_ACCEPTED
+  formal_slice_state: BLOCKED_BEFORE_ACCEPTANCE
+  result: BLOCKED_G1_S2A_CANONICAL_CLOUD_INTEGRATION_ACCEPTANCE
+  g1_closeout: NOT_READY
+  next_state: S2A_SOURCE_SCHEMA_REPAIR_AUTHORITY_REVIEW_PENDING
+
+repo_identity:
+  provenance: COORDINATOR_LOCAL_SHELL_EVIDENCE
+  canonical_path: /Users/md/Antigravity MD/PlanLoop
+  git_root: /Users/md/Antigravity MD/PlanLoop
+  branch: main
+  head: 75aea88b54135637866b62606ee49b3f47570698
+  remote:
+    origin_fetch: https://github.com/SaiHoninbo/PlanLoop.git
+    origin_push: https://github.com/SaiHoninbo/PlanLoop.git
+  worktree_identity: MATCHED_CANONICAL_REPO
+
+preflight:
+  s2a_acceptance_artifact_before_write: ABSENT
+  coordinator_dirty_baseline:
+    total_status_entries: 84
+    tracked_unstaged: 51
+    staged: 0
+    untracked: 33
+    provenance: PRIOR_COORDINATOR_LOCAL_SHELL_EVIDENCE_REPORTED_BEFORE_THIS_EXECUTION
+    pre_existing_changes_preserved: true
+    numeric_reconciliation: NOT_REPRODUCIBLE_FROM_PERSISTED_PREIMAGE_CAPTURE
+  git_locks:
+    .git/index.lock: ABSENT
+    .git/HEAD.lock: ABSENT
+    .git/refs/heads/main.lock: ABSENT
+    .git/shallow.lock: ABSENT
+  other_writer_check:
+    git_lock_result: NONE_FOUND
+    desktop_build_lock: PRESENT
+    desktop_build_lock_path: apps/desktop-macos/.build/.lock
+    desktop_build_lock_contents: "14066"
+    process_identity_check: INCONCLUSIVE_PROCESS_ENUMERATION_DENIED
+    linked_worktree_check: OTHER_WORKTREE_OBSERVED_SAME_HEAD
+    overlapping_writer_status: NOT_PROVEN_ABSENT
+  codebase_memory_mcp: UNAVAILABLE_TRANSPORT_CLOSED
+  fallback_discovery: LOCAL_SHELL_READ_ONLY
+  postgres_runtime:
+    existing_runtime: COLIMA
+    started_for_preflight: true
+    stopped_after_block: true
+    image_pull: NONE
+    cached_image: postgres:16-alpine
+    cached_image_digest: sha256:57c72fd2a128e416c7fcc499958864df5301e940bca0a56f58fddf30ffc07777
+    disposable_container_created: false
+    disposable_database_created: false
+    cleanup_required_for_container_or_database: false
+
+post_write_readback:
+  provenance: COORDINATOR_LOCAL_SHELL_EVIDENCE_AFTER_THIS_ARTIFACT_WRITE
+  total_status_entries: 109
+  tracked_unstaged: 51
+  staged: 0
+  untracked: 58
+  this_authorization_added:
+    - path: docs/PL_CONTROL_PLANE_G1_S2A_CANONICAL_CLOUD_INTEGRATION_ACCEPTANCE_V1.yaml
+      status: UNTRACKED
+  status_delta_from_prior_reported_baseline: NOT_ATTRIBUTED
+  reason: >-
+    The numeric pre-write status capture was not persisted, and the current
+    worktree has an inconclusive overlapping-writer check; the status delta is
+    therefore not claimed as caused by this writer.
+
+reviewer_lineage:
+  execution_model: THREE_READ_ONLY_REVIEWERS_SINGLE_SERIAL_WRITER
+  reviewers:
+    - agent_id: 019f8b0f-291d-7691-9fdf-e27a0ccbc009
+      lane: A_MIGRATION_PRISMA_CONTRACT
+      result: BLOCKED_FOR_ACCEPTANCE
+      operations: READ_ONLY
+      edits: NONE
+      execution: NONE
+      findings:
+        - id: S2A_SCHEMA_MIGRATION_ON_DELETE_CONTRACT_MISMATCH
+          severity: BLOCKING
+          files:
+            - apps/cloud/prisma/schema.prisma
+            - apps/cloud/prisma/migrations/0006_membership_device_authority/migration.sql
+          detail: >-
+            Prisma schema declares ControlSession.membership and
+            ReadonlyCapability.membership with onDelete Restrict, while
+            migration 0006 creates the corresponding Membership foreign keys
+            with ON DELETE SET NULL.
+          required_action: PRODUCTION_SCHEMA_OR_MIGRATION_REPAIR
+          permitted_by_s2a_package: false
+    - agent_id: 019f8b0f-2a63-7501-9107-556025d7e2f1
+      lane: B_RUNTIME_PERSISTENCE
+      result: BLOCKED_FOR_ACCEPTANCE
+      operations: READ_ONLY
+      edits: NONE
+      execution: NONE
+      findings:
+        - id: S2A_PRISMA_DEVICE_MEMBERSHIP_MAPPING_MISSING
+          severity: BLOCKING
+          file: apps/cloud/src/stores/prismaAuthoritySnapshotStore.ts
+          detail: >-
+            The toDevice adapter does not select or map membershipId into the
+            DeviceRecord, while consumeNonceAndReadAuthority compares the
+            device membership to the session membership. This makes the
+            Prisma authority binding invalid for otherwise valid membership
+            authority snapshots.
+          required_action: PRODUCTION_SOURCE_REPAIR
+          permitted_by_s2a_package: false
+    - agent_id: 019f8b0f-2d2d-73b0-902a-25d98d53204d
+      lane: C_EVIDENCE_SOURCE_IDENTITY
+      result: BLOCKED_FOR_ACCEPTANCE
+      operations: READ_ONLY
+      edits: NONE
+      execution: NONE
+      findings:
+        - id: S2A_CURRENT_DB_EVIDENCE_ABSENT
+          severity: BLOCKING_AFTER_SOURCE_REVIEW
+          detail: >-
+            No current S2A database runner identity, migration result record,
+            integration command record, or disposable database cleanup record
+            exists because execution was stopped before database creation.
+        - id: S2A_SOURCE_IDENTITY_NOT_DURABLE
+          severity: EVIDENCE_GAP
+          detail: >-
+            The worktree is dirty and the S2A acceptance artifact is a
+            working-tree-only record; committed and remote durability are not
+            established.
+
+allowed_test_scope:
+  files:
+    - path: apps/cloud/tests/prismaAuthoritySnapshot.integration.test.ts
+      sha256: 2eae43495e62a26370d7d467d302cc1f19c460d5808b0501c4a363ea5507731a
+    - path: apps/cloud/tests/prismaDeviceLifecycle.integration.test.ts
+      sha256: 7770995640ab43258b40b53922758dc0b67a94243964d4dff5a766536a076cc7
+    - path: apps/cloud/tests/prismaProviderMembership.integration.test.ts
+      sha256: 3c1baea885aa069f8ca42be9f2ea840c1329377b6499d5419649a3dce5ab5810
+    - path: apps/cloud/tests/prismaStores.integration.test.ts
+      sha256: 9fc9b34c981489e30c3aefedf691661962551fff3ffdd98e2b0a07657debc3f9
+    - path: apps/cloud/tests/prismaMigration005.test.ts
+      sha256: dabf4ef2ff5df059397a59b70a6188966c2a5125d19aaa3b99bf14d6fc1d2ba7
+    - path: apps/cloud/tests/authoritySnapshot.test.ts
+      sha256: ebeb048e5aa08bbfbd3a1e4326b915d9a038c4d8aec34c7ea5f7c02e3fc38389
+    - path: apps/cloud/tests/projectRefAuthority.test.ts
+      sha256: d5589ac4d65ec23c331db076638bc9727494e19535e672265e91a75967350b9b
+    - path: apps/cloud/tests/apiContract.test.ts
+      sha256: 0e0b2d6a4809c61c64fa71c654835e25789c28933e3c00e67a2f384a530f6a04
+  manifest_status: PRE_WRITE_READ_ONLY_SNAPSHOT
+  aggregate_method: >-
+    Compute SHA-256 for each listed raw file, emit one UTF-8 LF record
+    '<sha256><two spaces><repo-relative-path>', bytewise sort complete records,
+    join with one LF and no trailing LF, then SHA-256 the resulting bytes.
+  aggregate_sha256: 9ab5e2c43429e89ad54061f3c28a299574fa1dec13f9401c4c97248be45e1768
+  changed_by_this_authorization: NONE
+
+schema_migration_read_only_snapshot:
+  files:
+    - path: apps/cloud/prisma/schema.prisma
+      sha256: 583eefbd65a6d50daea8a1af76c3745514f485b3d4411fc824fe899611ec2a64
+    - path: apps/cloud/prisma/migrations/0001_initial/migration.sql
+      sha256: 2cfdfe0492e582f9485a99c10808acf03f0dc66f6df978b1b635afe7d9ce9be6
+    - path: apps/cloud/prisma/migrations/0002_add_control_plane/migration.sql
+      sha256: 3423f068748254f97695163b97452a7843f06e4a12ee5009bfba9f037d0e5017
+    - path: apps/cloud/prisma/migrations/0003_add_membership_device/migration.sql
+      sha256: 89d673f833033c30fd348ad4567917b7f4e801fb54f94f428f04646b121f1bbc
+    - path: apps/cloud/prisma/migrations/0004_control_plane_authority/migration.sql
+      sha256: 9d2f4040014969d132bfccad4959cd136c66c4ccffb8fa8d0f437a966e6ff09a
+    - path: apps/cloud/prisma/migrations/0005_project_ref_authority/migration.sql
+      sha256: d8c881ea8072113046d31c3787c94ddfd97464b61282619805a0e5368e74cde6
+    - path: apps/cloud/prisma/migrations/0006_membership_device_authority/migration.sql
+      sha256: 7928f13f78a3ffa9d00d8ddf0614a1f7c5e06084ae89ec2e0cb2487078a75046
+  mutation_by_this_authorization: NONE
+
+execution_evidence:
+  database_operation: NONE
+  migration_execution: NONE
+  integration_execution: NONE
+  unit_test_execution: NONE
+  typecheck_execution: NONE
+  source_write: NONE
+  test_write: NONE
+  schema_write: NONE
+  migration_write: NONE
+  shared_contract_write: NONE
+  build: NONE
+  package_install: NONE
+  external_network: NONE
+  external_operation: NONE
+  stage_commit_push_merge: NONE
+  temporary_resource_cleanup: >-
+    No S2A container, volume, database, or temporary schema was created;
+    existing Colima runtime was stopped after the preflight block.
+
+stop_conditions:
+  triggered:
+    - production_source_defect_requires_forbidden_repair
+    - schema_or_migration_defect_requires_forbidden_repair
+    - current_db_evidence_cannot_be_created_without_passing_the_above_review
+    - overlapping_writer_absence_not_proven_due_to_existing_desktop_build_lock
+  not_triggered:
+    - test_only_repair_iteration_limit
+    - disposable_database_cleanup_failure
+  required_stop_after_execution: true
+
+closure:
+  success_result: NOT_REACHED
+  blocked_result: BLOCKED_G1_S2A_CANONICAL_CLOUD_INTEGRATION_ACCEPTANCE
+  formal_slice_acceptance: NOT_PASSED
+  source_write_authority: NOT_CONSUMED_NO_SOURCE_WRITE
+  next_action: >-
+    Human Authority must approve a bounded source/schema repair package for
+    the two blocking defects before any S2A database or integration run.
+  next_formal_slice: NOT_CREATED
+  g1_closeout: NOT_READY
+  durability:
+    working_tree: ESTABLISHED_FOR_THIS_ARTIFACT
+    git_tracking: UNTRACKED
+    committed: NOT_ESTABLISHED
+    remote: NOT_VERIFIED

@@ -2,7 +2,7 @@ import Fastify, { type FastifyInstance } from "fastify";
 import { z } from "zod";
 import { CloudDomainError } from "./errors.js";
 import { validateCloudAccessToken, type ProviderCandidateStore, type ValidatedCloudIdentity } from "./providerBinding.js";
-import { enrollDevice, recordHeartbeat, type DeviceStore } from "./deviceService.js";
+import { approveEnrollmentRequest, requestDeviceEnrollment, recordHeartbeat, type DeviceStore } from "./deviceService.js";
 import { issueAuthoritySnapshot, type AuthoritySnapshotStore } from "./authoritySnapshotService.js";
 import { parseAuthoritySnapshotRequest } from "@planloop/shared-contracts";
 import {
@@ -22,6 +22,8 @@ const enrollmentSchema = z.object({
   deviceId: uuid,
   organizationId: uuid,
   workspaceId: uuid,
+  membershipId: uuid,
+  idempotencyKey: z.string().trim().min(1).max(256),
   challengeId: uuid,
   nonce: z.string().min(1),
   issuedAt: z.string().datetime({ offset: true }),
@@ -42,6 +44,7 @@ const challengeSchema = z.object({
   deviceId: uuid,
   organizationId: uuid,
   workspaceId: uuid,
+  membershipId: uuid,
 }).strict();
 
 const discoverySchema = z.object({
@@ -53,6 +56,7 @@ const revokeSchema = z.object({
 }).strict();
 
 const devicePathSchema = z.object({ deviceId: uuid }).strict();
+const enrollmentRequestPathSchema = z.object({ requestId: uuid }).strict();
 const controlSessionPathSchema = z.object({ sessionId: uuid }).strict();
 const capabilityPathSchema = z.object({ capabilityId: uuid }).strict();
 const controlSessionCreateSchema = z.object({ deviceId: uuid, workspaceId: uuid, projectRef: z.string().trim().min(1).max(256) }).strict();
@@ -60,6 +64,7 @@ const projectRefSchema = z.object({ projectRef: z.string().trim().min(1).max(256
 const repositoryBindSchema = z.object({ repositoryId: uuid }).strict();
 const activeGoalSchema = z.object({ activeGoalRef: z.string().trim().min(1).max(256) }).strict();
 const capabilityIssueSchema = z.object({ ttlSeconds: z.number().int().min(1).max(900).optional() }).strict();
+const endpointSchema = z.object({ endpointIdentity: z.string().regex(/^[A-Za-z0-9_-]{16,256}$/) }).strict();
 
 function bearer(request: { headers: { authorization?: unknown } }): string {
   const raw = request.headers.authorization;
@@ -90,7 +95,7 @@ export interface CloudAppDependencies {
   deviceStore: DeviceStore;
   controlPlaneStore?: ControlPlaneStore;
   authoritySnapshotStore?: AuthoritySnapshotStore;
-  resolveMembership(identity: ValidatedCloudIdentity, workspaceId: string): Promise<{ membershipActive: boolean; role: string; userId?: string | null }>;
+  resolveMembership(identity: ValidatedCloudIdentity, workspaceId: string): Promise<{ membershipActive: boolean; role: string; membershipId?: string | null; userId?: string | null }>;
   readiness?: () => Promise<void>;
 }
 
@@ -140,8 +145,8 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       const body = challengeSchema.parse(request.body);
       const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
       const membership = await dependencies.resolveMembership(identity, body.workspaceId);
-      if (!membership.membershipActive || !["workspace_owner", "workspace_admin"].includes(membership.role)) {
-        throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
+      if (!membership.membershipActive || !membership.membershipId || membership.membershipId !== body.membershipId) {
+        throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "the requesting active membership is required", 403);
       }
       if (identity.organizationId !== body.organizationId) {
         throw new CloudDomainError("ORGANIZATION_MISMATCH", "human identity is not in the requested organization", 403);
@@ -172,10 +177,58 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       const body = enrollmentSchema.parse(request.body);
       const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
       const membership = await dependencies.resolveMembership(identity, body.workspaceId);
-      const device = await enrollDevice({ ...identity, ...membership }, body, dependencies.deviceStore);
-      return reply.code(201).send({ deviceId: device.id, status: device.status });
+      const result = await requestDeviceEnrollment({ ...identity, ...membership }, body, dependencies.deviceStore);
+      return reply.code(202).send({ requestId: result.request.id, deviceId: result.device.id, status: result.request.status });
     } catch (error) {
       const domain = asCloudError(error, "ENROLLMENT_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.get<{ Params: { requestId: string } }>("/v1/devices/enrollment-requests/:requestId", async (request, reply) => {
+    try {
+      const params = enrollmentRequestPathSchema.parse(request.params);
+      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      const enrollment = dependencies.deviceStore.getEnrollmentRequest ? await dependencies.deviceStore.getEnrollmentRequest(params.requestId) : null;
+      if (!enrollment) throw new CloudDomainError("ENROLLMENT_REQUEST_NOT_FOUND", "enrollment request was not found", 404);
+      if (identity.organizationId !== enrollment.organizationId) {
+        throw new CloudDomainError("ORGANIZATION_MISMATCH", "enrollment request is outside the identity organization", 403);
+      }
+      const membership = await dependencies.resolveMembership(identity, enrollment.workspaceId);
+      const isAdministrator = ["workspace_owner", "workspace_admin"].includes(membership.role);
+      if (!membership.membershipActive || !membership.membershipId || (!isAdministrator && membership.membershipId !== enrollment.membershipId)) {
+        throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "the requesting membership cannot inspect this enrollment", 403);
+      }
+      const device = await dependencies.deviceStore.getDevice(enrollment.deviceId);
+      if (!device || device.organizationId !== enrollment.organizationId || device.workspaceId !== enrollment.workspaceId || (device.membershipId !== null && device.membershipId !== enrollment.membershipId)) {
+        throw new CloudDomainError("ENROLLMENT_BINDING_MISMATCH", "enrollment request and device binding do not match", 403);
+      }
+      return reply.send({
+        requestId: enrollment.id,
+        deviceId: device.id,
+        requestStatus: enrollment.status,
+        deviceStatus: device.status,
+      });
+    } catch (error) {
+      const domain = asCloudError(error, "ENROLLMENT_STATUS_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post<{ Params: { requestId: string } }>("/v1/devices/enrollment-requests/:requestId/approve", async (request, reply) => {
+    try {
+      const params = z.object({ requestId: uuid }).parse(request.params);
+      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      const pending = dependencies.deviceStore.getEnrollmentRequest ? await dependencies.deviceStore.getEnrollmentRequest(params.requestId) : null;
+      if (!pending) throw new CloudDomainError("ENROLLMENT_REQUEST_NOT_FOUND", "enrollment request was not found", 404);
+      const membership = await dependencies.resolveMembership(identity, pending.workspaceId);
+      if (!membership.membershipActive || !["workspace_owner", "workspace_admin"].includes(membership.role) || !membership.userId) {
+        throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
+      }
+      const device = await approveEnrollmentRequest({ ...identity, ...membership }, { requestId: pending.id, organizationId: pending.organizationId, workspaceId: pending.workspaceId }, dependencies.deviceStore);
+      return reply.send({ requestId: pending.id, deviceId: device.id, status: device.status });
+    } catch (error) {
+      const domain = asCloudError(error, "ENROLLMENT_APPROVAL_REJECTED", 400);
       return reply.code(domain.httpStatus).send({ error: domain.code });
     }
   });
@@ -226,6 +279,25 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       return reply.code(domain.httpStatus).send({ error: domain.code });
     }
   });
+
+  app.put<{ Params: { deviceId: string } }>("/v1/devices/:deviceId/endpoint", async (request, reply) => {
+    try {
+      const params = devicePathSchema.parse(request.params);
+      const body = endpointSchema.parse(request.body);
+      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      const device = await dependencies.deviceStore.getDevice(params.deviceId);
+      if (!device) throw new CloudDomainError("DEVICE_NOT_FOUND", "device was not found", 404);
+      const membership = await dependencies.resolveMembership(identity, device.workspaceId);
+      if (!membership.membershipActive || !["workspace_owner", "workspace_admin"].includes(membership.role)) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
+      if (identity.organizationId !== device.organizationId) throw new CloudDomainError("ORGANIZATION_MISMATCH", "device does not belong to this organization", 403);
+      if (!dependencies.deviceStore.registerEndpointAtomically) throw new CloudDomainError("RUNTIME_NOT_READY", "endpoint registration is not configured", 503);
+      const endpoint = await dependencies.deviceStore.registerEndpointAtomically({ deviceId: device.id, organizationId: device.organizationId, workspaceId: device.workspaceId, endpointIdentity: body.endpointIdentity });
+      return reply.send(endpoint);
+    } catch (error) {
+      const domain = asCloudError(error, "ENDPOINT_REGISTRATION_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
   app.post("/v1/control-sessions", async (request, reply) => {
     try {
       if (!dependencies.controlPlaneStore) throw new CloudDomainError("RUNTIME_NOT_READY", "control-plane persistence is not configured", 503);
@@ -235,7 +307,8 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       if (!membership.membershipActive || !["workspace_owner", "workspace_admin"].includes(membership.role) || !membership.userId) {
         throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
       }
-      const session = await createControlSession({ ...identity, userId: membership.userId }, body, dependencies.controlPlaneStore, dependencies.deviceStore);
+      if (!membership.membershipId) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "membership authority is required", 403);
+      const session = await createControlSession({ ...identity, userId: membership.userId, membershipId: membership.membershipId, membershipActive: membership.membershipActive }, { ...body, membershipId: membership.membershipId }, dependencies.controlPlaneStore, dependencies.deviceStore);
       return reply.code(201).send({ sessionId: session.id, workspaceId: session.workspaceId, deviceId: session.deviceId, projectRef: session.projectRef, repositoryId: session.repositoryId, activeGoalRef: session.activeGoalRef, authorityRevision: session.authorityRevision, status: session.status });
     } catch (error) {
       const domain = asCloudError(error, "CONTROL_SESSION_CREATE_REJECTED", 400);

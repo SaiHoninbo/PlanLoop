@@ -17,6 +17,73 @@ struct DesktopConfiguration: Codable {
     var tunnelHostname: String = "mcp.foodiebro.tech"
     var localPort: Int = 8787
     var cloudflareAccessExpected: Bool = true
+    var cloudBaseURL: String = ""
+    var organizationSlug: String = ""
+    var organizationId: String = ""
+    var workspaceId: String = ""
+    var membershipId: String = ""
+    var projectRef: String = ""
+    var enrolledDeviceId: String = ""
+    var activeSessionId: String = ""
+
+    init(
+        roots: [RepoRoot] = [],
+        tunnelHostname: String = "mcp.foodiebro.tech",
+        localPort: Int = 8787,
+        cloudflareAccessExpected: Bool = true,
+        cloudBaseURL: String = "",
+        organizationSlug: String = "",
+        organizationId: String = "",
+        workspaceId: String = "",
+        membershipId: String = "",
+        projectRef: String = "",
+        enrolledDeviceId: String = "",
+        activeSessionId: String = "",
+    ) {
+        self.roots = roots
+        self.tunnelHostname = tunnelHostname
+        self.localPort = localPort
+        self.cloudflareAccessExpected = cloudflareAccessExpected
+        self.cloudBaseURL = cloudBaseURL
+        self.organizationSlug = organizationSlug
+        self.organizationId = organizationId
+        self.workspaceId = workspaceId
+        self.membershipId = membershipId
+        self.projectRef = projectRef
+        self.enrolledDeviceId = enrolledDeviceId
+        self.activeSessionId = activeSessionId
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case roots
+        case tunnelHostname
+        case localPort
+        case cloudflareAccessExpected
+        case cloudBaseURL
+        case organizationSlug
+        case organizationId
+        case workspaceId
+        case membershipId
+        case projectRef
+        case enrolledDeviceId
+        case activeSessionId
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        roots = try container.decodeIfPresent([RepoRoot].self, forKey: .roots) ?? []
+        tunnelHostname = try container.decodeIfPresent(String.self, forKey: .tunnelHostname) ?? "mcp.foodiebro.tech"
+        localPort = try container.decodeIfPresent(Int.self, forKey: .localPort) ?? 8787
+        cloudflareAccessExpected = try container.decodeIfPresent(Bool.self, forKey: .cloudflareAccessExpected) ?? true
+        cloudBaseURL = try container.decodeIfPresent(String.self, forKey: .cloudBaseURL) ?? ""
+        organizationSlug = try container.decodeIfPresent(String.self, forKey: .organizationSlug) ?? ""
+        organizationId = try container.decodeIfPresent(String.self, forKey: .organizationId) ?? ""
+        workspaceId = try container.decodeIfPresent(String.self, forKey: .workspaceId) ?? ""
+        membershipId = try container.decodeIfPresent(String.self, forKey: .membershipId) ?? ""
+        projectRef = try container.decodeIfPresent(String.self, forKey: .projectRef) ?? ""
+        enrolledDeviceId = try container.decodeIfPresent(String.self, forKey: .enrolledDeviceId) ?? ""
+        activeSessionId = try container.decodeIfPresent(String.self, forKey: .activeSessionId) ?? ""
+    }
 }
 
 enum RuntimeState: String {
@@ -111,4 +178,61 @@ struct TunnelSnapshot {
     var accessState: AccessState = .notConfigured
     var endpoint: String = ""
     var message: String = "尚未設定 Cloudflare Tunnel"
+}
+
+enum AuthorityBrokerState: String {
+    case notReady = "NOT_READY"
+    case starting = "STARTING"
+    case ready = "READY"
+    case stopped = "STOPPED"
+    case failed = "FAILED"
+
+    var title: String {
+        switch self {
+        case .notReady: return "未設定"
+        case .starting: return "啟動中"
+        case .ready: return "已 Ready"
+        case .stopped: return "已停止"
+        case .failed: return "失敗"
+        }
+    }
+}
+
+struct AuthorityBrokerSnapshot {
+    var state: AuthorityBrokerState = .notReady
+    var socketPath: String = ""
+    var activeSessionId: String = ""
+    var message: String = "尚未設定 authority broker"
+}
+
+enum DesktopIdentityLifecycleState: String {
+    case notConfigured = "NOT_CONFIGURED"
+    case authenticating = "AUTHENTICATING"
+    case enrolling = "ENROLLING"
+    case awaitingApproval = "AWAITING_APPROVAL"
+    case active = "ACTIVE"
+    case stopped = "STOPPED"
+    case failed = "FAILED"
+    case revoked = "REVOKED"
+
+    var title: String {
+        switch self {
+        case .notConfigured: return "未設定"
+        case .authenticating: return "登入中"
+        case .enrolling: return "裝置註冊中"
+        case .awaitingApproval: return "等待 Cloud 核准"
+        case .active: return "Cloud authority active"
+        case .stopped: return "已停止"
+        case .failed: return "失敗"
+        case .revoked: return "已撤銷"
+        }
+    }
+}
+
+struct DesktopIdentityLifecycleSnapshot {
+    var state: DesktopIdentityLifecycleState = .notConfigured
+    var deviceId: String = ""
+    var sessionId: String = ""
+    var lastHeartbeatAt: Date?
+    var message: String = "尚未建立 Desktop identity lifecycle"
 }

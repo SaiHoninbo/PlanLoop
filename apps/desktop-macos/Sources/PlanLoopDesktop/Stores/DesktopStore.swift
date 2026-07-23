@@ -4,7 +4,10 @@ import Foundation
 @MainActor
 final class DesktopStore: ObservableObject {
     @Published var configuration: DesktopConfiguration {
-        didSet { saveConfiguration() }
+        didSet {
+            saveConfiguration()
+            authorityBrokerService.reconfigure(configuration)
+        }
     }
     @Published var selectedRootID: UUID?
     @Published var gptWebAuthorizationState: GPTWebAuthorizationState = .manualSetupRequired
@@ -12,20 +15,29 @@ final class DesktopStore: ObservableObject {
 
     let runtimeService: PlanLoopRuntimeService
     let tunnelService: CloudflareTunnelService
+    let authorityBrokerService: AuthorityBrokerService
+    let identityLifecycleService: DesktopIdentityLifecycleService
 
     private let configurationURL: URL
 
     init(
         runtimeService: PlanLoopRuntimeService? = nil,
         tunnelService: CloudflareTunnelService? = nil,
+        authorityBrokerService: AuthorityBrokerService? = nil,
+        identityLifecycleService: DesktopIdentityLifecycleService? = nil,
     ) {
         self.runtimeService = runtimeService ?? PlanLoopRuntimeService()
         self.tunnelService = tunnelService ?? CloudflareTunnelService()
+        self.authorityBrokerService = authorityBrokerService ?? AuthorityBrokerService()
+        self.identityLifecycleService = identityLifecycleService ?? DesktopIdentityLifecycleService()
         let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("PlanLoop Desktop", isDirectory: true)
         self.configurationURL = directory.appendingPathComponent("configuration.json")
         self.configuration = Self.loadConfiguration(from: configurationURL)
         self.selectedRootID = configuration.roots.first?.id
+        self.identityLifecycleService.onAuthorityChanged = { [weak self] authority in
+            self?.applyIdentityAuthority(authority)
+        }
     }
 
     func addFolders() {
@@ -52,13 +64,25 @@ final class DesktopStore: ObservableObject {
     }
 
     func startEverything() {
+        identityLifecycleService.start(configuration: configuration)
         runtimeService.start(configuration: configuration)
         tunnelService.start(configuration: configuration)
     }
 
     func stopEverything() {
+        identityLifecycleService.stop()
+        authorityBrokerService.stop()
         tunnelService.stop()
         runtimeService.stop()
+    }
+
+    func startIdentityLifecycle() {
+        identityLifecycleService.start(configuration: configuration)
+    }
+
+    func signOutIdentity() {
+        identityLifecycleService.signOut()
+        authorityBrokerService.stop()
     }
 
     func openGPTWebSettings() {
@@ -110,6 +134,18 @@ final class DesktopStore: ObservableObject {
             try data.write(to: configurationURL, options: .atomic)
         } catch {
             notice = "無法保存本機設定：\(error.localizedDescription)"
+        }
+    }
+
+    private func applyIdentityAuthority(_ authority: DesktopIdentityAuthority?) {
+        authorityBrokerService.stop()
+        if let authority {
+            configuration.enrolledDeviceId = authority.deviceId
+            configuration.activeSessionId = authority.sessionId
+            authorityBrokerService.start(configuration: configuration)
+        } else {
+            configuration.enrolledDeviceId = ""
+            configuration.activeSessionId = ""
         }
     }
 

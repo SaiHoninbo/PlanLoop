@@ -1,7 +1,9 @@
+import { createSecretKey } from "node:crypto";
+import { SignJWT } from "jose";
 import { describe, expect, it } from "vitest";
 import { buildCloudApp } from "../src/app.js";
 import { InMemoryDeviceStore } from "../src/deviceService.js";
-import { InMemoryProviderCandidateStore } from "../src/providerBinding.js";
+import { InMemoryProviderCandidateStore, type ProviderCandidate } from "../src/providerBinding.js";
 
 function app() {
   return buildCloudApp({
@@ -9,6 +11,31 @@ function app() {
     deviceStore: new InMemoryDeviceStore(),
     resolveMembership: async () => ({ membershipActive: true, role: "workspace_owner" }),
   });
+}
+
+const enrollmentSecret = createSecretKey(Buffer.from("planloop-enrollment-status-test-secret-32"));
+const enrollmentProvider: ProviderCandidate = {
+  id: "binding-1",
+  organizationId: "org-1",
+  normalizedIssuer: "https://idp.example",
+  canonicalAudience: "planloop-cloud",
+  resolutionMode: "ISSUER_AUDIENCE_UNIQUE",
+  tenantClaimName: null,
+  canonicalTenantClaimValue: null,
+  jwksUri: "https://idp.example/.well-known/jwks.json",
+  allowedAlgorithms: ["HS256"],
+  enabled: true,
+  verificationKey: enrollmentSecret,
+};
+
+async function enrollmentToken(subject: string): Promise<string> {
+  return new SignJWT({ sub: subject })
+    .setProtectedHeader({ alg: "HS256" })
+    .setIssuer("https://idp.example")
+    .setAudience("planloop-cloud")
+    .setIssuedAt()
+    .setExpirationTime("10m")
+    .sign(enrollmentSecret);
 }
 
 describe("Cloud HTTP contract", () => {
@@ -66,6 +93,93 @@ describe("Cloud HTTP contract", () => {
 
     expect(response.statusCode).toBe(400);
     expect(response.json()).toEqual({ error: "INVALID_REQUEST" });
+    await server.close();
+  });
+
+  it("keeps enrollment status readable by the requester or an administrator and forbids employee approval", async () => {
+    const store = new InMemoryDeviceStore();
+    const deviceId = "00000000-0000-4000-8000-000000000011";
+    const challengeId = "00000000-0000-4000-8000-000000000012";
+    await store.saveDevice({
+      id: deviceId,
+      organizationId: "org-1",
+      workspaceId: "workspace-1",
+      publicKeyPem: "test-key",
+      publicKeyHash: "test-hash",
+      status: "PENDING",
+      membershipId: null,
+      lastHeartbeatAt: null,
+      revokedAt: null,
+      revokedByUserId: null,
+    });
+    store.addChallenge({
+      id: challengeId,
+      organizationId: "org-1",
+      workspaceId: "workspace-1",
+      deviceId,
+      nonce: "nonce",
+      expiresAt: Date.now() + 60_000,
+      consumedAt: null,
+    });
+    const enrollment = await store.createEnrollmentRequestAtomically({
+      idempotencyKey: "enrollment-status-test",
+      organizationId: "org-1",
+      workspaceId: "workspace-1",
+      membershipId: "membership-employee",
+      deviceId,
+      publicKeyPem: "test-key",
+      publicKeyHash: "test-hash",
+      challengeId,
+      now: Date.now(),
+    });
+    const server = buildCloudApp({
+      providerStore: new InMemoryProviderCandidateStore([enrollmentProvider]),
+      deviceStore: store,
+      resolveMembership: async (identity) => identity.subject === "admin"
+        ? { membershipActive: true, role: "workspace_admin", membershipId: "membership-admin", userId: "admin" }
+        : { membershipActive: true, role: "member", membershipId: "membership-employee", userId: "employee" },
+    });
+    const employeeToken = await enrollmentToken("employee");
+    const adminToken = await enrollmentToken("admin");
+
+    const pending = await server.inject({
+      method: "GET",
+      url: `/v1/devices/enrollment-requests/${enrollment.request.id}`,
+      headers: { authorization: `Bearer ${employeeToken}` },
+    });
+    expect(pending.statusCode).toBe(200);
+    expect(pending.json()).toMatchObject({
+      requestId: enrollment.request.id,
+      deviceId,
+      requestStatus: "PENDING",
+      deviceStatus: "PENDING",
+    });
+
+    const employeeApproval = await server.inject({
+      method: "POST",
+      url: `/v1/devices/enrollment-requests/${enrollment.request.id}/approve`,
+      headers: { authorization: `Bearer ${employeeToken}` },
+      payload: {},
+    });
+    expect(employeeApproval.statusCode).toBe(403);
+    expect(employeeApproval.json()).toEqual({ error: "MEMBERSHIP_NOT_AUTHORIZED" });
+
+    const adminApproval = await server.inject({
+      method: "POST",
+      url: `/v1/devices/enrollment-requests/${enrollment.request.id}/approve`,
+      headers: { authorization: `Bearer ${adminToken}` },
+      payload: {},
+    });
+    expect(adminApproval.statusCode).toBe(200);
+    expect(adminApproval.json()).toMatchObject({ requestId: enrollment.request.id, deviceId, status: "ACTIVE" });
+
+    const active = await server.inject({
+      method: "GET",
+      url: `/v1/devices/enrollment-requests/${enrollment.request.id}`,
+      headers: { authorization: `Bearer ${employeeToken}` },
+    });
+    expect(active.statusCode).toBe(200);
+    expect(active.json()).toMatchObject({ requestStatus: "APPROVED", deviceStatus: "ACTIVE" });
     await server.close();
   });
 });

@@ -126,6 +126,8 @@ struct DetailView: View {
                     markGPTWebConfigured: store.markGPTWebConfigured,
                 )
 
+                AuthorityBrokerCard(snapshot: store.authorityBrokerService.snapshot)
+
                 if !store.configuration.roots.isEmpty {
                     RepoMetadataCard(roots: store.configuration.roots)
                 } else {
@@ -155,6 +157,33 @@ struct DetailView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
         .background(.regularMaterial, in: Capsule())
+    }
+}
+
+struct AuthorityBrokerCard: View {
+    let snapshot: AuthorityBrokerSnapshot
+
+    var body: some View {
+        StatusCard(title: "Desktop Authority Broker", systemImage: "lock.rotation") {
+            StatusLine(label: "state", value: snapshot.state.title, tint: tint)
+            StatusLine(label: "active session", value: snapshot.activeSessionId.isEmpty ? "未設定" : snapshot.activeSessionId, tint: snapshot.activeSessionId.isEmpty ? .secondary : .primary)
+            if !snapshot.socketPath.isEmpty {
+                StatusLine(label: "private IPC", value: "Desktop-owned Unix socket", tint: .secondary)
+            }
+            Text(snapshot.message)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .padding(.top, 4)
+        }
+    }
+
+    private var tint: Color {
+        switch snapshot.state {
+        case .ready: return .green
+        case .failed: return .red
+        case .starting: return .orange
+        default: return .secondary
+        }
     }
 }
 

@@ -1,0 +1,209 @@
+schema_version: GPL_MA_EXECUTION_EVIDENCE_V1
+artifact_sha256: bbc4673e1bf57122cc376c5560d311cb83939cabe42883eaed7d8eda22f2f1ea
+artifact_sha256_method: SHA256_OF_FILE_WITH_ARTIFACT_SHA256_VALUE_REPLACED_BY_NULL
+
+result: BLOCKED_G1_CONTROLLED_AUTHORITY_CROSS_LANE_E2E_REPAIR_V2
+formal_slice_acceptance: NOT_PASSED
+g1_closeout: NOT_PASSED
+historical_artifacts: PRESERVED_IMMUTABLE
+
+package:
+  authorization_id: G1_CONTROLLED_AUTHORITY_CROSS_LANE_E2E_REPAIR_V2
+  goal_id: PL_CONTROL_PLANE_G1
+  plan_version: PL_CONTROL_PLANE_G1_REPLACEMENT_MASTER_PLAN_V1
+  exact_formal_slice_name: PL_CONTROL_PLANE_G1_CONTROLLED_AUTHORITY_CROSS_LANE_E2E_REPAIR_V2
+  objective:
+    - repair test-runner child lifecycle, readiness barrier, and timeout diagnostics
+    - prove same-fixture Desktop and MCP convergence
+    - execute disposable PostgreSQL migration/runtime verification
+  bounded_repair_iterations_allowed: 2
+  bounded_repair_iterations_used: 0
+
+authority:
+  human_authority: GRANTED_IN_CHAT
+  execution_authority: GRANTED_WITHIN_APPROVED_SCOPE
+  source_write_authority: NOT_USED_AND_STOPPED
+  test_fixture_write_authority: NOT_USED_AND_STOPPED
+  database_authority: NOT_USED
+  git_mutation: NONE
+  deployment: NONE
+
+stop:
+  exact_stop_condition: FORBIDDEN_SCOPE_DESKTOP_SOURCE_DEFECT_REQUIRED_FOR_ACCEPTANCE
+  gate: READ_ONLY_PREFLIGHT_AND_SCOPE_VALIDATION
+  finding:
+    file: apps/desktop-macos/Sources/PlanLoopDesktop/Services/AuthorityBrokerService.swift
+    observed_lines: 100-114
+    detail: >
+      The broker validation guard compares validated.expectedAuthorityRevision
+      with request.expectedAuthorityRevision, but does not compare
+      validated.authorityRevision with request.expectedAuthorityRevision.
+      The approved Desktop cross-lane test covers this boundary and expects
+      cloudResponseInvalid for a mismatching returned authorityRevision.
+    acceptance_impact: >
+      The required Desktop fail-closed evidence cannot pass while this source
+      defect remains.
+  scope_conflict:
+    required_repair_path: apps/desktop-macos/Sources/PlanLoopDesktop/Services/AuthorityBrokerService.swift
+    v2_forbidden_scope: apps/desktop-macos/Sources/**
+    source_repair_authority: NOT_GRANTED_BY_V2_PACKAGE
+  completed_operations:
+    - read-only approval and package identity confirmation
+    - repo path, branch, HEAD, remote, dirty-baseline, and worktree preflight
+    - allowed-path preimage capture
+    - Package.swift and pinned SwiftPM toolchain inspection
+    - read-only Desktop source/test contract inspection
+    - codebase-memory index status retry; transport remained unavailable
+    - blocked V2 artifact creation
+  unexecuted_operations:
+    - test-runner source changes
+    - individual live-lane preflight
+    - same-fixture cross-lane E2E
+    - Swift build/test for V2
+    - Cloud and MCP typecheck for V2
+    - disposable PostgreSQL container, migrations, and runtime integration
+    - bounded repair iteration 1 or 2
+    - success acceptance artifact
+  required_stop_state: >
+    A new authorization with explicit Desktop source repair authority, or a
+    policy/package change that removes the source defect from this acceptance,
+    is required before execution can continue.
+
+repo:
+  canonical_path: /Users/md/Antigravity MD/PlanLoop
+  branch: main
+  head: 75aea88b54135637866b62606ee49b3f47570698
+  remote: https://github.com/SaiHoninbo/PlanLoop.git
+  pre_execution_git_status: >
+    Worktree was already dirty before V2. Existing Browser Extension, Cloud,
+    Desktop, MCP, Shared Contracts, migration, documentation, and output
+    changes were preserved without reset, restore, stash, or takeover.
+  pre_existing_cross_lane_harnesses: PRESERVED_UNCHANGED
+  source_paths_changed_by_v2: NONE
+  active_writer_check: >
+    No active overlapping writer was observed in the available preflight; the
+    existing linked worktree /private/tmp/planloop-s2b-clean.OxwuMj was detached
+    at the same HEAD and its previously observed writer PID was not alive.
+  post_execution_allowed_path_diff:
+    - docs/PL_CONTROL_PLANE_G1_CONTROLLED_AUTHORITY_CROSS_LANE_E2E_REPAIR_V2.yaml: ADDED
+
+allowed_path_preimages:
+  apps/cloud/tests/helpers/controlledAuthorityCrossLaneFixture.ts: 72b10d111bf717e1b034e3e405030e074518f96dbd89c07f55828427c91d834c
+  apps/cloud/tests/controlledAuthorityCrossLane.integration.test.ts: a506e1a5a58755fa5993f544dc0b04806e99a07bd3666c34958bcbdf9db897b4
+  apps/desktop-macos/Tests/PlanLoopDesktopTests/ControlledAuthorityCrossLaneE2ETests.swift: 513dabf5b92855ecea1c0ffd8676060f4e4045d78d603b1d2fab136bf60ac88b
+  components/planloop-mcp/tests/controlledAuthorityCrossLane.e2e.test.ts: 5f2e9e8379955fa84b9a018225649a6eb3b218388eff44b4f76d59a422e1cfa8
+  docs/PL_CONTROL_PLANE_G1_CONTROLLED_AUTHORITY_CROSS_LANE_E2E_REPAIR_V2.yaml: ABSENT_BEFORE_EXECUTION
+
+changed_files:
+  docs/PL_CONTROL_PLANE_G1_CONTROLLED_AUTHORITY_CROSS_LANE_E2E_REPAIR_V2.yaml:
+    status: ADDED
+    sha256: COMPUTED_AFTER_WRITE
+  source_and_harness_repairs:
+    status: NONE
+
+commands:
+  - exact_command: git rev-parse --show-toplevel
+    working_directory: /Users/md/Antigravity MD/PlanLoop
+    exit_code: 0
+    summarized_output: Canonical repo path matched approved target.
+  - exact_command: git branch --show-current
+    working_directory: /Users/md/Antigravity MD/PlanLoop
+    exit_code: 0
+    summarized_output: main.
+  - exact_command: git rev-parse HEAD
+    working_directory: /Users/md/Antigravity MD/PlanLoop
+    exit_code: 0
+    summarized_output: 75aea88b54135637866b62606ee49b3f47570698.
+  - exact_command: git remote get-url origin
+    working_directory: /Users/md/Antigravity MD/PlanLoop
+    exit_code: 0
+    summarized_output: Approved GitHub remote matched.
+  - exact_command: git worktree list
+    working_directory: /Users/md/Antigravity MD/PlanLoop
+    exit_code: 0
+    summarized_output: Main worktree and pre-existing detached linked worktree recorded.
+  - exact_command: shasum -a 256 <four existing V2 allowed harness paths>
+    working_directory: /Users/md/Antigravity MD/PlanLoop
+    exit_code: 0
+    summarized_output: Allowed-path preimages captured before any V2 write.
+  - exact_command: sed -n '1,260p' apps/desktop-macos/Package.swift
+    working_directory: /Users/md/Antigravity MD/PlanLoop
+    exit_code: 0
+    summarized_output: SwiftPM package inspected; no package metadata was modified.
+  - exact_command: colima status
+    working_directory: /Users/md/Antigravity MD/PlanLoop
+    exit_code: 1
+    summarized_output: Colima was not running; no disposable DB was created.
+  - exact_command: mcp__codebase_memory_mcp__index_status
+    working_directory: /Users/md/Antigravity MD/PlanLoop
+    exit_code: TOOL_TRANSPORT_ERROR
+    summarized_output: Transport closed on two read-only attempts; local file inspection used as fallback.
+
+verification:
+  repo_identity: PASS
+  package_scope_validation: BLOCKED_BY_DESKTOP_SOURCE_DEFECT
+  Package_swift_modified_by_v2: false
+  source_files_modified_by_v2: false
+  cloud_typecheck: NOT_RUN
+  mcp_typecheck: NOT_RUN
+  swift_build: NOT_RUN
+  swift_tests: NOT_RUN
+  same_fixture_cross_lane_e2e: NOT_RUN
+  disposable_postgresql: NOT_RUN
+  migrations_0001_to_0007: NOT_RUN
+  git_diff_check: NOT_RUN_AFTER_V2_ARTIFACT_WRITE
+
+database:
+  environment: DISPOSABLE_LOCAL_ONLY
+  postgres_image: postgres:16-alpine
+  container_identity: NONE_CREATED
+  disposable_database_identity: NONE_CREATED
+  migrations_0001_to_0007: NOT_EXECUTED
+  cleanup_result: PASS_NO_DATABASE_RESOURCE_CREATED
+  production_or_shared_database_accessed: false
+
+cleanup:
+  child_processes_started_by_v2: NONE
+  sockets_started_by_v2: NONE
+  containers_started_by_v2: NONE
+  volumes_created_by_v2: NONE
+  colima: NOT_RUNNING_AND_NOT_STARTED_BY_V2
+  cleanup_result: PASS
+
+chronology:
+  authorization: >
+    Human Authority approved G1_CONTROLLED_AUTHORITY_CROSS_LANE_E2E_REPAIR_V2
+    with test-only writes and disposable local PostgreSQL execution.
+  preflight: >
+    Repo identity matched. Existing harness preimages were captured. The
+    Desktop package and source/test boundary were inspected before writes.
+  stop_decision: >
+    The required fail-closed test exposes a Desktop source defect, while V2
+    forbids all Desktop source writes. Stop condition was reached before any
+    test or database execution.
+  repair_iteration_1: NOT_STARTED
+  repair_iteration_2: NOT_STARTED
+  final_acceptance_decision: BLOCKED_NOT_PASSED
+
+learning_feedback:
+  failure_class: FORBIDDEN_SCOPE_SOURCE_DEFECT_DETECTED_DURING_PREFLIGHT
+  gate_that_detected_failure: READ_ONLY_PREFLIGHT_AND_SCOPE_VALIDATION
+  prevention_recommendation: >
+    Freeze source/test contract prerequisites before issuing test-only repair
+    authority; if a required fail-closed test is known to expose a source defect,
+    include explicit source repair authority or exclude that criterion with a
+    recorded policy decision before execution.
+  project_profile_candidate: >
+    Cross-lane acceptance packages must distinguish harness-only failures from
+    source-boundary failures during preflight.
+  authority_changed: false
+
+required_stop_state:
+  source_write_authority: NOT_USED_AND_STOPPED
+  database_authority: NOT_USED
+  git_mutation: NONE
+  deployment: NONE
+  next_action: >
+    No further V2 execution. Human Authority must provide a new authorization
+    that explicitly covers the required Desktop source repair, or revise the
+    acceptance boundary and package.

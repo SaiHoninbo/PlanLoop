@@ -1,42 +1,43 @@
-import XCTest
+import Foundation
+import Testing
 @testable import PlanLoopDesktop
 
-final class EphemeralTokenFileStoreTests: XCTestCase {
-    private var temporaryDirectory: URL!
-
-    override func setUpWithError() throws {
-        try super.setUpWithError()
-        temporaryDirectory = FileManager.default.temporaryDirectory
+@Suite
+struct EphemeralTokenFileStoreTests {
+    private func makeTemporaryDirectory() throws -> URL {
+        let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("planloop-token-tests-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: temporaryDirectory, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        return directory
     }
 
-    override func tearDownWithError() throws {
-        try? FileManager.default.removeItem(at: temporaryDirectory)
-        try super.tearDownWithError()
-    }
-
-    func testStaleFileIsRemovedBeforeNextWrite() throws {
+    @Test
+    func staleFileIsRemovedBeforeNextWrite() throws {
+        let temporaryDirectory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: temporaryDirectory) }
         let store = EphemeralTokenFileStore(applicationSupportDirectory: temporaryDirectory)
         try FileManager.default.createDirectory(at: store.directoryURL, withIntermediateDirectories: true)
         try Data("stale-token".utf8).write(to: store.fileURL)
 
         store.recoverStaleFile()
-        XCTAssertFalse(FileManager.default.fileExists(atPath: store.fileURL.path))
+        #expect(!FileManager.default.fileExists(atPath: store.fileURL.path))
 
         try store.write("current-token")
-        XCTAssertEqual(try String(contentsOf: store.fileURL, encoding: .utf8), "current-token")
+        #expect(try String(contentsOf: store.fileURL, encoding: .utf8) == "current-token")
         let attributes = try FileManager.default.attributesOfItem(atPath: store.fileURL.path)
-        XCTAssertEqual(attributes[.posixPermissions] as? NSNumber, 0o600)
+        #expect((attributes[.posixPermissions] as? NSNumber) == 0o600)
     }
 
-    func testRemoveIsIdempotent() throws {
+    @Test
+    func removeIsIdempotent() throws {
+        let temporaryDirectory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: temporaryDirectory) }
         let store = EphemeralTokenFileStore(applicationSupportDirectory: temporaryDirectory)
         try store.write("token")
 
         store.remove()
         store.remove()
 
-        XCTAssertFalse(FileManager.default.fileExists(atPath: store.fileURL.path))
+        #expect(!FileManager.default.fileExists(atPath: store.fileURL.path))
     }
 }

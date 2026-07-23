@@ -227,6 +227,19 @@ describe("direct quick-action toolbar", () => {
     dom.window.close();
   });
 
+  it("omits the visible toolbar heading while keeping an accessible collapse control", () => {
+    const { dom, root, handle } = createToolbarTest();
+    const panel = root.querySelector<HTMLElement>("[data-planloop-quick-action-location='composer']")!;
+    const collapse = panel.querySelector<HTMLButtonElement>("[data-planloop-quick-action-collapse='composer']")!;
+
+    expect(panel.querySelector(".planloop-quick-action-header")).toBeNull();
+    expect(panel.querySelector(".planloop-quick-action-title")).toBeNull();
+    expect(collapse.getAttribute("aria-label")).toBe("收合輸入快捷鈕");
+
+    handle.dispose();
+    dom.window.close();
+  });
+
   it("uses the downward arrow while expanded and upward arrow while collapsed", () => {
     const { dom, root, handle } = createToolbarTest();
     const panel = root.querySelector<HTMLElement>("[data-planloop-quick-action-location='composer']")!;

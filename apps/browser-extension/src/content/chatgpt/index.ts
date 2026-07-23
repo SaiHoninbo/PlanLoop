@@ -9,11 +9,15 @@ import { buildConversationNavigationIndex, type ConversationNavigationIndex } fr
 import { createConversationRail, type ConversationRailHandle } from "./conversationRail.js";
 import { createFloatingLogo, type FloatingLogoHandle } from "./floatingLogo.js";
 import { createRouteObserver } from "./routeObserver.js";
-import { shouldProcessStreamingMutation } from "./mutationPolicy.js";
+import {
+  shouldProcessStreamingMutation,
+  shouldRefreshNavigationForMutation,
+} from "./mutationPolicy.js";
 import type {
   PanelSnapshot,
   PinMutationResponse,
   RuntimeMessage,
+  ToggleSidePanelResponse,
 } from "../../shared/panelProtocol.js";
 import {
   applyPinnedAssistantMessages,
@@ -37,10 +41,12 @@ import {
 } from "./benchmarkInstrumentation.js";
 
 const lifecycle = new ConversationLifecycle();
+const NAVIGATION_REFRESH_INTERVAL_MS = 160;
 let observer: MutationObserver | null = null;
 let rootDiscoveryObserver: MutationObserver | null = null;
 let debounceHandle: number | null = null;
 let rafHandle: number | null = null;
+let navigationRefreshHandle: number | null = null;
 let session: CollapseSession | null = null;
 let quickActionUi: QuickActionUiHandle | null = null;
 let quickActionUiRoot: HTMLElement | null = null;
@@ -178,7 +184,7 @@ function currentPanelSnapshot(
   knownIndex: ConversationNavigationIndex | null = null,
 ): PanelSnapshot | null {
   if (!health.root) return null;
-  const index = knownIndex ?? navigationIndex ?? buildConversationNavigationIndex(health.messages);
+  const index = knownIndex ?? buildConversationNavigationIndex(health.messages);
   return {
     tabId: -1,
     conversationKey: location.pathname,
@@ -312,6 +318,16 @@ function publishNavigationSnapshot(force = false, knownHealth?: SelectorInspecti
   }
 }
 
+function scheduleNavigationRefresh(): void {
+  if (document.hidden || navigationRefreshHandle !== null) return;
+  navigationRefreshHandle = globalThis.setTimeout(() => {
+    navigationRefreshHandle = null;
+    const health = inspectSelectorHealth(document);
+    if (health.health !== "HEALTHY" || !health.root) return;
+    publishNavigationSnapshot(false, health);
+  }, NAVIGATION_REFRESH_INTERVAL_MS);
+}
+
 function ensureFloatingLogo(): void {
   try {
     if (floatingLogo || typeof chrome === "undefined") return;
@@ -340,12 +356,15 @@ function ensureFloatingLogo(): void {
     floatingLogo = createFloatingLogo(document, {
       storage,
       onOpen: () => {
-        void sendRuntimeRequest<{ ok?: boolean; message?: string }>({
-          type: "OPEN_SIDE_PANEL_REQUEST",
+        void sendRuntimeRequest<ToggleSidePanelResponse>({
+          type: "TOGGLE_SIDE_PANEL_REQUEST",
         }).then(response => {
-          if (response?.ok === false) {
-            showTransientStatus(response?.message ?? "無法開啟 PlanLoop 面板，請再試一次。", "error");
+          if (!response) return;
+          if (response.ok) {
+            floatingLogo?.setPanelOpen(response.open);
+            return;
           }
+          showTransientStatus(response.message, "error");
         });
       },
     });
@@ -554,13 +573,13 @@ function reconcile(): void {
   activeConversationIdentityKey = identityKey;
   activeConversationRoot = health.root;
   const streaming = health.messages.some(message => message.dataset.messageStreaming === "true");
+  publishNavigationSnapshot(conversationChanged || rootChanged, health);
   if (extensionSettings.skipWhileStreaming && streaming) {
     renderQuickActionUi(health.root, health.messages, streaming);
     markState("ACTIVE");
     closeBootstrap();
     return;
   }
-  publishNavigationSnapshot(conversationChanged || rootChanged, health);
   renderQuickActionUi(health.root, health.messages, streaming);
   if (!extensionSettings.safeCollapseEnabled) {
     session?.dispose();
@@ -678,10 +697,12 @@ function setConversationObserver(root: HTMLElement | null): void {
   if (!root) return;
 
   observer = new MutationObserver(records => {
-    const relevant = records.some(mutationAffectsConversation);
-    if (!relevant) return;
+    const navigationRelevant = records.some(shouldRefreshNavigationForMutation);
+    const conversationRelevant = records.some(mutationAffectsConversation);
+    if (!navigationRelevant && !conversationRelevant) return;
     observerCallbackCount += 1;
-    schedule();
+    if (navigationRelevant) scheduleNavigationRefresh();
+    if (conversationRelevant) schedule();
   });
   observer.observe(root, {
     subtree: true,
@@ -710,12 +731,17 @@ function connect(): void {
       session = null;
       setConversationObserver(nextRoot);
     }
+    scheduleNavigationRefresh();
     schedule();
   });
   const discoveryTarget = document.body ?? document.documentElement;
   rootDiscoveryObserver.observe(discoveryTarget, { childList: true });
   setConversationObserver(document.querySelector<HTMLElement>(SELECTORS.conversationRoot));
-  routeObserverCleanup = createRouteObserver(window, schedule);
+  routeObserverCleanup = createRouteObserver(window, () => {
+    scheduleNavigationRefresh();
+    schedule();
+  });
+  scheduleNavigationRefresh();
   schedule();
 }
 
@@ -734,6 +760,10 @@ function disconnect(): void {
   if (rafHandle !== null) {
     cancelAnimationFrame(rafHandle);
     rafHandle = null;
+  }
+  if (navigationRefreshHandle !== null) {
+    clearTimeout(navigationRefreshHandle);
+    navigationRefreshHandle = null;
   }
   quickActionUi?.dispose();
   quickActionUi = null;
@@ -771,7 +801,12 @@ function navigateToMessage(messageId: string): boolean {
 if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
   chrome.runtime.onMessage.addListener((message: RuntimeMessage, _sender, sendResponse) => {
     if (message.type === "PANEL_REQUEST_SNAPSHOT" || message.type === "PANEL_REQUESTED_RESYNC") {
-      sendResponse({ type: "PANEL_SNAPSHOT", snapshot: currentPanelSnapshot() });
+      const health = inspectSelectorHealth(document);
+      publishNavigationSnapshot(true, health);
+      sendResponse({
+        type: "PANEL_SNAPSHOT",
+        snapshot: currentPanelSnapshot(health, navigationIndex),
+      });
       return false;
     }
     if (message.type === "NAVIGATE_TO_MESSAGE") {

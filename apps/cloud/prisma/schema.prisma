@@ -36,6 +36,19 @@ enum ControlSessionStatus {
   CLOSED
 }
 
+enum EnrollmentRequestStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  EXPIRED
+  CANCELLED
+}
+
+enum DeviceEndpointStatus {
+  ACTIVE
+  REVOKED
+}
+
 model User {
   id          String       @id @default(uuid()) @db.Uuid
   subjectHash String       @unique
@@ -47,6 +60,7 @@ model User {
   createdChallenges EnrollmentChallenge[] @relation("EnrollmentChallengeCreators")
   revokedDevices Device[] @relation("DeviceRevocations")
   createdControlSessions ControlSession[] @relation("ControlSessionCreators")
+  approvedEnrollmentRequests EnrollmentRequest[] @relation("EnrollmentRequestApprovers")
 }
 
 model Organization {
@@ -64,6 +78,8 @@ model Organization {
   auditEvents      AuditEvent[]
   logicalRepositories LogicalRepository[]
   controlSessions ControlSession[]
+  enrollmentRequests EnrollmentRequest[]
+  membershipRepositoryAssignments MembershipRepositoryAssignment[]
 }
 
 model Workspace {
@@ -82,7 +98,10 @@ model Workspace {
   logicalRepositories LogicalRepository[]
   controlSessions ControlSession[]
   capabilities ReadonlyCapability[]
+  enrollmentRequests EnrollmentRequest[]
+  membershipRepositoryAssignments MembershipRepositoryAssignment[]
   @@unique([organizationId, slug])
+  @@unique([id, organizationId])
   @@index([organizationId, active])
 }
 
@@ -96,7 +115,13 @@ model Membership {
   updatedAt   DateTime         @updatedAt
   user        User             @relation(fields: [userId], references: [id])
   workspace   Workspace        @relation(fields: [workspaceId], references: [id])
+  devices     Device[]
+  enrollmentRequests EnrollmentRequest[]
+  repositoryAssignments MembershipRepositoryAssignment[]
+  controlSessions ControlSession[]
+  capabilities ReadonlyCapability[]
   @@unique([userId, workspaceId])
+  @@unique([id, workspaceId])
   @@index([workspaceId, status])
 }
 
@@ -148,6 +173,7 @@ model Device {
   publicKeyPem   String
   publicKeyHash  String       @unique
   status         DeviceStatus @default(PENDING)
+  membershipId   String?      @db.Uuid
   lastHeartbeatAt DateTime?
   revokedAt      DateTime?
   revokedByUserId String?     @db.Uuid
@@ -155,12 +181,17 @@ model Device {
   updatedAt      DateTime     @updatedAt
   organization   Organization @relation(fields: [organizationId], references: [id])
   workspace      Workspace    @relation(fields: [workspaceId], references: [id])
+  membership     Membership?  @relation(fields: [membershipId, workspaceId], references: [id, workspaceId], onDelete: Restrict)
   revokedByUser  User?        @relation("DeviceRevocations", fields: [revokedByUserId], references: [id], onDelete: SetNull)
   enrollments    DeviceEnrollment[]
+  enrollmentRequests EnrollmentRequest[]
   heartbeats     Heartbeat[]
   controlSessions ControlSession[]
   capabilities ReadonlyCapability[]
   authoritySnapshotNonces AuthoritySnapshotNonce[]
+  endpointRegistration DeviceEndpointRegistration?
+  @@unique([id, organizationId, workspaceId])
+  @@index([membershipId, status])
   @@index([organizationId, workspaceId, status])
 }
 
@@ -192,6 +223,59 @@ model DeviceEnrollment {
   @@unique([deviceId, challengeId])
 }
 
+model EnrollmentRequest {
+  id               String                  @id @default(uuid()) @db.Uuid
+  idempotencyKey   String                  @unique
+  organizationId   String                  @db.Uuid
+  workspaceId      String                  @db.Uuid
+  membershipId     String                  @db.Uuid
+  deviceId         String                  @db.Uuid
+  status           EnrollmentRequestStatus @default(PENDING)
+  expiresAt        DateTime?
+  decidedAt        DateTime?
+  decisionReason   String?
+  approvedByUserId String?                 @db.Uuid
+  createdAt        DateTime                @default(now())
+  updatedAt        DateTime                @updatedAt
+  organization     Organization            @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  workspace        Workspace               @relation(fields: [workspaceId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  membership       Membership              @relation(fields: [membershipId, workspaceId], references: [id, workspaceId], onDelete: Restrict)
+  device           Device                  @relation(fields: [deviceId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict)
+  approvedByUser   User?                   @relation("EnrollmentRequestApprovers", fields: [approvedByUserId], references: [id], onDelete: SetNull)
+  @@index([membershipId, status, createdAt])
+  @@index([deviceId, status, createdAt])
+  @@index([workspaceId, status, expiresAt])
+}
+
+model DeviceEndpointRegistration {
+  id               String              @id @default(uuid()) @db.Uuid
+  deviceId         String              @unique @db.Uuid
+  endpointIdentity String              @unique
+  status           DeviceEndpointStatus @default(ACTIVE)
+  revokedAt        DateTime?
+  createdAt        DateTime            @default(now())
+  updatedAt        DateTime            @updatedAt
+  device           Device              @relation(fields: [deviceId], references: [id], onDelete: Restrict)
+  @@index([status, endpointIdentity])
+}
+
+model MembershipRepositoryAssignment {
+  id             String             @id @default(uuid()) @db.Uuid
+  organizationId String             @db.Uuid
+  workspaceId    String             @db.Uuid
+  membershipId   String             @db.Uuid
+  repositoryId   String             @db.Uuid
+  createdAt      DateTime           @default(now())
+  updatedAt      DateTime           @updatedAt
+  organization   Organization      @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  workspace      Workspace         @relation(fields: [workspaceId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  membership     Membership        @relation(fields: [membershipId, workspaceId], references: [id, workspaceId], onDelete: Restrict)
+  repository     LogicalRepository @relation(fields: [repositoryId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict)
+  @@unique([membershipId, repositoryId])
+  @@index([organizationId, workspaceId, membershipId])
+  @@index([repositoryId, workspaceId])
+}
+
 model Heartbeat {
   id          String   @id @default(uuid()) @db.Uuid
   deviceId    String   @db.Uuid
@@ -220,6 +304,8 @@ model LogicalRepository {
   workspace              Workspace               @relation(fields: [workspaceId], references: [id])
   controlSessions        ControlSession[]
   capabilities           ReadonlyCapability[]
+  membershipAssignments  MembershipRepositoryAssignment[]
+  @@unique([id, organizationId, workspaceId])
   @@unique([workspaceId, logicalKey])
   @@index([organizationId, workspaceId, status])
 }
@@ -229,6 +315,7 @@ model ControlSession {
   organizationId    String              @db.Uuid
   workspaceId       String              @db.Uuid
   deviceId          String              @db.Uuid
+  membershipId      String?             @db.Uuid
   projectRef        String?
   repositoryId      String?             @db.Uuid
   activeGoalRef     String?
@@ -241,11 +328,13 @@ model ControlSession {
   organization      Organization        @relation(fields: [organizationId], references: [id])
   workspace         Workspace           @relation(fields: [workspaceId], references: [id])
   device            Device              @relation(fields: [deviceId], references: [id])
+  membership        Membership?         @relation(fields: [membershipId, workspaceId], references: [id, workspaceId], onDelete: Restrict)
   repository        LogicalRepository?  @relation(fields: [repositoryId], references: [id], onDelete: SetNull)
   createdByUser     User?               @relation("ControlSessionCreators", fields: [createdByUserId], references: [id], onDelete: SetNull)
   capabilities      ReadonlyCapability[]
   @@index([workspaceId, status])
   @@index([deviceId, status])
+  @@index([membershipId, status])
 }
 
 model AuthoritySnapshotNonce {
@@ -272,6 +361,7 @@ model ReadonlyCapability {
   sessionId         String            @db.Uuid
   workspaceId       String            @db.Uuid
   deviceId          String            @db.Uuid
+  membershipId      String?           @db.Uuid
   repositoryId      String            @db.Uuid
   activeGoalRef     String
   authorityRevision Int
@@ -283,9 +373,11 @@ model ReadonlyCapability {
   session           ControlSession    @relation(fields: [sessionId], references: [id], onDelete: Cascade)
   workspace         Workspace         @relation(fields: [workspaceId], references: [id])
   device            Device            @relation(fields: [deviceId], references: [id])
+  membership        Membership?       @relation(fields: [membershipId, workspaceId], references: [id, workspaceId], onDelete: Restrict)
   repository        LogicalRepository @relation(fields: [repositoryId], references: [id])
   @@index([sessionId, revokedAt, expiresAt])
   @@index([workspaceId, deviceId, repositoryId])
+  @@index([membershipId, revokedAt, expiresAt])
 }
 
 model AuditEvent {

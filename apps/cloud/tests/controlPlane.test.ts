@@ -6,6 +6,7 @@ import {
   InMemoryControlPlaneStore,
   introspectReadonlyCapability,
   issueReadonlyCapability,
+  revokeReadonlyCapability,
   setActiveGoal,
 } from "../src/controlPlaneService.js";
 import { InMemoryDeviceStore } from "../src/deviceService.js";
@@ -16,10 +17,63 @@ const human = {
   subject: "user-1",
   normalizedIssuer: "https://idp.example",
   organizationId: "org-1",
+  membershipId: "membership-1",
+  membershipActive: true,
   providerBindingId: "binding-1",
   tenantClaimValue: null,
   claims: {},
 };
+
+const authorityNow = Date.parse("2026-07-19T00:00:00.000Z");
+
+class DeviceStatusControlPlaneStore extends InMemoryControlPlaneStore {
+  constructor(private readonly devices: InMemoryDeviceStore) {
+    super();
+  }
+
+  override async isDeviceActive(deviceId: string, workspaceId: string): Promise<boolean> {
+    const device = await this.devices.getDevice(deviceId);
+    return device?.workspaceId === workspaceId && device.status === "ACTIVE";
+  }
+}
+
+async function issueCapabilityFixture(
+  store: InMemoryControlPlaneStore = new InMemoryControlPlaneStore(),
+  devices = new InMemoryDeviceStore(),
+) {
+  await devices.saveDevice({
+    id: "device-1",
+    organizationId: "org-1",
+    workspaceId: "workspace-1",
+    membershipId: "membership-1",
+    publicKeyPem: "pem",
+    status: "ACTIVE",
+    lastHeartbeatAt: null,
+  });
+  store.addMembership("membership-1");
+  store.addRepository({
+    id: "repo-1",
+    organizationId: "org-1",
+    workspaceId: "workspace-1",
+    logicalKey: "planloop",
+    displayName: "PlanLoop",
+    normalizedRemoteIdentity: null,
+    status: "ACTIVE",
+  });
+  store.addMembershipRepositoryAssignment("membership-1", "repo-1");
+
+  const session = await createControlSession(
+    human,
+    { workspaceId: "workspace-1", deviceId: "device-1", membershipId: "membership-1", projectRef: "project_ref-01" },
+    store,
+    devices,
+    authorityNow,
+  );
+  await bindRepository(session.id, "repo-1", store, authorityNow);
+  await setActiveGoal(session.id, "goal-1", store, authorityNow);
+  const issued = await issueReadonlyCapability(session.id, { ttlSeconds: 60 }, store, authorityNow);
+  return { devices, issued, session, store };
+}
 
 describe("control-session authority", () => {
   it("requires repository and goal before issuing a readonly capability", async () => {
@@ -28,11 +82,13 @@ describe("control-session authority", () => {
       id: "device-1",
       organizationId: "org-1",
       workspaceId: "workspace-1",
+      membershipId: "membership-1",
       publicKeyPem: "pem",
       status: "ACTIVE",
       lastHeartbeatAt: null,
     });
     const store = new InMemoryControlPlaneStore();
+    store.addMembership("membership-1");
     store.addRepository({
       id: "repo-1",
       organizationId: "org-1",
@@ -42,8 +98,9 @@ describe("control-session authority", () => {
       normalizedRemoteIdentity: "github.com/SaiHoninbo/PlanLoop",
       status: "ACTIVE",
     });
+    store.addMembershipRepositoryAssignment("membership-1", "repo-1");
 
-    const session = await createControlSession(human, { workspaceId: "workspace-1", deviceId: "device-1", projectRef: "project_ref-01" }, store, devices);
+    const session = await createControlSession(human, { workspaceId: "workspace-1", deviceId: "device-1", membershipId: "membership-1", projectRef: "project_ref-01" }, store, devices);
     await expect(issueReadonlyCapability(session.id, {}, store)).rejects.toMatchObject({ code: "REPOSITORY_SELECTION_REQUIRED" });
 
     await bindRepository(session.id, "repo-1", store);
@@ -68,10 +125,12 @@ describe("control-session authority", () => {
 
   it("invalidates old capability authority after goal change and close", async () => {
     const store = new InMemoryControlPlaneStore();
+    store.addMembership("membership-1");
     store.addRepository({ id: "repo-1", organizationId: "org-1", workspaceId: "workspace-1", logicalKey: "planloop", displayName: "PlanLoop", normalizedRemoteIdentity: null, status: "ACTIVE" });
+    store.addMembershipRepositoryAssignment("membership-1", "repo-1");
     const devices = new InMemoryDeviceStore();
-    await devices.saveDevice({ id: "device-1", organizationId: "org-1", workspaceId: "workspace-1", publicKeyPem: "pem", status: "ACTIVE", lastHeartbeatAt: null });
-    const session = await createControlSession(human, { workspaceId: "workspace-1", deviceId: "device-1", projectRef: "project_ref-01" }, store, devices);
+    await devices.saveDevice({ id: "device-1", organizationId: "org-1", workspaceId: "workspace-1", membershipId: "membership-1", publicKeyPem: "pem", status: "ACTIVE", lastHeartbeatAt: null });
+    const session = await createControlSession(human, { workspaceId: "workspace-1", deviceId: "device-1", membershipId: "membership-1", projectRef: "project_ref-01" }, store, devices);
     await bindRepository(session.id, "repo-1", store);
     await setActiveGoal(session.id, "goal-1", store);
     const issued = await issueReadonlyCapability(session.id, {}, store);
@@ -84,12 +143,60 @@ describe("control-session authority", () => {
     await expect(introspectReadonlyCapability(replacement.token, store)).rejects.toMatchObject({ code: "SESSION_NOT_ACTIVE" });
   });
 
+  it("rejects an expired readonly capability", async () => {
+    const { session, store } = await issueCapabilityFixture();
+
+    const shortLived = await issueReadonlyCapability(session.id, { ttlSeconds: 1 }, store, authorityNow);
+    await expect(introspectReadonlyCapability(shortLived.token, store, authorityNow + 1_000)).rejects.toMatchObject({ code: "CAPABILITY_EXPIRED" });
+  });
+
+  it("rejects a revoked readonly capability", async () => {
+    const { issued, store } = await issueCapabilityFixture();
+
+    await revokeReadonlyCapability(issued.capabilityId, store, authorityNow + 1_000);
+    await expect(introspectReadonlyCapability(issued.token, store, authorityNow + 2_000)).rejects.toMatchObject({ code: "CAPABILITY_REVOKED" });
+  });
+
+  it("rejects authority when the bound device becomes inactive", async () => {
+    const devices = new InMemoryDeviceStore();
+    const store = new DeviceStatusControlPlaneStore(devices);
+    const { issued } = await issueCapabilityFixture(store, devices);
+    const device = await devices.getDevice("device-1");
+    await devices.saveDevice({ ...device!, status: "INACTIVE" });
+
+    await expect(introspectReadonlyCapability(issued.token, store, authorityNow + 1_000)).rejects.toMatchObject({ code: "DEVICE_NOT_ACTIVE" });
+  });
+
+  it("rejects authority when the bound repository becomes inactive", async () => {
+    const { issued, store } = await issueCapabilityFixture();
+    store.addRepository({
+      id: "repo-1",
+      organizationId: "org-1",
+      workspaceId: "workspace-1",
+      logicalKey: "planloop",
+      displayName: "PlanLoop",
+      normalizedRemoteIdentity: null,
+      status: "INACTIVE",
+    });
+
+    await expect(introspectReadonlyCapability(issued.token, store, authorityNow + 1_000)).rejects.toMatchObject({ code: "REPOSITORY_NOT_ACTIVE" });
+  });
+
+  it("rejects authority when the bound membership is inactive", async () => {
+    const { issued, store } = await issueCapabilityFixture();
+    store.setMembershipStatus("membership-1", "SUSPENDED");
+
+    await expect(introspectReadonlyCapability(issued.token, store, authorityNow + 1_000)).rejects.toMatchObject({ code: "MEMBERSHIP_AUTHORITY_INVALID" });
+  });
+
   it("exposes only bounded authority on capability introspection", async () => {
     const store = new InMemoryControlPlaneStore();
+    store.addMembership("membership-1");
     store.addRepository({ id: "repo-1", organizationId: "org-1", workspaceId: "workspace-1", logicalKey: "planloop", displayName: "PlanLoop", normalizedRemoteIdentity: null, status: "ACTIVE" });
+    store.addMembershipRepositoryAssignment("membership-1", "repo-1");
     const devices = new InMemoryDeviceStore();
-    await devices.saveDevice({ id: "device-1", organizationId: "org-1", workspaceId: "workspace-1", publicKeyPem: "pem", status: "ACTIVE", lastHeartbeatAt: null });
-    const session = await createControlSession(human, { workspaceId: "workspace-1", deviceId: "device-1", projectRef: "project_ref-01" }, store, devices);
+    await devices.saveDevice({ id: "device-1", organizationId: "org-1", workspaceId: "workspace-1", membershipId: "membership-1", publicKeyPem: "pem", status: "ACTIVE", lastHeartbeatAt: null });
+    const session = await createControlSession(human, { workspaceId: "workspace-1", deviceId: "device-1", membershipId: "membership-1", projectRef: "project_ref-01" }, store, devices);
     await bindRepository(session.id, "repo-1", store);
     await setActiveGoal(session.id, "goal-1", store);
     const issued = await issueReadonlyCapability(session.id, {}, store);

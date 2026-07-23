@@ -46,6 +46,7 @@ async function setup(fixture: PrismaFixture) {
       id: deviceId,
       organizationId: fixture.organizationId,
       workspaceId: fixture.workspaceId,
+      membershipId: fixture.membershipId,
       publicKeyPem: keyPair.publicKey.export({ type: "spki", format: "pem" }).toString(),
       publicKeyHash: publicKeyHashFromPem(keyPair.publicKey.export({ type: "spki", format: "pem" }).toString()),
       status: "ACTIVE",
@@ -61,11 +62,12 @@ async function setup(fixture: PrismaFixture) {
       status: "ACTIVE",
     },
   });
+  await db().membershipRepositoryAssignment.create({ data: { id: randomUUID(), organizationId: fixture.organizationId, workspaceId: fixture.workspaceId, membershipId: fixture.membershipId, repositoryId, updatedAt: new Date(now) } });
 
   const controlPlane = new PrismaControlPlaneStore(db());
   const session = await createControlSession(
-    { ...fixture.identity, userId: fixture.userId },
-    { workspaceId: fixture.workspaceId, deviceId, projectRef: "project_ref-01" },
+    { ...fixture.identity, userId: fixture.userId, membershipId: fixture.membershipId, membershipActive: true },
+    { workspaceId: fixture.workspaceId, deviceId, membershipId: fixture.membershipId, projectRef: "project_ref-01" },
     controlPlane,
     new PrismaDeviceStore(db()),
     now,
@@ -120,6 +122,35 @@ describe.skipIf(!databaseUrl)("Prisma S2A authority snapshot integration", () =>
       await expect(issueAuthoritySnapshot(rejected, state.authority)).rejects.toMatchObject({ code: "AUTHORITY_SNAPSHOT_REPLAY" });
     } finally {
       await cleanupPrismaFixture(db(), fixture);
+    }
+  });
+
+  it("fails closed when device and session memberships differ", async () => {
+    const fixture = await createPrismaFixture(db());
+    const otherUserId = randomUUID();
+    const otherMembershipId = randomUUID();
+    try {
+      await db().user.create({ data: { id: otherUserId, subjectHash: `membership-mismatch-${otherUserId}` } });
+      await db().membership.create({
+        data: {
+          id: otherMembershipId,
+          userId: otherUserId,
+          workspaceId: fixture.workspaceId,
+          role: "member",
+          status: "ACTIVE",
+        },
+      });
+
+      const state = await setup(fixture);
+      await db().controlSession.update({ where: { id: state.session.id }, data: { membershipId: otherMembershipId } });
+
+      const request = state.request();
+      await expect(issueAuthoritySnapshot(request, state.authority)).rejects.toMatchObject({ code: "IDENTITY_INCOMPLETE" });
+      expect(await db().authoritySnapshotNonce.count({ where: { deviceId: state.deviceId } })).toBe(1);
+      await expect(issueAuthoritySnapshot(request, state.authority)).rejects.toMatchObject({ code: "AUTHORITY_SNAPSHOT_REPLAY" });
+    } finally {
+      await cleanupPrismaFixture(db(), fixture);
+      await db().user.deleteMany({ where: { id: otherUserId } });
     }
   });
 

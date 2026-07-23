@@ -1,0 +1,190 @@
+artifact: PL_CONTROL_PLANE_G1_CLOSEOUT_GATE_V1
+artifact_version: 1
+artifact_status: CANONICAL_REPLACEMENT_GATE_DEFINITION
+authority: PL_CONTROL_PLANE_G1_REPLACEMENT_MASTER_PLAN_V1
+
+goal_id: PL_CONTROL_PLANE_G1
+plan_version: PL_CONTROL_PLANE_G1_REPLACEMENT_MASTER_PLAN_V1
+gate_id: PL_CONTROL_PLANE_G1_CLOSEOUT_GATE
+gate_status: NOT_STARTED
+result: PENDING
+
+historical_reference:
+  artifact: PL_CONTROL_PLANE_MASTER_PLAN_V1_4
+  recovery_result: NOT_RECOVERABLE
+  content_equivalence_claimed: false
+  silently_reconstructed: false
+
+policy_decision:
+  decision_id: PL_CONTROL_PLANE_G1_REPLACEMENT_AUTHORITY_POLICY_DECISION_V1
+  result: PASS_G1_REPLACEMENT_AUTHORITY_POLICY_DECISION
+  approved_by: HUMAN_AUTHORITY
+  approved_at: 2026-07-22
+  approval_scope:
+    - g1_target_maturity
+    - production_external_operations_exclusion
+    - managed_controlled_mode_policy
+    - historical_authority_replacement_policy
+  policy_payload_canonicalization:
+    format: UTF8_LF_SORTED_KEY_VALUE_LINES
+    boolean_encoding: lowercase
+    field_order: LEXICOGRAPHIC_KEY_ORDER
+    line_separator: LF
+  policy_payload:
+    target_maturity: INTERNAL_BETA_IMPLEMENTATION_AND_CANONICAL_E2E_ACCEPTANCE
+    production_db_rollout_required_for_g1_closeout: false
+    production_oauth_provider_registration_required_for_g1_closeout: false
+    zeabur_deployment_required_for_g1_closeout: false
+    controlled_mode_required_for_managed_runtime: true
+    legacy_readonly_allowed_for_explicit_unmanaged_local_reader: true
+    legacy_readonly_accepted_as_managed_g1_authority: false
+    historical_master_plan_recovery_result: NOT_RECOVERABLE
+    replacement_content_equivalence_claimed: false
+  policy_payload_sha256: dbb9f5c585dfbe8e30faf1f224ce91f30db86938496c5bb85ce41199d47dadcd
+  target_maturity: INTERNAL_BETA_IMPLEMENTATION_AND_CANONICAL_E2E_ACCEPTANCE
+  production_db_rollout_required_for_g1_closeout: false
+  production_oauth_provider_registration_required_for_g1_closeout: false
+  zeabur_deployment_required_for_g1_closeout: false
+  controlled_mode_required_for_managed_runtime: true
+  legacy_readonly_allowed_for_explicit_unmanaged_local_reader: true
+  legacy_readonly_accepted_as_managed_g1_authority: false
+
+final_doc_review:
+  review_id: G1_REPLACEMENT_AUTHORITY_FINAL_DOC_REVIEW_V1
+  result: PASS_G1_REPLACEMENT_AUTHORITY_FINAL_DOC_REVIEW
+  reviewed_at: 2026-07-22
+  policy_payload_sha256: dbb9f5c585dfbe8e30faf1f224ce91f30db86938496c5bb85ce41199d47dadcd
+
+gpl_state:
+  mode: MANUAL_HUMAN_GOVERNED
+  goal_id: PL_CONTROL_PLANE_G1
+  plan_version: PL_CONTROL_PLANE_G1_REPLACEMENT_MASTER_PLAN_V1
+  loop:
+    phase: SELECT_NEXT_UNSATISFIED_CRITERION
+    mode: READ_ONLY
+    may_define_slice: false
+    may_execute: false
+  next_state: G1_NEXT_LOOP_SELECTION_REVIEW_PENDING
+
+preconditions:
+  - id: REPLACEMENT_AUTHORITY_APPROVED
+    required: true
+    evidence: Human-approved replacement authority policy and canonical plan.
+  - id: HISTORICAL_RECONCILIATION_PRESENT
+    required: true
+    evidence: PL_CONTROL_PLANE_G1_AUTHORITY_RECONCILIATION_V1.
+  - id: SOURCE_REPO_IDENTITY_MATCH
+    required: true
+    evidence: canonical path, remote, and branch identity; the authority-creation baseline commit is historical context and is not a final HEAD lock.
+  - id: PER_SLICE_SOURCE_IDENTITY_CHAIN
+    required: true
+    evidence: Every accepted slice has a source commit or complete content-addressed snapshot, allowed-path manifest, file digest map, aggregate digest, and acceptance artifact.
+  - id: S2B_ACCEPTANCE_RETAINED
+    required: true
+    evidence: docs/PL_CONTROL_PLANE_G1_S2B_CANONICAL_CLOSEOUT_EVIDENCE_V1.yaml.
+
+criteria:
+  - id: G1_PHASE1_POLICY_AUTHORITY
+    required: true
+    description: The approved G1 Phase 1 policy package is durable in the canonical addendum and referenced by the replacement plan without claiming implementation or closeout.
+    evidence: docs/PL_CONTROL_PLANE_G1_PHASE1_POLICY_ADDENDUM_V1.yaml, replacement-plan reference, lineage, and formal_slice_name NOT_ASSIGNED.
+  - id: G1_PHASE1_POLICY_BOUNDARY_CONSISTENCY
+    required: true
+    description: Membership/device scope, enrollment transactionality, explicit repository assignment, membership fail-closed lifecycle, opaque device endpoint binding, and Web GPT OAuth-to-capability boundaries remain aligned across the addendum and closeout evidence requirements.
+    evidence: Addendum policy map and cross-reference review; no source, schema, migration, E2E, or closeout completion claim.
+  - id: G1_PHASE1_WEB_GPT_READONLY_AUTH_TRANSPORT
+    required: true
+    description: The bounded Web GPT criterion requires supported workspace/account eligibility, manual connector setup, explicit OAuth-to-capability exchange or introspection, device-bound endpoint binding, and readonly positive and negative evidence.
+    evidence: Future canonical readonly E2E evidence; this docs-only canonicalization does not claim the E2E is complete.
+  - id: S1_ACCEPTANCE_AUTHORITY
+    required: true
+    description: Durable S1 acceptance artifact exists and is PASS.
+    evidence: Formal S1 acceptance artifact with source and contract identity.
+  - id: S2A_MIGRATION_CONTRACT
+    required: true
+    description: Migrations 0004 and 0005 and the related API/shared contracts are validated.
+    evidence: Isolated or staging Postgres migration and contract records.
+  - id: S2A_DATABASE_RUNTIME_INTEGRATION
+    required: true
+    description: Prisma runtime integration proves control sessions, projectRef, device proof, heartbeat, and authority snapshot persistence.
+    evidence: Database integration command records and bounded fixtures.
+  - id: DESKTOP_OAUTH_CALLER_WIRING
+    required: true
+    description: OAuth PKCE has a real Desktop runtime caller and token handoff boundary.
+    evidence: Caller trace, controlled test provider evidence, and lifecycle records.
+  - id: DESKTOP_ENROLLMENT_HEARTBEAT_LIFECYCLE
+    required: true
+    description: Enrollment and heartbeat are invoked by the Desktop lifecycle, not only helper tests.
+    evidence: Runtime caller trace and positive/negative lifecycle evidence.
+  - id: DESKTOP_ACCOUNT_DEVICE_SESSION_FLOW
+    required: true
+    description: Human account, enrolled device, projectRef, and active session are bound without manual authority substitution.
+    evidence: Controlled staging flow and binding records.
+  - id: CLOUD_TO_DESKTOP_AUTHORITY_SNAPSHOT
+    required: true
+    description: Cloud authority snapshot reaches the Desktop broker with request, device, session, and revision binding intact.
+    evidence: Canonical E2E request/response records.
+  - id: CLOUD_TO_MCP_CONTROLLED_CAPABILITY
+    required: true
+    description: PlanLoopMCP receives an opaque readonly capability, introspects it against Cloud, and selects exactly one authorized local repository mapping.
+    evidence: Controlled MCP request records, Cloud introspection records, and unique mapping evidence.
+  - id: CROSS_LANE_AUTHORITY_CONVERGENCE
+    required: true
+    description: Desktop snapshot lane and MCP capability lane resolve to the same Cloud-authoritative session, workspace, device, repository, goal, and authority revision; each lane independently proves its own expiresAt is later than observation time.
+    evidence: Cross-lane comparison of sessionId, workspaceId, deviceId, repositoryId, activeGoalRef, authorityRevision, and per-lane expiresAt validity; exact expiresAt equality is not required.
+  - id: MANAGED_CONTROLLED_MODE_ENFORCEMENT
+    required: true
+    description: Managed PlanLoop runtime requires controlled mode; legacy readonly is not accepted as G1 authority.
+    evidence: Startup policy record and negative unmanaged/managed mode cases.
+  - id: FAIL_CLOSED_AUTHORITY_CASES
+    required: true
+    description: Revoked capability, closed session, inactive or revoked device, stale authority revision, wrong or inactive repository, and ambiguous local mapping all fail closed in their applicable lane.
+    evidence: Independent bounded rejection evidence per case; revocation is represented by MCP rejection and stale-authority rejection, not a shared success snapshot field.
+  - id: S2B_CLOSED_PASS
+    required: true
+    description: S2B remains formally CLOSED_PASS and is not rerun by this gate.
+    evidence: Canonical S2B closeout artifact.
+  - id: CROSS_COMPONENT_CONTRACT_CONSISTENCY
+    required: true
+    description: Shared Contracts V1.1, Cloud, Desktop, and MCP payload/proof semantics remain aligned.
+    evidence: Contract manifest, golden vectors, and cross-component comparison.
+  - id: G1_SCOPE_CONTAINMENT
+    required: true
+    description: The gate does not claim G2, write execution, production deployment, DMG, notarization, or Browser Extension release.
+    evidence: Scope and prohibited-claims review.
+
+pass_condition:
+  all_preconditions_pass: true
+  all_required_criteria_pass: true
+  unknown_count: 0
+  failed_count: 0
+  out_of_scope_claims: 0
+  result: PASS_G1_CLOSEOUT_GATE
+  g1_acceptance: CLOSED_PASS
+
+failure_condition:
+  any_required_criterion_not_pass: true
+  result: G1_NOT_ACCEPTED
+  retry: REQUIRES_NEW_EXPLICIT_AUTHORIZATION
+
+non_goals:
+  - production Postgres rollout
+  - production OAuth provider registration
+  - production secrets configuration
+  - Zeabur deployment
+  - DMG packaging
+  - notarization
+  - auto-update
+  - Browser Extension release
+  - G2 implementation
+  - write execution
+
+authorization:
+  source_write: NOT_AUTHORIZED_BY_GATE_DEFINITION
+  schema_or_migration_write: NOT_AUTHORIZED_BY_GATE_DEFINITION
+  production_db_operation: NOT_AUTHORIZED
+  deployment: NOT_AUTHORIZED
+  release_packaging: NOT_AUTHORIZED
+  commit: NOT_AUTHORIZED
+  push: NOT_AUTHORIZED
+  merge: NOT_AUTHORIZED

@@ -5,7 +5,12 @@ import os from "node:os";
 import path from "node:path";
 import { parseConfig } from "../src/config.js";
 import { computeMappingFingerprint } from "../src/localRootApprovals.js";
-import { buildStartupRootActivation } from "../src/startupRootActivation.js";
+import { createControlledPolicyContext, isMultiRoot } from "../src/policy.js";
+import {
+  activateApprovedStartupRoots,
+  buildStartupRootActivation,
+} from "../src/startupRootActivation.js";
+import type { ControlAuthoritySnapshot } from "@planloop/shared-contracts";
 
 async function withTempDir<T>(run: (tempDir: string) => Promise<T>): Promise<T> {
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-startup-activation-"));
@@ -75,6 +80,75 @@ test("buildStartupRootActivation appends approved active mappings to explicit st
       ],
     );
     assert.equal(result.proposals[0]?.activationState, "ACTIVE_ROOT");
+  });
+});
+
+test("controlled startup activation does not grant legacy multi-root scope to a bound request", async () => {
+  await withTempDir(async tempDir => {
+    const explicitRoot = path.join(tempDir, "explicit");
+    const boundRoot = path.join(tempDir, "bound");
+    const mappingsPath = path.join(tempDir, "mappings.json");
+    const approvalsPath = path.join(tempDir, "approvals.json");
+    await fs.mkdir(explicitRoot);
+    await fs.mkdir(boundRoot);
+
+    const mapping = {
+      deviceId: "device-1",
+      workspaceId: "workspace-1",
+      logicalRepoId: "repo-1",
+      alias: "bound",
+      absolutePath: boundRoot,
+      status: "ACTIVE",
+      updatedAt: "2026-07-10T12:00:00.000Z",
+    };
+    await writeJson(mappingsPath, { schemaVersion: 1, mappings: [mapping] });
+    await writeJson(approvalsPath, {
+      schemaVersion: 1,
+      approvals: [{
+        deviceId: mapping.deviceId,
+        workspaceId: mapping.workspaceId,
+        logicalRepoId: mapping.logicalRepoId,
+        alias: mapping.alias,
+        mappingFingerprint: computeMappingFingerprint(mapping),
+        mappingUpdatedAt: mapping.updatedAt,
+        approvedAt: "2026-07-10T12:05:00.000Z",
+        approvalSource: "DEVICE_LOCAL_STARTUP_DECLARATION",
+        approvalStatus: "APPROVED",
+      }],
+    });
+
+    const config = parseConfig([
+      "--root-map",
+      `explicit=${explicitRoot}`,
+      "--controlled",
+      "--device-repo-mappings-file",
+      mappingsPath,
+      "--local-root-approvals-file",
+      approvalsPath,
+      "--control-plane-url",
+      "https://cloud.example",
+    ]);
+    const activatedConfig = await activateApprovedStartupRoots(config);
+
+    assert.deepEqual(activatedConfig.roots.map(root => root.alias), ["explicit", "bound"]);
+
+    const authority: ControlAuthoritySnapshot = {
+      snapshotVersion: 1,
+      sessionId: "session-1",
+      workspaceId: "workspace-1",
+      deviceId: "device-1",
+      repositoryId: "repo-1",
+      activeGoalRef: "goal-1",
+      authorityRevision: 1,
+      scope: ["readonly_filesystem"],
+      expiresAt: "2099-07-19T00:05:00.000Z",
+    };
+    const requestContext = await createControlledPolicyContext(activatedConfig, authority);
+
+    assert.equal(requestContext.roots.length, 1);
+    assert.equal(requestContext.rootPath, boundRoot);
+    assert.equal(requestContext.roots[0]?.alias, "bound");
+    assert.equal(isMultiRoot(requestContext), false);
   });
 });
 

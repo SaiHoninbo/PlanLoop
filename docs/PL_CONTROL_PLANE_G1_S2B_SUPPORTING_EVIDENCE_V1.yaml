@@ -1,0 +1,215 @@
+artifact: PL_CONTROL_PLANE_G1_S2B_SUPPORTING_EVIDENCE_V1
+artifact_version: 1
+handoff_artifact: PL_CONTROL_PLANE_G1_S2B_DUAL_LANE_VERIFICATION_HANDOFF_V1
+goal_id: PL_CONTROL_PLANE_G1
+plan_version: PL_CONTROL_PLANE_MASTER_PLAN_V1_4
+lane: LOCAL_SUPPORTING
+authority: SUPPORTING_EVIDENCE_ONLY
+result: PASS_SUPPORTING_EVIDENCE
+canonical_closeout_reference: docs/PL_CONTROL_PLANE_G1_S2B_CANONICAL_CLOSEOUT_EVIDENCE_V1.yaml
+canonical_gate_b:
+  result: PASS_ATTEMPT_8
+  authority: NON_CANONICAL
+  acceptance_authority: docs/PL_CONTROL_PLANE_G1_S2B_CANONICAL_CLOSEOUT_EVIDENCE_V1.yaml
+  formal_s2b_acceptance: NOT_AUTHORITY
+
+runner_identity:
+  runner_id: planloop-local-mac-20260722
+  environment_type: LOCAL_MAC
+  architecture: arm64
+  macos_version: "26.6"
+  developer_directory: /Library/Developer/CommandLineTools
+  swift_executable: /Users/md/.swiftly/bin/swift
+  swift_toolchain_path: /Users/md/Library/Developer/Toolchains/swift-6.3.3-RELEASE.xctoolchain
+  swift_compiler_version: "Apple Swift version 6.3.3 (swift-6.3.3-RELEASE)"
+  target_triple: arm64-apple-macosx26.0
+  swiftpm_version: "Swift Package Manager - Swift 6.3.3"
+  macos_sdk_path: /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk
+  macos_sdk_version: "26.5"
+  toolchain_identity_digest: 0b349d8c43687301d8e2f8c482f7520eb71a4bfbad2554b454ccd9f468484e16
+  toolchain_pin:
+    path: .swift-version
+    value: "6.3.3"
+    status: UNTRACKED_EXCLUDED_FROM_SOURCE_IDENTITY
+
+source_identity:
+  base_commit: 75aea88b54135637866b62606ee49b3f47570698
+  implementation_snapshot:
+    status: CAPTURED_SUPPORTING_SNAPSHOT
+    creation_method: COMPLETE_CONTENT_ADDRESSED_SOURCE_SNAPSHOT
+    deleted_files: []
+    aggregate_digest: 3c450f194dfa5f8b3aca2951d2074722c1f9b6c9b0f7408869f671aab20686d5
+    file_sha256_map:
+      apps/desktop-macos/Sources/PlanLoopDesktop/Models/AppModels.swift: a310aacbeaf9427405173fef852d9a0157479856f895af6dde02fea68414a44f
+      apps/desktop-macos/Sources/PlanLoopDesktop/Services/AuthorityBrokerProtocol.swift: 6d1dce110608c277cf468f05588f11faaf6832f5cc1cfd1a16a7eb3b4a94d8cd
+      apps/desktop-macos/Sources/PlanLoopDesktop/Services/AuthorityBrokerService.swift: a7a0a9740b8f22cc748c9fd499bead81a1af788e2cb804ef36de0358496d000d
+      apps/desktop-macos/Sources/PlanLoopDesktop/Services/AuthorityBrokerSocket.swift: 4e2b6a15c5e225a371c4de892296032f96ae71341a1647da65e53b58f33ca93e
+      apps/desktop-macos/Sources/PlanLoopDesktop/Services/AuthoritySnapshotCloudClient.swift: aa995a1db0108c854dbda4b924c530ec3aaff9c9da74db43025a2ef4f9fc6cb6
+      apps/desktop-macos/Sources/PlanLoopDesktop/Services/AuthoritySnapshotContract.swift: 921c847a6f9391cf20a4fffc4e382b86f02533b5c001f1e50b36d843fe6afb0f
+      apps/desktop-macos/Sources/PlanLoopDesktop/Services/ManagedProcess.swift: b2f6f908739c5e414e92df286d19d432fb9a7a5aae5456fc2f76d3c71bd5f3ed
+      apps/desktop-macos/Sources/PlanLoopDesktop/Stores/DesktopStore.swift: d1bdbf51bd46f22496051f9d64790d605369dda04730fad5404098fc4e91badf
+      apps/desktop-macos/Sources/PlanLoopDesktop/Views/ContentView.swift: d8d6e41cfa44ae19b6a96864a6a41cf61c3a753360362bee938ac1e71ad1a81f
+      apps/desktop-macos/Sources/PlanLoopDesktop/Views/SettingsView.swift: f32ffed4998e465c8924358d1b6f4a1ca80e0ce004207900de07581bde4d70a1
+      apps/desktop-macos/Tests/PlanLoopDesktopTests/AuthorityBrokerServiceTests.swift: 4de28f6d6f8a4dfcfb91b7374782cfc8bc7388c11e78a1a6f00bedbef03f834d
+      apps/desktop-macos/Tests/PlanLoopDesktopTests/AuthorityBrokerSocketTests.swift: 7569e8e2a58eac178136a50a5712bb7c5f44127ddea29d7fc83be3434c1f7e0c
+      apps/desktop-macos/Tests/PlanLoopDesktopTests/AuthoritySnapshotCloudClientTests.swift: b6e4b84076e6c9217591df644f01cf864167c53851d9f5f6b0f3a5bdcbb5050e
+      apps/desktop-macos/Tests/PlanLoopDesktopTests/AuthoritySnapshotContractTests.swift: f5672173031530d22e7d23c6e7529f435a003bcc55a117390438b4786b208f36
+      apps/desktop-macos/Tests/PlanLoopDesktopTests/EphemeralTokenFileStoreTests.swift: d9bd5704fe569ae86fdf4897ab4513d32dc1c1df9467870b82f8d57d36547565
+      apps/desktop-macos/Tests/PlanLoopDesktopTests/ManagedProcessTests.swift: dc449b6c63a4b9b8998390f305062cf2a9e4cdae566b5f2331a5e0a2a71981d3
+      apps/desktop-macos/Tests/PlanLoopDesktopTests/OAuthPKCEClientTests.swift: 0e9daf80e8ddfe2b4b707eef9254fca56dfee7c7b7008509ca92127ca7ea804b
+      apps/desktop-macos/Tests/PlanLoopDesktopTests/ProviderContractV11Tests.swift: ab87996175530f50d040c5765e3b18241416b07041bb117f0c878e17376bad33
+      apps/desktop-macos/Tests/PlanLoopDesktopTests/RuntimeCommandBuilderTests.swift: 5eb615d314c3d59d5e626f0c8ca344aff7d457177876bcaa36d77f74732ffd07
+      apps/desktop-macos/script/build_and_run.sh: 89cf10d34e29a528ae1261be1b9c42cb406360b367b4644fce76d4cce81a3d41
+  excluded_from_snapshot:
+    - .swift-version
+    - components/planloop-mcp/**
+    - apps/desktop-macos/.build/**
+    - apps/desktop-macos/dist/**
+
+test_migration:
+  gate: S2B_XCTEST_TO_SWIFT_TESTING_MIGRATION
+  status: COMPLETE
+  framework: Swift Testing
+  files_migrated: 9
+  import_xctest_remaining: 0
+  import_testing_files: 9
+  test_case_removal: NONE_REPORTED
+  assertion_weakening: NONE_REPORTED
+  production_behavior_change: NONE_FROM_MIGRATION
+
+sigpipe_repair:
+  gate: S2B_AUTHORITY_BROKER_SOCKET_SIGPIPE_REPAIR
+  status: COMPLETE
+  file: apps/desktop-macos/Sources/PlanLoopDesktop/Services/AuthorityBrokerSocket.swift
+  accepted_client_option: SO_NOSIGPIPE
+  epipe_behavior: SAFE_RETURN
+  protocol_or_schema_changed: false
+  process_wide_sigpipe_ignore: false
+
+isolated_workspace:
+  path: /private/tmp/planloop-s2b-clean.OxwuMj
+  git_head: 75aea88b54135637866b62606ee49b3f47570698
+  branch: DETACHED_HEAD
+  planloop_mcp_dirty_scope: CLEAN_COMMITTED_HEAD
+  original_dirty_scope_preserved: true
+
+command_records:
+  - command_ref: LOCAL_SWIFT_BUILD_SUPPORTING
+    command: cd "/Users/md/Antigravity MD/PlanLoop/apps/desktop-macos" && /Users/md/.swiftly/bin/swift build
+    command_digest: 9c69c199e67d5af6b64b2466a08c52cb41b39786bd100a91c0e286fa4134d3e4
+    started_at: 2026-07-22T02:15:54Z
+    completed_at: 2026-07-22T02:16:03Z
+    exit_code: 0
+    stdout_digest: 156fa141219a0b18294a22294dc8247dd8ebf9937cb5cfd784b96b789fbbfa83
+    stderr_digest: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+    attempt_consumed: false
+  - command_ref: LOCAL_SWIFT_TEST_SUPPORTING
+    command: cd "/Users/md/Antigravity MD/PlanLoop/apps/desktop-macos" && /Users/md/.swiftly/bin/swift test
+    command_digest: 0a204fe3a1540a6bd955a79fe6f56050116ed4384d03354d4ba7ea9a7fd99ca8
+    started_at: 2026-07-22T02:16:03Z
+    completed_at: 2026-07-22T02:16:04Z
+    exit_code: 0
+    stdout_digest: cd32c83c6e96d328d91f3498d7e807821a57937b6a2c445651c20fce8efacb8c
+    stderr_digest: 3f7900d29f22dfb016538c9ed7f03770c818540b88d2d1625f36f2975b85a947
+    result: 26_OF_26_PASS
+    attempt_consumed: false
+  - command_ref: LOCAL_ISOLATED_APP_PACKAGE_SUPPORTING
+    command: cd "/private/tmp/planloop-s2b-clean.OxwuMj/apps/desktop-macos" && PATH="/Users/md/.swiftly/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin" PLANLOOP_NODE_RUNTIME=/opt/homebrew/bin/node PLANLOOP_CLOUDFLARED_BIN=/opt/homebrew/bin/cloudflared ./script/build_and_run.sh --package
+    command_digest: 1327f7394a62c31c04711802a1807898e9703299e2894f0a5b3f2376b11dc401
+    started_at: 2026-07-22T02:16:56Z
+    completed_at: 2026-07-22T02:17:40Z
+    exit_code: 0
+    stdout_digest: 51128f8cf6754998213ba6511ae6aefcdfd7390174f92ab6e0c52e5831800d52
+    stderr_digest: 34944d18799b599d163a612514d1ee68adf92612d6608de224a6273c5587bf71
+    attempt_consumed: false
+  - command_ref: LOCAL_CODESIGN_VERIFY_SUPPORTING
+    command: /usr/bin/codesign --verify --deep --strict --verbose=1 "/private/tmp/planloop-s2b-clean.OxwuMj/apps/desktop-macos/dist/PlanLoop Desktop.app"
+    command_digest: c1792ede9b94dec896155d254503f63df246a530d302e551b5d037da8da9a7c4
+    started_at: 2026-07-22T02:17:53Z
+    completed_at: 2026-07-22T02:17:54Z
+    exit_code: 0
+    stdout_digest: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+    stderr_digest: 436dc4804f526f5e7c3a482dab65ca7ca13a7ef5bdd93155ec36bdc9aa6ad55
+    attempt_consumed: false
+
+output_artifacts:
+  - artifact_ref: PLANLOOP_DESKTOP_APP_BUNDLE
+    path: /private/tmp/planloop-s2b-clean.OxwuMj/apps/desktop-macos/dist/PlanLoop Desktop.app
+    sha256: 073f16edb3067aa2f60c1c39d8ed216e0584108a4a180d13697ac36a54861cba
+    created_by_command_ref: LOCAL_ISOLATED_APP_PACKAGE_SUPPORTING
+  - artifact_ref: PLANLOOP_DESKTOP_EXECUTABLE
+    path: /private/tmp/planloop-s2b-clean.OxwuMj/apps/desktop-macos/dist/PlanLoop Desktop.app/Contents/MacOS/PlanLoopDesktop
+    sha256: 6c67d8331e8dd63f3f59f12d8f97b7f2e541afe9dbe9d66ad359c58d9d0d766b
+    created_by_command_ref: LOCAL_ISOLATED_APP_PACKAGE_SUPPORTING
+  - artifact_ref: PLANLOOP_DESKTOP_RUNTIME_MANIFEST
+    path: /private/tmp/planloop-s2b-clean.OxwuMj/apps/desktop-macos/dist/PlanLoop Desktop.app/Contents/Resources/Runtime/runtime-manifest.json
+    sha256: eab0dee4ffcb6ce6d1eae7605750e231079a2ffbb7d07a9b93c03f88b773e6ec
+    created_by_command_ref: LOCAL_ISOLATED_APP_PACKAGE_SUPPORTING
+
+launch_verification:
+  status: PASS
+  authority: SUPPORTING_EVIDENCE_ONLY
+  launch_target: /private/tmp/planloop-s2b-clean.OxwuMj/apps/desktop-macos/dist/PlanLoop Desktop.app
+  rebuild: NOT_RUN
+  rebuild_forbidden_for_this_record: true
+  digest_before_launch:
+    app_bundle_sha256: 073f16edb3067aa2f60c1c39d8ed216e0584108a4a180d13697ac36a54861cba
+    executable_sha256: 6c67d8331e8dd63f3f59f12d8f97b7f2e541afe9dbe9d66ad359c58d9d0d766b
+    source: CAPTURED_PACKAGING_EVIDENCE
+  launch_command: /usr/bin/open -n "/private/tmp/planloop-s2b-clean.OxwuMj/apps/desktop-macos/dist/PlanLoop Desktop.app"
+  launch_command_digest: 9152f6c933ec7fc78893025e89f25e1aa05bcfd91cbf973d6a9369321479aec3
+  process:
+    name: PlanLoopDesktop
+    pid: 23997
+    observed: true
+    observed_for_seconds: 3
+    immediate_crash: false
+  cleanup_command: kill -TERM 23997
+  cleanup_result: PROCESS_TERMINATED
+  digest_after_launch:
+    app_bundle_sha256: 073f16edb3067aa2f60c1c39d8ed216e0584108a4a180d13697ac36a54861cba
+    executable_sha256: 6c67d8331e8dd63f3f59f12d8f97b7f2e541afe9dbe9d66ad359c58d9d0d766b
+    app_bundle_digest_unchanged: true
+    executable_digest_unchanged: true
+  post_launch_codesign_verification: PASS
+  process_observed: true
+  process_remaining_after_cleanup: false
+  recorded_at: 2026-07-22T02:50:56Z
+
+launch_command_evidence:
+  - command_ref: LOCAL_LAUNCH_SMOKE_SUPPORTING
+    command: /usr/bin/open -n "/private/tmp/planloop-s2b-clean.OxwuMj/apps/desktop-macos/dist/PlanLoop Desktop.app" && sleep 3 && pgrep -x PlanLoopDesktop && ps -p "$(pgrep -x PlanLoopDesktop | head -1)" -o pid=,comm=,etime=
+    command_digest: 9152f6c933ec7fc78893025e89f25e1aa05bcfd91cbf973d6a9369321479aec3
+    exit_code: 0
+    stdout_digest: 1f2947376b4462f1cddd8c9b1f18ae6f66f328860088233066ff8c98e1ec30ff
+    stderr_digest: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+    result: PROCESS_OBSERVED
+    attempt_consumed: false
+  - command_ref: LOCAL_LAUNCH_CLEANUP_AND_DIGEST_SUPPORTING
+    command: kill -TERM 23997 && sleep 2 && ! pgrep -x PlanLoopDesktop && /usr/bin/codesign --verify --deep --strict --verbose=1 "/private/tmp/planloop-s2b-clean.OxwuMj/apps/desktop-macos/dist/PlanLoop Desktop.app" && /usr/bin/shasum -a 256 "/private/tmp/planloop-s2b-clean.OxwuMj/apps/desktop-macos/dist/PlanLoop Desktop.app/Contents/MacOS/PlanLoopDesktop"
+    command_digest: c1fd4aab40b1bfafd4110e3cce6923f531c45e683a2a95c124fa49568c07b414
+    exit_code: 0
+    stdout_digest: 002fb2e8f048f6aa654d25b505e2ad2ab66b38d413e65bb5dfdd59df3ed7dad1
+    stderr_digest: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+    result: PROCESS_TERMINATED_DIGEST_UNCHANGED_CODESIGN_PASS
+    attempt_consumed: false
+
+attempt_consumption:
+  third_attempt_consumed: false
+  canonical_runner_selected: true
+  canonical_verification_started: true
+  canonical_attempt_number: 8
+
+blockers: []
+
+remaining_risks:
+  - .swift-version remains untracked and excluded from source identity
+  - app bundle exists only in disposable isolated workspace
+  - DMG packaging is not implemented
+  - original PlanLoopMCP dirty changes remain outside the isolated workspace
+
+supporting_scope_closure:
+  role: SUPPORTING_ARTIFACT
+  canonical_authority: false
+  source_snapshot_aggregate_digest: 3c450f194dfa5f8b3aca2951d2074722c1f9b6c9b0f7408869f671aab20686d5
+  canonical_gate_b_reconciled_by: docs/PL_CONTROL_PLANE_G1_S2B_CANONICAL_CLOSEOUT_EVIDENCE_V1.yaml

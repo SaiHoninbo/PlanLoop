@@ -18,6 +18,14 @@ test("renders only the input quick-action toolbar above the composer", async ({ 
   await expect(composerPanel.locator("xpath=following-sibling::textarea")).toHaveCount(1);
 });
 
+test("renders the input quick-action toolbar without a divider line", async ({ loadFixture }) => {
+  const page = await loadFixture("long-300plus.html", "/c/quick-actions-no-divider");
+  const composerPanel = page.locator('[data-planloop-quick-action-location="composer"]');
+
+  await expect(composerPanel).toHaveCSS("border-bottom-width", "0px");
+  await expect(composerPanel).toHaveCSS("border-bottom-style", "none");
+});
+
 test("inserts a quick action at the composer caret by clicking its text label", async ({ loadFixture }) => {
   const page = await loadFixture("long-300plus.html", "/c/quick-actions-fill");
   const composer = page.locator("textarea[aria-label='Message']");

@@ -1,0 +1,158 @@
+[
+  {
+    "file": "planloop-a-locked-orbit-transparent.gif",
+    "center": "a-locked",
+    "particle_style": "orbit",
+    "background": "transparent",
+    "size": [
+      320,
+      320
+    ],
+    "frames": 20,
+    "duration_ms": 40,
+    "loop": false
+  },
+  {
+    "file": "planloop-a-locked-orbit-black.gif",
+    "center": "a-locked",
+    "particle_style": "orbit",
+    "background": "black",
+    "size": [
+      320,
+      320
+    ],
+    "frames": 20,
+    "duration_ms": 40,
+    "loop": false
+  },
+  {
+    "file": "planloop-a-locked-radial-transparent.gif",
+    "center": "a-locked",
+    "particle_style": "radial",
+    "background": "transparent",
+    "size": [
+      320,
+      320
+    ],
+    "frames": 20,
+    "duration_ms": 40,
+    "loop": false
+  },
+  {
+    "file": "planloop-a-locked-radial-black.gif",
+    "center": "a-locked",
+    "particle_style": "radial",
+    "background": "black",
+    "size": [
+      320,
+      320
+    ],
+    "frames": 20,
+    "duration_ms": 40,
+    "loop": false
+  },
+  {
+    "file": "planloop-a-locked-path-pulse-transparent.gif",
+    "center": "a-locked",
+    "particle_style": "path-pulse",
+    "background": "transparent",
+    "size": [
+      320,
+      320
+    ],
+    "frames": 20,
+    "duration_ms": 40,
+    "loop": false
+  },
+  {
+    "file": "planloop-a-locked-path-pulse-black.gif",
+    "center": "a-locked",
+    "particle_style": "path-pulse",
+    "background": "black",
+    "size": [
+      320,
+      320
+    ],
+    "frames": 20,
+    "duration_ms": 40,
+    "loop": false
+  },
+  {
+    "file": "planloop-b-refined-arc-orbit-transparent.gif",
+    "center": "b-refined-arc",
+    "particle_style": "orbit",
+    "background": "transparent",
+    "size": [
+      320,
+      320
+    ],
+    "frames": 20,
+    "duration_ms": 40,
+    "loop": false
+  },
+  {
+    "file": "planloop-b-refined-arc-orbit-black.gif",
+    "center": "b-refined-arc",
+    "particle_style": "orbit",
+    "background": "black",
+    "size": [
+      320,
+      320
+    ],
+    "frames": 20,
+    "duration_ms": 40,
+    "loop": false
+  },
+  {
+    "file": "planloop-c-side-orbit-radial-transparent.gif",
+    "center": "c-side-orbit",
+    "particle_style": "radial",
+    "background": "transparent",
+    "size": [
+      320,
+      320
+    ],
+    "frames": 20,
+    "duration_ms": 40,
+    "loop": false
+  },
+  {
+    "file": "planloop-c-side-orbit-radial-black.gif",
+    "center": "c-side-orbit",
+    "particle_style": "radial",
+    "background": "black",
+    "size": [
+      320,
+      320
+    ],
+    "frames": 20,
+    "duration_ms": 40,
+    "loop": false
+  },
+  {
+    "file": "planloop-d-inner-accent-path-pulse-transparent.gif",
+    "center": "d-inner-accent",
+    "particle_style": "path-pulse",
+    "background": "transparent",
+    "size": [
+      320,
+      320
+    ],
+    "frames": 20,
+    "duration_ms": 40,
+    "loop": false
+  },
+  {
+    "file": "planloop-d-inner-accent-path-pulse-black.gif",
+    "center": "d-inner-accent",
+    "particle_style": "path-pulse",
+    "background": "black",
+    "size": [
+      320,
+      320
+    ],
+    "frames": 20,
+    "duration_ms": 40,
+    "loop": false
+  }
+]

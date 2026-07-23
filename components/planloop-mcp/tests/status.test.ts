@@ -6,8 +6,9 @@ import os from "node:os";
 import path from "node:path";
 import { parseConfig } from "../src/config.js";
 import { createReadonlyApp } from "../src/index.js";
-import { createPolicyContext } from "../src/policy.js";
+import { createControlledPolicyContext, createPolicyContext } from "../src/policy.js";
 import { buildHealthPayload, buildStatusPayload } from "../src/status.js";
+import type { ControlAuthoritySnapshot } from "@planloop/shared-contracts";
 
 async function withPolicyContext<T>(
   configArgs: string[],
@@ -91,6 +92,77 @@ test("status payload includes the required single-profile audit keys", async () 
     assert.equal(payload.audit.root_is_directory, true);
     assert.equal(payload.audit.root_realpath_resolved, true);
   });
+});
+
+test("controlled status reports bounded mode metadata without authority or path disclosure", async () => {
+  const parent = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-controlled-status-"));
+  const rootPath = path.join(parent, "bound-repo");
+  const mappingsPath = path.join(parent, "mappings.json");
+  await fs.mkdir(rootPath);
+  await fs.writeFile(
+    mappingsPath,
+    `${JSON.stringify({
+      schemaVersion: 1,
+      mappings: [{
+        deviceId: "device-1",
+        workspaceId: "workspace-1",
+        logicalRepoId: "repo-1",
+        alias: "planloop",
+        absolutePath: rootPath,
+        status: "ACTIVE",
+        updatedAt: "2026-07-19T00:00:00.000Z",
+      }],
+    })}\n`,
+    "utf8",
+  );
+
+  try {
+    const config = parseConfig([
+      "--root",
+      path.join(parent, "legacy-root"),
+      "--controlled",
+      "--device-repo-mappings-file",
+      mappingsPath,
+      "--control-plane-url",
+      "https://cloud.example",
+    ]);
+    const authority: ControlAuthoritySnapshot = {
+      snapshotVersion: 1,
+      sessionId: "session-1",
+      workspaceId: "workspace-1",
+      deviceId: "device-1",
+      repositoryId: "repo-1",
+      activeGoalRef: "goal-1",
+      authorityRevision: 1,
+      scope: ["readonly_filesystem"],
+      expiresAt: "2099-07-19T00:05:00.000Z",
+    };
+    const context = await createControlledPolicyContext(config, authority);
+    const payload = buildStatusPayload(context);
+
+    assert.equal(payload.status, "ok");
+    assert.equal(payload.mode, "controlled_readonly");
+    assert.equal(payload.active_profile.name, "default");
+    assert.equal(payload.active_profile.root_label, "BOUND_REPOSITORY");
+    assert.equal(payload.audit.root_exists, true);
+    assert.equal(payload.audit.root_is_directory, true);
+    assert.equal(payload.audit.root_realpath_resolved, true);
+    assert.deepEqual(Object.keys(payload).sort(), [
+      "active_profile",
+      "audit",
+      "limits",
+      "mode",
+      "server",
+      "status",
+      "transport",
+    ]);
+    assert.equal("authority" in payload, false);
+    assert.equal("repositoryId" in payload, false);
+    assert.equal("root_realpath" in payload, false);
+    assert.equal(JSON.stringify(payload).includes(rootPath), false);
+  } finally {
+    await fs.rm(parent, { recursive: true, force: true });
+  }
 });
 
 test("health payload preserves the existing compatibility fields", async () => {

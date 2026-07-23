@@ -16,10 +16,11 @@ protocol DeviceProofSigner {
     func sign(_ data: Data) throws -> String
 }
 
-final class DeviceIdentityStore: DeviceProofSigner {
+final class DeviceIdentityStore: DeviceProofSigner, @unchecked Sendable {
     private let keychain: KeychainStore
     private let service = "com.planloop.desktop.device"
     private let account = "ed25519-signing-key-v1"
+    private let deviceIdAccount = "device-id-v1"
 
     init(keychain: KeychainStore = KeychainStore()) {
         self.keychain = keychain
@@ -47,6 +48,29 @@ final class DeviceIdentityStore: DeviceProofSigner {
 
     func sign(_ data: Data) throws -> String {
         try privateKey().signature(for: data).base64URL
+    }
+
+    func deviceId() throws -> String {
+        if let data = try keychain.readData(service: service, account: deviceIdAccount),
+           let value = String(data: data, encoding: .utf8),
+           UUID(uuidString: value) != nil {
+            return value.lowercased()
+        }
+        let value = UUID().uuidString.lowercased()
+        try keychain.saveData(Data(value.utf8), service: service, account: deviceIdAccount)
+        return value
+    }
+
+    func enrollmentIdempotencyKey(membershipId: String) throws -> String {
+        let account = "enrollment-idempotency-\(membershipId)"
+        if let data = try keychain.readData(service: service, account: account),
+           let value = String(data: data, encoding: .utf8),
+           !value.isEmpty {
+            return value
+        }
+        let value = UUID().uuidString.lowercased()
+        try keychain.saveData(Data(value.utf8), service: service, account: account)
+        return value
     }
 }
 

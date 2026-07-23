@@ -1,0 +1,333 @@
+schema_version: GPL_MA_EXECUTION_EVIDENCE_V1
+artifact_sha256: 7b32fb6dd0f39cb8e8870b8d377b70f914887feb464b99ae56d791045de8f821
+artifact_sha256_method: SHA256_OF_FILE_WITH_ARTIFACT_SHA256_VALUE_REPLACED_BY_NULL
+
+result: BLOCKED_G1_CONTROLLED_AUTHORITY_CROSS_LANE_E2E
+formal_slice_acceptance: NOT_PASSED
+g1_closeout: NOT_PASSED
+historical_artifacts: PRESERVED_IMMUTABLE
+
+package:
+  authorization_id: G1_CONTROLLED_AUTHORITY_CROSS_LANE_E2E_V1
+  goal_id: PL_CONTROL_PLANE_G1
+  plan_version: PL_CONTROL_PLANE_G1_REPLACEMENT_MASTER_PLAN_V1
+  exact_formal_slice_name: PL_CONTROL_PLANE_G1_CONTROLLED_AUTHORITY_CROSS_LANE_E2E_V1
+  execution_model: GPL_MA_PARALLEL_E2E_LANES_FINAL_SERIAL_CONVERGENCE
+  bounded_repair_iterations_allowed: 2
+  bounded_repair_iterations_used: 2
+
+authority:
+  human_authority: GRANTED_IN_CHAT
+  execution_authority: GRANTED_WITHIN_APPROVED_SCOPE
+  source_write_authority: CONSUMED_AND_STOPPED
+  test_fixture_write_authority: CONSUMED_AND_STOPPED
+  database_authority: NOT_USED
+  git_mutation: NONE
+  deployment: NONE
+  prohibited_operations_not_performed:
+    - production DB
+    - production credentials
+    - Web GPT connector or external platform operation
+    - packages/shared-contracts source write
+    - schema or migration write
+    - Package.swift or package.json modification
+    - dependency download
+    - Browser Extension
+    - G2
+    - DMG, notarization, release
+    - stage
+    - commit
+    - push
+    - merge
+    - deploy
+
+stop:
+  exact_stop_condition: BOUNDED_REPAIR_EXHAUSTED_AFTER_CROSS_LANE_E2E_TIMEOUT
+  gate: FINAL_SERIAL_CROSS_LANE_E2E
+  detail: >
+    The same-controlled-Cloud-fixture orchestrator did not complete within the
+    final 180-second bounded test timeout after the two permitted repair
+    iterations. Successful cross-lane convergence was therefore not proven.
+  completed_operations:
+    - read-only repository identity and dirty-baseline preflight
+    - contract freeze and parallel reviewer review
+    - disjoint Desktop, MCP, Cloud fixture, and Cloud integration test harness writes
+    - Cloud and MCP typechecks
+    - pinned Swiftly 6.3.3 Desktop build and test
+    - controlled E2E attempts against the same local fixture
+    - two bounded repair iterations
+    - orphan helper process cleanup
+    - Colima stop and disposable-resource readback
+    - blocked acceptance artifact creation
+  unexecuted_or_unproven:
+    - successful final cross-lane convergence
+    - accepted Cloud-to-Desktop live lane result
+    - accepted Cloud-to-MCP live lane result in the same completed orchestration
+    - full Cloud, MCP, and Shared Contracts acceptance suite for this slice
+    - disposable PostgreSQL migration and runtime verification
+    - PASS acceptance artifact
+  required_stop_state: >
+    A new Human Authority authorization is required before any further repair,
+    rerun, or scope change for this formal slice.
+
+repo:
+  canonical_path: /Users/md/Antigravity MD/PlanLoop
+  branch: main
+  head: 75aea88b54135637866b62606ee49b3f47570698
+  remote: https://github.com/SaiHoninbo/PlanLoop.git
+  pre_execution_git_status: >
+    Worktree was already dirty before this slice, including unrelated and
+    previously authorized changes across Browser Extension, Cloud, Desktop,
+    MCP, Shared Contracts, migrations, and docs. Those changes were preserved.
+  post_execution_allowed_path_diff:
+    - apps/cloud/tests/helpers/controlledAuthorityCrossLaneFixture.ts: ADDED
+    - apps/cloud/tests/controlledAuthorityCrossLane.integration.test.ts: ADDED
+    - apps/desktop-macos/Tests/PlanLoopDesktopTests/ControlledAuthorityCrossLaneE2ETests.swift: ADDED
+    - components/planloop-mcp/tests/controlledAuthorityCrossLane.e2e.test.ts: ADDED
+    - docs/PL_CONTROL_PLANE_G1_CONTROLLED_AUTHORITY_CROSS_LANE_E2E_V1.yaml: ADDED
+  source_repair_paths_changed_by_this_slice: NONE
+  pre_existing_allowed_source_changes_preserved: true
+  overlapping_writer_check:
+    active_writer_found: false
+    stale_linked_worktree: /private/tmp/planloop-s2b-clean.OxwuMj
+    stale_writer_pid: 14066
+    stale_writer_pid_alive: false
+    open_handles_on_overlapping_desktop_paths: NONE_OBSERVED
+
+allowed_path_preimages:
+  apps/cloud/src/app.ts: ab254f8a0fff2220f1a02f2cef35b3c13923da6e267a865da9acb339772a49d5
+  apps/cloud/src/authoritySnapshotService.ts: 86f2da21f6845303288acec09ae9b326beecad388152967ec4ead2c778ab4f0b
+  apps/cloud/src/controlPlaneService.ts: 1d672bc83ab0f05f86803c8b4ab592a9348c6c3b91377130559dd2ff389ed344
+  apps/cloud/src/stores/prismaAuthoritySnapshotStore.ts: f5029995db09421b8d5c674b50b61490ce49ea9a1be02ec7b4b2133ce84cd6ca
+  apps/cloud/src/stores/prismaControlPlaneStore.ts: ce930da85bb0e831674c7a9fbc26d9870195c2064d1b74f6fe5552b4dda94a2c
+  apps/desktop-macos/Sources/PlanLoopDesktop/Services/AuthoritySnapshotCloudClient.swift: aa995a1db0108c854dbda4b924c530ec3aaff9c9da74db43025a2ef4f9fc6cb6
+  apps/desktop-macos/Sources/PlanLoopDesktop/Services/AuthoritySnapshotContract.swift: 921c847a6f9391cf20a4fffc4e382b86f02533b5c001f1e50b36d843fe6afb0f
+  apps/desktop-macos/Sources/PlanLoopDesktop/Services/AuthorityBrokerProtocol.swift: 6d1dce110608c277cf468f05588f11faaf6832f5cc1cfd1a16a7eb3b4a94d8cd
+  apps/desktop-macos/Sources/PlanLoopDesktop/Services/AuthorityBrokerService.swift: a7a0a9740b8f22cc748c9fd499bead81a1af788e2cb804ef36de0358496d000d
+  apps/desktop-macos/Sources/PlanLoopDesktop/Stores/DesktopStore.swift: 73bb9832bda9cb9e178ba745a0f2e3485d74f3a97db7cb90fb26ccafcd87c0c8
+  components/planloop-mcp/src/config.ts: 8fedaa4e3105af7f7b5894eb8e447a8a704e3767d5c3a9c8561e06f62710bed9
+  components/planloop-mcp/src/index.ts: 99e6da35bab1cb73805b0f943d8682e09f0d5d6058d57801eeda613728d6f4e9
+  components/planloop-mcp/src/controlledAuthority.ts: 5f604d12fc64bf71d70926ac1debf1faddb60f5b00a7b59e6572788201062a90
+  components/planloop-mcp/src/controlPlaneClient.ts: 0e191306be55eb1c8481e939cb755f0aff591ee748a467afb269628e2759fa3d
+  components/planloop-mcp/src/policy.ts: 2a07631a1ccd41f0d3d3f72fccc890b4fc71214f01b0ae52575270f7f5a548fe
+  components/planloop-mcp/src/deviceRepoMappings.ts: b5b3be0fb66d8d00633c9d556f241dca2d01ebee7609b082c7130649f999bd39
+  apps/cloud/tests/helpers/controlledAuthorityCrossLaneFixture.ts: ABSENT_BEFORE_EXECUTION
+  apps/cloud/tests/controlledAuthorityCrossLane.integration.test.ts: ABSENT_BEFORE_EXECUTION
+  apps/desktop-macos/Tests/PlanLoopDesktopTests/ControlledAuthorityCrossLaneE2ETests.swift: ABSENT_BEFORE_EXECUTION
+  components/planloop-mcp/tests/controlledAuthorityCrossLane.e2e.test.ts: ABSENT_BEFORE_EXECUTION
+  docs/PL_CONTROL_PLANE_G1_CONTROLLED_AUTHORITY_CROSS_LANE_E2E_V1.yaml: ABSENT_BEFORE_EXECUTION
+
+agents:
+  coordinator_id: COORDINATOR_CODEX_LOCAL
+  reviewer_agent_ids:
+    - id: 019f8d2e-e16d-7bb3-88f8-fb7b5522802b
+      label: REVIEWER_A
+      scope: CLOUD_FIXTURE_AND_AUTHORITY_REVIEW
+      result: REVIEW_COMPLETE_NO_WRITE
+    - id: 019f8d2e-e4e7-7e50-9452-c346a7a70292
+      label: REVIEWER_B
+      scope: DESKTOP_BROKER_AND_SNAPSHOT_REVIEW
+      result: REVIEW_COMPLETE_NO_WRITE
+    - id: 019f8d2e-eff5-7453-b7ef-122433800cb2
+      label: REVIEWER_C
+      scope: MCP_CONTROLLED_CAPABILITY_AND_MAPPING_REVIEW
+      result: REVIEW_COMPLETE_NO_WRITE
+  writer_agents:
+    - id: 019f8d9e-5261-7242-9716-815ef12e08dc
+      label: CLOUD_WRITER
+      scope: CLOUD_TEST_FIXTURE_AND_INTEGRATION_HARNESS
+      result: STOPPED_NO_WRITE
+      note: >
+        Writer stopped on role-local inability to modify Desktop test paths;
+        coordinator subsequently wrote only the approved Cloud test paths.
+    - id: 019f8d9e-38aa-7cd0-9391-497b186c79a0
+      label: DESKTOP_WRITER
+      scope: DESKTOP_CROSS_LANE_TEST_HARNESS
+      result: WRITE_COMPLETE_LOCAL_TEST_PASS
+    - id: 019f8d9e-34a3-7ce1-b7da-3f729f5c6108
+      label: MCP_WRITER
+      scope: MCP_CROSS_LANE_TEST_HARNESS
+      result: WRITE_COMPLETE_LOCAL_TEST_PASS
+  acceptance_writer_id: COORDINATOR_CODEX_LOCAL
+  per_agent_scope_disjointness: CONFIRMED
+
+fixture:
+  type: CONTROLLED_IN_MEMORY_CLOUD_FIXTURE
+  same_fixture_required: true
+  organization_id: 00000000-0000-4000-8000-000000000001
+  workspace_id: 00000000-0000-4000-8000-000000000002
+  membership_id: 00000000-0000-4000-8000-000000000003
+  device_id: 00000000-0000-4000-8000-000000000004
+  repository_id: 00000000-0000-4000-8000-000000000005
+  active_goal_ref: PL_CONTROL_PLANE_G1
+  project_ref: project_ref-01
+  authority_revision: FIXTURE_REVISION_CAPTURED_BUT_NOT_ACCEPTED
+  fixture_server: LOCALHOST_EPHEMERAL_HTTPS
+  desktop_broker: LOCALHOST_EPHEMERAL_UNIX_SOCKET
+  mcp_server: LOCALHOST_EPHEMERAL_HTTP
+
+changed_files:
+  apps/cloud/tests/helpers/controlledAuthorityCrossLaneFixture.ts:
+    status: ADDED
+    sha256: 72b10d111bf717e1b034e3e405030e074518f96dbd89c07f55828427c91d834c
+  apps/cloud/tests/controlledAuthorityCrossLane.integration.test.ts:
+    status: ADDED
+    sha256: a506e1a5a58755fa5993f544dc0b04806e99a07bd3666c34958bcbdf9db897b4
+  apps/desktop-macos/Tests/PlanLoopDesktopTests/ControlledAuthorityCrossLaneE2ETests.swift:
+    status: ADDED
+    sha256: 513dabf5b92855ecea1c0ffd8676060f4e4045d78d603b1d2fab136bf60ac88b
+  components/planloop-mcp/tests/controlledAuthorityCrossLane.e2e.test.ts:
+    status: ADDED
+    sha256: 5f2e9e8379955fa84b9a018225649a6eb3b218388eff44b4f76d59a422e1cfa8
+  docs/PL_CONTROL_PLANE_G1_CONTROLLED_AUTHORITY_CROSS_LANE_E2E_V1.yaml:
+    status: ADDED
+    sha256: COMPUTED_AFTER_WRITE
+
+commands:
+  - exact_command: npx tsc --noEmit
+    working_directory: apps/cloud
+    exit_code: 0
+    summarized_output: Cloud typecheck passed.
+  - exact_command: npx tsc --noEmit -p tsconfig.json
+    working_directory: components/planloop-mcp
+    exit_code: 0
+    summarized_output: MCP typecheck passed.
+  - exact_command: git diff --check
+    working_directory: /Users/md/Antigravity MD/PlanLoop
+    exit_code: 0
+    summarized_output: No whitespace errors.
+  - exact_command: >
+      CLANG_MODULE_CACHE_PATH=/private/tmp/planloop-desktop-clang-module-cache
+      /Users/md/Library/Developer/Toolchains/swift-6.3.3-RELEASE.xctoolchain/usr/bin/swift build
+    working_directory: apps/desktop-macos
+    exit_code: 0
+    summarized_output: Swiftly Swift 6.3.3 Desktop build passed.
+  - exact_command: >
+      CLANG_MODULE_CACHE_PATH=/private/tmp/planloop-desktop-clang-module-cache
+      /Users/md/Library/Developer/Toolchains/swift-6.3.3-RELEASE.xctoolchain/usr/bin/swift test
+    working_directory: apps/desktop-macos
+    exit_code: 0
+    summarized_output: 34 tests in 13 suites passed; live orchestration tests skipped without live environment variables.
+  - exact_command: >
+      PLANLOOP_RUN_CROSS_LANE_E2E=1
+      PLANLOOP_SWIFT_EXECUTABLE=/Users/md/Library/Developer/Toolchains/swift-6.3.3-RELEASE.xctoolchain/usr/bin/swift
+      CLANG_MODULE_CACHE_PATH=/private/tmp/planloop-desktop-clang-module-cache
+      npx vitest run tests/controlledAuthorityCrossLane.integration.test.ts
+    working_directory: apps/cloud
+    exit_code: 1
+    summarized_output: >
+      Same-fixture cross-lane runner timed out at 180000ms after spawning the
+      Desktop and MCP helper lanes; no completed convergence evidence was produced.
+
+e2e_attempts:
+  - attempt: 1
+    exit_code: 1
+    finding: LOCAL_HTTPS_RSA_KEY_PEM_DECODER_ERROR
+    repair_iteration: 1
+    action: Corrected test-only hardcoded local certificate PEM.
+  - attempt: 2
+    exit_code: 1
+    finding: STALE_AUTHORITY_REVISION_FROM_UNASSIGNED_BIND_RETURN
+    repair_iteration: 2
+    action: Assigned returned revisions from repository and active-goal binding.
+  - attempt: 3
+    exit_code: 1
+    finding: DESKTOP_ASSERTION_EXPECTED_SCOPE_NOT_PRESENT_ON_SNAPSHOT
+    repair_iteration: 2
+    action: Narrowed assertion to capability introspection scope semantics.
+  - attempt: 4
+    exit_code: 1
+    finding: VITEST_DEFAULT_TIMEOUT
+    repair_iteration: 2
+    action: Raised bounded integration test timeout to 180 seconds.
+  - attempt: 5
+    exit_code: 1
+    finding: CROSS_LANE_ORCHESTRATOR_TIMEOUT_AT_180_SECONDS
+    repair_iteration: 2
+    action: Stopped; no third repair permitted.
+
+verification:
+  cloud_typecheck: PASS
+  mcp_typecheck: PASS
+  swift_build: PASS
+  swift_isolated_tests:
+    result: PASS
+    tests: 34
+    suites: 13
+    live_cross_lane_tests: SKIPPED_WITHOUT_ORCHESTRATION_ENV
+  mcp_local_disposable_in_memory_test:
+    result: PASS
+    tests: 1
+    note: Not equivalent to completed same-fixture Cloud/Desktop/MCP convergence.
+  same_fixture_cross_lane_e2e: BLOCKED_TIMEOUT
+  cloud_full_suite_for_slice: NOT_COMPLETED
+  mcp_full_suite_for_slice: NOT_COMPLETED
+  shared_contracts_suite_for_slice: NOT_COMPLETED
+  git_diff_check: PASS
+
+database:
+  postgres_image: postgres:16-alpine
+  image_id_observed: 57c72fd2a128
+  image_digest: NOT_CAPTURED
+  container_identity: NONE_CREATED
+  disposable_database_identity: NONE_CREATED
+  migration_rows_0001_to_0007: NOT_EXECUTED
+  integration_results: NOT_EXECUTED
+  cleanup_result: PASS_NO_DATABASE_RESOURCE_CREATED
+  note: >
+    Colima was started only for local environment inspection and was stopped;
+    no production or shared database was accessed.
+
+cleanup:
+  helper_processes: >
+    Orphan Swift helper processes from the timed-out runner were terminated;
+    subsequent process readback found no matching Cloud, Swift, MCP, or runner process.
+  colima: STOPPED
+  containers: NONE_CREATED
+  volumes: NONE_CREATED
+  sockets_and_mappings: TEMPORARY_RUNNER_RESOURCES_CLEANED
+  cleanup_result: PASS
+
+chronology:
+  original_blockers: >
+    The package required same-controlled-Cloud-fixture convergence across Cloud,
+    Desktop broker, and MCP controlled capability paths, plus fail-closed cases
+    and contract consistency evidence.
+  review_phase: >
+    Three read-only reviewers completed Cloud, Desktop, and MCP reviews with no writes.
+  harness_phase: >
+    Disjoint Cloud fixture/integration, Desktop, and MCP test harnesses were added
+    within the allowed test scope.
+  repair_iteration_1: >
+    Repaired the test-only local HTTPS certificate PEM after the first E2E attempt.
+  repair_iteration_2: >
+    Repaired fixture revision propagation, narrowed a snapshot assertion to the
+    correct payload semantics, and increased the integration timeout to 180 seconds.
+  final_acceptance_decision: >
+    The final same-fixture cross-lane runner still timed out; acceptance remains
+    NOT_PASSED and the source/test authority is consumed and stopped.
+  unresolved_findings:
+    - CROSS_LANE_ORCHESTRATOR_TIMEOUT
+    - completed Desktop and MCP live-lane convergence not evidenced
+    - disposable PostgreSQL verification not executed
+
+learning_feedback:
+  failure_class: CROSS_LANE_E2E_ORCHESTRATOR_HANG_WITH_UNCLEAN_CHILD_TIMEOUT
+  gate_that_detected_failure: FINAL_SERIAL_CROSS_LANE_E2E
+  prevention_recommendation: >
+    Implement bounded child timeout and kill propagation in runChild, preserve
+    child stderr/stdout on timeout, and preflight each live lane separately before
+    entering same-fixture orchestration.
+  project_profile_candidate: >
+    Local cross-platform E2E harnesses require explicit child lifecycle bounds,
+    per-lane readiness barriers, and timeout diagnostics before convergence claims.
+  authority_changed: false
+
+required_stop_state:
+  source_write_authority: CONSUMED_AND_STOPPED
+  database_authority: NOT_USED
+  git_mutation: NONE
+  deployment: NONE
+  next_action: >
+    No further execution under this authorization. A new Human Authority repair
+    authorization is required for any additional repair or rerun.

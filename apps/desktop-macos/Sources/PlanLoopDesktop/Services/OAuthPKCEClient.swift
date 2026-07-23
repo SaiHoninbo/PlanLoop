@@ -46,7 +46,7 @@ struct OAuthAuthorizationRequest {
     }
 }
 
-struct OAuthTokens: Decodable {
+struct OAuthTokens: Codable, Sendable {
     let accessToken: String
     let tokenType: String
     let expiresIn: Int?
@@ -76,7 +76,7 @@ enum OAuthPKCEError: LocalizedError {
     }
 }
 
-final class OAuthPKCEClient: NSObject, ASWebAuthenticationPresentationContextProviding {
+final class OAuthPKCEClient: NSObject, ASWebAuthenticationPresentationContextProviding, @unchecked Sendable {
     private let configuration: OAuthConfiguration
     private let session: URLSession
     private var authenticationSession: ASWebAuthenticationSession?
@@ -136,6 +136,26 @@ final class OAuthPKCEClient: NSObject, ASWebAuthenticationPresentationContextPro
             "code=\(code.formEncoded)",
             "redirect_uri=\(configuration.redirectURI.formEncoded)",
             "code_verifier=\(verifier.formEncoded)",
+        ].joined(separator: "&").data(using: .utf8)
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            throw OAuthPKCEError.tokenExchangeFailed
+        }
+        do {
+            return try JSONDecoder().decode(OAuthTokens.self, from: data)
+        } catch {
+            throw OAuthPKCEError.tokenExchangeFailed
+        }
+    }
+
+    func refreshAccessToken(_ refreshToken: String) async throws -> OAuthTokens {
+        var request = URLRequest(url: configuration.tokenEndpoint)
+        request.httpMethod = "POST"
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        request.httpBody = [
+            "grant_type=refresh_token",
+            "client_id=\(configuration.clientId.formEncoded)",
+            "refresh_token=\(refreshToken.formEncoded)",
         ].joined(separator: "&").data(using: .utf8)
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {

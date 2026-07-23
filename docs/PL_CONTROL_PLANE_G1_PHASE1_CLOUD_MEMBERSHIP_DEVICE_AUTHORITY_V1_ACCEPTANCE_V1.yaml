@@ -1,0 +1,209 @@
+artifact: PL_CONTROL_PLANE_G1_PHASE1_CLOUD_MEMBERSHIP_DEVICE_AUTHORITY_V1_ACCEPTANCE_V1
+artifact_version: 1
+artifact_status: CANONICAL_FORMAL_SLICE_ACCEPTANCE
+authority: HUMAN_APPROVED_G1_PHASE1_FINAL_ACCEPTANCE_CANONICALIZATION
+approval_provenance: CHAT_LEVEL_HUMAN_AUTHORITY_DECISION
+authorization_id: G1_PHASE1_CLOUD_AUTHORITY_FINAL_ACCEPTANCE_CANONICALIZATION_V1
+
+goal_id: PL_CONTROL_PLANE_G1
+plan_version: PL_CONTROL_PLANE_G1_REPLACEMENT_MASTER_PLAN_V1
+formal_slice_name: PL_CONTROL_PLANE_G1_PHASE1_CLOUD_MEMBERSHIP_DEVICE_AUTHORITY_V1
+
+acceptance:
+  implementation_acceptance: PASS
+  formal_slice_acceptance: CLOSED_PASS
+  result: PL_CONTROL_PLANE_G1_PHASE1_CLOUD_MEMBERSHIP_DEVICE_AUTHORITY_V1_CLOSED_PASS
+  source_write_authority: CONSUMED_AND_STOPPED
+  g1_closeout: NOT_READY
+  next_slice: NOT_AUTHORIZED_BY_THIS_ARTIFACT
+
+human_authority_policy_decision:
+  status: APPROVED_AT_CHAT_LEVEL
+  authorization_id: G1_PHASE1_CLOUD_AUTHORITY_ACTIVE_DEVICE_REENROLLMENT_POLICY_AND_FINAL_REPAIR_V1
+  decisions:
+    same_original_idempotency_key_replay:
+      result: STABLE_REPLAY
+      returns: ORIGINAL_ENROLLMENT_REQUEST_AND_EXISTING_ACTIVE_DEVICE
+      consumed_or_expired_original_challenge: ALLOWED
+      new_state: FORBIDDEN
+    active_device_new_idempotency_key:
+      result: FAIL_CLOSED
+      error_code: ACTIVE_DEVICE_REENROLLMENT_FORBIDDEN
+    active_device_new_challenge:
+      result: FAIL_CLOSED
+      error_code: ACTIVE_DEVICE_REENROLLMENT_FORBIDDEN
+    rejection_side_effects:
+      enrollment_request_created: false
+      challenge_consumed: false
+      device_modified: false
+      device_enrollment_created: false
+    reenrollment:
+      prerequisite: REVOKE_EXISTING_DEVICE
+      installation_identity: NEW
+      lifecycle: NEW_CHALLENGE_REQUEST_APPROVAL
+
+repo_identity:
+  provenance: LOCAL_SHELL_EVIDENCE_ONLY
+  canonical_path: /Users/md/Antigravity MD/PlanLoop
+  git_root: /Users/md/Antigravity MD/PlanLoop
+  branch: main
+  head: 75aea88b54135637866b62606ee49b3f47570698
+  remote:
+    origin_fetch: https://github.com/SaiHoninbo/PlanLoop.git
+    origin_push: https://github.com/SaiHoninbo/PlanLoop.git
+  authority_creation_baseline_commit: 75aea88b54135637866b62606ee49b3f47570698
+  worktree_identity: MATCHED_CANONICAL_REPO
+  git_mutation_by_this_acceptance_run: NONE
+
+durability:
+  semantic_status: CANONICAL_BY_ARTIFACT_CONTENT
+  git_tracking_status: LOCAL_SHELL_EVIDENCE_ONLY_UNTRACKED
+  committed_durability: NOT_ESTABLISHED_COMMIT_FORBIDDEN
+  remote_durability: NOT_VERIFIED
+
+preflight:
+  artifact_pre_write_status: ABSENT
+  codebase_memory_mcp: UNAVAILABLE_TRANSPORT_CLOSED
+  fallback_discovery: LOCAL_SHELL_READ_ONLY
+  git_locks:
+    .git/index.lock: ABSENT
+    .git/HEAD.lock: ABSENT
+    .git/refs/heads/main.lock: ABSENT
+    .git/shallow.lock: ABSENT
+  overlapping_writer_check: NO_OTHER_WRITER_OBSERVED
+  dirty_state:
+    provenance: LOCAL_SHELL_EVIDENCE_ONLY
+    total_status_entries: 78
+    tracked_unstaged: 47
+    staged: 0
+    untracked: 31
+    existing_dirty_and_untracked_changes_preserved: true
+
+accepted_source_identity:
+  identity_type: COMPLETE_CONTENT_ADDRESSED_SNAPSHOT
+  source_repair_changed_files_by_run:
+    - apps/cloud/src/deviceService.ts
+    - apps/cloud/src/stores/prismaDeviceStore.ts
+    - apps/cloud/tests/deviceService.test.ts
+    - apps/cloud/tests/prismaDeviceLifecycle.integration.test.ts
+    - apps/cloud/tests/prismaStores.integration.test.ts
+  allowed_source_and_test_files:
+    - path: apps/cloud/src/deviceService.ts
+      sha256: 320b50e2d9539156e6b18c5814cc9686aa8aea209974e52a7384ace96a5b4b31
+    - path: apps/cloud/src/stores/prismaDeviceStore.ts
+      sha256: ae34039571289e1271c3e7052abf35248337d02c83d07b7d8560337decc3e92c
+    - path: apps/cloud/tests/deviceService.test.ts
+      sha256: 7eb8637d799ca3afd687049cd80acb970f64c707a87aa0357daccaaf8e69ae92
+    - path: apps/cloud/tests/prismaDeviceLifecycle.integration.test.ts
+      sha256: 7770995640ab43258b40b53922758dc0b67a94243964d4dff5a766536a076cc7
+    - path: apps/cloud/tests/prismaStores.integration.test.ts
+      sha256: 9fc9b34c981489e30c3aefedf691661962551fff3ffdd98e2b0a07657debc3f9
+  aggregate_digest:
+    sha256: 7d0997db48cdfb7434cfcbc6b27209d2d0252932dfe1c1fa83dde12cfbd96c51
+    calculation_method: >-
+      For each listed file, compute sha256(path bytes), emit one UTF-8 LF line
+      '<sha256><two spaces><path>', sort the complete lines bytewise, join with
+      LF, and compute sha256 of the resulting bytes.
+  execution_reported_pre_write_aggregate:
+    sha256: a69cccb9fe6d316baa10eed3c03208cdf53a24886f1c88871e502cee27787728
+  execution_reported_post_write_aggregate:
+    sha256: 7d0997db48cdfb7434cfcbc6b27209d2d0252932dfe1c1fa83dde12cfbd96c51
+  identity_reconciliation: PASS
+
+source_write_and_repair_lineage:
+  initial_source_write_authorization:
+    - G1_PHASE1_CLOUD_AUTHORITY_SOURCE_WRITE_V1
+  verification_and_repair_authorizations:
+    - G1_PHASE1_CLOUD_AUTHORITY_IDEMPOTENCY_REPAIR_AND_DB_VERIFY_V1
+    - G1_PHASE1_CLOUD_AUTHORITY_DISPOSABLE_DB_VERIFICATION_V1
+    - G1_PHASE1_CLOUD_AUTHORITY_LOCAL_EPHEMERAL_DB_VERIFICATION_V1
+    - G1_PHASE1_CLOUD_AUTHORITY_DOCKER_POSTGRES_VERIFICATION_RESUME_V1
+    - G1_PHASE1_CLOUD_AUTHORITY_INTEGRATION_SEMANTICS_RECONCILIATION_V1
+    - G1_PHASE1_CLOUD_AUTHORITY_ACTIVE_DEVICE_REENROLLMENT_POLICY_AND_FINAL_REPAIR_V1
+  bounded_repair:
+    max_iterations: 2
+    iterations_used: 2
+    iteration_1: SOURCE_REPAIR_AND_POLICY_ENFORCEMENT
+    iteration_2: AFFECTED_INTEGRATION_SEMANTICS_RECONCILIATION
+    result: COMPLETED_WITHIN_AUTHORITY
+  final_acceptance_canonicalization:
+    authorization_id: G1_PHASE1_CLOUD_AUTHORITY_FINAL_ACCEPTANCE_CANONICALIZATION_V1
+    changed_files:
+      - docs/PL_CONTROL_PLANE_G1_PHASE1_CLOUD_MEMBERSHIP_DEVICE_AUTHORITY_V1_ACCEPTANCE_V1.yaml
+    source_schema_migration_files_changed: false
+
+verification_evidence:
+  provenance: CODEX_RUNTIME_AND_LOCAL_SHELL_EVIDENCE_ONLY
+  implementation_acceptance: PASS
+  typecheck: PASS
+  unit_tests:
+    result: 11_PASS
+    command: npx --no-install vitest run tests/deviceService.test.ts
+  targeted_integration:
+    result: 41_PASS
+    command: >-
+      TEST_DATABASE_URL=<disposable integration URL>
+      npx --no-install vitest run tests/prismaDeviceLifecycle.integration.test.ts
+      tests/prismaStores.integration.test.ts
+  full_integration:
+    result: 48_PASS
+    command: >-
+      TEST_DATABASE_URL=<disposable integration URL>
+      npm run test:integration
+  migrations_0001_to_0006:
+    result: PASS_ON_BOTH_DATABASES
+    databases:
+      - planloop_final_migration
+      - planloop_final_integration
+    migration_rows:
+      - 0001_identity_foundation
+      - 0002_identity_runtime_expand
+      - 0003_identity_runtime_enforce
+      - 0004_control_plane
+      - 0005_project_ref_authority_snapshot
+      - 0006_membership_device_authority
+    all_finished_at_present: true
+    rolled_back_at_absent: true
+  schema_migrations_unchanged: true
+  unchanged_schema_and_migration_sha256:
+    apps/cloud/prisma/schema.prisma: 583eefbd65a6d50daea8a1af76c3745514f485b3d4411fc824fe899611ec2a64
+    apps/cloud/prisma/migrations/0001_identity_foundation/migration.sql: 2cfdfe0492e582f9485a99c10808acf03f0dc66f6df978b1b635afe7d9ce9be6
+    apps/cloud/prisma/migrations/0002_identity_runtime_expand/migration.sql: 3423f068748254f97695163b97452a7843f06e4a12ee5009bfba9f037d0e5017
+    apps/cloud/prisma/migrations/0003_identity_runtime_enforce/migration.sql: 89d673f833033c30fd348ad4567917b7f4e801fb54f94f428f04646b121f1bbc
+    apps/cloud/prisma/migrations/0004_control_plane/migration.sql: 9d2f4040014969d132bfccad4959cd136c66c4ccffb8fa8d0f437a966e6ff09a
+    apps/cloud/prisma/migrations/0005_project_ref_authority_snapshot/migration.sql: d8c881ea8072113046d31c3787c94ddfd97464b61282619805a0e5368e74cde6
+    apps/cloud/prisma/migrations/0006_membership_device_authority/migration.sql: 7928f13f78a3ffa9d00d8ddf0614a1f7c5e06084ae89ec2e0cb2487078a75046
+  runtime_evidence:
+    image: postgres:16-alpine
+    image_digest: sha256:57c72fd2a128e416c7fcc499958864df5301e940bca0a56f58fddf30ffc07777
+    container: planloop-g1-final-pg-20260723
+    volume: 8cd89e61783da9e499d66b732f7eb2bf25fba1d332e039ad2a1382efbda67e00
+    database_urls: DISPOSABLE_LOCALHOST_DATABASES_REDACTED
+  disposable_runtime_cleanup:
+    container_removed: true
+    volume_removed: true
+    colima_stopped: true
+    production_or_shared_staging_database_used: false
+    external_operation: none
+
+execution_boundary:
+  current_acceptance_run:
+    docs_write: ONLY_THIS_ARTIFACT
+    source_write: none
+    test_or_build: none
+    database_operation: none
+    external_operation: none
+    stage_commit_push_merge: none
+    next_formal_slice_created: false
+  prohibited_claims_preserved:
+    implementation_beyond_accepted_slice: false
+    g1_closeout_completed: false
+    production_rollout_completed: false
+    desktop_mcp_web_gpt_closeout_completed: false
+
+closure:
+  status: PL_CONTROL_PLANE_G1_PHASE1_CLOUD_MEMBERSHIP_DEVICE_AUTHORITY_V1_CLOSED_PASS
+  formal_slice_acceptance: CLOSED_PASS
+  g1_closeout: NOT_READY
+  required_stop: true
+  stop_reason: FINAL_SLICE_ACCEPTANCE_CANONICALIZED_WAIT_FOR_G1_CLOSEOUT_CRITERIA
