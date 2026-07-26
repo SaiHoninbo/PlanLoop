@@ -103,10 +103,11 @@ export async function validateCloudAccessToken(
       if (!candidate.enabled || !candidate.allowedAlgorithms.includes(unverifiedHeader.alg)) continue;
       const result = await jwtVerify(token, candidate.verificationKey, {
         algorithms: [...candidate.allowedAlgorithms],
-        issuer: candidate.normalizedIssuer,
         audience: candidate.canonicalAudience,
         currentDate: new Date(now),
       });
+      if (typeof result.payload.iss !== "string" || !result.payload.iss.trim()) continue;
+      if (normalizeIssuer(result.payload.iss) !== candidate.normalizedIssuer) continue;
       if (typeof result.payload.sub !== "string" || typeof result.payload.exp !== "number") continue;
       if (result.payload.nbf !== undefined && typeof result.payload.nbf !== "number") continue;
 
