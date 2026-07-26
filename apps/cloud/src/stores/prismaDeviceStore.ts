@@ -403,4 +403,17 @@ export class PrismaDeviceStore implements AtomicDeviceStore {
       throw error;
     }
   }
+
+  async findEndpointRegistrationsByIdentity(endpointIdentity: string): Promise<readonly DeviceEndpointRegistrationRecord[]> {
+    const rows = await this.prisma.deviceEndpointRegistration.findMany({
+      where: { endpointIdentity },
+      select: { deviceId: true, endpointIdentity: true, status: true, revokedAt: true },
+    });
+    return rows.map(row => ({
+      deviceId: row.deviceId,
+      endpointIdentity: row.endpointIdentity,
+      status: row.status,
+      revokedAt: row.revokedAt?.getTime() ?? null,
+    }));
+  }
 }

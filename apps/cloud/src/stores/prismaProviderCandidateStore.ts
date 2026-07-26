@@ -80,6 +80,7 @@ export class PrismaProviderCandidateStore implements ProviderCandidateStore {
       providers: organization.providerBindings.map((provider) => ({
         providerBindingId: provider.id,
         authorizationIssuer: provider.normalizedIssuer,
+        canonicalAudience: provider.canonicalAudience,
         authorizationEndpoint: provider.authorizationEndpoint,
         tokenEndpoint: provider.tokenEndpoint,
         clientId: provider.oauthClientId,

@@ -2,7 +2,7 @@ import { createSecretKey } from "node:crypto";
 import { SignJWT } from "jose";
 import { describe, expect, it } from "vitest";
 import { CloudDomainError } from "../src/errors.js";
-import { assertProviderBindingSet, InMemoryProviderCandidateStore, validateCloudAccessToken, type ProviderCandidate } from "../src/providerBinding.js";
+import { assertProviderBindingSet, InMemoryProviderCandidateStore, validateCloudAccessToken, validateCloudflareAccessAssertion, type ProviderCandidate } from "../src/providerBinding.js";
 
 const secret = new TextEncoder().encode("planloop-test-secret-32-bytes-long");
 const base: Omit<ProviderCandidate, "verificationKey"> = {
@@ -33,6 +33,38 @@ function store(...candidates: ProviderCandidate[]) {
 }
 
 describe("provider authority resolution", () => {
+  it("accepts only a validated Cloudflare Access issuer for the assertion boundary", async () => {
+    const cloudflareCandidate: ProviderCandidate = {
+      ...base,
+      id: "cloudflare-binding",
+      normalizedIssuer: "https://team.cloudflareaccess.com",
+      verificationKey: secret,
+    };
+    const assertion = await new SignJWT({ sub: "user-1", type: "app" })
+      .setProtectedHeader({ alg: "HS256" })
+      .setIssuer(cloudflareCandidate.normalizedIssuer)
+      .setAudience(cloudflareCandidate.canonicalAudience)
+      .setIssuedAt()
+      .setExpirationTime("10m")
+      .sign(secret);
+    await expect(validateCloudflareAccessAssertion(assertion, store(cloudflareCandidate))).resolves.toMatchObject({ organizationId: "org-1", subject: "user-1" });
+    await expect(validateCloudflareAccessAssertion(await token({ type: "app" }), store({ ...base, verificationKey: secret }))).rejects.toMatchObject({ code: "ACCESS_ASSERTION_ISSUER_INVALID" });
+    await expect(validateCloudflareAccessAssertion(await new SignJWT({ sub: "user-1" })
+      .setProtectedHeader({ alg: "HS256" })
+      .setIssuer(cloudflareCandidate.normalizedIssuer)
+      .setAudience(cloudflareCandidate.canonicalAudience)
+      .setIssuedAt()
+      .setExpirationTime("10m")
+      .sign(secret), store(cloudflareCandidate))).rejects.toMatchObject({ code: "ACCESS_ASSERTION_TOKEN_TYPE_INVALID" });
+    await expect(validateCloudflareAccessAssertion(await new SignJWT({ sub: "user-1", type: "org" })
+      .setProtectedHeader({ alg: "HS256" })
+      .setIssuer(cloudflareCandidate.normalizedIssuer)
+      .setAudience(cloudflareCandidate.canonicalAudience)
+      .setIssuedAt()
+      .setExpirationTime("10m")
+      .sign(secret), store(cloudflareCandidate))).rejects.toMatchObject({ code: "ACCESS_ASSERTION_TOKEN_TYPE_INVALID" });
+  });
+
   it("does not allow an unverified issuer to establish organization", async () => {
     const signed = await new SignJWT({ sub: "user-1" })
       .setProtectedHeader({ alg: "HS256" })

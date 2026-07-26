@@ -49,7 +49,7 @@ export async function createPrismaFixture(prisma: PrismaClient): Promise<PrismaF
     oauthClientId: `client-${suffix}`,
     oauthScopes: ["openid", "profile"],
     pkceMethod: "S256",
-    redirectUri: "planloop://oauth/callback",
+    redirectUri: "com.planloop.desktop://oauth/callback",
   } });
 
   return {

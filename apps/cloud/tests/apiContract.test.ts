@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import { buildCloudApp } from "../src/app.js";
 import { InMemoryDeviceStore } from "../src/deviceService.js";
 import { InMemoryProviderCandidateStore, type ProviderCandidate } from "../src/providerBinding.js";
+import { bindRepository, createControlSession, InMemoryControlPlaneStore, setActiveGoal } from "../src/controlPlaneService.js";
 
 function app() {
   return buildCloudApp({
@@ -39,6 +40,56 @@ async function enrollmentToken(subject: string): Promise<string> {
 }
 
 describe("Cloud HTTP contract", () => {
+  it("exchanges a validated Cloudflare assertion for a short-lived readonly capability", async () => {
+    const devices = new InMemoryDeviceStore();
+    const controlPlane = new InMemoryControlPlaneStore();
+    const membershipId = "membership-1";
+    await devices.saveDevice({ id: "device-1", organizationId: "org-1", workspaceId: "workspace-1", membershipId, publicKeyPem: "pem", status: "ACTIVE", lastHeartbeatAt: null });
+    await devices.registerEndpointAtomically({ deviceId: "device-1", organizationId: "org-1", workspaceId: "workspace-1", endpointIdentity: "endpoint_identity_123456" });
+    controlPlane.addMembership(membershipId);
+    controlPlane.addRepository({ id: "repo-1", organizationId: "org-1", workspaceId: "workspace-1", logicalKey: "planloop", displayName: "PlanLoop", normalizedRemoteIdentity: null, status: "ACTIVE" });
+    controlPlane.addMembershipRepositoryAssignment(membershipId, "repo-1");
+    const cloudflareProvider: ProviderCandidate = {
+      ...enrollmentProvider,
+      id: "cloudflare-binding",
+      normalizedIssuer: "https://team.cloudflareaccess.com",
+      verificationKey: enrollmentSecret,
+    };
+    const human = { subject: "employee", normalizedIssuer: cloudflareProvider.normalizedIssuer, organizationId: "org-1", membershipId, membershipActive: true, providerBindingId: cloudflareProvider.id, tenantClaimValue: null, claims: {} };
+    const session = await createControlSession(human, { workspaceId: "workspace-1", deviceId: "device-1", membershipId, projectRef: "project_ref-01" }, controlPlane, devices);
+    await bindRepository(session.id, "repo-1", controlPlane);
+    await setActiveGoal(session.id, "goal-1", controlPlane);
+    const assertion = await new SignJWT({ sub: "employee", type: "app" })
+      .setProtectedHeader({ alg: "HS256" })
+      .setIssuer(cloudflareProvider.normalizedIssuer)
+      .setAudience(cloudflareProvider.canonicalAudience)
+      .setIssuedAt()
+      .setExpirationTime("10m")
+      .sign(enrollmentSecret);
+    const server = buildCloudApp({
+      providerStore: new InMemoryProviderCandidateStore([cloudflareProvider]),
+      deviceStore: devices,
+      controlPlaneStore: controlPlane,
+      resolveMembership: async () => ({ membershipActive: true, role: "member", membershipId }),
+    });
+
+    const exchanged = await server.inject({
+      method: "POST",
+      url: "/v1/control-access/exchange",
+      headers: { "cf-access-jwt-assertion": assertion },
+      payload: { exchangeVersion: 1, endpointIdentity: "endpoint_identity_123456" },
+    });
+    expect(exchanged.statusCode).toBe(201);
+    expect(exchanged.json()).toMatchObject({ exchangeVersion: 1, expiresAt: expect.any(String) });
+    expect(exchanged.json().capabilityToken).toEqual(expect.any(String));
+    expect(exchanged.json().sub).toBeUndefined();
+
+    const missingAssertion = await server.inject({ method: "POST", url: "/v1/control-access/exchange", payload: { exchangeVersion: 1, endpointIdentity: "endpoint_identity_123456" } });
+    expect(missingAssertion.statusCode).toBe(401);
+    expect(missingAssertion.json()).toEqual({ error: "ACCESS_ASSERTION_REQUIRED" });
+    await server.close();
+  });
+
   it("keeps health liveness separate from readiness", async () => {
     const server = app();
 

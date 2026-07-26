@@ -144,6 +144,7 @@ export interface AtomicDeviceStore extends DeviceReadStore {
   recordHeartbeatAtomically(request: HeartbeatRequest, now: number): Promise<{ deviceId: string; receivedAt: number }>;
   revokeDeviceAtomically(request: DeviceRevocationRequest): Promise<DeviceRevocationResult>;
   registerEndpointAtomically(request: DeviceEndpointRegistrationRequest): Promise<DeviceEndpointRegistrationRecord>;
+  findEndpointRegistrationsByIdentity(endpointIdentity: string): Promise<readonly DeviceEndpointRegistrationRecord[]>;
 }
 
 export interface LegacyInMemoryDeviceStore extends DeviceReadStore {
@@ -164,7 +165,8 @@ function isAtomicDeviceStore(store: DeviceReadStore): store is AtomicDeviceStore
     typeof candidate.enrollDeviceAtomically === "function" &&
     typeof candidate.recordHeartbeatAtomically === "function" &&
     typeof candidate.revokeDeviceAtomically === "function" &&
-    typeof candidate.registerEndpointAtomically === "function";
+    typeof candidate.registerEndpointAtomically === "function" &&
+    typeof candidate.findEndpointRegistrationsByIdentity === "function";
 }
 
 export function publicKeyHashFromPem(publicKeyPem: string): string {
@@ -617,5 +619,11 @@ export class InMemoryDeviceStore implements AtomicDeviceStore, LegacyInMemoryDev
     const registration = { deviceId: device.id, endpointIdentity: request.endpointIdentity, status: "ACTIVE" as const, revokedAt: null };
     this.endpoints.set(device.id, registration);
     return { ...registration };
+  }
+
+  async findEndpointRegistrationsByIdentity(endpointIdentity: string): Promise<readonly DeviceEndpointRegistrationRecord[]> {
+    return [...this.endpoints.values()]
+      .filter(endpoint => endpoint.endpointIdentity === endpointIdentity)
+      .map(endpoint => ({ ...endpoint }));
   }
 }

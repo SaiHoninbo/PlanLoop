@@ -1,14 +1,15 @@
 import Fastify, { type FastifyInstance } from "fastify";
 import { z } from "zod";
 import { CloudDomainError } from "./errors.js";
-import { validateCloudAccessToken, type ProviderCandidateStore, type ValidatedCloudIdentity } from "./providerBinding.js";
+import { validateCloudAccessToken, validateCloudflareAccessAssertion, type ProviderCandidateStore, type ValidatedCloudIdentity } from "./providerBinding.js";
 import { approveEnrollmentRequest, requestDeviceEnrollment, recordHeartbeat, type DeviceStore } from "./deviceService.js";
 import { issueAuthoritySnapshot, type AuthoritySnapshotStore } from "./authoritySnapshotService.js";
-import { parseAuthoritySnapshotRequest } from "@planloop/shared-contracts";
+import { parseAuthoritySnapshotRequest, parseControlAccessExchangeRequest } from "@planloop/shared-contracts";
 import {
   bindRepository,
   closeControlSession,
   createControlSession,
+  exchangeCloudflareAccessAssertion,
   initializeProjectRef,
   introspectReadonlyCapability,
   issueReadonlyCapability,
@@ -82,6 +83,14 @@ function capabilityBearer(request: { headers: { authorization?: unknown } }): st
   const match = /^Bearer ([A-Za-z0-9_-]{20,})$/.exec(raw);
   if (!match) throw new CloudDomainError("CAPABILITY_INVALID", "readonly capability is invalid", 401);
   return match[1];
+}
+
+function cloudflareAccessAssertion(request: { headers: { [key: string]: string | string[] | undefined } }): string {
+  const raw = request.headers["cf-access-jwt-assertion"];
+  if (typeof raw !== "string" || raw.length === 0) {
+    throw new CloudDomainError("ACCESS_ASSERTION_REQUIRED", "Cloudflare Access assertion is required", 401);
+  }
+  return raw;
 }
 
 function asCloudError(error: unknown, fallbackCode: string, fallbackStatus = 400): CloudDomainError {
@@ -312,6 +321,33 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       return reply.code(201).send({ sessionId: session.id, workspaceId: session.workspaceId, deviceId: session.deviceId, projectRef: session.projectRef, repositoryId: session.repositoryId, activeGoalRef: session.activeGoalRef, authorityRevision: session.authorityRevision, status: session.status });
     } catch (error) {
       const domain = asCloudError(error, "CONTROL_SESSION_CREATE_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post("/v1/control-access/exchange", async (request, reply) => {
+    try {
+      if (!dependencies.controlPlaneStore) throw new CloudDomainError("RUNTIME_NOT_READY", "control-plane persistence is not configured", 503);
+      let body;
+      try {
+        body = parseControlAccessExchangeRequest(request.body);
+      } catch {
+        throw new CloudDomainError("INVALID_CONTROL_ACCESS_EXCHANGE_REQUEST", "control access exchange request is invalid", 400);
+      }
+      const identity = await validateCloudflareAccessAssertion(cloudflareAccessAssertion(request), dependencies.providerStore);
+      const result = await exchangeCloudflareAccessAssertion(
+        identity,
+        body.endpointIdentity,
+        dependencies.deviceStore,
+        dependencies.controlPlaneStore,
+        async (workspaceId) => {
+          const membership = await dependencies.resolveMembership(identity, workspaceId);
+          return { membershipActive: membership.membershipActive, membershipId: membership.membershipId };
+        },
+      );
+      return reply.code(201).send(result);
+    } catch (error) {
+      const domain = asCloudError(error, "CONTROL_ACCESS_EXCHANGE_REJECTED", 403);
       return reply.code(domain.httpStatus).send({ error: domain.code });
     }
   });

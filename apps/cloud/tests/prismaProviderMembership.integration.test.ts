@@ -39,12 +39,13 @@ describe.skipIf(!databaseUrl)("Prisma provider and membership integration", () =
       expect(discovery).toMatchObject({ organizationId: fixture.organizationId, organizationSlug: fixture.organizationSlug });
       expect(discovery?.providers).toEqual([expect.objectContaining({
         authorizationIssuer: fixture.issuer,
+        canonicalAudience: fixture.audience,
         authorizationEndpoint: `${fixture.issuer}/authorize`,
         tokenEndpoint: `${fixture.issuer}/token`,
         clientId: expect.stringContaining("client-"),
         scopes: ["openid", "profile"],
         pkceMethod: "S256",
-        redirectUri: "planloop://oauth/callback",
+        redirectUri: "com.planloop.desktop://oauth/callback",
       })]);
     });
   });
