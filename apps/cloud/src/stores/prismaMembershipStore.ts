@@ -1,6 +1,9 @@
+import { createHash } from "node:crypto";
 import { PrismaClient, MembershipStatus } from "@prisma/client";
 import { deriveSubjectHash } from "../subjectIdentity.js";
 import type { ValidatedCloudIdentity } from "../providerBinding.js";
+import { CloudDomainError } from "../errors.js";
+import type { OwnerSubjectRebindPersistence } from "../ownerSubjectRebindService.js";
 
 export interface MembershipResolution {
   membershipActive: boolean;
@@ -9,7 +12,7 @@ export interface MembershipResolution {
   userId?: string | null;
 }
 
-export class PrismaMembershipStore {
+export class PrismaMembershipStore implements OwnerSubjectRebindPersistence {
   constructor(
     private readonly prisma: PrismaClient,
     private readonly subjectHashSecret: string,
@@ -31,5 +34,68 @@ export class PrismaMembershipStore {
     });
     if (!membership) return { membershipActive: false, role: "", membershipId: null, userId: user.id };
     return { membershipActive: true, role: membership.role, membershipId: membership.id, userId: membership.userId };
+  }
+
+  async rebindOwnerSubjectHash(input: {
+    operationId: string;
+    targetUserId: string;
+    targetWorkspaceId: string;
+    expectedHashDigest: string;
+    identity: ValidatedCloudIdentity;
+  }): Promise<{ updated: 1 }> {
+    return this.prisma.$transaction(async (tx) => {
+      const memberships = await tx.membership.findMany({
+        where: {
+          userId: input.targetUserId,
+          workspaceId: input.targetWorkspaceId,
+          role: "workspace_owner",
+          status: MembershipStatus.ACTIVE,
+          workspace: { active: true, organization: { active: true } },
+        },
+        select: { id: true, userId: true, workspaceId: true, workspace: { select: { organizationId: true } } },
+      });
+      if (memberships.length !== 1) {
+        throw new CloudDomainError("OWNER_MEMBERSHIP_PRECONDITION", "exactly one active workspace owner membership is required", 409);
+      }
+      const membership = memberships[0];
+      if (membership.workspace.organizationId !== input.identity.organizationId) {
+        throw new CloudDomainError("OWNER_ORGANIZATION_MISMATCH", "operator identity is outside the target organization", 403);
+      }
+
+      const user = await tx.user.findUnique({ where: { id: input.targetUserId }, select: { id: true, subjectHash: true } });
+      if (!user || membership.userId !== user.id || membership.workspaceId !== input.targetWorkspaceId) {
+        throw new CloudDomainError("OWNER_TARGET_NOT_FOUND", "exact owner target was not found", 409);
+      }
+      const currentHashDigest = createHash("sha256").update(user.subjectHash, "utf8").digest("hex");
+      if (currentHashDigest !== input.expectedHashDigest) {
+        throw new CloudDomainError("OWNER_HASH_DIGEST_MISMATCH", "owner subject hash precondition failed", 409);
+      }
+
+      const nextHash = deriveSubjectHash(input.identity.normalizedIssuer, input.identity.subject, this.subjectHashSecret);
+      const collision = await tx.user.findUnique({ where: { subjectHash: nextHash }, select: { id: true } });
+      if (collision && collision.id !== user.id) {
+        throw new CloudDomainError("OWNER_HASH_COLLISION", "derived subject hash is already assigned", 409);
+      }
+
+      const updated = await tx.user.updateMany({
+        where: { id: user.id, subjectHash: user.subjectHash },
+        data: { subjectHash: nextHash },
+      });
+      if (updated.count !== 1) {
+        throw new CloudDomainError("OWNER_HASH_COMPARE_AND_SWAP_FAILED", "owner subject hash was concurrently changed", 409);
+      }
+
+      await tx.auditEvent.create({
+        data: {
+          organizationId: membership.workspace.organizationId,
+          actorUserId: user.id,
+          action: "OWNER_SUBJECT_HASH_REBOUND",
+          resourceType: "USER",
+          resourceId: user.id,
+          metadata: { operationId: input.operationId, workspaceId: input.targetWorkspaceId },
+        },
+      });
+      return { updated: 1 };
+    });
   }
 }

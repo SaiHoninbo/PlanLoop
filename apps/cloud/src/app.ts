@@ -2,6 +2,7 @@ import Fastify, { type FastifyInstance } from "fastify";
 import { z } from "zod";
 import { CloudDomainError } from "./errors.js";
 import { validateCloudAccessToken, validateCloudflareAccessAssertion, type ProviderCandidateStore, type ValidatedCloudIdentity } from "./providerBinding.js";
+import { executeOwnerSubjectRebind, type OwnerSubjectRebindRuntime } from "./ownerSubjectRebindService.js";
 import { approveEnrollmentRequest, requestDeviceEnrollment, recordHeartbeat, type DeviceStore } from "./deviceService.js";
 import { issueAuthoritySnapshot, type AuthoritySnapshotStore } from "./authoritySnapshotService.js";
 import { parseAuthoritySnapshotRequest, parseControlAccessExchangeRequest } from "@planloop/shared-contracts";
@@ -66,6 +67,7 @@ const repositoryBindSchema = z.object({ repositoryId: uuid }).strict();
 const activeGoalSchema = z.object({ activeGoalRef: z.string().trim().min(1).max(256) }).strict();
 const capabilityIssueSchema = z.object({ ttlSeconds: z.number().int().min(1).max(900).optional() }).strict();
 const endpointSchema = z.object({ endpointIdentity: z.string().regex(/^[A-Za-z0-9_-]{16,256}$/) }).strict();
+const ownerSubjectRebindSchema = z.object({ operationId: uuid }).strict();
 
 function bearer(request: { headers: { authorization?: unknown } }): string {
   const raw = request.headers.authorization;
@@ -93,6 +95,14 @@ function cloudflareAccessAssertion(request: { headers: { [key: string]: string |
   return raw;
 }
 
+function operatorKey(request: { headers: { [key: string]: string | string[] | undefined } }): string {
+  const raw = request.headers["x-planloop-operator-key"];
+  if (typeof raw !== "string" || raw.length === 0) {
+    throw new CloudDomainError("OPERATOR_KEY_REQUIRED", "operator key is required", 403);
+  }
+  return raw;
+}
+
 function asCloudError(error: unknown, fallbackCode: string, fallbackStatus = 400): CloudDomainError {
   if (error instanceof CloudDomainError) return error;
   if (error instanceof z.ZodError) return new CloudDomainError("INVALID_REQUEST", "request validation failed", 400);
@@ -104,6 +114,7 @@ export interface CloudAppDependencies {
   deviceStore: DeviceStore;
   controlPlaneStore?: ControlPlaneStore;
   authoritySnapshotStore?: AuthoritySnapshotStore;
+  ownerSubjectRebind?: OwnerSubjectRebindRuntime;
   resolveMembership(identity: ValidatedCloudIdentity, workspaceId: string): Promise<{ membershipActive: boolean; role: string; membershipId?: string | null; userId?: string | null }>;
   readiness?: () => Promise<void>;
 }
@@ -148,6 +159,24 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       return reply.code(domain.httpStatus).send({ error: domain.code });
     }
   });
+
+  if (dependencies.ownerSubjectRebind) {
+    app.post("/v1/operator/owner-subject-rebind", async (request, reply) => {
+      try {
+        const body = ownerSubjectRebindSchema.parse(request.body);
+        const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+        await executeOwnerSubjectRebind(dependencies.ownerSubjectRebind!, {
+          operationId: body.operationId,
+          operatorKey: operatorKey(request),
+          identity,
+        });
+        return reply.send({ updated: 1 });
+      } catch (error) {
+        const domain = asCloudError(error, "OWNER_SUBJECT_REBIND_REJECTED", 403);
+        return reply.code(domain.httpStatus).send({ error: domain.code });
+      }
+    });
+  }
 
   app.post("/v1/devices/enrollment-challenges", async (request, reply) => {
     try {

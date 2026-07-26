@@ -1,3 +1,5 @@
+import type { OwnerSubjectRebindConfig } from "./ownerSubjectRebindService.js";
+
 export interface CloudRuntimeConfig {
   nodeEnv: string;
   databaseUrl: string | null;
@@ -5,6 +7,7 @@ export interface CloudRuntimeConfig {
   jwksCacheTtlSeconds: number;
   jwksTimeoutMs: number;
   jwksMaxResponseBytes: number;
+  ownerSubjectRebind: OwnerSubjectRebindConfig | null;
 }
 
 const DEFAULT_JWKS_CACHE_TTL_SECONDS = 300;
@@ -16,6 +19,35 @@ function boundedInteger(value: string | undefined, fallback: number, name: strin
   const parsed = Number(value);
   if (!Number.isSafeInteger(parsed) || parsed <= 0) throw new Error(`${name} must be a positive integer`);
   return parsed;
+}
+
+function requiredEnv(env: NodeJS.ProcessEnv, name: string): string {
+  const value = env[name];
+  if (!value) throw new Error(`${name} is required when OWNER_SUBJECT_REBIND_ENABLED=true`);
+  return value;
+}
+
+function assertUuid(value: string, name: string): string {
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value)) {
+    throw new Error(`${name} must be a UUID`);
+  }
+  return value;
+}
+
+function assertSha256Hex(value: string, name: string): string {
+  if (!/^[0-9a-f]{64}$/i.test(value)) throw new Error(`${name} must be a SHA-256 hex digest`);
+  return value.toLowerCase();
+}
+
+function loadOwnerSubjectRebindConfig(env: NodeJS.ProcessEnv): OwnerSubjectRebindConfig | null {
+  if (env.OWNER_SUBJECT_REBIND_ENABLED !== "true") return null;
+  return {
+    operationId: assertUuid(requiredEnv(env, "OWNER_SUBJECT_REBIND_OPERATION_ID"), "OWNER_SUBJECT_REBIND_OPERATION_ID"),
+    operatorKeySha256: assertSha256Hex(requiredEnv(env, "OWNER_SUBJECT_REBIND_OPERATOR_KEY_SHA256"), "OWNER_SUBJECT_REBIND_OPERATOR_KEY_SHA256"),
+    targetUserId: assertUuid(requiredEnv(env, "OWNER_SUBJECT_REBIND_TARGET_USER_ID"), "OWNER_SUBJECT_REBIND_TARGET_USER_ID"),
+    targetWorkspaceId: assertUuid(requiredEnv(env, "OWNER_SUBJECT_REBIND_TARGET_WORKSPACE_ID"), "OWNER_SUBJECT_REBIND_TARGET_WORKSPACE_ID"),
+    expectedHashDigest: assertSha256Hex(requiredEnv(env, "OWNER_SUBJECT_REBIND_EXPECTED_HASH_DIGEST"), "OWNER_SUBJECT_REBIND_EXPECTED_HASH_DIGEST"),
+  };
 }
 
 export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): CloudRuntimeConfig {
@@ -40,5 +72,6 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): CloudRu
     jwksCacheTtlSeconds: boundedInteger(env.JWKS_CACHE_TTL_SECONDS, DEFAULT_JWKS_CACHE_TTL_SECONDS, "JWKS_CACHE_TTL_SECONDS"),
     jwksTimeoutMs: boundedInteger(env.JWKS_TIMEOUT_MS, DEFAULT_JWKS_TIMEOUT_MS, "JWKS_TIMEOUT_MS"),
     jwksMaxResponseBytes: boundedInteger(env.JWKS_MAX_RESPONSE_BYTES, DEFAULT_JWKS_MAX_RESPONSE_BYTES, "JWKS_MAX_RESPONSE_BYTES"),
+    ownerSubjectRebind: loadOwnerSubjectRebindConfig(env),
   };
 }
