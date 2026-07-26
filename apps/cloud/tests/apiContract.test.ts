@@ -104,15 +104,24 @@ describe("Cloud HTTP contract", () => {
 
   it("keeps the owner subject rebind route disabled by default", async () => {
     const server = app();
-    const response = await server.inject({ method: "POST", url: "/v1/operator/owner-subject-rebind", payload: { operationId: "00000000-0000-4000-8000-000000000001" } });
-    expect(response.statusCode).toBe(404);
+    for (const url of [
+      "/v1/operator/owner-subject-rebind",
+      "/v1/operator/owner-subject-rebind/prepare",
+      "/v1/operator/owner-subject-rebind/commit",
+    ]) {
+      const response = await server.inject({ method: "POST", url, payload: { operationId: "00000000-0000-4000-8000-000000000001" } });
+      expect(response.statusCode).toBe(404);
+    }
     await server.close();
   });
 
-  it("requires the exact operator key and operation before allowing the rebind action", async () => {
+  it("requires the exact operator key and operation before allowing either rebind phase", async () => {
     const operationId = "00000000-0000-4000-8000-000000000001";
     const operatorKey = "operator-key-for-api-test";
-    const persistence = { rebindOwnerSubjectHash: async () => ({ updated: 1 as const }) };
+    const persistence = {
+      prepareOwnerSubjectRebind: async () => ({ prepared: 1 as const }),
+      commitOwnerSubjectRebind: async () => ({ updated: 1 as const }),
+    };
     const server = buildCloudApp({
       providerStore: new InMemoryProviderCandidateStore([enrollmentProvider]),
       deviceStore: new InMemoryDeviceStore(),
@@ -120,9 +129,9 @@ describe("Cloud HTTP contract", () => {
         config: {
           operationId,
           operatorKeySha256: createHash("sha256").update(operatorKey).digest("hex"),
-          targetUserId: "00000000-0000-4000-8000-000000000002",
-          targetWorkspaceId: "00000000-0000-4000-8000-000000000003",
-          expectedHashDigest: "a".repeat(64),
+          targetOrganizationSlug: "foodiebro",
+          targetWorkspaceSlug: "planloop-internal-beta",
+          reservationTtlSeconds: 300,
         },
         persistence,
       },
@@ -130,21 +139,25 @@ describe("Cloud HTTP contract", () => {
     });
     const token = await enrollmentToken("operator");
 
-    const missing = await server.inject({ method: "POST", url: "/v1/operator/owner-subject-rebind", headers: { authorization: `Bearer ${token}` }, payload: { operationId } });
+    const missing = await server.inject({ method: "POST", url: "/v1/operator/owner-subject-rebind/prepare", headers: { authorization: `Bearer ${token}` }, payload: { operationId } });
     expect(missing.statusCode).toBe(403);
     expect(missing.json()).toEqual({ error: "OPERATOR_KEY_REQUIRED" });
 
-    const wrongKey = await server.inject({ method: "POST", url: "/v1/operator/owner-subject-rebind", headers: { authorization: `Bearer ${token}`, "x-planloop-operator-key": "wrong" }, payload: { operationId } });
+    const wrongKey = await server.inject({ method: "POST", url: "/v1/operator/owner-subject-rebind/prepare", headers: { authorization: `Bearer ${token}`, "x-planloop-operator-key": "wrong" }, payload: { operationId } });
     expect(wrongKey.statusCode).toBe(403);
     expect(wrongKey.json()).toEqual({ error: "OPERATOR_KEY_INVALID" });
 
-    const wrongOperation = await server.inject({ method: "POST", url: "/v1/operator/owner-subject-rebind", headers: { authorization: `Bearer ${token}`, "x-planloop-operator-key": operatorKey }, payload: { operationId: "00000000-0000-4000-8000-000000000099" } });
+    const wrongOperation = await server.inject({ method: "POST", url: "/v1/operator/owner-subject-rebind/commit", headers: { authorization: `Bearer ${token}`, "x-planloop-operator-key": operatorKey }, payload: { operationId: "00000000-0000-4000-8000-000000000099" } });
     expect(wrongOperation.statusCode).toBe(403);
     expect(wrongOperation.json()).toEqual({ error: "OPERATOR_OPERATION_ID_INVALID" });
 
-    const success = await server.inject({ method: "POST", url: "/v1/operator/owner-subject-rebind", headers: { authorization: `Bearer ${token}`, "x-planloop-operator-key": operatorKey }, payload: { operationId } });
-    expect(success.statusCode).toBe(200);
-    expect(success.json()).toEqual({ updated: 1 });
+    const prepared = await server.inject({ method: "POST", url: "/v1/operator/owner-subject-rebind/prepare", headers: { authorization: `Bearer ${token}`, "x-planloop-operator-key": operatorKey }, payload: { operationId } });
+    expect(prepared.statusCode).toBe(200);
+    expect(prepared.json()).toEqual({ prepared: 1 });
+
+    const committed = await server.inject({ method: "POST", url: "/v1/operator/owner-subject-rebind/commit", headers: { authorization: `Bearer ${token}`, "x-planloop-operator-key": operatorKey }, payload: { operationId } });
+    expect(committed.statusCode).toBe(200);
+    expect(committed.json()).toEqual({ updated: 1 });
     await server.close();
   });
 

@@ -27,6 +27,11 @@ function requiredEnv(env: NodeJS.ProcessEnv, name: string): string {
   return value;
 }
 
+function assertSha256Hex(value: string, name: string): string {
+  if (!/^[0-9a-f]{64}$/i.test(value)) throw new Error(`${name} must be a SHA-256 hex digest`);
+  return value.toLowerCase();
+}
+
 function assertUuid(value: string, name: string): string {
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value)) {
     throw new Error(`${name} must be a UUID`);
@@ -34,9 +39,12 @@ function assertUuid(value: string, name: string): string {
   return value;
 }
 
-function assertSha256Hex(value: string, name: string): string {
-  if (!/^[0-9a-f]{64}$/i.test(value)) throw new Error(`${name} must be a SHA-256 hex digest`);
-  return value.toLowerCase();
+function requiredPositiveInteger(value: string, name: string, maximum: number): number {
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0 || parsed > maximum) {
+    throw new Error(`${name} must be a positive integer no greater than ${maximum}`);
+  }
+  return parsed;
 }
 
 function loadOwnerSubjectRebindConfig(env: NodeJS.ProcessEnv): OwnerSubjectRebindConfig | null {
@@ -44,9 +52,9 @@ function loadOwnerSubjectRebindConfig(env: NodeJS.ProcessEnv): OwnerSubjectRebin
   return {
     operationId: assertUuid(requiredEnv(env, "OWNER_SUBJECT_REBIND_OPERATION_ID"), "OWNER_SUBJECT_REBIND_OPERATION_ID"),
     operatorKeySha256: assertSha256Hex(requiredEnv(env, "OWNER_SUBJECT_REBIND_OPERATOR_KEY_SHA256"), "OWNER_SUBJECT_REBIND_OPERATOR_KEY_SHA256"),
-    targetUserId: assertUuid(requiredEnv(env, "OWNER_SUBJECT_REBIND_TARGET_USER_ID"), "OWNER_SUBJECT_REBIND_TARGET_USER_ID"),
-    targetWorkspaceId: assertUuid(requiredEnv(env, "OWNER_SUBJECT_REBIND_TARGET_WORKSPACE_ID"), "OWNER_SUBJECT_REBIND_TARGET_WORKSPACE_ID"),
-    expectedHashDigest: assertSha256Hex(requiredEnv(env, "OWNER_SUBJECT_REBIND_EXPECTED_HASH_DIGEST"), "OWNER_SUBJECT_REBIND_EXPECTED_HASH_DIGEST"),
+    targetOrganizationSlug: requiredEnv(env, "OWNER_SUBJECT_REBIND_TARGET_ORGANIZATION_SLUG").trim().toLowerCase(),
+    targetWorkspaceSlug: requiredEnv(env, "OWNER_SUBJECT_REBIND_TARGET_WORKSPACE_SLUG").trim(),
+    reservationTtlSeconds: requiredPositiveInteger(requiredEnv(env, "OWNER_SUBJECT_REBIND_RESERVATION_TTL_SECONDS"), "OWNER_SUBJECT_REBIND_RESERVATION_TTL_SECONDS", 900),
   };
 }
 

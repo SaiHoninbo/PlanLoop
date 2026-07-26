@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { PrismaClient } from "@prisma/client";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { deriveSubjectHash } from "../src/subjectIdentity.js";
 import { JwksResolver } from "../src/jwksResolver.js";
 import { PrismaMembershipStore } from "../src/stores/prismaMembershipStore.js";
@@ -93,13 +93,37 @@ describe.skipIf(!databaseUrl)("Prisma provider and membership integration", () =
       const staleHash = deriveSubjectHash(fixture.issuer, "stale-owner-subject", TEST_SUBJECT_HASH_SECRET);
       await db().user.update({ where: { id: fixture.userId }, data: { subjectHash: staleHash } });
       const store = new PrismaMembershipStore(db(), TEST_SUBJECT_HASH_SECRET);
-      const expectedHashDigest = createHash("sha256").update(staleHash, "utf8").digest("hex");
       const operationId = randomUUID();
 
-      await expect(store.rebindOwnerSubjectHash({ operationId, targetUserId: fixture.userId, targetWorkspaceId: fixture.workspaceId, expectedHashDigest, identity: fixture.identity })).resolves.toEqual({ updated: 1 });
+      await expect(store.prepareOwnerSubjectRebind({
+        operationId,
+        targetOrganizationSlug: fixture.organizationSlug,
+        targetWorkspaceSlug: `workspace-${fixture.organizationSlug.slice(4)}`,
+        reservationTtlSeconds: 300,
+        identity: fixture.identity,
+      })).resolves.toEqual({ prepared: 1 });
+      await expect(store.prepareOwnerSubjectRebind({
+        operationId,
+        targetOrganizationSlug: fixture.organizationSlug,
+        targetWorkspaceSlug: `workspace-${fixture.organizationSlug.slice(4)}`,
+        reservationTtlSeconds: 300,
+        identity: fixture.identity,
+      })).rejects.toMatchObject({ code: "OPERATION_ALREADY_PREPARED", httpStatus: 409 });
+      await expect(store.commitOwnerSubjectRebind({
+        operationId,
+        targetOrganizationSlug: fixture.organizationSlug,
+        targetWorkspaceSlug: `workspace-${fixture.organizationSlug.slice(4)}`,
+        identity: fixture.identity,
+      })).resolves.toEqual({ updated: 1 });
       await expect(store.resolveMembership(fixture.identity, fixture.workspaceId)).resolves.toMatchObject({ membershipActive: true, role: "workspace_owner", userId: fixture.userId });
-      expect(await db().auditEvent.count({ where: { organizationId: fixture.organizationId, action: "OWNER_SUBJECT_HASH_REBOUND", resourceId: fixture.userId } })).toBe(1);
-      await expect(store.rebindOwnerSubjectHash({ operationId, targetUserId: fixture.userId, targetWorkspaceId: fixture.workspaceId, expectedHashDigest, identity: fixture.identity })).rejects.toMatchObject({ code: "OWNER_HASH_DIGEST_MISMATCH", httpStatus: 409 });
+      expect(await db().auditEvent.count({ where: { organizationId: fixture.organizationId, action: "OWNER_SUBJECT_REBIND_PREPARED", resourceId: fixture.userId } })).toBe(1);
+      expect(await db().auditEvent.count({ where: { organizationId: fixture.organizationId, action: "OWNER_SUBJECT_REBIND_COMMITTED", resourceId: fixture.userId } })).toBe(1);
+      await expect(store.commitOwnerSubjectRebind({
+        operationId,
+        targetOrganizationSlug: fixture.organizationSlug,
+        targetWorkspaceSlug: `workspace-${fixture.organizationSlug.slice(5)}`,
+        identity: fixture.identity,
+      })).rejects.toMatchObject({ code: "OPERATION_ALREADY_CONSUMED", httpStatus: 409 });
     });
   });
 });
