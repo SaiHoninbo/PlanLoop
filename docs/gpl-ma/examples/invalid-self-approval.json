@@ -1,0 +1,6 @@
+{
+  "fixtureType": "NEGATIVE_FOUNDATION_BUNDLE",
+  "baseBundle": "valid-foundation-bundle.json",
+  "mutations": [{"path": "acceptanceRecord.acceptanceArtifactWriterId", "op": "replace", "value": "PM_READ_ONLY_REVIEW"}],
+  "expectedFailureCode": "SELF_APPROVAL_FORBIDDEN"
+}

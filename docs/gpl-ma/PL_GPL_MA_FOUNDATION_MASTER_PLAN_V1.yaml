@@ -1,0 +1,70 @@
+{
+  "artifactType": "PL_GPL_MA_FOUNDATION_MASTER_PLAN",
+  "artifactVersion": 1,
+  "planVersion": "PL_GPL_MA_FOUNDATION_MASTER_PLAN_V1",
+  "goalId": "PL_GPL_MA_FOUNDATION",
+  "criteria": {
+    "C1": "canonical_roles_and_authority_model",
+    "C2": "execution_package_schema",
+    "C3": "structured_agent_topology_and_phase_dag",
+    "C4": "writer_reservation_and_path_overlap_rules",
+    "C5": "source_identity_command_evidence_and_volatile_cache_contract",
+    "C6": "acceptance_writer_vs_decision_authority_separation",
+    "C7": "stop_condition_taxonomy_and_terminal_results",
+    "C8": "legacy_artifact_reconciliation_complete",
+    "C9": "executable_validator_and_negative_fixtures",
+    "C10": "g1_g2_and_workchain_a_non_interference"
+  },
+  "loop": [
+    "inventory_current_artifacts",
+    "freeze_canonical_vocabulary",
+    "define_structured_contract_schemas",
+    "map_legacy_aliases",
+    "classify_volatile_codebase_memory_cache",
+    "close_evidence_command_provenance_and_live_git_identity",
+    "implement_dependency_free_validator",
+    "run_positive_and_negative_fixtures",
+    "freeze_source_identity",
+    "write_single_serial_execution_evidence",
+    "hand_evidence_to_pm_for_read_only_acceptance"
+  ],
+  "formalSlice": {
+    "name": "PL_GPL_MA_FOUNDATION_CONTRACT_SCHEMA_VALIDATOR_V1",
+    "reviewPhase": {"mode": "PARALLEL_READ_ONLY", "lanes": ["LEGACY_ARTIFACT_AND_PROVENANCE_REVIEW", "AUTHORITY_TOPOLOGY_AND_SCOPE_REVIEW", "SCHEMA_VALIDATION_AND_NEGATIVE_CASE_REVIEW"]},
+    "writePhase": {"mode": "SINGLE_SERIAL_WRITER", "writerKey": "GPL_MA_FOUNDATION_WRITER"},
+    "verificationPhase": {"mode": "SERIAL", "database": "NONE", "externalOperations": "NONE"},
+    "evidencePhase": {"mode": "SINGLE_SERIAL_EVIDENCE_WRITER", "acceptanceDecisionAuthority": "PM_READ_ONLY_REVIEW"}
+  },
+  "allowedWritePaths": [
+    "docs/gpl-ma/PL_GPL_MA_FOUNDATION_GOAL_V1.yaml",
+    "docs/gpl-ma/PL_GPL_MA_FOUNDATION_MASTER_PLAN_V1.yaml",
+    "docs/gpl-ma/PL_GPL_MA_FOUNDATION_CONTRACT_V1.json",
+    "docs/gpl-ma/PL_GPL_MA_FOUNDATION_LEGACY_RECONCILIATION_V1.yaml",
+    "docs/gpl-ma/PL_GPL_MA_FOUNDATION_EXECUTION_EVIDENCE_V1.json",
+    "docs/gpl-ma/schemas/**",
+    "docs/gpl-ma/examples/valid-foundation-bundle.json",
+    "docs/gpl-ma/examples/invalid-overlapping-writers.json",
+    "docs/gpl-ma/examples/invalid-self-approval.json",
+    "docs/gpl-ma/examples/invalid-scope-expansion.json",
+    "tools/gpl-ma/validate-foundation.mjs",
+    "tools/gpl-ma/lib/canonical-json.mjs",
+    "tools/gpl-ma/lib/contract-validation.mjs",
+    "tools/gpl-ma/tests/contract-validation.test.mjs"
+  ],
+  "forbiddenWritePaths": [
+    "apps/cloud/**",
+    "apps/desktop-macos/**",
+    "components/planloop-mcp/**",
+    "packages/shared-contracts/**",
+    "apps/browser-extension/**",
+    "migration/**",
+    "output/**",
+    "docs/PL_CONTROL_PLANE_G1_*",
+    "docs/PL_GOAL_DRIVEN_EXECUTION_G2_CONTRACT_V1.json",
+    "**/package.json",
+    "**/package-lock.json",
+    "**/Package.swift",
+    "**/prisma/schema.prisma",
+    "**/prisma/migrations/**"
+  ]
+}

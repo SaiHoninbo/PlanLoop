@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "execution-package.schema.json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["packageVersion", "authorizationId", "goalId", "planVersion", "formalSliceName", "allowedOperationClasses", "forbiddenOperationClasses", "allowedWritePaths", "forbiddenWritePaths", "boundedRepairIterations", "successResult", "blockedResult", "authority", "executionTopology"],
+  "properties": {
+    "packageVersion": {"type": "integer", "const": 1},
+    "authorizationId": {"type": "string", "minLength": 1},
+    "goalId": {"type": "string", "const": "PL_GPL_MA_FOUNDATION"},
+    "planVersion": {"type": "string", "const": "PL_GPL_MA_FOUNDATION_MASTER_PLAN_V1"},
+    "formalSliceName": {"type": "string", "const": "PL_GPL_MA_FOUNDATION_CONTRACT_SCHEMA_VALIDATOR_V1"},
+    "objective": {"type": "string", "minLength": 1},
+    "allowedOperationClasses": {"type": "array", "items": {"type": "string"}, "minItems": 1, "uniqueItems": true},
+    "forbiddenOperationClasses": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+    "allowedWritePaths": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1, "uniqueItems": true},
+    "forbiddenWritePaths": {"type": "array", "items": {"type": "string", "minLength": 1}, "uniqueItems": true},
+    "boundedRepairIterations": {"type": "integer", "minimum": 0, "maximum": 2},
+    "successResult": {"type": "string", "const": "PASS_PL_GPL_MA_FOUNDATION_CONTRACT_SCHEMA_VALIDATOR_REPAIR_2_READY_FOR_PM_ACCEPTANCE"},
+    "blockedResult": {"type": "string", "const": "BLOCKED_PL_GPL_MA_FOUNDATION_CONTRACT_SCHEMA_VALIDATOR_REPAIR_2"},
+    "authority": {
+      "type": "object", "additionalProperties": false,
+      "required": ["humanAuthority", "executionAuthority", "acceptanceDecisionAuthorityId"],
+      "properties": {
+        "humanAuthority": {"type": "string", "const": "GRANTED_FORMAL_PACKAGE"},
+        "executionAuthority": {"type": "string", "const": "GRANTED_WITHIN_BOUNDED_SCOPE"},
+        "acceptanceDecisionAuthorityId": {"type": "string", "const": "PM_READ_ONLY_REVIEW"},
+        "prohibitedOperationsNotPerformed": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "executionTopology": {
+      "type": "object", "additionalProperties": false,
+      "required": ["reviewPhase", "writePhase", "verificationPhase", "evidencePhase"],
+      "properties": {
+        "reviewPhase": {"type": "object", "required": ["mode", "lanes"], "properties": {"mode": {"type": "string", "const": "PARALLEL_READ_ONLY"}, "lanes": {"type": "array", "minItems": 1, "items": {"type": "string"}}}},
+        "writePhase": {"type": "object", "required": ["mode", "writerKey"], "properties": {"mode": {"type": "string", "const": "SINGLE_SERIAL_WRITER"}, "writerKey": {"type": "string", "const": "GPL_MA_FOUNDATION_WRITER"}}},
+        "verificationPhase": {"type": "object", "required": ["mode", "database", "externalOperations"], "properties": {"mode": {"type": "string", "const": "SERIAL"}, "database": {"type": "string", "const": "NONE"}, "externalOperations": {"type": "string", "const": "NONE"}}},
+        "evidencePhase": {"type": "object", "required": ["mode", "acceptanceDecisionAuthority"], "properties": {"mode": {"type": "string", "const": "SINGLE_SERIAL_EVIDENCE_WRITER"}, "acceptanceDecisionAuthority": {"type": "string", "const": "PM_READ_ONLY_REVIEW"}}}
+      }
+    }
+  }
+}

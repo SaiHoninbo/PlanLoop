@@ -1,0 +1,1959 @@
+{
+  "bundleVersion": 1,
+  "bundleId": "PL_GPL_MA_FOUNDATION_CONTRACT_SCHEMA_VALIDATOR_BUNDLE_V1",
+  "executionPackage": {
+    "packageVersion": 1,
+    "authorizationId": "PL_GPL_MA_FOUNDATION_CONTRACT_SCHEMA_VALIDATOR_EXECUTION_V1",
+    "goalId": "PL_GPL_MA_FOUNDATION",
+    "planVersion": "PL_GPL_MA_FOUNDATION_MASTER_PLAN_V1",
+    "formalSliceName": "PL_GPL_MA_FOUNDATION_CONTRACT_SCHEMA_VALIDATOR_V1",
+    "objective": "建立可驗證且可追溯的 GPL-MA execution governance foundation。",
+    "allowedOperationClasses": [
+      "read_only_preflight",
+      "bounded_new_docs_and_tool_files_write",
+      "local_node_syntax_check",
+      "local_node_tests",
+      "git_diff_check",
+      "content_digest_generation"
+    ],
+    "forbiddenOperationClasses": [
+      "runtime_source_write",
+      "schema_or_migration",
+      "dependency_or_package_manifest_change",
+      "database",
+      "external_service",
+      "secret_or_credential",
+      "commit",
+      "push",
+      "merge",
+      "release",
+      "deploy",
+      "production",
+      "destructive_git"
+    ],
+    "allowedWritePaths": [
+      "docs/gpl-ma/**",
+      "tools/gpl-ma/**"
+    ],
+    "forbiddenWritePaths": [
+      "apps/**",
+      "components/**",
+      "packages/**",
+      "**/package.json",
+      "**/Package.swift",
+      "docs/PL_CONTROL_PLANE_G1_*",
+      "docs/PL_GOAL_DRIVEN_EXECUTION_G2_CONTRACT_V1.json"
+    ],
+    "boundedRepairIterations": 2,
+    "successResult": "PASS_PL_GPL_MA_FOUNDATION_CONTRACT_SCHEMA_VALIDATOR_REPAIR_2_READY_FOR_PM_ACCEPTANCE",
+    "blockedResult": "BLOCKED_PL_GPL_MA_FOUNDATION_CONTRACT_SCHEMA_VALIDATOR_REPAIR_2",
+    "authority": {
+      "humanAuthority": "GRANTED_FORMAL_PACKAGE",
+      "executionAuthority": "GRANTED_WITHIN_BOUNDED_SCOPE",
+      "acceptanceDecisionAuthorityId": "PM_READ_ONLY_REVIEW",
+      "prohibitedOperationsNotPerformed": [
+        "commit",
+        "push",
+        "merge",
+        "deploy",
+        "schema",
+        "migration",
+        "dependency",
+        "external service",
+        "production"
+      ]
+    },
+    "executionTopology": {
+      "reviewPhase": {
+        "mode": "PARALLEL_READ_ONLY",
+        "lanes": [
+          "LEGACY_ARTIFACT_AND_PROVENANCE_REVIEW",
+          "AUTHORITY_TOPOLOGY_AND_SCOPE_REVIEW",
+          "SCHEMA_VALIDATION_AND_NEGATIVE_CASE_REVIEW"
+        ]
+      },
+      "writePhase": {
+        "mode": "SINGLE_SERIAL_WRITER",
+        "writerKey": "GPL_MA_FOUNDATION_WRITER"
+      },
+      "verificationPhase": {
+        "mode": "SERIAL",
+        "database": "NONE",
+        "externalOperations": "NONE"
+      },
+      "evidencePhase": {
+        "mode": "SINGLE_SERIAL_EVIDENCE_WRITER",
+        "acceptanceDecisionAuthority": "PM_READ_ONLY_REVIEW"
+      }
+    }
+  },
+  "agentTopology": {
+    "topologyVersion": 1,
+    "topologyId": "GPL_MA_FOUNDATION_PHASE_DAG_V1",
+    "capacityPolicy": {
+      "preferredMode": "MULTI_AGENT",
+      "degradedModes": [
+        "HYBRID",
+        "SERIAL_DEGRADED"
+      ],
+      "scopeMutationOnDegrade": false
+    },
+    "phases": [
+      {
+        "phaseId": "review",
+        "mode": "PARALLEL_READ_ONLY",
+        "dependsOn": [],
+        "lanes": [
+          "LEGACY_ARTIFACT_AND_PROVENANCE_REVIEW",
+          "AUTHORITY_TOPOLOGY_AND_SCOPE_REVIEW",
+          "SCHEMA_VALIDATION_AND_NEGATIVE_CASE_REVIEW"
+        ],
+        "writePolicy": "READ_ONLY"
+      },
+      {
+        "phaseId": "write",
+        "mode": "SINGLE_SERIAL_WRITER",
+        "dependsOn": [
+          "review"
+        ],
+        "lanes": [
+          "GPL_MA_FOUNDATION_WRITER"
+        ],
+        "writePolicy": "SINGLE_WRITER"
+      },
+      {
+        "phaseId": "verification",
+        "mode": "SERIAL",
+        "dependsOn": [
+          "write"
+        ],
+        "lanes": [
+          "FOUNDATION_VERIFIER"
+        ],
+        "writePolicy": "SERIAL_VERIFICATION"
+      },
+      {
+        "phaseId": "evidence",
+        "mode": "SINGLE_SERIAL_EVIDENCE_WRITER",
+        "dependsOn": [
+          "verification"
+        ],
+        "lanes": [
+          "GPL_MA_FOUNDATION_WRITER"
+        ],
+        "writePolicy": "SINGLE_SERIAL_EVIDENCE_WRITER"
+      }
+    ],
+    "agents": [
+      {
+        "agentId": "REVIEWER_LEGACY",
+        "role": "REVIEWER",
+        "phaseId": "review",
+        "writePaths": [],
+        "operations": [
+          "read_only_preflight"
+        ]
+      },
+      {
+        "agentId": "REVIEWER_AUTHORITY",
+        "role": "REVIEWER",
+        "phaseId": "review",
+        "writePaths": [],
+        "operations": [
+          "read_only_preflight"
+        ]
+      },
+      {
+        "agentId": "REVIEWER_VALIDATOR",
+        "role": "REVIEWER",
+        "phaseId": "review",
+        "writePaths": [],
+        "operations": [
+          "read_only_preflight"
+        ]
+      },
+      {
+        "agentId": "CODEX_B_COORDINATOR",
+        "role": "EXECUTION_COORDINATOR",
+        "phaseId": "write",
+        "writePaths": [
+          "docs/gpl-ma/**",
+          "tools/gpl-ma/**"
+        ],
+        "operations": [
+          "bounded_new_docs_and_tool_files_write",
+          "local_node_syntax_check",
+          "local_node_tests",
+          "git_diff_check",
+          "content_digest_generation"
+        ]
+      },
+      {
+        "agentId": "FOUNDATION_VERIFIER",
+        "role": "VERIFIER",
+        "phaseId": "verification",
+        "writePaths": [],
+        "operations": [
+          "local_node_syntax_check",
+          "local_node_tests",
+          "git_diff_check"
+        ]
+      }
+    ],
+    "writerReservations": [
+      {
+        "writerKey": "GPL_MA_FOUNDATION_WRITER",
+        "agentId": "CODEX_B_COORDINATOR",
+        "paths": [
+          "docs/gpl-ma/**",
+          "tools/gpl-ma/**"
+        ],
+        "singleWriter": true,
+        "sharedContractPolicy": "SHARED_CONTRACT_SCHEMA_MIGRATION_SINGLE_WRITER"
+      }
+    ],
+    "authorityRoles": {
+      "humanAuthorityId": "HUMAN_AUTHORITY",
+      "pmAcceptanceAuthorityId": "PM_READ_ONLY_REVIEW",
+      "executionCoordinatorId": "CODEX_B_COORDINATOR",
+      "reviewerIds": [
+        "REVIEWER_LEGACY",
+        "REVIEWER_AUTHORITY",
+        "REVIEWER_VALIDATOR"
+      ],
+      "writerAgentId": "CODEX_B_COORDINATOR",
+      "verifierAgentId": "FOUNDATION_VERIFIER",
+      "evidenceWriterAgentId": "CODEX_B_COORDINATOR"
+    }
+  },
+  "sourceIdentity": {
+    "identityVersion": 1,
+    "canonicalPath": "/Users/md/Antigravity MD/PlanLoop",
+    "gitRoot": "/Users/md/Antigravity MD/PlanLoop",
+    "branch": "main",
+    "head": "fedaa119276313ddb331b04dc2d54ad60ed7d921",
+    "remote": "https://github.com/SaiHoninbo/PlanLoop.git",
+    "worktreeMode": "DIRTY_WORKTREE_WITH_CONTENT_ADDRESSED_SNAPSHOT",
+    "gitStatusDigest": "268665a261aa6931c0cbc1ba0bffb3a73d54388a525761b021a366c40fc611e2",
+    "snapshotAlgorithm": "SHA256_CANONICAL_REPO_IDENTITY_AND_DIRTY_FILE_CONTENT_MANIFEST_V1",
+    "volatileAdvisoryRuntimeCache": {
+      "classification": "VOLATILE_ADVISORY_RUNTIME_CACHE",
+      "sourceAuthority": false,
+      "buildInput": false,
+      "governanceAuthority": false,
+      "contentHashStabilityRequired": false,
+      "exactEntries": [
+        ".codebase-memory/.gitattributes",
+        ".codebase-memory/artifact.json",
+        ".codebase-memory/graph.db.zst"
+      ],
+      "statusRequirement": "UNTRACKED_UNSTAGED",
+      "artifactPath": ".codebase-memory/artifact.json",
+      "artifactCommitField": "commit",
+      "graphPath": ".codebase-memory/graph.db.zst"
+    },
+    "dirtyFiles": [
+      {
+        "status": "??",
+        "path": ".codebase-memory/.gitattributes"
+      },
+      {
+        "status": "??",
+        "path": ".codebase-memory/artifact.json"
+      },
+      {
+        "status": "??",
+        "path": ".codebase-memory/graph.db.zst"
+      },
+      {
+        "status": "M",
+        "path": "apps/browser-extension/src/content/chatgpt/quickActionBar.ts"
+      },
+      {
+        "status": "M",
+        "path": "apps/browser-extension/tests/unit/quickActionBar.test.ts"
+      },
+      {
+        "status": "M",
+        "path": "apps/cloud/src/app.ts"
+      },
+      {
+        "status": "M",
+        "path": "apps/cloud/src/controlPlaneService.ts"
+      },
+      {
+        "status": "M",
+        "path": "apps/cloud/src/deviceService.ts"
+      },
+      {
+        "status": "M",
+        "path": "apps/cloud/src/providerBinding.ts"
+      },
+      {
+        "status": "M",
+        "path": "apps/cloud/src/stores/prismaControlPlaneStore.ts"
+      },
+      {
+        "status": "M",
+        "path": "apps/cloud/src/stores/prismaDeviceStore.ts"
+      },
+      {
+        "status": "M",
+        "path": "apps/cloud/src/stores/prismaProviderCandidateStore.ts"
+      },
+      {
+        "status": "M",
+        "path": "apps/cloud/tests/apiContract.test.ts"
+      },
+      {
+        "status": "M",
+        "path": "apps/cloud/tests/controlPlane.test.ts"
+      },
+      {
+        "status": "M",
+        "path": "apps/cloud/tests/helpers/prismaFixtures.ts"
+      },
+      {
+        "status": "M",
+        "path": "apps/cloud/tests/prismaProviderMembership.integration.test.ts"
+      },
+      {
+        "status": "M",
+        "path": "apps/cloud/tests/providerBinding.test.ts"
+      },
+      {
+        "status": "M",
+        "path": "apps/desktop-macos/README.md"
+      },
+      {
+        "status": "M",
+        "path": "apps/desktop-macos/Runtime/runtime-manifest.json"
+      },
+      {
+        "status": "M",
+        "path": "apps/desktop-macos/script/build_and_run.sh"
+      },
+      {
+        "status": "M",
+        "path": "apps/desktop-macos/Sources/PlanLoopDesktop/Services/BundleRuntimeLocator.swift"
+      },
+      {
+        "status": "M",
+        "path": "apps/desktop-macos/Sources/PlanLoopDesktop/Services/CloudDeviceClient.swift"
+      },
+      {
+        "status": "M",
+        "path": "apps/desktop-macos/Sources/PlanLoopDesktop/Services/DesktopIdentityLifecycleService.swift"
+      },
+      {
+        "status": "M",
+        "path": "apps/desktop-macos/Sources/PlanLoopDesktop/Services/OAuthPKCEClient.swift"
+      },
+      {
+        "status": "M",
+        "path": "apps/desktop-macos/Sources/PlanLoopDesktop/Services/PlanLoopRuntimeService.swift"
+      },
+      {
+        "status": "M",
+        "path": "apps/desktop-macos/Sources/PlanLoopDesktop/Services/RuntimeCommandBuilder.swift"
+      },
+      {
+        "status": "M",
+        "path": "apps/desktop-macos/Tests/PlanLoopDesktopTests/DesktopIdentityLifecycleServiceTests.swift"
+      },
+      {
+        "status": "M",
+        "path": "apps/desktop-macos/Tests/PlanLoopDesktopTests/OAuthPKCEClientTests.swift"
+      },
+      {
+        "status": "M",
+        "path": "apps/desktop-macos/Tests/PlanLoopDesktopTests/RuntimeCommandBuilderTests.swift"
+      },
+      {
+        "status": "M",
+        "path": "components/planloop-mcp/docs/runtime-capability-matrix.md"
+      },
+      {
+        "status": "M",
+        "path": "components/planloop-mcp/docs/status-contract.md"
+      },
+      {
+        "status": "M",
+        "path": "components/planloop-mcp/README.md"
+      },
+      {
+        "status": "M",
+        "path": "components/planloop-mcp/README.zh-TW.md"
+      },
+      {
+        "status": "M",
+        "path": "components/planloop-mcp/src/config.ts"
+      },
+      {
+        "status": "M",
+        "path": "components/planloop-mcp/src/controlledAuthority.ts"
+      },
+      {
+        "status": "M",
+        "path": "components/planloop-mcp/src/controlPlaneClient.ts"
+      },
+      {
+        "status": "M",
+        "path": "components/planloop-mcp/src/index.ts"
+      },
+      {
+        "status": "M",
+        "path": "components/planloop-mcp/src/policy.ts"
+      },
+      {
+        "status": "??",
+        "path": "components/planloop-mcp/src/searchEngine.ts"
+      },
+      {
+        "status": "M",
+        "path": "components/planloop-mcp/src/status.ts"
+      },
+      {
+        "status": "M",
+        "path": "components/planloop-mcp/src/tools/searchText.ts"
+      },
+      {
+        "status": "M",
+        "path": "components/planloop-mcp/tests/controlledAuthority.test.ts"
+      },
+      {
+        "status": "M",
+        "path": "components/planloop-mcp/tests/controlPlaneClient.test.ts"
+      },
+      {
+        "status": "??",
+        "path": "components/planloop-mcp/tests/searchEngine.test.ts"
+      },
+      {
+        "status": "M",
+        "path": "components/planloop-mcp/tests/status.test.ts"
+      },
+      {
+        "status": "??",
+        "path": "docs/gpl-ma/examples/invalid-overlapping-writers.json"
+      },
+      {
+        "status": "??",
+        "path": "docs/gpl-ma/examples/invalid-scope-expansion.json"
+      },
+      {
+        "status": "??",
+        "path": "docs/gpl-ma/examples/invalid-self-approval.json"
+      },
+      {
+        "status": "??",
+        "path": "docs/gpl-ma/examples/valid-foundation-bundle.json"
+      },
+      {
+        "status": "??",
+        "path": "docs/gpl-ma/PL_GPL_MA_FOUNDATION_CONTRACT_V1.json"
+      },
+      {
+        "status": "??",
+        "path": "docs/gpl-ma/PL_GPL_MA_FOUNDATION_EXECUTION_EVIDENCE_V1.json"
+      },
+      {
+        "status": "??",
+        "path": "docs/gpl-ma/PL_GPL_MA_FOUNDATION_GOAL_V1.yaml"
+      },
+      {
+        "status": "??",
+        "path": "docs/gpl-ma/PL_GPL_MA_FOUNDATION_LEGACY_RECONCILIATION_V1.yaml"
+      },
+      {
+        "status": "??",
+        "path": "docs/gpl-ma/PL_GPL_MA_FOUNDATION_MASTER_PLAN_V1.yaml"
+      },
+      {
+        "status": "??",
+        "path": "docs/gpl-ma/schemas/acceptance-record.schema.json"
+      },
+      {
+        "status": "??",
+        "path": "docs/gpl-ma/schemas/agent-topology.schema.json"
+      },
+      {
+        "status": "??",
+        "path": "docs/gpl-ma/schemas/execution-evidence.schema.json"
+      },
+      {
+        "status": "??",
+        "path": "docs/gpl-ma/schemas/execution-package.schema.json"
+      },
+      {
+        "status": "??",
+        "path": "docs/gpl-ma/schemas/foundation-bundle.schema.json"
+      },
+      {
+        "status": "??",
+        "path": "docs/gpl-ma/schemas/source-identity.schema.json"
+      },
+      {
+        "status": "??",
+        "path": "docs/gpl-ma/schemas/stop-condition.schema.json"
+      },
+      {
+        "status": "??",
+        "path": "docs/PL_CONTROL_PLANE_G1_CANONICAL_LIVE_EVIDENCE_V1.yaml"
+      },
+      {
+        "status": "??",
+        "path": "docs/PL_CONTROL_PLANE_G1_FINAL_CLOSEOUT_ACCEPTANCE_CANDIDATE_V1.yaml"
+      },
+      {
+        "status": "??",
+        "path": "docs/PL_CONTROL_PLANE_G1_WEB_GPT_DEVICE_BOUND_ACCESS_OAUTH_TRANSPORT_V1_ACCEPTANCE.yaml"
+      },
+      {
+        "status": "??",
+        "path": "docs/PL_CONTROL_PLANE_G1_WEB_GPT_DEVICE_BOUND_ACCESS_OAUTH_TRANSPORT_V1.yaml"
+      },
+      {
+        "status": "M",
+        "path": "packages/shared-contracts/src/controlPlane.ts"
+      },
+      {
+        "status": "M",
+        "path": "packages/shared-contracts/tests/contracts.test.ts"
+      },
+      {
+        "status": "??",
+        "path": "tools/gpl-ma/lib/canonical-json.mjs"
+      },
+      {
+        "status": "??",
+        "path": "tools/gpl-ma/lib/contract-validation.mjs"
+      },
+      {
+        "status": "??",
+        "path": "tools/gpl-ma/tests/contract-validation.test.mjs"
+      },
+      {
+        "status": "??",
+        "path": "tools/gpl-ma/validate-foundation.mjs"
+      }
+    ],
+    "dirtyFileContentHashes": [
+      {
+        "status": "M",
+        "path": "apps/browser-extension/src/content/chatgpt/quickActionBar.ts",
+        "sha256": "be191c226fa63ad515409644fe96c86c6dca16b7bdf6ca40e69fcbbacc8749e2"
+      },
+      {
+        "status": "M",
+        "path": "apps/browser-extension/tests/unit/quickActionBar.test.ts",
+        "sha256": "6ff10e43468de49d045ab6bf661f3719a6d4e15ebc755ff26f45177d8d46dfa9"
+      },
+      {
+        "status": "M",
+        "path": "apps/cloud/src/app.ts",
+        "sha256": "4cc7cbece2a5744d38862a1ed3b1f07f1193ff05ba00d3a93523514890875563"
+      },
+      {
+        "status": "M",
+        "path": "apps/cloud/src/controlPlaneService.ts",
+        "sha256": "a27612c26c97914141a73fba7a07995d65b65a8c395dbf3e42f0d60665de5ac8"
+      },
+      {
+        "status": "M",
+        "path": "apps/cloud/src/deviceService.ts",
+        "sha256": "28bfb4567d4da103e1e8c59edeb70d2ac9436f3a913da4edd92f9815f97a4e55"
+      },
+      {
+        "status": "M",
+        "path": "apps/cloud/src/providerBinding.ts",
+        "sha256": "a4d6cfd51643884d536dfe1a275cc3699d427b4c95edba832309198d7b19e703"
+      },
+      {
+        "status": "M",
+        "path": "apps/cloud/src/stores/prismaControlPlaneStore.ts",
+        "sha256": "f6785138e7bdbd15b2a49609958f9b5f6ca8ca3e02fb7a01af7fffaeb14375df"
+      },
+      {
+        "status": "M",
+        "path": "apps/cloud/src/stores/prismaDeviceStore.ts",
+        "sha256": "8b71acc4de0d5c8692f22d137c08c26f84e381b3aa5f56da38f5694643033303"
+      },
+      {
+        "status": "M",
+        "path": "apps/cloud/src/stores/prismaProviderCandidateStore.ts",
+        "sha256": "068a756270b9f63dc175499dfde7886ac6ea9cc4259b6147465596512e09dd5b"
+      },
+      {
+        "status": "M",
+        "path": "apps/cloud/tests/apiContract.test.ts",
+        "sha256": "340d266f8a3b3beb0b03a70f2c28c6b0dc5b89b2524b08caac5c2bc75fd29a20"
+      },
+      {
+        "status": "M",
+        "path": "apps/cloud/tests/controlPlane.test.ts",
+        "sha256": "6e490fa26e5d8cea12a813c6c169a1f718ee0f033ce346956c43be0aa4328bc4"
+      },
+      {
+        "status": "M",
+        "path": "apps/cloud/tests/helpers/prismaFixtures.ts",
+        "sha256": "09cd8f50b93c7f85d29d7975a5d843d9d2039625dcf0c87c31ea9cc0d914af3e"
+      },
+      {
+        "status": "M",
+        "path": "apps/cloud/tests/prismaProviderMembership.integration.test.ts",
+        "sha256": "3e6d196d48e8f4f49d7e862874b4e4911020cf3f4e81da9b4195557f2394b2b6"
+      },
+      {
+        "status": "M",
+        "path": "apps/cloud/tests/providerBinding.test.ts",
+        "sha256": "5fbf362bb5936269f02618e820710a3460c0ba7d2e6c4f6ec2364d42d2d6ed17"
+      },
+      {
+        "status": "M",
+        "path": "apps/desktop-macos/README.md",
+        "sha256": "098c7761bb59526fe8bfd2a690ba1ba4f23005e38862982609cbae9c22dea817"
+      },
+      {
+        "status": "M",
+        "path": "apps/desktop-macos/Runtime/runtime-manifest.json",
+        "sha256": "7eb90408564ef1e0fe521b883ae66b68ac577882afc527edf930ae2de89679b0"
+      },
+      {
+        "status": "M",
+        "path": "apps/desktop-macos/script/build_and_run.sh",
+        "sha256": "a765e73696c309ef86ea70ae5ccc4134518b8cc6f8fdae29aa5aa6145b3e7e2b"
+      },
+      {
+        "status": "M",
+        "path": "apps/desktop-macos/Sources/PlanLoopDesktop/Services/BundleRuntimeLocator.swift",
+        "sha256": "94d37aca51cc6330417b61880ed89b4584041e1db08de2c63d2043a9585bd33c"
+      },
+      {
+        "status": "M",
+        "path": "apps/desktop-macos/Sources/PlanLoopDesktop/Services/CloudDeviceClient.swift",
+        "sha256": "80a30d6e88925049ee87c4b923d9b60bcadba35a16e833ed23748dc39d85abde"
+      },
+      {
+        "status": "M",
+        "path": "apps/desktop-macos/Sources/PlanLoopDesktop/Services/DesktopIdentityLifecycleService.swift",
+        "sha256": "c6a6199cab106d7e80ea4d63a0522907e7674f1d9fdf0de5cd339599fd650810"
+      },
+      {
+        "status": "M",
+        "path": "apps/desktop-macos/Sources/PlanLoopDesktop/Services/OAuthPKCEClient.swift",
+        "sha256": "aa42dcb6890b5b888e46fb843e04ecdd72244c7afc139f0b44b4b30af88e8575"
+      },
+      {
+        "status": "M",
+        "path": "apps/desktop-macos/Sources/PlanLoopDesktop/Services/PlanLoopRuntimeService.swift",
+        "sha256": "4846545b7eb43ebb986ef4d72688aad6319cf0f65e7cdaccfb99d8cb56cbe8ba"
+      },
+      {
+        "status": "M",
+        "path": "apps/desktop-macos/Sources/PlanLoopDesktop/Services/RuntimeCommandBuilder.swift",
+        "sha256": "39ac6afae95cc9f3efea9ad33fd86477d96e03a2fb8ec430b46fab165294e27b"
+      },
+      {
+        "status": "M",
+        "path": "apps/desktop-macos/Tests/PlanLoopDesktopTests/DesktopIdentityLifecycleServiceTests.swift",
+        "sha256": "02a9247e67d785c2e2d8e3bfc5af2de7ecb3305c67ef803ec43d3afc1fdb0e0d"
+      },
+      {
+        "status": "M",
+        "path": "apps/desktop-macos/Tests/PlanLoopDesktopTests/OAuthPKCEClientTests.swift",
+        "sha256": "dcc8ac8447840445f6e0e21d086ecdc99d21a9ea60d7c58483bd12326e854e72"
+      },
+      {
+        "status": "M",
+        "path": "apps/desktop-macos/Tests/PlanLoopDesktopTests/RuntimeCommandBuilderTests.swift",
+        "sha256": "94928b584c26e49d4f0c724ec022314b8862cdd99b5948986f5786ee4a67800f"
+      },
+      {
+        "status": "M",
+        "path": "components/planloop-mcp/docs/runtime-capability-matrix.md",
+        "sha256": "1cbb224a171d3280ef72f8ef1e47398fb87f96a3599edd987036305ec4056e09"
+      },
+      {
+        "status": "M",
+        "path": "components/planloop-mcp/docs/status-contract.md",
+        "sha256": "220feb74375e7b33254c8f3d86ee9be1a532c1472ca8eaae30d11dc6c985f032"
+      },
+      {
+        "status": "M",
+        "path": "components/planloop-mcp/README.md",
+        "sha256": "5afb4b277c342528218f66b29bcf3d2506c872a0c5c0b673ba5a109a92e92508"
+      },
+      {
+        "status": "M",
+        "path": "components/planloop-mcp/README.zh-TW.md",
+        "sha256": "252c8e9c61500d641278e91f7782133ea49ae9b441ef8bef092546ac5339b6bf"
+      },
+      {
+        "status": "M",
+        "path": "components/planloop-mcp/src/config.ts",
+        "sha256": "5c90d48db3bd3f1c9c1ba1d252381e3b5885d10a1485f016c4af7667436ea6a0"
+      },
+      {
+        "status": "M",
+        "path": "components/planloop-mcp/src/controlledAuthority.ts",
+        "sha256": "b9d71dd71c88ab41bba8852812eedcce3abd0ef59f0553afdf773f2f0f760df8"
+      },
+      {
+        "status": "M",
+        "path": "components/planloop-mcp/src/controlPlaneClient.ts",
+        "sha256": "695ff74a75e248d6a424ead07a749306ecc3a90ede6c4a035ba1aa2832b5422d"
+      },
+      {
+        "status": "M",
+        "path": "components/planloop-mcp/src/index.ts",
+        "sha256": "991de18e5a3ba4977ec62ef1fbd757ec33aeb1a678781c54042ef1ff32371e71"
+      },
+      {
+        "status": "M",
+        "path": "components/planloop-mcp/src/policy.ts",
+        "sha256": "1bdf76e050701bc792682fed95021aa002cf05fa84b990d4e6606ff29792619c"
+      },
+      {
+        "status": "??",
+        "path": "components/planloop-mcp/src/searchEngine.ts",
+        "sha256": "f424b699c61af7b0dce7e3ff0ef74505cdf4710fea228ef15106255209e9d698"
+      },
+      {
+        "status": "M",
+        "path": "components/planloop-mcp/src/status.ts",
+        "sha256": "9e6e2ff81cf9f6bb80e9f78e061a82bc0f751c7053e80b226c82e8f40888237b"
+      },
+      {
+        "status": "M",
+        "path": "components/planloop-mcp/src/tools/searchText.ts",
+        "sha256": "1fc98e9bcc9a422b766bc1c3ff2955f77f4816c921280df0349044fbb69a1fd5"
+      },
+      {
+        "status": "M",
+        "path": "components/planloop-mcp/tests/controlledAuthority.test.ts",
+        "sha256": "6ed90216208eea68bf73571396f63e31852e347efb54830ae9b9011db5f3bb0c"
+      },
+      {
+        "status": "M",
+        "path": "components/planloop-mcp/tests/controlPlaneClient.test.ts",
+        "sha256": "3271aff3d4c78166236c15cbf5f59ff575cb34fd5d3810b0c125d06034cb81f0"
+      },
+      {
+        "status": "??",
+        "path": "components/planloop-mcp/tests/searchEngine.test.ts",
+        "sha256": "d82459e945b3708d52ecfa98aa188cc1c9444134ae50bf04af237a1d72b76317"
+      },
+      {
+        "status": "M",
+        "path": "components/planloop-mcp/tests/status.test.ts",
+        "sha256": "52278ff119cbae2750fcc6e7ed0fa8f811cbf9e68e9ae91eb1bb42ec3febbb40"
+      },
+      {
+        "status": "??",
+        "path": "docs/gpl-ma/examples/invalid-overlapping-writers.json",
+        "sha256": "eceb0c08c4a1317d1c194962517d4915da5366fdf195b19dd79b3909dee07e19"
+      },
+      {
+        "status": "??",
+        "path": "docs/gpl-ma/examples/invalid-scope-expansion.json",
+        "sha256": "d6f397ca1ae8d96f7f124df7811ace7b94de1ccb930bb8430174213ee8478d7e"
+      },
+      {
+        "status": "??",
+        "path": "docs/gpl-ma/examples/invalid-self-approval.json",
+        "sha256": "a2a3e417b15f5f32e4226549dddc77312d286c6635c62855590b249cb2afc2bc"
+      },
+      {
+        "status": "??",
+        "path": "docs/gpl-ma/examples/valid-foundation-bundle.json",
+        "sha256": "77235e074bc0c33fc41ff7f0494d7c53642b2dbf8339da9a59559dff477c47cf"
+      },
+      {
+        "status": "??",
+        "path": "docs/gpl-ma/PL_GPL_MA_FOUNDATION_CONTRACT_V1.json",
+        "sha256": "bdc77f525a3e308ae8a9803c2fb3a71d7c1e7f211b1cd269d026eb39fa5177ac"
+      },
+      {
+        "status": "??",
+        "path": "docs/gpl-ma/PL_GPL_MA_FOUNDATION_EXECUTION_EVIDENCE_V1.json",
+        "sha256": "44061e02fb1f8cd751a4938fa04c4f5428e212d348a4c713733461469083414f"
+      },
+      {
+        "status": "??",
+        "path": "docs/gpl-ma/PL_GPL_MA_FOUNDATION_GOAL_V1.yaml",
+        "sha256": "7941d46513b4dbb2631ce24260345ced04bd8ecfe500774eee1f703be8289413"
+      },
+      {
+        "status": "??",
+        "path": "docs/gpl-ma/PL_GPL_MA_FOUNDATION_LEGACY_RECONCILIATION_V1.yaml",
+        "sha256": "014da34334e356bf631469d8bbb3ded3a54e90c7869ea4654b32f385a641a3ea"
+      },
+      {
+        "status": "??",
+        "path": "docs/gpl-ma/PL_GPL_MA_FOUNDATION_MASTER_PLAN_V1.yaml",
+        "sha256": "9aa9e1934d32a231dd06c055c8227578d69392c015822f0a819ebb10c10adf37"
+      },
+      {
+        "status": "??",
+        "path": "docs/gpl-ma/schemas/acceptance-record.schema.json",
+        "sha256": "9f80de299a18805a3d82998b5e778a3d6ca13b6cbfe245cddd9c1b9ccb4be8e9"
+      },
+      {
+        "status": "??",
+        "path": "docs/gpl-ma/schemas/agent-topology.schema.json",
+        "sha256": "30560ecde53968e202bc5cbacf6a0cf90506ee13bebdd0cda85421dc1ea77574"
+      },
+      {
+        "status": "??",
+        "path": "docs/gpl-ma/schemas/execution-evidence.schema.json",
+        "sha256": "5de2ebc337b55a431ad12cea929f259e7aeddfe30dc719dce430af3a6fc4e7c7"
+      },
+      {
+        "status": "??",
+        "path": "docs/gpl-ma/schemas/execution-package.schema.json",
+        "sha256": "8598b464f9538e832ea585acf28a8bb6cd29f39454d59e71304f67d33b0500e5"
+      },
+      {
+        "status": "??",
+        "path": "docs/gpl-ma/schemas/foundation-bundle.schema.json",
+        "sha256": "43118e75d33aacd8afa5af3519aac5a129a89590232e5df419db03ca8a5a6fea"
+      },
+      {
+        "status": "??",
+        "path": "docs/gpl-ma/schemas/source-identity.schema.json",
+        "sha256": "2423aefc668c71ed9139d33beaef9f5a260107ab1d17dd68a80833ad5a6c656d"
+      },
+      {
+        "status": "??",
+        "path": "docs/gpl-ma/schemas/stop-condition.schema.json",
+        "sha256": "b6d7ab9ca711b18d95972d3a2713fa14842b12ad439ba61f9afaec79c6d21ebe"
+      },
+      {
+        "status": "??",
+        "path": "docs/PL_CONTROL_PLANE_G1_CANONICAL_LIVE_EVIDENCE_V1.yaml",
+        "sha256": "d4902711a580cb066795db6d5d3a2294b206cce522bec64625bee32ec27beaef"
+      },
+      {
+        "status": "??",
+        "path": "docs/PL_CONTROL_PLANE_G1_FINAL_CLOSEOUT_ACCEPTANCE_CANDIDATE_V1.yaml",
+        "sha256": "b14ce3945e8f8dcc973a40261bf69e04db17135d956babb94dd0fe42b61f6182"
+      },
+      {
+        "status": "??",
+        "path": "docs/PL_CONTROL_PLANE_G1_WEB_GPT_DEVICE_BOUND_ACCESS_OAUTH_TRANSPORT_V1_ACCEPTANCE.yaml",
+        "sha256": "0d97c25b9a24634f12b6343dfdf8db839ed75c15fcc81e61a8e28894d1982531"
+      },
+      {
+        "status": "??",
+        "path": "docs/PL_CONTROL_PLANE_G1_WEB_GPT_DEVICE_BOUND_ACCESS_OAUTH_TRANSPORT_V1.yaml",
+        "sha256": "ab10cb8479b72766a40e28df6960ab53d1e6a4dc5f66260c2aa3b2f0847cc604"
+      },
+      {
+        "status": "M",
+        "path": "packages/shared-contracts/src/controlPlane.ts",
+        "sha256": "3f2d38ac323aa5d93ce1e7421bb12ca4e6941f6f24c53f91d13905b01f90ae68"
+      },
+      {
+        "status": "M",
+        "path": "packages/shared-contracts/tests/contracts.test.ts",
+        "sha256": "258c1678571249b13d430ad5def9c0a7f9b3dbf6949abff188abfecfb03cbe02"
+      },
+      {
+        "status": "??",
+        "path": "tools/gpl-ma/lib/canonical-json.mjs",
+        "sha256": "50adbced607eb29d547d928d2a1cc06ad304da32b7cf89918d12ead94c3b1f02"
+      },
+      {
+        "status": "??",
+        "path": "tools/gpl-ma/lib/contract-validation.mjs",
+        "sha256": "e20d9237f2b19cea54782a1dd6657e0e7a3d3f89baf85a8277b974aafc5e7eca"
+      },
+      {
+        "status": "??",
+        "path": "tools/gpl-ma/tests/contract-validation.test.mjs",
+        "sha256": "082ad7982c934c5c8877160c71c2bf1e56903a230e4226e60db1465f2d53ad16"
+      },
+      {
+        "status": "??",
+        "path": "tools/gpl-ma/validate-foundation.mjs",
+        "sha256": "27a8caaefab6e601a7413f58baa04f5b2dbc519e16091c943e838bc18c699dec"
+      }
+    ],
+    "writerSignals": [
+      {
+        "path": "apps/desktop-macos/.build/.lock",
+        "state": "PRESENT",
+        "liveness": "UNVERIFIED_BY_SANDBOX"
+      }
+    ],
+    "commandRecords": [
+      {
+        "commandRef": "REPO_IDENTITY",
+        "command": "git rev-parse --show-toplevel; git branch --show-current; git rev-parse HEAD; git remote get-url origin",
+        "cwd": "/Users/md/Antigravity MD/PlanLoop",
+        "exitCode": 0,
+        "startedAt": "2026-07-27T07:47:57.044Z",
+        "completedAt": "2026-07-27T07:47:57.122Z",
+        "stdoutDigest": "8cd0f350b3be4af2e2a2448267d852cdf53bced09a5e1bc463bb602761cd5ddf",
+        "stderrDigest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "commandRef": "GIT_STATUS",
+        "command": "git status --porcelain=v1 --untracked-files=all",
+        "cwd": "/Users/md/Antigravity MD/PlanLoop",
+        "exitCode": 0,
+        "startedAt": "2026-07-27T07:47:57.122Z",
+        "completedAt": "2026-07-27T07:47:57.164Z",
+        "stdoutDigest": "8f4a56ac224f6473fec3eff1e0534c2e76d6496a6015248f9bb9ef9d2bbcc8c7",
+        "stderrDigest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    ],
+    "snapshotDigest": "4aef38be1ef4eef09fc54ff4ab680479e92ed9631409835a7d6c4457f1f011c7"
+  },
+  "executionEvidence": {
+    "evidenceVersion": 1,
+    "authorizationId": "PL_GPL_MA_FOUNDATION_FINAL_EVIDENCE_PROVENANCE_CLOSEOUT_V1",
+    "goalId": "PL_GPL_MA_FOUNDATION",
+    "formalSliceName": "PL_GPL_MA_FOUNDATION_FINAL_EVIDENCE_PROVENANCE_CLOSEOUT_V1",
+    "result": "PASS_PL_GPL_MA_FOUNDATION_FINAL_EVIDENCE_PROVENANCE_CLOSEOUT_V1_READY_FOR_PM_ACCEPTANCE",
+    "terminalResult": "READY_FOR_PM_ACCEPTANCE",
+    "formalAcceptanceDecision": "PENDING_PM_READ_ONLY_REVIEW",
+    "contentDigest": "f3b2ac7b90978a41c7a6db5b91ca9916a54dafb6ef2096924f6362bdcd82626c",
+    "contentDigestAlgorithm": "SHA256_CANONICAL_JSON_WITH_CONTENT_DIGEST_NULL",
+    "sourceIdentity": {
+      "identityVersion": 1,
+      "canonicalPath": "/Users/md/Antigravity MD/PlanLoop",
+      "gitRoot": "/Users/md/Antigravity MD/PlanLoop",
+      "branch": "main",
+      "head": "fedaa119276313ddb331b04dc2d54ad60ed7d921",
+      "remote": "https://github.com/SaiHoninbo/PlanLoop.git",
+      "worktreeMode": "DIRTY_WORKTREE_WITH_CONTENT_ADDRESSED_SNAPSHOT",
+      "gitStatusDigest": "268665a261aa6931c0cbc1ba0bffb3a73d54388a525761b021a366c40fc611e2",
+      "snapshotAlgorithm": "SHA256_CANONICAL_REPO_IDENTITY_AND_DIRTY_FILE_CONTENT_MANIFEST_V1",
+      "volatileAdvisoryRuntimeCache": {
+        "classification": "VOLATILE_ADVISORY_RUNTIME_CACHE",
+        "sourceAuthority": false,
+        "buildInput": false,
+        "governanceAuthority": false,
+        "contentHashStabilityRequired": false,
+        "exactEntries": [
+          ".codebase-memory/.gitattributes",
+          ".codebase-memory/artifact.json",
+          ".codebase-memory/graph.db.zst"
+        ],
+        "statusRequirement": "UNTRACKED_UNSTAGED",
+        "artifactPath": ".codebase-memory/artifact.json",
+        "artifactCommitField": "commit",
+        "graphPath": ".codebase-memory/graph.db.zst"
+      },
+      "dirtyFiles": [
+        {
+          "status": "??",
+          "path": ".codebase-memory/.gitattributes"
+        },
+        {
+          "status": "??",
+          "path": ".codebase-memory/artifact.json"
+        },
+        {
+          "status": "??",
+          "path": ".codebase-memory/graph.db.zst"
+        },
+        {
+          "status": "M",
+          "path": "apps/browser-extension/src/content/chatgpt/quickActionBar.ts"
+        },
+        {
+          "status": "M",
+          "path": "apps/browser-extension/tests/unit/quickActionBar.test.ts"
+        },
+        {
+          "status": "M",
+          "path": "apps/cloud/src/app.ts"
+        },
+        {
+          "status": "M",
+          "path": "apps/cloud/src/controlPlaneService.ts"
+        },
+        {
+          "status": "M",
+          "path": "apps/cloud/src/deviceService.ts"
+        },
+        {
+          "status": "M",
+          "path": "apps/cloud/src/providerBinding.ts"
+        },
+        {
+          "status": "M",
+          "path": "apps/cloud/src/stores/prismaControlPlaneStore.ts"
+        },
+        {
+          "status": "M",
+          "path": "apps/cloud/src/stores/prismaDeviceStore.ts"
+        },
+        {
+          "status": "M",
+          "path": "apps/cloud/src/stores/prismaProviderCandidateStore.ts"
+        },
+        {
+          "status": "M",
+          "path": "apps/cloud/tests/apiContract.test.ts"
+        },
+        {
+          "status": "M",
+          "path": "apps/cloud/tests/controlPlane.test.ts"
+        },
+        {
+          "status": "M",
+          "path": "apps/cloud/tests/helpers/prismaFixtures.ts"
+        },
+        {
+          "status": "M",
+          "path": "apps/cloud/tests/prismaProviderMembership.integration.test.ts"
+        },
+        {
+          "status": "M",
+          "path": "apps/cloud/tests/providerBinding.test.ts"
+        },
+        {
+          "status": "M",
+          "path": "apps/desktop-macos/README.md"
+        },
+        {
+          "status": "M",
+          "path": "apps/desktop-macos/Runtime/runtime-manifest.json"
+        },
+        {
+          "status": "M",
+          "path": "apps/desktop-macos/script/build_and_run.sh"
+        },
+        {
+          "status": "M",
+          "path": "apps/desktop-macos/Sources/PlanLoopDesktop/Services/BundleRuntimeLocator.swift"
+        },
+        {
+          "status": "M",
+          "path": "apps/desktop-macos/Sources/PlanLoopDesktop/Services/CloudDeviceClient.swift"
+        },
+        {
+          "status": "M",
+          "path": "apps/desktop-macos/Sources/PlanLoopDesktop/Services/DesktopIdentityLifecycleService.swift"
+        },
+        {
+          "status": "M",
+          "path": "apps/desktop-macos/Sources/PlanLoopDesktop/Services/OAuthPKCEClient.swift"
+        },
+        {
+          "status": "M",
+          "path": "apps/desktop-macos/Sources/PlanLoopDesktop/Services/PlanLoopRuntimeService.swift"
+        },
+        {
+          "status": "M",
+          "path": "apps/desktop-macos/Sources/PlanLoopDesktop/Services/RuntimeCommandBuilder.swift"
+        },
+        {
+          "status": "M",
+          "path": "apps/desktop-macos/Tests/PlanLoopDesktopTests/DesktopIdentityLifecycleServiceTests.swift"
+        },
+        {
+          "status": "M",
+          "path": "apps/desktop-macos/Tests/PlanLoopDesktopTests/OAuthPKCEClientTests.swift"
+        },
+        {
+          "status": "M",
+          "path": "apps/desktop-macos/Tests/PlanLoopDesktopTests/RuntimeCommandBuilderTests.swift"
+        },
+        {
+          "status": "M",
+          "path": "components/planloop-mcp/docs/runtime-capability-matrix.md"
+        },
+        {
+          "status": "M",
+          "path": "components/planloop-mcp/docs/status-contract.md"
+        },
+        {
+          "status": "M",
+          "path": "components/planloop-mcp/README.md"
+        },
+        {
+          "status": "M",
+          "path": "components/planloop-mcp/README.zh-TW.md"
+        },
+        {
+          "status": "M",
+          "path": "components/planloop-mcp/src/config.ts"
+        },
+        {
+          "status": "M",
+          "path": "components/planloop-mcp/src/controlledAuthority.ts"
+        },
+        {
+          "status": "M",
+          "path": "components/planloop-mcp/src/controlPlaneClient.ts"
+        },
+        {
+          "status": "M",
+          "path": "components/planloop-mcp/src/index.ts"
+        },
+        {
+          "status": "M",
+          "path": "components/planloop-mcp/src/policy.ts"
+        },
+        {
+          "status": "??",
+          "path": "components/planloop-mcp/src/searchEngine.ts"
+        },
+        {
+          "status": "M",
+          "path": "components/planloop-mcp/src/status.ts"
+        },
+        {
+          "status": "M",
+          "path": "components/planloop-mcp/src/tools/searchText.ts"
+        },
+        {
+          "status": "M",
+          "path": "components/planloop-mcp/tests/controlledAuthority.test.ts"
+        },
+        {
+          "status": "M",
+          "path": "components/planloop-mcp/tests/controlPlaneClient.test.ts"
+        },
+        {
+          "status": "??",
+          "path": "components/planloop-mcp/tests/searchEngine.test.ts"
+        },
+        {
+          "status": "M",
+          "path": "components/planloop-mcp/tests/status.test.ts"
+        },
+        {
+          "status": "??",
+          "path": "docs/gpl-ma/examples/invalid-overlapping-writers.json"
+        },
+        {
+          "status": "??",
+          "path": "docs/gpl-ma/examples/invalid-scope-expansion.json"
+        },
+        {
+          "status": "??",
+          "path": "docs/gpl-ma/examples/invalid-self-approval.json"
+        },
+        {
+          "status": "??",
+          "path": "docs/gpl-ma/examples/valid-foundation-bundle.json"
+        },
+        {
+          "status": "??",
+          "path": "docs/gpl-ma/PL_GPL_MA_FOUNDATION_CONTRACT_V1.json"
+        },
+        {
+          "status": "??",
+          "path": "docs/gpl-ma/PL_GPL_MA_FOUNDATION_EXECUTION_EVIDENCE_V1.json"
+        },
+        {
+          "status": "??",
+          "path": "docs/gpl-ma/PL_GPL_MA_FOUNDATION_GOAL_V1.yaml"
+        },
+        {
+          "status": "??",
+          "path": "docs/gpl-ma/PL_GPL_MA_FOUNDATION_LEGACY_RECONCILIATION_V1.yaml"
+        },
+        {
+          "status": "??",
+          "path": "docs/gpl-ma/PL_GPL_MA_FOUNDATION_MASTER_PLAN_V1.yaml"
+        },
+        {
+          "status": "??",
+          "path": "docs/gpl-ma/schemas/acceptance-record.schema.json"
+        },
+        {
+          "status": "??",
+          "path": "docs/gpl-ma/schemas/agent-topology.schema.json"
+        },
+        {
+          "status": "??",
+          "path": "docs/gpl-ma/schemas/execution-evidence.schema.json"
+        },
+        {
+          "status": "??",
+          "path": "docs/gpl-ma/schemas/execution-package.schema.json"
+        },
+        {
+          "status": "??",
+          "path": "docs/gpl-ma/schemas/foundation-bundle.schema.json"
+        },
+        {
+          "status": "??",
+          "path": "docs/gpl-ma/schemas/source-identity.schema.json"
+        },
+        {
+          "status": "??",
+          "path": "docs/gpl-ma/schemas/stop-condition.schema.json"
+        },
+        {
+          "status": "??",
+          "path": "docs/PL_CONTROL_PLANE_G1_CANONICAL_LIVE_EVIDENCE_V1.yaml"
+        },
+        {
+          "status": "??",
+          "path": "docs/PL_CONTROL_PLANE_G1_FINAL_CLOSEOUT_ACCEPTANCE_CANDIDATE_V1.yaml"
+        },
+        {
+          "status": "??",
+          "path": "docs/PL_CONTROL_PLANE_G1_WEB_GPT_DEVICE_BOUND_ACCESS_OAUTH_TRANSPORT_V1_ACCEPTANCE.yaml"
+        },
+        {
+          "status": "??",
+          "path": "docs/PL_CONTROL_PLANE_G1_WEB_GPT_DEVICE_BOUND_ACCESS_OAUTH_TRANSPORT_V1.yaml"
+        },
+        {
+          "status": "M",
+          "path": "packages/shared-contracts/src/controlPlane.ts"
+        },
+        {
+          "status": "M",
+          "path": "packages/shared-contracts/tests/contracts.test.ts"
+        },
+        {
+          "status": "??",
+          "path": "tools/gpl-ma/lib/canonical-json.mjs"
+        },
+        {
+          "status": "??",
+          "path": "tools/gpl-ma/lib/contract-validation.mjs"
+        },
+        {
+          "status": "??",
+          "path": "tools/gpl-ma/tests/contract-validation.test.mjs"
+        },
+        {
+          "status": "??",
+          "path": "tools/gpl-ma/validate-foundation.mjs"
+        }
+      ],
+      "dirtyFileContentHashes": [
+        {
+          "status": "M",
+          "path": "apps/browser-extension/src/content/chatgpt/quickActionBar.ts",
+          "sha256": "be191c226fa63ad515409644fe96c86c6dca16b7bdf6ca40e69fcbbacc8749e2"
+        },
+        {
+          "status": "M",
+          "path": "apps/browser-extension/tests/unit/quickActionBar.test.ts",
+          "sha256": "6ff10e43468de49d045ab6bf661f3719a6d4e15ebc755ff26f45177d8d46dfa9"
+        },
+        {
+          "status": "M",
+          "path": "apps/cloud/src/app.ts",
+          "sha256": "4cc7cbece2a5744d38862a1ed3b1f07f1193ff05ba00d3a93523514890875563"
+        },
+        {
+          "status": "M",
+          "path": "apps/cloud/src/controlPlaneService.ts",
+          "sha256": "a27612c26c97914141a73fba7a07995d65b65a8c395dbf3e42f0d60665de5ac8"
+        },
+        {
+          "status": "M",
+          "path": "apps/cloud/src/deviceService.ts",
+          "sha256": "28bfb4567d4da103e1e8c59edeb70d2ac9436f3a913da4edd92f9815f97a4e55"
+        },
+        {
+          "status": "M",
+          "path": "apps/cloud/src/providerBinding.ts",
+          "sha256": "a4d6cfd51643884d536dfe1a275cc3699d427b4c95edba832309198d7b19e703"
+        },
+        {
+          "status": "M",
+          "path": "apps/cloud/src/stores/prismaControlPlaneStore.ts",
+          "sha256": "f6785138e7bdbd15b2a49609958f9b5f6ca8ca3e02fb7a01af7fffaeb14375df"
+        },
+        {
+          "status": "M",
+          "path": "apps/cloud/src/stores/prismaDeviceStore.ts",
+          "sha256": "8b71acc4de0d5c8692f22d137c08c26f84e381b3aa5f56da38f5694643033303"
+        },
+        {
+          "status": "M",
+          "path": "apps/cloud/src/stores/prismaProviderCandidateStore.ts",
+          "sha256": "068a756270b9f63dc175499dfde7886ac6ea9cc4259b6147465596512e09dd5b"
+        },
+        {
+          "status": "M",
+          "path": "apps/cloud/tests/apiContract.test.ts",
+          "sha256": "340d266f8a3b3beb0b03a70f2c28c6b0dc5b89b2524b08caac5c2bc75fd29a20"
+        },
+        {
+          "status": "M",
+          "path": "apps/cloud/tests/controlPlane.test.ts",
+          "sha256": "6e490fa26e5d8cea12a813c6c169a1f718ee0f033ce346956c43be0aa4328bc4"
+        },
+        {
+          "status": "M",
+          "path": "apps/cloud/tests/helpers/prismaFixtures.ts",
+          "sha256": "09cd8f50b93c7f85d29d7975a5d843d9d2039625dcf0c87c31ea9cc0d914af3e"
+        },
+        {
+          "status": "M",
+          "path": "apps/cloud/tests/prismaProviderMembership.integration.test.ts",
+          "sha256": "3e6d196d48e8f4f49d7e862874b4e4911020cf3f4e81da9b4195557f2394b2b6"
+        },
+        {
+          "status": "M",
+          "path": "apps/cloud/tests/providerBinding.test.ts",
+          "sha256": "5fbf362bb5936269f02618e820710a3460c0ba7d2e6c4f6ec2364d42d2d6ed17"
+        },
+        {
+          "status": "M",
+          "path": "apps/desktop-macos/README.md",
+          "sha256": "098c7761bb59526fe8bfd2a690ba1ba4f23005e38862982609cbae9c22dea817"
+        },
+        {
+          "status": "M",
+          "path": "apps/desktop-macos/Runtime/runtime-manifest.json",
+          "sha256": "7eb90408564ef1e0fe521b883ae66b68ac577882afc527edf930ae2de89679b0"
+        },
+        {
+          "status": "M",
+          "path": "apps/desktop-macos/script/build_and_run.sh",
+          "sha256": "a765e73696c309ef86ea70ae5ccc4134518b8cc6f8fdae29aa5aa6145b3e7e2b"
+        },
+        {
+          "status": "M",
+          "path": "apps/desktop-macos/Sources/PlanLoopDesktop/Services/BundleRuntimeLocator.swift",
+          "sha256": "94d37aca51cc6330417b61880ed89b4584041e1db08de2c63d2043a9585bd33c"
+        },
+        {
+          "status": "M",
+          "path": "apps/desktop-macos/Sources/PlanLoopDesktop/Services/CloudDeviceClient.swift",
+          "sha256": "80a30d6e88925049ee87c4b923d9b60bcadba35a16e833ed23748dc39d85abde"
+        },
+        {
+          "status": "M",
+          "path": "apps/desktop-macos/Sources/PlanLoopDesktop/Services/DesktopIdentityLifecycleService.swift",
+          "sha256": "c6a6199cab106d7e80ea4d63a0522907e7674f1d9fdf0de5cd339599fd650810"
+        },
+        {
+          "status": "M",
+          "path": "apps/desktop-macos/Sources/PlanLoopDesktop/Services/OAuthPKCEClient.swift",
+          "sha256": "aa42dcb6890b5b888e46fb843e04ecdd72244c7afc139f0b44b4b30af88e8575"
+        },
+        {
+          "status": "M",
+          "path": "apps/desktop-macos/Sources/PlanLoopDesktop/Services/PlanLoopRuntimeService.swift",
+          "sha256": "4846545b7eb43ebb986ef4d72688aad6319cf0f65e7cdaccfb99d8cb56cbe8ba"
+        },
+        {
+          "status": "M",
+          "path": "apps/desktop-macos/Sources/PlanLoopDesktop/Services/RuntimeCommandBuilder.swift",
+          "sha256": "39ac6afae95cc9f3efea9ad33fd86477d96e03a2fb8ec430b46fab165294e27b"
+        },
+        {
+          "status": "M",
+          "path": "apps/desktop-macos/Tests/PlanLoopDesktopTests/DesktopIdentityLifecycleServiceTests.swift",
+          "sha256": "02a9247e67d785c2e2d8e3bfc5af2de7ecb3305c67ef803ec43d3afc1fdb0e0d"
+        },
+        {
+          "status": "M",
+          "path": "apps/desktop-macos/Tests/PlanLoopDesktopTests/OAuthPKCEClientTests.swift",
+          "sha256": "dcc8ac8447840445f6e0e21d086ecdc99d21a9ea60d7c58483bd12326e854e72"
+        },
+        {
+          "status": "M",
+          "path": "apps/desktop-macos/Tests/PlanLoopDesktopTests/RuntimeCommandBuilderTests.swift",
+          "sha256": "94928b584c26e49d4f0c724ec022314b8862cdd99b5948986f5786ee4a67800f"
+        },
+        {
+          "status": "M",
+          "path": "components/planloop-mcp/docs/runtime-capability-matrix.md",
+          "sha256": "1cbb224a171d3280ef72f8ef1e47398fb87f96a3599edd987036305ec4056e09"
+        },
+        {
+          "status": "M",
+          "path": "components/planloop-mcp/docs/status-contract.md",
+          "sha256": "220feb74375e7b33254c8f3d86ee9be1a532c1472ca8eaae30d11dc6c985f032"
+        },
+        {
+          "status": "M",
+          "path": "components/planloop-mcp/README.md",
+          "sha256": "5afb4b277c342528218f66b29bcf3d2506c872a0c5c0b673ba5a109a92e92508"
+        },
+        {
+          "status": "M",
+          "path": "components/planloop-mcp/README.zh-TW.md",
+          "sha256": "252c8e9c61500d641278e91f7782133ea49ae9b441ef8bef092546ac5339b6bf"
+        },
+        {
+          "status": "M",
+          "path": "components/planloop-mcp/src/config.ts",
+          "sha256": "5c90d48db3bd3f1c9c1ba1d252381e3b5885d10a1485f016c4af7667436ea6a0"
+        },
+        {
+          "status": "M",
+          "path": "components/planloop-mcp/src/controlledAuthority.ts",
+          "sha256": "b9d71dd71c88ab41bba8852812eedcce3abd0ef59f0553afdf773f2f0f760df8"
+        },
+        {
+          "status": "M",
+          "path": "components/planloop-mcp/src/controlPlaneClient.ts",
+          "sha256": "695ff74a75e248d6a424ead07a749306ecc3a90ede6c4a035ba1aa2832b5422d"
+        },
+        {
+          "status": "M",
+          "path": "components/planloop-mcp/src/index.ts",
+          "sha256": "991de18e5a3ba4977ec62ef1fbd757ec33aeb1a678781c54042ef1ff32371e71"
+        },
+        {
+          "status": "M",
+          "path": "components/planloop-mcp/src/policy.ts",
+          "sha256": "1bdf76e050701bc792682fed95021aa002cf05fa84b990d4e6606ff29792619c"
+        },
+        {
+          "status": "??",
+          "path": "components/planloop-mcp/src/searchEngine.ts",
+          "sha256": "f424b699c61af7b0dce7e3ff0ef74505cdf4710fea228ef15106255209e9d698"
+        },
+        {
+          "status": "M",
+          "path": "components/planloop-mcp/src/status.ts",
+          "sha256": "9e6e2ff81cf9f6bb80e9f78e061a82bc0f751c7053e80b226c82e8f40888237b"
+        },
+        {
+          "status": "M",
+          "path": "components/planloop-mcp/src/tools/searchText.ts",
+          "sha256": "1fc98e9bcc9a422b766bc1c3ff2955f77f4816c921280df0349044fbb69a1fd5"
+        },
+        {
+          "status": "M",
+          "path": "components/planloop-mcp/tests/controlledAuthority.test.ts",
+          "sha256": "6ed90216208eea68bf73571396f63e31852e347efb54830ae9b9011db5f3bb0c"
+        },
+        {
+          "status": "M",
+          "path": "components/planloop-mcp/tests/controlPlaneClient.test.ts",
+          "sha256": "3271aff3d4c78166236c15cbf5f59ff575cb34fd5d3810b0c125d06034cb81f0"
+        },
+        {
+          "status": "??",
+          "path": "components/planloop-mcp/tests/searchEngine.test.ts",
+          "sha256": "d82459e945b3708d52ecfa98aa188cc1c9444134ae50bf04af237a1d72b76317"
+        },
+        {
+          "status": "M",
+          "path": "components/planloop-mcp/tests/status.test.ts",
+          "sha256": "52278ff119cbae2750fcc6e7ed0fa8f811cbf9e68e9ae91eb1bb42ec3febbb40"
+        },
+        {
+          "status": "??",
+          "path": "docs/gpl-ma/examples/invalid-overlapping-writers.json",
+          "sha256": "eceb0c08c4a1317d1c194962517d4915da5366fdf195b19dd79b3909dee07e19"
+        },
+        {
+          "status": "??",
+          "path": "docs/gpl-ma/examples/invalid-scope-expansion.json",
+          "sha256": "d6f397ca1ae8d96f7f124df7811ace7b94de1ccb930bb8430174213ee8478d7e"
+        },
+        {
+          "status": "??",
+          "path": "docs/gpl-ma/examples/invalid-self-approval.json",
+          "sha256": "a2a3e417b15f5f32e4226549dddc77312d286c6635c62855590b249cb2afc2bc"
+        },
+        {
+          "status": "??",
+          "path": "docs/gpl-ma/examples/valid-foundation-bundle.json",
+          "sha256": "77235e074bc0c33fc41ff7f0494d7c53642b2dbf8339da9a59559dff477c47cf"
+        },
+        {
+          "status": "??",
+          "path": "docs/gpl-ma/PL_GPL_MA_FOUNDATION_CONTRACT_V1.json",
+          "sha256": "bdc77f525a3e308ae8a9803c2fb3a71d7c1e7f211b1cd269d026eb39fa5177ac"
+        },
+        {
+          "status": "??",
+          "path": "docs/gpl-ma/PL_GPL_MA_FOUNDATION_EXECUTION_EVIDENCE_V1.json",
+          "sha256": "44061e02fb1f8cd751a4938fa04c4f5428e212d348a4c713733461469083414f"
+        },
+        {
+          "status": "??",
+          "path": "docs/gpl-ma/PL_GPL_MA_FOUNDATION_GOAL_V1.yaml",
+          "sha256": "7941d46513b4dbb2631ce24260345ced04bd8ecfe500774eee1f703be8289413"
+        },
+        {
+          "status": "??",
+          "path": "docs/gpl-ma/PL_GPL_MA_FOUNDATION_LEGACY_RECONCILIATION_V1.yaml",
+          "sha256": "014da34334e356bf631469d8bbb3ded3a54e90c7869ea4654b32f385a641a3ea"
+        },
+        {
+          "status": "??",
+          "path": "docs/gpl-ma/PL_GPL_MA_FOUNDATION_MASTER_PLAN_V1.yaml",
+          "sha256": "9aa9e1934d32a231dd06c055c8227578d69392c015822f0a819ebb10c10adf37"
+        },
+        {
+          "status": "??",
+          "path": "docs/gpl-ma/schemas/acceptance-record.schema.json",
+          "sha256": "9f80de299a18805a3d82998b5e778a3d6ca13b6cbfe245cddd9c1b9ccb4be8e9"
+        },
+        {
+          "status": "??",
+          "path": "docs/gpl-ma/schemas/agent-topology.schema.json",
+          "sha256": "30560ecde53968e202bc5cbacf6a0cf90506ee13bebdd0cda85421dc1ea77574"
+        },
+        {
+          "status": "??",
+          "path": "docs/gpl-ma/schemas/execution-evidence.schema.json",
+          "sha256": "5de2ebc337b55a431ad12cea929f259e7aeddfe30dc719dce430af3a6fc4e7c7"
+        },
+        {
+          "status": "??",
+          "path": "docs/gpl-ma/schemas/execution-package.schema.json",
+          "sha256": "8598b464f9538e832ea585acf28a8bb6cd29f39454d59e71304f67d33b0500e5"
+        },
+        {
+          "status": "??",
+          "path": "docs/gpl-ma/schemas/foundation-bundle.schema.json",
+          "sha256": "43118e75d33aacd8afa5af3519aac5a129a89590232e5df419db03ca8a5a6fea"
+        },
+        {
+          "status": "??",
+          "path": "docs/gpl-ma/schemas/source-identity.schema.json",
+          "sha256": "2423aefc668c71ed9139d33beaef9f5a260107ab1d17dd68a80833ad5a6c656d"
+        },
+        {
+          "status": "??",
+          "path": "docs/gpl-ma/schemas/stop-condition.schema.json",
+          "sha256": "b6d7ab9ca711b18d95972d3a2713fa14842b12ad439ba61f9afaec79c6d21ebe"
+        },
+        {
+          "status": "??",
+          "path": "docs/PL_CONTROL_PLANE_G1_CANONICAL_LIVE_EVIDENCE_V1.yaml",
+          "sha256": "d4902711a580cb066795db6d5d3a2294b206cce522bec64625bee32ec27beaef"
+        },
+        {
+          "status": "??",
+          "path": "docs/PL_CONTROL_PLANE_G1_FINAL_CLOSEOUT_ACCEPTANCE_CANDIDATE_V1.yaml",
+          "sha256": "b14ce3945e8f8dcc973a40261bf69e04db17135d956babb94dd0fe42b61f6182"
+        },
+        {
+          "status": "??",
+          "path": "docs/PL_CONTROL_PLANE_G1_WEB_GPT_DEVICE_BOUND_ACCESS_OAUTH_TRANSPORT_V1_ACCEPTANCE.yaml",
+          "sha256": "0d97c25b9a24634f12b6343dfdf8db839ed75c15fcc81e61a8e28894d1982531"
+        },
+        {
+          "status": "??",
+          "path": "docs/PL_CONTROL_PLANE_G1_WEB_GPT_DEVICE_BOUND_ACCESS_OAUTH_TRANSPORT_V1.yaml",
+          "sha256": "ab10cb8479b72766a40e28df6960ab53d1e6a4dc5f66260c2aa3b2f0847cc604"
+        },
+        {
+          "status": "M",
+          "path": "packages/shared-contracts/src/controlPlane.ts",
+          "sha256": "3f2d38ac323aa5d93ce1e7421bb12ca4e6941f6f24c53f91d13905b01f90ae68"
+        },
+        {
+          "status": "M",
+          "path": "packages/shared-contracts/tests/contracts.test.ts",
+          "sha256": "258c1678571249b13d430ad5def9c0a7f9b3dbf6949abff188abfecfb03cbe02"
+        },
+        {
+          "status": "??",
+          "path": "tools/gpl-ma/lib/canonical-json.mjs",
+          "sha256": "50adbced607eb29d547d928d2a1cc06ad304da32b7cf89918d12ead94c3b1f02"
+        },
+        {
+          "status": "??",
+          "path": "tools/gpl-ma/lib/contract-validation.mjs",
+          "sha256": "e20d9237f2b19cea54782a1dd6657e0e7a3d3f89baf85a8277b974aafc5e7eca"
+        },
+        {
+          "status": "??",
+          "path": "tools/gpl-ma/tests/contract-validation.test.mjs",
+          "sha256": "082ad7982c934c5c8877160c71c2bf1e56903a230e4226e60db1465f2d53ad16"
+        },
+        {
+          "status": "??",
+          "path": "tools/gpl-ma/validate-foundation.mjs",
+          "sha256": "27a8caaefab6e601a7413f58baa04f5b2dbc519e16091c943e838bc18c699dec"
+        }
+      ],
+      "writerSignals": [
+        {
+          "path": "apps/desktop-macos/.build/.lock",
+          "state": "PRESENT",
+          "liveness": "UNVERIFIED_BY_SANDBOX"
+        }
+      ],
+      "commandRecords": [
+        {
+          "commandRef": "REPO_IDENTITY",
+          "command": "git rev-parse --show-toplevel; git branch --show-current; git rev-parse HEAD; git remote get-url origin",
+          "cwd": "/Users/md/Antigravity MD/PlanLoop",
+          "exitCode": 0,
+          "startedAt": "2026-07-27T07:47:57.044Z",
+          "completedAt": "2026-07-27T07:47:57.122Z",
+          "stdoutDigest": "8cd0f350b3be4af2e2a2448267d852cdf53bced09a5e1bc463bb602761cd5ddf",
+          "stderrDigest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "commandRef": "GIT_STATUS",
+          "command": "git status --porcelain=v1 --untracked-files=all",
+          "cwd": "/Users/md/Antigravity MD/PlanLoop",
+          "exitCode": 0,
+          "startedAt": "2026-07-27T07:47:57.122Z",
+          "completedAt": "2026-07-27T07:47:57.164Z",
+          "stdoutDigest": "8f4a56ac224f6473fec3eff1e0534c2e76d6496a6015248f9bb9ef9d2bbcc8c7",
+          "stderrDigest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        }
+      ],
+      "snapshotDigest": "4aef38be1ef4eef09fc54ff4ab680479e92ed9631409835a7d6c4457f1f011c7"
+    },
+    "changedFiles": [
+      {
+        "path": "docs/gpl-ma/PL_GPL_MA_FOUNDATION_CONTRACT_V1.json",
+        "status": "ADDED",
+        "sha256": "bdc77f525a3e308ae8a9803c2fb3a71d7c1e7f211b1cd269d026eb39fa5177ac"
+      },
+      {
+        "path": "docs/gpl-ma/PL_GPL_MA_FOUNDATION_GOAL_V1.yaml",
+        "status": "ADDED",
+        "sha256": "7941d46513b4dbb2631ce24260345ced04bd8ecfe500774eee1f703be8289413"
+      },
+      {
+        "path": "docs/gpl-ma/PL_GPL_MA_FOUNDATION_LEGACY_RECONCILIATION_V1.yaml",
+        "status": "ADDED",
+        "sha256": "014da34334e356bf631469d8bbb3ded3a54e90c7869ea4654b32f385a641a3ea"
+      },
+      {
+        "path": "docs/gpl-ma/PL_GPL_MA_FOUNDATION_MASTER_PLAN_V1.yaml",
+        "status": "ADDED",
+        "sha256": "9aa9e1934d32a231dd06c055c8227578d69392c015822f0a819ebb10c10adf37"
+      },
+      {
+        "path": "docs/gpl-ma/examples/invalid-overlapping-writers.json",
+        "status": "ADDED",
+        "sha256": "eceb0c08c4a1317d1c194962517d4915da5366fdf195b19dd79b3909dee07e19"
+      },
+      {
+        "path": "docs/gpl-ma/examples/invalid-scope-expansion.json",
+        "status": "ADDED",
+        "sha256": "d6f397ca1ae8d96f7f124df7811ace7b94de1ccb930bb8430174213ee8478d7e"
+      },
+      {
+        "path": "docs/gpl-ma/examples/invalid-self-approval.json",
+        "status": "ADDED",
+        "sha256": "a2a3e417b15f5f32e4226549dddc77312d286c6635c62855590b249cb2afc2bc"
+      },
+      {
+        "path": "docs/gpl-ma/examples/valid-foundation-bundle.json",
+        "status": "ADDED",
+        "sha256": "77235e074bc0c33fc41ff7f0494d7c53642b2dbf8339da9a59559dff477c47cf"
+      },
+      {
+        "path": "docs/gpl-ma/schemas/acceptance-record.schema.json",
+        "status": "ADDED",
+        "sha256": "9f80de299a18805a3d82998b5e778a3d6ca13b6cbfe245cddd9c1b9ccb4be8e9"
+      },
+      {
+        "path": "docs/gpl-ma/schemas/agent-topology.schema.json",
+        "status": "ADDED",
+        "sha256": "30560ecde53968e202bc5cbacf6a0cf90506ee13bebdd0cda85421dc1ea77574"
+      },
+      {
+        "path": "docs/gpl-ma/schemas/execution-evidence.schema.json",
+        "status": "ADDED",
+        "sha256": "5de2ebc337b55a431ad12cea929f259e7aeddfe30dc719dce430af3a6fc4e7c7"
+      },
+      {
+        "path": "docs/gpl-ma/schemas/execution-package.schema.json",
+        "status": "ADDED",
+        "sha256": "8598b464f9538e832ea585acf28a8bb6cd29f39454d59e71304f67d33b0500e5"
+      },
+      {
+        "path": "docs/gpl-ma/schemas/foundation-bundle.schema.json",
+        "status": "ADDED",
+        "sha256": "43118e75d33aacd8afa5af3519aac5a129a89590232e5df419db03ca8a5a6fea"
+      },
+      {
+        "path": "docs/gpl-ma/schemas/source-identity.schema.json",
+        "status": "ADDED",
+        "sha256": "2423aefc668c71ed9139d33beaef9f5a260107ab1d17dd68a80833ad5a6c656d"
+      },
+      {
+        "path": "docs/gpl-ma/schemas/stop-condition.schema.json",
+        "status": "ADDED",
+        "sha256": "b6d7ab9ca711b18d95972d3a2713fa14842b12ad439ba61f9afaec79c6d21ebe"
+      },
+      {
+        "path": "tools/gpl-ma/lib/canonical-json.mjs",
+        "status": "ADDED",
+        "sha256": "50adbced607eb29d547d928d2a1cc06ad304da32b7cf89918d12ead94c3b1f02"
+      },
+      {
+        "path": "tools/gpl-ma/lib/contract-validation.mjs",
+        "status": "ADDED",
+        "sha256": "e20d9237f2b19cea54782a1dd6657e0e7a3d3f89baf85a8277b974aafc5e7eca"
+      },
+      {
+        "path": "tools/gpl-ma/tests/contract-validation.test.mjs",
+        "status": "ADDED",
+        "sha256": "082ad7982c934c5c8877160c71c2bf1e56903a230e4226e60db1465f2d53ad16"
+      },
+      {
+        "path": "tools/gpl-ma/validate-foundation.mjs",
+        "status": "ADDED",
+        "sha256": "27a8caaefab6e601a7413f58baa04f5b2dbc519e16091c943e838bc18c699dec"
+      }
+    ],
+    "aggregateScopeDigest": "218c5a1c4b6aaeba42237a35f2b0345a5cadc089e874c9f3380acff4f28eb3bf",
+    "legacyArtifactHashes": [
+      {
+        "path": "docs/PL_CONTROL_PLANE_G1_CONTROLLED_AUTHORITY_CROSS_LANE_E2E_V1.yaml",
+        "beforeSha256": "110d382417854dd5a31235e0a5c61519091390ba9da850fb499926e84546c748",
+        "afterSha256": "110d382417854dd5a31235e0a5c61519091390ba9da850fb499926e84546c748",
+        "unchanged": true
+      },
+      {
+        "path": "docs/PL_CONTROL_PLANE_G1_CONTROLLED_AUTHORITY_CROSS_LANE_E2E_REPAIR_V2.yaml",
+        "beforeSha256": "b15b101351b9ce16d15fecd92c3790ba3d3c908e8d01d3667f90c06340277fdb",
+        "afterSha256": "b15b101351b9ce16d15fecd92c3790ba3d3c908e8d01d3667f90c06340277fdb",
+        "unchanged": true
+      },
+      {
+        "path": "docs/PL_CONTROL_PLANE_G1_DESKTOP_AUTHORITY_REVISION_BINDING_AND_CROSS_LANE_E2E_REPAIR_V3.yaml",
+        "beforeSha256": "07d43cd030ea0e434b3f020a84b9cb460a758659bd093d7461d9709b09ab269d",
+        "afterSha256": "07d43cd030ea0e434b3f020a84b9cb460a758659bd093d7461d9709b09ab269d",
+        "unchanged": true
+      },
+      {
+        "path": "docs/PL_CONTROL_PLANE_G1_DESKTOP_IDENTITY_LIFECYCLE_WIRING_V1.yaml",
+        "beforeSha256": "d19b43a82af4e7d9436f1901823fc8332daf1f4c48387f705ad67a4fb90ae4dd",
+        "afterSha256": "d19b43a82af4e7d9436f1901823fc8332daf1f4c48387f705ad67a4fb90ae4dd",
+        "unchanged": true
+      },
+      {
+        "path": "docs/PL_CONTROL_PLANE_G1_S2A_CANONICAL_CLOUD_INTEGRATION_ACCEPTANCE_V1.yaml",
+        "beforeSha256": "224e2c88b430c0d1c8e7efb13fb7deaf61c4c134e547aced2a57a66815c40475",
+        "afterSha256": "224e2c88b430c0d1c8e7efb13fb7deaf61c4c134e547aced2a57a66815c40475",
+        "unchanged": true
+      },
+      {
+        "path": "docs/PL_CONTROL_PLANE_G1_S2A_SOURCE_MIGRATION_REPAIR_AND_CANONICAL_ACCEPTANCE_V1.yaml",
+        "beforeSha256": "efc1592542d0114737c61b133743ca9bd272c1779c12a3f3a0173e5c03a3f244",
+        "afterSha256": "efc1592542d0114737c61b133743ca9bd272c1779c12a3f3a0173e5c03a3f244",
+        "unchanged": true
+      },
+      {
+        "path": "docs/PL_CONTROL_PLANE_G1_WEB_GPT_DEVICE_BOUND_ACCESS_OAUTH_TRANSPORT_V1.yaml",
+        "beforeSha256": "ab10cb8479b72766a40e28df6960ab53d1e6a4dc5f66260c2aa3b2f0847cc604",
+        "afterSha256": "ab10cb8479b72766a40e28df6960ab53d1e6a4dc5f66260c2aa3b2f0847cc604",
+        "unchanged": true
+      },
+      {
+        "path": "docs/PL_CONTROL_PLANE_G1_WEB_GPT_DEVICE_BOUND_ACCESS_OAUTH_TRANSPORT_V1_ACCEPTANCE.yaml",
+        "beforeSha256": "0d97c25b9a24634f12b6343dfdf8db839ed75c15fcc81e61a8e28894d1982531",
+        "afterSha256": "0d97c25b9a24634f12b6343dfdf8db839ed75c15fcc81e61a8e28894d1982531",
+        "unchanged": true
+      },
+      {
+        "path": "docs/PL_CONTROL_PLANE_G1_S1_CONTROLLED_READONLY_AUTHORITY_ACCEPTANCE_V1.yaml",
+        "beforeSha256": "aec883a386dbb0b855e95fa48387e70375bbd95d29f24ebad4944a99ffb392eb",
+        "afterSha256": "aec883a386dbb0b855e95fa48387e70375bbd95d29f24ebad4944a99ffb392eb",
+        "unchanged": true
+      },
+      {
+        "path": "docs/PL_CONTROL_PLANE_G1_S2B_DUAL_LANE_VERIFICATION_HANDOFF_V1.yaml",
+        "beforeSha256": "874c9cf8ef0edd21de0d140f2968db974af06b3aecf45f91b5debc4514125b89",
+        "afterSha256": "874c9cf8ef0edd21de0d140f2968db974af06b3aecf45f91b5debc4514125b89",
+        "unchanged": true
+      }
+    ],
+    "commandRecords": [
+      {
+        "commandRef": "REPO_IDENTITY",
+        "command": "git rev-parse --show-toplevel; git branch --show-current; git rev-parse HEAD; git remote get-url origin",
+        "cwd": "/Users/md/Antigravity MD/PlanLoop",
+        "exitCode": 0,
+        "startedAt": "2026-07-27T07:47:57.044Z",
+        "completedAt": "2026-07-27T07:47:57.122Z",
+        "stdoutDigest": "8cd0f350b3be4af2e2a2448267d852cdf53bced09a5e1bc463bb602761cd5ddf",
+        "stderrDigest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "commandRef": "GIT_STATUS",
+        "command": "git status --porcelain=v1 --untracked-files=all",
+        "cwd": "/Users/md/Antigravity MD/PlanLoop",
+        "exitCode": 0,
+        "startedAt": "2026-07-27T07:47:57.122Z",
+        "completedAt": "2026-07-27T07:47:57.164Z",
+        "stdoutDigest": "8f4a56ac224f6473fec3eff1e0534c2e76d6496a6015248f9bb9ef9d2bbcc8c7",
+        "stderrDigest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "commandRef": "NODE_SYNTAX",
+        "command": "node --check tools/gpl-ma/lib/canonical-json.mjs && node --check tools/gpl-ma/lib/contract-validation.mjs && node --check tools/gpl-ma/tests/contract-validation.test.mjs && node --check tools/gpl-ma/validate-foundation.mjs",
+        "cwd": "/Users/md/Antigravity MD/PlanLoop",
+        "exitCode": 0,
+        "startedAt": "2026-07-27T07:47:57.164Z",
+        "completedAt": "2026-07-27T07:47:57.313Z",
+        "stdoutDigest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stderrDigest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "commandRef": "NODE_TESTS",
+        "command": "node --test tools/gpl-ma/tests/contract-validation.test.mjs",
+        "cwd": "/Users/md/Antigravity MD/PlanLoop",
+        "exitCode": 0,
+        "startedAt": "2026-07-27T07:47:57.313Z",
+        "completedAt": "2026-07-27T07:47:57.546Z",
+        "stdoutDigest": "76db7e75f93d8f35ad11d4acdf3750ff29113c3be6703694f4d7cba53a69a09a",
+        "stderrDigest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "commandRef": "GIT_DIFF_CHECK",
+        "command": "git diff --check -- docs/gpl-ma tools/gpl-ma",
+        "cwd": "/Users/md/Antigravity MD/PlanLoop",
+        "exitCode": 0,
+        "startedAt": "2026-07-27T07:47:57.546Z",
+        "completedAt": "2026-07-27T07:47:57.579Z",
+        "stdoutDigest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stderrDigest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    ],
+    "verification": {
+      "nodeCheck": "PASS",
+      "nodeTests": "PASS",
+      "gitDiffCheck": "PASS",
+      "positiveFixture": "PASS",
+      "negativeFixtures": {
+        "overlappingWriters": "FAIL_CLOSED",
+        "selfApproval": "FAIL_CLOSED",
+        "scopeExpansion": "FAIL_CLOSED",
+        "missingSourceIdentity": "FAIL_CLOSED",
+        "unauthorizedOperationClass": "FAIL_CLOSED",
+        "invalidTerminalResult": "FAIL_CLOSED",
+        "volatileCachePolicy": "FAIL_CLOSED",
+        "commandDigestPlaceholder": "FAIL_CLOSED",
+        "liveRepoIdentity": "FAIL_CLOSED",
+        "statusDigest": "FAIL_CLOSED",
+        "authorizedPathIsolation": "FAIL_CLOSED"
+      },
+      "forbiddenPathDiff": "PASS_NONE",
+      "operationClassReadback": "PASS_BOUNDED_SCOPE",
+      "actualEvidenceBundle": "PASS",
+      "sourceSnapshotContentHashes": "PASS",
+      "volatileCacheBaseline": "PASS",
+      "crossDocumentIntegrity": "PASS",
+      "changedFileManifest": "PASS",
+      "commandProvenance": "PASS_REQUIRED_REFS_WITH_ACTUAL_DIGESTS",
+      "postFinalizationReadback": "PASS_NOT_EMBEDDED_AS_COMMAND_RECORD"
+    },
+    "stopConditions": [
+      {
+        "conditionId": "REPO_IDENTITY_MISMATCH",
+        "category": "REPO_IDENTITY",
+        "triggered": false,
+        "terminalResult": "NOT_APPLICABLE",
+        "requiredStopState": "CONTINUE",
+        "scope": "CURRENT_SLICE"
+      },
+      {
+        "conditionId": "WRITER_CONFLICT",
+        "category": "WRITER_CONFLICT",
+        "triggered": false,
+        "terminalResult": "NOT_APPLICABLE",
+        "requiredStopState": "CONTINUE",
+        "scope": "CURRENT_SLICE"
+      },
+      {
+        "conditionId": "SCOPE_EXPANSION_REQUIRED",
+        "category": "SCOPE",
+        "triggered": false,
+        "terminalResult": "NOT_APPLICABLE",
+        "requiredStopState": "CONTINUE",
+        "scope": "CURRENT_SLICE"
+      }
+    ],
+    "cleanup": {
+      "processesStartedBySlice": [],
+      "temporaryResourcesCreated": [],
+      "cleanupResult": "PASS_NONE_CREATED"
+    },
+    "unresolvedFindings": [],
+    "selfAddressedEvidence": {
+      "path": "docs/gpl-ma/PL_GPL_MA_FOUNDATION_EXECUTION_EVIDENCE_V1.json",
+      "excludedFromChangedFiles": true,
+      "algorithm": "SHA256_CANONICAL_SORTED_FILE_PATH_DIGEST_MANIFEST_V1",
+      "manifestInput": "changedFiles"
+    },
+    "boundedRepairChronology": [
+      {
+        "iteration": 1,
+        "status": "PASS",
+        "action": "Closed provenance, source identity, immutability, cross-document, scope manifest, vocabulary, topology, and false-positive test gaps."
+      },
+      {
+        "iteration": 2,
+        "status": "PASS",
+        "action": "Classified .codebase-memory as volatile advisory runtime cache and added exact allowlist, untracked/unstaged, execution HEAD, JSON, non-empty graph, and forbidden-hash-drift validation."
+      }
+    ],
+    "closeout": {
+      "authorizationId": "PL_GPL_MA_FOUNDATION_FINAL_EVIDENCE_PROVENANCE_CLOSEOUT_V1",
+      "formalSliceName": "PL_GPL_MA_FOUNDATION_FINAL_EVIDENCE_PROVENANCE_CLOSEOUT_V1",
+      "baseAuthorizationId": "PL_GPL_MA_FOUNDATION_CONTRACT_SCHEMA_VALIDATOR_EXECUTION_V1",
+      "baseFormalSliceName": "PL_GPL_MA_FOUNDATION_CONTRACT_SCHEMA_VALIDATOR_V1",
+      "boundedRepairIterationsUsed": 2,
+      "purpose": "EVIDENCE_PROVENANCE_CLOSEOUT_ONLY"
+    },
+    "finalLiveValidator": {
+      "mode": "POST_FINALIZATION_ACCEPTANCE_READBACK",
+      "commandRef": "FINAL_LIVE_VALIDATOR",
+      "command": "node tools/gpl-ma/validate-foundation.mjs --evidence=docs/gpl-ma/PL_GPL_MA_FOUNDATION_EXECUTION_EVIDENCE_V1.json",
+      "embeddedCommandRecord": false,
+      "result": "PASS",
+      "readbackTarget": "SELF_ADDRESSED_EVIDENCE_AFTER_FINALIZATION",
+      "readbackOutputDigest": "30bc174024d5673f83a8ce49ab2231190ab816fbc1f9dbac9b04c34647f64e99",
+      "readbackErrorDigest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+  },
+  "acceptanceRecord": {
+    "recordVersion": 1,
+    "acceptanceArtifactWriterId": "CODEX_B_COORDINATOR",
+    "acceptanceDecisionAuthorityId": "PM_READ_ONLY_REVIEW",
+    "formalAcceptanceDecision": "PENDING_PM_READ_ONLY_REVIEW",
+    "evidenceDigest": "f3b2ac7b90978a41c7a6db5b91ca9916a54dafb6ef2096924f6362bdcd82626c",
+    "decisionScope": "READ_ONLY_PM_ACCEPTANCE",
+    "selfApprovalPrevented": true,
+    "decision": null
+  },
+  "stopConditions": [
+    {
+      "conditionId": "REPO_IDENTITY_MISMATCH",
+      "category": "REPO_IDENTITY",
+      "triggered": false,
+      "terminalResult": "NOT_APPLICABLE",
+      "requiredStopState": "CONTINUE",
+      "scope": "CURRENT_SLICE"
+    },
+    {
+      "conditionId": "WRITER_CONFLICT",
+      "category": "WRITER_CONFLICT",
+      "triggered": false,
+      "terminalResult": "NOT_APPLICABLE",
+      "requiredStopState": "CONTINUE",
+      "scope": "CURRENT_SLICE"
+    },
+    {
+      "conditionId": "SCOPE_EXPANSION_REQUIRED",
+      "category": "SCOPE",
+      "triggered": false,
+      "terminalResult": "NOT_APPLICABLE",
+      "requiredStopState": "CONTINUE",
+      "scope": "CURRENT_SLICE"
+    }
+  ],
+  "provenance": {
+    "contractVersion": "PL_GPL_MA_FOUNDATION_CONTRACT_V1",
+    "schemaSetVersion": 1,
+    "historicalArtifactsImmutable": true
+  }
+}

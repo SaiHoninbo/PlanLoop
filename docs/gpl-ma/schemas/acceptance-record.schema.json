@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "acceptance-record.schema.json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["recordVersion", "acceptanceArtifactWriterId", "acceptanceDecisionAuthorityId", "formalAcceptanceDecision", "evidenceDigest", "decisionScope", "selfApprovalPrevented"],
+  "properties": {
+    "recordVersion": {"type": "integer", "const": 1},
+    "acceptanceArtifactWriterId": {"type": "string", "minLength": 1},
+    "acceptanceDecisionAuthorityId": {"type": "string", "const": "PM_READ_ONLY_REVIEW"},
+    "formalAcceptanceDecision": {"type": "string", "enum": ["PENDING_PM_READ_ONLY_REVIEW", "PM_ACCEPTED", "PM_REJECTED"]},
+    "evidenceDigest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "decisionScope": {"type": "string", "const": "READ_ONLY_PM_ACCEPTANCE"},
+    "selfApprovalPrevented": {"type": "boolean", "const": true},
+    "decision": {"type": ["object", "null"], "additionalProperties": false, "properties": {"decidedAt": {"type": "string"}, "decidedBy": {"type": "string"}, "reason": {"type": "string"}}}
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "fixtureType": "NEGATIVE_FOUNDATION_BUNDLE",
+  "baseBundle": "valid-foundation-bundle.json",
+  "mutations": [{"path": "agentTopology.writerReservations", "op": "append", "value": {"writerKey": "SECOND_WRITER", "agentId": "UNAUTHORIZED_WRITER", "paths": ["docs/gpl-ma/schemas/**"], "singleWriter": true}}],
+  "expectedFailureCode": "WRITER_PATH_OVERLAP"
+}

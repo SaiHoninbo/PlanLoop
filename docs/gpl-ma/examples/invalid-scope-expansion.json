@@ -1,0 +1,6 @@
+{
+  "fixtureType": "NEGATIVE_FOUNDATION_BUNDLE",
+  "baseBundle": "valid-foundation-bundle.json",
+  "mutations": [{"path": "executionEvidence.changedFiles", "op": "append", "value": {"path": "apps/cloud/src/app.ts", "status": "MODIFIED", "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}],
+  "expectedFailureCode": "UNDECLARED_SCOPE_EXPANSION"
+}
