@@ -109,6 +109,13 @@ describe("Cloud HTTP contract", () => {
     await server.close();
   });
 
+  it("keeps the owner subject target readback route disabled by default", async () => {
+    const server = app();
+    const response = await server.inject({ method: "POST", url: "/v1/operator/owner-subject-rebind-target/readback", payload: { operationId: "00000000-0000-4000-8000-000000000001" } });
+    expect(response.statusCode).toBe(404);
+    await server.close();
+  });
+
   it("requires the exact operator key and operation before allowing the rebind", async () => {
     const operationId = "00000000-0000-4000-8000-000000000001";
     const operatorKey = "operator-key-for-api-test";
@@ -147,6 +154,36 @@ describe("Cloud HTTP contract", () => {
     const committed = await server.inject({ method: "POST", url: "/v1/operator/owner-subject-rebind", headers: { authorization: `Bearer ${token}`, "x-planloop-operator-key": operatorKey }, payload: { operationId } });
     expect(committed.statusCode).toBe(200);
     expect(committed.json()).toEqual({ updated: 1 });
+    await server.close();
+  });
+
+  it("returns only the fixed readback identity and digest after operator authentication", async () => {
+    const operationId = "00000000-0000-4000-8000-000000000001";
+    const operatorKey = "one-time-readback-key";
+    const result = { targetUserId: "00000000-0000-4000-8000-000000000002", currentSubjectHashDigest: "b".repeat(64) };
+    const server = buildCloudApp({
+      providerStore: new InMemoryProviderCandidateStore([enrollmentProvider]),
+      deviceStore: new InMemoryDeviceStore(),
+      ownerSubjectReadback: {
+        config: { operationId, operatorKeySha256: createHash("sha256").update(operatorKey).digest("hex") },
+        persistence: { readOwnerSubjectRebindTarget: async () => result },
+      },
+      resolveMembership: async () => ({ membershipActive: true, role: "workspace_owner" }),
+    });
+    const token = await enrollmentToken("operator");
+
+    const missing = await server.inject({ method: "POST", url: "/v1/operator/owner-subject-rebind-target/readback", headers: { authorization: `Bearer ${token}` }, payload: { operationId } });
+    expect(missing.statusCode).toBe(403);
+    expect(missing.json()).toEqual({ error: "OPERATOR_KEY_REQUIRED" });
+
+    const wrongKey = await server.inject({ method: "POST", url: "/v1/operator/owner-subject-rebind-target/readback", headers: { authorization: `Bearer ${token}`, "x-planloop-operator-key": "wrong" }, payload: { operationId } });
+    expect(wrongKey.statusCode).toBe(403);
+    expect(wrongKey.json()).toEqual({ error: "OPERATOR_KEY_INVALID" });
+
+    const readback = await server.inject({ method: "POST", url: "/v1/operator/owner-subject-rebind-target/readback", headers: { authorization: `Bearer ${token}`, "x-planloop-operator-key": operatorKey }, payload: { operationId } });
+    expect(readback.statusCode).toBe(200);
+    expect(readback.json()).toEqual(result);
+    expect(Object.keys(readback.json()).sort()).toEqual(["currentSubjectHashDigest", "targetUserId"]);
     await server.close();
   });
 

@@ -10,6 +10,16 @@ export interface OwnerSubjectRebindConfig {
   expectedHashDigest: string;
 }
 
+export interface OwnerSubjectReadbackConfig {
+  operationId: string;
+  operatorKeySha256: string;
+}
+
+export interface OwnerSubjectReadbackResult {
+  targetUserId: string;
+  currentSubjectHashDigest: string;
+}
+
 export interface OwnerSubjectRebindPersistence {
   rebindOwnerSubjectHash(input: {
     operationId: string;
@@ -20,10 +30,22 @@ export interface OwnerSubjectRebindPersistence {
   }): Promise<{ updated: 1 }>;
 }
 
+export interface OwnerSubjectReadbackPersistence {
+  readOwnerSubjectRebindTarget(input: { identity: ValidatedCloudIdentity }): Promise<OwnerSubjectReadbackResult>;
+}
+
 export interface OwnerSubjectRebindRuntime {
   config: OwnerSubjectRebindConfig;
   persistence: OwnerSubjectRebindPersistence;
 }
+
+export interface OwnerSubjectReadbackRuntime {
+  config: OwnerSubjectReadbackConfig;
+  persistence: OwnerSubjectReadbackPersistence;
+}
+
+export const OWNER_SUBJECT_READBACK_ORGANIZATION_SLUG = "foodiebro";
+export const OWNER_SUBJECT_READBACK_WORKSPACE_SLUG = "planloop-internal-beta";
 
 function sha256Hex(value: string): string {
   return createHash("sha256").update(value, "utf8").digest("hex");
@@ -52,4 +74,17 @@ export async function executeOwnerSubjectRebind(
     expectedHashDigest: runtime.config.expectedHashDigest,
     identity: input.identity,
   });
+}
+
+export async function executeOwnerSubjectReadback(
+  runtime: OwnerSubjectReadbackRuntime,
+  input: { operationId: string; operatorKey: string; identity: ValidatedCloudIdentity },
+): Promise<OwnerSubjectReadbackResult> {
+  if (input.operationId !== runtime.config.operationId) {
+    throw new CloudDomainError("OPERATOR_OPERATION_ID_INVALID", "operator operation is not authorized", 403);
+  }
+  if (!input.operatorKey || !hasMatchingDigest(input.operatorKey, runtime.config.operatorKeySha256)) {
+    throw new CloudDomainError("OPERATOR_KEY_INVALID", "operator key is not authorized", 403);
+  }
+  return runtime.persistence.readOwnerSubjectRebindTarget({ identity: input.identity });
 }

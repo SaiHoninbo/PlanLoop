@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
-import { executeOwnerSubjectRebind, type OwnerSubjectRebindConfig } from "../src/ownerSubjectRebindService.js";
+import { executeOwnerSubjectReadback, executeOwnerSubjectRebind, type OwnerSubjectReadbackConfig, type OwnerSubjectRebindConfig } from "../src/ownerSubjectRebindService.js";
 
 const operationId = "00000000-0000-4000-8000-000000000001";
 const operatorKey = "one-time-operator-key";
@@ -12,6 +12,13 @@ function config(): OwnerSubjectRebindConfig {
     targetUserId: "00000000-0000-4000-8000-000000000002",
     targetWorkspaceId: "00000000-0000-4000-8000-000000000003",
     expectedHashDigest: "a".repeat(64),
+  };
+}
+
+function readbackConfig(): OwnerSubjectReadbackConfig {
+  return {
+    operationId,
+    operatorKeySha256: createHash("sha256").update(operatorKey).digest("hex"),
   };
 }
 
@@ -46,5 +53,23 @@ describe("owner subject rebind operator action", () => {
       expectedHashDigest: config().expectedHashDigest,
       identity,
     });
+  });
+
+  it("passes no caller-selected target to the readback persistence", async () => {
+    const result = { targetUserId: "00000000-0000-4000-8000-000000000002", currentSubjectHashDigest: "b".repeat(64) };
+    const persistence = { readOwnerSubjectRebindTarget: vi.fn().mockResolvedValue(result) };
+    const runtime = { config: readbackConfig(), persistence };
+
+    await expect(executeOwnerSubjectReadback(runtime, { operationId, operatorKey, identity })).resolves.toEqual(result);
+    expect(persistence.readOwnerSubjectRebindTarget).toHaveBeenCalledWith({ identity });
+  });
+
+  it("rejects an invalid readback operation or key before persistence", async () => {
+    const persistence = { readOwnerSubjectRebindTarget: vi.fn() };
+    const runtime = { config: readbackConfig(), persistence };
+
+    await expect(executeOwnerSubjectReadback(runtime, { operationId: "00000000-0000-4000-8000-000000000099", operatorKey, identity })).rejects.toMatchObject({ code: "OPERATOR_OPERATION_ID_INVALID", httpStatus: 403 });
+    await expect(executeOwnerSubjectReadback(runtime, { operationId, operatorKey: "wrong-key", identity })).rejects.toMatchObject({ code: "OPERATOR_KEY_INVALID", httpStatus: 403 });
+    expect(persistence.readOwnerSubjectRebindTarget).not.toHaveBeenCalled();
   });
 });

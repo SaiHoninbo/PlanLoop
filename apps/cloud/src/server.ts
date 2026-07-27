@@ -24,6 +24,7 @@ export async function createProductionServer(env: NodeJS.ProcessEnv = process.en
     controlPlaneStore: new PrismaControlPlaneStore(prisma),
     authoritySnapshotStore: new PrismaAuthoritySnapshotStore(prisma),
     ownerSubjectRebind: config.ownerSubjectRebind ? { config: config.ownerSubjectRebind, persistence: membershipStore } : undefined,
+    ownerSubjectReadback: config.ownerSubjectReadback ? { config: config.ownerSubjectReadback, persistence: membershipStore } : undefined,
     resolveMembership: (identity, workspaceId) => membershipStore.resolveMembership(identity, workspaceId),
     readiness: () => assertDatabaseReady(prisma),
   });

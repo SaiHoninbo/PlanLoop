@@ -18,6 +18,7 @@ describe("cloud runtime configuration", () => {
     expect(config.jwksTimeoutMs).toBe(5000);
     expect(config.jwksMaxResponseBytes).toBeGreaterThan(0);
     expect(config.ownerSubjectRebind).toBeNull();
+    expect(config.ownerSubjectReadback).toBeNull();
   });
 
   it("keeps the owner rebind route disabled unless the complete gate is present", () => {
@@ -46,6 +47,24 @@ describe("cloud runtime configuration", () => {
       targetUserId: "00000000-0000-4000-8000-000000000002",
       targetWorkspaceId: "00000000-0000-4000-8000-000000000003",
       expectedHashDigest: "b".repeat(64),
+    });
+  });
+
+  it("loads the readback gate only when both operation and key are present", () => {
+    expect(loadRuntimeConfig({ NODE_ENV: "test" }).ownerSubjectReadback).toBeNull();
+    expect(() => loadRuntimeConfig({
+      NODE_ENV: "test",
+      OWNER_SUBJECT_REBIND_READBACK_ENABLED: "true",
+    })).toThrowError("OWNER_SUBJECT_REBIND_READBACK_OPERATION_ID");
+
+    expect(loadRuntimeConfig({
+      NODE_ENV: "test",
+      OWNER_SUBJECT_REBIND_READBACK_ENABLED: "true",
+      OWNER_SUBJECT_REBIND_READBACK_OPERATION_ID: "00000000-0000-4000-8000-000000000001",
+      OWNER_SUBJECT_REBIND_READBACK_OPERATOR_KEY_SHA256: "c".repeat(64),
+    }).ownerSubjectReadback).toEqual({
+      operationId: "00000000-0000-4000-8000-000000000001",
+      operatorKeySha256: "c".repeat(64),
     });
   });
 });

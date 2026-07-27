@@ -1,4 +1,4 @@
-import type { OwnerSubjectRebindConfig } from "./ownerSubjectRebindService.js";
+import type { OwnerSubjectReadbackConfig, OwnerSubjectRebindConfig } from "./ownerSubjectRebindService.js";
 
 export interface CloudRuntimeConfig {
   nodeEnv: string;
@@ -8,6 +8,7 @@ export interface CloudRuntimeConfig {
   jwksTimeoutMs: number;
   jwksMaxResponseBytes: number;
   ownerSubjectRebind: OwnerSubjectRebindConfig | null;
+  ownerSubjectReadback: OwnerSubjectReadbackConfig | null;
 }
 
 const DEFAULT_JWKS_CACHE_TTL_SECONDS = 300;
@@ -21,10 +22,19 @@ function boundedInteger(value: string | undefined, fallback: number, name: strin
   return parsed;
 }
 
-function requiredEnv(env: NodeJS.ProcessEnv, name: string): string {
+function requiredEnv(env: NodeJS.ProcessEnv, name: string, gate = "OWNER_SUBJECT_REBIND_ENABLED"): string {
   const value = env[name];
-  if (!value) throw new Error(`${name} is required when OWNER_SUBJECT_REBIND_ENABLED=true`);
+  if (!value) throw new Error(`${name} is required when ${gate}=true`);
   return value;
+}
+
+function loadOwnerSubjectReadbackConfig(env: NodeJS.ProcessEnv): OwnerSubjectReadbackConfig | null {
+  if (env.OWNER_SUBJECT_REBIND_READBACK_ENABLED !== "true") return null;
+  const gate = "OWNER_SUBJECT_REBIND_READBACK_ENABLED";
+  return {
+    operationId: assertUuid(requiredEnv(env, "OWNER_SUBJECT_REBIND_READBACK_OPERATION_ID", gate), "OWNER_SUBJECT_REBIND_READBACK_OPERATION_ID"),
+    operatorKeySha256: assertSha256Hex(requiredEnv(env, "OWNER_SUBJECT_REBIND_READBACK_OPERATOR_KEY_SHA256", gate), "OWNER_SUBJECT_REBIND_READBACK_OPERATOR_KEY_SHA256"),
+  };
 }
 
 function assertSha256Hex(value: string, name: string): string {
@@ -73,5 +83,6 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): CloudRu
     jwksTimeoutMs: boundedInteger(env.JWKS_TIMEOUT_MS, DEFAULT_JWKS_TIMEOUT_MS, "JWKS_TIMEOUT_MS"),
     jwksMaxResponseBytes: boundedInteger(env.JWKS_MAX_RESPONSE_BYTES, DEFAULT_JWKS_MAX_RESPONSE_BYTES, "JWKS_MAX_RESPONSE_BYTES"),
     ownerSubjectRebind: loadOwnerSubjectRebindConfig(env),
+    ownerSubjectReadback: loadOwnerSubjectReadbackConfig(env),
   };
 }

@@ -2,7 +2,7 @@ import Fastify, { type FastifyInstance } from "fastify";
 import { z } from "zod";
 import { CloudDomainError } from "./errors.js";
 import { validateCloudAccessToken, validateCloudflareAccessAssertion, type ProviderCandidateStore, type ValidatedCloudIdentity } from "./providerBinding.js";
-import { executeOwnerSubjectRebind, type OwnerSubjectRebindRuntime } from "./ownerSubjectRebindService.js";
+import { executeOwnerSubjectReadback, executeOwnerSubjectRebind, type OwnerSubjectReadbackRuntime, type OwnerSubjectRebindRuntime } from "./ownerSubjectRebindService.js";
 import { approveEnrollmentRequest, requestDeviceEnrollment, recordHeartbeat, type DeviceStore } from "./deviceService.js";
 import { issueAuthoritySnapshot, type AuthoritySnapshotStore } from "./authoritySnapshotService.js";
 import { parseAuthoritySnapshotRequest, parseControlAccessExchangeRequest } from "@planloop/shared-contracts";
@@ -115,6 +115,7 @@ export interface CloudAppDependencies {
   controlPlaneStore?: ControlPlaneStore;
   authoritySnapshotStore?: AuthoritySnapshotStore;
   ownerSubjectRebind?: OwnerSubjectRebindRuntime;
+  ownerSubjectReadback?: OwnerSubjectReadbackRuntime;
   resolveMembership(identity: ValidatedCloudIdentity, workspaceId: string): Promise<{ membershipActive: boolean; role: string; membershipId?: string | null; userId?: string | null }>;
   readiness?: () => Promise<void>;
 }
@@ -173,6 +174,24 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
         return reply.send({ updated: 1 });
       } catch (error) {
         const domain = asCloudError(error, "OWNER_SUBJECT_REBIND_REJECTED", 403);
+        return reply.code(domain.httpStatus).send({ error: domain.code });
+      }
+    });
+  }
+
+  if (dependencies.ownerSubjectReadback) {
+    app.post("/v1/operator/owner-subject-rebind-target/readback", async (request, reply) => {
+      try {
+        const body = ownerSubjectRebindSchema.parse(request.body);
+        const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+        const result = await executeOwnerSubjectReadback(dependencies.ownerSubjectReadback!, {
+          operationId: body.operationId,
+          operatorKey: operatorKey(request),
+          identity,
+        });
+        return reply.send(result);
+      } catch (error) {
+        const domain = asCloudError(error, "OWNER_SUBJECT_READBACK_REJECTED", 403);
         return reply.code(domain.httpStatus).send({ error: domain.code });
       }
     });

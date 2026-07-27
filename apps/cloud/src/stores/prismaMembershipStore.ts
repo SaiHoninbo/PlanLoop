@@ -3,7 +3,12 @@ import { PrismaClient, MembershipStatus } from "@prisma/client";
 import { deriveSubjectHash } from "../subjectIdentity.js";
 import type { ValidatedCloudIdentity } from "../providerBinding.js";
 import { CloudDomainError } from "../errors.js";
-import type { OwnerSubjectRebindPersistence } from "../ownerSubjectRebindService.js";
+import {
+  OWNER_SUBJECT_READBACK_ORGANIZATION_SLUG,
+  OWNER_SUBJECT_READBACK_WORKSPACE_SLUG,
+  type OwnerSubjectReadbackPersistence,
+  type OwnerSubjectRebindPersistence,
+} from "../ownerSubjectRebindService.js";
 
 export interface MembershipResolution {
   membershipActive: boolean;
@@ -22,7 +27,7 @@ function sameDigest(actualDigest: string, expectedDigest: string): boolean {
   return actual.length === expected.length && timingSafeEqual(actual, expected);
 }
 
-export class PrismaMembershipStore implements OwnerSubjectRebindPersistence {
+export class PrismaMembershipStore implements OwnerSubjectRebindPersistence, OwnerSubjectReadbackPersistence {
   constructor(
     private readonly prisma: PrismaClient,
     private readonly subjectHashSecret: string,
@@ -44,6 +49,42 @@ export class PrismaMembershipStore implements OwnerSubjectRebindPersistence {
     });
     if (!membership) return { membershipActive: false, role: "", membershipId: null, userId: user.id };
     return { membershipActive: true, role: membership.role, membershipId: membership.id, userId: membership.userId };
+  }
+
+  async readOwnerSubjectRebindTarget(input: { identity: ValidatedCloudIdentity }): Promise<{ targetUserId: string; currentSubjectHashDigest: string }> {
+    return this.prisma.$transaction(async (tx) => {
+      const memberships = await tx.membership.findMany({
+        where: {
+          role: "workspace_owner",
+          status: MembershipStatus.ACTIVE,
+          workspace: {
+            slug: OWNER_SUBJECT_READBACK_WORKSPACE_SLUG,
+            active: true,
+            organization: { slug: OWNER_SUBJECT_READBACK_ORGANIZATION_SLUG, active: true },
+          },
+        },
+        select: {
+          userId: true,
+          workspaceId: true,
+          user: { select: { id: true, subjectHash: true } },
+          workspace: { select: { id: true, organizationId: true } },
+        },
+      });
+      if (memberships.length !== 1) {
+        throw new CloudDomainError("OWNER_READBACK_PRECONDITION", "exactly one active workspace owner is required", 409);
+      }
+      const membership = memberships[0];
+      if (!membership || membership.user.id !== membership.userId || membership.workspace.id !== membership.workspaceId) {
+        throw new CloudDomainError("OWNER_READBACK_SCOPE_MISMATCH", "owner readback scope does not match", 409);
+      }
+      if (membership.workspace.organizationId !== input.identity.organizationId) {
+        throw new CloudDomainError("OWNER_READBACK_ORGANIZATION_MISMATCH", "operator identity is outside the target organization", 403);
+      }
+      return {
+        targetUserId: membership.user.id,
+        currentSubjectHashDigest: sha256Hex(membership.user.subjectHash),
+      };
+    });
   }
 
   async rebindOwnerSubjectHash(input: {
