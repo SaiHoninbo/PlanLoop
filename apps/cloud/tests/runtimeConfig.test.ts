@@ -36,16 +36,16 @@ describe("cloud runtime configuration", () => {
       OWNER_SUBJECT_REBIND_ENABLED: "true",
       OWNER_SUBJECT_REBIND_OPERATION_ID: "00000000-0000-4000-8000-000000000001",
       OWNER_SUBJECT_REBIND_OPERATOR_KEY_SHA256: "a".repeat(64),
-      OWNER_SUBJECT_REBIND_TARGET_ORGANIZATION_SLUG: "foodiebro",
-      OWNER_SUBJECT_REBIND_TARGET_WORKSPACE_SLUG: "planloop-internal-beta",
-      OWNER_SUBJECT_REBIND_RESERVATION_TTL_SECONDS: "300",
+      OWNER_SUBJECT_REBIND_TARGET_USER_ID: "00000000-0000-4000-8000-000000000002",
+      OWNER_SUBJECT_REBIND_TARGET_WORKSPACE_ID: "00000000-0000-4000-8000-000000000003",
+      OWNER_SUBJECT_REBIND_EXPECTED_HASH_DIGEST: "b".repeat(64),
     });
     expect(config.ownerSubjectRebind).toEqual({
       operationId: "00000000-0000-4000-8000-000000000001",
       operatorKeySha256: "a".repeat(64),
-      targetOrganizationSlug: "foodiebro",
-      targetWorkspaceSlug: "planloop-internal-beta",
-      reservationTtlSeconds: 300,
+      targetUserId: "00000000-0000-4000-8000-000000000002",
+      targetWorkspaceId: "00000000-0000-4000-8000-000000000003",
+      expectedHashDigest: "b".repeat(64),
     });
   });
 });

@@ -5,23 +5,17 @@ import type { ValidatedCloudIdentity } from "./providerBinding.js";
 export interface OwnerSubjectRebindConfig {
   operationId: string;
   operatorKeySha256: string;
-  targetOrganizationSlug: string;
-  targetWorkspaceSlug: string;
-  reservationTtlSeconds: number;
+  targetUserId: string;
+  targetWorkspaceId: string;
+  expectedHashDigest: string;
 }
 
 export interface OwnerSubjectRebindPersistence {
-  prepareOwnerSubjectRebind(input: {
+  rebindOwnerSubjectHash(input: {
     operationId: string;
-    targetOrganizationSlug: string;
-    targetWorkspaceSlug: string;
-    reservationTtlSeconds: number;
-    identity: ValidatedCloudIdentity;
-  }): Promise<{ prepared: 1 }>;
-  commitOwnerSubjectRebind(input: {
-    operationId: string;
-    targetOrganizationSlug: string;
-    targetWorkspaceSlug: string;
+    targetUserId: string;
+    targetWorkspaceId: string;
+    expectedHashDigest: string;
     identity: ValidatedCloudIdentity;
   }): Promise<{ updated: 1 }>;
 }
@@ -41,38 +35,21 @@ function hasMatchingDigest(value: string, expectedHexDigest: string): boolean {
   return actual.length === expected.length && timingSafeEqual(actual, expected);
 }
 
-function authorizeOperator(runtime: OwnerSubjectRebindRuntime, input: { operationId: string; operatorKey: string }): void {
+export async function executeOwnerSubjectRebind(
+  runtime: OwnerSubjectRebindRuntime,
+  input: { operationId: string; operatorKey: string; identity: ValidatedCloudIdentity },
+): Promise<{ updated: 1 }> {
   if (input.operationId !== runtime.config.operationId) {
     throw new CloudDomainError("OPERATOR_OPERATION_ID_INVALID", "operator operation is not authorized", 403);
   }
   if (!input.operatorKey || !hasMatchingDigest(input.operatorKey, runtime.config.operatorKeySha256)) {
     throw new CloudDomainError("OPERATOR_KEY_INVALID", "operator key is not authorized", 403);
   }
-}
-
-export async function executeOwnerSubjectRebindPrepare(
-  runtime: OwnerSubjectRebindRuntime,
-  input: { operationId: string; operatorKey: string; identity: ValidatedCloudIdentity },
-): Promise<{ prepared: 1 }> {
-  authorizeOperator(runtime, input);
-  return runtime.persistence.prepareOwnerSubjectRebind({
+  return runtime.persistence.rebindOwnerSubjectHash({
     operationId: runtime.config.operationId,
-    targetOrganizationSlug: runtime.config.targetOrganizationSlug,
-    targetWorkspaceSlug: runtime.config.targetWorkspaceSlug,
-    reservationTtlSeconds: runtime.config.reservationTtlSeconds,
-    identity: input.identity,
-  });
-}
-
-export async function executeOwnerSubjectRebindCommit(
-  runtime: OwnerSubjectRebindRuntime,
-  input: { operationId: string; operatorKey: string; identity: ValidatedCloudIdentity },
-): Promise<{ updated: 1 }> {
-  authorizeOperator(runtime, input);
-  return runtime.persistence.commitOwnerSubjectRebind({
-    operationId: runtime.config.operationId,
-    targetOrganizationSlug: runtime.config.targetOrganizationSlug,
-    targetWorkspaceSlug: runtime.config.targetWorkspaceSlug,
+    targetUserId: runtime.config.targetUserId,
+    targetWorkspaceId: runtime.config.targetWorkspaceId,
+    expectedHashDigest: runtime.config.expectedHashDigest,
     identity: input.identity,
   });
 }
