@@ -52,6 +52,20 @@ if (( ONE_START_LINE >= ONE_HEALTH_LINE )); then
   exit 1
 fi
 
+MANUAL_ONE_OUTPUT="$TEMP_DIR/manual-one-output.txt"
+MCP_ROOT_MANAGER_SOURCE_ONLY=1 MCP_ROOTS_FILE="$TEMP_DIR/manual-one-roots.conf" bash -c '
+  source "$1"
+  start_server_and_tunnel() { echo "STUB_START"; }
+  show_health_status() { echo "STUB_HEALTH"; }
+  printf "1\\n\\n13\\n" | main
+' bash "$MANAGER" > "$MANUAL_ONE_OUTPUT" 2>&1
+
+grep -q "STUB_START" "$MANUAL_ONE_OUTPUT"
+if grep -q "STUB_HEALTH" "$MANUAL_ONE_OUTPUT"; then
+  echo "Expected a successful manual option 1 to return without auto-running option 2." >&2
+  exit 1
+fi
+
 COUNT="$(grep -c 'MCP 本機管理器' "$OUTPUT")"
 if [[ "$COUNT" -lt 2 ]]; then
   echo "Expected the menu to be shown again after completing option 9." >&2

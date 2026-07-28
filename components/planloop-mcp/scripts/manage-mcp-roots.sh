@@ -413,7 +413,13 @@ main() {
     read -r -p "請選擇 [1-13]: " choice
     case "$choice" in
       1)
-        run_start_and_health_check || true
+        if start_server_and_tunnel; then
+          :
+        else
+          echo
+          echo "1 啟動失敗，現在自動執行 2：健康檢查"
+          show_health_status || true
+        fi
         ;;
       2)
         show_health_status || true
