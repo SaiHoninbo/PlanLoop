@@ -314,6 +314,29 @@ start_server_and_tunnel() {
   (cd "$ROOT_DIR" && ./scripts/start-fixed-url.sh)
 }
 
+run_start_and_health_check() {
+  local start_status=0
+
+  start_server_and_tunnel || start_status=$?
+
+  echo
+  echo "1 已結束，現在自動執行 2：健康檢查"
+  show_health_status || true
+
+  return "$start_status"
+}
+
+run_repo_add_flow() {
+  local add_command="$1"
+  shift
+
+  if "$add_command" "$@"; then
+    echo
+    echo "Repo 新增成功，現在自動執行 1，再自動執行 2。"
+    run_start_and_health_check || true
+  fi
+}
+
 stop_server_and_tunnel() {
   echo "正在停止 MCP server 與 tunnel..."
   (cd "$ROOT_DIR" && ./scripts/stop-tunnel.sh)
@@ -390,7 +413,7 @@ main() {
     read -r -p "請選擇 [1-13]: " choice
     case "$choice" in
       1)
-        start_server_and_tunnel || true
+        run_start_and_health_check || true
         ;;
       2)
         show_health_status || true
@@ -411,10 +434,10 @@ main() {
         list_roots || true
         ;;
       8)
-        add_repo_from_clipboard || true
+        run_repo_add_flow add_repo_from_clipboard || true
         ;;
       9)
-        add_repo_manually || true
+        run_repo_add_flow add_repo_manually || true
         ;;
       10)
         remove_repo || true
@@ -437,4 +460,6 @@ main() {
   done
 }
 
-main "$@"
+if [[ "${MCP_ROOT_MANAGER_SOURCE_ONLY:-0}" != "1" ]]; then
+  main "$@"
+fi

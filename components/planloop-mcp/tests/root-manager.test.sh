@@ -16,6 +16,42 @@ printf '9\n\047%s\047\n\n\n13\n' "$REPO_DIR" \
 
 grep -q "已加入：repo_with_spaces -> $REPO_DIR" "$OUTPUT"
 
+AUTO_FLOW_OUTPUT="$TEMP_DIR/auto-flow-output.txt"
+printf '%s\n\n' "$REPO_DIR" \
+  | MCP_ROOT_MANAGER_SOURCE_ONLY=1 MCP_ROOTS_FILE="$TEMP_DIR/auto-flow-roots.conf" \
+    bash -c '
+      source "$1"
+      start_server_and_tunnel() { echo "STUB_START"; }
+      show_health_status() { echo "STUB_HEALTH"; }
+      run_repo_add_flow add_repo_manually
+    ' bash "$MANAGER" > "$AUTO_FLOW_OUTPUT" 2>&1
+
+grep -q "STUB_START" "$AUTO_FLOW_OUTPUT"
+grep -q "STUB_HEALTH" "$AUTO_FLOW_OUTPUT"
+START_LINE="$(grep -n 'STUB_START' "$AUTO_FLOW_OUTPUT" | head -1 | cut -d: -f1)"
+HEALTH_LINE="$(grep -n 'STUB_HEALTH' "$AUTO_FLOW_OUTPUT" | head -1 | cut -d: -f1)"
+if (( START_LINE >= HEALTH_LINE )); then
+  echo "Expected the health check to run after the MCP start." >&2
+  exit 1
+fi
+
+ONE_FLOW_OUTPUT="$TEMP_DIR/one-flow-output.txt"
+MCP_ROOT_MANAGER_SOURCE_ONLY=1 bash -c '
+  source "$1"
+  start_server_and_tunnel() { echo "STUB_START"; }
+  show_health_status() { echo "STUB_HEALTH"; }
+  run_start_and_health_check
+' bash "$MANAGER" > "$ONE_FLOW_OUTPUT" 2>&1
+
+grep -q "STUB_START" "$ONE_FLOW_OUTPUT"
+grep -q "STUB_HEALTH" "$ONE_FLOW_OUTPUT"
+ONE_START_LINE="$(grep -n 'STUB_START' "$ONE_FLOW_OUTPUT" | head -1 | cut -d: -f1)"
+ONE_HEALTH_LINE="$(grep -n 'STUB_HEALTH' "$ONE_FLOW_OUTPUT" | head -1 | cut -d: -f1)"
+if (( ONE_START_LINE >= ONE_HEALTH_LINE )); then
+  echo "Expected option 1 to report the health check after starting." >&2
+  exit 1
+fi
+
 COUNT="$(grep -c 'MCP 本機管理器' "$OUTPUT")"
 if [[ "$COUNT" -lt 2 ]]; then
   echo "Expected the menu to be shown again after completing option 9." >&2
