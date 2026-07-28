@@ -28,6 +28,7 @@ import {
 } from "./console/level1ReadonlyViewer.js";
 import { registerListDirTool } from "./tools/listDir.js";
 import { registerReadFileTool } from "./tools/readFile.js";
+import { registerReviewSkillsTools } from "./tools/reviewSkills.js";
 import { registerSearchTextTool } from "./tools/searchText.js";
 
 const LOCALHOST_CONSOLE_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
@@ -306,6 +307,7 @@ function buildMcpServer(policyContext: Awaited<ReturnType<typeof createPolicyCon
 
   registerListDirTool(server, policyContext);
   registerReadFileTool(server, policyContext);
+  registerReviewSkillsTools(server);
   registerSearchTextTool(server, policyContext);
 
   return server;

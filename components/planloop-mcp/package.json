@@ -41,6 +41,7 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.29.0",
+    "@planloop/review-skills": "file:../../packages/planloop-review-skills",
     "@planloop/shared-contracts": "file:../../packages/shared-contracts",
     "minimatch": "^10.2.5",
     "zod": "^4.4.3"
