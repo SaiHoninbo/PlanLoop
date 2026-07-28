@@ -58,3 +58,14 @@ PLANLOOP_CLOUDFLARED_BIN=/path/to/cloudflared \\
 - Local MCP runtime 維持 readonly filesystem policy。
 - Desktop 不提供 remote runtime start／stop，也不提供 Git mutation。
 - `health_liveness` 與 `MCP protocol readiness` 分開判定。
+
+## 啟動行為
+
+第一次使用時，請在 Desktop 中加入本地 repo，並在設定頁保存 Cloudflare
+tunnel token 到 macOS Keychain。之後每次開啟 Desktop，只要本地 repo、Keychain
+token 與 bundled runtime 都可用，Desktop 會自動啟動 readonly MCP runtime 與
+Cloudflare Tunnel；不需要另外執行 `MCP Root Manager.command`。
+
+手動的「啟動 runtime + tunnel」與「停止 runtime + tunnel」按鈕仍保留，供
+故障復原與明確停止使用。Desktop 不會自動讀取 Repo 裡的 token 檔，也不會把
+token 寫回 Repo。
