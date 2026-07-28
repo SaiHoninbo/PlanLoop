@@ -1,0 +1,12 @@
+{
+  "documentType": "review-profile",
+  "documentVersion": 1,
+  "profileId": "typescript",
+  "profileVersion": "v1",
+  "language": "typescript",
+  "detection": {"manifestIds": [], "extensions": []},
+  "supportedSkillIds": [],
+  "capabilities": {"required": [], "recommended": []},
+  "verificationHints": [],
+  "governanceRefs": []
+}

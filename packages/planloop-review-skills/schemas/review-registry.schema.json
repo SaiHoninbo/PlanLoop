@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://planloop.local/review-skills/review-registry.schema.json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["documentType", "documentVersion", "skills", "profiles", "compatibility"],
+  "properties": {
+    "documentType": {"const": "review-registry"},
+    "documentVersion": {"const": 1},
+    "skills": {"type": "array", "items": {"$ref": "skill.schema.json"}, "minItems": 1},
+    "profiles": {"type": "array", "items": {"$ref": "review-profile.schema.json"}, "minItems": 1},
+    "compatibility": {"$ref": "compatibility.schema.json"}
+  }
+}

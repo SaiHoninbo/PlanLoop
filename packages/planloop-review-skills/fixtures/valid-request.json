@@ -1,0 +1,26 @@
+{
+  "documentType": "review-request",
+  "documentVersion": 1,
+  "targetPaths": ["apps/example/src"],
+  "explicitTaskType": "PLAN",
+  "taskSignals": {"tags": []},
+  "repoSignals": {
+    "manifests": [
+      {"path": "apps/example/package.json", "manifestId": "package-json", "language": "typescript"},
+      {"path": "apps/example/Package.swift", "manifestId": "package-swift", "language": "swift"}
+    ],
+    "fileExtensions": [
+      {"path": "apps/example/src/index.ts", "extension": ".ts", "language": "typescript"},
+      {"path": "apps/example/src/ignored.swift", "extension": "swift", "language": "swift"}
+    ],
+    "declaredLanguages": [
+      {"path": "apps/example/src", "language": "typescript"}
+    ]
+  },
+  "capabilityInventory": [
+    {"capabilityId": "ripgrep", "status": "UNKNOWN"},
+    {"capabilityId": "language_server", "status": "AVAILABLE"},
+    {"capabilityId": "ast_grep", "status": "AVAILABLE"}
+  ],
+  "clientTarget": "codex"
+}

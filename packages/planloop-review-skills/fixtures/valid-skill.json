@@ -1,0 +1,20 @@
+{
+  "documentType": "review-skill",
+  "documentVersion": 1,
+  "skillId": "plan-review",
+  "skillVersion": "1.0.0",
+  "taskType": "PLAN",
+  "purpose": "Review a caller-provided plan contract.",
+  "checks": [
+    {"checkId": "plan.scope", "description": "Review the declared scope.", "requiredEvidence": ["plan-scope"]}
+  ],
+  "requiredEvidence": [
+    {"evidenceId": "plan-scope", "description": "Scope evidence."}
+  ],
+  "capabilities": {"required": [], "recommended": []},
+  "governanceRefs": [
+    {"contractId": "PL_GPL_MA_FOUNDATION_CONTRACT_V1", "relativePath": "docs/gpl-ma/PL_GPL_MA_FOUNDATION_CONTRACT_V1.json", "schemaPaths": ["docs/gpl-ma/schemas/stop-condition.schema.json"]}
+  ],
+  "instructionsPath": "skills/plan-review/instructions.md",
+  "forbiddenOutputFields": ["execution_authorized", "formalAcceptanceDecision"]
+}

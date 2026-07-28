@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://planloop.local/review-skills/review-resolution.schema.json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["documentType", "documentVersion", "routerApiVersion", "status", "selectedSkill", "selectedProfile", "taskDetection", "languageDetection", "applicableChecks", "requiredEvidence", "requiredCapabilities", "capabilityCheckRequired", "compatibility", "governanceRefs", "findings"],
+  "properties": {
+    "documentType": {"const": "review-resolution"},
+    "documentVersion": {"const": 1},
+    "routerApiVersion": {"const": 1},
+    "status": {"enum": ["PASS", "FAIL", "BLOCKED"]},
+    "selectedSkill": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/skillRef"}]},
+    "selectedProfile": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/profileRef"}]},
+    "taskDetection": {"$ref": "#/$defs/taskDetection"},
+    "languageDetection": {"$ref": "#/$defs/languageDetection"},
+    "applicableChecks": {"type": "array", "items": {"$ref": "#/$defs/check"}},
+    "requiredEvidence": {"type": "array", "items": {"$ref": "#/$defs/evidence"}},
+    "requiredCapabilities": {"type": "array", "items": {"$ref": "#/$defs/capabilityRequirement"}},
+    "capabilityCheckRequired": {"type": "boolean"},
+    "compatibility": {"$ref": "compatibility.schema.json"},
+    "governanceRefs": {"type": "array", "items": {"$ref": "#/$defs/governanceRef"}},
+    "findings": {"type": "array", "items": {"$ref": "#/$defs/finding"}},
+    "safe_to_proceed": false,
+    "execution_authorized": false,
+    "human_approval": false,
+    "formalAcceptanceDecision": false,
+    "PM_ACCEPTED": false,
+    "PM_REJECTED": false
+  },
+  "$defs": {
+    "skillRef": {"type": "object", "additionalProperties": false, "required": ["skillId", "skillVersion"], "properties": {"skillId": {"type": "string"}, "skillVersion": {"type": "string"}}},
+    "profileRef": {"type": "object", "additionalProperties": false, "required": ["profileId", "profileVersion"], "properties": {"profileId": {"type": "string"}, "profileVersion": {"type": "string"}}},
+    "candidate": {"type": "object", "additionalProperties": false, "required": ["value", "score"], "properties": {"value": {"type": "string"}, "score": {"type": "number"}}},
+    "finding": {"type": "object", "additionalProperties": false, "required": ["code", "message", "path", "severity"], "properties": {"code": {"type": "string"}, "message": {"type": "string"}, "path": {"type": "string"}, "severity": {"enum": ["ERROR", "BLOCKED", "NOTE"]}}},
+    "taskDetection": {"type": "object", "additionalProperties": false, "required": ["status", "taskType", "skillId", "candidates", "findings"], "properties": {"status": {"enum": ["PASS", "FAIL", "BLOCKED"]}, "taskType": {"anyOf": [{"type": "null"}, {"type": "string"}]}, "skillId": {"anyOf": [{"type": "null"}, {"type": "string"}]}, "candidates": {"type": "array", "items": {"$ref": "#/$defs/candidate"}}, "findings": {"type": "array", "items": {"$ref": "#/$defs/finding"}}}},
+    "languageDetection": {"type": "object", "additionalProperties": false, "required": ["status", "language", "profileId", "candidates", "findings"], "properties": {"status": {"enum": ["PASS", "FAIL", "BLOCKED"]}, "language": {"anyOf": [{"type": "null"}, {"type": "string"}]}, "profileId": {"anyOf": [{"type": "null"}, {"type": "string"}]}, "candidates": {"type": "array", "items": {"$ref": "#/$defs/candidate"}}, "findings": {"type": "array", "items": {"$ref": "#/$defs/finding"}}}},
+    "check": {"type": "object", "additionalProperties": false, "required": ["checkId", "description", "requiredEvidence"], "properties": {"checkId": {"type": "string"}, "description": {"type": "string"}, "requiredEvidence": {"type": "array", "items": {"type": "string"}}}},
+    "evidence": {"type": "object", "additionalProperties": false, "required": ["evidenceId", "description"], "properties": {"evidenceId": {"type": "string"}, "description": {"type": "string"}}},
+    "capabilityRequirement": {"type": "object", "additionalProperties": false, "required": ["capabilityId", "necessity", "purpose", "status", "sources"], "properties": {"capabilityId": {"type": "string"}, "necessity": {"enum": ["required", "recommended"]}, "purpose": {"type": "string"}, "status": {"enum": ["AVAILABLE", "UNAVAILABLE", "UNKNOWN", "FORBIDDEN"]}, "sources": {"type": "array", "items": {"type": "string"}}}},
+    "governanceRef": {"type": "object", "additionalProperties": false, "required": ["contractId", "relativePath", "schemaPaths"], "properties": {"contractId": {"type": "string"}, "relativePath": {"type": "string"}, "schemaPaths": {"type": "array", "items": {"type": "string"}}}}
+  }
+}

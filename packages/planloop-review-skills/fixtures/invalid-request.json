@@ -1,0 +1,11 @@
+{
+  "documentType": "review-request",
+  "documentVersion": 1,
+  "targetPaths": ["/absolute/path"],
+  "taskSignals": {"tags": ["PLAN"]},
+  "repoSignals": {"manifests": [], "fileExtensions": [], "declaredLanguages": []},
+  "capabilityInventory": [
+    {"capabilityId": "ripgrep", "status": "UNKNOWN"},
+    {"capabilityId": "ripgrep", "status": "AVAILABLE"}
+  ]
+}

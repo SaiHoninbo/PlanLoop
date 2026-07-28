@@ -1,0 +1,12 @@
+{
+  "documentType": "review-profile",
+  "documentVersion": 1,
+  "profileId": "php",
+  "profileVersion": "1.0.0",
+  "language": "php",
+  "detection": {"manifestIds": ["composer-json", "phpunit"], "extensions": ["php"]},
+  "supportedSkillIds": ["repo-first-review", "plan-review", "execution-package-review", "acceptance-closeout-review", "gpl-ma-review"],
+  "capabilities": {"required": [], "recommended": [{"capabilityId": "language_server", "purpose": "Type-aware PHP symbols and references."}, {"capabilityId": "ast_grep", "purpose": "Read-only structural PHP search."}]},
+  "verificationHints": ["composer validation", "relevant PHPUnit tests", "static analysis when declared"],
+  "governanceRefs": [{"contractId": "PL_GPL_MA_FOUNDATION_CONTRACT_V1", "relativePath": "docs/gpl-ma/PL_GPL_MA_FOUNDATION_CONTRACT_V1.json", "schemaPaths": ["docs/gpl-ma/schemas/stop-condition.schema.json"]}]
+}

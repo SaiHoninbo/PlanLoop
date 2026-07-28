@@ -1,0 +1,74 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://planloop.local/review-skills/review-request.schema.json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["documentType", "documentVersion", "targetPaths", "taskSignals", "repoSignals", "capabilityInventory"],
+  "properties": {
+    "documentType": {"const": "review-request"},
+    "documentVersion": {"const": 1},
+    "targetPaths": {"type": "array", "items": {"type": "string", "minLength": 1}, "uniqueItems": true},
+    "explicitSkillId": {"type": "string", "minLength": 1},
+    "explicitTaskType": {"enum": ["REPO_FIRST", "PLAN", "EXECUTION_PACKAGE", "ACCEPTANCE_CLOSEOUT", "GPL_MA"]},
+    "explicitProfileId": {"enum": ["typescript", "php", "python", "swift", "generic"]},
+    "explicitLanguage": {"enum": ["typescript", "php", "python", "swift", "generic"]},
+    "taskSignals": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tags"],
+      "properties": {"tags": {"type": "array", "items": {"type": "string", "minLength": 1}, "uniqueItems": true}}
+    },
+    "repoSignals": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["manifests", "fileExtensions", "declaredLanguages"],
+      "properties": {
+        "manifests": {"type": "array", "items": {"$ref": "#/$defs/manifest"}},
+        "fileExtensions": {"type": "array", "items": {"$ref": "#/$defs/extension"}},
+        "declaredLanguages": {"type": "array", "items": {"$ref": "#/$defs/declared"}}
+      }
+    },
+    "capabilityInventory": {"type": "array", "items": {"$ref": "#/$defs/capabilityInventory"}},
+    "clientTarget": {"type": "string", "minLength": 1}
+  },
+  "$defs": {
+    "manifest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "manifestId", "language"],
+      "properties": {
+        "path": {"type": "string", "minLength": 1},
+        "manifestId": {"type": "string", "minLength": 1},
+        "language": {"enum": ["typescript", "php", "python", "swift", "generic"]}
+      }
+    },
+    "extension": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "extension", "language"],
+      "properties": {
+        "path": {"type": "string", "minLength": 1},
+        "extension": {"type": "string", "minLength": 1},
+        "language": {"enum": ["typescript", "php", "python", "swift", "generic"]}
+      }
+    },
+    "declared": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["language"],
+      "properties": {
+        "path": {"type": "string", "minLength": 1},
+        "language": {"enum": ["typescript", "php", "python", "swift", "generic"]}
+      }
+    },
+    "capabilityInventory": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["capabilityId", "status"],
+      "properties": {
+        "capabilityId": {"type": "string", "minLength": 1},
+        "status": {"enum": ["AVAILABLE", "UNAVAILABLE", "UNKNOWN", "FORBIDDEN"]}
+      }
+    }
+  }
+}

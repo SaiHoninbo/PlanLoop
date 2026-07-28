@@ -1,0 +1,12 @@
+{
+  "documentType": "review-profile",
+  "documentVersion": 1,
+  "profileId": "generic",
+  "profileVersion": "1.0.0",
+  "language": "generic",
+  "detection": {"manifestIds": [], "extensions": []},
+  "supportedSkillIds": ["repo-first-review", "plan-review", "execution-package-review", "acceptance-closeout-review", "gpl-ma-review"],
+  "capabilities": {"required": [], "recommended": [{"capabilityId": "ripgrep", "purpose": "Read-only generic repository discovery."}]},
+  "verificationHints": ["Use repository-declared verification commands only."],
+  "governanceRefs": [{"contractId": "PL_GPL_MA_FOUNDATION_CONTRACT_V1", "relativePath": "docs/gpl-ma/PL_GPL_MA_FOUNDATION_CONTRACT_V1.json", "schemaPaths": ["docs/gpl-ma/schemas/stop-condition.schema.json"]}]
+}

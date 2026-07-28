@@ -1,0 +1,12 @@
+{
+  "documentType": "review-profile",
+  "documentVersion": 1,
+  "profileId": "typescript",
+  "profileVersion": "1.0.0",
+  "language": "typescript",
+  "detection": {"manifestIds": ["package-json", "tsconfig"], "extensions": ["ts", "tsx"]},
+  "supportedSkillIds": ["repo-first-review", "plan-review", "execution-package-review", "acceptance-closeout-review", "gpl-ma-review"],
+  "capabilities": {"required": [], "recommended": [{"capabilityId": "language_server", "purpose": "Type-aware TypeScript symbols and references."}, {"capabilityId": "ast_grep", "purpose": "Read-only structural TypeScript search."}]},
+  "verificationHints": ["typecheck", "relevant unit tests", "package build"],
+  "governanceRefs": [{"contractId": "PL_GPL_MA_FOUNDATION_CONTRACT_V1", "relativePath": "docs/gpl-ma/PL_GPL_MA_FOUNDATION_CONTRACT_V1.json", "schemaPaths": ["docs/gpl-ma/schemas/stop-condition.schema.json"]}]
+}
