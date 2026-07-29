@@ -29,6 +29,7 @@
         <button id="conversation-tab" class="panel-tab" data-panel-tab="conversation" type="button" role="tab" aria-selected="true" aria-controls="conversation-panel">對話</button>
         <button id="settings-tab" class="panel-tab" data-panel-tab="settings" type="button" role="tab" aria-selected="false" aria-controls="settings-panel">效能設定</button>
         <button id="quick-actions-tab" class="panel-tab" data-panel-tab="quick-actions" type="button" role="tab" aria-selected="false" aria-controls="quick-actions-panel">快速鈕</button>
+        <button id="handoff-tab" class="panel-tab" data-panel-tab="handoff" type="button" role="tab" aria-selected="false" aria-controls="handoff-panel">Handoff</button>
       </nav>
 
       <section id="conversation-panel" class="panel-tab-panel conversation-panel" role="tabpanel" aria-labelledby="conversation-tab">
@@ -53,6 +54,58 @@
           </div>
           <p class="conversation-hint">顯示 ChatGPT 目前已掛載的節點；滑動後若有新節點，會自動同步。</p>
           <div id="conversation-list" class="conversation-list" role="list"></div>
+        </section>
+      </section>
+
+      <section id="handoff-panel" class="panel-tab-panel handoff-panel" role="tabpanel" aria-labelledby="handoff-tab" hidden>
+        <section class="panel-section handoff-section" aria-labelledby="handoff-heading">
+          <div class="section-heading">
+            <div>
+              <h2 id="handoff-heading" tabindex="-1">選取內容 Handoff</h2>
+              <p class="section-note">只在你按下按鈕後讀取 ChatGPT 頁面目前反白的內容；不會自動讀取完整對話。</p>
+            </div>
+            <span class="count-badge">本機</span>
+          </div>
+          <p class="handoff-boundary">預覽只留在這個面板的記憶體中，不會寫入設定、上傳、使用 cookie 或讀取網址與對話 ID。</p>
+          <button id="capture-selected-context" type="button">建立 Handoff 預覽</button>
+          <p id="handoff-status" class="status" role="status" aria-live="polite"></p>
+        </section>
+
+        <section id="handoff-preview" class="handoff-preview" aria-labelledby="handoff-preview-heading" hidden>
+          <div class="section-heading">
+            <h2 id="handoff-preview-heading">預覽與匯出</h2>
+            <button id="clear-handoff" type="button" class="text-button">清除預覽</button>
+          </div>
+          <label class="handoff-field">
+            <span>標題</span>
+            <input id="handoff-title" type="text" maxlength="160" autocomplete="off" />
+          </label>
+          <label class="handoff-field">
+            <span>目標</span>
+            <textarea id="handoff-goal" rows="3" maxlength="2000"></textarea>
+          </label>
+          <label class="handoff-field">
+            <span>選取內容 <small>（唯讀）</small></span>
+            <textarea id="handoff-selected-context" rows="10" readonly></textarea>
+          </label>
+          <label class="handoff-field">
+            <span>限制</span>
+            <textarea id="handoff-constraints" rows="3" maxlength="2000"></textarea>
+          </label>
+          <label class="handoff-field">
+            <span>預期結果</span>
+            <textarea id="handoff-expected-result" rows="3" maxlength="2000"></textarea>
+          </label>
+          <dl class="handoff-authority" aria-label="Handoff 權限邊界">
+            <div><dt>執行授權</dt><dd>false</dd></div>
+            <div><dt>檔案授權</dt><dd>false</dd></div>
+            <div><dt>Repo authority</dt><dd>false</dd></div>
+          </dl>
+          <div class="handoff-export-actions">
+            <button id="export-handoff-markdown" type="button">匯出 Markdown</button>
+            <button id="export-handoff-json" type="button" class="secondary">匯出 JSON</button>
+          </div>
+          <p class="section-note">匯出只在你主動按下按鈕時產生本機下載檔案；沒有額外下載權限。</p>
         </section>
       </section>
 

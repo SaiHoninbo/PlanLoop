@@ -10,6 +10,15 @@ import { createQuickActionId } from "../shared/quickActions.js";
 import { MAX_PINNED_MESSAGES, normalizePinnedAssistantMessages } from "../shared/quickActions.js";
 import { EXTENSION_SETTING_KEYS } from "../shared/settingsSchema.js";
 import type { ExtensionSettings } from "../shared/settingsSchema.js";
+import {
+  handoffDownloadFileName,
+  normalizeHandoffDraft,
+  renderHandoffMarkdown,
+  serializeHandoffJson,
+  type HandoffEditableField,
+  type SelectedContextHandoff,
+} from "../shared/handoffContract.js";
+import { isSelectedContextCaptureResponse } from "../shared/panelProtocol.js";
 
 const contextLabel = document.querySelector<HTMLElement>("#context-label")!;
 const pinnedCount = document.querySelector<HTMLElement>("#pinned-count")!;
@@ -20,10 +29,24 @@ const settingsForm = document.querySelector<HTMLFormElement>("#sidepanel-setting
 const conversationPanel = document.querySelector<HTMLElement>("#conversation-panel")!;
 const settingsPanel = document.querySelector<HTMLElement>("#settings-panel")!;
 const quickActionsPanel = document.querySelector<HTMLElement>("#quick-actions-panel")!;
+const handoffPanel = document.querySelector<HTMLElement>("#handoff-panel")!;
 const settingsStatus = document.querySelector<HTMLElement>("#settings-status")!;
 const quickActionsSummary = document.querySelector<HTMLElement>("#quick-actions-summary")!;
 const onboardingCard = document.querySelector<HTMLElement>("#onboarding-card")!;
 const onboardingDismiss = document.querySelector<HTMLButtonElement>("#onboarding-dismiss")!;
+const captureSelectedContextButton = document.querySelector<HTMLButtonElement>("#capture-selected-context")!;
+const handoffStatus = document.querySelector<HTMLElement>("#handoff-status")!;
+const handoffPreview = document.querySelector<HTMLElement>("#handoff-preview")!;
+const clearHandoffButton = document.querySelector<HTMLButtonElement>("#clear-handoff")!;
+const exportHandoffMarkdownButton = document.querySelector<HTMLButtonElement>("#export-handoff-markdown")!;
+const exportHandoffJsonButton = document.querySelector<HTMLButtonElement>("#export-handoff-json")!;
+const handoffFields = {
+  title: document.querySelector<HTMLInputElement>("#handoff-title")!,
+  goal: document.querySelector<HTMLTextAreaElement>("#handoff-goal")!,
+  selectedContext: document.querySelector<HTMLTextAreaElement>("#handoff-selected-context")!,
+  constraints: document.querySelector<HTMLTextAreaElement>("#handoff-constraints")!,
+  expectedResult: document.querySelector<HTMLTextAreaElement>("#handoff-expected-result")!,
+};
 
 const ONBOARDING_STORAGE_KEY = "planloopOnboardingDismissed";
 
@@ -31,12 +54,13 @@ let context: PanelContext | null = null;
 let state: SnapshotState = createEmptySnapshotState();
 let settings: ExtensionSettings = createSettingsDefaults();
 let settingsFormDirty = false;
+let handoff: SelectedContextHandoff | null = null;
 const nodeButtons = new Map<string, HTMLButtonElement>();
 const nodeByKey = new Map<string, PanelSnapshot["nodes"][number]>();
 const DISTANCE_CLASSES = ["distance-0", "distance-1", "distance-2", "distance-3", "distance-4", "distance-5", "distance-6", "distance-7", "distance-far"] as const;
 let autoFollow = true;
 let autoFollowResumeHandle: number | null = null;
-type PanelTab = "conversation" | "settings" | "quick-actions";
+type PanelTab = "conversation" | "settings" | "quick-actions" | "handoff";
 
 async function showOnboardingIfNeeded(): Promise<void> {
   try {
@@ -83,6 +107,11 @@ function setContext(next: PanelContext): boolean {
   if (changed) {
     clearConversationState();
     renderPinned();
+    if (handoff) {
+      handoff = null;
+      renderHandoffPreview();
+      handoffStatus.textContent = "目前分頁已變更，已清除舊的本機 Handoff 預覽。";
+    }
   }
   return changed;
 }
@@ -247,11 +276,84 @@ function jumpTo(edge: "earliest" | "latest"): void {
   if (node) navigate(node.nodeKey);
 }
 
+function renderHandoffPreview(): void {
+  handoffPreview.hidden = handoff === null;
+  const hasHandoff = handoff !== null;
+  exportHandoffMarkdownButton.disabled = !hasHandoff;
+  exportHandoffJsonButton.disabled = !hasHandoff;
+  clearHandoffButton.disabled = !hasHandoff;
+  if (!handoff) {
+    handoffFields.title.value = "";
+    handoffFields.goal.value = "";
+    handoffFields.selectedContext.value = "";
+    handoffFields.constraints.value = "";
+    handoffFields.expectedResult.value = "";
+    return;
+  }
+  handoffFields.title.value = handoff.title;
+  handoffFields.goal.value = handoff.goal;
+  handoffFields.selectedContext.value = handoff.selectedContext;
+  handoffFields.constraints.value = handoff.constraints;
+  handoffFields.expectedResult.value = handoff.expectedResult;
+}
+
+function updateHandoffField(field: HandoffEditableField, value: string): void {
+  if (!handoff) return;
+  try {
+    handoff = normalizeHandoffDraft({ ...handoff, [field]: value });
+  } catch (error) {
+    handoffStatus.textContent = error instanceof Error ? error.message : "Handoff 預覽更新失敗。";
+  }
+}
+
+async function captureHandoff(): Promise<void> {
+  captureSelectedContextButton.disabled = true;
+  handoffStatus.textContent = "正在讀取你目前選取的內容…";
+  try {
+    const response = await send({ type: "CAPTURE_SELECTED_CONTEXT_REQUEST" });
+    if (!isSelectedContextCaptureResponse(response)) {
+      handoffStatus.textContent = "目前無法讀取選取內容，請重新整理 ChatGPT 後再試一次。";
+      return;
+    }
+    if (!response.ok) {
+      handoffStatus.textContent = response.message;
+      return;
+    }
+    handoff = normalizeHandoffDraft({
+      selectedContext: response.text,
+      goal: "請根據選取內容提供可執行的整理與下一步。",
+    });
+    renderHandoffPreview();
+    handoffStatus.textContent = "已建立本機預覽；內容尚未儲存或上傳。";
+    handoffFields.title.focus();
+  } catch {
+    handoffStatus.textContent = "目前無法讀取選取內容，請重新整理 ChatGPT 後再試一次。";
+  } finally {
+    captureSelectedContextButton.disabled = false;
+  }
+}
+
+function downloadHandoff(format: "markdown" | "json"): void {
+  if (!handoff) return;
+  const content = format === "markdown" ? renderHandoffMarkdown(handoff) : serializeHandoffJson(handoff);
+  const extension = format === "markdown" ? "md" : "json";
+  const blob = new Blob([content], { type: format === "markdown" ? "text/markdown;charset=utf-8" : "application/json;charset=utf-8" });
+  const objectUrl = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = objectUrl;
+  anchor.download = handoffDownloadFileName(handoff, extension);
+  anchor.click();
+  anchor.remove();
+  window.setTimeout(() => URL.revokeObjectURL(objectUrl), 0);
+  handoffStatus.textContent = `已準備 ${format === "markdown" ? "Markdown" : "JSON"} 本機下載。`;
+}
+
 function setActivePanelTab(tab: PanelTab): void {
   const panels: Record<PanelTab, HTMLElement> = {
     conversation: conversationPanel,
     settings: settingsPanel,
     "quick-actions": quickActionsPanel,
+    handoff: handoffPanel,
   };
   for (const button of document.querySelectorAll<HTMLButtonElement>("[data-panel-tab]")) {
     const selected = button.dataset.panelTab === tab;
@@ -259,7 +361,7 @@ function setActivePanelTab(tab: PanelTab): void {
     button.tabIndex = selected ? 0 : -1;
   }
   conversationPanel.hidden = tab !== "conversation";
-  settingsForm.hidden = tab === "conversation";
+  settingsForm.hidden = tab === "conversation" || tab === "handoff";
   for (const [panelTab, panel] of Object.entries(panels) as [PanelTab, HTMLElement][]) {
     panel.hidden = panelTab !== tab;
   }
@@ -285,12 +387,26 @@ for (const button of document.querySelectorAll<HTMLButtonElement>("[data-panel-t
   button.addEventListener("click", () => setActivePanelTab(button.dataset.panelTabTarget as PanelTab));
 }
 setActivePanelTab("conversation");
+renderHandoffPreview();
 
 document.querySelector<HTMLButtonElement>("#jump-earliest")!.addEventListener("click", () => jumpTo("earliest"));
 document.querySelector<HTMLButtonElement>("#jump-latest")!.addEventListener("click", () => jumpTo("latest"));
 document.querySelector<HTMLButtonElement>("#clear-pins")!.addEventListener("click", () => {
   void send({ type: "CLEAR_PINS" });
 });
+captureSelectedContextButton.addEventListener("click", () => { void captureHandoff(); });
+clearHandoffButton.addEventListener("click", () => {
+  handoff = null;
+  handoffStatus.textContent = "已清除本機預覽。";
+  renderHandoffPreview();
+  captureSelectedContextButton.focus();
+});
+exportHandoffMarkdownButton.addEventListener("click", () => downloadHandoff("markdown"));
+exportHandoffJsonButton.addEventListener("click", () => downloadHandoff("json"));
+for (const [field, element] of Object.entries(handoffFields) as [HandoffEditableField | "selectedContext", HTMLInputElement | HTMLTextAreaElement][]) {
+  if (field === "selectedContext") continue;
+  element.addEventListener("input", () => updateHandoffField(field, element.value));
+}
 
 function pauseAutoFollow(): void {
   autoFollow = false;

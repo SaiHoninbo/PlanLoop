@@ -94,11 +94,11 @@ Edge 支援已由獨立 runtime selector、Edge manifest、deterministic package
 ## Future：PlanLoop handoff
 
 ```yaml
-status: deferred
-requires_separate_authorization: true
+status: implemented_verified_local_uncommitted
+requires_separate_authorization: satisfied
 ```
 
-Extension 未來可以支援 readonly handoff 到 PlanLoop workflow，但不得成為 shell executor 或 repo governance authority。
+I Lane 已加入 local-only 的使用者選取內容 Handoff 預覽與 Markdown／JSON 匯出。它只在明確按鈕操作後讀取 `window.getSelection()`，不會自動讀取完整對話，不會儲存或上傳擷取內容，也不會成為 shell executor 或 repo governance authority。
 
 ## Future：Additional Browser UI surfaces
 

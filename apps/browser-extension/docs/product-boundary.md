@@ -119,5 +119,8 @@ browser_action_popup_or_side_panel:
 - Browser handoff is not execution authorization.
 - Page context is not filesystem authorization.
 - Generic Page Capture may only use user-selected or explicitly confirmed context.
+- Selected-context Handoff reads only `window.getSelection()` after an explicit Side Panel action; it never enumerates the complete conversation or hidden DOM.
+- Handoff previews stay in Side Panel memory until the user explicitly exports Markdown or JSON through a temporary local download link.
+- Handoff payloads carry no URL, conversation ID, cookies, authentication, upload, network request, storage write, filesystem authority, or repository authority.
 - Edge compatibility must not be claimed from Chromium similarity alone.
 - 0.3.0 must retain local-only storage, stable identity fail-closed rules and tab-scoped context.

@@ -40,6 +40,7 @@ import {
   type BenchmarkInstrumentation,
   type BenchmarkPhase,
 } from "./benchmarkInstrumentation.js";
+import { captureSelectedContext } from "./selectedContextCapture.js";
 
 const lifecycle = new ConversationLifecycle();
 const NAVIGATION_REFRESH_INTERVAL_MS = 160;
@@ -835,6 +836,25 @@ if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
     }
     if (message.type === "NAVIGATE_TO_MESSAGE") {
       sendResponse({ ok: navigateToMessage(message.messageId), requestId: message.requestId });
+      return false;
+    }
+    if (message.type === "CAPTURE_SELECTED_CONTEXT") {
+      const captured = captureSelectedContext(document);
+      if (captured.ok) {
+        sendResponse({ type: "SELECTED_CONTEXT_CAPTURE_RESULT", ok: true, text: captured.text });
+      } else {
+        const messages = {
+          UNSUPPORTED_PAGE: "請在 ChatGPT 頁面選取內容後再試一次。",
+          EMPTY_SELECTION: "請先在 ChatGPT 頁面反白選取內容，再建立預覽。",
+          SELECTION_TOO_LARGE: "選取內容不可超過 50,000 字元。",
+        } as const;
+        sendResponse({
+          type: "SELECTED_CONTEXT_CAPTURE_RESULT",
+          ok: false,
+          code: captured.code,
+          message: messages[captured.code],
+        });
+      }
       return false;
     }
     if (message.type === "NAVIGATE_TO_NODE") {

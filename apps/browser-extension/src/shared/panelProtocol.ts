@@ -51,6 +51,29 @@ export type PinMutationResponse =
     }
   | { ok: false; type: "PIN_RESULT"; code: string; message: string };
 
+export type SelectedContextCaptureErrorCode =
+  | "UNSUPPORTED_PAGE"
+  | "EMPTY_SELECTION"
+  | "SELECTION_TOO_LARGE"
+  | "CAPTURE_UNAVAILABLE";
+
+export type SelectedContextCaptureResponse =
+  | { type: "SELECTED_CONTEXT_CAPTURE_RESULT"; ok: true; text: string }
+  | {
+      type: "SELECTED_CONTEXT_CAPTURE_RESULT";
+      ok: false;
+      code: SelectedContextCaptureErrorCode;
+      message: string;
+    };
+
+export function isSelectedContextCaptureResponse(value: unknown): value is SelectedContextCaptureResponse {
+  if (!value || typeof value !== "object") return false;
+  const candidate = value as { type?: unknown; ok?: unknown; text?: unknown; code?: unknown; message?: unknown };
+  if (candidate.type !== "SELECTED_CONTEXT_CAPTURE_RESULT" || typeof candidate.ok !== "boolean") return false;
+  if (candidate.ok) return typeof candidate.text === "string";
+  return typeof candidate.code === "string" && typeof candidate.message === "string";
+}
+
 export type PanelPortMessage = { type: "PANEL_PORT_READY" } | RuntimeMessage;
 
 export type RuntimeMessage =
@@ -69,6 +92,8 @@ export type RuntimeMessage =
   | { type: "NAVIGATE_TO_MESSAGE"; messageId: string; requestId?: string }
   | { type: "NAVIGATE_TO_PIN"; request: PinRequest }
   | { type: "TOGGLE_SIDE_PANEL_REQUEST" }
+  | { type: "CAPTURE_SELECTED_CONTEXT_REQUEST" }
+  | { type: "CAPTURE_SELECTED_CONTEXT" }
   | { type: "OPEN_SIDE_PANEL_REQUEST" }
   | { type: "PANEL_VISIBILITY_CHANGED"; tabId: number; open: boolean }
   | { type: "PANEL_CONTEXT"; context: PanelContext }

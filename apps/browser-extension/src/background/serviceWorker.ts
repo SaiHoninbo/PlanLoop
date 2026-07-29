@@ -6,6 +6,7 @@ import type {
   PinRequest,
   PinMutationResponse,
   RuntimeMessage,
+  SelectedContextCaptureResponse,
   ToggleSidePanelResponse,
 } from "../shared/panelProtocol.js";
 import type { PanelSnapshot } from "../shared/panelProtocol.js";
@@ -310,6 +311,31 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, sender, sendRespo
       sendResponse(sender.tab
         ? await openForTab(sender.tab)
         : { ok: false, message: "找不到目前 ChatGPT 分頁。" });
+      return;
+    }
+
+    if (message.type === "CAPTURE_SELECTED_CONTEXT_REQUEST") {
+      const tab = await activeTab(sender);
+      if (typeof tab?.id !== "number" || !isSupportedChatGptUrl(tab.url)) {
+        sendResponse({
+          type: "SELECTED_CONTEXT_CAPTURE_RESULT",
+          ok: false,
+          code: "UNSUPPORTED_PAGE",
+          message: "請在 ChatGPT 頁面選取內容後再試一次。",
+        } satisfies SelectedContextCaptureResponse);
+        return;
+      }
+      const captured = await chrome.tabs.sendMessage(tab.id, { type: "CAPTURE_SELECTED_CONTEXT" }).catch(() => undefined) as
+        | SelectedContextCaptureResponse
+        | undefined;
+      sendResponse(captured?.type === "SELECTED_CONTEXT_CAPTURE_RESULT"
+        ? captured
+        : {
+            type: "SELECTED_CONTEXT_CAPTURE_RESULT",
+            ok: false,
+            code: "CAPTURE_UNAVAILABLE",
+            message: "目前無法讀取選取內容，請重新整理 ChatGPT 後再試一次。",
+          } satisfies SelectedContextCaptureResponse);
       return;
     }
 
