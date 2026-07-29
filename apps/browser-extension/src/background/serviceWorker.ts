@@ -1,4 +1,5 @@
 import { createPinAuthority } from "./pinAuthority.js";
+import { createWorkflowStatusAuthority } from "./workflowStatusAuthority.js";
 import { createPendingNavigationStore, targetPathForConversation } from "./pendingNavigation.js";
 import { actionRoute, createPanelToggleController, createPanelToggleState, isSupportedChatGptUrl, tabSpecificSidePanelOptions } from "./panelBinding.js";
 import type {
@@ -8,9 +9,11 @@ import type {
   RuntimeMessage,
   SelectedContextCaptureResponse,
   ToggleSidePanelResponse,
+  WorkflowStatusMutationResponse,
 } from "../shared/panelProtocol.js";
 import type { PanelSnapshot } from "../shared/panelProtocol.js";
 import { normalizePinnedAssistantMessages } from "../shared/quickActions.js";
+import { WORKFLOW_STATUS_STORAGE_KEY } from "../shared/workflowStatus.js";
 
 const snapshots = new Map<number, PanelSnapshot>();
 const panelTabsByWindow = new Map<number, number>();
@@ -54,6 +57,11 @@ const pinAuthority = createPinAuthority({
   onChanged: async pins => {
     await chrome.runtime.sendMessage({ type: "PIN_CHANGED", pinned: pins }).catch(() => undefined);
   },
+});
+
+const workflowStatusAuthority = createWorkflowStatusAuthority({
+  read: async () => (await chrome.storage.local.get(WORKFLOW_STATUS_STORAGE_KEY))[WORKFLOW_STATUS_STORAGE_KEY],
+  write: async cards => { await chrome.storage.local.set({ [WORKFLOW_STATUS_STORAGE_KEY]: cards }); },
 });
 
 async function resolveTabId(sender: chrome.runtime.MessageSender): Promise<number | undefined> {
@@ -236,6 +244,12 @@ async function requestSnapshot(tabId: number): Promise<PanelSnapshot | undefined
   return snapshots.get(tabId);
 }
 
+async function publishWorkflowStatusState(): Promise<Awaited<ReturnType<typeof workflowStatusAuthority.load>>> {
+  const state = await workflowStatusAuthority.load();
+  sendToPanelConnections({ type: "WORKFLOW_STATUS_STATE", ...state });
+  return state;
+}
+
 async function attemptPendingNavigation(tabId: number, conversationKey: string): Promise<boolean> {
   const pending = await pendingNavigation.peekForContentReady(tabId, conversationKey);
   if (!pending || pendingNavigationInFlight.has(pending.requestId)) return false;
@@ -336,6 +350,52 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, sender, sendRespo
             code: "CAPTURE_UNAVAILABLE",
             message: "目前無法讀取選取內容，請重新整理 ChatGPT 後再試一次。",
           } satisfies SelectedContextCaptureResponse);
+      return;
+    }
+
+    if (message.type === "WORKFLOW_STATUS_REQUEST_LIST") {
+      const state = await workflowStatusAuthority.load();
+      sendResponse({ type: "WORKFLOW_STATUS_STATE", ...state });
+      return;
+    }
+
+    if (message.type === "WORKFLOW_STATUS_CREATE") {
+      await workflowStatusAuthority.create({ ...message.draft, sourceKind: "USER_CREATED" });
+      const state = await publishWorkflowStatusState();
+      sendResponse({ type: "WORKFLOW_STATUS_RESULT", ok: true, cards: state.cards } satisfies WorkflowStatusMutationResponse);
+      return;
+    }
+
+    if (message.type === "WORKFLOW_STATUS_CREATE_FROM_HANDOFF") {
+      await workflowStatusAuthority.createFromHandoff({
+        title: message.draft.title,
+        goal: message.draft.goal,
+        expectedResult: message.draft.expectedResult,
+        nextAction: message.draft.nextAction,
+      });
+      const state = await publishWorkflowStatusState();
+      sendResponse({ type: "WORKFLOW_STATUS_RESULT", ok: true, cards: state.cards } satisfies WorkflowStatusMutationResponse);
+      return;
+    }
+
+    if (message.type === "WORKFLOW_STATUS_UPDATE") {
+      await workflowStatusAuthority.update(message.cardId, message.patch);
+      const state = await publishWorkflowStatusState();
+      sendResponse({ type: "WORKFLOW_STATUS_RESULT", ok: true, cards: state.cards } satisfies WorkflowStatusMutationResponse);
+      return;
+    }
+
+    if (message.type === "WORKFLOW_STATUS_DELETE") {
+      await workflowStatusAuthority.remove(message.cardId);
+      const state = await publishWorkflowStatusState();
+      sendResponse({ type: "WORKFLOW_STATUS_RESULT", ok: true, cards: state.cards } satisfies WorkflowStatusMutationResponse);
+      return;
+    }
+
+    if (message.type === "WORKFLOW_STATUS_CLEAR_ALL") {
+      await workflowStatusAuthority.clear();
+      const state = await publishWorkflowStatusState();
+      sendResponse({ type: "WORKFLOW_STATUS_RESULT", ok: true, cards: state.cards } satisfies WorkflowStatusMutationResponse);
       return;
     }
 
@@ -483,6 +543,14 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, sender, sendRespo
   })().catch(error => {
     if (message.type === "SET_PIN" || message.type === "REMOVE_PIN" || message.type === "CLEAR_PINS") {
       sendResponse({ ok: false, type: "PIN_RESULT", code: "PIN_MUTATION_FAILED", message: error instanceof Error ? error.message : "收藏操作失敗，請稍後再試。" } satisfies PinMutationResponse);
+      return;
+    }
+    if (message.type === "WORKFLOW_STATUS_CREATE"
+      || message.type === "WORKFLOW_STATUS_CREATE_FROM_HANDOFF"
+      || message.type === "WORKFLOW_STATUS_UPDATE"
+      || message.type === "WORKFLOW_STATUS_DELETE"
+      || message.type === "WORKFLOW_STATUS_CLEAR_ALL") {
+      sendResponse({ type: "WORKFLOW_STATUS_RESULT", ok: false, code: "WORKFLOW_STATUS_MUTATION_FAILED", message: error instanceof Error ? error.message : "工作卡操作失敗，請稍後再試。" } satisfies WorkflowStatusMutationResponse);
       return;
     }
     sendResponse({ ok: false, error: error instanceof Error ? error.message : "runtime request failed" });

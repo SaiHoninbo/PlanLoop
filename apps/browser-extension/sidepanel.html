@@ -30,6 +30,7 @@
         <button id="settings-tab" class="panel-tab" data-panel-tab="settings" type="button" role="tab" aria-selected="false" aria-controls="settings-panel">效能設定</button>
         <button id="quick-actions-tab" class="panel-tab" data-panel-tab="quick-actions" type="button" role="tab" aria-selected="false" aria-controls="quick-actions-panel">快速鈕</button>
         <button id="handoff-tab" class="panel-tab" data-panel-tab="handoff" type="button" role="tab" aria-selected="false" aria-controls="handoff-panel">Handoff</button>
+        <button id="workflow-status-tab" class="panel-tab" data-panel-tab="workflow-status" type="button" role="tab" aria-selected="false" aria-controls="workflow-status-panel">工作狀態</button>
       </nav>
 
       <section id="conversation-panel" class="panel-tab-panel conversation-panel" role="tabpanel" aria-labelledby="conversation-tab">
@@ -102,10 +103,68 @@
             <div><dt>Repo authority</dt><dd>false</dd></div>
           </dl>
           <div class="handoff-export-actions">
+            <button id="create-workflow-card-from-handoff" type="button" class="secondary">建立工作卡</button>
             <button id="export-handoff-markdown" type="button">匯出 Markdown</button>
             <button id="export-handoff-json" type="button" class="secondary">匯出 JSON</button>
           </div>
           <p class="section-note">匯出只在你主動按下按鈕時產生本機下載檔案；沒有額外下載權限。</p>
+        </section>
+      </section>
+
+      <section id="workflow-status-panel" class="panel-tab-panel workflow-status-panel" role="tabpanel" aria-labelledby="workflow-status-tab" hidden>
+        <section class="panel-section workflow-status-section" aria-labelledby="workflow-status-heading">
+          <div class="section-heading">
+            <div>
+              <h2 id="workflow-status-heading" tabindex="-1">工作狀態</h2>
+              <p class="section-note">建立你自己的本機工作卡，手動記錄目前進度。</p>
+            </div>
+            <span id="workflow-status-count" class="count-badge">0 / 100</span>
+          </div>
+          <p class="workflow-status-boundary">此狀態是本機手動註記，不代表 Codex、Repo 或 PlanLoop Cloud 的實際執行狀態。</p>
+          <div class="workflow-status-toolbar">
+            <button id="create-workflow-card" type="button">建立工作卡</button>
+            <button id="create-workflow-card-from-handoff-panel" type="button" class="secondary">從目前 Handoff 建立</button>
+            <button id="clear-workflow-cards" type="button" class="text-button">清除全部</button>
+          </div>
+          <p id="workflow-status-status" class="status" role="status" aria-live="polite"></p>
+          <div id="workflow-status-empty" class="empty-state">目前尚無工作卡。你可以建立一張本機工作卡。</div>
+          <div id="workflow-status-list" class="workflow-status-list" role="list"></div>
+
+          <form id="workflow-card-form" class="workflow-card-form" hidden>
+            <div class="section-heading">
+              <h3 id="workflow-card-form-heading">建立工作卡</h3>
+              <span class="count-badge">本機</span>
+            </div>
+            <label class="workflow-field">
+              <span>標題</span>
+              <input id="workflow-card-title" type="text" maxlength="120" required autocomplete="off" />
+            </label>
+            <label class="workflow-field">
+              <span>目標</span>
+              <textarea id="workflow-card-goal" rows="3" maxlength="2000"></textarea>
+            </label>
+            <label class="workflow-field">
+              <span>狀態</span>
+              <select id="workflow-card-status">
+                <option value="PLANNED">PLANNED</option>
+                <option value="ACTIVE">ACTIVE</option>
+                <option value="BLOCKED">BLOCKED</option>
+                <option value="DONE">DONE</option>
+              </select>
+            </label>
+            <label id="workflow-card-blocker-field" class="workflow-field" hidden>
+              <span>阻塞原因</span>
+              <textarea id="workflow-card-blocker" rows="3" maxlength="1000"></textarea>
+            </label>
+            <label class="workflow-field">
+              <span>下一步</span>
+              <textarea id="workflow-card-next-action" rows="3" maxlength="1000"></textarea>
+            </label>
+            <div class="workflow-card-form-actions">
+              <button type="submit" id="save-workflow-card">儲存工作卡</button>
+              <button type="button" id="cancel-workflow-card" class="secondary">取消</button>
+            </div>
+          </form>
         </section>
       </section>
 

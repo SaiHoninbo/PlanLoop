@@ -100,6 +100,17 @@ requires_separate_authorization: satisfied
 
 I Lane 已加入 local-only 的使用者選取內容 Handoff 預覽與 Markdown／JSON 匯出。它只在明確按鈕操作後讀取 `window.getSelection()`，不會自動讀取完整對話，不會儲存或上傳擷取內容，也不會成為 shell executor 或 repo governance authority。
 
+## Future：Local Workflow Status Board
+
+```yaml
+status: closed_pass_local_uncommitted
+requires_separate_authorization: satisfied
+storage: chrome.storage.local_only
+authority: user_local_annotation_only
+```
+
+K Lane adds an independent Side Panel 「工作狀態」 tab for user-created workflow cards with manual `PLANNED`、`ACTIVE`、`BLOCKED`、`DONE` statuses. Cards do not represent Codex、Repo、PlanLoop Cloud or MCP state. Handoff conversion requires an explicit user action and excludes raw `selectedContext`; no background inference, sync, upload, dependency expansion, or permission expansion is included.
+
 ## Future：Additional Browser UI surfaces
 
 ```yaml

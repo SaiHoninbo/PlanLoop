@@ -18,7 +18,14 @@ import {
   type HandoffEditableField,
   type SelectedContextHandoff,
 } from "../shared/handoffContract.js";
-import { isSelectedContextCaptureResponse } from "../shared/panelProtocol.js";
+import { isSelectedContextCaptureResponse, isWorkflowStatusMutationResponse, isWorkflowStatusStateMessage } from "../shared/panelProtocol.js";
+import {
+  type WorkflowStatus,
+  type WorkflowStatusCard,
+  type WorkflowStatusCardPatch,
+} from "../shared/workflowStatus.js";
+
+const MAX_WORKFLOW_STATUS_CARDS = 100;
 
 const contextLabel = document.querySelector<HTMLElement>("#context-label")!;
 const pinnedCount = document.querySelector<HTMLElement>("#pinned-count")!;
@@ -40,6 +47,24 @@ const handoffPreview = document.querySelector<HTMLElement>("#handoff-preview")!;
 const clearHandoffButton = document.querySelector<HTMLButtonElement>("#clear-handoff")!;
 const exportHandoffMarkdownButton = document.querySelector<HTMLButtonElement>("#export-handoff-markdown")!;
 const exportHandoffJsonButton = document.querySelector<HTMLButtonElement>("#export-handoff-json")!;
+const createWorkflowCardFromHandoffButton = document.querySelector<HTMLButtonElement>("#create-workflow-card-from-handoff")!;
+const workflowStatusPanel = document.querySelector<HTMLElement>("#workflow-status-panel")!;
+const workflowStatusCount = document.querySelector<HTMLElement>("#workflow-status-count")!;
+const workflowStatusStatus = document.querySelector<HTMLElement>("#workflow-status-status")!;
+const workflowStatusEmpty = document.querySelector<HTMLElement>("#workflow-status-empty")!;
+const workflowStatusList = document.querySelector<HTMLElement>("#workflow-status-list")!;
+const createWorkflowCardButton = document.querySelector<HTMLButtonElement>("#create-workflow-card")!;
+const createWorkflowCardFromHandoffPanelButton = document.querySelector<HTMLButtonElement>("#create-workflow-card-from-handoff-panel")!;
+const clearWorkflowCardsButton = document.querySelector<HTMLButtonElement>("#clear-workflow-cards")!;
+const workflowCardForm = document.querySelector<HTMLFormElement>("#workflow-card-form")!;
+const workflowCardFormHeading = document.querySelector<HTMLElement>("#workflow-card-form-heading")!;
+const workflowCardTitle = document.querySelector<HTMLInputElement>("#workflow-card-title")!;
+const workflowCardGoal = document.querySelector<HTMLTextAreaElement>("#workflow-card-goal")!;
+const workflowCardStatus = document.querySelector<HTMLSelectElement>("#workflow-card-status")!;
+const workflowCardBlockerField = document.querySelector<HTMLElement>("#workflow-card-blocker-field")!;
+const workflowCardBlocker = document.querySelector<HTMLTextAreaElement>("#workflow-card-blocker")!;
+const workflowCardNextAction = document.querySelector<HTMLTextAreaElement>("#workflow-card-next-action")!;
+const cancelWorkflowCardButton = document.querySelector<HTMLButtonElement>("#cancel-workflow-card")!;
 const handoffFields = {
   title: document.querySelector<HTMLInputElement>("#handoff-title")!,
   goal: document.querySelector<HTMLTextAreaElement>("#handoff-goal")!,
@@ -55,12 +80,15 @@ let state: SnapshotState = createEmptySnapshotState();
 let settings: ExtensionSettings = createSettingsDefaults();
 let settingsFormDirty = false;
 let handoff: SelectedContextHandoff | null = null;
+let workflowCards: WorkflowStatusCard[] = [];
+let workflowEditorMode: "create" | "edit" | "handoff" | null = null;
+let workflowEditingCardId: string | null = null;
 const nodeButtons = new Map<string, HTMLButtonElement>();
 const nodeByKey = new Map<string, PanelSnapshot["nodes"][number]>();
 const DISTANCE_CLASSES = ["distance-0", "distance-1", "distance-2", "distance-3", "distance-4", "distance-5", "distance-6", "distance-7", "distance-far"] as const;
 let autoFollow = true;
 let autoFollowResumeHandle: number | null = null;
-type PanelTab = "conversation" | "settings" | "quick-actions" | "handoff";
+type PanelTab = "conversation" | "settings" | "quick-actions" | "handoff" | "workflow-status";
 
 async function showOnboardingIfNeeded(): Promise<void> {
   try {
@@ -242,6 +270,7 @@ function renderSettingsSurface(): void {
 function render(): void {
   renderNodes();
   renderSettingsSurface();
+  renderWorkflowCards();
 }
 
 function applySnapshot(snapshot: PanelSnapshot): boolean {
@@ -282,12 +311,14 @@ function renderHandoffPreview(): void {
   exportHandoffMarkdownButton.disabled = !hasHandoff;
   exportHandoffJsonButton.disabled = !hasHandoff;
   clearHandoffButton.disabled = !hasHandoff;
+  createWorkflowCardFromHandoffButton.disabled = !hasHandoff;
   if (!handoff) {
     handoffFields.title.value = "";
     handoffFields.goal.value = "";
     handoffFields.selectedContext.value = "";
     handoffFields.constraints.value = "";
     handoffFields.expectedResult.value = "";
+    renderWorkflowCards();
     return;
   }
   handoffFields.title.value = handoff.title;
@@ -295,6 +326,7 @@ function renderHandoffPreview(): void {
   handoffFields.selectedContext.value = handoff.selectedContext;
   handoffFields.constraints.value = handoff.constraints;
   handoffFields.expectedResult.value = handoff.expectedResult;
+  renderWorkflowCards();
 }
 
 function updateHandoffField(field: HandoffEditableField, value: string): void {
@@ -348,12 +380,212 @@ function downloadHandoff(format: "markdown" | "json"): void {
   handoffStatus.textContent = `已準備 ${format === "markdown" ? "Markdown" : "JSON"} 本機下載。`;
 }
 
+function formatWorkflowUpdatedAt(value: string): string {
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? "更新時間未知" : `更新：${new Intl.DateTimeFormat("zh-TW", { dateStyle: "short", timeStyle: "short" }).format(date)}`;
+}
+
+function renderWorkflowEditor(): void {
+  workflowCardForm.hidden = workflowEditorMode === null;
+  if (!workflowEditorMode) return;
+  workflowCardFormHeading.textContent = workflowEditorMode === "edit" ? "編輯工作卡" : "建立工作卡";
+  const blocked = workflowCardStatus.value === "BLOCKED";
+  workflowCardBlockerField.hidden = !blocked;
+  workflowCardBlocker.required = blocked;
+}
+
+function renderWorkflowCards(): void {
+  workflowStatusCount.textContent = `${workflowCards.length} / ${MAX_WORKFLOW_STATUS_CARDS}`;
+  workflowStatusEmpty.hidden = workflowCards.length > 0;
+  clearWorkflowCardsButton.disabled = workflowCards.length === 0;
+  createWorkflowCardFromHandoffPanelButton.disabled = handoff === null;
+  createWorkflowCardFromHandoffButton.disabled = handoff === null;
+  workflowStatusList.replaceChildren(...workflowCards.map(card => {
+    const article = document.createElement("article");
+    article.className = "workflow-status-card";
+    article.dataset.workflowCardId = card.id;
+    article.setAttribute("role", "listitem");
+
+    const header = document.createElement("div");
+    header.className = "workflow-status-card-header";
+    const title = document.createElement("h3");
+    title.textContent = card.title;
+    const status = document.createElement("span");
+    status.className = "count-badge";
+    status.textContent = card.status;
+    header.append(title, status);
+
+    const meta = document.createElement("div");
+    meta.className = "workflow-status-meta";
+    const source = document.createElement("span");
+    source.textContent = card.sourceKind === "HANDOFF_DRAFT" ? "來源：Handoff 草稿" : "來源：本機建立";
+    const updated = document.createElement("span");
+    updated.textContent = formatWorkflowUpdatedAt(card.updatedAt);
+    meta.append(source, updated);
+
+    const details = document.createElement("div");
+    details.className = "workflow-status-detail";
+    if (card.goal) {
+      const goal = document.createElement("p");
+      goal.textContent = `目標：${card.goal}`;
+      details.append(goal);
+    }
+    if (card.nextAction) {
+      const nextAction = document.createElement("p");
+      nextAction.textContent = `下一步：${card.nextAction}`;
+      details.append(nextAction);
+    }
+    if (card.blocker) {
+      const blocker = document.createElement("p");
+      blocker.className = "workflow-status-blocker";
+      blocker.textContent = `阻塞：${card.blocker}`;
+      details.append(blocker);
+    }
+
+    const actions = document.createElement("div");
+    actions.className = "workflow-status-card-actions";
+    const edit = document.createElement("button");
+    edit.type = "button";
+    edit.className = "secondary";
+    edit.textContent = "編輯";
+    edit.addEventListener("click", () => openWorkflowEditor("edit", card));
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "secondary";
+    remove.textContent = "刪除";
+    remove.addEventListener("click", () => {
+      if (!window.confirm(`確定刪除工作卡「${card.title}」嗎？`)) return;
+      void deleteWorkflowCard(card.id);
+    });
+    actions.append(edit, remove);
+    article.append(header, meta, details, actions);
+    return article;
+  }));
+  renderWorkflowEditor();
+}
+
+function openWorkflowEditor(mode: "create" | "edit" | "handoff", card?: WorkflowStatusCard): void {
+  if (mode === "handoff" && !handoff) {
+    workflowStatusStatus.textContent = "請先建立 Handoff 預覽。";
+    return;
+  }
+  workflowEditorMode = mode;
+  workflowEditingCardId = mode === "edit" ? card?.id ?? null : null;
+  if (mode === "edit" && card) {
+    workflowCardTitle.value = card.title;
+    workflowCardGoal.value = card.goal;
+    workflowCardStatus.value = card.status;
+    workflowCardBlocker.value = card.blocker;
+    workflowCardNextAction.value = card.nextAction;
+  } else if (mode === "handoff" && handoff) {
+    workflowCardTitle.value = handoff.title;
+    workflowCardGoal.value = [handoff.goal, handoff.expectedResult].filter(Boolean).join("\n\n");
+    workflowCardStatus.value = "PLANNED";
+    workflowCardBlocker.value = "";
+    workflowCardNextAction.value = "";
+  } else {
+    workflowCardTitle.value = "";
+    workflowCardGoal.value = "";
+    workflowCardStatus.value = "PLANNED";
+    workflowCardBlocker.value = "";
+    workflowCardNextAction.value = "";
+  }
+  renderWorkflowEditor();
+  workflowCardTitle.focus();
+}
+
+function closeWorkflowEditor(): void {
+  workflowEditorMode = null;
+  workflowEditingCardId = null;
+  renderWorkflowEditor();
+}
+
+function applyWorkflowCards(next: WorkflowStatusCard[], message = ""): void {
+  workflowCards = next;
+  if (message) workflowStatusStatus.textContent = message;
+  renderWorkflowCards();
+}
+
+async function loadWorkflowCards(): Promise<void> {
+  const response = await send({ type: "WORKFLOW_STATUS_REQUEST_LIST" });
+  if (!isWorkflowStatusStateMessage(response)) return;
+  applyWorkflowCards(response.cards, response.invalidCount > 0 ? `已忽略 ${response.invalidCount} 筆無效工作卡資料；其他卡片保留。` : "");
+}
+
+async function saveWorkflowCard(event: SubmitEvent): Promise<void> {
+  event.preventDefault();
+  if (!workflowEditorMode) return;
+  const status = workflowCardStatus.value as WorkflowStatus;
+  const patch: WorkflowStatusCardPatch = {
+    title: workflowCardTitle.value,
+    goal: workflowCardGoal.value,
+    nextAction: workflowCardNextAction.value,
+    status,
+    blocker: workflowCardBlocker.value,
+  };
+  try {
+    const response = workflowEditorMode === "edit" && workflowEditingCardId
+      ? await send({ type: "WORKFLOW_STATUS_UPDATE", cardId: workflowEditingCardId, patch })
+      : workflowEditorMode === "handoff" && handoff
+        ? await send({
+            type: "WORKFLOW_STATUS_CREATE_FROM_HANDOFF",
+            draft: { title: workflowCardTitle.value, goal: workflowCardGoal.value, expectedResult: "", nextAction: workflowCardNextAction.value },
+          })
+        : await send({
+            type: "WORKFLOW_STATUS_CREATE",
+            draft: {
+              title: workflowCardTitle.value,
+              goal: workflowCardGoal.value,
+              nextAction: workflowCardNextAction.value,
+              status,
+              blocker: workflowCardBlocker.value,
+            },
+          });
+    if (!isWorkflowStatusMutationResponse(response)) throw new Error("工作卡回應格式無效。");
+    if (!response.ok) throw new Error(response.message);
+    closeWorkflowEditor();
+    applyWorkflowCards(response.cards, "工作卡已儲存；內容只保存在本機。");
+  } catch (error) {
+    workflowStatusStatus.textContent = error instanceof Error ? error.message : "工作卡儲存失敗。";
+  }
+}
+
+async function deleteWorkflowCard(cardId: string): Promise<void> {
+  const response = await send({ type: "WORKFLOW_STATUS_DELETE", cardId });
+  if (!isWorkflowStatusMutationResponse(response)) {
+    workflowStatusStatus.textContent = "工作卡刪除失敗，請稍後再試。";
+    return;
+  }
+  if (!response.ok) {
+    workflowStatusStatus.textContent = response.message;
+    return;
+  }
+  if (workflowEditingCardId === cardId) closeWorkflowEditor();
+  applyWorkflowCards(response.cards, "工作卡已刪除。");
+}
+
+async function clearWorkflowCards(): Promise<void> {
+  if (workflowCards.length === 0 || !window.confirm("確定清除全部本機工作卡嗎？此動作無法復原。")) return;
+  const response = await send({ type: "WORKFLOW_STATUS_CLEAR_ALL" });
+  if (!isWorkflowStatusMutationResponse(response)) {
+    workflowStatusStatus.textContent = "清除工作卡失敗，請稍後再試。";
+    return;
+  }
+  if (!response.ok) {
+    workflowStatusStatus.textContent = response.message;
+    return;
+  }
+  closeWorkflowEditor();
+  applyWorkflowCards(response.cards, "已清除全部本機工作卡。");
+}
+
 function setActivePanelTab(tab: PanelTab): void {
   const panels: Record<PanelTab, HTMLElement> = {
     conversation: conversationPanel,
     settings: settingsPanel,
     "quick-actions": quickActionsPanel,
     handoff: handoffPanel,
+    "workflow-status": workflowStatusPanel,
   };
   for (const button of document.querySelectorAll<HTMLButtonElement>("[data-panel-tab]")) {
     const selected = button.dataset.panelTab === tab;
@@ -361,7 +593,7 @@ function setActivePanelTab(tab: PanelTab): void {
     button.tabIndex = selected ? 0 : -1;
   }
   conversationPanel.hidden = tab !== "conversation";
-  settingsForm.hidden = tab === "conversation" || tab === "handoff";
+  settingsForm.hidden = tab === "conversation" || tab === "handoff" || tab === "workflow-status";
   for (const [panelTab, panel] of Object.entries(panels) as [PanelTab, HTMLElement][]) {
     panel.hidden = panelTab !== tab;
   }
@@ -403,6 +635,19 @@ clearHandoffButton.addEventListener("click", () => {
 });
 exportHandoffMarkdownButton.addEventListener("click", () => downloadHandoff("markdown"));
 exportHandoffJsonButton.addEventListener("click", () => downloadHandoff("json"));
+createWorkflowCardFromHandoffButton.addEventListener("click", () => {
+  openWorkflowEditor("handoff");
+  setActivePanelTab("workflow-status");
+});
+createWorkflowCardButton.addEventListener("click", () => openWorkflowEditor("create"));
+createWorkflowCardFromHandoffPanelButton.addEventListener("click", () => {
+  openWorkflowEditor("handoff");
+  setActivePanelTab("workflow-status");
+});
+clearWorkflowCardsButton.addEventListener("click", () => { void clearWorkflowCards(); });
+cancelWorkflowCardButton.addEventListener("click", closeWorkflowEditor);
+workflowCardForm.addEventListener("submit", event => { void saveWorkflowCard(event); });
+workflowCardStatus.addEventListener("change", renderWorkflowEditor);
 for (const [field, element] of Object.entries(handoffFields) as [HandoffEditableField | "selectedContext", HTMLInputElement | HTMLTextAreaElement][]) {
   if (field === "selectedContext") continue;
   element.addEventListener("input", () => updateHandoffField(field, element.value));
@@ -544,6 +789,10 @@ function handlePanelRuntimeMessage(message: RuntimeMessage): void {
   if (message.type === "PIN_CHANGED") {
     state = { ...state, pinned: message.pinned };
     renderPinned();
+    return;
+  }
+  if (isWorkflowStatusStateMessage(message)) {
+    applyWorkflowCards(message.cards, message.invalidCount > 0 ? `已忽略 ${message.invalidCount} 筆無效工作卡資料；其他卡片保留。` : "");
   }
 }
 
@@ -579,6 +828,7 @@ void loadSharedSettings(createChromeLocalSettingsStorage()).then(next => {
   return send({ type: "PANEL_READY" });
 }).then(response => {
   applyPanelResponse(response);
+  void loadWorkflowCards();
 });
 
 void showOnboardingIfNeeded();
