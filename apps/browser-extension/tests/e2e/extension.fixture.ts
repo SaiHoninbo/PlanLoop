@@ -13,11 +13,14 @@ export const test = base.extend<Fixtures>({
   extensionContext: async ({}, use, testInfo) => {
     const userData = path.join("test-results", `profile-${testInfo.workerIndex}-${Date.now()}`);
     const extension = path.resolve("dist");
-    const context = await chromium.launchPersistentContext(userData, {
-      ...createExtensionLaunchOptions(extension),
-    });
-    await use(context);
-    await context.close();
+    let context: BrowserContext | undefined;
+    try {
+      context = await chromium.launchPersistentContext(userData, createExtensionLaunchOptions(extension));
+      await use(context);
+    } finally {
+      try { await context?.close(); }
+      finally { await fs.rm(userData, { recursive: true, force: true }).catch(() => undefined); }
+    }
   },
   chatPage: async ({ extensionContext }, use) => {
     const page = extensionContext.pages()[0] ?? await extensionContext.newPage();

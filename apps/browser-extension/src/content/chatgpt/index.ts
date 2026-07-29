@@ -4,7 +4,8 @@ import { inspectSelectorHealth, SELECTORS } from "./selectorContract.js";
 import { buildMessageIndex, collapsibleMessages, COLLAPSED_ATTRIBUTE } from "./messageIndex.js";
 import { collapseMessages, type CollapseSession } from "./safeCollapse.js";
 import { ConversationLifecycle } from "./conversationLifecycle.js";
-import { setDiagnosticMarker } from "./diagnosticMarker.js";
+import { clearOptionalDiagnosticMarkerDetails, setDiagnosticMarker } from "./diagnosticMarker.js";
+import { updateRestoreControlCount } from "./restoreControl.js";
 import { buildConversationNavigationIndex, type ConversationNavigationIndex } from "./navigationIndex.js";
 import { createConversationRail, type ConversationRailHandle } from "./conversationRail.js";
 import { createFloatingLogo, type FloatingLogoHandle } from "./floatingLogo.js";
@@ -39,6 +40,7 @@ import {
   type BenchmarkInstrumentation,
   type BenchmarkPhase,
 } from "./benchmarkInstrumentation.js";
+import { captureSelectedContext } from "./selectedContextCapture.js";
 
 const lifecycle = new ConversationLifecycle();
 const NAVIGATION_REFRESH_INTERVAL_MS = 160;
@@ -67,6 +69,7 @@ let contentReadySent = false;
 let floatingLogo: FloatingLogoHandle | null = null;
 let conversationRail: ConversationRailHandle | null = null;
 let routeObserverCleanup: (() => void) | null = null;
+let failOpenStatusShown = false;
 
 function createContentRuntimeId(): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") return crypto.randomUUID();
@@ -113,6 +116,19 @@ function showTransientStatus(message: string, tone: "info" | "error" = "info"): 
     status!.hidden = true;
     transientStatusHandle = null;
   }, 3200);
+}
+
+function showFailOpenStatus(): void {
+  if (failOpenStatusShown) return;
+  failOpenStatusShown = true;
+  showTransientStatus("PlanLoop 暫時無法確認 ChatGPT 對話結構，因此沒有隱藏任何內容。你仍可正常使用 ChatGPT；稍後重新整理即可再試。");
+}
+
+function updateVisibleRestoreCount(): void {
+  updateRestoreControlCount(
+    document,
+    document.querySelectorAll(`[${COLLAPSED_ATTRIBUTE}="true"]`).length,
+  );
 }
 
 function runtimeEnabled(): boolean {
@@ -537,8 +553,11 @@ function settleScrollPhase(): void {
 }
 
 function markState(code: Parameters<typeof setDiagnosticMarker>[1]): void {
-  const marker = setDiagnosticMarker(document, code);
-  if (!extensionSettings.diagnosticsEnabled) return;
+  const marker = setDiagnosticMarker(document, code, extensionSettings.diagnosticsEnabled);
+  if (!extensionSettings.diagnosticsEnabled) {
+    clearOptionalDiagnosticMarkerDetails(marker);
+    return;
+  }
   marker.dataset.planloopObserverCallbacks = String(observerCallbackCount);
   marker.dataset.planloopObserverWorkMs = String(Math.round(observerWorkTotalMs * 100) / 100);
   marker.dataset.planloopLastReconcileMs = String(Math.round(lastReconcileDurationMs * 100) / 100);
@@ -553,6 +572,7 @@ function reconcile(): void {
   const startedAt = performance.now();
   const health = inspectSelectorHealth(document);
   if (health.health !== "HEALTHY" || !health.root) {
+    showFailOpenStatus();
     markState("FAIL_OPEN_SELECTOR_UNHEALTHY");
     closeBootstrap();
     return;
@@ -593,12 +613,14 @@ function reconcile(): void {
     return;
   }
   if (session?.controls.some(control => control.host.isConnected)) {
+    updateVisibleRestoreCount();
     closeBootstrap();
     return;
   }
   session = null;
   const index = buildMessageIndex(health.messages);
   if (!index.ok) {
+    showFailOpenStatus();
     markState("FAIL_OPEN_SELECTOR_UNHEALTHY");
     closeBootstrap();
     return;
@@ -620,7 +642,9 @@ function reconcile(): void {
     lifecycle.latchRestore(identity);
     markState("RESTORED");
   });
+  updateVisibleRestoreCount();
   if (benchmarkRun?.condition === "retained_40_current_strategy") benchmarkRun.recorder.endPhase("initial_collapse");
+  if (!session) showFailOpenStatus();
   markState(session ? "ACTIVE" : "FAIL_OPEN_NO_SAFE_FOCUS_TARGET");
   lastReconcileDurationMs = performance.now() - startedAt;
   observerWorkTotalMs += lastReconcileDurationMs;
@@ -790,6 +814,7 @@ function navigateToMessage(messageId: string): boolean {
     if (!session) return false;
     const reveal = session?.revealMessageForNavigation(messageId);
     if (reveal !== "REVEALED" && reveal !== "NOT_COLLAPSED") return false;
+    updateVisibleRestoreCount();
   }
   requestAnimationFrame(() => target.scrollIntoView({
     behavior: window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
@@ -811,6 +836,25 @@ if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
     }
     if (message.type === "NAVIGATE_TO_MESSAGE") {
       sendResponse({ ok: navigateToMessage(message.messageId), requestId: message.requestId });
+      return false;
+    }
+    if (message.type === "CAPTURE_SELECTED_CONTEXT") {
+      const captured = captureSelectedContext(document);
+      if (captured.ok) {
+        sendResponse({ type: "SELECTED_CONTEXT_CAPTURE_RESULT", ok: true, text: captured.text });
+      } else {
+        const messages = {
+          UNSUPPORTED_PAGE: "請在 ChatGPT 頁面選取內容後再試一次。",
+          EMPTY_SELECTION: "請先在 ChatGPT 頁面反白選取內容，再建立預覽。",
+          SELECTION_TOO_LARGE: "選取內容不可超過 50,000 字元。",
+        } as const;
+        sendResponse({
+          type: "SELECTED_CONTEXT_CAPTURE_RESULT",
+          ok: false,
+          code: captured.code,
+          message: messages[captured.code],
+        });
+      }
       return false;
     }
     if (message.type === "NAVIGATE_TO_NODE") {
