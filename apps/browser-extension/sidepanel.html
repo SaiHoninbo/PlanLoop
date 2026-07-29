@@ -15,6 +15,16 @@
         </div>
       </header>
 
+      <section id="onboarding-card" class="onboarding-card" role="dialog" aria-labelledby="onboarding-heading" aria-describedby="onboarding-description" hidden>
+        <div class="section-heading">
+          <h2 id="onboarding-heading">先了解 PlanLoop</h2>
+          <span class="count-badge">首次使用</span>
+        </div>
+        <p id="onboarding-description" class="section-note">PlanLoop 只在目前瀏覽器中運作。對話內容不會上傳，設定只保存在瀏覽器本機；不建立帳號、不使用 cookie，也不進行背景收集。</p>
+        <button id="onboarding-dismiss" type="button">知道了</button>
+      </section>
+      <p id="privacy-note" class="privacy-note">本機隱私：對話內容不會上傳；設定只存在瀏覽器本機。PlanLoop 不建立帳號、不使用 cookie，也不進行背景收集。</p>
+
       <nav class="panel-tabs" role="tablist" aria-label="PlanLoop 功能頁籤">
         <button id="conversation-tab" class="panel-tab" data-panel-tab="conversation" type="button" role="tab" aria-selected="true" aria-controls="conversation-panel">對話</button>
         <button id="settings-tab" class="panel-tab" data-panel-tab="settings" type="button" role="tab" aria-selected="false" aria-controls="settings-panel">效能設定</button>
@@ -88,10 +98,14 @@
               <input id="safeCollapseEnabled" name="safeCollapseEnabled" type="checkbox" />
               <span><strong>啟用安全折疊</strong><small>關閉後不會折疊訊息；重新整理 ChatGPT 分頁後生效。</small></span>
             </label>
-            <label class="check-row">
-              <input id="diagnosticsEnabled" name="diagnosticsEnabled" type="checkbox" />
-              <span><strong>開啟診斷資訊</strong><small>在頁面診斷 marker 中記錄 observer 次數與耗時。</small></span>
-            </label>
+            <details id="optional-diagnostics" class="optional-diagnostics">
+              <summary>選用診斷資訊（預設關閉）</summary>
+              <p class="section-note">只有你主動開啟時，頁面 marker 才會加入 observer 次數、耗時與設定資訊；不會傳送或收集對話內容。</p>
+              <label class="check-row">
+                <input id="diagnosticsEnabled" name="diagnosticsEnabled" type="checkbox" />
+                <span><strong>開啟診斷資訊</strong><small>需要排查問題時才啟用。</small></span>
+              </label>
+            </details>
             <label class="setting-row">
               <span>
                 <strong>稍後查看預覽長度</strong>

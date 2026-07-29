@@ -1,5 +1,51 @@
 import { expect, test } from "./extension.fixture.js";
 
+test("shows first-use onboarding once and keeps local privacy copy visible", async ({ extensionContext, loadFixture }) => {
+  await loadFixture("short.html", "/c/onboarding");
+  const worker = extensionContext.serviceWorkers()[0] ?? await extensionContext.waitForEvent("serviceworker");
+  const extensionId = new URL(worker.url()).hostname;
+  const panel = await extensionContext.newPage();
+  await panel.goto(`chrome-extension://${extensionId}/sidepanel.html`);
+  await expect(panel.locator("#onboarding-card")).toBeVisible();
+  await expect(panel.locator("#privacy-note")).toContainText("對話內容不會上傳");
+  await panel.locator("#onboarding-dismiss").click();
+  await expect(panel.locator("#onboarding-card")).toBeHidden();
+  await panel.reload();
+  await expect(panel.locator("#onboarding-card")).toBeHidden();
+  await panel.close();
+});
+
+test("supports keyboard tab navigation and keeps optional diagnostics closed", async ({ extensionContext, loadFixture }) => {
+  await loadFixture("short.html", "/c/accessibility");
+  const worker = extensionContext.serviceWorkers()[0] ?? await extensionContext.waitForEvent("serviceworker");
+  const extensionId = new URL(worker.url()).hostname;
+  const panel = await extensionContext.newPage();
+  await panel.goto(`chrome-extension://${extensionId}/sidepanel.html`);
+  await panel.locator("#onboarding-dismiss").click();
+  const conversationTab = panel.locator("#conversation-tab");
+  await conversationTab.focus();
+  await conversationTab.press("ArrowRight");
+  await expect(panel.locator("#settings-tab")).toHaveAttribute("aria-selected", "true");
+  await expect(panel.locator("#optional-diagnostics")).not.toHaveAttribute("open", "true");
+  await expect(panel.locator("#diagnosticsEnabled")).toBeHidden();
+  await panel.close();
+});
+
+test("shows actual collapsed count and confirms restore without mutating on cancel", async ({ loadFixture }) => {
+  const page = await loadFixture("long-300plus.html", "/c/restore-confirmation");
+  await expect(page.locator('[data-planloop-companion-collapsed-v1="true"]')).toHaveCount(300);
+  const control = page.locator("[data-planloop-companion-restore-control-v1]");
+  await expect(control).toContainText("300");
+  await control.getByRole("button", { name: "開啟恢復確認" }).click();
+  await expect(page.locator("[role='alertdialog']")).toBeVisible();
+  await page.getByRole("button", { name: "取消" }).click();
+  await expect(page.locator("[role='alertdialog']")).toHaveCount(0);
+  await expect(page.locator('[data-planloop-companion-collapsed-v1="true"]')).toHaveCount(300);
+  await control.getByRole("button", { name: "開啟恢復確認" }).click();
+  await page.getByRole("button", { name: "恢復全部" }).last().click();
+  await expect(page.locator('[data-planloop-companion-collapsed-v1="true"]')).toHaveCount(0);
+});
+
 test("loads the MV3 background runtime for Side Panel routing", async ({ extensionContext }) => {
   const worker = extensionContext.serviceWorkers()[0] ?? await extensionContext.waitForEvent("serviceworker");
   expect(new URL(worker.url()).pathname).toContain("background.js");

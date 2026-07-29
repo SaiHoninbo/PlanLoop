@@ -37,6 +37,10 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 
 .panel-header, .section-heading, .jump-controls, .settings-actions { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .panel-header { flex: 0 0 auto; padding-bottom: 15px; border-bottom: 1px solid var(--border); }
+.onboarding-card { flex: 0 0 auto; display: grid; gap: 10px; margin-top: 12px; padding: 14px; border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--border)); border-radius: 14px; background: color-mix(in srgb, var(--accent) 7%, var(--card-bg)); }
+.onboarding-card[hidden] { display: none; }
+.onboarding-card .section-heading { margin-bottom: 0; }
+.privacy-note { flex: 0 0 auto; margin: 10px 2px 0; color: var(--muted); font-size: 11px; line-height: 1.5; }
 .eyebrow { margin: 0 0 4px; color: #5d6fe2; font-size: 10px; font-weight: 800; letter-spacing: .14em; }
 h1, h2, h3, p { margin: 0; }
 h1 { font-size: 20px; line-height: 1.2; }
@@ -144,6 +148,9 @@ input[type="checkbox"] { width: 19px; height: 19px; margin: 1px 0 0; accent-colo
 .settings-actions { flex: 0 0 auto; padding: 2px 2px 0; }
 .settings-actions button { flex: 1; }
 .status { min-height: 18px; padding: 0 2px; }
+.optional-diagnostics { margin-top: 12px; padding: 10px 0 0; border-top: 1px solid #f1f3f7; }
+.optional-diagnostics summary { cursor: pointer; color: #52617d; font-size: 12px; font-weight: 750; }
+.optional-diagnostics .section-note { margin: 8px 0 0; }
 
 .quick-actions-panel > .section-heading { align-items: flex-start; }
 .quick-actions-panel > .section-heading .section-note { margin-top: 4px; }

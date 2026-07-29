@@ -68,7 +68,7 @@ settings_surface: sidepanel_only
 ## Gate 3：Trust and control UX
 
 ```yaml
-status: planned
+status: closed_pass_local_uncommitted
 requires_separate_authorization: true
 ```
 
@@ -85,11 +85,11 @@ requires_separate_authorization: true
 ## Gate 4：Edge parity
 
 ```yaml
-status: deferred
+status: closed_pass_local_uncommitted
 requires_separate_authorization: true
 ```
 
-Edge 支援必須另外驗證，不能因為 Chromium 共通性就提前宣稱支援。
+Edge 支援已由獨立 runtime selector、Edge manifest、deterministic package 與完整 Playwright suite 驗證；Chrome runtime smoke 仍不納入本 closeout。
 
 ## Future：PlanLoop handoff
 

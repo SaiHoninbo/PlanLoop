@@ -22,6 +22,10 @@ const settingsPanel = document.querySelector<HTMLElement>("#settings-panel")!;
 const quickActionsPanel = document.querySelector<HTMLElement>("#quick-actions-panel")!;
 const settingsStatus = document.querySelector<HTMLElement>("#settings-status")!;
 const quickActionsSummary = document.querySelector<HTMLElement>("#quick-actions-summary")!;
+const onboardingCard = document.querySelector<HTMLElement>("#onboarding-card")!;
+const onboardingDismiss = document.querySelector<HTMLButtonElement>("#onboarding-dismiss")!;
+
+const ONBOARDING_STORAGE_KEY = "planloopOnboardingDismissed";
 
 let context: PanelContext | null = null;
 let state: SnapshotState = createEmptySnapshotState();
@@ -33,6 +37,22 @@ const DISTANCE_CLASSES = ["distance-0", "distance-1", "distance-2", "distance-3"
 let autoFollow = true;
 let autoFollowResumeHandle: number | null = null;
 type PanelTab = "conversation" | "settings" | "quick-actions";
+
+async function showOnboardingIfNeeded(): Promise<void> {
+  try {
+    const stored = await chrome.storage.local.get(ONBOARDING_STORAGE_KEY);
+    if (stored[ONBOARDING_STORAGE_KEY] === true) return;
+  } catch {
+    // Keep the explanation visible when local storage is unavailable.
+  }
+  onboardingCard.hidden = false;
+  onboardingDismiss.focus();
+}
+
+onboardingDismiss.addEventListener("click", () => {
+  onboardingCard.hidden = true;
+  void chrome.storage.local.set({ [ONBOARDING_STORAGE_KEY]: true }).catch(() => undefined);
+});
 
 function send(message: RuntimeMessage): Promise<unknown> {
   return chrome.runtime.sendMessage(message).catch(() => undefined);
@@ -247,6 +267,19 @@ function setActivePanelTab(tab: PanelTab): void {
 
 for (const button of document.querySelectorAll<HTMLButtonElement>("[data-panel-tab]")) {
   button.addEventListener("click", () => setActivePanelTab(button.dataset.panelTab as PanelTab));
+  button.addEventListener("keydown", event => {
+    if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) return;
+    event.preventDefault();
+    const buttons = [...document.querySelectorAll<HTMLButtonElement>("[data-panel-tab]")];
+    const current = buttons.indexOf(button);
+    const next = event.key === "Home" ? 0
+      : event.key === "End" ? buttons.length - 1
+        : (current + (event.key === "ArrowLeft" || event.key === "ArrowUp" ? -1 : 1) + buttons.length) % buttons.length;
+    const target = buttons[next];
+    if (!target) return;
+    setActivePanelTab(target.dataset.panelTab as PanelTab);
+    target.focus();
+  });
 }
 for (const button of document.querySelectorAll<HTMLButtonElement>("[data-panel-tab-target]")) {
   button.addEventListener("click", () => setActivePanelTab(button.dataset.panelTabTarget as PanelTab));
@@ -431,3 +464,5 @@ void loadSharedSettings(createChromeLocalSettingsStorage()).then(next => {
 }).then(response => {
   applyPanelResponse(response);
 });
+
+void showOnboardingIfNeeded();
