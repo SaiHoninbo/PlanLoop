@@ -1,4 +1,6 @@
 import { spawnSync } from "node:child_process";
+import { accessSync, constants as fsConstants, statSync } from "node:fs";
+import path from "node:path";
 
 // A minimized Chromium window does not receive Playwright hover input on macOS.
 // Keep the interactive page away from the pointer display so real E2E pointer
@@ -57,11 +59,51 @@ console.log(JSON.stringify({
 `;
 
 export interface ExtensionLaunchOptions {
-  channel: "chromium";
+  channel?: "chromium";
+  executablePath?: string;
   headless: false;
   ignoreDefaultArgs: string[];
   args: string[];
   viewport: { width: 1440; height: 900 };
+}
+
+export const MACOS_EDGE_EXECUTABLE_PATH = "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge";
+
+export type E2ERuntimeSelection =
+  | { browser: "chromium"; channel: "chromium"; executablePath?: undefined }
+  | { browser: "edge" | "explicit"; executablePath: string; channel?: undefined };
+
+function assertRunnableExecutable(candidate: string, variableName: string): string {
+  if (!path.isAbsolute(candidate)) throw new Error(`${variableName} must be an absolute executable path; received ${JSON.stringify(candidate)}.`);
+  try {
+    if (!statSync(candidate).isFile()) throw new Error(`${variableName} must point to a file: ${candidate}`);
+  } catch (error) {
+    if (error instanceof Error && error.message.includes("must point")) throw error;
+    throw new Error(`${variableName} does not exist: ${candidate}`);
+  }
+  try { accessSync(candidate, fsConstants.X_OK); } catch { throw new Error(`${variableName} is not executable: ${candidate}`); }
+  return candidate;
+}
+
+export function resolveE2ERuntime(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+  edgeCandidates: readonly string[] = [MACOS_EDGE_EXECUTABLE_PATH],
+): E2ERuntimeSelection {
+  const explicitPath = env.PLANLOOP_E2E_EXECUTABLE_PATH;
+  const browser = env.PLANLOOP_E2E_BROWSER;
+  if (explicitPath !== undefined && browser !== undefined) {
+    throw new Error("Set only one of PLANLOOP_E2E_EXECUTABLE_PATH or PLANLOOP_E2E_BROWSER; refusing an ambiguous browser runtime.");
+  }
+  if (explicitPath !== undefined) return { browser: "explicit", executablePath: assertRunnableExecutable(explicitPath, "PLANLOOP_E2E_EXECUTABLE_PATH") };
+  if (browser === undefined) return { browser: "chromium", channel: "chromium" };
+  if (browser !== "edge") throw new Error(`Unsupported PLANLOOP_E2E_BROWSER=${JSON.stringify(browser)}; expected "edge" or an unset variable.`);
+  if (platform !== "darwin") throw new Error(`PLANLOOP_E2E_BROWSER=edge is only configured for the macOS Edge executable; current platform is ${platform}. Set PLANLOOP_E2E_EXECUTABLE_PATH to an absolute runnable path instead.`);
+  const candidate = edgeCandidates.find(entry => {
+    try { assertRunnableExecutable(entry, "Microsoft Edge executable"); return true; } catch { return false; }
+  });
+  if (!candidate) throw new Error(`Microsoft Edge was requested with PLANLOOP_E2E_BROWSER=edge, but no runnable executable was found. Checked: ${edgeCandidates.join(", ")}`);
+  return { browser: "edge", executablePath: assertRunnableExecutable(candidate, "Microsoft Edge executable") };
 }
 
 function readMacDisplayLayout(): DisplayLayout | null {
@@ -116,6 +158,7 @@ export function createExtensionLaunchOptions(
   env: NodeJS.ProcessEnv = process.env,
   displayLayoutReader: () => DisplayLayout | null = readMacDisplayLayout,
 ): ExtensionLaunchOptions {
+  const runtime = resolveE2ERuntime(env);
   const visible = env.PLANLOOP_E2E_VISIBLE === "1";
   const windowPositionArg = getWindowPositionArg(
     displayLayoutReader(),
@@ -123,7 +166,7 @@ export function createExtensionLaunchOptions(
   );
 
   return {
-    channel: "chromium",
+    ...(runtime.browser === "chromium" ? { channel: runtime.channel } : { executablePath: runtime.executablePath }),
     headless: false,
     ignoreDefaultArgs: ["--disable-extensions"],
     args: [

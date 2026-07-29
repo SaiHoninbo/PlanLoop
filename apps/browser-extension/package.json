@@ -6,6 +6,8 @@
   "engines": { "node": ">=24.15.0 <25", "npm": "12.0.1" },
   "scripts": {
     "build": "vite build --config vite.content.config.ts && vite build --config vite.config.ts && node scripts/build-manifest.mts && node scripts/verify-build-output.mts",
+    "package:extensions": "node scripts/package-extension.mts --clean && npm run build && node scripts/package-extension.mts",
+    "verify:packages": "npm run package:extensions && node scripts/verify-packages.mts",
     "check": "tsc --noEmit",
     "test": "vitest run tests/unit",
     "test:e2e": "playwright test",
