@@ -18,6 +18,8 @@ import {
   setActiveGoal,
   type ControlPlaneStore,
 } from "./controlPlaneService.js";
+import { AuthenticatedPMDecisionCommandSurface, type CompletionEvaluationSnapshot, type InMemoryGoalExecutionService } from "./goalExecutionService.js";
+import { parseCriterionEvaluation } from "@planloop/shared-contracts";
 
 const uuid = z.string().uuid();
 const enrollmentSchema = z.object({
@@ -68,6 +70,15 @@ const activeGoalSchema = z.object({ activeGoalRef: z.string().trim().min(1).max(
 const capabilityIssueSchema = z.object({ ttlSeconds: z.number().int().min(1).max(900).optional() }).strict();
 const endpointSchema = z.object({ endpointIdentity: z.string().regex(/^[A-Za-z0-9_-]{16,256}$/) }).strict();
 const ownerSubjectRebindSchema = z.object({ operationId: uuid }).strict();
+const pmDecisionBodySchema = z.object({
+  command: z.literal("REQUEST_COMPLETION_EVALUATION"), completionRequestId: z.string().trim().min(1).max(256), workspaceId: uuid,
+  goalId: z.string().trim().min(1).max(256), goalVersionId: z.string().trim().min(1).max(256), planVersionId: z.string().trim().min(1).max(256), goalBindingId: z.string().trim().min(1).max(256),
+  expectedGoalProjectionRevision: z.number().int().min(1), expectedPlanProjectionRevision: z.number().int().min(1), expectedAuthorityRevision: z.number().int().min(1), evaluationInputDigest: z.string().trim().min(1).max(256),
+  snapshot: z.object({ goalId: z.string().trim().min(1).max(256), goalVersionId: z.string().trim().min(1).max(256), planVersionId: z.string().trim().min(1).max(256), criterionEvaluations: z.array(z.record(z.string(), z.unknown())).max(256), requiredCriterionIds: z.array(z.string().trim().min(1).max(256)).max(256), unresolvedBlocker: z.boolean().optional(), constraintViolation: z.boolean().optional(), planInvalidated: z.boolean().optional(), retryable: z.boolean().optional() }).strict(),
+}).strict();
+
+export interface MembershipResolutionDiagnostic { identityOrganizationMatchesRequest: boolean; userResolved: boolean; membershipActive: boolean; membershipIdPresent: boolean; requestedMembershipMatches: boolean; }
+export interface MembershipRecoveryRequest { organizationId: string; workspaceId: string; membershipId: string; }
 
 function bearer(request: { headers: { authorization?: unknown } }): string {
   const raw = request.headers.authorization;
@@ -117,7 +128,10 @@ export interface CloudAppDependencies {
   ownerSubjectRebind?: OwnerSubjectRebindRuntime;
   ownerSubjectReadback?: OwnerSubjectReadbackRuntime;
   resolveMembership(identity: ValidatedCloudIdentity, workspaceId: string): Promise<{ membershipActive: boolean; role: string; membershipId?: string | null; userId?: string | null }>;
+  recoverMembership?: (identity: ValidatedCloudIdentity, request: MembershipRecoveryRequest, recoveryHeader: string) => Promise<{ membershipActive: boolean; role: string; membershipId?: string | null; userId?: string | null } | null>;
+  onMembershipResolutionRejected?: (diagnostic: MembershipResolutionDiagnostic) => void;
   readiness?: () => Promise<void>;
+  goalExecutionService?: InMemoryGoalExecutionService;
 }
 
 export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstance {
@@ -201,11 +215,28 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
     try {
       const body = challengeSchema.parse(request.body);
       const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
-      const membership = await dependencies.resolveMembership(identity, body.workspaceId);
+      const identityOrganizationMatchesRequest = identity.organizationId === body.organizationId;
+      let membership = await dependencies.resolveMembership(identity, body.workspaceId);
+      if (identityOrganizationMatchesRequest && !membership.membershipActive && !membership.membershipId && !membership.userId && dependencies.recoverMembership) {
+        const recoveryHeader = request.headers["x-planloop-internal-beta-recovery"];
+        if (typeof recoveryHeader === "string" && recoveryHeader.length > 0) {
+          const recovered = await dependencies.recoverMembership(identity, body, recoveryHeader);
+          if (recovered) membership = recovered;
+        }
+      }
+      const diagnostic: MembershipResolutionDiagnostic = {
+        identityOrganizationMatchesRequest,
+        userResolved: Boolean(membership.userId),
+        membershipActive: membership.membershipActive === true,
+        membershipIdPresent: Boolean(membership.membershipId),
+        requestedMembershipMatches: Boolean(membership.membershipId) && membership.membershipId === body.membershipId,
+      };
       if (!membership.membershipActive || !membership.membershipId || membership.membershipId !== body.membershipId) {
+        dependencies.onMembershipResolutionRejected?.(diagnostic);
         throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "the requesting active membership is required", 403);
       }
-      if (identity.organizationId !== body.organizationId) {
+      if (!identityOrganizationMatchesRequest) {
+        dependencies.onMembershipResolutionRejected?.(diagnostic);
         throw new CloudDomainError("ORGANIZATION_MISMATCH", "human identity is not in the requested organization", 403);
       }
       if (!dependencies.deviceStore.createOrReturnEnrollmentChallenge) {
@@ -469,6 +500,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
       const session = await dependencies.controlPlaneStore.getSession(params.sessionId);
       if (!session) throw new CloudDomainError("SESSION_NOT_FOUND", "control session was not found", 404);
+      if (dependencies.goalExecutionService?.isG2Session(session.id)) throw new CloudDomainError("G2_GOAL_BINDING_REQUIRED", "G2 sessions must mutate the canonical GoalBinding", 409);
       const membership = await dependencies.resolveMembership(identity, session.workspaceId);
       if (!membership.membershipActive || !["workspace_owner", "workspace_admin"].includes(membership.role) || !membership.userId) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
       const updated = await setActiveGoal(session.id, body.activeGoalRef, dependencies.controlPlaneStore, Date.now(), membership.userId);
@@ -540,6 +572,30 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       return reply.send({ sessionId: closed.id, status: closed.status, authorityRevision: closed.authorityRevision, closedAt: closed.closedAt === null ? null : new Date(closed.closedAt).toISOString() });
     } catch (error) {
       const domain = asCloudError(error, "CONTROL_SESSION_CLOSE_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post("/v1/goals/completion-evaluation", async (request, reply) => {
+    try {
+      const body = pmDecisionBodySchema.parse(request.body);
+      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      const membership = await dependencies.resolveMembership(identity, body.workspaceId);
+      if (!membership.membershipActive || !membership.userId) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "an active human PM membership is required", 403);
+      if (!dependencies.goalExecutionService) throw new CloudDomainError("RUNTIME_NOT_READY", "G2 completion authority is not configured", 503);
+      const surface = new AuthenticatedPMDecisionCommandSurface(dependencies.goalExecutionService);
+      const result = surface.requestCompletionEvaluation({ userId: membership.userId, workspaceId: body.workspaceId, membershipActive: membership.membershipActive, channel: "WEB_UI" }, {
+        command: body.command, completionRequestId: body.completionRequestId, workspaceId: body.workspaceId, goalId: body.goalId, goalVersionId: body.goalVersionId, planVersionId: body.planVersionId, goalBindingId: body.goalBindingId,
+        expectedGoalProjectionRevision: body.expectedGoalProjectionRevision, expectedPlanProjectionRevision: body.expectedPlanProjectionRevision, expectedAuthorityRevision: body.expectedAuthorityRevision, evaluationInputDigest: body.evaluationInputDigest,
+        actor: { kind: "HUMAN_PRINCIPAL", principalId: membership.userId, executorId: null, delegatedByUserId: null, channel: "WEB_UI" },
+      }, {
+        goalId: body.snapshot.goalId, goalVersionId: body.snapshot.goalVersionId, planVersionId: body.snapshot.planVersionId,
+        criterionEvaluations: body.snapshot.criterionEvaluations.map((evaluation) => parseCriterionEvaluation(evaluation)), requiredCriterionIds: body.snapshot.requiredCriterionIds,
+        unresolvedBlocker: body.snapshot.unresolvedBlocker, constraintViolation: body.snapshot.constraintViolation, planInvalidated: body.snapshot.planInvalidated, retryable: body.snapshot.retryable,
+      } satisfies CompletionEvaluationSnapshot);
+      return reply.send(result);
+    } catch (error) {
+      const domain = asCloudError(error, "PM_COMPLETION_EVALUATION_REJECTED", 400);
       return reply.code(domain.httpStatus).send({ error: domain.code });
     }
   });

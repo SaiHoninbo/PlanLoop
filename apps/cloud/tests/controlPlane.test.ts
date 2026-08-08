@@ -145,10 +145,8 @@ describe("control-session authority", () => {
     const first = await createControlSession(human, { workspaceId: "workspace-1", deviceId: "device-1", membershipId: "membership-1", projectRef: "project_ref-01" }, store, devices);
     await bindRepository(first.id, "repo-1", store);
     await setActiveGoal(first.id, "goal-1", store);
-    const second = await createControlSession(human, { workspaceId: "workspace-1", deviceId: "device-1", membershipId: "membership-1", projectRef: "project_ref-02" }, store, devices);
-    await bindRepository(second.id, "repo-1", store);
-    await setActiveGoal(second.id, "goal-2", store);
-    await expect(exchangeCloudflareAccessAssertion(human, "endpoint_identity_123456", devices, store, async () => ({ membershipActive: true, membershipId: "membership-1" }))).rejects.toMatchObject({ code: "CONTROL_SESSION_AMBIGUOUS" });
+    await expect(createControlSession(human, { workspaceId: "workspace-1", deviceId: "device-1", membershipId: "membership-1", projectRef: "project_ref-02" }, store, devices)).rejects.toMatchObject({ code: "CONTROL_SESSION_BINDING_INVALID" });
+    await expect(exchangeCloudflareAccessAssertion(human, "endpoint_identity_123456", devices, store, async () => ({ membershipActive: true, membershipId: "membership-1" }))).resolves.toMatchObject({ exchangeVersion: 1 });
   });
 
   it("requires repository and goal before issuing a readonly capability", async () => {

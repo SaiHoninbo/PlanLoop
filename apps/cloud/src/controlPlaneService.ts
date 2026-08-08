@@ -131,6 +131,10 @@ function assertTtl(ttlSeconds: number | undefined): number {
   return value;
 }
 
+function assertReadonlyCapabilityScope(scope: readonly string[]): asserts scope is readonly [ReadonlyCapabilityScope] {
+  if (scope.length !== 1 || scope[0] !== READONLY_CAPABILITY_SCOPE) throw new CloudDomainError("CAPABILITY_SCOPE_INVALID", "capability scope is invalid", 400);
+}
+
 function assertProjectRef(projectRef: string): string {
   try {
     return parseProjectRef(projectRef);
@@ -158,6 +162,14 @@ export async function createControlSession(
   }
 
   const projectRef = assertProjectRef(input.projectRef);
+
+  const activeSessions = await store.findActiveSessionsByDeviceAndWorkspace(input.deviceId, input.workspaceId);
+  if (activeSessions.length > 1) throw new CloudDomainError("CONTROL_SESSION_AMBIGUOUS", "multiple active control sessions are bound to the device", 409);
+  if (activeSessions.length === 1) {
+    const existing = activeSessions[0];
+    if (existing.organizationId === human.organizationId && existing.workspaceId === input.workspaceId && existing.deviceId === input.deviceId && existing.membershipId === input.membershipId && existing.projectRef === projectRef && existing.status === "ACTIVE" && existing.closedAt === null) return existing;
+    throw new CloudDomainError("CONTROL_SESSION_BINDING_INVALID", "an active control session has a different binding", 409);
+  }
 
   return store.createSession({
     organizationId: human.organizationId,
@@ -401,12 +413,20 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
       .map((session) => ({ ...session }));
   }
 
-  async isRepositoryAssignedToMembership(membershipId: string, repositoryId: string, _workspaceId: string): Promise<boolean> {
-    return this.membershipStatuses.get(membershipId) === "ACTIVE" && this.assignments.has(`${membershipId}\u0000${repositoryId}`);
+  async isRepositoryAssignedToMembership(membershipId: string, repositoryId: string, workspaceId: string): Promise<boolean> {
+    const repository = this.repositories.get(repositoryId);
+    return this.membershipStatuses.get(membershipId) === "ACTIVE" && repository?.workspaceId === workspaceId && this.assignments.has(`${membershipId}\u0000${repositoryId}`);
   }
 
   async createSession(input: Omit<ControlSessionRecord, "id">): Promise<ControlSessionRecord> {
     if (!input.membershipId || this.membershipStatuses.get(input.membershipId) !== "ACTIVE") throw new CloudDomainError("MEMBERSHIP_AUTHORITY_INVALID", "membership authority is invalid", 403);
+    const activeSessions = [...this.sessions.values()].filter((session) => session.status === "ACTIVE" && session.deviceId === input.deviceId && session.workspaceId === input.workspaceId);
+    if (activeSessions.length > 1) throw new CloudDomainError("CONTROL_SESSION_AMBIGUOUS", "multiple active control sessions are bound to the device", 409);
+    if (activeSessions.length === 1) {
+      const existing = activeSessions[0];
+      if (existing.organizationId === input.organizationId && existing.membershipId === input.membershipId && existing.projectRef === input.projectRef && existing.closedAt === null) return { ...existing };
+      throw new CloudDomainError("CONTROL_SESSION_BINDING_INVALID", "an active control session has a different binding", 409);
+    }
     const session = { id: randomUUID(), ...input };
     this.sessions.set(session.id, { ...session });
     this.audit(session, session.createdByUserId, "CONTROL_SESSION_CREATED", session.authorityRevision, session.authorityRevision);
@@ -460,6 +480,7 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
   }
 
   async createCapability(input: Omit<ReadonlyCapabilityRecord, "id" | "revokedAt">): Promise<ReadonlyCapabilityRecord> {
+    assertReadonlyCapabilityScope(input.scope);
     const session = this.sessions.get(input.sessionId);
     if (!session || session.status !== "ACTIVE") throw new CloudDomainError("SESSION_NOT_ACTIVE", "control session is not active", 409);
     if (!session.membershipId || input.membershipId !== session.membershipId || this.membershipStatuses.get(session.membershipId) !== "ACTIVE") throw new CloudDomainError("MEMBERSHIP_AUTHORITY_INVALID", "membership authority is invalid", 409);

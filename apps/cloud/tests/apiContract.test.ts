@@ -318,4 +318,16 @@ describe("Cloud HTTP contract", () => {
     expect(active.json()).toMatchObject({ requestStatus: "APPROVED", deviceStatus: "ACTIVE" });
     await server.close();
   });
+
+  it("keeps PM completion evaluation on an authenticated WEB_UI surface", async () => {
+    const server = app();
+    const response = await server.inject({
+      method: "POST",
+      url: "/v1/goals/completion-evaluation",
+      payload: { command: "REQUEST_COMPLETION_EVALUATION", completionRequestId: "request-1", workspaceId: "00000000-0000-4000-8000-000000000001", goalId: "goal-1", goalVersionId: "version-1", planVersionId: "plan-1", goalBindingId: "binding-1", expectedGoalProjectionRevision: 1, expectedPlanProjectionRevision: 1, expectedAuthorityRevision: 1, evaluationInputDigest: "digest", snapshot: { goalId: "goal-1", goalVersionId: "version-1", planVersionId: "plan-1", criterionEvaluations: [], requiredCriterionIds: [] } },
+    });
+    expect(response.statusCode).toBe(401);
+    expect(response.json()).toEqual({ error: "MISSING_BEARER_TOKEN" });
+    await server.close();
+  });
 });

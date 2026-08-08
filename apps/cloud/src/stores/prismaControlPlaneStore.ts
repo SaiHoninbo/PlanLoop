@@ -72,7 +72,7 @@ function toCapability(row: {
   expiresAt: Date;
   revokedAt: Date | null;
 }): ReadonlyCapabilityRecord {
-  if (row.scope.length !== 1 || row.scope[0] !== "readonly_filesystem") {
+  if (row.scope.length !== 1 || row.scope[0] !== READONLY_CAPABILITY_SCOPE) {
     throw new CloudDomainError("CAPABILITY_SCOPE_INVALID", "capability scope is invalid", 500);
   }
   return {
@@ -85,10 +85,14 @@ function toCapability(row: {
     activeGoalRef: row.activeGoalRef,
     authorityRevision: row.authorityRevision,
     tokenHash: row.tokenHash,
-    scope: ["readonly_filesystem"],
+    scope: [READONLY_CAPABILITY_SCOPE],
     expiresAt: row.expiresAt.getTime(),
     revokedAt: row.revokedAt?.getTime() ?? null,
   };
+}
+
+function assertReadonlyCapabilityScope(scope: readonly string[]): void {
+  if (scope.length !== 1 || scope[0] !== READONLY_CAPABILITY_SCOPE) throw new CloudDomainError("CAPABILITY_SCOPE_INVALID", "capability scope is invalid", 400);
 }
 
 export class PrismaControlPlaneStore implements ControlPlaneStore {
@@ -107,9 +111,17 @@ export class PrismaControlPlaneStore implements ControlPlaneStore {
   async createSession(input: Omit<ControlSessionRecord, "id">): Promise<ControlSessionRecord> {
     return this.prisma.$transaction(async tx => {
       if (!input.membershipId) throw new CloudDomainError("MEMBERSHIP_AUTHORITY_INVALID", "membership authority is required", 403);
+      await tx.$queryRaw`SELECT "id" FROM "Device" WHERE "id" = ${input.deviceId}::uuid FOR UPDATE`;
       const membership = await tx.membership.findUnique({ where: { id: input.membershipId }, select: { id: true, workspaceId: true, status: true, workspace: { select: { organizationId: true, active: true, organization: { select: { active: true } } } } } });
       const device = await tx.device.findUnique({ where: { id: input.deviceId }, select: { organizationId: true, workspaceId: true, membershipId: true, status: true } });
       if (!membership || membership.status !== "ACTIVE" || membership.workspaceId !== input.workspaceId || !membership.workspace.active || !membership.workspace.organization.active || !device || device.organizationId !== input.organizationId || device.workspaceId !== input.workspaceId || device.membershipId !== input.membershipId || device.status !== "ACTIVE") throw new CloudDomainError("MEMBERSHIP_DEVICE_BINDING_INVALID", "session device is not actively bound to the membership", 403);
+      const activeSessions = await tx.controlSession.findMany({ where: { deviceId: input.deviceId, workspaceId: input.workspaceId, status: PrismaControlSessionStatus.ACTIVE } });
+      if (activeSessions.length > 1) throw new CloudDomainError("CONTROL_SESSION_AMBIGUOUS", "multiple active control sessions are bound to the device", 409);
+      if (activeSessions.length === 1) {
+        const existing = activeSessions[0];
+        if (existing.organizationId === input.organizationId && existing.workspaceId === input.workspaceId && existing.deviceId === input.deviceId && existing.membershipId === input.membershipId && existing.projectRef === input.projectRef && existing.status === PrismaControlSessionStatus.ACTIVE && existing.closedAt === null) return toSession(existing);
+        throw new CloudDomainError("CONTROL_SESSION_BINDING_INVALID", "an active control session has a different binding", 409);
+      }
       const row = await tx.controlSession.create({ data: {
         organizationId: input.organizationId,
         workspaceId: input.workspaceId,
@@ -213,6 +225,7 @@ export class PrismaControlPlaneStore implements ControlPlaneStore {
   }
 
   async createCapability(input: Omit<ReadonlyCapabilityRecord, "id" | "revokedAt">): Promise<ReadonlyCapabilityRecord> {
+    assertReadonlyCapabilityScope(input.scope);
     try {
       return await this.prisma.$transaction(async tx => {
         await tx.$queryRaw`SELECT "id" FROM "ControlSession" WHERE "id" = ${input.sessionId}::uuid FOR UPDATE`;

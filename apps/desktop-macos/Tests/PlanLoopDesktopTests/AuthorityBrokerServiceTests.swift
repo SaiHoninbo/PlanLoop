@@ -90,6 +90,19 @@ struct AuthorityBrokerServiceTests {
     }
 
     @Test
+    func mismatchingReturnedWorkspaceFailsClosed() async throws {
+        let fetcher = RecordingAuthorityFetcher()
+        fetcher.returnedWorkspaceId = "workspace-2"
+        let socketPath = try temporarySocketPath()
+        let service = AuthorityBrokerService(snapshotFetcher: fetcher, socketPath: socketPath)
+        service.start(configuration: configuration(activeSessionId: "session-1"))
+        defer { service.stop(); try? FileManager.default.removeItem(at: socketPath.deletingLastPathComponent()) }
+        let result = await service.handle(AuthorityBrokerRequest(requestId: "request-workspace-mismatch", runId: "run-1", purpose: .handoffCompile, expectedSessionId: "session-1", expectedAuthorityRevision: 7))
+        #expect(result == .rejected(AuthorityBrokerErrorResponse(requestId: "request-workspace-mismatch", errorCode: .cloudResponseInvalid)))
+        #expect(fetcher.inputs.count == 1)
+    }
+
+    @Test
     func nilExpectedAuthorityRevisionDoesNotRejectActualRevision() async throws {
         let fetcher = RecordingAuthorityFetcher()
         fetcher.returnedAuthorityRevision = 8
@@ -157,6 +170,7 @@ struct AuthorityBrokerServiceTests {
             localPort: 8787,
             cloudflareAccessExpected: true,
             cloudBaseURL: "https://cloud.example",
+            workspaceId: "workspace-1",
             enrolledDeviceId: "device-1",
             activeSessionId: activeSessionId,
         )
@@ -179,6 +193,7 @@ struct AuthorityBrokerServiceTests {
 private final class RecordingAuthorityFetcher: AuthoritySnapshotFetching, @unchecked Sendable {
     var inputs: [AuthoritySnapshotFetchInput] = []
     var returnedAuthorityRevision: Int?
+    var returnedWorkspaceId = "workspace-1"
 
     func fetch(_ input: AuthoritySnapshotFetchInput) async throws -> SessionAuthoritySnapshot {
         inputs.append(input)
@@ -189,7 +204,7 @@ private final class RecordingAuthorityFetcher: AuthoritySnapshotFetching, @unche
             runId: input.runId,
             purpose: input.purpose,
             sessionId: input.sessionId,
-            workspaceId: "workspace-1",
+            workspaceId: returnedWorkspaceId,
             deviceId: input.deviceId,
             projectId: "project_ref-01",
             repositoryId: "repo-1",

@@ -9,3 +9,4 @@ export * from "./prismaClient.js";
 export * from "./stores/prismaDeviceStore.js";
 export * from "./stores/prismaMembershipStore.js";
 export * from "./stores/prismaProviderCandidateStore.js";
+export * from "./goalExecutionService.js";

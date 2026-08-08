@@ -113,10 +113,16 @@ final class AuthorityBrokerService: ObservableObject {
                 validationData = encoded
             }
             let validated = try SessionAuthoritySnapshot.decodeStrict(validationData)
+            let validatedWorkspaceId: String
+            switch validated {
+            case .active(let snapshot): validatedWorkspaceId = snapshot.workspaceId
+            case .tombstone(let snapshot): validatedWorkspaceId = snapshot.workspaceId
+            }
             guard validated.requestId == request.requestId,
                   validated.runId == request.runId,
                   validated.purpose == request.purpose,
                   validated.sessionId == activeSessionId,
+                  validatedWorkspaceId == configuration.workspaceId,
                   validated.deviceId == configuration.enrolledDeviceId,
                   validated.expectedAuthorityRevision == request.expectedAuthorityRevision else {
                 return .rejected(AuthorityBrokerErrorResponse(requestId: request.requestId, errorCode: .cloudResponseInvalid))
