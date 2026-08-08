@@ -5,6 +5,8 @@ import {
   fillComposer,
   isMessageOccluded,
   isPinEligible,
+  pasteComposer,
+  isComposerSendReady,
   submitComposer,
   type QuickActionCommandResult,
 } from "../../src/content/chatgpt/quickActionBar.js";
@@ -41,6 +43,49 @@ afterEach(() => {
 });
 
 describe("quick action composer insertion", () => {
+  it("pastes textarea content with native newlines and insertFromPaste events", () => {
+    const dom = createDom();
+    const composer = dom.window.document.querySelector<HTMLTextAreaElement>("textarea")!;
+    const inputTypes: string[] = [];
+    composer.addEventListener("beforeinput", event => inputTypes.push((event as InputEvent).inputType));
+    composer.value = "前文";
+    composer.focus();
+    composer.setSelectionRange(2, 2);
+
+    expect(pasteComposer(dom.window.document, "第一行\n第二行")).toBe(true);
+    expect(composer.value).toBe("前文第一行\n第二行");
+    expect(inputTypes).toEqual(["insertFromPaste"]);
+  });
+
+  it("pastes contenteditable text as visible line breaks", () => {
+    const dom = createDom(`<main><div id="prompt-textarea" contenteditable="true">原文</div></main>`);
+    const composer = dom.window.document.querySelector<HTMLElement>("#prompt-textarea")!;
+    Object.defineProperty(composer, "isContentEditable", { value: true });
+    composer.focus();
+
+    expect(pasteComposer(dom.window.document, "第一行\n第二行")).toBe(true);
+    expect(composer.innerHTML).toContain("<br>");
+    expect(composer.textContent).toContain("第一行");
+    expect(composer.textContent).toContain("第二行");
+  });
+
+  it("preserves safe clipboard HTML such as YAML code blocks in a contenteditable", () => {
+    const dom = createDom(`<main><div id="prompt-textarea" contenteditable="true"></div></main>`);
+    const composer = dom.window.document.querySelector<HTMLElement>("#prompt-textarea")!;
+    Object.defineProperty(composer, "isContentEditable", { value: true });
+    composer.focus();
+
+    expect(pasteComposer(
+      dom.window.document,
+      "result: READY_FOR_PM_READONLY_ACCEPTANCE",
+      null,
+      `<pre><code class="language-yaml">result: READY_FOR_PM_READONLY_ACCEPTANCE</code></pre><script>document.body.dataset.xss = 'true'</script>`,
+    )).toBe(true);
+    expect(composer.querySelector("pre > code")?.textContent).toContain("READY_FOR_PM_READONLY_ACCEPTANCE");
+    expect(composer.querySelector("pre > code")?.className).toBe("language-yaml");
+    expect(composer.querySelector("script")).toBeNull();
+  });
+
   it("inserts at the textarea caret and leaves the caret after the inserted prompt", () => {
     const dom = createDom();
     const composer = dom.window.document.querySelector<HTMLTextAreaElement>("textarea")!;
@@ -142,6 +187,90 @@ describe("quick action composer insertion", () => {
     expect(submitComposer(dom.window.document)).toBe(true);
     expect(clicked).toBe(true);
   });
+
+  it("ignores hidden and extension-owned duplicates when resolving the host send control", () => {
+    const dom = createDom(`
+      <form data-testid="composer">
+        <div id="prompt-textarea" contenteditable="true">草稿</div>
+        <button aria-label="傳送訊息" style="display:none">hidden</button>
+        <button aria-label="傳送訊息">送出</button>
+        <div data-planloop-owned="quick-actions"><button aria-label="傳送訊息">↵</button></div>
+      </form>
+    `);
+    const composer = dom.window.document.querySelector<HTMLElement>("#prompt-textarea")!;
+    Object.defineProperty(composer, "isContentEditable", { value: true });
+    const send = dom.window.document.querySelector<HTMLButtonElement>("form > button[aria-label='傳送訊息']:not([style])")!;
+    let clicked = 0;
+    send.addEventListener("click", () => { clicked += 1; });
+
+    expect(isComposerSendReady(dom.window.document)).toBe(true);
+    expect(submitComposer(dom.window.document)).toBe(true);
+    expect(clicked).toBe(1);
+  });
+
+  it("resolves a visible send button outside the composer shell when it owns the same form", () => {
+    const dom = createDom(`
+      <form id="composer-form">
+        <div data-testid="composer-shell"><textarea aria-label="Message"></textarea></div>
+      </form>
+      <button type="submit" form="composer-form" aria-label="傳送訊息">送出</button>
+    `);
+    const send = dom.window.document.querySelector<HTMLButtonElement>("button[form='composer-form']")!;
+    let clicked = 0;
+    send.addEventListener("click", () => { clicked += 1; });
+
+    expect(isComposerSendReady(dom.window.document)).toBe(true);
+    expect(submitComposer(dom.window.document)).toBe(true);
+    expect(clicked).toBe(1);
+  });
+
+  it("prefers the exact ChatGPT send-button over a generic associated candidate", () => {
+    const dom = createDom(`
+      <form id="composer-form">
+        <textarea aria-label="Message"></textarea>
+        <button type="button" aria-label="傳送訊息">generic</button>
+      </form>
+      <button type="submit" form="composer-form" data-testid="send-button">exact</button>
+    `);
+    const exact = dom.window.document.querySelector<HTMLButtonElement>("[data-testid='send-button']")!;
+    const generic = dom.window.document.querySelector<HTMLButtonElement>("button[aria-label='傳送訊息']")!;
+    let exactClicks = 0;
+    let genericClicks = 0;
+    exact.addEventListener("click", () => { exactClicks += 1; });
+    generic.addEventListener("click", () => { genericClicks += 1; });
+
+    expect(submitComposer(dom.window.document)).toBe(true);
+    expect(exactClicks).toBe(1);
+    expect(genericClicks).toBe(0);
+  });
+
+  it("fails closed when multiple visible host send controls are equivalent", () => {
+    const dom = createDom(`
+      <form><textarea aria-label="Message"></textarea>
+        <button aria-label="傳送訊息">一</button>
+        <button aria-label="傳送訊息">二</button>
+      </form>
+    `);
+    const buttons = [...dom.window.document.querySelectorAll<HTMLButtonElement>("button")];
+    let clicks = 0;
+    buttons.forEach(button => button.addEventListener("click", () => { clicks += 1; }));
+
+    expect(isComposerSendReady(dom.window.document)).toBe(false);
+    expect(submitComposer(dom.window.document)).toBe(false);
+    expect(clicks).toBe(0);
+  });
+
+  it("rejects disabled, aria-hidden, and PlanLoop-owned host lookalikes", () => {
+    const dom = createDom(`
+      <form><textarea aria-label="Message"></textarea>
+        <button aria-label="傳送訊息" disabled>disabled</button>
+        <button aria-label="傳送訊息" aria-hidden="true">hidden</button>
+        <button data-planloop-owned="floating-logo" aria-label="傳送訊息">owned</button>
+      </form>
+    `);
+    expect(isComposerSendReady(dom.window.document)).toBe(false);
+    expect(submitComposer(dom.window.document)).toBe(false);
+  });
 });
 
 describe("pin visibility", () => {
@@ -171,6 +300,99 @@ describe("pin visibility", () => {
     expect(isMessageOccluded(message, 1, 1, dom.window.document)).toBe(false);
     hitChain = [overlay, message];
     expect(isMessageOccluded(message, 1, 1, dom.window.document)).toBe(true);
+  });
+
+  it("positions the pin control above the assistant message", async () => {
+    const dom = createDom(`
+      <main>
+        <article data-message-author-role="assistant" data-message-id="m1">reply</article>
+        <form><textarea aria-label="Message"></textarea></form>
+      </main>
+    `);
+    const root = dom.window.document.querySelector("main") as HTMLElement;
+    const message = root.querySelector("article") as HTMLElement;
+    Object.defineProperty(dom.window, "innerWidth", { value: 1000, configurable: true });
+    Object.defineProperty(dom.window, "innerHeight", { value: 800, configurable: true });
+    Object.defineProperty(dom.window, "requestAnimationFrame", { value: (callback: FrameRequestCallback) => dom.window.setTimeout(() => callback(0), 0), configurable: true });
+    Object.defineProperty(message, "getBoundingClientRect", { value: () => ({ top: 100, right: 700, bottom: 300, left: 100, width: 600, height: 200 }) });
+    Object.defineProperty(dom.window.document, "elementsFromPoint", { value: () => [message] });
+
+    const handle = createQuickActionUi(
+      dom.window.document,
+      root,
+      message,
+      [],
+      { reply: false, composer: false },
+      false,
+      {
+        onCommand: () => ({ status: "FILLED" }),
+        onToolbarCollapseChange: vi.fn(),
+        canPin: () => true,
+        isPinned: () => false,
+        onTogglePin: vi.fn(),
+      },
+    );
+
+    message.dispatchEvent(new dom.window.Event("pointerover", { bubbles: true }));
+    await new Promise(resolve => dom.window.setTimeout(resolve, 10));
+
+    const pin = dom.window.document.querySelector<HTMLElement>("[data-planloop-pin-control='true']")!;
+    expect(Number.parseFloat(pin.style.top)).toBeLessThan(100);
+
+    handle.dispose();
+    dom.window.close();
+  });
+
+  it("keeps the pin visible while moving through the assistant message shell", async () => {
+    const dom = createDom(`
+      <main>
+        <div data-message-shell="m1">
+          <div data-processing-time="true">處理時間為 1m 6s</div>
+          <article data-message-author-role="assistant" data-message-id="m1">reply</article>
+        </div>
+        <form><textarea aria-label="Message"></textarea></form>
+      </main>
+    `);
+    const root = dom.window.document.querySelector("main") as HTMLElement;
+    const shell = root.querySelector<HTMLElement>("[data-message-shell]")!;
+    const processingTime = shell.querySelector<HTMLElement>("[data-processing-time]")!;
+    const message = shell.querySelector("article") as HTMLElement;
+    Object.defineProperty(dom.window, "innerWidth", { value: 1000, configurable: true });
+    Object.defineProperty(dom.window, "innerHeight", { value: 800, configurable: true });
+    Object.defineProperty(dom.window, "requestAnimationFrame", { value: (callback: FrameRequestCallback) => dom.window.setTimeout(() => callback(0), 0), configurable: true });
+    Object.defineProperty(message, "getBoundingClientRect", { value: () => ({ top: 100, right: 700, bottom: 300, left: 100, width: 600, height: 200 }) });
+    Object.defineProperty(dom.window.document, "elementsFromPoint", { value: () => [message] });
+
+    const handle = createQuickActionUi(
+      dom.window.document,
+      root,
+      message,
+      [],
+      { reply: false, composer: false },
+      false,
+      {
+        onCommand: () => ({ status: "FILLED" }),
+        onToolbarCollapseChange: vi.fn(),
+        canPin: () => true,
+        isPinned: () => false,
+        onTogglePin: vi.fn(),
+      },
+    );
+
+    message.dispatchEvent(new dom.window.Event("pointerover", { bubbles: true }));
+    await new Promise(resolve => dom.window.setTimeout(resolve, 10));
+    const pin = dom.window.document.querySelector<HTMLElement>("[data-planloop-pin-control='true']")!;
+    expect(pin.hidden).toBe(false);
+
+    const pointerOut = new dom.window.Event("pointerout", { bubbles: true });
+    Object.defineProperty(pointerOut, "relatedTarget", { value: processingTime });
+    message.dispatchEvent(pointerOut);
+    processingTime.dispatchEvent(new dom.window.Event("pointerover", { bubbles: true }));
+    await new Promise(resolve => dom.window.setTimeout(resolve, 10));
+
+    expect(pin.hidden).toBe(false);
+    handle.dispose();
+    dom.window.close();
   });
 });
 

@@ -3,6 +3,9 @@ import { SELECTORS } from "./selectorContract.js";
 
 export const QUICK_ACTIONS_ATTRIBUTE = "data-planloop-quick-actions";
 export const PIN_CONTROL_ATTRIBUTE = "data-planloop-pin-control";
+export const CLIPBOARD_ACTION_ATTRIBUTE = "data-planloop-clipboard-action";
+export const CLIPBOARD_ACTION_ID = "planloop-clipboard";
+const SEND_DEDUPE_WINDOW_MS = 750;
 
 type QuickActionToolbarLocation = "reply" | "composer";
 
@@ -13,13 +16,32 @@ export interface ComposerSelection {
   range?: Range;
 }
 
+export interface ClipboardContent {
+  text: string;
+  html?: string;
+}
+
 export type QuickActionCommandResult =
   | { status: "FILLED" }
   | { status: "SENT" }
   | {
       status: "BLOCKED";
-      reason: "SELECTOR_UNHEALTHY" | "COMPOSER_UNAVAILABLE" | "STREAMING" | "SEND_UNAVAILABLE";
+      reason: "SELECTOR_UNHEALTHY" | "COMPOSER_UNAVAILABLE" | "STREAMING" | "SEND_UNAVAILABLE" | "CLIPBOARD_UNAVAILABLE";
     };
+
+export type QuickActionCommandOutcome = QuickActionCommandResult | Promise<QuickActionCommandResult>;
+
+function deliverCommandFeedback(
+  outcome: QuickActionCommandOutcome,
+  feedback?: (result: QuickActionCommandResult) => void,
+): void {
+  if (!feedback) return;
+  if (typeof outcome === "object" && outcome !== null && "then" in outcome && typeof outcome.then === "function") {
+    void Promise.resolve(outcome).then(feedback).catch(() => feedback({ status: "BLOCKED", reason: "SEND_UNAVAILABLE" }));
+    return;
+  }
+  feedback(outcome as QuickActionCommandResult);
+}
 
 export interface QuickActionUiHandle {
   dispose(): void;
@@ -31,6 +53,7 @@ export interface QuickActionUiCallbacks {
     mode: QuickActionClickMode,
     selection: ComposerSelection | null,
   ): QuickActionCommandResult;
+  onClipboardCommand?(mode: QuickActionClickMode, selection: ComposerSelection | null): QuickActionCommandOutcome;
   onCommandFeedback?(result: QuickActionCommandResult): void;
   onToolbarCollapseChange(location: QuickActionToolbarLocation, collapsed: boolean): void;
   canPin(message: HTMLElement): boolean;
@@ -38,11 +61,31 @@ export interface QuickActionUiCallbacks {
   onTogglePin(message: HTMLElement): void;
 }
 
+const compositionState = new WeakMap<Document, boolean>();
+
+export function isCompositionActive(document: Document): boolean {
+  return compositionState.get(document) === true;
+}
+
+function trackComposition(document: Document): () => void {
+  const onCompositionStart = (): void => { compositionState.set(document, true); };
+  const onCompositionEnd = (): void => { compositionState.set(document, false); };
+  document.addEventListener("compositionstart", onCompositionStart, true);
+  document.addEventListener("compositionend", onCompositionEnd, true);
+  compositionState.set(document, false);
+  return () => {
+    document.removeEventListener("compositionstart", onCompositionStart, true);
+    document.removeEventListener("compositionend", onCompositionEnd, true);
+    compositionState.delete(document);
+  };
+}
+
 interface ToolbarCallbacks {
   getAction(actionId: string): QuickAction | undefined;
   onBeforeInteraction(): void;
   consumeSelection(): ComposerSelection | null;
-  onCommand(action: QuickAction, mode: QuickActionClickMode, selection: ComposerSelection | null): QuickActionCommandResult;
+  onCommand(action: QuickAction, mode: QuickActionClickMode, selection: ComposerSelection | null): QuickActionCommandOutcome;
+  onClipboardCommand?(mode: QuickActionClickMode, selection: ComposerSelection | null): QuickActionCommandOutcome;
   onCommandFeedback?(result: QuickActionCommandResult): void;
   onCollapseChange(location: QuickActionToolbarLocation, collapsed: boolean): void;
 }
@@ -98,7 +141,170 @@ function setNativeValue(composer: HTMLTextAreaElement | HTMLInputElement, value:
 }
 
 function dispatchComposerInput(composer: HTMLElement, prompt: string): void {
-  composer.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: prompt }));
+  const view = composer.ownerDocument.defaultView;
+  const InputEventCtor = view?.InputEvent ?? globalThis.InputEvent;
+  if (typeof InputEventCtor === "function") {
+    composer.dispatchEvent(new InputEventCtor("beforeinput", { bubbles: true, cancelable: true, inputType: "insertText", data: prompt }));
+    composer.dispatchEvent(new InputEventCtor("input", { bubbles: true, inputType: "insertText", data: prompt }));
+  } else {
+    composer.dispatchEvent(new Event("beforeinput", { bubbles: true, cancelable: true }));
+    composer.dispatchEvent(new Event("input", { bubbles: true }));
+  }
+}
+
+function dispatchPasteInput(composer: HTMLElement, text: string): void {
+  const view = composer.ownerDocument.defaultView;
+  const InputEventCtor = view?.InputEvent ?? globalThis.InputEvent;
+  if (typeof InputEventCtor === "function") {
+    composer.dispatchEvent(new InputEventCtor("beforeinput", {
+      bubbles: true,
+      cancelable: true,
+      inputType: "insertFromPaste",
+      data: text,
+    }));
+    composer.dispatchEvent(new InputEventCtor("input", {
+      bubbles: true,
+      inputType: "insertFromPaste",
+      data: text,
+    }));
+  } else {
+    composer.dispatchEvent(new Event("beforeinput", { bubbles: true, cancelable: true }));
+    composer.dispatchEvent(new Event("input", { bubbles: true }));
+  }
+}
+
+function insertFormattedText(document: Document, range: Range, text: string): Range {
+  range.deleteContents();
+  const fragment = document.createDocumentFragment();
+  const lines = text.replace(/\r\n?/g, "\n").split("\n");
+  lines.forEach((line, index) => {
+    if (line) fragment.append(document.createTextNode(line));
+    if (index < lines.length - 1) fragment.append(document.createElement("br"));
+  });
+  const marker = document.createElement("span");
+  marker.dataset.planloopPasteCaret = "true";
+  marker.hidden = true;
+  fragment.append(marker);
+  range.insertNode(fragment);
+  const markerParent = marker.parentNode;
+  const nextRange = document.createRange();
+  if (markerParent) {
+    nextRange.setStart(markerParent, [...markerParent.childNodes].indexOf(marker));
+    nextRange.collapse(true);
+    marker.remove();
+  } else {
+    nextRange.selectNodeContents(range.commonAncestorContainer instanceof Element
+      ? range.commonAncestorContainer
+      : range.commonAncestorContainer.parentElement ?? document.body);
+    nextRange.collapse(false);
+  }
+  return nextRange;
+}
+
+const CLIPBOARD_HTML_TAGS = new Set([
+  "A", "B", "BLOCKQUOTE", "BR", "CODE", "DEL", "DIV", "EM", "H1", "H2", "H3", "H4", "H5", "H6",
+  "I", "LI", "OL", "P", "PRE", "S", "SPAN", "STRONG", "U", "UL",
+]);
+const CLIPBOARD_HTML_BLOCKED_TAGS = new Set(["EMBED", "IFRAME", "LINK", "META", "OBJECT", "SCRIPT", "STYLE"]);
+const CLIPBOARD_HTML_ATTRIBUTES = new Set(["class", "dir", "lang", "title"]);
+
+/**
+ * Keeps semantic formatting such as pre/code blocks while removing active or
+ * externally loading content before it reaches the ChatGPT composer.
+ */
+function sanitizeClipboardHtml(document: Document, html: string): DocumentFragment | null {
+  const view = document.defaultView;
+  const Parser = view?.DOMParser ?? globalThis.DOMParser;
+  if (typeof Parser !== "function") return null;
+
+  const parsed = new Parser().parseFromString(html, "text/html");
+  const body = parsed.body;
+  if (!body) return null;
+  const fragment = document.createDocumentFragment();
+  const appendNode = (node: Node, parent: DocumentFragment | Element): void => {
+    if (node.nodeType === Node.TEXT_NODE) {
+      parent.append(document.createTextNode(node.nodeValue ?? ""));
+      return;
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) return;
+    const element = node as Element;
+    if (CLIPBOARD_HTML_BLOCKED_TAGS.has(element.tagName)) return;
+    if (!CLIPBOARD_HTML_TAGS.has(element.tagName)) {
+      // Preserve readable text from unknown inline wrappers, but never copy
+      // their attributes or executable descendants.
+      [...node.childNodes].forEach(child => appendNode(child, parent));
+      return;
+    }
+    const clone = document.createElement(element.tagName.toLowerCase());
+    for (const attribute of [...element.attributes]) {
+      if (CLIPBOARD_HTML_ATTRIBUTES.has(attribute.name.toLowerCase())) {
+        clone.setAttribute(attribute.name, attribute.value);
+      }
+    }
+    parent.append(clone);
+    [...element.childNodes].forEach(child => appendNode(child, clone));
+  };
+  [...body.childNodes].forEach(node => appendNode(node, fragment));
+  return fragment.childNodes.length > 0 ? fragment : null;
+}
+
+function insertClipboardHtml(document: Document, range: Range, html: string): Range | null {
+  const fragment = sanitizeClipboardHtml(document, html);
+  if (!fragment) return null;
+  range.deleteContents();
+  const marker = document.createElement("span");
+  marker.dataset.planloopPasteCaret = "true";
+  marker.hidden = true;
+  fragment.append(marker);
+  range.insertNode(fragment);
+  const markerParent = marker.parentNode;
+  const nextRange = document.createRange();
+  if (!markerParent) return null;
+  nextRange.setStart(markerParent, [...markerParent.childNodes].indexOf(marker));
+  nextRange.collapse(true);
+  marker.remove();
+  return nextRange;
+}
+
+/** Inserts clipboard text using native newlines for textareas and visible breaks for contenteditables. */
+export function pasteComposer(
+  document: Document,
+  text: string,
+  savedSelection?: ComposerSelection | null,
+  html?: string,
+): boolean {
+  const composer = activeComposer(document);
+  if (!composer || ("disabled" in composer && Boolean((composer as HTMLInputElement).disabled))) return false;
+
+  const selection = savedSelection?.composer === composer ? savedSelection : captureComposerSelection(document);
+  if (isTextComposer(composer)) {
+    const value = composer.value;
+    const start = Math.max(0, Math.min(value.length, selection?.start ?? (
+      document.activeElement === composer ? composer.selectionStart ?? value.length : value.length
+    )));
+    const end = Math.max(start, Math.min(value.length, selection?.end ?? (
+      document.activeElement === composer ? composer.selectionEnd ?? start : start
+    )));
+    setNativeValue(composer, `${value.slice(0, start)}${text}${value.slice(end)}`);
+    composer.focus();
+    composer.setSelectionRange(start + text.length, start + text.length);
+    dispatchPasteInput(composer, text);
+    return true;
+  }
+  if (!composer.isContentEditable) return false;
+
+  const savedRange = selection?.range && composer.contains(selection.range.commonAncestorContainer)
+    ? selection.range.cloneRange()
+    : null;
+  const appendRange = document.createRange();
+  const nextRange = savedRange ?? (appendRange.selectNodeContents(composer), appendRange.collapse(false), appendRange);
+  const finalRange = html ? insertClipboardHtml(document, nextRange, html) ?? insertFormattedText(document, nextRange, text) : insertFormattedText(document, nextRange, text);
+  composer.focus();
+  const currentSelection = document.getSelection();
+  currentSelection?.removeAllRanges();
+  currentSelection?.addRange(finalRange);
+  dispatchPasteInput(composer, text);
+  return true;
 }
 
 export function fillComposer(document: Document, prompt: string, savedSelection?: ComposerSelection | null): boolean {
@@ -147,24 +353,79 @@ export function fillComposer(document: Document, prompt: string, savedSelection?
   return true;
 }
 
-export function submitComposer(document: Document): boolean {
+type ComposerSubmitTarget = { kind: "button"; button: HTMLButtonElement } | { kind: "form"; form: HTMLFormElement } | null;
+
+function resolveComposerSubmitTarget(document: Document): ComposerSubmitTarget {
   const composer = activeComposer(document);
-  if (!composer) return false;
+  if (!composer) return null;
   const form = composer.closest("form");
-  if (form) {
-    if (typeof form.requestSubmit === "function") form.requestSubmit();
-    else form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  const sendSelector = "button[data-testid='send-button'], button[data-testid*='send'], button[aria-label*='Send' i], button[aria-label*='傳送'], button[aria-label*='送出'], button[title*='Send' i], button[title*='傳送'], button[title*='送出'], button[type='submit']";
+  const isVisibleAndEnabled = (candidate: HTMLButtonElement): boolean => {
+    if (candidate.closest("[data-planloop-owned], [data-planloop-quick-actions='true']")) return false;
+    if (candidate.disabled || candidate.getAttribute("aria-disabled") === "true") return false;
+    if (candidate.getAttribute("aria-hidden") === "true") return false;
+    const view = candidate.ownerDocument.defaultView;
+    if (view) {
+      const style = view.getComputedStyle(candidate);
+      if (style.display === "none" || style.visibility === "hidden") return false;
+    }
+    // JSDOM does not implement layout and returns an empty rect list. In a
+    // real browser, an existing rect list with no area identifies an inert
+    // duplicate/offscreen control and must not be selected.
+    const rects = typeof candidate.getClientRects === "function" ? candidate.getClientRects() : [];
+    if (rects.length > 0 && ![...rects].some(rect => rect.width > 0 && rect.height > 0)) return false;
+    return true;
+  };
+  const composerShell = composer.closest<HTMLElement>("[data-testid*='composer' i], [role='group'], [class*='composer' i]")
+    ?? form
+    ?? composer.parentElement
+    ?? document.body;
+  const isAssociatedWithComposer = (candidate: HTMLButtonElement): boolean => {
+    if (composerShell.contains(candidate)) return true;
+    if (!form) return false;
+    if (candidate.form === form) return true;
+    const formId = form.getAttribute("id");
+    return Boolean(formId && candidate.getAttribute("form") === formId);
+  };
+  const candidates = [...document.querySelectorAll<HTMLButtonElement>(sendSelector)]
+    .filter(isAssociatedWithComposer);
+  const validCandidates = candidates.filter(isVisibleAndEnabled);
+  const exactTestIdCandidates = validCandidates.filter(candidate => candidate.getAttribute("data-testid") === "send-button");
+
+  // Prefer one exact ChatGPT send-button candidate. If the page has more than
+  // one equally valid candidate, fail closed rather than clicking arbitrarily.
+  if (exactTestIdCandidates.length === 1) {
+    const [button] = exactTestIdCandidates;
+    if (button) return { kind: "button", button };
+  }
+  if (exactTestIdCandidates.length > 1) return null;
+  if (validCandidates.length === 1) {
+    const [button] = validCandidates;
+    if (button) return { kind: "button", button };
+  }
+  if (validCandidates.length > 1) return null;
+
+  // A verified form is a safe fallback only when no host send candidates were
+  // found at all. Disabled, hidden, or ambiguous candidates must remain fail
+  // closed and must not be bypassed with requestSubmit().
+  if (candidates.length === 0 && form) return { kind: "form", form };
+  /* Synthetic Enter is intentionally not used as a primary send path. */
+  return null;
+}
+
+export function isComposerSendReady(document: Document): boolean {
+  return resolveComposerSubmitTarget(document) !== null;
+}
+
+export function submitComposer(document: Document): boolean {
+  const target = resolveComposerSubmitTarget(document);
+  if (!target) return false;
+  if (target.kind === "button") {
+    target.button.click();
     return true;
   }
-  const button = [...document.querySelectorAll<HTMLButtonElement>(
-    "button[data-testid='send-button'], button[data-testid*='send'], button[aria-label*='Send' i], button[aria-label*='傳送'], button[aria-label*='送出'], button[title*='Send' i], button[title*='傳送'], button[title*='送出'], button[type='submit']",
-  )].find(candidate =>
-    !candidate.closest("[data-planloop-owned], [data-planloop-quick-actions='true']")
-      && !candidate.disabled
-      && candidate.getAttribute("aria-disabled") !== "true",
-  );
-  if (!button) return false;
-  button.click();
+  if (typeof target.form.requestSubmit === "function") target.form.requestSubmit();
+  else target.form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
   return true;
 }
 
@@ -179,7 +440,7 @@ function createModeButton(
   streaming: boolean,
   getAction: (actionId: string) => QuickAction | undefined,
   onBeforeInteraction: () => void,
-  onCommand: (action: QuickAction, mode: QuickActionClickMode, selection: ComposerSelection | null) => QuickActionCommandResult,
+  onCommand: (action: QuickAction, mode: QuickActionClickMode, selection: ComposerSelection | null) => QuickActionCommandOutcome,
   consumeSelection: () => ComposerSelection | null,
   onCommandFeedback?: (result: QuickActionCommandResult) => void,
 ): HTMLButtonElement {
@@ -198,11 +459,36 @@ function createModeButton(
     button.title = "等待目前回答完成";
     button.dataset.disabledReason = "streaming";
   }
+  let sendInFlight = false;
+  let sendBlockedUntil = 0;
   button.addEventListener("pointerdown", onBeforeInteraction);
   button.addEventListener("click", () => {
-    if (button.disabled) return;
-    const result = onCommand(getAction(action.id) ?? action, mode, consumeSelection());
-    onCommandFeedback?.(result);
+    if (button.disabled || (mode === "send" && (sendInFlight || Date.now() < sendBlockedUntil))) return;
+    const command = () => onCommand(getAction(action.id) ?? action, mode, consumeSelection());
+    if (mode !== "send") {
+      deliverCommandFeedback(command(), onCommandFeedback);
+      return;
+    }
+    sendInFlight = true;
+    sendBlockedUntil = Date.now() + SEND_DEDUPE_WINDOW_MS;
+    button.disabled = true;
+    void Promise.resolve(command())
+      .then(result => onCommandFeedback?.(result))
+      .catch(() => onCommandFeedback?.({ status: "BLOCKED", reason: "SEND_UNAVAILABLE" }))
+      .finally(() => {
+        const release = (): void => {
+          sendInFlight = false;
+          if (button.dataset.disabledReason !== "streaming") button.disabled = false;
+        };
+        const remaining = sendBlockedUntil - Date.now();
+        if (remaining > 0) {
+          const view = button.ownerDocument.defaultView;
+          if (view) view.setTimeout(release, remaining);
+          else setTimeout(release, remaining);
+        } else {
+          release();
+        }
+      });
   });
   return button;
 }
@@ -212,6 +498,82 @@ function updateActionLabelElement(element: HTMLElement, action: QuickAction): vo
   element.dataset.quickActionPrompt = action.prompt;
   element.title = "插入到游標；沒有游標時加到內容最後";
   element.setAttribute("aria-label", `${action.label}（插入到游標；沒有游標時加到內容最後）`);
+}
+
+function createClipboardGroup(
+  document: Document,
+  streaming: boolean,
+  callbacks: ToolbarCallbacks,
+): HTMLElement {
+  const unavailable: QuickActionCommandResult = { status: "BLOCKED", reason: "CLIPBOARD_UNAVAILABLE" };
+  const group = document.createElement("div");
+  group.className = "planloop-quick-action-group planloop-clipboard-action";
+  group.setAttribute(CLIPBOARD_ACTION_ATTRIBUTE, "true");
+  group.dataset.quickActionId = CLIPBOARD_ACTION_ID;
+
+  const label = document.createElement("button");
+  label.type = "button";
+  label.className = "planloop-quick-action-main";
+  label.dataset.quickActionId = CLIPBOARD_ACTION_ID;
+  label.dataset.quickActionMain = "true";
+  label.dataset.planloopClipboardMain = "true";
+  label.textContent = "貼上剪貼簿";
+  label.title = "將剪貼簿文字貼入游標；保留換行格式";
+  label.setAttribute("aria-label", "貼上剪貼簿（保留換行格式）");
+  label.addEventListener("pointerdown", callbacks.onBeforeInteraction);
+  label.addEventListener("click", event => {
+    event.stopPropagation();
+    callbacks.onBeforeInteraction();
+    void Promise.resolve(callbacks.onClipboardCommand?.("fill", callbacks.consumeSelection()) ?? unavailable)
+      .then(result => callbacks.onCommandFeedback?.(result))
+      .catch(() => callbacks.onCommandFeedback?.({ status: "BLOCKED", reason: "CLIPBOARD_UNAVAILABLE" }));
+  });
+
+  const send = document.createElement("button");
+  send.type = "button";
+  send.className = "planloop-quick-action-mode";
+  send.dataset.quickActionId = CLIPBOARD_ACTION_ID;
+  send.dataset.quickActionMode = "send";
+  send.dataset.planloopClipboardMode = "send";
+  send.textContent = "↵";
+  send.title = "貼上剪貼簿後送出";
+  send.setAttribute("aria-label", "貼上剪貼簿後送出");
+  if (streaming) {
+    send.disabled = true;
+    send.title = "回答串流中，暫時不能送出";
+    send.setAttribute("aria-label", "貼上剪貼簿後送出：等待目前回答完成");
+    send.dataset.disabledReason = "streaming";
+  }
+  let sendInFlight = false;
+  let sendBlockedUntil = 0;
+  send.addEventListener("pointerdown", callbacks.onBeforeInteraction);
+  send.addEventListener("click", () => {
+    if (send.disabled || sendInFlight || Date.now() < sendBlockedUntil) return;
+    callbacks.onBeforeInteraction();
+    sendInFlight = true;
+    sendBlockedUntil = Date.now() + SEND_DEDUPE_WINDOW_MS;
+    send.disabled = true;
+    void Promise.resolve(callbacks.onClipboardCommand?.("send", callbacks.consumeSelection()) ?? unavailable)
+      .then(result => callbacks.onCommandFeedback?.(result))
+      .catch(() => callbacks.onCommandFeedback?.({ status: "BLOCKED", reason: "CLIPBOARD_UNAVAILABLE" }))
+      .finally(() => {
+        const release = (): void => {
+          sendInFlight = false;
+          if (send.dataset.disabledReason !== "streaming") send.disabled = false;
+        };
+        const remaining = sendBlockedUntil - Date.now();
+        if (remaining > 0) {
+          const view = send.ownerDocument.defaultView;
+          if (view) view.setTimeout(release, remaining);
+          else setTimeout(release, remaining);
+        } else {
+          release();
+        }
+      });
+  });
+
+  group.append(label, send);
+  return group;
 }
 
 function createToolbar(
@@ -225,7 +587,7 @@ function createToolbar(
   callbacks: ToolbarCallbacks,
 ): HTMLElement | null {
   const validActions = enabledActions(actions);
-  if (validActions.length === 0) return null;
+  if (validActions.length === 0 && location !== "composer") return null;
 
   const container = document.createElement("section");
   container.dataset.planloopOwned = "quick-actions";
@@ -282,7 +644,7 @@ function createToolbar(
       callbacks.onBeforeInteraction();
       const currentAction = callbacks.getAction(action.id) ?? action;
       const result = callbacks.onCommand(currentAction, "fill", callbacks.consumeSelection());
-      callbacks.onCommandFeedback?.(result);
+      deliverCommandFeedback(result, callbacks.onCommandFeedback);
     });
 
     const sendButton = createModeButton(
@@ -299,6 +661,8 @@ function createToolbar(
     group.append(label, sendButton);
     content.append(group);
   }
+
+  if (location === "composer") content.append(createClipboardGroup(document, streaming, callbacks));
 
   container.append(content, collapse);
   updateCollapse(collapsed);
@@ -356,12 +720,14 @@ export function createQuickActionUi(
   };
   let composerToolbar: HTMLElement | null = null;
   let pinRecalculateRaf: number | null = null;
+  const stopCompositionTracking = trackComposition(document);
 
   const toolbarCallbacks: ToolbarCallbacks = {
     getAction: actionId => actions.find(action => action.id === actionId),
     onBeforeInteraction: rememberSelection,
     consumeSelection,
     onCommand: callbacks.onCommand,
+    onClipboardCommand: callbacks.onClipboardCommand,
     onCommandFeedback: callbacks.onCommandFeedback,
     onCollapseChange: callbacks.onToolbarCollapseChange,
   };
@@ -393,6 +759,11 @@ export function createQuickActionUi(
   let activeMessage: HTMLElement | null = null;
   let hidden = false;
   const isInsidePin = (target: EventTarget | null): boolean => target instanceof Node && (target === pin || pin.contains(target));
+  const isInsideActiveMessageShell = (target: EventTarget | null): boolean => {
+    if (!(target instanceof Node) || !activeMessage) return false;
+    const shell = activeMessage.parentElement;
+    return Boolean(shell && shell !== root && shell.contains(target));
+  };
 
   const hidePin = (): void => {
     activeMessage = null;
@@ -412,7 +783,7 @@ export function createQuickActionUi(
       const rect = activeMessage.getBoundingClientRect();
       pin.disabled = false;
       pin.style.left = `${Math.max(8, Math.min((document.defaultView?.innerWidth ?? window.innerWidth) - 100, rect.right - 88))}px`;
-      pin.style.top = `${Math.max(8, rect.top + 8)}px`;
+      pin.style.top = `${Math.max(8, rect.top - 40)}px`;
       pin.hidden = false;
       hidden = false;
     }) as FrameRequestCallback;
@@ -423,6 +794,7 @@ export function createQuickActionUi(
     dispose: () => {
       composerToolbar?.remove();
       pin.remove();
+      stopCompositionTracking();
       root.removeEventListener("pointerover", onPointerOver, true);
       root.removeEventListener("pointerout", onPointerOut, true);
       root.removeEventListener("focusin", onFocusIn, true);
@@ -457,22 +829,22 @@ export function createQuickActionUi(
   const onPointerOver = (event: PointerEvent): void => {
     const message = assistantMessageFromTarget(event.target, root);
     if (message) updatePin(message);
-    else hidePin();
+    else if (!isInsideActiveMessageShell(event.target)) hidePin();
   };
   const onPointerOut = (event: PointerEvent): void => {
     const message = assistantMessageFromTarget(event.target, root);
     const nextTarget = event.relatedTarget;
-    if (message && !(nextTarget instanceof Node && message.contains(nextTarget)) && !isInsidePin(nextTarget)) hidePin();
+    if (message && !(nextTarget instanceof Node && message.contains(nextTarget)) && !isInsidePin(nextTarget) && !isInsideActiveMessageShell(nextTarget)) hidePin();
   };
   const onFocusIn = (event: FocusEvent): void => {
     const message = assistantMessageFromTarget(event.target, root);
     if (message) updatePin(message);
-    else hidePin();
+    else if (!isInsideActiveMessageShell(event.target)) hidePin();
   };
   const onFocusOut = (event: FocusEvent): void => {
     const message = assistantMessageFromTarget(event.target, root);
     const nextTarget = event.relatedTarget;
-    if (message && !(nextTarget instanceof Node && message.contains(nextTarget)) && !isInsidePin(nextTarget)) hidePin();
+    if (message && !(nextTarget instanceof Node && message.contains(nextTarget)) && !isInsidePin(nextTarget) && !isInsideActiveMessageShell(nextTarget)) hidePin();
   };
   const onScroll = (): void => {
     if (activeMessage && !hidden) recalculatePin();
