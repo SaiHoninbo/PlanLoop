@@ -5,6 +5,8 @@ import {
   fillComposer,
   isMessageOccluded,
   isPinEligible,
+  isComposerSendReady,
+  pasteComposer,
   submitComposer,
   type QuickActionCommandResult,
 } from "../../src/content/chatgpt/quickActionBar.js";
@@ -39,8 +41,37 @@ function createDom(markup = `<main><textarea aria-label="Message"></textarea></m
 afterEach(() => {
   Object.assign(globalThis, originalGlobals);
 });
-
 describe("quick action composer insertion", () => {
+  it("pastes textarea content with native newlines and insertFromPaste events", () => {
+    const dom = createDom();
+    const composer = dom.window.document.querySelector<HTMLTextAreaElement>("textarea")!;
+    const inputTypes: string[] = [];
+    composer.addEventListener("beforeinput", event => inputTypes.push((event as InputEvent).inputType));
+    composer.value = "前文";
+    composer.focus();
+    composer.setSelectionRange(2, 2);
+
+    expect(pasteComposer(dom.window.document, "第一行\n第二行")).toBe(true);
+    expect(composer.value).toBe("前文第一行\n第二行");
+    expect(inputTypes).toEqual(["insertFromPaste"]);
+  });
+
+  it("preserves safe clipboard HTML such as YAML code blocks in a contenteditable", () => {
+    const dom = createDom(`<main><div id="prompt-textarea" contenteditable="true"></div></main>`);
+    const composer = dom.window.document.querySelector<HTMLElement>("#prompt-textarea")!;
+    Object.defineProperty(composer, "isContentEditable", { value: true });
+    composer.focus();
+
+    expect(pasteComposer(
+      dom.window.document,
+      "result: READY_FOR_PM_READONLY_ACCEPTANCE",
+      null,
+      `<pre><code class="language-yaml">result: READY_FOR_PM_READONLY_ACCEPTANCE</code></pre><script>document.body.dataset.xss = 'true'</script>`,
+    )).toBe(true);
+    expect(composer.querySelector("pre > code")?.textContent).toContain("READY_FOR_PM_READONLY_ACCEPTANCE");
+    expect(composer.querySelector("pre > code")?.className).toBe("language-yaml");
+    expect(composer.querySelector("script")).toBeNull();
+  });
   it("inserts at the textarea caret and leaves the caret after the inserted prompt", () => {
     const dom = createDom();
     const composer = dom.window.document.querySelector<HTMLTextAreaElement>("textarea")!;
@@ -141,6 +172,70 @@ describe("quick action composer insertion", () => {
 
     expect(submitComposer(dom.window.document)).toBe(true);
     expect(clicked).toBe(true);
+  });
+
+  it("resolves a visible send button outside the composer shell when it owns the same form", () => {
+    const dom = createDom(`
+      <form id="composer-form">
+        <div data-testid="composer-shell"><textarea aria-label="Message"></textarea></div>
+      </form>
+      <button type="submit" form="composer-form" aria-label="傳送訊息">送出</button>
+    `);
+    const send = dom.window.document.querySelector<HTMLButtonElement>("button[form='composer-form']")!;
+    let clicked = 0;
+    send.addEventListener("click", () => { clicked += 1; });
+
+    expect(isComposerSendReady(dom.window.document)).toBe(true);
+    expect(submitComposer(dom.window.document)).toBe(true);
+    expect(clicked).toBe(1);
+  });
+
+  it("prefers the exact ChatGPT send-button over a generic associated candidate", () => {
+    const dom = createDom(`
+      <form id="composer-form">
+        <textarea aria-label="Message"></textarea>
+        <button type="button" aria-label="傳送訊息">generic</button>
+      </form>
+      <button type="submit" form="composer-form" data-testid="send-button">exact</button>
+    `);
+    const exact = dom.window.document.querySelector<HTMLButtonElement>("[data-testid='send-button']")!;
+    const generic = dom.window.document.querySelector<HTMLButtonElement>("button[aria-label='傳送訊息']")!;
+    let exactClicks = 0;
+    let genericClicks = 0;
+    exact.addEventListener("click", () => { exactClicks += 1; });
+    generic.addEventListener("click", () => { genericClicks += 1; });
+
+    expect(submitComposer(dom.window.document)).toBe(true);
+    expect(exactClicks).toBe(1);
+    expect(genericClicks).toBe(0);
+  });
+
+  it("fails closed when multiple visible host send controls are equivalent", () => {
+    const dom = createDom(`
+      <form><textarea aria-label="Message"></textarea>
+        <button aria-label="傳送訊息">一</button>
+        <button aria-label="傳送訊息">二</button>
+      </form>
+    `);
+    const buttons = [...dom.window.document.querySelectorAll<HTMLButtonElement>("button")];
+    let clicks = 0;
+    buttons.forEach(button => button.addEventListener("click", () => { clicks += 1; }));
+
+    expect(isComposerSendReady(dom.window.document)).toBe(false);
+    expect(submitComposer(dom.window.document)).toBe(false);
+    expect(clicks).toBe(0);
+  });
+
+  it("rejects disabled, aria-hidden, and PlanLoop-owned host lookalikes", () => {
+    const dom = createDom(`
+      <form><textarea aria-label="Message"></textarea>
+        <button aria-label="傳送訊息" disabled>disabled</button>
+        <button aria-label="傳送訊息" aria-hidden="true">hidden</button>
+        <button data-planloop-owned="floating-logo" aria-label="傳送訊息">owned</button>
+      </form>
+    `);
+    expect(isComposerSendReady(dom.window.document)).toBe(false);
+    expect(submitComposer(dom.window.document)).toBe(false);
   });
 });
 
