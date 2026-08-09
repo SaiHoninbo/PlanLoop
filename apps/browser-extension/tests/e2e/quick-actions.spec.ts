@@ -26,6 +26,27 @@ test("renders the fixed clipboard action after configured quick actions", async 
   await expect(clipboardGroup.locator("[data-planloop-clipboard-mode='send']")).toHaveText("↵");
 });
 
+test("keeps the fixed clipboard action available with zero configured actions and no assistant reply", async ({ extensionContext, loadFixture }) => {
+  const worker = extensionContext.serviceWorkers()[0] ?? await extensionContext.waitForEvent("serviceworker");
+  await worker.evaluate(async () => {
+    await chrome.storage.local.set({
+      safeCollapseEnabled: false,
+      quickActions: [],
+      pinnedAssistantMessages: [],
+      quickActionToolbarCollapse: { reply: false, composer: false },
+    });
+  });
+  const page = await loadFixture("short.html", "/c/quick-actions-zero-config");
+  await page.evaluate(() => {
+    document.querySelector("[data-message-author-role=\"assistant\"]")?.remove();
+  });
+
+  const clipboardGroup = page.locator("[data-planloop-clipboard-action=\"true\"]");
+  await expect(clipboardGroup).toHaveCount(1);
+  await expect(clipboardGroup.locator("[data-planloop-clipboard-main=\"true\"]")).toHaveText("貼上剪貼簿");
+  await expect(page.locator("[data-message-author-role=\"assistant\"]")).toHaveCount(0);
+});
+
 test("pastes clipboard text with line breaks and sends through a delayed native send button", async ({ loadFixture }) => {
   const page = await loadFixture("long-300plus.html", "/c/quick-actions-clipboard-send");
   await page.context().grantPermissions(["clipboard-read", "clipboard-write"], { origin: "https://chatgpt.com" });

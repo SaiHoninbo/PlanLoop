@@ -143,23 +143,34 @@ function dispatchComposerInput(composer: HTMLElement, prompt: string): void {
   composer.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: prompt }));
 }
 
+function dispatchBeforeInput(composer: HTMLElement, text: string, inputType: string): boolean {
+  const view = composer.ownerDocument.defaultView;
+  const InputEventCtor = view?.InputEvent ?? globalThis.InputEvent;
+  if (typeof InputEventCtor === "function") {
+    return composer.dispatchEvent(new InputEventCtor("beforeinput", {
+      bubbles: true,
+      cancelable: true,
+      inputType,
+      data: text,
+    }));
+  }
+  return composer.dispatchEvent(new Event("beforeinput", { bubbles: true, cancelable: true }));
+}
+
+function dispatchBeforePasteInput(composer: HTMLElement, text: string): boolean {
+  return dispatchBeforeInput(composer, text, "insertFromPaste");
+}
+
 function dispatchPasteInput(composer: HTMLElement, text: string): void {
   const view = composer.ownerDocument.defaultView;
   const InputEventCtor = view?.InputEvent ?? globalThis.InputEvent;
   if (typeof InputEventCtor === "function") {
-    composer.dispatchEvent(new InputEventCtor("beforeinput", {
-      bubbles: true,
-      cancelable: true,
-      inputType: "insertFromPaste",
-      data: text,
-    }));
     composer.dispatchEvent(new InputEventCtor("input", {
       bubbles: true,
       inputType: "insertFromPaste",
       data: text,
     }));
   } else {
-    composer.dispatchEvent(new Event("beforeinput", { bubbles: true, cancelable: true }));
     composer.dispatchEvent(new Event("input", { bubbles: true }));
   }
 }
@@ -167,6 +178,7 @@ function dispatchPasteInput(composer: HTMLElement, text: string): void {
 export function fillComposer(document: Document, prompt: string, savedSelection?: ComposerSelection | null): boolean {
   const composer = activeComposer(document);
   if (!composer || ("disabled" in composer && Boolean((composer as HTMLInputElement).disabled))) return false;
+  if (!dispatchBeforeInput(composer, prompt, "insertText")) return false;
 
   const selection = savedSelection?.composer === composer ? savedSelection : captureComposerSelection(document);
   if (isTextComposer(composer)) {
@@ -304,6 +316,7 @@ export function pasteComposer(
 ): boolean {
   const composer = activeComposer(document);
   if (!composer || ("disabled" in composer && Boolean((composer as HTMLInputElement).disabled))) return false;
+  if (!dispatchBeforePasteInput(composer, text)) return false;
   const selection = savedSelection?.composer === composer ? savedSelection : captureComposerSelection(document);
   if (isTextComposer(composer)) {
     const value = composer.value;

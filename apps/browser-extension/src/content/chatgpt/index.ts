@@ -48,6 +48,8 @@ import { captureSelectedContext } from "./selectedContextCapture.js";
 
 const lifecycle = new ConversationLifecycle();
 const NAVIGATION_REFRESH_INTERVAL_MS = 160;
+// The clipboard action is a fixed composer capability, independent of user-configured actions.
+const FIXED_COMPOSER_CLIPBOARD_ACTION_ENABLED = true;
 let observer: MutationObserver | null = null;
 let rootDiscoveryObserver: MutationObserver | null = null;
 let debounceHandle: number | null = null;
@@ -139,7 +141,8 @@ function updateVisibleRestoreCount(): void {
 function runtimeEnabled(): boolean {
   return extensionSettings.safeCollapseEnabled
     || extensionSettings.quickActions.some(action => action.enabled && action.label.trim() && action.prompt.trim())
-    || extensionSettings.pinnedAssistantMessages.length > 0;
+    || extensionSettings.pinnedAssistantMessages.length > 0
+    || FIXED_COMPOSER_CLIPBOARD_ACTION_ENABLED;
 }
 
 function currentPinnedMessageIds(): ReadonlySet<string> {
@@ -583,7 +586,12 @@ function renderQuickActionUi(root: HTMLElement, messages: readonly HTMLElement[]
   quickActionUi = null;
   quickActionUiRoot = root;
   quickActionUiSignature = signature;
-  if (enabledActions.length === 0 && messages.every(message => message.dataset.messageAuthorRole !== "assistant")) return;
+  const hasComposer = Boolean(document.querySelector<HTMLElement>(SELECTORS.composer));
+  if (
+    enabledActions.length === 0
+    && !hasComposer
+    && messages.every(message => message.dataset.messageAuthorRole !== "assistant")
+  ) return;
   quickActionUi = createQuickActionUi(document, root, latestAssistant, extensionSettings.quickActions, extensionSettings.quickActionToolbarCollapse, streaming, {
     onCommand: (action, mode, selection) => executeQuickAction(action, mode, selection, streaming),
     onClipboardCommand: (mode, selection) => executeClipboardAction(mode, selection, streaming),
