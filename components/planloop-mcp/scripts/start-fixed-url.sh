@@ -3,69 +3,62 @@
 set -euo pipefail
 
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/runtime-common.sh"
-CONFIG_PATH="${CLOUDFLARED_CONFIG:-$ROOT_DIR/cloudflared/config.yml}"
-TOKEN_PATH="${CLOUDFLARE_TUNNEL_TOKEN_FILE:-$ROOT_DIR/cloudflared/tunnel-token.txt}"
 FIXED_URL="https://mcp.foodiebro.tech/mcp"
+SHARED_CONTRACTS_ROOT="${PLANLOOP_SHARED_CONTRACTS_ROOT:-$ROOT_DIR/../../packages/shared-contracts}"
 
-print_missing_config_help() {
-  cat <<EOF
-固定網址模式尚未完成設定。
-
-優先建議使用 token 模式：
-1. 在 Cloudflare Zero Trust 的 mcp-local 頁面按 Add a connector
-2. 準備一個 tunnel token file
-3. 將 token 存到：
-   $TOKEN_PATH
-
-或使用舊的 config.yml 模式：
-1. cloudflared tunnel login
-2. cloudflared tunnel create mcp-local
-3. cloudflared tunnel route dns mcp-local mcp.foodiebro.tech
-4. 編輯 $CONFIG_PATH
-   - 將 tunnel UUID 填入 tunnel:
-   - 將 credentials-file 指向 ~/.cloudflared/<UUID>.json
-EOF
-}
-
-if ! find_cloudflared_bin >/dev/null; then
-  echo "Missing required command: cloudflared" >&2
+if [[ "${MCP_ACCESS_EXCHANGE_MODE:-false}" != "true" || -z "${MCP_CONTROL_PLANE_URL:-}" || -z "${MCP_ENDPOINT_IDENTITY:-}" || -z "${MCP_DEVICE_REPO_MAPPINGS_FILE:-}" || -z "${MCP_LOCAL_ROOT_APPROVALS_FILE:-}" ]]; then
+  echo "Fixed URL server startup is fail-closed until request-scoped authority is configured." >&2
+  echo "Required: MCP_ACCESS_EXCHANGE_MODE=true, MCP_CONTROL_PLANE_URL, MCP_ENDPOINT_IDENTITY, MCP_DEVICE_REPO_MAPPINGS_FILE, MCP_LOCAL_ROOT_APPROVALS_FILE." >&2
   exit 1
 fi
 
-TUNNEL_TOKEN="${CLOUDFLARE_TUNNEL_TOKEN:-}"
-if [[ -z "$TUNNEL_TOKEN" && -f "$TOKEN_PATH" ]]; then
-  TUNNEL_TOKEN="$(tr -d '\r\n' < "$TOKEN_PATH")"
+NODE_RUNTIME_BIN="$(find_node_bin)"
+if ! "$NODE_RUNTIME_BIN" -e 'const u=new URL(process.argv[1]); if(u.protocol!=="https:"||!u.hostname||u.username||u.password||u.search||u.hash||(u.pathname!==""&&u.pathname!=="/")||process.argv[1]!==u.origin)process.exit(1)' "$MCP_CONTROL_PLANE_URL"; then
+  echo "Managed $MANAGED_RUNTIME_PORT requires a credential-free HTTPS Cloud control-plane origin." >&2
+  exit 1
 fi
 
-if [[ -z "$TUNNEL_TOKEN" ]]; then
-  if [[ ! -f "$CONFIG_PATH" ]]; then
-    echo "Missing config file: $CONFIG_PATH" >&2
-    print_missing_config_help >&2
-    exit 1
-  fi
-
-  if grep -Eq 'REPLACE_WITH_TUNNEL_UUID|YOUR_TUNNEL_UUID|YOUR_MAC_USERNAME' "$CONFIG_PATH"; then
-    print_missing_config_help >&2
-    exit 1
-  fi
+if [[ ! -f "$MCP_DEVICE_REPO_MAPPINGS_FILE" ]]; then
+  echo "Missing managed device repository mapping file: $MCP_DEVICE_REPO_MAPPINGS_FILE" >&2
+  echo "Declare repositories through authenticated Desktop/Cloud authority before starting the server." >&2
+  exit 1
 fi
 
-echo "Starting local MCP server with configured roots..."
-(cd "$ROOT_DIR" && npm run roots:start:file)
-
-echo
-echo "Validating named tunnel config..."
-(cd "$ROOT_DIR" && ./scripts/validate-named-tunnel.sh)
-
-echo
-if tunnel_job_running; then
-  echo "Named tunnel is already running."
-else
-  echo "Starting named tunnel via launchctl..."
-  start_named_tunnel_job
-  sleep 2
+if [[ ! -f "$MCP_LOCAL_ROOT_APPROVALS_FILE" ]]; then
+  echo "Missing local repository approval file: $MCP_LOCAL_ROOT_APPROVALS_FILE" >&2
+  exit 1
 fi
 
+LOCAL_TSC_BIN="$ROOT_DIR/node_modules/.bin/tsc"
+SHARED_TSC_BIN="$SHARED_CONTRACTS_ROOT/node_modules/.bin/tsc"
+if [[ ! -x "$SHARED_TSC_BIN" ]]; then
+  echo "Missing local Shared Contracts TypeScript compiler: $SHARED_TSC_BIN" >&2
+  echo "Install the existing workspace dependencies before starting; startup never installs or changes dependencies." >&2
+  exit 1
+fi
+if [[ ! -x "$LOCAL_TSC_BIN" ]]; then
+  cat >&2 <<EOF
+缺少本地 TypeScript compiler：$LOCAL_TSC_BIN
+請先安裝此 MCP runtime 的依賴，再重新啟動：
+  cd "$ROOT_DIR"
+  npm ci --no-audit --no-fund
+EOF
+  exit 1
+fi
+
+echo "Building PlanLoop Shared Contracts runtime..."
+npm --prefix "$SHARED_CONTRACTS_ROOT" run build
+
+echo "Building PlanLoop MCP runtime..."
+(cd "$ROOT_DIR" && npm run build)
+
+echo "Starting local MCP server with Cloud-validated request-scoped repository binding..."
+(
+  cd "$ROOT_DIR"
+PORT="$MANAGED_RUNTIME_PORT" MCP_REQUIRE_REPO_PROVENANCE=true bash ./scripts/start-multi-root-from-file.sh
+)
+
 echo
-echo "Fixed connector URL:"
+echo "Local MCP server is ready. Existing tunnel, Cloudflare, DNS, and token state were not read or changed."
+echo "Connector URL (when an independently managed tunnel is healthy):"
 echo "$FIXED_URL"

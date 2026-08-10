@@ -4,8 +4,15 @@ set -euo pipefail
 
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/runtime-common.sh"
 CONFIG_PATH="${MCP_ROOTS_FILE:-$ROOT_DIR/mcp-roots.conf}"
+DESKTOP_RUNTIME_DIR="${PLANLOOP_DESKTOP_RUNTIME_DIR:-$HOME/Library/Application Support/PlanLoop Desktop/runtime}"
+DESKTOP_RUNTIME_DESCRIPTOR="${PLANLOOP_DESKTOP_RUNTIME_DESCRIPTOR:-$DESKTOP_RUNTIME_DIR/managed-mcp-runtime.json}"
+MAPPINGS_PATH="${MCP_DEVICE_REPO_MAPPINGS_FILE:-$DESKTOP_RUNTIME_DIR/device-repo-mappings.json}"
+APPROVALS_PATH="${MCP_LOCAL_ROOT_APPROVALS_FILE:-$DESKTOP_RUNTIME_DIR/local-root-approvals.json}"
+START_FIXED_URL_SCRIPT="${PLANLOOP_START_FIXED_URL_SCRIPT:-$ROOT_DIR/scripts/start-fixed-url.sh}"
 DEFAULT_TUNNEL_URL="https://mcp.foodiebro.tech/mcp"
-HEALTH_URL="http://127.0.0.1:8787/health"
+HEALTH_URL="http://127.0.0.1:$MANAGED_RUNTIME_PORT/health"
+STATUS_URL="http://127.0.0.1:$MANAGED_RUNTIME_PORT/status"
+EXPECTED_SERVER_BINARY="$ROOT_DIR/dist/index.js"
 
 ensure_config() {
   if [[ ! -f "$CONFIG_PATH" ]]; then
@@ -105,9 +112,8 @@ ensure_runtime_dir() {
 print_header() {
   clear || true
   echo "========================================"
-  echo "MCP 本機管理器"
+  echo "MCP Repo Declaration / Authority Manager"
   echo "========================================"
-  echo "設定檔: $CONFIG_PATH"
   echo "固定網址: $DEFAULT_TUNNEL_URL"
   echo
 }
@@ -276,48 +282,125 @@ remove_repo() {
   awk -v alias_name="$alias_name" 'index($0, alias_name "=") == 1 { next } { print }' "$CONFIG_PATH" > "$temp_file"
   mv "$temp_file" "$CONFIG_PATH"
 
-  echo "已刪除：$alias_name"
+  echo "已刪除 legacy local compatibility 設定：$alias_name"
+  echo "這不會撤銷或修改 public managed authority；請在 Desktop 重新宣告 Repo。"
 }
 
-start_server() {
-  ensure_config
-  echo "正在啟動全部常用 repo..."
-  (cd "$ROOT_DIR" && npm run roots:start:file)
-}
-
-tunnel_running() {
-  tunnel_job_running
-}
-
-start_named_tunnel() {
-  ensure_runtime_dir
-
-  if tunnel_running; then
-    echo "Named tunnel 已經在執行。"
+remove_all_repos() {
+  if [[ ! -f "$CONFIG_PATH" ]]; then
+    echo "Legacy local compatibility repo 清單不存在，沒有任何項目可清空。"
     return 0
   fi
 
-  echo "正在用 launchctl 啟動 named tunnel..."
-  start_named_tunnel_job
-  sleep 2
-  echo "已送出 named tunnel 啟動。"
+  load_roots
+  if [[ "${#ROOT_ALIASES[@]}" -eq 0 ]]; then
+    echo "Legacy local compatibility repo 清單目前是空的。"
+    return 0
+  fi
+
+  list_roots
+  echo "注意：這只會清空 legacy local compatibility mapping。"
+  echo "不會刪除硬碟上的 Git repo／資料夾，也不會停用或修改 Desktop／Cloud authority。"
+
+  local confirmation
+  read -r -p "請輸入「全部刪除」確認: " confirmation
+  confirmation="$(trim_line "$confirmation")"
+  if [[ "$confirmation" != "全部刪除" ]]; then
+    echo "已取消，legacy repo 清單沒有變更。"
+    return 0
+  fi
+
+  local removed_count="${#ROOT_ALIASES[@]}"
+  local temp_file
+  temp_file="$(mktemp)"
+  awk '
+    {
+      trimmed = $0
+      sub(/^[[:space:]]*/, "", trimmed)
+      sub(/[[:space:]]*$/, "", trimmed)
+      if (trimmed == "" || substr(trimmed, 1, 1) == "#") {
+        print $0
+      }
+    }
+  ' "$CONFIG_PATH" > "$temp_file"
+  mv "$temp_file" "$CONFIG_PATH"
+
+  echo "已清空 legacy local compatibility repo 清單，共移除 $removed_count 筆設定。"
+  echo "硬碟 Repo 與 Desktop／Cloud declaration 均未變更。"
 }
 
-restart_named_tunnel() {
-  echo "正在重啟 tunnel..."
-  (cd "$ROOT_DIR" && ./scripts/stop-tunnel.sh >/dev/null 2>&1 || true)
-  start_named_tunnel
+load_desktop_runtime_bridge() {
+  local node_bin
+  local bridge_output
+  local control_plane_url
+  local endpoint_identity
+  local mappings_file
+  local approvals_file
+  node_bin="$(find_node_bin)"
+  if [[ ! -f "$DESKTOP_RUNTIME_DESCRIPTOR" || -L "$DESKTOP_RUNTIME_DESCRIPTOR" ]]; then
+    echo "Desktop managed runtime descriptor 尚未 materialize：$DESKTOP_RUNTIME_DESCRIPTOR" >&2
+    return 1
+  fi
+  if ! bridge_output="$($node_bin - "$DESKTOP_RUNTIME_DESCRIPTOR" "$DESKTOP_RUNTIME_DIR" <<'NODE'
+const fs = require("node:fs");
+const path = require("node:path");
+const [descriptorPath, runtimeDir] = process.argv.slice(2);
+const expected = {
+  endpointIdentityFile: path.join(runtimeDir, "endpoint-identity"),
+  mappingsFile: path.join(runtimeDir, "device-repo-mappings.json"),
+  approvalsFile: path.join(runtimeDir, "local-root-approvals.json"),
+};
+function privateRegular(file) {
+  const stat = fs.lstatSync(file);
+  return stat.isFile() && !stat.isSymbolicLink() && (stat.mode & 0o077) === 0;
+}
+if (!privateRegular(descriptorPath)) process.exit(2);
+const descriptor = JSON.parse(fs.readFileSync(descriptorPath, "utf8"));
+const keys = Object.keys(descriptor).sort().join(",");
+const expectedKeys = ["accessExchangeMode", "approvalsFile", "controlPlaneURL", "endpointIdentityFile", "mappingsFile", "port", "requireRepoProvenance", "schemaVersion"].sort().join(",");
+let controlPlane;
+try { controlPlane = new URL(descriptor.controlPlaneURL); } catch { process.exit(3); }
+if (keys !== expectedKeys || descriptor.schemaVersion !== 1 || descriptor.accessExchangeMode !== true ||
+    descriptor.requireRepoProvenance !== true || descriptor.port !== 8788 ||
+    controlPlane.protocol !== "https:" || !controlPlane.hostname || controlPlane.username || controlPlane.password ||
+    controlPlane.search || controlPlane.hash || (controlPlane.pathname !== "" && controlPlane.pathname !== "/") ||
+    descriptor.controlPlaneURL !== controlPlane.origin) process.exit(3);
+for (const [key, file] of Object.entries(expected)) {
+  if (descriptor[key] !== file || !privateRegular(file)) process.exit(4);
+}
+const endpoint = fs.readFileSync(expected.endpointIdentityFile, "utf8").trim();
+if (!/^[A-Za-z0-9_-]{16,256}$/.test(endpoint)) process.exit(5);
+for (const [file, arrayKey] of [[expected.mappingsFile, "mappings"], [expected.approvalsFile, "approvals"]]) {
+  const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+  if (parsed?.schemaVersion !== 1 || !Array.isArray(parsed[arrayKey])) process.exit(6);
+}
+process.stdout.write([descriptor.controlPlaneURL, endpoint, expected.mappingsFile, expected.approvalsFile].join("\t"));
+NODE
+)"; then
+    echo "Desktop managed runtime descriptor 驗證失敗；拒絕啟動 managed ${MANAGED_RUNTIME_PORT}。" >&2
+    return 1
+  fi
+  IFS=$'\t' read -r control_plane_url endpoint_identity mappings_file approvals_file <<< "$bridge_output"
+  export MCP_ACCESS_EXCHANGE_MODE=true
+  export MCP_REQUIRE_REPO_PROVENANCE=true
+  export MCP_CONTROL_PLANE_URL="$control_plane_url"
+  export MCP_ENDPOINT_IDENTITY="$endpoint_identity"
+  export MCP_DEVICE_REPO_MAPPINGS_FILE="$mappings_file"
+  export MCP_LOCAL_ROOT_APPROVALS_FILE="$approvals_file"
+  MAPPINGS_PATH="$mappings_file"
+  APPROVALS_PATH="$approvals_file"
 }
 
-start_server_and_tunnel() {
-  echo "正在啟動固定網址模式..."
-  (cd "$ROOT_DIR" && ./scripts/start-fixed-url.sh)
+start_server_only() {
+  echo "正在啟動 Desktop managed MCP server（local ${MANAGED_RUNTIME_PORT}；不讀取或變更 tunnel/token）..."
+  load_desktop_runtime_bridge || return 1
+  (cd "$ROOT_DIR" && bash "$START_FIXED_URL_SCRIPT")
 }
 
 run_start_and_health_check() {
   local start_status=0
 
-  start_server_and_tunnel || start_status=$?
+  start_server_only || start_status=$?
 
   echo
   echo "1 已結束，現在自動執行 2：健康檢查"
@@ -332,14 +415,15 @@ run_repo_add_flow() {
 
   if "$add_command" "$@"; then
     echo
-    echo "Repo 新增成功，現在自動執行 1，再自動執行 2。"
-    run_start_and_health_check || true
+    echo "Repo 已加入 legacy local compatibility 設定；這不是 public managed authority。"
+    echo "請改用 Desktop 的『加入本地 repo』完成 identity、branch 與 DeviceRepositoryLocation 宣告。"
+    echo "不會自動啟動 fixed-url 或 tunnel，避免讓未宣告 Repo 看起來已可供 Web GPT 使用。"
   fi
 }
 
-stop_server_and_tunnel() {
-  echo "正在停止 MCP server 與 tunnel..."
-  (cd "$ROOT_DIR" && ./scripts/stop-tunnel.sh)
+stop_server_only() {
+  echo "正在停止 local MCP server；既有 tunnel 保持不變..."
+  stop_launchctl_job "$SERVER_LAUNCHD_LABEL" "$SERVER_PID_FILE" "MCP server"
 }
 
 open_config_in_editor() {
@@ -353,47 +437,170 @@ show_connector_url() {
   echo "$DEFAULT_TUNNEL_URL"
 }
 
-switch_to_copied_repo_and_tunnel() {
-  echo "正在使用剪貼簿路徑切換 root 並確保 tunnel 啟動..."
-  (cd "$ROOT_DIR" && ./scripts/mcp-command.sh use-copied-repo)
+show_declaration_guidance() {
+  echo "請在 PlanLoop Desktop 使用已驗證的加入／更新 Repo 流程。"
+  echo "Root Manager 不接受 path 字串作為 authority，也不切換 global root。"
+}
+
+show_deactivation_pending() {
+  echo "停用 declaration：UNAVAILABLE / PENDING SEPARATE AUTHENTICATED OPERATION"
+  echo "目前沒有安全的 authenticated deactivation API；本工具不會刪除本機設定來假裝停用 Cloud authority。"
+}
+
+list_managed_declarations() {
+  if [[ -z "$MAPPINGS_PATH" || ! -f "$MAPPINGS_PATH" ]]; then
+    echo "Managed declaration projection 尚未 materialize。"
+    return 1
+  fi
+  node - "$MAPPINGS_PATH" <<'NODE'
+const fs = require("node:fs");
+const input = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+if (input?.schemaVersion !== 1 || !Array.isArray(input.mappings)) process.exit(2);
+for (const item of input.mappings) {
+  const alias = typeof item?.alias === "string" ? item.alias : "<invalid>";
+  const status = typeof item?.status === "string" ? item.status : "INVALID";
+  const locationRevision = Number.isInteger(item?.locationRevision) ? item.locationRevision : "?";
+  const registryRevision = Number.isInteger(item?.registryRevision) ? item.registryRevision : "?";
+  process.stdout.write(`${alias}: ${status} locationRevision=${locationRevision} registryRevision=${registryRevision}\n`);
+}
+NODE
+}
+
+verify_filesystem_identities() {
+  if [[ -z "$MAPPINGS_PATH" || ! -f "$MAPPINGS_PATH" ]]; then
+    echo "Managed declaration projection 尚未 materialize。"
+    return 1
+  fi
+  node - "$MAPPINGS_PATH" <<'NODE'
+const crypto = require("node:crypto");
+const fs = require("node:fs");
+const input = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+let failed = false;
+for (const item of input?.mappings ?? []) {
+  let verdict = "FAIL";
+  try {
+    const real = fs.realpathSync(item.absolutePath);
+    const stat = fs.statSync(real, { bigint: true });
+    const digest = crypto.createHash("sha256").update(real).digest("hex");
+    verdict = item.status === "ACTIVE" &&
+      digest === String(item.canonicalRepoPathHash).toLowerCase() &&
+      stat.dev.toString() === item.filesystemDeviceId &&
+      stat.ino.toString() === item.filesystemInode
+      ? "PASS"
+      : "FAIL";
+  } catch {}
+  process.stdout.write(`${item.alias}: filesystem_identity=${verdict}\n`);
+  if (verdict !== "PASS") failed = true;
+}
+if (failed) process.exit(3);
+NODE
+}
+
+verify_managed_authority_files() {
+  if [[ -z "$MAPPINGS_PATH" || ! -f "$MAPPINGS_PATH" ]]; then
+    echo "Managed mapping: MISSING"
+    return 1
+  fi
+  if [[ -z "$APPROVALS_PATH" || ! -f "$APPROVALS_PATH" ]]; then
+    echo "Local approval ledger: MISSING"
+    return 1
+  fi
+  echo "Managed mapping + local approval ledger: PRESENT"
+  verify_filesystem_identities
+}
+
+show_public_health() {
+  echo "Public connector readonly health："
+  if curl -fsS "https://mcp.foodiebro.tech/health" >/dev/null 2>&1; then
+    echo "- public /health: OK"
+  else
+    echo "- public /health: UNAVAILABLE"
+    return 1
+  fi
+}
+
+show_web_gpt_e2e_guidance() {
+  echo "Web GPT E2E 必須在 connector 的 authenticated session 內執行："
+  echo "list_repositories → resolve_repository(alias) → request-scoped read_file/search_text。"
+  echo "本機 manager 不持有 Cloud credential，也不會偽造這項驗證。"
+}
+
+verify_runtime_identity() {
+  local status_json
+  status_json="$(curl -fsS "$STATUS_URL")" || {
+    echo "- MCP localhost /status: 無法連線"
+    return 1
+  }
+
+  if ! STATUS_JSON="$status_json" node <<'NODE'
+const payload = JSON.parse(process.env.STATUS_JSON ?? "{}");
+const profile = payload.active_profile ?? {};
+if (payload.mode !== "controlled_readonly") {
+  throw new Error(`mode=${payload.mode ?? "<missing>"}`);
+}
+if (!Number.isInteger(Number(profile.root_count)) || Number(profile.root_count) !== 1) {
+  throw new Error(`root_count=${profile.root_count ?? "<missing>"}`);
+}
+NODE
+  then
+    echo "- MCP runtime identity: status 不是 managed controlled_readonly 或不是單一 bootstrap root"
+    return 1
+  fi
+
+  local launchd_info
+  launchd_info="$(launchctl print "gui/$(id -u)/$SERVER_LAUNCHD_LABEL" 2>/dev/null)" || {
+    echo "- MCP launchd identity: 無法連線"
+    return 1
+  }
+
+  if ! grep -Fq -- "$EXPECTED_SERVER_BINARY" <<< "$launchd_info" ||
+    ! grep -Fq -- $'--port\n\t\t'"$MANAGED_RUNTIME_PORT" <<< "$launchd_info"; then
+    echo "- MCP runtime identity: 不符合 managed $MANAGED_RUNTIME_PORT runtime"
+    return 1
+  fi
+
+  echo "- MCP runtime identity: controlled_readonly / device-declared roots"
+  return 0
 }
 
 show_health_status() {
+  local health_status=1
   echo "健康檢查："
   if curl -fsS "$HEALTH_URL" >/dev/null 2>&1; then
+    health_status=0
     echo "- MCP localhost /health: OK"
     curl -fsS "$HEALTH_URL"
     echo
+    if ! verify_runtime_identity; then
+      echo "- MCP identity: FAIL（拒絕把其他 listener 的 HTTP 200 當作成功）"
+      return 1
+    fi
   else
     echo "- MCP localhost /health: 無法連線"
   fi
 
-  if tunnel_running; then
-    echo "- Named tunnel: 執行中"
-  else
-    echo "- Named tunnel: 未執行"
-  fi
+  echo "- Tunnel lifecycle: independently managed / not inspected or changed"
+
+  return "$health_status"
 }
 
 show_menu() {
   cat <<EOF
-[常用]
-1. 啟動固定網址（repo + tunnel）
-2. 健康檢查
+[Server / Health]
+1. 啟動 Desktop managed MCP server（server-only / local ${MANAGED_RUNTIME_PORT}）
+2. localhost 健康與 runtime identity
 3. 顯示 connector URL
-4. 用剪貼簿路徑切換 root 並啟動
-5. 停止 MCP + tunnel
-6. 重啟 tunnel
+4. public connector readonly health
+5. 停止 local MCP server（不停止 tunnel）
 
-[Repo 管理]
-7. 顯示目前 repo 清單
-8. 從剪貼簿加入 repo
-9. 手動輸入路徑加入 repo
-10. 刪除 repo
-11. 用 TextEdit 編輯設定檔
-
-[進階]
-12. 啟動全部常用 repo
+[Declaration / Authority]
+6. 顯示 Desktop 已宣告 Repo（不顯示本機 path）
+7. 透過 Desktop 新增／更新 declaration
+8. 驗證 filesystem identity 與 revision materialization
+9. 驗證 managed mapping + local approval ledger
+10. 停用 declaration 狀態
+11. 顯示 Web GPT list／resolve／read E2E 指引
+12. 一次清空 legacy local repo 清單（不刪資料夾／不動 Cloud）
 13. 離開
 EOF
 }
@@ -404,8 +611,6 @@ pause_screen() {
 }
 
 main() {
-  ensure_config
-
   while true; do
     print_header
     show_menu
@@ -413,12 +618,11 @@ main() {
     read -r -p "請選擇 [1-13]: " choice
     case "$choice" in
       1)
-        if start_server_and_tunnel; then
+        if start_server_only; then
           :
         else
           echo
-          echo "1 啟動失敗，現在自動執行 2：健康檢查"
-          show_health_status || true
+          echo "1 啟動失敗；可回主選單後手動選 2：健康檢查"
         fi
         ;;
       2)
@@ -428,31 +632,31 @@ main() {
         show_connector_url || true
         ;;
       4)
-        switch_to_copied_repo_and_tunnel || true
+        show_public_health || true
         ;;
       5)
-        stop_server_and_tunnel || true
+        stop_server_only || true
         ;;
       6)
-        restart_named_tunnel || true
+        list_managed_declarations || true
         ;;
       7)
-        list_roots || true
+        show_declaration_guidance || true
         ;;
       8)
-        run_repo_add_flow add_repo_from_clipboard || true
+        verify_filesystem_identities || true
         ;;
       9)
-        run_repo_add_flow add_repo_manually || true
+        verify_managed_authority_files || true
         ;;
       10)
-        remove_repo || true
+        show_deactivation_pending || true
         ;;
       11)
-        open_config_in_editor || true
+        show_web_gpt_e2e_guidance || true
         ;;
       12)
-        start_server || true
+        remove_all_repos || true
         ;;
       13)
         exit 0

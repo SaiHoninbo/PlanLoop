@@ -4,11 +4,16 @@ import fs from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { createHash } from "node:crypto";
+import { spawnSync } from "node:child_process";
+import { realpathSync, statSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { parseConfig } from "../src/config.js";
-import { createReadonlyApp } from "../src/index.js";
+import { assertPublicRuntimeAdmission, createReadonlyApp } from "../src/index.js";
 import { createControlledPolicyContext, createPolicyContext } from "../src/policy.js";
 import { buildHealthPayload, buildStatusPayload } from "../src/status.js";
 import type { ControlAuthoritySnapshot } from "@planloop/shared-contracts";
+import { computeMappingFingerprint } from "../src/localRootApprovals.js";
 
 async function withPolicyContext<T>(
   configArgs: string[],
@@ -82,7 +87,9 @@ test("status payload includes the required single-profile audit keys", async () 
     assert.equal(payload.mode, "readonly");
     assert.equal(payload.active_profile.name, "default");
     assert.equal(payload.active_profile.root_label, "MCP_TEST");
+    assert.equal(payload.active_profile.root_count, 1);
     assert.equal(payload.transport.mcp_path, "/mcp");
+    assert.equal(["ripgrep", "filesystem_fallback"].includes(payload.runtime.search_engine), true);
     assert.equal(payload.limits.max_file_bytes, 256 * 1024);
     assert.equal(payload.limits.max_output_bytes, 64 * 1024);
     assert.equal(payload.limits.max_search_results, 50);
@@ -94,27 +101,221 @@ test("status payload includes the required single-profile audit keys", async () 
   });
 });
 
+test("process entrypoint reserves 8788 for managed access exchange while preserving disposable legacy 8787", () => {
+  const previousProvenance = process.env.MCP_REQUIRE_REPO_PROVENANCE;
+  const previousRoots = process.env.MCP_ROOTS;
+  try {
+    delete process.env.MCP_REQUIRE_REPO_PROVENANCE;
+    const rejectedArguments = [
+      ["--root", "/private/tmp/legacy-root", "--port", "8788"],
+      ["--root-map", "first=/private/tmp/first", "--port", "8788"],
+      ["--root-map", "first=/private/tmp/first", "--root-map", "second=/private/tmp/second", "--port", "8788"],
+      ["--root", "/private/tmp/legacy-root", "--controlled", "--control-plane-url", "https://cloud.example", "--port", "8788"],
+    ];
+    for (const arguments_ of rejectedArguments) {
+      assert.throws(
+        () => assertPublicRuntimeAdmission(parseConfig(arguments_)),
+        /Port 8788 is reserved/,
+      );
+    }
+    process.env.MCP_ROOTS = "first=/private/tmp/first,second=/private/tmp/second";
+    assert.doesNotThrow(() => assertPublicRuntimeAdmission(parseConfig([])));
+    delete process.env.MCP_ROOTS;
+
+    assert.doesNotThrow(() => assertPublicRuntimeAdmission(parseConfig([
+      "--root",
+      "/private/tmp/legacy-root",
+      "--port",
+      "8787",
+    ])));
+    assert.throws(
+      () => assertPublicRuntimeAdmission(parseConfig([
+        "--root-map", "planloop=/private/tmp/planloop-bootstrap",
+        "--cloudflare-access-exchange",
+        "--endpoint-identity", "endpoint_identity_123456",
+        "--control-plane-url", "https://cloud.example",
+        "--device-repo-mappings-file", "/private/tmp/device-repo-mappings.json",
+        "--local-root-approvals-file", "/private/tmp/local-root-approvals.json",
+        "--port", "8787",
+      ])),
+      /Port 8787 is reserved for the temporary loopback mcp-local runtime/,
+    );
+
+    process.env.MCP_REQUIRE_REPO_PROVENANCE = "true";
+    const managedArguments = [
+      "--cloudflare-access-exchange",
+      "--endpoint-identity",
+      "endpoint_identity_123456",
+      "--control-plane-url",
+      "https://cloud.example",
+      "--device-repo-mappings-file",
+      "/private/tmp/device-repo-mappings.json",
+      "--local-root-approvals-file",
+      "/private/tmp/local-root-approvals.json",
+      "--port",
+      "8788",
+    ];
+    const managedBootstrapRejections = [
+      ["--root", "/private/tmp/planloop-bootstrap", ...managedArguments],
+      [...managedArguments],
+      ["--root-map", "desktop_control=/private/tmp/desktop", ...managedArguments],
+      [
+        "--root-map", "planloop=/private/tmp/planloop-bootstrap",
+        "--root-map", "desktop_control=/private/tmp/desktop",
+        ...managedArguments,
+      ],
+    ];
+    for (const arguments_ of managedBootstrapRejections) {
+      assert.throws(
+        () => assertPublicRuntimeAdmission(parseConfig(arguments_)),
+        /Port 8788 is reserved/,
+      );
+    }
+    process.env.MCP_ROOTS = "planloop=/private/tmp/planloop-bootstrap,desktop_control=/private/tmp/desktop";
+    assert.throws(
+      () => assertPublicRuntimeAdmission(parseConfig(managedArguments)),
+      /Port 8788 is reserved/,
+    );
+    delete process.env.MCP_ROOTS;
+
+    const admitted = parseConfig([
+      "--root-map",
+      "planloop=/private/tmp/planloop-bootstrap",
+      ...managedArguments,
+    ]);
+    assert.doesNotThrow(() => assertPublicRuntimeAdmission(admitted));
+    assert.equal(admitted.roots.length, 1);
+    assert.equal(admitted.roots[0]?.alias, "planloop");
+    assert.equal(admitted.rootLabel, "PLANLOOP");
+  } finally {
+    if (previousProvenance === undefined) delete process.env.MCP_REQUIRE_REPO_PROVENANCE;
+    else process.env.MCP_REQUIRE_REPO_PROVENANCE = previousProvenance;
+    if (previousRoots === undefined) delete process.env.MCP_ROOTS;
+    else process.env.MCP_ROOTS = previousRoots;
+  }
+});
+
+test("direct process entrypoint rejects arbitrary bootstrap roots with fully valid managed artifacts", async () => {
+  const parent = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-public-entrypoint-"));
+  const planloopRoot = path.join(parent, "planloop");
+  const attackerRoot = path.join(parent, "attacker-checkout");
+  const symlinkRoot = path.join(parent, "planloop-symlink");
+  const mappingsPath = path.join(parent, "mappings.json");
+  const approvalsPath = path.join(parent, "approvals.json");
+  await fs.mkdir(planloopRoot);
+  await fs.mkdir(attackerRoot);
+  await fs.symlink(planloopRoot, symlinkRoot);
+  const canonicalPlanloopRoot = await fs.realpath(planloopRoot);
+  const rootStats = statSync(canonicalPlanloopRoot, { bigint: true });
+  const mapping = {
+    deviceId: "device-public-entrypoint",
+    workspaceId: "workspace-public-entrypoint",
+    logicalRepoId: "repo-public-entrypoint",
+    alias: "planloop",
+    absolutePath: canonicalPlanloopRoot,
+    canonicalRepoPathHash: createHash("sha256").update(canonicalPlanloopRoot).digest("hex"),
+    locationRevision: 1,
+    registryRevision: 1,
+    filesystemDeviceId: rootStats.dev.toString(),
+    filesystemInode: rootStats.ino.toString(),
+    status: "ACTIVE",
+    updatedAt: "2026-08-09T00:00:00.000Z",
+  };
+  await fs.writeFile(mappingsPath, `${JSON.stringify({ schemaVersion: 1, mappings: [mapping] })}\n`, "utf8");
+  await fs.writeFile(approvalsPath, `${JSON.stringify({ schemaVersion: 1, approvals: [{
+    deviceId: mapping.deviceId,
+    workspaceId: mapping.workspaceId,
+    logicalRepoId: mapping.logicalRepoId,
+    alias: mapping.alias,
+    mappingFingerprint: computeMappingFingerprint(mapping),
+    mappingUpdatedAt: mapping.updatedAt,
+    approvedAt: "2026-08-09T00:00:01.000Z",
+    approvalSource: "DEVICE_LOCAL_STARTUP_DECLARATION",
+    approvalStatus: "APPROVED",
+  }] })}\n`, "utf8");
+
+  const managedArguments = [
+    "--cloudflare-access-exchange",
+    "--endpoint-identity", "endpoint_identity_123456",
+    "--control-plane-url", "https://cloud.example",
+    "--device-repo-mappings-file", mappingsPath,
+    "--local-root-approvals-file", approvalsPath,
+    "--port", "8788",
+  ];
+  const rejectedBootstraps = [
+    ["--root", attackerRoot],
+    [],
+    ["--root-map", `desktop_control=${attackerRoot}`],
+    ["--root-map", `planloop=${attackerRoot}`],
+    [
+      "--root-map", `planloop=${canonicalPlanloopRoot}`,
+      "--root-map", `desktop_control=${attackerRoot}`,
+    ],
+    ["--root-map", `planloop=${symlinkRoot}`],
+  ];
+  const entrypoint = fileURLToPath(new URL("../src/index.ts", import.meta.url));
+  try {
+    for (const bootstrapArguments of rejectedBootstraps) {
+      const child = spawnSync(
+        process.execPath,
+        ["--import", "tsx", entrypoint, ...bootstrapArguments, ...managedArguments],
+        {
+          cwd: path.dirname(path.dirname(entrypoint)),
+          encoding: "utf8",
+          env: { ...process.env, MCP_REQUIRE_REPO_PROVENANCE: "true" },
+          timeout: 3_000,
+        },
+      );
+      assert.equal(child.error, undefined);
+      assert.equal(child.status, 1);
+      assert.match(
+        `${child.stderr}\n${child.stdout}`,
+        /Port 8788 is reserved|MANAGED_REPOSITORY_AUTHORITY_INVALID/,
+      );
+      assert.doesNotMatch(`${child.stderr}\n${child.stdout}`, /listening on/);
+    }
+  } finally {
+    await fs.rm(parent, { recursive: true, force: true });
+  }
+});
+
 test("controlled status reports bounded mode metadata without authority or path disclosure", async () => {
   const parent = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-controlled-status-"));
   const rootPath = path.join(parent, "bound-repo");
   const mappingsPath = path.join(parent, "mappings.json");
+  const approvalsPath = path.join(parent, "approvals.json");
   await fs.mkdir(rootPath);
+  const rootStats = statSync(realpathSync(rootPath), { bigint: true });
+  const mapping = {
+    deviceId: "device-1",
+    workspaceId: "workspace-1",
+    logicalRepoId: "repo-1",
+    alias: "planloop",
+    absolutePath: rootPath,
+    canonicalRepoPathHash: createHash("sha256").update(realpathSync(rootPath)).digest("hex"),
+    locationRevision: 1,
+    registryRevision: 1,
+    filesystemDeviceId: rootStats.dev.toString(),
+    filesystemInode: rootStats.ino.toString(),
+    status: "ACTIVE",
+    updatedAt: "2026-07-19T00:00:00.000Z",
+  };
   await fs.writeFile(
     mappingsPath,
-    `${JSON.stringify({
-      schemaVersion: 1,
-      mappings: [{
-        deviceId: "device-1",
-        workspaceId: "workspace-1",
-        logicalRepoId: "repo-1",
-        alias: "planloop",
-        absolutePath: rootPath,
-        status: "ACTIVE",
-        updatedAt: "2026-07-19T00:00:00.000Z",
-      }],
-    })}\n`,
+    `${JSON.stringify({ schemaVersion: 1, mappings: [mapping] })}\n`,
     "utf8",
   );
+  await fs.writeFile(approvalsPath, `${JSON.stringify({ schemaVersion: 1, approvals: [{
+    deviceId: mapping.deviceId,
+    workspaceId: mapping.workspaceId,
+    logicalRepoId: mapping.logicalRepoId,
+    alias: mapping.alias,
+    mappingFingerprint: computeMappingFingerprint(mapping),
+    mappingUpdatedAt: mapping.updatedAt,
+    approvedAt: "2026-07-19T00:00:01.000Z",
+    approvalSource: "DEVICE_LOCAL_STARTUP_DECLARATION",
+    approvalStatus: "APPROVED",
+  }] })}\n`, "utf8");
 
   try {
     const config = parseConfig([
@@ -123,6 +324,8 @@ test("controlled status reports bounded mode metadata without authority or path 
       "--controlled",
       "--device-repo-mappings-file",
       mappingsPath,
+      "--local-root-approvals-file",
+      approvalsPath,
       "--control-plane-url",
       "https://cloud.example",
     ]);
@@ -132,6 +335,10 @@ test("controlled status reports bounded mode metadata without authority or path 
       workspaceId: "workspace-1",
       deviceId: "device-1",
       repositoryId: "repo-1",
+      canonicalAlias: "planloop",
+      canonicalRepoPathHash: createHash("sha256").update(realpathSync(rootPath)).digest("hex"),
+      locationRevision: 1,
+      registryRevision: 1,
       activeGoalRef: "goal-1",
       authorityRevision: 1,
       scope: ["readonly_filesystem"],
@@ -144,6 +351,7 @@ test("controlled status reports bounded mode metadata without authority or path 
     assert.equal(payload.mode, "controlled_readonly");
     assert.equal(payload.active_profile.name, "default");
     assert.equal(payload.active_profile.root_label, "BOUND_REPOSITORY");
+    assert.equal(payload.active_profile.root_count, 1);
     assert.equal(payload.audit.root_exists, true);
     assert.equal(payload.audit.root_is_directory, true);
     assert.equal(payload.audit.root_realpath_resolved, true);
@@ -152,6 +360,7 @@ test("controlled status reports bounded mode metadata without authority or path 
       "audit",
       "limits",
       "mode",
+      "runtime",
       "server",
       "status",
       "transport",
@@ -174,6 +383,29 @@ test("health payload preserves the existing compatibility fields", async () => {
       mode: "readonly",
       root_label: "MCP_TEST",
     });
+  });
+});
+
+test("public controlled mode disables operator console routes even with a spoofed localhost Host header", async () => {
+  await withPolicyContext([], async ({ policyContext }) => {
+    policyContext.config.accessExchangeMode = true;
+    policyContext.config.controlledMode = true;
+    const app = createReadonlyApp(policyContext);
+    const server = await new Promise<import("node:http").Server>(resolve => {
+      const listener = app.listen(0, "127.0.0.1", () => resolve(listener));
+    });
+    try {
+      const address = server.address();
+      assert.ok(address && typeof address !== "string");
+      for (const route of ["/", "/console", "/console/runs", "/console/gates", "/console/artifacts", "/console/evidence", "/console/decision-debt"]) {
+        const result = await requestWithHostHeader({ host: "127.0.0.1", port: address.port, path: route, hostHeader: "localhost" });
+        assert.equal(result.statusCode, 404, route);
+      }
+      assert.equal((await fetch(`http://127.0.0.1:${address.port}/health`)).status, 200);
+      assert.equal((await fetch(`http://127.0.0.1:${address.port}/status`)).status, 200);
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
   });
 });
 

@@ -1,8 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { statSync } from "node:fs";
 import type { Server as HttpServer } from "node:http";
 import type { FastifyInstance } from "fastify";
 import type { ControlAuthoritySnapshot } from "@planloop/shared-contracts";
@@ -25,6 +27,7 @@ import {
   createPolicyContext,
   PolicyError,
 } from "../src/policy.js";
+import { computeMappingFingerprint } from "../src/localRootApprovals.js";
 
 const REQUIRED_ENV_NAMES = [
   "PLANLOOP_CROSS_LANE_CLOUD_URL",
@@ -35,6 +38,10 @@ const REQUIRED_ENV_NAMES = [
   "PLANLOOP_CROSS_LANE_REPOSITORY_ID",
   "PLANLOOP_CROSS_LANE_ACTIVE_GOAL_REF",
   "PLANLOOP_CROSS_LANE_AUTHORITY_REVISION",
+  "PLANLOOP_CROSS_LANE_REPOSITORY_ROOT",
+  "PLANLOOP_CROSS_LANE_CANONICAL_REPO_PATH_HASH",
+  "PLANLOOP_CROSS_LANE_LOCATION_REVISION",
+  "PLANLOOP_CROSS_LANE_REGISTRY_REVISION",
 ] as const;
 
 type RequiredCrossLaneEnv = {
@@ -140,8 +147,9 @@ async function writeBoundRepository(
     workspaceId: string;
     repositoryId: string;
   },
+  existingRoot?: string,
 ): Promise<{ root: string; mappingFile: string }> {
-  const root = path.join(parent, "bound-repository");
+  const root = existingRoot ?? path.join(parent, "bound-repository");
   const mappingFile = path.join(parent, "device-repo-mappings.json");
   await fs.mkdir(root, { recursive: true });
   await fs.writeFile(
@@ -161,6 +169,9 @@ async function writeBoundRepository(
             logicalRepoId: mappingIdentity.repositoryId,
             alias: "bound",
             absolutePath: root,
+            canonicalRepoPathHash: createHash("sha256").update(await fs.realpath(root)).digest("hex"),
+            locationRevision: 1,
+            registryRevision: 1,
             status: "ACTIVE",
             updatedAt: new Date().toISOString(),
           },
@@ -196,6 +207,10 @@ function authorityExpectation(env: RequiredCrossLaneEnv) {
     repositoryId: env.PLANLOOP_CROSS_LANE_REPOSITORY_ID,
     activeGoalRef: env.PLANLOOP_CROSS_LANE_ACTIVE_GOAL_REF,
     authorityRevision,
+    canonicalAlias: "bound",
+    canonicalRepoPathHash: env.PLANLOOP_CROSS_LANE_CANONICAL_REPO_PATH_HASH,
+    locationRevision: Number(env.PLANLOOP_CROSS_LANE_LOCATION_REVISION),
+    registryRevision: Number(env.PLANLOOP_CROSS_LANE_REGISTRY_REVISION),
   };
 }
 
@@ -211,6 +226,10 @@ function assertAuthorityFields(
       repositoryId: authority.repositoryId,
       activeGoalRef: authority.activeGoalRef,
       authorityRevision: authority.authorityRevision,
+      canonicalAlias: authority.canonicalAlias,
+      canonicalRepoPathHash: authority.canonicalRepoPathHash,
+      locationRevision: authority.locationRevision,
+      registryRevision: authority.registryRevision,
     },
     authorityExpectation(env),
   );
@@ -272,6 +291,12 @@ async function createDeviceAwareNegativeFixture(parent: string): Promise<{
   store.addMembershipRepositoryAssignment(
     identity.membershipId,
     identity.repositoryId,
+  );
+  store.addDeviceRepositoryDeclaration(
+    identity.membershipId,
+    identity.repositoryId,
+    identity.workspaceId,
+    identity.deviceId,
   );
 
   const human = {
@@ -360,6 +385,173 @@ async function createDeviceAwareNegativeFixture(parent: string): Promise<{
   };
 }
 
+test("one controlled MCP endpoint reads three declared repositories one capability-bound request at a time", async () => {
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-three-repo-e2e-"));
+  const devices = new InMemoryDeviceStore();
+  const store = new DeviceAwareControlPlaneStore(devices);
+  let cloud: FastifyInstance | undefined;
+  let mcpServer: HttpServer | undefined;
+  try {
+    const identity = {
+      organizationId: "three-repo-organization",
+      workspaceId: "three-repo-workspace",
+      membershipId: "three-repo-membership",
+      deviceId: "three-repo-device",
+    };
+    const repositories = [
+      { id: "three-repo-planloop", alias: "planloop", content: "planloop-e2e\n" },
+      { id: "three-repo-desktop", alias: "desktop_control", content: "desktop-control-e2e\n" },
+      { id: "three-repo-idin", alias: "idin_pm", content: "idin-pm-e2e\n" },
+    ];
+    const mappings: Array<Record<string, unknown>> = [];
+    for (const [index, repository] of repositories.entries()) {
+      const root = path.join(tempDir, repository.alias);
+      await fs.mkdir(root);
+      await fs.writeFile(path.join(root, "IDENTITY.txt"), repository.content, "utf8");
+      const canonicalRoot = await fs.realpath(root);
+      const canonicalRepoPathHash = createHash("sha256").update(canonicalRoot).digest("hex");
+      const rootStats = statSync(canonicalRoot, { bigint: true });
+      mappings.push({
+        deviceId: identity.deviceId,
+        workspaceId: identity.workspaceId,
+        logicalRepoId: repository.id,
+        alias: repository.alias,
+        absolutePath: root,
+        canonicalRepoPathHash,
+        locationRevision: index + 1,
+        registryRevision: 7,
+        filesystemDeviceId: rootStats.dev.toString(),
+        filesystemInode: rootStats.ino.toString(),
+        status: "ACTIVE",
+        updatedAt: "2026-08-09T00:00:00.000Z",
+      });
+      store.addRepository({
+        id: repository.id,
+        organizationId: identity.organizationId,
+        workspaceId: identity.workspaceId,
+        logicalKey: repository.alias,
+        displayName: repository.alias,
+        normalizedRemoteIdentity: `https://example.invalid/${repository.alias}`,
+        status: "ACTIVE",
+      });
+      store.addDeviceRepositoryDeclaration(
+        identity.membershipId,
+        repository.id,
+        identity.workspaceId,
+        identity.deviceId,
+        {
+          canonicalAlias: repository.alias,
+          canonicalRepoPathHash,
+          locationRevision: index + 1,
+          registryRevision: 7,
+        },
+      );
+    }
+    const mappingsFile = path.join(tempDir, "device-repo-mappings.json");
+    const approvalsFile = path.join(tempDir, "local-root-approvals.json");
+    await fs.writeFile(mappingsFile, `${JSON.stringify({ schemaVersion: 1, mappings }, null, 2)}\n`, "utf8");
+    await fs.writeFile(approvalsFile, `${JSON.stringify({
+      schemaVersion: 1,
+      approvals: mappings.map(mapping => ({
+        deviceId: mapping.deviceId,
+        workspaceId: mapping.workspaceId,
+        logicalRepoId: mapping.logicalRepoId,
+        alias: mapping.alias,
+        mappingFingerprint: computeMappingFingerprint(mapping as never),
+        mappingUpdatedAt: mapping.updatedAt,
+        approvedAt: "2026-08-09T00:00:01.000Z",
+        approvalSource: "DEVICE_LOCAL_STARTUP_DECLARATION",
+        approvalStatus: "APPROVED",
+      })),
+    }, null, 2)}\n`, "utf8");
+
+    await devices.saveDevice({
+      id: identity.deviceId,
+      organizationId: identity.organizationId,
+      workspaceId: identity.workspaceId,
+      membershipId: identity.membershipId,
+      publicKeyPem: "three-repo-test-key",
+      status: "ACTIVE",
+      lastHeartbeatAt: null,
+    });
+    store.addMembership(identity.membershipId);
+    const human = {
+      subject: "three-repo-user",
+      normalizedIssuer: "https://idp.example",
+      organizationId: identity.organizationId,
+      membershipId: identity.membershipId,
+      membershipActive: true,
+      providerBindingId: "three-repo-binding",
+      tenantClaimValue: null,
+      claims: {},
+    };
+    const now = Date.now();
+    const session = await createControlSession(human, {
+      workspaceId: identity.workspaceId,
+      deviceId: identity.deviceId,
+      membershipId: identity.membershipId,
+      projectRef: "project_ref-01",
+    }, store, devices, now);
+    await setActiveGoal(session.id, "three-repo-goal", store, now);
+
+    cloud = buildCloudApp({
+      providerStore: new InMemoryProviderCandidateStore([]),
+      deviceStore: devices,
+      controlPlaneStore: store,
+      resolveMembership: async () => ({ membershipActive: true, role: "workspace_owner", membershipId: identity.membershipId }),
+    });
+    const cloudAddress = await cloud.listen({ host: "127.0.0.1", port: 0 });
+    const config = parseConfig([
+      "--root",
+      String(mappings[0]?.absolutePath),
+      "--controlled",
+      "--device-repo-mappings-file",
+      mappingsFile,
+      "--local-root-approvals-file",
+      approvalsFile,
+      "--control-plane-url",
+      cloudAddress,
+    ]);
+    mcpServer = await listenHttp(createReadonlyApp(await createPolicyContext(config)));
+    const endpoint = mcpUrl(mcpServer);
+    let previousCapability: string | undefined;
+
+    for (const repository of repositories) {
+      await bindRepository(session.id, repository.id, store, Date.now());
+      const capability = await issueReadonlyCapability(session.id, { ttlSeconds: 60 }, store, Date.now());
+      if (previousCapability) {
+        const replay = await postMcp(endpoint, { jsonrpc: "2.0", id: `replay-${repository.alias}`, method: "tools/list", params: {} }, previousCapability);
+        assert.equal(replay.response.status, 401);
+        assert.deepEqual(replay.payload, { error: "CAPABILITY_STALE" });
+      }
+      const crossRepository = await postMcp(endpoint, {
+        jsonrpc: "2.0",
+        id: `cross-${repository.alias}`,
+        method: "tools/call",
+        params: { name: "read_file", arguments: { repository_alias: repository.alias === "planloop" ? "idin_pm" : "planloop", relative_path: "IDENTITY.txt" } },
+      }, capability.token);
+      assert.equal(crossRepository.response.status, 200);
+      assert.equal(crossRepository.payload.result?.isError, true);
+      assert.match(JSON.stringify(crossRepository.payload.result), /REPOSITORY_ALIAS_MISMATCH/);
+
+      const read = await postMcp(endpoint, {
+        jsonrpc: "2.0",
+        id: `read-${repository.alias}`,
+        method: "tools/call",
+        params: { name: "read_file", arguments: { repository_alias: repository.alias, relative_path: "IDENTITY.txt" } },
+      }, capability.token);
+      assert.equal(read.response.status, 200);
+      assert.notEqual(read.payload.result?.isError, true);
+      assert.match(JSON.stringify(read.payload.result), new RegExp(repository.content.trim()));
+      previousCapability = capability.token;
+    }
+  } finally {
+    if (mcpServer) await closeHttp(mcpServer);
+    if (cloud) await cloud.close();
+    await fs.rm(tempDir, { recursive: true, force: true });
+  }
+});
+
 test(
   "controlled Cloud authority converges into a real MCP readonly call and fails closed",
   { skip: orchestrationSkipReason },
@@ -379,7 +571,7 @@ test(
         deviceId: identity.deviceId,
         workspaceId: identity.workspaceId,
         repositoryId: identity.repositoryId,
-      });
+      }, env.PLANLOOP_CROSS_LANE_REPOSITORY_ROOT);
       const config = parseConfig([
         "--root",
         bound.root,
@@ -481,7 +673,7 @@ test(
           method: "tools/call",
           params: {
             name: "read_file",
-            arguments: { relative_path: "README.md" },
+            arguments: { repository_alias: "bound", relative_path: "README.md" },
           },
         },
         env.PLANLOOP_CROSS_LANE_CAPABILITY,

@@ -40,6 +40,8 @@
     "node": ">=20"
   },
   "dependencies": {
+    "@modelcontextprotocol/node": "2.0.0",
+    "@modelcontextprotocol/server": "2.0.0",
     "@modelcontextprotocol/sdk": "^1.29.0",
     "@planloop/review-skills": "file:../../packages/planloop-review-skills",
     "@planloop/shared-contracts": "file:../../packages/shared-contracts",

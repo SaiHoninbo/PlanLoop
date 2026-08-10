@@ -9,13 +9,14 @@ import {
   formatScopedPath,
   isDeniedRelativePath,
   isMultiRoot,
+  requireRepositoryAlias,
   resolveScopedPath,
-  safeReaddir,
   toErrorEnvelope,
 } from "../policy.js";
 import type { DirEntryRecord, ToolEnvelope } from "../types.js";
 
 const listDirInputSchema = z.object({
+  repository_alias: z.string().optional(),
   relative_path: z.string().default(""),
 });
 
@@ -38,6 +39,8 @@ const listDirOutputSchema = z.object({
   }),
 });
 
+const MAX_DIRECTORY_ENTRIES = 500;
+
 function entryType(dirent: Dirent): DirEntryRecord["type"] {
   if (dirent.isDirectory()) {
     return "directory";
@@ -59,10 +62,11 @@ export function registerListDirTool(server: McpServer, context: PolicyContext): 
       inputSchema: listDirInputSchema,
       outputSchema: listDirOutputSchema,
     },
-    async ({ relative_path }) => {
+    async ({ repository_alias, relative_path }) => {
       const state = createToolState();
 
       try {
+        requireRepositoryAlias(context, repository_alias);
         if (isMultiRoot(context) && (relative_path.trim() === "" || relative_path.trim() === ".")) {
           const output: ToolEnvelope<{ entries: DirEntryRecord[] }> = {
             tool: "list_dir",
@@ -90,36 +94,36 @@ export function registerListDirTool(server: McpServer, context: PolicyContext): 
         }
 
         const resolved = await resolveScopedPath(context, relative_path);
-        const entries = await safeReaddir(context, resolved);
-
-        const visibleEntries = entries.filter(dirent => {
-          const childRelativePath =
-            resolved.relativePath === "."
-              ? dirent.name
-              : `${resolved.relativePath}/${dirent.name}`;
-          return !isDeniedRelativePath(context, childRelativePath);
-        });
-
-        if (visibleEntries.length !== entries.length) {
-          state.warnings.push({
-            code: "hidden_entries",
-            message: "Some entries were hidden by deny patterns.",
-          });
+        const records: DirEntryRecord[] = [];
+        const structuredBudget = Math.max(1_024, Math.min(context.config.maxStructuredContentBytes, context.config.maxOutputBytes) - 4_096);
+        let recordBytes = 0;
+        let hidden = false;
+        const directory = await fs.opendir(resolved.realPath);
+        for await (const dirent of directory) {
+          const childRelativePath = resolved.relativePath === "." ? dirent.name : `${resolved.relativePath}/${dirent.name}`;
+          if (isDeniedRelativePath(context, childRelativePath)) {
+            hidden = true;
+            continue;
+          }
+          if (records.length >= MAX_DIRECTORY_ENTRIES) {
+            state.truncated = true;
+            state.warnings.push({ code: "max_directory_entries", message: `Directory listing capped at ${MAX_DIRECTORY_ENTRIES} entries.` });
+            break;
+          }
+          const absolutePath = path.join(resolved.realPath, dirent.name);
+          const stat = await fs.lstat(absolutePath);
+          const record = { name: dirent.name, type: entryType(dirent), size: stat.size, modified_at: stat.mtime.toISOString() } satisfies DirEntryRecord;
+          const nextBytes = Buffer.byteLength(JSON.stringify(record), "utf8") + 1;
+          if (recordBytes + nextBytes > structuredBudget) {
+            state.truncated = true;
+            state.warnings.push({ code: "structured_content_budget", message: `Directory output capped at ${context.config.maxStructuredContentBytes} bytes.` });
+            break;
+          }
+          records.push(record);
+          recordBytes += nextBytes;
         }
 
-        const records = await Promise.all(
-          visibleEntries.map(async dirent => {
-            const absolutePath = path.join(resolved.realPath, dirent.name);
-            const stat = await fs.lstat(absolutePath);
-
-            return {
-              name: dirent.name,
-              type: entryType(dirent),
-              size: stat.size,
-              modified_at: stat.mtime.toISOString(),
-            } satisfies DirEntryRecord;
-          }),
-        );
+        if (hidden) state.warnings.push({ code: "hidden_entries", message: "Some entries were hidden by deny patterns." });
 
         const output: ToolEnvelope<{ entries: DirEntryRecord[] }> = {
           tool: "list_dir",

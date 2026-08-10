@@ -4,10 +4,11 @@ set -euo pipefail
 
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/runtime-common.sh"
 
-PORT="${PORT:-8787}"
+PORT="${PORT:-$LEGACY_LOCAL_PORT}"
 HOST="${HOST:-127.0.0.1}"
 ALLOWED_HOSTS="${ALLOWED_HOSTS:-${MCP_ALLOWED_HOSTS:-mcp.foodiebro.tech}}"
 ROOT_PATH="${1:-}"
+CANONICAL_REPO_ROOT="${PLANLOOP_CANONICAL_ROOT:-$(cd "$ROOT_DIR/../.." && pwd -P)}"
 
 usage() {
   cat <<EOF
@@ -43,6 +44,11 @@ fi
 
 if [[ ! -d "$ROOT_PATH" ]]; then
   echo "Root path does not exist: $ROOT_PATH" >&2
+  exit 1
+fi
+
+if [[ "$PORT" == "$MANAGED_RUNTIME_PORT" ]]; then
+  echo "Refusing legacy single-root switch on managed $MANAGED_RUNTIME_PORT; use PlanLoop Desktop managed startup." >&2
   exit 1
 fi
 
@@ -89,7 +95,7 @@ if [[ -n "$ALLOWED_HOSTS" ]]; then
   done
 fi
 
-submit_launchctl_job \
+submit_mcp_server_job \
   "$SERVER_LAUNCHD_LABEL" \
   "$SERVER_LOG" \
   "$SERVER_LOG" \

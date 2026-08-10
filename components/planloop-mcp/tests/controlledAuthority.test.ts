@@ -3,22 +3,29 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { createHash } from "node:crypto";
+import { realpathSync, statSync } from "node:fs";
 import { parseConfig } from "../src/config.js";
 import {
   ControlledAuthorityError,
+  createMcpTraceChannel,
   parseCapabilityBearer,
+  parseCloudflareAccessAssertion,
 } from "../src/controlledAuthority.js";
 import { HttpControlPlaneClient } from "../src/controlPlaneClient.js";
 import {
   createControlledPolicyContext,
+  createPolicyContext,
   isMultiRoot,
   parseScopedPath,
   PolicyError,
 } from "../src/policy.js";
 import { createReadonlyApp } from "../src/index.js";
 import type { ControlAuthoritySnapshot } from "@planloop/shared-contracts";
+import { computeMappingFingerprint } from "../src/localRootApprovals.js";
 
 const VALID_TOKEN = "capability_12345678901234567890";
+const TRACE_REQUEST_ID = "00000000-0000-4000-8000-000000000000";
 
 function makeAuthority(
   overrides: Partial<ControlAuthoritySnapshot> = {},
@@ -29,12 +36,20 @@ function makeAuthority(
     workspaceId: "workspace-1",
     deviceId: "device-1",
     repositoryId: "repo-1",
+    canonicalAlias: "planloop",
+    canonicalRepoPathHash: "a".repeat(64),
+    locationRevision: 1,
+    registryRevision: 1,
     activeGoalRef: "goal-1",
     authorityRevision: 1,
     scope: ["readonly_filesystem"],
     expiresAt: "2099-07-19T00:05:00.000Z",
     ...overrides,
   };
+}
+
+function pathDigest(root: string): string {
+  return createHash("sha256").update(realpathSync(root)).digest("hex");
 }
 
 async function withTempDir<T>(run: (tempDir: string) => Promise<T>): Promise<T> {
@@ -55,6 +70,25 @@ async function writeMappings(
     `${JSON.stringify({ schemaVersion: 1, mappings }, null, 2)}\n`,
     "utf8",
   );
+  const approvalsPath = path.join(path.dirname(filePath), "local-root-approvals.json");
+  await fs.writeFile(approvalsPath, `${JSON.stringify({
+    schemaVersion: 1,
+    approvals: mappings.map(candidate => ({
+      deviceId: candidate.deviceId,
+      workspaceId: candidate.workspaceId,
+      logicalRepoId: candidate.logicalRepoId,
+      alias: candidate.alias,
+      mappingFingerprint: computeMappingFingerprint(candidate as never),
+      mappingUpdatedAt: new Date(String(candidate.updatedAt)).toISOString(),
+      approvedAt: "2026-07-19T00:00:01.000Z",
+      approvalSource: "DEVICE_LOCAL_STARTUP_DECLARATION",
+      approvalStatus: "APPROVED",
+    })),
+  }, null, 2)}\n`, "utf8");
+}
+
+function approvalArgs(mappingsPath: string): string[] {
+  return ["--local-root-approvals-file", path.join(path.dirname(mappingsPath), "local-root-approvals.json")];
 }
 
 function mapping(absolutePath: string, overrides: Record<string, unknown> = {}) {
@@ -66,9 +100,48 @@ function mapping(absolutePath: string, overrides: Record<string, unknown> = {}) 
     absolutePath,
     status: "ACTIVE",
     updatedAt: "2026-07-19T00:00:00.000Z",
+    canonicalRepoPathHash: pathDigest(absolutePath),
+    locationRevision: 1,
+    registryRevision: 1,
+    filesystemDeviceId: statSync(realpathSync(absolutePath), { bigint: true }).dev.toString(),
+    filesystemInode: statSync(realpathSync(absolutePath), { bigint: true }).ino.toString(),
     ...overrides,
   };
 }
+
+test("MCP trace channel writes only allowlisted metadata with restricted permissions", async () => {
+  await withTempDir(async tempDir => {
+    const tracePath = path.join(tempDir, "trace", "events.ndjson");
+    const channel = createMcpTraceChannel(tracePath);
+    channel.write({
+      request_id: TRACE_REQUEST_ID,
+      stage: "request.received",
+      route: "/mcp",
+      method: "POST",
+      assertion_present: true,
+      assertion_three_segment_shape: true,
+      ...( { assertion: "header.payload.signature", token: "capability-secret" } as unknown as Record<string, unknown>),
+    } as never);
+    channel.write({
+      request_id: TRACE_REQUEST_ID,
+      stage: "authority.exchange.result",
+      http_status: 502,
+      error_code: "UNKNOWN_SECRET_ERROR",
+      elapsed_ms: 12,
+    });
+    await channel.flush();
+
+    const directoryStat = await fs.stat(path.dirname(tracePath));
+    const fileStat = await fs.stat(tracePath);
+    assert.equal(directoryStat.mode & 0o777, 0o700);
+    assert.equal(fileStat.mode & 0o777, 0o600);
+    const content = await fs.readFile(tracePath, "utf8");
+    assert.match(content, /"route":"\/mcp"/);
+    assert.match(content, /"error_code":"UNPARSEABLE"/);
+    assert.doesNotMatch(content, /header\.payload\.signature|capability-secret|UNKNOWN_SECRET_ERROR|assertion"|token"/);
+    await channel.close();
+  });
+});
 
 async function assertControlledContextRejects(
   config: Parameters<typeof createControlledPolicyContext>[0],
@@ -106,6 +179,39 @@ test("controlled mode requires exactly one well-formed Bearer capability", () =>
   assert.equal(parseCapabilityBearer({ authorization: `Bearer ${VALID_TOKEN}` }), VALID_TOKEN);
 });
 
+test("access exchange mode requires HTTPS, endpoint identity, and a redacted JWT assertion", () => {
+  assert.throws(
+    () => parseConfig([
+      "--cloudflare-access-exchange",
+      "--control-plane-url", "http://cloud.example",
+      "--endpoint-identity", "endpoint_identity_123456",
+    ]),
+    /HTTPS control-plane URL/,
+  );
+
+  const config = parseConfig([
+    "--cloudflare-access-exchange",
+    "--control-plane-url", "https://cloud.example",
+    "--endpoint-identity", "endpoint_identity_123456",
+  ]);
+  assert.equal(config.accessExchangeMode, true);
+  assert.equal(config.controlledMode, true);
+  assert.equal(config.endpointIdentity, "endpoint_identity_123456");
+
+  const assertion = "header.payload.signature";
+  assert.equal(parseCloudflareAccessAssertion({ "cf-access-jwt-assertion": assertion }), assertion);
+  for (const headers of [{}, { "cf-access-jwt-assertion": "not-a-jwt" }]) {
+    assert.throws(
+      () => parseCloudflareAccessAssertion(headers),
+      error => error instanceof ControlledAuthorityError && error.code.startsWith("ACCESS_ASSERTION") || error instanceof ControlledAuthorityError && error.code === "INVALID_ACCESS_ASSERTION",
+    );
+  }
+  assert.throws(
+    () => parseCloudflareAccessAssertion({ "cf-access-jwt-assertion": "bad.secret.value!" }),
+    error => error instanceof ControlledAuthorityError && !String((error as Error).message).includes("bad.secret.value"),
+  );
+});
+
 test("controlled policy context selects only the bound device workspace repository mapping", async () => {
   await withTempDir(async tempDir => {
     const root = path.join(tempDir, "repo");
@@ -118,15 +224,37 @@ test("controlled policy context selects only the bound device workspace reposito
       "--root", path.join(tempDir, "legacy-root"),
       "--controlled",
       "--device-repo-mappings-file", mappings,
+      ...approvalArgs(mappings),
       "--control-plane-url", "https://cloud.example",
     ]);
-    const context = await createControlledPolicyContext(config, makeAuthority());
+    const context = await createControlledPolicyContext(config, makeAuthority({ canonicalRepoPathHash: pathDigest(root) }));
     assert.equal(context.serverMode, "controlled_readonly");
     assert.equal(context.roots.length, 1);
-    assert.equal(context.rootPath, root);
+    assert.equal(context.rootPath, await fs.realpath(root));
     assert.equal(context.roots[0]?.alias, "bound");
     assert.equal(context.authority?.sessionId, "session-1");
     assert.equal(context.authority?.repositoryId, "repo-1");
+  });
+});
+
+test("controlled policy uses the verified canonical realpath as the bound root", async t => {
+  await withTempDir(async tempDir => {
+    const root = path.join(tempDir, "repo");
+    const symlink = path.join(tempDir, "repo-link");
+    const mappings = path.join(tempDir, "mappings.json");
+    await fs.mkdir(root);
+    try {
+      await fs.symlink(root, symlink);
+    } catch (error) {
+      t.skip(`symlinks unavailable: ${String(error)}`);
+      return;
+    }
+    await writeMappings(mappings, [mapping(symlink)]);
+    const config = parseConfig(["--root", root, "--controlled", "--device-repo-mappings-file", mappings, ...approvalArgs(mappings), "--control-plane-url", "https://cloud.example"]);
+    const context = await createControlledPolicyContext(config, makeAuthority({ canonicalRepoPathHash: pathDigest(root) }));
+    assert.equal(context.rootPath, await fs.realpath(root));
+    assert.equal(context.roots[0]?.rootPath, await fs.realpath(root));
+    assert.notEqual(context.rootPath, symlink);
   });
 });
 
@@ -140,6 +268,7 @@ test("wrong device, workspace, and repository authorities fail closed", async ()
       "--root", root,
       "--controlled",
       "--device-repo-mappings-file", mappings,
+      ...approvalArgs(mappings),
       "--control-plane-url", "https://cloud.example",
     ]);
 
@@ -148,8 +277,33 @@ test("wrong device, workspace, and repository authorities fail closed", async ()
       makeAuthority({ workspaceId: "other-workspace" }),
       makeAuthority({ repositoryId: "other-repository" }),
     ]) {
-      await assertControlledContextRejects(config, authority, "REPOSITORY_CONTEXT_REQUIRED");
+      await assertControlledContextRejects(config, { ...authority, canonicalRepoPathHash: pathDigest(root) }, "REPOSITORY_CONTEXT_REQUIRED");
     }
+  });
+});
+
+test("Cloud alias, path digest, location revision, and registry revision must match local authority", async () => {
+  await withTempDir(async tempDir => {
+    const root = path.join(tempDir, "repo");
+    const substituted = path.join(tempDir, "substituted");
+    const mappings = path.join(tempDir, "mappings.json");
+    await fs.mkdir(root);
+    await fs.mkdir(substituted);
+    await writeMappings(mappings, [mapping(root)]);
+    const config = parseConfig(["--root", root, "--controlled", "--device-repo-mappings-file", mappings, ...approvalArgs(mappings), "--control-plane-url", "https://cloud.example"]);
+    const exact = makeAuthority({ canonicalRepoPathHash: pathDigest(root) });
+
+    for (const authority of [
+      { ...exact, canonicalAlias: "other" },
+      { ...exact, canonicalRepoPathHash: "b".repeat(64) },
+      { ...exact, locationRevision: 2 },
+      { ...exact, registryRevision: 2 },
+    ]) {
+      await assertControlledContextRejects(config, authority, "REPOSITORY_AUTHORITY_MISMATCH");
+    }
+
+    await writeMappings(mappings, [mapping(substituted)]);
+    await assertControlledContextRejects(config, exact, "REPOSITORY_AUTHORITY_MISMATCH");
   });
 });
 
@@ -163,10 +317,11 @@ test("inactive mapping fails closed instead of binding the repository", async ()
       "--root", root,
       "--controlled",
       "--device-repo-mappings-file", mappings,
+      ...approvalArgs(mappings),
       "--control-plane-url", "https://cloud.example",
     ]);
 
-    await assertControlledContextRejects(config, makeAuthority(), "REPOSITORY_MAPPING_AMBIGUOUS");
+    await assertControlledContextRejects(config, makeAuthority({ canonicalRepoPathHash: pathDigest(root) }), "REPOSITORY_AUTHORITY_MISMATCH");
   });
 });
 
@@ -185,10 +340,11 @@ test("duplicate logical mapping identity fails closed before controlled binding"
       "--root", firstRoot,
       "--controlled",
       "--device-repo-mappings-file", mappings,
+      ...approvalArgs(mappings),
       "--control-plane-url", "https://cloud.example",
     ]);
 
-    await assertControlledContextRejects(config, makeAuthority(), "REPOSITORY_MAPPING_UNAVAILABLE");
+    await assertControlledContextRejects(config, makeAuthority({ canonicalRepoPathHash: pathDigest(firstRoot) }), "REPOSITORY_MAPPING_UNAVAILABLE");
   });
 });
 
@@ -206,12 +362,13 @@ test("controlled binding reduces configured legacy multi-root state to one bound
       "--root-map", `second=${boundRoot}`,
       "--controlled",
       "--device-repo-mappings-file", mappings,
+      ...approvalArgs(mappings),
       "--control-plane-url", "https://cloud.example",
     ]);
-    const context = await createControlledPolicyContext(config, makeAuthority());
+    const context = await createControlledPolicyContext(config, makeAuthority({ canonicalRepoPathHash: pathDigest(boundRoot) }));
 
     assert.equal(context.config.roots.length, 1);
-    assert.equal(context.config.root, boundRoot);
+    assert.equal(context.config.root, await fs.realpath(boundRoot));
     assert.equal(context.roots.length, 1);
     assert.equal(context.roots[0]?.alias, "bound");
     assert.equal(isMultiRoot(context), false);
@@ -228,8 +385,8 @@ test("controlled MCP POST introspects every request and fails closed before file
     await writeMappings(mappings, [mapping(root)]);
 
     let introspections = 0;
-    const authority = makeAuthority();
-    const config = parseConfig(["--root", root, "--controlled", "--device-repo-mappings-file", mappings, "--control-plane-url", "https://cloud.example"]);
+    const authority = makeAuthority({ canonicalRepoPathHash: pathDigest(root) });
+    const config = parseConfig(["--root", root, "--controlled", "--device-repo-mappings-file", mappings, ...approvalArgs(mappings), "--control-plane-url", "https://cloud.example"]);
     const baseContext = await createControlledPolicyContext(config, authority);
     const app = createReadonlyApp(baseContext, {
       controlPlaneClient: {
@@ -260,6 +417,128 @@ test("controlled MCP POST introspects every request and fails closed before file
       const secondValid = await fetch(`http://127.0.0.1:${address.port}/mcp`, { ...validRequest, body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }) });
       assert.notEqual(secondValid.status, 401);
       assert.equal(introspections, 2);
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  });
+});
+
+test("managed access exchange mode exchanges the assertion before MCP authority introspection", async () => {
+  await withTempDir(async tempDir => {
+    const root = path.join(tempDir, "repo");
+    const mappings = path.join(tempDir, "mappings.json");
+    await fs.mkdir(root);
+    await fs.writeFile(path.join(root, "README.md"), "bound\n", "utf8");
+    await writeMappings(mappings, [mapping(root)]);
+
+    const config = parseConfig([
+      "--root", root,
+      "--cloudflare-access-exchange",
+      "--endpoint-identity", "endpoint_identity_123456",
+      "--device-repo-mappings-file", mappings,
+      ...approvalArgs(mappings),
+      "--control-plane-url", "https://cloud.example",
+    ]);
+    const baseContext = await createPolicyContext(config);
+    const authority = makeAuthority({ canonicalRepoPathHash: pathDigest(root) });
+    let exchanged = 0;
+    let introspected = 0;
+    const app = createReadonlyApp(baseContext, {
+      controlPlaneClient: {
+        exchangeAccessAssertion: async (assertion, endpointIdentity, repositoryAlias) => {
+          exchanged += 1;
+          assert.equal(assertion, "header.payload.signature");
+          assert.equal(endpointIdentity, "endpoint_identity_123456");
+          assert.equal(repositoryAlias, "planloop");
+          return { exchangeVersion: 1, capabilityToken: VALID_TOKEN, expiresAt: authority.expiresAt };
+        },
+        exchangeDiscoveryAssertion: async (assertion, endpointIdentity) => {
+          exchanged += 1;
+          assert.equal(assertion, "header.payload.signature");
+          assert.equal(endpointIdentity, "endpoint_identity_123456");
+          return {
+            authority: {
+              authorityVersion: 1,
+              authorityKind: "WORKSPACE_REPO_DISCOVERY",
+              authorityId: "discovery-authority-123",
+              workspaceId: authority.workspaceId,
+              deviceId: authority.deviceId,
+              membershipId: authority.membershipId,
+              projectionDigest: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              scope: ["repository:list", "repository:resolve"],
+              authorityRevision: 1,
+              issuedAt: new Date(Date.now() - 1_000).toISOString(),
+              expiresAt: new Date(Date.now() + 60_000).toISOString(),
+            },
+            projection: {
+              projectionVersion: 1,
+              projectionKind: "DEVICE_DECLARED_REPOSITORIES",
+              workspaceId: authority.workspaceId,
+              deviceId: authority.deviceId,
+              membershipId: authority.membershipId,
+              registryRevision: 1,
+              projectionDigest: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              issuedAt: new Date(Date.now() - 1_000).toISOString(),
+              expiresAt: new Date(Date.now() + 60_000).toISOString(),
+              repositories: [],
+            },
+          };
+        },
+        introspectCapability: async token => {
+          introspected += 1;
+          assert.equal(token, VALID_TOKEN);
+          return authority;
+        },
+      },
+    });
+    const server = await new Promise<import("node:http").Server>(resolve => {
+      const listener = app.listen(0, "127.0.0.1", () => resolve(listener));
+    });
+    try {
+      const address = server.address();
+      assert.ok(address && typeof address !== "string");
+      const response = await fetch(`http://127.0.0.1:${address.port}/mcp`, {
+        method: "POST",
+        headers: { "cf-access-jwt-assertion": "header.payload.signature", "x-planloop-repository-alias": "planloop", accept: "application/json, text/event-stream", "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+      });
+      assert.equal(response.status, 200);
+      assert.equal(exchanged, 1);
+      assert.equal(introspected, 1);
+
+      const missingSelection = await fetch(`http://127.0.0.1:${address.port}/mcp`, {
+        method: "POST",
+        headers: { "cf-access-jwt-assertion": "header.payload.signature", accept: "application/json, text/event-stream", "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/list", params: {} }),
+      });
+      assert.equal(missingSelection.status, 200);
+      assert.equal(exchanged, 2);
+      assert.equal(introspected, 1);
+
+      const missingFilesystemSelection = await fetch(`http://127.0.0.1:${address.port}/mcp`, {
+        method: "POST",
+        headers: { "cf-access-jwt-assertion": "header.payload.signature", accept: "application/json, text/event-stream", "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "read_file", arguments: { relative_path: "README.md" } } }),
+      });
+      assert.equal(missingFilesystemSelection.status, 403);
+      assert.deepEqual(await missingFilesystemSelection.json(), { error: "REPOSITORY_SELECTION_REQUIRED" });
+
+      const argumentSelection = await fetch(`http://127.0.0.1:${address.port}/mcp`, {
+        method: "POST",
+        headers: { "cf-access-jwt-assertion": "header.payload.signature", accept: "application/json, text/event-stream", "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "read_file", arguments: { repository_alias: "planloop", relative_path: "README.md" } } }),
+      });
+      assert.notEqual(argumentSelection.status, 403);
+      assert.equal(exchanged, 3);
+      assert.equal(introspected, 2);
+
+      const legacy = await fetch(`http://127.0.0.1:${address.port}/mcp`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${VALID_TOKEN}`, accept: "application/json, text/event-stream", "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
+      });
+      assert.equal(legacy.status, 401);
+      assert.deepEqual(await legacy.json(), { error: "ACCESS_ASSERTION_REQUIRED" });
     } finally {
       await new Promise<void>(resolve => server.close(() => resolve()));
     }

@@ -1,0 +1,522 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { parseConfig } from "../src/config.js";
+import { createReadonlyApp } from "../src/index.js";
+import { createLegacyProtocolAdapter, MODERN_PROTOCOL_VERSION, LEGACY_PROTOCOL_VERSION } from "../src/protocolAdapter.js";
+import { createPolicyContext } from "../src/policy.js";
+
+type RawResponse = {
+  status: number;
+  headers: Headers;
+  body: string;
+};
+
+async function postJson(
+  baseUrl: string,
+  payload: Record<string, unknown>,
+  extraHeaders: Record<string, string> = {},
+): Promise<RawResponse> {
+  const response = await fetch(`${baseUrl}/mcp`, {
+    method: "POST",
+    headers: {
+      accept: "application/json, text/event-stream",
+      "content-type": "application/json",
+      ...extraHeaders,
+    },
+    body: JSON.stringify(payload),
+  });
+  return { status: response.status, headers: response.headers, body: await response.text() };
+}
+
+async function postRaw(
+  baseUrl: string,
+  payload: Record<string, unknown>,
+  headers: Record<string, string | string[]>,
+): Promise<RawResponse> {
+  const url = new URL(`${baseUrl}/mcp`);
+  const body = JSON.stringify(payload);
+  return await new Promise((resolve, reject) => {
+    const request = http.request(
+      url,
+      {
+        method: "POST",
+        headers: {
+          accept: "application/json, text/event-stream",
+          "content-type": "application/json",
+          ...headers,
+        },
+      },
+      response => {
+        const chunks: Buffer[] = [];
+        response.on("data", chunk => chunks.push(Buffer.from(chunk)));
+        response.once("end", () => {
+          resolve({
+            status: response.statusCode ?? 0,
+            headers: new Headers(response.headers as Record<string, string>),
+            body: Buffer.concat(chunks).toString("utf8"),
+          });
+        });
+      },
+    );
+    request.once("error", reject);
+    request.end(body);
+  });
+}
+
+function jsonRpcEvents(body: string): Array<Record<string, unknown>> {
+  const events: Array<Record<string, unknown>> = [];
+  for (const line of body.split(/\r?\n/)) {
+    if (!line.startsWith("data:")) continue;
+    const raw = line.slice("data:".length).trim();
+    if (!raw) continue;
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        events.push(parsed as Record<string, unknown>);
+      }
+    } catch {
+      // The transport is allowed to return non-JSON text for a malformed request.
+    }
+  }
+  return events;
+}
+
+async function withApp<T>(
+  run: (baseUrl: string) => Promise<T>,
+  modernRuntimeEnabled = false,
+): Promise<T> {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-mcp-protocol-"));
+  const config = parseConfig(["--root", root, "--port", "18887"]);
+  const context = await createPolicyContext(config);
+  const app = createReadonlyApp(context, { modernRuntimeEnabled });
+  const server = await new Promise<http.Server>((resolve, reject) => {
+    const candidate = app.listen(0, "127.0.0.1", () => resolve(candidate));
+    candidate.once("error", reject);
+  });
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+  try {
+    return await run(baseUrl);
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await fs.rm(root, { recursive: true, force: true });
+  }
+}
+
+const MODERN_META = {
+  "io.modelcontextprotocol/protocolVersion": MODERN_PROTOCOL_VERSION,
+  "io.modelcontextprotocol/clientCapabilities": {},
+};
+
+function modernRequest(
+  id: number,
+  method: string,
+  params: Record<string, unknown> = {},
+): Record<string, unknown> {
+  return {
+    jsonrpc: "2.0",
+    id,
+    method,
+    params: { ...params, _meta: MODERN_META },
+  };
+}
+
+test("legacy adapter keeps modern runtime gated and creates stateless transports", () => {
+  const adapter = createLegacyProtocolAdapter();
+  assert.equal(adapter.id, "legacy-2025-v1-sdk");
+  assert.equal(adapter.productionDefault, true);
+  assert.equal(adapter.modernRuntimeEnabled, false);
+  assert.deepEqual(adapter.classify(undefined), {
+    era: "legacy-2025",
+    supported: true,
+    reason: "legacy-default",
+  });
+  assert.deepEqual(adapter.classify(LEGACY_PROTOCOL_VERSION), {
+    era: "legacy-2025",
+    supported: true,
+    reason: "legacy-header",
+  });
+  assert.deepEqual(adapter.classify(MODERN_PROTOCOL_VERSION), {
+    era: "modern-2026",
+    supported: false,
+    reason: "modern-runtime-gated",
+  });
+  assert.notEqual(adapter.createTransport(), adapter.createTransport());
+});
+
+test("notification is accepted without a JSON-RPC response object", async () => {
+  await withApp(async baseUrl => {
+    const response = await postJson(baseUrl, {
+      jsonrpc: "2.0",
+      method: "notifications/initialized",
+    });
+    const events = jsonRpcEvents(response.body);
+    assert.ok(response.status >= 200 && response.status < 300);
+    assert.equal(events.length, 0);
+    assert.equal(/\"(result|error|id)\"\s*:/.test(response.body), false);
+  });
+});
+
+test("pre-initialize direct tools requests are observed and pinned against the stateless flow", async () => {
+  await withApp(async baseUrl => {
+    const preList = await postJson(baseUrl, {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/list",
+      params: {},
+    });
+    const preCall = await postJson(baseUrl, {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: { name: "list_dir", arguments: { relative_path: "." } },
+    });
+    const initialized = await postJson(baseUrl, {
+      jsonrpc: "2.0",
+      id: 3,
+      method: "initialize",
+      params: {
+        protocolVersion: LEGACY_PROTOCOL_VERSION,
+        capabilities: {},
+        clientInfo: { name: "compatibility-test", version: "1.0.0" },
+      },
+    });
+    const postList = await postJson(baseUrl, {
+      jsonrpc: "2.0",
+      id: 4,
+      method: "tools/list",
+      params: {},
+    });
+    const postCall = await postJson(baseUrl, {
+      jsonrpc: "2.0",
+      id: 5,
+      method: "tools/call",
+      params: { name: "list_dir", arguments: { relative_path: "." } },
+    });
+
+    assert.equal(initialized.status, 200);
+    assert.ok(initialized.body.includes(LEGACY_PROTOCOL_VERSION));
+    assert.equal(preList.status, postList.status);
+    assert.equal(preCall.status, postCall.status);
+    assert.deepEqual(
+      jsonRpcEvents(preList.body).map(event => ({ hasResult: "result" in event, hasError: "error" in event })),
+      jsonRpcEvents(postList.body).map(event => ({ hasResult: "result" in event, hasError: "error" in event })),
+    );
+    assert.deepEqual(
+      jsonRpcEvents(preCall.body).map(event => ({ hasResult: "result" in event, hasError: "error" in event })),
+      jsonRpcEvents(postCall.body).map(event => ({ hasResult: "result" in event, hasError: "error" in event })),
+    );
+  });
+});
+
+test("concurrent legacy requests remain independently transport-scoped", async () => {
+  await withApp(async baseUrl => {
+    const responses = await Promise.all([
+      postJson(baseUrl, { jsonrpc: "2.0", id: 11, method: "initialize", params: { protocolVersion: LEGACY_PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: "a", version: "1" } } }),
+      postJson(baseUrl, { jsonrpc: "2.0", id: 12, method: "initialize", params: { protocolVersion: LEGACY_PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: "b", version: "1" } } }),
+    ]);
+    assert.deepEqual(responses.map(response => response.status), [200, 200]);
+    assert.ok(responses.every(response => response.body.includes(LEGACY_PROTOCOL_VERSION)));
+    assert.ok(responses.every(response => !response.headers.has("mcp-session-id")));
+  });
+});
+
+test("modern requests fail closed when the explicit runtime gate is disabled", async () => {
+  await withApp(async baseUrl => {
+    const response = await postJson(
+      baseUrl,
+      modernRequest(21, "server/discover"),
+      {
+        "mcp-protocol-version": MODERN_PROTOCOL_VERSION,
+        "mcp-method": "server/discover",
+      },
+    );
+    assert.equal(response.status, 400);
+    assert.match(response.body, /Modern MCP 2026-07-28 runtime is disabled/);
+    assert.equal(response.body.includes(LEGACY_PROTOCOL_VERSION), false);
+  });
+});
+
+test("modern server/discover and tools requests use the v2 per-request lane", async () => {
+  await withApp(async baseUrl => {
+    const discover = await postJson(
+      baseUrl,
+      modernRequest(22, "server/discover"),
+      {
+        "mcp-protocol-version": MODERN_PROTOCOL_VERSION,
+        "mcp-method": "server/discover",
+      },
+    );
+    assert.equal(discover.status, 200);
+    const discoverBody = JSON.parse(discover.body) as { result?: { supportedVersions?: string[] } };
+    assert.deepEqual(discoverBody.result?.supportedVersions, [MODERN_PROTOCOL_VERSION]);
+
+    const list = await postJson(
+      baseUrl,
+      modernRequest(23, "tools/list"),
+      {
+        "mcp-protocol-version": MODERN_PROTOCOL_VERSION,
+        "mcp-method": "tools/list",
+      },
+    );
+    assert.equal(list.status, 200);
+    const listBody = JSON.parse(list.body) as { result?: { tools?: Array<{ name: string }> } };
+    assert.ok(listBody.result?.tools?.some(tool => tool.name === "list_dir"));
+
+    const call = await postJson(
+      baseUrl,
+      modernRequest(24, "tools/call", {
+        name: "list_dir",
+        arguments: { relative_path: "." },
+      }),
+      {
+        "mcp-protocol-version": MODERN_PROTOCOL_VERSION,
+        "mcp-method": "tools/call",
+        "mcp-name": "list_dir",
+      },
+    );
+    assert.equal(call.status, 200);
+    const callBody = JSON.parse(call.body) as { result?: { content?: unknown[] } };
+    assert.ok(Array.isArray(callBody.result?.content));
+  }, true);
+});
+
+test("modern header and body mismatch is rejected without legacy downgrade", async () => {
+  await withApp(async baseUrl => {
+    const response = await postJson(
+      baseUrl,
+      modernRequest(25, "tools/list"),
+      {
+        "mcp-protocol-version": LEGACY_PROTOCOL_VERSION,
+        "mcp-method": "tools/list",
+      },
+    );
+    assert.equal(response.status, 400);
+    const body = JSON.parse(response.body) as { error?: { code?: number } };
+    assert.equal(body.error?.code, -32020);
+  }, true);
+});
+
+test("unknown protocol version header fails closed before legacy transport", async () => {
+  await withApp(async baseUrl => {
+    const response = await postJson(
+      baseUrl,
+      { jsonrpc: "2.0", id: 41, method: "tools/list", params: {} },
+      { "mcp-protocol-version": "2099-01-01" },
+    );
+    assert.equal(response.status, 400);
+    const body = JSON.parse(response.body) as { error?: { code?: number } };
+    assert.equal(body.error?.code, -32022);
+    assert.equal(response.body.includes('"result"'), false);
+  });
+});
+
+test("malformed protocol version header fails closed before legacy transport", async () => {
+  await withApp(async baseUrl => {
+    const response = await postJson(
+      baseUrl,
+      { jsonrpc: "2.0", id: 42, method: "tools/list", params: {} },
+      { "mcp-protocol-version": "not-a-version" },
+    );
+    assert.equal(response.status, 400);
+    const body = JSON.parse(response.body) as { error?: { code?: number } };
+    assert.equal(body.error?.code, -32602);
+    assert.equal(response.body.includes('"result"'), false);
+  });
+});
+
+test("duplicate protocol version headers fail closed before legacy transport", async () => {
+  await withApp(async baseUrl => {
+    const response = await postRaw(
+      baseUrl,
+      { jsonrpc: "2.0", id: 43, method: "tools/list", params: {} },
+      { "MCP-Protocol-Version": [MODERN_PROTOCOL_VERSION, MODERN_PROTOCOL_VERSION] },
+    );
+    assert.equal(response.status, 400);
+    const body = JSON.parse(response.body) as { error?: { code?: number } };
+    assert.equal(body.error?.code, -32602);
+    assert.equal(response.body.includes('"result"'), false);
+  });
+});
+
+test("comma-joined protocol version header fails closed before legacy transport", async () => {
+  await withApp(async baseUrl => {
+    const response = await postJson(
+      baseUrl,
+      { jsonrpc: "2.0", id: 44, method: "tools/list", params: {} },
+      { "mcp-protocol-version": `${MODERN_PROTOCOL_VERSION}, ${MODERN_PROTOCOL_VERSION}` },
+    );
+    assert.equal(response.status, 400);
+    const body = JSON.parse(response.body) as { error?: { code?: number } };
+    assert.equal(body.error?.code, -32602);
+    assert.equal(response.body.includes('"result"'), false);
+  });
+});
+
+test("unknown modern envelope version returns HTTP 400 instead of generic 500", async () => {
+  await withApp(async baseUrl => {
+    const response = await postJson(
+      baseUrl,
+      {
+        jsonrpc: "2.0",
+        id: 45,
+        method: "tools/list",
+        params: {
+          _meta: {
+            "io.modelcontextprotocol/protocolVersion": "2099-01-01",
+            "io.modelcontextprotocol/clientCapabilities": {},
+          },
+        },
+      },
+      { "mcp-protocol-version": "2099-01-01", "mcp-method": "tools/list" },
+    );
+    assert.equal(response.status, 400);
+    const body = JSON.parse(response.body) as { error?: { code?: number } };
+    assert.notEqual(body.error?.code, -32603);
+    assert.ok(body.error?.code === -32022 || body.error?.code === -32602);
+  }, true);
+});
+
+test("modern header without envelope metadata returns HTTP 400", async () => {
+  await withApp(async baseUrl => {
+    const response = await postJson(
+      baseUrl,
+      { jsonrpc: "2.0", id: 46, method: "tools/list", params: {} },
+      { "mcp-protocol-version": MODERN_PROTOCOL_VERSION, "mcp-method": "tools/list" },
+    );
+    assert.equal(response.status, 400);
+    const body = JSON.parse(response.body) as { error?: { code?: number } };
+    assert.equal(body.error?.code, -32602);
+    assert.notEqual(body.error?.code, -32603);
+  }, true);
+});
+
+test("modern envelope missing required client metadata returns HTTP 400", async () => {
+  await withApp(async baseUrl => {
+    const response = await postJson(
+      baseUrl,
+      {
+        jsonrpc: "2.0",
+        id: 47,
+        method: "tools/list",
+        params: {
+          _meta: { "io.modelcontextprotocol/protocolVersion": MODERN_PROTOCOL_VERSION },
+        },
+      },
+      { "mcp-protocol-version": MODERN_PROTOCOL_VERSION, "mcp-method": "tools/list" },
+    );
+    assert.equal(response.status, 400);
+    const body = JSON.parse(response.body) as { error?: { code?: number } };
+    assert.equal(body.error?.code, -32602);
+    assert.notEqual(body.error?.code, -32603);
+  }, true);
+});
+
+test("invalid modern session state fails closed with a client error", async () => {
+  await withApp(async baseUrl => {
+    const response = await postJson(
+      baseUrl,
+      modernRequest(48, "tools/list"),
+      {
+        "mcp-protocol-version": MODERN_PROTOCOL_VERSION,
+        "mcp-method": "tools/list",
+        "mcp-session-id": "stale-session",
+      },
+    );
+    assert.ok(response.status >= 400 && response.status < 500);
+    assert.notEqual(response.status, 500);
+  }, true);
+});
+
+test("authority context missing fails closed before protocol dispatch", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-mcp-authority-context-"));
+  const config = parseConfig([
+    "--root", root,
+    "--controlled",
+    "--control-plane-url", "https://cloud.example",
+  ]);
+  // Intentionally remove the constructed client endpoint so this test reaches
+  // the explicit missing-authority branch rather than an auth-header parser.
+  config.controlPlaneUrl = undefined;
+  const context = await createPolicyContext(config);
+  const app = createReadonlyApp(context);
+  const server = await new Promise<http.Server>((resolve, reject) => {
+    const candidate = app.listen(0, "127.0.0.1", () => resolve(candidate));
+    candidate.once("error", reject);
+  });
+  try {
+    const address = server.address();
+    assert.ok(address && typeof address === "object");
+    // No control-plane client means the authority context is absent.  The
+    // route must reject before protocol classification or filesystem binding.
+    const response = await postJson(
+      `http://127.0.0.1:${address.port}`,
+      { jsonrpc: "2.0", id: 49, method: "tools/call", params: { name: "list_dir", arguments: { relative_path: "." } } },
+    );
+    assert.equal(response.status, 503);
+    assert.match(response.body, /CONTROL_PLANE_UNAVAILABLE/);
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("unauthorized tool-call request fails closed before filesystem dispatch", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-mcp-authority-negative-"));
+  const config = parseConfig([
+    "--root", root,
+    "--controlled",
+    "--control-plane-url", "https://cloud.example",
+  ]);
+  const context = await createPolicyContext(config);
+  const app = createReadonlyApp(context, {
+    controlPlaneClient: {
+      introspectCapability: async () => {
+        throw new Error("must not be called for malformed capability");
+      },
+    },
+  });
+  const server = await new Promise<http.Server>((resolve, reject) => {
+    const candidate = app.listen(0, "127.0.0.1", () => resolve(candidate));
+    candidate.once("error", reject);
+  });
+  try {
+    const address = server.address();
+    assert.ok(address && typeof address === "object");
+    const response = await postJson(
+      `http://127.0.0.1:${address.port}`,
+      { jsonrpc: "2.0", id: 50, method: "tools/call", params: { name: "list_dir", arguments: { relative_path: "." } } },
+      { authorization: "Bearer malformed" },
+    );
+    assert.equal(response.status, 401);
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("concurrent modern requests remain independently request-scoped", async () => {
+  await withApp(async baseUrl => {
+    const responses = await Promise.all([
+      postJson(baseUrl, modernRequest(31, "tools/list"), {
+        "mcp-protocol-version": MODERN_PROTOCOL_VERSION,
+        "mcp-method": "tools/list",
+      }),
+      postJson(baseUrl, modernRequest(32, "tools/call", {
+        name: "list_dir",
+        arguments: { relative_path: "." },
+      }), {
+        "mcp-protocol-version": MODERN_PROTOCOL_VERSION,
+        "mcp-method": "tools/call",
+        "mcp-name": "list_dir",
+      }),
+    ]);
+    assert.deepEqual(responses.map(response => response.status), [200, 200]);
+    assert.ok(responses.every(response => response.body.includes('"jsonrpc":"2.0"')));
+  }, true);
+});

@@ -4,6 +4,11 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 RUNTIME_DIR="$ROOT_DIR/.mcp-runtime"
+# These lanes are part of the cross-component contract. Do not make them
+# environment-overridable: the TypeScript admission gate and Desktop
+# descriptor must agree with the shell launchers.
+LEGACY_LOCAL_PORT=8787
+MANAGED_RUNTIME_PORT=8788
 SERVER_LOG="$RUNTIME_DIR/server.log"
 SERVER_PID_FILE="$RUNTIME_DIR/server.pid"
 CURRENT_ROOT_FILE="$RUNTIME_DIR/current-root.txt"
@@ -12,6 +17,22 @@ TUNNEL_LOG="$RUNTIME_DIR/cloudflared.log"
 TUNNEL_PID_FILE="$RUNTIME_DIR/cloudflared.pid"
 URL_FILE="$RUNTIME_DIR/connector-url.txt"
 TUNNEL_TOKEN_RUNTIME_FILE="$RUNTIME_DIR/cloudflared-token.txt"
+
+reject_managed_configuration_on_legacy_port() {
+  local port="$1"
+  [[ "$port" == "$LEGACY_LOCAL_PORT" ]] || return 0
+
+  if [[ "${MCP_ACCESS_EXCHANGE_MODE:-false}" == "true" ||
+        "${MCP_CONTROLLED_MODE:-false}" == "true" ||
+        -n "${MCP_CONTROL_PLANE_URL:-}" ||
+        -n "${MCP_ENDPOINT_IDENTITY:-}" ||
+        -n "${MCP_DEVICE_REPO_MAPPINGS_FILE:-}" ||
+        -n "${MCP_LOCAL_ROOT_APPROVALS_FILE:-}" ||
+        "${MCP_REQUIRE_REPO_PROVENANCE:-false}" == "true" ]]; then
+    echo "Legacy port ${LEGACY_LOCAL_PORT} cannot carry managed Cloud authority; use managed port ${MANAGED_RUNTIME_PORT}." >&2
+    return 1
+  fi
+}
 
 launchctl_scope_suffix() {
   if command -v shasum >/dev/null 2>&1; then
@@ -44,9 +65,32 @@ find_node_bin() {
   exit 1
 }
 
+find_ripgrep_bin() {
+  local candidate
+  for candidate in "${MCP_RG_BIN:-}" "$(command -v rg 2>/dev/null || true)" /opt/homebrew/bin/rg /usr/local/bin/rg; do
+    if [[ -n "$candidate" && -x "$candidate" ]]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+
+  echo "Missing required command: rg" >&2
+  echo "Set MCP_RG_BIN or install ripgrep before starting the MCP server." >&2
+  exit 1
+}
+
 find_cloudflared_bin() {
   local candidate
-  for candidate in "${CLOUDFLARED_BIN:-}" "$(command -v cloudflared 2>/dev/null || true)" /opt/homebrew/bin/cloudflared /usr/local/bin/cloudflared; do
+  for candidate in \
+    "${CLOUDFLARED_BIN:-}" \
+    "$(command -v cloudflared 2>/dev/null || true)" \
+    "$ROOT_DIR/.bin/cloudflared" \
+    "$HOME/.local/bin/cloudflared" \
+    "$HOME/bin/cloudflared" \
+    "$HOME/.homebrew/bin/cloudflared" \
+    /opt/homebrew/bin/cloudflared \
+    /usr/local/bin/cloudflared \
+    /usr/bin/cloudflared; do
     if [[ -n "$candidate" && -x "$candidate" ]]; then
       printf '%s\n' "$candidate"
       return 0
@@ -54,6 +98,9 @@ find_cloudflared_bin() {
   done
 
   echo "Missing required command: cloudflared" >&2
+  echo "Searched CLOUDFLARED_BIN, PATH, the MCP .bin directory, user-local bin directories, and common Homebrew paths." >&2
+  echo "Install Cloudflare's tunnel client, or set CLOUDFLARED_BIN to an executable absolute path." >&2
+  echo "Example: CLOUDFLARED_BIN=/absolute/path/cloudflared \"$ROOT_DIR/MCP Root Manager.command\"" >&2
   exit 1
 }
 
@@ -100,6 +147,30 @@ submit_launchctl_job() {
   launchctl submit -l "$label" -o "$stdout_path" -e "$stderr_path" -- "$@"
 }
 
+submit_mcp_server_job() {
+  local label="$1"
+  local stdout_path="$2"
+  local stderr_path="$3"
+  local node_bin="$4"
+  shift 4
+
+  local ripgrep_bin
+  local ripgrep_dir
+  ripgrep_bin="$(find_ripgrep_bin)"
+  ripgrep_dir="$(dirname "$ripgrep_bin")"
+
+  submit_launchctl_job \
+    "$label" \
+    "$stdout_path" \
+    "$stderr_path" \
+    /usr/bin/env \
+    "MCP_RG_BIN=$ripgrep_bin" \
+    "PATH=$ripgrep_dir:$RUNTIME_DIR:/usr/bin:/bin" \
+    "NODE_OPTIONS=--preserve-symlinks" \
+    "$node_bin" \
+    "$@"
+}
+
 stop_launchctl_job() {
   local label="$1"
   local pid_file="$2"
@@ -125,7 +196,14 @@ stop_launchctl_job() {
 launchctl_job_running() {
   local pid
   pid="$(launchctl_job_pid "$1" || true)"
-  [[ -n "$pid" && "$pid" != "-" ]]
+  if [[ -n "$pid" && "$pid" != "-" ]]; then
+    return 0
+  fi
+
+  # `launchctl list` can omit submitted GUI jobs even while they are running.
+  # Use the authoritative per-job printout as a bounded fallback so the
+  # manager does not report a healthy named tunnel as stopped.
+  launchctl print "gui/$(id -u)/$1" 2>/dev/null | grep -Fq -- "state = running"
 }
 
 tunnel_job_running() {

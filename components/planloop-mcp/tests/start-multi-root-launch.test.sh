@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+SOURCE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+TEMP_ROOT="$(mktemp -d)"
+trap 'rm -rf "$TEMP_ROOT"' EXIT
+
+COMPONENT_ROOT="$TEMP_ROOT/readonly-filesystem-mcp"
+BIN_DIR="$TEMP_ROOT/bin"
+CAPTURE_FILE="$TEMP_ROOT/launchctl-submit.txt"
+STATE_FILE="$TEMP_ROOT/launchctl-label.txt"
+mkdir -p "$COMPONENT_ROOT/scripts" "$COMPONENT_ROOT/dist" "$BIN_DIR"
+cp "$SOURCE_ROOT/scripts/runtime-common.sh" "$COMPONENT_ROOT/scripts/runtime-common.sh"
+cp "$SOURCE_ROOT/scripts/start-multi-root.sh" "$COMPONENT_ROOT/scripts/start-multi-root.sh"
+cp "$SOURCE_ROOT/scripts/start-multi-root-from-file.sh" "$COMPONENT_ROOT/scripts/start-multi-root-from-file.sh"
+touch "$COMPONENT_ROOT/dist/index.js"
+chmod +x "$COMPONENT_ROOT/scripts/"*.sh
+
+for alias_name in planloop desktop_control idin_pm; do
+  mkdir -p "$TEMP_ROOT/$alias_name"
+done
+PLANLOOP_ROOT="$(cd "$TEMP_ROOT/planloop" && pwd -P)"
+
+path_digest() {
+  printf '%s' "$(cd "$1" && pwd -P)" | shasum -a 256 | awk '{print $1}'
+}
+
+fs_device() {
+  stat -f '%d' "$1"
+}
+
+fs_inode() {
+  stat -f '%i' "$1"
+}
+
+MAPPINGS_FILE="$TEMP_ROOT/device-repo-mappings.json"
+APPROVALS_FILE="$TEMP_ROOT/local-root-approvals.json"
+cat > "$MAPPINGS_FILE" <<EOF
+{"schemaVersion":1,"mappings":[
+  {"deviceId":"device-1","workspaceId":"workspace-1","logicalRepoId":"repo-planloop","alias":"planloop","absolutePath":"$PLANLOOP_ROOT","status":"ACTIVE","updatedAt":"2026-08-09T00:00:00.000Z","canonicalRepoPathHash":"$(path_digest "$TEMP_ROOT/planloop")","locationRevision":3,"registryRevision":7,"filesystemDeviceId":"$(fs_device "$TEMP_ROOT/planloop")","filesystemInode":"$(fs_inode "$TEMP_ROOT/planloop")"},
+  {"deviceId":"device-1","workspaceId":"workspace-1","logicalRepoId":"repo-desktop","alias":"desktop_control","absolutePath":"$(cd "$TEMP_ROOT/desktop_control" && pwd -P)","status":"ACTIVE","updatedAt":"2026-08-09T00:00:00.000Z","canonicalRepoPathHash":"$(path_digest "$TEMP_ROOT/desktop_control")","locationRevision":4,"registryRevision":7,"filesystemDeviceId":"$(fs_device "$TEMP_ROOT/desktop_control")","filesystemInode":"$(fs_inode "$TEMP_ROOT/desktop_control")"},
+  {"deviceId":"device-1","workspaceId":"workspace-1","logicalRepoId":"repo-idin","alias":"idin_pm","absolutePath":"$(cd "$TEMP_ROOT/idin_pm" && pwd -P)","status":"ACTIVE","updatedAt":"2026-08-09T00:00:00.000Z","canonicalRepoPathHash":"$(path_digest "$TEMP_ROOT/idin_pm")","locationRevision":5,"registryRevision":7,"filesystemDeviceId":"$(fs_device "$TEMP_ROOT/idin_pm")","filesystemInode":"$(fs_inode "$TEMP_ROOT/idin_pm")"}
+]}
+EOF
+printf '{"schemaVersion":1,"approvals":[]}\n' > "$APPROVALS_FILE"
+
+cat > "$BIN_DIR/launchctl" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+case "${1:-}" in
+  remove)
+    exit 0
+    ;;
+  submit)
+    printf '%s\n' "$@" > "$CAPTURE_FILE"
+    while [[ "$#" -gt 0 ]]; do
+      if [[ "$1" == "-l" ]]; then
+        printf '%s\n' "$2" > "$STATE_FILE"
+        break
+      fi
+      shift
+    done
+    ;;
+  list)
+    if [[ -f "$STATE_FILE" ]]; then
+      printf '123\t0\t%s\n' "$(cat "$STATE_FILE")"
+    fi
+    ;;
+  print)
+    printf '%s\n' "$EXPECTED_SERVER_BINARY_FOR_STUB"
+    printf '%s\n' "planloop=$PLANLOOP_ROOT_FOR_STUB"
+    printf '%s\n\t\t%s\n' '--port' '8788'
+    ;;
+esac
+EOF
+
+cat > "$BIN_DIR/lsof" <<'EOF'
+#!/usr/bin/env bash
+exit 1
+EOF
+
+cat > "$BIN_DIR/curl" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+last="${!#}"
+if [[ "$last" == */status ]]; then
+  printf '%s\n' '{"active_profile":{"root_label":"PLANLOOP","root_count":1}}'
+fi
+EOF
+
+chmod +x "$BIN_DIR/launchctl" "$BIN_DIR/lsof" "$BIN_DIR/curl"
+
+PATH="$BIN_DIR:$PATH" \
+CAPTURE_FILE="$CAPTURE_FILE" \
+STATE_FILE="$STATE_FILE" \
+EXPECTED_SERVER_BINARY_FOR_STUB="$COMPONENT_ROOT/dist/index.js" \
+PLANLOOP_ROOT_FOR_STUB="$PLANLOOP_ROOT" \
+PLANLOOP_CANONICAL_ROOT="$PLANLOOP_ROOT" \
+MCP_ACCESS_EXCHANGE_MODE=true \
+MCP_REQUIRE_REPO_PROVENANCE=true \
+MCP_CONTROL_PLANE_URL="https://cloud.example" \
+MCP_ENDPOINT_IDENTITY="endpoint_identity_123456" \
+MCP_DEVICE_REPO_MAPPINGS_FILE="$MAPPINGS_FILE" \
+MCP_LOCAL_ROOT_APPROVALS_FILE="$APPROVALS_FILE" \
+MCP_RG_BIN="$(command -v rg)" \
+PORT=8788 \
+  "$COMPONENT_ROOT/scripts/start-multi-root-from-file.sh" >/dev/null
+
+grep -Fxq -- '--cloudflare-access-exchange' "$CAPTURE_FILE"
+grep -Fxq -- '--control-plane-url' "$CAPTURE_FILE"
+grep -Fxq -- 'https://cloud.example' "$CAPTURE_FILE"
+grep -Fxq -- '--endpoint-identity' "$CAPTURE_FILE"
+grep -Fxq -- 'endpoint_identity_123456' "$CAPTURE_FILE"
+grep -Fxq -- '--device-repo-mappings-file' "$CAPTURE_FILE"
+grep -Fxq -- "$MAPPINGS_FILE" "$CAPTURE_FILE"
+grep -Fxq -- '--local-root-approvals-file' "$CAPTURE_FILE"
+grep -Fxq -- "$APPROVALS_FILE" "$CAPTURE_FILE"
+grep -Fxq -- "planloop=$PLANLOOP_ROOT" "$CAPTURE_FILE"
+
+ROOT_MAP_COUNT="$(grep -Fxc -- '--root-map' "$CAPTURE_FILE")"
+[[ "$ROOT_MAP_COUNT" == "1" ]]
+! grep -Eqi 'cloudflared|tunnel-token|bearer|authorization|access-token' "$CAPTURE_FILE"
+! grep -Fq -- "desktop_control=$(cd "$TEMP_ROOT/desktop_control" && pwd -P)" "$CAPTURE_FILE"
+! grep -Fq -- "idin_pm=$(cd "$TEMP_ROOT/idin_pm" && pwd -P)" "$CAPTURE_FILE"
+
+echo "start-multi-root controlled launch propagation test passed."

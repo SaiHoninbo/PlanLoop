@@ -1,15 +1,22 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { McpServer as ModernMcpServer } from "@modelcontextprotocol/server";
 import { createMcpExpressApp } from "@modelcontextprotocol/sdk/server/express.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import type { Request, Response } from "express";
 import type { Server as HttpServer } from "node:http";
+import { randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
-import { parseConfig } from "./config.js";
+import { LEGACY_LOCAL_PORT, MANAGED_RUNTIME_PORT, parseConfig, type AppConfig } from "./config.js";
 import {
   buildSafeDeviceRepoMappingsOverview,
 } from "./deviceRepoMappings.js";
-import { createControlledPolicyContext, createPolicyContext } from "./policy.js";
-import { ControlledAuthorityError, parseCapabilityBearer } from "./controlledAuthority.js";
+import { createControlledPolicyContext, createPolicyContext, PolicyError } from "./policy.js";
+import {
+  ControlledAuthorityError,
+  createMcpTraceChannel,
+  parseCapabilityBearer,
+  parseCloudflareAccessAssertion,
+} from "./controlledAuthority.js";
 import { HttpControlPlaneClient, type ControlPlaneClient } from "./controlPlaneClient.js";
 import {
   buildHealthPayload,
@@ -30,8 +37,62 @@ import { registerListDirTool } from "./tools/listDir.js";
 import { registerReadFileTool } from "./tools/readFile.js";
 import { registerReviewSkillsTools } from "./tools/reviewSkills.js";
 import { registerSearchTextTool } from "./tools/searchText.js";
+import { registerRepositorySelectionTools } from "./tools/repositorySelection.js";
+import { createLegacyProtocolAdapter } from "./protocolAdapter.js";
+import {
+  createModernProtocolHandler,
+  isModernProtocolRequest,
+  isModernRuntimeEnabled,
+  validateProtocolVersionHeader,
+  writeProtocolVersionHeaderError,
+  writeModernRuntimeDisabled,
+} from "./modernProtocolAdapter.js";
 
 const LOCALHOST_CONSOLE_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
+const REPOSITORY_ALIAS_HEADER = "x-planloop-repository-alias";
+
+function parseRequestedRepositoryAlias(value: string | string[] | undefined): string {
+  if (typeof value !== "string") {
+    throw new ControlledAuthorityError("REPOSITORY_SELECTION_REQUIRED", "An explicit repository alias is required.", 403);
+  }
+  const alias = value.trim().toLowerCase();
+  if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(alias)) {
+    throw new ControlledAuthorityError("REPOSITORY_ALIAS_INVALID", "Repository alias is invalid.", 400);
+  }
+  return alias;
+}
+
+function extractToolRepositoryAlias(body: unknown): string | undefined {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return undefined;
+  const request = body as { method?: unknown; params?: unknown };
+  if (request.method !== "tools/call" || !request.params || typeof request.params !== "object") return undefined;
+  const params = request.params as { arguments?: unknown };
+  if (!params.arguments || typeof params.arguments !== "object" || Array.isArray(params.arguments)) return undefined;
+  const raw = (params.arguments as Record<string, unknown>).repository_alias;
+  if (raw === undefined) return undefined;
+  if (typeof raw !== "string") {
+    throw new ControlledAuthorityError("REPOSITORY_ALIAS_INVALID", "repository_alias must be a string.", 400);
+  }
+  return parseRequestedRepositoryAlias(raw);
+}
+
+function isRepositoryDiscoveryRequest(body: unknown): boolean {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return false;
+  const request = body as { method?: unknown; params?: unknown };
+  if (request.method === "initialize" || request.method === "tools/list" || request.method === "notifications/initialized") return true;
+  if (request.method !== "tools/call" || !request.params || typeof request.params !== "object") return false;
+  const name = (request.params as { name?: unknown }).name;
+  return name === "list_repositories" || name === "resolve_repository";
+}
+
+function resolveTransportRepositoryAlias(body: unknown, header: string | string[] | undefined): string | undefined {
+  const bodyAlias = extractToolRepositoryAlias(body);
+  const headerAlias = header === undefined ? undefined : parseRequestedRepositoryAlias(header);
+  if (bodyAlias && headerAlias && bodyAlias !== headerAlias) {
+    throw new ControlledAuthorityError("REPOSITORY_ALIAS_MISMATCH", "Repository alias header and tool argument do not match.", 400);
+  }
+  return bodyAlias ?? headerAlias;
+}
 
 function escapeHtml(value: string): string {
   return value
@@ -270,7 +331,7 @@ async function sendReadonlyConsole(
   res: Response,
   policyContext: Awaited<ReturnType<typeof createPolicyContext>>,
 ): Promise<void> {
-  if (!isLocalConsoleRequest(req)) {
+  if (policyContext.config.accessExchangeMode || !isLocalConsoleRequest(req)) {
     res.status(404).type("text/plain").send("Not found.");
     return;
   }
@@ -282,8 +343,9 @@ async function sendRenderedViewerPage(
   req: Request,
   res: Response,
   renderPage: () => Promise<{ statusCode: number; html: string }>,
+  publicControlledMode: boolean,
 ): Promise<void> {
-  if (!isLocalConsoleRequest(req)) {
+  if (publicControlledMode || !isLocalConsoleRequest(req)) {
     res.status(404).type("text/plain").send("Not found.");
     return;
   }
@@ -309,12 +371,40 @@ function buildMcpServer(policyContext: Awaited<ReturnType<typeof createPolicyCon
   registerReadFileTool(server, policyContext);
   registerReviewSkillsTools(server);
   registerSearchTextTool(server, policyContext);
+  registerRepositorySelectionTools(server, policyContext);
+
+  return server;
+}
+
+function buildModernMcpServer(policyContext: Awaited<ReturnType<typeof createPolicyContext>>): ModernMcpServer {
+  const server = new ModernMcpServer(
+    {
+      name: SERVER_NAME,
+      version: SERVER_VERSION,
+    },
+    {
+      capabilities: {
+        logging: {},
+      },
+    },
+  );
+
+  // The tool registrations are transport-neutral.  The v2 server's
+  // registerTool surface is intentionally compatible at runtime, while the
+  // cast keeps the legacy helper modules independent from v2 internals.
+  const compatibleServer = server as unknown as McpServer;
+  registerListDirTool(compatibleServer, policyContext);
+  registerReadFileTool(compatibleServer, policyContext);
+  registerReviewSkillsTools(compatibleServer);
+  registerSearchTextTool(compatibleServer, policyContext);
+  registerRepositorySelectionTools(compatibleServer, policyContext);
 
   return server;
 }
 
 export interface ReadonlyAppDependencies {
   controlPlaneClient?: ControlPlaneClient;
+  modernRuntimeEnabled?: boolean;
 }
 
 export function createReadonlyApp(
@@ -327,9 +417,11 @@ export function createReadonlyApp(
       ? new HttpControlPlaneClient(config.controlPlaneUrl, config.controlPlaneTimeoutMs)
       : undefined
   );
+  const modernRuntimeEnabled = dependencies.modernRuntimeEnabled ?? isModernRuntimeEnabled();
   const localhostHosts = ["127.0.0.1", "localhost", "[::1]"];
   const allowedHosts = [...new Set([...localhostHosts, ...config.allowedHosts])];
   const app = createMcpExpressApp({ host: config.host, allowedHosts });
+  const traceChannel = createMcpTraceChannel();
 
   app.get("/", async (req: Request, res: Response) => {
     await sendReadonlyConsole(req, res, policyContext);
@@ -340,7 +432,7 @@ export function createReadonlyApp(
   });
 
   app.get("/console/runs", async (req: Request, res: Response) => {
-    await sendRenderedViewerPage(req, res, async () => await renderRunsPage());
+    await sendRenderedViewerPage(req, res, async () => await renderRunsPage(), config.accessExchangeMode);
   });
 
   app.get("/console/runs/:id", async (req: Request, res: Response) => {
@@ -348,23 +440,24 @@ export function createReadonlyApp(
       req,
       res,
       async () => await renderRunDetailPage(String(req.params.id ?? "")),
+      config.accessExchangeMode,
     );
   });
 
   app.get("/console/gates", async (req: Request, res: Response) => {
-    await sendRenderedViewerPage(req, res, async () => await renderGatesPage());
+    await sendRenderedViewerPage(req, res, async () => await renderGatesPage(), config.accessExchangeMode);
   });
 
   app.get("/console/artifacts", async (req: Request, res: Response) => {
-    await sendRenderedViewerPage(req, res, async () => await renderArtifactsPage());
+    await sendRenderedViewerPage(req, res, async () => await renderArtifactsPage(), config.accessExchangeMode);
   });
 
   app.get("/console/evidence", async (req: Request, res: Response) => {
-    await sendRenderedViewerPage(req, res, async () => await renderEvidencePage());
+    await sendRenderedViewerPage(req, res, async () => await renderEvidencePage(), config.accessExchangeMode);
   });
 
   app.get("/console/decision-debt", async (req: Request, res: Response) => {
-    await sendRenderedViewerPage(req, res, async () => await renderDecisionDebtPage());
+    await sendRenderedViewerPage(req, res, async () => await renderDecisionDebtPage(), config.accessExchangeMode);
   });
 
   app.get("/health", (_req: Request, res: Response) => {
@@ -377,21 +470,188 @@ export function createReadonlyApp(
 
   app.post(config.mcpPath, async (req: Request, res: Response) => {
     let requestPolicyContext = policyContext;
+    const requestId = randomUUID();
+    const traceContext = { requestId, channel: traceChannel };
+    const rawAssertion = req.headers["cf-access-jwt-assertion"];
+    const assertionPresent = typeof rawAssertion === "string" && rawAssertion.length > 0;
+    const assertionThreeSegmentShape = typeof rawAssertion === "string" && /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(rawAssertion);
+    traceChannel.write({
+      request_id: requestId,
+      stage: "request.received",
+      route: "/mcp",
+      method: "POST",
+      assertion_present: assertionPresent,
+      assertion_three_segment_shape: assertionThreeSegmentShape,
+    });
+    res.once("finish", () => {
+      traceChannel.write({
+        request_id: requestId,
+        stage: "mcp.transport.response",
+        response_status: res.statusCode,
+        response_completed: true,
+      });
+    });
 
     try {
-      if (config.controlledMode) {
+      if (config.accessExchangeMode) {
+        if (!controlPlaneClient || !config.endpointIdentity) {
+          throw new ControlledAuthorityError("CONTROL_PLANE_UNAVAILABLE", "Control authority is unavailable.", 503);
+        }
+        const assertion = parseCloudflareAccessAssertion(req.headers);
+        const repositoryAlias = resolveTransportRepositoryAlias(req.body, req.headers[REPOSITORY_ALIAS_HEADER]);
+        if (repositoryAlias === undefined && !isRepositoryDiscoveryRequest(req.body)) {
+          throw new ControlledAuthorityError("REPOSITORY_SELECTION_REQUIRED", "An explicit repository_alias is required for filesystem calls.", 403);
+        }
+        if (repositoryAlias !== undefined) {
+          const exchange = await controlPlaneClient.exchangeAccessAssertion(assertion, config.endpointIdentity, repositoryAlias, traceContext);
+          const authority = await controlPlaneClient.introspectCapability(exchange.capabilityToken, traceContext);
+          try {
+            requestPolicyContext = await createControlledPolicyContext(
+              config,
+              authority,
+              policyContext.searchEngine,
+            );
+            traceChannel.write({
+              request_id: requestId,
+              stage: "controlled.policy.created",
+              policy_created: true,
+              mapping_count: requestPolicyContext.roots.length,
+              unique_mapping: requestPolicyContext.roots.length === 1,
+              authority_fields_complete: Boolean(
+                authority.sessionId && authority.workspaceId && authority.deviceId && authority.repositoryId &&
+                authority.canonicalAlias && authority.canonicalRepoPathHash && authority.locationRevision > 0 &&
+                authority.registryRevision > 0 && authority.activeGoalRef && authority.expiresAt,
+              ),
+            });
+          } catch (error) {
+            traceChannel.write({
+              request_id: requestId,
+              stage: "controlled.policy.created",
+              policy_created: false,
+              mapping_count: 0,
+              unique_mapping: false,
+              authority_fields_complete: false,
+            });
+            throw error;
+          }
+        } else if (isRepositoryDiscoveryRequest(req.body)) {
+          const discoveryExchange = await controlPlaneClient.exchangeDiscoveryAssertion(assertion, config.endpointIdentity, traceContext);
+          requestPolicyContext = { ...policyContext, discoveryExchange };
+          traceChannel.write({
+            request_id: requestId,
+            stage: "discovery.policy.created",
+            policy_created: true,
+            mapping_count: discoveryExchange.projection.repositories.length,
+            unique_mapping: false,
+          });
+        } else {
+          traceChannel.write({
+            request_id: requestId,
+            stage: "controlled.policy.created",
+            policy_created: false,
+            mapping_count: 0,
+            unique_mapping: false,
+            authority_fields_complete: false,
+          });
+        }
+      } else if (config.controlledMode) {
         if (!controlPlaneClient) {
           throw new ControlledAuthorityError("CONTROL_PLANE_UNAVAILABLE", "Control authority is unavailable.", 503);
         }
         const capability = parseCapabilityBearer(req.headers);
-        const authority = await controlPlaneClient.introspectCapability(capability);
-        requestPolicyContext = await createControlledPolicyContext(config, authority);
+        const authority = await controlPlaneClient.introspectCapability(capability, traceContext);
+        try {
+          requestPolicyContext = await createControlledPolicyContext(
+            config,
+            authority,
+            policyContext.searchEngine,
+          );
+          traceChannel.write({
+            request_id: requestId,
+            stage: "controlled.policy.created",
+            policy_created: true,
+            mapping_count: requestPolicyContext.roots.length,
+            unique_mapping: requestPolicyContext.roots.length === 1,
+            authority_fields_complete: Boolean(
+              authority.sessionId && authority.workspaceId && authority.deviceId && authority.repositoryId &&
+              authority.canonicalAlias && authority.canonicalRepoPathHash && authority.locationRevision > 0 &&
+              authority.registryRevision > 0 && authority.activeGoalRef && authority.expiresAt,
+            ),
+          });
+        } catch (error) {
+          traceChannel.write({
+            request_id: requestId,
+            stage: "controlled.policy.created",
+            policy_created: false,
+            mapping_count: 0,
+            unique_mapping: false,
+            authority_fields_complete: false,
+          });
+          throw error;
+        }
+      }
+
+      traceChannel.write({ request_id: requestId, stage: "mcp.transport.entered" });
+      // Validate protocol metadata before selecting a transport.  In particular,
+      // an unknown, malformed, duplicate, or comma-joined version must never
+      // fall through to the legacy adapter.
+      const protocolHeaderValidation = validateProtocolVersionHeader(
+        req.headers["mcp-protocol-version"],
+      );
+      if (!protocolHeaderValidation.valid) {
+        writeProtocolVersionHeaderError(res, protocolHeaderValidation);
+        return;
+      }
+
+      // The modern lane is request-scoped and has no protocol session.  A
+      // session identifier therefore represents stale/invalid transport state
+      // and must not be silently ignored by the v2 handler.
+      if (
+        protocolHeaderValidation.value === "2026-07-28" &&
+        req.headers["mcp-session-id"] !== undefined
+      ) {
+        writeProtocolVersionHeaderError(res, {
+          valid: false,
+          code: -32602,
+          reason: "malformed",
+          message: "MCP 2026-07-28 requests must not carry a protocol session identifier.",
+        });
+        return;
+      }
+
+      let modernRequest: boolean;
+      try {
+        modernRequest = await isModernProtocolRequest(req, req.body);
+      } catch {
+        // Classification failures are client-envelope failures, not server
+        // faults.  Keep the response deterministic and fail closed.
+        writeProtocolVersionHeaderError(res, {
+          valid: false,
+          code: -32602,
+          reason: "malformed",
+          message: "MCP request envelope is invalid.",
+        });
+        return;
+      }
+      if (modernRequest) {
+        if (!modernRuntimeEnabled) {
+          writeModernRuntimeDisabled(res);
+          return;
+        }
+
+        const modernHandler = createModernProtocolHandler(
+          requestPolicyContext,
+          buildModernMcpServer,
+        );
+        await modernHandler.handle(req, res, req.body);
+        return;
       }
 
       const server = buildMcpServer(requestPolicyContext);
-      const transport = new StreamableHTTPServerTransport({
-        sessionIdGenerator: undefined,
-      });
+      const protocolAdapter = createLegacyProtocolAdapter();
+      const protocolHeader = req.headers["mcp-protocol-version"];
+      const protocolVersion = Array.isArray(protocolHeader) ? protocolHeader[0] : protocolHeader;
+      const transport = protocolAdapter.createTransport(protocolVersion);
       await server.connect(transport);
       await transport.handleRequest(req, res, req.body);
       res.on("close", () => {
@@ -402,6 +662,12 @@ export function createReadonlyApp(
       if (!res.headersSent) {
         if (error instanceof ControlledAuthorityError) {
           res.status(error.httpStatus).json({ error: error.code });
+        } else if (error instanceof PolicyError) {
+          const status = error.code === "CAPABILITY_EXPIRED" ? 401
+            : error.code === "REPOSITORY_MAPPING_AMBIGUOUS" ? 409
+              : error.code === "REPOSITORY_MAPPING_UNAVAILABLE" || error.code === "CONTROLLED_MODE_REQUIRED" ? 503
+                : 403;
+          res.status(status).json({ error: error.code });
         } else {
           res.status(500).json({
             jsonrpc: "2.0",
@@ -441,8 +707,46 @@ export function createReadonlyApp(
   return app;
 }
 
+export function assertPublicRuntimeAdmission(config: AppConfig): void {
+  if (
+    config.port === LEGACY_LOCAL_PORT &&
+    (config.accessExchangeMode || config.controlledMode || Boolean(config.controlPlaneUrl) ||
+      Boolean(config.endpointIdentity) || Boolean(config.deviceRepoMappingsFile) ||
+      Boolean(config.localRootApprovalsFile) || process.env.MCP_REQUIRE_REPO_PROVENANCE === "true")
+  ) {
+    throw new Error(
+      `Port ${LEGACY_LOCAL_PORT} is reserved for the temporary loopback mcp-local runtime; managed authority belongs on port ${MANAGED_RUNTIME_PORT}.`,
+    );
+  }
+  if (config.port !== MANAGED_RUNTIME_PORT) return;
+
+  const bootstrapRoot = config.explicitConfiguredRoots[0];
+  const hasExactPlanLoopBootstrap =
+    config.explicitConfiguredRoots.length === 1 &&
+    config.roots.length === 1 &&
+    bootstrapRoot?.alias === "planloop" &&
+    bootstrapRoot.rootLabel === "PLANLOOP" &&
+    config.roots[0]?.alias === "planloop" &&
+    config.rootLabel === "PLANLOOP";
+  const admitted = config.accessExchangeMode &&
+    config.controlledMode &&
+    Boolean(config.deviceRepoMappingsFile) &&
+    Boolean(config.localRootApprovalsFile) &&
+    Boolean(config.endpointIdentity) &&
+    Boolean(config.controlPlaneUrl?.startsWith("https://")) &&
+    process.env.MCP_REQUIRE_REPO_PROVENANCE === "true" &&
+    hasExactPlanLoopBootstrap;
+  if (!admitted) {
+    throw new Error(
+      `Port ${MANAGED_RUNTIME_PORT} is reserved for the managed access-exchange runtime with repository provenance.`,
+    );
+  }
+}
+
 async function main(): Promise<void> {
-  const config = await activateApprovedStartupRoots(parseConfig(process.argv.slice(2)));
+  const parsedConfig = parseConfig(process.argv.slice(2));
+  assertPublicRuntimeAdmission(parsedConfig);
+  const config = await activateApprovedStartupRoots(parsedConfig);
   const policyContext = await createPolicyContext(config);
   const app = createReadonlyApp(policyContext);
 

@@ -42,7 +42,8 @@ The runtime capability surface covered by Batch A is:
 
 `search_text` has two execution paths:
 
-- ripgrep path, used when `rg` is available
+- ripgrep path, selected once at startup from `MCP_RG_BIN`, the bundled
+  runtime sibling, or a scanned system `PATH`
 - filesystem fallback path, used when `rg` is unavailable
 
 Both paths share the same public output contract:

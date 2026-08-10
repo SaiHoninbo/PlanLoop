@@ -31,7 +31,7 @@ test("loadLocalRootApprovals loads explicit approved startup declarations", asyn
               workspaceId: "workspace-a",
               logicalRepoId: "repo-a",
               alias: "planloop",
-              mappingFingerprint: "fingerprint-a",
+              mappingFingerprint: "a".repeat(64),
               mappingUpdatedAt: "2026-07-10T12:00:00.000Z",
               approvedAt: "2026-07-10T12:05:00.000Z",
               approvalSource: "DEVICE_LOCAL_STARTUP_DECLARATION",
@@ -79,7 +79,7 @@ test("loadLocalRootApprovals rejects duplicate approval identities", async () =>
       workspaceId: "workspace-a",
       logicalRepoId: "repo-a",
       alias: "planloop",
-      mappingFingerprint: "fingerprint-a",
+      mappingFingerprint: "a".repeat(64),
       mappingUpdatedAt: "2026-07-10T12:00:00.000Z",
       approvedAt: "2026-07-10T12:05:00.000Z",
       approvalSource: "DEVICE_LOCAL_STARTUP_DECLARATION",
@@ -105,6 +105,62 @@ test("loadLocalRootApprovals rejects duplicate approval identities", async () =>
   });
 });
 
+test("loadLocalRootApprovals enforces the Cloud canonical alias grammar", async () => {
+  await withTempDir(async tempDir => {
+    const approvalPath = path.join(tempDir, "approvals.json");
+    const approval = {
+      deviceId: "device-a",
+      workspaceId: "workspace-a",
+      logicalRepoId: "repo-a",
+      mappingFingerprint: "a".repeat(64),
+      mappingUpdatedAt: "2026-07-10T12:00:00.000Z",
+      approvedAt: "2026-07-10T12:05:00.000Z",
+      approvalSource: "DEVICE_LOCAL_STARTUP_DECLARATION",
+      approvalStatus: "APPROVED",
+    };
+
+    await fs.writeFile(approvalPath, `${JSON.stringify({ schemaVersion: 1, approvals: [{ ...approval, alias: "plan.loop" }] })}\n`, "utf8");
+    assert.equal((await loadLocalRootApprovals(approvalPath)).ok, true);
+
+    for (const alias of ["PlanLoop", `a${"b".repeat(64)}`, " planloop"]) {
+      await fs.writeFile(approvalPath, `${JSON.stringify({ schemaVersion: 1, approvals: [{ ...approval, alias }] })}\n`, "utf8");
+      const rejected = await loadLocalRootApprovals(approvalPath);
+      assert.equal(rejected.ok, false);
+      if (!rejected.ok) assert.equal(rejected.errorCode, "INVALID_APPROVAL_RECORD");
+    }
+  });
+});
+
+test("local approvals reject unknown fields, unsafe identities, and noncanonical fingerprints", async () => {
+  await withTempDir(async tempDir => {
+    const approvalPath = path.join(tempDir, "approvals.json");
+    const base = {
+      deviceId: "device-a",
+      workspaceId: "workspace-a",
+      logicalRepoId: "repo-a",
+      alias: "planloop",
+      mappingFingerprint: "a".repeat(64),
+      mappingUpdatedAt: "2026-07-10T12:00:00.000Z",
+      approvedAt: "2026-07-10T12:05:00.000Z",
+      approvalSource: "DEVICE_LOCAL_STARTUP_DECLARATION",
+      approvalStatus: "APPROVED",
+    };
+    const invalidPayloads = [
+      { schemaVersion: 1, approvals: [base], futureAuthority: true },
+      { schemaVersion: 1, approvals: [{ ...base, futureAuthority: true }] },
+      { schemaVersion: 1, approvals: [{ ...base, logicalRepoId: "repo\nother" }] },
+      { schemaVersion: 1, approvals: [{ ...base, mappingFingerprint: "fingerprint-a" }] },
+      { schemaVersion: 1, approvals: [{ ...base, mappingFingerprint: "A".repeat(64) }] },
+    ];
+    for (const payload of invalidPayloads) {
+      await fs.writeFile(approvalPath, `${JSON.stringify(payload)}\n`, "utf8");
+      const loaded = await loadLocalRootApprovals(approvalPath);
+      assert.equal(loaded.ok, false);
+      if (!loaded.ok) assert.equal(loaded.errorCode, "INVALID_APPROVAL_RECORD");
+    }
+  });
+});
+
 test("computeMappingFingerprint changes when bound mapping material changes", () => {
   const base = {
     deviceId: "device-a",
@@ -119,6 +175,10 @@ test("computeMappingFingerprint changes when bound mapping material changes", ()
   assert.notEqual(
     computeMappingFingerprint(base),
     computeMappingFingerprint({ ...base, absolutePath: "/tmp/other" }),
+  );
+  assert.notEqual(
+    computeMappingFingerprint({ ...base, locationRevision: 1, registryRevision: 1 }),
+    computeMappingFingerprint({ ...base, locationRevision: 2, registryRevision: 1 }),
   );
 });
 
@@ -143,4 +203,21 @@ test("computeMappingFingerprint normalizes path and timestamp and excludes mappi
       updatedAt: "2026-07-10T12:00:00Z",
     }),
   );
+});
+
+test("computeMappingFingerprint matches the fixed Desktop parity vector", () => {
+  assert.equal(computeMappingFingerprint({
+    deviceId: "device-fixed",
+    workspaceId: "workspace-fixed",
+    logicalRepoId: "repo-fixed",
+    alias: "planloop",
+    absolutePath: "/private/tmp/planloop-fixed-vector",
+    status: "ACTIVE",
+    updatedAt: "2026-08-09T00:00:00.000Z",
+    canonicalRepoPathHash: "a".repeat(64),
+    locationRevision: 3,
+    registryRevision: 7,
+    filesystemDeviceId: "16777244",
+    filesystemInode: "70941",
+  }), "c65b980bf41fa9896d34da4a6b812c97b00e6c590206c005d42292d8ac4cba50");
 });

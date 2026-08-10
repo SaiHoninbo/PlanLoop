@@ -1,13 +1,16 @@
+import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import type { AppConfig, RootConfig } from "./config.js";
 import {
   buildRootLabelFromAlias,
   isDangerousRootCandidate,
-  normalizeRootAlias,
 } from "./config.js";
 import type { DeviceRepoMappingRecord } from "./deviceRepoMappings.js";
-import { loadDeviceRepoMappings } from "./deviceRepoMappings.js";
+import {
+  loadDeviceRepoMappings,
+  normalizeCanonicalRepositoryAlias,
+} from "./deviceRepoMappings.js";
 import type { LocalRootApproval, LocalRootApprovalStatus } from "./localRootApprovals.js";
 import {
   computeMappingFingerprint,
@@ -122,20 +125,40 @@ function isApprovalFresh(
   );
 }
 
-async function candidateFromMapping(mapping: DeviceRepoMappingRecord): Promise<RootConfig | null> {
+async function candidateFromMapping(mapping: DeviceRepoMappingRecord, requireAuthorityProvenance: boolean): Promise<RootConfig | null> {
   if (!path.isAbsolute(mapping.absolutePath) || isDangerousRootCandidate(mapping.absolutePath)) {
     return null;
   }
 
   try {
-    const stat = await fs.stat(mapping.absolutePath);
+    const stat = await fs.stat(mapping.absolutePath, { bigint: true });
     if (!stat.isDirectory()) {
       return null;
     }
-    const alias = normalizeRootAlias(mapping.alias);
+    if (requireAuthorityProvenance) {
+      if (
+        mapping.canonicalRepoPathHash === undefined ||
+        mapping.locationRevision === undefined ||
+        mapping.registryRevision === undefined ||
+        mapping.filesystemDeviceId === undefined ||
+        mapping.filesystemInode === undefined
+      ) {
+        return null;
+      }
+      const canonicalPath = await fs.realpath(mapping.absolutePath);
+      const digest = crypto.createHash("sha256").update(canonicalPath).digest("hex");
+      if (digest !== mapping.canonicalRepoPathHash) {
+        return null;
+      }
+      if (stat.dev.toString() !== mapping.filesystemDeviceId || stat.ino.toString() !== mapping.filesystemInode) {
+        return null;
+      }
+    }
+    const canonicalPath = await fs.realpath(mapping.absolutePath);
+    const alias = normalizeCanonicalRepositoryAlias(mapping.alias);
     return {
       alias,
-      path: path.resolve(mapping.absolutePath),
+      path: canonicalPath,
       rootLabel: buildRootLabelFromAlias(alias),
     };
   } catch {
@@ -145,6 +168,13 @@ async function candidateFromMapping(mapping: DeviceRepoMappingRecord): Promise<R
 
 function withActivatedRoots(config: AppConfig, activatedRoots: RootConfig[]): AppConfig {
   const baseRoots = config.explicitConfiguredRoots;
+  if (
+    config.controlledMode &&
+    activatedRoots.length === 0 &&
+    !(baseRoots.length === 1 && baseRoots[0]?.rootLabel === "BOUND_REPOSITORY")
+  ) {
+    throw new Error("CONTROLLED_REPOSITORY_BINDING_REQUIRED");
+  }
   const roots =
     baseRoots.length > 0
       ? [...baseRoots, ...activatedRoots]
@@ -201,6 +231,9 @@ export async function buildStartupRootActivation(
   config: AppConfig,
   now = new Date(),
 ): Promise<StartupRootActivationResult> {
+  if (config.controlledMode && (!config.deviceRepoMappingsFile || !config.localRootApprovalsFile)) {
+    throw new Error("CONTROLLED_REPOSITORY_BINDING_REQUIRED");
+  }
   if (!config.deviceRepoMappingsFile || !config.localRootApprovalsFile) {
     if (config.deviceRepoMappingsFile) {
       const mappings = await loadDeviceRepoMappings(config.deviceRepoMappingsFile);
@@ -302,7 +335,10 @@ export async function buildStartupRootActivation(
       continue;
     }
 
-    const candidate = await candidateFromMapping(mapping);
+    const candidate = await candidateFromMapping(
+      mapping,
+      config.accessExchangeMode || (config.controlledMode && process.env.MCP_REQUIRE_REPO_PROVENANCE === "true"),
+    );
     if (!candidate) {
       evaluations.push({
         kind: "rejected",
@@ -382,12 +418,63 @@ export async function buildStartupRootActivation(
     });
   }
 
-  return {
-    config: withActivatedRoots(config, activatedRoots),
-    proposals,
-  };
+  return { config: withActivatedRoots(config, activatedRoots), proposals };
 }
 
 export async function activateApprovedStartupRoots(config: AppConfig): Promise<AppConfig> {
+  if (config.accessExchangeMode) {
+    let validation: StartupRootActivationResult;
+    try {
+      validation = await buildStartupRootActivation(
+        { ...config, explicitConfiguredRoots: [] },
+      );
+    } catch {
+      throw new Error("MANAGED_REPOSITORY_AUTHORITY_INVALID");
+    }
+    const planloopProposals = validation.proposals.filter(proposal => proposal.alias === "planloop");
+    const validatedPlanloopRoots = validation.config.activeStartupRoots.filter(
+      root => root.alias === "planloop" && root.rootLabel === "PLANLOOP",
+    );
+    const bootstrapRoots = config.explicitConfiguredRoots;
+    if (
+      planloopProposals.length !== 1 ||
+      planloopProposals[0]?.activationState !== "ACTIVE_ROOT" ||
+      validatedPlanloopRoots.length !== 1 ||
+      bootstrapRoots.length !== 1
+    ) {
+      throw new Error("MANAGED_REPOSITORY_AUTHORITY_INVALID");
+    }
+    const validatedPlanloopRoot = validatedPlanloopRoots[0] as RootConfig;
+    const bootstrapRoot = bootstrapRoots[0] as RootConfig;
+    let bootstrapRealPath: string;
+    try {
+      bootstrapRealPath = await fs.realpath(bootstrapRoot.path);
+    } catch {
+      throw new Error("MANAGED_REPOSITORY_AUTHORITY_INVALID");
+    }
+    if (
+      bootstrapRoot.alias !== "planloop" ||
+      bootstrapRoot.rootLabel !== "PLANLOOP" ||
+      !path.isAbsolute(bootstrapRoot.path) ||
+      bootstrapRoot.path !== validatedPlanloopRoot.path ||
+      bootstrapRealPath !== validatedPlanloopRoot.path
+    ) {
+      throw new Error("MANAGED_REPOSITORY_AUTHORITY_INVALID");
+    }
+    // Public managed routing keeps one non-authoritative bootstrap root in the
+    // process profile. Every filesystem request is rebound from the validated
+    // mapping file after Cloud capability introspection; declared repos are
+    // never promoted into ambient/global startup roots.
+    return {
+      ...config,
+      root: validatedPlanloopRoot.path,
+      rootLabel: "PLANLOOP",
+      roots: [validatedPlanloopRoot],
+      explicitConfiguredRoots: [validatedPlanloopRoot],
+      fallbackRoot: validatedPlanloopRoot,
+      activeStartupRoots: [validatedPlanloopRoot],
+      explicitRootMappingsConfigured: true,
+    };
+  }
   return (await buildStartupRootActivation(config)).config;
 }
