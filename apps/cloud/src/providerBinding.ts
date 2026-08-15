@@ -15,6 +15,7 @@ export interface ProviderCandidate extends ProviderBindingDescriptor {
 export interface PublicProviderMetadata {
   providerBindingId: string;
   authorizationIssuer: string;
+  canonicalAudience: string;
   authorizationEndpoint: string;
   tokenEndpoint: string;
   clientId: string;
@@ -102,10 +103,11 @@ export async function validateCloudAccessToken(
       if (!candidate.enabled || !candidate.allowedAlgorithms.includes(unverifiedHeader.alg)) continue;
       const result = await jwtVerify(token, candidate.verificationKey, {
         algorithms: [...candidate.allowedAlgorithms],
-        issuer: candidate.normalizedIssuer,
         audience: candidate.canonicalAudience,
         currentDate: new Date(now),
       });
+      if (typeof result.payload.iss !== "string" || !result.payload.iss.trim()) continue;
+      if (normalizeIssuer(result.payload.iss) !== candidate.normalizedIssuer) continue;
       if (typeof result.payload.sub !== "string" || typeof result.payload.exp !== "number") continue;
       if (result.payload.nbf !== undefined && typeof result.payload.nbf !== "number") continue;
 
@@ -137,6 +139,27 @@ export async function validateCloudAccessToken(
     throw new CloudDomainError("AMBIGUOUS_PROVIDER_BINDING", "more than one provider binding validated the token", 401);
   }
   return validated[0];
+}
+
+export async function validateCloudflareAccessAssertion(
+  assertion: string,
+  store: ProviderCandidateStore,
+  now = Date.now(),
+): Promise<ValidatedCloudIdentity> {
+  const identity = await validateCloudAccessToken(assertion, store, now);
+  if (identity.claims.type !== "app") {
+    throw new CloudDomainError("ACCESS_ASSERTION_TOKEN_TYPE_INVALID", "Cloudflare Access application token is required", 401);
+  }
+  let issuer: URL;
+  try {
+    issuer = new URL(identity.normalizedIssuer);
+  } catch {
+    throw new CloudDomainError("ACCESS_ASSERTION_ISSUER_INVALID", "Cloudflare Access issuer is invalid", 401);
+  }
+  if (issuer.protocol !== "https:" || !issuer.hostname.endsWith(".cloudflareaccess.com")) {
+    throw new CloudDomainError("ACCESS_ASSERTION_ISSUER_INVALID", "Cloudflare Access issuer is not authorized", 401);
+  }
+  return identity;
 }
 
 export class InMemoryProviderCandidateStore implements ProviderCandidateStore {

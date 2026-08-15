@@ -68,7 +68,7 @@ settings_surface: sidepanel_only
 ## Gate 3：Trust and control UX
 
 ```yaml
-status: planned
+status: closed_pass_local_uncommitted
 requires_separate_authorization: true
 ```
 
@@ -85,20 +85,31 @@ requires_separate_authorization: true
 ## Gate 4：Edge parity
 
 ```yaml
-status: deferred
+status: closed_pass_local_uncommitted
 requires_separate_authorization: true
 ```
 
-Edge 支援必須另外驗證，不能因為 Chromium 共通性就提前宣稱支援。
+Edge 支援已由獨立 runtime selector、Edge manifest、deterministic package 與完整 Playwright suite 驗證；Chrome runtime smoke 仍不納入本 closeout。
 
 ## Future：PlanLoop handoff
 
 ```yaml
-status: deferred
-requires_separate_authorization: true
+status: implemented_verified_local_uncommitted
+requires_separate_authorization: satisfied
 ```
 
-Extension 未來可以支援 readonly handoff 到 PlanLoop workflow，但不得成為 shell executor 或 repo governance authority。
+I Lane 已加入 local-only 的使用者選取內容 Handoff 預覽與 Markdown／JSON 匯出。它只在明確按鈕操作後讀取 `window.getSelection()`，不會自動讀取完整對話，不會儲存或上傳擷取內容，也不會成為 shell executor 或 repo governance authority。
+
+## Future：Local Workflow Status Board
+
+```yaml
+status: closed_pass_local_uncommitted
+requires_separate_authorization: satisfied
+storage: chrome.storage.local_only
+authority: user_local_annotation_only
+```
+
+K Lane adds an independent Side Panel 「工作狀態」 tab for user-created workflow cards with manual `PLANNED`、`ACTIVE`、`BLOCKED`、`DONE` statuses. Cards do not represent Codex、Repo、PlanLoop Cloud or MCP state. Handoff conversion requires an explicit user action and excludes raw `selectedContext`; no background inference, sync, upload, dependency expansion, or permission expansion is included.
 
 ## Future：Additional Browser UI surfaces
 

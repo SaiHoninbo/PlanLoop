@@ -1,7 +1,10 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { PrismaClient } from "@prisma/client";
+import { createHash, randomUUID } from "node:crypto";
+import { deriveSubjectHash } from "../src/subjectIdentity.js";
 import { JwksResolver } from "../src/jwksResolver.js";
 import { PrismaMembershipStore } from "../src/stores/prismaMembershipStore.js";
+import { OWNER_SUBJECT_READBACK_ORGANIZATION_SLUG, OWNER_SUBJECT_READBACK_WORKSPACE_SLUG } from "../src/ownerSubjectRebindService.js";
 import { PrismaProviderCandidateStore } from "../src/stores/prismaProviderCandidateStore.js";
 import { cleanupPrismaFixture, createPrismaFixture, TEST_SUBJECT_HASH_SECRET, type PrismaFixture } from "./helpers/prismaFixtures.js";
 
@@ -39,12 +42,13 @@ describe.skipIf(!databaseUrl)("Prisma provider and membership integration", () =
       expect(discovery).toMatchObject({ organizationId: fixture.organizationId, organizationSlug: fixture.organizationSlug });
       expect(discovery?.providers).toEqual([expect.objectContaining({
         authorizationIssuer: fixture.issuer,
+        canonicalAudience: fixture.audience,
         authorizationEndpoint: `${fixture.issuer}/authorize`,
         tokenEndpoint: `${fixture.issuer}/token`,
         clientId: expect.stringContaining("client-"),
         scopes: ["openid", "profile"],
         pkceMethod: "S256",
-        redirectUri: "planloop://oauth/callback",
+        redirectUri: "com.planloop.desktop://oauth/callback",
       })]);
     });
   });
@@ -82,6 +86,45 @@ describe.skipIf(!databaseUrl)("Prisma provider and membership integration", () =
       const wrongIssuer = { ...fixture.identity, normalizedIssuer: "https://wrong-issuer.example" };
       await expect(store.resolveMembership(wrongIssuer, fixture.workspaceId)).resolves.toMatchObject({ membershipActive: false });
       await expect(store.resolveMembership(fixture.identity, "00000000-0000-4000-8000-000000000099")).resolves.toMatchObject({ membershipActive: false });
+    });
+  });
+
+  it("rebinds exactly one owner hash and rejects a second use of the old digest", async () => {
+    await withFixture(async (fixture) => {
+      const staleHash = deriveSubjectHash(fixture.issuer, "stale-owner-subject", TEST_SUBJECT_HASH_SECRET);
+      await db().user.update({ where: { id: fixture.userId }, data: { subjectHash: staleHash } });
+      const store = new PrismaMembershipStore(db(), TEST_SUBJECT_HASH_SECRET);
+      const operationId = randomUUID();
+      const expectedHashDigest = createHash("sha256").update(staleHash, "utf8").digest("hex");
+
+      await expect(store.rebindOwnerSubjectHash({
+        operationId,
+        targetUserId: fixture.userId,
+        targetWorkspaceId: fixture.workspaceId,
+        expectedHashDigest,
+        identity: fixture.identity,
+      })).resolves.toEqual({ updated: 1 });
+      await expect(store.resolveMembership(fixture.identity, fixture.workspaceId)).resolves.toMatchObject({ membershipActive: true, role: "workspace_owner", userId: fixture.userId });
+      expect(await db().auditEvent.count({ where: { organizationId: fixture.organizationId, action: "OWNER_SUBJECT_HASH_REBOUND", resourceId: fixture.userId } })).toBe(1);
+      await expect(store.rebindOwnerSubjectHash({
+        operationId,
+        targetUserId: fixture.userId,
+        targetWorkspaceId: fixture.workspaceId,
+        expectedHashDigest,
+        identity: fixture.identity,
+      })).rejects.toMatchObject({ code: "OWNER_HASH_DIGEST_MISMATCH", httpStatus: 409 });
+    });
+  });
+
+  it("reads only the fixed owner id and subject hash digest", async () => {
+    await withFixture(async (fixture) => {
+      await db().organization.update({ where: { id: fixture.organizationId }, data: { slug: OWNER_SUBJECT_READBACK_ORGANIZATION_SLUG } });
+      await db().workspace.update({ where: { id: fixture.workspaceId }, data: { slug: OWNER_SUBJECT_READBACK_WORKSPACE_SLUG } });
+      const store = new PrismaMembershipStore(db(), TEST_SUBJECT_HASH_SECRET);
+      const expectedDigest = createHash("sha256").update(deriveSubjectHash(fixture.issuer, fixture.subject, TEST_SUBJECT_HASH_SECRET), "utf8").digest("hex");
+
+      await expect(store.readOwnerSubjectRebindTarget({ identity: fixture.identity })).resolves.toEqual({ targetUserId: fixture.userId, currentSubjectHashDigest: expectedDigest });
+      await expect(db().membership.count({ where: { id: fixture.membershipId } })).resolves.toBe(1);
     });
   });
 });

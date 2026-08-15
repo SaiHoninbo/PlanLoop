@@ -1,9 +1,10 @@
-import { createSecretKey } from "node:crypto";
+import { createHash, createSecretKey } from "node:crypto";
 import { SignJWT } from "jose";
 import { describe, expect, it } from "vitest";
 import { buildCloudApp } from "../src/app.js";
 import { InMemoryDeviceStore } from "../src/deviceService.js";
 import { InMemoryProviderCandidateStore, type ProviderCandidate } from "../src/providerBinding.js";
+import { bindRepository, createControlSession, InMemoryControlPlaneStore, setActiveGoal } from "../src/controlPlaneService.js";
 
 function app() {
   return buildCloudApp({
@@ -39,6 +40,56 @@ async function enrollmentToken(subject: string): Promise<string> {
 }
 
 describe("Cloud HTTP contract", () => {
+  it("exchanges a validated Cloudflare assertion for a short-lived readonly capability", async () => {
+    const devices = new InMemoryDeviceStore();
+    const controlPlane = new InMemoryControlPlaneStore();
+    const membershipId = "membership-1";
+    await devices.saveDevice({ id: "device-1", organizationId: "org-1", workspaceId: "workspace-1", membershipId, publicKeyPem: "pem", status: "ACTIVE", lastHeartbeatAt: null });
+    await devices.registerEndpointAtomically({ deviceId: "device-1", organizationId: "org-1", workspaceId: "workspace-1", endpointIdentity: "endpoint_identity_123456" });
+    controlPlane.addMembership(membershipId);
+    controlPlane.addRepository({ id: "repo-1", organizationId: "org-1", workspaceId: "workspace-1", logicalKey: "planloop", displayName: "PlanLoop", normalizedRemoteIdentity: null, status: "ACTIVE" });
+    controlPlane.addMembershipRepositoryAssignment(membershipId, "repo-1");
+    const cloudflareProvider: ProviderCandidate = {
+      ...enrollmentProvider,
+      id: "cloudflare-binding",
+      normalizedIssuer: "https://team.cloudflareaccess.com",
+      verificationKey: enrollmentSecret,
+    };
+    const human = { subject: "employee", normalizedIssuer: cloudflareProvider.normalizedIssuer, organizationId: "org-1", membershipId, membershipActive: true, providerBindingId: cloudflareProvider.id, tenantClaimValue: null, claims: {} };
+    const session = await createControlSession(human, { workspaceId: "workspace-1", deviceId: "device-1", membershipId, projectRef: "project_ref-01" }, controlPlane, devices);
+    await bindRepository(session.id, "repo-1", controlPlane);
+    await setActiveGoal(session.id, "goal-1", controlPlane);
+    const assertion = await new SignJWT({ sub: "employee", type: "app" })
+      .setProtectedHeader({ alg: "HS256" })
+      .setIssuer(cloudflareProvider.normalizedIssuer)
+      .setAudience(cloudflareProvider.canonicalAudience)
+      .setIssuedAt()
+      .setExpirationTime("10m")
+      .sign(enrollmentSecret);
+    const server = buildCloudApp({
+      providerStore: new InMemoryProviderCandidateStore([cloudflareProvider]),
+      deviceStore: devices,
+      controlPlaneStore: controlPlane,
+      resolveMembership: async () => ({ membershipActive: true, role: "member", membershipId }),
+    });
+
+    const exchanged = await server.inject({
+      method: "POST",
+      url: "/v1/control-access/exchange",
+      headers: { "cf-access-jwt-assertion": assertion },
+      payload: { exchangeVersion: 1, endpointIdentity: "endpoint_identity_123456" },
+    });
+    expect(exchanged.statusCode).toBe(201);
+    expect(exchanged.json()).toMatchObject({ exchangeVersion: 1, expiresAt: expect.any(String) });
+    expect(exchanged.json().capabilityToken).toEqual(expect.any(String));
+    expect(exchanged.json().sub).toBeUndefined();
+
+    const missingAssertion = await server.inject({ method: "POST", url: "/v1/control-access/exchange", payload: { exchangeVersion: 1, endpointIdentity: "endpoint_identity_123456" } });
+    expect(missingAssertion.statusCode).toBe(401);
+    expect(missingAssertion.json()).toEqual({ error: "ACCESS_ASSERTION_REQUIRED" });
+    await server.close();
+  });
+
   it("keeps health liveness separate from readiness", async () => {
     const server = app();
 
@@ -48,6 +99,91 @@ describe("Cloud HTTP contract", () => {
     expect(health.statusCode).toBe(200);
     expect(readiness.statusCode).toBe(200);
     expect(readiness.json()).toMatchObject({ status: "ready", service: "planloop-cloud" });
+    await server.close();
+  });
+
+  it("keeps the owner subject rebind route disabled by default", async () => {
+    const server = app();
+    const response = await server.inject({ method: "POST", url: "/v1/operator/owner-subject-rebind", payload: { operationId: "00000000-0000-4000-8000-000000000001" } });
+    expect(response.statusCode).toBe(404);
+    await server.close();
+  });
+
+  it("keeps the owner subject target readback route disabled by default", async () => {
+    const server = app();
+    const response = await server.inject({ method: "POST", url: "/v1/operator/owner-subject-rebind-target/readback", payload: { operationId: "00000000-0000-4000-8000-000000000001" } });
+    expect(response.statusCode).toBe(404);
+    await server.close();
+  });
+
+  it("requires the exact operator key and operation before allowing the rebind", async () => {
+    const operationId = "00000000-0000-4000-8000-000000000001";
+    const operatorKey = "operator-key-for-api-test";
+    const persistence = {
+      rebindOwnerSubjectHash: async () => ({ updated: 1 as const }),
+    };
+    const server = buildCloudApp({
+      providerStore: new InMemoryProviderCandidateStore([enrollmentProvider]),
+      deviceStore: new InMemoryDeviceStore(),
+      ownerSubjectRebind: {
+        config: {
+          operationId,
+          operatorKeySha256: createHash("sha256").update(operatorKey).digest("hex"),
+          targetUserId: "00000000-0000-4000-8000-000000000002",
+          targetWorkspaceId: "00000000-0000-4000-8000-000000000003",
+          expectedHashDigest: "a".repeat(64),
+        },
+        persistence,
+      },
+      resolveMembership: async () => ({ membershipActive: true, role: "workspace_owner" }),
+    });
+    const token = await enrollmentToken("operator");
+
+    const missing = await server.inject({ method: "POST", url: "/v1/operator/owner-subject-rebind", headers: { authorization: `Bearer ${token}` }, payload: { operationId } });
+    expect(missing.statusCode).toBe(403);
+    expect(missing.json()).toEqual({ error: "OPERATOR_KEY_REQUIRED" });
+
+    const wrongKey = await server.inject({ method: "POST", url: "/v1/operator/owner-subject-rebind", headers: { authorization: `Bearer ${token}`, "x-planloop-operator-key": "wrong" }, payload: { operationId } });
+    expect(wrongKey.statusCode).toBe(403);
+    expect(wrongKey.json()).toEqual({ error: "OPERATOR_KEY_INVALID" });
+
+    const wrongOperation = await server.inject({ method: "POST", url: "/v1/operator/owner-subject-rebind", headers: { authorization: `Bearer ${token}`, "x-planloop-operator-key": operatorKey }, payload: { operationId: "00000000-0000-4000-8000-000000000099" } });
+    expect(wrongOperation.statusCode).toBe(403);
+    expect(wrongOperation.json()).toEqual({ error: "OPERATOR_OPERATION_ID_INVALID" });
+
+    const committed = await server.inject({ method: "POST", url: "/v1/operator/owner-subject-rebind", headers: { authorization: `Bearer ${token}`, "x-planloop-operator-key": operatorKey }, payload: { operationId } });
+    expect(committed.statusCode).toBe(200);
+    expect(committed.json()).toEqual({ updated: 1 });
+    await server.close();
+  });
+
+  it("returns only the fixed readback identity and digest after operator authentication", async () => {
+    const operationId = "00000000-0000-4000-8000-000000000001";
+    const operatorKey = "one-time-readback-key";
+    const result = { targetUserId: "00000000-0000-4000-8000-000000000002", currentSubjectHashDigest: "b".repeat(64) };
+    const server = buildCloudApp({
+      providerStore: new InMemoryProviderCandidateStore([enrollmentProvider]),
+      deviceStore: new InMemoryDeviceStore(),
+      ownerSubjectReadback: {
+        config: { operationId, operatorKeySha256: createHash("sha256").update(operatorKey).digest("hex") },
+        persistence: { readOwnerSubjectRebindTarget: async () => result },
+      },
+      resolveMembership: async () => ({ membershipActive: true, role: "workspace_owner" }),
+    });
+    const token = await enrollmentToken("operator");
+
+    const missing = await server.inject({ method: "POST", url: "/v1/operator/owner-subject-rebind-target/readback", headers: { authorization: `Bearer ${token}` }, payload: { operationId } });
+    expect(missing.statusCode).toBe(403);
+    expect(missing.json()).toEqual({ error: "OPERATOR_KEY_REQUIRED" });
+
+    const wrongKey = await server.inject({ method: "POST", url: "/v1/operator/owner-subject-rebind-target/readback", headers: { authorization: `Bearer ${token}`, "x-planloop-operator-key": "wrong" }, payload: { operationId } });
+    expect(wrongKey.statusCode).toBe(403);
+    expect(wrongKey.json()).toEqual({ error: "OPERATOR_KEY_INVALID" });
+
+    const readback = await server.inject({ method: "POST", url: "/v1/operator/owner-subject-rebind-target/readback", headers: { authorization: `Bearer ${token}`, "x-planloop-operator-key": operatorKey }, payload: { operationId } });
+    expect(readback.statusCode).toBe(200);
+    expect(readback.json()).toEqual(result);
+    expect(Object.keys(readback.json()).sort()).toEqual(["currentSubjectHashDigest", "targetUserId"]);
     await server.close();
   });
 

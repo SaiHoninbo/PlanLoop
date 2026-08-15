@@ -4,7 +4,8 @@ import { inspectSelectorHealth, SELECTORS } from "./selectorContract.js";
 import { buildMessageIndex, collapsibleMessages, COLLAPSED_ATTRIBUTE } from "./messageIndex.js";
 import { collapseMessages, type CollapseSession } from "./safeCollapse.js";
 import { ConversationLifecycle } from "./conversationLifecycle.js";
-import { setDiagnosticMarker } from "./diagnosticMarker.js";
+import { clearOptionalDiagnosticMarkerDetails, setDiagnosticMarker } from "./diagnosticMarker.js";
+import { updateRestoreControlCount } from "./restoreControl.js";
 import { buildConversationNavigationIndex, type ConversationNavigationIndex } from "./navigationIndex.js";
 import { createConversationRail, type ConversationRailHandle } from "./conversationRail.js";
 import { createFloatingLogo, type FloatingLogoHandle } from "./floatingLogo.js";
@@ -28,10 +29,14 @@ import {
 import {
   createQuickActionUi,
   fillComposer,
+  isCompositionActive,
+  pasteComposer,
+  isComposerSendReady,
   submitComposer,
   type ComposerSelection,
   type QuickActionCommandResult,
   type QuickActionUiHandle,
+  type ClipboardContent,
 } from "./quickActionBar.js";
 import type { QuickAction } from "../../shared/quickActions.js";
 import {
@@ -39,9 +44,12 @@ import {
   type BenchmarkInstrumentation,
   type BenchmarkPhase,
 } from "./benchmarkInstrumentation.js";
+import { captureSelectedContext } from "./selectedContextCapture.js";
 
 const lifecycle = new ConversationLifecycle();
 const NAVIGATION_REFRESH_INTERVAL_MS = 160;
+// The clipboard action is a fixed composer capability, independent of user-configured actions.
+const FIXED_COMPOSER_CLIPBOARD_ACTION_ENABLED = true;
 let observer: MutationObserver | null = null;
 let rootDiscoveryObserver: MutationObserver | null = null;
 let debounceHandle: number | null = null;
@@ -67,6 +75,8 @@ let contentReadySent = false;
 let floatingLogo: FloatingLogoHandle | null = null;
 let conversationRail: ConversationRailHandle | null = null;
 let routeObserverCleanup: (() => void) | null = null;
+let failOpenStatusShown = false;
+let clipboardSendInFlight = false;
 
 function createContentRuntimeId(): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") return crypto.randomUUID();
@@ -115,10 +125,24 @@ function showTransientStatus(message: string, tone: "info" | "error" = "info"): 
   }, 3200);
 }
 
+function showFailOpenStatus(): void {
+  if (failOpenStatusShown) return;
+  failOpenStatusShown = true;
+  showTransientStatus("PlanLoop 暫時無法確認 ChatGPT 對話結構，因此沒有隱藏任何內容。你仍可正常使用 ChatGPT；稍後重新整理即可再試。");
+}
+
+function updateVisibleRestoreCount(): void {
+  updateRestoreControlCount(
+    document,
+    document.querySelectorAll(`[${COLLAPSED_ATTRIBUTE}="true"]`).length,
+  );
+}
+
 function runtimeEnabled(): boolean {
   return extensionSettings.safeCollapseEnabled
     || extensionSettings.quickActions.some(action => action.enabled && action.label.trim() && action.prompt.trim())
-    || extensionSettings.pinnedAssistantMessages.length > 0;
+    || extensionSettings.pinnedAssistantMessages.length > 0
+    || FIXED_COMPOSER_CLIPBOARD_ACTION_ENABLED;
 }
 
 function currentPinnedMessageIds(): ReadonlySet<string> {
@@ -388,6 +412,145 @@ export function executeQuickAction(
   return submitComposer(document) ? { status: "SENT" } : { status: "BLOCKED", reason: "SEND_UNAVAILABLE" };
 }
 
+async function waitForComposerState(): Promise<void> {
+  const view = document.defaultView;
+  await new Promise<void>(resolve => {
+    if (view?.requestAnimationFrame) view.requestAnimationFrame(() => resolve());
+    else if (typeof queueMicrotask === "function") queueMicrotask(resolve);
+    else setTimeout(resolve, 0);
+  });
+}
+
+async function waitForComposerSendReady(timeoutMs = 500): Promise<boolean> {
+  if (isComposerSendReady(document)) return true;
+  const view = document.defaultView;
+  return new Promise<boolean>(resolve => {
+    const startedAt = Date.now();
+    let frame: number | null = null;
+    let timeout: number | null = null;
+    const mutationObserver = typeof MutationObserver === "function"
+      ? new MutationObserver(() => check())
+      : null;
+    const cleanup = (ready: boolean): void => {
+      if (frame !== null) {
+        if (view?.cancelAnimationFrame) view.cancelAnimationFrame(frame);
+        else clearTimeout(frame);
+      }
+      if (timeout !== null) {
+        if (view?.clearTimeout) view.clearTimeout(timeout);
+        else clearTimeout(timeout);
+      }
+      mutationObserver?.disconnect();
+      resolve(ready);
+    };
+    const check = (): void => {
+      if (isComposerSendReady(document)) {
+        cleanup(true);
+        return;
+      }
+      if (Date.now() - startedAt >= timeoutMs) {
+        cleanup(false);
+        return;
+      }
+      if (frame !== null) return;
+      if (view?.requestAnimationFrame) {
+        frame = view.requestAnimationFrame(() => {
+          frame = null;
+          check();
+        });
+      } else {
+        frame = window.setTimeout(() => {
+          frame = null;
+          check();
+        }, 16);
+      }
+    };
+    mutationObserver?.observe(document, {
+      subtree: true,
+      childList: true,
+      attributes: true,
+      attributeFilter: ["aria-disabled", "aria-hidden", "disabled", "style", "class"],
+    });
+    timeout = window.setTimeout(() => cleanup(isComposerSendReady(document)), timeoutMs);
+    check();
+  });
+}
+
+async function readClipboardContent(): Promise<ClipboardContent | null> {
+  try {
+    const navigator = document.defaultView?.navigator;
+    const clipboard = navigator?.clipboard;
+    if (!clipboard) return null;
+
+    if (typeof clipboard.read === "function") {
+      try {
+        const items = await clipboard.read();
+        for (const item of items) {
+          let text: string | null = null;
+          let html: string | undefined;
+          if (item.types.includes("text/plain")) {
+            try {
+              text = await (await item.getType("text/plain")).text();
+            } catch {
+              // Fall back to readText below if this clipboard item is partial.
+            }
+          }
+          if (item.types.includes("text/html")) {
+            try {
+              html = await (await item.getType("text/html")).text();
+              if (text === null) {
+                const parsed = new DOMParser().parseFromString(html, "text/html");
+                text = parsed.body.textContent ?? "";
+              }
+            } catch {
+              html = undefined;
+            }
+          }
+          if (text !== null) return { text, html };
+        }
+      } catch {
+        // Some Chromium contexts expose readText but deny rich clipboard read.
+      }
+    }
+
+    const readText = clipboard.readText;
+    if (typeof readText !== "function") return null;
+    return { text: await readText.call(clipboard) };
+  } catch {
+    return null;
+  }
+}
+
+export async function executeClipboardAction(
+  mode: "fill" | "send",
+  selection: ComposerSelection | null,
+  streaming: boolean,
+): Promise<QuickActionCommandResult> {
+  const health = inspectSelectorHealth(document);
+  const currentlyStreaming = streaming || health.messages.some(message => message.dataset.messageStreaming === "true");
+  if (health.health !== "HEALTHY") return { status: "BLOCKED", reason: "SELECTOR_UNHEALTHY" };
+  if (mode === "send" && currentlyStreaming) return { status: "BLOCKED", reason: "STREAMING" };
+  if (mode === "send" && isCompositionActive(document)) return { status: "BLOCKED", reason: "SEND_UNAVAILABLE" };
+  if (mode === "send" && clipboardSendInFlight) return { status: "BLOCKED", reason: "SEND_UNAVAILABLE" };
+  if (mode === "send") clipboardSendInFlight = true;
+  try {
+    const clipboard = await readClipboardContent();
+    if (!clipboard || clipboard.text.length === 0) return { status: "BLOCKED", reason: "CLIPBOARD_UNAVAILABLE" };
+    if (!pasteComposer(document, clipboard.text, selection, clipboard.html)) return { status: "BLOCKED", reason: "COMPOSER_UNAVAILABLE" };
+    if (mode === "fill") return { status: "FILLED" };
+    await waitForComposerState();
+    const sendReady = await waitForComposerSendReady();
+    const latestHealth = inspectSelectorHealth(document);
+    const latestStreaming = currentlyStreaming || latestHealth.messages.some(message => message.dataset.messageStreaming === "true");
+    if (latestHealth.health !== "HEALTHY") return { status: "BLOCKED", reason: "SELECTOR_UNHEALTHY" };
+    if (latestStreaming || isCompositionActive(document)) return { status: "BLOCKED", reason: latestStreaming ? "STREAMING" : "SEND_UNAVAILABLE" };
+    if (!sendReady) return { status: "BLOCKED", reason: "SEND_UNAVAILABLE" };
+    return submitComposer(document) ? { status: "SENT" } : { status: "BLOCKED", reason: "SEND_UNAVAILABLE" };
+  } finally {
+    if (mode === "send") clipboardSendInFlight = false;
+  }
+}
+
 function quickActionResultMessage(result: QuickActionCommandResult): string | null {
   if (typeof result === "string" || result.status !== "BLOCKED") return null;
   switch (result.reason) {
@@ -395,6 +558,7 @@ function quickActionResultMessage(result: QuickActionCommandResult): string | nu
     case "COMPOSER_UNAVAILABLE": return "找不到可輸入的位置。";
     case "STREAMING": return "回答串流中，暫時不能送出。";
     case "SEND_UNAVAILABLE": return "已插入，但目前無法自動送出。";
+    case "CLIPBOARD_UNAVAILABLE": return "無法讀取剪貼簿，請確認權限後再試。";
     default: return null;
   }
 }
@@ -422,9 +586,15 @@ function renderQuickActionUi(root: HTMLElement, messages: readonly HTMLElement[]
   quickActionUi = null;
   quickActionUiRoot = root;
   quickActionUiSignature = signature;
-  if (enabledActions.length === 0 && messages.every(message => message.dataset.messageAuthorRole !== "assistant")) return;
+  const hasComposer = Boolean(document.querySelector<HTMLElement>(SELECTORS.composer));
+  if (
+    enabledActions.length === 0
+    && !hasComposer
+    && messages.every(message => message.dataset.messageAuthorRole !== "assistant")
+  ) return;
   quickActionUi = createQuickActionUi(document, root, latestAssistant, extensionSettings.quickActions, extensionSettings.quickActionToolbarCollapse, streaming, {
     onCommand: (action, mode, selection) => executeQuickAction(action, mode, selection, streaming),
+    onClipboardCommand: (mode, selection) => executeClipboardAction(mode, selection, streaming),
     onCommandFeedback: result => {
       const message = quickActionResultMessage(result);
       if (message) showTransientStatus(message, "error");
@@ -537,8 +707,11 @@ function settleScrollPhase(): void {
 }
 
 function markState(code: Parameters<typeof setDiagnosticMarker>[1]): void {
-  const marker = setDiagnosticMarker(document, code);
-  if (!extensionSettings.diagnosticsEnabled) return;
+  const marker = setDiagnosticMarker(document, code, extensionSettings.diagnosticsEnabled);
+  if (!extensionSettings.diagnosticsEnabled) {
+    clearOptionalDiagnosticMarkerDetails(marker);
+    return;
+  }
   marker.dataset.planloopObserverCallbacks = String(observerCallbackCount);
   marker.dataset.planloopObserverWorkMs = String(Math.round(observerWorkTotalMs * 100) / 100);
   marker.dataset.planloopLastReconcileMs = String(Math.round(lastReconcileDurationMs * 100) / 100);
@@ -553,6 +726,7 @@ function reconcile(): void {
   const startedAt = performance.now();
   const health = inspectSelectorHealth(document);
   if (health.health !== "HEALTHY" || !health.root) {
+    showFailOpenStatus();
     markState("FAIL_OPEN_SELECTOR_UNHEALTHY");
     closeBootstrap();
     return;
@@ -593,12 +767,14 @@ function reconcile(): void {
     return;
   }
   if (session?.controls.some(control => control.host.isConnected)) {
+    updateVisibleRestoreCount();
     closeBootstrap();
     return;
   }
   session = null;
   const index = buildMessageIndex(health.messages);
   if (!index.ok) {
+    showFailOpenStatus();
     markState("FAIL_OPEN_SELECTOR_UNHEALTHY");
     closeBootstrap();
     return;
@@ -620,7 +796,9 @@ function reconcile(): void {
     lifecycle.latchRestore(identity);
     markState("RESTORED");
   });
+  updateVisibleRestoreCount();
   if (benchmarkRun?.condition === "retained_40_current_strategy") benchmarkRun.recorder.endPhase("initial_collapse");
+  if (!session) showFailOpenStatus();
   markState(session ? "ACTIVE" : "FAIL_OPEN_NO_SAFE_FOCUS_TARGET");
   lastReconcileDurationMs = performance.now() - startedAt;
   observerWorkTotalMs += lastReconcileDurationMs;
@@ -790,6 +968,7 @@ function navigateToMessage(messageId: string): boolean {
     if (!session) return false;
     const reveal = session?.revealMessageForNavigation(messageId);
     if (reveal !== "REVEALED" && reveal !== "NOT_COLLAPSED") return false;
+    updateVisibleRestoreCount();
   }
   requestAnimationFrame(() => target.scrollIntoView({
     behavior: window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
@@ -811,6 +990,25 @@ if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
     }
     if (message.type === "NAVIGATE_TO_MESSAGE") {
       sendResponse({ ok: navigateToMessage(message.messageId), requestId: message.requestId });
+      return false;
+    }
+    if (message.type === "CAPTURE_SELECTED_CONTEXT") {
+      const captured = captureSelectedContext(document);
+      if (captured.ok) {
+        sendResponse({ type: "SELECTED_CONTEXT_CAPTURE_RESULT", ok: true, text: captured.text });
+      } else {
+        const messages = {
+          UNSUPPORTED_PAGE: "請在 ChatGPT 頁面選取內容後再試一次。",
+          EMPTY_SELECTION: "請先在 ChatGPT 頁面反白選取內容，再建立預覽。",
+          SELECTION_TOO_LARGE: "選取內容不可超過 50,000 字元。",
+        } as const;
+        sendResponse({
+          type: "SELECTED_CONTEXT_CAPTURE_RESULT",
+          ok: false,
+          code: captured.code,
+          message: messages[captured.code],
+        });
+      }
       return false;
     }
     if (message.type === "NAVIGATE_TO_NODE") {
@@ -890,7 +1088,6 @@ document.addEventListener("visibilitychange", () => {
     reconcile();
   }
 });
-
 window.addEventListener("pagehide", event => {
   disconnect();
   if (!event.persisted) {

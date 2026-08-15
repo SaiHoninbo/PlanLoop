@@ -119,5 +119,11 @@ browser_action_popup_or_side_panel:
 - Browser handoff is not execution authorization.
 - Page context is not filesystem authorization.
 - Generic Page Capture may only use user-selected or explicitly confirmed context.
+- Selected-context Handoff reads only `window.getSelection()` after an explicit Side Panel action; it never enumerates the complete conversation or hidden DOM.
+- Handoff previews stay in Side Panel memory until the user explicitly exports Markdown or JSON through a temporary local download link.
+- Handoff payloads carry no URL, conversation ID, cookies, authentication, upload, network request, storage write, filesystem authority, or repository authority.
+- Workflow Status Board cards are user-created local annotations only. They do not read or infer Repo, Codex, Cloud, or MCP state, and their fixed authority fields are always `false` with `statusSource: USER_LOCAL_ANNOTATION`.
+- Creating a workflow card from a Handoff draft requires an explicit user button and carries only the editable title, goal/summary, expected result, and next action. `selectedContext` is never stored in a workflow card.
+- Workflow cards are stored only after an explicit user save in `chrome.storage.local` under a bounded 100-card key. Delete and clear-all require confirmation; there is no automatic transition, eviction, sync, or external submission.
 - Edge compatibility must not be claimed from Chromium similarity alone.
 - 0.3.0 must retain local-only storage, stable identity fail-closed rules and tab-scoped context.

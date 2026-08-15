@@ -143,6 +143,13 @@ export class PrismaControlPlaneStore implements ControlPlaneStore {
     return row ? toSession(row) : null;
   }
 
+  async findActiveSessionsByDeviceAndWorkspace(deviceId: string, workspaceId: string): Promise<readonly ControlSessionRecord[]> {
+    const rows = await this.prisma.controlSession.findMany({
+      where: { deviceId, workspaceId, status: PrismaControlSessionStatus.ACTIVE },
+    });
+    return rows.map(toSession);
+  }
+
   async bindRepository(sessionId: string, repositoryId: string, now: number, actorUserId: string | null = null): Promise<ControlSessionRecord> {
     return this.prisma.$transaction(async tx => {
       await tx.$queryRaw`SELECT "id" FROM "ControlSession" WHERE "id" = ${sessionId}::uuid FOR UPDATE`;

@@ -1,12 +1,13 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import {
+  CONTROL_ACCESS_EXCHANGE_VERSION,
   READONLY_CAPABILITY_SCOPE,
   parseProjectRef,
   type ControlAuthoritySnapshot,
   type ReadonlyCapabilityScope,
 } from "@planloop/shared-contracts";
 import { CloudDomainError } from "./errors.js";
-import type { DeviceReadStore, DeviceRecord } from "./deviceService.js";
+import type { DeviceEndpointRegistrationRecord, DeviceReadStore, DeviceRecord } from "./deviceService.js";
 import type { ValidatedCloudIdentity } from "./providerBinding.js";
 
 export type LogicalRepositoryStatus = "ACTIVE" | "INACTIVE";
@@ -65,6 +66,7 @@ export interface ReadonlyCapabilityRecord {
 export interface ControlPlaneStore {
   getRepository(id: string): Promise<LogicalRepositoryRecord | null>;
   isRepositoryAssignedToMembership(membershipId: string, repositoryId: string, workspaceId: string): Promise<boolean>;
+  findActiveSessionsByDeviceAndWorkspace(deviceId: string, workspaceId: string): Promise<readonly ControlSessionRecord[]>;
   createSession(input: Omit<ControlSessionRecord, "id">): Promise<ControlSessionRecord>;
   getSession(id: string): Promise<ControlSessionRecord | null>;
   bindRepository(sessionId: string, repositoryId: string, now: number, actorUserId?: string | null): Promise<ControlSessionRecord>;
@@ -94,6 +96,12 @@ export interface IssuedReadonlyCapability {
   capabilityId: string;
   token: string;
   scope: readonly [ReadonlyCapabilityScope];
+  expiresAt: string;
+}
+
+export interface ControlAccessExchangeResult {
+  exchangeVersion: typeof CONTROL_ACCESS_EXCHANGE_VERSION;
+  capabilityToken: string;
   expiresAt: string;
 }
 
@@ -252,6 +260,74 @@ export async function issueReadonlyCapability(
   };
 }
 
+export async function exchangeCloudflareAccessAssertion(
+  human: ValidatedCloudIdentity,
+  endpointIdentity: string,
+  devices: DeviceReadStore & { findEndpointRegistrationsByIdentity(endpointIdentity: string): Promise<readonly DeviceEndpointRegistrationRecord[]> },
+  store: ControlPlaneStore,
+  resolveMembership: (workspaceId: string) => Promise<{ membershipActive: boolean; membershipId?: string | null }>,
+  now = Date.now(),
+): Promise<ControlAccessExchangeResult> {
+  if (!/^[A-Za-z0-9_-]{16,256}$/.test(endpointIdentity)) {
+    throw new CloudDomainError("INVALID_ENDPOINT_IDENTITY", "endpoint identity is invalid", 400);
+  }
+
+  const endpoints = await devices.findEndpointRegistrationsByIdentity(endpointIdentity);
+  if (endpoints.length === 0) {
+    throw new CloudDomainError("ENDPOINT_NOT_FOUND", "endpoint identity is not registered", 403);
+  }
+  if (endpoints.length !== 1) {
+    throw new CloudDomainError("ENDPOINT_AMBIGUOUS", "endpoint identity does not resolve uniquely", 403);
+  }
+  const endpoint = endpoints[0];
+  if (endpoint.status !== "ACTIVE") {
+    throw new CloudDomainError("ENDPOINT_REVOKED", "endpoint identity is not active", 403);
+  }
+
+  const device = await devices.getDevice(endpoint.deviceId);
+  if (!device || device.status !== "ACTIVE") {
+    throw new CloudDomainError("DEVICE_NOT_ACTIVE", "device is not active", 403);
+  }
+  if (device.organizationId !== human.organizationId) {
+    throw new CloudDomainError("DEVICE_BINDING_MISMATCH", "device is not bound to the authenticated organization", 403);
+  }
+
+  const membership = await resolveMembership(device.workspaceId);
+  if (!membership.membershipActive || !membership.membershipId || device.membershipId !== membership.membershipId) {
+    throw new CloudDomainError("MEMBERSHIP_DEVICE_BINDING_INVALID", "device is not actively bound to the authenticated membership", 403);
+  }
+
+  const sessions = await store.findActiveSessionsByDeviceAndWorkspace(device.id, device.workspaceId);
+  if (sessions.length === 0) {
+    throw new CloudDomainError("CONTROL_SESSION_NOT_FOUND", "no active control session is bound to the endpoint", 403);
+  }
+  if (sessions.length !== 1) {
+    throw new CloudDomainError("CONTROL_SESSION_AMBIGUOUS", "endpoint resolves to multiple active control sessions", 403);
+  }
+  const session = sessions[0];
+  if (session.organizationId !== human.organizationId || session.workspaceId !== device.workspaceId || session.deviceId !== device.id || session.membershipId !== membership.membershipId || session.status !== "ACTIVE") {
+    throw new CloudDomainError("CONTROL_SESSION_BINDING_INVALID", "control session authority does not match the endpoint", 403);
+  }
+  if (!session.repositoryId || !session.activeGoalRef) {
+    throw new CloudDomainError("CONTROL_SESSION_INCOMPLETE", "control session authority is incomplete", 403);
+  }
+
+  const repository = await store.getRepository(session.repositoryId);
+  if (!repository || repository.status !== "ACTIVE" || repository.organizationId !== session.organizationId || repository.workspaceId !== session.workspaceId) {
+    throw new CloudDomainError("REPOSITORY_NOT_ACTIVE", "control session repository is not active", 403);
+  }
+  if (!(await store.isRepositoryAssignedToMembership(membership.membershipId, repository.id, session.workspaceId))) {
+    throw new CloudDomainError("REPOSITORY_ASSIGNMENT_REQUIRED", "repository is not assigned to the authenticated membership", 403);
+  }
+
+  const issued = await issueReadonlyCapability(session.id, { ttlSeconds: 300 }, store, now);
+  return {
+    exchangeVersion: CONTROL_ACCESS_EXCHANGE_VERSION,
+    capabilityToken: issued.token,
+    expiresAt: issued.expiresAt,
+  };
+}
+
 export async function introspectReadonlyCapability(
   token: string,
   store: ControlPlaneStore,
@@ -317,6 +393,12 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
   async getRepository(id: string): Promise<LogicalRepositoryRecord | null> {
     const repository = this.repositories.get(id);
     return repository ? { ...repository } : null;
+  }
+
+  async findActiveSessionsByDeviceAndWorkspace(deviceId: string, workspaceId: string): Promise<readonly ControlSessionRecord[]> {
+    return [...this.sessions.values()]
+      .filter((session) => session.status === "ACTIVE" && session.deviceId === deviceId && session.workspaceId === workspaceId)
+      .map((session) => ({ ...session }));
   }
 
   async isRepositoryAssignedToMembership(membershipId: string, repositoryId: string, _workspaceId: string): Promise<boolean> {

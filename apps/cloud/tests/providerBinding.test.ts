@@ -2,7 +2,14 @@ import { createSecretKey } from "node:crypto";
 import { SignJWT } from "jose";
 import { describe, expect, it } from "vitest";
 import { CloudDomainError } from "../src/errors.js";
-import { assertProviderBindingSet, InMemoryProviderCandidateStore, validateCloudAccessToken, type ProviderCandidate } from "../src/providerBinding.js";
+import {
+  assertProviderBindingSet,
+  InMemoryProviderCandidateStore,
+  validateCloudAccessToken,
+  validateCloudflareAccessAssertion,
+  type ProviderCandidate,
+  type ProviderCandidateStore,
+} from "../src/providerBinding.js";
 
 const secret = new TextEncoder().encode("planloop-test-secret-32-bytes-long");
 const base: Omit<ProviderCandidate, "verificationKey"> = {
@@ -33,6 +40,144 @@ function store(...candidates: ProviderCandidate[]) {
 }
 
 describe("provider authority resolution", () => {
+  it("accepts a verified issuer that normalizes to the canonical provider issuer", async () => {
+    const signed = await new SignJWT({ sub: "user-1" })
+      .setProtectedHeader({ alg: "HS256" })
+      .setIssuer("https://IDP.EXAMPLE:443/")
+      .setAudience("planloop-cloud")
+      .setIssuedAt()
+      .setExpirationTime("10m")
+      .sign(secret);
+
+    await expect(validateCloudAccessToken(
+      signed,
+      store({ ...base, verificationKey: secret }),
+    )).resolves.toMatchObject({
+      organizationId: "org-1",
+      normalizedIssuer: "https://idp.example",
+      subject: "user-1",
+    });
+  });
+
+  it.each([
+    ["malformed", "not-an-absolute-issuer"],
+    ["non-HTTPS", "http://idp.example/"],
+    ["different host", "https://other.example/"],
+    ["different path", "https://idp.example/other"],
+  ])("rejects a verified %s issuer even when candidate lookup returns a binding", async (_description, issuer) => {
+    const signed = await new SignJWT({ sub: "user-1" })
+      .setProtectedHeader({ alg: "HS256" })
+      .setIssuer(issuer)
+      .setAudience("planloop-cloud")
+      .setIssuedAt()
+      .setExpirationTime("10m")
+      .sign(secret);
+    const permissiveStore: ProviderCandidateStore = {
+      async findCandidates() {
+        return [{ ...base, verificationKey: secret }];
+      },
+    };
+
+    await expect(validateCloudAccessToken(signed, permissiveStore)).rejects.toMatchObject({
+      code: "ACCESS_TOKEN_NOT_AUTHORIZED",
+    });
+  });
+
+  it("preserves signature, algorithm, expiration, and not-before validation", async () => {
+    const otherSecret = new TextEncoder().encode("different-test-secret-32-bytes!");
+    const wrongSignature = await new SignJWT({ sub: "user-1" })
+      .setProtectedHeader({ alg: "HS256" })
+      .setIssuer("https://idp.example/")
+      .setAudience("planloop-cloud")
+      .setIssuedAt()
+      .setExpirationTime("10m")
+      .sign(otherSecret);
+    const disallowedAlgorithm = await new SignJWT({ sub: "user-1" })
+      .setProtectedHeader({ alg: "HS512" })
+      .setIssuer("https://idp.example/")
+      .setAudience("planloop-cloud")
+      .setIssuedAt()
+      .setExpirationTime("10m")
+      .sign(secret);
+    const expired = await new SignJWT({ sub: "user-1" })
+      .setProtectedHeader({ alg: "HS256" })
+      .setIssuer("https://idp.example/")
+      .setAudience("planloop-cloud")
+      .setIssuedAt()
+      .setExpirationTime("0s")
+      .sign(secret);
+    const notYetValid = await new SignJWT({ sub: "user-1" })
+      .setProtectedHeader({ alg: "HS256" })
+      .setIssuer("https://idp.example/")
+      .setAudience("planloop-cloud")
+      .setIssuedAt()
+      .setNotBefore("10m")
+      .setExpirationTime("20m")
+      .sign(secret);
+    const missingExpiration = await new SignJWT({ sub: "user-1" })
+      .setProtectedHeader({ alg: "HS256" })
+      .setIssuer("https://idp.example/")
+      .setAudience("planloop-cloud")
+      .setIssuedAt()
+      .sign(secret);
+    const providerStore = store({ ...base, verificationKey: secret });
+
+    for (const rejected of [wrongSignature, disallowedAlgorithm, expired, notYetValid, missingExpiration]) {
+      await expect(validateCloudAccessToken(rejected, providerStore)).rejects.toMatchObject({
+        code: "ACCESS_TOKEN_NOT_AUTHORIZED",
+      });
+    }
+  });
+
+  it("accepts only a validated Cloudflare Access issuer for the assertion boundary", async () => {
+    const cloudflareCandidate: ProviderCandidate = {
+      ...base,
+      id: "cloudflare-binding",
+      normalizedIssuer: "https://team.cloudflareaccess.com",
+      verificationKey: secret,
+    };
+    const assertion = await new SignJWT({ sub: "user-1", type: "app" })
+      .setProtectedHeader({ alg: "HS256" })
+      .setIssuer(cloudflareCandidate.normalizedIssuer)
+      .setAudience(cloudflareCandidate.canonicalAudience)
+      .setIssuedAt()
+      .setExpirationTime("10m")
+      .sign(secret);
+    await expect(validateCloudflareAccessAssertion(assertion, store(cloudflareCandidate))).resolves.toMatchObject({ organizationId: "org-1", subject: "user-1" });
+    await expect(validateCloudflareAccessAssertion(await token({ type: "app" }), store({ ...base, verificationKey: secret }))).rejects.toMatchObject({ code: "ACCESS_ASSERTION_ISSUER_INVALID" });
+    await expect(validateCloudflareAccessAssertion(await new SignJWT({ sub: "user-1" })
+      .setProtectedHeader({ alg: "HS256" })
+      .setIssuer(cloudflareCandidate.normalizedIssuer)
+      .setAudience(cloudflareCandidate.canonicalAudience)
+      .setIssuedAt()
+      .setExpirationTime("10m")
+      .sign(secret), store(cloudflareCandidate))).rejects.toMatchObject({ code: "ACCESS_ASSERTION_TOKEN_TYPE_INVALID" });
+    await expect(validateCloudflareAccessAssertion(await new SignJWT({ sub: "user-1", type: "org" })
+      .setProtectedHeader({ alg: "HS256" })
+      .setIssuer(cloudflareCandidate.normalizedIssuer)
+      .setAudience(cloudflareCandidate.canonicalAudience)
+      .setIssuedAt()
+      .setExpirationTime("10m")
+      .sign(secret), store(cloudflareCandidate))).rejects.toMatchObject({ code: "ACCESS_ASSERTION_TOKEN_TYPE_INVALID" });
+
+    const spoofedCloudflareCandidate: ProviderCandidate = {
+      ...cloudflareCandidate,
+      id: "spoofed-cloudflare-binding",
+      normalizedIssuer: "https://team.cloudflareaccess.com.attacker.example",
+    };
+    const spoofedAssertion = await new SignJWT({ sub: "user-1", type: "app" })
+      .setProtectedHeader({ alg: "HS256" })
+      .setIssuer(spoofedCloudflareCandidate.normalizedIssuer)
+      .setAudience(spoofedCloudflareCandidate.canonicalAudience)
+      .setIssuedAt()
+      .setExpirationTime("10m")
+      .sign(secret);
+    await expect(validateCloudflareAccessAssertion(
+      spoofedAssertion,
+      store(spoofedCloudflareCandidate),
+    )).rejects.toMatchObject({ code: "ACCESS_ASSERTION_ISSUER_INVALID" });
+  });
+
   it("does not allow an unverified issuer to establish organization", async () => {
     const signed = await new SignJWT({ sub: "user-1" })
       .setProtectedHeader({ alg: "HS256" })

@@ -3,6 +3,7 @@ import {
   bindRepository,
   closeControlSession,
   createControlSession,
+  exchangeCloudflareAccessAssertion,
   InMemoryControlPlaneStore,
   introspectReadonlyCapability,
   issueReadonlyCapability,
@@ -76,6 +77,80 @@ async function issueCapabilityFixture(
 }
 
 describe("control-session authority", () => {
+  it("exchanges a Cloudflare-bound assertion context only for one active endpoint session", async () => {
+    const devices = new InMemoryDeviceStore();
+    const store = new InMemoryControlPlaneStore();
+    await devices.saveDevice({ id: "device-1", organizationId: "org-1", workspaceId: "workspace-1", membershipId: "membership-1", publicKeyPem: "pem", status: "ACTIVE", lastHeartbeatAt: null });
+    await devices.registerEndpointAtomically({ deviceId: "device-1", organizationId: "org-1", workspaceId: "workspace-1", endpointIdentity: "endpoint_identity_123456" });
+    store.addMembership("membership-1");
+    store.addRepository({ id: "repo-1", organizationId: "org-1", workspaceId: "workspace-1", logicalKey: "planloop", displayName: "PlanLoop", normalizedRemoteIdentity: null, status: "ACTIVE" });
+    store.addMembershipRepositoryAssignment("membership-1", "repo-1");
+    const session = await createControlSession(human, { workspaceId: "workspace-1", deviceId: "device-1", membershipId: "membership-1", projectRef: "project_ref-01" }, store, devices);
+    await bindRepository(session.id, "repo-1", store);
+    await setActiveGoal(session.id, "goal-1", store);
+
+    const exchanged = await exchangeCloudflareAccessAssertion(
+      human,
+      "endpoint_identity_123456",
+      devices,
+      store,
+      async () => ({ membershipActive: true, membershipId: "membership-1" }),
+      authorityNow,
+    );
+    expect(exchanged.exchangeVersion).toBe(1);
+    expect(exchanged.capabilityToken).toEqual(expect.any(String));
+    await expect(introspectReadonlyCapability(exchanged.capabilityToken, store, authorityNow + 1)).resolves.toMatchObject({ sessionId: session.id, deviceId: "device-1", repositoryId: "repo-1" });
+
+    await devices.saveDevice({ ...(await devices.getDevice("device-1"))!, status: "INACTIVE" });
+    await expect(exchangeCloudflareAccessAssertion(human, "endpoint_identity_123456", devices, store, async () => ({ membershipActive: true, membershipId: "membership-1" }))).rejects.toMatchObject({ code: "DEVICE_NOT_ACTIVE" });
+  });
+
+  it("fails closed for unknown, revoked, ambiguous, and mismatched exchange bindings", async () => {
+    const devices = new InMemoryDeviceStore();
+    const store = new InMemoryControlPlaneStore();
+    await devices.saveDevice({ id: "device-1", organizationId: "org-1", workspaceId: "workspace-1", membershipId: "membership-1", publicKeyPem: "pem", status: "ACTIVE", lastHeartbeatAt: null });
+    store.addMembership("membership-1");
+    store.addRepository({ id: "repo-1", organizationId: "org-1", workspaceId: "workspace-1", logicalKey: "planloop", displayName: "PlanLoop", normalizedRemoteIdentity: null, status: "ACTIVE" });
+    store.addMembershipRepositoryAssignment("membership-1", "repo-1");
+    await expect(exchangeCloudflareAccessAssertion(human, "endpoint_identity_123456", devices, store, async () => ({ membershipActive: true, membershipId: "membership-1" }))).rejects.toMatchObject({ code: "ENDPOINT_NOT_FOUND" });
+    await devices.registerEndpointAtomically({ deviceId: "device-1", organizationId: "org-1", workspaceId: "workspace-1", endpointIdentity: "endpoint_identity_123456" });
+    await devices.revokeDeviceAtomically({ deviceId: "device-1", organizationId: "org-1", workspaceId: "workspace-1", actorUserId: "admin", reason: "test" });
+    await expect(exchangeCloudflareAccessAssertion(human, "endpoint_identity_123456", devices, store, async () => ({ membershipActive: true, membershipId: "membership-1" }))).rejects.toMatchObject({ code: "ENDPOINT_REVOKED" });
+  });
+
+  it("fails closed for ambiguous endpoints, zero active sessions, and multiple active sessions", async () => {
+    class AmbiguousEndpointStore extends InMemoryDeviceStore {
+      override async findEndpointRegistrationsByIdentity(endpointIdentity: string) {
+        return [
+          { deviceId: "device-1", endpointIdentity, status: "ACTIVE" as const, revokedAt: null },
+          { deviceId: "device-2", endpointIdentity, status: "ACTIVE" as const, revokedAt: null },
+        ];
+      }
+    }
+
+    const ambiguousDevices = new AmbiguousEndpointStore();
+    const ambiguousStore = new InMemoryControlPlaneStore();
+    await ambiguousDevices.saveDevice({ id: "device-1", organizationId: "org-1", workspaceId: "workspace-1", membershipId: "membership-1", publicKeyPem: "pem", status: "ACTIVE", lastHeartbeatAt: null });
+    await expect(exchangeCloudflareAccessAssertion(human, "endpoint_identity_123456", ambiguousDevices, ambiguousStore, async () => ({ membershipActive: true, membershipId: "membership-1" }))).rejects.toMatchObject({ code: "ENDPOINT_AMBIGUOUS" });
+
+    const devices = new InMemoryDeviceStore();
+    const store = new InMemoryControlPlaneStore();
+    await devices.saveDevice({ id: "device-1", organizationId: "org-1", workspaceId: "workspace-1", membershipId: "membership-1", publicKeyPem: "pem", status: "ACTIVE", lastHeartbeatAt: null });
+    await devices.registerEndpointAtomically({ deviceId: "device-1", organizationId: "org-1", workspaceId: "workspace-1", endpointIdentity: "endpoint_identity_123456" });
+    store.addMembership("membership-1");
+    store.addRepository({ id: "repo-1", organizationId: "org-1", workspaceId: "workspace-1", logicalKey: "planloop", displayName: "PlanLoop", normalizedRemoteIdentity: null, status: "ACTIVE" });
+    store.addMembershipRepositoryAssignment("membership-1", "repo-1");
+    await expect(exchangeCloudflareAccessAssertion(human, "endpoint_identity_123456", devices, store, async () => ({ membershipActive: true, membershipId: "membership-1" }))).rejects.toMatchObject({ code: "CONTROL_SESSION_NOT_FOUND" });
+
+    const first = await createControlSession(human, { workspaceId: "workspace-1", deviceId: "device-1", membershipId: "membership-1", projectRef: "project_ref-01" }, store, devices);
+    await bindRepository(first.id, "repo-1", store);
+    await setActiveGoal(first.id, "goal-1", store);
+    const second = await createControlSession(human, { workspaceId: "workspace-1", deviceId: "device-1", membershipId: "membership-1", projectRef: "project_ref-02" }, store, devices);
+    await bindRepository(second.id, "repo-1", store);
+    await setActiveGoal(second.id, "goal-2", store);
+    await expect(exchangeCloudflareAccessAssertion(human, "endpoint_identity_123456", devices, store, async () => ({ membershipActive: true, membershipId: "membership-1" }))).rejects.toMatchObject({ code: "CONTROL_SESSION_AMBIGUOUS" });
+  });
+
   it("requires repository and goal before issuing a readonly capability", async () => {
     const devices = new InMemoryDeviceStore();
     await devices.saveDevice({
