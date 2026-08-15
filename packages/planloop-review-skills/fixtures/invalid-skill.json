@@ -1,0 +1,14 @@
+{
+  "documentType": "review-skill",
+  "documentVersion": 1,
+  "skillId": "plan-review",
+  "skillVersion": "not-a-semver",
+  "taskType": "PLAN",
+  "purpose": "Invalid skill fixture.",
+  "checks": [],
+  "requiredEvidence": [],
+  "capabilities": {"required": [], "recommended": []},
+  "governanceRefs": [],
+  "instructionsPath": "skills/plan-review/instructions.md",
+  "forbiddenOutputFields": []
+}

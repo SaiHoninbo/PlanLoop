@@ -2,11 +2,13 @@ import AppKit
 import SwiftUI
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    var onDidFinishLaunching: (() -> Void)?
     var onWillTerminate: (() -> Void)?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
+        onDidFinishLaunching?()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -22,6 +24,7 @@ struct PlanLoopDesktopApp: App {
     init() {
         let store = DesktopStore()
         _store = StateObject(wrappedValue: store)
+        appDelegate.onDidFinishLaunching = { store.autoStartIfConfigured() }
         appDelegate.onWillTerminate = { store.stopEverything() }
     }
 

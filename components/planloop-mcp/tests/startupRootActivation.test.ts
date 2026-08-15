@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
+import crypto from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { parseConfig } from "../src/config.js";
@@ -76,10 +77,64 @@ test("buildStartupRootActivation appends approved active mappings to explicit st
       result.config.roots.map(root => [root.alias, root.path]),
       [
         ["explicit", explicitRoot],
-        ["approved", approvedRoot],
+        ["approved", await fs.realpath(approvedRoot)],
       ],
     );
     assert.equal(result.proposals[0]?.activationState, "ACTIVE_ROOT");
+  });
+});
+
+test("controlled managed startup requires path and revision provenance", async () => {
+  await withTempDir(async tempDir => {
+    const repoPath = path.join(tempDir, "repo");
+    const mappingsPath = path.join(tempDir, "mappings.json");
+    const approvalsPath = path.join(tempDir, "approvals.json");
+    await fs.mkdir(repoPath);
+    const repoStats = await fs.stat(await fs.realpath(repoPath), { bigint: true });
+    const mapping = {
+      deviceId: "device-provenance",
+      workspaceId: "workspace-provenance",
+      logicalRepoId: "repo-provenance",
+      alias: "provenance",
+      absolutePath: repoPath,
+      canonicalRepoPathHash: crypto.createHash("sha256").update(await fs.realpath(repoPath)).digest("hex"),
+      locationRevision: 4,
+      registryRevision: 9,
+      filesystemDeviceId: repoStats.dev.toString(),
+      filesystemInode: repoStats.ino.toString(),
+      status: "ACTIVE",
+      updatedAt: "2026-07-10T12:00:00.000Z",
+    };
+    await writeJson(mappingsPath, { schemaVersion: 1, mappings: [mapping] });
+    await writeJson(approvalsPath, { schemaVersion: 1, approvals: [{
+      deviceId: mapping.deviceId,
+      workspaceId: mapping.workspaceId,
+      logicalRepoId: mapping.logicalRepoId,
+      alias: mapping.alias,
+      mappingFingerprint: computeMappingFingerprint(mapping),
+      mappingUpdatedAt: mapping.updatedAt,
+      approvedAt: "2026-07-10T12:05:00.000Z",
+      approvalSource: "DEVICE_LOCAL_STARTUP_DECLARATION",
+      approvalStatus: "APPROVED",
+    }] });
+    const previous = process.env.MCP_REQUIRE_REPO_PROVENANCE;
+    process.env.MCP_REQUIRE_REPO_PROVENANCE = "true";
+    try {
+      const config = parseConfig([
+        "--controlled",
+        "--device-repo-mappings-file",
+        mappingsPath,
+        "--local-root-approvals-file",
+        approvalsPath,
+        "--control-plane-url",
+        "https://cloud.example",
+      ]);
+      const result = await buildStartupRootActivation(config);
+      assert.equal(result.proposals[0]?.activationState, "ACTIVE_ROOT");
+    } finally {
+      if (previous === undefined) delete process.env.MCP_REQUIRE_REPO_PROVENANCE;
+      else process.env.MCP_REQUIRE_REPO_PROVENANCE = previous;
+    }
   });
 });
 
@@ -91,6 +146,7 @@ test("controlled startup activation does not grant legacy multi-root scope to a 
     const approvalsPath = path.join(tempDir, "approvals.json");
     await fs.mkdir(explicitRoot);
     await fs.mkdir(boundRoot);
+    const boundStats = await fs.stat(await fs.realpath(boundRoot), { bigint: true });
 
     const mapping = {
       deviceId: "device-1",
@@ -98,6 +154,11 @@ test("controlled startup activation does not grant legacy multi-root scope to a 
       logicalRepoId: "repo-1",
       alias: "bound",
       absolutePath: boundRoot,
+      canonicalRepoPathHash: crypto.createHash("sha256").update(await fs.realpath(boundRoot)).digest("hex"),
+      locationRevision: 1,
+      registryRevision: 1,
+      filesystemDeviceId: boundStats.dev.toString(),
+      filesystemInode: boundStats.ino.toString(),
       status: "ACTIVE",
       updatedAt: "2026-07-10T12:00:00.000Z",
     };
@@ -138,6 +199,10 @@ test("controlled startup activation does not grant legacy multi-root scope to a 
       workspaceId: "workspace-1",
       deviceId: "device-1",
       repositoryId: "repo-1",
+      canonicalAlias: "bound",
+      canonicalRepoPathHash: crypto.createHash("sha256").update(await fs.realpath(boundRoot)).digest("hex"),
+      locationRevision: 1,
+      registryRevision: 1,
       activeGoalRef: "goal-1",
       authorityRevision: 1,
       scope: ["readonly_filesystem"],
@@ -146,7 +211,7 @@ test("controlled startup activation does not grant legacy multi-root scope to a 
     const requestContext = await createControlledPolicyContext(activatedConfig, authority);
 
     assert.equal(requestContext.roots.length, 1);
-    assert.equal(requestContext.rootPath, boundRoot);
+    assert.equal(requestContext.rootPath, await fs.realpath(boundRoot));
     assert.equal(requestContext.roots[0]?.alias, "bound");
     assert.equal(isMultiRoot(requestContext), false);
   });
@@ -259,7 +324,7 @@ test("buildStartupRootActivation preserves existing roots when approval is stale
           workspaceId: mapping.workspaceId,
           logicalRepoId: mapping.logicalRepoId,
           alias: mapping.alias,
-          mappingFingerprint: "stale-fingerprint",
+          mappingFingerprint: "b".repeat(64),
           mappingUpdatedAt: mapping.updatedAt,
           approvedAt: "2026-07-10T12:05:00.000Z",
           approvalSource: "DEVICE_LOCAL_STARTUP_DECLARATION",
@@ -335,9 +400,9 @@ test("buildStartupRootActivation replaces fallback root only when approved candi
     assert.deepEqual(result.config.fallbackRoot.path, fallbackRoot);
     assert.deepEqual(result.config.explicitConfiguredRoots, []);
     assert.deepEqual(result.config.roots.map(root => [root.alias, root.path]), [
-      ["approved", approvedRoot],
+      ["approved", await fs.realpath(approvedRoot)],
     ]);
-    assert.equal(result.config.root, approvedRoot);
+    assert.equal(result.config.root, await fs.realpath(approvedRoot));
   });
 });
 
@@ -368,7 +433,7 @@ test("buildStartupRootActivation preserves fallback root when no approved candid
           workspaceId: mapping.workspaceId,
           logicalRepoId: mapping.logicalRepoId,
           alias: mapping.alias,
-          mappingFingerprint: "stale",
+          mappingFingerprint: "b".repeat(64),
           mappingUpdatedAt: mapping.updatedAt,
           approvedAt: "2026-07-10T12:05:00.000Z",
           approvalSource: "DEVICE_LOCAL_STARTUP_DECLARATION",
@@ -629,26 +694,21 @@ test("buildStartupRootActivation rejects same canonical path under different ali
       })),
     });
 
-    const result = await buildStartupRootActivation(
-      parseConfig([
+    await assert.rejects(
+      () => buildStartupRootActivation(parseConfig([
         "--root-map",
         `explicit=${explicitRoot}`,
         "--device-repo-mappings-file",
         mappingsPath,
         "--local-root-approvals-file",
         approvalsPath,
-      ]),
-    );
-
-    assert.deepEqual(result.config.roots.map(root => root.alias), ["explicit"]);
-    assert.deepEqual(
-      result.proposals.map(proposal => proposal.failureState),
-      ["EXPLICIT_ROOT_CONFLICT", "EXPLICIT_ROOT_CONFLICT"],
+      ])),
+      /duplicate active filesystem identities/,
     );
   });
 });
 
-test("buildStartupRootActivation does not block approved mapping with stale same-path metadata", async () => {
+test("buildStartupRootActivation rejects stale same-path metadata before approval selection", async () => {
   await withTempDir(async tempDir => {
     const explicitRoot = path.join(tempDir, "explicit");
     const sharedRoot = path.join(tempDir, "shared");
@@ -698,7 +758,7 @@ test("buildStartupRootActivation does not block approved mapping with stale same
           workspaceId: staleMapping.workspaceId,
           logicalRepoId: staleMapping.logicalRepoId,
           alias: staleMapping.alias,
-          mappingFingerprint: "stale",
+          mappingFingerprint: "b".repeat(64),
           mappingUpdatedAt: staleMapping.updatedAt,
           approvedAt: "2026-07-10T12:05:00.000Z",
           approvalSource: "DEVICE_LOCAL_STARTUP_DECLARATION",
@@ -707,21 +767,16 @@ test("buildStartupRootActivation does not block approved mapping with stale same
       ],
     });
 
-    const result = await buildStartupRootActivation(
-      parseConfig([
+    await assert.rejects(
+      () => buildStartupRootActivation(parseConfig([
         "--root-map",
         `explicit=${explicitRoot}`,
         "--device-repo-mappings-file",
         mappingsPath,
         "--local-root-approvals-file",
         approvalsPath,
-      ]),
-    );
-
-    assert.deepEqual(result.config.roots.map(root => root.alias), ["explicit", "approved"]);
-    assert.deepEqual(
-      result.proposals.map(proposal => proposal.failureState ?? proposal.activationState),
-      ["ACTIVE_ROOT", "APPROVAL_STALE"],
+      ])),
+      /duplicate active filesystem identities/,
     );
   });
 });
@@ -773,21 +828,16 @@ test("buildStartupRootActivation rejects symlink paths resolving to the same rea
       })),
     });
 
-    const result = await buildStartupRootActivation(
-      parseConfig([
+    await assert.rejects(
+      () => buildStartupRootActivation(parseConfig([
         "--root-map",
         `explicit=${explicitRoot}`,
         "--device-repo-mappings-file",
         mappingsPath,
         "--local-root-approvals-file",
         approvalsPath,
-      ]),
-    );
-
-    assert.deepEqual(result.config.roots.map(root => root.alias), ["explicit"]);
-    assert.deepEqual(
-      result.proposals.map(proposal => proposal.failureState),
-      ["EXPLICIT_ROOT_CONFLICT", "EXPLICIT_ROOT_CONFLICT"],
+      ])),
+      /duplicate active filesystem identities/,
     );
   });
 });
@@ -905,5 +955,127 @@ test("buildStartupRootActivation classifies non-approved approval statuses", asy
       result.proposals.map(proposal => proposal.failureState),
       ["APPROVAL_EXPIRED", "APPROVAL_REJECTED", "APPROVAL_MISSING"],
     );
+  });
+});
+
+test("public startup admits valid PlanLoop while a stale non-PlanLoop alias remains request-isolated", async () => {
+  await withTempDir(async tempDir => {
+    const planloopRoot = path.join(tempDir, "planloop");
+    const desktopRoot = path.join(tempDir, "desktop_control");
+    const mappingsPath = path.join(tempDir, "mappings.json");
+    const approvalsPath = path.join(tempDir, "approvals.json");
+    await fs.mkdir(planloopRoot);
+    await fs.mkdir(desktopRoot);
+
+    const mapping = async (alias: string, logicalRepoId: string, absolutePath: string) => {
+      const canonicalPath = await fs.realpath(absolutePath);
+      const stats = await fs.stat(canonicalPath, { bigint: true });
+      return {
+        deviceId: "device-public",
+        workspaceId: "workspace-public",
+        logicalRepoId,
+        alias,
+        absolutePath: canonicalPath,
+        canonicalRepoPathHash: crypto.createHash("sha256").update(canonicalPath).digest("hex"),
+        locationRevision: 1,
+        registryRevision: 2,
+        filesystemDeviceId: stats.dev.toString(),
+        filesystemInode: stats.ino.toString(),
+        status: "ACTIVE" as const,
+        updatedAt: "2026-08-09T00:00:00.000Z",
+      };
+    };
+    const planloop = await mapping("planloop", "repo-planloop", planloopRoot);
+    const desktop = await mapping("desktop_control", "repo-desktop", desktopRoot);
+    await writeJson(mappingsPath, { schemaVersion: 1, mappings: [planloop, desktop] });
+    const approval = (candidate: typeof planloop, fingerprint = computeMappingFingerprint(candidate)) => ({
+      deviceId: candidate.deviceId,
+      workspaceId: candidate.workspaceId,
+      logicalRepoId: candidate.logicalRepoId,
+      alias: candidate.alias,
+      mappingFingerprint: fingerprint,
+      mappingUpdatedAt: candidate.updatedAt,
+      approvedAt: "2026-08-09T00:00:01.000Z",
+      approvalSource: "DEVICE_LOCAL_STARTUP_DECLARATION",
+      approvalStatus: "APPROVED",
+    });
+    await writeJson(approvalsPath, {
+      schemaVersion: 1,
+      approvals: [approval(planloop), approval(desktop, "b".repeat(64))],
+    });
+    const managedArguments = [
+      "--cloudflare-access-exchange",
+      "--endpoint-identity", "endpoint_identity_123456",
+      "--device-repo-mappings-file", mappingsPath,
+      "--local-root-approvals-file", approvalsPath,
+      "--control-plane-url", "https://cloud.example",
+    ];
+    const config = parseConfig([
+      "--root-map", `planloop=${planloop.absolutePath}`,
+      ...managedArguments,
+    ]);
+
+    const activated = await activateApprovedStartupRoots(config);
+    const canonicalPlanloopRoot = await fs.realpath(planloopRoot);
+    assert.equal(activated.root, canonicalPlanloopRoot);
+    assert.equal(activated.rootLabel, "PLANLOOP");
+    assert.deepEqual(activated.roots, [{
+      alias: "planloop",
+      path: canonicalPlanloopRoot,
+      rootLabel: "PLANLOOP",
+    }]);
+    assert.deepEqual(activated.activeStartupRoots, activated.roots);
+    assert.deepEqual(activated.explicitConfiguredRoots, activated.roots);
+    assert.deepEqual(activated.fallbackRoot, activated.roots[0]);
+
+    const alternateRoot = path.join(tempDir, "alternate-planloop-checkout");
+    const symlinkRoot = path.join(tempDir, "planloop-symlink");
+    await fs.mkdir(alternateRoot);
+    await fs.symlink(planloopRoot, symlinkRoot);
+    const rejectedBootstrapArguments = [
+      ["--root", planloop.absolutePath],
+      [],
+      ["--root-map", `desktop_control=${desktopRoot}`],
+      [
+        "--root-map", `planloop=${planloop.absolutePath}`,
+        "--root-map", `desktop_control=${desktopRoot}`,
+      ],
+      ["--root-map", `planloop=${alternateRoot}`],
+      ["--root-map", `planloop=${symlinkRoot}`],
+    ];
+    for (const bootstrapArguments of rejectedBootstrapArguments) {
+      const rejectedConfig = parseConfig([...bootstrapArguments, ...managedArguments]);
+      await assert.rejects(
+        () => activateApprovedStartupRoots(rejectedConfig),
+        /MANAGED_REPOSITORY_AUTHORITY_INVALID/,
+      );
+    }
+
+    const authority = (candidate: typeof planloop): ControlAuthoritySnapshot => ({
+      snapshotVersion: 1,
+      sessionId: "session-public",
+      workspaceId: candidate.workspaceId,
+      deviceId: candidate.deviceId,
+      repositoryId: candidate.logicalRepoId,
+      canonicalAlias: candidate.alias,
+      canonicalRepoPathHash: candidate.canonicalRepoPathHash,
+      locationRevision: candidate.locationRevision,
+      registryRevision: candidate.registryRevision,
+      activeGoalRef: "goal-public",
+      authorityRevision: 1,
+      scope: ["readonly_filesystem"],
+      expiresAt: "2099-08-09T00:05:00.000Z",
+    });
+    await assert.doesNotReject(() => createControlledPolicyContext(activated, authority(planloop)));
+    await assert.rejects(
+      () => createControlledPolicyContext(activated, authority(desktop)),
+      error => error instanceof Error && "code" in error && error.code === "REPOSITORY_AUTHORITY_MISMATCH",
+    );
+
+    await writeJson(approvalsPath, {
+      schemaVersion: 1,
+      approvals: [approval(planloop, "c".repeat(64)), approval(desktop, "b".repeat(64))],
+    });
+    await assert.rejects(() => activateApprovedStartupRoots(config), /MANAGED_REPOSITORY_AUTHORITY_INVALID/);
   });
 });

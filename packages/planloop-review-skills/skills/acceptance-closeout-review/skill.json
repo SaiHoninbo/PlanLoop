@@ -1,0 +1,24 @@
+{
+  "documentType": "review-skill",
+  "documentVersion": 1,
+  "skillId": "acceptance-closeout-review",
+  "skillVersion": "1.0.0",
+  "taskType": "ACCEPTANCE_CLOSEOUT",
+  "purpose": "Resolve a closeout review contract for changed files, verification evidence, remaining risks and unresolved findings without issuing acceptance authority.",
+  "checks": [
+    {"checkId": "closeout.changed-files", "description": "Review caller-provided changed-file and scope evidence.", "requiredEvidence": ["changed-files"]},
+    {"checkId": "closeout.verification", "description": "Review declared test, build and verification evidence.", "requiredEvidence": ["verification-evidence"]},
+    {"checkId": "closeout.risks", "description": "Review unresolved risks, blockers and remaining follow-up.", "requiredEvidence": ["remaining-risks"]},
+    {"checkId": "closeout.boundary", "description": "Return routing status only; never emit formal acceptance or execution authorization.", "requiredEvidence": ["routing-boundary"]}
+  ],
+  "requiredEvidence": [
+    {"evidenceId": "changed-files", "description": "Changed-file and allowed-scope evidence."},
+    {"evidenceId": "verification-evidence", "description": "Test, build and verification evidence."},
+    {"evidenceId": "remaining-risks", "description": "Unresolved risk and blocker summary."},
+    {"evidenceId": "routing-boundary", "description": "Confirmation that output is routing-only."}
+  ],
+  "capabilities": {"required": [{"capabilityId": "ripgrep", "purpose": "Read-only evidence and artifact discovery."}], "recommended": [{"capabilityId": "language_server", "purpose": "Read-only verification context inspection."}]},
+  "governanceRefs": [{"contractId": "PL_GPL_MA_FOUNDATION_CONTRACT_V1", "relativePath": "docs/gpl-ma/PL_GPL_MA_FOUNDATION_CONTRACT_V1.json", "schemaPaths": ["docs/gpl-ma/schemas/execution-evidence.schema.json", "docs/gpl-ma/schemas/acceptance-record.schema.json"]}],
+  "instructionsPath": "skills/acceptance-closeout-review/instructions.md",
+  "forbiddenOutputFields": ["safe_to_proceed", "execution_authorized", "human_approval", "formalAcceptanceDecision", "PM_ACCEPTED", "PM_REJECTED"]
+}

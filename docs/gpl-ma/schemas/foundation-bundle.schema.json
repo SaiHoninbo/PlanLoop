@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "foundation-bundle.schema.json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["bundleVersion", "bundleId", "executionPackage", "agentTopology", "sourceIdentity", "executionEvidence", "acceptanceRecord", "stopConditions"],
+  "properties": {
+    "bundleVersion": {"type": "integer", "const": 1},
+    "bundleId": {"type": "string", "const": "PL_GPL_MA_FOUNDATION_CONTRACT_SCHEMA_VALIDATOR_BUNDLE_V1"},
+    "executionPackage": {"$ref": "execution-package.schema.json"},
+    "agentTopology": {"$ref": "agent-topology.schema.json"},
+    "sourceIdentity": {"$ref": "source-identity.schema.json"},
+    "executionEvidence": {"$ref": "execution-evidence.schema.json"},
+    "acceptanceRecord": {"$ref": "acceptance-record.schema.json"},
+    "stopConditions": {"type": "array", "minItems": 1, "items": {"$ref": "stop-condition.schema.json"}},
+    "provenance": {"type": "object", "additionalProperties": false, "required": ["contractVersion", "schemaSetVersion", "historicalArtifactsImmutable"], "properties": {"contractVersion": {"type": "string", "const": "PL_GPL_MA_FOUNDATION_CONTRACT_V1"}, "schemaSetVersion": {"type": "integer", "const": 1}, "historicalArtifactsImmutable": {"type": "boolean", "const": true}}}
+  }
+}

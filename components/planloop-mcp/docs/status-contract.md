@@ -19,12 +19,16 @@ It is intended to help future consumers understand the current readonly server c
   },
   "active_profile": {
     "name": "default",
-    "root_label": "MCP_TEST"
+    "root_label": "MCP_TEST",
+    "root_count": 1
   },
   "transport": {
     "host": "127.0.0.1",
-    "port": 8787,
+    "port": 8788,
     "mcp_path": "/mcp"
+  },
+  "runtime": {
+    "search_engine": "ripgrep"
   },
   "limits": {
     "max_file_bytes": 262144,
@@ -59,7 +63,12 @@ It is intended to help future consumers understand the current readonly server c
 - `mode`: current server operating mode. In this repo it is `readonly`.
 - `active_profile.name`: the single active profile name. The current value is `default`.
 - `active_profile.root_label`: a consumer-facing label for the active readonly root.
+- `active_profile.root_count`: the number of configured active roots. The public
+  PlanLoop fixed-url profile requires this to be `1`.
 - `transport.mcp_path`: the HTTP path for the MCP endpoint.
+- `runtime.search_engine`: the search engine selected during MCP startup. It is
+  either `ripgrep` or `filesystem_fallback`; the executable path is never
+  exposed.
 - `limits.max_file_bytes`: maximum allowed file size for readable text files.
 - `limits.max_output_bytes`: maximum output budget for returned file content.
 - `limits.max_search_results`: maximum number of search matches returned.
@@ -75,6 +84,11 @@ It is intended to help future consumers understand the current readonly server c
 - `server.version`: implementation version string for diagnostics and release tracking.
 - `transport.host`: current local bind host.
 - `transport.port`: current local bind port.
+
+The formal Desktop-managed profile uses local port `8788` (the
+`planloop-tunnel` lane). The temporary `.command`/`mcp-local` profile uses
+loopback-only port `8787`; it is not a managed authority profile and must not
+be treated as a public connector by consumers.
 
 ### Implementation-Detail Fields
 

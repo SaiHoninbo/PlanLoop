@@ -1,4 +1,193 @@
 import { parseControlAuthoritySnapshot, type ControlAuthoritySnapshot } from "@planloop/shared-contracts";
+import { appendFile, chmod, mkdir, open } from "node:fs/promises";
+import path from "node:path";
+
+const TRACE_ERROR_CODES = new Set([
+  "ACCESS_ASSERTION_INVALID",
+  "ACCESS_ASSERTION_ISSUER_INVALID",
+  "ACCESS_ASSERTION_REQUIRED",
+  "ACCESS_ASSERTION_TOKEN_TYPE_INVALID",
+  "ACCESS_TOKEN_NOT_AUTHORIZED",
+  "AUTHORITY_EXCHANGE_REJECTED",
+  "AUTHORITY_REJECTED",
+  "AUTHORITY_RESPONSE_INVALID",
+  "AUTHORITY_SESSION_NOT_FOUND",
+  "AUTHORITY_SNAPSHOT_REJECTED",
+  "CAPABILITY_CONFLICT",
+  "CAPABILITY_EXPIRED",
+  "CAPABILITY_INTROSPECTION_REJECTED",
+  "CAPABILITY_INVALID",
+  "CAPABILITY_NOT_FOUND",
+  "CAPABILITY_REQUIRED",
+  "CAPABILITY_REVOKED",
+  "CAPABILITY_STALE",
+  "CONTROL_ACCESS_EXCHANGE_REJECTED",
+  "CONTROL_PLANE_TIMEOUT",
+  "CONTROL_PLANE_UNAVAILABLE",
+  "CONTROL_SESSION_AMBIGUOUS",
+  "CONTROL_SESSION_BINDING_INVALID",
+  "CONTROL_SESSION_NOT_FOUND",
+  "DEVICE_BINDING_MISMATCH",
+  "DEVICE_NOT_ACTIVE",
+  "DEVICE_NOT_FOUND",
+  "DESKTOP_LEASE_REQUIRED",
+  "ENDPOINT_IDENTITY_CONFLICT",
+  "ENDPOINT_NOT_FOUND",
+  "ENDPOINT_REGISTRATION_REJECTED",
+  "INVALID_ACCESS_ASSERTION",
+  "INVALID_ACCESS_TOKEN",
+  "INVALID_CAPABILITY_HEADER",
+  "INVALID_CONTROL_ACCESS_EXCHANGE_REQUEST",
+  "INVALID_ENDPOINT_IDENTITY",
+  "MEMBERSHIP_NOT_AUTHORIZED",
+  "ORGANIZATION_MISMATCH",
+  "REPOSITORY_BINDING_MISMATCH",
+  "REPOSITORY_AUTHORITY_INVALID",
+  "REPOSITORY_AUTHORITY_MISMATCH",
+  "REPOSITORY_CONTEXT_REQUIRED",
+  "REPOSITORY_MAPPING_AMBIGUOUS",
+  "REPOSITORY_MAPPING_UNAVAILABLE",
+  "REPOSITORY_NOT_ACTIVE",
+  "REPOSITORY_ALIAS_NOT_FOUND",
+  "REPOSITORY_ALIAS_INVALID",
+  "REPOSITORY_ALIAS_NOT_FOUND",
+  "REPOSITORY_ALIAS_AMBIGUOUS",
+  "REPOSITORY_ALIAS_MISMATCH",
+  "REPOSITORY_DECLARATION_REQUIRED",
+  "REPOSITORY_DISCOVERY_EXCHANGE_REJECTED",
+  "REPOSITORY_DISCOVERY_REQUIRED",
+  "REPOSITORY_DISCOVERY_REJECTED",
+  "REPOSITORY_DISCOVERY_EXPIRED",
+  "REPOSITORY_SELECTION_REQUIRED",
+  "REPOSITORY_SELECTION_UNAVAILABLE",
+  "SESSION_CLOSED",
+  "SESSION_NOT_ACTIVE",
+  "SESSION_NOT_FOUND",
+  "STALE_AUTHORITY_REVISION",
+  "WORKSPACE_ORGANIZATION_MISMATCH",
+]);
+
+const TRACE_STAGES = new Set([
+  "request.received",
+  "authority.exchange.attempted",
+  "authority.exchange.result",
+  "authority.introspection.attempted",
+  "authority.introspection.result",
+  "discovery.exchange.result",
+  "discovery.policy.created",
+  "controlled.policy.created",
+  "mcp.transport.entered",
+  "mcp.transport.response",
+]);
+
+export function sanitizeTraceErrorCode(value: unknown): string {
+  return typeof value === "string" && TRACE_ERROR_CODES.has(value) ? value : "UNPARSEABLE";
+}
+
+export type McpTraceEvent = {
+  request_id: string;
+  stage: string;
+  route?: "/mcp";
+  method?: "POST";
+  assertion_present?: boolean;
+  assertion_three_segment_shape?: boolean;
+  attempted?: boolean;
+  http_status?: number | null;
+  error_code?: string | null;
+  elapsed_ms?: number;
+  policy_created?: boolean;
+  mapping_count?: number;
+  unique_mapping?: boolean;
+  authority_fields_complete?: boolean;
+  response_status?: number;
+  response_completed?: boolean;
+};
+
+export interface McpTraceChannel {
+  write(event: McpTraceEvent): void;
+  flush(): Promise<void>;
+  close(): Promise<void>;
+}
+
+const NOOP_TRACE_CHANNEL: McpTraceChannel = {
+  write: () => undefined,
+  flush: async () => undefined,
+  close: async () => undefined,
+};
+
+function sanitizeTraceEvent(event: McpTraceEvent): McpTraceEvent | undefined {
+  if (!TRACE_STAGES.has(event.stage) || !/^[0-9a-f-]{36}$/.test(event.request_id)) {
+    return undefined;
+  }
+
+  const safe: McpTraceEvent = { request_id: event.request_id, stage: event.stage };
+  if (event.route === "/mcp") safe.route = "/mcp";
+  if (event.method === "POST") safe.method = "POST";
+  if (typeof event.assertion_present === "boolean") safe.assertion_present = event.assertion_present;
+  if (typeof event.assertion_three_segment_shape === "boolean") safe.assertion_three_segment_shape = event.assertion_three_segment_shape;
+  if (typeof event.attempted === "boolean") safe.attempted = event.attempted;
+  if (event.http_status === null || (typeof event.http_status === "number" && Number.isInteger(event.http_status))) {
+    safe.http_status = event.http_status;
+  }
+  if (event.error_code === null) safe.error_code = null;
+  else if (event.error_code !== undefined) safe.error_code = sanitizeTraceErrorCode(event.error_code);
+  if (typeof event.elapsed_ms === "number" && Number.isFinite(event.elapsed_ms) && event.elapsed_ms >= 0) {
+    safe.elapsed_ms = Math.round(event.elapsed_ms);
+  }
+  if (typeof event.policy_created === "boolean") safe.policy_created = event.policy_created;
+  if (typeof event.mapping_count === "number" && Number.isInteger(event.mapping_count) && event.mapping_count >= 0) {
+    safe.mapping_count = event.mapping_count;
+  }
+  if (typeof event.unique_mapping === "boolean") safe.unique_mapping = event.unique_mapping;
+  if (typeof event.authority_fields_complete === "boolean") safe.authority_fields_complete = event.authority_fields_complete;
+  if (typeof event.response_status === "number" && Number.isInteger(event.response_status)) safe.response_status = event.response_status;
+  if (typeof event.response_completed === "boolean") safe.response_completed = event.response_completed;
+  return safe;
+}
+
+class FileMcpTraceChannel implements McpTraceChannel {
+  private queue: Promise<void> = Promise.resolve();
+  private ready: Promise<void> | undefined;
+
+  constructor(private readonly filePath: string) {}
+
+  write(event: McpTraceEvent): void {
+    const safe = sanitizeTraceEvent(event);
+    if (!safe) return;
+    this.queue = this.queue.then(async () => {
+      await this.ensureReady();
+      await appendFile(this.filePath, `${JSON.stringify(safe)}\n`, { encoding: "utf8", mode: 0o600 });
+      await chmod(this.filePath, 0o600);
+    }).catch(() => undefined);
+  }
+
+  async flush(): Promise<void> {
+    await this.queue;
+  }
+
+  async close(): Promise<void> {
+    await this.flush();
+  }
+
+  private async ensureReady(): Promise<void> {
+    if (!this.ready) {
+      this.ready = (async () => {
+        const directory = path.dirname(this.filePath);
+        await mkdir(directory, { recursive: true, mode: 0o700 });
+        await chmod(directory, 0o700);
+        const handle = await open(this.filePath, "a", 0o600);
+        await handle.close();
+        await chmod(this.filePath, 0o600);
+      })();
+    }
+    await this.ready;
+  }
+}
+
+export function createMcpTraceChannel(filePath = process.env.PLANLOOP_MCP_TRACE_PATH): McpTraceChannel {
+  if (!filePath || !path.isAbsolute(filePath)) return NOOP_TRACE_CHANNEL;
+  return new FileMcpTraceChannel(filePath);
+}
 
 export class ControlledAuthorityError extends Error {
   constructor(readonly code: string, message: string, readonly httpStatus = 401) {
@@ -17,6 +206,17 @@ export function parseCapabilityBearer(headers: { authorization?: unknown }): str
     throw new ControlledAuthorityError("INVALID_CAPABILITY_HEADER", "Readonly capability header is invalid.");
   }
   return match[1];
+}
+
+export function parseCloudflareAccessAssertion(headers: { [key: string]: unknown }): string {
+  const raw = headers["cf-access-jwt-assertion"];
+  if (typeof raw !== "string" || raw.length === 0) {
+    throw new ControlledAuthorityError("ACCESS_ASSERTION_REQUIRED", "Cloudflare Access assertion is required.");
+  }
+  if (!/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(raw)) {
+    throw new ControlledAuthorityError("INVALID_ACCESS_ASSERTION", "Cloudflare Access assertion is invalid.");
+  }
+  return raw;
 }
 
 export function parseAuthorityResponse(input: unknown): ControlAuthoritySnapshot {

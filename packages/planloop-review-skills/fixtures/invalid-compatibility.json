@@ -1,0 +1,7 @@
+{
+  "documentType": "compatibility",
+  "documentVersion": 1,
+  "targets": {
+    "package-api": "DEFERRED"
+  }
+}

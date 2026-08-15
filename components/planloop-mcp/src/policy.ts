@@ -1,18 +1,43 @@
 import type { Dirent, Stats } from "node:fs";
+import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { Minimatch } from "minimatch";
 import type { ControlAuthoritySnapshot } from "@planloop/shared-contracts";
 import type { AppConfig } from "./config.js";
 import { loadDeviceRepoMappings } from "./deviceRepoMappings.js";
+import { computeMappingFingerprint, loadLocalRootApprovals } from "./localRootApprovals.js";
+import {
+  resolveSearchEngineOnce,
+  type SearchEngine,
+} from "./searchEngine.js";
 import type { ErrorEnvelope, WarningEnvelope } from "./types.js";
+import type { WorkspaceRepoDiscoveryExchange } from "./workspaceRepoDiscoveryVerifier.js";
 
-const DENY_PATTERNS = [
+export const DENY_PATTERNS = [
   ".env",
   ".env.*",
+  ".npmrc",
+  ".netrc",
+  ".pypirc",
   "*.pem",
   "*.key",
-  "id_rsa",
+  "*.p12",
+  "*.pfx",
+  "*.jks",
+  "*.keystore",
+  "id_rsa*",
+  "id_ed25519*",
+  ".aws",
+  ".aws/**",
+  ".ssh",
+  ".ssh/**",
+  "cloudflared/tunnel-token.txt",
+  "**/cloudflared/tunnel-token.txt",
+  "cloudflared/credentials.json",
+  "**/cloudflared/credentials.json",
+  ".mcp-runtime/cloudflared-token.txt",
+  "**/.mcp-runtime/cloudflared-token.txt",
   ".git",
   ".git/**",
   "node_modules",
@@ -25,7 +50,12 @@ const DENY_PATTERNS = [
   ".next/**",
 ];
 
+export function ripgrepDenyGlobArgs(): string[] {
+  return DENY_PATTERNS.flatMap(pattern => ["--glob", `!${pattern}`]);
+}
+
 const TEXT_DECODER = new TextDecoder("utf-8", { fatal: false });
+const VALIDATING_TEXT_DECODER = new TextDecoder("utf-8", { fatal: true });
 
 export class PolicyError extends Error {
   readonly code: string;
@@ -48,7 +78,10 @@ export interface PolicyContext {
   denyMatchers: Minimatch[];
   roots: RootPolicyContext[];
   rootByAlias: Map<string, RootPolicyContext>;
+  searchEngine: SearchEngine;
   authority?: ControlAuthoritySnapshot;
+  repositoryAlias?: string;
+  discoveryExchange?: WorkspaceRepoDiscoveryExchange;
 }
 
 export interface RootPolicyContext {
@@ -81,7 +114,11 @@ export function createToolState(): ToolState {
   };
 }
 
-export async function createPolicyContext(config: AppConfig): Promise<PolicyContext> {
+export async function createPolicyContext(
+  config: AppConfig,
+  searchEngine?: SearchEngine,
+): Promise<PolicyContext> {
+  const resolvedSearchEngine = searchEngine ?? (await resolveSearchEngineOnce());
   const roots: RootPolicyContext[] = [];
   for (const configuredRoot of config.roots) {
     const rootPath = path.resolve(configuredRoot.path);
@@ -122,6 +159,9 @@ export async function createPolicyContext(config: AppConfig): Promise<PolicyCont
     denyPatternCount: DENY_PATTERNS.length,
     roots,
     rootByAlias,
+    searchEngine: resolvedSearchEngine,
+    repositoryAlias: undefined,
+    discoveryExchange: undefined,
     denyMatchers: DENY_PATTERNS.map(
       pattern =>
         new Minimatch(pattern, {
@@ -136,12 +176,16 @@ export async function createPolicyContext(config: AppConfig): Promise<PolicyCont
 export async function createControlledPolicyContext(
   config: AppConfig,
   authority: ControlAuthoritySnapshot,
+  searchEngine?: SearchEngine,
 ): Promise<PolicyContext> {
   if (!config.controlledMode) {
     throw new PolicyError("CONTROLLED_MODE_REQUIRED", "Controlled mode is not enabled.");
   }
   if (!config.deviceRepoMappingsFile) {
     throw new PolicyError("REPOSITORY_SELECTION_REQUIRED", "No device repository mapping is configured.");
+  }
+  if (!config.localRootApprovalsFile) {
+    throw new PolicyError("REPOSITORY_MAPPING_UNAVAILABLE", "Local repository approval authority is unavailable.");
   }
   if (Date.parse(authority.expiresAt) <= Date.now()) {
     throw new PolicyError("CAPABILITY_EXPIRED", "Readonly capability has expired.");
@@ -164,22 +208,92 @@ export async function createControlledPolicyContext(
   if (matches.length === 0) {
     throw new PolicyError("REPOSITORY_CONTEXT_REQUIRED", "No local mapping matches the authorized repository.");
   }
-  if (matches.length !== 1 || activeMatches.length !== 1) {
+  if (matches.length > 1) {
     throw new PolicyError("REPOSITORY_MAPPING_AMBIGUOUS", "Authorized repository mapping is not unique and active.");
+  }
+  if (activeMatches.length !== 1) {
+    throw new PolicyError("REPOSITORY_AUTHORITY_MISMATCH", "Authorized repository mapping is inactive or unavailable.");
   }
 
   const mapping = activeMatches[0];
+  const approvals = await loadLocalRootApprovals(config.localRootApprovalsFile);
+  if (!approvals.ok) {
+    throw new PolicyError("REPOSITORY_MAPPING_UNAVAILABLE", "Local repository approval authority could not be loaded.");
+  }
+  const matchingApprovals = approvals.approvals.filter(approval =>
+    approval.deviceId === mapping.deviceId &&
+    approval.workspaceId === mapping.workspaceId &&
+    approval.logicalRepoId === mapping.logicalRepoId &&
+    approval.alias === mapping.alias,
+  );
+  const approval = matchingApprovals[0];
+  if (
+    matchingApprovals.length !== 1 ||
+    approval?.approvalStatus !== "APPROVED" ||
+    (approval.expiresAt !== undefined && Date.parse(approval.expiresAt) <= Date.now()) ||
+    approval.mappingUpdatedAt !== new Date(mapping.updatedAt).toISOString() ||
+    approval.mappingFingerprint !== computeMappingFingerprint(mapping)
+  ) {
+    throw new PolicyError("REPOSITORY_AUTHORITY_MISMATCH", "Local repository approval is missing, stale, or rejected.");
+  }
+  let canonicalMappingPath: string;
+  let mappingStat: Awaited<ReturnType<typeof fs.stat>>;
+  try {
+    canonicalMappingPath = await fs.realpath(mapping.absolutePath);
+    mappingStat = await fs.stat(canonicalMappingPath, { bigint: true }) as never;
+  } catch {
+    throw new PolicyError("REPOSITORY_AUTHORITY_MISMATCH", "Repository filesystem identity could not be verified.");
+  }
+  const actualPathHash = createHash("sha256").update(canonicalMappingPath, "utf8").digest("hex");
+  if (
+    mapping.alias !== authority.canonicalAlias ||
+    mapping.canonicalRepoPathHash !== authority.canonicalRepoPathHash ||
+    mapping.canonicalRepoPathHash !== actualPathHash ||
+    mapping.locationRevision !== authority.locationRevision ||
+    mapping.registryRevision !== authority.registryRevision ||
+    mapping.filesystemDeviceId === undefined ||
+    mapping.filesystemInode === undefined ||
+    (mappingStat as unknown as { dev: bigint }).dev.toString() !== mapping.filesystemDeviceId ||
+    (mappingStat as unknown as { ino: bigint }).ino.toString() !== mapping.filesystemInode
+  ) {
+    throw new PolicyError("REPOSITORY_AUTHORITY_MISMATCH", "Repository filesystem authority is stale or mismatched.");
+  }
   const scopedConfig: AppConfig = {
     ...config,
-    root: mapping.absolutePath,
+    root: canonicalMappingPath,
     rootLabel: "BOUND_REPOSITORY",
-    roots: [{ alias: "bound", path: mapping.absolutePath, rootLabel: "BOUND_REPOSITORY" }],
-    explicitConfiguredRoots: [{ alias: "bound", path: mapping.absolutePath, rootLabel: "BOUND_REPOSITORY" }],
-    activeStartupRoots: [{ alias: "bound", path: mapping.absolutePath, rootLabel: "BOUND_REPOSITORY" }],
+    roots: [{ alias: "bound", path: canonicalMappingPath, rootLabel: "BOUND_REPOSITORY" }],
+    explicitConfiguredRoots: [{ alias: "bound", path: canonicalMappingPath, rootLabel: "BOUND_REPOSITORY" }],
+    activeStartupRoots: [{ alias: "bound", path: canonicalMappingPath, rootLabel: "BOUND_REPOSITORY" }],
     controlledMode: true,
   };
-  const context = await createPolicyContext(scopedConfig);
-  return { ...context, serverMode: "controlled_readonly", authority };
+  const context = await createPolicyContext(scopedConfig, searchEngine);
+  if (context.roots.length !== 1 || context.roots[0]?.rootLabel !== "BOUND_REPOSITORY") {
+    throw new PolicyError("REPOSITORY_CONTEXT_REQUIRED", "A single explicitly bound repository root is required.");
+  }
+  return { ...context, serverMode: "controlled_readonly", authority, repositoryAlias: mapping.alias };
+}
+
+export function requireRepositoryAlias(
+  context: PolicyContext,
+  requestedAlias: string | undefined,
+): string | undefined {
+  if (requestedAlias !== undefined) {
+    const normalized = requestedAlias.trim().toLowerCase();
+    if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(normalized)) {
+      throw new PolicyError("REPOSITORY_ALIAS_INVALID", "repository_alias is invalid.");
+    }
+    if (context.repositoryAlias !== undefined && normalized !== context.repositoryAlias.toLowerCase()) {
+      throw new PolicyError("REPOSITORY_ALIAS_MISMATCH", "repository_alias does not match the bound repository.");
+    }
+    return normalized;
+  }
+
+  if (context.serverMode === "controlled_readonly") {
+    throw new PolicyError("REPOSITORY_SELECTION_REQUIRED", "Each filesystem tool call must include repository_alias.");
+  }
+
+  return undefined;
 }
 
 export function normalizeRelativePath(input: string): string {
@@ -411,17 +525,25 @@ export function isBinaryBuffer(buffer: Buffer): boolean {
     return true;
   }
 
+  let decoded: string;
+  try {
+    decoded = VALIDATING_TEXT_DECODER.decode(sample);
+  } catch {
+    return true;
+  }
+
   let suspicious = 0;
-  for (const value of sample) {
-    const isTab = value === 9;
-    const isLineBreak = value === 10 || value === 13;
-    const isPrintable = value >= 32 && value <= 126;
+  for (const character of decoded) {
+    const codePoint = character.codePointAt(0) ?? 0;
+    const isTab = codePoint === 9;
+    const isLineBreak = codePoint === 10 || codePoint === 13;
+    const isPrintable = codePoint >= 32 && codePoint !== 127;
     if (!isTab && !isLineBreak && !isPrintable) {
       suspicious += 1;
     }
   }
 
-  return sample.length > 0 && suspicious / sample.length > 0.1;
+  return decoded.length > 0 && suspicious / decoded.length > 0.1;
 }
 
 export async function safeReaddir(

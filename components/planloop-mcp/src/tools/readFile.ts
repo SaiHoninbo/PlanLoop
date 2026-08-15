@@ -6,6 +6,7 @@ import {
   createToolState,
   formatScopedPath,
   isMultiRoot,
+  requireRepositoryAlias,
   readTextFile,
   resolveScopedPath,
   toErrorEnvelope,
@@ -14,6 +15,7 @@ import {
 import type { FileReadRecord, ToolEnvelope } from "../types.js";
 
 const readFileInputSchema = z.object({
+  repository_alias: z.string().optional(),
   relative_path: z.string(),
 });
 
@@ -39,10 +41,11 @@ export function registerReadFileTool(server: McpServer, context: PolicyContext):
       inputSchema: readFileInputSchema,
       outputSchema: readFileOutputSchema,
     },
-    async ({ relative_path }) => {
+    async ({ repository_alias, relative_path }) => {
       const state = createToolState();
 
       try {
+        requireRepositoryAlias(context, repository_alias);
         if (relative_path.trim() === "" || relative_path.trim() === ".") {
           if (isMultiRoot(context)) {
             throw new PolicyError(

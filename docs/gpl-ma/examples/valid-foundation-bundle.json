@@ -1,0 +1,591 @@
+{
+  "bundleVersion": 1,
+  "bundleId": "PL_GPL_MA_FOUNDATION_CONTRACT_SCHEMA_VALIDATOR_BUNDLE_V1",
+  "executionPackage": {
+    "packageVersion": 1,
+    "authorizationId": "PL_GPL_MA_FOUNDATION_CONTRACT_SCHEMA_VALIDATOR_EXECUTION_V1",
+    "goalId": "PL_GPL_MA_FOUNDATION",
+    "planVersion": "PL_GPL_MA_FOUNDATION_MASTER_PLAN_V1",
+    "formalSliceName": "PL_GPL_MA_FOUNDATION_CONTRACT_SCHEMA_VALIDATOR_V1",
+    "objective": "建立可驗證且可追溯的 GPL-MA execution governance foundation。",
+    "allowedOperationClasses": [
+      "read_only_preflight",
+      "bounded_new_docs_and_tool_files_write",
+      "local_node_syntax_check",
+      "local_node_tests",
+      "git_diff_check",
+      "content_digest_generation"
+    ],
+    "forbiddenOperationClasses": [
+      "runtime_source_write",
+      "schema_or_migration",
+      "dependency_or_package_manifest_change",
+      "database",
+      "external_service",
+      "secret_or_credential",
+      "commit",
+      "push",
+      "merge",
+      "release",
+      "deploy",
+      "production",
+      "destructive_git"
+    ],
+    "allowedWritePaths": [
+      "docs/gpl-ma/**",
+      "tools/gpl-ma/**"
+    ],
+    "forbiddenWritePaths": [
+      "apps/**",
+      "components/**",
+      "packages/**",
+      "**/package.json",
+      "**/Package.swift",
+      "docs/PL_CONTROL_PLANE_G1_*",
+      "docs/PL_GOAL_DRIVEN_EXECUTION_G2_CONTRACT_V1.json"
+    ],
+    "boundedRepairIterations": 2,
+    "successResult": "PASS_PL_GPL_MA_FOUNDATION_CONTRACT_SCHEMA_VALIDATOR_REPAIR_2_READY_FOR_PM_ACCEPTANCE",
+    "blockedResult": "BLOCKED_PL_GPL_MA_FOUNDATION_CONTRACT_SCHEMA_VALIDATOR_REPAIR_2",
+    "authority": {
+      "humanAuthority": "GRANTED_FORMAL_PACKAGE",
+      "executionAuthority": "GRANTED_WITHIN_BOUNDED_SCOPE",
+      "acceptanceDecisionAuthorityId": "PM_READ_ONLY_REVIEW",
+      "prohibitedOperationsNotPerformed": [
+        "commit",
+        "push",
+        "merge",
+        "deploy",
+        "schema",
+        "migration",
+        "dependency",
+        "external service",
+        "production"
+      ]
+    },
+    "executionTopology": {
+      "reviewPhase": {
+        "mode": "PARALLEL_READ_ONLY",
+        "lanes": [
+          "LEGACY_ARTIFACT_AND_PROVENANCE_REVIEW",
+          "AUTHORITY_TOPOLOGY_AND_SCOPE_REVIEW",
+          "SCHEMA_VALIDATION_AND_NEGATIVE_CASE_REVIEW"
+        ]
+      },
+      "writePhase": {
+        "mode": "SINGLE_SERIAL_WRITER",
+        "writerKey": "GPL_MA_FOUNDATION_WRITER"
+      },
+      "verificationPhase": {
+        "mode": "SERIAL",
+        "database": "NONE",
+        "externalOperations": "NONE"
+      },
+      "evidencePhase": {
+        "mode": "SINGLE_SERIAL_EVIDENCE_WRITER",
+        "acceptanceDecisionAuthority": "PM_READ_ONLY_REVIEW"
+      }
+    }
+  },
+  "agentTopology": {
+    "topologyVersion": 1,
+    "topologyId": "GPL_MA_FOUNDATION_PHASE_DAG_V1",
+    "capacityPolicy": {
+      "preferredMode": "MULTI_AGENT",
+      "degradedModes": [
+        "HYBRID",
+        "SERIAL_DEGRADED"
+      ],
+      "scopeMutationOnDegrade": false
+    },
+    "phases": [
+      {
+        "phaseId": "review",
+        "mode": "PARALLEL_READ_ONLY",
+        "dependsOn": [],
+        "lanes": [
+          "LEGACY_ARTIFACT_AND_PROVENANCE_REVIEW",
+          "AUTHORITY_TOPOLOGY_AND_SCOPE_REVIEW",
+          "SCHEMA_VALIDATION_AND_NEGATIVE_CASE_REVIEW"
+        ],
+        "writePolicy": "READ_ONLY"
+      },
+      {
+        "phaseId": "write",
+        "mode": "SINGLE_SERIAL_WRITER",
+        "dependsOn": [
+          "review"
+        ],
+        "lanes": [
+          "GPL_MA_FOUNDATION_WRITER"
+        ],
+        "writePolicy": "SINGLE_WRITER"
+      },
+      {
+        "phaseId": "verification",
+        "mode": "SERIAL",
+        "dependsOn": [
+          "write"
+        ],
+        "lanes": [
+          "FOUNDATION_VERIFIER"
+        ],
+        "writePolicy": "SERIAL_VERIFICATION"
+      },
+      {
+        "phaseId": "evidence",
+        "mode": "SINGLE_SERIAL_EVIDENCE_WRITER",
+        "dependsOn": [
+          "verification"
+        ],
+        "lanes": [
+          "GPL_MA_FOUNDATION_WRITER"
+        ],
+        "writePolicy": "SINGLE_SERIAL_EVIDENCE_WRITER"
+      }
+    ],
+    "agents": [
+      {
+        "agentId": "REVIEWER_LEGACY",
+        "role": "REVIEWER",
+        "phaseId": "review",
+        "writePaths": [],
+        "operations": [
+          "read_only_preflight"
+        ]
+      },
+      {
+        "agentId": "REVIEWER_AUTHORITY",
+        "role": "REVIEWER",
+        "phaseId": "review",
+        "writePaths": [],
+        "operations": [
+          "read_only_preflight"
+        ]
+      },
+      {
+        "agentId": "REVIEWER_VALIDATOR",
+        "role": "REVIEWER",
+        "phaseId": "review",
+        "writePaths": [],
+        "operations": [
+          "read_only_preflight"
+        ]
+      },
+      {
+        "agentId": "CODEX_B_COORDINATOR",
+        "role": "EXECUTION_COORDINATOR",
+        "phaseId": "write",
+        "writePaths": [
+          "docs/gpl-ma/**",
+          "tools/gpl-ma/**"
+        ],
+        "operations": [
+          "bounded_new_docs_and_tool_files_write",
+          "local_node_syntax_check",
+          "local_node_tests",
+          "git_diff_check",
+          "content_digest_generation"
+        ]
+      },
+      {
+        "agentId": "FOUNDATION_VERIFIER",
+        "role": "VERIFIER",
+        "phaseId": "verification",
+        "writePaths": [],
+        "operations": [
+          "local_node_syntax_check",
+          "local_node_tests",
+          "git_diff_check"
+        ]
+      }
+    ],
+    "writerReservations": [
+      {
+        "writerKey": "GPL_MA_FOUNDATION_WRITER",
+        "agentId": "CODEX_B_COORDINATOR",
+        "paths": [
+          "docs/gpl-ma/**",
+          "tools/gpl-ma/**"
+        ],
+        "singleWriter": true,
+        "sharedContractPolicy": "SHARED_CONTRACT_SCHEMA_MIGRATION_SINGLE_WRITER"
+      }
+    ],
+    "authorityRoles": {
+      "humanAuthorityId": "HUMAN_AUTHORITY",
+      "pmAcceptanceAuthorityId": "PM_READ_ONLY_REVIEW",
+      "executionCoordinatorId": "CODEX_B_COORDINATOR",
+      "reviewerIds": [
+        "REVIEWER_LEGACY",
+        "REVIEWER_AUTHORITY",
+        "REVIEWER_VALIDATOR"
+      ],
+      "writerAgentId": "CODEX_B_COORDINATOR",
+      "verifierAgentId": "FOUNDATION_VERIFIER",
+      "evidenceWriterAgentId": "CODEX_B_COORDINATOR"
+    }
+  },
+  "sourceIdentity": {
+    "identityVersion": 1,
+    "canonicalPath": "/Users/md/Antigravity MD/PlanLoop",
+    "gitRoot": "/Users/md/Antigravity MD/PlanLoop",
+    "branch": "main",
+    "head": "fedaa119276313ddb331b04dc2d54ad60ed7d921",
+    "remote": "https://github.com/SaiHoninbo/PlanLoop.git",
+    "worktreeMode": "DIRTY_WORKTREE_WITH_CONTENT_ADDRESSED_SNAPSHOT",
+    "gitStatusDigest": "23173b90510f1ac711925f457225124ce825a7056c763157e68973f9e69e49ee",
+    "snapshotDigest": "0eafd0e56d59076d04fd752700cab5e30273c6bec2896840fa32a4c07ceaf75a",
+    "snapshotAlgorithm": "SHA256_CANONICAL_REPO_IDENTITY_AND_DIRTY_FILE_CONTENT_MANIFEST_V1",
+    "volatileAdvisoryRuntimeCache": {
+      "classification": "VOLATILE_ADVISORY_RUNTIME_CACHE",
+      "sourceAuthority": false,
+      "buildInput": false,
+      "governanceAuthority": false,
+      "contentHashStabilityRequired": false,
+      "exactEntries": [
+        ".codebase-memory/.gitattributes",
+        ".codebase-memory/artifact.json",
+        ".codebase-memory/graph.db.zst"
+      ],
+      "statusRequirement": "UNTRACKED_UNSTAGED",
+      "artifactPath": ".codebase-memory/artifact.json",
+      "artifactCommitField": "commit",
+      "graphPath": ".codebase-memory/graph.db.zst"
+    },
+    "dirtyFiles": [
+      {
+        "status": "M",
+        "path": "apps/cloud/src/app.ts"
+      },
+      {
+        "status": "??",
+        "path": ".codebase-memory/.gitattributes"
+      }
+    ],
+    "writerSignals": [
+      {
+        "path": "apps/desktop-macos/.build/.lock",
+        "state": "PRESENT",
+        "liveness": "UNVERIFIED_BY_SANDBOX"
+      }
+    ],
+    "commandRecords": [
+      {
+        "commandRef": "REPO_IDENTITY",
+        "command": "git rev-parse --show-toplevel; git branch --show-current; git rev-parse HEAD; git remote get-url origin",
+        "cwd": "/Users/md/Antigravity MD/PlanLoop",
+        "exitCode": 0,
+        "startedAt": "2026-07-27T08:00:00.000Z",
+        "completedAt": "2026-07-27T08:00:01.000Z",
+        "stdoutDigest": "0a6705c3ef29c12fe814df4f8691209ab61c23b376b35162f21a347d07d06204",
+        "stderrDigest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "commandRef": "GIT_STATUS",
+        "command": "git status --porcelain=v1 --untracked-files=all",
+        "cwd": "/Users/md/Antigravity MD/PlanLoop",
+        "exitCode": 0,
+        "startedAt": "2026-07-27T08:00:02.000Z",
+        "completedAt": "2026-07-27T08:00:03.000Z",
+        "stdoutDigest": "23574259f000abfd03597f30b4a5e67d0cc42e45b1c58eea8a875ec73a230d35",
+        "stderrDigest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    ],
+    "dirtyFileContentHashes": [
+      {
+        "status": "M",
+        "path": "apps/cloud/src/app.ts",
+        "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    ]
+  },
+  "executionEvidence": {
+    "evidenceVersion": 1,
+    "authorizationId": "PL_GPL_MA_FOUNDATION_FINAL_EVIDENCE_PROVENANCE_CLOSEOUT_V1",
+    "goalId": "PL_GPL_MA_FOUNDATION",
+    "formalSliceName": "PL_GPL_MA_FOUNDATION_FINAL_EVIDENCE_PROVENANCE_CLOSEOUT_V1",
+    "result": "PASS_PL_GPL_MA_FOUNDATION_FINAL_EVIDENCE_PROVENANCE_CLOSEOUT_V1_READY_FOR_PM_ACCEPTANCE",
+    "terminalResult": "READY_FOR_PM_ACCEPTANCE",
+    "formalAcceptanceDecision": "PENDING_PM_READ_ONLY_REVIEW",
+    "contentDigest": "0f945d5bfbb22dee44f00e9f826c5531c929eaa3f0f28a357ea50222cc503ee4",
+    "contentDigestAlgorithm": "SHA256_CANONICAL_JSON_WITH_CONTENT_DIGEST_NULL",
+    "sourceIdentity": {
+      "identityVersion": 1,
+      "canonicalPath": "/Users/md/Antigravity MD/PlanLoop",
+      "gitRoot": "/Users/md/Antigravity MD/PlanLoop",
+      "branch": "main",
+      "head": "fedaa119276313ddb331b04dc2d54ad60ed7d921",
+      "remote": "https://github.com/SaiHoninbo/PlanLoop.git",
+      "worktreeMode": "DIRTY_WORKTREE_WITH_CONTENT_ADDRESSED_SNAPSHOT",
+      "gitStatusDigest": "23173b90510f1ac711925f457225124ce825a7056c763157e68973f9e69e49ee",
+      "snapshotDigest": "0eafd0e56d59076d04fd752700cab5e30273c6bec2896840fa32a4c07ceaf75a",
+      "snapshotAlgorithm": "SHA256_CANONICAL_REPO_IDENTITY_AND_DIRTY_FILE_CONTENT_MANIFEST_V1",
+      "volatileAdvisoryRuntimeCache": {
+        "classification": "VOLATILE_ADVISORY_RUNTIME_CACHE",
+        "sourceAuthority": false,
+        "buildInput": false,
+        "governanceAuthority": false,
+        "contentHashStabilityRequired": false,
+        "exactEntries": [
+          ".codebase-memory/.gitattributes",
+          ".codebase-memory/artifact.json",
+          ".codebase-memory/graph.db.zst"
+        ],
+        "statusRequirement": "UNTRACKED_UNSTAGED",
+        "artifactPath": ".codebase-memory/artifact.json",
+        "artifactCommitField": "commit",
+        "graphPath": ".codebase-memory/graph.db.zst"
+      },
+      "dirtyFiles": [
+        {
+          "status": "M",
+          "path": "apps/cloud/src/app.ts"
+        },
+        {
+          "status": "??",
+          "path": ".codebase-memory/.gitattributes"
+        }
+      ],
+      "writerSignals": [
+        {
+          "path": "apps/desktop-macos/.build/.lock",
+          "state": "PRESENT",
+          "liveness": "UNVERIFIED_BY_SANDBOX"
+        }
+      ],
+      "commandRecords": [
+        {
+          "commandRef": "REPO_IDENTITY",
+          "command": "git rev-parse --show-toplevel; git branch --show-current; git rev-parse HEAD; git remote get-url origin",
+          "cwd": "/Users/md/Antigravity MD/PlanLoop",
+          "exitCode": 0,
+          "startedAt": "2026-07-27T08:00:00.000Z",
+          "completedAt": "2026-07-27T08:00:01.000Z",
+          "stdoutDigest": "0a6705c3ef29c12fe814df4f8691209ab61c23b376b35162f21a347d07d06204",
+          "stderrDigest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "commandRef": "GIT_STATUS",
+          "command": "git status --porcelain=v1 --untracked-files=all",
+          "cwd": "/Users/md/Antigravity MD/PlanLoop",
+          "exitCode": 0,
+          "startedAt": "2026-07-27T08:00:02.000Z",
+          "completedAt": "2026-07-27T08:00:03.000Z",
+          "stdoutDigest": "23574259f000abfd03597f30b4a5e67d0cc42e45b1c58eea8a875ec73a230d35",
+          "stderrDigest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        }
+      ],
+      "dirtyFileContentHashes": [
+        {
+          "status": "M",
+          "path": "apps/cloud/src/app.ts",
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      ]
+    },
+    "changedFiles": [
+      {
+        "path": "docs/gpl-ma/PL_GPL_MA_FOUNDATION_GOAL_V1.yaml",
+        "status": "ADDED",
+        "sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+      },
+      {
+        "path": "tools/gpl-ma/validate-foundation.mjs",
+        "status": "ADDED",
+        "sha256": "2222222222222222222222222222222222222222222222222222222222222222"
+      },
+      {
+        "path": "docs/gpl-ma/schemas/execution-package.schema.json",
+        "status": "ADDED",
+        "sha256": "3333333333333333333333333333333333333333333333333333333333333333"
+      }
+    ],
+    "aggregateScopeDigest": "5f3b4279c0841df5486fa74840a11041bcbc6ea08125a212a72a5c6c2bfab84a",
+    "legacyArtifactHashes": [
+      {
+        "path": "docs/PL_CONTROL_PLANE_G1_CONTROLLED_AUTHORITY_CROSS_LANE_E2E_V1.yaml",
+        "beforeSha256": "110d382417854dd5a31235e0a5c61519091390ba9da850fb499926e84546c748",
+        "afterSha256": "110d382417854dd5a31235e0a5c61519091390ba9da850fb499926e84546c748",
+        "unchanged": true
+      }
+    ],
+    "commandRecords": [
+      {
+        "commandRef": "REPO_IDENTITY",
+        "command": "git rev-parse --show-toplevel; git branch --show-current; git rev-parse HEAD; git remote get-url origin",
+        "cwd": "/Users/md/Antigravity MD/PlanLoop",
+        "exitCode": 0,
+        "startedAt": "2026-07-27T08:00:00.000Z",
+        "completedAt": "2026-07-27T08:00:01.000Z",
+        "stdoutDigest": "0a6705c3ef29c12fe814df4f8691209ab61c23b376b35162f21a347d07d06204",
+        "stderrDigest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "commandRef": "GIT_STATUS",
+        "command": "git status --porcelain=v1 --untracked-files=all",
+        "cwd": "/Users/md/Antigravity MD/PlanLoop",
+        "exitCode": 0,
+        "startedAt": "2026-07-27T08:00:02.000Z",
+        "completedAt": "2026-07-27T08:00:03.000Z",
+        "stdoutDigest": "23574259f000abfd03597f30b4a5e67d0cc42e45b1c58eea8a875ec73a230d35",
+        "stderrDigest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "commandRef": "NODE_SYNTAX",
+        "command": "node --check tools/gpl-ma/lib/canonical-json.mjs && node --check tools/gpl-ma/lib/contract-validation.mjs && node --check tools/gpl-ma/tests/contract-validation.test.mjs && node --check tools/gpl-ma/validate-foundation.mjs",
+        "cwd": "/Users/md/Antigravity MD/PlanLoop",
+        "exitCode": 0,
+        "startedAt": "2026-07-27T08:00:04.000Z",
+        "completedAt": "2026-07-27T08:00:05.000Z",
+        "stdoutDigest": "5ebe7c612bf19474fe5d8d41486653a7664ac29707efc2a433b9b5b30bc130be",
+        "stderrDigest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "commandRef": "NODE_TESTS",
+        "command": "node --test tools/gpl-ma/tests/contract-validation.test.mjs",
+        "cwd": "/Users/md/Antigravity MD/PlanLoop",
+        "exitCode": 0,
+        "startedAt": "2026-07-27T08:00:06.000Z",
+        "completedAt": "2026-07-27T08:00:07.000Z",
+        "stdoutDigest": "d466bafd3b2a6ca71d37a9cfcdde65a737cc0480cca200ffd36723f13a71fbaf",
+        "stderrDigest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "commandRef": "GIT_DIFF_CHECK",
+        "command": "git diff --check -- docs/gpl-ma tools/gpl-ma",
+        "cwd": "/Users/md/Antigravity MD/PlanLoop",
+        "exitCode": 0,
+        "startedAt": "2026-07-27T08:00:08.000Z",
+        "completedAt": "2026-07-27T08:00:09.000Z",
+        "stdoutDigest": "76121ddf0cbf73268beeeb238c242e1897dde3fc068116e4e454b933f08ad2f3",
+        "stderrDigest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    ],
+    "verification": {
+      "nodeCheck": "PASS",
+      "nodeTests": "PASS",
+      "gitDiffCheck": "PASS",
+      "positiveFixture": "PASS",
+      "negativeFixtures": {
+        "overlappingWriters": "FAIL_CLOSED",
+        "selfApproval": "FAIL_CLOSED",
+        "scopeExpansion": "FAIL_CLOSED",
+        "missingSourceIdentity": "FAIL_CLOSED",
+        "unauthorizedOperationClass": "FAIL_CLOSED",
+        "invalidTerminalResult": "FAIL_CLOSED",
+        "volatileCachePolicy": "FAIL_CLOSED",
+        "commandDigestPlaceholder": "FAIL_CLOSED",
+        "liveRepoIdentity": "FAIL_CLOSED",
+        "statusDigest": "FAIL_CLOSED",
+        "authorizedPathIsolation": "FAIL_CLOSED"
+      },
+      "forbiddenPathDiff": "PASS_NONE",
+      "operationClassReadback": "PASS_BOUNDED_SCOPE",
+      "actualEvidenceBundle": "PASS",
+      "sourceSnapshotContentHashes": "PASS",
+      "volatileCacheBaseline": "PASS",
+      "crossDocumentIntegrity": "PASS",
+      "changedFileManifest": "PASS",
+      "commandProvenance": "PASS_REQUIRED_REFS_WITH_ACTUAL_DIGESTS",
+      "postFinalizationReadback": "PASS_NOT_EMBEDDED_AS_COMMAND_RECORD"
+    },
+    "stopConditions": [
+      {
+        "conditionId": "REPO_IDENTITY_MISMATCH",
+        "category": "REPO_IDENTITY",
+        "triggered": false,
+        "terminalResult": "NOT_APPLICABLE",
+        "requiredStopState": "CONTINUE",
+        "scope": "CURRENT_SLICE"
+      },
+      {
+        "conditionId": "WRITER_CONFLICT",
+        "category": "WRITER_CONFLICT",
+        "triggered": false,
+        "terminalResult": "NOT_APPLICABLE",
+        "requiredStopState": "CONTINUE",
+        "scope": "CURRENT_SLICE"
+      },
+      {
+        "conditionId": "SCOPE_EXPANSION_REQUIRED",
+        "category": "SCOPE",
+        "triggered": false,
+        "terminalResult": "NOT_APPLICABLE",
+        "requiredStopState": "CONTINUE",
+        "scope": "CURRENT_SLICE"
+      }
+    ],
+    "cleanup": {
+      "processesStartedBySlice": [],
+      "temporaryResourcesCreated": [],
+      "cleanupResult": "PASS_NONE_CREATED"
+    },
+    "unresolvedFindings": [],
+    "selfAddressedEvidence": {
+      "path": "docs/gpl-ma/PL_GPL_MA_FOUNDATION_EXECUTION_EVIDENCE_V1.json",
+      "excludedFromChangedFiles": true,
+      "algorithm": "SHA256_CANONICAL_SORTED_FILE_PATH_DIGEST_MANIFEST_V1",
+      "manifestInput": "changedFiles"
+    },
+    "closeout": {
+      "authorizationId": "PL_GPL_MA_FOUNDATION_FINAL_EVIDENCE_PROVENANCE_CLOSEOUT_V1",
+      "formalSliceName": "PL_GPL_MA_FOUNDATION_FINAL_EVIDENCE_PROVENANCE_CLOSEOUT_V1",
+      "baseAuthorizationId": "PL_GPL_MA_FOUNDATION_CONTRACT_SCHEMA_VALIDATOR_EXECUTION_V1",
+      "baseFormalSliceName": "PL_GPL_MA_FOUNDATION_CONTRACT_SCHEMA_VALIDATOR_V1",
+      "boundedRepairIterationsUsed": 2,
+      "purpose": "EVIDENCE_PROVENANCE_CLOSEOUT_ONLY"
+    },
+    "finalLiveValidator": {
+      "mode": "POST_FINALIZATION_ACCEPTANCE_READBACK",
+      "commandRef": "FINAL_LIVE_VALIDATOR",
+      "command": "node tools/gpl-ma/validate-foundation.mjs --evidence=docs/gpl-ma/PL_GPL_MA_FOUNDATION_EXECUTION_EVIDENCE_V1.json",
+      "embeddedCommandRecord": false,
+      "result": "PASS",
+      "readbackTarget": "SELF_ADDRESSED_EVIDENCE_AFTER_FINALIZATION",
+      "readbackOutputDigest": "727a8859578bfc81496e8b006859a12a466a4313d6ce5e199e0771e146c5d606",
+      "readbackErrorDigest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+  },
+  "acceptanceRecord": {
+    "recordVersion": 1,
+    "acceptanceArtifactWriterId": "CODEX_B_COORDINATOR",
+    "acceptanceDecisionAuthorityId": "PM_READ_ONLY_REVIEW",
+    "formalAcceptanceDecision": "PENDING_PM_READ_ONLY_REVIEW",
+    "evidenceDigest": "0f945d5bfbb22dee44f00e9f826c5531c929eaa3f0f28a357ea50222cc503ee4",
+    "decisionScope": "READ_ONLY_PM_ACCEPTANCE",
+    "selfApprovalPrevented": true,
+    "decision": null
+  },
+  "stopConditions": [
+    {
+      "conditionId": "REPO_IDENTITY_MISMATCH",
+      "category": "REPO_IDENTITY",
+      "triggered": false,
+      "terminalResult": "NOT_APPLICABLE",
+      "requiredStopState": "CONTINUE",
+      "scope": "CURRENT_SLICE"
+    },
+    {
+      "conditionId": "WRITER_CONFLICT",
+      "category": "WRITER_CONFLICT",
+      "triggered": false,
+      "terminalResult": "NOT_APPLICABLE",
+      "requiredStopState": "CONTINUE",
+      "scope": "CURRENT_SLICE"
+    },
+    {
+      "conditionId": "SCOPE_EXPANSION_REQUIRED",
+      "category": "SCOPE",
+      "triggered": false,
+      "terminalResult": "NOT_APPLICABLE",
+      "requiredStopState": "CONTINUE",
+      "scope": "CURRENT_SLICE"
+    }
+  ],
+  "provenance": {
+    "contractVersion": "PL_GPL_MA_FOUNDATION_CONTRACT_V1",
+    "schemaSetVersion": 1,
+    "historicalArtifactsImmutable": true
+  }
+}

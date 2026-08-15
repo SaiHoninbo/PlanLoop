@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "source-identity.schema.json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["identityVersion", "canonicalPath", "gitRoot", "branch", "head", "remote", "worktreeMode", "gitStatusDigest", "snapshotDigest", "snapshotAlgorithm", "dirtyFiles", "dirtyFileContentHashes", "volatileAdvisoryRuntimeCache", "commandRecords"],
+  "properties": {
+    "identityVersion": {"type": "integer", "const": 1},
+    "canonicalPath": {"type": "string", "const": "/Users/md/Antigravity MD/PlanLoop"},
+    "gitRoot": {"type": "string", "const": "/Users/md/Antigravity MD/PlanLoop"},
+    "branch": {"type": "string", "const": "main"},
+    "head": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+    "remote": {"type": "string", "const": "https://github.com/SaiHoninbo/PlanLoop.git"},
+    "worktreeMode": {"type": "string", "enum": ["CLEAN_WORKTREE", "DIRTY_WORKTREE_WITH_CONTENT_ADDRESSED_SNAPSHOT"]},
+    "gitStatusDigest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "snapshotDigest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "snapshotAlgorithm": {"type": "string", "const": "SHA256_CANONICAL_REPO_IDENTITY_AND_DIRTY_FILE_CONTENT_MANIFEST_V1"},
+    "dirtyFiles": {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["status", "path"], "properties": {"status": {"type": "string"}, "path": {"type": "string"}}}},
+    "dirtyFileContentHashes": {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["status", "path", "sha256"], "properties": {"status": {"type": "string"}, "path": {"type": "string"}, "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}}}},
+    "volatileAdvisoryRuntimeCache": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["classification", "sourceAuthority", "buildInput", "governanceAuthority", "contentHashStabilityRequired", "exactEntries", "statusRequirement", "artifactPath", "artifactCommitField", "graphPath"],
+      "properties": {
+        "classification": {"type": "string", "const": "VOLATILE_ADVISORY_RUNTIME_CACHE"},
+        "sourceAuthority": {"type": "boolean", "const": false},
+        "buildInput": {"type": "boolean", "const": false},
+        "governanceAuthority": {"type": "boolean", "const": false},
+        "contentHashStabilityRequired": {"type": "boolean", "const": false},
+        "exactEntries": {"type": "array", "const": [".codebase-memory/.gitattributes", ".codebase-memory/artifact.json", ".codebase-memory/graph.db.zst"]},
+        "statusRequirement": {"type": "string", "const": "UNTRACKED_UNSTAGED"},
+        "artifactPath": {"type": "string", "const": ".codebase-memory/artifact.json"},
+        "artifactCommitField": {"type": "string", "const": "commit"},
+        "graphPath": {"type": "string", "const": ".codebase-memory/graph.db.zst"}
+      }
+    },
+    "writerSignals": {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["path", "state", "liveness"], "properties": {"path": {"type": "string"}, "state": {"type": "string"}, "liveness": {"type": "string"}}}},
+    "commandRecords": {"type": "array", "minItems": 1, "items": {"type": "object", "additionalProperties": false, "required": ["commandRef", "command", "cwd", "exitCode", "startedAt", "completedAt", "stdoutDigest", "stderrDigest"], "properties": {"commandRef": {"type": "string", "minLength": 1}, "command": {"type": "string", "minLength": 1}, "cwd": {"type": "string", "minLength": 1}, "exitCode": {"type": "integer"}, "startedAt": {"type": "string", "format": "date-time"}, "completedAt": {"type": "string", "format": "date-time"}, "stdoutDigest": {"type": "string", "pattern": "^[0-9a-f]{64}$"}, "stderrDigest": {"type": "string", "pattern": "^[0-9a-f]{64}$"}}}}
+  }
+}

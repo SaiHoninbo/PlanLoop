@@ -15,6 +15,7 @@ export interface ComposerSelection {
   end?: number;
   range?: Range;
 }
+
 export interface ClipboardContent {
   text: string;
   html?: string;
@@ -140,7 +141,13 @@ function setNativeValue(composer: HTMLTextAreaElement | HTMLInputElement, value:
 }
 
 function dispatchComposerInput(composer: HTMLElement, prompt: string): void {
-  composer.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: prompt }));
+  const view = composer.ownerDocument.defaultView;
+  const InputEventCtor = view?.InputEvent ?? globalThis.InputEvent;
+  if (typeof InputEventCtor === "function") {
+    composer.dispatchEvent(new InputEventCtor("input", { bubbles: true, inputType: "insertText", data: prompt }));
+  } else {
+    composer.dispatchEvent(new Event("input", { bubbles: true }));
+  }
 }
 
 function dispatchBeforeInput(composer: HTMLElement, text: string, inputType: string): boolean {
@@ -173,6 +180,141 @@ function dispatchPasteInput(composer: HTMLElement, text: string): void {
   } else {
     composer.dispatchEvent(new Event("input", { bubbles: true }));
   }
+}
+
+function insertFormattedText(document: Document, range: Range, text: string): Range {
+  range.deleteContents();
+  const fragment = document.createDocumentFragment();
+  const lines = text.replace(/\r\n?/g, "\n").split("\n");
+  lines.forEach((line, index) => {
+    if (line) fragment.append(document.createTextNode(line));
+    if (index < lines.length - 1) fragment.append(document.createElement("br"));
+  });
+  const marker = document.createElement("span");
+  marker.dataset.planloopPasteCaret = "true";
+  marker.hidden = true;
+  fragment.append(marker);
+  range.insertNode(fragment);
+  const markerParent = marker.parentNode;
+  const nextRange = document.createRange();
+  if (markerParent) {
+    nextRange.setStart(markerParent, [...markerParent.childNodes].indexOf(marker));
+    nextRange.collapse(true);
+    marker.remove();
+  } else {
+    nextRange.selectNodeContents(range.commonAncestorContainer instanceof Element
+      ? range.commonAncestorContainer
+      : range.commonAncestorContainer.parentElement ?? document.body);
+    nextRange.collapse(false);
+  }
+  return nextRange;
+}
+
+const CLIPBOARD_HTML_TAGS = new Set([
+  "A", "B", "BLOCKQUOTE", "BR", "CODE", "DEL", "DIV", "EM", "H1", "H2", "H3", "H4", "H5", "H6",
+  "I", "LI", "OL", "P", "PRE", "S", "SPAN", "STRONG", "U", "UL",
+]);
+const CLIPBOARD_HTML_BLOCKED_TAGS = new Set(["EMBED", "IFRAME", "LINK", "META", "OBJECT", "SCRIPT", "STYLE"]);
+const CLIPBOARD_HTML_ATTRIBUTES = new Set(["class", "dir", "lang", "title"]);
+
+/**
+ * Keeps semantic formatting such as pre/code blocks while removing active or
+ * externally loading content before it reaches the ChatGPT composer.
+ */
+function sanitizeClipboardHtml(document: Document, html: string): DocumentFragment | null {
+  const view = document.defaultView;
+  const Parser = view?.DOMParser ?? globalThis.DOMParser;
+  if (typeof Parser !== "function") return null;
+
+  const parsed = new Parser().parseFromString(html, "text/html");
+  const body = parsed.body;
+  if (!body) return null;
+  const fragment = document.createDocumentFragment();
+  const appendNode = (node: Node, parent: DocumentFragment | Element): void => {
+    if (node.nodeType === Node.TEXT_NODE) {
+      parent.append(document.createTextNode(node.nodeValue ?? ""));
+      return;
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) return;
+    const element = node as Element;
+    if (CLIPBOARD_HTML_BLOCKED_TAGS.has(element.tagName)) return;
+    if (!CLIPBOARD_HTML_TAGS.has(element.tagName)) {
+      // Preserve readable text from unknown inline wrappers, but never copy
+      // their attributes or executable descendants.
+      [...node.childNodes].forEach(child => appendNode(child, parent));
+      return;
+    }
+    const clone = document.createElement(element.tagName.toLowerCase());
+    for (const attribute of [...element.attributes]) {
+      if (CLIPBOARD_HTML_ATTRIBUTES.has(attribute.name.toLowerCase())) {
+        clone.setAttribute(attribute.name, attribute.value);
+      }
+    }
+    parent.append(clone);
+    [...element.childNodes].forEach(child => appendNode(child, clone));
+  };
+  [...body.childNodes].forEach(node => appendNode(node, fragment));
+  return fragment.childNodes.length > 0 ? fragment : null;
+}
+
+function insertClipboardHtml(document: Document, range: Range, html: string): Range | null {
+  const fragment = sanitizeClipboardHtml(document, html);
+  if (!fragment) return null;
+  range.deleteContents();
+  const marker = document.createElement("span");
+  marker.dataset.planloopPasteCaret = "true";
+  marker.hidden = true;
+  fragment.append(marker);
+  range.insertNode(fragment);
+  const markerParent = marker.parentNode;
+  const nextRange = document.createRange();
+  if (!markerParent) return null;
+  nextRange.setStart(markerParent, [...markerParent.childNodes].indexOf(marker));
+  nextRange.collapse(true);
+  marker.remove();
+  return nextRange;
+}
+
+/** Inserts clipboard text using native newlines for textareas and visible breaks for contenteditables. */
+export function pasteComposer(
+  document: Document,
+  text: string,
+  savedSelection?: ComposerSelection | null,
+  html?: string,
+): boolean {
+  const composer = activeComposer(document);
+  if (!composer || ("disabled" in composer && Boolean((composer as HTMLInputElement).disabled))) return false;
+  if (!dispatchBeforePasteInput(composer, text)) return false;
+
+  const selection = savedSelection?.composer === composer ? savedSelection : captureComposerSelection(document);
+  if (isTextComposer(composer)) {
+    const value = composer.value;
+    const start = Math.max(0, Math.min(value.length, selection?.start ?? (
+      document.activeElement === composer ? composer.selectionStart ?? value.length : value.length
+    )));
+    const end = Math.max(start, Math.min(value.length, selection?.end ?? (
+      document.activeElement === composer ? composer.selectionEnd ?? start : start
+    )));
+    setNativeValue(composer, `${value.slice(0, start)}${text}${value.slice(end)}`);
+    composer.focus();
+    composer.setSelectionRange(start + text.length, start + text.length);
+    dispatchPasteInput(composer, text);
+    return true;
+  }
+  if (!composer.isContentEditable) return false;
+
+  const savedRange = selection?.range && composer.contains(selection.range.commonAncestorContainer)
+    ? selection.range.cloneRange()
+    : null;
+  const appendRange = document.createRange();
+  const nextRange = savedRange ?? (appendRange.selectNodeContents(composer), appendRange.collapse(false), appendRange);
+  const finalRange = html ? insertClipboardHtml(document, nextRange, html) ?? insertFormattedText(document, nextRange, text) : insertFormattedText(document, nextRange, text);
+  composer.focus();
+  const currentSelection = document.getSelection();
+  currentSelection?.removeAllRanges();
+  currentSelection?.addRange(finalRange);
+  dispatchPasteInput(composer, text);
+  return true;
 }
 
 export function fillComposer(document: Document, prompt: string, savedSelection?: ComposerSelection | null): boolean {
@@ -219,133 +361,6 @@ export function fillComposer(document: Document, prompt: string, savedSelection?
   }
 
   dispatchComposerInput(composer, prompt);
-  return true;
-}
-
-function insertFormattedText(document: Document, range: Range, text: string): Range {
-  range.deleteContents();
-  const fragment = document.createDocumentFragment();
-  const lines = text.replace(/\r\n?/g, "\n").split("\n");
-  lines.forEach((line, index) => {
-    if (line) fragment.append(document.createTextNode(line));
-    if (index < lines.length - 1) fragment.append(document.createElement("br"));
-  });
-  const marker = document.createElement("span");
-  marker.dataset.planloopPasteCaret = "true";
-  marker.hidden = true;
-  fragment.append(marker);
-  range.insertNode(fragment);
-  const markerParent = marker.parentNode;
-  const nextRange = document.createRange();
-  if (markerParent) {
-    nextRange.setStart(markerParent, [...markerParent.childNodes].indexOf(marker));
-    nextRange.collapse(true);
-    marker.remove();
-  } else {
-    nextRange.selectNodeContents(range.commonAncestorContainer instanceof Element
-      ? range.commonAncestorContainer
-      : range.commonAncestorContainer.parentElement ?? document.body);
-    nextRange.collapse(false);
-  }
-  return nextRange;
-}
-
-const CLIPBOARD_HTML_TAGS = new Set([
-  "A", "B", "BLOCKQUOTE", "BR", "CODE", "DEL", "DIV", "EM", "H1", "H2", "H3", "H4", "H5", "H6",
-  "I", "LI", "OL", "P", "PRE", "S", "SPAN", "STRONG", "U", "UL",
-]);
-const CLIPBOARD_HTML_BLOCKED_TAGS = new Set(["EMBED", "IFRAME", "LINK", "META", "OBJECT", "SCRIPT", "STYLE"]);
-const CLIPBOARD_HTML_ATTRIBUTES = new Set(["class", "dir", "lang", "title"]);
-
-function sanitizeClipboardHtml(document: Document, html: string): DocumentFragment | null {
-  const view = document.defaultView;
-  const Parser = view?.DOMParser ?? globalThis.DOMParser;
-  if (typeof Parser !== "function") return null;
-  const parsed = new Parser().parseFromString(html, "text/html");
-  const body = parsed.body;
-  if (!body) return null;
-  const fragment = document.createDocumentFragment();
-  const appendNode = (node: Node, parent: DocumentFragment | Element): void => {
-    if (node.nodeType === Node.TEXT_NODE) {
-      parent.append(document.createTextNode(node.nodeValue ?? ""));
-      return;
-    }
-    if (node.nodeType !== Node.ELEMENT_NODE) return;
-    const element = node as Element;
-    if (CLIPBOARD_HTML_BLOCKED_TAGS.has(element.tagName)) return;
-    if (!CLIPBOARD_HTML_TAGS.has(element.tagName)) {
-      [...node.childNodes].forEach(child => appendNode(child, parent));
-      return;
-    }
-    const clone = document.createElement(element.tagName.toLowerCase());
-    for (const attribute of [...element.attributes]) {
-      if (CLIPBOARD_HTML_ATTRIBUTES.has(attribute.name.toLowerCase())) {
-        clone.setAttribute(attribute.name, attribute.value);
-      }
-    }
-    parent.append(clone);
-    [...element.childNodes].forEach(child => appendNode(child, clone));
-  };
-  [...body.childNodes].forEach(node => appendNode(node, fragment));
-  return fragment.childNodes.length > 0 ? fragment : null;
-}
-
-function insertClipboardHtml(document: Document, range: Range, html: string): Range | null {
-  const fragment = sanitizeClipboardHtml(document, html);
-  if (!fragment) return null;
-  range.deleteContents();
-  const marker = document.createElement("span");
-  marker.dataset.planloopPasteCaret = "true";
-  marker.hidden = true;
-  fragment.append(marker);
-  range.insertNode(fragment);
-  const markerParent = marker.parentNode;
-  if (!markerParent) return null;
-  const nextRange = document.createRange();
-  nextRange.setStart(markerParent, [...markerParent.childNodes].indexOf(marker));
-  nextRange.collapse(true);
-  marker.remove();
-  return nextRange;
-}
-
-export function pasteComposer(
-  document: Document,
-  text: string,
-  savedSelection?: ComposerSelection | null,
-  html?: string,
-): boolean {
-  const composer = activeComposer(document);
-  if (!composer || ("disabled" in composer && Boolean((composer as HTMLInputElement).disabled))) return false;
-  if (!dispatchBeforePasteInput(composer, text)) return false;
-  const selection = savedSelection?.composer === composer ? savedSelection : captureComposerSelection(document);
-  if (isTextComposer(composer)) {
-    const value = composer.value;
-    const start = Math.max(0, Math.min(value.length, selection?.start ?? (
-      document.activeElement === composer ? composer.selectionStart ?? value.length : value.length
-    )));
-    const end = Math.max(start, Math.min(value.length, selection?.end ?? (
-      document.activeElement === composer ? composer.selectionEnd ?? start : start
-    )));
-    setNativeValue(composer, `${value.slice(0, start)}${text}${value.slice(end)}`);
-    composer.focus();
-    composer.setSelectionRange(start + text.length, start + text.length);
-    dispatchPasteInput(composer, text);
-    return true;
-  }
-  if (!composer.isContentEditable) return false;
-  const savedRange = selection?.range && composer.contains(selection.range.commonAncestorContainer)
-    ? selection.range.cloneRange()
-    : null;
-  const appendRange = document.createRange();
-  const nextRange = savedRange ?? (appendRange.selectNodeContents(composer), appendRange.collapse(false), appendRange);
-  const finalRange = html
-    ? insertClipboardHtml(document, nextRange, html) ?? insertFormattedText(document, nextRange, text)
-    : insertFormattedText(document, nextRange, text);
-  composer.focus();
-  const currentSelection = document.getSelection();
-  currentSelection?.removeAllRanges();
-  currentSelection?.addRange(finalRange);
-  dispatchPasteInput(composer, text);
   return true;
 }
 
@@ -452,10 +467,36 @@ function createModeButton(
     button.title = "等待目前回答完成";
     button.dataset.disabledReason = "streaming";
   }
+  let sendInFlight = false;
+  let sendBlockedUntil = 0;
   button.addEventListener("pointerdown", onBeforeInteraction);
   button.addEventListener("click", () => {
-    if (button.disabled) return;
-    deliverCommandFeedback(onCommand(getAction(action.id) ?? action, mode, consumeSelection()), onCommandFeedback);
+    if (button.disabled || (mode === "send" && (sendInFlight || Date.now() < sendBlockedUntil))) return;
+    const command = () => onCommand(getAction(action.id) ?? action, mode, consumeSelection());
+    if (mode !== "send") {
+      deliverCommandFeedback(command(), onCommandFeedback);
+      return;
+    }
+    sendInFlight = true;
+    sendBlockedUntil = Date.now() + SEND_DEDUPE_WINDOW_MS;
+    button.disabled = true;
+    void Promise.resolve(command())
+      .then(result => onCommandFeedback?.(result))
+      .catch(() => onCommandFeedback?.({ status: "BLOCKED", reason: "SEND_UNAVAILABLE" }))
+      .finally(() => {
+        const release = (): void => {
+          sendInFlight = false;
+          if (button.dataset.disabledReason !== "streaming") button.disabled = false;
+        };
+        const remaining = sendBlockedUntil - Date.now();
+        if (remaining > 0) {
+          const view = button.ownerDocument.defaultView;
+          if (view) view.setTimeout(release, remaining);
+          else setTimeout(release, remaining);
+        } else {
+          release();
+        }
+      });
   });
   return button;
 }
@@ -610,7 +651,8 @@ function createToolbar(
       event.stopPropagation();
       callbacks.onBeforeInteraction();
       const currentAction = callbacks.getAction(action.id) ?? action;
-      deliverCommandFeedback(callbacks.onCommand(currentAction, "fill", callbacks.consumeSelection()), callbacks.onCommandFeedback);
+      const result = callbacks.onCommand(currentAction, "fill", callbacks.consumeSelection());
+      deliverCommandFeedback(result, callbacks.onCommandFeedback);
     });
 
     const sendButton = createModeButton(
@@ -725,6 +767,11 @@ export function createQuickActionUi(
   let activeMessage: HTMLElement | null = null;
   let hidden = false;
   const isInsidePin = (target: EventTarget | null): boolean => target instanceof Node && (target === pin || pin.contains(target));
+  const isInsideActiveMessageShell = (target: EventTarget | null): boolean => {
+    if (!(target instanceof Node) || !activeMessage) return false;
+    const shell = activeMessage.parentElement;
+    return Boolean(shell && shell !== root && shell.contains(target));
+  };
 
   const hidePin = (): void => {
     activeMessage = null;
@@ -744,7 +791,7 @@ export function createQuickActionUi(
       const rect = activeMessage.getBoundingClientRect();
       pin.disabled = false;
       pin.style.left = `${Math.max(8, Math.min((document.defaultView?.innerWidth ?? window.innerWidth) - 100, rect.right - 88))}px`;
-      pin.style.top = `${Math.max(8, rect.top + 8)}px`;
+      pin.style.top = `${Math.max(8, rect.top - 40)}px`;
       pin.hidden = false;
       hidden = false;
     }) as FrameRequestCallback;
@@ -790,22 +837,22 @@ export function createQuickActionUi(
   const onPointerOver = (event: PointerEvent): void => {
     const message = assistantMessageFromTarget(event.target, root);
     if (message) updatePin(message);
-    else hidePin();
+    else if (!isInsideActiveMessageShell(event.target)) hidePin();
   };
   const onPointerOut = (event: PointerEvent): void => {
     const message = assistantMessageFromTarget(event.target, root);
     const nextTarget = event.relatedTarget;
-    if (message && !(nextTarget instanceof Node && message.contains(nextTarget)) && !isInsidePin(nextTarget)) hidePin();
+    if (message && !(nextTarget instanceof Node && message.contains(nextTarget)) && !isInsidePin(nextTarget) && !isInsideActiveMessageShell(nextTarget)) hidePin();
   };
   const onFocusIn = (event: FocusEvent): void => {
     const message = assistantMessageFromTarget(event.target, root);
     if (message) updatePin(message);
-    else hidePin();
+    else if (!isInsideActiveMessageShell(event.target)) hidePin();
   };
   const onFocusOut = (event: FocusEvent): void => {
     const message = assistantMessageFromTarget(event.target, root);
     const nextTarget = event.relatedTarget;
-    if (message && !(nextTarget instanceof Node && message.contains(nextTarget)) && !isInsidePin(nextTarget)) hidePin();
+    if (message && !(nextTarget instanceof Node && message.contains(nextTarget)) && !isInsidePin(nextTarget) && !isInsideActiveMessageShell(nextTarget)) hidePin();
   };
   const onScroll = (): void => {
     if (activeMessage && !hidden) recalculatePin();

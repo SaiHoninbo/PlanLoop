@@ -17,9 +17,11 @@ import {
   isDeniedRelativePath,
   normalizeRelativePath,
   parseScopedPath,
+  requireRepositoryAlias,
   resolveScopedPath,
   toErrorEnvelope,
   truncateText,
+  ripgrepDenyGlobArgs,
 } from "../policy.js";
 import type {
   SearchMatchRecord,
@@ -28,6 +30,7 @@ import type {
 } from "../types.js";
 
 const searchTextInputSchema = z.object({
+  repository_alias: z.string().optional(),
   query: z.string(),
   relative_path: z.string().optional().default(""),
 });
@@ -53,6 +56,16 @@ const searchTextOutputSchema = z.object({
   }),
 });
 
+const SEARCH_DEADLINE_MS = 5_000;
+const SEARCH_KILL_GRACE_MS = 250;
+const FALLBACK_MAX_VISITED_ENTRIES = 10_000;
+const FALLBACK_MAX_DEPTH = 32;
+
+interface FallbackSearchBudget {
+  visitedEntries: number;
+  deadlineAt: number;
+}
+
 function validateQuery(query: string, context: PolicyContext): string {
   const trimmed = query.trim();
   if (trimmed.length === 0) {
@@ -67,14 +80,6 @@ function validateQuery(query: string, context: PolicyContext): string {
   }
 
   return trimmed;
-}
-
-async function commandExists(command: string): Promise<boolean> {
-  return new Promise(resolve => {
-    const child = spawn("which", [command]);
-    child.on("close", code => resolve(code === 0));
-    child.on("error", () => resolve(false));
-  });
 }
 
 function parseRgOutput(stdout: string): SearchMatchRecord[] {
@@ -183,8 +188,8 @@ async function runRipgrep(
   state: ToolState,
   root: RootPolicyContext,
 ): Promise<SearchMatchRecord[] | null> {
-  const hasRg = await commandExists("rg");
-  if (!hasRg) {
+  const executablePath = context.searchEngine.executablePath;
+  if (context.searchEngine.kind !== "ripgrep" || !executablePath) {
     state.warnings.push({
       code: "rg_unavailable",
       message: "ripgrep not found; using filesystem fallback search.",
@@ -201,57 +206,94 @@ async function runRipgrep(
     String(context.config.maxSearchResults),
     "--max-filesize",
     formatRipgrepMaxFilesize(context.config.maxFileBytes),
-    "--glob",
-    "!.env",
-    "--glob",
-    "!.env.*",
-    "--glob",
-    "!*.pem",
-    "--glob",
-    "!*.key",
-    "--glob",
-    "!id_rsa",
-    "--glob",
-    "!.git",
-    "--glob",
-    "!.git/**",
-    "--glob",
-    "!node_modules",
-    "--glob",
-    "!node_modules/**",
-    "--glob",
-    "!dist",
-    "--glob",
-    "!dist/**",
-    "--glob",
-    "!build",
-    "--glob",
-    "!build/**",
-    "--glob",
-    "!.next",
-    "--glob",
-    "!.next/**",
+    ...ripgrepDenyGlobArgs(),
     query,
     scopeRealPathForRipgrep(scope, root),
   ];
 
   return new Promise((resolve, reject) => {
-    const child = spawn("rg", args, { stdio: ["ignore", "pipe", "pipe"] });
-    let stdout = "";
+    const child = spawn(executablePath, args, {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const capturedLines: string[] = [];
+    const captureByteLimit = Math.max(context.config.maxStructuredContentBytes * 2, 8_192);
+    let capturedBytes = 0;
+    let pending = "";
     let stderr = "";
+    let terminatedForBudget = false;
+    let terminatedForTimeout = false;
+    let killTimer: NodeJS.Timeout | undefined;
+
+    const deadlineTimer = setTimeout(() => {
+      if (terminatedForBudget || terminatedForTimeout) return;
+      terminatedForTimeout = true;
+      state.truncated = true;
+      state.warnings.push({
+        code: "search_timeout",
+        message: `Search stopped after the ${SEARCH_DEADLINE_MS}ms request deadline.`,
+      });
+      child.kill("SIGTERM");
+      killTimer = setTimeout(() => child.kill("SIGKILL"), SEARCH_KILL_GRACE_MS);
+    }, SEARCH_DEADLINE_MS);
+
+    const markTruncated = () => {
+      if (!state.warnings.some(warning => warning.code === "max_search_results")) {
+        state.warnings.push({
+          code: "max_search_results",
+          message: `Search capped at ${context.config.maxSearchResults} results.`,
+        });
+      }
+      state.truncated = true;
+    };
+
+    const stopForBudget = () => {
+      if (terminatedForBudget) return;
+      terminatedForBudget = true;
+      markTruncated();
+      child.kill("SIGTERM");
+    };
+
+    const acceptLine = (line: string) => {
+      if (!line) return;
+      const lineBytes = Buffer.byteLength(line, "utf8") + 1;
+      if (capturedLines.length >= context.config.maxSearchResults || capturedBytes + lineBytes > captureByteLimit) {
+        stopForBudget();
+        return;
+      }
+      capturedLines.push(line);
+      capturedBytes += lineBytes;
+      if (capturedLines.length >= context.config.maxSearchResults) stopForBudget();
+    };
 
     child.stdout.on("data", chunk => {
-      stdout += chunk.toString("utf8");
+      if (terminatedForBudget) return;
+      pending += chunk.toString("utf8");
+      const lines = pending.split("\n");
+      pending = lines.pop() ?? "";
+      for (const line of lines) {
+        acceptLine(line);
+        if (terminatedForBudget) break;
+      }
+      if (Buffer.byteLength(pending, "utf8") > captureByteLimit) stopForBudget();
     });
 
     child.stderr.on("data", chunk => {
-      stderr += chunk.toString("utf8");
+      if (Buffer.byteLength(stderr, "utf8") < 8_192) {
+        stderr += chunk.toString("utf8").slice(0, 8_192 - Buffer.byteLength(stderr, "utf8"));
+      }
     });
 
-    child.on("error", reject);
+    child.on("error", error => {
+      clearTimeout(deadlineTimer);
+      if (killTimer) clearTimeout(killTimer);
+      reject(error);
+    });
     child.on("close", code => {
-      if (code === 0 || code === 1) {
-        const matches = parseRgOutput(stdout).map(match => ({
+      clearTimeout(deadlineTimer);
+      if (killTimer) clearTimeout(killTimer);
+      if (!terminatedForBudget && pending) acceptLine(pending);
+      if (code === 0 || code === 1 || terminatedForBudget || terminatedForTimeout) {
+        const matches = parseRgOutput(capturedLines.join("\n")).map(match => ({
           ...match,
           path: formatScopedPath(context, root.alias, (() => {
             const absoluteMatchPath = path.isAbsolute(match.path)
@@ -281,13 +323,34 @@ async function fallbackSearchDirectory(
   query: string,
   state: ToolState,
   matches: SearchMatchRecord[],
+  budget: FallbackSearchBudget,
+  depth: number,
 ): Promise<void> {
   if (matches.length >= context.config.maxSearchResults) {
     return;
   }
 
-  const entries = await fs.readdir(directory, { withFileTypes: true });
-  for (const entry of entries) {
+  if (depth > FALLBACK_MAX_DEPTH || Date.now() >= budget.deadlineAt || budget.visitedEntries >= FALLBACK_MAX_VISITED_ENTRIES) {
+    state.truncated = true;
+    if (!state.warnings.some(warning => warning.code === "search_work_budget")) {
+      state.warnings.push({
+        code: "search_work_budget",
+        message: "Filesystem fallback search stopped at its bounded traversal budget.",
+      });
+    }
+    return;
+  }
+
+  const entries = await fs.opendir(directory);
+  for await (const entry of entries) {
+    budget.visitedEntries += 1;
+    if (Date.now() >= budget.deadlineAt || budget.visitedEntries > FALLBACK_MAX_VISITED_ENTRIES) {
+      state.truncated = true;
+      if (!state.warnings.some(warning => warning.code === "search_work_budget")) {
+        state.warnings.push({ code: "search_work_budget", message: "Filesystem fallback search stopped at its bounded traversal budget." });
+      }
+      return;
+    }
     if (matches.length >= context.config.maxSearchResults) {
       state.truncated = true;
       state.warnings.push({
@@ -299,7 +362,7 @@ async function fallbackSearchDirectory(
 
     const absolutePath = path.join(directory, entry.name);
     const relativePath = path
-      .relative(root.rootPath, absolutePath)
+      .relative(root.rootRealPath, absolutePath)
       .replaceAll(path.sep, "/");
 
     if (isDeniedRelativePath(context, relativePath)) {
@@ -319,7 +382,7 @@ async function fallbackSearchDirectory(
     }
 
     if (entry.isDirectory()) {
-      await fallbackSearchDirectory(absolutePath, context, root, query, state, matches);
+      await fallbackSearchDirectory(absolutePath, context, root, query, state, matches, budget, depth + 1);
       continue;
     }
 
@@ -373,7 +436,7 @@ async function fallbackSearch(
 
   if (scope.stat.isFile()) {
     const relativePath = path
-      .relative(root.rootPath, scope.absolutePath)
+      .relative(root.rootRealPath, scope.realPath)
       .replaceAll(path.sep, "/");
     if (!isDeniedRelativePath(context, relativePath) && scope.stat.size <= context.config.maxFileBytes) {
       const buffer = await fs.readFile(scope.realPath);
@@ -395,7 +458,16 @@ async function fallbackSearch(
     return matches.slice(0, context.config.maxSearchResults);
   }
 
-  await fallbackSearchDirectory(scope.realPath, context, root, query, state, matches);
+  await fallbackSearchDirectory(
+    scope.realPath,
+    context,
+    root,
+    query,
+    state,
+    matches,
+    { visitedEntries: 0, deadlineAt: Date.now() + SEARCH_DEADLINE_MS },
+    0,
+  );
   return matches;
 }
 
@@ -407,10 +479,11 @@ export function registerSearchTextTool(server: McpServer, context: PolicyContext
       inputSchema: searchTextInputSchema,
       outputSchema: searchTextOutputSchema,
     },
-    async ({ query, relative_path }) => {
+    async ({ repository_alias, query, relative_path }) => {
       const state = createToolState();
 
       try {
+        requireRepositoryAlias(context, repository_alias);
         const normalizedQuery = validateQuery(query, context);
         const rawScope = relative_path ?? "";
         const scopeInput = normalizeRelativePath(rawScope);

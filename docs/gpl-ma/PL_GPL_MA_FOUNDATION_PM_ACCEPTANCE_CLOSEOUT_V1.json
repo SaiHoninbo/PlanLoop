@@ -1,0 +1,16 @@
+{
+  "artifactType": "PL_GPL_MA_FOUNDATION_PM_ACCEPTANCE_CLOSEOUT",
+  "artifactVersion": 1,
+  "recordVersion": 1,
+  "goalId": "PL_GPL_MA_FOUNDATION",
+  "baseFormalSlice": "PL_GPL_MA_FOUNDATION_CONTRACT_SCHEMA_VALIDATOR_V1",
+  "closeoutFormalSlice": "PL_GPL_MA_FOUNDATION_FINAL_EVIDENCE_PROVENANCE_CLOSEOUT_V1",
+  "formalAcceptanceDecision": "PM_ACCEPTED",
+  "acceptanceDecisionAuthorityId": "PM_READ_ONLY_REVIEW",
+  "acceptanceArtifactWriterId": "CODEX_B_COORDINATOR",
+  "evidenceDigest": "f3b2ac7b90978a41c7a6db5b91ca9916a54dafb6ef2096924f6362bdcd82626c",
+  "decisionScope": "READ_ONLY_PM_ACCEPTANCE",
+  "selfApprovalPrevented": true,
+  "resultingState": "CLOSED_PASS_LOCAL_PENDING_COMMIT",
+  "decision": null
+}

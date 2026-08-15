@@ -5,7 +5,7 @@ set -euo pipefail
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/runtime-common.sh"
 
 ROOT_PATH="${ROOT_PATH:-$HOME/mcp-test}"
-PORT="${PORT:-8787}"
+PORT="${PORT:-$LEGACY_LOCAL_PORT}"
 HOST="${HOST:-127.0.0.1}"
 FORCE_SERVER_RESTART=0
 
@@ -50,6 +50,12 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+if [[ "$PORT" == "$MANAGED_RUNTIME_PORT" ]]; then
+  echo "restart-tunnel.sh is legacy disposable-port tooling and cannot start or replace managed $MANAGED_RUNTIME_PORT." >&2
+  echo "Use PlanLoop Desktop managed startup with materialized Cloud authority." >&2
+  exit 1
+fi
+
 mkdir -p "$RUNTIME_DIR"
 
 health_url="http://$HOST:$PORT/health"
@@ -75,6 +81,18 @@ fi
 
 find_listener_pid() {
   lsof -tiTCP:"$PORT" -sTCP:LISTEN 2>/dev/null | head -n 1
+}
+
+listener_matches_owned_server() {
+  local listener_pid="$1"
+  local launchd_info
+
+  [[ -n "$listener_pid" ]] || return 1
+  launchd_info="$(launchctl print "gui/$(id -u)/$SERVER_LAUNCHD_LABEL" 2>/dev/null)" || return 1
+  grep -Fq -- "pid = $listener_pid" <<< "$launchd_info" || return 1
+  grep -Fq -- "$ROOT_DIR/dist/index.js" <<< "$launchd_info" || return 1
+  grep -Fq -- "$ROOT_PATH" <<< "$launchd_info" || return 1
+  grep -Fq -- $'--port\n\t\t'"$PORT" <<< "$launchd_info" || return 1
 }
 
 wait_for_health() {
@@ -111,22 +129,33 @@ ensure_build() {
 }
 
 restart_server_if_needed() {
-  if [[ "$FORCE_SERVER_RESTART" -eq 0 ]] && probe_health; then
-    echo "MCP server already healthy at $health_url"
-    return 0
+  local listener_pid
+  listener_pid="$(find_listener_pid || true)"
+
+  if probe_health; then
+    if listener_matches_owned_server "$listener_pid"; then
+      echo "MCP server already healthy at $health_url"
+      return 0
+    fi
+
+    echo "Port $PORT is responding, but the listener is not the expected PlanLoop server." >&2
+    echo "Refusing to treat a foreign MCP runtime as healthy." >&2
+    exit 1
+  fi
+
+  local listener_verified=0
+  if [[ -n "$listener_pid" ]]; then
+    if ! listener_matches_owned_server "$listener_pid"; then
+      echo "Port $PORT is already in use by pid $listener_pid, but it is not this repo's launchd server." >&2
+      echo "Refusing to kill a process without matching launchd, binary, root, and port identity." >&2
+      exit 1
+    fi
+    listener_verified=1
   fi
 
   stop_launchctl_job "$SERVER_LAUNCHD_LABEL" "$SERVER_PID_FILE" "MCP server"
 
-  local listener_pid
-  listener_pid="$(find_listener_pid || true)"
-  if [[ -n "$listener_pid" ]]; then
-    if [[ "$FORCE_SERVER_RESTART" -ne 1 ]]; then
-      echo "Port $PORT is already in use by pid $listener_pid, but /health is not responding." >&2
-      echo "Refusing to kill a process not started by this script. Re-run with --restart-server if you want to replace it." >&2
-      exit 1
-    fi
-
+  if [[ "$listener_verified" -eq 1 ]]; then
     kill "$listener_pid" >/dev/null 2>&1 || true
     for _ in {1..20}; do
       if ! kill -0 "$listener_pid" >/dev/null 2>&1; then
@@ -139,7 +168,7 @@ restart_server_if_needed() {
   ensure_build
 
   echo "Starting MCP server on $local_mcp_url"
-  submit_launchctl_job \
+  submit_mcp_server_job \
     "$SERVER_LAUNCHD_LABEL" \
     "$SERVER_LOG" \
     "$SERVER_LOG" \

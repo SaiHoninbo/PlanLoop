@@ -1,0 +1,24 @@
+{
+  "documentType": "review-skill",
+  "documentVersion": 1,
+  "skillId": "execution-package-review",
+  "skillVersion": "1.0.0",
+  "taskType": "EXECUTION_PACKAGE",
+  "purpose": "Resolve the review contract for bounded operation classes, paths, topology, evidence and stop conditions.",
+  "checks": [
+    {"checkId": "execution.authority", "description": "Inspect declared authority and keep approval decision separate from execution coordination.", "requiredEvidence": ["authority-boundary"]},
+    {"checkId": "execution.scope", "description": "Inspect exact allowed and forbidden operation classes and paths.", "requiredEvidence": ["execution-scope"]},
+    {"checkId": "execution.evidence", "description": "Inspect source identity, verification and evidence requirements.", "requiredEvidence": ["execution-evidence"]},
+    {"checkId": "execution.stop", "description": "Stop on scope expansion, writer overlap or missing authority.", "requiredEvidence": ["stop-state"]}
+  ],
+  "requiredEvidence": [
+    {"evidenceId": "authority-boundary", "description": "Authority role and decision separation summary."},
+    {"evidenceId": "execution-scope", "description": "Allowed and forbidden operation/path summary."},
+    {"evidenceId": "execution-evidence", "description": "Source identity and verification evidence contract."},
+    {"evidenceId": "stop-state", "description": "Explicit stop-condition assessment."}
+  ],
+  "capabilities": {"required": [{"capabilityId": "ripgrep", "purpose": "Read-only contract and scope discovery."}], "recommended": [{"capabilityId": "language_server", "purpose": "Type-aware impact inspection."}, {"capabilityId": "ast_grep", "purpose": "Read-only structural search; write mode is forbidden."}]},
+  "governanceRefs": [{"contractId": "PL_GPL_MA_FOUNDATION_CONTRACT_V1", "relativePath": "docs/gpl-ma/PL_GPL_MA_FOUNDATION_CONTRACT_V1.json", "schemaPaths": ["docs/gpl-ma/schemas/execution-package.schema.json", "docs/gpl-ma/schemas/agent-topology.schema.json", "docs/gpl-ma/schemas/source-identity.schema.json", "docs/gpl-ma/schemas/stop-condition.schema.json"]}],
+  "instructionsPath": "skills/execution-package-review/instructions.md",
+  "forbiddenOutputFields": ["safe_to_proceed", "execution_authorized", "human_approval", "formalAcceptanceDecision", "PM_ACCEPTED", "PM_REJECTED"]
+}

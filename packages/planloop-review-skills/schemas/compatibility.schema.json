@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://planloop.local/review-skills/compatibility.schema.json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["documentType", "documentVersion", "targets"],
+  "properties": {
+    "documentType": {"const": "compatibility"},
+    "documentVersion": {"const": 1},
+    "targets": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["package-api", "cli", "codex", "desktop", "web-gpt", "mcp", "plugin", "cloud"],
+      "properties": {
+        "package-api": {"const": "SUPPORTED"},
+        "cli": {"const": "SUPPORTED"},
+        "codex": {"const": "LOCAL_CONTRACT_COMPATIBLE"},
+        "desktop": {"const": "CLI_CONSUMER_ONLY"},
+        "web-gpt": {"const": "DEFERRED"},
+        "mcp": {"const": "DEFERRED"},
+        "plugin": {"const": "DEFERRED"},
+        "cloud": {"const": "OUT_OF_SCOPE"}
+      }
+    }
+  }
+}

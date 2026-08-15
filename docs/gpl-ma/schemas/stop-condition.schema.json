@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "stop-condition.schema.json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["conditionId", "category", "triggered", "terminalResult", "requiredStopState", "scope"],
+  "properties": {
+    "conditionId": {"type": "string", "minLength": 1},
+    "category": {"type": "string", "enum": ["REPO_IDENTITY", "WRITER_CONFLICT", "SCOPE", "AUTHORITY", "VALIDATION", "EXTERNAL_OPERATION", "HISTORICAL_IMMUTABILITY"]},
+    "triggered": {"type": "boolean"},
+    "terminalResult": {"type": "string", "enum": ["NOT_APPLICABLE", "BLOCKED", "NOT_REACHED"]},
+    "requiredStopState": {"type": "string", "enum": ["CONTINUE", "STOP_AND_REPORT", "STOP_REQUIRES_NEW_AUTHORIZATION"]},
+    "scope": {"type": "string", "enum": ["CURRENT_SLICE", "G1", "G2", "WORKCHAIN_A", "REPO"]},
+    "evidence": {"type": "string"}
+  }
+}

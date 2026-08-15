@@ -65,6 +65,22 @@ final class DesktopStore: ObservableObject {
 
     func startEverything() {
         identityLifecycleService.start(configuration: configuration)
+        startRuntimeAndTunnel()
+    }
+
+    func autoStartIfConfigured() {
+        guard DesktopStartupPolicy.shouldAutoStart(
+            configuration: configuration,
+            tokenConfigured: tunnelService.tokenConfigured,
+            runtimeAvailable: runtimeService.snapshot.state != .notInstalled,
+        ) else {
+            return
+        }
+
+        startRuntimeAndTunnel()
+    }
+
+    private func startRuntimeAndTunnel() {
         runtimeService.start(configuration: configuration)
         tunnelService.start(configuration: configuration)
     }

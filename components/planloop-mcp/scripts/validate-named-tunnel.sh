@@ -3,13 +3,11 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$ROOT_DIR/scripts/runtime-common.sh"
 CONFIG_PATH="${CLOUDFLARED_CONFIG:-$ROOT_DIR/cloudflared/config.yml}"
 TOKEN_PATH="${CLOUDFLARE_TUNNEL_TOKEN_FILE:-$ROOT_DIR/cloudflared/tunnel-token.txt}"
 
-if ! command -v cloudflared >/dev/null 2>&1; then
-  echo "Missing required command: cloudflared" >&2
-  exit 1
-fi
+CLOUDFLARED_BIN_PATH="$(find_cloudflared_bin)"
 
 TUNNEL_TOKEN="${CLOUDFLARE_TUNNEL_TOKEN:-}"
 if [[ -z "$TUNNEL_TOKEN" && -f "$TOKEN_PATH" ]]; then
@@ -28,4 +26,4 @@ if [[ ! -f "$CONFIG_PATH" ]]; then
   exit 1
 fi
 
-cloudflared tunnel --config "$CONFIG_PATH" ingress validate
+"$CLOUDFLARED_BIN_PATH" tunnel --config "$CONFIG_PATH" ingress validate

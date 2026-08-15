@@ -1,0 +1,75 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://planloop.local/review-skills/skill.schema.json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["documentType", "documentVersion", "skillId", "skillVersion", "taskType", "purpose", "checks", "requiredEvidence", "capabilities", "governanceRefs", "instructionsPath", "forbiddenOutputFields"],
+  "properties": {
+    "documentType": {"const": "review-skill"},
+    "documentVersion": {"const": 1},
+    "skillId": {"type": "string", "minLength": 1},
+    "skillVersion": {"type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"},
+    "taskType": {"enum": ["REPO_FIRST", "PLAN", "EXECUTION_PACKAGE", "ACCEPTANCE_CLOSEOUT", "GPL_MA"]},
+    "purpose": {"type": "string", "minLength": 1},
+    "checks": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["checkId", "description", "requiredEvidence"],
+        "properties": {
+          "checkId": {"type": "string", "minLength": 1},
+          "description": {"type": "string", "minLength": 1},
+          "requiredEvidence": {"type": "array", "items": {"type": "string", "minLength": 1}, "uniqueItems": true}
+        }
+      }
+    },
+    "requiredEvidence": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["evidenceId", "description"],
+        "properties": {
+          "evidenceId": {"type": "string", "minLength": 1},
+          "description": {"type": "string", "minLength": 1}
+        }
+      }
+    },
+    "capabilities": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["required", "recommended"],
+      "properties": {
+        "required": {"type": "array", "items": {"$ref": "#/$defs/capability"}, "uniqueItems": true},
+        "recommended": {"type": "array", "items": {"$ref": "#/$defs/capability"}, "uniqueItems": true}
+      }
+    },
+    "governanceRefs": {"type": "array", "items": {"$ref": "#/$defs/governanceRef"}, "uniqueItems": true},
+    "instructionsPath": {"type": "string", "minLength": 1},
+    "forbiddenOutputFields": {"type": "array", "items": {"type": "string", "minLength": 1}, "uniqueItems": true}
+  },
+  "$defs": {
+    "capability": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["capabilityId", "purpose"],
+      "properties": {
+        "capabilityId": {"type": "string", "minLength": 1},
+        "purpose": {"type": "string", "minLength": 1}
+      }
+    },
+    "governanceRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["contractId", "relativePath", "schemaPaths"],
+      "properties": {
+        "contractId": {"type": "string", "minLength": 1},
+        "relativePath": {"type": "string", "minLength": 1},
+        "schemaPaths": {"type": "array", "items": {"type": "string", "minLength": 1}, "uniqueItems": true}
+      }
+    }
+  }
+}

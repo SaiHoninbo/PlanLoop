@@ -39,6 +39,9 @@ test("loads a valid V1 device repo mappings file", async () => {
           logicalRepoId: "repo-a",
           alias: "planloop",
           absolutePath: repoPath,
+          canonicalRepoPathHash: "a".repeat(64),
+          locationRevision: 7,
+          registryRevision: 11,
           status: "ACTIVE",
           updatedAt: "2026-07-10T12:00:00.000Z",
         },
@@ -53,6 +56,9 @@ test("loads a valid V1 device repo mappings file", async () => {
     }
     assert.equal(result.schemaVersion, 1);
     assert.equal(result.mappings[0]?.alias, "planloop");
+    assert.equal(result.mappings[0]?.canonicalRepoPathHash, "a".repeat(64));
+    assert.equal(result.mappings[0]?.locationRevision, 7);
+    assert.equal(result.mappings[0]?.registryRevision, 11);
     assert.equal(result.summaries[0]?.status, "ACTIVE");
   });
 });
@@ -116,6 +122,62 @@ test("rejects entire file when alias is invalid", async () => {
       return;
     }
     assert.equal(result.errorCode, "INVALID_MAPPING_RECORD");
+  });
+});
+
+test("uses the Cloud canonical alias grammar for managed mappings", async () => {
+  await withTempDir(async tempDir => {
+    const repoPath = path.join(tempDir, "repo");
+    const mappingsPath = path.join(tempDir, "mappings.json");
+    await fs.mkdir(repoPath);
+    const record = {
+      deviceId: "device-a",
+      workspaceId: "workspace-a",
+      logicalRepoId: "repo-a",
+      absolutePath: repoPath,
+      status: "ACTIVE",
+      updatedAt: "2026-07-10T12:00:00.000Z",
+    };
+
+    await writeMappingsFile(mappingsPath, { schemaVersion: 1, mappings: [{ ...record, alias: "plan.loop" }] });
+    const dotted = await loadDeviceRepoMappings(mappingsPath);
+    assert.equal(dotted.ok, true);
+
+    for (const alias of ["PlanLoop", `a${"b".repeat(64)}`, " planloop"]) {
+      await writeMappingsFile(mappingsPath, { schemaVersion: 1, mappings: [{ ...record, alias }] });
+      const rejected = await loadDeviceRepoMappings(mappingsPath);
+      assert.equal(rejected.ok, false);
+      if (!rejected.ok) assert.equal(rejected.errorCode, "INVALID_MAPPING_RECORD");
+    }
+  });
+});
+
+test("managed mappings reject unknown fields, unsafe identifiers, control paths, and partial filesystem identity", async () => {
+  await withTempDir(async tempDir => {
+    const mappingsPath = path.join(tempDir, "mappings.json");
+    const base = {
+      deviceId: "device-a",
+      workspaceId: "workspace-a",
+      logicalRepoId: "repo-a",
+      alias: "planloop",
+      absolutePath: path.join(tempDir, "repo"),
+      status: "ACTIVE",
+      updatedAt: "2026-07-10T12:00:00.000Z",
+    };
+    const invalidPayloads = [
+      { schemaVersion: 1, mappings: [base], futureAuthority: true },
+      { schemaVersion: 1, mappings: [{ ...base, futureAuthority: true }] },
+      { schemaVersion: 1, mappings: [{ ...base, deviceId: "device\u0000a" }] },
+      { schemaVersion: 1, mappings: [{ ...base, absolutePath: `${base.absolutePath}\ninjected` }] },
+      { schemaVersion: 1, mappings: [{ ...base, filesystemDeviceId: "1" }] },
+      { schemaVersion: 1, mappings: [{ ...base, filesystemDeviceId: "0", filesystemInode: "1" }] },
+    ];
+    for (const payload of invalidPayloads) {
+      await writeMappingsFile(mappingsPath, payload);
+      const result = await loadDeviceRepoMappings(mappingsPath);
+      assert.equal(result.ok, false);
+      if (!result.ok) assert.equal(result.errorCode, "INVALID_MAPPING_RECORD");
+    }
   });
 });
 
@@ -197,6 +259,52 @@ test("rejects duplicate logical mapping identities", async () => {
       errorCode: "INVALID_MAPPING_RECORD",
       safeMessage: "Device repo mappings file contains duplicate logical mapping identities.",
     });
+  });
+});
+
+test("rejects distinct logical repositories that share an active filesystem identity", async () => {
+  await withTempDir(async tempDir => {
+    const repoA = path.join(tempDir, "repo-a");
+    const repoB = path.join(tempDir, "repo-b");
+    const repoAlias = path.join(tempDir, "repo-alias");
+    const mappingsPath = path.join(tempDir, "mappings.json");
+    await fs.mkdir(repoA);
+    await fs.mkdir(repoB);
+    await fs.symlink(repoA, repoAlias);
+
+    const record = (logicalRepoId: string, alias: string, absolutePath: string) => ({
+      deviceId: "device-a",
+      workspaceId: "workspace-a",
+      logicalRepoId,
+      alias,
+      absolutePath,
+      status: "ACTIVE",
+      updatedAt: "2026-07-10T12:00:00.000Z",
+    });
+    const duplicatePayloads = [
+      [record("repo-a", "first", repoA), record("repo-b", "second", repoA)],
+      [record("repo-a", "first", repoA), record("repo-b", "second", repoAlias)],
+      [
+        { ...record("repo-a", "first", repoA), filesystemDeviceId: "7", filesystemInode: "11" },
+        { ...record("repo-b", "second", repoB), filesystemDeviceId: "7", filesystemInode: "11" },
+      ],
+    ];
+
+    for (const mappings of duplicatePayloads) {
+      await writeMappingsFile(mappingsPath, { schemaVersion: 1, mappings });
+      const result = await loadDeviceRepoMappings(mappingsPath);
+      assert.deepEqual(result, {
+        ok: false,
+        errorCode: "INVALID_MAPPING_RECORD",
+        safeMessage: "Device repo mappings file contains duplicate active filesystem identities.",
+      });
+    }
+
+    await writeMappingsFile(mappingsPath, {
+      schemaVersion: 1,
+      mappings: [record("repo-a", "first", repoA), record("repo-b", "second", repoB)],
+    });
+    assert.equal((await loadDeviceRepoMappings(mappingsPath)).ok, true);
   });
 });
 

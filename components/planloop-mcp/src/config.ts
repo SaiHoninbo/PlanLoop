@@ -25,6 +25,8 @@ export interface AppConfig {
   maxPreviewBytesPerMatch: number;
   maxStructuredContentBytes: number;
   controlledMode: boolean;
+  accessExchangeMode: boolean;
+  endpointIdentity?: string;
   controlPlaneUrl?: string;
   controlPlaneTimeoutMs: number;
 }
@@ -40,7 +42,9 @@ const DEFAULT_PROFILE_NAME = "default";
 const DEFAULT_ROOT_LABEL = "MCP_TEST";
 const DEFAULT_ROOT_ALIAS = "default";
 const MULTI_ROOT_LABEL = "MULTI_ROOT";
-const DEFAULT_PORT = 8787;
+export const LEGACY_LOCAL_PORT = 8787;
+export const MANAGED_RUNTIME_PORT = 8788;
+const DEFAULT_PORT = LEGACY_LOCAL_PORT;
 const DEFAULT_HOST = "127.0.0.1";
 const DEFAULT_MCP_PATH = "/mcp";
 const DANGEROUS_BASENAMES = new Set(["Desktop", "Downloads"]);
@@ -85,10 +89,15 @@ function parseControlPlaneUrl(raw: string | undefined): string | undefined {
   if (!raw) return undefined;
   try {
     const url = new URL(raw);
-    if (url.protocol !== "http:" && url.protocol !== "https:") throw new Error();
-    return url.toString().replace(/\/$/, "");
+    const loopbackHttp = url.protocol === "http:" && (url.hostname === "127.0.0.1" || url.hostname === "localhost" || url.hostname === "[::1]");
+    if (
+      (url.protocol !== "https:" && !loopbackHttp) ||
+      url.username || url.password || url.search || url.hash ||
+      (url.pathname !== "" && url.pathname !== "/")
+    ) throw new Error();
+    return url.origin;
   } catch {
-    throw new Error("MCP_CONTROL_PLANE_URL must be an absolute HTTP(S) URL.");
+    throw new Error("HTTPS control-plane URL must be a credential-free origin (or disposable loopback HTTP origin).");
   }
 }
 
@@ -197,6 +206,8 @@ export function parseConfig(argv: string[]): AppConfig {
   );
   let allowPublicBind = false;
   let controlledMode = process.env.MCP_CONTROLLED_MODE === "true";
+  let accessExchangeMode = process.env.MCP_ACCESS_EXCHANGE_MODE === "true";
+  let endpointIdentity = process.env.MCP_ENDPOINT_IDENTITY?.trim() || undefined;
   let controlPlaneUrl = parseControlPlaneUrl(process.env.MCP_CONTROL_PLANE_URL);
   const controlPlaneTimeoutMs = parseControlPlaneTimeout(process.env.MCP_CONTROL_PLANE_TIMEOUT_MS);
 
@@ -243,6 +254,13 @@ export function parseConfig(argv: string[]): AppConfig {
       case "--controlled":
         controlledMode = true;
         break;
+      case "--cloudflare-access-exchange":
+        accessExchangeMode = true;
+        break;
+      case "--endpoint-identity":
+        endpointIdentity = (argv[index + 1] ?? "").trim();
+        index += 1;
+        break;
       case "--control-plane-url":
         controlPlaneUrl = parseControlPlaneUrl(argv[index + 1] ?? "");
         index += 1;
@@ -260,6 +278,19 @@ export function parseConfig(argv: string[]): AppConfig {
     throw new Error(
       "Refusing to bind to 0.0.0.0 without --unsafe-allow-public-bind.",
     );
+  }
+
+  if (accessExchangeMode) {
+    controlledMode = true;
+    if (!endpointIdentity || !/^[A-Za-z0-9_-]{16,256}$/.test(endpointIdentity)) {
+      throw new Error("Access exchange mode requires a valid --endpoint-identity or MCP_ENDPOINT_IDENTITY.");
+    }
+    if (!controlPlaneUrl) {
+      throw new Error("Access exchange mode requires --control-plane-url or MCP_CONTROL_PLANE_URL.");
+    }
+    if (!controlPlaneUrl.startsWith("https://")) {
+      throw new Error("Access exchange mode requires an HTTPS control-plane URL.");
+    }
   }
 
   if (controlledMode && !controlPlaneUrl) {
@@ -317,6 +348,8 @@ export function parseConfig(argv: string[]): AppConfig {
     maxPreviewBytesPerMatch: 512,
     maxStructuredContentBytes: 64 * 1024,
     controlledMode,
+    accessExchangeMode,
+    endpointIdentity,
     controlPlaneUrl,
     controlPlaneTimeoutMs,
   };

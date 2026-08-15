@@ -1,6 +1,5 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { normalizeRootAlias } from "./config.js";
 
 export type DeviceRepoMappingStatus =
   | "ACTIVE"
@@ -18,6 +17,11 @@ export interface DeviceRepoMappingRecord {
   absolutePath: string;
   status: DeviceRepoMappingStatus;
   updatedAt: string;
+  canonicalRepoPathHash?: string;
+  locationRevision?: number;
+  registryRevision?: number;
+  filesystemDeviceId?: string;
+  filesystemInode?: string;
 }
 
 export interface DeviceRepoMappingsFileV1 {
@@ -80,6 +84,14 @@ function isNonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
 }
 
+function isAuthorityIdentifier(value: unknown): value is string {
+  return typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(value);
+}
+
+function isControlFreeAbsolutePath(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && path.isAbsolute(value) && !/[\u0000-\u001f\u007f]/u.test(value);
+}
+
 function isSupportedStatus(value: unknown): value is DeviceRepoMappingStatus {
   return (
     value === "ACTIVE" ||
@@ -89,6 +101,13 @@ function isSupportedStatus(value: unknown): value is DeviceRepoMappingStatus {
     value === "INVALID" ||
     value === "UNKNOWN"
   );
+}
+
+export function normalizeCanonicalRepositoryAlias(input: string): string {
+  if (input !== input.trim() || !/^[a-z0-9][a-z0-9._-]{0,63}$/.test(input)) {
+    throw new Error("Invalid canonical repository alias.");
+  }
+  return input;
 }
 
 function hasDuplicateLogicalIdentity(records: DeviceRepoMappingRecord[]): boolean {
@@ -104,31 +123,73 @@ function hasDuplicateLogicalIdentity(records: DeviceRepoMappingRecord[]): boolea
   return false;
 }
 
+async function hasDuplicateActiveFilesystemIdentity(
+  records: DeviceRepoMappingRecord[],
+): Promise<boolean> {
+  const lexicalPaths = new Set<string>();
+  const canonicalPaths = new Set<string>();
+  const pathHashes = new Set<string>();
+  const filesystemIdentities = new Set<string>();
+
+  for (const record of records) {
+    if (record.status !== "ACTIVE") continue;
+
+    const lexicalPath = path.resolve(record.absolutePath);
+    if (lexicalPaths.has(lexicalPath)) return true;
+    lexicalPaths.add(lexicalPath);
+
+    if (record.canonicalRepoPathHash) {
+      if (pathHashes.has(record.canonicalRepoPathHash)) return true;
+      pathHashes.add(record.canonicalRepoPathHash);
+    }
+
+    if (record.filesystemDeviceId && record.filesystemInode) {
+      const filesystemIdentity = `${record.filesystemDeviceId}:${record.filesystemInode}`;
+      if (filesystemIdentities.has(filesystemIdentity)) return true;
+      filesystemIdentities.add(filesystemIdentity);
+    }
+
+    try {
+      const canonicalPath = await fs.realpath(record.absolutePath);
+      if (canonicalPaths.has(canonicalPath)) return true;
+      canonicalPaths.add(canonicalPath);
+    } catch {
+      // Missing or unreadable paths retain their per-alias effective status.
+    }
+  }
+
+  return false;
+}
+
 function parseRecord(raw: unknown): DeviceRepoMappingRecord | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     return null;
   }
 
   const candidate = raw as Record<string, unknown>;
+  const allowedKeys = new Set([
+    "deviceId", "workspaceId", "logicalRepoId", "alias", "absolutePath", "status", "updatedAt",
+    "canonicalRepoPathHash", "locationRevision", "registryRevision", "filesystemDeviceId", "filesystemInode",
+  ]);
+  if (Object.keys(candidate).some(key => !allowedKeys.has(key))) {
+    return null;
+  }
   if (
-    !isNonEmptyString(candidate.deviceId) ||
-    !isNonEmptyString(candidate.workspaceId) ||
-    !isNonEmptyString(candidate.logicalRepoId) ||
+    !isAuthorityIdentifier(candidate.deviceId) ||
+    !isAuthorityIdentifier(candidate.workspaceId) ||
+    !isAuthorityIdentifier(candidate.logicalRepoId) ||
     !isNonEmptyString(candidate.alias) ||
-    !isNonEmptyString(candidate.absolutePath) ||
+    !isControlFreeAbsolutePath(candidate.absolutePath) ||
     !isSupportedStatus(candidate.status) ||
     !isNonEmptyString(candidate.updatedAt)
   ) {
     return null;
   }
 
+  let alias: string;
   try {
-    normalizeRootAlias(candidate.alias);
+    alias = normalizeCanonicalRepositoryAlias(candidate.alias);
   } catch {
-    return null;
-  }
-
-  if (!path.isAbsolute(candidate.absolutePath)) {
     return null;
   }
 
@@ -136,14 +197,57 @@ function parseRecord(raw: unknown): DeviceRepoMappingRecord | null {
     return null;
   }
 
+  if (candidate.canonicalRepoPathHash !== undefined &&
+      (typeof candidate.canonicalRepoPathHash !== "string" || !/^[a-f0-9]{64}$/.test(candidate.canonicalRepoPathHash))) {
+    return null;
+  }
+  const locationRevision = candidate.locationRevision === undefined
+    ? undefined
+    : typeof candidate.locationRevision === "number" &&
+        Number.isInteger(candidate.locationRevision) &&
+        candidate.locationRevision >= 1
+      ? candidate.locationRevision
+      : null;
+  const registryRevision = candidate.registryRevision === undefined
+    ? undefined
+    : typeof candidate.registryRevision === "number" &&
+        Number.isInteger(candidate.registryRevision) &&
+        candidate.registryRevision >= 1
+      ? candidate.registryRevision
+      : null;
+  if (locationRevision === null || registryRevision === null) {
+    return null;
+  }
+  const filesystemDeviceId = candidate.filesystemDeviceId === undefined
+    ? undefined
+    : typeof candidate.filesystemDeviceId === "string" && /^[1-9][0-9]*$/.test(candidate.filesystemDeviceId)
+      ? candidate.filesystemDeviceId
+      : null;
+  const filesystemInode = candidate.filesystemInode === undefined
+    ? undefined
+    : typeof candidate.filesystemInode === "string" && /^[1-9][0-9]*$/.test(candidate.filesystemInode)
+      ? candidate.filesystemInode
+      : null;
+  if (filesystemDeviceId === null || filesystemInode === null) {
+    return null;
+  }
+  if ((filesystemDeviceId === undefined) !== (filesystemInode === undefined)) {
+    return null;
+  }
+
   return {
     deviceId: candidate.deviceId.trim(),
     workspaceId: candidate.workspaceId.trim(),
     logicalRepoId: candidate.logicalRepoId.trim(),
-    alias: candidate.alias.trim(),
+    alias,
     absolutePath: candidate.absolutePath,
     status: candidate.status,
     updatedAt: candidate.updatedAt,
+    ...(candidate.canonicalRepoPathHash === undefined ? {} : { canonicalRepoPathHash: candidate.canonicalRepoPathHash }),
+    ...(locationRevision === undefined ? {} : { locationRevision }),
+    ...(registryRevision === undefined ? {} : { registryRevision }),
+    ...(filesystemDeviceId === undefined ? {} : { filesystemDeviceId }),
+    ...(filesystemInode === undefined ? {} : { filesystemInode }),
   };
 }
 
@@ -226,6 +330,12 @@ export async function loadDeviceRepoMappings(
   }
 
   const candidate = parsed as Record<string, unknown>;
+  if (Object.keys(candidate).some(key => key !== "schemaVersion" && key !== "mappings")) {
+    return invalidResult(
+      "INVALID_MAPPING_RECORD",
+      "Device repo mappings file contains unsupported fields.",
+    );
+  }
   if (candidate.schemaVersion !== 1) {
     return invalidResult(
       "UNSUPPORTED_SCHEMA_VERSION",
@@ -267,6 +377,13 @@ export async function loadDeviceRepoMappings(
     return invalidResult(
       "INVALID_MAPPING_RECORD",
       "Device repo mappings file contains duplicate logical mapping identities.",
+    );
+  }
+
+  if (await hasDuplicateActiveFilesystemIdentity(mappings)) {
+    return invalidResult(
+      "INVALID_MAPPING_RECORD",
+      "Device repo mappings file contains duplicate active filesystem identities.",
     );
   }
 

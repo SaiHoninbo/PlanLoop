@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://planloop.local/review-skills/review-profile.schema.json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["documentType", "documentVersion", "profileId", "profileVersion", "language", "detection", "supportedSkillIds", "capabilities", "verificationHints", "governanceRefs"],
+  "properties": {
+    "documentType": {"const": "review-profile"},
+    "documentVersion": {"const": 1},
+    "profileId": {"enum": ["typescript", "php", "python", "swift", "generic"]},
+    "profileVersion": {"type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"},
+    "language": {"enum": ["typescript", "php", "python", "swift", "generic"]},
+    "detection": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["manifestIds", "extensions"],
+      "properties": {
+        "manifestIds": {"type": "array", "items": {"type": "string", "minLength": 1}, "uniqueItems": true},
+        "extensions": {"type": "array", "items": {"type": "string", "minLength": 1}, "uniqueItems": true}
+      }
+    },
+    "supportedSkillIds": {"type": "array", "items": {"type": "string", "minLength": 1}, "uniqueItems": true},
+    "capabilities": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["required", "recommended"],
+      "properties": {
+        "required": {"type": "array", "items": {"$ref": "#/$defs/capability"}, "uniqueItems": true},
+        "recommended": {"type": "array", "items": {"$ref": "#/$defs/capability"}, "uniqueItems": true}
+      }
+    },
+    "verificationHints": {"type": "array", "items": {"type": "string", "minLength": 1}, "uniqueItems": true},
+    "governanceRefs": {"type": "array", "items": {"$ref": "#/$defs/governanceRef"}, "uniqueItems": true}
+  },
+  "$defs": {
+    "capability": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["capabilityId", "purpose"],
+      "properties": {
+        "capabilityId": {"type": "string", "minLength": 1},
+        "purpose": {"type": "string", "minLength": 1}
+      }
+    },
+    "governanceRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["contractId", "relativePath", "schemaPaths"],
+      "properties": {
+        "contractId": {"type": "string", "minLength": 1},
+        "relativePath": {"type": "string", "minLength": 1},
+        "schemaPaths": {"type": "array", "items": {"type": "string", "minLength": 1}, "uniqueItems": true}
+      }
+    }
+  }
+}

@@ -19,11 +19,15 @@ export interface StatusPayload {
   active_profile: {
     name: string;
     root_label: string;
+    root_count: number;
   };
   transport: {
     host: string;
     port: number;
     mcp_path: string;
+  };
+  runtime: {
+    search_engine: "ripgrep" | "filesystem_fallback";
   };
   limits: {
     max_file_bytes: number;
@@ -52,11 +56,15 @@ export function buildStatusPayload(context: PolicyContext): StatusPayload {
     active_profile: {
       name: config.profileName,
       root_label: config.rootLabel,
+      root_count: config.roots.length,
     },
     transport: {
       host: config.host,
       port: config.port,
       mcp_path: config.mcpPath,
+    },
+    runtime: {
+      search_engine: context.searchEngine.kind,
     },
     limits: {
       max_file_bytes: config.maxFileBytes,

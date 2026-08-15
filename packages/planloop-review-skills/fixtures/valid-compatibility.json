@@ -1,0 +1,14 @@
+{
+  "documentType": "compatibility",
+  "documentVersion": 1,
+  "targets": {
+    "package-api": "SUPPORTED",
+    "cli": "SUPPORTED",
+    "codex": "LOCAL_CONTRACT_COMPATIBLE",
+    "desktop": "CLI_CONSUMER_ONLY",
+    "web-gpt": "DEFERRED",
+    "mcp": "DEFERRED",
+    "plugin": "DEFERRED",
+    "cloud": "OUT_OF_SCOPE"
+  }
+}

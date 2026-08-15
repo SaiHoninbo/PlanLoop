@@ -1,0 +1,12 @@
+{
+  "documentType": "review-profile",
+  "documentVersion": 1,
+  "profileId": "swift",
+  "profileVersion": "1.0.0",
+  "language": "swift",
+  "detection": {"manifestIds": ["package-swift", "xcode-project"], "extensions": ["swift"]},
+  "supportedSkillIds": ["repo-first-review", "plan-review", "execution-package-review", "acceptance-closeout-review", "gpl-ma-review"],
+  "capabilities": {"required": [], "recommended": [{"capabilityId": "language_server", "purpose": "Type-aware Swift symbols and references."}, {"capabilityId": "ast_grep", "purpose": "Read-only structural Swift search."}]},
+  "verificationHints": ["swift package typecheck", "swift test when declared", "Xcode build when declared"],
+  "governanceRefs": [{"contractId": "PL_GPL_MA_FOUNDATION_CONTRACT_V1", "relativePath": "docs/gpl-ma/PL_GPL_MA_FOUNDATION_CONTRACT_V1.json", "schemaPaths": ["docs/gpl-ma/schemas/stop-condition.schema.json"]}]
+}

@@ -1,0 +1,24 @@
+{
+  "documentType": "review-skill",
+  "documentVersion": 1,
+  "skillId": "gpl-ma-review",
+  "skillVersion": "1.0.0",
+  "taskType": "GPL_MA",
+  "purpose": "Resolve a review contract that cross-references the existing GPL-MA governance authority without redefining it.",
+  "checks": [
+    {"checkId": "gpl-ma.contract", "description": "Confirm the canonical GPL-MA contract and schema references are used without duplication.", "requiredEvidence": ["governance-reference"]},
+    {"checkId": "gpl-ma.separation", "description": "Confirm authority, execution, evidence and acceptance responsibilities remain separated.", "requiredEvidence": ["governance-boundary"]},
+    {"checkId": "gpl-ma.scope", "description": "Confirm the review request remains inside the declared GPL-MA slice.", "requiredEvidence": ["governance-scope"]},
+    {"checkId": "gpl-ma.stop", "description": "Stop on missing governance reference, duplicate vocabulary or scope expansion.", "requiredEvidence": ["stop-state"]}
+  ],
+  "requiredEvidence": [
+    {"evidenceId": "governance-reference", "description": "Canonical contract and schema reference metadata."},
+    {"evidenceId": "governance-boundary", "description": "Responsibility separation summary."},
+    {"evidenceId": "governance-scope", "description": "Declared GPL-MA slice boundary."},
+    {"evidenceId": "stop-state", "description": "Explicit stop-condition assessment."}
+  ],
+  "capabilities": {"required": [{"capabilityId": "ripgrep", "purpose": "Read-only governance reference discovery."}], "recommended": [{"capabilityId": "language_server", "purpose": "Read-only contract consumer inspection."}]},
+  "governanceRefs": [{"contractId": "PL_GPL_MA_FOUNDATION_CONTRACT_V1", "relativePath": "docs/gpl-ma/PL_GPL_MA_FOUNDATION_CONTRACT_V1.json", "schemaPaths": ["docs/gpl-ma/schemas/foundation-bundle.schema.json", "docs/gpl-ma/schemas/execution-package.schema.json", "docs/gpl-ma/schemas/acceptance-record.schema.json", "docs/gpl-ma/schemas/stop-condition.schema.json"]}],
+  "instructionsPath": "skills/gpl-ma-review/instructions.md",
+  "forbiddenOutputFields": ["safe_to_proceed", "execution_authorized", "human_approval", "formalAcceptanceDecision", "PM_ACCEPTED", "PM_REJECTED"]
+}

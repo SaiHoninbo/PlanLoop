@@ -1,0 +1,23 @@
+{
+  "artifactType": "PL_GPL_MA_FOUNDATION_GOAL",
+  "artifactVersion": 1,
+  "goalId": "PL_GPL_MA_FOUNDATION",
+  "goalVersion": 1,
+  "objective": "建立 Repo-level、與產品 Goal 解耦的 GPL-MA execution governance foundation，使 execution package、agent topology、source identity、evidence、acceptance 與 stop conditions 具備統一 contract、machine validation 與可追溯 provenance。",
+  "nonGoals": [
+    "不完成或解除 PL_CONTROL_PLANE_G1 blocker",
+    "不啟動 PL_GOAL_DRIVEN_EXECUTION_G2 runtime",
+    "不修改 Cloud、Desktop、MCP 或 Shared Contracts runtime",
+    "不建立 production agent scheduler 或 Cloud execution-run database",
+    "不處理部署、Zeabur、OAuth、Cloudflare 或 ChatGPT connector",
+    "不執行 commit、push、merge 或 deploy"
+  ],
+  "planReference": "PL_GPL_MA_FOUNDATION_MASTER_PLAN_V1",
+  "formalSliceName": "PL_GPL_MA_FOUNDATION_CONTRACT_SCHEMA_VALIDATOR_V1",
+  "independence": {
+    "independentOf": ["PL_CONTROL_PLANE_G1", "PL_GOAL_DRIVEN_EXECUTION_G2"],
+    "g1CloseoutMutation": false,
+    "g2RuntimeAuthorization": false,
+    "workchainAInterference": false
+  }
+}

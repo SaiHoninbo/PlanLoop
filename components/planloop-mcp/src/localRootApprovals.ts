@@ -1,8 +1,10 @@
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
-import type { DeviceRepoMappingRecord } from "./deviceRepoMappings.js";
-import { normalizeRootAlias } from "./config.js";
+import {
+  normalizeCanonicalRepositoryAlias,
+  type DeviceRepoMappingRecord,
+} from "./deviceRepoMappings.js";
 
 export type LocalRootApprovalStatus =
   | "NOT_REQUESTED"
@@ -64,6 +66,10 @@ function isNonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
 }
 
+function isAuthorityIdentifier(value: unknown): value is string {
+  return typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(value);
+}
+
 function isApprovalStatus(value: unknown): value is LocalRootApprovalStatus {
   return (
     value === "NOT_REQUESTED" ||
@@ -89,12 +95,20 @@ function parseApproval(raw: unknown): LocalRootApproval | null {
   }
 
   const candidate = raw as Record<string, unknown>;
+  const allowedKeys = new Set([
+    "deviceId", "workspaceId", "logicalRepoId", "alias", "mappingFingerprint", "mappingUpdatedAt",
+    "approvedAt", "approvalSource", "approvalStatus", "expiresAt",
+  ]);
+  if (Object.keys(candidate).some(key => !allowedKeys.has(key))) {
+    return null;
+  }
   if (
-    !isNonEmptyString(candidate.deviceId) ||
-    !isNonEmptyString(candidate.workspaceId) ||
-    !isNonEmptyString(candidate.logicalRepoId) ||
+    !isAuthorityIdentifier(candidate.deviceId) ||
+    !isAuthorityIdentifier(candidate.workspaceId) ||
+    !isAuthorityIdentifier(candidate.logicalRepoId) ||
     !isNonEmptyString(candidate.alias) ||
-    !isNonEmptyString(candidate.mappingFingerprint) ||
+    typeof candidate.mappingFingerprint !== "string" ||
+    !/^[a-f0-9]{64}$/.test(candidate.mappingFingerprint) ||
     candidate.approvalSource !== "DEVICE_LOCAL_STARTUP_DECLARATION" ||
     !isApprovalStatus(candidate.approvalStatus)
   ) {
@@ -103,7 +117,7 @@ function parseApproval(raw: unknown): LocalRootApproval | null {
 
   let alias: string;
   try {
-    alias = normalizeRootAlias(candidate.alias);
+    alias = normalizeCanonicalRepositoryAlias(candidate.alias);
   } catch {
     return null;
   }
@@ -142,6 +156,11 @@ export function computeMappingFingerprint(mapping: DeviceRepoMappingRecord): str
     alias: mapping.alias,
     absolutePath: path.resolve(mapping.absolutePath),
     mappingUpdatedAt: new Date(mapping.updatedAt).toISOString(),
+    ...(mapping.canonicalRepoPathHash === undefined ? {} : { canonicalRepoPathHash: mapping.canonicalRepoPathHash }),
+    ...(mapping.locationRevision === undefined ? {} : { locationRevision: mapping.locationRevision }),
+    ...(mapping.registryRevision === undefined ? {} : { registryRevision: mapping.registryRevision }),
+    ...(mapping.filesystemDeviceId === undefined ? {} : { filesystemDeviceId: mapping.filesystemDeviceId }),
+    ...(mapping.filesystemInode === undefined ? {} : { filesystemInode: mapping.filesystemInode }),
   };
 
   return crypto.createHash("sha256").update(JSON.stringify(payload)).digest("hex");
@@ -191,6 +210,12 @@ export async function loadLocalRootApprovals(
   }
 
   const candidate = parsed as Record<string, unknown>;
+  if (Object.keys(candidate).some(key => key !== "schemaVersion" && key !== "approvals")) {
+    return invalidResult(
+      "INVALID_APPROVAL_RECORD",
+      "Local root approvals file contains unsupported fields.",
+    );
+  }
   if (candidate.schemaVersion !== 1) {
     return invalidResult(
       "UNSUPPORTED_SCHEMA_VERSION",

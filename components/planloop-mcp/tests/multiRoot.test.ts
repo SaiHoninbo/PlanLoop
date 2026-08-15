@@ -16,6 +16,8 @@ type ToolResult = {
   structuredContent: {
     root_label: string;
     path_scope: string;
+    truncated: boolean;
+    warnings: Array<{ code: string; message: string }>;
     errors: Array<{ code: string; message: string }>;
     data: Record<string, unknown>;
   };
@@ -180,6 +182,57 @@ test("read_file rejects a symlink that escapes its selected root", async t => {
       await fs.rm(outside, { recursive: true, force: true });
     }
   });
+});
+
+test("credential leaves are denied across list/read/search while PM evidence remains readable", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-secret-boundary-"));
+  try {
+    await fs.mkdir(path.join(root, "cloudflared"), { recursive: true });
+    await fs.mkdir(path.join(root, ".mcp-runtime", "accepted-bundle"), { recursive: true });
+    await fs.writeFile(path.join(root, "cloudflared", "tunnel-token.txt"), "never-expose-sentinel\n", "utf8");
+    await fs.writeFile(path.join(root, "cloudflared", "credentials.json"), "never-expose-sentinel\n", "utf8");
+    await fs.writeFile(path.join(root, ".mcp-runtime", "cloudflared-token.txt"), "never-expose-sentinel\n", "utf8");
+    await fs.writeFile(path.join(root, ".mcp-runtime", "accepted-bundle", "PM_READONLY_HANDOFF.yaml"), "result: READY_FOR_PM_READONLY_ACCEPTANCE\n", "utf8");
+    for (const searchEngine of [undefined, { kind: "filesystem_fallback" as const, source: "filesystem_fallback" as const }]) {
+      const context = await createPolicyContext(parseConfig(["--root", root]), searchEngine);
+      const listDir = captureToolHandler(registerListDirTool, context);
+      const readFile = captureToolHandler(registerReadFileTool, context);
+      const searchText = captureToolHandler(registerSearchTextTool, context);
+      const rootList = await listDir({ relative_path: "." });
+      const cloudflaredList = await listDir({ relative_path: "cloudflared" });
+      const blockedToken = await readFile({ relative_path: "cloudflared/tunnel-token.txt" });
+      const blockedRuntimeToken = await readFile({ relative_path: ".mcp-runtime/cloudflared-token.txt" });
+      const blockedCredentials = await readFile({ relative_path: "cloudflared/credentials.json" });
+      const evidence = await readFile({ relative_path: ".mcp-runtime/accepted-bundle/PM_READONLY_HANDOFF.yaml" });
+      const search = await searchText({ query: "never-expose-sentinel", relative_path: "." });
+      assert.equal((rootList.structuredContent.data.entries as Array<{ name: string }>).some(entry => entry.name === ".mcp-runtime"), true);
+      assert.equal((cloudflaredList.structuredContent.data.entries as Array<{ name: string }>).some(entry => entry.name === "tunnel-token.txt"), false);
+      assert.equal(blockedToken.isError, true);
+      assert.equal(blockedRuntimeToken.isError, true);
+      assert.equal(blockedCredentials.isError, true);
+      assert.match(String(evidence.structuredContent.data.content), /READY_FOR_PM_READONLY_ACCEPTANCE/);
+      assert.equal(JSON.stringify(search.structuredContent.data.matches).includes("never-expose-sentinel"), false);
+    }
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("list_dir bounds large directory work and structured output", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-large-directory-"));
+  try {
+    await Promise.all(Array.from({ length: 600 }, async (_, index) => {
+      await fs.writeFile(path.join(root, `entry-${String(index).padStart(4, "0")}.txt`), "x\n", "utf8");
+    }));
+    const context = await createPolicyContext(parseConfig(["--root", root]));
+    const listDir = captureToolHandler(registerListDirTool, context);
+    const result = await listDir({ relative_path: "." });
+    assert.equal(result.structuredContent.truncated, true);
+    assert.ok((result.structuredContent.data.entries as unknown[]).length <= 500);
+    assert.ok(Buffer.byteLength(JSON.stringify(result.structuredContent), "utf8") <= context.config.maxStructuredContentBytes);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
 });
 
 async function requestHealth(port: number, hostHeader: string): Promise<number> {

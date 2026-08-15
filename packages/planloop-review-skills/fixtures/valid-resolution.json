@@ -1,0 +1,30 @@
+{
+  "documentType": "review-resolution",
+  "documentVersion": 1,
+  "routerApiVersion": 1,
+  "status": "PASS",
+  "selectedSkill": {"skillId": "plan-review", "skillVersion": "1.0.0"},
+  "selectedProfile": {"profileId": "typescript", "profileVersion": "1.0.0"},
+  "taskDetection": {"status": "PASS", "taskType": "PLAN", "skillId": "plan-review", "candidates": [{"value": "PLAN", "score": 1}], "findings": []},
+  "languageDetection": {"status": "PASS", "language": "typescript", "profileId": "typescript", "candidates": [{"value": "typescript", "score": 1}], "findings": []},
+  "applicableChecks": [],
+  "requiredEvidence": [],
+  "requiredCapabilities": [],
+  "capabilityCheckRequired": false,
+  "compatibility": {
+    "documentType": "compatibility",
+    "documentVersion": 1,
+    "targets": {
+      "package-api": "SUPPORTED",
+      "cli": "SUPPORTED",
+      "codex": "LOCAL_CONTRACT_COMPATIBLE",
+      "desktop": "CLI_CONSUMER_ONLY",
+      "web-gpt": "DEFERRED",
+      "mcp": "DEFERRED",
+      "plugin": "DEFERRED",
+      "cloud": "OUT_OF_SCOPE"
+    }
+  },
+  "governanceRefs": [],
+  "findings": []
+}

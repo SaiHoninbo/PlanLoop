@@ -1,0 +1,94 @@
+{
+  "artifactType": "PL_GPL_MA_FOUNDATION_CONTRACT",
+  "artifactVersion": 1,
+  "contractId": "PL_GPL_MA_FOUNDATION_CONTRACT_V1",
+  "goalId": "PL_GPL_MA_FOUNDATION",
+  "canonicalVocabulary": {
+    "executionModes": [
+      "PARALLEL_READ_ONLY",
+      "MULTI_AGENT",
+      "HYBRID",
+      "SERIAL_DEGRADED",
+      "SINGLE_SERIAL_WRITER",
+      "SERIAL",
+      "SINGLE_SERIAL_EVIDENCE_WRITER"
+    ],
+    "terminalResults": ["READY_FOR_PM_ACCEPTANCE", "BLOCKED", "NOT_REACHED"],
+    "executionResults": ["PASS_PL_GPL_MA_FOUNDATION_CONTRACT_SCHEMA_VALIDATOR_REPAIR_2_READY_FOR_PM_ACCEPTANCE", "BLOCKED_PL_GPL_MA_FOUNDATION_CONTRACT_SCHEMA_VALIDATOR_REPAIR_2", "PASS_PL_GPL_MA_FOUNDATION_FINAL_EVIDENCE_PROVENANCE_CLOSEOUT_V1_READY_FOR_PM_ACCEPTANCE", "BLOCKED_PL_GPL_MA_FOUNDATION_FINAL_EVIDENCE_PROVENANCE_CLOSEOUT_V1", "NOT_REACHED"],
+    "formalAcceptanceDecisions": ["PENDING_PM_READ_ONLY_REVIEW", "PM_ACCEPTED", "PM_REJECTED"],
+    "sourceIdentityModes": ["CLEAN_WORKTREE", "DIRTY_WORKTREE_WITH_CONTENT_ADDRESSED_SNAPSHOT"],
+    "operationClasses": [
+      "read_only_preflight",
+      "bounded_new_docs_and_tool_files_write",
+      "local_node_syntax_check",
+      "local_node_tests",
+      "git_diff_check",
+      "content_digest_generation"
+    ]
+  },
+  "authorityModel": {
+    "HUMAN_AUTHORITY": {"can": ["authorize_bounded_execution", "change_scope_with_new_authorization"], "cannot": ["be impersonated_by_codex"]},
+    "PM_ACCEPTANCE_AUTHORITY": {"can": ["read_only_accept", "read_only_reject", "request_closure_repair"], "cannot": ["write_acceptance_artifact", "execute_repo_mutation"]},
+    "EXECUTION_COORDINATOR": {"can": ["coordinate_review", "perform_serial_write", "run_local_verification"], "cannot": ["self_approve", "expand_scope"]},
+    "REVIEWER": {"can": ["read_and_report_findings"], "cannot": ["write_allowed_paths", "approve_execution"]},
+    "WRITER": {"can": ["write_reserved_paths"], "cannot": ["write_other_reservations", "grant_authority"]},
+    "VERIFIER": {"can": ["run_declared_verification", "record_results"], "cannot": ["change_acceptance_decision"]},
+    "EVIDENCE_WRITER": {"can": ["write_content_addressed_evidence"], "cannot": ["decide_pm_acceptance"]}
+  },
+  "invariants": [
+    "acceptance_decision_authority_id != acceptance_artifact_writer_id",
+    "acceptance_decision_authority_id != execution_coordinator_id",
+    "shared_contract_schema_and_migration_paths_have_one_writer",
+    "writer_paths_are_normalized_before_exact_or_prefix_overlap_check",
+    "changed_files_must_be_declared_and_inside_allowed_write_paths",
+    "forbidden_operation_classes_must_not_appear_in_execution_evidence",
+    "dirty_worktree_requires_content_addressed_snapshot_except_volatile_advisory_runtime_cache",
+    "volatile_codebase_memory_cache_has_exact_untracked_allowlist_and_execution_head_binding",
+    "live_git_identity_and_status_digest_are_recomputed_at_validation_time",
+    "required_command_refs_have_actual_non_placeholder_output_digests",
+    "final_live_validator_is_post_finalization_and_not_self_recorded",
+    "historical_artifacts_are_immutable_and_hash_checked"
+  ],
+  "legacyAliasPolicy": {
+    "policy": "LEGACY_ALIASES_MAP_TO_STRUCTURED_PHASE_DAG",
+    "aliasesMustNotCreateNewVocabulary": true,
+    "mappingArtifact": "PL_GPL_MA_FOUNDATION_LEGACY_RECONCILIATION_V1"
+  },
+  "schemaSet": {
+    "executionPackage": "schemas/execution-package.schema.json",
+    "agentTopology": "schemas/agent-topology.schema.json",
+    "sourceIdentity": "schemas/source-identity.schema.json",
+    "executionEvidence": "schemas/execution-evidence.schema.json",
+    "acceptanceRecord": "schemas/acceptance-record.schema.json",
+    "stopCondition": "schemas/stop-condition.schema.json",
+    "foundationBundle": "schemas/foundation-bundle.schema.json"
+  },
+  "acceptancePolicy": {
+    "formalAcceptanceDecision": "PENDING_PM_READ_ONLY_REVIEW",
+    "decisionAuthority": "PM_READ_ONLY_REVIEW",
+    "artifactWriter": "CODEX_B_COORDINATOR",
+    "selfApproval": false,
+    "g1CloseoutChanged": false,
+    "g2RuntimeStarted": false,
+    "volatileAdvisoryRuntimeCachePolicy": {
+      "classification": "VOLATILE_ADVISORY_RUNTIME_CACHE",
+      "sourceAuthority": false,
+      "buildInput": false,
+      "governanceAuthority": false,
+      "contentHashStabilityRequired": false,
+      "exactEntries": [
+        ".codebase-memory/.gitattributes",
+        ".codebase-memory/artifact.json",
+        ".codebase-memory/graph.db.zst"
+      ],
+      "requiredChecks": [
+        "UNTRACKED_UNSTAGED",
+        "VALID_JSON",
+        "ARTIFACT_COMMIT_EQUALS_EXECUTION_HEAD",
+        "NON_EMPTY_GRAPH",
+        "NO_EXTRA_FILES",
+        "NO_OTHER_FORBIDDEN_SOURCE_HASH_DRIFT"
+      ]
+    }
+  }
+}

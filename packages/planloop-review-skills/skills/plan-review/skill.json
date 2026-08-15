@@ -1,0 +1,24 @@
+{
+  "documentType": "review-skill",
+  "documentVersion": 1,
+  "skillId": "plan-review",
+  "skillVersion": "1.0.0",
+  "taskType": "PLAN",
+  "purpose": "Resolve a plan review contract covering goal, audience, current state, scope, interfaces, verification and risks.",
+  "checks": [
+    {"checkId": "plan.goal", "description": "Confirm goal, success criteria, audience and constraints are explicit.", "requiredEvidence": ["plan-intent"]},
+    {"checkId": "plan.scope", "description": "Confirm in-scope and out-of-scope behavior and affected interfaces.", "requiredEvidence": ["plan-scope"]},
+    {"checkId": "plan.verification", "description": "Confirm tests, build checks, failure handling and acceptance evidence.", "requiredEvidence": ["plan-verification"]},
+    {"checkId": "plan.stop", "description": "Stop when the plan requires implementation or authority inference.", "requiredEvidence": ["stop-state"]}
+  ],
+  "requiredEvidence": [
+    {"evidenceId": "plan-intent", "description": "Goal and success criteria summary."},
+    {"evidenceId": "plan-scope", "description": "Scope and interface boundary summary."},
+    {"evidenceId": "plan-verification", "description": "Verification and failure-mode contract."},
+    {"evidenceId": "stop-state", "description": "Explicit stop-condition assessment."}
+  ],
+  "capabilities": {"required": [{"capabilityId": "ripgrep", "purpose": "Read-only context discovery."}], "recommended": [{"capabilityId": "language_server", "purpose": "Type-aware architecture and interface inspection."}]},
+  "governanceRefs": [{"contractId": "PL_GPL_MA_FOUNDATION_CONTRACT_V1", "relativePath": "docs/gpl-ma/PL_GPL_MA_FOUNDATION_CONTRACT_V1.json", "schemaPaths": ["docs/gpl-ma/schemas/stop-condition.schema.json"]}],
+  "instructionsPath": "skills/plan-review/instructions.md",
+  "forbiddenOutputFields": ["safe_to_proceed", "execution_authorized", "human_approval", "formalAcceptanceDecision", "PM_ACCEPTED", "PM_REJECTED"]
+}

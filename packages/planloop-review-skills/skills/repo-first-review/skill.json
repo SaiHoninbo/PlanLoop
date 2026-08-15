@@ -1,0 +1,24 @@
+{
+  "documentType": "review-skill",
+  "documentVersion": 1,
+  "skillId": "repo-first-review",
+  "skillVersion": "1.0.0",
+  "taskType": "REPO_FIRST",
+  "purpose": "Establish repository identity, local rules, target scope, baseline and evidence requirements before planning or execution.",
+  "checks": [
+    {"checkId": "repo.identity", "description": "Confirm canonical path, git root, remote, branch and HEAD from caller-provided signals.", "requiredEvidence": ["repo-identity"]},
+    {"checkId": "repo.rules", "description": "Locate and account for repository-local instructions and project documentation.", "requiredEvidence": ["repo-rules"]},
+    {"checkId": "repo.scope", "description": "Confirm target paths, forbidden paths and dirty baseline boundaries.", "requiredEvidence": ["scope-boundary"]},
+    {"checkId": "repo.stop", "description": "Stop on identity ambiguity, scope overlap or unavailable required evidence.", "requiredEvidence": ["stop-state"]}
+  ],
+  "requiredEvidence": [
+    {"evidenceId": "repo-identity", "description": "Caller-provided repository identity snapshot."},
+    {"evidenceId": "repo-rules", "description": "Applicable instruction and documentation references."},
+    {"evidenceId": "scope-boundary", "description": "Allowed and forbidden path declaration."},
+    {"evidenceId": "stop-state", "description": "Explicit stop-condition assessment."}
+  ],
+  "capabilities": {"required": [{"capabilityId": "ripgrep", "purpose": "Read-only discovery of repository rules and relevant files."}], "recommended": [{"capabilityId": "language_server", "purpose": "Type-aware symbol and reference inspection."}]},
+  "governanceRefs": [{"contractId": "PL_GPL_MA_FOUNDATION_CONTRACT_V1", "relativePath": "docs/gpl-ma/PL_GPL_MA_FOUNDATION_CONTRACT_V1.json", "schemaPaths": ["docs/gpl-ma/schemas/source-identity.schema.json", "docs/gpl-ma/schemas/stop-condition.schema.json"]}],
+  "instructionsPath": "skills/repo-first-review/instructions.md",
+  "forbiddenOutputFields": ["safe_to_proceed", "execution_authorized", "human_approval", "formalAcceptanceDecision", "PM_ACCEPTED", "PM_REJECTED"]
+}

@@ -1,0 +1,14 @@
+{
+  "documentType": "review-profile",
+  "documentVersion": 1,
+  "profileId": "typescript",
+  "profileVersion": "1.0.0",
+  "language": "typescript",
+  "detection": {"manifestIds": ["package-json"], "extensions": ["ts"]},
+  "supportedSkillIds": ["plan-review"],
+  "capabilities": {"required": [], "recommended": []},
+  "verificationHints": ["typecheck"],
+  "governanceRefs": [
+    {"contractId": "PL_GPL_MA_FOUNDATION_CONTRACT_V1", "relativePath": "docs/gpl-ma/PL_GPL_MA_FOUNDATION_CONTRACT_V1.json", "schemaPaths": ["docs/gpl-ma/schemas/stop-condition.schema.json"]}
+  ]
+}

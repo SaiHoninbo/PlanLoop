@@ -14,7 +14,7 @@ pause_and_exit() {
 
 start_fixed_url() {
   cd "$ROOT_DIR"
-  ./scripts/start-fixed-url.sh
+  bash ./scripts/start-fixed-url.sh
 }
 
 run_named_tunnel() {
@@ -43,7 +43,14 @@ use_copied_repo() {
   echo "$root_path"
   echo
 
-  npm run root:switch -- "$root_path"
+  if [[ ! -d "$root_path" ]]; then
+    echo "Copied path does not exist: $root_path" >&2
+    pause_and_exit 1
+  fi
+  echo "The fixed Web GPT connector no longer switches a global root from the clipboard." >&2
+  echo "Add this path through the Desktop device repository declaration flow, then restart the managed runtime." >&2
+  echo "The public request must include an explicit repository alias; first-root fallback is disabled." >&2
+  pause_and_exit 1
 
   echo
   echo "Checking whether the named tunnel needs to be started..."
