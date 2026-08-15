@@ -144,31 +144,40 @@ function dispatchComposerInput(composer: HTMLElement, prompt: string): void {
   const view = composer.ownerDocument.defaultView;
   const InputEventCtor = view?.InputEvent ?? globalThis.InputEvent;
   if (typeof InputEventCtor === "function") {
-    composer.dispatchEvent(new InputEventCtor("beforeinput", { bubbles: true, cancelable: true, inputType: "insertText", data: prompt }));
     composer.dispatchEvent(new InputEventCtor("input", { bubbles: true, inputType: "insertText", data: prompt }));
   } else {
-    composer.dispatchEvent(new Event("beforeinput", { bubbles: true, cancelable: true }));
     composer.dispatchEvent(new Event("input", { bubbles: true }));
   }
+}
+
+function dispatchBeforeInput(composer: HTMLElement, text: string, inputType: string): boolean {
+  const view = composer.ownerDocument.defaultView;
+  const InputEventCtor = view?.InputEvent ?? globalThis.InputEvent;
+  if (typeof InputEventCtor === "function") {
+    return composer.dispatchEvent(new InputEventCtor("beforeinput", {
+      bubbles: true,
+      cancelable: true,
+      inputType,
+      data: text,
+    }));
+  }
+  return composer.dispatchEvent(new Event("beforeinput", { bubbles: true, cancelable: true }));
+}
+
+function dispatchBeforePasteInput(composer: HTMLElement, text: string): boolean {
+  return dispatchBeforeInput(composer, text, "insertFromPaste");
 }
 
 function dispatchPasteInput(composer: HTMLElement, text: string): void {
   const view = composer.ownerDocument.defaultView;
   const InputEventCtor = view?.InputEvent ?? globalThis.InputEvent;
   if (typeof InputEventCtor === "function") {
-    composer.dispatchEvent(new InputEventCtor("beforeinput", {
-      bubbles: true,
-      cancelable: true,
-      inputType: "insertFromPaste",
-      data: text,
-    }));
     composer.dispatchEvent(new InputEventCtor("input", {
       bubbles: true,
       inputType: "insertFromPaste",
       data: text,
     }));
   } else {
-    composer.dispatchEvent(new Event("beforeinput", { bubbles: true, cancelable: true }));
     composer.dispatchEvent(new Event("input", { bubbles: true }));
   }
 }
@@ -275,6 +284,7 @@ export function pasteComposer(
 ): boolean {
   const composer = activeComposer(document);
   if (!composer || ("disabled" in composer && Boolean((composer as HTMLInputElement).disabled))) return false;
+  if (!dispatchBeforePasteInput(composer, text)) return false;
 
   const selection = savedSelection?.composer === composer ? savedSelection : captureComposerSelection(document);
   if (isTextComposer(composer)) {
@@ -310,6 +320,7 @@ export function pasteComposer(
 export function fillComposer(document: Document, prompt: string, savedSelection?: ComposerSelection | null): boolean {
   const composer = activeComposer(document);
   if (!composer || ("disabled" in composer && Boolean((composer as HTMLInputElement).disabled))) return false;
+  if (!dispatchBeforeInput(composer, prompt, "insertText")) return false;
 
   const selection = savedSelection?.composer === composer ? savedSelection : captureComposerSelection(document);
   if (isTextComposer(composer)) {
@@ -358,7 +369,8 @@ type ComposerSubmitTarget = { kind: "button"; button: HTMLButtonElement } | { ki
 function resolveComposerSubmitTarget(document: Document): ComposerSubmitTarget {
   const composer = activeComposer(document);
   if (!composer) return null;
-  const form = composer.closest("form");
+  const form = composer.closest("form")
+    ?? ((composer as unknown as HTMLInputElement | HTMLTextAreaElement).form ?? null);
   const sendSelector = "button[data-testid='send-button'], button[data-testid*='send'], button[aria-label*='Send' i], button[aria-label*='傳送'], button[aria-label*='送出'], button[title*='Send' i], button[title*='傳送'], button[title*='送出'], button[type='submit']";
   const isVisibleAndEnabled = (candidate: HTMLButtonElement): boolean => {
     if (candidate.closest("[data-planloop-owned], [data-planloop-quick-actions='true']")) return false;
@@ -369,9 +381,6 @@ function resolveComposerSubmitTarget(document: Document): ComposerSubmitTarget {
       const style = view.getComputedStyle(candidate);
       if (style.display === "none" || style.visibility === "hidden") return false;
     }
-    // JSDOM does not implement layout and returns an empty rect list. In a
-    // real browser, an existing rect list with no area identifies an inert
-    // duplicate/offscreen control and must not be selected.
     const rects = typeof candidate.getClientRects === "function" ? candidate.getClientRects() : [];
     if (rects.length > 0 && ![...rects].some(rect => rect.width > 0 && rect.height > 0)) return false;
     return true;
@@ -387,13 +396,16 @@ function resolveComposerSubmitTarget(document: Document): ComposerSubmitTarget {
     const formId = form.getAttribute("id");
     return Boolean(formId && candidate.getAttribute("form") === formId);
   };
-  const candidates = [...document.querySelectorAll<HTMLButtonElement>(sendSelector)]
-    .filter(isAssociatedWithComposer);
+  const allCandidates = [...document.querySelectorAll<HTMLButtonElement>(sendSelector)];
+  const scopedCandidates = allCandidates.filter(isAssociatedWithComposer);
+  // Some ChatGPT builds expose the native send control at document level when
+  // the composer is a standalone textarea. Prefer a scoped control, but do not
+  // let hidden/disabled scoped lookalikes mask a unique visible host control.
+  const candidates = scopedCandidates.some(isVisibleAndEnabled) || form
+    ? scopedCandidates
+    : allCandidates;
   const validCandidates = candidates.filter(isVisibleAndEnabled);
   const exactTestIdCandidates = validCandidates.filter(candidate => candidate.getAttribute("data-testid") === "send-button");
-
-  // Prefer one exact ChatGPT send-button candidate. If the page has more than
-  // one equally valid candidate, fail closed rather than clicking arbitrarily.
   if (exactTestIdCandidates.length === 1) {
     const [button] = exactTestIdCandidates;
     if (button) return { kind: "button", button };
@@ -404,10 +416,6 @@ function resolveComposerSubmitTarget(document: Document): ComposerSubmitTarget {
     if (button) return { kind: "button", button };
   }
   if (validCandidates.length > 1) return null;
-
-  // A verified form is a safe fallback only when no host send candidates were
-  // found at all. Disabled, hidden, or ambiguous candidates must remain fail
-  // closed and must not be bypassed with requestSubmit().
   if (candidates.length === 0 && form) return { kind: "form", form };
   /* Synthetic Enter is intentionally not used as a primary send path. */
   return null;

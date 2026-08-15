@@ -9,6 +9,8 @@ import {
   normalizeIssuer,
 } from "../src/index.js";
 import {
+  parseControlAccessExchangeRequest,
+  parseControlAccessExchangeResponse,
   parseControlAuthoritySnapshot,
   READONLY_CAPABILITY_SCOPE,
 } from "../src/controlPlane.js";
@@ -107,5 +109,32 @@ describe("provider-neutral contract v1.1", () => {
       expiresAt: "2026-07-19T00:05:00.000Z",
       token: "must-not-be-carried",
     })).toThrow();
+  });
+
+  it("parses the strict device-bound access exchange contract", () => {
+    expect(parseControlAccessExchangeRequest({
+      exchangeVersion: 1,
+      endpointIdentity: "endpoint_identity_123456",
+    })).toEqual({
+      exchangeVersion: 1,
+      endpointIdentity: "endpoint_identity_123456",
+    });
+    expect(parseControlAccessExchangeResponse({
+      exchangeVersion: 1,
+      capabilityToken: "capability_token_123456",
+      expiresAt: "2099-07-19T00:05:00.000Z",
+    })).toEqual({
+      exchangeVersion: 1,
+      capabilityToken: "capability_token_123456",
+      expiresAt: "2099-07-19T00:05:00.000Z",
+    });
+  });
+
+  it("rejects exchange version, token, and unknown-field drift", () => {
+    expect(() => parseControlAccessExchangeRequest({ exchangeVersion: 2, endpointIdentity: "endpoint_identity_123456" })).toThrow();
+    expect(() => parseControlAccessExchangeRequest({ exchangeVersion: 1, endpointIdentity: "short" })).toThrow();
+    expect(() => parseControlAccessExchangeRequest({ exchangeVersion: 1, endpointIdentity: "endpoint_identity_123456", email: "authority@example.com" })).toThrow();
+    expect(() => parseControlAccessExchangeResponse({ exchangeVersion: 1, capabilityToken: "short", expiresAt: "2099-07-19T00:05:00.000Z" })).toThrow();
+    expect(() => parseControlAccessExchangeResponse({ exchangeVersion: 1, capabilityToken: "capability_token_123456", expiresAt: "not-a-date" })).toThrow();
   });
 });

@@ -17,5 +17,54 @@ describe("cloud runtime configuration", () => {
     expect(config.jwksCacheTtlSeconds).toBe(300);
     expect(config.jwksTimeoutMs).toBe(5000);
     expect(config.jwksMaxResponseBytes).toBeGreaterThan(0);
+    expect(config.ownerSubjectRebind).toBeNull();
+    expect(config.ownerSubjectReadback).toBeNull();
+  });
+
+  it("keeps the owner rebind route disabled unless the complete gate is present", () => {
+    expect(loadRuntimeConfig({ NODE_ENV: "test" }).ownerSubjectRebind).toBeNull();
+    expect(() => loadRuntimeConfig({
+      NODE_ENV: "staging",
+      DATABASE_URL: "postgresql://staging",
+      SUBJECT_HASH_SECRET_V1: "12345678901234567890123456789012",
+      OWNER_SUBJECT_REBIND_ENABLED: "true",
+    })).toThrowError("OWNER_SUBJECT_REBIND_OPERATION_ID");
+
+    const config = loadRuntimeConfig({
+      NODE_ENV: "staging",
+      DATABASE_URL: "postgresql://staging",
+      SUBJECT_HASH_SECRET_V1: "12345678901234567890123456789012",
+      OWNER_SUBJECT_REBIND_ENABLED: "true",
+      OWNER_SUBJECT_REBIND_OPERATION_ID: "00000000-0000-4000-8000-000000000001",
+      OWNER_SUBJECT_REBIND_OPERATOR_KEY_SHA256: "a".repeat(64),
+      OWNER_SUBJECT_REBIND_TARGET_USER_ID: "00000000-0000-4000-8000-000000000002",
+      OWNER_SUBJECT_REBIND_TARGET_WORKSPACE_ID: "00000000-0000-4000-8000-000000000003",
+      OWNER_SUBJECT_REBIND_EXPECTED_HASH_DIGEST: "b".repeat(64),
+    });
+    expect(config.ownerSubjectRebind).toEqual({
+      operationId: "00000000-0000-4000-8000-000000000001",
+      operatorKeySha256: "a".repeat(64),
+      targetUserId: "00000000-0000-4000-8000-000000000002",
+      targetWorkspaceId: "00000000-0000-4000-8000-000000000003",
+      expectedHashDigest: "b".repeat(64),
+    });
+  });
+
+  it("loads the readback gate only when both operation and key are present", () => {
+    expect(loadRuntimeConfig({ NODE_ENV: "test" }).ownerSubjectReadback).toBeNull();
+    expect(() => loadRuntimeConfig({
+      NODE_ENV: "test",
+      OWNER_SUBJECT_REBIND_READBACK_ENABLED: "true",
+    })).toThrowError("OWNER_SUBJECT_REBIND_READBACK_OPERATION_ID");
+
+    expect(loadRuntimeConfig({
+      NODE_ENV: "test",
+      OWNER_SUBJECT_REBIND_READBACK_ENABLED: "true",
+      OWNER_SUBJECT_REBIND_READBACK_OPERATION_ID: "00000000-0000-4000-8000-000000000001",
+      OWNER_SUBJECT_REBIND_READBACK_OPERATOR_KEY_SHA256: "c".repeat(64),
+    }).ownerSubjectReadback).toEqual({
+      operationId: "00000000-0000-4000-8000-000000000001",
+      operatorKeySha256: "c".repeat(64),
+    });
   });
 });

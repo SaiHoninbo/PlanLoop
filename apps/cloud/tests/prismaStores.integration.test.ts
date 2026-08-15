@@ -4,8 +4,22 @@ import { readFileSync } from "node:fs";
 import { PrismaClient } from "@prisma/client";
 import { canonicalDeviceProofBytes, canonicalHeartbeatBytes } from "@planloop/shared-contracts";
 import { approveEnrollmentRequest, enrollDevice, recordHeartbeat, requestDeviceEnrollment, type EnrollDeviceRequest, type HeartbeatRequest } from "../src/deviceService.js";
+import {
+  bindRepository,
+  createControlSession,
+  exchangeCloudflareAccessAssertion,
+  introspectReadonlyCapability,
+  setActiveGoal,
+} from "../src/controlPlaneService.js";
+import { PrismaControlPlaneStore } from "../src/stores/prismaControlPlaneStore.js";
 import { PrismaDeviceStore } from "../src/stores/prismaDeviceStore.js";
-import { cleanupPrismaFixture, createPrismaFixture, type PrismaFixture } from "./helpers/prismaFixtures.js";
+import { PrismaMembershipStore } from "../src/stores/prismaMembershipStore.js";
+import {
+  cleanupPrismaFixture,
+  createPrismaFixture,
+  TEST_SUBJECT_HASH_SECRET,
+  type PrismaFixture,
+} from "./helpers/prismaFixtures.js";
 
 const databaseUrl = process.env.TEST_DATABASE_URL;
 let prisma: PrismaClient | null = null;
@@ -140,6 +154,110 @@ describe.skipIf(!databaseUrl)("Prisma store disposable PostgreSQL integration", 
   afterAll(async () => {
     await prisma?.$disconnect();
     prisma = null;
+  });
+
+  it("exchanges one active Prisma endpoint session for a readonly capability and rejects unknown or revoked endpoints", async () => {
+    await withFixture(async (fixture, devices) => {
+      const enrolled = await enrollOne(fixture, devices);
+      const endpointIdentity = `endpoint_${randomUUID().replaceAll("-", "")}`;
+      const repositoryId = randomUUID();
+      const now = Date.now();
+      await devices.registerEndpointAtomically({
+        deviceId: enrolled.device.id,
+        organizationId: fixture.organizationId,
+        workspaceId: fixture.workspaceId,
+        endpointIdentity,
+      });
+      await db().logicalRepository.create({
+        data: {
+          id: repositoryId,
+          organizationId: fixture.organizationId,
+          workspaceId: fixture.workspaceId,
+          logicalKey: `planloop-${repositoryId}`,
+          displayName: "PlanLoop",
+          status: "ACTIVE",
+        },
+      });
+      await db().membershipRepositoryAssignment.create({
+        data: {
+          id: randomUUID(),
+          organizationId: fixture.organizationId,
+          workspaceId: fixture.workspaceId,
+          membershipId: fixture.membershipId,
+          repositoryId,
+          updatedAt: new Date(now),
+        },
+      });
+
+      const controlPlane = new PrismaControlPlaneStore(db());
+      const session = await createControlSession(
+        {
+          ...fixture.identity,
+          userId: fixture.userId,
+          membershipId: fixture.membershipId,
+          membershipActive: true,
+        },
+        {
+          workspaceId: fixture.workspaceId,
+          deviceId: enrolled.device.id,
+          membershipId: fixture.membershipId,
+          projectRef: "project_ref-01",
+        },
+        controlPlane,
+        devices,
+        now,
+      );
+      await bindRepository(session.id, repositoryId, controlPlane, now, fixture.userId);
+      await setActiveGoal(session.id, "PL_CONTROL_PLANE_G1", controlPlane, now, fixture.userId);
+
+      const memberships = new PrismaMembershipStore(db(), TEST_SUBJECT_HASH_SECRET);
+      const resolveMembership = (workspaceId: string) => memberships.resolveMembership(fixture.identity, workspaceId);
+      const exchanged = await exchangeCloudflareAccessAssertion(
+        fixture.identity,
+        endpointIdentity,
+        devices,
+        controlPlane,
+        resolveMembership,
+        now,
+      );
+      await expect(introspectReadonlyCapability(exchanged.capabilityToken, controlPlane, now + 1)).resolves.toMatchObject({
+        sessionId: session.id,
+        workspaceId: fixture.workspaceId,
+        deviceId: enrolled.device.id,
+        repositoryId,
+        activeGoalRef: "PL_CONTROL_PLANE_G1",
+        scope: ["readonly_filesystem"],
+      });
+      expect(await db().readonlyCapability.count({ where: { sessionId: session.id } })).toBe(1);
+
+      await expect(exchangeCloudflareAccessAssertion(
+        fixture.identity,
+        `unknown_${randomUUID().replaceAll("-", "")}`,
+        devices,
+        controlPlane,
+        resolveMembership,
+        now,
+      )).rejects.toMatchObject({ code: "ENDPOINT_NOT_FOUND" });
+      expect(await db().readonlyCapability.count({ where: { sessionId: session.id } })).toBe(1);
+
+      await devices.revokeDeviceAtomically({
+        deviceId: enrolled.device.id,
+        organizationId: fixture.organizationId,
+        workspaceId: fixture.workspaceId,
+        actorUserId: fixture.userId,
+        reason: "DIRECT_PRISMA_EXCHANGE_NEGATIVE",
+        now: now + 2,
+      });
+      await expect(exchangeCloudflareAccessAssertion(
+        fixture.identity,
+        endpointIdentity,
+        devices,
+        controlPlane,
+        resolveMembership,
+        now + 3,
+      )).rejects.toMatchObject({ code: "ENDPOINT_REVOKED" });
+      expect(await db().readonlyCapability.count({ where: { sessionId: session.id } })).toBe(1);
+    });
   });
 
   it("challenge creation and reuse returns one active challenge", async () => {

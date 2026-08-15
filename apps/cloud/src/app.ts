@@ -1,14 +1,16 @@
 import Fastify, { type FastifyInstance } from "fastify";
 import { z } from "zod";
 import { CloudDomainError } from "./errors.js";
-import { validateCloudAccessToken, type ProviderCandidateStore, type ValidatedCloudIdentity } from "./providerBinding.js";
+import { validateCloudAccessToken, validateCloudflareAccessAssertion, type ProviderCandidateStore, type ValidatedCloudIdentity } from "./providerBinding.js";
+import { executeOwnerSubjectReadback, executeOwnerSubjectRebind, type OwnerSubjectReadbackRuntime, type OwnerSubjectRebindRuntime } from "./ownerSubjectRebindService.js";
 import { approveEnrollmentRequest, requestDeviceEnrollment, recordHeartbeat, type DeviceStore } from "./deviceService.js";
 import { issueAuthoritySnapshot, type AuthoritySnapshotStore } from "./authoritySnapshotService.js";
-import { parseAuthoritySnapshotRequest } from "@planloop/shared-contracts";
+import { parseAuthoritySnapshotRequest, parseControlAccessExchangeRequest } from "@planloop/shared-contracts";
 import {
   bindRepository,
   closeControlSession,
   createControlSession,
+  exchangeCloudflareAccessAssertion,
   initializeProjectRef,
   introspectReadonlyCapability,
   issueReadonlyCapability,
@@ -65,6 +67,7 @@ const repositoryBindSchema = z.object({ repositoryId: uuid }).strict();
 const activeGoalSchema = z.object({ activeGoalRef: z.string().trim().min(1).max(256) }).strict();
 const capabilityIssueSchema = z.object({ ttlSeconds: z.number().int().min(1).max(900).optional() }).strict();
 const endpointSchema = z.object({ endpointIdentity: z.string().regex(/^[A-Za-z0-9_-]{16,256}$/) }).strict();
+const ownerSubjectRebindSchema = z.object({ operationId: uuid }).strict();
 
 function bearer(request: { headers: { authorization?: unknown } }): string {
   const raw = request.headers.authorization;
@@ -84,6 +87,22 @@ function capabilityBearer(request: { headers: { authorization?: unknown } }): st
   return match[1];
 }
 
+function cloudflareAccessAssertion(request: { headers: { [key: string]: string | string[] | undefined } }): string {
+  const raw = request.headers["cf-access-jwt-assertion"];
+  if (typeof raw !== "string" || raw.length === 0) {
+    throw new CloudDomainError("ACCESS_ASSERTION_REQUIRED", "Cloudflare Access assertion is required", 401);
+  }
+  return raw;
+}
+
+function operatorKey(request: { headers: { [key: string]: string | string[] | undefined } }): string {
+  const raw = request.headers["x-planloop-operator-key"];
+  if (typeof raw !== "string" || raw.length === 0) {
+    throw new CloudDomainError("OPERATOR_KEY_REQUIRED", "operator key is required", 403);
+  }
+  return raw;
+}
+
 function asCloudError(error: unknown, fallbackCode: string, fallbackStatus = 400): CloudDomainError {
   if (error instanceof CloudDomainError) return error;
   if (error instanceof z.ZodError) return new CloudDomainError("INVALID_REQUEST", "request validation failed", 400);
@@ -95,6 +114,8 @@ export interface CloudAppDependencies {
   deviceStore: DeviceStore;
   controlPlaneStore?: ControlPlaneStore;
   authoritySnapshotStore?: AuthoritySnapshotStore;
+  ownerSubjectRebind?: OwnerSubjectRebindRuntime;
+  ownerSubjectReadback?: OwnerSubjectReadbackRuntime;
   resolveMembership(identity: ValidatedCloudIdentity, workspaceId: string): Promise<{ membershipActive: boolean; role: string; membershipId?: string | null; userId?: string | null }>;
   readiness?: () => Promise<void>;
 }
@@ -139,6 +160,42 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       return reply.code(domain.httpStatus).send({ error: domain.code });
     }
   });
+
+  if (dependencies.ownerSubjectRebind) {
+    app.post("/v1/operator/owner-subject-rebind", async (request, reply) => {
+      try {
+        const body = ownerSubjectRebindSchema.parse(request.body);
+        const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+        await executeOwnerSubjectRebind(dependencies.ownerSubjectRebind!, {
+          operationId: body.operationId,
+          operatorKey: operatorKey(request),
+          identity,
+        });
+        return reply.send({ updated: 1 });
+      } catch (error) {
+        const domain = asCloudError(error, "OWNER_SUBJECT_REBIND_REJECTED", 403);
+        return reply.code(domain.httpStatus).send({ error: domain.code });
+      }
+    });
+  }
+
+  if (dependencies.ownerSubjectReadback) {
+    app.post("/v1/operator/owner-subject-rebind-target/readback", async (request, reply) => {
+      try {
+        const body = ownerSubjectRebindSchema.parse(request.body);
+        const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+        const result = await executeOwnerSubjectReadback(dependencies.ownerSubjectReadback!, {
+          operationId: body.operationId,
+          operatorKey: operatorKey(request),
+          identity,
+        });
+        return reply.send(result);
+      } catch (error) {
+        const domain = asCloudError(error, "OWNER_SUBJECT_READBACK_REJECTED", 403);
+        return reply.code(domain.httpStatus).send({ error: domain.code });
+      }
+    });
+  }
 
   app.post("/v1/devices/enrollment-challenges", async (request, reply) => {
     try {
@@ -312,6 +369,33 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       return reply.code(201).send({ sessionId: session.id, workspaceId: session.workspaceId, deviceId: session.deviceId, projectRef: session.projectRef, repositoryId: session.repositoryId, activeGoalRef: session.activeGoalRef, authorityRevision: session.authorityRevision, status: session.status });
     } catch (error) {
       const domain = asCloudError(error, "CONTROL_SESSION_CREATE_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post("/v1/control-access/exchange", async (request, reply) => {
+    try {
+      if (!dependencies.controlPlaneStore) throw new CloudDomainError("RUNTIME_NOT_READY", "control-plane persistence is not configured", 503);
+      let body;
+      try {
+        body = parseControlAccessExchangeRequest(request.body);
+      } catch {
+        throw new CloudDomainError("INVALID_CONTROL_ACCESS_EXCHANGE_REQUEST", "control access exchange request is invalid", 400);
+      }
+      const identity = await validateCloudflareAccessAssertion(cloudflareAccessAssertion(request), dependencies.providerStore);
+      const result = await exchangeCloudflareAccessAssertion(
+        identity,
+        body.endpointIdentity,
+        dependencies.deviceStore,
+        dependencies.controlPlaneStore,
+        async (workspaceId) => {
+          const membership = await dependencies.resolveMembership(identity, workspaceId);
+          return { membershipActive: membership.membershipActive, membershipId: membership.membershipId };
+        },
+      );
+      return reply.code(201).send(result);
+    } catch (error) {
+      const domain = asCloudError(error, "CONTROL_ACCESS_EXCHANGE_REJECTED", 403);
       return reply.code(domain.httpStatus).send({ error: domain.code });
     }
   });

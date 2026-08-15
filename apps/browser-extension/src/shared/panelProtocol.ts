@@ -1,5 +1,11 @@
 import type { ConversationNode } from "./navigationTypes.js";
 import type { PinnedAssistantMessage } from "./quickActions.js";
+import type {
+  WorkflowHandoffDraft,
+  WorkflowStatusCard,
+  WorkflowStatusCardDraft,
+  WorkflowStatusCardPatch,
+} from "./workflowStatus.js";
 
 export interface PanelContext {
   tabId: number;
@@ -51,6 +57,54 @@ export type PinMutationResponse =
     }
   | { ok: false; type: "PIN_RESULT"; code: string; message: string };
 
+export type SelectedContextCaptureErrorCode =
+  | "UNSUPPORTED_PAGE"
+  | "EMPTY_SELECTION"
+  | "SELECTION_TOO_LARGE"
+  | "CAPTURE_UNAVAILABLE";
+
+export type SelectedContextCaptureResponse =
+  | { type: "SELECTED_CONTEXT_CAPTURE_RESULT"; ok: true; text: string }
+  | {
+      type: "SELECTED_CONTEXT_CAPTURE_RESULT";
+      ok: false;
+      code: SelectedContextCaptureErrorCode;
+      message: string;
+    };
+
+export function isSelectedContextCaptureResponse(value: unknown): value is SelectedContextCaptureResponse {
+  if (!value || typeof value !== "object") return false;
+  const candidate = value as { type?: unknown; ok?: unknown; text?: unknown; code?: unknown; message?: unknown };
+  if (candidate.type !== "SELECTED_CONTEXT_CAPTURE_RESULT" || typeof candidate.ok !== "boolean") return false;
+  if (candidate.ok) return typeof candidate.text === "string";
+  return typeof candidate.code === "string" && typeof candidate.message === "string";
+}
+
+export type WorkflowStatusMutationResponse =
+  | { type: "WORKFLOW_STATUS_RESULT"; ok: true; cards: WorkflowStatusCard[] }
+  | { type: "WORKFLOW_STATUS_RESULT"; ok: false; code: string; message: string };
+
+export function isWorkflowStatusMutationResponse(value: unknown): value is WorkflowStatusMutationResponse {
+  if (!value || typeof value !== "object") return false;
+  const candidate = value as { type?: unknown; ok?: unknown; cards?: unknown; code?: unknown; message?: unknown };
+  if (candidate.type !== "WORKFLOW_STATUS_RESULT" || typeof candidate.ok !== "boolean") return false;
+  return candidate.ok
+    ? Array.isArray(candidate.cards)
+    : typeof candidate.code === "string" && typeof candidate.message === "string";
+}
+
+export type WorkflowStatusStateMessage = {
+  type: "WORKFLOW_STATUS_STATE";
+  cards: WorkflowStatusCard[];
+  invalidCount: number;
+};
+
+export function isWorkflowStatusStateMessage(value: unknown): value is WorkflowStatusStateMessage {
+  if (!value || typeof value !== "object") return false;
+  const candidate = value as { type?: unknown; cards?: unknown; invalidCount?: unknown };
+  return candidate.type === "WORKFLOW_STATUS_STATE" && Array.isArray(candidate.cards) && typeof candidate.invalidCount === "number";
+}
+
 export type PanelPortMessage = { type: "PANEL_PORT_READY" } | RuntimeMessage;
 
 export type RuntimeMessage =
@@ -69,6 +123,15 @@ export type RuntimeMessage =
   | { type: "NAVIGATE_TO_MESSAGE"; messageId: string; requestId?: string }
   | { type: "NAVIGATE_TO_PIN"; request: PinRequest }
   | { type: "TOGGLE_SIDE_PANEL_REQUEST" }
+  | { type: "CAPTURE_SELECTED_CONTEXT_REQUEST" }
+  | { type: "CAPTURE_SELECTED_CONTEXT" }
+  | { type: "WORKFLOW_STATUS_REQUEST_LIST" }
+  | { type: "WORKFLOW_STATUS_CREATE"; draft: WorkflowStatusCardDraft }
+  | { type: "WORKFLOW_STATUS_CREATE_FROM_HANDOFF"; draft: WorkflowHandoffDraft }
+  | { type: "WORKFLOW_STATUS_UPDATE"; cardId: string; patch: WorkflowStatusCardPatch }
+  | { type: "WORKFLOW_STATUS_DELETE"; cardId: string }
+  | { type: "WORKFLOW_STATUS_CLEAR_ALL" }
+  | WorkflowStatusStateMessage
   | { type: "OPEN_SIDE_PANEL_REQUEST" }
   | { type: "PANEL_VISIBILITY_CHANGED"; tabId: number; open: boolean }
   | { type: "PANEL_CONTEXT"; context: PanelContext }

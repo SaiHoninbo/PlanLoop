@@ -86,6 +86,85 @@ describe("quick action composer insertion", () => {
     expect(composer.querySelector("script")).toBeNull();
   });
 
+  it("honors a canceled beforeinput before mutating a textarea", () => {
+    const dom = createDom();
+    const composer = dom.window.document.querySelector<HTMLTextAreaElement>("textarea")!;
+    const beforeValues: string[] = [];
+    let inputEvents = 0;
+    composer.addEventListener("beforeinput", event => {
+      beforeValues.push(composer.value);
+      event.preventDefault();
+    });
+    composer.addEventListener("input", () => { inputEvents += 1; });
+    composer.value = "existing";
+    composer.focus();
+    composer.setSelectionRange(composer.value.length, composer.value.length);
+
+    expect(pasteComposer(dom.window.document, "new clipboard text")).toBe(false);
+    expect(beforeValues).toEqual(["existing"]);
+    expect(composer.value).toBe("existing");
+    expect(inputEvents).toBe(0);
+  });
+
+  it("honors a canceled beforeinput before mutating contenteditable HTML", () => {
+    const dom = createDom('<main><div id="prompt-textarea" contenteditable="true"><p>existing</p></div></main>');
+    const composer = dom.window.document.querySelector<HTMLElement>("#prompt-textarea")!;
+    Object.defineProperty(composer, "isContentEditable", { value: true });
+    const beforeHtml: string[] = [];
+    let inputEvents = 0;
+    composer.addEventListener("beforeinput", event => {
+      beforeHtml.push(composer.innerHTML);
+      event.preventDefault();
+    });
+    composer.addEventListener("input", () => { inputEvents += 1; });
+    const originalHtml = composer.innerHTML;
+
+    expect(pasteComposer(dom.window.document, "new clipboard text", null, "<strong>new clipboard text</strong>")).toBe(false);
+    expect(beforeHtml).toEqual([originalHtml]);
+    expect(composer.innerHTML).toBe(originalHtml);
+    expect(inputEvents).toBe(0);
+  });
+
+  it("honors a canceled beforeinput when filling a textarea", () => {
+    const dom = createDom();
+    const composer = dom.window.document.querySelector<HTMLTextAreaElement>("textarea")!;
+    const beforeValues: string[] = [];
+    let inputEvents = 0;
+    composer.addEventListener("beforeinput", event => {
+      beforeValues.push(composer.value);
+      event.preventDefault();
+    });
+    composer.addEventListener("input", () => { inputEvents += 1; });
+    composer.value = "existing";
+    composer.focus();
+    composer.setSelectionRange(composer.value.length, composer.value.length);
+
+    expect(fillComposer(dom.window.document, "new prompt")).toBe(false);
+    expect(beforeValues).toEqual(["existing"]);
+    expect(composer.value).toBe("existing");
+    expect(inputEvents).toBe(0);
+  });
+
+  it("honors a canceled beforeinput when filling contenteditable", () => {
+    const dom = createDom('<main><div id="prompt-textarea" contenteditable="true"><p>existing</p></div></main>');
+    const composer = dom.window.document.querySelector<HTMLElement>("#prompt-textarea")!;
+    Object.defineProperty(composer, "isContentEditable", { value: true });
+    const beforeHtml: string[] = [];
+    let inputEvents = 0;
+    composer.addEventListener("beforeinput", event => {
+      beforeHtml.push(composer.innerHTML);
+      event.preventDefault();
+    });
+    composer.addEventListener("input", () => { inputEvents += 1; });
+    const originalHtml = composer.innerHTML;
+
+    expect(fillComposer(dom.window.document, "new prompt")).toBe(false);
+    expect(beforeHtml).toEqual([originalHtml]);
+    expect(composer.innerHTML).toBe(originalHtml);
+    expect(inputEvents).toBe(0);
+  });
+
+
   it("inserts at the textarea caret and leaves the caret after the inserted prompt", () => {
     const dom = createDom();
     const composer = dom.window.document.querySelector<HTMLTextAreaElement>("textarea")!;
