@@ -1,0 +1,182 @@
+# Evidence classification: HISTORICAL_EVIDENCE_ONLY. This artifact preserves
+# its original Goal/HEAD/path/status claims and is not current acceptance.
+evidence_classification: HISTORICAL_EVIDENCE_ONLY
+goal_id: PL_MCP_2026_07_28_CANONICAL_INTEGRATION_V1
+result: READY_FOR_PM_READONLY_ACCEPTANCE
+pm_acceptance: PENDING
+operation_class: CANONICAL_SOURCE_AND_DEPENDENCY_INTEGRATION
+integration_performed: true
+production_enabled: false
+
+lineage:
+  candidate_goal_id: PL_MCP_2026_07_28_CANONICAL_INTEGRATION_CANDIDATE_V1
+  candidate_root: /private/tmp/planloop-mcp-canonical-integration-candidate-v1.txHdUv
+  candidate_head: 38d324f69123d88758f214b5a3cfda2b4468d966
+  candidate_status_digest: afdb27c71a864481cc35021e9585209de41acc57cff81a9a4744c8ada53a9478
+  accepted_candidate_mirror_manifest_sha256: 964c8e1907b28c63b908830ed8b5346123db7d10bb48c498e49703fd486d6104
+  target_snapshot: /private/tmp/planloop-mcp-canonical-integration-before-3F5KA0
+
+canonical_identity:
+  path: /Users/md/Antigravity MD/PlanLoop
+  remote: https://github.com/SaiHoninbo/PlanLoop.git
+  branch: main
+  head_before: 38d324f69123d88758f214b5a3cfda2b4468d966
+  head_after: 38d324f69123d88758f214b5a3cfda2b4468d966
+  index_before: EMPTY
+  index_after: EMPTY
+  status_before_integration:
+    entries: 95
+    digest: e42f87d274c8767f5f966dcb4994d0e9203879011936dabd0a064516d8f8e85b
+  status_after_integration_before_final_evidence:
+    entries: 112
+    digest: 81ab2dbaafb04f650d425e575052d3c4dfa2d1ce513c7cd3da11b12b22e85faf
+  status_after_final_evidence:
+    entries: 114
+    digest: d844cd2768e38aa4c0ee599349a5a2d9ef332ad35642e3f28822e787a2fa3103
+  tracked_baseline_preserved: true
+  canonical_head_unchanged: true
+
+integrated_paths:
+  - components/planloop-mcp/package.json
+  - components/planloop-mcp/package-lock.json
+  - components/planloop-mcp/src/index.ts
+  - components/planloop-mcp/src/modernProtocolAdapter.ts
+  - components/planloop-mcp/src/protocolAdapter.ts
+  - components/planloop-mcp/tests/mcpCompatibilityArtifacts.test.ts
+  - components/planloop-mcp/tests/protocolCompatibility.test.ts
+  - components/planloop-mcp/docs/mcp-compatibility/PL_MCP_2026_07_28_CANONICAL_INTEGRATION_CANDIDATE_V1.yaml
+  - components/planloop-mcp/docs/mcp-compatibility/PL_MCP_2026_07_28_CANONICAL_INTEGRATION_EXECUTION_EVIDENCE_V1.yaml
+  - components/planloop-mcp/docs/mcp-compatibility/PL_MCP_2026_07_28_CANONICAL_INTEGRATION_PLAN_V1.yaml
+  - components/planloop-mcp/docs/mcp-compatibility/PL_MCP_2026_07_28_CANONICAL_INTEGRATION_PM_READBACK_V1.yaml
+  - components/planloop-mcp/docs/mcp-compatibility/PL_MCP_2026_07_28_CANONICAL_INTEGRATION_VERIFIER_REPORT_V1.yaml
+  - components/planloop-mcp/docs/mcp-compatibility/PL_MCP_2026_07_28_CHANGE_MATRIX_V1.yaml
+  - components/planloop-mcp/docs/mcp-compatibility/PL_MCP_2026_07_28_COMPATIBILITY_AUDIT_V1.yaml
+  - components/planloop-mcp/docs/mcp-compatibility/PL_MCP_2026_07_28_EXECUTION_EVIDENCE_V1.yaml
+  - components/planloop-mcp/docs/mcp-compatibility/PL_MCP_2026_07_28_PM_READBACK_V1.yaml
+  - components/planloop-mcp/docs/mcp-compatibility/PL_MCP_2026_07_28_TEST_AND_ROLLOUT_PLAN_V1.yaml
+  - components/planloop-mcp/docs/mcp-compatibility/PL_MCP_DUAL_PROTOCOL_ARCHITECTURE_V1.md
+
+preserved_inherited_overlay:
+  paths:
+    - components/planloop-mcp/src/config.ts
+    - components/planloop-mcp/src/controlPlaneClient.ts
+    - components/planloop-mcp/src/controlledAuthority.ts
+    - components/planloop-mcp/src/policy.ts
+    - components/planloop-mcp/src/searchEngine.ts
+    - components/planloop-mcp/src/status.ts
+    - components/planloop-mcp/src/tools/searchText.ts
+    - components/planloop-mcp/tests/status.test.ts
+    - packages/shared-contracts/src/controlPlane.ts
+  note: These nine overlap paths remain byte-identical to the accepted candidate and inherited canonical baseline.
+shared_path_reconciled:
+  path: components/planloop-mcp/src/index.ts
+  candidate_hash: 18645d2da62b7cf114b18b2d0860fa3771b6d1e024e6ef55377d6577f71f63f8
+  canonical_authority_blocks_preserved: true
+  modern_routing_and_gate_added: true
+inherited_baseline_only_not_touched:
+  - components/planloop-mcp/README.md
+  - components/planloop-mcp/README.zh-TW.md
+  - components/planloop-mcp/docs/runtime-capability-matrix.md
+  - components/planloop-mcp/docs/status-contract.md
+  - components/planloop-mcp/scripts/manage-mcp-roots.sh
+  - components/planloop-mcp/scripts/restart-tunnel.sh
+  - components/planloop-mcp/scripts/runtime-common.sh
+  - components/planloop-mcp/scripts/start-multi-root.sh
+  - components/planloop-mcp/scripts/switch-root.sh
+  - components/planloop-mcp/tests/controlPlaneClient.test.ts
+  - components/planloop-mcp/tests/controlledAuthority.test.ts
+  - components/planloop-mcp/tests/root-manager.test.sh
+  - components/planloop-mcp/tests/searchEngine.test.ts
+  - packages/shared-contracts/tests/contracts.test.ts
+
+dependency_audit:
+  direct_additions:
+    - package: "@modelcontextprotocol/node"
+      version: 2.0.0
+      integrity: sha512-Y4hAC2XdGDUdDOCbLDOCA4+aL3NUldjsOWlDL/YwpAxrPhRm1xHd7lZ+mLacvZ9t3PaH28wgNoaLQGrIk1P2pg==
+    - package: "@modelcontextprotocol/server"
+      version: 2.0.0
+      integrity: sha512-YhHWdHfpFMQfd0prsEnxKeS3Qz3ytIGmsS0sth4KDjnacIT7hxk6hXHkJ9KysxlkvTM+WZAtQbbcUhdoP4Hvtw==
+  preserved:
+    - package: "@modelcontextprotocol/sdk"
+      version_range: ^1.29.0
+  explicitly_not_added:
+    - "@modelcontextprotocol/express"
+    - direct express dependency
+    - unrelated dependency upgrades
+  package_sha256:
+    before:
+      package_json: 7914660b41bbbf16a3b68140186f97427da5277a0a4fcdf71cea8a0627ad11fe
+      package_lock: cc88e55c2678893c700f55d5e963a24f4ca52096268a118aa83b6e9d1b579256
+    after:
+      package_json: 393ee479f7a58fff5daea530b4bf71ae178e62c0d497f5742b75c9e695441015
+      package_lock: 093cd8a5dfbc9063f58512afb4beae9ca34acfd3c294bc2c2a68d7b9c4e1c3fd
+  lockfile_diff: 48_insertions_0_deletions
+
+verification:
+  npm_ci:
+    components/planloop-mcp: PASS
+    packages/shared-contracts: PASS
+    packages/planloop-review-skills: PASS
+    apps/cloud: PASS
+  builds_and_checks:
+    shared_contracts_build: PASS
+    review_skills_build: PASS
+    mcp_check: PASS
+    mcp_build: PASS
+    git_diff_check: PASS
+  tests:
+    focused_protocol_and_artifact: 20_PASS_0_FAIL
+    inherited_authority_access_regressions: 19_PASS_0_FAIL
+    full_mcp_suite: 279_TOTAL_278_PASS_0_FAIL_1_CONTROLLED_SKIP
+    full_suite_skip_reason: missing_PLANLOOP_CROSS_LANE_prerequisites
+    transient_first_run_flake: orchestrator.readonlyGitObservation timeout; isolated rerun 16_PASS_0_FAIL; subsequent full suite PASS
+  runtime_smoke:
+    disposable_legacy_port: 18895
+    disposable_modern_port: 18896
+    legacy_initialize: HTTP_200
+    legacy_notification_initialized: HTTP_202_EMPTY_RESPONSE
+    legacy_tools_list: HTTP_200
+    legacy_tools_call: HTTP_200
+    modern_server_discover: HTTP_200
+    modern_tools_list: HTTP_200
+    modern_tools_call: HTTP_200
+    modern_gate_off: HTTP_400_FAIL_CLOSED
+    unknown_version: HTTP_400_FAIL_CLOSED
+    malformed_version: HTTP_400_FAIL_CLOSED
+    duplicate_version: HTTP_400_FAIL_CLOSED
+    disposable_ports_after_cleanup: NO_LISTENER
+    production_8787: READ_ONLY_HEALTH_200_UNTOUCHED
+  independent_verifier:
+    role: readonly_post_write_verifier
+    agent_id: /root/integration_independent_verifier
+    result: PASS_POST_WRITE_CANONICAL_READBACK
+    canonical_source_hashes: MATCH_CANDIDATE_MANIFEST
+    promoted_docs: BYTE_IDENTICAL_TO_CANDIDATE_MIRROR
+    inherited_baseline: PRESERVED
+    forbidden_operation_scan: PASS
+
+multi_agent:
+  requested_agents: 3
+  admitted_agents: 3
+  actual_execution_mode: MULTI_AGENT
+  source_writer: /root
+  readonly_path_reviewer: /root/integration_path_reviewer
+  readonly_dependency_reviewer: /root/integration_dependency_reviewer
+  independent_verifier: /root/integration_independent_verifier
+  source_writer_count: 1
+
+forbidden_operations:
+  stage: NOT_PERFORMED
+  commit: NOT_PERFORMED
+  push: NOT_PERFORMED
+  merge: NOT_PERFORMED
+  deploy: NOT_PERFORMED
+  production_runtime_mutation: NOT_PERFORMED
+  production_port_8787_mutation: NOT_PERFORMED
+  connector_mutation: NOT_PERFORMED
+  cloudflare_dns_access_mutation: NOT_PERFORMED
+  secret_operation: NOT_PERFORMED
+  destructive_git: NOT_PERFORMED
+
+next: PM_READONLY_ACCEPTANCE

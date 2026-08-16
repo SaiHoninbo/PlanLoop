@@ -1,0 +1,45 @@
+# Evidence classification: HISTORICAL_EVIDENCE_ONLY. Goal/HEAD/path/status
+# claims are retained as provenance and are not current Group5 acceptance.
+evidence_classification: HISTORICAL_EVIDENCE_ONLY
+goal_id: PL_MCP_2026_07_28_CANONICAL_INTEGRATION_CANDIDATE_V1
+codex_goal_id: 019f7a79-bfc5-7b71-9d52-a3c3a379ddee
+acceptance_mode: PM_READ_ONLY
+result: READY_FOR_PM_READONLY_ACCEPTANCE
+implementation_candidate: COMPLETE_INDEPENDENT_VERIFIER_PASS_WITH_DECLARED_LIMITS
+canonical_integration: NOT_PERFORMED
+production_enablement: NOT_PERFORMED
+candidate_status_entries: 27
+candidate_status_digest: afdb27c71a864481cc35021e9585209de41acc57cff81a9a4744c8ada53a9478
+declared_limits:
+  - parent compatibility artifacts remain parent context and are not silently relabeled
+  - independent verifier 019fc526-ad0e-7011-9ac5-32f88c6193ef completed with PASS_WITH_DECLARED_LIMITS
+  - independent verifier did not rerun the full component suite
+  - independent verifier did not relaunch runtime; coordinator environment smoke remains supporting evidence
+  - host process-table inspection was unavailable to the independent verifier
+  - full suite retains one inherited external cross-lane controlled skip
+  - no real production or external runtime was started
+  - package and lockfile changes exist only in the isolated candidate
+verifier:
+  id: 019fc526-ad0e-7011-9ac5-32f88c6193ef
+  result: PASS_WITH_DECLARED_LIMITS
+  focused_tests: 20_PASS_0_FAIL
+  full_suite_rerun: NOT_PERFORMED
+  runtime_launch_rerun: NOT_PERFORMED
+  source_and_command_gate_check: PASS
+accepted_behavior:
+  - legacy 2025 default preserved
+  - modern 2026 explicit opt-in preserved
+  - unknown, malformed, duplicate and mismatched protocol metadata fail closed
+  - authority/access-exchange runs before protocol dispatch
+  - modern and legacy lanes receive request-scoped policy context
+forbidden_operations:
+  - canonical_worktree_write
+  - stage
+  - commit
+  - push
+  - merge
+  - deploy
+  - production_enablement
+  - Cloudflare_DNS_Access_Tunnel_connector_mutation
+  - secret_operation
+next: PM_READONLY_ACCEPTANCE

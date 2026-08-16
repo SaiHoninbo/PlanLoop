@@ -1,0 +1,87 @@
+# Evidence classification: HISTORICAL_EVIDENCE_ONLY. Goal/HEAD/path/status
+# claims are retained as provenance and are not current Group5 acceptance.
+evidence_classification: HISTORICAL_EVIDENCE_ONLY
+goal_id: PL_MCP_2026_07_28_CANONICAL_INTEGRATION_CANDIDATE_V1
+codex_goal_id: 019f7a79-bfc5-7b71-9d52-a3c3a379ddee
+parent_codex_goal_id: NOT_APPLICABLE
+codex_goal_binding:
+  mode: SAME_CODEX_GOAL_SEQUENTIAL_CONTINUATION
+  prior_planloop_goal_id: PL_MCP_2026_07_28_CANONICAL_INTEGRATION_READINESS_V1
+  codex_goal_state: COMPLETE
+  actual_binding_readback: true
+  predecessor_codex_goal_id: NOT_CLAIMED
+  parallel_source_writer_goal: false
+objective: >
+  Build an isolated candidate that reconciles the accepted MCP 2026 runtime
+  enablement with canonical HEAD and the inherited dirty baseline without
+  modifying the canonical worktree or enabling production.
+canonical:
+  path: /Users/md/Antigravity MD/PlanLoop
+  remote: https://github.com/SaiHoninbo/PlanLoop.git
+  branch: main
+  head: 38d324f69123d88758f214b5a3cfda2b4468d966
+  index: EMPTY
+  default_status_entries: 93
+  default_status_digest: ee160407e0420d26ed12dd4d71504be9151904537750fb446ae7a531d52d0935
+  expanded_status_entries: 95
+  expanded_status_digest: e42f87d274c8767f5f966dcb4994d0e9203879011936dabd0a064516d8f8e85b
+candidate:
+  path: /private/tmp/planloop-mcp-canonical-integration-candidate-v1.txHdUv
+  base_head: 38d324f69123d88758f214b5a3cfda2b4468d966
+  status_entries: 27
+  status_digest: afdb27c71a864481cc35021e9585209de41acc57cff81a9a4744c8ada53a9478
+  source_writer: codex_current_goal_single_writer
+  canonical_mutation: NONE
+integration:
+  status: ISOLATED_CANDIDATE_ONLY
+  canonical_source_integration: NOT_PERFORMED
+  git_integration: NOT_PERFORMED
+  production_enablement: NOT_PERFORMED
+  three_way_reconciliation:
+    shared_path: components/planloop-mcp/src/index.ts
+    base: CLEAN_CANONICAL_HEAD
+    inherited: PRESERVED_AUTHORITY_AND_ACCESS_EXCHANGE
+    accepted: MODERN_PROTOCOL_ROUTING_AND_LEGACY_ADAPTER
+    result: RECONCILED_WITH_NO_CONFLICT_MARKERS
+  dependency_delta:
+    added_direct:
+      - "@modelcontextprotocol/node@2.0.0"
+      - "@modelcontextprotocol/server@2.0.0"
+    retained_legacy: "@modelcontextprotocol/sdk@^1.29.0"
+    forbidden_additions_absent:
+      - "@modelcontextprotocol/express"
+      - direct_express_dependency
+    lockfile_delta: 48_INSERTIONS_0_DELETIONS
+validation:
+  npm_ci_candidate: PASS
+  shared_contracts_build: PASS
+  review_skills_build: PASS
+  npm_run_check: PASS
+  npm_run_build: PASS
+  focused_protocol_and_artifact_tests: 20_PASS_0_FAIL
+  full_component_suite:
+    total: 269
+    passed: 268
+    failed: 0
+    controlled_skips: 1
+    skip_reason: INHERITED_EXTERNAL_CROSS_LANE_ENVIRONMENT_UNAVAILABLE
+  environment_gate_modern_server_discover: PASS
+  git_diff_check: PASS
+  production_runtime: NOT_STARTED
+limits:
+  - This is not canonical integration.
+  - Legacy 2025 remains the production default.
+  - Modern 2026 remains explicit opt-in only.
+  - Raw HTTP/runtime evidence remains outside the candidate summary package.
+  - The inherited 93/95 baseline remains unchanged and is not normalized.
+forbidden_operations:
+  - canonical_worktree_write
+  - stage
+  - commit
+  - push
+  - merge
+  - deploy
+  - production_enablement
+  - Cloudflare_DNS_Access_Tunnel_connector_mutation
+  - secret_operation
+result: READY_FOR_PM_READONLY_ACCEPTANCE

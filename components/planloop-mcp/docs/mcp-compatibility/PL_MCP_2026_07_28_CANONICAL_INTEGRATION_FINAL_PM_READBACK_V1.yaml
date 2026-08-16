@@ -1,0 +1,45 @@
+# Evidence classification: HISTORICAL_EVIDENCE_ONLY. Goal/HEAD/path/status
+# claims are retained as provenance and are not current Group5 acceptance.
+evidence_classification: HISTORICAL_EVIDENCE_ONLY
+goal_id: PL_MCP_2026_07_28_CANONICAL_INTEGRATION_V1
+pm_readback: READY_FOR_PM_READONLY_ACCEPTANCE
+pm_acceptance: PENDING
+implementation_accepted_by_writer: false
+canonical_integration: COMPLETE_PENDING_PM_READONLY_ACCEPTANCE
+canonical_worktree_modified: true
+canonical_head_unchanged: true
+production_enabled: false
+
+readback_sources:
+  final_evidence: components/planloop-mcp/docs/mcp-compatibility/PL_MCP_2026_07_28_CANONICAL_INTEGRATION_FINAL_EVIDENCE_V1.yaml
+  candidate_mirror: /Users/md/Antigravity MD/PlanLoop/.mcp-runtime/pm-readback-mcp-2026-canonical-integration-candidate-v1
+  runtime_evidence: /Users/md/Antigravity MD/PlanLoop/.mcp-runtime/pm-readback-mcp-2026-canonical-integration-v1/raw-http
+
+accepted_scope:
+  legacy_default_preserved: true
+  modern_runtime_explicit_opt_in: true
+  modern_runtime_enabled_in_production: false
+  direct_dependencies: ["@modelcontextprotocol/node@2.0.0", "@modelcontextprotocol/server@2.0.0"]
+  legacy_sdk_preserved: "@modelcontextprotocol/sdk^1.29.0"
+  direct_express_dependency: false
+  exact_path_overlap_with_inherited_baseline: 0
+
+verification_summary:
+  check: PASS
+  build: PASS
+  focused_protocol_artifact_tests: 20_PASS_0_FAIL
+  inherited_authority_access_tests: 19_PASS_0_FAIL
+  full_mcp_tests: 279_TOTAL_278_PASS_0_FAIL_1_CONTROLLED_SKIP
+  disposable_legacy_modern_negative_smoke: PASS
+  independent_verifier: PASS_POST_WRITE_CANONICAL_READBACK
+  package_and_lockfile_hashes: MATCH_ACCEPTED_DEPENDENCY_GATE
+  git_diff_check: PASS
+
+declared_limits:
+  - PM acceptance has not yet been performed by an independent PM reader.
+  - Production runtime remains on the legacy default and was not restarted or switched.
+  - Modern runtime is available only behind PLANLOOP_MCP_MODERN_RUNTIME_ENABLED=true.
+  - One inherited cross-lane test is skipped because PLANLOOP_CROSS_LANE_* prerequisites are absent.
+  - Canonical integration is not staged, committed, pushed, merged or deployed.
+
+required_pm_action: READ_ONLY_ACCEPTANCE

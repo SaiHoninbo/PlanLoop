@@ -1,0 +1,85 @@
+# Evidence classification: HISTORICAL_EVIDENCE_ONLY. Goal/HEAD/path/status
+# claims are retained as provenance and are not current Group5 acceptance.
+evidence_classification: HISTORICAL_EVIDENCE_ONLY
+artifact: PL_MCP_2026_07_28_EXECUTION_EVIDENCE_V1
+artifact_version: 1
+artifact_kind: mcp_execution_evidence
+goal_id: PL_MCP_2026_07_28_DUAL_PROTOCOL_READINESS_V1
+result: READY_FOR_PM_READONLY_ACCEPTANCE
+next: PM_READONLY_ACCEPTANCE
+pm_acceptance: NOT_STARTED
+observed_at_utc: 2026-08-03T00:00:00Z
+execution:
+  execution_profile: GPL_MA_ACCELERATED_DAG_V1
+  requested_agents: 3
+  admitted_agents: 3
+  rejected_agents: 0
+  actual_execution_mode: MULTI_AGENT
+  source_writer: /root
+  source_writer_worktree: /private/tmp/planloop-mcp-dual-protocol-writer-v1
+  independent_verifier: /root/independent_verifier
+  readonly_reviewers: [/root/protocol_reviewer, /root/repo_architecture_reviewer]
+  parallel_phases: [preflight, readonly-discovery, post-writer-review]
+repository:
+  canonical_path: /Users/md/Antigravity MD/PlanLoop
+  canonical_head_before: 38d324f69123d88758f214b5a3cfda2b4468d966
+  canonical_head_after: 38d324f69123d88758f214b5a3cfda2b4468d966
+  canonical_status_sha256_before_after: e42f87d274c8767f5f966dcb4994d0e9203879011936dabd0a064516d8f8e85b
+  writer_head: 38d324f69123d88758f214b5a3cfda2b4468d966
+  canonical_dirty_baseline_preserved: true
+  standalone_reference: /Users/md/Antigravity MD/PlanLoopMCP
+changed_paths:
+  - components/planloop-mcp/src/index.ts
+  - components/planloop-mcp/src/protocolAdapter.ts
+  - components/planloop-mcp/tests/protocolCompatibility.test.ts
+  - components/planloop-mcp/tests/mcpCompatibilityArtifacts.test.ts
+  - components/planloop-mcp/tests/controlledAuthorityCrossLane.e2e.test.ts
+  - components/planloop-mcp/docs/mcp-compatibility/PL_MCP_2026_07_28_COMPATIBILITY_AUDIT_V1.yaml
+  - components/planloop-mcp/docs/mcp-compatibility/PL_MCP_2026_07_28_CHANGE_MATRIX_V1.yaml
+  - components/planloop-mcp/docs/mcp-compatibility/PL_MCP_DUAL_PROTOCOL_ARCHITECTURE_V1.md
+  - components/planloop-mcp/docs/mcp-compatibility/PL_MCP_2026_07_28_TEST_AND_ROLLOUT_PLAN_V1.yaml
+  - components/planloop-mcp/docs/mcp-compatibility/PL_MCP_2026_07_28_EXECUTION_EVIDENCE_V1.yaml
+  - components/planloop-mcp/docs/mcp-compatibility/PL_MCP_2026_07_28_PM_READBACK_V1.yaml
+checks:
+  check: PASS
+  build: PASS
+  focused_http_compatibility: PASS_4_TESTS
+  artifact_contract_tests: PASS_2_TESTS
+  git_diff_check: PASS
+  full_component_test: PASS_264_TESTS_1_EXISTING_ENV_SKIP
+runtime_provenance:
+  required: true
+  source_matches: /Users/md/Antigravity MD/PlanLoop/components/planloop-mcp
+  active_process_source: component_dist_index
+  package_identity: readonly-filesystem-mcp@0.1.0
+  sdk_identity: '@modelcontextprotocol/sdk 1.29.0'
+  active_production_pid: 8346
+  active_production_port: 8787
+  active_production_log: /Users/md/Antigravity MD/PlanLoop/components/planloop-mcp/.mcp-runtime/server.log
+  active_production_dist_sha256: dbd67a8214f94a693e14a623ef111dbc4873fe7b4f5dbd6e2e19c375cefc03af
+  disposable_writer_port: 18792
+  disposable_writer_dist_sha256: 83b8bf004cae1ee27a69ebcf00bcee436cf1fadaa80d89e2a6267d13595d7b2f
+  disposable_runtime_stopped: true
+  tool_inventory: [list_dir, read_file, review_skills_list, review_skills_validate, review_skills_resolve, search_text]
+  modern_artifact: absent
+dependency_gate:
+  package_changed: false
+  lockfile_changed: false
+  modern_probe: BLOCKED_MATERIAL_DEPENDENCY_GATE_IF_EXECUTION_REQUIRED
+forbidden_operation_audit:
+  stage: not-performed
+  commit: not-performed
+  push: not-performed
+  merge: not-performed
+  deploy: not-performed
+  production_runtime_mutation: not-performed
+  cloudflare_dns_access_connector_mutation: not-performed
+verifier:
+  status: PASS
+  agent: /root/independent_verifier
+  findings: [none]
+  repairs: [none-required]
+  full_test_summary: 264_passed_1_existing_env_skip_0_failed
+  focused_test_summary: 6_passed_0_failed
+  forbidden_token_scan: PASS
+  canonical_identity_recheck: PASS

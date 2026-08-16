@@ -1,0 +1,131 @@
+# Evidence classification: HISTORICAL_EVIDENCE_ONLY. Goal/HEAD/path/status
+# claims are retained as provenance and are not current Group5 acceptance.
+evidence_classification: HISTORICAL_EVIDENCE_ONLY
+artifact: PL_MCP_2026_07_28_CHANGE_MATRIX_V1
+artifact_version: 1
+artifact_kind: mcp_protocol_change_matrix
+goal_id: PL_MCP_2026_07_28_DUAL_PROTOCOL_READINESS_V1
+protocol_status: STABLE_CURRENT
+stable_protocol_version: 2026-07-28
+previous_stable_protocol_version: 2025-11-25
+rows:
+  - feature: initialize
+    current_legacy_behavior: v1 SDK negotiates a supported 2025-era version.
+    stable_2025_behavior: Preserve initialize and readonly tool registration.
+    stable_2026_behavior: Per-request metadata and modern discovery are host-selected.
+    affected_paths: [src/protocolAdapter.ts, src/index.ts, tests/protocolCompatibility.test.ts]
+    risk: medium
+    production_impact: none; legacy remains default
+    recommendation: preserve-legacy-and-gate-modern
+    timing: defer-until-modern-runtime-gate
+    evidence: focused initialize test
+  - feature: protocol_session_and_mcp_session_id
+    current_legacy_behavior: Fresh stateless transport; no session header is emitted.
+    stable_2025_behavior: Stateless compatibility remains supported.
+    stable_2026_behavior: Protocol session is removed; request metadata is per request.
+    affected_paths: [src/protocolAdapter.ts, tests/protocolCompatibility.test.ts]
+    risk: medium
+    production_impact: no session state mutation
+    recommendation: keep-stateless-until-host-support
+    timing: defer-until-host-support
+    evidence: concurrent initialize and no-session-header assertions
+  - feature: server_requests_and_notifications
+    current_legacy_behavior: SDK handles notifications through Streamable HTTP.
+    stable_2025_behavior: Preserve notification acceptance.
+    stable_2026_behavior: Notifications remain response-less messages with per-request metadata.
+    affected_paths: [tests/protocolCompatibility.test.ts]
+    risk: low
+    production_impact: none
+    recommendation: pin-observed-notification-semantics
+    timing: now
+    evidence: notifications/initialized has no JSON-RPC response object
+  - feature: roots_sampling_logging
+    current_legacy_behavior: Filesystem roots are PlanLoop policy roots; logging is advertised.
+    stable_2025_behavior: No MCP Roots or Sampling authority is added.
+    stable_2026_behavior: Host capability mapping requires an explicit modern adapter.
+    affected_paths: [src/policy.ts, src/status.ts, docs/mcp-compatibility/PL_MCP_DUAL_PROTOCOL_ARCHITECTURE_V1.md]
+    risk: high
+    production_impact: authority boundary must not be widened
+    recommendation: do-not-map-automatically
+    timing: defer-until-modern-runtime-gate
+    evidence: architecture boundary
+  - feature: streamable_http
+    current_legacy_behavior: POST /mcp uses v1 StreamableHTTPServerTransport; GET/DELETE return 405.
+    stable_2025_behavior: Preserve local HTTP compatibility and host guard.
+    stable_2026_behavior: Modern streamable HTTP is selected only by an isolated v2 runtime.
+    affected_paths: [src/index.ts, src/protocolAdapter.ts]
+    risk: medium
+    production_impact: legacy port and route unchanged
+    recommendation: adapter-at-transport-boundary
+    timing: now-for-legacy; defer-until-modern-runtime-gate-for-v2
+    evidence: HTTP compatibility tests
+  - feature: auth_and_oauth
+    current_legacy_behavior: PlanLoop controlled/access-exchange authority runs before tool server creation.
+    stable_2025_behavior: Preserve bounded local authority and Cloudflare Access boundary.
+    stable_2026_behavior: Modern auth metadata must not replace PlanLoop authority.
+    affected_paths: [src/controlledAuthority.ts, src/controlPlaneClient.ts, src/policy.ts]
+    risk: critical
+    production_impact: no connector or Cloudflare mutation
+    recommendation: preserve-authority-boundary
+    timing: now
+    evidence: existing controlled authority regressions
+  - feature: errors
+    current_legacy_behavior: v1 JSON-RPC and PlanLoop bounded error envelopes remain observed.
+    stable_2025_behavior: Preserve fail-closed errors.
+    stable_2026_behavior: Modern standard codes are adapter-owned; no mechanical remapping.
+    affected_paths: [src/index.ts, src/controlledAuthority.ts]
+    risk: high
+    production_impact: no error-code drift in legacy lane
+    recommendation: observe-and-pin
+    timing: defer-until-modern-runtime-gate
+    evidence: negative compatibility tests
+  - feature: tool_schemas_and_ref
+    current_legacy_behavior: Existing readonly tool schemas are registered by McpServer.
+    stable_2025_behavior: Preserve six-tool inventory and deterministic ordering.
+    stable_2026_behavior: Schema/$ref behavior is modern adapter work.
+    affected_paths: [src/index.ts, src/tools/]
+    risk: medium
+    production_impact: no tool write authority
+    recommendation: preserve-tool-contract
+    timing: now
+    evidence: tools/list and existing tool tests
+  - feature: cache_hints
+    current_legacy_behavior: No cache hints are emitted.
+    stable_2025_behavior: No change.
+    stable_2026_behavior: Host-specific metadata requires modern runtime support.
+    affected_paths: [src/protocolAdapter.ts]
+    risk: low
+    production_impact: none
+    recommendation: defer
+    timing: defer-until-modern-runtime-gate
+    evidence: no modern artifact
+  - feature: subscriptions_listen
+    current_legacy_behavior: Not implemented.
+    stable_2025_behavior: Not required by current readonly tools.
+    stable_2026_behavior: Requires modern host/runtime seam.
+    affected_paths: [src/protocolAdapter.ts]
+    risk: high
+    production_impact: do not fabricate capability
+    recommendation: defer
+    timing: defer-until-host-support
+    evidence: architecture artifact
+  - feature: routing_headers_and_server_discover
+    current_legacy_behavior: No server/discover route is fabricated; SDK v1 handles supported headers.
+    stable_2025_behavior: Preserve no-discovery legacy lane.
+    stable_2026_behavior: Modern discovery is explicit and per request.
+    affected_paths: [src/protocolAdapter.ts, src/index.ts]
+    risk: high
+    production_impact: status must not claim modern capability
+    recommendation: fail-closed-until-v2
+    timing: defer-until-modern-runtime-gate
+    evidence: modern classification test
+  - feature: tasks_mcp_apps_and_extensions
+    current_legacy_behavior: Not implemented and not advertised.
+    stable_2025_behavior: No change.
+    stable_2026_behavior: Requires host opt-in and isolated artifact.
+    affected_paths: [docs/mcp-compatibility/PL_MCP_DUAL_PROTOCOL_ARCHITECTURE_V1.md]
+    risk: high
+    production_impact: no Goal/Task authority mapping
+    recommendation: defer
+    timing: defer-until-host-support
+    evidence: architecture boundary

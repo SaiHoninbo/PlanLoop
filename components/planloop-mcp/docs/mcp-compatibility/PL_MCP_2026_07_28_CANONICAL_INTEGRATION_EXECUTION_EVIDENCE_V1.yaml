@@ -1,0 +1,76 @@
+# Evidence classification: HISTORICAL_EVIDENCE_ONLY. Goal/HEAD/path/status
+# claims are retained as provenance and are not current Group5 acceptance.
+evidence_classification: HISTORICAL_EVIDENCE_ONLY
+goal_id: PL_MCP_2026_07_28_CANONICAL_INTEGRATION_CANDIDATE_V1
+codex_goal_id: 019f7a79-bfc5-7b71-9d52-a3c3a379ddee
+candidate_root: /private/tmp/planloop-mcp-canonical-integration-candidate-v1.txHdUv
+accepted_writer_root: /private/tmp/planloop-mcp-2026-runtime-writer-v1
+canonical_head: 38d324f69123d88758f214b5a3cfda2b4468d966
+source_state:
+  index_three_way_reconciliation: PASS
+  conflict_markers: 0
+  legacy_authority_block_preserved: true
+  modern_request_policy_context_bound: true
+  modern_runtime_gate: PLANLOOP_MCP_MODERN_RUNTIME_ENABLED
+  legacy_default_protocol: 2025-11-25
+  modern_opt_in_protocol: 2026-07-28
+dependency_state:
+  package_json_changed_in_candidate: true
+  package_lock_changed_in_candidate: true
+  direct_additions:
+    - package: "@modelcontextprotocol/node"
+      version: 2.0.0
+    - package: "@modelcontextprotocol/server"
+      version: 2.0.0
+  legacy_sdk_retained: "^1.29.0"
+  lockfile_insertions: 48
+  lockfile_deletions: 0
+commands:
+  - command: npm ci --ignore-scripts --no-audit --no-fund
+    scope: components/planloop-mcp
+    result: PASS
+  - command: npm ci --ignore-scripts --no-audit --no-fund
+    scope: packages/shared-contracts
+    result: PASS
+  - command: npm ci --ignore-scripts --no-audit --no-fund
+    scope: packages/planloop-review-skills
+    result: PASS
+  - command: npm ci --ignore-scripts --no-audit --no-fund
+    scope: apps/cloud
+    result: PASS
+  - command: npm run build
+    scope: packages/shared-contracts
+    result: PASS
+  - command: npm run build
+    scope: packages/planloop-review-skills
+    result: PASS
+  - command: npm run check
+    scope: components/planloop-mcp
+    result: PASS
+  - command: npm run build
+    scope: components/planloop-mcp
+    result: PASS
+  - command: npx tsx --test tests/protocolCompatibility.test.ts tests/mcpCompatibilityArtifacts.test.ts
+    scope: components/planloop-mcp
+    result: 20_PASS_0_FAIL
+  - command: npm test
+    scope: components/planloop-mcp
+    result: 269_TOTAL_268_PASS_0_FAIL_1_CONTROLLED_SKIP
+  - command: PLANLOOP_MCP_MODERN_RUNTIME_ENABLED=true disposable_server_discover_smoke
+    scope: components/planloop-mcp
+    result: PASS
+  - command: git diff --check
+    scope: candidate_root
+    result: PASS
+environment_boundary:
+  real_8787: NOT_STARTED
+  real_8788: NOT_STARTED
+  real_8797: NOT_STARTED
+  tunnel: NOT_STARTED
+  Cloudflare_DNS_Access: NOT_TOUCHED
+  secrets: NOT_USED
+evidence_provenance:
+  prior_writer_artifacts: PARENT_CONTEXT_ONLY
+  current_candidate_summary: REGENERATED_FOR_THIS_GOAL
+  raw_runtime_transcripts: NOT_PROMOTED
+result: READY_FOR_PM_READONLY_ACCEPTANCE

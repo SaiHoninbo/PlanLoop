@@ -1,0 +1,70 @@
+# Evidence classification: HISTORICAL_EVIDENCE_ONLY. Goal/HEAD/path/status
+# claims are retained as provenance and are not current Group5 acceptance.
+evidence_classification: HISTORICAL_EVIDENCE_ONLY
+goal_id: PL_MCP_2026_07_28_CANONICAL_INTEGRATION_CANDIDATE_V1
+codex_goal_id: 019f7a79-bfc5-7b71-9d52-a3c3a379ddee
+phase: ISOLATED_INTEGRATION_CANDIDATE
+source_writer_count: 1
+source_writer_identity: codex_current_goal_single_writer
+reviewers:
+  - id: 019fc512-5296-7ba3-b3eb-1ddf3003408a
+    role: three_way_authority_reviewer
+    access: READ_ONLY
+  - id: 019fc512-4fc6-7b63-9900-7e1b42fc9d00
+    role: dependency_lockfile_reviewer
+    access: READ_ONLY
+  - id: 019fc512-570c-71e2-8867-d6065227020b
+    role: protocol_compatibility_reviewer
+    access: READ_ONLY
+  - id: 019fc512-59a8-72c0-93c9-8e2082f916e2
+    role: evidence_scope_reviewer
+    access: READ_ONLY
+independent_verifier:
+  required: true
+  source_participation: FORBIDDEN
+  status: PENDING_FRESH_CANDIDATE_SNAPSHOT
+path_ownership:
+  inherited_overlay:
+    - components/planloop-mcp/src/config.ts
+    - components/planloop-mcp/src/controlPlaneClient.ts
+    - components/planloop-mcp/src/controlledAuthority.ts
+    - components/planloop-mcp/src/index.ts
+    - components/planloop-mcp/src/policy.ts
+    - components/planloop-mcp/src/searchEngine.ts
+    - components/planloop-mcp/src/status.ts
+    - components/planloop-mcp/src/tools/searchText.ts
+    - components/planloop-mcp/tests/status.test.ts
+    - packages/shared-contracts/src/controlPlane.ts
+  integrated_delta:
+    - components/planloop-mcp/package.json
+    - components/planloop-mcp/package-lock.json
+    - components/planloop-mcp/src/index.ts
+    - components/planloop-mcp/src/modernProtocolAdapter.ts
+    - components/planloop-mcp/src/protocolAdapter.ts
+    - components/planloop-mcp/tests/mcpCompatibilityArtifacts.test.ts
+    - components/planloop-mcp/tests/protocolCompatibility.test.ts
+  one_writer_per_path: true
+  canonical_write: FORBIDDEN
+review_findings:
+  authority:
+    result: CONDITIONAL_PASS_RECONCILED
+    disposition: PRESERVED_INHERITED_AUTHORITY_AND_ADDED_MODERN_ROUTING
+  dependency_lockfile:
+    result: PASS
+    disposition: DOCUMENTED_EXACT_TWO_DIRECT_DEPENDENCY_DELTA
+  protocol:
+    result: PASS_AFTER_CANDIDATE_REVERIFICATION
+    disposition: REGENERATED_CANDIDATE_EVIDENCE_REQUIRED
+  evidence_scope:
+    result: REPAIRABLE_PACKAGING_GAP
+    disposition: ADD_GOAL_BOUND_SUMMARIES_AND_EXCLUDE_RAW_EVIDENCE
+forbidden:
+  - source_writer_overlap
+  - canonical_source_write
+  - production_enablement
+  - runtime_or_cloud_mutation
+  - stage
+  - commit
+  - push
+  - merge
+  - deploy

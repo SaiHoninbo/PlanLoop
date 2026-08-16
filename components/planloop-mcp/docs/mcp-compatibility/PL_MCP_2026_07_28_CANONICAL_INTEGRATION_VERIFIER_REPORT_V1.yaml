@@ -1,0 +1,38 @@
+# Evidence classification: HISTORICAL_EVIDENCE_ONLY. Goal/HEAD/path/status
+# claims are retained as provenance and are not current Group5 acceptance.
+evidence_classification: HISTORICAL_EVIDENCE_ONLY
+goal_id: PL_MCP_2026_07_28_CANONICAL_INTEGRATION_CANDIDATE_V1
+codex_goal_id: 019f7a79-bfc5-7b71-9d52-a3c3a379ddee
+verifier_role: FRESH_INDEPENDENT_READ_ONLY_VERIFIER
+verifier_id: 019fc526-ad0e-7011-9ac5-32f88c6193ef
+reviewed_snapshot: afdb27c71a864481cc35021e9585209de41acc57cff81a9a4744c8ada53a9478
+source_mutation: NONE
+required_checks:
+  - exact candidate HEAD and status identity
+  - accepted source hashes
+  - package and lockfile deterministic identity
+  - npm run check
+  - npm run build
+  - focused protocol and artifact tests
+  - full component suite result
+  - environment gate smoke result
+  - git diff --check
+  - forbidden operation audit
+current_pre_verifier_evidence:
+  coordinator_check: PASS
+  coordinator_build: PASS
+  coordinator_focused_tests: 20_PASS_0_FAIL
+  coordinator_full_suite: 269_TOTAL_268_PASS_0_FAIL_1_CONTROLLED_SKIP
+  coordinator_environment_gate_smoke: PASS
+verifier_result: PASS_WITH_DECLARED_LIMITS
+verifier_check: PASS
+verifier_build: PASS
+verifier_focused_tests: 20_PASS_0_FAIL
+verifier_full_suite: NOT_RERUN
+verifier_status_before_after_equal: true
+verifier_candidate_source_mutation: NONE
+verifier_canonical_preservation: PASS
+verifier_limitations:
+  - process-table inspection unavailable in host
+  - runtime launch not repeated by verifier; source/command gate check used
+pm_claim: NOT_MADE

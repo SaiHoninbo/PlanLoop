@@ -54,8 +54,14 @@ PATH="$BIN_DIR:/usr/bin:/bin" \
   bash "$COMPONENT_ROOT/scripts/start-mcp-local.sh" >/dev/null
 
 grep -Fxq 'PORT=8787' "$CAPTURE_FILE"
+# The public-looking host is an HTTP Host-header allowlist entry only; the
+# process must still bind loopback and never receive mcp.foodiebro.tech as HOST.
 grep -Fxq 'HOST=127.0.0.1' "$CAPTURE_FILE"
-grep -Fxq 'ALLOWED_HOSTS=127.0.0.1,localhost,[::1]' "$CAPTURE_FILE"
+grep -Fxq 'ALLOWED_HOSTS=127.0.0.1,localhost,[::1],mcp.foodiebro.tech' "$CAPTURE_FILE"
+if grep -Fxq 'HOST=mcp.foodiebro.tech' "$CAPTURE_FILE"; then
+  echo "mcp.foodiebro.tech must not become the local socket bind address." >&2
+  exit 1
+fi
 grep -Fxq "MCP_ROOTS_FILE=$CONFIG_FILE" "$CAPTURE_FILE"
 
 if PATH="$BIN_DIR:/usr/bin:/bin" \

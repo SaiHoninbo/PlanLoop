@@ -1,0 +1,74 @@
+# Evidence classification: HISTORICAL_EVIDENCE_ONLY. Baseline metadata below
+# is retained for provenance and is not current Group5 acceptance evidence.
+evidence_classification: HISTORICAL_EVIDENCE_ONLY
+artifact: PL_MCP_2026_07_28_COMPATIBILITY_AUDIT_V1
+artifact_version: 1
+artifact_kind: mcp_protocol_compatibility_audit
+goal_id: PL_MCP_2026_07_28_DUAL_PROTOCOL_READINESS_V1
+protocol_status: STABLE_CURRENT
+stable_protocol_version: 2026-07-28
+previous_stable_protocol_version: 2025-11-25
+rc_status: HISTORICAL_PRERELEASE
+observed_at_utc: 2026-08-03T00:00:00Z
+repository:
+  canonical_path: /Users/md/Antigravity MD/PlanLoop/components/planloop-mcp
+  standalone_reference: /Users/md/Antigravity MD/PlanLoopMCP
+  standalone_mode: READONLY_DIVERGENCE_REFERENCE_ONLY
+baseline:
+  head: 38d324f69123d88758f214b5a3cfda2b4468d966
+  branch: main
+  remote: https://github.com/SaiHoninbo/PlanLoop.git
+  package: readonly-filesystem-mcp@0.1.0
+  sdk_dependency: '@modelcontextprotocol/sdk ^1.29.0'
+  sdk_lock_resolution: 1.29.0
+  modern_sdk_target: '@modelcontextprotocol/server@2.0.0'
+  modern_artifact_available_locally: false
+current_reconciliation:
+  canonical_path: /Users/boss/MD Codex/PlanLoop
+  observed_head: a901537378e397b128c5aa164cee25d648cb522b
+  observed_tree: 6de860d489d2be071406bda5215f92b59ade4f29
+  historical_false_metadata_scope: 38d324f69123d88758f214b5a3cfda2b4468d966
+  source_modern_artifact_present_at_observed_head: true
+  modern_runtime_enabled: false
+  runtime_dependency_install_observed: false
+  modern_artifact_available_locally: false
+  reason: >-
+    The historical false value is retained for the captured baseline. Current
+    HEAD contains the modern adapter source and locked package declarations,
+    but this recovery does not install dependencies or claim a runnable modern
+    runtime. A future enablement must rebaseline this evidence independently.
+  acceptance_status: NOT_CURRENT_ACCEPTANCE
+boundary:
+  production_default: legacy-2025
+  modern_runtime: DISABLED_UNLESS_ISOLATED_ARTIFACT_EXISTS
+  canonical_dependency_change: FORBIDDEN
+  canonical_lockfile_change: FORBIDDEN
+  production_mutation: FORBIDDEN
+findings:
+  - id: LEGACY_HTTP_COMPATIBILITY
+    result: PRESERVED
+    detail: Stateless Streamable HTTP with a fresh v1 transport per POST remains the production lane.
+  - id: INITIALIZE
+    result: OBSERVED_AND_PINNED
+    detail: SDK 1.29.0 negotiates the supported 2025-era protocol; no 2026 runtime is claimed.
+  - id: NOTIFICATIONS_INITIALIZED
+    result: OBSERVED
+    detail: Notification is accepted without a JSON-RPC response object.
+  - id: PRE_INITIALIZE_TOOLS
+    result: OBSERVED_AND_PINNED
+    detail: tools/list and tools/call are compared before and after initialize without assuming success.
+  - id: MODERN_2026
+    result: DEFERRED
+    classification: defer-until-modern-runtime-gate
+    detail: No local v2 artifact is available; modern execution requires a separately isolated dependency operation.
+  - id: HOST_SUPPORT
+    result: DEFERRED
+    classification: defer-until-host-support
+    detail: Production routing remains legacy until a host can explicitly select and isolate the modern lane.
+evidence:
+  source: src/protocolAdapter.ts
+  route: src/index.ts
+  focused_tests: tests/protocolCompatibility.test.ts
+  artifacts: docs/mcp-compatibility/
+  official_spec: https://modelcontextprotocol.io/specification/2026-07-28
+  sdk_release: https://github.com/modelcontextprotocol/typescript-sdk/releases/tag/%40modelcontextprotocol/server%402.0.0

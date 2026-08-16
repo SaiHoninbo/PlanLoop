@@ -5,8 +5,11 @@ set -euo pipefail
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/runtime-common.sh"
 
 CONFIG_PATH="${MCP_ROOTS_FILE:-$ROOT_DIR/mcp-roots.conf}"
+# HOST is the socket bind address. ALLOWED_HOSTS only validates the HTTP Host
+# header; it does not widen the listener or publish DNS. Keep this distinction
+# explicit so a named tunnel may address the loopback-only runtime safely.
 LOCAL_HOST="127.0.0.1"
-LOCAL_ALLOWED_HOSTS="127.0.0.1,localhost,[::1]"
+LOCAL_ALLOWED_HOSTS="127.0.0.1,localhost,[::1],mcp.foodiebro.tech"
 LOCAL_PORT="${LEGACY_LOCAL_PORT:-8787}"
 
 config_has_mappings() {

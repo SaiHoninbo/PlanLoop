@@ -1,0 +1,35 @@
+# Evidence classification: HISTORICAL_EVIDENCE_ONLY. Goal/HEAD/path/status
+# claims are retained as provenance and are not current Group5 acceptance.
+evidence_classification: HISTORICAL_EVIDENCE_ONLY
+artifact: PL_MCP_2026_07_28_TEST_AND_ROLLOUT_PLAN_V1
+artifact_version: 1
+artifact_kind: mcp_test_and_rollout_plan
+goal_id: PL_MCP_2026_07_28_DUAL_PROTOCOL_READINESS_V1
+protocol_status: STABLE_CURRENT
+execution_profile: GPL_MA_ACCELERATED_DAG_V1
+production_policy:
+  legacy_2025_default: PRESERVE
+  modern_2026_runtime: DISABLED_UNLESS_ISOLATED_ARTIFACT_EXISTS
+  cloudflare_dns_access_connector_mutation: FORBIDDEN
+test_lanes:
+  - name: inherited-baseline
+    checks: [npm run check, npm run build, npm test, git diff --check]
+  - name: legacy-http-compatibility
+    tests: [initialize, notifications/initialized, pre-initialize-tools, malformed, traversal, denied-git, GET/DELETE-405]
+  - name: isolation
+    tests: [concurrent-initialize, fresh-transport-per-request, controlled-authority-negative]
+  - name: modern-probe
+    result: dependency-gated
+    classification: defer-until-modern-runtime-gate
+    requirement: local v2 artifact and explicit host support
+rollout:
+  default: legacy-2025
+  enable_modern: never-by-default
+  rollback: fail-closed-to-legacy-only
+  production_mutations: none
+gates:
+  - runtime_provenance
+  - package_and_lockfile_identity
+  - source_writer_completion
+  - independent_verification
+  - pm_readonly_acceptance

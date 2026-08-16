@@ -1,0 +1,30 @@
+# Evidence classification: HISTORICAL_EVIDENCE_ONLY. Goal/HEAD/path/status
+# claims are retained as provenance and are not current Group5 acceptance.
+evidence_classification: HISTORICAL_EVIDENCE_ONLY
+artifact: PL_MCP_2026_07_28_PM_READBACK_V1
+artifact_version: 1
+artifact_kind: mcp_pm_readback
+goal_id: PL_MCP_2026_07_28_DUAL_PROTOCOL_READINESS_V1
+result: READY_FOR_PM_READONLY_ACCEPTANCE
+next: PM_READONLY_ACCEPTANCE
+pm_acceptance: NOT_STARTED
+source_writer_completion: COMPLETE
+independent_verification: PASS
+scope:
+  canonical_component: /Users/md/Antigravity MD/PlanLoop/components/planloop-mcp
+  isolated_writer: /private/tmp/planloop-mcp-dual-protocol-writer-v1
+  standalone_repo: READONLY_DIVERGENCE_REFERENCE_ONLY
+stable_naming:
+  rc_artifacts_removed_from_new_evidence: true
+  defer_until_final_removed: true
+  replacements: [defer-until-host-support, defer-until-modern-runtime-gate]
+acceptance_readback:
+  legacy_default_preserved: true
+  notification_semantics_pinned: true
+  pre_initialize_tools_observed: true
+  production_runtime_provenance_gate: true
+  dependency_lockfile_unchanged: true
+  production_mutations: none
+  verifier_findings: none
+  verifier_repairs: none-required
+required_next_action: PM_READONLY_ACCEPTANCE
