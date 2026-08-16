@@ -1,4 +1,6 @@
-import { buildCloudApp } from "./app.js";
+import { readFile } from "node:fs/promises";
+import { timingSafeEqual } from "node:crypto";
+import { buildCloudApp, type MembershipResolutionDiagnostic } from "./app.js";
 import { JwksResolver } from "./jwksResolver.js";
 import { createPrismaClient, assertDatabaseReady } from "./prismaClient.js";
 import { PrismaDeviceStore } from "./stores/prismaDeviceStore.js";
@@ -6,6 +8,7 @@ import { PrismaMembershipStore } from "./stores/prismaMembershipStore.js";
 import { PrismaProviderCandidateStore } from "./stores/prismaProviderCandidateStore.js";
 import { PrismaControlPlaneStore } from "./stores/prismaControlPlaneStore.js";
 import { PrismaAuthoritySnapshotStore } from "./stores/prismaAuthoritySnapshotStore.js";
+import { PrismaDesktopConcurrencyStore } from "./stores/prismaDesktopConcurrencyStore.js";
 import { loadRuntimeConfig } from "./runtimeConfig.js";
 
 export async function createProductionServer(env: NodeJS.ProcessEnv = process.env) {
@@ -18,14 +21,60 @@ export async function createProductionServer(env: NodeJS.ProcessEnv = process.en
   });
   const providerStore = new PrismaProviderCandidateStore(prisma, jwks);
   const membershipStore = new PrismaMembershipStore(prisma, config.subjectHashSecret!);
+  let recoveryState: "available" | "in-flight" | "consumed" = config.internalBetaRecoveryHeaderFile ? "available" : "consumed";
+  const recoveryHeaderMatches = async (provided: string): Promise<boolean> => {
+    if (!config.internalBetaRecoveryHeaderFile || recoveryState !== "available") return false;
+    let expected: string;
+    try {
+      expected = (await readFile(config.internalBetaRecoveryHeaderFile, "utf8")).trim();
+    } catch {
+      return false;
+    }
+    const expectedBytes = Buffer.from(expected, "utf8");
+    const providedBytes = Buffer.from(provided, "utf8");
+    return expectedBytes.length > 0 && expectedBytes.length === providedBytes.length && timingSafeEqual(expectedBytes, providedBytes);
+  };
+  const recoverMembership = async (
+    identity: Parameters<NonNullable<Parameters<typeof buildCloudApp>[0]["recoverMembership"]>>[0],
+    request: Parameters<NonNullable<Parameters<typeof buildCloudApp>[0]["recoverMembership"]>>[1],
+    providedHeader: string,
+  ) => {
+    if (recoveryState !== "available" || !(await recoveryHeaderMatches(providedHeader))) return null;
+    recoveryState = "in-flight";
+    try {
+      const result = await membershipStore.claimExistingMembershipForPrincipal(identity, request);
+      recoveryState = result ? "consumed" : "available";
+      return result;
+    } catch (error) {
+      recoveryState = "available";
+      throw error;
+    }
+  };
+  const logMembershipResolutionRejected = (diagnostic: MembershipResolutionDiagnostic): void => {
+    console.info(
+      [
+        "event=enrollmentChallenge.membershipResolutionRejected",
+        `identityOrganizationMatchesRequest=${diagnostic.identityOrganizationMatchesRequest}`,
+        `userResolved=${diagnostic.userResolved}`,
+        `membershipActive=${diagnostic.membershipActive}`,
+        `membershipIdPresent=${diagnostic.membershipIdPresent}`,
+        `requestedMembershipMatches=${diagnostic.requestedMembershipMatches}`,
+      ].join(" "),
+    );
+  };
   const app = buildCloudApp({
     providerStore,
     deviceStore: new PrismaDeviceStore(prisma),
     controlPlaneStore: new PrismaControlPlaneStore(prisma),
+    goalBindingPrisma: prisma,
+    repoLocalAuthorityPrisma: prisma,
     authoritySnapshotStore: new PrismaAuthoritySnapshotStore(prisma),
+    desktopConcurrencyStore: new PrismaDesktopConcurrencyStore(prisma),
     ownerSubjectRebind: config.ownerSubjectRebind ? { config: config.ownerSubjectRebind, persistence: membershipStore } : undefined,
     ownerSubjectReadback: config.ownerSubjectReadback ? { config: config.ownerSubjectReadback, persistence: membershipStore } : undefined,
     resolveMembership: (identity, workspaceId) => membershipStore.resolveMembership(identity, workspaceId),
+    recoverMembership,
+    onMembershipResolutionRejected: logMembershipResolutionRejected,
     readiness: () => assertDatabaseReady(prisma),
   });
   app.addHook("onClose", async () => {

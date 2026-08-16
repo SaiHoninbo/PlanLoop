@@ -91,6 +91,7 @@ describe("S2A project identity and mutation audit", () => {
       status: "ACTIVE",
     });
     store.addMembershipRepositoryAssignment("membership-1", "repo-1");
+    store.addDeviceRepositoryDeclaration("membership-1", "repo-1", "workspace-1", "device-1");
     const issued = await issueReadonlyCapability("session-legacy", {}, store);
 
     const initialized = await initializeProjectRef("session-legacy", "project_ref-01", "user-1", store);
@@ -144,6 +145,7 @@ describe("S2A project identity and mutation audit", () => {
       status: "ACTIVE",
     });
     store.addMembershipRepositoryAssignment("membership-1", "repo-1");
+    store.addDeviceRepositoryDeclaration("membership-1", "repo-1", "workspace-1", "device-1");
     const session = await createControlSession(human, {
       workspaceId: "workspace-1",
       deviceId: "device-1",

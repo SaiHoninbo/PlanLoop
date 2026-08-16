@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { generateKeyPairSync, randomUUID, sign, type KeyObject } from "node:crypto";
 import { PrismaClient } from "@prisma/client";
 import { canonicalDeviceProofBytes, canonicalHeartbeatBytes } from "@planloop/shared-contracts";
-import { approveEnrollmentRequest, enrollDevice, recordHeartbeat, requestDeviceEnrollment, type EnrollDeviceRequest, type HeartbeatRequest } from "../src/deviceService.js";
+import { approveEnrollmentRequest, enrollDevice, publicKeyHashFromPem, recordHeartbeat, requestDeviceEnrollment, type EnrollDeviceRequest, type HeartbeatRequest } from "../src/deviceService.js";
 import { PrismaDeviceStore } from "../src/stores/prismaDeviceStore.js";
 import { cleanupPrismaFixture, createPrismaFixture, type PrismaFixture } from "./helpers/prismaFixtures.js";
 
@@ -68,6 +68,86 @@ async function enrollOne(
   const pending = await requestDeviceEnrollment({ ...fixture.identity, membershipActive: true, membershipId: fixture.membershipId, role: "member", userId: humanUserId }, request, store, now);
   const device = await approveEnrollmentRequest({ ...fixture.identity, membershipActive: true, role: "workspace_owner", userId: humanUserId }, { requestId: pending.request.id, organizationId: fixture.organizationId, workspaceId: fixture.workspaceId, now }, store, now);
   return { device, request, enrollmentRequest: pending.request, key, challenge };
+}
+
+async function createPendingEnrollment(
+  fixture: PrismaFixture,
+  store: PrismaDeviceStore,
+  initialNow: number,
+  key = newDeviceKey(),
+  deviceId: string = randomUUID(),
+) {
+  const challenge = await store.createOrReturnEnrollmentChallenge({
+    deviceId,
+    organizationId: fixture.organizationId,
+    workspaceId: fixture.workspaceId,
+    createdByUserId: fixture.userId,
+    now: initialNow,
+  });
+  const request: EnrollDeviceRequest = {
+    deviceId,
+    organizationId: fixture.organizationId,
+    workspaceId: fixture.workspaceId,
+    membershipId: fixture.membershipId,
+    idempotencyKey: `idempotency-${deviceId}`,
+    challengeId: challenge.challengeId,
+    nonce: challenge.nonce,
+    issuedAt: new Date(initialNow).toISOString(),
+    publicKeyPem: key.publicKeyPem,
+    deviceKeySignature: "",
+  };
+  request.deviceKeySignature = signDeviceProof(key.privateKey, request);
+  await db().device.create({
+    data: {
+      id: deviceId,
+      organizationId: fixture.organizationId,
+      workspaceId: fixture.workspaceId,
+      publicKeyPem: key.publicKeyPem,
+      publicKeyHash: publicKeyHashFromPem(key.publicKeyPem),
+      status: "PENDING",
+      membershipId: null,
+    },
+  });
+  const enrollmentRequestId = randomUUID();
+  await db().enrollmentRequest.create({
+    data: {
+      id: enrollmentRequestId,
+      idempotencyKey: request.idempotencyKey,
+      organizationId: fixture.organizationId,
+      workspaceId: fixture.workspaceId,
+      membershipId: fixture.membershipId,
+      deviceId,
+      status: "PENDING",
+      expiresAt: new Date(initialNow + 10 * 60_000),
+      createdAt: new Date(initialNow),
+      updatedAt: new Date(initialNow),
+    },
+  });
+  const pendingRequest = await store.getEnrollmentRequestByIdempotencyKey(request.idempotencyKey);
+  const pendingDevice = await store.getDevice(deviceId);
+  if (!pendingRequest || !pendingDevice) throw new Error("legacy pending enrollment fixture was not created");
+  const pending = { request: pendingRequest, device: pendingDevice };
+  return { pending, request, key, challenge };
+}
+
+function renewEnrollmentRequest(
+  fixture: PrismaFixture,
+  pending: Awaited<ReturnType<typeof createPendingEnrollment>>,
+  challenge: { challengeId: string; nonce: string },
+  now: number,
+): EnrollDeviceRequest {
+  const request: EnrollDeviceRequest = {
+    ...pending.request,
+    organizationId: fixture.organizationId,
+    workspaceId: fixture.workspaceId,
+    membershipId: fixture.membershipId,
+    challengeId: challenge.challengeId,
+    nonce: challenge.nonce,
+    issuedAt: new Date(now).toISOString(),
+    deviceKeySignature: "",
+  };
+  request.deviceKeySignature = signDeviceProof(pending.key.privateKey, request);
+  return request;
 }
 
 function heartbeatRequest(fixture: PrismaFixture, enrolled: Awaited<ReturnType<typeof enrollOne>>, nonce: string = randomUUID()): HeartbeatRequest {
@@ -147,14 +227,14 @@ describe.skipIf(!databaseUrl)("Prisma device lifecycle integration", () => {
     });
   });
 
-  it("approval failure preserves the pending request and device without consuming the challenge", async () => {
+  it("a rejected administrative approval does not roll back completed self-enrollment", async () => {
     await withFixture(async (fixture, store) => {
       const deviceId = randomUUID();
       await expect(enrollOne(fixture, store, newDeviceKey(), deviceId, "not-a-valid-uuid")).rejects.toBeDefined();
-      expect(await db().device.findUnique({ where: { id: deviceId } })).toMatchObject({ status: "PENDING", membershipId: null });
-      expect(await db().enrollmentRequest.findFirst({ where: { deviceId } })).toMatchObject({ status: "PENDING", membershipId: fixture.membershipId });
-      expect((await db().enrollmentChallenge.findFirst({ where: { deviceId } }))?.consumedAt).toBeNull();
-      expect(await db().deviceEnrollment.count({ where: { deviceId } })).toBe(0);
+      expect(await db().device.findUnique({ where: { id: deviceId } })).toMatchObject({ status: "ACTIVE", membershipId: fixture.membershipId });
+      expect(await db().enrollmentRequest.findFirst({ where: { deviceId } })).toMatchObject({ status: "APPROVED", membershipId: fixture.membershipId, approvedByUserId: null });
+      expect((await db().enrollmentChallenge.findFirst({ where: { deviceId } }))?.consumedAt).not.toBeNull();
+      expect(await db().deviceEnrollment.count({ where: { deviceId } })).toBe(1);
     });
   });
 
@@ -171,6 +251,114 @@ describe.skipIf(!databaseUrl)("Prisma device lifecycle integration", () => {
       expect(second.device.publicKeyHash).toBe(first.device.publicKeyHash);
       expect(second.request.id).toBe(first.enrollmentRequest.id);
       expect((await db().device.count({ where: { id: first.device.id } }))).toBe(1);
+    });
+  });
+
+  it("expired_pending_idempotent_renewal updates the same request and preserves the binding", async () => {
+    await withFixture(async (fixture, store) => {
+      const initialNow = Date.now() - 11 * 60_000;
+      const pending = await createPendingEnrollment(fixture, store, initialNow);
+      const renewalNow = Date.now();
+      const freshChallenge = await store.createOrReturnEnrollmentChallenge({
+        deviceId: pending.request.deviceId,
+        organizationId: fixture.organizationId,
+        workspaceId: fixture.workspaceId,
+        createdByUserId: fixture.userId,
+        now: renewalNow,
+      });
+      const renewed = await requestDeviceEnrollment(
+        { ...fixture.identity, membershipActive: true, membershipId: fixture.membershipId, role: "member", userId: fixture.userId },
+        renewEnrollmentRequest(fixture, pending, freshChallenge, renewalNow),
+        store,
+        renewalNow,
+      );
+
+      expect(renewed.request.id).toBe(pending.pending.request.id);
+      expect(renewed.request.idempotencyKey).toBe(pending.pending.request.idempotencyKey);
+      expect(renewed.request.status).toBe("PENDING");
+      expect(renewed.request.expiresAt).toBe(renewalNow + 10 * 60_000);
+      expect(renewed.device).toMatchObject({
+        id: pending.pending.device.id,
+        organizationId: fixture.organizationId,
+        workspaceId: fixture.workspaceId,
+        publicKeyHash: pending.pending.device.publicKeyHash,
+        membershipId: null,
+        status: "PENDING",
+      });
+      expect(await db().enrollmentRequest.count({ where: { idempotencyKey: pending.pending.request.idempotencyKey } })).toBe(1);
+      expect((await db().enrollmentChallenge.findUnique({ where: { id: pending.challenge.challengeId } }))?.consumedAt).not.toBeNull();
+      expect((await db().enrollmentChallenge.findUnique({ where: { id: freshChallenge.challengeId } }))?.consumedAt).toBeNull();
+    });
+  });
+
+  it("concurrent_expired_pending_renewal leaves one request with one request id", async () => {
+    await withFixture(async (fixture, store) => {
+      const initialNow = Date.now() - 11 * 60_000;
+      const pending = await createPendingEnrollment(fixture, store, initialNow);
+      const renewalNow = Date.now();
+      const freshChallenge = await store.createOrReturnEnrollmentChallenge({
+        deviceId: pending.request.deviceId,
+        organizationId: fixture.organizationId,
+        workspaceId: fixture.workspaceId,
+        createdByUserId: fixture.userId,
+        now: renewalNow,
+      });
+      const renewalRequest = renewEnrollmentRequest(fixture, pending, freshChallenge, renewalNow);
+      const results = await Promise.all([
+        requestDeviceEnrollment({ ...fixture.identity, membershipActive: true, membershipId: fixture.membershipId, role: "member", userId: fixture.userId }, renewalRequest, store, renewalNow),
+        requestDeviceEnrollment({ ...fixture.identity, membershipActive: true, membershipId: fixture.membershipId, role: "member", userId: fixture.userId }, renewalRequest, store, renewalNow),
+      ]);
+
+      expect(new Set(results.map(result => result.request.id))).toEqual(new Set([pending.pending.request.id]));
+      expect(await db().enrollmentRequest.count({ where: { idempotencyKey: pending.pending.request.idempotencyKey } })).toBe(1);
+      expect((await db().enrollmentRequest.findUnique({ where: { id: pending.pending.request.id } }))?.expiresAt?.getTime()).toBe(renewalNow + 10 * 60_000);
+    });
+  });
+
+  it("approval_after_challenge_ttl succeeds while the pending request remains valid", async () => {
+    await withFixture(async (fixture, store) => {
+      const initialNow = Date.now();
+      const pending = await createPendingEnrollment(fixture, store, initialNow);
+      const approvalNow = initialNow + 6 * 60_000;
+      const device = await approveEnrollmentRequest(
+        { ...fixture.identity, membershipActive: true, role: "workspace_owner", userId: fixture.userId },
+        { requestId: pending.pending.request.id, organizationId: fixture.organizationId, workspaceId: fixture.workspaceId, now: approvalNow },
+        store,
+        approvalNow,
+      );
+
+      expect(device).toMatchObject({ id: pending.pending.device.id, status: "ACTIVE", membershipId: fixture.membershipId });
+      expect(await db().enrollmentRequest.findUnique({ where: { id: pending.pending.request.id } })).toMatchObject({ status: "APPROVED" });
+      expect(await db().deviceEnrollment.count({ where: { deviceId: pending.pending.device.id } })).toBe(1);
+    });
+  });
+
+  it("approval_after_renewed_request_expiry remains fail-closed", async () => {
+    await withFixture(async (fixture, store) => {
+      const initialNow = Date.now() - 11 * 60_000;
+      const pending = await createPendingEnrollment(fixture, store, initialNow);
+      const renewalNow = Date.now();
+      const freshChallenge = await store.createOrReturnEnrollmentChallenge({
+        deviceId: pending.request.deviceId,
+        organizationId: fixture.organizationId,
+        workspaceId: fixture.workspaceId,
+        createdByUserId: fixture.userId,
+        now: renewalNow,
+      });
+      await requestDeviceEnrollment(
+        { ...fixture.identity, membershipActive: true, membershipId: fixture.membershipId, role: "member", userId: fixture.userId },
+        renewEnrollmentRequest(fixture, pending, freshChallenge, renewalNow),
+        store,
+        renewalNow,
+      );
+
+      await expect(approveEnrollmentRequest(
+        { ...fixture.identity, membershipActive: true, role: "workspace_owner", userId: fixture.userId },
+        { requestId: pending.pending.request.id, organizationId: fixture.organizationId, workspaceId: fixture.workspaceId, now: renewalNow + 10 * 60_000 + 1 },
+        store,
+        renewalNow + 10 * 60_000 + 1,
+      )).rejects.toMatchObject({ code: "ENROLLMENT_REQUEST_NOT_APPROVABLE" });
+      expect(await db().device.findUnique({ where: { id: pending.pending.device.id } })).toMatchObject({ status: "PENDING", membershipId: null });
     });
   });
 

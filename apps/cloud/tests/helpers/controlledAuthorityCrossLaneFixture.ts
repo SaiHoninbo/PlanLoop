@@ -1,6 +1,8 @@
-import { createPrivateKey, createPublicKey, sign } from "node:crypto";
+import { createHash, createPrivateKey, createPublicKey, sign } from "node:crypto";
 import { createServer as createHttpsServer, request as httpsRequest, type Server as HttpsServer } from "node:https";
 import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import type { AddressInfo } from "node:net";
 import type { ChildProcess } from "node:child_process";
 import { spawn } from "node:child_process";
@@ -99,6 +101,8 @@ export interface CrossLaneCloudFixture {
   authorityRevision: number;
   capabilityId: string;
   capabilityToken: string;
+  repositoryRoot: string;
+  canonicalRepoPathHash: string;
   privateKey: ReturnType<typeof createPrivateKey>;
   devices: InMemoryDeviceStore;
   controlPlane: DeviceAwareControlPlaneStore;
@@ -113,6 +117,9 @@ function fixturePublicKeyPem(): string {
 }
 
 export async function createCrossLaneCloudFixture(): Promise<CrossLaneCloudFixture> {
+  const repositoryRoot = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-cross-lane-authority-"));
+  await fs.writeFile(path.join(repositoryRoot, "README.md"), "cross-lane-bound\n", "utf8");
+  const canonicalRepoPathHash = createHash("sha256").update(await fs.realpath(repositoryRoot)).digest("hex");
   const devices = new InMemoryDeviceStore();
   const device: DeviceRecord = {
     id: CROSS_LANE_FIXTURE.deviceId,
@@ -137,6 +144,18 @@ export async function createCrossLaneCloudFixture(): Promise<CrossLaneCloudFixtu
     status: "ACTIVE",
   });
   controlPlane.addMembershipRepositoryAssignment(CROSS_LANE_FIXTURE.membershipId, CROSS_LANE_FIXTURE.repositoryId);
+  controlPlane.addDeviceRepositoryDeclaration(
+    CROSS_LANE_FIXTURE.membershipId,
+    CROSS_LANE_FIXTURE.repositoryId,
+    CROSS_LANE_FIXTURE.workspaceId,
+    CROSS_LANE_FIXTURE.deviceId,
+    {
+      canonicalAlias: "bound",
+      canonicalRepoPathHash,
+      locationRevision: 1,
+      registryRevision: 1,
+    },
+  );
   const human = {
     subject: "cross-lane-human",
     normalizedIssuer: "https://idp.example",
@@ -183,6 +202,8 @@ export async function createCrossLaneCloudFixture(): Promise<CrossLaneCloudFixtu
     authorityRevision: session.authorityRevision,
     capabilityId: issued.capabilityId,
     capabilityToken: issued.token,
+    repositoryRoot,
+    canonicalRepoPathHash,
     privateKey: fixturePrivateKey(),
     devices,
     controlPlane,
@@ -192,6 +213,7 @@ export async function createCrossLaneCloudFixture(): Promise<CrossLaneCloudFixtu
 export async function closeCrossLaneCloudFixture(fixture: CrossLaneCloudFixture): Promise<void> {
   await new Promise<void>(resolve => fixture.httpsServer.close(() => resolve()));
   await fixture.cloud.close();
+  await fs.rm(fixture.repositoryRoot, { recursive: true, force: true });
 }
 
 export function fixtureEnvironment(fixture: CrossLaneCloudFixture): Record<string, string> {
@@ -204,6 +226,10 @@ export function fixtureEnvironment(fixture: CrossLaneCloudFixture): Record<strin
     PLANLOOP_CROSS_LANE_WORKSPACE_ID: fixture.device.workspaceId,
     PLANLOOP_CROSS_LANE_REPOSITORY_ID: CROSS_LANE_FIXTURE.repositoryId,
     PLANLOOP_CROSS_LANE_ACTIVE_GOAL_REF: CROSS_LANE_FIXTURE.activeGoalRef,
+    PLANLOOP_CROSS_LANE_REPOSITORY_ROOT: fixture.repositoryRoot,
+    PLANLOOP_CROSS_LANE_CANONICAL_REPO_PATH_HASH: fixture.canonicalRepoPathHash,
+    PLANLOOP_CROSS_LANE_LOCATION_REVISION: "1",
+    PLANLOOP_CROSS_LANE_REGISTRY_REVISION: "1",
     FIXTURE_PRIVATE_KEY_B64URL: CROSS_LANE_FIXTURE.privateKeyB64URL,
   };
 }

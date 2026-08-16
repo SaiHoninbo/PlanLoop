@@ -48,6 +48,10 @@ function assertAuthorityFields(body: Record<string, unknown>, expected: {
   repositoryId: string;
   activeGoalRef: string;
   authorityRevision: number;
+  canonicalAlias: string;
+  canonicalRepoPathHash: string;
+  locationRevision: number;
+  registryRevision: number;
 }, capability = false): void {
   expect(body).toMatchObject({
     snapshotVersion: 1,
@@ -57,6 +61,10 @@ function assertAuthorityFields(body: Record<string, unknown>, expected: {
     repositoryId: expected.repositoryId,
     activeGoalRef: expected.activeGoalRef,
     authorityRevision: expected.authorityRevision,
+    canonicalAlias: expected.canonicalAlias,
+    canonicalRepoPathHash: expected.canonicalRepoPathHash,
+    locationRevision: expected.locationRevision,
+    registryRevision: expected.registryRevision,
   });
   if (capability) expect(body.scope).toEqual(["readonly_filesystem"]);
   expect(Date.parse(String(body.expiresAt))).toBeGreaterThan(Date.now());
@@ -74,6 +82,10 @@ describe.skipIf(!enabled)("G1 controlled authority cross-lane E2E", () => {
       repositoryId: env.PLANLOOP_CROSS_LANE_REPOSITORY_ID,
       activeGoalRef: env.PLANLOOP_CROSS_LANE_ACTIVE_GOAL_REF,
       authorityRevision: fixture.authorityRevision,
+      canonicalAlias: "bound",
+      canonicalRepoPathHash: fixture.canonicalRepoPathHash,
+      locationRevision: 1,
+      registryRevision: 1,
     };
 
     try {
@@ -98,7 +110,7 @@ describe.skipIf(!enabled)("G1 controlled authority cross-lane E2E", () => {
       expect(directIntrospection.statusCode).toBe(200);
       assertAuthorityFields(directIntrospection.body, expected, true);
 
-      const swiftExecutable = process.env.PLANLOOP_SWIFT_EXECUTABLE ?? "/Users/md/Library/Developer/Toolchains/swift-6.3.3-RELEASE.xctoolchain/usr/bin/swift";
+      const swiftExecutable = process.env.PLANLOOP_SWIFT_EXECUTABLE ?? "/usr/bin/swift";
       const swiftArgs = ["test", "--package-path", path.join(repoRoot, "apps/desktop-macos"), "--filter", "ControlledAuthorityCrossLaneE2ETests"];
       const mcpCommand = path.join(repoRoot, "components/planloop-mcp/node_modules/.bin/tsx");
       const mcpArgs = ["--test", "tests/controlledAuthorityCrossLane.e2e.test.ts"];

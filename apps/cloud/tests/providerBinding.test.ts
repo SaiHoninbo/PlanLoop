@@ -40,6 +40,20 @@ function store(...candidates: ProviderCandidate[]) {
 }
 
 describe("provider authority resolution", () => {
+  it("accepts a signed token when the verified issuer has a trailing slash", async () => {
+    const signed = await new SignJWT({ sub: "user-1" })
+      .setProtectedHeader({ alg: "HS256" })
+      .setIssuer("https://idp.example/")
+      .setAudience("planloop-cloud")
+      .setIssuedAt()
+      .setExpirationTime("10m")
+      .sign(secret);
+    await expect(validateCloudAccessToken(signed, store({ ...base, verificationKey: secret }))).resolves.toMatchObject({
+      normalizedIssuer: "https://idp.example",
+      organizationId: "org-1",
+    });
+  });
+
   it("accepts a verified issuer that normalizes to the canonical provider issuer", async () => {
     const signed = await new SignJWT({ sub: "user-1" })
       .setProtectedHeader({ alg: "HS256" })

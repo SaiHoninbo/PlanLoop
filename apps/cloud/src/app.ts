@@ -1,11 +1,19 @@
 import Fastify, { type FastifyInstance } from "fastify";
+import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { CloudDomainError } from "./errors.js";
+import type { PrismaClient } from "@prisma/client";
+import { bindGoalRepository, createGoalVersion, getCurrentGoalRepositoryBinding, transitionGoalVersion } from "./goalBindingService.js";
+import { createGoalSuccessor, getGoalLifecycle, terminalizeBlockedGoal } from "./goalService.js";
+import { attestProviderGoalBinding } from "./providerGoalBindingAttestationService.js";
 import { validateCloudAccessToken, validateCloudflareAccessAssertion, type ProviderCandidateStore, type ValidatedCloudIdentity } from "./providerBinding.js";
-import { executeOwnerSubjectReadback, executeOwnerSubjectRebind, type OwnerSubjectReadbackRuntime, type OwnerSubjectRebindRuntime } from "./ownerSubjectRebindService.js";
 import { approveEnrollmentRequest, requestDeviceEnrollment, recordHeartbeat, type DeviceStore } from "./deviceService.js";
 import { issueAuthoritySnapshot, type AuthoritySnapshotStore } from "./authoritySnapshotService.js";
-import { parseAuthoritySnapshotRequest, parseControlAccessExchangeRequest } from "@planloop/shared-contracts";
+import type { DesktopConcurrencyStore } from "./desktopConcurrencyService.js";
+import { parseAuthoritySnapshotRequest, parseControlAccessExchangeRequest, parseProviderGoalBindingAttestationRequest, parseVideoAuthoritySnapshot, parseVideoUnderstandingRequest } from "@planloop/shared-contracts";
+import { issueDeviceRepoDiscoveryExchange } from "./workspaceRepoDiscoveryService.js";
+import { bindDeclaredRepository, declareRepositoryForDevice, listDeclaredRepositories, resolveDeclaredRepositoryAlias } from "./repoLocalAuthorityService.js";
+import { executeOwnerSubjectReadback, executeOwnerSubjectRebind, type OwnerSubjectReadbackRuntime, type OwnerSubjectRebindRuntime } from "./ownerSubjectRebindService.js";
 import {
   bindRepository,
   closeControlSession,
@@ -18,6 +26,8 @@ import {
   setActiveGoal,
   type ControlPlaneStore,
 } from "./controlPlaneService.js";
+import { VideoAccessDeniedError, VideoPipelineError, type VideoUnderstandingService } from "./video/videoUnderstandingService.js";
+import { VIDEO_ACCESS_POLICY_BRAND, type VideoAccessPolicy } from "./video/videoAccessPolicy.js";
 
 const uuid = z.string().uuid();
 const enrollmentSchema = z.object({
@@ -66,7 +76,62 @@ const projectRefSchema = z.object({ projectRef: z.string().trim().min(1).max(256
 const repositoryBindSchema = z.object({ repositoryId: uuid }).strict();
 const activeGoalSchema = z.object({ activeGoalRef: z.string().trim().min(1).max(256) }).strict();
 const capabilityIssueSchema = z.object({ ttlSeconds: z.number().int().min(1).max(900).optional() }).strict();
+const videoUnderstandingRequestSchema = z.object({ url: z.string().trim().min(1).max(2_048) }).strict();
 const endpointSchema = z.object({ endpointIdentity: z.string().regex(/^[A-Za-z0-9_-]{16,256}$/) }).strict();
+const discoveryExchangeSchema = endpointSchema;
+const desktopLeaseScopeSchema = z.object({ organizationId: uuid, workspaceId: uuid, membershipId: uuid }).strict();
+const desktopPolicyUpdateSchema = z.object({ organizationId: uuid, desktopConcurrentLimit: z.number().int().min(1).max(32) }).strict();
+const desktopPolicyQuerySchema = z.object({ organizationId: uuid }).strict();
+const goalVersionCreateSchema = z.object({ goalId: uuid, workspaceId: uuid, version: z.number().int().positive(), contractPayload: z.unknown(), contractSchemaVersion: z.number().int().positive(), status: z.enum(["DRAFT", "ACTIVE", "SUPERSEDED", "ARCHIVED"]).optional() }).strict();
+const goalBindingRequestSchema = z.object({ workspaceId: uuid, sessionId: uuid, goalId: uuid, goalVersionId: uuid, expectedAuthorityRevision: z.number().int().positive(), repositoryId: uuid, canonicalRemoteIdentity: z.string().min(1), branch: z.string().min(1), inheritedHead: z.string().min(1), inheritedStatusDigest: z.string().min(1) }).strict();
+const goalVersionTransitionSchema = z.object({ workspaceId: uuid, toStatus: z.enum(["DRAFT", "ACTIVE", "SUPERSEDED", "ARCHIVED"]), changeReason: z.string().trim().min(1), diffDigest: z.string().regex(/^[a-f0-9]{64}$/i), evidenceValidityImpact: z.string().trim().min(1), planInvalidationAssessment: z.string().trim().min(1) }).strict();
+const goalLifecyclePathSchema = z.object({ goalId: uuid }).strict();
+const goalLifecycleQuerySchema = z.object({ workspaceId: uuid }).strict();
+const goalTerminalizationSchema = z.object({ workspaceId: uuid, sessionId: uuid, deviceId: uuid, membershipId: uuid, repositoryId: uuid, expectedAuthorityRevision: z.number().int().positive(), expectedHead: z.string().trim().min(1), providerGoalId: z.string().trim().min(1), providerThreadId: z.string().trim().min(1), providerState: z.literal("BLOCKED"), reason: z.string().trim().min(1), idempotencyKey: z.string().trim().min(1) }).strict();
+const goalSuccessorSchema = z.object({ workspaceId: uuid, predecessorProviderGoalId: z.string().trim().min(1), predecessorProviderThreadId: z.string().trim().min(1), successorProviderGoalId: z.string().trim().min(1), successorProviderThreadId: z.string().trim().min(1), successorProviderState: z.literal("ACTIVE"), reason: z.string().trim().min(1), idempotencyKey: z.string().trim().min(1) }).strict();
+const repositoryDeclarationSchema = z.object({
+  organizationId: uuid,
+  workspaceId: uuid,
+  membershipId: uuid,
+  deviceId: uuid,
+  logicalKey: z.string().trim().min(1).max(128),
+  displayName: z.string().trim().min(1).max(256),
+  canonicalAlias: z.string().trim().min(1).max(64),
+  synonyms: z.array(z.string().trim().min(1).max(64)).max(32).optional(),
+  normalizedRemoteIdentity: z.string().trim().min(1).max(1024),
+  defaultBranch: z.string().trim().min(1).max(255),
+  canonicalRepoPathHash: z.string().regex(/^[a-f0-9]{64}$/i),
+  repositoryId: uuid.optional(),
+  expectedRegistryRevision: z.number().int().positive().optional(),
+  expectedLocationRevision: z.number().int().positive().optional(),
+  observedAt: z.string().datetime({ offset: true }).optional(),
+}).strict();
+const repositoryDiscoveryQuerySchema = z.object({ workspaceId: uuid, deviceId: uuid }).strict();
+const repositoryBindLocalSchema = z.object({
+  organizationId: uuid,
+  workspaceId: uuid,
+  membershipId: uuid,
+  deviceId: uuid,
+  sessionId: uuid,
+  repositoryId: uuid,
+  expectedLocationRevision: z.number().int().positive(),
+  expectedRegistryRevision: z.number().int().positive(),
+  expectedAuthorityRevision: z.number().int().positive(),
+}).strict();
+
+export interface MembershipResolutionDiagnostic {
+  identityOrganizationMatchesRequest: boolean;
+  userResolved: boolean;
+  membershipActive: boolean;
+  membershipIdPresent: boolean;
+  requestedMembershipMatches: boolean;
+}
+
+export interface MembershipRecoveryRequest {
+  organizationId: string;
+  workspaceId: string;
+  membershipId: string;
+}
 const ownerSubjectRebindSchema = z.object({ operationId: uuid }).strict();
 
 function bearer(request: { headers: { authorization?: unknown } }): string {
@@ -105,19 +170,50 @@ function operatorKey(request: { headers: { [key: string]: string | string[] | un
 
 function asCloudError(error: unknown, fallbackCode: string, fallbackStatus = 400): CloudDomainError {
   if (error instanceof CloudDomainError) return error;
+  if (error instanceof VideoAccessDeniedError) return new CloudDomainError(error.code, error.message, error.httpStatus);
+  if (error instanceof VideoPipelineError) return new CloudDomainError(error.code, error.message, error.httpStatus);
   if (error instanceof z.ZodError) return new CloudDomainError("INVALID_REQUEST", "request validation failed", 400);
   return new CloudDomainError(fallbackCode, "cloud operation failed", fallbackStatus);
+}
+
+async function requireActiveDesktopLease(
+  dependencies: Pick<CloudAppDependencies, "desktopConcurrencyStore">,
+  scope: { organizationId: string; workspaceId: string; membershipId: string; deviceId: string },
+): Promise<void> {
+  if (!dependencies.desktopConcurrencyStore) {
+    throw new CloudDomainError("RUNTIME_NOT_READY", "desktop concurrency is not configured", 503);
+  }
+  const devices = await dependencies.desktopConcurrencyStore.listDevices({
+    organizationId: scope.organizationId,
+    workspaceId: scope.workspaceId,
+    membershipId: scope.membershipId,
+  });
+  const device = devices.find(candidate => candidate.deviceId === scope.deviceId);
+  if (!device || device.status !== "ACTIVE" || !device.leaseActive) {
+    throw new CloudDomainError("DESKTOP_LEASE_REQUIRED", "an active desktop lease is required", 409);
+  }
 }
 
 export interface CloudAppDependencies {
   providerStore: ProviderCandidateStore;
   deviceStore: DeviceStore;
   controlPlaneStore?: ControlPlaneStore;
+  goalBindingPrisma?: PrismaClient;
   authoritySnapshotStore?: AuthoritySnapshotStore;
+  desktopConcurrencyStore?: DesktopConcurrencyStore;
+  repoLocalAuthorityPrisma?: PrismaClient;
   ownerSubjectRebind?: OwnerSubjectRebindRuntime;
   ownerSubjectReadback?: OwnerSubjectReadbackRuntime;
   resolveMembership(identity: ValidatedCloudIdentity, workspaceId: string): Promise<{ membershipActive: boolean; role: string; membershipId?: string | null; userId?: string | null }>;
+  recoverMembership?: (
+    identity: ValidatedCloudIdentity,
+    request: MembershipRecoveryRequest,
+    recoveryHeader: string,
+  ) => Promise<{ membershipActive: boolean; role: string; membershipId?: string | null; userId?: string | null } | null>;
+  onMembershipResolutionRejected?: (diagnostic: MembershipResolutionDiagnostic) => void;
   readiness?: () => Promise<void>;
+  videoUnderstandingService?: VideoUnderstandingService;
+  videoAccessPolicy?: VideoAccessPolicy;
 }
 
 export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstance {
@@ -130,6 +226,28 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       return reply.send({ status: "ready", service: "planloop-cloud", contractVersion: "1.1" });
     } catch {
       return reply.code(503).send({ error: "NOT_READY" });
+    }
+  });
+
+  app.post("/v1/video/understand", { bodyLimit: 4_096 }, async (request, reply) => {
+    try {
+      if (!dependencies.videoUnderstandingService || !dependencies.videoAccessPolicy) {
+        throw new CloudDomainError("VIDEO_UNDERSTANDING_UNAVAILABLE", "video understanding is not configured", 503);
+      }
+      const body = videoUnderstandingRequestSchema.parse(request.body);
+      const parsed = parseVideoUnderstandingRequest(body);
+      if (dependencies.videoAccessPolicy.mode !== "video_capability" || dependencies.videoAccessPolicy[VIDEO_ACCESS_POLICY_BRAND] !== true) {
+        throw new CloudDomainError("VIDEO_ACCESS_POLICY_INVALID", "video access policy is invalid", 503);
+      }
+      const videoAuthority = await dependencies.videoAccessPolicy.authorize({
+        url: parsed.url,
+        headers: Object.fromEntries(Object.entries(request.headers).map(([key, value]) => [key, value as unknown])),
+      });
+      parseVideoAuthoritySnapshot(videoAuthority);
+      return reply.send(await dependencies.videoUnderstandingService.understand(parsed));
+    } catch (error) {
+      const domain = asCloudError(error, "VIDEO_UNDERSTANDING_FAILED", 502);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
     }
   });
 
@@ -201,11 +319,34 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
     try {
       const body = challengeSchema.parse(request.body);
       const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
-      const membership = await dependencies.resolveMembership(identity, body.workspaceId);
+      const identityOrganizationMatchesRequest = identity.organizationId === body.organizationId;
+      let membership = await dependencies.resolveMembership(identity, body.workspaceId);
+      if (
+        identityOrganizationMatchesRequest &&
+        !membership.membershipActive &&
+        !membership.membershipId &&
+        !membership.userId &&
+        dependencies.recoverMembership
+      ) {
+        const recoveryHeader = request.headers["x-planloop-internal-beta-recovery"];
+        if (typeof recoveryHeader === "string" && recoveryHeader.length > 0) {
+          const recovered = await dependencies.recoverMembership(identity, body, recoveryHeader);
+          if (recovered) membership = recovered;
+        }
+      }
+      const membershipDiagnostic: MembershipResolutionDiagnostic = {
+        identityOrganizationMatchesRequest,
+        userResolved: Boolean(membership.userId),
+        membershipActive: membership.membershipActive === true,
+        membershipIdPresent: Boolean(membership.membershipId),
+        requestedMembershipMatches: Boolean(membership.membershipId) && membership.membershipId === body.membershipId,
+      };
       if (!membership.membershipActive || !membership.membershipId || membership.membershipId !== body.membershipId) {
+        dependencies.onMembershipResolutionRejected?.(membershipDiagnostic);
         throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "the requesting active membership is required", 403);
       }
-      if (identity.organizationId !== body.organizationId) {
+      if (!identityOrganizationMatchesRequest) {
+        dependencies.onMembershipResolutionRejected?.(membershipDiagnostic);
         throw new CloudDomainError("ORGANIZATION_MISMATCH", "human identity is not in the requested organization", 403);
       }
       if (!dependencies.deviceStore.createOrReturnEnrollmentChallenge) {
@@ -295,9 +436,100 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       const params = devicePathSchema.parse(request.params);
       const body = heartbeatSchema.parse(request.body);
       const result = await recordHeartbeat({ ...body, deviceId: params.deviceId }, dependencies.deviceStore);
+      if (dependencies.desktopConcurrencyStore) {
+        const device = await dependencies.deviceStore.getDevice(params.deviceId);
+        if (!device || !device.membershipId) throw new CloudDomainError("DESKTOP_LEASE_REQUIRED", "an active desktop lease is required for heartbeat", 409);
+        await dependencies.desktopConcurrencyStore.renewLease({
+          organizationId: device.organizationId,
+          workspaceId: device.workspaceId,
+          membershipId: device.membershipId,
+          deviceId: device.id,
+        });
+      }
       return reply.send(result);
     } catch (error) {
       const domain = asCloudError(error, "HEARTBEAT_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post<{ Params: { deviceId: string } }>("/v1/devices/:deviceId/desktop-lease", async (request, reply) => {
+    try {
+      if (!dependencies.desktopConcurrencyStore) throw new CloudDomainError("RUNTIME_NOT_READY", "desktop concurrency is not configured", 503);
+      const params = devicePathSchema.parse(request.params);
+      const body = desktopLeaseScopeSchema.parse(request.body);
+      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      if (identity.organizationId !== body.organizationId) throw new CloudDomainError("ORGANIZATION_MISMATCH", "device lease is outside the identity organization", 403);
+      const membership = await dependencies.resolveMembership(identity, body.workspaceId);
+      if (!membership.membershipActive || membership.membershipId !== body.membershipId) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active membership is required", 403);
+      const lease = await dependencies.desktopConcurrencyStore.acquireLease({ ...body, deviceId: params.deviceId });
+      return reply.code(201).send({ deviceId: lease.deviceId, membershipId: lease.membershipId, acquiredAt: new Date(lease.acquiredAt).toISOString(), expiresAt: new Date(lease.expiresAt).toISOString() });
+    } catch (error) {
+      const domain = asCloudError(error, "DESKTOP_LEASE_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.delete<{ Params: { deviceId: string } }>("/v1/devices/:deviceId/desktop-lease", async (request, reply) => {
+    try {
+      if (!dependencies.desktopConcurrencyStore) throw new CloudDomainError("RUNTIME_NOT_READY", "desktop concurrency is not configured", 503);
+      const params = devicePathSchema.parse(request.params);
+      const body = desktopLeaseScopeSchema.parse(request.body);
+      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      if (identity.organizationId !== body.organizationId) throw new CloudDomainError("ORGANIZATION_MISMATCH", "device lease is outside the identity organization", 403);
+      const membership = await dependencies.resolveMembership(identity, body.workspaceId);
+      if (!membership.membershipActive || membership.membershipId !== body.membershipId) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active membership is required", 403);
+      return reply.send(await dependencies.desktopConcurrencyStore.releaseLease({ ...body, deviceId: params.deviceId }));
+    } catch (error) {
+      const domain = asCloudError(error, "DESKTOP_LEASE_RELEASE_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.get<{ Params: { workspaceId: string; membershipId: string }; Querystring: { organizationId: string } }>("/v1/workspaces/:workspaceId/memberships/:membershipId/desktop-policy", async (request, reply) => {
+    try {
+      if (!dependencies.desktopConcurrencyStore) throw new CloudDomainError("RUNTIME_NOT_READY", "desktop concurrency is not configured", 503);
+      const params = z.object({ workspaceId: uuid, membershipId: uuid }).parse(request.params);
+      const query = desktopPolicyQuerySchema.parse(request.query);
+      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      if (identity.organizationId !== query.organizationId) throw new CloudDomainError("ORGANIZATION_MISMATCH", "policy is outside the identity organization", 403);
+      const membership = await dependencies.resolveMembership(identity, params.workspaceId);
+      if (!membership.membershipActive || !["workspace_owner", "workspace_admin"].includes(membership.role)) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "workspace administration is required", 403);
+      return reply.send(await dependencies.desktopConcurrencyStore.getPolicy({ organizationId: query.organizationId, workspaceId: params.workspaceId, membershipId: params.membershipId }));
+    } catch (error) {
+      const domain = asCloudError(error, "DESKTOP_POLICY_READ_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.put<{ Params: { workspaceId: string; membershipId: string } }>("/v1/workspaces/:workspaceId/memberships/:membershipId/desktop-policy", async (request, reply) => {
+    try {
+      if (!dependencies.desktopConcurrencyStore) throw new CloudDomainError("RUNTIME_NOT_READY", "desktop concurrency is not configured", 503);
+      const params = z.object({ workspaceId: uuid, membershipId: uuid }).parse(request.params);
+      const body = desktopPolicyUpdateSchema.parse(request.body);
+      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      if (identity.organizationId !== body.organizationId) throw new CloudDomainError("ORGANIZATION_MISMATCH", "policy is outside the identity organization", 403);
+      const actor = await dependencies.resolveMembership(identity, params.workspaceId);
+      if (!actor.membershipActive || !actor.userId || !["workspace_owner", "workspace_admin"].includes(actor.role)) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "workspace administration is required", 403);
+      return reply.send(await dependencies.desktopConcurrencyStore.updatePolicy({ organizationId: body.organizationId, workspaceId: params.workspaceId, membershipId: params.membershipId, actorUserId: actor.userId, desktopConcurrentLimit: body.desktopConcurrentLimit }));
+    } catch (error) {
+      const domain = asCloudError(error, "DESKTOP_POLICY_UPDATE_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.get<{ Params: { workspaceId: string; membershipId: string }; Querystring: { organizationId: string } }>("/v1/workspaces/:workspaceId/memberships/:membershipId/devices", async (request, reply) => {
+    try {
+      if (!dependencies.desktopConcurrencyStore) throw new CloudDomainError("RUNTIME_NOT_READY", "desktop concurrency is not configured", 503);
+      const params = z.object({ workspaceId: uuid, membershipId: uuid }).parse(request.params);
+      const query = desktopPolicyQuerySchema.parse(request.query);
+      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      if (identity.organizationId !== query.organizationId) throw new CloudDomainError("ORGANIZATION_MISMATCH", "devices are outside the identity organization", 403);
+      const membership = await dependencies.resolveMembership(identity, params.workspaceId);
+      if (!membership.membershipActive || !["workspace_owner", "workspace_admin"].includes(membership.role)) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "workspace administration is required", 403);
+      return reply.send({ devices: await dependencies.desktopConcurrencyStore.listDevices({ organizationId: query.organizationId, workspaceId: params.workspaceId, membershipId: params.membershipId }) });
+    } catch (error) {
+      const domain = asCloudError(error, "DESKTOP_DEVICE_LIST_REJECTED", 400);
       return reply.code(domain.httpStatus).send({ error: domain.code });
     }
   });
@@ -345,8 +577,15 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       const device = await dependencies.deviceStore.getDevice(params.deviceId);
       if (!device) throw new CloudDomainError("DEVICE_NOT_FOUND", "device was not found", 404);
       const membership = await dependencies.resolveMembership(identity, device.workspaceId);
-      if (!membership.membershipActive || !["workspace_owner", "workspace_admin"].includes(membership.role)) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
+      if (!membership.membershipActive || !membership.membershipId) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active membership is required", 403);
       if (identity.organizationId !== device.organizationId) throw new CloudDomainError("ORGANIZATION_MISMATCH", "device does not belong to this organization", 403);
+      if (device.membershipId !== membership.membershipId) throw new CloudDomainError("MEMBERSHIP_DEVICE_BINDING_INVALID", "device is not bound to the requesting membership", 403);
+      await requireActiveDesktopLease(dependencies, {
+        organizationId: device.organizationId,
+        workspaceId: device.workspaceId,
+        membershipId: membership.membershipId,
+        deviceId: device.id,
+      });
       if (!dependencies.deviceStore.registerEndpointAtomically) throw new CloudDomainError("RUNTIME_NOT_READY", "endpoint registration is not configured", 503);
       const endpoint = await dependencies.deviceStore.registerEndpointAtomically({ deviceId: device.id, organizationId: device.organizationId, workspaceId: device.workspaceId, endpointIdentity: body.endpointIdentity });
       return reply.send(endpoint);
@@ -355,16 +594,143 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       return reply.code(domain.httpStatus).send({ error: domain.code });
     }
   });
+
+  app.post("/v1/repositories/declarations", async (request, reply) => {
+    try {
+      if (!dependencies.repoLocalAuthorityPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "repo-local authority persistence is not configured", 503);
+      const body = repositoryDeclarationSchema.parse(request.body);
+      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      if (identity.organizationId !== body.organizationId) throw new CloudDomainError("ORGANIZATION_MISMATCH", "repository declaration is outside the identity organization", 403);
+      const membership = await dependencies.resolveMembership(identity, body.workspaceId);
+      if (!membership.membershipActive || membership.membershipId !== body.membershipId || !membership.userId) {
+        throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "an active membership is required for repository declaration", 403);
+      }
+      await requireActiveDesktopLease(dependencies, body);
+      const declared = await declareRepositoryForDevice(dependencies.repoLocalAuthorityPrisma, {
+        ...body,
+        actorUserId: membership.userId,
+        observedAt: body.observedAt ? new Date(body.observedAt) : undefined,
+      });
+      return reply.code(body.repositoryId ? 200 : 201).send(declared);
+    } catch (error) {
+      const domain = asCloudError(error, "REPOSITORY_DECLARATION_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.get("/v1/repositories/discovery", async (request, reply) => {
+    try {
+      if (!dependencies.repoLocalAuthorityPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "repo-local authority persistence is not configured", 503);
+      const query = repositoryDiscoveryQuerySchema.parse(request.query);
+      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      const membership = await dependencies.resolveMembership(identity, query.workspaceId);
+      if (!membership.membershipActive || !membership.membershipId) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "an active membership is required for repository discovery", 403);
+      await requireActiveDesktopLease(dependencies, { organizationId: identity.organizationId, workspaceId: query.workspaceId, membershipId: membership.membershipId, deviceId: query.deviceId });
+      const listed = await listDeclaredRepositories(dependencies.repoLocalAuthorityPrisma, { workspaceId: query.workspaceId, membershipId: membership.membershipId, deviceId: query.deviceId });
+      const now = new Date();
+      const expiresAt = new Date(now.getTime() + 300_000);
+      const exchange = issueDeviceRepoDiscoveryExchange(
+        {
+          authorityId: randomUUID(),
+          workspaceId: query.workspaceId,
+          deviceId: query.deviceId,
+          membershipId: membership.membershipId,
+          authorityRevision: Math.max(1, listed.registryRevision),
+          issuedAt: now.toISOString(),
+          expiresAt: expiresAt.toISOString(),
+        },
+        {
+          workspaceId: query.workspaceId,
+          deviceId: query.deviceId,
+          membershipId: membership.membershipId,
+          registryRevision: listed.registryRevision,
+          issuedAt: now.toISOString(),
+          expiresAt: expiresAt.toISOString(),
+          repositories: listed.repositories.map(repository => ({
+            logicalRepositoryId: repository.logicalRepositoryId,
+            canonicalAlias: repository.canonicalAlias,
+            synonyms: repository.synonyms,
+            displayName: repository.displayName,
+            normalizedRemoteIdentity: repository.normalizedRemoteIdentity,
+            defaultBranch: repository.defaultBranch,
+            active: true,
+            locations: [{
+              workspaceId: repository.workspaceId,
+              deviceId: repository.deviceId,
+              canonicalRepoPathHash: repository.canonicalRepoPathHash,
+              locationRevision: repository.locationRevision,
+            }],
+          })),
+        },
+      );
+      return reply.send(exchange);
+    } catch (error) {
+      const domain = asCloudError(error, "REPOSITORY_DISCOVERY_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post("/v1/workspace-repo-discovery/exchange", async (request, reply) => {
+    try {
+      if (!dependencies.repoLocalAuthorityPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "repo-local authority persistence is not configured", 503);
+      const body = discoveryExchangeSchema.parse(request.body);
+      const identity = await validateCloudflareAccessAssertion(cloudflareAccessAssertion(request), dependencies.providerStore);
+      if (!dependencies.deviceStore.findEndpointRegistrationsByIdentity) throw new CloudDomainError("RUNTIME_NOT_READY", "endpoint discovery is not configured", 503);
+      const endpoints = await dependencies.deviceStore.findEndpointRegistrationsByIdentity(body.endpointIdentity);
+      const activeEndpoints = endpoints.filter(endpoint => endpoint.status === "ACTIVE");
+      if (activeEndpoints.length !== 1) throw new CloudDomainError("ENDPOINT_AUTHORITY_INVALID", "endpoint identity is not uniquely active", 403);
+      const device = await dependencies.deviceStore.getDevice(activeEndpoints[0].deviceId);
+      if (!device || device.status !== "ACTIVE" || device.organizationId !== identity.organizationId || !device.membershipId) {
+        throw new CloudDomainError("DEVICE_NOT_ACTIVE", "device is not active for discovery", 403);
+      }
+      const membership = await dependencies.resolveMembership(identity, device.workspaceId);
+      if (!membership.membershipActive || membership.membershipId !== device.membershipId) throw new CloudDomainError("MEMBERSHIP_DEVICE_BINDING_INVALID", "device is not actively bound to the authenticated membership", 403);
+      await requireActiveDesktopLease(dependencies, { organizationId: device.organizationId, workspaceId: device.workspaceId, membershipId: device.membershipId, deviceId: device.id });
+      const listed = await listDeclaredRepositories(dependencies.repoLocalAuthorityPrisma, { workspaceId: device.workspaceId, membershipId: device.membershipId, deviceId: device.id });
+      const now = new Date();
+      const exchange = issueDeviceRepoDiscoveryExchange(
+        { authorityId: randomUUID(), workspaceId: device.workspaceId, deviceId: device.id, membershipId: device.membershipId, authorityRevision: Math.max(1, listed.registryRevision), issuedAt: now.toISOString(), expiresAt: new Date(now.getTime() + 300_000).toISOString() },
+        { workspaceId: device.workspaceId, deviceId: device.id, membershipId: device.membershipId, registryRevision: listed.registryRevision, issuedAt: now.toISOString(), expiresAt: new Date(now.getTime() + 300_000).toISOString(), repositories: listed.repositories.map(repository => ({ logicalRepositoryId: repository.logicalRepositoryId, canonicalAlias: repository.canonicalAlias, synonyms: repository.synonyms, displayName: repository.displayName, normalizedRemoteIdentity: repository.normalizedRemoteIdentity, defaultBranch: repository.defaultBranch, active: true, locations: [{ workspaceId: repository.workspaceId, deviceId: repository.deviceId, canonicalRepoPathHash: repository.canonicalRepoPathHash, locationRevision: repository.locationRevision }] })) },
+      );
+      return reply.code(201).send(exchange);
+    } catch (error) {
+      const domain = asCloudError(error, "REPOSITORY_DISCOVERY_EXCHANGE_REJECTED", 403);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post("/v1/repositories/bind", async (request, reply) => {
+    try {
+      if (!dependencies.repoLocalAuthorityPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "repo-local authority persistence is not configured", 503);
+      const body = repositoryBindLocalSchema.parse(request.body);
+      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      if (identity.organizationId !== body.organizationId) throw new CloudDomainError("ORGANIZATION_MISMATCH", "repository binding is outside the identity organization", 403);
+      const membership = await dependencies.resolveMembership(identity, body.workspaceId);
+      if (!membership.membershipActive || membership.membershipId !== body.membershipId || !membership.userId) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "an active membership is required for repository binding", 403);
+      await requireActiveDesktopLease(dependencies, body);
+      const binding = await bindDeclaredRepository(dependencies.repoLocalAuthorityPrisma, { ...body, actorUserId: membership.userId });
+      return reply.code(201).send(binding);
+    } catch (error) {
+      const domain = asCloudError(error, "REPOSITORY_BIND_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
   app.post("/v1/control-sessions", async (request, reply) => {
     try {
       if (!dependencies.controlPlaneStore) throw new CloudDomainError("RUNTIME_NOT_READY", "control-plane persistence is not configured", 503);
       const body = controlSessionCreateSchema.parse(request.body);
       const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
       const membership = await dependencies.resolveMembership(identity, body.workspaceId);
-      if (!membership.membershipActive || !["workspace_owner", "workspace_admin"].includes(membership.role) || !membership.userId) {
-        throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
+      if (!membership.membershipActive || !membership.membershipId || !membership.userId) {
+        throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active membership is required", 403);
       }
-      if (!membership.membershipId) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "membership authority is required", 403);
+      await requireActiveDesktopLease(dependencies, {
+        organizationId: identity.organizationId,
+        workspaceId: body.workspaceId,
+        membershipId: membership.membershipId,
+        deviceId: body.deviceId,
+      });
       const session = await createControlSession({ ...identity, userId: membership.userId, membershipId: membership.membershipId, membershipActive: membership.membershipActive }, { ...body, membershipId: membership.membershipId }, dependencies.controlPlaneStore, dependencies.deviceStore);
       return reply.code(201).send({ sessionId: session.id, workspaceId: session.workspaceId, deviceId: session.deviceId, projectRef: session.projectRef, repositoryId: session.repositoryId, activeGoalRef: session.activeGoalRef, authorityRevision: session.authorityRevision, status: session.status });
     } catch (error) {
@@ -383,6 +749,9 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
         throw new CloudDomainError("INVALID_CONTROL_ACCESS_EXCHANGE_REQUEST", "control access exchange request is invalid", 400);
       }
       const identity = await validateCloudflareAccessAssertion(cloudflareAccessAssertion(request), dependencies.providerStore);
+      if (!body.repositoryAlias) {
+        throw new CloudDomainError("REPOSITORY_SELECTION_REQUIRED", "an explicit repository alias is required", 403);
+      }
       const result = await exchangeCloudflareAccessAssertion(
         identity,
         body.endpointIdentity,
@@ -391,6 +760,12 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
         async (workspaceId) => {
           const membership = await dependencies.resolveMembership(identity, workspaceId);
           return { membershipActive: membership.membershipActive, membershipId: membership.membershipId };
+        },
+        Date.now(),
+        body.repositoryAlias,
+        async ({ workspaceId, membershipId, deviceId, alias }) => {
+          if (!dependencies.repoLocalAuthorityPrisma) throw new CloudDomainError("REPOSITORY_SELECTION_UNAVAILABLE", "repository selection is unavailable", 503);
+          return resolveDeclaredRepositoryAlias(dependencies.repoLocalAuthorityPrisma, { workspaceId, membershipId, deviceId, alias });
         },
       );
       return reply.code(201).send(result);
@@ -540,6 +915,139 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       return reply.send({ sessionId: closed.id, status: closed.status, authorityRevision: closed.authorityRevision, closedAt: closed.closedAt === null ? null : new Date(closed.closedAt).toISOString() });
     } catch (error) {
       const domain = asCloudError(error, "CONTROL_SESSION_CLOSE_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post("/v1/goal-versions", async (request, reply) => {
+    try {
+      if (!dependencies.goalBindingPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "goal persistence is not configured", 503);
+      const body = goalVersionCreateSchema.parse(request.body);
+      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      const membership = await dependencies.resolveMembership(identity, body.workspaceId);
+      if (!membership.membershipActive || !membership.userId || !["workspace_owner", "workspace_admin"].includes(membership.role)) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
+      const version = await createGoalVersion(dependencies.goalBindingPrisma, { ...body, actorUserId: membership.userId });
+      return reply.code(201).send({ goalVersionId: version.id, goalId: version.goalId, version: version.version, status: version.status, contractDigest: version.contractDigest });
+    } catch (error) {
+      const domain = asCloudError(error, "GOAL_VERSION_CREATE_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post("/v1/goal-repo-bindings", async (request, reply) => {
+    try {
+      if (!dependencies.goalBindingPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "goal binding persistence is not configured", 503);
+      const body = goalBindingRequestSchema.parse(request.body);
+      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      const membership = await dependencies.resolveMembership(identity, body.workspaceId);
+      if (!membership.membershipActive || !membership.userId || !["workspace_owner", "workspace_admin"].includes(membership.role)) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
+      const binding = await bindGoalRepository(dependencies.goalBindingPrisma, membership.userId, body);
+      return reply.code(201).send(binding);
+    } catch (error) {
+      const domain = asCloudError(error, "GOAL_REPO_BINDING_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post("/v1/provider-goal-binding-attestations", async (request, reply) => {
+    try {
+      if (!dependencies.goalBindingPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "provider Goal binding attestation persistence is not configured", 503);
+      let body;
+      try {
+        body = parseProviderGoalBindingAttestationRequest(request.body);
+      } catch {
+        throw new CloudDomainError("PROVIDER_OBSERVATION_INVALID", "provider Goal binding attestation request is invalid", 400);
+      }
+      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      const membership = await dependencies.resolveMembership(identity, body.workspaceId);
+      if (!membership.membershipActive || !membership.userId || !["workspace_owner", "workspace_admin"].includes(membership.role)) {
+        throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
+      }
+      const attestation = await attestProviderGoalBinding(dependencies.goalBindingPrisma, membership.userId, body);
+      return reply.code(attestation.created ? 201 : 200).send(attestation.readback);
+    } catch (error) {
+      const domain = asCloudError(error, "PROVIDER_GOAL_BINDING_ATTESTATION_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post<{ Params: { goalVersionId: string } }>("/v1/goal-versions/:goalVersionId/transition", async (request, reply) => {
+    try {
+      if (!dependencies.goalBindingPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "goal persistence is not configured", 503);
+      const params = z.object({ goalVersionId: uuid }).strict().parse(request.params);
+      const body = goalVersionTransitionSchema.parse(request.body);
+      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      const membership = await dependencies.resolveMembership(identity, body.workspaceId);
+      if (!membership.membershipActive || !membership.userId || !["workspace_owner", "workspace_admin"].includes(membership.role)) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
+      const version = await transitionGoalVersion(dependencies.goalBindingPrisma, { ...body, goalVersionId: params.goalVersionId, actorUserId: membership.userId });
+      return reply.send({ goalVersionId: version.id, status: version.status });
+    } catch (error) {
+      const domain = asCloudError(error, "GOAL_VERSION_TRANSITION_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  const terminalizeGoalRoute = async (request: any, reply: any) => {
+    try {
+      if (!dependencies.goalBindingPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "goal lifecycle persistence is not configured", 503);
+      const params = goalLifecyclePathSchema.parse(request.params);
+      const body = goalTerminalizationSchema.parse(request.body);
+      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      const membership = await dependencies.resolveMembership(identity, body.workspaceId);
+      if (!membership.membershipActive || !membership.userId || !["workspace_owner", "workspace_admin"].includes(membership.role)) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
+      const result = await terminalizeBlockedGoal(dependencies.goalBindingPrisma, membership.userId, params.goalId, body);
+      return reply.code(201).send(result);
+    } catch (error) {
+      const domain = asCloudError(error, "GOAL_TERMINALIZATION_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  };
+  app.post<{ Params: { goalId: string } }>("/v1/goals/:goalId/terminal-blocked", terminalizeGoalRoute);
+
+  app.post<{ Params: { goalId: string } }>("/v1/goals/:goalId/successor", async (request, reply) => {
+    try {
+      if (!dependencies.goalBindingPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "goal lifecycle persistence is not configured", 503);
+      const params = goalLifecyclePathSchema.parse(request.params);
+      const body = goalSuccessorSchema.parse(request.body);
+      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      const membership = await dependencies.resolveMembership(identity, body.workspaceId);
+      if (!membership.membershipActive || !membership.userId || !["workspace_owner", "workspace_admin"].includes(membership.role)) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
+      const result = await createGoalSuccessor(dependencies.goalBindingPrisma, membership.userId, params.goalId, body);
+      return reply.code(201).send(result);
+    } catch (error) {
+      const domain = asCloudError(error, "GOAL_SUCCESSOR_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.get<{ Params: { goalId: string } }>("/v1/goals/:goalId/lifecycle", async (request, reply) => {
+    try {
+      if (!dependencies.goalBindingPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "goal lifecycle persistence is not configured", 503);
+      const params = goalLifecyclePathSchema.parse(request.params);
+      const query = goalLifecycleQuerySchema.parse(request.query);
+      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      const membership = await dependencies.resolveMembership(identity, query.workspaceId);
+      if (!membership.membershipActive) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active membership is required", 403);
+      const result = await getGoalLifecycle(dependencies.goalBindingPrisma, params.goalId, query.workspaceId);
+      return reply.send(result);
+    } catch (error) {
+      const domain = asCloudError(error, "GOAL_LIFECYCLE_READ_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.get<{ Params: { sessionId: string } }>("/v1/goal-repo-bindings/current/:sessionId", async (request, reply) => {
+    try {
+      if (!dependencies.goalBindingPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "goal binding persistence is not configured", 503);
+      const params = controlSessionPathSchema.parse(request.params);
+      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      const binding = await getCurrentGoalRepositoryBinding(dependencies.goalBindingPrisma, params.sessionId);
+      if (!binding) throw new CloudDomainError("GOAL_REPO_BINDING_NOT_FOUND", "current GoalRepoBinding was not found", 404);
+      const membership = await dependencies.resolveMembership(identity, binding.workspaceId);
+      if (!membership.membershipActive) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active membership is required", 403);
+      return reply.send(binding);
+    } catch (error) {
+      const domain = asCloudError(error, "GOAL_REPO_BINDING_READ_REJECTED", 400);
       return reply.code(domain.httpStatus).send({ error: domain.code });
     }
   });

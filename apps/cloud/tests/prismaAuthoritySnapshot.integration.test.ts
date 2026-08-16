@@ -50,6 +50,7 @@ async function setup(fixture: PrismaFixture) {
       publicKeyPem: keyPair.publicKey.export({ type: "spki", format: "pem" }).toString(),
       publicKeyHash: publicKeyHashFromPem(keyPair.publicKey.export({ type: "spki", format: "pem" }).toString()),
       status: "ACTIVE",
+      desktopLeaseExpiresAt: new Date(now + 90_000),
     },
   });
   await db().logicalRepository.create({
@@ -62,7 +63,18 @@ async function setup(fixture: PrismaFixture) {
       status: "ACTIVE",
     },
   });
-  await db().membershipRepositoryAssignment.create({ data: { id: randomUUID(), organizationId: fixture.organizationId, workspaceId: fixture.workspaceId, membershipId: fixture.membershipId, repositoryId, updatedAt: new Date(now) } });
+  await db().deviceRepositoryLocation.create({
+    data: {
+      id: randomUUID(),
+      organizationId: fixture.organizationId,
+      workspaceId: fixture.workspaceId,
+      membershipId: fixture.membershipId,
+      deviceId,
+      repositoryId,
+      canonicalRepoPathHash: "a".repeat(64),
+      observedAt: new Date(now),
+    },
+  });
 
   const controlPlane = new PrismaControlPlaneStore(db());
   const session = await createControlSession(
@@ -92,6 +104,7 @@ async function setup(fixture: PrismaFixture) {
 
   return {
     deviceId,
+    repositoryId,
     session,
     request,
     authority: new PrismaAuthoritySnapshotStore(db()),
@@ -112,6 +125,7 @@ describe.skipIf(!databaseUrl)("Prisma S2A authority snapshot integration", () =>
     const fixture = await createPrismaFixture(db());
     try {
       const state = await setup(fixture);
+      expect(await db().membershipRepositoryAssignment.count({ where: { membershipId: fixture.membershipId } })).toBe(0);
       const active = await issueAuthoritySnapshot(state.request(), state.authority);
       expect(active.snapshotKind).toBe("ACTIVE_AUTHORITY");
       expect(await db().authoritySnapshotNonce.count({ where: { deviceId: state.deviceId } })).toBe(1);
@@ -151,6 +165,21 @@ describe.skipIf(!databaseUrl)("Prisma S2A authority snapshot integration", () =>
     } finally {
       await cleanupPrismaFixture(db(), fixture);
       await db().user.deleteMany({ where: { id: otherUserId } });
+    }
+  });
+
+  it("fails closed when the repository is not declared on the device", async () => {
+    const fixture = await createPrismaFixture(db());
+    try {
+      const state = await setup(fixture);
+      await db().deviceRepositoryLocation.delete({ where: { deviceId_repositoryId: { deviceId: state.deviceId, repositoryId: state.repositoryId } } });
+
+      const request = state.request();
+      await expect(issueAuthoritySnapshot(request, state.authority)).rejects.toMatchObject({ code: "IDENTITY_INCOMPLETE" });
+      expect(await db().authoritySnapshotNonce.count({ where: { deviceId: state.deviceId } })).toBe(1);
+      await expect(issueAuthoritySnapshot(request, state.authority)).rejects.toMatchObject({ code: "AUTHORITY_SNAPSHOT_REPLAY" });
+    } finally {
+      await cleanupPrismaFixture(db(), fixture);
     }
   });
 

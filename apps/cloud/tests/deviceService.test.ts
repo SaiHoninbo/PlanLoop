@@ -11,8 +11,8 @@ const publicKeyPem = publicKey.export({ type: "spki", format: "pem" }).toString(
 const replacementPublicKeyPem = replacementKeyPair.publicKey.export({ type: "spki", format: "pem" }).toString();
 const human = { subject: "user-1", normalizedIssuer: "https://idp.example", organizationId: "org-1", providerBindingId: "binding-1", tenantClaimValue: null, claims: {}, membershipActive: true, membershipId: "membership-1", userId: "user-1", role: "workspace_owner" };
 
-function proof(input: { deviceId?: string; challengeId?: string; nonce?: string } = {}, key = privateKey) {
-  return sign(null, Buffer.from(canonicalDeviceProofBytes({ organizationId: "org-1", workspaceId: "workspace-1", deviceId: input.deviceId ?? "device-1", challengeId: input.challengeId ?? "challenge-1", nonce: input.nonce ?? "nonce-1", issuedAt })), key).toString("base64url");
+function proof(input: Partial<Pick<EnrollDeviceRequest, "deviceId" | "challengeId" | "nonce" | "issuedAt">> = {}, key = privateKey) {
+  return sign(null, Buffer.from(canonicalDeviceProofBytes({ organizationId: "org-1", workspaceId: "workspace-1", deviceId: input.deviceId ?? "device-1", challengeId: input.challengeId ?? "challenge-1", nonce: input.nonce ?? "nonce-1", issuedAt: input.issuedAt ?? issuedAt })), key).toString("base64url");
 }
 
 function enrollment(input: Partial<EnrollDeviceRequest> = {}): EnrollDeviceRequest {
@@ -20,18 +20,22 @@ function enrollment(input: Partial<EnrollDeviceRequest> = {}): EnrollDeviceReque
     deviceId: input.deviceId ?? "device-1",
     organizationId: "org-1",
     workspaceId: "workspace-1",
-    membershipId: "membership-1",
+    membershipId: input.membershipId ?? "membership-1",
     idempotencyKey: input.idempotencyKey ?? "idempotency-1",
     challengeId: input.challengeId ?? "challenge-1",
     nonce: input.nonce ?? "nonce-1",
-    issuedAt,
+    issuedAt: input.issuedAt ?? issuedAt,
     publicKeyPem: input.publicKeyPem ?? publicKeyPem,
     deviceKeySignature: input.deviceKeySignature ?? proof(input),
   };
 }
 
+function addChallengeAt(store: InMemoryDeviceStore, request: EnrollDeviceRequest, challengeNow = now): void {
+  store.addChallenge({ id: request.challengeId, organizationId: request.organizationId, workspaceId: request.workspaceId, deviceId: request.deviceId, nonce: request.nonce, expiresAt: challengeNow + 60_000, consumedAt: null });
+}
+
 function addChallenge(store: InMemoryDeviceStore, request: EnrollDeviceRequest): void {
-  store.addChallenge({ id: request.challengeId, organizationId: request.organizationId, workspaceId: request.workspaceId, deviceId: request.deviceId, nonce: request.nonce, expiresAt: now + 60_000, consumedAt: null });
+  addChallengeAt(store, request, now);
 }
 
 describe("membership/device enrollment authority", () => {
@@ -57,6 +61,100 @@ describe("membership/device enrollment authority", () => {
     const second = await requestDeviceEnrollment(human, request, store, now + 1);
     expect(second.request.id).toBe(first.request.id);
     await expect(requestDeviceEnrollment(human, { ...request, deviceId: "device-2", challengeId: "challenge-2", nonce: "nonce-2" }, store, now + 2)).rejects.toMatchObject({ code: "ENROLLMENT_IDEMPOTENCY_CONFLICT" });
+  });
+
+  it("renews an expired pending request with the same idempotency key and request id", async () => {
+    const store = new InMemoryDeviceStore();
+    const firstRequest = enrollment();
+    addChallenge(store, firstRequest);
+    const first = await requestDeviceEnrollment(human, firstRequest, store, now);
+    const renewalNow = now + 11 * 60_000;
+    const renewalRequest = enrollment({ challengeId: "challenge-2", nonce: "nonce-2", issuedAt: new Date(renewalNow).toISOString() });
+    addChallengeAt(store, renewalRequest, renewalNow);
+
+    const renewed = await requestDeviceEnrollment(human, renewalRequest, store, renewalNow);
+
+    expect(renewed.request.id).toBe(first.request.id);
+    expect(renewed.request.idempotencyKey).toBe(first.request.idempotencyKey);
+    expect(renewed.request.status).toBe("PENDING");
+    expect(renewed.request.expiresAt).toBe(renewalNow + 10 * 60_000);
+    expect(renewed.device).toMatchObject({ id: first.device.id, status: "PENDING", membershipId: null, publicKeyPem });
+    expect((await store.getChallenge(firstRequest.challengeId))?.consumedAt).toBe(renewalNow);
+    expect((await store.getChallenge(renewalRequest.challengeId))?.consumedAt).toBeNull();
+  });
+
+  it("returns an unexpired pending request without extending its expiry", async () => {
+    const store = new InMemoryDeviceStore();
+    const request = enrollment();
+    addChallenge(store, request);
+    const first = await requestDeviceEnrollment(human, request, store, now);
+    const retry = await requestDeviceEnrollment(human, request, store, now + 1);
+
+    expect(retry.request.id).toBe(first.request.id);
+    expect(retry.request.expiresAt).toBe(first.request.expiresAt);
+  });
+
+  it("requires a fresh unconsumed challenge and valid device proof when renewing", async () => {
+    const store = new InMemoryDeviceStore();
+    const firstRequest = enrollment();
+    addChallenge(store, firstRequest);
+    await requestDeviceEnrollment(human, firstRequest, store, now);
+    const renewalNow = now + 11 * 60_000;
+    const consumedChallengeRequest = enrollment({ challengeId: "challenge-2", nonce: "nonce-2", issuedAt: new Date(renewalNow).toISOString() });
+    addChallengeAt(store, consumedChallengeRequest, renewalNow);
+    await store.consumeChallenge(consumedChallengeRequest.challengeId, renewalNow);
+
+    await expect(requestDeviceEnrollment(human, consumedChallengeRequest, store, renewalNow)).rejects.toMatchObject({ code: "ENROLLMENT_CHALLENGE_INVALID" });
+
+    const validChallengeRequest = enrollment({ challengeId: "challenge-3", nonce: "nonce-3", issuedAt: new Date(renewalNow).toISOString(), deviceKeySignature: "invalid-proof" });
+    addChallengeAt(store, validChallengeRequest, renewalNow);
+    await expect(requestDeviceEnrollment(human, validChallengeRequest, store, renewalNow)).rejects.toMatchObject({ code: "INVALID_DEVICE_PROOF" });
+  });
+
+  it("rejects renewal when membership, device, or public key binding changes", async () => {
+    const store = new InMemoryDeviceStore();
+    const firstRequest = enrollment();
+    addChallenge(store, firstRequest);
+    await requestDeviceEnrollment(human, firstRequest, store, now);
+    const renewalNow = now + 11 * 60_000;
+
+    const membershipChanged = enrollment({ challengeId: "challenge-membership", nonce: "nonce-membership", issuedAt: new Date(renewalNow).toISOString(), membershipId: "membership-2" });
+    addChallengeAt(store, membershipChanged, renewalNow);
+    await expect(requestDeviceEnrollment({ ...human, membershipId: "membership-2" }, membershipChanged, store, renewalNow)).rejects.toMatchObject({ code: "ENROLLMENT_IDEMPOTENCY_CONFLICT" });
+
+    const deviceChanged = enrollment({ deviceId: "device-2", challengeId: "challenge-device", nonce: "nonce-device", issuedAt: new Date(renewalNow).toISOString() });
+    addChallengeAt(store, deviceChanged, renewalNow);
+    await expect(requestDeviceEnrollment(human, deviceChanged, store, renewalNow)).rejects.toMatchObject({ code: "ENROLLMENT_IDEMPOTENCY_CONFLICT" });
+
+    const keyChanged = enrollment({ challengeId: "challenge-key", nonce: "nonce-key", issuedAt: new Date(renewalNow).toISOString(), publicKeyPem: replacementPublicKeyPem, deviceKeySignature: proof({ challengeId: "challenge-key", nonce: "nonce-key", issuedAt: new Date(renewalNow).toISOString() }, replacementKeyPair.privateKey) });
+    addChallengeAt(store, keyChanged, renewalNow);
+    await expect(requestDeviceEnrollment(human, keyChanged, store, renewalNow)).rejects.toMatchObject({ code: "ENROLLMENT_IDEMPOTENCY_CONFLICT" });
+  });
+
+  it("approves after challenge expiry while the enrollment request remains valid", async () => {
+    const store = new InMemoryDeviceStore();
+    const request = enrollment();
+    addChallenge(store, request);
+    const pending = await requestDeviceEnrollment(human, request, store, now);
+    const approvalNow = now + 2 * 60_000;
+
+    const active = await approveEnrollmentRequest(human, { requestId: pending.request.id, organizationId: request.organizationId, workspaceId: request.workspaceId, now: approvalNow }, store, approvalNow);
+
+    expect(active).toMatchObject({ id: request.deviceId, status: "ACTIVE", membershipId: request.membershipId });
+    expect((await store.getChallenge(request.challengeId))?.consumedAt).toBe(approvalNow);
+  });
+
+  it("rejects approval after a renewed request expires", async () => {
+    const store = new InMemoryDeviceStore();
+    const firstRequest = enrollment();
+    addChallenge(store, firstRequest);
+    await requestDeviceEnrollment(human, firstRequest, store, now);
+    const renewalNow = now + 11 * 60_000;
+    const renewalRequest = enrollment({ challengeId: "challenge-2", nonce: "nonce-2", issuedAt: new Date(renewalNow).toISOString() });
+    addChallengeAt(store, renewalRequest, renewalNow);
+    const renewed = await requestDeviceEnrollment(human, renewalRequest, store, renewalNow);
+
+    await expect(approveEnrollmentRequest(human, { requestId: renewed.request.id, organizationId: renewalRequest.organizationId, workspaceId: renewalRequest.workspaceId, now: renewalNow + 10 * 60_000 + 1 }, store, renewalNow + 10 * 60_000 + 1)).rejects.toMatchObject({ code: "ENROLLMENT_REQUEST_NOT_APPROVABLE" });
   });
 
   it("returns the approved device after retrying with the consumed original challenge", async () => {

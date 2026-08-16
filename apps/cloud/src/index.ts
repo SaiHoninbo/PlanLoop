@@ -9,3 +9,8 @@ export * from "./prismaClient.js";
 export * from "./stores/prismaDeviceStore.js";
 export * from "./stores/prismaMembershipStore.js";
 export * from "./stores/prismaProviderCandidateStore.js";
+export * from "./video/urlSafety.js";
+export * from "./video/videoUnderstandingService.js";
+export * from "./video/mediaFetcher.js";
+export * from "./video/videoCapabilityService.js";
+export * from "./video/videoAccessPolicy.js";

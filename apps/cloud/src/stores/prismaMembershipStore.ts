@@ -17,6 +17,16 @@ export interface MembershipResolution {
   userId?: string | null;
 }
 
+export interface MembershipClaimRequest {
+  organizationId: string;
+  workspaceId: string;
+  membershipId: string;
+}
+
+const AUTHORITY_ROLES = ["workspace_owner", "workspace_admin"] as const;
+
+class RecoveryNotAppliedError extends Error {}
+
 function sha256Hex(value: string): string {
   return createHash("sha256").update(value, "utf8").digest("hex");
 }
@@ -49,6 +59,86 @@ export class PrismaMembershipStore implements OwnerSubjectRebindPersistence, Own
     });
     if (!membership) return { membershipActive: false, role: "", membershipId: null, userId: user.id };
     return { membershipActive: true, role: membership.role, membershipId: membership.id, userId: membership.userId };
+  }
+
+  async claimExistingMembershipForPrincipal(
+    identity: ValidatedCloudIdentity,
+    request: MembershipClaimRequest,
+  ): Promise<MembershipResolution | null> {
+    if (identity.organizationId !== request.organizationId) return null;
+
+    const subjectHash = deriveSubjectHash(identity.normalizedIssuer, identity.subject, this.subjectHashSecret);
+
+    try {
+      return await this.prisma.$transaction(async (tx) => {
+        const workspace = await tx.workspace.findUnique({
+          where: { id: request.workspaceId },
+          select: { id: true, organizationId: true, active: true, organization: { select: { active: true } } },
+        });
+        if (!workspace || !workspace.active || !workspace.organization.active || workspace.organizationId !== request.organizationId) {
+          return null;
+        }
+
+        const targetMembership = await tx.membership.findFirst({
+          where: {
+            id: request.membershipId,
+            workspaceId: request.workspaceId,
+            status: MembershipStatus.ACTIVE,
+            role: { in: [...AUTHORITY_ROLES] },
+            workspace: { active: true, organizationId: request.organizationId, organization: { active: true } },
+          },
+          select: { id: true, userId: true, workspaceId: true, role: true, status: true },
+        });
+        if (!targetMembership) return null;
+
+        // Recovery is only for the proven missing-principal mapping. An existing
+        // principal mapping is deliberately left to the normal resolver path.
+        const currentUser = await tx.user.findUnique({ where: { subjectHash }, select: { id: true } });
+        if (currentUser) return null;
+
+        const otherActiveMemberships = await tx.membership.count({
+          where: { userId: targetMembership.userId, status: MembershipStatus.ACTIVE, id: { not: targetMembership.id } },
+        });
+        if (otherActiveMemberships !== 0) return null;
+
+        const claimedUser = await tx.user.create({ data: { subjectHash }, select: { id: true } });
+        const updated = await tx.membership.updateMany({
+          where: {
+            id: targetMembership.id,
+            workspaceId: targetMembership.workspaceId,
+            userId: targetMembership.userId,
+            status: MembershipStatus.ACTIVE,
+          },
+          data: { userId: claimedUser.id },
+        });
+        if (updated.count !== 1) throw new RecoveryNotAppliedError("membership changed during recovery");
+
+        await tx.auditEvent.create({
+          data: {
+            organizationId: request.organizationId,
+            actorUserId: claimedUser.id,
+            action: "INTERNAL_BETA_MEMBERSHIP_REBOUND",
+            resourceType: "MEMBERSHIP",
+            resourceId: targetMembership.id,
+            metadata: {
+              source: "internal-beta-recovery",
+              oldUserPreserved: true,
+              membershipFieldsPreserved: true,
+            },
+          },
+        });
+
+        return {
+          membershipActive: true,
+          role: targetMembership.role,
+          membershipId: targetMembership.id,
+          userId: claimedUser.id,
+        };
+      });
+    } catch (error) {
+      if (error instanceof RecoveryNotAppliedError) return null;
+      throw error;
+    }
   }
 
   async readOwnerSubjectRebindTarget(input: { identity: ValidatedCloudIdentity }): Promise<{ targetUserId: string; currentSubjectHashDigest: string }> {

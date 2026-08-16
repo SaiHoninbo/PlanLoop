@@ -1,0 +1,178 @@
+import { createHash, randomUUID } from "node:crypto";
+import { PrismaClient } from "@prisma/client";
+import { canonicalGoalVersionBytes, normalizeRepositoryRemoteIdentity, parseGoalContractPayload, parseGoalVersionBindingRequest, parseGoalVersionStatus, type GoalContractPayload, type GoalRepoBindingReadback, type GoalVersionStatus } from "@planloop/shared-contracts";
+import { CloudDomainError } from "./errors.js";
+import { assertGoalIsResumable } from "./goalService.js";
+
+type Db = PrismaClient & Record<string, any>;
+const GOAL_AUTHORITY_ROLES = ["workspace_owner", "workspace_admin"] as const;
+
+export function isGoalAuthorityRole(role: string): boolean {
+  return (GOAL_AUTHORITY_ROLES as readonly string[]).includes(role);
+}
+
+function digest(payload: GoalContractPayload, contractSchemaVersion: number): string {
+  return createHash("sha256").update(canonicalGoalVersionBytes(payload, contractSchemaVersion)).digest("hex");
+}
+
+function actorDenied(): never {
+  throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "a validated workspace owner or workspace administrator is required", 403);
+}
+
+function normalizeRemoteIdentity(value: string): string {
+  try { return normalizeRepositoryRemoteIdentity(value); }
+  catch { throw new CloudDomainError("INVALID_REPOSITORY_REMOTE", "repository remote identity is invalid", 400); }
+}
+
+function normalizeBranch(value: string): string {
+  if (typeof value !== "string") throw new CloudDomainError("INVALID_REPOSITORY_BRANCH", "repository branch is invalid", 400);
+  const branch = value.trim();
+  if (!/^[A-Za-z0-9._/-]{1,255}$/.test(branch) || branch.startsWith("/") || branch.endsWith("/")) throw new CloudDomainError("INVALID_REPOSITORY_BRANCH", "repository branch is invalid", 400);
+  return branch;
+}
+
+async function lockActorMembership(tx: any, userId: string, workspaceId: string): Promise<any | null> {
+  await tx.$queryRaw`SELECT "id" FROM "Membership" WHERE "userId" = ${userId}::uuid AND "workspaceId" = ${workspaceId}::uuid ORDER BY "id" ASC FOR UPDATE`;
+  return tx.membership.findFirst({ where: { userId, workspaceId } });
+}
+
+async function lockAuthorityScope(tx: any, organizationId: string, workspaceId: string): Promise<{ organization: any | null; workspace: any | null }> {
+  await tx.$queryRaw`SELECT "id" FROM "Organization" WHERE "id" = ${organizationId}::uuid FOR UPDATE`;
+  await tx.$queryRaw`SELECT "id" FROM "Workspace" WHERE "id" = ${workspaceId}::uuid AND "organizationId" = ${organizationId}::uuid FOR UPDATE`;
+  const organization = await tx.organization.findUnique({ where: { id: organizationId } });
+  const workspace = await tx.workspace.findUnique({ where: { id: workspaceId } });
+  return { organization, workspace };
+}
+
+function assertActiveAuthorityScope(scope: { organization: any | null; workspace: any | null }, organizationId: string, workspaceId: string): void {
+  if (!scope.organization?.active || scope.organization.id !== organizationId) throw new CloudDomainError("WORKSPACE_AUTHORITY_INVALID", "organization authority is not active", 403);
+  if (!scope.workspace?.active || scope.workspace.organizationId !== organizationId || scope.workspace.id !== workspaceId) throw new CloudDomainError("WORKSPACE_AUTHORITY_INVALID", "workspace authority is not active", 403);
+}
+
+function assertActorMembership(membership: any | null, workspaceId: string): void {
+  if (!membership || membership.workspaceId !== workspaceId || membership.status !== "ACTIVE" || !isGoalAuthorityRole(membership.role)) actorDenied();
+}
+
+export async function createGoalVersion(
+  prisma: PrismaClient,
+  input: { goalId: string; workspaceId: string; actorUserId: string; version: number; contractPayload: unknown; contractSchemaVersion: number; status?: "DRAFT" | "ACTIVE" | "SUPERSEDED" | "ARCHIVED" },
+) {
+  const payload = parseGoalContractPayload(input.contractPayload);
+  if (!Number.isInteger(input.version) || input.version < 1) throw new CloudDomainError("INVALID_GOAL_VERSION", "goal version must be a positive integer", 400);
+  if (!Number.isInteger(input.contractSchemaVersion) || input.contractSchemaVersion < 1) throw new CloudDomainError("INVALID_GOAL_CONTRACT_SCHEMA", "contract schema version is invalid", 400);
+  return (prisma as Db).$transaction(async (tx: any) => {
+    const goalProbe = await tx.goal.findUnique({ where: { id: input.goalId } });
+    if (!goalProbe) throw new CloudDomainError("GOAL_NOT_FOUND", "goal was not found in workspace", 404);
+    const scope = await lockAuthorityScope(tx, goalProbe.organizationId, input.workspaceId);
+    assertActiveAuthorityScope(scope, goalProbe.organizationId, input.workspaceId);
+    const actorMembership = await lockActorMembership(tx, input.actorUserId, input.workspaceId);
+    assertActorMembership(actorMembership, input.workspaceId);
+    await tx.$queryRaw`SELECT "id" FROM "Goal" WHERE "id" = ${input.goalId}::uuid AND "organizationId" = ${goalProbe.organizationId}::uuid AND "workspaceId" = ${input.workspaceId}::uuid FOR UPDATE`;
+    const goal = await tx.goal.findUnique({ where: { id: input.goalId } });
+    if (!goal || goal.workspaceId !== input.workspaceId || goal.organizationId !== goalProbe.organizationId) throw new CloudDomainError("GOAL_NOT_FOUND", "goal was not found in workspace", 404);
+    assertGoalIsResumable(goal);
+    const status = input.status ?? "DRAFT";
+    parseGoalVersionStatus(status);
+    if (status !== "DRAFT") throw new CloudDomainError("GOAL_VERSION_TRANSITION_REQUIRED", "new GoalVersion rows must start in DRAFT", 409);
+    const created = await tx.goalVersion.create({ data: { id: randomUUID(), organizationId: goal.organizationId, workspaceId: goal.workspaceId, goalId: goal.id, version: input.version, status, contractPayload: payload, contractDigest: digest(payload, input.contractSchemaVersion), contractSchemaVersion: input.contractSchemaVersion, createdByUserId: input.actorUserId } });
+    await tx.auditEvent.create({ data: { organizationId: goal.organizationId, actorUserId: input.actorUserId, action: "GOAL_VERSION_CREATED", resourceType: "GOAL_VERSION", resourceId: created.id, metadata: { goalId: goal.id, version: created.version, contractDigest: created.contractDigest, contractSchemaVersion: created.contractSchemaVersion } } });
+    return created;
+  });
+}
+
+const allowedTransitions: Record<GoalVersionStatus, readonly GoalVersionStatus[]> = {
+  DRAFT: ["ACTIVE", "ARCHIVED"],
+  ACTIVE: ["SUPERSEDED", "ARCHIVED"],
+  SUPERSEDED: [],
+  ARCHIVED: [],
+};
+
+export async function transitionGoalVersion(
+  prisma: PrismaClient,
+  input: { goalVersionId: string; workspaceId: string; actorUserId: string; toStatus: GoalVersionStatus; changeReason: string; diffDigest: string; evidenceValidityImpact: string; planInvalidationAssessment: string },
+) {
+  if (!input.changeReason.trim() || !/^[a-f0-9]{64}$/i.test(input.diffDigest) || !input.evidenceValidityImpact.trim() || !input.planInvalidationAssessment.trim()) throw new CloudDomainError("GOAL_VERSION_CHANGE_METADATA_REQUIRED", "lifecycle transition metadata is required", 400);
+  return (prisma as Db).$transaction(async (tx: any) => {
+    const versionProbe = await tx.goalVersion.findUnique({ where: { id: input.goalVersionId } });
+    if (!versionProbe || versionProbe.workspaceId !== input.workspaceId) throw new CloudDomainError("GOAL_VERSION_NOT_FOUND", "goal version was not found", 404);
+    const scope = await lockAuthorityScope(tx, versionProbe.organizationId, input.workspaceId);
+    assertActiveAuthorityScope(scope, versionProbe.organizationId, input.workspaceId);
+    const actorMembership = await lockActorMembership(tx, input.actorUserId, input.workspaceId);
+    assertActorMembership(actorMembership, input.workspaceId);
+    await tx.$queryRaw`SELECT "id" FROM "Goal" WHERE "id" = ${versionProbe.goalId}::uuid AND "organizationId" = ${versionProbe.organizationId}::uuid AND "workspaceId" = ${input.workspaceId}::uuid FOR UPDATE`;
+    await tx.$queryRaw`SELECT "id" FROM "GoalVersion" WHERE "id" = ${input.goalVersionId}::uuid AND "organizationId" = ${versionProbe.organizationId}::uuid AND "workspaceId" = ${input.workspaceId}::uuid FOR UPDATE`;
+    const version = await tx.goalVersion.findUnique({ where: { id: input.goalVersionId } });
+    if (!version || version.workspaceId !== input.workspaceId || version.organizationId !== versionProbe.organizationId) throw new CloudDomainError("GOAL_VERSION_NOT_FOUND", "goal version was not found", 404);
+    const versionGoal = await tx.goal.findUnique({ where: { id: version.goalId } });
+    if (!versionGoal) throw new CloudDomainError("GOAL_NOT_FOUND", "Goal was not found", 404);
+    assertGoalIsResumable(versionGoal);
+    parseGoalVersionStatus(input.toStatus);
+    if (!allowedTransitions[version.status as GoalVersionStatus].includes(input.toStatus)) throw new CloudDomainError("GOAL_VERSION_TRANSITION_INVALID", "GoalVersion lifecycle transition is not permitted", 409);
+    if (input.toStatus === "ACTIVE") {
+      const active = await tx.goalVersion.findFirst({ where: { goalId: version.goalId, status: "ACTIVE", id: { not: version.id } } });
+      if (active) throw new CloudDomainError("ACTIVE_GOAL_VERSION_EXISTS", "a Goal may have only one ACTIVE GoalVersion", 409);
+    }
+    const updated = await tx.goalVersion.update({ where: { id: version.id }, data: { status: input.toStatus } });
+    await tx.auditEvent.create({ data: { organizationId: version.organizationId, actorUserId: input.actorUserId, action: "GOAL_VERSION_TRANSITIONED", resourceType: "GOAL_VERSION", resourceId: version.id, metadata: { fromStatus: version.status, toStatus: input.toStatus, changeReason: input.changeReason, diffDigest: input.diffDigest, evidenceValidityImpact: input.evidenceValidityImpact, planInvalidationAssessment: input.planInvalidationAssessment } } });
+    return updated;
+  });
+}
+
+export async function bindGoalRepository(
+  prisma: PrismaClient,
+  actorUserId: string,
+  input: unknown,
+): Promise<GoalRepoBindingReadback> {
+  const request = parseGoalVersionBindingRequest(input);
+  const canonicalRemoteIdentity = normalizeRemoteIdentity(request.canonicalRemoteIdentity);
+  const branch = normalizeBranch(request.branch);
+  return (prisma as Db).$transaction(async (tx: any) => {
+    const sessionProbe = await tx.controlSession.findUnique({ where: { id: request.sessionId } });
+    if (!sessionProbe) throw new CloudDomainError("SESSION_NOT_ACTIVE", "control session is not active or outside workspace", 409);
+    await lockAuthorityScope(tx, sessionProbe.organizationId, sessionProbe.workspaceId);
+    const actorMembership = await lockActorMembership(tx, actorUserId, sessionProbe.workspaceId);
+    await tx.$queryRaw`SELECT "id" FROM "ControlSession" WHERE "id" = ${request.sessionId}::uuid FOR UPDATE`;
+    if (sessionProbe.membershipId) await tx.$queryRaw`SELECT "id" FROM "Membership" WHERE "id" = ${sessionProbe.membershipId}::uuid AND "workspaceId" = ${sessionProbe.workspaceId}::uuid FOR UPDATE`;
+    await tx.$queryRaw`SELECT "id" FROM "Device" WHERE "id" = ${sessionProbe.deviceId}::uuid AND "workspaceId" = ${sessionProbe.workspaceId}::uuid FOR UPDATE`;
+    await tx.$queryRaw`SELECT "id" FROM "LogicalRepository" WHERE "id" = ${request.repositoryId}::uuid AND "organizationId" = ${sessionProbe.organizationId}::uuid AND "workspaceId" = ${sessionProbe.workspaceId}::uuid FOR UPDATE`;
+    if (sessionProbe.membershipId) await tx.$queryRaw`SELECT "id" FROM "MembershipRepositoryAssignment" WHERE "membershipId" = ${sessionProbe.membershipId}::uuid AND "repositoryId" = ${request.repositoryId}::uuid AND "workspaceId" = ${sessionProbe.workspaceId}::uuid FOR UPDATE`;
+    const lockedSession = await tx.controlSession.findUnique({ where: { id: request.sessionId } });
+    const lockedOrganization = await tx.organization.findUnique({ where: { id: sessionProbe.organizationId } });
+    const lockedWorkspace = await tx.workspace.findUnique({ where: { id: sessionProbe.workspaceId } });
+    const lockedMembership = lockedSession?.membershipId ? await tx.membership.findUnique({ where: { id_workspaceId: { id: lockedSession.membershipId, workspaceId: lockedSession.workspaceId } } }) : null;
+    const lockedDevice = await tx.device.findUnique({ where: { id: sessionProbe.deviceId } });
+    const lockedRepository = await tx.logicalRepository.findUnique({ where: { id: request.repositoryId } });
+    const lockedAssignment = lockedSession?.membershipId ? await tx.membershipRepositoryAssignment.findUnique({ where: { membershipId_repositoryId: { membershipId: lockedSession.membershipId, repositoryId: request.repositoryId } } }) : null;
+    assertActiveAuthorityScope({ organization: lockedOrganization, workspace: lockedWorkspace }, sessionProbe.organizationId, sessionProbe.workspaceId);
+    if (!lockedSession || lockedSession.status !== "ACTIVE" || lockedSession.workspaceId !== request.workspaceId || lockedSession.membershipId !== lockedMembership?.id || lockedSession.authorityRevision !== request.expectedAuthorityRevision) throw new CloudDomainError("STALE_AUTHORITY_REVISION", "authority or session scope changed", 409);
+    if (!lockedMembership || lockedMembership.status !== "ACTIVE" || lockedMembership.workspaceId !== lockedSession.workspaceId) throw new CloudDomainError("MEMBERSHIP_AUTHORITY_INVALID", "session membership is not active in the workspace", 403);
+    assertActorMembership(actorMembership, sessionProbe.workspaceId);
+    if (!lockedDevice || lockedDevice.status !== "ACTIVE" || lockedDevice.organizationId !== sessionProbe.organizationId || lockedDevice.workspaceId !== lockedSession.workspaceId || lockedDevice.membershipId !== lockedMembership.id) throw new CloudDomainError("DEVICE_AUTHORITY_INVALID", "session device is not active or membership-bound", 403);
+    if (!lockedRepository || lockedRepository.status !== "ACTIVE" || lockedRepository.organizationId !== sessionProbe.organizationId || lockedRepository.workspaceId !== lockedSession.workspaceId) throw new CloudDomainError("REPOSITORY_ASSIGNMENT_REQUIRED", "repository is not active in the session workspace", 403);
+    if (!lockedAssignment || lockedAssignment.workspaceId !== lockedSession.workspaceId) throw new CloudDomainError("REPOSITORY_ASSIGNMENT_REQUIRED", "repository is not assigned to the current session membership", 403);
+    const session = lockedSession;
+    const goal = await tx.goal.findUnique({ where: { id: request.goalId } });
+    await tx.$queryRaw`SELECT "id" FROM "GoalVersion" WHERE "id" = ${request.goalVersionId}::uuid FOR UPDATE`;
+    const version = await tx.goalVersion.findUnique({ where: { id: request.goalVersionId } });
+    if (!goal || !version || goal.workspaceId !== request.workspaceId || version.goalId !== goal.id || version.workspaceId !== goal.workspaceId) throw new CloudDomainError("GOAL_VERSION_NOT_FOUND", "explicit goal version was not found", 404);
+    assertGoalIsResumable(goal);
+    if (version.status !== "ACTIVE") throw new CloudDomainError("GOAL_VERSION_NOT_ACTIVATABLE", "GoalVersion must be ACTIVE before binding", 409);
+    const repository = lockedRepository;
+    if (!repository.normalizedRemoteIdentity || !repository.defaultBranch) throw new CloudDomainError("REPOSITORY_IDENTITY_INCOMPLETE", "repository remote identity and default branch must be authoritative before binding", 409);
+    if (repository.normalizedRemoteIdentity !== canonicalRemoteIdentity || repository.defaultBranch !== branch) throw new CloudDomainError("REPOSITORY_IDENTITY_MISMATCH", "repository identity does not match registry", 409);
+    const current = lockedSession;
+    const nextAuthorityRevision = current.authorityRevision + 1;
+    const binding = await tx.goalRepoBinding.create({ data: { id: randomUUID(), organizationId: current.organizationId, workspaceId: current.workspaceId, sessionId: current.id, goalId: goal.id, goalVersionId: version.id, goalVersion: version.version, legacyActiveGoalRef: goal.codexGoalId, repositoryId: repository.id, canonicalRemoteIdentity, branch, inheritedHead: request.inheritedHead, inheritedStatusDigest: request.inheritedStatusDigest, authorityRevision: nextAuthorityRevision, boundByUserId: actorUserId } });
+    await tx.controlSession.update({ where: { id: current.id }, data: { currentGoalRepoBindingId: binding.id, currentGoalRepoBindingOrganizationId: binding.organizationId, currentGoalRepoBindingWorkspaceId: binding.workspaceId, repositoryId: repository.id, activeGoalRef: goal.codexGoalId, authorityRevision: { increment: 1 } } });
+    await tx.readonlyCapability.updateMany({ where: { sessionId: current.id, revokedAt: null }, data: { revokedAt: new Date() } });
+    await tx.auditEvent.create({ data: { organizationId: current.organizationId, actorUserId, action: "GOAL_REPO_BINDING_CREATED", resourceType: "GOAL_REPO_BINDING", resourceId: binding.id, metadata: { authorityRevisionBefore: current.authorityRevision, authorityRevisionAfter: nextAuthorityRevision, goalVersion: version.version } } });
+    return { bindingId: binding.id, workspaceId: binding.workspaceId, sessionId: binding.sessionId, goalId: binding.goalId, goalVersionId: binding.goalVersionId, goalVersion: binding.goalVersion, legacyActiveGoalRef: binding.legacyActiveGoalRef, repositoryId: binding.repositoryId, canonicalRemoteIdentity: binding.canonicalRemoteIdentity, branch: binding.branch, inheritedHead: binding.inheritedHead, inheritedStatusDigest: binding.inheritedStatusDigest, authorityRevision: binding.authorityRevision, boundAt: binding.boundAt.toISOString(), boundByUserId: binding.boundByUserId } satisfies GoalRepoBindingReadback;
+  });
+}
+
+export async function getCurrentGoalRepositoryBinding(prisma: PrismaClient, sessionId: string): Promise<GoalRepoBindingReadback | null> {
+  const session = await (prisma as Db).controlSession.findUnique({ where: { id: sessionId }, include: { currentGoalRepoBinding: true } });
+  const binding = session?.currentGoalRepoBinding;
+  if (!binding) return null;
+  return { bindingId: binding.id, workspaceId: binding.workspaceId, sessionId: binding.sessionId, goalId: binding.goalId, goalVersionId: binding.goalVersionId, goalVersion: binding.goalVersion, legacyActiveGoalRef: binding.legacyActiveGoalRef, repositoryId: binding.repositoryId, canonicalRemoteIdentity: binding.canonicalRemoteIdentity, branch: binding.branch, inheritedHead: binding.inheritedHead, inheritedStatusDigest: binding.inheritedStatusDigest, authorityRevision: binding.authorityRevision, boundAt: binding.boundAt.toISOString(), boundByUserId: binding.boundByUserId };
+}

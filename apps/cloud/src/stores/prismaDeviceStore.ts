@@ -32,6 +32,7 @@ function toDevice(row: {
   status: PrismaDeviceStatus;
   membershipId: string | null;
   lastHeartbeatAt: Date | null;
+  desktopLeaseExpiresAt?: Date | null;
   revokedAt: Date | null;
   revokedByUserId: string | null;
 }): DeviceRecord {
@@ -44,6 +45,7 @@ function toDevice(row: {
     status: toDeviceStatus(row.status),
     membershipId: row.membershipId,
     lastHeartbeatAt: row.lastHeartbeatAt?.getTime() ?? null,
+    desktopLeaseExpiresAt: row.desktopLeaseExpiresAt?.getTime() ?? null,
     revokedAt: row.revokedAt?.getTime() ?? null,
     revokedByUserId: row.revokedByUserId,
   };
@@ -198,6 +200,7 @@ export class PrismaDeviceStore implements AtomicDeviceStore {
         const workspace = await tx.workspace.findUnique({ where: { id: request.workspaceId }, select: { id: true, organizationId: true, active: true, organization: { select: { active: true } } } });
         const membership = await tx.membership.findUnique({ where: { id: request.membershipId }, select: { id: true, workspaceId: true, status: true } });
         if (!workspace || workspace.organizationId !== request.organizationId || !workspace.active || !workspace.organization.active || !membership || membership.workspaceId !== request.workspaceId || membership.status !== PrismaMembershipStatus.ACTIVE) throw new CloudDomainError("MEMBERSHIP_AUTHORITY_INVALID", "membership is not active in the requested scope", 403);
+        await tx.$queryRaw`SELECT "id" FROM "EnrollmentRequest" WHERE "idempotencyKey" = ${request.idempotencyKey} FOR UPDATE`;
         const existing = await tx.enrollmentRequest.findUnique({ where: { idempotencyKey: request.idempotencyKey } });
         if (existing) {
           if (existing.organizationId !== request.organizationId || existing.workspaceId !== request.workspaceId || existing.membershipId !== request.membershipId || existing.deviceId !== request.deviceId) throw new CloudDomainError("ENROLLMENT_IDEMPOTENCY_CONFLICT", "idempotency key is bound to different enrollment data", 409);
@@ -209,7 +212,35 @@ export class PrismaDeviceStore implements AtomicDeviceStore {
             (device.membershipId !== null && device.membershipId !== request.membershipId) ||
             device.publicKeyHash !== request.publicKeyHash
           ) throw new CloudDomainError("ENROLLMENT_IDEMPOTENCY_CONFLICT", "idempotency key is bound to different enrollment data", 409);
-          return { request: toEnrollmentRequest(existing), device: toDevice(device) };
+          if (existing.status === "APPROVED") {
+            return { request: toEnrollmentRequest(existing), device: toDevice(device) };
+          }
+          if (existing.status !== "PENDING") {
+            throw new CloudDomainError("ENROLLMENT_REQUEST_NOT_RENEWABLE", "enrollment request is not renewable", 409);
+          }
+          if (!existing.expiresAt || existing.expiresAt.getTime() > request.now) {
+            return { request: toEnrollmentRequest(existing), device: toDevice(device) };
+          }
+          if (device.status !== PrismaDeviceStatus.PENDING) {
+            throw new CloudDomainError("DEVICE_NOT_PENDING", "device is not pending enrollment", 409);
+          }
+          const challenge = await tx.enrollmentChallenge.findUnique({ where: { id: request.challengeId } });
+          if (!challenge || challenge.consumedAt || challenge.expiresAt.getTime() <= request.now || challenge.organizationId !== request.organizationId || challenge.workspaceId !== request.workspaceId || challenge.deviceId !== request.deviceId || challenge.nonce !== request.nonce) {
+            throw new CloudDomainError("ENROLLMENT_CHALLENGE_INVALID", "enrollment challenge is invalid or expired", 409);
+          }
+          await tx.enrollmentChallenge.updateMany({
+            where: {
+              deviceId: request.deviceId,
+              organizationId: request.organizationId,
+              workspaceId: request.workspaceId,
+              consumedAt: null,
+              expiresAt: { lte: new Date(request.now) },
+              id: { not: request.challengeId },
+            },
+            data: { consumedAt: new Date(request.now) },
+          });
+          const renewed = await tx.enrollmentRequest.update({ where: { id: existing.id }, data: { expiresAt: new Date(request.now + 10 * 60_000), updatedAt: new Date(request.now) } });
+          return { request: toEnrollmentRequest(renewed), device: toDevice(device) };
         }
         const existingDevice = await tx.device.findUnique({ where: { id: request.deviceId } });
         if (existingDevice && (existingDevice.organizationId !== request.organizationId || existingDevice.workspaceId !== request.workspaceId)) throw new CloudDomainError("DEVICE_BINDING_CONFLICT", "device is bound to another organization or workspace", 409);
@@ -226,9 +257,11 @@ export class PrismaDeviceStore implements AtomicDeviceStore {
             workspaceId: request.workspaceId,
             publicKeyPem: request.publicKeyPem,
             publicKeyHash: request.publicKeyHash,
-            status: PrismaDeviceStatus.PENDING,
-            membershipId: null,
+            status: PrismaDeviceStatus.ACTIVE,
+            membershipId: request.membershipId,
           } });
+        } else {
+          await tx.device.update({ where: { id: existingDevice.id }, data: { status: PrismaDeviceStatus.ACTIVE, membershipId: request.membershipId, revokedAt: null, revokedByUserId: null } });
         }
         const row = await tx.enrollmentRequest.create({ data: {
           id: randomUUID(),
@@ -237,10 +270,14 @@ export class PrismaDeviceStore implements AtomicDeviceStore {
           workspaceId: request.workspaceId,
           membershipId: request.membershipId,
           deviceId: request.deviceId,
-          status: "PENDING",
+          status: "APPROVED",
           expiresAt: new Date(request.now + 10 * 60_000),
+          decidedAt: new Date(request.now),
+          approvedByUserId: null,
           updatedAt: new Date(request.now),
         } });
+        await tx.enrollmentChallenge.update({ where: { id: request.challengeId }, data: { consumedAt: new Date(request.now) } });
+        await tx.deviceEnrollment.create({ data: { deviceId: request.deviceId, challengeId: request.challengeId, approvedByUserId: null } });
         const device = await tx.device.findUniqueOrThrow({ where: { id: request.deviceId } });
         return { request: toEnrollmentRequest(row), device: toDevice(device) };
       });
@@ -270,7 +307,7 @@ export class PrismaDeviceStore implements AtomicDeviceStore {
       }
       const now = request.now ?? Date.now();
       if (enrollment.status !== "PENDING" || (enrollment.expiresAt && enrollment.expiresAt.getTime() <= now)) throw new CloudDomainError("ENROLLMENT_REQUEST_NOT_APPROVABLE", "enrollment request is not pending", 409);
-      const challenge = await tx.enrollmentChallenge.findFirst({ where: { deviceId: enrollment.deviceId, organizationId: enrollment.organizationId, workspaceId: enrollment.workspaceId, consumedAt: null, expiresAt: { gt: new Date(now) } }, orderBy: { createdAt: "desc" } });
+      const challenge = await tx.enrollmentChallenge.findFirst({ where: { deviceId: enrollment.deviceId, organizationId: enrollment.organizationId, workspaceId: enrollment.workspaceId, consumedAt: null }, orderBy: { createdAt: "desc" } });
       if (!challenge) throw new CloudDomainError("ENROLLMENT_CHALLENGE_INVALID", "enrollment challenge is invalid or expired", 409);
       await tx.$queryRaw`SELECT "id" FROM "Device" WHERE "id" = ${enrollment.deviceId}::uuid FOR UPDATE`;
       const device = await tx.device.findUnique({ where: { id: enrollment.deviceId } });
@@ -374,7 +411,7 @@ export class PrismaDeviceStore implements AtomicDeviceStore {
       if (!actorMembership) throw new CloudDomainError("ACTOR_ORGANIZATION_MISMATCH", "revoke actor is not an active member of the organization", 403);
       if (device.status === PrismaDeviceStatus.REVOKED) return { deviceId: device.id, status: "REVOKED" as const, revokedAt: device.revokedAt?.getTime() ?? null, stateChanged: false };
       const revokedAt = request.now ?? Date.now();
-      const updated = await tx.device.update({ where: { id: device.id }, data: { status: PrismaDeviceStatus.REVOKED, revokedAt: new Date(revokedAt), revokedByUserId: request.actorUserId } });
+      const updated = await tx.device.update({ where: { id: device.id }, data: { status: PrismaDeviceStatus.REVOKED, revokedAt: new Date(revokedAt), revokedByUserId: request.actorUserId, desktopLeaseExpiresAt: null } });
       await tx.deviceEndpointRegistration.updateMany({ where: { deviceId: updated.id, status: "ACTIVE" }, data: { status: "REVOKED", revokedAt: new Date(revokedAt) } });
       await tx.auditEvent.create({ data: { organizationId: updated.organizationId, actorUserId: request.actorUserId, action: "DEVICE_REVOKED", resourceType: "DEVICE", resourceId: updated.id, metadata: { reason: request.reason } } });
       return { deviceId: updated.id, status: "REVOKED" as const, revokedAt, stateChanged: true };

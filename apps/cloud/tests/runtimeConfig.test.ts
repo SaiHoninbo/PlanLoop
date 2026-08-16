@@ -17,6 +17,24 @@ describe("cloud runtime configuration", () => {
     expect(config.jwksCacheTtlSeconds).toBe(300);
     expect(config.jwksTimeoutMs).toBe(5000);
     expect(config.jwksMaxResponseBytes).toBeGreaterThan(0);
+    expect(config.internalBetaRecoveryHeaderFile).toBeNull();
+  });
+
+  it("loads the internal-beta recovery header path only outside production", () => {
+    const config = loadRuntimeConfig({
+      NODE_ENV: "development",
+      DATABASE_URL: "postgresql://internal-beta",
+      SUBJECT_HASH_SECRET_V1: "12345678901234567890123456789012",
+      PLANLOOP_INTERNAL_BETA_RECOVERY_HEADER_FILE: "/private/tmp/recovery-header",
+    });
+
+    expect(config.internalBetaRecoveryHeaderFile).toBe("/private/tmp/recovery-header");
+    expect(() => loadRuntimeConfig({
+      NODE_ENV: "production",
+      DATABASE_URL: "postgresql://production",
+      SUBJECT_HASH_SECRET_V1: "12345678901234567890123456789012",
+      PLANLOOP_INTERNAL_BETA_RECOVERY_HEADER_FILE: "/private/tmp/recovery-header",
+    })).toThrowError("forbidden in production");
     expect(config.ownerSubjectRebind).toBeNull();
     expect(config.ownerSubjectReadback).toBeNull();
   });

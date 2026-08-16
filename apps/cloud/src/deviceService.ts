@@ -31,6 +31,7 @@ export interface DeviceRecord {
   status: DeviceStatus;
   membershipId?: string | null;
   lastHeartbeatAt: number | null;
+  desktopLeaseExpiresAt?: number | null;
   revokedAt?: number | null;
   revokedByUserId?: string | null;
 }
@@ -75,6 +76,7 @@ export interface EnrollmentRequestCreate {
   publicKeyPem: string;
   publicKeyHash: string;
   challengeId: string;
+  nonce: string;
   now: number;
 }
 
@@ -227,6 +229,26 @@ export async function enrollDevice(
   return (await requestDeviceEnrollment(human, request, store, now)).device;
 }
 
+async function validateEnrollmentProof(request: EnrollDeviceRequest, store: DeviceReadStore, now: number): Promise<void> {
+  assertIssuedAt(request.issuedAt, now);
+  const challenge = await store.getChallenge(request.challengeId);
+  if (!challenge || challenge.consumedAt !== null || challenge.expiresAt <= now) {
+    throw new CloudDomainError("ENROLLMENT_CHALLENGE_INVALID", "enrollment challenge is invalid or expired", 409);
+  }
+  if (challenge.organizationId !== request.organizationId || challenge.workspaceId !== request.workspaceId || (challenge.deviceId !== undefined && challenge.deviceId !== request.deviceId) || challenge.nonce !== request.nonce) {
+    throw new CloudDomainError("ENROLLMENT_BINDING_MISMATCH", "enrollment challenge binding does not match", 403);
+  }
+
+  verifyDeviceSignature(request.publicKeyPem, canonicalDeviceProofBytes({
+    organizationId: request.organizationId,
+    workspaceId: request.workspaceId,
+    deviceId: request.deviceId,
+    challengeId: request.challengeId,
+    nonce: request.nonce,
+    issuedAt: request.issuedAt,
+  }), request.deviceKeySignature);
+}
+
 export async function requestDeviceEnrollment(
   human: ValidatedCloudIdentity & { membershipActive: boolean; role: string; membershipId?: string | null; userId?: string | null },
   request: EnrollDeviceRequest,
@@ -266,7 +288,28 @@ export async function requestDeviceEnrollment(
     ) {
       throw new CloudDomainError("ENROLLMENT_IDEMPOTENCY_CONFLICT", "idempotency key is bound to different enrollment data", 409);
     }
-    return { request: existing, device };
+    if (existing.status === "APPROVED") {
+      return { request: existing, device };
+    }
+    if (existing.status !== "PENDING") {
+      throw new CloudDomainError("ENROLLMENT_REQUEST_NOT_RENEWABLE", "enrollment request is not renewable", 409);
+    }
+    if (existing.expiresAt === null || existing.expiresAt > now) {
+      return { request: existing, device };
+    }
+    await validateEnrollmentProof(request, store, now);
+    return store.createEnrollmentRequestAtomically({
+      idempotencyKey: request.idempotencyKey,
+      organizationId: request.organizationId,
+      workspaceId: request.workspaceId,
+      membershipId: request.membershipId,
+      deviceId: request.deviceId,
+      publicKeyPem: request.publicKeyPem,
+      publicKeyHash,
+      challengeId: request.challengeId,
+      nonce: request.nonce,
+      now,
+    });
   }
   const existingDevice = await store.getDevice(request.deviceId);
   if (existingDevice && (existingDevice.organizationId !== request.organizationId || existingDevice.workspaceId !== request.workspaceId)) {
@@ -275,23 +318,7 @@ export async function requestDeviceEnrollment(
   if (existingDevice?.status === "ACTIVE") {
     throw new CloudDomainError("ACTIVE_DEVICE_REENROLLMENT_FORBIDDEN", "an active device must be revoked before reenrollment", 409);
   }
-  assertIssuedAt(request.issuedAt, now);
-  const challenge = await store.getChallenge(request.challengeId);
-  if (!challenge || challenge.consumedAt !== null || challenge.expiresAt <= now) {
-    throw new CloudDomainError("ENROLLMENT_CHALLENGE_INVALID", "enrollment challenge is invalid or expired", 409);
-  }
-  if (challenge.organizationId !== request.organizationId || challenge.workspaceId !== request.workspaceId || (challenge.deviceId !== undefined && challenge.deviceId !== request.deviceId) || challenge.nonce !== request.nonce) {
-    throw new CloudDomainError("ENROLLMENT_BINDING_MISMATCH", "enrollment challenge binding does not match", 403);
-  }
-
-  verifyDeviceSignature(request.publicKeyPem, canonicalDeviceProofBytes({
-    organizationId: request.organizationId,
-    workspaceId: request.workspaceId,
-    deviceId: request.deviceId,
-    challengeId: request.challengeId,
-    nonce: request.nonce,
-    issuedAt: request.issuedAt,
-  }), request.deviceKeySignature);
+  await validateEnrollmentProof(request, store, now);
 
   return store.createEnrollmentRequestAtomically({
     idempotencyKey: request.idempotencyKey,
@@ -302,6 +329,7 @@ export async function requestDeviceEnrollment(
     publicKeyPem: request.publicKeyPem,
     publicKeyHash,
     challengeId: request.challengeId,
+    nonce: request.nonce,
     now,
   });
 }
@@ -458,15 +486,38 @@ export class InMemoryDeviceStore implements AtomicDeviceStore, LegacyInMemoryDev
       }
       const device = this.devices.get(existing.deviceId);
       if (!device) throw new CloudDomainError("DEVICE_NOT_FOUND", "device was not found", 409);
-      if (
-        device.organizationId !== request.organizationId ||
-        device.workspaceId !== request.workspaceId ||
-        (device.membershipId !== null && device.membershipId !== request.membershipId) ||
-        device.publicKeyHash !== request.publicKeyHash
+    if (
+      device.organizationId !== request.organizationId ||
+      device.workspaceId !== request.workspaceId ||
+      (device.membershipId !== null && device.membershipId !== request.membershipId) ||
+      device.publicKeyHash !== request.publicKeyHash
       ) {
         throw new CloudDomainError("ENROLLMENT_IDEMPOTENCY_CONFLICT", "idempotency key is bound to different enrollment data", 409);
       }
+    if (existing.status === "APPROVED") {
       return { request: { ...existing }, device: { ...device } };
+    }
+    if (existing.status !== "PENDING") {
+      throw new CloudDomainError("ENROLLMENT_REQUEST_NOT_RENEWABLE", "enrollment request is not renewable", 409);
+    }
+    if (existing.expiresAt === null || existing.expiresAt > request.now) {
+      return { request: { ...existing }, device: { ...device } };
+    }
+    if (device.status !== "PENDING") {
+      throw new CloudDomainError("DEVICE_NOT_PENDING", "device is not pending enrollment", 409);
+    }
+    const challenge = this.challenges.get(request.challengeId);
+    if (!challenge || challenge.consumedAt !== null || challenge.expiresAt <= request.now || challenge.organizationId !== request.organizationId || challenge.workspaceId !== request.workspaceId || challenge.deviceId !== request.deviceId || challenge.nonce !== request.nonce) {
+      throw new CloudDomainError("ENROLLMENT_CHALLENGE_INVALID", "enrollment challenge is invalid or expired", 409);
+    }
+    for (const candidate of this.challenges.values()) {
+      if (candidate.id !== request.challengeId && candidate.deviceId === request.deviceId && candidate.organizationId === request.organizationId && candidate.workspaceId === request.workspaceId && candidate.consumedAt === null && candidate.expiresAt <= request.now) {
+        candidate.consumedAt = request.now;
+      }
+    }
+    const renewed = { ...existing, expiresAt: request.now + 10 * 60_000 };
+    this.enrollmentRequests.set(existing.id, renewed);
+    return { request: { ...renewed }, device: { ...device } };
     }
     const existingDevice = this.devices.get(request.deviceId);
     if (existingDevice && (existingDevice.organizationId !== request.organizationId || existingDevice.workspaceId !== request.workspaceId)) {
@@ -522,7 +573,7 @@ export class InMemoryDeviceStore implements AtomicDeviceStore, LegacyInMemoryDev
     const device = this.devices.get(enrollment.deviceId);
     if (!device) throw new CloudDomainError("DEVICE_NOT_FOUND", "device was not found", 409);
     if (device.status === "REVOKED") throw new CloudDomainError("DEVICE_REVOKED", "device is revoked", 409);
-    const challenge = [...this.challenges.values()].find(candidate => candidate.deviceId === enrollment.deviceId && candidate.organizationId === enrollment.organizationId && candidate.workspaceId === enrollment.workspaceId && candidate.consumedAt === null && candidate.expiresAt > (request.now ?? Date.now()));
+    const challenge = [...this.challenges.values()].reverse().find(candidate => candidate.deviceId === enrollment.deviceId && candidate.organizationId === enrollment.organizationId && candidate.workspaceId === enrollment.workspaceId && candidate.consumedAt === null);
     if (!challenge) throw new CloudDomainError("ENROLLMENT_CHALLENGE_INVALID", "enrollment challenge is invalid or expired", 409);
     challenge.consumedAt = request.now ?? Date.now();
     const next = { ...device, status: "ACTIVE" as const, membershipId: enrollment.membershipId };

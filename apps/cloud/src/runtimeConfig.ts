@@ -4,6 +4,7 @@ export interface CloudRuntimeConfig {
   nodeEnv: string;
   databaseUrl: string | null;
   subjectHashSecret: string | null;
+  internalBetaRecoveryHeaderFile: string | null;
   jwksCacheTtlSeconds: number;
   jwksTimeoutMs: number;
   jwksMaxResponseBytes: number;
@@ -64,6 +65,7 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): CloudRu
   const nodeEnv = env.NODE_ENV ?? "development";
   const databaseUrl = env.DATABASE_URL ?? null;
   const subjectHashSecret = env.SUBJECT_HASH_SECRET_V1 ?? null;
+  const internalBetaRecoveryHeaderFile = env.PLANLOOP_INTERNAL_BETA_RECOVERY_HEADER_FILE?.trim() || null;
 
   if (nodeEnv !== "test" && !databaseUrl) {
     throw new Error("DATABASE_URL is required outside test");
@@ -74,11 +76,15 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): CloudRu
   if (subjectHashSecret && Buffer.byteLength(subjectHashSecret, "utf8") < 32) {
     throw new Error("SUBJECT_HASH_SECRET_V1 must contain at least 256 bits");
   }
+  if (nodeEnv === "production" && internalBetaRecoveryHeaderFile) {
+    throw new Error("internal beta recovery header is forbidden in production");
+  }
 
   return {
     nodeEnv,
     databaseUrl,
     subjectHashSecret,
+    internalBetaRecoveryHeaderFile,
     jwksCacheTtlSeconds: boundedInteger(env.JWKS_CACHE_TTL_SECONDS, DEFAULT_JWKS_CACHE_TTL_SECONDS, "JWKS_CACHE_TTL_SECONDS"),
     jwksTimeoutMs: boundedInteger(env.JWKS_TIMEOUT_MS, DEFAULT_JWKS_TIMEOUT_MS, "JWKS_TIMEOUT_MS"),
     jwksMaxResponseBytes: boundedInteger(env.JWKS_MAX_RESPONSE_BYTES, DEFAULT_JWKS_MAX_RESPONSE_BYTES, "JWKS_MAX_RESPONSE_BYTES"),

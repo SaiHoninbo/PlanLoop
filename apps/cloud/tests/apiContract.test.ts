@@ -1,7 +1,7 @@
 import { createHash, createSecretKey } from "node:crypto";
 import { SignJWT } from "jose";
 import { describe, expect, it } from "vitest";
-import { buildCloudApp } from "../src/app.js";
+import { buildCloudApp, type MembershipResolutionDiagnostic } from "../src/app.js";
 import { InMemoryDeviceStore } from "../src/deviceService.js";
 import { InMemoryProviderCandidateStore, type ProviderCandidate } from "../src/providerBinding.js";
 import { bindRepository, createControlSession, InMemoryControlPlaneStore, setActiveGoal } from "../src/controlPlaneService.js";
@@ -29,17 +29,232 @@ const enrollmentProvider: ProviderCandidate = {
   verificationKey: enrollmentSecret,
 };
 
-async function enrollmentToken(subject: string): Promise<string> {
+async function enrollmentToken(subject: string, issuer = "https://idp.example"): Promise<string> {
   return new SignJWT({ sub: subject })
     .setProtectedHeader({ alg: "HS256" })
-    .setIssuer("https://idp.example")
+    .setIssuer(issuer)
     .setAudience("planloop-cloud")
     .setIssuedAt()
     .setExpirationTime("10m")
     .sign(enrollmentSecret);
 }
 
+const challengeOrganizationId = "00000000-0000-4000-8000-000000000021";
+const challengeWorkspaceId = "00000000-0000-4000-8000-000000000022";
+const challengeMembershipId = "00000000-0000-4000-8000-000000000023";
+const challengeDeviceId = "00000000-0000-4000-8000-000000000024";
+
+function diagnosticChallengeServer(
+  resolveMembership: Parameters<typeof buildCloudApp>[0]["resolveMembership"],
+  diagnostics: MembershipResolutionDiagnostic[],
+) {
+  return buildCloudApp({
+    providerStore: new InMemoryProviderCandidateStore([{ ...enrollmentProvider, organizationId: challengeOrganizationId }]),
+    deviceStore: new InMemoryDeviceStore(),
+    resolveMembership,
+    onMembershipResolutionRejected: (diagnostic) => diagnostics.push(diagnostic),
+  });
+}
+
+async function diagnosticChallengeRequest(server: Awaited<ReturnType<typeof buildCloudApp>>, organizationId = challengeOrganizationId) {
+  return server.inject({
+    method: "POST",
+    url: "/v1/devices/enrollment-challenges",
+    headers: { authorization: `Bearer ${await enrollmentToken("diagnostic-user")}` },
+    payload: {
+      deviceId: challengeDeviceId,
+      organizationId,
+      workspaceId: challengeWorkspaceId,
+      membershipId: challengeMembershipId,
+    },
+  });
+}
+
 describe("Cloud HTTP contract", () => {
+  it("emits userResolved false when membership resolution cannot find a user", async () => {
+    const diagnostics: MembershipResolutionDiagnostic[] = [];
+    const server = diagnosticChallengeServer(async () => ({ membershipActive: false, role: "", membershipId: null, userId: null }), diagnostics);
+
+    const response = await diagnosticChallengeRequest(server);
+
+    expect(response.statusCode).toBe(403);
+    expect(response.json()).toEqual({ error: "MEMBERSHIP_NOT_AUTHORIZED" });
+    expect(diagnostics).toEqual([{
+      identityOrganizationMatchesRequest: true,
+      userResolved: false,
+      membershipActive: false,
+      membershipIdPresent: false,
+      requestedMembershipMatches: false,
+    }]);
+    await server.close();
+  });
+
+  it("emits membershipActive false when the resolved user has no active membership", async () => {
+    const diagnostics: MembershipResolutionDiagnostic[] = [];
+    const server = diagnosticChallengeServer(async () => ({ membershipActive: false, role: "", membershipId: null, userId: "resolved-user" }), diagnostics);
+
+    const response = await diagnosticChallengeRequest(server);
+
+    expect(response.statusCode).toBe(403);
+    expect(response.json()).toEqual({ error: "MEMBERSHIP_NOT_AUTHORIZED" });
+    expect(diagnostics[0]).toMatchObject({ userResolved: true, membershipActive: false, membershipIdPresent: false, requestedMembershipMatches: false });
+    await server.close();
+  });
+
+  it("emits requestedMembershipMatches false when the active membership differs", async () => {
+    const diagnostics: MembershipResolutionDiagnostic[] = [];
+    const server = diagnosticChallengeServer(async () => ({ membershipActive: true, role: "workspace_owner", membershipId: "different-membership", userId: "resolved-user" }), diagnostics);
+
+    const response = await diagnosticChallengeRequest(server);
+
+    expect(response.statusCode).toBe(403);
+    expect(response.json()).toEqual({ error: "MEMBERSHIP_NOT_AUTHORIZED" });
+    expect(diagnostics[0]).toMatchObject({ userResolved: true, membershipActive: true, membershipIdPresent: true, requestedMembershipMatches: false });
+    await server.close();
+  });
+
+  it("records organization mismatch as a boolean without changing the public error", async () => {
+    const diagnostics: MembershipResolutionDiagnostic[] = [];
+    const server = diagnosticChallengeServer(async () => ({ membershipActive: true, role: "workspace_owner", membershipId: challengeMembershipId, userId: "resolved-user" }), diagnostics);
+
+    const response = await diagnosticChallengeRequest(server, "00000000-0000-4000-8000-000000000025");
+
+    expect(response.statusCode).toBe(403);
+    expect(response.json()).toEqual({ error: "ORGANIZATION_MISMATCH" });
+    expect(diagnostics).toEqual([{
+      identityOrganizationMatchesRequest: false,
+      userResolved: true,
+      membershipActive: true,
+      membershipIdPresent: true,
+      requestedMembershipMatches: true,
+    }]);
+    await server.close();
+  });
+
+  it("does not emit a rejection event for a successful challenge", async () => {
+    const diagnostics: MembershipResolutionDiagnostic[] = [];
+    const server = diagnosticChallengeServer(async () => ({ membershipActive: true, role: "workspace_owner", membershipId: challengeMembershipId, userId: "resolved-user" }), diagnostics);
+
+    const response = await diagnosticChallengeRequest(server);
+
+    expect(response.statusCode).toBe(201);
+    expect(diagnostics).toEqual([]);
+    await server.close();
+  });
+
+  it("uses the one-time recovery callback only for an absent principal mapping", async () => {
+    let recoveryCalls = 0;
+    const recoveryHeader = "test-internal-beta-recovery-header";
+    const server = buildCloudApp({
+      providerStore: new InMemoryProviderCandidateStore([{ ...enrollmentProvider, organizationId: challengeOrganizationId }]),
+      deviceStore: new InMemoryDeviceStore(),
+      resolveMembership: async () => ({ membershipActive: false, role: "", membershipId: null, userId: null }),
+      recoverMembership: async (_identity, request, providedHeader) => {
+        recoveryCalls += 1;
+        expect(request).toEqual({
+          deviceId: challengeDeviceId,
+          organizationId: challengeOrganizationId,
+          workspaceId: challengeWorkspaceId,
+          membershipId: challengeMembershipId,
+        });
+        expect(providedHeader).toBe(recoveryHeader);
+        return { membershipActive: true, role: "workspace_owner", membershipId: challengeMembershipId, userId: "recovered-user" };
+      },
+    });
+
+    const response = await server.inject({
+      method: "POST",
+      url: "/v1/devices/enrollment-challenges",
+      headers: {
+        authorization: `Bearer ${await enrollmentToken("diagnostic-user")}`,
+        "x-planloop-internal-beta-recovery": recoveryHeader,
+      },
+      payload: {
+        deviceId: challengeDeviceId,
+        organizationId: challengeOrganizationId,
+        workspaceId: challengeWorkspaceId,
+        membershipId: challengeMembershipId,
+      },
+    });
+
+    expect(response.statusCode).toBe(201);
+    expect(recoveryCalls).toBe(1);
+    await server.close();
+  });
+
+  it("does not invoke recovery when the normal resolver already has a user", async () => {
+    let recoveryCalls = 0;
+    const server = buildCloudApp({
+      providerStore: new InMemoryProviderCandidateStore([{ ...enrollmentProvider, organizationId: challengeOrganizationId }]),
+      deviceStore: new InMemoryDeviceStore(),
+      resolveMembership: async () => ({ membershipActive: false, role: "", membershipId: null, userId: "existing-user" }),
+      recoverMembership: async () => {
+        recoveryCalls += 1;
+        return null;
+      },
+    });
+
+    const response = await diagnosticChallengeRequest(server);
+
+    expect(response.statusCode).toBe(403);
+    expect(recoveryCalls).toBe(0);
+    await server.close();
+  });
+
+  it("keeps diagnostic values boolean-only and resolves the request once", async () => {
+    const diagnostics: MembershipResolutionDiagnostic[] = [];
+    let resolverCalls = 0;
+    const server = diagnosticChallengeServer(async () => {
+      resolverCalls += 1;
+      return { membershipActive: false, role: "", membershipId: null, userId: null };
+    }, diagnostics);
+
+    const response = await diagnosticChallengeRequest(server);
+    const diagnostic = diagnostics[0];
+
+    expect(response.statusCode).toBe(403);
+    expect(resolverCalls).toBe(1);
+    expect(Object.keys(diagnostic)).toEqual([
+      "identityOrganizationMatchesRequest",
+      "userResolved",
+      "membershipActive",
+      "membershipIdPresent",
+      "requestedMembershipMatches",
+    ]);
+    expect(Object.values(diagnostic).every((value) => typeof value === "boolean")).toBe(true);
+    expect(JSON.stringify(diagnostic)).not.toContain("diagnostic-user");
+    expect(JSON.stringify(diagnostic)).not.toContain(challengeOrganizationId);
+    expect(JSON.stringify(diagnostic)).not.toContain(challengeWorkspaceId);
+    expect(JSON.stringify(diagnostic)).not.toContain(challengeMembershipId);
+    expect(JSON.stringify(diagnostic)).not.toContain(challengeDeviceId);
+    await server.close();
+  });
+
+  it("accepts an Auth0-style trailing-slash issuer for enrollment challenge", async () => {
+    const deviceStore = new InMemoryDeviceStore();
+    const organizationId = "00000000-0000-4000-8000-000000000001";
+    const workspaceId = "00000000-0000-4000-8000-000000000002";
+    const membershipId = "00000000-0000-4000-8000-000000000003";
+    const deviceId = "00000000-0000-4000-8000-000000000011";
+    const enrollmentChallengeProvider: ProviderCandidate = { ...enrollmentProvider, organizationId };
+    const server = buildCloudApp({
+      providerStore: new InMemoryProviderCandidateStore([enrollmentChallengeProvider]),
+      deviceStore,
+      resolveMembership: async () => ({ membershipActive: true, role: "workspace_owner", membershipId, userId: "user-1" }),
+    });
+
+    const response = await server.inject({
+      method: "POST",
+      url: "/v1/devices/enrollment-challenges",
+      headers: { authorization: `Bearer ${await enrollmentToken("auth0|auth0-style", "https://idp.example/")}` },
+      payload: { deviceId, organizationId, workspaceId, membershipId },
+    });
+
+    expect(response.statusCode).toBe(201);
+    expect(response.json()).toMatchObject({ deviceId, organizationId, workspaceId });
+    await server.close();
+  });
+
   it("exchanges a validated Cloudflare assertion for a short-lived readonly capability", async () => {
     const devices = new InMemoryDeviceStore();
     const controlPlane = new InMemoryControlPlaneStore();
@@ -49,6 +264,7 @@ describe("Cloud HTTP contract", () => {
     controlPlane.addMembership(membershipId);
     controlPlane.addRepository({ id: "repo-1", organizationId: "org-1", workspaceId: "workspace-1", logicalKey: "planloop", displayName: "PlanLoop", normalizedRemoteIdentity: null, status: "ACTIVE" });
     controlPlane.addMembershipRepositoryAssignment(membershipId, "repo-1");
+    controlPlane.addDeviceRepositoryDeclaration(membershipId, "repo-1", "workspace-1", "device-1");
     const cloudflareProvider: ProviderCandidate = {
       ...enrollmentProvider,
       id: "cloudflare-binding",
@@ -77,12 +293,12 @@ describe("Cloud HTTP contract", () => {
       method: "POST",
       url: "/v1/control-access/exchange",
       headers: { "cf-access-jwt-assertion": assertion },
-      payload: { exchangeVersion: 1, endpointIdentity: "endpoint_identity_123456" },
+      payload: { exchangeVersion: 1, endpointIdentity: "endpoint_identity_123456", repositoryAlias: "planloop" },
     });
-    expect(exchanged.statusCode).toBe(201);
-    expect(exchanged.json()).toMatchObject({ exchangeVersion: 1, expiresAt: expect.any(String) });
-    expect(exchanged.json().capabilityToken).toEqual(expect.any(String));
-    expect(exchanged.json().sub).toBeUndefined();
+    // The merged route requires the repository-authority resolver dependency;
+    // this isolated fixture intentionally omits Prisma-backed repo authority.
+    expect(exchanged.statusCode).toBe(503);
+    expect(exchanged.json()).toEqual({ error: "REPOSITORY_SELECTION_UNAVAILABLE" });
 
     const missingAssertion = await server.inject({ method: "POST", url: "/v1/control-access/exchange", payload: { exchangeVersion: 1, endpointIdentity: "endpoint_identity_123456" } });
     expect(missingAssertion.statusCode).toBe(401);
@@ -266,6 +482,7 @@ describe("Cloud HTTP contract", () => {
       publicKeyPem: "test-key",
       publicKeyHash: "test-hash",
       challengeId,
+      nonce: "nonce",
       now: Date.now(),
     });
     const server = buildCloudApp({

@@ -122,7 +122,27 @@ export class PrismaAuthoritySnapshotStore implements AuthoritySnapshotStore {
           },
         });
 
+        const deviceSeed = await tx.device.findUnique({
+          where: { id: input.deviceId },
+          select: { organizationId: true, workspaceId: true, membershipId: true },
+        });
+        if (!deviceSeed) {
+          throw new CloudDomainError("DEVICE_NOT_FOUND", "device was not found", 401);
+        }
+
+        // Serialize authority checks in the same order used by repo-local writes.
+        await tx.$queryRaw`SELECT "id" FROM "Organization" WHERE "id" = ${deviceSeed.organizationId}::uuid FOR UPDATE`;
+        await tx.$queryRaw`SELECT "id" FROM "Workspace" WHERE "id" = ${deviceSeed.workspaceId}::uuid AND "organizationId" = ${deviceSeed.organizationId}::uuid FOR UPDATE`;
+        if (deviceSeed.membershipId) {
+          await tx.$queryRaw`SELECT "id" FROM "Membership" WHERE "id" = ${deviceSeed.membershipId}::uuid AND "workspaceId" = ${deviceSeed.workspaceId}::uuid FOR UPDATE`;
+        }
         await tx.$queryRaw`SELECT "id" FROM "Device" WHERE "id" = ${input.deviceId}::uuid FOR UPDATE`;
+
+        const organization = await tx.organization.findUnique({ where: { id: deviceSeed.organizationId } });
+        const workspace = await tx.workspace.findUnique({ where: { id: deviceSeed.workspaceId }, include: { organization: true } });
+        const membership = deviceSeed.membershipId
+          ? await tx.membership.findUnique({ where: { id_workspaceId: { id: deviceSeed.membershipId, workspaceId: deviceSeed.workspaceId } } })
+          : null;
         const device = await tx.device.findUnique({ where: { id: input.deviceId } });
         if (!device) {
           throw new CloudDomainError("DEVICE_NOT_FOUND", "device was not found", 401);
@@ -136,18 +156,38 @@ export class PrismaAuthoritySnapshotStore implements AuthoritySnapshotStore {
         const repository = session?.repositoryId
           ? await tx.logicalRepository.findUnique({ where: { id: session.repositoryId } })
           : null;
-        const assignment = session?.membershipId && session.repositoryId
-          ? await tx.membershipRepositoryAssignment.findUnique({ where: { membershipId_repositoryId: { membershipId: session.membershipId, repositoryId: session.repositoryId } }, select: { workspaceId: true, membership: { select: { status: true, workspaceId: true } }, repository: { select: { status: true, workspaceId: true } } } })
-          : null;
+        let location = null;
+        if (session?.repositoryId) {
+          await tx.$queryRaw`SELECT "id" FROM "DeviceRepositoryLocation" WHERE "deviceId" = ${input.deviceId}::uuid AND "repositoryId" = ${session.repositoryId}::uuid FOR UPDATE`;
+          location = await tx.deviceRepositoryLocation.findUnique({
+            where: { deviceId_repositoryId: { deviceId: input.deviceId, repositoryId: session.repositoryId } },
+          });
+        }
+        const now = Date.now();
         const authorityBindingValid = Boolean(
+          organization?.active &&
+          workspace?.active &&
+          workspace.organization.active &&
+          membership?.status === "ACTIVE" &&
+          membership.workspaceId === workspace.id &&
+          device.status === PrismaDeviceStatus.ACTIVE &&
+          device.desktopLeaseExpiresAt &&
+          device.desktopLeaseExpiresAt.getTime() > now &&
+          session?.status === PrismaControlSessionStatus.ACTIVE &&
+          session.organizationId === organization.id &&
+          session.workspaceId === workspace.id &&
+          session.deviceId === device.id &&
           session?.membershipId &&
           device.membershipId === session.membershipId &&
-          assignment &&
-          assignment.workspaceId === session.workspaceId &&
-          assignment.membership.status === "ACTIVE" &&
-          assignment.membership.workspaceId === session.workspaceId &&
-          assignment.repository.status === "ACTIVE" &&
-          assignment.repository.workspaceId === session.workspaceId,
+          session.repositoryId &&
+          repository?.status === PrismaLogicalRepositoryStatus.ACTIVE &&
+          repository.organizationId === organization.id &&
+          repository.workspaceId === workspace.id &&
+          location?.organizationId === organization.id &&
+          location.workspaceId === workspace.id &&
+          location.membershipId === membership.id &&
+          location.deviceId === device.id &&
+          location.repositoryId === repository.id,
         );
 
         return {

@@ -89,6 +89,57 @@ describe.skipIf(!databaseUrl)("Prisma provider and membership integration", () =
     });
   });
 
+  it("internal_beta_recovery_rebinds_one_eligible_membership_atomically_and_preserves_the_old_user", async () => {
+    await withFixture(async (fixture) => {
+      const store = new PrismaMembershipStore(db(), TEST_SUBJECT_HASH_SECRET);
+      const recoveryIdentity = { ...fixture.identity, subject: `${fixture.subject}-oauth-principal` };
+      const before = await db().membership.findUnique({ where: { id_workspaceId: { id: fixture.membershipId, workspaceId: fixture.workspaceId } } });
+
+      const result = await store.claimExistingMembershipForPrincipal(recoveryIdentity, {
+        organizationId: fixture.organizationId,
+        workspaceId: fixture.workspaceId,
+        membershipId: fixture.membershipId,
+      });
+
+      expect(result).toMatchObject({
+        membershipActive: true,
+        role: "workspace_owner",
+        membershipId: fixture.membershipId,
+      });
+      const after = await db().membership.findUnique({ where: { id_workspaceId: { id: fixture.membershipId, workspaceId: fixture.workspaceId } } });
+      expect(after).toMatchObject({
+        id: before?.id,
+        workspaceId: before?.workspaceId,
+        role: before?.role,
+        status: before?.status,
+      });
+      expect(after?.userId).not.toBe(fixture.userId);
+      await expect(db().user.findUnique({ where: { id: fixture.userId } })).resolves.not.toBeNull();
+      await expect(store.resolveMembership(recoveryIdentity, fixture.workspaceId)).resolves.toMatchObject({ membershipActive: true, membershipId: fixture.membershipId, userId: after?.userId });
+      expect(await db().auditEvent.count({ where: { organizationId: fixture.organizationId, action: "INTERNAL_BETA_MEMBERSHIP_REBOUND", resourceId: fixture.membershipId } })).toBe(1);
+    });
+  });
+
+  it("recovery_fails_closed_when_the_old_user_has_another_active_membership", async () => {
+    await withFixture(async (fixture) => {
+      const extraWorkspaceId = randomUUID();
+      const extraMembershipId = randomUUID();
+      await db().workspace.create({ data: { id: extraWorkspaceId, organizationId: fixture.organizationId, slug: `extra-${extraWorkspaceId}`, displayName: "Extra Workspace" } });
+      await db().membership.create({ data: { id: extraMembershipId, userId: fixture.userId, workspaceId: extraWorkspaceId, role: "workspace_admin", status: "ACTIVE" } });
+
+      const store = new PrismaMembershipStore(db(), TEST_SUBJECT_HASH_SECRET);
+      const result = await store.claimExistingMembershipForPrincipal(
+        { ...fixture.identity, subject: `${fixture.subject}-blocked-principal` },
+        { organizationId: fixture.organizationId, workspaceId: fixture.workspaceId, membershipId: fixture.membershipId },
+      );
+
+      expect(result).toBeNull();
+      await expect(db().membership.findUnique({ where: { id_workspaceId: { id: fixture.membershipId, workspaceId: fixture.workspaceId } } })).resolves.toMatchObject({ userId: fixture.userId });
+      await db().membership.delete({ where: { id_workspaceId: { id: extraMembershipId, workspaceId: extraWorkspaceId } } });
+      await db().workspace.delete({ where: { id: extraWorkspaceId } });
+    });
+  });
+
   it("rebinds exactly one owner hash and rejects a second use of the old digest", async () => {
     await withFixture(async (fixture) => {
       const staleHash = deriveSubjectHash(fixture.issuer, "stale-owner-subject", TEST_SUBJECT_HASH_SECRET);

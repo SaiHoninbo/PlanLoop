@@ -75,6 +75,12 @@ export async function createPrismaFixture(prisma: PrismaClient): Promise<PrismaF
 
 export async function cleanupPrismaFixture(prisma: PrismaClient, fixture: PrismaFixture): Promise<void> {
   await prisma.$transaction(async (tx) => {
+    await tx.controlSession.updateMany({ where: { organizationId: fixture.organizationId, currentGoalRepoBindingId: { not: null } }, data: { currentGoalRepoBindingId: null, currentGoalRepoBindingOrganizationId: null, currentGoalRepoBindingWorkspaceId: null } });
+    await tx.deviceRepositoryLocation.deleteMany({ where: { organizationId: fixture.organizationId } });
+    await tx.repositoryAlias.deleteMany({ where: { organizationId: fixture.organizationId } });
+    await tx.goalRepoBinding.deleteMany({ where: { organizationId: fixture.organizationId } });
+    await tx.goalVersion.deleteMany({ where: { organizationId: fixture.organizationId } });
+    await tx.goal.deleteMany({ where: { organizationId: fixture.organizationId } });
     await tx.authoritySnapshotNonce.deleteMany({ where: { device: { organizationId: fixture.organizationId } } });
     await tx.deviceEndpointRegistration.deleteMany({ where: { device: { organizationId: fixture.organizationId } } });
     await tx.enrollmentRequest.deleteMany({ where: { organizationId: fixture.organizationId } });

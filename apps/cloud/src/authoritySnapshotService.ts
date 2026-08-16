@@ -75,8 +75,12 @@ export class InMemoryAuthoritySnapshotStore implements AuthoritySnapshotStore {
       const authorityBindingValid = Boolean(
         session?.membershipId &&
         device?.membershipId === session.membershipId &&
+        device?.status === "ACTIVE" &&
+        (device.desktopLeaseExpiresAt === undefined || (device.desktopLeaseExpiresAt ?? 0) > Date.now()) &&
         session.repositoryId &&
-        await this.controlPlane.isRepositoryAssignedToMembership(session.membershipId, session.repositoryId, session.workspaceId),
+        (this.controlPlane.isRepositoryDeclaredForDevice
+          ? await this.controlPlane.isRepositoryDeclaredForDevice(session.membershipId, session.repositoryId, session.workspaceId, session.deviceId)
+          : await this.controlPlane.isRepositoryAssignedToMembership(session.membershipId, session.repositoryId, session.workspaceId)),
       );
       return { device, session, repository, authorityBindingValid };
     } catch (error) {

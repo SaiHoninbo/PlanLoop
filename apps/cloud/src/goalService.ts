@@ -1,0 +1,209 @@
+import { createHash, randomUUID } from "node:crypto";
+import { PrismaClient } from "@prisma/client";
+import {
+  parseGoalRuntimeDisposition,
+  parseGoalSuccessorRequest,
+  parseProviderGoalState,
+  parseTerminalizeBlockedGoalRequest,
+  type GoalLifecycleReadback,
+  type GoalSuccessorRequest,
+  type TerminalizeBlockedGoalRequest,
+} from "@planloop/shared-contracts";
+import { CloudDomainError } from "./errors.js";
+
+type Db = PrismaClient & Record<string, any>;
+type Tx = any;
+
+function requiredText(value: string, name: string): string {
+  const normalized = value.trim();
+  if (!normalized || normalized.length > 2048) throw new CloudDomainError("LIFECYCLE_INPUT_INVALID", `${name} must be a non-empty bounded string`, 400);
+  return normalized;
+}
+
+function deny(code: string, message: string, status = 409): never {
+  throw new CloudDomainError(code, message, status);
+}
+
+function stableSerialize(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(stableSerialize).join(",")}]`;
+  if (value && typeof value === "object") {
+    return `{${Object.entries(value as Record<string, unknown>).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([key, item]) => `${JSON.stringify(key)}:${stableSerialize(item)}`).join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+
+function requestDigest(value: unknown): string {
+  return createHash("sha256").update(stableSerialize(value)).digest("hex");
+}
+
+async function lockGoal(tx: Tx, goalId: string): Promise<any | null> {
+  await tx.$queryRaw`SELECT "id" FROM "Goal" WHERE "id" = ${goalId}::uuid FOR UPDATE`;
+  return tx.goal.findUnique({ where: { id: goalId } });
+}
+
+async function lockDisposition(tx: Tx, goalId: string, organizationId: string, workspaceId: string): Promise<any | null> {
+  await tx.$queryRaw`SELECT "id" FROM "GoalLifecycleDisposition" WHERE "goalId" = ${goalId}::uuid AND "organizationId" = ${organizationId}::uuid AND "workspaceId" = ${workspaceId}::uuid FOR UPDATE`;
+  return tx.goalLifecycleDisposition.findUnique({ where: { goalId_organizationId_workspaceId: { goalId, organizationId, workspaceId } } });
+}
+
+async function assertActor(tx: Tx, actorUserId: string, workspaceId: string): Promise<void> {
+  await tx.$queryRaw`SELECT "id" FROM "Membership" WHERE "userId" = ${actorUserId}::uuid AND "workspaceId" = ${workspaceId}::uuid FOR UPDATE`;
+  const membership = await tx.membership.findFirst({ where: { userId: actorUserId, workspaceId }, orderBy: { id: "asc" } });
+  if (!membership || membership.status !== "ACTIVE" || !["workspace_owner", "workspace_admin"].includes(membership.role)) {
+    throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "an active workspace administrator is required", 403);
+  }
+}
+
+function assertActorMembershipRow(membership: any | null, actorUserId: string, workspaceId: string): void {
+  if (!membership || membership.userId !== actorUserId || membership.status !== "ACTIVE" || membership.workspaceId !== workspaceId || !["workspace_owner", "workspace_admin"].includes(membership.role)) {
+    throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "an active workspace administrator is required", 403);
+  }
+}
+
+async function assertScope(tx: Tx, organizationId: string, workspaceId: string): Promise<void> {
+  await tx.$queryRaw`SELECT "id" FROM "Organization" WHERE "id" = ${organizationId}::uuid FOR UPDATE`;
+  await tx.$queryRaw`SELECT "id" FROM "Workspace" WHERE "id" = ${workspaceId}::uuid AND "organizationId" = ${organizationId}::uuid FOR UPDATE`;
+  const organization = await tx.organization.findUnique({ where: { id: organizationId } });
+  const workspace = await tx.workspace.findUnique({ where: { id: workspaceId } });
+  if (!organization?.active || !workspace?.active || workspace.organizationId !== organizationId) {
+    throw new CloudDomainError("WORKSPACE_AUTHORITY_INVALID", "organization and workspace authority must be active", 403);
+  }
+}
+
+async function lockMembership(tx: Tx, membershipId: string, workspaceId: string): Promise<any | null> {
+  await tx.$queryRaw`SELECT "id" FROM "Membership" WHERE "id" = ${membershipId}::uuid AND "workspaceId" = ${workspaceId}::uuid FOR UPDATE`;
+  return tx.membership.findUnique({ where: { id_workspaceId: { id: membershipId, workspaceId } } });
+}
+
+async function lockSession(tx: Tx, sessionId: string, organizationId: string, workspaceId: string): Promise<any | null> {
+  await tx.$queryRaw`SELECT "id" FROM "ControlSession" WHERE "id" = ${sessionId}::uuid AND "organizationId" = ${organizationId}::uuid AND "workspaceId" = ${workspaceId}::uuid FOR UPDATE`;
+  return tx.controlSession.findUnique({ where: { id: sessionId } });
+}
+
+async function lockDevice(tx: Tx, deviceId: string, organizationId: string, workspaceId: string): Promise<any | null> {
+  await tx.$queryRaw`SELECT "id" FROM "Device" WHERE "id" = ${deviceId}::uuid AND "organizationId" = ${organizationId}::uuid AND "workspaceId" = ${workspaceId}::uuid FOR UPDATE`;
+  return tx.device.findUnique({ where: { id: deviceId } });
+}
+
+async function lockProviderThread(tx: Tx, providerThreadId: string): Promise<any | null> {
+  await tx.$queryRaw`SELECT "id" FROM "ProviderThreadBinding" WHERE "providerThreadId" = ${providerThreadId} FOR UPDATE`;
+  return tx.providerThreadBinding.findUnique({ where: { providerThreadId } });
+}
+
+async function readback(tx: Tx, goalId: string): Promise<GoalLifecycleReadback> {
+  const goal = await tx.goal.findUnique({ where: { id: goalId } });
+  if (!goal) throw new CloudDomainError("GOAL_NOT_FOUND", "goal was not found", 404);
+  const disposition = await tx.goalLifecycleDisposition.findUnique({
+    where: { goalId_organizationId_workspaceId: { goalId, organizationId: goal.organizationId, workspaceId: goal.workspaceId } },
+  });
+  const succession = disposition ? await tx.goalSuccession.findUnique({ where: { predecessorDispositionId_predecessorDispositionOrganizationId_predecessorDispositionWorkspaceId: { predecessorDispositionId: disposition.id, predecessorDispositionOrganizationId: goal.organizationId, predecessorDispositionWorkspaceId: goal.workspaceId } } }) : null;
+  return {
+    goalId: goal.id,
+    workspaceId: goal.workspaceId,
+    organizationId: goal.organizationId,
+    codexGoalId: goal.codexGoalId,
+    planloopDisposition: disposition ? parseGoalRuntimeDisposition(disposition.disposition) : null,
+    providerState: disposition ? parseProviderGoalState(disposition.providerState) : null,
+    providerGoalId: disposition?.providerGoalId ?? null,
+    providerThreadId: disposition?.providerThreadId ?? null,
+    providerThreadReusable: disposition ? Boolean(disposition.providerThreadReusable) : null,
+    terminalActorUserId: disposition?.actorUserId ?? null,
+    terminalReason: disposition?.reason ?? null,
+    terminalIdempotencyKey: disposition?.idempotencyKey ?? null,
+    terminalAt: disposition?.terminalAt ? new Date(disposition.terminalAt).toISOString() : null,
+    successorGoalId: succession?.successorGoalId ?? null,
+    successorProviderGoalId: succession?.successorProviderGoalId ?? null,
+    successorProviderThreadId: succession?.successorProviderThreadId ?? null,
+    successorProviderState: succession?.successorProviderState === "ACTIVE" ? "ACTIVE" : null,
+  };
+}
+
+export function assertGoalIsResumable(goal: { status?: string | null; runtimeDisposition?: string | null }): void {
+  if (goal.runtimeDisposition || goal.status === "BLOCKED") {
+    deny("GOAL_TERMINAL", "a terminal Goal cannot be resumed or rebound");
+  }
+}
+
+export async function terminalizeBlockedGoal(prisma: PrismaClient, actorUserId: string, goalId: string, input: unknown): Promise<GoalLifecycleReadback> {
+  const request: TerminalizeBlockedGoalRequest = parseTerminalizeBlockedGoalRequest(input);
+  const digest = requestDigest(request);
+  parseProviderGoalState(request.providerState);
+  requiredText(request.providerGoalId, "providerGoalId");
+  requiredText(request.providerThreadId, "providerThreadId");
+  requiredText(request.reason, "reason");
+  requiredText(request.idempotencyKey, "idempotencyKey");
+  return (prisma as any).$transaction(async (tx: Tx) => {
+    const goal = await lockGoal(tx, goalId);
+    if (!goal || goal.workspaceId !== request.workspaceId) deny("GOAL_NOT_FOUND", "goal was not found in workspace", 404);
+    await assertScope(tx, goal.organizationId, goal.workspaceId);
+    if (goal.codexGoalId !== request.providerGoalId) deny("PROVIDER_GOAL_ID_MISMATCH", "provider Goal identity does not match the persisted Goal", 409);
+    const membership = await lockMembership(tx, request.membershipId, goal.workspaceId);
+    const device = await lockDevice(tx, request.deviceId, goal.organizationId, goal.workspaceId);
+    const session = await lockSession(tx, request.sessionId, goal.organizationId, goal.workspaceId);
+    assertActorMembershipRow(membership, actorUserId, goal.workspaceId);
+    const existing = await lockDisposition(tx, goal.id, goal.organizationId, goal.workspaceId);
+    if (existing) {
+      if (existing.idempotencyKey === request.idempotencyKey && existing.requestDigest === digest) return readback(tx, goal.id);
+      if (existing.idempotencyKey === request.idempotencyKey) deny("GOAL_IDEMPOTENCY_CONFLICT", "the idempotency key was reused with a different lifecycle request");
+      deny("GOAL_ALREADY_TERMINAL", "the Goal already has an immutable terminal disposition");
+    }
+    if (goal.status !== "ACTIVE" || goal.runtimeDisposition) deny("GOAL_ALREADY_TERMINAL", "only an active Goal may be terminalized");
+    const binding = await tx.goalRepoBinding.findFirst({ where: { goalId: goal.id, workspaceId: goal.workspaceId, organizationId: goal.organizationId, repositoryId: request.repositoryId }, orderBy: { boundAt: "desc" } });
+    if (!binding) deny("GOAL_REPOSITORY_BINDING_REQUIRED", "a repository binding is required before terminalization");
+    const repository = await tx.logicalRepository.findUnique({ where: { id: request.repositoryId } });
+    if (!session || session.status !== "ACTIVE" || session.currentGoalRepoBindingId !== binding.id || session.authorityRevision !== request.expectedAuthorityRevision || session.deviceId !== request.deviceId || session.membershipId !== request.membershipId) deny("STALE_AUTHORITY_REVISION", "current session authority is stale", 409);
+    if (!membership || membership.status !== "ACTIVE" || membership.workspaceId !== goal.workspaceId) deny("MEMBERSHIP_AUTHORITY_INVALID", "membership authority is not active", 403);
+    if (!device || device.status !== "ACTIVE" || device.membershipId !== request.membershipId || !device.desktopLeaseExpiresAt || new Date(device.desktopLeaseExpiresAt).getTime() <= Date.now()) deny("DESKTOP_LEASE_REQUIRED", "an active desktop lease is required", 409);
+    if (!repository || repository.status !== "ACTIVE" || repository.organizationId !== goal.organizationId || repository.workspaceId !== goal.workspaceId) deny("REPOSITORY_AUTHORITY_INVALID", "repository authority is not active", 403);
+    if (binding.sessionId !== request.sessionId || binding.authorityRevision !== request.expectedAuthorityRevision || binding.inheritedHead !== request.expectedHead) deny("STALE_AUTHORITY_REVISION", "repository binding authority is stale", 409);
+    const thread = await lockProviderThread(tx, request.providerThreadId);
+    if (thread && (thread.goalId !== goal.id || thread.providerGoalId !== request.providerGoalId || !thread.reusable)) deny("PROVIDER_THREAD_NOT_REUSABLE", "provider thread is already bound or terminal");
+    const now = new Date();
+    const disposition = await tx.goalLifecycleDisposition.create({ data: { id: randomUUID(), organizationId: goal.organizationId, workspaceId: goal.workspaceId, goalId: goal.id, disposition: "BLOCKED_MATERIAL", providerState: "BLOCKED", providerGoalId: request.providerGoalId, providerThreadId: request.providerThreadId, providerThreadReusable: false, actorUserId, reason: request.reason, idempotencyKey: request.idempotencyKey, requestDigest: digest, terminalAt: now } });
+    if (thread) {
+      await tx.providerThreadBinding.update({ where: { providerThreadId: request.providerThreadId }, data: { reusable: false, terminalDisposition: "BLOCKED_MATERIAL", terminalAt: now, actorUserId } });
+    } else {
+      await tx.providerThreadBinding.create({ data: { id: randomUUID(), organizationId: goal.organizationId, workspaceId: goal.workspaceId, goalId: goal.id, providerGoalId: request.providerGoalId, providerThreadId: request.providerThreadId, reusable: false, terminalDisposition: "BLOCKED_MATERIAL", terminalAt: now, actorUserId } });
+    }
+    await tx.goal.update({ where: { id: goal.id }, data: { status: "BLOCKED", runtimeDisposition: "BLOCKED_MATERIAL" } });
+    await tx.auditEvent.create({ data: { organizationId: goal.organizationId, actorUserId, action: "GOAL_TERMINALIZED_BLOCKED", resourceType: "GOAL", resourceId: goal.id, metadata: { dispositionId: disposition.id, providerGoalId: request.providerGoalId, providerThreadId: request.providerThreadId, providerState: "BLOCKED", reason: request.reason, idempotencyKey: request.idempotencyKey, providerThreadReusable: false } } });
+    return readback(tx, goal.id);
+  });
+}
+
+export async function createGoalSuccessor(prisma: PrismaClient, actorUserId: string, goalId: string, input: unknown): Promise<GoalLifecycleReadback> {
+  const request: GoalSuccessorRequest = parseGoalSuccessorRequest(input);
+  const digest = requestDigest(request);
+  if (request.predecessorProviderGoalId === request.successorProviderGoalId || request.predecessorProviderThreadId === request.successorProviderThreadId) deny("SUCCESSOR_IDENTITY_REUSED", "successor provider Goal and thread must be distinct");
+  return (prisma as any).$transaction(async (tx: Tx) => {
+    const predecessor = await lockGoal(tx, goalId);
+    if (!predecessor || predecessor.workspaceId !== request.workspaceId) deny("GOAL_NOT_FOUND", "predecessor Goal was not found in workspace", 404);
+    await assertScope(tx, predecessor.organizationId, predecessor.workspaceId);
+    await assertActor(tx, actorUserId, predecessor.workspaceId);
+    const disposition = await lockDisposition(tx, predecessor.id, predecessor.organizationId, predecessor.workspaceId);
+    if (!disposition || disposition.disposition !== "BLOCKED_MATERIAL" || disposition.providerState !== "BLOCKED" || disposition.providerGoalId !== request.predecessorProviderGoalId || disposition.providerThreadId !== request.predecessorProviderThreadId) deny("GOAL_TERMINAL_DISPOSITION_REQUIRED", "a matching blocked terminal disposition is required");
+    const existing = await tx.goalSuccession.findUnique({ where: { predecessorGoalId_organizationId_workspaceId: { predecessorGoalId: predecessor.id, organizationId: predecessor.organizationId, workspaceId: predecessor.workspaceId } } });
+    if (existing) {
+      if (existing.idempotencyKey === request.idempotencyKey && existing.requestDigest === digest) return readback(tx, predecessor.id);
+      if (existing.idempotencyKey === request.idempotencyKey) deny("GOAL_IDEMPOTENCY_CONFLICT", "the idempotency key was reused with a different successor request");
+      deny("GOAL_SUCCESSOR_ALREADY_EXISTS", "the predecessor already has a successor");
+    }
+    const providerGoal = await tx.goal.findUnique({ where: { codexGoalId: request.successorProviderGoalId } });
+    if (providerGoal) deny("SUCCESSOR_PROVIDER_GOAL_REUSED", "successor provider Goal identity is already bound");
+    const providerThread = await lockProviderThread(tx, request.successorProviderThreadId);
+    if (providerThread) deny("SUCCESSOR_PROVIDER_THREAD_REUSED", "successor provider thread identity is already bound");
+    const successor = await tx.goal.create({ data: { id: randomUUID(), organizationId: predecessor.organizationId, workspaceId: predecessor.workspaceId, codexGoalId: request.successorProviderGoalId, status: "ACTIVE", createdByUserId: actorUserId } });
+    await tx.providerThreadBinding.create({ data: { id: randomUUID(), organizationId: predecessor.organizationId, workspaceId: predecessor.workspaceId, goalId: successor.id, providerGoalId: request.successorProviderGoalId, providerThreadId: request.successorProviderThreadId, reusable: true, actorUserId } });
+    await tx.goalSuccession.create({ data: { id: randomUUID(), organizationId: predecessor.organizationId, workspaceId: predecessor.workspaceId, predecessorGoalId: predecessor.id, successorGoalId: successor.id, predecessorDispositionId: disposition.id, predecessorDispositionOrganizationId: predecessor.organizationId, predecessorDispositionWorkspaceId: predecessor.workspaceId, predecessorProviderGoalId: request.predecessorProviderGoalId, predecessorProviderThreadId: request.predecessorProviderThreadId, successorProviderGoalId: request.successorProviderGoalId, successorProviderThreadId: request.successorProviderThreadId, successorProviderState: request.successorProviderState, actorUserId, reason: request.reason, idempotencyKey: request.idempotencyKey, requestDigest: digest } });
+    await tx.auditEvent.create({ data: { organizationId: predecessor.organizationId, actorUserId, action: "GOAL_SUCCESSOR_BOUND", resourceType: "GOAL", resourceId: successor.id, metadata: { predecessorGoalId: predecessor.id, predecessorProviderGoalId: request.predecessorProviderGoalId, predecessorProviderThreadId: request.predecessorProviderThreadId, successorProviderGoalId: request.successorProviderGoalId, successorProviderThreadId: request.successorProviderThreadId, reason: request.reason, idempotencyKey: request.idempotencyKey } } });
+    return readback(tx, predecessor.id);
+  });
+}
+
+export async function getGoalLifecycle(prisma: PrismaClient, goalId: string, workspaceId?: string): Promise<GoalLifecycleReadback> {
+  return (prisma as any).$transaction(async (tx: Tx) => {
+    const goal = await tx.goal.findUnique({ where: { id: goalId } });
+    if (!goal || (workspaceId && goal.workspaceId !== workspaceId)) throw new CloudDomainError("GOAL_NOT_FOUND", "goal was not found", 404);
+    return readback(tx, goal.id);
+  });
+}

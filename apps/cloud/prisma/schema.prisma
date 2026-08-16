@@ -49,6 +49,18 @@ enum DeviceEndpointStatus {
   REVOKED
 }
 
+enum GoalVersionStatus {
+  DRAFT
+  ACTIVE
+  SUPERSEDED
+  ARCHIVED
+}
+
+enum RepositoryAliasKind {
+  CANONICAL
+  SYNONYM
+}
+
 model User {
   id          String       @id @default(uuid()) @db.Uuid
   subjectHash String       @unique
@@ -61,6 +73,13 @@ model User {
   revokedDevices Device[] @relation("DeviceRevocations")
   createdControlSessions ControlSession[] @relation("ControlSessionCreators")
   approvedEnrollmentRequests EnrollmentRequest[] @relation("EnrollmentRequestApprovers")
+  createdGoals Goal[] @relation("GoalCreators")
+  createdGoalVersions GoalVersion[] @relation("GoalVersionCreators")
+  boundGoalRepoBindings GoalRepoBinding[] @relation("GoalBindingActors")
+  goalLifecycleDispositions GoalLifecycleDisposition[] @relation("GoalLifecycleDispositionActors")
+  goalSuccessions GoalSuccession[] @relation("GoalSuccessionActors")
+  providerThreadBindings ProviderThreadBinding[] @relation("ProviderThreadBindingActors")
+  providerGoalBindingAttestations ProviderGoalBindingAttestation[] @relation("ProviderGoalBindingAttestationActors")
 }
 
 model Organization {
@@ -80,6 +99,15 @@ model Organization {
   controlSessions ControlSession[]
   enrollmentRequests EnrollmentRequest[]
   membershipRepositoryAssignments MembershipRepositoryAssignment[]
+  goals Goal[]
+  goalRepoBindings GoalRepoBinding[]
+  repositoryAliases RepositoryAlias[]
+  deviceRepositoryLocations DeviceRepositoryLocation[]
+  goalLifecycleDispositions GoalLifecycleDisposition[]
+  goalSuccessions GoalSuccession[]
+  providerThreadBindings ProviderThreadBinding[]
+  providerGoalBindingAttestations ProviderGoalBindingAttestation[]
+  providerGoalBindingAttestationNonces ProviderGoalBindingAttestationNonce[]
 }
 
 model Workspace {
@@ -90,6 +118,7 @@ model Workspace {
   active      Boolean                   @default(true)
   createdAt   DateTime                  @default(now())
   updatedAt   DateTime                  @updatedAt
+  registryRevision Int                  @default(1)
   organization Organization             @relation(fields: [organizationId], references: [id])
   memberships Membership[]
   devices     Device[]
@@ -100,6 +129,15 @@ model Workspace {
   capabilities ReadonlyCapability[]
   enrollmentRequests EnrollmentRequest[]
   membershipRepositoryAssignments MembershipRepositoryAssignment[]
+  goals Goal[]
+  goalRepoBindings GoalRepoBinding[]
+  repositoryAliases RepositoryAlias[]
+  deviceRepositoryLocations DeviceRepositoryLocation[]
+  goalLifecycleDispositions GoalLifecycleDisposition[]
+  goalSuccessions GoalSuccession[]
+  providerThreadBindings ProviderThreadBinding[]
+  providerGoalBindingAttestations ProviderGoalBindingAttestation[]
+  providerGoalBindingAttestationNonces ProviderGoalBindingAttestationNonce[]
   @@unique([organizationId, slug])
   @@unique([id, organizationId])
   @@index([organizationId, active])
@@ -111,6 +149,7 @@ model Membership {
   workspaceId String           @db.Uuid
   role        String
   status      MembershipStatus @default(ACTIVE)
+  desktopConcurrentLimit Int   @default(1)
   createdAt   DateTime         @default(now())
   updatedAt   DateTime         @updatedAt
   user        User             @relation(fields: [userId], references: [id])
@@ -120,8 +159,11 @@ model Membership {
   repositoryAssignments MembershipRepositoryAssignment[]
   controlSessions ControlSession[]
   capabilities ReadonlyCapability[]
+  deviceRepositoryLocations DeviceRepositoryLocation[]
+  providerGoalBindingAttestations ProviderGoalBindingAttestation[]
   @@unique([userId, workspaceId])
   @@unique([id, workspaceId])
+  @@unique([id, workspaceId, userId], map: "Membership_attestation_identity_key")
   @@index([workspaceId, status])
 }
 
@@ -175,6 +217,7 @@ model Device {
   status         DeviceStatus @default(PENDING)
   membershipId   String?      @db.Uuid
   lastHeartbeatAt DateTime?
+  desktopLeaseExpiresAt DateTime?
   revokedAt      DateTime?
   revokedByUserId String?     @db.Uuid
   createdAt      DateTime     @default(now())
@@ -190,8 +233,12 @@ model Device {
   capabilities ReadonlyCapability[]
   authoritySnapshotNonces AuthoritySnapshotNonce[]
   endpointRegistration DeviceEndpointRegistration?
+  deviceRepositoryLocations DeviceRepositoryLocation[]
+  providerGoalBindingAttestations ProviderGoalBindingAttestation[]
+  providerGoalBindingAttestationNonces ProviderGoalBindingAttestationNonce[]
   @@unique([id, organizationId, workspaceId])
   @@index([membershipId, status])
+  @@index([membershipId, status, desktopLeaseExpiresAt])
   @@index([organizationId, workspaceId, status])
 }
 
@@ -297,6 +344,7 @@ model LogicalRepository {
   logicalKey             String
   displayName            String
   normalizedRemoteIdentity String?
+  defaultBranch          String?
   status                 LogicalRepositoryStatus @default(ACTIVE)
   createdAt              DateTime                @default(now())
   updatedAt              DateTime                @updatedAt
@@ -305,9 +353,276 @@ model LogicalRepository {
   controlSessions        ControlSession[]
   capabilities           ReadonlyCapability[]
   membershipAssignments  MembershipRepositoryAssignment[]
+  goalRepoBindings       GoalRepoBinding[]
+  repositoryAliases      RepositoryAlias[]
+  deviceRepositoryLocations DeviceRepositoryLocation[]
+  providerGoalBindingAttestations ProviderGoalBindingAttestation[]
   @@unique([id, organizationId, workspaceId])
   @@unique([workspaceId, logicalKey])
   @@index([organizationId, workspaceId, status])
+}
+
+model Goal {
+  id             String   @id @default(uuid()) @db.Uuid
+  organizationId String   @db.Uuid
+  workspaceId    String   @db.Uuid
+  codexGoalId    String   @unique
+  status         String   @default("ACTIVE")
+  createdByUserId String  @db.Uuid
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  workspace      Workspace @relation(fields: [workspaceId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  createdByUser  User @relation("GoalCreators", fields: [createdByUserId], references: [id], onDelete: Restrict)
+  versions       GoalVersion[]
+  bindings       GoalRepoBinding[] @relation("GoalRepoBindingGoal")
+  runtimeDisposition String?
+  lifecycleDisposition GoalLifecycleDisposition?
+  predecessorSuccessions GoalSuccession[] @relation("GoalSuccessionPredecessor")
+  successorSuccessions GoalSuccession[] @relation("GoalSuccessionSuccessor")
+  providerThreadBindings ProviderThreadBinding[]
+  providerGoalBindingAttestations ProviderGoalBindingAttestation[]
+  @@unique([id, organizationId, workspaceId])
+  @@index([workspaceId, status])
+}
+
+model GoalVersion {
+  id                   String            @id @default(uuid()) @db.Uuid
+  organizationId       String            @db.Uuid
+  workspaceId           String            @db.Uuid
+  goalId               String            @db.Uuid
+  version              Int
+  status               GoalVersionStatus @default(DRAFT)
+  contractPayload      Json
+  contractDigest       String
+  contractSchemaVersion Int
+  createdByUserId      String            @db.Uuid
+  createdAt            DateTime          @default(now())
+  updatedAt            DateTime          @updatedAt
+  goal                 Goal              @relation(fields: [goalId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict)
+  createdByUser        User              @relation("GoalVersionCreators", fields: [createdByUserId], references: [id], onDelete: Restrict)
+  bindings             GoalRepoBinding[] @relation("GoalRepoBindingVersion")
+  providerGoalBindingAttestations ProviderGoalBindingAttestation[]
+  @@unique([goalId, version])
+  @@unique([id, organizationId, workspaceId])
+  @@unique([id, organizationId, workspaceId, goalId, version, contractDigest], map: "GoalVersion_attestation_identity_key")
+  @@index([workspaceId, status])
+}
+
+model GoalRepoBinding {
+  id                      String   @id @default(uuid()) @db.Uuid
+  organizationId          String   @db.Uuid
+  workspaceId             String   @db.Uuid
+  sessionId               String   @db.Uuid
+  goalId                  String   @db.Uuid
+  goalVersionId           String   @db.Uuid
+  goalVersion             Int
+  legacyActiveGoalRef     String
+  repositoryId            String   @db.Uuid
+  canonicalRemoteIdentity String
+  branch                  String
+  inheritedHead           String
+  inheritedStatusDigest   String
+  authorityRevision       Int
+  boundAt                 DateTime @default(now())
+  boundByUserId           String   @db.Uuid
+  organization            Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  workspace               Workspace @relation(fields: [workspaceId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  session                 ControlSession @relation("SessionGoalRepoBindings", fields: [sessionId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict)
+  currentForSession       ControlSession? @relation("CurrentControlSessionGoalBinding")
+  goal                    Goal @relation("GoalRepoBindingGoal", fields: [goalId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict)
+  goalVersionRecord       GoalVersion @relation("GoalRepoBindingVersion", fields: [goalVersionId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict)
+  repository              LogicalRepository @relation(fields: [repositoryId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict)
+  boundByUser             User @relation("GoalBindingActors", fields: [boundByUserId], references: [id], onDelete: Restrict)
+  providerGoalBindingAttestations ProviderGoalBindingAttestation[] @relation("ProviderGoalBindingAttestationGoalRepoBinding")
+  @@unique([id, organizationId, workspaceId])
+  @@unique([id, organizationId, workspaceId, goalId, goalVersionId, goalVersion, sessionId, repositoryId, canonicalRemoteIdentity, branch, inheritedHead, inheritedStatusDigest, authorityRevision], map: "GoalRepoBinding_attestation_identity_key")
+  @@unique([goalVersionId])
+  @@index([sessionId, boundAt])
+  @@index([workspaceId, sessionId, boundAt])
+}
+
+model GoalLifecycleDisposition {
+  id                    String   @id @default(uuid()) @db.Uuid
+  organizationId        String   @db.Uuid
+  workspaceId           String   @db.Uuid
+  goalId                String   @db.Uuid
+  disposition           String
+  providerState         String
+  providerGoalId        String
+  providerThreadId      String
+  providerThreadReusable Boolean  @default(false)
+  actorUserId           String   @db.Uuid
+  reason                String
+  idempotencyKey        String
+  requestDigest         String
+  terminalAt            DateTime
+  createdAt             DateTime @default(now())
+  organization          Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  workspace             Workspace @relation(fields: [workspaceId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  goal                  Goal @relation(fields: [goalId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict)
+  actorUser             User @relation("GoalLifecycleDispositionActors", fields: [actorUserId], references: [id], onDelete: Restrict)
+  succession            GoalSuccession?
+  @@unique([goalId, organizationId, workspaceId], map: "GoalLifecycleDisposition_goal_scope_key")
+  @@unique([id, organizationId, workspaceId], map: "GoalLifecycleDisposition_id_organizationId_workspaceId_key")
+  @@unique([goalId, organizationId, workspaceId, idempotencyKey], map: "GoalLifecycleDisposition_idempotency_key")
+  @@index([providerGoalId, providerThreadId])
+}
+
+model GoalSuccession {
+  id                       String   @id @default(uuid()) @db.Uuid
+  organizationId           String   @db.Uuid
+  workspaceId              String   @db.Uuid
+  predecessorGoalId        String   @db.Uuid
+  successorGoalId          String   @db.Uuid
+  predecessorDispositionId String   @db.Uuid
+  predecessorDispositionOrganizationId String @db.Uuid
+  predecessorDispositionWorkspaceId String @db.Uuid
+  predecessorProviderGoalId String
+  predecessorProviderThreadId String
+  successorProviderGoalId  String
+  successorProviderThreadId String
+  successorProviderState    String
+  actorUserId              String   @db.Uuid
+  reason                   String
+  idempotencyKey           String
+  requestDigest            String
+  createdAt                DateTime @default(now())
+  organization             Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  workspace                Workspace @relation(fields: [workspaceId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  predecessorGoal          Goal @relation("GoalSuccessionPredecessor", fields: [predecessorGoalId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict)
+  successorGoal            Goal @relation("GoalSuccessionSuccessor", fields: [successorGoalId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict)
+  predecessorDisposition   GoalLifecycleDisposition @relation(fields: [predecessorDispositionId, predecessorDispositionOrganizationId, predecessorDispositionWorkspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict)
+  actorUser                User @relation("GoalSuccessionActors", fields: [actorUserId], references: [id], onDelete: Restrict)
+  @@unique([predecessorGoalId, organizationId, workspaceId], map: "GoalSuccession_predecessor_scope_key")
+  @@unique([successorGoalId, organizationId, workspaceId], map: "GoalSuccession_successor_scope_key")
+  @@unique([successorProviderGoalId], map: "GoalSuccession_successor_provider_goal_key")
+  @@unique([successorProviderThreadId], map: "GoalSuccession_successor_provider_thread_key")
+  @@unique([id, organizationId, workspaceId], map: "GoalSuccession_id_organizationId_workspaceId_key")
+  @@unique([predecessorDispositionId, predecessorDispositionOrganizationId, predecessorDispositionWorkspaceId], map: "GoalSuccession_predecessorDisposition_scope_key")
+  @@unique([predecessorGoalId, organizationId, workspaceId, idempotencyKey], map: "GoalSuccession_idempotency_key")
+  @@index([workspaceId, predecessorGoalId])
+}
+
+model ProviderThreadBinding {
+  id                    String   @id @default(uuid()) @db.Uuid
+  organizationId        String   @db.Uuid
+  workspaceId           String   @db.Uuid
+  goalId                String   @db.Uuid
+  providerGoalId        String
+  providerThreadId      String
+  reusable              Boolean  @default(true)
+  terminalDisposition   String?
+  terminalAt            DateTime?
+  actorUserId           String   @db.Uuid
+  createdAt             DateTime @default(now())
+  updatedAt             DateTime @updatedAt
+  organization          Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  workspace             Workspace @relation(fields: [workspaceId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  goal                  Goal @relation(fields: [goalId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict)
+  actorUser             User @relation("ProviderThreadBindingActors", fields: [actorUserId], references: [id], onDelete: Restrict)
+  providerGoalBindingAttestations ProviderGoalBindingAttestation[] @relation("ProviderGoalBindingAttestationProviderThreadBinding")
+  @@unique([providerGoalId], map: "ProviderThreadBinding_provider_goal_key")
+  @@unique([providerThreadId], map: "ProviderThreadBinding_provider_thread_key")
+  @@unique([id, organizationId, workspaceId, goalId, providerGoalId, providerThreadId], map: "ProviderThreadBinding_attestation_identity_key")
+  @@index([workspaceId, goalId, reusable])
+}
+
+model ProviderGoalBindingAttestation {
+  id                      String   @id @default(uuid()) @db.Uuid
+  organizationId          String   @db.Uuid
+  workspaceId             String   @db.Uuid
+  goalId                  String   @db.Uuid
+  goalRepoBindingId       String   @db.Uuid
+  providerThreadBindingId String   @db.Uuid
+  sessionId               String   @db.Uuid
+  deviceId                String   @db.Uuid
+  membershipId            String   @db.Uuid
+  repositoryId            String   @db.Uuid
+  goalVersionId           String   @db.Uuid
+  goalVersion             Int
+  goalContractDigest      String
+  providerGoalId          String
+  providerThreadId        String
+  objective               String
+  observedState           String
+  observedAt              DateTime
+  expiresAt               DateTime
+  providerEvidenceDigest  String
+  canonicalRemoteIdentity String
+  branch                  String
+  inheritedHead           String
+  inheritedStatusDigest   String
+  authorityRevision       Int
+  deviceRepositoryLocationId String @db.Uuid
+  deviceRepositoryLocationRevision Int
+  deviceRepositoryPathDigest String
+  deviceRepositoryObservedAt DateTime
+  provenanceKind          String
+  proofRequestId          String   @db.Uuid
+  proofIssuedAt           DateTime
+  deviceProofDigest       String
+  attestedByUserId        String   @db.Uuid
+  createdAt               DateTime @default(now())
+  organization            Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  workspace               Workspace @relation(fields: [workspaceId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  goal                    Goal @relation(fields: [goalId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict)
+  goalRepoBinding         GoalRepoBinding @relation("ProviderGoalBindingAttestationGoalRepoBinding", fields: [goalRepoBindingId, organizationId, workspaceId, goalId, goalVersionId, goalVersion, sessionId, repositoryId, canonicalRemoteIdentity, branch, inheritedHead, inheritedStatusDigest, authorityRevision], references: [id, organizationId, workspaceId, goalId, goalVersionId, goalVersion, sessionId, repositoryId, canonicalRemoteIdentity, branch, inheritedHead, inheritedStatusDigest, authorityRevision], onDelete: Restrict, onUpdate: Restrict)
+  providerThreadBinding   ProviderThreadBinding @relation("ProviderGoalBindingAttestationProviderThreadBinding", fields: [providerThreadBindingId, organizationId, workspaceId, goalId, providerGoalId, providerThreadId], references: [id, organizationId, workspaceId, goalId, providerGoalId, providerThreadId], onDelete: Restrict, onUpdate: Restrict)
+  session                 ControlSession @relation(fields: [sessionId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict)
+  device                  Device @relation(fields: [deviceId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict)
+  membership              Membership @relation(fields: [membershipId, workspaceId, attestedByUserId], references: [id, workspaceId, userId], onDelete: Restrict, onUpdate: Restrict)
+  repository              LogicalRepository @relation(fields: [repositoryId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict)
+  goalVersionRecord       GoalVersion @relation(fields: [goalVersionId, organizationId, workspaceId, goalId, goalVersion, goalContractDigest], references: [id, organizationId, workspaceId, goalId, version, contractDigest], onDelete: Restrict, onUpdate: Restrict)
+  deviceRepositoryLocation DeviceRepositoryLocation @relation(fields: [deviceRepositoryLocationId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  attestedByUser          User @relation("ProviderGoalBindingAttestationActors", fields: [attestedByUserId], references: [id], onDelete: Restrict)
+  nonceRecords            ProviderGoalBindingAttestationNonce[]
+  @@unique([id, organizationId, workspaceId], map: "ProviderGoalBindingAttestation_id_scope_key")
+  @@unique([id, organizationId, workspaceId, deviceId, sessionId, proofRequestId, providerEvidenceDigest], map: "ProviderGoalBindingAttestation_nonce_identity_key")
+  @@unique([id, organizationId, workspaceId, deviceId, sessionId, providerEvidenceDigest], map: "ProviderGoalBindingAttestation_proof_ledger_identity_key")
+  @@unique([goalRepoBindingId, providerEvidenceDigest], map: "ProviderGoalBindingAttestation_binding_evidence_key")
+  @@unique([deviceId, proofRequestId], map: "ProviderGoalBindingAttestation_device_request_key")
+  @@index([goalRepoBindingId, expiresAt(sort: Desc)], map: "ProviderGoalBindingAttestation_binding_expiry_idx")
+  @@index([providerGoalId, providerThreadId, expiresAt(sort: Desc)], map: "ProviderGoalBindingAttestation_provider_expiry_idx")
+}
+
+model RepositoryAlias {
+  id             String             @id @default(uuid()) @db.Uuid
+  organizationId String             @db.Uuid
+  workspaceId    String             @db.Uuid
+  repositoryId   String             @db.Uuid
+  kind           RepositoryAliasKind
+  alias          String
+  normalizedAlias String
+  createdAt      DateTime           @default(now())
+  updatedAt      DateTime           @updatedAt
+  organization   Organization       @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  workspace      Workspace          @relation(fields: [workspaceId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  repository     LogicalRepository  @relation(fields: [repositoryId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict)
+  @@unique([workspaceId, normalizedAlias])
+  @@index([workspaceId, repositoryId, kind])
+}
+
+model DeviceRepositoryLocation {
+  id                  String             @id @default(uuid()) @db.Uuid
+  organizationId      String             @db.Uuid
+  workspaceId         String             @db.Uuid
+  membershipId        String             @db.Uuid
+  deviceId            String             @db.Uuid
+  repositoryId        String             @db.Uuid
+  canonicalRepoPathHash String
+  locationRevision    Int                @default(1)
+  observedAt          DateTime
+  createdAt           DateTime            @default(now())
+  updatedAt           DateTime            @updatedAt
+  organization        Organization        @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  workspace            Workspace           @relation(fields: [workspaceId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  membership           Membership          @relation(fields: [membershipId, workspaceId], references: [id, workspaceId], onDelete: Restrict)
+  device              Device              @relation(fields: [deviceId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict)
+  repository          LogicalRepository   @relation(fields: [repositoryId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict)
+  providerGoalBindingAttestations ProviderGoalBindingAttestation[]
+  @@unique([deviceId, repositoryId])
+  @@index([workspaceId, membershipId, repositoryId])
 }
 
 model ControlSession {
@@ -319,6 +634,9 @@ model ControlSession {
   projectRef        String?
   repositoryId      String?             @db.Uuid
   activeGoalRef     String?
+  currentGoalRepoBindingId String?      @db.Uuid
+  currentGoalRepoBindingOrganizationId String? @db.Uuid
+  currentGoalRepoBindingWorkspaceId String? @db.Uuid
   authorityRevision Int                 @default(1)
   status            ControlSessionStatus @default(ACTIVE)
   createdByUserId   String?             @db.Uuid
@@ -331,10 +649,42 @@ model ControlSession {
   membership        Membership?         @relation(fields: [membershipId, workspaceId], references: [id, workspaceId], onDelete: Restrict)
   repository        LogicalRepository?  @relation(fields: [repositoryId], references: [id], onDelete: SetNull)
   createdByUser     User?               @relation("ControlSessionCreators", fields: [createdByUserId], references: [id], onDelete: SetNull)
+  currentGoalRepoBinding GoalRepoBinding? @relation("CurrentControlSessionGoalBinding", fields: [currentGoalRepoBindingId, currentGoalRepoBindingOrganizationId, currentGoalRepoBindingWorkspaceId], references: [id, organizationId, workspaceId], onDelete: SetNull)
   capabilities      ReadonlyCapability[]
+  goalRepoBindings   GoalRepoBinding[]   @relation("SessionGoalRepoBindings")
+  providerGoalBindingAttestations ProviderGoalBindingAttestation[]
+  providerGoalBindingAttestationNonces ProviderGoalBindingAttestationNonce[]
+  @@unique([id, organizationId, workspaceId])
+  @@unique([currentGoalRepoBindingId, currentGoalRepoBindingOrganizationId, currentGoalRepoBindingWorkspaceId])
+  @@index([currentGoalRepoBindingId])
   @@index([workspaceId, status])
   @@index([deviceId, status])
   @@index([membershipId, status])
+}
+
+model ProviderGoalBindingAttestationNonce {
+  id                     String   @id @default(uuid()) @db.Uuid
+  organizationId         String   @db.Uuid
+  workspaceId            String   @db.Uuid
+  deviceId               String   @db.Uuid
+  sessionId              String   @db.Uuid
+  attestationId          String   @db.Uuid
+  requestId              String   @db.Uuid
+  nonce                  String
+  providerEvidenceDigest String
+  proofIssuedAt          DateTime
+  retentionExpiresAt     DateTime
+  consumedAt             DateTime @default(now())
+  createdAt              DateTime @default(now())
+  organization           Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  workspace              Workspace @relation(fields: [workspaceId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  device                 Device @relation(fields: [deviceId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict)
+  session                ControlSession @relation(fields: [sessionId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict)
+  attestation            ProviderGoalBindingAttestation @relation(fields: [attestationId, organizationId, workspaceId, deviceId, sessionId, providerEvidenceDigest], references: [id, organizationId, workspaceId, deviceId, sessionId, providerEvidenceDigest], onDelete: Restrict, onUpdate: Restrict)
+  @@unique([deviceId, nonce], map: "ProviderGoalBindingAttestationNonce_device_nonce_key")
+  @@unique([deviceId, requestId], map: "ProviderGoalBindingAttestationNonce_device_request_key")
+  @@index([retentionExpiresAt], map: "ProviderGoalBindingAttestationNonce_retention_idx")
+  @@index([sessionId, createdAt], map: "ProviderGoalBindingAttestationNonce_session_created_idx")
 }
 
 model AuthoritySnapshotNonce {

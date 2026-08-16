@@ -110,6 +110,14 @@ export async function validateCloudAccessToken(
       if (normalizeIssuer(result.payload.iss) !== candidate.normalizedIssuer) continue;
       if (typeof result.payload.sub !== "string" || typeof result.payload.exp !== "number") continue;
       if (result.payload.nbf !== undefined && typeof result.payload.nbf !== "number") continue;
+      let verifiedIssuer: string;
+      try {
+        if (typeof result.payload.iss !== "string") continue;
+        verifiedIssuer = normalizeIssuer(result.payload.iss);
+      } catch {
+        continue;
+      }
+      if (verifiedIssuer !== candidate.normalizedIssuer) continue;
 
       let tenantClaimValue: string | null = null;
       if (candidate.resolutionMode === "ISSUER_AUDIENCE_TENANT_CLAIM") {

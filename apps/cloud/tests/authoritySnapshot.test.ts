@@ -68,6 +68,7 @@ async function setup() {
     status: "ACTIVE",
   });
   store.addMembershipRepositoryAssignment("membership-1", repositoryId);
+  store.addDeviceRepositoryDeclaration("membership-1", repositoryId, "workspace-1", deviceId);
   const session = await createControlSession(human, {
     workspaceId: "workspace-1",
     deviceId,

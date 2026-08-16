@@ -1,0 +1,112 @@
+import { describe, expect, it } from "vitest";
+import { assertGoalIsResumable, createGoalSuccessor, terminalizeBlockedGoal } from "../src/goalService.js";
+
+const ids = {
+  organizationId: "11111111-1111-4111-8111-111111111111",
+  workspaceId: "22222222-2222-4222-8222-222222222222",
+  goalId: "33333333-3333-4333-8333-333333333333",
+  repositoryId: "44444444-4444-4444-8444-444444444444",
+  actorUserId: "55555555-5555-4555-8555-555555555555",
+};
+
+function fakePrisma(actorUserId = ids.actorUserId) {
+  const state: any = {
+    goal: { id: ids.goalId, organizationId: ids.organizationId, workspaceId: ids.workspaceId, codexGoalId: "provider-goal-a", status: "ACTIVE", runtimeDisposition: null, createdByUserId: actorUserId },
+    disposition: null,
+    succession: null,
+    threads: new Map<string, any>(),
+    goals: new Map<string, any>(),
+    session: { id: "66666666-6666-4666-8666-666666666666", organizationId: ids.organizationId, workspaceId: ids.workspaceId, deviceId: "77777777-7777-4777-8777-777777777777", membershipId: "88888888-8888-4888-8888-888888888888", status: "ACTIVE", currentGoalRepoBindingId: "binding", authorityRevision: 2 },
+    leaseExpiresAt: new Date(Date.now() + 60_000),
+    audits: [],
+  };
+  state.goals.set(state.goal.id, state.goal);
+  const tx: any = {
+    $queryRaw: async () => [],
+    $transaction: async (fn: any) => fn(tx),
+    organization: { findUnique: async () => ({ id: ids.organizationId, active: true }) },
+    workspace: { findUnique: async () => ({ id: ids.workspaceId, organizationId: ids.organizationId, active: true }) },
+    membership: { findFirst: async () => ({ id: "88888888-8888-4888-8888-888888888888", userId: actorUserId, status: "ACTIVE", role: "workspace_admin", workspaceId: ids.workspaceId }), findUnique: async () => ({ id: "88888888-8888-4888-8888-888888888888", userId: actorUserId, status: "ACTIVE", role: "workspace_admin", workspaceId: ids.workspaceId }) },
+    controlSession: { findUnique: async () => state.session },
+    device: { findUnique: async () => ({ id: "77777777-7777-4777-8777-777777777777", status: "ACTIVE", membershipId: "88888888-8888-4888-8888-888888888888", desktopLeaseExpiresAt: state.leaseExpiresAt }) },
+    logicalRepository: { findUnique: async ({ where }: any) => where.id === ids.repositoryId ? ({ id: ids.repositoryId, organizationId: ids.organizationId, workspaceId: ids.workspaceId, status: "ACTIVE" }) : null },
+    goal: {
+      findUnique: async ({ where }: any) => where.id ? state.goals.get(where.id) ?? null : [...state.goals.values()].find((goal) => goal.codexGoalId === where.codexGoalId) ?? null,
+      create: async ({ data }: any) => { const goal = { ...data, runtimeDisposition: null }; state.goals.set(goal.id, goal); return goal; },
+      update: async ({ data }: any) => { Object.assign(state.goal, data); return state.goal; },
+    },
+    goalRepoBinding: { findFirst: async ({ where }: any) => where.repositoryId === ids.repositoryId ? ({ id: "binding", goalId: ids.goalId, organizationId: ids.organizationId, workspaceId: ids.workspaceId, repositoryId: ids.repositoryId, sessionId: state.session.id, authorityRevision: 2, inheritedHead: "head-a" }) : null },
+    goalLifecycleDisposition: {
+      findUnique: async () => state.disposition,
+      create: async ({ data }: any) => { state.disposition = data; return data; },
+    },
+    goalSuccession: {
+      findUnique: async () => state.succession,
+      create: async ({ data }: any) => { state.succession = data; return data; },
+    },
+    providerThreadBinding: {
+      findUnique: async ({ where }: any) => state.threads.get(where.providerThreadId) ?? null,
+      create: async ({ data }: any) => { state.threads.set(data.providerThreadId, data); return data; },
+      update: async ({ where, data }: any) => { const row = state.threads.get(where.providerThreadId); Object.assign(row, data); return row; },
+    },
+    auditEvent: { create: async ({ data }: any) => { state.audits.push(data); return data; } },
+  };
+  tx._state = state;
+  return tx;
+}
+
+const terminalInput = {
+  workspaceId: ids.workspaceId,
+  sessionId: "66666666-6666-4666-8666-666666666666",
+  deviceId: "77777777-7777-4777-8777-777777777777",
+  membershipId: "88888888-8888-4888-8888-888888888888",
+  repositoryId: ids.repositoryId,
+  expectedAuthorityRevision: 2,
+  expectedHead: "head-a",
+  providerGoalId: "provider-goal-a",
+  providerThreadId: "provider-thread-a",
+  providerState: "BLOCKED" as const,
+  reason: "provider policy blocker",
+  idempotencyKey: "terminal-once",
+};
+
+describe("Goal runtime lifecycle", () => {
+  it("records BLOCKED_MATERIAL and fences the provider thread", async () => {
+    const prisma = fakePrisma();
+    const result = await terminalizeBlockedGoal(prisma, ids.actorUserId, ids.goalId, terminalInput);
+    expect(result.planloopDisposition).toBe("BLOCKED_MATERIAL");
+    expect(result.providerState).toBe("BLOCKED");
+    expect(result.providerThreadReusable).toBe(false);
+    expect(result.terminalIdempotencyKey).toBe("terminal-once");
+    expect(() => assertGoalIsResumable({ status: "BLOCKED", runtimeDisposition: "BLOCKED_MATERIAL" })).toThrowError(/terminal/);
+  });
+
+  it("makes duplicate terminalization idempotent and refuses a false COMPLETE", async () => {
+    const prisma = fakePrisma();
+    const first = await terminalizeBlockedGoal(prisma, ids.actorUserId, ids.goalId, terminalInput);
+    const duplicate = await terminalizeBlockedGoal(prisma, ids.actorUserId, ids.goalId, terminalInput);
+    expect(duplicate.terminalAt).toBe(first.terminalAt);
+    await expect(terminalizeBlockedGoal(prisma, ids.actorUserId, ids.goalId, { ...terminalInput, reason: "changed payload" })).rejects.toMatchObject({ code: "GOAL_IDEMPOTENCY_CONFLICT" });
+    await expect(terminalizeBlockedGoal(prisma, ids.actorUserId, ids.goalId, { ...terminalInput, providerState: "COMPLETE" })).rejects.toThrow();
+  });
+
+  it("fails closed for stale authority, expired lease, wrong repository, and unauthorized actor", async () => {
+    await expect(terminalizeBlockedGoal(fakePrisma(), ids.actorUserId, ids.goalId, { ...terminalInput, expectedAuthorityRevision: 3 })).rejects.toMatchObject({ code: "STALE_AUTHORITY_REVISION" });
+    const expired = fakePrisma();
+    expired._state.leaseExpiresAt = new Date(Date.now() - 1);
+    await expect(terminalizeBlockedGoal(expired, ids.actorUserId, ids.goalId, terminalInput)).rejects.toMatchObject({ code: "DESKTOP_LEASE_REQUIRED" });
+    await expect(terminalizeBlockedGoal(fakePrisma(), ids.actorUserId, ids.goalId, { ...terminalInput, repositoryId: "99999999-9999-4999-8999-999999999999" })).rejects.toMatchObject({ code: "GOAL_REPOSITORY_BINDING_REQUIRED" });
+    await expect(terminalizeBlockedGoal(fakePrisma("99999999-9999-4999-8999-999999999999"), ids.actorUserId, ids.goalId, terminalInput)).rejects.toMatchObject({ code: "MEMBERSHIP_NOT_AUTHORIZED" });
+  });
+
+  it("creates exactly one distinct successor and rejects thread reuse", async () => {
+    const prisma = fakePrisma();
+    await terminalizeBlockedGoal(prisma, ids.actorUserId, ids.goalId, terminalInput);
+    const successorInput = { workspaceId: ids.workspaceId, predecessorProviderGoalId: "provider-goal-a", predecessorProviderThreadId: "provider-thread-a", successorProviderGoalId: "provider-goal-b", successorProviderThreadId: "provider-thread-b", successorProviderState: "ACTIVE" as const, reason: "new provider thread", idempotencyKey: "successor-once" };
+    const result = await createGoalSuccessor(prisma, ids.actorUserId, ids.goalId, successorInput);
+    expect(result.successorProviderGoalId).toBe("provider-goal-b");
+    const duplicate = await createGoalSuccessor(prisma, ids.actorUserId, ids.goalId, successorInput);
+    expect(duplicate.successorGoalId).toBe(result.successorGoalId);
+    await expect(createGoalSuccessor(prisma, ids.actorUserId, ids.goalId, { ...successorInput, successorProviderThreadId: "provider-thread-a", idempotencyKey: "successor-two" })).rejects.toThrow();
+  });
+});
