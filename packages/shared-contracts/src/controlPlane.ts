@@ -9,6 +9,8 @@ export type ReadonlyCapabilityScope = typeof READONLY_CAPABILITY_SCOPE;
 export interface ControlAccessExchangeRequest {
   exchangeVersion: typeof CONTROL_ACCESS_EXCHANGE_VERSION;
   endpointIdentity: string;
+  /** Explicit repository selection for public request-scoped routing. */
+  repositoryAlias?: string;
 }
 
 export interface ControlAccessExchangeResponse {
@@ -23,6 +25,10 @@ export interface ControlAuthoritySnapshot {
   workspaceId: string;
   deviceId: string;
   repositoryId: string;
+  canonicalAlias: string;
+  canonicalRepoPathHash: string;
+  locationRevision: number;
+  registryRevision: number;
   activeGoalRef: string;
   authorityRevision: number;
   scope: readonly [ReadonlyCapabilityScope];
@@ -35,6 +41,10 @@ const SNAPSHOT_KEYS = new Set([
   "workspaceId",
   "deviceId",
   "repositoryId",
+  "canonicalAlias",
+  "canonicalRepoPathHash",
+  "locationRevision",
+  "registryRevision",
   "activeGoalRef",
   "authorityRevision",
   "scope",
@@ -60,13 +70,44 @@ function requiredOpaqueString(value: unknown, field: string): string {
   return result;
 }
 
+function requiredPositiveInteger(value: unknown, field: string): number {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 1) {
+    throw new Error(`Invalid control authority snapshot field: ${field}`);
+  }
+  return value;
+}
+
+function requiredCanonicalAlias(value: unknown): string {
+  const result = requiredString(value, "canonicalAlias").toLowerCase();
+  if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(result)) {
+    throw new Error("Invalid control authority snapshot field: canonicalAlias");
+  }
+  return result;
+}
+
+function requiredRepositoryAlias(value: unknown): string {
+  const result = requiredString(value, "repositoryAlias").toLowerCase();
+  if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(result)) {
+    throw new Error("Invalid control access exchange field: repositoryAlias");
+  }
+  return result;
+}
+
+function requiredSha256(value: unknown, field: string): string {
+  const result = requiredString(value, field).toLowerCase();
+  if (!/^[a-f0-9]{64}$/.test(result)) {
+    throw new Error(`Invalid control authority snapshot field: ${field}`);
+  }
+  return result;
+}
+
 function assertStrictKeys(input: Record<string, unknown>, keys: ReadonlySet<string>, message: string): void {
   for (const key of Object.keys(input)) {
     if (!keys.has(key)) throw new Error(message);
   }
 }
 
-const EXCHANGE_REQUEST_KEYS = new Set(["exchangeVersion", "endpointIdentity"]);
+const EXCHANGE_REQUEST_KEYS = new Set(["exchangeVersion", "endpointIdentity", "repositoryAlias"]);
 const EXCHANGE_RESPONSE_KEYS = new Set(["exchangeVersion", "capabilityToken", "expiresAt"]);
 
 export function parseControlAccessExchangeRequest(input: unknown): ControlAccessExchangeRequest {
@@ -78,6 +119,9 @@ export function parseControlAccessExchangeRequest(input: unknown): ControlAccess
   return {
     exchangeVersion: CONTROL_ACCESS_EXCHANGE_VERSION,
     endpointIdentity: requiredOpaqueString(input.endpointIdentity, "endpointIdentity"),
+    ...(input.repositoryAlias === undefined
+      ? {}
+      : { repositoryAlias: requiredRepositoryAlias(input.repositoryAlias) }),
   };
 }
 
@@ -108,9 +152,7 @@ export function parseControlAuthoritySnapshot(input: unknown): ControlAuthorityS
   if (!Array.isArray(input.scope) || input.scope.length !== 1 || input.scope[0] !== READONLY_CAPABILITY_SCOPE) {
     throw new Error("Invalid control authority snapshot scope");
   }
-  if (typeof input.authorityRevision !== "number" || !Number.isInteger(input.authorityRevision) || input.authorityRevision < 1) {
-    throw new Error("Invalid control authority snapshot revision");
-  }
+  const authorityRevision = requiredPositiveInteger(input.authorityRevision, "authorityRevision");
   const expiresAt = requiredString(input.expiresAt, "expiresAt");
   if (!Number.isFinite(Date.parse(expiresAt))) throw new Error("Invalid control authority snapshot expiry");
 
@@ -120,8 +162,12 @@ export function parseControlAuthoritySnapshot(input: unknown): ControlAuthorityS
     workspaceId: requiredString(input.workspaceId, "workspaceId"),
     deviceId: requiredString(input.deviceId, "deviceId"),
     repositoryId: requiredString(input.repositoryId, "repositoryId"),
+    canonicalAlias: requiredCanonicalAlias(input.canonicalAlias),
+    canonicalRepoPathHash: requiredSha256(input.canonicalRepoPathHash, "canonicalRepoPathHash"),
+    locationRevision: requiredPositiveInteger(input.locationRevision, "locationRevision"),
+    registryRevision: requiredPositiveInteger(input.registryRevision, "registryRevision"),
     activeGoalRef: requiredString(input.activeGoalRef, "activeGoalRef"),
-    authorityRevision: input.authorityRevision,
+    authorityRevision,
     scope: [READONLY_CAPABILITY_SCOPE],
     expiresAt,
   };

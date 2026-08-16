@@ -1,0 +1,231 @@
+import { describe, expect, it } from "vitest";
+import {
+  BRIDGE_FEATURES,
+  computePayloadDigest,
+  negotiateCapabilities,
+  parseCapabilityHello,
+  parseDirectiveRequest,
+  parseEvidenceEnvelope,
+  parseExecutionEvent,
+  parseThreadBinding,
+  parseThreadResumeRequest,
+  parseWriterLease,
+  assertLeaseUsable,
+  assertThreadResume,
+  assertNoArbitraryShell,
+} from "../src/executionCompanionBridge.js";
+
+const digest = (value: string) => computePayloadDigest({ value });
+const head = digest("head");
+const now = "2099-01-01T00:00:00.000Z";
+const later = "2099-01-01T00:10:00.000Z";
+
+function identity() {
+  return {
+    workspaceId: "workspace-1",
+    sessionId: "session-1",
+    executionRunId: "run-1",
+    goalVersionId: "goal-version-1",
+    planVersionId: "plan-version-1",
+    sliceVersionId: "slice-version-1",
+    repositoryBindingId: "repo-binding-1",
+    authorityRevision: 1,
+  };
+}
+
+function directive() {
+  return {
+    contractVersion: 1,
+    messageType: "directive.request",
+    messageId: "message-1",
+    correlationId: "correlation-1",
+    idempotencyKey: "idempotency-1",
+    issuedAt: now,
+    expiresAt: later,
+    timeoutMs: 30_000,
+    identity: identity(),
+    directive: "EXECUTE",
+    operationClass: "TEST",
+    allowedRelativePaths: ["packages/shared-contracts/src", "packages/shared-contracts/tests"],
+    expectedHead: head,
+    requiredCapabilities: ["event.sequence", "evidence.collection"],
+    parameters: { testName: "executionCompanionBridge" },
+  };
+}
+
+function lease() {
+  return {
+    contractVersion: 1,
+    messageType: "writer.lease",
+    leaseId: "lease-1",
+    ownerId: "companion-1",
+    repositoryBindingId: "repo-binding-1",
+    executionRunId: "run-1",
+    scopeDigest: digest("scope"),
+    expectedHead: head,
+    allowedRelativePaths: ["packages/shared-contracts"],
+    issuedAt: now,
+    expiresAt: later,
+    renewBy: "2099-01-01T00:05:00.000Z",
+    epoch: 1,
+    fencingToken: 1,
+  };
+}
+
+describe("execution companion bridge contracts", () => {
+  it("parses a strict typed directive and rejects arbitrary shell fields", () => {
+    expect(parseDirectiveRequest(directive()).operationClass).toBe("TEST");
+    expect(parseDirectiveRequest({ ...directive(), expectedHead: "a".repeat(40) }).expectedHead).toHaveLength(40);
+    expect(() => parseDirectiveRequest({ ...directive(), command: "npm test" })).toThrow(/unknown field/);
+    expect(() => parseDirectiveRequest({ ...directive(), allowedRelativePaths: ["../outside"] })).toThrow(/relative path/);
+    expect(() => parseDirectiveRequest({ ...directive(), timeoutMs: 1 })).toThrow(/timeout/);
+  });
+
+  it("pins idempotency digests and deterministic canonical payloads", () => {
+    expect(computePayloadDigest({ b: 2, a: 1 })).toBe(computePayloadDigest({ a: 1, b: 2 }));
+    expect(computePayloadDigest({ a: 1 })).not.toBe(computePayloadDigest({ a: 2 }));
+  });
+
+  it("parses lease fencing and rejects stale or expired leases", () => {
+    const parsed = parseWriterLease(lease());
+    expect(() => assertLeaseUsable(parsed, Date.parse("2099-01-01T00:01:00.000Z"), 1)).not.toThrow();
+    expect(() => assertLeaseUsable(parsed, Date.parse(later), 1)).toThrow(/expired/);
+    expect(() => assertLeaseUsable(parsed, Date.parse("2099-01-01T00:01:00.000Z"), 2)).toThrow(/fencing/);
+  });
+
+  it("negotiates capabilities fail-closed when a required feature is absent", () => {
+    const hello = parseCapabilityHello({
+      contractVersion: 1,
+      messageType: "capability.hello",
+      nodeId: "companion-1",
+      role: "EXECUTION_COMPANION",
+      supportedVersions: [1],
+      features: [...BRIDGE_FEATURES],
+      requiredFeatures: [],
+      issuedAt: now,
+      expiresAt: later,
+    });
+    const peer = parseCapabilityHello({ ...hello, nodeId: "adapter-1", role: "CODEX_APP_SERVER_ADAPTER", features: ["event.sequence"], requiredFeatures: [] });
+    expect(negotiateCapabilities(hello, peer, Date.parse(now)).acceptedFeatures).toEqual(["event.sequence"]);
+    expect(() => negotiateCapabilities({ ...hello, requiredFeatures: ["thread.resume"] }, peer, Date.parse(now))).toThrow(/unavailable/);
+    expect(() => negotiateCapabilities({ ...hello, expiresAt: "2098-12-31T23:59:00.000Z" }, peer, Date.parse(now))).toThrow(/Local capability hello expired/);
+    expect(() => negotiateCapabilities(hello, { ...peer, expiresAt: "2098-12-31T23:59:00.000Z" }, Date.parse(now))).toThrow(/Peer capability hello expired/);
+    expect(negotiateCapabilities({ ...hello, expiresAt: "2099-01-01T00:05:00.000Z" }, peer, Date.parse(now)).expiresAt).toBe("2099-01-01T00:05:00.000Z");
+  });
+
+  it("parses sequenced events with safe errors and no secret text", () => {
+    const event = parseExecutionEvent({
+      contractVersion: 1,
+      messageType: "execution.event",
+      eventId: "event-1",
+      parentRequestId: "message-1",
+      correlationId: "correlation-1",
+      idempotencyKey: "event-idempotency-1",
+      issuedAt: now,
+      expiresAt: later,
+      executionRunId: "run-1",
+      sequence: 1,
+      eventType: "STARTED",
+      status: "RUNNING",
+      leaseId: "lease-1",
+      fencingToken: 1,
+      payloadDigest: digest("event"),
+      summary: "started test",
+      evidenceRefs: [],
+      safeError: null,
+    });
+    expect(event.sequence).toBe(1);
+    expect(() => parseExecutionEvent({ ...event, summary: "token=abc" })).toThrow(/Unsafe/);
+    expect(() => parseExecutionEvent({ ...event, issuedAt: "2099-01-01T00:02:00.000Z", expiresAt: "2099-01-01T00:01:00.000Z" }, Date.parse(now))).toThrow(/expiry precedes/);
+    expect(() => parseExecutionEvent({ ...event, issuedAt: "2099-01-01T01:00:00.000Z", expiresAt: "2099-01-01T01:10:00.000Z" }, Date.parse(now))).toThrow(/future/);
+  });
+
+  it("rejects unredacted evidence command metadata and path escape", () => {
+    const evidence = {
+      contractVersion: 1,
+      messageType: "evidence.envelope",
+      evidenceId: "evidence-1",
+      correlationId: "correlation-1",
+      executionRunId: "run-1",
+      kind: "test-result",
+      relativePath: "evidence/result.json",
+      sha256: digest("result"),
+      byteLength: 42,
+      capturedAt: now,
+      commandMetadata: { executable: "node", args: ["--test"], redacted: true },
+      g2Reference: {
+        schemaVersion: 1,
+        workspaceId: "workspace-1",
+        sessionId: "session-1",
+        goalVersionId: "goal-version-1",
+        planVersionId: "plan-version-1",
+        executionRunId: "run-1",
+        repositoryBindingId: "repo-binding-1",
+        criterionId: "criterion-1",
+        subjectDigest: digest("subject"),
+        producedAt: now,
+        verifierId: "verifier-1",
+        verifierVersion: "1.0.0",
+        evidenceType: "test-result",
+        payloadDigest: digest("result"),
+        artifactRefs: [{ artifactId: "artifact-1", artifactType: "json", artifactDigest: digest("artifact") }],
+        authorityRevision: 1,
+        idempotencyKey: "evidence-idempotency-1",
+      },
+      exitCode: 0,
+      baselineDigest: digest("baseline"),
+      canonicalHead: head,
+      connectorVisible: true,
+      verificationStatus: "UNVERIFIED",
+      verifierIds: ["verifier-1"],
+    };
+    expect(parseEvidenceEnvelope(evidence).connectorVisible).toBe(true);
+    expect(() => parseEvidenceEnvelope({ ...evidence, commandMetadata: { ...evidence.commandMetadata, redacted: false } })).toThrow(/redacted/);
+    expect(() => parseEvidenceEnvelope({ ...evidence, relativePath: "/tmp/secret" })).toThrow(/relative path/);
+  });
+
+  it("requires identity and sequence checks when resuming a Codex thread", () => {
+    const binding = parseThreadBinding({
+      contractVersion: 1,
+      messageType: "thread.binding",
+      bindingId: "binding-1",
+      provider: "codex-app-server",
+      threadId: "thread-1",
+      executionRunId: "run-1",
+      repositoryBindingId: "repo-binding-1",
+      expectedHead: head,
+      authorityRevision: 1,
+      lastEventSequence: 3,
+      resumeCursor: 3,
+      boundAt: now,
+      expiresAt: later,
+      bindingDigest: digest("binding"),
+    });
+    const request = parseThreadResumeRequest({
+      contractVersion: 1,
+      messageType: "thread.resume",
+      messageId: "resume-message-1",
+      correlationId: "correlation-1",
+      bindingId: "binding-1",
+      idempotencyKey: "resume-idempotency-1",
+      executionRunId: "run-1",
+      repositoryBindingId: "repo-binding-1",
+      expectedHead: head,
+      authorityRevision: 1,
+      lastEventSequence: 3,
+      expiresAt: later,
+      requestedAt: "2099-01-01T00:01:00.000Z",
+    });
+    expect(binding.threadId).toBe("thread-1");
+    expect(request.lastEventSequence).toBe(3);
+    expect(() => assertThreadResume(binding, { ...request, lastEventSequence: 2 }, Date.parse("2099-01-01T00:01:00.000Z"))).toThrow(/cursor mismatch/);
+    expect(() => assertThreadResume(binding, { ...request, lastEventSequence: 4 }, Date.parse("2099-01-01T00:01:00.000Z"))).toThrow(/cursor mismatch/);
+    expect(() => assertThreadResume(binding, request, Date.parse("2099-01-01T00:01:00.000Z"))).not.toThrow();
+  });
+
+  it("keeps shell and secret keys outside the contract", () => {
+    expect(() => assertNoArbitraryShell({ operationClass: "TEST", shell: "npm test" })).toThrow(/Arbitrary shell/);
+    expect(() => assertNoArbitraryShell({ authorization: "Bearer secret" })).toThrow(/Secrets/);
+    expect(() => assertNoArbitraryShell({ nested: [{ command: "npm test" }] })).toThrow(/Arbitrary shell/);
+  });
+});

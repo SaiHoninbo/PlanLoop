@@ -7,6 +7,7 @@ import {
   canonicalDeviceProofBytes,
   canonicalHeartbeatBytes,
   normalizeIssuer,
+  normalizeRepositoryRemoteIdentity,
 } from "../src/index.js";
 import {
   parseControlAccessExchangeRequest,
@@ -66,6 +67,10 @@ describe("provider-neutral contract v1.1", () => {
       workspaceId: "workspace-1",
       deviceId: "device-1",
       repositoryId: "repo-1",
+      canonicalAlias: "planloop",
+      canonicalRepoPathHash: "a".repeat(64),
+      locationRevision: 7,
+      registryRevision: 11,
       activeGoalRef: "goal-1",
       authorityRevision: 2,
       scope: [READONLY_CAPABILITY_SCOPE],
@@ -78,6 +83,10 @@ describe("provider-neutral contract v1.1", () => {
       workspaceId: "workspace-1",
       deviceId: "device-1",
       repositoryId: "repo-1",
+      canonicalAlias: "planloop",
+      canonicalRepoPathHash: "a".repeat(64),
+      locationRevision: 7,
+      registryRevision: 11,
       activeGoalRef: "goal-1",
       authorityRevision: 2,
       scope: [READONLY_CAPABILITY_SCOPE],
@@ -86,8 +95,12 @@ describe("provider-neutral contract v1.1", () => {
     expect(Object.keys(snapshot).sort()).toEqual([
       "activeGoalRef",
       "authorityRevision",
+      "canonicalAlias",
+      "canonicalRepoPathHash",
       "deviceId",
       "expiresAt",
+      "locationRevision",
+      "registryRevision",
       "repositoryId",
       "scope",
       "sessionId",
@@ -103,6 +116,10 @@ describe("provider-neutral contract v1.1", () => {
       workspaceId: "workspace-1",
       deviceId: "device-1",
       repositoryId: "repo-1",
+      canonicalAlias: "planloop",
+      canonicalRepoPathHash: "a".repeat(64),
+      locationRevision: 7,
+      registryRevision: 11,
       activeGoalRef: "goal-1",
       authorityRevision: 1,
       scope: ["write_filesystem"],
@@ -111,13 +128,37 @@ describe("provider-neutral contract v1.1", () => {
     })).toThrow();
   });
 
+  it("rejects missing or malformed repository-location authority fields", () => {
+    const base = {
+      snapshotVersion: 1,
+      sessionId: "session-1",
+      workspaceId: "workspace-1",
+      deviceId: "device-1",
+      repositoryId: "repo-1",
+      canonicalAlias: "planloop",
+      canonicalRepoPathHash: "a".repeat(64),
+      locationRevision: 7,
+      registryRevision: 11,
+      activeGoalRef: "goal-1",
+      authorityRevision: 1,
+      scope: [READONLY_CAPABILITY_SCOPE],
+      expiresAt: "2026-07-19T00:05:00.000Z",
+    };
+    expect(() => parseControlAuthoritySnapshot({ ...base, canonicalRepoPathHash: "not-a-digest" })).toThrow();
+    expect(() => parseControlAuthoritySnapshot({ ...base, canonicalAlias: "../escape" })).toThrow();
+    expect(() => parseControlAuthoritySnapshot({ ...base, locationRevision: 0 })).toThrow();
+    expect(() => parseControlAuthoritySnapshot({ ...base, registryRevision: undefined })).toThrow();
+  });
+
   it("parses the strict device-bound access exchange contract", () => {
     expect(parseControlAccessExchangeRequest({
       exchangeVersion: 1,
       endpointIdentity: "endpoint_identity_123456",
+      repositoryAlias: "old-idin-pm_adminboss",
     })).toEqual({
       exchangeVersion: 1,
       endpointIdentity: "endpoint_identity_123456",
+      repositoryAlias: "old-idin-pm_adminboss",
     });
     expect(parseControlAccessExchangeResponse({
       exchangeVersion: 1,
@@ -128,13 +169,42 @@ describe("provider-neutral contract v1.1", () => {
       capabilityToken: "capability_token_123456",
       expiresAt: "2099-07-19T00:05:00.000Z",
     });
+
+    for (const repositoryAlias of ["planloop", "desktop_control", "idin_pm"]) {
+      expect(parseControlAccessExchangeRequest({
+        exchangeVersion: 1,
+        endpointIdentity: "endpoint_identity_123456",
+        repositoryAlias,
+      })).toEqual({
+        exchangeVersion: 1,
+        endpointIdentity: "endpoint_identity_123456",
+        repositoryAlias,
+      });
+    }
   });
 
   it("rejects exchange version, token, and unknown-field drift", () => {
     expect(() => parseControlAccessExchangeRequest({ exchangeVersion: 2, endpointIdentity: "endpoint_identity_123456" })).toThrow();
     expect(() => parseControlAccessExchangeRequest({ exchangeVersion: 1, endpointIdentity: "short" })).toThrow();
     expect(() => parseControlAccessExchangeRequest({ exchangeVersion: 1, endpointIdentity: "endpoint_identity_123456", email: "authority@example.com" })).toThrow();
+    expect(() => parseControlAccessExchangeRequest({ exchangeVersion: 1, endpointIdentity: "endpoint_identity_123456", repositoryAlias: "bad alias" })).toThrow();
+    expect(() => parseControlAccessExchangeRequest({ exchangeVersion: 1, endpointIdentity: "endpoint_identity_123456", repositoryAlias: "" })).toThrow();
+    expect(() => parseControlAccessExchangeRequest({ exchangeVersion: 1, endpointIdentity: "endpoint_identity_123456", repositoryAlias: `a${"b".repeat(64)}` })).toThrow();
     expect(() => parseControlAccessExchangeResponse({ exchangeVersion: 1, capabilityToken: "short", expiresAt: "2099-07-19T00:05:00.000Z" })).toThrow();
     expect(() => parseControlAccessExchangeResponse({ exchangeVersion: 1, capabilityToken: "capability_token_123456", expiresAt: "not-a-date" })).toThrow();
+  });
+
+  it("normalizes only credential-free repository remotes", () => {
+    expect(normalizeRepositoryRemoteIdentity(" HTTPS://GITHUB.COM/Org/Repo.git/ ")).toBe("https://github.com/org/repo");
+    expect(normalizeRepositoryRemoteIdentity("ssh://git@github.com/Org/Repo.git")).toBe("ssh://git@github.com/org/repo");
+    expect(normalizeRepositoryRemoteIdentity("git@github.com:Org/Repo.git")).toBe("git@github.com:org/repo");
+    for (const remote of [
+      "https://token@github.com/org/repo",
+      "https://user:password@github.com/org/repo",
+      "https://github.com/org/repo?token=secret",
+      "https://github.com/org/repo#secret",
+      "ssh://git:password@github.com/org/repo",
+      "git@github.com:org/repo?token=secret",
+    ]) expect(() => normalizeRepositoryRemoteIdentity(remote)).toThrow();
   });
 });
