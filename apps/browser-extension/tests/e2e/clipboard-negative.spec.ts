@@ -36,6 +36,7 @@ test("permission denied fails closed without mutating the composer or sending", 
   await expect(page.locator('[data-planloop-transient-status="true"]')).toHaveText(CLIPBOARD_STATUS);
   await expect(page.locator("body")).not.toHaveAttribute("data-clipboard-send-count");
 });
+
 test("empty clipboard fails closed without changing existing composer text", async ({ loadFixture }) => {
   const page = await loadFixture("long-300plus.html", "/c/quick-actions-clipboard-empty");
   await page.context().grantPermissions(["clipboard-read", "clipboard-write"], { origin: "https://chatgpt.com" });

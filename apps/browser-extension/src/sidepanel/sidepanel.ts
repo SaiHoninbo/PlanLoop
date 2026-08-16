@@ -1,15 +1,16 @@
 import "./sidepanel.css";
 import { applySnapshotEvent, createEmptySnapshotState, type SnapshotState } from "../shared/snapshotProtocol.js";
-import type { PanelContext, PanelSnapshot, PanelPortMessage, RuntimeMessage } from "../shared/panelProtocol.js";
+import type { PanelContext, PanelSnapshot, PanelPortMessage, PerformanceSnapshot, RuntimeMessage } from "../shared/panelProtocol.js";
 import { createChromeLocalSettingsStorage, loadSharedSettings, saveSharedSettings } from "../shared/settingsStorage.js";
 import { createSettingsDefaults } from "../shared/settingsDefaults.js";
-import { renderSettingsDrawer, readSettingsDrawer } from "../ui/settingsFormController.js";
+import { applyPerformanceProfileToForm, markPerformanceProfileCustom, renderSettingsDrawer, readSettingsDrawer } from "../ui/settingsFormController.js";
 import { renderQuickActionEditors, readQuickActionEditors } from "../ui/settingsFormController.js";
 import { applyQuickActionTemplatePack, getQuickActionTemplatePack, QUICK_ACTION_TEMPLATE_PACKS } from "../shared/quickActionTemplatePacks.js";
 import { createQuickActionId } from "../shared/quickActions.js";
 import { MAX_PINNED_MESSAGES, normalizePinnedAssistantMessages } from "../shared/quickActions.js";
 import { EXTENSION_SETTING_KEYS } from "../shared/settingsSchema.js";
 import type { ExtensionSettings } from "../shared/settingsSchema.js";
+import type { PerformanceProfile } from "../shared/performanceProfiles.js";
 import {
   handoffDownloadFileName,
   normalizeHandoffDraft,
@@ -39,6 +40,21 @@ const quickActionsPanel = document.querySelector<HTMLElement>("#quick-actions-pa
 const handoffPanel = document.querySelector<HTMLElement>("#handoff-panel")!;
 const settingsStatus = document.querySelector<HTMLElement>("#settings-status")!;
 const quickActionsSummary = document.querySelector<HTMLElement>("#quick-actions-summary")!;
+const performanceStatusCard = document.querySelector<HTMLElement>("#performance-status-card")!;
+const performanceProfileValue = document.querySelector<HTMLElement>("#performance-profile-value")!;
+const performanceMessageCount = document.querySelector<HTMLElement>("#performance-message-count")!;
+const performanceCollapsedCount = document.querySelector<HTMLElement>("#performance-collapsed-count")!;
+const performanceObserverCount = document.querySelector<HTMLElement>("#performance-observer-count")!;
+const performanceReconcileMs = document.querySelector<HTMLElement>("#performance-reconcile-ms")!;
+const performanceObserverWorkMs = document.querySelector<HTMLElement>("#performance-observer-work-ms")!;
+const performanceStreamingState = document.querySelector<HTMLElement>("#performance-streaming-state")!;
+const performanceStreamingLabel = document.querySelector<HTMLElement>("#performance-streaming-state .performance-streaming-label")!;
+const performanceUpdatedAt = document.querySelector<HTMLElement>("#performance-updated-at")!;
+const performanceMetricRows = new Map(
+  [...document.querySelectorAll<HTMLElement>("[data-performance-metric]")]
+    .map(row => [row.dataset.performanceMetric ?? "", row] as const)
+    .filter(([key]) => key.length > 0),
+);
 const onboardingCard = document.querySelector<HTMLElement>("#onboarding-card")!;
 const onboardingDismiss = document.querySelector<HTMLButtonElement>("#onboarding-dismiss")!;
 const captureSelectedContextButton = document.querySelector<HTMLButtonElement>("#capture-selected-context")!;
@@ -77,8 +93,13 @@ const ONBOARDING_STORAGE_KEY = "planloopOnboardingDismissed";
 
 let context: PanelContext | null = null;
 let state: SnapshotState = createEmptySnapshotState();
+let contextEpoch = 0;
 let settings: ExtensionSettings = createSettingsDefaults();
 let settingsFormDirty = false;
+let latestPerformanceSnapshot: PerformanceSnapshot | null = null;
+let performanceAnimationFrame: number | null = null;
+let performanceAnimationGeneration = 0;
+let lastEcoAnimationAt = Number.NEGATIVE_INFINITY;
 let handoff: SelectedContextHandoff | null = null;
 let workflowCards: WorkflowStatusCard[] = [];
 let workflowEditorMode: "create" | "edit" | "handoff" | null = null;
@@ -88,6 +109,28 @@ const nodeByKey = new Map<string, PanelSnapshot["nodes"][number]>();
 const DISTANCE_CLASSES = ["distance-0", "distance-1", "distance-2", "distance-3", "distance-4", "distance-5", "distance-6", "distance-7", "distance-far"] as const;
 let autoFollow = true;
 let autoFollowResumeHandle: number | null = null;
+type PerformanceMetricKey =
+  | "profile"
+  | "messageCount"
+  | "collapsedCount"
+  | "observerCallbackCount"
+  | "lastReconcileMs"
+  | "observerWorkTotalMs"
+  | "streaming"
+  | "updatedAt";
+
+const PERFORMANCE_PROFILE_LABELS: Record<string, string> = {
+  eco: "省資源（更新較少）",
+  balanced: "平衡（速度與資源折衷）",
+  responsive: "快速（較即時，但耗用較高）",
+  custom: "自訂（手動設定）",
+};
+
+type PerformanceViewValues = Record<PerformanceMetricKey, string> & { updatedAtLabel: string };
+
+function performanceProfileLabel(profile: PerformanceProfile): string {
+  return PERFORMANCE_PROFILE_LABELS[String(profile)] ?? "自訂（手動設定）";
+}
 type PanelTab = "conversation" | "settings" | "quick-actions" | "handoff" | "workflow-status";
 
 async function showOnboardingIfNeeded(): Promise<void> {
@@ -106,11 +149,170 @@ onboardingDismiss.addEventListener("click", () => {
   void chrome.storage.local.set({ [ONBOARDING_STORAGE_KEY]: true }).catch(() => undefined);
 });
 
-function send(message: RuntimeMessage): Promise<unknown> {
-  return chrome.runtime.sendMessage(message).catch(() => undefined);
+function performanceViewValues(snapshot: PerformanceSnapshot): PerformanceViewValues {
+  const updatedAt = new Date(snapshot.updatedAt);
+  const updatedAtLabel = updatedAt.toLocaleString();
+  return {
+    profile: performanceProfileLabel(snapshot.profile),
+    messageCount: `${snapshot.messageCount} 則`,
+    collapsedCount: `${snapshot.collapsedCount} 則`,
+    observerCallbackCount: `${snapshot.observerCallbackCount} 次`,
+    lastReconcileMs: snapshot.lastReconcileMs.toFixed(1),
+    observerWorkTotalMs: snapshot.observerWorkTotalMs.toFixed(1),
+    streaming: snapshot.streaming ? "回覆中" : "已完成",
+    updatedAt: "已更新",
+    updatedAtLabel,
+  };
 }
 
-const panelPort = chrome.runtime.connect({ name: "planloop-sidepanel" });
+function invalidatePerformanceAnimations(preserveLive = false): void {
+  performanceAnimationGeneration += 1;
+  if (performanceAnimationFrame !== null) {
+    cancelAnimationFrame(performanceAnimationFrame);
+    performanceAnimationFrame = null;
+  }
+  performanceStatusCard.classList.remove("updated");
+  for (const row of performanceMetricRows.values()) {
+    row.classList.remove("changed");
+    if (!preserveLive) row.classList.remove("live");
+  }
+}
+
+function schedulePerformanceAnimation(profile: string, changedMetrics: readonly PerformanceMetricKey[]): void {
+  const visualChanges = changedMetrics.filter(metric => metric !== "updatedAt");
+  if (visualChanges.length === 0) return;
+
+  const animationProfile = profile === "eco" || profile === "balanced" || profile === "responsive" ? profile : "balanced";
+  const now = performance.now();
+  if (animationProfile === "eco") {
+    if (now - lastEcoAnimationAt < 1000) return;
+    lastEcoAnimationAt = now;
+  }
+
+  const generation = performanceAnimationGeneration;
+  performanceAnimationFrame = requestAnimationFrame(() => {
+    performanceAnimationFrame = null;
+    if (generation !== performanceAnimationGeneration) return;
+    if (animationProfile === "eco") {
+      performanceStatusCard.classList.add("updated");
+      return;
+    }
+    for (const metric of visualChanges) performanceMetricRows.get(metric)?.classList.add("changed");
+  });
+}
+
+const panelWindowIdPromise = chrome.windows.getCurrent({ populate: false })
+  .then(window => typeof window.id === "number" ? window.id : undefined)
+  .catch(() => undefined);
+
+let panelPort: chrome.runtime.Port | null = null;
+let panelConnectionGeneration = 0;
+let panelReadyGeneration = 0;
+let panelReconnectTimer: number | null = null;
+let panelReconnectAttempt = 0;
+const PANEL_RECONNECT_DELAYS_MS = [50, 100, 200, 400, 800] as const;
+const PANEL_RECONNECT_MAX_ATTEMPTS = PANEL_RECONNECT_DELAYS_MS.length;
+let panelStableTimer: number | null = null;
+
+function markPanelReconnecting(): void {
+  clearConversationState();
+  clearPerformanceState();
+  contextLabel.textContent = "正在重新連線目前 ChatGPT 對話…";
+}
+
+function schedulePanelReconnect(): void {
+  if (panelReconnectTimer !== null || panelPort || document.visibilityState === "hidden") return;
+  if (panelReconnectAttempt >= PANEL_RECONNECT_MAX_ATTEMPTS) return;
+  const delay = PANEL_RECONNECT_DELAYS_MS[panelReconnectAttempt];
+  panelReconnectAttempt += 1;
+  panelReconnectTimer = window.setTimeout(() => {
+    panelReconnectTimer = null;
+    if (document.visibilityState === "hidden") {
+      // A hidden panel must not spend its bounded retry budget. Visible resume
+      // will perform the next connection attempt.
+      panelReconnectAttempt = Math.max(0, panelReconnectAttempt - 1);
+      return;
+    }
+    if (panelPort) return;
+    connectPanelPort();
+  }, delay);
+}
+
+function rehydratePanel(generation: number): void {
+  const requestEpoch = contextEpoch;
+  void send({ type: "PANEL_READY" }).then(response => {
+    if (generation !== panelConnectionGeneration || !panelPort || contextEpoch !== requestEpoch) return;
+    applyPanelResponse(response);
+    panelReadyGeneration = generation;
+  });
+}
+
+function connectPanelPort(): void {
+  if (panelPort || document.visibilityState === "hidden") return;
+  const generation = ++panelConnectionGeneration;
+  try {
+    const nextPort = chrome.runtime.connect({ name: "planloop-sidepanel" });
+    panelPort = nextPort;
+    if (panelStableTimer !== null) window.clearTimeout(panelStableTimer);
+    panelStableTimer = window.setTimeout(() => {
+      panelStableTimer = null;
+      panelReconnectAttempt = 0;
+    }, 3000);
+    nextPort.onMessage.addListener((message: PanelPortMessage) => {
+      if (generation !== panelConnectionGeneration || message.type === "PANEL_PORT_READY") return;
+      handlePanelRuntimeMessage(message);
+    });
+    nextPort.onDisconnect.addListener(() => {
+      if (generation !== panelConnectionGeneration) return;
+      panelPort = null;
+      panelReadyGeneration = 0;
+      if (panelStableTimer !== null) {
+        window.clearTimeout(panelStableTimer);
+        panelStableTimer = null;
+      }
+      markPanelReconnecting();
+      schedulePanelReconnect();
+    });
+    void panelWindowIdPromise.then(windowId => {
+      if (generation !== panelConnectionGeneration || !panelPort) return;
+      try {
+        nextPort.postMessage({ type: "PANEL_PORT_READY", windowId });
+      } catch {
+        nextPort.disconnect();
+        return;
+      }
+      rehydratePanel(generation);
+    });
+  } catch {
+    panelPort = null;
+    markPanelReconnecting();
+    schedulePanelReconnect();
+  }
+}
+
+function recoverPanelPortOnResume(): void {
+  if (document.visibilityState !== "visible") return;
+  if (panelPort) {
+    if (panelReadyGeneration !== panelConnectionGeneration) rehydratePanel(panelConnectionGeneration);
+    return;
+  }
+  // A disconnect can schedule a delayed retry immediately before the panel is
+  // hidden. Visible resume is a stronger lifecycle signal: cancel that stale
+  // timer and reconnect now instead of waiting for a hidden-state backoff.
+  if (panelReconnectTimer !== null) {
+    window.clearTimeout(panelReconnectTimer);
+    panelReconnectTimer = null;
+    panelReconnectAttempt = Math.max(0, panelReconnectAttempt - 1);
+  }
+  connectPanelPort();
+  if (!panelPort) schedulePanelReconnect();
+}
+
+function send(message: RuntimeMessage): Promise<unknown> {
+  return panelWindowIdPromise.then(windowId => chrome.runtime.sendMessage(
+    typeof windowId === "number" ? { ...message, windowId } : message,
+  )).catch(() => undefined);
+}
 
 function clearConversationState(): void {
   state = createEmptySnapshotState();
@@ -120,6 +322,27 @@ function clearConversationState(): void {
   nodeCount.textContent = "0";
 }
 
+function clearPerformanceState(): void {
+  invalidatePerformanceAnimations();
+  lastEcoAnimationAt = Number.NEGATIVE_INFINITY;
+  latestPerformanceSnapshot = null;
+  performanceStatusCard.dataset.state = "unavailable";
+  delete performanceStatusCard.dataset.profile;
+  delete performanceStatusCard.dataset.motionProfile;
+  delete performanceStatusCard.dataset.streaming;
+  performanceProfileValue.textContent = "—";
+  performanceMessageCount.textContent = "—";
+  performanceCollapsedCount.textContent = "—";
+  performanceObserverCount.textContent = "—";
+  performanceReconcileMs.textContent = "—";
+  performanceObserverWorkMs.textContent = "—";
+  performanceStreamingLabel.textContent = "—";
+  performanceStreamingState.removeAttribute("aria-label");
+  performanceUpdatedAt.textContent = "—";
+  performanceUpdatedAt.removeAttribute("title");
+  performanceUpdatedAt.removeAttribute("aria-label");
+}
+
 function setContext(next: PanelContext): boolean {
   const changed = context?.tabId !== next.tabId
     || context?.conversationKey !== next.conversationKey
@@ -127,6 +350,7 @@ function setContext(next: PanelContext): boolean {
     || context?.syncState !== next.syncState
     || context?.contentRuntimeId !== next.contentRuntimeId;
   context = next;
+  if (changed) contextEpoch += 1;
   contextLabel.textContent = !next.supportedChatGptPage
     ? "目前分頁不是 ChatGPT"
     : next.syncState === "loading"
@@ -134,6 +358,7 @@ function setContext(next: PanelContext): boolean {
       : "目前對話";
   if (changed) {
     clearConversationState();
+    clearPerformanceState();
     renderPinned();
     if (handoff) {
       handoff = null;
@@ -229,6 +454,10 @@ function updateActiveNode(previousKey: string | undefined, nextKey: string | und
 
 function renderNodes(): void {
   const nodes = state.snapshot?.nodes ?? [];
+  // A fresh content runtime can deliver the full snapshot before its first
+  // active-node event. Render a deterministic first node until that event
+  // arrives so the panel never presents a list with no current context.
+  const activeKey = state.activeNodeKey ?? nodes[0]?.nodeKey;
   nodeCount.textContent = String(nodes.length);
   nodeButtons.clear();
   nodeByKey.clear();
@@ -255,7 +484,7 @@ function renderNodes(): void {
     button.setAttribute("aria-label", `${node.role === "assistant" ? "GPT" : "我"}：${node.preview || "訊息載入中…"}`);
     button.addEventListener("click", () => navigate(node.nodeKey));
     nodeButtons.set(node.nodeKey, button);
-    updateDistanceClass(button, node, state.activeNodeKey);
+    updateDistanceClass(button, node, activeKey);
     return button;
   });
   conversationList.replaceChildren(...buttons);
@@ -267,6 +496,54 @@ function renderSettingsSurface(): void {
   if (!settingsFormDirty) renderSettingsDrawer(settingsForm, settings);
 }
 
+function renderPerformanceSnapshot(snapshot: PerformanceSnapshot): void {
+  if (!context || snapshot.tabId !== context.tabId || snapshot.conversationKey !== context.conversationKey) return;
+  if (latestPerformanceSnapshot
+    && latestPerformanceSnapshot.contentRuntimeId === snapshot.contentRuntimeId
+    && snapshot.snapshotRevision <= latestPerformanceSnapshot.snapshotRevision) return;
+  const previous = latestPerformanceSnapshot;
+  const previousValues = previous ? performanceViewValues(previous) : null;
+  const nextValues = performanceViewValues(snapshot);
+  const motionProfile = snapshot.profile === "eco" || snapshot.profile === "balanced" || snapshot.profile === "responsive"
+    ? snapshot.profile
+    : "balanced";
+  const preserveLive = motionProfile === "responsive"
+    && snapshot.streaming
+    && performanceMetricRows.get("streaming")?.classList.contains("live") === true;
+  invalidatePerformanceAnimations(preserveLive);
+  latestPerformanceSnapshot = snapshot;
+  performanceStatusCard.dataset.state = "ready";
+  performanceStatusCard.dataset.profile = String(snapshot.profile);
+  performanceStatusCard.dataset.motionProfile = motionProfile;
+  performanceStatusCard.dataset.streaming = String(snapshot.streaming);
+  const changedMetrics: PerformanceMetricKey[] = [];
+  const updateMetric = (metric: PerformanceMetricKey, element: HTMLElement, value: string): void => {
+    if (element.textContent !== value) element.textContent = value;
+    if (!previousValues || previousValues[metric] !== value) changedMetrics.push(metric);
+  };
+  updateMetric("profile", performanceProfileValue, nextValues.profile);
+  updateMetric("messageCount", performanceMessageCount, nextValues.messageCount);
+  updateMetric("collapsedCount", performanceCollapsedCount, nextValues.collapsedCount);
+  updateMetric("observerCallbackCount", performanceObserverCount, nextValues.observerCallbackCount);
+  updateMetric("lastReconcileMs", performanceReconcileMs, nextValues.lastReconcileMs);
+  updateMetric("observerWorkTotalMs", performanceObserverWorkMs, nextValues.observerWorkTotalMs);
+  updateMetric("streaming", performanceStreamingLabel, nextValues.streaming);
+  updateMetric("updatedAt", performanceUpdatedAt, nextValues.updatedAt);
+  const streamingAriaLabel = `回覆狀態：${nextValues.streaming}`;
+  if (performanceStreamingState.getAttribute("aria-label") !== streamingAriaLabel) {
+    performanceStreamingState.setAttribute("aria-label", streamingAriaLabel);
+  }
+  performanceMetricRows.get("streaming")?.classList.toggle("live", motionProfile === "responsive" && snapshot.streaming);
+  // Keep the visible surface deterministic for capture-settle while retaining
+  // the precise timestamp for accessibility/tooling consumers.
+  if (performanceUpdatedAt.title !== nextValues.updatedAtLabel) performanceUpdatedAt.title = nextValues.updatedAtLabel;
+  const updatedAtAriaLabel = `最後更新：${nextValues.updatedAtLabel}`;
+  if (performanceUpdatedAt.getAttribute("aria-label") !== updatedAtAriaLabel) {
+    performanceUpdatedAt.setAttribute("aria-label", updatedAtAriaLabel);
+  }
+  schedulePerformanceAnimation(motionProfile ?? "balanced", changedMetrics);
+}
+
 function render(): void {
   renderNodes();
   renderSettingsSurface();
@@ -274,6 +551,12 @@ function render(): void {
 }
 
 function applySnapshot(snapshot: PanelSnapshot): boolean {
+  if (context
+    && snapshot.tabId === context.tabId
+    && context.conversationKey
+    && snapshot.conversationKey !== context.conversationKey) {
+    return false;
+  }
   setContext({
     tabId: snapshot.tabId,
     conversationKey: snapshot.conversationKey,
@@ -291,12 +574,23 @@ function applySnapshot(snapshot: PanelSnapshot): boolean {
 function applyPanelResponse(response: unknown): void {
   if (!response || typeof response !== "object") return;
   const result = response as { context?: PanelContext; snapshot?: PanelSnapshot };
+  if (result.context && result.snapshot && result.context.tabId !== result.snapshot.tabId) return;
   if (result.context) setContext(result.context);
   if (result.snapshot) applySnapshot(result.snapshot);
+  const performanceSnapshot = (result as { performanceSnapshot?: PerformanceSnapshot | null }).performanceSnapshot;
+  if (performanceSnapshot) renderPerformanceSnapshot(performanceSnapshot);
+  else if ("performanceSnapshot" in result) clearPerformanceState();
 }
 
 function requestSnapshot(): void {
-  void send({ type: "PANEL_REQUESTED_RESYNC" }).then(applyPanelResponse);
+  const requestEpoch = contextEpoch;
+  const requestedTabId = context?.tabId;
+  void send({ type: "PANEL_REQUESTED_RESYNC", tabId: requestedTabId }).then(response => {
+    if (contextEpoch !== requestEpoch) return;
+    const result = response as { context?: PanelContext };
+    if (typeof requestedTabId === "number" && result?.context && result.context.tabId !== requestedTabId) return;
+    applyPanelResponse(response);
+  });
 }
 
 function jumpTo(edge: "earliest" | "latest"): void {
@@ -681,6 +975,26 @@ settingsForm.addEventListener("submit", event => {
   }
 });
 
+for (const radio of settingsForm.querySelectorAll<HTMLInputElement>('input[name="performanceProfile"]')) {
+  radio.addEventListener("change", () => {
+    if (radio.value === "eco" || radio.value === "balanced" || radio.value === "responsive") {
+      applyPerformanceProfileToForm(settingsForm, radio.value);
+    }
+    settingsFormDirty = true;
+  });
+}
+for (const input of [
+  settingsForm.elements.namedItem("retainedMessages"),
+  settingsForm.elements.namedItem("collapseThreshold"),
+  settingsForm.elements.namedItem("mutationDebounceMs"),
+  settingsForm.elements.namedItem("skipWhileStreaming"),
+]) {
+  if (input instanceof HTMLElement) input.addEventListener("input", () => {
+    settingsFormDirty = true;
+    markPerformanceProfileCustom(settingsForm);
+  });
+}
+
 function initializeTemplatePacks(): void {
   const select = document.querySelector<HTMLSelectElement>("#sidepanel-template-pack");
   if (!select) return;
@@ -771,8 +1085,18 @@ function handlePanelRuntimeMessage(message: RuntimeMessage): void {
     return;
   }
   if (message.type === "FULL_SNAPSHOT") {
-    if (context && message.snapshot.tabId !== context.tabId) return;
+    if (context
+      && (message.snapshot.tabId !== context.tabId
+        || (context.conversationKey && message.snapshot.conversationKey !== context.conversationKey))) return;
     applySnapshot(message.snapshot);
+    return;
+  }
+  if (message.type === "PERFORMANCE_SNAPSHOT") {
+    renderPerformanceSnapshot(message.snapshot as PerformanceSnapshot);
+    return;
+  }
+  if (message.type === "PERFORMANCE_SNAPSHOT_CLEARED") {
+    if (!context || message.tabId === undefined || message.tabId === context.tabId) clearPerformanceState();
     return;
   }
   if (message.type === "ACTIVE_MESSAGE_CHANGED") {
@@ -796,12 +1120,14 @@ function handlePanelRuntimeMessage(message: RuntimeMessage): void {
   }
 }
 
-chrome.runtime.onMessage.addListener(handlePanelRuntimeMessage);
-panelPort.onMessage.addListener((message: PanelPortMessage) => {
-  if (message.type !== "PANEL_PORT_READY") handlePanelRuntimeMessage(message);
+chrome.runtime.onMessage.addListener(message => {
+  if (panelPort && panelReadyGeneration === panelConnectionGeneration) handlePanelRuntimeMessage(message);
 });
-
-panelPort.postMessage({ type: "PANEL_PORT_READY" });
+connectPanelPort();
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") recoverPanelPortOnResume();
+});
+window.addEventListener("pageshow", recoverPanelPortOnResume);
 
 if (chrome.storage?.onChanged) {
   chrome.storage.onChanged.addListener((changes, areaName) => {

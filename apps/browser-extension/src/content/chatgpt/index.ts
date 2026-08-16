@@ -1,7 +1,8 @@
 import "./styles.css";
 import { emitBenchmarkMetrics } from "../../shared/diagnostics.js";
 import { inspectSelectorHealth, SELECTORS } from "./selectorContract.js";
-import { buildMessageIndex, collapsibleMessages, COLLAPSED_ATTRIBUTE } from "./messageIndex.js";
+import { collapsibleMessages, COLLAPSED_ATTRIBUTE } from "./messageIndex.js";
+import { ConversationScanCache } from "./conversationScanCache.js";
 import { collapseMessages, type CollapseSession } from "./safeCollapse.js";
 import { ConversationLifecycle } from "./conversationLifecycle.js";
 import { clearOptionalDiagnosticMarkerDetails, setDiagnosticMarker } from "./diagnosticMarker.js";
@@ -16,6 +17,8 @@ import {
 } from "./mutationPolicy.js";
 import type {
   PanelSnapshot,
+  PerformanceSnapshotPayload,
+  PinRequest,
   PinMutationResponse,
   RuntimeMessage,
   ToggleSidePanelResponse,
@@ -75,8 +78,20 @@ let contentReadySent = false;
 let floatingLogo: FloatingLogoHandle | null = null;
 let conversationRail: ConversationRailHandle | null = null;
 let routeObserverCleanup: (() => void) | null = null;
-let failOpenStatusShown = false;
 let clipboardSendInFlight = false;
+const conversationScanCache = new ConversationScanCache();
+type PanelLifecycleState = "UNKNOWN" | "CLOSED" | "OPENING" | "OPEN" | "CLOSING";
+let panelLifecycleState: PanelLifecycleState = "UNKNOWN";
+let panelOpen = false;
+let acceptedPanelVisibilityGeneration = -1;
+let panelToggleRequestInFlight = false;
+let panelToggleQueued = false;
+let floatingLogoEnsurePromise: Promise<void> | null = null;
+let performanceRevision = 0;
+let performanceSendTimer: number | null = null;
+let pendingPerformanceSnapshot: PerformanceSnapshotPayload | null = null;
+let lastPerformanceSentAt = 0;
+let failOpenStatusShown = false;
 
 function createContentRuntimeId(): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") return crypto.randomUUID();
@@ -85,6 +100,51 @@ function createContentRuntimeId(): string {
 
 const contentRuntimeId = createContentRuntimeId();
 
+function currentPerformanceSnapshot(streaming: boolean): PerformanceSnapshotPayload | null {
+  if (!panelOpen) return null;
+  const health = inspectSelectorHealth(document);
+  if (health.health !== "HEALTHY" || !health.root) return null;
+  performanceRevision += 1;
+  return {
+    conversationKey: location.pathname,
+    profile: extensionSettings.performanceProfile,
+    messageCount: health.messages.length,
+    collapsedCount: health.messages.filter(message => message.getAttribute(COLLAPSED_ATTRIBUTE) === "true").length,
+    observerCallbackCount,
+    observerWorkTotalMs,
+    lastReconcileMs: lastReconcileDurationMs,
+    streaming,
+    updatedAt: Date.now(),
+    contentRuntimeId,
+    snapshotRevision: performanceRevision,
+  };
+}
+
+function publishPerformanceSnapshot(streaming: boolean, immediate = false): void {
+  if (!panelOpen) return;
+  const snapshot = currentPerformanceSnapshot(streaming);
+  if (!snapshot) return;
+  const now = Date.now();
+  if (immediate || now - lastPerformanceSentAt >= 1000) {
+    lastPerformanceSentAt = now;
+    pendingPerformanceSnapshot = null;
+    if (performanceSendTimer !== null) window.clearTimeout(performanceSendTimer);
+    performanceSendTimer = null;
+    sendRuntimeMessage({ type: "PERFORMANCE_SNAPSHOT", snapshot });
+    return;
+  }
+  pendingPerformanceSnapshot = snapshot;
+  if (performanceSendTimer !== null) return;
+  performanceSendTimer = window.setTimeout(() => {
+    performanceSendTimer = null;
+    if (!panelOpen || !pendingPerformanceSnapshot) return;
+    const next = pendingPerformanceSnapshot;
+    pendingPerformanceSnapshot = null;
+    lastPerformanceSentAt = Date.now();
+    sendRuntimeMessage({ type: "PERFORMANCE_SNAPSHOT", snapshot: next });
+  }, Math.max(0, 1000 - (now - lastPerformanceSentAt)));
+}
+
 function sendRuntimeMessage(message: RuntimeMessage): void {
   try {
     if (typeof chrome === "undefined" || !chrome.runtime?.sendMessage) return;
@@ -92,6 +152,86 @@ function sendRuntimeMessage(message: RuntimeMessage): void {
   } catch {
     // The page can outlive a reloaded extension context. Ignore stale sends.
   }
+}
+
+function setPanelLifecycleState(next: PanelLifecycleState): void {
+  const previousConfirmedOpen = panelOpen;
+  panelLifecycleState = next;
+  if (next === "OPEN") panelOpen = true;
+  else if (next === "CLOSED" || next === "UNKNOWN") panelOpen = false;
+  const visibleOpen = next === "CLOSING" ? previousConfirmedOpen : panelOpen;
+  floatingLogo?.setPanelOpen(visibleOpen);
+  if (visibleOpen) {
+    publishPerformanceSnapshot(false, true);
+    return;
+  }
+  pendingPerformanceSnapshot = null;
+  if (performanceSendTimer !== null) {
+    window.clearTimeout(performanceSendTimer);
+    performanceSendTimer = null;
+  }
+}
+
+function applyConfirmedPanelVisibility(open: boolean, generation: number): void {
+  if (!Number.isFinite(generation) || generation < acceptedPanelVisibilityGeneration) {
+    return;
+  }
+  acceptedPanelVisibilityGeneration = generation;
+  setPanelLifecycleState(open ? "OPEN" : "CLOSED");
+}
+
+async function requestPanelToggle(): Promise<void> {
+  if (panelToggleRequestInFlight) {
+    // A visibility event may reach the page before the background request has
+    // finished its response path. Preserve one explicit follow-up click and
+    // execute it only after the current toggle has fully settled; never send
+    // a second non-idempotent toggle concurrently.
+    panelToggleQueued = true;
+    return;
+  }
+  panelToggleRequestInFlight = true;
+  const opening = !panelOpen;
+  setPanelLifecycleState(opening ? "OPENING" : "CLOSING");
+  try {
+    const response = await sendRuntimeRequest<ToggleSidePanelResponse>({ type: "TOGGLE_SIDE_PANEL_REQUEST" });
+    if (!response) {
+      // A lost response must not be retried as a second non-idempotent toggle.
+      // Bounded idempotent OPEN recovery can recover a cold-worker response
+      // race without issuing another non-idempotent toggle.
+      if (opening && await recoverOpenPanel()) return;
+      if (panelLifecycleState !== "OPEN") setPanelLifecycleState("UNKNOWN");
+      return;
+    }
+    if (!response.ok) {
+      if (opening && await recoverOpenPanel()) return;
+      if (panelLifecycleState !== "OPEN") setPanelLifecycleState("UNKNOWN");
+      showTransientStatus(response.message, "error");
+      return;
+    }
+    if (typeof response.generation !== "number") {
+      setPanelLifecycleState("UNKNOWN");
+      return;
+    }
+    applyConfirmedPanelVisibility(response.open, response.generation);
+  } finally {
+    panelToggleRequestInFlight = false;
+    if (panelToggleQueued) {
+      panelToggleQueued = false;
+      queueMicrotask(() => { void requestPanelToggle(); });
+    }
+  }
+}
+
+async function recoverOpenPanel(): Promise<boolean> {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const recovery = await sendRuntimeRequest<{ ok?: boolean; open?: boolean; generation?: number }>({ type: "OPEN_SIDE_PANEL_REQUEST" });
+    if (recovery?.ok && recovery.open === true && typeof recovery.generation === "number") {
+      applyConfirmedPanelVisibility(true, recovery.generation);
+      return true;
+    }
+    if (attempt === 0) await new Promise<void>(resolve => setTimeout(resolve, 100));
+  }
+  return false;
 }
 
 async function sendRuntimeRequest<T>(message: RuntimeMessage): Promise<T | undefined> {
@@ -142,6 +282,7 @@ function runtimeEnabled(): boolean {
   return extensionSettings.safeCollapseEnabled
     || extensionSettings.quickActions.some(action => action.enabled && action.label.trim() && action.prompt.trim())
     || extensionSettings.pinnedAssistantMessages.length > 0
+    || Boolean(document.querySelector(SELECTORS.composer))
     || FIXED_COMPOSER_CLIPBOARD_ACTION_ENABLED;
 }
 
@@ -159,7 +300,16 @@ function isPinnedMessage(message: HTMLElement): boolean {
 }
 
 function canPinMessage(message: HTMLElement): boolean {
-  return message.dataset.messageAuthorRole === "assistant" && Boolean(message.dataset.messageId?.trim());
+  if (message.dataset.messageAuthorRole !== "assistant") return false;
+  const messageId = message.dataset.messageId?.trim();
+  if (!messageId) return false;
+  // Resolve stability from the current DOM snapshot rather than a possibly
+  // stale navigation index. ChatGPT can replace message nodes during restore;
+  // a unique current message id is the authoritative stable identity.
+  const health = inspectSelectorHealth(document);
+  if (health.health !== "HEALTHY") return false;
+  const matches = health.messages.filter(candidate => candidate.dataset.messageId?.trim() === messageId);
+  return matches.length === 1 && matches[0] === message;
 }
 
 async function togglePinnedMessage(message: HTMLElement): Promise<void> {
@@ -169,15 +319,25 @@ async function togglePinnedMessage(message: HTMLElement): Promise<void> {
   const pinned = extensionSettings.pinnedAssistantMessages.some(
     target => target.conversationKey === conversationKey && target.messageId === messageId,
   );
-  const response = await sendRuntimeRequest<PinMutationResponse>({
+  const request: PinRequest = {
+    role: "assistant",
+    conversationKey,
+    messageId,
+    preview: message.textContent?.replace(/\s+/g, " ").trim().slice(0, 300),
+  };
+  const sendMutation = () => sendRuntimeRequest<PinMutationResponse>({
     type: pinned ? "REMOVE_PIN" : "SET_PIN",
-    request: {
-      role: "assistant",
-      conversationKey,
-      messageId,
-      preview: message.textContent?.replace(/\s+/g, " ").trim().slice(0, 300),
-    },
+    request,
   });
+  let response = await sendMutation();
+  // A cold service worker can miss the first request while it is waking after
+  // a page/lifecycle transition. SET_PIN is idempotent, so one bounded retry
+  // is safe and prevents a transient wake-up failure from losing a deliberate
+  // user action. Removal stays single-shot to avoid masking a stale state.
+  if (!response?.ok && !pinned) {
+    await new Promise<void>(resolve => setTimeout(resolve, 100));
+    response = await sendMutation();
+  }
   if (!response?.ok) {
     showTransientStatus(response?.message ?? "收藏失敗，請稍後再試。", "error");
     return;
@@ -294,7 +454,11 @@ function initialVisibleNodeKey(index: ConversationNavigationIndex): string | und
     const distance = Math.abs((rect.top + rect.bottom) / 2 - viewport.center);
     if (!best || distance < best.distance) best = { key: nodeKey, distance };
   }
-  return best?.key;
+  // A freshly restored/headless document can briefly report no measurable
+  // viewport even though its nodes are ready. Keep one deterministic active
+  // node instead of publishing an empty active state; the next visibility
+  // update will replace it when geometry becomes measurable.
+  return best?.key ?? index.nodes[0]?.nodeKey;
 }
 
 function publishNavigationSnapshot(force = false, knownHealth?: SelectorInspection): void {
@@ -353,48 +517,64 @@ function scheduleNavigationRefresh(): void {
 }
 
 function ensureFloatingLogo(): void {
-  try {
-    if (floatingLogo || typeof chrome === "undefined") return;
-    const storage = chrome.storage?.local ? {
-      read: async () => {
-        try {
-          const result = await chrome.storage.local.get("floatingLogoPosition");
-          const position = result.floatingLogoPosition;
-          if (!position || typeof position !== "object") return undefined;
-          const candidate = position as { left?: unknown; top?: unknown };
-          return typeof candidate.left === "number" && typeof candidate.top === "number"
-            ? { left: candidate.left, top: candidate.top }
-            : undefined;
-        } catch {
-          return undefined;
-        }
-      },
-      write: async (position: { left: number; top: number }) => {
-        try {
-          await chrome.storage.local.set({ floatingLogoPosition: position });
-        } catch {
-          // Ignore writes after the extension has been reloaded.
-        }
-      },
-    } : undefined;
-    floatingLogo = createFloatingLogo(document, {
-      storage,
-      onOpen: () => {
-        void sendRuntimeRequest<ToggleSidePanelResponse>({
-          type: "TOGGLE_SIDE_PANEL_REQUEST",
-        }).then(response => {
-          if (!response) return;
-          if (response.ok) {
-            floatingLogo?.setPanelOpen(response.open);
-            return;
+  if (typeof chrome === "undefined") return;
+  if (floatingLogo && floatingLogo.element.isConnected) return;
+  if (floatingLogoEnsurePromise) return;
+
+  floatingLogoEnsurePromise = (async () => {
+    try {
+      // Keep the button from becoming actionable before the worker has
+      // completed the tab-specific Side Panel enablement. The request is
+      // bounded so a stale extension context cannot block self-healing.
+      const prepare = chrome.runtime?.sendMessage?.({ type: "PANEL_PREPARE" } as RuntimeMessage)
+        ?.catch(() => undefined);
+      if (prepare) {
+        await Promise.race([
+          prepare,
+          new Promise<void>(resolve => setTimeout(resolve, 2000)),
+        ]);
+      }
+      if (floatingLogo && floatingLogo.element.isConnected) return;
+      if (floatingLogo && !floatingLogo.element.isConnected) {
+        floatingLogo.destroy();
+        floatingLogo = null;
+      }
+      const existingLogo = document.querySelector<HTMLElement>("[data-planloop-floating-logo]");
+      if (existingLogo?.isConnected) return;
+      const storage = chrome.storage?.local ? {
+        read: async () => {
+          try {
+            const result = await chrome.storage.local.get("floatingLogoPosition");
+            const position = result.floatingLogoPosition;
+            if (!position || typeof position !== "object") return undefined;
+            const candidate = position as { left?: unknown; top?: unknown };
+            return typeof candidate.left === "number" && typeof candidate.top === "number"
+              ? { left: candidate.left, top: candidate.top }
+              : undefined;
+          } catch {
+            return undefined;
           }
-          showTransientStatus(response.message, "error");
-        });
-      },
-    });
-  } catch {
-    // The content page may still be alive while its extension context is gone.
-  }
+        },
+        write: async (position: { left: number; top: number }) => {
+          try {
+            await chrome.storage.local.set({ floatingLogoPosition: position });
+          } catch {
+            // Ignore writes after the extension has been reloaded.
+          }
+        },
+      } : undefined;
+      floatingLogo = createFloatingLogo(document, {
+        storage,
+        onOpen: () => {
+          void requestPanelToggle();
+        },
+      });
+    } catch {
+      // The content page may still be alive while its extension context is gone.
+    } finally {
+      floatingLogoEnsurePromise = null;
+    }
+  })();
 }
 
 export function executeQuickAction(
@@ -453,6 +633,14 @@ async function waitForComposerSendReady(timeoutMs = 500): Promise<boolean> {
         return;
       }
       if (frame !== null) return;
+      if (view?.requestAnimationFrame) frame = view.requestAnimationFrame(() => {
+        frame = null;
+        check();
+      });
+      else frame = window.setTimeout(() => {
+        frame = null;
+        check();
+      }, 16);
       if (view?.requestAnimationFrame) {
         frame = view.requestAnimationFrame(() => {
           frame = null;
@@ -586,6 +774,7 @@ function renderQuickActionUi(root: HTMLElement, messages: readonly HTMLElement[]
   quickActionUi = null;
   quickActionUiRoot = root;
   quickActionUiSignature = signature;
+  if (enabledActions.length === 0 && !document.querySelector(SELECTORS.composer)) return;
   const hasComposer = Boolean(document.querySelector<HTMLElement>(SELECTORS.composer));
   if (
     enabledActions.length === 0
@@ -724,84 +913,84 @@ function markState(code: Parameters<typeof setDiagnosticMarker>[1]): void {
 
 function reconcile(): void {
   const startedAt = performance.now();
-  const health = inspectSelectorHealth(document);
-  if (health.health !== "HEALTHY" || !health.root) {
-    showFailOpenStatus();
-    markState("FAIL_OPEN_SELECTOR_UNHEALTHY");
-    closeBootstrap();
-    return;
-  }
-  const identity = lifecycle.identity(location.pathname, health.root);
-  const identityKey = lifecycle.key(identity);
-  const rootChanged = activeConversationRoot !== health.root;
-  const conversationChanged = activeConversationIdentityKey !== null && activeConversationIdentityKey !== identityKey;
-  if (rootChanged) {
-    session?.dispose();
-    session = null;
-    setConversationObserver(health.root);
-  }
-  if (conversationChanged) {
-    session?.dispose();
-    session = null;
-  }
-  activeConversationIdentityKey = identityKey;
-  activeConversationRoot = health.root;
-  const streaming = health.messages.some(message => message.dataset.messageStreaming === "true");
-  publishNavigationSnapshot(conversationChanged || rootChanged, health);
-  if (extensionSettings.skipWhileStreaming && streaming) {
+  let streaming = false;
+  try {
+    const health = inspectSelectorHealth(document);
+    if (health.health !== "HEALTHY" || !health.root) {
+      markState("FAIL_OPEN_SELECTOR_UNHEALTHY");
+      closeBootstrap();
+      return;
+    }
+    const identity = lifecycle.identity(location.pathname, health.root);
+    const identityKey = lifecycle.key(identity);
+    const rootChanged = activeConversationRoot !== health.root;
+    const conversationChanged = activeConversationIdentityKey !== null && activeConversationIdentityKey !== identityKey;
+    if (rootChanged) {
+      session?.dispose();
+      session = null;
+      conversationScanCache.invalidateAll();
+      setConversationObserver(health.root);
+    }
+    if (conversationChanged) {
+      session?.dispose();
+      session = null;
+      conversationScanCache.invalidateAll();
+    }
+    activeConversationIdentityKey = identityKey;
+    activeConversationRoot = health.root;
+    streaming = health.messages.some(message => message.dataset.messageStreaming === "true");
+    publishNavigationSnapshot(conversationChanged || rootChanged, health);
     renderQuickActionUi(health.root, health.messages, streaming);
-    markState("ACTIVE");
-    closeBootstrap();
-    return;
-  }
-  renderQuickActionUi(health.root, health.messages, streaming);
-  if (!extensionSettings.safeCollapseEnabled) {
-    session?.dispose();
+    if (!extensionSettings.safeCollapseEnabled) {
+      session?.dispose();
+      session = null;
+      markState("ACTIVE");
+      closeBootstrap();
+      return;
+    }
+    if (lifecycle.isRestoreLatched(identity)) {
+      closeBootstrap();
+      return;
+    }
+    if (session?.controls.some(control => control.host.isConnected)) {
+      updateVisibleRestoreCount();
+      closeBootstrap();
+      return;
+    }
     session = null;
-    markState("ACTIVE");
+    const index = conversationScanCache.get(health.root, health.messages, { assumeCurrentStructure: true });
+    if (!index.ok) {
+      showFailOpenStatus();
+      markState("FAIL_OPEN_SELECTOR_UNHEALTHY");
+      closeBootstrap();
+      return;
+    }
+    const targets = collapsibleMessages(
+      index.messages,
+      extensionSettings.retainedMessages,
+      extensionSettings.collapseThreshold,
+      currentPinnedMessageIds(),
+    );
+    if (targets.length === 0) {
+      markState("ACTIVE");
+      closeBootstrap();
+      return;
+    }
     closeBootstrap();
-    return;
-  }
-  if (lifecycle.isRestoreLatched(identity)) {
-    closeBootstrap();
-    return;
-  }
-  if (session?.controls.some(control => control.host.isConnected)) {
+    if (benchmarkRun?.condition === "retained_40_current_strategy") benchmarkRun.recorder.startPhase("initial_collapse");
+    session = collapseMessages(document, targets, () => {
+      lifecycle.latchRestore(identity);
+      markState("RESTORED");
+    });
     updateVisibleRestoreCount();
-    closeBootstrap();
-    return;
+    if (benchmarkRun?.condition === "retained_40_current_strategy") benchmarkRun.recorder.endPhase("initial_collapse");
+    if (!session) showFailOpenStatus();
+    markState(session ? "ACTIVE" : "FAIL_OPEN_NO_SAFE_FOCUS_TARGET");
+  } finally {
+    lastReconcileDurationMs = performance.now() - startedAt;
+    observerWorkTotalMs += lastReconcileDurationMs;
+    publishPerformanceSnapshot(streaming);
   }
-  session = null;
-  const index = buildMessageIndex(health.messages);
-  if (!index.ok) {
-    showFailOpenStatus();
-    markState("FAIL_OPEN_SELECTOR_UNHEALTHY");
-    closeBootstrap();
-    return;
-  }
-  const targets = collapsibleMessages(
-    index.messages,
-    extensionSettings.retainedMessages,
-    extensionSettings.collapseThreshold,
-    currentPinnedMessageIds(),
-  );
-  if (targets.length === 0) {
-    markState("ACTIVE");
-    closeBootstrap();
-    return;
-  }
-  closeBootstrap();
-  if (benchmarkRun?.condition === "retained_40_current_strategy") benchmarkRun.recorder.startPhase("initial_collapse");
-  session = collapseMessages(document, targets, () => {
-    lifecycle.latchRestore(identity);
-    markState("RESTORED");
-  });
-  updateVisibleRestoreCount();
-  if (benchmarkRun?.condition === "retained_40_current_strategy") benchmarkRun.recorder.endPhase("initial_collapse");
-  if (!session) showFailOpenStatus();
-  markState(session ? "ACTIVE" : "FAIL_OPEN_NO_SAFE_FOCUS_TARGET");
-  lastReconcileDurationMs = performance.now() - startedAt;
-  observerWorkTotalMs += lastReconcileDurationMs;
 }
 
 function schedule(): void {
@@ -847,6 +1036,11 @@ function containsReadableText(node: Node): boolean {
   return Boolean(node.textContent?.replace(/\s+/g, " ").trim());
 }
 
+function containsMessageStructure(node: Node): boolean {
+  if (!(node instanceof Element)) return false;
+  return node.matches(SELECTORS.message) || Boolean(node.querySelector(SELECTORS.message));
+}
+
 function mutationAffectsConversation(record: MutationRecord): boolean {
   const target = record.target instanceof Element ? record.target : record.target.parentElement;
   if (isExtensionOwnedNode(target)) return false;
@@ -854,8 +1048,10 @@ function mutationAffectsConversation(record: MutationRecord): boolean {
   if (record.type === "attributes") {
     if (record.attributeName === COLLAPSED_ATTRIBUTE) return false;
     if (record.attributeName === "data-message-streaming") {
+      conversationScanCache.invalidateDerived();
       return !extensionSettings.skipWhileStreaming || target?.getAttribute("data-message-streaming") !== "true";
     }
+    if (record.attributeName === "data-message-id") conversationScanCache.invalidateAll();
     return record.attributeName === "data-message-id";
   }
 
@@ -863,8 +1059,10 @@ function mutationAffectsConversation(record: MutationRecord): boolean {
 
   if (target?.closest?.(SELECTORS.message)) {
     if (record.type === "characterData") return true;
+    if ([...record.addedNodes, ...record.removedNodes].some(containsMessageStructure)) conversationScanCache.invalidateAll();
     return [...record.addedNodes, ...record.removedNodes].some(containsReadableText);
   }
+  if ([...record.addedNodes, ...record.removedNodes].some(containsMessageStructure)) conversationScanCache.invalidateAll();
   return [...record.addedNodes, ...record.removedNodes].some(containsConversationBoundary);
 }
 
@@ -893,6 +1091,7 @@ function setConversationObserver(root: HTMLElement | null): void {
 
 function connect(): void {
   if (observer || routeObserverCleanup || document.hidden || !runtimeEnabled()) return;
+  ensureFloatingLogo();
   rootDiscoveryObserver = new MutationObserver(records => {
     const relevant = records.some(record =>
       [...record.addedNodes, ...record.removedNodes].some(containsConversationBoundary),
@@ -916,6 +1115,7 @@ function connect(): void {
   rootDiscoveryObserver.observe(discoveryTarget, { childList: true });
   setConversationObserver(document.querySelector<HTMLElement>(SELECTORS.conversationRoot));
   routeObserverCleanup = createRouteObserver(window, () => {
+    ensureFloatingLogo();
     scheduleNavigationRefresh();
     schedule();
   });
@@ -924,6 +1124,7 @@ function connect(): void {
 }
 
 function disconnect(): void {
+  setPanelLifecycleState("UNKNOWN");
   observer?.disconnect();
   observer = null;
   rootDiscoveryObserver?.disconnect();
@@ -931,6 +1132,7 @@ function disconnect(): void {
   routeObserverCleanup?.();
   routeObserverCleanup = null;
   activeConversationRoot = null;
+  conversationScanCache.invalidateAll();
   if (debounceHandle !== null) {
     clearTimeout(debounceHandle);
     debounceHandle = null;
@@ -943,6 +1145,11 @@ function disconnect(): void {
     clearTimeout(navigationRefreshHandle);
     navigationRefreshHandle = null;
   }
+  if (performanceSendTimer !== null) {
+    window.clearTimeout(performanceSendTimer);
+    performanceSendTimer = null;
+  }
+  pendingPerformanceSnapshot = null;
   quickActionUi?.dispose();
   quickActionUi = null;
   quickActionUiRoot = null;
@@ -988,6 +1195,12 @@ if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
       });
       return false;
     }
+    if (message.type === "PANEL_REQUEST_PERFORMANCE") {
+      const health = inspectSelectorHealth(document);
+      const streaming = health.messages.some(candidate => candidate.dataset.messageStreaming === "true");
+      sendResponse({ type: "PERFORMANCE_SNAPSHOT", snapshot: currentPerformanceSnapshot(streaming) });
+      return false;
+    }
     if (message.type === "NAVIGATE_TO_MESSAGE") {
       sendResponse({ ok: navigateToMessage(message.messageId), requestId: message.requestId });
       return false;
@@ -1027,7 +1240,7 @@ if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
       return false;
     }
     if (message.type === "PANEL_VISIBILITY_CHANGED") {
-      floatingLogo?.setPanelOpen(message.open);
+      applyConfirmedPanelVisibility(message.open, message.generation);
       return false;
     }
     if (message.type === "PIN_CHANGED") {
@@ -1084,6 +1297,8 @@ document.addEventListener("visibilitychange", () => {
     disconnect();
   } else {
     if (!runtimeEnabled()) return;
+    setPanelLifecycleState("UNKNOWN");
+    ensureFloatingLogo();
     connect();
     reconcile();
   }
@@ -1097,8 +1312,9 @@ window.addEventListener("pagehide", event => {
 });
 
 window.addEventListener("pageshow", event => {
-  if (!event.persisted) return;
   if (!runtimeEnabled()) return;
+  setPanelLifecycleState("UNKNOWN");
+  ensureFloatingLogo();
   connect();
   reconcile();
 });
@@ -1113,6 +1329,8 @@ if (typeof chrome !== "undefined" && chrome.storage?.onChanged) {
       disconnect();
       return;
       }
+      setPanelLifecycleState("UNKNOWN");
+      ensureFloatingLogo();
       connect();
       schedule();
     });

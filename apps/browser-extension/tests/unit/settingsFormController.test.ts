@@ -6,6 +6,10 @@ import { readSettingsDrawer, renderSettingsDrawer } from "../../src/ui/settingsF
 describe("settings drawer controller", () => {
   it("renders and reads shared performance and toolbar settings", () => {
     const document = new JSDOM(`<form>
+      <input name="performanceProfile" type="radio" value="eco" />
+      <input name="performanceProfile" type="radio" value="balanced" />
+      <input name="performanceProfile" type="radio" value="responsive" />
+      <input name="performanceProfile" type="radio" value="custom" />
       <input name="retainedMessages" />
       <input name="collapseThreshold" />
       <input name="mutationDebounceMs" />
@@ -16,11 +20,12 @@ describe("settings drawer controller", () => {
       <input name="composerToolbarCollapsed" type="checkbox" />
     </form>`).window.document;
     const form = document.querySelector<HTMLFormElement>("form")!;
-    const settings = createSettingsDefaults({ retainedMessages: 40, quickActionToolbarCollapse: { reply: true, composer: false } });
+    const settings = createSettingsDefaults({ performanceProfile: "custom", retainedMessages: 40, quickActionToolbarCollapse: { reply: true, composer: false } });
 
     renderSettingsDrawer(form, settings);
     expect((form.elements.namedItem("retainedMessages") as HTMLInputElement).value).toBe("40");
     expect((form.elements.namedItem("replyToolbarCollapsed") as HTMLInputElement).checked).toBe(true);
+    expect((form.querySelector('input[name="performanceProfile"][value="custom"]') as HTMLInputElement).checked).toBe(true);
 
     (form.elements.namedItem("retainedMessages") as HTMLInputElement).value = "25";
     (form.elements.namedItem("composerToolbarCollapsed") as HTMLInputElement).checked = true;

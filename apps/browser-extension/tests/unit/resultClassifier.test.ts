@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { classifyGate2Benchmark, classifyMeasurementRelock } from "../../src/benchmark/resultClassifier.js";
+import {
+  classifyGate2Benchmark,
+  classifyMeasurementRelock,
+  isMaterialPhaseRegression,
+} from "../../src/benchmark/resultClassifier.js";
 
 describe("Gate 2 benchmark classifier", () => {
   it("passes only when safety, restore, targets, and directional consistency pass", () => {
@@ -83,5 +87,65 @@ describe("measurement relock classifier", () => {
       publicationReadiness: "BLOCKED",
       reasons: ["phase_guardrail_regression:bootstrap:runTaskTotalMs"],
     });
+  });
+
+  it("does not fail publication on a sub-millisecond percentage spike", () => {
+    expect(isMaterialPhaseRegression({
+      phase: "steady_state_scroll",
+      metric: "runTaskTotalMs",
+      controlMedian: 0.12,
+      candidateMedian: 0.96,
+      regressionPercent: 700,
+    })).toBe(false);
+
+    expect(classifyMeasurementRelock({
+      runValidity: "PASS",
+      ciLowerBoundMs: 55,
+      nonNegativeBlocks: 10,
+      totalBlocks: 10,
+      comparablePhaseGuardrails: [{
+        phase: "steady_state_scroll",
+        metric: "runTaskTotalMs",
+        controlMedian: 0.12,
+        candidateMedian: 0.96,
+        regressionPercent: 700,
+      }],
+      closeoutIntegrity: "PASS",
+    })).toMatchObject({
+      phaseGuardrailResult: "PASS",
+      strategyClassification: "PASS",
+      publicationReadiness: "READY",
+      reasons: [],
+    });
+  });
+
+  it("still fails a percentage regression when the absolute delta is material", () => {
+    expect(isMaterialPhaseRegression({
+      phase: "bootstrap",
+      metric: "layoutTotalMs",
+      controlMedian: 2,
+      candidateMedian: 3.1,
+      regressionPercent: 55,
+    })).toBe(true);
+  });
+
+  it("treats a new long task as material even when the count delta is exactly one", () => {
+    expect(isMaterialPhaseRegression({
+      phase: "steady_state_input",
+      metric: "longTaskCount",
+      controlMedian: 0,
+      candidateMedian: 1,
+      regressionPercent: Number.POSITIVE_INFINITY,
+    })).toBe(true);
+  });
+
+  it("does not fail when long-task counts remain equal at zero", () => {
+    expect(isMaterialPhaseRegression({
+      phase: "steady_state_input",
+      metric: "longTaskCount",
+      controlMedian: 0,
+      candidateMedian: 0,
+      regressionPercent: 0,
+    })).toBe(false);
   });
 });

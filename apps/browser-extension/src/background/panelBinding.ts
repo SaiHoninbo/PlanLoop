@@ -4,31 +4,64 @@ export const SIDE_PANEL_PATH = "sidepanel.html";
 
 export interface PanelToggleState {
   isOpen(tabId: number): boolean;
-  beginToggle(tabId: number): boolean;
+  isTogglePending(tabId: number): boolean;
+  toggleTarget(tabId: number): boolean | undefined;
+  lifecycleGeneration(tabId: number): number;
+  ownsLifecycle(tabId: number, generation: number): boolean;
+  beginToggle(tabId: number, targetOpen: boolean): boolean;
   finishToggle(tabId: number, open: boolean): void;
   cancelToggle(tabId: number): void;
-  markOpened(tabId: number): void;
+  markOpened(tabId: number): number;
   markClosed(tabId: number): void;
 }
 
 export function createPanelToggleState(initialOpenTabs: Iterable<number> = []): PanelToggleState {
   const openTabs = new Set(initialOpenTabs);
   const pendingTabs = new Set<number>();
+  const pendingTargets = new Map<number, boolean>();
+  const lifecycleGenerations = new Map<number, number>();
+  for (const tabId of openTabs) lifecycleGenerations.set(tabId, 1);
   return {
     isOpen: tabId => openTabs.has(tabId),
-    beginToggle: tabId => {
+    isTogglePending: tabId => pendingTabs.has(tabId),
+    toggleTarget: tabId => pendingTargets.get(tabId),
+    lifecycleGeneration: tabId => lifecycleGenerations.get(tabId) ?? 0,
+    ownsLifecycle: (tabId, generation) => lifecycleGenerations.get(tabId) === generation,
+    beginToggle: (tabId, targetOpen) => {
       if (pendingTabs.has(tabId)) return false;
       pendingTabs.add(tabId);
+      pendingTargets.set(tabId, targetOpen);
       return true;
     },
     finishToggle: (tabId, open) => {
       pendingTabs.delete(tabId);
-      if (open) openTabs.add(tabId);
-      else openTabs.delete(tabId);
+      pendingTargets.delete(tabId);
+      if (open) {
+        const currentGeneration = lifecycleGenerations.get(tabId) ?? 0;
+        if (!openTabs.has(tabId)) lifecycleGenerations.set(tabId, currentGeneration + 1);
+        openTabs.add(tabId);
+      } else {
+        if (openTabs.delete(tabId)) {
+          const currentGeneration = lifecycleGenerations.get(tabId) ?? 0;
+          lifecycleGenerations.set(tabId, currentGeneration + 1);
+        }
+      }
     },
-    cancelToggle: tabId => { pendingTabs.delete(tabId); },
-    markOpened: tabId => { openTabs.add(tabId); },
-    markClosed: tabId => { openTabs.delete(tabId); },
+    cancelToggle: tabId => {
+      pendingTabs.delete(tabId);
+      pendingTargets.delete(tabId);
+    },
+    markOpened: tabId => {
+      const currentGeneration = lifecycleGenerations.get(tabId) ?? 0;
+      if (!openTabs.has(tabId)) lifecycleGenerations.set(tabId, currentGeneration + 1);
+      openTabs.add(tabId);
+      return lifecycleGenerations.get(tabId) ?? 1;
+    },
+    markClosed: tabId => {
+      if (!openTabs.delete(tabId)) return;
+      const currentGeneration = lifecycleGenerations.get(tabId) ?? 0;
+      lifecycleGenerations.set(tabId, currentGeneration + 1);
+    },
   };
 }
 
@@ -49,11 +82,11 @@ export function createPanelToggleController(
   return async tab => {
     if (typeof tab.id !== "number") return { ok: false, code: "TAB_UNAVAILABLE", message: "找不到目前 ChatGPT 分頁。" };
     if (actionRoute(tab.url) !== "side_panel") return { ok: false, code: "UNSUPPORTED_PAGE", message: "目前分頁不是支援的 ChatGPT 頁面。" };
-    if (!state.beginToggle(tab.id)) {
+    const nextOpen = !state.isOpen(tab.id);
+    if (!state.beginToggle(tab.id, nextOpen)) {
       return { ok: false, code: "TOGGLE_IN_FLIGHT", message: "正在處理 PlanLoop 面板，請稍候。" };
     }
 
-    const nextOpen = !state.isOpen(tab.id);
     try {
       if (nextOpen) await api.open(tab.id);
       else await api.close(tab.id);

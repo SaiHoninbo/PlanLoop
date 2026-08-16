@@ -7,6 +7,7 @@ import {
 import type { ExtensionSettings } from "./settingsSchema.js";
 
 export const DEFAULT_SETTINGS: ExtensionSettings = {
+  performanceProfile: "balanced",
   safeCollapseEnabled: true,
   retainedMessages: 20,
   collapseThreshold: 21,

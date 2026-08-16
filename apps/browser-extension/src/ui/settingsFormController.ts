@@ -6,6 +6,11 @@ import {
 } from "../shared/quickActions.js";
 import type { ExtensionSettings } from "../shared/settingsSchema.js";
 import { QUICK_ACTION_PROMPT_HELP } from "./quickActionEditor.js";
+import {
+  inferPerformanceProfile,
+  PERFORMANCE_PROFILE_VALUES,
+  type PerformanceProfile,
+} from "../shared/performanceProfiles.js";
 
 const numberFields = ["retainedMessages", "collapseThreshold", "mutationDebounceMs", "pinnedPreviewLength"] as const;
 const booleanFields = ["skipWhileStreaming", "safeCollapseEnabled", "diagnosticsEnabled", "replyToolbarCollapsed", "composerToolbarCollapsed"] as const;
@@ -115,8 +120,25 @@ export function renderSettingsDrawer(form: HTMLFormElement, settings: ExtensionS
     const element = inputElement(input);
     if (element) element.checked = values[id];
   }
+  const selectedProfile = form.querySelector<HTMLInputElement>(`input[name="performanceProfile"][value="${settings.performanceProfile}"]`);
+  if (selectedProfile) selectedProfile.checked = true;
   const quickActions = settings.quickActions.map(action => ({ ...action }));
   renderQuickActionEditors(form, quickActions);
+}
+
+export function applyPerformanceProfileToForm(form: HTMLFormElement, profile: Exclude<PerformanceProfile, "custom">): void {
+  const values = PERFORMANCE_PROFILE_VALUES[profile];
+  for (const key of ["retainedMessages", "collapseThreshold", "mutationDebounceMs"] as const) {
+    const element = inputElement(form.elements.namedItem(key));
+    if (element) element.value = String(values[key]);
+  }
+  const streaming = inputElement(form.elements.namedItem("skipWhileStreaming"));
+  if (streaming) streaming.checked = values.skipWhileStreaming;
+}
+
+export function markPerformanceProfileCustom(form: HTMLFormElement): void {
+  const custom = form.querySelector<HTMLInputElement>('input[name="performanceProfile"][value="custom"]');
+  if (custom) custom.checked = true;
 }
 
 export function readSettingsDrawer(form: HTMLFormElement, current: ExtensionSettings): Record<string, unknown> {
@@ -142,7 +164,15 @@ export function readSettingsDrawer(form: HTMLFormElement, current: ExtensionSett
   if (collapseThreshold < 0 || collapseThreshold > 1000) throw new Error("折疊門檻必須介於 0 到 1000。");
   if (mutationDebounceMs < 0 || mutationDebounceMs > 5000) throw new Error("DOM 延遲必須介於 0 到 5000 毫秒。");
   if (pinnedPreviewLength < 40 || pinnedPreviewLength > 300) throw new Error("稍後查看預覽長度必須介於 40 到 300。");
+  const selectedProfile = form.querySelector<HTMLInputElement>('input[name="performanceProfile"]:checked')?.value;
+  const inferredProfile = inferPerformanceProfile({
+    retainedMessages,
+    collapseThreshold,
+    mutationDebounceMs,
+    skipWhileStreaming: checked("skipWhileStreaming"),
+  });
   return {
+    performanceProfile: selectedProfile === "custom" || inferredProfile === "custom" ? "custom" : inferredProfile,
     safeCollapseEnabled: checked("safeCollapseEnabled"),
     retainedMessages,
     collapseThreshold,

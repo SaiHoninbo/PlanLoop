@@ -86,6 +86,46 @@ test("pastes clipboard text with line breaks and sends through a delayed native 
   await expect(page.locator("body")).toHaveAttribute("data-clipboard-send-count", "1");
 });
 
+test("renders the fixed clipboard action after configured quick actions", async ({ loadFixture }) => {
+  const page = await loadFixture("long-300plus.html", "/c/quick-actions-clipboard");
+  const clipboardGroup = page.locator('[data-planloop-clipboard-action="true"]');
+
+  await expect(clipboardGroup).toHaveCount(1);
+  await expect(clipboardGroup.locator("[data-planloop-clipboard-main='true']")).toHaveText("貼上剪貼簿");
+  await expect(clipboardGroup.locator("[data-planloop-clipboard-mode='send']")).toHaveText("↵");
+});
+
+test("pastes clipboard text with line breaks and sends through a delayed native send button", async ({ loadFixture }) => {
+  const page = await loadFixture("long-300plus.html", "/c/quick-actions-clipboard-send");
+  await page.context().grantPermissions(["clipboard-read", "clipboard-write"], { origin: "https://chatgpt.com" });
+  await page.evaluate(async () => {
+    await navigator.clipboard.writeText("第一行\n第二行");
+    const hidden = document.createElement("button");
+    hidden.type = "button";
+    hidden.setAttribute("aria-label", "傳送訊息");
+    hidden.style.display = "none";
+    document.body.append(hidden);
+    const send = document.createElement("button");
+    send.type = "button";
+    send.setAttribute("aria-label", "傳送訊息");
+    send.disabled = true;
+    send.addEventListener("click", () => {
+      document.body.dataset.clipboardSent = "true";
+      document.body.dataset.clipboardSendCount = String(Number(document.body.dataset.clipboardSendCount ?? "0") + 1);
+    });
+    document.querySelector("main")?.append(hidden, send);
+    window.setTimeout(() => { send.disabled = false; }, 75);
+  });
+
+  const composer = page.locator("textarea[aria-label='Message']");
+  await composer.focus();
+  const clipboardGroup = page.locator('[data-planloop-clipboard-action="true"]');
+  await clipboardGroup.locator("[data-planloop-clipboard-mode='send']").click();
+  await expect(composer).toHaveValue("第一行\n第二行");
+  await expect(page.locator("body")).toHaveAttribute("data-clipboard-sent", "true");
+  await expect(page.locator("body")).toHaveAttribute("data-clipboard-send-count", "1");
+});
+
 test("renders the input quick-action toolbar without a divider line", async ({ loadFixture }) => {
   const page = await loadFixture("long-300plus.html", "/c/quick-actions-no-divider");
   const composerPanel = page.locator('[data-planloop-quick-action-location="composer"]');
@@ -205,7 +245,7 @@ test("inserts and sends once with the direct ↵ control", async ({ loadFixture 
     button.type = "button";
     button.setAttribute("aria-label", "傳送訊息");
     button.addEventListener("click", () => { document.body.dataset.quickActionSent = "true"; });
-    document.body.append(button);
+    document.querySelector("main")?.append(button);
   });
 
   const composer = page.locator("textarea[aria-label='Message']");

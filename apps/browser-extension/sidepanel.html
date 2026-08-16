@@ -171,6 +171,54 @@
       <form id="sidepanel-settings-form" class="settings-surface" hidden>
         <h2 id="performance-heading" tabindex="-1">效能設定</h2>
         <section id="settings-panel" class="panel-tab-panel settings-panel" role="tabpanel" aria-labelledby="settings-tab">
+          <section class="setting-group performance-profile-group">
+            <h2>效能模式</h2>
+            <p class="section-note">快速套用長對話的資源與反應速度設定；手動改數值會切換為自訂。</p>
+            <div class="performance-profile-options" role="radiogroup" aria-label="效能模式">
+              <label><input type="radio" name="performanceProfile" value="eco" /> <span>省資源</span></label>
+              <label><input type="radio" name="performanceProfile" value="balanced" /> <span>平衡</span></label>
+              <label><input type="radio" name="performanceProfile" value="responsive" /> <span>快速</span></label>
+              <label><input type="radio" name="performanceProfile" value="custom" /> <span>自訂</span></label>
+            </div>
+          </section>
+          <section class="setting-group performance-status-group">
+            <h2>即時效能</h2>
+            <p id="performance-status-disclaimer" class="performance-status-disclaimer">這些數據反映擴充功能處理頁面的效率，不是 ChatGPT 回覆速度。</p>
+            <dl id="performance-status-card" class="performance-status-card" data-state="unavailable" aria-describedby="performance-status-disclaimer">
+              <div class="performance-status-metric" data-performance-metric="profile">
+                <dt>效能策略</dt>
+                <dd aria-describedby="performance-profile-description"><span id="performance-profile-value">—</span><small id="performance-profile-description">控制擴充功能更新頻率與資源使用。</small></dd>
+              </div>
+              <div class="performance-status-metric" data-performance-metric="messageCount">
+                <dt>目前對話訊息</dt>
+                <dd aria-describedby="performance-message-count-description"><span id="performance-message-count">—</span><small id="performance-message-count-description">目前對話中偵測到的訊息數。</small></dd>
+              </div>
+              <div class="performance-status-metric" data-performance-metric="collapsedCount">
+                <dt>已自動收起</dt>
+                <dd aria-describedby="performance-collapsed-count-description"><span id="performance-collapsed-count">—</span><small id="performance-collapsed-count-description">為減少畫面負擔而自動收起的舊訊息數。</small></dd>
+              </div>
+              <div class="performance-status-metric" data-performance-metric="observerCallbackCount">
+                <dt>變更偵測次數（Observer callbacks）</dt>
+                <dd aria-describedby="performance-observer-count-description"><span id="performance-observer-count">—</span><small id="performance-observer-count-description">頁面變動被擴充功能偵測到的次數，不是錯誤次數。</small></dd>
+              </div>
+              <div class="performance-status-metric" data-performance-metric="lastReconcileMs">
+                <dt>最近處理耗時（reconcile）</dt>
+                <dd aria-describedby="performance-reconcile-description"><span id="performance-reconcile-ms">—</span> <span class="performance-metric-unit">毫秒（ms）</span><small id="performance-reconcile-description">最近一次整理與更新頁面的處理時間。</small></dd>
+              </div>
+              <div class="performance-status-metric" data-performance-metric="observerWorkTotalMs">
+                <dt>累計處理時間（Observer work）</dt>
+                <dd aria-describedby="performance-observer-work-description"><span id="performance-observer-work-ms">—</span> <span class="performance-metric-unit">毫秒（ms）</span><small id="performance-observer-work-description">擴充功能目前花在頁面變更處理上的累計時間。</small></dd>
+              </div>
+              <div class="performance-status-metric" data-performance-metric="streaming">
+                <dt>回覆狀態</dt>
+                <dd id="performance-streaming-state" role="status" aria-live="polite" aria-atomic="true" aria-describedby="performance-streaming-description"><span class="performance-live-indicator"><span class="performance-live-dot" aria-hidden="true"></span><span class="performance-streaming-label">—</span></span><small id="performance-streaming-description">目前 ChatGPT 回覆是否仍在產生。</small></dd>
+              </div>
+              <div class="performance-status-metric" data-performance-metric="updatedAt">
+                <dt>最後更新</dt>
+                <dd aria-describedby="performance-updated-at-description"><span id="performance-updated-at">—</span><small id="performance-updated-at-description">這張卡片資料最後更新的時間。</small></dd>
+              </div>
+            </dl>
+          </section>
           <section class="setting-group">
             <h2>折疊範圍</h2>
             <label class="setting-row">

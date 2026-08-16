@@ -2,7 +2,8 @@
 
 ## Adopted Gate 2 Baseline
 
-The canonical companion repository is `/Users/md/Antigravity MD/PlanLoopExtension`.
+The canonical browser-extension source is
+`/Users/md/Antigravity MD/PlanLoop/apps/browser-extension`.
 The current Gate 2 execution baseline is the existing PASS run:
 
 ```yaml
@@ -129,10 +130,15 @@ a hard phase guardrail failure.
 PASS:
   - bootstrap CI lower bound is at or above zero
   - retained_40_current_strategy is not worse in at least 8 of 10 paired blocks
-  - no comparable phase metric regresses by more than 10 percent
+  - no comparable timing metric has both:
+      - a regression greater than 10 percent; and
+      - an absolute candidate-minus-control median delta greater than 1 ms
+  - `longTaskCount` has no positive candidate-minus-control median increase
 
 FAIL:
-  - any comparable phase metric regresses by more than 10 percent
+  - any comparable timing metric exceeds both the 10 percent regression limit
+    and the 1 ms absolute noise floor
+  - or `longTaskCount` has a positive candidate-minus-control median increase
   - stable page-side regression of at least 10 percent with at least 6 of 10
     paired blocks worse
   - or negative bootstrap CI with a majority of paired blocks worse
@@ -145,6 +151,14 @@ Comparable guardrail phases are `bootstrap`, `steady_state_input`, and
 `steady_state_scroll`. Candidate-only `initial_collapse` and `restore` are
 reported separately and do not trigger a control-relative guardrail by
 themselves.
+
+The absolute 1 ms floor applies only to duration/timing metrics. It prevents a
+very small denominator from turning sub-millisecond measurement jitter into a
+publication failure. `longTaskCount` is a discrete count, so any positive
+candidate-minus-control median increase is material once its regression
+percentage is above the limit; it does not use an ms floor. Candidate-only
+`initial_collapse` and `restore` costs remain reported separately and are not
+erased by this rule.
 
 The relock writes `summary.json` plus `closeout-integrity.json`. The closeout
 artifact binds the source fingerprint, build hashes, marker smoke, final run,

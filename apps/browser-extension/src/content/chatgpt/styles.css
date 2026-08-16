@@ -1,3 +1,9 @@
+@property --planloop-floating-logo-border-angle {
+  syntax: "<angle>";
+  inherits: false;
+  initial-value: 44deg;
+}
+
 [data-planloop-companion-collapsed-v1="true"] {
   display: none !important;
 }
@@ -218,6 +224,37 @@
   opacity: .45;
 }
 
+[data-planloop-clipboard-action="true"] {
+  background: color-mix(in srgb, #fecdd3 52%, Canvas);
+  border: 1px solid color-mix(in srgb, #fb7185 42%, transparent);
+}
+
+[data-planloop-clipboard-action="true"] .planloop-quick-action-main,
+[data-planloop-clipboard-action="true"] .planloop-quick-action-mode {
+  color: #9f1239 !important;
+}
+
+[data-planloop-clipboard-action="true"] .planloop-quick-action-main:hover,
+[data-planloop-clipboard-action="true"] .planloop-quick-action-mode:hover {
+  background: color-mix(in srgb, #fda4af 45%, transparent);
+}
+
+[data-planloop-clipboard-action="true"] .planloop-quick-action-main:active,
+[data-planloop-clipboard-action="true"] .planloop-quick-action-mode:active {
+  background: color-mix(in srgb, #fb7185 35%, transparent);
+}
+
+[data-planloop-clipboard-action="true"] button:focus-visible {
+  outline: 2px solid #fb7185;
+  outline-offset: -2px;
+  box-shadow: 0 0 0 3px rgb(251 113 133 / 24%);
+}
+
+[data-planloop-clipboard-action="true"] button:disabled {
+  cursor: not-allowed;
+  opacity: .5;
+}
+
 
 [data-planloop-quick-actions="true"] button:focus-visible {
   outline: 2px solid var(--planloop-accent);
@@ -415,6 +452,29 @@
   will-change: transform;
 }
 
+[data-planloop-floating-logo]::before {
+  position: absolute;
+  z-index: 1;
+  inset: -3px;
+  padding: 2px;
+  border-radius: inherit;
+  background: conic-gradient(
+    from var(--planloop-floating-logo-border-angle),
+    transparent 0deg 282deg,
+    #8b5cf6 292deg,
+    #ec4899 316deg,
+    #06b6d4 340deg,
+    transparent 350deg 360deg
+  );
+  content: "";
+  pointer-events: none;
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  animation: planloop-floating-logo-border-orbit 6s linear infinite;
+  will-change: opacity;
+}
+
 [data-planloop-floating-logo] .planloop-floating-logo__icon {
   position: absolute;
   z-index: 2;
@@ -430,6 +490,7 @@
   background-size: 96px 96px;
   overflow: visible;
   pointer-events: none;
+  display: none;
 }
 
 [data-planloop-floating-logo] .planloop-floating-logo__center {
@@ -509,6 +570,31 @@
   }
 }
 
+@keyframes planloop-floating-logo-border-orbit {
+  0% {
+    --planloop-floating-logo-border-angle: 44deg;
+    opacity: .35;
+  }
+
+  24% {
+    opacity: .68;
+  }
+
+  50% {
+    --planloop-floating-logo-border-angle: 224deg;
+    opacity: .42;
+  }
+
+  76% {
+    opacity: .68;
+  }
+
+  100% {
+    --planloop-floating-logo-border-angle: 404deg;
+    opacity: .35;
+  }
+}
+
 [data-planloop-floating-logo][data-planloop-panel-open="true"] {
   box-shadow: none;
 }
@@ -536,5 +622,12 @@
   [data-planloop-floating-logo] {
     animation: none;
     transition: none;
+  }
+
+  [data-planloop-floating-logo]::before {
+    --planloop-floating-logo-border-angle: 44deg;
+    animation: none;
+    transform: none;
+    will-change: auto;
   }
 }

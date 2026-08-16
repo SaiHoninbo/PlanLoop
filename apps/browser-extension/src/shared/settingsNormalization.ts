@@ -6,6 +6,12 @@ import {
 } from "./quickActions.js";
 import { createSettingsDefaults } from "./settingsDefaults.js";
 import type { ExtensionSettings, ExtensionSettingsInput } from "./settingsSchema.js";
+import {
+  inferPerformanceProfile,
+  matchesPerformanceProfile,
+  normalizePerformanceProfile,
+  type PerformanceProfileValues,
+} from "./performanceProfiles.js";
 
 function numberSetting(value: unknown, fallback: number, minimum: number, maximum: number): number {
   if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
@@ -25,12 +31,28 @@ export function normalizeExtensionSettings(
   defaults: ExtensionSettings = createSettingsDefaults(),
 ): ExtensionSettings {
   const legacyClickMode = normalizeQuickActionClickMode(input.quickActionClickMode);
-  return {
-    safeCollapseEnabled: booleanSetting(input.safeCollapseEnabled, defaults.safeCollapseEnabled),
+  const profileValues: PerformanceProfileValues = {
     retainedMessages: numberSetting(input.retainedMessages, defaults.retainedMessages, 0, 200),
     collapseThreshold: numberSetting(input.collapseThreshold, defaults.collapseThreshold, 0, 1000),
     mutationDebounceMs: numberSetting(input.mutationDebounceMs, defaults.mutationDebounceMs, 0, 5000),
     skipWhileStreaming: booleanSetting(input.skipWhileStreaming, defaults.skipWhileStreaming),
+  };
+  const hasProfile = Object.prototype.hasOwnProperty.call(input, "performanceProfile");
+  const explicitProfile = normalizePerformanceProfile(input.performanceProfile);
+  const performanceProfile = !hasProfile
+    ? inferPerformanceProfile(profileValues)
+    : explicitProfile === undefined
+      ? "custom"
+      : explicitProfile === "custom"
+        ? "custom"
+        : matchesPerformanceProfile(profileValues, explicitProfile) ? explicitProfile : "custom";
+  return {
+    performanceProfile,
+    safeCollapseEnabled: booleanSetting(input.safeCollapseEnabled, defaults.safeCollapseEnabled),
+    retainedMessages: profileValues.retainedMessages,
+    collapseThreshold: profileValues.collapseThreshold,
+    mutationDebounceMs: profileValues.mutationDebounceMs,
+    skipWhileStreaming: profileValues.skipWhileStreaming,
     diagnosticsEnabled: booleanSetting(input.diagnosticsEnabled, defaults.diagnosticsEnabled),
     buildId: stringSetting(input.buildId, defaults.buildId),
     quickActions: normalizeQuickActions(input.quickActions, defaults.quickActions, legacyClickMode),

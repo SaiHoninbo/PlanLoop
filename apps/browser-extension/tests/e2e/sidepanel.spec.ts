@@ -69,11 +69,407 @@ test("keeps conversation, performance settings, and quick actions in one tabbed 
   await expect(panel.locator("#sidepanel-settings-form")).toBeVisible();
   await expect(panel.locator("#settings-panel")).toBeVisible();
   await expect(panel.locator("#retainedMessages")).toHaveValue("20");
+  await expect(panel.locator('input[name="performanceProfile"][value="balanced"]')).toBeChecked();
+  await expect(panel.locator("#performance-status-card")).toHaveAttribute("data-state", "ready");
+  await panel.locator('input[name="performanceProfile"][value="eco"]').check();
+  await expect(panel.locator("#retainedMessages")).toHaveValue("12");
+  await expect(panel.locator("#mutationDebounceMs")).toHaveValue("700");
 
   await panel.locator("#quick-actions-tab").click();
   await expect(panel.locator("#settings-panel")).toBeHidden();
   await expect(panel.locator("#quick-actions-panel")).toBeVisible();
   await expect(panel.locator("#sidepanel-quick-actions-list .quick-action-editor")).toHaveCount(13);
+  await panel.close();
+});
+
+test("keeps the performance card open and explains its existing metrics", async ({ extensionContext, loadFixture }) => {
+  await loadFixture("short.html", "/c/sidepanel-performance-readability");
+  const worker = extensionContext.serviceWorkers()[0] ?? await extensionContext.waitForEvent("serviceworker");
+  const extensionId = new URL(worker.url()).hostname;
+  const panel = await extensionContext.newPage();
+  await panel.goto(`chrome-extension://${extensionId}/sidepanel.html`);
+  await panel.locator("#settings-tab").click();
+
+  const card = panel.locator("#performance-status-card");
+  await expect(card).toBeVisible();
+  await expect(card.locator("details, summary")).toHaveCount(0);
+  await expect(panel.locator("#performance-status-disclaimer")).toHaveText("這些數據反映擴充功能處理頁面的效率，不是 ChatGPT 回覆速度。");
+  await expect(card.locator("dt")).toHaveText([
+    "效能策略",
+    "目前對話訊息",
+    "已自動收起",
+    "變更偵測次數（Observer callbacks）",
+    "最近處理耗時（reconcile）",
+    "累計處理時間（Observer work）",
+    "回覆狀態",
+    "最後更新",
+  ]);
+  await expect(card.locator("small")).toHaveCount(8);
+  await expect(card.locator("#performance-message-count")).toContainText("則");
+  await expect(card.locator("#performance-collapsed-count")).toContainText("則");
+  await expect(card.locator("#performance-observer-count")).toHaveText(/^\d+ 次$/);
+  await expect(card.locator("#performance-reconcile-ms")).toHaveText(/^\d+(?:\.\d+)?$/);
+  await expect(card.locator("#performance-observer-work-ms")).toHaveText(/^\d+(?:\.\d+)?$/);
+  await expect(card.locator(".performance-metric-unit")).toHaveCount(2);
+  await expect(card.locator(".performance-metric-unit").first()).toHaveText("毫秒（ms）");
+  await expect(card.locator("#performance-streaming-state")).toHaveAttribute("role", "status");
+  await expect(card.locator("#performance-streaming-state")).toHaveAttribute("aria-live", "polite");
+  await expect(panel.locator(".performance-status-group[aria-live]")).toHaveCount(0);
+  await expect(card.locator("#performance-updated-at")).toHaveAttribute("aria-label", /最後更新：/);
+  await expect(card.locator("#performance-updated-at")).toHaveAttribute("title", /.+/);
+
+  const nodeIdentity = await card.evaluate(cardElement => {
+    const ids = [
+      "performance-profile-value",
+      "performance-message-count",
+      "performance-collapsed-count",
+      "performance-observer-count",
+      "performance-reconcile-ms",
+      "performance-observer-work-ms",
+      "performance-streaming-state",
+      "performance-updated-at",
+    ];
+    return Object.fromEntries(ids.map(id => [id, cardElement.querySelector(`#${id}`)]));
+  });
+  expect(Object.values(nodeIdentity).every(Boolean)).toBe(true);
+
+  const motionReadback = await card.evaluate(cardElement => {
+    const metric = cardElement.querySelector<HTMLElement>('[data-performance-metric="messageCount"]')!;
+    const streamingMetric = cardElement.querySelector<HTMLElement>('[data-performance-metric="streaming"]')!;
+    const dot = cardElement.querySelector<HTMLElement>(".performance-live-dot")!;
+    cardElement.dataset.motionProfile = "balanced";
+    metric.classList.add("changed");
+    const balancedDuration = getComputedStyle(metric).animationDuration;
+    cardElement.dataset.motionProfile = "responsive";
+    const responsiveDuration = getComputedStyle(metric).animationDuration;
+    cardElement.classList.add("updated");
+    streamingMetric.classList.add("live");
+    const normal = {
+      balancedDuration,
+      responsiveDuration,
+      cardAnimation: getComputedStyle(cardElement).animationName,
+      liveAnimation: getComputedStyle(dot).animationName,
+      borderAnimation: getComputedStyle(cardElement, "::before").animationName,
+      borderDuration: getComputedStyle(cardElement, "::before").animationDuration,
+    };
+    return normal;
+  });
+  expect(motionReadback.balancedDuration).toBe("0.17s");
+  expect(motionReadback.responsiveDuration).toBe("0.12s");
+  expect(motionReadback.cardAnimation).toContain("performance-card-updated");
+  expect(motionReadback.liveAnimation).toContain("performance-live-pulse");
+  expect(motionReadback.borderAnimation).toContain("performance-card-border-orbit");
+  expect(motionReadback.borderDuration).toBe("4s");
+
+  const borderOrbit = await card.evaluate(async cardElement => {
+    const readPseudo = () => {
+      const pseudo = getComputedStyle(cardElement, "::before");
+      const rect = cardElement.getBoundingClientRect();
+      return {
+        angle: pseudo.getPropertyValue("--performance-card-border-angle").trim(),
+        backgroundImage: pseudo.backgroundImage,
+        opacity: pseudo.opacity,
+        transform: pseudo.transform,
+        inset: pseudo.inset,
+        top: pseudo.top,
+        right: pseudo.right,
+        bottom: pseudo.bottom,
+        left: pseudo.left,
+        padding: pseudo.padding,
+        borderRadius: pseudo.borderRadius,
+        maskImage: pseudo.maskImage,
+        webkitMaskImage: pseudo.webkitMaskImage,
+        maskComposite: pseudo.maskComposite,
+        webkitMaskComposite: pseudo.webkitMaskComposite,
+        filter: pseudo.filter,
+        pointerEvents: pseudo.pointerEvents,
+        cardRect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
+      };
+    };
+    const animations = [
+      ...document.getAnimations(),
+      ...cardElement.getAnimations({ subtree: true }),
+    ];
+    const animation = animations.find(candidateAnimation => (
+      (candidateAnimation as CSSAnimation).animationName === "performance-card-border-orbit"
+    )) as CSSAnimation | undefined;
+    if (!animation) {
+      throw new Error("performance-card-border-orbit CSSAnimation was not found");
+    }
+    const propertyRuleText = Array.from(document.styleSheets).flatMap(sheet => {
+      try {
+        return Array.from(sheet.cssRules);
+      } catch {
+        return [];
+      }
+    }).map(rule => rule.cssText).find(text => text.includes("--performance-card-border-angle")) ?? "";
+    const propertyRule = Array.from(document.styleSheets).flatMap(sheet => {
+      try {
+        return Array.from(sheet.cssRules);
+      } catch {
+        return [];
+      }
+    }).find(rule => rule.cssText.trim().startsWith("@property --performance-card-border-angle"));
+    const propertyRegistration = propertyRule ? {
+      name: String((propertyRule as CSSRule & Record<string, unknown>)["name"] ?? ""),
+      syntax: String((propertyRule as CSSRule & Record<string, unknown>)["syntax"] ?? ""),
+      inherits: String((propertyRule as CSSRule & Record<string, unknown>)["inherits"] ?? ""),
+      initialValue: String((propertyRule as CSSRule & Record<string, unknown>)["initialValue"] ?? ""),
+    } : null;
+    const keyframes = animation.effect?.getKeyframes().map(frame => {
+      const record = frame as Keyframe & Record<string, unknown>;
+      return {
+        angle: record["--performance-card-border-angle"] ?? "",
+        hasTransform: Object.prototype.hasOwnProperty.call(record, "transform"),
+      };
+    }) ?? [];
+    const playStateBeforePause = animation.playState;
+    const checkpoints: Array<ReturnType<typeof readPseudo> & { currentTime: number }> = [];
+    cardElement.classList.remove("updated");
+    animation.pause();
+    try {
+      for (const currentTime of [0, 1000, 2000, 3000, 4000]) {
+        animation.currentTime = currentTime;
+        await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+        checkpoints.push({ currentTime, ...readPseudo() });
+      }
+    } finally {
+      await animation.play();
+    }
+    return {
+      animationName: animation.animationName,
+      duration: getComputedStyle(cardElement, "::before").animationDuration,
+      playStateBeforePause,
+      propertyRuleText,
+      propertyRegistration,
+      supportsConicGradient: CSS.supports("background-image", "conic-gradient(from 0deg, red, blue)"),
+      keyframes,
+      checkpoints,
+    };
+  });
+  expect(borderOrbit.animationName).toBe("performance-card-border-orbit");
+  expect(borderOrbit.duration).toBe("4s");
+  expect(borderOrbit.playStateBeforePause).toBe("running");
+  expect(borderOrbit.propertyRuleText).toContain("--performance-card-border-angle");
+  expect(borderOrbit.propertyRegistration).toEqual({
+    name: "--performance-card-border-angle",
+    syntax: "<angle>",
+    inherits: "false",
+    initialValue: "44deg",
+  });
+  expect(borderOrbit.supportsConicGradient).toBe(true);
+  expect(borderOrbit.keyframes.every(frame => !frame.hasTransform)).toBe(true);
+  expect(borderOrbit.checkpoints).toHaveLength(5);
+
+  const normalizeAngle = (value: string) => {
+    const degrees = Number.parseFloat(value);
+    return ((degrees % 360) + 360) % 360;
+  };
+  const sampledAngles = borderOrbit.checkpoints.map(checkpoint => normalizeAngle(checkpoint.angle));
+  expect(Math.abs(sampledAngles[0] - 44)).toBeLessThanOrEqual(3);
+  expect(Math.abs(sampledAngles[1] - 134)).toBeLessThanOrEqual(3);
+  expect(Math.abs(sampledAngles[2] - 224)).toBeLessThanOrEqual(3);
+  expect(Math.abs(sampledAngles[3] - 314)).toBeLessThanOrEqual(3);
+  expect(Math.abs(sampledAngles[4] - 44)).toBeLessThanOrEqual(3);
+  expect(new Set(borderOrbit.checkpoints.map(checkpoint => checkpoint.backgroundImage)).size).toBeGreaterThan(1);
+  expect(new Set(borderOrbit.checkpoints.map(checkpoint => checkpoint.opacity)).size).toBeGreaterThan(1);
+  expect(borderOrbit.checkpoints.every(checkpoint => checkpoint.transform === "none")).toBe(true);
+  const firstGeometry = borderOrbit.checkpoints[0];
+  expect(borderOrbit.checkpoints.every(checkpoint => (
+    checkpoint.inset === firstGeometry.inset &&
+    checkpoint.top === firstGeometry.top &&
+    checkpoint.right === firstGeometry.right &&
+    checkpoint.bottom === firstGeometry.bottom &&
+    checkpoint.left === firstGeometry.left &&
+    checkpoint.padding === firstGeometry.padding &&
+    checkpoint.borderRadius === firstGeometry.borderRadius &&
+    checkpoint.maskImage === firstGeometry.maskImage &&
+    checkpoint.webkitMaskImage === firstGeometry.webkitMaskImage &&
+    checkpoint.maskComposite === firstGeometry.maskComposite &&
+    checkpoint.webkitMaskComposite === firstGeometry.webkitMaskComposite &&
+    checkpoint.pointerEvents === firstGeometry.pointerEvents &&
+    checkpoint.cardRect.x === firstGeometry.cardRect.x &&
+    checkpoint.cardRect.y === firstGeometry.cardRect.y &&
+    checkpoint.cardRect.width === firstGeometry.cardRect.width &&
+    checkpoint.cardRect.height === firstGeometry.cardRect.height
+  ))).toBe(true);
+
+  await panel.emulateMedia({ reducedMotion: "reduce" });
+  const reducedMotion = await card.evaluate(async cardElement => {
+    const metric = cardElement.querySelector<HTMLElement>('[data-performance-metric="messageCount"]')!;
+    const dot = cardElement.querySelector<HTMLElement>(".performance-live-dot")!;
+    const read = () => ({
+      cardAnimation: getComputedStyle(cardElement).animationName,
+      cardTransform: getComputedStyle(cardElement).transform,
+      metricAnimation: getComputedStyle(metric).animationName,
+      metricTransform: getComputedStyle(metric).transform,
+      liveAnimation: getComputedStyle(dot).animationName,
+      borderAnimation: getComputedStyle(cardElement, "::before").animationName,
+      borderTransform: getComputedStyle(cardElement, "::before").transform,
+      borderAngle: getComputedStyle(cardElement, "::before").getPropertyValue("--performance-card-border-angle").trim(),
+    });
+    const first = read();
+    await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+    const second = read();
+    return { first, second };
+  });
+  expect(reducedMotion.first.cardAnimation).toBe("none");
+  expect(reducedMotion.first.cardTransform).toBe("none");
+  expect(reducedMotion.first.metricAnimation).toBe("none");
+  expect(reducedMotion.first.metricTransform).toBe("none");
+  expect(reducedMotion.first.liveAnimation).toBe("none");
+  expect(reducedMotion.first.borderAnimation).toBe("none");
+  expect(reducedMotion.first.borderTransform).toBe("none");
+  expect(reducedMotion.first.borderAngle).toBe(reducedMotion.second.borderAngle);
+  expect(normalizeAngle(reducedMotion.first.borderAngle)).toBeCloseTo(44, 0);
+  await panel.setViewportSize({ width: 320, height: 720 });
+  const overflow = await panel.evaluate(() => ({
+    documentWidth: document.documentElement.scrollWidth,
+    viewportWidth: document.documentElement.clientWidth,
+  }));
+  expect(overflow.documentWidth).toBeLessThanOrEqual(overflow.viewportWidth);
+  await expect(card).toHaveAttribute("data-state", "ready");
+  await panel.close();
+});
+
+test("orbits a border around only the current conversation node", async ({ extensionContext, loadFixture }) => {
+  const worker = extensionContext.serviceWorkers()[0] ?? await extensionContext.waitForEvent("serviceworker");
+  const extensionId = new URL(worker.url()).hostname;
+  const panel = await extensionContext.newPage();
+  await panel.goto(`chrome-extension://${extensionId}/sidepanel.html`);
+  const page = await loadFixture("short.html", "/c/sidepanel-active-node-orbit");
+  await page.reload();
+  await page.locator("[data-planloop-companion-marker]").waitFor({ state: "attached" });
+
+  const active = panel.locator(".node-button.active");
+  await expect(panel.locator("#node-count")).toHaveText("2");
+  await expect(active).toHaveCount(1);
+  await expect(active).toHaveAttribute("aria-current", "true");
+  await expect(active.locator(".node-role-label")).toHaveText("目前");
+  await expect(panel.locator('.node-button[aria-current="true"]')).toHaveCount(1);
+  await expect(panel.locator(".node-button:not(.active)")).toHaveCount(1);
+
+  const orbit = await active.evaluate(async button => {
+    const animationName = "planloop-active-node-border-orbit";
+    const animation = document.getAnimations().find(candidate => (
+      "animationName" in candidate
+      && (candidate as Animation & { animationName?: string }).animationName === animationName
+    ));
+    if (!animation) throw new Error(`Missing ${animationName} CSS animation`);
+    const propertyRule = Array.from(document.styleSheets)
+      .flatMap(sheet => {
+        try { return Array.from(sheet.cssRules); } catch { return []; }
+      })
+      .find(rule => rule.cssText.includes("@property --planloop-active-node-border-angle")) as (CSSRule & {
+        name?: string;
+        syntax?: string;
+        inherits?: boolean;
+        initialValue?: string;
+      }) | undefined;
+    const frames: Array<{
+      angle: string;
+      backgroundImage: string;
+      opacity: string;
+      transform: string;
+      rect: { left: number; top: number; width: number; height: number };
+    }> = [];
+    const read = () => {
+      const pseudo = getComputedStyle(button, "::before");
+      const rect = button.getBoundingClientRect();
+      frames.push({
+        angle: pseudo.getPropertyValue("--planloop-active-node-border-angle").trim(),
+        backgroundImage: pseudo.backgroundImage,
+        opacity: pseudo.opacity,
+        transform: pseudo.transform,
+        rect: { left: rect.left, top: rect.top, width: rect.width, height: rect.height },
+      });
+    };
+    const initialPlayState = animation.playState;
+    const initialGeometry = (() => {
+      const pseudo = getComputedStyle(button, "::before");
+      return {
+        content: pseudo.content,
+        pointerEvents: pseudo.pointerEvents,
+        inset: pseudo.inset,
+        padding: pseudo.padding,
+        borderRadius: pseudo.borderRadius,
+        maskImage: pseudo.webkitMaskImage || pseudo.maskImage,
+        maskComposite: pseudo.webkitMaskComposite || pseudo.maskComposite,
+        animationDuration: pseudo.animationDuration,
+      };
+    })();
+    animation.pause();
+    try {
+      for (const currentTime of [0, 1500, 3000, 4500, 6000]) {
+        animation.currentTime = currentTime;
+        await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+        read();
+      }
+    } finally {
+      animation.play();
+    }
+    return {
+      initialPlayState,
+      initialGeometry,
+      frames,
+      propertyRule: propertyRule
+        ? { name: propertyRule.name, syntax: propertyRule.syntax, inherits: propertyRule.inherits, initialValue: propertyRule.initialValue }
+        : null,
+    };
+  });
+  expect(orbit.initialPlayState).toBe("running");
+  expect(orbit.initialGeometry).toMatchObject({ content: '""', pointerEvents: "none", padding: "2px", animationDuration: "6s" });
+  expect(orbit.initialGeometry.maskImage).toContain("linear-gradient");
+  expect(orbit.initialGeometry.maskComposite).toMatch(/exclude|xor/);
+  expect(orbit.propertyRule).toEqual({ name: "--planloop-active-node-border-angle", syntax: "<angle>", inherits: false, initialValue: "44deg" });
+  expect(orbit.frames).toHaveLength(5);
+  const expectedAngles = [44, 134, 224, 314, 44];
+  const normalize = (value: string) => ((Number.parseFloat(value) % 360) + 360) % 360;
+  const first = orbit.frames[0];
+  for (const [index, frame] of orbit.frames.entries()) {
+    expect(Math.abs(normalize(frame.angle) - expectedAngles[index])).toBeLessThan(3);
+    expect(frame.transform).toBe("none");
+    expect(frame.backgroundImage).toContain("conic-gradient");
+    expect(Math.abs(frame.rect.left - first.rect.left)).toBeLessThan(0.5);
+    expect(Math.abs(frame.rect.top - first.rect.top)).toBeLessThan(0.5);
+    expect(Math.abs(frame.rect.width - first.rect.width)).toBeLessThan(0.5);
+    expect(Math.abs(frame.rect.height - first.rect.height)).toBeLessThan(0.5);
+  }
+  expect(new Set(orbit.frames.map(frame => frame.opacity)).size).toBeGreaterThan(1);
+  const inactiveRing = await panel.locator(".node-button:not(.active)").evaluate(button => {
+    const pseudo = getComputedStyle(button, "::before");
+    return { content: pseudo.content, animationName: pseudo.animationName };
+  });
+  expect(inactiveRing).toEqual({ content: "none", animationName: "none" });
+  await panel.mouse.move(1, 1);
+  await expect(panel.locator(".node-button:not(.active)")).toHaveCSS("border-color", "rgb(220, 226, 239)");
+
+  await panel.emulateMedia({ reducedMotion: "reduce" });
+  const reduced = await active.evaluate(async button => {
+    const read = () => {
+      const pseudo = getComputedStyle(button, "::before");
+      return {
+        animationName: pseudo.animationName,
+        angle: pseudo.getPropertyValue("--planloop-active-node-border-angle").trim(),
+        transform: pseudo.transform,
+        running: document.getAnimations().filter(candidate => (
+          "animationName" in candidate
+          && (candidate as Animation & { animationName?: string }).animationName === "planloop-active-node-border-orbit"
+          && candidate.playState === "running"
+        )).length,
+      };
+    };
+    await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+    const first = read();
+    await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+    return { first, second: read() };
+  });
+  expect(reduced.first.animationName).toBe("none");
+  expect(reduced.first.angle).toBe(reduced.second.angle);
+  expect(normalize(reduced.first.angle)).toBe(44);
+  expect(reduced.first.transform).toBe("none");
+  expect(reduced.first.running).toBe(0);
+  await panel.emulateMedia({ reducedMotion: "no-preference" });
   await panel.close();
 });
 
@@ -101,18 +497,187 @@ test("renders one draggable floating logo and persists its position", async ({ l
   await expect(icon).toHaveCount(1);
   await expect(icon).toHaveCSS("width", "96px");
   await expect(icon).toHaveCSS("height", "96px");
+  await expect(icon).toHaveCSS("display", "none");
+  const center = logo.locator(".planloop-floating-logo__center");
+  await expect(center).toHaveCSS("display", "block");
 
   const structure = await logo.evaluate(button => {
     const icon = button.querySelector(".planloop-floating-logo__icon");
+    const center = button.querySelector(".planloop-floating-logo__center");
     return {
       buttonBackgroundImage: (button as HTMLElement).style.backgroundImage,
       iconClass: icon?.className ?? "",
       iconBackgroundImage: (icon as HTMLElement | null)?.style.backgroundImage ?? "",
+      centerBackgroundImage: (center as HTMLElement | null)?.style.backgroundImage ?? "",
     };
   });
   expect(structure.buttonBackgroundImage).toBe("");
   expect(structure.iconClass).toBe("planloop-floating-logo__icon");
   expect(structure.iconBackgroundImage).toMatch(/^url\(/);
+  expect(structure.centerBackgroundImage).toMatch(/^url\(/);
+
+  const borderOrbit = await logo.evaluate(async button => {
+    const animationName = "planloop-floating-logo-border-orbit";
+    const animation = document.getAnimations().find(candidate => (
+      "animationName" in candidate
+      && (candidate as Animation & { animationName?: string }).animationName === animationName
+    ));
+    if (!animation) {
+      throw new Error(`Missing ${animationName} CSS animation`);
+    }
+    const before = getComputedStyle(button, "::before");
+    const initialPlayState = animation.playState;
+    const initialDuration = before.animationDuration;
+    const frames = [] as Array<{
+      time: number;
+      angle: string;
+      backgroundImage: string;
+      opacity: string;
+      transform: string;
+      rect: { left: number; top: number; width: number; height: number };
+      geometry: {
+        inset: string;
+        top: string;
+        right: string;
+        bottom: string;
+        left: string;
+        padding: string;
+        borderRadius: string;
+        maskImage: string;
+        maskComposite: string;
+      };
+      content: string;
+      pointerEvents: string;
+      animationIterationCount: string;
+    }>;
+    const readFrame = (time: number) => {
+      const styles = getComputedStyle(button, "::before");
+      const rect = button.getBoundingClientRect();
+      frames.push({
+        time,
+        angle: styles.getPropertyValue("--planloop-floating-logo-border-angle").trim(),
+        backgroundImage: styles.backgroundImage,
+        opacity: styles.opacity,
+        transform: styles.transform,
+        rect: { left: rect.left, top: rect.top, width: rect.width, height: rect.height },
+        geometry: {
+          inset: styles.inset,
+          top: styles.top,
+          right: styles.right,
+          bottom: styles.bottom,
+          left: styles.left,
+          padding: styles.padding,
+          borderRadius: styles.borderRadius,
+          maskImage: styles.webkitMaskImage || styles.maskImage,
+          maskComposite: styles.webkitMaskComposite || styles.maskComposite,
+        },
+        content: styles.content,
+        pointerEvents: styles.pointerEvents,
+        animationIterationCount: styles.animationIterationCount,
+      });
+    };
+
+    animation.pause();
+    try {
+      for (const time of [0, 1500, 3000, 4500, 6000]) {
+        animation.currentTime = time;
+        await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+        readFrame(time);
+      }
+    } finally {
+      animation.play();
+    }
+
+    const propertyRule = Array.from(document.styleSheets)
+      .flatMap(sheet => {
+        try {
+          return Array.from(sheet.cssRules);
+        } catch {
+          return [];
+        }
+      })
+      .find(rule => (
+        rule.cssText.includes("@property --planloop-floating-logo-border-angle")
+      )) as (CSSRule & { name?: string; syntax?: string; inherits?: boolean; initialValue?: string }) | undefined;
+
+    return {
+      initialPlayState,
+      initialDuration,
+      frames,
+      registeredAngle: getComputedStyle(button, "::before")
+        .getPropertyValue("--planloop-floating-logo-border-angle").trim(),
+      propertyRule: propertyRule
+        ? {
+          name: propertyRule.name,
+          syntax: propertyRule.syntax,
+          inherits: propertyRule.inherits,
+          initialValue: propertyRule.initialValue,
+        }
+        : null,
+    };
+  });
+  expect(borderOrbit.initialPlayState).toBe("running");
+  expect(borderOrbit.initialDuration).toBe("6s");
+  expect(borderOrbit.registeredAngle).toMatch(/deg$/);
+  expect(borderOrbit.propertyRule).toEqual({
+    name: "--planloop-floating-logo-border-angle",
+    syntax: "<angle>",
+    inherits: false,
+    initialValue: "44deg",
+  });
+  expect(borderOrbit.frames).toHaveLength(5);
+
+  const normalizeAngle = (value: string) => {
+    const degrees = Number.parseFloat(value);
+    return ((degrees % 360) + 360) % 360;
+  };
+  const expectedAngles = [44, 134, 224, 314, 44];
+  const firstGeometry = borderOrbit.frames[0].geometry;
+  const firstRect = borderOrbit.frames[0].rect;
+  for (const [index, frame] of borderOrbit.frames.entries()) {
+    expect(Math.abs(normalizeAngle(frame.angle) - expectedAngles[index])).toBeLessThan(3);
+    expect(frame.transform).toBe("none");
+    expect(frame.geometry).toEqual(firstGeometry);
+    expect(Math.abs(frame.rect.left - firstRect.left)).toBeLessThan(0.5);
+    expect(Math.abs(frame.rect.top - firstRect.top)).toBeLessThan(0.5);
+    expect(Math.abs(frame.rect.width - firstRect.width)).toBeLessThan(0.5);
+    expect(Math.abs(frame.rect.height - firstRect.height)).toBeLessThan(0.5);
+    expect(frame.geometry.padding).toContain("2px");
+    expect(frame.geometry.maskImage).toContain("linear-gradient");
+    expect(frame.geometry.maskComposite).toMatch(/exclude|xor/);
+    expect(frame.content).toBe('""');
+    expect(frame.pointerEvents).toBe("none");
+    expect(frame.animationIterationCount).toBe("infinite");
+  }
+  expect(new Set(borderOrbit.frames.map(frame => frame.backgroundImage)).size).toBeGreaterThan(1);
+  expect(new Set(borderOrbit.frames.map(frame => frame.opacity)).size).toBeGreaterThan(1);
+
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  const reducedMotion = await logo.evaluate(async button => {
+    const read = () => {
+      const styles = getComputedStyle(button, "::before");
+      return {
+        animationName: styles.animationName,
+        angle: styles.getPropertyValue("--planloop-floating-logo-border-angle").trim(),
+        transform: styles.transform,
+        runningOrbitAnimations: document.getAnimations().filter(candidate => (
+          "animationName" in candidate
+          && (candidate as Animation & { animationName?: string }).animationName === "planloop-floating-logo-border-orbit"
+          && candidate.playState === "running"
+        )).length,
+      };
+    };
+    await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+    const first = read();
+    await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+    return { first, second: read() };
+  });
+  expect(reducedMotion.first.animationName).toBe("none");
+  expect(reducedMotion.first.transform).toBe("none");
+  expect(reducedMotion.first.angle).toBe(reducedMotion.second.angle);
+  expect(normalizeAngle(reducedMotion.first.angle)).toBe(44);
+  expect(reducedMotion.first.runningOrbitAnimations).toBe(0);
+  await page.emulateMedia({ reducedMotion: "no-preference" });
 
   const readMaterial = () => logo.evaluate(button => {
     const styles = getComputedStyle(button);
@@ -214,6 +779,10 @@ test("renders one draggable floating logo and persists its position", async ({ l
   expect(after!.x + after!.width).toBeLessThanOrEqual(viewport!.width - 4);
   expect(after!.y + after!.height).toBeLessThanOrEqual(viewport!.height - 4);
 
+  await page.locator("[data-planloop-floating-logo]").evaluate(element => element.remove());
+  await page.evaluate(() => window.dispatchEvent(new Event("pageshow")));
+  await expect(page.locator("[data-planloop-floating-logo]")).toHaveCount(1);
+
   await page.reload();
   await expect(page.locator("[data-planloop-floating-logo]")).toHaveCount(1);
   const restored = await page.locator("[data-planloop-floating-logo]").boundingBox();
@@ -235,6 +804,8 @@ test("toggles the Side Panel from the floating logo", async ({ loadFixture }) =>
   await expect(logo).not.toHaveAttribute("aria-expanded", /./);
   await expect(page.locator("#planloop-floating-tool-menu")).toHaveCount(0);
   await expect(page.locator("[role='menu'], [role='menuitem']")).toHaveCount(0);
+  await logo.click();
+  await expect(logo).toHaveAttribute("data-planloop-panel-open", "false", { timeout: 5000 });
 });
 
 test("targeted navigation reveals one collapsed message without restoring the session", async ({ extensionContext, loadFixture }) => {
@@ -339,6 +910,12 @@ test("replaces the Side Panel snapshot after a same-url page reload", async ({ e
   await expect(panel.locator("#node-count")).toHaveText("2");
   await expect(panel.locator('[data-node-key="old-assistant"]')).toHaveCount(1);
 
+  // Replacing the Side Panel document forces the client port to disconnect;
+  // the new lifecycle must bind and rehydrate without a stale snapshot.
+  await panel.reload();
+  await expect(panel.locator("#node-count")).toHaveText("2", { timeout: 5000 });
+  await expect(panel.locator('[data-node-key="old-assistant"]')).toHaveCount(1);
+
   await chatPage.reload();
   await chatPage.locator("[data-planloop-companion-marker]").waitFor({ state: "attached" });
   await expect(panel.locator("#node-count")).toHaveText("2", { timeout: 5000 });
@@ -346,6 +923,138 @@ test("replaces the Side Panel snapshot after a same-url page reload", async ({ e
   await expect(panel.locator('[data-node-key="old-assistant"]')).toHaveCount(0);
   await expect(panel.locator("#context-label")).toHaveText("目前對話");
   await expect(panel.locator("#context-label")).not.toContainText("/c/");
+  await panel.close();
+});
+
+test("reconnects the Side Panel after a hidden port disconnect on visible resume", async ({ extensionContext, loadFixture }) => {
+  await loadFixture("short.html", "/c/sidepanel-visible-resume");
+  const worker = extensionContext.serviceWorkers()[0] ?? await extensionContext.waitForEvent("serviceworker");
+  const extensionId = new URL(worker.url()).hostname;
+  const panel = await extensionContext.newPage();
+
+  await panel.addInitScript(() => {
+    const originalConnect = chrome.runtime.connect.bind(chrome.runtime);
+    let connectionCount = 0;
+    let disconnectCount = 0;
+    let currentPort: chrome.runtime.Port | null = null;
+    let currentDisconnectHandlers: Array<() => void> = [];
+    const connect = (...args: Parameters<typeof chrome.runtime.connect>): chrome.runtime.Port => {
+      const port = originalConnect(...args);
+      connectionCount += 1;
+      currentPort = port;
+      currentDisconnectHandlers = [];
+      const originalAddListener = port.onDisconnect.addListener.bind(port.onDisconnect);
+      port.onDisconnect.addListener = listener => {
+        currentDisconnectHandlers.push(listener);
+        originalAddListener(listener);
+      };
+      return port;
+    };
+    Object.defineProperty(chrome.runtime, "connect", { configurable: true, writable: true, value: connect });
+    Object.defineProperty(window, "__planloopResumeTest", {
+      configurable: true,
+      value: {
+        get connectionCount() { return connectionCount; },
+        get disconnectCount() { return disconnectCount; },
+        disconnect() {
+          if (!currentPort) return;
+          disconnectCount += 1;
+          currentPort = null;
+          for (const listener of currentDisconnectHandlers) listener();
+        },
+      },
+    });
+  });
+  await panel.goto(`chrome-extension://${extensionId}/sidepanel.html`);
+  await expect(panel.locator("#node-count")).toHaveText("2");
+  await expect(panel.locator("#performance-status-card")).toHaveAttribute("data-state", "ready");
+
+  const initialConnectionCount = await panel.evaluate(() => (
+    window as typeof window & { __planloopResumeTest: { connectionCount: number } }
+  ).__planloopResumeTest.connectionCount);
+  expect(initialConnectionCount).toBe(1);
+
+  await panel.evaluate(() => {
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+    document.dispatchEvent(new Event("visibilitychange"));
+    (window as typeof window & { __planloopResumeTest: { disconnect: () => void } }).__planloopResumeTest.disconnect();
+  });
+  await expect.poll(() => panel.evaluate(() => document.visibilityState)).toBe("hidden");
+  await panel.waitForTimeout(900);
+  await expect.poll(() => panel.evaluate(() => (
+    window as typeof window & { __planloopResumeTest: { disconnectCount: number } }
+  ).__planloopResumeTest.disconnectCount), { timeout: 5000 }).toBe(1);
+  const hiddenConnectionCount = await panel.evaluate(() => (
+    window as typeof window & { __planloopResumeTest: { connectionCount: number } }
+  ).__planloopResumeTest.connectionCount);
+  expect(hiddenConnectionCount).toBe(initialConnectionCount);
+
+  await panel.evaluate(() => {
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+    document.dispatchEvent(new Event("visibilitychange"));
+    window.dispatchEvent(new Event("pageshow"));
+  });
+  await expect.poll(
+    () => panel.evaluate(() => (
+      window as typeof window & { __planloopResumeTest: { connectionCount: number } }
+    ).__planloopResumeTest.connectionCount),
+    { timeout: 5000 },
+  ).toBeGreaterThan(initialConnectionCount);
+  await expect(panel.locator("#node-count")).toHaveText("2", { timeout: 5000 });
+  await expect(panel.locator("#performance-status-card")).toHaveAttribute("data-state", "ready", { timeout: 5000 });
+  expect(await panel.locator("#conversation-list .node-button").count()).toBe(2);
+
+  await panel.evaluate(() => {
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+    document.dispatchEvent(new Event("visibilitychange"));
+    (window as typeof window & { __planloopResumeTest: { disconnect: () => void } }).__planloopResumeTest.disconnect();
+  });
+  await panel.waitForTimeout(900);
+  const repeatedHiddenConnectionCount = await panel.evaluate(() => (
+    window as typeof window & { __planloopResumeTest: { connectionCount: number } }
+  ).__planloopResumeTest.connectionCount);
+  expect(repeatedHiddenConnectionCount).toBeGreaterThan(initialConnectionCount);
+  await panel.evaluate(() => {
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+    document.dispatchEvent(new Event("visibilitychange"));
+    window.dispatchEvent(new Event("pageshow"));
+  });
+  await expect.poll(
+    () => panel.evaluate(() => (
+      window as typeof window & { __planloopResumeTest: { connectionCount: number } }
+    ).__planloopResumeTest.connectionCount),
+    { timeout: 5000 },
+  ).toBeGreaterThan(repeatedHiddenConnectionCount);
+  await expect(panel.locator("#node-count")).toHaveText("2", { timeout: 5000 });
+
+  // A visible disconnect can queue a backoff retry just before the document is
+  // hidden. Resuming must cancel that stale timer and reconnect immediately.
+  const beforePendingTimer = await panel.evaluate(() => (
+    window as typeof window & { __planloopResumeTest: { connectionCount: number } }
+  ).__planloopResumeTest.connectionCount);
+  await panel.evaluate(() => {
+    const test = (window as typeof window & { __planloopResumeTest: { disconnect: () => void } }).__planloopResumeTest;
+    test.disconnect();
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await panel.waitForTimeout(10);
+  await expect.poll(
+    () => panel.evaluate(() => (
+      window as typeof window & { __planloopResumeTest: { connectionCount: number } }
+    ).__planloopResumeTest.connectionCount),
+    { timeout: 500 },
+  ).toBe(beforePendingTimer);
+  await panel.evaluate(() => {
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await expect(panel.locator("#context-label")).toHaveText("目前對話", { timeout: 5000 });
+  await expect(panel.locator("#node-count")).toHaveText("2", { timeout: 5000 });
+  const resumedConnectionCount = await panel.evaluate(() => (
+    window as typeof window & { __planloopResumeTest: { connectionCount: number } }
+  ).__planloopResumeTest.connectionCount);
+  expect(resumedConnectionCount).toBeGreaterThan(beforePendingTimer);
   await panel.close();
 });
 
@@ -422,38 +1131,54 @@ test("navigates a pinned message across conversations and acknowledges the pendi
 
 test("isolates context delivery between two Chrome windows", async ({ extensionContext, loadFixture }) => {
   const pageA = await loadFixture("short.html", "/c/window-a");
-  const shortHtml = '<!doctype html><meta charset="utf-8"><main><article data-message-author-role="user" data-message-id="m1"><a href="#one">one</a></article><article data-message-author-role="assistant" data-message-id="m2"><button>two</button></article><textarea aria-label="Message"></textarea></main>';
-  await extensionContext.route("https://chatgpt.com/**", request => request.fulfill({ status: 200, contentType: "text/html", body: shortHtml }));
+  const windowAHtml = '<!doctype html><meta charset="utf-8"><main><article data-message-author-role="user" data-message-id="a-user"><a href="#a-user">A user preview</a></article><article data-message-author-role="assistant" data-message-id="a-assistant"><button>A assistant preview</button></article><textarea aria-label="Message"></textarea></main>';
+  const windowANextHtml = '<!doctype html><meta charset="utf-8"><main><article data-message-author-role="user" data-message-id="a-next-user"><a href="#a-next-user">A next user preview</a></article><article data-message-author-role="assistant" data-message-id="a-next-assistant"><button>A next assistant preview</button></article><textarea aria-label="Message"></textarea></main>';
+  const windowBHtml = '<!doctype html><meta charset="utf-8"><main><article data-message-author-role="user" data-message-id="b-user"><a href="#b-user">B user preview</a></article><article data-message-author-role="assistant" data-message-id="b-assistant"><button>B assistant preview</button></article><textarea aria-label="Message"></textarea></main>';
+  await pageA.route("https://chatgpt.com/**", route => route.fulfill({ status: 200, contentType: "text/html", body: route.request().url().includes("window-a-next") ? windowANextHtml : windowAHtml }));
+  await pageA.goto("https://chatgpt.com/c/window-a");
+  await expect(pageA.locator("[data-message-author-role]")).toHaveCount(2);
   const worker = extensionContext.serviceWorkers()[0] ?? await extensionContext.waitForEvent("serviceworker");
 
   const pageBPromise = extensionContext.waitForEvent("page");
   const windowIds = await worker.evaluate(async () => {
     const active = (await chrome.tabs.query({ active: true, lastFocusedWindow: true }))[0];
     if (typeof active?.windowId !== "number") throw new Error("window A is unavailable");
-    const created = await chrome.windows.create({ url: "https://chatgpt.com/c/window-b" });
+    const created = await chrome.windows.create({ url: "about:blank" });
     if (typeof created.id !== "number") throw new Error("window B is unavailable");
     return { windowAId: active.windowId, windowBId: created.id };
   });
   const pageB = await pageBPromise;
-  await pageB.locator("[data-planloop-companion-marker]").waitFor({ state: "attached" });
+  await pageB.route("https://chatgpt.com/**", route => route.fulfill({ status: 200, contentType: "text/html", body: windowBHtml }));
 
   await worker.evaluate(async ({ windowAId, windowBId }) => {
-    await chrome.tabs.create({ windowId: windowAId, url: `${chrome.runtime.getURL("sidepanel.html")}?window=a` });
     await chrome.tabs.create({ windowId: windowBId, url: `${chrome.runtime.getURL("sidepanel.html")}?window=b` });
+  }, windowIds);
+  await pageB.goto("https://chatgpt.com/c/window-b");
+  await expect(pageB.locator("[data-message-author-role]")).toHaveCount(2);
+  await worker.evaluate(async ({ windowAId }) => {
+    await chrome.tabs.create({ windowId: windowAId, url: `${chrome.runtime.getURL("sidepanel.html")}?window=a` });
   }, windowIds);
   await expect.poll(() => extensionContext.pages().filter(page => page.url().includes("sidepanel.html?window=")).length).toBe(2);
   const panelA = extensionContext.pages().find(page => page.url().includes("sidepanel.html?window=a"));
   const panelB = extensionContext.pages().find(page => page.url().includes("sidepanel.html?window=b"));
   expect(panelA).toBeDefined();
   expect(panelB).toBeDefined();
-  await expect(panelA!.locator("#context-label")).toHaveText("目前對話");
-  await expect(panelB!.locator("#context-label")).toHaveText("目前對話");
+  await expect(panelA!.locator('[data-node-key="a-user"]')).toContainText("A user preview");
+  await expect(panelA!.locator('[data-node-key="a-assistant"]')).toContainText("A assistant preview");
+  await expect(panelA!.locator('[data-node-key^="b-"]')).toHaveCount(0);
+  await expect(panelB!.locator('[data-node-key="b-user"]')).toContainText("B user preview");
+  await expect(panelB!.locator('[data-node-key="b-assistant"]')).toContainText("B assistant preview");
+  await expect(panelB!.locator('[data-node-key^="a-"]')).toHaveCount(0);
 
   await pageA.bringToFront();
   await pageA.goto("https://chatgpt.com/c/window-a-next");
-  await pageA.locator("[data-planloop-companion-marker]").waitFor({ state: "attached" });
-  await expect(panelA!.locator("#context-label")).toHaveText("目前對話");
-  await expect(panelB!.locator("#context-label")).toHaveText("目前對話");
+  await expect(pageA.locator('[data-message-id="a-next-assistant"]')).toBeVisible();
+  await expect(panelA!.locator('[data-node-key="a-next-user"]')).toContainText("A next user preview");
+  await expect(panelA!.locator('[data-node-key="a-next-assistant"]')).toContainText("A next assistant preview");
+  await expect(panelA!.locator('[data-node-key^="b-"]')).toHaveCount(0);
+  await expect(panelB!.locator('[data-node-key="b-user"]')).toContainText("B user preview");
+  await expect(panelB!.locator('[data-node-key="b-assistant"]')).toContainText("B assistant preview");
+  await expect(panelB!.locator('[data-node-key^="a-"]')).toHaveCount(0);
 
   await panelA!.close();
   await panelB!.close();

@@ -1,5 +1,6 @@
 import type { ConversationNode } from "./navigationTypes.js";
 import type { PinnedAssistantMessage } from "./quickActions.js";
+import type { PerformanceProfile } from "./performanceProfiles.js";
 import type {
   WorkflowHandoffDraft,
   WorkflowStatusCard,
@@ -26,6 +27,25 @@ export interface PanelSnapshot {
   pinned: PinnedAssistantMessage[];
 }
 
+export interface PerformanceSnapshot {
+  tabId: number;
+  conversationKey: string;
+  profile: PerformanceProfile;
+  messageCount: number;
+  collapsedCount: number;
+  observerCallbackCount: number;
+  observerWorkTotalMs: number;
+  lastReconcileMs: number;
+  streaming: boolean;
+  updatedAt: number;
+  contentRuntimeId: string;
+  snapshotRevision: number;
+}
+
+export interface PerformanceSnapshotPayload extends Omit<PerformanceSnapshot, "tabId"> {
+  tabId?: never;
+}
+
 export interface PinRequest {
   role: "assistant" | "user";
   conversationKey: string;
@@ -34,7 +54,7 @@ export interface PinRequest {
 }
 
 export type ToggleSidePanelResponse =
-  | { ok: true; open: boolean }
+  | { ok: true; open: boolean; generation?: number }
   | {
       ok: false;
       code:
@@ -57,6 +77,7 @@ export type PinMutationResponse =
     }
   | { ok: false; type: "PIN_RESULT"; code: string; message: string };
 
+export type PanelPortMessage = { type: "PANEL_PORT_READY"; windowId?: number } | RuntimeMessage;
 export type SelectedContextCaptureErrorCode =
   | "UNSUPPORTED_PAGE"
   | "EMPTY_SELECTION"
@@ -105,24 +126,25 @@ export function isWorkflowStatusStateMessage(value: unknown): value is WorkflowS
   return candidate.type === "WORKFLOW_STATUS_STATE" && Array.isArray(candidate.cards) && typeof candidate.invalidCount === "number";
 }
 
-export type PanelPortMessage = { type: "PANEL_PORT_READY" } | RuntimeMessage;
-
 export type RuntimeMessage =
-  | { type: "PANEL_READY" }
-  | { type: "PANEL_REQUEST_CONTEXT" }
-  | { type: "PANEL_REQUEST_SNAPSHOT"; tabId?: number }
-  | { type: "PANEL_REQUESTED_RESYNC"; tabId?: number }
+  | { type: "PANEL_READY"; windowId?: number }
+  | { type: "PANEL_REQUEST_CONTEXT"; windowId?: number }
+  | { type: "PANEL_REQUEST_SNAPSHOT"; tabId?: number; windowId?: number }
+  | { type: "PANEL_REQUESTED_RESYNC"; tabId?: number; windowId?: number }
   | { type: "CONTENT_READY"; snapshot: PanelSnapshot }
   | { type: "FULL_SNAPSHOT"; snapshot: PanelSnapshot }
+  | { type: "PERFORMANCE_SNAPSHOT"; snapshot: PerformanceSnapshot | PerformanceSnapshotPayload }
+  | { type: "PANEL_REQUEST_PERFORMANCE"; tabId?: number; windowId?: number }
   | { type: "ACTIVE_MESSAGE_CHANGED"; contentRuntimeId: string; snapshotRevision: number; nodeKey: string; tabId?: number }
   | { type: "PIN_CHANGED"; pinned: PinnedAssistantMessage[]; tabId?: number }
-  | { type: "SET_PIN"; request: PinRequest }
-  | { type: "REMOVE_PIN"; request: PinRequest }
-  | { type: "CLEAR_PINS" }
-  | { type: "NAVIGATE_TO_NODE"; tabId?: number; nodeKey: string }
+  | { type: "SET_PIN"; request: PinRequest; windowId?: number }
+  | { type: "REMOVE_PIN"; request: PinRequest; windowId?: number }
+  | { type: "CLEAR_PINS"; windowId?: number }
+  | { type: "NAVIGATE_TO_NODE"; tabId?: number; nodeKey: string; windowId?: number }
   | { type: "NAVIGATE_TO_MESSAGE"; messageId: string; requestId?: string }
-  | { type: "NAVIGATE_TO_PIN"; request: PinRequest }
+  | { type: "NAVIGATE_TO_PIN"; request: PinRequest; windowId?: number }
   | { type: "TOGGLE_SIDE_PANEL_REQUEST" }
+  | { type: "PANEL_PREPARE" }
   | { type: "CAPTURE_SELECTED_CONTEXT_REQUEST" }
   | { type: "CAPTURE_SELECTED_CONTEXT" }
   | { type: "WORKFLOW_STATUS_REQUEST_LIST" }
@@ -133,8 +155,9 @@ export type RuntimeMessage =
   | { type: "WORKFLOW_STATUS_CLEAR_ALL" }
   | WorkflowStatusStateMessage
   | { type: "OPEN_SIDE_PANEL_REQUEST" }
-  | { type: "PANEL_VISIBILITY_CHANGED"; tabId: number; open: boolean }
+  | { type: "PANEL_VISIBILITY_CHANGED"; tabId: number; open: boolean; generation: number }
   | { type: "PANEL_CONTEXT"; context: PanelContext }
   | { type: "PANEL_CONTEXT_CHANGED"; context: PanelContext }
   | { type: "PANEL_SNAPSHOT"; snapshot: PanelSnapshot }
+  | { type: "PERFORMANCE_SNAPSHOT_CLEARED"; tabId?: number }
   | { type: "PIN_RESULT"; pinned: PinnedAssistantMessage[] };

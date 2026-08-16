@@ -48,6 +48,16 @@ export interface MeasurementRelockClassification {
 }
 
 const MINIMUM_MEASURED_BLOCKS = 20;
+export const PHASE_GUARDRAIL_REGRESSION_LIMIT_PERCENT = 10;
+/** Ignore sub-millisecond median jitter when the percentage denominator is tiny. */
+export const PHASE_GUARDRAIL_ABSOLUTE_NOISE_FLOOR_MS = 1;
+
+export function isMaterialPhaseRegression(guardrail: MeasurementRelockPhaseGuardrail): boolean {
+  const delta = guardrail.candidateMedian - guardrail.controlMedian;
+  if (guardrail.regressionPercent <= PHASE_GUARDRAIL_REGRESSION_LIMIT_PERCENT) return false;
+  if (guardrail.metric === "longTaskCount") return delta > 0;
+  return delta > PHASE_GUARDRAIL_ABSOLUTE_NOISE_FLOOR_MS;
+}
 
 /**
  * @deprecated Legacy Gate 2 classifier retained for historical unit tests.
@@ -87,7 +97,7 @@ export function classifyMeasurementRelock(input: MeasurementRelockInput): Measur
       : "FAIL";
   if (primaryMetricResult === "FAIL") reasons.push("primary_metric_threshold_not_met");
 
-  const failedGuardrails = input.comparablePhaseGuardrails.filter(guardrail => guardrail.regressionPercent > 10);
+  const failedGuardrails = input.comparablePhaseGuardrails.filter(isMaterialPhaseRegression);
   const phaseGuardrailResult = failedGuardrails.length === 0 ? "PASS" : "FAIL";
   reasons.push(...failedGuardrails.map(guardrail => `phase_guardrail_regression:${guardrail.phase}:${guardrail.metric}`));
 

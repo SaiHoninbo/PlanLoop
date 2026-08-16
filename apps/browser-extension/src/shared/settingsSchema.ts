@@ -4,8 +4,11 @@ import type {
   QuickActionClickMode,
   QuickActionToolbarCollapse,
 } from "./quickActions.js";
+import type { PerformanceProfile } from "./performanceProfiles.js";
 
 export interface ExtensionSettings {
+  /** Fixed performance tuning profile; manual values are represented as custom. */
+  performanceProfile: PerformanceProfile;
   safeCollapseEnabled: boolean;
   retainedMessages: number;
   collapseThreshold: number;
@@ -21,6 +24,7 @@ export interface ExtensionSettings {
 }
 
 export const EXTENSION_SETTING_KEYS = [
+  "performanceProfile",
   "safeCollapseEnabled",
   "retainedMessages",
   "collapseThreshold",
