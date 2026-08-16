@@ -1,0 +1,74 @@
+import Foundation
+import Testing
+@testable import PlanLoopDesktop
+
+@Suite
+struct LifecycleTraceFileChannelTests {
+    private func makeTemporaryDirectory() throws -> URL {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("planloop-lifecycle-trace-tests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        return directory
+    }
+
+    @Test
+    func writesOnlyAllowlistedStagesWithRestrictedPermissions() throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let channel = try LifecycleTraceFileChannel(directoryURL: directory)
+        channel.append(stage: "lifecycleTask.enter")
+        channel.append(stage: "providerDiscovery.request.created")
+        channel.append(stage: "providerDiscovery.request.created requestId=forbidden")
+
+        let directoryAttributes = try FileManager.default.attributesOfItem(atPath: channel.directoryURL.path)
+        let fileAttributes = try FileManager.default.attributesOfItem(atPath: channel.fileURL.path)
+        #expect((directoryAttributes[.posixPermissions] as? NSNumber)?.intValue == 0o700)
+        #expect((fileAttributes[.posixPermissions] as? NSNumber)?.intValue == 0o600)
+        let lines = try String(contentsOf: channel.fileURL, encoding: .utf8)
+            .split(separator: "\n")
+            .map { try JSONDecoder().decode(StageRecord.self, from: Data($0.utf8)) }
+        #expect(lines.map(\.stage) == ["lifecycleTask.enter", "providerDiscovery.request.created"])
+        #expect(lines.map(\.sequence) == [1, 2])
+        #expect(lines.allSatisfy { $0.schemaVersion == 1 && !$0.timestamp.isEmpty })
+        #expect(lines.allSatisfy { $0.keys == ["schemaVersion", "sequence", "timestamp", "stage"] })
+    }
+
+    @Test
+    func initializationTruncatesPreviousStages() throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let first = try LifecycleTraceFileChannel(directoryURL: directory)
+        first.append(stage: "run.enter")
+        let second = try LifecycleTraceFileChannel(directoryURL: directory)
+
+        #expect(try String(contentsOf: second.fileURL, encoding: .utf8) == "")
+    }
+
+    private struct StageRecord: Decodable {
+        let schemaVersion: Int
+        let sequence: Int
+        let timestamp: String
+        let stage: String
+        let keys: Set<String>
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: AnyCodingKey.self)
+            schemaVersion = try container.decode(Int.self, forKey: AnyCodingKey("schemaVersion"))
+            sequence = try container.decode(Int.self, forKey: AnyCodingKey("sequence"))
+            timestamp = try container.decode(String.self, forKey: AnyCodingKey("timestamp"))
+            stage = try container.decode(String.self, forKey: AnyCodingKey("stage"))
+            keys = Set(container.allKeys.map(\.stringValue))
+        }
+    }
+
+    private struct AnyCodingKey: CodingKey {
+        let stringValue: String
+        let intValue: Int? = nil
+
+        init(_ string: String) { stringValue = string }
+        init?(stringValue: String) { self.stringValue = stringValue }
+        init?(intValue: Int) { return nil }
+    }
+}

@@ -17,6 +17,48 @@ struct RuntimeCommandBuilder {
         }
         return arguments
     }
+
+    func managedArguments(
+        root: RepoRoot,
+        endpointIdentity: String,
+        controlPlaneURL: URL,
+        mappingsURL: URL,
+        approvalsURL: URL,
+    ) -> [String] {
+        [
+            "dist/index.js",
+            "--port", String(port),
+            "--host", host,
+            "--allowed-host", allowedHost,
+            "--controlled",
+            "--cloudflare-access-exchange",
+            "--endpoint-identity", endpointIdentity,
+            "--control-plane-url", controlPlaneURL.absoluteString,
+            "--device-repo-mappings-file", mappingsURL.path,
+            "--local-root-approvals-file", approvalsURL.path,
+            // The managed mapping/approval files provide request-scoped
+            // authority. This single bootstrap mapping is still required so
+            // the 8788 process has a stable PLANLOOP runtime identity.
+            "--root-map", "\(root.alias)=\(root.path)",
+        ]
+    }
+}
+
+struct RuntimeEnvironmentBuilder {
+    func environment(
+        runtimeDirectory: URL,
+        ripgrepURL: URL,
+        requireRepositoryProvenance: Bool = false,
+    ) -> [String: String] {
+        var environment = [
+            "PATH": runtimeDirectory.path,
+            "MCP_RG_BIN": ripgrepURL.path,
+        ]
+        if requireRepositoryProvenance {
+            environment["MCP_REQUIRE_REPO_PROVENANCE"] = "true"
+        }
+        return environment
+    }
 }
 
 struct TunnelCommandBuilder {

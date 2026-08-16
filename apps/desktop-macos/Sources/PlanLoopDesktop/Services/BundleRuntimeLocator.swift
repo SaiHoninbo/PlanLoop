@@ -15,18 +15,32 @@ struct BundleRuntimeLocator {
         runtimeDirectory?.appendingPathComponent("cloudflared", isDirectory: false)
     }
 
+    var ripgrepURL: URL? {
+        runtimeDirectory?.appendingPathComponent("rg", isDirectory: false)
+    }
+
     var mcpRuntimeDirectory: URL? {
         runtimeDirectory?.appendingPathComponent("planloop-mcp", isDirectory: true)
     }
 
     func missingResources() -> [String] {
-        [
+        let executableResources: [(URL?, String)] = [
             (nodeURL, "bundled Node runtime"),
             (cloudflaredURL, "bundled cloudflared"),
+            (ripgrepURL, "bundled ripgrep runtime"),
+        ]
+        let fileResources: [(URL?, String)] = [
             (mcpRuntimeDirectory?.appendingPathComponent("dist/index.js"), "bundled PlanLoopMCP build"),
             (runtimeDirectory?.appendingPathComponent("runtime-manifest.json"), "runtime manifest"),
-        ].compactMap { url, label in
-            guard let url, FileManager.default.isExecutableFile(atPath: url.path) || FileManager.default.fileExists(atPath: url.path) else {
+        ]
+
+        return executableResources.compactMap { url, label in
+            guard let url, FileManager.default.isExecutableFile(atPath: url.path) else {
+                return label
+            }
+            return nil
+        } + fileResources.compactMap { url, label in
+            guard let url, FileManager.default.fileExists(atPath: url.path) else {
                 return label
             }
             return nil

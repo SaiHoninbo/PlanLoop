@@ -1,5 +1,7 @@
 import Foundation
 import Testing
+import AppKit
+import AuthenticationServices
 @testable import PlanLoopDesktop
 
 @MainActor
@@ -17,7 +19,8 @@ struct OAuthPKCEClientTests {
             authorizationEndpoint: URL(string: "https://idp.example/authorize")!,
             tokenEndpoint: URL(string: "https://idp.example/token")!,
             clientId: "planloop-desktop",
-            redirectURI: "planloop://oauth/callback",
+            audience: "https://api.planloop.example",
+            redirectURI: "com.planloop.desktop://oauth/callback",
             scopes: ["openid", "profile"],
         )
         let request = OAuthPKCEClient(configuration: config).authorizationRequest(
@@ -26,6 +29,243 @@ struct OAuthPKCEClientTests {
         )
         let query = URLComponents(url: request.url, resolvingAgainstBaseURL: false)?.queryItems ?? []
         #expect(query.first(where: { $0.name == "code_challenge_method" })?.value == "S256")
+        #expect(query.first(where: { $0.name == "audience" })?.value == "https://api.planloop.example")
         #expect(query.first(where: { $0.name == "client_secret" }) == nil)
+    }
+
+    @Test
+    func authorizeUsesRealAnchorAndStartsExactlyOnce() async throws {
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 320, height: 200),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: true,
+        )
+        var traces: [OAuthPKCETraceEvent] = []
+        var mockSession: MockOAuthAuthenticationSession?
+        let client = OAuthPKCEClient(
+            configuration: makeConfiguration(),
+            authenticationSessionFactory: { _, _, completion in
+                let session = MockOAuthAuthenticationSession(
+                    completion: completion,
+                    callbackURL: URL(string: "com.planloop.desktop://oauth/callback?code=code-1&state=state-1"),
+                )
+                mockSession = session
+                return session
+            },
+            presentationAnchorProvider: { window },
+        )
+        client.setTraceHandler { traces.append($0) }
+
+        let authorization = try await client.authorize(state: "state-1")
+        await Task.yield()
+
+        #expect(authorization.code == "code-1")
+        #expect(mockSession?.startCount == 1)
+        #expect(mockSession?.presentationContextProvider != nil)
+        #expect(traces.map(\.stage).contains("oauth.authorize.enter"))
+        #expect(traces.map(\.stage).contains("oauth.presentationAnchor.resolved"))
+        #expect(traces.map(\.stage).contains("oauth.authenticationSession.created"))
+        #expect(traces.map(\.stage).contains("oauth.authenticationSession.start.called"))
+        #expect(traces.map(\.stage).contains("oauth.authenticationSession.start.returned_true"))
+        #expect(traces.map(\.stage).contains("oauth.callback.received"))
+    }
+
+    @Test
+    func missingRealAnchorFailsClosedWithoutCreatingSession() async {
+        var factoryCallCount = 0
+        let client = OAuthPKCEClient(
+            configuration: makeConfiguration(),
+            authenticationSessionFactory: { _, _, completion in
+                factoryCallCount += 1
+                return MockOAuthAuthenticationSession(completion: completion)
+            },
+            presentationAnchorProvider: { nil },
+        )
+
+        do {
+            _ = try await client.authorize(state: "state-1")
+            Issue.record("authorize unexpectedly succeeded without a real presentation anchor")
+        } catch {
+            #expect(error.localizedDescription == OAuthPKCEError.presentationUnavailable.localizedDescription)
+        }
+        #expect(factoryCallCount == 0)
+    }
+
+    @Test
+    func startFalseFailsClosedAndIsTraced() async {
+        var traces: [OAuthPKCETraceEvent] = []
+        var mockSession: MockOAuthAuthenticationSession?
+        let client = OAuthPKCEClient(
+            configuration: makeConfiguration(),
+            authenticationSessionFactory: { _, _, completion in
+                let session = MockOAuthAuthenticationSession(completion: completion, startResult: false)
+                mockSession = session
+                return session
+            },
+            presentationAnchorProvider: { NSWindow() },
+        )
+        client.setTraceHandler { traces.append($0) }
+
+        do {
+            _ = try await client.authorize(state: "state-1")
+            Issue.record("authorize unexpectedly succeeded when start returned false")
+        } catch {
+            #expect(error.localizedDescription == OAuthPKCEError.presentationUnavailable.localizedDescription)
+        }
+        #expect(mockSession?.startCount == 1)
+        #expect(traces.map(\.stage).contains("oauth.authenticationSession.start.returned_false"))
+    }
+
+    @Test
+    func callbackStateMismatchFailsClosed() async {
+        let client = OAuthPKCEClient(
+            configuration: makeConfiguration(),
+            authenticationSessionFactory: { _, _, completion in
+                MockOAuthAuthenticationSession(
+                    completion: completion,
+                    callbackURL: URL(string: "com.planloop.desktop://oauth/callback?code=code-1&state=wrong-state"),
+                )
+            },
+            presentationAnchorProvider: { NSWindow() },
+        )
+
+        do {
+            _ = try await client.authorize(state: "state-1")
+            Issue.record("authorize unexpectedly accepted a mismatched callback state")
+        } catch {
+            #expect(error.localizedDescription == OAuthPKCEError.invalidCallback.localizedDescription)
+        }
+    }
+
+    @Test
+    func callbackAuthorityComponentsFailClosed() async {
+        let invalidCallbacks = [
+            "attacker.app://oauth/callback?code=code-1&state=state-1",
+            "com.planloop.desktop://attacker/callback?code=code-1&state=state-1",
+            "com.planloop.desktop://oauth/other?code=code-1&state=state-1",
+            "com.planloop.desktop://user@oauth/callback?code=code-1&state=state-1",
+            "com.planloop.desktop://oauth:443/callback?code=code-1&state=state-1",
+            "com.planloop.desktop://oauth/callback?code=code-1&state=state-1#fragment",
+            "com.planloop.desktop://oauth/callback?state=state-1",
+            "com.planloop.desktop://oauth/callback?code=code-1",
+            "com.planloop.desktop://oauth/callback?code=&state=state-1",
+            "com.planloop.desktop://oauth/callback?code=code-1&code=code-2&state=state-1",
+            "com.planloop.desktop://oauth/callback?code=code-1&state=state-1&state=state-1",
+        ]
+
+        for callback in invalidCallbacks {
+            let client = OAuthPKCEClient(
+                configuration: makeConfiguration(),
+                authenticationSessionFactory: { _, _, completion in
+                    MockOAuthAuthenticationSession(
+                        completion: completion,
+                        callbackURL: URL(string: callback),
+                    )
+                },
+                presentationAnchorProvider: { NSWindow() },
+            )
+
+            do {
+                _ = try await client.authorize(state: "state-1")
+                Issue.record("authorize unexpectedly accepted invalid callback: \(callback)")
+            } catch {
+                #expect(error.localizedDescription == OAuthPKCEError.invalidCallback.localizedDescription)
+            }
+        }
+    }
+
+    @Test
+    func cancellationCancelsAndRetainsSessionUntilCancelled() async {
+        var mockSession: MockOAuthAuthenticationSession?
+        let client = OAuthPKCEClient(
+            configuration: makeConfiguration(),
+            authenticationSessionFactory: { _, _, completion in
+                let session = MockOAuthAuthenticationSession(completion: completion)
+                mockSession = session
+                return session
+            },
+            presentationAnchorProvider: { NSWindow() },
+        )
+
+        let task = Task { try await client.authorize(state: "state-1") }
+        await Task.yield()
+        task.cancel()
+
+        do {
+            _ = try await task.value
+            Issue.record("cancelled authorize unexpectedly succeeded")
+        } catch {
+            #expect(mockSession?.cancelCount == 1)
+        }
+    }
+
+    @Test
+    func traceDoesNotContainAuthorizationSecrets() async throws {
+        var traces: [OAuthPKCETraceEvent] = []
+        let client = OAuthPKCEClient(
+            configuration: makeConfiguration(),
+            authenticationSessionFactory: { _, _, completion in
+                MockOAuthAuthenticationSession(
+                    completion: completion,
+                    callbackURL: URL(string: "com.planloop.desktop://oauth/callback?code=code-1&state=state-1"),
+                )
+            },
+            presentationAnchorProvider: { NSWindow() },
+        )
+        client.setTraceHandler { traces.append($0) }
+
+        _ = try await client.authorize(state: "state-1")
+        await Task.yield()
+
+        let details = traces.map(\.detail).joined(separator: "|")
+        #expect(!details.contains("state-1"))
+        #expect(!details.contains("code-1"))
+        #expect(!details.contains("verifier"))
+        #expect(!details.contains("token"))
+    }
+
+    private func makeConfiguration() -> OAuthConfiguration {
+        OAuthConfiguration(
+            authorizationEndpoint: URL(string: "https://idp.example/authorize")!,
+            tokenEndpoint: URL(string: "https://idp.example/token")!,
+            clientId: "planloop-desktop",
+            audience: "https://api.planloop.example",
+            redirectURI: "com.planloop.desktop://oauth/callback",
+            scopes: ["openid", "profile"],
+        )
+    }
+}
+
+@MainActor
+private final class MockOAuthAuthenticationSession: OAuthAuthenticationSession {
+    var presentationContextProvider: ASWebAuthenticationPresentationContextProviding?
+    let completion: OAuthAuthenticationCompletion
+    let callbackURL: URL?
+    let startResult: Bool
+    private(set) var startCount = 0
+    private(set) var cancelCount = 0
+
+    init(
+        completion: @escaping OAuthAuthenticationCompletion,
+        callbackURL: URL? = nil,
+        startResult: Bool = true,
+    ) {
+        self.completion = completion
+        self.callbackURL = callbackURL
+        self.startResult = startResult
+    }
+
+    func start() -> Bool {
+        startCount += 1
+        if startResult, let callbackURL {
+            completion(callbackURL, nil)
+        }
+        return startResult
+    }
+
+    func cancel() {
+        cancelCount += 1
+        completion(nil, OAuthPKCEError.authorizationCancelled)
     }
 }

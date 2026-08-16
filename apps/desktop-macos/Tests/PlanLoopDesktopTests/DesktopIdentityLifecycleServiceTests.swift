@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Testing
 @testable import PlanLoopDesktop
@@ -27,14 +28,107 @@ struct DesktopIdentityLifecycleServiceTests {
         #expect(cloud.requestedMembershipId == Self.configuration().membershipId)
         #expect(cloud.requestedIdempotencyKey == "idempotency-1")
         #expect(cloud.createdSessionDeviceId == FixedLifecycleIdentity.device)
+        #expect(cloud.leaseAcquireCount == 1)
+        #expect(cloud.declarationCalls.isEmpty)
+        #expect(cloud.bindingCount == 0)
         #expect(service.snapshot.deviceId == FixedLifecycleIdentity.device)
         #expect(service.snapshot.sessionId == MockLifecycleCloud.session)
         #expect(authorities.compactMap { $0 }.last?.sessionId == MockLifecycleCloud.session)
 
         service.signOut()
+        try await Task.sleep(nanoseconds: 5_000_000)
         #expect(service.snapshot.state == .stopped)
+        #expect(cloud.leaseReleaseCount == 1)
         #expect((authorities.last ?? nil) == nil)
         #expect(tokenStore.value == nil)
+    }
+
+    @Test
+    func activeDeviceReenrollmentResumesExistingAuthorityWithoutEnrollmentRetry() async throws {
+        let cloud = MockLifecycleCloud()
+        cloud.challengeError = CloudDeviceClientError.rejectedWithCode(409, "ACTIVE_DEVICE_REENROLLMENT_FORBIDDEN")
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: MemoryOAuthTokenStore(),
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+            heartbeatIntervalNanoseconds: 1_000_000,
+        )
+
+        service.start(configuration: Self.configuration())
+        try await waitUntil { service.snapshot.state == .active && cloud.heartbeatCount > 0 }
+
+        #expect(cloud.challengeRequestCount == 1)
+        #expect(cloud.enrollmentRequestCount == 0)
+        #expect(cloud.statusRequestCount == 0)
+        #expect(cloud.createdSessionCount == 1)
+        #expect(cloud.declarationCalls.isEmpty)
+        #expect(cloud.bindingCount == 0)
+        #expect(service.snapshot.sessionId == MockLifecycleCloud.session)
+        service.stop()
+    }
+
+    @Test
+    func concurrencyLimitRejectionStopsBeforeSessionCreation() async throws {
+        let cloud = MockLifecycleCloud()
+        cloud.leaseError = CloudDeviceClientError.rejectedWithCode(409, "DESKTOP_CONCURRENCY_LIMIT_REACHED")
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: MemoryOAuthTokenStore(),
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+        )
+
+        service.start(configuration: Self.configuration())
+        try await waitUntil { service.snapshot.state == .failed }
+
+        #expect(cloud.leaseAcquireCount == 1)
+        #expect(cloud.createdSessionCount == 0)
+        #expect(cloud.heartbeatCount == 0)
+    }
+
+    @Test
+    func nonResume409FailsClosedWithoutEnrollmentRetry() async throws {
+        let cloud = MockLifecycleCloud()
+        cloud.challengeError = CloudDeviceClientError.rejectedWithCode(409, "ENROLLMENT_CHALLENGE_INVALID")
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: MemoryOAuthTokenStore(),
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+        )
+
+        service.start(configuration: Self.configuration())
+        try await waitUntil { service.snapshot.state == .failed }
+
+        #expect(cloud.enrollmentRequestCount == 0)
+        #expect(cloud.statusRequestCount == 0)
+        #expect(cloud.createdSessionCount == 0)
+        #expect(service.snapshot.sessionId.isEmpty)
+    }
+
+    @Test
+    func browserAuthorizationTakesPrecedenceOverStoredToken() async throws {
+        let cloud = MockLifecycleCloud()
+        let oauth = MockLifecycleOAuth()
+        let tokenStore = MemoryOAuthTokenStore()
+        try tokenStore.save(
+            OAuthTokens(accessToken: "stored-token", tokenType: "Bearer", expiresIn: 3600, refreshToken: "stored-refresh-token"),
+            savedAt: Date(),
+        )
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: tokenStore,
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in oauth },
+            heartbeatIntervalNanoseconds: 1_000_000,
+        )
+
+        service.start(configuration: Self.configuration())
+        try await waitUntil { service.snapshot.state == .active }
+
+        #expect(oauth.authorizeCount == 1)
+        #expect(cloud.lastAccessToken == "access-token")
     }
 
     @Test
@@ -45,6 +139,7 @@ struct DesktopIdentityLifecycleServiceTests {
             tokenStore: MemoryOAuthTokenStore(),
             cloudFactory: { _, _ in cloud },
             oauthFactory: { _ in MockLifecycleOAuth() },
+            lifecycleTraceFileChannel: nil,
             heartbeatIntervalNanoseconds: 1_000_000,
         )
 
@@ -56,6 +151,9 @@ struct DesktopIdentityLifecycleServiceTests {
         #expect(service.snapshot.deviceId.isEmpty)
         #expect(service.snapshot.sessionId.isEmpty)
         #expect(cloud.heartbeatCount > 0)
+        #expect(cloud.declarationCalls.isEmpty)
+        #expect(cloud.bindingCount == 0)
+        #expect(cloud.leaseReleaseCount == 1)
     }
 
     @Test
@@ -81,8 +179,701 @@ struct DesktopIdentityLifecycleServiceTests {
         #expect(service.snapshot.sessionId.isEmpty)
     }
 
-    private static func configuration() -> DesktopConfiguration {
+    @Test
+    func pendingEnrollmentCanBeExplicitlyApprovedWithoutRestartingOAuth() async throws {
+        let cloud = MockLifecycleCloud()
+        cloud.requestStatus = "PENDING"
+        cloud.deviceStatus = "PENDING"
+        let oauth = MockLifecycleOAuth()
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: MemoryOAuthTokenStore(),
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in oauth },
+            heartbeatIntervalNanoseconds: 1_000_000,
+        )
+
+        service.start(configuration: Self.configuration())
+        try await waitUntil { service.snapshot.state == .awaitingApproval }
+        #expect(service.hasPendingEnrollmentApproval)
+
+        await service.approvePendingEnrollment()
+        try await waitUntil { service.snapshot.state == .active && cloud.heartbeatCount > 0 }
+
+        #expect(oauth.authorizeCount == 1)
+        #expect(cloud.approvalCount == 1)
+        #expect(cloud.approvedRequestId == "00000000-0000-0000-0000-000000000006")
+        #expect(cloud.createdSessionDeviceId == FixedLifecycleIdentity.device)
+        #expect(!service.hasPendingEnrollmentApproval)
+        #expect(cloud.declarationCalls.isEmpty)
+        #expect(cloud.bindingCount == 0)
+
+        await service.approvePendingEnrollment()
+        #expect(cloud.approvalCount == 1)
+        service.stop()
+    }
+
+    @Test
+    func rejectedApprovalFailsClosedWithoutRetryAndClearsPendingContext() async throws {
+        let cloud = MockLifecycleCloud()
+        cloud.requestStatus = "PENDING"
+        cloud.deviceStatus = "PENDING"
+        cloud.approvalError = CloudDeviceClientError.rejected(403)
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: MemoryOAuthTokenStore(),
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+        )
+
+        service.start(configuration: Self.configuration())
+        try await waitUntil { service.snapshot.state == .awaitingApproval }
+        await service.approvePendingEnrollment()
+
+        #expect(cloud.approvalCount == 1)
+        #expect(!service.hasPendingEnrollmentApproval)
+        #expect(service.snapshot.state == .failed)
+        #expect(cloud.createdSessionDeviceId == nil)
+    }
+
+    @Test
+    func mismatchedApprovalBindingFailsClosedAndDoesNotCreateSession() async throws {
+        let cloud = MockLifecycleCloud()
+        cloud.requestStatus = "PENDING"
+        cloud.deviceStatus = "PENDING"
+        cloud.approvalResponseDeviceId = "00000000-0000-0000-0000-000000000099"
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: MemoryOAuthTokenStore(),
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+        )
+
+        service.start(configuration: Self.configuration())
+        try await waitUntil { service.snapshot.state == .awaitingApproval }
+        await service.approvePendingEnrollment()
+
+        #expect(cloud.approvalCount == 1)
+        #expect(!service.hasPendingEnrollmentApproval)
+        #expect(service.snapshot.state == .failed)
+        #expect(cloud.createdSessionDeviceId == nil)
+    }
+
+    @Test
+    func stopAndSignOutClearPendingApprovalContext() async throws {
+        let firstCloud = MockLifecycleCloud()
+        firstCloud.requestStatus = "PENDING"
+        firstCloud.deviceStatus = "PENDING"
+        let firstService = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: MemoryOAuthTokenStore(),
+            cloudFactory: { _, _ in firstCloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+        )
+        firstService.start(configuration: Self.configuration())
+        try await waitUntil { firstService.snapshot.state == .awaitingApproval }
+        #expect(firstService.hasPendingEnrollmentApproval)
+        firstService.stop()
+        #expect(!firstService.hasPendingEnrollmentApproval)
+
+        let secondCloud = MockLifecycleCloud()
+        secondCloud.requestStatus = "PENDING"
+        secondCloud.deviceStatus = "PENDING"
+        let secondService = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: MemoryOAuthTokenStore(),
+            cloudFactory: { _, _ in secondCloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+        )
+        secondService.start(configuration: Self.configuration())
+        try await waitUntil { secondService.snapshot.state == .awaitingApproval }
+        secondService.signOut()
+        #expect(!secondService.hasPendingEnrollmentApproval)
+    }
+
+    @Test
+    func missingAudienceFailsClosedBeforeOAuthTokenOrEnrollment() async throws {
+        let cloud = MockLifecycleCloud()
+        cloud.providerAudience = ""
+        let oauth = MockLifecycleOAuth()
+        let tokenStore = MemoryOAuthTokenStore()
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: tokenStore,
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in oauth },
+        )
+
+        service.start(configuration: Self.configuration())
+        try await waitUntil { service.snapshot.state == .failed }
+
+        #expect(oauth.authorizeCount == 0)
+        #expect(tokenStore.value == nil)
+        #expect(cloud.requestedMembershipId.isEmpty)
+        #expect(cloud.createdSessionDeviceId == nil)
+        #expect(cloud.heartbeatCount == 0)
+    }
+
+    @Test
+    func lifecyclePrefersAsyncIdentityAndOAuthPersistenceBoundaries() async throws {
+        let cloud = MockLifecycleCloud()
+        let oauth = MockLifecycleOAuth()
+        let identity = AsyncLifecycleIdentity()
+        let tokenStore = AsyncMemoryOAuthTokenStore()
+        let service = DesktopIdentityLifecycleService(
+            identity: identity,
+            tokenStore: tokenStore,
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in oauth },
+            heartbeatIntervalNanoseconds: 1_000_000,
+        )
+
+        service.start(configuration: Self.configuration())
+        try await waitUntil { service.snapshot.state == .active }
+
+        #expect(identity.asyncDeviceIdCount == 1)
+        #expect(identity.asyncIdempotencyCount == 1)
+        #expect(identity.syncDeviceIdCount == 0)
+        #expect(identity.syncIdempotencyCount == 0)
+        #expect(tokenStore.asyncSaveCount == 1)
+        #expect(tokenStore.syncSaveCount == 0)
+
+        service.stop()
+    }
+
+    @Test
+    func lifecycleTraceProvesTaskAndProviderDiscoveryProgression() async throws {
+        let cloud = MockLifecycleCloud()
+        let traceDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("planloop-lifecycle-service-trace-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: traceDirectory) }
+        let traceChannel = try LifecycleTraceFileChannel(directoryURL: traceDirectory)
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: MemoryOAuthTokenStore(),
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+            lifecycleTraceFileChannel: traceChannel,
+            heartbeatIntervalNanoseconds: 1_000_000,
+        )
+
+        service.start(configuration: Self.configuration())
+        try await waitUntil { service.snapshot.state == .active }
+
+        let stages = service.traceEvents.map(\.stage)
+        #expect(service.startInvocationCount == 1)
+        #expect(service.stopInvocationCount == 1)
+        #expect(stages.contains("start.enter"))
+        #expect(stages.contains("lifecycleTask.created"))
+        #expect(stages.contains("lifecycleTask.enter"))
+        #expect(stages.contains("run.enter"))
+        #expect(stages.contains("cloudClient.created"))
+        #expect(stages.contains("providerDiscovery.completed"))
+        #expect(stages.contains("oauthClient.created"))
+        #expect(stages.contains("oauthAuthorization.started"))
+        #expect(stages.contains("oauthAuthorization.completed"))
+
+        let persistedStages = try String(contentsOf: traceChannel.fileURL, encoding: .utf8)
+            .split(separator: "\n")
+            .compactMap { line -> String? in
+                let object = try JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any]
+                return object?["stage"] as? String
+            }
+        #expect(persistedStages.contains("lifecycleTask.enter"))
+        #expect(persistedStages.contains("run.enter"))
+        #expect(persistedStages.contains("providerDiscovery.completed"))
+
+        service.stop()
+    }
+
+    @Test
+    func managedAuthorityRegistersEndpointAndMaterializesControlledBinding() async throws {
+        let cloud = MockLifecycleCloud()
+        cloud.sessionRepositoryId = "repository-1"
+        cloud.sessionActiveGoalRef = "goal-1"
+        let managedStore = MockManagedRuntimeStore()
+        let authorities = LockedAuthorityCollector()
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: MemoryOAuthTokenStore(),
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+            managedRuntimeStore: managedStore,
+            heartbeatIntervalNanoseconds: 1_000_000,
+        )
+        service.onAuthorityChanged = { authority in authorities.append(authority) }
+
+        service.start(configuration: Self.configuration())
+        try await waitUntil { service.snapshot.state == .active }
+
+        #expect(cloud.endpointRegistrationCount == 1)
+        #expect(managedStore.materializationCount == 1)
+        let activeAuthority = authorities.values.compactMap { $0 }.last
+        #expect(activeAuthority?.endpointIdentity == "endpoint_identity_123456")
+        #expect(activeAuthority?.managedRuntime?.port == 8788)
+        #expect(activeAuthority?.repositoryId == "repository-1")
+        service.stop()
+    }
+
+    @Test
+    func freshSessionWithoutGoalMaterializesDiscoveryRuntimeWhileFilesystemAuthorityRemainsDeferred() async throws {
+        let root = try temporaryRepositoryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cloud = MockLifecycleCloud()
+        cloud.sessionActiveGoalRef = nil
+        cloud.repositoryDiscoveryEntries = [MockLifecycleCloud.discoveryEntry(
+            repositoryId: "repository-1",
+            alias: "planloop",
+            remote: "https://github.com/example/planloop",
+            pathHash: repositoryPathHash(root),
+            locationRevision: 1,
+        )]
+        let managedStore = MockManagedRuntimeStore()
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: MemoryOAuthTokenStore(),
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+            managedRuntimeStore: managedStore,
+            heartbeatIntervalNanoseconds: 1_000_000,
+        )
+
+        service.start(configuration: Self.configuration(roots: [RepoRoot(
+            alias: "planloop",
+            path: root.path,
+            normalizedRemoteIdentity: "https://github.com/example/planloop",
+            defaultBranch: "main",
+        )]))
+        try await waitUntil { service.snapshot.state == .active }
+
+        #expect(cloud.discoveryCount == 1)
+        #expect(cloud.declarationCalls.isEmpty)
+        #expect(cloud.bindingCount == 0)
+        #expect(cloud.endpointRegistrationCount == 1)
+        #expect(managedStore.materializationCount == 1)
+        #expect(managedStore.lastActiveGoalRef == nil)
+        #expect(managedStore.lastRepositoryBindingCount == 1)
+        service.stop()
+    }
+
+    @Test
+    func normalLifecycleRequiresPreexistingExactPlanLoopDeclarationWithoutCreatingIt() async throws {
+        let root = try temporaryRepositoryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cloud = MockLifecycleCloud()
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: MemoryOAuthTokenStore(),
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+            managedRuntimeStore: MockManagedRuntimeStore(),
+            heartbeatIntervalNanoseconds: 1_000_000,
+        )
+        let configuration = Self.configuration(roots: [RepoRoot(
+            alias: "planloop",
+            path: root.path,
+            normalizedRemoteIdentity: "https://github.com/example/planloop",
+            defaultBranch: "main",
+        )])
+
+        service.start(configuration: configuration)
+        try await waitUntil { service.snapshot.state == .failed }
+
+        #expect(cloud.discoveryCount == 1)
+        #expect(cloud.declarationCalls.isEmpty)
+        #expect(cloud.bindingCount == 0)
+        #expect(cloud.endpointRegistrationCount == 0)
+        #expect(cloud.heartbeatCount == 0)
+        #expect(service.snapshot.message.contains("獨立授權"))
+        #expect(cloud.leaseReleaseCount == 1)
+    }
+
+    @Test
+    func changedRepositoryPathFailsClosedWithoutImplicitRebind() async throws {
+        let root = try temporaryRepositoryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cloud = MockLifecycleCloud()
+        cloud.repositoryRegistryRevision = 7
+        cloud.repositoryDiscoveryEntries = [MockLifecycleCloud.discoveryEntry(
+            repositoryId: "repository-1",
+            alias: "planloop",
+            remote: "https://github.com/example/planloop",
+            pathHash: String(repeating: "a", count: 64),
+            locationRevision: 4,
+        )]
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: MemoryOAuthTokenStore(),
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+            managedRuntimeStore: MockManagedRuntimeStore(),
+            heartbeatIntervalNanoseconds: 1_000_000,
+        )
+
+        service.start(configuration: Self.configuration(roots: [RepoRoot(
+            alias: "planloop",
+            path: root.path,
+            normalizedRemoteIdentity: "https://github.com/example/planloop",
+            defaultBranch: "main",
+        )]))
+        try await waitUntil { service.snapshot.state == .failed }
+
+        #expect(cloud.discoveryCount == 1)
+        #expect(cloud.declarationCalls.isEmpty)
+        #expect(cloud.bindingCount == 0)
+        #expect(cloud.endpointRegistrationCount == 0)
+        #expect(cloud.heartbeatCount == 0)
+        #expect(service.snapshot.message.contains("獨立授權"))
+        #expect(cloud.leaseReleaseCount == 1)
+    }
+
+    @Test
+    func configuredRootsWithoutDiscoveryCapabilityFailClosedBeforeEndpointOrMaterialization() async throws {
+        let root = try temporaryRepositoryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cloud = MockLifecycleCloudWithoutRepositoryDiscovery()
+        let managedStore = MockManagedRuntimeStore()
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: MemoryOAuthTokenStore(),
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+            managedRuntimeStore: managedStore,
+        )
+
+        service.start(configuration: Self.configuration(roots: [RepoRoot(
+            alias: "planloop",
+            path: root.path,
+            normalizedRemoteIdentity: "https://github.com/example/planloop",
+            defaultBranch: "main",
+        )]))
+        try await waitUntil { service.snapshot.state == .failed }
+
+        #expect(cloud.leaseAcquireCount == 1)
+        #expect(cloud.leaseReleaseCount == 1)
+        #expect(cloud.endpointRegistrationCount == 0)
+        #expect(cloud.declarationCallCount == 0)
+        #expect(cloud.bindingCount == 0)
+        #expect(managedStore.materializationCount == 0)
+    }
+
+    @Test
+    func exactExistingRepositoryDeclarationMaterializesWithoutMutation() async throws {
+        let root = try temporaryRepositoryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cloud = MockLifecycleCloud()
+        cloud.repositoryRegistryRevision = 7
+        cloud.repositoryDiscoveryEntries = [MockLifecycleCloud.discoveryEntry(
+            repositoryId: "repository-1",
+            alias: "planloop",
+            remote: "https://github.com/example/planloop",
+            pathHash: repositoryPathHash(root),
+            locationRevision: 4,
+        )]
+        let managedStore = MockManagedRuntimeStore()
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: MemoryOAuthTokenStore(),
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+            managedRuntimeStore: managedStore,
+        )
+
+        service.start(configuration: Self.configuration(roots: [RepoRoot(
+            alias: "planloop",
+            path: root.path,
+            normalizedRemoteIdentity: "https://github.com/example/planloop",
+            defaultBranch: "main",
+        )]))
+        try await waitUntil { service.snapshot.state == .active }
+
+        #expect(cloud.discoveryCount == 1)
+        #expect(cloud.declarationCalls.isEmpty)
+        #expect(cloud.bindingCount == 0)
+        #expect(managedStore.lastRepositoryBindingCount == 1)
+        service.stop()
+    }
+
+    @Test
+    func existingSessionRepositoryReadbackIsValidatedWithoutRebinding() async throws {
+        let root = try temporaryRepositoryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cloud = MockLifecycleCloud()
+        cloud.sessionRepositoryId = "repository-1"
+        cloud.repositoryDiscoveryEntries = [MockLifecycleCloud.discoveryEntry(
+            repositoryId: "repository-1",
+            alias: "planloop",
+            remote: "https://github.com/example/planloop",
+            pathHash: repositoryPathHash(root),
+            locationRevision: 1,
+        )]
+        let managedStore = MockManagedRuntimeStore()
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: MemoryOAuthTokenStore(),
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+            managedRuntimeStore: managedStore,
+            heartbeatIntervalNanoseconds: 1_000_000,
+        )
+
+        service.start(configuration: Self.configuration(roots: [RepoRoot(
+            alias: "planloop",
+            path: root.path,
+            normalizedRemoteIdentity: "https://github.com/example/planloop",
+            defaultBranch: "main",
+        )]))
+        try await waitUntil { service.snapshot.state == .active }
+
+        #expect(cloud.declarationCalls.isEmpty)
+        #expect(cloud.bindingCount == 0)
+        #expect(managedStore.lastRepositoryBindingCount == 1)
+        service.stop()
+    }
+
+    @Test
+    func sessionRepositoryOutsideDiscoveryFailsClosedWithoutRebinding() async throws {
+        let root = try temporaryRepositoryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cloud = MockLifecycleCloud()
+        cloud.sessionRepositoryId = "repository-outside-discovery"
+        cloud.repositoryDiscoveryEntries = [MockLifecycleCloud.discoveryEntry(
+            repositoryId: "repository-1",
+            alias: "planloop",
+            remote: "https://github.com/example/planloop",
+            pathHash: repositoryPathHash(root),
+            locationRevision: 1,
+        )]
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: MemoryOAuthTokenStore(),
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+            managedRuntimeStore: MockManagedRuntimeStore(),
+        )
+
+        service.start(configuration: Self.configuration(roots: [RepoRoot(
+            alias: "planloop",
+            path: root.path,
+            normalizedRemoteIdentity: "https://github.com/example/planloop",
+            defaultBranch: "main",
+        )]))
+        try await waitUntil { service.snapshot.state == .failed }
+
+        #expect(cloud.declarationCalls.isEmpty)
+        #expect(cloud.bindingCount == 0)
+        #expect(cloud.leaseReleaseCount == 1)
+    }
+
+    @Test
+    func threeActiveDeclaredRepositoriesMaterializeWithoutDeclarationOrGlobalBinding() async throws {
+        let roots = try (1...3).map { index -> URL in
+            let root = try temporaryRepositoryDirectory()
+            return root
+        }
+        defer { for root in roots { try? FileManager.default.removeItem(at: root) } }
+        let cloud = MockLifecycleCloud()
+        let managedStore = MockManagedRuntimeStore()
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: MemoryOAuthTokenStore(),
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+            managedRuntimeStore: managedStore,
+            heartbeatIntervalNanoseconds: 1_000_000,
+        )
+        let aliases = ["planloop", "desktop_control", "idin_pm"]
+        let repoRoots = roots.enumerated().map { index, root in
+            RepoRoot(
+                alias: aliases[index],
+                path: root.path,
+                normalizedRemoteIdentity: "https://github.com/example/\(aliases[index])",
+                defaultBranch: "main",
+            )
+        }
+        cloud.repositoryDiscoveryEntries = repoRoots.enumerated().map { index, root in
+            MockLifecycleCloud.discoveryEntry(
+                repositoryId: "repository-\(index + 1)",
+                alias: root.alias,
+                remote: root.normalizedRemoteIdentity!,
+                pathHash: repositoryPathHash(roots[index]),
+                locationRevision: index + 1,
+            )
+        }
+
+        service.start(configuration: Self.configuration(roots: repoRoots))
+        try await waitUntil { service.snapshot.state == .active }
+
+        #expect(cloud.discoveryCount == 1)
+        #expect(cloud.declarationCalls.isEmpty)
+        #expect(cloud.bindingCount == 0)
+        #expect(managedStore.lastRepositoryBindingCount == 3)
+        service.stop()
+    }
+
+    @Test
+    func missingNonPlanLoopDeclarationIsAliasLocalWithoutBlockingCanonicalBootstrap() async throws {
+        let planloopRoot = try temporaryRepositoryDirectory()
+        let staleRoot = try temporaryRepositoryDirectory()
+        defer {
+            try? FileManager.default.removeItem(at: planloopRoot)
+            try? FileManager.default.removeItem(at: staleRoot)
+        }
+        let cloud = MockLifecycleCloud()
+        cloud.repositoryDiscoveryEntries = [MockLifecycleCloud.discoveryEntry(
+            repositoryId: "repository-1",
+            alias: "planloop",
+            remote: "https://github.com/example/planloop",
+            pathHash: repositoryPathHash(planloopRoot),
+            locationRevision: 1,
+        )]
+        let managedStore = MockManagedRuntimeStore()
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: MemoryOAuthTokenStore(),
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+            managedRuntimeStore: managedStore,
+            heartbeatIntervalNanoseconds: 1_000_000,
+        )
+        service.start(configuration: Self.configuration(roots: [
+            RepoRoot(
+                alias: "planloop",
+                path: planloopRoot.path,
+                normalizedRemoteIdentity: "https://github.com/example/planloop",
+                defaultBranch: "main",
+            ),
+            RepoRoot(
+                alias: "desktop_control",
+                path: staleRoot.path,
+                normalizedRemoteIdentity: "https://github.com/example/desktop-control",
+                defaultBranch: "main",
+            ),
+        ]))
+
+        try await waitUntil { service.snapshot.state == .active }
+
+        #expect(cloud.discoveryCount == 1)
+        #expect(cloud.declarationCalls.isEmpty)
+        #expect(cloud.bindingCount == 0)
+        #expect(managedStore.lastRepositoryBindingCount == 1)
+        #expect(service.traceEvents.contains(where: {
+            $0.stage == "repositoryAuthority.aliasRejected" && $0.detail == "alias=desktop_control"
+        }))
+        service.stop()
+    }
+
+    @Test
+    func repositoryDiscoveryValidatorAcceptsOnlyFreshDigestBoundExactScope() throws {
+        let now = Date()
+        let response = Self.discoveryResponse(now: now)
+        let validated = try DesktopRepositoryDiscoveryValidator.validate(
+            response,
+            workspaceId: Self.configuration().workspaceId,
+            deviceId: FixedLifecycleIdentity.device,
+            membershipId: Self.configuration().membershipId,
+            now: now,
+        )
+        #expect(validated.projection.repositories.map(\.canonicalAlias) == ["planloop"])
+
+        let tamperedProjection = DeviceRepositoryDiscoveryProjection(
+            projectionVersion: response.projection.projectionVersion,
+            workspaceId: response.projection.workspaceId,
+            deviceId: response.projection.deviceId,
+            membershipId: response.projection.membershipId,
+            registryRevision: response.projection.registryRevision,
+            projectionDigest: String(repeating: "a", count: 64),
+            issuedAt: response.projection.issuedAt,
+            expiresAt: response.projection.expiresAt,
+            repositories: response.projection.repositories,
+        )
+        let tampered = DeviceRepositoryDiscoveryResponse(
+            authority: DeviceRepositoryDiscoveryAuthority(
+                authorityVersion: response.authority.authorityVersion,
+                authorityKind: response.authority.authorityKind,
+                authorityId: response.authority.authorityId,
+                workspaceId: response.authority.workspaceId,
+                deviceId: response.authority.deviceId,
+                membershipId: response.authority.membershipId,
+                projectionDigest: tamperedProjection.projectionDigest,
+                scope: response.authority.scope,
+                authorityRevision: response.authority.authorityRevision,
+                issuedAt: response.authority.issuedAt,
+                expiresAt: response.authority.expiresAt,
+            ),
+            projection: tamperedProjection,
+        )
+        #expect(throws: DesktopIdentityLifecycleError.responseBindingMismatch) {
+            _ = try DesktopRepositoryDiscoveryValidator.validate(tampered, workspaceId: Self.configuration().workspaceId, deviceId: FixedLifecycleIdentity.device, membershipId: Self.configuration().membershipId, now: now)
+        }
+    }
+
+    @Test
+    func repositoryDiscoveryValidatorRejectsExpiredIncompleteScopeAndDuplicateAliases() throws {
+        let now = Date()
+        let valid = Self.discoveryResponse(now: now)
+        let expiredProjection = DeviceRepositoryDiscoveryProjection(
+            projectionVersion: 1,
+            workspaceId: valid.projection.workspaceId,
+            deviceId: valid.projection.deviceId,
+            membershipId: valid.projection.membershipId,
+            registryRevision: 1,
+            projectionDigest: valid.projection.projectionDigest,
+            issuedAt: ISO8601DateFormatter().string(from: now.addingTimeInterval(-600)),
+            expiresAt: ISO8601DateFormatter().string(from: now.addingTimeInterval(-300)),
+            repositories: valid.projection.repositories,
+        )
+        let expired = DeviceRepositoryDiscoveryResponse(
+            authority: DeviceRepositoryDiscoveryAuthority(authorityVersion: 1, authorityKind: "WORKSPACE_REPO_DISCOVERY", authorityId: "authority-1", workspaceId: expiredProjection.workspaceId, deviceId: expiredProjection.deviceId, membershipId: expiredProjection.membershipId, projectionDigest: expiredProjection.projectionDigest, scope: ["repository:list"], authorityRevision: 1, issuedAt: expiredProjection.issuedAt, expiresAt: expiredProjection.expiresAt),
+            projection: expiredProjection,
+        )
+        #expect(throws: DesktopIdentityLifecycleError.responseBindingMismatch) {
+            _ = try DesktopRepositoryDiscoveryValidator.validate(expired, workspaceId: Self.configuration().workspaceId, deviceId: FixedLifecycleIdentity.device, membershipId: Self.configuration().membershipId, now: now)
+        }
+
+        let duplicateEntry = DeviceRepositoryDiscoveryEntry(
+            logicalRepositoryId: "repository-2",
+            canonicalAlias: "planloop",
+            synonyms: [],
+            displayName: "Duplicate",
+            normalizedRemoteIdentity: "https://github.com/example/duplicate",
+            defaultBranch: "main",
+            location: valid.projection.repositories[0].location,
+        )
+        let duplicateProjectionWithoutDigest = DeviceRepositoryDiscoveryProjection(projectionVersion: 1, workspaceId: valid.projection.workspaceId, deviceId: valid.projection.deviceId, membershipId: valid.projection.membershipId, registryRevision: 1, projectionDigest: "", issuedAt: valid.projection.issuedAt, expiresAt: valid.projection.expiresAt, repositories: valid.projection.repositories + [duplicateEntry])
+        let duplicateDigest = DesktopRepositoryDiscoveryValidator.projectionDigest(duplicateProjectionWithoutDigest)
+        let duplicateProjection = DeviceRepositoryDiscoveryProjection(projectionVersion: 1, workspaceId: duplicateProjectionWithoutDigest.workspaceId, deviceId: duplicateProjectionWithoutDigest.deviceId, membershipId: duplicateProjectionWithoutDigest.membershipId, registryRevision: 1, projectionDigest: duplicateDigest, issuedAt: duplicateProjectionWithoutDigest.issuedAt, expiresAt: duplicateProjectionWithoutDigest.expiresAt, repositories: duplicateProjectionWithoutDigest.repositories)
+        let duplicate = DeviceRepositoryDiscoveryResponse(authority: DeviceRepositoryDiscoveryAuthority(authorityVersion: 1, authorityKind: "WORKSPACE_REPO_DISCOVERY", authorityId: "authority-1", workspaceId: duplicateProjection.workspaceId, deviceId: duplicateProjection.deviceId, membershipId: duplicateProjection.membershipId, projectionDigest: duplicateDigest, scope: ["repository:list", "repository:resolve"], authorityRevision: 1, issuedAt: duplicateProjection.issuedAt, expiresAt: duplicateProjection.expiresAt), projection: duplicateProjection)
+        #expect(throws: DesktopIdentityLifecycleError.responseBindingMismatch) {
+            _ = try DesktopRepositoryDiscoveryValidator.validate(duplicate, workspaceId: Self.configuration().workspaceId, deviceId: FixedLifecycleIdentity.device, membershipId: Self.configuration().membershipId, now: now)
+        }
+    }
+
+    private static func discoveryResponse(now: Date) -> DeviceRepositoryDiscoveryResponse {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let issuedAt = formatter.string(from: now)
+        let expiresAt = formatter.string(from: now.addingTimeInterval(300))
+        let entry = DeviceRepositoryDiscoveryEntry(
+            logicalRepositoryId: "repository-1",
+            canonicalAlias: "planloop",
+            synonyms: ["planloop-main"],
+            displayName: "PlanLoop",
+            normalizedRemoteIdentity: "https://github.com/example/planloop",
+            defaultBranch: "main",
+            location: DeviceRepositoryDiscoveryLocation(workspaceId: Self.configuration().workspaceId, deviceId: FixedLifecycleIdentity.device, canonicalRepoPathHash: String(repeating: "b", count: 64), locationRevision: 1),
+        )
+        let unsigned = DeviceRepositoryDiscoveryProjection(projectionVersion: 1, workspaceId: Self.configuration().workspaceId, deviceId: FixedLifecycleIdentity.device, membershipId: Self.configuration().membershipId, registryRevision: 1, projectionDigest: "", issuedAt: issuedAt, expiresAt: expiresAt, repositories: [entry])
+        let digest = DesktopRepositoryDiscoveryValidator.projectionDigest(unsigned)
+        return DeviceRepositoryDiscoveryResponse(
+            authority: DeviceRepositoryDiscoveryAuthority(authorityVersion: 1, authorityKind: "WORKSPACE_REPO_DISCOVERY", authorityId: "authority-1", workspaceId: unsigned.workspaceId, deviceId: unsigned.deviceId, membershipId: unsigned.membershipId, projectionDigest: digest, scope: ["repository:list", "repository:resolve"], authorityRevision: unsigned.registryRevision, issuedAt: issuedAt, expiresAt: expiresAt),
+            projection: DeviceRepositoryDiscoveryProjection(projectionVersion: 1, workspaceId: unsigned.workspaceId, deviceId: unsigned.deviceId, membershipId: unsigned.membershipId, registryRevision: unsigned.registryRevision, projectionDigest: digest, issuedAt: issuedAt, expiresAt: expiresAt, repositories: unsigned.repositories),
+        )
+    }
+
+    private static func configuration(roots: [RepoRoot] = []) -> DesktopConfiguration {
         DesktopConfiguration(
+            roots: roots,
             cloudBaseURL: "https://cloud.example",
             organizationSlug: "example-org",
             organizationId: "00000000-0000-0000-0000-000000000001",
@@ -90,6 +881,18 @@ struct DesktopIdentityLifecycleServiceTests {
             membershipId: "00000000-0000-0000-0000-000000000003",
             projectRef: "project_ref-01",
         )
+    }
+
+    private func temporaryRepositoryDirectory() throws -> URL {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("planloop-desktop-repository-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
+
+    private func repositoryPathHash(_ url: URL) -> String {
+        let canonicalPath = url.standardizedFileURL.resolvingSymlinksInPath().path
+        return SHA256.hash(data: Data(canonicalPath.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
     private func waitUntil(
@@ -103,32 +906,92 @@ struct DesktopIdentityLifecycleServiceTests {
     }
 }
 
-private final class MockLifecycleCloud: DesktopIdentityCloudAPI, @unchecked Sendable {
+private final class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI, DesktopRepoDiscoveryCloudAPI, @unchecked Sendable {
+    struct DeclarationCall: Equatable {
+        let repositoryId: String?
+        let canonicalAlias: String
+        let canonicalRepoPathHash: String
+        let expectedRegistryRevision: Int?
+        let expectedLocationRevision: Int?
+    }
+
     static let device = FixedLifecycleIdentity.device
     static let session = "00000000-0000-0000-0000-000000000004"
 
     var requestedMembershipId = ""
     var requestedIdempotencyKey = ""
     var createdSessionDeviceId: String?
+    var createdSessionCount = 0
+    var challengeRequestCount = 0
+    var enrollmentRequestCount = 0
     var heartbeatCount = 0
     var heartbeatError: Error?
+    var challengeError: Error?
     var statusRequestCount = 0
     var requestStatus = "APPROVED"
     var deviceStatus = "ACTIVE"
+    var providerAudience = "https://api.planloop.example"
+    var lastAccessToken: String?
+    var approvalCount = 0
+    var approvedRequestId: String?
+    var approvalError: Error?
+    var approvalResponseRequestId: String?
+    var approvalResponseDeviceId: String?
+    var approvalResponseStatus = "ACTIVE"
+    var endpointRegistrationCount = 0
+    var sessionRepositoryId: String?
+    var sessionActiveGoalRef: String?
+    var leaseAcquireCount = 0
+    var leaseReleaseCount = 0
+    var leaseError: Error?
+    var discoveryCount = 0
+    var bindingCount = 0
+    var declarationCalls: [DeclarationCall] = []
+    var declarationError: Error?
+    var repositoryRegistryRevision = 1
+    var repositoryDiscoveryEntries: [DeviceRepositoryDiscoveryEntry] = []
+
+    static func discoveryEntry(
+        repositoryId: String,
+        alias: String,
+        remote: String,
+        pathHash: String,
+        locationRevision: Int,
+    ) -> DeviceRepositoryDiscoveryEntry {
+        DeviceRepositoryDiscoveryEntry(
+            logicalRepositoryId: repositoryId,
+            canonicalAlias: alias,
+            synonyms: [],
+            displayName: alias,
+            normalizedRemoteIdentity: remote,
+            defaultBranch: "main",
+            location: DeviceRepositoryDiscoveryLocation(
+                workspaceId: "00000000-0000-0000-0000-000000000002",
+                deviceId: Self.device,
+                canonicalRepoPathHash: pathHash,
+                locationRevision: locationRevision,
+            ),
+        )
+    }
 
     func discoverProvider(organizationSlug: String) async throws -> OAuthProviderMetadata {
         OAuthProviderMetadata(
+            providerBindingId: "provider-binding-01",
             authorizationIssuer: "https://idp.example",
+            canonicalAudience: providerAudience,
             authorizationEndpoint: URL(string: "https://idp.example/authorize")!,
             tokenEndpoint: URL(string: "https://idp.example/token")!,
             clientId: "desktop-client",
             scopes: ["openid", "profile"],
             pkceMethod: "S256",
-            redirectUri: "planloop://oauth/callback",
+            redirectUri: "com.planloop.desktop://oauth/callback",
         )
     }
 
     func requestEnrollmentChallenge(accessToken: String, deviceId: String, organizationId: String, workspaceId: String, membershipId: String) async throws -> EnrollmentChallengeResponse {
+        challengeRequestCount += 1
+        if let challengeError { throw challengeError }
+        lastAccessToken = accessToken
         requestedMembershipId = membershipId
         return EnrollmentChallengeResponse(
             challengeId: "00000000-0000-0000-0000-000000000005",
@@ -141,6 +1004,7 @@ private final class MockLifecycleCloud: DesktopIdentityCloudAPI, @unchecked Send
     }
 
     func enroll(accessToken: String, deviceId: String, organizationId: String, workspaceId: String, membershipId: String, idempotencyKey: String, challengeId: String, nonce: String, issuedAt: String) async throws -> EnrollmentResponse {
+        enrollmentRequestCount += 1
         requestedIdempotencyKey = idempotencyKey
         return EnrollmentResponse(requestId: "00000000-0000-0000-0000-000000000006", deviceId: deviceId, status: "PENDING")
     }
@@ -150,9 +1014,162 @@ private final class MockLifecycleCloud: DesktopIdentityCloudAPI, @unchecked Send
         return EnrollmentStatusResponse(requestId: requestId, deviceId: Self.device, requestStatus: requestStatus, deviceStatus: deviceStatus)
     }
 
+    func approveEnrollment(accessToken: String, requestId: String) async throws -> EnrollmentApprovalResponse {
+        approvalCount += 1
+        if let approvalError { throw approvalError }
+        approvedRequestId = requestId
+        requestStatus = "APPROVED"
+        deviceStatus = "ACTIVE"
+        return EnrollmentApprovalResponse(
+            requestId: approvalResponseRequestId ?? requestId,
+            deviceId: approvalResponseDeviceId ?? Self.device,
+            status: approvalResponseStatus,
+        )
+    }
+
     func createControlSession(accessToken: String, deviceId: String, workspaceId: String, projectRef: String) async throws -> ControlSessionResponse {
+        createdSessionCount += 1
         createdSessionDeviceId = deviceId
-        return ControlSessionResponse(sessionId: Self.session, workspaceId: workspaceId, deviceId: deviceId, projectRef: projectRef, repositoryId: nil, activeGoalRef: nil, authorityRevision: 1, status: "ACTIVE")
+        return ControlSessionResponse(sessionId: Self.session, workspaceId: workspaceId, deviceId: deviceId, projectRef: projectRef, repositoryId: sessionRepositoryId, activeGoalRef: sessionActiveGoalRef, authorityRevision: 1, status: "ACTIVE")
+    }
+
+    func registerEndpoint(accessToken: String, deviceId: String, endpointIdentity: String) async throws -> EndpointRegistrationResponse {
+        endpointRegistrationCount += 1
+        return EndpointRegistrationResponse(deviceId: deviceId, endpointIdentity: endpointIdentity, status: "ACTIVE", revokedAt: nil)
+    }
+
+    func acquireDesktopLease(accessToken: String, deviceId: String, organizationId: String, workspaceId: String, membershipId: String) async throws -> DesktopLeaseResponse {
+        leaseAcquireCount += 1
+        if let leaseError { throw leaseError }
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let expiresAt = formatter.string(from: Date().addingTimeInterval(90))
+        return DesktopLeaseResponse(deviceId: deviceId, membershipId: membershipId, acquiredAt: formatter.string(from: Date()), expiresAt: expiresAt)
+    }
+
+    func releaseDesktopLease(accessToken: String, deviceId: String, organizationId: String, workspaceId: String, membershipId: String) async throws {
+        leaseReleaseCount += 1
+    }
+
+    func declareRepository(
+        accessToken: String,
+        organizationId: String,
+        workspaceId: String,
+        membershipId: String,
+        deviceId: String,
+        logicalKey: String,
+        displayName: String,
+        canonicalAlias: String,
+        synonyms: [String],
+        normalizedRemoteIdentity: String,
+        defaultBranch: String,
+        canonicalRepoPathHash: String,
+        repositoryId: String?,
+        expectedRegistryRevision: Int?,
+        expectedLocationRevision: Int?,
+    ) async throws -> DeviceRepositoryDeclarationResponse {
+        declarationCalls.append(DeclarationCall(
+            repositoryId: repositoryId,
+            canonicalAlias: canonicalAlias,
+            canonicalRepoPathHash: canonicalRepoPathHash,
+            expectedRegistryRevision: expectedRegistryRevision,
+            expectedLocationRevision: expectedLocationRevision,
+        ))
+        if let declarationError { throw declarationError }
+        let resolvedRepositoryId = repositoryId ?? "repository-\(repositoryDiscoveryEntries.count + 1)"
+        let locationRevision = (expectedLocationRevision ?? 0) + 1
+        repositoryRegistryRevision = (expectedRegistryRevision ?? repositoryRegistryRevision) + 1
+        let entry = Self.discoveryEntry(
+            repositoryId: resolvedRepositoryId,
+            alias: canonicalAlias,
+            remote: normalizedRemoteIdentity,
+            pathHash: canonicalRepoPathHash,
+            locationRevision: locationRevision,
+        )
+        repositoryDiscoveryEntries.removeAll { $0.logicalRepositoryId == resolvedRepositoryId }
+        repositoryDiscoveryEntries.append(entry)
+        return DeviceRepositoryDeclarationResponse(
+            workspaceId: workspaceId,
+            membershipId: membershipId,
+            deviceId: deviceId,
+            logicalRepositoryId: resolvedRepositoryId,
+            canonicalAlias: canonicalAlias,
+            synonyms: synonyms,
+            displayName: displayName,
+            normalizedRemoteIdentity: normalizedRemoteIdentity,
+            defaultBranch: defaultBranch,
+            canonicalRepoPathHash: canonicalRepoPathHash,
+            locationRevision: locationRevision,
+            registryRevision: repositoryRegistryRevision,
+        )
+    }
+
+    func discoverDeclaredRepositories(accessToken: String, workspaceId: String, deviceId: String) async throws -> DeviceRepositoryDiscoveryResponse {
+        discoveryCount += 1
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let issuedAt = formatter.string(from: Date())
+        let expiresAt = formatter.string(from: Date().addingTimeInterval(300))
+        let unsignedProjection = DeviceRepositoryDiscoveryProjection(
+            projectionVersion: 1,
+            workspaceId: workspaceId,
+            deviceId: deviceId,
+            membershipId: "00000000-0000-0000-0000-000000000003",
+            registryRevision: repositoryRegistryRevision,
+            projectionDigest: "",
+            issuedAt: issuedAt,
+            expiresAt: expiresAt,
+            repositories: repositoryDiscoveryEntries,
+        )
+        let projectionDigest = DesktopRepositoryDiscoveryValidator.projectionDigest(unsignedProjection)
+        return DeviceRepositoryDiscoveryResponse(
+            authority: DeviceRepositoryDiscoveryAuthority(
+                authorityVersion: 1,
+                authorityKind: "WORKSPACE_REPO_DISCOVERY",
+                authorityId: "authority-1",
+                workspaceId: workspaceId,
+                deviceId: deviceId,
+                membershipId: "00000000-0000-0000-0000-000000000003",
+                projectionDigest: projectionDigest,
+                scope: ["repository:list", "repository:resolve"],
+                authorityRevision: repositoryRegistryRevision,
+                issuedAt: issuedAt,
+                expiresAt: expiresAt,
+            ),
+            projection: DeviceRepositoryDiscoveryProjection(
+                projectionVersion: 1,
+                workspaceId: workspaceId,
+                deviceId: deviceId,
+                membershipId: "00000000-0000-0000-0000-000000000003",
+                registryRevision: repositoryRegistryRevision,
+                projectionDigest: projectionDigest,
+                issuedAt: issuedAt,
+                expiresAt: expiresAt,
+                repositories: repositoryDiscoveryEntries,
+            ),
+        )
+    }
+
+    func bindDeclaredRepository(accessToken: String, input: RepositoryBindingBody) async throws -> DeviceRepositoryBindingResponse {
+        bindingCount += 1
+        guard let repository = repositoryDiscoveryEntries.first(where: { $0.logicalRepositoryId == input.repositoryId }) else {
+            throw DesktopIdentityLifecycleError.responseBindingMismatch
+        }
+        return DeviceRepositoryBindingResponse(
+            authorityVersion: 1,
+            authorityKind: "REPOSITORY_BINDING",
+            bindingId: "binding-1",
+            workspaceId: input.workspaceId,
+            membershipId: input.membershipId,
+            deviceId: input.deviceId,
+            repositoryId: input.repositoryId,
+            canonicalAlias: repository.canonicalAlias,
+            locationRevision: repository.location.locationRevision,
+            registryRevision: repositoryRegistryRevision,
+            authorityRevision: input.expectedAuthorityRevision + 1,
+            issuedAt: "2026-08-09T00:00:00.000Z",
+            expiresAt: "2099-08-09T00:10:00.000Z",
+        )
     }
 
     func sendHeartbeat(deviceId: String, organizationId: String, issuedAt: String, nonce: String, status: String, runtimeVersion: String) async throws -> HeartbeatResponse {
@@ -162,6 +1179,200 @@ private final class MockLifecycleCloud: DesktopIdentityCloudAPI, @unchecked Send
     }
 
     func closeControlSession(accessToken: String, sessionId: String) async throws {}
+}
+
+private final class MockLifecycleCloudWithoutRepositoryDiscovery: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI, @unchecked Sendable {
+    private let base = MockLifecycleCloud()
+
+    var leaseAcquireCount: Int { base.leaseAcquireCount }
+    var leaseReleaseCount: Int { base.leaseReleaseCount }
+    var endpointRegistrationCount: Int { base.endpointRegistrationCount }
+    var declarationCallCount: Int { base.declarationCalls.count }
+    var bindingCount: Int { base.bindingCount }
+
+    func discoverProvider(organizationSlug: String) async throws -> OAuthProviderMetadata {
+        try await base.discoverProvider(organizationSlug: organizationSlug)
+    }
+
+    func requestEnrollmentChallenge(
+        accessToken: String,
+        deviceId: String,
+        organizationId: String,
+        workspaceId: String,
+        membershipId: String,
+    ) async throws -> EnrollmentChallengeResponse {
+        try await base.requestEnrollmentChallenge(
+            accessToken: accessToken,
+            deviceId: deviceId,
+            organizationId: organizationId,
+            workspaceId: workspaceId,
+            membershipId: membershipId,
+        )
+    }
+
+    func enroll(
+        accessToken: String,
+        deviceId: String,
+        organizationId: String,
+        workspaceId: String,
+        membershipId: String,
+        idempotencyKey: String,
+        challengeId: String,
+        nonce: String,
+        issuedAt: String,
+    ) async throws -> EnrollmentResponse {
+        try await base.enroll(
+            accessToken: accessToken,
+            deviceId: deviceId,
+            organizationId: organizationId,
+            workspaceId: workspaceId,
+            membershipId: membershipId,
+            idempotencyKey: idempotencyKey,
+            challengeId: challengeId,
+            nonce: nonce,
+            issuedAt: issuedAt,
+        )
+    }
+
+    func enrollmentStatus(accessToken: String, requestId: String) async throws -> EnrollmentStatusResponse {
+        try await base.enrollmentStatus(accessToken: accessToken, requestId: requestId)
+    }
+
+    func approveEnrollment(accessToken: String, requestId: String) async throws -> EnrollmentApprovalResponse {
+        try await base.approveEnrollment(accessToken: accessToken, requestId: requestId)
+    }
+
+    func createControlSession(
+        accessToken: String,
+        deviceId: String,
+        workspaceId: String,
+        projectRef: String,
+    ) async throws -> ControlSessionResponse {
+        try await base.createControlSession(
+            accessToken: accessToken,
+            deviceId: deviceId,
+            workspaceId: workspaceId,
+            projectRef: projectRef,
+        )
+    }
+
+    func registerEndpoint(
+        accessToken: String,
+        deviceId: String,
+        endpointIdentity: String,
+    ) async throws -> EndpointRegistrationResponse {
+        try await base.registerEndpoint(
+            accessToken: accessToken,
+            deviceId: deviceId,
+            endpointIdentity: endpointIdentity,
+        )
+    }
+
+    func sendHeartbeat(
+        deviceId: String,
+        organizationId: String,
+        issuedAt: String,
+        nonce: String,
+        status: String,
+        runtimeVersion: String,
+    ) async throws -> HeartbeatResponse {
+        try await base.sendHeartbeat(
+            deviceId: deviceId,
+            organizationId: organizationId,
+            issuedAt: issuedAt,
+            nonce: nonce,
+            status: status,
+            runtimeVersion: runtimeVersion,
+        )
+    }
+
+    func closeControlSession(accessToken: String, sessionId: String) async throws {
+        try await base.closeControlSession(accessToken: accessToken, sessionId: sessionId)
+    }
+
+    func acquireDesktopLease(
+        accessToken: String,
+        deviceId: String,
+        organizationId: String,
+        workspaceId: String,
+        membershipId: String,
+    ) async throws -> DesktopLeaseResponse {
+        try await base.acquireDesktopLease(
+            accessToken: accessToken,
+            deviceId: deviceId,
+            organizationId: organizationId,
+            workspaceId: workspaceId,
+            membershipId: membershipId,
+        )
+    }
+
+    func releaseDesktopLease(
+        accessToken: String,
+        deviceId: String,
+        organizationId: String,
+        workspaceId: String,
+        membershipId: String,
+    ) async throws {
+        try await base.releaseDesktopLease(
+            accessToken: accessToken,
+            deviceId: deviceId,
+            organizationId: organizationId,
+            workspaceId: workspaceId,
+            membershipId: membershipId,
+        )
+    }
+}
+
+@MainActor
+private final class MockManagedRuntimeStore: ManagedMCPRuntimeConfigurationStoring {
+    var materializationCount = 0
+    var lastActiveGoalRef: String?
+    var lastRepositoryBindingCount = 0
+
+    func loadOrCreateEndpointIdentity() throws -> String { "endpoint_identity_123456" }
+
+    func materialize(
+        configuration: DesktopConfiguration,
+        deviceId: String,
+        workspaceId: String,
+        repositoryId: String?,
+        activeGoalRef: String?,
+        authorityRevision: Int,
+        repositoryBindings: [ManagedMCPRepositoryBinding],
+        now: Date,
+    ) throws -> ManagedMCPRuntimeConfiguration {
+        materializationCount += 1
+        lastActiveGoalRef = activeGoalRef
+        lastRepositoryBindingCount = repositoryBindings.count
+        return ManagedMCPRuntimeConfiguration(
+            endpointIdentity: "endpoint_identity_123456",
+            endpointIdentityURL: URL(fileURLWithPath: "/tmp/endpoint-identity"),
+            mappingsURL: URL(fileURLWithPath: "/tmp/device-repo-mappings.json"),
+            approvalsURL: URL(fileURLWithPath: "/tmp/local-root-approvals.json"),
+            descriptorURL: URL(fileURLWithPath: "/tmp/managed-mcp-runtime.json"),
+            rootAlias: "planloop",
+            rootPath: "/tmp/PlanLoop",
+            port: 8788,
+            controlPlaneURL: URL(string: "https://cloud.example")!,
+        )
+    }
+}
+
+private final class LockedAuthorityCollector: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: [DesktopIdentityAuthority?] = []
+
+    func append(_ value: DesktopIdentityAuthority?) {
+        lock.lock()
+        stored.append(value)
+        lock.unlock()
+    }
+
+    var values: [DesktopIdentityAuthority?] {
+        lock.lock()
+        defer { lock.unlock() }
+        return stored
+    }
 }
 
 private final class MockLifecycleOAuth: DesktopOAuthAPI, @unchecked Sendable {
@@ -192,6 +1403,27 @@ private final class MemoryOAuthTokenStore: DesktopOAuthTokenPersistence, @unchec
     func delete() throws { value = nil }
 }
 
+private final class AsyncMemoryOAuthTokenStore: DesktopOAuthTokenPersistence, AsyncDesktopOAuthTokenPersistence, @unchecked Sendable {
+    var value: StoredOAuthTokens?
+    var syncSaveCount = 0
+    var asyncSaveCount = 0
+
+    func save(_ tokens: OAuthTokens, savedAt: Date) throws {
+        syncSaveCount += 1
+        value = StoredOAuthTokens(tokens: tokens, savedAt: savedAt)
+    }
+
+    func saveAsync(_ tokens: OAuthTokens, savedAt: Date) async throws {
+        asyncSaveCount += 1
+        value = StoredOAuthTokens(tokens: tokens, savedAt: savedAt)
+    }
+
+    func read() throws -> StoredOAuthTokens? { value }
+    func readAsync() async throws -> StoredOAuthTokens? { value }
+    func delete() throws { value = nil }
+    func deleteAsync() async throws { value = nil }
+}
+
 private struct FixedLifecycleIdentity: DesktopDeviceIdentity {
     static let device = "00000000-0000-0000-0000-000000000007"
 
@@ -199,4 +1431,34 @@ private struct FixedLifecycleIdentity: DesktopDeviceIdentity {
     func sign(_ data: Data) throws -> String { "signature" }
     func deviceId() throws -> String { Self.device }
     func enrollmentIdempotencyKey(membershipId: String) throws -> String { "idempotency-1" }
+}
+
+private final class AsyncLifecycleIdentity: AsyncDesktopDeviceIdentity, @unchecked Sendable {
+    static let device = FixedLifecycleIdentity.device
+    var syncDeviceIdCount = 0
+    var syncIdempotencyCount = 0
+    var asyncDeviceIdCount = 0
+    var asyncIdempotencyCount = 0
+
+    func publicKeyPEM() throws -> String { "test-public-key" }
+    func sign(_ data: Data) throws -> String { "signature" }
+    func deviceId() throws -> String {
+        syncDeviceIdCount += 1
+        return Self.device
+    }
+    func enrollmentIdempotencyKey(membershipId: String) throws -> String {
+        syncIdempotencyCount += 1
+        return "idempotency-sync"
+    }
+
+    func publicKeyPEMAsync() async throws -> String { "test-public-key" }
+    func signAsync(_ data: Data) async throws -> String { "signature" }
+    func deviceIdAsync() async throws -> String {
+        asyncDeviceIdCount += 1
+        return Self.device
+    }
+    func enrollmentIdempotencyKeyAsync(membershipId: String) async throws -> String {
+        asyncIdempotencyCount += 1
+        return "idempotency-async"
+    }
 }

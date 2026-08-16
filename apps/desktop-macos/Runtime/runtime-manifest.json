@@ -4,7 +4,15 @@
     "source": "Homebrew:/opt/homebrew/bin/node",
     "version": "v26.5.0",
     "architecture": "arm64",
-    "sha256": "19fa44ac565968cd4dbf38277854c829e441598f0872223881002efb471b40e9"
+    "sha256": "19fa44ac565968cd4dbf38277854c829e441598f0872223881002efb471b40e9",
+    "private_dependencies": [
+      {
+        "install_name": "/opt/homebrew/opt/ada-url/lib/libada.3.dylib",
+        "resolved_basename": "libada.3.4.4.dylib",
+        "architecture": "arm64",
+        "sha256": "e4b04b323411a5ca0f06086ad54378f21d02831fb571f09ea61db8f20dfdedc4"
+      }
+    ]
   },
   "cloudflared": {
     "source": "Cloudflare official binary:/opt/homebrew/bin/cloudflared",
@@ -12,10 +20,28 @@
     "architecture": "arm64",
     "sha256": "dc91c8e5e2c02b802c5daa06867e1d74a909af2a89f83c5ac5ac1703222edcc0"
   },
+  "ripgrep": {
+    "source": "GitHub:BurntSushi/ripgrep release 15.1.0",
+    "asset": "ripgrep-15.1.0-aarch64-apple-darwin.tar.gz",
+    "archive_sha256": "378e973289176ca0c6054054ee7f631a065874a352bf43f0fa60ef079b6ba715",
+    "version": "15.1.0",
+    "architecture": "arm64",
+    "sha256": "4fdf1d8365af224bc70e3c1490d8461d859c37cc70e739a11e987af0215f3e94"
+  },
   "planloop_mcp": {
-    "source_commit": "2437ec615ce9f845bb86060e44383ef674694685",
-    "source_tree": "5e6abe9c8ecef30db4547a0a820179756469d260",
-    "package_lock_sha256": "d512cf1993eb9678d9be2166c23fbd3e25e1c47c19b178ba5e1f9194e73f86c3",
-    "artifact_sha256": "1aa01ebc9b59cbcc594e11b01fca48d1cf31923a900444efa6a8287ad4166517"
+    "source_identity_type": "COMPLETE_CONTENT_ADDRESSED_SNAPSHOT",
+    "source_head_context": "369a3b5f8434876a7041f6c39b62a8ab23dfd14f",
+    "source_snapshot_digest": "138908a09c655756393d43c4bec0a722d04516116fdf87ced82d20d435ba0842",
+    "source_commit": "38d324f69123d88758f214b5a3cfda2b4468d966",
+    "source_tree": "a500250fa2319fe6982a296c2c422829b683566c",
+    "package_lock_sha256": "093cd8a5dfbc9063f58512afb4beae9ca34acfd3c294bc2c2a68d7b9c4e1c3fd",
+    "artifact_sha256": "0e4f97e71ab1fa4ce55ca2c147fd149b22c92d5db641d48cf38f76fc3a157ab7"
+  },
+  "review_skills": {
+    "source_commit": "03cc7130e1ea7da1d866378cd381ce1f9a9ffa2f",
+    "source_tree": "c7818fbeff794553b7452008338614e8ad19bfba",
+    "package_lock_sha256": "6c827597ab9957f13e2a7b0456d2de4be5e8a6edf5130653311284ba4a991168",
+    "artifact_sha256": "fbdbc965f7c6e3dffed2f835b260e917e4694fab2a345a1f4e2d4fe8b715084e",
+    "runtime_data_sha256": "a0714ef7b0c4da01057854d97fd076ae0726d49cbbc8671e545188541ac8e13d"
   }
 }

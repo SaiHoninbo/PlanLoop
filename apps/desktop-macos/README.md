@@ -3,7 +3,7 @@
 PlanLoop Desktop 是 macOS SwiftUI Internal Beta MVP，負責讓團隊成員在本機：
 
 1. 選擇一個或多個 local repo。
-2. 啟動 bundled Node.js readonly MCP runtime。
+2. 啟動 bundled Node.js readonly MCP runtime（正式 managed upstream 為 `127.0.0.1:8788`）。
 3. 啟動 bundled `cloudflared` child process。
 4. 觀察 local liveness、MCP protocol readiness、tunnel reachability 與 Cloudflare Access 狀態。
 5. 管理本機 process lifecycle 與 Cloudflare token。
@@ -46,10 +46,13 @@ Keychain-backed device proof，不要求 human bearer token。
 ```bash
 PLANLOOP_NODE_RUNTIME=/path/to/pinned/node \\
 PLANLOOP_CLOUDFLARED_BIN=/path/to/cloudflared \\
+PLANLOOP_RIPGREP_BIN=/path/to/pinned/rg \\
 ./script/build_and_run.sh --verify
 ```
 
-這些路徑只用於建置時封裝；App 執行期不 fallback 至 system Node。
+這些路徑只用於建置時封裝；App 執行期不 fallback 至 system Node 或 system ripgrep。
+bundled MCP runtime 會透過 `MCP_RG_BIN` 明確使用
+`Contents/Resources/Runtime/rg`。
 
 ## 本機安全邊界
 
@@ -61,10 +64,18 @@ PLANLOOP_CLOUDFLARED_BIN=/path/to/cloudflared \\
 
 ## 啟動行為
 
-第一次使用時，請在 Desktop 中加入本地 repo，並在設定頁保存 Cloudflare
-tunnel token 到 macOS Keychain。之後每次開啟 Desktop，只要本地 repo、Keychain
-token 與 bundled runtime 都可用，Desktop 會自動啟動 readonly MCP runtime 與
-Cloudflare Tunnel；不需要另外執行 `MCP Root Manager.command`。
+正式 Desktop 流程使用 `planloop-tunnel`：第一次使用時，請在 Desktop 中加入
+本地 repo、完成 Cloud repository authority/enrollment，並在設定頁將
+`planloop-tunnel` 的 Cloudflare token 保存到 macOS Keychain。按下「建立 Repo
+authority」並收到 ACTIVE authority 後，Desktop 才會啟動唯讀 managed runtime
+`127.0.0.1:8788`，再由 Cloudflare Tunnel 將外部 route 指向這個 upstream。
+Cloudflare tunnel 名稱與 route 由 token／Cloudflare 設定決定；Desktop 不會嘗試
+修改 tunnel、DNS 或 token。
+
+`MCP Root Manager.command` 是暫時的 `mcp-local` 入口，固定使用
+`127.0.0.1:8787` 與 legacy `mcp-roots.conf`，不建立 Desktop descriptor，也不
+取代正式 authority。若要讓它建立 named tunnel，必須提供屬於 `mcp-local` 的
+token/config；不要把 `planloop-tunnel` token 混用到這條 temporary lane。
 
 手動的「啟動 runtime + tunnel」與「停止 runtime + tunnel」按鈕仍保留，供
 故障復原與明確停止使用。Desktop 不會自動讀取 Repo 裡的 token 檔，也不會把

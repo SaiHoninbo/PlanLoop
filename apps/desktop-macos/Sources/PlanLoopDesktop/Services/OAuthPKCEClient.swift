@@ -22,6 +22,7 @@ struct OAuthConfiguration {
     let authorizationEndpoint: URL
     let tokenEndpoint: URL
     let clientId: String
+    let audience: String
     let redirectURI: String
     let scopes: [String]
 }
@@ -36,6 +37,7 @@ struct OAuthAuthorizationRequest {
         components.queryItems = [
             URLQueryItem(name: "response_type", value: "code"),
             URLQueryItem(name: "client_id", value: configuration.clientId),
+            URLQueryItem(name: "audience", value: configuration.audience),
             URLQueryItem(name: "redirect_uri", value: configuration.redirectURI),
             URLQueryItem(name: "scope", value: configuration.scopes.joined(separator: " ")),
             URLQueryItem(name: "state", value: state),
@@ -76,14 +78,64 @@ enum OAuthPKCEError: LocalizedError {
     }
 }
 
-final class OAuthPKCEClient: NSObject, ASWebAuthenticationPresentationContextProviding, @unchecked Sendable {
+struct OAuthPKCETraceEvent: Equatable, Sendable {
+    let stage: String
+    let detail: String
+}
+
+typealias OAuthAuthenticationCompletion = (URL?, Error?) -> Void
+typealias OAuthAuthenticationSessionFactory = @MainActor (
+    URL,
+    String?,
+    @escaping OAuthAuthenticationCompletion
+) -> any OAuthAuthenticationSession
+
+@MainActor
+protocol OAuthAuthenticationSession: AnyObject {
+    var presentationContextProvider: ASWebAuthenticationPresentationContextProviding? { get set }
+    func start() -> Bool
+    func cancel()
+}
+
+extension ASWebAuthenticationSession: OAuthAuthenticationSession {}
+
+@MainActor
+protocol OAuthPKCETraceConfigurable {
+    func setTraceHandler(_ handler: ((OAuthPKCETraceEvent) -> Void)?)
+}
+
+@MainActor
+final class OAuthPKCEClient: NSObject, ASWebAuthenticationPresentationContextProviding, OAuthPKCETraceConfigurable, @unchecked Sendable {
     private let configuration: OAuthConfiguration
     private let session: URLSession
-    private var authenticationSession: ASWebAuthenticationSession?
+    private let authenticationSessionFactory: OAuthAuthenticationSessionFactory
+    private let presentationAnchorProvider: @MainActor () -> ASPresentationAnchor?
+    private var authenticationSession: (any OAuthAuthenticationSession)?
+    private var currentPresentationAnchor: ASPresentationAnchor?
+    private var traceHandler: ((OAuthPKCETraceEvent) -> Void)?
 
-    init(configuration: OAuthConfiguration, session: URLSession = .shared) {
+    init(
+        configuration: OAuthConfiguration,
+        session: URLSession = .shared,
+        authenticationSessionFactory: @escaping OAuthAuthenticationSessionFactory = { url, callbackURLScheme, completion in
+            ASWebAuthenticationSession(
+                url: url,
+                callbackURLScheme: callbackURLScheme,
+                completionHandler: completion,
+            )
+        },
+        presentationAnchorProvider: @escaping @MainActor () -> ASPresentationAnchor? = {
+            OAuthPKCEClient.defaultPresentationAnchor()
+        },
+    ) {
         self.configuration = configuration
         self.session = session
+        self.authenticationSessionFactory = authenticationSessionFactory
+        self.presentationAnchorProvider = presentationAnchorProvider
+    }
+
+    func setTraceHandler(_ handler: ((OAuthPKCETraceEvent) -> Void)?) {
+        traceHandler = handler
     }
 
     func authorizationRequest(state: String, pkce: PKCEPair = .make()) -> OAuthAuthorizationRequest {
@@ -91,35 +143,82 @@ final class OAuthPKCEClient: NSObject, ASWebAuthenticationPresentationContextPro
     }
 
     func authorize(state: String) async throws -> (code: String, verifier: String) {
+        trace("oauth.authorize.enter", detail: "host=\(configuration.authorizationEndpoint.host ?? "-")")
         let request = authorizationRequest(state: state)
-        let callbackURL: URL = try await withCheckedThrowingContinuation { continuation in
-            let authSession = ASWebAuthenticationSession(
-                url: request.url,
-                callbackURLScheme: URL(string: configuration.redirectURI)?.scheme,
-            ) { [weak self] callback, error in
-                self?.authenticationSession = nil
-                if let error {
-                    continuation.resume(throwing: error)
+        let callbackURLScheme = URL(string: configuration.redirectURI)?.scheme
+        trace("oauth.request.prepared", detail: "callbackScheme=\(callbackURLScheme ?? "-")")
+        guard let anchor = presentationAnchorProvider() else {
+            trace("oauth.presentationAnchor.unavailable", detail: "windowCount=\(NSApplication.shared.windows.count)")
+            throw OAuthPKCEError.presentationUnavailable
+        }
+        currentPresentationAnchor = anchor
+        trace("oauth.presentationAnchor.resolved", detail: anchorDetail(anchor))
+        NSApplication.shared.activate(ignoringOtherApps: true)
+        anchor.makeKeyAndOrderFront(nil)
+
+        let callbackURL: URL = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let authSession = authenticationSessionFactory(
+                    request.url,
+                    callbackURLScheme,
+                ) { [weak self] callback, error in
+                    let hasCallback = callback != nil
+                    let errorType = error.map { String(reflecting: type(of: $0)) }
+                    if let error {
+                        continuation.resume(throwing: error)
+                    } else if let callback {
+                        continuation.resume(returning: callback)
+                    } else {
+                        continuation.resume(throwing: OAuthPKCEError.invalidCallback)
+                    }
+                    Task { @MainActor [weak self] in
+                        if let errorType {
+                            self?.trace("oauth.callback.failed", detail: "errorType=\(errorType)")
+                        } else if hasCallback {
+                            self?.trace("oauth.callback.received", detail: "hasURL=true")
+                        } else {
+                            self?.trace("oauth.callback.failed", detail: "errorType=missingCallback")
+                        }
+                        self?.authenticationSession = nil
+                        self?.currentPresentationAnchor = nil
+                    }
+                }
+                trace("oauth.authenticationSession.created")
+                authSession.presentationContextProvider = self
+                authenticationSession = authSession
+                trace("oauth.authenticationSession.start.called")
+                guard authSession.start() else {
+                    trace("oauth.authenticationSession.start.returned_false")
+                    authenticationSession = nil
+                    currentPresentationAnchor = nil
+                    continuation.resume(throwing: OAuthPKCEError.presentationUnavailable)
                     return
                 }
-                guard let callback else {
-                    continuation.resume(throwing: OAuthPKCEError.invalidCallback)
-                    return
-                }
-                continuation.resume(returning: callback)
+                trace("oauth.authenticationSession.start.returned_true")
             }
-            authSession.presentationContextProvider = self
-            self.authenticationSession = authSession
-            guard authSession.start() else {
-                self.authenticationSession = nil
-                continuation.resume(throwing: OAuthPKCEError.presentationUnavailable)
-                return
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.trace("oauth.session.cancelled")
+                self?.authenticationSession?.cancel()
+                self?.authenticationSession = nil
+                self?.currentPresentationAnchor = nil
             }
         }
 
         guard let components = URLComponents(url: callbackURL, resolvingAgainstBaseURL: false),
-              let code = components.queryItems?.first(where: { $0.name == "code" })?.value,
-              let returnedState = components.queryItems?.first(where: { $0.name == "state" })?.value,
+              components.scheme == "com.planloop.desktop",
+              components.host == "oauth",
+              components.path == "/callback",
+              components.user == nil,
+              components.password == nil,
+              components.port == nil,
+              components.fragment == nil,
+              let queryItems = components.queryItems,
+              queryItems.filter({ $0.name == "code" }).count == 1,
+              queryItems.filter({ $0.name == "state" }).count == 1,
+              let code = queryItems.first(where: { $0.name == "code" })?.value,
+              !code.isEmpty,
+              let returnedState = queryItems.first(where: { $0.name == "state" })?.value,
               returnedState == state else {
             throw OAuthPKCEError.invalidCallback
         }
@@ -169,7 +268,26 @@ final class OAuthPKCEClient: NSObject, ASWebAuthenticationPresentationContextPro
     }
 
     func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
-        NSApplication.shared.keyWindow ?? NSApplication.shared.windows.first ?? NSWindow()
+        guard let currentPresentationAnchor else {
+            preconditionFailure("OAuth presentation anchor unavailable after session start")
+        }
+        return currentPresentationAnchor
+    }
+
+    private static func defaultPresentationAnchor() -> ASPresentationAnchor? {
+        let windows = NSApplication.shared.windows
+        return [NSApplication.shared.keyWindow, NSApplication.shared.mainWindow]
+            .compactMap { $0 }
+            .first(where: { $0.isVisible && !$0.isMiniaturized })
+            ?? windows.first(where: { $0.isVisible && !$0.isMiniaturized })
+    }
+
+    private func anchorDetail(_ anchor: ASPresentationAnchor) -> String {
+        "visible=\(anchor.isVisible) key=\(anchor.isKeyWindow) main=\(anchor.isMainWindow)"
+    }
+
+    private func trace(_ stage: String, detail: String = "") {
+        traceHandler?(OAuthPKCETraceEvent(stage: stage, detail: detail))
     }
 }
 

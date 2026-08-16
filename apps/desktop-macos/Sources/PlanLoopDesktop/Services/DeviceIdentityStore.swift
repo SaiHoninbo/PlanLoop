@@ -16,7 +16,12 @@ protocol DeviceProofSigner {
     func sign(_ data: Data) throws -> String
 }
 
-final class DeviceIdentityStore: DeviceProofSigner, @unchecked Sendable {
+protocol AsyncDeviceProofSigner: Sendable {
+    func publicKeyPEMAsync() async throws -> String
+    func signAsync(_ data: Data) async throws -> String
+}
+
+final class DeviceIdentityStore: DeviceProofSigner, AsyncDeviceProofSigner, @unchecked Sendable {
     private let keychain: KeychainStore
     private let service = "com.planloop.desktop.device"
     private let account = "ed25519-signing-key-v1"
@@ -39,7 +44,16 @@ final class DeviceIdentityStore: DeviceProofSigner, @unchecked Sendable {
     }
 
     func publicKeyPEM() throws -> String {
-        let key = try privateKey().publicKey.rawRepresentation
+        try Self.publicKeyPEM(for: privateKey())
+    }
+
+    func publicKeyPEMAsync() async throws -> String {
+        let key = try await privateKeyAsync()
+        return Self.publicKeyPEM(for: key)
+    }
+
+    private static func publicKeyPEM(for privateKey: Curve25519.Signing.PrivateKey) -> String {
+        let key = privateKey.publicKey.rawRepresentation
         let derPrefix = Data([0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00])
         let der = derPrefix + key
         let encoded = der.base64EncodedString().chunked(into: 64).joined(separator: "\n")
@@ -48,6 +62,23 @@ final class DeviceIdentityStore: DeviceProofSigner, @unchecked Sendable {
 
     func sign(_ data: Data) throws -> String {
         try privateKey().signature(for: data).base64URL
+    }
+
+    func signAsync(_ data: Data) async throws -> String {
+        let key = try await privateKeyAsync()
+        return try key.signature(for: data).base64URL
+    }
+
+    private func privateKeyAsync() async throws -> Curve25519.Signing.PrivateKey {
+        if let raw = try await keychain.readDataAsync(service: service, account: account) {
+            guard let key = try? Curve25519.Signing.PrivateKey(rawRepresentation: raw) else {
+                throw DeviceIdentityStoreError.invalidStoredKey
+            }
+            return key
+        }
+        let key = Curve25519.Signing.PrivateKey()
+        try await keychain.saveDataAsync(key.rawRepresentation, service: service, account: account)
+        return key
     }
 
     func deviceId() throws -> String {
@@ -61,6 +92,17 @@ final class DeviceIdentityStore: DeviceProofSigner, @unchecked Sendable {
         return value
     }
 
+    func deviceIdAsync() async throws -> String {
+        if let data = try await keychain.readDataAsync(service: service, account: deviceIdAccount),
+           let value = String(data: data, encoding: .utf8),
+           UUID(uuidString: value) != nil {
+            return value.lowercased()
+        }
+        let value = UUID().uuidString.lowercased()
+        try await keychain.saveDataAsync(Data(value.utf8), service: service, account: deviceIdAccount)
+        return value
+    }
+
     func enrollmentIdempotencyKey(membershipId: String) throws -> String {
         let account = "enrollment-idempotency-\(membershipId)"
         if let data = try keychain.readData(service: service, account: account),
@@ -70,6 +112,18 @@ final class DeviceIdentityStore: DeviceProofSigner, @unchecked Sendable {
         }
         let value = UUID().uuidString.lowercased()
         try keychain.saveData(Data(value.utf8), service: service, account: account)
+        return value
+    }
+
+    func enrollmentIdempotencyKeyAsync(membershipId: String) async throws -> String {
+        let account = "enrollment-idempotency-\(membershipId)"
+        if let data = try await keychain.readDataAsync(service: service, account: account),
+           let value = String(data: data, encoding: .utf8),
+           !value.isEmpty {
+            return value
+        }
+        let value = UUID().uuidString.lowercased()
+        try await keychain.saveDataAsync(Data(value.utf8), service: service, account: account)
         return value
     }
 }

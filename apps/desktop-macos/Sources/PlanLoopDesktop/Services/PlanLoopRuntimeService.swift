@@ -7,6 +7,7 @@ final class PlanLoopRuntimeService: ObservableObject {
 
     private let process = ManagedProcess()
     private let locator: BundleRuntimeLocator
+    private let environmentBuilder = RuntimeEnvironmentBuilder()
     private var healthTask: Task<Void, Never>?
 
     init(bundle: Bundle = .main) {
@@ -27,6 +28,7 @@ final class PlanLoopRuntimeService: ObservableObject {
         }
         guard locator.missingResources().isEmpty,
               let nodeURL = locator.nodeURL,
+              let ripgrepURL = locator.ripgrepURL,
               let runtimeDirectory = locator.mcpRuntimeDirectory else {
             snapshot.state = .notInstalled
             snapshot.message = "bundled runtime 尚未準備完成"
@@ -53,7 +55,10 @@ final class PlanLoopRuntimeService: ObservableObject {
             try process.start(
                 executableURL: nodeURL,
                 arguments: builder.arguments(for: configuration.roots),
-                environment: ["PATH": runtimeDirectory.path],
+                environment: environmentBuilder.environment(
+                    runtimeDirectory: runtimeDirectory,
+                    ripgrepURL: ripgrepURL,
+                ),
                 currentDirectoryURL: runtimeDirectory,
                 onOutput: { [weak self] output in
                     self?.logs.append(output)
@@ -74,6 +79,75 @@ final class PlanLoopRuntimeService: ObservableObject {
             beginReadinessChecks(port: configuration.localPort)
         } catch {
             fail("runtime 啟動失敗：\(error.localizedDescription)")
+        }
+    }
+
+    func startManaged(
+        configuration: DesktopConfiguration,
+        managedRuntime: ManagedMCPRuntimeConfiguration,
+        onReady: @escaping @MainActor () -> Void,
+    ) {
+        guard configuration.roots.count == 1,
+              let root = configuration.roots.first,
+              FileManager.default.fileExists(atPath: root.path) else {
+            fail("managed MCP 必須綁定唯一且存在的本地 repo")
+            return
+        }
+        guard locator.missingResources().isEmpty,
+              let nodeURL = locator.nodeURL,
+              let ripgrepURL = locator.ripgrepURL,
+              let runtimeDirectory = locator.mcpRuntimeDirectory else {
+            snapshot.state = .notInstalled
+            snapshot.message = "bundled runtime 尚未準備完成"
+            return
+        }
+        guard !process.isRunning else {
+            snapshot.message = "managed MCP runtime 已在執行中"
+            return
+        }
+
+        snapshot = RuntimeSnapshot(state: .starting, message: "正在啟動 controlled readonly MCP runtime…", controlledMode: true, port: managedRuntime.port)
+        logs = ""
+        let builder = RuntimeCommandBuilder(
+            port: managedRuntime.port,
+            host: "127.0.0.1",
+            allowedHost: configuration.tunnelHostname,
+        )
+        do {
+            try process.start(
+                executableURL: nodeURL,
+                arguments: builder.managedArguments(
+                    root: root,
+                    endpointIdentity: managedRuntime.endpointIdentity,
+                    controlPlaneURL: managedRuntime.controlPlaneURL,
+                    mappingsURL: managedRuntime.mappingsURL,
+                    approvalsURL: managedRuntime.approvalsURL,
+                ),
+                environment: environmentBuilder.environment(
+                    runtimeDirectory: runtimeDirectory,
+                    ripgrepURL: ripgrepURL,
+                    requireRepositoryProvenance: true,
+                ),
+                currentDirectoryURL: runtimeDirectory,
+                onOutput: { [weak self] output in
+                    self?.logs.append(output)
+                    if let self, self.logs.count > 20_000 {
+                        self.logs = String(self.logs.suffix(20_000))
+                    }
+                },
+                onExit: { [weak self] status in
+                    guard let self else { return }
+                    self.healthTask?.cancel()
+                    if self.snapshot.state == .stopping {
+                        self.snapshot = RuntimeSnapshot(state: .stopped, message: "controlled readonly MCP runtime 已停止", controlledMode: true, port: managedRuntime.port)
+                    } else {
+                        self.snapshot = RuntimeSnapshot(state: .failed, message: "managed runtime 已結束，exit code \(status)", controlledMode: true, port: managedRuntime.port)
+                    }
+                },
+            )
+            beginManagedReadinessChecks(port: managedRuntime.port, onReady: onReady)
+        } catch {
+            fail("managed runtime 啟動失敗：\(error.localizedDescription)")
         }
     }
 
@@ -118,6 +192,41 @@ final class PlanLoopRuntimeService: ObservableObject {
         }
     }
 
+    private func beginManagedReadinessChecks(
+        port: Int,
+        onReady: @escaping @MainActor () -> Void,
+    ) {
+        healthTask?.cancel()
+        healthTask = Task { [weak self] in
+            guard let self else { return }
+            for _ in 0..<30 {
+                if Task.isCancelled { return }
+                let liveness = await Self.probe(url: "http://127.0.0.1:\(port)/health")
+                let statusReady: Bool
+                if liveness {
+                    statusReady = await Self.probeManagedStatus(url: "http://127.0.0.1:\(port)/status", port: port)
+                } else {
+                    statusReady = false
+                }
+                await MainActor.run {
+                    self.snapshot.liveness = liveness
+                    self.snapshot.protocolReady = statusReady
+                    self.snapshot.state = statusReady ? .running : (liveness ? .degraded : .starting)
+                    self.snapshot.message = statusReady
+                        ? "controlled readonly MCP runtime 已通過 managed readiness"
+                        : (liveness ? "本機 liveness 已通過，等待 controlled status…" : "等待本機 liveness…")
+                    if statusReady { onReady() }
+                }
+                if statusReady { return }
+                try? await Task.sleep(for: .milliseconds(500))
+            }
+            await MainActor.run {
+                self.snapshot.state = .failed
+                self.snapshot.message = "managed runtime readiness 逾時"
+            }
+        }
+    }
+
     nonisolated private static func probe(url: String) async -> Bool {
         guard let endpoint = URL(string: url) else { return false }
         var request = URLRequest(url: endpoint)
@@ -147,8 +256,51 @@ final class PlanLoopRuntimeService: ObservableObject {
         }
     }
 
+    nonisolated private static func probeManagedStatus(url: String, port: Int) async -> Bool {
+        guard let endpoint = URL(string: url) else { return false }
+        var request = URLRequest(url: endpoint)
+        request.timeoutInterval = 2
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { return false }
+            let payload = try JSONDecoder().decode(ManagedRuntimeStatusResponse.self, from: data)
+            return payload.status == "ok" &&
+                payload.mode == "controlled_readonly" &&
+                payload.transport.port == port &&
+                payload.activeProfile.rootLabel != "MULTI_ROOT"
+        } catch {
+            return false
+        }
+    }
+
     private func fail(_ message: String) {
         snapshot.state = .failed
         snapshot.message = message
+    }
+}
+
+struct ManagedRuntimeStatusResponse: Decodable {
+    let status: String
+    let mode: String
+    let activeProfile: ActiveProfile
+    let transport: Transport
+
+    enum CodingKeys: String, CodingKey {
+        case status
+        case mode
+        case activeProfile = "active_profile"
+        case transport
+    }
+
+    struct ActiveProfile: Decodable {
+        let rootLabel: String
+
+        enum CodingKeys: String, CodingKey {
+            case rootLabel = "root_label"
+        }
+    }
+
+    struct Transport: Decodable {
+        let port: Int
     }
 }

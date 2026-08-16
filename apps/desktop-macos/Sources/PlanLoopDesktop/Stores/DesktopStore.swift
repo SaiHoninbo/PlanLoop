@@ -3,6 +3,67 @@ import Foundation
 
 @MainActor
 final class DesktopStore: ObservableObject {
+    struct PendingRepositorySelection: Identifiable, Equatable {
+        let id: UUID
+        let path: String
+        let displayName: String
+
+        init(id: UUID = UUID(), path: String) {
+            self.id = id
+            self.path = path
+            self.displayName = URL(fileURLWithPath: path).lastPathComponent
+        }
+    }
+
+    static let requiredRepositoryAliases = ["planloop", "desktop_control", "idin_pm"]
+
+    enum RepositoryIdentityError: LocalizedError, Equatable {
+        case pathIsNotDirectory(String)
+        case repositoryPathIsSymlink
+        case gitCommandFailed(String)
+        case missingRemoteIdentity
+        case invalidRemoteIdentity(String)
+        case missingDefaultBranch
+        case invalidDefaultBranch(String)
+        case invalidRepositoryAlias
+        case repositoryAliasNotRequired
+        case duplicateRepositoryAlias
+        case duplicateRepositoryPath
+        case duplicateRepositoryFilesystemIdentity
+        case duplicateRepositoryRemote
+
+        var errorDescription: String? {
+            switch self {
+            case let .pathIsNotDirectory(path):
+                return "本機 Repo 路徑不是有效目錄：\(path)"
+            case .repositoryPathIsSymlink:
+                return "Repo 路徑不得經過 symlink；請選擇實際 checkout 目錄"
+            case let .gitCommandFailed(command):
+                return "無法讀取 Git Repo identity（\(command)）"
+            case .missingRemoteIdentity:
+                return "Repo 缺少 origin remote identity；未保存為可用 Repo"
+            case .invalidRemoteIdentity:
+                return "Repo remote identity 不受支援、含 credential，或格式無效"
+            case .missingDefaultBranch:
+                return "Repo 缺少 default branch；未保存為可用 Repo"
+            case let .invalidDefaultBranch(branch):
+                return "Repo default branch 格式無效：\(branch)"
+            case .invalidRepositoryAlias:
+                return "Repo alias 必須是 1–64 字元的小寫 canonical alias"
+            case .repositoryAliasNotRequired:
+                return "Repo alias 必須從 planloop、desktop_control、idin_pm 中明確選擇"
+            case .duplicateRepositoryAlias:
+                return "Repo alias 已被使用；未保存重複 authority"
+            case .duplicateRepositoryPath:
+                return "同一個 Repo 路徑已加入；未保存重複 authority"
+            case .duplicateRepositoryFilesystemIdentity:
+                return "同一個實體 Repo 已由其他 alias 使用；未保存重複 authority"
+            case .duplicateRepositoryRemote:
+                return "同一個 Git remote 已由其他 alias 使用；未保存重複 authority"
+            }
+        }
+    }
+
     @Published var configuration: DesktopConfiguration {
         didSet {
             saveConfiguration()
@@ -10,6 +71,7 @@ final class DesktopStore: ObservableObject {
         }
     }
     @Published var selectedRootID: UUID?
+    @Published private(set) var pendingRepositorySelections: [PendingRepositorySelection] = []
     @Published var gptWebAuthorizationState: GPTWebAuthorizationState = .manualSetupRequired
     @Published var notice: String = ""
 
@@ -25,15 +87,19 @@ final class DesktopStore: ObservableObject {
         tunnelService: CloudflareTunnelService? = nil,
         authorityBrokerService: AuthorityBrokerService? = nil,
         identityLifecycleService: DesktopIdentityLifecycleService? = nil,
+        configurationURL: URL? = nil,
     ) {
         self.runtimeService = runtimeService ?? PlanLoopRuntimeService()
         self.tunnelService = tunnelService ?? CloudflareTunnelService()
         self.authorityBrokerService = authorityBrokerService ?? AuthorityBrokerService()
-        self.identityLifecycleService = identityLifecycleService ?? DesktopIdentityLifecycleService()
+        self.identityLifecycleService = identityLifecycleService ?? DesktopIdentityLifecycleService(
+            managedRuntimeStore: ManagedMCPRuntimeConfigurationStore(),
+        )
         let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("PlanLoop Desktop", isDirectory: true)
-        self.configurationURL = directory.appendingPathComponent("configuration.json")
-        self.configuration = Self.loadConfiguration(from: configurationURL)
+        let resolvedConfigurationURL = configurationURL ?? directory.appendingPathComponent("configuration.json")
+        self.configurationURL = resolvedConfigurationURL
+        self.configuration = Self.loadConfiguration(from: resolvedConfigurationURL)
         self.selectedRootID = configuration.roots.first?.id
         self.identityLifecycleService.onAuthorityChanged = { [weak self] authority in
             self?.applyIdentityAuthority(authority)
@@ -48,41 +114,220 @@ final class DesktopStore: ObservableObject {
         panel.prompt = "加入本地 repo"
         guard panel.runModal() == .OK else { return }
 
-        for url in panel.urls where FileManager.default.fileExists(atPath: url.path) {
-            let base = url.lastPathComponent.isEmpty ? "repo" : url.lastPathComponent
-            let alias = uniqueAlias(base)
-            let root = RepoRoot(alias: alias, path: url.standardizedFileURL.path)
+        queueRepositoryPathsForConfirmation(panel.urls.map(\.path))
+    }
+
+    var currentPendingRepositorySelection: PendingRepositorySelection? {
+        pendingRepositorySelections.first
+    }
+
+    var availableRepositoryAliases: [String] {
+        let used = Set(configuration.roots.map(\.alias))
+        return Self.requiredRepositoryAliases.filter { !used.contains($0) }
+    }
+
+    func queueRepositoryPathsForConfirmation(_ paths: [String]) {
+        let configuredPaths = Set(configuration.roots.map(\.path))
+        var alreadyPending = Set(pendingRepositorySelections.map(\.path))
+        for path in paths {
+            let standardized = URL(fileURLWithPath: path).standardizedFileURL.path
+            guard !configuredPaths.contains(standardized), !alreadyPending.contains(standardized) else {
+                notice = "Repo 已在本機設定或等待確認；未重複加入。"
+                continue
+            }
+            pendingRepositorySelections.append(PendingRepositorySelection(path: standardized))
+            alreadyPending.insert(standardized)
+        }
+    }
+
+    func confirmCurrentRepositorySelection(alias: String) {
+        guard let selection = currentPendingRepositorySelection else { return }
+        do {
+            let root = try Self.materializeConfirmedRepositoryRoot(
+                alias: alias,
+                path: selection.path,
+                existingRoots: configuration.roots
+            )
             configuration.roots.append(root)
             selectedRootID = root.id
+            pendingRepositorySelections.removeFirst()
+            notice = "已確認 \(root.alias)；目錄名稱不作為 authority alias。"
+        } catch {
+            notice = "加入 Repo 已 fail closed：\(error.localizedDescription)"
         }
+    }
+
+    func cancelCurrentRepositorySelection() {
+        guard !pendingRepositorySelections.isEmpty else { return }
+        pendingRepositorySelections.removeFirst()
+        notice = "已取消 Repo alias 確認；未保存任何 authority。"
+    }
+
+    static func materializeConfirmedRepositoryRoot(
+        alias: String,
+        path: String,
+        existingRoots: [RepoRoot]
+    ) throws -> RepoRoot {
+        guard requiredRepositoryAliases.contains(alias) else {
+            throw RepositoryIdentityError.repositoryAliasNotRequired
+        }
+        guard !existingRoots.contains(where: { $0.alias == alias }) else {
+            throw RepositoryIdentityError.duplicateRepositoryAlias
+        }
+        let root = try materializeRepositoryRoot(alias: alias, path: path)
+        guard !existingRoots.contains(where: { $0.path == root.path }) else {
+            throw RepositoryIdentityError.duplicateRepositoryPath
+        }
+        guard !existingRoots.contains(where: {
+            $0.filesystemDeviceId == root.filesystemDeviceId && $0.filesystemInode == root.filesystemInode
+        }) else {
+            throw RepositoryIdentityError.duplicateRepositoryFilesystemIdentity
+        }
+        guard !existingRoots.contains(where: {
+            $0.normalizedRemoteIdentity == root.normalizedRemoteIdentity
+        }) else {
+            throw RepositoryIdentityError.duplicateRepositoryRemote
+        }
+        return root
+    }
+
+    static func materializeRepositoryRoot(alias: String, path: String) throws -> RepoRoot {
+        guard isCanonicalRepositoryAlias(alias) else {
+            throw RepositoryIdentityError.invalidRepositoryAlias
+        }
+        let requestedURL = URL(fileURLWithPath: path).standardizedFileURL
+        let candidateURL = requestedURL.resolvingSymlinksInPath()
+        guard candidateURL.path == requestedURL.path else {
+            throw RepositoryIdentityError.repositoryPathIsSymlink
+        }
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: candidateURL.path, isDirectory: &isDirectory), isDirectory.boolValue else {
+            throw RepositoryIdentityError.pathIsNotDirectory(candidateURL.path)
+        }
+
+        let remoteOutput = try runGit(arguments: ["config", "--get", "remote.origin.url"], in: candidateURL, allowFailure: true)
+        guard let remote = normalizeRemoteIdentity(remoteOutput) else {
+            if remoteOutput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                throw RepositoryIdentityError.missingRemoteIdentity
+            }
+            throw RepositoryIdentityError.invalidRemoteIdentity(remoteOutput.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+
+        let branchOutput = try runGit(
+            arguments: ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"],
+            in: candidateURL,
+            allowFailure: true,
+        )
+        guard let branch = normalizedBranch(
+            branchOutput.replacingOccurrences(of: "origin/", with: "", options: [.anchored]),
+        ) else {
+            throw RepositoryIdentityError.missingDefaultBranch
+        }
+        let head = try runGit(arguments: ["rev-parse", "HEAD"], in: candidateURL)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard head.range(of: "^[a-f0-9]{40}$", options: .regularExpression) != nil else {
+            throw RepositoryIdentityError.gitCommandFailed("rev-parse HEAD")
+        }
+        let attributes = try FileManager.default.attributesOfItem(atPath: candidateURL.path)
+        guard let device = attributes[.systemNumber] as? NSNumber,
+              let inode = attributes[.systemFileNumber] as? NSNumber,
+              device.uint64Value > 0,
+              inode.uint64Value > 0 else {
+            throw RepositoryIdentityError.pathIsNotDirectory(candidateURL.path)
+        }
+
+        return RepoRoot(
+            alias: alias,
+            path: candidateURL.path,
+            normalizedRemoteIdentity: remote,
+            defaultBranch: branch,
+            observedHead: head,
+            filesystemDeviceId: device.stringValue,
+            filesystemInode: inode.stringValue,
+        )
+    }
+
+    private static func runGit(arguments: [String], in directory: URL, allowFailure: Bool = false) throws -> String {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        process.arguments = ["-C", directory.path] + arguments
+        let output = Pipe()
+        process.standardOutput = output
+        process.standardError = Pipe()
+        do {
+            try process.run()
+        } catch {
+            throw RepositoryIdentityError.gitCommandFailed(arguments.joined(separator: " "))
+        }
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else {
+            if allowFailure { return "" }
+            throw RepositoryIdentityError.gitCommandFailed(arguments.joined(separator: " "))
+        }
+        return String(data: output.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+    }
+
+    nonisolated static func normalizeRemoteIdentity(_ value: String) -> String? {
+        let remote = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !remote.isEmpty, remote.utf8.count <= 512,
+              !remote.unicodeScalars.contains(where: { $0.value < 32 || $0.value == 127 }),
+              !remote.contains(where: { $0.isWhitespace }) else { return nil }
+        var normalized = remote.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if normalized.hasSuffix(".git") {
+            normalized.removeLast(4)
+        }
+        normalized = normalized.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if normalized.hasPrefix("https://") || normalized.hasPrefix("ssh://") {
+            guard let components = URLComponents(string: normalized),
+                  let scheme = components.scheme?.lowercased(),
+                  (scheme == "https" || scheme == "ssh"),
+                  components.host?.isEmpty == false,
+                  components.password == nil,
+                  components.query == nil,
+                  components.fragment == nil,
+                  components.path != "",
+                  components.path != "/",
+                  (scheme != "https" || components.user == nil) else { return nil }
+        } else {
+            guard normalized.range(of: #"^git@[a-z0-9.-]+:[^?#\s]+$"#, options: .regularExpression) != nil else { return nil }
+        }
+        return normalized.isEmpty ? nil : normalized
+    }
+
+    private static func normalizedBranch(_ value: String) -> String? {
+        let branch = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !branch.isEmpty,
+              !branch.contains(where: { $0.isWhitespace }),
+              !branch.hasPrefix("/"),
+              !branch.hasSuffix("/") else { return nil }
+        return branch
     }
 
     func removeSelectedRoot() {
         guard let selectedRootID else { return }
         configuration.roots.removeAll { $0.id == selectedRootID }
         self.selectedRootID = configuration.roots.first?.id
+        notice = "只移除本機 Desktop root 設定；Cloud declaration 未停用。Authenticated declaration deactivation 仍是 pending separate operation。"
     }
 
     func startEverything() {
-        identityLifecycleService.start(configuration: configuration)
-        startRuntimeAndTunnel()
+        do {
+            let refreshedRoots = try configuration.roots.map {
+                try Self.materializeRepositoryRoot(alias: $0.alias, path: $0.path)
+            }
+            configuration.roots = refreshedRoots
+            identityLifecycleService.start(
+                configuration: configuration,
+                repositoryOperation: .declareOrRebindConfiguredRepositories
+            )
+        } catch {
+            notice = "建立 Repo authority 前的本機 identity revalidation 失敗：\(error.localizedDescription)"
+        }
     }
 
     func autoStartIfConfigured() {
-        guard DesktopStartupPolicy.shouldAutoStart(
-            configuration: configuration,
-            tokenConfigured: tunnelService.tokenConfigured,
-            runtimeAvailable: runtimeService.snapshot.state != .notInstalled,
-        ) else {
-            return
-        }
-
-        startRuntimeAndTunnel()
-    }
-
-    private func startRuntimeAndTunnel() {
-        runtimeService.start(configuration: configuration)
-        tunnelService.start(configuration: configuration)
+        // Managed MCP is started only after Cloud authority and the local
+        // controlled-readonly readiness gate have both succeeded.
     }
 
     func stopEverything() {
@@ -93,7 +338,14 @@ final class DesktopStore: ObservableObject {
     }
 
     func startIdentityLifecycle() {
-        identityLifecycleService.start(configuration: configuration)
+        identityLifecycleService.start(
+            configuration: configuration,
+            repositoryOperation: .establishExistingAuthority
+        )
+    }
+
+    func approvePendingEnrollment() {
+        Task { await identityLifecycleService.approvePendingEnrollment() }
     }
 
     func signOutIdentity() {
@@ -130,16 +382,13 @@ final class DesktopStore: ObservableObject {
         }
     }
 
-    private func uniqueAlias(_ candidate: String) -> String {
-        let sanitized = candidate.replacingOccurrences(of: "=", with: "-").replacingOccurrences(of: " ", with: "-")
-        var alias = sanitized.isEmpty ? "repo" : sanitized
-        var suffix = 2
-        let existing = Set(configuration.roots.map(\.alias))
-        while existing.contains(alias) {
-            alias = "\(sanitized)-\(suffix)"
-            suffix += 1
+    nonisolated static func isCanonicalRepositoryAlias(_ alias: String) -> Bool {
+        guard !alias.isEmpty, alias.utf8.count <= 64,
+              let first = alias.utf8.first,
+              (first >= 97 && first <= 122) || (first >= 48 && first <= 57) else { return false }
+        return alias.utf8.allSatisfy { byte in
+            (byte >= 97 && byte <= 122) || (byte >= 48 && byte <= 57) || byte == 46 || byte == 95 || byte == 45
         }
-        return alias
     }
 
     private func saveConfiguration() {
@@ -159,9 +408,20 @@ final class DesktopStore: ObservableObject {
             configuration.enrolledDeviceId = authority.deviceId
             configuration.activeSessionId = authority.sessionId
             authorityBrokerService.start(configuration: configuration)
+            guard let managedRuntime = authority.managedRuntime else {
+                notice = "Cloud authority 缺少 managed MCP binding，已 fail closed"
+                return
+            }
+            notice = "Cloud repository authority 已 materialize；Desktop 正式 runtime 使用 planloop-tunnel / local 8788。Descriptor：\(managedRuntime.descriptorURL.lastPathComponent)"
+            runtimeService.startManaged(configuration: configuration, managedRuntime: managedRuntime) { [weak self] in
+                guard let self else { return }
+                self.tunnelService.start(configuration: self.configuration)
+            }
         } else {
             configuration.enrolledDeviceId = ""
             configuration.activeSessionId = ""
+            tunnelService.stop()
+            runtimeService.stop()
         }
     }
 

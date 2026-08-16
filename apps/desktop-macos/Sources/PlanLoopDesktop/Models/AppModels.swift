@@ -1,21 +1,40 @@
 import Foundation
 
-struct RepoRoot: Codable, Hashable, Identifiable {
+struct RepoRoot: Codable, Hashable, Identifiable, Sendable {
     let id: UUID
     var alias: String
     var path: String
+    var normalizedRemoteIdentity: String?
+    var defaultBranch: String?
+    var observedHead: String?
+    var filesystemDeviceId: String?
+    var filesystemInode: String?
 
-    init(id: UUID = UUID(), alias: String, path: String) {
+    init(
+        id: UUID = UUID(),
+        alias: String,
+        path: String,
+        normalizedRemoteIdentity: String? = nil,
+        defaultBranch: String? = nil,
+        observedHead: String? = nil,
+        filesystemDeviceId: String? = nil,
+        filesystemInode: String? = nil,
+    ) {
         self.id = id
         self.alias = alias
         self.path = path
+        self.normalizedRemoteIdentity = normalizedRemoteIdentity
+        self.defaultBranch = defaultBranch
+        self.observedHead = observedHead
+        self.filesystemDeviceId = filesystemDeviceId
+        self.filesystemInode = filesystemInode
     }
 }
 
 struct DesktopConfiguration: Codable {
     var roots: [RepoRoot] = []
     var tunnelHostname: String = "mcp.foodiebro.tech"
-    var localPort: Int = 8787
+    var localPort: Int = 8788
     var cloudflareAccessExpected: Bool = true
     var cloudBaseURL: String = ""
     var organizationSlug: String = ""
@@ -29,7 +48,7 @@ struct DesktopConfiguration: Codable {
     init(
         roots: [RepoRoot] = [],
         tunnelHostname: String = "mcp.foodiebro.tech",
-        localPort: Int = 8787,
+        localPort: Int = 8788,
         cloudflareAccessExpected: Bool = true,
         cloudBaseURL: String = "",
         organizationSlug: String = "",
@@ -73,7 +92,7 @@ struct DesktopConfiguration: Codable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         roots = try container.decodeIfPresent([RepoRoot].self, forKey: .roots) ?? []
         tunnelHostname = try container.decodeIfPresent(String.self, forKey: .tunnelHostname) ?? "mcp.foodiebro.tech"
-        localPort = try container.decodeIfPresent(Int.self, forKey: .localPort) ?? 8787
+        localPort = try container.decodeIfPresent(Int.self, forKey: .localPort) ?? 8788
         cloudflareAccessExpected = try container.decodeIfPresent(Bool.self, forKey: .cloudflareAccessExpected) ?? true
         cloudBaseURL = try container.decodeIfPresent(String.self, forKey: .cloudBaseURL) ?? ""
         organizationSlug = try container.decodeIfPresent(String.self, forKey: .organizationSlug) ?? ""
@@ -171,6 +190,8 @@ struct RuntimeSnapshot {
     var liveness: Bool = false
     var protocolReady: Bool = false
     var message: String = "尚未檢查 bundled runtime"
+    var controlledMode: Bool = false
+    var port: Int = 8788
 }
 
 struct TunnelSnapshot {

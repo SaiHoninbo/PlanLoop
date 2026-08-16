@@ -20,7 +20,7 @@ struct ContentView: View {
                 Button {
                     store.startEverything()
                 } label: {
-                    Label("啟動", systemImage: "play.fill")
+                    Label("建立 Repo authority", systemImage: "checkmark.shield")
                 }
                 .disabled(store.configuration.roots.isEmpty)
 
@@ -42,6 +42,60 @@ struct ContentView: View {
                     .background(.regularMaterial)
             }
         }
+        .sheet(
+            isPresented: Binding(
+                get: { store.currentPendingRepositorySelection != nil },
+                set: { presented in
+                    if !presented { store.cancelCurrentRepositorySelection() }
+                }
+            )
+        ) {
+            if let selection = store.currentPendingRepositorySelection {
+                RepositoryAliasConfirmationView(store: store, selection: selection)
+                    .id(selection.id)
+            }
+        }
+    }
+}
+
+private struct RepositoryAliasConfirmationView: View {
+    @ObservedObject var store: DesktopStore
+    let selection: DesktopStore.PendingRepositorySelection
+    @State private var selectedAlias = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            Text("確認 Repo authority alias")
+                .font(.title2.bold())
+            Text(selection.displayName)
+                .font(.headline)
+            Text(selection.path)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+            Text("資料夾名稱不會自動成為 authority。請明確選擇 Cloud 使用的 canonical alias。")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+
+            Picker("Canonical alias", selection: $selectedAlias) {
+                Text("請選擇…").tag("")
+                ForEach(store.availableRepositoryAliases, id: \.self) { alias in
+                    Text(alias).tag(alias)
+                }
+            }
+
+            HStack {
+                Button("取消") { store.cancelCurrentRepositorySelection() }
+                Spacer()
+                Button("確認並加入") {
+                    store.confirmCurrentRepositorySelection(alias: selectedAlias)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(selectedAlias.isEmpty)
+            }
+        }
+        .padding(24)
+        .frame(minWidth: 520)
     }
 }
 
@@ -61,7 +115,7 @@ struct SidebarView: View {
                     }
                     .tag(root.id)
                     .contextMenu {
-                        Button("移除") { store.selectedRootID = root.id; store.removeSelectedRoot() }
+                        Button("僅移除本機設定") { store.selectedRootID = root.id; store.removeSelectedRoot() }
                     }
                 }
             }
@@ -70,14 +124,14 @@ struct SidebarView: View {
                 Button {
                     store.startEverything()
                 } label: {
-                    Label("啟動 runtime + tunnel", systemImage: "play.circle")
+                    Label("建立 Repo authority", systemImage: "checkmark.shield")
                 }
                 .disabled(store.configuration.roots.isEmpty)
 
                 Button {
                     store.stopEverything()
                 } label: {
-                    Label("停止 runtime + tunnel", systemImage: "stop.circle")
+                    Label("停止 authority lifecycle", systemImage: "stop.circle")
                 }
             }
 
@@ -103,9 +157,9 @@ struct DetailView: View {
             VStack(alignment: .leading, spacing: 20) {
                 HStack(alignment: .firstTextBaseline) {
                     VStack(alignment: .leading, spacing: 5) {
-                        Text("本機 readonly workspace")
+                        Text("本機 Repo authority")
                             .font(.largeTitle.bold())
-                        Text("Desktop 管理本機 process；Cloudflare 提供 edge reachability；授權狀態分開顯示。")
+                        Text("Desktop 宣告 Repo 並產生受 Cloud 驗證的本機 authority；public runtime 與 tunnel cutover 由獨立操作管理。")
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
@@ -134,7 +188,7 @@ struct DetailView: View {
                     ContentUnavailableView(
                         "尚未選擇本地 repo",
                         systemImage: "folder.badge.questionmark",
-                        description: Text("使用工具列的「加入 repo」，再啟動 runtime。")
+                        description: Text("使用工具列的「加入 repo」，再建立 Repo authority。")
                     )
                 }
 
@@ -361,9 +415,9 @@ struct MenuBarView: View {
         Text(store.runtimeService.snapshot.protocolReady ? "MCP Ready" : "MCP Not Ready")
         Text(store.tunnelService.snapshot.state == .connected ? "Tunnel Connected" : "Tunnel Not Connected")
         Divider()
-        Button("啟動 runtime + tunnel") { store.startEverything() }
+        Button("建立 Repo authority") { store.startEverything() }
             .disabled(store.configuration.roots.isEmpty)
-        Button("停止 runtime + tunnel") { store.stopEverything() }
+        Button("停止 authority lifecycle") { store.stopEverything() }
         Divider()
         Button("開啟 PlanLoop Desktop") {
             NSApp.activate(ignoringOtherApps: true)

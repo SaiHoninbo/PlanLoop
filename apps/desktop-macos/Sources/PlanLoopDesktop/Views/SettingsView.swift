@@ -2,18 +2,29 @@ import SwiftUI
 
 struct SettingsView: View {
     @ObservedObject var store: DesktopStore
+    @ObservedObject private var identityLifecycleService: DesktopIdentityLifecycleService
     @State private var tunnelToken = ""
+
+    init(store: DesktopStore) {
+        self.store = store
+        _identityLifecycleService = ObservedObject(wrappedValue: store.identityLifecycleService)
+    }
 
     var body: some View {
         Form {
             Section("Cloudflare Tunnel") {
+                Text("正式 Desktop lane：planloop-tunnel → local 127.0.0.1:8788")
+                    .font(.headline)
+                Text("請貼上 planloop-tunnel 的 connector token；暫時的 mcp-local .command 使用另一條 127.0.0.1:8787 lane。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 TextField("Hostname", text: $store.configuration.tunnelHostname)
                     .textFieldStyle(.roundedBorder)
                 Text("Endpoint: https://\(store.configuration.tunnelHostname)/mcp")
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
-                SecureField("貼上 tunnel token（只保存於 Keychain）", text: $tunnelToken)
+                SecureField("貼上 planloop-tunnel token（只保存於 Keychain）", text: $tunnelToken)
                     .textFieldStyle(.roundedBorder)
                 HStack {
                     Button("保存 token") {
@@ -57,8 +68,18 @@ struct SettingsView: View {
                 )
                 HStack {
                     Button("登入並建立 authority") { store.startIdentityLifecycle() }
+                        .disabled(identityLifecycleService.hasPendingEnrollmentApproval || identityLifecycleService.isApprovingPendingEnrollment)
                     Button("登出並停止 authority", role: .destructive) { store.signOutIdentity() }
                         .buttonStyle(.bordered)
+                }
+                if identityLifecycleService.hasPendingEnrollmentApproval {
+                    Button("核准此裝置 enrollment") {
+                        store.approvePendingEnrollment()
+                    }
+                    .disabled(identityLifecycleService.isApprovingPendingEnrollment)
+                    Text("需 workspace owner／admin；只透過既有 Cloud approval route，不會重新登入或讀取 Keychain。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
                 Text(store.identityLifecycleService.snapshot.message)
                     .font(.caption)

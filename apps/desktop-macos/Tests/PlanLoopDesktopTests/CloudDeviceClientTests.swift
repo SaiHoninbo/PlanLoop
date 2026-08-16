@@ -1,0 +1,880 @@
+import Foundation
+import Testing
+@testable import PlanLoopDesktop
+
+@Suite(.serialized)
+struct CloudDeviceClientTests {
+    @Test
+    func asyncEnrollmentAndHeartbeatBuildersUseAsyncSigner() async throws {
+        let identity = AsyncCloudIdentity()
+        let client = CloudDeviceClient(
+            baseURL: URL(string: "https://cloud.example")!,
+            identity: identity,
+        )
+
+        let enrollment = try await client.makeEnrollmentRequestAsync(
+            accessToken: "access-token",
+            deviceId: "00000000-0000-0000-0000-000000000001",
+            organizationId: "00000000-0000-0000-0000-000000000002",
+            workspaceId: "00000000-0000-0000-0000-000000000003",
+            membershipId: "00000000-0000-0000-0000-000000000004",
+            idempotencyKey: "idempotency-key",
+            challengeId: "00000000-0000-0000-0000-000000000005",
+            nonce: "nonce-12345678",
+            issuedAt: "2026-07-28T00:00:00Z",
+            identity: identity,
+        )
+        let heartbeat = try await client.makeHeartbeatRequestAsync(
+            deviceId: "00000000-0000-0000-0000-000000000001",
+            organizationId: "00000000-0000-0000-0000-000000000002",
+            issuedAt: "2026-07-28T00:00:00Z",
+            nonce: "nonce-12345678",
+            status: "ONLINE",
+            runtimeVersion: "PlanLoopDesktop/test",
+            identity: identity,
+        )
+
+        #expect(enrollment.url?.path == "/v1/devices/enrollment")
+        #expect(heartbeat.url?.path == "/v1/devices/00000000-0000-0000-0000-000000000001/heartbeat")
+        #expect(identity.asyncPublicKeyCount == 1)
+        #expect(identity.asyncSignCount == 2)
+        #expect(identity.syncPublicKeyCount == 0)
+        #expect(identity.syncSignCount == 0)
+    }
+
+    @Test
+    func providerDiscoveryTraceContainsOnlyRequestMetadata() async throws {
+        ProviderDiscoveryURLProtocol.reset()
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [ProviderDiscoveryURLProtocol.self]
+        let collector = LockedTraceCollector()
+        let client = CloudDeviceClient(
+            baseURL: URL(string: "https://cloud.example")!,
+            session: URLSession(configuration: configuration),
+            identity: AsyncCloudIdentity(),
+        )
+        client.setTraceHandler { event in collector.append(event) }
+
+        let provider = try await client.discoverProvider(organizationSlug: "example-org")
+
+        #expect(provider.providerBindingId == "provider-binding-01")
+        #expect(provider.pkceMethod == "S256")
+        let events = collector.events
+        #expect(events.map(\.stage) == [
+            "providerDiscovery.request.created",
+            "providerDiscovery.request.started",
+            "providerDiscovery.response.received",
+            "providerDiscovery.response.status.accepted",
+            "providerDiscovery.response.body.decoded",
+            "providerDiscovery.response.contract.validated",
+            "providerDiscovery.decoded",
+        ])
+        #expect(events.allSatisfy { $0.detail.contains("requestId=") })
+        #expect(events.allSatisfy { $0.detail.contains("elapsedMs=") })
+        let requestIDs = Set(events.compactMap { traceField($0.detail, key: "requestId") })
+        #expect(requestIDs.count == 1)
+        #expect(events.allSatisfy { !$0.detail.contains("access-token") })
+        #expect(events.first?.detail.hasPrefix("POST cloud.example/v1/identity/providers/discovery") == true)
+    }
+
+    @Test
+    func providerDiscoveryRejectsNon2xxWithoutRetry() async throws {
+        ProviderDiscoveryURLProtocol.reset(
+            statusCode: 403,
+            payload: Data("{\"error\":\"MEMBERSHIP_NOT_AUTHORIZED\"}".utf8),
+        )
+        let collector = LockedTraceCollector()
+        let client = providerDiscoveryClient(collector: collector)
+
+        await expectInvalidResponse {
+            _ = try await client.discoverProvider(organizationSlug: "example-org")
+        }
+
+        #expect(ProviderDiscoveryURLProtocol.requestCount == 1)
+        #expect(collector.events.map(\.stage).suffix(2) == [
+            "providerDiscovery.response.received",
+            "providerDiscovery.response.status.rejected",
+        ])
+        #expect(!collector.events.map(\.stage).contains("providerDiscovery.response.body.decoded"))
+    }
+
+    @Test
+    func providerDiscoveryRejectsNonJSON200AsDecodeFailureWithoutRetry() async throws {
+        ProviderDiscoveryURLProtocol.reset(statusCode: 200, payload: Data("not-json".utf8))
+        let collector = LockedTraceCollector()
+        let client = providerDiscoveryClient(collector: collector)
+
+        await expectInvalidResponse {
+            _ = try await client.discoverProvider(organizationSlug: "example-org")
+        }
+
+        #expect(ProviderDiscoveryURLProtocol.requestCount == 1)
+        #expect(collector.events.map(\.stage).suffix(3) == [
+            "providerDiscovery.response.received",
+            "providerDiscovery.response.status.accepted",
+            "providerDiscovery.response.decode.failed",
+        ])
+    }
+
+    @Test
+    func providerDiscoveryRejectsMalformedEndpointAsContractFailure() async throws {
+        ProviderDiscoveryURLProtocol.reset(
+            statusCode: 200,
+            payload: Data(Self.providerPayload(authorizationEndpoint: "http://idp.example/authorize").utf8),
+        )
+        let collector = LockedTraceCollector()
+        let client = providerDiscoveryClient(collector: collector)
+
+        await expectInvalidResponse {
+            _ = try await client.discoverProvider(organizationSlug: "example-org")
+        }
+
+        #expect(ProviderDiscoveryURLProtocol.requestCount == 1)
+        #expect(collector.events.map(\.stage).suffix(2) == [
+            "providerDiscovery.response.body.decoded",
+            "providerDiscovery.response.contract.failed",
+        ])
+    }
+
+    @Test
+    func providerDiscoveryRejectsMissingRequiredBindingAsDecodeFailure() async throws {
+        ProviderDiscoveryURLProtocol.reset(
+            statusCode: 200,
+            payload: Data(Self.providerPayload(includeBinding: false).utf8),
+        )
+        let collector = LockedTraceCollector()
+        let client = providerDiscoveryClient(collector: collector)
+
+        await expectInvalidResponse {
+            _ = try await client.discoverProvider(organizationSlug: "example-org")
+        }
+
+        #expect(ProviderDiscoveryURLProtocol.requestCount == 1)
+        #expect(collector.events.map(\.stage).contains("providerDiscovery.response.decode.failed"))
+    }
+
+    @Test
+    func challenge403EmitsExactOperationStatusAndErrorCode() async throws {
+        TraceURLProtocol.reset(statusCode: 403, payload: Data("{\"error\":\"MEMBERSHIP_NOT_AUTHORIZED\"}".utf8))
+        let collector = LockedTraceCollector()
+        let client = traceClient(collector: collector)
+
+        await expectRejected {
+            _ = try await client.requestEnrollmentChallenge(
+                accessToken: "access-token",
+                deviceId: "00000000-0000-0000-0000-000000000001",
+                organizationId: "00000000-0000-0000-0000-000000000002",
+                workspaceId: "00000000-0000-0000-0000-000000000003",
+                membershipId: "00000000-0000-0000-0000-000000000004",
+            )
+        }
+
+        #expect(collector.rejectionDetails == [
+            "operation=enrollmentChallenge method=POST route=/v1/devices/enrollment-challenges status=403 error=MEMBERSHIP_NOT_AUTHORIZED",
+        ])
+    }
+
+    @Test
+    func activeDeviceReenrollmentCodeIsPreservedForBoundedResume() async throws {
+        TraceURLProtocol.reset(statusCode: 409, payload: Data("{\"error\":\"ACTIVE_DEVICE_REENROLLMENT_FORBIDDEN\"}".utf8))
+        let client = traceClient(collector: LockedTraceCollector())
+
+        do {
+            _ = try await client.requestEnrollmentChallenge(
+                accessToken: "access-token",
+                deviceId: "00000000-0000-0000-0000-000000000001",
+                organizationId: "00000000-0000-0000-0000-000000000002",
+                workspaceId: "00000000-0000-0000-0000-000000000003",
+                membershipId: "00000000-0000-0000-0000-000000000004",
+            )
+            Issue.record("challenge unexpectedly succeeded")
+        } catch let error as CloudDeviceClientError {
+            #expect(error.statusCode == 409)
+            #expect(error.cloudErrorCode == "ACTIVE_DEVICE_REENROLLMENT_FORBIDDEN")
+            #expect(error.isActiveDeviceReenrollmentForbidden)
+        }
+    }
+
+    @Test
+    func internalBetaRecoveryHeaderIsSentOnlyOnEnrollmentChallenge() throws {
+        let client = CloudDeviceClient(
+            baseURL: URL(string: "https://cloud.example")!,
+            identity: AsyncCloudIdentity(),
+            recoveryHeader: "test-internal-beta-recovery-header",
+        )
+
+        let challenge = try client.makeEnrollmentChallengeRequest(
+            accessToken: "access-token",
+            deviceId: "00000000-0000-0000-0000-000000000001",
+            organizationId: "00000000-0000-0000-0000-000000000002",
+            workspaceId: "00000000-0000-0000-0000-000000000003",
+            membershipId: "00000000-0000-0000-0000-000000000004",
+        )
+        let enrollment = try client.makeEnrollmentRequest(
+            accessToken: "access-token",
+            deviceId: "00000000-0000-0000-0000-000000000001",
+            organizationId: "00000000-0000-0000-0000-000000000002",
+            workspaceId: "00000000-0000-0000-0000-000000000003",
+            membershipId: "00000000-0000-0000-0000-000000000004",
+            idempotencyKey: "idempotency-key",
+            challengeId: "00000000-0000-0000-0000-000000000005",
+            nonce: "nonce-12345678",
+            issuedAt: "2026-07-28T00:00:00Z",
+        )
+
+        #expect(challenge.value(forHTTPHeaderField: "X-PlanLoop-Internal-Beta-Recovery") == "test-internal-beta-recovery-header")
+        #expect(enrollment.value(forHTTPHeaderField: "X-PlanLoop-Internal-Beta-Recovery") == nil)
+    }
+
+    @Test
+    func enrollment403EmitsExactOperationStatusAndErrorCode() async throws {
+        TraceURLProtocol.reset(statusCode: 403, payload: Data("{\"error\":\"MEMBERSHIP_BINDING_MISMATCH\"}".utf8))
+        let collector = LockedTraceCollector()
+        let client = traceClient(collector: collector)
+
+        await expectRejected {
+            _ = try await client.enroll(
+                accessToken: "access-token",
+                deviceId: "00000000-0000-0000-0000-000000000001",
+                organizationId: "00000000-0000-0000-0000-000000000002",
+                workspaceId: "00000000-0000-0000-0000-000000000003",
+                membershipId: "00000000-0000-0000-0000-000000000004",
+                idempotencyKey: "idempotency-key",
+                challengeId: "00000000-0000-0000-0000-000000000005",
+                nonce: "nonce-12345678",
+                issuedAt: "2026-07-28T00:00:00Z",
+            )
+        }
+
+        #expect(collector.rejectionDetails == [
+            "operation=enrollmentSubmission method=POST route=/v1/devices/enrollment status=403 error=MEMBERSHIP_BINDING_MISMATCH",
+        ])
+    }
+
+    @Test
+    func status403UsesTemplateRouteWithoutRequestId() async throws {
+        TraceURLProtocol.reset(statusCode: 403, payload: Data("{\"error\":\"ORGANIZATION_MISMATCH\"}".utf8))
+        let collector = LockedTraceCollector()
+        let client = traceClient(collector: collector)
+
+        await expectRejected {
+            _ = try await client.enrollmentStatus(
+                accessToken: "access-token",
+                requestId: "00000000-0000-0000-0000-000000000006",
+            )
+        }
+
+        #expect(collector.rejectionDetails == [
+            "operation=enrollmentStatus method=GET route=/v1/devices/enrollment-requests/:requestId status=403 error=ORGANIZATION_MISMATCH",
+        ])
+        #expect(!collector.rejectionDetails.joined().contains("00000000-0000-0000-0000-000000000006"))
+    }
+
+    @Test
+    func allProtectedOperationTracesContainNoSensitiveRequestFields() async throws {
+        TraceURLProtocol.reset(statusCode: 403, payload: Data("{\"error\":\"MEMBERSHIP_NOT_AUTHORIZED\"}".utf8))
+        let collector = LockedTraceCollector()
+        let client = traceClient(collector: collector)
+
+        await expectRejected {
+            _ = try await client.requestEnrollmentChallenge(
+                accessToken: "access-token",
+                deviceId: "00000000-0000-0000-0000-000000000001",
+                organizationId: "00000000-0000-0000-0000-000000000002",
+                workspaceId: "00000000-0000-0000-0000-000000000003",
+                membershipId: "00000000-0000-0000-0000-000000000004",
+            )
+        }
+        await expectRejected {
+            _ = try await client.enroll(
+                accessToken: "access-token",
+                deviceId: "00000000-0000-0000-0000-000000000001",
+                organizationId: "00000000-0000-0000-0000-000000000002",
+                workspaceId: "00000000-0000-0000-0000-000000000003",
+                membershipId: "00000000-0000-0000-0000-000000000004",
+                idempotencyKey: "idempotency-key",
+                challengeId: "00000000-0000-0000-0000-000000000005",
+                nonce: "nonce-12345678",
+                issuedAt: "2026-07-28T00:00:00Z",
+            )
+        }
+        await expectRejected {
+            _ = try await client.enrollmentStatus(accessToken: "access-token", requestId: "00000000-0000-0000-0000-000000000006")
+        }
+        await expectRejected {
+            _ = try await client.approveEnrollment(accessToken: "access-token", requestId: "00000000-0000-0000-0000-000000000006")
+        }
+        await expectRejected {
+            _ = try await client.createControlSession(
+                accessToken: "access-token",
+                deviceId: "00000000-0000-0000-0000-000000000001",
+                workspaceId: "00000000-0000-0000-0000-000000000003",
+                projectRef: "project-ref",
+            )
+        }
+
+        let trace = collector.rejectionDetails.joined(separator: "\n")
+        #expect(collector.rejectionDetails.count == 5)
+        #expect(collector.rejectionDetails.allSatisfy { $0.contains("status=403") })
+        #expect(trace.contains("operation=enrollmentChallenge"))
+        #expect(trace.contains("operation=enrollmentSubmission"))
+        #expect(trace.contains("operation=enrollmentStatus"))
+        #expect(trace.contains("operation=enrollmentApproval"))
+        #expect(trace.contains("operation=controlSession"))
+        for forbidden in [
+            "Authorization",
+            "access-token",
+            "00000000-0000-0000-0000-000000000001",
+            "00000000-0000-0000-0000-000000000002",
+            "00000000-0000-0000-0000-000000000003",
+            "00000000-0000-0000-0000-000000000004",
+            "00000000-0000-0000-0000-000000000005",
+            "00000000-0000-0000-0000-000000000006",
+            "nonce-12345678",
+            "sync-public-key",
+            "sync-signature",
+        ] {
+            #expect(!trace.contains(forbidden))
+        }
+    }
+
+    @Test
+    func malformedErrorBodyIsUnparseableAndRejectedRequestIsNotRetried() async throws {
+        TraceURLProtocol.reset(statusCode: 403, payload: Data("not-json".utf8))
+        let collector = LockedTraceCollector()
+        let client = traceClient(collector: collector)
+
+        await expectRejected {
+            _ = try await client.requestEnrollmentChallenge(
+                accessToken: "access-token",
+                deviceId: "00000000-0000-0000-0000-000000000001",
+                organizationId: "00000000-0000-0000-0000-000000000002",
+                workspaceId: "00000000-0000-0000-0000-000000000003",
+                membershipId: "00000000-0000-0000-0000-000000000004",
+            )
+        }
+
+        #expect(TraceURLProtocol.requestCount == 1)
+        #expect(collector.rejectionDetails == [
+            "operation=enrollmentChallenge method=POST route=/v1/devices/enrollment-challenges status=403 error=UNPARSEABLE",
+        ])
+    }
+
+    @Test
+    func desktopLeaseLimitRejectionIsFailClosedAndUsesBoundedRoute() async throws {
+        TraceURLProtocol.reset(statusCode: 409, payload: Data("{\"error\":\"DESKTOP_CONCURRENCY_LIMIT_REACHED\"}".utf8))
+        let client = traceClient(collector: LockedTraceCollector())
+
+        do {
+            _ = try await client.acquireDesktopLease(
+                accessToken: "access-token",
+                deviceId: "00000000-0000-0000-0000-000000000001",
+                organizationId: "00000000-0000-0000-0000-000000000002",
+                workspaceId: "00000000-0000-0000-0000-000000000003",
+                membershipId: "00000000-0000-0000-0000-000000000004",
+            )
+            Issue.record("desktop lease unexpectedly succeeded")
+        } catch let error as CloudDeviceClientError {
+            #expect(error.isDesktopConcurrencyLimitReached)
+        }
+        #expect(TraceURLProtocol.requestCount == 1)
+        #expect(TraceURLProtocol.lastRequest?.httpMethod == "POST")
+        #expect(TraceURLProtocol.lastRequest?.url?.path == "/v1/devices/00000000-0000-0000-0000-000000000001/desktop-lease")
+    }
+
+    private func traceClient(collector: LockedTraceCollector) -> CloudDeviceClient {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [TraceURLProtocol.self]
+        let client = CloudDeviceClient(
+            baseURL: URL(string: "https://cloud.example")!,
+            session: URLSession(configuration: configuration),
+            identity: AsyncCloudIdentity(),
+        )
+        client.setTraceHandler { event in collector.append(event) }
+        return client
+    }
+
+    private func providerDiscoveryClient(collector: LockedTraceCollector) -> CloudDeviceClient {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [ProviderDiscoveryURLProtocol.self]
+        let client = CloudDeviceClient(
+            baseURL: URL(string: "https://cloud.example")!,
+            session: URLSession(configuration: configuration),
+            identity: AsyncCloudIdentity(),
+        )
+        client.setTraceHandler { event in collector.append(event) }
+        return client
+    }
+
+    private func expectInvalidResponse(operation: () async throws -> Void) async {
+        do {
+            try await operation()
+            Issue.record("provider discovery unexpectedly succeeded")
+        } catch let error as CloudDeviceClientError {
+            switch error {
+            case .invalidResponse, .rejected(403), .rejectedWithCode(403, _):
+                break
+            case .rejected, .rejectedWithCode:
+                Issue.record("unexpected rejection status")
+            }
+        } catch {
+            Issue.record("unexpected error type")
+        }
+    }
+
+    private static func providerPayload(
+        authorizationEndpoint: String = "https://idp.example/authorize",
+        includeBinding: Bool = true,
+    ) -> String {
+        var provider: [String: Any] = [
+            "authorizationIssuer": "https://idp.example",
+            "canonicalAudience": "https://api.planloop.example",
+            "authorizationEndpoint": authorizationEndpoint,
+            "tokenEndpoint": "https://idp.example/token",
+            "clientId": "desktop-client",
+            "scopes": ["openid"],
+            "pkceMethod": "S256",
+            "redirectUri": "com.planloop.desktop://oauth/callback",
+        ]
+        if includeBinding {
+            provider["providerBindingId"] = "provider-binding-01"
+        }
+        let response: [String: Any] = [
+            "organizationId": "00000000-0000-0000-0000-000000000001",
+            "organizationSlug": "example-org",
+            "providers": [provider],
+        ]
+        let data = try! JSONSerialization.data(withJSONObject: response, options: [.sortedKeys])
+        return String(data: data, encoding: .utf8)!
+    }
+
+    private func expectRejected(operation: () async throws -> Void) async {
+        do {
+            try await operation()
+            Issue.record("request unexpectedly succeeded")
+        } catch let error as CloudDeviceClientError {
+            if case .rejected(let status) = error {
+                #expect(status == 403)
+            } else if case .rejectedWithCode(let status, _) = error {
+                #expect(status == 403)
+            } else {
+                Issue.record("unexpected CloudDeviceClientError")
+            }
+        } catch {
+            Issue.record("unexpected error type")
+        }
+    }
+
+    @Test
+    func approvalRouteUsesExistingBearerOnceAndValidatesResponse() async throws {
+        ApprovalURLProtocol.reset(statusCode: 200)
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [ApprovalURLProtocol.self]
+        let client = CloudDeviceClient(
+            baseURL: URL(string: "https://cloud.example")!,
+            session: URLSession(configuration: configuration),
+            identity: AsyncCloudIdentity(),
+        )
+
+        let response = try await client.approveEnrollment(
+            accessToken: "access-token",
+            requestId: "00000000-0000-0000-0000-000000000006",
+        )
+
+        #expect(response.requestId == "00000000-0000-0000-0000-000000000006")
+        #expect(response.deviceId == "00000000-0000-0000-0000-000000000007")
+        #expect(response.status == "ACTIVE")
+        #expect(ApprovalURLProtocol.requestCount == 1)
+        #expect(ApprovalURLProtocol.lastRequest?.httpMethod == "POST")
+        #expect(ApprovalURLProtocol.lastRequest?.url?.path == "/v1/devices/enrollment-requests/00000000-0000-0000-0000-000000000006/approve")
+        #expect(ApprovalURLProtocol.lastRequest?.value(forHTTPHeaderField: "Authorization") == "Bearer access-token")
+        #expect(ApprovalURLProtocol.lastRequest?.httpBody != nil || ApprovalURLProtocol.lastRequest?.httpBodyStream != nil)
+    }
+
+    @Test
+    func approvalRouteFailsClosedWithoutRetryOnForbidden() async throws {
+        ApprovalURLProtocol.reset(statusCode: 403)
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [ApprovalURLProtocol.self]
+        let client = CloudDeviceClient(
+            baseURL: URL(string: "https://cloud.example")!,
+            session: URLSession(configuration: configuration),
+            identity: AsyncCloudIdentity(),
+        )
+
+        do {
+            _ = try await client.approveEnrollment(
+                accessToken: "access-token",
+                requestId: "00000000-0000-0000-0000-000000000006",
+            )
+            Issue.record("approval unexpectedly succeeded")
+        } catch let error as CloudDeviceClientError {
+            if case .rejected(let status) = error {
+                #expect(status == 403)
+            } else if case .rejectedWithCode(let status, _) = error {
+                #expect(status == 403)
+            } else {
+                Issue.record("unexpected CloudDeviceClientError")
+            }
+        }
+
+        #expect(ApprovalURLProtocol.requestCount == 1)
+    }
+
+    @Test
+    func endpointRegistrationUsesExistingBearerAndOpaqueIdentity() async throws {
+        EndpointRegistrationURLProtocol.reset()
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [EndpointRegistrationURLProtocol.self]
+        let client = CloudDeviceClient(
+            baseURL: URL(string: "https://cloud.example")!,
+            session: URLSession(configuration: configuration),
+            identity: AsyncCloudIdentity(),
+        )
+
+        let response = try await client.registerEndpoint(
+            accessToken: "access-token",
+            deviceId: "00000000-0000-0000-0000-000000000007",
+            endpointIdentity: "endpoint_identity_123456",
+        )
+
+        #expect(response.deviceId == "00000000-0000-0000-0000-000000000007")
+        #expect(response.endpointIdentity == "endpoint_identity_123456")
+        #expect(response.status == "ACTIVE")
+        #expect(EndpointRegistrationURLProtocol.lastRequest?.httpMethod == "PUT")
+        #expect(EndpointRegistrationURLProtocol.lastRequest?.url?.path == "/v1/devices/00000000-0000-0000-0000-000000000007/endpoint")
+        #expect(EndpointRegistrationURLProtocol.lastRequest?.value(forHTTPHeaderField: "Authorization") == "Bearer access-token")
+        #expect(EndpointRegistrationURLProtocol.lastRequest?.httpBody != nil || EndpointRegistrationURLProtocol.lastRequest?.httpBodyStream != nil)
+    }
+
+    @Test
+    func repositoryDiscoveryUsesExactBearerAndDeviceScopedQuery() async throws {
+        RepositoryDiscoveryURLProtocol.reset(statusCode: 200)
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [RepositoryDiscoveryURLProtocol.self]
+        let client = CloudDeviceClient(baseURL: URL(string: "https://cloud.example")!, session: URLSession(configuration: configuration), identity: AsyncCloudIdentity())
+
+        _ = try await client.discoverDeclaredRepositories(
+            accessToken: "access-token",
+            workspaceId: "00000000-0000-0000-0000-000000000003",
+            deviceId: "00000000-0000-0000-0000-000000000001",
+        )
+
+        let request = RepositoryDiscoveryURLProtocol.lastRequest
+        #expect(RepositoryDiscoveryURLProtocol.requestCount == 1)
+        #expect(request?.httpMethod == "GET")
+        #expect(request?.url?.path == "/v1/repositories/discovery")
+        #expect(request?.value(forHTTPHeaderField: "Authorization") == "Bearer access-token")
+        let items = URLComponents(url: request!.url!, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        #expect(Set(items.map { "\($0.name)=\($0.value ?? "")" }) == Set([
+            "workspaceId=00000000-0000-0000-0000-000000000003",
+            "deviceId=00000000-0000-0000-0000-000000000001",
+        ]))
+    }
+
+    @Test
+    func repositoryDiscoveryRejectsForbiddenWithoutRetry() async throws {
+        RepositoryDiscoveryURLProtocol.reset(statusCode: 403)
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [RepositoryDiscoveryURLProtocol.self]
+        let client = CloudDeviceClient(baseURL: URL(string: "https://cloud.example")!, session: URLSession(configuration: configuration), identity: AsyncCloudIdentity())
+
+        do {
+            _ = try await client.discoverDeclaredRepositories(accessToken: "access-token", workspaceId: "00000000-0000-0000-0000-000000000003", deviceId: "00000000-0000-0000-0000-000000000001")
+            Issue.record("repository discovery unexpectedly succeeded")
+        } catch let error as CloudDeviceClientError {
+            #expect(error.statusCode == 403)
+        }
+        #expect(RepositoryDiscoveryURLProtocol.requestCount == 1)
+    }
+
+    private func traceField(_ detail: String, key: String) -> String? {
+        detail.split(separator: " ").first(where: { $0.hasPrefix("\(key)=") }).map {
+            String($0.dropFirst(key.count + 1))
+        }
+    }
+}
+
+private final class RepositoryDiscoveryURLProtocol: URLProtocol {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var storedStatusCode = 200
+    nonisolated(unsafe) private static var storedRequestCount = 0
+    nonisolated(unsafe) private static var storedLastRequest: URLRequest?
+
+    static var requestCount: Int { lock.lock(); defer { lock.unlock() }; return storedRequestCount }
+    static var lastRequest: URLRequest? { lock.lock(); defer { lock.unlock() }; return storedLastRequest }
+    static func reset(statusCode: Int) {
+        lock.lock()
+        storedStatusCode = statusCode
+        storedRequestCount = 0
+        storedLastRequest = nil
+        lock.unlock()
+    }
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        Self.lock.lock()
+        Self.storedRequestCount += 1
+        Self.storedLastRequest = request
+        let statusCode = Self.storedStatusCode
+        Self.lock.unlock()
+        guard let url = request.url, let response = HTTPURLResponse(url: url, statusCode: statusCode, httpVersion: nil, headerFields: ["Content-Type": "application/json"]) else {
+            client?.urlProtocol(self, didFailWithError: CloudDeviceClientError.invalidResponse)
+            return
+        }
+        let payload = statusCode == 200
+            ? Data("{\"authority\":{\"authorityVersion\":1,\"authorityKind\":\"WORKSPACE_REPO_DISCOVERY\",\"authorityId\":\"authority-1\",\"workspaceId\":\"00000000-0000-0000-0000-000000000003\",\"deviceId\":\"00000000-0000-0000-0000-000000000001\",\"membershipId\":\"00000000-0000-0000-0000-000000000004\",\"projectionDigest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"scope\":[\"repository:list\",\"repository:resolve\"],\"authorityRevision\":1,\"issuedAt\":\"2026-08-09T00:00:00.000Z\",\"expiresAt\":\"2026-08-09T00:05:00.000Z\"},\"projection\":{\"projectionVersion\":1,\"workspaceId\":\"00000000-0000-0000-0000-000000000003\",\"deviceId\":\"00000000-0000-0000-0000-000000000001\",\"membershipId\":\"00000000-0000-0000-0000-000000000004\",\"registryRevision\":1,\"projectionDigest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"issuedAt\":\"2026-08-09T00:00:00.000Z\",\"expiresAt\":\"2026-08-09T00:05:00.000Z\",\"repositories\":[]}}".utf8)
+            : Data("{\"error\":\"MEMBERSHIP_NOT_AUTHORIZED\"}".utf8)
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: payload)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
+}
+
+private final class EndpointRegistrationURLProtocol: URLProtocol {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var storedLastRequest: URLRequest?
+
+    static var lastRequest: URLRequest? {
+        lock.lock()
+        defer { lock.unlock() }
+        return storedLastRequest
+    }
+
+    static func reset() {
+        lock.lock()
+        storedLastRequest = nil
+        lock.unlock()
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        Self.lock.lock()
+        Self.storedLastRequest = request
+        Self.lock.unlock()
+        guard let url = request.url,
+              let response = HTTPURLResponse(
+                  url: url,
+                  statusCode: 200,
+                  httpVersion: nil,
+                  headerFields: ["Content-Type": "application/json"],
+              ) else {
+            client?.urlProtocol(self, didFailWithError: CloudDeviceClientError.invalidResponse)
+            return
+        }
+        let payload = Data("{\"deviceId\":\"00000000-0000-0000-0000-000000000007\",\"endpointIdentity\":\"endpoint_identity_123456\",\"status\":\"ACTIVE\",\"revokedAt\":null}".utf8)
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: payload)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
+private final class ApprovalURLProtocol: URLProtocol {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var storedStatusCode = 200
+    nonisolated(unsafe) private static var storedRequestCount = 0
+    nonisolated(unsafe) private static var storedLastRequest: URLRequest?
+
+    static var requestCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return storedRequestCount
+    }
+
+    static var lastRequest: URLRequest? {
+        lock.lock()
+        defer { lock.unlock() }
+        return storedLastRequest
+    }
+
+    static func reset(statusCode: Int) {
+        lock.lock()
+        storedStatusCode = statusCode
+        storedRequestCount = 0
+        storedLastRequest = nil
+        lock.unlock()
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        Self.lock.lock()
+        Self.storedRequestCount += 1
+        Self.storedLastRequest = request
+        let statusCode = Self.storedStatusCode
+        Self.lock.unlock()
+
+        guard let url = request.url,
+              let response = HTTPURLResponse(
+                  url: url,
+                  statusCode: statusCode,
+                  httpVersion: nil,
+                  headerFields: ["Content-Type": "application/json"],
+              ) else {
+            client?.urlProtocol(self, didFailWithError: CloudDeviceClientError.invalidResponse)
+            return
+        }
+        let payload = statusCode == 200
+            ? Data("{\"requestId\":\"00000000-0000-0000-0000-000000000006\",\"deviceId\":\"00000000-0000-0000-0000-000000000007\",\"status\":\"ACTIVE\"}".utf8)
+            : Data("{\"error\":\"MEMBERSHIP_NOT_AUTHORIZED\"}".utf8)
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: payload)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
+private final class LockedTraceCollector: @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [CloudDeviceClientTraceEvent] = []
+
+    func append(_ event: CloudDeviceClientTraceEvent) {
+        lock.lock()
+        values.append(event)
+        lock.unlock()
+    }
+
+    var events: [CloudDeviceClientTraceEvent] {
+        lock.lock()
+        defer { lock.unlock() }
+        return values
+    }
+
+    var rejectionDetails: [String] {
+        events.filter { $0.stage == "cloud.request.rejected" }.map(\.detail)
+    }
+}
+
+private final class TraceURLProtocol: URLProtocol {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var storedStatusCode = 403
+    nonisolated(unsafe) private static var storedPayload = Data("{\"error\":\"MEMBERSHIP_NOT_AUTHORIZED\"}".utf8)
+    nonisolated(unsafe) private static var storedRequestCount = 0
+
+    static var requestCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return storedRequestCount
+    }
+
+    static func reset(statusCode: Int, payload: Data) {
+        lock.lock()
+        storedStatusCode = statusCode
+        storedPayload = payload
+        storedRequestCount = 0
+        lock.unlock()
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        Self.lock.lock()
+        Self.storedRequestCount += 1
+        let statusCode = Self.storedStatusCode
+        let payload = Self.storedPayload
+        Self.lock.unlock()
+
+        guard let url = request.url,
+              let response = HTTPURLResponse(
+                  url: url,
+                  statusCode: statusCode,
+                  httpVersion: nil,
+                  headerFields: ["Content-Type": "application/json"],
+              ) else {
+            client?.urlProtocol(self, didFailWithError: CloudDeviceClientError.invalidResponse)
+            return
+        }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: payload)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
+private final class ProviderDiscoveryURLProtocol: URLProtocol {
+    private static let defaultPayload = Data(
+        """
+        {"organizationId":"00000000-0000-0000-0000-000000000001","organizationSlug":"example-org","providers":[{"providerBindingId":"provider-binding-01","authorizationIssuer":"https://idp.example","canonicalAudience":"https://api.planloop.example","authorizationEndpoint":"https://idp.example/authorize","tokenEndpoint":"https://idp.example/token","clientId":"desktop-client","scopes":["openid"],"pkceMethod":"S256","redirectUri":"com.planloop.desktop://oauth/callback"}]}
+        """.utf8,
+    )
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var storedStatusCode = 200
+    nonisolated(unsafe) private static var storedPayload = defaultPayload
+    nonisolated(unsafe) private static var storedRequestCount = 0
+
+    static var requestCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return storedRequestCount
+    }
+
+    static func reset(statusCode: Int = 200, payload: Data? = nil) {
+        lock.lock()
+        storedStatusCode = statusCode
+        storedPayload = payload ?? defaultPayload
+        storedRequestCount = 0
+        lock.unlock()
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        Self.lock.lock()
+        Self.storedRequestCount += 1
+        let statusCode = Self.storedStatusCode
+        let payload = Self.storedPayload
+        Self.lock.unlock()
+        guard let url = request.url,
+              let response = HTTPURLResponse(
+                  url: url,
+                  statusCode: statusCode,
+                  httpVersion: nil,
+                  headerFields: ["Content-Type": "application/json"],
+              ) else {
+            client?.urlProtocol(self, didFailWithError: CloudDeviceClientError.invalidResponse)
+            return
+        }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: payload)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
+private final class AsyncCloudIdentity: DeviceProofSigner, AsyncDeviceProofSigner, @unchecked Sendable {
+    var syncPublicKeyCount = 0
+    var syncSignCount = 0
+    var asyncPublicKeyCount = 0
+    var asyncSignCount = 0
+
+    func publicKeyPEM() throws -> String {
+        syncPublicKeyCount += 1
+        return "sync-public-key"
+    }
+
+    func sign(_ data: Data) throws -> String {
+        syncSignCount += 1
+        return "sync-signature"
+    }
+
+    func publicKeyPEMAsync() async throws -> String {
+        asyncPublicKeyCount += 1
+        return "async-public-key"
+    }
+
+    func signAsync(_ data: Data) async throws -> String {
+        asyncSignCount += 1
+        return "async-signature"
+    }
+}

@@ -18,24 +18,58 @@ APP_BINARY="$APP_MACOS/$APP_NAME"
 INFO_PLIST="$APP_CONTENTS/Info.plist"
 MCP_SOURCE="$REPO_DIR/components/planloop-mcp"
 MCP_MANIFEST="$ROOT_DIR/Runtime/runtime-manifest.json"
+MCP_SOURCE_REPO="$REPO_DIR"
+MCP_SOURCE_OVERRIDE_ACTIVE="false"
+MCP_SOURCE_SNAPSHOT_ACTIVE="false"
+MCP_SOURCE_SNAPSHOT_DIGEST_BEFORE=""
 MCP_BUILD_DIR=""
+MCP_BUILD_SOURCE_DIR=""
+REVIEW_SKILLS_INPUT_DIR=""
+REVIEW_SKILLS_SOURCE_DIR=""
+REVIEW_SKILLS_BUILD_DIR=""
 FORBIDDEN_STATUS_BEFORE=""
 
 NODE_RUNTIME_BIN="${PLANLOOP_NODE_RUNTIME:-$(command -v node 2>/dev/null || true)}"
 CLOUDFLARED_BIN="${PLANLOOP_CLOUDFLARED_BIN:-$(command -v cloudflared 2>/dev/null || true)}"
+RIPGREP_BIN="${PLANLOOP_RIPGREP_BIN:-$(command -v rg 2>/dev/null || true)}"
+NODE_DEPENDENCY_ROOTS_RAW="${PLANLOOP_NODE_DEPENDENCY_ROOTS:-}"
+NODE_DEPENDENCY_ROOTS=()
 
 cleanup_mcp_snapshot() {
   if [[ -n "$MCP_BUILD_DIR" && -d "$MCP_BUILD_DIR" ]]; then
     rm -rf "$MCP_BUILD_DIR"
   fi
+  if [[ -n "$REVIEW_SKILLS_BUILD_DIR" && -d "$REVIEW_SKILLS_BUILD_DIR" ]]; then
+    rm -rf "$REVIEW_SKILLS_BUILD_DIR"
+  fi
+  cleanup_content_addressed_snapshot_dependencies
+}
+
+cleanup_content_addressed_snapshot_dependencies() {
+  [[ "$MCP_SOURCE_SNAPSHOT_ACTIVE" == "true" && "$MCP_SOURCE_REPO" == /private/tmp/* ]] || return 0
+  rm -rf \
+    "$MCP_SOURCE_REPO/components/planloop-mcp/node_modules" \
+    "$MCP_SOURCE_REPO/packages/planloop-review-skills/node_modules" \
+    "$MCP_SOURCE_REPO/packages/shared-contracts/node_modules"
+  rm -f "$MCP_SOURCE_REPO/packages/shared-contracts/shared-contracts"
 }
 
 trap cleanup_mcp_snapshot EXIT
 
-pkill -x "$APP_NAME" >/dev/null 2>&1 || true
+if [[ "${PLANLOOP_BUILD_AND_RUN_SOURCE_ONLY:-false}" != "true" ]]; then
+  pkill -x "$APP_NAME" >/dev/null 2>&1 || true
+fi
 
 sha256_file() {
   shasum -a 256 "$1" | awk '{print $1}'
+}
+
+runtime_data_sha256() {
+  local source="$1"
+  (
+    cd "$source"
+    find compatibility skills profiles schemas -type f -print | LC_ALL=C sort | xargs shasum -a 256
+  ) | shasum -a 256 | awk '{print $1}'
 }
 
 binary_architecture() {
@@ -46,8 +80,158 @@ cloudflared_version() {
   "$1" --version 2>&1 | awk 'NR == 1 { for (i = 1; i <= NF; i++) if ($i == "version") { print $(i + 1); exit } }'
 }
 
+ripgrep_version() {
+  "$1" --version 2>&1 | awk 'NR == 1 && $1 == "ripgrep" { print $2; exit }'
+}
+
+prepare_node_dependency_roots() {
+  NODE_DEPENDENCY_ROOTS=()
+  [[ -n "$NODE_DEPENDENCY_ROOTS_RAW" ]] || return 0
+
+  local requested resolved owner mode mode_value
+  IFS=':' read -r -a requested_roots <<< "$NODE_DEPENDENCY_ROOTS_RAW"
+  for requested in "${requested_roots[@]}"; do
+    [[ -n "$requested" && "$requested" == /private/tmp/* && ! "$requested" =~ [[:cntrl:]] ]] || {
+      echo "Invalid private Node dependency root." >&2
+      exit 1
+    }
+    [[ -d "$requested" && ! -L "$requested" ]] || {
+      echo "Invalid private Node dependency root." >&2
+      exit 1
+    }
+    resolved="$(realpath "$requested")"
+    [[ "$resolved" == /private/tmp/* && -d "$resolved" ]] || {
+      echo "Private Node dependency root escapes its allowed boundary." >&2
+      exit 1
+    }
+    owner="$(stat -f '%u' "$resolved")"
+    mode="$(stat -f '%Lp' "$resolved")"
+    [[ "$owner" == "$(id -u)" && "$mode" =~ ^[0-7]{3,4}$ ]] || {
+      echo "Private Node dependency root metadata is invalid." >&2
+      exit 1
+    }
+    mode_value=$((8#$mode))
+    (( (mode_value & 077) == 0 && (mode_value & 0500) == 0500 )) || {
+      echo "Private Node dependency root must be owner-only." >&2
+      exit 1
+    }
+    NODE_DEPENDENCY_ROOTS+=("$resolved")
+  done
+}
+
+node_runtime_version() {
+  local runtime="$1" output joined root
+  if output="$("$runtime" --version 2>/dev/null)"; then
+    printf '%s\n' "$output"
+    return 0
+  fi
+  [[ "${#NODE_DEPENDENCY_ROOTS[@]}" -gt 0 ]] || return 1
+  joined=""
+  for root in "${NODE_DEPENDENCY_ROOTS[@]}"; do
+    joined="${joined:+$joined:}$root"
+  done
+  env DYLD_LIBRARY_PATH="$joined" "$runtime" --version 2>/dev/null
+}
+
 manifest_value() {
   jq -er "$1" "$MCP_MANIFEST"
+}
+
+snapshot_content_digest() {
+  local source="$1"
+  (
+    cd "$source"
+    find \
+      components/planloop-mcp \
+      packages/planloop-review-skills \
+      packages/shared-contracts \
+      apps/cloud/src \
+      docs/gpl-ma \
+      -type f \
+      ! -path '*/node_modules/*' \
+      ! -path 'components/planloop-mcp/dist/*' \
+      ! -path 'packages/planloop-review-skills/dist/*' \
+      ! -name '.DS_Store' \
+      ! -name '*.zip' \
+      -print | LC_ALL=C sort | while IFS= read -r path; do
+        shasum -a 256 "$path"
+      done
+  ) | shasum -a 256 | awk '{print $1}'
+}
+
+assert_mcp_snapshot_unchanged() {
+  [[ "$MCP_SOURCE_SNAPSHOT_ACTIVE" == "true" ]] || return 0
+  local after
+  after="$(snapshot_content_digest "$MCP_SOURCE_REPO")"
+  [[ "$after" == "$MCP_SOURCE_SNAPSHOT_DIGEST_BEFORE" ]] || {
+    echo "Content-addressed MCP snapshot changed during packaging." >&2
+    exit 1
+  }
+}
+
+resolve_mcp_source_repo() {
+  local snapshot_requested="${PLANLOOP_MCP_SOURCE_SNAPSHOT:-}"
+  if [[ -n "$snapshot_requested" ]]; then
+    [[ "$snapshot_requested" == /private/tmp/* ]] || {
+      echo "PLANLOOP_MCP_SOURCE_SNAPSHOT must be under /private/tmp." >&2
+      exit 1
+    }
+    local snapshot_resolved
+    snapshot_resolved="$(cd "$snapshot_requested" && pwd -P)"
+    [[ "$snapshot_resolved" == /private/tmp/* ]] || {
+      echo "PLANLOOP_MCP_SOURCE_SNAPSHOT resolves outside /private/tmp." >&2
+      exit 1
+    }
+    [[ -d "$snapshot_resolved/components/planloop-mcp" ]] || {
+      echo "Content-addressed MCP snapshot is missing components/planloop-mcp." >&2
+      exit 1
+    }
+    [[ -d "$snapshot_resolved/packages/planloop-review-skills" ]] || {
+      echo "Content-addressed MCP snapshot is missing packages/planloop-review-skills." >&2
+      exit 1
+    }
+    [[ -d "$snapshot_resolved/packages/shared-contracts" ]] || {
+      echo "Content-addressed MCP snapshot is missing packages/shared-contracts." >&2
+      exit 1
+    }
+    [[ -z "$(find "$snapshot_resolved" -path '*/node_modules' -prune -o -type l -print -quit)" ]] || {
+      echo "Content-addressed MCP snapshot contains symlinks." >&2
+      exit 1
+    }
+    MCP_SOURCE_REPO="$snapshot_resolved"
+    MCP_SOURCE_OVERRIDE_ACTIVE="false"
+    MCP_SOURCE_SNAPSHOT_ACTIVE="true"
+    return 0
+  fi
+
+  local requested="${PLANLOOP_MCP_SOURCE_REPO:-}"
+  MCP_SOURCE_REPO="$REPO_DIR"
+  MCP_SOURCE_OVERRIDE_ACTIVE="false"
+  [[ -z "$requested" ]] && return 0
+
+  [[ "$requested" == /private/tmp/* ]] || {
+    echo "PLANLOOP_MCP_SOURCE_REPO must be under /private/tmp." >&2
+    exit 1
+  }
+  [[ -d "$requested" ]] || {
+    echo "PLANLOOP_MCP_SOURCE_REPO is not a directory." >&2
+    exit 1
+  }
+
+  local resolved git_root
+  resolved="$(cd "$requested" && pwd -P)"
+  [[ "$resolved" == /private/tmp/* ]] || {
+    echo "PLANLOOP_MCP_SOURCE_REPO resolves outside /private/tmp." >&2
+    exit 1
+  }
+  git_root="$(git -C "$resolved" rev-parse --show-toplevel 2>/dev/null || true)"
+  [[ "$git_root" == "$resolved" ]] || {
+    echo "PLANLOOP_MCP_SOURCE_REPO is not an independent Git repository." >&2
+    exit 1
+  }
+
+  MCP_SOURCE_REPO="$resolved"
+  MCP_SOURCE_OVERRIDE_ACTIVE="true"
 }
 
 capture_forbidden_status() {
@@ -68,26 +252,37 @@ assert_forbidden_scope_unchanged() {
 }
 
 verify_runtime_inputs() {
+  resolve_mcp_source_repo
+  prepare_node_dependency_roots
   [[ -f "$MCP_MANIFEST" ]] || { echo "Missing runtime manifest: $MCP_MANIFEST" >&2; exit 1; }
   [[ -x "$NODE_RUNTIME_BIN" ]] || { echo "Missing Node runtime input. Set PLANLOOP_NODE_RUNTIME." >&2; exit 1; }
   [[ -x "$CLOUDFLARED_BIN" ]] || { echo "Missing cloudflared input. Set PLANLOOP_CLOUDFLARED_BIN." >&2; exit 1; }
+  [[ -x "$RIPGREP_BIN" ]] || { echo "Missing ripgrep input. Set PLANLOOP_RIPGREP_BIN." >&2; exit 1; }
 
   local expected_node_version expected_node_arch expected_node_sha
   local expected_cloudflared_version expected_cloudflared_arch expected_cloudflared_sha
+  local expected_ripgrep_version expected_ripgrep_arch expected_ripgrep_sha
   local actual_node_version actual_node_arch actual_node_sha
   local actual_cloudflared_version actual_cloudflared_arch actual_cloudflared_sha
+  local actual_ripgrep_version actual_ripgrep_arch actual_ripgrep_sha
   expected_node_version="$(manifest_value '.node.version')"
   expected_node_arch="$(manifest_value '.node.architecture')"
   expected_node_sha="$(manifest_value '.node.sha256')"
   expected_cloudflared_version="$(manifest_value '.cloudflared.version')"
   expected_cloudflared_arch="$(manifest_value '.cloudflared.architecture')"
   expected_cloudflared_sha="$(manifest_value '.cloudflared.sha256')"
-  actual_node_version="$("$NODE_RUNTIME_BIN" --version)"
+  expected_ripgrep_version="$(manifest_value '.ripgrep.version')"
+  expected_ripgrep_arch="$(manifest_value '.ripgrep.architecture')"
+  expected_ripgrep_sha="$(manifest_value '.ripgrep.sha256')"
+  actual_node_version="$(node_runtime_version "$NODE_RUNTIME_BIN")"
   actual_node_arch="$(binary_architecture "$NODE_RUNTIME_BIN")"
   actual_node_sha="$(sha256_file "$NODE_RUNTIME_BIN")"
   actual_cloudflared_version="$(cloudflared_version "$CLOUDFLARED_BIN")"
   actual_cloudflared_arch="$(binary_architecture "$CLOUDFLARED_BIN")"
   actual_cloudflared_sha="$(sha256_file "$CLOUDFLARED_BIN")"
+  actual_ripgrep_version="$(ripgrep_version "$RIPGREP_BIN")"
+  actual_ripgrep_arch="$(binary_architecture "$RIPGREP_BIN")"
+  actual_ripgrep_sha="$(sha256_file "$RIPGREP_BIN")"
 
   [[ "$actual_node_version" == "$expected_node_version" ]] || { echo "Node version mismatch: $actual_node_version != $expected_node_version" >&2; exit 1; }
   [[ "$actual_node_arch" == "$expected_node_arch" ]] || { echo "Node architecture mismatch: $actual_node_arch != $expected_node_arch" >&2; exit 1; }
@@ -95,14 +290,56 @@ verify_runtime_inputs() {
   [[ "$actual_cloudflared_version" == "$expected_cloudflared_version" ]] || { echo "cloudflared version mismatch: $actual_cloudflared_version != $expected_cloudflared_version" >&2; exit 1; }
   [[ "$actual_cloudflared_arch" == "$expected_cloudflared_arch" ]] || { echo "cloudflared architecture mismatch: $actual_cloudflared_arch != $expected_cloudflared_arch" >&2; exit 1; }
   [[ "$actual_cloudflared_sha" == "$expected_cloudflared_sha" ]] || { echo "cloudflared SHA-256 mismatch." >&2; exit 1; }
+  [[ "$actual_ripgrep_version" == "$expected_ripgrep_version" ]] || { echo "ripgrep version mismatch: $actual_ripgrep_version != $expected_ripgrep_version" >&2; exit 1; }
+  [[ "$actual_ripgrep_arch" == "$expected_ripgrep_arch" ]] || { echo "ripgrep architecture mismatch: $actual_ripgrep_arch != $expected_ripgrep_arch" >&2; exit 1; }
+  [[ "$actual_ripgrep_sha" == "$expected_ripgrep_sha" ]] || { echo "ripgrep SHA-256 mismatch." >&2; exit 1; }
 
-  local actual_source_commit actual_source_tree
-  actual_source_commit="$(git -C "$REPO_DIR" log -1 --format=%H -- components/planloop-mcp)"
-  actual_source_tree="$(git -C "$REPO_DIR" rev-parse HEAD:components/planloop-mcp)"
-  [[ "$actual_source_commit" == "$(manifest_value '.planloop_mcp.source_commit')" ]] || { echo "PlanLoopMCP source commit mismatch." >&2; exit 1; }
-  [[ "$actual_source_tree" == "$(manifest_value '.planloop_mcp.source_tree')" ]] || { echo "PlanLoopMCP source tree mismatch." >&2; exit 1; }
-  git -C "$REPO_DIR" diff --quiet -- components/planloop-mcp || { echo "PlanLoopMCP working tree is dirty." >&2; exit 1; }
-  git -C "$REPO_DIR" diff --cached --quiet -- components/planloop-mcp || { echo "PlanLoopMCP index is dirty." >&2; exit 1; }
+  local expected_repo_head actual_repo_head
+  expected_repo_head="$(git -C "$REPO_DIR" rev-parse HEAD)"
+  if [[ "$MCP_SOURCE_SNAPSHOT_ACTIVE" == "true" ]]; then
+    [[ "$(manifest_value '.planloop_mcp.source_identity_type')" == "COMPLETE_CONTENT_ADDRESSED_SNAPSHOT" ]] || {
+      echo "Runtime manifest does not declare a content-addressed MCP snapshot." >&2
+      exit 1
+    }
+    [[ "$(manifest_value '.planloop_mcp.source_head_context')" == "$expected_repo_head" ]] || {
+      echo "Content-addressed MCP snapshot HEAD context mismatch." >&2
+      exit 1
+    }
+    MCP_SOURCE_SNAPSHOT_DIGEST_BEFORE="$(snapshot_content_digest "$MCP_SOURCE_REPO")"
+    [[ "$MCP_SOURCE_SNAPSHOT_DIGEST_BEFORE" == "$(manifest_value '.planloop_mcp.source_snapshot_digest')" ]] || {
+      echo "Content-addressed MCP snapshot digest mismatch." >&2
+      exit 1
+    }
+  else
+    actual_repo_head="$(git -C "$MCP_SOURCE_REPO" rev-parse HEAD)"
+    [[ "$actual_repo_head" == "$expected_repo_head" ]] || { echo "MCP source repository HEAD mismatch." >&2; exit 1; }
+  fi
+
+  local review_lock_sha
+  REVIEW_SKILLS_INPUT_DIR="$MCP_SOURCE_REPO/packages/planloop-review-skills"
+  [[ -f "$REVIEW_SKILLS_INPUT_DIR/package.json" && -f "$REVIEW_SKILLS_INPUT_DIR/package-lock.json" ]] || { echo "Review Skills source package is incomplete." >&2; exit 1; }
+  review_lock_sha="$(sha256_file "$REVIEW_SKILLS_INPUT_DIR/package-lock.json")"
+  [[ "$review_lock_sha" == "$(manifest_value '.review_skills.package_lock_sha256')" ]] || { echo "Review Skills package-lock SHA-256 mismatch." >&2; exit 1; }
+  if [[ "$MCP_SOURCE_SNAPSHOT_ACTIVE" != "true" ]]; then
+    local actual_source_commit actual_source_tree actual_review_commit actual_review_tree
+    actual_source_commit="$(git -C "$MCP_SOURCE_REPO" log -1 --format=%H -- components/planloop-mcp)"
+    actual_source_tree="$(git -C "$MCP_SOURCE_REPO" rev-parse HEAD:components/planloop-mcp)"
+    [[ "$actual_source_commit" == "$(manifest_value '.planloop_mcp.source_commit')" ]] || { echo "PlanLoopMCP source commit mismatch." >&2; exit 1; }
+    [[ "$actual_source_tree" == "$(manifest_value '.planloop_mcp.source_tree')" ]] || { echo "PlanLoopMCP source tree mismatch." >&2; exit 1; }
+    actual_review_commit="$(git -C "$MCP_SOURCE_REPO" log -1 --format=%H -- packages/planloop-review-skills)"
+    actual_review_tree="$(git -C "$MCP_SOURCE_REPO" rev-parse HEAD:packages/planloop-review-skills)"
+    [[ "$actual_review_commit" == "$(manifest_value '.review_skills.source_commit')" ]] || { echo "Review Skills source commit mismatch." >&2; exit 1; }
+    [[ "$actual_review_tree" == "$(manifest_value '.review_skills.source_tree')" ]] || { echo "Review Skills source tree mismatch." >&2; exit 1; }
+  fi
+  if [[ "$MCP_SOURCE_SNAPSHOT_ACTIVE" == "true" ]]; then
+    :
+  elif [[ "$MCP_SOURCE_OVERRIDE_ACTIVE" == "true" ]]; then
+    git -C "$MCP_SOURCE_REPO" diff --quiet || { echo "MCP override repository is dirty." >&2; exit 1; }
+    git -C "$MCP_SOURCE_REPO" diff --cached --quiet || { echo "MCP override repository index is dirty." >&2; exit 1; }
+  else
+    git -C "$REPO_DIR" diff --quiet -- components/planloop-mcp || { echo "PlanLoopMCP working tree is dirty." >&2; exit 1; }
+    git -C "$REPO_DIR" diff --cached --quiet -- components/planloop-mcp || { echo "PlanLoopMCP index is dirty." >&2; exit 1; }
+  fi
 }
 
 compile_with_swiftc_fallback() {
@@ -139,22 +376,62 @@ build_desktop_binary() {
   chmod +x "$APP_BINARY"
 }
 
+prepare_review_skills_runtime() {
+  [[ -n "$REVIEW_SKILLS_INPUT_DIR" ]] || REVIEW_SKILLS_INPUT_DIR="$MCP_SOURCE_REPO/packages/planloop-review-skills"
+  REVIEW_SKILLS_SOURCE_DIR="$REVIEW_SKILLS_INPUT_DIR"
+  [[ -f "$REVIEW_SKILLS_SOURCE_DIR/package.json" && -f "$REVIEW_SKILLS_SOURCE_DIR/package-lock.json" ]] || {
+    echo "Review Skills source package is incomplete." >&2
+    exit 1
+  }
+  echo "Installing Review Skills dependencies in isolated snapshot..."
+  (cd "$REVIEW_SKILLS_SOURCE_DIR" && npm ci --ignore-scripts --offline)
+  echo "Checking Review Skills package..."
+  (cd "$REVIEW_SKILLS_SOURCE_DIR" && npm run check)
+  echo "Building Review Skills package..."
+  (cd "$REVIEW_SKILLS_SOURCE_DIR" && npm run build)
+  echo "Testing Review Skills package..."
+  (cd "$REVIEW_SKILLS_SOURCE_DIR" && npm test)
+
+  local artifact_sha runtime_sha
+  artifact_sha="$(sha256_file "$REVIEW_SKILLS_SOURCE_DIR/dist/index.js")"
+  runtime_sha="$(runtime_data_sha256 "$REVIEW_SKILLS_SOURCE_DIR")"
+  [[ "$artifact_sha" == "$(manifest_value '.review_skills.artifact_sha256')" ]] || { echo "Review Skills artifact SHA-256 mismatch." >&2; exit 1; }
+  [[ "$runtime_sha" == "$(manifest_value '.review_skills.runtime_data_sha256')" ]] || { echo "Review Skills runtime data SHA-256 mismatch." >&2; exit 1; }
+}
+
 prepare_mcp_runtime() {
   verify_runtime_inputs
-  MCP_BUILD_DIR="$(mktemp -d "${TMPDIR:-/private/tmp}/planloop-mcp-build.XXXXXX")"
-  git -C "$REPO_DIR" archive --format=tar HEAD:components/planloop-mcp | tar -x -C "$MCP_BUILD_DIR"
-  [[ -f "$MCP_BUILD_DIR/package.json" && -f "$MCP_BUILD_DIR/package-lock.json" ]] || {
+  prepare_review_skills_runtime
+  [[ -d "$MCP_SOURCE_REPO/packages/shared-contracts/dist" ]] || {
+    echo "Temporary MCP source is missing built Shared Contracts." >&2
+    exit 1
+  }
+  if [[ "$MCP_SOURCE_SNAPSHOT_ACTIVE" == "true" ]]; then
+    MCP_BUILD_SOURCE_DIR="$MCP_SOURCE_REPO/components/planloop-mcp"
+  elif [[ "$MCP_SOURCE_OVERRIDE_ACTIVE" == "true" ]]; then
+    MCP_BUILD_SOURCE_DIR="$MCP_SOURCE_REPO/components/planloop-mcp"
+  else
+    MCP_BUILD_DIR="$(mktemp -d "${TMPDIR:-/private/tmp}/planloop-mcp-build.XXXXXX")"
+    git -C "$MCP_SOURCE_REPO" archive --format=tar HEAD:components/planloop-mcp | tar -x -C "$MCP_BUILD_DIR"
+    MCP_BUILD_SOURCE_DIR="$MCP_BUILD_DIR"
+  fi
+  [[ -f "$MCP_BUILD_SOURCE_DIR/package.json" && -f "$MCP_BUILD_SOURCE_DIR/package-lock.json" ]] || {
     echo "PlanLoopMCP committed snapshot is incomplete." >&2
     exit 1
   }
   echo "Installing PlanLoopMCP dependencies in isolated snapshot..."
-  (cd "$MCP_BUILD_DIR" && npm ci --ignore-scripts)
+  (cd "$MCP_BUILD_SOURCE_DIR" && npm ci --ignore-scripts --offline)
+  echo "Checking PlanLoopMCP package..."
+  (cd "$MCP_BUILD_SOURCE_DIR" && npm run check)
   echo "Building PlanLoopMCP in isolated snapshot..."
-  (cd "$MCP_BUILD_DIR" && npm run build)
+  (cd "$MCP_BUILD_SOURCE_DIR" && npm run build)
+  echo "Testing PlanLoopMCP package..."
+  (cd "$MCP_BUILD_SOURCE_DIR" && npm test)
+  assert_mcp_snapshot_unchanged
 
   local lock_sha artifact_sha
-  lock_sha="$(sha256_file "$MCP_BUILD_DIR/package-lock.json")"
-  artifact_sha="$(sha256_file "$MCP_BUILD_DIR/dist/index.js")"
+  lock_sha="$(sha256_file "$MCP_BUILD_SOURCE_DIR/package-lock.json")"
+  artifact_sha="$(sha256_file "$MCP_BUILD_SOURCE_DIR/dist/index.js")"
   [[ "$lock_sha" == "$(manifest_value '.planloop_mcp.package_lock_sha256')" ]] || { echo "PlanLoopMCP package-lock SHA-256 mismatch." >&2; exit 1; }
   [[ "$artifact_sha" == "$(manifest_value '.planloop_mcp.artifact_sha256')" ]] || { echo "PlanLoopMCP artifact SHA-256 mismatch." >&2; exit 1; }
 }
@@ -166,44 +443,152 @@ stage_runtime() {
   mkdir -p "$APP_RESOURCES/planloop-mcp" "$APP_LIB"
   cp "$NODE_RUNTIME_BIN" "$APP_RESOURCES/node"
   cp "$CLOUDFLARED_BIN" "$APP_RESOURCES/cloudflared"
-  chmod +x "$APP_RESOURCES/node" "$APP_RESOURCES/cloudflared"
+  cp "$RIPGREP_BIN" "$APP_RESOURCES/rg"
+  chmod +x "$APP_RESOURCES/node" "$APP_RESOURCES/cloudflared" "$APP_RESOURCES/rg"
   bundle_node_dependencies
   relocate_staged_node_dependencies
-  cp -R "$MCP_BUILD_DIR/dist" "$APP_RESOURCES/planloop-mcp/dist"
-  cp -R "$MCP_BUILD_DIR/node_modules" "$APP_RESOURCES/planloop-mcp/node_modules"
-  cp "$MCP_BUILD_DIR/package.json" "$MCP_BUILD_DIR/package-lock.json" "$APP_RESOURCES/planloop-mcp/"
+  sign_staged_node_dependency_closure
+  verify_staged_node_dependency_closure
+  cp -R "$MCP_BUILD_SOURCE_DIR/dist" "$APP_RESOURCES/planloop-mcp/dist"
+  cp -R "$MCP_BUILD_SOURCE_DIR/node_modules" "$APP_RESOURCES/planloop-mcp/node_modules"
+  materialize_review_skills_dependency
+  materialize_shared_contracts_dependency
+  cp "$MCP_BUILD_SOURCE_DIR/package.json" "$MCP_BUILD_SOURCE_DIR/package-lock.json" "$APP_RESOURCES/planloop-mcp/"
+  assert_no_broken_bundle_symlinks
   cp "$MCP_MANIFEST" "$APP_RESOURCES/runtime-manifest.json"
+}
+
+materialize_review_skills_dependency() {
+  local destination="$APP_RESOURCES/planloop-mcp/node_modules/@planloop/review-skills"
+  local source="$REVIEW_SKILLS_SOURCE_DIR"
+  [[ -f "$source/package.json" && -f "$source/package-lock.json" && -d "$source/dist" ]] || {
+    echo "Temporary MCP source is missing built Review Skills." >&2
+    exit 1
+  }
+  rm -rf "$destination"
+  mkdir -p "$destination"
+  cp "$source/package.json" "$source/package-lock.json" "$destination/"
+  cp -R "$source/dist" "$destination/dist"
+  for directory in compatibility skills profiles schemas; do
+    cp -R "$source/$directory" "$destination/$directory"
+  done
+}
+
+materialize_shared_contracts_dependency() {
+  local destination="$APP_RESOURCES/planloop-mcp/node_modules/@planloop/shared-contracts"
+  [[ -L "$destination" ]] || return 0
+
+  local source="$MCP_SOURCE_REPO/packages/shared-contracts"
+  [[ -f "$source/package.json" && -d "$source/dist" ]] || {
+    echo "Temporary MCP source is missing built Shared Contracts." >&2
+    exit 1
+  }
+  rm -f "$destination"
+  mkdir -p "$destination"
+  cp "$source/package.json" "$destination/"
+  cp -R "$source/dist" "$destination/dist"
+}
+
+assert_no_broken_bundle_symlinks() {
+  local link
+  while IFS= read -r link; do
+    [[ -e "$link" ]] || {
+      echo "Bundle contains broken symlink: $link" >&2
+      exit 1
+    }
+  done < <(find "$APP_RESOURCES" -type l -print)
 }
 
 resolve_node_dependency() {
   local dependency="$1"
   local basename="$(basename "$dependency")"
   if [[ "$dependency" == /opt/homebrew/* || "$dependency" == /usr/local/* ]]; then
-    [[ -e "$dependency" ]] && printf '%s\n' "$dependency" && return 0
+    if [[ -e "$dependency" ]]; then
+      local system_resolved
+      system_resolved="$(realpath "$dependency")"
+      if manifest_declares_private_node_dependency "$dependency"; then
+        verify_private_node_dependency "$dependency" "$system_resolved" || return 1
+      fi
+      printf '%s\n' "$system_resolved"
+      return 0
+    fi
   fi
   if [[ "$dependency" == @rpath/* || "$dependency" == @loader_path/* ]]; then
     local node_prefix="$(cd "$(dirname "$NODE_RUNTIME_BIN")/.." && pwd)"
-    find "$node_prefix" /opt/homebrew/opt /usr/local/opt -name "$basename" \( -type f -o -type l \) -print -quit 2>/dev/null
+    local system_match
+    system_match="$(find -L "$node_prefix" /opt/homebrew/opt /usr/local/opt -name "$basename" \( -type f -o -type l \) -print -quit 2>/dev/null)"
+    [[ -z "$system_match" ]] || { realpath "$system_match"; return 0; }
   fi
+
+  local candidates=() candidate_count=0 root candidate resolved existing seen
+  for root in "${NODE_DEPENDENCY_ROOTS[@]}"; do
+    while IFS= read -r candidate; do
+      [[ -n "$candidate" ]] || continue
+      resolved="$(realpath "$candidate")"
+      [[ "$resolved" == "$root"/* && -f "$resolved" && ! -L "$resolved" ]] || continue
+      seen="false"
+      for existing in "${candidates[@]-}"; do
+        [[ "$existing" == "$resolved" ]] && seen="true"
+      done
+      if [[ "$seen" != "true" ]]; then
+        candidates[$candidate_count]="$resolved"
+        candidate_count=$((candidate_count + 1))
+      fi
+    done < <(find "$root" -name "$basename" \( -type f -o -type l \) -print)
+  done
+  [[ "$candidate_count" -eq 1 ]] || return 1
+  verify_private_node_dependency "$dependency" "${candidates[0]}" || return 1
+  printf '%s\n' "${candidates[0]}"
+}
+
+manifest_declares_private_node_dependency() {
+  local dependency="$1"
+  jq -e --arg install_name "$dependency" '.node.private_dependencies // [] | any(.install_name == $install_name)' "$MCP_MANIFEST" >/dev/null
+}
+
+verify_private_node_dependency() {
+  local dependency="$1" candidate="$2"
+  local owner links expected_basename expected_arch expected_sha actual_arch actual_sha
+  owner="$(stat -f '%u' "$candidate")"
+  links="$(stat -f '%l' "$candidate")"
+  [[ -f "$candidate" && ! -L "$candidate" && "$owner" == "$(id -u)" && "$links" == "1" ]] || return 1
+  expected_basename="$(jq -er --arg install_name "$dependency" '.node.private_dependencies[] | select(.install_name == $install_name) | .resolved_basename' "$MCP_MANIFEST")" || return 1
+  expected_arch="$(jq -er --arg install_name "$dependency" '.node.private_dependencies[] | select(.install_name == $install_name) | .architecture' "$MCP_MANIFEST")" || return 1
+  expected_sha="$(jq -er --arg install_name "$dependency" '.node.private_dependencies[] | select(.install_name == $install_name) | .sha256' "$MCP_MANIFEST")" || return 1
+  [[ "$(basename "$candidate")" == "$expected_basename" ]] || return 1
+  actual_arch="$(binary_architecture "$candidate")"
+  actual_sha="$(sha256_file "$candidate")"
+  [[ "$actual_arch" == "$expected_arch" && "$actual_sha" == "$expected_sha" ]] || return 1
 }
 
 bundle_one_node_dependency() {
   local source="$1"
   local basename="$(basename "$source")"
   local destination="$APP_LIB/$basename"
-  [[ -f "$destination" ]] && return 0
+  if [[ -f "$destination" ]]; then
+    [[ -f "$APP_LIB/.source-sha256.$basename" && "$(<"$APP_LIB/.source-sha256.$basename")" == "$(sha256_file "$source")" ]] || {
+      echo "Node dependency basename collision." >&2
+      exit 1
+    }
+    return 0
+  fi
   cp "$source" "$destination"
+  sha256_file "$source" > "$APP_LIB/.source-sha256.$basename"
   chmod 644 "$destination"
   install_name_tool -id "@rpath/$basename" "$destination" >/dev/null 2>&1 || true
   install_name_tool -add_rpath "@loader_path/../lib" "$destination" >/dev/null 2>&1 || true
 
   while IFS= read -r dependency; do
     [[ -z "$dependency" || "$dependency" == /usr/lib/* || "$dependency" == /System/* ]] && continue
+    [[ "$dependency" == @rpath/* && "$(basename "$dependency")" == "$basename" ]] && continue
     local resolved
     resolved="$(resolve_node_dependency "$dependency" || true)"
-    [[ -n "$resolved" && -e "$resolved" ]] || continue
+    [[ -n "$resolved" && -e "$resolved" ]] || {
+      echo "Unresolved non-system Node dependency: $(basename "$dependency")" >&2
+      exit 1
+    }
     bundle_one_node_dependency "$resolved"
-    install_name_tool -change "$dependency" "@rpath/$(basename "$resolved")" "$destination" >/dev/null 2>&1 || true
+    install_name_tool -change "$dependency" "@rpath/$(basename "$resolved")" "$destination" >/dev/null
   done < <(otool -L "$destination" | sed -n '2,$ s/^[[:space:]]*\([^[:space:]]*\).*$/\1/p')
 }
 
@@ -213,24 +598,69 @@ bundle_node_dependencies() {
     [[ -z "$dependency" || "$dependency" == /usr/lib/* || "$dependency" == /System/* ]] && continue
     local resolved
     resolved="$(resolve_node_dependency "$dependency" || true)"
-    [[ -n "$resolved" && -e "$resolved" ]] || continue
+    [[ -n "$resolved" && -e "$resolved" ]] || {
+      echo "Unresolved non-system Node dependency: $(basename "$dependency")" >&2
+      exit 1
+    }
     bundle_one_node_dependency "$resolved"
-    install_name_tool -change "$dependency" "@rpath/$(basename "$resolved")" "$APP_RESOURCES/node" >/dev/null 2>&1 || true
+    install_name_tool -change "$dependency" "@rpath/$(basename "$resolved")" "$APP_RESOURCES/node" >/dev/null
   done < <(otool -L "$APP_RESOURCES/node" | sed -n '2,$ s/^[[:space:]]*\([^[:space:]]*\).*$/\1/p')
+  find "$APP_LIB" -name '.source-sha256.*' -type f -delete
 }
 
 relocate_staged_node_dependencies() {
-  local target dependency basename
+  local target dependency basename resolved resolved_basename
   for target in "$APP_RESOURCES/node" "$APP_LIB"/*.dylib; do
     [[ -f "$target" ]] || continue
     install_name_tool -add_rpath "@loader_path/../lib" "$target" >/dev/null 2>&1 || true
     while IFS= read -r dependency; do
-      [[ -z "$dependency" || "$dependency" == /usr/lib/* || "$dependency" == /System/* || "$dependency" == @rpath/* || "$dependency" == @loader_path/* ]] && continue
+      [[ -z "$dependency" || "$dependency" == /usr/lib/* || "$dependency" == /System/* ]] && continue
       basename="$(basename "$dependency")"
-      [[ -f "$APP_LIB/$basename" ]] || continue
-      install_name_tool -change "$dependency" "@rpath/$basename" "$target" >/dev/null 2>&1 || true
+      if [[ "$dependency" == @rpath/* || "$dependency" == @loader_path/* ]]; then
+        [[ -f "$APP_LIB/$basename" ]] && continue
+      fi
+      resolved="$(resolve_node_dependency "$dependency" || true)"
+      [[ -n "$resolved" && -e "$resolved" ]] || continue
+      resolved_basename="$(basename "$resolved")"
+      [[ -f "$APP_LIB/$resolved_basename" ]] || continue
+      install_name_tool -change "$dependency" "@rpath/$resolved_basename" "$target" >/dev/null
     done < <(otool -L "$target" | sed -n '2,$ s/^[[:space:]]*\([^[:space:]]*\).*$/\1/p')
   done
+}
+
+sign_staged_node_dependency_closure() {
+  local target
+  for target in "$APP_RESOURCES/node" "$APP_LIB"/*.dylib; do
+    [[ -f "$target" ]] || continue
+    codesign --force --sign - --timestamp=none "$target" >/dev/null
+  done
+}
+
+verify_staged_node_dependency_closure() {
+  local target dependency basename expected_version actual_version
+  for target in "$APP_RESOURCES/node" "$APP_LIB"/*.dylib; do
+    [[ -f "$target" ]] || continue
+    while IFS= read -r dependency; do
+      [[ -z "$dependency" || "$dependency" == /usr/lib/* || "$dependency" == /System/* ]] && continue
+      if [[ "$dependency" == @rpath/* || "$dependency" == @loader_path/* ]]; then
+        basename="$(basename "$dependency")"
+        [[ -f "$APP_LIB/$basename" ]] || {
+          echo "Staged Node dependency closure is incomplete." >&2
+          exit 1
+        }
+        continue
+      fi
+      echo "Staged Node dependency escapes the app bundle." >&2
+      exit 1
+    done < <(otool -L "$target" | sed -n '2,$ s/^[[:space:]]*\([^[:space:]]*\).*$/\1/p')
+  done
+
+  expected_version="$(manifest_value '.node.version')"
+  actual_version="$(env -i PATH=/usr/bin:/bin HOME="${HOME:-/private/tmp}" TMPDIR="${TMPDIR:-/private/tmp}" "$APP_RESOURCES/node" --version)"
+  [[ "$actual_version" == "$expected_version" ]] || {
+    echo "Staged Node runtime failed its sanitized launch check." >&2
+    exit 1
+  }
 }
 
 write_info_plist() {
@@ -244,11 +674,18 @@ write_info_plist() {
   /usr/libexec/PlistBuddy -c "Add :CFBundlePackageType string APPL" "$INFO_PLIST"
   /usr/libexec/PlistBuddy -c "Add :LSMinimumSystemVersion string $MIN_SYSTEM_VERSION" "$INFO_PLIST"
   /usr/libexec/PlistBuddy -c "Add :NSPrincipalClass string NSApplication" "$INFO_PLIST"
+  /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes array" "$INFO_PLIST"
+  /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0 dict" "$INFO_PLIST"
+  /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleTypeRole string Editor" "$INFO_PLIST"
+  /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLName string com.planloop.desktop.oauth" "$INFO_PLIST"
+  /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes array" "$INFO_PLIST"
+  /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes:0 string com.planloop.desktop" "$INFO_PLIST"
 }
 
 sign_local_bundle() {
   codesign --force --sign - --timestamp=none "$APP_RESOURCES/node" >/dev/null
   codesign --force --sign - --timestamp=none "$APP_RESOURCES/cloudflared" >/dev/null
+  codesign --force --sign - --timestamp=none "$APP_RESOURCES/rg" >/dev/null
   for library in "$APP_LIB"/*.dylib; do
     [[ -f "$library" ]] || continue
     codesign --force --sign - --timestamp=none "$library" >/dev/null
@@ -257,11 +694,14 @@ sign_local_bundle() {
   node_sha="$(sha256_file "$APP_RESOURCES/node")"
   cloudflared_sha="$(sha256_file "$APP_RESOURCES/cloudflared")"
   artifact_sha="$(sha256_file "$APP_RESOURCES/planloop-mcp/dist/index.js")"
+  local ripgrep_sha
+  ripgrep_sha="$(sha256_file "$APP_RESOURCES/rg")"
   jq \
     --arg node "$node_sha" \
     --arg cloudflared "$cloudflared_sha" \
+    --arg ripgrep "$ripgrep_sha" \
     --arg artifact "$artifact_sha" \
-    '.packaged_sha256 = {node: $node, cloudflared: $cloudflared, planloop_mcp_artifact: $artifact}' \
+    '.packaged_sha256 = {node: $node, cloudflared: $cloudflared, ripgrep: $ripgrep, planloop_mcp_artifact: $artifact}' \
     "$MCP_MANIFEST" > "$APP_RESOURCES/runtime-manifest.json.tmp"
   mv "$APP_RESOURCES/runtime-manifest.json.tmp" "$APP_RESOURCES/runtime-manifest.json"
   codesign --force --deep --sign - --timestamp=none "$APP_BUNDLE" >/dev/null
@@ -280,16 +720,22 @@ open_app() {
   /usr/bin/open -n "$APP_BUNDLE"
 }
 
+if [[ "${PLANLOOP_BUILD_AND_RUN_SOURCE_ONLY:-false}" == "true" ]]; then
+  return 0 2>/dev/null || exit 0
+fi
+
 case "$MODE" in
   run)
     FORBIDDEN_STATUS_BEFORE="$(capture_forbidden_status)"
     build_bundle
+    cleanup_content_addressed_snapshot_dependencies
     assert_forbidden_scope_unchanged
     open_app
     ;;
   package|--package)
     FORBIDDEN_STATUS_BEFORE="$(capture_forbidden_status)"
     build_bundle
+    cleanup_content_addressed_snapshot_dependencies
     assert_forbidden_scope_unchanged
     echo "PlanLoop Desktop bundle created and imported subtree unchanged."
     ;;
@@ -310,6 +756,7 @@ case "$MODE" in
   --verify|verify)
     FORBIDDEN_STATUS_BEFORE="$(capture_forbidden_status)"
     build_bundle
+    cleanup_content_addressed_snapshot_dependencies
     assert_forbidden_scope_unchanged
     open_app
     sleep 2
