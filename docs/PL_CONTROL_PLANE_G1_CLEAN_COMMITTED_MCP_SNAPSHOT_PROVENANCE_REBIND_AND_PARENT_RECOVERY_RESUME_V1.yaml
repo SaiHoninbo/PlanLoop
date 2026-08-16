@@ -1,0 +1,125 @@
+authorization_id: AUTH_PL_G1_CLEAN_COMMITTED_MCP_SNAPSHOT_PROVENANCE_REBIND_AND_PARENT_RECOVERY_RESUME_V1
+result: PASS_G1_AUTHORITY_ACTIVE_POST_APPROVAL_READBACK
+workflow_state: CLOSED_PASS_LOCAL_UNCOMMITTED
+goal: PL_CONTROL_PLANE_G1
+
+repo_identity:
+  canonical_path: /Users/md/Antigravity MD/PlanLoop
+  remote: https://github.com/SaiHoninbo/PlanLoop.git
+  branch: main
+  head: 9a597fa366e67536b54ce57d250a89c9215f92e9
+  index: EMPTY
+  git_mutation: NONE
+  canonical_mcp_dirty_baseline_digest: eccfc978215e63ada3f95f6faf96a57f2948a9269a57cc7da1f666d44fdd932f
+
+temporary_mcp_snapshot:
+  path: /private/tmp/planloop-g1-mcp-clean.zz2d62
+  network_used: false
+  head: 9a597fa366e67536b54ce57d250a89c9215f92e9
+  source_commit: f496d2fcbb01d8024f58e2ed1e5070d074b3615d
+  source_tree: 66ae4d50884296e9119c9aeef9e3d0338a18443d
+  worktree: CLEAN
+  index: EMPTY
+  canonical_mcp_touched: false
+  verification:
+    npm_check: PASS
+    npm_tests: PASS
+    npm_tests_total: 245
+    npm_tests_passed: 244
+    npm_tests_failed: 0
+    npm_tests_skipped: 1
+    npm_build: PASS
+    package_lock_sha256: 8b6be127eaf1cb81508261476ee6227285684c0e1830c8d5a2340b896afa224b
+    dist_index_sha256: 33b246932d9fda80145affd098251c8dbd38a7639e0f1898f9165f17bc2d4c71
+
+runtime_manifest:
+  planloop_mcp:
+    source_commit: f496d2fcbb01d8024f58e2ed1e5070d074b3615d
+    source_tree: 66ae4d50884296e9119c9aeef9e3d0338a18443d
+    package_lock_sha256: 8b6be127eaf1cb81508261476ee6227285684c0e1830c8d5a2340b896afa224b
+    artifact_sha256: 33b246932d9fda80145affd098251c8dbd38a7639e0f1898f9165f17bc2d4c71
+  ripgrep:
+    source: GitHub:BurntSushi/ripgrep release 15.1.0
+    asset: ripgrep-15.1.0-aarch64-apple-darwin.tar.gz
+    archive_sha256: 378e973289176ca0c6054054ee7f631a065874a352bf43f0fa60ef079b6ba715
+    version: 15.1.0
+    architecture: arm64
+    sha256: 4fdf1d8365af224bc70e3c1490d8461d859c37cc70e739a11e987af0215f3e94
+
+build_and_packaging:
+  script: apps/desktop-macos/script/build_and_run.sh
+  temporary_source_override: STRICT_VALIDATED_PRIVATE_TMP_REPO_ONLY
+  default_without_override: FAIL_CLOSED_ON_CANONICAL_DIRTY_MCP
+  canonical_override_rejection: PASS
+  desktop_tests: PASS_75
+  cloud_fixture_test_skips: 4
+  bundle_signature: PASS_AD_HOC
+  bundle_identifier: com.planloop.desktop
+  signed_executable_sha256: 26d8f7f752c0491b0b7d6b2383fbcf581844a6e5a37ed035a711be5722ae914a
+  signed_runtime_manifest_verification: PASS
+  broken_symlink_check: PASS
+  running_bundle_provenance: PASS_AT_LAUNCH
+
+internal_beta_recovery:
+  cloud_runtime:
+    entrypoint: apps/cloud/dist/server.js
+    sha256: cdd05dfbc4eefa49930050909b0959a7091f73662d08904c2d18f586f03a5eb4
+    origin: http://127.0.0.1:8788
+    database: EXISTING_INTERNAL_BETA_ONLY
+    migration_executed: false
+  endpoint_preflight:
+    local_healthz: HTTP_200
+    local_readyz: HTTP_200
+    local_provider_discovery: HTTP_200
+    public_healthz: HTTP_200
+    public_readyz: HTTP_200
+    public_provider_discovery: HTTP_200
+  recovery_credential:
+    scope: ONE_TIME_INTERNAL_BETA_ONLY
+    mode: 0600
+    contents_output: FORBIDDEN
+    source: TEMPORARY_PRIVATE_FILES
+
+post_approval_readback:
+  evidence_source: HUMAN_PROVIDED_EXACT_DESKTOP_SCREENSHOT
+  authority_status: CLOUD_AUTHORITY_ACTIVE
+  heartbeat: DEVICE_BINDING_CONFIRMED
+  authority_broker: READY
+  approval_interaction: ONE_EXPLICIT_HUMAN_APPROVAL
+  second_login: false
+  browser_interaction: NONE_REQUIRED
+  keychain_interaction: NONE_AFTER_CONTEXT_CREATION
+  session_and_v3_shell_readback: NOT_REOBSERVED_AFTER_UI_CONFIRMATION
+  note: >-
+    The screenshot confirms the post-approval Desktop state. A subsequent
+    shell re-read of process and public DNS was unavailable; no additional
+    runtime claim is made from that unavailable channel.
+
+scope_integrity:
+  canonical_components_planloop_mcp_modified: false
+  cloud_source_modified: false
+  desktop_source_modified_in_this_package: false
+  auth0_modified: false
+  keychain_namespace_or_item_modified: false
+  mcp_tunnel_dns_access_modified: false
+  production_touched: false
+  stage_commit_push_merge_deploy: NONE
+  secrets_or_tokens_in_evidence: false
+
+cleanup:
+  recovery_credential_cleanup: PASS_EXACT_TEMP_DIRECTORY_REMOVED
+  target: /private/tmp/planloop-g1-internal-beta-recovery
+
+group6_revalidation:
+  evidence_class: HISTORICAL_G1_EVIDENCE
+  current_acceptance: NOT_CLAIMED
+  current_goal_id: null
+  current_thread_id: null
+  current_head: null
+  historical_claims_preserved: true
+  revalidation_required_against_current_ancestry: true
+  note: >-
+    This artifact preserves its original G1 facts, identifiers, historical
+    HEAD references, outcomes, and blocker provenance. It is not current
+    Group6 acceptance evidence and does not assert a current Goal, thread,
+    HEAD, runtime, or PM decision.

@@ -1,0 +1,305 @@
+artifact_version: 1
+artifact_kind: READ_ONLY_CONTRACT_FREEZE_AND_IMPLEMENTATION_PACKAGE
+artifact_sha256: 8a501e14221d0945f7a66dbeb10b868b04b154b00bf782339cfc06af2e28ae28
+
+review_result: PASS_G1_WEB_GPT_DEVICE_BOUND_ACCESS_OAUTH_CONTRACT_FREEZE
+formal_slice_name: PL_CONTROL_PLANE_G1_WEB_GPT_DEVICE_BOUND_ACCESS_OAUTH_TRANSPORT_V1
+execution_profile_id: GPL_MA_ACCELERATED_DAG_V1
+goal_id: PL_CONTROL_PLANE_G1
+plan_version: PL_CONTROL_PLANE_G1_REPLACEMENT_MASTER_PLAN_V1
+
+policy_authority:
+  human_authority: GRANTED_IN_ATTACHMENT
+  policy_candidate: DEVICE_BOUND_CLOUDFLARE_ACCESS_OAUTH_ADAPTER
+  execution_profile_authority: GRANTED_IN_ATTACHMENT
+  implementation_execution_authority: NONE
+  external_operation_authority: NONE
+  source_write_authority: NONE
+  database_authority: NONE
+  git_mutation_authority: NONE
+
+repo_identity:
+  canonical_path: /Users/md/Antigravity MD/PlanLoop
+  branch: main
+  head: fedaa119276313ddb331b04dc2d54ad60ed7d921
+  remote: https://github.com/SaiHoninbo/PlanLoop.git
+  preflight_dirty_baseline: CLEAN
+  linked_worktree:
+    path: /private/tmp/planloop-s2b-clean.OxwuMj
+    head: 75aea88b54135637866b62606ee49b3f47570698
+    status: DETACHED_REFERENCE_ONLY
+
+scope:
+  operation: READ_ONLY_CONTRACT_FREEZE
+  source_write: FORBIDDEN_IN_THIS_ARTIFACT_PHASE
+  allowed_future_write_files:
+    cloud_source:
+      - apps/cloud/src/app.ts
+      - apps/cloud/src/providerBinding.ts
+      - apps/cloud/src/deviceService.ts
+      - apps/cloud/src/stores/prismaDeviceStore.ts
+      - apps/cloud/src/controlPlaneService.ts
+      - apps/cloud/src/stores/prismaControlPlaneStore.ts
+    mcp_source:
+      - components/planloop-mcp/src/index.ts
+      - components/planloop-mcp/src/config.ts
+      - components/planloop-mcp/src/controlPlaneClient.ts
+      - components/planloop-mcp/src/controlledAuthority.ts
+    conditional_shared_contracts_single_writer:
+      - packages/shared-contracts/src/provider.ts
+      - packages/shared-contracts/src/controlPlane.ts
+    cloud_tests:
+      - apps/cloud/tests/apiContract.test.ts
+      - apps/cloud/tests/providerBinding.test.ts
+      - apps/cloud/tests/deviceService.test.ts
+      - apps/cloud/tests/controlPlane.test.ts
+      - apps/cloud/tests/controlledAuthorityCrossLane.integration.test.ts
+      - apps/cloud/tests/helpers/controlledAuthorityCrossLaneFixture.ts
+    mcp_tests:
+      - components/planloop-mcp/tests/controlPlaneClient.test.ts
+      - components/planloop-mcp/tests/controlledAuthority.test.ts
+      - components/planloop-mcp/tests/controlledAuthorityCrossLane.e2e.test.ts
+    shared_contract_tests:
+      - packages/shared-contracts/tests/contracts.test.ts
+  read_only_reference_files:
+    - apps/desktop-macos/Sources/PlanLoopDesktop/Services/CloudflareTunnelService.swift
+    - apps/desktop-macos/Sources/PlanLoopDesktop/Stores/DesktopStore.swift
+    - apps/desktop-macos/README.md
+    - components/planloop-mcp/README.md
+    - components/planloop-mcp/docs/cloudflare-access-setup.md
+    - components/planloop-mcp/docs/mcp-control-center-v1-boundary-and-security-architecture.md
+    - docs/PL_CONTROL_PLANE_G1_PHASE1_POLICY_ADDENDUM_V1.yaml
+  forbidden:
+    - apps/desktop-macos/**
+    - apps/browser-extension/**
+    - apps/cloud/prisma/schema.prisma
+    - apps/cloud/prisma/migrations/**
+    - package.json
+    - Package.swift
+    - dependency_download
+    - production_credentials
+    - production_or_shared_database
+    - Cloudflare_configuration_operation
+    - ChatGPT_connector_operation
+    - central_multi_device_gateway
+    - stage
+    - commit
+    - push
+    - merge
+    - deploy
+
+current_repo_truth:
+  present:
+    - cloud_identity_provider_discovery_route: POST /v1/identity/providers/discovery
+    - cloud_bearer_jwt_validation_route: POST /v1/identity/validate
+    - cloud_endpoint_registration_route: PUT /v1/devices/:deviceId/endpoint
+    - cloud_capability_issue_route: POST /v1/control-sessions/:sessionId/capabilities
+    - cloud_capability_introspection_route: POST /v1/control-capabilities/introspect
+    - mcp_capability_bearer_introspection: PRESENT
+    - desktop_cloudflare_tunnel_reachability: PRESENT
+  absent:
+    - Cf-Access-Jwt-Assertion_ingress_validation: ABSENT
+    - Cloudflare_assertion_to_PlanLoop_capability_exchange: ABSENT
+    - endpoint_identity_to_device_session_authority_lookup: ABSENT
+    - ChatGPT_connector_live_acceptance_evidence: ABSENT
+    - external_gateway: ABSENT
+  boundary_findings:
+    - Cloud identity validation currently consumes a bearer JWT and validates issuer, audience, signature, time and provider binding.
+    - Cloud capability issue currently requires an authenticated Cloud bearer and an active administrative membership.
+    - Endpoint registration is an administrative write and prevents reassignment, but no endpoint-based authority resolution route exists.
+    - MCP currently accepts PlanLoop capability bearer only and introspects that capability before readonly operations.
+    - Desktop Cloudflare Tunnel code provides reachability and stores tunnel token in Keychain; it does not prove ChatGPT authorization.
+
+semantic_contract_freeze:
+  authority_source: CLOUD
+  provider: CLOUDFLARE_ACCESS_MANAGED_OAUTH
+  connector_endpoint:
+    transport: REMOTE_HTTPS_MCP_ENDPOINT
+    cardinality: ONE_HOSTNAME_TO_ONE_DEVICE
+    central_gateway: FORBIDDEN
+  credential_flow:
+    ChatGPT_and_Cloudflare_hold_opaque_oauth_token: true
+    PlanLoop_origin_receives: Cf-Access-Jwt-Assertion
+    raw_oauth_token_enters_planloop_runtime: false
+    raw_oauth_token_persisted_or_logged: false
+    access_assertion_persisted_or_logged: false
+  assertion_validation:
+    validating_authority: PlanLoop_Cloud
+    required: [issuer, audience, signature, expiry, not_before, subject]
+    missing_or_invalid: FAIL_CLOSED
+    endpoint_identity_alone_is_authority: false
+  endpoint_binding:
+    endpoint_identity: opaque
+    resolution: exactly_one_active_device
+    unknown_or_revoked: FAIL_CLOSED
+    ambiguous: FAIL_CLOSED
+  session_binding:
+    required: exactly_one_active_session
+    matches: [principal, endpoint, device, workspace]
+    repository_and_goal_binding: REQUIRED
+    authority_revision_binding: REQUIRED
+    zero_or_multiple_matches: FAIL_CLOSED
+  capability:
+    issuer: PlanLoop_Cloud
+    scope: readonly_filesystem
+    ttl: short_lived
+    returned_to_chatgpt: false
+    local_persistence: false
+    holder: MCP_request_context_only
+
+writer_partition:
+  shared_contracts:
+    writer_key: SINGLE
+    activation: CONDITIONAL_ONLY_IF_CONTRACT_REVIEW_REQUIRES_CHANGE
+  cloud:
+    writer_key: cloud_source_SINGLE
+    paths: [apps/cloud/src/**]
+  mcp:
+    writer_key: mcp_source_SINGLE
+    paths: [components/planloop-mcp/src/**]
+  tests:
+    writer_key: test_harness_DISJOINT
+    paths: [apps/cloud/tests/**, components/planloop-mcp/tests/**, packages/shared-contracts/tests/**]
+  desktop:
+    writer_key: FORBIDDEN_FOR_THIS_SLICE
+  schema_migration:
+    writer_key: FORBIDDEN_FOR_THIS_SLICE
+  acceptance_artifact:
+    writer_key: SINGLE_SERIAL
+
+gpl_ma_execution_waves:
+  wave_0_read_only_preflight:
+    status: FROZEN
+    required: [repo_identity, dirty_baseline, allowed_path_preimages, worktree_overlap, lock_inventory, external_prerequisite_inventory]
+  wave_1_parallel_review_fanout:
+    lanes:
+      - R1_OPENAI_CLOUDFLARE_PLATFORM_CONTRACT
+      - R2_CLOUD_IDENTITY_ENDPOINT_SESSION_AUTHORITY
+      - R3_MCP_ASSERTION_TRANSPORT_AND_REDACTION
+      - R4_ACCEPTANCE_MATRIX_EXTERNAL_EVIDENCE_CLEANUP
+  gate_a_semantic_contract_freeze: FROZEN
+  wave_2a_conditional_shared_contract_writer: CONDITIONAL_SINGLE_WRITER
+  wave_2b_disjoint_source_writers: [CLOUD_SINGLE, MCP_SINGLE, TEST_HARNESS_DISJOINT]
+  gate_b_global_source_freeze: REQUIRED
+  wave_3_parallel_verification: [cloud_unit_integration, mcp_unit_integration, shared_contract_tests, static_contract_checks]
+  wave_4_serial_convergence: REQUIRED
+  wave_5_single_acceptance_writer: REQUIRED
+  degradation_policy:
+    probe_before_spawn: REQUIRED
+    coordinator_reserved_slots: 1
+    acceptance_reserved_slots: 1
+    thread_failure: AUTO_DEGRADE_WITHIN_SCOPE
+    modes: [MULTI_AGENT, HYBRID, SERIAL_DEGRADED]
+    acceleration_claim_requires:
+      actual_peak_concurrency: ">=2"
+      execution_mode: MULTI_AGENT
+      scope_drift_count: 0
+      unauthorized_mutation_count: 0
+      mandatory_verification_omission_count: 0
+      required_verification: PASS
+
+acceptance_matrix:
+  positive:
+    - supported_chatgpt_workspace_and_account_eligibility
+    - manual_remote_mcp_connector_setup
+    - cloudflare_managed_oauth_discovery_and_sign_in
+    - signed_access_assertion_reaches_planloop_origin
+    - authenticated_principal_resolves_to_one_device_and_session
+    - cloud_issues_short_lived_readonly_capability
+    - successful_readonly_mcp_call
+  negative:
+    - revoked_capability
+    - expired_capability
+    - stale_authority_revision
+    - wrong_device_binding
+    - wrong_repository_binding
+    - unknown_endpoint_identity
+    - revoked_endpoint
+    - ambiguous_endpoint_or_session
+    - invalid_issuer
+    - invalid_audience
+    - invalid_signature
+    - expired_or_not_yet_valid_assertion
+    - missing_access_assertion
+  security:
+    - raw_oauth_token_not_seen_by_planloop_origin
+    - access_assertion_not_logged_or_persisted
+    - capability_not_returned_to_chatgpt
+    - no_endpoint_identity_authority_without_cloud_validation
+    - no_production_or_shared_database
+    - cleanup_and_orphan_process_evidence
+
+external_prerequisites:
+  required_but_not_authorized_here:
+    - supported_ChatGPT_Business_or_Enterprise_Edu_workspace
+    - workspace_admin_or_owner_connector_setup
+    - Cloudflare_Access_application_and_Managed_OAuth_configuration
+    - remote_HTTPS_MCP_hostname
+    - manual_Scan_Tools_and_OAuth_sign_in
+  codex_must_not_perform:
+    - production_Cloudflare_configuration
+    - production_credentials_or_tokens
+    - ChatGPT_connector_operation
+    - deployment_or_public_exposure
+  evidence_boundary:
+    local_fixture_evidence_cannot_replace_live_ChatGPT_connector_evidence: true
+    live_connector_evidence_must_record_manual_operator_and_workspace_eligibility: true
+
+stop_conditions:
+  - policy_or_platform_contract_changes_after_freeze
+  - shared_contract_change_needed_but_conditional_writer_not_admitted
+  - source_paths_overlap_or_writer_key_conflict
+  - Cloudflare_or_ChatGPT_external_operation_required_without_new_authority
+  - production_credentials_or_database_required
+  - schema_or_migration_change_required
+  - live_connector_evidence_unavailable
+  - bounded_repair_exceeds_two_iterations
+  - cleanup_or_orphan_process_evidence_missing
+
+required_next_authorization:
+  type: IMPLEMENTATION_EXECUTION_AUTHORIZATION
+  must_define:
+    - exact_allowed_write_paths_confirmed_against_this_manifest
+    - disposable_database_permission_if_needed
+    - local_test_and_build_permission
+    - external_live_evidence_operator_and_credentials_boundary
+    - maximum_two_bounded_repair_iterations
+    - command_and_evidence_contract
+  current_state: NOT_GRANTED
+
+read_only_evidence:
+  commands:
+    - command: git rev-parse --show-toplevel && git branch --show-current && git rev-parse HEAD && git remote get-url origin
+      result: PASS
+    - command: git status --short
+      result: PASS_CLEAN
+    - command: codebase_memory.index_status
+      result: PASS_READY_6055_NODES_14776_EDGES
+    - command: transport_boundary_search
+      result: PASS_CURRENT_ROUTES_AND_ABSENT_ASSERTION_EXCHANGE_CONFIRMED
+  repo_mutation: NONE
+  build_test_db_external_operations: NONE
+  git_mutation: NONE
+
+final_state:
+  policy_authority: CONSUMED_FOR_READ_ONLY_CONTRACT_FREEZE
+  formal_slice: CREATED_AS_CONTRACT_FREEZE
+  repo_authority_artifact: PRESENT
+  implementation_execution_authority: NONE
+  source_write: NONE
+  external_operation_authority: NONE
+  current_action: WAIT_FOR_IMPLEMENTATION_EXECUTION_AUTHORIZATION
+
+group6_revalidation:
+  evidence_class: HISTORICAL_G1_EVIDENCE
+  current_acceptance: NOT_CLAIMED
+  current_goal_id: null
+  current_thread_id: null
+  current_head: null
+  historical_claims_preserved: true
+  revalidation_required_against_current_ancestry: true
+  note: >-
+    This artifact preserves its original G1 facts, identifiers, historical
+    HEAD references, outcomes, and blocker provenance. It is not current
+    Group6 acceptance evidence and does not assert a current Goal, thread,
+    HEAD, runtime, or PM decision.

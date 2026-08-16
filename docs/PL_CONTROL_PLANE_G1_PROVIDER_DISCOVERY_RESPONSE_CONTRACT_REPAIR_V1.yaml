@@ -1,0 +1,146 @@
+schema_version: 1
+authorization_id: AUTH_PL_G1_PROVIDER_DISCOVERY_RESPONSE_CONTRACT_REPAIR_GPL_MA_FAST_V1
+slice: PL_CONTROL_PLANE_G1_PROVIDER_DISCOVERY_RESPONSE_CONTRACT_REPAIR_V1
+goal: PL_CONTROL_PLANE_G1
+result: BLOCKED_G1_PROVIDER_DISCOVERY_LIVE_CLOUD_NON2XX
+
+repo_identity:
+  canonical_path: /Users/md/Antigravity MD/PlanLoop
+  remote: https://github.com/SaiHoninbo/PlanLoop.git
+  branch: main
+  head: 38d324f69123d88758f214b5a3cfda2b4468d966
+  index: EMPTY
+  unknown_writer: NOT_OBSERVED
+  preexisting_dirty_baseline: PRESERVED
+
+allowed_changes:
+  source:
+  - apps/desktop-macos/Sources/PlanLoopDesktop/Services/CloudDeviceClient.swift
+  - apps/desktop-macos/Sources/PlanLoopDesktop/Services/DesktopIdentityLifecycleService.swift
+  - apps/desktop-macos/Sources/PlanLoopDesktop/Services/LifecycleTraceFileChannel.swift
+  tests:
+  - apps/desktop-macos/Tests/PlanLoopDesktopTests/CloudDeviceClientTests.swift
+  - apps/desktop-macos/Tests/PlanLoopDesktopTests/DesktopIdentityLifecycleServiceTests.swift
+  - apps/desktop-macos/Tests/PlanLoopDesktopTests/LifecycleTraceFileChannelTests.swift
+  evidence:
+  - docs/PL_CONTROL_PLANE_G1_PROVIDER_DISCOVERY_RESPONSE_CONTRACT_REPAIR_V1.yaml
+
+repair:
+  wire_decoding: PASS
+  semantic_contract_validation: PASS
+  required_contract_fields:
+    provider_binding_id: VALIDATED
+    canonical_audience: VALIDATED
+    authorization_endpoint: HTTPS_ABSOLUTE_URL_VALIDATED
+    token_endpoint: HTTPS_ABSOLUTE_URL_VALIDATED
+    client_id: NON_EMPTY_VALIDATED
+    scopes: NON_EMPTY_VALIDATED
+    pkce_method: S256_REQUIRED
+    redirect_uri: CALLBACK_URI_VALIDATED
+  response_stage_trace: PASS
+  stage_only_trace_channel:
+    format: JSONL
+    schema_version: 1
+    directory_mode: "0700"
+    file_mode: "0600"
+    file_name: lifecycle-stage-trace.jsonl
+    records_contain_only:
+    - schemaVersion
+    - sequence
+    - timestamp
+    - stage
+
+verification:
+  targeted_desktop_tests:
+    result: PASS
+    tests: 18
+    suites: 3
+  full_desktop_tests:
+    result: PASS
+    tests: 88
+    suites: 22
+    passed: 88
+    skipped: 4
+    skipped_reason: Cloud orchestration prerequisite fixture not configured
+  review_skills:
+    result: PASS
+    passed: 20
+  planloop_mcp:
+    result: PASS
+    passed: 248
+    skipped: 1
+    skipped_reason: Cloud orchestration prerequisite fixture not configured
+  diff_check: PASS
+
+bundle:
+  exact_bundle: apps/desktop-macos/dist/PlanLoop Desktop.app
+  signature: PASS
+  identifier: com.planloop.desktop
+  signed_executable_sha256: 118f388fde8b9b28afb2c053ba93dd4dc28f17b76e800b1951d0f60941122fde
+  codedirectory_cdhash: 7e472ee3b7ce424f2d9876a0ad03ac907da3d464
+  broken_symlinks: 0
+  runtime_manifest:
+    planloop_mcp_source_commit: 38d324f69123d88758f214b5a3cfda2b4468d966
+    planloop_mcp_source_tree: a500250fa2319fe6982a296c2c422829b683566c
+    review_skills_source_tree: c7818fbeff794553b7452008338614e8ad19bfba
+    packaged_runtime_hashes: MATCH
+  running_process:
+    pid: 72655
+    executable_sha256: 118f388fde8b9b28afb2c053ba93dd4dc28f17b76e800b1951d0f60941122fde
+    matches_signed_bundle: true
+  restart_count_this_slice: 1
+
+live_trace:
+  result: REQUEST_REACHED_CLOUD_RESPONSE_BOUNDARY
+  human_login_attempts: 1
+  stage_sequence:
+  - providerDiscovery.request.started
+  - providerDiscovery.response.received
+  - providerDiscovery.response.status.rejected
+  - providerDiscovery.failed
+  - lifecycleTask.failed
+  - lifecycle.failClosed
+  pre_request_stall: DISPROVEN
+  body_decode_or_semantic_failure: NOT_REACHED
+  oauth_started: false
+  keychain_touched: false
+
+independent_runtime_readback:
+  local_8788_listener: ABSENT
+  local_health_ready_provider: NOT_AVAILABLE
+  public_beta_dns: UNRESOLVED
+  public_health_ready_provider: NOT_AVAILABLE
+  cloud_source_or_dns_mutation: NONE
+
+stop_condition:
+  code: BLOCKED_G1_PROVIDER_DISCOVERY_LIVE_CLOUD_NON2XX
+  reason: Existing internal-beta Cloud listener is absent and public beta hostname is currently unresolved; live provider discovery cannot pass.
+  not_attempted:
+  - OAuth
+  - Keychain
+  - endpoint_registration
+  - MCP_8797
+  - tunnel_cutover
+  - Web_GPT
+  - G1_closeout
+
+git_mutation:
+  stage: NOT_EXECUTED
+  commit: NOT_EXECUTED
+  push: NOT_EXECUTED
+  merge: NOT_EXECUTED
+  deploy: NOT_EXECUTED
+
+group6_revalidation:
+  evidence_class: HISTORICAL_G1_EVIDENCE
+  current_acceptance: NOT_CLAIMED
+  current_goal_id: null
+  current_thread_id: null
+  current_head: null
+  historical_claims_preserved: true
+  revalidation_required_against_current_ancestry: true
+  note: >-
+    This artifact preserves its original G1 facts, identifiers, historical
+    HEAD references, outcomes, and blocker provenance. It is not current
+    Group6 acceptance evidence and does not assert a current Goal, thread,
+    HEAD, runtime, or PM decision.

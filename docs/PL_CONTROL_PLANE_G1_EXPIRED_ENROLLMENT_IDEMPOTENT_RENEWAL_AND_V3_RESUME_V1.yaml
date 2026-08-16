@@ -1,0 +1,135 @@
+authorization_id: AUTH_PL_G1_EXPIRED_ENROLLMENT_IDEMPOTENT_RENEWAL_AND_V3_RESUME_V1
+slice: PL_CONTROL_PLANE_G1_EXPIRED_ENROLLMENT_IDEMPOTENT_RENEWAL_AND_V3_RESUME_V1
+goal: PL_CONTROL_PLANE_G1
+result: BLOCKED_G1_DESKTOP_ENROLLMENT_HTTP_403_UNLOCALIZED
+execution_state: STOPPED_AT_LIVE_ACCEPTANCE
+
+repo_identity:
+  canonical_path: "/Users/md/Antigravity MD/PlanLoop"
+  git_root: "/Users/md/Antigravity MD/PlanLoop"
+  remote: "https://github.com/SaiHoninbo/PlanLoop.git"
+  branch: main
+  head: 9a597fa366e67536b54ce57d250a89c9215f92e9
+  index: EMPTY
+  preexisting_dirty_baseline_preserved: true
+  git_mutation: NONE
+
+authorized_scope:
+  source:
+    - apps/cloud/src/deviceService.ts
+    - apps/cloud/src/stores/prismaDeviceStore.ts
+  tests:
+    - apps/cloud/tests/deviceService.test.ts
+    - apps/cloud/tests/prismaDeviceLifecycle.integration.test.ts
+    - apps/cloud/tests/apiContract.test.ts
+  forbidden_scope_observed: [desktop, schema, migration, dependency, keychain_mutation, auth0, tunnel, dns, access, git_mutation]
+
+implemented_contract:
+  expired_pending_same_key_renews_same_request: true
+  fresh_challenge_required_for_renewal: true
+  device_membership_public_key_binding_preserved: true
+  approval_uses_unconsumed_challenge_after_challenge_ttl: true
+  request_expiry_still_fail_closed: true
+  terminal_request_renewal_fail_closed: true
+  automatic_approval: false
+  direct_runtime_database_mutation: false
+  schema_or_migration_change: false
+
+source_hashes_sha256:
+  apps/cloud/src/deviceService.ts: 36f6c13e4529a78207c927043c388bd6eebdc96d598875cf5e8223ee0d10f89f
+  apps/cloud/src/stores/prismaDeviceStore.ts: d862b8507781e940a35326228fba7f2c113c5e8c591db86eb6a8e9e18854c230
+  apps/cloud/tests/deviceService.test.ts: c755872cf3f7aa9e99adbe500c393181d92b061518ea734021b62f0a32e167fd
+  apps/cloud/tests/prismaDeviceLifecycle.integration.test.ts: 355c44671f77c95f52815c15fcdf8b9e62d3b8acbeacd7103a77483008956c47
+  apps/cloud/tests/apiContract.test.ts: 38f5dcecd5d9a9ceeccdf324cec77434c9feb229a902b290f3b7ad2418ce24ad
+  apps/cloud/dist/server.js: 7f2ca3c65b1992d03b8b6bab74f1617b1b3ce92b2d36af80d8243143c3397322
+
+verification:
+  cloud_typecheck:
+    command: "npm --prefix apps/cloud run check"
+    result: PASS
+  cloud_tests:
+    command: "npm --prefix apps/cloud test"
+    result: PASS_WITH_INTEGRATION_SKIPS
+    unit_and_api_tests_passed: 70
+    integration_tests_skipped: 52
+    skip_reason: "TEST_DATABASE_URL unavailable to Vitest integration suites"
+  prisma_lifecycle_targeted:
+    command: "npm --prefix apps/cloud test -- tests/prismaDeviceLifecycle.integration.test.ts"
+    result: SKIPPED
+    tests_skipped: 26
+  cloud_build:
+    command: "npm --prefix apps/cloud run build"
+    result: PASS
+  diff_check: PASS
+  migration_executed: false
+
+runtime_recovery:
+  existing_runtime_env_reference: "/private/tmp/planloop-cloud-internal-beta/runtime.env"
+  runtime_env_mode: "0600"
+  existing_cloud_runtime: RESTARTED_ON_127_0_0_1_8788
+  local_healthz: HTTP_200
+  local_readyz: HTTP_200
+  public_healthz: HTTP_200
+  public_readyz: HTTP_200
+  local_provider_discovery: HTTP_200
+  public_provider_discovery: HTTP_200
+  database_operator_mutation: NONE
+  runtime_listener: 127.0.0.1:8788
+
+readonly_fixture_checks:
+  organization_workspace_active: true
+  configured_owner_membership_active: true
+  provider_binding_matches_organization: true
+  existing_pending_device_present: true
+  existing_pending_request_present: true
+  latest_challenge_created: true
+  identifiers_and_secret_values_output: false
+
+live_acceptance:
+  exact_signed_desktop_bundle: d99cd6036fe3752e898eed324560f4537cac83ce5eac4125d41431d7d332e7d8
+  exact_desktop_restarted: true
+  desktop_http_result: 403
+  provider_discovery_independent_result: PASS_HTTP_200
+  enrollment_approval_reached: false
+  session_heartbeat_v3_resumed: false
+  keychain_item_mutation: NONE
+  browser_or_auth0_configuration_change: NONE
+
+stop_condition:
+  code: BLOCKED_G1_DESKTOP_ENROLLMENT_HTTP_403_UNLOCALIZED
+  response_body_recorded: false
+  exact_failed_endpoint_stage: NOT_PROVEN
+  reason: >-
+    The exact Desktop bundle received HTTP 403 after the Cloud runtime recovery,
+    while independent local/public health, readiness, and provider discovery
+    checks returned HTTP 200. Read-only checks confirmed the configured
+    organization, workspace, active owner membership, provider binding, pending
+    device/request, and a newly created challenge. The Desktop error surface
+    does not retain the response body or endpoint stage, and the current
+    authorization forbids Desktop changes, so the exact 403 code cannot be
+    safely inferred or repaired within this Cloud-only slice.
+  unique_gap: >-
+    A non-sensitive exact endpoint/error-code trace for the failed Desktop
+    request, without reading or outputting any token, request ID, device ID, or
+    Keychain value.
+
+forbidden_operations_confirmed:
+  desktop_source_change: NONE
+  keychain_delete_or_rotate: NONE
+  schema_migration_dependency_change: NONE
+  auth0_cloudflare_dns_tunnel_access_change: NONE
+  git_stage_commit_push_merge_deploy: NONE
+
+group6_revalidation:
+  evidence_class: HISTORICAL_G1_EVIDENCE
+  current_acceptance: NOT_CLAIMED
+  current_goal_id: null
+  current_thread_id: null
+  current_head: null
+  historical_claims_preserved: true
+  revalidation_required_against_current_ancestry: true
+  note: >-
+    This artifact preserves its original G1 facts, identifiers, historical
+    HEAD references, outcomes, and blocker provenance. It is not current
+    Group6 acceptance evidence and does not assert a current Goal, thread,
+    HEAD, runtime, or PM decision.

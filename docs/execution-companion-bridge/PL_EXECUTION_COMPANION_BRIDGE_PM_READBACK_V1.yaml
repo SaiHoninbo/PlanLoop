@@ -1,0 +1,37 @@
+artifact: PL_EXECUTION_COMPANION_BRIDGE_PM_READBACK_V1
+artifact_version: 1
+goal_id: PL_EXECUTION_COMPANION_BRIDGE_CONTRACTS_V1
+result: CLOSED_PASS_WITH_DECLARED_LIMITS
+pm_acceptance: PASS_WITH_DECLARED_LIMITS
+implementation_accepted: true
+independent_verifier:
+  report: docs/execution-companion-bridge/PL_EXECUTION_COMPANION_BRIDGE_VERIFIER_REPORT_V1.md
+  result: PASS_POST_REPAIR
+  findings: []
+closeout: CLOSED_PASS_WITH_DECLARED_LIMITS
+repair:
+  result: PASS
+  contract_fail_closed_gaps_resolved: true
+  adapter_fixture_tests: 6_PASS_0_FAIL
+  source_repair_preserved: true
+evidence:
+  execution_evidence: docs/execution-companion-bridge/PL_EXECUTION_COMPANION_BRIDGE_EXECUTION_EVIDENCE_V1.yaml
+  status_digest_method: git_status_porcelain_v1_untracked_all_sorted_sha256
+canonical_worktree_modified: false
+integration_status: BLOCKED_PRESERVED_AWAITING_SEQUENTIAL_HANDOFF
+accepted_limits:
+  - disposable fixture only; no Codex App Server production runtime was enabled
+  - modern MCP remains fail-closed until an isolated v2 artifact and separate dependency gate exist
+  - inherited dirty paths were preserved and are not Goal changes
+
+group6_handoff_revalidation:
+  evidence_class: HISTORICAL_PM_READBACK
+  historical_result_preserved: true
+  historical_verifier_provenance_preserved: true
+  current_goal_id: 9c64dd6a-2c1c-490a-9953-e804b2037c9e
+  current_thread_id: 01a00962-8bf0-73a0-8dcd-04cb860dc67f
+  goal_identity_source: STORED_THREAD_GOALS_GOAL_ID
+  current_canonical_head: a9fb50ae9abe29e47e7f585c410a3080698777d0
+  current_pm_acceptance: NOT_CLAIMED
+  sequential_handoff: BLOCKED_PENDING_CURRENT_EVIDENCE
+  fake_pm_pass: FORBIDDEN

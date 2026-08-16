@@ -1,0 +1,61 @@
+artifact: PL_CONTROL_PLANE_G1_ACTIVE_DEVICE_SESSION_RESUME_AND_409_LOCALIZATION_V1
+authorization_id: AUTH_PL_G1_ACTIVE_DEVICE_SESSION_RESUME_AND_409_LOCALIZATION_GPL_MA_FAST_V1
+goal: PL_CONTROL_PLANE_G1
+result: BLOCKED_G1_ACTIVE_SESSION_MANAGED_BINDING_INCOMPLETE
+
+execution:
+  repo_identity: PASS
+  canonical_head: 38d324f69123d88758f214b5a3cfda2b4468d966
+  index: EMPTY
+  source_repairs: PASS
+  cloud_check: PASS
+  cloud_tests: PASS
+  desktop_tests: PASS
+  exact_bundle_signature: PASS
+  exact_bundle_provenance: PASS
+  local_healthz: HTTP_200
+  local_readyz: HTTP_200
+  local_provider_discovery: HTTP_200
+  public_healthz: HTTP_200
+  public_readyz: HTTP_200
+  public_provider_discovery: HTTP_200
+  oauth_callback: PASS
+  enrollment_challenge_retry: 0
+  enrollment_submission_retry: 0
+  live_attempts: 1
+
+active_device_resume:
+  control_session_route_reached: true
+  active_session_count_for_bound_device_workspace: 1
+  repository_id_present: false
+  active_goal_ref_present: false
+  duplicate_session_created: false
+  desktop_managed_runtime_gate: FAIL_CLOSED
+  response_binding_result: REJECTED_INCOMPLETE_MANAGED_BINDING
+
+boundary:
+  direct_database_mutation: false
+  device_revocation: false
+  keychain_mutation: false
+  source_outside_allowed_scope: false
+  git_mutation: false
+  secret_or_identifier_output: false
+
+next_required_decision:
+  missing: EXPLICIT_REPOSITORY_BINDING_AND_ACTIVE_GOAL_INITIALIZATION_FOR_EXISTING_SESSION
+  reason: Cloud policy forbids inferring repository or active goal from projectRef, workspace, local path, or installation.
+  g1_closeout: NOT_READY
+
+group6_revalidation:
+  evidence_class: HISTORICAL_G1_EVIDENCE
+  current_acceptance: NOT_CLAIMED
+  current_goal_id: null
+  current_thread_id: null
+  current_head: null
+  historical_claims_preserved: true
+  revalidation_required_against_current_ancestry: true
+  note: >-
+    This artifact preserves its original G1 facts, identifiers, historical
+    HEAD references, outcomes, and blocker provenance. It is not current
+    Group6 acceptance evidence and does not assert a current Goal, thread,
+    HEAD, runtime, or PM decision.

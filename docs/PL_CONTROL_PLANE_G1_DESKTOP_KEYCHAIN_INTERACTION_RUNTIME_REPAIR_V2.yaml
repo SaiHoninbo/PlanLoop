@@ -1,0 +1,100 @@
+authorization_id: AUTH_PL_G1_KEYCHAIN_INTERACTION_AND_FINAL_CLOSEOUT_GPL_MA_FAST_V2
+formal_slice_name: PL_CONTROL_PLANE_G1_KEYCHAIN_INTERACTION_AND_FINAL_ENDPOINT_GPL_MA_FAST_CLOSEOUT_V2
+goal_id: PL_CONTROL_PLANE_G1
+result: BLOCKED_G1_DESKTOP_PROVIDER_DISCOVERY_RUNTIME
+
+repo_identity:
+  canonical_path: /Users/md/Antigravity MD/PlanLoop
+  git_root: /Users/md/Antigravity MD/PlanLoop
+  remote: https://github.com/SaiHoninbo/PlanLoop.git
+  branch: main
+  head: d44bdbe31ae993e011303abdd32de6a54af1a85c
+  index: EMPTY
+  git_mutation: NONE
+
+wave_0:
+  repo_identity: PASS
+  dirty_baseline: CAPTURED_AND_PRESERVED
+  overlapping_desktop_writer: NONE_FOUND
+  stable_mcp_8787: HEALTHY
+  internal_beta_cloud_8788: HEALTHY
+  public_mcp: HEALTHY
+  public_cloud: HEALTHY
+  internal_beta_fixture: PRESENT
+  candidate_8797: NOT_STARTED
+
+wave_1:
+  async_keychain_executor: IMPLEMENTED
+  local_authentication_context: IMPLEMENTED
+  localized_reason_secret_free: IMPLEMENTED
+  user_canceled_retry: DISABLED
+  async_identity_paths: IMPLEMENTED
+  async_oauth_persistence_path: IMPLEMENTED
+  source_direct_swiftc_compile: PASS
+  source_parse: PASS
+  swiftpm_test_command: BLOCKED_BY_TOOLCHAIN_ENVIRONMENT
+  swiftpm_failure: SWIFT_6_3_3_WITH_SWIFT_6_3_2_SDK_AND_MISSING_TESTING_MODULE
+  test_suite_execution: NOT_COMPLETED
+
+wave_2:
+  exact_binary:
+    path: /Users/md/Antigravity MD/PlanLoop/apps/desktop-macos/dist/PlanLoop Desktop.app
+    launch: PASS
+    code_signing: LOCAL_AD_HOC_ONLY
+    stable_signing_identity: NOT_USED
+    entitlement_change: NONE
+  human_keychain_interaction: REPORTED_ALLOWED
+  secret_output: false
+  keychain_item_delete_or_recreate: false
+  current_desktop_state: LOGIN_IN_PROGRESS
+  current_message: PROVIDER_METADATA_DISCOVERY
+  process_alive: true
+  provider_discovery_socket_observed: false
+  public_provider_discovery_readback:
+    status: HTTP_200
+    provider_count: 1
+    canonical_audience_present: true
+
+stop_condition:
+  code: BLOCKED_G1_DESKTOP_PROVIDER_DISCOVERY_RUNTIME
+  reason: >-
+    The same exact Desktop binary remains in provider-metadata discovery state
+    after the reported Keychain authorization, while the existing public Cloud
+    provider-discovery endpoint returns HTTP 200 to an independent read-only
+    request. This transport/runtime discrepancy is outside the V2 Keychain-only
+    bounded repair scope.
+  not_executed:
+    - device_enrollment
+    - authority_activation
+    - heartbeat
+    - control_session
+    - candidate_mcp_8797
+    - stable_tunnel_cutover
+    - web_gpt_live_e2e
+    - negative_matrix
+    - cleanup_closeout
+
+forbidden_scope_status:
+  cloud_source: UNTOUCHED_BY_THIS_SLICE
+  database: UNTOUCHED
+  schema: UNTOUCHED
+  migration: UNTOUCHED
+  dependency: UNTOUCHED
+  auth0: UNTOUCHED
+  cloudflare_tunnel_dns_access: UNTOUCHED
+  stage_commit_push_merge_deploy: NOT_EXECUTED
+  g2: NOT_STARTED
+
+group6_revalidation:
+  evidence_class: HISTORICAL_G1_EVIDENCE
+  current_acceptance: NOT_CLAIMED
+  current_goal_id: null
+  current_thread_id: null
+  current_head: null
+  historical_claims_preserved: true
+  revalidation_required_against_current_ancestry: true
+  note: >-
+    This artifact preserves its original G1 facts, identifiers, historical
+    HEAD references, outcomes, and blocker provenance. It is not current
+    Group6 acceptance evidence and does not assert a current Goal, thread,
+    HEAD, runtime, or PM decision.

@@ -1,0 +1,112 @@
+artifact: PL_CONTROL_PLANE_G1_CANONICAL_LIVE_EVIDENCE_V1
+artifact_version: 1
+artifact_kind: CANONICAL_LIVE_EVIDENCE
+artifact_sha256: 49e1d2fbf55e747e4bfed107eb718797f6a0879ee96ab020654864a517847f88
+artifact_sha256_method: SHA256_OF_FILE_WITH_ARTIFACT_SHA256_VALUE_REPLACED_BY_NULL
+result: BLOCKED_G1_MANAGED_MCP_RUNTIME_NOT_CONTROLLED
+formal_acceptance: NOT_PASSED
+observed_at_utc: 2026-07-28T17:15:44Z
+
+repo_identity:
+  canonical_path: /Users/md/Antigravity MD/PlanLoop
+  remote: https://github.com/SaiHoninbo/PlanLoop.git
+  branch: main
+  head: 9a597fa366e67536b54ce57d250a89c9215f92e9
+  index: EMPTY
+  git_mutation: NONE
+  dirty_baseline_changed: false
+  overlapping_writer: NOT_OBSERVED
+
+exact_bundle:
+  path: /Users/md/Antigravity MD/PlanLoop/apps/desktop-macos/dist/PlanLoop Desktop.app
+  bundle_identifier: com.planloop.desktop
+  signed_executable_sha256: 26d8f7f752c0491b0b7d6b2383fbcf581844a6e5a37ed035a711be5722ae914a
+  signature: PASS_AD_HOC
+  runtime_manifest: PASS
+  packaged_runtime_hashes: PASS
+
+cloud_runtime:
+  local_origin: http://127.0.0.1:8788
+  local_healthz: HTTP_200
+  local_readyz: HTTP_200
+  public_base_url: https://planloop-cloud-beta.foodiebro.tech
+  public_healthz: HTTP_200
+  public_readyz: HTTP_200
+  source_build: EXISTING_COMPILED_RUNTIME
+  production_touched: false
+
+desktop_authority_lane:
+  evidence_source: HUMAN_PROVIDED_EXACT_DESKTOP_SCREENSHOT
+  cloud_authority: ACTIVE
+  heartbeat_device_binding: CONFIRMED
+  authority_broker: READY
+  human_approval_count: 1
+  new_login_count: 0
+  keychain_operation_in_this_slice: NONE
+  raw_identity_fields_output: false
+
+mcp_runtime_readback:
+  local_8787:
+    health: HTTP_200
+    status: HTTP_200
+    mode: readonly
+    port: 8787
+    root_label: MULTI_ROOT
+  local_8789:
+    health: HTTP_200
+    status: HTTP_200
+    mode: readonly
+    port: 8789
+    root_label: MCP_TEST
+  local_8797:
+    listener: ABSENT
+    mode: NOT_AVAILABLE
+  public_mcp_foodiebro_tech:
+    health: HTTP_200
+    status: HTTP_200
+    mode: readonly
+    origin_port_observed: 8787
+    root_label: MULTI_ROOT
+  managed_controlled_runtime:
+    required_mode: controlled_readonly
+    observed: NOT_AVAILABLE
+    endpoint_identity_reference: NOT_FOUND
+    device_repo_mappings_reference: NOT_FOUND
+    local_root_approvals_reference: NOT_FOUND
+  stop_condition: MANAGED_MCP_NOT_USING_CONTROLLED_MODE
+
+required_live_evidence:
+  cloud_authority_snapshot: NOT_REOBSERVED_BY_SHELL_AFTER_UI_CONFIRMATION
+  mcp_capability_exchange: NOT_EXECUTED
+  mcp_capability_introspection: NOT_EXECUTED
+  desktop_mcp_cross_lane_convergence: NOT_PROVEN
+  web_gpt_oauth_positive: NOT_EXECUTED
+  web_gpt_readonly_call: NOT_EXECUTED
+  negative_authority_matrix: NOT_EXECUTED
+
+scope_integrity:
+  source_write: NONE
+  test_write: NONE
+  cloud_auth0_access_tunnel_dns_change: NONE
+  canonical_mcp_dirty_baseline_modified: false
+  stage_commit_push_merge_deploy: NONE
+  secret_token_assertion_output: false
+
+next_authorized_resume_condition:
+  existing_managed_controlled_mcp_runtime_available: true
+  existing_exact_endpoint_identity_and_mapping_references_available: true
+  no_new_connector_or_tunnel_creation: true
+
+group6_revalidation:
+  evidence_class: HISTORICAL_G1_EVIDENCE
+  current_acceptance: NOT_CLAIMED
+  current_goal_id: null
+  current_thread_id: null
+  current_head: null
+  historical_claims_preserved: true
+  revalidation_required_against_current_ancestry: true
+  note: >-
+    This artifact preserves its original G1 facts, identifiers, historical
+    HEAD references, outcomes, and blocker provenance. It is not current
+    Group6 acceptance evidence and does not assert a current Goal, thread,
+    HEAD, runtime, or PM decision.

@@ -1,0 +1,73 @@
+authorization_id: AUTH_PL_G1_MANAGED_MCP_BUNDLE_PROVENANCE_REPAIR_AND_FINAL_CLOSEOUT_ACCELERATED_V1
+goal_id: PL_CONTROL_PLANE_G1
+execution_profile: GPL_MA_ACCELERATED_DAG_V1
+
+repo_identity:
+  canonical_path: /Users/md/Antigravity MD/PlanLoop
+  remote: https://github.com/SaiHoninbo/PlanLoop.git
+  branch: main
+  head: 38d324f69123d88758f214b5a3cfda2b4468d966
+  index: EMPTY
+
+managed_runtime_pre_cutover:
+  local_port: 8797
+  mode: controlled_readonly
+  active_profile_root_label: PLANLOOP
+  public_health: HTTP_200
+  public_status: HTTP_200
+  single_mapping: VERIFIED_PRIOR_TO_CUTOVER
+
+route_cutover:
+  hostname: mcp.foodiebro.tech
+  prior_origin: http://127.0.0.1:8787
+  candidate_origin: http://127.0.0.1:8797
+  no_new_tunnel: true
+  no_dns_or_access_change: true
+  candidate_public_health: HTTP_200
+  candidate_public_status: HTTP_200
+
+web_gpt_readonly_attempt:
+  browser: CHROME_ONLY
+  existing_app: PlanLoopMCP
+  endpoint: https://mcp.foodiebro.tech/mcp
+  operation: list_dir
+  operation_class: READ_ONLY
+  result: FAIL
+  error_status: 502
+  error_class: UPSTREAM_OR_EXTERNAL_SERVICE_ERRORS
+  no_write_or_destructive_tool_called: true
+
+rollback:
+  required_by: WEB_GPT_READONLY_CALL_FAILURE
+  restored_origin: http://127.0.0.1:8787
+  cloudflare_route_readback: PASS
+  public_health_after_rollback: HTTP_200
+
+result: BLOCKED_G1_FINAL_LIVE_WEB_GPT_AND_CONTROLLED_MCP_CLOSEOUT_EVIDENCE
+g1_closeout: NOT_READY
+stop_condition: POSITIVE_READONLY_CALL_FAILURE
+forbidden_operations_not_performed:
+  - source_change
+  - git_stage
+  - git_commit
+  - git_push
+  - git_merge
+  - git_deploy
+  - tunnel_creation
+  - dns_change
+  - access_policy_change
+  - credential_output
+
+group6_revalidation:
+  evidence_class: HISTORICAL_G1_EVIDENCE
+  current_acceptance: NOT_CLAIMED
+  current_goal_id: null
+  current_thread_id: null
+  current_head: null
+  historical_claims_preserved: true
+  revalidation_required_against_current_ancestry: true
+  note: >-
+    This artifact preserves its original G1 facts, identifiers, historical
+    HEAD references, outcomes, and blocker provenance. It is not current
+    Group6 acceptance evidence and does not assert a current Goal, thread,
+    HEAD, runtime, or PM decision.

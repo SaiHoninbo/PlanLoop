@@ -1,0 +1,158 @@
+authorization_id: AUTH_PL_G1_DESKTOP_LIFECYCLE_RUNTIME_INSTRUMENTATION_AND_REGRESSION_REPAIR_V1
+formal_slice_name: PL_CONTROL_PLANE_G1_DESKTOP_LIFECYCLE_RUNTIME_INSTRUMENTATION_AND_REGRESSION_REPAIR_V1
+goal_id: PL_CONTROL_PLANE_G1
+result: BLOCKED_G1_DESKTOP_CLOUD_PROVIDER_DISCOVERY_502
+execution_state: STOPPED_AT_CLOUD_PROVIDER_DISCOVERY_GATE
+
+repo_identity:
+  canonical_path: /Users/md/Antigravity MD/PlanLoop
+  git_root: /Users/md/Antigravity MD/PlanLoop
+  remote: https://github.com/SaiHoninbo/PlanLoop.git
+  branch: main
+  head: d44bdbe31ae993e011303abdd32de6a54af1a85c
+  index: EMPTY
+  preexisting_dirty_baseline: PRESERVED
+  codebase_memory: UNAVAILABLE_TRANSPORT_CLOSED
+  overlapping_writer: NONE_FOUND_IN_READONLY_PREFLIGHT
+
+scope:
+  allowed_source_changes:
+    - apps/desktop-macos/Sources/PlanLoopDesktop/Services/DesktopIdentityLifecycleService.swift
+    - apps/desktop-macos/Sources/PlanLoopDesktop/Services/CloudDeviceClient.swift
+  allowed_test_changes:
+    - apps/desktop-macos/Tests/PlanLoopDesktopTests/DesktopIdentityLifecycleServiceTests.swift
+    - apps/desktop-macos/Tests/PlanLoopDesktopTests/CloudDeviceClientTests.swift
+  allowed_evidence:
+    - docs/PL_CONTROL_PLANE_G1_DESKTOP_LIFECYCLE_RUNTIME_INSTRUMENTATION_AND_REGRESSION_REPAIR_V1.yaml
+  keychain_source_changes: NONE_REQUIRED
+  device_identity_source_changes: NONE_REQUIRED
+  forbidden_scope_mutation: NONE
+
+implementation:
+  lifecycle_trace:
+    status: IMPLEMENTED
+    stages:
+      - start.enter
+      - configuration.validated
+      - lifecycleTask.created
+      - lifecycleTask.enter
+      - run.enter
+      - cloudClient.created
+      - providerDiscovery.completed
+      - oauthClient.created
+      - lifecycleTask.cancelled
+      - lifecycleTask.failed
+      - lifecycle.failClosed
+    counters:
+      - startInvocationCount
+      - stopInvocationCount
+  provider_request_trace:
+    status: IMPLEMENTED
+    fields:
+      - HTTP_method
+      - host
+      - path
+      - HTTP_status
+      - error_type
+    secrets_logged: false
+  bundle_provenance:
+    status: CAPTURED
+    raw_compiled_binary_sha256: 207cad9618f1c7277737d494293eeb75cfdb5d2baf9e7bc0b0e7c84b51148719
+    final_signed_bundle_binary_sha256: bb65cae7899c7e44c3c78ff9398ef8cbefea7cca45a3d97beefafd648d98ddac
+    exact_bundle: /Users/md/Antigravity MD/PlanLoop/apps/desktop-macos/dist/PlanLoop Desktop.app
+    code_signing: LOCAL_AD_HOC_EXISTING_INTERNAL_BETA_MODE
+    entitlements_changed: false
+
+validation:
+  source_parse: PASS
+  test_source_parse: PASS
+  direct_swiftc_compile: PASS
+  direct_compile_command: >-
+    swiftc -sdk /Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk
+    -module-cache-path /private/tmp/planloop-desktop-swift-module-cache-runtime-v1
+    -o /private/tmp/PlanLoopDesktopRuntimeV1
+    <all Desktop Swift sources> -framework SwiftUI -framework AppKit
+    -framework Security
+  swift_test: BLOCKED_TOOLCHAIN_ENVIRONMENT
+  swift_test_blocker:
+    - installed compiler is Swift 6.3.3
+    - selected SDK is built with Swift 6.3.2
+    - default module cache is not writable
+    - Testing module was not reached
+
+live_readback:
+  exact_app_launch: PASS
+  exact_app_process: STOPPED_AFTER_BLOCKER
+  exact_app_ui_state: FAILED
+  exact_app_message: Cloud OAuth provider discovery 失敗
+  provider_discovery_request_observed: true
+  provider_discovery_endpoint: https://planloop-cloud-beta.foodiebro.tech/v1/identity/providers/discovery
+  request_method: POST
+  request_body: organizationSlug_only
+  desktop_http_status: 502
+  independent_readonly_http_status: 502
+  independent_readonly_readback_command: >-
+    curl -sS -o /private/tmp/planloop-provider-readback-runtime-v1.json
+    -w 'HTTP %{http_code} total=%{time_total}s' -X POST
+    https://planloop-cloud-beta.foodiebro.tech/v1/identity/providers/discovery
+    -H 'content-type: application/json'
+    --data '{"organizationSlug":"foodiebro"}'
+  browser_opened: false
+  auth0_flow_started: false
+  keychain_ui_opened: false
+  system_network_evidence: PASS_REQUEST_RECEIVED_HTTP_502
+  logger_trace_strings_in_exact_bundle: true
+  logger_subsystem_readback: NOT_VISIBLE_IN_CURRENT_LOG_STORE
+
+stop_condition:
+  code: BLOCKED_G1_DESKTOP_CLOUD_PROVIDER_DISCOVERY_502
+  reason: >-
+    The Desktop binary now demonstrably creates and sends the provider-discovery
+    request. The same endpoint independently returns HTTP 502, so the prior
+    Desktop-no-socket hypothesis is superseded. Cloud source and runtime are
+    outside this authorization; no Desktop repair can safely convert this into
+    a PASS.
+  not_executed:
+    - OAuth authorization
+    - token persistence validation
+    - device enrollment
+    - authority activation
+    - heartbeat
+    - control session
+    - candidate MCP 8797
+    - stable tunnel cutover
+    - Web GPT live E2E
+    - negative matrix
+    - G1 closeout
+
+git_and_forbidden_scope:
+  source_stage_commit_push_merge_deploy: NOT_EXECUTED
+  staged_files: NONE
+  cloud_source: UNTOUCHED
+  auth0: UNTOUCHED
+  mcp: UNTOUCHED
+  tunnel_dns_access: UNTOUCHED
+  dependency: UNTOUCHED
+  schema_migration: UNTOUCHED
+  production: UNTOUCHED
+  g2: NOT_STARTED
+
+required_external_resolution:
+  exact_missing_prerequisite: >-
+    Restore the existing internal-beta Cloud provider-discovery runtime so the
+    exact endpoint returns the expected HTTP 200 provider metadata again.
+  credential_content_requested: false
+
+group6_revalidation:
+  evidence_class: HISTORICAL_G1_EVIDENCE
+  current_acceptance: NOT_CLAIMED
+  current_goal_id: null
+  current_thread_id: null
+  current_head: null
+  historical_claims_preserved: true
+  revalidation_required_against_current_ancestry: true
+  note: >-
+    This artifact preserves its original G1 facts, identifiers, historical
+    HEAD references, outcomes, and blocker provenance. It is not current
+    Group6 acceptance evidence and does not assert a current Goal, thread,
+    HEAD, runtime, or PM decision.

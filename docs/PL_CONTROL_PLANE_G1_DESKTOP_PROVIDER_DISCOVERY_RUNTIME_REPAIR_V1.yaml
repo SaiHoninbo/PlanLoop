@@ -1,0 +1,132 @@
+authorization_id: AUTH_PL_G1_DESKTOP_PROVIDER_DISCOVERY_RUNTIME_REPAIR_V1
+slice: PL_CONTROL_PLANE_G1_DESKTOP_PROVIDER_DISCOVERY_RUNTIME_REPAIR_V1
+result: BLOCKED_G1_DESKTOP_PROVIDER_DISCOVERY_RUNTIME_REPAIR_V1
+execution_state: STOPPED_AT_KEYCHAIN_RUNTIME_BOUNDARY
+
+authority:
+  human_authority: GRANTED
+  allowed_source_files:
+    - apps/desktop-macos/Sources/PlanLoopDesktop/Services/DesktopIdentityLifecycleService.swift
+    - apps/desktop-macos/Sources/PlanLoopDesktop/Services/CloudDeviceClient.swift
+  allowed_test_files:
+    - apps/desktop-macos/Tests/PlanLoopDesktopTests/DesktopIdentityLifecycleServiceTests.swift
+    - apps/desktop-macos/Tests/PlanLoopDesktopTests/CloudDeviceClientTests.swift
+  allowed_evidence_file: docs/PL_CONTROL_PLANE_G1_DESKTOP_PROVIDER_DISCOVERY_RUNTIME_REPAIR_V1.yaml
+  forbidden:
+    - MCP installation or source modification
+    - Cloud, database, Auth0, Cloudflare, tunnel, DNS, or Access mutation
+    - dependency or entitlement expansion
+    - stage
+    - commit
+    - push
+    - merge
+    - deploy
+
+repo_identity:
+  canonical_path: /Users/md/Antigravity MD/PlanLoop
+  git_root: /Users/md/Antigravity MD/PlanLoop
+  remote: https://github.com/SaiHoninbo/PlanLoop.git
+  branch: main
+  head: d44bdbe31ae993e011303abdd32de6a54af1a85c
+  index_state: EMPTY_AT_PREFLIGHT
+  overlapping_writer: NOT_DETECTED
+  dirty_baseline: PRESERVED; PREEXISTING_UNRELATED_AND_ALLOWED_SCOPE_CHANGES
+
+preflight:
+  codebase_memory: READY
+  project: Users-md-Antigravity-MD-PlanLoop
+  indexed_nodes: 7150
+  indexed_edges: 16400
+  existing_allowed_scope_changes_preserved: true
+  source_mutation_by_this_execution: NONE
+  test_mutation_by_this_execution: NONE
+
+runtime_verification:
+  cloud_base_url: https://planloop-cloud-beta.foodiebro.tech
+  provider_discovery:
+    method: POST
+    path: /v1/identity/providers/discovery
+    organization_slug: foodiebro
+    curl_status: 200
+    foundation_response_bytes: 576
+    required_fields_observed:
+      canonical_audience: true
+      pkce_s256: true
+      redirect_uri: true
+    result: PASS
+  local_healthz:
+    endpoint: http://127.0.0.1:8788/healthz
+    status: 200
+  public_healthz:
+    endpoint: https://planloop-cloud-beta.foodiebro.tech/healthz
+    status: 200
+  desktop_observation:
+    initial_state: 正在向 Cloud 取得 OAuth provider metadata…
+    after_rebuild_and_retry: provider_discovery_completed
+    final_state: 失敗
+    final_message: "Keychain 操作失敗（OSStatus: -128）"
+    auth0_authorization_tab_in_chrome: NOT_OBSERVED
+    existing_auth0_dashboard_tab_touched: false
+    raw_callback_or_token_recorded: false
+
+verification_commands:
+  - command: CLANG_MODULE_CACHE_PATH=/private/tmp/planloop-desktop-clang-module-cache /Users/md/Library/Developer/Toolchains/swift-6.3.3-RELEASE.xctoolchain/usr/bin/swift test --package-path .
+    working_directory: apps/desktop-macos
+    exit_code: 0
+    result: 40_TESTS_IN_15_SUITES_PASSED
+  - command: CLANG_MODULE_CACHE_PATH=/private/tmp/planloop-desktop-clang-module-cache /Users/md/Library/Developer/Toolchains/swift-6.3.3-RELEASE.xctoolchain/usr/bin/swift build --package-path .
+    working_directory: apps/desktop-macos
+    exit_code: 0
+    result: DESKTOP_SOURCE_BUILD_PASS
+  - command: pinned_swift_foundation_urlsession_provider_discovery
+    working_directory: .
+    exit_code: 0
+    result: HTTP_200_AFTER_NETWORK_DELAY; 576_RESPONSE_BYTES
+  - command: git diff --check
+    working_directory: .
+    exit_code: 0
+    result: PASS
+  - command: security_find_generic_password_metadata_only
+    working_directory: .
+    exit_code: 0
+    result: EXISTING_DEVICE_KEYCHAIN_ITEMS_VISIBLE; OAUTH_TOKEN_NOT_READ
+
+boundary:
+  blocker: KEYCHAIN_RUNTIME_FAILURE_AFTER_PROVIDER_DISCOVERY
+  status_code: -128
+  classification: ERR_SEC_USER_CANCELED_OR_KEYCHAIN_RUNTIME_BOUNDARY
+  failing_component: KeychainStore.swift_or_macOS_keychain_runtime
+  approved_repair_scope_contains_failing_component: false
+  entitlement_change_required: NOT_DETERMINED
+  token_or_secret_disclosed: false
+  action: STOP
+
+non_interference:
+  mcp_modified: false
+  cloud_modified: false
+  database_modified: false
+  auth0_modified: false
+  cloudflare_modified: false
+  dns_modified: false
+  access_modified: false
+  git_mutation: false
+  parent_g1_resumed: false
+
+required_next_decision:
+  unique_gap: Human must resolve the existing Desktop Keychain runtime or approve a new narrowly scoped Keychain/entitlement diagnostic package.
+  parent_package_resume: NOT_AUTHORIZED_UNTIL_DESKTOP_AUTH0_AUTHORIZATION_PAGE_AND_TOKEN_PERSISTENCE_PASS
+  g1_closeout: PENDING
+
+group6_revalidation:
+  evidence_class: HISTORICAL_G1_EVIDENCE
+  current_acceptance: NOT_CLAIMED
+  current_goal_id: null
+  current_thread_id: null
+  current_head: null
+  historical_claims_preserved: true
+  revalidation_required_against_current_ancestry: true
+  note: >-
+    This artifact preserves its original G1 facts, identifiers, historical
+    HEAD references, outcomes, and blocker provenance. It is not current
+    Group6 acceptance evidence and does not assert a current Goal, thread,
+    HEAD, runtime, or PM decision.

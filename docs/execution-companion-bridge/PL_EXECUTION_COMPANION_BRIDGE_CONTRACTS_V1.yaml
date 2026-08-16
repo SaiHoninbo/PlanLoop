@@ -1,0 +1,51 @@
+artifact: PL_EXECUTION_COMPANION_BRIDGE_CONTRACTS_V1
+artifact_version: 1
+status: READY_FOR_PM_READONLY_ACCEPTANCE
+implementation_authorization: contract_and_fixture_only
+ownership:
+  control_plane:
+    owns: [governance, authority, state, directive_routing, evidence_verification]
+  execution_companion:
+    owns: [local_worktree_execution, typed_checks_tests_builds, runtime_probes, evidence_collection]
+  codex_app_server_adapter:
+    owns: [transport, opaque_thread_binding]
+    forbidden: [mcp_sdk_internals, arbitrary_shell, authority_grant, cloud_write, production_mutation]
+envelopes:
+  directive_request: [contractVersion, messageType, messageId, correlationId, idempotencyKey, issuedAt, expiresAt, timeoutMs, identity, directive, operationClass, allowedRelativePaths, expectedHead, requiredCapabilities, parameters]
+  execution_event: [eventId, parentRequestId, correlationId, idempotencyKey, issuedAt, expiresAt, executionRunId, sequence, leaseId, fencingToken, payloadDigest]
+  evidence_transport_projection:
+    g2_reference_required: true
+    cloud_owned_fields_not_caller_set: [receivedAt, verifiedAt, expiresAt]
+    raw_markdown_authority: false
+  writer_lease: [leaseId, ownerId, repositoryBindingId, executionRunId, scopeDigest, expectedHead, allowedRelativePaths, issuedAt, expiresAt, renewBy, epoch, fencingToken]
+  capability_hello: [supportedVersions, features, requiredFeatures, issuedAt, expiresAt]
+  thread_resume: [messageId, correlationId, bindingId, idempotencyKey, executionRunId, repositoryBindingId, expectedHead, authorityRevision, lastEventSequence, expiresAt, requestedAt]
+invariants:
+  strict_unknown_fields: true
+  typed_operation_classes: [CHECK, TEST, BUILD, RUNTIME_PROBE, EVIDENCE_COLLECTION]
+  arbitrary_shell: false
+  relative_paths_only: true
+  modern_mcp: FAIL_CLOSED_UNTIL_HOST_SUPPORT
+  single_repository_execution_run: inherited_from_frozen_g2
+  single_active_writer_lease: true
+  capability_local_and_peer_expiry_required: true
+  capability_negotiation_expiry: MIN_LOCAL_AND_PEER
+  event_expiry_before_issue_rejected: true
+  event_future_clock_skew_rejected: true
+  thread_bind_and_resume_revalidate_lease: true
+  thread_resume_cursor: EXACT_BINDING_CURSOR
+  evidence_collection_verification_status: UNVERIFIED_ONLY
+  evidence_collection_verifier_ids: EMPTY_ONLY
+  evidence_identity_binds_repository_head_payload: true
+  replay_comparison: CANONICAL_ENVELOPE_IDENTITY_DIGEST
+
+group6_handoff_revalidation:
+  evidence_class: HISTORICAL_COMPANION_CONTRACT
+  historical_contract_preserved: true
+  current_goal_id: 9c64dd6a-2c1c-490a-9953-e804b2037c9e
+  current_thread_id: 01a00962-8bf0-73a0-8dcd-04cb860dc67f
+  goal_identity_source: STORED_THREAD_GOALS_GOAL_ID
+  canonical_head: a9fb50ae9abe29e47e7f585c410a3080698777d0
+  current_acceptance: NOT_CLAIMED
+  sequential_handoff: REQUIRES_CURRENT_REVALIDATION
+  source_authority_fallback: FORBIDDEN

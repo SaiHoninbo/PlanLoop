@@ -1,0 +1,269 @@
+artifact: PL_CONTROL_PLANE_G1_A_INTERNAL_BETA_RUNTIME_AND_TUNNEL_RESOURCE_BOOTSTRAP_V1
+artifact_version: 1
+artifact_kind: FORMAL_SLICE_EXECUTION_EVIDENCE_ARTIFACT
+authorization_id: AUTH_PLANLOOP_A_INTERNAL_BETA_RUNTIME_TUNNEL_BOOTSTRAP_V1
+formal_slice_name: PL_CONTROL_PLANE_G1_A_INTERNAL_BETA_RUNTIME_AND_TUNNEL_RESOURCE_BOOTSTRAP_V1
+workchain: PLANLOOP_A
+goal_id: PL_CONTROL_PLANE_G1
+observed_at_utc: 2026-07-27T10:52:40Z
+
+result: PASS_PL_CONTROL_PLANE_G1_A_INTERNAL_BETA_RUNTIME_AND_TUNNEL_RESOURCE_BOOTSTRAP_V1
+required_stop_state: EXECUTION_COMPLETE_AWAITING_PM_READ_ONLY_ACCEPTANCE
+
+repo_identity:
+  canonical_path: /Users/md/Antigravity MD/PlanLoop
+  git_root: /Users/md/Antigravity MD/PlanLoop
+  remote: https://github.com/SaiHoninbo/PlanLoop.git
+  branch: main
+  pre_head: d44bdbe31ae993e011303abdd32de6a54af1a85c
+  post_head: d44bdbe31ae993e011303abdd32de6a54af1a85c
+  head_unchanged: true
+  index_before: EMPTY
+  index_after: EMPTY
+  staged_files: NONE
+
+baseline:
+  preexisting_dirty_manifest_count_before_evidence_write: 50
+  preexisting_dirty_manifest_digest_before_evidence_write: 248ab71b79f0746852ba762daa0e137724ab8977ad5c1171bd0de84103c0d221
+  dirty_baseline_interpretation: PREEXISTING_AND_OUTSIDE_THIS_SLICE
+  evidence_file_added_by_this_slice:
+    - docs/PL_CONTROL_PLANE_G1_A_INTERNAL_BETA_RUNTIME_AND_TUNNEL_RESOURCE_BOOTSTRAP_V1.yaml
+  source_snapshot_scope:
+    - apps/cloud/**
+    - apps/desktop-macos/**
+    - components/planloop-mcp/**
+    - packages/shared-contracts/**
+  source_snapshot_digest_before: cda3fe8391629ea1de709dd932184a775c7934505ee72197eb90b9f439c738a2
+  source_snapshot_digest_after: cda3fe8391629ea1de709dd932184a775c7934505ee72197eb90b9f439c738a2
+  source_hashes_unchanged: true
+  foundation_b_committed_file_count: 21
+  foundation_b_digest_before: 1321fa3e30a3f829b0a7b2fdbdfc52d02a354ae6c2d1c383a1f61dee33372910
+  foundation_b_digest_after: 1321fa3e30a3f829b0a7b2fdbdfc52d02a354ae6c2d1c383a1f61dee33372910
+  foundation_b_hashes_unchanged: true
+
+authorization_boundary:
+  allowed:
+    - disposable_local_postgresql_16
+    - existing_repo_migrations_0001_through_0007
+    - local_only_subject_hash_secret_generation
+    - 0600_local_runtime_environment_reference
+    - existing_compiled_cloud_runtime_on_127.0.0.1:8788
+    - exact_planloop_cloud_internal_beta_tunnel
+    - exact_planloop_cloud_beta_foodiebro_tech_route
+    - local_and_public_endpoint_verification
+    - this_evidence_artifact
+  forbidden_and_not_executed:
+    - production_database
+    - Zeabur
+    - Auth0
+    - MCP_127.0.0.1:8787
+    - other_dns_or_tunnels
+    - repo_source_schema_or_migration_modification
+    - dependency_install_or_upgrade
+    - service_install_launchd_or_keepalive
+    - stage_commit_push_merge
+    - deploy
+    - G2
+
+local_database:
+  container: planloop-cloud-internal-beta-db
+  image: postgres:16
+  bind: 127.0.0.1:55432->5432/tcp
+  database: planloop_cloud_internal_beta
+  persistence: disposable_local_container_only
+  container_status: UP
+  migration_command:
+    command: apps/cloud/node_modules/.bin/prisma migrate deploy --schema apps/cloud/prisma/schema.prisma
+    exit_code: 0
+  migration_readback:
+    command: docker exec planloop-cloud-internal-beta-db psql ... _prisma_migrations
+    exit_code: 0
+    finished_migration_count: 7
+    migration_names:
+      - 0001_identity_foundation
+      - 0002_identity_runtime_expand
+      - 0003_identity_runtime_enforce
+      - 0004_control_plane
+      - 0005_project_ref_authority_snapshot
+      - 0006_membership_device_authority
+      - 0007_membership_authority_fk_restrict
+  production_database_touched: false
+
+runtime:
+  compiled_entrypoint: apps/cloud/dist/server.js
+  compiled_entrypoint_present: true
+  start_mode: INLINE_LOCAL_FOREGROUND_LAUNCHER
+  listener: 127.0.0.1:8788
+  listener_pid_at_readback: 89914
+  service_install: false
+  launchd_or_keepalive: false
+  environment_reference: /private/tmp/planloop-cloud-internal-beta/runtime.env
+  environment_reference_mode: 0600
+  required_variables_present:
+    - NODE_ENV
+    - PORT
+    - DATABASE_URL
+    - SUBJECT_HASH_SECRET_V1
+  secret_content_output: false
+  local_healthz:
+    request: GET http://127.0.0.1:8788/healthz
+    http_status: 200
+  local_readyz:
+    request: GET http://127.0.0.1:8788/readyz
+    http_status: 200
+
+cloudflare:
+  account_id: d4bcede890031d7845c99228ece7ed53
+  account_context: Godphillipe87@gmail.com
+  tunnel_name: planloop-cloud-internal-beta
+  tunnel_id: 1aa5afa4-2d04-4a86-88da-8a1301fb85cb
+  tunnel_type: cloudflared
+  status: Healthy
+  active_replicas: 1
+  connector_id: 390ca6a2-7cf5-4b9b-a156-7b2317c52ac4
+  connector_hostname: BossdeMacBook-Air.local
+  connector_version: 2026.6.1
+  connector_architecture: darwin_arm64
+  connector_edge_locations:
+    - tpe01
+    - tpe06
+    - tpe06
+    - tpe01
+  connector_credential_reference: /private/tmp/planloop-cloud-internal-beta/d4-tunnel-token
+  connector_credential_reference_mode: 0600
+  connector_credential_content_output: false
+  connector_start_mode: MANUAL_FOREGROUND_ONLY
+  connector_service_install: false
+  remote_ingress:
+    hostname: planloop-cloud-beta.foodiebro.tech
+    service: http://127.0.0.1:8788
+    fallback: http_status:404
+  route_count: 1
+  wrong_or_redundant_connector_sessions_stopped: true
+
+dns_and_route:
+  zone: foodiebro.tech
+  hostname: planloop-cloud-beta.foodiebro.tech
+  record_type: CNAME
+  target: 1aa5afa4-2d04-4a86-88da-8a1301fb85cb.cfargotunnel.com
+  proxy_status: Proxied
+  route_type: Published application
+  route_service: http://127.0.0.1:8788
+  authoritative_a_answers:
+    - 172.67.145.22
+    - 104.21.63.91
+  dns_and_route_exact_match: true
+
+public_endpoint:
+  hostname_preserving_edge_readback: true
+  propagation_wait_performed: true
+  edge_104.21.63.91:
+    healthz_http_status: 200
+    readyz_http_status: 200
+  edge_172.67.145.22:
+    healthz_http_status: 200
+    readyz_http_status: 200
+  public_healthz: PASS
+  public_readyz: PASS
+
+verification_commands:
+  - command: npm --prefix apps/cloud run check
+    exit_code: 0
+  - command: npm --prefix apps/cloud test
+    exit_code: 0
+    test_files_passed: 12
+    test_files_skipped: 4
+    tests_passed: 58
+    tests_skipped: 48
+  - command: curl http://127.0.0.1:8788/healthz
+    http_status: 200
+  - command: curl http://127.0.0.1:8788/readyz
+    http_status: 200
+  - command: curl --resolve planloop-cloud-beta.foodiebro.tech:443:104.21.63.91 https://planloop-cloud-beta.foodiebro.tech/healthz
+    http_status: 200
+  - command: curl --resolve planloop-cloud-beta.foodiebro.tech:443:104.21.63.91 https://planloop-cloud-beta.foodiebro.tech/readyz
+    http_status: 200
+  - command: curl --resolve planloop-cloud-beta.foodiebro.tech:443:172.67.145.22 https://planloop-cloud-beta.foodiebro.tech/healthz
+    http_status: 200
+  - command: curl --resolve planloop-cloud-beta.foodiebro.tech:443:172.67.145.22 https://planloop-cloud-beta.foodiebro.tech/readyz
+    http_status: 200
+  - command: curl https://mcp.foodiebro.tech/health
+    http_status: 200
+  - command: curl https://mcp.foodiebro.tech/status
+    http_status: 200
+
+mcp_non_interference:
+  endpoint: https://mcp.foodiebro.tech
+  health_status: 200
+  status_status: 200
+  existing_listener_8787_touched: false
+  existing_connector_touched: false
+
+operations:
+  disposable_database_created: true
+  migrations_0001_through_0007_applied: true
+  local_secret_generated: true
+  local_runtime_environment_written: true
+  compiled_cloud_runtime_started: true
+  exact_cloudflare_tunnel_created_or_restored: true
+  exact_dns_record_or_route_bound: true
+  public_endpoint_verified: true
+  repo_source_modified: false
+  repo_schema_or_migration_modified: false
+  dependency_modified: false
+  production_operation: false
+  Zeabur_touched: false
+  Auth0_touched: false
+  MCP_8787_touched: false
+  other_dns_or_tunnel_touched: false
+  stage: false
+  commit: false
+  push: false
+  merge: false
+  deploy: false
+  G2_started: false
+
+credential_boundary:
+  credential_content_read_into_execution_context: true
+  credential_content_output: false
+  credential_content_committed: false
+  local_reference_only: true
+  sibling_mcp_credential_reused: false
+  subject_hash_secret_output: false
+
+stop_conditions:
+  triggered: []
+  not_triggered:
+    - TARGET_REPO_MISMATCH
+    - HEAD_BRANCH_REMOTE_MISMATCH
+    - PREEXISTING_STAGED_FILES
+    - FOUNDATION_B_HASH_DRIFT
+    - SOURCE_HASH_DRIFT
+    - MCP_SERVICE_REGRESSION
+    - PRODUCTION_RESOURCE_ACCESS
+    - FORBIDDEN_SCOPE_MUTATION
+    - G2_SCOPE_ENTRY
+    - DEPLOYMENT_REQUIRED
+
+remaining_risks:
+  - disposable_database_and_foreground_processes_are_local_session_resources
+  - runtime_and_connector_are_not_persistent_services
+  - no_commit_or_push_was_performed
+  - subsequent_stop_of_local_processes_will_make_the_public_beta_endpoint_unavailable
+
+execution_authority_state: COMPLETE_WITHIN_APPROVED_BOUNDED_SCOPE
+acceptance_state: READY_FOR_PM_READ_ONLY_ACCEPTANCE
+
+group6_revalidation:
+  evidence_class: HISTORICAL_G1_EVIDENCE
+  current_acceptance: NOT_CLAIMED
+  current_goal_id: null
+  current_thread_id: null
+  current_head: null
+  historical_claims_preserved: true
+  revalidation_required_against_current_ancestry: true
+  note: >-
+    This artifact preserves its original G1 facts, identifiers, historical
+    HEAD references, outcomes, and blocker provenance. It is not current
+    Group6 acceptance evidence and does not assert a current Goal, thread,
+    HEAD, runtime, or PM decision.

@@ -1,0 +1,174 @@
+artifact: PL_CONTROL_PLANE_G1_A_EXACT_CLOUD_ENDPOINT_RESTORATION_AND_VERIFICATION_V1
+artifact_version: 1
+artifact_kind: FORMAL_SLICE_EVIDENCE_ARTIFACT
+authorization_id: AUTH_PLANLOOP_A_EXACT_CLOUD_ENDPOINT_RESTORE_VERIFY_V1
+formal_slice_name: PL_CONTROL_PLANE_G1_A_EXACT_CLOUD_ENDPOINT_RESTORATION_AND_VERIFICATION_V1
+workchain: PLANLOOP_A
+goal_id: PL_CONTROL_PLANE_G1
+plan_version: PL_CONTROL_PLANE_G1_REPLACEMENT_MASTER_PLAN_V1
+observed_at_utc: 2026-07-27T16:53:10Z
+
+repo_identity:
+  canonical_path: /Users/md/Antigravity MD/PlanLoop
+  git_root: /Users/md/Antigravity MD/PlanLoop
+  remote: https://github.com/SaiHoninbo/PlanLoop.git
+  branch: main
+  pre_head: d44bdbe31ae993e011303abdd32de6a54af1a85c
+  post_head: d44bdbe31ae993e011303abdd32de6a54af1a85c
+  index_before: EMPTY
+  index_after: EMPTY
+
+baseline:
+  dirty_manifest_count_before_write: 51
+  dirty_manifest_digest_before_write: d94af0693a25fd9aba8c88eb19eb5fc4d3a3dabd27bdd8e2a4487b3989ae4f46
+  dirty_manifest_digest_after_write: 76afff61245941f1d7a96a92ef178fff91cd56b5e0446cd9172c79558826936a
+  a_scope_path: docs/PL_CONTROL_PLANE_G1_A_EXACT_CLOUD_ENDPOINT_RESTORATION_AND_VERIFICATION_V1.yaml
+  a_scope_digest_before: 4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945
+  a_scope_digest_after: d43d4c24c7eb58e0e90ff3c19973c7167ebc765a01c8a0b507c5a4fa6d91f488
+  a_scope_digest_algorithm: SHA256_CANONICAL_JSON_OF_SORTED_SCOPE_PATH_STATUS_MANIFEST_V1
+  workchain_b_committed_file_count: 21
+  workchain_b_digest_before: 1321fa3e30a3f829b0a7b2fdbdfc52d02a354ae6c2d1c383a1f61dee33372910
+  workchain_b_digest_after: 1321fa3e30a3f829b0a7b2fdbdfc52d02a354ae6c2d1c383a1f61dee33372910
+  workchain_b_hashes_unchanged: true
+  forbidden_repo_source_mutation: false
+
+endpoint_contract:
+  cloud_base_url: https://planloop-cloud-beta.foodiebro.tech
+  expected_origin: http://127.0.0.1:8788
+  expected_existing_tunnel: planloop-cloud-internal-beta
+  health_endpoint: GET /healthz
+  readiness_endpoint: GET /readyz
+
+endpoint:
+  dns_resolution:
+    dig_a: PASS
+    answers:
+      - 172.67.145.22
+      - 104.21.63.91
+    curl_default_resolver: FAILED_COULD_NOT_RESOLVE_HOST
+  tls_hostname_validation:
+    hostname_preserving_resolved_request: PASS_CERTIFICATE_VALIDATION
+    ssl_verify_result: 0
+  local_origin_health:
+    endpoint: http://127.0.0.1:8788/healthz
+    status: 000
+    result: NO_LISTENER
+  local_origin_ready:
+    endpoint: http://127.0.0.1:8788/readyz
+    status: 000
+    result: NO_LISTENER
+  public_healthz_first:
+    resolver_context: DEFAULT_CURL_RESOLVER
+    status: 000
+    result: DNS_RESOLUTION_FAILED
+  public_readyz_first:
+    resolver_context: DEFAULT_CURL_RESOLVER
+    status: 000
+    result: DNS_RESOLUTION_FAILED
+  public_healthz_second:
+    resolver_context: HOSTNAME_PRESERVING_EDGE_READBACK
+    status: 530
+    cloudflare_error: 1016
+    result: ORIGIN_DNS_ERROR
+  public_readyz_second:
+    resolver_context: HOSTNAME_PRESERVING_EDGE_READBACK
+    status: 530
+    cloudflare_error: 1016
+    result: ORIGIN_DNS_ERROR
+
+runtime:
+  compiled_cloud_runtime: apps/cloud/dist/server.js
+  compiled_cloud_runtime_present: true
+  local_listener_8788: ABSENT
+  required_environment_reference_names:
+    - DATABASE_URL
+    - SUBJECT_HASH_SECRET_V1
+  required_environment_reference_state: ABSENT
+  runtime_started: false
+  runtime_restarted: false
+  database_readiness_connection: NOT_ATTEMPTED
+
+route:
+  hostname: planloop-cloud-beta.foodiebro.tech
+  origin: http://127.0.0.1:8788
+  result: NOT_VERIFIED_CLOUDFLARE_1016
+  exact_tunnel_identity: planloop-cloud-internal-beta
+  exact_connector_metadata: NOT_AVAILABLE_ORIGIN_CERT_REFERENCE_ABSENT
+  exact_connector_credential_reference: NOT_FOUND_IN_ALLOWED_LOCAL_METADATA
+  existing_mcp_connector: PRESENT_BUT_OUT_OF_SCOPE
+  existing_mcp_connector_origin: http://127.0.0.1:8787
+
+mcp_foodiebro_service:
+  endpoint: https://mcp.foodiebro.tech
+  health_request: GET /health
+  health_status: 200
+  status_request: GET /status
+  status_status: 200
+  transport_request: GET /mcp
+  transport_status: 405
+  result: UNCHANGED_PASS
+
+operations:
+  cloud_runtime_started: false
+  cloud_runtime_restarted: false
+  connector_started: false
+  connector_restarted: false
+  dns_modified: false
+  route_modified: false
+  cloudflare_modified: false
+  deployment_executed: false
+  database_migration_executed: false
+  database_data_mutation: false
+  mcp_foodiebro_modified: false
+  stage: false
+  commit: false
+  push: false
+
+credential_boundary:
+  credential_content_read: false
+  credential_content_output: false
+  credential_content_written: false
+  new_credential_created: false
+  sibling_mcp_token_reference_used: false
+  reason_not_using_sibling_mcp_token: OUT_OF_SCOPE_MCP_CONNECTOR
+
+stop_conditions:
+  triggered:
+    - REQUIRED_CLOUD_RUNTIME_ENVIRONMENT_NOT_FOUND
+    - EXISTING_CONNECTOR_CREDENTIAL_REFERENCE_NOT_FOUND
+  not_triggered:
+    - TARGET_REPO_MISMATCH
+    - HEAD_BRANCH_REMOTE_MISMATCH
+    - PREEXISTING_STAGED_FILES
+    - WORKCHAIN_B_FOUNDATION_HASH_DRIFT
+    - WORKCHAIN_A_SOURCE_HASH_DRIFT
+    - MCP_FOODIEBRO_SERVICE_REGRESSION
+    - DATABASE_MIGRATION_OR_DATA_MUTATION_REQUIRED
+    - DNS_OR_ROUTE_MUTATION_REQUIRED
+    - NEW_TUNNEL_OR_DEPLOYMENT_REQUIRED
+    - SECRET_CONTENT_ACCESS_REQUIRED
+    - PRODUCTION_RISK_DISCOVERED
+    - SCOPE_EXPANSION_REQUIRED
+
+result: BLOCKED_A_EXACT_CLOUD_ENDPOINT_RESTORATION_AND_VERIFICATION_V1
+required_stop_state: STOPPED_BEFORE_RESTORATION
+unexecuted_operations:
+  - existing_cloud_runtime_start_or_restart
+  - exact_cloud_tunnel_connector_start_or_restart
+  - dual_public_success_readback
+  - desktop_cloud_mcp_authority_e2e
+  - g1_final_closeout
+
+group6_revalidation:
+  evidence_class: HISTORICAL_G1_EVIDENCE
+  current_acceptance: NOT_CLAIMED
+  current_goal_id: null
+  current_thread_id: null
+  current_head: null
+  historical_claims_preserved: true
+  revalidation_required_against_current_ancestry: true
+  note: >-
+    This artifact preserves its original G1 facts, identifiers, historical
+    HEAD references, outcomes, and blocker provenance. It is not current
+    Group6 acceptance evidence and does not assert a current Goal, thread,
+    HEAD, runtime, or PM decision.

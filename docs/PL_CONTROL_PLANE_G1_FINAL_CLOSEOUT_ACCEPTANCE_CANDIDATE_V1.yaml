@@ -1,0 +1,71 @@
+artifact: PL_CONTROL_PLANE_G1_FINAL_CLOSEOUT_ACCEPTANCE_CANDIDATE_V1
+artifact_version: 1
+artifact_kind: ACCEPTANCE_CANDIDATE
+result: BLOCKED_G1_MANAGED_MCP_RUNTIME_NOT_CONTROLLED
+secondary_stop_condition: FORBIDDEN_BASELINE_EXTERNAL_MUTATION_NON_BLOCKING
+formal_slice_name: PL_CONTROL_PLANE_G1_CANONICAL_LIVE_EVIDENCE_AND_FINAL_CLOSEOUT_V1
+authorization_id: AUTH_PLANLOOP_A_G1_CANONICAL_LIVE_CLOSEOUT_V1
+goal: PL_CONTROL_PLANE_G1
+plan: PL_CONTROL_PLANE_G1_REPLACEMENT_MASTER_PLAN_V1
+gate: PL_CONTROL_PLANE_G1_CLOSEOUT_GATE_V1
+acceptance_status: NOT_READY_FOR_PM_ACCEPTANCE
+observed_at_utc: 2026-07-28T17:15:44Z
+
+criteria_status:
+  source_identity_chain: PASS_A_SCOPE_CONTENT_ADDRESSED_SNAPSHOT
+  exact_internal_beta_endpoint: PASS
+  desktop_cloud_mcp_convergence: BLOCKED_MANAGED_MCP_NOT_CONTROLLED
+  web_gpt_oauth_positive: NOT_STARTED
+  negative_authority_matrix: NOT_STARTED
+  cleanup_and_revoke: NOT_STARTED
+  g2_or_deployment_claims: NONE
+
+blocking_evidence:
+  code: BLOCKED_G1_MANAGED_MCP_RUNTIME_NOT_CONTROLLED
+  endpoint: https://planloop-cloud-beta.foodiebro.tech
+  detail: Existing local and public MCP readbacks are readonly; public mcp.foodiebro.tech resolves to 8787 with MULTI_ROOT, local 8789 is readonly single-root, and no controlled_readonly listener or 8797 candidate is available. The required managed runtime cannot be inferred or substituted.
+  pre_a_scope_aggregate: 5fefe73d71e518ae2976161da9fca235d8412866ea14e223d3cccb58ca9dbf19
+  post_a_scope_aggregate: 5fefe73d71e518ae2976161da9fca235d8412866ea14e223d3cccb58ca9dbf19
+  pre_forbidden_baseline_aggregate: d1245a88d70c549a69264b6f8be1e5afdc8a656474c31b55724f6007608a418a
+  post_forbidden_baseline_aggregate: 6e265d8d1e29eb4de6a17351ef686bc070cf2e4304d6f0c4bd839873b322c027
+  cloud_base_url: https://planloop-cloud-beta.foodiebro.tech
+  mcp_connector_endpoint: https://mcp.foodiebro.tech/mcp
+  mcp_health_readback: HTTP_200_READONLY
+  mcp_status_readback: HTTP_200_READONLY
+  local_8797_listener: ABSENT
+  managed_controlled_mcp: NOT_AVAILABLE
+  endpoint_identity_reference: NOT_FOUND
+  mapping_references: NOT_FOUND
+  mcp_transport_readback: HTTP_405_EXPECTED_FOR_GET_WITHOUT_JSON_RPC
+  forbidden_baseline_external_mutation: RECORDED_NON_BLOCKING
+
+evidence_references:
+  primary: docs/PL_CONTROL_PLANE_G1_CANONICAL_LIVE_EVIDENCE_V1.yaml
+  source_manifest: /private/tmp/planloop-a-g1-closeout-v1/a-scope-path-manifest.txt
+  source_sha256_map: /private/tmp/planloop-a-g1-closeout-v1/a-scope-sha256-map.txt
+  forbidden_baseline_map: /private/tmp/planloop-a-g1-closeout-v1/forbidden-baseline-sha256-map.txt
+
+pm_handoff:
+  g1_final_closeout_acceptance: NOT_STARTED
+  required_next_evidence:
+    - exact_reachable_internal_beta_endpoint
+    - cloud_hostname_and_route_mapping
+    - desktop_enrollment_session_heartbeat
+    - cloud_authority_snapshot_live_readback
+    - mcp_exchange_and_introspection
+    - human_web_gpt_oauth_positive_and_negative_matrix
+  execution_resume: NOT_PERMITTED_UNTIL_MANAGED_CONTROLLED_MCP_RUNTIME_AVAILABLE
+
+group6_revalidation:
+  evidence_class: HISTORICAL_G1_EVIDENCE
+  current_acceptance: NOT_CLAIMED
+  current_goal_id: null
+  current_thread_id: null
+  current_head: null
+  historical_claims_preserved: true
+  revalidation_required_against_current_ancestry: true
+  note: >-
+    This artifact preserves its original G1 facts, identifiers, historical
+    HEAD references, outcomes, and blocker provenance. It is not current
+    Group6 acceptance evidence and does not assert a current Goal, thread,
+    HEAD, runtime, or PM decision.

@@ -6,8 +6,23 @@ authority: PL_CONTROL_PLANE_G1_REPLACEMENT_MASTER_PLAN_V1
 goal_id: PL_CONTROL_PLANE_G1
 plan_version: PL_CONTROL_PLANE_G1_REPLACEMENT_MASTER_PLAN_V1
 gate_id: PL_CONTROL_PLANE_G1_CLOSEOUT_GATE
-gate_status: NOT_STARTED
-result: PENDING
+gate_status: BLOCKED_PENDING_MANAGED_CONTROLLED_MCP_RUNTIME
+result: G1_NOT_ACCEPTED
+
+current_live_preflight:
+  observed_at_utc: 2026-07-28T17:15:44Z
+  repo_head: 9a597fa366e67536b54ce57d250a89c9215f92e9
+  index: EMPTY
+  exact_bundle_signature: PASS
+  cloud_health_ready: PASS_HTTP_200
+  desktop_authority_heartbeat_broker: PASS_BY_UI_READBACK
+  local_mcp_8787: readonly_MULTI_ROOT
+  local_mcp_8789: readonly_SINGLE_ROOT
+  local_mcp_8797: ABSENT
+  public_mcp: readonly_MULTI_ROOT_ON_8787
+  managed_controlled_mcp: NOT_AVAILABLE
+  stop_condition: MANAGED_MCP_NOT_USING_CONTROLLED_MODE
+  g1_acceptance: PENDING
 
 historical_reference:
   artifact: PL_CONTROL_PLANE_MASTER_PLAN_V1_4
@@ -188,3 +203,26 @@ authorization:
   commit: NOT_AUTHORIZED
   push: NOT_AUTHORIZED
   merge: NOT_AUTHORIZED
+
+group6_revalidation:
+  evidence_class: CURRENT_GOVERNANCE_RECONCILIATION
+  current_goal_id: 9c64dd6a-2c1c-490a-9953-e804b2037c9e
+  current_thread_id: 01a00962-8bf0-73a0-8dcd-04cb860dc67f
+  current_goal_identity_source: STORED_THREAD_GOALS_GOAL_ID
+  canonical:
+    path: /Users/boss/MD Codex/PlanLoop
+    branch: main
+    head: a9fb50ae9abe29e47e7f585c410a3080698777d0
+    tree: 443b3699e5b1d8f9efe7bbf5ff628e028313a54b
+  historical_source:
+    observed_head: 9a597fa366e67536b54ce57d250a89c9215f92e9
+    historical_result: G1_NOT_ACCEPTED
+    historical_gate_status: BLOCKED_PENDING_MANAGED_CONTROLLED_MCP_RUNTIME
+    preserved: true
+  ancestry_reconciliation:
+    group5_post_promotion_head: a9fb50ae9abe29e47e7f585c410a3080698777d0
+    historical_head_is_not_current_head: true
+    historical_result_is_not_current_acceptance: true
+  current_governance_status: HISTORICAL_G1_NOT_ACCEPTED_RECONCILED
+  current_group6_acceptance: NOT_CLAIMED
+  blocker_provenance_preserved: true

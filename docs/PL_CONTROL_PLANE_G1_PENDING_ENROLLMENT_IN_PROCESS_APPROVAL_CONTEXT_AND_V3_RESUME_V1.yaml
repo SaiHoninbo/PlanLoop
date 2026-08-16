@@ -1,0 +1,153 @@
+authorization_id: AUTH_PL_G1_PENDING_ENROLLMENT_IN_PROCESS_APPROVAL_CONTEXT_AND_V3_RESUME_V1
+slice: PL_CONTROL_PLANE_G1_PENDING_ENROLLMENT_IN_PROCESS_APPROVAL_CONTEXT_AND_V3_RESUME_V1
+goal: PL_CONTROL_PLANE_G1
+result: BLOCKED_G1_ENROLLMENT_RETRY_IDEMPOTENCY_LIFECYCLE_GAP
+execution_state: STOPPED_AFTER_READONLY_DB_DIAGNOSIS
+
+repo_identity:
+  canonical_path: "/Users/md/Antigravity MD/PlanLoop"
+  git_root: "/Users/md/Antigravity MD/PlanLoop"
+  remote: "https://github.com/SaiHoninbo/PlanLoop.git"
+  branch: main
+  head: 9a597fa366e67536b54ce57d250a89c9215f92e9
+  index: EMPTY
+  ancestor_reconciliation:
+    prior_baseline: f496d2fcbb01d8024f58e2ed1e5070d074b3615d
+    candidate_head_descends_from_prior_baseline: true
+  git_mutation: NONE
+
+authorized_scope:
+  source:
+    - apps/desktop-macos/Sources/PlanLoopDesktop/Services/DesktopIdentityLifecycleService.swift
+    - apps/desktop-macos/Sources/PlanLoopDesktop/Services/CloudDeviceClient.swift
+    - apps/desktop-macos/Sources/PlanLoopDesktop/Stores/DesktopStore.swift
+    - apps/desktop-macos/Sources/PlanLoopDesktop/Views/SettingsView.swift
+  tests:
+    - apps/desktop-macos/Tests/PlanLoopDesktopTests/DesktopIdentityLifecycleServiceTests.swift
+    - apps/desktop-macos/Tests/PlanLoopDesktopTests/CloudDeviceClientTests.swift
+  evidence:
+    - docs/PL_CONTROL_PLANE_G1_PENDING_ENROLLMENT_IN_PROCESS_APPROVAL_CONTEXT_AND_V3_RESUME_V1.yaml
+
+implemented_contract:
+  pending_context_storage: SAME_PROCESS_MEMORY_ONLY
+  context_fields: [access_token, request_id, device_id, configuration]
+  approval_action: EXPLICIT_HUMAN_WORKSPACE_OWNER_OR_ADMIN_BUTTON
+  approval_route: EXISTING_CLOUD_APPROVAL_ROUTE_ONCE
+  approval_retry: FORBIDDEN
+  keychain_reread: FORBIDDEN
+  browser_oauth_rerun: FORBIDDEN
+  token_request_id_output_or_persistence: FORBIDDEN
+  fail_closed_on_binding_status_or_http_mismatch: true
+  successful_path: APPROVAL_STATUS_SESSION_HEARTBEAT
+
+source_hashes_sha256:
+  apps/desktop-macos/Sources/PlanLoopDesktop/Services/DesktopIdentityLifecycleService.swift: 742bd5caa7e80a9d60517e20f548dd2a0f89dacd7c97c4199e9ea1a338e09449
+  apps/desktop-macos/Sources/PlanLoopDesktop/Services/CloudDeviceClient.swift: 375b3c2db19e253cabc4409c3214ee661feddf7c81ff41ae60e752cc93d7515e
+  apps/desktop-macos/Sources/PlanLoopDesktop/Stores/DesktopStore.swift: 541d97c3fb890b253cd053e595f536c74399e47cf50dfc7823b9e49b5868e562
+  apps/desktop-macos/Sources/PlanLoopDesktop/Views/SettingsView.swift: 5a5f75ad9153e5bbef7bef796339c9a84d263583a4355855787fd8fb37c727cb
+  apps/desktop-macos/Tests/PlanLoopDesktopTests/DesktopIdentityLifecycleServiceTests.swift: 23daa2393ca350c09b9cc09182a297a2e100d0fe64f61c4c9f6a949bf28372ea
+  apps/desktop-macos/Tests/PlanLoopDesktopTests/CloudDeviceClientTests.swift: 9e56e207bd634635780f9848594166763de0fd27dccfcf7a398a34aa4f6c5212
+
+verification:
+  full_desktop_tests:
+    command: "CLANG_MODULE_CACHE_PATH=/private/tmp/planloop-desktop-clang-module-cache swift test"
+    result: PASS
+    tests: 69
+    suites: 19
+    skipped_tests: 3
+    skipped_reason: "Cloud orchestration fixture environment variables unavailable"
+  swift_build:
+    command: "CLANG_MODULE_CACHE_PATH=/private/tmp/planloop-desktop-clang-module-cache swift build"
+    result: PASS
+    output_binary: apps/desktop-macos/.build/arm64-apple-macosx/debug/PlanLoopDesktop
+    output_binary_sha256: 81be268ae6777271fe46b215de678e00d978e5e2d933154ece3020de0ac660c8
+
+exact_bundle_provenance:
+  path: "apps/desktop-macos/dist/PlanLoop Desktop.app/Contents/MacOS/PlanLoopDesktop"
+  previous_live_bundle_sha256: f63920af42eb91daecaa0561539a438513cd8d5db6ecd63b411b3c994999d0e9
+  built_binary_sha256: 81be268ae6777271fe46b215de678e00d978e5e2d933154ece3020de0ac660c8
+  signed_bundle_sha256: d99cd6036fe3752e898eed324560f4537cac83ce5eac4125d41431d7d332e7d8
+  matches_unsigned_build: false
+  ad_hoc_signature: PASS
+  signature_verification: PASS
+  entitlements_preserved: true
+  running_process_observed: true
+  running_process_pid: 45378
+  running_process_executable_sha256: d99cd6036fe3752e898eed324560f4537cac83ce5eac4125d41431d7d332e7d8
+  running_process_matches_signed_bundle: true
+  bundle_replacement: PASS
+
+live_acceptance:
+  provider_discovery: PASS_HTTP_200
+  same_process_pending_context: CREATED
+  pending_context_fields: [access_token, request_id, device_id, configuration]
+  pending_context_storage: PRIVATE_PROCESS_MEMORY_ONLY
+  pending_context_values_output: FORBIDDEN
+  pending_approval_button: PRESENT
+  pending_approval_button_label: "核准此裝置 enrollment"
+  human_action_required: ONE_EXPLICIT_CLICK
+  pending_approval_button_in_new_binary: PASS
+  approval_route: CALLED_ONCE
+  approval_http_status: 409
+  approval_response_body: NOT_RECORDED
+  approval_409_root_cause_class: REQUEST_EXPIRED
+  approval_retry: FORBIDDEN
+  context_after_failure: CLEARED_FAIL_CLOSED
+  keychain: NOT_TOUCHED
+  browser_oauth: NOT_RERUN
+  session_heartbeat: NOT_RESUMED
+  v3_parent: PAUSED
+
+readonly_db_diagnosis:
+  result: PASS_REDACTED_DIAGNOSIS
+  candidate_count_last_15m: 0
+  request_status: PENDING
+  request_age_seconds_class: "ABOUT_18_HOURS"
+  request_expiry: EXPIRED
+  request_binding_match: true
+  device_exists: true
+  device_status: PENDING
+  device_binding_match: true
+  challenge_exists: true
+  challenge_state: EXPIRED_UNCONSUMED
+  challenge_binding_match: true
+  active_owner_admin_exists: true
+  active_owner_admin_count_class: ONE
+  identifiers_output: FORBIDDEN
+  database_mutation: NONE
+
+stop_condition:
+  code: BLOCKED_G1_ENROLLMENT_RETRY_IDEMPOTENCY_LIFECYCLE_GAP
+  reason: >-
+    Read-only internal-beta DB diagnosis proves the latest matching request is
+    still labeled PENDING but its request expiry has passed. Its matching
+    challenge also expired without being consumed. Device and organization,
+    workspace, and membership bindings match, and an active owner/admin exists.
+    The fixed Keychain idempotency key therefore cannot be safely retried by
+    simply creating another challenge or rerunning login; the package forbids
+    DB or Keychain mutation.
+  required_decision: >-
+    Authorize a separate bounded enrollment lifecycle recovery that preserves
+    the existing Keychain idempotency boundary, or otherwise provide a safe
+    recovery decision. No Desktop relaunch, approval retry, DB write, or
+    Keychain mutation was performed.
+
+forbidden_operations_confirmed:
+  keychain_item_change: NONE
+  browser_interaction: NONE
+  cloud_auth0_mcp_tunnel_dns_access_change: NONE
+  git_stage_commit_push_merge_deploy: NONE
+
+group6_revalidation:
+  evidence_class: HISTORICAL_G1_EVIDENCE
+  current_acceptance: NOT_CLAIMED
+  current_goal_id: null
+  current_thread_id: null
+  current_head: null
+  historical_claims_preserved: true
+  revalidation_required_against_current_ancestry: true
+  note: >-
+    This artifact preserves its original G1 facts, identifiers, historical
+    HEAD references, outcomes, and blocker provenance. It is not current
+    Group6 acceptance evidence and does not assert a current Goal, thread,
+    HEAD, runtime, or PM decision.

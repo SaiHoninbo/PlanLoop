@@ -1,0 +1,160 @@
+authorization_id: AUTH_PL_G1_DESKTOP_KEYCHAIN_OPERATION_LOCALIZATION_AND_REPAIR_V1
+slice: PL_CONTROL_PLANE_G1_DESKTOP_KEYCHAIN_OPERATION_LOCALIZATION_AND_REPAIR_V1
+result: BLOCKED_G1_DESKTOP_KEYCHAIN_EXACT_PREREQUISITE
+execution_state: STOPPED_AFTER_OPERATION_LOCALIZATION
+
+authority:
+  human_authority: GRANTED_BY_STANDING_DELEGATION
+  execution_authority: GRANTED_WITHIN_BOUNDED_SCOPE
+  approval_reconfirmation_required: false
+  allowed_source:
+    - apps/desktop-macos/Sources/PlanLoopDesktop/Services/KeychainStore.swift
+    - apps/desktop-macos/Sources/PlanLoopDesktop/Services/DeviceIdentityStore.swift
+    - apps/desktop-macos/Sources/PlanLoopDesktop/Services/DesktopIdentityLifecycleService.swift
+  allowed_tests:
+    - apps/desktop-macos/Tests/PlanLoopDesktopTests/KeychainStoreTests.swift
+    - apps/desktop-macos/Tests/PlanLoopDesktopTests/DeviceIdentityStoreTests.swift
+    - apps/desktop-macos/Tests/PlanLoopDesktopTests/DesktopIdentityLifecycleServiceTests.swift
+  allowed_evidence:
+    - docs/PL_CONTROL_PLANE_G1_DESKTOP_KEYCHAIN_OPERATION_LOCALIZATION_AND_REPAIR_V1.yaml
+  forbidden:
+    - read or output secret values
+    - delete pre-existing Keychain items
+    - bypass Keychain
+    - write credentials to files or UserDefaults
+    - change Keychain namespaces
+    - modify entitlements, Package.swift, or signing configuration
+    - modify Auth0, Cloud, MCP, Tunnel, DNS, or Access
+    - stage
+    - commit
+    - push
+    - merge
+    - deploy
+
+repo_identity:
+  canonical_path: /Users/md/Antigravity MD/PlanLoop
+  git_root: /Users/md/Antigravity MD/PlanLoop
+  remote: https://github.com/SaiHoninbo/PlanLoop.git
+  branch: main
+  head: d44bdbe31ae993e011303abdd32de6a54af1a85c
+  index_state: EMPTY_AT_PREFLIGHT
+  overlapping_writer: NOT_DETECTED
+  unrelated_dirty_baseline: PRESERVED
+
+k0_readonly_preflight:
+  binary:
+    path: /Users/md/Antigravity MD/PlanLoop/apps/desktop-macos/dist/PlanLoop Desktop.app/Contents/MacOS/PlanLoopDesktop
+    bundle_identifier: com.planloop.desktop
+    code_sign_identity: adhoc
+    team_identifier: NOT_SET
+    entitlements: NONE_REPORTED
+  login_keychain:
+    path: /Users/md/Library/Keychains/login.keychain-db
+    configuration_readback: no-timeout
+    secret_values_read: false
+  item_metadata:
+    - service: com.planloop.desktop.oauth
+      account: human-access-token-v1
+      metadata_present: true
+    - service: com.planloop.desktop.device
+      account: ed25519-signing-key-v1
+      metadata_present: true
+    - service: com.planloop.desktop.device
+      account: device-id-v1
+      metadata_present: true
+  keychain_ui_opened_by_codex: false
+  keychain_items_deleted: false
+
+k1_localization:
+  provider_discovery: PASS
+  oauth_authorization_attempt: REACHED_EXISTING_RUNTIME_FLOW
+  exact_failure:
+    operation: copy
+    service: com.planloop.desktop.device
+    account: device-id-v1
+    osstatus: -128
+    security_message: "User canceled the operation."
+  failure_stage: DeviceIdentityStore.deviceId_read
+  oauth_token_persistence_failure: NOT_PROVEN
+  signing_key_read_or_write_failure: NOT_REACHED
+  enrollment_idempotency_key_read_or_write_failure: NOT_REACHED
+  raw_value_or_token_recorded: false
+  entitlement_change_proven_required: false
+
+bounded_source_and_test_work:
+  changed_source:
+    - apps/desktop-macos/Sources/PlanLoopDesktop/Services/KeychainStore.swift
+  unchanged_allowed_source:
+    - apps/desktop-macos/Sources/PlanLoopDesktop/Services/DeviceIdentityStore.swift
+    - apps/desktop-macos/Sources/PlanLoopDesktop/Services/DesktopIdentityLifecycleService.swift
+  added_tests:
+    - apps/desktop-macos/Tests/PlanLoopDesktopTests/KeychainStoreTests.swift
+    - apps/desktop-macos/Tests/PlanLoopDesktopTests/DeviceIdentityStoreTests.swift
+  diagnostic_fields:
+    - operation
+    - service
+    - account
+    - osStatus
+    - redacted_security_message
+  repair_behavior:
+    update_not_found_then_add: covered
+    duplicate_add_race_retries_update: covered
+    user_canceled_fail_closed: covered
+    raw_values_in_error_or_log: prohibited_and_tested_absent
+
+verification:
+  swift_toolchain: /Users/md/Library/Developer/Toolchains/swift-6.3.3-RELEASE.xctoolchain
+  tests:
+    command: CLANG_MODULE_CACHE_PATH=/private/tmp/planloop-desktop-clang-module-cache /Users/md/Library/Developer/Toolchains/swift-6.3.3-RELEASE.xctoolchain/usr/bin/swift test --package-path .
+    working_directory: apps/desktop-macos
+    exit_code: 0
+    result: 48_TESTS_IN_17_SUITES_PASSED
+  build:
+    command: CLANG_MODULE_CACHE_PATH=/private/tmp/planloop-desktop-clang-module-cache /Users/md/Library/Developer/Toolchains/swift-6.3.3-RELEASE.xctoolchain/usr/bin/swift build --package-path .
+    working_directory: apps/desktop-macos
+    exit_code: 0
+    result: DESKTOP_SOURCE_BUILD_PASS
+  live_runtime:
+    rebuilt_binary_launched: true
+    provider_discovery: PASS
+    exact_keychain_failure: CONFIRMED_WITH_DIAGNOSTIC
+  git_diff_check: PASS
+
+stop_condition:
+  code: BLOCKED_G1_DESKTOP_KEYCHAIN_EXACT_PREREQUISITE
+  reason: Existing device-id Keychain copy returns errSecUserCanceled under the current Desktop runtime; this is not an approved add/update sequencing repair.
+  permitted_next_action: Human must resolve the existing device-id Keychain item interaction/ACL under the current signed Desktop runtime, without deleting the item or exposing its value.
+  forbidden_next_action: Codex must not change entitlements, signing, Keychain namespace, or delete/recreate the item in this slice.
+
+parent_package:
+  state: PAUSED
+  enrollment: NOT_REACHED
+  heartbeat: NOT_STARTED
+  session: NOT_STARTED
+  route_cutover: NOT_STARTED
+  web_gpt_e2e: NOT_STARTED
+  g1_closeout: PENDING
+
+non_interference:
+  mcp_modified: false
+  cloud_modified: false
+  database_modified: false
+  auth0_modified: false
+  cloudflare_modified: false
+  dns_modified: false
+  access_modified: false
+  git_mutation: false
+
+group6_revalidation:
+  evidence_class: HISTORICAL_G1_EVIDENCE
+  current_acceptance: NOT_CLAIMED
+  current_goal_id: null
+  current_thread_id: null
+  current_head: null
+  historical_claims_preserved: true
+  revalidation_required_against_current_ancestry: true
+  note: >-
+    This artifact preserves its original G1 facts, identifiers, historical
+    HEAD references, outcomes, and blocker provenance. It is not current
+    Group6 acceptance evidence and does not assert a current Goal, thread,
+    HEAD, runtime, or PM decision.

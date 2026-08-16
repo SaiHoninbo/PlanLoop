@@ -1,0 +1,124 @@
+artifact: PL_EXECUTION_COMPANION_BRIDGE_EXECUTION_EVIDENCE_V1
+artifact_version: 1
+goal_id: PL_EXECUTION_COMPANION_BRIDGE_CONTRACTS_V1
+status: READY_FOR_PM_RETRY
+writer:
+  worktree: /private/tmp/planloop-execution-companion-bridge-writer-v1
+  head: 38d324f69123d88758f214b5a3cfda2b4468d966
+  branch: detached
+  role: single_source_writer
+  status_digest: 05bd2c0f660cb40d853d8e320bf44d7e094fcc5c7e6e60fc958e4a6f4723f225
+  status_digest_method: git_status_porcelain_v1_untracked_all_sorted_sha256
+  status_digest_default_porcelain: 6ba5726ddcf77b3cf1147c300b85385823a0048631d564c9a96918818b0fb8ae
+capacity_probe:
+  requested_agents: 3
+  admitted_agents: 3
+  rejected_agents: 0
+  actual_execution_mode: MULTI_AGENT
+  agents:
+    - id: /root
+      role: coordinator_and_single_source_writer
+    - id: /root/bridge_architecture_reviewer
+      role: readonly_architecture_reviewer
+    - id: /root/bridge_contracts_reviewer
+      role: readonly_contract_reviewer_then_independent_verifier
+inherited_baseline:
+  canonical_head: 38d324f69123d88758f214b5a3cfda2b4468d966
+  paths:
+    - packages/shared-contracts/src/controlPlane.ts
+    - packages/shared-contracts/tests/contracts.test.ts
+  canonical_status_digest_before: e42f87d274c8767f5f966dcb4994d0e9203879011936dabd0a064516d8f8e85b
+  canonical_status_digest_after: e42f87d274c8767f5f966dcb4994d0e9203879011936dabd0a064516d8f8e85b
+  canonical_status_digest_default_porcelain: ee160407e0420d26ed12dd4d71504be9151904537750fb446ae7a531d52d0935
+goal_changed_paths:
+  - packages/shared-contracts/src/executionCompanionBridge.ts
+  - packages/shared-contracts/src/index.ts
+  - packages/shared-contracts/tests/executionCompanionBridge.test.ts
+  - tools/execution-companion-bridge-fixture/adapter.mjs
+  - tools/execution-companion-bridge-fixture/adapter.test.mjs
+  - docs/execution-companion-bridge/PL_EXECUTION_COMPANION_BRIDGE_CONTRACTS_V1.md
+  - docs/execution-companion-bridge/PL_EXECUTION_COMPANION_BRIDGE_CONTRACTS_V1.yaml
+  - docs/execution-companion-bridge/PL_EXECUTION_COMPANION_BRIDGE_TEST_PLAN_V1.yaml
+  - docs/execution-companion-bridge/PL_EXECUTION_COMPANION_BRIDGE_EXECUTION_EVIDENCE_V1.yaml
+  - docs/execution-companion-bridge/PL_EXECUTION_COMPANION_BRIDGE_PM_READBACK_V1.yaml
+  - docs/execution-companion-bridge/PL_EXECUTION_COMPANION_BRIDGE_VERIFIER_REPORT_V1.md
+changed_files_sha256_at_capture:
+  packages/shared-contracts/src/executionCompanionBridge.ts: bf9f717167fc30ad4c445740e401618025b73e37cbf5942f096343e893554bf1
+  packages/shared-contracts/src/index.ts: 4b25a93d32ce9c9ea8dddb5e1660a87c651374b2534682c0923bf2bdc3a1ee0e
+  packages/shared-contracts/tests/executionCompanionBridge.test.ts: 7f721f748181f710a10dbed26de56ff6cad4d9cecdf8baf8686f2f01b5447e9d
+  tools/execution-companion-bridge-fixture/adapter.mjs: 208f81043a2550c03ddf066f86b22a2df85a67feb6b20c587257b865127f8a8d
+  tools/execution-companion-bridge-fixture/adapter.test.mjs: 192d435661111da55f6e9f7d460f9aed4bb066c34b4349e83b1ba66341b151e4
+  docs/execution-companion-bridge/PL_EXECUTION_COMPANION_BRIDGE_CONTRACTS_V1.md: ec9d17f6955daea76e2ea53739b65d39b9424bb40ed855c8c1d19c8bc619117f
+  docs/execution-companion-bridge/PL_EXECUTION_COMPANION_BRIDGE_CONTRACTS_V1.yaml: 4e7bbce0a0498c8a8790d7100030de52ea6f8da8657990149a98b2253d21f00d
+  docs/execution-companion-bridge/PL_EXECUTION_COMPANION_BRIDGE_TEST_PLAN_V1.yaml: f71d1a42572c288f298a496edb3a1e6bb962571339071e35fcab5455ecb16e75
+  docs/execution-companion-bridge/PL_EXECUTION_COMPANION_BRIDGE_PM_READBACK_V1.yaml: d2ced0031e64516f4a704bc7701dd4ae889639a94c9121da8ff81f7bd54ee897
+  docs/execution-companion-bridge/PL_EXECUTION_COMPANION_BRIDGE_VERIFIER_REPORT_V1.md: 5a08592302ef91c872cc4916d30f06587b7f573dcba3996fb84f1f1da33fc912
+  evidence_artifact_self_hash: verifier_recomputes_after_readback_to_avoid_circular_digest
+package_identity:
+  packages/shared-contracts/package.json: 6bb419a25e77b072da6bbc79619c234c7e182de745b60c5d293cf0157fa64e86
+  packages/shared-contracts/package-lock.json: 16365537365ead32cb72f0b9889cfeab5127a6ee9ffc1512f1fc1813399f93ed
+head_identity:
+  expectedHead_accepts_git_commit_or_sha256: true
+commands:
+  - command: npm --prefix packages/shared-contracts run check
+    exit_code: 0
+    result: PASS
+  - command: npm --prefix packages/shared-contracts run build
+    exit_code: 0
+    result: PASS
+  - command: npm --prefix packages/shared-contracts test
+    exit_code: 0
+    result: 3_test_files_19_pass
+  - command: node --test tools/execution-companion-bridge-fixture/adapter.test.mjs
+    exit_code: 0
+    result: 6_pass_0_fail
+  - command: git diff --check
+    exit_code: 0
+    result: PASS
+environment_recovery:
+  transient_failure: build_output_ENOSPC_on_first_final_attempt
+  recovery: removed_only_ignored_rebuildable_packages/shared-contracts/dist_and_rebuilt
+  final_build_result: PASS
+independent_verifier:
+  identity: /root/bridge_contracts_reviewer
+  mode: readonly
+  findings: post_repair_source_contract_fixture_docs_scope_pass
+  repair_result: none_required
+  final_result: PASS_POST_REPAIR
+repair:
+  type: contract_fail_closed_gap_repair
+  findings_resolved:
+    - CAPABILITY_LOCAL_EXPIRY_NOT_ENFORCED
+    - EXECUTION_EVENT_INVALID_TIME_WINDOW_ACCEPTED
+    - THREAD_RESUME_LEASE_AND_CURSOR_NOT_FAIL_CLOSED
+    - G2_EVIDENCE_IDENTITY_NOT_FULLY_BOUND
+    - CALLER_CAN_SELF_ASSERT_EVIDENCE_VERIFICATION
+    - REPLAY_CONFLICT_COMPARISON_INCOMPLETE
+  source_implementation_preserved: true
+  contract_fail_closed_gaps_resolved: true
+canonical_and_forbidden_operations:
+  canonical_worktree_modified: false
+  tracked_files_modified_in_canonical: false
+  staged: false
+  commit: false
+  push: false
+  merge: false
+  deploy: false
+  dependency_or_lockfile_mutation: false
+  production_runtime_mutation: false
+  cloudflare_dns_access_connector_mutation: false
+  secret_operation: false
+
+group6_handoff_revalidation:
+  evidence_class: HISTORICAL_EXECUTION_EVIDENCE
+  original_writer_and_head_preserved: true
+  historical_goal_id: PL_EXECUTION_COMPANION_BRIDGE_CONTRACTS_V1
+  current_goal_id: 9c64dd6a-2c1c-490a-9953-e804b2037c9e
+  current_thread_id: 01a00962-8bf0-73a0-8dcd-04cb860dc67f
+  goal_identity_source: STORED_THREAD_GOALS_GOAL_ID
+  current_canonical_head: a9fb50ae9abe29e47e7f585c410a3080698777d0
+  historical_head_is_not_current_head: true
+  current_acceptance: NOT_CLAIMED
+  handoff_status: BLOCKED_PRESERVED_AWAITING_SEQUENTIAL_HANDOFF_REVALIDATION
+  pm_or_verifier_provenance_rewritten: false
+  source_authority_fallback: FORBIDDEN

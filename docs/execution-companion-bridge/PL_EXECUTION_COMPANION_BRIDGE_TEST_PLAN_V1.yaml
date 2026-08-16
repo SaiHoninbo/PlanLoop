@@ -1,0 +1,40 @@
+artifact: PL_EXECUTION_COMPANION_BRIDGE_TEST_PLAN_V1
+artifact_version: 1
+scope:
+  package: packages/shared-contracts
+  fixture: tools/execution-companion-bridge-fixture
+cases:
+  - strict_directive_and_unknown_field_rejection
+  - timeout_expiry_and_relative_path_rejection
+  - deterministic_payload_digest_and_idempotency_conflict
+  - writer_lease_expiry_and_fencing
+  - symmetric_capability_negotiation_and_fail_closed_downgrade
+  - expired_local_peer_capabilities_and_minimum_negotiation_expiry
+  - append_only_event_duplicate_and_sequence_gap
+  - event_invalid_window_and_future_clock_skew_rejection
+  - event_canonical_replay_conflict_despite_reused_payload_digest
+  - g2_evidence_identity_mapping_and_redacted_command_metadata
+  - g2_repository_head_payload_binding
+  - collection_lane_unverified_empty_verifier_ids
+  - evidence_canonical_identity_duplicate_conflict
+  - thread_binding_resume_identity_and_expiry
+  - thread_lease_revalidation_and_exact_cursor
+  - nested_secret_and_arbitrary_shell_rejection
+  - disposable_adapter_has_no_mcp_network_shell_or_production_side_effect
+required_commands:
+  - npm --prefix packages/shared-contracts run check
+  - npm --prefix packages/shared-contracts run build
+  - npm --prefix packages/shared-contracts test
+  - node --test tools/execution-companion-bridge-fixture/adapter.test.mjs
+  - git diff --check
+
+group6_handoff_revalidation:
+  evidence_class: HISTORICAL_TEST_PLAN
+  historical_scope_preserved: true
+  current_goal_id: 9c64dd6a-2c1c-490a-9953-e804b2037c9e
+  current_thread_id: 01a00962-8bf0-73a0-8dcd-04cb860dc67f
+  goal_identity_source: STORED_THREAD_GOALS_GOAL_ID
+  current_canonical_head: a9fb50ae9abe29e47e7f585c410a3080698777d0
+  current_execution_result: NOT_RUN_BY_GROUP6_DOCUMENTATION_SCOPE
+  current_acceptance: NOT_CLAIMED
+  sequential_handoff: REQUIRES_CURRENT_REVALIDATION

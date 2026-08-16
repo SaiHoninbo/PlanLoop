@@ -1,0 +1,357 @@
+artifact_version: 1
+artifact_kind: FORMAL_SLICE_ACCEPTANCE_ARTIFACT
+artifact_sha256: 71d7fc5ee423c86f4095a256e38d48abfd4d58b4575a54589243287438a6509c
+artifact_digest_method: SHA256_WITH_ARTIFACT_SHA256_FIELD_NULL
+
+result: BLOCKED_G1_MANAGED_MCP_RUNTIME_NOT_CONTROLLED
+formal_slice_acceptance: NOT_PASSED
+formal_slice_name: PL_CONTROL_PLANE_G1_WEB_GPT_DEVICE_BOUND_ACCESS_OAUTH_TRANSPORT_V1
+authorization_id: G1_WEB_GPT_DEVICE_BOUND_ACCESS_OAUTH_TRANSPORT_IMPLEMENTATION_V1
+goal_id: PL_CONTROL_PLANE_G1
+plan_version: PL_CONTROL_PLANE_G1_REPLACEMENT_MASTER_PLAN_V1
+execution_profile_id: GPL_MA_ACCELERATED_DAG_V1
+
+policy:
+  policy_candidate: DEVICE_BOUND_CLOUDFLARE_ACCESS_OAUTH_ADAPTER
+  principal_identity: ACCESS_ISSUER_SUBJECT_CANONICAL
+  email_is_authority: false
+  authority_source: CLOUD
+  endpoint_identity_alone_is_authority: false
+  raw_oauth_token_enters_planloop_runtime: false
+  central_multi_device_gateway: FORBIDDEN
+
+authority:
+  human_authority: GRANTED_IN_ATTACHMENT
+  execution_authority: CONSUMED_WITHIN_APPROVED_SCOPE
+  external_cloudflare_or_chatgpt_authority: NOT_GRANTED
+  production_database_authority: NOT_GRANTED
+  git_mutation_authority: NOT_GRANTED
+
+repo_identity:
+  canonical_path: /Users/md/Antigravity MD/PlanLoop
+  branch: main
+  head: 9a597fa366e67536b54ce57d250a89c9215f92e9
+  remote: https://github.com/SaiHoninbo/PlanLoop.git
+  pre_execution_git_status: EXPECTED_UNTRACKED_IMMUTABLE_FREEZE_ARTIFACT_ONLY
+  post_execution_allowed_path_diff: SOURCE_AND_TEST_CHANGES_WITHIN_APPROVED_SCOPE
+  forbidden_scope_changes: NONE_OBSERVED
+  freeze_artifact:
+    path: docs/PL_CONTROL_PLANE_G1_WEB_GPT_DEVICE_BOUND_ACCESS_OAUTH_TRANSPORT_V1.yaml
+    immutable: true
+    sha256: ab10cb8479b72766a40e28df6960ab53d1e6a4dc5f66260c2aa3b2f0847cc604
+  linked_worktree:
+    path: /private/tmp/planloop-s2b-clean.OxwuMj
+    head: 75aea88b54135637866b62606ee49b3f47570698
+    status: DETACHED_REFERENCE_ONLY
+
+scope_manifest:
+  changed_files:
+    - apps/cloud/src/app.ts
+    - apps/cloud/src/controlPlaneService.ts
+    - apps/cloud/src/deviceService.ts
+    - apps/cloud/src/providerBinding.ts
+    - apps/cloud/src/stores/prismaControlPlaneStore.ts
+    - apps/cloud/src/stores/prismaDeviceStore.ts
+    - apps/cloud/tests/apiContract.test.ts
+    - apps/cloud/tests/controlPlane.test.ts
+    - apps/cloud/tests/providerBinding.test.ts
+    - components/planloop-mcp/src/config.ts
+    - components/planloop-mcp/src/controlPlaneClient.ts
+    - components/planloop-mcp/src/controlledAuthority.ts
+    - components/planloop-mcp/src/index.ts
+    - components/planloop-mcp/tests/controlPlaneClient.test.ts
+    - components/planloop-mcp/tests/controlledAuthority.test.ts
+    - packages/shared-contracts/src/controlPlane.ts
+    - packages/shared-contracts/tests/contracts.test.ts
+    - docs/PL_CONTROL_PLANE_G1_WEB_GPT_DEVICE_BOUND_ACCESS_OAUTH_TRANSPORT_V1_ACCEPTANCE.yaml
+  untouched_immutable_files:
+    - docs/PL_CONTROL_PLANE_G1_WEB_GPT_DEVICE_BOUND_ACCESS_OAUTH_TRANSPORT_V1.yaml
+    - apps/cloud/prisma/schema.prisma
+    - apps/cloud/prisma/migrations/0001_identity_foundation/migration.sql
+    - apps/cloud/prisma/migrations/0002_identity_runtime_expand/migration.sql
+    - apps/cloud/prisma/migrations/0003_identity_runtime_enforce/migration.sql
+    - apps/cloud/prisma/migrations/0004_control_plane/migration.sql
+    - apps/cloud/prisma/migrations/0005_project_ref_authority_snapshot/migration.sql
+    - apps/cloud/prisma/migrations/0006_membership_device_authority/migration.sql
+    - apps/cloud/prisma/migrations/0007_membership_authority_fk_restrict/migration.sql
+  package_metadata_changed: false
+  dependency_downloaded: false
+
+allowed_path_preimage_hashes:
+  apps/cloud/src/app.ts: ab254f8a0fff2220f1a02f2cef35b3c13923da6e267a865da9acb339772a49d5
+  apps/cloud/src/controlPlaneService.ts: 1d672bc83ab0f05f86803c8b4ab592a9348c6c3b91377130559dd2ff389ed344
+  apps/cloud/src/deviceService.ts: 320b50d2e9539156e6b18c5814cc9686aa8aea209974e52a7384ace96a5b4b31
+  apps/cloud/src/providerBinding.ts: 2b60b30d77dd90399ea19779fbeaf95899327edf19b95e21838f8fd95ab5a0a8
+  apps/cloud/src/stores/prismaControlPlaneStore.ts: ce930da85bb0e831674c7a9fbc26d9870195c2064d1b74f6fe5552b4dda94a2c
+  apps/cloud/src/stores/prismaDeviceStore.ts: ae34039571289e1271c3e7052abf35248337d02c83d07b7d8560337decc3e92c
+  apps/cloud/tests/apiContract.test.ts: 9ef22430649523d4332241d0e1ba61f3432f13cd97f28ec0e7995387560f766d
+  apps/cloud/tests/controlPlane.test.ts: 66a32b476510e7f4d41c4beb808c81f71097e9ffbb4cfde3931ce8d2a43a5205
+  apps/cloud/tests/providerBinding.test.ts: 8dec9eee7f51715a19e152da30ae5d60fc1a97c4b9103adfbbcdc53635fec4c6
+  components/planloop-mcp/src/config.ts: 8fedaa4e3105af7f7b5894eb8e447a8a704e3767d5c3a9c8561e06f62710bed9
+  components/planloop-mcp/src/controlPlaneClient.ts: 0e191306be55eb1c8481e939cb755f0aff591ee748a467afb269628e2759fa3d
+  components/planloop-mcp/src/controlledAuthority.ts: 5f604d12fc64bf71d70926ac1debf1faddb60f5b00a7b59e6572788201062a90
+  components/planloop-mcp/src/index.ts: 99e6da35bab1cb73805b0f943d8682e09f0d5d6058d57801eeda613728d6f4e9
+  components/planloop-mcp/tests/controlPlaneClient.test.ts: 3bc3b4f53840db4a3d550e1b43a2c974eea71283fa027aed9dc20bf241523711
+  components/planloop-mcp/tests/controlledAuthority.test.ts: f99ba62df20b375577b7fa48581cec22594fe7f4b26820035839fd5308c62898
+  packages/shared-contracts/src/controlPlane.ts: 578e4aa71b011d9a9847012348f9c13037c198fe5712c332a0387e547d76ab50
+  packages/shared-contracts/tests/contracts.test.ts: 416f7956ae83a0e037c9dd55bbd6730a51f7f083c1a50b39378c5719e6bd5493
+
+changed_file_hashes:
+  apps/cloud/src/app.ts: 4cc7cbece2a5744d38862a1ed3b1f07f1193ff05ba00d3a93523514890875563
+  apps/cloud/src/controlPlaneService.ts: a27612c26c97914141a73fba7a07995d65b65a8c395dbf3e42f0d60665de5ac8
+  apps/cloud/src/deviceService.ts: 28bfb4567d4da103e1e8c59edeb70d2ac9436f3a913da4edd92f9815f97a4e55
+  apps/cloud/src/providerBinding.ts: b1ccc5d8fa7924da6fa8cba7efc97c55203df850bdb9762d591e5af50cb04c04
+  apps/cloud/src/stores/prismaControlPlaneStore.ts: f6785138e7bdbd15b2a49609958f9b5f6ca8ca3e02fb7a01af7fffaeb14375df
+  apps/cloud/src/stores/prismaDeviceStore.ts: 8b71acc4de0d5c8692f22d137c08c26f84e381b3aa5f56da38f5694643033303
+  apps/cloud/tests/apiContract.test.ts: 340d266f8a3b3beb0b03a70f2c28c6b0dc5b89b2524b08caac5c2bc75fd29a20
+  apps/cloud/tests/controlPlane.test.ts: 6e490fa26e5d8cea12a813c6c169a1f718ee0f033ce346956c43be0aa4328bc4
+  apps/cloud/tests/providerBinding.test.ts: 5fbf362bb5936269f02618e820710a3460c0ba7d2e6c4f6ec2364d42d2d6ed17
+  components/planloop-mcp/src/config.ts: 5c90d48db3bd3f1c9c1ba1d252381e3b5885d10a1485f016c4af7667436ea6a0
+  components/planloop-mcp/src/controlPlaneClient.ts: 695ff74a75e248d6a424ead07a749306ecc3a90ede6c4a035ba1aa2832b5422d
+  components/planloop-mcp/src/controlledAuthority.ts: b9d71dd71c88ab41bba8852812eedcce3abd0ef59f0553afdf773f2f0f760df8
+  components/planloop-mcp/src/index.ts: 34d8d3a1a3f81a99f33b859c3b15dbb3366006bb029e03153a91b99de314c034
+  components/planloop-mcp/tests/controlPlaneClient.test.ts: 3271aff3d4c78166236c15cbf5f59ff575cb34fd5d3810b0c125d06034cb81f0
+  components/planloop-mcp/tests/controlledAuthority.test.ts: 6ed90216208eea68bf73571396f63e31852e347efb54830ae9b9011db5f3bb0c
+  packages/shared-contracts/src/controlPlane.ts: 3f2d38ac323aa5d93ce1e7421bb12ca4e6941f6f24c53f91d13905b01f90ae68
+  packages/shared-contracts/tests/contracts.test.ts: 258c1678571249b13d430ad5def9c0a7f9b3dbf6949abff188abfecfb03cbe02
+
+aggregate_digest:
+  algorithm: SHA256
+  input: SORTED_SHA256SUM_LINES_FOR_CHANGED_SOURCE_AND_TEST_FILES_ONLY
+  value: ca16e64217ccad4f99402257afe59f86571bd39a6d56c9ecfd564de4582c8d0b
+
+implementation_summary:
+  shared_contracts:
+    result: PASS
+    details:
+      - strict versioned exchange request and response parsers
+      - opaque endpoint identity and capability response validation
+  cloud:
+    result: PASS_LOCAL
+    details:
+      - Cf-Access-Jwt-Assertion ingress extraction
+      - Cloudflare issuer, audience, signature, time, subject, and application token type validation through provider binding
+      - issuer plus subject membership resolution; email is not authority
+      - endpoint identity to exactly one active device
+      - device, membership, workspace, repository, goal, and exactly one active session binding
+      - short-lived readonly capability exchange without returning raw claims
+  mcp:
+    result: PASS_LOCAL
+    details:
+      - managed access-exchange mode requires HTTPS and endpoint identity
+      - assertion is exchanged before capability introspection
+      - legacy capability bearer is rejected in managed access-exchange mode
+      - assertion and capability failures are redacted
+
+agent_execution:
+  coordinator_id: CODEX_CURRENT_TASK_COORDINATOR
+  reviewer_agent_ids:
+    - 019f8e2a-80f0-7d43-abc6-8bb60b80fd4e
+    - 019f8e2a-83ed-7e50-acdb-474dd3c3e04f
+    - 019f8e2a-8200-7223-8590-70f458d1e8ac
+    - 019f8e2a-87e7-7291-beb7-b89e5583a0c6
+  capacity_probe:
+    agent_id: 019f8e28-b659-7be0-ab6d-a702c2a8225f
+    result: NO_CALLABLE_THREAD_CAPACITY_PROBE
+  actual_topology:
+    requested: PARALLEL_READ_REVIEWERS_DISJOINT_SOURCE_WRITERS_SERIAL_CONVERGENCE
+    admitted_reviewers: 4
+    peak_reviewer_concurrency: 4
+    source_writer_topology: COORDINATOR_HYBRID_SINGLE_WRITER
+    execution_mode: HYBRID
+    acceleration_claim: NOT_CLAIMED_FULL_DAG
+  per_agent_result:
+    R1_OPENAI_CLOUDFLARE_PLATFORM_CONTRACT: PASS_REVIEW
+    R2_CLOUD_IDENTITY_ENDPOINT_SESSION_AUTHORITY: PASS_REVIEW
+    R3_MCP_ASSERTION_TRANSPORT_AND_REDACTION: PASS_REVIEW
+    R4_ACCEPTANCE_MATRIX_EXTERNAL_EVIDENCE_CLEANUP: PASS_REVIEW
+    coordinator_source_writer: PASS_LOCAL_IMPLEMENTATION
+    coordinator_acceptance_writer: BLOCKED_PENDING_HUMAN_LIVE_EVIDENCE
+
+commands:
+  - exact_command: npm run check
+    working_directory: packages/shared-contracts
+    exit_code: 0
+    summarized_output: TypeScript check passed.
+  - exact_command: npm run test -- --run
+    working_directory: packages/shared-contracts
+    exit_code: 0
+    summarized_output: 2 files, 11 tests passed.
+  - exact_command: npm run check
+    working_directory: apps/cloud
+    exit_code: 0
+    summarized_output: Cloud TypeScript check passed.
+  - exact_command: npm run build
+    working_directory: apps/cloud
+    exit_code: 0
+    summarized_output: Cloud production build passed.
+  - exact_command: npm run test -- --run
+    working_directory: apps/cloud
+    exit_code: 0
+    summarized_output: 12 files passed, 58 tests passed; 4 database-gated files skipped with 48 tests.
+  - exact_command: colima start --runtime docker
+    working_directory: /Users/md/Antigravity MD/PlanLoop
+    exit_code: 0
+    summarized_output: Existing local Colima profile started; no image download was required.
+  - exact_command: docker run --detach --name planloop-g1-pg-20260723 --tmpfs /var/lib/postgresql/data:rw,size=1g --env POSTGRES_USER=planloop --env POSTGRES_PASSWORD=planloop_disposable_password --env POSTGRES_DB=planloop_disposable --publish 127.0.0.1:55432:5432 postgres:16-alpine
+    working_directory: /Users/md/Antigravity MD/PlanLoop
+    exit_code: 0
+    summarized_output: Disposable PostgreSQL container a4a8103e252f created on localhost:55432 with tmpfs-only data storage.
+  - exact_command: env DATABASE_URL=postgresql://planloop:planloop_disposable_password@127.0.0.1:55432/planloop_disposable npm run prisma:migrate:deploy
+    working_directory: apps/cloud
+    exit_code: 0
+    summarized_output: Migrations 0001 through 0007 applied successfully.
+  - exact_command: docker exec planloop-g1-pg-20260723 psql -U planloop -d planloop_disposable -Atc "SELECT migration_name || '|' || COALESCE(finished_at::text,'') FROM _prisma_migrations ORDER BY finished_at;"
+    working_directory: /Users/md/Antigravity MD/PlanLoop
+    exit_code: 0
+    summarized_output: Seven finished migration rows returned; final FK readback was RESTRICT for both Membership composite FKs.
+  - exact_command: env DATABASE_URL=postgresql://planloop:planloop_disposable_password@127.0.0.1:55432/planloop_disposable TEST_DATABASE_URL=postgresql://planloop:planloop_disposable_password@127.0.0.1:55432/planloop_disposable npm run test:integration
+    working_directory: apps/cloud
+    exit_code: 0
+    summarized_output: 4 files, 49 tests passed.
+  - exact_command: env DATABASE_URL=postgresql://planloop:planloop_disposable_password@127.0.0.1:55432/planloop_disposable TEST_DATABASE_URL=postgresql://planloop:planloop_disposable_password@127.0.0.1:55432/planloop_disposable npm run test -- --run
+    working_directory: apps/cloud
+    exit_code: 0
+    summarized_output: 15 files passed, 105 tests passed, 1 existing external cross-lane fixture skipped.
+  - exact_command: docker rm --force planloop-g1-pg-20260723
+    working_directory: /Users/md/Antigravity MD/PlanLoop
+    exit_code: 0
+    summarized_output: Disposable PostgreSQL container removed.
+  - exact_command: colima stop
+    working_directory: /Users/md/Antigravity MD/PlanLoop
+    exit_code: 0
+    summarized_output: Colima restored to its preflight stopped state.
+  - exact_command: npm run check
+    working_directory: components/planloop-mcp
+    exit_code: 0
+    summarized_output: MCP TypeScript check passed.
+  - exact_command: npm test
+    working_directory: components/planloop-mcp
+    exit_code: 0
+    summarized_output: 249 tests, 248 passed, 1 pre-existing external cross-lane fixture skipped; localhost tests ran with approved local bind permission.
+  - exact_command: npm run prisma:generate
+    working_directory: apps/cloud
+    exit_code: 0
+    summarized_output: Prisma Client generated successfully.
+  - exact_command: DATABASE_URL=postgresql://127.0.0.1:5432/planloop_disposable npm run prisma:validate
+    working_directory: apps/cloud
+    exit_code: 0
+    summarized_output: Prisma schema parsed and validated; no database connection was made by this command.
+  - exact_command: git diff --check
+    working_directory: /Users/md/Antigravity MD/PlanLoop
+    exit_code: 0
+    summarized_output: No whitespace errors.
+
+database:
+  required_runtime: disposable PostgreSQL 16
+  postgres_image: postgres:16-alpine
+  image_digest: postgres@sha256:57c72fd2a128e416c7fcc499958864df5301e940bca0a56f58fddf30ffc07777
+  container_identity: a4a8103e252f6a4b199ce7cd2523b11536c1d71ef3643edfec82c640c9e33176
+  disposable_database_identity: planloop_disposable@127.0.0.1:55432
+  migration_rows_0001_to_0007:
+    - 0001_identity_foundation
+    - 0002_identity_runtime_expand
+    - 0003_identity_runtime_enforce
+    - 0004_control_plane
+    - 0005_project_ref_authority_snapshot
+    - 0006_membership_device_authority
+    - 0007_membership_authority_fk_restrict
+  integration_results: PASS_49
+  full_cloud_database_suite: 105_PASS_1_SKIP
+
+current_live_readback:
+  observed_at_utc: 2026-07-28T17:15:44Z
+  cloud_health_ready: PASS_HTTP_200
+  desktop_authority: ACTIVE_WITH_HEARTBEAT_DEVICE_BINDING_CONFIRMED
+  local_mcp_8787: readonly_MULTI_ROOT
+  local_mcp_8789: readonly_SINGLE_ROOT
+  local_mcp_8797: ABSENT
+  public_mcp: readonly_MULTI_ROOT_ON_8787
+  managed_controlled_mcp: NOT_AVAILABLE
+  web_gpt_oauth: NOT_EXECUTED
+  web_gpt_readonly_call: NOT_EXECUTED
+  closeout_blocker: MANAGED_MCP_NOT_USING_CONTROLLED_MODE
+  final_fk_constraints: ON_DELETE_RESTRICT
+  preflight_observation: Existing local Colima runtime was started for the disposable lane; cached PostgreSQL 16 image used without download.
+  cleanup_result: PASS; container removed, tmpfs-only storage used, port 55432 released, Colima restored stopped; pre-existing listeners preserved
+
+external_live_evidence:
+  result: NOT_OBTAINED
+  required_operator: HUMAN
+  missing:
+    - supported ChatGPT workspace/account eligibility
+    - manual remote MCP connector setup and Scan Tools OAuth sign-in
+    - live signed Cloudflare Access assertion reaching the PlanLoop origin
+    - live readonly MCP call and live negative binding/revocation evidence
+  boundary: Codex did not operate Cloudflare, ChatGPT connector, credentials, deployment, or public exposure.
+
+negative_local_evidence:
+  pass:
+    - strict exchange version and unknown-field rejection
+    - invalid Cloudflare issuer rejection
+    - missing assertion rejection
+    - invalid assertion shape rejection
+    - missing and non-application Cloudflare token type rejection
+    - unknown and revoked endpoint fail-closed
+    - ambiguous endpoint rejection
+    - zero active session rejection
+    - multiple active session rejection
+    - inactive device fail-closed
+    - wrong device/workspace/repository authority fail-closed through existing MCP policy
+    - revoked/expired/stale capability fail-closed through existing Cloud authority suite
+    - legacy bearer rejected in managed access-exchange mode
+  database_backed: PASS
+  live_connector_backed: NOT_EXECUTED
+
+chronology:
+  original_blockers:
+    - external Web GPT OAuth-to-capability transport was absent from the repository
+    - Cloud assertion ingress and endpoint/session authority lookup were absent
+    - MCP accepted capability bearer only
+  implementation_iteration_1:
+    result: PASS_LOCAL
+    repairs:
+      - added strict shared exchange contract
+      - added Cloudflare assertion validation and Cloud exchange route
+      - added endpoint lookup and active session resolution
+      - added MCP managed access-exchange mode
+      - added targeted positive and negative tests
+  implementation_iteration_2:
+    result: PASS_LOCAL
+    repairs:
+      - required Cloudflare application token type validation is fail-closed for missing and non-app tokens
+      - added invalid and missing application token type regression coverage
+      - added ambiguous endpoint, zero active session, and multiple active session fixtures
+  unresolved_findings:
+    - live ChatGPT connector evidence remains Human-operated and unavailable
+  final_acceptance_decision: BLOCKED_G1_WEB_GPT_DEVICE_BOUND_ACCESS_OAUTH_TRANSPORT_V1_LIVE_EVIDENCE_PENDING
+
+learning_feedback:
+  failure_class: EXTERNAL_LIVE_EVIDENCE_PREREQUISITE_MISSING
+  gate_that_detected_failure: WAVE_3_RUNTIME_AND_EXTERNAL_ACCEPTANCE_GATE
+  prevention_recommendation: Preflight Docker/PostgreSQL availability and record Human live-connector operator evidence before source execution.
+  project_profile_candidate: LOCAL_MCP_HTTP_TESTS_REQUIRE_ESCALATED_LOCALHOST_BIND; DATABASE_RUNTIME_MUST_BE_CHECKED_BEFORE_FULL_ACCEPTANCE
+  authority_changed: false
+
+cleanup_and_process_evidence:
+  test_created_resources: CLEANED_BY_TESTS
+  disposable_database: STARTED_VERIFIED_AND_REMOVED
+  orphan_process_readback: NO_SLICE_PROCESS_IDENTIFIED
+  pre_existing_listeners_preserved: true
+  note: Existing localhost listeners on unrelated ports were observed and not modified.
+
+required_next_state: HUMAN_OPERATED_LIVE_CONNECTOR_EVIDENCE_PENDING
+
+group6_revalidation:
+  evidence_class: HISTORICAL_G1_EVIDENCE
+  current_acceptance: NOT_CLAIMED
+  current_goal_id: null
+  current_thread_id: null
+  current_head: null
+  historical_claims_preserved: true
+  revalidation_required_against_current_ancestry: true
+  note: >-
+    This artifact preserves its original G1 facts, identifiers, historical
+    HEAD references, outcomes, and blocker provenance. It is not current
+    Group6 acceptance evidence and does not assert a current Goal, thread,
+    HEAD, runtime, or PM decision.

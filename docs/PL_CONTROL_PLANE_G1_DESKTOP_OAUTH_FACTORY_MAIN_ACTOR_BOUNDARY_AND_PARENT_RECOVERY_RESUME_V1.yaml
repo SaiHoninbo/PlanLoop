@@ -1,0 +1,94 @@
+authorization_id: AUTH_PL_G1_DESKTOP_OAUTH_FACTORY_MAIN_ACTOR_BOUNDARY_AND_PARENT_RECOVERY_RESUME_V1
+parent_authorization: AUTH_PL_G1_INTERNAL_BETA_OAUTH_PRINCIPAL_OWNER_MEMBERSHIP_CLAIM_AND_V3_RESUME_V1
+goal: PL_CONTROL_PLANE_G1
+execution_state: BLOCKED_MCP_RUNTIME_PROVENANCE
+
+repo_identity:
+  canonical_path: /Users/md/Antigravity MD/PlanLoop
+  remote: https://github.com/SaiHoninbo/PlanLoop.git
+  branch: main
+  head: 9a597fa366e67536b54ce57d250a89c9215f92e9
+  index: EMPTY
+  pre_existing_dirty_baseline_preserved: true
+  git_mutation: NONE
+
+toolchain_preflight:
+  developer_dir: /Library/Developer/CommandLineTools
+  xcode_present: false
+  swift_compiler: Apple_Swift_6.3.3
+  macos_sdk: 26.5
+  existing_private_toolchain: /Users/md/Library/Developer/Toolchains/swift-6.3.3-RELEASE.xctoolchain
+  sdk_swift_module_compiler: Apple_Swift_6.3.3_for_private_toolchain
+  compiler_sdk_pair: PASS_WITH_EXISTING_PRIVATE_TOOLCHAIN_AND_CLT_SDK
+  appkit_smoke_compile: PASS
+  testing_module_smoke_compile: PASS
+  package_manifest: PASS
+  softwareupdate: NO_NEW_SOFTWARE_AVAILABLE
+  toolchain_install_or_switch: NOT_REQUIRED
+  full_desktop_tests: PASS_75
+  existing_fixture_dependent_tests_skipped: 4
+
+source_execution:
+  actor_boundary_source_changes:
+    - apps/desktop-macos/Sources/PlanLoopDesktop/Services/DesktopIdentityLifecycleService.swift
+  actor_boundary_change: DesktopOAuthAPI_and_oauthFactory_explicit_MainActor
+  tests_changed: NONE
+  oauth_behavior_changed: false
+  targeted_lifecycle_tests: PASS_11
+  targeted_oauth_tests: PASS_8
+  exact_app_bundle_refresh: BLOCKED_MCP_RUNTIME_PROVENANCE
+
+runtime_input_provenance:
+  required_ripgrep:
+    version: 15.1.0
+    sha256: 40fe253550e5ec174ddb07de566476f6128a64df861a935e562fd87bab987cf3
+  official_asset: ripgrep-15.1.0-aarch64-apple-darwin.tar.gz
+  official_archive_sha256: 378e973289176ca0c6054054ee7f631a065874a352bf43f0fa60ef079b6ba715
+  exact_required_binary_found: false
+  extracted_binary_sha256: 4fdf1d8365af224bc70e3c1490d8461d859c37cc70e739a11e987af0215f3e94
+  manifest_canonicalized: true
+  packaging_gate: PASS_RIPGREP_PROVENANCE
+
+mcp_provenance:
+  manifest_source_commit: 2437ec615ce9f845bb86060e44383ef674694685
+  live_source_commit: f496d2fcbb01d8024f58e2ed1e5070d074b3615d
+  manifest_source_tree: 5e6abe9c8ecef30db4547a0a820179756469d260
+  live_source_tree: 66ae4d50884296e9119c9aeef9e3d0338a18443d
+  worktree: DIRTY_PREEXISTING
+  index: CLEAN
+  packaging_gate: STOPPED_ON_MCP_SOURCE_PROVENANCE_MISMATCH
+  mcp_mutation: NONE
+
+parent_recovery:
+  recovery_credential_created: false
+  cloud_8788_restarted: false
+  desktop_started: false
+  human_login: NOT_REQUESTED
+  enrollment_approval: NOT_REQUESTED
+  session_heartbeat_v3: NOT_STARTED
+  cleanup: NOT_REQUIRED
+
+forbidden_operations:
+  source_outside_scope: NOT_TOUCHED
+  keychain_auth0_mcp_tunnel_dns: NOT_TOUCHED
+  direct_sql_schema_migration: NOT_EXECUTED
+  git_stage_commit_push_merge_deploy: NOT_EXECUTED
+
+previous_result: BLOCKED_G1_COMPATIBLE_SWIFT_TOOLCHAIN_PAIR_UNAVAILABLE
+previous_result_superseded: true
+result: BLOCKED_G1_MCP_RUNTIME_PROVENANCE_MISMATCH
+stop_reason: Official ripgrep provenance was verified and canonicalized, but exact bundle packaging found the live PlanLoopMCP source commit/tree and clean-worktree state do not match the manifest pin. Current authorization forbids modifying MCP or its provenance, so exact signing and parent recovery cannot continue.
+
+group6_revalidation:
+  evidence_class: HISTORICAL_G1_EVIDENCE
+  current_acceptance: NOT_CLAIMED
+  current_goal_id: null
+  current_thread_id: null
+  current_head: null
+  historical_claims_preserved: true
+  revalidation_required_against_current_ancestry: true
+  note: >-
+    This artifact preserves its original G1 facts, identifiers, historical
+    HEAD references, outcomes, and blocker provenance. It is not current
+    Group6 acceptance evidence and does not assert a current Goal, thread,
+    HEAD, runtime, or PM decision.

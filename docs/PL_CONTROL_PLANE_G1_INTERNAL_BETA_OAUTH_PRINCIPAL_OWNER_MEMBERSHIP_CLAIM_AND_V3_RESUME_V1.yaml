@@ -1,0 +1,90 @@
+authorization_id: AUTH_PL_G1_INTERNAL_BETA_OAUTH_PRINCIPAL_OWNER_MEMBERSHIP_CLAIM_AND_V3_RESUME_V1
+slice: PL_CONTROL_PLANE_G1_INTERNAL_BETA_OAUTH_PRINCIPAL_OWNER_MEMBERSHIP_CLAIM_AND_V3_RESUME_V1
+environment: disposable_internal_beta_only
+execution_state: BLOCKED_BEFORE_LIVE_RECOVERY
+
+repo_identity:
+  canonical_path: /Users/md/Antigravity MD/PlanLoop
+  remote: https://github.com/SaiHoninbo/PlanLoop.git
+  branch: main
+  head: 9a597fa366e67536b54ce57d250a89c9215f92e9
+  index: EMPTY
+  pre_existing_dirty_baseline_preserved: true
+  git_mutation: NONE
+
+implementation:
+  recovery_header:
+    cloud_path_configuration: PLANLOOP_INTERNAL_BETA_RECOVERY_HEADER_FILE
+    desktop_path: /private/tmp/planloop-g1-internal-beta-recovery/desktop-header
+    sent_on: enrollment_challenge_only
+    production_guard: PASS
+    header_value_or_fingerprint: OMITTED
+  membership_claim:
+    transaction: prisma_application_transaction
+    direct_sql: false
+    current_principal_must_be_unmapped: true
+    target_membership_must_be_active_owner_or_admin: true
+    old_user_other_active_memberships_must_be_zero: true
+    membership_fields_preserved: true
+    old_user_deleted: false
+    audit_event: INTERNAL_BETA_MEMBERSHIP_REBOUND
+  source_files:
+    - apps/cloud/src/runtimeConfig.ts
+    - apps/cloud/src/server.ts
+    - apps/cloud/src/app.ts
+    - apps/cloud/src/stores/prismaMembershipStore.ts
+    - apps/desktop-macos/Sources/PlanLoopDesktop/Services/CloudDeviceClient.swift
+  test_files:
+    - apps/cloud/tests/runtimeConfig.test.ts
+    - apps/cloud/tests/apiContract.test.ts
+    - apps/cloud/tests/prismaProviderMembership.integration.test.ts
+    - apps/desktop-macos/Tests/PlanLoopDesktopTests/CloudDeviceClientTests.swift
+
+verification:
+  cloud_typecheck: PASS
+  cloud_build: PASS
+  cloud_unit_and_api_tests: PASS_79
+  prisma_provider_membership_integration: PASS_7_OF_7
+  prisma_full_integration_suite: PASS_55_OF_55
+  desktop_client_focused_typecheck: PASS
+  desktop_swiftpm_tests: BLOCKED_ENVIRONMENT
+  desktop_full_app_build: BLOCKED_PRE_EXISTING_OUT_OF_SCOPE_ACTOR_ISOLATION
+  desktop_build_blocker:
+    file: apps/desktop-macos/Sources/PlanLoopDesktop/Services/DesktopIdentityLifecycleService.swift
+    call_site: "OAuthPKCEClient(configuration: configuration)"
+    referenced_initializer: apps/desktop-macos/Sources/PlanLoopDesktop/Services/OAuthPKCEClient.swift
+    compiler_context: Swift_6.3.3_with_SDK_6.3.2
+    allowed_scope_change: false
+  desktop_exact_bundle_refreshed: false
+
+live_execution:
+  recovery_credential_created: false
+  cloud_8788_restarted: false
+  desktop_started_for_this_slice: false
+  human_login_click: NOT_REQUESTED
+  human_enrollment_approval_click: NOT_REQUESTED
+  session_heartbeat_v3: NOT_STARTED
+  cleanup_required: false
+
+forbidden_operations:
+  source_outside_scope_modified: false
+  schema_or_migration: NOT_EXECUTED
+  keychain_auth0_mcp_tunnel_dns: NOT_TOUCHED
+  git_stage_commit_push_merge_deploy: NOT_EXECUTED
+
+result: BLOCKED_G1_DESKTOP_FULL_BUILD_OUT_OF_SCOPE_ACTOR_ISOLATION
+stop_reason: Full exact Desktop bundle provenance could not be refreshed without modifying the forbidden Desktop lifecycle/OAuth boundary; the approved live recovery gate was therefore not entered.
+
+group6_revalidation:
+  evidence_class: HISTORICAL_G1_EVIDENCE
+  current_acceptance: NOT_CLAIMED
+  current_goal_id: null
+  current_thread_id: null
+  current_head: null
+  historical_claims_preserved: true
+  revalidation_required_against_current_ancestry: true
+  note: >-
+    This artifact preserves its original G1 facts, identifiers, historical
+    HEAD references, outcomes, and blocker provenance. It is not current
+    Group6 acceptance evidence and does not assert a current Goal, thread,
+    HEAD, runtime, or PM decision.
