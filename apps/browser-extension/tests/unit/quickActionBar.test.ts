@@ -5,9 +5,14 @@ import {
   fillComposer,
   isMessageOccluded,
   isPinEligible,
+  onStableDocumentRoute,
   pasteComposer,
+  pasteComposerWithReceipt,
   isComposerSendReady,
+  isNativeComposerSendReady,
+  submitNativeComposerTarget,
   submitComposer,
+  waitForNativeComposerSendTarget,
   type QuickActionCommandResult,
 } from "../../src/content/chatgpt/quickActionBar.js";
 import type { QuickAction } from "../../src/shared/quickActions.js";
@@ -23,8 +28,11 @@ const originalGlobals = {
   window: globalThis.window,
 };
 
-function createDom(markup = `<main><textarea aria-label="Message"></textarea></main>`): JSDOM {
-  const dom = new JSDOM(`<!doctype html><body>${markup}</body>`);
+function createDom(
+  markup = `<main><textarea aria-label="Message"></textarea></main>`,
+  url = "https://chatgpt.com/c/A",
+): JSDOM {
+  const dom = new JSDOM(`<!doctype html><body>${markup}</body>`, { url });
   Object.assign(globalThis, {
     HTMLInputElement: dom.window.HTMLInputElement,
     HTMLTextAreaElement: dom.window.HTMLTextAreaElement,
@@ -39,8 +47,16 @@ function createDom(markup = `<main><textarea aria-label="Message"></textarea></m
 }
 
 afterEach(() => {
+  vi.useRealTimers();
   Object.assign(globalThis, originalGlobals);
 });
+
+function markRendered(button: HTMLButtonElement): void {
+  Object.defineProperty(button, "getClientRects", {
+    configurable: true,
+    value: () => [{ width: 32, height: 32 }],
+  });
+}
 
 describe("quick action composer insertion", () => {
   it("pastes textarea content with native newlines and insertFromPaste events", () => {
@@ -350,6 +366,194 @@ describe("quick action composer insertion", () => {
     expect(isComposerSendReady(dom.window.document)).toBe(false);
     expect(submitComposer(dom.window.document)).toBe(false);
   });
+
+  it("does not treat a bare composer form as native clipboard-send readiness", async () => {
+    vi.useFakeTimers();
+    const dom = createDom(`<form><textarea aria-label="Message">已貼入</textarea></form>`);
+    const form = dom.window.document.querySelector("form")!;
+    let submitted = 0;
+    form.addEventListener("submit", event => {
+      event.preventDefault();
+      submitted += 1;
+    });
+
+    expect(isComposerSendReady(dom.window.document)).toBe(true);
+    expect(isNativeComposerSendReady(dom.window.document)).toBe(false);
+    const composer = dom.window.document.querySelector<HTMLTextAreaElement>("textarea")!;
+    const pending = waitForNativeComposerSendTarget(dom.window.document, composer, 100);
+    await vi.advanceTimersByTimeAsync(101);
+
+    expect(await pending).toBeNull();
+    expect(submitted).toBe(0);
+    dom.window.close();
+  });
+
+  it("waits beyond the old 500ms window for one stable native send target", async () => {
+    vi.useFakeTimers();
+    const dom = createDom(`<form><textarea aria-label="Message">已貼入</textarea></form>`);
+    const form = dom.window.document.querySelector("form")!;
+    let nativeClicks = 0;
+    let formSubmits = 0;
+    form.addEventListener("submit", event => {
+      event.preventDefault();
+      formSubmits += 1;
+    });
+    dom.window.setTimeout(() => {
+      const send = dom.window.document.createElement("button");
+      send.type = "button";
+      send.dataset.testid = "send-button";
+      markRendered(send);
+      send.addEventListener("click", () => { nativeClicks += 1; });
+      form.append(send);
+    }, 650);
+
+    const composer = dom.window.document.querySelector<HTMLTextAreaElement>("textarea")!;
+    const pending = waitForNativeComposerSendTarget(dom.window.document, composer, 1200);
+    await vi.advanceTimersByTimeAsync(750);
+    const target = await pending;
+
+    expect(target).not.toBeNull();
+    expect(target && submitNativeComposerTarget(dom.window.document, target)).toBe(true);
+    expect(nativeClicks).toBe(1);
+    expect(formSubmits).toBe(0);
+    dom.window.close();
+  });
+
+  it("fails closed when the native send target is replaced before invocation", async () => {
+    vi.useFakeTimers();
+    const dom = createDom(`
+      <form>
+        <textarea aria-label="Message">已貼入</textarea>
+        <button type="button" data-testid="send-button">送出</button>
+      </form>
+    `);
+    const original = dom.window.document.querySelector<HTMLButtonElement>("[data-testid='send-button']")!;
+    markRendered(original);
+    let clicks = 0;
+    original.addEventListener("click", () => { clicks += 1; });
+
+    const composer = dom.window.document.querySelector<HTMLTextAreaElement>("textarea")!;
+    const pending = waitForNativeComposerSendTarget(dom.window.document, composer, 500);
+    await vi.advanceTimersByTimeAsync(20);
+    const target = await pending;
+    const replacement = original.cloneNode(true) as HTMLButtonElement;
+    markRendered(replacement);
+    replacement.addEventListener("click", () => { clicks += 1; });
+    original.replaceWith(replacement);
+
+    expect(target).not.toBeNull();
+    expect(target && submitNativeComposerTarget(dom.window.document, target)).toBe(false);
+    expect(clicks).toBe(0);
+    dom.window.close();
+  });
+
+  it("abandons a connected composer when a replacement becomes authoritative", async () => {
+    vi.useFakeTimers();
+    const dom = createDom(`
+      <main>
+        <form id="old-form">
+          <textarea aria-label="Message">舊草稿</textarea>
+          <button type="button" data-testid="send-button">舊送出</button>
+        </form>
+      </main>
+    `);
+    const main = dom.window.document.querySelector("main")!;
+    const oldForm = dom.window.document.querySelector<HTMLFormElement>("#old-form")!;
+    const oldButton = oldForm.querySelector<HTMLButtonElement>("[data-testid='send-button']")!;
+    markRendered(oldButton);
+    let oldClicks = 0;
+    oldButton.addEventListener("click", () => { oldClicks += 1; });
+
+    const oldComposer = oldForm.querySelector<HTMLTextAreaElement>("textarea")!;
+    const pending = waitForNativeComposerSendTarget(dom.window.document, oldComposer, 500);
+    oldForm.style.display = "none";
+    const replacement = dom.window.document.createElement("form");
+    replacement.innerHTML = `
+      <textarea aria-label="Message">新草稿</textarea>
+      <button type="button" data-testid="send-button">新送出</button>
+    `;
+    const replacementButton = replacement.querySelector<HTMLButtonElement>("[data-testid='send-button']")!;
+    markRendered(replacementButton);
+    main.prepend(replacement);
+    await vi.advanceTimersByTimeAsync(501);
+
+    expect(await pending).toBeNull();
+    expect(oldClicks).toBe(0);
+    dom.window.close();
+  });
+
+  it("never redirects a pasted draft to a replacement composer", async () => {
+    vi.useFakeTimers();
+    const dom = createDom(`
+      <main>
+        <form id="composer-a"><textarea aria-label="Message"></textarea></form>
+      </main>
+    `);
+    const main = dom.window.document.querySelector("main")!;
+    const formA = dom.window.document.querySelector<HTMLFormElement>("#composer-a")!;
+    const composerA = formA.querySelector<HTMLTextAreaElement>("textarea")!;
+    const receipt = pasteComposerWithReceipt(dom.window.document, "只可留在 A");
+    expect(receipt?.composer).toBe(composerA);
+
+    formA.style.display = "none";
+    const formB = dom.window.document.createElement("form");
+    formB.innerHTML = `
+      <textarea aria-label="Message"></textarea>
+      <button type="button" data-testid="send-button">B 送出</button>
+    `;
+    const buttonB = formB.querySelector<HTMLButtonElement>("button")!;
+    markRendered(buttonB);
+    let buttonBClicks = 0;
+    buttonB.addEventListener("click", () => { buttonBClicks += 1; });
+    main.prepend(formB);
+
+    const pending = waitForNativeComposerSendTarget(dom.window.document, receipt!.composer, 100);
+    await vi.advanceTimersByTimeAsync(101);
+
+    expect(await pending).toBeNull();
+    expect(composerA.value).toBe("只可留在 A");
+    expect(buttonBClicks).toBe(0);
+    dom.window.close();
+  });
+
+  it("discards a deferred clipboard read when the conversation route changes", async () => {
+    const dom = createDom(`
+      <main>
+        <form id="composer-a">
+          <textarea aria-label="Message"></textarea>
+          <button type="button" data-testid="send-button">A 送出</button>
+        </form>
+        <form id="composer-b" style="display:none">
+          <textarea aria-label="Message"></textarea>
+          <button type="button" data-testid="send-button">B 送出</button>
+        </form>
+      </main>
+    `, "https://chatgpt.com/c/A");
+    const formA = dom.window.document.querySelector<HTMLFormElement>("#composer-a")!;
+    const formB = dom.window.document.querySelector<HTMLFormElement>("#composer-b")!;
+    const composerA = formA.querySelector<HTMLTextAreaElement>("textarea")!;
+    const composerB = formB.querySelector<HTMLTextAreaElement>("textarea")!;
+    const buttons = [...dom.window.document.querySelectorAll<HTMLButtonElement>("button")];
+    let nativeClicks = 0;
+    buttons.forEach(button => button.addEventListener("click", () => { nativeClicks += 1; }));
+
+    let resolveClipboard!: (value: string) => void;
+    const clipboardRead = new Promise<string>(resolve => { resolveClipboard = resolve; });
+    const pending = onStableDocumentRoute(dom.window.document, () => clipboardRead);
+
+    dom.window.history.pushState({}, "", "/c/B");
+    formA.style.display = "none";
+    formB.style.display = "block";
+    resolveClipboard("不得跨對話貼上");
+    const routeBoundRead = await pending;
+    if (routeBoundRead) pasteComposer(dom.window.document, routeBoundRead.value);
+
+    expect(routeBoundRead).toBeNull();
+    expect(composerA.value).toBe("");
+    expect(composerB.value).toBe("");
+    expect(nativeClicks).toBe(0);
+    dom.window.close();
+  });
 });
 
 describe("pin visibility", () => {
@@ -575,6 +779,52 @@ describe("direct quick-action toolbar", () => {
       { actionId: "summary", mode: "fill" },
       { actionId: "summary", mode: "send" },
     ]);
+    handle.dispose();
+    dom.window.close();
+  });
+
+  it("maps one clipboard enter activation to one busy paste-and-send transaction", async () => {
+    vi.useFakeTimers();
+    const dom = createDom(`
+      <main>
+        <article data-message-author-role="assistant" data-message-id="assistant-1">reply</article>
+        <form><textarea aria-label="Message"></textarea></form>
+      </main>
+    `);
+    const root = dom.window.document.querySelector("main") as HTMLElement;
+    const assistant = root.querySelector("article") as HTMLElement;
+    const modes: string[] = [];
+    const handle = createQuickActionUi(
+      dom.window.document,
+      root,
+      assistant,
+      [],
+      { reply: false, composer: false },
+      false,
+      {
+        onCommand: () => ({ status: "FILLED" }),
+        onClipboardCommand: async mode => {
+          modes.push(mode);
+          return { status: "SENT" };
+        },
+        onToolbarCollapseChange: vi.fn(),
+        canPin: () => false,
+        isPinned: () => false,
+        onTogglePin: vi.fn(),
+      },
+    );
+    const send = root.querySelector<HTMLButtonElement>("[data-planloop-clipboard-mode='send']")!;
+
+    expect(send.getAttribute("aria-label")).toBe("一次貼上剪貼簿並送出");
+    send.click();
+    send.click();
+    expect(modes).toEqual(["send"]);
+    expect(send.disabled).toBe(true);
+    expect(send.getAttribute("aria-busy")).toBe("true");
+
+    await vi.runAllTimersAsync();
+    expect(send.disabled).toBe(false);
+    expect(send.hasAttribute("aria-busy")).toBe(false);
     handle.dispose();
     dom.window.close();
   });

@@ -21,6 +21,20 @@ export interface ClipboardContent {
   html?: string;
 }
 
+export interface NativeComposerSendTarget {
+  composer: HTMLElement;
+  button: HTMLButtonElement;
+}
+
+export interface ComposerPasteReceipt {
+  composer: HTMLElement;
+}
+
+export interface StableDocumentRouteResult<T> {
+  routeIdentity: string;
+  value: T;
+}
+
 export type QuickActionCommandResult =
   | { status: "FILLED" }
   | { status: "SENT" }
@@ -30,6 +44,29 @@ export type QuickActionCommandResult =
     };
 
 export type QuickActionCommandOutcome = QuickActionCommandResult | Promise<QuickActionCommandResult>;
+
+function documentRouteIdentity(document: Document): string {
+  const location = document.defaultView?.location;
+  return location ? `${location.pathname}${location.search}${location.hash}` : "";
+}
+
+export function isSameDocumentRoute(document: Document, routeIdentity: string): boolean {
+  return documentRouteIdentity(document) === routeIdentity;
+}
+
+/**
+ * Binds an asynchronous operation to the route where the user activated it.
+ * A clipboard read that completes after a conversation switch is discarded
+ * before any composer mutation can occur.
+ */
+export async function onStableDocumentRoute<T>(
+  document: Document,
+  operation: () => Promise<T>,
+): Promise<StableDocumentRouteResult<T> | null> {
+  const routeIdentity = documentRouteIdentity(document);
+  const value = await operation();
+  return isSameDocumentRoute(document, routeIdentity) ? { routeIdentity, value } : null;
+}
 
 function deliverCommandFeedback(
   outcome: QuickActionCommandOutcome,
@@ -98,8 +135,12 @@ function isUsableComposer(composer: HTMLElement): boolean {
   if ("disabled" in composer && Boolean((composer as HTMLInputElement).disabled)) return false;
   const view = composer.ownerDocument.defaultView;
   if (!view) return true;
-  const style = view.getComputedStyle(composer);
-  return style.display !== "none" && style.visibility !== "hidden";
+  for (let current: HTMLElement | null = composer; current; current = current.parentElement) {
+    if (current.getAttribute("aria-hidden") === "true") return false;
+    const style = view.getComputedStyle(current);
+    if (style.display === "none" || style.visibility === "hidden") return false;
+  }
+  return true;
 }
 
 function activeComposer(document: Document): HTMLElement | null {
@@ -275,16 +316,20 @@ function insertClipboardHtml(document: Document, range: Range, html: string): Ra
   return nextRange;
 }
 
-/** Inserts clipboard text using native newlines for textareas and visible breaks for contenteditables. */
-export function pasteComposer(
+/**
+ * Inserts clipboard content and returns the exact composer that received it.
+ * Clipboard send callers must carry this receipt through readiness and submit
+ * so a route transition cannot redirect the send to a replacement composer.
+ */
+export function pasteComposerWithReceipt(
   document: Document,
   text: string,
   savedSelection?: ComposerSelection | null,
   html?: string,
-): boolean {
+): ComposerPasteReceipt | null {
   const composer = activeComposer(document);
-  if (!composer || ("disabled" in composer && Boolean((composer as HTMLInputElement).disabled))) return false;
-  if (!dispatchBeforePasteInput(composer, text)) return false;
+  if (!composer || ("disabled" in composer && Boolean((composer as HTMLInputElement).disabled))) return null;
+  if (!dispatchBeforePasteInput(composer, text)) return null;
 
   const selection = savedSelection?.composer === composer ? savedSelection : captureComposerSelection(document);
   if (isTextComposer(composer)) {
@@ -299,9 +344,9 @@ export function pasteComposer(
     composer.focus();
     composer.setSelectionRange(start + text.length, start + text.length);
     dispatchPasteInput(composer, text);
-    return true;
+    return { composer };
   }
-  if (!composer.isContentEditable) return false;
+  if (!composer.isContentEditable) return null;
 
   const savedRange = selection?.range && composer.contains(selection.range.commonAncestorContainer)
     ? selection.range.cloneRange()
@@ -314,7 +359,17 @@ export function pasteComposer(
   currentSelection?.removeAllRanges();
   currentSelection?.addRange(finalRange);
   dispatchPasteInput(composer, text);
-  return true;
+  return { composer };
+}
+
+/** Inserts clipboard text using native newlines for textareas and visible breaks for contenteditables. */
+export function pasteComposer(
+  document: Document,
+  text: string,
+  savedSelection?: ComposerSelection | null,
+  html?: string,
+): boolean {
+  return pasteComposerWithReceipt(document, text, savedSelection, html) !== null;
 }
 
 export function fillComposer(document: Document, prompt: string, savedSelection?: ComposerSelection | null): boolean {
@@ -366,23 +421,37 @@ export function fillComposer(document: Document, prompt: string, savedSelection?
 
 type ComposerSubmitTarget = { kind: "button"; button: HTMLButtonElement } | { kind: "form"; form: HTMLFormElement } | null;
 
-function resolveComposerSubmitTarget(document: Document): ComposerSubmitTarget {
-  const composer = activeComposer(document);
-  if (!composer) return null;
+interface ComposerSubmitTargetOptions {
+  allowFormFallback?: boolean;
+  expectedComposer?: HTMLElement;
+  requireRenderedButton?: boolean;
+}
+
+function resolveComposerSubmitTarget(
+  document: Document,
+  options: ComposerSubmitTargetOptions = {},
+): ComposerSubmitTarget {
+  const composer = options.expectedComposer ?? activeComposer(document);
+  if (!composer || !composer.isConnected || composer.ownerDocument !== document) return null;
+  if (!isUsableComposer(composer)) return null;
+  if (options.expectedComposer && activeComposer(document) !== composer) return null;
   const form = composer.closest("form")
     ?? ((composer as unknown as HTMLInputElement | HTMLTextAreaElement).form ?? null);
   const sendSelector = "button[data-testid='send-button'], button[data-testid*='send'], button[aria-label*='Send' i], button[aria-label*='傳送'], button[aria-label*='送出'], button[title*='Send' i], button[title*='傳送'], button[title*='送出'], button[type='submit']";
   const isVisibleAndEnabled = (candidate: HTMLButtonElement): boolean => {
+    if (!candidate.isConnected || candidate.ownerDocument !== document) return false;
     if (candidate.closest("[data-planloop-owned], [data-planloop-quick-actions='true']")) return false;
     if (candidate.disabled || candidate.getAttribute("aria-disabled") === "true") return false;
     if (candidate.getAttribute("aria-hidden") === "true") return false;
     const view = candidate.ownerDocument.defaultView;
     if (view) {
       const style = view.getComputedStyle(candidate);
-      if (style.display === "none" || style.visibility === "hidden") return false;
+      if (style.display === "none" || style.visibility === "hidden" || style.pointerEvents === "none") return false;
     }
     const rects = typeof candidate.getClientRects === "function" ? candidate.getClientRects() : [];
-    if (rects.length > 0 && ![...rects].some(rect => rect.width > 0 && rect.height > 0)) return false;
+    const hasPositiveRect = [...rects].some(rect => rect.width > 0 && rect.height > 0);
+    if (options.requireRenderedButton && !hasPositiveRect) return false;
+    if (rects.length > 0 && !hasPositiveRect) return false;
     return true;
   };
   const composerShell = composer.closest<HTMLElement>("[data-testid*='composer' i], [role='group'], [class*='composer' i]")
@@ -416,9 +485,98 @@ function resolveComposerSubmitTarget(document: Document): ComposerSubmitTarget {
     if (button) return { kind: "button", button };
   }
   if (validCandidates.length > 1) return null;
-  if (candidates.length === 0 && form) return { kind: "form", form };
+  if (options.allowFormFallback !== false && candidates.length === 0 && form) return { kind: "form", form };
   /* Synthetic Enter is intentionally not used as a primary send path. */
   return null;
+}
+
+function resolveNativeComposerSendTarget(
+  document: Document,
+  composer: HTMLElement,
+): NativeComposerSendTarget | null {
+  const target = resolveComposerSubmitTarget(document, {
+    allowFormFallback: false,
+    expectedComposer: composer,
+    requireRenderedButton: true,
+  });
+  return target?.kind === "button" ? { composer, button: target.button } : null;
+}
+
+export function isNativeComposerSendReady(document: Document): boolean {
+  const composer = activeComposer(document);
+  return Boolean(composer && resolveNativeComposerSendTarget(document, composer));
+}
+
+/**
+ * Waits for the same composer to expose one stable native send button.
+ * Readiness polling may repeat; the returned target must still be revalidated
+ * immediately before its single submit invocation.
+ */
+export async function waitForNativeComposerSendTarget(
+  document: Document,
+  composer: HTMLElement,
+  timeoutMs = 3000,
+): Promise<NativeComposerSendTarget | null> {
+  const view = document.defaultView;
+  if (!view || activeComposer(document) !== composer || !isUsableComposer(composer)) return null;
+
+  return new Promise(resolve => {
+    let settled = false;
+    let frame: number | null = null;
+    let timeout: number | null = null;
+    let previousButton: HTMLButtonElement | null = null;
+    const Observer = view.MutationObserver;
+    const observer = typeof Observer === "function" ? new Observer(() => schedule()) : null;
+
+    const finish = (target: NativeComposerSendTarget | null): void => {
+      if (settled) return;
+      settled = true;
+      if (frame !== null) {
+        if (view.cancelAnimationFrame) view.cancelAnimationFrame(frame);
+        else view.clearTimeout(frame);
+      }
+      if (timeout !== null) view.clearTimeout(timeout);
+      observer?.disconnect();
+      resolve(target);
+    };
+
+    const check = (): void => {
+      frame = null;
+      if (settled) return;
+      const target = resolveNativeComposerSendTarget(document, composer);
+      if (target && previousButton === target.button) {
+        finish(target);
+        return;
+      }
+      previousButton = target?.button ?? null;
+      schedule();
+    };
+
+    const schedule = (): void => {
+      if (settled || frame !== null) return;
+      if (view.requestAnimationFrame) frame = view.requestAnimationFrame(check);
+      else frame = view.setTimeout(check, 16);
+    };
+
+    observer?.observe(document, {
+      subtree: true,
+      childList: true,
+      attributes: true,
+      attributeFilter: ["aria-disabled", "aria-hidden", "disabled", "style", "class"],
+    });
+    timeout = view.setTimeout(() => finish(null), timeoutMs);
+    check();
+  });
+}
+
+export function submitNativeComposerTarget(
+  document: Document,
+  target: NativeComposerSendTarget,
+): boolean {
+  const current = resolveNativeComposerSendTarget(document, target.composer);
+  if (!current || current.button !== target.button) return false;
+  current.button.click();
+  return true;
 }
 
 export function isComposerSendReady(document: Document): boolean {
@@ -544,12 +702,12 @@ function createClipboardGroup(
   send.dataset.quickActionMode = "send";
   send.dataset.planloopClipboardMode = "send";
   send.textContent = "↵";
-  send.title = "貼上剪貼簿後送出";
-  send.setAttribute("aria-label", "貼上剪貼簿後送出");
+  send.title = "一次貼上剪貼簿並送出";
+  send.setAttribute("aria-label", "一次貼上剪貼簿並送出");
   if (streaming) {
     send.disabled = true;
     send.title = "回答串流中，暫時不能送出";
-    send.setAttribute("aria-label", "貼上剪貼簿後送出：等待目前回答完成");
+    send.setAttribute("aria-label", "一次貼上剪貼簿並送出：等待目前回答完成");
     send.dataset.disabledReason = "streaming";
   }
   let sendInFlight = false;
@@ -561,12 +719,14 @@ function createClipboardGroup(
     sendInFlight = true;
     sendBlockedUntil = Date.now() + SEND_DEDUPE_WINDOW_MS;
     send.disabled = true;
+    send.setAttribute("aria-busy", "true");
     void Promise.resolve(callbacks.onClipboardCommand?.("send", callbacks.consumeSelection()) ?? unavailable)
       .then(result => callbacks.onCommandFeedback?.(result))
       .catch(() => callbacks.onCommandFeedback?.({ status: "BLOCKED", reason: "CLIPBOARD_UNAVAILABLE" }))
       .finally(() => {
         const release = (): void => {
           sendInFlight = false;
+          send.removeAttribute("aria-busy");
           if (send.dataset.disabledReason !== "streaming") send.disabled = false;
         };
         const remaining = sendBlockedUntil - Date.now();

@@ -33,9 +33,13 @@ import {
   createQuickActionUi,
   fillComposer,
   isCompositionActive,
+  isSameDocumentRoute,
+  onStableDocumentRoute,
   pasteComposer,
-  isComposerSendReady,
+  pasteComposerWithReceipt,
+  submitNativeComposerTarget,
   submitComposer,
+  waitForNativeComposerSendTarget,
   type ComposerSelection,
   type QuickActionCommandResult,
   type QuickActionUiHandle,
@@ -79,6 +83,8 @@ let floatingLogo: FloatingLogoHandle | null = null;
 let conversationRail: ConversationRailHandle | null = null;
 let routeObserverCleanup: (() => void) | null = null;
 let clipboardSendInFlight = false;
+let clipboardSendBlockedUntil = 0;
+const CLIPBOARD_SEND_DEDUPE_WINDOW_MS = 750;
 const conversationScanCache = new ConversationScanCache();
 type PanelLifecycleState = "UNKNOWN" | "CLOSED" | "OPENING" | "OPEN" | "CLOSING";
 let panelLifecycleState: PanelLifecycleState = "UNKNOWN";
@@ -592,78 +598,6 @@ export function executeQuickAction(
   return submitComposer(document) ? { status: "SENT" } : { status: "BLOCKED", reason: "SEND_UNAVAILABLE" };
 }
 
-async function waitForComposerState(): Promise<void> {
-  const view = document.defaultView;
-  await new Promise<void>(resolve => {
-    if (view?.requestAnimationFrame) view.requestAnimationFrame(() => resolve());
-    else if (typeof queueMicrotask === "function") queueMicrotask(resolve);
-    else setTimeout(resolve, 0);
-  });
-}
-
-async function waitForComposerSendReady(timeoutMs = 500): Promise<boolean> {
-  if (isComposerSendReady(document)) return true;
-  const view = document.defaultView;
-  return new Promise<boolean>(resolve => {
-    const startedAt = Date.now();
-    let frame: number | null = null;
-    let timeout: number | null = null;
-    const mutationObserver = typeof MutationObserver === "function"
-      ? new MutationObserver(() => check())
-      : null;
-    const cleanup = (ready: boolean): void => {
-      if (frame !== null) {
-        if (view?.cancelAnimationFrame) view.cancelAnimationFrame(frame);
-        else clearTimeout(frame);
-      }
-      if (timeout !== null) {
-        if (view?.clearTimeout) view.clearTimeout(timeout);
-        else clearTimeout(timeout);
-      }
-      mutationObserver?.disconnect();
-      resolve(ready);
-    };
-    const check = (): void => {
-      if (isComposerSendReady(document)) {
-        cleanup(true);
-        return;
-      }
-      if (Date.now() - startedAt >= timeoutMs) {
-        cleanup(false);
-        return;
-      }
-      if (frame !== null) return;
-      if (view?.requestAnimationFrame) frame = view.requestAnimationFrame(() => {
-        frame = null;
-        check();
-      });
-      else frame = window.setTimeout(() => {
-        frame = null;
-        check();
-      }, 16);
-      if (view?.requestAnimationFrame) {
-        frame = view.requestAnimationFrame(() => {
-          frame = null;
-          check();
-        });
-      } else {
-        frame = window.setTimeout(() => {
-          frame = null;
-          check();
-        }, 16);
-      }
-    };
-    mutationObserver?.observe(document, {
-      subtree: true,
-      childList: true,
-      attributes: true,
-      attributeFilter: ["aria-disabled", "aria-hidden", "disabled", "style", "class"],
-    });
-    timeout = window.setTimeout(() => cleanup(isComposerSendReady(document)), timeoutMs);
-    check();
-  });
-}
-
 async function readClipboardContent(): Promise<ClipboardContent | null> {
   try {
     const navigator = document.defaultView?.navigator;
@@ -719,21 +653,36 @@ export async function executeClipboardAction(
   if (health.health !== "HEALTHY") return { status: "BLOCKED", reason: "SELECTOR_UNHEALTHY" };
   if (mode === "send" && currentlyStreaming) return { status: "BLOCKED", reason: "STREAMING" };
   if (mode === "send" && isCompositionActive(document)) return { status: "BLOCKED", reason: "SEND_UNAVAILABLE" };
-  if (mode === "send" && clipboardSendInFlight) return { status: "BLOCKED", reason: "SEND_UNAVAILABLE" };
+  if (mode === "send" && (clipboardSendInFlight || Date.now() < clipboardSendBlockedUntil)) {
+    return { status: "BLOCKED", reason: "SEND_UNAVAILABLE" };
+  }
   if (mode === "send") clipboardSendInFlight = true;
   try {
-    const clipboard = await readClipboardContent();
+    const routeBoundRead = await onStableDocumentRoute(document, readClipboardContent);
+    if (!routeBoundRead) return { status: "BLOCKED", reason: "SEND_UNAVAILABLE" };
+    const clipboard = routeBoundRead.value;
     if (!clipboard || clipboard.text.length === 0) return { status: "BLOCKED", reason: "CLIPBOARD_UNAVAILABLE" };
-    if (!pasteComposer(document, clipboard.text, selection, clipboard.html)) return { status: "BLOCKED", reason: "COMPOSER_UNAVAILABLE" };
-    if (mode === "fill") return { status: "FILLED" };
-    await waitForComposerState();
-    const sendReady = await waitForComposerSendReady();
+    if (mode === "fill") {
+      return pasteComposer(document, clipboard.text, selection, clipboard.html)
+        ? { status: "FILLED" }
+        : { status: "BLOCKED", reason: "COMPOSER_UNAVAILABLE" };
+    }
+    const pasteReceipt = pasteComposerWithReceipt(document, clipboard.text, selection, clipboard.html);
+    if (!pasteReceipt) return { status: "BLOCKED", reason: "COMPOSER_UNAVAILABLE" };
+    const sendTarget = await waitForNativeComposerSendTarget(document, pasteReceipt.composer);
     const latestHealth = inspectSelectorHealth(document);
     const latestStreaming = currentlyStreaming || latestHealth.messages.some(message => message.dataset.messageStreaming === "true");
     if (latestHealth.health !== "HEALTHY") return { status: "BLOCKED", reason: "SELECTOR_UNHEALTHY" };
     if (latestStreaming || isCompositionActive(document)) return { status: "BLOCKED", reason: latestStreaming ? "STREAMING" : "SEND_UNAVAILABLE" };
-    if (!sendReady) return { status: "BLOCKED", reason: "SEND_UNAVAILABLE" };
-    return submitComposer(document) ? { status: "SENT" } : { status: "BLOCKED", reason: "SEND_UNAVAILABLE" };
+    if (!isSameDocumentRoute(document, routeBoundRead.routeIdentity)) {
+      return { status: "BLOCKED", reason: "SEND_UNAVAILABLE" };
+    }
+    if (!sendTarget) return { status: "BLOCKED", reason: "SEND_UNAVAILABLE" };
+    if (!submitNativeComposerTarget(document, sendTarget)) {
+      return { status: "BLOCKED", reason: "SEND_UNAVAILABLE" };
+    }
+    clipboardSendBlockedUntil = Date.now() + CLIPBOARD_SEND_DEDUPE_WINDOW_MS;
+    return { status: "SENT" };
   } finally {
     if (mode === "send") clipboardSendInFlight = false;
   }
