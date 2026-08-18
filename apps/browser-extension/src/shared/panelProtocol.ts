@@ -133,7 +133,7 @@ export type RuntimeMessage =
       type: "CLIPBOARD_PERMISSION_REQUEST";
       activation: { eventTrusted: boolean; userActivationActive: boolean };
   }
-  | { type: "CLIPBOARD_PERMISSION_RESULT"; granted: boolean; requiresFreshActivation: true }
+  | { type: "CLIPBOARD_PERMISSION_RESULT"; granted: boolean; requiresFreshActivation: boolean }
   | {
       type: "CLIPBOARD_BRIDGE_REQUEST";
       requestId: string;

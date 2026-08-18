@@ -96,7 +96,7 @@ let lastPerformanceSentAt = 0;
 let failOpenStatusShown = false;
 type ClipboardPermissionState = "unknown" | "granted" | "denied";
 let clipboardReadPermissionState: ClipboardPermissionState = "unknown";
-let clipboardPermissionRequestInFlight: Promise<boolean> | null = null;
+let clipboardPermissionRequestInFlight: Promise<ClipboardPermissionRequestOutcome> | null = null;
 let clipboardPermissionRequestBlockedUntil = 0;
 // Bootstrap permission readback is asynchronous. A toolbar click may grant
 // the permission before that older readback resolves; version the state so a
@@ -269,16 +269,25 @@ async function refreshClipboardReadPermissionState(): Promise<void> {
   clipboardReadPermissionState = response.granted ? "granted" : "denied";
 }
 
-async function requestClipboardReadPermission(activation: ClipboardActivation): Promise<boolean> {
-  if (!isTrustedClipboardActivation(activation)) return false;
-  if (clipboardPermissionRequestInFlight) return clipboardPermissionRequestInFlight;
-  if (Date.now() < clipboardPermissionRequestBlockedUntil) return false;
+interface ClipboardPermissionRequestOutcome {
+  granted: boolean;
+  requiresFreshActivation: boolean;
+}
+
+async function requestClipboardReadPermission(activation: ClipboardActivation): Promise<ClipboardPermissionRequestOutcome> {
+  if (!isTrustedClipboardActivation(activation)) return { granted: false, requiresFreshActivation: true };
+  if (clipboardPermissionRequestInFlight) {
+    return await clipboardPermissionRequestInFlight;
+  }
+  if (Date.now() < clipboardPermissionRequestBlockedUntil) {
+    return { granted: false, requiresFreshActivation: true };
+  }
   clipboardPermissionStateRevision = nextClipboardPermissionStateRevision(clipboardPermissionStateRevision);
   clipboardPermissionRequestInFlight = (async () => {
     const response = await sendRuntimeRequest<{
       type: "CLIPBOARD_PERMISSION_RESULT";
       granted: boolean;
-      requiresFreshActivation: true;
+      requiresFreshActivation: boolean;
     }>({
       type: "CLIPBOARD_PERMISSION_REQUEST",
       activation,
@@ -286,7 +295,7 @@ async function requestClipboardReadPermission(activation: ClipboardActivation): 
     const granted = response?.type === "CLIPBOARD_PERMISSION_RESULT" && response.granted === true;
     clipboardReadPermissionState = granted ? "granted" : "denied";
     clipboardPermissionRequestBlockedUntil = Date.now() + CLIPBOARD_PERMISSION_REQUEST_DEDUPE_MS;
-    return granted;
+    return { granted, requiresFreshActivation: response?.requiresFreshActivation !== false };
   })().finally(() => {
     clipboardPermissionRequestInFlight = null;
   });
@@ -303,11 +312,12 @@ async function executeClipboardFromToolbar(
     return { status: "BLOCKED", reason: "USER_GESTURE_REQUIRED" };
   }
   if (clipboardReadPermissionState !== "granted") {
-    const granted = await requestClipboardReadPermission(activation);
-    if (granted) clipboardPermissionRequestBlockedUntil = 0;
-    return granted
-      ? { status: "BLOCKED", reason: "CLIPBOARD_PERMISSION_RETRY" }
-      : { status: "BLOCKED", reason: "CLIPBOARD_PERMISSION_DENIED" };
+    const permission = await requestClipboardReadPermission(activation);
+    if (!permission.granted) return { status: "BLOCKED", reason: "CLIPBOARD_PERMISSION_DENIED" };
+    clipboardPermissionRequestBlockedUntil = 0;
+    if (permission.requiresFreshActivation) {
+      return { status: "BLOCKED", reason: "CLIPBOARD_PERMISSION_RETRY" };
+    }
   }
   // Clipboard image items are not reliably exposed in a ChatGPT content
   // script. Keep the user activation snapshot, then use the extension-owned

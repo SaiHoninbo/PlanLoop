@@ -757,15 +757,16 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, sender, sendRespo
     // permission-state query first can consume the browser's transient user
     // activation and make the prompt fail closed in Chromium/Edge.
     let request: Promise<boolean>;
+    const previouslyGranted = chrome.permissions.contains({ permissions: ["clipboardRead"] }).catch(() => false);
     try {
       request = chrome.permissions.request({ permissions: ["clipboardRead"] });
     } catch {
       sendResponse({ type: "CLIPBOARD_PERMISSION_RESULT", granted: false, requiresFreshActivation: true });
       return false;
     }
-    void request.then(granted => {
+    void Promise.all([previouslyGranted, request]).then(([wasGranted, granted]) => {
       clipboardReadPermissionState = granted;
-      sendResponse({ type: "CLIPBOARD_PERMISSION_RESULT", granted, requiresFreshActivation: true });
+      sendResponse({ type: "CLIPBOARD_PERMISSION_RESULT", granted, requiresFreshActivation: !wasGranted });
     }).catch(() => {
       clipboardReadPermissionState = undefined;
       sendResponse({ type: "CLIPBOARD_PERMISSION_RESULT", granted: false, requiresFreshActivation: true });
