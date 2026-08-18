@@ -7,7 +7,7 @@ const DIST = path.join(ROOT, "dist");
 const ARTIFACTS = path.join(ROOT, "artifacts");
 const RELEASE_VERSION = "1.0";
 const BROWSERS = ["chrome", "edge"] as const;
-const EXPECTED_FILES = ["background.js", "content.js", "icon128.png", "icon16.png", "icon48.png", "manifest.json", "shared-quickActions.js", "sidepanel.css", "sidepanel.html", "sidepanel.js"];
+const EXPECTED_FILES = ["background.js", "content.js", "icon128.png", "icon16.png", "icon48.png", "manifest.json", "offscreen.html", "offscreen.js", "shared-quickActions.js", "sidepanel.css", "sidepanel.html", "sidepanel.js"];
 
 function fail(message: string): never { throw new Error(message); }
 
@@ -37,7 +37,7 @@ for (const browser of BROWSERS) {
   if (JSON.stringify(names) !== JSON.stringify(EXPECTED_FILES)) fail(`${browser} dist file set mismatch: ${names.join(",")}`);
   const manifest = JSON.parse(await fs.readFile(path.join(directory, "manifest.json"), "utf8"));
   if (manifest.version !== RELEASE_VERSION) fail(`${browser} version mismatch`);
-  if (JSON.stringify(manifest.permissions) !== JSON.stringify(["storage", "sidePanel", "activeTab"])) fail(`${browser} permissions changed`);
+  if (JSON.stringify(manifest.permissions) !== JSON.stringify(["storage", "sidePanel", "activeTab", "offscreen"])) fail(`${browser} permissions changed`);
   if (JSON.stringify(manifest.optional_permissions) !== JSON.stringify(["clipboardRead"])) fail(`${browser} optional permissions changed`);
   if (JSON.stringify(manifest.host_permissions) !== JSON.stringify(["https://chatgpt.com/*"])) fail(`${browser} host permissions changed`);
   if (manifest.content_scripts?.[0]?.matches?.[0] !== "https://chatgpt.com/*") fail(`${browser} content scope changed`);

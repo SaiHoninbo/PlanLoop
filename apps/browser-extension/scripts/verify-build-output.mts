@@ -2,7 +2,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { createHash } from "node:crypto";
 
-const allowed = new Set(["content.js", "background.js", "sidepanel.js", "sidepanel.css", "sidepanel.html", "shared-quickActions.js", "manifest.json", "icon16.png", "icon48.png", "icon128.png"]);
+const allowed = new Set(["content.js", "background.js", "offscreen.js", "offscreen.html", "sidepanel.js", "sidepanel.css", "sidepanel.html", "shared-quickActions.js", "manifest.json", "icon16.png", "icon48.png", "icon128.png"]);
 const files = (await fs.readdir("dist")).sort();
 for (const file of files) if (!allowed.has(file)) throw new Error(`Unexpected build output: ${file}`);
 for (const expected of allowed) if (!files.includes(expected)) throw new Error(`Missing build output: ${expected}`);
@@ -22,7 +22,7 @@ if (Object.values(versionSources).some((version) => version !== releaseVersion))
   throw new Error(`Release version mismatch: ${JSON.stringify(versionSources)}`);
 }
 if (!manifest.background || !manifest.action || !manifest.side_panel) throw new Error("Missing runtime manifest capability");
-if (JSON.stringify(manifest.permissions) !== JSON.stringify(["storage", "sidePanel", "activeTab"])) throw new Error("Unexpected permissions");
+if (JSON.stringify(manifest.permissions) !== JSON.stringify(["storage", "sidePanel", "activeTab", "offscreen"])) throw new Error("Unexpected permissions");
 if (JSON.stringify(manifest.optional_permissions) !== JSON.stringify(["clipboardRead"])) throw new Error("Unexpected optional permissions");
 if (JSON.stringify(manifest.host_permissions) !== JSON.stringify(["https://chatgpt.com/*"])) throw new Error("Unexpected host permissions");
 if (manifest.side_panel.default_path !== "sidepanel.html") throw new Error("Unexpected side panel path");

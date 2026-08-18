@@ -39,6 +39,7 @@ import {
   type QuickActionUiHandle,
 } from "./quickActionBar.js";
 import { executeClipboardCommand } from "./clipboardCommand.js";
+import { createOffscreenClipboardReader } from "./clipboardBridge.js";
 import type { QuickAction } from "../../shared/quickActions.js";
 import {
   createBenchmarkInstrumentation,
@@ -296,7 +297,18 @@ async function executeClipboardFromToolbar(
       ? { status: "BLOCKED", reason: "CLIPBOARD_PERMISSION_RETRY" }
       : { status: "BLOCKED", reason: "CLIPBOARD_PERMISSION_DENIED" };
   }
-  const result = await executeClipboardCommand(document, mode, selection, streaming, undefined, { activation });
+  // Clipboard image items are not reliably exposed in a ChatGPT content
+  // script. Keep the user activation snapshot, then use the extension-owned
+  // offscreen CLIPBOARD document for one bounded read; the bridge returns only
+  // an in-memory snapshot to this document and never persists payload bytes.
+  const result = await executeClipboardCommand(
+    document,
+    mode,
+    selection,
+    streaming,
+    createOffscreenClipboardReader(activation),
+    { activation },
+  );
   if (result.status === "BLOCKED" && result.reason === "CLIPBOARD_UNAVAILABLE") {
     // A user can revoke the optional permission after bootstrap. Do not retry
     // in this activation; make the next fresh click re-enter the broker path.

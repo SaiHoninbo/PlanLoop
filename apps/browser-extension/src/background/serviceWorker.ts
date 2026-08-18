@@ -32,10 +32,104 @@ const pendingNavigationInFlight = new Set<string>();
 const panelToggleState = createPanelToggleState();
 let clipboardReadPermissionState: boolean | undefined;
 
+const CLIPBOARD_BRIDGE_TIMEOUT_MS = 10_000;
+const CLIPBOARD_BRIDGE_MAX_CHUNK_BYTES = 64 * 1024;
+const CLIPBOARD_BRIDGE_MAX_CHUNKS = 512;
+const clipboardBridgeRequests = new Map<string, ClipboardBridgeRequest>();
+let clipboardOffscreenCreation: Promise<void> | null = null;
+
+interface ClipboardBridgeRequest {
+  requestId: string;
+  tabId: number;
+  frameId: number;
+  documentId: string;
+  timeoutHandle: ReturnType<typeof setTimeout>;
+}
+
 function supportedClipboardPermissionSender(sender: chrome.runtime.MessageSender): boolean {
   const tabId = sender.tab?.id;
   if (typeof tabId !== "number" || !isSupportedChatGptUrl(sender.tab?.url)) return false;
   return typeof sender.frameId !== "number" || sender.frameId === 0;
+}
+
+function supportedClipboardBridgeSender(sender: chrome.runtime.MessageSender): sender is chrome.runtime.MessageSender & {
+  tab: chrome.tabs.Tab & { id: number };
+  frameId: number;
+  documentId: string;
+} {
+  return supportedClipboardPermissionSender(sender)
+    && sender.frameId === 0
+    && typeof sender.documentId === "string"
+    && sender.documentId.length > 0
+    && typeof sender.tab?.id === "number";
+}
+
+function isBridgeRequestId(value: unknown): value is string {
+  return typeof value === "string" && /^[A-Za-z0-9._:-]{8,128}$/u.test(value);
+}
+
+function isClipboardOffscreenSender(sender: chrome.runtime.MessageSender): boolean {
+  return sender.id === chrome.runtime.id && sender.tab === undefined && sender.url === chrome.runtime.getURL("offscreen.html");
+}
+
+async function ensureClipboardOffscreenDocument(): Promise<void> {
+  if (clipboardOffscreenCreation) return clipboardOffscreenCreation;
+  clipboardOffscreenCreation = (async () => {
+    const offscreenUrl = chrome.runtime.getURL("offscreen.html");
+    const contexts = await chrome.runtime.getContexts({
+      contextTypes: [chrome.runtime.ContextType.OFFSCREEN_DOCUMENT],
+      documentUrls: [offscreenUrl],
+    });
+    if (contexts.length > 0) return;
+    await chrome.offscreen.createDocument({
+      url: "offscreen.html",
+      reasons: [chrome.offscreen.Reason.CLIPBOARD],
+      justification: "Read one user-requested clipboard image for the active ChatGPT composer.",
+    });
+  })().finally(() => {
+    clipboardOffscreenCreation = null;
+  });
+  return clipboardOffscreenCreation;
+}
+
+function bridgeMessageOptions(request: ClipboardBridgeRequest): chrome.tabs.MessageSendOptions {
+  return { frameId: request.frameId, documentId: request.documentId };
+}
+
+async function sendBridgeToContent(request: ClipboardBridgeRequest, message: RuntimeMessage): Promise<boolean> {
+  try {
+    await chrome.tabs.sendMessage(request.tabId, message, bridgeMessageOptions(request));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function closeClipboardOffscreen(): void {
+  if (clipboardBridgeRequests.size !== 0) return;
+  void chrome.offscreen.closeDocument().catch(() => undefined);
+}
+
+async function finishClipboardBridge(requestId: string, result?: Extract<RuntimeMessage, { type: "CLIPBOARD_BRIDGE_RESULT" }>): Promise<void> {
+  const request = clipboardBridgeRequests.get(requestId);
+  if (!request) return;
+  clearTimeout(request.timeoutHandle);
+  clipboardBridgeRequests.delete(requestId);
+  if (result) await sendBridgeToContent(request, result);
+  closeClipboardOffscreen();
+}
+
+function validateBridgeChunk(message: Extract<RuntimeMessage, { type: "CLIPBOARD_BRIDGE_CHUNK" }>): boolean {
+  return isBridgeRequestId(message.requestId)
+    && Number.isInteger(message.index)
+    && Number.isInteger(message.total)
+    && message.total >= 1
+    && message.total <= CLIPBOARD_BRIDGE_MAX_CHUNKS
+    && message.index >= 0
+    && message.index < message.total
+    && message.bytes.length <= CLIPBOARD_BRIDGE_MAX_CHUNK_BYTES
+    && message.bytes.every(byte => Number.isInteger(byte) && byte >= 0 && byte <= 255)
+    && (message.mimeType === "image/png" || message.mimeType === "image/jpeg" || message.mimeType === "image/webp");
 }
 
 function refreshClipboardReadPermissionState(): void {
@@ -575,6 +669,66 @@ chrome.runtime.onConnect.addListener(port => {
 });
 
 chrome.runtime.onMessage.addListener((message: RuntimeMessage, sender, sendResponse) => {
+  if (message.type === "CLIPBOARD_BRIDGE_REQUEST") {
+    if (!supportedClipboardBridgeSender(sender)
+      || !isBridgeRequestId(message.requestId)
+      || !message.activation
+      || message.activation.eventTrusted !== true
+      || message.activation.userActivationActive !== true
+      || clipboardBridgeRequests.has(message.requestId)) {
+      sendResponse({ type: "CLIPBOARD_BRIDGE_REQUEST_RESULT", requestId: message.requestId, accepted: false });
+      return false;
+    }
+    const request: ClipboardBridgeRequest = {
+      requestId: message.requestId,
+      tabId: sender.tab.id,
+      frameId: sender.frameId,
+      documentId: sender.documentId,
+      timeoutHandle: setTimeout(() => {
+        void finishClipboardBridge(message.requestId, {
+          type: "CLIPBOARD_BRIDGE_RESULT",
+          requestId: message.requestId,
+          status: "FAILED",
+        });
+      }, CLIPBOARD_BRIDGE_TIMEOUT_MS),
+    };
+    clipboardBridgeRequests.set(message.requestId, request);
+    // Acknowledge before any await so the content document retains a clear
+    // request lineage while the offscreen document is being created.
+    sendResponse({ type: "CLIPBOARD_BRIDGE_REQUEST_RESULT", requestId: message.requestId, accepted: true });
+    void ensureClipboardOffscreenDocument()
+      .then(() => chrome.runtime.sendMessage({
+        type: "CLIPBOARD_BRIDGE_OFFSCREEN_READ",
+        requestId: message.requestId,
+      } satisfies Extract<RuntimeMessage, { type: "CLIPBOARD_BRIDGE_OFFSCREEN_READ" }>))
+      .catch(() => finishClipboardBridge(message.requestId, {
+        type: "CLIPBOARD_BRIDGE_RESULT",
+        requestId: message.requestId,
+        status: "FAILED",
+      }));
+    return false;
+  }
+
+  if (message.type === "CLIPBOARD_BRIDGE_CHUNK") {
+    if (!isClipboardOffscreenSender(sender) || !validateBridgeChunk(message)) return false;
+    const request = clipboardBridgeRequests.get(message.requestId);
+    if (!request) return false;
+    void sendBridgeToContent(request, message).then(ok => sendResponse({ ok })).catch(() => sendResponse({ ok: false }));
+    return true;
+  }
+
+  if (message.type === "CLIPBOARD_BRIDGE_RESULT") {
+    if (!isClipboardOffscreenSender(sender) || !isBridgeRequestId(message.requestId)) return false;
+    const request = clipboardBridgeRequests.get(message.requestId);
+    if (!request) return false;
+    // Only the final result releases the request and closes the offscreen
+    // document; chunks remain in-flight until this exact request completes.
+    void finishClipboardBridge(message.requestId, message)
+      .then(() => sendResponse({ ok: true }))
+      .catch(() => sendResponse({ ok: false }));
+    return true;
+  }
+
   if (message.type === "CLIPBOARD_PERMISSION_STATE_REQUEST") {
     if (!supportedClipboardPermissionSender(sender)) {
       sendResponse({ type: "CLIPBOARD_PERMISSION_STATE_RESULT", granted: false });

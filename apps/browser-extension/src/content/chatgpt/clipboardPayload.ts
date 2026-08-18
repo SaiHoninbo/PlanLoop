@@ -19,6 +19,13 @@ export type ClipboardReadResult =
   | { status: "EMPTY" | "UNSUPPORTED" | "DENIED" | "FAILED" };
 
 export interface ClipboardReader {
+  /**
+   * Extension-owned one-shot snapshot seam. The offscreen bridge uses this
+   * because Blob/File values cannot safely cross the runtime JSON message
+   * boundary as ClipboardItems. Direct read/readText remain available for
+   * unit fixtures and the isolated offscreen context.
+   */
+  readSnapshot?: () => Promise<ClipboardReadResult>;
   read?: () => Promise<readonly ClipboardItem[]>;
   readText?: () => Promise<string>;
 }
@@ -86,6 +93,13 @@ export async function readClipboardContent(
   clipboard: ClipboardReader | undefined,
 ): Promise<ClipboardReadResult> {
   if (!clipboard) return { status: "FAILED" };
+  if (typeof clipboard.readSnapshot === "function") {
+    try {
+      return await clipboard.readSnapshot();
+    } catch {
+      return { status: "FAILED" };
+    }
+  }
   if (typeof clipboard.read !== "function") {
     if (typeof clipboard.readText !== "function") return { status: "FAILED" };
     try {

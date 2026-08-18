@@ -132,8 +132,31 @@ export type RuntimeMessage =
   | {
       type: "CLIPBOARD_PERMISSION_REQUEST";
       activation: { eventTrusted: boolean; userActivationActive: boolean };
-    }
+  }
   | { type: "CLIPBOARD_PERMISSION_RESULT"; granted: boolean; requiresFreshActivation: true }
+  | {
+      type: "CLIPBOARD_BRIDGE_REQUEST";
+      requestId: string;
+      activation: { eventTrusted: boolean; userActivationActive: boolean };
+    }
+  | { type: "CLIPBOARD_BRIDGE_REQUEST_RESULT"; requestId: string; accepted: boolean }
+  | { type: "CLIPBOARD_BRIDGE_OFFSCREEN_READ"; requestId: string }
+  | {
+      type: "CLIPBOARD_BRIDGE_CHUNK";
+      requestId: string;
+      index: number;
+      total: number;
+      mimeType: "image/png" | "image/jpeg" | "image/webp";
+      bytes: number[];
+    }
+  | {
+      type: "CLIPBOARD_BRIDGE_RESULT";
+      requestId: string;
+      status: "OK" | "EMPTY" | "UNSUPPORTED" | "DENIED" | "FAILED";
+      text?: string;
+      html?: string;
+      image?: { mimeType: "image/png" | "image/jpeg" | "image/webp"; size: number; chunkCount: number };
+    }
   | { type: "PANEL_READY"; windowId?: number }
   | { type: "PANEL_REQUEST_CONTEXT"; windowId?: number }
   | { type: "PANEL_REQUEST_SNAPSHOT"; tabId?: number; windowId?: number }

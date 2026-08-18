@@ -60,6 +60,7 @@ export default defineConfig({
       input: {
         background: "src/background/serviceWorker.ts",
         sidepanel: "sidepanel.html",
+        offscreen: "offscreen.html",
       },
       output: {
         entryFileNames: chunk => {

@@ -1,5 +1,5 @@
 {
-  "permissions": ["storage", "sidePanel", "activeTab"],
+  "permissions": ["storage", "sidePanel", "activeTab", "offscreen"],
   "optional_permissions": ["clipboardRead"],
   "host_permissions": ["https://chatgpt.com/*"],
   "action": {

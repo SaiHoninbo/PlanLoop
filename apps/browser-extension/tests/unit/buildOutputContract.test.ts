@@ -6,6 +6,7 @@ describe("build output contract", () => {
       const source = fs.readFileSync("vite.config.ts", "utf8");
       expect(source).toContain('return `${chunk.name}.js`;');
       expect(source).toContain('"sidepanel.css"');
+      expect(source).toContain('offscreen: "offscreen.html"');
       const contentSource = fs.readFileSync("vite.content.config.ts", "utf8");
       expect(contentSource).toContain('input: "src/content/chatgpt/index.ts"');
       expect(contentSource).toContain('format: "iife"');
