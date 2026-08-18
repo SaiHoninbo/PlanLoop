@@ -40,6 +40,8 @@ import {
 } from "./quickActionBar.js";
 import { executeClipboardCommand } from "./clipboardCommand.js";
 import { createOffscreenClipboardReader } from "./clipboardBridge.js";
+import { createClipboardReaderForActivation } from "./clipboardReaderCoordinator.js";
+import type { ClipboardReader } from "./clipboardPayload.js";
 import {
   acceptsClipboardPermissionStateResponse,
   nextClipboardPermissionStateRevision,
@@ -261,18 +263,19 @@ function isTrustedClipboardActivation(activation: ClipboardActivation): boolean 
 
 /**
  * Prefer the focused ChatGPT document's Clipboard API for the activation that
- * came from the toolbar click. An offscreen document is deliberately kept as
- * a fallback only for browsers that do not expose the API in the content
- * document: Chromium does not give an offscreen document a focused browsing
- * context, so navigator.clipboard there can fail even while the extension's
- * clipboardRead permission is granted.
+ * came from the toolbar click. The coordinator uses the extension-owned
+ * offscreen CLIPBOARD document only after the focused page explicitly exposes
+ * an empty snapshot: Chromium can hide image items from a content script even
+ * while the extension's clipboardRead permission is granted. The offscreen
+ * context remains bounded and fail-closed when it cannot read the snapshot.
  */
-function clipboardReaderForActivation(activation: ClipboardActivation): NonNullable<Parameters<typeof executeClipboardCommand>[4]> {
+function clipboardReaderForActivation(activation: ClipboardActivation): ClipboardReader {
   const clipboard = document.defaultView?.navigator.clipboard;
-  if (clipboard && (typeof clipboard.read === "function" || typeof clipboard.readText === "function")) {
-    return clipboard;
-  }
-  return createOffscreenClipboardReader(activation);
+  return createClipboardReaderForActivation(
+    document,
+    clipboard,
+    createOffscreenClipboardReader(activation),
+  );
 }
 
 async function refreshClipboardReadPermissionState(): Promise<void> {
