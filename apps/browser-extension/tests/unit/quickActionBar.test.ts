@@ -85,6 +85,23 @@ describe("quick action composer insertion", () => {
     expect(composer.textContent).toContain("第二行");
   });
 
+  it("uses the host editing transaction when execCommand is available", () => {
+    const dom = createDom(`<main><div id="prompt-textarea" contenteditable="true">原文</div></main>`);
+    const composer = dom.window.document.querySelector<HTMLElement>("#prompt-textarea")!;
+    Object.defineProperty(composer, "isContentEditable", { value: true });
+    composer.focus();
+    const execCommand = vi.fn((command: string, _showUi?: boolean, value?: string) => {
+      if (command !== "insertText" || typeof value !== "string") return false;
+      composer.textContent = `${composer.textContent ?? ""}${value}`;
+      return true;
+    });
+    Object.defineProperty(dom.window.document, "execCommand", { configurable: true, value: execCommand });
+
+    expect(pasteComposer(dom.window.document, " host text")).toBe(true);
+    expect(execCommand).toHaveBeenCalledWith("insertText", false, " host text");
+    expect(composer.textContent).toBe("原文 host text");
+  });
+
   it("preserves safe clipboard HTML such as YAML code blocks in a contenteditable", () => {
     const dom = createDom(`<main><div id="prompt-textarea" contenteditable="true"></div></main>`);
     const composer = dom.window.document.querySelector<HTMLElement>("#prompt-textarea")!;

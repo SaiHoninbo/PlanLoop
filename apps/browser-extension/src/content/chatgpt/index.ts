@@ -259,6 +259,22 @@ function isTrustedClipboardActivation(activation: ClipboardActivation): boolean 
   return activation.eventTrusted === true && activation.userActivationActive === true;
 }
 
+/**
+ * Prefer the focused ChatGPT document's Clipboard API for the activation that
+ * came from the toolbar click. An offscreen document is deliberately kept as
+ * a fallback only for browsers that do not expose the API in the content
+ * document: Chromium does not give an offscreen document a focused browsing
+ * context, so navigator.clipboard there can fail even while the extension's
+ * clipboardRead permission is granted.
+ */
+function clipboardReaderForActivation(activation: ClipboardActivation): NonNullable<Parameters<typeof executeClipboardCommand>[4]> {
+  const clipboard = document.defaultView?.navigator.clipboard;
+  if (clipboard && (typeof clipboard.read === "function" || typeof clipboard.readText === "function")) {
+    return clipboard;
+  }
+  return createOffscreenClipboardReader(activation);
+}
+
 async function refreshClipboardReadPermissionState(): Promise<void> {
   const revisionAtRequest = clipboardPermissionStateRevision;
   const response = await sendRuntimeRequest<{ type: "CLIPBOARD_PERMISSION_STATE_RESULT"; granted: boolean }>({
@@ -328,7 +344,7 @@ async function executeClipboardFromToolbar(
     mode,
     selection,
     streaming,
-    createOffscreenClipboardReader(activation),
+    clipboardReaderForActivation(activation),
     { activation },
   );
   if (result.status === "BLOCKED" && result.reason === "CLIPBOARD_UNAVAILABLE") {

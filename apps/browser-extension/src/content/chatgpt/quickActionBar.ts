@@ -444,6 +444,25 @@ export function pasteComposerWithReceipt(
     : null;
   const appendRange = document.createRange();
   const nextRange = savedRange ?? (appendRange.selectNodeContents(composer), appendRange.collapse(false), appendRange);
+  // Use the browser's editing command for plain text when available. ChatGPT
+  // currently owns a React/contenteditable editor; direct DOM insertion can
+  // leave the visible draft changed while React still believes it is empty,
+  // which keeps its native send control in the voice/idle state. execCommand
+  // performs the same editing transaction as a real paste and emits the host
+  // beforeinput/input lifecycle. JSDOM and older hosts may not expose it, so
+  // retain the deterministic DOM fallback for those environments.
+  if (!html) {
+    composer.focus();
+    const currentSelection = document.getSelection();
+    currentSelection?.removeAllRanges();
+    currentSelection?.addRange(nextRange);
+    const execCommand = (document as Document & {
+      execCommand?: (command: string, showUi?: boolean, value?: string) => boolean;
+    }).execCommand;
+    if (typeof execCommand === "function" && execCommand.call(document, "insertText", false, text)) {
+      return { composer };
+    }
+  }
   const finalRange = html ? insertClipboardHtml(document, nextRange, html) ?? insertFormattedText(document, nextRange, text) : insertFormattedText(document, nextRange, text);
   composer.focus();
   const currentSelection = document.getSelection();
