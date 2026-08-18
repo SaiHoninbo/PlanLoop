@@ -155,6 +155,7 @@ export async function bindGoalRepository(
     await tx.$queryRaw`SELECT "id" FROM "GoalVersion" WHERE "id" = ${request.goalVersionId}::uuid FOR UPDATE`;
     const version = await tx.goalVersion.findUnique({ where: { id: request.goalVersionId } });
     if (!goal || !version || goal.workspaceId !== request.workspaceId || version.goalId !== goal.id || version.workspaceId !== goal.workspaceId) throw new CloudDomainError("GOAL_VERSION_NOT_FOUND", "explicit goal version was not found", 404);
+    if (!goal.codexGoalId) throw new CloudDomainError("PROVIDER_GOAL_REQUIRED", "formal Goal repository binding requires a provider Goal identity", 409);
     assertGoalIsResumable(goal);
     if (version.status !== "ACTIVE") throw new CloudDomainError("GOAL_VERSION_NOT_ACTIVATABLE", "GoalVersion must be ACTIVE before binding", 409);
     const repository = lockedRepository;

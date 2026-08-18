@@ -20,6 +20,29 @@ describe("cloud runtime configuration", () => {
     expect(config.internalBetaRecoveryHeaderFile).toBeNull();
   });
 
+  it("requires an explicit HTTPS trust root for platform bootstrap and binds OIDC transport to it", () => {
+    const base = {
+      NODE_ENV: "test",
+      PLANLOOP_PLATFORM_BOOTSTRAP_ENABLED: "true",
+      PLANLOOP_PLATFORM_BOOTSTRAP_OPERATION_ID: "00000000-0000-4000-8000-000000000015",
+      PLANLOOP_PLATFORM_BOOTSTRAP_OPERATOR_KEY_SHA256: "a".repeat(64),
+      PLANLOOP_PLATFORM_BOOTSTRAP_RESOLUTION_MODE: "ISSUER_AUDIENCE_UNIQUE",
+      PLANLOOP_PLATFORM_BOOTSTRAP_ISSUER: "https://bootstrap-idp.example/",
+      PLANLOOP_PLATFORM_BOOTSTRAP_AUDIENCE: "planloop-bootstrap",
+      PLANLOOP_PLATFORM_BOOTSTRAP_JWKS_URI: "https://bootstrap-idp.example/.well-known/jwks.json",
+      PLANLOOP_PLATFORM_BOOTSTRAP_ALLOWED_ALGORITHMS: "RS256",
+      PLANLOOP_PLATFORM_BOOTSTRAP_AUTHORIZATION_ENDPOINT: "https://bootstrap-idp.example/authorize",
+      PLANLOOP_PLATFORM_BOOTSTRAP_TOKEN_ENDPOINT: "https://bootstrap-idp.example/token",
+      PLANLOOP_PLATFORM_BOOTSTRAP_OAUTH_CLIENT_ID: "planloop-bootstrap",
+      PLANLOOP_PLATFORM_BOOTSTRAP_OAUTH_SCOPES: "openid",
+      PLANLOOP_PLATFORM_BOOTSTRAP_PKCE_METHOD: "S256",
+      PLANLOOP_PLATFORM_BOOTSTRAP_REDIRECT_URI: "https://planloop.example/bootstrap/callback",
+    };
+    expect(loadRuntimeConfig(base).platformBootstrap?.trustRoot.normalizedIssuer).toBe("https://bootstrap-idp.example");
+    expect(() => loadRuntimeConfig({ ...base, PLANLOOP_PLATFORM_BOOTSTRAP_ISSUER: "http://bootstrap-idp.example" })).toThrowError("canonical HTTPS issuer");
+    expect(() => loadRuntimeConfig({ ...base, PLANLOOP_BOOTSTRAP_OIDC_TRANSPORT_ENABLED: "true", PLANLOOP_BOOTSTRAP_OIDC_COOKIE_KEY_HEX: "a".repeat(64), PLANLOOP_PLATFORM_BOOTSTRAP_PKCE_METHOD: "plain" })).toThrowError("PKCE_METHOD=S256");
+  });
+
   it("loads the internal-beta recovery header path only outside production", () => {
     const config = loadRuntimeConfig({
       NODE_ENV: "development",

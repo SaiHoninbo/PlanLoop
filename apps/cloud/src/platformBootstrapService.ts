@@ -1,0 +1,352 @@
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
+import { decodeJwt, decodeProtectedHeader, importJWK, jwtVerify, type JWK } from "jose";
+import { Prisma, PrismaClient } from "@prisma/client";
+import { assertProviderBindingShape, normalizeIssuer } from "@planloop/shared-contracts";
+import { CloudDomainError } from "./errors.js";
+import { JwksResolver } from "./jwksResolver.js";
+import { deriveSubjectHash } from "./subjectIdentity.js";
+
+export const PLATFORM_BOOTSTRAP_KEY = "PLANLOOP_PLATFORM_AUTHORITY_GENESIS_V1";
+const ASYMMETRIC_BOOTSTRAP_ALGORITHMS = new Set(["RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512", "EdDSA"]);
+const BOOTSTRAP_ID_TOKEN_IAT_SKEW_SECONDS = 300;
+
+export interface PlatformBootstrapTrustRoot {
+  normalizedIssuer: string;
+  canonicalAudience: string;
+  resolutionMode: "ISSUER_AUDIENCE_UNIQUE" | "ISSUER_AUDIENCE_TENANT_CLAIM";
+  tenantClaimName: string | null;
+  canonicalTenantClaimValue: string | null;
+  jwksUri: string;
+  allowedAlgorithms: readonly string[];
+  authorizationEndpoint: string;
+  tokenEndpoint: string;
+  oauthClientId: string;
+  oauthScopes: readonly string[];
+  pkceMethod: string;
+  redirectUri: string;
+}
+
+export interface PlatformBootstrapConfig {
+  enabled: true;
+  operationId: string;
+  operatorKeySha256: string;
+  trustRoot: PlatformBootstrapTrustRoot;
+}
+
+export interface PlatformBootstrapRequest {
+  operationId: string;
+  organizationSlug: string;
+  organizationDisplayName: string;
+  workspaceSlug: string;
+  workspaceDisplayName: string;
+}
+
+export interface PlatformBootstrapReadback {
+  created: boolean;
+  guardId: string;
+  operationId: string;
+  organizationId: string;
+  workspaceId: string;
+  providerId: string;
+  userId: string;
+  membershipId: string;
+  requestDigest: string;
+  resultDigest: string;
+  auditDigest: string;
+  status: "CONSUMED";
+  createdAt: string;
+  consumedAt: string;
+}
+
+export interface PlatformBootstrapRuntime {
+  config: PlatformBootstrapConfig;
+  prisma: PrismaClient;
+  jwks: JwksResolver;
+  subjectHashSecret: string;
+}
+
+interface BootstrapIdentity {
+  subject: string;
+  normalizedIssuer: string;
+  tenantClaimValue: string | null;
+}
+
+function sha256(value: string): string {
+  return createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+function stableJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
+  if (value && typeof value === "object") {
+    return `{${Object.entries(value as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b)).map(([key, item]) => `${JSON.stringify(key)}:${stableJson(item)}`).join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+
+function digest(value: unknown): string {
+  return sha256(stableJson(value));
+}
+
+function operatorKeyMatches(value: string, expectedHexDigest: string): boolean {
+  const actual = Buffer.from(sha256(value), "hex");
+  const expected = Buffer.from(expectedHexDigest, "hex");
+  return actual.length === expected.length && timingSafeEqual(actual, expected);
+}
+
+function assertBootstrapInput(input: PlatformBootstrapRequest): void {
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(input.operationId)) {
+    throw new CloudDomainError("OPERATOR_OPERATION_ID_INVALID", "bootstrap operation id is invalid", 403);
+  }
+  for (const [name, value, max] of [
+    ["organizationSlug", input.organizationSlug, 64],
+    ["workspaceSlug", input.workspaceSlug, 64],
+    ["organizationDisplayName", input.organizationDisplayName, 256],
+    ["workspaceDisplayName", input.workspaceDisplayName, 256],
+  ] as const) {
+    if (!value.trim() || value.length > max || /[\u0000-\u001f\u007f]/.test(value)) {
+      throw new CloudDomainError("INVALID_REQUEST", `${name} is invalid`, 400);
+    }
+  }
+  for (const [name, value] of [["organizationSlug", input.organizationSlug], ["workspaceSlug", input.workspaceSlug]] as const) {
+    if (!/^[a-z0-9][a-z0-9-]{0,62}[a-z0-9]$/.test(value.trim().toLowerCase())) {
+      throw new CloudDomainError("INVALID_REQUEST", `${name} is invalid`, 400);
+    }
+  }
+}
+
+function assertTrustRoot(root: PlatformBootstrapTrustRoot): void {
+  try {
+    assertProviderBindingShape({
+      id: randomUUID(),
+      organizationId: randomUUID(),
+      normalizedIssuer: root.normalizedIssuer,
+      canonicalAudience: root.canonicalAudience,
+      resolutionMode: root.resolutionMode,
+      tenantClaimName: root.tenantClaimName,
+      canonicalTenantClaimValue: root.canonicalTenantClaimValue,
+      jwksUri: root.jwksUri,
+      allowedAlgorithms: root.allowedAlgorithms,
+      enabled: true,
+    });
+    for (const endpoint of [root.jwksUri, root.authorizationEndpoint, root.tokenEndpoint, root.redirectUri]) {
+      const url = new URL(endpoint);
+      if (url.protocol !== "https:" || url.username || url.password || url.hash) throw new Error("unsafe endpoint");
+    }
+    if (root.allowedAlgorithms.length === 0 || root.allowedAlgorithms.some(algorithm => !ASYMMETRIC_BOOTSTRAP_ALGORITHMS.has(algorithm))) {
+      throw new Error("bootstrap trust root must use an explicit asymmetric algorithm allowlist");
+    }
+  } catch {
+    throw new CloudDomainError("BOOTSTRAP_TRUST_ROOT_INVALID", "configured bootstrap provider trust root is invalid", 500);
+  }
+}
+
+function asAudienceList(value: unknown): string[] {
+  if (typeof value === "string") return [value];
+  return Array.isArray(value) && value.every(item => typeof item === "string") ? value : [];
+}
+
+function bootstrapIdTokenClaimsAreValid(claims: ReturnType<typeof decodeJwt>, root: PlatformBootstrapTrustRoot, now: number): boolean {
+  const audiences = asAudienceList(claims.aud);
+  const clientId = root.oauthClientId;
+  if (!audiences.includes(clientId)) return false;
+  const trustedAudiences = new Set([clientId, root.canonicalAudience]);
+  if (audiences.some(audience => !trustedAudiences.has(audience))) return false;
+  if (audiences.length > 1 && claims.azp !== clientId) return false;
+  if (claims.azp !== undefined && claims.azp !== clientId) return false;
+  if (typeof claims.iat !== "number" || !Number.isFinite(claims.iat) || claims.iat < 0) return false;
+  return Math.abs(claims.iat * 1_000 - now) <= BOOTSTRAP_ID_TOKEN_IAT_SKEW_SECONDS * 1_000;
+}
+
+async function validateBootstrapProviderToken(token: string, root: PlatformBootstrapTrustRoot, jwks: JwksResolver, now = Date.now(), expectedNonce?: string): Promise<BootstrapIdentity> {
+  let claims: ReturnType<typeof decodeJwt>;
+  let header: ReturnType<typeof decodeProtectedHeader>;
+  try {
+    claims = decodeJwt(token);
+    header = decodeProtectedHeader(token);
+  } catch {
+    throw new CloudDomainError("INVALID_ACCESS_TOKEN", "bootstrap token cannot be decoded", 401);
+  }
+  const issuer = typeof claims.iss === "string" ? claims.iss : "";
+  const audiences = asAudienceList(claims.aud);
+  const expectedAudience = expectedNonce === undefined ? root.canonicalAudience : root.oauthClientId;
+  if (!issuer || !audiences.includes(expectedAudience) || typeof header.alg !== "string" || typeof header.kid !== "string" || !header.kid) {
+    throw new CloudDomainError("ACCESS_TOKEN_NOT_AUTHORIZED", "bootstrap token lacks trusted claims", 401);
+  }
+  let normalizedIssuer: string;
+  try {
+    normalizedIssuer = normalizeIssuer(issuer);
+  } catch {
+    throw new CloudDomainError("ACCESS_TOKEN_NOT_AUTHORIZED", "bootstrap token issuer is invalid", 401);
+  }
+  if (normalizedIssuer !== root.normalizedIssuer) {
+    throw new CloudDomainError("ACCESS_TOKEN_NOT_AUTHORIZED", "bootstrap token issuer is not trusted", 401);
+  }
+  const keys: readonly JWK[] = await jwks.resolve(root.jwksUri, typeof header.kid === "string" ? header.kid : undefined).catch(() => {
+    throw new CloudDomainError("BOOTSTRAP_TRUST_ROOT_UNAVAILABLE", "bootstrap JWKS could not be resolved", 503);
+  });
+  const validated: BootstrapIdentity[] = [];
+  for (const key of keys) {
+    try {
+      const verificationKey = await importJWK(key, typeof key.alg === "string" ? key.alg : root.allowedAlgorithms[0]);
+      const result = await jwtVerify(token, verificationKey, {
+        algorithms: [...root.allowedAlgorithms],
+        audience: expectedAudience,
+        issuer: root.normalizedIssuer,
+        currentDate: new Date(now),
+      });
+      if (typeof result.payload.sub !== "string" || typeof result.payload.exp !== "number") continue;
+      if (expectedNonce !== undefined && (!bootstrapIdTokenClaimsAreValid(result.payload, root, now) || result.payload.nonce !== expectedNonce)) continue;
+      let tenantClaimValue: string | null = null;
+      if (root.resolutionMode === "ISSUER_AUDIENCE_TENANT_CLAIM") {
+        if (!root.tenantClaimName || root.canonicalTenantClaimValue === null || result.payload[root.tenantClaimName] !== root.canonicalTenantClaimValue) continue;
+        tenantClaimValue = root.canonicalTenantClaimValue;
+      }
+      validated.push({ subject: result.payload.sub, normalizedIssuer: root.normalizedIssuer, tenantClaimValue });
+    } catch {
+      // Continue through all trusted keys; no single failed key is authority.
+    }
+  }
+  if (validated.length !== 1) throw new CloudDomainError("ACCESS_TOKEN_NOT_AUTHORIZED", "bootstrap token did not validate against exactly one trusted key", 401);
+  return validated[0];
+}
+
+function mapAudit(row: any, created: boolean): PlatformBootstrapReadback {
+  const metadata = row.metadata as Record<string, unknown>;
+  return {
+    created,
+    guardId: row.guardId,
+    operationId: row.operationId,
+    organizationId: row.organizationId,
+    workspaceId: row.workspaceId,
+    providerId: row.providerId,
+    userId: row.userId,
+    membershipId: row.membershipId,
+    requestDigest: row.requestDigest,
+    resultDigest: row.resultDigest,
+    auditDigest: row.auditDigest,
+    status: "CONSUMED",
+    createdAt: new Date(row.createdAt).toISOString(),
+    consumedAt: typeof metadata.consumedAt === "string" ? metadata.consumedAt : new Date(row.createdAt).toISOString(),
+  };
+}
+
+function assertExistingAuditIntegrity(guard: any, audit: any): void {
+  if (guard.platformKey !== PLATFORM_BOOTSTRAP_KEY || guard.status !== "CONSUMED" || !guard.consumedAt || !audit || audit.action !== "PLATFORM_AUTHORITY_BOOTSTRAPPED" || audit.guardId !== guard.id || audit.operationId !== guard.operationId || audit.requestDigest !== guard.requestDigest || audit.resultDigest !== guard.resultDigest) {
+    throw new CloudDomainError("PLATFORM_BOOTSTRAP_INTEGRITY_FAILURE", "platform bootstrap audit is incomplete or inconsistent", 500);
+  }
+  const expected = digest({
+    action: audit.action,
+    guardId: audit.guardId,
+    operationId: audit.operationId,
+    organizationId: audit.organizationId,
+    workspaceId: audit.workspaceId,
+    providerId: audit.providerId,
+    userId: audit.userId,
+    membershipId: audit.membershipId,
+    actorUserId: audit.actorUserId,
+    requestDigest: audit.requestDigest,
+    resultDigest: audit.resultDigest,
+    metadata: audit.metadata,
+  });
+  if (audit.auditDigest !== expected) throw new CloudDomainError("PLATFORM_BOOTSTRAP_INTEGRITY_FAILURE", "platform bootstrap audit digest is invalid", 500);
+}
+
+export async function admitPlatformBootstrap(
+  runtime: PlatformBootstrapRuntime,
+  input: PlatformBootstrapRequest,
+  operatorKey: string,
+  providerToken: string,
+  expectedNonce?: string,
+): Promise<PlatformBootstrapReadback> {
+  if (!runtime.config.enabled) throw new CloudDomainError("PLATFORM_BOOTSTRAP_DISABLED", "platform bootstrap is disabled", 404);
+  assertTrustRoot(runtime.config.trustRoot);
+  assertBootstrapInput(input);
+  if (input.operationId !== runtime.config.operationId) throw new CloudDomainError("OPERATOR_OPERATION_ID_INVALID", "bootstrap operation id is not authorized", 403);
+  if (!operatorKey || !operatorKeyMatches(operatorKey, runtime.config.operatorKeySha256)) throw new CloudDomainError("OPERATOR_KEY_INVALID", "bootstrap operator key is not authorized", 403);
+  const identity = await validateBootstrapProviderToken(providerToken, runtime.config.trustRoot, runtime.jwks, Date.now(), expectedNonce);
+  const requestDigest = digest({
+    operationId: input.operationId,
+    organizationSlug: input.organizationSlug.trim().toLowerCase(),
+    organizationDisplayName: input.organizationDisplayName.trim(),
+    workspaceSlug: input.workspaceSlug.trim().toLowerCase(),
+    workspaceDisplayName: input.workspaceDisplayName.trim(),
+    provider: runtime.config.trustRoot,
+    subject: identity.subject,
+    normalizedIssuer: identity.normalizedIssuer,
+    tenantClaimValue: identity.tenantClaimValue,
+  });
+  try {
+    return await runtime.prisma.$transaction(async (tx) => {
+      const existingByOperation = await tx.platformBootstrapGuard.findUnique({ where: { operationId: input.operationId } });
+      if (existingByOperation) {
+        if (existingByOperation.requestDigest !== requestDigest) throw new CloudDomainError("PLATFORM_BOOTSTRAP_IDEMPOTENCY_CONFLICT", "operation id was reused with a different request", 409);
+        const audit = await tx.platformBootstrapAuditEvent.findUnique({ where: { guardId: existingByOperation.id } });
+        assertExistingAuditIntegrity(existingByOperation, audit);
+        return mapAudit(audit, false);
+      }
+      const existingPlatform = await tx.platformBootstrapGuard.findUnique({ where: { platformKey: PLATFORM_BOOTSTRAP_KEY } });
+      if (existingPlatform) throw new CloudDomainError("PLATFORM_ALREADY_INITIALIZED", "platform authority bootstrap has already been consumed", 409);
+      const [organizationCount, workspaceCount, providerCount, userCount, membershipCount] = await Promise.all([
+        tx.organization.count(),
+        tx.workspace.count(),
+        tx.organizationIdentityProvider.count(),
+        tx.user.count(),
+        tx.membership.count(),
+      ]);
+      if (organizationCount || workspaceCount || providerCount || userCount || membershipCount) {
+        throw new CloudDomainError("PLATFORM_PARTIAL_STATE", "platform contains existing authority rows and cannot be bootstrapped", 409);
+      }
+      const ids = {
+        guardId: randomUUID(),
+        organizationId: randomUUID(),
+        workspaceId: randomUUID(),
+        providerId: randomUUID(),
+        userId: randomUUID(),
+        membershipId: randomUUID(),
+        auditId: randomUUID(),
+      };
+      const createdAt = new Date();
+      const consumedAt = createdAt.toISOString();
+      const metadata = {
+        platformKey: PLATFORM_BOOTSTRAP_KEY,
+        organizationSlug: input.organizationSlug.trim().toLowerCase(),
+        workspaceSlug: input.workspaceSlug.trim().toLowerCase(),
+        organizationDisplayName: input.organizationDisplayName.trim(),
+        workspaceDisplayName: input.workspaceDisplayName.trim(),
+        providerId: ids.providerId,
+        userId: ids.userId,
+        membershipId: ids.membershipId,
+        consumedAt,
+      };
+      const resultDigest = digest({ ...ids, operationId: input.operationId, requestDigest, status: "CONSUMED" });
+      const auditDigest = digest({
+        action: "PLATFORM_AUTHORITY_BOOTSTRAPPED",
+        guardId: ids.guardId,
+        operationId: input.operationId,
+        organizationId: ids.organizationId,
+        workspaceId: ids.workspaceId,
+        providerId: ids.providerId,
+        userId: ids.userId,
+        membershipId: ids.membershipId,
+        actorUserId: ids.userId,
+        requestDigest,
+        resultDigest,
+        metadata,
+      });
+      await tx.platformBootstrapGuard.create({ data: { id: ids.guardId, platformKey: PLATFORM_BOOTSTRAP_KEY, operationId: input.operationId, requestDigest, resultDigest, status: "CONSUMED", createdAt, consumedAt: createdAt } });
+      await tx.organization.create({ data: { id: ids.organizationId, slug: input.organizationSlug.trim().toLowerCase(), displayName: input.organizationDisplayName.trim() } });
+      await tx.workspace.create({ data: { id: ids.workspaceId, organizationId: ids.organizationId, slug: input.workspaceSlug.trim().toLowerCase(), displayName: input.workspaceDisplayName.trim() } });
+      await tx.organizationIdentityProvider.create({ data: { id: ids.providerId, organizationId: ids.organizationId, normalizedIssuer: runtime.config.trustRoot.normalizedIssuer, canonicalAudience: runtime.config.trustRoot.canonicalAudience, resolutionMode: runtime.config.trustRoot.resolutionMode, tenantClaimName: runtime.config.trustRoot.tenantClaimName, canonicalTenantClaimValue: runtime.config.trustRoot.canonicalTenantClaimValue, jwksUri: runtime.config.trustRoot.jwksUri, allowedAlgorithms: [...runtime.config.trustRoot.allowedAlgorithms], authorizationEndpoint: runtime.config.trustRoot.authorizationEndpoint, tokenEndpoint: runtime.config.trustRoot.tokenEndpoint, oauthClientId: runtime.config.trustRoot.oauthClientId, oauthScopes: [...runtime.config.trustRoot.oauthScopes], pkceMethod: runtime.config.trustRoot.pkceMethod, redirectUri: runtime.config.trustRoot.redirectUri } });
+      await tx.user.create({ data: { id: ids.userId, subjectHash: deriveSubjectHash(identity.normalizedIssuer, identity.subject, runtime.subjectHashSecret) } });
+      await tx.membership.create({ data: { id: ids.membershipId, userId: ids.userId, workspaceId: ids.workspaceId, role: "workspace_owner", status: "ACTIVE" } });
+      const audit = await tx.platformBootstrapAuditEvent.create({ data: { id: ids.auditId, guardId: ids.guardId, operationId: input.operationId, organizationId: ids.organizationId, workspaceId: ids.workspaceId, providerId: ids.providerId, userId: ids.userId, membershipId: ids.membershipId, actorUserId: ids.userId, action: "PLATFORM_AUTHORITY_BOOTSTRAPPED", requestDigest, resultDigest, auditDigest, metadata, createdAt } });
+      return mapAudit(audit, true);
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+  } catch (error) {
+    if (error instanceof CloudDomainError) throw error;
+    if (error instanceof Prisma.PrismaClientKnownRequestError && (error.code === "P2002" || error.code === "P2034")) {
+      throw new CloudDomainError("PLATFORM_BOOTSTRAP_CONCURRENT_CONFLICT", "another platform bootstrap won the initialization race", 409);
+    }
+    throw error;
+  }
+}

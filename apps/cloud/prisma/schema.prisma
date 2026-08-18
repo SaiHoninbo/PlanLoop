@@ -1,7 +1,6 @@
 generator client {
   provider = "prisma-client-js"
 }
-
 datasource db {
   provider = "postgresql"
   url      = env("DATABASE_URL")
@@ -80,6 +79,10 @@ model User {
   goalSuccessions GoalSuccession[] @relation("GoalSuccessionActors")
   providerThreadBindings ProviderThreadBinding[] @relation("ProviderThreadBindingActors")
   providerGoalBindingAttestations ProviderGoalBindingAttestation[] @relation("ProviderGoalBindingAttestationActors")
+  genesisBootstraps GenesisBootstrap[] @relation("GenesisBootstrapActors")
+  genesisAuditEvents GenesisAuditEvent[] @relation("GenesisAuditEventActors")
+  platformBootstrapAudits PlatformBootstrapAuditEvent[] @relation("PlatformBootstrapAuditUser")
+  platformBootstrapAuditActors PlatformBootstrapAuditEvent[] @relation("PlatformBootstrapAuditActors")
 }
 
 model Organization {
@@ -108,6 +111,10 @@ model Organization {
   providerThreadBindings ProviderThreadBinding[]
   providerGoalBindingAttestations ProviderGoalBindingAttestation[]
   providerGoalBindingAttestationNonces ProviderGoalBindingAttestationNonce[]
+  genesisGuards GenesisGuard[]
+  genesisBootstraps GenesisBootstrap[]
+  genesisAuditEvents GenesisAuditEvent[]
+  platformBootstrapAudits PlatformBootstrapAuditEvent[]
 }
 
 model Workspace {
@@ -138,6 +145,10 @@ model Workspace {
   providerThreadBindings ProviderThreadBinding[]
   providerGoalBindingAttestations ProviderGoalBindingAttestation[]
   providerGoalBindingAttestationNonces ProviderGoalBindingAttestationNonce[]
+  genesisGuards GenesisGuard[]
+  genesisBootstraps GenesisBootstrap[]
+  genesisAuditEvents GenesisAuditEvent[]
+  platformBootstrapAudits PlatformBootstrapAuditEvent[]
   @@unique([organizationId, slug])
   @@unique([id, organizationId])
   @@index([organizationId, active])
@@ -161,6 +172,8 @@ model Membership {
   capabilities ReadonlyCapability[]
   deviceRepositoryLocations DeviceRepositoryLocation[]
   providerGoalBindingAttestations ProviderGoalBindingAttestation[]
+  genesisBootstraps GenesisBootstrap[] @relation("GenesisBootstrapMembership")
+  platformBootstrapAudits PlatformBootstrapAuditEvent[]
   @@unique([userId, workspaceId])
   @@unique([id, workspaceId])
   @@unique([id, workspaceId, userId], map: "Membership_attestation_identity_key")
@@ -204,6 +217,7 @@ model OrganizationIdentityProvider {
   createdAt                  DateTime               @default(now())
   updatedAt                  DateTime               @updatedAt
   organization               Organization           @relation(fields: [organizationId], references: [id])
+  platformBootstrapAudits    PlatformBootstrapAuditEvent[]
   @@index([normalizedIssuer, canonicalAudience, enabled])
   @@index([organizationId, enabled])
 }
@@ -236,6 +250,7 @@ model Device {
   deviceRepositoryLocations DeviceRepositoryLocation[]
   providerGoalBindingAttestations ProviderGoalBindingAttestation[]
   providerGoalBindingAttestationNonces ProviderGoalBindingAttestationNonce[]
+  genesisBootstraps GenesisBootstrap[]
   @@unique([id, organizationId, workspaceId])
   @@index([membershipId, status])
   @@index([membershipId, status, desktopLeaseExpiresAt])
@@ -357,6 +372,8 @@ model LogicalRepository {
   repositoryAliases      RepositoryAlias[]
   deviceRepositoryLocations DeviceRepositoryLocation[]
   providerGoalBindingAttestations ProviderGoalBindingAttestation[]
+  genesisGuards GenesisGuard[]
+  genesisBootstraps GenesisBootstrap[]
   @@unique([id, organizationId, workspaceId])
   @@unique([workspaceId, logicalKey])
   @@index([organizationId, workspaceId, status])
@@ -366,7 +383,8 @@ model Goal {
   id             String   @id @default(uuid()) @db.Uuid
   organizationId String   @db.Uuid
   workspaceId    String   @db.Uuid
-  codexGoalId    String   @unique
+  codexGoalId    String?  @unique
+  planloopGoalRef String? @unique
   status         String   @default("ACTIVE")
   createdByUserId String  @db.Uuid
   createdAt      DateTime @default(now())
@@ -382,6 +400,7 @@ model Goal {
   successorSuccessions GoalSuccession[] @relation("GoalSuccessionSuccessor")
   providerThreadBindings ProviderThreadBinding[]
   providerGoalBindingAttestations ProviderGoalBindingAttestation[]
+  genesisBootstraps GenesisBootstrap[]
   @@unique([id, organizationId, workspaceId])
   @@index([workspaceId, status])
 }
@@ -403,6 +422,7 @@ model GoalVersion {
   createdByUser        User              @relation("GoalVersionCreators", fields: [createdByUserId], references: [id], onDelete: Restrict)
   bindings             GoalRepoBinding[] @relation("GoalRepoBindingVersion")
   providerGoalBindingAttestations ProviderGoalBindingAttestation[]
+  genesisBootstraps GenesisBootstrap[]
   @@unique([goalId, version])
   @@unique([id, organizationId, workspaceId])
   @@unique([id, organizationId, workspaceId, goalId, version, contractDigest], map: "GoalVersion_attestation_identity_key")
@@ -435,6 +455,7 @@ model GoalRepoBinding {
   repository              LogicalRepository @relation(fields: [repositoryId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict)
   boundByUser             User @relation("GoalBindingActors", fields: [boundByUserId], references: [id], onDelete: Restrict)
   providerGoalBindingAttestations ProviderGoalBindingAttestation[] @relation("ProviderGoalBindingAttestationGoalRepoBinding")
+  genesisBootstraps GenesisBootstrap[]
   @@unique([id, organizationId, workspaceId])
   @@unique([id, organizationId, workspaceId, goalId, goalVersionId, goalVersion, sessionId, repositoryId, canonicalRemoteIdentity, branch, inheritedHead, inheritedStatusDigest, authorityRevision], map: "GoalRepoBinding_attestation_identity_key")
   @@unique([goalVersionId])
@@ -522,6 +543,7 @@ model ProviderThreadBinding {
   goal                  Goal @relation(fields: [goalId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict)
   actorUser             User @relation("ProviderThreadBindingActors", fields: [actorUserId], references: [id], onDelete: Restrict)
   providerGoalBindingAttestations ProviderGoalBindingAttestation[] @relation("ProviderGoalBindingAttestationProviderThreadBinding")
+  genesisBootstraps GenesisBootstrap[]
   @@unique([providerGoalId], map: "ProviderThreadBinding_provider_goal_key")
   @@unique([providerThreadId], map: "ProviderThreadBinding_provider_thread_key")
   @@unique([id, organizationId, workspaceId, goalId, providerGoalId, providerThreadId], map: "ProviderThreadBinding_attestation_identity_key")
@@ -577,6 +599,7 @@ model ProviderGoalBindingAttestation {
   deviceRepositoryLocation DeviceRepositoryLocation @relation(fields: [deviceRepositoryLocationId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   attestedByUser          User @relation("ProviderGoalBindingAttestationActors", fields: [attestedByUserId], references: [id], onDelete: Restrict)
   nonceRecords            ProviderGoalBindingAttestationNonce[]
+  genesisBootstraps       GenesisBootstrap[]
   @@unique([id, organizationId, workspaceId], map: "ProviderGoalBindingAttestation_id_scope_key")
   @@unique([id, organizationId, workspaceId, deviceId, sessionId, proofRequestId, providerEvidenceDigest], map: "ProviderGoalBindingAttestation_nonce_identity_key")
   @@unique([id, organizationId, workspaceId, deviceId, sessionId, providerEvidenceDigest], map: "ProviderGoalBindingAttestation_proof_ledger_identity_key")
@@ -621,7 +644,9 @@ model DeviceRepositoryLocation {
   device              Device              @relation(fields: [deviceId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict)
   repository          LogicalRepository   @relation(fields: [repositoryId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict)
   providerGoalBindingAttestations ProviderGoalBindingAttestation[]
+  genesisBootstraps GenesisBootstrap[]
   @@unique([deviceId, repositoryId])
+  @@unique([id, organizationId, workspaceId, membershipId, deviceId, repositoryId, locationRevision, canonicalRepoPathHash, observedAt], map: "DeviceRepositoryLocation_genesis_scope_key")
   @@index([workspaceId, membershipId, repositoryId])
 }
 
@@ -654,6 +679,7 @@ model ControlSession {
   goalRepoBindings   GoalRepoBinding[]   @relation("SessionGoalRepoBindings")
   providerGoalBindingAttestations ProviderGoalBindingAttestation[]
   providerGoalBindingAttestationNonces ProviderGoalBindingAttestationNonce[]
+  genesisBootstraps GenesisBootstrap[]
   @@unique([id, organizationId, workspaceId])
   @@unique([currentGoalRepoBindingId, currentGoalRepoBindingOrganizationId, currentGoalRepoBindingWorkspaceId])
   @@index([currentGoalRepoBindingId])
@@ -681,8 +707,10 @@ model ProviderGoalBindingAttestationNonce {
   device                 Device @relation(fields: [deviceId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict)
   session                ControlSession @relation(fields: [sessionId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict)
   attestation            ProviderGoalBindingAttestation @relation(fields: [attestationId, organizationId, workspaceId, deviceId, sessionId, providerEvidenceDigest], references: [id, organizationId, workspaceId, deviceId, sessionId, providerEvidenceDigest], onDelete: Restrict, onUpdate: Restrict)
+  genesisBootstraps GenesisBootstrap[]
   @@unique([deviceId, nonce], map: "ProviderGoalBindingAttestationNonce_device_nonce_key")
   @@unique([deviceId, requestId], map: "ProviderGoalBindingAttestationNonce_device_request_key")
+  @@unique([organizationId, workspaceId, deviceId, sessionId, attestationId, requestId, nonce, providerEvidenceDigest, proofIssuedAt], map: "ProviderGoalBindingAttestationNonce_genesis_scope_key")
   @@index([retentionExpiresAt], map: "ProviderGoalBindingAttestationNonce_retention_idx")
   @@index([sessionId, createdAt], map: "ProviderGoalBindingAttestationNonce_session_created_idx")
 }
@@ -742,4 +770,194 @@ model AuditEvent {
   organization   Organization @relation(fields: [organizationId], references: [id])
   actorUser      User?        @relation(fields: [actorUserId], references: [id])
   @@index([organizationId, createdAt])
+}
+
+/// Platform-level one-time guard. It intentionally has no foreign keys to the
+/// entities it creates so it can be inserted first in a serializable
+/// transaction against an empty database.
+model PlatformBootstrapGuard {
+  id            String   @id @default(uuid()) @db.Uuid
+  platformKey   String   @unique
+  operationId   String   @unique @db.Uuid
+  requestDigest String
+  resultDigest  String?
+  status        String   @default("CONSUMED")
+  createdAt     DateTime @default(now())
+  consumedAt    DateTime?
+  auditEvent    PlatformBootstrapAuditEvent?
+  @@index([status, createdAt])
+}
+
+/// Immutable audit record for the one-time platform authority bootstrap.
+model PlatformBootstrapAuditEvent {
+  id             String   @id @default(uuid()) @db.Uuid
+  guardId        String   @unique @db.Uuid
+  operationId    String   @unique @db.Uuid
+  organizationId String   @db.Uuid
+  workspaceId    String   @db.Uuid
+  providerId     String   @db.Uuid
+  userId         String   @db.Uuid
+  membershipId   String   @db.Uuid
+  actorUserId    String   @db.Uuid
+  action         String
+  requestDigest  String
+  resultDigest   String
+  auditDigest    String
+  metadata       Json
+  createdAt      DateTime @default(now())
+  guard          PlatformBootstrapGuard       @relation(fields: [guardId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  organization   Organization                 @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  workspace      Workspace                    @relation(fields: [workspaceId, organizationId], references: [id, organizationId], onDelete: Restrict, onUpdate: Restrict)
+  provider       OrganizationIdentityProvider @relation(fields: [providerId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  user           User                         @relation("PlatformBootstrapAuditUser", fields: [userId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  membership     Membership                   @relation(fields: [membershipId, workspaceId], references: [id, workspaceId], onDelete: Restrict, onUpdate: Restrict)
+  actorUser      User                         @relation("PlatformBootstrapAuditActors", fields: [actorUserId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  @@unique([operationId, organizationId, workspaceId], map: "PlatformBootstrapAuditEvent_operation_scope_key")
+  @@index([organizationId, workspaceId, createdAt])
+}
+
+/// Durable, pre-platform OAuth authorization attempt for the one-time bootstrap flow.
+/// It intentionally has no foreign keys to Organization/Workspace because the
+/// callback may run before the first platform authority rows exist.
+model BootstrapOidcTransaction {
+  id             String   @id @default(uuid()) @db.Uuid
+  attemptId      String   @unique @db.Uuid
+  operationId    String   @unique @db.Uuid
+  stateHash      String   @unique
+  nonceHash      String   @unique
+  issuer         String
+  audience       String
+  clientId       String
+  redirectUri    String
+  codeChallenge  String
+  createdAt      DateTime @default(now())
+  expiresAt      DateTime
+  status         String   @default("PENDING")
+  consumedAt     DateTime?
+  consumedBy     String?
+  @@index([status, expiresAt])
+  @@index([attemptId, status])
+  @@index([operationId, status])
+}
+
+model GenesisGuard {
+  id             String   @id @default(uuid()) @db.Uuid
+  organizationId String   @db.Uuid
+  workspaceId    String   @db.Uuid
+  repositoryId   String   @db.Uuid
+  operationId    String   @db.Uuid
+  requestDigest  String
+  createdAt      DateTime @default(now())
+  organization   Organization      @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  workspace      Workspace         @relation(fields: [workspaceId, organizationId], references: [id, organizationId], onDelete: Restrict, onUpdate: Restrict)
+  repository     LogicalRepository @relation(fields: [repositoryId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict, onUpdate: Restrict)
+  bootstrap      GenesisBootstrap?
+  auditEvent     GenesisAuditEvent?
+  @@unique([operationId])
+  @@unique([workspaceId, repositoryId, organizationId], map: "GenesisGuard_workspace_repository_key")
+  @@unique([id, organizationId, workspaceId], map: "GenesisGuard_id_scope_key")
+  @@unique([id, organizationId, workspaceId, operationId], map: "GenesisGuard_operation_scope_key")
+  @@index([organizationId, workspaceId, createdAt])
+}
+
+/// Immutable Genesis result. A zero-to-one admission may create the initial
+/// Goal chain and session binding in its single serializable transaction;
+/// provider rows are optional and are never fabricated.
+model GenesisBootstrap {
+  id                       String   @id @default(uuid()) @db.Uuid
+  guardId                  String   @db.Uuid
+  organizationId           String   @db.Uuid
+  workspaceId              String   @db.Uuid
+  repositoryId             String   @db.Uuid
+  sessionId                String   @db.Uuid
+  sessionActiveGoalRef     String
+  deviceId                 String   @db.Uuid
+  membershipId             String   @db.Uuid
+  actorUserId              String   @db.Uuid
+  goalId                   String   @db.Uuid
+  goalVersionId            String   @db.Uuid
+  goalVersion              Int
+  goalContractDigest       String
+  goalRepoBindingId        String   @db.Uuid
+  authorityRevision        Int
+  canonicalRemoteIdentity  String
+  branch                   String
+  inheritedHead            String
+  inheritedStatusDigest    String
+  providerGoalId           String?
+  providerThreadId         String?
+  providerThreadBindingId  String?  @db.Uuid
+  providerAttestationId    String?  @db.Uuid
+  providerEvidenceDigest   String?
+  deviceRepositoryLocationId       String   @db.Uuid
+  deviceRepositoryLocationRevision Int
+  deviceRepositoryPathDigest       String
+  deviceRepositoryObservedAt       DateTime
+  proofRequestId           String   @db.Uuid
+  proofNonce               String
+  proofIssuedAt            DateTime
+  deviceProofDigest        String
+  operationId              String   @db.Uuid
+  requestDigest            String
+  resultDigest             String
+  status                   String   @default("ACTIVE")
+  createdAt                DateTime @default(now())
+  organization             Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  workspace                Workspace @relation(fields: [workspaceId, organizationId], references: [id, organizationId], onDelete: Restrict, onUpdate: Restrict)
+  guard                   GenesisGuard @relation(fields: [guardId, organizationId, workspaceId, operationId], references: [id, organizationId, workspaceId, operationId], onDelete: Restrict, onUpdate: Restrict)
+  session                 ControlSession @relation(fields: [sessionId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict, onUpdate: Restrict)
+  device                  Device @relation(fields: [deviceId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict, onUpdate: Restrict)
+  membership              Membership @relation("GenesisBootstrapMembership", fields: [membershipId, workspaceId, actorUserId], references: [id, workspaceId, userId], onDelete: Restrict, onUpdate: Restrict)
+  actorUser               User @relation("GenesisBootstrapActors", fields: [actorUserId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  goal                    Goal @relation(fields: [goalId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict, onUpdate: Restrict)
+  goalVersionRecord       GoalVersion @relation(fields: [goalVersionId, organizationId, workspaceId, goalId, goalVersion, goalContractDigest], references: [id, organizationId, workspaceId, goalId, version, contractDigest], onDelete: Restrict, onUpdate: Restrict)
+  goalRepoBinding         GoalRepoBinding @relation(fields: [goalRepoBindingId, organizationId, workspaceId, goalId, goalVersionId, goalVersion, sessionId, repositoryId, canonicalRemoteIdentity, branch, inheritedHead, inheritedStatusDigest, authorityRevision], references: [id, organizationId, workspaceId, goalId, goalVersionId, goalVersion, sessionId, repositoryId, canonicalRemoteIdentity, branch, inheritedHead, inheritedStatusDigest, authorityRevision], onDelete: Restrict, onUpdate: Restrict)
+  repository              LogicalRepository @relation(fields: [repositoryId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict, onUpdate: Restrict)
+  providerThreadBinding   ProviderThreadBinding? @relation(fields: [providerThreadBindingId, organizationId, workspaceId, goalId, providerGoalId, providerThreadId], references: [id, organizationId, workspaceId, goalId, providerGoalId, providerThreadId], onDelete: Restrict, onUpdate: Restrict)
+  providerAttestation     ProviderGoalBindingAttestation? @relation(fields: [providerAttestationId, organizationId, workspaceId, deviceId, sessionId, providerEvidenceDigest], references: [id, organizationId, workspaceId, deviceId, sessionId, providerEvidenceDigest], onDelete: Restrict, onUpdate: Restrict)
+  deviceRepositoryLocation DeviceRepositoryLocation @relation(fields: [deviceRepositoryLocationId, organizationId, workspaceId, membershipId, deviceId, repositoryId, deviceRepositoryLocationRevision, deviceRepositoryPathDigest, deviceRepositoryObservedAt], references: [id, organizationId, workspaceId, membershipId, deviceId, repositoryId, locationRevision, canonicalRepoPathHash, observedAt], onDelete: Restrict, onUpdate: Restrict)
+  providerProofNonce      ProviderGoalBindingAttestationNonce? @relation(fields: [organizationId, workspaceId, deviceId, sessionId, providerAttestationId, proofRequestId, proofNonce, providerEvidenceDigest, proofIssuedAt], references: [organizationId, workspaceId, deviceId, sessionId, attestationId, requestId, nonce, providerEvidenceDigest, proofIssuedAt], onDelete: Restrict, onUpdate: Restrict)
+  auditEvent              GenesisAuditEvent?
+  @@unique([guardId])
+  @@unique([guardId, organizationId, workspaceId, operationId], map: "GenesisBootstrap_guard_operation_scope_key")
+  @@unique([id, organizationId, workspaceId, operationId, actorUserId], map: "GenesisBootstrap_actor_scope_key")
+  @@unique([operationId])
+  @@unique([workspaceId, repositoryId, organizationId], map: "GenesisBootstrap_workspace_repository_key")
+  @@unique([id, organizationId, workspaceId], map: "GenesisBootstrap_id_scope_key")
+  @@unique([id, organizationId, workspaceId, operationId], map: "GenesisBootstrap_operation_scope_key")
+  @@unique([deviceId, proofNonce], map: "GenesisBootstrap_device_nonce_key")
+  @@index([organizationId, workspaceId, createdAt])
+  @@index([goalId, goalVersionId])
+}
+
+/// Cryptographically protected, append-only bootstrap audit record.
+model GenesisAuditEvent {
+  id             String   @id @default(uuid()) @db.Uuid
+  genesisId      String   @db.Uuid
+  guardId        String   @db.Uuid
+  operationId    String   @db.Uuid
+  organizationId String   @db.Uuid
+  workspaceId    String   @db.Uuid
+  actorUserId    String   @db.Uuid
+  action         String
+  requestDigest  String
+  payloadDigest  String
+  auditDigest    String
+  metadata       Json
+  sequence       Int      @default(1)
+  previousDigest String?
+  createdAt      DateTime @default(now())
+  organization   Organization  @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  workspace      Workspace     @relation(fields: [workspaceId, organizationId], references: [id, organizationId], onDelete: Restrict, onUpdate: Restrict)
+  actorUser      User          @relation("GenesisAuditEventActors", fields: [actorUserId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  genesis        GenesisBootstrap @relation(fields: [genesisId, organizationId, workspaceId, operationId, actorUserId], references: [id, organizationId, workspaceId, operationId, actorUserId], onDelete: Restrict, onUpdate: Restrict)
+  guard          GenesisGuard @relation(fields: [guardId, organizationId, workspaceId, operationId], references: [id, organizationId, workspaceId, operationId], onDelete: Restrict, onUpdate: Restrict)
+  @@unique([genesisId])
+  @@unique([genesisId, organizationId, workspaceId, operationId, actorUserId], map: "GenesisAuditEvent_genesis_actor_scope_key")
+  @@unique([genesisId, organizationId, workspaceId, operationId], map: "GenesisAuditEvent_genesis_operation_scope_key")
+  @@unique([guardId])
+  @@unique([guardId, organizationId, workspaceId, operationId], map: "GenesisAuditEvent_guard_operation_scope_key")
+  @@unique([operationId])
+  @@unique([id, organizationId, workspaceId], map: "GenesisAuditEvent_id_scope_key")
+  @@index([organizationId, workspaceId, createdAt])
 }

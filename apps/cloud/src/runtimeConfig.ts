@@ -1,4 +1,9 @@
 import type { OwnerSubjectReadbackConfig, OwnerSubjectRebindConfig } from "./ownerSubjectRebindService.js";
+import type { PlatformBootstrapConfig } from "./platformBootstrapService.js";
+import type { BootstrapOauthConfig } from "./bootstrapOauthService.js";
+import { canonicalAudience, normalizeIssuer } from "@planloop/shared-contracts";
+
+const PLATFORM_BOOTSTRAP_ALLOWED_ALGORITHMS = new Set(["RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512", "EdDSA"]);
 
 export interface CloudRuntimeConfig {
   nodeEnv: string;
@@ -10,6 +15,8 @@ export interface CloudRuntimeConfig {
   jwksMaxResponseBytes: number;
   ownerSubjectRebind: OwnerSubjectRebindConfig | null;
   ownerSubjectReadback: OwnerSubjectReadbackConfig | null;
+  platformBootstrap: PlatformBootstrapConfig | null;
+  bootstrapOauth: BootstrapOauthConfig | null;
 }
 
 const DEFAULT_JWKS_CACHE_TTL_SECONDS = 300;
@@ -61,6 +68,80 @@ function loadOwnerSubjectRebindConfig(env: NodeJS.ProcessEnv): OwnerSubjectRebin
   };
 }
 
+function requiredCsv(env: NodeJS.ProcessEnv, name: string, gate: string): string[] {
+  const value = requiredEnv(env, name, gate).split(",").map(item => item.trim()).filter(Boolean);
+  if (value.length === 0) throw new Error(`${name} must contain at least one value`);
+  return value;
+}
+
+function loadPlatformBootstrapConfig(env: NodeJS.ProcessEnv): PlatformBootstrapConfig | null {
+  if (env.PLANLOOP_PLATFORM_BOOTSTRAP_ENABLED !== "true") return null;
+  const gate = "PLANLOOP_PLATFORM_BOOTSTRAP_ENABLED";
+  const resolutionMode = requiredEnv(env, "PLANLOOP_PLATFORM_BOOTSTRAP_RESOLUTION_MODE", gate);
+  if (resolutionMode !== "ISSUER_AUDIENCE_UNIQUE" && resolutionMode !== "ISSUER_AUDIENCE_TENANT_CLAIM") {
+    throw new Error("PLANLOOP_PLATFORM_BOOTSTRAP_RESOLUTION_MODE is invalid");
+  }
+  const httpsUrl = (name: string): string => {
+    const value = requiredEnv(env, name, gate);
+    try {
+      const url = new URL(value);
+      if (url.protocol !== "https:" || url.username || url.password || url.hash) throw new Error("not a safe https URL");
+      return url.toString();
+    } catch {
+      throw new Error(`${name} must be a safe HTTPS URL`);
+    }
+  };
+  const jwksUri = httpsUrl("PLANLOOP_PLATFORM_BOOTSTRAP_JWKS_URI");
+  let normalizedIssuer: string;
+  try {
+    normalizedIssuer = normalizeIssuer(requiredEnv(env, "PLANLOOP_PLATFORM_BOOTSTRAP_ISSUER", gate));
+  } catch {
+    throw new Error("PLANLOOP_PLATFORM_BOOTSTRAP_ISSUER must be a canonical HTTPS issuer");
+  }
+  const canonicalAudienceValue = canonicalAudience(requiredEnv(env, "PLANLOOP_PLATFORM_BOOTSTRAP_AUDIENCE", gate));
+  const allowedAlgorithms = requiredCsv(env, "PLANLOOP_PLATFORM_BOOTSTRAP_ALLOWED_ALGORITHMS", gate);
+  if (allowedAlgorithms.some(algorithm => !PLATFORM_BOOTSTRAP_ALLOWED_ALGORITHMS.has(algorithm))) {
+    throw new Error("PLANLOOP_PLATFORM_BOOTSTRAP_ALLOWED_ALGORITHMS contains an unsupported algorithm");
+  }
+  const tenantClaimName = env.PLANLOOP_PLATFORM_BOOTSTRAP_TENANT_CLAIM_NAME?.trim() || null;
+  const canonicalTenantClaimValue = env.PLANLOOP_PLATFORM_BOOTSTRAP_TENANT_CLAIM_VALUE?.trim() || null;
+  if (resolutionMode === "ISSUER_AUDIENCE_TENANT_CLAIM" && (!tenantClaimName || !canonicalTenantClaimValue)) {
+    throw new Error("platform bootstrap tenant claim configuration is incomplete");
+  }
+  return {
+    enabled: true,
+    operationId: assertUuid(requiredEnv(env, "PLANLOOP_PLATFORM_BOOTSTRAP_OPERATION_ID", gate), "PLANLOOP_PLATFORM_BOOTSTRAP_OPERATION_ID"),
+    operatorKeySha256: assertSha256Hex(requiredEnv(env, "PLANLOOP_PLATFORM_BOOTSTRAP_OPERATOR_KEY_SHA256", gate), "PLANLOOP_PLATFORM_BOOTSTRAP_OPERATOR_KEY_SHA256"),
+    trustRoot: {
+      normalizedIssuer,
+      canonicalAudience: canonicalAudienceValue,
+      resolutionMode,
+      tenantClaimName,
+      canonicalTenantClaimValue,
+      jwksUri,
+      allowedAlgorithms,
+      authorizationEndpoint: httpsUrl("PLANLOOP_PLATFORM_BOOTSTRAP_AUTHORIZATION_ENDPOINT"),
+      tokenEndpoint: httpsUrl("PLANLOOP_PLATFORM_BOOTSTRAP_TOKEN_ENDPOINT"),
+      oauthClientId: requiredEnv(env, "PLANLOOP_PLATFORM_BOOTSTRAP_OAUTH_CLIENT_ID", gate),
+      oauthScopes: requiredCsv(env, "PLANLOOP_PLATFORM_BOOTSTRAP_OAUTH_SCOPES", gate),
+      pkceMethod: requiredEnv(env, "PLANLOOP_PLATFORM_BOOTSTRAP_PKCE_METHOD", gate),
+      redirectUri: httpsUrl("PLANLOOP_PLATFORM_BOOTSTRAP_REDIRECT_URI"),
+    },
+  };
+}
+
+function loadBootstrapOauthConfig(env: NodeJS.ProcessEnv, platformBootstrap: PlatformBootstrapConfig | null): BootstrapOauthConfig | null {
+  if (env.PLANLOOP_BOOTSTRAP_OIDC_TRANSPORT_ENABLED !== "true") return null;
+  const gate = "PLANLOOP_BOOTSTRAP_OIDC_TRANSPORT_ENABLED";
+  if (!platformBootstrap) throw new Error(`${gate} requires PLANLOOP_PLATFORM_BOOTSTRAP_ENABLED=true`);
+  if (platformBootstrap.trustRoot.pkceMethod !== "S256") throw new Error(`${gate} requires PKCE_METHOD=S256`);
+  const keyHex = requiredEnv(env, "PLANLOOP_BOOTSTRAP_OIDC_COOKIE_KEY_HEX", gate);
+  if (!/^[0-9a-f]{64}$/i.test(keyHex)) throw new Error("PLANLOOP_BOOTSTRAP_OIDC_COOKIE_KEY_HEX must be a 256-bit hex key");
+  const ttlSeconds = boundedInteger(env.PLANLOOP_BOOTSTRAP_OIDC_TTL_SECONDS, 300, "PLANLOOP_BOOTSTRAP_OIDC_TTL_SECONDS");
+  if (ttlSeconds > 600) throw new Error("PLANLOOP_BOOTSTRAP_OIDC_TTL_SECONDS exceeds the 10 minute bound");
+  return { enabled: true, cookieKey: Buffer.from(keyHex, "hex"), ttlSeconds };
+}
+
 export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): CloudRuntimeConfig {
   const nodeEnv = env.NODE_ENV ?? "development";
   const databaseUrl = env.DATABASE_URL ?? null;
@@ -80,6 +161,7 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): CloudRu
     throw new Error("internal beta recovery header is forbidden in production");
   }
 
+  const platformBootstrap = loadPlatformBootstrapConfig(env);
   return {
     nodeEnv,
     databaseUrl,
@@ -90,5 +172,7 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): CloudRu
     jwksMaxResponseBytes: boundedInteger(env.JWKS_MAX_RESPONSE_BYTES, DEFAULT_JWKS_MAX_RESPONSE_BYTES, "JWKS_MAX_RESPONSE_BYTES"),
     ownerSubjectRebind: loadOwnerSubjectRebindConfig(env),
     ownerSubjectReadback: loadOwnerSubjectReadbackConfig(env),
+    platformBootstrap,
+    bootstrapOauth: loadBootstrapOauthConfig(env, platformBootstrap),
   };
 }

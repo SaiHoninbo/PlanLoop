@@ -2,6 +2,7 @@ import Fastify, { type FastifyInstance } from "fastify";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { CloudDomainError } from "./errors.js";
+import { admitGenesis } from "./genesisService.js";
 import type { PrismaClient } from "@prisma/client";
 import { bindGoalRepository, createGoalVersion, getCurrentGoalRepositoryBinding, transitionGoalVersion } from "./goalBindingService.js";
 import { createGoalSuccessor, getGoalLifecycle, terminalizeBlockedGoal } from "./goalService.js";
@@ -14,6 +15,8 @@ import { parseAuthoritySnapshotRequest, parseControlAccessExchangeRequest, parse
 import { issueDeviceRepoDiscoveryExchange } from "./workspaceRepoDiscoveryService.js";
 import { bindDeclaredRepository, declareRepositoryForDevice, listDeclaredRepositories, resolveDeclaredRepositoryAlias } from "./repoLocalAuthorityService.js";
 import { executeOwnerSubjectReadback, executeOwnerSubjectRebind, type OwnerSubjectReadbackRuntime, type OwnerSubjectRebindRuntime } from "./ownerSubjectRebindService.js";
+import { admitPlatformBootstrap, type PlatformBootstrapRuntime } from "./platformBootstrapService.js";
+import { completeBootstrapOauth, startBootstrapOauth, type BootstrapOauthRuntime } from "./bootstrapOauthService.js";
 import {
   bindRepository,
   closeControlSession,
@@ -89,6 +92,7 @@ const goalLifecyclePathSchema = z.object({ goalId: uuid }).strict();
 const goalLifecycleQuerySchema = z.object({ workspaceId: uuid }).strict();
 const goalTerminalizationSchema = z.object({ workspaceId: uuid, sessionId: uuid, deviceId: uuid, membershipId: uuid, repositoryId: uuid, expectedAuthorityRevision: z.number().int().positive(), expectedHead: z.string().trim().min(1), providerGoalId: z.string().trim().min(1), providerThreadId: z.string().trim().min(1), providerState: z.literal("BLOCKED"), reason: z.string().trim().min(1), idempotencyKey: z.string().trim().min(1) }).strict();
 const goalSuccessorSchema = z.object({ workspaceId: uuid, predecessorProviderGoalId: z.string().trim().min(1), predecessorProviderThreadId: z.string().trim().min(1), successorProviderGoalId: z.string().trim().min(1), successorProviderThreadId: z.string().trim().min(1), successorProviderState: z.literal("ACTIVE"), reason: z.string().trim().min(1), idempotencyKey: z.string().trim().min(1) }).strict();
+const genesisAdmissionSchema = z.object({ operationId: uuid, organizationId: uuid, workspaceId: uuid, repositoryId: uuid, sessionId: uuid, deviceId: uuid, membershipId: uuid, goalId: uuid.optional(), goalVersionId: uuid.optional(), goalVersion: z.number().int().positive().optional(), goalContractDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(), goalContractPayload: z.unknown().optional(), goalContractSchemaVersion: z.number().int().positive().optional(), goalRef: z.string().trim().min(1).max(256).optional(), goalRepoBindingId: uuid.optional(), expectedAuthorityRevision: z.number().int().positive(), canonicalRemoteIdentity: z.string().trim().min(1).max(2048), branch: z.string().trim().min(1).max(255), inheritedHead: z.string().trim().min(1).max(256), inheritedStatusDigest: z.string().regex(/^[a-f0-9]{64}$/), providerGoalId: z.string().trim().min(1).max(256).optional(), providerThreadId: z.string().trim().min(1).max(512).optional(), providerThreadBindingId: uuid.optional(), providerAttestationId: uuid.optional(), providerEvidenceDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(), deviceRepositoryLocationId: uuid, deviceRepositoryLocationRevision: z.number().int().positive(), deviceRepositoryPathDigest: z.string().regex(/^[a-f0-9]{64}$/), deviceRepositoryObservedAt: z.string().datetime({ offset: true }), proofRequestId: uuid, proofNonce: z.string().regex(/^[A-Za-z0-9_-]{8,256}$/), proofIssuedAt: z.string().datetime({ offset: true }), deviceProofDigest: z.string().regex(/^[a-f0-9]{64}$/), deviceKeySignature: z.string().regex(/^[A-Za-z0-9_-]{80,128}$/).optional(), requestDigest: z.string().regex(/^[a-f0-9]{64}$/).optional() }).strict();
 const repositoryDeclarationSchema = z.object({
   organizationId: uuid,
   workspaceId: uuid,
@@ -133,6 +137,9 @@ export interface MembershipRecoveryRequest {
   membershipId: string;
 }
 const ownerSubjectRebindSchema = z.object({ operationId: uuid }).strict();
+const platformBootstrapSchema = z.object({ operationId: uuid, organizationSlug: z.string().trim().regex(/^[a-z0-9][a-z0-9-]{0,62}[a-z0-9]$/), organizationDisplayName: z.string().trim().min(1).max(256), workspaceSlug: z.string().trim().regex(/^[a-z0-9][a-z0-9-]{0,62}[a-z0-9]$/), workspaceDisplayName: z.string().trim().min(1).max(256) }).strict();
+const bootstrapOauthStartSchema = platformBootstrapSchema;
+const bootstrapOauthCallbackSchema = z.object({ code: z.string().trim().min(1).max(8_192).optional(), state: z.string().trim().min(1).max(1_024).optional(), error: z.string().trim().min(1).max(256).optional(), error_description: z.string().trim().max(1_024).optional() }).strict();
 
 function bearer(request: { headers: { authorization?: unknown } }): string {
   const raw = request.headers.authorization;
@@ -204,6 +211,8 @@ export interface CloudAppDependencies {
   repoLocalAuthorityPrisma?: PrismaClient;
   ownerSubjectRebind?: OwnerSubjectRebindRuntime;
   ownerSubjectReadback?: OwnerSubjectReadbackRuntime;
+  platformBootstrap?: PlatformBootstrapRuntime;
+  bootstrapOauth?: BootstrapOauthRuntime;
   resolveMembership(identity: ValidatedCloudIdentity, workspaceId: string): Promise<{ membershipActive: boolean; role: string; membershipId?: string | null; userId?: string | null }>;
   recoverMembership?: (
     identity: ValidatedCloudIdentity,
@@ -314,6 +323,42 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       }
     });
   }
+
+  app.post("/v1/operator/platform-authority-bootstrap", async (request, reply) => {
+    try {
+      if (!dependencies.platformBootstrap) throw new CloudDomainError("PLATFORM_BOOTSTRAP_DISABLED", "platform bootstrap is disabled", 404);
+      const body = platformBootstrapSchema.parse(request.body);
+      const result = await admitPlatformBootstrap(dependencies.platformBootstrap, body, operatorKey(request), bearer(request));
+      return reply.code(result.created ? 201 : 200).send(result);
+    } catch (error) {
+      const domain = asCloudError(error, "PLATFORM_BOOTSTRAP_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post("/v1/operator/bootstrap/oauth/start", async (request, reply) => {
+    try {
+      if (!dependencies.bootstrapOauth) throw new CloudDomainError("PLATFORM_BOOTSTRAP_DISABLED", "platform bootstrap OAuth transport is disabled", 404);
+      const body = bootstrapOauthStartSchema.parse(request.body);
+      const result = await startBootstrapOauth(dependencies.bootstrapOauth, { ...body, operatorKey: operatorKey(request) });
+      return reply.header("Set-Cookie", result.cookie).header("Cache-Control", "no-store").send({ authorizationUrl: result.authorizationUrl, expiresAt: result.expiresAt });
+    } catch (error) {
+      const domain = asCloudError(error, "PLATFORM_BOOTSTRAP_OAUTH_START_FAILED", 400);
+      return reply.header("Cache-Control", "no-store").code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.get("/v1/operator/bootstrap/oauth/callback", async (request, reply) => {
+    try {
+      if (!dependencies.bootstrapOauth) throw new CloudDomainError("PLATFORM_BOOTSTRAP_DISABLED", "platform bootstrap OAuth transport is disabled", 404);
+      const query = bootstrapOauthCallbackSchema.parse(request.query);
+      const result = await completeBootstrapOauth(dependencies.bootstrapOauth, { code: query.code, state: query.state, error: query.error, errorDescription: query.error_description, cookieHeader: request.headers.cookie });
+      return reply.header("Set-Cookie", result.setCookie).header("Cache-Control", "no-store").send(result.readback);
+    } catch (error) {
+      const domain = asCloudError(error, "PLATFORM_BOOTSTRAP_OAUTH_CALLBACK_FAILED", 400);
+      return reply.header("Cache-Control", "no-store").code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
 
   app.post("/v1/devices/enrollment-challenges", async (request, reply) => {
     try {
@@ -945,6 +990,22 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       return reply.code(201).send(binding);
     } catch (error) {
       const domain = asCloudError(error, "GOAL_REPO_BINDING_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post("/v1/genesis", async (request, reply) => {
+    try {
+      if (!dependencies.goalBindingPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "Genesis persistence is not configured", 503);
+      const body = genesisAdmissionSchema.parse(request.body);
+      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      if (identity.organizationId !== body.organizationId) throw new CloudDomainError("ORGANIZATION_MISMATCH", "human identity is not in the requested organization", 403);
+      const membership = await dependencies.resolveMembership(identity, body.workspaceId);
+      if (!membership.membershipActive || !membership.userId || membership.membershipId !== body.membershipId || !["workspace_owner", "workspace_admin"].includes(membership.role)) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
+      const result = await admitGenesis(dependencies.goalBindingPrisma, membership.userId, body);
+      return reply.code(result.created ? 201 : 200).send(result);
+    } catch (error) {
+      const domain = asCloudError(error, "GENESIS_ADMISSION_REJECTED", 400);
       return reply.code(domain.httpStatus).send({ error: domain.code });
     }
   });

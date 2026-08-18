@@ -10,6 +10,8 @@ import { PrismaControlPlaneStore } from "./stores/prismaControlPlaneStore.js";
 import { PrismaAuthoritySnapshotStore } from "./stores/prismaAuthoritySnapshotStore.js";
 import { PrismaDesktopConcurrencyStore } from "./stores/prismaDesktopConcurrencyStore.js";
 import { loadRuntimeConfig } from "./runtimeConfig.js";
+import { type PlatformBootstrapRuntime } from "./platformBootstrapService.js";
+import { type BootstrapOauthRuntime } from "./bootstrapOauthService.js";
 
 export async function createProductionServer(env: NodeJS.ProcessEnv = process.env) {
   const config = loadRuntimeConfig(env);
@@ -21,6 +23,8 @@ export async function createProductionServer(env: NodeJS.ProcessEnv = process.en
   });
   const providerStore = new PrismaProviderCandidateStore(prisma, jwks);
   const membershipStore = new PrismaMembershipStore(prisma, config.subjectHashSecret!);
+  const platformBootstrap: PlatformBootstrapRuntime | undefined = config.platformBootstrap ? { config: config.platformBootstrap, prisma, jwks, subjectHashSecret: config.subjectHashSecret! } : undefined;
+  const bootstrapOauth: BootstrapOauthRuntime | undefined = config.bootstrapOauth && platformBootstrap ? { config: config.bootstrapOauth, prisma, platformBootstrap } : undefined;
   let recoveryState: "available" | "in-flight" | "consumed" = config.internalBetaRecoveryHeaderFile ? "available" : "consumed";
   const recoveryHeaderMatches = async (provided: string): Promise<boolean> => {
     if (!config.internalBetaRecoveryHeaderFile || recoveryState !== "available") return false;
@@ -72,6 +76,8 @@ export async function createProductionServer(env: NodeJS.ProcessEnv = process.en
     desktopConcurrencyStore: new PrismaDesktopConcurrencyStore(prisma),
     ownerSubjectRebind: config.ownerSubjectRebind ? { config: config.ownerSubjectRebind, persistence: membershipStore } : undefined,
     ownerSubjectReadback: config.ownerSubjectReadback ? { config: config.ownerSubjectReadback, persistence: membershipStore } : undefined,
+    platformBootstrap,
+    bootstrapOauth,
     resolveMembership: (identity, workspaceId) => membershipStore.resolveMembership(identity, workspaceId),
     recoverMembership,
     onMembershipResolutionRejected: logMembershipResolutionRejected,
