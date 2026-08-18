@@ -36,6 +36,11 @@ export interface ComposerActivationBinding {
   composer: HTMLElement;
 }
 
+export interface ClipboardActivation {
+  eventTrusted: boolean;
+  userActivationActive: boolean;
+}
+
 export type QuickActionCommandResult =
   | { status: "FILLED" }
   | { status: "SENT" }
@@ -50,7 +55,10 @@ export type QuickActionCommandResult =
         | "CLIPBOARD_EMPTY"
         | "CLIPBOARD_UNSUPPORTED"
         | "ATTACHMENT_UNAVAILABLE"
-        | "ATTACHMENT_NOT_READY";
+        | "ATTACHMENT_NOT_READY"
+        | "CLIPBOARD_PERMISSION_RETRY"
+        | "CLIPBOARD_PERMISSION_DENIED"
+        | "USER_GESTURE_REQUIRED";
     };
 
 export type QuickActionCommandOutcome = QuickActionCommandResult | Promise<QuickActionCommandResult>;
@@ -100,7 +108,7 @@ export interface QuickActionUiCallbacks {
     mode: QuickActionClickMode,
     selection: ComposerSelection | null,
   ): QuickActionCommandResult;
-  onClipboardCommand?(mode: QuickActionClickMode, selection: ComposerSelection | null): QuickActionCommandOutcome;
+  onClipboardCommand?(mode: QuickActionClickMode, selection: ComposerSelection | null, activation: ClipboardActivation): QuickActionCommandOutcome;
   onCommandFeedback?(result: QuickActionCommandResult): void;
   onToolbarCollapseChange(location: QuickActionToolbarLocation, collapsed: boolean): void;
   canPin(message: HTMLElement): boolean;
@@ -132,7 +140,7 @@ interface ToolbarCallbacks {
   onBeforeInteraction(): void;
   consumeSelection(): ComposerSelection | null;
   onCommand(action: QuickAction, mode: QuickActionClickMode, selection: ComposerSelection | null): QuickActionCommandOutcome;
-  onClipboardCommand?(mode: QuickActionClickMode, selection: ComposerSelection | null): QuickActionCommandOutcome;
+  onClipboardCommand?(mode: QuickActionClickMode, selection: ComposerSelection | null, activation: ClipboardActivation): QuickActionCommandOutcome;
   onCommandFeedback?(result: QuickActionCommandResult): void;
   onCollapseChange(location: QuickActionToolbarLocation, collapsed: boolean): void;
 }
@@ -772,9 +780,13 @@ function createClipboardGroup(
   label.setAttribute("aria-label", "貼上剪貼簿文字或圖片（文字保留換行格式）");
   label.addEventListener("pointerdown", callbacks.onBeforeInteraction);
   label.addEventListener("click", event => {
+    const activation: ClipboardActivation = {
+      eventTrusted: event.isTrusted === true,
+      userActivationActive: document.defaultView?.navigator.userActivation?.isActive === true,
+    };
     event.stopPropagation();
     callbacks.onBeforeInteraction();
-    void Promise.resolve(callbacks.onClipboardCommand?.("fill", callbacks.consumeSelection()) ?? unavailable)
+    void Promise.resolve(callbacks.onClipboardCommand?.("fill", callbacks.consumeSelection(), activation) ?? unavailable)
       .then(result => callbacks.onCommandFeedback?.(result))
       .catch(() => callbacks.onCommandFeedback?.({ status: "BLOCKED", reason: "CLIPBOARD_UNAVAILABLE" }));
   });
@@ -797,15 +809,28 @@ function createClipboardGroup(
   let sendInFlight = false;
   let sendBlockedUntil = 0;
   send.addEventListener("pointerdown", callbacks.onBeforeInteraction);
-  send.addEventListener("click", () => {
+  send.addEventListener("click", event => {
     if (send.disabled || sendInFlight || Date.now() < sendBlockedUntil) return;
+    const activation: ClipboardActivation = {
+      eventTrusted: event.isTrusted === true,
+      userActivationActive: document.defaultView?.navigator.userActivation?.isActive === true,
+    };
     callbacks.onBeforeInteraction();
     sendInFlight = true;
     sendBlockedUntil = Date.now() + SEND_DEDUPE_WINDOW_MS;
     send.disabled = true;
     send.setAttribute("aria-busy", "true");
-    void Promise.resolve(callbacks.onClipboardCommand?.("send", callbacks.consumeSelection()) ?? unavailable)
-      .then(result => callbacks.onCommandFeedback?.(result))
+    void Promise.resolve(callbacks.onClipboardCommand?.("send", callbacks.consumeSelection(), activation) ?? unavailable)
+      .then(result => {
+        // Permission authorization is intentionally request-only. If the
+        // prompt completed quickly, allow the mandated fresh second click
+        // immediately instead of letting the ordinary send dedupe window hide
+        // it.
+        if (result.status === "BLOCKED" && result.reason === "CLIPBOARD_PERMISSION_RETRY") {
+          sendBlockedUntil = 0;
+        }
+        callbacks.onCommandFeedback?.(result);
+      })
       .catch(() => callbacks.onCommandFeedback?.({ status: "BLOCKED", reason: "CLIPBOARD_UNAVAILABLE" }))
       .finally(() => {
         const release = (): void => {

@@ -30,6 +30,33 @@ const panelConnectionOwners = new Map<number, PanelConnection>();
 const panelBindingSuppressed = new Set<number>();
 const pendingNavigationInFlight = new Set<string>();
 const panelToggleState = createPanelToggleState();
+let clipboardReadPermissionState: boolean | undefined;
+
+function supportedClipboardPermissionSender(sender: chrome.runtime.MessageSender): boolean {
+  const tabId = sender.tab?.id;
+  if (typeof tabId !== "number" || !isSupportedChatGptUrl(sender.tab?.url)) return false;
+  return typeof sender.frameId !== "number" || sender.frameId === 0;
+}
+
+function refreshClipboardReadPermissionState(): void {
+  void chrome.permissions.contains({ permissions: ["clipboardRead"] }).then(granted => {
+    clipboardReadPermissionState = granted;
+  }).catch(() => {
+    clipboardReadPermissionState = undefined;
+  });
+}
+
+refreshClipboardReadPermissionState();
+if (chrome.permissions?.onAdded) {
+  chrome.permissions.onAdded.addListener(permissions => {
+    if (permissions.permissions?.includes("clipboardRead")) clipboardReadPermissionState = true;
+  });
+}
+if (chrome.permissions?.onRemoved) {
+  chrome.permissions.onRemoved.addListener(permissions => {
+    if (permissions.permissions?.includes("clipboardRead")) clipboardReadPermissionState = false;
+  });
+}
 
 type SidePanelLifecycleInfo = { tabId?: number; windowId: number; path: string };
 type SidePanelApi = typeof chrome.sidePanel & {
@@ -548,6 +575,50 @@ chrome.runtime.onConnect.addListener(port => {
 });
 
 chrome.runtime.onMessage.addListener((message: RuntimeMessage, sender, sendResponse) => {
+  if (message.type === "CLIPBOARD_PERMISSION_STATE_REQUEST") {
+    if (!supportedClipboardPermissionSender(sender)) {
+      sendResponse({ type: "CLIPBOARD_PERMISSION_STATE_RESULT", granted: false });
+      return false;
+    }
+    if (typeof clipboardReadPermissionState === "boolean") {
+      sendResponse({ type: "CLIPBOARD_PERMISSION_STATE_RESULT", granted: clipboardReadPermissionState });
+      return false;
+    }
+    void chrome.permissions.contains({ permissions: ["clipboardRead"] }).then(granted => {
+      clipboardReadPermissionState = granted;
+      sendResponse({ type: "CLIPBOARD_PERMISSION_STATE_RESULT", granted });
+    }).catch(() => sendResponse({ type: "CLIPBOARD_PERMISSION_STATE_RESULT", granted: false }));
+    return true;
+  }
+
+  if (message.type === "CLIPBOARD_PERMISSION_REQUEST") {
+    if (!supportedClipboardPermissionSender(sender)
+      || !message.activation
+      || message.activation.eventTrusted !== true
+      || message.activation.userActivationActive !== true) {
+      sendResponse({ type: "CLIPBOARD_PERMISSION_RESULT", granted: false, requiresFreshActivation: true });
+      return false;
+    }
+    // Keep this call on the synchronous message-handler path. Awaiting a
+    // permission-state query first can consume the browser's transient user
+    // activation and make the prompt fail closed in Chromium/Edge.
+    let request: Promise<boolean>;
+    try {
+      request = chrome.permissions.request({ permissions: ["clipboardRead"] });
+    } catch {
+      sendResponse({ type: "CLIPBOARD_PERMISSION_RESULT", granted: false, requiresFreshActivation: true });
+      return false;
+    }
+    void request.then(granted => {
+      clipboardReadPermissionState = granted;
+      sendResponse({ type: "CLIPBOARD_PERMISSION_RESULT", granted, requiresFreshActivation: true });
+    }).catch(() => {
+      clipboardReadPermissionState = undefined;
+      sendResponse({ type: "CLIPBOARD_PERMISSION_RESULT", granted: false, requiresFreshActivation: true });
+    });
+    return true;
+  }
+
   void (async () => {
     if (message.type === "PANEL_PREPARE") {
       const tabId = sender.tab?.id;

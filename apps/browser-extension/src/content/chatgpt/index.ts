@@ -33,6 +33,7 @@ import {
   createQuickActionUi,
   fillComposer,
   submitComposer,
+  type ClipboardActivation,
   type ComposerSelection,
   type QuickActionCommandResult,
   type QuickActionUiHandle,
@@ -88,6 +89,11 @@ let performanceSendTimer: number | null = null;
 let pendingPerformanceSnapshot: PerformanceSnapshotPayload | null = null;
 let lastPerformanceSentAt = 0;
 let failOpenStatusShown = false;
+type ClipboardPermissionState = "unknown" | "granted" | "denied";
+let clipboardReadPermissionState: ClipboardPermissionState = "unknown";
+let clipboardPermissionRequestInFlight: Promise<boolean> | null = null;
+let clipboardPermissionRequestBlockedUntil = 0;
+const CLIPBOARD_PERMISSION_REQUEST_DEDUPE_MS = 750;
 
 function createContentRuntimeId(): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") return crypto.randomUUID();
@@ -237,6 +243,66 @@ async function sendRuntimeRequest<T>(message: RuntimeMessage): Promise<T | undef
   } catch {
     return undefined;
   }
+}
+
+function isTrustedClipboardActivation(activation: ClipboardActivation): boolean {
+  return activation.eventTrusted === true && activation.userActivationActive === true;
+}
+
+async function refreshClipboardReadPermissionState(): Promise<void> {
+  const response = await sendRuntimeRequest<{ type: "CLIPBOARD_PERMISSION_STATE_RESULT"; granted: boolean }>({
+    type: "CLIPBOARD_PERMISSION_STATE_REQUEST",
+  });
+  if (response?.type !== "CLIPBOARD_PERMISSION_STATE_RESULT") return;
+  clipboardReadPermissionState = response.granted ? "granted" : "denied";
+}
+
+async function requestClipboardReadPermission(activation: ClipboardActivation): Promise<boolean> {
+  if (!isTrustedClipboardActivation(activation)) return false;
+  if (clipboardPermissionRequestInFlight) return clipboardPermissionRequestInFlight;
+  if (Date.now() < clipboardPermissionRequestBlockedUntil) return false;
+  clipboardPermissionRequestInFlight = (async () => {
+    const response = await sendRuntimeRequest<{
+      type: "CLIPBOARD_PERMISSION_RESULT";
+      granted: boolean;
+      requiresFreshActivation: true;
+    }>({
+      type: "CLIPBOARD_PERMISSION_REQUEST",
+      activation,
+    });
+    const granted = response?.type === "CLIPBOARD_PERMISSION_RESULT" && response.granted === true;
+    clipboardReadPermissionState = granted ? "granted" : "denied";
+    clipboardPermissionRequestBlockedUntil = Date.now() + CLIPBOARD_PERMISSION_REQUEST_DEDUPE_MS;
+    return granted;
+  })().finally(() => {
+    clipboardPermissionRequestInFlight = null;
+  });
+  return clipboardPermissionRequestInFlight;
+}
+
+async function executeClipboardFromToolbar(
+  mode: "fill" | "send",
+  selection: ComposerSelection | null,
+  streaming: boolean,
+  activation: ClipboardActivation,
+): Promise<QuickActionCommandResult> {
+  if (!isTrustedClipboardActivation(activation)) {
+    return { status: "BLOCKED", reason: "USER_GESTURE_REQUIRED" };
+  }
+  if (clipboardReadPermissionState !== "granted") {
+    const granted = await requestClipboardReadPermission(activation);
+    if (granted) clipboardPermissionRequestBlockedUntil = 0;
+    return granted
+      ? { status: "BLOCKED", reason: "CLIPBOARD_PERMISSION_RETRY" }
+      : { status: "BLOCKED", reason: "CLIPBOARD_PERMISSION_DENIED" };
+  }
+  const result = await executeClipboardCommand(document, mode, selection, streaming, undefined, { activation });
+  if (result.status === "BLOCKED" && result.reason === "CLIPBOARD_UNAVAILABLE") {
+    // A user can revoke the optional permission after bootstrap. Do not retry
+    // in this activation; make the next fresh click re-enter the broker path.
+    clipboardReadPermissionState = "denied";
+  }
+  return result;
 }
 
 let transientStatusHandle: number | null = null;
@@ -600,6 +666,9 @@ function quickActionResultMessage(result: QuickActionCommandResult): string | nu
     case "CLIPBOARD_UNSUPPORTED": return "目前不支援這種剪貼簿內容。";
     case "ATTACHMENT_UNAVAILABLE": return "找不到可接收圖片附件的位置。";
     case "ATTACHMENT_NOT_READY": return "圖片已加入，但尚未完成上傳，因此未送出。";
+    case "CLIPBOARD_PERMISSION_RETRY": return "已允許剪貼簿讀取，請再按一次 ↵。";
+    case "CLIPBOARD_PERMISSION_DENIED": return "未允許讀取剪貼簿；未貼入或送出。";
+    case "USER_GESTURE_REQUIRED": return "請直接點擊按鈕；未讀取剪貼簿。";
     default: return null;
   }
 }
@@ -636,7 +705,7 @@ function renderQuickActionUi(root: HTMLElement, messages: readonly HTMLElement[]
   ) return;
   quickActionUi = createQuickActionUi(document, root, latestAssistant, extensionSettings.quickActions, extensionSettings.quickActionToolbarCollapse, streaming, {
     onCommand: (action, mode, selection) => executeQuickAction(action, mode, selection, streaming),
-    onClipboardCommand: (mode, selection) => executeClipboardCommand(document, mode, selection, streaming),
+    onClipboardCommand: (mode, selection, activation) => executeClipboardFromToolbar(mode, selection, streaming, activation),
     onCommandFeedback: result => {
       const message = quickActionResultMessage(result);
       if (message) showTransientStatus(message, "error");
@@ -1189,6 +1258,10 @@ if (typeof chrome !== "undefined" && chrome.storage?.onChanged) {
     });
   });
 }
+
+// Permission state is read during content bootstrap only. A toolbar click
+// must not spend its transient activation on an asynchronous state query.
+void refreshClipboardReadPermissionState();
 
 void loadExtensionSettings().then(() => {
   ensureFloatingLogo();

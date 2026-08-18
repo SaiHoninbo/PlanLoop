@@ -794,6 +794,7 @@ describe("direct quick-action toolbar", () => {
     const root = dom.window.document.querySelector("main") as HTMLElement;
     const assistant = root.querySelector("article") as HTMLElement;
     const modes: string[] = [];
+    const activations: Array<{ eventTrusted: boolean; userActivationActive: boolean }> = [];
     const handle = createQuickActionUi(
       dom.window.document,
       root,
@@ -803,8 +804,9 @@ describe("direct quick-action toolbar", () => {
       false,
       {
         onCommand: () => ({ status: "FILLED" }),
-        onClipboardCommand: async mode => {
+        onClipboardCommand: async (mode, _selection, activation) => {
           modes.push(mode);
+          activations.push(activation);
           return { status: "SENT" };
         },
         onToolbarCollapseChange: vi.fn(),
@@ -819,6 +821,7 @@ describe("direct quick-action toolbar", () => {
     send.click();
     send.click();
     expect(modes).toEqual(["send"]);
+    expect(activations).toEqual([{ eventTrusted: false, userActivationActive: false }]);
     expect(send.disabled).toBe(true);
     expect(send.getAttribute("aria-busy")).toBe("true");
 

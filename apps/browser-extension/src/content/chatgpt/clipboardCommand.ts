@@ -14,6 +14,7 @@ import {
   submitNativeComposerTarget,
   waitForNativeComposerSendTarget,
   type ComposerSelection,
+  type ClipboardActivation,
   type QuickActionCommandResult,
 } from "./quickActionBar.js";
 
@@ -24,6 +25,7 @@ let clipboardTransactionBlockedUntil = 0;
 export interface ClipboardCommandOptions {
   attachmentTimeoutMs?: number;
   sendTimeoutMs?: number;
+  activation?: ClipboardActivation;
 }
 
 function isStreaming(document: Document, signaledStreaming: boolean): boolean {
@@ -54,6 +56,12 @@ export async function executeClipboardCommand(
   clipboard: ClipboardReader | undefined = document.defaultView?.navigator.clipboard,
   options: ClipboardCommandOptions = {},
 ): Promise<QuickActionCommandResult> {
+  // Keep the privacy boundary ahead of every selector/read/permission-
+  // sensitive operation. The click handler is the only production caller and
+  // must supply a synchronous trusted activation snapshot.
+  if (!options.activation?.eventTrusted || !options.activation.userActivationActive) {
+    return { status: "BLOCKED", reason: "USER_GESTURE_REQUIRED" };
+  }
   const health = inspectSelectorHealth(document);
   if (health.health !== "HEALTHY") return { status: "BLOCKED", reason: "SELECTOR_UNHEALTHY" };
   if (mode === "send" && isStreaming(document, signaledStreaming)) return { status: "BLOCKED", reason: "STREAMING" };

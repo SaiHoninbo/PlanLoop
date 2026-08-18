@@ -21,8 +21,9 @@ const versionSources = {
 if (Object.values(versionSources).some((version) => version !== releaseVersion)) {
   throw new Error(`Release version mismatch: ${JSON.stringify(versionSources)}`);
 }
-if (!manifest.background || !manifest.action || !manifest.side_panel || manifest.optional_permissions) throw new Error("Missing runtime manifest capability");
+if (!manifest.background || !manifest.action || !manifest.side_panel) throw new Error("Missing runtime manifest capability");
 if (JSON.stringify(manifest.permissions) !== JSON.stringify(["storage", "sidePanel", "activeTab"])) throw new Error("Unexpected permissions");
+if (JSON.stringify(manifest.optional_permissions) !== JSON.stringify(["clipboardRead"])) throw new Error("Unexpected optional permissions");
 if (JSON.stringify(manifest.host_permissions) !== JSON.stringify(["https://chatgpt.com/*"])) throw new Error("Unexpected host permissions");
 if (manifest.side_panel.default_path !== "sidepanel.html") throw new Error("Unexpected side panel path");
 if (Object.hasOwn(manifest, "options_ui")) throw new Error("Options page must not be shipped; settings are Side Panel only");

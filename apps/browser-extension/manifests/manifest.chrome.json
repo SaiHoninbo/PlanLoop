@@ -1,5 +1,6 @@
 {
   "permissions": ["storage", "sidePanel", "activeTab"],
+  "optional_permissions": ["clipboardRead"],
   "host_permissions": ["https://chatgpt.com/*"],
   "action": {
     "default_title": "開啟 PlanLoop 對話面板",

@@ -127,6 +127,13 @@ export function isWorkflowStatusStateMessage(value: unknown): value is WorkflowS
 }
 
 export type RuntimeMessage =
+  | { type: "CLIPBOARD_PERMISSION_STATE_REQUEST" }
+  | { type: "CLIPBOARD_PERMISSION_STATE_RESULT"; granted: boolean }
+  | {
+      type: "CLIPBOARD_PERMISSION_REQUEST";
+      activation: { eventTrusted: boolean; userActivationActive: boolean };
+    }
+  | { type: "CLIPBOARD_PERMISSION_RESULT"; granted: boolean; requiresFreshActivation: true }
   | { type: "PANEL_READY"; windowId?: number }
   | { type: "PANEL_REQUEST_CONTEXT"; windowId?: number }
   | { type: "PANEL_REQUEST_SNAPSHOT"; tabId?: number; windowId?: number }

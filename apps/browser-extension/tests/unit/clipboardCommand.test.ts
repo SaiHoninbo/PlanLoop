@@ -1,11 +1,26 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { JSDOM } from "jsdom";
 import {
-  executeClipboardCommand,
+  executeClipboardCommand as executeClipboardCommandImpl,
   resetClipboardCommandStateForTests,
 } from "../../src/content/chatgpt/clipboardCommand.js";
 import { captureComposerSelection } from "../../src/content/chatgpt/quickActionBar.js";
 import type { ClipboardReader } from "../../src/content/chatgpt/clipboardPayload.js";
+import type { ClipboardCommandOptions } from "../../src/content/chatgpt/clipboardCommand.js";
+
+function executeClipboardCommand(
+  document: Document,
+  mode: "fill" | "send",
+  selection: Parameters<typeof executeClipboardCommandImpl>[2],
+  streaming: boolean,
+  clipboard?: ClipboardReader,
+  options: ClipboardCommandOptions = {},
+) {
+  return executeClipboardCommandImpl(document, mode, selection, streaming, clipboard, {
+    activation: { eventTrusted: true, userActivationActive: true },
+    ...options,
+  });
+}
 
 const originalGlobals = {
   HTMLInputElement: globalThis.HTMLInputElement,
@@ -110,6 +125,21 @@ afterEach(() => {
 });
 
 describe("one-click clipboard image command", () => {
+  it("blocks the browser clipboard before any read without a trusted active gesture", async () => {
+    const fixture = commandFixture();
+    const read = vi.fn(async () => [imageItem(fixture.dom)]);
+    Object.defineProperty(fixture.dom.window.navigator, "clipboard", {
+      configurable: true,
+      value: { read },
+    });
+
+    expect(await executeClipboardCommand(fixture.dom.window.document, "send", null, false, undefined, {
+      activation: { eventTrusted: false, userActivationActive: false },
+    })).toEqual({ status: "BLOCKED", reason: "USER_GESTURE_REQUIRED" });
+    expect(read).not.toHaveBeenCalled();
+    expect(fixture.assignedFiles).toHaveLength(0);
+  });
+
   it("reads, attaches, waits, and clicks the native send button exactly once", async () => {
     const fixture = commandFixture();
     const host = installReadyAttachmentHost(fixture, 20);

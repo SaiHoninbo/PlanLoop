@@ -38,6 +38,7 @@ for (const browser of BROWSERS) {
   const manifest = JSON.parse(await fs.readFile(path.join(directory, "manifest.json"), "utf8"));
   if (manifest.version !== RELEASE_VERSION) fail(`${browser} version mismatch`);
   if (JSON.stringify(manifest.permissions) !== JSON.stringify(["storage", "sidePanel", "activeTab"])) fail(`${browser} permissions changed`);
+  if (JSON.stringify(manifest.optional_permissions) !== JSON.stringify(["clipboardRead"])) fail(`${browser} optional permissions changed`);
   if (JSON.stringify(manifest.host_permissions) !== JSON.stringify(["https://chatgpt.com/*"])) fail(`${browser} host permissions changed`);
   if (manifest.content_scripts?.[0]?.matches?.[0] !== "https://chatgpt.com/*") fail(`${browser} content scope changed`);
   const zipPath = path.join(ARTIFACTS, `planloop-companion-${browser}-${RELEASE_VERSION}.zip`);
