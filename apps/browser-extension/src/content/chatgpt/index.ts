@@ -40,6 +40,10 @@ import {
 } from "./quickActionBar.js";
 import { executeClipboardCommand } from "./clipboardCommand.js";
 import { createOffscreenClipboardReader } from "./clipboardBridge.js";
+import {
+  acceptsClipboardPermissionStateResponse,
+  nextClipboardPermissionStateRevision,
+} from "./clipboardPermissionState.js";
 import type { QuickAction } from "../../shared/quickActions.js";
 import {
   createBenchmarkInstrumentation,
@@ -94,6 +98,11 @@ type ClipboardPermissionState = "unknown" | "granted" | "denied";
 let clipboardReadPermissionState: ClipboardPermissionState = "unknown";
 let clipboardPermissionRequestInFlight: Promise<boolean> | null = null;
 let clipboardPermissionRequestBlockedUntil = 0;
+// Bootstrap permission readback is asynchronous. A toolbar click may grant
+// the permission before that older readback resolves; version the state so a
+// stale `false` response cannot overwrite the newly granted state and force
+// every subsequent click back through the permission prompt.
+let clipboardPermissionStateRevision = 0;
 const CLIPBOARD_PERMISSION_REQUEST_DEDUPE_MS = 750;
 
 function createContentRuntimeId(): string {
@@ -251,10 +260,12 @@ function isTrustedClipboardActivation(activation: ClipboardActivation): boolean 
 }
 
 async function refreshClipboardReadPermissionState(): Promise<void> {
+  const revisionAtRequest = clipboardPermissionStateRevision;
   const response = await sendRuntimeRequest<{ type: "CLIPBOARD_PERMISSION_STATE_RESULT"; granted: boolean }>({
     type: "CLIPBOARD_PERMISSION_STATE_REQUEST",
   });
   if (response?.type !== "CLIPBOARD_PERMISSION_STATE_RESULT") return;
+  if (!acceptsClipboardPermissionStateResponse(revisionAtRequest, clipboardPermissionStateRevision)) return;
   clipboardReadPermissionState = response.granted ? "granted" : "denied";
 }
 
@@ -262,6 +273,7 @@ async function requestClipboardReadPermission(activation: ClipboardActivation): 
   if (!isTrustedClipboardActivation(activation)) return false;
   if (clipboardPermissionRequestInFlight) return clipboardPermissionRequestInFlight;
   if (Date.now() < clipboardPermissionRequestBlockedUntil) return false;
+  clipboardPermissionStateRevision = nextClipboardPermissionStateRevision(clipboardPermissionStateRevision);
   clipboardPermissionRequestInFlight = (async () => {
     const response = await sendRuntimeRequest<{
       type: "CLIPBOARD_PERMISSION_RESULT";
