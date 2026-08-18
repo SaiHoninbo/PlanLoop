@@ -32,19 +32,12 @@ import {
 import {
   createQuickActionUi,
   fillComposer,
-  isCompositionActive,
-  isSameDocumentRoute,
-  onStableDocumentRoute,
-  pasteComposer,
-  pasteComposerWithReceipt,
-  submitNativeComposerTarget,
   submitComposer,
-  waitForNativeComposerSendTarget,
   type ComposerSelection,
   type QuickActionCommandResult,
   type QuickActionUiHandle,
-  type ClipboardContent,
 } from "./quickActionBar.js";
+import { executeClipboardCommand } from "./clipboardCommand.js";
 import type { QuickAction } from "../../shared/quickActions.js";
 import {
   createBenchmarkInstrumentation,
@@ -82,9 +75,6 @@ let contentReadySent = false;
 let floatingLogo: FloatingLogoHandle | null = null;
 let conversationRail: ConversationRailHandle | null = null;
 let routeObserverCleanup: (() => void) | null = null;
-let clipboardSendInFlight = false;
-let clipboardSendBlockedUntil = 0;
-const CLIPBOARD_SEND_DEDUPE_WINDOW_MS = 750;
 const conversationScanCache = new ConversationScanCache();
 type PanelLifecycleState = "UNKNOWN" | "CLOSED" | "OPENING" | "OPEN" | "CLOSING";
 let panelLifecycleState: PanelLifecycleState = "UNKNOWN";
@@ -598,96 +588,6 @@ export function executeQuickAction(
   return submitComposer(document) ? { status: "SENT" } : { status: "BLOCKED", reason: "SEND_UNAVAILABLE" };
 }
 
-async function readClipboardContent(): Promise<ClipboardContent | null> {
-  try {
-    const navigator = document.defaultView?.navigator;
-    const clipboard = navigator?.clipboard;
-    if (!clipboard) return null;
-
-    if (typeof clipboard.read === "function") {
-      try {
-        const items = await clipboard.read();
-        for (const item of items) {
-          let text: string | null = null;
-          let html: string | undefined;
-          if (item.types.includes("text/plain")) {
-            try {
-              text = await (await item.getType("text/plain")).text();
-            } catch {
-              // Fall back to readText below if this clipboard item is partial.
-            }
-          }
-          if (item.types.includes("text/html")) {
-            try {
-              html = await (await item.getType("text/html")).text();
-              if (text === null) {
-                const parsed = new DOMParser().parseFromString(html, "text/html");
-                text = parsed.body.textContent ?? "";
-              }
-            } catch {
-              html = undefined;
-            }
-          }
-          if (text !== null) return { text, html };
-        }
-      } catch {
-        // Some Chromium contexts expose readText but deny rich clipboard read.
-      }
-    }
-
-    const readText = clipboard.readText;
-    if (typeof readText !== "function") return null;
-    return { text: await readText.call(clipboard) };
-  } catch {
-    return null;
-  }
-}
-
-export async function executeClipboardAction(
-  mode: "fill" | "send",
-  selection: ComposerSelection | null,
-  streaming: boolean,
-): Promise<QuickActionCommandResult> {
-  const health = inspectSelectorHealth(document);
-  const currentlyStreaming = streaming || health.messages.some(message => message.dataset.messageStreaming === "true");
-  if (health.health !== "HEALTHY") return { status: "BLOCKED", reason: "SELECTOR_UNHEALTHY" };
-  if (mode === "send" && currentlyStreaming) return { status: "BLOCKED", reason: "STREAMING" };
-  if (mode === "send" && isCompositionActive(document)) return { status: "BLOCKED", reason: "SEND_UNAVAILABLE" };
-  if (mode === "send" && (clipboardSendInFlight || Date.now() < clipboardSendBlockedUntil)) {
-    return { status: "BLOCKED", reason: "SEND_UNAVAILABLE" };
-  }
-  if (mode === "send") clipboardSendInFlight = true;
-  try {
-    const routeBoundRead = await onStableDocumentRoute(document, readClipboardContent);
-    if (!routeBoundRead) return { status: "BLOCKED", reason: "SEND_UNAVAILABLE" };
-    const clipboard = routeBoundRead.value;
-    if (!clipboard || clipboard.text.length === 0) return { status: "BLOCKED", reason: "CLIPBOARD_UNAVAILABLE" };
-    if (mode === "fill") {
-      return pasteComposer(document, clipboard.text, selection, clipboard.html)
-        ? { status: "FILLED" }
-        : { status: "BLOCKED", reason: "COMPOSER_UNAVAILABLE" };
-    }
-    const pasteReceipt = pasteComposerWithReceipt(document, clipboard.text, selection, clipboard.html);
-    if (!pasteReceipt) return { status: "BLOCKED", reason: "COMPOSER_UNAVAILABLE" };
-    const sendTarget = await waitForNativeComposerSendTarget(document, pasteReceipt.composer);
-    const latestHealth = inspectSelectorHealth(document);
-    const latestStreaming = currentlyStreaming || latestHealth.messages.some(message => message.dataset.messageStreaming === "true");
-    if (latestHealth.health !== "HEALTHY") return { status: "BLOCKED", reason: "SELECTOR_UNHEALTHY" };
-    if (latestStreaming || isCompositionActive(document)) return { status: "BLOCKED", reason: latestStreaming ? "STREAMING" : "SEND_UNAVAILABLE" };
-    if (!isSameDocumentRoute(document, routeBoundRead.routeIdentity)) {
-      return { status: "BLOCKED", reason: "SEND_UNAVAILABLE" };
-    }
-    if (!sendTarget) return { status: "BLOCKED", reason: "SEND_UNAVAILABLE" };
-    if (!submitNativeComposerTarget(document, sendTarget)) {
-      return { status: "BLOCKED", reason: "SEND_UNAVAILABLE" };
-    }
-    clipboardSendBlockedUntil = Date.now() + CLIPBOARD_SEND_DEDUPE_WINDOW_MS;
-    return { status: "SENT" };
-  } finally {
-    if (mode === "send") clipboardSendInFlight = false;
-  }
-}
-
 function quickActionResultMessage(result: QuickActionCommandResult): string | null {
   if (typeof result === "string" || result.status !== "BLOCKED") return null;
   switch (result.reason) {
@@ -696,6 +596,10 @@ function quickActionResultMessage(result: QuickActionCommandResult): string | nu
     case "STREAMING": return "回答串流中，暫時不能送出。";
     case "SEND_UNAVAILABLE": return "已插入，但目前無法自動送出。";
     case "CLIPBOARD_UNAVAILABLE": return "無法讀取剪貼簿，請確認權限後再試。";
+    case "CLIPBOARD_EMPTY": return "剪貼簿沒有可貼上的文字或圖片。";
+    case "CLIPBOARD_UNSUPPORTED": return "目前不支援這種剪貼簿內容。";
+    case "ATTACHMENT_UNAVAILABLE": return "找不到可接收圖片附件的位置。";
+    case "ATTACHMENT_NOT_READY": return "圖片已加入，但尚未完成上傳，因此未送出。";
     default: return null;
   }
 }
@@ -732,7 +636,7 @@ function renderQuickActionUi(root: HTMLElement, messages: readonly HTMLElement[]
   ) return;
   quickActionUi = createQuickActionUi(document, root, latestAssistant, extensionSettings.quickActions, extensionSettings.quickActionToolbarCollapse, streaming, {
     onCommand: (action, mode, selection) => executeQuickAction(action, mode, selection, streaming),
-    onClipboardCommand: (mode, selection) => executeClipboardAction(mode, selection, streaming),
+    onClipboardCommand: (mode, selection) => executeClipboardCommand(document, mode, selection, streaming),
     onCommandFeedback: result => {
       const message = quickActionResultMessage(result);
       if (message) showTransientStatus(message, "error");

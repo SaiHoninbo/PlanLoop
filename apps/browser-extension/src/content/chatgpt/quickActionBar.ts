@@ -1,5 +1,6 @@
 import type { QuickAction, QuickActionClickMode } from "../../shared/quickActions.js";
 import { SELECTORS } from "./selectorContract.js";
+export type { ClipboardContent } from "./clipboardPayload.js";
 
 export const QUICK_ACTIONS_ATTRIBUTE = "data-planloop-quick-actions";
 export const PIN_CONTROL_ATTRIBUTE = "data-planloop-pin-control";
@@ -16,11 +17,6 @@ export interface ComposerSelection {
   range?: Range;
 }
 
-export interface ClipboardContent {
-  text: string;
-  html?: string;
-}
-
 export interface NativeComposerSendTarget {
   composer: HTMLElement;
   button: HTMLButtonElement;
@@ -35,12 +31,26 @@ export interface StableDocumentRouteResult<T> {
   value: T;
 }
 
+export interface ComposerActivationBinding {
+  routeIdentity: string;
+  composer: HTMLElement;
+}
+
 export type QuickActionCommandResult =
   | { status: "FILLED" }
   | { status: "SENT" }
   | {
       status: "BLOCKED";
-      reason: "SELECTOR_UNHEALTHY" | "COMPOSER_UNAVAILABLE" | "STREAMING" | "SEND_UNAVAILABLE" | "CLIPBOARD_UNAVAILABLE";
+      reason:
+        | "SELECTOR_UNHEALTHY"
+        | "COMPOSER_UNAVAILABLE"
+        | "STREAMING"
+        | "SEND_UNAVAILABLE"
+        | "CLIPBOARD_UNAVAILABLE"
+        | "CLIPBOARD_EMPTY"
+        | "CLIPBOARD_UNSUPPORTED"
+        | "ATTACHMENT_UNAVAILABLE"
+        | "ATTACHMENT_NOT_READY";
     };
 
 export type QuickActionCommandOutcome = QuickActionCommandResult | Promise<QuickActionCommandResult>;
@@ -149,6 +159,75 @@ function activeComposer(document: Document): HTMLElement | null {
     ?? candidates.find(isUsableComposer)
     ?? candidates.find(composer => !("disabled" in composer) || !Boolean((composer as HTMLInputElement).disabled))
     ?? null;
+}
+
+function authoritativeClipboardComposer(document: Document): HTMLElement | null {
+  const candidates = [...document.querySelectorAll<HTMLElement>(SELECTORS.composer)].filter(isUsableComposer);
+  const focused = candidates.filter(composer => composer === document.activeElement || composer.contains(document.activeElement));
+  if (focused.length === 1) return focused[0] ?? null;
+  return candidates.length === 1 ? candidates[0] ?? null : null;
+}
+
+function composerForFocusedPlanLoopToolbar(document: Document): HTMLElement | null {
+  const activeElement = document.activeElement;
+  if (!(activeElement instanceof Element)) return null;
+  const toolbar = activeElement.closest<HTMLElement>(
+    "[data-planloop-quick-actions='true'][data-planloop-quick-action-location='composer']",
+  );
+  const anchor = toolbar?.nextElementSibling;
+  if (!toolbar || !anchor) return null;
+  const candidates = [
+    ...(anchor.matches(SELECTORS.composer) ? [anchor as HTMLElement] : []),
+    ...anchor.querySelectorAll<HTMLElement>(SELECTORS.composer),
+  ].filter(isUsableComposer);
+  return candidates.length === 1 ? candidates[0] ?? null : null;
+}
+
+function focusedPlanLoopComposerToolbarMatches(document: Document, composer: HTMLElement): boolean {
+  return composerForFocusedPlanLoopToolbar(document) === composer;
+}
+
+function isSoleUsableComposerInBoundary(composer: HTMLElement): boolean {
+  const boundary = composer.closest("form, [data-testid*='composer' i], [role='group'], [class*='composer' i]")
+    ?? composer.parentElement;
+  if (!boundary) return false;
+  const candidates = [...boundary.querySelectorAll<HTMLElement>(SELECTORS.composer)].filter(isUsableComposer);
+  return candidates.length === 1 && candidates[0] === composer;
+}
+
+/**
+ * Captures the exact unique composer before an asynchronous clipboard read.
+ * The transaction must never redirect to a replacement composer, even when
+ * the route string remains unchanged.
+ */
+export function captureComposerActivationBinding(
+  document: Document,
+  selection?: ComposerSelection | null,
+): ComposerActivationBinding | null {
+  const selectedComposer = selection?.composer;
+  const selectedComposerIsAuthoritative = selectedComposer
+    && selectedComposer.isConnected
+    && selectedComposer.ownerDocument === document
+    && isUsableComposer(selectedComposer)
+    && (activeComposer(document) === selectedComposer
+      || (focusedPlanLoopComposerToolbarMatches(document, selectedComposer)
+        && isSoleUsableComposerInBoundary(selectedComposer)));
+  const composer = selectedComposerIsAuthoritative
+    ? selectedComposer
+    : composerForFocusedPlanLoopToolbar(document) ?? authoritativeClipboardComposer(document);
+  if (!composer || (selection && selection.composer !== composer)) return null;
+  return { routeIdentity: documentRouteIdentity(document), composer };
+}
+
+export function isComposerActivationCurrent(document: Document, binding: ComposerActivationBinding): boolean {
+  if (!binding.composer.isConnected
+    || binding.composer.ownerDocument !== document
+    || !isUsableComposer(binding.composer)
+    || !isSameDocumentRoute(document, binding.routeIdentity)) return false;
+  const authoritative = authoritativeClipboardComposer(document);
+  if (authoritative) return authoritative === binding.composer;
+  return focusedPlanLoopComposerToolbarMatches(document, binding.composer)
+    && isSoleUsableComposerInBoundary(binding.composer);
 }
 
 function isTextComposer(composer: HTMLElement): composer is HTMLTextAreaElement | HTMLInputElement {
@@ -326,9 +405,13 @@ export function pasteComposerWithReceipt(
   text: string,
   savedSelection?: ComposerSelection | null,
   html?: string,
+  expectedComposer?: HTMLElement,
 ): ComposerPasteReceipt | null {
-  const composer = activeComposer(document);
-  if (!composer || ("disabled" in composer && Boolean((composer as HTMLInputElement).disabled))) return null;
+  const composer = expectedComposer ?? activeComposer(document);
+  if (!composer
+    || !composer.isConnected
+    || composer.ownerDocument !== document
+    || !isUsableComposer(composer)) return null;
   if (!dispatchBeforePasteInput(composer, text)) return null;
 
   const selection = savedSelection?.composer === composer ? savedSelection : captureComposerSelection(document);
@@ -368,8 +451,9 @@ export function pasteComposer(
   text: string,
   savedSelection?: ComposerSelection | null,
   html?: string,
+  expectedComposer?: HTMLElement,
 ): boolean {
-  return pasteComposerWithReceipt(document, text, savedSelection, html) !== null;
+  return pasteComposerWithReceipt(document, text, savedSelection, html, expectedComposer) !== null;
 }
 
 export function fillComposer(document: Document, prompt: string, savedSelection?: ComposerSelection | null): boolean {
@@ -684,8 +768,8 @@ function createClipboardGroup(
   label.dataset.quickActionMain = "true";
   label.dataset.planloopClipboardMain = "true";
   label.textContent = "貼上剪貼簿";
-  label.title = "將剪貼簿文字貼入游標；保留換行格式";
-  label.setAttribute("aria-label", "貼上剪貼簿（保留換行格式）");
+  label.title = "將剪貼簿文字或圖片貼入；文字保留換行格式";
+  label.setAttribute("aria-label", "貼上剪貼簿文字或圖片（文字保留換行格式）");
   label.addEventListener("pointerdown", callbacks.onBeforeInteraction);
   label.addEventListener("click", event => {
     event.stopPropagation();

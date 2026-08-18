@@ -1,0 +1,193 @@
+import { describe, expect, it, vi } from "vitest";
+import { JSDOM } from "jsdom";
+import {
+  MAX_CLIPBOARD_IMAGE_BYTES,
+  readClipboardContent,
+  type ClipboardReader,
+} from "../../src/content/chatgpt/clipboardPayload.js";
+
+function document(): Document {
+  return new JSDOM("<!doctype html><body></body>", { url: "https://chatgpt.com/c/A" }).window.document;
+}
+
+function clipboardItem(types: readonly string[], blobs: Readonly<Record<string, Blob>>): ClipboardItem {
+  return {
+    types: [...types],
+    getType: vi.fn(async (type: string) => {
+      const blob = blobs[type];
+      if (!blob) throw new DOMException("missing", "NotFoundError");
+      return blob;
+    }),
+    presentationStyle: "unspecified",
+  } as ClipboardItem;
+}
+
+function pngBlob(): Blob {
+  return new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x01])], { type: "image/png" });
+}
+
+describe("clipboard payload reader", () => {
+  it("accepts one image-only PNG from one clipboard snapshot", async () => {
+    const item = clipboardItem(["image/png"], { "image/png": pngBlob() });
+    const read = vi.fn(async () => [item]);
+
+    const result = await readClipboardContent(document(), { read });
+
+    expect(result.status).toBe("OK");
+    if (result.status !== "OK") throw new Error("expected OK");
+    expect(result.content.text).toBe("");
+    expect(result.content.images).toHaveLength(1);
+    expect(result.content.images[0]).toMatchObject({ mimeType: "image/png", fileName: "clipboard-image.png" });
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(item.getType).toHaveBeenCalledTimes(1);
+  });
+
+  it("reads one plain-text representation with a mixed image and never reads HTML", async () => {
+    const image = clipboardItem(["image/png", "text/plain", "text/html"], {
+      "image/png": pngBlob(),
+      "text/plain": new Blob(["caption"], { type: "text/plain" }),
+      "text/html": new Blob(["<img src='https://tracker.invalid/x'><b>caption</b>"], { type: "text/html" }),
+    });
+
+    const result = await readClipboardContent(document(), { read: async () => [image] });
+
+    expect(result.status).toBe("OK");
+    if (result.status !== "OK") throw new Error("expected OK");
+    expect(result.content).toMatchObject({ text: "caption", images: [{ mimeType: "image/png" }] });
+    expect(result.content.html).toBeUndefined();
+    expect(image.getType).toHaveBeenCalledTimes(2);
+    expect(image.getType).not.toHaveBeenCalledWith("text/html");
+  });
+
+  it("chooses one deterministic representation when an image item exposes alternatives", async () => {
+    const item = clipboardItem(["image/webp", "image/jpeg", "image/png"], {
+      "image/png": pngBlob(),
+      "image/jpeg": new Blob([new Uint8Array([0xff, 0xd8, 0xff, 0x00])], { type: "image/jpeg" }),
+      "image/webp": new Blob(["RIFFxxxxWEBP"], { type: "image/webp" }),
+    });
+
+    const result = await readClipboardContent(document(), { read: async () => [item] });
+
+    expect(result.status).toBe("OK");
+    if (result.status !== "OK") throw new Error("expected OK");
+    expect(result.content.images[0]?.mimeType).toBe("image/png");
+    expect(item.getType).toHaveBeenCalledTimes(1);
+    expect(item.getType).toHaveBeenCalledWith("image/png");
+  });
+
+  it("rejects multiple logical image items before reading any bytes", async () => {
+    const first = clipboardItem(["image/png"], { "image/png": pngBlob() });
+    const second = clipboardItem(["image/png"], { "image/png": pngBlob() });
+
+    const result = await readClipboardContent(document(), { read: async () => [first, second] });
+
+    expect(result).toEqual({ status: "UNSUPPORTED" });
+    expect(first.getType).not.toHaveBeenCalled();
+    expect(second.getType).not.toHaveBeenCalled();
+  });
+
+  it("rejects unsupported image formats instead of silently sending accompanying text", async () => {
+    const item = clipboardItem(["image/svg+xml", "text/plain"], {
+      "image/svg+xml": new Blob(["<svg/>"] , { type: "image/svg+xml" }),
+      "text/plain": new Blob(["caption"], { type: "text/plain" }),
+    });
+
+    const result = await readClipboardContent(document(), { read: async () => [item] });
+
+    expect(result).toEqual({ status: "UNSUPPORTED" });
+    expect(item.getType).not.toHaveBeenCalled();
+  });
+
+  it("rejects mismatched, empty, oversized, or invalid image bytes", async () => {
+    const cases: Blob[] = [
+      new Blob([new Uint8Array([0x89, 0x50])], { type: "image/jpeg" }),
+      new Blob([], { type: "image/png" }),
+      { type: "image/png", size: MAX_CLIPBOARD_IMAGE_BYTES + 1, slice: () => new Blob() } as Blob,
+      new Blob(["not-a-png"], { type: "image/png" }),
+    ];
+    for (const blob of cases) {
+      const item = clipboardItem(["image/png"], { "image/png": blob });
+      expect(await readClipboardContent(document(), { read: async () => [item] })).toEqual({ status: "UNSUPPORTED" });
+    }
+  });
+
+  it("does not perform a second readText acquisition after rich read denial", async () => {
+    const readText = vi.fn(async () => "must not be read");
+    const clipboard: ClipboardReader = {
+      read: vi.fn(async () => { throw new DOMException("denied", "NotAllowedError"); }),
+      readText,
+    };
+
+    expect(await readClipboardContent(document(), clipboard)).toEqual({ status: "DENIED" });
+    expect(readText).not.toHaveBeenCalled();
+  });
+
+  it("does not perform a second acquisition after a generic rich-read failure", async () => {
+    const readText = vi.fn(async () => "legacy text");
+    const clipboard: ClipboardReader = {
+      read: vi.fn(async () => { throw new Error("rich clipboard unavailable"); }),
+      readText,
+    };
+
+    expect(await readClipboardContent(document(), clipboard)).toEqual({ status: "FAILED" });
+    expect(readText).not.toHaveBeenCalled();
+  });
+
+  it("keeps the legacy readText path only when rich clipboard read is unavailable", async () => {
+    const readText = vi.fn(async () => "legacy text");
+
+    const result = await readClipboardContent(document(), { readText });
+
+    expect(result).toEqual({ status: "OK", content: { text: "legacy text", images: [] } });
+    expect(readText).toHaveBeenCalledTimes(1);
+  });
+
+  it("derives plain text from HTML only for a text-only clipboard", async () => {
+    const item = clipboardItem(["text/html"], {
+      "text/html": new Blob(["<p>line <strong>one</strong></p>"], { type: "text/html" }),
+    });
+
+    const result = await readClipboardContent(document(), { read: async () => [item] });
+
+    expect(result).toEqual({
+      status: "OK",
+      content: { text: "line one", html: "<p>line <strong>one</strong></p>", images: [] },
+    });
+  });
+
+  it("preserves sanitized-HTML input alongside plain text for the legacy text-only path", async () => {
+    const item = clipboardItem(["text/plain", "text/html"], {
+      "text/plain": new Blob(["plain"], { type: "text/plain" }),
+      "text/html": new Blob(["<pre><code>plain</code></pre>"], { type: "text/html" }),
+    });
+
+    const result = await readClipboardContent(document(), { read: async () => [item] });
+
+    expect(result).toEqual({
+      status: "OK",
+      content: { text: "plain", html: "<pre><code>plain</code></pre>", images: [] },
+    });
+  });
+
+  it("accepts JPEG and WebP signatures with fixed privacy-preserving filenames", async () => {
+    const cases = [
+      {
+        mime: "image/jpeg",
+        blob: new Blob([new Uint8Array([0xff, 0xd8, 0xff, 0x01])], { type: "image/jpeg" }),
+        fileName: "clipboard-image.jpg",
+      },
+      {
+        mime: "image/webp",
+        blob: new Blob([new Uint8Array([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50])], { type: "image/webp" }),
+        fileName: "clipboard-image.webp",
+      },
+    ] as const;
+    for (const current of cases) {
+      const item = clipboardItem([current.mime], { [current.mime]: current.blob });
+      const result = await readClipboardContent(document(), { read: async () => [item] });
+      expect(result.status).toBe("OK");
+      if (result.status !== "OK") throw new Error("expected OK");
+      expect(result.content.images[0]).toMatchObject({ mimeType: current.mime, fileName: current.fileName });
+    }
+  });
+});

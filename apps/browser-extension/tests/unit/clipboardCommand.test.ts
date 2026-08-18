@@ -1,0 +1,421 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { JSDOM } from "jsdom";
+import {
+  executeClipboardCommand,
+  resetClipboardCommandStateForTests,
+} from "../../src/content/chatgpt/clipboardCommand.js";
+import { captureComposerSelection } from "../../src/content/chatgpt/quickActionBar.js";
+import type { ClipboardReader } from "../../src/content/chatgpt/clipboardPayload.js";
+
+const originalGlobals = {
+  HTMLInputElement: globalThis.HTMLInputElement,
+  HTMLTextAreaElement: globalThis.HTMLTextAreaElement,
+  HTMLElement: globalThis.HTMLElement,
+  HTMLImageElement: globalThis.HTMLImageElement,
+  Element: globalThis.Element,
+  Node: globalThis.Node,
+  InputEvent: globalThis.InputEvent,
+  MutationObserver: globalThis.MutationObserver,
+};
+
+interface CommandFixture {
+  dom: JSDOM;
+  composer: HTMLTextAreaElement;
+  input: HTMLInputElement;
+  send: HTMLButtonElement;
+  assignedFiles: File[];
+}
+
+function commandFixture(): CommandFixture {
+  const dom = new JSDOM(`<!doctype html><body><main><div data-message-author-role="assistant"></div><form data-testid="composer-shell"><textarea></textarea><input type="file" accept="image/png" hidden><button type="button" data-testid="send-button" disabled>Send</button></form></main></body>`, {
+    url: "https://chatgpt.com/c/A",
+    pretendToBeVisual: true,
+  });
+  Object.assign(globalThis, {
+    HTMLInputElement: dom.window.HTMLInputElement,
+    HTMLTextAreaElement: dom.window.HTMLTextAreaElement,
+    HTMLElement: dom.window.HTMLElement,
+    HTMLImageElement: dom.window.HTMLImageElement,
+    Element: dom.window.Element,
+    Node: dom.window.Node,
+    InputEvent: dom.window.InputEvent,
+    MutationObserver: dom.window.MutationObserver,
+  });
+  const assignedFiles: File[] = [];
+  class FakeDataTransfer {
+    readonly files = Object.assign([] as File[], { item: (index: number) => this.files[index] ?? null }) as unknown as FileList;
+    readonly items = { add: (file: File) => ((this.files as unknown as File[]).push(file), null) };
+  }
+  Object.defineProperty(dom.window, "DataTransfer", { configurable: true, value: FakeDataTransfer });
+  const composer = dom.window.document.querySelector<HTMLTextAreaElement>("textarea")!;
+  const input = dom.window.document.querySelector<HTMLInputElement>("input[type=file]")!;
+  const send = dom.window.document.querySelector<HTMLButtonElement>("button[data-testid=send-button]")!;
+  Object.defineProperty(send, "getClientRects", { configurable: true, value: () => [{ width: 32, height: 32 }] });
+  Object.defineProperty(input, "files", {
+    configurable: true,
+    get: () => Object.assign([...assignedFiles], { item: (index: number) => assignedFiles[index] ?? null }) as unknown as FileList,
+    set: (files: FileList) => assignedFiles.splice(0, assignedFiles.length, ...Array.from(files)),
+  });
+  composer.focus();
+  return { dom, composer, input, send, assignedFiles };
+}
+
+function imageItem(dom: JSDOM, text?: string): ClipboardItem {
+  const blobs: Record<string, Blob> = {
+    "image/png": new dom.window.Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])], { type: "image/png" }),
+  };
+  const types = ["image/png"];
+  if (text !== undefined) {
+    types.push("text/plain");
+    blobs["text/plain"] = new dom.window.Blob([text], { type: "text/plain" });
+  }
+  return {
+    types,
+    presentationStyle: "unspecified",
+    getType: vi.fn(async (type: string) => {
+      const blob = blobs[type];
+      if (!blob) throw new DOMException("missing", "NotFoundError");
+      return blob;
+    }),
+  } as ClipboardItem;
+}
+
+function textItem(dom: JSDOM, text: string): ClipboardItem {
+  return {
+    types: ["text/plain"],
+    presentationStyle: "unspecified",
+    getType: vi.fn(async () => new dom.window.Blob([text], { type: "text/plain" })),
+  } as ClipboardItem;
+}
+
+function installReadyAttachmentHost(fixture: CommandFixture, delayMs = 0): { changeCount: () => number } {
+  let changes = 0;
+  fixture.input.addEventListener("change", () => {
+    changes += 1;
+    fixture.dom.window.setTimeout(() => {
+      const preview = fixture.dom.window.document.createElement("div");
+      preview.dataset.attachmentId = `fixture-${changes}`;
+      preview.dataset.uploadState = "complete";
+      fixture.input.closest("form")?.append(preview);
+      fixture.send.disabled = false;
+    }, delayMs);
+  });
+  return { changeCount: () => changes };
+}
+
+afterEach(() => {
+  resetClipboardCommandStateForTests();
+  vi.useRealTimers();
+  Object.assign(globalThis, originalGlobals);
+});
+
+describe("one-click clipboard image command", () => {
+  it("reads, attaches, waits, and clicks the native send button exactly once", async () => {
+    const fixture = commandFixture();
+    const host = installReadyAttachmentHost(fixture, 20);
+    const sendClick = vi.fn();
+    fixture.send.addEventListener("click", sendClick);
+    const read = vi.fn(async () => [imageItem(fixture.dom)]);
+
+    const result = await executeClipboardCommand(fixture.dom.window.document, "send", null, false, { read }, {
+      attachmentTimeoutMs: 500,
+      sendTimeoutMs: 500,
+    });
+
+    expect(result).toEqual({ status: "SENT" });
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(host.changeCount()).toBe(1);
+    expect(fixture.assignedFiles).toHaveLength(1);
+    expect(sendClick).toHaveBeenCalledTimes(1);
+  });
+
+  it("preserves mixed plain text and sends the same image transaction once", async () => {
+    const fixture = commandFixture();
+    installReadyAttachmentHost(fixture);
+    const sendClick = vi.fn();
+    fixture.send.addEventListener("click", sendClick);
+
+    const result = await executeClipboardCommand(fixture.dom.window.document, "send", null, false, {
+      read: async () => [imageItem(fixture.dom, "caption")],
+    }, { attachmentTimeoutMs: 500, sendTimeoutMs: 500 });
+
+    expect(result).toEqual({ status: "SENT" });
+    expect(fixture.composer.value).toBe("caption");
+    expect(fixture.assignedFiles).toHaveLength(1);
+    expect(sendClick).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the text-only insertion and native-send contract", async () => {
+    const fixture = commandFixture();
+    fixture.send.disabled = false;
+    const sendClick = vi.fn();
+    fixture.send.addEventListener("click", sendClick);
+
+    const result = await executeClipboardCommand(fixture.dom.window.document, "send", null, false, {
+      read: async () => [textItem(fixture.dom, "text only")],
+    }, { sendTimeoutMs: 500 });
+
+    expect(result).toEqual({ status: "SENT" });
+    expect(fixture.composer.value).toBe("text only");
+    expect(fixture.assignedFiles).toHaveLength(0);
+    expect(sendClick).toHaveBeenCalledTimes(1);
+  });
+
+  it("deduplicates simultaneous activations before a second clipboard read", async () => {
+    const fixture = commandFixture();
+    installReadyAttachmentHost(fixture);
+    let resolveRead!: (items: readonly ClipboardItem[]) => void;
+    const pendingRead = new Promise<readonly ClipboardItem[]>(resolve => { resolveRead = resolve; });
+    const read = vi.fn(() => pendingRead);
+
+    const first = executeClipboardCommand(fixture.dom.window.document, "send", null, false, { read }, {
+      attachmentTimeoutMs: 500,
+      sendTimeoutMs: 500,
+    });
+    const second = await executeClipboardCommand(fixture.dom.window.document, "send", null, false, { read });
+    resolveRead([imageItem(fixture.dom)]);
+
+    expect(second).toEqual({ status: "BLOCKED", reason: "SEND_UNAVAILABLE" });
+    expect((await first).status).toBe("SENT");
+    expect(read).toHaveBeenCalledTimes(1);
+  });
+
+  it("deduplicates a rapid second activation after clipboard permission is denied", async () => {
+    const fixture = commandFixture();
+    const read = vi.fn(async () => {
+      throw new DOMException("denied", "NotAllowedError");
+    });
+
+    expect(await executeClipboardCommand(fixture.dom.window.document, "send", null, false, { read })).toEqual({
+      status: "BLOCKED",
+      reason: "CLIPBOARD_UNAVAILABLE",
+    });
+    expect(await executeClipboardCommand(fixture.dom.window.document, "send", null, false, { read })).toEqual({
+      status: "BLOCKED",
+      reason: "SEND_UNAVAILABLE",
+    });
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(fixture.assignedFiles).toHaveLength(0);
+  });
+
+  it("does not attach when the route changes during the clipboard read", async () => {
+    const fixture = commandFixture();
+    const host = installReadyAttachmentHost(fixture);
+    let resolveRead!: (items: readonly ClipboardItem[]) => void;
+    const read = vi.fn(() => new Promise<readonly ClipboardItem[]>(resolve => { resolveRead = resolve; }));
+    const pending = executeClipboardCommand(fixture.dom.window.document, "send", null, false, { read });
+    fixture.dom.window.history.pushState({}, "", "/c/B");
+    resolveRead([imageItem(fixture.dom)]);
+
+    expect(await pending).toEqual({ status: "BLOCKED", reason: "SEND_UNAVAILABLE" });
+    expect(host.changeCount()).toBe(0);
+    expect(fixture.assignedFiles).toHaveLength(0);
+  });
+
+  it("does not redirect to a replacement composer on the same route", async () => {
+    const fixture = commandFixture();
+    let resolveRead!: (items: readonly ClipboardItem[]) => void;
+    const read = vi.fn(() => new Promise<readonly ClipboardItem[]>(resolve => { resolveRead = resolve; }));
+    const pending = executeClipboardCommand(fixture.dom.window.document, "send", null, false, { read });
+    const replacement = fixture.dom.window.document.createElement("textarea");
+    fixture.composer.replaceWith(replacement);
+    replacement.focus();
+    resolveRead([imageItem(fixture.dom)]);
+
+    expect(await pending).toEqual({ status: "BLOCKED", reason: "SEND_UNAVAILABLE" });
+    expect(fixture.assignedFiles).toHaveLength(0);
+    expect(replacement.value).toBe("");
+  });
+
+  it("keeps a focused captured composer authoritative when an unrelated contenteditable is visible", async () => {
+    const fixture = commandFixture();
+    const unrelated = fixture.dom.window.document.createElement("div");
+    unrelated.setAttribute("contenteditable", "true");
+    fixture.dom.window.document.querySelector("main")!.prepend(unrelated);
+    fixture.composer.focus();
+    installReadyAttachmentHost(fixture);
+    fixture.send.addEventListener("click", () => undefined);
+
+    const result = await executeClipboardCommand(fixture.dom.window.document, "send", null, false, {
+      read: async () => [imageItem(fixture.dom, "bound")],
+    }, { attachmentTimeoutMs: 500, sendTimeoutMs: 500 });
+
+    expect(result).toEqual({ status: "SENT" });
+    expect(fixture.composer.value).toBe("bound");
+    expect(unrelated.textContent).toBe("");
+  });
+
+  it("keeps the pointerdown composer binding after a PlanLoop toolbar button takes focus", async () => {
+    const imageFixture = commandFixture();
+    const unrelated = imageFixture.dom.window.document.createElement("div");
+    unrelated.setAttribute("contenteditable", "true");
+    imageFixture.dom.window.document.querySelector("main")!.prepend(unrelated);
+    imageFixture.composer.focus();
+    const imageSelection = captureComposerSelection(imageFixture.dom.window.document);
+    const imageToolbar = imageFixture.dom.window.document.createElement("section");
+    imageToolbar.dataset.planloopQuickActions = "true";
+    imageToolbar.dataset.planloopQuickActionLocation = "composer";
+    const toolbarButton = imageFixture.dom.window.document.createElement("button");
+    toolbarButton.dataset.planloopOwned = "quick-actions";
+    imageToolbar.append(toolbarButton);
+    imageFixture.composer.closest("form")!.before(imageToolbar);
+    toolbarButton.focus();
+    installReadyAttachmentHost(imageFixture);
+
+    expect(await executeClipboardCommand(imageFixture.dom.window.document, "send", imageSelection, false, {
+      read: async () => [imageItem(imageFixture.dom, "image caption")],
+    }, { attachmentTimeoutMs: 500, sendTimeoutMs: 500 })).toEqual({ status: "SENT" });
+    expect(imageFixture.composer.value).toBe("image caption");
+    expect(unrelated.textContent).toBe("");
+
+    resetClipboardCommandStateForTests();
+    const textFixture = commandFixture();
+    const textUnrelated = textFixture.dom.window.document.createElement("div");
+    textUnrelated.setAttribute("contenteditable", "true");
+    textFixture.dom.window.document.querySelector("main")!.prepend(textUnrelated);
+    textFixture.composer.focus();
+    const textSelection = captureComposerSelection(textFixture.dom.window.document);
+    const textToolbar = textFixture.dom.window.document.createElement("section");
+    textToolbar.dataset.planloopQuickActions = "true";
+    textToolbar.dataset.planloopQuickActionLocation = "composer";
+    const textToolbarButton = textFixture.dom.window.document.createElement("button");
+    textToolbarButton.dataset.planloopOwned = "quick-actions";
+    textToolbar.append(textToolbarButton);
+    textFixture.composer.closest("form")!.before(textToolbar);
+    textToolbarButton.focus();
+    textFixture.send.disabled = false;
+
+    expect(await executeClipboardCommand(textFixture.dom.window.document, "send", textSelection, false, {
+      read: async () => [textItem(textFixture.dom, "text payload")],
+    }, { sendTimeoutMs: 500 })).toEqual({ status: "SENT" });
+    expect(textFixture.composer.value).toBe("text payload");
+    expect(textUnrelated.textContent).toBe("");
+  });
+
+  it("resolves the exact composer toolbar anchor when no pointerdown selection is available", async () => {
+    const fixture = commandFixture();
+    const unrelated = fixture.dom.window.document.createElement("div");
+    unrelated.setAttribute("contenteditable", "true");
+    fixture.dom.window.document.querySelector("main")!.prepend(unrelated);
+    const toolbar = fixture.dom.window.document.createElement("section");
+    toolbar.dataset.planloopQuickActions = "true";
+    toolbar.dataset.planloopQuickActionLocation = "composer";
+    const button = fixture.dom.window.document.createElement("button");
+    toolbar.append(button);
+    fixture.composer.closest("form")!.before(toolbar);
+    button.focus();
+    installReadyAttachmentHost(fixture);
+
+    expect(await executeClipboardCommand(fixture.dom.window.document, "send", null, false, {
+      read: async () => [imageItem(fixture.dom, "toolbar bound")],
+    }, { attachmentTimeoutMs: 500, sendTimeoutMs: 500 })).toEqual({ status: "SENT" });
+    expect(fixture.composer.value).toBe("toolbar bound");
+    expect(unrelated.textContent).toBe("");
+  });
+
+  it("does not read when multiple composers are usable and none is authoritative", async () => {
+    const fixture = commandFixture();
+    const unrelated = fixture.dom.window.document.createElement("div");
+    unrelated.setAttribute("contenteditable", "true");
+    fixture.dom.window.document.querySelector("main")!.prepend(unrelated);
+    fixture.composer.blur();
+    const read = vi.fn(async () => [imageItem(fixture.dom)]);
+
+    expect(await executeClipboardCommand(fixture.dom.window.document, "send", null, false, { read }, { attachmentTimeoutMs: 40 })).toEqual({
+      status: "BLOCKED",
+      reason: "COMPOSER_UNAVAILABLE",
+    });
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it("does not read while an inherited attachment is pending or failed", async () => {
+    for (const markup of [`<div aria-busy="true"></div>`, `<div data-state="error"></div>`]) {
+      const fixture = commandFixture();
+      fixture.input.closest("form")!.insertAdjacentHTML("beforeend", markup);
+      const read = vi.fn(async () => [imageItem(fixture.dom)]);
+      expect(await executeClipboardCommand(fixture.dom.window.document, "send", null, false, { read })).toEqual({
+        status: "BLOCKED",
+        reason: "ATTACHMENT_NOT_READY",
+      });
+      expect(read).not.toHaveBeenCalled();
+    }
+  });
+
+  it("leaves an accepted image unsent when no new ready attachment appears", async () => {
+    const fixture = commandFixture();
+    fixture.send.disabled = false;
+    const sendClick = vi.fn();
+    fixture.send.addEventListener("click", sendClick);
+
+    const result = await executeClipboardCommand(fixture.dom.window.document, "send", null, false, {
+      read: async () => [imageItem(fixture.dom)],
+    }, { attachmentTimeoutMs: 40, sendTimeoutMs: 100 });
+
+    expect(result).toEqual({ status: "BLOCKED", reason: "ATTACHMENT_NOT_READY" });
+    expect(fixture.assignedFiles).toHaveLength(1);
+    expect(sendClick).not.toHaveBeenCalled();
+  });
+
+  it("does not send after upload error or a route switch during upload", async () => {
+    const errorFixture = commandFixture();
+    const errorClick = vi.fn();
+    errorFixture.send.addEventListener("click", errorClick);
+    errorFixture.input.addEventListener("change", () => {
+      const error = errorFixture.dom.window.document.createElement("div");
+      error.dataset.attachmentId = "failed";
+      error.dataset.state = "error";
+      errorFixture.input.closest("form")!.append(error);
+      errorFixture.send.disabled = false;
+    });
+    expect(await executeClipboardCommand(errorFixture.dom.window.document, "send", null, false, {
+      read: async () => [imageItem(errorFixture.dom)],
+    }, { attachmentTimeoutMs: 250, sendTimeoutMs: 100 })).toEqual({ status: "BLOCKED", reason: "ATTACHMENT_NOT_READY" });
+    expect(errorClick).not.toHaveBeenCalled();
+    resetClipboardCommandStateForTests();
+
+    const routeFixture = commandFixture();
+    const routeClick = vi.fn();
+    routeFixture.send.addEventListener("click", routeClick);
+    routeFixture.input.addEventListener("change", () => {
+      const preview = routeFixture.dom.window.document.createElement("div");
+      preview.dataset.attachmentId = "late";
+      preview.setAttribute("aria-busy", "true");
+      routeFixture.input.closest("form")!.append(preview);
+      routeFixture.dom.window.setTimeout(() => routeFixture.dom.window.history.pushState({}, "", "/c/B"), 20);
+      routeFixture.dom.window.setTimeout(() => {
+        preview.removeAttribute("aria-busy");
+        preview.dataset.uploadState = "complete";
+        routeFixture.send.disabled = false;
+      }, 80);
+    });
+    expect(await executeClipboardCommand(routeFixture.dom.window.document, "send", null, false, {
+      read: async () => [imageItem(routeFixture.dom)],
+    }, { attachmentTimeoutMs: 250, sendTimeoutMs: 100 })).toEqual({ status: "BLOCKED", reason: "ATTACHMENT_NOT_READY" });
+    expect(routeClick).not.toHaveBeenCalled();
+  });
+
+  it("blocks streaming before reading the clipboard", async () => {
+    const fixture = commandFixture();
+    const read = vi.fn(async () => [imageItem(fixture.dom)]);
+
+    expect(await executeClipboardCommand(fixture.dom.window.document, "send", null, true, { read })).toEqual({
+      status: "BLOCKED",
+      reason: "STREAMING",
+    });
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it("keeps fill mode image-only and never clicks send", async () => {
+    const fixture = commandFixture();
+    installReadyAttachmentHost(fixture);
+    const sendClick = vi.fn();
+    fixture.send.addEventListener("click", sendClick);
+    const clipboard: ClipboardReader = { read: async () => [imageItem(fixture.dom)] };
+
+    expect(await executeClipboardCommand(fixture.dom.window.document, "fill", null, false, clipboard, {
+      attachmentTimeoutMs: 500,
+    })).toEqual({ status: "FILLED" });
+    expect(fixture.assignedFiles).toHaveLength(1);
+    expect(sendClick).not.toHaveBeenCalled();
+  });
+});
