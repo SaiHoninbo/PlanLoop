@@ -11,5 +11,3 @@ export * from "./providerGoalBindingAttestation.js";
 export * from "./repositoryRegistry.js";
 export * from "./workspaceRepoDiscoveryAuthority.js";
 export * from "./repoLocalAuthority.js";
-export * from "./videoUnderstanding.js";
-export * from "./videoAuthorization.js";

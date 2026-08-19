@@ -11,7 +11,7 @@ import { validateCloudAccessToken, validateCloudflareAccessAssertion, type Provi
 import { approveEnrollmentRequest, requestDeviceEnrollment, recordHeartbeat, type DeviceStore } from "./deviceService.js";
 import { issueAuthoritySnapshot, type AuthoritySnapshotStore } from "./authoritySnapshotService.js";
 import type { DesktopConcurrencyStore } from "./desktopConcurrencyService.js";
-import { parseAuthoritySnapshotRequest, parseControlAccessExchangeRequest, parseProviderGoalBindingAttestationRequest, parseVideoAuthoritySnapshot, parseVideoUnderstandingRequest } from "@planloop/shared-contracts";
+import { parseAuthoritySnapshotRequest, parseControlAccessExchangeRequest, parseProviderGoalBindingAttestationRequest } from "@planloop/shared-contracts";
 import { issueDeviceRepoDiscoveryExchange } from "./workspaceRepoDiscoveryService.js";
 import { bindDeclaredRepository, declareRepositoryForDevice, listDeclaredRepositories, resolveDeclaredRepositoryAlias } from "./repoLocalAuthorityService.js";
 import { executeOwnerSubjectReadback, executeOwnerSubjectRebind, type OwnerSubjectReadbackRuntime, type OwnerSubjectRebindRuntime } from "./ownerSubjectRebindService.js";
@@ -29,8 +29,6 @@ import {
   setActiveGoal,
   type ControlPlaneStore,
 } from "./controlPlaneService.js";
-import { VideoAccessDeniedError, VideoPipelineError, type VideoUnderstandingService } from "./video/videoUnderstandingService.js";
-import { VIDEO_ACCESS_POLICY_BRAND, type VideoAccessPolicy } from "./video/videoAccessPolicy.js";
 
 const uuid = z.string().uuid();
 const enrollmentSchema = z.object({
@@ -79,7 +77,6 @@ const projectRefSchema = z.object({ projectRef: z.string().trim().min(1).max(256
 const repositoryBindSchema = z.object({ repositoryId: uuid }).strict();
 const activeGoalSchema = z.object({ activeGoalRef: z.string().trim().min(1).max(256) }).strict();
 const capabilityIssueSchema = z.object({ ttlSeconds: z.number().int().min(1).max(900).optional() }).strict();
-const videoUnderstandingRequestSchema = z.object({ url: z.string().trim().min(1).max(2_048) }).strict();
 const endpointSchema = z.object({ endpointIdentity: z.string().regex(/^[A-Za-z0-9_-]{16,256}$/) }).strict();
 const discoveryExchangeSchema = endpointSchema;
 const desktopLeaseScopeSchema = z.object({ organizationId: uuid, workspaceId: uuid, membershipId: uuid }).strict();
@@ -177,8 +174,6 @@ function operatorKey(request: { headers: { [key: string]: string | string[] | un
 
 function asCloudError(error: unknown, fallbackCode: string, fallbackStatus = 400): CloudDomainError {
   if (error instanceof CloudDomainError) return error;
-  if (error instanceof VideoAccessDeniedError) return new CloudDomainError(error.code, error.message, error.httpStatus);
-  if (error instanceof VideoPipelineError) return new CloudDomainError(error.code, error.message, error.httpStatus);
   if (error instanceof z.ZodError) return new CloudDomainError("INVALID_REQUEST", "request validation failed", 400);
   return new CloudDomainError(fallbackCode, "cloud operation failed", fallbackStatus);
 }
@@ -221,8 +216,6 @@ export interface CloudAppDependencies {
   ) => Promise<{ membershipActive: boolean; role: string; membershipId?: string | null; userId?: string | null } | null>;
   onMembershipResolutionRejected?: (diagnostic: MembershipResolutionDiagnostic) => void;
   readiness?: () => Promise<void>;
-  videoUnderstandingService?: VideoUnderstandingService;
-  videoAccessPolicy?: VideoAccessPolicy;
 }
 
 export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstance {
@@ -235,28 +228,6 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       return reply.send({ status: "ready", service: "planloop-cloud", contractVersion: "1.1" });
     } catch {
       return reply.code(503).send({ error: "NOT_READY" });
-    }
-  });
-
-  app.post("/v1/video/understand", { bodyLimit: 4_096 }, async (request, reply) => {
-    try {
-      if (!dependencies.videoUnderstandingService || !dependencies.videoAccessPolicy) {
-        throw new CloudDomainError("VIDEO_UNDERSTANDING_UNAVAILABLE", "video understanding is not configured", 503);
-      }
-      const body = videoUnderstandingRequestSchema.parse(request.body);
-      const parsed = parseVideoUnderstandingRequest(body);
-      if (dependencies.videoAccessPolicy.mode !== "video_capability" || dependencies.videoAccessPolicy[VIDEO_ACCESS_POLICY_BRAND] !== true) {
-        throw new CloudDomainError("VIDEO_ACCESS_POLICY_INVALID", "video access policy is invalid", 503);
-      }
-      const videoAuthority = await dependencies.videoAccessPolicy.authorize({
-        url: parsed.url,
-        headers: Object.fromEntries(Object.entries(request.headers).map(([key, value]) => [key, value as unknown])),
-      });
-      parseVideoAuthoritySnapshot(videoAuthority);
-      return reply.send(await dependencies.videoUnderstandingService.understand(parsed));
-    } catch (error) {
-      const domain = asCloudError(error, "VIDEO_UNDERSTANDING_FAILED", 502);
-      return reply.code(domain.httpStatus).send({ error: domain.code });
     }
   });
 

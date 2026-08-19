@@ -2,11 +2,9 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import {
   CONTROL_ACCESS_EXCHANGE_VERSION,
   READONLY_CAPABILITY_SCOPE,
-  VIDEO_UNDERSTANDING_CAPABILITY_SCOPE,
   parseProjectRef,
   type ControlAuthoritySnapshot,
   type ReadonlyCapabilityScope,
-  type VideoAuthoritySnapshot,
 } from "@planloop/shared-contracts";
 import { CloudDomainError } from "./errors.js";
 import type { DeviceEndpointRegistrationRecord, DeviceReadStore, DeviceRecord } from "./deviceService.js";
@@ -66,25 +64,6 @@ export interface ReadonlyCapabilityRecord {
   revokedAt: number | null;
 }
 
-export interface VideoCapabilityRecord {
-  id: string;
-  organizationId: string;
-  sessionId: string;
-  workspaceId: string;
-  deviceId: string;
-  membershipId: string;
-  repositoryId: string;
-  goalRepoBindingId: string;
-  goalId: string;
-  goalVersionId: string;
-  activeGoalRef: string;
-  authorityRevision: number;
-  tokenHash: string;
-  scope: readonly [typeof VIDEO_UNDERSTANDING_CAPABILITY_SCOPE];
-  expiresAt: number;
-  revokedAt: number | null;
-}
-
 export interface ControlPlaneStore {
   getRepository(id: string): Promise<LogicalRepositoryRecord | null>;
   isRepositoryAssignedToMembership(membershipId: string, repositoryId: string, workspaceId: string): Promise<boolean>;
@@ -100,11 +79,8 @@ export interface ControlPlaneStore {
   getCapabilityByTokenHash(tokenHash: string): Promise<ReadonlyCapabilityRecord | null>;
   getCapabilityById(id: string): Promise<ReadonlyCapabilityRecord | null>;
   introspectCapability(tokenHash: string, now: number): Promise<ControlAuthoritySnapshot>;
-  createVideoCapability(input: Omit<VideoCapabilityRecord, "id" | "revokedAt">, now: number): Promise<VideoCapabilityRecord>;
-  introspectVideoCapability(tokenHash: string, now: number): Promise<VideoAuthoritySnapshot>;
   isDeviceActive?(deviceId: string, workspaceId: string): Promise<boolean>;
   revokeCapability(capabilityId: string, now: number): Promise<void>;
-  revokeVideoCapability(capabilityId: string, now: number): Promise<void>;
   closeSession(sessionId: string, now: number, actorUserId?: string | null): Promise<ControlSessionRecord>;
 }
 
@@ -117,28 +93,6 @@ export interface CreateControlSessionInput {
 
 export interface IssueReadonlyCapabilityInput {
   ttlSeconds?: number;
-}
-
-export interface IssueVideoCapabilityInput {
-  organizationId: string;
-  sessionId: string;
-  workspaceId: string;
-  deviceId: string;
-  membershipId: string;
-  repositoryId: string;
-  goalRepoBindingId: string;
-  goalId: string;
-  goalVersionId: string;
-  activeGoalRef: string;
-  authorityRevision: number;
-  ttlSeconds?: number;
-}
-
-export interface IssuedVideoCapability {
-  capabilityId: string;
-  token: string;
-  scope: readonly [typeof VIDEO_UNDERSTANDING_CAPABILITY_SCOPE];
-  expiresAt: string;
 }
 
 export interface IssuedReadonlyCapability {
@@ -175,21 +129,6 @@ interface FormalGoalFilesystemAuthority {
   authorityRevision: number;
   attestationExpiresAt: number;
   active: boolean;
-}
-
-interface VideoGoalAuthority {
-  bindingId: string;
-  organizationId: string;
-  workspaceId: string;
-  sessionId: string;
-  repositoryId: string;
-  goalId: string;
-  goalVersionId: string;
-  activeGoalRef: string;
-  authorityRevision: number;
-  goalActive: boolean;
-  goalVersionActive: boolean;
-  goalRefMatches: boolean;
 }
 
 export type ResolveDeclaredRepositoryAlias = (input: {
@@ -385,52 +324,6 @@ export async function issueReadonlyCapability(
   };
 }
 
-export async function issueVideoCapability(
-  input: IssueVideoCapabilityInput,
-  store: ControlPlaneStore,
-  now = Date.now(),
-): Promise<IssuedVideoCapability> {
-  const ttlSeconds = assertTtl(input.ttlSeconds);
-  if (!/^[A-Za-z0-9_-]+$/.test(input.goalRepoBindingId) || !/^[A-Za-z0-9_-]+$/.test(input.goalId) || !/^[A-Za-z0-9_-]+$/.test(input.goalVersionId)) {
-    throw new CloudDomainError("VIDEO_AUTHORITY_INVALID", "video authority identifiers are invalid", 400);
-  }
-  const token = randomBytes(32).toString("base64url");
-  const expiresAt = now + ttlSeconds * 1000;
-  const capability = await store.createVideoCapability({
-    organizationId: input.organizationId,
-    sessionId: input.sessionId,
-    workspaceId: input.workspaceId,
-    deviceId: input.deviceId,
-    membershipId: input.membershipId,
-    repositoryId: input.repositoryId,
-    goalRepoBindingId: input.goalRepoBindingId,
-    goalId: input.goalId,
-    goalVersionId: input.goalVersionId,
-    activeGoalRef: assertValidGoal(input.activeGoalRef),
-    authorityRevision: input.authorityRevision,
-    tokenHash: tokenHash(token),
-    scope: [VIDEO_UNDERSTANDING_CAPABILITY_SCOPE],
-    expiresAt,
-  }, now);
-  return {
-    capabilityId: capability.id,
-    token,
-    scope: [VIDEO_UNDERSTANDING_CAPABILITY_SCOPE],
-    expiresAt: new Date(expiresAt).toISOString(),
-  };
-}
-
-export async function introspectVideoCapability(
-  token: string,
-  store: ControlPlaneStore,
-  now = Date.now(),
-): Promise<VideoAuthoritySnapshot> {
-  if (typeof token !== "string" || token.length < 20 || token.length > 512 || !/^[A-Za-z0-9_-]+$/.test(token)) {
-    throw new CloudDomainError("CAPABILITY_INVALID", "capability is invalid", 401);
-  }
-  return store.introspectVideoCapability(tokenHash(token), now);
-}
-
 export async function exchangeCloudflareAccessAssertion(
   human: ValidatedCloudIdentity,
   endpointIdentity: string,
@@ -562,14 +455,6 @@ export async function revokeReadonlyCapability(
   await store.revokeCapability(capabilityId, now);
 }
 
-export async function revokeVideoCapability(
-  capabilityId: string,
-  store: ControlPlaneStore,
-  now = Date.now(),
-): Promise<void> {
-  await store.revokeVideoCapability(capabilityId, now);
-}
-
 export async function closeControlSession(
   sessionId: string,
   store: ControlPlaneStore,
@@ -585,14 +470,12 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
   private readonly repositories = new Map<string, LogicalRepositoryRecord>();
   private readonly sessions = new Map<string, ControlSessionRecord>();
   private readonly capabilities = new Map<string, ReadonlyCapabilityRecord>();
-  private readonly videoCapabilities = new Map<string, VideoCapabilityRecord>();
   private readonly auditEvents: ControlPlaneAuditEvent[] = [];
   private readonly assignments = new Set<string>();
   private readonly deviceDeclarations = new Set<string>();
   private readonly deviceDeclarationAuthorities = new Map<string, RepositoryLocationAuthority>();
   private readonly membershipStatuses = new Map<string, "ACTIVE" | "SUSPENDED" | "REVOKED">();
   private readonly formalGoalAuthorities = new Map<string, FormalGoalFilesystemAuthority>();
-  private readonly videoGoalAuthorities = new Map<string, VideoGoalAuthority>();
   private readonly deviceStatuses = new Map<string, "ACTIVE" | "INACTIVE">();
   private readonly workspaceStatuses = new Map<string, boolean>();
   private readonly organizationStatuses = new Map<string, boolean>();
@@ -604,10 +487,6 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
   addRepository(repository: LogicalRepositoryRecord): void { this.repositories.set(repository.id, { ...repository }); }
 
   addMembership(membershipId: string, status: "ACTIVE" | "SUSPENDED" | "REVOKED" = "ACTIVE"): void { this.membershipStatuses.set(membershipId, status); }
-
-  addVideoGoalAuthority(sessionId: string, input: Omit<VideoGoalAuthority, "sessionId">): void {
-    this.videoGoalAuthorities.set(sessionId, { ...input, sessionId });
-  }
 
   setDeviceStatus(deviceId: string, status: "ACTIVE" | "INACTIVE"): void { this.deviceStatuses.set(deviceId, status); }
   setWorkspaceStatus(workspaceId: string, active: boolean): void { this.workspaceStatuses.set(workspaceId, active); }
@@ -749,11 +628,6 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
         this.capabilities.set(hash, { ...capability, revokedAt: now });
       }
     }
-    for (const [hash, capability] of this.videoCapabilities.entries()) {
-      if (capability.sessionId === sessionId && capability.revokedAt === null) {
-        this.videoCapabilities.set(hash, { ...capability, revokedAt: now });
-      }
-    }
   }
 
   async bindRepository(sessionId: string, repositoryId: string, now: number, actorUserId: string | null = null, _expectedLocationRevision?: number): Promise<ControlSessionRecord> {
@@ -808,26 +682,6 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
     return { ...capability };
   }
 
-  async createVideoCapability(input: Omit<VideoCapabilityRecord, "id" | "revokedAt">, now: number): Promise<VideoCapabilityRecord> {
-    if (input.scope.length !== 1 || input.scope[0] !== VIDEO_UNDERSTANDING_CAPABILITY_SCOPE) throw new CloudDomainError("CAPABILITY_SCOPE_INVALID", "capability scope is invalid", 400);
-    const session = this.sessions.get(input.sessionId);
-    const authority = this.videoGoalAuthorities.get(input.sessionId);
-    if (!session || session.status !== "ACTIVE") throw new CloudDomainError("SESSION_NOT_ACTIVE", "control session is not active", 409);
-    const activeSessions = [...this.sessions.values()].filter(candidate => candidate.status === "ACTIVE" && candidate.deviceId === session.deviceId && candidate.workspaceId === session.workspaceId);
-    if (activeSessions.length !== 1 || activeSessions[0]!.id !== session.id) throw new CloudDomainError("CONTROL_SESSION_AMBIGUOUS", "video authority does not resolve to one active control session", 409);
-    if (!authority || !session.currentGoalRepoBindingId || authority.bindingId !== session.currentGoalRepoBindingId || authority.bindingId !== input.goalRepoBindingId || authority.organizationId !== session.organizationId || authority.workspaceId !== session.workspaceId || authority.sessionId !== session.id || authority.repositoryId !== session.repositoryId || authority.activeGoalRef !== session.activeGoalRef || authority.goalId !== input.goalId || authority.goalVersionId !== input.goalVersionId || authority.authorityRevision !== session.authorityRevision || authority.authorityRevision !== input.authorityRevision || !authority.goalActive || !authority.goalVersionActive || !authority.goalRefMatches) {
-      throw new CloudDomainError("VIDEO_GOAL_AUTHORITY_INVALID", "formal video Goal authority is invalid", 409);
-    }
-    if (input.organizationId !== session.organizationId || input.workspaceId !== session.workspaceId || input.deviceId !== session.deviceId || input.membershipId !== session.membershipId || input.repositoryId !== session.repositoryId || input.activeGoalRef !== session.activeGoalRef || !session.membershipId || this.membershipStatuses.get(session.membershipId) !== "ACTIVE") throw new CloudDomainError("VIDEO_AUTHORITY_BINDING_INVALID", "video capability binding is invalid", 409);
-    if (this.organizationStatuses.get(session.organizationId) !== true || this.workspaceStatuses.get(session.workspaceId) !== true || this.deviceStatuses.get(session.deviceId) !== "ACTIVE") throw new CloudDomainError("VIDEO_AUTHORITY_INACTIVE", "video authority is inactive", 409);
-    const repository = this.repositories.get(input.repositoryId);
-    if (!repository || repository.status !== "ACTIVE" || repository.organizationId !== session.organizationId || repository.workspaceId !== session.workspaceId) throw new CloudDomainError("REPOSITORY_NOT_ACTIVE", "repository is not active", 409);
-    if (!(await this.hasRepositoryAuthority(session, input.repositoryId))) throw new CloudDomainError("REPOSITORY_DECLARATION_REQUIRED", "repository is not explicitly declared on the device", 409);
-    const capability: VideoCapabilityRecord = { id: randomUUID(), ...input, revokedAt: null };
-    this.videoCapabilities.set(capability.tokenHash, { ...capability });
-    return { ...capability };
-  }
-
   async getCapabilityByTokenHash(hash: string): Promise<ReadonlyCapabilityRecord | null> {
     const capability = this.capabilities.get(hash);
     return capability ? { ...capability } : null;
@@ -871,42 +725,6 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
     };
   }
 
-  async introspectVideoCapability(hash: string, now: number): Promise<VideoAuthoritySnapshot> {
-    const capability = this.videoCapabilities.get(hash);
-    if (!capability || capability.scope.length !== 1 || capability.scope[0] !== VIDEO_UNDERSTANDING_CAPABILITY_SCOPE) throw new CloudDomainError("CAPABILITY_INVALID", "capability is invalid", 401);
-    if (capability.revokedAt !== null) throw new CloudDomainError("CAPABILITY_REVOKED", "capability has been revoked", 401);
-    if (capability.expiresAt <= now) throw new CloudDomainError("CAPABILITY_EXPIRED", "capability has expired", 401);
-    const session = this.sessions.get(capability.sessionId);
-    const authority = this.videoGoalAuthorities.get(capability.sessionId);
-    if (!session || session.status !== "ACTIVE") throw new CloudDomainError("SESSION_NOT_ACTIVE", "control session is not active", 401);
-    const activeSessions = [...this.sessions.values()].filter(candidate => candidate.status === "ACTIVE" && candidate.deviceId === session.deviceId && candidate.workspaceId === session.workspaceId);
-    if (activeSessions.length !== 1 || activeSessions[0]!.id !== session.id) throw new CloudDomainError("CONTROL_SESSION_AMBIGUOUS", "video authority does not resolve to one active control session", 401);
-    if (!authority || !session.currentGoalRepoBindingId || authority.bindingId !== session.currentGoalRepoBindingId || authority.bindingId !== capability.goalRepoBindingId || authority.organizationId !== session.organizationId || authority.workspaceId !== session.workspaceId || authority.sessionId !== session.id || authority.repositoryId !== session.repositoryId || authority.activeGoalRef !== session.activeGoalRef || authority.goalId !== capability.goalId || authority.goalVersionId !== capability.goalVersionId || authority.authorityRevision !== session.authorityRevision || authority.authorityRevision !== capability.authorityRevision || !authority.goalActive || !authority.goalVersionActive || !authority.goalRefMatches) throw new CloudDomainError("VIDEO_GOAL_AUTHORITY_INVALID", "formal video Goal authority is stale", 401);
-    if (!session.membershipId || capability.membershipId !== session.membershipId || this.membershipStatuses.get(session.membershipId) !== "ACTIVE") throw new CloudDomainError("MEMBERSHIP_AUTHORITY_INVALID", "membership authority is invalid", 401);
-    if (capability.organizationId !== session.organizationId || capability.workspaceId !== session.workspaceId || capability.deviceId !== session.deviceId || capability.repositoryId !== session.repositoryId || capability.activeGoalRef !== session.activeGoalRef) throw new CloudDomainError("VIDEO_AUTHORITY_BINDING_INVALID", "video capability binding is stale", 401);
-    if (this.organizationStatuses.get(session.organizationId) !== true || this.workspaceStatuses.get(session.workspaceId) !== true || this.deviceStatuses.get(session.deviceId) !== "ACTIVE") throw new CloudDomainError("VIDEO_AUTHORITY_INACTIVE", "video authority is inactive", 401);
-    const repository = this.repositories.get(session.repositoryId!);
-    if (!repository || repository.status !== "ACTIVE" || repository.organizationId !== session.organizationId || repository.workspaceId !== session.workspaceId) throw new CloudDomainError("REPOSITORY_NOT_ACTIVE", "repository is not active", 401);
-    if (!(await this.hasRepositoryAuthority(session, repository.id))) throw new CloudDomainError("REPOSITORY_DECLARATION_REQUIRED", "repository is not explicitly declared on the device", 401);
-    return {
-      snapshotVersion: 1,
-      authorityId: capability.id,
-      organizationId: session.organizationId,
-      workspaceId: session.workspaceId,
-      membershipId: session.membershipId,
-      deviceId: session.deviceId,
-      sessionId: session.id,
-      repositoryId: repository.id,
-      goalRepoBindingId: authority.bindingId,
-      goalId: authority.goalId,
-      goalVersionId: authority.goalVersionId,
-      activeGoalRef: session.activeGoalRef!,
-      authorityRevision: session.authorityRevision,
-      scope: [VIDEO_UNDERSTANDING_CAPABILITY_SCOPE],
-      expiresAt: new Date(capability.expiresAt).toISOString(),
-    };
-  }
-
   async isDeviceActive(_deviceId: string, _workspaceId: string): Promise<boolean> {
     return true;
   }
@@ -915,15 +733,6 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
     for (const [hash, capability] of this.capabilities.entries()) {
       if (capability.id === capabilityId && capability.revokedAt === null) {
         this.capabilities.set(hash, { ...capability, revokedAt: now });
-        return;
-      }
-    }
-  }
-
-  async revokeVideoCapability(capabilityId: string, now: number): Promise<void> {
-    for (const [hash, capability] of this.videoCapabilities.entries()) {
-      if (capability.id === capabilityId && capability.revokedAt === null) {
-        this.videoCapabilities.set(hash, { ...capability, revokedAt: now });
         return;
       }
     }

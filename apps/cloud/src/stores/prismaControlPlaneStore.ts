@@ -5,9 +5,8 @@ import type {
   ControlSessionRecord,
   LogicalRepositoryRecord,
   ReadonlyCapabilityRecord,
-  VideoCapabilityRecord,
 } from "../controlPlaneService.js";
-import { READONLY_CAPABILITY_SCOPE, VIDEO_UNDERSTANDING_CAPABILITY_SCOPE, type VideoAuthoritySnapshot } from "@planloop/shared-contracts";
+import { READONLY_CAPABILITY_SCOPE } from "@planloop/shared-contracts";
 
 function toRepository(row: {
   id: string;
@@ -89,43 +88,6 @@ function toCapability(row: {
     authorityRevision: row.authorityRevision,
     tokenHash: row.tokenHash,
     scope: ["readonly_filesystem"],
-    expiresAt: row.expiresAt.getTime(),
-    revokedAt: row.revokedAt?.getTime() ?? null,
-  };
-}
-
-function toVideoCapability(row: {
-  id: string;
-  sessionId: string;
-  workspaceId: string;
-  deviceId: string;
-  membershipId: string | null;
-  repositoryId: string;
-  activeGoalRef: string;
-  authorityRevision: number;
-  tokenHash: string;
-  scope: string[];
-  expiresAt: Date;
-  revokedAt: Date | null;
-}, authority: { organizationId: string; bindingId: string; goalId: string; goalVersionId: string }): VideoCapabilityRecord {
-  if (row.scope.length !== 1 || row.scope[0] !== VIDEO_UNDERSTANDING_CAPABILITY_SCOPE || !row.membershipId) {
-    throw new CloudDomainError("CAPABILITY_SCOPE_INVALID", "capability scope is invalid", 500);
-  }
-  return {
-    id: row.id,
-    organizationId: authority.organizationId,
-    sessionId: row.sessionId,
-    workspaceId: row.workspaceId,
-    deviceId: row.deviceId,
-    membershipId: row.membershipId,
-    repositoryId: row.repositoryId,
-    goalRepoBindingId: authority.bindingId,
-    goalId: authority.goalId,
-    goalVersionId: authority.goalVersionId,
-    activeGoalRef: row.activeGoalRef,
-    authorityRevision: row.authorityRevision,
-    tokenHash: row.tokenHash,
-    scope: [VIDEO_UNDERSTANDING_CAPABILITY_SCOPE],
     expiresAt: row.expiresAt.getTime(),
     revokedAt: row.revokedAt?.getTime() ?? null,
   };
@@ -417,54 +379,6 @@ export class PrismaControlPlaneStore implements ControlPlaneStore {
     }
   }
 
-  async createVideoCapability(input: Omit<VideoCapabilityRecord, "id" | "revokedAt">, now: number): Promise<VideoCapabilityRecord> {
-    if (input.scope.length !== 1 || input.scope[0] !== VIDEO_UNDERSTANDING_CAPABILITY_SCOPE) throw new CloudDomainError("CAPABILITY_SCOPE_INVALID", "capability scope is invalid", 400);
-    try {
-      return await this.prisma.$transaction(async tx => {
-        await tx.$queryRaw`SELECT "id" FROM "ControlSession" WHERE "id" = ${input.sessionId}::uuid FOR UPDATE`;
-        const session = await tx.controlSession.findUnique({ where: { id: input.sessionId } });
-        if (!session || session.status !== PrismaControlSessionStatus.ACTIVE) throw new CloudDomainError("SESSION_NOT_ACTIVE", "control session is not active", 409);
-        const activeSessions = await tx.controlSession.findMany({ where: { deviceId: session.deviceId, workspaceId: session.workspaceId, status: PrismaControlSessionStatus.ACTIVE }, select: { id: true } });
-        if (activeSessions.length !== 1 || activeSessions[0]!.id !== session.id) throw new CloudDomainError("CONTROL_SESSION_AMBIGUOUS", "video authority does not resolve to one active control session", 409);
-        if (!session.currentGoalRepoBindingId || session.currentGoalRepoBindingId !== input.goalRepoBindingId || session.organizationId !== input.organizationId || session.workspaceId !== input.workspaceId || session.deviceId !== input.deviceId || session.membershipId !== input.membershipId || session.repositoryId !== input.repositoryId || session.activeGoalRef !== input.activeGoalRef || session.authorityRevision !== input.authorityRevision) throw new CloudDomainError("VIDEO_AUTHORITY_BINDING_INVALID", "video capability binding is invalid", 409);
-        const [binding, goal, goalVersion, device, membership, workspace, organization, repository, location] = await Promise.all([
-          tx.goalRepoBinding.findUnique({ where: { id: input.goalRepoBindingId } }),
-          tx.goal.findUnique({ where: { id: input.goalId } }),
-          tx.goalVersion.findUnique({ where: { id: input.goalVersionId } }),
-          tx.device.findUnique({ where: { id: input.deviceId }, select: { organizationId: true, workspaceId: true, membershipId: true, status: true } }),
-          tx.membership.findUnique({ where: { id_workspaceId: { id: input.membershipId, workspaceId: input.workspaceId } }, select: { status: true, workspaceId: true } }),
-          tx.workspace.findUnique({ where: { id: input.workspaceId }, select: { organizationId: true, active: true } }),
-          tx.organization.findUnique({ where: { id: input.organizationId }, select: { active: true } }),
-          tx.logicalRepository.findUnique({ where: { id: input.repositoryId }, select: { organizationId: true, workspaceId: true, status: true } }),
-          tx.deviceRepositoryLocation.findUnique({ where: { deviceId_repositoryId: { deviceId: input.deviceId, repositoryId: input.repositoryId } }, select: { organizationId: true, workspaceId: true, membershipId: true, canonicalRepoPathHash: true, locationRevision: true } }),
-        ]);
-        if (!binding || binding.organizationId !== session.organizationId || binding.workspaceId !== session.workspaceId || binding.sessionId !== session.id || binding.repositoryId !== session.repositoryId || binding.legacyActiveGoalRef !== session.activeGoalRef || binding.goalId !== input.goalId || binding.goalVersionId !== input.goalVersionId || binding.authorityRevision !== session.authorityRevision) throw new CloudDomainError("VIDEO_GOAL_AUTHORITY_INVALID", "formal video Goal authority is invalid", 409);
-        if (!goal || goal.organizationId !== session.organizationId || goal.workspaceId !== session.workspaceId || goal.codexGoalId !== binding.legacyActiveGoalRef || goal.status !== "ACTIVE" || goal.runtimeDisposition !== null) throw new CloudDomainError("GOAL_NOT_ACTIVE", "bound Goal is not active", 409);
-        if (!goalVersion || goalVersion.organizationId !== session.organizationId || goalVersion.workspaceId !== session.workspaceId || goalVersion.goalId !== goal.id || goalVersion.version !== binding.goalVersion || goalVersion.status !== "ACTIVE") throw new CloudDomainError("GOAL_VERSION_NOT_ACTIVE", "bound Goal version is not active", 409);
-        if (!device || device.organizationId !== session.organizationId || device.workspaceId !== session.workspaceId || device.membershipId !== session.membershipId || device.status !== "ACTIVE") throw new CloudDomainError("DEVICE_NOT_ACTIVE", "device is not active", 409);
-        if (!membership || membership.status !== "ACTIVE" || membership.workspaceId !== session.workspaceId || !workspace?.active || workspace.organizationId !== session.organizationId || !organization?.active) throw new CloudDomainError("MEMBERSHIP_AUTHORITY_INVALID", "membership authority is invalid", 409);
-        if (!repository || repository.organizationId !== session.organizationId || repository.workspaceId !== session.workspaceId || repository.status !== PrismaLogicalRepositoryStatus.ACTIVE) throw new CloudDomainError("REPOSITORY_NOT_ACTIVE", "repository is not active", 409);
-        if (!location || location.organizationId !== session.organizationId || location.workspaceId !== session.workspaceId || location.membershipId !== session.membershipId || !/^[a-f0-9]{64}$/i.test(location.canonicalRepoPathHash) || location.locationRevision < 1) throw new CloudDomainError("REPOSITORY_DECLARATION_REQUIRED", "repository must be explicitly declared on the device", 409);
-        const row = await tx.readonlyCapability.create({ data: {
-          sessionId: input.sessionId,
-          workspaceId: input.workspaceId,
-          deviceId: input.deviceId,
-          membershipId: input.membershipId,
-          repositoryId: input.repositoryId,
-          activeGoalRef: input.activeGoalRef,
-          authorityRevision: input.authorityRevision,
-          tokenHash: input.tokenHash,
-          scope: [VIDEO_UNDERSTANDING_CAPABILITY_SCOPE],
-          expiresAt: new Date(input.expiresAt),
-        } });
-        return toVideoCapability(row, { organizationId: session.organizationId, bindingId: binding.id, goalId: goal.id, goalVersionId: goalVersion.id });
-      });
-    } catch (error) {
-      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") throw new CloudDomainError("CAPABILITY_CONFLICT", "capability could not be created", 409);
-      throw error;
-    }
-  }
-
   async getCapabilityByTokenHash(hash: string): Promise<ReadonlyCapabilityRecord | null> {
     const row = await this.prisma.readonlyCapability.findUnique({ where: { tokenHash: hash } });
     return row ? toCapability(row) : null;
@@ -518,65 +432,10 @@ export class PrismaControlPlaneStore implements ControlPlaneStore {
     });
   }
 
-  async introspectVideoCapability(hash: string, now: number): Promise<VideoAuthoritySnapshot> {
-    return this.prisma.$transaction(async tx => {
-      const capability = await tx.readonlyCapability.findUnique({ where: { tokenHash: hash } });
-      if (!capability || capability.scope.length !== 1 || capability.scope[0] !== VIDEO_UNDERSTANDING_CAPABILITY_SCOPE) throw new CloudDomainError("CAPABILITY_INVALID", "capability is invalid", 401);
-      if (capability.revokedAt !== null) throw new CloudDomainError("CAPABILITY_REVOKED", "capability has been revoked", 401);
-      if (capability.expiresAt.getTime() <= now) throw new CloudDomainError("CAPABILITY_EXPIRED", "capability has expired", 401);
-      const session = await tx.controlSession.findUnique({ where: { id: capability.sessionId } });
-      if (!session || session.status !== PrismaControlSessionStatus.ACTIVE || !session.currentGoalRepoBindingId) throw new CloudDomainError("SESSION_NOT_ACTIVE", "control session authority is invalid", 401);
-      const activeSessions = await tx.controlSession.findMany({ where: { deviceId: session.deviceId, workspaceId: session.workspaceId, status: PrismaControlSessionStatus.ACTIVE }, select: { id: true } });
-      if (activeSessions.length !== 1 || activeSessions[0]!.id !== session.id) throw new CloudDomainError("CONTROL_SESSION_AMBIGUOUS", "video authority does not resolve to one active control session", 401);
-      const [binding, device, membership, workspace, organization, repository, location] = await Promise.all([
-        tx.goalRepoBinding.findUnique({ where: { id: session.currentGoalRepoBindingId } }),
-        tx.device.findUnique({ where: { id: session.deviceId }, select: { organizationId: true, workspaceId: true, membershipId: true, status: true } }),
-        session.membershipId ? tx.membership.findUnique({ where: { id_workspaceId: { id: session.membershipId, workspaceId: session.workspaceId } }, select: { status: true, workspaceId: true } }) : null,
-        tx.workspace.findUnique({ where: { id: session.workspaceId }, select: { organizationId: true, active: true } }),
-        tx.organization.findUnique({ where: { id: session.organizationId }, select: { active: true } }),
-        session.repositoryId ? tx.logicalRepository.findUnique({ where: { id: session.repositoryId }, select: { id: true, organizationId: true, workspaceId: true, status: true } }) : null,
-        session.repositoryId ? tx.deviceRepositoryLocation.findUnique({ where: { deviceId_repositoryId: { deviceId: session.deviceId, repositoryId: session.repositoryId } }, select: { organizationId: true, workspaceId: true, membershipId: true, canonicalRepoPathHash: true, locationRevision: true } }) : null,
-      ]);
-      if (!binding || binding.organizationId !== session.organizationId || binding.workspaceId !== session.workspaceId || binding.sessionId !== session.id || binding.repositoryId !== session.repositoryId || binding.legacyActiveGoalRef !== session.activeGoalRef || binding.authorityRevision !== session.authorityRevision || capability.authorityRevision !== session.authorityRevision || capability.repositoryId !== session.repositoryId || capability.workspaceId !== session.workspaceId || capability.deviceId !== session.deviceId || capability.membershipId !== session.membershipId || capability.activeGoalRef !== session.activeGoalRef) throw new CloudDomainError("CAPABILITY_STALE", "video capability authority is stale", 401);
-      const boundGoal = await tx.goal.findUnique({ where: { id: binding.goalId } });
-      const boundGoalVersion = await tx.goalVersion.findUnique({ where: { id: binding.goalVersionId } });
-      if (!boundGoal || boundGoal.organizationId !== session.organizationId || boundGoal.workspaceId !== session.workspaceId || boundGoal.codexGoalId !== binding.legacyActiveGoalRef || boundGoal.status !== "ACTIVE" || boundGoal.runtimeDisposition !== null) throw new CloudDomainError("GOAL_NOT_ACTIVE", "bound Goal is not active", 401);
-      if (!boundGoalVersion || boundGoalVersion.organizationId !== session.organizationId || boundGoalVersion.workspaceId !== session.workspaceId || boundGoalVersion.goalId !== boundGoal.id || boundGoalVersion.version !== binding.goalVersion || boundGoalVersion.status !== "ACTIVE") throw new CloudDomainError("GOAL_VERSION_NOT_ACTIVE", "bound Goal version is not active", 401);
-      if (!session.membershipId || !device || device.organizationId !== session.organizationId || device.workspaceId !== session.workspaceId || device.membershipId !== session.membershipId || device.status !== "ACTIVE") throw new CloudDomainError("DEVICE_NOT_ACTIVE", "device is not active", 401);
-      if (!membership || membership.status !== "ACTIVE" || membership.workspaceId !== session.workspaceId || !workspace?.active || workspace.organizationId !== session.organizationId || !organization?.active) throw new CloudDomainError("MEMBERSHIP_AUTHORITY_INVALID", "membership authority is invalid", 401);
-      if (!repository || repository.organizationId !== session.organizationId || repository.workspaceId !== session.workspaceId || repository.status !== PrismaLogicalRepositoryStatus.ACTIVE) throw new CloudDomainError("REPOSITORY_NOT_ACTIVE", "repository is not active", 401);
-      if (!location || location.organizationId !== session.organizationId || location.workspaceId !== session.workspaceId || location.membershipId !== session.membershipId || !/^[a-f0-9]{64}$/i.test(location.canonicalRepoPathHash) || location.locationRevision < 1) throw new CloudDomainError("REPOSITORY_DECLARATION_REQUIRED", "repository must be explicitly declared on the device", 401);
-      return {
-        snapshotVersion: 1,
-        authorityId: capability.id,
-        organizationId: session.organizationId,
-        workspaceId: session.workspaceId,
-        membershipId: session.membershipId,
-        deviceId: session.deviceId,
-        sessionId: session.id,
-        repositoryId: repository.id,
-        goalRepoBindingId: binding.id,
-        goalId: boundGoal.id,
-        goalVersionId: boundGoalVersion.id,
-        activeGoalRef: session.activeGoalRef!,
-        authorityRevision: session.authorityRevision,
-        scope: [VIDEO_UNDERSTANDING_CAPABILITY_SCOPE] as const,
-        expiresAt: capability.expiresAt.toISOString(),
-      } satisfies VideoAuthoritySnapshot;
-    });
-  }
-
   async revokeCapability(capabilityId: string, now: number): Promise<void> {
     const row = await this.prisma.readonlyCapability.findUnique({ where: { id: capabilityId } });
     if (!row) return;
     toCapability(row);
-    await this.prisma.readonlyCapability.updateMany({ where: { id: capabilityId, revokedAt: null }, data: { revokedAt: new Date(now) } });
-  }
-
-  async revokeVideoCapability(capabilityId: string, now: number): Promise<void> {
-    const row = await this.prisma.readonlyCapability.findUnique({ where: { id: capabilityId } });
-    if (!row) return;
-    if (row.scope.length !== 1 || row.scope[0] !== VIDEO_UNDERSTANDING_CAPABILITY_SCOPE) throw new CloudDomainError("CAPABILITY_SCOPE_INVALID", "capability scope is invalid", 400);
     await this.prisma.readonlyCapability.updateMany({ where: { id: capabilityId, revokedAt: null }, data: { revokedAt: new Date(now) } });
   }
 
