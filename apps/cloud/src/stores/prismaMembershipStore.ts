@@ -29,6 +29,18 @@ export interface SubjectHashRehashResult {
 }
 export interface SubjectHashRehashRequest { operationId: string; identity: ValidatedCloudIdentity; workspaceId: string; }
 export interface SubjectHashRehashAuthorizer { authorize(request: SubjectHashRehashRequest): Promise<void> | void; }
+export type SubjectHashRehashTargetPreviewStatus = "OLD_ONLY_PENDING" | "NEW_ONLY" | "NO_MATCH" | "AMBIGUOUS" | "SAME_USER_DUAL_MATCH" | "COLLISION" | "AUTHORITY_UNRESOLVED";
+export interface SubjectHashRehashActorContext {
+  actorUserId: string;
+  actorMembershipId: string;
+  actorRef: string;
+  organizationId: string;
+  workspaceId: string;
+}
+export interface SubjectHashRehashTargetPreview {
+  status: SubjectHashRehashTargetPreviewStatus;
+  targetFingerprint: string;
+}
 
 const AUTHORITY_ROLES = ["workspace_owner", "workspace_admin"] as const;
 
@@ -42,6 +54,14 @@ function sameDigest(actualDigest: string, expectedDigest: string): boolean {
   const actual = Buffer.from(actualDigest, "hex");
   const expected = Buffer.from(expectedDigest, "hex");
   return actual.length === expected.length && timingSafeEqual(actual, expected);
+}
+
+function subjectHashFingerprint(subjectHash: string): string {
+  return sha256Hex(subjectHash);
+}
+
+function isDigest(value: string): boolean {
+  return /^[0-9a-f]{64}$/i.test(value);
 }
 
 export class PrismaMembershipStore implements OwnerSubjectRebindPersistence, OwnerSubjectReadbackPersistence {
@@ -74,6 +94,47 @@ export class PrismaMembershipStore implements OwnerSubjectRebindPersistence, Own
     });
     if (!membership) return { membershipActive: false, role: "", membershipId: null, userId: user.id };
     return { membershipActive: true, role: membership.role, membershipId: membership.id, userId: membership.userId };
+  }
+
+  /** Read-only actor authority check for the separately governed production adapter. */
+  async assertSubjectHashRehashActor(actor: SubjectHashRehashActorContext): Promise<void> {
+    if (!actor.actorRef.trim() || !actor.actorUserId.trim() || !actor.actorMembershipId.trim() || !actor.organizationId.trim() || !actor.workspaceId.trim()) {
+      throw new CloudDomainError("SUBJECT_HASH_COMPATIBILITY_AUTHORITY_UNRESOLVED", "subject hash compatibility actor authority is unresolved", 409);
+    }
+    const membership = await this.prisma.membership.findFirst({
+      where: {
+        id: actor.actorMembershipId,
+        userId: actor.actorUserId,
+        workspaceId: actor.workspaceId,
+        status: MembershipStatus.ACTIVE,
+        role: { in: [...AUTHORITY_ROLES] },
+        workspace: { active: true, organizationId: actor.organizationId, organization: { active: true } },
+      },
+      select: { id: true },
+    });
+    if (!membership) throw new CloudDomainError("SUBJECT_HASH_COMPATIBILITY_AUTHORITY_UNRESOLVED", "subject hash compatibility actor authority is unresolved", 409);
+  }
+
+  /** Read-only target preview; no User, Membership, AuditEvent, or other writes. */
+  async previewSubjectHashRehashTarget(request: SubjectHashRehashRequest, targetFingerprint: string): Promise<SubjectHashRehashTargetPreview> {
+    if (!isDigest(targetFingerprint)) throw new CloudDomainError("SUBJECT_HASH_COMPATIBILITY_FINGERPRINT_INVALID", "subject hash target fingerprint is invalid", 400);
+    const { identity, workspaceId } = request;
+    const currentHash = deriveSubjectHash(identity.normalizedIssuer, identity.subject, this.subjectHashSecret);
+    if (!sameDigest(subjectHashFingerprint(currentHash), targetFingerprint)) throw new CloudDomainError("SUBJECT_HASH_COMPATIBILITY_FINGERPRINT_MISMATCH", "subject hash target fingerprint does not match identity", 409);
+    const previousHash = this.previousSubjectHashSecret ? deriveSubjectHash(identity.normalizedIssuer, identity.subject, this.previousSubjectHashSecret) : undefined;
+    return this.prisma.$transaction(async (tx) => {
+      const users = await tx.user.findMany({ where: { subjectHash: { in: previousHash ? [currentHash, previousHash] : [currentHash] } }, select: { id: true, subjectHash: true } });
+      const plan = planSubjectHashRehash({ currentHash, previousHash, matches: users });
+      if (plan.status === "AMBIGUOUS") return { status: "AMBIGUOUS", targetFingerprint };
+      if (!plan.userId) return { status: "NO_MATCH", targetFingerprint };
+      const membership = await tx.membership.findFirst({
+        where: { userId: plan.userId, workspaceId, status: MembershipStatus.ACTIVE, workspace: { active: true, organizationId: identity.organizationId, organization: { active: true } } },
+        select: { id: true },
+      });
+      if (!membership) return { status: "AUTHORITY_UNRESOLVED", targetFingerprint };
+      if (plan.status === "OLD_ONLY_PENDING") return { status: "OLD_ONLY_PENDING", targetFingerprint };
+      return { status: "NEW_ONLY", targetFingerprint };
+    });
   }
 
   /** Explicit compatibility writer. Normal membership resolution never calls this method. */

@@ -72,6 +72,29 @@ describe.skipIf(!databaseUrl)("Prisma provider and membership integration", () =
     });
   });
 
+  it("production_adapter_preview classifies an old-only target without writing", async () => {
+    await withFixture(async (fixture) => {
+      const previousSecret = "previous-subject-hash-test-secret-32-bytes";
+      const oldHash = deriveSubjectHash(fixture.issuer, fixture.subject, previousSecret);
+      await db().user.update({ where: { id: fixture.userId }, data: { subjectHash: oldHash } });
+      const store = new PrismaMembershipStore(db(), TEST_SUBJECT_HASH_SECRET, previousSecret);
+      const currentHash = deriveSubjectHash(fixture.issuer, fixture.subject, TEST_SUBJECT_HASH_SECRET);
+      const targetFingerprint = createHash("sha256").update(currentHash, "utf8").digest("hex");
+
+      await expect(store.previewSubjectHashRehashTarget({ operationId: randomUUID(), identity: fixture.identity, workspaceId: fixture.workspaceId }, targetFingerprint)).resolves.toEqual({ status: "OLD_ONLY_PENDING", targetFingerprint });
+      await expect(db().user.findUnique({ where: { id: fixture.userId } })).resolves.toMatchObject({ subjectHash: oldHash });
+    });
+  });
+
+  it("production_adapter_actor_authority requires an active owner or admin membership", async () => {
+    await withFixture(async (fixture) => {
+      const store = new PrismaMembershipStore(db(), TEST_SUBJECT_HASH_SECRET, "previous-subject-hash-test-secret-32-bytes");
+      await expect(store.assertSubjectHashRehashActor({ actorUserId: fixture.userId, actorMembershipId: fixture.membershipId, actorRef: "actor-ref", organizationId: fixture.organizationId, workspaceId: fixture.workspaceId })).resolves.toBeUndefined();
+      await db().membership.update({ where: { id_workspaceId: { id: fixture.membershipId, workspaceId: fixture.workspaceId } }, data: { role: "member" } });
+      await expect(store.assertSubjectHashRehashActor({ actorUserId: fixture.userId, actorMembershipId: fixture.membershipId, actorRef: "actor-ref", organizationId: fixture.organizationId, workspaceId: fixture.workspaceId })).rejects.toMatchObject({ code: "SUBJECT_HASH_COMPATIBILITY_AUTHORITY_UNRESOLVED" });
+    });
+  });
+
   it("inactive_membership_rejection fails closed", async () => {
     await withFixture(async (fixture) => {
       await db().membership.update({ where: { userId_workspaceId: { userId: fixture.userId, workspaceId: fixture.workspaceId } }, data: { status: "SUSPENDED" } });
