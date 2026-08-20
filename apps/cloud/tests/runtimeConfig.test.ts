@@ -18,6 +18,14 @@ describe("cloud runtime configuration", () => {
     expect(config.jwksTimeoutMs).toBe(5000);
     expect(config.jwksMaxResponseBytes).toBeGreaterThan(0);
     expect(config.internalBetaRecoveryHeaderFile).toBeNull();
+    expect(config.subjectHashPreviousSecret).toBeNull();
+  });
+
+  it("loads and validates an optional previous subject hash secret", () => {
+    const base = { NODE_ENV: "staging", DATABASE_URL: "postgresql://staging", SUBJECT_HASH_SECRET_V1: "12345678901234567890123456789012" };
+    expect(loadRuntimeConfig({ ...base, SUBJECT_HASH_SECRET_PREVIOUS_V1: "previous-subject-hash-secret-32-bytes!" }).subjectHashPreviousSecret).toBe("previous-subject-hash-secret-32-bytes!");
+    expect(() => loadRuntimeConfig({ NODE_ENV: "test", SUBJECT_HASH_SECRET_PREVIOUS_V1: "previous-subject-hash-secret-32-bytes!" })).toThrowError("requires SUBJECT_HASH_SECRET_V1");
+    expect(() => loadRuntimeConfig({ ...base, SUBJECT_HASH_SECRET_PREVIOUS_V1: base.SUBJECT_HASH_SECRET_V1 })).toThrowError("must differ");
   });
 
   it("requires an explicit HTTPS trust root for platform bootstrap and binds OIDC transport to it", () => {

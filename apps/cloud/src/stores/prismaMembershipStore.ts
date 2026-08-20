@@ -1,6 +1,6 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { PrismaClient, MembershipStatus } from "@prisma/client";
-import { deriveSubjectHash } from "../subjectIdentity.js";
+import { classifySubjectHashMatches, deriveSubjectHash, planSubjectHashRehash } from "../subjectIdentity.js";
 import type { ValidatedCloudIdentity } from "../providerBinding.js";
 import { CloudDomainError } from "../errors.js";
 import {
@@ -23,6 +23,13 @@ export interface MembershipClaimRequest {
   membershipId: string;
 }
 
+export interface SubjectHashRehashResult {
+  status: "NO_MATCH" | "NEW_ONLY" | "SAME_USER_DUAL_MATCH" | "OLD_ONLY_REHASHED";
+  userId?: string;
+}
+export interface SubjectHashRehashRequest { operationId: string; identity: ValidatedCloudIdentity; workspaceId: string; }
+export interface SubjectHashRehashAuthorizer { authorize(request: SubjectHashRehashRequest): Promise<void> | void; }
+
 const AUTHORITY_ROLES = ["workspace_owner", "workspace_admin"] as const;
 
 class RecoveryNotAppliedError extends Error {}
@@ -41,11 +48,19 @@ export class PrismaMembershipStore implements OwnerSubjectRebindPersistence, Own
   constructor(
     private readonly prisma: PrismaClient,
     private readonly subjectHashSecret: string,
+    private readonly previousSubjectHashSecret: string | null = null,
+    private readonly rehashAuthorizer: SubjectHashRehashAuthorizer | null = null,
   ) {}
 
   async resolveMembership(identity: ValidatedCloudIdentity, workspaceId: string): Promise<MembershipResolution> {
-    const subjectHash = deriveSubjectHash(identity.normalizedIssuer, identity.subject, this.subjectHashSecret);
-    const user = await this.prisma.user.findUnique({ where: { subjectHash } });
+    const currentHash = deriveSubjectHash(identity.normalizedIssuer, identity.subject, this.subjectHashSecret);
+    const previousHash = this.previousSubjectHashSecret ? deriveSubjectHash(identity.normalizedIssuer, identity.subject, this.previousSubjectHashSecret) : undefined;
+    const users = await this.prisma.user.findMany({ where: { subjectHash: { in: previousHash ? [currentHash, previousHash] : [currentHash] } }, select: { id: true, subjectHash: true } });
+    const match = classifySubjectHashMatches({ currentHash, previousHash, matches: users });
+    if (match.status === "NONE" || match.status === "AMBIGUOUS" || match.status === "SAME_USER_DUAL_MATCH" || !match.userId) {
+      return { membershipActive: false, role: "", membershipId: null, userId: null };
+    }
+    const user = users.find((candidate) => candidate.id === match.userId);
     if (!user) return { membershipActive: false, role: "", membershipId: null, userId: null };
 
     const membership = await this.prisma.membership.findFirst({
@@ -59,6 +74,42 @@ export class PrismaMembershipStore implements OwnerSubjectRebindPersistence, Own
     });
     if (!membership) return { membershipActive: false, role: "", membershipId: null, userId: user.id };
     return { membershipActive: true, role: membership.role, membershipId: membership.id, userId: membership.userId };
+  }
+
+  /** Explicit compatibility writer. Normal membership resolution never calls this method. */
+  async rehashSubjectHashForMembership(request: SubjectHashRehashRequest): Promise<SubjectHashRehashResult> {
+    if (!this.rehashAuthorizer) throw new CloudDomainError("SUBJECT_HASH_COMPATIBILITY_REHASH_DISABLED", "subject hash compatibility rehash is not enabled", 403);
+    if (!request.operationId.trim()) throw new CloudDomainError("SUBJECT_HASH_COMPATIBILITY_OPERATION_REQUIRED", "subject hash compatibility operation is required", 400);
+    await this.rehashAuthorizer.authorize(request);
+    const { identity, workspaceId } = request;
+    if (!this.previousSubjectHashSecret) {
+      const resolution = await this.resolveMembership(identity, workspaceId);
+      return resolution.membershipActive && resolution.userId ? { status: "NEW_ONLY", userId: resolution.userId } : { status: "NO_MATCH" };
+    }
+    const currentHash = deriveSubjectHash(identity.normalizedIssuer, identity.subject, this.subjectHashSecret);
+    const previousHash = deriveSubjectHash(identity.normalizedIssuer, identity.subject, this.previousSubjectHashSecret);
+    return this.prisma.$transaction(async (tx) => {
+      const users = await tx.user.findMany({ where: { subjectHash: { in: [currentHash, previousHash] } }, select: { id: true, subjectHash: true } });
+      const plan = planSubjectHashRehash({ currentHash, previousHash, matches: users });
+      if (plan.status === "AMBIGUOUS") throw new CloudDomainError("SUBJECT_HASH_COMPATIBILITY_AMBIGUOUS", "subject hash compatibility match is ambiguous", 409);
+      if (plan.status === "NO_REHASH") return plan.userId ? { status: "NEW_ONLY", userId: plan.userId } : { status: "NO_MATCH" };
+      if (!plan.userId) return { status: "NO_MATCH" };
+      const membership = await tx.membership.findFirst({
+        where: { userId: plan.userId, workspaceId, status: MembershipStatus.ACTIVE, role: { in: [...AUTHORITY_ROLES] }, workspace: { active: true, organizationId: identity.organizationId, organization: { active: true } } },
+        select: { id: true, userId: true, role: true },
+      });
+      if (!membership || membership.userId !== plan.userId || !AUTHORITY_ROLES.includes(membership.role as (typeof AUTHORITY_ROLES)[number])) {
+        throw new CloudDomainError("SUBJECT_HASH_COMPATIBILITY_AUTHORITY_UNRESOLVED", "subject hash compatibility authority is unresolved", 409);
+      }
+      if (plan.status === "OLD_ONLY_PENDING" && plan.expectedOldHash && plan.nextHash) {
+        const collision = await tx.user.findUnique({ where: { subjectHash: plan.nextHash }, select: { id: true } });
+        if (collision && collision.id !== plan.userId) throw new CloudDomainError("SUBJECT_HASH_COMPATIBILITY_COLLISION", "subject hash compatibility collision", 409);
+        const updated = await tx.user.updateMany({ where: { id: plan.userId, subjectHash: plan.expectedOldHash }, data: { subjectHash: plan.nextHash } });
+        if (updated.count !== 1) throw new CloudDomainError("SUBJECT_HASH_COMPATIBILITY_CAS_FAILED", "subject hash compatibility compare-and-swap failed", 409);
+        return { status: "OLD_ONLY_REHASHED", userId: plan.userId };
+      }
+      return { status: "NEW_ONLY", userId: plan.userId };
+    });
   }
 
   async claimExistingMembershipForPrincipal(

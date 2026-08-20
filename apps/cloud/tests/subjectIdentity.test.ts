@@ -20,4 +20,13 @@ describe("provider-scoped subject identity", () => {
 
     expect(new Set([issuerA, issuerB, subjectB]).size).toBe(3);
   });
+
+  it("fails closed for ambiguous dual-secret matches", async () => {
+    const module = await import("../src/subjectIdentity.js");
+    const currentHash = deriveSubjectHash("https://idp.example", "user-1", secret);
+    const previousHash = deriveSubjectHash("https://idp.example", "user-1", `${secret}-previous`);
+    expect(module.classifySubjectHashMatches({ currentHash, previousHash, matches: [{ id: "new", subjectHash: currentHash }, { id: "old", subjectHash: previousHash }] })).toEqual({ status: "AMBIGUOUS" });
+    expect(module.classifySubjectHashMatches({ currentHash, previousHash, matches: [{ id: "same", subjectHash: currentHash }, { id: "same", subjectHash: previousHash }] })).toEqual({ status: "SAME_USER_DUAL_MATCH", userId: "same" });
+    expect(module.planSubjectHashRehash({ currentHash, previousHash, matches: [{ id: "same", subjectHash: currentHash }, { id: "same", subjectHash: previousHash }] })).toEqual({ status: "AMBIGUOUS" });
+  });
 });
