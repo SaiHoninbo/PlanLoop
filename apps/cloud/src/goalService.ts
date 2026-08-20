@@ -207,3 +207,239 @@ export async function getGoalLifecycle(prisma: PrismaClient, goalId: string, wor
     return readback(tx, goal.id);
   });
 }
+
+export interface OrphanedGoalReadback {
+  resolutionStatus: "RESOLVED";
+  providerIdentity: {
+    providerGoalId: string;
+    providerThreadId: string;
+  };
+  providerThreadBinding: {
+    bindingId: string;
+    providerGoalId: string;
+    providerThreadId: string;
+    reusable: boolean;
+    terminalDisposition: string | null;
+    terminalAt: string | null;
+  };
+  lifecycle: {
+    goalId: string;
+    workspaceId: string;
+    organizationId: string;
+    codexGoalId: string | null;
+    planloopDisposition: GoalLifecycleReadback["planloopDisposition"];
+    providerState: GoalLifecycleReadback["providerState"];
+    providerGoalId: string | null;
+    providerThreadId: string | null;
+    providerThreadReusable: boolean | null;
+    terminalAt: string | null;
+  };
+  authority: {
+    sessionId: string;
+    deviceId: string;
+    membershipId: string;
+    repositoryId: string;
+    authorityRevision: number;
+    inheritedHead: string;
+    inheritedStatusDigest: string;
+    goalRepoBinding: {
+      bindingId: string;
+      goalId: string;
+      goalVersionId: string;
+      goalVersion: number;
+      legacyActiveGoalRef: string;
+      sessionId: string;
+      repositoryId: string;
+      canonicalRemoteIdentity: string;
+      branch: string;
+      inheritedHead: string;
+      inheritedStatusDigest: string;
+      authorityRevision: number;
+      boundAt: string;
+    };
+  };
+}
+
+export async function readGoalLifecycleByProviderIdentity(
+  prisma: PrismaClient,
+  input: {
+    organizationId: string;
+    workspaceId: string;
+    membershipId: string;
+    actorUserId: string;
+    providerGoalId: string;
+    providerThreadId: string;
+  },
+): Promise<OrphanedGoalReadback> {
+  return (prisma as Db).$transaction(async (tx: Tx) => {
+    const [providerThreads, dispositions, attestations] = await Promise.all([
+      tx.providerThreadBinding.findMany({
+        where: {
+          organizationId: input.organizationId,
+          workspaceId: input.workspaceId,
+          providerGoalId: input.providerGoalId,
+          providerThreadId: input.providerThreadId,
+        },
+        select: { id: true, goalId: true, providerGoalId: true, providerThreadId: true, reusable: true, terminalDisposition: true, terminalAt: true },
+      }),
+      tx.goalLifecycleDisposition.findMany({
+        where: {
+          organizationId: input.organizationId,
+          workspaceId: input.workspaceId,
+          providerGoalId: input.providerGoalId,
+          providerThreadId: input.providerThreadId,
+        },
+        select: { goalId: true, providerGoalId: true, providerThreadId: true },
+      }),
+      tx.providerGoalBindingAttestation.findMany({
+        where: {
+          organizationId: input.organizationId,
+          workspaceId: input.workspaceId,
+          providerGoalId: input.providerGoalId,
+          providerThreadId: input.providerThreadId,
+        },
+        select: { goalId: true, providerGoalId: true, providerThreadId: true },
+      }),
+    ]);
+
+    const goalIds = new Set<string>([
+      ...providerThreads.map((row: any) => row.goalId),
+      ...dispositions.map((row: any) => row.goalId),
+      ...attestations.map((row: any) => row.goalId),
+    ]);
+    if (goalIds.size === 0) deny("GOAL_RECOVERY_NOT_FOUND", "the provider Goal/thread pair was not found", 404);
+    if (goalIds.size !== 1) deny("GOAL_RECOVERY_AMBIGUOUS", "the provider Goal/thread pair is ambiguous", 409);
+    if (providerThreads.length !== 1 || providerThreads[0].goalId !== [...goalIds][0]) {
+      deny("GOAL_RECOVERY_PROVIDER_BINDING_UNRESOLVED", "the provider Goal/thread binding is not uniquely persisted", 409);
+    }
+
+    const goal = await tx.goal.findUnique({ where: { id: [...goalIds][0] } });
+    if (!goal || goal.organizationId !== input.organizationId || goal.workspaceId !== input.workspaceId || goal.codexGoalId !== input.providerGoalId) {
+      deny("GOAL_RECOVERY_NOT_FOUND", "the provider Goal/thread pair was not found", 404);
+    }
+    if (goal.status !== "ACTIVE" || goal.runtimeDisposition || dispositions.length > 0) {
+      deny("GOAL_RECOVERY_GOAL_TERMINAL", "the persisted Goal already has terminal lifecycle state", 409);
+    }
+
+    const bindings = await tx.goalRepoBinding.findMany({
+      where: {
+        organizationId: input.organizationId,
+        workspaceId: input.workspaceId,
+        goalId: goal.id,
+        legacyActiveGoalRef: input.providerGoalId,
+      },
+    });
+    const matchedProviderThread = providerThreads.find((row: any) => row.goalId === goal.id);
+    if (!matchedProviderThread.reusable || matchedProviderThread.terminalDisposition || matchedProviderThread.terminalAt) {
+      deny("GOAL_RECOVERY_PROVIDER_THREAD_TERMINAL", "the provider thread is already terminal and cannot recover the blocked Goal", 409);
+    }
+
+    const completeBindings: Array<{ binding: any; session: any }> = [];
+    for (const binding of bindings) {
+      const session = await tx.controlSession.findUnique({ where: { id: binding.sessionId } });
+      const device = session ? await tx.device.findUnique({ where: { id: session.deviceId } }) : null;
+      const membership = session?.membershipId === input.membershipId
+        ? await tx.membership.findUnique({
+          where: { id_workspaceId: { id: input.membershipId, workspaceId: input.workspaceId } },
+          select: {
+            id: true,
+            userId: true,
+            workspaceId: true,
+            status: true,
+            role: true,
+            workspace: { select: { organizationId: true, active: true, organization: { select: { active: true } } } },
+          },
+        })
+        : null;
+      const repository = await tx.logicalRepository.findUnique({ where: { id: binding.repositoryId } });
+      if (
+        session &&
+        session.organizationId === input.organizationId &&
+        session.workspaceId === input.workspaceId &&
+        session.status === "ACTIVE" &&
+        session.membershipId === input.membershipId &&
+        session.currentGoalRepoBindingId === binding.id &&
+        session.currentGoalRepoBindingOrganizationId === input.organizationId &&
+        session.currentGoalRepoBindingWorkspaceId === input.workspaceId &&
+        session.repositoryId === binding.repositoryId &&
+        session.activeGoalRef === input.providerGoalId &&
+        session.authorityRevision === binding.authorityRevision &&
+        device &&
+        device.organizationId === input.organizationId &&
+        device.workspaceId === input.workspaceId &&
+        device.membershipId === input.membershipId &&
+        device.status === "ACTIVE" &&
+        device.desktopLeaseExpiresAt &&
+        new Date(device.desktopLeaseExpiresAt).getTime() > Date.now() &&
+        membership &&
+        membership.workspaceId === input.workspaceId &&
+        membership.workspace.organizationId === input.organizationId &&
+        membership.workspace.active &&
+        membership.workspace.organization.active &&
+        membership.userId === input.actorUserId &&
+        membership.status === "ACTIVE" &&
+        ["workspace_owner", "workspace_admin"].includes(membership.role) &&
+        repository &&
+        repository.organizationId === input.organizationId &&
+        repository.workspaceId === input.workspaceId &&
+        repository.status === "ACTIVE"
+      ) {
+        completeBindings.push({ binding, session });
+      }
+    }
+
+    if (completeBindings.length === 0) deny("GOAL_RECOVERY_AUTHORITY_UNRESOLVED", "the Goal has no complete active binding authority", 409);
+    if (completeBindings.length !== 1) deny("GOAL_RECOVERY_AMBIGUOUS", "the Goal has multiple active binding authorities", 409);
+
+    const { binding, session } = completeBindings[0];
+    const fullLifecycle = await readback(tx, goal.id);
+    return {
+      resolutionStatus: "RESOLVED" as const,
+      providerIdentity: { providerGoalId: input.providerGoalId, providerThreadId: input.providerThreadId },
+      providerThreadBinding: {
+        bindingId: matchedProviderThread.id,
+        providerGoalId: matchedProviderThread.providerGoalId,
+        providerThreadId: matchedProviderThread.providerThreadId,
+        reusable: Boolean(matchedProviderThread.reusable),
+        terminalDisposition: matchedProviderThread.terminalDisposition ?? null,
+        terminalAt: matchedProviderThread.terminalAt ? new Date(matchedProviderThread.terminalAt).toISOString() : null,
+      },
+      lifecycle: {
+        goalId: fullLifecycle.goalId,
+        workspaceId: fullLifecycle.workspaceId,
+        organizationId: fullLifecycle.organizationId,
+        codexGoalId: fullLifecycle.codexGoalId,
+        planloopDisposition: fullLifecycle.planloopDisposition,
+        providerState: fullLifecycle.providerState,
+        providerGoalId: fullLifecycle.providerGoalId,
+        providerThreadId: fullLifecycle.providerThreadId,
+        providerThreadReusable: fullLifecycle.providerThreadReusable,
+        terminalAt: fullLifecycle.terminalAt,
+      },
+      authority: {
+        sessionId: session.id,
+        deviceId: session.deviceId,
+        membershipId: input.membershipId,
+        repositoryId: binding.repositoryId,
+        authorityRevision: binding.authorityRevision,
+        inheritedHead: binding.inheritedHead,
+        inheritedStatusDigest: binding.inheritedStatusDigest,
+        goalRepoBinding: {
+          bindingId: binding.id,
+          goalId: binding.goalId,
+          goalVersionId: binding.goalVersionId,
+          goalVersion: binding.goalVersion,
+          legacyActiveGoalRef: binding.legacyActiveGoalRef,
+          sessionId: binding.sessionId,
+          repositoryId: binding.repositoryId,
+          canonicalRemoteIdentity: binding.canonicalRemoteIdentity,
+          branch: binding.branch,
+          inheritedHead: binding.inheritedHead,
+          inheritedStatusDigest: binding.inheritedStatusDigest,
+          authorityRevision: binding.authorityRevision,
+          boundAt: new Date(binding.boundAt).toISOString(),
+        },
+      },
+    };
+  });
+}
