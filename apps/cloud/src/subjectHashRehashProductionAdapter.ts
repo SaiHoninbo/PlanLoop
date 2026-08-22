@@ -4,6 +4,8 @@ import type {
   SubjectHashRehashRequest,
   SubjectHashRehashResult,
   SubjectHashRehashTargetPreview,
+  SubjectHashRehashTargetBinding,
+  SubjectHashRehashExecutionBinding,
   PrismaMembershipStore,
 } from "./stores/prismaMembershipStore.js";
 import type {
@@ -23,18 +25,35 @@ export interface SubjectHashRehashProductionActorAuthority {
 }
 
 export interface SubjectHashRehashProductionExecution {
-  /** Governed delegate only; this foundation does not wire a production DB writer. */
-  executeTarget(request: SubjectHashRehashRequest, actor: SubjectHashRehashActorContext & { capabilityRef: string; targetFingerprint: string }): Promise<SubjectHashRehashResult>;
+  /** Governed delegate only; callers must use the bound CAS writer, never the legacy unbound writer. */
+  executeTarget(request: SubjectHashRehashRequest, actor: SubjectHashRehashActorContext & { capabilityRef: string; targetFingerprint: string; targetUserId?: string; expectedOldHashFingerprint?: string }): Promise<SubjectHashRehashResult>;
+  verifyTarget?(request: SubjectHashRehashRequest, input: { targetFingerprint: string; targetUserId?: string; expectedOldHashFingerprint?: string }): Promise<SubjectHashRehashTargetBinding>;
 }
 
 export interface SubjectHashRehashProductionAdapterOptions {
-  store: Pick<PrismaMembershipStore, "assertSubjectHashRehashActor" | "previewSubjectHashRehashTarget">;
+  store: Pick<PrismaMembershipStore, "assertSubjectHashRehashActor" | "previewSubjectHashRehashTarget"> & Partial<Pick<PrismaMembershipStore, "previewSubjectHashRehashTargetBinding">>;
   actorAuthority: SubjectHashRehashProductionActorAuthority;
   execution: SubjectHashRehashProductionExecution;
   idempotency: SubjectHashRehashIdempotencyStore;
   snapshot: SubjectHashRehashSnapshotSink;
   audit: SubjectHashRehashAuditSink;
   clock?: () => string;
+}
+
+/**
+ * Concrete delegate factory for the secure production profile. It refuses to
+ * call the legacy identity-only writer and binds every write to the previewed
+ * user/old-hash pair.
+ */
+export function createBoundPrismaSubjectHashRehashExecution(options: Pick<PrismaMembershipStore, "rehashSubjectHashForMembershipBound" | "previewSubjectHashRehashTargetBinding">): SubjectHashRehashProductionExecution {
+  return {
+    executeTarget: async (request, actor) => {
+      if (!actor.targetUserId || !actor.expectedOldHashFingerprint) authorityFailure();
+      const binding: SubjectHashRehashExecutionBinding = { targetUserId: actor.targetUserId, expectedOldHashFingerprint: actor.expectedOldHashFingerprint, targetFingerprint: actor.targetFingerprint };
+      return options.rehashSubjectHashForMembershipBound(request, binding);
+    },
+    verifyTarget: async (request, input) => options.previewSubjectHashRehashTargetBinding(request, input.targetFingerprint),
+  };
 }
 
 function authorityFailure(): never {
@@ -60,10 +79,14 @@ export function createSubjectHashRehashProductionAdapter(options: SubjectHashReh
   };
 
   return {
+    secureProfile: true,
     previewTarget: async (request, targetFingerprint): Promise<SubjectHashRehashPreviewResult> => {
       const preview: SubjectHashRehashTargetPreview = await options.store.previewSubjectHashRehashTarget(request, targetFingerprint);
       return { status: preview.status };
     },
+    ...(options.store.previewSubjectHashRehashTargetBinding ? {
+      previewTargetBinding: async (request: SubjectHashRehashRequest, targetFingerprint: string): Promise<SubjectHashRehashTargetBinding> => options.store.previewSubjectHashRehashTargetBinding!(request, targetFingerprint),
+    } : {}),
     authorizePreview: async (input) => {
       const actor = await resolveAndAssertActor(input);
       await options.actorAuthority.authorizePreview(input, actor);
@@ -86,8 +109,11 @@ export function createSubjectHashRehashProductionAdapter(options: SubjectHashReh
         ...actor,
         capabilityRef: actorInputValue.capabilityRef,
         targetFingerprint: actorInputValue.targetFingerprint,
+        ...(actorInputValue.targetUserId ? { targetUserId: actorInputValue.targetUserId } : {}),
+        ...(actorInputValue.expectedOldHashFingerprint ? { expectedOldHashFingerprint: actorInputValue.expectedOldHashFingerprint } : {}),
       });
     },
+    ...(options.execution.verifyTarget ? { verifyTarget: options.execution.verifyTarget.bind(options.execution) } : {}),
     idempotency: options.idempotency,
     snapshot: options.snapshot,
     audit: options.audit,

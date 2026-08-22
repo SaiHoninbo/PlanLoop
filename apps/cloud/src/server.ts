@@ -22,7 +22,10 @@ export async function createProductionServer(env: NodeJS.ProcessEnv = process.en
     maxResponseBytes: config.jwksMaxResponseBytes,
   });
   const providerStore = new PrismaProviderCandidateStore(prisma, jwks);
-  // Previous-secret compatibility is read-only by default; no rehash operation is wired here.
+  // Previous-secret compatibility remains read-only here. The governed
+  // SubjectHashSecretRotationCoordinator is intentionally not wired into the
+  // production server until an external authority supplies durable snapshot,
+  // idempotency, audit, cutover, and retirement-proof stores.
   const membershipStore = new PrismaMembershipStore(prisma, config.subjectHashSecret!, config.subjectHashPreviousSecret);
   const platformBootstrap: PlatformBootstrapRuntime | undefined = config.platformBootstrap ? { config: config.platformBootstrap, prisma, jwks, subjectHashSecret: config.subjectHashSecret! } : undefined;
   const bootstrapOauth: BootstrapOauthRuntime | undefined = config.bootstrapOauth && platformBootstrap ? { config: config.bootstrapOauth, prisma, platformBootstrap } : undefined;

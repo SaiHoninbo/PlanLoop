@@ -348,13 +348,12 @@ async function consumeProviderEvidenceProof(
   });
 }
 
-async function transact(
-  prisma: Db,
+async function transactOnTx(
+  tx: Tx,
   actorUserId: string,
   request: ProviderGoalBindingAttestationRequest,
   now: number,
 ): Promise<ProviderGoalBindingAttestationResult> {
-  return prisma.$transaction(async (tx: Tx) => {
     const locked = await readAndLockAuthority(tx, actorUserId, request, now);
     const proof = assertDeviceProof(request, locked.device, now);
 
@@ -497,7 +496,37 @@ async function transact(
       },
     });
     return result(row, "VALID", true);
-  }, { isolationLevel: "Serializable" });
+}
+
+async function transact(
+  prisma: Db,
+  actorUserId: string,
+  request: ProviderGoalBindingAttestationRequest,
+  now: number,
+): Promise<ProviderGoalBindingAttestationResult> {
+  return prisma.$transaction((tx: Tx) => transactOnTx(tx, actorUserId, request, now), { isolationLevel: "Serializable" });
+}
+
+/**
+ * Runs the attestation state machine inside an already-open serializable
+ * transaction. The lifecycle resolver uses this to keep provider adoption,
+ * repository binding, session authority, and the device-attested proof
+ * atomic. Callers must provide a transaction opened with Serializable
+ * isolation; this helper intentionally does not open a nested transaction.
+ */
+export async function attestProviderGoalBindingInTransaction(
+  tx: Tx,
+  actorUserId: string,
+  input: unknown,
+  now = Date.now(),
+): Promise<ProviderGoalBindingAttestationResult> {
+  let request: ProviderGoalBindingAttestationRequest;
+  try {
+    request = parseProviderGoalBindingAttestationRequest(input);
+  } catch {
+    fail("PROVIDER_OBSERVATION_INVALID", "provider Goal binding attestation request is invalid", 400);
+  }
+  return transactOnTx(tx, actorUserId, request, now);
 }
 
 export async function attestProviderGoalBinding(

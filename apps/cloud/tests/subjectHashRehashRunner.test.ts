@@ -82,4 +82,24 @@ describe("SubjectHashRehashRunner reconstructed foundation", () => {
     await runner.run({ ...context, mode: "EXECUTE" }, [target("ref-a", "a")], approval(preview.preview.planDigest));
     const event = audit.mock.calls[0]?.[0] as Record<string, unknown>; expect(event).not.toHaveProperty("subject"); expect(event).not.toHaveProperty("targetRefs");
   });
+
+  it("secure profile rejects an OLD_ONLY preview without a stable user/CAS binding", async () => {
+    const runner = new SubjectHashRehashRunner(deps());
+    await expect(runner.run({ ...context, requireStableBindings: true }, [target("ref-a", "a")])).rejects.toMatchObject({ code: "RUNNER_TARGET_FAIL_CLOSED" });
+  });
+
+  it("secure profile binds capability, snapshot recovery, and post-write readback before completion", async () => {
+    const d = deps();
+    d.previewTargetBinding = vi.fn(async () => ({ status: "OLD_ONLY_PENDING" as const, targetFingerprint: fpA, targetUserId: "user-1", expectedOldHashFingerprint: fpB, nextHashFingerprint: fpA }));
+    d.verifyTarget = vi.fn(async () => ({ status: "NEW_ONLY" as const, targetFingerprint: fpA, targetUserId: "user-1", nextHashFingerprint: fpA }));
+    d.authorizeExecute = vi.fn(async (input) => ({ capabilityRef: "capability-1", expiresAt: future, operationId: input.operationId, planDigest: input.planDigest, targetSetDigest: input.targetSetDigest, actorRef: input.actorRef, organizationId: input.organizationId, workspaceId: input.workspaceId, configRevision: input.configRevision }));
+    d.idempotency.markCompleted = vi.fn(async () => undefined);
+    d.idempotency.markFailed = vi.fn(async () => undefined);
+    d.snapshot.create = vi.fn(async (input) => ({ snapshotRef: "snapshot-1", recoverable: true, rollbackProcedureRef: "rollback-1", preparedTargetDigests: input.targetDigests, preparedTargetBindingDigests: input.targetBindings?.map((binding: { bindingDigest: string }) => binding.bindingDigest) ?? [], recoveryMappingRef: "mapping-1" }));
+    const secure = { ...context, requireStableBindings: true, requireVerification: true, requireDurableState: true, requireCapabilityBinding: true };
+    const preview = await new SubjectHashRehashRunner(d).run(secure, [target("ref-a", "a")]);
+    const result = await new SubjectHashRehashRunner(d).run({ ...secure, mode: "EXECUTE" }, [target("ref-a", "a")], approval(preview.preview.planDigest));
+    expect(result.report).toMatchObject({ updatedCount: 1, capabilityRef: "capability-1", approvalRef: "approval-1" });
+    expect(d.verifyTarget).toHaveBeenCalled();
+  });
 });

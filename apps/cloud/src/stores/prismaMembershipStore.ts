@@ -29,6 +29,11 @@ export interface SubjectHashRehashResult {
 }
 export interface SubjectHashRehashRequest { operationId: string; identity: ValidatedCloudIdentity; workspaceId: string; }
 export interface SubjectHashRehashAuthorizer { authorize(request: SubjectHashRehashRequest): Promise<void> | void; }
+export interface SubjectHashRehashExecutionBinding {
+  targetUserId: string;
+  expectedOldHashFingerprint: string;
+  targetFingerprint: string;
+}
 export type SubjectHashRehashTargetPreviewStatus = "OLD_ONLY_PENDING" | "NEW_ONLY" | "NO_MATCH" | "AMBIGUOUS" | "SAME_USER_DUAL_MATCH" | "COLLISION" | "AUTHORITY_UNRESOLVED";
 export interface SubjectHashRehashActorContext {
   actorUserId: string;
@@ -40,6 +45,12 @@ export interface SubjectHashRehashActorContext {
 export interface SubjectHashRehashTargetPreview {
   status: SubjectHashRehashTargetPreviewStatus;
   targetFingerprint: string;
+}
+/** Stable, non-secret binding captured by a governed preview. */
+export interface SubjectHashRehashTargetBinding extends SubjectHashRehashTargetPreview {
+  targetUserId?: string;
+  expectedOldHashFingerprint?: string;
+  nextHashFingerprint?: string;
 }
 
 const AUTHORITY_ROLES = ["workspace_owner", "workspace_admin"] as const;
@@ -117,6 +128,15 @@ export class PrismaMembershipStore implements OwnerSubjectRebindPersistence, Own
 
   /** Read-only target preview; no User, Membership, AuditEvent, or other writes. */
   async previewSubjectHashRehashTarget(request: SubjectHashRehashRequest, targetFingerprint: string): Promise<SubjectHashRehashTargetPreview> {
+    const binding = await this.previewSubjectHashRehashTargetBinding(request, targetFingerprint);
+    return { status: binding.status, targetFingerprint: binding.targetFingerprint };
+  }
+
+  /**
+   * Read-only preview that also freezes the user/CAS binding used by EXECUTE.
+   * The legacy preview method above intentionally keeps its old, minimal shape.
+   */
+  async previewSubjectHashRehashTargetBinding(request: SubjectHashRehashRequest, targetFingerprint: string): Promise<SubjectHashRehashTargetBinding> {
     if (!isDigest(targetFingerprint)) throw new CloudDomainError("SUBJECT_HASH_COMPATIBILITY_FINGERPRINT_INVALID", "subject hash target fingerprint is invalid", 400);
     const { identity, workspaceId } = request;
     const currentHash = deriveSubjectHash(identity.normalizedIssuer, identity.subject, this.subjectHashSecret);
@@ -128,12 +148,20 @@ export class PrismaMembershipStore implements OwnerSubjectRebindPersistence, Own
       if (plan.status === "AMBIGUOUS") return { status: "AMBIGUOUS", targetFingerprint };
       if (!plan.userId) return { status: "NO_MATCH", targetFingerprint };
       const membership = await tx.membership.findFirst({
-        where: { userId: plan.userId, workspaceId, status: MembershipStatus.ACTIVE, workspace: { active: true, organizationId: identity.organizationId, organization: { active: true } } },
+        where: { userId: plan.userId, workspaceId, status: MembershipStatus.ACTIVE, role: { in: [...AUTHORITY_ROLES] }, workspace: { active: true, organizationId: identity.organizationId, organization: { active: true } } },
         select: { id: true },
       });
       if (!membership) return { status: "AUTHORITY_UNRESOLVED", targetFingerprint };
-      if (plan.status === "OLD_ONLY_PENDING") return { status: "OLD_ONLY_PENDING", targetFingerprint };
-      return { status: "NEW_ONLY", targetFingerprint };
+      if (plan.status === "OLD_ONLY_PENDING") {
+        return {
+          status: "OLD_ONLY_PENDING",
+          targetFingerprint,
+          targetUserId: plan.userId,
+          ...(plan.expectedOldHash ? { expectedOldHashFingerprint: subjectHashFingerprint(plan.expectedOldHash) } : {}),
+          ...(plan.nextHash ? { nextHashFingerprint: subjectHashFingerprint(plan.nextHash) } : {}),
+        };
+      }
+      return { status: "NEW_ONLY", targetFingerprint, targetUserId: plan.userId, nextHashFingerprint: subjectHashFingerprint(currentHash) };
     });
   }
 
@@ -170,6 +198,46 @@ export class PrismaMembershipStore implements OwnerSubjectRebindPersistence, Own
         return { status: "OLD_ONLY_REHASHED", userId: plan.userId };
       }
       return { status: "NEW_ONLY", userId: plan.userId };
+    });
+  }
+
+  /**
+   * Governed writer variant bound to the exact user and old-hash fingerprint
+   * captured by preview. This prevents a preview/execute TOCTOU from moving a
+   * different account when the same identity is concurrently remapped.
+   */
+  async rehashSubjectHashForMembershipBound(request: SubjectHashRehashRequest, binding: SubjectHashRehashExecutionBinding): Promise<SubjectHashRehashResult> {
+    if (!this.rehashAuthorizer) throw new CloudDomainError("SUBJECT_HASH_COMPATIBILITY_REHASH_DISABLED", "subject hash compatibility rehash is not enabled", 403);
+    if (!request.operationId.trim()) throw new CloudDomainError("SUBJECT_HASH_COMPATIBILITY_OPERATION_REQUIRED", "subject hash compatibility operation is required", 400);
+    if (!binding.targetUserId.trim() || !isDigest(binding.expectedOldHashFingerprint) || !isDigest(binding.targetFingerprint)) {
+      throw new CloudDomainError("SUBJECT_HASH_COMPATIBILITY_BINDING_INVALID", "subject hash compatibility target binding is invalid", 400);
+    }
+    await this.rehashAuthorizer.authorize(request);
+    if (!this.previousSubjectHashSecret) throw new CloudDomainError("SUBJECT_HASH_COMPATIBILITY_REHASH_DISABLED", "a previous subject hash secret is required for bound rehash", 403);
+    const { identity, workspaceId } = request;
+    const currentHash = deriveSubjectHash(identity.normalizedIssuer, identity.subject, this.subjectHashSecret);
+    const previousHash = deriveSubjectHash(identity.normalizedIssuer, identity.subject, this.previousSubjectHashSecret);
+    if (!sameDigest(subjectHashFingerprint(currentHash), binding.targetFingerprint)) {
+      throw new CloudDomainError("SUBJECT_HASH_COMPATIBILITY_FINGERPRINT_MISMATCH", "subject hash target fingerprint does not match identity", 409);
+    }
+    return this.prisma.$transaction(async (tx) => {
+      const user = await tx.user.findUnique({ where: { id: binding.targetUserId }, select: { id: true, subjectHash: true } });
+      if (!user) throw new CloudDomainError("SUBJECT_HASH_COMPATIBILITY_AUTHORITY_UNRESOLVED", "subject hash target user is unresolved", 409);
+      const membership = await tx.membership.findFirst({
+        where: { userId: user.id, workspaceId, status: MembershipStatus.ACTIVE, role: { in: [...AUTHORITY_ROLES] }, workspace: { active: true, organizationId: identity.organizationId, organization: { active: true } } },
+        select: { id: true },
+      });
+      if (!membership) throw new CloudDomainError("SUBJECT_HASH_COMPATIBILITY_AUTHORITY_UNRESOLVED", "subject hash compatibility authority is unresolved", 409);
+      if (!sameDigest(subjectHashFingerprint(user.subjectHash), binding.expectedOldHashFingerprint)) {
+        if (sameDigest(subjectHashFingerprint(user.subjectHash), subjectHashFingerprint(currentHash))) return { status: "NEW_ONLY", userId: user.id };
+        throw new CloudDomainError("SUBJECT_HASH_COMPATIBILITY_CAS_FAILED", "subject hash target changed after preview", 409);
+      }
+      if (user.subjectHash !== previousHash) throw new CloudDomainError("SUBJECT_HASH_COMPATIBILITY_CAS_FAILED", "subject hash target old value does not match preview", 409);
+      const collision = await tx.user.findUnique({ where: { subjectHash: currentHash }, select: { id: true } });
+      if (collision && collision.id !== user.id) throw new CloudDomainError("SUBJECT_HASH_COMPATIBILITY_COLLISION", "subject hash compatibility collision", 409);
+      const updated = await tx.user.updateMany({ where: { id: user.id, subjectHash: previousHash }, data: { subjectHash: currentHash } });
+      if (updated.count !== 1) throw new CloudDomainError("SUBJECT_HASH_COMPATIBILITY_CAS_FAILED", "subject hash compatibility compare-and-swap failed", 409);
+      return { status: "OLD_ONLY_REHASHED", userId: user.id };
     });
   }
 

@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { createHash } from "node:crypto";
 import { SubjectHashRehashRunner } from "../src/subjectHashRehashRunner.js";
-import { createSubjectHashRehashProductionAdapter } from "../src/subjectHashRehashProductionAdapter.js";
+import { createBoundPrismaSubjectHashRehashExecution, createSubjectHashRehashProductionAdapter } from "../src/subjectHashRehashProductionAdapter.js";
 import type { SubjectHashRehashActorContext, SubjectHashRehashRequest, SubjectHashRehashResult } from "../src/stores/prismaMembershipStore.js";
 import type { SubjectHashRehashProductionAdapterOptions } from "../src/subjectHashRehashProductionAdapter.js";
 
@@ -9,6 +9,7 @@ const operationId = "33333333-3333-4333-8333-333333333333";
 const now = "2026-08-20T00:00:00.000Z";
 const future = "2026-08-20T00:10:00.000Z";
 const targetFingerprint = "a".repeat(64);
+const expectedOldHashFingerprint = "b".repeat(64);
 
 const request: SubjectHashRehashRequest = {
   operationId,
@@ -36,17 +37,19 @@ function options(overrides: Partial<SubjectHashRehashProductionAdapterOptions> =
     store: {
       assertSubjectHashRehashActor: vi.fn(async () => undefined),
       previewSubjectHashRehashTarget: vi.fn(async () => ({ status: "OLD_ONLY_PENDING" as const, targetFingerprint })),
+      previewSubjectHashRehashTargetBinding: vi.fn(async () => ({ status: "OLD_ONLY_PENDING" as const, targetFingerprint, targetUserId: "target-user-1", expectedOldHashFingerprint, nextHashFingerprint: targetFingerprint })),
     },
     actorAuthority: {
       resolveActor: vi.fn(async () => actor),
       authorizePreview: vi.fn(async () => undefined),
-      authorizeExecute: vi.fn(async () => ({ capabilityRef: "capability-1", expiresAt: future })),
+      authorizeExecute: vi.fn(async (input) => ({ capabilityRef: "capability-1", expiresAt: future, operationId: input.operationId, planDigest: input.planDigest, targetSetDigest: input.targetSetDigest, actorRef: input.actorRef, organizationId: input.organizationId, workspaceId: input.workspaceId, configRevision: input.configRevision })),
     },
     execution: {
       executeTarget: vi.fn(async (): Promise<SubjectHashRehashResult> => ({ status: "OLD_ONLY_REHASHED", userId: "opaque" })),
+      verifyTarget: vi.fn(async () => ({ status: "NEW_ONLY" as const, targetFingerprint, targetUserId: "target-user-1", nextHashFingerprint: targetFingerprint })),
     },
-    idempotency: { claim: vi.fn(async () => "CLAIMED" as const) },
-    snapshot: { create: vi.fn(async (input) => ({ snapshotRef: "snapshot-1", recoverable: true, rollbackProcedureRef: "rollback-1", preparedTargetDigests: input.targetDigests })) },
+    idempotency: { claim: vi.fn(async () => "CLAIMED" as const), markCompleted: vi.fn(async () => undefined), markFailed: vi.fn(async () => undefined) },
+    snapshot: { create: vi.fn(async (input) => ({ snapshotRef: "snapshot-1", recoverable: true, rollbackProcedureRef: "rollback-1", preparedTargetDigests: input.targetDigests, preparedTargetBindingDigests: input.targetBindings?.map((binding: { bindingDigest: string }) => binding.bindingDigest) ?? [], recoveryMappingRef: "mapping-1" })) },
     audit: { record: vi.fn(async () => undefined) },
     clock: () => now,
     ...overrides,
@@ -54,6 +57,7 @@ function options(overrides: Partial<SubjectHashRehashProductionAdapterOptions> =
 }
 
 const context = { operationId, organizationId: "org-1", workspaceId: "workspace-1", actorRef: actor.actorRef, configRevision: "subject-hash-config-2", maxTargets: 10 };
+const secureContext = { ...context, mode: "EXECUTE" as const, requireStableBindings: true, requireVerification: true, requireDurableState: true, requireCapabilityBinding: true };
 
 describe("SubjectHashRehashProductionAdapter", () => {
   it("keeps preview read-only while independently checking actor authority", async () => {
@@ -62,7 +66,7 @@ describe("SubjectHashRehashProductionAdapter", () => {
     const result = await new SubjectHashRehashRunner(adapter).run(context, [{ targetRef: "target-ref-1", targetFingerprint, request }]);
 
     expect(result.report).toMatchObject({ mode: "DRY_RUN", eligibleCount: 1 });
-    expect(deps.store.previewSubjectHashRehashTarget).toHaveBeenCalledWith(request, targetFingerprint);
+    expect(deps.store.previewSubjectHashRehashTargetBinding).toHaveBeenCalledWith(request, targetFingerprint);
     expect(deps.actorAuthority.resolveActor).toHaveBeenCalled();
     expect(deps.store.assertSubjectHashRehashActor).toHaveBeenCalledWith(actor);
     expect(deps.actorAuthority.authorizePreview).toHaveBeenCalled();
@@ -76,7 +80,7 @@ describe("SubjectHashRehashProductionAdapter", () => {
     const adapter = createSubjectHashRehashProductionAdapter(deps);
     const runner = new SubjectHashRehashRunner(adapter);
     const preview = await runner.run(context, [{ targetRef: "target-ref-1", targetFingerprint, request }]);
-    const result = await runner.run({ ...context, mode: "EXECUTE" }, [{ targetRef: "target-ref-1", targetFingerprint, request }], {
+    const result = await runner.run(secureContext, [{ targetRef: "target-ref-1", targetFingerprint, request }], {
       approvalRef: "approval-1",
       operationId,
       planDigest: preview.preview.planDigest,
@@ -88,6 +92,31 @@ describe("SubjectHashRehashProductionAdapter", () => {
     expect(deps.actorAuthority.authorizeExecute).toHaveBeenCalled();
     expect(deps.execution.executeTarget).toHaveBeenCalledWith(request, expect.objectContaining({ actorRef: actor.actorRef, capabilityRef: "capability-1", targetFingerprint }));
     expect(deps.store.assertSubjectHashRehashActor).toHaveBeenCalledWith(actor);
+  });
+
+  it("fails closed when the secure production adapter is invoked without coordinator gates", async () => {
+    const deps = options();
+    const adapter = createSubjectHashRehashProductionAdapter(deps);
+    const runner = new SubjectHashRehashRunner(adapter);
+    const preview = await runner.run(context, [{ targetRef: "target-ref-1", targetFingerprint, request }]);
+    await expect(runner.run({ ...context, mode: "EXECUTE" }, [{ targetRef: "target-ref-1", targetFingerprint, request }], {
+      approvalRef: "approval-1",
+      operationId,
+      planDigest: preview.preview.planDigest,
+      approvedAt: now,
+      expiresAt: future,
+    })).rejects.toMatchObject({ code: "RUNNER_AUTHORITY_FAILURE" });
+    expect(deps.execution.executeTarget).not.toHaveBeenCalled();
+  });
+
+  it("bound Prisma delegate refuses execution without the frozen user and old-hash binding", async () => {
+    const rehash = vi.fn(async () => ({ status: "OLD_ONLY_REHASHED" as const, userId: "target-user-1" }));
+    const execution = createBoundPrismaSubjectHashRehashExecution({
+      rehashSubjectHashForMembershipBound: rehash,
+      previewSubjectHashRehashTargetBinding: vi.fn(async () => ({ status: "OLD_ONLY_PENDING" as const, targetFingerprint, targetUserId: "target-user-1", expectedOldHashFingerprint, nextHashFingerprint: targetFingerprint })),
+    });
+    await expect(execution.executeTarget(request, { ...actor, capabilityRef: "capability-1", targetFingerprint })).rejects.toMatchObject({ code: "SUBJECT_HASH_COMPATIBILITY_AUTHORITY_UNRESOLVED" });
+    expect(rehash).not.toHaveBeenCalled();
   });
 
   it("fails closed when the actor resolver cannot prove independent authority", async () => {
@@ -115,7 +144,7 @@ describe("SubjectHashRehashProductionAdapter", () => {
     const deps = options();
     const adapter = createSubjectHashRehashProductionAdapter(deps);
     await new SubjectHashRehashRunner(adapter).run(context, [{ targetRef: "target-ref-1", targetFingerprint, request }]);
-    const preview = deps.store.previewSubjectHashRehashTarget as unknown as { mock: { calls: unknown[][] } };
+    const preview = deps.store.previewSubjectHashRehashTargetBinding as unknown as { mock: { calls: unknown[][] } };
     expect(preview.mock.calls[0]?.[1]).toBe(targetFingerprint);
     expect(createHash("sha256").update(request.identity.subject).digest("hex")).not.toBe(targetFingerprint);
   });

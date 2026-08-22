@@ -1,0 +1,512 @@
+import { createHash, createPublicKey, randomUUID, verify as verifySignature } from "node:crypto";
+import type { PrismaClient } from "@prisma/client";
+import {
+  canonicalProviderGoalBindingAttestationRequestBytes,
+  digestProviderGoalReadback,
+  PROVIDER_GOAL_BINDING_ATTESTATION_PROVENANCE,
+  parseProviderGoalBindingAttestationRequest,
+  parseProviderGoalBindingAttestationReadback,
+  type ProviderGoalBindingAttestationRequest,
+  type ProviderGoalBindingAttestationReadback,
+} from "@planloop/shared-contracts";
+import { CloudDomainError } from "./errors.js";
+import { attestProviderGoalBindingInTransaction } from "./providerGoalBindingAttestationService.js";
+
+type Db = PrismaClient & Record<string, any>;
+type Tx = Record<string, any>;
+
+// This operation is intentionally bound to the already PM-accepted immutable
+// Subject Hash candidate. A caller cannot use the resolver to introduce a
+// replacement candidate or silently hand off a different aggregate.
+export const FROZEN_SUBJECT_HASH_CANDIDATE_DIGEST = "4fe4aca89fcd61dd05bb3399c38fb8b0b6a42037d5f7fbfb164190c6bf98af25" as const;
+export const LIFECYCLE_RESOLVER_OBJECTIVE = "PLANLOOP_LIFECYCLE_RESOLVER_BOOTSTRAP_PROVIDER_ADOPTION_AND_ADMIN_RECOVERY_V1" as const;
+
+export interface ProviderGoalAdoptionRequest {
+  organizationId: string;
+  workspaceId: string;
+  planloopGoalRef: string;
+  providerGoalId: string;
+  providerThreadId: string;
+  sessionId: string;
+  deviceId: string;
+  membershipId: string;
+  repositoryId: string;
+  expectedAuthorityRevision: number;
+  canonicalRemoteIdentity: string;
+  branch: string;
+  inheritedHead: string;
+  inheritedStatusDigest: string;
+  continuationCandidateDigest: string;
+  providerAttestationRequest: unknown;
+}
+
+export interface ProviderGoalAdoptionReadback {
+  classification: "PROVIDER_GOAL_ADOPTED";
+  goalId: string;
+  goalVersionId: string;
+  goalVersion: number;
+  goalRepoBindingId: string;
+  providerThreadBindingId: string;
+  sessionId: string;
+  providerGoalId: string;
+  providerThreadId: string;
+  authorityRevision: number;
+  continuationCandidateDigest: string;
+  attestation: ProviderGoalBindingAttestationReadback;
+}
+
+function fail(code: string, message: string, status = 409): never {
+  throw new CloudDomainError(code, message, status);
+}
+
+function requiredText(value: unknown, field: string, max = 2048): string {
+  if (typeof value !== "string") fail("LIFECYCLE_RESOLVER_INPUT_INVALID", `${field} must be a string`, 400);
+  const normalized = value.trim();
+  if (!normalized || normalized.length > max) fail("LIFECYCLE_RESOLVER_INPUT_INVALID", `${field} is invalid`, 400);
+  return normalized;
+}
+
+function stableSerialize(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(stableSerialize).join(",")}]`;
+  if (value && typeof value === "object") {
+    return `{${Object.entries(value as Record<string, unknown>).sort(([left], [right]) => left.localeCompare(right)).map(([key, item]) => `${JSON.stringify(key)}:${stableSerialize(item)}`).join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+
+function sha256(value: unknown): string {
+  return createHash("sha256").update(stableSerialize(value)).digest("hex");
+}
+
+function assertDigest(value: unknown, field: string): string {
+  const normalized = requiredText(value, field, 64).toLowerCase();
+  if (!/^[a-f0-9]{64}$/.test(normalized)) fail("LIFECYCLE_RESOLVER_INPUT_INVALID", `${field} must be a SHA-256 digest`, 400);
+  return normalized;
+}
+
+function assertUuid(value: unknown, field: string): string {
+  const normalized = requiredText(value, field, 64).toLowerCase();
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(normalized)) {
+    fail("LIFECYCLE_RESOLVER_INPUT_INVALID", `${field} must be a UUID`, 400);
+  }
+  return normalized;
+}
+
+function assertActorMembership(membership: any | null, actorUserId: string, workspaceId: string): void {
+  if (!membership || membership.userId !== actorUserId || membership.workspaceId !== workspaceId || membership.status !== "ACTIVE" || !["workspace_owner", "workspace_admin"].includes(membership.role)) {
+    fail("MEMBERSHIP_NOT_AUTHORIZED", "an active workspace administrator is required", 403);
+  }
+}
+
+function assertProviderAttestationShape(
+  input: ProviderGoalAdoptionRequest,
+): ProviderGoalBindingAttestationRequest {
+  let request: ProviderGoalBindingAttestationRequest;
+  try {
+    request = parseProviderGoalBindingAttestationRequest(input.providerAttestationRequest);
+  } catch {
+    fail("PROVIDER_OBSERVATION_INVALID", "a signed fresh provider Goal readback is required", 400);
+  }
+  if (request.workspaceId !== input.workspaceId || request.sessionId !== input.sessionId || request.deviceId !== input.deviceId) {
+    fail("PROVIDER_OBSERVATION_INVALID", "provider proof scope does not match the adoption request", 400);
+  }
+  if (!request.providerReadback || request.providerReadback.observedState !== "ACTIVE") {
+    fail("FRESH_PROVIDER_ACTIVE_READBACK_REQUIRED", "a fresh ACTIVE provider Goal readback is required", 409);
+  }
+  if (request.providerReadback.objective !== LIFECYCLE_RESOLVER_OBJECTIVE) {
+    fail("GOAL_OBJECTIVE_MISMATCH", "provider Goal objective does not match the lifecycle resolver contract", 409);
+  }
+  if (request.providerReadback.providerGoalId !== input.providerGoalId || request.providerReadback.providerThreadId !== input.providerThreadId) {
+    fail("PROVIDER_BINDING_CONTRADICTION", "provider Goal/thread identity does not match the adoption request", 409);
+  }
+  return request;
+}
+
+const REPLAY_PROOF_CLOCK_WINDOW_MS = 5 * 60_000;
+
+function adoptionRequestDigest(input: ProviderGoalAdoptionRequest, providerAttestationRequest: ProviderGoalBindingAttestationRequest): string {
+  return sha256({
+    organizationId: input.organizationId,
+    workspaceId: input.workspaceId,
+    planloopGoalRef: input.planloopGoalRef,
+    providerGoalId: input.providerGoalId,
+    providerThreadId: input.providerThreadId,
+    sessionId: input.sessionId,
+    deviceId: input.deviceId,
+    membershipId: input.membershipId,
+    repositoryId: input.repositoryId,
+    expectedAuthorityRevision: input.expectedAuthorityRevision,
+    canonicalRemoteIdentity: input.canonicalRemoteIdentity,
+    branch: input.branch,
+    inheritedHead: input.inheritedHead,
+    inheritedStatusDigest: input.inheritedStatusDigest,
+    continuationCandidateDigest: input.continuationCandidateDigest,
+    providerAttestationRequest,
+  });
+}
+
+function assertReplayProof(request: ProviderGoalBindingAttestationRequest, row: any, device: any, now: number): void {
+  const proofIssuedAtMs = Date.parse(request.issuedAt);
+  if (!Number.isFinite(proofIssuedAtMs) || proofIssuedAtMs > now || now - proofIssuedAtMs > REPLAY_PROOF_CLOCK_WINDOW_MS) {
+    fail("STALE_DEVICE_PROOF", "the replayed device proof is outside the bounded clock window", 401);
+  }
+  const { deviceKeySignature: _deviceKeySignature, ...unsignedRequest } = request;
+  const canonicalBytes = canonicalProviderGoalBindingAttestationRequestBytes(unsignedRequest);
+  try {
+    const signature = Buffer.from(request.deviceKeySignature, "base64url");
+    const publicKey = createPublicKey(device.publicKeyPem);
+    if (
+      publicKey.asymmetricKeyType !== "ed25519" ||
+      signature.length !== 64 ||
+      signature.toString("base64url") !== request.deviceKeySignature ||
+      !verifySignature(null, Buffer.from(canonicalBytes), publicKey, signature)
+    ) {
+      fail("INVALID_DEVICE_PROOF", "the replayed device proof signature is invalid", 401);
+    }
+  } catch (error) {
+    if (error instanceof CloudDomainError) throw error;
+    fail("INVALID_DEVICE_PROOF", "the replayed device proof signature is invalid", 401);
+  }
+  const proofDigest = createHash("sha256").update(canonicalBytes).digest("hex");
+  if (row.proofRequestId !== request.requestId || row.deviceProofDigest !== proofDigest) {
+    fail("PROVIDER_EVIDENCE_REPLAY_CONFLICT", "the replay request does not match the original signed adoption proof");
+  }
+}
+
+function assertReplayEvidence(request: ProviderGoalBindingAttestationRequest, row: any): void {
+  const readback = request.providerReadback;
+  if (!readback) fail("PROVIDER_EVIDENCE_REPLAY_CONFLICT", "a replay requires the original ACTIVE provider readback");
+  const { providerEvidenceDigest: _providerEvidenceDigest, ...canonicalReadback } = readback;
+  if (digestProviderGoalReadback(canonicalReadback) !== readback.providerEvidenceDigest) {
+    fail("PROVIDER_OBSERVATION_INVALID", "provider evidence digest does not match canonical metadata", 400);
+  }
+  if (
+    row.providerEvidenceDigest !== readback.providerEvidenceDigest ||
+    row.providerGoalId !== readback.providerGoalId ||
+    row.providerThreadId !== readback.providerThreadId ||
+    row.objective !== readback.objective ||
+    new Date(row.observedAt).toISOString() !== readback.observedAt ||
+    row.observedState !== "ACTIVE" ||
+    readback.observedState !== "ACTIVE"
+  ) {
+    fail("PROVIDER_EVIDENCE_REPLAY_CONFLICT", "provider evidence digest was reused with different canonical metadata");
+  }
+}
+
+function replayReadback(
+  row: any,
+  candidateDigest: string,
+): ProviderGoalAdoptionReadback {
+  const attestation = parseProviderGoalBindingAttestationReadback({
+    classification: "VALID",
+    continueSameGoal: true,
+    attestation: {
+      attestationId: row.id,
+      organizationId: row.organizationId,
+      workspaceId: row.workspaceId,
+      goalId: row.goalId,
+      goalRepoBindingId: row.goalRepoBindingId,
+      providerThreadBindingId: row.providerThreadBindingId,
+      sessionId: row.sessionId,
+      deviceId: row.deviceId,
+      membershipId: row.membershipId,
+      repositoryId: row.repositoryId,
+      goalVersionId: row.goalVersionId,
+      goalVersion: row.goalVersion,
+      goalContractDigest: row.goalContractDigest,
+      providerGoalId: row.providerGoalId,
+      providerThreadId: row.providerThreadId,
+      objective: row.objective,
+      observedState: "ACTIVE",
+      observedAt: new Date(row.observedAt).toISOString(),
+      expiresAt: new Date(row.expiresAt).toISOString(),
+      providerEvidenceDigest: row.providerEvidenceDigest,
+      canonicalRemoteIdentity: row.canonicalRemoteIdentity,
+      branch: row.branch,
+      inheritedHead: row.inheritedHead,
+      inheritedStatusDigest: row.inheritedStatusDigest,
+      authorityRevision: row.authorityRevision,
+      deviceRepositoryLocationId: row.deviceRepositoryLocationId,
+      deviceRepositoryLocationRevision: row.deviceRepositoryLocationRevision,
+      deviceRepositoryPathDigest: row.deviceRepositoryPathDigest,
+      deviceRepositoryObservedAt: new Date(row.deviceRepositoryObservedAt).toISOString(),
+      provenanceKind: row.provenanceKind,
+      proofRequestId: row.proofRequestId,
+      proofIssuedAt: new Date(row.proofIssuedAt).toISOString(),
+      deviceProofDigest: row.deviceProofDigest,
+      attestedByUserId: row.attestedByUserId,
+      createdAt: new Date(row.createdAt).toISOString(),
+    },
+  });
+  return {
+    classification: "PROVIDER_GOAL_ADOPTED",
+    goalId: row.goalId,
+    goalVersionId: row.goalVersionId,
+    goalVersion: row.goalVersion,
+    goalRepoBindingId: row.goalRepoBindingId,
+    providerThreadBindingId: row.providerThreadBindingId,
+    sessionId: row.sessionId,
+    providerGoalId: row.providerGoalId,
+    providerThreadId: row.providerThreadId,
+    authorityRevision: row.authorityRevision,
+    continuationCandidateDigest: candidateDigest,
+    attestation,
+  };
+}
+
+async function lockScope(tx: Tx, organizationId: string, workspaceId: string): Promise<{ organization: any; workspace: any }> {
+  await tx.$queryRaw`SELECT "id" FROM "Organization" WHERE "id" = ${organizationId}::uuid FOR UPDATE`;
+  await tx.$queryRaw`SELECT "id" FROM "Workspace" WHERE "id" = ${workspaceId}::uuid AND "organizationId" = ${organizationId}::uuid FOR UPDATE`;
+  const organization = await tx.organization.findUnique({ where: { id: organizationId } });
+  const workspace = await tx.workspace.findUnique({ where: { id: workspaceId } });
+  if (!organization?.active || !workspace?.active || workspace.organizationId !== organizationId) {
+    fail("WORKSPACE_AUTHORITY_INVALID", "organization and workspace authority must be active", 403);
+  }
+  return { organization, workspace };
+}
+
+async function adoptOnTransaction(
+  tx: Tx,
+  actorUserId: string,
+  input: ProviderGoalAdoptionRequest,
+): Promise<ProviderGoalAdoptionReadback> {
+  const organizationId = assertUuid(input.organizationId, "organizationId");
+  const workspaceId = assertUuid(input.workspaceId, "workspaceId");
+  const planloopGoalRef = requiredText(input.planloopGoalRef, "planloopGoalRef", 256);
+  const providerGoalId = requiredText(input.providerGoalId, "providerGoalId", 256);
+  const providerThreadId = requiredText(input.providerThreadId, "providerThreadId", 512);
+  const sessionId = assertUuid(input.sessionId, "sessionId");
+  const deviceId = assertUuid(input.deviceId, "deviceId");
+  const membershipId = assertUuid(input.membershipId, "membershipId");
+  const repositoryId = assertUuid(input.repositoryId, "repositoryId");
+  const canonicalRemoteIdentity = requiredText(input.canonicalRemoteIdentity, "canonicalRemoteIdentity", 2048);
+  const branch = requiredText(input.branch, "branch", 255);
+  const inheritedHead = requiredText(input.inheritedHead, "inheritedHead", 256);
+  const inheritedStatusDigest = assertDigest(input.inheritedStatusDigest, "inheritedStatusDigest");
+  const continuationCandidateDigest = assertDigest(input.continuationCandidateDigest, "continuationCandidateDigest");
+  if (continuationCandidateDigest !== FROZEN_SUBJECT_HASH_CANDIDATE_DIGEST) {
+    fail("FROZEN_CANDIDATE_MISMATCH", "the lifecycle continuation candidate does not match the PM-accepted immutable candidate", 409);
+  }
+  if (!Number.isInteger(input.expectedAuthorityRevision) || input.expectedAuthorityRevision < 1) {
+    fail("LIFECYCLE_RESOLVER_INPUT_INVALID", "expectedAuthorityRevision is invalid", 400);
+  }
+
+  const providerAttestationRequest = assertProviderAttestationShape({ ...input, organizationId, workspaceId, sessionId, deviceId, providerGoalId, providerThreadId });
+  const providerReadback = providerAttestationRequest.providerReadback!;
+  const now = Date.now();
+  const requestDigest = adoptionRequestDigest({ ...input, organizationId, workspaceId, planloopGoalRef, providerGoalId, providerThreadId, sessionId, deviceId, membershipId, repositoryId, canonicalRemoteIdentity, branch, inheritedHead, inheritedStatusDigest, continuationCandidateDigest }, providerAttestationRequest);
+
+  await lockScope(tx, organizationId, workspaceId);
+  const initialGoal = await tx.goal.findUnique({ where: { planloopGoalRef } });
+  const adoptedCandidate = initialGoal
+    ? null
+    : await tx.goal.findUnique({ where: { codexGoalId: providerGoalId } });
+  await tx.$queryRaw`SELECT "id" FROM "ControlSession" WHERE "id" = ${sessionId}::uuid AND "organizationId" = ${organizationId}::uuid AND "workspaceId" = ${workspaceId}::uuid FOR UPDATE`;
+  const session = await tx.controlSession.findUnique({ where: { id: sessionId } });
+  if (!session || session.organizationId !== organizationId || session.workspaceId !== workspaceId || session.status !== "ACTIVE") {
+    fail("SESSION_NOT_ACTIVE", "the control session is not active in the requested scope", 409);
+  }
+  if (session.deviceId !== deviceId || session.membershipId !== membershipId) {
+    fail("STALE_AUTHORITY_REVISION", "the current session authority does not match the adoption request", 409);
+  }
+
+  await tx.$queryRaw`SELECT "id" FROM "Membership" WHERE "id" = ${membershipId}::uuid AND "workspaceId" = ${workspaceId}::uuid FOR UPDATE`;
+  const membership = await tx.membership.findUnique({ where: { id_workspaceId: { id: membershipId, workspaceId } } });
+  assertActorMembership(membership, actorUserId, workspaceId);
+  const device = await tx.device.findUnique({ where: { id: deviceId } });
+  if (!device || device.organizationId !== organizationId || device.workspaceId !== workspaceId || device.membershipId !== membershipId || device.status !== "ACTIVE" || !device.desktopLeaseExpiresAt || new Date(device.desktopLeaseExpiresAt).getTime() <= now) {
+    fail("DESKTOP_LEASE_REQUIRED", "an active device lease is required", 409);
+  }
+  const repository = await tx.logicalRepository.findUnique({ where: { id: repositoryId } });
+  if (!repository || repository.organizationId !== organizationId || repository.workspaceId !== workspaceId || repository.status !== "ACTIVE" || repository.normalizedRemoteIdentity !== canonicalRemoteIdentity || repository.defaultBranch !== branch) {
+    fail("REPOSITORY_AUTHORITY_INVALID", "repository identity is not active or does not match the adoption request", 403);
+  }
+  const assignment = await tx.membershipRepositoryAssignment.findUnique({ where: { membershipId_repositoryId: { membershipId, repositoryId } } });
+  if (!assignment || assignment.workspaceId !== workspaceId) fail("REPOSITORY_ASSIGNMENT_REQUIRED", "the active membership is not assigned to the repository", 403);
+  const location = await tx.deviceRepositoryLocation.findUnique({ where: { deviceId_repositoryId: { deviceId, repositoryId } } });
+  if (!location || location.organizationId !== organizationId || location.workspaceId !== workspaceId || location.membershipId !== membershipId) {
+    fail("REPOSITORY_AUTHORITY_INVALID", "the device has no authoritative repository location", 403);
+  }
+
+  const goalLockId = initialGoal?.id ?? adoptedCandidate?.id;
+  if (goalLockId) {
+    await tx.$queryRaw`SELECT "id" FROM "Goal" WHERE "id" = ${goalLockId}::uuid FOR UPDATE`;
+  } else {
+    await tx.$queryRaw`SELECT "id" FROM "Goal" WHERE "planloopGoalRef" = ${planloopGoalRef} FOR UPDATE`;
+  }
+  // Re-read after the row lock. The first lookup is only a candidate lookup;
+  // using it after FOR UPDATE could adopt a stale placeholder during a
+  // concurrent terminalization or successor transition.
+  const goal = goalLockId
+    ? await tx.goal.findUnique({ where: { id: goalLockId } })
+    : await tx.goal.findUnique({ where: { planloopGoalRef } });
+  if (!goal || goal.organizationId !== organizationId || goal.workspaceId !== workspaceId) {
+    fail("LIFECYCLE_RESOLVER_GOAL_NOT_FOUND", "the non-provider PlanLoop Goal placeholder was not found", 404);
+  }
+  if (goal.status !== "ACTIVE" || goal.runtimeDisposition) fail("GOAL_TERMINAL", "a terminal Goal cannot be adopted", 409);
+  const replayMode = goal.planloopGoalRef === null && goal.codexGoalId === providerGoalId;
+  if (!replayMode && goal.planloopGoalRef !== planloopGoalRef) {
+    fail("LIFECYCLE_RESOLVER_GOAL_NOT_FOUND", "the non-provider PlanLoop Goal placeholder was not found", 404);
+  }
+  if (goal.codexGoalId && goal.codexGoalId !== providerGoalId) fail("PROVIDER_GOAL_ID_CONFLICT", "the placeholder Goal is already bound to a different provider Goal", 409);
+
+  await tx.$queryRaw`SELECT "id" FROM "GoalRepoBinding" WHERE "goalId" = ${goal.id}::uuid AND "sessionId" = ${sessionId}::uuid ORDER BY "boundAt" DESC FOR UPDATE`;
+  const binding = await tx.goalRepoBinding.findFirst({ where: { goalId: goal.id, organizationId, workspaceId, sessionId, repositoryId }, orderBy: { boundAt: "desc" } });
+  const expectedBindingRevision = replayMode ? input.expectedAuthorityRevision + 1 : input.expectedAuthorityRevision;
+  const expectedBindingRef = replayMode ? providerGoalId : planloopGoalRef;
+  if (!binding || binding.authorityRevision !== expectedBindingRevision || binding.legacyActiveGoalRef !== expectedBindingRef) {
+    fail("GOAL_REPOSITORY_BINDING_REQUIRED", "the placeholder Goal repository binding is missing or stale", 409);
+  }
+  const goalVersion = await tx.goalVersion.findUnique({ where: { id: binding.goalVersionId } });
+  if (!goalVersion || goalVersion.goalId !== goal.id || goalVersion.organizationId !== organizationId || goalVersion.workspaceId !== workspaceId || goalVersion.status !== "ACTIVE" || goalVersion.version !== binding.goalVersion) {
+    fail("GOAL_VERSION_AUTHORITY_INVALID", "an ACTIVE GoalVersion is required for provider adoption", 409);
+  }
+  const contractPayload = goalVersion.contractPayload;
+  if (!contractPayload || typeof contractPayload !== "object" || Array.isArray(contractPayload) || (contractPayload as Record<string, unknown>).objective !== LIFECYCLE_RESOLVER_OBJECTIVE) {
+    fail("GOAL_OBJECTIVE_MISMATCH", "GoalVersion contract objective does not match the lifecycle resolver contract", 409);
+  }
+
+  if (!replayMode && session.authorityRevision !== input.expectedAuthorityRevision) {
+    fail("STALE_AUTHORITY_REVISION", "the current session authority does not match the adoption request", 409);
+  }
+  if (replayMode && (session.authorityRevision !== binding.authorityRevision || session.activeGoalRef !== providerGoalId || session.currentGoalRepoBindingId !== binding.id)) {
+    fail("ATTESTATION_STALE", "the persisted provider adoption is no longer the current session authority", 409);
+  }
+
+  const existingGoal = await tx.goal.findUnique({ where: { codexGoalId: providerGoalId } });
+  if (existingGoal && existingGoal.id !== goal.id) fail("PROVIDER_GOAL_ID_CONFLICT", "the provider Goal identity is already bound to another Goal", 409);
+  await tx.$queryRaw`SELECT "id" FROM "ProviderThreadBinding" WHERE "providerGoalId" = ${providerGoalId} OR "providerThreadId" = ${providerThreadId} ORDER BY "id" ASC FOR UPDATE`;
+  const existingThread = await tx.providerThreadBinding.findFirst({ where: { OR: [{ providerGoalId }, { providerThreadId }] } });
+  if (existingThread && (existingThread.goalId !== goal.id || existingThread.providerGoalId !== providerGoalId || existingThread.providerThreadId !== providerThreadId || !existingThread.reusable || existingThread.terminalDisposition || existingThread.terminalAt)) {
+    fail("PROVIDER_THREAD_NOT_REUSABLE", "the provider Goal/thread identity is already bound or terminal", 409);
+  }
+
+  if (replayMode) {
+    const replay = await tx.providerGoalBindingAttestation.findUnique({ where: { goalRepoBindingId_providerEvidenceDigest: { goalRepoBindingId: binding.id, providerEvidenceDigest: providerReadback.providerEvidenceDigest } } });
+    if (!replay) fail("PROVIDER_GOAL_ADOPTION_ALREADY_APPLIED", "the provider Goal was already adopted with different evidence", 409);
+    if (
+      !existingThread ||
+      replay.providerThreadBindingId !== existingThread.id ||
+      replay.goalId !== goal.id ||
+      replay.goalRepoBindingId !== binding.id ||
+      replay.sessionId !== sessionId ||
+      replay.deviceId !== deviceId ||
+      replay.membershipId !== membershipId ||
+      replay.repositoryId !== repositoryId ||
+      replay.goalVersionId !== goalVersion.id ||
+      replay.goalVersion !== goalVersion.version ||
+      replay.goalContractDigest !== goalVersion.contractDigest ||
+      replay.providerGoalId !== providerGoalId ||
+      replay.providerThreadId !== providerThreadId ||
+      replay.canonicalRemoteIdentity !== canonicalRemoteIdentity ||
+      replay.branch !== branch ||
+      replay.inheritedHead !== inheritedHead ||
+      replay.inheritedStatusDigest !== inheritedStatusDigest ||
+      replay.authorityRevision !== binding.authorityRevision ||
+      replay.authorityRevision !== input.expectedAuthorityRevision + 1 ||
+      replay.deviceRepositoryLocationId !== location.id ||
+      replay.deviceRepositoryLocationRevision !== location.locationRevision ||
+      replay.deviceRepositoryPathDigest !== location.canonicalRepoPathHash ||
+      new Date(replay.deviceRepositoryObservedAt).getTime() !== new Date(location.observedAt).getTime() ||
+      replay.provenanceKind !== PROVIDER_GOAL_BINDING_ATTESTATION_PROVENANCE ||
+      replay.attestedByUserId !== actorUserId ||
+      session.currentGoalRepoBindingId !== binding.id ||
+      session.currentGoalRepoBindingOrganizationId !== organizationId ||
+      session.currentGoalRepoBindingWorkspaceId !== workspaceId ||
+      session.authorityRevision !== binding.authorityRevision ||
+      session.activeGoalRef !== providerGoalId ||
+      session.deviceId !== deviceId ||
+      session.membershipId !== membershipId ||
+      session.repositoryId !== repositoryId
+    ) {
+      fail("PROVIDER_EVIDENCE_REPLAY_CONFLICT", "the replay request does not match the persisted provider adoption authority");
+    }
+    // Recompute the provider evidence digest before consulting the persisted
+    // request digest. This guarantees a reused digest cannot smuggle altered
+    // provider metadata through the replay path, even when the request shape
+    // is otherwise valid.
+    assertReplayEvidence(providerAttestationRequest, replay);
+    assertReplayProof(providerAttestationRequest, replay, device, now);
+    const adoptionAudit = tx.auditEvent.findFirst
+      ? await tx.auditEvent.findFirst({ where: { action: "PROVIDER_GOAL_ADOPTED", resourceId: goal.id, organizationId }, orderBy: { createdAt: "desc" } })
+      : null;
+    const storedRequestDigest = adoptionAudit?.metadata && typeof adoptionAudit.metadata === "object" && !Array.isArray(adoptionAudit.metadata)
+      ? (adoptionAudit.metadata as Record<string, unknown>).adoptionRequestDigest
+      : null;
+    if (storedRequestDigest !== requestDigest) {
+      fail("PROVIDER_EVIDENCE_REPLAY_CONFLICT", "the replay request differs from the original adoption request");
+    }
+    if (new Date(replay.expiresAt).getTime() <= now) fail("FRESH_PROVIDER_ACTIVE_READBACK_REQUIRED", "the persisted provider attestation has expired and requires a fresh provider readback");
+    return replayReadback(replay, continuationCandidateDigest);
+  }
+
+  if (!goal.codexGoalId) {
+    await tx.goal.update({ where: { id: goal.id }, data: { codexGoalId: providerGoalId, planloopGoalRef: null } });
+  }
+  const nextAuthorityRevision = input.expectedAuthorityRevision + 1;
+  await tx.goalRepoBinding.update({ where: { id: binding.id }, data: { legacyActiveGoalRef: providerGoalId, authorityRevision: nextAuthorityRevision, inheritedHead, inheritedStatusDigest } });
+  await tx.controlSession.update({ where: { id: sessionId }, data: { activeGoalRef: providerGoalId, currentGoalRepoBindingId: binding.id, currentGoalRepoBindingOrganizationId: organizationId, currentGoalRepoBindingWorkspaceId: workspaceId, repositoryId, authorityRevision: nextAuthorityRevision } });
+  const thread = existingThread ?? await tx.providerThreadBinding.create({ data: { id: randomUUID(), organizationId, workspaceId, goalId: goal.id, providerGoalId, providerThreadId, reusable: true, actorUserId } });
+  const adoptedBinding = { ...binding, legacyActiveGoalRef: providerGoalId, authorityRevision: nextAuthorityRevision, inheritedHead, inheritedStatusDigest };
+
+  // The attestation helper reads the just-updated authority rows from this
+  // transaction, so the provider identity, binding, session revision, and
+  // device proof either commit together or none of them do.
+  const attestation = await attestProviderGoalBindingInTransaction(tx, actorUserId, providerAttestationRequest, now);
+  await tx.auditEvent.create({
+    data: {
+      organizationId,
+      actorUserId,
+      action: "PROVIDER_GOAL_ADOPTED",
+      resourceType: "GOAL",
+      resourceId: goal.id,
+      metadata: {
+        classification: "PROVIDER_GOAL_ADOPTED",
+        planloopGoalRef,
+        providerGoalId,
+        providerThreadId,
+        goalRepoBindingId: binding.id,
+        providerThreadBindingId: thread.id,
+        authorityRevisionBefore: input.expectedAuthorityRevision,
+        authorityRevisionAfter: nextAuthorityRevision,
+        continuationCandidateDigest,
+        providerEvidenceDigest: providerReadback.providerEvidenceDigest,
+        requestDigest: sha256({ planloopGoalRef, providerGoalId, providerThreadId, sessionId, repositoryId, continuationCandidateDigest }),
+        adoptionRequestDigest: requestDigest,
+      },
+    },
+  });
+
+  return {
+    classification: "PROVIDER_GOAL_ADOPTED",
+    goalId: goal.id,
+    goalVersionId: goalVersion.id,
+    goalVersion: goalVersion.version,
+    goalRepoBindingId: adoptedBinding.id,
+    providerThreadBindingId: thread.id,
+    sessionId,
+    providerGoalId,
+    providerThreadId,
+    authorityRevision: nextAuthorityRevision,
+    continuationCandidateDigest,
+    attestation: attestation.readback,
+  };
+}
+
+export async function adoptProviderGoal(
+  prisma: PrismaClient,
+  actorUserId: string,
+  input: ProviderGoalAdoptionRequest,
+): Promise<ProviderGoalAdoptionReadback> {
+  const normalizedActor = assertUuid(actorUserId, "actorUserId");
+  if (!input || typeof input !== "object") fail("LIFECYCLE_RESOLVER_INPUT_INVALID", "adoption request is invalid", 400);
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      return await (prisma as Db).$transaction((tx: Tx) => adoptOnTransaction(tx, normalizedActor, input), { isolationLevel: "Serializable" });
+    } catch (error) {
+      const code = (error as { code?: unknown } | null)?.code;
+      if ((code !== "P2002" && code !== "P2034") || attempt === 2) throw error;
+    }
+  }
+  throw new CloudDomainError("LIFECYCLE_RESOLVER_CONCURRENCY_CONFLICT", "provider Goal adoption could not be serialized", 409);
+}

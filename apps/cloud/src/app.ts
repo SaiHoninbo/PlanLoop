@@ -7,6 +7,7 @@ import type { PrismaClient } from "@prisma/client";
 import { bindGoalRepository, createGoalVersion, getCurrentGoalRepositoryBinding, transitionGoalVersion } from "./goalBindingService.js";
 import { createGoalSuccessor, getGoalLifecycle, readGoalLifecycleByProviderIdentity, terminalizeBlockedGoal } from "./goalService.js";
 import { attestProviderGoalBinding } from "./providerGoalBindingAttestationService.js";
+import { adoptProviderGoal } from "./lifecycleResolverService.js";
 import { validateCloudAccessToken, validateCloudflareAccessAssertion, type ProviderCandidateStore, type ValidatedCloudIdentity } from "./providerBinding.js";
 import { approveEnrollmentRequest, requestDeviceEnrollment, recordHeartbeat, type DeviceStore } from "./deviceService.js";
 import { issueAuthoritySnapshot, type AuthoritySnapshotStore } from "./authoritySnapshotService.js";
@@ -95,6 +96,24 @@ const orphanedGoalRecoveryQuerySchema = z.object({
 const goalTerminalizationSchema = z.object({ workspaceId: uuid, sessionId: uuid, deviceId: uuid, membershipId: uuid, repositoryId: uuid, expectedAuthorityRevision: z.number().int().positive(), expectedHead: z.string().trim().min(1), providerGoalId: z.string().trim().min(1), providerThreadId: z.string().trim().min(1), providerState: z.literal("BLOCKED"), reason: z.string().trim().min(1), idempotencyKey: z.string().trim().min(1) }).strict();
 const goalSuccessorSchema = z.object({ workspaceId: uuid, predecessorProviderGoalId: z.string().trim().min(1), predecessorProviderThreadId: z.string().trim().min(1), successorProviderGoalId: z.string().trim().min(1), successorProviderThreadId: z.string().trim().min(1), successorProviderState: z.literal("ACTIVE"), reason: z.string().trim().min(1), idempotencyKey: z.string().trim().min(1) }).strict();
 const genesisAdmissionSchema = z.object({ operationId: uuid, organizationId: uuid, workspaceId: uuid, repositoryId: uuid, sessionId: uuid, deviceId: uuid, membershipId: uuid, goalId: uuid.optional(), goalVersionId: uuid.optional(), goalVersion: z.number().int().positive().optional(), goalContractDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(), goalContractPayload: z.unknown().optional(), goalContractSchemaVersion: z.number().int().positive().optional(), goalRef: z.string().trim().min(1).max(256).optional(), goalRepoBindingId: uuid.optional(), expectedAuthorityRevision: z.number().int().positive(), canonicalRemoteIdentity: z.string().trim().min(1).max(2048), branch: z.string().trim().min(1).max(255), inheritedHead: z.string().trim().min(1).max(256), inheritedStatusDigest: z.string().regex(/^[a-f0-9]{64}$/), providerGoalId: z.string().trim().min(1).max(256).optional(), providerThreadId: z.string().trim().min(1).max(512).optional(), providerThreadBindingId: uuid.optional(), providerAttestationId: uuid.optional(), providerEvidenceDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(), deviceRepositoryLocationId: uuid, deviceRepositoryLocationRevision: z.number().int().positive(), deviceRepositoryPathDigest: z.string().regex(/^[a-f0-9]{64}$/), deviceRepositoryObservedAt: z.string().datetime({ offset: true }), proofRequestId: uuid, proofNonce: z.string().regex(/^[A-Za-z0-9_-]{8,256}$/), proofIssuedAt: z.string().datetime({ offset: true }), deviceProofDigest: z.string().regex(/^[a-f0-9]{64}$/), deviceKeySignature: z.string().regex(/^[A-Za-z0-9_-]{80,128}$/).optional(), requestDigest: z.string().regex(/^[a-f0-9]{64}$/).optional() }).strict();
+const providerGoalAdoptionSchema = z.object({
+  organizationId: uuid,
+  workspaceId: uuid,
+  planloopGoalRef: z.string().trim().min(1).max(256),
+  providerGoalId: z.string().trim().min(1).max(256),
+  providerThreadId: z.string().trim().min(1).max(512),
+  sessionId: uuid,
+  deviceId: uuid,
+  membershipId: uuid,
+  repositoryId: uuid,
+  expectedAuthorityRevision: z.number().int().positive(),
+  canonicalRemoteIdentity: z.string().trim().min(1).max(2048),
+  branch: z.string().trim().min(1).max(255),
+  inheritedHead: z.string().trim().min(1).max(256),
+  inheritedStatusDigest: z.string().regex(/^[a-f0-9]{64}$/i),
+  continuationCandidateDigest: z.string().regex(/^[a-f0-9]{64}$/i),
+  providerAttestationRequest: z.unknown(),
+}).strict();
 const repositoryDeclarationSchema = z.object({
   organizationId: uuid,
   workspaceId: uuid,
@@ -982,6 +1001,24 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       return reply.code(result.created ? 201 : 200).send(result);
     } catch (error) {
       const domain = asCloudError(error, "GENESIS_ADMISSION_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post("/v1/lifecycle/resolver/provider-adoption", async (request, reply) => {
+    try {
+      if (!dependencies.goalBindingPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "lifecycle resolver persistence is not configured", 503);
+      const body = providerGoalAdoptionSchema.parse(request.body);
+      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      if (identity.organizationId !== body.organizationId) throw new CloudDomainError("ORGANIZATION_MISMATCH", "human identity is not in the requested organization", 403);
+      const membership = await dependencies.resolveMembership(identity, body.workspaceId);
+      if (!membership.membershipActive || !membership.userId || membership.membershipId !== body.membershipId || !["workspace_owner", "workspace_admin"].includes(membership.role)) {
+        throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
+      }
+      const result = await adoptProviderGoal(dependencies.goalBindingPrisma, membership.userId, body);
+      return reply.code(201).send(result);
+    } catch (error) {
+      const domain = asCloudError(error, "LIFECYCLE_RESOLVER_ADOPTION_REJECTED", 400);
       return reply.code(domain.httpStatus).send({ error: domain.code });
     }
   });
