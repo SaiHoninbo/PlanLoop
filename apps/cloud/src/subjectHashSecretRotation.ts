@@ -26,6 +26,10 @@ export interface SubjectHashSecretRotationContext {
 export interface SubjectHashSecretRotationPlan {
   readonly version: 1;
   readonly operationId: string;
+  readonly organizationId: string;
+  readonly workspaceId: string;
+  readonly actorRef: string;
+  readonly configRevision: string;
   readonly scopeDigest: string;
   readonly planDigest: string;
   readonly rehashPlanDigest: string;
@@ -42,6 +46,7 @@ export interface SubjectHashSecretRotationPlan {
 }
 
 export interface SubjectHashSecretRotationAdmission {
+  mode: SubjectHashRehashRunMode;
   admissionRef: string;
   approvalRef: string;
   capabilityRef: string;
@@ -111,8 +116,8 @@ export class SubjectHashSecretRotationError extends Error {
 function digest(value: unknown): string { return createHash("sha256").update(JSON.stringify(value), "utf8").digest("hex"); }
 function ref(value: string): string { if (typeof value !== "string" || !REF.test(value)) throw new SubjectHashSecretRotationError("ROTATION_INVALID_SCOPE"); return value; }
 function fingerprint(value: string): string { if (typeof value !== "string" || !DIGEST.test(value)) throw new SubjectHashSecretRotationError("ROTATION_INVALID_SCOPE"); return value.toLowerCase(); }
-function rotationPlanDigest(input: Pick<SubjectHashSecretRotationPlan, "operationId" | "scopeDigest" | "rehashPlanDigest" | "targetSetDigest" | "targetInventoryRef" | "targetInventoryDigest" | "currentSecretVersion" | "nextSecretVersion" | "currentSecretFingerprint" | "nextSecretFingerprint">): string {
-  return digest({ version: 1, operationId: input.operationId, scopeDigest: input.scopeDigest, rehashPlanDigest: input.rehashPlanDigest, targetSetDigest: input.targetSetDigest, targetInventoryRef: input.targetInventoryRef, targetInventoryDigest: input.targetInventoryDigest, currentSecretVersion: input.currentSecretVersion, nextSecretVersion: input.nextSecretVersion, currentSecretFingerprint: input.currentSecretFingerprint, nextSecretFingerprint: input.nextSecretFingerprint });
+function rotationPlanDigest(input: Pick<SubjectHashSecretRotationPlan, "operationId" | "organizationId" | "workspaceId" | "actorRef" | "configRevision" | "scopeDigest" | "rehashPlanDigest" | "targetSetDigest" | "targetInventoryRef" | "targetInventoryDigest" | "currentSecretVersion" | "nextSecretVersion" | "currentSecretFingerprint" | "nextSecretFingerprint">): string {
+  return digest({ version: 1, operationId: input.operationId, organizationId: input.organizationId, workspaceId: input.workspaceId, actorRef: input.actorRef, configRevision: input.configRevision, scopeDigest: input.scopeDigest, rehashPlanDigest: input.rehashPlanDigest, targetSetDigest: input.targetSetDigest, targetInventoryRef: input.targetInventoryRef, targetInventoryDigest: input.targetInventoryDigest, currentSecretVersion: input.currentSecretVersion, nextSecretVersion: input.nextSecretVersion, currentSecretFingerprint: input.currentSecretFingerprint, nextSecretFingerprint: input.nextSecretFingerprint });
 }
 function validateContext(input: SubjectHashSecretRotationContext): Required<SubjectHashSecretRotationContext> {
   if (!OPERATION_ID.test(input.operationId)) throw new SubjectHashSecretRotationError("ROTATION_INVALID_SCOPE");
@@ -130,20 +135,20 @@ export class SubjectHashSecretRotationCoordinator {
   async run(input: SubjectHashSecretRotationContext, targets: readonly SubjectHashRehashRunnerTarget[], frozenPlan?: SubjectHashSecretRotationPlan, approval?: SubjectHashRehashExecutionApproval): Promise<SubjectHashSecretRotationResult> {
     const context = validateContext(input), mode = context.mode;
     if (mode === "DRY_RUN") {
-      if (frozenPlan && (frozenPlan.operationId !== context.operationId || frozenPlan.targetInventoryDigest !== context.targetInventoryDigest || frozenPlan.currentSecretVersion !== context.currentSecretVersion || frozenPlan.nextSecretVersion !== context.nextSecretVersion || frozenPlan.currentSecretFingerprint !== context.currentSecretFingerprint || frozenPlan.nextSecretFingerprint !== context.nextSecretFingerprint || rotationPlanDigest(frozenPlan) !== frozenPlan.planDigest)) {
+      if (frozenPlan && (frozenPlan.operationId !== context.operationId || frozenPlan.organizationId !== context.organizationId || frozenPlan.workspaceId !== context.workspaceId || frozenPlan.actorRef !== context.actorRef || frozenPlan.configRevision !== context.configRevision || frozenPlan.targetInventoryDigest !== context.targetInventoryDigest || frozenPlan.currentSecretVersion !== context.currentSecretVersion || frozenPlan.nextSecretVersion !== context.nextSecretVersion || frozenPlan.currentSecretFingerprint !== context.currentSecretFingerprint || frozenPlan.nextSecretFingerprint !== context.nextSecretFingerprint || rotationPlanDigest(frozenPlan) !== frozenPlan.planDigest)) {
         throw new SubjectHashSecretRotationError("ROTATION_PLAN_MISMATCH");
       }
       const rehash = await this.runner.run(runnerContext(context), targets);
-      const planWithoutDigest = { version: 1 as const, operationId: context.operationId, scopeDigest: rehash.preview.scopeDigest, rehashPlanDigest: rehash.preview.planDigest, targetSetDigest: rehash.preview.targetSetDigest, targetInventoryRef: context.targetInventoryRef, targetInventoryDigest: context.targetInventoryDigest, currentSecretVersion: context.currentSecretVersion, nextSecretVersion: context.nextSecretVersion, currentSecretFingerprint: context.currentSecretFingerprint, nextSecretFingerprint: context.nextSecretFingerprint };
+      const planWithoutDigest = { version: 1 as const, operationId: context.operationId, organizationId: context.organizationId, workspaceId: context.workspaceId, actorRef: context.actorRef, configRevision: context.configRevision, scopeDigest: rehash.preview.scopeDigest, rehashPlanDigest: rehash.preview.planDigest, targetSetDigest: rehash.preview.targetSetDigest, targetInventoryRef: context.targetInventoryRef, targetInventoryDigest: context.targetInventoryDigest, currentSecretVersion: context.currentSecretVersion, nextSecretVersion: context.nextSecretVersion, currentSecretFingerprint: context.currentSecretFingerprint, nextSecretFingerprint: context.nextSecretFingerprint };
       const plan: SubjectHashSecretRotationPlan = { ...planWithoutDigest, planDigest: rotationPlanDigest(planWithoutDigest), createdAt: this.clock(), eligibleCount: rehash.report.eligibleCount, skippedCount: rehash.report.skippedCount };
       return { state: "PLANNED", mode, plan, rehash };
     }
     if (!frozenPlan || !approval) throw new SubjectHashSecretRotationError("ROTATION_PLAN_REQUIRED");
-    if (frozenPlan.operationId !== context.operationId || frozenPlan.targetInventoryDigest !== context.targetInventoryDigest || frozenPlan.currentSecretVersion !== context.currentSecretVersion || frozenPlan.nextSecretVersion !== context.nextSecretVersion || frozenPlan.currentSecretFingerprint !== context.currentSecretFingerprint || frozenPlan.nextSecretFingerprint !== context.nextSecretFingerprint) throw new SubjectHashSecretRotationError("ROTATION_PLAN_MISMATCH");
+    if (frozenPlan.operationId !== context.operationId || frozenPlan.organizationId !== context.organizationId || frozenPlan.workspaceId !== context.workspaceId || frozenPlan.actorRef !== context.actorRef || frozenPlan.configRevision !== context.configRevision || frozenPlan.targetInventoryDigest !== context.targetInventoryDigest || frozenPlan.currentSecretVersion !== context.currentSecretVersion || frozenPlan.nextSecretVersion !== context.nextSecretVersion || frozenPlan.currentSecretFingerprint !== context.currentSecretFingerprint || frozenPlan.nextSecretFingerprint !== context.nextSecretFingerprint) throw new SubjectHashSecretRotationError("ROTATION_PLAN_MISMATCH");
     if (rotationPlanDigest(frozenPlan) !== frozenPlan.planDigest) throw new SubjectHashSecretRotationError("ROTATION_PLAN_MISMATCH");
     if (approval.planDigest !== frozenPlan.rehashPlanDigest) throw new SubjectHashSecretRotationError("ROTATION_PLAN_MISMATCH");
     const admission = await this.control.admit({ mode, operationId: context.operationId, organizationId: context.organizationId, workspaceId: context.workspaceId, actorRef: context.actorRef, configRevision: context.configRevision, planDigest: frozenPlan.planDigest, targetInventoryRef: context.targetInventoryRef, targetInventoryDigest: context.targetInventoryDigest, currentSecretVersion: context.currentSecretVersion, nextSecretVersion: context.nextSecretVersion });
-    if (admission.operationId !== context.operationId || admission.planDigest !== frozenPlan.planDigest || admission.configRevision !== context.configRevision || approval.approvalRef !== admission.approvalRef || Date.parse(approval.expiresAt) > Date.parse(admission.expiresAt)) throw new SubjectHashSecretRotationError("ROTATION_ADMISSION_REQUIRED");
+    if (admission.mode !== mode || admission.operationId !== context.operationId || admission.planDigest !== frozenPlan.planDigest || admission.configRevision !== context.configRevision || approval.approvalRef !== admission.approvalRef || Date.parse(approval.expiresAt) > Date.parse(admission.expiresAt)) throw new SubjectHashSecretRotationError("ROTATION_ADMISSION_REQUIRED");
     ref(admission.admissionRef); ref(admission.approvalRef); ref(admission.capabilityRef); const rotationNow = Date.parse(this.clock()); if (!Number.isFinite(rotationNow) || !Number.isFinite(Date.parse(admission.expiresAt)) || Date.parse(admission.expiresAt) <= rotationNow) throw new SubjectHashSecretRotationError("ROTATION_ADMISSION_REQUIRED");
     const rehash = await this.runner.run({ ...runnerContext(context), expectedApprovalRef: admission.approvalRef, expectedCapabilityRef: admission.capabilityRef, expectedScopeDigest: frozenPlan.scopeDigest, expectedTargetSetDigest: frozenPlan.targetSetDigest }, targets, approval);
     if (rehash.preview.scopeDigest !== frozenPlan.scopeDigest || rehash.preview.planDigest !== frozenPlan.rehashPlanDigest || rehash.preview.targetSetDigest !== frozenPlan.targetSetDigest || rehash.report.updatedCount !== frozenPlan.eligibleCount || rehash.report.skippedCount !== frozenPlan.skippedCount || rehash.report.approvalRef !== admission.approvalRef || rehash.report.capabilityRef !== admission.capabilityRef) throw new SubjectHashSecretRotationError("ROTATION_PLAN_MISMATCH");

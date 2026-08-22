@@ -113,7 +113,7 @@ export interface SubjectHashRehashExecutionCapability {
 }
 
 export interface SubjectHashRehashIdempotencyStore {
-  claim(input: { operationId: string; planDigest: string; actorRef: string; organizationId: string; workspaceId: string }): Promise<"CLAIMED" | "REPLAY" | "CONFLICT">;
+  claim(input: { operationId: string; planDigest: string; actorRef: string; organizationId: string; workspaceId: string; configRevision?: string; targetSetDigest?: string; capabilityRef?: string }): Promise<"CLAIMED" | "REPLAY" | "CONFLICT">;
   markCompleted?(input: { operationId: string; planDigest: string; organizationId: string; workspaceId: string; updatedCount: number }): Promise<void>;
   markFailed?(input: { operationId: string; planDigest: string; organizationId: string; workspaceId: string; updatedCount: number }): Promise<void>;
 }
@@ -175,6 +175,10 @@ export interface SubjectHashRehashRunnerDependencies {
       targetFingerprint: string;
       targetUserId?: string;
       expectedOldHashFingerprint?: string;
+      targetRef: string;
+      targetBindingDigest: string;
+      planDigest: string;
+      targetSetDigest: string;
     },
   ): Promise<SubjectHashRehashResult>;
   verifyTarget?(request: SubjectHashRehashRequest, input: { targetFingerprint: string; targetUserId?: string; expectedOldHashFingerprint?: string }): Promise<SubjectHashRehashPreviewResult>;
@@ -300,7 +304,7 @@ export class SubjectHashRehashRunner {
     const expectedBindings = indexes.map((index) => preview.plan.targetBindingDigests[index]).sort();
     if (!snapshot.recoverable || typeof snapshot.snapshotRef !== "string" || !snapshot.snapshotRef || /\s/.test(snapshot.snapshotRef) || snapshot.snapshotRef.length > MAX_REF || typeof snapshot.rollbackProcedureRef !== "string" || !snapshot.rollbackProcedureRef || /\s/.test(snapshot.rollbackProcedureRef) || snapshot.rollbackProcedureRef.length > MAX_REF || prepared.length !== expected.length || prepared.some((value, index) => value !== expected[index]) || (context.requireStableBindings && (preparedBindings.length !== expectedBindings.length || preparedBindings.some((value, index) => value !== expectedBindings[index]) || typeof snapshot.recoveryMappingRef !== "string" || !snapshot.recoveryMappingRef || /\s/.test(snapshot.recoveryMappingRef) || snapshot.recoveryMappingRef.length > MAX_REF))) throw new SubjectHashRehashRunnerError("RUNNER_SNAPSHOT_REQUIRED");
     const snapshotRef = snapshot.snapshotRef, rollbackProcedureRef = snapshot.rollbackProcedureRef;
-    const claim = await this.dependencies.idempotency.claim({ operationId: context.operationId, planDigest: preview.plan.planDigest, actorRef: context.actorRef, organizationId: context.organizationId, workspaceId: context.workspaceId });
+    const claim = await this.dependencies.idempotency.claim({ operationId: context.operationId, planDigest: preview.plan.planDigest, actorRef: context.actorRef, organizationId: context.organizationId, workspaceId: context.workspaceId, configRevision: context.configRevision, targetSetDigest: preview.plan.targetSetDigest, capabilityRef: capability.capabilityRef });
     if (claim !== "CLAIMED") throw new SubjectHashRehashRunnerError("RUNNER_EXECUTION_REPLAY");
     let updatedCount = 0, skippedCount = counts.skippedCount, collisionCount = counts.collisionCount, casFailureCount = counts.casFailureCount, authorityFailureCount = counts.authorityFailureCount;
     const partial = () => this.partial(context, scope, preview.plan.planDigest, counts.eligibleCount, updatedCount, skippedCount, collisionCount, casFailureCount, authorityFailureCount, snapshotRef, rollbackProcedureRef);
@@ -311,7 +315,7 @@ export class SubjectHashRehashRunner {
         const target = targets[index], binding = preview.bindings[index];
         let result: SubjectHashRehashResult;
         try {
-          result = await this.dependencies.executeTarget(target.request, { operationId: context.operationId, actorRef: context.actorRef, organizationId: context.organizationId, workspaceId: context.workspaceId, configRevision: context.configRevision, capabilityRef: capability.capabilityRef, targetFingerprint: target.targetFingerprint, ...(binding?.targetUserId || target.targetUserId ? { targetUserId: binding?.targetUserId ?? target.targetUserId } : {}), ...(binding?.expectedOldHashFingerprint || target.expectedOldHashFingerprint ? { expectedOldHashFingerprint: binding?.expectedOldHashFingerprint ?? target.expectedOldHashFingerprint } : {}) });
+          result = await this.dependencies.executeTarget(target.request, { operationId: context.operationId, actorRef: context.actorRef, organizationId: context.organizationId, workspaceId: context.workspaceId, configRevision: context.configRevision, capabilityRef: capability.capabilityRef, targetFingerprint: target.targetFingerprint, targetRef: target.targetRef, targetBindingDigest: preview.plan.targetBindingDigests[index], planDigest: preview.plan.planDigest, targetSetDigest: preview.plan.targetSetDigest, ...(binding?.targetUserId || target.targetUserId ? { targetUserId: binding?.targetUserId ?? target.targetUserId } : {}), ...(binding?.expectedOldHashFingerprint || target.expectedOldHashFingerprint ? { expectedOldHashFingerprint: binding?.expectedOldHashFingerprint ?? target.expectedOldHashFingerprint } : {}) });
         } catch (error) {
           const code = executionError(error); if (code === "RUNNER_COLLISION") collisionCount += 1; if (code === "RUNNER_CAS_FAILURE") casFailureCount += 1; if (code === "RUNNER_AUTHORITY_FAILURE") authorityFailureCount += 1; throw new SubjectHashRehashRunnerError(code, partial());
         }

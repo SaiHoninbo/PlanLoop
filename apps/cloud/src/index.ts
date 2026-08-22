@@ -10,6 +10,7 @@ export * from "./runtimeConfig.js";
 export * from "./subjectIdentity.js";
 export * from "./subjectHashRehashRunner.js";
 export * from "./subjectHashRehashProductionAdapter.js";
+export * from "./subjectHashProductionAuthority.js";
 export * from "./subjectHashSecretRotation.js";
 export * from "./prismaClient.js";
 export * from "./stores/prismaDeviceStore.js";

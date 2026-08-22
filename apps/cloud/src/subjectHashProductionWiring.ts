@@ -59,7 +59,7 @@ async function lockOperation(tx: Tx, operationId: string, kind: string): Promise
 export class PrismaSubjectHashRehashDurableStore implements SubjectHashRehashIdempotencyStore, SubjectHashRehashSnapshotSink, SubjectHashRehashAuditSink {
   constructor(private readonly prisma: Db, private readonly clock: () => string = () => new Date().toISOString()) {}
 
-  async claim(input: { operationId: string; planDigest: string; actorRef: string; organizationId: string; workspaceId: string }): Promise<"CLAIMED" | "REPLAY" | "CONFLICT"> {
+  async claim(input: { operationId: string; planDigest: string; actorRef: string; organizationId: string; workspaceId: string; configRevision?: string; targetSetDigest?: string; capabilityRef?: string }): Promise<"CLAIMED" | "REPLAY" | "CONFLICT"> {
     boundedRef(input.operationId, "operationId");
     boundedRef(input.planDigest, "planDigest");
     boundedRef(input.actorRef, "actorRef");
@@ -73,7 +73,7 @@ export class PrismaSubjectHashRehashDurableStore implements SubjectHashRehashIde
       });
       if (existing) {
         const metadata = metadataOf(existing);
-        if (metadata.planDigest === input.planDigest && metadata.actorRef === input.actorRef && metadata.workspaceId === input.workspaceId && (metadata.status === "CLAIMED" || metadata.status === "COMPLETED")) return "REPLAY";
+        if (metadata.planDigest === input.planDigest && metadata.actorRef === input.actorRef && metadata.workspaceId === input.workspaceId && metadata.organizationId === input.organizationId && metadata.configRevision === input.configRevision && metadata.targetSetDigest === input.targetSetDigest && metadata.capabilityRef === input.capabilityRef && (metadata.status === "CLAIMED" || metadata.status === "COMPLETED")) return "REPLAY";
         return "CONFLICT";
       }
       await tx.auditEvent.create({
@@ -86,9 +86,13 @@ export class PrismaSubjectHashRehashDurableStore implements SubjectHashRehashIde
             schemaVersion: 1,
             status: "CLAIMED",
             operationId: input.operationId,
+            organizationId: input.organizationId,
             planDigest: input.planDigest,
             actorRef: input.actorRef,
             workspaceId: input.workspaceId,
+            ...(input.configRevision ? { configRevision: input.configRevision } : {}),
+            ...(input.targetSetDigest ? { targetSetDigest: input.targetSetDigest } : {}),
+            ...(input.capabilityRef ? { capabilityRef: input.capabilityRef } : {}),
             claimedAt: this.clock(),
           },
         },
@@ -201,6 +205,10 @@ export class PrismaSubjectHashRehashDurableStore implements SubjectHashRehashIde
             outcome: event.outcome,
             scopeDigest: event.scopeDigest,
             planDigest: event.planDigest,
+            organizationId,
+            workspaceId: event.workspaceId,
+            ...(metadataOf(claim).actorRef ? { actorRef: metadataOf(claim).actorRef } : {}),
+            ...(metadataOf(claim).configRevision ? { configRevision: metadataOf(claim).configRevision } : {}),
             eligibleCount: event.eligibleCount,
             updatedCount: event.updatedCount,
             skippedCount: event.skippedCount,

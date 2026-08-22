@@ -10,6 +10,8 @@ export interface CloudRuntimeConfig {
   databaseUrl: string | null;
   subjectHashSecret: string | null;
   subjectHashPreviousSecret: string | null;
+  /** Explicit opt-in for the transport-only subject-hash execution plane. */
+  subjectHashRuntimeEnabled: boolean;
   internalBetaRecoveryHeaderFile: string | null;
   jwksCacheTtlSeconds: number;
   jwksTimeoutMs: number;
@@ -148,6 +150,7 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): CloudRu
   const databaseUrl = env.DATABASE_URL ?? null;
   const subjectHashSecret = env.SUBJECT_HASH_SECRET_V1 ?? null;
   const subjectHashPreviousSecret = env.SUBJECT_HASH_SECRET_PREVIOUS_V1 ?? null;
+  const subjectHashRuntimeEnabled = env.PLANLOOP_SUBJECT_HASH_RUNTIME_ENABLED === "true";
   const internalBetaRecoveryHeaderFile = env.PLANLOOP_INTERNAL_BETA_RECOVERY_HEADER_FILE?.trim() || null;
 
   if (nodeEnv !== "test" && !databaseUrl) {
@@ -168,6 +171,12 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): CloudRu
   if (subjectHashSecret && subjectHashPreviousSecret && subjectHashSecret === subjectHashPreviousSecret) {
     throw new Error("SUBJECT_HASH_SECRET_PREVIOUS_V1 must differ from SUBJECT_HASH_SECRET_V1");
   }
+  if (subjectHashRuntimeEnabled && !subjectHashPreviousSecret) {
+    throw new Error("PLANLOOP_SUBJECT_HASH_RUNTIME_ENABLED requires SUBJECT_HASH_SECRET_PREVIOUS_V1");
+  }
+  if (subjectHashRuntimeEnabled) {
+    throw new Error("PLANLOOP_SUBJECT_HASH_RUNTIME_ENABLED is unavailable until the production server wiring is installed");
+  }
   if (nodeEnv === "production" && internalBetaRecoveryHeaderFile) {
     throw new Error("internal beta recovery header is forbidden in production");
   }
@@ -178,6 +187,7 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): CloudRu
     databaseUrl,
     subjectHashSecret,
     subjectHashPreviousSecret,
+    subjectHashRuntimeEnabled,
     internalBetaRecoveryHeaderFile,
     jwksCacheTtlSeconds: boundedInteger(env.JWKS_CACHE_TTL_SECONDS, DEFAULT_JWKS_CACHE_TTL_SECONDS, "JWKS_CACHE_TTL_SECONDS"),
     jwksTimeoutMs: boundedInteger(env.JWKS_TIMEOUT_MS, DEFAULT_JWKS_TIMEOUT_MS, "JWKS_TIMEOUT_MS"),

@@ -26,7 +26,7 @@ export interface SubjectHashRehashProductionActorAuthority {
 
 export interface SubjectHashRehashProductionExecution {
   /** Governed delegate only; callers must use the bound CAS writer, never the legacy unbound writer. */
-  executeTarget(request: SubjectHashRehashRequest, actor: SubjectHashRehashActorContext & { capabilityRef: string; targetFingerprint: string; targetUserId?: string; expectedOldHashFingerprint?: string }): Promise<SubjectHashRehashResult>;
+  executeTarget(request: SubjectHashRehashRequest, actor: SubjectHashRehashActorContext & { operationId: string; configRevision: string; capabilityRef: string; targetFingerprint: string; targetUserId?: string; expectedOldHashFingerprint?: string; targetRef: string; targetBindingDigest: string; planDigest: string; targetSetDigest: string }): Promise<SubjectHashRehashResult>;
   verifyTarget?(request: SubjectHashRehashRequest, input: { targetFingerprint: string; targetUserId?: string; expectedOldHashFingerprint?: string }): Promise<SubjectHashRehashTargetBinding>;
 }
 
@@ -49,7 +49,7 @@ export function createBoundPrismaSubjectHashRehashExecution(options: Pick<Prisma
   return {
     executeTarget: async (request, actor) => {
       if (!actor.targetUserId || !actor.expectedOldHashFingerprint) authorityFailure();
-      const binding: SubjectHashRehashExecutionBinding = { targetUserId: actor.targetUserId, expectedOldHashFingerprint: actor.expectedOldHashFingerprint, targetFingerprint: actor.targetFingerprint };
+      const binding: SubjectHashRehashExecutionBinding = { targetUserId: actor.targetUserId, expectedOldHashFingerprint: actor.expectedOldHashFingerprint, targetFingerprint: actor.targetFingerprint, operationId: actor.operationId, organizationId: actor.organizationId, workspaceId: actor.workspaceId, actorRef: actor.actorRef, configRevision: actor.configRevision, planDigest: actor.planDigest, targetSetDigest: actor.targetSetDigest, targetRef: actor.targetRef, targetBindingDigest: actor.targetBindingDigest, capabilityRef: actor.capabilityRef };
       return options.rehashSubjectHashForMembershipBound(request, binding);
     },
     verifyTarget: async (request, input) => options.previewSubjectHashRehashTargetBinding(request, input.targetFingerprint),
@@ -107,10 +107,16 @@ export function createSubjectHashRehashProductionAdapter(options: SubjectHashReh
       await options.store.assertSubjectHashRehashActor(actor);
       return options.execution.executeTarget(request, {
         ...actor,
+        operationId: actorInputValue.operationId,
+        configRevision: actorInputValue.configRevision,
         capabilityRef: actorInputValue.capabilityRef,
         targetFingerprint: actorInputValue.targetFingerprint,
         ...(actorInputValue.targetUserId ? { targetUserId: actorInputValue.targetUserId } : {}),
         ...(actorInputValue.expectedOldHashFingerprint ? { expectedOldHashFingerprint: actorInputValue.expectedOldHashFingerprint } : {}),
+        targetRef: actorInputValue.targetRef,
+        targetBindingDigest: actorInputValue.targetBindingDigest,
+        planDigest: actorInputValue.planDigest,
+        targetSetDigest: actorInputValue.targetSetDigest,
       });
     },
     ...(options.execution.verifyTarget ? { verifyTarget: options.execution.verifyTarget.bind(options.execution) } : {}),

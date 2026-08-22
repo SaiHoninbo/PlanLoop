@@ -28,11 +28,23 @@ export interface SubjectHashRehashResult {
   userId?: string;
 }
 export interface SubjectHashRehashRequest { operationId: string; identity: ValidatedCloudIdentity; workspaceId: string; }
-export interface SubjectHashRehashAuthorizer { authorize(request: SubjectHashRehashRequest): Promise<void> | void; }
+export interface SubjectHashRehashAuthorizer {
+  authorize(request: SubjectHashRehashRequest, binding?: SubjectHashRehashExecutionBinding): Promise<void> | void;
+}
 export interface SubjectHashRehashExecutionBinding {
   targetUserId: string;
   expectedOldHashFingerprint: string;
   targetFingerprint: string;
+  operationId?: string;
+  organizationId?: string;
+  workspaceId?: string;
+  actorRef?: string;
+  configRevision?: string;
+  planDigest?: string;
+  targetSetDigest?: string;
+  targetRef?: string;
+  targetBindingDigest?: string;
+  capabilityRef?: string;
 }
 export type SubjectHashRehashTargetPreviewStatus = "OLD_ONLY_PENDING" | "NEW_ONLY" | "NO_MATCH" | "AMBIGUOUS" | "SAME_USER_DUAL_MATCH" | "COLLISION" | "AUTHORITY_UNRESOLVED";
 export interface SubjectHashRehashActorContext {
@@ -209,10 +221,12 @@ export class PrismaMembershipStore implements OwnerSubjectRebindPersistence, Own
   async rehashSubjectHashForMembershipBound(request: SubjectHashRehashRequest, binding: SubjectHashRehashExecutionBinding): Promise<SubjectHashRehashResult> {
     if (!this.rehashAuthorizer) throw new CloudDomainError("SUBJECT_HASH_COMPATIBILITY_REHASH_DISABLED", "subject hash compatibility rehash is not enabled", 403);
     if (!request.operationId.trim()) throw new CloudDomainError("SUBJECT_HASH_COMPATIBILITY_OPERATION_REQUIRED", "subject hash compatibility operation is required", 400);
-    if (!binding.targetUserId.trim() || !isDigest(binding.expectedOldHashFingerprint) || !isDigest(binding.targetFingerprint)) {
+    const requiredRefs = [binding.operationId, binding.organizationId, binding.workspaceId, binding.actorRef, binding.configRevision, binding.planDigest, binding.targetSetDigest, binding.targetRef, binding.targetBindingDigest, binding.capabilityRef];
+    if (requiredRefs.some((value) => typeof value !== "string" || value.length === 0 || value.length > 256 || /\s/.test(value)) || binding.operationId !== request.operationId || binding.organizationId !== request.identity.organizationId || binding.workspaceId !== request.workspaceId || !binding.targetUserId.trim() || !isDigest(binding.expectedOldHashFingerprint) || !isDigest(binding.targetFingerprint) || !isDigest(binding.planDigest!) || !isDigest(binding.targetSetDigest!) || !isDigest(binding.targetBindingDigest!)) {
       throw new CloudDomainError("SUBJECT_HASH_COMPATIBILITY_BINDING_INVALID", "subject hash compatibility target binding is invalid", 400);
     }
-    await this.rehashAuthorizer.authorize(request);
+    const bound = binding as SubjectHashRehashExecutionBinding & Required<Pick<SubjectHashRehashExecutionBinding, "operationId" | "organizationId" | "workspaceId" | "actorRef" | "configRevision" | "planDigest" | "targetSetDigest" | "targetRef" | "targetBindingDigest" | "capabilityRef">>;
+    await this.rehashAuthorizer.authorize(request, bound);
     if (!this.previousSubjectHashSecret) throw new CloudDomainError("SUBJECT_HASH_COMPATIBILITY_REHASH_DISABLED", "a previous subject hash secret is required for bound rehash", 403);
     const { identity, workspaceId } = request;
     const currentHash = deriveSubjectHash(identity.normalizedIssuer, identity.subject, this.subjectHashSecret);

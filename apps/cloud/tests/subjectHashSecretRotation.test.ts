@@ -88,7 +88,7 @@ function report(mode: "DRY_RUN" | "EXECUTE"): SubjectHashRehashRunnerReport {
 
 function control(overrides: Partial<SubjectHashSecretRotationControl> = {}): SubjectHashSecretRotationControl {
   return {
-    admit: vi.fn(async (input) => ({ admissionRef: "admission-1", approvalRef: "approval-1", capabilityRef: "capability-1", operationId: input.operationId, planDigest: input.planDigest, configRevision: input.configRevision, expiresAt: future })),
+    admit: vi.fn(async (input) => ({ mode: input.mode, admissionRef: "admission-1", approvalRef: "approval-1", capabilityRef: "capability-1", operationId: input.operationId, planDigest: input.planDigest, configRevision: input.configRevision, expiresAt: future })),
     verifyRehash: vi.fn(async () => undefined),
     cutover: vi.fn(async ({ plan }) => ({ cutoverRef: "cutover-1", activeSecretVersion: plan.nextSecretVersion, previousSecretVersion: plan.currentSecretVersion, rollbackRef: "rollback-1" })),
     proveRetirement: vi.fn(async ({ operationId: id, plan }) => ({ proofRef: "proof-1", operationId: id, planDigest: plan.planDigest, targetInventoryRef: plan.targetInventoryRef, targetInventoryDigest: plan.targetInventoryDigest, oldOnlyRemaining: 0, unresolvedCount: 0, observationWindowClosedAt: now, safeToRetire: true as const } satisfies SubjectHashSecretRetirementProof)),
