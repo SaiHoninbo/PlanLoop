@@ -51,8 +51,10 @@ async function serializable<T>(prisma: Db, callback: (tx: Tx) => Promise<T>): Pr
 async function lockOperation(tx: Tx, operationId: string, kind: string): Promise<void> {
   // Advisory locking gives the existing AuditEvent ledger an atomic claim
   // primitive without requiring a new migration or a second authority table.
-  if (typeof tx.$queryRaw === "function") {
-    await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`${kind}:${operationId}`}, 0))`;
+  if (typeof tx.$executeRaw === "function") {
+    // pg_advisory_xact_lock returns PostgreSQL's `void` pseudo-type. Use the
+    // execute path so Prisma does not attempt to deserialize that void column.
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`${kind}:${operationId}`}, 0))`;
   }
 }
 

@@ -14,7 +14,7 @@ const request = { operationId, workspaceId, identity: { organizationId, normaliz
 const binding = { operationId, organizationId, workspaceId, actorRef, configRevision, planDigest, targetSetDigest, targetRef: "target-1", targetBindingDigest: "c".repeat(64), targetUserId: "user-1", targetFingerprint: "d".repeat(64), expectedOldHashFingerprint: "e".repeat(64), capabilityRef };
 
 function authority() {
-  const auditEvent = { findFirst: vi.fn(async () => ({ metadata: { status: "CLAIMED", operationId, organizationId, actorRef, configRevision, planDigest, targetSetDigest, capabilityRef, workspaceId } })) };
+  const auditEvent = { findFirst: vi.fn(async () => ({ resourceType: "SUBJECT_HASH_REHASH", metadata: { status: "CLAIMED", operationId, organizationId, actorRef, configRevision, planDigest, targetSetDigest, capabilityRef, workspaceId } })) };
   return new PrismaSubjectHashRehashClaimAuthorizer({ auditEvent } as any);
 }
 

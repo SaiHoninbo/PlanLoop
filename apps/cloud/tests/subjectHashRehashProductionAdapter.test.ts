@@ -115,7 +115,7 @@ describe("SubjectHashRehashProductionAdapter", () => {
       rehashSubjectHashForMembershipBound: rehash,
       previewSubjectHashRehashTargetBinding: vi.fn(async () => ({ status: "OLD_ONLY_PENDING" as const, targetFingerprint, targetUserId: "target-user-1", expectedOldHashFingerprint, nextHashFingerprint: targetFingerprint })),
     });
-    await expect(execution.executeTarget(request, { ...actor, capabilityRef: "capability-1", targetFingerprint })).rejects.toMatchObject({ code: "SUBJECT_HASH_COMPATIBILITY_AUTHORITY_UNRESOLVED" });
+    await expect(execution.executeTarget(request, { ...actor, operationId, configRevision: "subject-hash-config-2", capabilityRef: "capability-1", targetFingerprint, targetRef: "target-ref-1", targetBindingDigest: "c".repeat(64), planDigest: "d".repeat(64), targetSetDigest: "e".repeat(64) })).rejects.toMatchObject({ code: "SUBJECT_HASH_COMPATIBILITY_AUTHORITY_UNRESOLVED" });
     expect(rehash).not.toHaveBeenCalled();
   });
 

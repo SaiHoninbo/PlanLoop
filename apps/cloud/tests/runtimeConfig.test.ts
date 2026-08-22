@@ -31,7 +31,7 @@ describe("cloud runtime configuration", () => {
 
   it("requires the previous secret for explicit subject-hash runtime opt-in", () => {
     expect(() => loadRuntimeConfig({ NODE_ENV: "test", PLANLOOP_SUBJECT_HASH_RUNTIME_ENABLED: "true" })).toThrowError("SUBJECT_HASH_SECRET_PREVIOUS_V1");
-    expect(() => loadRuntimeConfig({ NODE_ENV: "test", SUBJECT_HASH_SECRET_V1: "12345678901234567890123456789012", SUBJECT_HASH_SECRET_PREVIOUS_V1: "previous-subject-hash-secret-32-bytes!", PLANLOOP_SUBJECT_HASH_RUNTIME_ENABLED: "true" })).toThrowError("unavailable until the production server wiring is installed");
+    expect(loadRuntimeConfig({ NODE_ENV: "test", SUBJECT_HASH_SECRET_V1: "12345678901234567890123456789012", SUBJECT_HASH_SECRET_PREVIOUS_V1: "previous-subject-hash-secret-32-bytes!", PLANLOOP_SUBJECT_HASH_RUNTIME_ENABLED: "true" }).subjectHashRuntimeEnabled).toBe(true);
   });
 
   it("requires an explicit HTTPS trust root for platform bootstrap and binds OIDC transport to it", () => {

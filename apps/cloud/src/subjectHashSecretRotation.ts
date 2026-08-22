@@ -51,7 +51,10 @@ export interface SubjectHashSecretRotationAdmission {
   approvalRef: string;
   capabilityRef: string;
   operationId: string;
+  /** Outer rotation plan digest, used for cutover/retirement evidence. */
   planDigest: string;
+  /** Inner rehash execution plan digest, used by the runner capability. */
+  rehashPlanDigest: string;
   configRevision: string;
   expiresAt: string;
 }
@@ -84,6 +87,7 @@ export interface SubjectHashSecretRotationControl {
     actorRef: string;
     configRevision: string;
     planDigest: string;
+    rehashPlanDigest: string;
     targetInventoryRef: string;
     targetInventoryDigest: string;
     currentSecretVersion: string;
@@ -147,8 +151,8 @@ export class SubjectHashSecretRotationCoordinator {
     if (frozenPlan.operationId !== context.operationId || frozenPlan.organizationId !== context.organizationId || frozenPlan.workspaceId !== context.workspaceId || frozenPlan.actorRef !== context.actorRef || frozenPlan.configRevision !== context.configRevision || frozenPlan.targetInventoryDigest !== context.targetInventoryDigest || frozenPlan.currentSecretVersion !== context.currentSecretVersion || frozenPlan.nextSecretVersion !== context.nextSecretVersion || frozenPlan.currentSecretFingerprint !== context.currentSecretFingerprint || frozenPlan.nextSecretFingerprint !== context.nextSecretFingerprint) throw new SubjectHashSecretRotationError("ROTATION_PLAN_MISMATCH");
     if (rotationPlanDigest(frozenPlan) !== frozenPlan.planDigest) throw new SubjectHashSecretRotationError("ROTATION_PLAN_MISMATCH");
     if (approval.planDigest !== frozenPlan.rehashPlanDigest) throw new SubjectHashSecretRotationError("ROTATION_PLAN_MISMATCH");
-    const admission = await this.control.admit({ mode, operationId: context.operationId, organizationId: context.organizationId, workspaceId: context.workspaceId, actorRef: context.actorRef, configRevision: context.configRevision, planDigest: frozenPlan.planDigest, targetInventoryRef: context.targetInventoryRef, targetInventoryDigest: context.targetInventoryDigest, currentSecretVersion: context.currentSecretVersion, nextSecretVersion: context.nextSecretVersion });
-    if (admission.mode !== mode || admission.operationId !== context.operationId || admission.planDigest !== frozenPlan.planDigest || admission.configRevision !== context.configRevision || approval.approvalRef !== admission.approvalRef || Date.parse(approval.expiresAt) > Date.parse(admission.expiresAt)) throw new SubjectHashSecretRotationError("ROTATION_ADMISSION_REQUIRED");
+    const admission = await this.control.admit({ mode, operationId: context.operationId, organizationId: context.organizationId, workspaceId: context.workspaceId, actorRef: context.actorRef, configRevision: context.configRevision, planDigest: frozenPlan.planDigest, rehashPlanDigest: frozenPlan.rehashPlanDigest, targetInventoryRef: context.targetInventoryRef, targetInventoryDigest: context.targetInventoryDigest, currentSecretVersion: context.currentSecretVersion, nextSecretVersion: context.nextSecretVersion });
+    if (admission.mode !== mode || admission.operationId !== context.operationId || admission.planDigest !== frozenPlan.planDigest || admission.rehashPlanDigest !== frozenPlan.rehashPlanDigest || admission.configRevision !== context.configRevision || approval.approvalRef !== admission.approvalRef || Date.parse(approval.expiresAt) > Date.parse(admission.expiresAt)) throw new SubjectHashSecretRotationError("ROTATION_ADMISSION_REQUIRED");
     ref(admission.admissionRef); ref(admission.approvalRef); ref(admission.capabilityRef); const rotationNow = Date.parse(this.clock()); if (!Number.isFinite(rotationNow) || !Number.isFinite(Date.parse(admission.expiresAt)) || Date.parse(admission.expiresAt) <= rotationNow) throw new SubjectHashSecretRotationError("ROTATION_ADMISSION_REQUIRED");
     const rehash = await this.runner.run({ ...runnerContext(context), expectedApprovalRef: admission.approvalRef, expectedCapabilityRef: admission.capabilityRef, expectedScopeDigest: frozenPlan.scopeDigest, expectedTargetSetDigest: frozenPlan.targetSetDigest }, targets, approval);
     if (rehash.preview.scopeDigest !== frozenPlan.scopeDigest || rehash.preview.planDigest !== frozenPlan.rehashPlanDigest || rehash.preview.targetSetDigest !== frozenPlan.targetSetDigest || rehash.report.updatedCount !== frozenPlan.eligibleCount || rehash.report.skippedCount !== frozenPlan.skippedCount || rehash.report.approvalRef !== admission.approvalRef || rehash.report.capabilityRef !== admission.capabilityRef) throw new SubjectHashSecretRotationError("ROTATION_PLAN_MISMATCH");

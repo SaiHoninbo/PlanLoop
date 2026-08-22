@@ -12,6 +12,8 @@ import { PrismaDesktopConcurrencyStore } from "./stores/prismaDesktopConcurrency
 import { loadRuntimeConfig } from "./runtimeConfig.js";
 import { type PlatformBootstrapRuntime } from "./platformBootstrapService.js";
 import { type BootstrapOauthRuntime } from "./bootstrapOauthService.js";
+import { createSubjectHashProductionWiring, type SubjectHashProductionWiring } from "./subjectHashProductionWiring.js";
+import { PrismaSubjectHashRehashActorAuthority, PrismaSubjectHashRehashClaimAuthorizer, PrismaSubjectHashSecretRotationControl } from "./subjectHashProductionAuthority.js";
 
 export async function createProductionServer(env: NodeJS.ProcessEnv = process.env) {
   const config = loadRuntimeConfig(env);
@@ -22,11 +24,20 @@ export async function createProductionServer(env: NodeJS.ProcessEnv = process.en
     maxResponseBytes: config.jwksMaxResponseBytes,
   });
   const providerStore = new PrismaProviderCandidateStore(prisma, jwks);
-  // Previous-secret compatibility remains read-only here. The governed
-  // SubjectHashSecretRotationCoordinator is intentionally not wired into the
-  // production server until an external authority supplies durable snapshot,
-  // idempotency, audit, cutover, and retirement-proof stores.
-  const membershipStore = new PrismaMembershipStore(prisma, config.subjectHashSecret!, config.subjectHashPreviousSecret);
+  // Previous-secret compatibility remains read-only unless an explicit runtime
+  // gate is enabled. The production wiring only rehydrates authority from the
+  // append-only AuditEvent ledger; external authority remains responsible for
+  // creating actor/admission/cutover/retirement evidence.
+  const rehashAuthorizer = config.subjectHashRuntimeEnabled ? new PrismaSubjectHashRehashClaimAuthorizer(prisma) : null;
+  const membershipStore = new PrismaMembershipStore(prisma, config.subjectHashSecret!, config.subjectHashPreviousSecret, rehashAuthorizer);
+  const subjectHashProduction: SubjectHashProductionWiring | undefined = config.subjectHashRuntimeEnabled
+    ? createSubjectHashProductionWiring({
+      prisma,
+      membershipStore,
+      actorAuthority: new PrismaSubjectHashRehashActorAuthority(prisma),
+      rotationControl: new PrismaSubjectHashSecretRotationControl(prisma),
+    })
+    : undefined;
   const platformBootstrap: PlatformBootstrapRuntime | undefined = config.platformBootstrap ? { config: config.platformBootstrap, prisma, jwks, subjectHashSecret: config.subjectHashSecret! } : undefined;
   const bootstrapOauth: BootstrapOauthRuntime | undefined = config.bootstrapOauth && platformBootstrap ? { config: config.bootstrapOauth, prisma, platformBootstrap } : undefined;
   let recoveryState: "available" | "in-flight" | "consumed" = config.internalBetaRecoveryHeaderFile ? "available" : "consumed";
@@ -90,7 +101,7 @@ export async function createProductionServer(env: NodeJS.ProcessEnv = process.en
   app.addHook("onClose", async () => {
     await prisma.$disconnect();
   });
-  return { app, prisma };
+  return { app, prisma, subjectHashProduction };
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {

@@ -174,9 +174,6 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): CloudRu
   if (subjectHashRuntimeEnabled && !subjectHashPreviousSecret) {
     throw new Error("PLANLOOP_SUBJECT_HASH_RUNTIME_ENABLED requires SUBJECT_HASH_SECRET_PREVIOUS_V1");
   }
-  if (subjectHashRuntimeEnabled) {
-    throw new Error("PLANLOOP_SUBJECT_HASH_RUNTIME_ENABLED is unavailable until the production server wiring is installed");
-  }
   if (nodeEnv === "production" && internalBetaRecoveryHeaderFile) {
     throw new Error("internal beta recovery header is forbidden in production");
   }
