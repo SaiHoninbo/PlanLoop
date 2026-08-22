@@ -329,6 +329,12 @@ async function adoptOnTransaction(
   }
 
   const goalLockId = initialGoal?.id ?? adoptedCandidate?.id;
+  // Match provider-attestation lock order: GoalRepoBinding is locked before
+  // Goal so concurrent adoption/attestation transactions cannot deadlock on
+  // the same authority chain.
+  if (goalLockId) {
+    await tx.$queryRaw`SELECT "id" FROM "GoalRepoBinding" WHERE "goalId" = ${goalLockId}::uuid AND "sessionId" = ${sessionId}::uuid ORDER BY "boundAt" DESC FOR UPDATE`;
+  }
   if (goalLockId) {
     await tx.$queryRaw`SELECT "id" FROM "Goal" WHERE "id" = ${goalLockId}::uuid FOR UPDATE`;
   } else {
@@ -350,7 +356,6 @@ async function adoptOnTransaction(
   }
   if (goal.codexGoalId && goal.codexGoalId !== providerGoalId) fail("PROVIDER_GOAL_ID_CONFLICT", "the placeholder Goal is already bound to a different provider Goal", 409);
 
-  await tx.$queryRaw`SELECT "id" FROM "GoalRepoBinding" WHERE "goalId" = ${goal.id}::uuid AND "sessionId" = ${sessionId}::uuid ORDER BY "boundAt" DESC FOR UPDATE`;
   const binding = await tx.goalRepoBinding.findFirst({ where: { goalId: goal.id, organizationId, workspaceId, sessionId, repositoryId }, orderBy: { boundAt: "desc" } });
   const expectedBindingRevision = replayMode ? input.expectedAuthorityRevision + 1 : input.expectedAuthorityRevision;
   const expectedBindingRef = replayMode ? providerGoalId : planloopGoalRef;

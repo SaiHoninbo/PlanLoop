@@ -68,10 +68,10 @@ function fixture() {
   const goal: any = { id: ids.goalId, organizationId: ids.organizationId, workspaceId: ids.workspaceId, codexGoalId: null, planloopGoalRef: "planloop-goal-legacy-ref", status: "ACTIVE", runtimeDisposition: null };
   const goalVersion: any = { id: ids.goalVersionId, organizationId: ids.organizationId, workspaceId: ids.workspaceId, goalId: ids.goalId, version: 1, status: "ACTIVE", contractDigest: createHash("sha256").update("contract").digest("hex"), contractPayload: { objective: LIFECYCLE_RESOLVER_OBJECTIVE } };
   const binding: any = { id: ids.bindingId, organizationId: ids.organizationId, workspaceId: ids.workspaceId, sessionId: ids.sessionId, goalId: ids.goalId, goalVersionId: ids.goalVersionId, goalVersion: 1, legacyActiveGoalRef: goal.planloopGoalRef, repositoryId: ids.repositoryId, canonicalRemoteIdentity: repository.normalizedRemoteIdentity, branch: repository.defaultBranch, inheritedHead: "37cb6629aa145e2c6db2024852279d87a572c102", inheritedStatusDigest: createHash("sha256").update("status").digest("hex"), authorityRevision: 1, boundAt: new Date(now - 2_000), boundByUserId: ids.actorUserId };
-  const state: any = { organization, workspace, membership, device, repository, location, session, goal, goalVersion, binding, threads: [], attestations: [], nonces: [], audits: [], failAttestationCreate: false };
+  const state: any = { organization, workspace, membership, device, repository, location, session, goal, goalVersion, binding, threads: [], attestations: [], nonces: [], audits: [], queries: [], failAttestationCreate: false };
 
   const tx: any = {
-    $queryRaw: async () => [],
+    $queryRaw: async (strings: TemplateStringsArray) => { state.queries.push(strings[0]); return []; },
     organization: { findUnique: async () => state.organization },
     workspace: { findUnique: async () => state.workspace },
     membership: { findUnique: async () => state.membership, findFirst: async () => state.membership },
@@ -235,5 +235,15 @@ describe("Lifecycle resolver provider adoption", () => {
     await expect(adoptProviderGoal(prisma, ids.actorUserId, input)).rejects.toMatchObject({ code: "GOAL_OBJECTIVE_MISMATCH" });
     expect(state.goal.codexGoalId).toBeNull();
     expect(state.session.authorityRevision).toBe(1);
+  });
+
+  it("uses the provider attestation GoalRepoBinding-before-Goal lock order", async () => {
+    const { prisma, state, input } = fixture();
+    await adoptProviderGoal(prisma, ids.actorUserId, input);
+    const bindingIndex = state.queries.findIndex((query: string) => query.includes('"GoalRepoBinding"'));
+    const goalIndex = state.queries.findIndex((query: string) => query.includes('FROM "Goal"'));
+    expect(bindingIndex).toBeGreaterThanOrEqual(0);
+    expect(goalIndex).toBeGreaterThanOrEqual(0);
+    expect(bindingIndex).toBeLessThan(goalIndex);
   });
 });
