@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   applyQuickActionTemplatePack,
   cloneQuickActionsFromTemplate,
+  DEFAULT_QUICK_ACTION_TEMPLATE_PACK_ID,
   getQuickActionTemplatePack,
   QUICK_ACTION_TEMPLATE_PACKS,
   validateQuickActionTemplatePacks,
@@ -9,6 +10,11 @@ import {
 import type { QuickAction } from "../../src/shared/quickActions.js";
 
 describe("quick action template packs", () => {
+  it("defaults the template picker to engineering and AI", () => {
+    expect(DEFAULT_QUICK_ACTION_TEMPLATE_PACK_ID).toBe("engineering-ai");
+    expect(QUICK_ACTION_TEMPLATE_PACKS[0]?.id).toBe("engineering-ai");
+  });
+
   it("ships all ten validated department packs", () => {
     expect(QUICK_ACTION_TEMPLATE_PACKS).toHaveLength(10);
     expect(validateQuickActionTemplatePacks()).toEqual([]);

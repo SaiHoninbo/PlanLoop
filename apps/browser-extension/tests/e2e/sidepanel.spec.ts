@@ -82,6 +82,27 @@ test("keeps conversation, performance settings, and quick actions in one tabbed 
   await panel.close();
 });
 
+test("auto-saves quick-action edits and starts with the engineering AI template", async ({ extensionContext, loadFixture }) => {
+  await loadFixture("short.html", "/c/sidepanel-quick-action-persistence");
+  const worker = extensionContext.serviceWorkers()[0] ?? await extensionContext.waitForEvent("serviceworker");
+  const extensionId = new URL(worker.url()).hostname;
+  const panel = await extensionContext.newPage();
+  await panel.goto(`chrome-extension://${extensionId}/sidepanel.html`);
+  await panel.locator("#quick-actions-tab").click();
+
+  await expect(panel.locator("#sidepanel-template-pack")).toHaveValue("engineering-ai");
+  await panel.locator('.quick-action-editor [data-field="label"]').first().fill("我的快捷鈕");
+  await expect.poll(async () => await worker.evaluate(async () => {
+    const stored = await chrome.storage.local.get("quickActions");
+    return (stored.quickActions as Array<{ label?: string }> | undefined)?.[0]?.label;
+  })).toBe("我的快捷鈕");
+
+  await panel.reload();
+  await panel.locator("#quick-actions-tab").click();
+  await expect(panel.locator('.quick-action-editor [data-field="label"]').first()).toHaveValue("我的快捷鈕");
+  await panel.close();
+});
+
 test("keeps the performance card open and explains its existing metrics", async ({ extensionContext, loadFixture }) => {
   await loadFixture("short.html", "/c/sidepanel-performance-readability");
   const worker = extensionContext.serviceWorkers()[0] ?? await extensionContext.waitForEvent("serviceworker");

@@ -34,7 +34,7 @@ const createAction = (
   enabled,
 });
 
-export const QUICK_ACTION_TEMPLATE_PACKS = [
+const QUICK_ACTION_TEMPLATE_PACKS_SOURCE = [
   {
     id: "executive-management",
     label: "經營管理",
@@ -567,11 +567,18 @@ export const QUICK_ACTION_TEMPLATE_PACKS = [
   },
 ] as const satisfies readonly QuickActionTemplatePack[];
 
+// Keep the engineering/AI workflow as the first visible/default pack while
+// retaining a stable source list for the remaining department packs.
+export const QUICK_ACTION_TEMPLATE_PACKS = [
+  ...QUICK_ACTION_TEMPLATE_PACKS_SOURCE.filter(pack => pack.id === "engineering-ai"),
+  ...QUICK_ACTION_TEMPLATE_PACKS_SOURCE.filter(pack => pack.id !== "engineering-ai"),
+] as const satisfies readonly QuickActionTemplatePack[];
+
 export type QuickActionTemplatePackId =
   (typeof QUICK_ACTION_TEMPLATE_PACKS)[number]["id"];
 
 export const DEFAULT_QUICK_ACTION_TEMPLATE_PACK_ID: QuickActionTemplatePackId =
-  "executive-management";
+  "engineering-ai";
 
 export function getQuickActionTemplatePack(
   packId: string,

@@ -5,7 +5,7 @@ import { createChromeLocalSettingsStorage, loadSharedSettings, saveSharedSetting
 import { createSettingsDefaults } from "../shared/settingsDefaults.js";
 import { applyPerformanceProfileToForm, markPerformanceProfileCustom, renderSettingsDrawer, readSettingsDrawer } from "../ui/settingsFormController.js";
 import { renderQuickActionEditors, readQuickActionEditors } from "../ui/settingsFormController.js";
-import { applyQuickActionTemplatePack, getQuickActionTemplatePack, QUICK_ACTION_TEMPLATE_PACKS } from "../shared/quickActionTemplatePacks.js";
+import { applyQuickActionTemplatePack, DEFAULT_QUICK_ACTION_TEMPLATE_PACK_ID, getQuickActionTemplatePack, QUICK_ACTION_TEMPLATE_PACKS } from "../shared/quickActionTemplatePacks.js";
 import { createQuickActionId } from "../shared/quickActions.js";
 import { MAX_PINNED_MESSAGES, normalizePinnedAssistantMessages } from "../shared/quickActions.js";
 import { EXTENSION_SETTING_KEYS } from "../shared/settingsSchema.js";
@@ -96,6 +96,9 @@ let state: SnapshotState = createEmptySnapshotState();
 let contextEpoch = 0;
 let settings: ExtensionSettings = createSettingsDefaults();
 let settingsFormDirty = false;
+let settingsSaveTimer: number | null = null;
+let settingsSaveQueue: Promise<void> = Promise.resolve();
+let settingsSaveRequest = 0;
 let latestPerformanceSnapshot: PerformanceSnapshot | null = null;
 let performanceAnimationFrame: number | null = null;
 let performanceAnimationGeneration = 0;
@@ -494,6 +497,46 @@ function renderSettingsSurface(): void {
   renderPinned();
   quickActionsSummary.textContent = `目前共有 ${settings.quickActions.filter(action => action.enabled).length} / ${settings.quickActions.length} 顆啟用中的快速鈕。稍後查看最多保留 ${MAX_PINNED_MESSAGES} 則收藏。`;
   if (!settingsFormDirty) renderSettingsDrawer(settingsForm, settings);
+}
+
+function queueSettingsAutoSave(): void {
+  settingsFormDirty = true;
+  if (settingsSaveTimer !== null) window.clearTimeout(settingsSaveTimer);
+  settingsSaveTimer = window.setTimeout(() => {
+    settingsSaveTimer = null;
+    enqueueSettingsSave("設定已自動儲存。", false);
+  }, 350);
+}
+
+function enqueueSettingsSave(statusMessage: string, renderAfterSave: boolean): void {
+  const request = ++settingsSaveRequest;
+  settingsSaveQueue = settingsSaveQueue.then(async () => {
+    let values: Record<string, unknown>;
+    try {
+      values = readSettingsDrawer(settingsForm, settings);
+    } catch (error) {
+      if (request === settingsSaveRequest) {
+        settingsStatus.textContent = error instanceof Error ? error.message : "設定儲存失敗。";
+      }
+      return;
+    }
+
+    try {
+      const storage = createChromeLocalSettingsStorage();
+      await saveSharedSettings(storage, values);
+      const next = await loadSharedSettings(storage, settings);
+      if (request !== settingsSaveRequest) return;
+      settings = next;
+      settingsFormDirty = false;
+      settingsStatus.textContent = statusMessage;
+      quickActionsSummary.textContent = `目前共有 ${settings.quickActions.filter(action => action.enabled).length} / ${settings.quickActions.length} 顆啟用中的快速鈕。稍後查看最多保留 ${MAX_PINNED_MESSAGES} 則收藏。`;
+      if (renderAfterSave) renderSettingsSurface();
+    } catch (error) {
+      if (request === settingsSaveRequest) {
+        settingsStatus.textContent = error instanceof Error ? error.message : "設定儲存失敗。";
+      }
+    }
+  });
 }
 
 function renderPerformanceSnapshot(snapshot: PerformanceSnapshot): void {
@@ -962,17 +1005,11 @@ conversationList.addEventListener("pointerdown", pauseAutoFollow);
 
 settingsForm.addEventListener("submit", event => {
   event.preventDefault();
-  try {
-    const values = readSettingsDrawer(settingsForm, settings);
-    void saveSharedSettings(createChromeLocalSettingsStorage(), values).then(async () => {
-      settings = await loadSharedSettings(createChromeLocalSettingsStorage(), settings);
-      settingsFormDirty = false;
-      settingsStatus.textContent = "設定已儲存。";
-      render();
-    });
-  } catch (error) {
-    settingsStatus.textContent = error instanceof Error ? error.message : "設定儲存失敗。";
+  if (settingsSaveTimer !== null) {
+    window.clearTimeout(settingsSaveTimer);
+    settingsSaveTimer = null;
   }
+  enqueueSettingsSave("設定已儲存。", true);
 });
 
 for (const radio of settingsForm.querySelectorAll<HTMLInputElement>('input[name="performanceProfile"]')) {
@@ -980,7 +1017,7 @@ for (const radio of settingsForm.querySelectorAll<HTMLInputElement>('input[name=
     if (radio.value === "eco" || radio.value === "balanced" || radio.value === "responsive") {
       applyPerformanceProfileToForm(settingsForm, radio.value);
     }
-    settingsFormDirty = true;
+    queueSettingsAutoSave();
   });
 }
 for (const input of [
@@ -990,20 +1027,25 @@ for (const input of [
   settingsForm.elements.namedItem("skipWhileStreaming"),
 ]) {
   if (input instanceof HTMLElement) input.addEventListener("input", () => {
-    settingsFormDirty = true;
     markPerformanceProfileCustom(settingsForm);
+    queueSettingsAutoSave();
   });
 }
 
 function initializeTemplatePacks(): void {
   const select = document.querySelector<HTMLSelectElement>("#sidepanel-template-pack");
   if (!select) return;
-  select.replaceChildren(...QUICK_ACTION_TEMPLATE_PACKS.map(pack => {
+  const orderedPacks = [
+    ...QUICK_ACTION_TEMPLATE_PACKS.filter(pack => pack.id === DEFAULT_QUICK_ACTION_TEMPLATE_PACK_ID),
+    ...QUICK_ACTION_TEMPLATE_PACKS.filter(pack => pack.id !== DEFAULT_QUICK_ACTION_TEMPLATE_PACK_ID),
+  ];
+  select.replaceChildren(...orderedPacks.map(pack => {
     const option = document.createElement("option");
     option.value = pack.id;
     option.textContent = pack.label;
     return option;
   }));
+  select.value = DEFAULT_QUICK_ACTION_TEMPLATE_PACK_ID;
 }
 
 function applyTemplatePack(mode: "replace" | "append"): void {
@@ -1015,7 +1057,8 @@ function applyTemplatePack(mode: "replace" | "append"): void {
   try {
     const next = applyQuickActionTemplatePack(current, pack.id, mode);
     renderQuickActionEditors(settingsForm, next);
-    settingsStatus.textContent = `已載入 ${next.length} 顆快速鈕，請按儲存設定。`;
+    settingsStatus.textContent = `已載入 ${next.length} 顆快速鈕，將自動儲存。`;
+    queueSettingsAutoSave();
   } catch (error) {
     settingsStatus.textContent = error instanceof Error ? error.message : "套用範本失敗。";
   }
@@ -1025,7 +1068,6 @@ settingsForm.addEventListener("click", event => {
   const target = event.target as HTMLElement;
   const commandButton = target.closest<HTMLButtonElement>("button[data-quick-action-command]");
   if (commandButton) {
-    settingsFormDirty = true;
     const card = commandButton.closest<HTMLElement>(".quick-action-editor");
     if (!card) return;
     const command = commandButton.dataset.quickActionCommand;
@@ -1033,11 +1075,11 @@ settingsForm.addEventListener("click", event => {
     if (command === "move-up" && card.previousElementSibling) card.parentElement?.insertBefore(card, card.previousElementSibling);
     if (command === "move-down" && card.nextElementSibling) card.parentElement?.insertBefore(card.nextElementSibling, card);
     renderQuickActionEditors(settingsForm, readQuickActionEditors(settingsForm));
+    queueSettingsAutoSave();
     return;
   }
   const action = target.closest<HTMLButtonElement>("button[data-sidepanel-action]")?.dataset.sidepanelAction;
   if (action === "add-quick-action") {
-    settingsFormDirty = true;
     const next = [...readQuickActionEditors(settingsForm), {
       id: createQuickActionId(),
       label: "新快速鈕",
@@ -1046,28 +1088,25 @@ settingsForm.addEventListener("click", event => {
       clickMode: "fill" as const,
     }];
     renderQuickActionEditors(settingsForm, next);
+    queueSettingsAutoSave();
   }
   if (action === "reset-quick-actions") {
-    settingsFormDirty = true;
     renderQuickActionEditors(settingsForm, createSettingsDefaults().quickActions);
+    queueSettingsAutoSave();
   }
   if (action === "reset-all") {
     settings = createSettingsDefaults();
     settingsFormDirty = false;
     render();
-    settingsFormDirty = true;
-    settingsStatus.textContent = "已恢復全部預設，請按儲存設定。";
+    settingsStatus.textContent = "已恢復全部預設，將自動儲存。";
+    queueSettingsAutoSave();
   }
-  if (action === "template-replace") { settingsFormDirty = true; applyTemplatePack("replace"); }
-  if (action === "template-append") { settingsFormDirty = true; applyTemplatePack("append"); }
+  if (action === "template-replace") applyTemplatePack("replace");
+  if (action === "template-append") applyTemplatePack("append");
 });
 
-settingsForm.addEventListener("input", () => {
-  settingsFormDirty = true;
-});
-settingsForm.addEventListener("change", () => {
-  settingsFormDirty = true;
-});
+settingsForm.addEventListener("input", queueSettingsAutoSave);
+settingsForm.addEventListener("change", queueSettingsAutoSave);
 
 function handlePanelRuntimeMessage(message: RuntimeMessage): void {
   if (message.type === "PANEL_CONTEXT" || message.type === "PANEL_CONTEXT_CHANGED") {
