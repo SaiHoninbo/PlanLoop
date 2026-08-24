@@ -1,4 +1,5 @@
 import { verifyAcceptedCandidateEscrowBundle, type AcceptedCandidateEscrowBundle } from "./candidateEscrow.js";
+import type { CloudGoalLifecycleCloseoutReadback } from "./goalLifecycleCloseout.js";
 
 export const GOAL_RUNTIME_DISPOSITIONS = ["BLOCKED_MATERIAL"] as const;
 export type GoalRuntimeDisposition = typeof GOAL_RUNTIME_DISPOSITIONS[number];
@@ -59,6 +60,7 @@ export interface GoalLifecycleReadback {
   successorProviderGoalId: string | null;
   successorProviderThreadId: string | null;
   successorProviderState: "ACTIVE" | null;
+  closeout?: CloudGoalLifecycleCloseoutReadback | null;
 }
 
 /**
@@ -81,6 +83,7 @@ export interface GoalLifecycleCloseoutRequest {
   idempotencyKey: string;
 }
 
+/** Local escrow seam readback retained for MCP compatibility. */
 export interface GoalLifecycleCloseoutReadback {
   workspaceId: string;
   codexGoalId: string;

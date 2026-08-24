@@ -6,13 +6,14 @@ import { admitGenesis } from "./genesisService.js";
 import type { PrismaClient } from "@prisma/client";
 import { bindGoalRepository, createGoalVersion, getCurrentGoalRepositoryBinding, transitionGoalVersion } from "./goalBindingService.js";
 import { createGoalSuccessor, getGoalLifecycle, readGoalLifecycleByProviderIdentity, terminalizeBlockedGoal } from "./goalService.js";
+import { createGoalLifecycleCloseout } from "./goalLifecycleCloseoutService.js";
 import { attestProviderGoalBinding } from "./providerGoalBindingAttestationService.js";
 import { adoptProviderGoal } from "./lifecycleResolverService.js";
 import { validateCloudAccessToken, validateCloudflareAccessAssertion, type ProviderCandidateStore, type ValidatedCloudIdentity } from "./providerBinding.js";
 import { approveEnrollmentRequest, requestDeviceEnrollment, recordHeartbeat, type DeviceStore } from "./deviceService.js";
 import { issueAuthoritySnapshot, type AuthoritySnapshotStore } from "./authoritySnapshotService.js";
 import type { DesktopConcurrencyStore } from "./desktopConcurrencyService.js";
-import { parseAuthoritySnapshotRequest, parseControlAccessExchangeRequest, parseProviderGoalBindingAttestationRequest } from "@planloop/shared-contracts";
+import { parseAuthoritySnapshotRequest, parseControlAccessExchangeRequest, parseProviderGoalBindingAttestationRequest, parseGoalLifecycleCloseoutAttestationRequest } from "@planloop/shared-contracts";
 import { issueDeviceRepoDiscoveryExchange } from "./workspaceRepoDiscoveryService.js";
 import { bindDeclaredRepository, declareRepositoryForDevice, listDeclaredRepositories, resolveDeclaredRepositoryAlias } from "./repoLocalAuthorityService.js";
 import { executeOwnerSubjectReadback, executeOwnerSubjectRebind, type OwnerSubjectReadbackRuntime, type OwnerSubjectRebindRuntime } from "./ownerSubjectRebindService.js";
@@ -1077,6 +1078,30 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
     }
   };
   app.post<{ Params: { goalId: string } }>("/v1/goals/:goalId/terminal-blocked", terminalizeGoalRoute);
+
+  app.post<{ Params: { goalId: string } }>("/v1/goals/:goalId/lifecycle/closeout", async (request, reply) => {
+    try {
+      if (!dependencies.goalBindingPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "goal lifecycle persistence is not configured", 503);
+      const params = goalLifecyclePathSchema.parse(request.params);
+      let body;
+      try {
+        body = parseGoalLifecycleCloseoutAttestationRequest(request.body);
+      } catch {
+        throw new CloudDomainError("GOAL_CLOSEOUT_REQUEST_INVALID", "goal lifecycle closeout request is invalid", 400);
+      }
+      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      if (identity.organizationId !== body.organizationId) throw new CloudDomainError("ORGANIZATION_MISMATCH", "closeout is outside the identity organization", 403);
+      const membership = await dependencies.resolveMembership(identity, body.workspaceId);
+      if (!membership.membershipActive || !membership.userId || !["workspace_owner", "workspace_admin"].includes(membership.role)) {
+        throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
+      }
+      const result = await createGoalLifecycleCloseout(dependencies.goalBindingPrisma, membership.userId, params.goalId, body);
+      return reply.code(201).send(result);
+    } catch (error) {
+      const domain = asCloudError(error, "GOAL_LIFECYCLE_CLOSEOUT_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
 
   app.post<{ Params: { goalId: string } }>("/v1/goals/:goalId/successor", async (request, reply) => {
     try {

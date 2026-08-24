@@ -1,0 +1,64 @@
+import { describe, expect, it } from "vitest";
+import { execFileSync } from "node:child_process";
+import { readFileSync, readdirSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const testsDir = dirname(fileURLToPath(import.meta.url));
+const cloudDir = join(testsDir, "..");
+const migrationsDir = join(cloudDir, "prisma", "migrations");
+const migrationPath = join(migrationsDir, "0017_goal_lifecycle_closeout_escrow", "migration.sql");
+const servicePath = join(cloudDir, "src", "goalLifecycleCloseoutService.ts");
+const baseline = "281ad1fc9bebd465c6e006cdde43edb87c36dfdb";
+
+describe("0017 Goal lifecycle closeout migration", () => {
+  it("is the next and only new ordered migration", () => {
+    const migrations = readdirSync(migrationsDir).filter((entry) => /^\d{4}_/.test(entry)).sort();
+    expect(migrations).toHaveLength(17);
+    expect(migrations[0]).toMatch(/^0001_/);
+    expect(migrations.at(-1)).toBe("0017_goal_lifecycle_closeout_escrow");
+    expect(migrations.map((entry) => Number(entry.slice(0, 4)))).toEqual(Array.from({ length: 17 }, (_, index) => index + 1));
+  });
+
+  it("leaves 0001-0016 byte-identical and makes 0017 additive", () => {
+    const oldMigrations = readdirSync(migrationsDir).filter((entry) => /^00(?:0[1-9]|1[0-6])_/.test(entry)).flatMap((entry) => [join("apps/cloud/prisma/migrations", entry, "migration.sql")]);
+    const result = execFileSync("git", ["diff", "--exit-code", baseline, "--", ...oldMigrations], { cwd: join(cloudDir, "..", ".."), encoding: "utf8" });
+    expect(result).toBe("");
+    const sql = readFileSync(migrationPath, "utf8");
+    expect(sql).toContain('CREATE TABLE "GoalLifecycleCloseout"');
+    expect(sql).toContain('CREATE TRIGGER "GoalLifecycleCloseout_immutable_guard"');
+    expect(sql).toContain('BEFORE UPDATE OR DELETE ON "GoalLifecycleCloseout"');
+    expect(sql).toContain("ERRCODE = '55000'");
+    expect(sql).toContain('"deviceId", "proofRequestId"');
+    expect(sql).toContain('"deviceId", "proofNonce"');
+    expect(sql).toContain('"providerAttestationId"');
+    expect(sql).toContain('"providerEvidenceDigest"');
+    expect(sql).toContain('"providerAttestationExpiresAt"');
+    expect(sql).toContain('"baselineCommit"');
+    expect(sql).toContain('"changedPathsDigest"');
+    expect(sql).not.toMatch(/\bDROP\b|\bTRUNCATE\b|\bDELETE\s+FROM\b/i);
+  });
+
+  it("enforces the closeout state and custody method at the database boundary", () => {
+    const sql = readFileSync(migrationPath, "utf8");
+    expect(sql).toContain('"finalObservedProviderState" = \'BLOCKED\'');
+    expect(sql).toContain('"rewritten" = false');
+    expect(sql).toContain('"planloopClosed" = true');
+    expect(sql).toContain("ENROLLED_DEVICE_ESCROW_ATTESTATION_V1");
+    expect(sql).toContain('"candidateBytesPreserved" = \'VERIFIED\'');
+    expect(sql).toContain('"candidateBytesPreserved" = \'NOT_PROVEN\'');
+    expect(sql).toContain('"attestationExpiresAt" <= "proofIssuedAt" + INTERVAL \'5 minutes\'');
+    expect(sql).toContain('GoalLifecycleCloseout_provider_attestation_fk');
+    expect(sql).toContain('GoalLifecycleCloseout_membership_scope_fk');
+    expect(sql).toContain('GoalLifecycleCloseout_goal_repo_binding_fk');
+    expect(sql).toContain('GoalLifecycleCloseout_device_location_fk');
+  });
+
+  it("keeps Cloud authority fail-closed when attestation or independent custody is unavailable", () => {
+    const service = readFileSync(servicePath, "utf8");
+    expect(service).toContain("providerGoalBindingAttestation.findUnique");
+    expect(service).toContain("PROVIDER_ATTESTATION_INVALID");
+    expect(service).toContain("request.baselineCommit !== request.inheritedHead");
+    expect(service).toContain("CUSTODY_ATTESTATION_REQUIRED");
+  });
+});

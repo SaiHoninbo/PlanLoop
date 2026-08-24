@@ -27,6 +27,7 @@ describe("0016 bootstrap OIDC callback transport migration", () => {
       "0014_genesis_capability_foundation",
       "0015_platform_authority_bootstrap",
       "0016_bootstrap_oidc_callback_transport",
+      "0017_goal_lifecycle_closeout_escrow",
     ]);
     const sql = await readFile(migrationPath, "utf8");
     expect(sql).toContain('CREATE TABLE "BootstrapOidcTransaction"');

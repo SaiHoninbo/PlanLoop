@@ -88,6 +88,14 @@ describe("Goal lifecycle HTTP boundary", () => {
     await server.close();
   });
 
+  it("rejects unknown closeout attestation fields before authentication", async () => {
+    const server = app(true);
+    const response = await server.inject({ method: "POST", url: `/v1/goals/${goalId}/lifecycle/closeout`, payload: { goalId, workspaceId, unexpected: true } });
+    expect(response.statusCode).toBe(400);
+    expect(response.json()).toEqual({ error: "GOAL_CLOSEOUT_REQUEST_INVALID" });
+    await server.close();
+  });
+
   it("requires an explicit workspace scope before authenticating or reading lifecycle state", async () => {
     const server = app(true);
     const response = await server.inject({ method: "GET", url: `/v1/goals/${goalId}/lifecycle`, headers: { authorization: "Bearer missing" } });
