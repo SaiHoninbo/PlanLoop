@@ -8,6 +8,7 @@ export * from "./executionCompanionBridge.js";
 export * from "./goalBinding.js";
 export * from "./goalLifecycle.js";
 export * from "./providerGoalBindingAttestation.js";
+export * from "./providerExecutionIdentity.js";
 export * from "./repositoryRegistry.js";
 export * from "./workspaceRepoDiscoveryAuthority.js";
 export * from "./repoLocalAuthority.js";
