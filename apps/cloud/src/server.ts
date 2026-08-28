@@ -14,6 +14,7 @@ import { type PlatformBootstrapRuntime } from "./platformBootstrapService.js";
 import { type BootstrapOauthRuntime } from "./bootstrapOauthService.js";
 import { createSubjectHashProductionWiring, type SubjectHashProductionWiring } from "./subjectHashProductionWiring.js";
 import { PrismaSubjectHashRehashActorAuthority, PrismaSubjectHashRehashClaimAuthorizer, PrismaSubjectHashSecretRotationControl } from "./subjectHashProductionAuthority.js";
+import { PrismaWriterLeaseCustodyStore } from "./writerLeaseRecoveryService.js";
 
 export async function createProductionServer(env: NodeJS.ProcessEnv = process.env) {
   const config = loadRuntimeConfig(env);
@@ -89,6 +90,7 @@ export async function createProductionServer(env: NodeJS.ProcessEnv = process.en
     repoLocalAuthorityPrisma: prisma,
     authoritySnapshotStore: new PrismaAuthoritySnapshotStore(prisma),
     desktopConcurrencyStore: new PrismaDesktopConcurrencyStore(prisma),
+    writerLeaseCustody: new PrismaWriterLeaseCustodyStore(prisma),
     ownerSubjectRebind: config.ownerSubjectRebind ? { config: config.ownerSubjectRebind, persistence: membershipStore } : undefined,
     ownerSubjectReadback: config.ownerSubjectReadback ? { config: config.ownerSubjectReadback, persistence: membershipStore } : undefined,
     platformBootstrap,

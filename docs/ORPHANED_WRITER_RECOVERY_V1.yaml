@@ -1,0 +1,118 @@
+contract:
+  id: ORPHANED_WRITER_RECOVERY_V1
+  version: 1
+  status: IMPLEMENTED_CUSTODY_ONLY
+  purpose: >-
+    Convert an expired or superseded predecessor writer lease into an explicit
+    fenced custody state so a missing/interrupted Goal cannot hold a repository
+    writer slot forever.
+  promotion_gate: >-
+    This candidate remains subject to the repository's existing G1/G2
+    implementation-authority gate; it is not a retroactive approval to bypass
+    that gate.
+
+authority_boundary:
+  custody_only: true
+  storage: existing_AuditEvent_projection_with_application_replay_checks
+  source_of_truth: >-
+    The Cloud AuditEvent projection is the custody readback surface for this
+    slice. Database-level immutable triggers/hash-chain enforcement are not
+    introduced here. A missing ledger event is NOT_FOUND/UNPROVEN; it is never
+    inferred from a clean worktree, process absence, or an old candidate path.
+  no_goal_rewrite: true
+  no_pm_claim: true
+  no_replacement_lease: true
+  no_execution_run_admission: true
+  no_process_liveness_inference: true
+  lease_issuer_or_renewal: >-
+    This slice does not provide the production lease issuer or renewal lane;
+    those remain an external/G2 integration dependency. The fixture and
+    internal adapter hook are the only issuer paths covered here.
+  runtime_enforcement: >-
+    RELEASED means the Cloud custody ledger will no longer accept the fenced
+    lease authority. This slice does not reach into a running companion process
+    or claim that an already-cached adapter lease was terminated.
+  readback_authority_scope: CUSTODY_LEDGER_ONLY
+  g2_boundary: >-
+    This slice does not add Goal/Plan/Slice/ExecutionRun persistence and does
+    not replace the formal G2 admission authority. Successor admission still
+    requires a separate fresh baseline and the existing G2 checks.
+
+preconditions:
+  - predecessor_candidate_available: false
+  - canonical_mutation_required: false
+  - canonical_head_and_status_are_captured: true
+  - old_worktrees_are_content_addressed_and_fenced: true
+  - overlapping_paths_are_explicitly_enumerated: true
+  - exact_lease_digest_epoch_and_fencing_token_are_known: true
+  evidence_attestation: CALLER_ASSERTED_IN_V1
+
+readback_states:
+  NOT_FOUND:
+    authority_scope: CUSTODY_LEDGER_ONLY
+    writer_authority: UNPROVEN
+    predecessor: INTERRUPTED_ORPHANED
+    next_goal_admission: HOLD
+  ACTIVE:
+    authority_scope: CUSTODY_LEDGER_ONLY
+    writer_authority: ACTIVE
+    next_goal_admission: HOLD
+  EXPIRED:
+    authority_scope: CUSTODY_LEDGER_ONLY
+    writer_authority: UNPROVEN
+    reason: LEASE_EXPIRED_REQUIRES_FENCING
+    next_goal_admission: HOLD
+  FENCED:
+    authority_scope: CUSTODY_LEDGER_ONLY
+    writer_authority: RELEASED
+    predecessor: INTERRUPTED_ORPHANED
+    pm_pass: NOT_CLAIMED
+    next_goal_admission: ALLOWED_AFTER_FRESH_BASELINE
+
+recovery_rules:
+  - An expired lease is not released by a read-only observation alone.
+  - Recovery requires an exact lease id, epoch, fencing token, lease digest,
+    repository binding, the recovery-time observed canonical HEAD/status digest,
+    fenced worktree digests, and sorted overlapping paths. The lease digest
+    authenticates the predecessor's expectedHead; the observed canonical HEAD
+    may legitimately be newer. V1 validates and records these claims; it does
+    not attest the filesystem or device observation.
+  - A renewal observed after renewBy fails closed and cannot be orphan-recovered
+    by this slice.
+  - A second active lease blocks recovery.
+  - Fencing increments current epoch and fencing token monotonically.
+  - Recovery is idempotent by idempotencyKey and rejects altered retries.
+  - Events after a lease has been fenced are ledger integrity failures.
+  - V1 rejects any active successor coexisting with a fenced predecessor in
+    this custody projection; a future G2 successor lane must define a separate
+    authoritative transition before changing this policy.
+  - Historical worktrees are never deleted, reset, stashed, or mutated.
+  - The route does not mint a successor lease; a separate authority must issue
+    one after the fresh-baseline and existing G2 checks succeed.
+
+http_surface:
+  read: GET /v1/writer-leases/recovery
+  fence: POST /v1/writer-leases/recovery
+  authorization: active workspace owner or administrator
+  cache_control: no-store
+  mutation_scope: application_checked_writer_lease_audit_event_projection
+  database_durability: >-
+    AuditEvent append/delete immutability, hash chaining, and unique
+    idempotency constraints remain outside this custody-only slice.
+
+extension0809_disposition:
+  pm_pass: NOT_CLAIMED
+  closeout: NOT_CLAIMED
+  candidate: NOT_FOUND_UNPROVEN
+  writer_release: >-
+    Must be established by this custody surface from a durable lease record;
+    the feature does not fabricate a release when that record is unavailable.
+
+out_of_scope:
+  - Rich Clipboard source changes
+  - deleting or repairing old worktrees
+  - stage_commit_push_merge_release_or_deploy
+  - replacing the G2 Goal lifecycle authority
+  - minting a successor writer lease
+  - production bridge lease issuance or renewal integration
+  - claiming predecessor PM acceptance

@@ -5,6 +5,7 @@ export * from "./provider.js";
 export * from "./controlPlane.js";
 export * from "./authoritySnapshot.js";
 export * from "./executionCompanionBridge.js";
+export * from "./writerLeaseRecovery.js";
 export * from "./goalBinding.js";
 export * from "./goalLifecycle.js";
 export * from "./providerGoalBindingAttestation.js";
