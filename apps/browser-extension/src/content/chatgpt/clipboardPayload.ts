@@ -16,7 +16,8 @@ export interface ClipboardContent {
 
 export type ClipboardReadResult =
   | { status: "OK"; content: ClipboardContent }
-  | { status: "EMPTY" | "UNSUPPORTED" | "DENIED" | "FAILED" };
+  | { status: "EMPTY" | "DENIED" | "FAILED" }
+  | { status: "UNSUPPORTED"; reason?: "FILE" };
 
 export interface ClipboardReader {
   /**
@@ -30,6 +31,33 @@ export interface ClipboardReader {
   readText?: () => Promise<string>;
 }
 
+export type ClipboardDiagnosticPhase =
+  | "click"
+  | "acquisition_start"
+  | "acquisition_complete"
+  | "classification_complete"
+  | "representation_materialization"
+  | "image_handoff"
+  | "attachment_ready"
+  | "native_send_ready"
+  | "submit"
+  | "read_result"
+  | "result";
+
+export interface ClipboardDiagnosticMetadata {
+  phase: ClipboardDiagnosticPhase;
+  at: number;
+  durationMs?: number;
+  mimeCategory?: "plain" | "rich" | "image" | "file" | "empty" | "unknown";
+  byteSize?: number;
+  chunkCount?: number;
+  resultCode?: string;
+}
+
+export interface ClipboardDiagnosticsSink {
+  record(event: ClipboardDiagnosticMetadata): void;
+}
+
 const IMAGE_PRIORITY: readonly ClipboardImageMime[] = ["image/png", "image/jpeg", "image/webp"];
 const IMAGE_FILE_NAMES: Readonly<Record<ClipboardImageMime, string>> = {
   "image/png": "clipboard-image.png",
@@ -37,8 +65,41 @@ const IMAGE_FILE_NAMES: Readonly<Record<ClipboardImageMime, string>> = {
   "image/webp": "clipboard-image.webp",
 };
 
+function recordDiagnostic(
+  sink: ClipboardDiagnosticsSink | undefined,
+  phase: ClipboardDiagnosticPhase,
+  details: Omit<ClipboardDiagnosticMetadata, "phase" | "at"> = {},
+): void {
+  if (!sink) return;
+  try {
+    sink.record({ phase, at: Date.now(), ...details });
+  } catch {
+    // Diagnostics are deliberately best-effort and cannot affect clipboard UX.
+  }
+}
+
 function isPermissionDenial(error: unknown): boolean {
   return error instanceof DOMException && (error.name === "NotAllowedError" || error.name === "SecurityError");
+}
+
+function normalizedType(type: string): string {
+  return type.trim().toLowerCase();
+}
+
+function supportedImageType(type: string): ClipboardImageMime | undefined {
+  const normalized = normalizedType(type);
+  return IMAGE_PRIORITY.find(candidate => candidate === normalized);
+}
+
+function isImageType(type: string): boolean {
+  return normalizedType(type).startsWith("image/");
+}
+
+function isBlockingFileLikeType(type: string): boolean {
+  const normalized = normalizedType(type);
+  return normalized.startsWith("application/")
+    || normalized.startsWith("audio/")
+    || normalized.startsWith("video/");
 }
 
 function hasImageSignature(mimeType: ClipboardImageMime, bytes: Uint8Array): boolean {
@@ -68,47 +129,158 @@ function hasImageSignature(mimeType: ClipboardImageMime, bytes: Uint8Array): boo
   }
 }
 
-async function validatedClipboardImage(item: ClipboardItem, mimeType: ClipboardImageMime): Promise<ClipboardImage | null> {
-  const blob = await item.getType(mimeType);
-  if (blob.type.toLowerCase() !== mimeType || blob.size === 0 || blob.size > MAX_CLIPBOARD_IMAGE_BYTES) return null;
+async function validateImageBlob(
+  blob: Blob,
+  mimeType: ClipboardImageMime,
+): Promise<boolean> {
+  if (blob.type.toLowerCase() !== mimeType || blob.size === 0 || blob.size > MAX_CLIPBOARD_IMAGE_BYTES) return false;
   const bytes = new Uint8Array(await blob.slice(0, 12).arrayBuffer());
-  if (!hasImageSignature(mimeType, bytes)) return null;
+  return hasImageSignature(mimeType, bytes);
+}
+
+async function validatedClipboardImage(
+  item: ClipboardItem,
+  mimeType: ClipboardImageMime,
+  typeToken: string = mimeType,
+): Promise<ClipboardImage | null> {
+  const blob = await item.getType(typeToken);
+  if (!(await validateImageBlob(blob, mimeType))) return null;
   return { blob, mimeType, fileName: IMAGE_FILE_NAMES[mimeType] };
 }
 
-function htmlPlainText(document: Document, html: string): string {
-  const view = document.defaultView;
-  const Parser = view?.DOMParser ?? globalThis.DOMParser;
-  if (typeof Parser !== "function") return "";
-  return new Parser().parseFromString(html, "text/html").body?.textContent ?? "";
+interface ItemClassification {
+  imageItem?: ClipboardItem;
+  imageMime?: ClipboardImageMime;
+  imageTypeToken?: string;
+  imageItemCount: number;
+  hasUnsupportedImage: boolean;
+  hasBlockingFile: boolean;
+  textPlainItem?: ClipboardItem;
+  textPlainTypeToken?: string;
+  hasTextPlain: boolean;
+}
+
+function classifyItems(items: readonly ClipboardItem[]): ItemClassification {
+  const classification: ItemClassification = {
+    imageItemCount: 0,
+    hasUnsupportedImage: false,
+    hasBlockingFile: false,
+    hasTextPlain: false,
+  };
+
+  for (const item of items) {
+    const types = item.types.map(type => ({ normalized: normalizedType(type), token: type }));
+    const imageTypes = types.filter(type => isImageType(type.normalized));
+    if (imageTypes.length > 0) {
+      classification.imageItemCount += 1;
+      const selected = IMAGE_PRIORITY
+        .map(mime => imageTypes.find(type => type.normalized === mime))
+        .find(Boolean);
+      if (selected) {
+        if (!classification.imageItem) {
+          classification.imageItem = item;
+          classification.imageMime = supportedImageType(selected.normalized);
+          classification.imageTypeToken = selected.token;
+        }
+      } else {
+        classification.hasUnsupportedImage = true;
+      }
+    }
+    if (types.some(type => isBlockingFileLikeType(type.normalized))) classification.hasBlockingFile = true;
+    const plain = types.find(type => type.normalized === "text/plain");
+    if (plain && !classification.textPlainItem) {
+      classification.textPlainItem = item;
+      classification.textPlainTypeToken = plain.token;
+      classification.hasTextPlain = true;
+    }
+  }
+  return classification;
+}
+
+function resultMimeCategory(result: ClipboardReadResult): ClipboardDiagnosticMetadata["mimeCategory"] {
+  if (result.status === "OK") return result.content.images.length > 0 ? "image" : "plain";
+  if (result.status === "EMPTY") return "empty";
+  if (result.status === "UNSUPPORTED") return result.reason === "FILE" ? "file" : "unknown";
+  return "unknown";
+}
+
+function finishRead(
+  sink: ClipboardDiagnosticsSink | undefined,
+  result: ClipboardReadResult,
+  startedAt: number,
+): ClipboardReadResult {
+  recordDiagnostic(sink, "read_result", {
+    durationMs: Math.max(0, Date.now() - startedAt),
+    mimeCategory: resultMimeCategory(result),
+    resultCode: result.status === "UNSUPPORTED" && result.reason ? `${result.status}:${result.reason}` : result.status,
+  });
+  return result;
+}
+
+async function normalizeSnapshot(
+  snapshot: ClipboardReadResult,
+  sink: ClipboardDiagnosticsSink | undefined,
+): Promise<ClipboardReadResult> {
+  if (snapshot.status !== "OK") return snapshot;
+  const { content } = snapshot;
+  if (content.images.length > 1) return { status: "UNSUPPORTED" };
+  if (content.images.length === 1) {
+    const image = content.images[0]!;
+    if (!(await validateImageBlob(image.blob, image.mimeType))) return { status: "UNSUPPORTED" };
+    recordDiagnostic(sink, "representation_materialization", {
+      mimeCategory: "image",
+      byteSize: image.blob.size,
+    });
+    return {
+      status: "OK",
+      content: {
+        text: content.text,
+        images: [image],
+      },
+    };
+  }
+  // V1 intentionally does not parse HTML-only snapshots. Text snapshots are
+  // normalized to FAST_TEXT and discard any already-provided rich markup.
+  if (content.text.length > 0) {
+    return { status: "OK", content: { text: content.text, images: [] } };
+  }
+  return content.html !== undefined ? { status: "UNSUPPORTED" } : { status: "EMPTY" };
 }
 
 /**
- * Reads one user-initiated clipboard snapshot. Rich-read failures never fall
- * back to a second acquisition, so one click cannot observe two clipboard
- * generations or silently degrade an intended image send to text-only.
+ * Reads one logical clipboard transaction. The page reader is the first and
+ * only direct acquisition; the coordinator may invoke this once more through
+ * its explicit EMPTY offscreen exception. Classification happens before any
+ * Blob materialization so FAST_TEXT never pays for HTML or attachment work.
  */
 export async function readClipboardContent(
   document: Document,
   clipboard: ClipboardReader | undefined,
+  diagnostics?: ClipboardDiagnosticsSink,
 ): Promise<ClipboardReadResult> {
-  if (!clipboard) return { status: "FAILED" };
+  const startedAt = Date.now();
+  recordDiagnostic(diagnostics, "acquisition_start");
+  if (!clipboard) return finishRead(diagnostics, { status: "FAILED" }, startedAt);
   if (typeof clipboard.readSnapshot === "function") {
     try {
-      return await clipboard.readSnapshot();
+      const result = await normalizeSnapshot(await clipboard.readSnapshot(), diagnostics);
+      recordDiagnostic(diagnostics, "acquisition_complete", { durationMs: Math.max(0, Date.now() - startedAt) });
+      return finishRead(diagnostics, result, startedAt);
     } catch {
-      return { status: "FAILED" };
+      return finishRead(diagnostics, { status: "FAILED" }, startedAt);
     }
   }
   if (typeof clipboard.read !== "function") {
-    if (typeof clipboard.readText !== "function") return { status: "FAILED" };
+    if (typeof clipboard.readText !== "function") return finishRead(diagnostics, { status: "FAILED" }, startedAt);
     try {
       const text = await clipboard.readText();
-      return text.length > 0
+      const result: ClipboardReadResult = text.length > 0
         ? { status: "OK", content: { text, images: [] } }
         : { status: "EMPTY" };
+      recordDiagnostic(diagnostics, "acquisition_complete", { durationMs: Math.max(0, Date.now() - startedAt) });
+      return finishRead(diagnostics, result, startedAt);
     } catch (error) {
-      return { status: isPermissionDenial(error) ? "DENIED" : "FAILED" };
+      return finishRead(diagnostics, { status: isPermissionDenial(error) ? "DENIED" : "FAILED" }, startedAt);
     }
   }
 
@@ -116,60 +288,61 @@ export async function readClipboardContent(
   try {
     items = await clipboard.read();
   } catch (error) {
-    return { status: isPermissionDenial(error) ? "DENIED" : "FAILED" };
+    return finishRead(diagnostics, { status: isPermissionDenial(error) ? "DENIED" : "FAILED" }, startedAt);
   }
-  if (items.length === 0) return { status: "EMPTY" };
+  recordDiagnostic(diagnostics, "acquisition_complete", { durationMs: Math.max(0, Date.now() - startedAt) });
+  if (items.length === 0) return finishRead(diagnostics, { status: "EMPTY" }, startedAt);
 
-  const imageItems = items.filter(item => item.types.some(type => type.toLowerCase().startsWith("image/")));
-  if (imageItems.length > 1) return { status: "UNSUPPORTED" };
+  const classification = classifyItems(items);
+  recordDiagnostic(diagnostics, "classification_complete", {
+    mimeCategory: classification.imageItemCount > 0 ? "image" : classification.hasBlockingFile ? "file" : classification.hasTextPlain ? "plain" : "unknown",
+  });
+  if (classification.imageItemCount > 1) return finishRead(diagnostics, { status: "UNSUPPORTED" }, startedAt);
+  if (classification.hasBlockingFile) return finishRead(diagnostics, { status: "UNSUPPORTED", reason: "FILE" }, startedAt);
+  if (classification.imageItemCount === 1
+    && (!classification.imageItem || !classification.imageMime || !classification.imageTypeToken)) {
+    return finishRead(diagnostics, { status: "UNSUPPORTED", reason: "FILE" }, startedAt);
+  }
+  if (!classification.hasTextPlain && classification.imageItemCount === 0) {
+    return finishRead(diagnostics, { status: "UNSUPPORTED" }, startedAt);
+  }
 
   let image: ClipboardImage | undefined;
-  if (imageItems.length === 1) {
-    const imageItem = imageItems[0]!;
-    const normalizedTypes = imageItem.types.map(type => type.toLowerCase());
-    const selectedMime = IMAGE_PRIORITY.find(mimeType => normalizedTypes.includes(mimeType));
-    if (!selectedMime) return { status: "UNSUPPORTED" };
+  if (classification.imageItem && classification.imageMime && classification.imageTypeToken) {
     try {
-      image = await validatedClipboardImage(imageItem, selectedMime) ?? undefined;
+      image = await validatedClipboardImage(classification.imageItem, classification.imageMime, classification.imageTypeToken) ?? undefined;
     } catch {
-      return { status: "FAILED" };
+      return finishRead(diagnostics, { status: "FAILED" }, startedAt);
     }
-    if (!image) return { status: "UNSUPPORTED" };
+    if (!image) return finishRead(diagnostics, { status: "UNSUPPORTED" }, startedAt);
+    recordDiagnostic(diagnostics, "representation_materialization", {
+      mimeCategory: "image",
+      byteSize: image.blob.size,
+    });
   }
 
-  const textItem = items.find(item => item.types.includes("text/plain"));
   let text = "";
-  if (textItem) {
+  if (classification.textPlainItem && classification.textPlainTypeToken) {
     try {
-      text = await (await textItem.getType("text/plain")).text();
+      const blob = await classification.textPlainItem.getType(classification.textPlainTypeToken);
+      recordDiagnostic(diagnostics, "representation_materialization", {
+        mimeCategory: "plain",
+        byteSize: blob.size,
+      });
+      text = await blob.text();
     } catch {
-      if (image) return { status: "FAILED" };
+      return finishRead(diagnostics, { status: "FAILED" }, startedAt);
     }
   }
 
-  let html: string | undefined;
-  if (!image) {
-    const htmlItem = items.find(item => item.types.includes("text/html"));
-    if (htmlItem) {
-      try {
-        html = await (await htmlItem.getType("text/html")).text();
-        if (text.length === 0) text = htmlPlainText(document, html);
-      } catch {
-        html = undefined;
-      }
-    }
+  if (image || text.length > 0) {
+    return finishRead(diagnostics, {
+      status: "OK",
+      content: {
+        text,
+        images: image ? [image] : [],
+      },
+    }, startedAt);
   }
-
-  if (!image && text.length === 0) {
-    const hasRepresentations = items.some(item => item.types.length > 0);
-    return { status: hasRepresentations ? "UNSUPPORTED" : "EMPTY" };
-  }
-  return {
-    status: "OK",
-    content: {
-      text,
-      ...(html === undefined ? {} : { html }),
-      images: image ? [image] : [],
-    },
-  };
+  return finishRead(diagnostics, { status: "EMPTY" }, startedAt);
 }

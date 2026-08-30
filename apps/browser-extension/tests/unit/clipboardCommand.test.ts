@@ -191,6 +191,78 @@ describe("one-click clipboard image command", () => {
     expect(sendClick).toHaveBeenCalledTimes(1);
   });
 
+  it("returns immediately after a rich image handoff for fill", async () => {
+    const fixture = commandFixture();
+    const read = vi.fn(async () => [imageItem(fixture.dom)]);
+
+    const result = await executeClipboardCommand(fixture.dom.window.document, "fill", null, false, { read }, {
+      attachmentTimeoutMs: 500,
+    });
+
+    expect(result).toEqual({ status: "FILLED" });
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(fixture.assignedFiles).toHaveLength(1);
+  });
+
+  it("fences a later rich activation before a duplicate attachment while allowing FAST_TEXT", async () => {
+    vi.useFakeTimers();
+    const fixture = commandFixture();
+    const imageRead = vi.fn(async () => [imageItem(fixture.dom)]);
+    expect(await executeClipboardCommand(fixture.dom.window.document, "fill", null, false, { read: imageRead })).toEqual({
+      status: "FILLED",
+    });
+    await vi.advanceTimersByTimeAsync(800);
+
+    expect(await executeClipboardCommand(fixture.dom.window.document, "fill", null, false, { read: imageRead })).toEqual({
+      status: "BLOCKED",
+      reason: "ATTACHMENT_NOT_READY",
+    });
+    expect(imageRead).toHaveBeenCalledTimes(2);
+    expect(fixture.assignedFiles).toHaveLength(1);
+
+    resetClipboardCommandStateForTests();
+    const textRead = vi.fn(async () => [textItem(fixture.dom, "during upload")]);
+    expect(await executeClipboardCommand(fixture.dom.window.document, "fill", null, false, { read: textRead })).toEqual({
+      status: "FILLED",
+    });
+    expect(textRead).toHaveBeenCalledTimes(1);
+    expect(fixture.composer.value).toBe("during upload");
+  });
+
+  it("releases the non-blocking rich guard after the host exposes an attachment indicator", async () => {
+    vi.useFakeTimers();
+    const fixture = commandFixture();
+    const host = installReadyAttachmentHost(fixture, 10);
+    const read = vi.fn(async () => [imageItem(fixture.dom)]);
+
+    expect(await executeClipboardCommand(fixture.dom.window.document, "fill", null, false, { read })).toEqual({
+      status: "FILLED",
+    });
+    await vi.advanceTimersByTimeAsync(11);
+    await vi.advanceTimersByTimeAsync(800);
+
+    expect(await executeClipboardCommand(fixture.dom.window.document, "fill", null, false, { read })).toEqual({
+      status: "FILLED",
+    });
+    expect(host.changeCount()).toBe(2);
+  });
+
+  it("returns PARTIAL when the image handoff succeeds but mixed text cannot be inserted", async () => {
+    const fixture = commandFixture();
+    const contentEditable = fixture.dom.window.document.createElement("div");
+    contentEditable.setAttribute("contenteditable", "true");
+    Object.defineProperty(contentEditable, "isContentEditable", { configurable: true, value: false });
+    fixture.composer.replaceWith(contentEditable);
+
+    const result = await executeClipboardCommand(fixture.dom.window.document, "send", null, false, {
+      read: async () => [imageItem(fixture.dom, "caption")],
+    });
+
+    expect(result).toEqual({ status: "PARTIAL", reason: "RICH_PASTE_PARTIAL" });
+    expect(fixture.assignedFiles).toHaveLength(1);
+    expect(fixture.send.disabled).toBe(true);
+  });
+
   it("deduplicates simultaneous activations before a second clipboard read", async () => {
     const fixture = commandFixture();
     installReadyAttachmentHost(fixture);
@@ -358,8 +430,9 @@ describe("one-click clipboard image command", () => {
     expect(read).not.toHaveBeenCalled();
   });
 
-  it("does not read while an inherited attachment is pending or failed", async () => {
+  it("classifies rich content before blocking on an inherited attachment state", async () => {
     for (const markup of [`<div aria-busy="true"></div>`, `<div data-state="error"></div>`]) {
+      resetClipboardCommandStateForTests();
       const fixture = commandFixture();
       fixture.input.closest("form")!.insertAdjacentHTML("beforeend", markup);
       const read = vi.fn(async () => [imageItem(fixture.dom)]);
@@ -367,8 +440,24 @@ describe("one-click clipboard image command", () => {
         status: "BLOCKED",
         reason: "ATTACHMENT_NOT_READY",
       });
-      expect(read).not.toHaveBeenCalled();
+      expect(read).toHaveBeenCalledTimes(1);
     }
+  });
+
+  it("does not block FAST_TEXT while a background attachment is busy", async () => {
+    const fixture = commandFixture();
+    fixture.input.closest("form")!.insertAdjacentHTML("beforeend", `<div aria-busy="true"></div>`);
+    fixture.send.disabled = false;
+    const sendClick = vi.fn();
+    fixture.send.addEventListener("click", sendClick);
+
+    const result = await executeClipboardCommand(fixture.dom.window.document, "send", null, false, {
+      read: async () => [textItem(fixture.dom, "fast text")],
+    }, { sendTimeoutMs: 100 });
+
+    expect(result).toEqual({ status: "SENT" });
+    expect(fixture.composer.value).toBe("fast text");
+    expect(sendClick).toHaveBeenCalledTimes(1);
   });
 
   it("leaves an accepted image unsent when no new ready attachment appears", async () => {

@@ -45,6 +45,10 @@ export type QuickActionCommandResult =
   | { status: "FILLED" }
   | { status: "SENT" }
   | {
+      status: "PARTIAL";
+      reason: "RICH_PASTE_PARTIAL";
+    }
+  | {
       status: "BLOCKED";
       reason:
         | "SELECTOR_UNHEALTHY"
@@ -54,6 +58,7 @@ export type QuickActionCommandResult =
         | "CLIPBOARD_UNAVAILABLE"
         | "CLIPBOARD_EMPTY"
         | "CLIPBOARD_UNSUPPORTED"
+        | "CLIPBOARD_UNSUPPORTED_FILE"
         | "ATTACHMENT_UNAVAILABLE"
         | "ATTACHMENT_NOT_READY"
         | "CLIPBOARD_PERMISSION_RETRY"

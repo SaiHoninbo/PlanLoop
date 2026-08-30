@@ -63,7 +63,7 @@ describe("clipboard reader context coordinator", () => {
       },
       { readSnapshot: offscreen },
     );
-    await expect(unsupportedReader.readSnapshot?.()).resolves.toEqual({ status: "UNSUPPORTED" });
+    await expect(unsupportedReader.readSnapshot?.()).resolves.toEqual({ status: "UNSUPPORTED", reason: "FILE" });
     expect(offscreen).not.toHaveBeenCalled();
   });
 });

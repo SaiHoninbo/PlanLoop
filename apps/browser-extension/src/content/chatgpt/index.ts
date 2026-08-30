@@ -41,7 +41,7 @@ import {
 import { executeClipboardCommand } from "./clipboardCommand.js";
 import { createOffscreenClipboardReader } from "./clipboardBridge.js";
 import { createClipboardReaderForActivation } from "./clipboardReaderCoordinator.js";
-import type { ClipboardReader } from "./clipboardPayload.js";
+import type { ClipboardDiagnosticsSink, ClipboardReader } from "./clipboardPayload.js";
 import {
   acceptsClipboardPermissionStateResponse,
   nextClipboardPermissionStateRevision,
@@ -100,6 +100,22 @@ type ClipboardPermissionState = "unknown" | "granted" | "denied";
 let clipboardReadPermissionState: ClipboardPermissionState = "unknown";
 let clipboardPermissionRequestInFlight: Promise<ClipboardPermissionRequestOutcome> | null = null;
 let clipboardPermissionRequestBlockedUntil = 0;
+// Clipboard diagnostics are intentionally opt-in, in-memory only, and never
+// include clipboard content. Tests and local diagnostics may install a sink;
+// production leaves it undefined.
+let clipboardDiagnosticsSink: ClipboardDiagnosticsSink | undefined;
+
+export function setClipboardDiagnosticsSinkForTests(sink: ClipboardDiagnosticsSink | undefined): void {
+  clipboardDiagnosticsSink = sink;
+}
+
+function recordClipboardDiagnostic(phase: "click", at = Date.now()): void {
+  try {
+    clipboardDiagnosticsSink?.record({ phase, at });
+  } catch {
+    // Diagnostics cannot affect a user clipboard transaction.
+  }
+}
 // Bootstrap permission readback is asynchronous. A toolbar click may grant
 // the permission before that older readback resolves; version the state so a
 // stale `false` response cannot overwrite the newly granted state and force
@@ -330,6 +346,7 @@ async function executeClipboardFromToolbar(
   if (!isTrustedClipboardActivation(activation)) {
     return { status: "BLOCKED", reason: "USER_GESTURE_REQUIRED" };
   }
+  recordClipboardDiagnostic("click");
   if (clipboardReadPermissionState !== "granted") {
     const permission = await requestClipboardReadPermission(activation);
     if (!permission.granted) return { status: "BLOCKED", reason: "CLIPBOARD_PERMISSION_DENIED" };
@@ -348,7 +365,7 @@ async function executeClipboardFromToolbar(
     selection,
     streaming,
     clipboardReaderForActivation(activation),
-    { activation },
+    { activation, diagnostics: clipboardDiagnosticsSink },
   );
   if (result.status === "BLOCKED" && result.reason === "CLIPBOARD_UNAVAILABLE") {
     // A user can revoke the optional permission after bootstrap. Do not retry
@@ -707,21 +724,23 @@ export function executeQuickAction(
   return submitComposer(document) ? { status: "SENT" } : { status: "BLOCKED", reason: "SEND_UNAVAILABLE" };
 }
 
-function quickActionResultMessage(result: QuickActionCommandResult): string | null {
-  if (typeof result === "string" || result.status !== "BLOCKED") return null;
+function quickActionResultMessage(result: QuickActionCommandResult): { message: string; tone: "info" | "error" } | null {
+  if (result.status === "PARTIAL") return { message: "圖片已加入，但文字未能插入；已保留草稿，未自動送出。", tone: "info" };
+  if (result.status !== "BLOCKED") return null;
   switch (result.reason) {
-    case "SELECTOR_UNHEALTHY": return "目前無法插入。";
-    case "COMPOSER_UNAVAILABLE": return "找不到可輸入的位置。";
-    case "STREAMING": return "回答串流中，暫時不能送出。";
-    case "SEND_UNAVAILABLE": return "已插入，但目前無法自動送出。";
-    case "CLIPBOARD_UNAVAILABLE": return "無法讀取剪貼簿，請確認權限後再試。";
-    case "CLIPBOARD_EMPTY": return "剪貼簿沒有可貼上的文字或圖片。";
-    case "CLIPBOARD_UNSUPPORTED": return "目前不支援這種剪貼簿內容。";
-    case "ATTACHMENT_UNAVAILABLE": return "找不到可接收圖片附件的位置。";
-    case "ATTACHMENT_NOT_READY": return "圖片已加入，但尚未完成上傳，因此未送出。";
-    case "CLIPBOARD_PERMISSION_RETRY": return "已允許剪貼簿讀取，請再按一次 ↵。";
-    case "CLIPBOARD_PERMISSION_DENIED": return "未允許讀取剪貼簿；未貼入或送出。";
-    case "USER_GESTURE_REQUIRED": return "請直接點擊按鈕；未讀取剪貼簿。";
+    case "SELECTOR_UNHEALTHY": return { message: "目前無法插入。", tone: "error" };
+    case "COMPOSER_UNAVAILABLE": return { message: "找不到可輸入的位置。", tone: "error" };
+    case "STREAMING": return { message: "回答串流中，暫時不能送出。", tone: "error" };
+    case "SEND_UNAVAILABLE": return { message: "已插入，但目前無法自動送出。", tone: "error" };
+    case "CLIPBOARD_UNAVAILABLE": return { message: "無法讀取剪貼簿，請確認權限後再試。", tone: "error" };
+    case "CLIPBOARD_EMPTY": return { message: "剪貼簿沒有可貼上的文字或圖片。", tone: "error" };
+    case "CLIPBOARD_UNSUPPORTED": return { message: "目前不支援這種剪貼簿內容。", tone: "error" };
+    case "CLIPBOARD_UNSUPPORTED_FILE": return { message: "這類檔案請使用 ⌘V / Ctrl+V 貼上。", tone: "error" };
+    case "ATTACHMENT_UNAVAILABLE": return { message: "找不到可接收圖片附件的位置。", tone: "error" };
+    case "ATTACHMENT_NOT_READY": return { message: "圖片已加入，但尚未完成上傳，因此未送出。", tone: "error" };
+    case "CLIPBOARD_PERMISSION_RETRY": return { message: "已允許剪貼簿讀取，請再按一次 ↵。", tone: "error" };
+    case "CLIPBOARD_PERMISSION_DENIED": return { message: "未允許讀取剪貼簿；未貼入或送出。", tone: "error" };
+    case "USER_GESTURE_REQUIRED": return { message: "請直接點擊按鈕；未讀取剪貼簿。", tone: "error" };
     default: return null;
   }
 }
@@ -760,8 +779,8 @@ function renderQuickActionUi(root: HTMLElement, messages: readonly HTMLElement[]
     onCommand: (action, mode, selection) => executeQuickAction(action, mode, selection, streaming),
     onClipboardCommand: (mode, selection, activation) => executeClipboardFromToolbar(mode, selection, streaming, activation),
     onCommandFeedback: result => {
-      const message = quickActionResultMessage(result);
-      if (message) showTransientStatus(message, "error");
+      const feedback = quickActionResultMessage(result);
+      if (feedback) showTransientStatus(feedback.message, feedback.tone);
     },
     onToolbarCollapseChange: (location, collapsed) => {
       void persistQuickActionToolbarCollapse(location, collapsed).catch(() => undefined);
