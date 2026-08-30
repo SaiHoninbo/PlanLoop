@@ -6,27 +6,47 @@ import { readClipboardContent, type ClipboardReader, type ClipboardReadResult } 
  * reader so ordinary text keeps its transient activation behavior. Chromium
  * can expose an image-less/empty snapshot to a content script while exposing
  * the same user clipboard through the extension-owned CLIPBOARD offscreen
- * context; only that explicit EMPTY result is handed to the bridge.
+ * context; an explicit EMPTY result may be handed to the bridge when the
+ * trusted toolbar path has already confirmed the extension permission. The
+ * same path may opt into one bounded fallback when the page's Clipboard API
+ * denies the read even though that permission is already granted. Those cases
+ * occur in Chromium when the page clipboard context cannot expose image items
+ * to a content script.
  *
- * EMPTY is the one deliberate two-context exception: the page reader has
- * already returned an empty snapshot, then the bounded offscreen reader gets
- * one chance to resolve an image that the page context hid. Valid results,
- * DENIED, UNSUPPORTED, and FAILED never trigger a second acquisition; all
- * failures remain fail-closed.
+ * The offscreen reader is called at most once. It is never used after a
+ * successful, unsupported, or failed page read. EMPTY and the optional DENIED
+ * fallback are enabled independently by the already-authorized toolbar path;
+ * callers that do not have that authority retain fail-closed behavior.
  */
 export function createClipboardReaderForActivation(
   document: Document,
   pageClipboard: ClipboardReader | undefined,
   offscreenReader: ClipboardReader,
+  options: {
+    allowOffscreenOnPageEmpty?: boolean;
+    allowOffscreenOnPageDenied?: boolean;
+  } = {},
 ): ClipboardReader {
-  if (!pageClipboard || (typeof pageClipboard.read !== "function" && typeof pageClipboard.readText !== "function")) {
+  const hasPageReader = Boolean(pageClipboard
+    && (typeof pageClipboard.read === "function" || typeof pageClipboard.readText === "function"));
+  if (!hasPageReader) {
+    // A missing page Clipboard API is equivalent to a page denial for the
+    // permission-aware toolbar path. Do not start the 8-second bridge unless
+    // the caller has explicitly confirmed the optional permission; the
+    // caller can then request it and surface the normal fresh-click retry.
+    if (options.allowOffscreenOnPageEmpty === false && options.allowOffscreenOnPageDenied !== true) {
+      return { readSnapshot: async () => ({ status: "DENIED" }) };
+    }
     return offscreenReader;
   }
 
   return {
     readSnapshot: async (): Promise<ClipboardReadResult> => {
       const pageResult = await readClipboardContent(document, pageClipboard);
-      if (pageResult.status !== "EMPTY") return pageResult;
+      const shouldUseOffscreen = (pageResult.status === "EMPTY"
+        && options.allowOffscreenOnPageEmpty !== false)
+        || (pageResult.status === "DENIED" && options.allowOffscreenOnPageDenied === true);
+      if (!shouldUseOffscreen) return pageResult;
       const offscreenResult = await offscreenReader.readSnapshot?.();
       return offscreenResult ?? pageResult;
     },

@@ -280,8 +280,9 @@ function isTrustedClipboardActivation(activation: ClipboardActivation): boolean 
 /**
  * Prefer the focused ChatGPT document's Clipboard API for the activation that
  * came from the toolbar click. The coordinator uses the extension-owned
- * offscreen CLIPBOARD document only after the focused page explicitly exposes
- * an empty snapshot: Chromium can hide image items from a content script even
+ * offscreen CLIPBOARD document after the focused page explicitly exposes an
+ * empty snapshot, or denies the page read while the extension permission is
+ * already granted. Chromium can hide image items from a content script even
  * while the extension's clipboardRead permission is granted. The offscreen
  * context remains bounded and fail-closed when it cannot read the snapshot.
  */
@@ -291,6 +292,10 @@ function clipboardReaderForActivation(activation: ClipboardActivation): Clipboar
     document,
     clipboard,
     createOffscreenClipboardReader(activation),
+    {
+      allowOffscreenOnPageEmpty: clipboardReadPermissionState === "granted",
+      allowOffscreenOnPageDenied: clipboardReadPermissionState === "granted",
+    },
   );
 }
 
@@ -347,18 +352,11 @@ async function executeClipboardFromToolbar(
     return { status: "BLOCKED", reason: "USER_GESTURE_REQUIRED" };
   }
   recordClipboardDiagnostic("click");
-  if (clipboardReadPermissionState !== "granted") {
-    const permission = await requestClipboardReadPermission(activation);
-    if (!permission.granted) return { status: "BLOCKED", reason: "CLIPBOARD_PERMISSION_DENIED" };
-    clipboardPermissionRequestBlockedUntil = 0;
-    if (permission.requiresFreshActivation) {
-      return { status: "BLOCKED", reason: "CLIPBOARD_PERMISSION_RETRY" };
-    }
-  }
-  // Clipboard image items are not reliably exposed in a ChatGPT content
-  // script. Keep the user activation snapshot, then use the extension-owned
-  // offscreen CLIPBOARD document for one bounded read; the bridge returns only
-  // an in-memory snapshot to this document and never persists payload bytes.
+  // Read the focused page first. This keeps FAST_TEXT independent from the
+  // optional extension permission: ordinary text can use the page Clipboard
+  // API without a permission prompt, bridge startup, or attachment work. If
+  // that page read is unavailable, the result below may request the optional
+  // permission for one bounded extension-owned fallback on a later click.
   const result = await executeClipboardCommand(
     document,
     mode,
@@ -367,6 +365,18 @@ async function executeClipboardFromToolbar(
     clipboardReaderForActivation(activation),
     { activation, diagnostics: clipboardDiagnosticsSink },
   );
+  if (result.status === "BLOCKED"
+    && (result.reason === "CLIPBOARD_UNAVAILABLE" || result.reason === "CLIPBOARD_EMPTY")
+    && clipboardReadPermissionState !== "granted") {
+    const permission = await requestClipboardReadPermission(activation);
+    if (!permission.granted) return { status: "BLOCKED", reason: "CLIPBOARD_PERMISSION_DENIED" };
+    // The page read already consumed this transaction's read slot. Always
+    // require a fresh click after authorization so the retry can perform at
+    // most one page read plus one bounded offscreen fallback, without a
+    // second command racing the current transaction or duplicating a send.
+    clipboardPermissionRequestBlockedUntil = 0;
+    return { status: "BLOCKED", reason: "CLIPBOARD_PERMISSION_RETRY" };
+  }
   if (result.status === "BLOCKED" && result.reason === "CLIPBOARD_UNAVAILABLE") {
     // A user can revoke the optional permission after bootstrap. Do not retry
     // in this activation; make the next fresh click re-enter the broker path.
