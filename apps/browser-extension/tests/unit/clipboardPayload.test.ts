@@ -216,6 +216,54 @@ describe("clipboard payload reader", () => {
     expect(readText).not.toHaveBeenCalled();
   });
 
+  it("fails a stalled clipboard acquisition within the transaction budget", async () => {
+    vi.useFakeTimers();
+    try {
+      const pending = readClipboardContent(
+        document(),
+        { read: () => new Promise<readonly ClipboardItem[]>(() => undefined) },
+        undefined,
+        { timeoutMs: 1_000 },
+      );
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      await expect(pending).resolves.toEqual({ status: "FAILED" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps verified plain text when optional HTML materialization stalls", async () => {
+    vi.useFakeTimers();
+    try {
+      const textBlob = new Blob(["plain"], { type: "text/plain" });
+      const item = {
+        types: ["text/plain", "text/html"],
+        getType: vi.fn((type: string) => type === "text/plain"
+          ? Promise.resolve(textBlob)
+          : new Promise<Blob>(() => undefined)),
+        presentationStyle: "unspecified",
+      } as unknown as ClipboardItem;
+
+      const pending = readClipboardContent(
+        document(),
+        { read: async () => [item] },
+        undefined,
+        { includeHtml: true, timeoutMs: 1_000 },
+      );
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      await expect(pending).resolves.toEqual({
+        status: "OK",
+        content: { text: "plain", images: [] },
+      });
+      expect(item.getType).toHaveBeenCalledWith("text/plain");
+      expect(item.getType).toHaveBeenCalledWith("text/html");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("keeps the legacy readText path only when rich clipboard read is unavailable", async () => {
     const readText = vi.fn(async () => "legacy text");
 

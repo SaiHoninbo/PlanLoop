@@ -73,9 +73,18 @@ export interface ClipboardReadOptions {
    * disabled so a normal text paste never pays the HTML Blob cost.
    */
   includeHtml?: boolean;
+  /**
+   * Bounds one logical clipboard acquisition, including representation
+   * materialization. This is a responsiveness guard, not a content-size
+   * policy: a slow browser clipboard fails closed instead of holding the
+   * toolbar transaction until the offscreen bridge's 8–10 second timeout.
+   */
+  timeoutMs?: number;
 }
 
 const IMAGE_PRIORITY: readonly ClipboardImageMime[] = ["image/png", "image/jpeg", "image/webp"];
+const DEFAULT_CLIPBOARD_READ_TIMEOUT_MS = 2_500;
+const MAX_CLIPBOARD_HTML_BYTES = 2 * 1024 * 1024;
 const IMAGE_FILE_NAMES: Readonly<Record<ClipboardImageMime, string>> = {
   "image/png": "clipboard-image.png",
   "image/jpeg": "clipboard-image.jpg",
@@ -97,6 +106,45 @@ function recordDiagnostic(
 
 function isPermissionDenial(error: unknown): boolean {
   return error instanceof DOMException && (error.name === "NotAllowedError" || error.name === "SecurityError");
+}
+
+class ClipboardReadTimeoutError extends Error {
+  constructor() {
+    super("clipboard read timed out");
+    this.name = "ClipboardReadTimeoutError";
+  }
+}
+
+/**
+ * Races one clipboard operation against the remaining transaction budget.
+ * The late operation is still observed so a rejected promise cannot become an
+ * unhandled rejection, but its result is ignored after the budget expires.
+ */
+function awaitClipboardBudget<T>(operation: Promise<T>, deadline: number): Promise<T> {
+  const remainingMs = deadline - Date.now();
+  if (remainingMs <= 0) return Promise.reject(new ClipboardReadTimeoutError());
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new ClipboardReadTimeoutError());
+    }, remainingMs);
+    operation.then(
+      value => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(value);
+      },
+      error => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
 }
 
 function normalizedType(type: string): string {
@@ -308,11 +356,15 @@ export async function readClipboardContent(
   options: ClipboardReadOptions = {},
 ): Promise<ClipboardReadResult> {
   const startedAt = Date.now();
+  const timeoutMs = Math.max(1, options.timeoutMs ?? DEFAULT_CLIPBOARD_READ_TIMEOUT_MS);
+  const deadline = startedAt + timeoutMs;
+  const withinBudget = <T>(operation: Promise<T>): Promise<T> => awaitClipboardBudget(operation, deadline);
   recordDiagnostic(diagnostics, "acquisition_start");
   if (!clipboard) return finishRead(diagnostics, { status: "FAILED" }, startedAt);
   if (typeof clipboard.readSnapshot === "function") {
     try {
-      const result = await normalizeSnapshot(await clipboard.readSnapshot(), diagnostics, options);
+      const snapshot = await withinBudget(clipboard.readSnapshot());
+      const result = await withinBudget(normalizeSnapshot(snapshot, diagnostics, options));
       recordDiagnostic(diagnostics, "acquisition_complete", { durationMs: Math.max(0, Date.now() - startedAt) });
       return finishRead(diagnostics, result, startedAt);
     } catch {
@@ -322,7 +374,7 @@ export async function readClipboardContent(
   if (typeof clipboard.read !== "function") {
     if (typeof clipboard.readText !== "function") return finishRead(diagnostics, { status: "FAILED" }, startedAt);
     try {
-      const text = await clipboard.readText();
+      const text = await withinBudget(clipboard.readText());
       const result: ClipboardReadResult = text.length > 0
         ? { status: "OK", content: { text, images: [] } }
         : { status: "EMPTY" };
@@ -335,7 +387,7 @@ export async function readClipboardContent(
 
   let items: readonly ClipboardItem[];
   try {
-    items = await clipboard.read();
+    items = await withinBudget(clipboard.read());
   } catch (error) {
     return finishRead(diagnostics, { status: isPermissionDenial(error) ? "DENIED" : "FAILED" }, startedAt);
   }
@@ -365,7 +417,7 @@ export async function readClipboardContent(
   let image: ClipboardImage | undefined;
   if (classification.imageItem && classification.imageMime && classification.imageTypeToken) {
     try {
-      image = await validatedClipboardImage(classification.imageItem, classification.imageMime, classification.imageTypeToken) ?? undefined;
+      image = await withinBudget(validatedClipboardImage(classification.imageItem, classification.imageMime, classification.imageTypeToken)) ?? undefined;
     } catch {
       return finishRead(diagnostics, { status: "FAILED" }, startedAt);
     }
@@ -379,12 +431,12 @@ export async function readClipboardContent(
   let text = "";
   if (classification.textPlainItem && classification.textPlainTypeToken) {
     try {
-      const blob = await classification.textPlainItem.getType(classification.textPlainTypeToken);
+      const blob = await withinBudget(classification.textPlainItem.getType(classification.textPlainTypeToken));
       recordDiagnostic(diagnostics, "representation_materialization", {
         mimeCategory: "plain",
         byteSize: blob.size,
       });
-      text = await blob.text();
+      text = await withinBudget(blob.text());
     } catch {
       return finishRead(diagnostics, { status: "FAILED" }, startedAt);
     }
@@ -395,12 +447,15 @@ export async function readClipboardContent(
     const htmlType = classification.textPlainItem.types.find(type => normalizedType(type) === "text/html");
     if (htmlType) {
       try {
-        const blob = await classification.textPlainItem.getType(htmlType);
+        const blob = await withinBudget(classification.textPlainItem.getType(htmlType));
         recordDiagnostic(diagnostics, "representation_materialization", {
           mimeCategory: "rich",
           byteSize: blob.size,
         });
-        html = await blob.text();
+        // HTML is an optional enhancement. A copied rich page can expose a
+        // very large HTML representation even when its visible text is tiny;
+        // never make the user wait to materialize that representation.
+        if (blob.size <= MAX_CLIPBOARD_HTML_BYTES) html = await withinBudget(blob.text());
       } catch {
         // Rich markup is an enhancement. Preserve the verified plain text if
         // a browser exposes a broken/unsupported HTML representation.
