@@ -83,7 +83,7 @@ export interface ClipboardReadOptions {
 }
 
 const IMAGE_PRIORITY: readonly ClipboardImageMime[] = ["image/png", "image/jpeg", "image/webp"];
-const DEFAULT_CLIPBOARD_READ_TIMEOUT_MS = 2_500;
+export const DEFAULT_CLIPBOARD_READ_TIMEOUT_MS = 2_500;
 const MAX_CLIPBOARD_HTML_BYTES = 2 * 1024 * 1024;
 const IMAGE_FILE_NAMES: Readonly<Record<ClipboardImageMime, string>> = {
   "image/png": "clipboard-image.png",

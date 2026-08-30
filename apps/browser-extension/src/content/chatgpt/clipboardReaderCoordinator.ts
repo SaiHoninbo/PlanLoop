@@ -1,4 +1,45 @@
-import { readClipboardContent, type ClipboardReader, type ClipboardReadResult } from "./clipboardPayload.js";
+import {
+  DEFAULT_CLIPBOARD_READ_TIMEOUT_MS,
+  readClipboardContent,
+  type ClipboardReader,
+  type ClipboardReadResult,
+} from "./clipboardPayload.js";
+
+function remainingBudgetMs(deadline: number): number {
+  return Math.max(0, deadline - Date.now());
+}
+
+/**
+ * Bounds a fallback operation without changing the bridge protocol. The
+ * underlying request remains observed after timeout, but its late result can
+ * never extend the user-visible clipboard transaction or become authoritative.
+ */
+function awaitWithinDeadline<T>(operation: Promise<T>, deadline: number): Promise<T | undefined> {
+  const remainingMs = remainingBudgetMs(deadline);
+  if (remainingMs <= 0) return Promise.resolve(undefined);
+  return new Promise<T | undefined>(resolve => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      resolve(undefined);
+    }, remainingMs);
+    operation.then(
+      value => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(value);
+      },
+      () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(undefined);
+      },
+    );
+  });
+}
 
 /**
  * Coordinates the two browser clipboard contexts without changing the host
@@ -28,6 +69,7 @@ export function createClipboardReaderForActivation(
     allowOffscreenOnPageDenied?: boolean;
     allowOffscreenOnPageUnsupportedImage?: boolean;
     materializeHtml?: boolean;
+    timeoutMs?: number;
   } = {},
 ): ClipboardReader {
   const hasPageReader = Boolean(pageClipboard
@@ -40,14 +82,30 @@ export function createClipboardReaderForActivation(
     if (options.allowOffscreenOnPageEmpty === false && options.allowOffscreenOnPageDenied !== true) {
       return { readSnapshot: async () => ({ status: "DENIED" }) };
     }
-    return offscreenReader;
+    return {
+      readSnapshot: async (): Promise<ClipboardReadResult> => {
+        if (typeof offscreenReader.readSnapshot !== "function") return { status: "FAILED" };
+        const deadline = Date.now() + Math.max(1, options.timeoutMs ?? DEFAULT_CLIPBOARD_READ_TIMEOUT_MS);
+        if (remainingBudgetMs(deadline) <= 0) return { status: "FAILED" };
+        const result = await awaitWithinDeadline(offscreenReader.readSnapshot(), deadline);
+        return result ?? { status: "FAILED" };
+      },
+    };
   }
 
   return {
     readSnapshot: async (): Promise<ClipboardReadResult> => {
-      const pageResult = await readClipboardContent(document, pageClipboard, undefined, {
-        includeHtml: options.materializeHtml === true,
-      });
+      const deadline = Date.now() + Math.max(1, options.timeoutMs ?? DEFAULT_CLIPBOARD_READ_TIMEOUT_MS);
+      const pageTimeoutMs = remainingBudgetMs(deadline);
+      if (pageTimeoutMs <= 0) return { status: "FAILED" };
+      const pageResult = await awaitWithinDeadline(
+        readClipboardContent(document, pageClipboard, undefined, {
+          includeHtml: options.materializeHtml === true,
+          timeoutMs: pageTimeoutMs,
+        }),
+        deadline,
+      );
+      if (!pageResult) return { status: "FAILED" };
       const shouldUseOffscreen = (pageResult.status === "EMPTY"
         && options.allowOffscreenOnPageEmpty !== false)
         || (pageResult.status === "DENIED" && options.allowOffscreenOnPageDenied === true)
@@ -55,18 +113,29 @@ export function createClipboardReaderForActivation(
           && pageResult.reason === "IMAGE"
           && options.allowOffscreenOnPageUnsupportedImage === true);
       if (!shouldUseOffscreen) return pageResult;
-      const offscreenResult = await offscreenReader.readSnapshot?.();
+      if (typeof offscreenReader.readSnapshot !== "function") return pageResult;
+      if (remainingBudgetMs(deadline) <= 0) return pageResult;
+      const offscreenResult = await awaitWithinDeadline(offscreenReader.readSnapshot(), deadline);
       if (!offscreenResult) return pageResult;
       // The bridge is an untrusted transport boundary. Re-run the same
       // bounded normalization and image validation on the receiver side; a
       // snapshot must never become a trusted bypass merely because it came
       // from an extension-owned context.
-      return readClipboardContent(
-        document,
-        { readSnapshot: async () => offscreenResult },
-        undefined,
-        { includeHtml: options.materializeHtml === true },
+      const normalizationTimeoutMs = remainingBudgetMs(deadline);
+      if (normalizationTimeoutMs <= 0) return { status: "FAILED" };
+      const normalized = await awaitWithinDeadline(
+        readClipboardContent(
+          document,
+          { readSnapshot: async () => offscreenResult },
+          undefined,
+          {
+            includeHtml: options.materializeHtml === true,
+            timeoutMs: normalizationTimeoutMs,
+          },
+        ),
+        deadline,
       );
+      return normalized ?? { status: "FAILED" };
     },
   };
 }

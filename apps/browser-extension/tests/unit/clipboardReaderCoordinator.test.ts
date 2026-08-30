@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { JSDOM } from "jsdom";
 import { createClipboardReaderForActivation } from "../../src/content/chatgpt/clipboardReaderCoordinator.js";
-import type { ClipboardReader } from "../../src/content/chatgpt/clipboardPayload.js";
+import type { ClipboardReadResult, ClipboardReader } from "../../src/content/chatgpt/clipboardPayload.js";
 
 const validPngHeader = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
@@ -69,6 +69,25 @@ describe("clipboard reader context coordinator", () => {
 
     await expect(reader.readSnapshot?.()).resolves.toEqual({ status: "DENIED" });
     expect(offscreen).not.toHaveBeenCalled();
+  });
+
+  it("bounds an authorized offscreen read when the page has no Clipboard API", async () => {
+    vi.useFakeTimers();
+    try {
+      const offscreen = vi.fn(() => new Promise<ClipboardReadResult>(() => undefined));
+      const reader = createClipboardReaderForActivation(
+        document(),
+        undefined,
+        { readSnapshot: offscreen },
+        { allowOffscreenOnPageEmpty: true, timeoutMs: 1_000 },
+      );
+      const pending = reader.readSnapshot?.();
+      await vi.advanceTimersByTimeAsync(1_000);
+      await expect(pending).resolves.toEqual({ status: "FAILED" });
+      expect(offscreen).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("does not use the bridge after an explicit page denial unless authorized", async () => {
@@ -147,5 +166,60 @@ describe("clipboard reader context coordinator", () => {
 
     await expect(reader.readSnapshot?.()).resolves.toEqual({ status: "DENIED" });
     expect(offscreen).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { label: "empty", page: async () => [] as readonly ClipboardItem[], option: "allowOffscreenOnPageEmpty" as const, pageResult: { status: "EMPTY" } as const },
+    { label: "denied", page: async () => { throw new DOMException("denied", "NotAllowedError"); }, option: "allowOffscreenOnPageDenied" as const, pageResult: { status: "DENIED" } as const },
+    {
+      label: "unsupported image",
+      page: async () => [{ types: ["image/tiff"], getType: vi.fn(), presentationStyle: "unspecified" } as unknown as ClipboardItem],
+      option: "allowOffscreenOnPageUnsupportedImage" as const,
+      pageResult: { status: "UNSUPPORTED", reason: "IMAGE" } as const,
+    },
+  ])("keeps the $label fallback inside one bounded transaction budget", async ({ page, option, pageResult }) => {
+    vi.useFakeTimers();
+    try {
+      const offscreen = vi.fn(() => new Promise<ClipboardReadResult>(() => undefined));
+      const reader = createClipboardReaderForActivation(
+        document(),
+        { read: page },
+        { readSnapshot: offscreen },
+        { [option]: true, timeoutMs: 1_000 },
+      );
+      const pending = reader.readSnapshot?.();
+      await vi.advanceTimersByTimeAsync(1_000);
+      await expect(pending).resolves.toEqual(pageResult);
+      expect(offscreen).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("gives the offscreen fallback only the remaining transaction budget", async () => {
+    vi.useFakeTimers();
+    try {
+      const offscreen = vi.fn(() => new Promise<ClipboardReadResult>(resolve => {
+        setTimeout(() => resolve({
+          status: "OK",
+          content: {
+            text: "",
+            images: [{ blob: new Blob([validPngHeader], { type: "image/png" }), mimeType: "image/png", fileName: "clipboard-image.png" }],
+          },
+        }), 150);
+      }));
+      const reader = createClipboardReaderForActivation(
+        document(),
+        { read: () => new Promise<readonly ClipboardItem[]>(resolve => setTimeout(() => resolve([]), 900)) },
+        { readSnapshot: offscreen },
+        { allowOffscreenOnPageEmpty: true, timeoutMs: 1_000 },
+      );
+      const pending = reader.readSnapshot?.();
+      await vi.advanceTimersByTimeAsync(1_000);
+      await expect(pending).resolves.toEqual({ status: "EMPTY" });
+      expect(offscreen).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

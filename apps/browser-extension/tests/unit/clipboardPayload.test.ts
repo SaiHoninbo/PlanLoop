@@ -317,6 +317,31 @@ describe("clipboard payload reader", () => {
     expect(item.getType).toHaveBeenCalledWith("text/html");
   });
 
+  it("keeps plain text and skips an oversized HTML enhancement", async () => {
+    const textBlob = new Blob(["plain"], { type: "text/plain" });
+    const htmlText = vi.fn(async () => "<p>rich</p>");
+    const oversizedHtml = {
+      size: 2 * 1024 * 1024 + 1,
+      type: "text/html",
+      text: htmlText,
+    } as unknown as Blob;
+    const item = clipboardItem(["text/plain", "text/html"], {
+      "text/plain": textBlob,
+      "text/html": oversizedHtml,
+    });
+
+    await expect(readClipboardContent(
+      document(),
+      { read: async () => [item] },
+      undefined,
+      { includeHtml: true },
+    )).resolves.toEqual({
+      status: "OK",
+      content: { text: "plain", images: [] },
+    });
+    expect(htmlText).not.toHaveBeenCalled();
+  });
+
   it("accepts JPEG and WebP signatures with fixed privacy-preserving filenames", async () => {
     const cases = [
       {
