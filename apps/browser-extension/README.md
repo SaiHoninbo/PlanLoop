@@ -2,7 +2,7 @@
 
 PlanLoop Extension 是一個 Chrome-first 的 Manifest V3 擴充功能，用來改善 ChatGPT 長對話的使用體驗。
 
-目前版本為 1.0：在 Gate 2 safe-collapse、Quick Actions 與本機收藏之上，提供 Chrome Side Panel 對話導航、浮動 logo／toolbar 雙入口 toggle、分頁隔離 snapshot，以及集中在同一個 Side Panel 的頁籤設定介面。
+目前版本為 1.0.1：在 Gate 2 safe-collapse、Quick Actions 與本機收藏之上，提供 Chrome Side Panel 對話導航、浮動 logo／toolbar 雙入口 toggle、分頁隔離 snapshot，以及安全的圖片剪貼簿 MIME fallback 與診斷能力。
 
 ## 目前狀態
 
@@ -12,10 +12,10 @@ gate_2:
   status: implemented_verified_pushed
   browser: system_Google_Chrome_local_QA_passed
   repository: SaiHoninbo/PlanLoopExtension
-release_1_0:
-  module: Chrome Side Panel toggle and unified control surface
-  status: implemented_verified_local_closeout_committed
-  version: 1.0
+release_1_0_1:
+  module: Clipboard image MIME fallback and bounded diagnostics
+  status: implemented_verified_pushed
+  version: 1.0.1
   git_closeout: reconciled_and_committed
 ```
 
@@ -32,7 +32,7 @@ release_1_0:
 
 ## 權限
 
-1.0 使用最小 runtime 權限：`storage`、`sidePanel`、`activeTab`，並只宣告 ChatGPT host access；Side Panel toggle 需要 Chrome 141 以上。
+1.0.1 使用最小 runtime 權限：`storage`、`sidePanel`、`activeTab`，並只宣告 ChatGPT host access；Side Panel toggle 需要 Chrome 141 以上。
 
 ```yaml
 named_api_permissions:

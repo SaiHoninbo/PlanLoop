@@ -6,7 +6,8 @@ const ROOT = process.cwd();
 const DIST = path.join(ROOT, "dist");
 const ARTIFACTS = path.join(ROOT, "artifacts");
 const BROWSERS = ["chrome", "edge"] as const;
-const RELEASE_VERSION = "1.0";
+const packageJson = JSON.parse(await fs.readFile(path.join(ROOT, "package.json"), "utf8")) as { version: string };
+const RELEASE_VERSION = packageJson.version;
 
 function crc32(input: Buffer): number {
   let crc = 0xffffffff;

@@ -5,7 +5,8 @@ import path from "node:path";
 const ROOT = process.cwd();
 const DIST = path.join(ROOT, "dist");
 const ARTIFACTS = path.join(ROOT, "artifacts");
-const RELEASE_VERSION = "1.0";
+const packageJson = JSON.parse(await fs.readFile(path.join(ROOT, "package.json"), "utf8")) as { version: string };
+const RELEASE_VERSION = packageJson.version;
 const BROWSERS = ["chrome", "edge"] as const;
 const EXPECTED_FILES = ["background.js", "content.js", "icon128.png", "icon16.png", "icon48.png", "manifest.json", "offscreen.html", "offscreen.js", "shared-quickActions.js", "sidepanel.css", "sidepanel.html", "sidepanel.js"];
 

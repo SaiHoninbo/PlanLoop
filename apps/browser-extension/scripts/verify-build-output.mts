@@ -10,7 +10,6 @@ const manifest = JSON.parse(await fs.readFile("dist/manifest.json", "utf8"));
 const packageJson = JSON.parse(await fs.readFile("package.json", "utf8"));
 const packageLock = JSON.parse(await fs.readFile("package-lock.json", "utf8"));
 const baseManifest = JSON.parse(await fs.readFile("manifests/manifest.base.json", "utf8"));
-const releaseVersion = "1.0";
 const versionSources = {
   "package.json#/version": packageJson.version,
   "package-lock.json#/version": packageLock.version,
@@ -18,6 +17,7 @@ const versionSources = {
   "manifests/manifest.base.json#/version": baseManifest.version,
   "dist/manifest.json#/version": manifest.version,
 };
+const releaseVersion = packageJson.version;
 if (Object.values(versionSources).some((version) => version !== releaseVersion)) {
   throw new Error(`Release version mismatch: ${JSON.stringify(versionSources)}`);
 }
