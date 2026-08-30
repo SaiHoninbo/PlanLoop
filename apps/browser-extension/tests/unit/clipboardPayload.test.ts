@@ -248,6 +248,27 @@ describe("clipboard payload reader", () => {
     expect(item.getType).not.toHaveBeenCalledWith("text/html");
   });
 
+  it("materializes HTML only when the rich fallback explicitly opts in", async () => {
+    const item = clipboardItem(["text/plain", "text/html"], {
+      "text/plain": new Blob(["plain"], { type: "text/plain" }),
+      "text/html": new Blob(["<p><strong>rich</strong></p>"], { type: "text/html" }),
+    });
+
+    const result = await readClipboardContent(
+      document(),
+      { read: async () => [item] },
+      undefined,
+      { includeHtml: true },
+    );
+
+    expect(result).toEqual({
+      status: "OK",
+      content: { text: "plain", html: "<p><strong>rich</strong></p>", images: [] },
+    });
+    expect(item.getType).toHaveBeenCalledWith("text/plain");
+    expect(item.getType).toHaveBeenCalledWith("text/html");
+  });
+
   it("accepts JPEG and WebP signatures with fixed privacy-preserving filenames", async () => {
     const cases = [
       {
@@ -321,6 +342,18 @@ describe("clipboard payload reader", () => {
     await expect(readClipboardContent(document(), { readSnapshot })).resolves.toEqual({
       status: "OK",
       content: { text: "plain", images: [] },
+    });
+  });
+
+  it("retains snapshot HTML only for the explicitly requested rich fallback", async () => {
+    const readSnapshot = vi.fn(async () => ({
+      status: "OK",
+      content: { text: "plain", html: "<p>rich</p>", images: [] },
+    } as const));
+
+    await expect(readClipboardContent(document(), { readSnapshot }, undefined, { includeHtml: true })).resolves.toEqual({
+      status: "OK",
+      content: { text: "plain", html: "<p>rich</p>", images: [] },
     });
   });
 

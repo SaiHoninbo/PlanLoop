@@ -19,7 +19,7 @@ async function send(message: RuntimeMessage): Promise<void> {
 
 async function readAndForward(requestId: string): Promise<void> {
   try {
-    const result = await readClipboardContent(document, navigator.clipboard);
+    const result = await readClipboardContent(document, navigator.clipboard, undefined, { includeHtml: true });
     if (result.status !== "OK") {
       await send({
         type: "CLIPBOARD_BRIDGE_RESULT",

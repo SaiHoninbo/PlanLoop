@@ -537,4 +537,67 @@ describe("one-click clipboard image command", () => {
     expect(fixture.assignedFiles).toHaveLength(1);
     expect(sendClick).not.toHaveBeenCalled();
   });
+
+  it("accepts an observed native text paste before any clipboard API read", async () => {
+    const fixture = commandFixture();
+    fixture.send.disabled = false;
+    const read = vi.fn(async () => [textItem(fixture.dom, "fallback must not run")]);
+    Object.defineProperty(fixture.dom.window.document, "execCommand", {
+      configurable: true,
+      value: vi.fn((command: string) => {
+        if (command !== "paste") return false;
+        fixture.composer.value = "native host text";
+        fixture.composer.dispatchEvent(new fixture.dom.window.Event("input", { bubbles: true }));
+        return true;
+      }),
+    });
+
+    await expect(executeClipboardCommand(fixture.dom.window.document, "fill", null, false, { read })).resolves.toEqual({
+      status: "FILLED",
+    });
+    expect(fixture.composer.value).toBe("native host text");
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it("completes the image handoff when the host paste event accepts text but ignores its file item", async () => {
+    const fixture = commandFixture();
+    const read = vi.fn(async () => [imageItem(fixture.dom, "caption")]);
+    installReadyAttachmentHost(fixture);
+    class FakeClipboardEvent extends fixture.dom.window.Event {
+      readonly clipboardData: DataTransfer;
+
+      constructor(type: string, init: { clipboardData: DataTransfer }) {
+        super(type, { bubbles: true, cancelable: true });
+        this.clipboardData = init.clipboardData;
+      }
+    }
+    Object.defineProperty(fixture.dom.window, "ClipboardEvent", {
+      configurable: true,
+      value: FakeClipboardEvent,
+    });
+    fixture.composer.addEventListener("paste", event => {
+      const clipboardData = (event as ClipboardEvent).clipboardData;
+      fixture.composer.value = clipboardData?.getData("text/plain") ?? "";
+      fixture.composer.dispatchEvent(new fixture.dom.window.Event("input", { bubbles: true }));
+    });
+
+    const result = await executeClipboardCommand(fixture.dom.window.document, "fill", null, false, { read });
+
+    expect(result).toEqual({ status: "FILLED" });
+    expect(fixture.composer.value).toBe("caption");
+    expect(fixture.assignedFiles).toHaveLength(1);
+    expect(read).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not expand a large text payload into the composer when native paste is unavailable", async () => {
+    const fixture = commandFixture();
+    const payload = "x".repeat(32 * 1024 + 1);
+    const read = vi.fn(async () => [textItem(fixture.dom, payload)]);
+
+    await expect(executeClipboardCommand(fixture.dom.window.document, "fill", null, false, { read })).resolves.toEqual({
+      status: "BLOCKED",
+      reason: "CLIPBOARD_LARGE_TEXT",
+    });
+    expect(fixture.composer.value).toBe("");
+  });
 });

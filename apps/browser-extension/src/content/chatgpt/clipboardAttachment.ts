@@ -78,6 +78,18 @@ export type AttachmentAttemptResult =
   | { status: "UNAVAILABLE"; mutationAttempted: false }
   | { status: "STALE" | "FAILED"; mutationAttempted: true };
 
+export interface NativeAttachmentObservation {
+  binding: ComposerActivationBinding;
+  shell: HTMLElement;
+  baselineIndicators: ReadonlySet<Element>;
+  baselineBusy: ReadonlySet<Element>;
+  baselineErrors: ReadonlySet<Element>;
+}
+
+export type NativeAttachmentReadyResult =
+  | { status: "READY"; indicator: Element }
+  | { status: "STALE" | "FAILED" | "AMBIGUOUS" | "TIMEOUT" };
+
 function hostOwned(element: Element): boolean {
   return !element.closest("[data-planloop-owned], [data-planloop-quick-actions='true']");
 }
@@ -147,6 +159,110 @@ export function resolveComposerAttachmentTarget(
 
 function matchingSet(root: HTMLElement, selector: string): ReadonlySet<Element> {
   return new Set([...root.querySelectorAll(selector)].filter(hostOwned));
+}
+
+export function captureNativeAttachmentObservation(
+  document: Document,
+  binding: ComposerActivationBinding,
+): NativeAttachmentObservation | null {
+  if (!isComposerActivationCurrent(document, binding)) return null;
+  const shell = composerShell(binding.composer);
+  if (!shell || !shell.isConnected || !hostOwned(shell)) return null;
+  return {
+    binding,
+    shell,
+    baselineIndicators: matchingSet(shell, ATTACHMENT_INDICATOR_SELECTOR),
+    baselineBusy: matchingSet(shell, ATTACHMENT_BUSY_SELECTOR),
+    baselineErrors: matchingSet(shell, ATTACHMENT_ERROR_SELECTOR),
+  };
+}
+
+function nativeAttachmentRoots(observation: NativeAttachmentObservation): Element[] {
+  const roots = new Set<Element>();
+  for (const node of matchingSet(observation.shell, ATTACHMENT_INDICATOR_SELECTOR)) {
+    if (observation.baselineIndicators.has(node)) continue;
+    const candidateRoot = node.closest(ATTACHMENT_ROOT_SELECTOR);
+    if (candidateRoot && observation.baselineIndicators.has(candidateRoot)) continue;
+    roots.add(candidateRoot && observation.shell.contains(candidateRoot) ? candidateRoot : node);
+  }
+  return [...roots].filter(root => ![...roots].some(other => other !== root && other.contains(root)));
+}
+
+function isNativeAttachmentReady(
+  observation: NativeAttachmentObservation,
+  indicator: Element,
+): boolean {
+  if (!indicatorIsReady(indicator)) return false;
+  if (hasNewMatch(observation.shell, ATTACHMENT_BUSY_SELECTOR, observation.baselineBusy)
+    || hasNewMatch(observation.shell, ATTACHMENT_ERROR_SELECTOR, observation.baselineErrors)) return false;
+  const roots = nativeAttachmentRoots(observation);
+  return roots.length === 1 && roots[0] === indicator;
+}
+
+/** Waits for an attachment produced by the host's native paste handler. */
+export async function waitForNativeComposerAttachmentReady(
+  document: Document,
+  observation: NativeAttachmentObservation,
+  timeoutMs = ATTACHMENT_WAIT_TIMEOUT_MS,
+): Promise<NativeAttachmentReadyResult> {
+  const view = document.defaultView;
+  if (!view || !isComposerActivationCurrent(document, observation.binding)) return { status: "STALE" };
+  return new Promise(resolve => {
+    let settled = false;
+    let frame: number | null = null;
+    let timeout: number | null = null;
+    let previousIndicator: Element | null = null;
+    const Observer = view.MutationObserver;
+    const observer = typeof Observer === "function" ? new Observer(() => schedule()) : null;
+    const finish = (result: NativeAttachmentReadyResult): void => {
+      if (settled) return;
+      settled = true;
+      if (frame !== null) {
+        if (view.cancelAnimationFrame) view.cancelAnimationFrame(frame);
+        else view.clearTimeout(frame);
+      }
+      if (timeout !== null) view.clearTimeout(timeout);
+      observer?.disconnect();
+      resolve(result);
+    };
+    const check = (): void => {
+      frame = null;
+      if (settled) return;
+      if (!isComposerActivationCurrent(document, observation.binding)) {
+        finish({ status: "STALE" });
+        return;
+      }
+      if (hasNewMatch(observation.shell, ATTACHMENT_ERROR_SELECTOR, observation.baselineErrors)) {
+        finish({ status: "FAILED" });
+        return;
+      }
+      const roots = nativeAttachmentRoots(observation);
+      if (roots.length > 1) {
+        finish({ status: "AMBIGUOUS" });
+        return;
+      }
+      const indicator = roots[0] ?? null;
+      if (indicator && previousIndicator === indicator && isNativeAttachmentReady(observation, indicator)) {
+        finish({ status: "READY", indicator });
+        return;
+      }
+      previousIndicator = indicator && isNativeAttachmentReady(observation, indicator) ? indicator : null;
+      schedule();
+    };
+    const schedule = (): void => {
+      if (settled || frame !== null) return;
+      if (view.requestAnimationFrame) frame = view.requestAnimationFrame(check);
+      else frame = view.setTimeout(check, 16);
+    };
+    observer?.observe(observation.shell, {
+      subtree: true,
+      childList: true,
+      attributes: true,
+      attributeFilter: ["aria-busy", "aria-hidden", "class", "data-state", "src", "style"],
+    });
+    timeout = view.setTimeout(() => finish({ status: "TIMEOUT" }), Math.max(1, timeoutMs));
+    check();
+  });
 }
 
 function createImageFile(document: Document, image: ClipboardImage): File | null {

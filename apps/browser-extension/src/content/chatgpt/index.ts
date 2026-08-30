@@ -371,6 +371,7 @@ function clipboardReaderForActivation(activation: ClipboardActivation): Clipboar
       allowOffscreenOnPageEmpty: clipboardReadPermissionState === "granted",
       allowOffscreenOnPageDenied: clipboardReadPermissionState === "granted",
       allowOffscreenOnPageUnsupportedImage: clipboardReadPermissionState === "granted",
+      materializeHtml: true,
     },
   );
 }
@@ -822,6 +823,7 @@ function quickActionResultMessage(result: QuickActionCommandResult): { message: 
     case "CLIPBOARD_EMPTY": return { message: "剪貼簿沒有可貼上的文字或圖片。", tone: "error" };
     case "CLIPBOARD_UNSUPPORTED": return { message: "目前不支援這種剪貼簿內容。", tone: "error" };
     case "CLIPBOARD_UNSUPPORTED_FILE": return { message: "這類檔案請使用 ⌘V / Ctrl+V 貼上。", tone: "error" };
+    case "CLIPBOARD_LARGE_TEXT": return { message: "內容太長，請使用 ⌘V / Ctrl+V 讓 ChatGPT 以附件方式貼上。", tone: "error" };
     case "ATTACHMENT_UNAVAILABLE": return { message: "找不到可接收圖片附件的位置。", tone: "error" };
     case "ATTACHMENT_NOT_READY": return { message: "圖片已加入，但尚未完成上傳，因此未送出。", tone: "error" };
     case "CLIPBOARD_PERMISSION_RETRY": return { message: "已允許剪貼簿讀取，請再按一次 ↵。", tone: "error" };

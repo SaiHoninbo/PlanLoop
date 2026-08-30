@@ -35,6 +35,9 @@ export interface ClipboardReader {
 
 export type ClipboardDiagnosticPhase =
   | "click"
+  | "native_probe"
+  | "host_paste_event"
+  | "host_mutation"
   | "acquisition_start"
   | "acquisition_complete"
   | "classification_complete"
@@ -62,6 +65,14 @@ export interface ClipboardDiagnosticMetadata {
 
 export interface ClipboardDiagnosticsSink {
   record(event: ClipboardDiagnosticMetadata): void;
+}
+
+export interface ClipboardReadOptions {
+  /**
+   * Materialize text/html only for the rich fallback. FAST_TEXT keeps this
+   * disabled so a normal text paste never pays the HTML Blob cost.
+   */
+  includeHtml?: boolean;
 }
 
 const IMAGE_PRIORITY: readonly ClipboardImageMime[] = ["image/png", "image/jpeg", "image/webp"];
@@ -247,6 +258,7 @@ function finishRead(
 async function normalizeSnapshot(
   snapshot: ClipboardReadResult,
   sink: ClipboardDiagnosticsSink | undefined,
+  options: ClipboardReadOptions,
 ): Promise<ClipboardReadResult> {
   if (snapshot.status !== "OK") return snapshot;
   const { content } = snapshot;
@@ -262,14 +274,23 @@ async function normalizeSnapshot(
       status: "OK",
       content: {
         text: content.text,
+        ...(options.includeHtml && content.html !== undefined ? { html: content.html } : {}),
         images: [image],
       },
     };
   }
-  // V1 intentionally does not parse HTML-only snapshots. Text snapshots are
-  // normalized to FAST_TEXT and discard any already-provided rich markup.
+  // HTML-only snapshots remain unsupported: without text/plain there is no
+  // trusted text fallback and the native paste probe is the only path that
+  // can preserve such a host-specific representation.
   if (content.text.length > 0) {
-    return { status: "OK", content: { text: content.text, images: [] } };
+    return {
+      status: "OK",
+      content: {
+        text: content.text,
+        ...(options.includeHtml && content.html !== undefined ? { html: content.html } : {}),
+        images: [],
+      },
+    };
   }
   return content.html !== undefined ? { status: "UNSUPPORTED" } : { status: "EMPTY" };
 }
@@ -284,13 +305,14 @@ export async function readClipboardContent(
   document: Document,
   clipboard: ClipboardReader | undefined,
   diagnostics?: ClipboardDiagnosticsSink,
+  options: ClipboardReadOptions = {},
 ): Promise<ClipboardReadResult> {
   const startedAt = Date.now();
   recordDiagnostic(diagnostics, "acquisition_start");
   if (!clipboard) return finishRead(diagnostics, { status: "FAILED" }, startedAt);
   if (typeof clipboard.readSnapshot === "function") {
     try {
-      const result = await normalizeSnapshot(await clipboard.readSnapshot(), diagnostics);
+      const result = await normalizeSnapshot(await clipboard.readSnapshot(), diagnostics, options);
       recordDiagnostic(diagnostics, "acquisition_complete", { durationMs: Math.max(0, Date.now() - startedAt) });
       return finishRead(diagnostics, result, startedAt);
     } catch {
@@ -368,11 +390,31 @@ export async function readClipboardContent(
     }
   }
 
+  let html: string | undefined;
+  if (options.includeHtml && classification.textPlainItem) {
+    const htmlType = classification.textPlainItem.types.find(type => normalizedType(type) === "text/html");
+    if (htmlType) {
+      try {
+        const blob = await classification.textPlainItem.getType(htmlType);
+        recordDiagnostic(diagnostics, "representation_materialization", {
+          mimeCategory: "rich",
+          byteSize: blob.size,
+        });
+        html = await blob.text();
+      } catch {
+        // Rich markup is an enhancement. Preserve the verified plain text if
+        // a browser exposes a broken/unsupported HTML representation.
+        html = undefined;
+      }
+    }
+  }
+
   if (image || text.length > 0) {
     return finishRead(diagnostics, {
       status: "OK",
       content: {
         text,
+        ...(html !== undefined ? { html } : {}),
         images: image ? [image] : [],
       },
     }, startedAt);

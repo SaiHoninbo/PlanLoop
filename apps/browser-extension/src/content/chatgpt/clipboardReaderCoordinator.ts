@@ -27,6 +27,7 @@ export function createClipboardReaderForActivation(
     allowOffscreenOnPageEmpty?: boolean;
     allowOffscreenOnPageDenied?: boolean;
     allowOffscreenOnPageUnsupportedImage?: boolean;
+    materializeHtml?: boolean;
   } = {},
 ): ClipboardReader {
   const hasPageReader = Boolean(pageClipboard
@@ -44,7 +45,9 @@ export function createClipboardReaderForActivation(
 
   return {
     readSnapshot: async (): Promise<ClipboardReadResult> => {
-      const pageResult = await readClipboardContent(document, pageClipboard);
+      const pageResult = await readClipboardContent(document, pageClipboard, undefined, {
+        includeHtml: options.materializeHtml === true,
+      });
       const shouldUseOffscreen = (pageResult.status === "EMPTY"
         && options.allowOffscreenOnPageEmpty !== false)
         || (pageResult.status === "DENIED" && options.allowOffscreenOnPageDenied === true)
@@ -53,7 +56,17 @@ export function createClipboardReaderForActivation(
           && options.allowOffscreenOnPageUnsupportedImage === true);
       if (!shouldUseOffscreen) return pageResult;
       const offscreenResult = await offscreenReader.readSnapshot?.();
-      return offscreenResult ?? pageResult;
+      if (!offscreenResult) return pageResult;
+      // The bridge is an untrusted transport boundary. Re-run the same
+      // bounded normalization and image validation on the receiver side; a
+      // snapshot must never become a trusted bypass merely because it came
+      // from an extension-owned context.
+      return readClipboardContent(
+        document,
+        { readSnapshot: async () => offscreenResult },
+        undefined,
+        { includeHtml: options.materializeHtml === true },
+      );
     },
   };
 }

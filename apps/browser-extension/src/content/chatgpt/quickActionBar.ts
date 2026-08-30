@@ -1,4 +1,5 @@
 import type { QuickAction, QuickActionClickMode } from "../../shared/quickActions.js";
+import type { ClipboardContent, ClipboardDiagnosticsSink } from "./clipboardPayload.js";
 import { SELECTORS } from "./selectorContract.js";
 export type { ClipboardContent } from "./clipboardPayload.js";
 
@@ -24,6 +25,31 @@ export interface NativeComposerSendTarget {
 
 export interface ComposerPasteReceipt {
   composer: HTMLElement;
+}
+
+export type ClipboardHostMutationKind = "TEXT" | "RICH" | "ATTACHMENT";
+
+export interface ClipboardHostMutation {
+  kind: ClipboardHostMutationKind;
+}
+
+interface ClipboardHostMutationBaseline {
+  composer: HTMLElement;
+  value?: string;
+  textContent: string;
+  html?: string;
+  indicators: ReadonlySet<Element>;
+}
+
+export interface ClipboardNativePasteAttempt {
+  commandAccepted: boolean;
+  mutation: ClipboardHostMutation | null;
+}
+
+export function isNativeClipboardPasteAvailable(document: Document): boolean {
+  return typeof (document as Document & {
+    execCommand?: (command: string, showUi?: boolean, value?: string) => boolean;
+  }).execCommand === "function";
 }
 
 export interface StableDocumentRouteResult<T> {
@@ -59,6 +85,7 @@ export type QuickActionCommandResult =
         | "CLIPBOARD_EMPTY"
         | "CLIPBOARD_UNSUPPORTED"
         | "CLIPBOARD_UNSUPPORTED_FILE"
+        | "CLIPBOARD_LARGE_TEXT"
         | "ATTACHMENT_UNAVAILABLE"
         | "ATTACHMENT_NOT_READY"
         | "CLIPBOARD_PERMISSION_RETRY"
@@ -245,6 +272,255 @@ export function isComposerActivationCurrent(document: Document, binding: Compose
 
 function isTextComposer(composer: HTMLElement): composer is HTMLTextAreaElement | HTMLInputElement {
   return composer instanceof HTMLTextAreaElement || composer instanceof HTMLInputElement;
+}
+
+const HOST_ATTACHMENT_INDICATOR_SELECTOR = [
+  "[data-attachment-id]",
+  "[data-file-id]",
+  "[data-testid*='attachment' i]",
+  "[data-testid*='file-preview' i]",
+  "[data-testid*='upload-preview' i]",
+  "img[src^='blob:']",
+  "button[aria-label*='remove attachment' i]",
+  "button[aria-label*='remove file' i]",
+  "button[aria-label*='移除附件']",
+  "button[aria-label*='移除檔案']",
+].join(",");
+
+function hostAttachmentIndicators(document: Document): ReadonlySet<Element> {
+  return new Set([...document.querySelectorAll<Element>(HOST_ATTACHMENT_INDICATOR_SELECTOR)]
+    .filter(element => !element.closest("[data-planloop-owned], [data-planloop-quick-actions='true']")));
+}
+
+export function captureClipboardHostMutationBaseline(
+  document: Document,
+  composer: HTMLElement,
+): ClipboardHostMutationBaseline {
+  return {
+    composer,
+    ...(isTextComposer(composer) ? { value: composer.value } : {}),
+    textContent: composer.textContent ?? "",
+    ...(composer.isContentEditable ? { html: composer.innerHTML } : {}),
+    indicators: hostAttachmentIndicators(document),
+  };
+}
+
+function detectClipboardHostMutation(
+  document: Document,
+  binding: ComposerActivationBinding,
+  baseline: ClipboardHostMutationBaseline,
+): ClipboardHostMutation | null {
+  if (!isComposerActivationCurrent(document, binding)) return null;
+  const composer = baseline.composer;
+  const currentIndicators = hostAttachmentIndicators(document);
+  if ([...currentIndicators].some(element => !baseline.indicators.has(element))) {
+    return { kind: "ATTACHMENT" };
+  }
+  if (isTextComposer(composer)) {
+    return composer.value !== baseline.value ? { kind: "TEXT" } : null;
+  }
+  if (composer.isContentEditable) {
+    if (composer.innerHTML !== baseline.html) return { kind: "RICH" };
+    if ((composer.textContent ?? "") !== baseline.textContent) return { kind: "TEXT" };
+  }
+  return null;
+}
+
+function recordClipboardDiagnostic(
+  sink: ClipboardDiagnosticsSink | undefined,
+  phase: "native_probe" | "host_paste_event" | "host_mutation",
+  details: Record<string, unknown> = {},
+): void {
+  try {
+    sink?.record({ phase, at: Date.now(), ...details } as Parameters<ClipboardDiagnosticsSink["record"]>[0]);
+  } catch {
+    // Diagnostics are best effort and never alter the paste transaction.
+  }
+}
+
+function restoreComposerSelectionForPaste(
+  document: Document,
+  binding: ComposerActivationBinding,
+  selection: ComposerSelection | null,
+): boolean {
+  if (!isComposerActivationCurrent(document, binding)) return false;
+  const composer = binding.composer;
+  composer.focus();
+  if (isTextComposer(composer)) {
+    const valueLength = composer.value.length;
+    const start = Math.max(0, Math.min(valueLength, selection?.composer === composer ? selection.start ?? valueLength : valueLength));
+    const end = Math.max(start, Math.min(valueLength, selection?.composer === composer ? selection.end ?? start : start));
+    composer.setSelectionRange(start, end);
+    return true;
+  }
+  if (!composer.isContentEditable) return false;
+  const currentSelection = document.getSelection();
+  if (!currentSelection) return false;
+  currentSelection.removeAllRanges();
+  if (selection?.composer === composer && selection.range && composer.contains(selection.range.commonAncestorContainer)) {
+    currentSelection.addRange(selection.range.cloneRange());
+    return true;
+  }
+  const range = document.createRange();
+  range.selectNodeContents(composer);
+  range.collapse(false);
+  currentSelection.addRange(range);
+  return true;
+}
+
+function observeClipboardHostMutation(
+  document: Document,
+  binding: ComposerActivationBinding,
+  baseline: ClipboardHostMutationBaseline,
+  timeoutMs: number,
+): Promise<ClipboardHostMutation | null> {
+  const view = document.defaultView;
+  if (!view) return Promise.resolve(null);
+  return new Promise(resolve => {
+    let settled = false;
+    let frame: number | null = null;
+    let timeout: number | null = null;
+    const Observer = view.MutationObserver;
+    const deadline = Date.now() + Math.max(1, timeoutMs);
+    let observer: MutationObserver | null = null;
+    const finish = (mutation: ClipboardHostMutation | null): void => {
+      if (settled) return;
+      settled = true;
+      if (frame !== null) {
+        if (view.cancelAnimationFrame) view.cancelAnimationFrame(frame);
+        else view.clearTimeout(frame);
+      }
+      if (timeout !== null) view.clearTimeout(timeout);
+      observer?.disconnect();
+      resolve(mutation);
+    };
+    const check = (): void => {
+      frame = null;
+      if (settled) return;
+      const mutation = detectClipboardHostMutation(document, binding, baseline);
+      if (mutation) {
+        finish(mutation);
+        return;
+      }
+      if (Date.now() >= deadline) finish(null);
+      else schedule();
+    };
+    const schedule = (): void => {
+      if (settled || frame !== null) return;
+      if (view.requestAnimationFrame) frame = view.requestAnimationFrame(check);
+      else frame = view.setTimeout(check, 16);
+    };
+    if (typeof Observer === "function") observer = new Observer(check);
+    observer?.observe(document, { subtree: true, childList: true, characterData: true, attributes: true });
+    timeout = view.setTimeout(() => finish(detectClipboardHostMutation(document, binding, baseline)), Math.max(1, timeoutMs));
+    check();
+  });
+}
+
+/**
+ * Attempts the browser's trusted paste command synchronously in the click
+ * stack. The boolean returned by execCommand is not trusted; only an observed
+ * mutation in the captured composer/host is accepted.
+ */
+export function attemptNativeClipboardPaste(
+  document: Document,
+  binding: ComposerActivationBinding,
+  selection: ComposerSelection | null,
+  diagnostics?: ClipboardDiagnosticsSink,
+  timeoutMs = 120,
+): Promise<ClipboardNativePasteAttempt> {
+  const startedAt = Date.now();
+  const execCommand = (document as Document & {
+    execCommand?: (command: string, showUi?: boolean, value?: string) => boolean;
+  }).execCommand;
+  if (typeof execCommand !== "function") {
+    recordClipboardDiagnostic(diagnostics, "native_probe", { durationMs: Date.now() - startedAt, resultCode: "UNAVAILABLE" });
+    return Promise.resolve({ commandAccepted: false, mutation: null });
+  }
+  const baseline = captureClipboardHostMutationBaseline(document, binding.composer);
+  if (!restoreComposerSelectionForPaste(document, binding, selection)) {
+    recordClipboardDiagnostic(diagnostics, "native_probe", { durationMs: Date.now() - startedAt, resultCode: "NOT_READY" });
+    return Promise.resolve({ commandAccepted: false, mutation: null });
+  }
+  let commandAccepted = false;
+  const observe = observeClipboardHostMutation(document, binding, baseline, timeoutMs);
+  try {
+    commandAccepted = execCommand.call(document, "paste", false);
+  } catch {
+    commandAccepted = false;
+  }
+  recordClipboardDiagnostic(diagnostics, "native_probe", {
+    durationMs: Date.now() - startedAt,
+    resultCode: commandAccepted ? "COMMAND_ACCEPTED" : "COMMAND_UNAVAILABLE",
+  });
+  return observe.then(mutation => {
+    if (mutation) recordClipboardDiagnostic(diagnostics, "host_mutation", { resultCode: mutation.kind });
+    return { commandAccepted, mutation };
+  });
+}
+
+function createClipboardTransfer(document: Document, content: ClipboardContent): DataTransfer | null {
+  const DataTransferConstructor = document.defaultView?.DataTransfer ?? globalThis.DataTransfer;
+  if (typeof DataTransferConstructor !== "function") return null;
+  try {
+    const transfer = new DataTransferConstructor();
+    if (content.text) transfer.setData("text/plain", content.text);
+    if (content.html) transfer.setData("text/html", content.html);
+    const image = content.images[0];
+    if (image) {
+      const FileConstructor = document.defaultView?.File ?? globalThis.File;
+      if (typeof FileConstructor !== "function") return null;
+      transfer.items.add(new FileConstructor([image.blob], image.fileName, { type: image.mimeType }));
+    }
+    return transfer;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Tier-2 host paste-event adapter. It is intentionally best-effort and never
+ * bypasses the trusted activation gate; custom insertion remains the final
+ * bounded fallback when the host ignores this untrusted event.
+ */
+export function attemptClipboardPasteEvent(
+  document: Document,
+  binding: ComposerActivationBinding,
+  selection: ComposerSelection | null,
+  content: ClipboardContent,
+  diagnostics?: ClipboardDiagnosticsSink,
+  timeoutMs = 160,
+): Promise<ClipboardNativePasteAttempt> {
+  const startedAt = Date.now();
+  const view = document.defaultView;
+  const ClipboardEventConstructor = view?.ClipboardEvent ?? globalThis.ClipboardEvent;
+  if (typeof ClipboardEventConstructor !== "function") {
+    recordClipboardDiagnostic(diagnostics, "host_paste_event", { durationMs: Date.now() - startedAt, resultCode: "UNAVAILABLE" });
+    return Promise.resolve({ commandAccepted: false, mutation: null });
+  }
+  const baseline = captureClipboardHostMutationBaseline(document, binding.composer);
+  if (!restoreComposerSelectionForPaste(document, binding, selection)) {
+    return Promise.resolve({ commandAccepted: false, mutation: null });
+  }
+  const transfer = createClipboardTransfer(document, content);
+  if (!transfer) return Promise.resolve({ commandAccepted: false, mutation: null });
+  const observe = observeClipboardHostMutation(document, binding, baseline, timeoutMs);
+  let dispatched = false;
+  try {
+    let event: Event;
+    event = new ClipboardEventConstructor("paste", { bubbles: true, cancelable: true, clipboardData: transfer });
+    dispatched = binding.composer.dispatchEvent(event);
+  } catch {
+    dispatched = false;
+  }
+  recordClipboardDiagnostic(diagnostics, "host_paste_event", {
+    durationMs: Date.now() - startedAt,
+    resultCode: dispatched ? "DISPATCHED" : "FAILED",
+  });
+  return observe.then(mutation => {
+    if (mutation) recordClipboardDiagnostic(diagnostics, "host_mutation", { resultCode: mutation.kind });
+    return { commandAccepted: dispatched, mutation };
+  });
 }
 
 export function captureComposerSelection(document: Document): ComposerSelection | null {

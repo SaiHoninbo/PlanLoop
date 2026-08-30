@@ -1,23 +1,32 @@
 import { inspectSelectorHealth } from "./selectorContract.js";
 import {
   attachClipboardImages,
+  captureNativeAttachmentObservation,
   isComposerAttachmentReady,
   isComposerAttachmentSurfaceIdle,
+  waitForNativeComposerAttachmentReady,
   waitForComposerAttachmentReady,
+  type NativeAttachmentObservation,
   type ComposerAttachmentReceipt,
 } from "./clipboardAttachment.js";
 import {
   readClipboardContent,
+  type ClipboardContent,
   type ClipboardDiagnosticsSink,
   type ClipboardReader,
 } from "./clipboardPayload.js";
 import {
+  attemptClipboardPasteEvent,
+  attemptNativeClipboardPaste,
   captureComposerActivationBinding,
+  isNativeClipboardPasteAvailable,
   isComposerActivationCurrent,
   isCompositionActive,
   pasteComposerWithReceipt,
   submitNativeComposerTarget,
   waitForNativeComposerSendTarget,
+  type ClipboardHostMutation,
+  type ComposerActivationBinding,
   type ComposerSelection,
   type ClipboardActivation,
   type QuickActionCommandResult,
@@ -25,6 +34,10 @@ import {
 
 const CLIPBOARD_TRANSACTION_DEDUPE_MS = 750;
 const DEFAULT_RICH_HANDOFF_GUARD_TIMEOUT_MS = 15_000;
+// Custom insertion is intentionally bounded. Large payloads must be handled
+// by the host paste/card pipeline; silently inserting the full string would
+// recreate the 1.0.2 renderer freeze when the native route is unavailable.
+const MAX_CUSTOM_TEXT_FALLBACK_LENGTH = 32 * 1024;
 const RICH_HANDOFF_INDICATOR_SELECTOR = [
   "[data-attachment-id]",
   "[data-file-id]",
@@ -40,7 +53,9 @@ let clipboardTransactionInFlight = false;
 let clipboardTransactionBlockedUntil = 0;
 
 interface RichHandoffGuard {
-  receipt: ComposerAttachmentReceipt;
+  binding: ComposerAttachmentReceipt["binding"];
+  shell: HTMLElement;
+  baselineIndicators: ReadonlySet<Element>;
   expiresAt: number;
 }
 
@@ -76,8 +91,8 @@ function clearRichHandoffGuard(): void {
 }
 
 function hasNewRichHandoffIndicator(guard: RichHandoffGuard): boolean {
-  const elements = [...guard.receipt.shell.querySelectorAll<Element>(RICH_HANDOFF_INDICATOR_SELECTOR)];
-  return elements.some(element => !guard.receipt.baselineIndicators.has(element));
+  const elements = [...guard.shell.querySelectorAll<Element>(RICH_HANDOFF_INDICATOR_SELECTOR)];
+  return elements.some(element => !guard.baselineIndicators.has(element));
 }
 
 /**
@@ -88,20 +103,31 @@ function hasNewRichHandoffIndicator(guard: RichHandoffGuard): boolean {
 function richHandoffGuardActive(document: Document, binding: { composer: HTMLElement }): boolean {
   const guard = richHandoffGuard;
   if (!guard) return false;
-  if (Date.now() >= guard.expiresAt || !isComposerActivationCurrent(document, guard.receipt.binding)) {
+  if (Date.now() >= guard.expiresAt || !isComposerActivationCurrent(document, guard.binding)) {
     clearRichHandoffGuard();
     return false;
   }
-  if (hasNewRichHandoffIndicator(guard) || !isComposerAttachmentSurfaceIdle(document, guard.receipt.binding)) {
+  if (hasNewRichHandoffIndicator(guard) || !isComposerAttachmentSurfaceIdle(document, guard.binding)) {
     clearRichHandoffGuard();
     return false;
   }
-  return guard.receipt.composer === binding.composer;
+  return guard.binding.composer === binding.composer;
 }
 
 function armRichHandoffGuard(receipt: ComposerAttachmentReceipt, timeoutMs: number | undefined): void {
   richHandoffGuard = {
-    receipt,
+    binding: receipt.binding,
+    shell: receipt.shell,
+    baselineIndicators: receipt.baselineIndicators,
+    expiresAt: Date.now() + Math.max(1, timeoutMs ?? DEFAULT_RICH_HANDOFF_GUARD_TIMEOUT_MS),
+  };
+}
+
+function armNativeRichHandoffGuard(observation: NativeAttachmentObservation, timeoutMs: number | undefined): void {
+  richHandoffGuard = {
+    binding: observation.binding,
+    shell: observation.shell,
+    baselineIndicators: observation.baselineIndicators,
     expiresAt: Date.now() + Math.max(1, timeoutMs ?? DEFAULT_RICH_HANDOFF_GUARD_TIMEOUT_MS),
   };
 }
@@ -129,10 +155,64 @@ async function finishResult(
   return result;
 }
 
+async function finishNativeMutation(
+  document: Document,
+  mode: "fill" | "send",
+  signaledStreaming: boolean,
+  binding: ComposerActivationBinding,
+  mutation: ClipboardHostMutation,
+  nativeAttachmentObservation: NativeAttachmentObservation | null,
+  options: ClipboardCommandOptions,
+): Promise<QuickActionCommandResult> {
+  if (mutation.kind === "ATTACHMENT") {
+    if (mode === "fill") {
+      if (nativeAttachmentObservation) armNativeRichHandoffGuard(nativeAttachmentObservation, options.attachmentTimeoutMs);
+      return finishResult(options.diagnostics, { status: "FILLED" });
+    }
+    if (!nativeAttachmentObservation) {
+      return finishResult(options.diagnostics, { status: "BLOCKED", reason: "ATTACHMENT_NOT_READY" });
+    }
+    const attachmentReady = await waitForNativeComposerAttachmentReady(
+      document,
+      nativeAttachmentObservation,
+      options.attachmentTimeoutMs,
+    );
+    if (attachmentReady.status !== "READY") {
+      return finishResult(options.diagnostics, { status: "BLOCKED", reason: "ATTACHMENT_NOT_READY" });
+    }
+    try { options.diagnostics?.record({ phase: "attachment_ready", at: Date.now() }); } catch { /* best effort */ }
+  } else if (mode === "fill") {
+    return finishResult(options.diagnostics, { status: "FILLED" });
+  }
+
+  if (!isComposerActivationCurrent(document, binding)) {
+    return finishResult(options.diagnostics, { status: "BLOCKED", reason: "SEND_UNAVAILABLE" });
+  }
+  const sendTarget = await waitForNativeComposerSendTarget(document, binding.composer, options.sendTimeoutMs);
+  if (sendTarget) {
+    try { options.diagnostics?.record({ phase: "native_send_ready", at: Date.now() }); } catch { /* best effort */ }
+  }
+  const latestHealth = inspectSelectorHealth(document);
+  const latestStreaming = isStreaming(document, signaledStreaming);
+  if (latestHealth.health !== "HEALTHY") {
+    return finishResult(options.diagnostics, { status: "BLOCKED", reason: "SELECTOR_UNHEALTHY" });
+  }
+  if (latestStreaming || isCompositionActive(document)) {
+    return finishResult(options.diagnostics, { status: "BLOCKED", reason: latestStreaming ? "STREAMING" : "SEND_UNAVAILABLE" });
+  }
+  if (!sendTarget || !isComposerActivationCurrent(document, binding) || !submitNativeComposerTarget(document, sendTarget)) {
+    return finishResult(options.diagnostics, { status: "BLOCKED", reason: "SEND_UNAVAILABLE" });
+  }
+  try { options.diagnostics?.record({ phase: "submit", at: Date.now() }); } catch { /* best effort */ }
+  return finishResult(options.diagnostics, { status: "SENT" });
+}
+
 /**
- * Executes one clipboard transaction. FAST_TEXT never waits on an attachment
- * surface; SAFE_RICH returns after host file-input handoff for fill and keeps
- * the existing attachment/native-send readiness checks for send.
+ * Executes one clipboard transaction. The host-native route is attempted
+ * first; only an observed mutation can short-circuit acquisition. Fallback
+ * FAST_TEXT never waits on an attachment surface, while SAFE_RICH returns
+ * after host file-input handoff for fill and keeps the existing
+ * attachment/native-send readiness checks for send.
  */
 export async function executeClipboardCommand(
   document: Document,
@@ -157,17 +237,81 @@ export async function executeClipboardCommand(
 
   clipboardTransactionInFlight = true;
   try {
-    const readResult = await readClipboardContent(document, clipboard, options.diagnostics);
+    // Native paste is attempted synchronously while the trusted click's
+    // transient activation is still live. No clipboard API read happens on a
+    // host-accepted path, which lets ChatGPT preserve rich formatting,
+    // pasted-text cards, and image attachments itself.
+    if (isNativeClipboardPasteAvailable(document)) {
+      const nativeAttachmentObservation = captureNativeAttachmentObservation(document, binding);
+      const nativeAttempt = attemptNativeClipboardPaste(document, binding, selection, options.diagnostics);
+      const nativeResult = await nativeAttempt;
+      if (nativeResult.mutation) {
+        return finishNativeMutation(
+          document,
+          mode,
+          signaledStreaming,
+          binding,
+          nativeResult.mutation,
+          nativeAttachmentObservation,
+          options,
+        );
+      }
+      if (!isComposerActivationCurrent(document, binding)) {
+        return finishResult(options.diagnostics, { status: "BLOCKED", reason: "SEND_UNAVAILABLE" });
+      }
+    }
+
+    const readResult = await readClipboardContent(document, clipboard, options.diagnostics, { includeHtml: true });
     if (readResult.status !== "OK") return finishResult(options.diagnostics, clipboardReadBlockReason(readResult));
     if (!isComposerActivationCurrent(document, binding)) {
       return finishResult(options.diagnostics, { status: "BLOCKED", reason: "SEND_UNAVAILABLE" });
     }
 
     const { text, html, images } = readResult.content;
+
+    // Some hosts ignore execCommand("paste") but honor a paste event. This
+    // remains best-effort (and untrusted); observed host mutation is required
+    // before it can short-circuit the custom fallback.
+    const eventAttachmentObservation = images.length > 0
+      ? captureNativeAttachmentObservation(document, binding)
+      : null;
+    const hostPasteAttempt = attemptClipboardPasteEvent(
+      document,
+      binding,
+      selection,
+      readResult.content,
+      options.diagnostics,
+    );
+    const hostPasteResult = await hostPasteAttempt;
+    let hostTextMutation: ClipboardHostMutation | null = null;
+    if (hostPasteResult.mutation && (hostPasteResult.mutation.kind === "ATTACHMENT" || images.length === 0)) {
+      return finishNativeMutation(
+        document,
+        mode,
+        signaledStreaming,
+        binding,
+        hostPasteResult.mutation,
+        eventAttachmentObservation,
+        options,
+      );
+    }
+    // A host may accept the HTML/text part of a mixed paste event while
+    // ignoring its File item. Keep the mutation (so we do not insert text a
+    // second time), then continue through the custom bounded image handoff.
+    // This is the only path where a text/rich mutation is intentionally not
+    // treated as the complete result.
+    if (hostPasteResult.mutation) hostTextMutation = hostPasteResult.mutation;
+    if (!isComposerActivationCurrent(document, binding)) {
+      return finishResult(options.diagnostics, { status: "BLOCKED", reason: "SEND_UNAVAILABLE" });
+    }
     if (images.length === 0) {
-      // FAST_TEXT is intentionally independent from attachment-surface state.
-      // It only materializes text/plain and uses the existing host transaction.
-      const pasteReceipt = pasteComposerWithReceipt(document, text, selection, undefined, binding.composer);
+      // The host-equivalent routes failed. Keep a bounded short-text fallback;
+      // large payloads must not be expanded into the React editor by the
+      // extension because that is precisely the 1.0.2 UX regression.
+      if (text.length > MAX_CUSTOM_TEXT_FALLBACK_LENGTH) {
+        return finishResult(options.diagnostics, { status: "BLOCKED", reason: "CLIPBOARD_LARGE_TEXT" });
+      }
+      const pasteReceipt = pasteComposerWithReceipt(document, text, selection, html, binding.composer);
       if (!pasteReceipt) return finishResult(options.diagnostics, { status: "BLOCKED", reason: "COMPOSER_UNAVAILABLE" });
       if (mode === "fill") return finishResult(options.diagnostics, { status: "FILLED" });
       const sendTarget = await waitForNativeComposerSendTarget(document, binding.composer, options.sendTimeoutMs);
@@ -204,10 +348,10 @@ export async function executeClipboardCommand(
       options.diagnostics?.record({ phase: "image_handoff", at: Date.now(), mimeCategory: "image", byteSize: images[0]?.blob.size });
     } catch { /* best effort */ }
 
-    if (text.length > 0) {
-      // Mixed image+text intentionally uses plain text only; clipboard HTML is
-      // never forwarded through the attachment path.
-      const pasteReceipt = pasteComposerWithReceipt(document, text, selection, undefined, binding.composer);
+    if (text.length > 0 && !hostTextMutation) {
+      // Mixed image+text keeps the attachment path bounded while preserving
+      // safe HTML when the host fallback can accept it.
+      const pasteReceipt = pasteComposerWithReceipt(document, text, selection, html, binding.composer);
       if (!pasteReceipt) {
         return finishResult(options.diagnostics, { status: "PARTIAL", reason: "RICH_PASTE_PARTIAL" });
       }
