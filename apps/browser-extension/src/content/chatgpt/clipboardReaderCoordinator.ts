@@ -14,9 +14,10 @@ import { readClipboardContent, type ClipboardReader, type ClipboardReadResult } 
  * to a content script.
  *
  * The offscreen reader is called at most once. It is never used after a
- * successful, unsupported, or failed page read. EMPTY and the optional DENIED
- * fallback are enabled independently by the already-authorized toolbar path;
- * callers that do not have that authority retain fail-closed behavior.
+ * successful, file-unsupported, or failed page read. EMPTY, IMAGE-unsupported,
+ * and the optional DENIED fallback are enabled independently by the
+ * already-authorized toolbar path; callers that do not have that authority
+ * retain fail-closed behavior.
  */
 export function createClipboardReaderForActivation(
   document: Document,
@@ -25,6 +26,7 @@ export function createClipboardReaderForActivation(
   options: {
     allowOffscreenOnPageEmpty?: boolean;
     allowOffscreenOnPageDenied?: boolean;
+    allowOffscreenOnPageUnsupportedImage?: boolean;
   } = {},
 ): ClipboardReader {
   const hasPageReader = Boolean(pageClipboard
@@ -45,7 +47,10 @@ export function createClipboardReaderForActivation(
       const pageResult = await readClipboardContent(document, pageClipboard);
       const shouldUseOffscreen = (pageResult.status === "EMPTY"
         && options.allowOffscreenOnPageEmpty !== false)
-        || (pageResult.status === "DENIED" && options.allowOffscreenOnPageDenied === true);
+        || (pageResult.status === "DENIED" && options.allowOffscreenOnPageDenied === true)
+        || (pageResult.status === "UNSUPPORTED"
+          && pageResult.reason === "IMAGE"
+          && options.allowOffscreenOnPageUnsupportedImage === true);
       if (!shouldUseOffscreen) return pageResult;
       const offscreenResult = await offscreenReader.readSnapshot?.();
       return offscreenResult ?? pageResult;

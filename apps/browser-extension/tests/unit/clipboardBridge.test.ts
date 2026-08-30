@@ -69,4 +69,15 @@ describe("offscreen clipboard bridge", () => {
     expect(result).toEqual({ status: "FAILED" });
     expect(requestCount).toBe(0);
   });
+
+  it("preserves an unsupported image subreason across the bridge", async () => {
+    const runtime = runtimeFixture((requestId, emit) => {
+      emit({ type: "CLIPBOARD_BRIDGE_RESULT", requestId, status: "UNSUPPORTED", reason: "IMAGE" });
+    });
+
+    await expect(createOffscreenClipboardReader(activation, runtime).readSnapshot?.()).resolves.toEqual({
+      status: "UNSUPPORTED",
+      reason: "IMAGE",
+    });
+  });
 });

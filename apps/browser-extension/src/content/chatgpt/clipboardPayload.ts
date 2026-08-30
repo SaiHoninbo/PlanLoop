@@ -14,10 +14,12 @@ export interface ClipboardContent {
   images: readonly ClipboardImage[];
 }
 
+export type ClipboardUnsupportedReason = "FILE" | "IMAGE";
+
 export type ClipboardReadResult =
   | { status: "OK"; content: ClipboardContent }
   | { status: "EMPTY" | "DENIED" | "FAILED" }
-  | { status: "UNSUPPORTED"; reason?: "FILE" };
+  | { status: "UNSUPPORTED"; reason?: ClipboardUnsupportedReason };
 
 export interface ClipboardReader {
   /**
@@ -51,6 +53,10 @@ export interface ClipboardDiagnosticMetadata {
   mimeCategory?: "plain" | "rich" | "image" | "file" | "empty" | "unknown";
   byteSize?: number;
   chunkCount?: number;
+  itemCount?: number;
+  mimeTypes?: readonly string[];
+  selectedImageMime?: ClipboardImageMime;
+  unsupportedReason?: ClipboardUnsupportedReason;
   resultCode?: string;
 }
 
@@ -95,11 +101,19 @@ function isImageType(type: string): boolean {
   return normalizedType(type).startsWith("image/");
 }
 
+const CLIPBOARD_METADATA_APPLICATION_TYPES = new Set([
+  "application/x-apple-file-url",
+  "application/x-chromium-file-url",
+]);
+
 function isBlockingFileLikeType(type: string): boolean {
   const normalized = normalizedType(type);
-  return normalized.startsWith("application/")
-    || normalized.startsWith("audio/")
-    || normalized.startsWith("video/");
+  if (normalized.startsWith("audio/") || normalized.startsWith("video/")) return true;
+  if (!normalized.startsWith("application/")) return false;
+  // Only the two representations observed as browser/native metadata are
+  // ignorable. Every other application/* value remains file-like and fails
+  // closed, even when another ClipboardItem contains a valid image.
+  return !CLIPBOARD_METADATA_APPLICATION_TYPES.has(normalized);
 }
 
 function hasImageSignature(mimeType: ClipboardImageMime, bytes: Uint8Array): boolean {
@@ -152,31 +166,43 @@ interface ItemClassification {
   imageItem?: ClipboardItem;
   imageMime?: ClipboardImageMime;
   imageTypeToken?: string;
-  imageItemCount: number;
+  supportedImageItemCount: number;
   hasUnsupportedImage: boolean;
   hasBlockingFile: boolean;
   textPlainItem?: ClipboardItem;
   textPlainTypeToken?: string;
   hasTextPlain: boolean;
+  itemCount: number;
+  mimeTypes: string[];
 }
 
 function classifyItems(items: readonly ClipboardItem[]): ItemClassification {
   const classification: ItemClassification = {
-    imageItemCount: 0,
+    supportedImageItemCount: 0,
     hasUnsupportedImage: false,
     hasBlockingFile: false,
     hasTextPlain: false,
+    itemCount: items.length,
+    mimeTypes: [],
   };
 
   for (const item of items) {
     const types = item.types.map(type => ({ normalized: normalizedType(type), token: type }));
+    classification.mimeTypes.push(...types.map(type => type.normalized));
     const imageTypes = types.filter(type => isImageType(type.normalized));
+    const selected = IMAGE_PRIORITY
+      .map(mime => imageTypes.find(type => type.normalized === mime))
+      .find(Boolean);
     if (imageTypes.length > 0) {
-      classification.imageItemCount += 1;
-      const selected = IMAGE_PRIORITY
-        .map(mime => imageTypes.find(type => type.normalized === mime))
-        .find(Boolean);
       if (selected) {
+        // Chromium can expose the same native image as more than one
+        // ClipboardItem when the source pasteboard contains several image
+        // flavors (for example PNG plus TIFF/AVIF/JPEG). Count only items
+        // that provide a representation we can actually consume. Unsupported
+        // alternate flavors must not turn an otherwise valid PNG into a
+        // false "multiple images" rejection; genuinely distinct supported
+        // image items remain rejected below.
+        classification.supportedImageItemCount += 1;
         if (!classification.imageItem) {
           classification.imageItem = item;
           classification.imageMime = supportedImageType(selected.normalized);
@@ -186,7 +212,6 @@ function classifyItems(items: readonly ClipboardItem[]): ItemClassification {
         classification.hasUnsupportedImage = true;
       }
     }
-    if (types.some(type => isBlockingFileLikeType(type.normalized))) classification.hasBlockingFile = true;
     const plain = types.find(type => type.normalized === "text/plain");
     if (plain && !classification.textPlainItem) {
       classification.textPlainItem = item;
@@ -194,13 +219,14 @@ function classifyItems(items: readonly ClipboardItem[]): ItemClassification {
       classification.hasTextPlain = true;
     }
   }
+  classification.hasBlockingFile = items.some(item => item.types.some(type => isBlockingFileLikeType(type)));
   return classification;
 }
 
 function resultMimeCategory(result: ClipboardReadResult): ClipboardDiagnosticMetadata["mimeCategory"] {
   if (result.status === "OK") return result.content.images.length > 0 ? "image" : "plain";
   if (result.status === "EMPTY") return "empty";
-  if (result.status === "UNSUPPORTED") return result.reason === "FILE" ? "file" : "unknown";
+  if (result.status === "UNSUPPORTED") return result.reason === "FILE" ? "file" : result.reason === "IMAGE" ? "image" : "unknown";
   return "unknown";
 }
 
@@ -212,6 +238,7 @@ function finishRead(
   recordDiagnostic(sink, "read_result", {
     durationMs: Math.max(0, Date.now() - startedAt),
     mimeCategory: resultMimeCategory(result),
+    ...(result.status === "UNSUPPORTED" && result.reason ? { unsupportedReason: result.reason } : {}),
     resultCode: result.status === "UNSUPPORTED" && result.reason ? `${result.status}:${result.reason}` : result.status,
   });
   return result;
@@ -295,15 +322,21 @@ export async function readClipboardContent(
 
   const classification = classifyItems(items);
   recordDiagnostic(diagnostics, "classification_complete", {
-    mimeCategory: classification.imageItemCount > 0 ? "image" : classification.hasBlockingFile ? "file" : classification.hasTextPlain ? "plain" : "unknown",
+    mimeCategory: classification.supportedImageItemCount > 0 ? "image" : classification.hasBlockingFile ? "file" : classification.hasTextPlain ? "plain" : "unknown",
+    itemCount: classification.itemCount,
+    mimeTypes: [...new Set(classification.mimeTypes)],
+    ...(classification.imageMime ? { selectedImageMime: classification.imageMime } : {}),
   });
-  if (classification.imageItemCount > 1) return finishRead(diagnostics, { status: "UNSUPPORTED" }, startedAt);
+  if (classification.supportedImageItemCount > 1) return finishRead(diagnostics, { status: "UNSUPPORTED" }, startedAt);
   if (classification.hasBlockingFile) return finishRead(diagnostics, { status: "UNSUPPORTED", reason: "FILE" }, startedAt);
-  if (classification.imageItemCount === 1
-    && (!classification.imageItem || !classification.imageMime || !classification.imageTypeToken)) {
-    return finishRead(diagnostics, { status: "UNSUPPORTED", reason: "FILE" }, startedAt);
+  if (classification.supportedImageItemCount === 0 && classification.hasUnsupportedImage) {
+    return finishRead(diagnostics, { status: "UNSUPPORTED", reason: "IMAGE" }, startedAt);
   }
-  if (!classification.hasTextPlain && classification.imageItemCount === 0) {
+  if (classification.supportedImageItemCount === 1
+    && (!classification.imageItem || !classification.imageMime || !classification.imageTypeToken)) {
+    return finishRead(diagnostics, { status: "UNSUPPORTED", reason: "IMAGE" }, startedAt);
+  }
+  if (!classification.hasTextPlain && classification.supportedImageItemCount === 0) {
     return finishRead(diagnostics, { status: "UNSUPPORTED" }, startedAt);
   }
 
@@ -314,7 +347,7 @@ export async function readClipboardContent(
     } catch {
       return finishRead(diagnostics, { status: "FAILED" }, startedAt);
     }
-    if (!image) return finishRead(diagnostics, { status: "UNSUPPORTED" }, startedAt);
+    if (!image) return finishRead(diagnostics, { status: "UNSUPPORTED", reason: "IMAGE" }, startedAt);
     recordDiagnostic(diagnostics, "representation_materialization", {
       mimeCategory: "image",
       byteSize: image.blob.size,

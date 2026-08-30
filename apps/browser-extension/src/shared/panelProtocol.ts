@@ -153,6 +153,7 @@ export type RuntimeMessage =
       type: "CLIPBOARD_BRIDGE_RESULT";
       requestId: string;
       status: "OK" | "EMPTY" | "UNSUPPORTED" | "DENIED" | "FAILED";
+      reason?: "FILE" | "IMAGE";
       text?: string;
       html?: string;
       image?: { mimeType: "image/png" | "image/jpeg" | "image/webp"; size: number; chunkCount: number };

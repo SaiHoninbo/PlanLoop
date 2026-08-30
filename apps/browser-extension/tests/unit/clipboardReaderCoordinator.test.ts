@@ -107,8 +107,33 @@ describe("clipboard reader context coordinator", () => {
       },
       { readSnapshot: offscreen },
     );
-    await expect(unsupportedReader.readSnapshot?.()).resolves.toEqual({ status: "UNSUPPORTED", reason: "FILE" });
+    await expect(unsupportedReader.readSnapshot?.()).resolves.toEqual({ status: "UNSUPPORTED", reason: "IMAGE" });
     expect(offscreen).not.toHaveBeenCalled();
+  });
+
+  it("uses one authorized offscreen attempt for a page-hidden unsupported image", async () => {
+    const offscreen = vi.fn(async () => ({
+      status: "OK",
+      content: {
+        text: "",
+        images: [{ blob: new Blob([validPngHeader], { type: "image/png" }), mimeType: "image/png", fileName: "clipboard-image.png" }],
+      },
+    } as const));
+    const reader = createClipboardReaderForActivation(
+      document(),
+      {
+        read: async () => [{
+          types: ["image/tiff"],
+          getType: vi.fn(),
+          presentationStyle: "unspecified",
+        } as unknown as ClipboardItem],
+      },
+      { readSnapshot: offscreen },
+      { allowOffscreenOnPageUnsupportedImage: true },
+    );
+
+    await expect(reader.readSnapshot?.()).resolves.toMatchObject({ status: "OK" });
+    expect(offscreen).toHaveBeenCalledTimes(1);
   });
 
   it("uses the denied fallback at most once and preserves offscreen failure", async () => {

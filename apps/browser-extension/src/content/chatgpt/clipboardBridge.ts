@@ -84,7 +84,11 @@ async function requestOffscreenSnapshot(
   };
 
   const assemble = (message: Extract<RuntimeMessage, { type: "CLIPBOARD_BRIDGE_RESULT" }>): ClipboardReadResult => {
-    if (message.status !== "OK") return { status: message.status };
+    if (message.status !== "OK") {
+      return message.status === "UNSUPPORTED" && (message.reason === "FILE" || message.reason === "IMAGE")
+        ? { status: message.status, reason: message.reason }
+        : { status: message.status };
+    }
     if (!message.image) {
       const text = typeof message.text === "string" ? message.text : "";
       return text.length > 0

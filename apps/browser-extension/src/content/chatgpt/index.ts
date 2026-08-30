@@ -41,7 +41,7 @@ import {
 import { executeClipboardCommand } from "./clipboardCommand.js";
 import { createOffscreenClipboardReader } from "./clipboardBridge.js";
 import { createClipboardReaderForActivation } from "./clipboardReaderCoordinator.js";
-import type { ClipboardDiagnosticsSink, ClipboardReader } from "./clipboardPayload.js";
+import type { ClipboardDiagnosticMetadata, ClipboardDiagnosticsSink, ClipboardReader } from "./clipboardPayload.js";
 import {
   acceptsClipboardPermissionStateResponse,
   nextClipboardPermissionStateRevision,
@@ -101,12 +101,87 @@ let clipboardReadPermissionState: ClipboardPermissionState = "unknown";
 let clipboardPermissionRequestInFlight: Promise<ClipboardPermissionRequestOutcome> | null = null;
 let clipboardPermissionRequestBlockedUntil = 0;
 // Clipboard diagnostics are intentionally opt-in, in-memory only, and never
-// include clipboard content. Tests and local diagnostics may install a sink;
-// production leaves it undefined.
+// include clipboard content. The runtime sink is bounded and only installed
+// when the existing diagnosticsEnabled setting is true.
 let clipboardDiagnosticsSink: ClipboardDiagnosticsSink | undefined;
+let clipboardDiagnosticsOverride: ClipboardDiagnosticsSink | undefined;
+let clipboardDiagnosticsBuffer: ClipboardDiagnosticMetadata[] | undefined;
+let clipboardDiagnosticsRuntimeHandle: {
+  read: () => readonly ClipboardDiagnosticMetadata[];
+  clear: () => void;
+} | undefined;
+
+const CLIPBOARD_DIAGNOSTICS_GLOBAL = "__PLANLOOP_CLIPBOARD_DIAGNOSTICS__";
+const MAX_CLIPBOARD_DIAGNOSTIC_EVENTS = 128;
+const MAX_CLIPBOARD_DIAGNOSTIC_MIME_TYPES = 32;
+const MAX_CLIPBOARD_DIAGNOSTIC_STRING_LENGTH = 128;
+
+function boundedDiagnosticNumber(value: number | undefined): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? Math.min(value, Number.MAX_SAFE_INTEGER)
+    : undefined;
+}
+
+function sanitizeClipboardDiagnostic(event: ClipboardDiagnosticMetadata): ClipboardDiagnosticMetadata {
+  const mimeTypes = event.mimeTypes
+    ?.slice(0, MAX_CLIPBOARD_DIAGNOSTIC_MIME_TYPES)
+    .map(type => type.slice(0, MAX_CLIPBOARD_DIAGNOSTIC_STRING_LENGTH));
+  return {
+    phase: event.phase,
+    at: boundedDiagnosticNumber(event.at) ?? Date.now(),
+    ...(boundedDiagnosticNumber(event.durationMs) === undefined ? {} : { durationMs: boundedDiagnosticNumber(event.durationMs) }),
+    ...(event.mimeCategory === undefined ? {} : { mimeCategory: event.mimeCategory }),
+    ...(boundedDiagnosticNumber(event.byteSize) === undefined ? {} : { byteSize: boundedDiagnosticNumber(event.byteSize) }),
+    ...(boundedDiagnosticNumber(event.chunkCount) === undefined ? {} : { chunkCount: boundedDiagnosticNumber(event.chunkCount) }),
+    ...(mimeTypes === undefined ? {} : { mimeTypes }),
+    ...(event.selectedImageMime === undefined ? {} : { selectedImageMime: event.selectedImageMime }),
+    ...(event.unsupportedReason === undefined ? {} : { unsupportedReason: event.unsupportedReason }),
+    ...(event.resultCode === undefined ? {} : { resultCode: event.resultCode.slice(0, MAX_CLIPBOARD_DIAGNOSTIC_STRING_LENGTH) }),
+  };
+}
+
+function installClipboardDiagnostics(enabled: boolean): void {
+  const windowWithDiagnostics = window as unknown as Window & Record<string, unknown>;
+  if (!enabled) {
+    clipboardDiagnosticsBuffer = undefined;
+    clipboardDiagnosticsSink = clipboardDiagnosticsOverride;
+    if (clipboardDiagnosticsRuntimeHandle && windowWithDiagnostics[CLIPBOARD_DIAGNOSTICS_GLOBAL] === clipboardDiagnosticsRuntimeHandle) {
+      try { delete windowWithDiagnostics[CLIPBOARD_DIAGNOSTICS_GLOBAL]; } catch { /* best effort */ }
+    }
+    clipboardDiagnosticsRuntimeHandle = undefined;
+    return;
+  }
+  if (!clipboardDiagnosticsBuffer) clipboardDiagnosticsBuffer = [];
+  const buffer = clipboardDiagnosticsBuffer;
+  const sink: ClipboardDiagnosticsSink = {
+    record(event): void {
+      buffer.push(sanitizeClipboardDiagnostic(event));
+      if (buffer.length > MAX_CLIPBOARD_DIAGNOSTIC_EVENTS) buffer.splice(0, buffer.length - MAX_CLIPBOARD_DIAGNOSTIC_EVENTS);
+    },
+  };
+  clipboardDiagnosticsSink = clipboardDiagnosticsOverride ?? sink;
+  if (clipboardDiagnosticsRuntimeHandle) return;
+  const runtimeHandle = {
+    read: (): readonly ClipboardDiagnosticMetadata[] => buffer.slice(),
+    clear: (): void => { buffer.length = 0; },
+  };
+  clipboardDiagnosticsRuntimeHandle = runtimeHandle;
+  try {
+    Object.defineProperty(windowWithDiagnostics, CLIPBOARD_DIAGNOSTICS_GLOBAL, {
+      configurable: true,
+      enumerable: false,
+      value: runtimeHandle,
+      writable: false,
+    });
+  } catch {
+    // Diagnostics remain available through the in-memory sink even when the
+    // optional browser inspection handle cannot be installed.
+  }
+}
 
 export function setClipboardDiagnosticsSinkForTests(sink: ClipboardDiagnosticsSink | undefined): void {
-  clipboardDiagnosticsSink = sink;
+  clipboardDiagnosticsOverride = sink;
+  clipboardDiagnosticsSink = sink ?? (extensionSettings.diagnosticsEnabled ? clipboardDiagnosticsSink : undefined);
 }
 
 function recordClipboardDiagnostic(phase: "click", at = Date.now()): void {
@@ -295,6 +370,7 @@ function clipboardReaderForActivation(activation: ClipboardActivation): Clipboar
     {
       allowOffscreenOnPageEmpty: clipboardReadPermissionState === "granted",
       allowOffscreenOnPageDenied: clipboardReadPermissionState === "granted",
+      allowOffscreenOnPageUnsupportedImage: clipboardReadPermissionState === "granted",
     },
   );
 }
@@ -1327,6 +1403,7 @@ if (typeof chrome !== "undefined" && chrome.storage?.onChanged) {
   chrome.storage.onChanged.addListener((_, areaName) => {
     if (areaName !== "local") return;
     void loadExtensionSettings().then(() => {
+    installClipboardDiagnostics(extensionSettings.diagnosticsEnabled);
     if (!runtimeEnabled()) {
       session?.dispose();
       session = null;
@@ -1346,6 +1423,7 @@ if (typeof chrome !== "undefined" && chrome.storage?.onChanged) {
 void refreshClipboardReadPermissionState();
 
 void loadExtensionSettings().then(() => {
+  installClipboardDiagnostics(extensionSettings.diagnosticsEnabled);
   ensureFloatingLogo();
   if (runtimeEnabled()) connect();
 });

@@ -21,7 +21,12 @@ async function readAndForward(requestId: string): Promise<void> {
   try {
     const result = await readClipboardContent(document, navigator.clipboard);
     if (result.status !== "OK") {
-      await send({ type: "CLIPBOARD_BRIDGE_RESULT", requestId, status: result.status });
+      await send({
+        type: "CLIPBOARD_BRIDGE_RESULT",
+        requestId,
+        status: result.status,
+        ...(result.status === "UNSUPPORTED" && result.reason ? { reason: result.reason } : {}),
+      });
       return;
     }
     const image = result.content.images[0];

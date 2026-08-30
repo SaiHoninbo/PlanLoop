@@ -86,6 +86,24 @@ describe("clipboard payload reader", () => {
     expect(second.getType).not.toHaveBeenCalled();
   });
 
+  it("accepts a supported image when Chromium splits alternate native image flavors into separate items", async () => {
+    const png = clipboardItem(["image/png"], { "image/png": pngBlob() });
+    const alternate = clipboardItem(["image/tiff", "image/avif", "image/gif"], {
+      "image/tiff": new Blob(["alternate"], { type: "image/tiff" }),
+      "image/avif": new Blob(["alternate"], { type: "image/avif" }),
+      "image/gif": new Blob(["alternate"], { type: "image/gif" }),
+    });
+
+    const result = await readClipboardContent(document(), { read: async () => [png, alternate] });
+
+    expect(result.status).toBe("OK");
+    if (result.status !== "OK") throw new Error("expected supported image");
+    expect(result.content.images).toHaveLength(1);
+    expect(result.content.images[0]?.mimeType).toBe("image/png");
+    expect(png.getType).toHaveBeenCalledWith("image/png");
+    expect(alternate.getType).not.toHaveBeenCalled();
+  });
+
   it("rejects unsupported image formats instead of silently sending accompanying text", async () => {
     const item = clipboardItem(["image/svg+xml", "text/plain"], {
       "image/svg+xml": new Blob(["<svg/>"] , { type: "image/svg+xml" }),
@@ -94,8 +112,73 @@ describe("clipboard payload reader", () => {
 
     const result = await readClipboardContent(document(), { read: async () => [item] });
 
-    expect(result).toEqual({ status: "UNSUPPORTED", reason: "FILE" });
+    expect(result).toEqual({ status: "UNSUPPORTED", reason: "IMAGE" });
     expect(item.getType).not.toHaveBeenCalled();
+  });
+
+  it("does not block a supported image for a browser-specific application metadata flavor", async () => {
+    const item = clipboardItem(["image/png", "application/x-apple-file-url"], {
+      "image/png": pngBlob(),
+      "application/x-apple-file-url": new Blob(["metadata"], { type: "application/x-apple-file-url" }),
+    });
+
+    const result = await readClipboardContent(document(), { read: async () => [item] });
+
+    expect(result.status).toBe("OK");
+    if (result.status !== "OK") throw new Error("expected supported image");
+    expect(result.content.images).toHaveLength(1);
+    expect(item.getType).toHaveBeenCalledWith("image/png");
+    expect(item.getType).not.toHaveBeenCalledWith("application/x-apple-file-url");
+  });
+
+  it("ignores a browser-specific application metadata item beside a supported image item", async () => {
+    const image = clipboardItem(["image/png"], { "image/png": pngBlob() });
+    const metadata = clipboardItem(["application/x-chromium-file-url"], {
+      "application/x-chromium-file-url": new Blob(["metadata"], { type: "application/x-chromium-file-url" }),
+    });
+
+    const result = await readClipboardContent(document(), { read: async () => [image, metadata] });
+
+    expect(result.status).toBe("OK");
+    if (result.status !== "OK") throw new Error("expected supported image");
+    expect(result.content.images).toHaveLength(1);
+    expect(metadata.getType).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    "application/pdf",
+    "application/octet-stream",
+    "application/x-unknown-binary",
+    "application/vnd.example.document",
+  ])("fails closed for a supported image plus non-metadata %s", async mimeType => {
+    const image = clipboardItem(["image/png"], { "image/png": pngBlob() });
+    const file = clipboardItem([mimeType], { [mimeType]: new Blob(["file"], { type: mimeType }) });
+
+    const result = await readClipboardContent(document(), { read: async () => [image, file] });
+
+    expect(result).toEqual({ status: "UNSUPPORTED", reason: "FILE" });
+    expect(image.getType).not.toHaveBeenCalled();
+    expect(file.getType).not.toHaveBeenCalled();
+  });
+
+  it("reports content-free image classification metadata and subreason", async () => {
+    const events: unknown[] = [];
+    const item = clipboardItem(["image/svg+xml", "text/plain"], {
+      "image/svg+xml": new Blob(["<svg/>"], { type: "image/svg+xml" }),
+      "text/plain": new Blob(["caption"], { type: "text/plain" }),
+    });
+
+    await readClipboardContent(document(), { read: async () => [item] }, { record: event => events.push(event) });
+
+    expect(events).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        phase: "classification_complete",
+        itemCount: 1,
+        mimeTypes: ["image/svg+xml", "text/plain"],
+      }),
+      expect.objectContaining({ phase: "read_result", resultCode: "UNSUPPORTED:IMAGE", unsupportedReason: "IMAGE" }),
+    ]));
+    expect(JSON.stringify(events)).not.toContain("caption");
   });
 
   it("rejects mismatched, empty, oversized, or invalid image bytes", async () => {
@@ -107,7 +190,7 @@ describe("clipboard payload reader", () => {
     ];
     for (const blob of cases) {
       const item = clipboardItem(["image/png"], { "image/png": blob });
-      expect(await readClipboardContent(document(), { read: async () => [item] })).toEqual({ status: "UNSUPPORTED" });
+      expect(await readClipboardContent(document(), { read: async () => [item] })).toEqual({ status: "UNSUPPORTED", reason: "IMAGE" });
     }
   });
 
