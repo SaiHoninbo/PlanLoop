@@ -38,6 +38,7 @@ import { registerReadFileTool } from "./tools/readFile.js";
 import { registerReviewSkillsTools } from "./tools/reviewSkills.js";
 import { registerSearchTextTool } from "./tools/searchText.js";
 import { registerRepositorySelectionTools } from "./tools/repositorySelection.js";
+import { registerPlanloopSemanticTools } from "./tools/planloopSemantic.js";
 import { createLegacyProtocolAdapter } from "./protocolAdapter.js";
 import {
   createModernProtocolHandler,
@@ -372,6 +373,7 @@ function buildMcpServer(policyContext: Awaited<ReturnType<typeof createPolicyCon
   registerReviewSkillsTools(server);
   registerSearchTextTool(server, policyContext);
   registerRepositorySelectionTools(server, policyContext);
+  registerPlanloopSemanticTools(server, policyContext);
 
   return server;
 }
@@ -398,6 +400,7 @@ function buildModernMcpServer(policyContext: Awaited<ReturnType<typeof createPol
   registerReviewSkillsTools(compatibleServer);
   registerSearchTextTool(compatibleServer, policyContext);
   registerRepositorySelectionTools(compatibleServer, policyContext);
+  registerPlanloopSemanticTools(compatibleServer, policyContext);
 
   return server;
 }

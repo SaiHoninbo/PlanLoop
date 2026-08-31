@@ -268,6 +268,23 @@ test("modern server/discover and tools requests use the v2 per-request lane", as
     const listBody = JSON.parse(list.body) as { result?: { tools?: Array<{ name: string }> } };
     assert.ok(listBody.result?.tools?.some(tool => tool.name === "list_dir"));
 
+    const semanticCall = await postJson(
+      baseUrl,
+      modernRequest(231, "tools/call", {
+        name: "planloop_context_get",
+        arguments: {},
+      }),
+      {
+        "mcp-protocol-version": MODERN_PROTOCOL_VERSION,
+        "mcp-method": "tools/call",
+        "mcp-name": "planloop_context_get",
+      },
+    );
+    assert.equal(semanticCall.status, 200);
+    const semanticBody = JSON.parse(semanticCall.body) as { result?: { structuredContent?: { tool?: string; path_scope?: string } } };
+    assert.equal(semanticBody.result?.structuredContent?.tool, "planloop_context_get");
+    assert.equal(semanticBody.result?.structuredContent?.path_scope, "semantic");
+
     const call = await postJson(
       baseUrl,
       modernRequest(24, "tools/call", {
@@ -283,6 +300,36 @@ test("modern server/discover and tools requests use the v2 per-request lane", as
     assert.equal(call.status, 200);
     const callBody = JSON.parse(call.body) as { result?: { content?: unknown[] } };
     assert.ok(Array.isArray(callBody.result?.content));
+  }, true);
+});
+
+test("legacy and modern tools/list expose the same sixteen-tool contract", async () => {
+  await withApp(async baseUrl => {
+    const legacy = await postJson(baseUrl, {
+      jsonrpc: "2.0",
+      id: 60,
+      method: "tools/list",
+      params: {},
+    });
+    const legacyEvents = jsonRpcEvents(legacy.body);
+    const legacyNames = (legacyEvents[0]?.result as { tools?: Array<{ name?: string }> } | undefined)?.tools
+      ?.map(tool => tool.name).filter((name): name is string => Boolean(name)) ?? [];
+
+    const modern = await postJson(
+      baseUrl,
+      modernRequest(61, "tools/list"),
+      {
+        "mcp-protocol-version": MODERN_PROTOCOL_VERSION,
+        "mcp-method": "tools/list",
+      },
+    );
+    const modernPayload = JSON.parse(modern.body) as { result?: { tools?: Array<{ name?: string }> } };
+    const modernNames = modernPayload.result?.tools
+      ?.map(tool => tool.name).filter((name): name is string => Boolean(name)) ?? [];
+    assert.equal(legacy.status, 200);
+    assert.equal(modern.status, 200);
+    assert.equal(legacyNames.length, 16);
+    assert.deepEqual(modernNames, legacyNames);
   }, true);
 });
 

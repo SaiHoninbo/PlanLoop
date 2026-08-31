@@ -110,6 +110,13 @@ existing public connector.
 
 - `list_repositories` and `resolve_repository` expose metadata only.
 - `list_dir`, `read_file`, and `search_text` operate inside one bound root.
+- `planloop_context_get`, `planloop_runs_list`, `planloop_run_get`, and
+  `planloop_review_packet_get` expose bounded local artifact projections.
+- `planloop_goal_state_get`, `planloop_project_state_get`,
+  `planloop_implementation_gap_get`, and
+  `planloop_source_change_summary_get` remain local-artifact-only and report
+  `authority: NOT_PROVEN`; they never synthesize Cloud Goal or repository
+  authority.
 - absolute paths, traversal, symlink escape, binary reads, oversize output, and
   credential leaves fail closed.
 - search and directory traversal have global work/output budgets.

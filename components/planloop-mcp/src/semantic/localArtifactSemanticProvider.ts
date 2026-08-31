@@ -1,0 +1,491 @@
+import fs from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
+import path from "node:path";
+import { observeReadonlyGit } from "../orchestrator/readonlyGitObservation.js";
+import { projectReadonlyGitSnapshot } from "../orchestrator/readonlyGitMarkdownProjection.js";
+
+export type EvidenceState = "PROVEN" | "UNPROVEN" | "NOT_FOUND" | "NOT_MATERIALIZED";
+
+export interface LocalArtifactSemanticProviderOptions {
+  artifactRoot: string;
+  rootLabel?: string;
+  maxOutputBytes?: number;
+  maxItems?: number;
+}
+
+export interface SemanticProviderContext {
+  provider: "LocalArtifactSemanticProvider";
+  source: "local_artifact_only";
+  root_label: string;
+  cloud_authoritative: false;
+  execution_authority: false;
+  approval_authority: false;
+  pm_acceptance_authority: false;
+  authority: "NOT_PROVEN";
+}
+
+export interface RunSummaryProjection {
+  run_id: string;
+  created_at: string;
+  review_result: string;
+  decision_outcome: string;
+  route_type: string;
+  recommended_next_gate: string;
+  artifact_availability: string;
+  source: "local_artifact_only";
+  authority: "NOT_PROVEN";
+}
+
+export interface RunDetailProjection extends RunSummaryProjection {
+  request_summary: string;
+  boundary_summary: string;
+}
+
+export interface ReviewPacketProjection {
+  run_id: string;
+  manifest_available: boolean;
+  verification_result: string;
+  checks: string[];
+  final_report: string;
+  handoff: string;
+  bounded_summary: string;
+  source: "local_artifact_only";
+  authority: "NOT_PROVEN";
+}
+
+export interface GoalStateProjection {
+  state: EvidenceState;
+  authority: "NOT_PROVEN";
+  goal_id: string | null;
+  plan_id: string | null;
+  slice_id: string | null;
+  source: "local_artifact_only";
+  note: string;
+}
+
+export interface ProjectStateProjection {
+  state: EvidenceState;
+  source: "local_artifact_only";
+  root_label: string;
+  run_count: number;
+  review_pack_count: number;
+  latest_run_id: string | null;
+  authority: "NOT_PROVEN";
+  note: string;
+}
+
+export interface ImplementationGapProjection {
+  chain: Array<{
+    stage: "contract" | "implementation" | "consumer" | "tests" | "runtime_evidence";
+    state: EvidenceState;
+    evidence: string;
+  }>;
+  source: "local_artifact_only";
+  authority: "NOT_PROVEN";
+}
+
+export interface SourceChangeSummaryProjection {
+  state: EvidenceState;
+  source: "local_artifact_only";
+  authority: "NOT_PROVEN";
+  comparison_ref: string | null;
+  baseline_head: string | null;
+  observed_head: string | null;
+  alignment: "EQUAL" | "DIFFERENT" | "UNKNOWN";
+  changed_paths: string[];
+  note: string;
+}
+
+const RUN_ID_PATTERN = /^\d{8}T\d{6}Z-[0-9a-f]{8}$/i;
+const MAX_RUN_ID_LENGTH = 80;
+const DEFAULT_MAX_OUTPUT_BYTES = 65_536;
+const DEFAULT_MAX_ITEMS = 50;
+const SAFE_STRING_LIMIT = 1_024;
+const VALIDATING_TEXT_DECODER = new TextDecoder("utf-8", { fatal: true });
+const SENSITIVE_PATTERNS = [
+  /(?:file:\/\/)?\/(?:Users|private|tmp|var\/folders|Volumes)\/[^\s<]*/i,
+  /(?:^|[\s=:])\/[^\s<]+\/\.orchestrator(?:\/|\s|$)/i,
+  /(?:[A-Za-z]:\\\\|\\\\\\\\)[^\s<]*/i,
+  /\bsk-[a-z0-9_-]+\b/i,
+  /\b(?:ghp|gho|github_pat)_[a-z0-9_]+\b/i,
+  /\beyJ[a-z0-9_-]+\.[a-z0-9_-]+\.[a-z0-9_-]+\b/i,
+  /\bBearer\s+[A-Za-z0-9._~+/=-]+/i,
+  /-----BEGIN\s+(?:RSA|OPENSSH|EC|PGP)?\s*PRIVATE KEY-----/i,
+  /OPENAI_API_KEY=[^\s<]+/i,
+  /(?:AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN|AWS_ACCESS_KEY_ID|(?:NPM|PIP|GITLAB)_TOKEN)=[^\s<]+/i,
+  /trycloudflare\.com/i,
+  /\bhunter2\b/i,
+  /git status --short/i,
+  /(?:^|[\/\s`'\"(),;:=])(?:\.env(?:\.[^\/\s`'\"(),;]+)?|(?:credentials?|secrets?|tokens?|.*-token)\.(?:json|ya?ml|txt)|id_(?:rsa|ed25519)[^\/\s`'\"(),;]*|[^\/\s`'\"(),;]+\.(?:pem|key|p12|pfx|jks|keystore))(?:$|[\/\s`'\"(),;])/i,
+] as const;
+
+function safeText(value: unknown, fallback = "unavailable"): string {
+  if (typeof value !== "string") return fallback;
+  const normalized = value.replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, " ").trim();
+  if (!normalized) return fallback;
+  for (const pattern of SENSITIVE_PATTERNS) {
+    if (pattern.test(normalized)) return "redacted";
+  }
+  return normalized.slice(0, SAFE_STRING_LIMIT);
+}
+
+function safeEvidenceText(value: unknown): string {
+  const text = safeText(value);
+  if (/\b(?:PM_ACCEPTED|PM_PASS|AUTHORIZED|APPROVED|PROCEED|EXECUTION_READY|COMPLETE)\b/i.test(text)) {
+    return "evidence-status-redacted";
+  }
+  return text;
+}
+
+function safeRunId(value: string): boolean {
+  return value.length > 0 && value.length <= MAX_RUN_ID_LENGTH && RUN_ID_PATTERN.test(value);
+}
+
+function runTimestamp(runId: string): string {
+  if (!RUN_ID_PATTERN.test(runId)) return "unavailable";
+  const iso = `${runId.slice(0, 4)}-${runId.slice(4, 6)}-${runId.slice(6, 8)}T${runId.slice(9, 11)}:${runId.slice(11, 13)}:${runId.slice(13, 15)}Z`;
+  return iso.replace("T", " ").replace("Z", " UTC");
+}
+
+async function readText(filePath: string, maxBytes: number): Promise<string | null> {
+  let handle: Awaited<ReturnType<typeof fs.open>> | undefined;
+  try {
+    if (typeof fsConstants.O_NOFOLLOW !== "number") return null;
+    handle = await fs.open(filePath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+    const stat = await handle.stat();
+    if (!stat.isFile() || stat.size > maxBytes) return null;
+    const buffer = Buffer.allocUnsafe(maxBytes + 1);
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+    if (bytesRead > maxBytes) return null;
+    const text = VALIDATING_TEXT_DECODER.decode(buffer.subarray(0, bytesRead));
+    if (text.includes("\u0000") || /[\u0001-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(text)) return null;
+    return text;
+  } catch {
+    return null;
+  } finally {
+    await handle?.close().catch(() => undefined);
+  }
+}
+
+async function readJson(filePath: string, maxBytes: number): Promise<Record<string, unknown> | null> {
+  const text = await readText(filePath, maxBytes);
+  if (!text) return null;
+  try {
+    const parsed: unknown = JSON.parse(text);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? parsed as Record<string, unknown>
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+async function exists(filePath: string): Promise<boolean> {
+  try {
+    await fs.stat(filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function isDirectory(filePath: string): Promise<boolean> {
+  try {
+    return (await fs.stat(filePath)).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+async function directoryNames(directory: string | null, maxItems: number): Promise<string[]> {
+  if (!directory) return [];
+  let handle: Awaited<ReturnType<typeof fs.opendir>> | undefined;
+  try {
+    handle = await fs.opendir(directory);
+    const names: string[] = [];
+    for await (const entry of handle) {
+      if (entry.isDirectory() && safeRunId(entry.name)) names.push(entry.name);
+      if (names.length >= maxItems) break;
+    }
+    return names.sort((left, right) => right.localeCompare(left)).slice(0, maxItems);
+  } catch {
+    return [];
+  } finally {
+    await handle?.close().catch(() => undefined);
+  }
+}
+
+function scalar(record: Record<string, unknown> | null, key: string): string {
+  return safeText(record?.[key]);
+}
+
+function firstHeading(text: string | null): string {
+  if (!text) return "unavailable";
+  const heading = text.split("\n").map(line => line.trim()).find(line => /^#+\s+/.test(line));
+  return safeText(heading?.replace(/^#+\s+/, ""));
+}
+
+function boundedLines(text: string | null, prefixes: readonly string[]): string {
+  if (!text) return "unavailable";
+  const lines = text.split("\n").map(line => line.trim()).filter(Boolean)
+    .filter(line => prefixes.some(prefix => line.startsWith(prefix))).slice(0, 2);
+  return safeText(lines.join(" "));
+}
+
+function boundedBullets(text: string | null, heading: string, maxItems: number): string[] {
+  if (!text) return [];
+  const lines = text.split("\n");
+  const start = lines.findIndex(line => line.trim() === heading);
+  if (start < 0) return [];
+  const result: string[] = [];
+  for (let index = start + 1; index < lines.length && result.length < maxItems; index += 1) {
+    const line = lines[index]?.trim() ?? "";
+    if (line.startsWith("#")) break;
+    if (line.startsWith("- ")) result.push(safeText(line.slice(2)));
+  }
+  return result;
+}
+
+export class LocalArtifactSemanticProvider {
+  readonly artifactRoot: string;
+  readonly rootLabel: string;
+  readonly maxOutputBytes: number;
+  readonly maxItems: number;
+
+  constructor(options: LocalArtifactSemanticProviderOptions) {
+    if (!options.artifactRoot || !path.isAbsolute(options.artifactRoot)) {
+      throw new Error("artifactRoot must be an absolute path");
+    }
+    this.artifactRoot = path.resolve(options.artifactRoot);
+    this.rootLabel = safeText(options.rootLabel, "PLANLOOP").slice(0, 128);
+    const requestedOutput = options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
+    const requestedItems = options.maxItems ?? DEFAULT_MAX_ITEMS;
+    this.maxOutputBytes = Number.isFinite(requestedOutput) ? Math.max(1_024, Math.floor(requestedOutput)) : DEFAULT_MAX_OUTPUT_BYTES;
+    this.maxItems = Number.isFinite(requestedItems) ? Math.max(1, Math.min(Math.floor(requestedItems), 100)) : DEFAULT_MAX_ITEMS;
+  }
+
+  private runsRoot(): string { return path.join(this.artifactRoot, ".orchestrator", "runs"); }
+  private reviewPacksRoot(): string { return path.join(this.artifactRoot, ".orchestrator", "review-packs"); }
+
+  private async safeExists(relativePath: string): Promise<boolean> {
+    const file = await this.safePath(relativePath);
+    return file ? exists(file) : false;
+  }
+
+  private async safePath(relativePath: string): Promise<string | null> {
+    const root = await fs.realpath(this.artifactRoot).catch(() => null);
+    if (!root) return null;
+    const candidate = path.resolve(root, relativePath);
+    const canonical = await fs.realpath(candidate).catch(() => null);
+    if (!canonical) return null;
+    const relative = path.relative(root, canonical);
+    if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return null;
+    return canonical;
+  }
+
+  private async safeReadText(relativePath: string): Promise<string | null> {
+    const file = await this.safePath(relativePath);
+    return file ? readText(file, this.maxOutputBytes) : null;
+  }
+
+  private async safeReadJson(relativePath: string): Promise<Record<string, unknown> | null> {
+    const file = await this.safePath(relativePath);
+    return file ? readJson(file, this.maxOutputBytes) : null;
+  }
+
+  async context(): Promise<SemanticProviderContext> {
+    return {
+      provider: "LocalArtifactSemanticProvider",
+      source: "local_artifact_only",
+      root_label: this.rootLabel,
+      cloud_authoritative: false,
+      execution_authority: false,
+      approval_authority: false,
+      pm_acceptance_authority: false,
+      authority: "NOT_PROVEN",
+    };
+  }
+
+  async runsList(limit = this.maxItems): Promise<{ runs: RunSummaryProjection[]; truncated: boolean }> {
+    const requested = Math.min(Math.max(1, limit), this.maxItems);
+    const runsRoot = await this.safePath(path.join(".orchestrator", "runs"));
+    const runIds = await directoryNames(runsRoot, requested + 1);
+    const runs = (await Promise.all(runIds.map(runId => this.runGet(runId)))).filter(
+      (run): run is RunDetailProjection => run !== null,
+    ).map(({ request_summary: _request, boundary_summary: _boundary, ...summary }) => summary).slice(0, requested);
+    return { runs, truncated: runIds.length > requested };
+  }
+
+  async runGet(runId: string): Promise<RunDetailProjection | null> {
+    if (!safeRunId(runId)) return null;
+    const runDir = await this.safePath(path.join(".orchestrator", "runs", runId));
+    if (!runDir || !(await isDirectory(runDir))) return null;
+    const [review, decision, handoff, request, prep] = await Promise.all([
+      this.safeReadJson(path.join(".orchestrator", "runs", runId, "codex-plan-review-summary.json")),
+      this.safeReadJson(path.join(".orchestrator", "runs", runId, "codex-plan-review-decision.json")),
+      this.safeReadJson(path.join(".orchestrator", "runs", runId, "codex-plan-review-handoff.json")),
+      this.safeReadText(path.join(".orchestrator", "runs", runId, "request.md")),
+      this.safeReadText(path.join(".orchestrator", "runs", runId, "execution-prep-handoff.md")),
+    ]);
+    const artifactCount = [
+      await this.safeExists(path.join(".orchestrator", "runs", runId, "request.md")),
+      review !== null,
+      decision !== null,
+      handoff !== null,
+      await this.safeExists(path.join(".orchestrator", "runs", runId, "execution-prep-handoff.md")),
+    ].filter(Boolean).length;
+    return {
+      run_id: runId,
+      created_at: runTimestamp(runId),
+      review_result: safeEvidenceText(scalar(review, "review_result")),
+      decision_outcome: safeEvidenceText(scalar(decision, "decision_outcome")),
+      route_type: safeEvidenceText(scalar(handoff, "route_type")),
+      recommended_next_gate: safeEvidenceText(
+        decision?.recommended_next_gate ?? review?.recommended_next_gate,
+      ),
+      artifact_availability: `${artifactCount}/5 artifacts available`,
+      source: "local_artifact_only",
+      authority: "NOT_PROVEN",
+      request_summary: firstHeading(request),
+      boundary_summary: boundedLines(prep, [
+        "This artifact is",
+        "It does not authorize",
+        "Human approval and a separate execution gate are required",
+        "route_reason:",
+      ]),
+    };
+  }
+
+  async reviewPacketGet(runId: string): Promise<ReviewPacketProjection | null> {
+    if (!safeRunId(runId)) return null;
+    const reviewDir = await this.safePath(path.join(".orchestrator", "review-packs", runId));
+    if (!reviewDir || !(await isDirectory(reviewDir))) return null;
+    const [manifest, verification, handoff, finalReport] = await Promise.all([
+      this.safeReadJson(path.join(".orchestrator", "review-packs", runId, "review-pack-manifest.json")),
+      this.safeReadText(path.join(".orchestrator", "review-packs", runId, "verification.md")),
+      this.safeReadText(path.join(".orchestrator", "review-packs", runId, "handoff-snapshot.md")),
+      this.safeReadText(path.join(".orchestrator", "review-packs", runId, "final-report-reference.md")),
+    ]);
+    const resultLine = finalReport?.match(/^result:\s*(.+)$/im)?.[1] ?? null;
+    const stateLine = finalReport?.match(/^formal_state:\s*(.+)$/im)?.[1] ?? null;
+    return {
+      run_id: runId,
+      manifest_available: manifest?.review_pack_version === 1 && manifest.run_id === runId,
+      verification_result: safeEvidenceText(verification?.match(/^## Verification Result\s*\n\s*(.+)$/im)?.[1]),
+      checks: boundedBullets(verification, "## Checks Passed", this.maxItems),
+      final_report: safeEvidenceText([resultLine, stateLine].filter(Boolean).join(" / ")),
+      handoff: boundedLines(handoff, [
+        "This snapshot is reviewer-facing context only.",
+        "It does not modify upstream handoff artifacts",
+        "A final report remains evidence only.",
+      ]),
+      bounded_summary: boundedLines(verification, [
+        "This is export-time verification evidence",
+        "It is not execution authorization",
+        "It does not infer changed source files",
+      ]),
+      source: "local_artifact_only",
+      authority: "NOT_PROVEN",
+    };
+  }
+
+  async goalState(): Promise<GoalStateProjection> {
+    return {
+      state: "NOT_MATERIALIZED",
+      authority: "NOT_PROVEN",
+      goal_id: null,
+      plan_id: null,
+      slice_id: null,
+      source: "local_artifact_only",
+      note: "Local artifacts do not establish a live Cloud Goal, Plan, Slice, or GoalRepoBinding.",
+    };
+  }
+
+  async projectState(): Promise<ProjectStateProjection> {
+    const [runs, reviewPacks] = await Promise.all([
+      directoryNames(await this.safePath(path.join(".orchestrator", "runs")), this.maxItems),
+      directoryNames(await this.safePath(path.join(".orchestrator", "review-packs")), this.maxItems),
+    ]);
+    return {
+      state: runs.length > 0 || reviewPacks.length > 0 ? "PROVEN" : "NOT_FOUND",
+      source: "local_artifact_only",
+      root_label: this.rootLabel,
+      run_count: runs.length,
+      review_pack_count: reviewPacks.length,
+      latest_run_id: runs[0] ?? null,
+      authority: "NOT_PROVEN",
+      note: "Project state is a bounded local-artifact projection; it is not authoritative Cloud state.",
+    };
+  }
+
+  async implementationGap(): Promise<ImplementationGapProjection> {
+    const paths: Array<[ImplementationGapProjection["chain"][number]["stage"], string, string]> = [
+      ["contract", "docs/planloop-product-boundary.md", "tracked PlanLoop boundary contract"],
+      ["implementation", "src", "MCP source directory"],
+      ["consumer", "src/index.ts", "MCP server registration consumer"],
+      ["tests", "tests", "MCP test directory"],
+      ["runtime_evidence", ".mcp-runtime", "device-local runtime evidence directory"],
+    ];
+    const chain = await Promise.all(paths.map(async ([stage, relative, evidence]) => ({
+      stage,
+      state: ((await this.safePath(relative)) !== null ? "PROVEN" : "NOT_FOUND") as EvidenceState,
+      evidence,
+    })));
+    return { chain, source: "local_artifact_only", authority: "NOT_PROVEN" };
+  }
+
+  async sourceChangeSummary(input: { baselineHead?: string; comparisonRef?: string } = {}): Promise<SourceChangeSummaryProjection> {
+    const baselineHead = input.baselineHead?.trim() || null;
+    const comparisonRef = input.comparisonRef?.trim() || null;
+    if (!baselineHead || !comparisonRef) {
+      return {
+        state: "UNPROVEN",
+        source: "local_artifact_only",
+        authority: "NOT_PROVEN",
+        comparison_ref: comparisonRef,
+        baseline_head: baselineHead,
+        observed_head: null,
+        alignment: "UNKNOWN",
+        changed_paths: [],
+        note: "An explicit baseline_head and comparison_ref are required; no comparison was guessed.",
+      };
+    }
+    try {
+      const canonicalRoot = await fs.realpath(this.artifactRoot);
+      const snapshot = await observeReadonlyGit({ rootPath: canonicalRoot, comparisonRef });
+      const projection = projectReadonlyGitSnapshot(snapshot);
+      const observedHead = snapshot.headBefore.semanticOutputUsable
+        ? snapshot.headBefore.stdout.toString("utf8").trim()
+        : null;
+      const changedPaths = [
+        ...projection.status.lines,
+        ...projection.unstagedDiff.lines,
+        ...projection.stagedDiff.lines,
+      ].slice(0, this.maxItems).map(value => safeText(value));
+      const equal = observedHead !== null && observedHead === baselineHead;
+      return {
+        state: snapshot.completeness === "COMPLETE" ? "PROVEN" : "UNPROVEN",
+        source: "local_artifact_only",
+        authority: "NOT_PROVEN",
+        comparison_ref: safeText(comparisonRef),
+        baseline_head: safeText(baselineHead),
+        observed_head: safeText(observedHead),
+        alignment: equal ? "EQUAL" : observedHead === null ? "UNKNOWN" : "DIFFERENT",
+        changed_paths: changedPaths,
+        note: "Comparison is a local readonly observation and does not certify authoritative Goal scope.",
+      };
+    } catch {
+      return {
+        state: "UNPROVEN",
+        source: "local_artifact_only",
+        authority: "NOT_PROVEN",
+        comparison_ref: safeText(comparisonRef),
+        baseline_head: safeText(baselineHead),
+        observed_head: null,
+        alignment: "UNKNOWN",
+        changed_paths: [],
+        note: "Readonly comparison could not be completed.",
+      };
+    }
+  }
+}
