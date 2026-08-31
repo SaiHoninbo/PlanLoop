@@ -66,6 +66,7 @@ export interface ClipboardCommandOptions {
   sendTimeoutMs?: number;
   activation?: ClipboardActivation;
   diagnostics?: ClipboardDiagnosticsSink;
+  diagnosticsRequestId?: string;
 }
 
 function isStreaming(document: Document, signaledStreaming: boolean): boolean {

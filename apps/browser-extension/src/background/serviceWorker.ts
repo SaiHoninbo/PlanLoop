@@ -10,6 +10,7 @@ import type {
   SelectedContextCaptureResponse,
   ToggleSidePanelResponse,
   WorkflowStatusMutationResponse,
+  ClipboardDiagnosticTransportEvent,
 } from "../shared/panelProtocol.js";
 import type { PanelSnapshot, PerformanceSnapshot, PerformanceSnapshotPayload } from "../shared/panelProtocol.js";
 import { acceptsPerformanceSnapshot, isValidPerformanceSnapshotPayload } from "../shared/performanceSnapshot.js";
@@ -66,6 +67,56 @@ function supportedClipboardBridgeSender(sender: chrome.runtime.MessageSender): s
 
 function isBridgeRequestId(value: unknown): value is string {
   return typeof value === "string" && /^[A-Za-z0-9._:-]{8,128}$/u.test(value);
+}
+
+const clipboardDiagnosticPhases = new Set([
+  "acquisition_start",
+  "acquisition_complete",
+  "classification_complete",
+  "representation_materialization",
+  "read_result",
+]);
+const clipboardDiagnosticMimePattern = /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/u;
+const clipboardDiagnosticTokenPattern = /^[A-Z0-9:_-]{1,64}$/u;
+
+function validClipboardDiagnosticMimeList(value: unknown): value is string[] {
+  return Array.isArray(value)
+    && value.length <= 32
+    && value.every(item => typeof item === "string" && item.length > 0 && item.length <= 128 && clipboardDiagnosticMimePattern.test(item));
+}
+
+function validClipboardDiagnosticEvent(value: unknown): value is ClipboardDiagnosticTransportEvent {
+  if (!value || typeof value !== "object") return false;
+  const candidate = value as Record<string, unknown>;
+  const allowedKeys = new Set([
+    "context", "phase", "at", "durationMs", "mimeCategory", "byteSize", "chunkCount", "itemCount",
+    "mimeTypes", "mimeTypesPerItem", "selectedImageMime", "unsupportedReason", "getTypeAttempted",
+    "representationMime", "blobType", "signatureValidationResult", "resultCode",
+  ]);
+  if (Object.keys(candidate).some(key => !allowedKeys.has(key))) return false;
+  if (candidate.context !== "OFFSCREEN" || typeof candidate.phase !== "string" || !clipboardDiagnosticPhases.has(candidate.phase)) return false;
+  if (typeof candidate.at !== "number" || !Number.isFinite(candidate.at) || candidate.at < 0 || candidate.at > Number.MAX_SAFE_INTEGER) return false;
+  for (const key of ["durationMs", "byteSize", "chunkCount", "itemCount"] as const) {
+    if (candidate[key] !== undefined
+      && (typeof candidate[key] !== "number" || !Number.isFinite(candidate[key]) || candidate[key] < 0 || candidate[key] > Number.MAX_SAFE_INTEGER)) return false;
+  }
+  if (candidate.mimeCategory !== undefined && !["plain", "rich", "image", "file", "empty", "unknown"].includes(candidate.mimeCategory as string)) return false;
+  if (candidate.mimeTypes !== undefined && !validClipboardDiagnosticMimeList(candidate.mimeTypes)) return false;
+  if (candidate.mimeTypesPerItem !== undefined
+    && (!Array.isArray(candidate.mimeTypesPerItem)
+      || candidate.mimeTypesPerItem.length > 32
+      || !candidate.mimeTypesPerItem.every(item => validClipboardDiagnosticMimeList(item)))) return false;
+  if (candidate.selectedImageMime !== undefined && !["image/png", "image/jpeg", "image/webp"].includes(candidate.selectedImageMime as string)) return false;
+  if (candidate.unsupportedReason !== undefined && !["FILE", "IMAGE"].includes(candidate.unsupportedReason as string)) return false;
+  for (const key of ["getTypeAttempted", "signatureValidationResult"] as const) {
+    if (candidate[key] !== undefined && typeof candidate[key] !== "boolean") return false;
+  }
+  for (const key of ["representationMime", "blobType"] as const) {
+    if (candidate[key] !== undefined
+      && (typeof candidate[key] !== "string" || candidate[key].length === 0 || candidate[key].length > 128 || !clipboardDiagnosticMimePattern.test(candidate[key]))) return false;
+  }
+  return candidate.resultCode === undefined
+    || (typeof candidate.resultCode === "string" && clipboardDiagnosticTokenPattern.test(candidate.resultCode));
 }
 
 function isClipboardOffscreenSender(sender: chrome.runtime.MessageSender): boolean {
@@ -715,6 +766,19 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, sender, sendRespo
     if (!request) return false;
     void sendBridgeToContent(request, message).then(ok => sendResponse({ ok })).catch(() => sendResponse({ ok: false }));
     return true;
+  }
+
+  if (message.type === "CLIPBOARD_DIAGNOSTIC_EVENT") {
+    // Diagnostics are accepted only from the exact offscreen document and
+    // while the originating bridge request is still active. This preserves
+    // tab/frame/document binding and drops stale or injected events.
+    if (!isClipboardOffscreenSender(sender)
+      || !isBridgeRequestId(message.requestId)
+      || !validClipboardDiagnosticEvent(message.event)) return false;
+    const request = clipboardBridgeRequests.get(message.requestId);
+    if (!request) return false;
+    void sendBridgeToContent(request, message);
+    return false;
   }
 
   if (message.type === "CLIPBOARD_BRIDGE_RESULT") {

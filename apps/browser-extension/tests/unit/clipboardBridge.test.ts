@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { createOffscreenClipboardReader } from "../../src/content/chatgpt/clipboardBridge.js";
+import { isValidClipboardDiagnosticTransportEvent } from "../../src/shared/panelProtocol.js";
 
 function runtimeFixture(
   onRequest: (requestId: string, emit: (message: unknown) => void) => void,
@@ -79,5 +80,62 @@ describe("offscreen clipboard bridge", () => {
       status: "UNSUPPORTED",
       reason: "IMAGE",
     });
+  });
+
+  it("delivers only the request-bound, content-free offscreen diagnostic event", async () => {
+    const events: Array<Record<string, unknown>> = [];
+    const requestId = "diag-bridge-123";
+    const runtime = runtimeFixture((currentRequestId, emit) => {
+      emit({
+        type: "CLIPBOARD_DIAGNOSTIC_EVENT",
+        requestId: "diag-other-123",
+        event: { context: "OFFSCREEN", phase: "classification_complete", at: Date.now(), itemCount: 99 },
+      });
+      emit({
+        type: "CLIPBOARD_DIAGNOSTIC_EVENT",
+        requestId: currentRequestId,
+        event: {
+          context: "OFFSCREEN",
+          phase: "classification_complete",
+          at: Date.now(),
+          itemCount: 1,
+          mimeTypes: ["image/png"],
+          mimeTypesPerItem: [["image/png", "image/tiff"]],
+          selectedImageMime: "image/png",
+        },
+      });
+      emit({
+        type: "CLIPBOARD_DIAGNOSTIC_EVENT",
+        requestId: currentRequestId,
+        event: {
+          context: "OFFSCREEN",
+          phase: "read_result",
+          at: Date.now(),
+          text: "same-request injected clipboard content",
+        },
+      });
+      emit({ type: "CLIPBOARD_BRIDGE_RESULT", requestId: currentRequestId, status: "EMPTY" });
+    });
+    const reader = createOffscreenClipboardReader(
+      activation,
+      runtime,
+      { record: event => events.push(event as unknown as Record<string, unknown>) },
+      requestId,
+    );
+
+    await expect(reader.readSnapshot?.()).resolves.toEqual({ status: "EMPTY" });
+    expect(events).toEqual(expect.arrayContaining([
+      expect.objectContaining({ context: "OFFSCREEN", requestId, phase: "classification_complete", itemCount: 1 }),
+      expect.objectContaining({ context: "BRIDGE", requestId, phase: "read_result", resultCode: "EMPTY" }),
+    ]));
+    expect(events).not.toEqual(expect.arrayContaining([expect.objectContaining({ itemCount: 99 })]));
+    expect(events).not.toEqual(expect.arrayContaining([expect.objectContaining({ text: expect.any(String) })]));
+    expect(JSON.stringify(events)).not.toContain("secret");
+    expect(isValidClipboardDiagnosticTransportEvent({
+      context: "OFFSCREEN",
+      phase: "read_result",
+      at: Date.now(),
+      text: "secret",
+    })).toBe(false);
   });
 });

@@ -1,6 +1,7 @@
-import type { RuntimeMessage } from "../../shared/panelProtocol.js";
+import type { ClipboardDiagnosticTransportEvent, RuntimeMessage } from "../../shared/panelProtocol.js";
 import type {
   ClipboardContent,
+  ClipboardDiagnosticsSink,
   ClipboardImageMime,
   ClipboardReadResult,
   ClipboardReader,
@@ -40,6 +41,55 @@ function bridgeFailure(): ClipboardReadResult {
   return { status: "FAILED" };
 }
 
+const diagnosticPhases = new Set([
+  "acquisition_start",
+  "acquisition_complete",
+  "classification_complete",
+  "representation_materialization",
+  "read_result",
+]);
+const diagnosticMimePattern = /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/u;
+const diagnosticTokenPattern = /^[A-Z0-9:_-]{1,64}$/u;
+
+function isValidBridgeDiagnosticEvent(value: unknown): value is ClipboardDiagnosticTransportEvent {
+  if (!value || typeof value !== "object") return false;
+  const candidate = value as Record<string, unknown>;
+  const allowedKeys = new Set([
+    "context", "phase", "at", "durationMs", "mimeCategory", "byteSize", "chunkCount", "itemCount",
+    "mimeTypes", "mimeTypesPerItem", "selectedImageMime", "unsupportedReason", "getTypeAttempted",
+    "representationMime", "blobType", "signatureValidationResult", "resultCode",
+  ]);
+  if (Object.keys(candidate).some(key => !allowedKeys.has(key))) return false;
+  if (candidate.context !== "OFFSCREEN" || typeof candidate.phase !== "string" || !diagnosticPhases.has(candidate.phase)) return false;
+  if (typeof candidate.at !== "number" || !Number.isFinite(candidate.at) || candidate.at < 0) return false;
+  for (const key of ["durationMs", "byteSize", "chunkCount", "itemCount"] as const) {
+    if (candidate[key] !== undefined
+      && (typeof candidate[key] !== "number" || !Number.isFinite(candidate[key]) || candidate[key] < 0 || candidate[key] > Number.MAX_SAFE_INTEGER)) return false;
+  }
+  if (candidate.mimeCategory !== undefined
+    && !["plain", "rich", "image", "file", "empty", "unknown"].includes(candidate.mimeCategory as string)) return false;
+  const validMimeList = (value: unknown): boolean => Array.isArray(value)
+    && value.length <= 32
+    && value.every(item => typeof item === "string" && item.length > 0 && item.length <= 128 && diagnosticMimePattern.test(item));
+  if (candidate.mimeTypes !== undefined && !validMimeList(candidate.mimeTypes)) return false;
+  if (candidate.mimeTypesPerItem !== undefined
+    && (!Array.isArray(candidate.mimeTypesPerItem)
+      || candidate.mimeTypesPerItem.length > 32
+      || !candidate.mimeTypesPerItem.every(validMimeList))) return false;
+  if (candidate.selectedImageMime !== undefined
+    && !["image/png", "image/jpeg", "image/webp"].includes(candidate.selectedImageMime as string)) return false;
+  if (candidate.unsupportedReason !== undefined && !["FILE", "IMAGE"].includes(candidate.unsupportedReason as string)) return false;
+  for (const key of ["getTypeAttempted", "signatureValidationResult"] as const) {
+    if (candidate[key] !== undefined && typeof candidate[key] !== "boolean") return false;
+  }
+  for (const key of ["representationMime", "blobType"] as const) {
+    if (candidate[key] !== undefined
+      && (typeof candidate[key] !== "string" || candidate[key].length === 0 || candidate[key].length > 128 || !diagnosticMimePattern.test(candidate[key]))) return false;
+  }
+  return candidate.resultCode === undefined
+    || (typeof candidate.resultCode === "string" && diagnosticTokenPattern.test(candidate.resultCode));
+}
+
 /**
  * Creates the content-side reader for the one-shot offscreen bridge. Runtime
  * messages carry only bounded numeric chunks and metadata; no Blob, File,
@@ -48,20 +98,32 @@ function bridgeFailure(): ClipboardReadResult {
 export function createOffscreenClipboardReader(
   activation: { eventTrusted: boolean; userActivationActive: boolean },
   runtime: BridgeRuntime | undefined = typeof chrome === "undefined" ? undefined : chrome.runtime,
+  diagnostics?: ClipboardDiagnosticsSink,
+  diagnosticsRequestId?: string,
 ): ClipboardReader {
   return {
-    readSnapshot: () => requestOffscreenSnapshot(activation, runtime),
+    readSnapshot: () => requestOffscreenSnapshot(activation, runtime, diagnostics, diagnosticsRequestId),
   };
 }
 
 async function requestOffscreenSnapshot(
   activation: { eventTrusted: boolean; userActivationActive: boolean },
   runtime: BridgeRuntime | undefined,
+  diagnostics?: ClipboardDiagnosticsSink,
+  diagnosticsRequestId?: string,
 ): Promise<ClipboardReadResult> {
   if (!runtime?.sendMessage || !runtime.onMessage?.addListener) return bridgeFailure();
   if (activation.eventTrusted !== true || activation.userActivationActive !== true) return bridgeFailure();
 
-  const requestId = createRequestId();
+  const requestId = diagnosticsRequestId ?? createRequestId();
+  const recordBridgeDiagnostic = (phase: "acquisition_start" | "acquisition_complete" | "representation_materialization" | "read_result", details: Record<string, unknown> = {}): void => {
+    try {
+      diagnostics?.record({ phase, at: Date.now(), context: "BRIDGE", requestId, ...details } as Parameters<ClipboardDiagnosticsSink["record"]>[0]);
+    } catch {
+      // Diagnostics are observational only.
+    }
+  };
+  recordBridgeDiagnostic("acquisition_start", { resultCode: "REQUEST_START" });
   const chunks = new Map<number, Uint8Array>();
   let expectedMime: ClipboardImageMime | undefined;
   let expectedTotal = 0;
@@ -137,6 +199,16 @@ async function requestOffscreenSnapshot(
     if (!rawMessage || typeof rawMessage !== "object") return;
     const message = rawMessage as Partial<RuntimeMessage> & BridgeResponse;
     if (message.requestId !== requestId) return;
+    if (message.type === "CLIPBOARD_DIAGNOSTIC_EVENT") {
+      const event = (message as { event?: ClipboardDiagnosticTransportEvent }).event;
+      if (!isValidBridgeDiagnosticEvent(event)) return;
+      try {
+        diagnostics?.record({ ...event, requestId });
+      } catch {
+        // A diagnostic event must never affect bridge semantics.
+      }
+      return;
+    }
     if (message.type === "CLIPBOARD_BRIDGE_CHUNK") {
       const chunk = message as Extract<RuntimeMessage, { type: "CLIPBOARD_BRIDGE_CHUNK" }>;
       if (!isClipboardMime(chunk.mimeType)
@@ -161,9 +233,21 @@ async function requestOffscreenSnapshot(
         return;
       }
       chunks.set(chunk.index, Uint8Array.from(chunk.bytes));
+      recordBridgeDiagnostic("representation_materialization", {
+        mimeCategory: "image",
+        byteSize: chunk.bytes.length,
+        chunkCount: chunk.total,
+        selectedImageMime: chunk.mimeType,
+      });
       return;
     }
     if (message.type !== "CLIPBOARD_BRIDGE_RESULT") return;
+    recordBridgeDiagnostic("read_result", {
+      resultCode: message.status === "UNSUPPORTED" && message.reason ? `${message.status}:${message.reason}` : message.status,
+      mimeCategory: message.image ? "image" : message.status === "EMPTY" ? "empty" : "unknown",
+      imageMetadataPresent: Boolean(message.image),
+      ...(message.image ? { byteSize: message.image.size, chunkCount: message.image.chunkCount, selectedImageMime: message.image.mimeType } : {}),
+    });
     settle(assemble(message as Extract<RuntimeMessage, { type: "CLIPBOARD_BRIDGE_RESULT" }>));
   };
 
@@ -182,8 +266,10 @@ async function requestOffscreenSnapshot(
       && (response as { type?: unknown; requestId?: unknown; accepted?: unknown }).type === "CLIPBOARD_BRIDGE_REQUEST_RESULT"
       && (response as { requestId?: unknown }).requestId === requestId
       && (response as { accepted?: unknown }).accepted === true;
+    recordBridgeDiagnostic("acquisition_complete", { resultCode: accepted ? "REQUEST_ACCEPTED" : "REQUEST_REJECTED" });
     if (!accepted) settle(bridgeFailure());
   } catch {
+    recordBridgeDiagnostic("acquisition_complete", { resultCode: "REQUEST_FAILED" });
     settle(bridgeFailure());
   }
   return resultPromise;

@@ -49,22 +49,66 @@ export type ClipboardDiagnosticPhase =
   | "read_result"
   | "result";
 
+export type ClipboardDiagnosticContext = "PAGE" | "OFFSCREEN" | "RECEIVER" | "BRIDGE" | "COORDINATOR";
+
 export interface ClipboardDiagnosticMetadata {
   phase: ClipboardDiagnosticPhase;
   at: number;
+  context?: ClipboardDiagnosticContext;
+  requestId?: string;
   durationMs?: number;
   mimeCategory?: "plain" | "rich" | "image" | "file" | "empty" | "unknown";
   byteSize?: number;
   chunkCount?: number;
   itemCount?: number;
   mimeTypes?: readonly string[];
+  mimeTypesPerItem?: readonly (readonly string[])[];
   selectedImageMime?: ClipboardImageMime;
   unsupportedReason?: ClipboardUnsupportedReason;
+  getTypeAttempted?: boolean;
+  representationMime?: string;
+  blobType?: string;
+  signatureValidationResult?: boolean;
+  permissionState?: "unknown" | "granted" | "denied";
+  pageResult?: ClipboardReadResult["status"];
+  fallbackEligible?: boolean;
+  fallbackStarted?: boolean;
+  remainingBudgetMs?: number;
+  imageMetadataPresent?: boolean;
+  snapshotStatus?: ClipboardReadResult["status"];
+  imageCount?: number;
+  validationResult?: boolean;
   resultCode?: string;
 }
 
 export interface ClipboardDiagnosticsSink {
   record(event: ClipboardDiagnosticMetadata): void;
+}
+
+/**
+ * Adds a bounded diagnostic context to an existing sink. The wrapper is
+ * deliberately best-effort: a diagnostics failure can never affect the
+ * clipboard transaction that is being observed.
+ */
+export function scopedClipboardDiagnostics(
+  sink: ClipboardDiagnosticsSink | undefined,
+  context: ClipboardDiagnosticContext,
+  requestId?: string,
+): ClipboardDiagnosticsSink | undefined {
+  if (!sink) return undefined;
+  return {
+    record(event): void {
+      try {
+        sink.record({
+          ...event,
+          context,
+          ...(requestId === undefined ? {} : { requestId }),
+        });
+      } catch {
+        // Diagnostics are observational only.
+      }
+    },
+  };
 }
 
 export interface ClipboardReadOptions {
@@ -215,9 +259,23 @@ async function validatedClipboardImage(
   item: ClipboardItem,
   mimeType: ClipboardImageMime,
   typeToken: string = mimeType,
+  diagnostics?: ClipboardDiagnosticsSink,
 ): Promise<ClipboardImage | null> {
+  recordDiagnostic(diagnostics, "representation_materialization", {
+    mimeCategory: "image",
+    getTypeAttempted: true,
+    representationMime: typeToken,
+  });
   const blob = await item.getType(typeToken);
-  if (!(await validateImageBlob(blob, mimeType))) return null;
+  const valid = await validateImageBlob(blob, mimeType);
+  recordDiagnostic(diagnostics, "representation_materialization", {
+    mimeCategory: "image",
+    representationMime: typeToken,
+    blobType: blob.type,
+    byteSize: blob.size,
+    signatureValidationResult: valid,
+  });
+  if (!valid) return null;
   return { blob, mimeType, fileName: IMAGE_FILE_NAMES[mimeType] };
 }
 
@@ -233,6 +291,7 @@ interface ItemClassification {
   hasTextPlain: boolean;
   itemCount: number;
   mimeTypes: string[];
+  mimeTypesPerItem: string[][];
 }
 
 function classifyItems(items: readonly ClipboardItem[]): ItemClassification {
@@ -243,11 +302,13 @@ function classifyItems(items: readonly ClipboardItem[]): ItemClassification {
     hasTextPlain: false,
     itemCount: items.length,
     mimeTypes: [],
+    mimeTypesPerItem: [],
   };
 
   for (const item of items) {
     const types = item.types.map(type => ({ normalized: normalizedType(type), token: type }));
     classification.mimeTypes.push(...types.map(type => type.normalized));
+    classification.mimeTypesPerItem.push(types.map(type => type.normalized));
     const imageTypes = types.filter(type => isImageType(type.normalized));
     const selected = IMAGE_PRIORITY
       .map(mime => imageTypes.find(type => type.normalized === mime))
@@ -313,7 +374,22 @@ async function normalizeSnapshot(
   if (content.images.length > 1) return { status: "UNSUPPORTED" };
   if (content.images.length === 1) {
     const image = content.images[0]!;
-    if (!(await validateImageBlob(image.blob, image.mimeType))) return { status: "UNSUPPORTED" };
+    recordDiagnostic(sink, "representation_materialization", {
+      mimeCategory: "image",
+      getTypeAttempted: false,
+      representationMime: image.mimeType,
+      blobType: image.blob.type,
+      byteSize: image.blob.size,
+    });
+    const valid = await validateImageBlob(image.blob, image.mimeType);
+    recordDiagnostic(sink, "representation_materialization", {
+      mimeCategory: "image",
+      representationMime: image.mimeType,
+      blobType: image.blob.type,
+      byteSize: image.blob.size,
+      signatureValidationResult: valid,
+    });
+    if (!valid) return { status: "UNSUPPORTED" };
     recordDiagnostic(sink, "representation_materialization", {
       mimeCategory: "image",
       byteSize: image.blob.size,
@@ -399,6 +475,7 @@ export async function readClipboardContent(
     mimeCategory: classification.supportedImageItemCount > 0 ? "image" : classification.hasBlockingFile ? "file" : classification.hasTextPlain ? "plain" : "unknown",
     itemCount: classification.itemCount,
     mimeTypes: [...new Set(classification.mimeTypes)],
+    mimeTypesPerItem: classification.mimeTypesPerItem,
     ...(classification.imageMime ? { selectedImageMime: classification.imageMime } : {}),
   });
   if (classification.supportedImageItemCount > 1) return finishRead(diagnostics, { status: "UNSUPPORTED" }, startedAt);
@@ -417,7 +494,12 @@ export async function readClipboardContent(
   let image: ClipboardImage | undefined;
   if (classification.imageItem && classification.imageMime && classification.imageTypeToken) {
     try {
-      image = await withinBudget(validatedClipboardImage(classification.imageItem, classification.imageMime, classification.imageTypeToken)) ?? undefined;
+      image = await withinBudget(validatedClipboardImage(
+        classification.imageItem,
+        classification.imageMime,
+        classification.imageTypeToken,
+        diagnostics,
+      )) ?? undefined;
     } catch {
       return finishRead(diagnostics, { status: "FAILED" }, startedAt);
     }
@@ -431,9 +513,16 @@ export async function readClipboardContent(
   let text = "";
   if (classification.textPlainItem && classification.textPlainTypeToken) {
     try {
+      recordDiagnostic(diagnostics, "representation_materialization", {
+        mimeCategory: "plain",
+        getTypeAttempted: true,
+        representationMime: classification.textPlainTypeToken,
+      });
       const blob = await withinBudget(classification.textPlainItem.getType(classification.textPlainTypeToken));
       recordDiagnostic(diagnostics, "representation_materialization", {
         mimeCategory: "plain",
+        representationMime: classification.textPlainTypeToken,
+        blobType: blob.type,
         byteSize: blob.size,
       });
       text = await withinBudget(blob.text());
@@ -447,9 +536,16 @@ export async function readClipboardContent(
     const htmlType = classification.textPlainItem.types.find(type => normalizedType(type) === "text/html");
     if (htmlType) {
       try {
+        recordDiagnostic(diagnostics, "representation_materialization", {
+          mimeCategory: "rich",
+          getTypeAttempted: true,
+          representationMime: htmlType,
+        });
         const blob = await withinBudget(classification.textPlainItem.getType(htmlType));
         recordDiagnostic(diagnostics, "representation_materialization", {
           mimeCategory: "rich",
+          representationMime: htmlType,
+          blobType: blob.type,
           byteSize: blob.size,
         });
         // HTML is an optional enhancement. A copied rich page can expose a

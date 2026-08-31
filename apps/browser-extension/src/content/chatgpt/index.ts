@@ -41,7 +41,7 @@ import {
 import { executeClipboardCommand } from "./clipboardCommand.js";
 import { createOffscreenClipboardReader } from "./clipboardBridge.js";
 import { createClipboardReaderForActivation } from "./clipboardReaderCoordinator.js";
-import type { ClipboardDiagnosticMetadata, ClipboardDiagnosticsSink, ClipboardReader } from "./clipboardPayload.js";
+import { scopedClipboardDiagnostics, type ClipboardDiagnosticMetadata, type ClipboardDiagnosticsSink, type ClipboardReader } from "./clipboardPayload.js";
 import {
   acceptsClipboardPermissionStateResponse,
   nextClipboardPermissionStateRevision,
@@ -115,6 +115,15 @@ const CLIPBOARD_DIAGNOSTICS_GLOBAL = "__PLANLOOP_CLIPBOARD_DIAGNOSTICS__";
 const MAX_CLIPBOARD_DIAGNOSTIC_EVENTS = 128;
 const MAX_CLIPBOARD_DIAGNOSTIC_MIME_TYPES = 32;
 const MAX_CLIPBOARD_DIAGNOSTIC_STRING_LENGTH = 128;
+const CLIPBOARD_DIAGNOSTIC_REQUEST_ID_PATTERN = /^[A-Za-z0-9._:-]{8,128}$/u;
+const CLIPBOARD_DIAGNOSTIC_MIME_PATTERN = /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/u;
+const CLIPBOARD_DIAGNOSTIC_RESULT_PATTERN = /^[A-Z0-9:_-]{1,64}$/u;
+const CLIPBOARD_DIAGNOSTIC_PHASES = new Set<ClipboardDiagnosticMetadata["phase"]>([
+  "click", "native_probe", "host_paste_event", "host_mutation", "acquisition_start", "acquisition_complete",
+  "classification_complete", "representation_materialization", "image_handoff", "attachment_ready",
+  "native_send_ready", "submit", "read_result", "result",
+]);
+const CLIPBOARD_DIAGNOSTIC_RESULTS = new Set(["OK", "EMPTY", "DENIED", "FAILED", "UNSUPPORTED"]);
 
 function boundedDiagnosticNumber(value: number | undefined): number | undefined {
   return typeof value === "number" && Number.isFinite(value) && value >= 0
@@ -125,18 +134,65 @@ function boundedDiagnosticNumber(value: number | undefined): number | undefined 
 function sanitizeClipboardDiagnostic(event: ClipboardDiagnosticMetadata): ClipboardDiagnosticMetadata {
   const mimeTypes = event.mimeTypes
     ?.slice(0, MAX_CLIPBOARD_DIAGNOSTIC_MIME_TYPES)
-    .map(type => type.slice(0, MAX_CLIPBOARD_DIAGNOSTIC_STRING_LENGTH));
+    .filter(type => typeof type === "string")
+    .map(type => type.trim().toLowerCase().slice(0, MAX_CLIPBOARD_DIAGNOSTIC_STRING_LENGTH))
+    .filter(type => CLIPBOARD_DIAGNOSTIC_MIME_PATTERN.test(type));
+  const mimeTypesPerItem = event.mimeTypesPerItem
+    ?.slice(0, MAX_CLIPBOARD_DIAGNOSTIC_MIME_TYPES)
+    .filter(item => Array.isArray(item))
+    .map(item => item.slice(0, MAX_CLIPBOARD_DIAGNOSTIC_MIME_TYPES)
+      .filter(type => typeof type === "string")
+      .map(type => type.trim().toLowerCase().slice(0, MAX_CLIPBOARD_DIAGNOSTIC_STRING_LENGTH))
+      .filter(type => CLIPBOARD_DIAGNOSTIC_MIME_PATTERN.test(type)));
+  const requestId = event.requestId && CLIPBOARD_DIAGNOSTIC_REQUEST_ID_PATTERN.test(event.requestId)
+    ? event.requestId
+    : undefined;
+  const context = event.context && ["PAGE", "OFFSCREEN", "RECEIVER", "BRIDGE", "COORDINATOR"].includes(event.context)
+    ? event.context
+    : undefined;
+  const representationMime = event.representationMime?.trim().toLowerCase();
+  const blobType = event.blobType?.trim().toLowerCase();
+  const resultCode = event.resultCode?.slice(0, MAX_CLIPBOARD_DIAGNOSTIC_STRING_LENGTH);
+  const phase = CLIPBOARD_DIAGNOSTIC_PHASES.has(event.phase) ? event.phase : "result";
+  const selectedImageMime = ["image/png", "image/jpeg", "image/webp"].includes(event.selectedImageMime ?? "")
+    ? event.selectedImageMime
+    : undefined;
+  const unsupportedReason = ["FILE", "IMAGE"].includes(event.unsupportedReason ?? "")
+    ? event.unsupportedReason
+    : undefined;
+  const permissionState = ["unknown", "granted", "denied"].includes(event.permissionState ?? "")
+    ? event.permissionState
+    : undefined;
+  const pageResult = CLIPBOARD_DIAGNOSTIC_RESULTS.has(event.pageResult ?? "") ? event.pageResult : undefined;
+  const snapshotStatus = CLIPBOARD_DIAGNOSTIC_RESULTS.has(event.snapshotStatus ?? "") ? event.snapshotStatus : undefined;
   return {
-    phase: event.phase,
+    phase,
     at: boundedDiagnosticNumber(event.at) ?? Date.now(),
+    ...(context === undefined ? {} : { context }),
+    ...(requestId === undefined ? {} : { requestId }),
     ...(boundedDiagnosticNumber(event.durationMs) === undefined ? {} : { durationMs: boundedDiagnosticNumber(event.durationMs) }),
-    ...(event.mimeCategory === undefined ? {} : { mimeCategory: event.mimeCategory }),
+    ...(event.mimeCategory === undefined || !["plain", "rich", "image", "file", "empty", "unknown"].includes(event.mimeCategory) ? {} : { mimeCategory: event.mimeCategory }),
     ...(boundedDiagnosticNumber(event.byteSize) === undefined ? {} : { byteSize: boundedDiagnosticNumber(event.byteSize) }),
     ...(boundedDiagnosticNumber(event.chunkCount) === undefined ? {} : { chunkCount: boundedDiagnosticNumber(event.chunkCount) }),
+    ...(boundedDiagnosticNumber(event.itemCount) === undefined ? {} : { itemCount: boundedDiagnosticNumber(event.itemCount) }),
     ...(mimeTypes === undefined ? {} : { mimeTypes }),
-    ...(event.selectedImageMime === undefined ? {} : { selectedImageMime: event.selectedImageMime }),
-    ...(event.unsupportedReason === undefined ? {} : { unsupportedReason: event.unsupportedReason }),
-    ...(event.resultCode === undefined ? {} : { resultCode: event.resultCode.slice(0, MAX_CLIPBOARD_DIAGNOSTIC_STRING_LENGTH) }),
+    ...(mimeTypesPerItem === undefined ? {} : { mimeTypesPerItem }),
+    ...(selectedImageMime === undefined ? {} : { selectedImageMime }),
+    ...(unsupportedReason === undefined ? {} : { unsupportedReason }),
+    ...(event.getTypeAttempted === undefined ? {} : { getTypeAttempted: event.getTypeAttempted === true }),
+    ...(representationMime !== undefined && CLIPBOARD_DIAGNOSTIC_MIME_PATTERN.test(representationMime) ? { representationMime } : {}),
+    ...(blobType !== undefined && CLIPBOARD_DIAGNOSTIC_MIME_PATTERN.test(blobType) ? { blobType } : {}),
+    ...(event.signatureValidationResult === undefined ? {} : { signatureValidationResult: event.signatureValidationResult === true }),
+    ...(permissionState === undefined ? {} : { permissionState }),
+    ...(pageResult === undefined ? {} : { pageResult }),
+    ...(event.fallbackEligible === undefined ? {} : { fallbackEligible: event.fallbackEligible === true }),
+    ...(event.fallbackStarted === undefined ? {} : { fallbackStarted: event.fallbackStarted === true }),
+    ...(boundedDiagnosticNumber(event.remainingBudgetMs) === undefined ? {} : { remainingBudgetMs: boundedDiagnosticNumber(event.remainingBudgetMs) }),
+    ...(event.imageMetadataPresent === undefined ? {} : { imageMetadataPresent: event.imageMetadataPresent === true }),
+    ...(snapshotStatus === undefined ? {} : { snapshotStatus }),
+    ...(boundedDiagnosticNumber(event.imageCount) === undefined ? {} : { imageCount: boundedDiagnosticNumber(event.imageCount) }),
+    ...(event.validationResult === undefined ? {} : { validationResult: event.validationResult === true }),
+    ...(resultCode !== undefined && CLIPBOARD_DIAGNOSTIC_RESULT_PATTERN.test(resultCode) ? { resultCode } : {}),
   };
 }
 
@@ -184,12 +240,17 @@ export function setClipboardDiagnosticsSinkForTests(sink: ClipboardDiagnosticsSi
   clipboardDiagnosticsSink = sink ?? (extensionSettings.diagnosticsEnabled ? clipboardDiagnosticsSink : undefined);
 }
 
-function recordClipboardDiagnostic(phase: "click", at = Date.now()): void {
+function recordClipboardDiagnostic(phase: "click", at = Date.now(), requestId?: string): void {
   try {
-    clipboardDiagnosticsSink?.record({ phase, at });
+    clipboardDiagnosticsSink?.record({ phase, at, context: "COORDINATOR", ...(requestId === undefined ? {} : { requestId }) });
   } catch {
     // Diagnostics cannot affect a user clipboard transaction.
   }
+}
+
+function createClipboardDiagnosticsRequestId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") return `diag-${crypto.randomUUID()}`;
+  return `diag-clipboard-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 }
 // Bootstrap permission readback is asynchronous. A toolbar click may grant
 // the permission before that older readback resolves; version the state so a
@@ -361,17 +422,20 @@ function isTrustedClipboardActivation(activation: ClipboardActivation): boolean 
  * while the extension's clipboardRead permission is granted. The offscreen
  * context remains bounded and fail-closed when it cannot read the snapshot.
  */
-function clipboardReaderForActivation(activation: ClipboardActivation): ClipboardReader {
+function clipboardReaderForActivation(activation: ClipboardActivation, diagnosticsRequestId?: string): ClipboardReader {
   const clipboard = document.defaultView?.navigator.clipboard;
   return createClipboardReaderForActivation(
     document,
     clipboard,
-    createOffscreenClipboardReader(activation),
+    createOffscreenClipboardReader(activation, undefined, clipboardDiagnosticsSink, diagnosticsRequestId),
     {
       allowOffscreenOnPageEmpty: clipboardReadPermissionState === "granted",
       allowOffscreenOnPageDenied: clipboardReadPermissionState === "granted",
       allowOffscreenOnPageUnsupportedImage: clipboardReadPermissionState === "granted",
       materializeHtml: true,
+      diagnostics: clipboardDiagnosticsSink,
+      diagnosticsRequestId,
+      permissionState: clipboardReadPermissionState,
     },
   );
 }
@@ -428,7 +492,9 @@ async function executeClipboardFromToolbar(
   if (!isTrustedClipboardActivation(activation)) {
     return { status: "BLOCKED", reason: "USER_GESTURE_REQUIRED" };
   }
-  recordClipboardDiagnostic("click");
+  const diagnosticsRequestId = clipboardDiagnosticsSink ? createClipboardDiagnosticsRequestId() : undefined;
+  recordClipboardDiagnostic("click", Date.now(), diagnosticsRequestId);
+  const commandDiagnostics = scopedClipboardDiagnostics(clipboardDiagnosticsSink, "COORDINATOR", diagnosticsRequestId);
   // Read the focused page first. This keeps FAST_TEXT independent from the
   // optional extension permission: ordinary text can use the page Clipboard
   // API without a permission prompt, bridge startup, or attachment work. If
@@ -439,8 +505,8 @@ async function executeClipboardFromToolbar(
     mode,
     selection,
     streaming,
-    clipboardReaderForActivation(activation),
-    { activation, diagnostics: clipboardDiagnosticsSink },
+    clipboardReaderForActivation(activation, diagnosticsRequestId),
+    { activation, diagnostics: commandDiagnostics, diagnosticsRequestId },
   );
   if (result.status === "BLOCKED"
     && (result.reason === "CLIPBOARD_UNAVAILABLE" || result.reason === "CLIPBOARD_EMPTY")

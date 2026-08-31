@@ -120,6 +120,93 @@ export type WorkflowStatusStateMessage = {
   invalidCount: number;
 };
 
+export type ClipboardDiagnosticTransportPhase =
+  | "acquisition_start"
+  | "acquisition_complete"
+  | "classification_complete"
+  | "representation_materialization"
+  | "read_result";
+
+/** Content-free, bounded diagnostics emitted by the extension-owned offscreen document. */
+export interface ClipboardDiagnosticTransportEvent {
+  context: "OFFSCREEN";
+  phase: ClipboardDiagnosticTransportPhase;
+  at: number;
+  durationMs?: number;
+  mimeCategory?: "plain" | "rich" | "image" | "file" | "empty" | "unknown";
+  byteSize?: number;
+  chunkCount?: number;
+  itemCount?: number;
+  mimeTypes?: string[];
+  mimeTypesPerItem?: string[][];
+  selectedImageMime?: "image/png" | "image/jpeg" | "image/webp";
+  unsupportedReason?: "FILE" | "IMAGE";
+  getTypeAttempted?: boolean;
+  representationMime?: string;
+  blobType?: string;
+  signatureValidationResult?: boolean;
+  resultCode?: string;
+}
+
+const clipboardDiagnosticPhases = new Set<ClipboardDiagnosticTransportPhase>([
+  "acquisition_start",
+  "acquisition_complete",
+  "classification_complete",
+  "representation_materialization",
+  "read_result",
+]);
+const clipboardDiagnosticMimePattern = /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/u;
+const clipboardDiagnosticTokenPattern = /^[A-Z0-9:_-]{1,64}$/u;
+
+function validDiagnosticString(value: unknown, pattern: RegExp): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= 128 && pattern.test(value);
+}
+
+function validDiagnosticMimeList(value: unknown): value is string[] {
+  return Array.isArray(value)
+    && value.length <= 32
+    && value.every(item => validDiagnosticString(item, clipboardDiagnosticMimePattern));
+}
+
+function validDiagnosticMimeListPerItem(value: unknown): value is string[][] {
+  return Array.isArray(value)
+    && value.length <= 32
+    && value.every(item => validDiagnosticMimeList(item));
+}
+
+/** Runtime validator used at the service-worker boundary; TypeScript types are not a trust boundary. */
+export function isValidClipboardDiagnosticTransportEvent(value: unknown): value is ClipboardDiagnosticTransportEvent {
+  if (!value || typeof value !== "object") return false;
+  const candidate = value as Record<string, unknown>;
+  const allowedKeys = new Set([
+    "context", "phase", "at", "durationMs", "mimeCategory", "byteSize", "chunkCount", "itemCount",
+    "mimeTypes", "mimeTypesPerItem", "selectedImageMime", "unsupportedReason", "getTypeAttempted",
+    "representationMime", "blobType", "signatureValidationResult", "resultCode",
+  ]);
+  if (Object.keys(candidate).some(key => !allowedKeys.has(key))) return false;
+  if (candidate.context !== "OFFSCREEN" || !clipboardDiagnosticPhases.has(candidate.phase as ClipboardDiagnosticTransportPhase)) return false;
+  if (typeof candidate.at !== "number" || !Number.isFinite(candidate.at) || candidate.at < 0) return false;
+  for (const key of ["durationMs", "byteSize", "chunkCount", "itemCount"] as const) {
+    if (candidate[key] !== undefined
+      && (typeof candidate[key] !== "number" || !Number.isFinite(candidate[key]) || candidate[key] < 0 || candidate[key] > Number.MAX_SAFE_INTEGER)) return false;
+  }
+  if (candidate.mimeCategory !== undefined
+    && !["plain", "rich", "image", "file", "empty", "unknown"].includes(candidate.mimeCategory as string)) return false;
+  if (candidate.mimeTypes !== undefined && !validDiagnosticMimeList(candidate.mimeTypes)) return false;
+  if (candidate.mimeTypesPerItem !== undefined && !validDiagnosticMimeListPerItem(candidate.mimeTypesPerItem)) return false;
+  if (candidate.selectedImageMime !== undefined
+    && !["image/png", "image/jpeg", "image/webp"].includes(candidate.selectedImageMime as string)) return false;
+  if (candidate.unsupportedReason !== undefined && !["FILE", "IMAGE"].includes(candidate.unsupportedReason as string)) return false;
+  for (const key of ["getTypeAttempted", "signatureValidationResult"] as const) {
+    if (candidate[key] !== undefined && typeof candidate[key] !== "boolean") return false;
+  }
+  for (const key of ["representationMime", "blobType"] as const) {
+    if (candidate[key] !== undefined && !validDiagnosticString(candidate[key], clipboardDiagnosticMimePattern)) return false;
+  }
+  if (candidate.resultCode !== undefined && !validDiagnosticString(candidate.resultCode, clipboardDiagnosticTokenPattern)) return false;
+  return true;
+}
+
 export function isWorkflowStatusStateMessage(value: unknown): value is WorkflowStatusStateMessage {
   if (!value || typeof value !== "object") return false;
   const candidate = value as { type?: unknown; cards?: unknown; invalidCount?: unknown };
@@ -141,6 +228,7 @@ export type RuntimeMessage =
     }
   | { type: "CLIPBOARD_BRIDGE_REQUEST_RESULT"; requestId: string; accepted: boolean }
   | { type: "CLIPBOARD_BRIDGE_OFFSCREEN_READ"; requestId: string }
+  | { type: "CLIPBOARD_DIAGNOSTIC_EVENT"; requestId: string; event: ClipboardDiagnosticTransportEvent }
   | {
       type: "CLIPBOARD_BRIDGE_CHUNK";
       requestId: string;

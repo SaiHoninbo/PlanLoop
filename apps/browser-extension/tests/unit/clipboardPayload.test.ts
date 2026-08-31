@@ -379,6 +379,53 @@ describe("clipboard payload reader", () => {
     expect(item.getType).toHaveBeenCalledWith("text/plain");
   });
 
+  it("records per-item MIME and selected/materialized representations without clipboard content", async () => {
+    const events: unknown[] = [];
+    const item = clipboardItem(["image/png", "image/tiff", "text/plain"], {
+      "image/png": pngBlob(),
+      "image/tiff": new Blob(["must not read"], { type: "image/tiff" }),
+      "text/plain": new Blob(["private caption"], { type: "text/plain" }),
+    });
+
+    await readClipboardContent(
+      document(),
+      { read: async () => [item] },
+      { record: event => events.push(event) },
+    );
+
+    expect(events).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        phase: "classification_complete",
+        itemCount: 1,
+        mimeTypesPerItem: [["image/png", "image/tiff", "text/plain"]],
+        selectedImageMime: "image/png",
+      }),
+      expect.objectContaining({ phase: "representation_materialization", getTypeAttempted: true, representationMime: "image/png" }),
+      expect.objectContaining({ phase: "representation_materialization", getTypeAttempted: true, representationMime: "text/plain" }),
+    ]));
+    expect(item.getType).not.toHaveBeenCalledWith("image/tiff");
+    expect(JSON.stringify(events)).not.toContain("private caption");
+  });
+
+  it("records failed image signature validation without exposing image data", async () => {
+    const events: unknown[] = [];
+    const item = clipboardItem(["image/png"], { "image/png": new Blob(["not-a-png"], { type: "image/png" }) });
+
+    await expect(readClipboardContent(
+      document(),
+      { read: async () => [item] },
+      { record: event => events.push(event) },
+    )).resolves.toEqual({ status: "UNSUPPORTED", reason: "IMAGE" });
+
+    expect(events).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        phase: "representation_materialization",
+        representationMime: "image/png",
+        signatureValidationResult: false,
+      }),
+    ]));
+  });
+
   it("rejects a blocking file-like representation before reading any Blob", async () => {
     const item = clipboardItem(["text/plain", "application/pdf"], {
       "text/plain": new Blob(["caption"], { type: "text/plain" }),

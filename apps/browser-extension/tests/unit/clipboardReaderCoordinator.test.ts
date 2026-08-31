@@ -155,6 +155,38 @@ describe("clipboard reader context coordinator", () => {
     expect(offscreen).toHaveBeenCalledTimes(1);
   });
 
+  it("propagates one request-bound diagnostic context across page, coordinator, and receiver fallback", async () => {
+    const events: Array<Record<string, unknown>> = [];
+    const requestId = "diag-coordinator-123";
+    const offscreen = vi.fn(async () => ({
+      status: "OK",
+      content: {
+        text: "",
+        images: [{ blob: new Blob([validPngHeader], { type: "image/png" }), mimeType: "image/png", fileName: "clipboard-image.png" }],
+      },
+    } as const));
+    const reader = createClipboardReaderForActivation(
+      document(),
+      { read: async () => [{ types: ["image/tiff"], getType: vi.fn(), presentationStyle: "unspecified" } as unknown as ClipboardItem] },
+      { readSnapshot: offscreen },
+      {
+        allowOffscreenOnPageUnsupportedImage: true,
+        diagnosticsRequestId: requestId,
+        diagnostics: { record: event => events.push(event as unknown as Record<string, unknown>) },
+      },
+    );
+
+    await expect(reader.readSnapshot?.()).resolves.toMatchObject({ status: "OK" });
+    expect(offscreen).toHaveBeenCalledTimes(1);
+    expect(events.length).toBeGreaterThan(0);
+    expect(new Set(events.map(event => event.requestId))).toEqual(new Set([requestId]));
+    expect(new Set(events.map(event => event.context))).toEqual(new Set(["PAGE", "COORDINATOR", "RECEIVER"]));
+    expect(events).toEqual(expect.arrayContaining([
+      expect.objectContaining({ context: "COORDINATOR", fallbackEligible: true, fallbackStarted: true }),
+      expect.objectContaining({ context: "RECEIVER", phase: "representation_materialization", signatureValidationResult: true }),
+    ]));
+  });
+
   it("uses the denied fallback at most once and preserves offscreen failure", async () => {
     const offscreen = vi.fn(async () => ({ status: "DENIED" } as const));
     const reader = createClipboardReaderForActivation(
