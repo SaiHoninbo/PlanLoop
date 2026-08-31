@@ -296,6 +296,36 @@ export function requireRepositoryAlias(
   return undefined;
 }
 
+/**
+ * Anchor an explicit repository alias to a multi-root scoped path. This only
+ * selects the configured root; containment, traversal, symlink, and deny
+ * checks remain owned by resolveScopedPath.
+ */
+export function scopePathForRepositoryAlias(
+  context: PolicyContext,
+  requestedAlias: string | undefined,
+  rawPath: string,
+): string {
+  const normalized = normalizeRelativePath(rawPath);
+  if (!isMultiRoot(context) || requestedAlias === undefined) {
+    return normalized;
+  }
+
+  const alias = requestedAlias.trim().toLowerCase();
+  if (!context.rootByAlias.has(alias)) {
+    throw new PolicyError("REPOSITORY_ALIAS_NOT_FOUND", "repository_alias does not match a configured repository.");
+  }
+  const [firstSegment] = normalized === "." ? ["."] : normalized.split("/");
+  if (firstSegment !== "." && context.rootByAlias.has(firstSegment)) {
+    if (firstSegment !== alias) {
+      throw new PolicyError("REPOSITORY_ALIAS_MISMATCH", "repository_alias does not match the path root alias.");
+    }
+    return normalized;
+  }
+
+  return normalized === "." ? alias : `${alias}/${normalized}`;
+}
+
 export function normalizeRelativePath(input: string): string {
   const trimmed = input.trim();
   if (trimmed === "" || trimmed === ".") {

@@ -160,6 +160,19 @@ test("multi-root tools reject missing and unknown aliases", async () => {
   });
 });
 
+test("explicit repository alias is anchored to the selected root", async () => {
+  await withMultiRoot(async ({ context }) => {
+    const readFile = captureToolHandler(registerReadFileTool, context);
+    const selected = await readFile({ repository_alias: "first", relative_path: "first/first.txt", source_scope: "LOCAL_ONLY" });
+    const mismatch = await readFile({ repository_alias: "first", relative_path: "second/second.txt", source_scope: "LOCAL_ONLY" });
+
+    assert.equal(selected.isError, undefined);
+    assert.equal(selected.structuredContent.data.content, "first needle\n");
+    assert.equal(mismatch.isError, true);
+    assert.equal(mismatch.structuredContent.errors[0]?.code, "REPOSITORY_ALIAS_MISMATCH");
+  });
+});
+
 test("read_file rejects a symlink that escapes its selected root", async t => {
   await withMultiRoot(async ({ context, firstRoot }) => {
     const outside = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-outside-"));

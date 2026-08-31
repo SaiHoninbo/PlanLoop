@@ -68,3 +68,28 @@ test("repository selection tools expose safe metadata and resolve an explicit al
     await fs.rm(root, { recursive: true, force: true });
   }
 });
+
+test("explicit source scopes resolve only configured local aliases and fail closed for remote", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-repository-source-scope-"));
+  try {
+    const context = await createPolicyContext(parseConfig(["--root-map", `planloop=${root}`]));
+    const handlers = captureHandlers(context);
+    const local = await handlers.get("resolve_repository")!({ query: "planloop", source_scope: "LOCAL_ONLY" });
+    assert.equal(local.isError, undefined);
+    assert.equal(local.structuredContent.selected_repository.repository_alias, "planloop");
+    assert.equal(local.structuredContent.selected_repository.logical_repository_id, undefined);
+    assert.equal(local.structuredContent.source_authority.resolution, "EXACT");
+
+    const dual = await handlers.get("resolve_repository")!({ query: "planloop", source_scope: "LOCAL_AND_REMOTE" });
+    assert.equal(dual.isError, undefined);
+    assert.equal(dual.structuredContent.source_authority.resolution, "PARTIAL");
+    assert.equal(dual.structuredContent.source_authority.requested_sources_satisfied, false);
+
+    const remote = await handlers.get("resolve_repository")!({ query: "planloop", source_scope: "REMOTE_ONLY" });
+    assert.equal(remote.isError, true);
+    assert.equal(remote.structuredContent.errors[0]?.code, "REMOTE_PROVIDER_UNAVAILABLE");
+    assert.equal(remote.structuredContent.source_authority.resolved_source, "UNRESOLVED");
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});

@@ -15,10 +15,10 @@ import {
   formatScopedPath,
   isBinaryBuffer,
   isDeniedRelativePath,
-  normalizeRelativePath,
   parseScopedPath,
   requireRepositoryAlias,
   resolveScopedPath,
+  scopePathForRepositoryAlias,
   toErrorEnvelope,
   truncateText,
   ripgrepDenyGlobArgs,
@@ -28,12 +28,21 @@ import type {
   SearchResultRecord,
   ToolEnvelope,
 } from "../types.js";
+import {
+  assertSourceAvailable,
+  sourceAuthorityError,
+  sourceAuthorityFor,
+  sourceAuthoritySchema,
+  sourceScopeSchema,
+  type SourceAuthorityEnvelope,
+} from "../repositorySourceAuthority.js";
 
 const searchTextInputSchema = z.object({
   repository_alias: z.string().optional(),
   query: z.string(),
   relative_path: z.string().optional().default(""),
-});
+  source_scope: sourceScopeSchema.optional(),
+}).strict();
 
 const searchTextOutputSchema = z.object({
   tool: z.literal("search_text"),
@@ -42,6 +51,7 @@ const searchTextOutputSchema = z.object({
   truncated: z.boolean(),
   warnings: z.array(z.object({ code: z.string(), message: z.string() })),
   errors: z.array(z.object({ code: z.string(), message: z.string() })),
+  source_authority: sourceAuthoritySchema,
   data: z.object({
     query: z.string(),
     matches: z.array(
@@ -479,14 +489,20 @@ export function registerSearchTextTool(server: McpServer, context: PolicyContext
       inputSchema: searchTextInputSchema,
       outputSchema: searchTextOutputSchema,
     },
-    async ({ repository_alias, query, relative_path }) => {
+    async ({ repository_alias, query, relative_path, source_scope }) => {
       const state = createToolState();
+      let sourceAuthority: SourceAuthorityEnvelope = sourceAuthorityError(context, source_scope);
 
       try {
+        sourceAuthority = sourceAuthorityFor(context, { requestedScope: source_scope });
+        assertSourceAvailable(sourceAuthority);
+        if (sourceAuthority.resolution === "PARTIAL") {
+          state.warnings.push({ code: "remote_provider_unavailable", message: "Remote repository observation is unavailable; returning local data only." });
+        }
         requireRepositoryAlias(context, repository_alias);
         const normalizedQuery = validateQuery(query, context);
         const rawScope = relative_path ?? "";
-        const scopeInput = normalizeRelativePath(rawScope);
+        const scopeInput = scopePathForRepositoryAlias(context, repository_alias, rawScope);
         const parsedScope = parseScopedPath(context, scopeInput);
         if (parsedScope.virtualRoot) {
           throw new PolicyError(
@@ -518,6 +534,7 @@ export function registerSearchTextTool(server: McpServer, context: PolicyContext
           truncated: state.truncated,
           warnings: state.warnings,
           errors: state.errors,
+          source_authority: sourceAuthority,
           data: budgetedData,
         };
 
@@ -542,6 +559,7 @@ export function registerSearchTextTool(server: McpServer, context: PolicyContext
           truncated: state.truncated,
           warnings: state.warnings,
           errors: state.errors,
+          source_authority: sourceAuthority,
           data: {
             query,
             matches: [],

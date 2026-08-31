@@ -11,14 +11,24 @@ import {
   isMultiRoot,
   requireRepositoryAlias,
   resolveScopedPath,
+  scopePathForRepositoryAlias,
   toErrorEnvelope,
 } from "../policy.js";
 import type { DirEntryRecord, ToolEnvelope } from "../types.js";
+import {
+  assertSourceAvailable,
+  sourceAuthorityError,
+  sourceAuthorityFor,
+  sourceAuthoritySchema,
+  sourceScopeSchema,
+  type SourceAuthorityEnvelope,
+} from "../repositorySourceAuthority.js";
 
 const listDirInputSchema = z.object({
   repository_alias: z.string().optional(),
   relative_path: z.string().default(""),
-});
+  source_scope: sourceScopeSchema.optional(),
+}).strict();
 
 const listDirOutputSchema = z.object({
   tool: z.literal("list_dir"),
@@ -27,6 +37,7 @@ const listDirOutputSchema = z.object({
   truncated: z.boolean(),
   warnings: z.array(z.object({ code: z.string(), message: z.string() })),
   errors: z.array(z.object({ code: z.string(), message: z.string() })),
+  source_authority: sourceAuthoritySchema,
   data: z.object({
     entries: z.array(
       z.object({
@@ -62,12 +73,19 @@ export function registerListDirTool(server: McpServer, context: PolicyContext): 
       inputSchema: listDirInputSchema,
       outputSchema: listDirOutputSchema,
     },
-    async ({ repository_alias, relative_path }) => {
+    async ({ repository_alias, relative_path, source_scope }) => {
       const state = createToolState();
+      let sourceAuthority: SourceAuthorityEnvelope = sourceAuthorityError(context, source_scope);
 
       try {
+        sourceAuthority = sourceAuthorityFor(context, { requestedScope: source_scope });
+        assertSourceAvailable(sourceAuthority);
+        if (sourceAuthority.resolution === "PARTIAL") {
+          state.warnings.push({ code: "remote_provider_unavailable", message: "Remote repository observation is unavailable; returning local data only." });
+        }
         requireRepositoryAlias(context, repository_alias);
-        if (isMultiRoot(context) && (relative_path.trim() === "" || relative_path.trim() === ".")) {
+        const scopedInput = scopePathForRepositoryAlias(context, repository_alias, relative_path);
+        if (isMultiRoot(context) && repository_alias === undefined && (relative_path.trim() === "" || relative_path.trim() === ".")) {
           const output: ToolEnvelope<{ entries: DirEntryRecord[] }> = {
             tool: "list_dir",
             root_label: context.config.rootLabel,
@@ -75,6 +93,7 @@ export function registerListDirTool(server: McpServer, context: PolicyContext): 
             truncated: false,
             warnings: state.warnings,
             errors: state.errors,
+            source_authority: sourceAuthority,
             data: {
               entries: context.roots
                 .map(rootContext => ({
@@ -93,7 +112,7 @@ export function registerListDirTool(server: McpServer, context: PolicyContext): 
           };
         }
 
-        const resolved = await resolveScopedPath(context, relative_path);
+        const resolved = await resolveScopedPath(context, scopedInput);
         const records: DirEntryRecord[] = [];
         const structuredBudget = Math.max(1_024, Math.min(context.config.maxStructuredContentBytes, context.config.maxOutputBytes) - 4_096);
         let recordBytes = 0;
@@ -132,6 +151,7 @@ export function registerListDirTool(server: McpServer, context: PolicyContext): 
           truncated: state.truncated,
           warnings: state.warnings,
           errors: state.errors,
+          source_authority: sourceAuthority,
           data: {
             entries: records.sort((left, right) => left.name.localeCompare(right.name)),
           },
@@ -150,6 +170,7 @@ export function registerListDirTool(server: McpServer, context: PolicyContext): 
           truncated: state.truncated,
           warnings: state.warnings,
           errors: state.errors,
+          source_authority: sourceAuthority,
           data: { entries: [] },
         };
 
