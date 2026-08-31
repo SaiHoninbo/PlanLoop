@@ -30,6 +30,7 @@ import {
   type ComposerSelection,
   type ClipboardActivation,
   type QuickActionCommandResult,
+  type ExpectedComposer,
 } from "./quickActionBar.js";
 
 const CLIPBOARD_TRANSACTION_DEDUPE_MS = 750;
@@ -67,6 +68,8 @@ export interface ClipboardCommandOptions {
   activation?: ClipboardActivation;
   diagnostics?: ClipboardDiagnosticsSink;
   diagnosticsRequestId?: string;
+  /** Exact composer captured by the bottom PlanLoop toolbar. */
+  expectedComposer?: ExpectedComposer;
 }
 
 function isStreaming(document: Document, signaledStreaming: boolean): boolean {
@@ -233,7 +236,7 @@ export async function executeClipboardCommand(
   if (clipboardTransactionInFlight || Date.now() < clipboardTransactionBlockedUntil) {
     return finishResult(options.diagnostics, { status: "BLOCKED", reason: "SEND_UNAVAILABLE" });
   }
-  const binding = captureComposerActivationBinding(document, selection);
+  const binding = captureComposerActivationBinding(document, selection, options.expectedComposer);
   if (!binding) return finishResult(options.diagnostics, { status: "BLOCKED", reason: "COMPOSER_UNAVAILABLE" });
 
   clipboardTransactionInFlight = true;

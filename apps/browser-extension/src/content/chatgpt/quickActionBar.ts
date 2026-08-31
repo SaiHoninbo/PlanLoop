@@ -60,7 +60,17 @@ export interface StableDocumentRouteResult<T> {
 export interface ComposerActivationBinding {
   routeIdentity: string;
   composer: HTMLElement;
+  /** Explicit selection/toolbar bindings may coexist with unrelated editors. */
+  allowMultipleCandidates?: boolean;
 }
+
+/**
+ * The composer attached to the bottom PlanLoop toolbar is an explicit
+ * ownership token.  It is intentionally just an object reference (rather
+ * than a selector) so a later DOM re-render cannot redirect a mutation to an
+ * unrelated historical editor.
+ */
+export type ExpectedComposer = HTMLElement;
 
 export interface ClipboardActivation {
   eventTrusted: boolean;
@@ -139,8 +149,14 @@ export interface QuickActionUiCallbacks {
     action: QuickAction,
     mode: QuickActionClickMode,
     selection: ComposerSelection | null,
+    expectedComposer?: ExpectedComposer,
   ): QuickActionCommandResult;
-  onClipboardCommand?(mode: QuickActionClickMode, selection: ComposerSelection | null, activation: ClipboardActivation): QuickActionCommandOutcome;
+  onClipboardCommand?(
+    mode: QuickActionClickMode,
+    selection: ComposerSelection | null,
+    activation: ClipboardActivation,
+    expectedComposer?: ExpectedComposer,
+  ): QuickActionCommandOutcome;
   onCommandFeedback?(result: QuickActionCommandResult): void;
   onToolbarCollapseChange(location: QuickActionToolbarLocation, collapsed: boolean): void;
   canPin(message: HTMLElement): boolean;
@@ -171,8 +187,8 @@ interface ToolbarCallbacks {
   getAction(actionId: string): QuickAction | undefined;
   onBeforeInteraction(): void;
   consumeSelection(): ComposerSelection | null;
-  onCommand(action: QuickAction, mode: QuickActionClickMode, selection: ComposerSelection | null): QuickActionCommandOutcome;
-  onClipboardCommand?(mode: QuickActionClickMode, selection: ComposerSelection | null, activation: ClipboardActivation): QuickActionCommandOutcome;
+  onCommand(action: QuickAction, mode: QuickActionClickMode, selection: ComposerSelection | null, expectedComposer?: ExpectedComposer): QuickActionCommandOutcome;
+  onClipboardCommand?(mode: QuickActionClickMode, selection: ComposerSelection | null, activation: ClipboardActivation, expectedComposer?: ExpectedComposer): QuickActionCommandOutcome;
   onCommandFeedback?(result: QuickActionCommandResult): void;
   onCollapseChange(location: QuickActionToolbarLocation, collapsed: boolean): void;
 }
@@ -194,17 +210,19 @@ function isUsableComposer(composer: HTMLElement): boolean {
 }
 
 function activeComposer(document: Document): HTMLElement | null {
-  const candidates = [...document.querySelectorAll<HTMLElement>(SELECTORS.composer)];
-  return candidates.find(composer => composer === document.activeElement && isUsableComposer(composer))
-    ?? candidates.find(isUsableComposer)
-    ?? candidates.find(composer => !("disabled" in composer) || !Boolean((composer as HTMLInputElement).disabled))
-    ?? null;
+  const candidates = [...document.querySelectorAll<HTMLElement>(SELECTORS.composer)]
+    .filter(composer => !composer.closest("[data-message-author-role]"))
+    .filter(isUsableComposer);
+  // Focus is not an ownership signal.  When multiple non-history editors are
+  // visible, an unscoped caller must fail closed instead of guessing which
+  // one is the new-message composer.
+  return candidates.length === 1 ? candidates[0] ?? null : null;
 }
 
 function authoritativeClipboardComposer(document: Document): HTMLElement | null {
-  const candidates = [...document.querySelectorAll<HTMLElement>(SELECTORS.composer)].filter(isUsableComposer);
-  const focused = candidates.filter(composer => composer === document.activeElement || composer.contains(document.activeElement));
-  if (focused.length === 1) return focused[0] ?? null;
+  const candidates = [...document.querySelectorAll<HTMLElement>(SELECTORS.composer)]
+    .filter(composer => !composer.closest("[data-message-author-role]"))
+    .filter(isUsableComposer);
   return candidates.length === 1 ? candidates[0] ?? null : null;
 }
 
@@ -243,27 +261,45 @@ function isSoleUsableComposerInBoundary(composer: HTMLElement): boolean {
 export function captureComposerActivationBinding(
   document: Document,
   selection?: ComposerSelection | null,
+  expectedComposer?: ExpectedComposer,
 ): ComposerActivationBinding | null {
+  if (expectedComposer) {
+    if (!expectedComposer.isConnected
+      || expectedComposer.ownerDocument !== document
+      || !isUsableComposer(expectedComposer)
+      || expectedComposer.closest("[data-message-author-role]")) return null;
+    // A selection captured in a historical editor is foreign to the toolbar
+    // transaction.  The caller may still proceed at the bottom composer, but
+    // the foreign range must never be reused.
+    return { routeIdentity: documentRouteIdentity(document), composer: expectedComposer, allowMultipleCandidates: true };
+  }
   const selectedComposer = selection?.composer;
   const selectedComposerIsAuthoritative = selectedComposer
     && selectedComposer.isConnected
     && selectedComposer.ownerDocument === document
     && isUsableComposer(selectedComposer)
-    && (activeComposer(document) === selectedComposer
-      || (focusedPlanLoopComposerToolbarMatches(document, selectedComposer)
-        && isSoleUsableComposerInBoundary(selectedComposer)));
+    && !selectedComposer.closest("[data-message-author-role]");
+  const toolbarComposer = composerForFocusedPlanLoopToolbar(document);
   const composer = selectedComposerIsAuthoritative
     ? selectedComposer
-    : composerForFocusedPlanLoopToolbar(document) ?? authoritativeClipboardComposer(document);
+    : toolbarComposer ?? authoritativeClipboardComposer(document);
   if (!composer || (selection && selection.composer !== composer)) return null;
-  return { routeIdentity: documentRouteIdentity(document), composer };
+  return {
+    routeIdentity: documentRouteIdentity(document),
+    composer,
+    ...((selectedComposerIsAuthoritative || toolbarComposer === composer)
+      ? { allowMultipleCandidates: true }
+      : {}),
+  };
 }
 
 export function isComposerActivationCurrent(document: Document, binding: ComposerActivationBinding): boolean {
   if (!binding.composer.isConnected
     || binding.composer.ownerDocument !== document
     || !isUsableComposer(binding.composer)
+    || binding.composer.closest("[data-message-author-role]")
     || !isSameDocumentRoute(document, binding.routeIdentity)) return false;
+  if (binding.allowMultipleCandidates) return true;
   const authoritative = authoritativeClipboardComposer(document);
   if (authoritative) return authoritative === binding.composer;
   return focusedPlanLoopComposerToolbarMatches(document, binding.composer)
@@ -524,7 +560,14 @@ export function attemptClipboardPasteEvent(
 }
 
 export function captureComposerSelection(document: Document): ComposerSelection | null {
-  const composer = activeComposer(document);
+  const focusedElement = document.activeElement;
+  const focusedComposer = focusedElement instanceof HTMLElement
+    && focusedElement.matches(SELECTORS.composer)
+    && !focusedElement.closest("[data-message-author-role]")
+    && isUsableComposer(focusedElement)
+    ? focusedElement
+    : null;
+  const composer = focusedComposer ?? activeComposer(document);
   if (!composer || ("disabled" in composer && Boolean((composer as HTMLInputElement).disabled))) return null;
 
   if (isTextComposer(composer)) {
@@ -700,10 +743,20 @@ export function pasteComposerWithReceipt(
   if (!composer
     || !composer.isConnected
     || composer.ownerDocument !== document
-    || !isUsableComposer(composer)) return null;
+    || !isUsableComposer(composer)
+    || composer.closest("[data-message-author-role]")) return null;
+  if (expectedComposer && composer.closest("[data-message-author-role]")) return null;
   if (!dispatchBeforePasteInput(composer, text)) return null;
 
-  const selection = savedSelection?.composer === composer ? savedSelection : captureComposerSelection(document);
+  // When the toolbar supplied an expected composer, never fall back to the
+  // document's active selection: it may belong to a historical edit editor.
+  // A foreign selection is intentionally discarded and the bound composer
+  // receives an append-at-end operation instead.
+  const selection = savedSelection?.composer === composer
+    ? savedSelection
+    : expectedComposer
+      ? null
+      : captureComposerSelection(document);
   if (isTextComposer(composer)) {
     const value = composer.value;
     const start = Math.max(0, Math.min(value.length, selection?.start ?? (
@@ -764,12 +817,25 @@ export function pasteComposer(
   return pasteComposerWithReceipt(document, text, savedSelection, html, expectedComposer) !== null;
 }
 
-export function fillComposer(document: Document, prompt: string, savedSelection?: ComposerSelection | null): boolean {
-  const composer = activeComposer(document);
+export function fillComposer(
+  document: Document,
+  prompt: string,
+  savedSelection?: ComposerSelection | null,
+  expectedComposer?: ExpectedComposer,
+): boolean {
+  const composer = expectedComposer ?? activeComposer(document);
+  if (expectedComposer && (!expectedComposer.isConnected
+    || expectedComposer.ownerDocument !== document
+    || !isUsableComposer(expectedComposer)
+    || expectedComposer.closest("[data-message-author-role]"))) return false;
   if (!composer || ("disabled" in composer && Boolean((composer as HTMLInputElement).disabled))) return false;
   if (!dispatchBeforeInput(composer, prompt, "insertText")) return false;
 
-  const selection = savedSelection?.composer === composer ? savedSelection : captureComposerSelection(document);
+  const selection = savedSelection?.composer === composer
+    ? savedSelection
+    : expectedComposer
+      ? null
+      : captureComposerSelection(document);
   if (isTextComposer(composer)) {
     const value = composer.value;
     const start = Math.max(0, Math.min(value.length, selection?.start ?? (
@@ -826,7 +892,7 @@ function resolveComposerSubmitTarget(
   const composer = options.expectedComposer ?? activeComposer(document);
   if (!composer || !composer.isConnected || composer.ownerDocument !== document) return null;
   if (!isUsableComposer(composer)) return null;
-  if (options.expectedComposer && activeComposer(document) !== composer) return null;
+  if (options.expectedComposer && composer.closest("[data-message-author-role]")) return null;
   const form = composer.closest("form")
     ?? ((composer as unknown as HTMLInputElement | HTMLTextAreaElement).form ?? null);
   const sendSelector = "button[data-testid='send-button'], button[data-testid*='send'], button[aria-label*='Send' i], button[aria-label*='傳送'], button[aria-label*='送出'], button[title*='Send' i], button[title*='傳送'], button[title*='送出'], button[type='submit']";
@@ -910,7 +976,14 @@ export async function waitForNativeComposerSendTarget(
   timeoutMs = 3000,
 ): Promise<NativeComposerSendTarget | null> {
   const view = document.defaultView;
-  if (!view || activeComposer(document) !== composer || !isUsableComposer(composer)) return null;
+  // The caller supplies the ownership token.  Do not re-resolve the global
+  // active composer here: a focused history editor or an unrelated second
+  // editor must not invalidate an otherwise exact toolbar binding.
+  if (!view
+    || !composer.isConnected
+    || composer.ownerDocument !== document
+    || composer.closest("[data-message-author-role]")
+    || !isUsableComposer(composer)) return null;
 
   return new Promise(resolve => {
     let settled = false;
@@ -975,8 +1048,8 @@ export function isComposerSendReady(document: Document): boolean {
   return resolveComposerSubmitTarget(document) !== null;
 }
 
-export function submitComposer(document: Document): boolean {
-  const target = resolveComposerSubmitTarget(document);
+export function submitComposer(document: Document, expectedComposer?: ExpectedComposer): boolean {
+  const target = resolveComposerSubmitTarget(document, expectedComposer ? { expectedComposer } : undefined);
   if (!target) return false;
   if (target.kind === "button") {
     target.button.click();
@@ -998,9 +1071,10 @@ function createModeButton(
   streaming: boolean,
   getAction: (actionId: string) => QuickAction | undefined,
   onBeforeInteraction: () => void,
-  onCommand: (action: QuickAction, mode: QuickActionClickMode, selection: ComposerSelection | null) => QuickActionCommandOutcome,
+  onCommand: (action: QuickAction, mode: QuickActionClickMode, selection: ComposerSelection | null, expectedComposer?: ExpectedComposer) => QuickActionCommandOutcome,
   consumeSelection: () => ComposerSelection | null,
   onCommandFeedback?: (result: QuickActionCommandResult) => void,
+  expectedComposer?: ExpectedComposer,
 ): HTMLButtonElement {
   const button = document.createElement("button");
   button.type = "button";
@@ -1022,7 +1096,7 @@ function createModeButton(
   button.addEventListener("pointerdown", onBeforeInteraction);
   button.addEventListener("click", () => {
     if (button.disabled || (mode === "send" && (sendInFlight || Date.now() < sendBlockedUntil))) return;
-    const command = () => onCommand(getAction(action.id) ?? action, mode, consumeSelection());
+    const command = () => onCommand(getAction(action.id) ?? action, mode, consumeSelection(), expectedComposer);
     if (mode !== "send") {
       deliverCommandFeedback(command(), onCommandFeedback);
       return;
@@ -1062,6 +1136,7 @@ function createClipboardGroup(
   document: Document,
   streaming: boolean,
   callbacks: ToolbarCallbacks,
+  expectedComposer: ExpectedComposer,
 ): HTMLElement {
   const unavailable: QuickActionCommandResult = { status: "BLOCKED", reason: "CLIPBOARD_UNAVAILABLE" };
   const group = document.createElement("div");
@@ -1086,7 +1161,7 @@ function createClipboardGroup(
     };
     event.stopPropagation();
     callbacks.onBeforeInteraction();
-    void Promise.resolve(callbacks.onClipboardCommand?.("fill", callbacks.consumeSelection(), activation) ?? unavailable)
+    void Promise.resolve(callbacks.onClipboardCommand?.("fill", callbacks.consumeSelection(), activation, expectedComposer) ?? unavailable)
       .then(result => callbacks.onCommandFeedback?.(result))
       .catch(() => callbacks.onCommandFeedback?.({ status: "BLOCKED", reason: "CLIPBOARD_UNAVAILABLE" }));
   });
@@ -1120,7 +1195,7 @@ function createClipboardGroup(
     sendBlockedUntil = Date.now() + SEND_DEDUPE_WINDOW_MS;
     send.disabled = true;
     send.setAttribute("aria-busy", "true");
-    void Promise.resolve(callbacks.onClipboardCommand?.("send", callbacks.consumeSelection(), activation) ?? unavailable)
+    void Promise.resolve(callbacks.onClipboardCommand?.("send", callbacks.consumeSelection(), activation, expectedComposer) ?? unavailable)
       .then(result => {
         // Permission authorization is intentionally request-only. If the
         // prompt completed quickly, allow the mandated fresh second click
@@ -1162,6 +1237,7 @@ function createToolbar(
   collapsed: boolean,
   streaming: boolean,
   callbacks: ToolbarCallbacks,
+  expectedComposer?: ExpectedComposer,
 ): HTMLElement | null {
   const validActions = enabledActions(actions);
   if (validActions.length === 0 && location !== "composer") return null;
@@ -1220,7 +1296,7 @@ function createToolbar(
       event.stopPropagation();
       callbacks.onBeforeInteraction();
       const currentAction = callbacks.getAction(action.id) ?? action;
-      const result = callbacks.onCommand(currentAction, "fill", callbacks.consumeSelection());
+      const result = callbacks.onCommand(currentAction, "fill", callbacks.consumeSelection(), expectedComposer);
       deliverCommandFeedback(result, callbacks.onCommandFeedback);
     });
 
@@ -1234,12 +1310,13 @@ function createToolbar(
       callbacks.onCommand,
       callbacks.consumeSelection,
       callbacks.onCommandFeedback,
+      expectedComposer,
     );
     group.append(label, sendButton);
     content.append(group);
   }
 
-  if (location === "composer") content.append(createClipboardGroup(document, streaming, callbacks));
+  if (location === "composer" && expectedComposer) content.append(createClipboardGroup(document, streaming, callbacks, expectedComposer));
 
   container.append(content, collapse);
   updateCollapse(collapsed);
@@ -1321,6 +1398,7 @@ export function createQuickActionUi(
       collapseState.composer,
       streaming,
       toolbarCallbacks,
+      composer ?? undefined,
     )
     : null;
 

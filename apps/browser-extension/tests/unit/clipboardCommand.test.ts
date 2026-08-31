@@ -329,18 +329,40 @@ describe("one-click clipboard image command", () => {
     expect(replacement.value).toBe("");
   });
 
+  it("fails closed when the toolbar-bound composer is replaced during an async clipboard read", async () => {
+    const fixture = commandFixture();
+    let resolveRead!: (items: readonly ClipboardItem[]) => void;
+    const read = vi.fn(() => new Promise<readonly ClipboardItem[]>(resolve => { resolveRead = resolve; }));
+    const pending = executeClipboardCommand(
+      fixture.dom.window.document,
+      "fill",
+      null,
+      false,
+      { read },
+      { expectedComposer: fixture.composer },
+    );
+    const replacement = fixture.dom.window.document.createElement("textarea");
+    fixture.composer.replaceWith(replacement);
+    replacement.focus();
+    resolveRead([textItem(fixture.dom, "不可重新導向")]);
+
+    expect(await pending).toEqual({ status: "BLOCKED", reason: "SEND_UNAVAILABLE" });
+    expect(replacement.value).toBe("");
+  });
+
   it("keeps a focused captured composer authoritative when an unrelated contenteditable is visible", async () => {
     const fixture = commandFixture();
     const unrelated = fixture.dom.window.document.createElement("div");
     unrelated.setAttribute("contenteditable", "true");
     fixture.dom.window.document.querySelector("main")!.prepend(unrelated);
     fixture.composer.focus();
+    const focusedSelection = captureComposerSelection(fixture.dom.window.document);
     installReadyAttachmentHost(fixture);
     fixture.send.addEventListener("click", () => undefined);
 
-    const result = await executeClipboardCommand(fixture.dom.window.document, "send", null, false, {
+    const result = await executeClipboardCommand(fixture.dom.window.document, "send", focusedSelection, false, {
       read: async () => [imageItem(fixture.dom, "bound")],
-    }, { attachmentTimeoutMs: 500, sendTimeoutMs: 500 });
+    }, { attachmentTimeoutMs: 500, sendTimeoutMs: 500, expectedComposer: fixture.composer });
 
     expect(result).toEqual({ status: "SENT" });
     expect(fixture.composer.value).toBe("bound");
@@ -366,7 +388,7 @@ describe("one-click clipboard image command", () => {
 
     expect(await executeClipboardCommand(imageFixture.dom.window.document, "send", imageSelection, false, {
       read: async () => [imageItem(imageFixture.dom, "image caption")],
-    }, { attachmentTimeoutMs: 500, sendTimeoutMs: 500 })).toEqual({ status: "SENT" });
+    }, { attachmentTimeoutMs: 500, sendTimeoutMs: 500, expectedComposer: imageFixture.composer })).toEqual({ status: "SENT" });
     expect(imageFixture.composer.value).toBe("image caption");
     expect(unrelated.textContent).toBe("");
 
@@ -389,7 +411,7 @@ describe("one-click clipboard image command", () => {
 
     expect(await executeClipboardCommand(textFixture.dom.window.document, "send", textSelection, false, {
       read: async () => [textItem(textFixture.dom, "text payload")],
-    }, { sendTimeoutMs: 500 })).toEqual({ status: "SENT" });
+    }, { sendTimeoutMs: 500, expectedComposer: textFixture.composer })).toEqual({ status: "SENT" });
     expect(textFixture.composer.value).toBe("text payload");
     expect(textUnrelated.textContent).toBe("");
   });
@@ -410,7 +432,7 @@ describe("one-click clipboard image command", () => {
 
     expect(await executeClipboardCommand(fixture.dom.window.document, "send", null, false, {
       read: async () => [imageItem(fixture.dom, "toolbar bound")],
-    }, { attachmentTimeoutMs: 500, sendTimeoutMs: 500 })).toEqual({ status: "SENT" });
+    }, { attachmentTimeoutMs: 500, sendTimeoutMs: 500, expectedComposer: fixture.composer })).toEqual({ status: "SENT" });
     expect(fixture.composer.value).toBe("toolbar bound");
     expect(unrelated.textContent).toBe("");
   });
@@ -428,6 +450,54 @@ describe("one-click clipboard image command", () => {
       reason: "COMPOSER_UNAVAILABLE",
     });
     expect(read).not.toHaveBeenCalled();
+  });
+
+  it("keeps clipboard fill on the toolbar-bound bottom composer when history edit is focused", async () => {
+    const fixture = commandFixture();
+    const history = fixture.dom.window.document.createElement("div");
+    history.dataset.messageAuthorRole = "user";
+    history.setAttribute("contenteditable", "true");
+    history.textContent = "歷史草稿";
+    fixture.dom.window.document.querySelector("main")!.prepend(history);
+    history.focus();
+
+    const result = await executeClipboardCommand(
+      fixture.dom.window.document,
+      "fill",
+      null,
+      false,
+      { read: async () => [textItem(fixture.dom, "只貼到底部")] },
+      { expectedComposer: fixture.composer },
+    );
+
+    expect(result).toEqual({ status: "FILLED" });
+    expect(fixture.composer.value).toBe("只貼到底部");
+    expect(history.textContent).toBe("歷史草稿");
+  });
+
+  it("does not follow focus into history while an async clipboard read is pending", async () => {
+    const fixture = commandFixture();
+    const history = fixture.dom.window.document.createElement("div");
+    history.dataset.messageAuthorRole = "user";
+    history.setAttribute("contenteditable", "true");
+    history.textContent = "不可改動";
+    fixture.dom.window.document.querySelector("main")!.prepend(history);
+    let resolveRead!: (items: readonly ClipboardItem[]) => void;
+    const read = vi.fn(() => new Promise<readonly ClipboardItem[]>(resolve => { resolveRead = resolve; }));
+    const pending = executeClipboardCommand(
+      fixture.dom.window.document,
+      "fill",
+      null,
+      false,
+      { read },
+      { expectedComposer: fixture.composer },
+    );
+    history.focus();
+    resolveRead([textItem(fixture.dom, "延遲後仍貼到底部")]);
+
+    expect(await pending).toEqual({ status: "FILLED" });
+    expect(fixture.composer.value).toBe("延遲後仍貼到底部");
+    expect(history.textContent).toBe("不可改動");
   });
 
   it("classifies rich content before blocking on an inherited attachment state", async () => {

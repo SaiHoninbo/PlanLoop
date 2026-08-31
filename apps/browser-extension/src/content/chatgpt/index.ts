@@ -35,6 +35,7 @@ import {
   submitComposer,
   type ClipboardActivation,
   type ComposerSelection,
+  type ExpectedComposer,
   type QuickActionCommandResult,
   type QuickActionUiHandle,
 } from "./quickActionBar.js";
@@ -488,6 +489,7 @@ async function executeClipboardFromToolbar(
   selection: ComposerSelection | null,
   streaming: boolean,
   activation: ClipboardActivation,
+  expectedComposer?: ExpectedComposer,
 ): Promise<QuickActionCommandResult> {
   if (!isTrustedClipboardActivation(activation)) {
     return { status: "BLOCKED", reason: "USER_GESTURE_REQUIRED" };
@@ -506,7 +508,7 @@ async function executeClipboardFromToolbar(
     selection,
     streaming,
     clipboardReaderForActivation(activation, diagnosticsRequestId),
-    { activation, diagnostics: commandDiagnostics, diagnosticsRequestId },
+    { activation, diagnostics: commandDiagnostics, diagnosticsRequestId, expectedComposer },
   );
   if (result.status === "BLOCKED"
     && (result.reason === "CLIPBOARD_UNAVAILABLE" || result.reason === "CLIPBOARD_EMPTY")
@@ -867,14 +869,15 @@ export function executeQuickAction(
   mode: "fill" | "send",
   selection: ComposerSelection | null,
   streaming: boolean,
+  expectedComposer?: ExpectedComposer,
 ): QuickActionCommandResult {
   const health = inspectSelectorHealth(document);
   const currentlyStreaming = streaming || health.messages.some(message => message.dataset.messageStreaming === "true");
   if (health.health !== "HEALTHY") return { status: "BLOCKED", reason: "SELECTOR_UNHEALTHY" };
   if (mode === "send" && currentlyStreaming) return { status: "BLOCKED", reason: "STREAMING" };
-  if (!fillComposer(document, action.prompt, selection)) return { status: "BLOCKED", reason: "COMPOSER_UNAVAILABLE" };
+  if (!fillComposer(document, action.prompt, selection, expectedComposer)) return { status: "BLOCKED", reason: "COMPOSER_UNAVAILABLE" };
   if (mode === "fill") return { status: "FILLED" };
-  return submitComposer(document) ? { status: "SENT" } : { status: "BLOCKED", reason: "SEND_UNAVAILABLE" };
+  return submitComposer(document, expectedComposer) ? { status: "SENT" } : { status: "BLOCKED", reason: "SEND_UNAVAILABLE" };
 }
 
 function quickActionResultMessage(result: QuickActionCommandResult): { message: string; tone: "info" | "error" } | null {
@@ -930,8 +933,8 @@ function renderQuickActionUi(root: HTMLElement, messages: readonly HTMLElement[]
     && messages.every(message => message.dataset.messageAuthorRole !== "assistant")
   ) return;
   quickActionUi = createQuickActionUi(document, root, latestAssistant, extensionSettings.quickActions, extensionSettings.quickActionToolbarCollapse, streaming, {
-    onCommand: (action, mode, selection) => executeQuickAction(action, mode, selection, streaming),
-    onClipboardCommand: (mode, selection, activation) => executeClipboardFromToolbar(mode, selection, streaming, activation),
+    onCommand: (action, mode, selection, expectedComposer) => executeQuickAction(action, mode, selection, streaming, expectedComposer),
+    onClipboardCommand: (mode, selection, activation, expectedComposer) => executeClipboardFromToolbar(mode, selection, streaming, activation, expectedComposer),
     onCommandFeedback: result => {
       const feedback = quickActionResultMessage(result);
       if (feedback) showTransientStatus(feedback.message, feedback.tone);

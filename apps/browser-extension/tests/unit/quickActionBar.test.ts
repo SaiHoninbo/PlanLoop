@@ -894,4 +894,147 @@ describe("direct quick-action toolbar", () => {
     dom.window.close();
   });
 
+  it("binds toolbar commands to the bottom composer while a history editor owns focus", () => {
+    const dom = createDom(`
+      <main>
+        <article data-message-author-role="user" data-message-id="history-1">
+          <div id="history-editor" contenteditable="true">歷史草稿</div>
+        </article>
+        <form data-testid="composer-shell">
+          <textarea aria-label="Message"></textarea>
+          <button type="button" data-testid="send-button">送出</button>
+        </form>
+      </main>
+    `);
+    const root = dom.window.document.querySelector("main") as HTMLElement;
+    const history = dom.window.document.querySelector<HTMLElement>("#history-editor")!;
+    Object.defineProperty(history, "isContentEditable", { value: true });
+    history.focus();
+    const bottom = dom.window.document.querySelector<HTMLTextAreaElement>("textarea")!;
+    const send = dom.window.document.querySelector<HTMLButtonElement>("[data-testid='send-button']")!;
+    markRendered(send);
+    let submitCount = 0;
+    send.addEventListener("click", () => { submitCount += 1; });
+    const handle = createQuickActionUi(
+      dom.window.document,
+      root,
+      null,
+      [action("summary", "總結", "請整理")],
+      { reply: false, composer: false },
+      false,
+      {
+        onCommand: (_nextAction, mode, selection, expectedComposer) => {
+          expect(expectedComposer).toBe(bottom);
+          expect(selection).toBeNull();
+          expect(fillComposer(dom.window.document, "請整理", selection, expectedComposer)).toBe(true);
+          if (mode === "send") expect(submitComposer(dom.window.document, expectedComposer)).toBe(true);
+          return mode === "send" ? { status: "SENT" } : { status: "FILLED" };
+        },
+        onToolbarCollapseChange: vi.fn(),
+        canPin: () => false,
+        isPinned: () => false,
+        onTogglePin: vi.fn(),
+      },
+    );
+
+    const panel = root.querySelector<HTMLElement>("[data-planloop-quick-action-location='composer']")!;
+    panel.querySelector<HTMLButtonElement>("[data-quick-action-main='true']")!.click();
+    panel.querySelector<HTMLButtonElement>("[data-quick-action-mode='send']")!.click();
+
+    expect(bottom.value).toBe("請整理請整理");
+    expect(history.textContent).toBe("歷史草稿");
+    expect(submitCount).toBe(1);
+    handle.dispose();
+    dom.window.close();
+  });
+
+  it("fails closed for an expected composer that is disconnected before mutation", () => {
+    const dom = createDom(`
+      <main>
+        <form><textarea aria-label="Message"></textarea></form>
+      </main>
+    `);
+    const composer = dom.window.document.querySelector<HTMLTextAreaElement>("textarea")!;
+    composer.remove();
+    expect(fillComposer(dom.window.document, "不可貼入", null, composer)).toBe(false);
+    expect(submitComposer(dom.window.document, composer)).toBe(false);
+    dom.window.close();
+  });
+
+  it("fails closed for multiple usable non-history composers without a toolbar boundary", () => {
+    const dom = createDom(`
+      <main>
+        <form><textarea aria-label="One"></textarea></form>
+        <form><textarea aria-label="Two"></textarea></form>
+      </main>
+    `);
+    const composers = [...dom.window.document.querySelectorAll<HTMLTextAreaElement>("textarea")];
+    composers[0]!.focus();
+    expect(fillComposer(dom.window.document, "不可猜測")).toBe(false);
+    expect(submitComposer(dom.window.document)).toBe(false);
+    expect(composers.map(composer => composer.value)).toEqual(["", ""]);
+    dom.window.close();
+  });
+
+  it("keeps a toolbar binding when a history editor opens after toolbar creation", () => {
+    const dom = createDom(`
+      <main>
+        <form data-testid="composer-shell">
+          <textarea aria-label="Message"></textarea>
+        </form>
+      </main>
+    `);
+    const root = dom.window.document.querySelector("main") as HTMLElement;
+    const bottom = dom.window.document.querySelector<HTMLTextAreaElement>("textarea")!;
+    const handle = createQuickActionUi(
+      dom.window.document,
+      root,
+      null,
+      [action("summary", "總結", "固定到底部")],
+      { reply: false, composer: false },
+      false,
+      {
+        onCommand: (_nextAction, _mode, selection, expectedComposer) => {
+          expect(selection).toBeNull();
+          expect(fillComposer(dom.window.document, "固定到底部", selection, expectedComposer)).toBe(true);
+          return { status: "FILLED" };
+        },
+        onToolbarCollapseChange: vi.fn(),
+        canPin: () => false,
+        isPinned: () => false,
+        onTogglePin: vi.fn(),
+      },
+    );
+    const history = dom.window.document.createElement("div");
+    history.dataset.messageAuthorRole = "user";
+    history.setAttribute("contenteditable", "true");
+    history.textContent = "歷史不應改動";
+    root.prepend(history);
+    history.focus();
+
+    root.querySelector<HTMLButtonElement>("[data-quick-action-main='true']")!.click();
+    expect(bottom.value).toBe("固定到底部");
+    expect(history.textContent).toBe("歷史不應改動");
+    handle.dispose();
+    dom.window.close();
+  });
+
+  it("rejects an expected historical editor for paste and never mutates it", () => {
+    const dom = createDom(`
+      <main>
+        <article data-message-author-role="user"><div id="history" contenteditable="true">歷史</div></article>
+        <form><textarea aria-label="Message"></textarea></form>
+      </main>
+    `);
+    const history = dom.window.document.querySelector<HTMLElement>("#history")!;
+    Object.defineProperty(history, "isContentEditable", { value: true });
+    const bottom = dom.window.document.querySelector<HTMLTextAreaElement>("textarea")!;
+    expect(pasteComposerWithReceipt(dom.window.document, "禁止", null, undefined, history)).toBeNull();
+    expect(fillComposer(dom.window.document, "禁止", null, history)).toBe(false);
+    expect(submitComposer(dom.window.document, history)).toBe(false);
+    expect(history.textContent).toBe("歷史");
+    expect(bottom.value).toBe("");
+    dom.window.close();
+  });
+
 });
