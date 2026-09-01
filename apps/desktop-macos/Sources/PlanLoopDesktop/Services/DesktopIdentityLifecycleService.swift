@@ -105,6 +105,19 @@ protocol AsyncDesktopOAuthTokenPersistence: DesktopOAuthTokenPersistence {
     func deleteAsync() async throws
 }
 
+/// Marker contract for token stores that can persist and retrieve credentials
+/// bound to an exact OAuth provider and organization. Legacy token stores only
+/// expose `StoredOAuthTokens` and are intentionally never trusted for resume.
+protocol DesktopBoundOAuthCredentialPersistence: DesktopOAuthTokenPersistence {
+    func saveBound(_ credential: StoredOAuthCredential) throws
+    func readBound() throws -> StoredOAuthCredential?
+}
+
+protocol AsyncDesktopBoundOAuthCredentialPersistence: DesktopBoundOAuthCredentialPersistence, AsyncDesktopOAuthTokenPersistence {
+    func saveBoundAsync(_ credential: StoredOAuthCredential) async throws
+    func readBoundAsync() async throws -> StoredOAuthCredential?
+}
+
 extension CloudDeviceClient: DesktopIdentityCloudAPI {}
 extension CloudDeviceClient: DesktopLeaseCloudAPI {}
 extension CloudDeviceClient: DesktopRepoDiscoveryCloudAPI {}
@@ -113,6 +126,8 @@ extension DeviceIdentityStore: DesktopDeviceIdentity {}
 extension DeviceIdentityStore: AsyncDesktopDeviceIdentity {}
 extension OAuthTokenStore: DesktopOAuthTokenPersistence {}
 extension OAuthTokenStore: AsyncDesktopOAuthTokenPersistence {}
+extension OAuthTokenStore: DesktopBoundOAuthCredentialPersistence {}
+extension OAuthTokenStore: AsyncDesktopBoundOAuthCredentialPersistence {}
 
 struct DesktopIdentityLifecycleConfiguration {
     let configuration: DesktopConfiguration
@@ -165,6 +180,7 @@ enum DesktopIdentityLifecycleError: LocalizedError, Equatable {
     case invalidConfiguration
     case providerDiscoveryFailed
     case providerContractInvalid
+    case oauthCredentialInvalid
     case responseBindingMismatch
     case deviceNotActive
     case desktopConcurrencyLimitReached
@@ -176,6 +192,7 @@ enum DesktopIdentityLifecycleError: LocalizedError, Equatable {
         case .invalidConfiguration: return "Desktop identity 設定不完整或不是合法 Cloud binding"
         case .providerDiscoveryFailed: return "Cloud OAuth provider discovery 失敗"
         case .providerContractInvalid: return "Cloud OAuth provider 未提供 PKCE S256 contract"
+        case .oauthCredentialInvalid: return "OAuth credential contract 無法安全驗證"
         case .responseBindingMismatch: return "Cloud 回應與 Desktop identity binding 不一致"
         case .deviceNotActive: return "Cloud 尚未將 Desktop device 狀態設為 ACTIVE"
         case .desktopConcurrencyLimitReached: return "此帳號目前已達 Desktop 同時使用上限"
@@ -475,8 +492,11 @@ final class DesktopIdentityLifecycleService: ObservableObject {
             }
         }
         trace("oauthClient.created")
-        trace("oauthAuthorization.started")
-        let tokens = try await authorizeInBrowser(oauth: oauth)
+        let tokens = try await loadOrAuthorize(
+            oauth: oauth,
+            provider: provider,
+            configuration: configuration,
+        )
         trace("oauthAuthorization.completed")
         let accessToken = tokens.accessToken
         let deviceId: String
@@ -824,15 +844,129 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         startHeartbeat(cloud: cloud, authority: authority, configuration: configuration)
     }
 
-    private func authorizeInBrowser(oauth: any DesktopOAuthAPI) async throws -> OAuthTokens {
+    private func loadOrAuthorize(
+        oauth: any DesktopOAuthAPI,
+        provider: OAuthProviderMetadata,
+        configuration: DesktopIdentityLifecycleConfiguration,
+    ) async throws -> OAuthTokens {
+        if let stored = await readBoundCredential() {
+            if credentialMatches(stored, provider: provider, configuration: configuration),
+               stored.isReusable() {
+                trace("oauthCredential.resumed", detail: "bound=true")
+                return stored.tokens
+            }
+
+            if credentialMatches(stored, provider: provider, configuration: configuration),
+               let refreshToken = stored.tokens.refreshToken,
+               !refreshToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                do {
+                    let refreshed = try await oauth.refreshAccessToken(refreshToken)
+                    if let rebound = try? makeStoredCredential(
+                        tokens: refreshed,
+                        provider: provider,
+                        configuration: configuration,
+                        savedAt: Date(),
+                    ), rebound.isReusable() {
+                        try await saveBoundCredential(rebound)
+                        trace("oauthCredential.refreshed", detail: "bound=true")
+                        return rebound.tokens
+                    }
+                } catch {
+                    trace("oauthCredential.refresh.failed", detail: "errorType=\(String(reflecting: type(of: error)))")
+                }
+            } else {
+                trace("oauthCredential.rejected", detail: "binding_or_expiry_invalid")
+            }
+        }
+
+        trace("oauthAuthorization.started")
+        return try await authorizeInBrowser(
+            oauth: oauth,
+            provider: provider,
+            configuration: configuration,
+        )
+    }
+
+    private func authorizeInBrowser(
+        oauth: any DesktopOAuthAPI,
+        provider: OAuthProviderMetadata,
+        configuration: DesktopIdentityLifecycleConfiguration,
+    ) async throws -> OAuthTokens {
         let authorization = try await oauth.authorize(state: UUID().uuidString)
         let tokens = try await oauth.exchangeCode(authorization.code, verifier: authorization.verifier)
-        if let asyncTokenStore = tokenStore as? any AsyncDesktopOAuthTokenPersistence {
+        if tokenStore is any DesktopBoundOAuthCredentialPersistence {
+            guard let credential = try? makeStoredCredential(
+                tokens: tokens,
+                provider: provider,
+                configuration: configuration,
+                savedAt: Date(),
+            ) else {
+                throw DesktopIdentityLifecycleError.oauthCredentialInvalid
+            }
+            try await saveBoundCredential(credential)
+        } else if let asyncTokenStore = tokenStore as? any AsyncDesktopOAuthTokenPersistence {
             try await asyncTokenStore.saveAsync(tokens, savedAt: Date())
         } else {
             try tokenStore.save(tokens, savedAt: Date())
         }
         return tokens
+    }
+
+    private func readBoundCredential() async -> StoredOAuthCredential? {
+        guard let boundStore = tokenStore as? any DesktopBoundOAuthCredentialPersistence else { return nil }
+        do {
+            if let asyncStore = boundStore as? any AsyncDesktopBoundOAuthCredentialPersistence {
+                return try await asyncStore.readBoundAsync()
+            }
+            return try boundStore.readBound()
+        } catch {
+            trace("oauthCredential.read.failed", detail: "errorType=\(String(reflecting: type(of: error)))")
+            return nil
+        }
+    }
+
+    private func saveBoundCredential(_ credential: StoredOAuthCredential) async throws {
+        guard let boundStore = tokenStore as? any DesktopBoundOAuthCredentialPersistence else {
+            throw StoredOAuthCredentialError.invalid
+        }
+        if let asyncStore = boundStore as? any AsyncDesktopBoundOAuthCredentialPersistence {
+            try await asyncStore.saveBoundAsync(credential)
+        } else {
+            try boundStore.saveBound(credential)
+        }
+    }
+
+    private func makeStoredCredential(
+        tokens: OAuthTokens,
+        provider: OAuthProviderMetadata,
+        configuration: DesktopIdentityLifecycleConfiguration,
+        savedAt: Date,
+    ) throws -> StoredOAuthCredential {
+        try StoredOAuthCredential(
+            tokens: tokens,
+            savedAt: savedAt,
+            providerBindingId: provider.providerBindingId,
+            normalizedIssuer: provider.authorizationIssuer,
+            canonicalAudience: provider.canonicalAudience,
+            clientId: provider.clientId,
+            redirectURI: provider.redirectUri,
+            organizationId: configuration.organizationId,
+        )
+    }
+
+    private func credentialMatches(
+        _ credential: StoredOAuthCredential,
+        provider: OAuthProviderMetadata,
+        configuration: DesktopIdentityLifecycleConfiguration,
+    ) -> Bool {
+        credential.schemaVersion == StoredOAuthCredential.currentSchemaVersion &&
+        credential.tokenPurpose == StoredOAuthCredential.desktopIdentityTokenPurpose &&
+        credential.providerBindingId == provider.providerBindingId.trimmingCharacters(in: .whitespacesAndNewlines) &&
+        credential.normalizedIssuer == provider.authorizationIssuer.trimmingCharacters(in: .whitespacesAndNewlines) &&
+        credential.canonicalAudience == provider.canonicalAudience.trimmingCharacters(in: .whitespacesAndNewlines) &&
+        credential.clientId == provider.clientId.trimmingCharacters(in: .whitespacesAndNewlines) &&
+        credential.redirectURI == provider.redirectUri.trimmingCharacters(in: .whitespacesAndNewlines) &&
+        credential.organizationId == configuration.organizationId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }
 
     private func startHeartbeat(

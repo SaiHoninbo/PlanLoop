@@ -132,6 +132,319 @@ struct DesktopIdentityLifecycleServiceTests {
     }
 
     @Test
+    func exactBoundCredentialResumesWithoutBrowserAuthorization() async throws {
+        let cloud = MockLifecycleCloud()
+        let oauth = MockLifecycleOAuth()
+        let tokenStore = BoundMemoryOAuthTokenStore()
+        tokenStore.boundValue = try StoredOAuthCredential(
+            tokens: OAuthTokens(accessToken: "stored-token", tokenType: "Bearer", expiresIn: 3600, refreshToken: "stored-refresh-token"),
+            savedAt: Date(),
+            providerBindingId: "provider-binding-01",
+            normalizedIssuer: "https://idp.example",
+            canonicalAudience: "https://api.planloop.example",
+            clientId: "desktop-client",
+            redirectURI: "com.planloop.desktop://oauth/callback",
+            organizationId: Self.configuration().organizationId,
+        )
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: tokenStore,
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in oauth },
+            heartbeatIntervalNanoseconds: 1_000_000,
+        )
+
+        service.start(configuration: Self.configuration())
+        try await waitUntil { service.snapshot.state == .active }
+
+        #expect(oauth.authorizeCount == 0)
+        #expect(oauth.refreshCount == 0)
+        #expect(cloud.lastAccessToken == "stored-token")
+    }
+
+    @Test
+    func mismatchedProviderCredentialNeverReachesCloud() async throws {
+        let cloud = MockLifecycleCloud()
+        let oauth = MockLifecycleOAuth()
+        let tokenStore = BoundMemoryOAuthTokenStore()
+        tokenStore.boundValue = try StoredOAuthCredential(
+            tokens: OAuthTokens(accessToken: "provider-a-token", tokenType: "Bearer", expiresIn: 3600, refreshToken: "provider-a-refresh"),
+            savedAt: Date(),
+            providerBindingId: "provider-a",
+            normalizedIssuer: "https://idp.example",
+            canonicalAudience: "https://api.planloop.example",
+            clientId: "desktop-client",
+            redirectURI: "com.planloop.desktop://oauth/callback",
+            organizationId: Self.configuration().organizationId,
+        )
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: tokenStore,
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in oauth },
+        )
+
+        service.start(configuration: Self.configuration())
+        try await waitUntil { service.snapshot.state == .active }
+
+        #expect(oauth.authorizeCount == 1)
+        #expect(oauth.refreshCount == 0)
+        #expect(cloud.lastAccessToken == "access-token")
+    }
+
+    @Test
+    func issuerPathCaseMismatchFallsBackWithoutUsingStoredToken() async throws {
+        let cloud = MockLifecycleCloud()
+        cloud.providerIssuer = "https://idp.example/tenant"
+        let oauth = MockLifecycleOAuth()
+        let tokenStore = BoundMemoryOAuthTokenStore()
+        tokenStore.boundValue = try StoredOAuthCredential(
+            tokens: OAuthTokens(accessToken: "path-case-token", tokenType: "Bearer", expiresIn: 3600, refreshToken: "path-case-refresh"),
+            savedAt: Date(),
+            providerBindingId: "provider-binding-01",
+            normalizedIssuer: "https://idp.example/Tenant",
+            canonicalAudience: "https://api.planloop.example",
+            clientId: "desktop-client",
+            redirectURI: "com.planloop.desktop://oauth/callback",
+            organizationId: Self.configuration().organizationId,
+        )
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: tokenStore,
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in oauth },
+        )
+
+        service.start(configuration: Self.configuration())
+        try await waitUntil { service.snapshot.state == .active }
+
+        #expect(oauth.authorizeCount == 1)
+        #expect(oauth.refreshCount == 0)
+        #expect(cloud.lastAccessToken == "access-token")
+        #expect(cloud.lastAccessToken != "path-case-token")
+    }
+
+    @Test
+    func expiredBoundCredentialRefreshesAndRebindsBeforeCloudUse() async throws {
+        let cloud = MockLifecycleCloud()
+        let oauth = MockLifecycleOAuth()
+        let tokenStore = BoundMemoryOAuthTokenStore()
+        tokenStore.boundValue = try StoredOAuthCredential(
+            tokens: OAuthTokens(accessToken: "expired-token", tokenType: "Bearer", expiresIn: 60, refreshToken: "refresh-token"),
+            savedAt: Date().addingTimeInterval(-120),
+            providerBindingId: "provider-binding-01",
+            normalizedIssuer: "https://idp.example",
+            canonicalAudience: "https://api.planloop.example",
+            clientId: "desktop-client",
+            redirectURI: "com.planloop.desktop://oauth/callback",
+            organizationId: Self.configuration().organizationId,
+        )
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: tokenStore,
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in oauth },
+            heartbeatIntervalNanoseconds: 1_000_000,
+        )
+
+        service.start(configuration: Self.configuration())
+        try await waitUntil { service.snapshot.state == .active }
+
+        #expect(oauth.authorizeCount == 0)
+        #expect(oauth.refreshCount == 1)
+        #expect(cloud.lastAccessToken == "refreshed-access-token")
+        #expect(tokenStore.boundValue?.tokens.accessToken == "refreshed-access-token")
+    }
+
+    @Test
+    func expiredBoundCredentialWithoutRefreshFallsBackToBrowser() async throws {
+        let cloud = MockLifecycleCloud()
+        let oauth = MockLifecycleOAuth()
+        let tokenStore = BoundMemoryOAuthTokenStore()
+        tokenStore.boundValue = try StoredOAuthCredential(
+            tokens: OAuthTokens(accessToken: "expired-token", tokenType: "Bearer", expiresIn: 60, refreshToken: nil),
+            savedAt: Date().addingTimeInterval(-120),
+            providerBindingId: "provider-binding-01",
+            normalizedIssuer: "https://idp.example",
+            canonicalAudience: "https://api.planloop.example",
+            clientId: "desktop-client",
+            redirectURI: "com.planloop.desktop://oauth/callback",
+            organizationId: Self.configuration().organizationId,
+        )
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: tokenStore,
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in oauth },
+        )
+
+        service.start(configuration: Self.configuration())
+        try await waitUntil { service.snapshot.state == .active }
+
+        #expect(oauth.authorizeCount == 1)
+        #expect(oauth.refreshCount == 0)
+        #expect(cloud.lastAccessToken == "access-token")
+    }
+
+    @Test
+    func failedRefreshNeverSendsExpiredCredentialToCloud() async throws {
+        let cloud = MockLifecycleCloud()
+        let oauth = MockLifecycleOAuth()
+        oauth.refreshError = OAuthPKCEError.tokenExchangeFailed
+        let tokenStore = BoundMemoryOAuthTokenStore()
+        tokenStore.boundValue = try StoredOAuthCredential(
+            tokens: OAuthTokens(accessToken: "expired-token", tokenType: "Bearer", expiresIn: 60, refreshToken: "refresh-token"),
+            savedAt: Date().addingTimeInterval(-120),
+            providerBindingId: "provider-binding-01",
+            normalizedIssuer: "https://idp.example",
+            canonicalAudience: "https://api.planloop.example",
+            clientId: "desktop-client",
+            redirectURI: "com.planloop.desktop://oauth/callback",
+            organizationId: Self.configuration().organizationId,
+        )
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: tokenStore,
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in oauth },
+        )
+
+        service.start(configuration: Self.configuration())
+        try await waitUntil { service.snapshot.state == .active }
+
+        #expect(oauth.refreshCount == 1)
+        #expect(oauth.authorizeCount == 1)
+        #expect(cloud.lastAccessToken == "access-token")
+        #expect(cloud.lastAccessToken != "expired-token")
+        #expect(tokenStore.boundValue?.tokens.accessToken == "access-token")
+    }
+
+    @Test
+    func everyCredentialBindingMismatchFallsBackWithoutUsingStoredToken() async throws {
+        let variants: [(String, String, String, String, String, String)] = [
+            ("provider-a", "https://idp.example", "https://api.planloop.example", "desktop-client", "com.planloop.desktop://oauth/callback", Self.configuration().organizationId),
+            ("provider-binding-01", "https://other-idp.example", "https://api.planloop.example", "desktop-client", "com.planloop.desktop://oauth/callback", Self.configuration().organizationId),
+            ("provider-binding-01", "https://idp.example", "https://other-audience.example", "desktop-client", "com.planloop.desktop://oauth/callback", Self.configuration().organizationId),
+            ("provider-binding-01", "https://idp.example", "https://api.planloop.example", "other-client", "com.planloop.desktop://oauth/callback", Self.configuration().organizationId),
+            ("provider-binding-01", "https://idp.example", "https://api.planloop.example", "desktop-client", "https://wrong/callback", Self.configuration().organizationId),
+            ("provider-binding-01", "https://idp.example/Tenant", "https://api.planloop.example", "desktop-client", "com.planloop.desktop://oauth/callback", Self.configuration().organizationId),
+            ("provider-binding-01", "https://idp.example", "https://api.planloop.example", "desktop-client", "com.planloop.desktop://oauth/callback", "00000000-0000-0000-0000-000000000099"),
+        ]
+
+        for (providerBindingId, issuer, audience, clientId, redirectURI, organizationId) in variants {
+            let cloud = MockLifecycleCloud()
+            let oauth = MockLifecycleOAuth()
+            let tokenStore = BoundMemoryOAuthTokenStore()
+            tokenStore.boundValue = try StoredOAuthCredential(
+                tokens: OAuthTokens(accessToken: "must-not-be-used", tokenType: "Bearer", expiresIn: 3600, refreshToken: "must-not-refresh"),
+                savedAt: Date(),
+                providerBindingId: providerBindingId,
+                normalizedIssuer: issuer,
+                canonicalAudience: audience,
+                clientId: clientId,
+                redirectURI: redirectURI,
+                organizationId: organizationId,
+            )
+            let service = DesktopIdentityLifecycleService(
+                identity: FixedLifecycleIdentity(),
+                tokenStore: tokenStore,
+                cloudFactory: { _, _ in cloud },
+                oauthFactory: { _ in oauth },
+            )
+
+            service.start(configuration: Self.configuration())
+            try await waitUntil { service.snapshot.state == .active }
+
+            #expect(oauth.authorizeCount == 1)
+            #expect(oauth.refreshCount == 0)
+            #expect(cloud.lastAccessToken == "access-token")
+            service.stop()
+        }
+    }
+
+    @Test
+    func malformedAndLegacyCredentialRecordsAreNotTrusted() throws {
+        let legacy = StoredOAuthTokens(
+            tokens: OAuthTokens(accessToken: "legacy-token", tokenType: "Bearer", expiresIn: 3600, refreshToken: "legacy-refresh"),
+            savedAt: Date(),
+        )
+        let legacyData = try JSONEncoder().encode(legacy)
+        #expect(throws: Error.self) {
+            _ = try JSONDecoder().decode(StoredOAuthCredential.self, from: legacyData)
+        }
+
+        let valid = try StoredOAuthCredential(
+            tokens: OAuthTokens(accessToken: "token", tokenType: "Bearer", expiresIn: 3600, refreshToken: "refresh"),
+            savedAt: Date(),
+            providerBindingId: "provider-binding-01",
+            normalizedIssuer: "https://idp.example",
+            canonicalAudience: "https://api.planloop.example",
+            clientId: "desktop-client",
+            redirectURI: "com.planloop.desktop://oauth/callback",
+            organizationId: Self.configuration().organizationId,
+        )
+        let encodedValidObject = try JSONSerialization.jsonObject(with: JSONEncoder().encode(valid)) as! [String: Any]
+        var object = encodedValidObject
+        object["unexpected"] = true
+        #expect(throws: Error.self) {
+            _ = try JSONDecoder().decode(StoredOAuthCredential.self, from: JSONSerialization.data(withJSONObject: object))
+        }
+        object.removeValue(forKey: "unexpected")
+        object["expiresAt"] = (valid.expiresAt.addingTimeInterval(86_400).timeIntervalSince1970)
+        #expect(throws: Error.self) {
+            _ = try JSONDecoder().decode(StoredOAuthCredential.self, from: JSONSerialization.data(withJSONObject: object))
+        }
+
+        var futureSavedAt = encodedValidObject
+        futureSavedAt["savedAt"] = Date().addingTimeInterval(1).timeIntervalSinceReferenceDate
+        #expect(throws: Error.self) {
+            _ = try JSONDecoder().decode(StoredOAuthCredential.self, from: JSONSerialization.data(withJSONObject: futureSavedAt))
+        }
+
+        object = encodedValidObject
+        object["tokenPurpose"] = "cloud_api"
+        #expect(throws: Error.self) {
+            _ = try JSONDecoder().decode(StoredOAuthCredential.self, from: JSONSerialization.data(withJSONObject: object))
+        }
+
+        object["tokenPurpose"] = StoredOAuthCredential.desktopIdentityTokenPurpose
+        var badTokenType = object
+        badTokenType["tokens"] = [
+            "access_token": "token",
+            "token_type": "MAC",
+            "expires_in": 3600,
+            "refresh_token": "refresh",
+        ]
+        #expect(throws: Error.self) {
+            _ = try JSONDecoder().decode(StoredOAuthCredential.self, from: JSONSerialization.data(withJSONObject: badTokenType))
+        }
+
+        var missingExpiry = object
+        missingExpiry["tokens"] = [
+            "access_token": "token",
+            "token_type": "Bearer",
+            "expires_in": NSNull(),
+            "refresh_token": "refresh",
+        ]
+        #expect(throws: Error.self) {
+            _ = try JSONDecoder().decode(StoredOAuthCredential.self, from: JSONSerialization.data(withJSONObject: missingExpiry))
+        }
+
+        #expect(throws: Error.self) {
+            _ = try StoredOAuthCredential(
+                tokens: OAuthTokens(accessToken: "future-token", tokenType: "Bearer", expiresIn: 3600, refreshToken: "refresh"),
+                savedAt: Date().addingTimeInterval(1),
+                providerBindingId: "provider-binding-01",
+                normalizedIssuer: "https://idp.example",
+                canonicalAudience: "https://api.planloop.example",
+                clientId: "desktop-client",
+                redirectURI: "com.planloop.desktop://oauth/callback",
+                organizationId: Self.configuration().organizationId,
+            )
+        }
+    }
+
+    @Test
     func heartbeatBindingFailureStopsAuthorityAndFailsClosed() async throws {
         let cloud = MockLifecycleCloud()
         let service = DesktopIdentityLifecycleService(
@@ -930,6 +1243,7 @@ private final class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseClo
     var statusRequestCount = 0
     var requestStatus = "APPROVED"
     var deviceStatus = "ACTIVE"
+    var providerIssuer = "https://idp.example"
     var providerAudience = "https://api.planloop.example"
     var lastAccessToken: String?
     var approvalCount = 0
@@ -977,7 +1291,7 @@ private final class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseClo
     func discoverProvider(organizationSlug: String) async throws -> OAuthProviderMetadata {
         OAuthProviderMetadata(
             providerBindingId: "provider-binding-01",
-            authorizationIssuer: "https://idp.example",
+            authorizationIssuer: providerIssuer,
             canonicalAudience: providerAudience,
             authorizationEndpoint: URL(string: "https://idp.example/authorize")!,
             tokenEndpoint: URL(string: "https://idp.example/token")!,
@@ -1377,6 +1691,8 @@ private final class LockedAuthorityCollector: @unchecked Sendable {
 
 private final class MockLifecycleOAuth: DesktopOAuthAPI, @unchecked Sendable {
     var authorizeCount = 0
+    var refreshCount = 0
+    var refreshError: Error?
 
     func authorize(state: String) async throws -> (code: String, verifier: String) {
         authorizeCount += 1
@@ -1388,8 +1704,29 @@ private final class MockLifecycleOAuth: DesktopOAuthAPI, @unchecked Sendable {
     }
 
     func refreshAccessToken(_ refreshToken: String) async throws -> OAuthTokens {
-        OAuthTokens(accessToken: "refreshed-access-token", tokenType: "Bearer", expiresIn: 3600, refreshToken: refreshToken)
+        refreshCount += 1
+        if let refreshError { throw refreshError }
+        return OAuthTokens(accessToken: "refreshed-access-token", tokenType: "Bearer", expiresIn: 3600, refreshToken: refreshToken)
     }
+}
+
+private final class BoundMemoryOAuthTokenStore: DesktopOAuthTokenPersistence, AsyncDesktopOAuthTokenPersistence, DesktopBoundOAuthCredentialPersistence, AsyncDesktopBoundOAuthCredentialPersistence, @unchecked Sendable {
+    var legacyValue: StoredOAuthTokens?
+    var boundValue: StoredOAuthCredential?
+
+    func save(_ tokens: OAuthTokens, savedAt: Date) throws {
+        legacyValue = StoredOAuthTokens(tokens: tokens, savedAt: savedAt)
+    }
+
+    func read() throws -> StoredOAuthTokens? { legacyValue }
+    func delete() throws { legacyValue = nil; boundValue = nil }
+    func saveAsync(_ tokens: OAuthTokens, savedAt: Date) async throws { try save(tokens, savedAt: savedAt) }
+    func readAsync() async throws -> StoredOAuthTokens? { legacyValue }
+    func deleteAsync() async throws { try delete() }
+    func saveBound(_ credential: StoredOAuthCredential) throws { boundValue = credential }
+    func readBound() throws -> StoredOAuthCredential? { boundValue }
+    func saveBoundAsync(_ credential: StoredOAuthCredential) async throws { boundValue = credential }
+    func readBoundAsync() async throws -> StoredOAuthCredential? { boundValue }
 }
 
 private final class MemoryOAuthTokenStore: DesktopOAuthTokenPersistence, @unchecked Sendable {

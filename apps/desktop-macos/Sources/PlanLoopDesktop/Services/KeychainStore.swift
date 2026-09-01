@@ -329,6 +329,168 @@ struct StoredOAuthTokens: Codable {
     }
 }
 
+/// A persisted OAuth credential is only reusable when it is bound to the
+/// exact provider contract and organization for which it was obtained.
+///
+/// This is deliberately separate from `StoredOAuthTokens`: records written by
+/// older builds contain no binding metadata and must remain untrusted.
+struct StoredOAuthCredential: Codable, Sendable {
+    static let currentSchemaVersion = 1
+    static let desktopIdentityTokenPurpose = "desktop_identity"
+    static let maximumLifetime: TimeInterval = 604_800
+    static let maximumClockSkew: TimeInterval = 0
+
+    let schemaVersion: Int
+    let tokens: OAuthTokens
+    let savedAt: Date
+    let expiresAt: Date
+    let providerBindingId: String
+    let normalizedIssuer: String
+    let canonicalAudience: String
+    let clientId: String
+    let redirectURI: String
+    let organizationId: String
+    let tokenPurpose: String
+
+    init(
+        tokens: OAuthTokens,
+        savedAt: Date,
+        providerBindingId: String,
+        normalizedIssuer: String,
+        canonicalAudience: String,
+        clientId: String,
+        redirectURI: String,
+        organizationId: String,
+        tokenPurpose: String = StoredOAuthCredential.desktopIdentityTokenPurpose,
+    ) throws {
+        let normalizedProviderBindingId = providerBindingId.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Provider issuers are already canonicalized by the Cloud contract. Keep
+        // the path component case-sensitive; only surrounding whitespace is
+        // transport noise. Lowercasing the complete URL could alias distinct
+        // issuer paths and incorrectly resume a credential for another tenant.
+        let normalizedIssuerValue = normalizedIssuer.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedAudience = canonicalAudience.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedClientId = clientId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedRedirectURI = redirectURI.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedOrganizationId = organizationId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let normalizedPurpose = tokenPurpose.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let expiresIn = tokens.expiresIn, expiresIn > 0,
+              TimeInterval(expiresIn) <= Self.maximumLifetime,
+              !tokens.accessToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              tokens.tokenType.caseInsensitiveCompare("Bearer") == .orderedSame,
+              tokens.refreshToken.map({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) ?? true,
+              !normalizedProviderBindingId.isEmpty,
+              !normalizedIssuerValue.isEmpty,
+              !normalizedAudience.isEmpty,
+              !normalizedClientId.isEmpty,
+              !normalizedRedirectURI.isEmpty,
+              !normalizedOrganizationId.isEmpty,
+              normalizedPurpose == Self.desktopIdentityTokenPurpose,
+              savedAt <= Date().addingTimeInterval(Self.maximumClockSkew) else {
+            throw StoredOAuthCredentialError.invalid
+        }
+        self.schemaVersion = Self.currentSchemaVersion
+        self.tokens = tokens
+        self.savedAt = savedAt
+        self.expiresAt = savedAt.addingTimeInterval(TimeInterval(expiresIn))
+        self.providerBindingId = normalizedProviderBindingId
+        self.normalizedIssuer = normalizedIssuerValue
+        self.canonicalAudience = normalizedAudience
+        self.clientId = normalizedClientId
+        self.redirectURI = normalizedRedirectURI
+        self.organizationId = normalizedOrganizationId
+        self.tokenPurpose = normalizedPurpose
+    }
+
+    private enum CodingKeys: String, CodingKey, CaseIterable {
+        case schemaVersion, tokens, savedAt, expiresAt, providerBindingId, normalizedIssuer
+        case canonicalAudience, clientId, redirectURI, organizationId, tokenPurpose
+    }
+
+    private struct AnyCodingKey: CodingKey {
+        let stringValue: String
+        let intValue: Int?
+
+        init?(stringValue: String) {
+            self.stringValue = stringValue
+            self.intValue = nil
+        }
+
+        init?(intValue: Int) {
+            self.stringValue = String(intValue)
+            self.intValue = intValue
+        }
+    }
+
+    init(from decoder: Decoder) throws {
+        let rawContainer = try decoder.container(keyedBy: AnyCodingKey.self)
+        guard rawContainer.allKeys.allSatisfy({ CodingKeys(rawValue: $0.stringValue) != nil }) else {
+            throw StoredOAuthCredentialError.invalid
+        }
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let schemaVersion = try container.decode(Int.self, forKey: .schemaVersion)
+        let tokens = try container.decode(OAuthTokens.self, forKey: .tokens)
+        let savedAt = try container.decode(Date.self, forKey: .savedAt)
+        let expiresAt = try container.decode(Date.self, forKey: .expiresAt)
+        let providerBindingId = try container.decode(String.self, forKey: .providerBindingId)
+        let normalizedIssuer = try container.decode(String.self, forKey: .normalizedIssuer)
+        let canonicalAudience = try container.decode(String.self, forKey: .canonicalAudience)
+        let clientId = try container.decode(String.self, forKey: .clientId)
+        let redirectURI = try container.decode(String.self, forKey: .redirectURI)
+        let organizationId = try container.decode(String.self, forKey: .organizationId)
+        let tokenPurpose = try container.decode(String.self, forKey: .tokenPurpose)
+
+        guard schemaVersion == Self.currentSchemaVersion,
+              let expiresIn = tokens.expiresIn,
+              expiresIn > 0,
+              TimeInterval(expiresIn) <= Self.maximumLifetime,
+              abs(expiresAt.timeIntervalSince(savedAt.addingTimeInterval(TimeInterval(expiresIn)))) < 0.001,
+              savedAt <= Date().addingTimeInterval(Self.maximumClockSkew),
+              !tokens.accessToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              tokens.tokenType.caseInsensitiveCompare("Bearer") == .orderedSame,
+              tokens.refreshToken.map({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) ?? true,
+              !providerBindingId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !normalizedIssuer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !canonicalAudience.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !clientId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !redirectURI.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !organizationId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              tokenPurpose == Self.desktopIdentityTokenPurpose else {
+            throw StoredOAuthCredentialError.invalid
+        }
+
+        self.schemaVersion = schemaVersion
+        self.tokens = tokens
+        self.savedAt = savedAt
+        self.expiresAt = expiresAt
+        self.providerBindingId = providerBindingId.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.normalizedIssuer = normalizedIssuer.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.canonicalAudience = canonicalAudience.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.clientId = clientId.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.redirectURI = redirectURI.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.organizationId = organizationId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.tokenPurpose = tokenPurpose
+    }
+
+    func isReusable(at now: Date = Date(), clockSkew: TimeInterval = 30) -> Bool {
+        guard schemaVersion == Self.currentSchemaVersion,
+              tokenPurpose == Self.desktopIdentityTokenPurpose,
+              expiresAt > now.addingTimeInterval(clockSkew),
+              !tokens.accessToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              tokens.tokenType.caseInsensitiveCompare("Bearer") == .orderedSame,
+              tokens.expiresIn.map({ $0 > 0 && TimeInterval($0) <= Self.maximumLifetime }) == true,
+              savedAt <= now.addingTimeInterval(Self.maximumClockSkew),
+              abs(expiresAt.timeIntervalSince(savedAt.addingTimeInterval(TimeInterval(tokens.expiresIn ?? 0)))) < 0.001 else {
+            return false
+        }
+        return true
+    }
+}
+
+enum StoredOAuthCredentialError: Error {
+    case invalid
+}
+
 final class OAuthTokenStore: @unchecked Sendable {
     private let keychain: KeychainStore
     private let service: String
@@ -370,5 +532,25 @@ final class OAuthTokenStore: @unchecked Sendable {
 
     func deleteAsync() async throws {
         try await keychain.deleteDataAsync(service: service, account: account)
+    }
+
+    func saveBound(_ credential: StoredOAuthCredential) throws {
+        let data = try JSONEncoder().encode(credential)
+        try keychain.saveData(data, service: service, account: account)
+    }
+
+    func saveBoundAsync(_ credential: StoredOAuthCredential) async throws {
+        let data = try JSONEncoder().encode(credential)
+        try await keychain.saveDataAsync(data, service: service, account: account)
+    }
+
+    func readBound() throws -> StoredOAuthCredential? {
+        guard let data = try keychain.readData(service: service, account: account) else { return nil }
+        return try JSONDecoder().decode(StoredOAuthCredential.self, from: data)
+    }
+
+    func readBoundAsync() async throws -> StoredOAuthCredential? {
+        guard let data = try await keychain.readDataAsync(service: service, account: account) else { return nil }
+        return try JSONDecoder().decode(StoredOAuthCredential.self, from: data)
     }
 }
