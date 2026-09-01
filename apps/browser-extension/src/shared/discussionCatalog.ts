@@ -10,7 +10,6 @@ export interface RecentDiscussionTemplate {
   tabHint?: number;
   updatedAt: number;
 }
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -50,4 +49,3 @@ export async function removeDiscussionTemplate(storage: DiscussionCatalogStorage
   const previous = await listRecentDiscussionTemplates(storage);
   await storage.set({ [DISCUSSION_RECENT_TEMPLATES_KEY]: previous.filter(item => item.id !== id) });
 }
-
