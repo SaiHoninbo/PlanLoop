@@ -1135,14 +1135,13 @@ export function fillComposer(
     || !isUsableComposer(expectedComposer)
     || expectedComposer.closest("[data-message-author-role]"))) return false;
   if (!composer || ("disabled" in composer && Boolean((composer as HTMLInputElement).disabled))) return false;
-  if (!dispatchBeforeInput(composer, prompt, "insertText")) return false;
 
-  const selection = savedSelection?.composer === composer
+  const boundSelection = savedSelection?.composer === composer
     ? savedSelection
-    : expectedComposer
-      ? null
-      : captureComposerSelection(document);
+    : null;
   if (isTextComposer(composer)) {
+    if (!dispatchBeforeInput(composer, prompt, "insertText")) return false;
+    const selection = boundSelection ?? (expectedComposer ? null : captureComposerSelection(document));
     const value = composer.value;
     const start = Math.max(0, Math.min(value.length, selection?.start ?? (
       document.activeElement === composer ? composer.selectionStart ?? value.length : value.length
@@ -1154,6 +1153,7 @@ export function fillComposer(
     composer.focus();
     composer.setSelectionRange(start + prompt.length, start + prompt.length);
   } else if (composer.isContentEditable) {
+    const selection = boundSelection ?? (expectedComposer ? null : captureComposerSelection(document));
     const savedRange = selection?.range && composer.contains(selection.range.commonAncestorContainer)
       ? selection.range.cloneRange()
       : null;
@@ -1163,15 +1163,50 @@ export function fillComposer(
       appendRange.collapse(false),
       appendRange
     );
+    composer.focus();
+    const currentSelection = document.getSelection();
+    currentSelection?.removeAllRanges();
+    currentSelection?.addRange(nextRange);
+    const execCommand = (document as Document & {
+      execCommand?: (command: string, showUi?: boolean, value?: string) => boolean;
+    }).execCommand;
+    // ChatGPT owns a React/contenteditable editor. Prefer its browser-native
+    // editing transaction so the host's internal editor state and the DOM stay
+    // synchronized through the same path as a real user edit. Native
+    // execCommand dispatches the host beforeinput/input lifecycle itself; do
+    // not emit a second synthetic transaction when it succeeds.
+    if (typeof execCommand === "function") {
+      try {
+        if (execCommand.call(document, "insertText", false, prompt)) return true;
+      } catch {
+        // Some hosts expose execCommand but throw when the editing command is
+        // unavailable. Treat that exactly like a rejected native transaction
+        // and use the bounded deterministic fallback below.
+      }
+    }
+    // Older hosts/test DOMs may not expose execCommand. Only this deterministic
+    // fallback emits synthetic events and materializes visible line breaks.
+    if (!dispatchBeforeInput(composer, prompt, "insertText")) return false;
+    // A beforeinput listener may synchronously re-render the editor. Re-probe
+    // an unbound selection after that event so the fallback never inserts into
+    // a detached range; toolbar-bound composers intentionally append at end.
+    const fallbackComposerSelection = boundSelection ?? (expectedComposer ? null : captureComposerSelection(document));
+    const fallbackRange = fallbackComposerSelection?.range && composer.contains(fallbackComposerSelection.range.commonAncestorContainer)
+      ? fallbackComposerSelection.range.cloneRange()
+      : document.createRange();
+    if (!fallbackComposerSelection?.range || !composer.contains(fallbackComposerSelection.range.commonAncestorContainer)) {
+      fallbackRange.selectNodeContents(composer);
+      fallbackRange.collapse(false);
+    }
     // Keep quick-action insertion consistent with the clipboard path: a
     // contenteditable cannot render newline characters in a plain TextNode as
     // visible line breaks. The shared formatter preserves the prompt as text
     // while materializing each newline as a safe <br>.
-    const finalRange = insertFormattedText(document, nextRange, prompt);
+    const finalRange = insertFormattedText(document, fallbackRange, prompt);
     composer.focus();
-    const currentSelection = document.getSelection();
-    currentSelection?.removeAllRanges();
-    currentSelection?.addRange(finalRange);
+    const finalSelection = document.getSelection();
+    finalSelection?.removeAllRanges();
+    finalSelection?.addRange(finalRange);
   } else {
     return false;
   }

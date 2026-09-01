@@ -104,6 +104,47 @@ describe("quick action composer insertion", () => {
     expect(selection?.anchorOffset).toBe(composer.childNodes.length);
   });
 
+  it("uses the host-native editing transaction for multiline quick-action prompts", () => {
+    const dom = createDom(`<main><div id="prompt-textarea" contenteditable="true"></div></main>`);
+    const composer = dom.window.document.querySelector<HTMLElement>("#prompt-textarea")!;
+    Object.defineProperty(composer, "isContentEditable", { value: true });
+    composer.focus();
+    const beforeInput = vi.fn();
+    const input = vi.fn();
+    composer.addEventListener("beforeinput", beforeInput);
+    composer.addEventListener("input", input);
+    const execCommand = vi.fn((command: string, _showUi?: boolean, value?: string) => {
+      if (command !== "insertText" || typeof value !== "string") return false;
+      composer.textContent = value;
+      return true;
+    });
+    Object.defineProperty(dom.window.document, "execCommand", { configurable: true, value: execCommand });
+
+    const prompt = "第一段\n\n**第二段**：\n1. 第一項\n2. 第二項";
+    expect(fillComposer(dom.window.document, prompt)).toBe(true);
+    expect(execCommand).toHaveBeenCalledWith("insertText", false, prompt);
+    expect(composer.textContent).toBe(prompt);
+    expect(composer.innerHTML).not.toContain("<br>");
+    expect(beforeInput).not.toHaveBeenCalled();
+    expect(input).not.toHaveBeenCalled();
+  });
+
+  it("falls back safely when the host-native editing transaction throws", () => {
+    const dom = createDom(`<main><div id="prompt-textarea" contenteditable="true"></div></main>`);
+    const composer = dom.window.document.querySelector<HTMLElement>("#prompt-textarea")!;
+    Object.defineProperty(composer, "isContentEditable", { value: true });
+    composer.focus();
+    const beforeInput = vi.fn();
+    composer.addEventListener("beforeinput", beforeInput);
+    const execCommand = vi.fn(() => { throw new Error("unsupported editing command"); });
+    Object.defineProperty(dom.window.document, "execCommand", { configurable: true, value: execCommand });
+
+    expect(fillComposer(dom.window.document, "第一行\n第二行")).toBe(true);
+    expect(execCommand).toHaveBeenCalledTimes(1);
+    expect(beforeInput).toHaveBeenCalledTimes(1);
+    expect(composer.innerHTML).toBe("第一行<br>第二行");
+  });
+
   it("uses the host editing transaction when execCommand is available", () => {
     const dom = createDom(`<main><div id="prompt-textarea" contenteditable="true">原文</div></main>`);
     const composer = dom.window.document.querySelector<HTMLElement>("#prompt-textarea")!;
