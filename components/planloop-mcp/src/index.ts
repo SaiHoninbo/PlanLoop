@@ -35,6 +35,7 @@ import {
 } from "./console/level1ReadonlyViewer.js";
 import { registerListDirTool } from "./tools/listDir.js";
 import { registerReadFileTool } from "./tools/readFile.js";
+import { registerReadFilesTool } from "./tools/readFiles.js";
 import { registerReviewSkillsTools } from "./tools/reviewSkills.js";
 import { registerSearchTextTool } from "./tools/searchText.js";
 import { registerRepositorySelectionTools } from "./tools/repositorySelection.js";
@@ -370,6 +371,7 @@ function buildMcpServer(policyContext: Awaited<ReturnType<typeof createPolicyCon
 
   registerListDirTool(server, policyContext);
   registerReadFileTool(server, policyContext);
+  registerReadFilesTool(server, policyContext);
   registerReviewSkillsTools(server);
   registerSearchTextTool(server, policyContext);
   registerRepositorySelectionTools(server, policyContext);
@@ -397,6 +399,7 @@ function buildModernMcpServer(policyContext: Awaited<ReturnType<typeof createPol
   const compatibleServer = server as unknown as McpServer;
   registerListDirTool(compatibleServer, policyContext);
   registerReadFileTool(compatibleServer, policyContext);
+  registerReadFilesTool(compatibleServer, policyContext);
   registerReviewSkillsTools(compatibleServer);
   registerSearchTextTool(compatibleServer, policyContext);
   registerRepositorySelectionTools(compatibleServer, policyContext);

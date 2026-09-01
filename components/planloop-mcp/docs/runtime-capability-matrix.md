@@ -14,6 +14,7 @@ future source edits.
 The runtime capability surface covered by Batch A is:
 
 - `read_file`
+- `read_files`
 - `list_dir`
 - `search_text`
 - config roots and alias validation
@@ -28,8 +29,9 @@ The runtime capability surface covered by Batch A is:
 | Capability | Current Behavior | Verification Status | RC1 Notes |
 | --- | --- | --- | --- |
 | `read_file` | Reads safe text files under the selected configured root. Rejects empty or root-only file paths. Returns structured content with `path_scope`, `path`, content, byte length, warnings, and errors. | Covered by `tests/multiRoot.test.ts` and full `npm test`. | In single-root mode, legacy unscoped paths are preserved. In multi-root mode, file paths must be alias-scoped. |
+| `read_files` | Reads an ordered batch of up to eight safe text files under one repository binding. Each item is bounded to 8 KB by default and 16 KB maximum; aggregate structured output is capped at 64 KB. | Covered by `tests/readFiles.test.ts`. | Item failures are returned without leaking bytes from denied, binary, or oversized files. |
 | `list_dir` | Lists entries under a safe directory path, filters deny-patterned children, sorts entries by name, and reports hidden-entry warnings when deny patterns hide entries. | Covered by `tests/multiRoot.test.ts` and full `npm test`. | In multi-root mode, `.` returns a virtual root listing of aliases. Alias-scoped paths route to the selected root. |
-| `search_text` | Searches safe text files with ripgrep when available and falls back to filesystem search when ripgrep is unavailable. Returns match path, line, column, preview, and total match count. | Covered by `tests/multiRoot.test.ts` and full `npm test`. | Multi-root result paths are alias-scoped and normalized. The prior rg display path bug was fixed in `e3dacff`. |
+| `search_text` | Searches safe text files with literal matching via ripgrep when available and falls back to literal filesystem search when ripgrep is unavailable. Returns match path, line, column, preview, and total match count. | Covered by `tests/multiRoot.test.ts` and `tests/searchEngine.test.ts`. | `--fixed-strings`, `--no-config`, and `--` prevent regex/config/option interpretation. |
 | Config roots | Supports legacy `--root` single-root mode, direct `--root-map alias=path`, and `MCP_ROOTS` mappings. | Covered by `tests/config.test.ts`. | Multi-root config switches `rootLabel` to `MULTI_ROOT`; the first configured root remains the primary compatibility root. |
 | Alias validation | Root aliases allow letters, numbers, `_`, and `-`; duplicate aliases are rejected. | Covered by `tests/config.test.ts`. | Alias-required routing is the RC1 multi-root contract outside virtual root listing. |
 | Policy containment | Resolves configured roots with realpaths and rejects symlink escapes outside the selected root. | Covered by `tests/multiRoot.test.ts` and policy use in tool tests. | Containment is enforced per selected root, not only against the primary root. |

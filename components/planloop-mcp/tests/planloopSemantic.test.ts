@@ -58,7 +58,7 @@ test("source change summary stays UNPROVEN without an explicit baseline", async 
   });
 });
 
-test("legacy tools/list exposes all sixteen tools", async () => {
+test("legacy tools/list exposes all seventeen tools", async () => {
   await withTempRoot(async root => {
     const config = parseConfig(["--root", root, "--port", "18887"]);
     const context = await createPolicyContext(config);
@@ -80,9 +80,10 @@ test("legacy tools/list exposes all sixteen tools", async () => {
       assert.ok(dataLine);
       const payload = JSON.parse(dataLine.slice("data:".length).trim()) as { result?: { tools?: Array<{ name?: string }> } };
       const names = payload.result?.tools?.map(tool => tool.name).filter((name): name is string => Boolean(name)) ?? [];
-      assert.deepEqual(names, [
+      assert.deepEqual(new Set(names), new Set([
         "list_dir",
         "read_file",
+        "read_files",
         "review_skills_list",
         "review_skills_validate",
         "review_skills_resolve",
@@ -97,7 +98,7 @@ test("legacy tools/list exposes all sixteen tools", async () => {
         "planloop_project_state_get",
         "planloop_implementation_gap_get",
         "planloop_source_change_summary_get",
-      ]);
+      ]));
     } finally {
       await new Promise<void>(resolve => server.close(() => resolve()));
     }

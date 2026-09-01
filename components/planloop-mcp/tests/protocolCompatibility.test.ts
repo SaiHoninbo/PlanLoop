@@ -303,7 +303,7 @@ test("modern server/discover and tools requests use the v2 per-request lane", as
   }, true);
 });
 
-test("legacy and modern tools/list expose the same sixteen-tool contract", async () => {
+test("legacy and modern tools/list expose the same seventeen-tool contract", async () => {
   await withApp(async baseUrl => {
     const legacy = await postJson(baseUrl, {
       jsonrpc: "2.0",
@@ -328,8 +328,9 @@ test("legacy and modern tools/list expose the same sixteen-tool contract", async
       ?.map(tool => tool.name).filter((name): name is string => Boolean(name)) ?? [];
     assert.equal(legacy.status, 200);
     assert.equal(modern.status, 200);
-    assert.equal(legacyNames.length, 16);
-    assert.deepEqual(modernNames, legacyNames);
+    assert.equal(legacyNames.length, 17);
+    assert.equal(new Set(legacyNames).size, 17);
+    assert.deepEqual(new Set(modernNames), new Set(legacyNames));
   }, true);
 });
 

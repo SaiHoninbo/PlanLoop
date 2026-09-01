@@ -22,7 +22,7 @@
 
 ### 1. 唯讀 Filesystem MCP Server
 
-這是主要產品模組，負責對外提供 MCP over HTTP 能力與三個唯讀 public
+這是主要產品模組，負責對外提供 MCP over HTTP 能力與目前十七個唯讀 public
 MCP tools。`/health`、`/status` 與 `/console/**` 是 HTTP / console surfaces，
 不是 MCP tools。
 
@@ -38,6 +38,7 @@ MCP tools。`/health`、`/status` 與 `/console/**` 是 HTTP / console surfaces�
 
 - `list_dir`
 - `read_file`
+- `read_files`
 - `search_text`
 
 相關子模組：
@@ -46,7 +47,8 @@ MCP tools。`/health`、`/status` 與 `/console/**` 是 HTTP / console surfaces�
   device mapping / local approval file、host 與各種 limits
 - `policy`：驗證 root、解析 scoped path、阻擋 path traversal、symlink escape、deny patterns、binary file 與 oversized file
 - `status`：輸出 health/status payload
-- `tools`：註冊與實作 `list_dir`、`read_file`、`search_text`
+- `tools`：註冊與實作 filesystem reader、repository selection、Review Skills
+  與 semantic readonly tools
 
 ### 2. Orchestrator / Plan Review Artifact Workflow
 
@@ -118,7 +120,7 @@ affected eligible proposals。Unrelated valid proposals 與既有 explicit roots
 1. `parseConfig()` 解析啟動參數、root mappings、host 與輸出限制
 2. `activateApprovedStartupRoots()` 評估 optional device mapping / local approval
 3. `createPolicyContext()` 建立 root policy context，驗證 active roots
-4. `createReadonlyApp()` 建立 HTTP / console surface 並註冊三個唯讀 MCP tools
+4. `createReadonlyApp()` 建立 HTTP / console surface 並註冊目前十七個唯讀 MCP tools
 5. MCP request 進入後，由工具層呼叫 `policy` 處理 path scope 與安全檢查
 6. 工具輸出統一回傳結構化 envelope，包含 `warnings`、`errors`、`truncated`
 
@@ -126,6 +128,7 @@ affected eligible proposals。Unrelated valid proposals 與既有 explicit roots
 
 - `list_dir`：列出目錄內容；multi-root 模式在 `.` 可列出 aliases
 - `read_file`：只允許讀取一般文字檔；拒絕 binary file、目錄、過大檔案與不合法 scope
+- `read_files`：以同一 repository binding 按順序讀取最多八個檔案；每項與整批輸出都有 bounded limits
 - `search_text`：優先使用 `rg`；若不可用則 fallback 到 filesystem traversal；全程受 deny patterns、result budget 與 output budget 限制
 
 ### Orchestrator 主流程
@@ -230,7 +233,8 @@ evidence output，但它本身不代表已執行 target implementation 或 Git-s
 
 現有對外介面包括：
 
-- public MCP tools：`list_dir`、`read_file`、`search_text`
+- public MCP tools：`list_dir`、`read_file`、`read_files`、`search_text`，以及
+  repository selection、Review Skills 與 semantic readonly tools
 - HTTP / console endpoints：`/mcp`、`/health`、`/status`、`/console/**`
 - orchestrator artifacts：`request.md`、`repo-context-pack.md`、`plan-draft.md`、`execution-handoff.md`，以及後續 review / summary / decision / handoff 產物
 
@@ -269,8 +273,8 @@ Current integration reality:
 - Markdown pathname rendering is evidence display only. Raw bytes remain the
   canonical pathname identity in the normalized snapshot.
 
-This is an internal orchestrator capability. The public MCP tool surface
-remains `list_dir`, `read_file`, and `search_text`; no public MCP Git tool was
+This is an internal orchestrator capability. The public MCP tool surface now
+also includes the bounded `read_files` reader; no public MCP Git tool was
 added. The subsystem does not fetch, stage, commit, push, mutate Git state,
 authorize target implementation, or become final live-repository authority.
 

@@ -32,6 +32,13 @@ export interface FileReadRecord {
   path: string;
   content: string;
   byte_length: number;
+  returned_byte_length: number;
+  range: {
+    requested_start_line: number | null;
+    requested_max_lines: number | null;
+    returned_start_line: number | null;
+    returned_end_line: number | null;
+  } | null;
 }
 
 export interface SearchMatchRecord {

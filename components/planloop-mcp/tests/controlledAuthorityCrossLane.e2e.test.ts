@@ -662,7 +662,25 @@ test(
       assert.ok(Array.isArray(tools));
       assert.deepEqual(
         (tools as Array<{ name?: unknown }>).map(tool => tool.name).sort(),
-        ["list_dir", "read_file", "search_text"],
+        [
+          "list_dir",
+          "read_file",
+          "read_files",
+          "review_skills_list",
+          "review_skills_resolve",
+          "review_skills_validate",
+          "search_text",
+          "list_repositories",
+          "resolve_repository",
+          "planloop_context_get",
+          "planloop_runs_list",
+          "planloop_run_get",
+          "planloop_review_packet_get",
+          "planloop_goal_state_get",
+          "planloop_project_state_get",
+          "planloop_implementation_gap_get",
+          "planloop_source_change_summary_get",
+        ].sort(),
       );
 
       const call = await postMcp(

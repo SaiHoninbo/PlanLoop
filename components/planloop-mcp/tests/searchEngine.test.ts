@@ -143,6 +143,40 @@ test("search_text uses the bounded filesystem fallback when startup has no rg", 
   });
 });
 
+test("search_text fallback treats regex-looking queries as literal text", async () => {
+  await withExecutable(async root => {
+    await fs.writeFile(path.join(root, "literal.txt"), "safePath(\n[a-z]\n.*\n--leading\n", "utf8");
+    const context = await createPolicyContext(parseConfig(["--root", root]), {
+      kind: "filesystem_fallback",
+      source: "filesystem_fallback",
+    });
+    let handler: ((input: { query: string; relative_path?: string }) => Promise<{ structuredContent: { data: { matches: unknown[] } } }>) | undefined;
+    const server = { registerTool(_name: string, _definition: unknown, callback: typeof handler): void { handler = callback; } };
+    registerSearchTextTool(server as never, context);
+    assert.ok(handler);
+    for (const query of ["safePath(", "[a-z]", ".*", "--leading"]) {
+      const result = await handler({ query, relative_path: "." });
+      assert.equal(result.structuredContent.data.matches.length, 1, query);
+    }
+  });
+});
+
+test("search_text fallback columns use UTF-8 byte offsets like ripgrep", async () => {
+  await withExecutable(async root => {
+    await fs.writeFile(path.join(root, "unicode.txt"), "😀needle\n", "utf8");
+    const context = await createPolicyContext(parseConfig(["--root", root]), {
+      kind: "filesystem_fallback",
+      source: "filesystem_fallback",
+    });
+    let handler: ((input: { query: string; relative_path?: string }) => Promise<{ structuredContent: { data: { matches: Array<{ column: number }> } } }>) | undefined;
+    const server = { registerTool(_name: string, _definition: unknown, callback: typeof handler): void { handler = callback; } };
+    registerSearchTextTool(server as never, context);
+    assert.ok(handler);
+    const result = await handler({ query: "needle", relative_path: "." });
+    assert.equal(result.structuredContent.data.matches[0]?.column, 5);
+  });
+});
+
 test("search_text enforces one global ripgrep result and capture budget across files", async t => {
   await withExecutable(async root => {
     const searchEngine = await resolveSearchEngine();

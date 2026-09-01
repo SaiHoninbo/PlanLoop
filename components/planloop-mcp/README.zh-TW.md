@@ -15,7 +15,7 @@ Desktop repository declaration
   → list_repositories / resolve_repository
   → explicit canonical alias
   → short-lived single-repository capability
-  → list_dir / read_file / search_text
+  → list_dir / read_file / read_files / search_text
 ```
 
 Process 可以保留一個非 authority 的 `planloop` bootstrap root，讓 runtime
@@ -105,7 +105,13 @@ connector。
 ## 唯讀工具與限制
 
 - `list_repositories`、`resolve_repository` 只回傳安全 metadata；
-- `list_dir`、`read_file`、`search_text` 每次只在一個 bound root 內運作；
+- `list_dir`、`read_file`、`read_files`、`search_text` 每次只在一個 bound root
+  內運作。`read_files` 以相同 repository binding 按順序讀取最多八個檔案；
+- `read_file` 可額外指定 1-based line range、byte limit 與 8KB preview。
+  `read_files` 每個 item 預設 8KB、硬上限 16KB，整批 structured output 上限
+  64KB，所有限制取最嚴格者；
+- `search_text` 固定採 literal matching（`--fixed-strings`、`--no-config`），
+  並保留 ripgrep／filesystem fallback 的 bounded budget；
 - absolute path、traversal、symlink escape、binary read、oversize output 與
   credential leaves 都會 fail closed；
 - search 與 directory traversal 有全域 work／output budget；

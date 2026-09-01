@@ -235,6 +235,8 @@ not a formal weighted average and must not be treated as implementation truth.
 - `implementation_authorization: PARTIALLY_AUTHORIZED`
 - `completed_capabilities:`
   - `list_dir`, `read_file`, and `search_text` exist
+  - Current reader acceleration adds bounded `read_file` projections and the
+  additive `read_files` batch tool; the public readonly surface is now 17 tools.
   - single-root and multi-root behavior exist
   - alias validation, path safety, readonly enforcement, and MCP HTTP/status
     surface exist

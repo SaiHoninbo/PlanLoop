@@ -212,11 +212,14 @@ async function runRipgrep(
     "--column",
     "--with-filename",
     "--hidden",
+    "--fixed-strings",
+    "--no-config",
     "--max-count",
     String(context.config.maxSearchResults),
     "--max-filesize",
     formatRipgrepMaxFilesize(context.config.maxFileBytes),
     ...ripgrepDenyGlobArgs(),
+    "--",
     query,
     scopeRealPathForRipgrep(scope, root),
   ];
@@ -418,7 +421,9 @@ async function fallbackSearchDirectory(
         matches.push({
           path: formatScopedPath(context, root.alias, relativePath),
           line: lineIndex + 1,
-          column: column + 1,
+          // ripgrep reports 1-based UTF-8 byte columns; mirror that in the
+          // filesystem fallback instead of returning a UTF-16 string index.
+          column: Buffer.byteLength(lines[lineIndex].slice(0, column), "utf8") + 1,
           preview: lines[lineIndex],
         });
       }
@@ -458,7 +463,7 @@ async function fallbackSearch(
             matches.push({
               path: formatScopedPath(context, root.alias, relativePath),
               line: lineIndex + 1,
-              column: column + 1,
+              column: Buffer.byteLength(lines[lineIndex].slice(0, column), "utf8") + 1,
               preview: lines[lineIndex],
             });
           }

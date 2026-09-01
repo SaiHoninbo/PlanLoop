@@ -158,7 +158,9 @@ valid proposals 與 explicit roots。
 
 - `src/tools/listDir.ts`
 - `src/tools/readFile.ts`
+- `src/tools/readFiles.ts`
 - `src/tools/searchText.ts`
+- `src/boundedTextRead.ts`
 
 ### 子模組對照
 
@@ -176,12 +178,20 @@ valid proposals 與 explicit roots。
 - 主要輸出：`path`、`content`、`byte_length`
 - 特殊行為：拒絕空 path、目錄、binary file、超大檔案
 
+#### `read_files`
+
+- 責任：在單一 repository binding 下，以有界 batch 讀取最多八個文字檔
+- 主要輸入：`requests[]`，每項可指定 1-based line range、byte limit、preview
+- 主要輸出：按輸入順序排列的 item 結果；單一 item 失敗不會洩漏 bytes
+- 特殊行為：每項預設 8KB、硬上限 16KB，整批 structured output 上限 64KB
+
 #### `search_text`
 
 - 責任：搜尋安全範圍內的文字內容
 - 主要輸入：`query`、`relative_path`
 - 主要輸出：matches 清單與 `total_matches`
 - 特殊行為：優先使用 `rg`，不可用時 fallback 到 filesystem traversal
+- literal semantics：ripgrep 使用 `--fixed-strings`、`--no-config` 與 `--`，不把 query 當成 regex 或 option
 
 ### 模組邊界
 
@@ -579,8 +589,9 @@ not an executor, and not an orchestrator submodule.
   root approval activation.
 - `src/policy.ts` remains the sole path, realpath, symlink, deny-pattern, and
   read-safety owner.
-- `src/tools/listDir.ts`, `src/tools/readFile.ts`, and
-  `src/tools/searchText.ts` remain the sole public readonly tool owners.
+- `src/tools/listDir.ts`, `src/tools/readFile.ts`, `src/tools/readFiles.ts`,
+  `src/boundedTextRead.ts`, and `src/tools/searchText.ts` remain the public
+  readonly tool and projection owners.
 - `src/index.ts` and `src/status.ts` remain the HTTP/MCP lifecycle and status
   assembly owners.
 

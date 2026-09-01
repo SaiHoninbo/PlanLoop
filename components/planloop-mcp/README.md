@@ -15,7 +15,7 @@ Desktop repository declaration
   → list_repositories / resolve_repository
   → explicit canonical alias
   → short-lived single-repository capability
-  → list_dir / read_file / search_text
+  → list_dir / read_file / read_files / search_text
 ```
 
 The process may retain one non-authoritative `planloop` bootstrap root so its
@@ -109,7 +109,15 @@ existing public connector.
 ## Read-only tools and limits
 
 - `list_repositories` and `resolve_repository` expose metadata only.
-- `list_dir`, `read_file`, and `search_text` operate inside one bound root.
+- `list_dir`, `read_file`, `read_files`, and `search_text` operate inside one
+  bound root. `read_files` accepts an ordered batch of up to eight files using
+  the same repository binding.
+- `read_file` supports additive 1-based line ranges, byte limits, and an
+  8-KB preview. `read_files` bounds each item to 8 KB by default (16 KB hard
+  limit) and caps structured output at 64 KB; all bounds compose by the most
+  restrictive limit.
+- `search_text` uses literal matching (`--fixed-strings`, `--no-config`) with
+  the same bounded ripgrep/filesystem fallback budgets.
 - `planloop_context_get`, `planloop_runs_list`, `planloop_run_get`, and
   `planloop_review_packet_get` expose bounded local artifact projections.
 - `planloop_goal_state_get`, `planloop_project_state_get`,

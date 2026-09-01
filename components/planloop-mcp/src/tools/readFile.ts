@@ -1,6 +1,7 @@
 import * as z from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { PolicyContext } from "../policy.js";
+import { projectBoundedText } from "../boundedTextRead.js";
 import {
   PolicyError,
   createToolState,
@@ -27,6 +28,10 @@ const readFileInputSchema = z.object({
   repository_alias: z.string().optional(),
   relative_path: z.string(),
   source_scope: sourceScopeSchema.optional(),
+  start_line: z.number().int().positive().optional(),
+  max_lines: z.number().int().positive().optional(),
+  max_bytes: z.number().int().positive().optional(),
+  preview: z.boolean().optional(),
 }).strict();
 
 const readFileOutputSchema = z.object({
@@ -41,8 +46,21 @@ const readFileOutputSchema = z.object({
     path: z.string(),
     content: z.string(),
     byte_length: z.number(),
+    returned_byte_length: z.number(),
+    range: z.object({
+      requested_start_line: z.number().nullable(),
+      requested_max_lines: z.number().nullable(),
+      returned_start_line: z.number().nullable(),
+      returned_end_line: z.number().nullable(),
+    }).nullable(),
   }),
 });
+
+function assertOptionalPositiveInteger(value: unknown, name: string): asserts value is number | undefined {
+  if (value !== undefined && (!Number.isSafeInteger(value) || (value as number) <= 0)) {
+    throw new PolicyError("invalid_argument", `${name} must be a positive integer.`);
+  }
+}
 
 export function registerReadFileTool(server: McpServer, context: PolicyContext): void {
   server.registerTool(
@@ -52,11 +70,14 @@ export function registerReadFileTool(server: McpServer, context: PolicyContext):
       inputSchema: readFileInputSchema,
       outputSchema: readFileOutputSchema,
     },
-    async ({ repository_alias, relative_path, source_scope }) => {
+    async ({ repository_alias, relative_path, source_scope, start_line, max_lines, max_bytes, preview }) => {
       const state = createToolState();
       let sourceAuthority: SourceAuthorityEnvelope = sourceAuthorityError(context, source_scope);
 
       try {
+        assertOptionalPositiveInteger(start_line, "start_line");
+        assertOptionalPositiveInteger(max_lines, "max_lines");
+        assertOptionalPositiveInteger(max_bytes, "max_bytes");
         sourceAuthority = sourceAuthorityFor(context, { requestedScope: source_scope });
         assertSourceAvailable(sourceAuthority);
         if (sourceAuthority.resolution === "PARTIAL") {
@@ -83,11 +104,54 @@ export function registerReadFileTool(server: McpServer, context: PolicyContext):
         }
 
         const readResult = await readTextFile(context, resolved);
-        const content = truncateText(
-          readResult.content,
-          context.config.maxOutputBytes,
-          state,
-        );
+        const boundedRequest = start_line !== undefined || max_lines !== undefined || max_bytes !== undefined || preview === true;
+        let content = readResult.content;
+        let returnedByteLength = Buffer.byteLength(content, "utf8");
+        let range: {
+          requested_start_line: number | null;
+          requested_max_lines: number | null;
+          returned_start_line: number | null;
+          returned_end_line: number | null;
+        } | null = null;
+
+        if (boundedRequest) {
+          if (max_bytes !== undefined && max_bytes > context.config.maxOutputBytes) {
+            throw new PolicyError(
+              "max_bytes_exceeds_output_limit",
+              `max_bytes cannot exceed ${context.config.maxOutputBytes} bytes.`,
+            );
+          }
+          const effectiveMaxBytes = Math.min(
+            context.config.maxOutputBytes,
+            max_bytes ?? context.config.maxOutputBytes,
+            preview === true ? context.config.readPreviewBytes : context.config.maxOutputBytes,
+          );
+          const projection = projectBoundedText(readResult.content, {
+            startLine: start_line,
+            maxLines: max_lines,
+            maxBytes: effectiveMaxBytes,
+          });
+          content = projection.content;
+          returnedByteLength = projection.returnedByteLength;
+          range = projection.range
+            ? {
+                requested_start_line: projection.range.requestedStartLine,
+                requested_max_lines: projection.range.requestedMaxLines,
+                returned_start_line: projection.range.returnedStartLine,
+                returned_end_line: projection.range.returnedEndLine,
+              }
+            : null;
+          if (projection.truncated) {
+            state.truncated = true;
+            state.warnings.push({
+              code: "bounded_read_truncated",
+              message: `Read projection capped at ${effectiveMaxBytes} bytes or the requested line range.`,
+            });
+          }
+        } else {
+          content = truncateText(content, context.config.maxOutputBytes, state);
+          returnedByteLength = Buffer.byteLength(content, "utf8");
+        }
 
         const output: ToolEnvelope<FileReadRecord> = {
           tool: "read_file",
@@ -101,6 +165,8 @@ export function registerReadFileTool(server: McpServer, context: PolicyContext):
             path: formatScopedPath(context, resolved.alias, resolved.relativePath),
             content,
             byte_length: readResult.byteLength,
+            returned_byte_length: returnedByteLength,
+            range,
           },
         };
 
@@ -122,6 +188,8 @@ export function registerReadFileTool(server: McpServer, context: PolicyContext):
             path: relative_path || ".",
             content: "",
             byte_length: 0,
+            returned_byte_length: 0,
+            range: null,
           },
         };
 
