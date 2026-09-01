@@ -1154,27 +1154,24 @@ export function fillComposer(
     composer.focus();
     composer.setSelectionRange(start + prompt.length, start + prompt.length);
   } else if (composer.isContentEditable) {
-    const range = selection?.range;
-    let nextRange: Range;
-    if (range && composer.contains(range.commonAncestorContainer)) {
-      range.deleteContents();
-      const textNode = document.createTextNode(prompt);
-      range.insertNode(textNode);
-      range.setStartAfter(textNode);
-      range.collapse(true);
-      nextRange = range;
-    } else {
-      const textNode = document.createTextNode(prompt);
-      composer.append(textNode);
-      const appendRange = document.createRange();
-      appendRange.selectNodeContents(composer);
-      appendRange.collapse(false);
-      nextRange = appendRange;
-    }
+    const savedRange = selection?.range && composer.contains(selection.range.commonAncestorContainer)
+      ? selection.range.cloneRange()
+      : null;
+    const appendRange = document.createRange();
+    const nextRange = savedRange ?? (
+      appendRange.selectNodeContents(composer),
+      appendRange.collapse(false),
+      appendRange
+    );
+    // Keep quick-action insertion consistent with the clipboard path: a
+    // contenteditable cannot render newline characters in a plain TextNode as
+    // visible line breaks. The shared formatter preserves the prompt as text
+    // while materializing each newline as a safe <br>.
+    const finalRange = insertFormattedText(document, nextRange, prompt);
     composer.focus();
     const currentSelection = document.getSelection();
     currentSelection?.removeAllRanges();
-    currentSelection?.addRange(nextRange);
+    currentSelection?.addRange(finalRange);
   } else {
     return false;
   }

@@ -85,6 +85,25 @@ describe("quick action composer insertion", () => {
     expect(composer.textContent).toContain("第二行");
   });
 
+  it("fills contenteditable quick-action prompts with visible line breaks", () => {
+    const dom = createDom(`<main><div id="prompt-textarea" contenteditable="true"></div></main>`);
+    const composer = dom.window.document.querySelector<HTMLElement>("#prompt-textarea")!;
+    Object.defineProperty(composer, "isContentEditable", { value: true });
+    composer.focus();
+
+    const prompt = "第一段\n\n**第二段**：\n1. 第一項\n2. 第二項";
+    expect(fillComposer(dom.window.document, prompt)).toBe(true);
+    expect(composer.innerHTML).toBe("第一段<br><br>**第二段**：<br>1. 第一項<br>2. 第二項");
+    expect(composer.textContent).toContain("**第二段**：");
+    expect(composer.textContent).toContain("1. 第一項");
+    expect(composer.textContent).toContain("2. 第二項");
+
+    const selection = dom.window.document.getSelection();
+    expect(selection?.rangeCount).toBe(1);
+    expect(selection?.anchorNode).toBe(composer);
+    expect(selection?.anchorOffset).toBe(composer.childNodes.length);
+  });
+
   it("uses the host editing transaction when execCommand is available", () => {
     const dom = createDom(`<main><div id="prompt-textarea" contenteditable="true">原文</div></main>`);
     const composer = dom.window.document.querySelector<HTMLElement>("#prompt-textarea")!;
