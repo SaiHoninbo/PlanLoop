@@ -60,7 +60,7 @@ let clipboardTransactionBlockedUntil = 0;
 
 type RetryableNativeTextMutationKind = "TEXT" | "RICH" | "PASTED_TEXT_CARD";
 
-interface PendingNativePasteReceipt {
+interface PendingNativeTextSendReceipt {
   binding: ComposerActivationBinding;
   mutationKind: RetryableNativeTextMutationKind;
   indicator?: Element;
@@ -70,7 +70,7 @@ interface PendingNativePasteReceipt {
   expiresAt: number;
 }
 
-let pendingNativePasteReceipt: PendingNativePasteReceipt | null = null;
+let pendingNativeTextSendReceipt: PendingNativeTextSendReceipt | null = null;
 
 interface RichHandoffGuard {
   binding: ComposerAttachmentReceipt["binding"];
@@ -113,8 +113,8 @@ function clearRichHandoffGuard(): void {
   richHandoffGuard = null;
 }
 
-function clearPendingNativePasteReceipt(): void {
-  pendingNativePasteReceipt = null;
+function clearPendingNativeTextSendReceipt(): void {
+  pendingNativeTextSendReceipt = null;
 }
 
 function isRetryableNativeTextMutation(mutation: ClipboardHostMutation): mutation is ClipboardHostMutation & {
@@ -123,11 +123,11 @@ function isRetryableNativeTextMutation(mutation: ClipboardHostMutation): mutatio
   return mutation.kind === "TEXT" || mutation.kind === "RICH" || mutation.kind === "PASTED_TEXT_CARD";
 }
 
-function pendingNativePasteFor(
+function pendingNativeTextSendFor(
   document: Document,
   binding: ComposerActivationBinding,
-): PendingNativePasteReceipt | null {
-  const pending = pendingNativePasteReceipt;
+): PendingNativeTextSendReceipt | null {
+  const pending = pendingNativeTextSendReceipt;
   if (!pending) return null;
   const composer = binding.composer;
   const valueLength = "value" in composer && typeof composer.value === "string" ? composer.value.length : undefined;
@@ -141,7 +141,7 @@ function pendingNativePasteFor(
     || (pending.composerTextLength !== undefined && pending.composerTextLength !== textLength)
     || (pending.composerHtmlLength !== undefined && pending.composerHtmlLength !== htmlLength)
     || !isComposerActivationCurrent(document, pending.binding)) {
-    clearPendingNativePasteReceipt();
+    clearPendingNativeTextSendReceipt();
     return null;
   }
   return pending;
@@ -221,6 +221,11 @@ async function finishNativeMutation(
   nativeAttachmentObservation: NativeAttachmentObservation | null,
   options: ClipboardCommandOptions,
 ): Promise<QuickActionCommandResult> {
+  if (mutation.kind === "UNKNOWN_HOST_CARD") {
+    // Acceptance alone is not a classified text receipt. Never infer image
+    // semantics or permit a later send-only retry from a generic host shell.
+    return finishResult(options.diagnostics, { status: "BLOCKED", reason: "SEND_UNAVAILABLE" });
+  }
   if (mutation.kind === "UNKNOWN_ATTACHMENT") {
     // A generic host card is not proof of an image.  Fail closed rather than
     // entering the image upload readiness path on an ambiguous DOM marker.
@@ -251,7 +256,7 @@ async function finishNativeMutation(
     // The host has already committed the text/card. Keep a short in-memory
     // receipt so a later click can finish sending without replaying paste or
     // reading the clipboard again (which would duplicate a late card).
-    pendingNativePasteReceipt = {
+    pendingNativeTextSendReceipt = {
       binding,
       mutationKind: mutation.kind,
       ...(mutation.indicator ? { indicator: mutation.indicator } : {}),
@@ -286,15 +291,15 @@ async function finishNativeMutation(
   if (!sendTarget || !isComposerActivationCurrent(document, binding) || !submitNativeComposerTarget(document, sendTarget)) {
     return finishResult(options.diagnostics, { status: "BLOCKED", reason: "SEND_UNAVAILABLE" });
   }
-  clearPendingNativePasteReceipt();
+  clearPendingNativeTextSendReceipt();
   try { options.diagnostics?.record({ phase: "submit", at: Date.now() }); } catch { /* best effort */ }
   return finishResult(options.diagnostics, { status: "SENT" });
 }
 
 /**
  * Executes one clipboard transaction. The host-native route is attempted
- * first; only an observed mutation can short-circuit acquisition. Fallback
- * FAST_TEXT never waits on an attachment surface, while SAFE_RICH returns
+ * first; positive host evidence establishes acceptance, while acceptance
+ * uncertainty is fail-closed and never falls back. Fallback FAST_TEXT never waits on an attachment surface, while SAFE_RICH returns
  * after host file-input handoff for fill and keeps the existing
  * attachment/native-send readiness checks for send.
  */
@@ -316,12 +321,17 @@ export async function executeClipboardCommand(
   const binding = captureComposerActivationBinding(document, selection, options.expectedComposer);
   if (!binding) return finishResult(options.diagnostics, { status: "BLOCKED", reason: "COMPOSER_UNAVAILABLE" });
 
+  // A fill/new clipboard transaction must not inherit a send-only receipt
+  // created by an earlier native text transaction. Only an explicit send
+  // retry may consume that receipt.
+  if (mode !== "send") clearPendingNativeTextSendReceipt();
+
   // If the previous click was accepted by the host but its send target was
   // still unavailable, retry only the send phase. Never replay paste or read
   // the clipboard, which would duplicate a late pasted-text card. This safe
   // retry intentionally bypasses the normal short transaction dedupe window.
-  const pendingNativePaste = mode === "send" ? pendingNativePasteFor(document, binding) : null;
-  if (pendingNativePaste && !clipboardTransactionInFlight) {
+  const pendingNativeTextSend = mode === "send" ? pendingNativeTextSendFor(document, binding) : null;
+  if (pendingNativeTextSend && !clipboardTransactionInFlight) {
     clipboardTransactionInFlight = true;
     try {
       return finishNativeMutation(
@@ -329,7 +339,7 @@ export async function executeClipboardCommand(
         mode,
         signaledStreaming,
         binding,
-        { kind: pendingNativePaste.mutationKind },
+        { kind: pendingNativeTextSend.mutationKind },
         null,
         options,
       );
@@ -363,6 +373,14 @@ export async function executeClipboardCommand(
           nativeAttachmentObservation,
           options,
         );
+      }
+      if (nativeResult.acceptance !== "REJECTED") {
+        // execCommand(true), or a host acceptance event without a settled
+        // commit, is never permission to read or replay the clipboard.
+        return finishResult(options.diagnostics, {
+          status: "BLOCKED",
+          reason: "SEND_UNAVAILABLE",
+        });
       }
       if (!isComposerActivationCurrent(document, binding)) {
         return finishResult(options.diagnostics, { status: "BLOCKED", reason: "SEND_UNAVAILABLE" });
@@ -402,6 +420,32 @@ export async function executeClipboardCommand(
         eventAttachmentObservation,
         options,
       );
+    }
+    if (hostPasteResult.mutation
+      && (hostPasteResult.mutation.kind === "UNKNOWN_HOST_CARD" || hostPasteResult.mutation.kind === "UNKNOWN_ATTACHMENT")) {
+      return finishNativeMutation(
+        document,
+        mode,
+        signaledStreaming,
+        binding,
+        hostPasteResult.mutation,
+        eventAttachmentObservation,
+        options,
+      );
+    }
+    if (hostPasteResult.acceptance !== "REJECTED"
+      && hostPasteResult.mutation
+      && isRetryableNativeTextMutation(hostPasteResult.mutation)
+      && images.length > 0) {
+      // Mixed host paste may commit its text/card while ignoring the File
+      // item. Preserve that positive text receipt and continue through the
+      // bounded image handoff exactly once.
+      hostTextMutation = hostPasteResult.mutation;
+    } else if (hostPasteResult.acceptance !== "REJECTED") {
+      // An independently observed host acceptance without a classified
+      // mutation cannot justify a second custom paste.  This is especially
+      // important when the host commits its card asynchronously.
+      return finishResult(options.diagnostics, { status: "BLOCKED", reason: "SEND_UNAVAILABLE" });
     }
     // A host may accept the HTML/text part of a mixed paste event while
     // ignoring its File item. Keep the mutation (so we do not insert text a
@@ -502,4 +546,5 @@ export function resetClipboardCommandStateForTests(): void {
   clipboardTransactionInFlight = false;
   clipboardTransactionBlockedUntil = 0;
   clearRichHandoffGuard();
+  clearPendingNativeTextSendReceipt();
 }

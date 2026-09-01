@@ -32,6 +32,7 @@ export type ClipboardHostMutationKind =
   | "RICH"
   | "PASTED_TEXT_CARD"
   | "IMAGE_ATTACHMENT"
+  | "UNKNOWN_HOST_CARD"
   | "UNKNOWN_ATTACHMENT";
 
 /**
@@ -58,7 +59,25 @@ interface ClipboardHostMutationBaseline {
 
 export interface ClipboardNativePasteAttempt {
   commandAccepted: boolean;
+  /** Whether the host accepted the invocation, independent of commit timing. */
+  acceptance: ClipboardPasteAcceptance;
+  acceptanceReceipt?: NativePasteAcceptanceReceipt;
+  hostCommitReceipt?: HostCommitReceipt;
   mutation: ClipboardHostMutation | null;
+}
+
+export type ClipboardPasteAcceptance = "ACCEPTED" | "UNCERTAIN" | "REJECTED";
+
+export interface NativePasteAcceptanceReceipt {
+  binding: ComposerActivationBinding;
+  observedAt: number;
+  evidence: "event" | "mutation";
+}
+
+export interface HostCommitReceipt {
+  binding: ComposerActivationBinding;
+  observedAt: number;
+  mutation: ClipboardHostMutation;
 }
 
 export function isNativeClipboardPasteAvailable(document: Document): boolean {
@@ -374,6 +393,12 @@ function hostAttachmentRoot(element: Element): Element {
   ) ?? element;
 }
 
+function composerOwnsHostIndicator(composer: HTMLElement, indicator: Element): boolean {
+  if (composer.contains(indicator)) return true;
+  const boundary = composer.closest("form, [data-testid*='composer' i], [role='group'], [class*='composer' i]");
+  return boundary?.contains(indicator) === true;
+}
+
 function hasHostEvidence(element: Element, selector: string): boolean {
   return element.matches(selector)
     || Boolean(element.querySelector(selector))
@@ -383,7 +408,13 @@ function hasHostEvidence(element: Element, selector: string): boolean {
 function classifyHostIndicator(element: Element): ClipboardHostMutationKind {
   if (hasHostEvidence(element, HOST_IMAGE_EVIDENCE_SELECTOR)) return "IMAGE_ATTACHMENT";
   if (hasHostEvidence(element, HOST_TEXT_CARD_EVIDENCE_SELECTOR)) return "PASTED_TEXT_CARD";
-  return "UNKNOWN_ATTACHMENT";
+  if (hasHostEvidence(element, "[data-file-id], [data-file-type], [data-testid*='file-preview' i], [data-testid*='upload-preview' i], button[aria-label*='remove file' i], button[aria-label*='移除檔案']")) {
+    return "UNKNOWN_ATTACHMENT";
+  }
+  // A generic host shell is not evidence of either a file or an image. Keep
+  // this distinct from true unknown attachment semantics so callers can wait
+  // for positive text/image evidence without raising an image warning.
+  return "UNKNOWN_HOST_CARD";
 }
 
 export function captureClipboardHostMutationBaseline(
@@ -408,12 +439,32 @@ function detectClipboardHostMutation(
   if (!isComposerActivationCurrent(document, binding)) return null;
   const composer = baseline.composer;
   const currentIndicators = hostAttachmentIndicators(document);
-  const newIndicators = [...currentIndicators].filter(element => !baseline.indicators.has(element));
+  const newIndicators = [...currentIndicators]
+    .filter(element => !baseline.indicators.has(element))
+    .filter(element => composerOwnsHostIndicator(composer, element));
   if (newIndicators.length > 0) {
-    const indicator = hostAttachmentRoot(newIndicators[0]!);
-    const kind = classifyHostIndicator(indicator);
-    if (kind === "UNKNOWN_ATTACHMENT" && !allowUnknownAttachment) return null;
-    return { kind, indicator };
+    // Classify every newly-owned indicator before selecting a mutation.  A
+    // generic host shell can be inserted before the actual image/text card;
+    // choosing the first DOM match would therefore mask stronger evidence.
+    // Positive image/text evidence always wins, followed by a generic host
+    // card and finally true unknown attachment semantics.
+    const priority: Record<ClipboardHostMutationKind, number> = {
+      IMAGE_ATTACHMENT: 4,
+      PASTED_TEXT_CARD: 3,
+      TEXT: 3,
+      UNKNOWN_HOST_CARD: 2,
+      UNKNOWN_ATTACHMENT: 1,
+      RICH: 3,
+    };
+    const classified = newIndicators.map(element => {
+      const indicator = hostAttachmentRoot(element);
+      return { indicator, kind: classifyHostIndicator(indicator) };
+    });
+    const selected = classified
+      .filter(({ kind }) => allowUnknownAttachment || kind !== "UNKNOWN_ATTACHMENT")
+      .sort((left, right) => priority[right.kind] - priority[left.kind])[0];
+    if (!selected) return null;
+    return selected;
   }
   if (isTextComposer(composer)) {
     return composer.value !== baseline.value ? { kind: "TEXT" } : null;
@@ -519,6 +570,128 @@ function observeClipboardHostMutation(
   });
 }
 
+export const NATIVE_PASTE_CLASSIFICATION_TIMEOUT_MS = 2_000;
+
+interface NativeClipboardPasteObservation {
+  acceptance: ClipboardPasteAcceptance;
+  acceptanceReceipt?: NativePasteAcceptanceReceipt;
+  hostCommitReceipt?: HostCommitReceipt;
+  mutation: ClipboardHostMutation | null;
+}
+
+/**
+ * Observes the host acceptance and eventual commit of one native paste
+ * invocation.  A successful command with no evidence is intentionally kept
+ * UNCERTAIN until the bounded classification deadline; it is never treated
+ * as a rejection that would permit a second clipboard read/paste.
+ */
+function observeNativeClipboardPaste(
+  document: Document,
+  binding: ComposerActivationBinding,
+  baseline: ClipboardHostMutationBaseline,
+  timeoutMs: number,
+  commandAccepted: () => boolean | undefined,
+): Promise<NativeClipboardPasteObservation> {
+  const view = document.defaultView;
+  if (!view) return Promise.resolve({ acceptance: "REJECTED", mutation: null });
+  return new Promise(resolve => {
+    let settled = false;
+    let frame: number | null = null;
+    let timeout: number | null = null;
+    let eventReceipt = false;
+    let candidate: ClipboardHostMutation | null = null;
+    const Observer = view.MutationObserver;
+    const deadline = Date.now() + Math.max(1, timeoutMs, NATIVE_PASTE_CLASSIFICATION_TIMEOUT_MS);
+    let observer: MutationObserver | null = null;
+
+    const isPasteEvent = (event: Event): boolean => {
+      const target = event.target;
+      if (!(target instanceof Node)) return false;
+      if (!binding.composer.contains(target)) return false;
+      if (event.type === "paste") return true;
+      const inputType = "inputType" in event ? (event as InputEvent).inputType : "";
+      return inputType === "insertFromPaste";
+    };
+    const onPasteEvidence = (event: Event): void => {
+      if (isPasteEvent(event)) eventReceipt = true;
+    };
+    binding.composer.addEventListener("paste", onPasteEvidence, true);
+    binding.composer.addEventListener("beforeinput", onPasteEvidence, true);
+    binding.composer.addEventListener("input", onPasteEvidence, true);
+
+    const finish = (result: NativeClipboardPasteObservation): void => {
+      if (settled) return;
+      settled = true;
+      if (frame !== null) {
+        if (view.cancelAnimationFrame) view.cancelAnimationFrame(frame);
+        else view.clearTimeout(frame);
+      }
+      if (timeout !== null) view.clearTimeout(timeout);
+      observer?.disconnect();
+      binding.composer.removeEventListener("paste", onPasteEvidence, true);
+      binding.composer.removeEventListener("beforeinput", onPasteEvidence, true);
+      binding.composer.removeEventListener("input", onPasteEvidence, true);
+      resolve(result);
+    };
+    const check = (): void => {
+      frame = null;
+      if (settled) return;
+      const mutation = detectClipboardHostMutation(document, binding, baseline, true);
+      if (mutation) {
+        if (mutation.kind !== "UNKNOWN_HOST_CARD" && mutation.kind !== "UNKNOWN_ATTACHMENT") {
+          const observedAt = Date.now();
+          finish({
+            acceptance: "ACCEPTED",
+            acceptanceReceipt: { binding, observedAt, evidence: "mutation" },
+            hostCommitReceipt: { binding, observedAt, mutation },
+            mutation,
+          });
+          return;
+        }
+        candidate ??= mutation;
+      }
+      const commandState = commandAccepted();
+      // An explicitly rejected command with no positive evidence can proceed
+      // to the compatibility reader immediately. Do not charge the fallback
+      // path the native classification budget.
+      if (commandState === false && !eventReceipt && !candidate) {
+        finish({ acceptance: "REJECTED", mutation: null });
+        return;
+      }
+      if (Date.now() >= deadline) {
+        const observedAt = Date.now();
+        if (candidate) {
+          const hostCommitReceipt = candidate.kind === "TEXT"
+            || candidate.kind === "RICH"
+            || candidate.kind === "PASTED_TEXT_CARD"
+            || candidate.kind === "IMAGE_ATTACHMENT"
+            ? { binding, observedAt, mutation: candidate }
+            : undefined;
+          finish({
+            acceptance: "ACCEPTED",
+            acceptanceReceipt: { binding, observedAt, evidence: "mutation" },
+            ...(hostCommitReceipt ? { hostCommitReceipt } : {}),
+            mutation: candidate,
+          });
+        } else if (eventReceipt) {
+          finish({ acceptance: "ACCEPTED", acceptanceReceipt: { binding, observedAt, evidence: "event" }, mutation: null });
+        } else finish({ acceptance: commandState === true ? "UNCERTAIN" : "REJECTED", mutation: null });
+        return;
+      }
+      schedule();
+    };
+    const schedule = (): void => {
+      if (settled || frame !== null) return;
+      if (view.requestAnimationFrame) frame = view.requestAnimationFrame(check);
+      else frame = view.setTimeout(check, 16);
+    };
+    if (typeof Observer === "function") observer = new Observer(check);
+    observer?.observe(document, { subtree: true, childList: true, characterData: true, attributes: true });
+    timeout = view.setTimeout(check, Math.max(1, timeoutMs, NATIVE_PASTE_CLASSIFICATION_TIMEOUT_MS));
+    check();
+  });
+}
+
 /**
  * Attempts the browser's trusted paste command synchronously in the click
  * stack. The boolean returned by execCommand is not trusted; only an observed
@@ -537,27 +710,39 @@ export function attemptNativeClipboardPaste(
   }).execCommand;
   if (typeof execCommand !== "function") {
     recordClipboardDiagnostic(diagnostics, "native_probe", { durationMs: Date.now() - startedAt, resultCode: "UNAVAILABLE" });
-    return Promise.resolve({ commandAccepted: false, mutation: null });
+    return Promise.resolve({ commandAccepted: false, acceptance: "REJECTED", mutation: null });
   }
   const baseline = captureClipboardHostMutationBaseline(document, binding.composer);
   if (!restoreComposerSelectionForPaste(document, binding, selection)) {
     recordClipboardDiagnostic(diagnostics, "native_probe", { durationMs: Date.now() - startedAt, resultCode: "NOT_READY" });
-    return Promise.resolve({ commandAccepted: false, mutation: null });
+    return Promise.resolve({ commandAccepted: false, acceptance: "REJECTED", mutation: null });
   }
   let commandAccepted = false;
-  const observe = observeClipboardHostMutation(document, binding, baseline, timeoutMs);
+  let invocationComplete = false;
+  const observe = observeNativeClipboardPaste(
+    document,
+    binding,
+    baseline,
+    timeoutMs,
+    () => invocationComplete ? commandAccepted : undefined,
+  );
   try {
     commandAccepted = execCommand.call(document, "paste", false);
   } catch {
     commandAccepted = false;
   }
+  invocationComplete = true;
   recordClipboardDiagnostic(diagnostics, "native_probe", {
     durationMs: Date.now() - startedAt,
     resultCode: commandAccepted ? "COMMAND_ACCEPTED" : "COMMAND_UNAVAILABLE",
   });
-  return observe.then(mutation => {
-    if (mutation) recordClipboardDiagnostic(diagnostics, "host_mutation", { resultCode: mutation.kind });
-    return { commandAccepted, mutation };
+  return observe.then(result => {
+    recordClipboardDiagnostic(diagnostics, "native_probe", {
+      resultCode: `ACCEPTANCE_${result.acceptance}`,
+      evidence: result.acceptanceReceipt?.evidence ?? "none",
+    });
+    if (result.mutation) recordClipboardDiagnostic(diagnostics, "host_mutation", { resultCode: result.mutation.kind });
+    return { commandAccepted, ...result };
   });
 }
 
@@ -598,15 +783,38 @@ export function attemptClipboardPasteEvent(
   const ClipboardEventConstructor = view?.ClipboardEvent ?? globalThis.ClipboardEvent;
   if (typeof ClipboardEventConstructor !== "function") {
     recordClipboardDiagnostic(diagnostics, "host_paste_event", { durationMs: Date.now() - startedAt, resultCode: "UNAVAILABLE" });
-    return Promise.resolve({ commandAccepted: false, mutation: null });
+    return Promise.resolve({ commandAccepted: false, acceptance: "REJECTED", mutation: null });
   }
   const baseline = captureClipboardHostMutationBaseline(document, binding.composer);
   if (!restoreComposerSelectionForPaste(document, binding, selection)) {
-    return Promise.resolve({ commandAccepted: false, mutation: null });
+    return Promise.resolve({ commandAccepted: false, acceptance: "REJECTED", mutation: null });
   }
   const transfer = createClipboardTransfer(document, content);
-  if (!transfer) return Promise.resolve({ commandAccepted: false, mutation: null });
-  const observe = observeClipboardHostMutation(document, binding, baseline, timeoutMs);
+  if (!transfer) return Promise.resolve({ commandAccepted: false, acceptance: "REJECTED", mutation: null });
+  // Host listeners may commit a pasted card after React's first render. Keep
+  // this bounded classification window aligned with the native route so a
+  // late host commit cannot race a custom fallback and duplicate the paste.
+  const observe = observeClipboardHostMutation(
+    document,
+    binding,
+    baseline,
+    Math.max(timeoutMs, NATIVE_PASTE_CLASSIFICATION_TIMEOUT_MS),
+  );
+  let hostEventReceipt = false;
+  const onHostPasteEvidence = (event: Event): void => {
+    if (event.isTrusted !== true) return;
+    const target = event.target;
+    if (!(target instanceof Node) || !binding.composer.contains(target)) return;
+    if (event.type === "paste") {
+      hostEventReceipt = true;
+      return;
+    }
+    const inputType = "inputType" in event ? (event as InputEvent).inputType : "";
+    if (inputType === "insertFromPaste") hostEventReceipt = true;
+  };
+  binding.composer.addEventListener("paste", onHostPasteEvidence, true);
+  binding.composer.addEventListener("beforeinput", onHostPasteEvidence, true);
+  binding.composer.addEventListener("input", onHostPasteEvidence, true);
   let dispatched = false;
   try {
     let event: Event;
@@ -620,8 +828,40 @@ export function attemptClipboardPasteEvent(
     resultCode: dispatched ? "DISPATCHED" : "FAILED",
   });
   return observe.then(mutation => {
+    binding.composer.removeEventListener("paste", onHostPasteEvidence, true);
+    binding.composer.removeEventListener("beforeinput", onHostPasteEvidence, true);
+    binding.composer.removeEventListener("input", onHostPasteEvidence, true);
     if (mutation) recordClipboardDiagnostic(diagnostics, "host_mutation", { resultCode: mutation.kind });
-    return { commandAccepted: dispatched, mutation };
+    recordClipboardDiagnostic(diagnostics, "host_paste_event", {
+      resultCode: mutation || hostEventReceipt ? "ACCEPTED" : "REJECTED",
+      evidence: mutation ? "mutation" : hostEventReceipt ? "event" : "none",
+    });
+    const observedAt = Date.now();
+    const acceptance = mutation || hostEventReceipt ? "ACCEPTED" : "REJECTED";
+    const hostCommitReceipt = mutation
+      && mutation.kind !== "UNKNOWN_HOST_CARD"
+      && mutation.kind !== "UNKNOWN_ATTACHMENT"
+      ? { binding, observedAt, mutation }
+      : undefined;
+    return {
+      commandAccepted: dispatched,
+      // dispatchEvent's boolean only reports cancellation of our synthetic
+      // event; it is not host acceptance.  Without trusted event evidence or
+      // a positive host mutation this tier is rejected and may proceed to the
+      // bounded compatibility insertion.
+      acceptance,
+      ...(acceptance === "ACCEPTED"
+        ? {
+            acceptanceReceipt: {
+              binding,
+              observedAt,
+              evidence: mutation ? "mutation" as const : "event" as const,
+            },
+          }
+        : {}),
+      ...(hostCommitReceipt ? { hostCommitReceipt } : {}),
+      mutation,
+    };
   });
 }
 
