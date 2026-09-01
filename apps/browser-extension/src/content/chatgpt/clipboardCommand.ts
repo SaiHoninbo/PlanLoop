@@ -35,6 +35,11 @@ import {
 
 const CLIPBOARD_TRANSACTION_DEDUPE_MS = 750;
 const DEFAULT_RICH_HANDOFF_GUARD_TIMEOUT_MS = 15_000;
+// ChatGPT may keep its native send control disabled while a pasted-text card
+// is being committed.  This applies only after an observed host-native text
+// mutation; the custom fallback retains its shorter caller-configured wait.
+const NATIVE_TEXT_SEND_TIMEOUT_MS = 15_000;
+const NATIVE_TEXT_RECEIPT_TTL_MS = 30_000;
 // Custom insertion is intentionally bounded. Large payloads must be handled
 // by the host paste/card pipeline; silently inserting the full string would
 // recreate the 1.0.2 renderer freeze when the native route is unavailable.
@@ -52,6 +57,20 @@ const RICH_HANDOFF_INDICATOR_SELECTOR = [
 
 let clipboardTransactionInFlight = false;
 let clipboardTransactionBlockedUntil = 0;
+
+type RetryableNativeTextMutationKind = "TEXT" | "RICH" | "PASTED_TEXT_CARD";
+
+interface PendingNativePasteReceipt {
+  binding: ComposerActivationBinding;
+  mutationKind: RetryableNativeTextMutationKind;
+  indicator?: Element;
+  composerValueLength?: number;
+  composerTextLength?: number;
+  composerHtmlLength?: number;
+  expiresAt: number;
+}
+
+let pendingNativePasteReceipt: PendingNativePasteReceipt | null = null;
 
 interface RichHandoffGuard {
   binding: ComposerAttachmentReceipt["binding"];
@@ -92,6 +111,40 @@ function clipboardReadBlockReason(result: Extract<Awaited<ReturnType<typeof read
 
 function clearRichHandoffGuard(): void {
   richHandoffGuard = null;
+}
+
+function clearPendingNativePasteReceipt(): void {
+  pendingNativePasteReceipt = null;
+}
+
+function isRetryableNativeTextMutation(mutation: ClipboardHostMutation): mutation is ClipboardHostMutation & {
+  kind: RetryableNativeTextMutationKind;
+} {
+  return mutation.kind === "TEXT" || mutation.kind === "RICH" || mutation.kind === "PASTED_TEXT_CARD";
+}
+
+function pendingNativePasteFor(
+  document: Document,
+  binding: ComposerActivationBinding,
+): PendingNativePasteReceipt | null {
+  const pending = pendingNativePasteReceipt;
+  if (!pending) return null;
+  const composer = binding.composer;
+  const valueLength = "value" in composer && typeof composer.value === "string" ? composer.value.length : undefined;
+  const textLength = composer.textContent?.length;
+  const htmlLength = composer.isContentEditable ? composer.innerHTML.length : undefined;
+  if (Date.now() >= pending.expiresAt
+    || pending.binding.composer !== binding.composer
+    || pending.binding.routeIdentity !== binding.routeIdentity
+    || (pending.indicator !== undefined && !pending.indicator.isConnected)
+    || (pending.composerValueLength !== undefined && pending.composerValueLength !== valueLength)
+    || (pending.composerTextLength !== undefined && pending.composerTextLength !== textLength)
+    || (pending.composerHtmlLength !== undefined && pending.composerHtmlLength !== htmlLength)
+    || !isComposerActivationCurrent(document, pending.binding)) {
+    clearPendingNativePasteReceipt();
+    return null;
+  }
+  return pending;
 }
 
 function hasNewRichHandoffIndicator(guard: RichHandoffGuard): boolean {
@@ -168,7 +221,12 @@ async function finishNativeMutation(
   nativeAttachmentObservation: NativeAttachmentObservation | null,
   options: ClipboardCommandOptions,
 ): Promise<QuickActionCommandResult> {
-  if (mutation.kind === "ATTACHMENT") {
+  if (mutation.kind === "UNKNOWN_ATTACHMENT") {
+    // A generic host card is not proof of an image.  Fail closed rather than
+    // entering the image upload readiness path on an ambiguous DOM marker.
+    return finishResult(options.diagnostics, { status: "BLOCKED", reason: "ATTACHMENT_UNAVAILABLE" });
+  }
+  if (mutation.kind === "IMAGE_ATTACHMENT") {
     if (mode === "fill") {
       if (nativeAttachmentObservation) armNativeRichHandoffGuard(nativeAttachmentObservation, options.attachmentTimeoutMs);
       return finishResult(options.diagnostics, { status: "FILLED" });
@@ -189,10 +247,31 @@ async function finishNativeMutation(
     return finishResult(options.diagnostics, { status: "FILLED" });
   }
 
+  if (mode === "send" && isRetryableNativeTextMutation(mutation)) {
+    // The host has already committed the text/card. Keep a short in-memory
+    // receipt so a later click can finish sending without replaying paste or
+    // reading the clipboard again (which would duplicate a late card).
+    pendingNativePasteReceipt = {
+      binding,
+      mutationKind: mutation.kind,
+      ...(mutation.indicator ? { indicator: mutation.indicator } : {}),
+      ...("value" in binding.composer && typeof binding.composer.value === "string"
+        ? { composerValueLength: binding.composer.value.length }
+        : {}),
+      ...(binding.composer.textContent !== null ? { composerTextLength: binding.composer.textContent?.length ?? 0 } : {}),
+      ...(binding.composer.isContentEditable ? { composerHtmlLength: binding.composer.innerHTML.length } : {}),
+      expiresAt: Date.now() + NATIVE_TEXT_RECEIPT_TTL_MS,
+    };
+  }
+
   if (!isComposerActivationCurrent(document, binding)) {
     return finishResult(options.diagnostics, { status: "BLOCKED", reason: "SEND_UNAVAILABLE" });
   }
-  const sendTarget = await waitForNativeComposerSendTarget(document, binding.composer, options.sendTimeoutMs);
+  const sendTarget = await waitForNativeComposerSendTarget(
+    document,
+    binding.composer,
+    options.sendTimeoutMs ?? NATIVE_TEXT_SEND_TIMEOUT_MS,
+  );
   if (sendTarget) {
     try { options.diagnostics?.record({ phase: "native_send_ready", at: Date.now() }); } catch { /* best effort */ }
   }
@@ -207,6 +286,7 @@ async function finishNativeMutation(
   if (!sendTarget || !isComposerActivationCurrent(document, binding) || !submitNativeComposerTarget(document, sendTarget)) {
     return finishResult(options.diagnostics, { status: "BLOCKED", reason: "SEND_UNAVAILABLE" });
   }
+  clearPendingNativePasteReceipt();
   try { options.diagnostics?.record({ phase: "submit", at: Date.now() }); } catch { /* best effort */ }
   return finishResult(options.diagnostics, { status: "SENT" });
 }
@@ -233,11 +313,35 @@ export async function executeClipboardCommand(
   if (health.health !== "HEALTHY") return finishResult(options.diagnostics, { status: "BLOCKED", reason: "SELECTOR_UNHEALTHY" });
   if (mode === "send" && isStreaming(document, signaledStreaming)) return finishResult(options.diagnostics, { status: "BLOCKED", reason: "STREAMING" });
   if (mode === "send" && isCompositionActive(document)) return finishResult(options.diagnostics, { status: "BLOCKED", reason: "SEND_UNAVAILABLE" });
+  const binding = captureComposerActivationBinding(document, selection, options.expectedComposer);
+  if (!binding) return finishResult(options.diagnostics, { status: "BLOCKED", reason: "COMPOSER_UNAVAILABLE" });
+
+  // If the previous click was accepted by the host but its send target was
+  // still unavailable, retry only the send phase. Never replay paste or read
+  // the clipboard, which would duplicate a late pasted-text card. This safe
+  // retry intentionally bypasses the normal short transaction dedupe window.
+  const pendingNativePaste = mode === "send" ? pendingNativePasteFor(document, binding) : null;
+  if (pendingNativePaste && !clipboardTransactionInFlight) {
+    clipboardTransactionInFlight = true;
+    try {
+      return finishNativeMutation(
+        document,
+        mode,
+        signaledStreaming,
+        binding,
+        { kind: pendingNativePaste.mutationKind },
+        null,
+        options,
+      );
+    } finally {
+      clipboardTransactionInFlight = false;
+      clipboardTransactionBlockedUntil = Date.now() + CLIPBOARD_TRANSACTION_DEDUPE_MS;
+    }
+  }
+
   if (clipboardTransactionInFlight || Date.now() < clipboardTransactionBlockedUntil) {
     return finishResult(options.diagnostics, { status: "BLOCKED", reason: "SEND_UNAVAILABLE" });
   }
-  const binding = captureComposerActivationBinding(document, selection, options.expectedComposer);
-  if (!binding) return finishResult(options.diagnostics, { status: "BLOCKED", reason: "COMPOSER_UNAVAILABLE" });
 
   clipboardTransactionInFlight = true;
   try {
@@ -288,7 +392,7 @@ export async function executeClipboardCommand(
     );
     const hostPasteResult = await hostPasteAttempt;
     let hostTextMutation: ClipboardHostMutation | null = null;
-    if (hostPasteResult.mutation && (hostPasteResult.mutation.kind === "ATTACHMENT" || images.length === 0)) {
+    if (hostPasteResult.mutation && (hostPasteResult.mutation.kind === "IMAGE_ATTACHMENT" || images.length === 0)) {
       return finishNativeMutation(
         document,
         mode,

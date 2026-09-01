@@ -27,10 +27,25 @@ export interface ComposerPasteReceipt {
   composer: HTMLElement;
 }
 
-export type ClipboardHostMutationKind = "TEXT" | "RICH" | "ATTACHMENT";
+export type ClipboardHostMutationKind =
+  | "TEXT"
+  | "RICH"
+  | "PASTED_TEXT_CARD"
+  | "IMAGE_ATTACHMENT"
+  | "UNKNOWN_ATTACHMENT";
+
+/**
+ * The host can materialize a pasted-text card after React has committed its
+ * first render.  Keep the native probe bounded, but give that first commit
+ * enough time to arrive before falling back to a second paste route.
+ */
+export const NATIVE_PASTE_COMMIT_FENCE_MS = 750;
+export const HOST_PASTE_COMMIT_FENCE_MS = 750;
 
 export interface ClipboardHostMutation {
   kind: ClipboardHostMutationKind;
+  /** Host indicator observed for attachment/card mutations, when available. */
+  indicator?: Element;
 }
 
 interface ClipboardHostMutationBaseline {
@@ -316,6 +331,8 @@ const HOST_ATTACHMENT_INDICATOR_SELECTOR = [
   "[data-testid*='attachment' i]",
   "[data-testid*='file-preview' i]",
   "[data-testid*='upload-preview' i]",
+  "[data-testid*='pasted-text' i]",
+  "[data-testid*='text-attachment' i]",
   "img[src^='blob:']",
   "button[aria-label*='remove attachment' i]",
   "button[aria-label*='remove file' i]",
@@ -323,9 +340,50 @@ const HOST_ATTACHMENT_INDICATOR_SELECTOR = [
   "button[aria-label*='移除檔案']",
 ].join(",");
 
+// A generic attachment-like shell is not sufficient evidence of an image.
+// These selectors are intentionally content-specific so text cards do not
+// enter the image upload readiness path.
+const HOST_IMAGE_EVIDENCE_SELECTOR = [
+  "img[src^='blob:']",
+  "img[data-testid*='image' i]",
+  "[data-mime-type^='image/' i]",
+  "[data-content-type^='image/' i]",
+  "[data-file-type^='image/' i]",
+  "[data-type^='image/' i]",
+  "[data-testid*='image-attachment' i]",
+].join(",");
+const HOST_TEXT_CARD_EVIDENCE_SELECTOR = [
+  "[data-testid*='pasted-text' i]",
+  "[data-testid*='text-attachment' i]",
+  "[data-testid*='text-file' i]",
+  "[data-mime-type='text/plain' i]",
+  "[data-content-type='text/plain' i]",
+  "[data-file-type='text/plain' i]",
+  "[aria-label*='pasted text' i]",
+  "[aria-label*='貼上文字']",
+].join(",");
+
 function hostAttachmentIndicators(document: Document): ReadonlySet<Element> {
   return new Set([...document.querySelectorAll<Element>(HOST_ATTACHMENT_INDICATOR_SELECTOR)]
     .filter(element => !element.closest("[data-planloop-owned], [data-planloop-quick-actions='true']")));
+}
+
+function hostAttachmentRoot(element: Element): Element {
+  return element.closest(
+    "[data-attachment-id], [data-file-id], [data-testid*='attachment' i], [data-testid*='file-preview' i], [data-testid*='upload-preview' i], [data-testid*='pasted-text' i], [data-testid*='text-attachment' i]",
+  ) ?? element;
+}
+
+function hasHostEvidence(element: Element, selector: string): boolean {
+  return element.matches(selector)
+    || Boolean(element.querySelector(selector))
+    || Boolean(element.closest(selector));
+}
+
+function classifyHostIndicator(element: Element): ClipboardHostMutationKind {
+  if (hasHostEvidence(element, HOST_IMAGE_EVIDENCE_SELECTOR)) return "IMAGE_ATTACHMENT";
+  if (hasHostEvidence(element, HOST_TEXT_CARD_EVIDENCE_SELECTOR)) return "PASTED_TEXT_CARD";
+  return "UNKNOWN_ATTACHMENT";
 }
 
 export function captureClipboardHostMutationBaseline(
@@ -345,12 +403,17 @@ function detectClipboardHostMutation(
   document: Document,
   binding: ComposerActivationBinding,
   baseline: ClipboardHostMutationBaseline,
+  allowUnknownAttachment = false,
 ): ClipboardHostMutation | null {
   if (!isComposerActivationCurrent(document, binding)) return null;
   const composer = baseline.composer;
   const currentIndicators = hostAttachmentIndicators(document);
-  if ([...currentIndicators].some(element => !baseline.indicators.has(element))) {
-    return { kind: "ATTACHMENT" };
+  const newIndicators = [...currentIndicators].filter(element => !baseline.indicators.has(element));
+  if (newIndicators.length > 0) {
+    const indicator = hostAttachmentRoot(newIndicators[0]!);
+    const kind = classifyHostIndicator(indicator);
+    if (kind === "UNKNOWN_ATTACHMENT" && !allowUnknownAttachment) return null;
+    return { kind, indicator };
   }
   if (isTextComposer(composer)) {
     return composer.value !== baseline.value ? { kind: "TEXT" } : null;
@@ -448,7 +511,10 @@ function observeClipboardHostMutation(
     };
     if (typeof Observer === "function") observer = new Observer(check);
     observer?.observe(document, { subtree: true, childList: true, characterData: true, attributes: true });
-    timeout = view.setTimeout(() => finish(detectClipboardHostMutation(document, binding, baseline)), Math.max(1, timeoutMs));
+    timeout = view.setTimeout(
+      () => finish(detectClipboardHostMutation(document, binding, baseline, true)),
+      Math.max(1, timeoutMs),
+    );
     check();
   });
 }
@@ -463,7 +529,7 @@ export function attemptNativeClipboardPaste(
   binding: ComposerActivationBinding,
   selection: ComposerSelection | null,
   diagnostics?: ClipboardDiagnosticsSink,
-  timeoutMs = 120,
+  timeoutMs = NATIVE_PASTE_COMMIT_FENCE_MS,
 ): Promise<ClipboardNativePasteAttempt> {
   const startedAt = Date.now();
   const execCommand = (document as Document & {
@@ -525,7 +591,7 @@ export function attemptClipboardPasteEvent(
   selection: ComposerSelection | null,
   content: ClipboardContent,
   diagnostics?: ClipboardDiagnosticsSink,
-  timeoutMs = 160,
+  timeoutMs = HOST_PASTE_COMMIT_FENCE_MS,
 ): Promise<ClipboardNativePasteAttempt> {
   const startedAt = Date.now();
   const view = document.defaultView;
