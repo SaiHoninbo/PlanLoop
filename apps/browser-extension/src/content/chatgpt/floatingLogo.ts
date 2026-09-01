@@ -18,6 +18,11 @@ export interface FloatingLogoHandle {
   destroy(): void;
 }
 
+export interface FloatingLogoMenuContext {
+  menu: HTMLElement;
+  close: () => void;
+}
+
 const LOGO_SELECTOR = "[data-planloop-floating-logo]";
 const LOGO_SIZE = 42;
 const SAFE_MARGIN = 12;
@@ -57,7 +62,7 @@ function clampPosition(position: FloatingLogoPosition, width: number, height: nu
 
 export function createFloatingLogo(
   document: Document,
-  options: { onOpen: () => void; storage?: FloatingLogoStorage },
+  options: { onOpen: () => void; onMenu?: (context: FloatingLogoMenuContext) => void; storage?: FloatingLogoStorage },
 ): FloatingLogoHandle | null {
   if (!document.body || document.querySelector(LOGO_SELECTOR)) return null;
   const view = document.defaultView;
@@ -82,6 +87,9 @@ export function createFloatingLogo(
   let offsetY = 0;
   let pressAssetTimer: number | undefined;
   let pressFeedbackTimer: number | undefined;
+  let menu: HTMLElement | null = null;
+  let menuEscape: ((event: KeyboardEvent) => void) | null = null;
+  let menuOutside: ((event: MouseEvent) => void) | null = null;
 
   const setPanelOpen = (open: boolean): void => {
     button.dataset.planloopPanelOpen = String(open);
@@ -184,7 +192,39 @@ export function createFloatingLogo(
       suppressClick = false;
       return;
     }
-    options.onOpen();
+    if (!options.onMenu) {
+      options.onOpen();
+      return;
+    }
+    if (menu) {
+      menu.remove();
+      menu = null;
+      return;
+    }
+    menu = document.createElement("div");
+    menu.className = "planloop-floating-logo-menu";
+    menu.dataset.planloopOwned = "floating-logo-menu";
+    menu.setAttribute("role", "menu");
+    const close = (): void => {
+      menu?.remove();
+      menu = null;
+      if (menuEscape) document.removeEventListener("keydown", menuEscape, true);
+      if (menuOutside) document.removeEventListener("mousedown", menuOutside, true);
+      menuEscape = null;
+      menuOutside = null;
+    };
+    menuEscape = event => { if (event.key === "Escape") close(); };
+    menuOutside = event => {
+      if (menu && !menu.contains(event.target as Node) && event.target !== button) close();
+    };
+    document.addEventListener("keydown", menuEscape, true);
+    document.addEventListener("mousedown", menuOutside, true);
+    document.body.append(menu);
+    const rect = button.getBoundingClientRect();
+    menu.style.left = `${Math.max(8, rect.left - 180)}px`;
+    menu.style.top = `${Math.max(8, rect.top - 8)}px`;
+    options.onMenu({ menu, close });
+    menu.querySelector<HTMLElement>("button")?.focus();
   };
 
   button.addEventListener("pointerdown", start);
@@ -204,6 +244,12 @@ export function createFloatingLogo(
     element: button,
     setPanelOpen,
     destroy: () => {
+      if (menu) {
+        menu.remove();
+        menu = null;
+      }
+      if (menuEscape) document.removeEventListener("keydown", menuEscape, true);
+      if (menuOutside) document.removeEventListener("mousedown", menuOutside, true);
       clearPressFeedback();
       if (pointerId >= 0) button.releasePointerCapture?.(pointerId);
       button.remove();

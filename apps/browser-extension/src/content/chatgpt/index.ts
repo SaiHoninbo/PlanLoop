@@ -9,7 +9,7 @@ import { clearOptionalDiagnosticMarkerDetails, setDiagnosticMarker } from "./dia
 import { updateRestoreControlCount } from "./restoreControl.js";
 import { buildConversationNavigationIndex, type ConversationNavigationIndex } from "./navigationIndex.js";
 import { createConversationRail, type ConversationRailHandle } from "./conversationRail.js";
-import { createFloatingLogo, type FloatingLogoHandle } from "./floatingLogo.js";
+import { createFloatingLogo, type FloatingLogoHandle, type FloatingLogoMenuContext } from "./floatingLogo.js";
 import { createRouteObserver } from "./routeObserver.js";
 import {
   shouldProcessStreamingMutation,
@@ -54,6 +54,8 @@ import {
   type BenchmarkPhase,
 } from "./benchmarkInstrumentation.js";
 import { captureSelectedContext } from "./selectedContextCapture.js";
+import { createDiscussionBridge, observeCausalAssistant, observeExactUserReceipt } from "./discussionBridge.js";
+import { isDiscussionRuntimeMessage } from "../../shared/discussionProtocol.js";
 
 const lifecycle = new ConversationLifecycle();
 const NAVIGATION_REFRESH_INTERVAL_MS = 160;
@@ -266,6 +268,7 @@ function createContentRuntimeId(): string {
 }
 
 const contentRuntimeId = createContentRuntimeId();
+const discussionBridge = createDiscussionBridge(document, contentRuntimeId);
 
 function currentPerformanceSnapshot(streaming: boolean): PerformanceSnapshotPayload | null {
   if (!panelOpen) return null;
@@ -312,13 +315,25 @@ function publishPerformanceSnapshot(streaming: boolean, immediate = false): void
   }, Math.max(0, 1000 - (now - lastPerformanceSentAt)));
 }
 
-function sendRuntimeMessage(message: RuntimeMessage): void {
+function sendRuntimeMessage(message: RuntimeMessage): Promise<unknown> {
   try {
-    if (typeof chrome === "undefined" || !chrome.runtime?.sendMessage) return;
-    void chrome.runtime.sendMessage(message).catch(() => undefined);
+    if (typeof chrome === "undefined" || !chrome.runtime?.sendMessage) return Promise.resolve(undefined);
+    return chrome.runtime.sendMessage(message).catch(() => undefined);
   } catch {
     // The page can outlive a reloaded extension context. Ignore stale sends.
+    return Promise.resolve(undefined);
   }
+}
+
+/** Discussion receipt mutations require an explicit background acknowledgement.
+ * A missing/negative response is a fail-closed stop: the content runtime must
+ * not continue waiting for an assistant that the state machine rejected, and
+ * it must never attempt a compensating submit. */
+async function sendDiscussionReceipt(message: RuntimeMessage): Promise<boolean> {
+  const response = await sendRuntimeMessage(message);
+  return Boolean(response && typeof response === "object"
+    && (response as { type?: unknown }).type === "DISCUSSION_OPERATION_RESULT"
+    && (response as { ok?: unknown }).ok === true);
 }
 
 function setPanelLifecycleState(next: PanelLifecycleState): void {
@@ -556,6 +571,28 @@ function showFailOpenStatus(): void {
   if (failOpenStatusShown) return;
   failOpenStatusShown = true;
   showTransientStatus("PlanLoop 暫時無法確認 ChatGPT 對話結構，因此沒有隱藏任何內容。你仍可正常使用 ChatGPT；稍後重新整理即可再試。");
+}
+
+function populateFloatingLogoMenu({ menu, close }: FloatingLogoMenuContext): void {
+  const actions: Array<{ label: string; message: RuntimeMessage }> = [
+    { label: "開啟 PlanLoop 面板", message: { type: "OPEN_SIDE_PANEL_REQUEST", action: "panel" } },
+    // Discussion mutations remain panel-owned.  The action discriminator lets
+    // the panel focus the requested flow without allowing the launcher to
+    // mutate windows or discussion state directly.
+    { label: "雙視窗自動討論", message: { type: "OPEN_SIDE_PANEL_REQUEST", action: "two-window-discussion" } },
+    { label: "最近討論", message: { type: "OPEN_SIDE_PANEL_REQUEST", action: "recent-discussions" } },
+  ];
+  for (const action of actions) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.setAttribute("role", "menuitem");
+    button.textContent = action.label;
+    button.addEventListener("click", () => {
+      close();
+      void sendRuntimeRequest(action.message);
+    });
+    menu.append(button);
+  }
 }
 
 function updateVisibleRestoreCount(): void {
@@ -855,6 +892,7 @@ function ensureFloatingLogo(): void {
         onOpen: () => {
           void requestPanelToggle();
         },
+        onMenu: populateFloatingLogoMenu,
       });
     } catch {
       // The content page may still be alive while its extension context is gone.
@@ -1335,8 +1373,183 @@ function navigateToMessage(messageId: string): boolean {
   return true;
 }
 
+const discussionRelaysBeingReconciled = new Set<string>();
+const discussionRelayContexts = new Map<string, {
+  sessionId: string;
+  sessionGeneration: number;
+  operationId: string;
+  destinationSide: "A" | "B";
+  destinationRoute: string;
+  contentRuntimeId: string;
+  bindingGeneration: number;
+  baselineOrdinal: number;
+  finalPayloadHash?: string;
+  responseDeadlineAt: number;
+}>();
+
+async function reconcileDiscussionRelayReceipts(
+  sessionId: string,
+  sessionGeneration: number,
+  operationId: string,
+  relayId: string,
+  destinationSide: "A" | "B",
+  contentRuntimeId: string,
+  bindingGeneration: number,
+  baselineOrdinal: number,
+  finalPayloadHash: string | undefined,
+  responseDeadlineAt: number,
+): Promise<void> {
+  if (discussionRelaysBeingReconciled.has(relayId)) return;
+  discussionRelaysBeingReconciled.add(relayId);
+  try {
+    let receipt: Awaited<ReturnType<typeof observeExactUserReceipt>> = null;
+    for (let attempt = 0; attempt < 1500 && !receipt && Date.now() < responseDeadlineAt; attempt += 1) {
+      receipt = await observeExactUserReceipt(document, relayId, baselineOrdinal, finalPayloadHash);
+      if (!receipt) await new Promise<void>(resolve => window.setTimeout(resolve, 200));
+    }
+    if (!receipt) {
+      await sendRuntimeMessage({ type: "DISCUSSION_PAUSE", sessionId, sessionGeneration, operationId, reason: Date.now() >= responseDeadlineAt ? "PAUSED_RESPONSE_TIMEOUT" : "PAUSED_USER_RECEIPT_UNPROVEN" });
+      return;
+    }
+    // A provisional B runtime can observe the marker before ChatGPT finishes
+    // promoting `/` to `/c/...`. Retain the receipt in memory and wait for the
+    // verified route before emitting it; otherwise background would reject the
+    // receipt and this one-shot reconciliation would strand the relay.
+    let currentProbe = discussionBridge.probe();
+    const promotionWaitDeadline = Math.min(responseDeadlineAt, Date.now() + 10_000);
+    while (destinationSide === "B" && currentProbe.route === "/" && Date.now() < promotionWaitDeadline) {
+      await new Promise<void>(resolve => window.setTimeout(resolve, 100));
+      currentProbe = discussionBridge.probe();
+    }
+    if (destinationSide === "B" && !currentProbe.verifiedRoute) {
+      await sendRuntimeMessage({ type: "DISCUSSION_PAUSE", sessionId, sessionGeneration, operationId, reason: "PAUSED_USER_RECEIPT_UNPROVEN" });
+      return;
+    }
+    const userReceiptAccepted = await sendDiscussionReceipt({ type: "DISCUSSION_USER_RECEIPT", sessionId, sessionGeneration, operationId, relayId, destinationSide, route: currentProbe.route, contentRuntimeId: currentProbe.contentRuntimeId, bindingGeneration, messageId: receipt.messageId, ordinal: receipt.ordinal, markerPresent: receipt.markerPresent, payloadSignatureCompatible: receipt.payloadSignatureCompatible });
+    if (!userReceiptAccepted) return;
+    const startedAt = Date.now();
+    let assistant: Awaited<ReturnType<typeof observeCausalAssistant>> = null;
+    for (let attempt = 0; attempt < 1500 && !assistant && Date.now() < responseDeadlineAt; attempt += 1) {
+      const candidate = await observeCausalAssistant(document, relayId, receipt.ordinal, startedAt);
+      if (candidate?.tooLarge) {
+        await sendRuntimeMessage({ type: "DISCUSSION_PAUSE", sessionId, sessionGeneration, operationId, reason: "PAUSED_RESPONSE_TOO_LARGE" });
+        return;
+      }
+      if (candidate?.unsupportedContent) {
+        await sendRuntimeMessage({ type: "DISCUSSION_PAUSE", sessionId, sessionGeneration, operationId, reason: "PAUSED_UNSUPPORTED_RESPONSE_CONTENT" });
+        return;
+      }
+      if (candidate && candidate.quietWindowMs >= 600) assistant = candidate;
+      else await new Promise<void>(resolve => window.setTimeout(resolve, 200));
+    }
+    if (assistant) {
+      const assistantProbe = discussionBridge.probe();
+      if (destinationSide === "B" && !assistantProbe.verifiedRoute) {
+        await sendRuntimeMessage({ type: "DISCUSSION_PAUSE", sessionId, sessionGeneration, operationId, reason: "PAUSED_USER_RECEIPT_UNPROVEN" });
+        return;
+      }
+      await sendDiscussionReceipt({ type: "DISCUSSION_ASSISTANT_RECEIPT", sessionId, sessionGeneration, operationId, relayId, destinationSide, route: assistantProbe.route, contentRuntimeId: assistantProbe.contentRuntimeId, bindingGeneration, messageId: assistant.messageId, ordinal: assistant.ordinal, streaming: assistant.streaming, quietWindowMs: assistant.quietWindowMs, interveningUserMessage: assistant.interveningUserMessage });
+    }
+    else await sendRuntimeMessage({ type: "DISCUSSION_PAUSE", sessionId, sessionGeneration, operationId, reason: "PAUSED_RESPONSE_TIMEOUT" });
+  } finally {
+    discussionRelaysBeingReconciled.delete(relayId);
+  }
+}
+
 if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
-  chrome.runtime.onMessage.addListener((message: RuntimeMessage, _sender, sendResponse) => {
+  chrome.runtime.onMessage.addListener((message: RuntimeMessage, sender, sendResponse) => {
+    if (typeof message.type === "string" && message.type.startsWith("DISCUSSION_")) {
+      if (!isDiscussionRuntimeMessage(message) || sender.id !== chrome.runtime.id || sender.tab !== undefined) {
+        sendResponse({ type: "DISCUSSION_OPERATION_RESULT", ok: false, code: "UNTRUSTED_SENDER", message: "不受信任的 discussion runtime message。" });
+        return false;
+      }
+    }
+    if (message.type === "DISCUSSION_CONTENT_PROBE") {
+      void Promise.all([discussionBridge.latestAssistant(message.sourceMessageId), Promise.resolve(discussionBridge.baseline())]).then(([assistant, baseline]) => {
+        const probe = discussionBridge.probe();
+        sendResponse({ type: "DISCUSSION_CONTENT_PROBE_RESULT", sessionId: message.sessionId, sessionGeneration: message.sessionGeneration, operationId: message.operationId, bindingGeneration: message.bindingGeneration, probe, assistant, baseline });
+      });
+      return true;
+    }
+    if (message.type === "DISCUSSION_CONTENT_REPROBE") {
+      // Restricted promotion probes are read-only; the bridge exposes no
+      // mutation through this path.
+      void (async () => {
+        const probe = discussionBridge.reprobe(message.restricted === true);
+        const baseline = discussionBridge.baseline();
+        const receipt = message.restricted === true && message.relayId !== undefined && message.baselineOrdinal !== undefined
+          ? await discussionBridge.observeUserReceipt(message.relayId, message.baselineOrdinal, message.finalPayloadHash, message.inclusiveReceipt === true)
+          : null;
+        sendResponse({ type: "DISCUSSION_CONTENT_REPROBE_RESULT", sessionId: message.sessionId, sessionGeneration: message.sessionGeneration, operationId: message.operationId, bindingGeneration: message.bindingGeneration, probe, baseline, receipt });
+      })();
+      return true;
+    }
+    if (message.type === "DISCUSSION_ASSISTANT_PROBE") {
+      void discussionBridge.observeAssistantReceipt(message.relayId, message.userOrdinal, message.startedAt).then(observation => {
+        const probe = discussionBridge.probe();
+        sendResponse({ sessionId: message.sessionId, sessionGeneration: message.sessionGeneration, operationId: message.operationId, relayId: message.relayId, route: probe.route, contentRuntimeId: probe.contentRuntimeId, bindingGeneration: message.bindingGeneration, ...(observation ?? { messageId: "", ordinal: -1, streaming: true, quietWindowMs: 0, interveningUserMessage: false }) });
+      });
+      return true;
+    }
+    if (message.type === "DISCUSSION_SUBMIT_ACK") {
+      const backgroundSender = sender.id === chrome.runtime.id
+        && sender.tab === undefined
+        && (sender.url === undefined || sender.url === chrome.runtime.getURL("background.js"));
+      const pending = discussionRelayContexts.get(message.relayId);
+      const currentProbe = discussionBridge.probe();
+      if (!backgroundSender || !pending || pending.sessionId !== message.sessionId || pending.sessionGeneration !== message.sessionGeneration
+        || pending.operationId !== message.operationId || pending.bindingGeneration !== message.destinationBindingGeneration
+        || pending.destinationRoute !== currentProbe.route || pending.contentRuntimeId !== currentProbe.contentRuntimeId) {
+        sendResponse({ type: "DISCUSSION_OPERATION_RESULT", ok: false, code: "STALE_SUBMIT_ACK", message: "submit acknowledgement 不符合目前 relay。" });
+        return false;
+      }
+      discussionRelayContexts.delete(message.relayId);
+      void reconcileDiscussionRelayReceipts(
+        pending.sessionId, pending.sessionGeneration, pending.operationId, message.relayId,
+        pending.destinationSide, pending.contentRuntimeId, pending.bindingGeneration,
+        pending.baselineOrdinal, pending.finalPayloadHash,
+        pending.responseDeadlineAt,
+      );
+      sendResponse({ ok: true });
+      return false;
+    }
+    if (message.type === "DISCUSSION_RELAY_SUBMIT") {
+      // A relay mutation is a background-only capability.  Side Panel is the
+      // only other extension page that can reach this listener, so reject it
+      // explicitly rather than treating every extension-page sender as the
+      // service worker.
+      const backgroundSender = sender.id === chrome.runtime.id
+        && sender.tab === undefined
+        && (sender.url === undefined || sender.url === chrome.runtime.getURL("background.js"));
+      if (!backgroundSender) {
+        sendResponse({ type: "DISCUSSION_RELAY_SUBMIT_RESULT", sessionId: message.sessionId, sessionGeneration: message.sessionGeneration, operationId: message.operationId, relayId: message.relayId, accepted: false });
+        return false;
+      }
+      const currentProbe = discussionBridge.probe();
+      if (message.responseDeadlineAt <= Date.now()
+        || message.destinationRoute !== currentProbe.route
+        || message.destinationContentRuntimeId !== currentProbe.contentRuntimeId
+        || message.baselineUserOrdinal !== discussionBridge.baseline().lastUserMessageOrdinal) {
+        sendResponse({ type: "DISCUSSION_RELAY_SUBMIT_RESULT", sessionId: message.sessionId, sessionGeneration: message.sessionGeneration, operationId: message.operationId, relayId: message.relayId, accepted: false });
+        return false;
+      }
+      const baselineOrdinal = message.baselineUserOrdinal;
+      void discussionBridge.submit(message.envelope, undefined, message.responseDeadlineAt).then(accepted => {
+        if (accepted) discussionRelayContexts.set(message.relayId, {
+          sessionId: message.sessionId, sessionGeneration: message.sessionGeneration, operationId: message.operationId,
+          destinationSide: message.destinationSide, destinationRoute: message.destinationRoute, contentRuntimeId: discussionBridge.probe().contentRuntimeId,
+          bindingGeneration: message.destinationBindingGenerationAtSubmit, baselineOrdinal, finalPayloadHash: message.finalPayloadHash, responseDeadlineAt: message.responseDeadlineAt,
+        });
+        // Install the receipt-reconciliation context before acknowledging the
+        // submit.  The background can deliver DISCUSSION_SUBMIT_ACK as soon as
+        // sendResponse resolves; publishing the ACK first creates a race in
+        // which the content listener rejects its own valid acknowledgement.
+        sendResponse({ type: "DISCUSSION_RELAY_SUBMIT_RESULT", sessionId: message.sessionId, sessionGeneration: message.sessionGeneration, operationId: message.operationId, relayId: message.relayId, accepted });
+      }).catch(() => {
+        sendResponse({ type: "DISCUSSION_RELAY_SUBMIT_RESULT", sessionId: message.sessionId, sessionGeneration: message.sessionGeneration, operationId: message.operationId, relayId: message.relayId, accepted: false });
+      });
+      return true;
+    }
     if (message.type === "PANEL_REQUEST_SNAPSHOT" || message.type === "PANEL_REQUESTED_RESYNC") {
       const health = inspectSelectorHealth(document);
       publishNavigationSnapshot(true, health);

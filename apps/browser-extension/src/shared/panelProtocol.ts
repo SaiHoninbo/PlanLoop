@@ -7,6 +7,7 @@ import type {
   WorkflowStatusCardDraft,
   WorkflowStatusCardPatch,
 } from "./workflowStatus.js";
+import type { DiscussionRuntimeMessage } from "./discussionProtocol.js";
 
 export interface PanelContext {
   tabId: number;
@@ -214,6 +215,7 @@ export function isWorkflowStatusStateMessage(value: unknown): value is WorkflowS
 }
 
 export type RuntimeMessage =
+  | DiscussionRuntimeMessage
   | { type: "CLIPBOARD_PERMISSION_STATE_REQUEST" }
   | { type: "CLIPBOARD_PERMISSION_STATE_RESULT"; granted: boolean }
   | {
@@ -273,7 +275,8 @@ export type RuntimeMessage =
   | { type: "WORKFLOW_STATUS_DELETE"; cardId: string }
   | { type: "WORKFLOW_STATUS_CLEAR_ALL" }
   | WorkflowStatusStateMessage
-  | { type: "OPEN_SIDE_PANEL_REQUEST" }
+  | { type: "OPEN_SIDE_PANEL_REQUEST"; action?: "panel" | "two-window-discussion" | "recent-discussions" }
+  | { type: "PANEL_ACTION"; action: "panel" | "two-window-discussion" | "recent-discussions" }
   | { type: "PANEL_VISIBILITY_CHANGED"; tabId: number; open: boolean; generation: number }
   | { type: "PANEL_CONTEXT"; context: PanelContext }
   | { type: "PANEL_CONTEXT_CHANGED"; context: PanelContext }

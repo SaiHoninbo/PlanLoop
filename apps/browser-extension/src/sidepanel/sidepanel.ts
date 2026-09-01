@@ -1,6 +1,8 @@
 import "./sidepanel.css";
 import { applySnapshotEvent, createEmptySnapshotState, type SnapshotState } from "../shared/snapshotProtocol.js";
 import type { PanelContext, PanelSnapshot, PanelPortMessage, PerformanceSnapshot, RuntimeMessage } from "../shared/panelProtocol.js";
+import { createDiscussionId, isDiscussionState, isVerifiedDiscussionRoute } from "../shared/discussionProtocol.js";
+import type { DiscussionState } from "../shared/discussionProtocol.js";
 import { createChromeLocalSettingsStorage, loadSharedSettings, saveSharedSettings } from "../shared/settingsStorage.js";
 import { createSettingsDefaults } from "../shared/settingsDefaults.js";
 import { applyPerformanceProfileToForm, markPerformanceProfileCustom, renderSettingsDrawer, readSettingsDrawer } from "../ui/settingsFormController.js";
@@ -8,6 +10,7 @@ import { renderQuickActionEditors, readQuickActionEditors } from "../ui/settings
 import { applyQuickActionTemplatePack, DEFAULT_QUICK_ACTION_TEMPLATE_PACK_ID, getQuickActionTemplatePack, QUICK_ACTION_TEMPLATE_PACKS } from "../shared/quickActionTemplatePacks.js";
 import { createQuickActionId } from "../shared/quickActions.js";
 import { MAX_PINNED_MESSAGES, normalizePinnedAssistantMessages } from "../shared/quickActions.js";
+import { listRecentDiscussionTemplates, rememberDiscussionTemplate } from "../shared/discussionCatalog.js";
 import { EXTENSION_SETTING_KEYS } from "../shared/settingsSchema.js";
 import type { ExtensionSettings } from "../shared/settingsSchema.js";
 import type { PerformanceProfile } from "../shared/performanceProfiles.js";
@@ -112,6 +115,8 @@ const nodeByKey = new Map<string, PanelSnapshot["nodes"][number]>();
 const DISTANCE_CLASSES = ["distance-0", "distance-1", "distance-2", "distance-3", "distance-4", "distance-5", "distance-6", "distance-7", "distance-far"] as const;
 let autoFollow = true;
 let autoFollowResumeHandle: number | null = null;
+let discussionStateView: DiscussionState | null = null;
+let discussionControls: HTMLElement | null = null;
 type PerformanceMetricKey =
   | "profile"
   | "messageCount"
@@ -312,6 +317,10 @@ function recoverPanelPortOnResume(): void {
 }
 
 function send(message: RuntimeMessage): Promise<unknown> {
+  // Discussion validators intentionally reject unknown fields. The legacy
+  // panel envelope carries windowId, but discussion requests are already
+  // session-bound and must not receive that extra field.
+  if (message.type.startsWith("DISCUSSION_")) return chrome.runtime.sendMessage(message).catch(() => undefined);
   return panelWindowIdPromise.then(windowId => chrome.runtime.sendMessage(
     typeof windowId === "number" ? { ...message, windowId } : message,
   )).catch(() => undefined);
@@ -359,6 +368,7 @@ function setContext(next: PanelContext): boolean {
     : next.syncState === "loading"
       ? "正在同步目前 ChatGPT 對話…"
       : "目前對話";
+  renderDiscussionControls();
   if (changed) {
     clearConversationState();
     clearPerformanceState();
@@ -614,6 +624,15 @@ function applySnapshot(snapshot: PanelSnapshot): boolean {
   return true;
 }
 
+function applyPanelAction(panelAction: unknown): void {
+  if (panelAction !== "two-window-discussion" && panelAction !== "recent-discussions") return;
+  initializeDiscussionControls();
+  discussionControls?.scrollIntoView({ block: "start", behavior: "smooth" });
+  if (panelAction === "recent-discussions") {
+    discussionControls?.querySelector<HTMLSelectElement>("[data-discussion-recent]")?.focus();
+  }
+}
+
 function applyPanelResponse(response: unknown): void {
   if (!response || typeof response !== "object") return;
   const result = response as { context?: PanelContext; snapshot?: PanelSnapshot };
@@ -623,6 +642,8 @@ function applyPanelResponse(response: unknown): void {
   const performanceSnapshot = (result as { performanceSnapshot?: PerformanceSnapshot | null }).performanceSnapshot;
   if (performanceSnapshot) renderPerformanceSnapshot(performanceSnapshot);
   else if ("performanceSnapshot" in result) clearPerformanceState();
+  const panelAction = (result as { panelAction?: unknown }).panelAction;
+  applyPanelAction(panelAction);
 }
 
 function requestSnapshot(): void {
@@ -1109,6 +1130,31 @@ settingsForm.addEventListener("input", queueSettingsAutoSave);
 settingsForm.addEventListener("change", queueSettingsAutoSave);
 
 function handlePanelRuntimeMessage(message: RuntimeMessage): void {
+  if (message.type === "PANEL_ACTION") {
+    applyPanelAction(message.action);
+    return;
+  }
+  if (message.type === "DISCUSSION_STATE_UPDATE") {
+    if (!isDiscussionState(message.state)) return;
+    const previousDiscussionState = discussionStateView;
+    discussionStateView = message.state;
+    renderDiscussionControls();
+    if (message.state.b && isVerifiedDiscussionRoute(message.state.b.route)
+      && (!previousDiscussionState?.b || previousDiscussionState.b.route !== message.state.b.route
+        || previousDiscussionState.b.contentRuntimeId !== message.state.b.contentRuntimeId)) {
+      const storage = {
+        get: (keys: string[]) => chrome.storage.local.get(keys) as Promise<Record<string, unknown>>,
+        set: (values: Record<string, unknown>) => chrome.storage.local.set(values),
+      };
+      void rememberDiscussionTemplate(storage, {
+        id: `template-${message.state.b.contentRuntimeId}`,
+        route: message.state.b.route,
+        tabHint: message.state.b.tabId,
+        updatedAt: Date.now(),
+      }).catch(() => undefined);
+    }
+    return;
+  }
   if (message.type === "PANEL_CONTEXT" || message.type === "PANEL_CONTEXT_CHANGED") {
     const changed = setContext(message.context);
     if (changed) {
@@ -1159,10 +1205,154 @@ function handlePanelRuntimeMessage(message: RuntimeMessage): void {
   }
 }
 
+function renderDiscussionControls(): void {
+  if (!discussionControls) return;
+  const state = discussionStateView;
+  const phase = discussionControls.querySelector<HTMLElement>("[data-discussion-phase]");
+  const generations = discussionControls.querySelector<HTMLElement>("[data-discussion-generations]");
+  const round = discussionControls.querySelector<HTMLElement>("[data-discussion-round]");
+  const bindings = discussionControls.querySelector<HTMLElement>("[data-discussion-bindings]");
+  const relay = discussionControls.querySelector<HTMLElement>("[data-discussion-relay]");
+  const deadline = discussionControls.querySelector<HTMLElement>("[data-discussion-deadline]");
+  const pause = discussionControls.querySelector<HTMLElement>("[data-discussion-pause]");
+  const layout = discussionControls.querySelector<HTMLElement>("[data-discussion-layout]");
+  const aRoute = discussionControls.querySelector<HTMLInputElement>("[data-discussion-a-route]");
+  if (phase) phase.textContent = state?.phase ?? "尚未建立 session";
+  if (generations) generations.textContent = state ? `session ${state.sessionGeneration} · A ${state.a?.bindingGeneration ?? "—"} · B ${state.b?.bindingGeneration ?? "—"}` : "—";
+  if (round) round.textContent = state ? `${state.round}/${state.maxRounds}` : "—";
+  if (bindings) bindings.textContent = state
+    ? `A ${state.a?.route ?? "—"} · ${state.a?.contentRuntimeId ?? "—"} | B ${state.b?.route ?? "—"} · ${state.b?.contentRuntimeId ?? "—"}`
+    : "—";
+  if (relay) relay.textContent = state ? `${state.relayId ?? "—"} · ${state.submitCommit?.point ?? "—"}` : "—";
+  if (deadline) deadline.textContent = state?.responseDeadlineAt ? new Date(state.responseDeadlineAt).toLocaleTimeString() : "—";
+  if (pause) pause.textContent = state?.pauseReason ?? "—";
+  if (layout) layout.textContent = state?.layoutSnapshot ? "snapshot ready" : "manual assist / no snapshot";
+  if (aRoute) aRoute.value = state?.a?.route ?? context?.conversationKey ?? "";
+  const sessionId = state?.sessionId;
+  for (const button of discussionControls.querySelectorAll<HTMLButtonElement>("button[data-discussion-command]")) {
+    const command = button.dataset.discussionCommand;
+    button.disabled = command !== "new" && !sessionId;
+  }
+}
+
+function initializeDiscussionControls(): void {
+  if (discussionControls || !conversationPanel) return;
+  const section = document.createElement("section");
+  section.className = "discussion-panel-section";
+  section.innerHTML = `
+    <div class="section-heading"><h2>雙視窗自動討論</h2><span class="count-badge" data-discussion-phase>尚未建立 session</span></div>
+    <p class="section-note">候選功能只在目前瀏覽器 session 執行；不會自動恢復或重送。</p>
+    <div class="discussion-meta"><span>round <strong data-discussion-round>—</strong></span><span data-discussion-generations>—</span></div>
+    <div class="discussion-runtime-status">bindings: <span data-discussion-bindings>—</span><br>relay: <span data-discussion-relay>—</span><br>deadline: <span data-discussion-deadline>—</span><br>pause: <span data-discussion-pause>—</span><br>layout: <span data-discussion-layout>—</span><br>formal release: 1.0.7 · candidate: isolated 1.1.0</div>
+    <div class="discussion-fields">
+      <label>A <input data-discussion-a-route readonly placeholder="目前對話"></label>
+      <label>最近討論 <select data-discussion-recent><option value="">選擇已驗證對話…</option></select></label>
+      <label>B tab ID <input data-discussion-b-tab type="number" min="0" inputmode="numeric"></label>
+      <label>B route <input data-discussion-b-route placeholder="/c/..."></label>
+      <label>B runtime ID <input data-discussion-b-runtime placeholder="content runtime"></label>
+      <label>max rounds <input data-discussion-rounds type="number" min="1" max="20" value="6"></label>
+    </div>
+    <div class="discussion-actions">
+      <button type="button" class="secondary" data-discussion-command="new">建立 session</button>
+      <button type="button" class="secondary" data-discussion-command="select-a">鎖定 A</button>
+      <button type="button" class="secondary" data-discussion-command="select-b">鎖定 B</button>
+      <button type="button" class="secondary" data-discussion-command="layout">配置視窗</button>
+      <button type="button" data-discussion-command="start">START</button>
+      <button type="button" class="secondary" data-discussion-command="pause">PAUSE</button>
+      <button type="button" class="secondary" data-discussion-command="resume">RESUME</button>
+      <button type="button" class="secondary" data-discussion-command="next-round">下一回合</button>
+      <button type="button" class="secondary" data-discussion-command="stop">STOP</button>
+      <button type="button" class="secondary" data-discussion-command="restore">還原 layout</button>
+    </div>`;
+  const aRoute = section.querySelector<HTMLInputElement>("[data-discussion-a-route]");
+  const recentSelect = section.querySelector<HTMLSelectElement>("[data-discussion-recent]");
+  const bRoute = section.querySelector<HTMLInputElement>("[data-discussion-b-route]");
+  const bTab = section.querySelector<HTMLInputElement>("[data-discussion-b-tab]");
+  void listRecentDiscussionTemplates({ get: keys => chrome.storage.local.get(keys) as Promise<Record<string, unknown>>, set: values => chrome.storage.local.set(values) }).then(templates => {
+    if (!recentSelect) return;
+    for (const template of templates) {
+      const option = document.createElement("option");
+      option.value = template.id;
+      option.textContent = template.title ? `${template.title} · ${template.route}` : template.route;
+      option.dataset.route = template.route;
+      if (template.tabHint !== undefined) option.dataset.tabHint = String(template.tabHint);
+      recentSelect.append(option);
+    }
+  }).catch(() => undefined);
+  recentSelect?.addEventListener("change", () => {
+    const option = recentSelect.selectedOptions[0];
+    if (!option) return;
+    if (bRoute && option.dataset.route) bRoute.value = option.dataset.route;
+    if (bTab && option.dataset.tabHint) bTab.value = option.dataset.tabHint;
+  });
+  if (aRoute && context?.conversationKey) aRoute.value = context.conversationKey;
+  section.addEventListener("click", event => {
+    const button = (event.target as HTMLElement).closest<HTMLButtonElement>("button[data-discussion-command]");
+    if (!button) return;
+    const state = discussionStateView;
+    const command = button.dataset.discussionCommand;
+    if (command === "new") {
+      void send({ type: "DISCUSSION_NEW_SESSION", maxRounds: Number(section.querySelector<HTMLInputElement>("[data-discussion-rounds]")?.value ?? 6) }).then(response => {
+        if (isDiscussionOperationResult(response) && response.ok) { discussionStateView = response.state; renderDiscussionControls(); }
+      });
+      return;
+    }
+    if (!state) return;
+    const common = { sessionId: state.sessionId, sessionGeneration: state.sessionGeneration } as const;
+    if (command === "select-a" && context && context.tabId >= 0 && context.conversationKey) {
+      if (!context.contentRuntimeId) return;
+      void send({ ...common, type: "DISCUSSION_SELECT_A", operationId: createDiscussionId("operation"), binding: { tabId: context.tabId, route: context.conversationKey, contentRuntimeId: context.contentRuntimeId, bindingGeneration: 0 } });
+    } else if (command === "select-b") {
+      const tabId = Number(section.querySelector<HTMLInputElement>("[data-discussion-b-tab]")?.value);
+      const route = section.querySelector<HTMLInputElement>("[data-discussion-b-route]")?.value.trim() ?? "";
+      const runtimeId = section.querySelector<HTMLInputElement>("[data-discussion-b-runtime]")?.value.trim() ?? "";
+      const operationId = createDiscussionId("operation");
+      if (Number.isSafeInteger(tabId) && tabId >= 0 && runtimeId.length > 0) {
+        void send({ ...common, type: "DISCUSSION_SELECT_B", operationId, binding: { tabId, route, contentRuntimeId: runtimeId, bindingGeneration: 0 } });
+      } else if (isVerifiedDiscussionRoute(route)) {
+        const selectedRecentOption = recentSelect?.selectedOptions[0];
+        const tabHint = selectedRecentOption?.dataset.tabHint;
+        const parsedTabHint = tabHint === undefined ? undefined : Number(tabHint);
+        void send({
+          ...common,
+          type: "DISCUSSION_SELECT_B_ROUTE",
+          operationId,
+          route,
+          ...(selectedRecentOption?.value ? { catalogId: selectedRecentOption.value } : {}),
+          ...(typeof parsedTabHint === "number" && Number.isSafeInteger(parsedTabHint) && parsedTabHint >= 0 ? { tabHint: parsedTabHint } : {}),
+        });
+      }
+    } else if (command === "layout" && state.a && (state.b || state.bRouteCandidate)) void send({ ...common, type: "DISCUSSION_LAYOUT_REQUEST", aBindingGeneration: state.a.bindingGeneration, bBindingGeneration: state.b?.bindingGeneration ?? 0 });
+    else if (command === "start") void send({ ...common, type: "DISCUSSION_START" });
+    else if (command === "pause") void send({ ...common, type: "DISCUSSION_PAUSE", reason: "user" });
+    else if (command === "resume") void send({ ...common, type: "DISCUSSION_RESUME", operationId: createDiscussionId("operation") });
+    else if (command === "next-round" && state.a && state.b) void send({ ...common, type: "DISCUSSION_NEXT_ROUND", aBindingGeneration: state.a.bindingGeneration, bBindingGeneration: state.b.bindingGeneration });
+    else if (command === "stop") void send({ ...common, type: "DISCUSSION_STOP" });
+    else if (command === "restore" && state.a && state.b) void send({ ...common, type: "DISCUSSION_RESTORE_ORIGINAL_LAYOUT", aBindingGeneration: state.a.bindingGeneration, bBindingGeneration: state.b.bindingGeneration });
+  });
+  conversationPanel.prepend(section);
+  discussionControls = section;
+  void send({ type: "DISCUSSION_STATE_REQUEST" }).then(response => {
+    if (isDiscussionStateResponse(response)) { discussionStateView = response.state; renderDiscussionControls(); }
+  });
+  renderDiscussionControls();
+}
+
+function isDiscussionStateResponse(value: unknown): value is { type: "DISCUSSION_STATE_RESPONSE"; state: DiscussionState | null } {
+  return Boolean(value && typeof value === "object" && (value as { type?: unknown }).type === "DISCUSSION_STATE_RESPONSE"
+    && ((value as { state?: unknown }).state === null || isDiscussionState((value as { state?: unknown }).state)));
+}
+
+function isDiscussionOperationResult(value: unknown): value is { type: "DISCUSSION_OPERATION_RESULT"; ok: boolean; state: DiscussionState } {
+  return Boolean(value && typeof value === "object" && (value as { type?: unknown }).type === "DISCUSSION_OPERATION_RESULT"
+    && (value as { ok?: unknown }).ok === true && isDiscussionState((value as { state?: unknown }).state));
+}
+
 chrome.runtime.onMessage.addListener(message => {
   if (panelPort && panelReadyGeneration === panelConnectionGeneration) handlePanelRuntimeMessage(message);
 });
 connectPanelPort();
+initializeDiscussionControls();
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible") recoverPanelPortOnResume();
 });

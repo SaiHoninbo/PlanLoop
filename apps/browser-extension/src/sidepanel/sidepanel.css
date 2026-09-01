@@ -277,6 +277,16 @@ input[type="checkbox"] { width: 19px; height: 19px; margin: 1px 0 0; accent-colo
 .workflow-card-form-actions { display: flex; gap: 8px; }
 .workflow-card-form-actions button { flex: 1; }
 
+.discussion-panel-section { flex: 0 0 auto; margin: 0 0 12px; padding: 13px; border: 1px solid color-mix(in srgb, var(--accent) 24%, var(--border)); border-radius: 14px; background: color-mix(in srgb, var(--accent) 5%, var(--card-bg)); }
+.discussion-panel-section .section-note { margin: -2px 0 10px; }
+.discussion-meta { display: flex; justify-content: space-between; gap: 8px; margin-bottom: 9px; color: var(--muted); font-size: 11px; }
+.discussion-runtime-status { margin: 0 0 10px; padding: 8px; border: 1px dashed var(--border-strong); border-radius: 8px; color: #52617d; font: 10px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; overflow-wrap: anywhere; }
+.discussion-fields { display: grid; gap: 7px; margin-bottom: 10px; }
+.discussion-fields label { display: grid; grid-template-columns: 88px minmax(0, 1fr); align-items: center; gap: 7px; color: #52617d; font-size: 11px; font-weight: 750; }
+.discussion-fields input { min-width: 0; padding: 6px 7px; border: 1px solid var(--border); border-radius: 7px; color: var(--ink); background: var(--card-bg); font-size: 11px; }
+.discussion-actions { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+.discussion-actions button { min-width: 0; padding: 7px 5px; font-size: 10px; }
+
 @media (prefers-reduced-motion: reduce) {
   .node-button { transition: none; }
   .performance-status-card, .performance-status-card.updated, .performance-status-metric.changed, .performance-status-metric[data-performance-metric="streaming"].live .performance-live-dot, .performance-status-card::before, .node-button.active::before { animation: none; transform: none; }

@@ -8,7 +8,7 @@ const ARTIFACTS = path.join(ROOT, "artifacts");
 const packageJson = JSON.parse(await fs.readFile(path.join(ROOT, "package.json"), "utf8")) as { version: string };
 const RELEASE_VERSION = packageJson.version;
 const BROWSERS = ["chrome", "edge"] as const;
-const EXPECTED_FILES = ["background.js", "content.js", "icon128.png", "icon16.png", "icon48.png", "manifest.json", "offscreen.html", "offscreen.js", "shared-quickActions.js", "sidepanel.css", "sidepanel.html", "sidepanel.js"];
+const EXPECTED_FILES = ["background.js", "content.js", "icon128.png", "icon16.png", "icon48.png", "manifest.json", "offscreen.html", "offscreen.js", "shared-discussionProtocol.js", "sidepanel.css", "sidepanel.html", "sidepanel.js"];
 
 function fail(message: string): never { throw new Error(message); }
 
