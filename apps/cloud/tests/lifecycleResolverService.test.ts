@@ -72,7 +72,7 @@ function fixture() {
   const genesisBootstrap: any = { id: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee", guardId: genesisGuard.id, operationId: genesisGuard.operationId, organizationId: ids.organizationId, workspaceId: ids.workspaceId, repositoryId: ids.repositoryId, sessionId: ids.sessionId, sessionActiveGoalRef: goal.planloopGoalRef, deviceId: ids.deviceId, membershipId: ids.membershipId, actorUserId: ids.actorUserId, goalId: ids.goalId, goalVersionId: ids.goalVersionId, goalVersion: 1, goalContractDigest: goalVersion.contractDigest, goalRepoBindingId: ids.bindingId, authorityRevision: 1, canonicalRemoteIdentity: repository.normalizedRemoteIdentity, branch: repository.defaultBranch, inheritedHead: binding.inheritedHead, inheritedStatusDigest: binding.inheritedStatusDigest, providerGoalId: null, providerThreadId: null, providerThreadBindingId: null, providerAttestationId: null, providerEvidenceDigest: null, status: "ACTIVE", createdAt: new Date(now - 1_900) };
   const genesisAuditEvent: any = { id: "ffffffff-ffff-4fff-8fff-ffffffffffff", genesisId: genesisBootstrap.id, guardId: genesisGuard.id, operationId: genesisGuard.operationId, organizationId: ids.organizationId, workspaceId: ids.workspaceId, actorUserId: ids.actorUserId, action: "GENESIS_ADMITTED", requestDigest: genesisGuard.requestDigest, payloadDigest: createHash("sha256").update("genesis-payload").digest("hex"), auditDigest: createHash("sha256").update("genesis-audit").digest("hex") };
   const assignment: any = { membershipId: ids.membershipId, repositoryId: ids.repositoryId, workspaceId: ids.workspaceId };
-  const state: any = { organization, workspace, membership, device, repository, location, session, goal, goalVersion, binding, assignment, genesisGuard, genesisBootstrap, genesisAuditEvent, threads: [], attestations: [], nonces: [], audits: [], queries: [], failAttestationCreate: false };
+  const state: any = { organization, workspace, membership, device, repository, location, session, goal, goalVersion, binding, bindings: [binding], readonlyCapabilities: [{ id: "cap-fixture", sessionId: ids.sessionId, revokedAt: null }], assignment, genesisGuard, genesisBootstrap, genesisAuditEvent, threads: [], attestations: [], nonces: [], audits: [], queries: [], failAttestationCreate: false };
 
   const tx: any = {
     $queryRaw: async (strings: TemplateStringsArray) => { state.queries.push(strings[0]); return []; },
@@ -91,8 +91,21 @@ function fixture() {
     goalVersion: { findUnique: async () => state.goalVersion },
     goalRepoBinding: {
       findFirst: async () => state.binding,
-      findUnique: async () => state.binding,
+      findUnique: async ({ where }: any) => state.bindings.find((row: any) => row.id === where.id) ?? null,
+      create: async ({ data }: any) => { const row = { ...data }; state.bindings.push(row); state.binding = row; return row; },
       update: async ({ data }: any) => { Object.assign(state.binding, data); return state.binding; },
+    },
+    readonlyCapability: {
+      updateMany: async ({ where, data }: any) => {
+        let count = 0;
+        for (const capability of state.readonlyCapabilities) {
+          if (capability.sessionId === where.sessionId && capability.revokedAt === null && data.revokedAt) {
+            capability.revokedAt = data.revokedAt;
+            count += 1;
+          }
+        }
+        return { count };
+      },
     },
     genesisBootstrap: { findFirst: async () => state.genesisBootstrap },
     genesisGuard: { findUnique: async () => state.genesisGuard },
@@ -119,9 +132,12 @@ function fixture() {
   const prisma: any = {
     state,
     $transaction: async (callback: any) => {
-      const snapshot = JSON.parse(JSON.stringify({ goal: state.goal, session: state.session, binding: state.binding, threads: state.threads, attestations: state.attestations, nonces: state.nonces, audits: state.audits }));
+      const snapshot = JSON.parse(JSON.stringify({ goal: state.goal, session: state.session, bindings: state.bindings, binding: state.binding, readonlyCapabilities: state.readonlyCapabilities, threads: state.threads, attestations: state.attestations, nonces: state.nonces, audits: state.audits }));
       try { return await callback(tx); } catch (error) {
-        Object.assign(state.goal, snapshot.goal); Object.assign(state.session, snapshot.session); Object.assign(state.binding, snapshot.binding);
+        Object.assign(state.goal, snapshot.goal); Object.assign(state.session, snapshot.session);
+        state.bindings.splice(0, state.bindings.length, ...snapshot.bindings);
+        state.binding = state.bindings.find((row: any) => row.id === snapshot.binding.id) ?? state.bindings[0];
+        state.readonlyCapabilities.splice(0, state.readonlyCapabilities.length, ...snapshot.readonlyCapabilities);
         for (const key of ["threads", "attestations", "nonces", "audits"]) { state[key].splice(0, state[key].length, ...snapshot[key]); }
         throw error;
       }
@@ -177,6 +193,8 @@ describe("Lifecycle resolver provider adoption", () => {
     expect(state.goal.planloopGoalRef).toBe("planloop-goal-legacy-ref");
     expect(state.session.authorityRevision).toBe(1);
     expect(state.binding.authorityRevision).toBe(1);
+    expect(state.bindings).toHaveLength(1);
+    expect(state.readonlyCapabilities[0].revokedAt).toBeNull();
     expect(state.threads).toHaveLength(0);
     expect(state.attestations).toHaveLength(0);
     expect(state.audits).toHaveLength(0);
@@ -304,14 +322,19 @@ describe("Generic provider Goal adoption", () => {
 
   it("adopts an existing Genesis placeholder without lifecycle candidate assumptions", async () => {
     const { prisma, state, input } = genericInput();
+    const predecessor = { ...state.binding };
     const result = await adoptGenericProviderGoal(prisma, ids.actorUserId, input);
     expect(result.classification).toBe("PROVIDER_GOAL_GENERIC_ADOPTED");
     expect(state.goal.codexGoalId).toBe(input.providerGoalId);
     expect(state.goal.planloopGoalRef).toBeNull();
     expect(state.session.activeGoalRef).toBe(input.providerGoalId);
     expect(state.session.authorityRevision).toBe(2);
+    expect(state.bindings).toHaveLength(2);
+    expect(state.bindings[0]).toEqual(predecessor);
     expect(state.binding.legacyActiveGoalRef).toBe(input.providerGoalId);
     expect(state.binding.authorityRevision).toBe(2);
+    expect(state.session.currentGoalRepoBindingId).toBe(state.binding.id);
+    expect(state.readonlyCapabilities[0].revokedAt).toEqual(expect.any(Date));
     expect(state.threads).toHaveLength(1);
     expect(state.attestations).toHaveLength(1);
     const replay = await adoptGenericProviderGoal(prisma, ids.actorUserId, input);
@@ -347,6 +370,8 @@ describe("Generic provider Goal adoption", () => {
     expect(state.goal.planloopGoalRef).toBe("planloop-goal-legacy-ref");
     expect(state.session.authorityRevision).toBe(1);
     expect(state.binding.authorityRevision).toBe(1);
+    expect(state.bindings).toHaveLength(1);
+    expect(state.readonlyCapabilities[0].revokedAt).toBeNull();
     expect(state.threads).toHaveLength(0);
     expect(state.attestations).toHaveLength(0);
     expect(state.audits).toHaveLength(0);

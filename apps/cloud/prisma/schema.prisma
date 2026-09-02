@@ -467,7 +467,6 @@ model GoalRepoBinding {
   genesisBootstraps GenesisBootstrap[]
   @@unique([id, organizationId, workspaceId])
   @@unique([id, organizationId, workspaceId, goalId, goalVersionId, goalVersion, sessionId, repositoryId, canonicalRemoteIdentity, branch, inheritedHead, inheritedStatusDigest, authorityRevision], map: "GoalRepoBinding_attestation_identity_key")
-  @@unique([goalVersionId])
   @@index([sessionId, boundAt])
   @@index([workspaceId, sessionId, boundAt])
 }

@@ -89,6 +89,7 @@ export interface GenericProviderGoalAdoptionReadback {
   goalId: string;
   goalVersionId: string;
   goalVersion: number;
+  predecessorGoalRepoBindingId: string;
   goalRepoBindingId: string;
   providerThreadBindingId: string;
   sessionId: string;
@@ -347,6 +348,7 @@ function replayReadback(
 
 function genericReadback(
   row: any,
+  predecessorGoalRepoBindingId: string,
   classification: "PROVIDER_GOAL_GENERIC_ADOPTED" = "PROVIDER_GOAL_GENERIC_ADOPTED",
 ): GenericProviderGoalAdoptionReadback {
   const attestation = parseProviderGoalBindingAttestationReadback({
@@ -395,6 +397,7 @@ function genericReadback(
     goalId: row.goalId,
     goalVersionId: row.goalVersionId,
     goalVersion: row.goalVersion,
+    predecessorGoalRepoBindingId,
     goalRepoBindingId: row.goalRepoBindingId,
     providerThreadBindingId: row.providerThreadBindingId,
     sessionId: row.sessionId,
@@ -407,12 +410,14 @@ function genericReadback(
 
 function genericReadbackFromAttestation(
   attestation: ProviderGoalBindingAttestationReadback,
+  predecessorGoalRepoBindingId: string,
 ): GenericProviderGoalAdoptionReadback {
   return {
     classification: "PROVIDER_GOAL_GENERIC_ADOPTED",
     goalId: attestation.attestation.goalId,
     goalVersionId: attestation.attestation.goalVersionId,
     goalVersion: attestation.attestation.goalVersion,
+    predecessorGoalRepoBindingId,
     goalRepoBindingId: attestation.attestation.goalRepoBindingId,
     providerThreadBindingId: attestation.attestation.providerThreadBindingId,
     sessionId: attestation.attestation.sessionId,
@@ -470,6 +475,12 @@ async function adoptOnTransaction(
   const adoptedCandidate = initialGoal
     ? null
     : await tx.goal.findUnique({ where: { codexGoalId: providerGoalId } });
+  // Keep the same lock order as provider attestation and generic adoption:
+  // organization, workspace, membership, then ControlSession. The historical
+  // path used the reverse order, which could deadlock a concurrent adoption.
+  await tx.$queryRaw`SELECT "id" FROM "Membership" WHERE "id" = ${membershipId}::uuid AND "workspaceId" = ${workspaceId}::uuid FOR UPDATE`;
+  const membership = await tx.membership.findUnique({ where: { id_workspaceId: { id: membershipId, workspaceId } } });
+  assertActorMembership(membership, actorUserId, workspaceId);
   await tx.$queryRaw`SELECT "id" FROM "ControlSession" WHERE "id" = ${sessionId}::uuid AND "organizationId" = ${organizationId}::uuid AND "workspaceId" = ${workspaceId}::uuid FOR UPDATE`;
   const session = await tx.controlSession.findUnique({ where: { id: sessionId } });
   if (!session || session.organizationId !== organizationId || session.workspaceId !== workspaceId || session.status !== "ACTIVE") {
@@ -479,9 +490,6 @@ async function adoptOnTransaction(
     fail("STALE_AUTHORITY_REVISION", "the current session authority does not match the adoption request", 409);
   }
 
-  await tx.$queryRaw`SELECT "id" FROM "Membership" WHERE "id" = ${membershipId}::uuid AND "workspaceId" = ${workspaceId}::uuid FOR UPDATE`;
-  const membership = await tx.membership.findUnique({ where: { id_workspaceId: { id: membershipId, workspaceId } } });
-  assertActorMembership(membership, actorUserId, workspaceId);
   const device = await tx.device.findUnique({ where: { id: deviceId } });
   if (!device || device.organizationId !== organizationId || device.workspaceId !== workspaceId || device.membershipId !== membershipId || device.status !== "ACTIVE" || !device.desktopLeaseExpiresAt || new Date(device.desktopLeaseExpiresAt).getTime() <= now) {
     fail("DESKTOP_LEASE_REQUIRED", "an active device lease is required", 409);
@@ -679,7 +687,10 @@ export async function adoptProviderGoal(
       return await (prisma as Db).$transaction((tx: Tx) => adoptOnTransaction(tx, normalizedActor, input), { isolationLevel: "Serializable" });
     } catch (error) {
       const code = (error as { code?: unknown } | null)?.code;
-      if ((code !== "P2002" && code !== "P2034") || attempt === 2) throw error;
+      if (code !== "P2002" && code !== "P2034") throw error;
+      if (attempt === 2) {
+        throw new CloudDomainError("LIFECYCLE_RESOLVER_CONCURRENCY_CONFLICT", "provider Goal adoption could not be serialized", 409);
+      }
     }
   }
   throw new CloudDomainError("LIFECYCLE_RESOLVER_CONCURRENCY_CONFLICT", "provider Goal adoption could not be serialized", 409);
@@ -751,6 +762,12 @@ async function adoptGenericOnTransaction(
   }, providerAttestationRequest);
 
   await lockScope(tx, organizationId, workspaceId);
+  // Keep the same lock order as the attestation boundary (organization,
+  // workspace, membership, session, then repository/Goal authority). This
+  // prevents the adoption path from deadlocking a concurrent attestation.
+  await tx.$queryRaw`SELECT "id" FROM "Membership" WHERE "id" = ${membershipId}::uuid AND "workspaceId" = ${workspaceId}::uuid FOR UPDATE`;
+  const membership = await tx.membership.findUnique({ where: { id_workspaceId: { id: membershipId, workspaceId } } });
+  assertActorMembership(membership, actorUserId, workspaceId);
   await tx.$queryRaw`SELECT "id" FROM "ControlSession" WHERE "id" = ${sessionId}::uuid AND "organizationId" = ${organizationId}::uuid AND "workspaceId" = ${workspaceId}::uuid FOR UPDATE`;
   const session = await tx.controlSession.findUnique({ where: { id: sessionId } });
   if (!session || session.organizationId !== organizationId || session.workspaceId !== workspaceId || session.status !== "ACTIVE") {
@@ -760,9 +777,6 @@ async function adoptGenericOnTransaction(
     fail("STALE_AUTHORITY_REVISION", "the current session authority does not match the adoption request", 409);
   }
 
-  await tx.$queryRaw`SELECT "id" FROM "Membership" WHERE "id" = ${membershipId}::uuid AND "workspaceId" = ${workspaceId}::uuid FOR UPDATE`;
-  const membership = await tx.membership.findUnique({ where: { id_workspaceId: { id: membershipId, workspaceId } } });
-  assertActorMembership(membership, actorUserId, workspaceId);
   const device = await tx.device.findUnique({ where: { id: deviceId } });
   if (!device || device.organizationId !== organizationId || device.workspaceId !== workspaceId || device.membershipId !== membershipId || device.status !== "ACTIVE" || !device.desktopLeaseExpiresAt || new Date(device.desktopLeaseExpiresAt).getTime() <= now) {
     fail("DESKTOP_LEASE_REQUIRED", "an active device lease is required", 409);
@@ -775,9 +789,18 @@ async function adoptGenericOnTransaction(
   if (!assignment || assignment.workspaceId !== workspaceId) fail("REPOSITORY_ASSIGNMENT_REQUIRED", "the active membership is not assigned to the repository", 403);
 
   await tx.$queryRaw`SELECT "id" FROM "GoalRepoBinding" WHERE "id" = ${goalRepoBindingId}::uuid AND "organizationId" = ${organizationId}::uuid AND "workspaceId" = ${workspaceId}::uuid FOR UPDATE`;
+  // Replay also needs the current successor binding. Lock it before Goal and
+  // GoalVersion, matching the provider-attestation lock order and preventing
+  // a Goal↔successor inversion under concurrent readback/attestation.
+  const currentBindingId = session.currentGoalRepoBindingId && session.currentGoalRepoBindingId !== goalRepoBindingId
+    ? session.currentGoalRepoBindingId
+    : null;
+  if (currentBindingId) {
+    await tx.$queryRaw`SELECT "id" FROM "GoalRepoBinding" WHERE "id" = ${currentBindingId}::uuid AND "organizationId" = ${organizationId}::uuid AND "workspaceId" = ${workspaceId}::uuid FOR UPDATE`;
+  }
   await tx.$queryRaw`SELECT "id" FROM "Goal" WHERE "id" = ${goalId}::uuid AND "organizationId" = ${organizationId}::uuid AND "workspaceId" = ${workspaceId}::uuid FOR UPDATE`;
   await tx.$queryRaw`SELECT "id" FROM "GoalVersion" WHERE "id" = ${goalVersionId}::uuid AND "organizationId" = ${organizationId}::uuid AND "workspaceId" = ${workspaceId}::uuid FOR UPDATE`;
-  const binding = await tx.goalRepoBinding.findUnique({ where: { id: goalRepoBindingId } });
+  const predecessorBinding = await tx.goalRepoBinding.findUnique({ where: { id: goalRepoBindingId } });
   const goal = await tx.goal.findUnique({ where: { id: goalId } });
   const goalVersion = await tx.goalVersion.findUnique({ where: { id: goalVersionId } });
   if (!goal || goal.organizationId !== organizationId || goal.workspaceId !== workspaceId || goal.status !== "ACTIVE" || goal.runtimeDisposition) {
@@ -802,10 +825,16 @@ async function adoptGenericOnTransaction(
     : null;
   if (typeof objective !== "string" || !objective.trim()) fail("GOAL_OBJECTIVE_MISMATCH", "the active GoalVersion has no canonical objective", 409);
   if (providerReadback.objective !== objective.trim()) fail("GOAL_OBJECTIVE_MISMATCH", "provider Goal objective does not match the active GoalVersion objective", 409);
-  const replayMode = goal.codexGoalId === providerGoalId && goal.planloopGoalRef === null && session.authorityRevision === input.expectedAuthorityRevision + 1 && session.activeGoalRef === providerGoalId && session.currentGoalRepoBindingId === binding?.id && binding?.authorityRevision === input.expectedAuthorityRevision + 1;
+  const currentBinding = currentBindingId
+    ? await tx.goalRepoBinding.findUnique({ where: { id: currentBindingId } })
+    : predecessorBinding;
+  const replayMode = goal.codexGoalId === providerGoalId && goal.planloopGoalRef === null && session.authorityRevision === input.expectedAuthorityRevision + 1 && session.activeGoalRef === providerGoalId && currentBinding?.id !== predecessorBinding?.id && currentBinding?.authorityRevision === input.expectedAuthorityRevision + 1;
   const expectedBindingRef = replayMode ? providerGoalId : goal.planloopGoalRef;
-  const expectedBindingRevision = replayMode ? input.expectedAuthorityRevision + 1 : input.expectedAuthorityRevision;
-  if (!binding || binding.organizationId !== organizationId || binding.workspaceId !== workspaceId || binding.sessionId !== sessionId || binding.goalId !== goal.id || binding.goalVersionId !== goalVersion.id || binding.goalVersion !== goalVersion.version || binding.repositoryId !== repositoryId || binding.canonicalRemoteIdentity !== canonicalRemoteIdentity || binding.branch !== branch || binding.inheritedHead !== inheritedHead || binding.inheritedStatusDigest !== inheritedStatusDigest || binding.authorityRevision !== expectedBindingRevision || binding.legacyActiveGoalRef !== expectedBindingRef) {
+  if (!predecessorBinding || predecessorBinding.organizationId !== organizationId || predecessorBinding.workspaceId !== workspaceId || predecessorBinding.sessionId !== sessionId || predecessorBinding.goalId !== goal.id || predecessorBinding.goalVersionId !== goalVersion.id || predecessorBinding.goalVersion !== goalVersion.version || predecessorBinding.repositoryId !== repositoryId || predecessorBinding.canonicalRemoteIdentity !== canonicalRemoteIdentity || predecessorBinding.branch !== branch || predecessorBinding.inheritedHead !== inheritedHead || predecessorBinding.inheritedStatusDigest !== inheritedStatusDigest || predecessorBinding.authorityRevision !== input.expectedAuthorityRevision) {
+    fail("STALE_AUTHORITY_REVISION", "the Genesis predecessor binding is stale or mismatched", 409);
+  }
+  const binding = replayMode ? currentBinding : predecessorBinding;
+  if (!binding || binding.organizationId !== organizationId || binding.workspaceId !== workspaceId || binding.sessionId !== sessionId || binding.goalId !== goal.id || binding.goalVersionId !== goalVersion.id || binding.goalVersion !== goalVersion.version || binding.repositoryId !== repositoryId || binding.canonicalRemoteIdentity !== canonicalRemoteIdentity || binding.branch !== branch || binding.inheritedHead !== inheritedHead || binding.inheritedStatusDigest !== inheritedStatusDigest || binding.authorityRevision !== (replayMode ? input.expectedAuthorityRevision + 1 : input.expectedAuthorityRevision) || binding.legacyActiveGoalRef !== expectedBindingRef) {
     // A changed inherited HEAD/status or authority revision is intentionally
     // rejected instead of silently rebasing the provider adoption.
     fail("STALE_AUTHORITY_REVISION", "the Goal repository binding is stale or mismatched", 409);
@@ -862,20 +891,64 @@ async function adoptGenericOnTransaction(
     const storedRequestDigest = adoptionAudit?.metadata && typeof adoptionAudit.metadata === "object" && !Array.isArray(adoptionAudit.metadata)
       ? (adoptionAudit.metadata as Record<string, unknown>).genericAdoptionRequestDigest
       : null;
-    if (storedRequestDigest !== requestDigest) fail("PROVIDER_EVIDENCE_REPLAY_CONFLICT", "the replay request differs from the original generic adoption request");
+    const adoptionMetadata = adoptionAudit?.metadata && typeof adoptionAudit.metadata === "object" && !Array.isArray(adoptionAudit.metadata)
+      ? adoptionAudit.metadata as Record<string, unknown>
+      : null;
+    if (
+      storedRequestDigest !== requestDigest ||
+      adoptionMetadata?.predecessorGoalRepoBindingId !== predecessorBinding.id ||
+      adoptionMetadata?.successorGoalRepoBindingId !== binding.id
+    ) {
+      fail("PROVIDER_EVIDENCE_REPLAY_CONFLICT", "the replay request differs from the original generic provider adoption authority");
+    }
     if (new Date(replay.expiresAt).getTime() <= now) fail("FRESH_PROVIDER_ACTIVE_READBACK_REQUIRED", "the persisted provider attestation has expired and requires a fresh ACTIVE readback");
-    return genericReadback(replay);
+    return genericReadback(replay, predecessorBinding.id);
   }
 
   if (existingThread) fail("PROVIDER_THREAD_ID_CONFLICT", "the provider Goal or thread identity is already bound", 409);
-  await tx.goal.update({ where: { id: goal.id }, data: { codexGoalId: providerGoalId, planloopGoalRef: null } });
+  const providerObservedAtMs = Date.parse(providerReadback.observedAt);
+  if (!Number.isFinite(providerObservedAtMs) || providerObservedAtMs <= new Date(predecessorBinding.boundAt).getTime()) {
+    fail("PROVIDER_OBSERVATION_INVALID", "provider observation must be after the Genesis binding snapshot", 400);
+  }
+  if (!tx.readonlyCapability || typeof tx.readonlyCapability.updateMany !== "function") {
+    fail("RUNTIME_NOT_READY", "readonly capability persistence is required for authority transition", 503);
+  }
   const nextAuthorityRevision = input.expectedAuthorityRevision + 1;
-  await tx.goalRepoBinding.update({ where: { id: binding.id }, data: { legacyActiveGoalRef: providerGoalId, authorityRevision: nextAuthorityRevision } });
-  await tx.controlSession.update({ where: { id: sessionId }, data: { activeGoalRef: providerGoalId, currentGoalRepoBindingId: binding.id, currentGoalRepoBindingOrganizationId: organizationId, currentGoalRepoBindingWorkspaceId: workspaceId, repositoryId, authorityRevision: nextAuthorityRevision } });
+  const successorBinding = await tx.goalRepoBinding.create({
+    data: {
+      id: randomUUID(),
+      organizationId,
+      workspaceId,
+      sessionId,
+      goalId: goal.id,
+      goalVersionId: goalVersion.id,
+      goalVersion: goalVersion.version,
+      legacyActiveGoalRef: providerGoalId,
+      repositoryId,
+      canonicalRemoteIdentity,
+      branch,
+      inheritedHead,
+      inheritedStatusDigest,
+      authorityRevision: nextAuthorityRevision,
+      // The provider readback is the observation that authorizes this new
+      // immutable authority snapshot. Binding it at that instant preserves
+      // the attestation boundary's "observation not before binding" rule.
+      boundAt: new Date(providerObservedAtMs),
+      boundByUserId: actorUserId,
+    },
+  });
+  if (!successorBinding || successorBinding.id === predecessorBinding.id) {
+    fail("GENERIC_PROVIDER_ADOPTION_CONCURRENCY_CONFLICT", "successor Goal repository binding could not be created", 409);
+  }
+  await tx.goal.update({ where: { id: goal.id }, data: { codexGoalId: providerGoalId, planloopGoalRef: null } });
+  await tx.controlSession.update({ where: { id: sessionId }, data: { activeGoalRef: providerGoalId, currentGoalRepoBindingId: successorBinding.id, currentGoalRepoBindingOrganizationId: organizationId, currentGoalRepoBindingWorkspaceId: workspaceId, repositoryId, authorityRevision: nextAuthorityRevision } });
+  await tx.readonlyCapability.updateMany({ where: { sessionId, revokedAt: null }, data: { revokedAt: new Date(now) } });
 
   // The attestation helper observes the just-updated rows inside the same
   // serializable transaction. It creates the ProviderThreadBinding and
-  // attestation only if every proof and authority invariant succeeds.
+  // attestation against the successor snapshot only if every proof and
+  // authority invariant succeeds.
+  const adoptedAuthorityBinding = successorBinding;
   const attestation = await attestProviderGoalBindingInTransaction(tx, actorUserId, providerAttestationRequest, now);
   await tx.auditEvent.create({
     data: {
@@ -888,7 +961,9 @@ async function adoptGenericOnTransaction(
         classification: "PROVIDER_GOAL_GENERIC_ADOPTED",
         goalId: goal.id,
         goalVersionId: goalVersion.id,
-        goalRepoBindingId: binding.id,
+        goalRepoBindingId: adoptedAuthorityBinding.id,
+        predecessorGoalRepoBindingId: predecessorBinding.id,
+        successorGoalRepoBindingId: adoptedAuthorityBinding.id,
         providerGoalId,
         providerThreadId,
         authorityRevisionBefore: input.expectedAuthorityRevision,
@@ -898,7 +973,7 @@ async function adoptGenericOnTransaction(
       },
     },
   });
-  return genericReadbackFromAttestation(attestation.readback);
+  return genericReadbackFromAttestation(attestation.readback, predecessorBinding.id);
 }
 
 /**
@@ -919,7 +994,10 @@ export async function adoptGenericProviderGoal(
       return await (prisma as Db).$transaction((tx: Tx) => adoptGenericOnTransaction(tx, normalizedActor, input), { isolationLevel: "Serializable" });
     } catch (error) {
       const code = (error as { code?: unknown } | null)?.code;
-      if ((code !== "P2002" && code !== "P2034") || attempt === 2) throw error;
+      if (code !== "P2002" && code !== "P2034") throw error;
+      if (attempt === 2) {
+        throw new CloudDomainError("GENERIC_PROVIDER_ADOPTION_CONCURRENCY_CONFLICT", "generic provider Goal adoption could not be serialized", 409);
+      }
     }
   }
   throw new CloudDomainError("GENERIC_PROVIDER_ADOPTION_CONCURRENCY_CONFLICT", "generic provider Goal adoption could not be serialized", 409);

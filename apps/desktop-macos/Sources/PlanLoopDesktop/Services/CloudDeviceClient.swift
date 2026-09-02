@@ -85,6 +85,180 @@ struct ControlSessionResponse: Decodable {
     let status: String
 }
 
+/// The exact, bounded input needed for the one-time Genesis-created placeholder
+/// to provider Goal handoff. This is intentionally separate from the normal
+/// Desktop identity bootstrap surface so a caller cannot accidentally adopt a
+/// provider Goal during ordinary startup.
+struct InitialProviderGoalAdoptionInput: Sendable {
+    let organizationId: String
+    let workspaceId: String
+    let goalId: String
+    let goalVersionId: String
+    let goalVersion: Int
+    let goalRepoBindingId: String
+    let goalContractDigest: String
+    let providerGoalId: String
+    let providerThreadId: String
+    let sessionId: String
+    let deviceId: String
+    let membershipId: String
+    let repositoryId: String
+    let expectedAuthorityRevision: Int
+    let canonicalRemoteIdentity: String
+    let branch: String
+    let inheritedHead: String
+    let inheritedStatusDigest: String
+    let providerObjective: String
+    let providerObservedAt: String
+    let providerEvidenceDigest: String
+    let attestationRequestId: String
+    let attestationIssuedAt: String
+    let attestationNonce: String
+}
+
+struct ProviderGoalBindingAttestationWire: Decodable, Equatable, Sendable {
+    let attestationId: String
+    let organizationId: String
+    let workspaceId: String
+    let goalId: String
+    let goalRepoBindingId: String
+    let providerThreadBindingId: String
+    let sessionId: String
+    let deviceId: String
+    let membershipId: String
+    let repositoryId: String
+    let goalVersionId: String
+    let goalVersion: Int
+    let goalContractDigest: String
+    let providerGoalId: String
+    let providerThreadId: String
+    let objective: String
+    let observedState: String
+    let observedAt: String
+    let expiresAt: String
+    let providerEvidenceDigest: String
+    let canonicalRemoteIdentity: String
+    let branch: String
+    let inheritedHead: String
+    let inheritedStatusDigest: String
+    let authorityRevision: Int
+    let deviceRepositoryLocationId: String
+    let deviceRepositoryLocationRevision: Int
+    let deviceRepositoryPathDigest: String
+    let deviceRepositoryObservedAt: String
+    let provenanceKind: String
+    let proofRequestId: String
+    let proofIssuedAt: String
+    let deviceProofDigest: String
+    let attestedByUserId: String
+    let createdAt: String
+
+    private enum CodingKeys: String, CodingKey, CaseIterable {
+        case attestationId, organizationId, workspaceId, goalId, goalRepoBindingId,
+             providerThreadBindingId, sessionId, deviceId, membershipId, repositoryId,
+             goalVersionId, goalVersion, goalContractDigest, providerGoalId, providerThreadId,
+             objective, observedState, observedAt, expiresAt, providerEvidenceDigest,
+             canonicalRemoteIdentity, branch, inheritedHead, inheritedStatusDigest,
+             authorityRevision, deviceRepositoryLocationId, deviceRepositoryLocationRevision,
+             deviceRepositoryPathDigest, deviceRepositoryObservedAt, provenanceKind,
+             proofRequestId, proofIssuedAt, deviceProofDigest, attestedByUserId, createdAt
+    }
+
+    init(from decoder: Decoder) throws {
+        try rejectUnknownDiscoveryKeys(decoder, allowed: Set(CodingKeys.allCases.map(\.rawValue)))
+        let value = try decoder.container(keyedBy: CodingKeys.self)
+        attestationId = try value.decode(String.self, forKey: .attestationId)
+        organizationId = try value.decode(String.self, forKey: .organizationId)
+        workspaceId = try value.decode(String.self, forKey: .workspaceId)
+        goalId = try value.decode(String.self, forKey: .goalId)
+        goalRepoBindingId = try value.decode(String.self, forKey: .goalRepoBindingId)
+        providerThreadBindingId = try value.decode(String.self, forKey: .providerThreadBindingId)
+        sessionId = try value.decode(String.self, forKey: .sessionId)
+        deviceId = try value.decode(String.self, forKey: .deviceId)
+        membershipId = try value.decode(String.self, forKey: .membershipId)
+        repositoryId = try value.decode(String.self, forKey: .repositoryId)
+        goalVersionId = try value.decode(String.self, forKey: .goalVersionId)
+        goalVersion = try value.decode(Int.self, forKey: .goalVersion)
+        goalContractDigest = try value.decode(String.self, forKey: .goalContractDigest)
+        providerGoalId = try value.decode(String.self, forKey: .providerGoalId)
+        providerThreadId = try value.decode(String.self, forKey: .providerThreadId)
+        objective = try value.decode(String.self, forKey: .objective)
+        observedState = try value.decode(String.self, forKey: .observedState)
+        observedAt = try value.decode(String.self, forKey: .observedAt)
+        expiresAt = try value.decode(String.self, forKey: .expiresAt)
+        providerEvidenceDigest = try value.decode(String.self, forKey: .providerEvidenceDigest)
+        canonicalRemoteIdentity = try value.decode(String.self, forKey: .canonicalRemoteIdentity)
+        branch = try value.decode(String.self, forKey: .branch)
+        inheritedHead = try value.decode(String.self, forKey: .inheritedHead)
+        inheritedStatusDigest = try value.decode(String.self, forKey: .inheritedStatusDigest)
+        authorityRevision = try value.decode(Int.self, forKey: .authorityRevision)
+        deviceRepositoryLocationId = try value.decode(String.self, forKey: .deviceRepositoryLocationId)
+        deviceRepositoryLocationRevision = try value.decode(Int.self, forKey: .deviceRepositoryLocationRevision)
+        deviceRepositoryPathDigest = try value.decode(String.self, forKey: .deviceRepositoryPathDigest)
+        deviceRepositoryObservedAt = try value.decode(String.self, forKey: .deviceRepositoryObservedAt)
+        provenanceKind = try value.decode(String.self, forKey: .provenanceKind)
+        proofRequestId = try value.decode(String.self, forKey: .proofRequestId)
+        proofIssuedAt = try value.decode(String.self, forKey: .proofIssuedAt)
+        deviceProofDigest = try value.decode(String.self, forKey: .deviceProofDigest)
+        attestedByUserId = try value.decode(String.self, forKey: .attestedByUserId)
+        createdAt = try value.decode(String.self, forKey: .createdAt)
+    }
+}
+
+struct ProviderGoalBindingAttestationReadbackWire: Decodable, Equatable, Sendable {
+    let classification: String
+    let continueSameGoal: Bool
+    let attestation: ProviderGoalBindingAttestationWire
+
+    private enum CodingKeys: String, CodingKey, CaseIterable { case classification, continueSameGoal, attestation }
+
+    init(from decoder: Decoder) throws {
+        try rejectUnknownDiscoveryKeys(decoder, allowed: Set(CodingKeys.allCases.map(\.rawValue)))
+        let value = try decoder.container(keyedBy: CodingKeys.self)
+        classification = try value.decode(String.self, forKey: .classification)
+        continueSameGoal = try value.decode(Bool.self, forKey: .continueSameGoal)
+        attestation = try value.decode(ProviderGoalBindingAttestationWire.self, forKey: .attestation)
+    }
+}
+
+struct ProviderGoalAdoptionResponse: Decodable, Equatable, Sendable {
+    let classification: String
+    let goalId: String
+    let goalVersionId: String
+    let goalVersion: Int
+    let predecessorGoalRepoBindingId: String
+    let goalRepoBindingId: String
+    let providerThreadBindingId: String
+    let sessionId: String
+    let providerGoalId: String
+    let providerThreadId: String
+    let authorityRevision: Int
+    let attestation: ProviderGoalBindingAttestationReadbackWire
+
+    private enum CodingKeys: String, CodingKey, CaseIterable {
+        case classification, goalId, goalVersionId, goalVersion, predecessorGoalRepoBindingId, goalRepoBindingId,
+             providerThreadBindingId, sessionId, providerGoalId, providerThreadId,
+             authorityRevision, attestation
+    }
+
+    init(from decoder: Decoder) throws {
+        try rejectUnknownDiscoveryKeys(decoder, allowed: Set(CodingKeys.allCases.map(\.rawValue)))
+        let value = try decoder.container(keyedBy: CodingKeys.self)
+        classification = try value.decode(String.self, forKey: .classification)
+        goalId = try value.decode(String.self, forKey: .goalId)
+        goalVersionId = try value.decode(String.self, forKey: .goalVersionId)
+        goalVersion = try value.decode(Int.self, forKey: .goalVersion)
+        predecessorGoalRepoBindingId = try value.decode(String.self, forKey: .predecessorGoalRepoBindingId)
+        goalRepoBindingId = try value.decode(String.self, forKey: .goalRepoBindingId)
+        providerThreadBindingId = try value.decode(String.self, forKey: .providerThreadBindingId)
+        sessionId = try value.decode(String.self, forKey: .sessionId)
+        providerGoalId = try value.decode(String.self, forKey: .providerGoalId)
+        providerThreadId = try value.decode(String.self, forKey: .providerThreadId)
+        authorityRevision = try value.decode(Int.self, forKey: .authorityRevision)
+        attestation = try value.decode(ProviderGoalBindingAttestationReadbackWire.self, forKey: .attestation)
+    }
+}
+
 struct EndpointRegistrationResponse: Decodable {
     let deviceId: String
     let endpointIdentity: String
@@ -354,6 +528,7 @@ private enum CloudRequestOperation {
     case repositoryDeclaration
     case repositoryDiscovery
     case repositoryBinding
+    case providerGoalAdoption
 
     var name: String {
         switch self {
@@ -368,6 +543,7 @@ private enum CloudRequestOperation {
         case .repositoryDeclaration: return "repositoryDeclaration"
         case .repositoryDiscovery: return "repositoryDiscovery"
         case .repositoryBinding: return "repositoryBinding"
+        case .providerGoalAdoption: return "providerGoalAdoption"
         }
     }
 
@@ -383,6 +559,7 @@ private enum CloudRequestOperation {
         case .repositoryDeclaration: return "/v1/repositories/declarations"
         case .repositoryDiscovery: return "/v1/repositories/discovery"
         case .repositoryBinding: return "/v1/repositories/bind"
+        case .providerGoalAdoption: return "/v1/provider-goals/adoption"
         }
     }
 }
@@ -674,6 +851,96 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, @unchecked Se
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONEncoder().encode(input)
         return try await execute(request, operation: .repositoryBinding)
+    }
+
+    /// Explicitly performs the bounded Genesis placeholder -> provider Goal
+    /// adoption. This is never called by the normal identity lifecycle.
+    func adoptInitialProviderGoal(
+        accessToken: String,
+        input: InitialProviderGoalAdoptionInput,
+    ) async throws -> ProviderGoalAdoptionResponse {
+        guard !accessToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              input.expectedAuthorityRevision > 0,
+              [
+                  input.organizationId, input.workspaceId, input.goalId,
+                  input.goalVersionId, input.goalRepoBindingId, input.goalContractDigest,
+                  input.providerGoalId, input.providerThreadId, input.sessionId,
+                  input.deviceId, input.membershipId, input.repositoryId,
+                  input.canonicalRemoteIdentity, input.branch, input.inheritedHead,
+                  input.inheritedStatusDigest, input.providerObjective,
+                  input.providerObservedAt, input.providerEvidenceDigest,
+                  input.attestationRequestId, input.attestationIssuedAt,
+                  input.attestationNonce,
+              ].allSatisfy({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }),
+              input.attestationNonce.count >= 8 else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+
+        let providerReadback = ProviderGoalReadbackBody(
+            providerGoalId: input.providerGoalId,
+            providerThreadId: input.providerThreadId,
+            objective: input.providerObjective,
+            observedState: "ACTIVE",
+            observedAt: input.providerObservedAt,
+            providerEvidenceDigest: input.providerEvidenceDigest,
+        )
+        let unsignedAttestation = ProviderGoalBindingAttestationRequestBody(
+            attestationRequestVersion: 1,
+            workspaceId: input.workspaceId,
+            sessionId: input.sessionId,
+            deviceId: input.deviceId,
+            requestId: input.attestationRequestId,
+            issuedAt: input.attestationIssuedAt,
+            nonce: input.attestationNonce,
+            httpMethod: "POST",
+            requestPath: "/v1/provider-goal-binding-attestations",
+            providerReadback: providerReadback,
+            deviceKeySignature: nil,
+        )
+        let signature = try identity.sign(providerGoalBindingAttestationCanonicalBytes(unsignedAttestation))
+        let attestation = ProviderGoalBindingAttestationRequestBody(
+            attestationRequestVersion: unsignedAttestation.attestationRequestVersion,
+            workspaceId: unsignedAttestation.workspaceId,
+            sessionId: unsignedAttestation.sessionId,
+            deviceId: unsignedAttestation.deviceId,
+            requestId: unsignedAttestation.requestId,
+            issuedAt: unsignedAttestation.issuedAt,
+            nonce: unsignedAttestation.nonce,
+            httpMethod: unsignedAttestation.httpMethod,
+            requestPath: unsignedAttestation.requestPath,
+            providerReadback: unsignedAttestation.providerReadback,
+            deviceKeySignature: signature,
+        )
+        let body = GenericProviderGoalAdoptionBody(
+            organizationId: input.organizationId,
+            workspaceId: input.workspaceId,
+            goalId: input.goalId,
+            goalVersionId: input.goalVersionId,
+            goalVersion: input.goalVersion,
+            goalRepoBindingId: input.goalRepoBindingId,
+            providerGoalId: input.providerGoalId,
+            providerThreadId: input.providerThreadId,
+            sessionId: input.sessionId,
+            deviceId: input.deviceId,
+            membershipId: input.membershipId,
+            repositoryId: input.repositoryId,
+            expectedAuthorityRevision: input.expectedAuthorityRevision,
+            canonicalRemoteIdentity: input.canonicalRemoteIdentity,
+            branch: input.branch,
+            inheritedHead: input.inheritedHead,
+            inheritedStatusDigest: input.inheritedStatusDigest,
+            goalContractDigest: input.goalContractDigest,
+            providerAttestationRequest: attestation,
+        )
+        var request = bearerRequest(path: "v1/provider-goals/adoption", accessToken: accessToken)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(body)
+        let response: ProviderGoalAdoptionResponse = try await execute(request, operation: .providerGoalAdoption)
+        guard validateInitialProviderGoalAdoptionResponse(response, input: input) else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        return response
     }
 
     func closeControlSession(accessToken: String, sessionId: String) async throws {
@@ -991,6 +1258,119 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, @unchecked Se
         logger.info("stage=\(stage, privacy: .public) detail=\(detail, privacy: .public)")
     }
 
+    private func validateInitialProviderGoalAdoptionResponse(
+        _ response: ProviderGoalAdoptionResponse,
+        input: InitialProviderGoalAdoptionInput,
+        now: Date = Date(),
+    ) -> Bool {
+        let attestation = response.attestation.attestation
+        guard response.classification == "PROVIDER_GOAL_GENERIC_ADOPTED",
+              response.goalVersion > 0,
+              response.goalId == input.goalId,
+              response.goalVersionId == input.goalVersionId,
+              response.goalVersion == input.goalVersion,
+              response.predecessorGoalRepoBindingId == input.goalRepoBindingId,
+              response.goalRepoBindingId != input.goalRepoBindingId,
+              response.sessionId == input.sessionId,
+              response.providerGoalId == input.providerGoalId,
+              response.providerThreadId == input.providerThreadId,
+              response.authorityRevision == input.expectedAuthorityRevision + 1,
+              response.attestation.classification == "VALID",
+              response.attestation.continueSameGoal,
+              response.goalId == attestation.goalId,
+              response.goalVersionId == attestation.goalVersionId,
+              response.goalVersion == attestation.goalVersion,
+              response.goalRepoBindingId == attestation.goalRepoBindingId,
+              response.providerThreadBindingId == attestation.providerThreadBindingId,
+              response.sessionId == attestation.sessionId,
+              response.providerGoalId == attestation.providerGoalId,
+              response.providerThreadId == attestation.providerThreadId,
+              attestation.organizationId == input.organizationId,
+              attestation.workspaceId == input.workspaceId,
+              attestation.sessionId == input.sessionId,
+              attestation.deviceId == input.deviceId,
+              attestation.membershipId == input.membershipId,
+              attestation.repositoryId == input.repositoryId,
+              attestation.providerGoalId == input.providerGoalId,
+              attestation.providerThreadId == input.providerThreadId,
+              attestation.objective == input.providerObjective,
+              attestation.goalContractDigest == input.goalContractDigest,
+              attestation.observedState == "ACTIVE",
+              attestation.providerEvidenceDigest == input.providerEvidenceDigest,
+              attestation.canonicalRemoteIdentity == input.canonicalRemoteIdentity,
+              attestation.branch == input.branch,
+              attestation.inheritedHead == input.inheritedHead,
+              attestation.inheritedStatusDigest == input.inheritedStatusDigest,
+              attestation.authorityRevision == response.authorityRevision,
+              attestation.provenanceKind == "DEVICE_ATTESTED_PROVIDER_OBSERVATION",
+              attestation.proofRequestId == input.attestationRequestId,
+              let observedAt = parseISO8601(attestation.observedAt),
+              let expiresAt = parseISO8601(attestation.expiresAt),
+              let inputObservedAt = parseISO8601(input.providerObservedAt),
+              observedAt <= now,
+              abs(observedAt.timeIntervalSince(inputObservedAt)) < 0.001,
+              expiresAt > now,
+              abs(expiresAt.timeIntervalSince(observedAt) - 600) < 0.001 else {
+            return false
+        }
+        let uuidFields = [
+            response.goalId, response.goalVersionId, response.predecessorGoalRepoBindingId,
+            response.goalRepoBindingId,
+            response.providerThreadBindingId, attestation.organizationId,
+            attestation.workspaceId, attestation.attestationId, attestation.goalId,
+            attestation.goalRepoBindingId,
+            attestation.providerThreadBindingId, attestation.sessionId,
+            attestation.deviceId, attestation.membershipId, attestation.repositoryId,
+            attestation.goalVersionId, attestation.deviceRepositoryLocationId,
+            attestation.proofRequestId, attestation.attestedByUserId,
+        ]
+        guard uuidFields.allSatisfy({ UUID(uuidString: $0) != nil }) else { return false }
+        let digestFields = [
+            attestation.goalContractDigest, attestation.providerEvidenceDigest,
+            attestation.inheritedStatusDigest, attestation.deviceRepositoryPathDigest,
+            attestation.deviceProofDigest,
+        ]
+        guard digestFields.allSatisfy({ $0.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil }) else { return false }
+        return true
+    }
+
+    private func parseISO8601(_ value: String) -> Date? {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = formatter.date(from: value) { return date }
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter.date(from: value)
+    }
+
+    private func providerGoalBindingAttestationCanonicalBytes(
+        _ request: ProviderGoalBindingAttestationRequestBody,
+    ) -> Data {
+        var fields: [(String, String)] = [
+            ("attestation_request_version", String(request.attestationRequestVersion)),
+            ("workspace_id", request.workspaceId),
+            ("session_id", request.sessionId),
+            ("device_id", request.deviceId),
+            ("request_id", request.requestId),
+            ("issued_at", request.issuedAt),
+            ("nonce", request.nonce),
+            ("http_method", request.httpMethod),
+            ("request_path", request.requestPath),
+        ]
+        if let readback = request.providerReadback {
+            fields.append(contentsOf: [
+                ("provider_goal_id", readback.providerGoalId),
+                ("provider_thread_id", readback.providerThreadId),
+                ("objective", readback.objective),
+                ("observed_state", readback.observedState),
+                ("observed_at", readback.observedAt),
+                ("provider_evidence_digest", readback.providerEvidenceDigest),
+            ])
+        } else {
+            fields.append(("provider_readback", "null"))
+        }
+        return ProviderContractV11.canonicalBytes(domain: "PROVIDER_GOAL_BINDING_ATTESTATION_REQUEST", fields: fields)
+    }
+
     private func validatedProvider(_ wire: OAuthProviderWireMetadata) -> OAuthProviderMetadata? {
         let providerBindingId = wire.providerBindingId.trimmingCharacters(in: .whitespacesAndNewlines)
         let authorizationIssuer = wire.authorizationIssuer.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1168,4 +1548,49 @@ private struct HeartbeatBody: Encodable {
     let status: String
     let runtimeVersion: String
     let deviceKeySignature: String
+}
+
+private struct ProviderGoalReadbackBody: Encodable {
+    let providerGoalId: String
+    let providerThreadId: String
+    let objective: String
+    let observedState: String
+    let observedAt: String
+    let providerEvidenceDigest: String
+}
+
+private struct ProviderGoalBindingAttestationRequestBody: Encodable {
+    let attestationRequestVersion: Int
+    let workspaceId: String
+    let sessionId: String
+    let deviceId: String
+    let requestId: String
+    let issuedAt: String
+    let nonce: String
+    let httpMethod: String
+    let requestPath: String
+    let providerReadback: ProviderGoalReadbackBody?
+    let deviceKeySignature: String?
+}
+
+private struct GenericProviderGoalAdoptionBody: Encodable {
+    let organizationId: String
+    let workspaceId: String
+    let goalId: String
+    let goalVersionId: String
+    let goalVersion: Int
+    let goalRepoBindingId: String
+    let providerGoalId: String
+    let providerThreadId: String
+    let sessionId: String
+    let deviceId: String
+    let membershipId: String
+    let repositoryId: String
+    let expectedAuthorityRevision: Int
+    let canonicalRemoteIdentity: String
+    let branch: String
+    let inheritedHead: String
+    let inheritedStatusDigest: String
+    let goalContractDigest: String
+    let providerAttestationRequest: ProviderGoalBindingAttestationRequestBody
 }

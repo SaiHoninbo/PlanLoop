@@ -1162,6 +1162,56 @@ struct DesktopIdentityLifecycleServiceTests {
         }
     }
 
+    @Test
+    func genericProviderAdoptionIsExplicitAndFailsClosedWhenCloudDoesNotAdvertiseCapability() async throws {
+        let cloud = MockLifecycleCloud()
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: MemoryOAuthTokenStore(),
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+        )
+
+        await #expect(throws: DesktopIdentityLifecycleError.providerGoalAdoptionUnavailable) {
+            try await service.adoptInitialProviderGoal(
+                cloud: cloud,
+                accessToken: "access-token",
+                input: Self.providerAdoptionInput(),
+            )
+        }
+        #expect(cloud.createdSessionCount == 0)
+        #expect(cloud.heartbeatCount == 0)
+    }
+
+    private static func providerAdoptionInput() -> InitialProviderGoalAdoptionInput {
+        InitialProviderGoalAdoptionInput(
+            organizationId: configuration().organizationId,
+            workspaceId: configuration().workspaceId,
+            goalId: "00000000-0000-0000-0000-000000000009",
+            goalVersionId: "00000000-0000-0000-0000-00000000000a",
+            goalVersion: 1,
+            goalRepoBindingId: "00000000-0000-0000-0000-00000000000b",
+            goalContractDigest: String(repeating: "d", count: 64),
+            providerGoalId: "provider-goal-01",
+            providerThreadId: "provider-thread-01",
+            sessionId: MockLifecycleCloud.session,
+            deviceId: FixedLifecycleIdentity.device,
+            membershipId: configuration().membershipId,
+            repositoryId: "repository-01",
+            expectedAuthorityRevision: 1,
+            canonicalRemoteIdentity: "https://github.com/example/planloop",
+            branch: "main",
+            inheritedHead: String(repeating: "a", count: 40),
+            inheritedStatusDigest: String(repeating: "b", count: 64),
+            providerObjective: "PLANLOOP_GENERIC_INITIAL_PROVIDER_GOAL_ADOPTION_V1",
+            providerObservedAt: "2026-08-09T00:00:00.000Z",
+            providerEvidenceDigest: String(repeating: "c", count: 64),
+            attestationRequestId: "00000000-0000-0000-0000-000000000008",
+            attestationIssuedAt: "2026-08-09T00:00:01.000Z",
+            attestationNonce: "nonce-12345678",
+        )
+    }
+
     private static func discoveryResponse(now: Date) -> DeviceRepositoryDiscoveryResponse {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]

@@ -6,12 +6,13 @@ const migrationRoot = fileURLToPath(new URL("../prisma/migrations", import.meta.
 const migrationSql = readFileSync(`${migrationRoot}/0015_platform_authority_bootstrap/migration.sql`, "utf8");
 
 describe("0015 platform authority bootstrap migration", () => {
-  it("is the sole platform migration in the ordered 0001-0017 lineage", () => {
+  it("is the sole platform migration in the ordered migration lineage", () => {
     const names = readdirSync(migrationRoot).filter(name => /^\d{4}_/.test(name)).sort();
-    expect(names.at(-4)).toBe("0014_genesis_capability_foundation");
-    expect(names.at(-3)).toBe("0015_platform_authority_bootstrap");
-    expect(names.at(-2)).toBe("0016_bootstrap_oidc_callback_transport");
-    expect(names.at(-1)).toBe("0017_goal_lifecycle_closeout_escrow");
+    expect(names.at(-5)).toBe("0014_genesis_capability_foundation");
+    expect(names.at(-4)).toBe("0015_platform_authority_bootstrap");
+    expect(names.at(-3)).toBe("0016_bootstrap_oidc_callback_transport");
+    expect(names.at(-2)).toBe("0017_goal_lifecycle_closeout_escrow");
+    expect(names.at(-1)).toBe("0018_goal_repo_binding_append_only");
     expect(names.filter(name => name.includes("platform_authority_bootstrap"))).toHaveLength(1);
   });
 

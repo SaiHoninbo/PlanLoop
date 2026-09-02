@@ -56,6 +56,17 @@ protocol DesktopIdentityCloudAPI: Sendable {
     func closeControlSession(accessToken: String, sessionId: String) async throws
 }
 
+/// Optional, explicit transport for the one-time Genesis provider adoption.
+/// It is deliberately not part of `DesktopIdentityCloudAPI`, so normal
+/// identity lifecycle implementations and mocks cannot accidentally acquire
+/// this operation by conforming to the baseline API.
+protocol DesktopProviderGoalAdoptionCloudAPI: Sendable {
+    func adoptInitialProviderGoal(
+        accessToken: String,
+        input: InitialProviderGoalAdoptionInput,
+    ) async throws -> ProviderGoalAdoptionResponse
+}
+
 protocol DesktopLeaseCloudAPI: Sendable {
     func acquireDesktopLease(
         accessToken: String,
@@ -119,6 +130,7 @@ protocol AsyncDesktopBoundOAuthCredentialPersistence: DesktopBoundOAuthCredentia
 }
 
 extension CloudDeviceClient: DesktopIdentityCloudAPI {}
+extension CloudDeviceClient: DesktopProviderGoalAdoptionCloudAPI {}
 extension CloudDeviceClient: DesktopLeaseCloudAPI {}
 extension CloudDeviceClient: DesktopRepoDiscoveryCloudAPI {}
 extension OAuthPKCEClient: DesktopOAuthAPI {}
@@ -186,6 +198,7 @@ enum DesktopIdentityLifecycleError: LocalizedError, Equatable {
     case desktopConcurrencyLimitReached
     case desktopLeaseUnavailable
     case localRepositoryDeclarationRebindRequired
+    case providerGoalAdoptionUnavailable
 
     var errorDescription: String? {
         switch self {
@@ -198,6 +211,7 @@ enum DesktopIdentityLifecycleError: LocalizedError, Equatable {
         case .desktopConcurrencyLimitReached: return "此帳號目前已達 Desktop 同時使用上限"
         case .desktopLeaseUnavailable: return "Desktop lease authority 尚未可用，為安全起見不啟動 runtime"
         case .localRepositoryDeclarationRebindRequired: return "本機 Repo 與既有 Cloud declaration 不一致；需由獨立授權的 declaration／rebind operation 處理"
+        case .providerGoalAdoptionUnavailable: return "目前 Cloud client 未提供明確的 Genesis provider Goal adoption operation"
         }
     }
 }
@@ -448,6 +462,21 @@ final class DesktopIdentityLifecycleService: ObservableObject {
             snapshot.state = .failed
             snapshot.message = "OAuth credentials 清除失敗：\(error.localizedDescription)"
         }
+    }
+
+    /// Performs provider adoption only when the caller explicitly supplies a
+    /// cloud client that implements the separate adoption capability. This is
+    /// intentionally absent from `start` and therefore cannot run as a side
+    /// effect of ordinary Desktop identity bootstrap.
+    func adoptInitialProviderGoal(
+        cloud: any DesktopIdentityCloudAPI,
+        accessToken: String,
+        input: InitialProviderGoalAdoptionInput,
+    ) async throws -> ProviderGoalAdoptionResponse {
+        guard let adoptionCloud = cloud as? any DesktopProviderGoalAdoptionCloudAPI else {
+            throw DesktopIdentityLifecycleError.providerGoalAdoptionUnavailable
+        }
+        return try await adoptionCloud.adoptInitialProviderGoal(accessToken: accessToken, input: input)
     }
 
     private func run(
