@@ -24,9 +24,18 @@ MCP_SOURCE_SNAPSHOT_ACTIVE="false"
 MCP_SOURCE_SNAPSHOT_DIGEST_BEFORE=""
 MCP_BUILD_DIR=""
 MCP_BUILD_SOURCE_DIR=""
+MCP_TOOL_SURFACE_OUTPUT=""
+MCP_SOURCE_HEAD_CONTEXT=""
+MCP_SOURCE_COMMIT=""
+MCP_SOURCE_TREE=""
+MCP_SOURCE_SNAPSHOT_DIGEST=""
+MCP_REVIEW_SOURCE_COMMIT=""
+MCP_REVIEW_SOURCE_TREE=""
 REVIEW_SKILLS_INPUT_DIR=""
 REVIEW_SKILLS_SOURCE_DIR=""
 REVIEW_SKILLS_BUILD_DIR=""
+SHARED_CONTRACTS_INPUT_DIR=""
+SHARED_CONTRACTS_SOURCE_DIR=""
 FORBIDDEN_STATUS_BEFORE=""
 
 NODE_RUNTIME_BIN="${PLANLOOP_NODE_RUNTIME:-$(command -v node 2>/dev/null || true)}"
@@ -43,6 +52,9 @@ cleanup_mcp_snapshot() {
     rm -rf "$REVIEW_SKILLS_BUILD_DIR"
   fi
   cleanup_content_addressed_snapshot_dependencies
+  if [[ -n "$MCP_TOOL_SURFACE_OUTPUT" && -f "$MCP_TOOL_SURFACE_OUTPUT" ]]; then
+    rm -f "$MCP_TOOL_SURFACE_OUTPUT"
+  fi
 }
 
 cleanup_content_addressed_snapshot_dependencies() {
@@ -295,7 +307,7 @@ verify_runtime_inputs() {
   [[ "$actual_ripgrep_sha" == "$expected_ripgrep_sha" ]] || { echo "ripgrep SHA-256 mismatch." >&2; exit 1; }
 
   local expected_repo_head actual_repo_head
-  expected_repo_head="$(git -C "$REPO_DIR" rev-parse HEAD)"
+  expected_repo_head="$(git -C "$MCP_SOURCE_REPO" rev-parse HEAD)"
   if [[ "$MCP_SOURCE_SNAPSHOT_ACTIVE" == "true" ]]; then
     [[ "$(manifest_value '.planloop_mcp.source_identity_type')" == "COMPLETE_CONTENT_ADDRESSED_SNAPSHOT" ]] || {
       echo "Runtime manifest does not declare a content-addressed MCP snapshot." >&2
@@ -306,6 +318,7 @@ verify_runtime_inputs() {
       exit 1
     }
     MCP_SOURCE_SNAPSHOT_DIGEST_BEFORE="$(snapshot_content_digest "$MCP_SOURCE_REPO")"
+    MCP_SOURCE_SNAPSHOT_DIGEST="$MCP_SOURCE_SNAPSHOT_DIGEST_BEFORE"
     [[ "$MCP_SOURCE_SNAPSHOT_DIGEST_BEFORE" == "$(manifest_value '.planloop_mcp.source_snapshot_digest')" ]] || {
       echo "Content-addressed MCP snapshot digest mismatch." >&2
       exit 1
@@ -315,22 +328,30 @@ verify_runtime_inputs() {
     [[ "$actual_repo_head" == "$expected_repo_head" ]] || { echo "MCP source repository HEAD mismatch." >&2; exit 1; }
   fi
 
+  MCP_SOURCE_HEAD_CONTEXT="$expected_repo_head"
+  MCP_SOURCE_COMMIT="$(git -C "$MCP_SOURCE_REPO" log -1 --format=%H -- components/planloop-mcp)"
+  MCP_SOURCE_TREE="$(git -C "$MCP_SOURCE_REPO" rev-parse HEAD:components/planloop-mcp)"
+  MCP_REVIEW_SOURCE_COMMIT="$(git -C "$MCP_SOURCE_REPO" log -1 --format=%H -- packages/planloop-review-skills)"
+  MCP_REVIEW_SOURCE_TREE="$(git -C "$MCP_SOURCE_REPO" rev-parse HEAD:packages/planloop-review-skills)"
+  [[ "$MCP_SOURCE_HEAD_CONTEXT" =~ ^[0-9a-f]{40}$ && "$MCP_SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ && "$MCP_SOURCE_TREE" =~ ^[0-9a-f]{40}$ ]] || {
+    echo "MCP source provenance is not exact-HEAD content addressed." >&2
+    exit 1
+  }
+
+  [[ "$MCP_SOURCE_COMMIT" == "$(manifest_value '.planloop_mcp.source_commit')" ]] || { echo "PlanLoopMCP source commit mismatch." >&2; exit 1; }
+  [[ "$MCP_SOURCE_TREE" == "$(manifest_value '.planloop_mcp.source_tree')" ]] || { echo "PlanLoopMCP source tree mismatch." >&2; exit 1; }
+  [[ "$MCP_REVIEW_SOURCE_COMMIT" == "$(manifest_value '.review_skills.source_commit')" ]] || { echo "Review Skills source commit mismatch." >&2; exit 1; }
+  [[ "$MCP_REVIEW_SOURCE_TREE" == "$(manifest_value '.review_skills.source_tree')" ]] || { echo "Review Skills source tree mismatch." >&2; exit 1; }
+
   local review_lock_sha
   REVIEW_SKILLS_INPUT_DIR="$MCP_SOURCE_REPO/packages/planloop-review-skills"
   [[ -f "$REVIEW_SKILLS_INPUT_DIR/package.json" && -f "$REVIEW_SKILLS_INPUT_DIR/package-lock.json" ]] || { echo "Review Skills source package is incomplete." >&2; exit 1; }
   review_lock_sha="$(sha256_file "$REVIEW_SKILLS_INPUT_DIR/package-lock.json")"
   [[ "$review_lock_sha" == "$(manifest_value '.review_skills.package_lock_sha256')" ]] || { echo "Review Skills package-lock SHA-256 mismatch." >&2; exit 1; }
-  if [[ "$MCP_SOURCE_SNAPSHOT_ACTIVE" != "true" ]]; then
-    local actual_source_commit actual_source_tree actual_review_commit actual_review_tree
-    actual_source_commit="$(git -C "$MCP_SOURCE_REPO" log -1 --format=%H -- components/planloop-mcp)"
-    actual_source_tree="$(git -C "$MCP_SOURCE_REPO" rev-parse HEAD:components/planloop-mcp)"
-    [[ "$actual_source_commit" == "$(manifest_value '.planloop_mcp.source_commit')" ]] || { echo "PlanLoopMCP source commit mismatch." >&2; exit 1; }
-    [[ "$actual_source_tree" == "$(manifest_value '.planloop_mcp.source_tree')" ]] || { echo "PlanLoopMCP source tree mismatch." >&2; exit 1; }
-    actual_review_commit="$(git -C "$MCP_SOURCE_REPO" log -1 --format=%H -- packages/planloop-review-skills)"
-    actual_review_tree="$(git -C "$MCP_SOURCE_REPO" rev-parse HEAD:packages/planloop-review-skills)"
-    [[ "$actual_review_commit" == "$(manifest_value '.review_skills.source_commit')" ]] || { echo "Review Skills source commit mismatch." >&2; exit 1; }
-    [[ "$actual_review_tree" == "$(manifest_value '.review_skills.source_tree')" ]] || { echo "Review Skills source tree mismatch." >&2; exit 1; }
-  fi
+  [[ "$MCP_REVIEW_SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ && "$MCP_REVIEW_SOURCE_TREE" =~ ^[0-9a-f]{40}$ ]] || {
+    echo "Review Skills source provenance is not exact-HEAD content addressed." >&2
+    exit 1
+  }
   if [[ "$MCP_SOURCE_SNAPSHOT_ACTIVE" == "true" ]]; then
     :
   elif [[ "$MCP_SOURCE_OVERRIDE_ACTIVE" == "true" ]]; then
@@ -399,26 +420,53 @@ prepare_review_skills_runtime() {
   [[ "$runtime_sha" == "$(manifest_value '.review_skills.runtime_data_sha256')" ]] || { echo "Review Skills runtime data SHA-256 mismatch." >&2; exit 1; }
 }
 
-prepare_mcp_runtime() {
-  verify_runtime_inputs
-  prepare_review_skills_runtime
-  [[ -d "$MCP_SOURCE_REPO/packages/shared-contracts/dist" ]] || {
+prepare_shared_contracts_runtime() {
+  [[ -n "$SHARED_CONTRACTS_INPUT_DIR" ]] || SHARED_CONTRACTS_INPUT_DIR="$MCP_SOURCE_REPO/packages/shared-contracts"
+  SHARED_CONTRACTS_SOURCE_DIR="$SHARED_CONTRACTS_INPUT_DIR"
+  [[ -f "$SHARED_CONTRACTS_SOURCE_DIR/package.json" && -f "$SHARED_CONTRACTS_SOURCE_DIR/package-lock.json" ]] || {
+    echo "Shared Contracts source package is incomplete." >&2
+    exit 1
+  }
+  # An exact-HEAD archive intentionally excludes ignored build output. Build
+  # this dependency inside the same disposable source fixture so the MCP
+  # package's file:../../packages/shared-contracts link never escapes the
+  # content-addressed build root.
+  if [[ "$MCP_SOURCE_SNAPSHOT_ACTIVE" != "true" && "$MCP_SOURCE_OVERRIDE_ACTIVE" != "true" ]]; then
+    echo "Installing Shared Contracts dependencies in isolated snapshot..."
+    (cd "$SHARED_CONTRACTS_SOURCE_DIR" && npm ci --ignore-scripts --offline)
+    echo "Checking Shared Contracts package..."
+    (cd "$SHARED_CONTRACTS_SOURCE_DIR" && npm run check)
+    echo "Building Shared Contracts package..."
+    (cd "$SHARED_CONTRACTS_SOURCE_DIR" && npm run build)
+  fi
+  [[ -d "$SHARED_CONTRACTS_SOURCE_DIR/dist" ]] || {
     echo "Temporary MCP source is missing built Shared Contracts." >&2
     exit 1
   }
+}
+
+prepare_mcp_runtime() {
+  verify_runtime_inputs
   if [[ "$MCP_SOURCE_SNAPSHOT_ACTIVE" == "true" ]]; then
     MCP_BUILD_SOURCE_DIR="$MCP_SOURCE_REPO/components/planloop-mcp"
   elif [[ "$MCP_SOURCE_OVERRIDE_ACTIVE" == "true" ]]; then
     MCP_BUILD_SOURCE_DIR="$MCP_SOURCE_REPO/components/planloop-mcp"
   else
     MCP_BUILD_DIR="$(mktemp -d "${TMPDIR:-/private/tmp}/planloop-mcp-build.XXXXXX")"
-    git -C "$MCP_SOURCE_REPO" archive --format=tar HEAD:components/planloop-mcp | tar -x -C "$MCP_BUILD_DIR"
-    MCP_BUILD_SOURCE_DIR="$MCP_BUILD_DIR"
+    # Preserve the package-relative workspace expected by the MCP package's
+    # file dependencies.  Archiving only components/planloop-mcp creates
+    # broken node_modules symlinks in the disposable build source.
+    git -C "$MCP_SOURCE_REPO" archive --format=tar HEAD | tar -x -C "$MCP_BUILD_DIR"
+    MCP_BUILD_SOURCE_DIR="$MCP_BUILD_DIR/components/planloop-mcp"
+    REVIEW_SKILLS_INPUT_DIR="$MCP_BUILD_DIR/packages/planloop-review-skills"
+    SHARED_CONTRACTS_INPUT_DIR="$MCP_BUILD_DIR/packages/shared-contracts"
   fi
   [[ -f "$MCP_BUILD_SOURCE_DIR/package.json" && -f "$MCP_BUILD_SOURCE_DIR/package-lock.json" ]] || {
     echo "PlanLoopMCP committed snapshot is incomplete." >&2
     exit 1
   }
+  prepare_shared_contracts_runtime
+  prepare_review_skills_runtime
   echo "Installing PlanLoopMCP dependencies in isolated snapshot..."
   (cd "$MCP_BUILD_SOURCE_DIR" && npm ci --ignore-scripts --offline)
   echo "Checking PlanLoopMCP package..."
@@ -436,8 +484,48 @@ prepare_mcp_runtime() {
   [[ "$artifact_sha" == "$(manifest_value '.planloop_mcp.artifact_sha256')" ]] || { echo "PlanLoopMCP artifact SHA-256 mismatch." >&2; exit 1; }
 }
 
+write_staged_mcp_manifest() {
+  local destination="$APP_RESOURCES/runtime-manifest.json"
+  local temporary="$destination.tmp"
+  local artifact_sha lock_sha
+  artifact_sha="$(sha256_file "$MCP_BUILD_SOURCE_DIR/dist/index.js")"
+  lock_sha="$(sha256_file "$MCP_BUILD_SOURCE_DIR/package-lock.json")"
+  if [[ -n "$MCP_SOURCE_SNAPSHOT_DIGEST" ]]; then
+    jq \
+      --arg head "$MCP_SOURCE_HEAD_CONTEXT" \
+      --arg commit "$MCP_SOURCE_COMMIT" \
+      --arg tree "$MCP_SOURCE_TREE" \
+      --arg snapshot "$MCP_SOURCE_SNAPSHOT_DIGEST" \
+      --arg review_commit "$MCP_REVIEW_SOURCE_COMMIT" \
+      --arg review_tree "$MCP_REVIEW_SOURCE_TREE" \
+      --arg artifact "$artifact_sha" \
+      --arg lock "$lock_sha" \
+      '.planloop_mcp.source_head_context = $head | .planloop_mcp.source_commit = $commit | .planloop_mcp.source_tree = $tree | .planloop_mcp.source_snapshot_digest = $snapshot | .planloop_mcp.package_lock_sha256 = $lock | .planloop_mcp.artifact_sha256 = $artifact | .review_skills.source_commit = $review_commit | .review_skills.source_tree = $review_tree' \
+      "$destination" > "$temporary"
+  else
+    jq \
+      --arg head "$MCP_SOURCE_HEAD_CONTEXT" \
+      --arg commit "$MCP_SOURCE_COMMIT" \
+      --arg tree "$MCP_SOURCE_TREE" \
+      --arg review_commit "$MCP_REVIEW_SOURCE_COMMIT" \
+      --arg review_tree "$MCP_REVIEW_SOURCE_TREE" \
+      --arg artifact "$artifact_sha" \
+      --arg lock "$lock_sha" \
+      'del(.planloop_mcp.source_snapshot_digest) | .planloop_mcp.source_identity_type = "GIT_EXACT_HEAD" | .planloop_mcp.source_head_context = $head | .planloop_mcp.source_commit = $commit | .planloop_mcp.source_tree = $tree | .planloop_mcp.package_lock_sha256 = $lock | .planloop_mcp.artifact_sha256 = $artifact | .review_skills.source_commit = $review_commit | .review_skills.source_tree = $review_tree' \
+      "$destination" > "$temporary"
+  fi
+  mv "$temporary" "$destination"
+}
+
 stage_runtime() {
   prepare_mcp_runtime
+  MCP_TOOL_SURFACE_OUTPUT="$(mktemp /private/tmp/planloop-mcp-tool-surface.XXXXXX.json)"
+  PLANLOOP_SOURCE_HEAD_CONTEXT="$MCP_SOURCE_HEAD_CONTEXT" \
+  PLANLOOP_SOURCE_COMMIT="$MCP_SOURCE_COMMIT" \
+  PLANLOOP_SOURCE_TREE="$MCP_SOURCE_TREE" \
+  PLANLOOP_SOURCE_SNAPSHOT_DIGEST="$MCP_SOURCE_SNAPSHOT_DIGEST" \
+  PLANLOOP_APP_VERSION="0.1.0" \
+    "$NODE_RUNTIME_BIN" "$ROOT_DIR/script/generate_mcp_tool_surface.mjs" --source "$MCP_BUILD_SOURCE_DIR" --output "$MCP_TOOL_SURFACE_OUTPUT"
   rm -rf "$APP_RESOURCES"
   rm -rf "$APP_LIB"
   mkdir -p "$APP_RESOURCES/planloop-mcp" "$APP_LIB"
@@ -450,12 +538,14 @@ stage_runtime() {
   sign_staged_node_dependency_closure
   verify_staged_node_dependency_closure
   cp -R "$MCP_BUILD_SOURCE_DIR/dist" "$APP_RESOURCES/planloop-mcp/dist"
+  cp "$MCP_TOOL_SURFACE_OUTPUT" "$APP_RESOURCES/mcp-tool-surface.json"
   cp -R "$MCP_BUILD_SOURCE_DIR/node_modules" "$APP_RESOURCES/planloop-mcp/node_modules"
   materialize_review_skills_dependency
   materialize_shared_contracts_dependency
   cp "$MCP_BUILD_SOURCE_DIR/package.json" "$MCP_BUILD_SOURCE_DIR/package-lock.json" "$APP_RESOURCES/planloop-mcp/"
   assert_no_broken_bundle_symlinks
   cp "$MCP_MANIFEST" "$APP_RESOURCES/runtime-manifest.json"
+  write_staged_mcp_manifest
 }
 
 materialize_review_skills_dependency() {
@@ -478,7 +568,7 @@ materialize_shared_contracts_dependency() {
   local destination="$APP_RESOURCES/planloop-mcp/node_modules/@planloop/shared-contracts"
   [[ -L "$destination" ]] || return 0
 
-  local source="$MCP_SOURCE_REPO/packages/shared-contracts"
+  local source="${SHARED_CONTRACTS_SOURCE_DIR:-$MCP_SOURCE_REPO/packages/shared-contracts}"
   [[ -f "$source/package.json" && -d "$source/dist" ]] || {
     echo "Temporary MCP source is missing built Shared Contracts." >&2
     exit 1
@@ -702,7 +792,7 @@ sign_local_bundle() {
     --arg ripgrep "$ripgrep_sha" \
     --arg artifact "$artifact_sha" \
     '.packaged_sha256 = {node: $node, cloudflared: $cloudflared, ripgrep: $ripgrep, planloop_mcp_artifact: $artifact}' \
-    "$MCP_MANIFEST" > "$APP_RESOURCES/runtime-manifest.json.tmp"
+    "$APP_RESOURCES/runtime-manifest.json" > "$APP_RESOURCES/runtime-manifest.json.tmp"
   mv "$APP_RESOURCES/runtime-manifest.json.tmp" "$APP_RESOURCES/runtime-manifest.json"
   codesign --force --deep --sign - --timestamp=none "$APP_BUNDLE" >/dev/null
 }

@@ -30,12 +30,12 @@
   },
   "planloop_mcp": {
     "source_identity_type": "COMPLETE_CONTENT_ADDRESSED_SNAPSHOT",
-    "source_head_context": "369a3b5f8434876a7041f6c39b62a8ab23dfd14f",
-    "source_snapshot_digest": "138908a09c655756393d43c4bec0a722d04516116fdf87ced82d20d435ba0842",
-    "source_commit": "38d324f69123d88758f214b5a3cfda2b4468d966",
-    "source_tree": "a500250fa2319fe6982a296c2c422829b683566c",
+    "source_head_context": "061ce3318c5cc5aaca6ceee198b420bd34a0de03",
+    "source_snapshot_digest": "6e9b45d86f4f37ddef8af64e9deda705ce31a80eaa2d1e3e4ee2ba5fe40b6d94",
+    "source_commit": "7b8ff256b75c62dc6a84b236a529be1fadf09135",
+    "source_tree": "078d3fe87c5e561dc9f00299ce12a53d828d9de5",
     "package_lock_sha256": "093cd8a5dfbc9063f58512afb4beae9ca34acfd3c294bc2c2a68d7b9c4e1c3fd",
-    "artifact_sha256": "0e4f97e71ab1fa4ce55ca2c147fd149b22c92d5db641d48cf38f76fc3a157ab7"
+    "artifact_sha256": "2b51090aee08e47dd5e03e13c27f3d03e9b19274466612c24e9f05d3f88386ce"
   },
   "review_skills": {
     "source_commit": "03cc7130e1ea7da1d866378cd381ce1f9a9ffa2f",

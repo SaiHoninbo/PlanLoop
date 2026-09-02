@@ -23,6 +23,10 @@ struct BundleRuntimeLocator {
         runtimeDirectory?.appendingPathComponent("planloop-mcp", isDirectory: true)
     }
 
+    var mcpToolSurfaceURL: URL? {
+        runtimeDirectory?.appendingPathComponent("mcp-tool-surface.json", isDirectory: false)
+    }
+
     func missingResources() -> [String] {
         let executableResources: [(URL?, String)] = [
             (nodeURL, "bundled Node runtime"),
@@ -31,6 +35,7 @@ struct BundleRuntimeLocator {
         ]
         let fileResources: [(URL?, String)] = [
             (mcpRuntimeDirectory?.appendingPathComponent("dist/index.js"), "bundled PlanLoopMCP build"),
+            (mcpToolSurfaceURL, "bundled MCP tool surface descriptor"),
             (runtimeDirectory?.appendingPathComponent("runtime-manifest.json"), "runtime manifest"),
         ]
 

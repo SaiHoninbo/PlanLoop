@@ -49,6 +49,7 @@ import {
   writeProtocolVersionHeaderError,
   writeModernRuntimeDisabled,
 } from "./modernProtocolAdapter.js";
+import { FROZEN_TOOL_NAMES } from "./toolSurface.js";
 
 const LOCALHOST_CONSOLE_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
 const REPOSITORY_ALIAS_HEADER = "x-planloop-repository-alias";
@@ -405,7 +406,77 @@ function buildModernMcpServer(policyContext: Awaited<ReturnType<typeof createPol
   registerRepositorySelectionTools(compatibleServer, policyContext);
   registerPlanloopSemanticTools(compatibleServer, policyContext);
 
+  // The legacy SDK advertises draft-07 JSON Schema while the 2026 SDK defaults
+  // to draft-2020-12. Keep the client-visible descriptor byte-identical across
+  // protocol lanes by giving the modern registry the same explicit conversion
+  // target. Validation still delegates to the original Zod Standard Schema.
+  const internals = server as unknown as {
+    _registeredTools?: Record<string, {
+      inputSchema?: unknown;
+      outputSchema?: unknown;
+      outputSchemaJson?: Record<string, unknown>;
+      execution?: { taskSupport?: string };
+    }>;
+    _toolInputSchemaJson?: Record<string, Record<string, unknown>>;
+  };
+  if (!internals._registeredTools || !internals._toolInputSchemaJson || typeof internals._registeredTools !== "object" || typeof internals._toolInputSchemaJson !== "object") {
+    throw new Error("modern MCP SDK tool registry internals are unsupported; refusing protocol parity downgrade");
+  }
+  const registeredNames = Object.keys(internals._registeredTools).sort();
+  if (registeredNames.length !== FROZEN_TOOL_NAMES.length || registeredNames.some((name, index) => name !== FROZEN_TOOL_NAMES[index])) {
+    throw new Error("modern MCP SDK tool registry does not expose the frozen 17-tool contract");
+  }
+  for (const [name, tool] of Object.entries(internals._registeredTools)) {
+    if (tool.inputSchema) {
+      tool.inputSchema = draft07ParitySchema(tool.inputSchema);
+      const schema = schemaJSON(tool.inputSchema, "input");
+      if (Object.keys(schema).length === 0) throw new Error(`modern MCP tool ${name} has no JSON input schema`);
+      internals._toolInputSchemaJson[name] = schema;
+    }
+    if (tool.outputSchema) {
+      tool.outputSchema = draft07ParitySchema(tool.outputSchema);
+      tool.outputSchemaJson = schemaJSON(tool.outputSchema, "output");
+    }
+    // Legacy SDK exposes this read-only execution annotation for every tool;
+    // retain it in the modern lane so parity covers all client-visible fields.
+    tool.execution = { taskSupport: "forbidden" };
+  }
+
   return server;
+}
+
+type StandardSchemaLike = {
+  "~standard"?: {
+    version: number;
+    vendor: string;
+    validate: (value: unknown) => unknown;
+  };
+  toJSONSchema?: (options: { target: "draft-07"; io: "input" | "output" }) => Record<string, unknown>;
+};
+
+function draft07ParitySchema(schema: unknown): unknown {
+  const candidate = schema as StandardSchemaLike;
+  const standard = candidate?.["~standard"];
+  if (!standard || typeof candidate.toJSONSchema !== "function") return schema;
+  return {
+    "~standard": {
+      version: standard.version,
+      vendor: standard.vendor,
+      validate: standard.validate,
+      jsonSchema: {
+        input: () => candidate.toJSONSchema!({ target: "draft-07", io: "input" }),
+        output: () => candidate.toJSONSchema!({ target: "draft-07", io: "output" }),
+      },
+    },
+  };
+}
+
+function schemaJSON(schema: unknown, io: "input" | "output"): Record<string, unknown> {
+  const standard = (schema as StandardSchemaLike)?.["~standard"];
+  if (!standard || typeof standard.validate !== "function") return {};
+  const schemaWithJSON = schema as { "~standard": { jsonSchema?: { input?: (options: { target: "draft-07" }) => Record<string, unknown>; output?: (options: { target: "draft-07" }) => Record<string, unknown> } } };
+  const converter = io === "input" ? schemaWithJSON["~standard"].jsonSchema?.input : schemaWithJSON["~standard"].jsonSchema?.output;
+  return converter ? converter({ target: "draft-07" }) : {};
 }
 
 export interface ReadonlyAppDependencies {
@@ -714,6 +785,10 @@ export function createReadonlyApp(
 }
 
 export function assertPublicRuntimeAdmission(config: AppConfig): void {
+  const loopbackHost = config.host === "127.0.0.1" || config.host === "localhost" || config.host === "::1" || config.host === "[::1]";
+  if (config.port === MANAGED_RUNTIME_PORT && !loopbackHost) {
+    throw new Error(`Port ${MANAGED_RUNTIME_PORT} is reserved for a loopback-only managed runtime.`);
+  }
   if (
     config.port === LEGACY_LOCAL_PORT &&
     (config.accessExchangeMode || config.controlledMode || Boolean(config.controlPlaneUrl) ||

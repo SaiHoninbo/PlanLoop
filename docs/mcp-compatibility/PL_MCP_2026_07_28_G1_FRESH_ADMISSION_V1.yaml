@@ -1,0 +1,95 @@
+# Current execution admission. This artifact binds only this isolated G1 run;
+# it does not mutate or resolve any Codex platform Goal state.
+evidence_classification: CURRENT_G1_ADMISSION
+artifact: PL_MCP_2026_07_28_G1_FRESH_ADMISSION_V1
+artifact_version: 1
+artifact_kind: mcp_g1_fresh_admission
+goal_id: PL_MCP_2026_07_28_DUAL_PROTOCOL_READINESS_V1
+codex_goal_id: 01a05de6-aa4f-70a1-a0c0-97796bc5465d
+predecessor_codex_goal_id: 01a05418-fc7d-77b2-a3be-d454a40a15ca
+predecessor_state: BLOCKED
+predecessor_objective_completed: false
+predecessor_relation: UNRESOLVED_STALE_PREDECESSOR
+goal_binding:
+  authority: USER_DELEGATED_FRESH_G1_ADMISSION
+  scope: G1_MCP_COMPATIBILITY_ONLY
+  binding_status: ESTABLISHED_FOR_ISOLATED_RUN
+  codex_platform_goal_mutation: NOT_CLAIMED
+  cloud_goal_mutation: NOT_PERFORMED
+canonical:
+  repository: /Users/boss/MD Codex/PlanLoop
+  remote: https://github.com/SaiHoninbo/PlanLoop.git
+  branch: main
+  head: c7a32494be5c34a80f848350c828ff6cafbe211f
+  origin_main: c7a32494be5c34a80f848350c828ff6cafbe211f
+  worktree_status: CLEAN
+  index_status: EMPTY
+  canonical_mutation: FORBIDDEN
+isolated_writer:
+  worktree: /private/tmp/planloop-g1-replay-c7a3249.vg7go6/repo
+  source_writer: /root
+  source_writer_count: 1
+  exact_head: c7a32494be5c34a80f848350c828ff6cafbe211f
+  preserved_unaccepted_reference: /Users/boss/.codex/worktrees/0d32/PlanLoop
+  active_writer_probe: UNAVAILABLE_OS_PROCESS_TABLE_PERMISSION; ownership_fenced_by_codex_topology
+  allowed_paths:
+    - components/planloop-mcp/src/index.ts
+    - components/planloop-mcp/src/config.ts
+    - components/planloop-mcp/src/toolSurface.ts
+    - components/planloop-mcp/tests/toolSurface.test.ts
+    - apps/desktop-macos/Sources/PlanLoopDesktop/Models/MCPCompatibilityModels.swift
+    - apps/desktop-macos/Sources/PlanLoopDesktop/Services/MCPCompatibilityService.swift
+    - apps/desktop-macos/Sources/PlanLoopDesktop/Services/MCPCompatibilityStore.swift
+    - apps/desktop-macos/Sources/PlanLoopDesktop/Services/MCPToolSurfaceFingerprint.swift
+    - apps/desktop-macos/Sources/PlanLoopDesktop/Services/BundleRuntimeLocator.swift
+    - apps/desktop-macos/Sources/PlanLoopDesktop/Services/PlanLoopRuntimeService.swift
+    - apps/desktop-macos/Sources/PlanLoopDesktop/Stores/DesktopStore.swift
+    - apps/desktop-macos/Tests/PlanLoopDesktopTests/MCPCompatibilityTests.swift
+    - apps/desktop-macos/script/generate_mcp_tool_surface.mjs
+    - apps/desktop-macos/script/build_and_run.sh
+    - apps/desktop-macos/Runtime/runtime-manifest.json
+    - docs/mcp-compatibility/PL_MCP_2026_07_28_G1_FRESH_ADMISSION_V1.yaml
+  excluded:
+    - apps/browser-extension/**
+    - apps/cloud/**
+    - packages/**
+    - G2 productization
+    - OAuth/Provider/User/Membership/Cloudflare mutation
+    - schema/migration/dependency/lockfile mutation
+    - stage/commit/push/merge/release/deploy
+review_topology:
+  admitted_agents: 3
+  rejected_agents: 0
+  actual_execution_mode: MULTI_AGENT
+  readonly_reviewers:
+    - id: /root/contract_security_reviewer
+      role: contract_security
+      source_write: FORBIDDEN
+    - id: /root/integration_memory_reviewer
+      role: integration_memory
+      source_write: FORBIDDEN
+  independent_verifier:
+    id: /root/independent_verifier
+    source_write: FORBIDDEN
+scope:
+  notification: DESKTOP_MCP_COMPATIBILITY_STATUS_AND_REFRESH_ADVICE
+  fingerprint: CROSS_LANGUAGE_CANONICAL_TOOL_SURFACE_DIGEST
+  protocol_parity: LEGACY_2025_MODERN_2026_DESCRIPTOR_PARITY
+  build_source_provenance: BUNDLE_ARTIFACT_AND_PACKAGE_LOCK_IDENTITY
+  persistence: PRIVATE_ATOMIC_VERSIONED_MALFORMED_PRESERVING_STORE
+  resolver: RELEASE_CHANGE_REFRESH_AND_CONNECTOR_SYNC
+  diagnostics: REDACTED_RUNTIME_AND_CONNECTOR_READBACK
+  tests: FOCUSED_NEGATIVE_AND_REGRESSION_COVERAGE
+reference_only:
+  prior_worktree: /Users/boss/.codex/worktrees/2cf7/PlanLoop
+  prior_base_head: 7b8ff256b75c62dc6a84b236a529be1fadf09135
+  provenance_status: REFERENCE_ONLY_UNTIL_FRESHLY_REPROVEN
+rehydration:
+  previous_verified_head: e8048bf100641bb777dd4cbe5c0bad724709dc83
+  fresh_head: c7a32494be5c34a80f848350c828ff6cafbe211f
+  external_non_g1_change:
+    - apps/cloud/src/app.ts
+    - apps/cloud/src/lifecycleResolverService.ts
+    - apps/cloud/tests/lifecycleResolverService.test.ts
+  g1_paths_byte_identical_between_heads: true
+  replay_mode: SELECTIVE_EXACT_17_PATH_REPLAY_ON_C7_BASELINE

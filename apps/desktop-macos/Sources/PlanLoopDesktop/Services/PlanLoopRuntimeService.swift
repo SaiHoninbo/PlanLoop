@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 @MainActor
@@ -43,6 +44,10 @@ final class PlanLoopRuntimeService: ObservableObject {
             snapshot.message = "runtime 已在執行中"
             return
         }
+        guard Self.isPortAvailable(configuration.localPort) else {
+            fail("MCP port \(configuration.localPort) 已被其他本機程序占用；已阻止啟動。")
+            return
+        }
         snapshot = RuntimeSnapshot(state: .starting, message: "正在啟動 readonly MCP runtime…")
         logs = ""
 
@@ -86,6 +91,7 @@ final class PlanLoopRuntimeService: ObservableObject {
         configuration: DesktopConfiguration,
         managedRuntime: ManagedMCPRuntimeConfiguration,
         onReady: @escaping @MainActor () -> Void,
+        onExit: @escaping @MainActor () -> Void = {},
     ) {
         guard let root = Self.managedBootstrapRoot(from: configuration.roots) else {
             fail("managed MCP 必須綁定唯一且存在的 planloop bootstrap repo")
@@ -101,6 +107,10 @@ final class PlanLoopRuntimeService: ObservableObject {
         }
         guard !process.isRunning else {
             snapshot.message = "managed MCP runtime 已在執行中"
+            return
+        }
+        guard Self.isPortAvailable(managedRuntime.port) else {
+            fail("managed MCP port \(managedRuntime.port) 已被其他本機程序占用；已阻止啟動與 tunnel readiness。")
             return
         }
 
@@ -136,6 +146,7 @@ final class PlanLoopRuntimeService: ObservableObject {
                 onExit: { [weak self] status in
                     guard let self else { return }
                     self.healthTask?.cancel()
+                    onExit()
                     if self.snapshot.state == .stopping {
                         self.snapshot = RuntimeSnapshot(state: .stopped, message: "controlled readonly MCP runtime 已停止", controlledMode: true, port: managedRuntime.port)
                     } else {
@@ -157,6 +168,27 @@ final class PlanLoopRuntimeService: ObservableObject {
             return nil
         }
         return root
+    }
+
+    /// A preflight collision check prevents a stale local listener from being
+    /// mistaken for the child we are about to launch. Readiness remains
+    /// bounded and loopback-only; the child still has to pass /health and
+    /// controlled /status after this check.
+    nonisolated private static func isPortAvailable(_ port: Int) -> Bool {
+        guard (1...65535).contains(port) else { return false }
+        let descriptor = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard descriptor >= 0 else { return false }
+        defer { _ = Darwin.close(descriptor) }
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = in_port_t(UInt16(port)).bigEndian
+        address.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        return withUnsafePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(descriptor, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
+            }
+        }
     }
 
     func stop() {
@@ -275,6 +307,9 @@ final class PlanLoopRuntimeService: ObservableObject {
             return payload.status == "ok" &&
                 payload.mode == "controlled_readonly" &&
                 payload.transport.port == port &&
+                payload.transport.host == "127.0.0.1" &&
+                payload.transport.mcpPath == "/mcp" &&
+                payload.activeProfile.rootCount == 1 &&
                 payload.activeProfile.rootLabel != "MULTI_ROOT"
         } catch {
             return false
@@ -302,13 +337,22 @@ struct ManagedRuntimeStatusResponse: Decodable {
 
     struct ActiveProfile: Decodable {
         let rootLabel: String
+        let rootCount: Int
 
         enum CodingKeys: String, CodingKey {
             case rootLabel = "root_label"
+            case rootCount = "root_count"
         }
     }
 
     struct Transport: Decodable {
+        let host: String
         let port: Int
+        let mcpPath: String
+
+        enum CodingKeys: String, CodingKey {
+            case host, port
+            case mcpPath = "mcp_path"
+        }
     }
 }

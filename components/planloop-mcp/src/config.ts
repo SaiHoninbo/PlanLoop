@@ -274,9 +274,10 @@ export function parseConfig(argv: string[]): AppConfig {
     throw new Error("Missing value for --host");
   }
 
-  if (host === "0.0.0.0" && !allowPublicBind) {
+  const loopbackHost = host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
+  if (!loopbackHost && (port === MANAGED_RUNTIME_PORT || !allowPublicBind)) {
     throw new Error(
-      "Refusing to bind to 0.0.0.0 without --unsafe-allow-public-bind.",
+      `Refusing to bind to ${host} without --unsafe-allow-public-bind. Managed runtime is always loopback-only.`,
     );
   }
 

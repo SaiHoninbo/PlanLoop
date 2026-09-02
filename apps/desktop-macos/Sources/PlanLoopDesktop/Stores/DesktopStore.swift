@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import Foundation
 
 @MainActor
@@ -73,12 +74,14 @@ final class DesktopStore: ObservableObject {
     @Published var selectedRootID: UUID?
     @Published private(set) var pendingRepositorySelections: [PendingRepositorySelection] = []
     @Published var gptWebAuthorizationState: GPTWebAuthorizationState = .manualSetupRequired
+    @Published private(set) var mcpCompatibilityState: MCPCompatibilityState = .unknown
     @Published var notice: String = ""
 
     let runtimeService: PlanLoopRuntimeService
     let tunnelService: CloudflareTunnelService
     let authorityBrokerService: AuthorityBrokerService
     let identityLifecycleService: DesktopIdentityLifecycleService
+    let mcpCompatibilityService: MCPCompatibilityService
 
     private let configurationURL: URL
 
@@ -87,6 +90,7 @@ final class DesktopStore: ObservableObject {
         tunnelService: CloudflareTunnelService? = nil,
         authorityBrokerService: AuthorityBrokerService? = nil,
         identityLifecycleService: DesktopIdentityLifecycleService? = nil,
+        mcpCompatibilityService: MCPCompatibilityService? = nil,
         configurationURL: URL? = nil,
     ) {
         self.runtimeService = runtimeService ?? PlanLoopRuntimeService()
@@ -95,12 +99,14 @@ final class DesktopStore: ObservableObject {
         self.identityLifecycleService = identityLifecycleService ?? DesktopIdentityLifecycleService(
             managedRuntimeStore: ManagedMCPRuntimeConfigurationStore(),
         )
+        self.mcpCompatibilityService = mcpCompatibilityService ?? MCPCompatibilityService()
         let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("PlanLoop Desktop", isDirectory: true)
         let resolvedConfigurationURL = configurationURL ?? directory.appendingPathComponent("configuration.json")
         self.configurationURL = resolvedConfigurationURL
         self.configuration = Self.loadConfiguration(from: resolvedConfigurationURL)
         self.selectedRootID = configuration.roots.first?.id
+        refreshMCPCompatibility()
         self.identityLifecycleService.onAuthorityChanged = { [weak self] authority in
             self?.applyIdentityAuthority(authority)
         }
@@ -330,6 +336,89 @@ final class DesktopStore: ObservableObject {
         // controlled-readonly readiness gate have both succeeded.
     }
 
+    func refreshMCPCompatibility() {
+        let locator = BundleRuntimeLocator(bundle: .main)
+        guard let artifactURL = locator.mcpToolSurfaceURL,
+              let runtimeDirectory = locator.runtimeDirectory,
+              artifactURL.path.hasPrefix(runtimeDirectory.path + "/"),
+              let stagedRuntimeDirectory = locator.mcpRuntimeDirectory,
+              let stagedArtifact = readBundledRuntimeFile(stagedRuntimeDirectory.appendingPathComponent("dist/index.js"), maxBytes: 128 * 1024 * 1024),
+              let stagedLock = readBundledRuntimeFile(stagedRuntimeDirectory.appendingPathComponent("package-lock.json"), maxBytes: 8 * 1024 * 1024),
+              let stagedPackage = readBundledRuntimeFile(stagedRuntimeDirectory.appendingPathComponent("package.json"), maxBytes: 1_048_576),
+              let manifestData = readBundledRuntimeFile(runtimeDirectory.appendingPathComponent("runtime-manifest.json"), maxBytes: 1_048_576),
+              FileManager.default.fileExists(atPath: artifactURL.path),
+              (try? FileManager.default.attributesOfItem(atPath: artifactURL.path)[.size] as? NSNumber)?.intValue ?? 0 <= 1_048_576,
+              (try? FileManager.default.attributesOfItem(atPath: artifactURL.path)[.type] as? FileAttributeType) == .typeRegular,
+              (try? FileManager.default.destinationOfSymbolicLink(atPath: artifactURL.path)) == nil,
+              let data = try? Data(contentsOf: artifactURL) else {
+            failMCPCompatibility("MCP bundled compatibility artifact 缺失或無法安全讀取，已 fail closed。")
+            return
+        }
+        guard let payload = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let manifest = (try? JSONSerialization.jsonObject(with: manifestData)) as? [String: Any],
+              let manifestMCP = manifest["planloop_mcp"] as? [String: Any],
+              let packageObject = try? JSONSerialization.jsonObject(with: stagedPackage, options: [.fragmentsAllowed]),
+              let canonicalPackage = try? JSONSerialization.data(withJSONObject: packageObject, options: [.sortedKeys, .withoutEscapingSlashes]),
+              let artifactHead = payload["source_head_context"] as? String,
+              let artifactCommit = payload["source_commit"] as? String,
+              let artifactTree = payload["source_tree"] as? String,
+              let manifestHead = manifestMCP["source_head_context"] as? String,
+              let manifestCommit = manifestMCP["source_commit"] as? String,
+              let manifestTree = manifestMCP["source_tree"] as? String,
+              artifactHead.caseInsensitiveCompare(manifestHead) == .orderedSame,
+              artifactCommit.caseInsensitiveCompare(manifestCommit) == .orderedSame,
+              artifactTree.caseInsensitiveCompare(manifestTree) == .orderedSame,
+              ((payload["source_snapshot_digest"] as? String) ?? "") == ((manifestMCP["source_snapshot_digest"] as? String) ?? ""),
+              let artifactSourceIdentity = payload["source_identity"] as? String,
+              let builtArtifactSHA = payload["built_artifact_sha256"] as? String,
+              let packageLockSHA = payload["package_lock_sha256"] as? String,
+              artifactSourceIdentity.caseInsensitiveCompare(Self.sourceIdentity(packageJSON: canonicalPackage, packageLock: stagedLock, artifact: stagedArtifact)) == .orderedSame,
+              builtArtifactSHA.caseInsensitiveCompare(Self.sha256(stagedArtifact)) == .orderedSame,
+              packageLockSHA.caseInsensitiveCompare(Self.sha256(stagedLock)) == .orderedSame else {
+            failMCPCompatibility("MCP bundled runtime provenance 與 compatibility artifact 不一致，已 fail closed。")
+            return
+        }
+        do {
+            let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+            mcpCompatibilityState = try mcpCompatibilityService.observeRuntimeToolsList(data, appVersion: appVersion)
+            if mcpCompatibilityState.compatibilityStatus != .compatible {
+                failMCPCompatibility("MCP compatibility artifact 未達到 frozen readonly contract，已 fail closed。")
+            }
+        } catch {
+            failMCPCompatibility("MCP compatibility artifact 已 fail closed：\(error.localizedDescription)")
+        }
+    }
+
+    private func failMCPCompatibility(_ message: String) {
+        mcpCompatibilityState = .unknown
+        runtimeService.stop()
+        tunnelService.stop()
+        notice = message
+    }
+
+    private func readBundledRuntimeFile(_ url: URL, maxBytes: Int) -> Data? {
+        guard url.path == url.resolvingSymlinksInPath().path,
+              FileManager.default.fileExists(atPath: url.path),
+              let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+              (attributes[.type] as? FileAttributeType) == .typeRegular,
+              ((attributes[.size] as? NSNumber)?.intValue ?? 0) <= maxBytes else { return nil }
+        return try? Data(contentsOf: url)
+    }
+
+    private static func sha256(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func sourceIdentity(packageJSON: Data, packageLock: Data, artifact: Data) -> String {
+        var input = Data()
+        input.append(packageJSON)
+        input.append(Data([0x0a]))
+        input.append(packageLock)
+        input.append(Data([0x0a]))
+        input.append(artifact)
+        return sha256(input)
+    }
+
     func stopEverything() {
         identityLifecycleService.stop()
         authorityBrokerService.stop()
@@ -412,11 +501,24 @@ final class DesktopStore: ObservableObject {
                 notice = "Cloud authority 缺少 managed MCP binding，已 fail closed"
                 return
             }
-            notice = "Cloud repository authority 已 materialize；Desktop 正式 runtime 使用 planloop-tunnel / local 8788。Descriptor：\(managedRuntime.descriptorURL.lastPathComponent)"
-            runtimeService.startManaged(configuration: configuration, managedRuntime: managedRuntime) { [weak self] in
-                guard let self else { return }
-                self.tunnelService.start(configuration: self.configuration)
+            refreshMCPCompatibility()
+            guard mcpCompatibilityState.compatibilityStatus == .compatible else {
+                runtimeService.stop()
+                notice = "MCP runtime compatibility 未通過（\(mcpCompatibilityState.compatibilityStatus.rawValue)），已阻止 managed runtime auto-start。"
+                return
             }
+            notice = "Cloud repository authority 已 materialize；Desktop 正式 runtime 使用 planloop-tunnel / local 8788。Descriptor：\(managedRuntime.descriptorURL.lastPathComponent)"
+            runtimeService.startManaged(
+                configuration: configuration,
+                managedRuntime: managedRuntime,
+                onReady: { [weak self] in
+                    guard let self else { return }
+                    self.tunnelService.start(configuration: self.configuration)
+                },
+                onExit: { [weak self] in
+                    self?.tunnelService.stop()
+                },
+            )
         } else {
             configuration.enrolledDeviceId = ""
             configuration.activeSessionId = ""
