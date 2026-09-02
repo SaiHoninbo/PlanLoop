@@ -55,6 +55,49 @@ export interface ProviderGoalAdoptionReadback {
   attestation: ProviderGoalBindingAttestationReadback;
 }
 
+/**
+ * Generic provider adoption for a Goal that was already created by the
+ * authoritative Genesis/bootstrap flow.  Unlike the historical lifecycle
+ * resolver operation below, this contract deliberately has no candidate
+ * digest or lifecycle-resolver objective: the active GoalVersion is the sole
+ * source of objective authority.
+ */
+export interface GenericProviderGoalAdoptionRequest {
+  organizationId: string;
+  workspaceId: string;
+  goalId: string;
+  goalVersionId: string;
+  goalVersion: number;
+  goalRepoBindingId: string;
+  providerGoalId: string;
+  providerThreadId: string;
+  sessionId: string;
+  deviceId: string;
+  membershipId: string;
+  repositoryId: string;
+  expectedAuthorityRevision: number;
+  canonicalRemoteIdentity: string;
+  branch: string;
+  inheritedHead: string;
+  inheritedStatusDigest: string;
+  goalContractDigest: string;
+  providerAttestationRequest: unknown;
+}
+
+export interface GenericProviderGoalAdoptionReadback {
+  classification: "PROVIDER_GOAL_GENERIC_ADOPTED";
+  goalId: string;
+  goalVersionId: string;
+  goalVersion: number;
+  goalRepoBindingId: string;
+  providerThreadBindingId: string;
+  sessionId: string;
+  providerGoalId: string;
+  providerThreadId: string;
+  authorityRevision: number;
+  attestation: ProviderGoalBindingAttestationReadback;
+}
+
 function fail(code: string, message: string, status = 409): never {
   throw new CloudDomainError(code, message, status);
 }
@@ -122,6 +165,27 @@ function assertProviderAttestationShape(
   return request;
 }
 
+function assertGenericProviderAttestationShape(
+  input: GenericProviderGoalAdoptionRequest,
+): ProviderGoalBindingAttestationRequest {
+  let request: ProviderGoalBindingAttestationRequest;
+  try {
+    request = parseProviderGoalBindingAttestationRequest(input.providerAttestationRequest);
+  } catch {
+    fail("PROVIDER_OBSERVATION_INVALID", "a signed fresh provider Goal readback is required", 400);
+  }
+  if (request.workspaceId !== input.workspaceId || request.sessionId !== input.sessionId || request.deviceId !== input.deviceId) {
+    fail("PROVIDER_OBSERVATION_INVALID", "provider proof scope does not match the adoption request", 400);
+  }
+  if (!request.providerReadback || request.providerReadback.observedState !== "ACTIVE") {
+    fail("FRESH_PROVIDER_ACTIVE_READBACK_REQUIRED", "a fresh ACTIVE provider Goal readback is required", 409);
+  }
+  if (request.providerReadback.providerGoalId !== input.providerGoalId || request.providerReadback.providerThreadId !== input.providerThreadId) {
+    fail("PROVIDER_BINDING_CONTRADICTION", "provider Goal/thread identity does not match the adoption request", 409);
+  }
+  return request;
+}
+
 const REPLAY_PROOF_CLOCK_WINDOW_MS = 5 * 60_000;
 
 function adoptionRequestDigest(input: ProviderGoalAdoptionRequest, providerAttestationRequest: ProviderGoalBindingAttestationRequest): string {
@@ -141,6 +205,33 @@ function adoptionRequestDigest(input: ProviderGoalAdoptionRequest, providerAttes
     inheritedHead: input.inheritedHead,
     inheritedStatusDigest: input.inheritedStatusDigest,
     continuationCandidateDigest: input.continuationCandidateDigest,
+    providerAttestationRequest,
+  });
+}
+
+function genericAdoptionRequestDigest(
+  input: GenericProviderGoalAdoptionRequest,
+  providerAttestationRequest: ProviderGoalBindingAttestationRequest,
+): string {
+  return sha256({
+    organizationId: input.organizationId,
+    workspaceId: input.workspaceId,
+    goalId: input.goalId,
+    goalVersionId: input.goalVersionId,
+    goalVersion: input.goalVersion,
+    goalRepoBindingId: input.goalRepoBindingId,
+    providerGoalId: input.providerGoalId,
+    providerThreadId: input.providerThreadId,
+    sessionId: input.sessionId,
+    deviceId: input.deviceId,
+    membershipId: input.membershipId,
+    repositoryId: input.repositoryId,
+    expectedAuthorityRevision: input.expectedAuthorityRevision,
+    canonicalRemoteIdentity: input.canonicalRemoteIdentity,
+    branch: input.branch,
+    inheritedHead: input.inheritedHead,
+    inheritedStatusDigest: input.inheritedStatusDigest,
+    goalContractDigest: input.goalContractDigest,
     providerAttestationRequest,
   });
 }
@@ -250,6 +341,84 @@ function replayReadback(
     providerThreadId: row.providerThreadId,
     authorityRevision: row.authorityRevision,
     continuationCandidateDigest: candidateDigest,
+    attestation,
+  };
+}
+
+function genericReadback(
+  row: any,
+  classification: "PROVIDER_GOAL_GENERIC_ADOPTED" = "PROVIDER_GOAL_GENERIC_ADOPTED",
+): GenericProviderGoalAdoptionReadback {
+  const attestation = parseProviderGoalBindingAttestationReadback({
+    classification: "VALID",
+    continueSameGoal: true,
+    attestation: {
+      attestationId: row.id,
+      organizationId: row.organizationId,
+      workspaceId: row.workspaceId,
+      goalId: row.goalId,
+      goalRepoBindingId: row.goalRepoBindingId,
+      providerThreadBindingId: row.providerThreadBindingId,
+      sessionId: row.sessionId,
+      deviceId: row.deviceId,
+      membershipId: row.membershipId,
+      repositoryId: row.repositoryId,
+      goalVersionId: row.goalVersionId,
+      goalVersion: row.goalVersion,
+      goalContractDigest: row.goalContractDigest,
+      providerGoalId: row.providerGoalId,
+      providerThreadId: row.providerThreadId,
+      objective: row.objective,
+      observedState: "ACTIVE",
+      observedAt: new Date(row.observedAt).toISOString(),
+      expiresAt: new Date(row.expiresAt).toISOString(),
+      providerEvidenceDigest: row.providerEvidenceDigest,
+      canonicalRemoteIdentity: row.canonicalRemoteIdentity,
+      branch: row.branch,
+      inheritedHead: row.inheritedHead,
+      inheritedStatusDigest: row.inheritedStatusDigest,
+      authorityRevision: row.authorityRevision,
+      deviceRepositoryLocationId: row.deviceRepositoryLocationId,
+      deviceRepositoryLocationRevision: row.deviceRepositoryLocationRevision,
+      deviceRepositoryPathDigest: row.deviceRepositoryPathDigest,
+      deviceRepositoryObservedAt: new Date(row.deviceRepositoryObservedAt).toISOString(),
+      provenanceKind: row.provenanceKind,
+      proofRequestId: row.proofRequestId,
+      proofIssuedAt: new Date(row.proofIssuedAt).toISOString(),
+      deviceProofDigest: row.deviceProofDigest,
+      attestedByUserId: row.attestedByUserId,
+      createdAt: new Date(row.createdAt).toISOString(),
+    },
+  });
+  return {
+    classification,
+    goalId: row.goalId,
+    goalVersionId: row.goalVersionId,
+    goalVersion: row.goalVersion,
+    goalRepoBindingId: row.goalRepoBindingId,
+    providerThreadBindingId: row.providerThreadBindingId,
+    sessionId: row.sessionId,
+    providerGoalId: row.providerGoalId,
+    providerThreadId: row.providerThreadId,
+    authorityRevision: row.authorityRevision,
+    attestation,
+  };
+}
+
+function genericReadbackFromAttestation(
+  attestation: ProviderGoalBindingAttestationReadback,
+): GenericProviderGoalAdoptionReadback {
+  return {
+    classification: "PROVIDER_GOAL_GENERIC_ADOPTED",
+    goalId: attestation.attestation.goalId,
+    goalVersionId: attestation.attestation.goalVersionId,
+    goalVersion: attestation.attestation.goalVersion,
+    goalRepoBindingId: attestation.attestation.goalRepoBindingId,
+    providerThreadBindingId: attestation.attestation.providerThreadBindingId,
+    sessionId: attestation.attestation.sessionId,
+    providerGoalId: attestation.attestation.providerGoalId,
+    providerThreadId: attestation.attestation.providerThreadId,
+    authorityRevision: attestation.attestation.authorityRevision,
     attestation,
   };
 }
@@ -514,4 +683,244 @@ export async function adoptProviderGoal(
     }
   }
   throw new CloudDomainError("LIFECYCLE_RESOLVER_CONCURRENCY_CONFLICT", "provider Goal adoption could not be serialized", 409);
+}
+
+async function adoptGenericOnTransaction(
+  tx: Tx,
+  actorUserId: string,
+  input: GenericProviderGoalAdoptionRequest,
+): Promise<GenericProviderGoalAdoptionReadback> {
+  const organizationId = assertUuid(input.organizationId, "organizationId");
+  const workspaceId = assertUuid(input.workspaceId, "workspaceId");
+  const goalId = assertUuid(input.goalId, "goalId");
+  const goalVersionId = assertUuid(input.goalVersionId, "goalVersionId");
+  const goalRepoBindingId = assertUuid(input.goalRepoBindingId, "goalRepoBindingId");
+  const providerGoalId = requiredText(input.providerGoalId, "providerGoalId", 256);
+  const providerThreadId = requiredText(input.providerThreadId, "providerThreadId", 512);
+  const sessionId = assertUuid(input.sessionId, "sessionId");
+  const deviceId = assertUuid(input.deviceId, "deviceId");
+  const membershipId = assertUuid(input.membershipId, "membershipId");
+  const repositoryId = assertUuid(input.repositoryId, "repositoryId");
+  const canonicalRemoteIdentity = requiredText(input.canonicalRemoteIdentity, "canonicalRemoteIdentity", 2048);
+  const branch = requiredText(input.branch, "branch", 255);
+  const inheritedHead = requiredText(input.inheritedHead, "inheritedHead", 256);
+  const inheritedStatusDigest = assertDigest(input.inheritedStatusDigest, "inheritedStatusDigest");
+  const goalContractDigest = assertDigest(input.goalContractDigest, "goalContractDigest");
+  if (!Number.isInteger(input.goalVersion) || input.goalVersion < 1) fail("GENERIC_PROVIDER_ADOPTION_INPUT_INVALID", "goalVersion is invalid", 400);
+  if (!Number.isInteger(input.expectedAuthorityRevision) || input.expectedAuthorityRevision < 1) fail("GENERIC_PROVIDER_ADOPTION_INPUT_INVALID", "expectedAuthorityRevision is invalid", 400);
+
+  const providerAttestationRequest = assertGenericProviderAttestationShape({
+    ...input,
+    organizationId,
+    workspaceId,
+    goalId,
+    goalVersionId,
+    goalRepoBindingId,
+    providerGoalId,
+    providerThreadId,
+    sessionId,
+    deviceId,
+    membershipId,
+    repositoryId,
+    canonicalRemoteIdentity,
+    branch,
+    inheritedHead,
+    inheritedStatusDigest,
+    goalContractDigest,
+  });
+  const providerReadback = providerAttestationRequest.providerReadback!;
+  const now = Date.now();
+  const requestDigest = genericAdoptionRequestDigest({
+    ...input,
+    organizationId,
+    workspaceId,
+    goalId,
+    goalVersionId,
+    goalRepoBindingId,
+    providerGoalId,
+    providerThreadId,
+    sessionId,
+    deviceId,
+    membershipId,
+    repositoryId,
+    canonicalRemoteIdentity,
+    branch,
+    inheritedHead,
+    inheritedStatusDigest,
+    goalContractDigest,
+  }, providerAttestationRequest);
+
+  await lockScope(tx, organizationId, workspaceId);
+  await tx.$queryRaw`SELECT "id" FROM "ControlSession" WHERE "id" = ${sessionId}::uuid AND "organizationId" = ${organizationId}::uuid AND "workspaceId" = ${workspaceId}::uuid FOR UPDATE`;
+  const session = await tx.controlSession.findUnique({ where: { id: sessionId } });
+  if (!session || session.organizationId !== organizationId || session.workspaceId !== workspaceId || session.status !== "ACTIVE") {
+    fail("SESSION_NOT_ACTIVE", "the control session is not active in the requested scope", 409);
+  }
+  if (session.deviceId !== deviceId || session.membershipId !== membershipId || session.repositoryId !== repositoryId) {
+    fail("STALE_AUTHORITY_REVISION", "the current session authority does not match the adoption request", 409);
+  }
+
+  await tx.$queryRaw`SELECT "id" FROM "Membership" WHERE "id" = ${membershipId}::uuid AND "workspaceId" = ${workspaceId}::uuid FOR UPDATE`;
+  const membership = await tx.membership.findUnique({ where: { id_workspaceId: { id: membershipId, workspaceId } } });
+  assertActorMembership(membership, actorUserId, workspaceId);
+  const device = await tx.device.findUnique({ where: { id: deviceId } });
+  if (!device || device.organizationId !== organizationId || device.workspaceId !== workspaceId || device.membershipId !== membershipId || device.status !== "ACTIVE" || !device.desktopLeaseExpiresAt || new Date(device.desktopLeaseExpiresAt).getTime() <= now) {
+    fail("DESKTOP_LEASE_REQUIRED", "an active device lease is required", 409);
+  }
+  const repository = await tx.logicalRepository.findUnique({ where: { id: repositoryId } });
+  if (!repository || repository.organizationId !== organizationId || repository.workspaceId !== workspaceId || repository.status !== "ACTIVE" || repository.normalizedRemoteIdentity !== canonicalRemoteIdentity || repository.defaultBranch !== branch) {
+    fail("REPOSITORY_AUTHORITY_INVALID", "repository identity is not active or does not match the adoption request", 403);
+  }
+  const assignment = await tx.membershipRepositoryAssignment.findUnique({ where: { membershipId_repositoryId: { membershipId, repositoryId } } });
+  if (!assignment || assignment.workspaceId !== workspaceId) fail("REPOSITORY_ASSIGNMENT_REQUIRED", "the active membership is not assigned to the repository", 403);
+
+  await tx.$queryRaw`SELECT "id" FROM "GoalRepoBinding" WHERE "id" = ${goalRepoBindingId}::uuid AND "organizationId" = ${organizationId}::uuid AND "workspaceId" = ${workspaceId}::uuid FOR UPDATE`;
+  await tx.$queryRaw`SELECT "id" FROM "Goal" WHERE "id" = ${goalId}::uuid AND "organizationId" = ${organizationId}::uuid AND "workspaceId" = ${workspaceId}::uuid FOR UPDATE`;
+  await tx.$queryRaw`SELECT "id" FROM "GoalVersion" WHERE "id" = ${goalVersionId}::uuid AND "organizationId" = ${organizationId}::uuid AND "workspaceId" = ${workspaceId}::uuid FOR UPDATE`;
+  const binding = await tx.goalRepoBinding.findUnique({ where: { id: goalRepoBindingId } });
+  const goal = await tx.goal.findUnique({ where: { id: goalId } });
+  const goalVersion = await tx.goalVersion.findUnique({ where: { id: goalVersionId } });
+  if (!goal || goal.organizationId !== organizationId || goal.workspaceId !== workspaceId || goal.status !== "ACTIVE" || goal.runtimeDisposition) {
+    fail("GOAL_AUTHORITY_INVALID", "an ACTIVE non-terminal PlanLoop Goal placeholder is required", 409);
+  }
+  if (goal.codexGoalId !== null || !goal.planloopGoalRef) {
+    if (goal.codexGoalId === providerGoalId && goal.planloopGoalRef === null) {
+      // The idempotent replay case is handled below after the complete
+      // authority chain has been loaded and checked.
+    } else if (goal.codexGoalId) {
+      fail("PROVIDER_GOAL_ID_CONFLICT", "the PlanLoop Goal is already bound to a different provider Goal", 409);
+    } else {
+      fail("GOAL_PLACEHOLDER_REQUIRED", "generic adoption requires an existing PlanLoop Goal placeholder", 409);
+    }
+  }
+  if (!goalVersion || goalVersion.id !== goalVersionId || goalVersion.goalId !== goal.id || goalVersion.organizationId !== organizationId || goalVersion.workspaceId !== workspaceId || goalVersion.version !== input.goalVersion || goalVersion.status !== "ACTIVE" || goalVersion.contractDigest !== goalContractDigest) {
+    fail("GOAL_VERSION_AUTHORITY_INVALID", "the requested ACTIVE GoalVersion is not current", 409);
+  }
+  const contractPayload = goalVersion.contractPayload;
+  const objective = contractPayload && typeof contractPayload === "object" && !Array.isArray(contractPayload)
+    ? (contractPayload as Record<string, unknown>).objective
+    : null;
+  if (typeof objective !== "string" || !objective.trim()) fail("GOAL_OBJECTIVE_MISMATCH", "the active GoalVersion has no canonical objective", 409);
+  if (providerReadback.objective !== objective.trim()) fail("GOAL_OBJECTIVE_MISMATCH", "provider Goal objective does not match the active GoalVersion objective", 409);
+  const replayMode = goal.codexGoalId === providerGoalId && goal.planloopGoalRef === null && session.authorityRevision === input.expectedAuthorityRevision + 1 && session.activeGoalRef === providerGoalId && session.currentGoalRepoBindingId === binding?.id && binding?.authorityRevision === input.expectedAuthorityRevision + 1;
+  const expectedBindingRef = replayMode ? providerGoalId : goal.planloopGoalRef;
+  const expectedBindingRevision = replayMode ? input.expectedAuthorityRevision + 1 : input.expectedAuthorityRevision;
+  if (!binding || binding.organizationId !== organizationId || binding.workspaceId !== workspaceId || binding.sessionId !== sessionId || binding.goalId !== goal.id || binding.goalVersionId !== goalVersion.id || binding.goalVersion !== goalVersion.version || binding.repositoryId !== repositoryId || binding.canonicalRemoteIdentity !== canonicalRemoteIdentity || binding.branch !== branch || binding.inheritedHead !== inheritedHead || binding.inheritedStatusDigest !== inheritedStatusDigest || binding.authorityRevision !== expectedBindingRevision || binding.legacyActiveGoalRef !== expectedBindingRef) {
+    // A changed inherited HEAD/status or authority revision is intentionally
+    // rejected instead of silently rebasing the provider adoption.
+    fail("STALE_AUTHORITY_REVISION", "the Goal repository binding is stale or mismatched", 409);
+  }
+
+  // Generic adoption is intentionally limited to a placeholder chain that
+  // was created by the authoritative Genesis/bootstrap flow. A merely
+  // hand-created ACTIVE Goal/GoalVersion/GoalRepoBinding is not sufficient to
+  // cross the bootstrap exception boundary.
+  if (!replayMode) {
+    await tx.$queryRaw`SELECT "id" FROM "GenesisBootstrap" WHERE "goalRepoBindingId" = ${binding.id}::uuid AND "organizationId" = ${organizationId}::uuid AND "workspaceId" = ${workspaceId}::uuid FOR UPDATE`;
+    const genesis = tx.genesisBootstrap?.findFirst
+      ? await tx.genesisBootstrap.findFirst({ where: { organizationId, workspaceId, repositoryId, sessionId, deviceId, membershipId, goalId: goal.id, goalVersionId: goalVersion.id, goalVersion: goalVersion.version, goalContractDigest: goalVersion.contractDigest, goalRepoBindingId: binding.id, authorityRevision: input.expectedAuthorityRevision, canonicalRemoteIdentity, branch, inheritedHead, inheritedStatusDigest, status: "ACTIVE" }, orderBy: { createdAt: "desc" } })
+      : null;
+    if (genesis) await tx.$queryRaw`SELECT "id" FROM "GenesisGuard" WHERE "id" = ${genesis.guardId}::uuid AND "organizationId" = ${organizationId}::uuid AND "workspaceId" = ${workspaceId}::uuid FOR UPDATE`;
+    const guard = genesis && tx.genesisGuard?.findUnique
+      ? await tx.genesisGuard.findUnique({ where: { id: genesis.guardId } })
+      : null;
+    const genesisAudit = genesis && tx.genesisAuditEvent?.findUnique
+      ? await tx.genesisAuditEvent.findUnique({ where: { genesisId: genesis.id } })
+      : null;
+    const genesisValid = Boolean(genesis && guard && genesisAudit && guard.id === genesis.guardId && guard.organizationId === organizationId && guard.workspaceId === workspaceId && guard.repositoryId === repositoryId && guard.operationId && guard.requestDigest && genesisAudit.genesisId === genesis.id && genesisAudit.guardId === genesis.guardId && genesisAudit.operationId === genesis.operationId && genesisAudit.organizationId === organizationId && genesisAudit.workspaceId === workspaceId && genesisAudit.action === "GENESIS_ADMITTED" && genesisAudit.requestDigest === guard.requestDigest && genesisAudit.payloadDigest && genesisAudit.auditDigest && genesis.sessionActiveGoalRef === binding.legacyActiveGoalRef && genesis.providerGoalId === null && genesis.providerThreadId === null && genesis.providerThreadBindingId === null && genesis.providerAttestationId === null && genesis.providerEvidenceDigest === null && genesis.deviceId === deviceId && genesis.membershipId === membershipId && genesis.goalId === goal.id && genesis.goalVersionId === goalVersion.id && genesis.goalVersion === goalVersion.version && genesis.goalContractDigest === goalVersion.contractDigest && genesis.goalRepoBindingId === binding.id && genesis.authorityRevision === input.expectedAuthorityRevision && genesis.canonicalRemoteIdentity === canonicalRemoteIdentity && genesis.branch === branch && genesis.inheritedHead === inheritedHead && genesis.inheritedStatusDigest === inheritedStatusDigest);
+    if (!genesisValid) {
+      fail("GENESIS_PROVENANCE_REQUIRED", "generic provider adoption requires an authoritative Genesis-created placeholder", 409);
+    }
+  }
+
+  if (!replayMode) {
+    if (goal.codexGoalId !== null) fail("PROVIDER_GOAL_ID_CONFLICT", "the PlanLoop Goal is already bound to a provider Goal", 409);
+    if (session.authorityRevision !== input.expectedAuthorityRevision || session.currentGoalRepoBindingId !== binding.id || session.activeGoalRef !== binding.legacyActiveGoalRef) {
+      fail("STALE_AUTHORITY_REVISION", "the current session authority is stale or mismatched", 409);
+    }
+  }
+
+  const existingGoal = await tx.goal.findUnique({ where: { codexGoalId: providerGoalId } });
+  if (existingGoal && existingGoal.id !== goal.id) fail("PROVIDER_GOAL_ID_CONFLICT", "the provider Goal identity is already bound to another Goal", 409);
+  await tx.$queryRaw`SELECT "id" FROM "ProviderThreadBinding" WHERE "providerGoalId" = ${providerGoalId} OR "providerThreadId" = ${providerThreadId} ORDER BY "id" ASC FOR UPDATE`;
+  const existingThread = await tx.providerThreadBinding.findFirst({ where: { OR: [{ providerGoalId }, { providerThreadId }] } });
+
+  if (replayMode) {
+    const replay = await tx.providerGoalBindingAttestation.findUnique({ where: { goalRepoBindingId_providerEvidenceDigest: { goalRepoBindingId: binding.id, providerEvidenceDigest: providerReadback.providerEvidenceDigest } } });
+    if (!replay) fail("PROVIDER_GOAL_ADOPTION_ALREADY_APPLIED", "the provider Goal was already adopted with different evidence", 409);
+    if (!existingThread || existingThread.id !== replay.providerThreadBindingId || existingThread.goalId !== goal.id || existingThread.providerGoalId !== providerGoalId || existingThread.providerThreadId !== providerThreadId || !existingThread.reusable || existingThread.terminalDisposition || existingThread.terminalAt) {
+      fail("PROVIDER_EVIDENCE_REPLAY_CONFLICT", "the persisted provider thread binding does not match the adoption replay", 409);
+    }
+    if (replay.goalId !== goal.id || replay.goalRepoBindingId !== binding.id || replay.sessionId !== sessionId || replay.deviceId !== deviceId || replay.membershipId !== membershipId || replay.repositoryId !== repositoryId || replay.goalVersionId !== goalVersion.id || replay.goalVersion !== goalVersion.version || replay.goalContractDigest !== goalVersion.contractDigest || replay.providerGoalId !== providerGoalId || replay.providerThreadId !== providerThreadId || replay.objective !== objective.trim() || replay.canonicalRemoteIdentity !== canonicalRemoteIdentity || replay.branch !== branch || replay.inheritedHead !== inheritedHead || replay.inheritedStatusDigest !== inheritedStatusDigest || replay.authorityRevision !== binding.authorityRevision) {
+      fail("PROVIDER_EVIDENCE_REPLAY_CONFLICT", "the replay request does not match the persisted generic provider adoption authority", 409);
+    }
+    assertReplayEvidence(providerAttestationRequest, replay);
+    assertReplayProof(providerAttestationRequest, replay, device, now);
+    const adoptionAudit = tx.auditEvent.findFirst
+      ? await tx.auditEvent.findFirst({ where: { action: "PROVIDER_GOAL_GENERIC_ADOPTED", resourceId: goal.id, organizationId }, orderBy: { createdAt: "desc" } })
+      : null;
+    const storedRequestDigest = adoptionAudit?.metadata && typeof adoptionAudit.metadata === "object" && !Array.isArray(adoptionAudit.metadata)
+      ? (adoptionAudit.metadata as Record<string, unknown>).genericAdoptionRequestDigest
+      : null;
+    if (storedRequestDigest !== requestDigest) fail("PROVIDER_EVIDENCE_REPLAY_CONFLICT", "the replay request differs from the original generic adoption request");
+    if (new Date(replay.expiresAt).getTime() <= now) fail("FRESH_PROVIDER_ACTIVE_READBACK_REQUIRED", "the persisted provider attestation has expired and requires a fresh ACTIVE readback");
+    return genericReadback(replay);
+  }
+
+  if (existingThread) fail("PROVIDER_THREAD_ID_CONFLICT", "the provider Goal or thread identity is already bound", 409);
+  await tx.goal.update({ where: { id: goal.id }, data: { codexGoalId: providerGoalId, planloopGoalRef: null } });
+  const nextAuthorityRevision = input.expectedAuthorityRevision + 1;
+  await tx.goalRepoBinding.update({ where: { id: binding.id }, data: { legacyActiveGoalRef: providerGoalId, authorityRevision: nextAuthorityRevision } });
+  await tx.controlSession.update({ where: { id: sessionId }, data: { activeGoalRef: providerGoalId, currentGoalRepoBindingId: binding.id, currentGoalRepoBindingOrganizationId: organizationId, currentGoalRepoBindingWorkspaceId: workspaceId, repositoryId, authorityRevision: nextAuthorityRevision } });
+
+  // The attestation helper observes the just-updated rows inside the same
+  // serializable transaction. It creates the ProviderThreadBinding and
+  // attestation only if every proof and authority invariant succeeds.
+  const attestation = await attestProviderGoalBindingInTransaction(tx, actorUserId, providerAttestationRequest, now);
+  await tx.auditEvent.create({
+    data: {
+      organizationId,
+      actorUserId,
+      action: "PROVIDER_GOAL_GENERIC_ADOPTED",
+      resourceType: "GOAL",
+      resourceId: goal.id,
+      metadata: {
+        classification: "PROVIDER_GOAL_GENERIC_ADOPTED",
+        goalId: goal.id,
+        goalVersionId: goalVersion.id,
+        goalRepoBindingId: binding.id,
+        providerGoalId,
+        providerThreadId,
+        authorityRevisionBefore: input.expectedAuthorityRevision,
+        authorityRevisionAfter: nextAuthorityRevision,
+        providerEvidenceDigest: providerReadback.providerEvidenceDigest,
+        genericAdoptionRequestDigest: requestDigest,
+      },
+    },
+  });
+  return genericReadbackFromAttestation(attestation.readback);
+}
+
+/**
+ * Converts an authoritative Genesis-created PlanLoop placeholder Goal into a
+ * provider-backed Goal. This is intentionally separate from the frozen
+ * lifecycle-resolver candidate operation and never accepts its candidate
+ * digest or objective.
+ */
+export async function adoptGenericProviderGoal(
+  prisma: PrismaClient,
+  actorUserId: string,
+  input: GenericProviderGoalAdoptionRequest,
+): Promise<GenericProviderGoalAdoptionReadback> {
+  const normalizedActor = assertUuid(actorUserId, "actorUserId");
+  if (!input || typeof input !== "object") fail("GENERIC_PROVIDER_ADOPTION_INPUT_INVALID", "generic adoption request is invalid", 400);
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      return await (prisma as Db).$transaction((tx: Tx) => adoptGenericOnTransaction(tx, normalizedActor, input), { isolationLevel: "Serializable" });
+    } catch (error) {
+      const code = (error as { code?: unknown } | null)?.code;
+      if ((code !== "P2002" && code !== "P2034") || attempt === 2) throw error;
+    }
+  }
+  throw new CloudDomainError("GENERIC_PROVIDER_ADOPTION_CONCURRENCY_CONFLICT", "generic provider Goal adoption could not be serialized", 409);
 }

@@ -7,7 +7,7 @@ import {
   digestProviderGoalReadback,
   type ProviderGoalBindingAttestationRequest,
 } from "@planloop/shared-contracts";
-import { adoptProviderGoal, FROZEN_SUBJECT_HASH_CANDIDATE_DIGEST, LIFECYCLE_RESOLVER_OBJECTIVE } from "../src/lifecycleResolverService.js";
+import { adoptGenericProviderGoal, adoptProviderGoal, FROZEN_SUBJECT_HASH_CANDIDATE_DIGEST, LIFECYCLE_RESOLVER_OBJECTIVE } from "../src/lifecycleResolverService.js";
 
 const ids = {
   organizationId: "11111111-1111-4111-8111-111111111111",
@@ -68,7 +68,11 @@ function fixture() {
   const goal: any = { id: ids.goalId, organizationId: ids.organizationId, workspaceId: ids.workspaceId, codexGoalId: null, planloopGoalRef: "planloop-goal-legacy-ref", status: "ACTIVE", runtimeDisposition: null };
   const goalVersion: any = { id: ids.goalVersionId, organizationId: ids.organizationId, workspaceId: ids.workspaceId, goalId: ids.goalId, version: 1, status: "ACTIVE", contractDigest: createHash("sha256").update("contract").digest("hex"), contractPayload: { objective: LIFECYCLE_RESOLVER_OBJECTIVE } };
   const binding: any = { id: ids.bindingId, organizationId: ids.organizationId, workspaceId: ids.workspaceId, sessionId: ids.sessionId, goalId: ids.goalId, goalVersionId: ids.goalVersionId, goalVersion: 1, legacyActiveGoalRef: goal.planloopGoalRef, repositoryId: ids.repositoryId, canonicalRemoteIdentity: repository.normalizedRemoteIdentity, branch: repository.defaultBranch, inheritedHead: "37cb6629aa145e2c6db2024852279d87a572c102", inheritedStatusDigest: createHash("sha256").update("status").digest("hex"), authorityRevision: 1, boundAt: new Date(now - 2_000), boundByUserId: ids.actorUserId };
-  const state: any = { organization, workspace, membership, device, repository, location, session, goal, goalVersion, binding, threads: [], attestations: [], nonces: [], audits: [], queries: [], failAttestationCreate: false };
+  const genesisGuard: any = { id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc", organizationId: ids.organizationId, workspaceId: ids.workspaceId, repositoryId: ids.repositoryId, operationId: "dddddddd-dddd-4ddd-8ddd-dddddddddddd", requestDigest: createHash("sha256").update("genesis-request").digest("hex") };
+  const genesisBootstrap: any = { id: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee", guardId: genesisGuard.id, operationId: genesisGuard.operationId, organizationId: ids.organizationId, workspaceId: ids.workspaceId, repositoryId: ids.repositoryId, sessionId: ids.sessionId, sessionActiveGoalRef: goal.planloopGoalRef, deviceId: ids.deviceId, membershipId: ids.membershipId, actorUserId: ids.actorUserId, goalId: ids.goalId, goalVersionId: ids.goalVersionId, goalVersion: 1, goalContractDigest: goalVersion.contractDigest, goalRepoBindingId: ids.bindingId, authorityRevision: 1, canonicalRemoteIdentity: repository.normalizedRemoteIdentity, branch: repository.defaultBranch, inheritedHead: binding.inheritedHead, inheritedStatusDigest: binding.inheritedStatusDigest, providerGoalId: null, providerThreadId: null, providerThreadBindingId: null, providerAttestationId: null, providerEvidenceDigest: null, status: "ACTIVE", createdAt: new Date(now - 1_900) };
+  const genesisAuditEvent: any = { id: "ffffffff-ffff-4fff-8fff-ffffffffffff", genesisId: genesisBootstrap.id, guardId: genesisGuard.id, operationId: genesisGuard.operationId, organizationId: ids.organizationId, workspaceId: ids.workspaceId, actorUserId: ids.actorUserId, action: "GENESIS_ADMITTED", requestDigest: genesisGuard.requestDigest, payloadDigest: createHash("sha256").update("genesis-payload").digest("hex"), auditDigest: createHash("sha256").update("genesis-audit").digest("hex") };
+  const assignment: any = { membershipId: ids.membershipId, repositoryId: ids.repositoryId, workspaceId: ids.workspaceId };
+  const state: any = { organization, workspace, membership, device, repository, location, session, goal, goalVersion, binding, assignment, genesisGuard, genesisBootstrap, genesisAuditEvent, threads: [], attestations: [], nonces: [], audits: [], queries: [], failAttestationCreate: false };
 
   const tx: any = {
     $queryRaw: async (strings: TemplateStringsArray) => { state.queries.push(strings[0]); return []; },
@@ -77,7 +81,7 @@ function fixture() {
     membership: { findUnique: async () => state.membership, findFirst: async () => state.membership },
     device: { findUnique: async () => state.device },
     logicalRepository: { findUnique: async () => state.repository },
-    membershipRepositoryAssignment: { findUnique: async () => ({ membershipId: ids.membershipId, repositoryId: ids.repositoryId, workspaceId: ids.workspaceId }) },
+    membershipRepositoryAssignment: { findUnique: async () => state.assignment },
     deviceRepositoryLocation: { findUnique: async () => state.location },
     controlSession: { findUnique: async () => state.session, update: async ({ data }: any) => { Object.assign(state.session, data); return state.session; } },
     goal: {
@@ -90,6 +94,9 @@ function fixture() {
       findUnique: async () => state.binding,
       update: async ({ data }: any) => { Object.assign(state.binding, data); return state.binding; },
     },
+    genesisBootstrap: { findFirst: async () => state.genesisBootstrap },
+    genesisGuard: { findUnique: async () => state.genesisGuard },
+    genesisAuditEvent: { findUnique: async () => state.genesisAuditEvent },
     providerThreadBinding: {
       findFirst: async () => state.threads[0] ?? null,
       findMany: async () => [...state.threads],
@@ -106,7 +113,7 @@ function fixture() {
     },
     auditEvent: {
       create: async ({ data }: any) => { state.audits.push(data); return data; },
-      findFirst: async () => state.audits.find((audit: any) => audit.action === "PROVIDER_GOAL_ADOPTED") ?? null,
+      findFirst: async ({ where }: any = {}) => state.audits.find((audit: any) => audit.action === where.action) ?? null,
     },
   };
   const prisma: any = {
@@ -138,7 +145,7 @@ function fixture() {
     continuationCandidateDigest: candidateDigest,
     providerAttestationRequest,
   };
-  return { prisma, state, input };
+  return { prisma, state, input, privateKey };
 }
 
 describe("Lifecycle resolver provider adoption", () => {
@@ -245,5 +252,170 @@ describe("Lifecycle resolver provider adoption", () => {
     expect(bindingIndex).toBeGreaterThanOrEqual(0);
     expect(goalIndex).toBeGreaterThanOrEqual(0);
     expect(bindingIndex).toBeLessThan(goalIndex);
+  });
+});
+
+describe("Generic provider Goal adoption", () => {
+  function genericInput() {
+    const { prisma, state, input, privateKey } = fixture();
+    const genericObjective = "PLANLOOP_GENERIC_TEST_OBJECTIVE";
+    state.goalVersion.contractPayload = { objective: genericObjective };
+    const unsignedRequest = {
+      ...(input.providerAttestationRequest as any),
+      providerReadback: {
+        ...((input.providerAttestationRequest as any).providerReadback),
+        objective: genericObjective,
+        providerEvidenceDigest: "",
+      },
+    };
+    unsignedRequest.providerReadback.providerEvidenceDigest = digestProviderGoalReadback({ ...unsignedRequest.providerReadback, providerEvidenceDigest: undefined } as any);
+    const { deviceKeySignature: _signature, ...unsignedForSigning } = unsignedRequest;
+    input.providerAttestationRequest = {
+      ...unsignedRequest,
+      deviceKeySignature: signMessage(null, Buffer.from(canonicalProviderGoalBindingAttestationRequestBytes(unsignedForSigning)), privateKey).toString("base64url"),
+    };
+    return {
+      prisma,
+      state,
+      privateKey,
+      input: {
+        organizationId: input.organizationId,
+        workspaceId: input.workspaceId,
+        goalId: state.goal.id,
+        goalVersionId: state.goalVersion.id,
+        goalVersion: state.goalVersion.version,
+        goalRepoBindingId: state.binding.id,
+        providerGoalId: input.providerGoalId,
+        providerThreadId: input.providerThreadId,
+        sessionId: input.sessionId,
+        deviceId: input.deviceId,
+        membershipId: input.membershipId,
+        repositoryId: input.repositoryId,
+        expectedAuthorityRevision: input.expectedAuthorityRevision,
+        canonicalRemoteIdentity: input.canonicalRemoteIdentity,
+        branch: input.branch,
+        inheritedHead: input.inheritedHead,
+        inheritedStatusDigest: input.inheritedStatusDigest,
+        goalContractDigest: state.goalVersion.contractDigest,
+        providerAttestationRequest: input.providerAttestationRequest,
+      },
+    };
+  }
+
+  it("adopts an existing Genesis placeholder without lifecycle candidate assumptions", async () => {
+    const { prisma, state, input } = genericInput();
+    const result = await adoptGenericProviderGoal(prisma, ids.actorUserId, input);
+    expect(result.classification).toBe("PROVIDER_GOAL_GENERIC_ADOPTED");
+    expect(state.goal.codexGoalId).toBe(input.providerGoalId);
+    expect(state.goal.planloopGoalRef).toBeNull();
+    expect(state.session.activeGoalRef).toBe(input.providerGoalId);
+    expect(state.session.authorityRevision).toBe(2);
+    expect(state.binding.legacyActiveGoalRef).toBe(input.providerGoalId);
+    expect(state.binding.authorityRevision).toBe(2);
+    expect(state.threads).toHaveLength(1);
+    expect(state.attestations).toHaveLength(1);
+    const replay = await adoptGenericProviderGoal(prisma, ids.actorUserId, input);
+    expect(replay.goalId).toBe(result.goalId);
+    expect(state.threads).toHaveLength(1);
+    expect(state.attestations).toHaveLength(1);
+  });
+
+  it("requires the active GoalVersion objective and rejects a stale inherited baseline", async () => {
+    const first = genericInput();
+    const alteredObjective = {
+      ...first.input,
+      providerAttestationRequest: {
+        ...(first.input.providerAttestationRequest as any),
+        providerReadback: {
+          ...((first.input.providerAttestationRequest as any).providerReadback),
+          objective: "UNRELATED_OBJECTIVE",
+        },
+      },
+    };
+    await expect(adoptGenericProviderGoal(first.prisma, ids.actorUserId, alteredObjective as any)).rejects.toMatchObject({ code: "GOAL_OBJECTIVE_MISMATCH" });
+    expect(first.state.goal.codexGoalId).toBeNull();
+    const second = genericInput();
+    await expect(adoptGenericProviderGoal(second.prisma, ids.actorUserId, { ...second.input, inheritedHead: "different-head" })).rejects.toMatchObject({ code: "STALE_AUTHORITY_REVISION" });
+    expect(second.state.goal.codexGoalId).toBeNull();
+  });
+
+  it("rolls back every adoption mutation when attestation creation fails", async () => {
+    const { prisma, state, input } = genericInput();
+    state.failAttestationCreate = true;
+    await expect(adoptGenericProviderGoal(prisma, ids.actorUserId, input)).rejects.toThrow(/fixture attestation failure/);
+    expect(state.goal.codexGoalId).toBeNull();
+    expect(state.goal.planloopGoalRef).toBe("planloop-goal-legacy-ref");
+    expect(state.session.authorityRevision).toBe(1);
+    expect(state.binding.authorityRevision).toBe(1);
+    expect(state.threads).toHaveLength(0);
+    expect(state.attestations).toHaveLength(0);
+    expect(state.audits).toHaveLength(0);
+  });
+
+  it("rejects an ACTIVE placeholder that has no authoritative Genesis provenance", async () => {
+    const { prisma, state, input } = genericInput();
+    state.genesisBootstrap = null;
+    await expect(adoptGenericProviderGoal(prisma, ids.actorUserId, input)).rejects.toMatchObject({ code: "GENESIS_PROVENANCE_REQUIRED" });
+    expect(state.goal.codexGoalId).toBeNull();
+    expect(state.session.authorityRevision).toBe(1);
+    expect(state.binding.authorityRevision).toBe(1);
+  });
+
+  it("fails closed when the active session or desktop lease is no longer usable", async () => {
+    const inactiveSession = genericInput();
+    inactiveSession.state.session.status = "CLOSED";
+    await expect(adoptGenericProviderGoal(inactiveSession.prisma, ids.actorUserId, inactiveSession.input)).rejects.toMatchObject({ code: "SESSION_NOT_ACTIVE" });
+
+    const expiredLease = genericInput();
+    expiredLease.state.device.desktopLeaseExpiresAt = new Date(Date.now() - 1_000);
+    await expect(adoptGenericProviderGoal(expiredLease.prisma, ids.actorUserId, expiredLease.input)).rejects.toMatchObject({ code: "DESKTOP_LEASE_REQUIRED" });
+  });
+
+  it("rejects provider thread collisions and repository identity mismatches", async () => {
+    const collision = genericInput();
+    collision.state.threads.push({ id: randomUUID(), goalId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", providerGoalId: "other-provider-goal", providerThreadId: collision.input.providerThreadId, reusable: true, terminalDisposition: null, terminalAt: null });
+    await expect(adoptGenericProviderGoal(collision.prisma, ids.actorUserId, collision.input)).rejects.toMatchObject({ code: "PROVIDER_THREAD_ID_CONFLICT" });
+    expect(collision.state.goal.codexGoalId).toBeNull();
+
+    const wrongRepository = genericInput();
+    await expect(adoptGenericProviderGoal(wrongRepository.prisma, ids.actorUserId, { ...wrongRepository.input, canonicalRemoteIdentity: "https://github.com/example/other" })).rejects.toMatchObject({ code: "REPOSITORY_AUTHORITY_INVALID" });
+    expect(wrongRepository.state.goal.codexGoalId).toBeNull();
+  });
+
+  it("rejects an invalid device signature before committing provider adoption", async () => {
+    const { prisma, state, input } = genericInput();
+    const signature = (input.providerAttestationRequest as any).deviceKeySignature;
+    input.providerAttestationRequest = { ...(input.providerAttestationRequest as any), deviceKeySignature: `${signature.slice(0, -1)}${signature.endsWith("A") ? "B" : "A"}` };
+    await expect(adoptGenericProviderGoal(prisma, ids.actorUserId, input)).rejects.toMatchObject({ code: "INVALID_DEVICE_PROOF" });
+    expect(state.goal.codexGoalId).toBeNull();
+    expect(state.session.authorityRevision).toBe(1);
+    expect(state.threads).toHaveLength(0);
+    expect(state.attestations).toHaveLength(0);
+  });
+
+  it("rejects stale authority revisions and missing repository assignments", async () => {
+    const stale = genericInput();
+    await expect(adoptGenericProviderGoal(stale.prisma, ids.actorUserId, { ...stale.input, expectedAuthorityRevision: 2 })).rejects.toMatchObject({ code: "STALE_AUTHORITY_REVISION" });
+    expect(stale.state.goal.codexGoalId).toBeNull();
+
+    const unassigned = genericInput();
+    unassigned.state.assignment = null;
+    await expect(adoptGenericProviderGoal(unassigned.prisma, ids.actorUserId, unassigned.input)).rejects.toMatchObject({ code: "REPOSITORY_ASSIGNMENT_REQUIRED" });
+    expect(unassigned.state.goal.codexGoalId).toBeNull();
+  });
+
+  it("rejects a provider observation outside the freshness/binding window", async () => {
+    const { prisma, state, input, privateKey } = genericInput();
+    const readback = (input.providerAttestationRequest as any).providerReadback;
+    const staleReadback = { ...readback, observedAt: new Date(Date.now() - 10 * 60_000).toISOString(), providerEvidenceDigest: "" };
+    staleReadback.providerEvidenceDigest = digestProviderGoalReadback({ ...staleReadback, providerEvidenceDigest: undefined } as any);
+    const unsignedRequest = { ...(input.providerAttestationRequest as any), providerReadback: staleReadback };
+    const { deviceKeySignature: _signature, ...unsignedForSigning } = unsignedRequest;
+    input.providerAttestationRequest = {
+      ...unsignedRequest,
+      deviceKeySignature: signMessage(null, Buffer.from(canonicalProviderGoalBindingAttestationRequestBytes(unsignedForSigning)), privateKey).toString("base64url"),
+    };
+    await expect(adoptGenericProviderGoal(prisma, ids.actorUserId, input)).rejects.toMatchObject({ code: "PROVIDER_OBSERVATION_INVALID" });
+    expect(state.goal.codexGoalId).toBeNull();
   });
 });
