@@ -87,10 +87,8 @@ final class PlanLoopRuntimeService: ObservableObject {
         managedRuntime: ManagedMCPRuntimeConfiguration,
         onReady: @escaping @MainActor () -> Void,
     ) {
-        guard configuration.roots.count == 1,
-              let root = configuration.roots.first,
-              FileManager.default.fileExists(atPath: root.path) else {
-            fail("managed MCP 必須綁定唯一且存在的本地 repo")
+        guard let root = Self.managedBootstrapRoot(from: configuration.roots) else {
+            fail("managed MCP 必須綁定唯一且存在的 planloop bootstrap repo")
             return
         }
         guard locator.missingResources().isEmpty,
@@ -149,6 +147,16 @@ final class PlanLoopRuntimeService: ObservableObject {
         } catch {
             fail("managed runtime 啟動失敗：\(error.localizedDescription)")
         }
+    }
+
+    nonisolated static func managedBootstrapRoot(from roots: [RepoRoot]) -> RepoRoot? {
+        let planloopRoots = roots.filter { $0.alias == "planloop" }
+        guard planloopRoots.count == 1,
+              let root = planloopRoots.first,
+              FileManager.default.fileExists(atPath: root.path) else {
+            return nil
+        }
+        return root
     }
 
     func stop() {
