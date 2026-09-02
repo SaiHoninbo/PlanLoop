@@ -968,6 +968,201 @@ function insertFormattedText(document: Document, range: Range, text: string): Ra
   return nextRange;
 }
 
+type NativeComposerInsertionResult = "SUCCESS" | "UNAVAILABLE" | "PARTIAL_FAILURE";
+type NativeComposerCommandResult = "ACCEPTED" | "REJECTED" | "INVALID";
+
+function composerSelectionIsInside(document: Document, composer: HTMLElement): boolean {
+  const selection = document.getSelection();
+  if (!selection || selection.rangeCount === 0) return false;
+  if (!selection.isCollapsed) return false;
+  const range = selection.getRangeAt(0);
+  return composer.contains(range.commonAncestorContainer);
+}
+
+function nativeComposerIsUsable(document: Document, composer: HTMLElement): boolean {
+  return composer.isConnected
+    && composer.ownerDocument === document
+    && composer.isContentEditable
+    && isUsableComposer(composer)
+    && composerSelectionIsInside(document, composer);
+}
+
+function nativeComposerStructureIsUsable(document: Document, composer: HTMLElement): boolean {
+  return composer.isConnected
+    && composer.ownerDocument === document
+    && composer.isContentEditable
+    && isUsableComposer(composer);
+}
+
+/**
+ * Inserts a quick-action prompt through host-native editing transactions.
+ * Text is always passed to insertText as literal text; line boundaries are
+ * represented by browser editing commands so React/contenteditable hosts can
+ * preserve real paragraph/line-break structure instead of flattening `\n`.
+ */
+function insertNativeMultilineText(
+  document: Document,
+  composer: HTMLElement,
+  text: string,
+): NativeComposerInsertionResult {
+  const execCommand = (document as Document & {
+    execCommand?: (command: string, showUi?: boolean, value?: string) => boolean;
+  }).execCommand;
+  if (typeof execCommand !== "function") return "UNAVAILABLE";
+
+  const lines = text.replace(/\r\n?/g, "\n").split("\n");
+  const normalizedText = lines.join("\n");
+  const normalizedTextContent = normalizedText.replace(/\n/g, "");
+  const baselineTextContent = composer.textContent ?? "";
+  const baselineRenderedText = typeof composer.innerText === "string"
+    ? composer.innerText.replace(/\r\n?/g, "\n")
+    : null;
+  const initialSelection = document.getSelection();
+  const selectedRenderedText = initialSelection && !initialSelection.isCollapsed
+    ? initialSelection.toString().replace(/\r\n?/g, "\n")
+    : "";
+  const baselineBreakCount = composer.querySelectorAll("br").length;
+  let mutated = false;
+  let attempted = false;
+  const nativeInsertionLooksComplete = (): boolean => {
+    // A host can briefly expose a stale selection while its synchronous
+    // input transaction has already committed the complete DOM structure.
+    // Structural evidence is authoritative for that narrow case; incomplete
+    // mutations still fail closed and never reach the fallback.
+    if (!nativeComposerStructureIsUsable(document, composer)) return false;
+    const renderedText = typeof composer.innerText === "string"
+      ? composer.innerText.replace(/\r\n?/g, "\n")
+      : null;
+    const renderedTextContent = composer.textContent ?? "";
+    if (renderedText
+      ? !renderedText.includes(normalizedText)
+      : !renderedTextContent.includes(normalizedTextContent)) return false;
+    const baselineLength = baselineRenderedText?.length ?? baselineTextContent.length;
+    const replacedSelectionLength = Math.min(baselineLength, selectedRenderedText.length);
+    const renderedLength = renderedText?.length ?? renderedTextContent.length;
+    const expectedLength = renderedText ? normalizedText.length : normalizedTextContent.length;
+    const minimumLength = baselineLength - replacedSelectionLength + expectedLength;
+    if (renderedLength < minimumLength) return false;
+    const expectedBreakCount = Math.max(0, lines.length - 1);
+    const observedBreakCount = composer.querySelectorAll("br").length - baselineBreakCount;
+    return observedBreakCount >= expectedBreakCount;
+  };
+  const invoke = (command: string, value?: string): NativeComposerCommandResult => {
+    attempted = true;
+    const baselineHtml = composer.innerHTML;
+    const baselineText = composer.textContent;
+    const baselineSelection = document.getSelection();
+    const baselineAnchor = baselineSelection?.anchorNode ?? null;
+    const baselineOffset = baselineSelection?.anchorOffset ?? -1;
+    let matchingInputObserved = false;
+    const onNativeInput = (event: Event): void => {
+      if (event.target !== composer) return;
+      const input = event as InputEvent;
+      const matchingCommand = command === "insertText"
+        ? input.inputType === "insertText" && input.data === (value ?? null)
+        : command === "insertLineBreak"
+          ? input.inputType === "insertLineBreak"
+          : command === "insertHTML"
+            ? input.inputType === "insertHTML" && input.data === (value ?? null)
+            : false;
+      if (!input.isTrusted || !matchingCommand) return;
+      const contentMutated = composer.innerHTML !== baselineHtml || composer.textContent !== baselineText;
+      const breakMutated = composer.querySelectorAll("br").length > baselineBreakCount;
+      matchingInputObserved = contentMutated
+        && (command === "insertText" || breakMutated);
+    };
+    composer.addEventListener("input", onNativeInput, true);
+    let accepted = false;
+    try {
+      accepted = command === "insertText" || command === "insertHTML"
+        ? execCommand.call(document, command, false, value)
+        : execCommand.call(document, command, false);
+    } catch {
+      accepted = false;
+    } finally {
+      composer.removeEventListener("input", onNativeInput, true);
+    }
+    if (!accepted) {
+      // A host may synchronously mutate the editor and still report a false
+      // command result. Treat that as an invalid/partial native transaction so
+      // the deterministic whole-prompt fallback cannot duplicate the prefix.
+      if (!composer.isConnected
+        || composer.ownerDocument !== document
+        || !isUsableComposer(composer)
+      ) {
+        return "INVALID";
+      }
+      // Some controlled editors dispatch the matching native input event
+      // synchronously but report false and reconcile their DOM/selection on a
+      // later render tick. The trusted event plus its contemporaneous DOM
+      // mutation is command-specific evidence that the host accepted this
+      // transaction; do not replay the entire prompt.
+      if (matchingInputObserved) {
+        mutated = true;
+        return "ACCEPTED";
+      }
+      const selection = document.getSelection();
+      if (composer.innerHTML !== baselineHtml || composer.textContent !== baselineText) {
+        mutated = true;
+        // Chromium/ChatGPT can synchronously commit a complete native
+        // multiline edit while still reporting a false command result.  If
+        // the whole literal prompt and its expected break structure are
+        // already present, accept that completed transaction; otherwise keep
+        // the fail-closed partial-mutation behavior.
+        return nativeInsertionLooksComplete() ? "ACCEPTED" : "INVALID";
+      }
+      if (!composerSelectionIsInside(document, composer)) return "INVALID";
+      if (selection?.anchorNode !== baselineAnchor || selection.anchorOffset !== baselineOffset) {
+        return "INVALID";
+      }
+      return "REJECTED";
+    }
+    const selection = document.getSelection();
+    const observedChange = composer.innerHTML !== baselineHtml
+      || composer.textContent !== baselineText
+      || selection?.anchorNode !== baselineAnchor
+      || selection?.anchorOffset !== baselineOffset;
+    if (matchingInputObserved) {
+      mutated = true;
+      return "ACCEPTED";
+    }
+    if (!observedChange) return "REJECTED";
+    mutated = true;
+    if (nativeComposerIsUsable(document, composer)) return "ACCEPTED";
+    // A host may transiently expose a stale selection immediately after a
+    // successful native transaction.  Only treat it as success when the
+    // complete prompt and every expected line-break structure are present;
+    // genuinely incomplete mutations still fail closed below.
+    return nativeInsertionLooksComplete() ? "ACCEPTED" : "INVALID";
+  };
+
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index] ?? "";
+    if (line) {
+      const textResult = invoke("insertText", line);
+      if (textResult === "INVALID") return "PARTIAL_FAILURE";
+      if (textResult !== "ACCEPTED") return mutated ? "PARTIAL_FAILURE" : "UNAVAILABLE";
+    }
+    if (index >= lines.length - 1) continue;
+
+    // Chromium/ChatGPT may not expose insertLineBreak.  The fixed literal
+    // <br> is the smallest browser-native equivalent and never includes user
+    // text, so Markdown/HTML-like prompt content remains literal.
+    const lineBreakResult = invoke("insertLineBreak");
+    if (lineBreakResult === "INVALID") return "PARTIAL_FAILURE";
+    if (lineBreakResult === "REJECTED") {
+      const htmlResult = invoke("insertHTML", "<br>");
+      if (htmlResult === "INVALID") return "PARTIAL_FAILURE";
+      if (htmlResult !== "ACCEPTED") return mutated ? "PARTIAL_FAILURE" : "UNAVAILABLE";
+    }
+  }
+
+  // An empty prompt has no transactions to observe; preserve the existing
+  // successful no-op behavior while still requiring a real native command for
+  // non-empty content.
+  return attempted || !text ? "SUCCESS" : "UNAVAILABLE";
+}
+
 const CLIPBOARD_HTML_TAGS = new Set([
   "A", "B", "BLOCKQUOTE", "BR", "CODE", "DEL", "DIV", "EM", "H1", "H2", "H3", "H4", "H5", "H6",
   "I", "LI", "OL", "P", "PRE", "S", "SPAN", "STRONG", "U", "UL",
@@ -1167,23 +1362,20 @@ export function fillComposer(
     const currentSelection = document.getSelection();
     currentSelection?.removeAllRanges();
     currentSelection?.addRange(nextRange);
-    const execCommand = (document as Document & {
-      execCommand?: (command: string, showUi?: boolean, value?: string) => boolean;
-    }).execCommand;
     // ChatGPT owns a React/contenteditable editor. Prefer its browser-native
-    // editing transaction so the host's internal editor state and the DOM stay
-    // synchronized through the same path as a real user edit. Native
-    // execCommand dispatches the host beforeinput/input lifecycle itself; do
-    // not emit a second synthetic transaction when it succeeds.
-    if (typeof execCommand === "function") {
-      try {
-        if (execCommand.call(document, "insertText", false, prompt)) return true;
-      } catch {
-        // Some hosts expose execCommand but throw when the editing command is
-        // unavailable. Treat that exactly like a rejected native transaction
-        // and use the bounded deterministic fallback below.
-      }
-    }
+    // editing transactions so the host's internal editor state and the DOM
+    // stay synchronized through the same path as a real user edit. A newline
+    // must be a separate native line-break transaction; embedding `\n` in one
+    // insertText command is flattened by ChatGPT into whitespace. Native
+    // commands dispatch the host beforeinput/input lifecycle themselves, so do
+    // not emit a second synthetic transaction when every transaction succeeds.
+    const nativeResult = insertNativeMultilineText(document, composer, prompt);
+    if (nativeResult === "SUCCESS") return true;
+    // If a native command already mutated the host before a later transaction
+    // failed, do not replay the whole prompt through the deterministic fallback
+    // (that would duplicate the prefix). Fail closed and let the caller report
+    // the blocked quick action.
+    if (nativeResult === "PARTIAL_FAILURE") return false;
     // Older hosts/test DOMs may not expose execCommand. Only this deterministic
     // fallback emits synthetic events and materializes visible line breaks.
     if (!dispatchBeforeInput(composer, prompt, "insertText")) return false;

@@ -58,6 +58,51 @@ function markRendered(button: HTMLButtonElement): void {
   });
 }
 
+function installNativeContenteditableEditor(
+  dom: JSDOM,
+  composer: HTMLElement,
+  options: { lineBreak?: boolean } = {},
+) {
+  const insertBreak = (selection: Selection, range: Range): void => {
+    const breakNode = dom.window.document.createElement("br");
+    range.deleteContents();
+    range.insertNode(breakNode);
+    const caret = dom.window.document.createRange();
+    caret.setStartAfter(breakNode);
+    caret.collapse(true);
+    selection.removeAllRanges();
+    selection.addRange(caret);
+  };
+  const execCommand = vi.fn((command: string, _showUi?: boolean, value?: string) => {
+    const selection = dom.window.document.getSelection();
+    if (!selection || selection.rangeCount === 0) return false;
+    const range = selection.getRangeAt(0);
+    if (command === "insertText" && typeof value === "string") {
+      range.deleteContents();
+      const textNode = dom.window.document.createTextNode(value);
+      range.insertNode(textNode);
+      const caret = dom.window.document.createRange();
+      caret.setStartAfter(textNode);
+      caret.collapse(true);
+      selection.removeAllRanges();
+      selection.addRange(caret);
+      return true;
+    }
+    if (command === "insertLineBreak") {
+      if (options.lineBreak === false) return false;
+      insertBreak(selection, range);
+      return true;
+    }
+    if (command === "insertHTML" && value === "<br>") {
+      insertBreak(selection, range);
+      return true;
+    }
+    return false;
+  });
+  Object.defineProperty(dom.window.document, "execCommand", { configurable: true, value: execCommand });
+  return execCommand;
+}
+
 describe("quick action composer insertion", () => {
   it("pastes textarea content with native newlines and insertFromPaste events", () => {
     const dom = createDom();
@@ -104,7 +149,7 @@ describe("quick action composer insertion", () => {
     expect(selection?.anchorOffset).toBe(composer.childNodes.length);
   });
 
-  it("uses the host-native editing transaction for multiline quick-action prompts", () => {
+  it("uses separate host-native text and line-break transactions for multiline quick-action prompts", () => {
     const dom = createDom(`<main><div id="prompt-textarea" contenteditable="true"></div></main>`);
     const composer = dom.window.document.querySelector<HTMLElement>("#prompt-textarea")!;
     Object.defineProperty(composer, "isContentEditable", { value: true });
@@ -113,20 +158,74 @@ describe("quick action composer insertion", () => {
     const input = vi.fn();
     composer.addEventListener("beforeinput", beforeInput);
     composer.addEventListener("input", input);
-    const execCommand = vi.fn((command: string, _showUi?: boolean, value?: string) => {
-      if (command !== "insertText" || typeof value !== "string") return false;
-      composer.textContent = value;
-      return true;
-    });
-    Object.defineProperty(dom.window.document, "execCommand", { configurable: true, value: execCommand });
+    const execCommand = installNativeContenteditableEditor(dom, composer);
 
     const prompt = "第一段\n\n**第二段**：\n1. 第一項\n2. 第二項";
     expect(fillComposer(dom.window.document, prompt)).toBe(true);
-    expect(execCommand).toHaveBeenCalledWith("insertText", false, prompt);
-    expect(composer.textContent).toBe(prompt);
-    expect(composer.innerHTML).not.toContain("<br>");
+    expect(execCommand.mock.calls).toEqual([
+      ["insertText", false, "第一段"],
+      ["insertLineBreak", false],
+      ["insertLineBreak", false],
+      ["insertText", false, "**第二段**："],
+      ["insertLineBreak", false],
+      ["insertText", false, "1. 第一項"],
+      ["insertLineBreak", false],
+      ["insertText", false, "2. 第二項"],
+    ]);
+    expect(composer.innerHTML).toBe("第一段<br><br>**第二段**：<br>1. 第一項<br>2. 第二項");
+    expect(composer.textContent).toBe("第一段**第二段**：1. 第一項2. 第二項");
+    expect(composer.querySelectorAll("br")).toHaveLength(4);
     expect(beforeInput).not.toHaveBeenCalled();
     expect(input).not.toHaveBeenCalled();
+    const selection = dom.window.document.getSelection();
+    expect(selection?.rangeCount).toBe(1);
+    expect(selection?.isCollapsed).toBe(true);
+    expect(composer.contains(selection?.anchorNode ?? null)).toBe(true);
+    expect(selection?.anchorNode).toBe(composer);
+    expect(selection?.anchorOffset).toBe(composer.childNodes.length);
+  });
+
+  it("uses a fixed native HTML break only when insertLineBreak is unavailable", () => {
+    const dom = createDom(`<main><div id="prompt-textarea" contenteditable="true"></div></main>`);
+    const composer = dom.window.document.querySelector<HTMLElement>("#prompt-textarea")!;
+    Object.defineProperty(composer, "isContentEditable", { value: true });
+    composer.focus();
+    const beforeInput = vi.fn();
+    const input = vi.fn();
+    composer.addEventListener("beforeinput", beforeInput);
+    composer.addEventListener("input", input);
+    const execCommand = installNativeContenteditableEditor(dom, composer, { lineBreak: false });
+
+    expect(fillComposer(dom.window.document, "第一行\n第二行")).toBe(true);
+    expect(execCommand.mock.calls).toEqual([
+      ["insertText", false, "第一行"],
+      ["insertLineBreak", false],
+      ["insertHTML", false, "<br>"],
+      ["insertText", false, "第二行"],
+    ]);
+    expect(composer.innerHTML).toBe("第一行<br>第二行");
+    expect(beforeInput).not.toHaveBeenCalled();
+    expect(input).not.toHaveBeenCalled();
+  });
+
+  it("normalizes CRLF and keeps Markdown/HTML-like text literal in native transactions", () => {
+    const dom = createDom(`<main><div id="prompt-textarea" contenteditable="true"></div></main>`);
+    const composer = dom.window.document.querySelector<HTMLElement>("#prompt-textarea")!;
+    Object.defineProperty(composer, "isContentEditable", { value: true });
+    composer.focus();
+    const execCommand = installNativeContenteditableEditor(dom, composer);
+
+    const prompt = "<b>literal</b>\r\n\r\n**Markdown**";
+    expect(fillComposer(dom.window.document, prompt)).toBe(true);
+    expect(execCommand.mock.calls).toEqual([
+      ["insertText", false, "<b>literal</b>"],
+      ["insertLineBreak", false],
+      ["insertLineBreak", false],
+      ["insertText", false, "**Markdown**"],
+    ]);
+    expect(composer.innerHTML).toBe("&lt;b&gt;literal&lt;/b&gt;<br><br>**Markdown**");
+    expect(composer.querySelector("b")).toBeNull();
+    expect(composer.textContent).toBe("<b>literal</b>**Markdown**");
   });
 
   it("falls back safely when the host-native editing transaction throws", () => {
@@ -142,6 +241,199 @@ describe("quick action composer insertion", () => {
     expect(fillComposer(dom.window.document, "第一行\n第二行")).toBe(true);
     expect(execCommand).toHaveBeenCalledTimes(1);
     expect(beforeInput).toHaveBeenCalledTimes(1);
+    expect(composer.innerHTML).toBe("第一行<br>第二行");
+  });
+
+  it("falls back when a native command reports success without changing the composer", () => {
+    const dom = createDom(`<main><div id="prompt-textarea" contenteditable="true"></div></main>`);
+    const composer = dom.window.document.querySelector<HTMLElement>("#prompt-textarea")!;
+    Object.defineProperty(composer, "isContentEditable", { value: true });
+    composer.focus();
+    const beforeInput = vi.fn();
+    composer.addEventListener("beforeinput", beforeInput);
+    const execCommand = vi.fn(() => true);
+    Object.defineProperty(dom.window.document, "execCommand", { configurable: true, value: execCommand });
+
+    expect(fillComposer(dom.window.document, "第一行\n第二行")).toBe(true);
+    expect(execCommand).toHaveBeenCalledWith("insertText", false, "第一行");
+    expect(beforeInput).toHaveBeenCalledTimes(1);
+    expect(composer.innerHTML).toBe("第一行<br>第二行");
+  });
+
+  it("does not trust a ProseMirror no-op command without native input evidence", () => {
+    const dom = createDom(`<main><div id="prompt-textarea" class="ProseMirror" data-virtualkeyboard="true" contenteditable="true"></div></main>`);
+    const composer = dom.window.document.querySelector<HTMLElement>("#prompt-textarea")!;
+    Object.defineProperty(composer, "isContentEditable", { value: true });
+    composer.focus();
+    const beforeInput = vi.fn();
+    composer.addEventListener("beforeinput", beforeInput);
+    const execCommand = vi.fn(() => false);
+    Object.defineProperty(dom.window.document, "execCommand", { configurable: true, value: execCommand });
+
+    expect(fillComposer(dom.window.document, "第一行\n第二行")).toBe(true);
+    expect(execCommand).toHaveBeenCalledWith("insertText", false, "第一行");
+    expect(beforeInput).toHaveBeenCalledTimes(1);
+    expect(composer.innerHTML).toBe("第一行<br>第二行");
+  });
+
+  it("keeps HTML-like fallback prompt text literal and inert", () => {
+    const dom = createDom(`<main><div id="prompt-textarea" contenteditable="true"></div></main>`);
+    const composer = dom.window.document.querySelector<HTMLElement>("#prompt-textarea")!;
+    Object.defineProperty(composer, "isContentEditable", { value: true });
+    composer.focus();
+
+    const prompt = "<script>alert(1)</script>\n<img src=x onerror=alert(2)>";
+    expect(fillComposer(dom.window.document, prompt)).toBe(true);
+    expect(composer.innerHTML).toBe("&lt;script&gt;alert(1)&lt;/script&gt;<br>&lt;img src=x onerror=alert(2)&gt;");
+    expect(composer.querySelector("script, img")).toBeNull();
+    expect(composer.textContent).toContain("<script>alert(1)</script>");
+    expect(composer.textContent).toContain("<img src=x onerror=alert(2)>");
+  });
+
+  it("fails closed after a partial native mutation instead of duplicating through fallback", () => {
+    const dom = createDom(`<main><div id="prompt-textarea" contenteditable="true"></div></main>`);
+    const composer = dom.window.document.querySelector<HTMLElement>("#prompt-textarea")!;
+    Object.defineProperty(composer, "isContentEditable", { value: true });
+    composer.focus();
+    const beforeInput = vi.fn();
+    composer.addEventListener("beforeinput", beforeInput);
+    const execCommand = vi.fn((command: string, _showUi?: boolean, value?: string) => {
+      if (command === "insertText" && value === "第一行") {
+        const selection = dom.window.document.getSelection()!;
+        const range = selection.getRangeAt(0);
+        const textNode = dom.window.document.createTextNode(value);
+        range.insertNode(textNode);
+        const caret = dom.window.document.createRange();
+        caret.setStartAfter(textNode);
+        caret.collapse(true);
+        selection.removeAllRanges();
+        selection.addRange(caret);
+        return true;
+      }
+      return false;
+    });
+    Object.defineProperty(dom.window.document, "execCommand", { configurable: true, value: execCommand });
+
+    expect(fillComposer(dom.window.document, "第一行\n第二行")).toBe(false);
+    expect(execCommand.mock.calls).toEqual([
+      ["insertText", false, "第一行"],
+      ["insertLineBreak", false],
+      ["insertHTML", false, "<br>"],
+    ]);
+    expect(composer.innerHTML).toBe("第一行");
+    expect(beforeInput).not.toHaveBeenCalled();
+  });
+
+  it("treats a false command result with a synchronous mutation as partial", () => {
+    const dom = createDom(`<main><div id="prompt-textarea" contenteditable="true"></div></main>`);
+    const composer = dom.window.document.querySelector<HTMLElement>("#prompt-textarea")!;
+    Object.defineProperty(composer, "isContentEditable", { value: true });
+    composer.focus();
+    const beforeInput = vi.fn();
+    composer.addEventListener("beforeinput", beforeInput);
+    const execCommand = vi.fn((command: string, _showUi?: boolean, value?: string) => {
+      if (command !== "insertText" || typeof value !== "string") return false;
+      composer.textContent = value;
+      return false;
+    });
+    Object.defineProperty(dom.window.document, "execCommand", { configurable: true, value: execCommand });
+
+    expect(fillComposer(dom.window.document, "第一行\n第二行")).toBe(false);
+    expect(execCommand).toHaveBeenCalledWith("insertText", false, "第一行");
+    expect(execCommand).not.toHaveBeenCalledWith("insertHTML", false, "<br>");
+    expect(composer.textContent).toBe("第一行");
+    expect(beforeInput).not.toHaveBeenCalled();
+  });
+
+  it("accepts a host commit when the final native command reports false after the complete edit", () => {
+    const dom = createDom(`<main><div id="prompt-textarea" contenteditable="true"></div></main>`);
+    const composer = dom.window.document.querySelector<HTMLElement>("#prompt-textarea")!;
+    Object.defineProperty(composer, "isContentEditable", { value: true });
+    Object.defineProperty(composer, "innerText", {
+      configurable: true,
+      get: () => composer.innerHTML.replace(/<br>/g, "\n"),
+    });
+    composer.focus();
+    const insertBreak = (selection: Selection, range: Range): void => {
+      const br = dom.window.document.createElement("br");
+      range.insertNode(br);
+      const caret = dom.window.document.createRange();
+      caret.setStartAfter(br);
+      caret.collapse(true);
+      selection.removeAllRanges();
+      selection.addRange(caret);
+    };
+    const execCommand = vi.fn((command: string, _showUi?: boolean, value?: string) => {
+      const selection = dom.window.document.getSelection()!;
+      const range = selection.getRangeAt(0);
+      if (command === "insertText" && typeof value === "string") {
+        const node = dom.window.document.createTextNode(value);
+        range.insertNode(node);
+        const caret = dom.window.document.createRange();
+        caret.setStartAfter(node);
+        caret.collapse(true);
+        selection.removeAllRanges();
+        selection.addRange(caret);
+        const isFinal = value === "第二行";
+        return !isFinal;
+      }
+      if (command === "insertLineBreak") {
+        insertBreak(selection, range);
+        return true;
+      }
+      return false;
+    });
+    Object.defineProperty(dom.window.document, "execCommand", { configurable: true, value: execCommand });
+
+    expect(fillComposer(dom.window.document, "第一行\n第二行")).toBe(true);
+    expect(composer.innerHTML).toBe("第一行<br>第二行");
+    expect(execCommand).toHaveBeenCalledWith("insertText", false, "第二行");
+  });
+
+  it("accepts a complete native replacement when the selected range is shorter than the prompt", () => {
+    const dom = createDom(`<main><div id="prompt-textarea" contenteditable="true">舊文字</div></main>`);
+    const composer = dom.window.document.querySelector<HTMLElement>("#prompt-textarea")!;
+    Object.defineProperty(composer, "isContentEditable", { value: true });
+    Object.defineProperty(composer, "innerText", {
+      configurable: true,
+      get: () => composer.innerHTML.replace(/<br>/g, "\n"),
+    });
+    composer.focus();
+    const initialRange = dom.window.document.createRange();
+    initialRange.setStart(composer.firstChild!, 0);
+    initialRange.setEnd(composer.firstChild!, 3);
+    const initialSelection = dom.window.document.getSelection()!;
+    initialSelection.removeAllRanges();
+    initialSelection.addRange(initialRange);
+    const execCommand = vi.fn((command: string, _showUi?: boolean, value?: string) => {
+      const selection = dom.window.document.getSelection()!;
+      const range = selection.getRangeAt(0);
+      if (command === "insertText" && typeof value === "string") {
+        range.deleteContents();
+        const node = dom.window.document.createTextNode(value);
+        range.insertNode(node);
+        const caret = dom.window.document.createRange();
+        caret.setStartAfter(node);
+        caret.collapse(true);
+        selection.removeAllRanges();
+        selection.addRange(caret);
+        return value !== "第二行";
+      }
+      if (command === "insertLineBreak") {
+        const br = dom.window.document.createElement("br");
+        range.insertNode(br);
+        const caret = dom.window.document.createRange();
+        caret.setStartAfter(br);
+        caret.collapse(true);
+        selection.removeAllRanges();
+        selection.addRange(caret);
+        return true;
+      }
+      return false;
+    });
+    Object.defineProperty(dom.window.document, "execCommand", { configurable: true, value: execCommand });
+
+    expect(fillComposer(dom.window.document, "第一行\n第二行")).toBe(true);
     expect(composer.innerHTML).toBe("第一行<br>第二行");
   });
 
