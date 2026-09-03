@@ -339,22 +339,31 @@ describe("one-click clipboard image command", () => {
     outside.dataset.testid = "attachment-card";
     fixture.dom.window.document.querySelector("main")!.append(outside);
     const read = vi.fn(async () => [textItem(fixture.dom, "bound fallback")]);
+    const events: Array<Record<string, unknown>> = [];
     Object.defineProperty(fixture.dom.window.document, "execCommand", {
       configurable: true,
       value: vi.fn(() => false),
     });
 
-    const result = await executeClipboardCommand(fixture.dom.window.document, "fill", null, false, { read });
+    const result = await executeClipboardCommand(fixture.dom.window.document, "fill", null, false, { read }, {
+      diagnostics: { record: event => events.push(event as unknown as Record<string, unknown>) },
+    });
 
     expect(result).toEqual({ status: "FILLED" });
     expect(read).toHaveBeenCalledTimes(1);
     expect(fixture.composer.value).toBe("bound fallback");
+    expect(events).toEqual(expect.arrayContaining([
+      expect.objectContaining({ phase: "host_paste_event", resultCode: "HOST_PASTE_EVENT_START" }),
+      expect.objectContaining({ phase: "host_paste_event", resultCode: "CUSTOM_TEXT_FALLBACK_START", fallbackStarted: true }),
+    ]));
+    expect(JSON.stringify(events)).not.toContain("bound fallback");
   });
 
   it("does not treat a generic host shell as an image or create a send receipt", async () => {
     vi.useFakeTimers();
     const fixture = commandFixture();
     const read = vi.fn(async () => [textItem(fixture.dom, "fallback must not run")]);
+    const events: Array<Record<string, unknown>> = [];
     let submitCount = 0;
     fixture.send.disabled = false;
     fixture.send.addEventListener("click", () => { submitCount += 1; });
@@ -373,6 +382,7 @@ describe("one-click clipboard image command", () => {
 
     const pending = executeClipboardCommand(fixture.dom.window.document, "send", null, false, { read }, {
       sendTimeoutMs: 100,
+      diagnostics: { record: event => events.push(event as unknown as Record<string, unknown>) },
     });
     await vi.advanceTimersByTimeAsync(8_000);
 
@@ -380,6 +390,9 @@ describe("one-click clipboard image command", () => {
     expect(read).not.toHaveBeenCalled();
     expect(fixture.assignedFiles).toHaveLength(0);
     expect(submitCount).toBe(0);
+    expect(events).toEqual(expect.arrayContaining([
+      expect.objectContaining({ phase: "host_mutation", resultCode: "GENERIC_SHELL_APPEARED" }),
+    ]));
   });
 
   it("consumes a settled backend-url native image tile without replaying the clipboard", async () => {
@@ -502,10 +515,11 @@ describe("one-click clipboard image command", () => {
     expect(submitCount).toBe(1);
   });
 
-  it("holds image fallback long enough to consume a native tile after five seconds", async () => {
+  it("holds image fallback long enough to consume a late native tile", async () => {
     vi.useFakeTimers();
     const fixture = commandFixture();
     const read = vi.fn(async () => [imageItem(fixture.dom)]);
+    const events: Array<Record<string, unknown>> = [];
     let submitCount = 0;
     fixture.send.addEventListener("click", () => { submitCount += 1; });
     Object.defineProperty(fixture.dom.window.document, "execCommand", {
@@ -529,6 +543,7 @@ describe("one-click clipboard image command", () => {
     const pending = executeClipboardCommand(fixture.dom.window.document, "send", null, false, { read }, {
       attachmentTimeoutMs: 500,
       sendTimeoutMs: 500,
+      diagnostics: { record: event => events.push(event as unknown as Record<string, unknown>) },
     });
     await vi.advanceTimersByTimeAsync(9_000);
 
@@ -537,6 +552,18 @@ describe("one-click clipboard image command", () => {
     expect(fixture.assignedFiles).toHaveLength(0);
     expect(fixture.dom.window.document.querySelectorAll("[role='group'].group\\/file-tile")).toHaveLength(1);
     expect(submitCount).toBe(1);
+    expect(events).toEqual(expect.arrayContaining([
+      expect.objectContaining({ phase: "native_probe", resultCode: "START" }),
+      expect.objectContaining({ phase: "classification_complete", mimeCategory: "image", selectedImageMime: "image/png" }),
+      expect.objectContaining({ phase: "native_probe", resultCode: "IMAGE_RECHECK_FOUND" }),
+      expect.objectContaining({ phase: "host_mutation", resultCode: "NATIVE_IMAGE_EVIDENCE", mimeCategory: "image" }),
+      expect.objectContaining({ phase: "native_send_ready", resultCode: "ENABLED" }),
+      expect.objectContaining({ phase: "submit" }),
+    ]));
+    expect(events.some(event => event.resultCode === "FILE_FALLBACK_START")).toBe(false);
+    expect(events.every(event => typeof event.at === "number")).toBe(true);
+    expect(events.map(event => event.at as number)).toEqual([...events.map(event => event.at as number)].sort((a, b) => a - b));
+    expect(JSON.stringify(events)).not.toContain("late-five-second-tile");
   });
 
   it("prioritizes later positive text-card evidence over an earlier generic shell", async () => {
@@ -807,10 +834,12 @@ describe("one-click clipboard image command", () => {
     const sendClick = vi.fn();
     fixture.send.addEventListener("click", sendClick);
     const read = vi.fn(async () => [imageItem(fixture.dom)]);
+    const events: Array<Record<string, unknown>> = [];
 
     const result = await executeClipboardCommand(fixture.dom.window.document, "send", null, false, { read }, {
       attachmentTimeoutMs: 500,
       sendTimeoutMs: 500,
+      diagnostics: { record: event => events.push(event as unknown as Record<string, unknown>) },
     });
 
     expect(result).toEqual({ status: "SENT" });
@@ -818,6 +847,13 @@ describe("one-click clipboard image command", () => {
     expect(host.changeCount()).toBe(1);
     expect(fixture.assignedFiles).toHaveLength(1);
     expect(sendClick).toHaveBeenCalledTimes(1);
+    expect(events).toEqual(expect.arrayContaining([
+      expect.objectContaining({ phase: "image_handoff", resultCode: "FILE_FALLBACK_START", fallbackStarted: true, mimeCategory: "image" }),
+      expect.objectContaining({ phase: "image_handoff", mimeCategory: "image" }),
+      expect.objectContaining({ phase: "attachment_ready", resultCode: "FILE_INPUT_ACCEPTED", mimeCategory: "image" }),
+      expect.objectContaining({ phase: "native_send_ready", resultCode: "ENABLED" }),
+      expect.objectContaining({ phase: "submit" }),
+    ]));
   });
 
   it("sends a positively accepted image while upload is still busy", async () => {

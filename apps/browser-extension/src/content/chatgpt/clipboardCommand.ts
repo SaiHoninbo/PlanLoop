@@ -20,6 +20,7 @@ import {
 import {
   readClipboardContent,
   type ClipboardContent,
+  type ClipboardDiagnosticMetadata,
   type ClipboardDiagnosticsSink,
   type ClipboardReader,
 } from "./clipboardPayload.js";
@@ -49,10 +50,9 @@ const DEFAULT_RICH_HANDOFF_GUARD_TIMEOUT_MS = 15_000;
 const NATIVE_TEXT_SEND_TIMEOUT_MS = 15_000;
 const NATIVE_TEXT_RECEIPT_TTL_MS = 30_000;
 // ChatGPT can return false from execCommand("paste") immediately and only
-// commit its native image tile after several React/render cycles. In Ego Lite
-// the first native tile was observed just after five seconds, immediately
-// before the compatibility file-input fallback would otherwise run. Keep this
-// image-only grace bounded but long enough to consume that late native tile;
+// commit its native image tile after several React/render cycles. Keep this
+// image-only grace bounded but long enough to consume a late native tile before
+// compatibility file-input fallback;
 // text/card acceptance paths do not pay this delay.
 const NATIVE_IMAGE_RECHECK_GRACE_MS = 45_000;
 const NATIVE_IMAGE_MIXED_RECHECK_GRACE_MS = 6_000;
@@ -285,6 +285,127 @@ async function finishResult(
   return result;
 }
 
+function recordCommandDiagnostic(
+  diagnostics: ClipboardDiagnosticsSink | undefined,
+  phase: ClipboardDiagnosticMetadata["phase"],
+  details: Omit<ClipboardDiagnosticMetadata, "phase" | "at"> = {},
+): void {
+  try {
+    diagnostics?.record({ phase, at: Date.now(), ...details });
+  } catch {
+    // Diagnostics are observational only and cannot affect the transaction.
+  }
+}
+
+function recordNativeMutationEvidence(
+  diagnostics: ClipboardDiagnosticsSink | undefined,
+  mutation: ClipboardHostMutation,
+  startedAt: number,
+  nativeEvidence: boolean,
+): void {
+  if (!nativeEvidence) return;
+  if (mutation.kind === "IMAGE_ATTACHMENT") {
+    recordCommandDiagnostic(diagnostics, "host_mutation", {
+      resultCode: "NATIVE_IMAGE_EVIDENCE",
+      mimeCategory: "image",
+      durationMs: Math.max(0, Date.now() - startedAt),
+    });
+    return;
+  }
+  if (mutation.kind === "PASTED_TEXT_CARD") {
+    recordCommandDiagnostic(diagnostics, "host_mutation", {
+      resultCode: "PASTED_TEXT_CARD_EVIDENCE",
+      mimeCategory: "plain",
+      durationMs: Math.max(0, Date.now() - startedAt),
+    });
+    return;
+  }
+}
+
+async function waitForSendTargetWithDiagnostics(
+  document: Document,
+  composer: HTMLElement,
+  timeoutMs: number | undefined,
+  diagnostics: ClipboardDiagnosticsSink | undefined,
+): Promise<Awaited<ReturnType<typeof waitForNativeComposerSendTarget>>> {
+  const startedAt = Date.now();
+  recordCommandDiagnostic(diagnostics, "native_send_ready", { resultCode: "WAIT_START" });
+  const sendTarget = await waitForNativeComposerSendTarget(document, composer, timeoutMs);
+  recordCommandDiagnostic(diagnostics, "native_send_ready", {
+    resultCode: sendTarget ? "ENABLED" : "TIMEOUT",
+    durationMs: Math.max(0, Date.now() - startedAt),
+  });
+  return sendTarget;
+}
+
+async function waitForNativeImageIndicatorWithDiagnostics(
+  document: Document,
+  observation: NativeAttachmentObservation,
+  timeoutMs: number,
+  diagnostics: ClipboardDiagnosticsSink | undefined,
+  resultCode: "UNCERTAIN_RECHECK" | "IMAGE_RECHECK" | "EVENT_RECHECK",
+): Promise<Element | null> {
+  const startedAt = Date.now();
+  recordCommandDiagnostic(diagnostics, "native_probe", { resultCode: `${resultCode}_START` });
+  const indicator = await waitForNativeComposerImageIndicator(document, observation, timeoutMs);
+  recordCommandDiagnostic(diagnostics, "native_probe", {
+    resultCode: indicator ? `${resultCode}_FOUND` : `${resultCode}_TIMEOUT`,
+    durationMs: Math.max(0, Date.now() - startedAt),
+  });
+  return indicator;
+}
+
+async function waitForNativePastedTextCardIndicatorWithDiagnostics(
+  document: Document,
+  observation: NativeAttachmentObservation,
+  timeoutMs: number,
+  diagnostics: ClipboardDiagnosticsSink | undefined,
+  resultCode: "CARD_RECHECK" | "EVENT_CARD_RECHECK",
+): Promise<Element | null> {
+  const startedAt = Date.now();
+  recordCommandDiagnostic(diagnostics, "native_probe", { resultCode: `${resultCode}_START` });
+  const indicator = await waitForNativeComposerPastedTextCardIndicator(document, observation, timeoutMs);
+  recordCommandDiagnostic(diagnostics, "native_probe", {
+    resultCode: indicator ? `${resultCode}_FOUND` : `${resultCode}_TIMEOUT`,
+    durationMs: Math.max(0, Date.now() - startedAt),
+  });
+  return indicator;
+}
+
+async function waitForPastedTextCardReadyWithDiagnostics(
+  document: Document,
+  observation: NativeAttachmentObservation,
+  indicator: Element,
+  timeoutMs: number,
+  diagnostics: ClipboardDiagnosticsSink | undefined,
+): Promise<Awaited<ReturnType<typeof waitForNativeComposerPastedTextCardReady>>> {
+  const startedAt = Date.now();
+  recordCommandDiagnostic(diagnostics, "native_probe", { resultCode: "CARD_READY_WAIT_START" });
+  const result = await waitForNativeComposerPastedTextCardReady(document, observation, indicator, timeoutMs);
+  recordCommandDiagnostic(diagnostics, "native_probe", {
+    resultCode: result.status === "READY" ? "CARD_READY" : `CARD_${result.status}`,
+    durationMs: Math.max(0, Date.now() - startedAt),
+  });
+  return result;
+}
+
+async function waitForNativeImageAcceptedWithDiagnostics(
+  document: Document,
+  observation: NativeAttachmentObservation,
+  indicator: Element,
+  timeoutMs: number | undefined,
+  diagnostics: ClipboardDiagnosticsSink | undefined,
+): Promise<Awaited<ReturnType<typeof waitForNativeComposerImageAccepted>>> {
+  const startedAt = Date.now();
+  recordCommandDiagnostic(diagnostics, "native_probe", { resultCode: "IMAGE_ACCEPTANCE_WAIT_START" });
+  const result = await waitForNativeComposerImageAccepted(document, observation, indicator, timeoutMs);
+  recordCommandDiagnostic(diagnostics, "native_probe", {
+    resultCode: result.status === "READY" ? "IMAGE_ACCEPTED" : `IMAGE_${result.status}`,
+    durationMs: Math.max(0, Date.now() - startedAt),
+  });
+  return result;
+}
+
 async function finishNativeMutation(
   document: Document,
   mode: "fill" | "send",
@@ -295,7 +416,14 @@ async function finishNativeMutation(
   options: ClipboardCommandOptions,
   attachmentReceipt: ComposerAttachmentReceipt | null = null,
   pastedTextCard: PendingPastedTextCardReadiness | null = null,
+  transactionStartedAt?: number,
 ): Promise<QuickActionCommandResult> {
+  recordNativeMutationEvidence(
+    options.diagnostics,
+    mutation,
+    transactionStartedAt ?? Date.now(),
+    Boolean(nativeAttachmentObservation) && transactionStartedAt !== undefined,
+  );
   // React may replace a pasted-text tile while it transitions from
   // processing to settled. Keep the latest activation-fenced indicator for
   // the final stability/send checks instead of retaining a disconnected node.
@@ -331,11 +459,12 @@ async function finishNativeMutation(
       expiresAt: Date.now() + NATIVE_TEXT_RECEIPT_TTL_MS,
     };
     if (pastedTextCard) {
-      const cardReady = await waitForNativeComposerPastedTextCardReady(
+      const cardReady = await waitForPastedTextCardReadyWithDiagnostics(
         document,
         pastedTextCard.nativeAttachmentObservation,
         pastedTextCard.indicator,
         options.attachmentTimeoutMs ?? NATIVE_TEXT_SEND_TIMEOUT_MS,
+        options.diagnostics,
       );
       const readyCardIndicator = cardReady.status === "READY"
         ? cardReady.indicator
@@ -357,13 +486,15 @@ async function finishNativeMutation(
         ? { ...pendingImageSendReceipt, pastedTextCard }
         : pendingImageSendReceipt;
     }
+    const attachmentReadyStartedAt = Date.now();
     const attachmentReady = nativeAttachmentObservation
       ? mutation.indicator
-        ? await waitForNativeComposerImageAccepted(
+        ? await waitForNativeImageAcceptedWithDiagnostics(
           document,
           nativeAttachmentObservation,
           mutation.indicator,
           options.attachmentTimeoutMs,
+          options.diagnostics,
         )
         : { status: "STALE" as const }
       : await waitForComposerImageAccepted(
@@ -395,7 +526,11 @@ async function finishNativeMutation(
         indicator: effectiveImageIndicator,
       };
     }
-    try { options.diagnostics?.record({ phase: "attachment_ready", at: Date.now() }); } catch { /* best effort */ }
+    recordCommandDiagnostic(options.diagnostics, "attachment_ready", {
+      resultCode: nativeAttachmentObservation ? "IMAGE_ACCEPTED" : "FILE_INPUT_ACCEPTED",
+      mimeCategory: "image",
+      durationMs: Math.max(0, Date.now() - attachmentReadyStartedAt),
+    });
   } else if (mutation.kind === "PASTED_TEXT_CARD" && mode === "send") {
     if (!mutation.indicator || !nativeAttachmentObservation) {
       return finishResult(options.diagnostics, { status: "BLOCKED", reason: "ATTACHMENT_NOT_READY" });
@@ -412,11 +547,12 @@ async function finishNativeMutation(
       ...(binding.composer.isContentEditable ? { composerHtmlLength: binding.composer.innerHTML.length } : {}),
       expiresAt: Date.now() + NATIVE_TEXT_RECEIPT_TTL_MS,
     };
-    const cardReady = await waitForNativeComposerPastedTextCardReady(
+    const cardReady = await waitForPastedTextCardReadyWithDiagnostics(
       document,
       nativeAttachmentObservation,
       mutation.indicator,
       options.attachmentTimeoutMs ?? NATIVE_TEXT_SEND_TIMEOUT_MS,
+      options.diagnostics,
     );
     if (cardReady.status !== "READY"
       || !isNativeComposerPastedTextCardStable(
@@ -457,14 +593,12 @@ async function finishNativeMutation(
   if (!isComposerActivationCurrent(document, binding)) {
     return finishResult(options.diagnostics, { status: "BLOCKED", reason: "SEND_UNAVAILABLE" });
   }
-  const sendTarget = await waitForNativeComposerSendTarget(
+  const sendTarget = await waitForSendTargetWithDiagnostics(
     document,
     binding.composer,
     options.sendTimeoutMs ?? NATIVE_TEXT_SEND_TIMEOUT_MS,
+    options.diagnostics,
   );
-  if (sendTarget) {
-    try { options.diagnostics?.record({ phase: "native_send_ready", at: Date.now() }); } catch { /* best effort */ }
-  }
   const latestHealth = inspectSelectorHealth(document);
   const latestStreaming = isStreaming(document, signaledStreaming);
   if (latestHealth.health !== "HEALTHY") {
@@ -607,6 +741,7 @@ export async function executeClipboardCommand(
 
   clipboardTransactionInFlight = true;
   try {
+    const transactionStartedAt = Date.now();
     // A rejected native command can still commit an image tile asynchronously,
     // but text fallbacks should not pay the image grace interval. Defer that
     // bounded recheck until the one compatibility clipboard read confirms an
@@ -618,6 +753,7 @@ export async function executeClipboardCommand(
     // host-accepted path, which lets ChatGPT preserve rich formatting,
     // pasted-text cards, and image attachments itself.
     if (isNativeClipboardPasteAvailable(document)) {
+      recordCommandDiagnostic(options.diagnostics, "native_probe", { resultCode: "START" });
       const nativeAttachmentObservation = captureNativeAttachmentObservation(document, binding);
       nativeImageRecheckObservation = nativeAttachmentObservation;
       const nativeAttempt = attemptNativeClipboardPaste(document, binding, selection, options.diagnostics);
@@ -641,6 +777,7 @@ export async function executeClipboardCommand(
           nativePastedTextCard && nativeAttachmentObservation
             ? { indicator: nativePastedTextCard, nativeAttachmentObservation }
             : null,
+          transactionStartedAt,
         );
       }
       // A host may first expose a generic attachment shell and settle its
@@ -658,6 +795,9 @@ export async function executeClipboardCommand(
             { kind: "IMAGE_ATTACHMENT", indicator: nativeImageIndicator },
             nativeAttachmentObservation,
             options,
+            null,
+            null,
+            transactionStartedAt,
           );
         }
         const nativePastedTextCardIndicator = findNativeComposerPastedTextCardIndicator(
@@ -673,6 +813,9 @@ export async function executeClipboardCommand(
             { kind: "PASTED_TEXT_CARD", indicator: nativePastedTextCardIndicator },
             nativeAttachmentObservation,
             options,
+            null,
+            null,
+            transactionStartedAt,
           );
         }
       }
@@ -683,10 +826,12 @@ export async function executeClipboardCommand(
         && nativeResult.acceptance === "REJECTED"
         && !nativeResult.mutation);
       if (nativeAttachmentObservation && nativeResult.acceptance === "UNCERTAIN") {
-        const delayedNativeImageIndicator = await waitForNativeComposerImageIndicator(
+        const delayedNativeImageIndicator = await waitForNativeImageIndicatorWithDiagnostics(
           document,
           nativeAttachmentObservation,
           NATIVE_IMAGE_UNCERTAIN_GRACE_MS,
+          options.diagnostics,
+          "UNCERTAIN_RECHECK",
         );
         if (delayedNativeImageIndicator) {
           return finishNativeMutation(
@@ -697,6 +842,9 @@ export async function executeClipboardCommand(
             { kind: "IMAGE_ATTACHMENT", indicator: delayedNativeImageIndicator },
             nativeAttachmentObservation,
             options,
+            null,
+            null,
+            transactionStartedAt,
           );
         }
       }
@@ -709,6 +857,9 @@ export async function executeClipboardCommand(
           nativeResult.mutation,
           nativeAttachmentObservation,
           options,
+          null,
+          null,
+          transactionStartedAt,
         );
       }
       if (nativeResult.acceptance !== "REJECTED") {
@@ -740,10 +891,12 @@ export async function executeClipboardCommand(
     if (images.length === 0
       && text.length > MAX_CUSTOM_TEXT_FALLBACK_LENGTH
       && nativeImageRecheckObservation) {
-      const delayedNativePastedTextCard = await waitForNativeComposerPastedTextCardIndicator(
+      const delayedNativePastedTextCard = await waitForNativePastedTextCardIndicatorWithDiagnostics(
         document,
         nativeImageRecheckObservation,
         NATIVE_PASTED_TEXT_CARD_RECHECK_GRACE_MS,
+        options.diagnostics,
+        "CARD_RECHECK",
       );
       if (delayedNativePastedTextCard) {
         return finishNativeMutation(
@@ -754,6 +907,9 @@ export async function executeClipboardCommand(
           { kind: "PASTED_TEXT_CARD", indicator: delayedNativePastedTextCard },
           nativeImageRecheckObservation,
           options,
+          null,
+          null,
+          transactionStartedAt,
         );
       }
     }
@@ -763,10 +919,12 @@ export async function executeClipboardCommand(
       // tile. Once the clipboard MIME confirms an image, wait the bounded
       // interval before permitting file-input fallback so the same image is
       // never attached twice.
-      const delayedNativeImageIndicator = await waitForNativeComposerImageIndicator(
+      const delayedNativeImageIndicator = await waitForNativeImageIndicatorWithDiagnostics(
         document,
         nativeImageRecheckObservation,
         text.length === 0 ? NATIVE_IMAGE_RECHECK_GRACE_MS : NATIVE_IMAGE_MIXED_RECHECK_GRACE_MS,
+        options.diagnostics,
+        "IMAGE_RECHECK",
       );
       if (delayedNativeImageIndicator) {
         return finishNativeMutation(
@@ -777,6 +935,9 @@ export async function executeClipboardCommand(
           { kind: "IMAGE_ATTACHMENT", indicator: delayedNativeImageIndicator },
           nativeImageRecheckObservation,
           options,
+          null,
+          null,
+          transactionStartedAt,
         );
       }
     }
@@ -785,6 +946,9 @@ export async function executeClipboardCommand(
     // remains best-effort (and untrusted); observed host mutation is required
     // before it can short-circuit the custom fallback.
     const eventAttachmentObservation = captureNativeAttachmentObservation(document, binding);
+    recordCommandDiagnostic(options.diagnostics, "host_paste_event", {
+      resultCode: "HOST_PASTE_EVENT_START",
+    });
     const hostPasteAttempt = attemptClipboardPasteEvent(
       document,
       binding,
@@ -808,10 +972,12 @@ export async function executeClipboardCommand(
         eventAttachmentObservation,
       );
       if (!hostNativeImageIndicator && hostPasteResult.commandAccepted) {
-        hostNativeImageIndicator = await waitForNativeComposerImageIndicator(
+        hostNativeImageIndicator = await waitForNativeImageIndicatorWithDiagnostics(
           document,
           eventAttachmentObservation,
           NATIVE_IMAGE_UNCERTAIN_GRACE_MS,
+          options.diagnostics,
+          "EVENT_RECHECK",
         );
       }
       if (hostNativeImageIndicator) {
@@ -823,6 +989,9 @@ export async function executeClipboardCommand(
           { kind: "IMAGE_ATTACHMENT", indicator: hostNativeImageIndicator },
           eventAttachmentObservation,
           options,
+          null,
+          null,
+          transactionStartedAt,
         );
       }
     }
@@ -831,10 +1000,12 @@ export async function executeClipboardCommand(
       && text.length > MAX_CUSTOM_TEXT_FALLBACK_LENGTH
       && hostPasteResult.commandAccepted
       && eventAttachmentObservation) {
-      hostPastedTextCardIndicator = await waitForNativeComposerPastedTextCardIndicator(
+      hostPastedTextCardIndicator = await waitForNativePastedTextCardIndicatorWithDiagnostics(
         document,
         eventAttachmentObservation,
         NATIVE_PASTED_TEXT_CARD_RECHECK_GRACE_MS,
+        options.diagnostics,
+        "EVENT_CARD_RECHECK",
       );
     }
     if (hostPastedTextCardIndicator && !(hostPasteResult.mutation && images.length === 0)) {
@@ -857,6 +1028,7 @@ export async function executeClipboardCommand(
         hostPastedTextCard && eventAttachmentObservation
           ? { indicator: hostPastedTextCard, nativeAttachmentObservation: eventAttachmentObservation }
           : null,
+        transactionStartedAt,
       );
     }
     if (hostPasteResult.mutation
@@ -869,6 +1041,9 @@ export async function executeClipboardCommand(
         hostPasteResult.mutation,
         eventAttachmentObservation,
         options,
+        null,
+        null,
+        transactionStartedAt,
       );
     }
     if (hostPasteResult.acceptance !== "REJECTED"
@@ -917,17 +1092,27 @@ export async function executeClipboardCommand(
             { kind: "PASTED_TEXT_CARD", indicator: lateNativePastedTextCard },
             nativeImageRecheckObservation ?? eventAttachmentObservation,
             options,
+            null,
+            null,
+            transactionStartedAt,
           );
         }
         return finishResult(options.diagnostics, { status: "BLOCKED", reason: "CLIPBOARD_LARGE_TEXT" });
       }
+      recordCommandDiagnostic(options.diagnostics, "host_paste_event", {
+        resultCode: "CUSTOM_TEXT_FALLBACK_START",
+        fallbackStarted: true,
+        mimeCategory: html !== undefined ? "rich" : "plain",
+      });
       const pasteReceipt = pasteComposerWithReceipt(document, text, selection, html, binding.composer);
       if (!pasteReceipt) return finishResult(options.diagnostics, { status: "BLOCKED", reason: "COMPOSER_UNAVAILABLE" });
       if (mode === "fill") return finishResult(options.diagnostics, { status: "FILLED" });
-      const sendTarget = await waitForNativeComposerSendTarget(document, binding.composer, options.sendTimeoutMs);
-      if (sendTarget) {
-        try { options.diagnostics?.record({ phase: "native_send_ready", at: Date.now() }); } catch { /* best effort */ }
-      }
+      const sendTarget = await waitForSendTargetWithDiagnostics(
+        document,
+        binding.composer,
+        options.sendTimeoutMs,
+        options.diagnostics,
+      );
       if (!sendTarget) return finishResult(options.diagnostics, { status: "BLOCKED", reason: "SEND_UNAVAILABLE" });
       const latestHealth = inspectSelectorHealth(document);
       if (latestHealth.health !== "HEALTHY") return finishResult(options.diagnostics, { status: "BLOCKED", reason: "SELECTOR_UNHEALTHY" });
@@ -954,6 +1139,11 @@ export async function executeClipboardCommand(
     if (!isComposerAttachmentSurfaceIdle(document, binding) && !mixedPastedTextCard) {
       return finishResult(options.diagnostics, { status: "BLOCKED", reason: "ATTACHMENT_NOT_READY" });
     }
+    recordCommandDiagnostic(options.diagnostics, "image_handoff", {
+      resultCode: "FILE_FALLBACK_START",
+      fallbackStarted: true,
+      mimeCategory: "image",
+    });
     const attachmentAttempt = attachClipboardImages(document, binding, images, mixedPastedTextCard);
     if (attachmentAttempt.status === "UNAVAILABLE") return finishResult(options.diagnostics, { status: "BLOCKED", reason: "ATTACHMENT_UNAVAILABLE" });
     if (attachmentAttempt.status !== "ATTACHED") return finishResult(options.diagnostics, { status: "BLOCKED", reason: "ATTACHMENT_NOT_READY" });
@@ -990,6 +1180,7 @@ export async function executeClipboardCommand(
             nativeAttachmentObservation: eventAttachmentObservation,
           }
         : null,
+      transactionStartedAt,
     );
   } finally {
     clipboardTransactionInFlight = false;

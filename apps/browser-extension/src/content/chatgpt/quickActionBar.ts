@@ -591,6 +591,7 @@ function observeNativeClipboardPaste(
   baseline: ClipboardHostMutationBaseline,
   timeoutMs: number,
   commandAccepted: () => boolean | undefined,
+  onMutationObserved?: (mutation: ClipboardHostMutation, observedAt: number) => void,
 ): Promise<NativeClipboardPasteObservation> {
   const view = document.defaultView;
   if (!view) return Promise.resolve({ acceptance: "REJECTED", mutation: null });
@@ -648,7 +649,10 @@ function observeNativeClipboardPaste(
           });
           return;
         }
-        candidate ??= mutation;
+        if (!candidate) {
+          candidate = mutation;
+          try { onMutationObserved?.(mutation, Date.now()); } catch { /* diagnostics are best effort */ }
+        }
       }
       const commandState = commandAccepted();
       // An explicitly rejected command with no positive evidence can proceed
@@ -725,6 +729,21 @@ export function attemptNativeClipboardPaste(
     baseline,
     timeoutMs,
     () => invocationComplete ? commandAccepted : undefined,
+    (mutation, observedAt) => {
+      if (mutation.kind === "UNKNOWN_HOST_CARD") {
+        recordClipboardDiagnostic(diagnostics, "host_mutation", {
+          at: observedAt,
+          resultCode: "GENERIC_SHELL_APPEARED",
+          durationMs: Math.max(0, observedAt - startedAt),
+        });
+      } else if (mutation.kind === "UNKNOWN_ATTACHMENT") {
+        recordClipboardDiagnostic(diagnostics, "host_mutation", {
+          at: observedAt,
+          resultCode: "UNKNOWN_ATTACHMENT_APPEARED",
+          durationMs: Math.max(0, observedAt - startedAt),
+        });
+      }
+    },
   );
   try {
     commandAccepted = execCommand.call(document, "paste", false);

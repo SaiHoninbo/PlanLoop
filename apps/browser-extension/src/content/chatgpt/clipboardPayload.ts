@@ -371,6 +371,15 @@ async function normalizeSnapshot(
 ): Promise<ClipboardReadResult> {
   if (snapshot.status !== "OK") return snapshot;
   const { content } = snapshot;
+  recordDiagnostic(sink, "classification_complete", {
+    mimeCategory: content.images.length > 0
+      ? "image"
+      : content.text.length > 0
+        ? content.html !== undefined ? "rich" : "plain"
+        : "empty",
+    imageCount: content.images.length,
+    ...(content.images[0] ? { selectedImageMime: content.images[0].mimeType } : {}),
+  });
   if (content.images.length > 1) return { status: "UNSUPPORTED" };
   if (content.images.length === 1) {
     const image = content.images[0]!;

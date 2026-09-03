@@ -477,6 +477,25 @@ describe("clipboard payload reader", () => {
     });
   });
 
+  it("emits content-free image classification for a normalized snapshot", async () => {
+    const events: Array<Record<string, unknown>> = [];
+    const readSnapshot = vi.fn(async () => ({
+      status: "OK",
+      content: { text: "", images: [{ blob: pngBlob(), mimeType: "image/png", fileName: "clipboard-image.png" }] },
+    } as const));
+
+    await expect(readClipboardContent(
+      document(),
+      { readSnapshot },
+      { record: event => events.push(event as unknown as Record<string, unknown>) },
+    )).resolves.toMatchObject({ status: "OK" });
+
+    expect(events).toEqual(expect.arrayContaining([
+      expect.objectContaining({ phase: "classification_complete", mimeCategory: "image", imageCount: 1, selectedImageMime: "image/png" }),
+    ]));
+    expect(JSON.stringify(events)).not.toContain("clipboard-image.png");
+  });
+
   it("rejects an HTML-only snapshot without parsing it", async () => {
     const readSnapshot = vi.fn(async () => ({
       status: "OK",
