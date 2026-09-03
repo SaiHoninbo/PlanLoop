@@ -11,6 +11,20 @@ const ATTACHMENT_ROOT_SELECTOR = [
   "[data-testid*='attachment' i]",
   "[data-testid*='file-preview' i]",
   "[data-testid*='upload-preview' i]",
+  "[data-testid*='pasted-text' i]",
+  "[data-testid*='text-attachment' i]",
+  "[data-testid*='text-file' i]",
+  "[data-mime-type='text/plain' i]",
+  "[data-content-type='text/plain' i]",
+  "[data-file-type='text/plain' i]",
+  "[aria-label*='pasted text' i]",
+  "[aria-label*='貼上文字']",
+  "[data-mime-type^='image/' i]",
+  "[data-content-type^='image/' i]",
+  "[data-file-type^='image/' i]",
+  "[data-type^='image/' i]",
+  "[data-testid*='image-attachment' i]",
+  "[role='group'][class*='group/file-tile']",
 ].join(",");
 const ATTACHMENT_INDICATOR_SELECTOR = [
   ATTACHMENT_ROOT_SELECTOR,
@@ -20,6 +34,26 @@ const ATTACHMENT_INDICATOR_SELECTOR = [
   "button[aria-label*='remove file' i]",
   "button[aria-label*='移除附件']",
   "button[aria-label*='移除檔案']",
+].join(",");
+const IMAGE_ACCEPTANCE_SELECTOR = [
+  "img[src^='blob:']",
+  "img[data-testid*='image' i]",
+  "[data-mime-type^='image/' i]",
+  "[data-content-type^='image/' i]",
+  "[data-file-type^='image/' i]",
+  "[data-type^='image/' i]",
+  "[data-testid*='image-attachment' i]",
+].join(",");
+const PASTED_TEXT_CARD_SELECTOR = [
+  "[data-testid*='pasted-text' i]",
+  "[data-testid*='text-attachment' i]",
+  "[data-testid*='text-file' i]",
+  "[data-mime-type='text/plain' i]",
+  "[data-content-type='text/plain' i]",
+  "[data-file-type='text/plain' i]",
+  "[aria-label*='pasted text' i]",
+  "[aria-label*='貼上文字']",
+  "[role='group'][class*='group/file-tile']",
 ].join(",");
 const ATTACHMENT_READY_SELECTOR = [
   "[data-state='ready']",
@@ -54,6 +88,11 @@ const ATTACHMENT_ERROR_SELECTOR = [
   "[aria-label*='upload failed' i]",
   "[aria-label*='上傳失敗']",
 ].join(",");
+// ChatGPT's native image tile keeps a stable role/class shell while its
+// preview URL changes from blob: to the uploaded backend URL. This selector
+// is used only by the native recheck path and never by generic attachment
+// readiness classification.
+const NATIVE_IMAGE_FILE_TILE_SELECTOR = "[role='group'][class*='group/file-tile']";
 
 export interface ComposerAttachmentTarget {
   composer: HTMLElement;
@@ -144,6 +183,19 @@ export function isComposerAttachmentSurfaceIdle(
     && matchingSet(shell, ATTACHMENT_ERROR_SELECTOR).size === 0);
 }
 
+function isComposerAttachmentSurfaceIdleExcept(
+  document: Document,
+  binding: ComposerActivationBinding,
+  allowedBusyRoot: Element,
+): boolean {
+  if (!isComposerActivationCurrent(document, binding)) return false;
+  const shell = composerShell(binding.composer);
+  if (!shell || !shell.isConnected || shell.ownerDocument !== document || !hostOwned(shell)) return false;
+  const busy = matchingSet(shell, ATTACHMENT_BUSY_SELECTOR);
+  return matchingSet(shell, ATTACHMENT_ERROR_SELECTOR).size === 0
+    && [...busy].every(node => node === allowedBusyRoot || allowedBusyRoot.contains(node));
+}
+
 export function resolveComposerAttachmentTarget(
   document: Document,
   binding: ComposerActivationBinding,
@@ -168,10 +220,23 @@ export function captureNativeAttachmentObservation(
   if (!isComposerActivationCurrent(document, binding)) return null;
   const shell = composerShell(binding.composer);
   if (!shell || !shell.isConnected || !hostOwned(shell)) return null;
+  const baselineIndicators = new Set(matchingSet(shell, ATTACHMENT_INDICATOR_SELECTOR));
+  // File tiles are intentionally kept out of the generic attachment selectors:
+  // they are too broad for normal classification, but must still be fenced so
+  // an inherited native image cannot be mistaken for this activation's image.
+  for (const tile of shell.querySelectorAll(NATIVE_IMAGE_FILE_TILE_SELECTOR)) {
+    baselineIndicators.add(tile);
+  }
+  for (const tile of document.querySelectorAll(NATIVE_IMAGE_FILE_TILE_SELECTOR)) {
+    // Fence every pre-existing native file tile in the document. ChatGPT can
+    // render the preview outside the composer form, so a form-local baseline
+    // would allow an inherited tile to be mistaken for this activation.
+    if (hostOwned(tile)) baselineIndicators.add(tile);
+  }
   return {
     binding,
     shell,
-    baselineIndicators: matchingSet(shell, ATTACHMENT_INDICATOR_SELECTOR),
+    baselineIndicators,
     baselineBusy: matchingSet(shell, ATTACHMENT_BUSY_SELECTOR),
     baselineErrors: matchingSet(shell, ATTACHMENT_ERROR_SELECTOR),
   };
@@ -289,10 +354,14 @@ export function attachClipboardImages(
   document: Document,
   binding: ComposerActivationBinding,
   images: readonly ClipboardImage[],
+  allowedBusyRoot?: Element,
 ): AttachmentAttemptResult {
   if (images.length !== 1) return { status: "UNAVAILABLE", mutationAttempted: false };
   const image = images[0]!;
-  if (!isComposerAttachmentSurfaceIdle(document, binding)) return { status: "UNAVAILABLE", mutationAttempted: false };
+  if (!isComposerAttachmentSurfaceIdle(document, binding)
+    && (!allowedBusyRoot || !isComposerAttachmentSurfaceIdleExcept(document, binding, allowedBusyRoot))) {
+    return { status: "UNAVAILABLE", mutationAttempted: false };
+  }
   const target = resolveComposerAttachmentTarget(document, binding, image.mimeType);
   if (!target) return { status: "UNAVAILABLE", mutationAttempted: false };
   const file = createImageFile(document, image);
@@ -369,6 +438,658 @@ function indicatorIsReady(indicator: Element): boolean {
     ? indicator
     : indicator.querySelector(ATTACHMENT_READY_SELECTOR);
   return Boolean(ready && isRendered(ready));
+}
+
+function hasEvidence(indicator: Element, selector: string): boolean {
+  return indicator.matches(selector)
+    || Boolean(indicator.querySelector(selector))
+    || Boolean(indicator.closest(selector));
+}
+
+function rootsContainIndicator(roots: readonly Element[], indicator: Element): boolean {
+  const root = roots[0];
+  return roots.length === 1
+    && Boolean(root && (root === indicator || root.contains(indicator) || indicator.contains(root)));
+}
+
+function positiveRoots(roots: readonly Element[], selector: string): Element[] {
+  const positive = roots.filter(root => hasEvidence(root, selector));
+  return positive.length > 0 ? positive : [...roots];
+}
+
+function hasNewError(receipt: ComposerAttachmentReceipt): boolean {
+  return hasNewMatch(receipt.shell, ATTACHMENT_ERROR_SELECTOR, receipt.baselineErrors);
+}
+
+function hasNewNativeError(observation: NativeAttachmentObservation): boolean {
+  return hasNewMatch(observation.shell, ATTACHMENT_ERROR_SELECTOR, observation.baselineErrors);
+}
+
+function hasAttachmentError(element: Element): boolean {
+  return element.matches(ATTACHMENT_ERROR_SELECTOR)
+    || Boolean(element.querySelector(ATTACHMENT_ERROR_SELECTOR));
+}
+
+function nativeImageFileTiles(
+  document: Document,
+  observation: NativeAttachmentObservation,
+): Element[] {
+  return [...document.querySelectorAll(NATIVE_IMAGE_FILE_TILE_SELECTOR)]
+    .filter(tile => hostOwned(tile)
+      && !observation.baselineIndicators.has(tile)
+      // A native composer preview can be rendered in a sibling portal, but a
+      // tile under a persisted chat message belongs to history rather than
+      // this activation and must never satisfy the image receipt.
+      && (observation.shell.contains(tile) || !tile.closest("[data-message-author-role]")))
+}
+
+function nativePastedTextCardTiles(
+  document: Document,
+  observation: NativeAttachmentObservation,
+): Element[] {
+  return [...document.querySelectorAll(NATIVE_IMAGE_FILE_TILE_SELECTOR)]
+    .filter(tile => hostOwned(tile)
+      && !observation.baselineIndicators.has(tile)
+      && (observation.shell.contains(tile) || !tile.closest("[data-message-author-role]"))
+      && !tile.querySelector("img")
+      // The file tile shell and its "display in text field" action can render
+      // one React pass before the document icon is attached.  Either signal
+      // is positive text-card evidence; requiring the text-field action keeps
+      // an image tile with a delayed preview from being misclassified.
+      && Boolean(tile.querySelector(
+        "[data-library-file-icon-kind='text'], [data-library-file-icon-kind='document'], button[name='expand-file-tile'], button[aria-label='顯示於文字欄位']",
+      )));
+}
+
+function nativePastedTextCardCandidates(
+  document: Document,
+  observation: NativeAttachmentObservation,
+): Element[] {
+  const candidates = new Set<Element>(nativePastedTextCardTiles(document, observation));
+  for (const node of document.querySelectorAll<Element>(
+    "[data-testid*='pasted-text' i], [data-testid*='text-attachment' i], [data-testid*='text-file' i], [data-mime-type='text/plain' i], [data-content-type='text/plain' i], [data-file-type='text/plain' i], [aria-label*='pasted text' i], [aria-label*='貼上文字']",
+  )) {
+    if (!hostOwned(node) || observation.baselineIndicators.has(node) || node.querySelector("img")) continue;
+    const root = node.closest(ATTACHMENT_ROOT_SELECTOR) ?? node;
+    if (observation.baselineIndicators.has(root) || root.closest("[data-message-author-role]")) continue;
+    candidates.add(root);
+  }
+  return [...candidates].filter(candidate => ![...candidates].some(other => other !== candidate && other.contains(candidate)));
+}
+
+export function findNativeComposerPastedTextCardIndicator(
+  document: Document,
+  observation: NativeAttachmentObservation,
+): Element | null {
+  if (!isComposerActivationCurrent(document, observation.binding)) return null;
+  const cards = nativePastedTextCardCandidates(document, observation);
+  return cards.length === 1 ? cards[0]! : null;
+}
+
+function nativeImageAccepted(
+  document: Document,
+  observation: NativeAttachmentObservation,
+  indicator: Element,
+): boolean {
+  if (!isComposerActivationCurrent(document, observation.binding)
+    || !indicator.isConnected
+    || !isRendered(indicator)
+    || hasNewNativeError(observation)) return false;
+  const fileTile = indicator.closest(NATIVE_IMAGE_FILE_TILE_SELECTOR);
+  if (fileTile && hostOwned(fileTile)) {
+    if (hasAttachmentError(fileTile)) return false;
+    const tileImage = fileTile.querySelector<HTMLImageElement>("img");
+    const tileSource = tileImage?.currentSrc || tileImage?.src || "";
+    const hasNativeImageSource = tileSource.startsWith("blob:")
+      || tileSource.startsWith("data:image/")
+      || /\/backend-api\/estuary\/content(?:[/?#]|$)/i.test(tileSource);
+    const currentTiles = nativeImageFileTiles(document, observation);
+    return currentTiles.length === 1
+      && currentTiles[0] === fileTile
+      && Boolean(tileImage && isRendered(tileImage) && hasNativeImageSource);
+  }
+  // Generic acceptance markers remain scoped to the captured composer shell.
+  // ChatGPT's native file tile may be rendered in a sibling portal, so the
+  // host-owned tile branch above intentionally does not require shell
+  // containment; every other marker still does.
+  if (!observation.shell.contains(indicator)) return false;
+  if (!hasEvidence(indicator, IMAGE_ACCEPTANCE_SELECTOR)) return false;
+  return rootsContainIndicator(positiveRoots(nativeAttachmentRoots(observation), IMAGE_ACCEPTANCE_SELECTOR), indicator);
+}
+
+export function isNativeComposerImageAccepted(
+  document: Document,
+  observation: NativeAttachmentObservation,
+  indicator: Element,
+): boolean {
+  return nativeImageAccepted(document, observation, indicator);
+}
+
+/**
+ * Re-checks native image evidence after the host's initial paste fence. Some
+ * hosts materialize a generic attachment shell first and only expose the
+ * image-specific marker on a later render; callers must consume that native
+ * attachment instead of replaying the clipboard through the file input.
+ */
+export function findNativeComposerImageIndicator(
+  document: Document,
+  observation: NativeAttachmentObservation,
+): Element | null {
+  if (!isComposerActivationCurrent(document, observation.binding)) return null;
+  const tiles = nativeImageFileTiles(document, observation);
+  if (tiles.length === 1) {
+    const tileImage = tiles[0]!.querySelector("img");
+    const tileSource = tileImage?.getAttribute("src") || "";
+    const hasNativeImageSource = tileSource.startsWith("blob:")
+      || tileSource.startsWith("data:image/")
+      || /\/backend-api\/estuary\/content(?:[/?#]|$)/i.test(tileSource);
+    if (tileImage && isRendered(tileImage) && hasNativeImageSource
+      && !hasNewNativeError(observation) && !hasAttachmentError(tiles[0]!)) return tileImage;
+  }
+  const roots = positiveRoots(nativeAttachmentRoots(observation), IMAGE_ACCEPTANCE_SELECTOR);
+  if (roots.length !== 1) return null;
+  const root = roots[0];
+  if (!root) return null;
+  const indicator = root.matches(IMAGE_ACCEPTANCE_SELECTOR)
+    ? root
+    : root.querySelector(IMAGE_ACCEPTANCE_SELECTOR);
+  return indicator && nativeImageAccepted(document, observation, indicator) ? indicator : null;
+}
+
+/**
+ * Resolves as soon as the host exposes one positive native image tile. This
+ * runs in parallel with the generic native-paste classifier so a host that
+ * uses a backend preview URL cannot fall through to file-input replay while
+ * the classifier is still waiting for a text/card mutation.
+ */
+export async function waitForNativeComposerImageIndicator(
+  document: Document,
+  observation: NativeAttachmentObservation,
+  timeoutMs = 2_000,
+  signal?: AbortSignal,
+): Promise<Element | null> {
+  const view = document.defaultView;
+  if (!view || signal?.aborted || !isComposerActivationCurrent(document, observation.binding)) return null;
+  return new Promise(resolve => {
+    let settled = false;
+    let frame: number | null = null;
+    let timeout: number | null = null;
+    let abortListener: (() => void) | null = null;
+    const Observer = view.MutationObserver;
+    const finish = (indicator: Element | null): void => {
+      if (settled) return;
+      settled = true;
+      if (frame !== null) {
+        if (view.cancelAnimationFrame) view.cancelAnimationFrame(frame);
+        else view.clearTimeout(frame);
+      }
+      if (timeout !== null) view.clearTimeout(timeout);
+      observer?.disconnect();
+      if (abortListener) signal?.removeEventListener("abort", abortListener);
+      resolve(indicator);
+    };
+    const check = (): void => {
+      frame = null;
+      if (settled) return;
+      if (!isComposerActivationCurrent(document, observation.binding)) {
+        finish(null);
+        return;
+      }
+      const indicator = findNativeComposerImageIndicator(document, observation);
+      if (indicator) {
+        finish(indicator);
+        return;
+      }
+      schedule();
+    };
+    const schedule = (): void => {
+      if (settled || frame !== null) return;
+      if (view.requestAnimationFrame) frame = view.requestAnimationFrame(check);
+      else frame = view.setTimeout(check, 16);
+    };
+    const observer = typeof Observer === "function" ? new Observer(() => schedule()) : null;
+    abortListener = () => finish(null);
+    signal?.addEventListener("abort", abortListener, { once: true });
+    // Native file tiles may render in a sibling portal outside the captured
+    // composer shell. Observe the document for this discovery-only recheck;
+    // ownership and baseline fences still constrain accepted indicators.
+    observer?.observe(document, {
+      subtree: true,
+      childList: true,
+      attributes: true,
+      attributeFilter: ["aria-busy", "aria-hidden", "class", "data-state", "src", "style"],
+    });
+    timeout = view.setTimeout(() => finish(null), Math.max(1, timeoutMs));
+    check();
+  });
+}
+
+/**
+ * Re-checks for a native pasted-text card after the host's initial paste
+ * classification fence. ChatGPT can commit a large text document just after
+ * the native command returns, so callers must discover that card before
+ * falling back to bounded custom text insertion.
+ */
+export async function waitForNativeComposerPastedTextCardIndicator(
+  document: Document,
+  observation: NativeAttachmentObservation,
+  timeoutMs = 3_000,
+  signal?: AbortSignal,
+): Promise<Element | null> {
+  const view = document.defaultView;
+  if (!view || signal?.aborted || !isComposerActivationCurrent(document, observation.binding)) return null;
+  return new Promise(resolve => {
+    let settled = false;
+    let frame: number | null = null;
+    let timeout: number | null = null;
+    let abortListener: (() => void) | null = null;
+    const Observer = view.MutationObserver;
+    const finish = (indicator: Element | null): void => {
+      if (settled) return;
+      settled = true;
+      if (frame !== null) {
+        if (view.cancelAnimationFrame) view.cancelAnimationFrame(frame);
+        else view.clearTimeout(frame);
+      }
+      if (timeout !== null) view.clearTimeout(timeout);
+      observer?.disconnect();
+      if (abortListener) signal?.removeEventListener("abort", abortListener);
+      resolve(indicator);
+    };
+    const check = (): void => {
+      frame = null;
+      if (settled) return;
+      if (!isComposerActivationCurrent(document, observation.binding)) {
+        finish(null);
+        return;
+      }
+      const indicator = findNativeComposerPastedTextCardIndicator(document, observation);
+      if (indicator) {
+        finish(indicator);
+        return;
+      }
+      schedule();
+    };
+    const schedule = (): void => {
+      if (settled || frame !== null) return;
+      if (view.requestAnimationFrame) frame = view.requestAnimationFrame(check);
+      else frame = view.setTimeout(check, 16);
+    };
+    const observer = typeof Observer === "function" ? new Observer(() => schedule()) : null;
+    abortListener = () => finish(null);
+    signal?.addEventListener("abort", abortListener, { once: true });
+    // A document card may be rendered through a sibling portal while the
+    // composer shell is being reconciled. Ownership and activation fences in
+    // findNativeComposerPastedTextCardIndicator remain authoritative.
+    observer?.observe(document, {
+      subtree: true,
+      childList: true,
+      characterData: true,
+      attributes: true,
+      attributeFilter: ["aria-busy", "aria-hidden", "class", "data-library-file-icon-kind", "style"],
+    });
+    timeout = view.setTimeout(() => finish(null), Math.max(1, timeoutMs));
+    check();
+  });
+}
+
+export function isComposerImageAccepted(
+  document: Document,
+  receipt: ComposerAttachmentReceipt,
+  indicator?: Element,
+): boolean {
+  if (!isComposerAttachmentReceiptCurrent(document, receipt) || hasNewError(receipt)) return false;
+  const roots = positiveRoots(logicalAttachmentRoots(receipt), IMAGE_ACCEPTANCE_SELECTOR);
+  if (roots.length !== 1) return false;
+  const candidate = indicator ?? roots[0];
+  return Boolean(candidate
+    && isRendered(candidate)
+    && hasEvidence(candidate, IMAGE_ACCEPTANCE_SELECTOR)
+    && rootsContainIndicator(roots, candidate));
+}
+
+function pastedTextCardStable(
+  document: Document,
+  observation: NativeAttachmentObservation,
+  indicator: Element,
+): boolean {
+  const tile = indicator.closest(NATIVE_IMAGE_FILE_TILE_SELECTOR);
+  const outsideShellTile = Boolean(tile
+    && hostOwned(tile)
+    && !observation.baselineIndicators.has(tile)
+    && !tile.closest("[data-message-author-role]")
+    && nativePastedTextCardCandidates(document, observation).length === 1
+    && nativePastedTextCardCandidates(document, observation)[0] === tile);
+  if (!isComposerActivationCurrent(document, observation.binding)
+    || !indicator.isConnected
+    || (!observation.shell.contains(indicator) && !outsideShellTile)
+    || !hasEvidence(indicator, PASTED_TEXT_CARD_SELECTOR)
+    || hasNewNativeError(observation)
+    || (outsideShellTile && tile !== null && hasAttachmentError(tile))) return false;
+  if (!outsideShellTile
+    && !rootsContainIndicator(positiveRoots(nativeAttachmentRoots(observation), PASTED_TEXT_CARD_SELECTOR), indicator)) return false;
+  const busy = outsideShellTile
+    ? tile!.matches(ATTACHMENT_BUSY_SELECTOR)
+      || Boolean(tile!.querySelector(ATTACHMENT_BUSY_SELECTOR))
+    : hasNewMatch(observation.shell, ATTACHMENT_BUSY_SELECTOR, observation.baselineBusy)
+    || indicator.matches(ATTACHMENT_BUSY_SELECTOR)
+    || Boolean(indicator.querySelector(ATTACHMENT_BUSY_SELECTOR));
+  return !busy;
+}
+
+export function isNativeComposerPastedTextCardStable(
+  document: Document,
+  observation: NativeAttachmentObservation,
+  indicator: Element,
+): boolean {
+  return pastedTextCardStable(document, observation, indicator);
+}
+
+function standalonePastedTextCardStable(
+  document: Document,
+  binding: ComposerActivationBinding,
+  indicator: Element,
+): boolean {
+  if (!isComposerActivationCurrent(document, binding)
+    || !indicator.isConnected
+    || !hasEvidence(indicator, PASTED_TEXT_CARD_SELECTOR)) return false;
+  const shell = composerShell(binding.composer);
+  if (!shell || !shell.isConnected || !shell.contains(indicator)) return false;
+  if (indicator.matches(ATTACHMENT_ERROR_SELECTOR)
+    || Boolean(indicator.querySelector(ATTACHMENT_ERROR_SELECTOR))
+    || indicator.matches(ATTACHMENT_BUSY_SELECTOR)
+    || Boolean(indicator.querySelector(ATTACHMENT_BUSY_SELECTOR))) return false;
+  const roots = matchingSet(shell, PASTED_TEXT_CARD_SELECTOR);
+  const logicalRoots = new Set<Element>();
+  for (const node of roots) {
+    const root = node.closest(ATTACHMENT_ROOT_SELECTOR);
+    logicalRoots.add(root && shell.contains(root) ? root : node);
+  }
+  const root = [...logicalRoots].find(candidate => candidate === indicator || candidate.contains(indicator) || indicator.contains(candidate));
+  return logicalRoots.size === 1 && Boolean(root);
+}
+
+/**
+ * Waits for positive image acceptance without waiting for upload completion.
+ * ChatGPT can enable Send while an upload marker remains busy.
+ */
+export async function waitForNativeComposerImageAccepted(
+  document: Document,
+  observation: NativeAttachmentObservation,
+  indicator: Element,
+  timeoutMs = ATTACHMENT_WAIT_TIMEOUT_MS,
+): Promise<NativeAttachmentReadyResult> {
+  const view = document.defaultView;
+  if (!view || !isComposerActivationCurrent(document, observation.binding)) return { status: "STALE" };
+  return new Promise(resolve => {
+    let settled = false;
+    let frame: number | null = null;
+    let timeout: number | null = null;
+    const Observer = view.MutationObserver;
+    const observer = typeof Observer === "function" ? new Observer(() => schedule()) : null;
+    const finish = (result: NativeAttachmentReadyResult): void => {
+      if (settled) return;
+      settled = true;
+      if (frame !== null) {
+        if (view.cancelAnimationFrame) view.cancelAnimationFrame(frame);
+        else view.clearTimeout(frame);
+      }
+      if (timeout !== null) view.clearTimeout(timeout);
+      observer?.disconnect();
+      resolve(result);
+    };
+    const check = (): void => {
+      frame = null;
+      if (settled) return;
+      if (!isComposerActivationCurrent(document, observation.binding)) {
+        finish({ status: "STALE" });
+        return;
+      }
+      if (hasNewNativeError(observation)) {
+        finish({ status: "FAILED" });
+        return;
+      }
+      // Native file tiles can live in a sibling portal outside the composer
+      // shell. Their tile itself is the positive root; do not require the
+      // shell-scoped generic-root set for this host-native path.
+      if (indicator.closest(NATIVE_IMAGE_FILE_TILE_SELECTOR)) {
+        if (nativeImageAccepted(document, observation, indicator)) {
+          finish({ status: "READY", indicator });
+          return;
+        }
+        schedule();
+        return;
+      }
+      const roots = positiveRoots(nativeAttachmentRoots(observation), IMAGE_ACCEPTANCE_SELECTOR);
+      if (roots.length > 1) {
+        finish({ status: "AMBIGUOUS" });
+        return;
+      }
+      if (nativeImageAccepted(document, observation, indicator)) {
+        finish({ status: "READY", indicator });
+        return;
+      }
+      schedule();
+    };
+    const schedule = (): void => {
+      if (settled || frame !== null) return;
+      if (view.requestAnimationFrame) frame = view.requestAnimationFrame(check);
+      else frame = view.setTimeout(check, 16);
+    };
+    observer?.observe(observation.shell, {
+      subtree: true,
+      childList: true,
+      attributes: true,
+      attributeFilter: ["aria-busy", "aria-hidden", "class", "data-state", "src", "style"],
+    });
+    timeout = view.setTimeout(() => finish({ status: "TIMEOUT" }), Math.max(1, timeoutMs));
+    check();
+  });
+}
+
+/** Waits for a pasted-text card to stop processing and remain stable twice. */
+export async function waitForNativeComposerPastedTextCardReady(
+  document: Document,
+  observation: NativeAttachmentObservation,
+  indicator: Element,
+  timeoutMs = ATTACHMENT_WAIT_TIMEOUT_MS,
+): Promise<NativeAttachmentReadyResult> {
+  const view = document.defaultView;
+  if (!view || !isComposerActivationCurrent(document, observation.binding)) return { status: "STALE" };
+  return new Promise(resolve => {
+    let settled = false;
+    let frame: number | null = null;
+    let timeout: number | null = null;
+    let previousFingerprint: string | null = null;
+    let currentIndicator = indicator;
+    const Observer = view.MutationObserver;
+    const observer = typeof Observer === "function" ? new Observer(() => schedule()) : null;
+    const finish = (result: NativeAttachmentReadyResult): void => {
+      if (settled) return;
+      settled = true;
+      if (frame !== null) {
+        if (view.cancelAnimationFrame) view.cancelAnimationFrame(frame);
+        else view.clearTimeout(frame);
+      }
+      if (timeout !== null) view.clearTimeout(timeout);
+      observer?.disconnect();
+      resolve(result);
+    };
+    const check = (): void => {
+      frame = null;
+      if (settled) return;
+      if (!isComposerActivationCurrent(document, observation.binding)) {
+        finish({ status: "STALE" });
+        return;
+      }
+      if (hasNewNativeError(observation)) {
+        finish({ status: "FAILED" });
+        return;
+      }
+      // ChatGPT may replace the file-tile element while the document card
+      // transitions from processing to its settled representation. Refresh
+      // the indicator by activation-fenced discovery instead of waiting on a
+      // disconnected pre-settlement node forever.
+      const discoveredIndicator = findNativeComposerPastedTextCardIndicator(document, observation);
+      if (discoveredIndicator) currentIndicator = discoveredIndicator;
+      const roots = positiveRoots(nativeAttachmentRoots(observation), PASTED_TEXT_CARD_SELECTOR);
+      if (roots.length > 1) {
+        finish({ status: "AMBIGUOUS" });
+        return;
+      }
+      const fingerprint = currentIndicator.isConnected ? currentIndicator.outerHTML : null;
+      if (fingerprint && pastedTextCardStable(document, observation, currentIndicator)
+        && previousFingerprint === fingerprint) {
+        finish({ status: "READY", indicator: currentIndicator });
+        return;
+      }
+      previousFingerprint = fingerprint;
+      schedule();
+    };
+    const schedule = (): void => {
+      if (settled || frame !== null) return;
+      if (view.requestAnimationFrame) frame = view.requestAnimationFrame(check);
+      else frame = view.setTimeout(check, 16);
+    };
+    const observedRoot: Node = currentIndicator.closest(NATIVE_IMAGE_FILE_TILE_SELECTOR)
+      && !observation.shell.contains(currentIndicator)
+      ? document
+      : observation.shell;
+    observer?.observe(observedRoot, {
+      subtree: true,
+      childList: true,
+      characterData: true,
+      attributes: true,
+      attributeFilter: ["aria-busy", "aria-hidden", "class", "data-state", "style"],
+    });
+    timeout = view.setTimeout(() => finish({ status: "TIMEOUT" }), Math.max(1, timeoutMs));
+    check();
+  });
+}
+
+/** Waits for a previously observed pasted-text card on a send-only retry. */
+export async function waitForNativeComposerPastedTextCardStable(
+  document: Document,
+  binding: ComposerActivationBinding,
+  indicator: Element,
+  timeoutMs = ATTACHMENT_WAIT_TIMEOUT_MS,
+): Promise<NativeAttachmentReadyResult> {
+  const view = document.defaultView;
+  if (!view || !isComposerActivationCurrent(document, binding)) return { status: "STALE" };
+  return new Promise(resolve => {
+    let settled = false;
+    let frame: number | null = null;
+    let timeout: number | null = null;
+    let previousFingerprint: string | null = null;
+    const shell = composerShell(binding.composer);
+    const Observer = view.MutationObserver;
+    const observer = typeof Observer === "function" && shell ? new Observer(() => schedule()) : null;
+    const finish = (result: NativeAttachmentReadyResult): void => {
+      if (settled) return;
+      settled = true;
+      if (frame !== null) {
+        if (view.cancelAnimationFrame) view.cancelAnimationFrame(frame);
+        else view.clearTimeout(frame);
+      }
+      if (timeout !== null) view.clearTimeout(timeout);
+      observer?.disconnect();
+      resolve(result);
+    };
+    const check = (): void => {
+      frame = null;
+      if (settled) return;
+      if (!isComposerActivationCurrent(document, binding)) {
+        finish({ status: "STALE" });
+        return;
+      }
+      const fingerprint = indicator.isConnected ? indicator.outerHTML : null;
+      if (fingerprint && standalonePastedTextCardStable(document, binding, indicator)
+        && previousFingerprint === fingerprint) {
+        finish({ status: "READY", indicator });
+        return;
+      }
+      previousFingerprint = fingerprint;
+      schedule();
+    };
+    const schedule = (): void => {
+      if (settled || frame !== null) return;
+      if (view.requestAnimationFrame) frame = view.requestAnimationFrame(check);
+      else frame = view.setTimeout(check, 16);
+    };
+    observer?.observe(shell!, {
+      subtree: true,
+      childList: true,
+      characterData: true,
+      attributes: true,
+      attributeFilter: ["aria-busy", "aria-hidden", "class", "data-state", "style"],
+    });
+    timeout = view.setTimeout(() => finish({ status: "TIMEOUT" }), Math.max(1, timeoutMs));
+    check();
+  });
+}
+
+/** Waits for a custom file-input handoff to produce positive image evidence. */
+export async function waitForComposerImageAccepted(
+  document: Document,
+  receipt: ComposerAttachmentReceipt,
+  timeoutMs = ATTACHMENT_WAIT_TIMEOUT_MS,
+): Promise<AttachmentReadyResult> {
+  const view = document.defaultView;
+  if (!view || !isComposerAttachmentReceiptCurrent(document, receipt)) return { status: "STALE" };
+  return new Promise(resolve => {
+    let settled = false;
+    let frame: number | null = null;
+    let timeout: number | null = null;
+    const Observer = view.MutationObserver;
+    const observer = typeof Observer === "function" ? new Observer(() => schedule()) : null;
+    const finish = (result: AttachmentReadyResult): void => {
+      if (settled) return;
+      settled = true;
+      if (frame !== null) {
+        if (view.cancelAnimationFrame) view.cancelAnimationFrame(frame);
+        else view.clearTimeout(frame);
+      }
+      if (timeout !== null) view.clearTimeout(timeout);
+      observer?.disconnect();
+      resolve(result);
+    };
+    const check = (): void => {
+      frame = null;
+      if (settled) return;
+      if (!isComposerAttachmentReceiptCurrent(document, receipt)) {
+        finish({ status: "STALE" });
+        return;
+      }
+      if (hasNewError(receipt)) {
+        finish({ status: "FAILED" });
+        return;
+      }
+      const roots = positiveRoots(logicalAttachmentRoots(receipt), IMAGE_ACCEPTANCE_SELECTOR);
+      if (roots.length > 1) {
+        finish({ status: "AMBIGUOUS" });
+        return;
+      }
+      const indicator = roots[0] ?? null;
+      if (indicator && isComposerImageAccepted(document, receipt, indicator)) {
+        finish({ status: "READY", indicator });
+        return;
+      }
+      schedule();
+    };
+    const schedule = (): void => {
+      if (settled || frame !== null) return;
+      if (view.requestAnimationFrame) frame = view.requestAnimationFrame(check);
+      else frame = view.setTimeout(check, 16);
+    };
+    observer?.observe(receipt.shell, {
+      subtree: true,
+      childList: true,
+      attributes: true,
+      attributeFilter: ["aria-busy", "aria-hidden", "class", "data-state", "src", "style"],
+    });
+    timeout = view.setTimeout(() => finish({ status: "TIMEOUT" }), Math.max(1, timeoutMs));
+    check();
+  });
 }
 
 export function isComposerAttachmentReady(

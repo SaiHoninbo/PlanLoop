@@ -113,6 +113,7 @@ function installReadyAttachmentHost(fixture: CommandFixture, delayMs = 0): { cha
     fixture.dom.window.setTimeout(() => {
       const preview = fixture.dom.window.document.createElement("div");
       preview.dataset.attachmentId = `fixture-${changes}`;
+      preview.dataset.mimeType = "image/png";
       preview.dataset.uploadState = "complete";
       fixture.input.closest("form")?.append(preview);
       fixture.send.disabled = false;
@@ -154,12 +155,59 @@ describe("one-click clipboard image command", () => {
     const pending = executeClipboardCommand(fixture.dom.window.document, "send", null, false, { read }, {
       sendTimeoutMs: 2_000,
     });
-    await vi.advanceTimersByTimeAsync(3_000);
+    await vi.advanceTimersByTimeAsync(8_000);
 
     await expect(pending).resolves.toEqual({ status: "SENT" });
     expect(read).not.toHaveBeenCalled();
     expect(pasteCalls).toBe(1);
     expect(fixture.dom.window.document.querySelectorAll("[data-testid='pasted-text-card']")).toHaveLength(1);
+    expect(submitCount).toBe(1);
+  });
+
+  it("classifies ChatGPT's native document file tile as a pasted-text card", async () => {
+    vi.useFakeTimers();
+    const fixture = commandFixture();
+    const read = vi.fn(async () => [textItem(fixture.dom, "fallback must not run")]);
+    let pasteCalls = 0;
+    let submitCount = 0;
+    fixture.send.addEventListener("click", () => { submitCount += 1; });
+    Object.defineProperty(fixture.dom.window.document, "execCommand", {
+      configurable: true,
+      value: vi.fn((command: string) => {
+        if (command !== "paste") return false;
+        pasteCalls += 1;
+        fixture.dom.window.setTimeout(() => {
+          const tile = fixture.dom.window.document.createElement("div");
+          tile.setAttribute("role", "group");
+          tile.className = "group/file-tile";
+          tile.setAttribute("aria-label", "line 0001 — pasted document");
+          const icon = fixture.dom.window.document.createElement("div");
+          icon.dataset.libraryFileIconKind = "text";
+          tile.append(icon);
+          const label = fixture.dom.window.document.createElement("span");
+          label.textContent = "顯示於文字欄位";
+          tile.append(label);
+          fixture.input.closest("form")?.append(tile);
+          fixture.dom.window.setTimeout(() => {
+            const replacement = tile.cloneNode(true);
+            tile.replaceWith(replacement);
+          }, 100);
+        }, 100);
+        fixture.dom.window.setTimeout(() => { fixture.send.disabled = false; }, 150);
+        return true;
+      }),
+    });
+
+    const pending = executeClipboardCommand(fixture.dom.window.document, "send", null, false, { read }, {
+      sendTimeoutMs: 500,
+      attachmentTimeoutMs: 500,
+    });
+    await vi.advanceTimersByTimeAsync(4_000);
+
+    await expect(pending).resolves.toEqual({ status: "SENT" });
+    expect(read).not.toHaveBeenCalled();
+    expect(pasteCalls).toBe(1);
+    expect(fixture.dom.window.document.querySelectorAll("[role='group'].group\\/file-tile")).toHaveLength(1);
     expect(submitCount).toBe(1);
   });
 
@@ -209,7 +257,7 @@ describe("one-click clipboard image command", () => {
     const pending = executeClipboardCommand(fixture.dom.window.document, "send", null, false, { read }, {
       sendTimeoutMs: 100,
     });
-    await vi.advanceTimersByTimeAsync(2_100);
+    await vi.advanceTimersByTimeAsync(8_000);
 
     await expect(pending).resolves.toEqual({ status: "BLOCKED", reason: "SEND_UNAVAILABLE" });
     expect(read).not.toHaveBeenCalled();
@@ -277,7 +325,7 @@ describe("one-click clipboard image command", () => {
     const pending = executeClipboardCommand(fixture.dom.window.document, "send", null, false, { read }, {
       sendTimeoutMs: 2_000,
     });
-    await vi.advanceTimersByTimeAsync(4_000);
+    await vi.advanceTimersByTimeAsync(8_000);
 
     await expect(pending).resolves.toEqual({ status: "SENT" });
     expect(read).toHaveBeenCalledTimes(1);
@@ -326,12 +374,169 @@ describe("one-click clipboard image command", () => {
     const pending = executeClipboardCommand(fixture.dom.window.document, "send", null, false, { read }, {
       sendTimeoutMs: 100,
     });
-    await vi.advanceTimersByTimeAsync(2_100);
+    await vi.advanceTimersByTimeAsync(8_000);
 
     await expect(pending).resolves.toEqual({ status: "BLOCKED", reason: "SEND_UNAVAILABLE" });
     expect(read).not.toHaveBeenCalled();
     expect(fixture.assignedFiles).toHaveLength(0);
     expect(submitCount).toBe(0);
+  });
+
+  it("consumes a settled backend-url native image tile without replaying the clipboard", async () => {
+    vi.useFakeTimers();
+    const fixture = commandFixture();
+    const read = vi.fn(async () => [imageItem(fixture.dom)]);
+    let pasteCalls = 0;
+    let submitCount = 0;
+    fixture.send.addEventListener("click", () => { submitCount += 1; });
+    Object.defineProperty(fixture.dom.window.document, "execCommand", {
+      configurable: true,
+      value: vi.fn((command: string) => {
+        if (command !== "paste") return false;
+        pasteCalls += 1;
+        fixture.dom.window.setTimeout(() => {
+          const tile = fixture.dom.window.document.createElement("div");
+          tile.setAttribute("role", "group");
+          tile.className = "group/file-tile";
+          const image = fixture.dom.window.document.createElement("img");
+          image.src = "https://chatgpt.com/backend-api/estuary/content?id=fixture";
+          tile.append(image);
+          fixture.input.closest("form")?.append(tile);
+        }, 100);
+        fixture.dom.window.setTimeout(() => { fixture.send.disabled = false; }, 150);
+        return true;
+      }),
+    });
+
+    const pending = executeClipboardCommand(fixture.dom.window.document, "send", null, false, { read }, {
+      attachmentTimeoutMs: 500,
+      sendTimeoutMs: 500,
+    });
+    await vi.advanceTimersByTimeAsync(8_000);
+
+    await expect(pending).resolves.toEqual({ status: "SENT" });
+    expect(read).not.toHaveBeenCalled();
+    expect(pasteCalls).toBe(1);
+    expect(fixture.assignedFiles).toHaveLength(0);
+    expect(fixture.dom.window.document.querySelectorAll("[role='group'].group\\/file-tile")).toHaveLength(1);
+    expect(submitCount).toBe(1);
+  });
+
+  it("waits a bounded grace interval for a late native image tile after an uncertain paste command", async () => {
+    vi.useFakeTimers();
+    const fixture = commandFixture();
+    const read = vi.fn(async () => [imageItem(fixture.dom)]);
+    let pasteCalls = 0;
+    let submitCount = 0;
+    fixture.send.addEventListener("click", () => { submitCount += 1; });
+    Object.defineProperty(fixture.dom.window.document, "execCommand", {
+      configurable: true,
+      value: vi.fn((command: string) => {
+        if (command !== "paste") return false;
+        pasteCalls += 1;
+        fixture.dom.window.setTimeout(() => {
+          const tile = fixture.dom.window.document.createElement("div");
+          tile.setAttribute("role", "group");
+          tile.className = "group/file-tile";
+          const image = fixture.dom.window.document.createElement("img");
+          image.src = "https://chatgpt.com/backend-api/estuary/content?id=late_fixture";
+          tile.append(image);
+          fixture.dom.window.document.body.append(tile);
+        }, 2_050);
+        fixture.dom.window.setTimeout(() => { fixture.send.disabled = false; }, 2_100);
+        return true;
+      }),
+    });
+
+    const pending = executeClipboardCommand(fixture.dom.window.document, "send", null, false, { read }, {
+      attachmentTimeoutMs: 500,
+      sendTimeoutMs: 500,
+    });
+    await vi.advanceTimersByTimeAsync(8_000);
+
+    await expect(pending).resolves.toEqual({ status: "SENT" });
+    expect(read).not.toHaveBeenCalled();
+    expect(pasteCalls).toBe(1);
+    expect(fixture.assignedFiles).toHaveLength(0);
+    expect(fixture.dom.window.document.querySelectorAll("[role='group'].group\\/file-tile")).toHaveLength(1);
+    expect(submitCount).toBe(1);
+  });
+
+  it("recognizes a late native image tile rendered outside the composer shell", async () => {
+    vi.useFakeTimers();
+    const fixture = commandFixture();
+    const read = vi.fn(async () => [imageItem(fixture.dom)]);
+    let pasteCalls = 0;
+    let submitCount = 0;
+    fixture.send.addEventListener("click", () => { submitCount += 1; });
+    Object.defineProperty(fixture.dom.window.document, "execCommand", {
+      configurable: true,
+      value: vi.fn((command: string) => {
+        if (command !== "paste") return false;
+        pasteCalls += 1;
+        fixture.dom.window.setTimeout(() => {
+          const tile = fixture.dom.window.document.createElement("div");
+          tile.setAttribute("role", "group");
+          tile.className = "group/file-tile";
+          const image = fixture.dom.window.document.createElement("img");
+          image.src = "blob:late-outside-shell";
+          tile.append(image);
+          fixture.dom.window.document.body.append(tile);
+        }, 4_100);
+        fixture.dom.window.setTimeout(() => { fixture.send.disabled = false; }, 4_150);
+        return false;
+      }),
+    });
+
+    const pending = executeClipboardCommand(fixture.dom.window.document, "send", null, false, { read }, {
+      attachmentTimeoutMs: 500,
+      sendTimeoutMs: 500,
+    });
+    await vi.advanceTimersByTimeAsync(8_000);
+
+    await expect(pending).resolves.toEqual({ status: "SENT" });
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(pasteCalls).toBe(1);
+    expect(fixture.assignedFiles).toHaveLength(0);
+    expect(fixture.dom.window.document.querySelectorAll("[role='group'].group\\/file-tile")).toHaveLength(1);
+    expect(submitCount).toBe(1);
+  });
+
+  it("holds image fallback long enough to consume a native tile after five seconds", async () => {
+    vi.useFakeTimers();
+    const fixture = commandFixture();
+    const read = vi.fn(async () => [imageItem(fixture.dom)]);
+    let submitCount = 0;
+    fixture.send.addEventListener("click", () => { submitCount += 1; });
+    Object.defineProperty(fixture.dom.window.document, "execCommand", {
+      configurable: true,
+      value: vi.fn((command: string) => {
+        if (command !== "paste") return false;
+        fixture.dom.window.setTimeout(() => {
+          const tile = fixture.dom.window.document.createElement("div");
+          tile.setAttribute("role", "group");
+          tile.className = "group/file-tile";
+          const image = fixture.dom.window.document.createElement("img");
+          image.src = "blob:late-five-second-tile";
+          tile.append(image);
+          fixture.dom.window.document.body.append(tile);
+        }, 5_500);
+        fixture.dom.window.setTimeout(() => { fixture.send.disabled = false; }, 5_550);
+        return false;
+      }),
+    });
+
+    const pending = executeClipboardCommand(fixture.dom.window.document, "send", null, false, { read }, {
+      attachmentTimeoutMs: 500,
+      sendTimeoutMs: 500,
+    });
+    await vi.advanceTimersByTimeAsync(9_000);
+
+    await expect(pending).resolves.toEqual({ status: "SENT" });
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(fixture.assignedFiles).toHaveLength(0);
+    expect(fixture.dom.window.document.querySelectorAll("[role='group'].group\\/file-tile")).toHaveLength(1);
+    expect(submitCount).toBe(1);
   });
 
   it("prioritizes later positive text-card evidence over an earlier generic shell", async () => {
@@ -615,6 +820,153 @@ describe("one-click clipboard image command", () => {
     expect(sendClick).toHaveBeenCalledTimes(1);
   });
 
+  it("sends a positively accepted image while upload is still busy", async () => {
+    const fixture = commandFixture();
+    fixture.send.disabled = false;
+    let uploadCompleted = false;
+    fixture.input.addEventListener("change", () => {
+      const preview = fixture.dom.window.document.createElement("div");
+      preview.dataset.attachmentId = "busy-image";
+      preview.dataset.mimeType = "image/png";
+      preview.setAttribute("aria-busy", "true");
+      fixture.input.closest("form")!.append(preview);
+      fixture.dom.window.setTimeout(() => {
+        uploadCompleted = true;
+        preview.removeAttribute("aria-busy");
+        preview.dataset.uploadState = "complete";
+      }, 500);
+    });
+    const sendClick = vi.fn();
+    fixture.send.addEventListener("click", sendClick);
+
+    const result = await executeClipboardCommand(fixture.dom.window.document, "send", null, false, {
+      read: async () => [imageItem(fixture.dom)],
+    }, { attachmentTimeoutMs: 250, sendTimeoutMs: 250 });
+
+    expect(result).toEqual({ status: "SENT" });
+    expect(uploadCompleted).toBe(false);
+    expect(sendClick).toHaveBeenCalledTimes(1);
+    expect(fixture.assignedFiles).toHaveLength(1);
+  });
+
+  it("waits for pasted-text document processing before sending", async () => {
+    vi.useFakeTimers();
+    const fixture = commandFixture();
+    const read = vi.fn(async () => [textItem(fixture.dom, "fallback must not run")]);
+    let pasteCalls = 0;
+    const sendClick = vi.fn();
+    fixture.send.addEventListener("click", sendClick);
+    Object.defineProperty(fixture.dom.window.document, "execCommand", {
+      configurable: true,
+      value: vi.fn((command: string) => {
+        if (command !== "paste") return false;
+        pasteCalls += 1;
+        fixture.dom.window.setTimeout(() => {
+          const card = fixture.dom.window.document.createElement("div");
+          card.dataset.testid = "pasted-text-card";
+          card.setAttribute("aria-busy", "true");
+          card.textContent = "long document";
+          fixture.input.closest("form")!.append(card);
+          fixture.dom.window.setTimeout(() => {
+            card.removeAttribute("aria-busy");
+            fixture.send.disabled = false;
+          }, 100);
+        }, 10);
+        return true;
+      }),
+    });
+
+    const pending = executeClipboardCommand(fixture.dom.window.document, "send", null, false, { read }, {
+      attachmentTimeoutMs: 500,
+      sendTimeoutMs: 500,
+    });
+    await vi.advanceTimersByTimeAsync(700);
+
+    await expect(pending).resolves.toEqual({ status: "SENT" });
+    expect(read).not.toHaveBeenCalled();
+    expect(pasteCalls).toBe(1);
+    expect(sendClick).toHaveBeenCalledTimes(1);
+    expect(fixture.dom.window.document.querySelector("[data-testid='pasted-text-card']")?.getAttribute("aria-busy")).toBe(null);
+  });
+
+  it("retries a processing pasted-text card without replaying paste", async () => {
+    vi.useFakeTimers();
+    const fixture = commandFixture();
+    const read = vi.fn(async () => [textItem(fixture.dom, "fallback must not run")]);
+    let pasteCalls = 0;
+    const sendClick = vi.fn();
+    fixture.send.addEventListener("click", sendClick);
+    Object.defineProperty(fixture.dom.window.document, "execCommand", {
+      configurable: true,
+      value: vi.fn((command: string) => {
+        if (command !== "paste") return false;
+        pasteCalls += 1;
+        fixture.dom.window.setTimeout(() => {
+          const card = fixture.dom.window.document.createElement("div");
+          card.dataset.testid = "pasted-text-card";
+          card.setAttribute("aria-busy", "true");
+          card.textContent = "retry document";
+          fixture.input.closest("form")!.append(card);
+          fixture.dom.window.setTimeout(() => {
+            card.removeAttribute("aria-busy");
+            fixture.send.disabled = false;
+          }, 200);
+        }, 1);
+        return true;
+      }),
+    });
+
+    const first = executeClipboardCommand(fixture.dom.window.document, "send", null, false, { read }, {
+      attachmentTimeoutMs: 40,
+      sendTimeoutMs: 40,
+    });
+    await vi.advanceTimersByTimeAsync(80);
+    await expect(first).resolves.toEqual({ status: "BLOCKED", reason: "ATTACHMENT_NOT_READY" });
+
+    await vi.advanceTimersByTimeAsync(160);
+    const retry = executeClipboardCommand(fixture.dom.window.document, "send", null, false, { read }, {
+      attachmentTimeoutMs: 300,
+      sendTimeoutMs: 300,
+    });
+    await vi.advanceTimersByTimeAsync(500);
+    await expect(retry).resolves.toEqual({ status: "SENT" });
+    expect(pasteCalls).toBe(1);
+    expect(read).not.toHaveBeenCalled();
+    expect(sendClick).toHaveBeenCalledTimes(1);
+  });
+
+  it("retries a custom image handoff without reattaching", async () => {
+    vi.useFakeTimers();
+    const fixture = commandFixture();
+    let attachChanges = 0;
+    fixture.input.addEventListener("change", () => {
+      attachChanges += 1;
+      const preview = fixture.dom.window.document.createElement("div");
+      preview.dataset.attachmentId = `retry-image-${attachChanges}`;
+      preview.dataset.mimeType = "image/png";
+      fixture.input.closest("form")!.append(preview);
+    });
+    const read = vi.fn(async () => [imageItem(fixture.dom)]);
+
+    const first = executeClipboardCommand(fixture.dom.window.document, "send", null, false, { read }, {
+      attachmentTimeoutMs: 100,
+      sendTimeoutMs: 40,
+    });
+    await vi.advanceTimersByTimeAsync(100);
+    await expect(first).resolves.toEqual({ status: "BLOCKED", reason: "SEND_UNAVAILABLE" });
+    expect(attachChanges).toBe(1);
+    fixture.send.disabled = false;
+
+    const retry = executeClipboardCommand(fixture.dom.window.document, "send", null, false, { read }, {
+      attachmentTimeoutMs: 100,
+      sendTimeoutMs: 100,
+    });
+    await vi.advanceTimersByTimeAsync(300);
+    await expect(retry).resolves.toEqual({ status: "SENT" });
+    expect(attachChanges).toBe(1);
+    expect(read).toHaveBeenCalledTimes(1);
+  });
+
   it("preserves mixed plain text and sends the same image transaction once", async () => {
     const fixture = commandFixture();
     installReadyAttachmentHost(fixture);
@@ -629,6 +981,51 @@ describe("one-click clipboard image command", () => {
     expect(fixture.composer.value).toBe("caption");
     expect(fixture.assignedFiles).toHaveLength(1);
     expect(sendClick).toHaveBeenCalledTimes(1);
+  });
+
+  it("waits for a mixed pasted-text card before sending its image handoff", async () => {
+    vi.useFakeTimers();
+    const fixture = commandFixture();
+    installReadyAttachmentHost(fixture, 50);
+    const read = vi.fn(async () => [imageItem(fixture.dom, "long document caption")]);
+    let sendClicks = 0;
+    fixture.send.addEventListener("click", () => { sendClicks += 1; });
+    Object.defineProperty(fixture.dom.window.document, "execCommand", {
+      configurable: true,
+      value: vi.fn(() => false),
+    });
+    class FakeClipboardEvent extends fixture.dom.window.Event {
+      readonly clipboardData: DataTransfer | null;
+      constructor(type: string, init: EventInit & { clipboardData?: DataTransfer } = {}) {
+        super(type, init);
+        this.clipboardData = init.clipboardData ?? null;
+      }
+    }
+    Object.defineProperty(fixture.dom.window, "ClipboardEvent", { configurable: true, value: FakeClipboardEvent });
+    fixture.composer.addEventListener("paste", () => {
+      const card = fixture.dom.window.document.createElement("div");
+      card.dataset.testid = "pasted-text-card";
+      card.setAttribute("aria-busy", "true");
+      card.textContent = "processing document";
+      fixture.input.closest("form")!.append(card);
+      fixture.dom.window.setTimeout(() => {
+        card.removeAttribute("aria-busy");
+        card.textContent = "processed document";
+      }, 300);
+    });
+
+    const pending = executeClipboardCommand(fixture.dom.window.document, "send", null, false, { read }, {
+      attachmentTimeoutMs: 1_000,
+      sendTimeoutMs: 1_000,
+    });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(sendClicks).toBe(0);
+    await vi.advanceTimersByTimeAsync(8_000);
+
+    await expect(pending).resolves.toEqual({ status: "SENT" });
+    expect(sendClicks).toBe(1);
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(fixture.assignedFiles).toHaveLength(1);
   });
 
   it("keeps the text-only insertion and native-send contract", async () => {
@@ -686,7 +1083,7 @@ describe("one-click clipboard image command", () => {
     const pending = executeClipboardCommand(fixture.dom.window.document, "send", null, false, { read }, {
       sendTimeoutMs: 1_000,
     });
-    await vi.advanceTimersByTimeAsync(3_000);
+    await vi.advanceTimersByTimeAsync(8_000);
 
     await expect(pending).resolves.toEqual({ status: "SENT" });
     expect(read).toHaveBeenCalledTimes(1);
@@ -1070,18 +1467,20 @@ describe("one-click clipboard image command", () => {
     routeFixture.input.addEventListener("change", () => {
       const preview = routeFixture.dom.window.document.createElement("div");
       preview.dataset.attachmentId = "late";
+      preview.dataset.mimeType = "image/png";
       preview.setAttribute("aria-busy", "true");
       routeFixture.input.closest("form")!.append(preview);
       routeFixture.dom.window.setTimeout(() => routeFixture.dom.window.history.pushState({}, "", "/c/B"), 20);
       routeFixture.dom.window.setTimeout(() => {
         preview.removeAttribute("aria-busy");
+        preview.dataset.mimeType = "image/png";
         preview.dataset.uploadState = "complete";
         routeFixture.send.disabled = false;
       }, 80);
     });
     expect(await executeClipboardCommand(routeFixture.dom.window.document, "send", null, false, {
       read: async () => [imageItem(routeFixture.dom)],
-    }, { attachmentTimeoutMs: 250, sendTimeoutMs: 100 })).toEqual({ status: "BLOCKED", reason: "ATTACHMENT_NOT_READY" });
+    }, { attachmentTimeoutMs: 250, sendTimeoutMs: 100 })).toEqual({ status: "BLOCKED", reason: "SEND_UNAVAILABLE" });
     expect(routeClick).not.toHaveBeenCalled();
   });
 

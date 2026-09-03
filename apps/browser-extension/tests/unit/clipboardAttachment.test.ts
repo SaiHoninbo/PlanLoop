@@ -2,8 +2,16 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { JSDOM } from "jsdom";
 import {
   attachClipboardImages,
+  captureNativeAttachmentObservation,
+  findNativeComposerImageIndicator,
+  findNativeComposerPastedTextCardIndicator,
+  isNativeComposerImageAccepted,
+  isNativeComposerPastedTextCardStable,
   isComposerAttachmentReady,
   resolveComposerAttachmentTarget,
+  waitForComposerImageAccepted,
+  waitForNativeComposerPastedTextCardReady,
+  waitForNativeComposerPastedTextCardIndicator,
   waitForComposerAttachmentReady,
 } from "../../src/content/chatgpt/clipboardAttachment.js";
 import type { ClipboardImage } from "../../src/content/chatgpt/clipboardPayload.js";
@@ -76,6 +84,75 @@ afterEach(() => {
 });
 
 describe("clipboard attachment host seam", () => {
+  it("rechecks a generic native shell for a settled image before fallback", () => {
+    const { dom } = fixture();
+    const binding = captureComposerActivationBinding(dom.window.document)!;
+    const observation = captureNativeAttachmentObservation(dom.window.document, binding)!;
+    const shell = dom.window.document.createElement("div");
+    shell.dataset.testid = "file-preview";
+    shell.setAttribute("role", "group");
+    shell.className = "group/file-tile";
+    const imageElement = dom.window.document.createElement("img");
+    imageElement.src = "https://chatgpt.com/backend-api/estuary/content?id=file_fixture";
+    shell.append(imageElement);
+    dom.window.document.querySelector("form")!.append(shell);
+
+    expect(findNativeComposerImageIndicator(dom.window.document, observation)).toBe(imageElement);
+    expect(isNativeComposerImageAccepted(dom.window.document, observation, imageElement)).toBe(true);
+  });
+
+  it("does not treat an inherited native file tile as a new image", () => {
+    const { dom } = fixture();
+    const tile = dom.window.document.createElement("div");
+    tile.setAttribute("role", "group");
+    tile.className = "group/file-tile";
+    const imageElement = dom.window.document.createElement("img");
+    imageElement.src = "https://chatgpt.com/backend-api/estuary/content?id=inherited";
+    tile.append(imageElement);
+    dom.window.document.body.append(tile);
+    const binding = captureComposerActivationBinding(dom.window.document)!;
+    const observation = captureNativeAttachmentObservation(dom.window.document, binding)!;
+
+    expect(findNativeComposerImageIndicator(dom.window.document, observation)).toBeNull();
+    expect(isNativeComposerImageAccepted(dom.window.document, observation, imageElement)).toBe(false);
+  });
+
+  it("accepts a new host-owned native file tile rendered outside the composer shell", () => {
+    const { dom } = fixture();
+    const binding = captureComposerActivationBinding(dom.window.document)!;
+    const observation = captureNativeAttachmentObservation(dom.window.document, binding)!;
+    const tile = dom.window.document.createElement("div");
+    tile.setAttribute("role", "group");
+    tile.className = "group/file-tile";
+    const imageElement = dom.window.document.createElement("img");
+    imageElement.src = "https://chatgpt.com/backend-api/estuary/content?id=outside_shell";
+    tile.append(imageElement);
+    dom.window.document.body.append(tile);
+
+    expect(observation.shell.contains(tile)).toBe(false);
+    expect(findNativeComposerImageIndicator(dom.window.document, observation)).toBe(imageElement);
+    expect(isNativeComposerImageAccepted(dom.window.document, observation, imageElement)).toBe(true);
+  });
+
+  it("does not treat a new native file tile under chat history as the active image", () => {
+    const { dom } = fixture();
+    const binding = captureComposerActivationBinding(dom.window.document)!;
+    const observation = captureNativeAttachmentObservation(dom.window.document, binding)!;
+    const message = dom.window.document.createElement("div");
+    message.dataset.messageAuthorRole = "assistant";
+    const tile = dom.window.document.createElement("div");
+    tile.setAttribute("role", "group");
+    tile.className = "group/file-tile";
+    const imageElement = dom.window.document.createElement("img");
+    imageElement.src = "https://chatgpt.com/backend-api/estuary/content?id=history";
+    tile.append(imageElement);
+    message.append(tile);
+    dom.window.document.body.append(message);
+
+    expect(findNativeComposerImageIndicator(dom.window.document, observation)).toBeNull();
+    expect(isNativeComposerImageAccepted(dom.window.document, observation, imageElement)).toBe(false);
+  });
+
   it("hands one deterministic File to the unique composer input and waits for a new stable preview", async () => {
     const { dom, input, assignedFiles } = fixture();
     const binding = captureComposerActivationBinding(dom.window.document)!;
@@ -85,6 +162,7 @@ describe("clipboard attachment host seam", () => {
       events.push("change");
       const preview = dom.window.document.createElement("div");
       preview.dataset.attachmentId = "fixture-only";
+      preview.dataset.mimeType = "image/png";
       preview.dataset.uploadState = "complete";
       input.closest("form")!.append(preview);
     });
@@ -120,6 +198,7 @@ describe("clipboard attachment host seam", () => {
     oneCompatible.input.addEventListener("change", () => {
       const preview = oneCompatible.dom.window.document.createElement("div");
       preview.dataset.attachmentId = "png-only";
+      preview.dataset.mimeType = "image/png";
       preview.dataset.uploadState = "complete";
       oneCompatible.input.closest("form")!.append(preview);
     });
@@ -166,6 +245,7 @@ describe("clipboard attachment host seam", () => {
     input.addEventListener("change", () => {
       const preview = dom.window.document.createElement("div");
       preview.dataset.attachmentId = "uploading";
+      preview.dataset.mimeType = "image/png";
       preview.setAttribute("aria-busy", "true");
       input.closest("form")!.append(preview);
       dom.window.setTimeout(() => {
@@ -179,6 +259,101 @@ describe("clipboard attachment host seam", () => {
     if (attempt.status !== "ATTACHED") throw new Error("expected attachment receipt");
 
     expect((await waitForComposerAttachmentReady(dom.window.document, attempt.receipt, 250)).status).toBe("READY");
+  });
+
+  it("accepts a positively identified image while upload remains busy", async () => {
+    const { dom, input } = fixture();
+    input.addEventListener("change", () => {
+      const preview = dom.window.document.createElement("div");
+      preview.dataset.attachmentId = "accepted-before-upload-complete";
+      preview.dataset.mimeType = "image/png";
+      preview.setAttribute("aria-busy", "true");
+      input.closest("form")!.append(preview);
+    });
+    const binding = captureComposerActivationBinding(dom.window.document)!;
+    const attempt = attachClipboardImages(dom.window.document, binding, [image(dom)]);
+    expect(attempt.status).toBe("ATTACHED");
+    if (attempt.status !== "ATTACHED") throw new Error("expected attachment receipt");
+
+    const accepted = await waitForComposerImageAccepted(dom.window.document, attempt.receipt, 250);
+    expect(accepted.status).toBe("READY");
+    if (accepted.status === "READY") {
+      expect(accepted.indicator.getAttribute("aria-busy")).toBe("true");
+    }
+  });
+
+  it("waits for a native pasted-text card to clear processing and remain stable", async () => {
+    const { dom } = fixture();
+    const binding = captureComposerActivationBinding(dom.window.document)!;
+    const observation = captureNativeAttachmentObservation(dom.window.document, binding)!;
+    const card = dom.window.document.createElement("div");
+    card.dataset.testid = "pasted-text-card";
+    card.setAttribute("aria-busy", "true");
+    card.textContent = "long document";
+    dom.window.document.querySelector("form")!.append(card);
+    dom.window.setTimeout(() => card.removeAttribute("aria-busy"), 35);
+
+    const ready = await waitForNativeComposerPastedTextCardReady(dom.window.document, observation, card, 250);
+    expect(ready.status).toBe("READY");
+    expect(isNativeComposerPastedTextCardStable(dom.window.document, observation, card)).toBe(true);
+  });
+
+  it("discovers a pasted-text card that materializes after the initial classification fence", async () => {
+    vi.useFakeTimers();
+    const { dom } = fixture();
+    const binding = captureComposerActivationBinding(dom.window.document)!;
+    const observation = captureNativeAttachmentObservation(dom.window.document, binding)!;
+    const cardPromise = waitForNativeComposerPastedTextCardIndicator(
+      dom.window.document,
+      observation,
+      1_000,
+    );
+    dom.window.setTimeout(() => {
+      const card = dom.window.document.createElement("div");
+      card.setAttribute("role", "group");
+      card.className = "group/file-tile";
+      const icon = dom.window.document.createElement("div");
+      icon.dataset.libraryFileIconKind = "document";
+      card.append(icon);
+      dom.window.document.querySelector("form")!.append(card);
+    }, 250);
+
+    await vi.advanceTimersByTimeAsync(500);
+
+    const indicator = await cardPromise;
+    expect(indicator).not.toBeNull();
+    expect(findNativeComposerPastedTextCardIndicator(dom.window.document, observation)).toBe(indicator);
+  });
+
+  it("recognizes the text-field action before the document icon render pass", () => {
+    const { dom } = fixture();
+    const binding = captureComposerActivationBinding(dom.window.document)!;
+    const observation = captureNativeAttachmentObservation(dom.window.document, binding)!;
+    const tile = dom.window.document.createElement("div");
+    tile.setAttribute("role", "group");
+    tile.className = "group/file-tile";
+    const action = dom.window.document.createElement("button");
+    action.name = "expand-file-tile";
+    action.textContent = "顯示於文字欄位";
+    tile.append(action);
+    dom.window.document.querySelector("form")!.append(tile);
+
+    expect(findNativeComposerPastedTextCardIndicator(dom.window.document, observation)).toBe(tile);
+  });
+
+  it("rejects a generic shell as image acceptance even when it is visible", async () => {
+    const { dom, input } = fixture();
+    input.addEventListener("change", () => {
+      const shell = dom.window.document.createElement("div");
+      shell.dataset.attachmentId = "generic-shell";
+      shell.setAttribute("aria-busy", "true");
+      input.closest("form")!.append(shell);
+    });
+    const binding = captureComposerActivationBinding(dom.window.document)!;
+    const attempt = attachClipboardImages(dom.window.document, binding, [image(dom)]);
+    expect(attempt.status).toBe("ATTACHED");
+    if (attempt.status !== "ATTACHED") throw new Error("expected attachment receipt");
+    expect(await waitForComposerImageAccepted(dom.window.document, attempt.receipt, 40)).toEqual({ status: "TIMEOUT" });
   });
 
   it("reports a new upload error and never converts it into readiness", async () => {
@@ -219,6 +394,7 @@ describe("clipboard attachment host seam", () => {
     single.input.addEventListener("change", () => {
       const root = single.dom.window.document.createElement("div");
       root.dataset.attachmentId = "one";
+      root.dataset.mimeType = "image/png";
       root.dataset.uploadState = "complete";
       const child = single.dom.window.document.createElement("div");
       child.dataset.testid = "attachment-ready";
@@ -235,6 +411,7 @@ describe("clipboard attachment host seam", () => {
     multiple.input.addEventListener("change", () => {
       const first = multiple.dom.window.document.createElement("div");
       first.dataset.attachmentId = "one";
+      first.dataset.mimeType = "image/png";
       first.dataset.uploadState = "complete";
       const second = multiple.dom.window.document.createElement("img");
       second.src = "blob:https://chatgpt.com/second";
