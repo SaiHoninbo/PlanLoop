@@ -103,6 +103,47 @@ test("auto-saves quick-action edits and starts with the engineering AI template"
   await panel.close();
 });
 
+test("copies all quick-action names and prompts in numbered multiline format", async ({ extensionContext, loadFixture }) => {
+  await loadFixture("short.html", "/c/sidepanel-copy-quick-actions");
+  const worker = extensionContext.serviceWorkers()[0] ?? await extensionContext.waitForEvent("serviceworker");
+  const extensionId = new URL(worker.url()).hostname;
+  const panel = await extensionContext.newPage();
+  await panel.goto(`chrome-extension://${extensionId}/sidepanel.html`);
+  await panel.locator("#quick-actions-tab").click();
+  await expect(panel.locator('[data-panel-tab-target="conversation"]')).toHaveCount(0);
+
+  await panel.locator('.quick-action-editor [data-field="label"]').first().fill("摘要整理");
+  await panel.locator('.quick-action-editor [data-field="prompt"]').first().fill("第一行\n第二行");
+  await panel.evaluate(() => {
+    let copied = "";
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: async (value: string) => { copied = value; } },
+    });
+    Object.defineProperty(window, "__planloopCopiedQuickActions", {
+      configurable: true,
+      get: () => copied,
+    });
+  });
+  await panel.locator("#sidepanel-copy-quick-actions").click();
+  await expect(panel.locator("#settings-status")).toContainText("已複製 13 顆快速鈕");
+  const copied = await panel.evaluate(() => (window as Window & { __planloopCopiedQuickActions?: string }).__planloopCopiedQuickActions ?? "");
+  expect(copied).toContain("1. 快捷鈕名稱：摘要整理\n   指令內容：\n   第一行\n   第二行");
+  expect(copied).toMatch(/\n\n2\. 快捷鈕名稱：/);
+
+  await panel.evaluate(() => {
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: async () => { throw new Error("clipboard denied"); } },
+    });
+  });
+  await panel.locator("#sidepanel-copy-quick-actions").click();
+  await expect(panel.locator("#settings-status")).toHaveText("複製失敗，請檢查瀏覽器剪貼簿權限。");
+  await expect(panel.locator('.quick-action-editor [data-field="label"]').first()).toHaveValue("摘要整理");
+  await expect(panel.locator('.quick-action-editor [data-field="prompt"]').first()).toHaveValue("第一行\n第二行");
+  await panel.close();
+});
+
 test("keeps the performance card open and explains its existing metrics", async ({ extensionContext, loadFixture }) => {
   await loadFixture("short.html", "/c/sidepanel-performance-readability");
   const worker = extensionContext.serviceWorkers()[0] ?? await extensionContext.waitForEvent("serviceworker");

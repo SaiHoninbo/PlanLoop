@@ -8,7 +8,7 @@ import { createSettingsDefaults } from "../shared/settingsDefaults.js";
 import { applyPerformanceProfileToForm, markPerformanceProfileCustom, renderSettingsDrawer, readSettingsDrawer } from "../ui/settingsFormController.js";
 import { renderQuickActionEditors, readQuickActionEditors } from "../ui/settingsFormController.js";
 import { applyQuickActionTemplatePack, DEFAULT_QUICK_ACTION_TEMPLATE_PACK_ID, getQuickActionTemplatePack, QUICK_ACTION_TEMPLATE_PACKS } from "../shared/quickActionTemplatePacks.js";
-import { createQuickActionId } from "../shared/quickActions.js";
+import { createQuickActionId, formatQuickActionsForClipboard } from "../shared/quickActions.js";
 import { MAX_PINNED_MESSAGES, normalizePinnedAssistantMessages } from "../shared/quickActions.js";
 import { listRecentDiscussionTemplates, rememberDiscussionTemplate } from "../shared/discussionCatalog.js";
 import { EXTENSION_SETTING_KEYS } from "../shared/settingsSchema.js";
@@ -43,6 +43,7 @@ const quickActionsPanel = document.querySelector<HTMLElement>("#quick-actions-pa
 const handoffPanel = document.querySelector<HTMLElement>("#handoff-panel")!;
 const settingsStatus = document.querySelector<HTMLElement>("#settings-status")!;
 const quickActionsSummary = document.querySelector<HTMLElement>("#quick-actions-summary")!;
+const copyQuickActionsButton = document.querySelector<HTMLButtonElement>("#sidepanel-copy-quick-actions")!;
 const performanceStatusCard = document.querySelector<HTMLElement>("#performance-status-card")!;
 const performanceProfileValue = document.querySelector<HTMLElement>("#performance-profile-value")!;
 const performanceMessageCount = document.querySelector<HTMLElement>("#performance-message-count")!;
@@ -978,6 +979,23 @@ for (const button of document.querySelectorAll<HTMLButtonElement>("[data-panel-t
 }
 setActivePanelTab("conversation");
 renderHandoffPreview();
+
+async function copyQuickActionSettings(): Promise<void> {
+  const actions = readQuickActionEditors(settingsForm);
+  if (actions.length === 0) {
+    settingsStatus.textContent = "目前沒有可複製的快速鈕設定。";
+    return;
+  }
+  try {
+    if (!navigator.clipboard?.writeText) throw new Error("Clipboard API unavailable");
+    await navigator.clipboard.writeText(formatQuickActionsForClipboard(actions));
+    settingsStatus.textContent = `已複製 ${actions.length} 顆快速鈕的名稱與指令內容。`;
+  } catch {
+    settingsStatus.textContent = "複製失敗，請檢查瀏覽器剪貼簿權限。";
+  }
+}
+
+copyQuickActionsButton.addEventListener("click", () => { void copyQuickActionSettings(); });
 
 document.querySelector<HTMLButtonElement>("#jump-earliest")!.addEventListener("click", () => jumpTo("earliest"));
 document.querySelector<HTMLButtonElement>("#jump-latest")!.addEventListener("click", () => jumpTo("latest"));

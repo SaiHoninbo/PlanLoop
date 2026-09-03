@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   DEFAULT_QUICK_ACTIONS,
+  formatQuickActionsForClipboard,
   normalizePinnedAssistantMessages,
   normalizeQuickActionClickMode,
   normalizeQuickActionToolbarCollapse,
@@ -64,6 +65,25 @@ describe("quick action contracts", () => {
   it("fails closed to fill mode", () => {
     expect(normalizeQuickActionClickMode("unknown")).toBe("fill");
     expect(normalizeQuickActionClickMode("send")).toBe("send");
+  });
+
+  it("formats every quick action with numbering and preserved line breaks", () => {
+    expect(formatQuickActionsForClipboard([
+      { id: "a", label: " 摘要 ", prompt: "第一行\r\n第二行", enabled: true, clickMode: "fill" },
+      { id: "b", label: "停用", prompt: "", enabled: false, clickMode: "send" },
+    ])).toBe([
+      "1. 快捷鈕名稱：摘要",
+      "   指令內容：",
+      "   第一行",
+      "   第二行",
+      "",
+      "2. 快捷鈕名稱：停用",
+      "   指令內容：（未填寫）",
+    ].join("\n"));
+  });
+
+  it("returns an empty string for an empty quick-action list", () => {
+    expect(formatQuickActionsForClipboard([])).toBe("");
   });
 
   it("defaults both toolbar groups to expanded and normalizes invalid state", () => {

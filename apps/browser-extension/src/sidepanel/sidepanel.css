@@ -224,6 +224,7 @@ input[type="checkbox"] { width: 19px; height: 19px; margin: 1px 0 0; accent-colo
 .template-pack-controls .setting-row { align-items: flex-start; min-height: 0; }
 .template-pack-actions, .panel-actions { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 10px; }
 .template-pack-actions button, .panel-actions button { flex: 1; min-width: 0; }
+.panel-actions #sidepanel-copy-quick-actions { flex-basis: 100%; }
 .quick-actions-list { display: grid; gap: 12px; }
 .quick-action-editor { display: grid; gap: 7px; padding: 13px; border: 1px solid var(--border); border-radius: 14px; background: #f9fbff; }
 .quick-action-editor-header { display: flex; align-items: center; gap: 7px; }

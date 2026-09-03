@@ -170,6 +170,28 @@ export function normalizeQuickActionClickMode(value: unknown): QuickActionClickM
   return value === "send" ? "send" : DEFAULT_QUICK_ACTION_CLICK_MODE;
 }
 
+/**
+ * Formats the configured quick actions for a user-initiated clipboard copy.
+ *
+ * Keep the editor order and the prompt's own line breaks so the pasted
+ * settings can be reviewed or shared without losing structure. Disabled
+ * actions are intentionally included because this is an export of all
+ * configured settings, not only the actions currently shown in a toolbar.
+ */
+export function formatQuickActionsForClipboard(actions: readonly QuickAction[]): string {
+  return actions.map((action, index) => {
+    const label = action.label.trim();
+    const prompt = action.prompt.trim().replace(/\r\n?/g, "\n");
+    const contentLines = prompt.length > 0
+      ? ["   指令內容：", ...prompt.split("\n").map(line => `   ${line}`)]
+      : ["   指令內容：（未填寫）"];
+    return [
+      `${index + 1}. 快捷鈕名稱：${label}`,
+      ...contentLines,
+    ].join("\n");
+  }).join("\n\n");
+}
+
 export function normalizeQuickActionToolbarCollapse(input: unknown): QuickActionToolbarCollapse {
   if (!input || typeof input !== "object") return { ...DEFAULT_QUICK_ACTION_TOOLBAR_COLLAPSE };
   const record = input as Record<string, unknown>;
