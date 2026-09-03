@@ -57,6 +57,26 @@ export interface GoalRepoBindingReadback {
   boundByUserId: string;
 }
 
+export interface AuthoritativeGoalRepoBindingReadback {
+  authority: "CLOUD_AUTHORITATIVE";
+  source: "cloud_control_plane";
+  goal: {
+    goalId: string;
+    workspaceId: string;
+    organizationId: string;
+    codexGoalId: string;
+    planloopDisposition: "BLOCKED_MATERIAL" | null;
+    providerState: "ACTIVE" | "BLOCKED" | "COMPLETE" | null;
+  };
+  goalVersion: {
+    goalVersionId: string;
+    goalVersion: number;
+    contractDigest: string;
+    contractSchemaVersion: number;
+  };
+  binding: Omit<GoalRepoBindingReadback, "boundByUserId">;
+}
+
 const object = (value: unknown, name: string): Record<string, unknown> => {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`${name} must be an object`);
   return value as Record<string, unknown>;
@@ -67,6 +87,21 @@ const exact = (value: Record<string, unknown>, allowed: readonly string[], name:
 const stringField = (value: unknown, name: string): string => {
   if (typeof value !== "string" || value.trim().length === 0) throw new Error(`${name} must be a non-empty string`);
   return value;
+};
+const uuidField = (value: unknown, name: string): string => {
+  const result = stringField(value, name);
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(result)) throw new Error(`${name} must be a UUID`);
+  return result.toLowerCase();
+};
+const sha256Field = (value: unknown, name: string): string => {
+  const result = stringField(value, name);
+  if (!/^[a-f0-9]{64}$/i.test(result)) throw new Error(`${name} must be a SHA-256 digest`);
+  return result.toLowerCase();
+};
+const timestampField = (value: unknown, name: string): string => {
+  const result = stringField(value, name);
+  if (!/(?:Z|[+-][0-9]{2}:[0-9]{2})$/.test(result) || !Number.isFinite(Date.parse(result))) throw new Error(`${name} must be an offset timestamp`);
+  return new Date(result).toISOString();
 };
 
 export function parseGoalContractPayload(input: unknown): GoalContractPayload {
@@ -159,4 +194,42 @@ export function parseGoalVersionBindingRequest(input: unknown): GoalVersionBindi
   exact(value, keys, "bindingRequest");
   if (!Number.isInteger(value.expectedAuthorityRevision) || (value.expectedAuthorityRevision as number) < 1) throw new Error("expectedAuthorityRevision must be a positive integer");
   return { workspaceId: stringField(value.workspaceId, "workspaceId"), sessionId: stringField(value.sessionId, "sessionId"), goalId: stringField(value.goalId, "goalId"), goalVersionId: stringField(value.goalVersionId, "goalVersionId"), expectedAuthorityRevision: value.expectedAuthorityRevision as number, repositoryId: stringField(value.repositoryId, "repositoryId"), canonicalRemoteIdentity: stringField(value.canonicalRemoteIdentity, "canonicalRemoteIdentity"), branch: stringField(value.branch, "branch"), inheritedHead: stringField(value.inheritedHead, "inheritedHead"), inheritedStatusDigest: stringField(value.inheritedStatusDigest, "inheritedStatusDigest") };
+}
+
+const GOAL_REPO_BINDING_READBACK_KEYS = ["bindingId", "workspaceId", "sessionId", "goalId", "goalVersionId", "goalVersion", "legacyActiveGoalRef", "repositoryId", "canonicalRemoteIdentity", "branch", "inheritedHead", "inheritedStatusDigest", "authorityRevision", "boundAt", "boundByUserId"] as const;
+const AUTHORITATIVE_BINDING_READBACK_KEYS = ["bindingId", "workspaceId", "sessionId", "goalId", "goalVersionId", "goalVersion", "legacyActiveGoalRef", "repositoryId", "canonicalRemoteIdentity", "branch", "inheritedHead", "inheritedStatusDigest", "authorityRevision", "boundAt"] as const;
+
+export function parseGoalRepoBindingReadback(input: unknown): GoalRepoBindingReadback {
+  const value = object(input, "goalRepoBindingReadback");
+  exact(value, GOAL_REPO_BINDING_READBACK_KEYS, "goalRepoBindingReadback");
+  if (!Number.isInteger(value.goalVersion) || (value.goalVersion as number) < 1) throw new Error("goalVersion must be a positive integer");
+  if (!Number.isInteger(value.authorityRevision) || (value.authorityRevision as number) < 1) throw new Error("authorityRevision must be a positive integer");
+  const boundAt = stringField(value.boundAt, "boundAt");
+  if (!Number.isFinite(Date.parse(boundAt))) throw new Error("boundAt must be an ISO date");
+  return { bindingId: stringField(value.bindingId, "bindingId"), workspaceId: stringField(value.workspaceId, "workspaceId"), sessionId: stringField(value.sessionId, "sessionId"), goalId: stringField(value.goalId, "goalId"), goalVersionId: stringField(value.goalVersionId, "goalVersionId"), goalVersion: value.goalVersion as number, legacyActiveGoalRef: stringField(value.legacyActiveGoalRef, "legacyActiveGoalRef"), repositoryId: stringField(value.repositoryId, "repositoryId"), canonicalRemoteIdentity: stringField(value.canonicalRemoteIdentity, "canonicalRemoteIdentity"), branch: stringField(value.branch, "branch"), inheritedHead: stringField(value.inheritedHead, "inheritedHead"), inheritedStatusDigest: stringField(value.inheritedStatusDigest, "inheritedStatusDigest"), authorityRevision: value.authorityRevision as number, boundAt, boundByUserId: stringField(value.boundByUserId, "boundByUserId") };
+}
+
+export function parseAuthoritativeGoalRepoBindingReadback(input: unknown): AuthoritativeGoalRepoBindingReadback {
+  const value = object(input, "authoritativeGoalRepoBindingReadback");
+  exact(value, ["authority", "source", "goal", "goalVersion", "binding"], "authoritativeGoalRepoBindingReadback");
+  if (value.authority !== "CLOUD_AUTHORITATIVE" || value.source !== "cloud_control_plane") throw new Error("invalid authoritative readback authority");
+  const goal = object(value.goal, "goal");
+  exact(goal, ["goalId", "workspaceId", "organizationId", "codexGoalId", "planloopDisposition", "providerState"], "goal");
+  if (goal.planloopDisposition !== null && goal.planloopDisposition !== "BLOCKED_MATERIAL") throw new Error("goal.planloopDisposition is invalid");
+  if (goal.providerState !== null && !["ACTIVE", "BLOCKED", "COMPLETE"].includes(goal.providerState as string)) throw new Error("goal.providerState is invalid");
+  const goalVersion = object(value.goalVersion, "goalVersion");
+  exact(goalVersion, ["goalVersionId", "goalVersion", "contractDigest", "contractSchemaVersion"], "goalVersion");
+  if (!Number.isInteger(goalVersion.goalVersion) || (goalVersion.goalVersion as number) < 1) throw new Error("goalVersion.goalVersion must be positive");
+  const contractDigest = sha256Field(goalVersion.contractDigest, "goalVersion.contractDigest");
+  if (!Number.isInteger(goalVersion.contractSchemaVersion) || (goalVersion.contractSchemaVersion as number) < 1) throw new Error("goalVersion.contractSchemaVersion must be positive");
+  const rawBinding = object(value.binding, "binding");
+  exact(rawBinding, AUTHORITATIVE_BINDING_READBACK_KEYS, "binding");
+  const binding = { bindingId: uuidField(rawBinding.bindingId, "binding.bindingId"), workspaceId: uuidField(rawBinding.workspaceId, "binding.workspaceId"), sessionId: uuidField(rawBinding.sessionId, "binding.sessionId"), goalId: uuidField(rawBinding.goalId, "binding.goalId"), goalVersionId: uuidField(rawBinding.goalVersionId, "binding.goalVersionId"), goalVersion: rawBinding.goalVersion, legacyActiveGoalRef: stringField(rawBinding.legacyActiveGoalRef, "binding.legacyActiveGoalRef"), repositoryId: uuidField(rawBinding.repositoryId, "binding.repositoryId"), canonicalRemoteIdentity: stringField(rawBinding.canonicalRemoteIdentity, "binding.canonicalRemoteIdentity"), branch: stringField(rawBinding.branch, "binding.branch"), inheritedHead: stringField(rawBinding.inheritedHead, "binding.inheritedHead"), inheritedStatusDigest: sha256Field(rawBinding.inheritedStatusDigest, "binding.inheritedStatusDigest"), authorityRevision: rawBinding.authorityRevision, boundAt: timestampField(rawBinding.boundAt, "binding.boundAt") };
+  if (!Number.isInteger(binding.goalVersion) || (binding.goalVersion as number) < 1 || !Number.isInteger(binding.authorityRevision) || (binding.authorityRevision as number) < 1) throw new Error("binding numeric fields are invalid");
+  const goalId = uuidField(goal.goalId, "goal.goalId");
+  const workspaceId = uuidField(goal.workspaceId, "goal.workspaceId");
+  const organizationId = uuidField(goal.organizationId, "goal.organizationId");
+  const goalVersionId = uuidField(goalVersion.goalVersionId, "goalVersion.goalVersionId");
+  if (binding.goalId !== goalId || binding.workspaceId !== workspaceId || binding.goalVersionId !== goalVersionId || binding.goalVersion !== goalVersion.goalVersion || binding.legacyActiveGoalRef !== goal.codexGoalId) throw new Error("authoritative Goal and binding identities do not match");
+  return { authority: "CLOUD_AUTHORITATIVE", source: "cloud_control_plane", goal: { goalId, workspaceId, organizationId, codexGoalId: stringField(goal.codexGoalId, "goal.codexGoalId"), planloopDisposition: goal.planloopDisposition as "BLOCKED_MATERIAL" | null, providerState: goal.providerState as "ACTIVE" | "BLOCKED" | "COMPLETE" | null }, goalVersion: { goalVersionId, goalVersion: goalVersion.goalVersion as number, contractDigest, contractSchemaVersion: goalVersion.contractSchemaVersion as number }, binding: binding as Omit<GoalRepoBindingReadback, "boundByUserId"> };
 }

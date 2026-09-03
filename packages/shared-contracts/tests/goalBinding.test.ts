@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { canonicalGoalVersionBytes, parseGoalContractPayload, parseGoalVersionBindingRequest, type GoalContractPayload } from "../src/goalBinding.js";
+import { canonicalGoalVersionBytes, parseAuthoritativeGoalRepoBindingReadback, parseGoalContractPayload, parseGoalVersionBindingRequest, type GoalContractPayload } from "../src/goalBinding.js";
 import { createHash } from "node:crypto";
 
 const payload: GoalContractPayload = { objective: "bind", acceptanceCriteria: [{ criterionId: "c1", description: "works", required: true, verification: { verifierId: "tests", verifierVersion: "1", verifierPolicyVersion: "1", typedParameters: {}, expectedResult: { passed: true }, freeFormCommand: false } }], constraints: [], nonGoals: [], stopConditions: [], verificationPolicy: {} };
@@ -22,5 +22,13 @@ describe("Goal binding contracts", () => {
     expect(digest(ordered, 1)).not.toBe(digest(ordered, 2));
     expect(digest({ ...ordered, constraints: ["b", "a"] }, 1)).not.toBe(digest({ ...ordered, constraints: ["a", "b"] }, 1));
     expect(() => canonicalGoalVersionBytes({ ...payload, verificationPolicy: { bad: Number.NaN } }, 1)).toThrow();
+  });
+  it("parses the redacted authoritative projection strictly and checks identity consistency", () => {
+    const id = "11111111-1111-4111-8111-111111111111";
+    const digest = "a".repeat(64);
+    const readback = { authority: "CLOUD_AUTHORITATIVE", source: "cloud_control_plane", goal: { goalId: id, workspaceId: id, organizationId: id, codexGoalId: "provider-goal", planloopDisposition: null, providerState: null }, goalVersion: { goalVersionId: id, goalVersion: 1, contractDigest: digest, contractSchemaVersion: 1 }, binding: { bindingId: id, workspaceId: id, sessionId: id, goalId: id, goalVersionId: id, goalVersion: 1, legacyActiveGoalRef: "provider-goal", repositoryId: id, canonicalRemoteIdentity: "https://github.com/example/planloop.git", branch: "main", inheritedHead: "f".repeat(40), inheritedStatusDigest: digest, authorityRevision: 2, boundAt: "2026-09-03T08:00:00.000Z" } };
+    expect(parseAuthoritativeGoalRepoBindingReadback(readback).binding.boundAt).toBe("2026-09-03T08:00:00.000Z");
+    expect(() => parseAuthoritativeGoalRepoBindingReadback({ ...readback, binding: { ...readback.binding, boundByUserId: id } })).toThrow();
+    expect(() => parseAuthoritativeGoalRepoBindingReadback({ ...readback, goal: { ...readback.goal, codexGoalId: "different" } })).toThrow();
   });
 });

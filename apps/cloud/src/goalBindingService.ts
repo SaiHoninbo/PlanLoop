@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { PrismaClient } from "@prisma/client";
-import { canonicalGoalVersionBytes, normalizeRepositoryRemoteIdentity, parseGoalContractPayload, parseGoalVersionBindingRequest, parseGoalVersionStatus, type GoalContractPayload, type GoalRepoBindingReadback, type GoalVersionStatus } from "@planloop/shared-contracts";
+import { canonicalGoalVersionBytes, normalizeRepositoryRemoteIdentity, parseGoalContractPayload, parseGoalVersionBindingRequest, parseGoalVersionStatus, parseGoalRuntimeDisposition, parseProviderGoalState, type AuthoritativeGoalRepoBindingReadback, type GoalContractPayload, type GoalRepoBindingReadback, type GoalVersionStatus } from "@planloop/shared-contracts";
 import { CloudDomainError } from "./errors.js";
 import { assertGoalIsResumable } from "./goalService.js";
 
@@ -176,4 +176,38 @@ export async function getCurrentGoalRepositoryBinding(prisma: PrismaClient, sess
   const binding = session?.currentGoalRepoBinding;
   if (!binding) return null;
   return { bindingId: binding.id, workspaceId: binding.workspaceId, sessionId: binding.sessionId, goalId: binding.goalId, goalVersionId: binding.goalVersionId, goalVersion: binding.goalVersion, legacyActiveGoalRef: binding.legacyActiveGoalRef, repositoryId: binding.repositoryId, canonicalRemoteIdentity: binding.canonicalRemoteIdentity, branch: binding.branch, inheritedHead: binding.inheritedHead, inheritedStatusDigest: binding.inheritedStatusDigest, authorityRevision: binding.authorityRevision, boundAt: binding.boundAt.toISOString(), boundByUserId: binding.boundByUserId };
+}
+
+export async function getAuthoritativeGoalRepoBindingReadback(prisma: PrismaClient, sessionId: string): Promise<AuthoritativeGoalRepoBindingReadback> {
+  return (prisma as Db).$transaction(async (tx: any) => {
+    const session = await tx.controlSession.findUnique({ where: { id: sessionId }, include: { currentGoalRepoBinding: true } });
+    if (!session || session.status !== "ACTIVE") throw new CloudDomainError("SESSION_NOT_ACTIVE", "control session is not active", 409);
+    const binding = session.currentGoalRepoBinding;
+    if (!binding || !session.currentGoalRepoBindingId || binding.id !== session.currentGoalRepoBindingId) throw new CloudDomainError("GOAL_REPO_BINDING_NOT_FOUND", "the current Goal repository binding was not found", 404);
+    if (binding.organizationId !== session.organizationId || binding.workspaceId !== session.workspaceId || binding.sessionId !== session.id || binding.repositoryId !== session.repositoryId || binding.authorityRevision !== session.authorityRevision || binding.legacyActiveGoalRef !== session.activeGoalRef || session.currentGoalRepoBindingOrganizationId !== binding.organizationId || session.currentGoalRepoBindingWorkspaceId !== binding.workspaceId) throw new CloudDomainError("STALE_AUTHORITY_REVISION", "the current Goal repository binding is stale", 409);
+    const [organization, workspace, repository, goal, goalVersion, disposition, membership, device, assignment] = await Promise.all([
+      tx.organization.findUnique({ where: { id: session.organizationId } }),
+      tx.workspace.findUnique({ where: { id: session.workspaceId } }),
+      tx.logicalRepository.findUnique({ where: { id: binding.repositoryId } }),
+      tx.goal.findUnique({ where: { id: binding.goalId } }),
+      tx.goalVersion.findUnique({ where: { id: binding.goalVersionId } }),
+      tx.goalLifecycleDisposition.findUnique({ where: { goalId_organizationId_workspaceId: { goalId: binding.goalId, organizationId: binding.organizationId, workspaceId: binding.workspaceId } } }),
+      session.membershipId ? tx.membership.findUnique({ where: { id_workspaceId: { id: session.membershipId, workspaceId: session.workspaceId } } }) : null,
+      tx.device.findUnique({ where: { id: session.deviceId } }),
+      session.membershipId && tx.membershipRepositoryAssignment?.findUnique ? tx.membershipRepositoryAssignment.findUnique({ where: { membershipId_repositoryId: { membershipId: session.membershipId, repositoryId: binding.repositoryId } } }) : null,
+    ]);
+    if (!organization?.active || !workspace?.active || workspace.organizationId !== session.organizationId || !repository || repository.status !== "ACTIVE" || repository.organizationId !== session.organizationId || repository.workspaceId !== session.workspaceId || repository.normalizedRemoteIdentity !== binding.canonicalRemoteIdentity || repository.defaultBranch !== binding.branch || !membership || membership.status !== "ACTIVE" || !["workspace_owner", "workspace_admin"].includes(membership.role) || membership.workspaceId !== session.workspaceId || (tx.membershipRepositoryAssignment?.findUnique && (!assignment || assignment.workspaceId !== session.workspaceId || assignment.membershipId !== session.membershipId || assignment.repositoryId !== binding.repositoryId)) || !device || device.status !== "ACTIVE" || device.organizationId !== session.organizationId || device.workspaceId !== session.workspaceId || device.membershipId !== membership.id || !goal || goal.id !== binding.goalId || goal.organizationId !== session.organizationId || goal.workspaceId !== session.workspaceId || !goal.codexGoalId || goal.codexGoalId !== binding.legacyActiveGoalRef || !goalVersion || goalVersion.id !== binding.goalVersionId || goalVersion.goalId !== goal.id || goalVersion.organizationId !== session.organizationId || goalVersion.workspaceId !== session.workspaceId || goalVersion.version !== binding.goalVersion || goalVersion.status !== "ACTIVE" || typeof goalVersion.contractDigest !== "string" || !/^[a-f0-9]{64}$/i.test(goalVersion.contractDigest) || !Number.isInteger(goalVersion.contractSchemaVersion) || goalVersion.contractSchemaVersion < 1 || !(binding.boundAt instanceof Date ? Number.isFinite(binding.boundAt.getTime()) : Number.isFinite(Date.parse(binding.boundAt)))) throw new CloudDomainError("REPOSITORY_BINDING_MISMATCH", "the formal Goal repository authority is inconsistent", 409);
+    try {
+      const contractPayload = parseGoalContractPayload(goalVersion.contractPayload);
+      if (digest(contractPayload, goalVersion.contractSchemaVersion) !== goalVersion.contractDigest.toLowerCase()) throw new Error("contract digest mismatch");
+    } catch { throw new CloudDomainError("REPOSITORY_BINDING_MISMATCH", "the GoalVersion contract authority is invalid", 409); }
+    let planloopDisposition: AuthoritativeGoalRepoBindingReadback["goal"]["planloopDisposition"] = null;
+    let providerState: AuthoritativeGoalRepoBindingReadback["goal"]["providerState"] = null;
+    if (disposition) {
+      try { planloopDisposition = parseGoalRuntimeDisposition(disposition.disposition) === "BLOCKED_MATERIAL" ? "BLOCKED_MATERIAL" : null; providerState = parseProviderGoalState(disposition.providerState); }
+      catch { throw new CloudDomainError("REPOSITORY_BINDING_MISMATCH", "the Goal lifecycle authority is invalid", 409); }
+    }
+    if ((goal.runtimeDisposition ?? null) !== planloopDisposition || (planloopDisposition === null && goal.status === "BLOCKED") || (planloopDisposition !== null && goal.status !== "BLOCKED")) throw new CloudDomainError("REPOSITORY_BINDING_MISMATCH", "the Goal lifecycle authority is inconsistent", 409);
+    return { authority: "CLOUD_AUTHORITATIVE", source: "cloud_control_plane", goal: { goalId: goal.id, workspaceId: goal.workspaceId, organizationId: goal.organizationId, codexGoalId: goal.codexGoalId, planloopDisposition, providerState }, goalVersion: { goalVersionId: goalVersion.id, goalVersion: goalVersion.version, contractDigest: goalVersion.contractDigest.toLowerCase(), contractSchemaVersion: goalVersion.contractSchemaVersion }, binding: { bindingId: binding.id, workspaceId: binding.workspaceId, sessionId: binding.sessionId, goalId: binding.goalId, goalVersionId: binding.goalVersionId, goalVersion: binding.goalVersion, legacyActiveGoalRef: binding.legacyActiveGoalRef, repositoryId: binding.repositoryId, canonicalRemoteIdentity: binding.canonicalRemoteIdentity, branch: binding.branch, inheritedHead: binding.inheritedHead, inheritedStatusDigest: binding.inheritedStatusDigest, authorityRevision: binding.authorityRevision, boundAt: new Date(binding.boundAt).toISOString() } } satisfies AuthoritativeGoalRepoBindingReadback;
+  }, { isolationLevel: "Serializable" });
 }

@@ -4,7 +4,7 @@ import { z } from "zod";
 import { CloudDomainError } from "./errors.js";
 import { admitGenesis } from "./genesisService.js";
 import type { PrismaClient } from "@prisma/client";
-import { bindGoalRepository, createGoalVersion, getCurrentGoalRepositoryBinding, transitionGoalVersion } from "./goalBindingService.js";
+import { bindGoalRepository, createGoalVersion, getAuthoritativeGoalRepoBindingReadback, getCurrentGoalRepositoryBinding, transitionGoalVersion } from "./goalBindingService.js";
 import { createGoalSuccessor, getGoalLifecycle, readGoalLifecycleByProviderIdentity, terminalizeBlockedGoal } from "./goalService.js";
 import { createGoalLifecycleCloseout } from "./goalLifecycleCloseoutService.js";
 import { attestProviderGoalBinding } from "./providerGoalBindingAttestationService.js";
@@ -74,6 +74,7 @@ const revokeSchema = z.object({
 const devicePathSchema = z.object({ deviceId: uuid }).strict();
 const enrollmentRequestPathSchema = z.object({ requestId: uuid }).strict();
 const controlSessionPathSchema = z.object({ sessionId: uuid }).strict();
+const goalBindingReadbackQuerySchema = z.object({ codexGoalId: z.string().trim().min(1).max(256).optional() }).strict();
 const capabilityPathSchema = z.object({ capabilityId: uuid }).strict();
 const controlSessionCreateSchema = z.object({ deviceId: uuid, workspaceId: uuid, projectRef: z.string().trim().min(1).max(256) }).strict();
 const projectRefSchema = z.object({ projectRef: z.string().trim().min(1).max(256) }).strict();
@@ -1267,6 +1268,27 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       const membership = await dependencies.resolveMembership(identity, binding.workspaceId);
       if (!membership.membershipActive) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active membership is required", 403);
       return reply.send(binding);
+    } catch (error) {
+      const domain = asCloudError(error, "GOAL_REPO_BINDING_READ_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.get<{ Params: { sessionId: string }; Querystring: { codexGoalId?: string } }>("/v1/control-capabilities/goal-repo-bindings/current/:sessionId", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.goalBindingPrisma || !dependencies.controlPlaneStore) throw new CloudDomainError("RUNTIME_NOT_READY", "goal binding authority is not configured", 503);
+      const params = controlSessionPathSchema.parse(request.params);
+      const query = goalBindingReadbackQuerySchema.parse(request.query);
+      const capability = await introspectReadonlyCapability(capabilityBearer(request), dependencies.controlPlaneStore);
+      if (capability.sessionId !== params.sessionId) throw new CloudDomainError("CAPABILITY_STALE", "capability session does not match the requested readback", 401);
+      if (!capability.scope.includes("readonly_filesystem")) throw new CloudDomainError("CAPABILITY_SCOPE_INVALID", "readonly filesystem capability scope is required", 403);
+      const authoritySession = typeof dependencies.controlPlaneStore.getSession === "function" ? await dependencies.controlPlaneStore.getSession(params.sessionId) : null;
+      if (authoritySession && authoritySession.deviceId !== capability.deviceId) throw new CloudDomainError("CAPABILITY_STALE", "capability device does not match the requested readback", 401);
+      const readback = await getAuthoritativeGoalRepoBindingReadback(dependencies.goalBindingPrisma, params.sessionId);
+      if (query.codexGoalId !== undefined && readback.goal.codexGoalId !== query.codexGoalId) throw new CloudDomainError("CAPABILITY_STALE", "Goal identity does not match the requested readback", 409);
+      if (readback.binding.sessionId !== capability.sessionId || readback.binding.workspaceId !== capability.workspaceId || readback.binding.repositoryId !== capability.repositoryId || readback.binding.authorityRevision !== capability.authorityRevision || readback.binding.legacyActiveGoalRef !== capability.activeGoalRef) throw new CloudDomainError("CAPABILITY_STALE", "GoalRepoBinding authority does not match the capability", 401);
+      return reply.send(readback);
     } catch (error) {
       const domain = asCloudError(error, "GOAL_REPO_BINDING_READ_REJECTED", 400);
       return reply.code(domain.httpStatus).send({ error: domain.code });

@@ -1,6 +1,7 @@
-import { createSecretKey } from "node:crypto";
+import { createHash, createSecretKey } from "node:crypto";
 import { SignJWT } from "jose";
 import { describe, expect, it } from "vitest";
+import { canonicalGoalVersionBytes, type GoalContractPayload } from "@planloop/shared-contracts";
 import { buildCloudApp } from "../src/app.js";
 import { InMemoryDeviceStore } from "../src/deviceService.js";
 import { InMemoryProviderCandidateStore, type ProviderCandidate } from "../src/providerBinding.js";
@@ -101,6 +102,64 @@ describe("Goal lifecycle HTTP boundary", () => {
     const response = await server.inject({ method: "GET", url: `/v1/goals/${goalId}/lifecycle`, headers: { authorization: "Bearer missing" } });
     expect(response.statusCode).toBe(400);
     expect(response.json()).toEqual({ error: "INVALID_REQUEST" });
+    await server.close();
+  });
+
+  it("fails closed for the authoritative binding bridge when persistence is unavailable", async () => {
+    const server = app();
+    const response = await server.inject({ method: "GET", url: `/v1/control-capabilities/goal-repo-bindings/current/${sessionId}`, headers: { authorization: "Bearer missing" } });
+    expect(response.statusCode).toBe(503);
+    expect(response.headers["cache-control"]).toBe("no-store");
+    expect(response.json()).toEqual({ error: "RUNTIME_NOT_READY" });
+    await server.close();
+  });
+
+  it("rejects a capability scoped to a different session before reading authority", async () => {
+    const server = buildCloudApp({ providerStore: new InMemoryProviderCandidateStore([]), deviceStore: new InMemoryDeviceStore(), controlPlaneStore: { introspectCapability: async () => ({ sessionId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", workspaceId, deviceId, repositoryId, activeGoalRef: providerGoalId, authorityRevision: 1, scope: ["readonly_filesystem"], expiresAt: "2099-07-19T00:05:00.000Z" }) } as any, goalBindingPrisma: {} as any, resolveMembership: async () => ({ membershipActive: true, role: "workspace_admin", userId: actorUserId }) });
+    const response = await server.inject({ method: "GET", url: `/v1/control-capabilities/goal-repo-bindings/current/${sessionId}`, headers: { authorization: "Bearer capability-token-1234567890" } });
+    expect(response.statusCode).toBe(401);
+    expect(response.json()).toEqual({ error: "CAPABILITY_STALE" });
+    await server.close();
+  });
+
+  it("returns a redacted authoritative projection for a matching readonly capability", async () => {
+    const goalVersionId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const contractPayload: GoalContractPayload = { objective: "read authoritative binding", acceptanceCriteria: [], constraints: [], nonGoals: [], stopConditions: [], verificationPolicy: {} };
+    const contractDigest = createHash("sha256").update(canonicalGoalVersionBytes(contractPayload, 1)).digest("hex");
+    const binding = { id: bindingId, organizationId, workspaceId, sessionId, goalId, goalVersionId, goalVersion: 1, legacyActiveGoalRef: providerGoalId, repositoryId, canonicalRemoteIdentity: "https://github.com/SaiHoninbo/PlanLoop.git", branch: "main", inheritedHead: "89bdfe05ce105a5711c707ab605d84777018feb1", inheritedStatusDigest: "e3b0c44298fc1c149baf4c8996fb92427ae41e4649b934ca495991b7852b855", authorityRevision: 7, boundAt: new Date("2026-09-03T08:00:00.000Z") };
+    const session = { id: sessionId, organizationId, workspaceId, deviceId, membershipId, repositoryId, activeGoalRef: providerGoalId, currentGoalRepoBindingId: bindingId, currentGoalRepoBindingOrganizationId: organizationId, currentGoalRepoBindingWorkspaceId: workspaceId, authorityRevision: 7, status: "ACTIVE", currentGoalRepoBinding: binding };
+    const tx = { controlSession: { findUnique: async () => session }, organization: { findUnique: async () => ({ id: organizationId, active: true }) }, workspace: { findUnique: async () => ({ id: workspaceId, organizationId, active: true }) }, logicalRepository: { findUnique: async () => ({ id: repositoryId, organizationId, workspaceId, status: "ACTIVE", normalizedRemoteIdentity: binding.canonicalRemoteIdentity, defaultBranch: "main" }) }, goal: { findUnique: async () => ({ id: goalId, organizationId, workspaceId, codexGoalId: providerGoalId, status: "ACTIVE", runtimeDisposition: null }) }, goalVersion: { findUnique: async () => ({ id: goalVersionId, goalId, organizationId, workspaceId, version: 1, status: "ACTIVE", contractPayload, contractDigest, contractSchemaVersion: 1 }) }, goalLifecycleDisposition: { findUnique: async () => null }, membership: { findUnique: async () => ({ id: membershipId, workspaceId, status: "ACTIVE", role: "workspace_admin" }) }, device: { findUnique: async () => ({ id: deviceId, organizationId, workspaceId, membershipId, status: "ACTIVE" }) } };
+    let capabilityScope: readonly ["readonly_filesystem"] | readonly ["metadata_read"] = ["readonly_filesystem"];
+    let capabilityWorkspaceId = workspaceId;
+    let capabilityRepositoryId = repositoryId;
+    let capabilityAuthorityRevision = 7;
+    let capabilityActiveGoalRef = providerGoalId;
+    const controlPlaneStore = { introspectCapability: async () => ({ snapshotVersion: 1 as const, sessionId, workspaceId: capabilityWorkspaceId, deviceId, repositoryId: capabilityRepositoryId, canonicalAlias: "planloop", canonicalRepoPathHash: "a".repeat(64), locationRevision: 1, registryRevision: 1, activeGoalRef: capabilityActiveGoalRef, authorityRevision: capabilityAuthorityRevision, scope: capabilityScope, expiresAt: "2099-07-19T00:05:00.000Z" }), getSession: async () => ({ deviceId }) };
+    const server = buildCloudApp({ providerStore: new InMemoryProviderCandidateStore([]), deviceStore: new InMemoryDeviceStore(), controlPlaneStore: controlPlaneStore as any, goalBindingPrisma: { $transaction: async (callback: (value: typeof tx) => unknown) => callback(tx) } as any, resolveMembership: async () => ({ membershipActive: true, role: "workspace_admin", userId: actorUserId }) });
+    const response = await server.inject({ method: "GET", url: `/v1/control-capabilities/goal-repo-bindings/current/${sessionId}?codexGoalId=${providerGoalId}`, headers: { authorization: "Bearer capability-token-1234567890" } });
+    expect(response.statusCode).toBe(200);
+    expect(response.headers["cache-control"]).toBe("no-store");
+    expect(response.json()).toMatchObject({ authority: "CLOUD_AUTHORITATIVE", source: "cloud_control_plane", goal: { goalId, codexGoalId: providerGoalId }, goalVersion: { goalVersionId, contractDigest }, binding: { bindingId, authorityRevision: 7 } });
+    expect(response.json().binding).not.toHaveProperty("boundByUserId");
+    const goalMismatch = await server.inject({ method: "GET", url: `/v1/control-capabilities/goal-repo-bindings/current/${sessionId}?codexGoalId=wrong-goal`, headers: { authorization: "Bearer capability-token-1234567890" } });
+    expect(goalMismatch.statusCode).toBe(409);
+    expect(goalMismatch.json()).toEqual({ error: "CAPABILITY_STALE" });
+    for (const mutate of [
+      () => { capabilityWorkspaceId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"; },
+      () => { capabilityRepositoryId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"; },
+      () => { capabilityAuthorityRevision = 6; },
+      () => { capabilityActiveGoalRef = "other-goal"; },
+    ]) {
+      capabilityWorkspaceId = workspaceId; capabilityRepositoryId = repositoryId; capabilityAuthorityRevision = 7; capabilityActiveGoalRef = providerGoalId; mutate();
+      const mismatch = await server.inject({ method: "GET", url: `/v1/control-capabilities/goal-repo-bindings/current/${sessionId}`, headers: { authorization: "Bearer capability-token-1234567890" } });
+      expect(mismatch.statusCode).toBe(401);
+      expect(mismatch.json()).toEqual({ error: "CAPABILITY_STALE" });
+    }
+    capabilityWorkspaceId = workspaceId; capabilityRepositoryId = repositoryId; capabilityAuthorityRevision = 7; capabilityActiveGoalRef = providerGoalId;
+    capabilityScope = ["metadata_read"];
+    const denied = await server.inject({ method: "GET", url: `/v1/control-capabilities/goal-repo-bindings/current/${sessionId}`, headers: { authorization: "Bearer capability-token-1234567890" } });
+    expect(denied.statusCode).toBe(403);
+    expect(denied.json()).toEqual({ error: "CAPABILITY_SCOPE_INVALID" });
     await server.close();
   });
 });
