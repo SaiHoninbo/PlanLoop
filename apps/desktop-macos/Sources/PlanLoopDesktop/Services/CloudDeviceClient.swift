@@ -582,6 +582,7 @@ private final class CloudNoRedirectSessionDelegate: NSObject, URLSessionTaskDele
 
 final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, @unchecked Sendable {
     private static let internalBetaRecoveryHeaderPath = "/private/tmp/planloop-g1-internal-beta-recovery/desktop-header"
+    private static let desktopOAuthRedirectURI = "com.planloop.desktop://oauth/callback"
     private let baseURL: URL
     private let session: URLSession
     private let noRedirectDelegate: CloudNoRedirectSessionDelegate?
@@ -630,8 +631,14 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, @unchecked Se
             requestID: requestID,
             startedAt: startedAt,
         )
-        guard let wireProvider = response.providers.first(where: { $0.pkceMethod == "S256" }),
-              let provider = validatedProvider(wireProvider) else {
+        let matchingProviders = response.providers
+            .compactMap(validatedProvider)
+            .filter {
+                $0.pkceMethod == "S256" &&
+                $0.redirectUri == Self.desktopOAuthRedirectURI
+            }
+        guard matchingProviders.count == 1,
+              let provider = matchingProviders.first else {
             trace(
                 "providerDiscovery.response.contract.failed",
                 detail: traceDetail("providers=\(response.providers.count)", requestID: requestID, startedAt: startedAt),

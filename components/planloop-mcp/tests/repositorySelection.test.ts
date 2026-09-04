@@ -93,3 +93,25 @@ test("explicit source scopes resolve only configured local aliases and fail clos
     await fs.rm(root, { recursive: true, force: true });
   }
 });
+
+test("invalid project metadata fails closed without removing direct filesystem authority", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-invalid-project-targets-"));
+  const metadata = path.join(root, "mcp-project-targets.json");
+  try {
+    await fs.writeFile(metadata, "not-json\n", "utf8");
+    const context = await createPolicyContext(parseConfig([
+      "--root-map", `legacy=${root}`,
+      "--project-targets-file", metadata,
+    ]));
+    assert.equal(context.projectTargetsState, "INVALID");
+    const handlers = captureHandlers(context);
+    const listed = await handlers.get("list_repositories")!({ source_scope: "LOCAL_ONLY" });
+    assert.equal(listed.isError, true);
+    assert.deepEqual(listed.structuredContent.repositories, []);
+    assert.equal(listed.structuredContent.errors[0]?.code, "PROJECT_TARGETS_INVALID");
+    assert.equal(JSON.stringify(listed.structuredContent).includes(root), false);
+    assert.equal(context.roots[0]?.alias, "legacy");
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});

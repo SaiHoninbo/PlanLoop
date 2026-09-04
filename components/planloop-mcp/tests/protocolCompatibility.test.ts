@@ -8,6 +8,7 @@ import { parseConfig } from "../src/config.js";
 import { createReadonlyApp } from "../src/index.js";
 import { createLegacyProtocolAdapter, MODERN_PROTOCOL_VERSION, LEGACY_PROTOCOL_VERSION } from "../src/protocolAdapter.js";
 import { createPolicyContext } from "../src/policy.js";
+import { fingerprintToolSurface } from "../src/toolSurface.js";
 
 type RawResponse = {
   status: number;
@@ -312,7 +313,8 @@ test("legacy and modern tools/list expose the same seventeen-tool contract", asy
       params: {},
     });
     const legacyEvents = jsonRpcEvents(legacy.body);
-    const legacyNames = (legacyEvents[0]?.result as { tools?: Array<{ name?: string }> } | undefined)?.tools
+    const legacyTools = (legacyEvents[0]?.result as { tools?: Array<{ name?: string; annotations?: Record<string, unknown>; description?: string }> } | undefined)?.tools ?? [];
+    const legacyNames = legacyTools
       ?.map(tool => tool.name).filter((name): name is string => Boolean(name)) ?? [];
 
     const modern = await postJson(
@@ -323,14 +325,31 @@ test("legacy and modern tools/list expose the same seventeen-tool contract", asy
         "mcp-method": "tools/list",
       },
     );
-    const modernPayload = JSON.parse(modern.body) as { result?: { tools?: Array<{ name?: string }> } };
-    const modernNames = modernPayload.result?.tools
+    const modernPayload = JSON.parse(modern.body) as { result?: { tools?: Array<{ name?: string; annotations?: Record<string, unknown>; description?: string }> } };
+    const modernTools = modernPayload.result?.tools ?? [];
+    const modernNames = modernTools
       ?.map(tool => tool.name).filter((name): name is string => Boolean(name)) ?? [];
     assert.equal(legacy.status, 200);
     assert.equal(modern.status, 200);
+    const legacyFingerprint = fingerprintToolSurface(legacyEvents[0]);
+    const modernFingerprint = fingerprintToolSurface(modernPayload);
+    assert.equal(modernFingerprint.digest, legacyFingerprint.digest);
+    assert.deepEqual(modernFingerprint.perToolDigest, legacyFingerprint.perToolDigest);
     assert.equal(legacyNames.length, 17);
     assert.equal(new Set(legacyNames).size, 17);
     assert.deepEqual(new Set(modernNames), new Set(legacyNames));
+    for (const tools of [legacyTools, modernTools]) {
+      assert.equal(tools.length, 17);
+      for (const tool of tools) {
+        assert.deepEqual(tool.annotations, {
+          readOnlyHint: true,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: false,
+        });
+        assert.match(tool.description ?? "", /When to use:/);
+      }
+    }
   }, true);
 });
 

@@ -14,6 +14,9 @@ import {
 export type McpTraceContext = {
   requestId: string;
   channel: McpTraceChannel;
+  /** Bounded request correlation for authority events; never contains secrets. */
+  callId?: string;
+  toolName?: string;
 };
 
 export interface ControlPlaneClient {

@@ -78,6 +78,7 @@ const TRACE_STAGES = new Set([
   "controlled.policy.created",
   "mcp.transport.entered",
   "mcp.transport.response",
+  "tool.call.result",
 ]);
 
 export function sanitizeTraceErrorCode(value: unknown): string {
@@ -86,6 +87,7 @@ export function sanitizeTraceErrorCode(value: unknown): string {
 
 export type McpTraceEvent = {
   request_id: string;
+  call_id?: string;
   stage: string;
   route?: "/mcp";
   method?: "POST";
@@ -101,6 +103,8 @@ export type McpTraceEvent = {
   authority_fields_complete?: boolean;
   response_status?: number;
   response_completed?: boolean;
+  tool_name?: string;
+  result_kind?: "success" | "error";
 };
 
 export interface McpTraceChannel {
@@ -121,6 +125,7 @@ function sanitizeTraceEvent(event: McpTraceEvent): McpTraceEvent | undefined {
   }
 
   const safe: McpTraceEvent = { request_id: event.request_id, stage: event.stage };
+  if (typeof event.call_id === "string" && /^[A-Za-z0-9._:-]{1,128}$/u.test(event.call_id)) safe.call_id = event.call_id;
   if (event.route === "/mcp") safe.route = "/mcp";
   if (event.method === "POST") safe.method = "POST";
   if (typeof event.assertion_present === "boolean") safe.assertion_present = event.assertion_present;
@@ -142,6 +147,8 @@ function sanitizeTraceEvent(event: McpTraceEvent): McpTraceEvent | undefined {
   if (typeof event.authority_fields_complete === "boolean") safe.authority_fields_complete = event.authority_fields_complete;
   if (typeof event.response_status === "number" && Number.isInteger(event.response_status)) safe.response_status = event.response_status;
   if (typeof event.response_completed === "boolean") safe.response_completed = event.response_completed;
+  if (typeof event.tool_name === "string" && /^[a-z][a-z0-9_]{0,63}$/u.test(event.tool_name)) safe.tool_name = event.tool_name;
+  if (event.result_kind === "success" || event.result_kind === "error") safe.result_kind = event.result_kind;
   return safe;
 }
 

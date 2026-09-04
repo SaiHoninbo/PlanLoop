@@ -57,6 +57,39 @@ test("read_file supports additive range, preview, and byte metadata", async () =
   });
 });
 
+test("read_file and read_files bound a disappearing file race without path disclosure", async () => {
+  await withRoot(async root => {
+    const racePath = path.join(root, "race.txt");
+    await fs.writeFile(racePath, "race\n", "utf8");
+    const context = await createPolicyContext(parseConfig(["--root", root]));
+    const readFile = capture(registerReadFileTool, context);
+    const readFiles = capture(registerReadFilesTool, context);
+    const originalReadFile = fs.readFile;
+    const fsMock = fs as typeof fs & { readFile: (...args: any[]) => Promise<any> };
+    let failNextRead = true;
+    fsMock.readFile = async (...args: any[]) => {
+      if (failNextRead) {
+        failNextRead = false;
+        const error = new Error("simulated disappearance") as NodeJS.ErrnoException;
+        error.code = "ENOENT";
+        throw error;
+      }
+      return originalReadFile(...args);
+    };
+    try {
+      const one = await readFile({ relative_path: "race.txt" });
+      assert.equal(one.structuredContent.errors[0]?.code, "not_found");
+      assert.doesNotMatch(one.structuredContent.errors[0]?.message ?? "", /race\.txt|planloop-reader/u);
+      failNextRead = true;
+      const batch = await readFiles({ requests: [{ relative_path: "race.txt" }] });
+      assert.equal(batch.structuredContent.data.items[0].errors[0]?.code, "not_found");
+      assert.doesNotMatch(batch.structuredContent.data.items[0].errors[0]?.message ?? "", /race\.txt|planloop-reader/u);
+    } finally {
+      fsMock.readFile = originalReadFile;
+    }
+  });
+});
+
 test("read_files returns ordered partial item results and enforces batch size", async () => {
   await withRoot(async root => {
     await fs.writeFile(path.join(root, "ok.txt"), "ok\n", "utf8");

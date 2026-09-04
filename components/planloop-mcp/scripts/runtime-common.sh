@@ -156,17 +156,27 @@ submit_mcp_server_job() {
 
   local ripgrep_bin
   local ripgrep_dir
+  local -a launch_env
   ripgrep_bin="$(find_ripgrep_bin)"
   ripgrep_dir="$(dirname "$ripgrep_bin")"
+  launch_env=(
+    "MCP_RG_BIN=$ripgrep_bin"
+    "PATH=$ripgrep_dir:$RUNTIME_DIR:/usr/bin:/bin"
+    "NODE_OPTIONS=--preserve-symlinks"
+  )
+  # The sidecar is advisory metadata only, but the local lane must retain its
+  # explicit path across launchd's scrubbed environment so LOCAL_ONLY can
+  # filter classified active targets. Managed 8788 never relies on it.
+  if [[ -n "${MCP_PROJECT_TARGETS_FILE:-}" ]]; then
+    launch_env+=("MCP_PROJECT_TARGETS_FILE=$MCP_PROJECT_TARGETS_FILE")
+  fi
 
   submit_launchctl_job \
     "$label" \
     "$stdout_path" \
     "$stderr_path" \
     /usr/bin/env \
-    "MCP_RG_BIN=$ripgrep_bin" \
-    "PATH=$ripgrep_dir:$RUNTIME_DIR:/usr/bin:/bin" \
-    "NODE_OPTIONS=--preserve-symlinks" \
+    "${launch_env[@]}" \
     "$node_bin" \
     "$@"
 }

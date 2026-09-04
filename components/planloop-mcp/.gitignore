@@ -8,6 +8,7 @@ __MACOSX/
 .codebase-memory/
 .superpowers/
 mcp-roots.conf
+mcp-project-targets.json
 *.log
 *.pid
 *.zip

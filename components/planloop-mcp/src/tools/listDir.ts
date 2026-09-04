@@ -23,6 +23,7 @@ import {
   sourceScopeSchema,
   type SourceAuthorityEnvelope,
 } from "../repositorySourceAuthority.js";
+import { canonicalPathDigest } from "../projectDiscovery.js";
 
 const listDirInputSchema = z.object({
   repository_alias: z.string().optional(),
@@ -45,6 +46,9 @@ const listDirOutputSchema = z.object({
         type: z.enum(["file", "directory", "symlink", "other"]),
         size: z.number(),
         modified_at: z.string(),
+        project: z.string().optional(),
+        target_kind: z.enum(["repository", "evidence", "excluded"]).optional(),
+        display_name: z.string().optional(),
       }),
     ),
   }),
@@ -96,12 +100,18 @@ export function registerListDirTool(server: McpServer, context: PolicyContext): 
             source_authority: sourceAuthority,
             data: {
               entries: context.roots
-                .map(rootContext => ({
-                  name: rootContext.alias,
-                  type: "directory" as const,
-                  size: 0,
-                  modified_at: new Date(0).toISOString(),
-                }))
+                .map(rootContext => {
+                  const target = context.projectTargets?.targets.find(candidate => candidate.canonical_path_digest === canonicalPathDigest(rootContext.rootRealPath) && candidate.status === "ACTIVE");
+                  return {
+                    name: rootContext.alias,
+                    type: "directory" as const,
+                    size: 0,
+                    modified_at: new Date(0).toISOString(),
+                    ...(target?.project_identity ? { project: target.project_identity } : {}),
+                    ...(target?.kind ? { target_kind: target.kind } : {}),
+                    ...(target?.display_name ? { display_name: target.display_name } : {}),
+                  } satisfies DirEntryRecord;
+                })
                 .sort((left, right) => left.name.localeCompare(right.name)),
             },
           };

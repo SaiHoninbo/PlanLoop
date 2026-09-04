@@ -115,13 +115,23 @@ test("MCP trace channel writes only allowlisted metadata with restricted permiss
     const channel = createMcpTraceChannel(tracePath);
     channel.write({
       request_id: TRACE_REQUEST_ID,
+      call_id: "mcp-call-42",
       stage: "request.received",
+      tool_name: "read_file",
       route: "/mcp",
       method: "POST",
       assertion_present: true,
       assertion_three_segment_shape: true,
       ...( { assertion: "header.payload.signature", token: "capability-secret" } as unknown as Record<string, unknown>),
     } as never);
+    channel.write({
+      request_id: TRACE_REQUEST_ID,
+      call_id: "mcp-call-42",
+      stage: "tool.call.result",
+      tool_name: "read_file",
+      result_kind: "success",
+      response_status: 200,
+    });
     channel.write({
       request_id: TRACE_REQUEST_ID,
       stage: "authority.exchange.result",
@@ -137,9 +147,51 @@ test("MCP trace channel writes only allowlisted metadata with restricted permiss
     assert.equal(fileStat.mode & 0o777, 0o600);
     const content = await fs.readFile(tracePath, "utf8");
     assert.match(content, /"route":"\/mcp"/);
+    assert.match(content, /"call_id":"mcp-call-42"/);
+    assert.match(content, /"stage":"tool.call.result"/);
+    assert.match(content, /"tool_name":"read_file"/);
     assert.match(content, /"error_code":"UNPARSEABLE"/);
     assert.doesNotMatch(content, /header\.payload\.signature|capability-secret|UNKNOWN_SECRET_ERROR|assertion"|token"/);
     await channel.close();
+  });
+});
+
+test("MCP tool-call trace correlates JSON-RPC id and preserves isError result kind", async () => {
+  await withTempDir(async tempDir => {
+    const root = path.join(tempDir, "repo");
+    await fs.mkdir(root);
+    const tracePath = path.join(tempDir, "trace", "events.ndjson");
+    const channel = createMcpTraceChannel(tracePath);
+    const context = await createPolicyContext(parseConfig(["--root", root]));
+    const app = createReadonlyApp(context, { traceChannel: channel });
+    const server = await new Promise<import("node:http").Server>(resolve => {
+      const httpServer = app.listen(0, "127.0.0.1", () => resolve(httpServer));
+    });
+    try {
+      const address = server.address();
+      assert.ok(address && typeof address !== "string");
+      const response = await fetch(`http://127.0.0.1:${address.port}/mcp`, {
+        method: "POST",
+        headers: { accept: "application/json, text/event-stream", "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: "call-1", method: "tools/call", params: { name: "list_dir", arguments: { relative_path: "missing" } } }),
+      });
+      const body = await response.text();
+      assert.equal(response.status, 200);
+      assert.match(body, /isError/);
+      await channel.flush();
+      const events = (await fs.readFile(tracePath, "utf8")).trim().split(/\r?\n/).map(line => JSON.parse(line) as Record<string, unknown>);
+      const result = events.find(event => event.stage === "tool.call.result" && event.call_id === "call-1");
+      assert.deepEqual(result && { request_id: result.request_id, call_id: result.call_id, tool_name: result.tool_name, result_kind: result.result_kind }, {
+        request_id: result?.request_id,
+        call_id: "call-1",
+        tool_name: "list_dir",
+        result_kind: "error",
+      });
+      assert.ok(events.some(event => event.stage === "mcp.transport.response" && event.call_id === "call-1"));
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()));
+      await channel.close();
+    }
   });
 });
 

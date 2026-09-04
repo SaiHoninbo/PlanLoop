@@ -13,6 +13,7 @@ import {
 } from "./searchEngine.js";
 import type { ErrorEnvelope, WarningEnvelope } from "./types.js";
 import type { WorkspaceRepoDiscoveryExchange } from "./workspaceRepoDiscoveryVerifier.js";
+import { loadProjectTargetsState, type ProjectTargetsFileV1, type ProjectTargetsState } from "./projectDiscovery.js";
 
 export const DENY_PATTERNS = [
   ".env",
@@ -82,6 +83,8 @@ export interface PolicyContext {
   authority?: ControlAuthoritySnapshot;
   repositoryAlias?: string;
   discoveryExchange?: WorkspaceRepoDiscoveryExchange;
+  projectTargets?: ProjectTargetsFileV1;
+  projectTargetsState: ProjectTargetsState;
 }
 
 export interface RootPolicyContext {
@@ -147,6 +150,10 @@ export async function createPolicyContext(
 
   const primaryRoot = roots[0];
   const rootByAlias = new Map(roots.map(rootContext => [rootContext.alias, rootContext]));
+  const projectTargetsResult = await loadProjectTargetsState(
+    config.projectTargetsFile,
+    { expectedRootPaths: roots.map(root => root.rootRealPath) },
+  );
 
   return {
     config,
@@ -162,6 +169,8 @@ export async function createPolicyContext(
     searchEngine: resolvedSearchEngine,
     repositoryAlias: undefined,
     discoveryExchange: undefined,
+    projectTargets: projectTargetsResult.targets,
+    projectTargetsState: projectTargetsResult.state,
     denyMatchers: DENY_PATTERNS.map(
       pattern =>
         new Minimatch(pattern, {
@@ -514,7 +523,16 @@ export async function readTextFile(
     );
   }
 
-  const buffer = await fs.readFile(resolved.realPath);
+  let buffer: Buffer;
+  try {
+    buffer = await fs.readFile(resolved.realPath);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR" || code === "ELOOP") {
+      throw new PolicyError("not_found", "Path is no longer available.");
+    }
+    throw new PolicyError("read_failed", "Path could not be read.");
+  }
   if (isBinaryBuffer(buffer)) {
     throw new PolicyError("binary_file", "Binary files are not allowed.");
   }

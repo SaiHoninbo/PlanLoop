@@ -10,6 +10,64 @@ export const FROZEN_TOOL_NAMES = [
   "review_skills_validate", "search_text",
 ] as const;
 
+/** Frozen read-only hints restored on every legacy and modern tool descriptor. */
+export const READONLY_TOOL_ANNOTATIONS = Object.freeze({
+  readOnlyHint: true,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false,
+});
+
+/** Host-facing routing copy; guidance is descriptive only and grants no authority. */
+export const PHASE2_TOOL_ROUTING_GUIDANCE: Readonly<Record<string, string>> = Object.freeze({
+  list_dir: "Use for bounded directory names and safe root metadata after selecting repository_alias. Next best tool: search_text for a scoped name/content lookup.",
+  list_repositories: "Use to discover repository metadata; omit source_scope for Cloud-validated discovery or use LOCAL_ONLY for explicitly classified local repositories. Next best tool: resolve_repository once an alias or display name is known.",
+  planloop_context_get: "Use for the current bounded local PlanLoop context; it never substitutes for Cloud Goal authority.",
+  planloop_goal_state_get: "Use to inspect a locally projected Goal state; do not treat it as an execution or acceptance decision.",
+  planloop_implementation_gap_get: "Use for evidence-backed implementation gaps in local artifacts; it does not infer failure or authorize repair.",
+  planloop_project_state_get: "Use for bounded project state derived from local PlanLoop artifacts only.",
+  planloop_review_packet_get: "Use to read a bounded review packet projection; it does not approve or execute work.",
+  planloop_run_get: "Use to inspect one bounded local orchestrator run and its redacted evidence.",
+  planloop_runs_list: "Use to list bounded local orchestrator run summaries.",
+  planloop_source_change_summary_get: "Use to compare source only when an explicit baseline and comparison ref are supplied.",
+  read_file: "Use for one bounded safe text file under an explicitly selected allowlisted root after a search hit. Next best tool: read_files for known related files.",
+  read_files: "Use for a bounded batch of known related safe text files from one explicitly selected repository root. Next best tool: search_text only for a scoped follow-up; broaden a zero-hit search at most once.",
+  resolve_repository: "Use to resolve an explicit repository alias or safe metadata query once; do not guess among ambiguous matches. Next best tool: list_dir, search_text, or read_file with the resolved alias.",
+  review_skills_list: "Use to list the frozen local Review Skills registry; this is routing-only and read-only.",
+  review_skills_resolve: "Use to resolve a caller-provided Review Skills request; it does not execute a skill.",
+  review_skills_validate: "Use to validate a Review Skills request or registry projection without making an acceptance decision.",
+  search_text: "Use for bounded literal text search under an explicitly selected allowlisted root after repository resolution. Next best tool: read_file for a hit, then read_files for known related files; broaden a zero-hit search at most once.",
+});
+
+type ToolRegistryEntry = {
+  description?: string;
+  annotations?: Record<string, unknown>;
+  execution?: Record<string, unknown>;
+};
+
+/**
+ * Apply the accepted read-only contract after all tool modules register. This
+ * keeps the 17 existing registrations unchanged while making both protocol
+ * lanes expose the same annotations and host routing guidance.
+ */
+export function applyReadonlyToolContract(server: unknown): void {
+  const registry = (server as { _registeredTools?: Record<string, ToolRegistryEntry> })._registeredTools;
+  if (!registry || typeof registry !== "object") throw new Error("MCP tool registry is unavailable for readonly contract application");
+  const names = Object.keys(registry).sort();
+  if (names.length !== FROZEN_TOOL_NAMES.length || names.some((name, index) => name !== FROZEN_TOOL_NAMES[index])) {
+    throw new Error("MCP tool registry does not expose the frozen seventeen-tool contract");
+  }
+  for (const [name, tool] of Object.entries(registry)) {
+    tool.annotations = { ...READONLY_TOOL_ANNOTATIONS };
+    tool.execution = { taskSupport: "forbidden" };
+    const guidance = PHASE2_TOOL_ROUTING_GUIDANCE[name];
+    if (guidance) {
+      const description = tool.description?.trim() || "Read-only PlanLoop MCP tool.";
+      tool.description = `${description}\n\nWhen to use: ${guidance}`;
+    }
+  }
+}
+
 export type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };
 
 export interface NormalizedToolDescriptor {

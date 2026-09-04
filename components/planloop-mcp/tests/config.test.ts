@@ -62,6 +62,24 @@ test("parseConfig rejects invalid root aliases", () => {
   );
 });
 
+test("parseConfig rejects duplicate canonical root paths and dangerous symlink targets", async () => {
+  assert.throws(
+    () => parseConfig(["--root-map", "one=/tmp/duplicate", "--root-map", "two=/tmp/duplicate"]),
+    /Duplicate root path:/,
+  );
+  const fs = await import("node:fs/promises");
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const parent = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-config-dangerous-"));
+  try {
+    const link = path.join(parent, "private-link");
+    await fs.symlink("/private", link);
+    assert.throws(() => parseConfig(["--root-map", `link=${link}`]), /Refusing to use dangerous root path:/);
+  } finally {
+    await fs.rm(parent, { recursive: true, force: true });
+  }
+});
+
 test("parseConfig reads roots and allowed hosts from the environment", () => {
   const previousRoots = process.env.MCP_ROOTS;
   const previousAllowedHosts = process.env.MCP_ALLOWED_HOSTS;

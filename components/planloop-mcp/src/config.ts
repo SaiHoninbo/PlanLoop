@@ -1,5 +1,6 @@
 import os from "node:os";
 import path from "node:path";
+import fs from "node:fs";
 
 export interface AppConfig {
   profileName: string;
@@ -11,6 +12,7 @@ export interface AppConfig {
   activeStartupRoots: RootConfig[];
   deviceRepoMappingsFile?: string;
   localRootApprovalsFile?: string;
+  projectTargetsFile?: string;
   explicitRootMappingsConfigured: boolean;
   port: number;
   host: string;
@@ -48,6 +50,7 @@ const DEFAULT_PORT = LEGACY_LOCAL_PORT;
 const DEFAULT_HOST = "127.0.0.1";
 const DEFAULT_MCP_PATH = "/mcp";
 const DANGEROUS_BASENAMES = new Set(["Desktop", "Downloads"]);
+const DANGEROUS_EXACT_ROOTS = new Set(["/private", "/etc", "/var", "/system", "/library"]);
 
 function expandHome(input: string): string {
   if (input === "~") {
@@ -111,7 +114,7 @@ function parseControlPlaneTimeout(raw: string | undefined): number {
 }
 
 export function normalizeRootAlias(input: string): string {
-  const alias = input.trim();
+  const alias = input.trim().normalize("NFKC").toLowerCase();
   if (!/^[a-zA-Z0-9_-]+$/.test(alias)) {
     throw new Error(
       `Invalid root alias: ${input}. Use only letters, numbers, "_" or "-".`,
@@ -135,6 +138,9 @@ function parseRootMapping(raw: string): RootConfig {
 
   const alias = normalizeRootAlias(raw.slice(0, separatorIndex));
   const rootPath = expandHome(raw.slice(separatorIndex + 1));
+  if (!path.isAbsolute(rootPath) || /[\u0000-\u001f\u007f]/u.test(rootPath)) {
+    throw new Error(`Invalid --root-map value: ${raw}. Expected an absolute path.`);
+  }
 
   return {
     alias,
@@ -148,11 +154,21 @@ function parseRootMappings(raw: string | undefined): RootConfig[] {
     return [];
   }
 
-  return raw
+  const mappings = raw
     .split(",")
     .map(item => item.trim())
     .filter(Boolean)
     .map(parseRootMapping);
+  const seenPaths = new Set<string>();
+  for (const mapping of mappings) {
+    let identity = path.resolve(mapping.path);
+    try { identity = fs.realpathSync.native(identity); } catch { /* retain normalized path for missing roots */ }
+    if (seenPaths.has(identity)) {
+      throw new Error(`Duplicate root path: ${mapping.path}`);
+    }
+    seenPaths.add(identity);
+  }
+  return mappings;
 }
 
 function parseAbsoluteLocalJsonPath(
@@ -174,20 +190,21 @@ function parseAbsoluteLocalJsonPath(
 export function isDangerousRootCandidate(rootPath: string): boolean {
   const normalized = path.resolve(rootPath);
   const home = path.resolve(os.homedir());
-
-  if (normalized === "/") {
-    return true;
+  const candidates = [normalized];
+  try {
+    const real = fs.realpathSync.native(normalized);
+    if (!candidates.includes(real)) candidates.push(real);
+  } catch {
+    // Missing roots are validated by startup; retain lexical checks here.
   }
 
-  if (normalized === home) {
-    return true;
-  }
-
-  if (normalized === "/Users/md") {
-    return true;
-  }
-
-  return DANGEROUS_BASENAMES.has(path.basename(normalized));
+  return candidates.some(candidate => {
+    if (candidate === "/" || candidate === home || candidate === "/Users/md") return true;
+    const exactCandidate = candidate.startsWith("/private/") ? candidate.slice("/private".length) : candidate;
+    if (DANGEROUS_EXACT_ROOTS.has(candidate.toLowerCase()) || DANGEROUS_EXACT_ROOTS.has(exactCandidate.toLowerCase())) return true;
+    if (candidate === path.resolve(home, ".codex")) return true;
+    return DANGEROUS_BASENAMES.has(path.basename(candidate));
+  });
 }
 
 export function parseConfig(argv: string[]): AppConfig {
@@ -204,6 +221,16 @@ export function parseConfig(argv: string[]): AppConfig {
     process.env.MCP_LOCAL_ROOT_APPROVALS_FILE,
     "MCP_LOCAL_ROOT_APPROVALS_FILE",
   );
+  let projectTargetsFile = parseAbsoluteLocalJsonPath(
+    process.env.MCP_PROJECT_TARGETS_FILE,
+    "MCP_PROJECT_TARGETS_FILE",
+  );
+  if (!projectTargetsFile && process.env.MCP_ROOTS_FILE) {
+    const rootsFile = expandHome(process.env.MCP_ROOTS_FILE.trim());
+    if (path.isAbsolute(rootsFile)) {
+      projectTargetsFile = path.join(path.dirname(rootsFile), "mcp-project-targets.json");
+    }
+  }
   let allowPublicBind = false;
   let controlledMode = process.env.MCP_CONTROLLED_MODE === "true";
   let accessExchangeMode = process.env.MCP_ACCESS_EXCHANGE_MODE === "true";
@@ -245,6 +272,13 @@ export function parseConfig(argv: string[]): AppConfig {
         localRootApprovalsFile = parseAbsoluteLocalJsonPath(
           argv[index + 1] ?? "",
           "--local-root-approvals-file",
+        );
+        index += 1;
+        break;
+      case "--project-targets-file":
+        projectTargetsFile = parseAbsoluteLocalJsonPath(
+          argv[index + 1] ?? "",
+          "--project-targets-file",
         );
         index += 1;
         break;
@@ -310,11 +344,18 @@ export function parseConfig(argv: string[]): AppConfig {
       : [fallbackRoot];
 
   const seenAliases = new Set<string>();
+  const seenCanonicalPaths = new Set<string>();
   for (const configuredRoot of roots) {
     if (seenAliases.has(configuredRoot.alias)) {
       throw new Error(`Duplicate root alias: ${configuredRoot.alias}`);
     }
     seenAliases.add(configuredRoot.alias);
+    let canonicalConfiguredPath = path.resolve(configuredRoot.path);
+    try { canonicalConfiguredPath = fs.realpathSync.native(canonicalConfiguredPath); } catch { /* startup reports missing roots separately */ }
+    if (seenCanonicalPaths.has(canonicalConfiguredPath)) {
+      throw new Error(`Duplicate root path: ${configuredRoot.path}`);
+    }
+    seenCanonicalPaths.add(canonicalConfiguredPath);
 
     if (isDangerousRootCandidate(configuredRoot.path)) {
       throw new Error(
@@ -333,6 +374,7 @@ export function parseConfig(argv: string[]): AppConfig {
     activeStartupRoots: roots,
     deviceRepoMappingsFile,
     localRootApprovalsFile,
+    projectTargetsFile,
     explicitRootMappingsConfigured: configuredRoots.length > 0,
     port,
     host,

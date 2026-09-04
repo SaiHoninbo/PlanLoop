@@ -4,6 +4,8 @@ import { createMcpExpressApp } from "@modelcontextprotocol/sdk/server/express.js
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import type { Request, Response } from "express";
 import type { Server as HttpServer } from "node:http";
+import fs from "node:fs";
+import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { LEGACY_LOCAL_PORT, MANAGED_RUNTIME_PORT, parseConfig, type AppConfig } from "./config.js";
@@ -16,6 +18,7 @@ import {
   createMcpTraceChannel,
   parseCapabilityBearer,
   parseCloudflareAccessAssertion,
+  type McpTraceChannel,
 } from "./controlledAuthority.js";
 import { HttpControlPlaneClient, type ControlPlaneClient } from "./controlPlaneClient.js";
 import {
@@ -49,7 +52,7 @@ import {
   writeProtocolVersionHeaderError,
   writeModernRuntimeDisabled,
 } from "./modernProtocolAdapter.js";
-import { FROZEN_TOOL_NAMES } from "./toolSurface.js";
+import { applyReadonlyToolContract, FROZEN_TOOL_NAMES } from "./toolSurface.js";
 
 const LOCALHOST_CONSOLE_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
 const REPOSITORY_ALIAS_HEADER = "x-planloop-repository-alias";
@@ -77,6 +80,22 @@ function extractToolRepositoryAlias(body: unknown): string | undefined {
     throw new ControlledAuthorityError("REPOSITORY_ALIAS_INVALID", "repository_alias must be a string.", 400);
   }
   return parseRequestedRepositoryAlias(raw);
+}
+
+function extractToolCallTraceContext(body: unknown): { callId?: string; toolName?: string } {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return {};
+  const request = body as { id?: unknown; method?: unknown; params?: unknown };
+  if (request.method !== "tools/call" || !request.params || typeof request.params !== "object" || Array.isArray(request.params)) return {};
+  const callId = typeof request.id === "string" && /^[A-Za-z0-9._:-]{1,128}$/u.test(request.id)
+    ? request.id
+    : typeof request.id === "number" && Number.isFinite(request.id)
+      ? String(request.id)
+      : undefined;
+  const rawName = (request.params as { name?: unknown }).name;
+  const toolName = typeof rawName === "string" && FROZEN_TOOL_NAMES.includes(rawName as typeof FROZEN_TOOL_NAMES[number])
+    ? rawName
+    : undefined;
+  return { callId, toolName };
 }
 
 function isRepositoryDiscoveryRequest(body: unknown): boolean {
@@ -377,6 +396,7 @@ function buildMcpServer(policyContext: Awaited<ReturnType<typeof createPolicyCon
   registerSearchTextTool(server, policyContext);
   registerRepositorySelectionTools(server, policyContext);
   registerPlanloopSemanticTools(server, policyContext);
+  applyReadonlyToolContract(server);
 
   return server;
 }
@@ -405,6 +425,7 @@ function buildModernMcpServer(policyContext: Awaited<ReturnType<typeof createPol
   registerSearchTextTool(compatibleServer, policyContext);
   registerRepositorySelectionTools(compatibleServer, policyContext);
   registerPlanloopSemanticTools(compatibleServer, policyContext);
+  applyReadonlyToolContract(server);
 
   // The legacy SDK advertises draft-07 JSON Schema while the 2026 SDK defaults
   // to draft-2020-12. Keep the client-visible descriptor byte-identical across
@@ -482,6 +503,7 @@ function schemaJSON(schema: unknown, io: "input" | "output"): Record<string, unk
 export interface ReadonlyAppDependencies {
   controlPlaneClient?: ControlPlaneClient;
   modernRuntimeEnabled?: boolean;
+  traceChannel?: McpTraceChannel;
 }
 
 export function createReadonlyApp(
@@ -498,7 +520,7 @@ export function createReadonlyApp(
   const localhostHosts = ["127.0.0.1", "localhost", "[::1]"];
   const allowedHosts = [...new Set([...localhostHosts, ...config.allowedHosts])];
   const app = createMcpExpressApp({ host: config.host, allowedHosts });
-  const traceChannel = createMcpTraceChannel();
+  const traceChannel = dependencies.traceChannel ?? createMcpTraceChannel();
 
   app.get("/", async (req: Request, res: Response) => {
     await sendReadonlyConsole(req, res, policyContext);
@@ -548,7 +570,49 @@ export function createReadonlyApp(
   app.post(config.mcpPath, async (req: Request, res: Response) => {
     let requestPolicyContext = policyContext;
     const requestId = randomUUID();
-    const traceContext = { requestId, channel: traceChannel };
+    const toolCallTrace = extractToolCallTraceContext(req.body);
+    const traceContextChannel = {
+      write: (event: Parameters<typeof traceChannel.write>[0]) => traceChannel.write({
+        ...event,
+        ...(toolCallTrace.callId ? { call_id: toolCallTrace.callId } : {}),
+        ...(toolCallTrace.toolName ? { tool_name: toolCallTrace.toolName } : {}),
+      }),
+      flush: traceChannel.flush.bind(traceChannel),
+      close: traceChannel.close.bind(traceChannel),
+    };
+    const traceContext = { requestId, channel: traceContextChannel, ...toolCallTrace };
+    let observedToolResultKind: "success" | "error" | undefined;
+    const observeToolResultChunk = (chunk: unknown): void => {
+      if (!toolCallTrace.callId || chunk === undefined || chunk === null) return;
+      let text: string | undefined;
+      if (typeof chunk === "string") text = chunk;
+      else if (Buffer.isBuffer(chunk)) text = chunk.toString("utf8");
+      else if (chunk instanceof Uint8Array) text = Buffer.from(chunk).toString("utf8");
+      if (!text) return;
+      const candidates = [text];
+      for (const match of text.matchAll(/^data:\s*(\{.*\})\s*$/gmu)) candidates.push(match[1]);
+      for (const candidate of candidates) {
+        try {
+          const payload = JSON.parse(candidate) as { error?: unknown; result?: { isError?: unknown } };
+          if (payload && typeof payload === "object" && payload.error !== undefined) observedToolResultKind = "error";
+          else if (payload?.result && typeof payload.result === "object") {
+            observedToolResultKind = payload.result.isError === true ? "error" : "success";
+          }
+        } catch {
+          // Streaming chunks may be partial; the HTTP status remains the fallback.
+        }
+      }
+    };
+    const originalResponseWrite = res.write.bind(res);
+    res.write = ((...args: Parameters<typeof res.write>) => {
+      observeToolResultChunk(args[0]);
+      return originalResponseWrite(...args);
+    }) as typeof res.write;
+    const originalResponseEnd = res.end.bind(res);
+    res.end = ((...args: Parameters<typeof res.end>) => {
+      observeToolResultChunk(args[0]);
+      return originalResponseEnd(...args);
+    }) as typeof res.end;
     const rawAssertion = req.headers["cf-access-jwt-assertion"];
     const assertionPresent = typeof rawAssertion === "string" && rawAssertion.length > 0;
     const assertionThreeSegmentShape = typeof rawAssertion === "string" && /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(rawAssertion);
@@ -557,6 +621,8 @@ export function createReadonlyApp(
       stage: "request.received",
       route: "/mcp",
       method: "POST",
+      ...(toolCallTrace.callId ? { call_id: toolCallTrace.callId } : {}),
+      ...(toolCallTrace.toolName ? { tool_name: toolCallTrace.toolName } : {}),
       assertion_present: assertionPresent,
       assertion_three_segment_shape: assertionThreeSegmentShape,
     });
@@ -564,9 +630,20 @@ export function createReadonlyApp(
       traceChannel.write({
         request_id: requestId,
         stage: "mcp.transport.response",
+        ...(toolCallTrace.callId ? { call_id: toolCallTrace.callId } : {}),
         response_status: res.statusCode,
         response_completed: true,
       });
+      if (toolCallTrace.callId) {
+        traceChannel.write({
+          request_id: requestId,
+          call_id: toolCallTrace.callId,
+          stage: "tool.call.result",
+          ...(toolCallTrace.toolName ? { tool_name: toolCallTrace.toolName } : {}),
+          result_kind: observedToolResultKind ?? (res.statusCode >= 400 ? "error" : "success"),
+          response_status: res.statusCode,
+        });
+      }
     });
 
     try {
@@ -802,13 +879,26 @@ export function assertPublicRuntimeAdmission(config: AppConfig): void {
   if (config.port !== MANAGED_RUNTIME_PORT) return;
 
   const bootstrapRoot = config.explicitConfiguredRoots[0];
+  let bootstrapIsCanonical = false;
+  if (bootstrapRoot?.path) {
+    try {
+      const lexical = path.resolve(bootstrapRoot.path);
+      bootstrapIsCanonical = lexical === fs.realpathSync.native(lexical);
+    } catch {
+      // A missing path is rejected later by policy-context startup. Keep the
+      // admission helper deterministic for dry-run/unit-test configurations;
+      // an existing symlink must never pass as the managed bootstrap root.
+      bootstrapIsCanonical = true;
+    }
+  }
   const hasExactPlanLoopBootstrap =
     config.explicitConfiguredRoots.length === 1 &&
     config.roots.length === 1 &&
     bootstrapRoot?.alias === "planloop" &&
     bootstrapRoot.rootLabel === "PLANLOOP" &&
     config.roots[0]?.alias === "planloop" &&
-    config.rootLabel === "PLANLOOP";
+    config.rootLabel === "PLANLOOP" &&
+    bootstrapIsCanonical;
   const admitted = config.accessExchangeMode &&
     config.controlledMode &&
     Boolean(config.deviceRepoMappingsFile) &&

@@ -26,6 +26,10 @@ export interface DirEntryRecord {
   type: EntryType;
   size: number;
   modified_at: string;
+  /** Safe optional metadata for the virtual multi-root listing. */
+  project?: string;
+  target_kind?: "repository" | "evidence" | "excluded";
+  display_name?: string;
 }
 
 export interface FileReadRecord {

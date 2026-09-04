@@ -1,0 +1,350 @@
+#!/usr/bin/env node
+
+// Shared, device-local materialization helpers for the Root Manager. This is
+// deliberately a small file/config transaction utility; it does not create a
+// second authority model and it never grants filesystem access by itself.
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { execFileSync } from "node:child_process";
+
+export const MAX_PROJECT_TARGETS_BYTES = 2 * 1024 * 1024;
+export const MAX_DISCOVERY_TARGETS = 5000;
+const EVIDENCE_SIGNAL_NAMES = new Set(["evidence", "evidence-bundle", "evidence_bundle", "test-report", "test-reports", "test_report", "test_reports", "測試報告", "證據"]);
+
+function isEvidenceSignalName(value) {
+  const normalized = String(value ?? "").normalize("NFC").toLowerCase();
+  return EVIDENCE_SIGNAL_NAMES.has(normalized) || normalized.includes("test-report") || normalized.includes("test_report");
+}
+
+export function digest(value) {
+  return crypto.createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+export function canonical(value) {
+  return fs.realpathSync.native(path.resolve(value));
+}
+
+export function normalizeAlias(value) {
+  return String(value ?? "")
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "_")
+    .replace(/^[_-]+|[_-]+$/g, "")
+    .slice(0, 64);
+}
+
+const CONFUSABLES = new Map([
+  ["а", "a"], ["ｅ", "e"], ["і", "i"], ["ο", "o"], ["о", "o"],
+  ["р", "p"], ["с", "c"], ["х", "x"], ["у", "y"], ["Α", "a"],
+  ["Β", "b"], ["Ε", "e"], ["Ι", "i"], ["Κ", "k"], ["Μ", "m"],
+  ["Ν", "n"], ["Ο", "o"], ["Ρ", "p"], ["Τ", "t"], ["Χ", "x"],
+]);
+
+export function aliasCollisionKey(value) {
+  const normalized = String(value ?? "").normalize("NFKC").toLowerCase();
+  return [...normalized].map(char => CONFUSABLES.get(char) ?? char).join("").replace(/[_-]+/g, "");
+}
+
+export function aliasConfusable(left, right) {
+  return aliasCollisionKey(left) !== "" && aliasCollisionKey(left) === aliasCollisionKey(right);
+}
+
+function boundedEditDistance(left, right, maxDistance = 1) {
+  if (Math.abs(left.length - right.length) > maxDistance) return maxDistance + 1;
+  let previous = Array.from({ length: right.length + 1 }, (_, index) => index);
+  for (let row = 1; row <= left.length; row += 1) {
+    const current = [row];
+    let minimum = current[0];
+    for (let column = 1; column <= right.length; column += 1) {
+      const cost = left[row - 1] === right[column - 1] ? 0 : 1;
+      const value = Math.min(
+        current[column - 1] + 1,
+        previous[column] + 1,
+        previous[column - 1] + cost,
+      );
+      current[column] = value;
+      minimum = Math.min(minimum, value);
+    }
+    if (minimum > maxDistance) return maxDistance + 1;
+    previous = current;
+  }
+  return previous[right.length];
+}
+
+export function aliasNear(left, right, maxDistance = 1) {
+  const leftKey = aliasCollisionKey(left);
+  const rightKey = aliasCollisionKey(right);
+  if (!leftKey || !rightKey || leftKey === rightKey) return false;
+  const distance = boundedEditDistance(leftKey, rightKey, maxDistance);
+  const maxLength = Math.max(leftKey.length, rightKey.length);
+  return distance <= maxDistance || (maxLength >= 8 && distance / maxLength <= 0.1);
+}
+
+export function parseConfig(text) {
+  const entries = [];
+  const aliases = new Set();
+  const aliasKeys = new Set();
+  const paths = new Set();
+  for (const rawLine of String(text ?? "").split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    if (!line.includes("=")) throw new Error("CONFIG_INVALID_LINE");
+    const index = line.indexOf("=");
+    const alias = normalizeAlias(line.slice(0, index).trim());
+    const targetPath = line.slice(index + 1).trim();
+    if (!/^[a-z0-9][a-z0-9_-]{0,63}$/u.test(alias) || !path.isAbsolute(targetPath)) throw new Error("CONFIG_INVALID_LINE");
+    const key = aliasCollisionKey(alias);
+    if (aliases.has(alias) || aliasKeys.has(key)) throw new Error("CONFIG_DUPLICATE_ALIAS");
+    let canonicalPath = path.resolve(targetPath);
+    try { canonicalPath = canonical(targetPath); } catch {}
+    if (paths.has(canonicalPath)) throw new Error("CONFIG_DUPLICATE_PATH");
+    aliases.add(alias);
+    aliasKeys.add(key);
+    paths.add(canonicalPath);
+    entries.push({ alias, path: targetPath });
+  }
+  return entries;
+}
+
+export function renderConfigPreservingComments(text, entries) {
+  const desired = new Set(entries.map(entry => `${entry.alias}=${entry.path}`));
+  const lines = [];
+  for (const rawLine of String(text ?? "").split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) { lines.push(rawLine); continue; }
+    if (trimmed.startsWith("#")) { lines.push(rawLine); continue; }
+    const index = trimmed.indexOf("=");
+    const key = index > 0 ? `${normalizeAlias(trimmed.slice(0, index))}=${trimmed.slice(index + 1).trim()}` : trimmed;
+    if (desired.has(key)) { lines.push(rawLine); desired.delete(key); }
+  }
+  for (const entry of entries) {
+    const key = `${entry.alias}=${entry.path}`;
+    if (desired.has(key)) { lines.push(key); desired.delete(key); }
+  }
+  return `${lines.join("\n").replace(/\n+$/u, "")}\n`;
+}
+
+export function loadSidecar(metadataPath) {
+  if (!fs.existsSync(metadataPath)) return { state: "ABSENT", targets: [], parent_confirmations: [] };
+  let parsed;
+  try {
+    const stat = fs.statSync(metadataPath);
+    if (!stat.isFile() || stat.size > MAX_PROJECT_TARGETS_BYTES) return { state: "INVALID", targets: [], parent_confirmations: [] };
+    parsed = JSON.parse(fs.readFileSync(metadataPath, "utf8"));
+  } catch {
+    return { state: "INVALID", targets: [], parent_confirmations: [] };
+  }
+  if (!parsed || parsed.schemaVersion !== 1 || !Array.isArray(parsed.targets) || parsed.targets.length > MAX_DISCOVERY_TARGETS || Object.keys(parsed).some(key => !["schemaVersion", "targets", "parent_confirmations"].includes(key))) {
+    return { state: "INVALID", targets: [], parent_confirmations: [] };
+  }
+  const parentConfirmations = parsed.parent_confirmations ?? [];
+  if (!Array.isArray(parentConfirmations) || parentConfirmations.length > 1000) return { state: "INVALID", targets: [], parent_confirmations: [] };
+  const confirmationParents = new Set();
+  for (const confirmation of parentConfirmations) {
+    if (!confirmation || typeof confirmation !== "object" || Array.isArray(confirmation) || Object.keys(confirmation).some(key => !["selected_parent", "generation", "confirmed_at"].includes(key)) || typeof confirmation.selected_parent !== "string" || !path.isAbsolute(confirmation.selected_parent) || path.resolve(confirmation.selected_parent) !== confirmation.selected_parent || /[\u0000-\u001f\u007f]/u.test(confirmation.selected_parent) || !Number.isSafeInteger(confirmation.generation) || confirmation.generation < 1 || typeof confirmation.confirmed_at !== "string" || Number.isNaN(Date.parse(confirmation.confirmed_at)) || confirmationParents.has(confirmation.selected_parent)) return { state: "INVALID", targets: [], parent_confirmations: [] };
+    confirmationParents.add(confirmation.selected_parent);
+  }
+  const paths = new Set();
+  const aliases = new Set();
+  const aliasKeys = new Set();
+  for (const item of parsed.targets) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return { state: "INVALID", targets: [], parent_confirmations: [] };
+    const allowed = new Set(["project_identity", "display_name", "selected_parent", "alias", "kind", "status", "canonical_path", "canonical_path_digest", "scan_depth", "scan_status", "classification_basis", "identity", "reason", "discovered_at"]);
+    if (Object.keys(item).some(key => !allowed.has(key))) return { state: "INVALID", targets: [], parent_confirmations: [] };
+    if (typeof item.project_identity !== "string" || !/^(path|remote):[a-f0-9]{64}$/iu.test(item.project_identity)) return { state: "INVALID", targets: [], parent_confirmations: [] };
+    if (typeof item.display_name !== "string" || item.display_name.length > 160 || /[\u0000-\u001f\u007f]/u.test(item.display_name)) return { state: "INVALID", targets: [], parent_confirmations: [] };
+    if (typeof item.selected_parent !== "string" || !path.isAbsolute(item.selected_parent) || path.resolve(item.selected_parent) !== item.selected_parent || /[\u0000-\u001f\u007f]/u.test(item.selected_parent)) return { state: "INVALID", targets: [], parent_confirmations: [] };
+    if (typeof item.canonical_path !== "string" || !path.isAbsolute(item.canonical_path) || path.resolve(item.canonical_path) !== item.canonical_path) return { state: "INVALID", targets: [], parent_confirmations: [] };
+    if (typeof item.canonical_path_digest !== "string" || !/^[a-f0-9]{64}$/iu.test(item.canonical_path_digest) || digest(item.canonical_path) !== item.canonical_path_digest.toLowerCase()) return { state: "INVALID", targets: [], parent_confirmations: [] };
+    if (paths.has(item.canonical_path_digest.toLowerCase())) return { state: "INVALID", targets: [], parent_confirmations: [] };
+    paths.add(item.canonical_path_digest.toLowerCase());
+    if (item.alias !== undefined) {
+      if (typeof item.alias !== "string" || !/^[a-z0-9][a-z0-9_-]{0,63}$/u.test(item.alias)) return { state: "INVALID", targets: [], parent_confirmations: [] };
+      const aliasKey = aliasCollisionKey(item.alias);
+      if (aliases.has(item.alias) || aliasKeys.has(aliasKey)) return { state: "INVALID", targets: [], parent_confirmations: [] };
+      aliases.add(item.alias);
+      aliasKeys.add(aliasKey);
+    }
+    if (!["repository", "evidence", "excluded"].includes(item.kind) || !["ACTIVE", "PENDING", "REJECTED"].includes(item.status)) return { state: "INVALID", targets: [], parent_confirmations: [] };
+    if (item.kind === "excluded" && item.status === "ACTIVE") return { state: "INVALID", targets: [], parent_confirmations: [] };
+    if (item.classification_basis !== undefined) {
+      const allowed = item.kind === "repository" ? ["git_top_level", "source_manifest", "explicit_local_root"]
+        : item.kind === "evidence" ? ["evidence_signal", "explicit_local_root"] : ["unknown", "symlink_escape"];
+      if (!allowed.includes(item.classification_basis)) return { state: "INVALID", targets: [], parent_confirmations: [] };
+      if (item.kind === "repository" && item.classification_basis === "explicit_local_root" && !["EXPLICIT_LOCAL_ROOT", "RETAINED_ROOT_MIGRATION", "MOVED_EXISTING_TARGET"].includes(item.reason)) return { state: "INVALID", targets: [], parent_confirmations: [] };
+      if (item.kind === "repository" && item.classification_basis === "explicit_local_root" && isEvidenceSignalName(item.display_name)) return { state: "INVALID", targets: [], parent_confirmations: [] };
+      if (item.kind === "evidence" && item.classification_basis === "evidence_signal" && !isEvidenceSignalName(item.display_name)) return { state: "INVALID", targets: [], parent_confirmations: [] };
+    }
+    if (!Number.isInteger(item.scan_depth) || item.scan_depth < 1 || item.scan_depth > 2 || !["SCANNED", "PENDING", "ERROR"].includes(item.scan_status)) return { state: "INVALID", targets: [], parent_confirmations: [] };
+    if (item.reason !== undefined && (typeof item.reason !== "string" || item.reason.length > 128 || /[\u0000-\u001f\u007f]/u.test(item.reason))) return { state: "INVALID", targets: [], parent_confirmations: [] };
+    if (item.discovered_at !== undefined && (typeof item.discovered_at !== "string" || Number.isNaN(Date.parse(item.discovered_at)))) return { state: "INVALID", targets: [], parent_confirmations: [] };
+    if (item.identity !== undefined) {
+      if (!item.identity || typeof item.identity !== "object" || Array.isArray(item.identity)) return { state: "INVALID", targets: [], parent_confirmations: [] };
+      const identityKeys = new Set(["remote", "default_branch", "filesystem_device", "filesystem_inode"]);
+      if (Object.keys(item.identity).some(key => !identityKeys.has(key))) return { state: "INVALID", targets: [], parent_confirmations: [] };
+      const identity = item.identity;
+      if (identity.remote !== undefined && (typeof identity.remote !== "string" || identity.remote.length > 512 || identity.remote.includes("@") || /[\u0000-\u001f\u007f]/u.test(identity.remote))) return { state: "INVALID", targets: [], parent_confirmations: [] };
+      if (identity.default_branch !== undefined && (typeof identity.default_branch !== "string" || identity.default_branch.length > 128 || /[\u0000-\u001f\u007f]/u.test(identity.default_branch))) return { state: "INVALID", targets: [], parent_confirmations: [] };
+      if (identity.filesystem_device !== undefined && (typeof identity.filesystem_device !== "string" || !/^[1-9][0-9]*$/u.test(identity.filesystem_device))) return { state: "INVALID", targets: [], parent_confirmations: [] };
+      if (identity.filesystem_inode !== undefined && (typeof identity.filesystem_inode !== "string" || !/^[1-9][0-9]*$/u.test(identity.filesystem_inode))) return { state: "INVALID", targets: [], parent_confirmations: [] };
+    }
+    const expectedIdentity = item.identity?.remote ? `remote:${digest(item.identity.remote)}` : `path:${digest(item.canonical_path)}`;
+    if (String(item.project_identity).toLowerCase() !== expectedIdentity) return { state: "INVALID", targets: [], parent_confirmations: [] };
+    if (item.identity?.remote && typeof item.identity.remote !== "string") return { state: "INVALID", targets: [], parent_confirmations: [] };
+  }
+  return { state: "VALID", targets: parsed.targets, parent_confirmations: parentConfirmations };
+}
+
+export function inspectFilesystemIdentity(targetPath) {
+  const real = canonical(targetPath);
+  const stat = fs.statSync(real, { bigint: true });
+  let remote;
+  let branch;
+  let gitCommonDir;
+  try {
+    remote = requireGit(real, ["config", "--get", "remote.origin.url"]);
+    remote = sanitizeRemote(remote);
+  } catch {}
+  try { branch = requireGit(real, ["symbolic-ref", "--quiet", "--short", "HEAD"]); } catch {}
+  try {
+    const rawCommonDir = requireGit(real, ["rev-parse", "--git-common-dir"]);
+    gitCommonDir = canonical(path.isAbsolute(rawCommonDir) ? rawCommonDir : path.resolve(real, rawCommonDir));
+  } catch {}
+  let isRepository = false;
+  try {
+    const top = canonical(requireGit(real, ["rev-parse", "--show-toplevel"]));
+    isRepository = top === real;
+  } catch {}
+  return { real, stat, isRepository, gitCommonDir, identity: { ...(remote ? { remote } : {}), ...(branch ? { default_branch: branch.replace(/^origin\//u, "") } : {}), filesystem_device: stat.dev.toString(), filesystem_inode: stat.ino.toString() } };
+}
+
+function hasRegularFile(directory, fileName) {
+  try { return fs.statSync(path.join(directory, fileName)).isFile(); } catch { return false; }
+}
+
+function hasDirectory(directory, childName) {
+  try { return fs.statSync(path.join(directory, childName)).isDirectory(); } catch { return false; }
+}
+
+export function sourceManifestSignal(directory) {
+  if (hasRegularFile(directory, "composer.json") && hasRegularFile(directory, "artisan")) return true;
+  if (hasRegularFile(directory, "pubspec.yaml") && hasDirectory(directory, "lib")) return true;
+  if (hasRegularFile(directory, "package.json") && hasDirectory(directory, "src")) return true;
+  if (hasRegularFile(directory, "package.json")) {
+    try { return fs.readdirSync(directory, { withFileTypes: true }).some(entry => entry.isFile() && /^nuxt\.config\.[^/]+$/u.test(entry.name)); } catch { return false; }
+  }
+  return false;
+}
+
+export function classifyFilesystemTarget(targetPath, inspected = inspectFilesystemIdentity(targetPath)) {
+  if (inspected.isRepository) return { kind: "repository", classification_basis: "git_top_level", reason: "GIT_TOP_LEVEL" };
+  if (isEvidenceSignalName(path.basename(inspected.real))) return { kind: "evidence", classification_basis: "evidence_signal", reason: "EVIDENCE_SIGNAL" };
+  if (sourceManifestSignal(inspected.real)) return { kind: "repository", classification_basis: "source_manifest", reason: "SOURCE_MANIFEST" };
+  return { kind: "excluded", classification_basis: "unknown", reason: "NO_REPOSITORY_OR_EVIDENCE_SIGNAL" };
+}
+
+function requireGit(cwd, args) {
+  return execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+}
+
+function sanitizeRemote(raw) {
+  if (!raw || /[\u0000-\u001f\u007f]/u.test(raw)) return undefined;
+  const value = raw.trim();
+  const scp = value.match(/^[^/\s:@]+@([^:/\s]+):(.+)$/u);
+  if (scp) return `${scp[1]}:${scp[2].split(/[?#]/u, 1)[0]}`.slice(0, 512);
+  try {
+    const url = new URL(value);
+    url.username = "";
+    url.password = "";
+    url.search = "";
+    url.hash = "";
+    return url.toString().replace(/\/$/u, "").slice(0, 512);
+  } catch {
+    return value.includes("@") ? undefined : value.slice(0, 512);
+  }
+}
+
+export function identitiesMatch(left, right) {
+  if (!left || !right) return false;
+  const leftRemote = left.identity?.remote;
+  const rightRemote = right.identity?.remote;
+  if (leftRemote !== undefined || rightRemote !== undefined) {
+    if (!leftRemote || !rightRemote || leftRemote !== rightRemote) return false;
+  }
+  const leftDevice = left.identity?.filesystem_device;
+  const rightDevice = right.identity?.filesystem_device;
+  const leftInode = left.identity?.filesystem_inode;
+  const rightInode = right.identity?.filesystem_inode;
+  if (leftDevice !== undefined || rightDevice !== undefined || leftInode !== undefined || rightInode !== undefined) {
+    if (!leftDevice || !rightDevice || !leftInode || !rightInode) return false;
+    if (leftDevice !== rightDevice || leftInode !== rightInode) return false;
+  }
+  return Boolean(leftRemote || (leftDevice && leftInode));
+}
+
+export function identityConflict(left, right) {
+  if (!left || !right) return false;
+  if (left.canonical_path !== right.canonical_path) return false;
+  const leftRemote = left.identity?.remote;
+  const rightRemote = right.identity?.remote;
+  if (leftRemote || rightRemote) {
+    if (leftRemote !== rightRemote) return true;
+  }
+  const leftDevice = left.identity?.filesystem_device;
+  const rightDevice = right.identity?.filesystem_device;
+  const leftInode = left.identity?.filesystem_inode;
+  const rightInode = right.identity?.filesystem_inode;
+  if ((leftDevice || leftInode || rightDevice || rightInode) && (leftDevice !== rightDevice || leftInode !== rightInode)) return true;
+  return false;
+}
+
+export function atomicWritePair({ configPath, metadataPath, configText, metadataText, expectedConfigSha, expectedMetadataSha }) {
+  const lockPath = `${configPath}.materialize.lock`;
+  let lockFd;
+  try {
+    fs.mkdirSync(path.dirname(configPath), { recursive: true });
+    fs.mkdirSync(path.dirname(metadataPath), { recursive: true });
+    lockFd = fs.openSync(lockPath, "wx", 0o600);
+    const currentConfig = fs.existsSync(configPath) ? fs.readFileSync(configPath) : Buffer.from("");
+    const currentMetadata = fs.existsSync(metadataPath) ? fs.readFileSync(metadataPath) : undefined;
+    const currentConfigSha = digest(currentConfig.toString("utf8"));
+    const currentMetadataSha = currentMetadata === undefined ? undefined : digest(currentMetadata.toString("utf8"));
+    if (expectedConfigSha !== undefined && currentConfigSha !== expectedConfigSha) throw new Error("CONFIG_EXPECTED_OLD_MISMATCH");
+    if (expectedMetadataSha === "__ABSENT__" && currentMetadataSha !== undefined) throw new Error("METADATA_EXPECTED_OLD_MISMATCH");
+    if (expectedMetadataSha !== undefined && expectedMetadataSha !== "__ABSENT__" && currentMetadataSha !== expectedMetadataSha) throw new Error("METADATA_EXPECTED_OLD_MISMATCH");
+    const configTemp = `${configPath}.${process.pid}.tmp`;
+    const metadataTemp = `${metadataPath}.${process.pid}.tmp`;
+    const configBackup = `${configPath}.${process.pid}.before`;
+    const metadataBackup = `${metadataPath}.${process.pid}.before`;
+    if (fs.existsSync(configPath)) fs.copyFileSync(configPath, configBackup);
+    if (fs.existsSync(metadataPath)) fs.copyFileSync(metadataPath, metadataBackup);
+    try {
+      fs.writeFileSync(configTemp, configText, { mode: 0o600 });
+      fs.writeFileSync(metadataTemp, metadataText, { mode: 0o600 });
+      fs.renameSync(metadataTemp, metadataPath);
+      // Publish advisory metadata first. If the process dies before the
+      // config rename, an orphan ACTIVE sidecar cannot grant filesystem
+      // authority; a config-first crash could expose an unclassified root.
+      fs.renameSync(configTemp, configPath);
+    } catch (error) {
+      if (fs.existsSync(configBackup)) fs.renameSync(configBackup, configPath); else if (fs.existsSync(configPath)) fs.unlinkSync(configPath);
+      if (fs.existsSync(metadataBackup)) fs.renameSync(metadataBackup, metadataPath); else if (fs.existsSync(metadataPath)) fs.unlinkSync(metadataPath);
+      if (fs.existsSync(configTemp)) fs.unlinkSync(configTemp);
+      if (fs.existsSync(metadataTemp)) fs.unlinkSync(metadataTemp);
+      throw error;
+    } finally {
+      if (fs.existsSync(configBackup)) fs.unlinkSync(configBackup);
+      if (fs.existsSync(metadataBackup)) fs.unlinkSync(metadataBackup);
+    }
+  } finally {
+    if (lockFd !== undefined) fs.closeSync(lockFd);
+    if (lockFd !== undefined) {
+      try { fs.unlinkSync(lockPath); } catch {}
+    }
+  }
+}
+
+export function metadataText(targets, parentConfirmations = []) {
+  return `${JSON.stringify({ schemaVersion: 1, targets, ...(parentConfirmations.length > 0 ? { parent_confirmations: parentConfirmations } : {}) }, null, 2)}\n`;
+}

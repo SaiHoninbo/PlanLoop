@@ -5,6 +5,7 @@ set -euo pipefail
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/runtime-common.sh"
 
 CONFIG_PATH="${MCP_ROOTS_FILE:-$ROOT_DIR/mcp-roots.conf}"
+PROJECT_TARGETS_PATH="${MCP_PROJECT_TARGETS_FILE:-$(dirname "$CONFIG_PATH")/mcp-project-targets.json}"
 # HOST is the socket bind address. ALLOWED_HOSTS only validates the HTTP Host
 # header; it does not widen the listener or publish DNS. Keep this distinction
 # explicit so a named tunnel may address the loopback-only runtime safely.
@@ -52,6 +53,7 @@ env \
   HOST="$LOCAL_HOST" \
   ALLOWED_HOSTS="$LOCAL_ALLOWED_HOSTS" \
   MCP_ROOTS_FILE="$CONFIG_PATH" \
+  MCP_PROJECT_TARGETS_FILE="$PROJECT_TARGETS_PATH" \
   bash "$ROOT_DIR/scripts/start-multi-root-from-file.sh" "$CONFIG_PATH"
 
 if [[ "${PLANLOOP_MCP_LOCAL_START_TUNNEL:-true}" != "true" ]]; then

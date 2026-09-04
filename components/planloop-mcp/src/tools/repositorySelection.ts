@@ -10,8 +10,9 @@ import {
   sourceScopeSchema,
   type SourceAuthorityEnvelope,
 } from "../repositorySourceAuthority.js";
+import { canonicalPathDigest, type ProjectTargetRecord } from "../projectDiscovery.js";
 
-const listRepositoriesInputSchema = z.object({}).strict();
+const listRepositoriesInputSchema = z.object({ source_scope: sourceScopeSchema.optional() }).strict();
 const resolveRepositoryInputSchema = z.object({ query: z.string().min(1).max(128), source_scope: sourceScopeSchema.optional() }).strict();
 const repositorySchema = z.object({
   repository_alias: z.string(),
@@ -21,6 +22,7 @@ const repositorySchema = z.object({
   device_id: z.string().optional(),
   synonyms: z.array(z.string()).optional(),
   display_name: z.string().optional(),
+  target_kind: z.literal("repository").optional(),
 });
 const outputSchema = z.object({
   tool: z.enum(["list_repositories", "resolve_repository"]),
@@ -32,18 +34,45 @@ const outputSchema = z.object({
 
 type RepositorySummary = z.infer<typeof repositorySchema>;
 
+function targetForRoot(context: PolicyContext, rootPath: string): ProjectTargetRecord | undefined {
+  const targets = context.projectTargets?.targets;
+  if (!targets) return undefined;
+  const digest = canonicalPathDigest(rootPath);
+  return targets.find(target => target.canonical_path_digest === digest && target.status === "ACTIVE");
+}
+
+function localRepositories(context: PolicyContext): RepositorySummary[] {
+  if (context.projectTargetsState === "INVALID") {
+    throw new PolicyError("PROJECT_TARGETS_INVALID", "Local project classification metadata is invalid; repository discovery is unavailable.");
+  }
+  if (context.serverMode === "controlled_readonly") {
+    return context.repositoryAlias ? [{ repository_alias: context.repositoryAlias, status: "ACTIVE", target_kind: "repository" }] : [];
+  }
+  const metadataConfigured = context.projectTargetsState === "VALID";
+  const candidates: Array<RepositorySummary | undefined> = context.roots.map(root => {
+      const target = targetForRoot(context, root.rootRealPath);
+      if (metadataConfigured && (!target || target.kind !== "repository")) return undefined;
+      return {
+        repository_alias: root.alias,
+        status: "ACTIVE" as const,
+        ...(target?.display_name ? { display_name: target.display_name } : {}),
+        target_kind: "repository" as const,
+      };
+    });
+  return candidates
+    .filter((item): item is RepositorySummary => item !== undefined)
+    .sort((a, b) => a.repository_alias.localeCompare(b.repository_alias));
+}
+
 function localSummary(context: PolicyContext, query: string): RepositorySummary | undefined {
   const normalized = query.trim().toLowerCase();
   if (context.serverMode === "controlled_readonly") {
     const canonicalAlias = context.repositoryAlias?.trim().toLowerCase();
     if (!canonicalAlias || canonicalAlias !== normalized) return undefined;
-    return { repository_alias: context.repositoryAlias!, status: "ACTIVE" };
+    return { repository_alias: context.repositoryAlias!, status: "ACTIVE", target_kind: "repository" };
   }
-  const root = context.roots.find(candidate => candidate.alias === candidate.alias.toLowerCase() && candidate.alias === normalized);
-  if (!root) return undefined;
-  // Deliberately expose only the configured alias. Logical IDs, remotes, HEAD,
-  // and Goal bindings are not locally authoritative and must not be synthesized.
-  return { repository_alias: root.alias, status: "ACTIVE" };
+  const summary = localRepositories(context).find(candidate => candidate.repository_alias.toLowerCase() === normalized || candidate.display_name?.toLowerCase() === normalized);
+  return summary;
 }
 
 async function summaries(context: PolicyContext): Promise<RepositorySummary[]> {
@@ -73,12 +102,12 @@ export function registerRepositorySelectionTools(server: McpServer, context: Pol
       inputSchema: listRepositoriesInputSchema,
       outputSchema,
     },
-    async () => {
+    async ({ source_scope }) => {
       let sourceAuthority: SourceAuthorityEnvelope = sourceAuthorityError(context, undefined);
       try {
-        sourceAuthority = sourceAuthorityFor(context, { legacyDiscovery: true });
+        sourceAuthority = sourceAuthorityFor(context, { requestedScope: source_scope, legacyDiscovery: source_scope === undefined });
         assertSourceAvailable(sourceAuthority);
-        const repositories = await summaries(context);
+        const repositories = source_scope === "LOCAL_ONLY" ? localRepositories(context) : await summaries(context);
         const output = { tool: "list_repositories" as const, repositories, selected_repository: null, errors: [], source_authority: sourceAuthority };
         return { content: [{ type: "text", text: JSON.stringify(output) }], structuredContent: output };
       } catch (error) {
@@ -116,7 +145,7 @@ export function registerRepositorySelectionTools(server: McpServer, context: Pol
           };
           return { content: [{ type: "text", text: JSON.stringify(output) }], structuredContent: output };
         }
-        const repositories = await summaries(context);
+        const repositories = source_scope === "LOCAL_ONLY" ? localRepositories(context) : await summaries(context);
         const normalized = query.trim().toLowerCase();
         const matches = repositories.filter(repository =>
           repository.repository_alias.toLowerCase() === normalized ||

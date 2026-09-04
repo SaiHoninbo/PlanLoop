@@ -13,6 +13,7 @@ DEFAULT_TUNNEL_URL="https://mcp.foodiebro.tech/mcp"
 HEALTH_URL="http://127.0.0.1:$MANAGED_RUNTIME_PORT/health"
 STATUS_URL="http://127.0.0.1:$MANAGED_RUNTIME_PORT/status"
 EXPECTED_SERVER_BINARY="$ROOT_DIR/dist/index.js"
+ROOT_MUTATION_SCRIPT="$ROOT_DIR/scripts/mutate-mcp-roots.mjs"
 
 ensure_config() {
   if [[ ! -f "$CONFIG_PATH" ]]; then
@@ -167,8 +168,31 @@ append_repo_mapping() {
     return 1
   fi
 
-  printf '%s=%s\n' "$alias_name" "$repo_path" >> "$CONFIG_PATH"
-  echo "已加入：$alias_name -> $repo_path"
+  local node_bin
+  node_bin="$(find_node_bin)"
+  local metadata_path="${MCP_PROJECT_TARGETS_FILE:-$(dirname "$CONFIG_PATH")/mcp-project-targets.json}"
+  local mutation_output
+  local mutation_status
+  set +e
+  mutation_output="$(MCP_ROOT_ALIAS="$alias_name" "$node_bin" "$ROOT_MUTATION_SCRIPT" add "$repo_path" "$CONFIG_PATH" "$metadata_path" 2>&1)"
+  mutation_status=$?
+  set -e
+  if [[ -n "$mutation_output" ]]; then
+    printf '%s\n' "$mutation_output"
+  fi
+  if [[ "$mutation_status" -eq 0 ]]; then
+    return 0
+  fi
+  if grep -Eq 'SAME_REPO_WORKTREE|SAME_LOGICAL_REPO' <<<"$mutation_output"; then
+    local confirmation
+    read -r -p "要建立第二個 ACTIVE checkout 嗎？輸入「確認第二個 ACTIVE」: " confirmation
+    confirmation="$(trim_line "$confirmation")"
+    if [[ "$confirmation" == "確認第二個 ACTIVE" ]]; then
+      MCP_ROOT_ALIAS="$alias_name" "$node_bin" "$ROOT_MUTATION_SCRIPT" add "$repo_path" "$CONFIG_PATH" "$metadata_path" --confirm-identity-duplicate
+      return $?
+    fi
+  fi
+  return "$mutation_status"
 }
 
 collect_alias_for_path() {
@@ -241,6 +265,24 @@ add_repo_manually() {
   add_repo_from_path "$repo_path"
 }
 
+# Discover direct children (and one bounded nested level) below a single
+# selected project folder. The parent is only a discovery boundary: it is
+# never written to mcp-roots.conf and therefore never becomes a read root.
+discover_and_import_repos() {
+  local parent_path
+  read -r -p "請輸入專案父資料夾（只設定一次）: " parent_path
+  parent_path="$(trim_line "$(strip_wrapping_quotes "$parent_path")")"
+  parent_path="$(expand_home_path "$parent_path")"
+  if [[ -z "$parent_path" || ! -d "$parent_path" ]]; then
+    echo "父資料夾不存在：$parent_path"
+    return 1
+  fi
+  local metadata_path="${MCP_PROJECT_TARGETS_FILE:-$(dirname "$CONFIG_PATH")/mcp-project-targets.json}"
+  local node_bin
+  node_bin="$(find_node_bin)"
+  "$node_bin" "$ROOT_DIR/scripts/discover-mcp-projects.mjs" "$parent_path" "$CONFIG_PATH" "$metadata_path"
+}
+
 remove_repo() {
   ensure_config
   load_roots
@@ -277,13 +319,9 @@ remove_repo() {
     fi
   fi
 
-  local temp_file
-  temp_file="$(mktemp)"
-  awk -v alias_name="$alias_name" 'index($0, alias_name "=") == 1 { next } { print }' "$CONFIG_PATH" > "$temp_file"
-  mv "$temp_file" "$CONFIG_PATH"
-
-  echo "已刪除 legacy local compatibility 設定：$alias_name"
-  echo "這不會撤銷或修改 public managed authority；請在 Desktop 重新宣告 Repo。"
+  local node_bin
+  node_bin="$(find_node_bin)"
+  "$node_bin" "$ROOT_MUTATION_SCRIPT" remove "$alias_name" "$CONFIG_PATH" "${MCP_PROJECT_TARGETS_FILE:-$(dirname "$CONFIG_PATH")/mcp-project-targets.json}"
 }
 
 remove_all_repos() {
@@ -310,23 +348,9 @@ remove_all_repos() {
     return 0
   fi
 
-  local removed_count="${#ROOT_ALIASES[@]}"
-  local temp_file
-  temp_file="$(mktemp)"
-  awk '
-    {
-      trimmed = $0
-      sub(/^[[:space:]]*/, "", trimmed)
-      sub(/[[:space:]]*$/, "", trimmed)
-      if (trimmed == "" || substr(trimmed, 1, 1) == "#") {
-        print $0
-      }
-    }
-  ' "$CONFIG_PATH" > "$temp_file"
-  mv "$temp_file" "$CONFIG_PATH"
-
-  echo "已清空 legacy local compatibility repo 清單，共移除 $removed_count 筆設定。"
-  echo "硬碟 Repo 與 Desktop／Cloud declaration 均未變更。"
+  local node_bin
+  node_bin="$(find_node_bin)"
+  "$node_bin" "$ROOT_MUTATION_SCRIPT" remove-all "$CONFIG_PATH" "${MCP_PROJECT_TARGETS_FILE:-$(dirname "$CONFIG_PATH")/mcp-project-targets.json}"
 }
 
 load_desktop_runtime_bridge() {
@@ -427,6 +451,19 @@ stop_server_only() {
 }
 
 open_config_in_editor() {
+  local metadata_path="${MCP_PROJECT_TARGETS_FILE:-$(dirname "$CONFIG_PATH")/mcp-project-targets.json}"
+  local node_bin
+  node_bin="$(find_node_bin)"
+  local sidecar_state
+  sidecar_state="$($node_bin --input-type=module -e 'const mod=await import(process.argv[1]); const result=mod.loadSidecar(process.argv[2]); process.stdout.write(result.state)' "$ROOT_DIR/scripts/mcp-root-materialization.mjs" "$metadata_path" 2>/dev/null || printf INVALID)"
+  if [[ "$sidecar_state" == "VALID" ]]; then
+    echo "mcp-project-targets.json 為 VALID；已停用直接編輯 mcp-roots.conf。請使用 Root Manager 的 atomic add/remove 或 Desktop declaration 流程。"
+    return 0
+  fi
+  if [[ "$sidecar_state" == "INVALID" ]]; then
+    echo "project target metadata sidecar invalid；拒絕直接編輯，請先修復 sidecar。" >&2
+    return 1
+  fi
   ensure_config
   open -a TextEdit "$CONFIG_PATH"
   echo "已用 TextEdit 打開設定檔。"
