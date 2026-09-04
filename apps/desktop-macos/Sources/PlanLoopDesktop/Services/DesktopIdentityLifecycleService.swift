@@ -372,6 +372,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
     private let oauthFactory: @MainActor (OAuthConfiguration) -> any DesktopOAuthAPI
     private let managedRuntimeStore: ManagedMCPRuntimeConfigurationStoring?
     private let lifecycleTraceFileChannel: LifecycleTraceFileChannel?
+    private let userInfoProbe: any OidcUserInfoCompatibilityProbing
     private let heartbeatIntervalNanoseconds: UInt64
     private let logger = Logger(subsystem: "com.planloop.desktop", category: "identity-lifecycle")
     private var lifecycleTask: Task<Void, Never>?
@@ -391,6 +392,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         },
         managedRuntimeStore: ManagedMCPRuntimeConfigurationStoring? = nil,
         lifecycleTraceFileChannel: LifecycleTraceFileChannel? = try? LifecycleTraceFileChannel(),
+        userInfoProbe: any OidcUserInfoCompatibilityProbing = OidcUserInfoCompatibilityProbe(),
         heartbeatIntervalNanoseconds: UInt64 = 30_000_000_000,
     ) {
         self.identity = identity
@@ -399,6 +401,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         self.oauthFactory = oauthFactory
         self.managedRuntimeStore = managedRuntimeStore
         self.lifecycleTraceFileChannel = lifecycleTraceFileChannel
+        self.userInfoProbe = userInfoProbe
         self.heartbeatIntervalNanoseconds = heartbeatIntervalNanoseconds
     }
 
@@ -528,6 +531,15 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         )
         trace("oauthAuthorization.completed")
         let accessToken = tokens.accessToken
+        trace("userinfoProbe.started")
+        let userInfoOutcome = await userInfoProbe.probe(provider: provider, accessToken: accessToken)
+        switch userInfoOutcome {
+        case .completed(let diagnostic):
+            trace("userinfoProbe.completed", detail: diagnostic.traceDetail)
+        case .failed(let failure):
+            trace("userinfoProbe.failed", detail: "failureClass=\(failure.rawValue)")
+        }
+        try Task.checkCancellation()
         let deviceId: String
         let idempotencyKey: String
         if let asyncIdentity = identity as? any AsyncDesktopDeviceIdentity {

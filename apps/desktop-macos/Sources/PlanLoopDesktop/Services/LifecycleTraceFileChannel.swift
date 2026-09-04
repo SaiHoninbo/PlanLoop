@@ -35,6 +35,9 @@ final class LifecycleTraceFileChannel: @unchecked Sendable {
         "oauthClient.created",
         "oauthAuthorization.started",
         "oauthAuthorization.completed",
+        "userinfoProbe.started",
+        "userinfoProbe.completed",
+        "userinfoProbe.failed",
         "lifecycle.failClosed",
     ]
 
