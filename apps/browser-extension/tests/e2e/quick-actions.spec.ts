@@ -1,4 +1,135 @@
 import { expect, test } from "./extension.fixture.js";
+import type { Page } from "@playwright/test";
+
+async function settleLayout(page: Page): Promise<void> {
+  await page.evaluate(() => new Promise<void>(resolve => {
+    requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+  }));
+}
+
+async function toolbarGeometry(page: Page): Promise<{
+  viewportWidth: number;
+  main: { left: number; right: number; width: number };
+  composer: { left: number; right: number; width: number };
+  toolbar: { left: number; right: number; width: number };
+}> {
+  return page.evaluate(() => {
+    const main = document.querySelector<HTMLElement>("main");
+    const composer = document.querySelector<HTMLElement>("textarea[aria-label='Message'], [contenteditable='true']");
+    const toolbar = document.querySelector<HTMLElement>("[data-planloop-quick-action-location='composer']");
+    if (!main || !composer || !toolbar) throw new Error("RWD geometry surface missing");
+    const rect = (element: HTMLElement) => {
+      const value = element.getBoundingClientRect();
+      return { left: value.left, right: value.right, width: value.width };
+    };
+    return { viewportWidth: document.documentElement.clientWidth, main: rect(main), composer: rect(composer), toolbar: rect(toolbar) };
+  });
+}
+
+test("expands the composer toolbar across the verified main bounds", async ({ loadFixture }) => {
+  const page = await loadFixture("long-300plus.html", "/c/quick-actions-rwd-wide");
+  await page.evaluate(() => {
+    const main = document.querySelector<HTMLElement>("main");
+    const composer = document.querySelector<HTMLElement>("textarea[aria-label='Message']");
+    const panel = main?.querySelector<HTMLElement>("[data-planloop-quick-action-location='composer']");
+    if (!main || !composer || !panel) throw new Error("RWD fixture surface missing");
+    main.style.width = "1200px";
+    main.style.margin = "0 auto";
+    const shell = document.createElement("div");
+    shell.style.cssText = "width:640px;margin:0 auto;overflow:visible";
+    main.insertBefore(shell, panel);
+    shell.append(panel, composer);
+    composer.style.display = "block";
+    composer.style.width = "100%";
+    composer.style.margin = "0";
+  });
+  await settleLayout(page);
+
+  const metrics = await toolbarGeometry(page);
+  const safeMargin = Math.min(32, Math.max(12, metrics.viewportWidth * 0.02));
+  expect(metrics.toolbar.width).toBeGreaterThan(metrics.composer.width);
+  expect(Math.abs(metrics.toolbar.left - (Math.max(0, metrics.main.left) + safeMargin))).toBeLessThan(2);
+  expect(metrics.toolbar.right).toBeLessThanOrEqual(Math.min(metrics.main.right, metrics.viewportWidth) - safeMargin + 2);
+});
+
+test("recomputes toolbar geometry after a viewport resize without translation oscillation", async ({ loadFixture }) => {
+  const page = await loadFixture("long-300plus.html", "/c/quick-actions-rwd-resize");
+  await page.evaluate(() => {
+    const main = document.querySelector<HTMLElement>("main");
+    const composer = document.querySelector<HTMLElement>("textarea[aria-label='Message']");
+    const panel = main?.querySelector<HTMLElement>("[data-planloop-quick-action-location='composer']");
+    if (!main || !composer || !panel) throw new Error("RWD fixture surface missing");
+    main.style.width = "1200px";
+    main.style.margin = "0 auto";
+    const shell = document.createElement("div");
+    shell.style.cssText = "width:640px;margin:0 auto;overflow:visible";
+    main.insertBefore(shell, panel);
+    shell.append(panel, composer);
+    composer.style.display = "block";
+    composer.style.width = "100%";
+    composer.style.margin = "0";
+  });
+  await settleLayout(page);
+  const before = await toolbarGeometry(page);
+
+  await page.setViewportSize({ width: 900, height: 900 });
+  await settleLayout(page);
+  const after = await toolbarGeometry(page);
+  await settleLayout(page);
+  const stable = await toolbarGeometry(page);
+  const safeMargin = Math.min(32, Math.max(12, after.viewportWidth * 0.02));
+
+  expect(after.toolbar.width).toBeLessThan(before.toolbar.width);
+  expect(Math.abs(after.toolbar.left - (Math.max(0, after.main.left) + safeMargin))).toBeLessThan(2);
+  expect(Math.abs(stable.toolbar.left - (Math.max(0, stable.main.left) + safeMargin))).toBeLessThan(1);
+  expect(Math.abs(after.toolbar.left - stable.toolbar.left)).toBeLessThan(1);
+  expect(Math.abs(after.toolbar.width - stable.toolbar.width)).toBeLessThan(1);
+  expect(after.toolbar.right).toBeLessThanOrEqual(Math.min(after.main.right, after.viewportWidth) - safeMargin + 2);
+});
+
+test("wraps narrow content-width actions and preserves the send control for long labels", async ({ extensionContext, loadFixture }) => {
+  const worker = extensionContext.serviceWorkers()[0] ?? await extensionContext.waitForEvent("serviceworker");
+  await worker.evaluate(async () => {
+    await chrome.storage.local.set({
+      safeCollapseEnabled: false,
+      quickActions: [{
+        id: "long-label",
+        label: "超長快捷鈕標籤".repeat(8),
+        prompt: "請保留這個測試提示",
+        enabled: true,
+        clickMode: "fill",
+      }],
+      quickActionToolbarCollapse: { reply: false, composer: false },
+    });
+  });
+  const page = await loadFixture("short.html", "/c/quick-actions-rwd-narrow");
+  await page.setViewportSize({ width: 360, height: 900 });
+  await settleLayout(page);
+
+  const result = await page.evaluate(() => {
+    const panel = document.querySelector<HTMLElement>("[data-planloop-quick-action-location='composer']");
+    const label = panel?.querySelector<HTMLElement>("[data-quick-action-main='true']");
+    const send = panel?.querySelector<HTMLElement>("[data-quick-action-mode='send']");
+    const groups = panel ? [...panel.querySelectorAll<HTMLElement>(".planloop-quick-action-group")] : [];
+    if (!panel || !label || !send) throw new Error("narrow RWD surface missing");
+    const tops = new Set(groups.map(group => Math.round(group.getBoundingClientRect().top)));
+    return {
+      viewportWidth: document.documentElement.clientWidth,
+      scrollWidth: document.documentElement.scrollWidth,
+      panelWidth: panel.getBoundingClientRect().width,
+      labelClientWidth: label.clientWidth,
+      labelScrollWidth: label.scrollWidth,
+      sendWidth: send.getBoundingClientRect().width,
+      rowCount: tops.size,
+    };
+  });
+
+  expect(result.panelWidth).toBeLessThanOrEqual(result.viewportWidth - 24 + 2);
+  expect(result.scrollWidth).toBeLessThanOrEqual(result.viewportWidth + 1);
+  expect(result.rowCount).toBeGreaterThan(1);
+  expect(result.labelScrollWidth).toBeGreaterThan(result.labelClientWidth);
+  expect(result.sendWidth).toBeGreaterThan(0);
+});
 
 test("renders only the input quick-action toolbar above the composer", async ({ loadFixture }) => {
   const page = await loadFixture("long-300plus.html", "/c/quick-actions");

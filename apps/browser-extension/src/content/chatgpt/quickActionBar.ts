@@ -1,6 +1,10 @@
 import type { QuickAction, QuickActionClickMode } from "../../shared/quickActions.js";
 import type { ClipboardContent, ClipboardDiagnosticsSink } from "./clipboardPayload.js";
 import { SELECTORS } from "./selectorContract.js";
+import {
+  calculateResponsiveToolbarBounds,
+  calculateToolbarTranslateX,
+} from "./responsiveToolbarGeometry.js";
 export type { ClipboardContent } from "./clipboardPayload.js";
 
 export const QUICK_ACTIONS_ATTRIBUTE = "data-planloop-quick-actions";
@@ -1943,6 +1947,62 @@ export function createQuickActionUi(
     )
     : null;
 
+  let toolbarLayoutFrame: number | null = null;
+  let toolbarLayoutFrameType: "raf" | "timeout" | null = null;
+  let toolbarGeometryObserver: ResizeObserver | null = null;
+  let appliedToolbarTranslateX = 0;
+  let toolbarLayoutDisposed = false;
+
+  const resetToolbarGeometry = (): void => {
+    composerToolbar?.style.removeProperty("width");
+    composerToolbar?.style.removeProperty("transform");
+    appliedToolbarTranslateX = 0;
+  };
+
+  const updateToolbarLayout = (): void => {
+    toolbarLayoutFrame = null;
+    toolbarLayoutFrameType = null;
+    if (toolbarLayoutDisposed) return;
+    if (!composerToolbar || !composerToolbar.isConnected || !composerAnchor || !root.contains(composerAnchor)) {
+      resetToolbarGeometry();
+      return;
+    }
+    const viewportWidth = document.documentElement.clientWidth;
+    const target = calculateResponsiveToolbarBounds(viewportWidth, root.getBoundingClientRect());
+    if (!target) {
+      resetToolbarGeometry();
+      return;
+    }
+
+    composerToolbar.style.width = `${target.width}px`;
+    const renderedRect = composerToolbar.getBoundingClientRect();
+    const nextTranslateX = calculateToolbarTranslateX(
+      target.left,
+      renderedRect.left,
+      appliedToolbarTranslateX,
+    );
+    if (nextTranslateX === null) {
+      resetToolbarGeometry();
+      return;
+    }
+    composerToolbar.style.transform = `translateX(${nextTranslateX}px)`;
+    appliedToolbarTranslateX = nextTranslateX;
+  };
+
+  const scheduleToolbarLayout = (): void => {
+    if (toolbarLayoutDisposed || !composerToolbar || toolbarLayoutFrame !== null) return;
+    const view = document.defaultView;
+    if (view?.requestAnimationFrame) {
+      toolbarLayoutFrameType = "raf";
+      toolbarLayoutFrame = view.requestAnimationFrame(updateToolbarLayout);
+    } else if (view) {
+      toolbarLayoutFrameType = "timeout";
+      toolbarLayoutFrame = view.setTimeout(updateToolbarLayout, 0);
+    } else {
+      updateToolbarLayout();
+    }
+  };
+
   const pin = document.createElement("button");
   pin.type = "button";
   pin.dataset.planloopOwned = "quick-actions";
@@ -1988,9 +2048,20 @@ export function createQuickActionUi(
 
   const handle: QuickActionUiHandle = {
     dispose: () => {
+      toolbarLayoutDisposed = true;
       composerToolbar?.remove();
       pin.remove();
       stopCompositionTracking();
+      toolbarGeometryObserver?.disconnect();
+      toolbarGeometryObserver = null;
+      if (toolbarLayoutFrame !== null) {
+        const view = document.defaultView;
+        if (toolbarLayoutFrameType === "raf") view?.cancelAnimationFrame(toolbarLayoutFrame);
+        else if (view) view.clearTimeout(toolbarLayoutFrame);
+        toolbarLayoutFrame = null;
+        toolbarLayoutFrameType = null;
+      }
+      resetToolbarGeometry();
       root.removeEventListener("pointerover", onPointerOver, true);
       root.removeEventListener("pointerout", onPointerOut, true);
       root.removeEventListener("focusin", onFocusIn, true);
@@ -2046,6 +2117,7 @@ export function createQuickActionUi(
     if (activeMessage && !hidden) recalculatePin();
   };
   const onResize = (): void => {
+    scheduleToolbarLayout();
     if (activeMessage && !hidden) recalculatePin();
   };
   const onVisibilityChange = (): void => {
@@ -2059,6 +2131,18 @@ export function createQuickActionUi(
   window.addEventListener("scroll", onScroll, true);
   window.addEventListener("resize", onResize, true);
   document.addEventListener("visibilitychange", onVisibilityChange, true);
+  // ResizeObserver intentionally watches only the verified root and composer
+  // anchor. The resize event covers viewport changes; position-only host shifts
+  // are not claimed here without a corresponding size change.
+  const ResizeObserverConstructor = document.defaultView?.ResizeObserver;
+  if (ResizeObserverConstructor && composerToolbar) {
+    toolbarGeometryObserver = new ResizeObserverConstructor(() => scheduleToolbarLayout());
+    toolbarGeometryObserver.observe(root);
+    if (composerAnchor && root.contains(composerAnchor) && composerAnchor !== root) {
+      toolbarGeometryObserver.observe(composerAnchor);
+    }
+  }
+  scheduleToolbarLayout();
   pin.addEventListener("click", () => {
     if (activeMessage && !pin.disabled) callbacks.onTogglePin(activeMessage);
   });

@@ -27,8 +27,12 @@
 
 [data-planloop-quick-actions="true"] {
   display: flex;
+  box-sizing: border-box;
+  flex: 0 0 auto;
   flex-wrap: wrap;
   align-items: center;
+  min-width: 0;
+  max-width: calc(100vw - 24px);
   column-gap: 7px;
   row-gap: 7px;
   margin: 12px 0 4px;
@@ -93,8 +97,11 @@
 .planloop-quick-action-group {
   position: relative;
   display: inline-flex;
+  flex: 0 1 auto;
   align-items: stretch;
   overflow: hidden;
+  min-width: 0;
+  max-width: 100%;
   z-index: 0;
   border: 0;
   border-radius: 999px;
@@ -147,19 +154,27 @@
 
 .planloop-quick-action-main {
   position: relative;
+  display: block;
+  box-sizing: border-box;
+  flex: 1 1 auto;
   z-index: 1;
+  min-width: 0;
+  max-width: 100%;
   padding: 7px 10px;
   border: 0;
   border-right: 1px solid color-mix(in srgb, CanvasText 11%, transparent);
   background: transparent;
   color: CanvasText !important;
-  min-width: 3.5em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   cursor: pointer !important;
   font-weight: 600;
 }
 
 .planloop-quick-action-mode {
   position: relative;
+  flex: 0 0 auto;
   z-index: 1;
   min-width: 25px;
   padding: 5px 5px;
