@@ -9,7 +9,7 @@ status: done
 scope:
   - Chrome MV3 static content script
   - ChatGPT 長對話安全折疊
-  - Restore All control
+  - Floating launcher collapsed-count badge and Restore All menu action
   - fail-open selector safety
   - benchmark 與 manual Chrome QA evidence
 ```
@@ -60,7 +60,7 @@ settings_surface: sidepanel_only
 
 目前實作範圍：
 
-- 浮動 logo 與 toolbar action 共用開啟／關閉 Side Panel 的 toggle 流程。
+- 浮動 logo 透過 launcher menu 提供面板動作；toolbar action 維持直接開啟／關閉 Side Panel 的 toggle 流程。
 - Chrome 原生關閉 Side Panel 後，同步更新 ChatGPT 頁面的浮動 logo 狀態。
 - ChatGPT 頁面只保留快捷鈕執行與區塊收合；快捷鈕管理集中在 Side Panel。
 - Side Panel 隱藏原始對話路徑，對話節點保留目前已掛載 DOM 的保守索引策略。
@@ -77,7 +77,6 @@ requires_separate_authorization: true
 - 首次使用說明
 - 更清楚的 local privacy copy
 - 已折疊訊息數量文案
-- Restore confirmation
 - 平穩、不驚嚇使用者的 fail-open copy
 - accessibility explanation
 - 預設不顯示的 optional diagnostics

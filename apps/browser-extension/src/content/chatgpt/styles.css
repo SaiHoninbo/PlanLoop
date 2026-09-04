@@ -8,35 +8,6 @@
   display: none !important;
 }
 
-[data-planloop-companion-restore-control-v1][hidden] {
-  position: fixed;
-  right: 16px;
-  bottom: 16px;
-  z-index: 2147483647;
-  display: block !important;
-  max-width: min(360px, calc(100vw - 32px));
-  padding: 12px;
-  border: 1px solid CanvasText;
-  border-radius: 10px;
-  background: Canvas;
-  color: CanvasText;
-  font: 14px system-ui, sans-serif;
-}
-
-[data-planloop-companion-restore-control-v1] p {
-  margin: 0 0 8px;
-  white-space: pre-line;
-}
-
-[data-planloop-companion-restore-control-v1] button {
-  padding: 6px 10px;
-  border: 1px solid CanvasText;
-  border-radius: 6px;
-  background: ButtonFace;
-  color: ButtonText;
-  cursor: pointer;
-}
-
 :root {
   --planloop-accent: #2563eb;
   --planloop-accent-soft: color-mix(in srgb, var(--planloop-accent) 14%, Canvas);
@@ -529,6 +500,26 @@
   mask-composite: exclude;
 }
 
+[data-planloop-floating-logo] .planloop-floating-logo__badge {
+  position: absolute;
+  z-index: 4;
+  top: -8px;
+  right: -10px;
+  min-width: 20px;
+  max-width: 54px;
+  padding: 3px 5px;
+  border: 2px solid Canvas;
+  border-radius: 999px;
+  background: #dc2626;
+  color: #fff;
+  font: 750 10px/1 Inter, ui-sans-serif, system-ui, sans-serif;
+  letter-spacing: -.01em;
+  text-align: center;
+  white-space: nowrap;
+  box-shadow: 0 3px 8px rgb(15 23 42 / 20%);
+  pointer-events: none;
+}
+
 [data-planloop-floating-logo]:hover,
 [data-planloop-floating-logo]:active {
   box-shadow: none;
@@ -539,6 +530,9 @@
 .planloop-floating-logo-menu { position: fixed; z-index: 2147483646; display: grid; gap: 4px; width: 178px; padding: 7px; border: 1px solid rgb(148 163 184 / 35%); border-radius: 12px; background: rgb(255 255 255 / 96%); box-shadow: 0 12px 30px rgb(15 23 42 / 20%); backdrop-filter: blur(12px); }
 .planloop-floating-logo-menu button { width: 100%; padding: 8px 9px; border: 0; border-radius: 8px; background: transparent; color: #172033; font: 700 12px/1.3 Inter, ui-sans-serif, system-ui, sans-serif; text-align: left; }
 .planloop-floating-logo-menu button:hover, .planloop-floating-logo-menu button:focus-visible { background: #eef2ff; color: #3730a3; outline: 0; }
+.planloop-floating-logo-menu__status { padding: 4px 9px 2px; color: #475569; font: 700 11px/1.3 Inter, ui-sans-serif, system-ui, sans-serif; }
+.planloop-floating-logo-menu [role="separator"] { height: 1px; margin: 3px 2px; background: rgb(148 163 184 / 35%); }
+.planloop-floating-logo-menu__hint { padding: 1px 9px 4px; color: #64748b; font: 500 10px/1.35 Inter, ui-sans-serif, system-ui, sans-serif; }
 
 [data-planloop-floating-logo]:hover .planloop-floating-logo__center,
 [data-planloop-floating-logo]:active .planloop-floating-logo__center {

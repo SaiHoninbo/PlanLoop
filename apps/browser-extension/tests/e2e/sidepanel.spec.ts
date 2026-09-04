@@ -31,19 +31,16 @@ test("supports keyboard tab navigation and keeps optional diagnostics closed", a
   await panel.close();
 });
 
-test("shows actual collapsed count and confirms restore without mutating on cancel", async ({ loadFixture }) => {
+test("shows actual collapsed count in the launcher and restores from its menu", async ({ loadFixture }) => {
   const page = await loadFixture("long-300plus.html", "/c/restore-confirmation");
   await expect(page.locator('[data-planloop-companion-collapsed-v1="true"]')).toHaveCount(300);
-  const control = page.locator("[data-planloop-companion-restore-control-v1]");
-  await expect(control).toContainText("300");
-  await control.getByRole("button", { name: "開啟恢復確認" }).click();
-  await expect(page.locator("[role='alertdialog']")).toBeVisible();
-  await page.getByRole("button", { name: "取消" }).click();
-  await expect(page.locator("[role='alertdialog']")).toHaveCount(0);
-  await expect(page.locator('[data-planloop-companion-collapsed-v1="true"]')).toHaveCount(300);
-  await control.getByRole("button", { name: "開啟恢復確認" }).click();
-  await page.getByRole("button", { name: "恢復全部" }).last().click();
+  const launcher = page.locator("[data-planloop-floating-logo]");
+  await expect(launcher.locator(".planloop-floating-logo__badge")).toHaveText("300");
+  await launcher.click();
+  await expect(page.getByRole("menu")).toContainText("已收起 300 則");
+  await page.getByRole("menuitem", { name: "恢復全部" }).click();
   await expect(page.locator('[data-planloop-companion-collapsed-v1="true"]')).toHaveCount(0);
+  await expect(launcher.locator(".planloop-floating-logo__badge")).toBeHidden();
 });
 
 test("loads the MV3 background runtime for Side Panel routing", async ({ extensionContext }) => {
@@ -852,22 +849,18 @@ test("renders one draggable floating logo and persists its position", async ({ l
   expect(Math.abs(restored!.x - after!.x) + Math.abs(restored!.y - after!.y)).toBeLessThan(8);
 });
 
-test("toggles the Side Panel from the floating logo", async ({ loadFixture }) => {
+test("opens the launcher menu and routes the Side Panel action", async ({ loadFixture }) => {
   const page = await loadFixture("short.html", "/c/sidepanel-toggle");
   const logo = page.locator("[data-planloop-floating-logo]");
 
   await expect(logo).toHaveAttribute("data-planloop-panel-open", "false");
   await logo.click();
-  await expect(logo).toHaveAttribute("data-planloop-panel-open", "true", { timeout: 5000 });
-  await logo.click();
-  await expect(logo).toHaveAttribute("data-planloop-panel-open", "false", { timeout: 5000 });
-  await logo.click();
+  await expect(page.getByRole("menu")).toBeVisible();
+  await expect(page.getByRole("menuitem", { name: "開啟 PlanLoop 面板" })).toBeVisible();
+  await page.getByRole("menuitem", { name: "開啟 PlanLoop 面板" }).click();
   await expect(logo).toHaveAttribute("data-planloop-panel-open", "true", { timeout: 5000 });
   await expect(logo).not.toHaveAttribute("aria-expanded", /./);
-  await expect(page.locator("#planloop-floating-tool-menu")).toHaveCount(0);
   await expect(page.locator("[role='menu'], [role='menuitem']")).toHaveCount(0);
-  await logo.click();
-  await expect(logo).toHaveAttribute("data-planloop-panel-open", "false", { timeout: 5000 });
 });
 
 test("targeted navigation reveals one collapsed message without restoring the session", async ({ extensionContext, loadFixture }) => {
@@ -884,7 +877,7 @@ test("targeted navigation reveals one collapsed message without restoring the se
   expect(response).toEqual({ ok: true });
   await expect(page.locator('[data-message-id="m0"]')).not.toHaveAttribute("data-planloop-companion-collapsed-v1", "true");
   await expect(page.locator('[data-planloop-companion-collapsed-v1="true"]')).toHaveCount(299);
-  await expect(page.locator('[data-planloop-companion-restore-control-v1]')).toHaveCount(1);
+  await expect(page.locator("[data-planloop-floating-logo] .planloop-floating-logo__badge")).toHaveText("299");
 });
 
 test("loads 300 plus conversation nodes and preserves node elements during active updates", async ({ extensionContext, loadFixture }) => {

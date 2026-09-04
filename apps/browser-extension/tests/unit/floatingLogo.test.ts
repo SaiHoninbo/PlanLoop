@@ -48,6 +48,33 @@ describe("floating logo direct Side Panel entry", () => {
     expect(button.title).toBe("開啟 PlanLoop 對話面板");
   });
 
+  it("shows a collapsed-count badge and passes the current count to the menu owner", () => {
+    dom = new JSDOM("<!doctype html><body></body>", { pretendToBeVisual: true, url: "https://chatgpt.com/c/test" });
+    const onMenu = vi.fn(({ menu }: { menu: HTMLElement; collapsedCount: number }) => {
+      const restore = dom!.window.document.createElement("button");
+      restore.type = "button";
+      restore.textContent = "恢復全部";
+      menu.append(restore);
+    });
+    const handle = createFloatingLogo(dom.window.document, { onOpen: vi.fn(), onMenu });
+    const button = handle!.element;
+    const badge = button.querySelector<HTMLElement>('[data-planloop-collapsed-count="true"]')!;
+
+    expect(badge.hidden).toBe(true);
+    handle!.setCollapsedCount(206);
+    expect(button.dataset.planloopCollapsedCount).toBe("206");
+    expect(badge.hidden).toBe(false);
+    expect(badge.textContent).toBe("206");
+    button.click();
+    expect(onMenu).toHaveBeenCalledWith(expect.objectContaining({ collapsedCount: 206 }));
+    expect(dom.window.document.querySelector("[role='menu'] button")?.textContent).toBe("恢復全部");
+
+    handle!.setCollapsedCount(0);
+    expect(badge.hidden).toBe(true);
+    handle!.closeMenu();
+    expect(dom.window.document.querySelector("[role='menu']")).toBeNull();
+  });
+
   it("uses cumulative pointer distance and suppresses the post-drag open", () => {
     dom = new JSDOM("<!doctype html><body></body>", { pretendToBeVisual: true, url: "https://chatgpt.com/c/test" });
     const onOpen = vi.fn();

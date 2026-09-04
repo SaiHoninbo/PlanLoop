@@ -6,7 +6,6 @@ import { ConversationScanCache } from "./conversationScanCache.js";
 import { collapseMessages, type CollapseSession } from "./safeCollapse.js";
 import { ConversationLifecycle } from "./conversationLifecycle.js";
 import { clearOptionalDiagnosticMarkerDetails, setDiagnosticMarker } from "./diagnosticMarker.js";
-import { updateRestoreControlCount } from "./restoreControl.js";
 import { buildConversationNavigationIndex, type ConversationNavigationIndex } from "./navigationIndex.js";
 import { createConversationRail, type ConversationRailHandle } from "./conversationRail.js";
 import { createFloatingLogo, type FloatingLogoHandle, type FloatingLogoMenuContext } from "./floatingLogo.js";
@@ -573,7 +572,50 @@ function showFailOpenStatus(): void {
   showTransientStatus("PlanLoop 暫時無法確認 ChatGPT 對話結構，因此沒有隱藏任何內容。你仍可正常使用 ChatGPT；稍後重新整理即可再試。");
 }
 
-function populateFloatingLogoMenu({ menu, close }: FloatingLogoMenuContext): void {
+function populateFloatingLogoMenu({ menu, close, collapsedCount }: FloatingLogoMenuContext): void {
+  const restoreSession = session;
+  if (collapsedCount > 0 && restoreSession?.isActive()) {
+    const status = document.createElement("div");
+    status.className = "planloop-floating-logo-menu__status";
+    status.dataset.planloopOwned = "floating-logo-restore-status";
+    status.setAttribute("role", "none");
+    status.textContent = `已收起 ${collapsedCount} 則`;
+    const restore = document.createElement("button");
+    restore.type = "button";
+    restore.setAttribute("role", "menuitem");
+    restore.dataset.planloopOwned = "floating-logo-restore";
+    restore.dataset.planloopRestoreAction = "all";
+    restore.textContent = "恢復全部";
+    restore.addEventListener("click", () => {
+      close();
+      if (restoreSession !== session || !restoreSession.isActive()) return;
+      if (!hasReadyFloatingLogo()) {
+        // A stale menu can outlive a detached launcher. Restore the content
+        // before rebuilding the presentation so an unavailable action never
+        // leaves the conversation hidden without a recovery target.
+        restoreSession.restore();
+        session = null;
+        setFloatingCollapsedCount(0);
+        void ensureFloatingLogo();
+        markState("FAIL_OPEN_NO_SAFE_FOCUS_TARGET");
+        return;
+      }
+      floatingLogo?.element.focus();
+      restoreSession.restore();
+      floatingLogo?.setCollapsedCount(restoreSession.collapsedCount);
+    });
+    menu.append(status, restore);
+    const separator = document.createElement("div");
+    separator.dataset.planloopOwned = "floating-logo-restore-separator";
+    separator.setAttribute("role", "separator");
+    menu.append(separator);
+    const hint = document.createElement("div");
+    hint.className = "planloop-floating-logo-menu__hint";
+    hint.dataset.planloopOwned = "floating-logo-restore-hint";
+    hint.setAttribute("role", "none");
+    hint.textContent = "搜尋、列印或匯出前請先恢復";
+    menu.append(hint);
+  }
   const actions: Array<{ label: string; message: RuntimeMessage }> = [
     { label: "開啟 PlanLoop 面板", message: { type: "OPEN_SIDE_PANEL_REQUEST", action: "panel" } },
     // Discussion mutations remain panel-owned.  The action discriminator lets
@@ -595,11 +637,34 @@ function populateFloatingLogoMenu({ menu, close }: FloatingLogoMenuContext): voi
   }
 }
 
-function updateVisibleRestoreCount(): void {
-  updateRestoreControlCount(
-    document,
-    document.querySelectorAll(`[${COLLAPSED_ATTRIBUTE}="true"]`).length,
-  );
+function setFloatingCollapsedCount(count: number): void {
+  floatingLogo?.setCollapsedCount(count);
+}
+
+function disposeCollapseSession(restoreContent = false): void {
+  const current = session;
+  current?.dispose();
+  if (restoreContent && current) {
+    // `dispose()` intentionally keeps detached roots collapsed. When the
+    // current page is still live (settings, route, or visibility teardown),
+    // remove only our reversible marker so disabling the feature cannot leave
+    // ChatGPT content hidden without a restore surface.
+    for (const message of current.collapsed) {
+      message.element.removeAttribute(COLLAPSED_ATTRIBUTE);
+      message.collapsed = false;
+    }
+  }
+  session = null;
+  floatingLogo?.closeMenu();
+  setFloatingCollapsedCount(0);
+}
+
+function hasReadyFloatingLogo(): boolean {
+  const element = floatingLogo?.element;
+  return Boolean(element?.isConnected
+    && document.body?.contains(element)
+    && !element.disabled
+    && element.getAttribute("aria-disabled") !== "true");
 }
 
 function runtimeEnabled(): boolean {
@@ -840,10 +905,17 @@ function scheduleNavigationRefresh(): void {
   }, NAVIGATION_REFRESH_INTERVAL_MS);
 }
 
-function ensureFloatingLogo(): void {
-  if (typeof chrome === "undefined") return;
-  if (floatingLogo && floatingLogo.element.isConnected) return;
-  if (floatingLogoEnsurePromise) return;
+function ensureFloatingLogo(): Promise<void> {
+  if (typeof chrome === "undefined") return Promise.resolve();
+  if (floatingLogo && hasReadyFloatingLogo()) {
+    setFloatingCollapsedCount(session?.isActive() ? session.collapsedCount : 0);
+    return Promise.resolve();
+  }
+  if (floatingLogo) {
+    floatingLogo.destroy();
+    floatingLogo = null;
+  }
+  if (floatingLogoEnsurePromise) return floatingLogoEnsurePromise;
 
   floatingLogoEnsurePromise = (async () => {
     try {
@@ -858,13 +930,17 @@ function ensureFloatingLogo(): void {
           new Promise<void>(resolve => setTimeout(resolve, 2000)),
         ]);
       }
-      if (floatingLogo && floatingLogo.element.isConnected) return;
-      if (floatingLogo && !floatingLogo.element.isConnected) {
-        floatingLogo.destroy();
-        floatingLogo = null;
-      }
       const existingLogo = document.querySelector<HTMLElement>("[data-planloop-floating-logo]");
-      if (existingLogo?.isConnected) return;
+      if (existingLogo?.isConnected) {
+        // A BFCache/extension-reload can leave an orphaned launcher DOM node
+        // without its in-memory handle. Reclaim only nodes carrying our
+        // ownership marker; never remove page-owned lookalikes.
+        if (existingLogo.dataset.planloopOwned !== "floating-logo") return;
+        existingLogo.remove();
+      }
+      for (const menu of document.querySelectorAll<HTMLElement>('[data-planloop-owned="floating-logo-menu"]')) {
+        menu.remove();
+      }
       const storage = chrome.storage?.local ? {
         read: async () => {
           try {
@@ -894,12 +970,15 @@ function ensureFloatingLogo(): void {
         },
         onMenu: populateFloatingLogoMenu,
       });
+      setFloatingCollapsedCount(session?.isActive() ? session.collapsedCount : 0);
     } catch {
       // The content page may still be alive while its extension context is gone.
     } finally {
       floatingLogoEnsurePromise = null;
+      if (hasReadyFloatingLogo()) schedule();
     }
   })();
+  return floatingLogoEnsurePromise;
 }
 
 export function executeQuickAction(
@@ -1115,14 +1194,14 @@ function reconcile(): void {
     const rootChanged = activeConversationRoot !== health.root;
     const conversationChanged = activeConversationIdentityKey !== null && activeConversationIdentityKey !== identityKey;
     if (rootChanged) {
-      session?.dispose();
-      session = null;
+      floatingLogo?.closeMenu();
+      disposeCollapseSession(true);
       conversationScanCache.invalidateAll();
       setConversationObserver(health.root);
     }
     if (conversationChanged) {
-      session?.dispose();
-      session = null;
+      floatingLogo?.closeMenu();
+      disposeCollapseSession(true);
       conversationScanCache.invalidateAll();
     }
     activeConversationIdentityKey = identityKey;
@@ -1131,21 +1210,35 @@ function reconcile(): void {
     publishNavigationSnapshot(conversationChanged || rootChanged, health);
     renderQuickActionUi(health.root, health.messages, streaming);
     if (!extensionSettings.safeCollapseEnabled) {
-      session?.dispose();
-      session = null;
+      disposeCollapseSession(true);
       markState("ACTIVE");
       closeBootstrap();
       return;
     }
     if (lifecycle.isRestoreLatched(identity)) {
+      setFloatingCollapsedCount(0);
       closeBootstrap();
       return;
     }
-    if (session?.controls.some(control => control.host.isConnected)) {
-      updateVisibleRestoreCount();
+    if (session?.isActive()) {
+      if (!hasReadyFloatingLogo()) {
+        // Never leave a live collapse session without a reachable restore
+        // target. Restore immediately and keep the conversation fail-open
+        // while the launcher is rebuilt.
+        session.restore();
+        session = null;
+        floatingLogo?.closeMenu();
+        setFloatingCollapsedCount(0);
+        void ensureFloatingLogo();
+        markState("FAIL_OPEN_NO_SAFE_FOCUS_TARGET");
+        closeBootstrap();
+        return;
+      }
+      setFloatingCollapsedCount(session.collapsedCount);
       closeBootstrap();
       return;
     }
+    if (session && !session.isActive()) setFloatingCollapsedCount(0);
     session = null;
     const index = conversationScanCache.get(health.root, health.messages, { assumeCurrentStructure: true });
     if (!index.ok) {
@@ -1161,17 +1254,33 @@ function reconcile(): void {
       currentPinnedMessageIds(),
     );
     if (targets.length === 0) {
+      setFloatingCollapsedCount(0);
       markState("ACTIVE");
+      closeBootstrap();
+      return;
+    }
+    const launcher = floatingLogo;
+    if (!launcher || !hasReadyFloatingLogo()) {
+      // ensureFloatingLogo() is asynchronous (PANEL_PREPARE can take up to
+      // two seconds). Keep all messages visible until the launcher is live.
+      setFloatingCollapsedCount(0);
+      void ensureFloatingLogo();
+      markState("FAIL_OPEN_NO_SAFE_FOCUS_TARGET");
       closeBootstrap();
       return;
     }
     closeBootstrap();
     if (benchmarkRun?.condition === "retained_40_current_strategy") benchmarkRun.recorder.startPhase("initial_collapse");
-    session = collapseMessages(document, targets, () => {
-      lifecycle.latchRestore(identity);
-      markState("RESTORED");
+    session = collapseMessages(document, targets, {
+      focusTarget: launcher.element,
+      onCollapsedCountChanged: setFloatingCollapsedCount,
+      onRestored: () => {
+        lifecycle.latchRestore(identity);
+        setFloatingCollapsedCount(0);
+        markState("RESTORED");
+      },
     });
-    updateVisibleRestoreCount();
+    setFloatingCollapsedCount(session?.collapsedCount ?? 0);
     if (benchmarkRun?.condition === "retained_40_current_strategy") benchmarkRun.recorder.endPhase("initial_collapse");
     if (!session) showFailOpenStatus();
     markState(session ? "ACTIVE" : "FAIL_OPEN_NO_SAFE_FOCUS_TARGET");
@@ -1293,8 +1402,8 @@ function connect(): void {
     // deferring reconciliation until ChatGPT becomes quiet.
     const nextRoot = document.querySelector<HTMLElement>(SELECTORS.conversationRoot);
     if (nextRoot !== activeConversationRoot) {
-      session?.dispose();
-      session = null;
+      floatingLogo?.closeMenu();
+      disposeCollapseSession(true);
       setConversationObserver(nextRoot);
     }
     scheduleNavigationRefresh();
@@ -1304,6 +1413,8 @@ function connect(): void {
   rootDiscoveryObserver.observe(discoveryTarget, { childList: true });
   setConversationObserver(document.querySelector<HTMLElement>(SELECTORS.conversationRoot));
   routeObserverCleanup = createRouteObserver(window, () => {
+    floatingLogo?.closeMenu();
+    disposeCollapseSession(true);
     ensureFloatingLogo();
     scheduleNavigationRefresh();
     schedule();
@@ -1314,6 +1425,7 @@ function connect(): void {
 
 function disconnect(): void {
   setPanelLifecycleState("UNKNOWN");
+  floatingLogo?.closeMenu();
   observer?.disconnect();
   observer = null;
   rootDiscoveryObserver?.disconnect();
@@ -1364,7 +1476,7 @@ function navigateToMessage(messageId: string): boolean {
     if (!session) return false;
     const reveal = session?.revealMessageForNavigation(messageId);
     if (reveal !== "REVEALED" && reveal !== "NOT_COLLAPSED") return false;
-    updateVisibleRestoreCount();
+    setFloatingCollapsedCount(session.collapsedCount);
   }
   requestAnimationFrame(() => target.scrollIntoView({
     behavior: window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
@@ -1646,7 +1758,7 @@ window.addEventListener("scroll", () => {
 
 document.addEventListener("click", event => {
   if (!benchmarkRun?.awaitingRestore || benchmarkRun.emitted) return;
-  const restoreClick = event.composedPath().some(node => node instanceof HTMLElement && node.dataset.planloopOwned === "restore-control");
+  const restoreClick = event.composedPath().some(node => node instanceof HTMLElement && node.dataset.planloopOwned === "floating-logo-restore");
   if (!restoreClick) return;
   benchmarkRun.recorder.startPhase("restore");
   requestAnimationFrame(() => {
@@ -1672,6 +1784,7 @@ window.addEventListener("pagehide", event => {
   if (!event.persisted) {
     session?.restore();
     session = null;
+    setFloatingCollapsedCount(0);
   }
 });
 
@@ -1689,8 +1802,7 @@ if (typeof chrome !== "undefined" && chrome.storage?.onChanged) {
     void loadExtensionSettings().then(() => {
     installClipboardDiagnostics(extensionSettings.diagnosticsEnabled);
     if (!runtimeEnabled()) {
-      session?.dispose();
-      session = null;
+      disposeCollapseSession(true);
       disconnect();
       return;
       }

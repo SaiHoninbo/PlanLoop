@@ -15,12 +15,15 @@ export interface FloatingLogoStorage {
 export interface FloatingLogoHandle {
   element: HTMLButtonElement;
   setPanelOpen(open: boolean): void;
+  setCollapsedCount(count: number): void;
+  closeMenu(): void;
   destroy(): void;
 }
 
 export interface FloatingLogoMenuContext {
   menu: HTMLElement;
   close: () => void;
+  collapsedCount: number;
 }
 
 const LOGO_SELECTOR = "[data-planloop-floating-logo]";
@@ -90,6 +93,7 @@ export function createFloatingLogo(
   let menu: HTMLElement | null = null;
   let menuEscape: ((event: KeyboardEvent) => void) | null = null;
   let menuOutside: ((event: MouseEvent) => void) | null = null;
+  let collapsedCount = 0;
 
   const setPanelOpen = (open: boolean): void => {
     button.dataset.planloopPanelOpen = String(open);
@@ -105,7 +109,21 @@ export function createFloatingLogo(
   const pressBackground = `url("${floatingLogoPressUrl}")`;
   center.style.backgroundImage = `url("${floatingLogoLogoUrl}")`;
   icon.style.backgroundImage = idleBackground;
-  button.append(icon, center);
+  const badge = document.createElement("span");
+  badge.className = "planloop-floating-logo__badge";
+  badge.dataset.planloopCollapsedCount = "true";
+  badge.setAttribute("aria-hidden", "true");
+  badge.hidden = true;
+  button.append(icon, center, badge);
+
+  const setCollapsedCount = (count: number): void => {
+    const nextCount = Number.isFinite(count) ? Math.max(0, Math.floor(count)) : 0;
+    if (nextCount !== collapsedCount && menu) closeMenu();
+    collapsedCount = nextCount;
+    badge.textContent = String(collapsedCount);
+    badge.hidden = collapsedCount === 0;
+    button.dataset.planloopCollapsedCount = String(collapsedCount);
+  };
 
   const clearPressFeedback = (): void => {
     if (pressAssetTimer !== undefined) {
@@ -187,6 +205,15 @@ export function createFloatingLogo(
     end();
   };
 
+  const closeMenu = (): void => {
+    menu?.remove();
+    menu = null;
+    if (menuEscape) document.removeEventListener("keydown", menuEscape, true);
+    if (menuOutside) document.removeEventListener("mousedown", menuOutside, true);
+    menuEscape = null;
+    menuOutside = null;
+  };
+
   const click = (): void => {
     if (suppressClick) {
       suppressClick = false;
@@ -197,25 +224,16 @@ export function createFloatingLogo(
       return;
     }
     if (menu) {
-      menu.remove();
-      menu = null;
+      closeMenu();
       return;
     }
     menu = document.createElement("div");
     menu.className = "planloop-floating-logo-menu";
     menu.dataset.planloopOwned = "floating-logo-menu";
     menu.setAttribute("role", "menu");
-    const close = (): void => {
-      menu?.remove();
-      menu = null;
-      if (menuEscape) document.removeEventListener("keydown", menuEscape, true);
-      if (menuOutside) document.removeEventListener("mousedown", menuOutside, true);
-      menuEscape = null;
-      menuOutside = null;
-    };
-    menuEscape = event => { if (event.key === "Escape") close(); };
+    menuEscape = event => { if (event.key === "Escape") closeMenu(); };
     menuOutside = event => {
-      if (menu && !menu.contains(event.target as Node) && event.target !== button) close();
+      if (menu && !menu.contains(event.target as Node) && event.target !== button) closeMenu();
     };
     document.addEventListener("keydown", menuEscape, true);
     document.addEventListener("mousedown", menuOutside, true);
@@ -223,7 +241,7 @@ export function createFloatingLogo(
     const rect = button.getBoundingClientRect();
     menu.style.left = `${Math.max(8, rect.left - 180)}px`;
     menu.style.top = `${Math.max(8, rect.top - 8)}px`;
-    options.onMenu({ menu, close });
+    options.onMenu({ menu, close: closeMenu, collapsedCount });
     menu.querySelector<HTMLElement>("button")?.focus();
   };
 
@@ -234,6 +252,7 @@ export function createFloatingLogo(
   button.addEventListener("click", click);
 
   setPanelOpen(false);
+  setCollapsedCount(0);
   document.body.append(button);
 
   void options.storage?.read().then(position => {
@@ -243,13 +262,10 @@ export function createFloatingLogo(
   return {
     element: button,
     setPanelOpen,
+    setCollapsedCount,
+    closeMenu,
     destroy: () => {
-      if (menu) {
-        menu.remove();
-        menu = null;
-      }
-      if (menuEscape) document.removeEventListener("keydown", menuEscape, true);
-      if (menuOutside) document.removeEventListener("mousedown", menuOutside, true);
+      closeMenu();
       clearPressFeedback();
       if (pointerId >= 0) button.releasePointerCapture?.(pointerId);
       button.remove();

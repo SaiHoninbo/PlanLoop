@@ -11,8 +11,8 @@ For an explicitly requested visual E2E check, use `PLANLOOP_E2E_VISIBLE=1 npm ru
 Required checks:
 
 - Load the unpacked production `dist/` build in system Google Chrome.
-- Confirm long conversation collapse and Restore All.
-- Confirm Restore All prevents same-conversation recollapse.
+- Confirm long conversation collapse shows the collapsed count badge on the floating launcher; no fixed Restore card is present.
+- Open the launcher menu, choose Restore All, and confirm it prevents same-conversation recollapse and clears the badge.
 - Confirm both Quick Actions toolbars appear: below the latest completed assistant reply and above the composer.
 - Confirm the input Quick Actions toolbar collapses and retains its state after reload; no reply toolbar should appear under assistant replies.
 - Confirm each action can switch between `↵` insert-at-caret and `➤` insert-and-send, and that the choice persists per action.
@@ -23,7 +23,7 @@ Required checks:
 - Append an empty message shell and fill its text after a short delay; confirm the node first appears and its preview updates without refreshing the panel.
 - Confirm template application de-duplicates by action ID and never exceeds 24 actions.
 - Confirm selection, focus, composer, copy, code block, citation, and streaming behavior remain usable.
-- Confirm same-page extension disable or reload restores host content visibility and leaves no visible dead restore control.
+- Confirm same-page extension disable or reload restores host content visibility and leaves no visible dead restore surface.
 - Do not preserve conversation IDs, cookies, account identifiers, or unredacted conversation screenshots in evidence.
 
 ## Native Rail Lite

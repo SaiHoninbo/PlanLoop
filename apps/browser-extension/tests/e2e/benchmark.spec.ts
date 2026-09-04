@@ -316,7 +316,8 @@ async function trial({
   await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => resolve())));
   await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
   if (condition === "retained_40_current_strategy") {
-    await page.getByRole("button", { name: "恢復全部" }).click();
+    await page.locator("[data-planloop-floating-logo]").click();
+    await page.getByRole("menuitem", { name: "恢復全部" }).click();
     await expect(page.locator('[data-planloop-companion-collapsed-v1="true"]')).toHaveCount(0);
   }
   await expect.poll(() => payloads.length, { timeout: 5_000 }).toBe(1);

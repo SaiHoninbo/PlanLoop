@@ -41,6 +41,9 @@ if (Object.values(nativeRailLiteMarkers).some((present) => !present)) {
 }
 if (/^\s*(?:import|export)\b/mu.test(js)) throw new Error("Content script must be a self-contained classic bundle");
 if (/\b(?:eval|Function)\s*\(|import\s*\(\s*["']https?:|https?:\/\/(?!chatgpt\.com)/u.test(js)) throw new Error("Remote code or unexpected endpoint detected");
+if (js.includes("data-planloop-companion-restore-control-v1") || js.includes("檢視後恢復")) {
+  throw new Error("Removed restore card surface leaked into production bundle");
+}
 const benchmarkMarkNames = ["planloop:g2m:v1", "planloop:observer", "planloop:collapse", "planloop:restore"];
 if (benchmarkMarkNames.some(markName => js.includes(markName))) throw new Error("Benchmark instrumentation leaked into production bundle");
 console.log(JSON.stringify({

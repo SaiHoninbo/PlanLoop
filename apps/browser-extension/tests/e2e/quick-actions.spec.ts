@@ -261,7 +261,8 @@ test("inserts and sends once with the direct ↵ control", async ({ loadFixture 
 
 test("saves an assistant reply for later viewing with one floating control", async ({ loadFixture }) => {
   const page = await loadFixture("long-300plus.html", "/c/quick-actions-pin");
-  await page.getByRole("button", { name: "恢復全部" }).click();
+  await page.locator("[data-planloop-floating-logo]").click();
+  await page.getByRole("menuitem", { name: "恢復全部" }).click();
   await expect(page.locator('[data-planloop-companion-collapsed-v1="true"]')).toHaveCount(0);
 
   const message = page.locator("[data-message-author-role='assistant']").first();
@@ -275,7 +276,8 @@ test("saves an assistant reply for later viewing with one floating control", asy
 
 test("hides the pin control when an assistant has no stable message id", async ({ loadFixture }) => {
   const page = await loadFixture("long-300plus.html", "/c/quick-actions-pin-invalid");
-  await page.getByRole("button", { name: "恢復全部" }).click();
+  await page.locator("[data-planloop-floating-logo]").click();
+  await page.getByRole("menuitem", { name: "恢復全部" }).click();
   const message = page.locator("[data-message-author-role='assistant']").first();
   await message.evaluate(element => element.removeAttribute("data-message-id"));
   await message.hover();

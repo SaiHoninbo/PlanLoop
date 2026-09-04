@@ -2,7 +2,7 @@
 
 PlanLoop Extension 是一個 Chrome-first 的 Manifest V3 擴充功能，用來改善 ChatGPT 長對話的使用體驗。
 
-目前版本為 1.0.1：在 Gate 2 safe-collapse、Quick Actions 與本機收藏之上，提供 Chrome Side Panel 對話導航、浮動 logo／toolbar 雙入口 toggle、分頁隔離 snapshot，以及安全的圖片剪貼簿 MIME fallback 與診斷能力。
+目前版本為 1.0.1：在 Gate 2 safe-collapse、Quick Actions 與本機收藏之上，提供 Chrome Side Panel 對話導航、浮動 logo launcher menu／toolbar action、分頁隔離 snapshot，以及安全的圖片剪貼簿 MIME fallback 與診斷能力。
 
 ## 目前狀態
 
@@ -25,7 +25,7 @@ release_1_0_1:
 - 目前只支援 ChatGPT。
 - 使用 Manifest V3 content script、service worker、toolbar action 與 tab-specific Side Panel。
 - Side Panel 顯示目前已掛載的「我」與「GPT」節點、最多 10 筆 GPT 收藏、最早／最新跳轉，並以「對話／效能設定／快速鈕」頁籤集中所有設定。
-- ChatGPT 頁面提供可拖曳且持久化位置的 PlanLoop 浮動 logo；浮動 logo 與 ChatGPT toolbar action 都以第一次點擊開啟、第二次點擊關閉目前分頁的 Side Panel。
+- ChatGPT 頁面提供可拖曳且持久化位置的 PlanLoop 浮動 logo；點擊 logo 會開啟包含 collapsed-count／Restore All 與 Side Panel actions 的 launcher menu，ChatGPT toolbar action 仍可直接切換目前分頁的 Side Panel。
 - 不使用 telemetry、connector 或 ChatGPT private API；資料只儲存在本機 `chrome.storage.local`。
 - 不刪除、不替換、不重新掛載、不重新排序 ChatGPT-owned message nodes。
 - 快速鈕與釘選控制都是 extension-owned UI；快速鈕只處理最新已完成助手回覆，並在輸入框上方提供插入入口。
@@ -72,7 +72,7 @@ npm run benchmark
 4. 選擇「Load unpacked」。
 5. 選擇產生出的 `dist/` 目錄。
 
-Chrome toolbar action 或 ChatGPT 頁面的浮動 logo 可切換目前分頁專屬的 Side Panel：第一次點擊開啟，第二次點擊關閉；若使用原生關閉按鈕，浮動 logo 也會同步恢復未開啟狀態。
+Chrome toolbar action 可直接切換目前分頁專屬的 Side Panel；ChatGPT 頁面的浮動 logo 會先開啟 launcher menu，再由「開啟 PlanLoop 面板」執行面板動作。若使用原生關閉按鈕，浮動 logo 也會同步恢復未開啟狀態。
 
 「對話」頁籤的節點數代表 ChatGPT 目前已掛載且被辨識的 DOM 節點，不會強制捲動載入完整歷史。ChatGPT 頁面重新整理時，Side Panel 會先清除舊節點並在新的 Content runtime ready 後重新同步，避免保留已失效的節點。
 
