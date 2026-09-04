@@ -157,14 +157,24 @@ struct DetailView: View {
             VStack(alignment: .leading, spacing: 20) {
                 HStack(alignment: .firstTextBaseline) {
                     VStack(alignment: .leading, spacing: 5) {
-                        Text("本機 Repo authority")
+                        Text("PlanLoop")
                             .font(.largeTitle.bold())
-                        Text("Desktop 宣告 Repo 並產生受 Cloud 驗證的本機 authority；public runtime 與 tunnel cutover 由獨立操作管理。")
+                        Text("你的本機開發入口")
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
-                    readinessBadge
+                    Label(store.productReadiness.title, systemImage: store.productReadiness.systemImage)
+                        .foregroundStyle(readinessTint)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(.regularMaterial, in: Capsule())
                 }
+
+                ProductReadinessCard(
+                    snapshot: store.productReadiness,
+                    primaryAction: store.performPrimaryReadinessAction,
+                    openDetails: { store.notice = "進階狀態與診斷保留在下方，供需要時檢查。" },
+                )
 
                 HStack(alignment: .top, spacing: 16) {
                     RuntimeCard(snapshot: store.runtimeService.snapshot)
@@ -199,18 +209,62 @@ struct DetailView: View {
             .padding(28)
         }
         .background(.windowBackground)
+        .onAppear { store.refreshProductReadiness() }
     }
 
-    private var readinessBadge: some View {
-        let ready = store.runtimeService.snapshot.protocolReady && store.tunnelService.snapshot.state == .connected
-        return Label(
-            ready ? "MCP 可用" : "尚未 Ready",
-            systemImage: ready ? "checkmark.seal.fill" : "exclamationmark.triangle",
-        )
-        .foregroundStyle(ready ? .green : .orange)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(.regularMaterial, in: Capsule())
+    private var readinessTint: Color {
+        switch store.productReadiness.state {
+        case .ready: return .green
+        case .starting: return .orange
+        case .degraded: return .red
+        default: return .secondary
+        }
+    }
+}
+
+private struct ProductReadinessCard: View {
+    let snapshot: DesktopProductReadinessSnapshot
+    let primaryAction: () -> Void
+    let openDetails: () -> Void
+
+    var body: some View {
+        StatusCard(title: snapshot.title, systemImage: snapshot.systemImage) {
+            Text(snapshot.detail)
+                .font(.title3)
+                .foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(spacing: 12) {
+                Button(snapshot.primaryActionTitle, action: primaryAction)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(snapshot.state == .starting)
+                Button("詳細狀態", action: openDetails)
+                    .buttonStyle(.bordered)
+            }
+
+            Divider()
+            ReadinessSummaryRow(label: "專案", value: snapshot.repositorySummary)
+            ReadinessSummaryRow(label: "ChatGPT", value: snapshot.chatGPTSummary)
+            ReadinessSummaryRow(label: "MCP", value: snapshot.mcpSummary)
+            ReadinessSummaryRow(label: "相容性", value: snapshot.compatibilitySummary)
+            ReadinessSummaryRow(label: "Connector", value: snapshot.connectorSyncSummary)
+        }
+    }
+}
+
+private struct ReadinessSummaryRow: View {
+    let label: String
+    let value: String
+
+    var body: some View {
+        HStack {
+            Text(label)
+                .foregroundStyle(.secondary)
+            Spacer()
+            Text(value)
+                .fontWeight(.semibold)
+                .multilineTextAlignment(.trailing)
+        }
     }
 }
 
@@ -412,11 +466,12 @@ struct MenuBarView: View {
     @ObservedObject var store: DesktopStore
 
     var body: some View {
-        Text(store.runtimeService.snapshot.protocolReady ? "MCP Ready" : "MCP Not Ready")
-        Text(store.tunnelService.snapshot.state == .connected ? "Tunnel Connected" : "Tunnel Not Connected")
+        Text("PlanLoop：\(store.productReadiness.title)")
+        Text(store.productReadiness.detail)
+            .lineLimit(2)
         Divider()
-        Button("建立 Repo authority") { store.startEverything() }
-            .disabled(store.configuration.roots.isEmpty)
+        Button(store.productReadiness.primaryActionTitle) { store.performPrimaryReadinessAction() }
+            .disabled(store.productReadiness.state == .starting)
         Button("停止 authority lifecycle") { store.stopEverything() }
         Divider()
         Button("開啟 PlanLoop Desktop") {

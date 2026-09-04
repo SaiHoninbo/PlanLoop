@@ -80,6 +80,34 @@ struct DesktopStoreTests {
     }
 
     @Test
+    func productReadinessTransitionsFromRepoToAuthorityAndPersistsChatGPTReceipt() throws {
+        let repository = try makeRepository(remote: "https://github.com/SaiHoninbo/PlanLoop.git")
+        let configuration = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PlanLoopDesktopStoreConfig-\(UUID().uuidString).json")
+        let receiptDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PlanLoopDesktopReceipt-\(UUID().uuidString)", isDirectory: true)
+        let receiptURL = receiptDirectory.appendingPathComponent("receipt.json")
+        defer {
+            try? FileManager.default.removeItem(at: repository)
+            try? FileManager.default.removeItem(at: configuration)
+            try? FileManager.default.removeItem(at: receiptDirectory)
+        }
+        let receiptStore = ChatGPTOnboardingReceiptStore(fileURL: receiptURL)
+        let store = DesktopStore(configurationURL: configuration, onboardingReceiptStore: receiptStore)
+
+        #expect(store.productReadiness.state == .needsRepo)
+        store.queueRepositoryPathsForConfirmation([repository.path])
+        store.confirmCurrentRepositorySelection(alias: "planloop")
+        #expect(store.productReadiness.state == .needsAuthority)
+
+        store.markGPTWebConfigured()
+        #expect(store.onboardingReceipt != nil)
+        #expect(store.gptWebAuthorizationState == .configuredUnknown)
+        #expect(store.productReadiness.state == .needsAuthority)
+        #expect(FileManager.default.fileExists(atPath: receiptURL.path))
+    }
+
+    @Test
     func everyRequiredAuthorityAliasRequiresAndPersistsExplicitConfirmation() throws {
         for (index, alias) in DesktopStore.requiredRepositoryAliases.enumerated() {
             let repository = try makeRepository(remote: "https://github.com/planloop-test/repository-\(index).git")

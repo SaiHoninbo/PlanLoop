@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import CryptoKit
 import Foundation
 
@@ -69,12 +70,14 @@ final class DesktopStore: ObservableObject {
         didSet {
             saveConfiguration()
             authorityBrokerService.reconfigure(configuration)
+            refreshProductReadiness()
         }
     }
     @Published var selectedRootID: UUID?
     @Published private(set) var pendingRepositorySelections: [PendingRepositorySelection] = []
     @Published var gptWebAuthorizationState: GPTWebAuthorizationState = .manualSetupRequired
     @Published private(set) var mcpCompatibilityState: MCPCompatibilityState = .unknown
+    @Published private(set) var productReadiness: DesktopProductReadinessSnapshot = .empty
     @Published var notice: String = ""
 
     let runtimeService: PlanLoopRuntimeService
@@ -84,6 +87,9 @@ final class DesktopStore: ObservableObject {
     let mcpCompatibilityService: MCPCompatibilityService
 
     private let configurationURL: URL
+    let onboardingReceiptStore: ChatGPTOnboardingReceiptStore
+    private(set) var onboardingReceipt: ChatGPTOnboardingReceipt?
+    private var readinessCancellables = Set<AnyCancellable>()
 
     init(
         runtimeService: PlanLoopRuntimeService? = nil,
@@ -92,6 +98,7 @@ final class DesktopStore: ObservableObject {
         identityLifecycleService: DesktopIdentityLifecycleService? = nil,
         mcpCompatibilityService: MCPCompatibilityService? = nil,
         configurationURL: URL? = nil,
+        onboardingReceiptStore: ChatGPTOnboardingReceiptStore? = nil,
     ) {
         self.runtimeService = runtimeService ?? PlanLoopRuntimeService()
         self.tunnelService = tunnelService ?? CloudflareTunnelService()
@@ -104,12 +111,17 @@ final class DesktopStore: ObservableObject {
             .appendingPathComponent("PlanLoop Desktop", isDirectory: true)
         let resolvedConfigurationURL = configurationURL ?? directory.appendingPathComponent("configuration.json")
         self.configurationURL = resolvedConfigurationURL
+        self.onboardingReceiptStore = onboardingReceiptStore ?? ChatGPTOnboardingReceiptStore()
         self.configuration = Self.loadConfiguration(from: resolvedConfigurationURL)
         self.selectedRootID = configuration.roots.first?.id
+        self.onboardingReceipt = self.onboardingReceiptStore.load()
+        self.gptWebAuthorizationState = self.onboardingReceipt == nil ? .manualSetupRequired : .configuredUnknown
         refreshMCPCompatibility()
         self.identityLifecycleService.onAuthorityChanged = { [weak self] authority in
             self?.applyIdentityAuthority(authority)
         }
+        observeReadinessDependencies()
+        refreshProductReadiness()
     }
 
     func addFolders() {
@@ -144,6 +156,7 @@ final class DesktopStore: ObservableObject {
             pendingRepositorySelections.append(PendingRepositorySelection(path: standardized))
             alreadyPending.insert(standardized)
         }
+        refreshProductReadiness()
     }
 
     func confirmCurrentRepositorySelection(alias: String) {
@@ -161,12 +174,14 @@ final class DesktopStore: ObservableObject {
         } catch {
             notice = "加入 Repo 已 fail closed：\(error.localizedDescription)"
         }
+        refreshProductReadiness()
     }
 
     func cancelCurrentRepositorySelection() {
         guard !pendingRepositorySelections.isEmpty else { return }
         pendingRepositorySelections.removeFirst()
         notice = "已取消 Repo alias 確認；未保存任何 authority。"
+        refreshProductReadiness()
     }
 
     static func materializeConfirmedRepositoryRoot(
@@ -314,6 +329,7 @@ final class DesktopStore: ObservableObject {
         configuration.roots.removeAll { $0.id == selectedRootID }
         self.selectedRootID = configuration.roots.first?.id
         notice = "只移除本機 Desktop root 設定；Cloud declaration 未停用。Authenticated declaration deactivation 仍是 pending separate operation。"
+        refreshProductReadiness()
     }
 
     func startEverything() {
@@ -329,6 +345,7 @@ final class DesktopStore: ObservableObject {
         } catch {
             notice = "建立 Repo authority 前的本機 identity revalidation 失敗：\(error.localizedDescription)"
         }
+        refreshProductReadiness()
     }
 
     func autoStartIfConfigured() {
@@ -387,6 +404,7 @@ final class DesktopStore: ObservableObject {
         } catch {
             failMCPCompatibility("MCP compatibility artifact 已 fail closed：\(error.localizedDescription)")
         }
+        refreshProductReadiness()
     }
 
     private func failMCPCompatibility(_ message: String) {
@@ -394,6 +412,7 @@ final class DesktopStore: ObservableObject {
         runtimeService.stop()
         tunnelService.stop()
         notice = message
+        refreshProductReadiness()
     }
 
     private func readBundledRuntimeFile(_ url: URL, maxBytes: Int) -> Data? {
@@ -424,6 +443,7 @@ final class DesktopStore: ObservableObject {
         authorityBrokerService.stop()
         tunnelService.stop()
         runtimeService.stop()
+        refreshProductReadiness()
     }
 
     func startIdentityLifecycle() {
@@ -431,6 +451,7 @@ final class DesktopStore: ObservableObject {
             configuration: configuration,
             repositoryOperation: .establishExistingAuthority
         )
+        refreshProductReadiness()
     }
 
     func approvePendingEnrollment() {
@@ -440,6 +461,7 @@ final class DesktopStore: ObservableObject {
     func signOutIdentity() {
         identityLifecycleService.signOut()
         authorityBrokerService.stop()
+        refreshProductReadiness()
     }
 
     func openGPTWebSettings() {
@@ -449,8 +471,49 @@ final class DesktopStore: ObservableObject {
     }
 
     func markGPTWebConfigured() {
-        gptWebAuthorizationState = .configuredUnknown
-        notice = "已記錄人工設定完成；仍須以 GPT Web 實際 Scan Tools／呼叫測試驗證。"
+        let endpoint = tunnelService.snapshot.endpoint.isEmpty
+            ? "https://\(configuration.tunnelHostname)/mcp"
+            : tunnelService.snapshot.endpoint
+        do {
+            onboardingReceipt = try onboardingReceiptStore.save(endpoint: endpoint)
+            gptWebAuthorizationState = .configuredUnknown
+            notice = "已記錄人工設定完成；仍須以 GPT Web 實際 Scan Tools／呼叫測試驗證。"
+        } catch {
+            gptWebAuthorizationState = .manualSetupRequired
+            notice = "GPT Web 設定 receipt 已 fail closed：\(error.localizedDescription)"
+        }
+        refreshProductReadiness()
+    }
+
+    /// Executes the one user-facing action for the current readiness state.
+    /// Existing services remain the lifecycle owners; this method is only a
+    /// presentation-level dispatcher.
+    func performPrimaryReadinessAction() {
+        switch productReadiness.state {
+        case .needsRepo:
+            addFolders()
+        case .needsAuthority:
+            startIdentityLifecycle()
+        case .starting:
+            break
+        case .degraded:
+            if configuration.roots.isEmpty { addFolders() } else { startEverything() }
+        case .needsChatGPTConnection, .readyChatGPTUnverified:
+            openGPTWebSettings()
+        case .ready:
+            notice = "PlanLoop 已準備好；可從 Repo 或 Menu Bar 開始使用。"
+        }
+    }
+
+    func refreshProductReadiness() {
+        productReadiness = DesktopProductReadinessResolver.resolve(
+            roots: configuration.roots,
+            identity: identityLifecycleService.snapshot,
+            runtime: runtimeService.snapshot,
+            tunnel: tunnelService.snapshot,
+            compatibility: mcpCompatibilityState,
+            onboardingReceipt: onboardingReceipt,
+        )
     }
 
     func saveCloudflareToken(_ token: String) {
@@ -499,12 +562,14 @@ final class DesktopStore: ObservableObject {
             authorityBrokerService.start(configuration: configuration)
             guard let managedRuntime = authority.managedRuntime else {
                 notice = "Cloud authority 缺少 managed MCP binding，已 fail closed"
+                refreshProductReadiness()
                 return
             }
             refreshMCPCompatibility()
             guard mcpCompatibilityState.compatibilityStatus == .compatible else {
                 runtimeService.stop()
                 notice = "MCP runtime compatibility 未通過（\(mcpCompatibilityState.compatibilityStatus.rawValue)），已阻止 managed runtime auto-start。"
+                refreshProductReadiness()
                 return
             }
             notice = "Cloud repository authority 已 materialize；Desktop 正式 runtime 使用 planloop-tunnel / local 8788。Descriptor：\(managedRuntime.descriptorURL.lastPathComponent)"
@@ -525,6 +590,19 @@ final class DesktopStore: ObservableObject {
             tunnelService.stop()
             runtimeService.stop()
         }
+        refreshProductReadiness()
+    }
+
+    private func observeReadinessDependencies() {
+        runtimeService.$snapshot
+            .sink { [weak self] _ in self?.refreshProductReadiness() }
+            .store(in: &readinessCancellables)
+        tunnelService.$snapshot
+            .sink { [weak self] _ in self?.refreshProductReadiness() }
+            .store(in: &readinessCancellables)
+        identityLifecycleService.$snapshot
+            .sink { [weak self] _ in self?.refreshProductReadiness() }
+            .store(in: &readinessCancellables)
     }
 
     private static func loadConfiguration(from url: URL) -> DesktopConfiguration {
