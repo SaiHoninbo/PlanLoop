@@ -1,12 +1,13 @@
 import { createSecretKey } from "node:crypto";
 import { SignJWT } from "jose";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { CloudDomainError } from "../src/errors.js";
 import {
   assertProviderBindingSet,
   InMemoryProviderCandidateStore,
   inspectCloudAccessTokenPredicates,
   validateCloudAccessToken,
+  validateCloudHumanAccessToken,
   validateCloudflareAccessAssertion,
   type ProviderCandidate,
   type ProviderCandidateStore,
@@ -498,5 +499,101 @@ describe("provider authority resolution", () => {
       { ...base, id: "tenant-a-duplicate", resolutionMode: "ISSUER_AUDIENCE_TENANT_CLAIM", tenantClaimName: "tid", canonicalTenantClaimValue: "a" },
     ])).toThrowError("tenant provider binding already exists");
     expect(() => assertProviderBindingSet([{ ...base, tenantClaimName: "tid", canonicalTenantClaimValue: "a" }])).toThrow();
+  });
+});
+
+describe("human Cloudflare Generic OIDC trust strategy", () => {
+  const clientId = "client-oidc-123";
+  const issuer = `https://team.cloudflareaccess.com/cdn-cgi/access/sso/oidc/${clientId}`;
+  const generic: ProviderCandidate = {
+    ...base,
+    id: "generic-binding",
+    normalizedIssuer: issuer,
+    canonicalAudience: "cloudflare-audience-not-used-by-userinfo",
+    jwksUri: `${issuer}/jwks`,
+    oauthClientId: clientId,
+    verificationKey: secret,
+  };
+
+  async function humanToken() {
+    return new SignJWT({ aud: "cloudflare-issued-audience" })
+      .setProtectedHeader({ alg: "HS256" })
+      .setIssuer(issuer)
+      .setIssuedAt()
+      .setExpirationTime("10m")
+      .sign(secret);
+  }
+
+  function fetchFixture(userInfo: Record<string, unknown>, discoveryOverrides: Record<string, unknown> = {}) {
+    return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/.well-known/openid-configuration")) {
+        return new Response(JSON.stringify({ issuer, userinfo_endpoint: `${issuer}/userinfo`, ...discoveryOverrides }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      expect(url).toBe(`${issuer}/userinfo`);
+      expect(init?.headers).toMatchObject({ authorization: expect.stringMatching(/^Bearer /) });
+      return new Response(JSON.stringify(userInfo), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+  }
+
+  it("accepts a Generic OIDC human bearer with trusted UserInfo subject", async () => {
+    const fetchImpl = fetchFixture({ sub: "cloudflare-user", email: "ignored@example.test" });
+    await expect(validateCloudHumanAccessToken(await humanToken(), store(generic), Date.now(), { fetchImpl })).resolves.toMatchObject({
+      subject: "cloudflare-user",
+      normalizedIssuer: issuer,
+      organizationId: "org-1",
+      providerBindingId: "generic-binding",
+      claims: { iss: issuer, sub: "cloudflare-user" },
+    });
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ["401", () => new Response("unauthorized", { status: 401, headers: { "content-type": "application/json" } })],
+    ["403", () => new Response("forbidden", { status: 403, headers: { "content-type": "application/json" } })],
+    ["malformed", () => new Response("[]", { status: 200, headers: { "content-type": "application/json" } })],
+  ])("fails closed when UserInfo is %s", async (_label, responseFactory) => {
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).endsWith("openid-configuration")) {
+        return new Response(JSON.stringify({ issuer, userinfo_endpoint: `${issuer}/userinfo` }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      return responseFactory();
+    });
+    await expect(validateCloudHumanAccessToken(await humanToken(), store(generic), Date.now(), { fetchImpl })).rejects.toMatchObject({ code: "ACCESS_TOKEN_NOT_AUTHORIZED", httpStatus: 401 });
+  });
+
+  it.each([
+    ["missing", {}],
+    ["blank", { sub: "   " }],
+    ["overlong", { sub: "x".repeat(513) }],
+  ])("rejects UserInfo subject %s", async (_label, body) => {
+    const fetchImpl = fetchFixture(body);
+    await expect(validateCloudHumanAccessToken(await humanToken(), store(generic), Date.now(), { fetchImpl })).rejects.toMatchObject({ code: "ACCESS_TOKEN_NOT_AUTHORIZED" });
+  });
+
+  it("rejects discovery or UserInfo endpoints outside the exact application path", async () => {
+    const wrongPath = fetchFixture({ sub: "user" }, { userinfo_endpoint: "https://team.cloudflareaccess.com/userinfo" });
+    await expect(validateCloudHumanAccessToken(await humanToken(), store(generic), Date.now(), { fetchImpl: wrongPath })).rejects.toMatchObject({ code: "ACCESS_TOKEN_NOT_AUTHORIZED" });
+    const wrongIssuer = fetchFixture({ sub: "user" }, { issuer: "https://team.cloudflareaccess.com" });
+    await expect(validateCloudHumanAccessToken(await humanToken(), store(generic), Date.now(), { fetchImpl: wrongIssuer })).rejects.toMatchObject({ code: "ACCESS_TOKEN_NOT_AUTHORIZED" });
+  });
+
+  it("keeps ordinary JWT providers on the existing validator without UserInfo", async () => {
+    const fetchImpl = vi.fn();
+    const ordinary = { ...base, verificationKey: secret };
+    await expect(validateCloudHumanAccessToken(await token(), store(ordinary), Date.now(), { fetchImpl })).resolves.toMatchObject({ subject: "user-1" });
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("rejects duplicate Generic OIDC issuer bindings before any network call", async () => {
+    const fetchImpl = vi.fn();
+    await expect(validateCloudHumanAccessToken(await humanToken(), store(generic, { ...generic, id: "generic-binding-2", organizationId: "org-2" }), Date.now(), { fetchImpl })).rejects.toMatchObject({ code: "AMBIGUOUS_PROVIDER_BINDING" });
+    expect(fetchImpl).not.toHaveBeenCalled();
   });
 });

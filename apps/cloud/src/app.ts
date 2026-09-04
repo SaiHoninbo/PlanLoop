@@ -9,7 +9,7 @@ import { createGoalSuccessor, getGoalLifecycle, readGoalLifecycleByProviderIdent
 import { createGoalLifecycleCloseout } from "./goalLifecycleCloseoutService.js";
 import { attestProviderGoalBinding } from "./providerGoalBindingAttestationService.js";
 import { adoptGenericProviderGoal, adoptProviderGoal } from "./lifecycleResolverService.js";
-import { validateCloudAccessToken, validateCloudflareAccessAssertion, type ProviderCandidateStore, type ValidatedCloudIdentity } from "./providerBinding.js";
+import { validateCloudHumanAccessToken, validateCloudflareAccessAssertion, type ProviderCandidateStore, type ValidatedCloudIdentity, type ValidateCloudHumanAccessTokenOptions } from "./providerBinding.js";
 import { approveEnrollmentRequest, requestDeviceEnrollment, recordHeartbeat, type DeviceStore } from "./deviceService.js";
 import { issueAuthoritySnapshot, type AuthoritySnapshotStore } from "./authoritySnapshotService.js";
 import type { DesktopConcurrencyStore } from "./desktopConcurrencyService.js";
@@ -279,6 +279,19 @@ export interface CloudAppDependencies {
   onMembershipResolutionRejected?: (diagnostic: MembershipResolutionDiagnostic) => void;
   readiness?: () => Promise<void>;
   writerLeaseCustody?: WriterLeaseCustodyStore;
+  humanAccessTokenValidation?: ValidateCloudHumanAccessTokenOptions;
+}
+
+async function validateHumanBearer(
+  request: { headers: { authorization?: unknown } },
+  dependencies: Pick<CloudAppDependencies, "providerStore" | "humanAccessTokenValidation">,
+): Promise<ValidatedCloudIdentity> {
+  return validateCloudHumanAccessToken(
+    bearer(request),
+    dependencies.providerStore,
+    Date.now(),
+    dependencies.humanAccessTokenValidation,
+  );
 }
 
 export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstance {
@@ -314,7 +327,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
 
   app.post("/v1/identity/validate", async (request, reply) => {
     try {
-      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      const identity = await validateHumanBearer(request, dependencies);
       return reply.send({ identity });
     } catch (error) {
       const domain = asCloudError(error, "IDENTITY_REJECTED", 401);
@@ -326,7 +339,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
     app.post("/v1/operator/owner-subject-rebind", async (request, reply) => {
       try {
         const body = ownerSubjectRebindSchema.parse(request.body);
-        const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+        const identity = await validateHumanBearer(request, dependencies);
         await executeOwnerSubjectRebind(dependencies.ownerSubjectRebind!, {
           operationId: body.operationId,
           operatorKey: operatorKey(request),
@@ -344,7 +357,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
     app.post("/v1/operator/owner-subject-rebind-target/readback", async (request, reply) => {
       try {
         const body = ownerSubjectRebindSchema.parse(request.body);
-        const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+        const identity = await validateHumanBearer(request, dependencies);
         const result = await executeOwnerSubjectReadback(dependencies.ownerSubjectReadback!, {
           operationId: body.operationId,
           operatorKey: operatorKey(request),
@@ -397,7 +410,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
   app.post("/v1/devices/enrollment-challenges", async (request, reply) => {
     try {
       const body = challengeSchema.parse(request.body);
-      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      const identity = await validateHumanBearer(request, dependencies);
       const identityOrganizationMatchesRequest = identity.organizationId === body.organizationId;
       let membership = await dependencies.resolveMembership(identity, body.workspaceId);
       if (
@@ -452,7 +465,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
   app.post("/v1/devices/enrollment", async (request, reply) => {
     try {
       const body = enrollmentSchema.parse(request.body);
-      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      const identity = await validateHumanBearer(request, dependencies);
       const membership = await dependencies.resolveMembership(identity, body.workspaceId);
       const result = await requestDeviceEnrollment({ ...identity, ...membership }, body, dependencies.deviceStore);
       return reply.code(202).send({ requestId: result.request.id, deviceId: result.device.id, status: result.request.status });
@@ -465,7 +478,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
   app.get<{ Params: { requestId: string } }>("/v1/devices/enrollment-requests/:requestId", async (request, reply) => {
     try {
       const params = enrollmentRequestPathSchema.parse(request.params);
-      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      const identity = await validateHumanBearer(request, dependencies);
       const enrollment = dependencies.deviceStore.getEnrollmentRequest ? await dependencies.deviceStore.getEnrollmentRequest(params.requestId) : null;
       if (!enrollment) throw new CloudDomainError("ENROLLMENT_REQUEST_NOT_FOUND", "enrollment request was not found", 404);
       if (identity.organizationId !== enrollment.organizationId) {
@@ -495,7 +508,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
   app.post<{ Params: { requestId: string } }>("/v1/devices/enrollment-requests/:requestId/approve", async (request, reply) => {
     try {
       const params = z.object({ requestId: uuid }).parse(request.params);
-      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      const identity = await validateHumanBearer(request, dependencies);
       const pending = dependencies.deviceStore.getEnrollmentRequest ? await dependencies.deviceStore.getEnrollmentRequest(params.requestId) : null;
       if (!pending) throw new CloudDomainError("ENROLLMENT_REQUEST_NOT_FOUND", "enrollment request was not found", 404);
       const membership = await dependencies.resolveMembership(identity, pending.workspaceId);
@@ -537,7 +550,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       if (!dependencies.desktopConcurrencyStore) throw new CloudDomainError("RUNTIME_NOT_READY", "desktop concurrency is not configured", 503);
       const params = devicePathSchema.parse(request.params);
       const body = desktopLeaseScopeSchema.parse(request.body);
-      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      const identity = await validateHumanBearer(request, dependencies);
       if (identity.organizationId !== body.organizationId) throw new CloudDomainError("ORGANIZATION_MISMATCH", "device lease is outside the identity organization", 403);
       const membership = await dependencies.resolveMembership(identity, body.workspaceId);
       if (!membership.membershipActive || membership.membershipId !== body.membershipId) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active membership is required", 403);
@@ -554,7 +567,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       if (!dependencies.desktopConcurrencyStore) throw new CloudDomainError("RUNTIME_NOT_READY", "desktop concurrency is not configured", 503);
       const params = devicePathSchema.parse(request.params);
       const body = desktopLeaseScopeSchema.parse(request.body);
-      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      const identity = await validateHumanBearer(request, dependencies);
       if (identity.organizationId !== body.organizationId) throw new CloudDomainError("ORGANIZATION_MISMATCH", "device lease is outside the identity organization", 403);
       const membership = await dependencies.resolveMembership(identity, body.workspaceId);
       if (!membership.membershipActive || membership.membershipId !== body.membershipId) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active membership is required", 403);
@@ -570,7 +583,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       if (!dependencies.desktopConcurrencyStore) throw new CloudDomainError("RUNTIME_NOT_READY", "desktop concurrency is not configured", 503);
       const params = z.object({ workspaceId: uuid, membershipId: uuid }).parse(request.params);
       const query = desktopPolicyQuerySchema.parse(request.query);
-      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      const identity = await validateHumanBearer(request, dependencies);
       if (identity.organizationId !== query.organizationId) throw new CloudDomainError("ORGANIZATION_MISMATCH", "policy is outside the identity organization", 403);
       const membership = await dependencies.resolveMembership(identity, params.workspaceId);
       if (!membership.membershipActive || !["workspace_owner", "workspace_admin"].includes(membership.role)) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "workspace administration is required", 403);
@@ -586,7 +599,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       if (!dependencies.desktopConcurrencyStore) throw new CloudDomainError("RUNTIME_NOT_READY", "desktop concurrency is not configured", 503);
       const params = z.object({ workspaceId: uuid, membershipId: uuid }).parse(request.params);
       const body = desktopPolicyUpdateSchema.parse(request.body);
-      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      const identity = await validateHumanBearer(request, dependencies);
       if (identity.organizationId !== body.organizationId) throw new CloudDomainError("ORGANIZATION_MISMATCH", "policy is outside the identity organization", 403);
       const actor = await dependencies.resolveMembership(identity, params.workspaceId);
       if (!actor.membershipActive || !actor.userId || !["workspace_owner", "workspace_admin"].includes(actor.role)) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "workspace administration is required", 403);
@@ -602,7 +615,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       if (!dependencies.desktopConcurrencyStore) throw new CloudDomainError("RUNTIME_NOT_READY", "desktop concurrency is not configured", 503);
       const params = z.object({ workspaceId: uuid, membershipId: uuid }).parse(request.params);
       const query = desktopPolicyQuerySchema.parse(request.query);
-      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      const identity = await validateHumanBearer(request, dependencies);
       if (identity.organizationId !== query.organizationId) throw new CloudDomainError("ORGANIZATION_MISMATCH", "devices are outside the identity organization", 403);
       const membership = await dependencies.resolveMembership(identity, params.workspaceId);
       if (!membership.membershipActive || !["workspace_owner", "workspace_admin"].includes(membership.role)) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "workspace administration is required", 403);
@@ -617,7 +630,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
     try {
       const params = devicePathSchema.parse(request.params);
       const body = revokeSchema.parse(request.body ?? {});
-      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      const identity = await validateHumanBearer(request, dependencies);
       const device = await dependencies.deviceStore.getDevice(params.deviceId);
       if (!device) throw new CloudDomainError("DEVICE_NOT_FOUND", "device was not found", 404);
       const membership = await dependencies.resolveMembership(identity, device.workspaceId);
@@ -652,7 +665,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
     try {
       const params = devicePathSchema.parse(request.params);
       const body = endpointSchema.parse(request.body);
-      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      const identity = await validateHumanBearer(request, dependencies);
       const device = await dependencies.deviceStore.getDevice(params.deviceId);
       if (!device) throw new CloudDomainError("DEVICE_NOT_FOUND", "device was not found", 404);
       const membership = await dependencies.resolveMembership(identity, device.workspaceId);
@@ -678,7 +691,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
     try {
       if (!dependencies.repoLocalAuthorityPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "repo-local authority persistence is not configured", 503);
       const body = repositoryDeclarationSchema.parse(request.body);
-      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      const identity = await validateHumanBearer(request, dependencies);
       if (identity.organizationId !== body.organizationId) throw new CloudDomainError("ORGANIZATION_MISMATCH", "repository declaration is outside the identity organization", 403);
       const membership = await dependencies.resolveMembership(identity, body.workspaceId);
       if (!membership.membershipActive || membership.membershipId !== body.membershipId || !membership.userId) {
@@ -701,7 +714,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
     try {
       if (!dependencies.repoLocalAuthorityPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "repo-local authority persistence is not configured", 503);
       const query = repositoryDiscoveryQuerySchema.parse(request.query);
-      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      const identity = await validateHumanBearer(request, dependencies);
       const membership = await dependencies.resolveMembership(identity, query.workspaceId);
       if (!membership.membershipActive || !membership.membershipId) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "an active membership is required for repository discovery", 403);
       await requireActiveDesktopLease(dependencies, { organizationId: identity.organizationId, workspaceId: query.workspaceId, membershipId: membership.membershipId, deviceId: query.deviceId });
@@ -782,7 +795,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
     try {
       if (!dependencies.repoLocalAuthorityPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "repo-local authority persistence is not configured", 503);
       const body = repositoryBindLocalSchema.parse(request.body);
-      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      const identity = await validateHumanBearer(request, dependencies);
       if (identity.organizationId !== body.organizationId) throw new CloudDomainError("ORGANIZATION_MISMATCH", "repository binding is outside the identity organization", 403);
       const membership = await dependencies.resolveMembership(identity, body.workspaceId);
       if (!membership.membershipActive || membership.membershipId !== body.membershipId || !membership.userId) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "an active membership is required for repository binding", 403);
@@ -799,7 +812,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
     try {
       if (!dependencies.controlPlaneStore) throw new CloudDomainError("RUNTIME_NOT_READY", "control-plane persistence is not configured", 503);
       const body = controlSessionCreateSchema.parse(request.body);
-      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      const identity = await validateHumanBearer(request, dependencies);
       const membership = await dependencies.resolveMembership(identity, body.workspaceId);
       if (!membership.membershipActive || !membership.membershipId || !membership.userId) {
         throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active membership is required", 403);
@@ -859,7 +872,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       if (!dependencies.controlPlaneStore) throw new CloudDomainError("RUNTIME_NOT_READY", "control-plane persistence is not configured", 503);
       const params = controlSessionPathSchema.parse(request.params);
       const body = projectRefSchema.parse(request.body);
-      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      const identity = await validateHumanBearer(request, dependencies);
       const session = await dependencies.controlPlaneStore.getSession(params.sessionId);
       if (!session) throw new CloudDomainError("SESSION_NOT_FOUND", "control session was not found", 404);
       const membership = await dependencies.resolveMembership(identity, session.workspaceId);
@@ -902,7 +915,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       if (!dependencies.controlPlaneStore) throw new CloudDomainError("RUNTIME_NOT_READY", "control-plane persistence is not configured", 503);
       const params = controlSessionPathSchema.parse(request.params);
       const body = repositoryBindSchema.parse(request.body);
-      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      const identity = await validateHumanBearer(request, dependencies);
       const session = await dependencies.controlPlaneStore.getSession(params.sessionId);
       if (!session) throw new CloudDomainError("SESSION_NOT_FOUND", "control session was not found", 404);
       const membership = await dependencies.resolveMembership(identity, session.workspaceId);
@@ -920,7 +933,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       if (!dependencies.controlPlaneStore) throw new CloudDomainError("RUNTIME_NOT_READY", "control-plane persistence is not configured", 503);
       const params = controlSessionPathSchema.parse(request.params);
       const body = activeGoalSchema.parse(request.body);
-      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      const identity = await validateHumanBearer(request, dependencies);
       const session = await dependencies.controlPlaneStore.getSession(params.sessionId);
       if (!session) throw new CloudDomainError("SESSION_NOT_FOUND", "control session was not found", 404);
       const membership = await dependencies.resolveMembership(identity, session.workspaceId);
@@ -938,7 +951,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       if (!dependencies.controlPlaneStore) throw new CloudDomainError("RUNTIME_NOT_READY", "control-plane persistence is not configured", 503);
       const params = controlSessionPathSchema.parse(request.params);
       const body = capabilityIssueSchema.parse(request.body ?? {});
-      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      const identity = await validateHumanBearer(request, dependencies);
       const session = await dependencies.controlPlaneStore.getSession(params.sessionId);
       if (!session) throw new CloudDomainError("SESSION_NOT_FOUND", "control session was not found", 404);
       const membership = await dependencies.resolveMembership(identity, session.workspaceId);
@@ -966,7 +979,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
     try {
       if (!dependencies.controlPlaneStore) throw new CloudDomainError("RUNTIME_NOT_READY", "control-plane persistence is not configured", 503);
       const params = capabilityPathSchema.parse(request.params);
-      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      const identity = await validateHumanBearer(request, dependencies);
       const capability = await dependencies.controlPlaneStore.getCapabilityById(params.capabilityId);
       if (!capability) throw new CloudDomainError("CAPABILITY_NOT_FOUND", "capability was not found", 404);
       const session = await dependencies.controlPlaneStore.getSession(capability.sessionId);
@@ -985,7 +998,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
     try {
       if (!dependencies.controlPlaneStore) throw new CloudDomainError("RUNTIME_NOT_READY", "control-plane persistence is not configured", 503);
       const params = controlSessionPathSchema.parse(request.params);
-      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      const identity = await validateHumanBearer(request, dependencies);
       const session = await dependencies.controlPlaneStore.getSession(params.sessionId);
       if (!session) throw new CloudDomainError("SESSION_NOT_FOUND", "control session was not found", 404);
       const membership = await dependencies.resolveMembership(identity, session.workspaceId);
@@ -1002,7 +1015,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
     try {
       if (!dependencies.goalBindingPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "goal persistence is not configured", 503);
       const body = goalVersionCreateSchema.parse(request.body);
-      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      const identity = await validateHumanBearer(request, dependencies);
       const membership = await dependencies.resolveMembership(identity, body.workspaceId);
       if (!membership.membershipActive || !membership.userId || !["workspace_owner", "workspace_admin"].includes(membership.role)) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
       const version = await createGoalVersion(dependencies.goalBindingPrisma, { ...body, actorUserId: membership.userId });
@@ -1017,7 +1030,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
     try {
       if (!dependencies.goalBindingPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "goal binding persistence is not configured", 503);
       const body = goalBindingRequestSchema.parse(request.body);
-      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      const identity = await validateHumanBearer(request, dependencies);
       const membership = await dependencies.resolveMembership(identity, body.workspaceId);
       if (!membership.membershipActive || !membership.userId || !["workspace_owner", "workspace_admin"].includes(membership.role)) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
       const binding = await bindGoalRepository(dependencies.goalBindingPrisma, membership.userId, body);
@@ -1032,7 +1045,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
     try {
       if (!dependencies.goalBindingPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "Genesis persistence is not configured", 503);
       const body = genesisAdmissionSchema.parse(request.body);
-      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      const identity = await validateHumanBearer(request, dependencies);
       if (identity.organizationId !== body.organizationId) throw new CloudDomainError("ORGANIZATION_MISMATCH", "human identity is not in the requested organization", 403);
       const membership = await dependencies.resolveMembership(identity, body.workspaceId);
       if (!membership.membershipActive || !membership.userId || membership.membershipId !== body.membershipId || !["workspace_owner", "workspace_admin"].includes(membership.role)) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
@@ -1048,7 +1061,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
     try {
       if (!dependencies.goalBindingPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "lifecycle resolver persistence is not configured", 503);
       const body = providerGoalAdoptionSchema.parse(request.body);
-      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      const identity = await validateHumanBearer(request, dependencies);
       if (identity.organizationId !== body.organizationId) throw new CloudDomainError("ORGANIZATION_MISMATCH", "human identity is not in the requested organization", 403);
       const membership = await dependencies.resolveMembership(identity, body.workspaceId);
       if (!membership.membershipActive || !membership.userId || membership.membershipId !== body.membershipId || !["workspace_owner", "workspace_admin"].includes(membership.role)) {
@@ -1070,7 +1083,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
     try {
       if (!dependencies.goalBindingPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "generic provider adoption persistence is not configured", 503);
       const body = genericProviderGoalAdoptionSchema.parse(request.body);
-      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      const identity = await validateHumanBearer(request, dependencies);
       if (identity.organizationId !== body.organizationId) throw new CloudDomainError("ORGANIZATION_MISMATCH", "human identity is not in the requested organization", 403);
       const membership = await dependencies.resolveMembership(identity, body.workspaceId);
       if (!membership.membershipActive || !membership.userId || membership.membershipId !== body.membershipId || !["workspace_owner", "workspace_admin"].includes(membership.role)) {
@@ -1093,7 +1106,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       } catch {
         throw new CloudDomainError("PROVIDER_OBSERVATION_INVALID", "provider Goal binding attestation request is invalid", 400);
       }
-      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      const identity = await validateHumanBearer(request, dependencies);
       const membership = await dependencies.resolveMembership(identity, body.workspaceId);
       if (!membership.membershipActive || !membership.userId || !["workspace_owner", "workspace_admin"].includes(membership.role)) {
         throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
@@ -1111,7 +1124,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       if (!dependencies.goalBindingPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "goal persistence is not configured", 503);
       const params = z.object({ goalVersionId: uuid }).strict().parse(request.params);
       const body = goalVersionTransitionSchema.parse(request.body);
-      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      const identity = await validateHumanBearer(request, dependencies);
       const membership = await dependencies.resolveMembership(identity, body.workspaceId);
       if (!membership.membershipActive || !membership.userId || !["workspace_owner", "workspace_admin"].includes(membership.role)) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
       const version = await transitionGoalVersion(dependencies.goalBindingPrisma, { ...body, goalVersionId: params.goalVersionId, actorUserId: membership.userId });
@@ -1127,7 +1140,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       if (!dependencies.goalBindingPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "goal lifecycle persistence is not configured", 503);
       const params = goalLifecyclePathSchema.parse(request.params);
       const body = goalTerminalizationSchema.parse(request.body);
-      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      const identity = await validateHumanBearer(request, dependencies);
       const membership = await dependencies.resolveMembership(identity, body.workspaceId);
       if (!membership.membershipActive || !membership.userId || !["workspace_owner", "workspace_admin"].includes(membership.role)) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
       const result = await terminalizeBlockedGoal(dependencies.goalBindingPrisma, membership.userId, params.goalId, body);
@@ -1149,7 +1162,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       } catch {
         throw new CloudDomainError("GOAL_CLOSEOUT_REQUEST_INVALID", "goal lifecycle closeout request is invalid", 400);
       }
-      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      const identity = await validateHumanBearer(request, dependencies);
       if (identity.organizationId !== body.organizationId) throw new CloudDomainError("ORGANIZATION_MISMATCH", "closeout is outside the identity organization", 403);
       const membership = await dependencies.resolveMembership(identity, body.workspaceId);
       if (!membership.membershipActive || !membership.userId || !["workspace_owner", "workspace_admin"].includes(membership.role)) {
@@ -1168,7 +1181,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       if (!dependencies.goalBindingPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "goal lifecycle persistence is not configured", 503);
       const params = goalLifecyclePathSchema.parse(request.params);
       const body = goalSuccessorSchema.parse(request.body);
-      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      const identity = await validateHumanBearer(request, dependencies);
       const membership = await dependencies.resolveMembership(identity, body.workspaceId);
       if (!membership.membershipActive || !membership.userId || !["workspace_owner", "workspace_admin"].includes(membership.role)) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
       const result = await createGoalSuccessor(dependencies.goalBindingPrisma, membership.userId, params.goalId, body);
@@ -1187,7 +1200,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
     try {
       if (!dependencies.writerLeaseCustody) throw new CloudDomainError("RUNTIME_NOT_READY", "writer lease custody is not configured", 503);
       const query = writerLeaseRecoveryQuerySchema.parse(request.query);
-      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      const identity = await validateHumanBearer(request, dependencies);
       const membership = await dependencies.resolveMembership(identity, query.workspaceId);
       if (!membership.membershipActive || !membership.userId || !["workspace_owner", "workspace_admin"].includes(membership.role)) {
         throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
@@ -1204,7 +1217,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
     try {
       if (!dependencies.writerLeaseCustody) throw new CloudDomainError("RUNTIME_NOT_READY", "writer lease custody is not configured", 503);
       const body = writerLeaseRecoverySchema.parse(request.body);
-      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      const identity = await validateHumanBearer(request, dependencies);
       const membership = await dependencies.resolveMembership(identity, body.workspaceId);
       if (!membership.membershipActive || !membership.userId || !["workspace_owner", "workspace_admin"].includes(membership.role)) {
         throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
@@ -1222,7 +1235,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
     try {
       if (!dependencies.goalBindingPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "goal lifecycle persistence is not configured", 503);
       const query = orphanedGoalRecoveryQuerySchema.parse(request.query);
-      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      const identity = await validateHumanBearer(request, dependencies);
       const membership = await dependencies.resolveMembership(identity, query.workspaceId);
       if (!membership.membershipActive || !membership.membershipId || !membership.userId || !["workspace_owner", "workspace_admin"].includes(membership.role)) {
         throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
@@ -1247,7 +1260,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       if (!dependencies.goalBindingPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "goal lifecycle persistence is not configured", 503);
       const params = goalLifecyclePathSchema.parse(request.params);
       const query = goalLifecycleQuerySchema.parse(request.query);
-      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      const identity = await validateHumanBearer(request, dependencies);
       const membership = await dependencies.resolveMembership(identity, query.workspaceId);
       if (!membership.membershipActive) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active membership is required", 403);
       const result = await getGoalLifecycle(dependencies.goalBindingPrisma, params.goalId, query.workspaceId);
@@ -1262,7 +1275,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
     try {
       if (!dependencies.goalBindingPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "goal binding persistence is not configured", 503);
       const params = controlSessionPathSchema.parse(request.params);
-      const identity = await validateCloudAccessToken(bearer(request), dependencies.providerStore);
+      const identity = await validateHumanBearer(request, dependencies);
       const binding = await getCurrentGoalRepositoryBinding(dependencies.goalBindingPrisma, params.sessionId);
       if (!binding) throw new CloudDomainError("GOAL_REPO_BINDING_NOT_FOUND", "current GoalRepoBinding was not found", 404);
       const membership = await dependencies.resolveMembership(identity, binding.workspaceId);

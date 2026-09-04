@@ -10,6 +10,12 @@ export type VerificationKey = CryptoKey | KeyObject | JWK | Uint8Array;
 
 export interface ProviderCandidate extends ProviderBindingDescriptor {
   verificationKey: VerificationKey;
+  /** Persisted OAuth client metadata used only for explicit human-token strategy dispatch. */
+  oauthClientId?: string;
+}
+
+export interface HumanProviderBinding extends ProviderBindingDescriptor {
+  oauthClientId: string;
 }
 
 export interface PublicProviderMetadata {
@@ -57,6 +63,10 @@ export interface ProviderCandidateStore {
     normalizedIssuer: string;
     unverifiedAudiences: readonly string[];
   }): Promise<ProviderTokenPredicateDiagnostic>;
+  /** Reads enabled binding metadata needed to select a human-token trust strategy. */
+  findEnabledHumanProviderBindings?(input: {
+    normalizedIssuer: string;
+  }): Promise<readonly HumanProviderBinding[]>;
   findPublicProviders?(organizationSlug: string): Promise<PublicProviderDiscovery | null>;
 }
 
@@ -72,12 +82,22 @@ export interface ValidateCloudAccessTokenOptions {
   onPredicateDiagnostic?: ProviderTokenPredicateDiagnosticSink;
 }
 
+export interface ValidateCloudHumanAccessTokenOptions extends ValidateCloudAccessTokenOptions {
+  /** Injectable transport for deterministic tests; production uses the global fetch. */
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+  maxResponseBytes?: number;
+}
+
 const MAX_DIAGNOSTIC_CANDIDATE_COUNT = 1_000;
 const MAX_DIAGNOSTIC_AUDIENCES = 64;
 const MAX_DIAGNOSTIC_AUDIENCE_LENGTH = 512;
 const MAX_DIAGNOSTIC_ISSUER_LENGTH = 2_048;
 const MAX_DIAGNOSTIC_WAIT_MS = 50;
 const MAX_SUBJECT_LENGTH = 512;
+const DEFAULT_HUMAN_OIDC_TIMEOUT_MS = 2_000;
+const DEFAULT_HUMAN_OIDC_MAX_RESPONSE_BYTES = 64 * 1024;
+const CLOUDFLARE_OIDC_PATH_PREFIX = "/cdn-cgi/access/sso/oidc/";
 
 function sanitizePredicateDiagnostic(value: unknown): ProviderTokenPredicateDiagnostic | null {
   if (typeof value !== "object" || value === null) return null;
@@ -319,8 +339,198 @@ export async function validateCloudflareAccessAssertion(
   return identity;
 }
 
+function isExactCloudflareGenericOidcBinding(binding: HumanProviderBinding): boolean {
+  if (!binding.oauthClientId || binding.resolutionMode !== "ISSUER_AUDIENCE_UNIQUE") return false;
+  try {
+    assertProviderBindingShape(binding);
+  } catch {
+    return false;
+  }
+  try {
+    const issuer = new URL(binding.normalizedIssuer);
+    if (issuer.protocol !== "https:" || !issuer.hostname.endsWith(".cloudflareaccess.com")) return false;
+    if (issuer.search || issuer.hash || issuer.username || issuer.password) return false;
+    return issuer.pathname === `${CLOUDFLARE_OIDC_PATH_PREFIX}${binding.oauthClientId}`;
+  } catch {
+    return false;
+  }
+}
+
+function assertExactCloudflareUserInfoEndpoint(value: string, issuer: URL): URL {
+  const endpoint = new URL(value);
+  if (endpoint.protocol !== "https:" || endpoint.origin !== issuer.origin || endpoint.search || endpoint.hash || endpoint.username || endpoint.password) {
+    throw new Error("userinfo endpoint is not trusted");
+  }
+  if (endpoint.pathname !== `${issuer.pathname}/userinfo`) throw new Error("userinfo endpoint is not bound to the provider application");
+  return endpoint;
+}
+
+function jsonContentType(response: Response): boolean {
+  const contentType = response.headers.get("content-type");
+  return typeof contentType === "string" && contentType.split(";", 1)[0].trim().toLowerCase() === "application/json";
+}
+
+async function readBoundedResponseText(response: Response, maxResponseBytes: number): Promise<string> {
+  const declaredLength = response.headers.get("content-length");
+  if (declaredLength !== null && Number.isFinite(Number(declaredLength)) && Number(declaredLength) > maxResponseBytes) {
+    throw new Error("response exceeds configured size limit");
+  }
+  if (!response.body) {
+    const text = await response.text();
+    if (new TextEncoder().encode(text).byteLength > maxResponseBytes) throw new Error("response exceeds configured size limit");
+    return text;
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const result = await reader.read();
+      if (result.done) break;
+      total += result.value.byteLength;
+      if (total > maxResponseBytes) throw new Error("response exceeds configured size limit");
+      chunks.push(result.value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const body = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    body.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(body);
+}
+
+async function fetchBoundedJson(
+  url: URL,
+  fetchImpl: typeof fetch,
+  timeoutMs: number,
+  maxResponseBytes: number,
+  authorization?: string,
+): Promise<Record<string, unknown>> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetchImpl(url, {
+      method: "GET",
+      redirect: "manual",
+      credentials: "omit",
+      headers: {
+        accept: "application/json",
+        ...(authorization ? { authorization } : {}),
+      },
+      signal: controller.signal,
+    });
+    if (response.url && response.url !== url.toString()) throw new Error("redirected response is not trusted");
+    if (response.status !== 200 || !jsonContentType(response)) throw new Error("bounded JSON request was not accepted");
+    const parsed: unknown = JSON.parse(await readBoundedResponseText(response, maxResponseBytes));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("JSON object required");
+    return parsed as Record<string, unknown>;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function validateCloudflareGenericOidcUserInfo(
+  token: string,
+  binding: HumanProviderBinding,
+  options: ValidateCloudHumanAccessTokenOptions,
+): Promise<ValidatedCloudIdentity> {
+  const issuer = new URL(binding.normalizedIssuer);
+  const discoveryUrl = new URL(`${issuer.pathname}/.well-known/openid-configuration`, issuer.origin);
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const timeoutMs = options.timeoutMs ?? DEFAULT_HUMAN_OIDC_TIMEOUT_MS;
+  const maxResponseBytes = options.maxResponseBytes ?? DEFAULT_HUMAN_OIDC_MAX_RESPONSE_BYTES;
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0 || timeoutMs > 10_000 || !Number.isSafeInteger(timeoutMs)) throw new Error("invalid timeout");
+  if (!Number.isSafeInteger(maxResponseBytes) || maxResponseBytes <= 0 || maxResponseBytes > 1_000_000) throw new Error("invalid response limit");
+
+  const discovery = await fetchBoundedJson(discoveryUrl, fetchImpl, timeoutMs, maxResponseBytes);
+  if (typeof discovery.issuer !== "string" || normalizeIssuer(discovery.issuer) !== binding.normalizedIssuer) throw new Error("discovery issuer mismatch");
+  if (typeof discovery.userinfo_endpoint !== "string") throw new Error("userinfo endpoint missing");
+  const userInfoEndpoint = assertExactCloudflareUserInfoEndpoint(discovery.userinfo_endpoint, issuer);
+  const userInfo = await fetchBoundedJson(userInfoEndpoint, fetchImpl, timeoutMs, maxResponseBytes, `Bearer ${token}`);
+  if (typeof userInfo.iss === "string" && normalizeIssuer(userInfo.iss) !== binding.normalizedIssuer) throw new Error("userinfo issuer mismatch");
+  if (userInfo.iss !== undefined && typeof userInfo.iss !== "string") throw new Error("userinfo issuer shape invalid");
+  if (typeof userInfo.sub !== "string" || !userInfo.sub.trim() || new TextEncoder().encode(userInfo.sub).byteLength > MAX_SUBJECT_LENGTH) {
+    throw new Error("userinfo subject shape invalid");
+  }
+  return {
+    subject: userInfo.sub,
+    normalizedIssuer: binding.normalizedIssuer,
+    organizationId: binding.organizationId,
+    providerBindingId: binding.id,
+    tenantClaimValue: null,
+    claims: { iss: binding.normalizedIssuer, sub: userInfo.sub },
+  };
+}
+
+/**
+ * Validates a human OAuth bearer using an explicit provider strategy.  Generic
+ * Cloudflare OIDC app issuers use the trusted discovery/UserInfo contract;
+ * every other provider remains on the existing self-verifiable JWT path.
+ */
+export async function validateCloudHumanAccessToken(
+  token: string,
+  store: ProviderCandidateStore,
+  now = Date.now(),
+  options: ValidateCloudHumanAccessTokenOptions = {},
+): Promise<ValidatedCloudIdentity> {
+  if (store.findEnabledHumanProviderBindings) {
+    let normalizedIssuer: string;
+    try {
+      const claims = decodeJwt(token);
+      if (typeof claims.iss !== "string") return validateCloudAccessToken(token, store, now, options);
+      normalizedIssuer = normalizeIssuer(claims.iss);
+    } catch {
+      return validateCloudAccessToken(token, store, now, options);
+    }
+    let bindings: readonly HumanProviderBinding[];
+    try {
+      bindings = await store.findEnabledHumanProviderBindings({ normalizedIssuer });
+    } catch {
+      throw new CloudDomainError("ACCESS_TOKEN_NOT_AUTHORIZED", "human access token was not accepted", 401);
+    }
+    const genericBindings = bindings.filter(isExactCloudflareGenericOidcBinding);
+    if (genericBindings.length > 1) throw new CloudDomainError("AMBIGUOUS_PROVIDER_BINDING", "more than one provider binding matches the human token issuer", 401);
+    if (genericBindings.length === 1) {
+      try {
+        return await validateCloudflareGenericOidcUserInfo(token, genericBindings[0], options);
+      } catch {
+        throw new CloudDomainError("ACCESS_TOKEN_NOT_AUTHORIZED", "human access token was not accepted", 401);
+      }
+    }
+  }
+  return validateCloudAccessToken(token, store, now, options);
+}
+
 export class InMemoryProviderCandidateStore implements ProviderCandidateStore {
   constructor(private readonly candidates: readonly ProviderCandidate[]) {}
+
+  async findEnabledHumanProviderBindings(input: { normalizedIssuer: string }): Promise<readonly HumanProviderBinding[]> {
+    let normalizedIssuer: string;
+    try {
+      normalizedIssuer = normalizeIssuer(input.normalizedIssuer);
+    } catch {
+      return [];
+    }
+    return this.candidates
+      .filter((candidate) => candidate.enabled && candidate.normalizedIssuer === normalizedIssuer && typeof candidate.oauthClientId === "string")
+      .map((candidate) => ({
+        id: candidate.id,
+        organizationId: candidate.organizationId,
+        normalizedIssuer: candidate.normalizedIssuer,
+        canonicalAudience: candidate.canonicalAudience,
+        resolutionMode: candidate.resolutionMode,
+        tenantClaimName: candidate.tenantClaimName,
+        canonicalTenantClaimValue: candidate.canonicalTenantClaimValue,
+        jwksUri: candidate.jwksUri,
+        allowedAlgorithms: candidate.allowedAlgorithms,
+        enabled: candidate.enabled,
+        oauthClientId: candidate.oauthClientId!,
+      }));
+  }
 
   async findEnabledPredicateMatches(input: {
     normalizedIssuer: string;

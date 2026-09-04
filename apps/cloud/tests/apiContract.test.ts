@@ -1,6 +1,6 @@
 import { createHash, createSecretKey } from "node:crypto";
 import { SignJWT } from "jose";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { buildCloudApp, type MembershipResolutionDiagnostic } from "../src/app.js";
 import { InMemoryDeviceStore } from "../src/deviceService.js";
 import { InMemoryProviderCandidateStore, type ProviderCandidate } from "../src/providerBinding.js";
@@ -252,6 +252,49 @@ describe("Cloud HTTP contract", () => {
 
     expect(response.statusCode).toBe(201);
     expect(response.json()).toMatchObject({ deviceId, organizationId, workspaceId });
+    await server.close();
+  });
+
+  it("routes a Cloudflare Generic OIDC human bearer through trusted UserInfo", async () => {
+    const clientId = "client-oidc-api";
+    const issuer = `https://team.cloudflareaccess.com/cdn-cgi/access/sso/oidc/${clientId}`;
+    const provider: ProviderCandidate = {
+      ...enrollmentProvider,
+      id: "generic-api-binding",
+      normalizedIssuer: issuer,
+      canonicalAudience: "not-the-access-token-audience",
+      jwksUri: `${issuer}/jwks`,
+      oauthClientId: clientId,
+      organizationId: challengeOrganizationId,
+    };
+    const token = await new SignJWT({ aud: "cloudflare-issued-audience" })
+      .setProtectedHeader({ alg: "HS256" })
+      .setIssuer(issuer)
+      .setIssuedAt()
+      .setExpirationTime("10m")
+      .sign(enrollmentSecret);
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/.well-known/openid-configuration")) {
+        return new Response(JSON.stringify({ issuer, userinfo_endpoint: `${issuer}/userinfo` }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      expect(url).toBe(`${issuer}/userinfo`);
+      return new Response(JSON.stringify({ sub: "userinfo-api-user" }), { status: 200, headers: { "content-type": "application/json" } });
+    });
+    const server = buildCloudApp({
+      providerStore: new InMemoryProviderCandidateStore([provider]),
+      deviceStore: new InMemoryDeviceStore(),
+      resolveMembership: async () => ({ membershipActive: true, role: "workspace_owner", membershipId: challengeMembershipId, userId: "userinfo-api-user" }),
+      humanAccessTokenValidation: { fetchImpl },
+    });
+    const response = await server.inject({
+      method: "POST",
+      url: "/v1/devices/enrollment-challenges",
+      headers: { authorization: `Bearer ${token}` },
+      payload: { deviceId: challengeDeviceId, organizationId: challengeOrganizationId, workspaceId: challengeWorkspaceId, membershipId: challengeMembershipId },
+    });
+    expect(response.statusCode).toBe(201);
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
     await server.close();
   });
 

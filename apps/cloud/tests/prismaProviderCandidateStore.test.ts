@@ -4,6 +4,32 @@ import { JwksResolver } from "../src/jwksResolver.js";
 import { PrismaProviderCandidateStore } from "../src/stores/prismaProviderCandidateStore.js";
 
 describe("Prisma provider predicate diagnostics", () => {
+  it("returns only enabled human binding metadata for exact issuer strategy selection", async () => {
+    const findMany = vi.fn().mockResolvedValue([{
+      id: "binding-1",
+      organizationId: "org-1",
+      normalizedIssuer: "https://team.cloudflareaccess.com/cdn-cgi/access/sso/oidc/client-1",
+      canonicalAudience: "audience",
+      resolutionMode: "ISSUER_AUDIENCE_UNIQUE",
+      tenantClaimName: null,
+      canonicalTenantClaimValue: null,
+      jwksUri: "https://team.cloudflareaccess.com/cdn-cgi/access/sso/oidc/client-1/jwks",
+      allowedAlgorithms: ["RS256"],
+      enabled: true,
+      oauthClientId: "client-1",
+    }]);
+    const prisma = { organizationIdentityProvider: { findMany } } as unknown as PrismaClient;
+    const store = new PrismaProviderCandidateStore(prisma, {} as JwksResolver);
+
+    await expect(store.findEnabledHumanProviderBindings({
+      normalizedIssuer: "https://team.cloudflareaccess.com/cdn-cgi/access/sso/oidc/client-1",
+    })).resolves.toMatchObject([{ id: "binding-1", organizationId: "org-1", oauthClientId: "client-1" }]);
+    expect(findMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: { enabled: true, normalizedIssuer: "https://team.cloudflareaccess.com/cdn-cgi/access/sso/oidc/client-1" },
+      orderBy: { id: "asc" },
+    }));
+  });
+
   it("queries only enabled predicate aggregates and returns a sanitized split", async () => {
     const count = vi.fn()
       .mockResolvedValueOnce(2)
