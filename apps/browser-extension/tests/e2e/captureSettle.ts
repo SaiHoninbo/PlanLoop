@@ -37,6 +37,8 @@ export const SIDE_PANEL_SETTINGS_SEED = {
   skipWhileStreaming: true,
   diagnosticsEnabled: false,
   quickActions: DEFAULT_QUICK_ACTIONS,
+  // Keep the legacy reply key in the deterministic storage seed; it is no
+  // longer rendered or read as a user-facing control.
   quickActionToolbarCollapse: { reply: false, composer: false },
   pinnedAssistantMessages: [],
   pinnedPreviewLength: 120,
@@ -268,7 +270,6 @@ async function readSnapshot(page: Page): Promise<CaptureSettleSnapshot> {
       "skipWhileStreaming",
       "safeCollapseEnabled",
       "diagnosticsEnabled",
-      "replyToolbarCollapsed",
       "composerToolbarCollapsed",
       "sidepanel-quick-actions-list",
     ];
@@ -299,7 +300,7 @@ async function readSnapshot(page: Page): Promise<CaptureSettleSnapshot> {
       const element = document.getElementById(id);
       if (element instanceof HTMLInputElement || element instanceof HTMLSelectElement) settings[id] = element.value;
     }
-    for (const id of ["skipWhileStreaming", "safeCollapseEnabled", "diagnosticsEnabled", "replyToolbarCollapsed", "composerToolbarCollapsed"]) {
+    for (const id of ["skipWhileStreaming", "safeCollapseEnabled", "diagnosticsEnabled", "composerToolbarCollapsed"]) {
       const element = document.getElementById(id);
       if (element instanceof HTMLInputElement) settings[id] = element.checked;
     }
@@ -375,7 +376,6 @@ async function readSnapshot(page: Page): Promise<CaptureSettleSnapshot> {
       && settings.skipWhileStreaming === true
       && settings.safeCollapseEnabled === true
       && settings.diagnosticsEnabled === false
-      && settings.replyToolbarCollapsed === false
       && settings.composerToolbarCollapsed === false
       && (document.getElementById("settings-status")?.textContent?.trim() ?? "") === ""
       && document.querySelectorAll("#settings-form").length === 0

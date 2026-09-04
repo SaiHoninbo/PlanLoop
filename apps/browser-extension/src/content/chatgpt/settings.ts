@@ -5,7 +5,7 @@ import {
   saveSharedSettings,
 } from "../../shared/settingsStorage.js";
 import type { ExtensionSettings } from "../../shared/settingsSchema.js";
-import type { QuickAction, QuickActionToolbarCollapse } from "../../shared/quickActions.js";
+import type { QuickAction } from "../../shared/quickActions.js";
 
 export type { ExtensionSettings } from "../../shared/settingsSchema.js";
 
@@ -89,12 +89,13 @@ export async function persistQuickActionOrder(actionIds: readonly string[]): Pro
 }
 
 export async function persistQuickActionToolbarCollapse(
-  location: keyof QuickActionToolbarCollapse,
   collapsed: boolean,
 ): Promise<void> {
   const quickActionToolbarCollapse = {
     ...extensionSettings.quickActionToolbarCollapse,
-    [location]: collapsed,
+    // Reply toolbar state remains in persisted settings for backward
+    // compatibility, but the composer is the only supported runtime surface.
+    composer: collapsed,
   };
   extensionSettings = Object.freeze({ ...extensionSettings, quickActionToolbarCollapse });
   await saveSharedSettings(createChromeLocalSettingsStorage(), { quickActionToolbarCollapse });

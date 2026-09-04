@@ -62,7 +62,7 @@ settings_surface: sidepanel_only
 
 - 浮動 logo 透過 launcher menu 提供面板動作；toolbar action 維持直接開啟／關閉 Side Panel 的 toggle 流程。
 - Chrome 原生關閉 Side Panel 後，同步更新 ChatGPT 頁面的浮動 logo 狀態。
-- ChatGPT 頁面只保留快捷鈕執行與區塊收合；快捷鈕管理集中在 Side Panel。
+- ChatGPT 頁面只在輸入框上方提供 composer 快捷鈕執行與區塊收合；助手回覆下方不建立快捷鈕列，快捷鈕管理集中在 Side Panel。
 - Side Panel 隱藏原始對話路徑，對話節點保留目前已掛載 DOM 的保守索引策略。
 
 ## Gate 3：Trust and control UX

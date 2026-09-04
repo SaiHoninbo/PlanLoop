@@ -66,6 +66,9 @@ test("keeps conversation, performance settings, and quick actions in one tabbed 
   await expect(panel.locator("#sidepanel-settings-form")).toBeVisible();
   await expect(panel.locator("#settings-panel")).toBeVisible();
   await expect(panel.locator("#retainedMessages")).toHaveValue("20");
+  await expect(panel.locator("#replyToolbarCollapsed")).toHaveCount(0);
+  await expect(panel.getByText("收合回覆快速鈕", { exact: true })).toHaveCount(0);
+  await expect(panel.locator("#composerToolbarCollapsed")).toBeVisible();
   await expect(panel.locator('input[name="performanceProfile"][value="balanced"]')).toBeChecked();
   await expect(panel.locator("#performance-status-card")).toHaveAttribute("data-state", "ready");
   await panel.locator('input[name="performanceProfile"][value="eco"]').check();

@@ -1033,7 +1033,10 @@ function renderQuickActionUi(root: HTMLElement, messages: readonly HTMLElement[]
   const signature = JSON.stringify({
     latest: latestAssistant?.dataset.messageId ?? null,
     actions: enabledActions,
-    collapse: extensionSettings.quickActionToolbarCollapse,
+    // The persisted reply value is a legacy compatibility field. It is no
+    // longer a user-visible or runtime surface and must not trigger a UI
+    // rebuild when it changes.
+    composerCollapsed: extensionSettings.quickActionToolbarCollapse.composer,
     pinnedIds: pinnedIdList,
     streaming,
   });
@@ -1049,15 +1052,17 @@ function renderQuickActionUi(root: HTMLElement, messages: readonly HTMLElement[]
     && !hasComposer
     && messages.every(message => message.dataset.messageAuthorRole !== "assistant")
   ) return;
-  quickActionUi = createQuickActionUi(document, root, latestAssistant, extensionSettings.quickActions, extensionSettings.quickActionToolbarCollapse, streaming, {
+  quickActionUi = createQuickActionUi(document, root, latestAssistant, extensionSettings.quickActions, {
+    composer: extensionSettings.quickActionToolbarCollapse.composer,
+  }, streaming, {
     onCommand: (action, mode, selection, expectedComposer) => executeQuickAction(action, mode, selection, streaming, expectedComposer),
     onClipboardCommand: (mode, selection, activation, expectedComposer) => executeClipboardFromToolbar(mode, selection, streaming, activation, expectedComposer),
     onCommandFeedback: result => {
       const feedback = quickActionResultMessage(result);
       if (feedback) showTransientStatus(feedback.message, feedback.tone);
     },
-    onToolbarCollapseChange: (location, collapsed) => {
-      void persistQuickActionToolbarCollapse(location, collapsed).catch(() => undefined);
+    onToolbarCollapseChange: collapsed => {
+      void persistQuickActionToolbarCollapse(collapsed).catch(() => undefined);
     },
     canPin: canPinMessage,
     isPinned: isPinnedMessage,

@@ -9,6 +9,7 @@ export interface QuickAction {
 }
 
 export interface QuickActionToolbarCollapse {
+  /** Legacy persisted value retained for compatibility; no runtime surface reads it. */
   reply: boolean;
   composer: boolean;
 }

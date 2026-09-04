@@ -13,8 +13,8 @@ Required checks:
 - Load the unpacked production `dist/` build in system Google Chrome.
 - Confirm long conversation collapse shows the collapsed count badge on the floating launcher; no fixed Restore card is present.
 - Open the launcher menu, choose Restore All, and confirm it prevents same-conversation recollapse and clears the badge.
-- Confirm both Quick Actions toolbars appear: below the latest completed assistant reply and above the composer.
-- Confirm the input Quick Actions toolbar collapses and retains its state after reload; no reply toolbar should appear under assistant replies.
+- Confirm the single composer Quick Actions toolbar appears above the composer; no reply toolbar should appear under assistant replies.
+- Confirm the composer Quick Actions toolbar collapses and retains its state after reload.
 - Confirm each action can switch between `↵` insert-at-caret and `➤` insert-and-send, and that the choice persists per action.
 - Confirm an existing composer draft is preserved, selected text is replaced, and the caret moves after inserted text.
 - In the Side Panel「快速鈕」頁籤, confirm all 10 department template packs appear, replace requires confirmation, append preserves existing actions, and saving/reloading retains the applied pack.

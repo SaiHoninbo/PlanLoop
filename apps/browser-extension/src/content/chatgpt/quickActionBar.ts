@@ -9,8 +9,6 @@ export const CLIPBOARD_ACTION_ATTRIBUTE = "data-planloop-clipboard-action";
 export const CLIPBOARD_ACTION_ID = "planloop-clipboard";
 const SEND_DEDUPE_WINDOW_MS = 750;
 
-type QuickActionToolbarLocation = "reply" | "composer";
-
 export interface ComposerSelection {
   composer: HTMLElement;
   start?: number;
@@ -192,7 +190,7 @@ export interface QuickActionUiCallbacks {
     expectedComposer?: ExpectedComposer,
   ): QuickActionCommandOutcome;
   onCommandFeedback?(result: QuickActionCommandResult): void;
-  onToolbarCollapseChange(location: QuickActionToolbarLocation, collapsed: boolean): void;
+  onToolbarCollapseChange(collapsed: boolean): void;
   canPin(message: HTMLElement): boolean;
   isPinned(message: HTMLElement): boolean;
   onTogglePin(message: HTMLElement): void;
@@ -224,7 +222,7 @@ interface ToolbarCallbacks {
   onCommand(action: QuickAction, mode: QuickActionClickMode, selection: ComposerSelection | null, expectedComposer?: ExpectedComposer): QuickActionCommandOutcome;
   onClipboardCommand?(mode: QuickActionClickMode, selection: ComposerSelection | null, activation: ClipboardActivation, expectedComposer?: ExpectedComposer): QuickActionCommandOutcome;
   onCommandFeedback?(result: QuickActionCommandResult): void;
-  onCollapseChange(location: QuickActionToolbarLocation, collapsed: boolean): void;
+  onCollapseChange(collapsed: boolean): void;
 }
 
 function enabledActions(actions: readonly QuickAction[]): QuickAction[] {
@@ -1780,8 +1778,6 @@ function createClipboardGroup(
 function createToolbar(
   document: Document,
   anchor: HTMLElement,
-  placement: "before" | "after",
-  location: QuickActionToolbarLocation,
   actions: readonly QuickAction[],
   collapsed: boolean,
   streaming: boolean,
@@ -1789,24 +1785,23 @@ function createToolbar(
   expectedComposer?: ExpectedComposer,
 ): HTMLElement | null {
   const validActions = enabledActions(actions);
-  if (validActions.length === 0 && location !== "composer") return null;
 
   const container = document.createElement("section");
   container.dataset.planloopOwned = "quick-actions";
   container.dataset.planloopQuickActions = "true";
-  container.dataset.planloopQuickActionLocation = location;
-  container.className = `planloop-quick-action-panel planloop-quick-action-panel-${location}`;
+  container.dataset.planloopQuickActionLocation = "composer";
+  container.className = "planloop-quick-action-panel planloop-quick-action-panel-composer";
 
-  const toolbarLabel = location === "reply" ? "回覆快捷鈕" : "輸入快捷鈕";
+  const toolbarLabel = "輸入快捷鈕";
 
   const collapse = document.createElement("button");
   collapse.type = "button";
   collapse.className = "planloop-quick-action-collapse";
-  collapse.dataset.planloopQuickActionCollapse = location;
-  collapse.setAttribute("aria-controls", `planloop-quick-actions-${location}-content`);
+  collapse.dataset.planloopQuickActionCollapse = "composer";
+  collapse.setAttribute("aria-controls", "planloop-quick-actions-composer-content");
 
   const content = document.createElement("div");
-  content.id = `planloop-quick-actions-${location}-content`;
+  content.id = "planloop-quick-actions-composer-content";
   content.dataset.planloopQuickActionsContent = "true";
   content.className = "planloop-quick-action-content";
   content.setAttribute("role", "toolbar");
@@ -1824,7 +1819,7 @@ function createToolbar(
   collapse.addEventListener("click", () => {
     const nextCollapsed = !content.hidden;
     updateCollapse(nextCollapsed);
-    callbacks.onCollapseChange(location, nextCollapsed);
+    callbacks.onCollapseChange(nextCollapsed);
   });
 
   for (const action of validActions) {
@@ -1865,12 +1860,11 @@ function createToolbar(
     content.append(group);
   }
 
-  if (location === "composer" && expectedComposer) content.append(createClipboardGroup(document, streaming, callbacks, expectedComposer));
+  if (expectedComposer) content.append(createClipboardGroup(document, streaming, callbacks, expectedComposer));
 
   container.append(content, collapse);
   updateCollapse(collapsed);
-  if (placement === "before") anchor.before(container);
-  else anchor.after(container);
+  anchor.before(container);
   return container;
 }
 
@@ -1907,7 +1901,7 @@ export function createQuickActionUi(
   root: HTMLElement,
   latestAssistant: HTMLElement | null,
   actions: readonly QuickAction[],
-  collapseState: { reply: boolean; composer: boolean },
+  collapseState: { composer: boolean },
   streaming: boolean,
   callbacks: QuickActionUiCallbacks,
 ): QuickActionUiHandle {
@@ -1941,8 +1935,6 @@ export function createQuickActionUi(
     ? createToolbar(
       document,
       composerAnchor,
-      "before",
-      "composer",
       actions,
       collapseState.composer,
       streaming,

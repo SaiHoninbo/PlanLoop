@@ -974,7 +974,7 @@ describe("pin visibility", () => {
       root,
       message,
       [],
-      { reply: false, composer: false },
+      { composer: false },
       false,
       {
         onCommand: () => ({ status: "FILLED" }),
@@ -1020,7 +1020,7 @@ describe("pin visibility", () => {
       root,
       message,
       [],
-      { reply: false, composer: false },
+      { composer: false },
       false,
       {
         onCommand: () => ({ status: "FILLED" }),
@@ -1073,7 +1073,7 @@ describe("direct quick-action toolbar", () => {
       root,
       assistant,
       actions,
-      { reply: false, composer: false },
+      { composer: false },
       streaming,
       {
         onCommand: (nextAction, mode) => {
@@ -1096,6 +1096,42 @@ describe("direct quick-action toolbar", () => {
 
     expect(root.querySelector("[data-planloop-quick-action-location='reply']")).toBeNull();
     expect(root.querySelector("[data-planloop-quick-action-location='composer']")).not.toBeNull();
+
+    handle.dispose();
+    dom.window.close();
+  });
+
+  it("reports composer collapse changes without a reply toolbar", () => {
+    const dom = createDom(`
+      <main>
+        <article data-message-author-role="assistant" data-message-id="assistant-1">reply</article>
+        <form><textarea aria-label="Message"></textarea></form>
+      </main>
+    `);
+    const root = dom.window.document.querySelector("main") as HTMLElement;
+    const onToolbarCollapseChange = vi.fn();
+    const handle = createQuickActionUi(
+      dom.window.document,
+      root,
+      null,
+      [action("summary", "總結", "請整理")],
+      { composer: false },
+      false,
+      {
+        onCommand: () => ({ status: "FILLED" }),
+        onToolbarCollapseChange,
+        canPin: () => false,
+        isPinned: () => false,
+        onTogglePin: vi.fn(),
+      },
+    );
+
+    expect(root.querySelector("[data-planloop-quick-action-location='reply']")).toBeNull();
+    const collapse = root.querySelector<HTMLButtonElement>("[data-planloop-quick-action-collapse='composer']")!;
+    expect(collapse.getAttribute("aria-label")).toBe("收合輸入快捷鈕");
+    collapse.click();
+    expect(onToolbarCollapseChange).toHaveBeenCalledTimes(1);
+    expect(onToolbarCollapseChange).toHaveBeenCalledWith(true);
 
     handle.dispose();
     dom.window.close();
@@ -1169,7 +1205,7 @@ describe("direct quick-action toolbar", () => {
       root,
       assistant,
       [],
-      { reply: false, composer: false },
+      { composer: false },
       false,
       {
         onCommand: () => ({ status: "FILLED" }),
@@ -1216,7 +1252,7 @@ describe("direct quick-action toolbar", () => {
       root,
       assistant,
       [action("summary", "總結", "請整理")],
-      { reply: false, composer: false },
+      { composer: false },
       false,
       {
         onCommand: () => ({ status: "BLOCKED", reason: "STREAMING" }),
@@ -1272,7 +1308,7 @@ describe("direct quick-action toolbar", () => {
       root,
       null,
       [action("summary", "總結", "請整理")],
-      { reply: false, composer: false },
+      { composer: false },
       false,
       {
         onCommand: (_nextAction, mode, selection, expectedComposer) => {
@@ -1343,7 +1379,7 @@ describe("direct quick-action toolbar", () => {
       root,
       null,
       [action("summary", "總結", "固定到底部")],
-      { reply: false, composer: false },
+      { composer: false },
       false,
       {
         onCommand: (_nextAction, _mode, selection, expectedComposer) => {

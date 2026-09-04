@@ -13,7 +13,7 @@ import {
 } from "../shared/performanceProfiles.js";
 
 const numberFields = ["retainedMessages", "collapseThreshold", "mutationDebounceMs", "pinnedPreviewLength"] as const;
-const booleanFields = ["skipWhileStreaming", "safeCollapseEnabled", "diagnosticsEnabled", "replyToolbarCollapsed", "composerToolbarCollapsed"] as const;
+const booleanFields = ["skipWhileStreaming", "safeCollapseEnabled", "diagnosticsEnabled", "composerToolbarCollapsed"] as const;
 
 function inputElement(value: Element | RadioNodeList | null): HTMLInputElement | null {
   return value && "tagName" in value && value.tagName === "INPUT" ? value as HTMLInputElement : null;
@@ -112,7 +112,6 @@ export function renderSettingsDrawer(form: HTMLFormElement, settings: ExtensionS
     skipWhileStreaming: settings.skipWhileStreaming,
     safeCollapseEnabled: settings.safeCollapseEnabled,
     diagnosticsEnabled: settings.diagnosticsEnabled,
-    replyToolbarCollapsed: settings.quickActionToolbarCollapse.reply,
     composerToolbarCollapsed: settings.quickActionToolbarCollapse.composer,
   };
   for (const id of booleanFields) {
@@ -181,7 +180,6 @@ export function readSettingsDrawer(form: HTMLFormElement, current: ExtensionSett
     diagnosticsEnabled: checked("diagnosticsEnabled"),
     quickActionToolbarCollapse: {
       ...current.quickActionToolbarCollapse,
-      reply: checked("replyToolbarCollapsed"),
       composer: checked("composerToolbarCollapsed"),
     },
     quickActions: readQuickActionEditors(form),

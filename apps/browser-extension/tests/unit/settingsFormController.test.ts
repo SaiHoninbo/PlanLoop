@@ -16,7 +16,6 @@ describe("settings drawer controller", () => {
       <input name="skipWhileStreaming" type="checkbox" />
       <input name="safeCollapseEnabled" type="checkbox" />
       <input name="diagnosticsEnabled" type="checkbox" />
-      <input name="replyToolbarCollapsed" type="checkbox" />
       <input name="composerToolbarCollapsed" type="checkbox" />
     </form>`).window.document;
     const form = document.querySelector<HTMLFormElement>("form")!;
@@ -24,7 +23,7 @@ describe("settings drawer controller", () => {
 
     renderSettingsDrawer(form, settings);
     expect((form.elements.namedItem("retainedMessages") as HTMLInputElement).value).toBe("40");
-    expect((form.elements.namedItem("replyToolbarCollapsed") as HTMLInputElement).checked).toBe(true);
+    expect(form.elements.namedItem("replyToolbarCollapsed")).toBeNull();
     expect((form.querySelector('input[name="performanceProfile"][value="custom"]') as HTMLInputElement).checked).toBe(true);
 
     (form.elements.namedItem("retainedMessages") as HTMLInputElement).value = "25";
@@ -33,6 +32,10 @@ describe("settings drawer controller", () => {
       retainedMessages: 25,
       quickActionToolbarCollapse: { reply: true, composer: true },
     });
+
+    // The obsolete reply value remains untouched in persisted settings even
+    // though the Side Panel no longer renders a corresponding control.
+    expect((readSettingsDrawer(form, settings).quickActionToolbarCollapse as { reply: boolean; composer: boolean }).reply).toBe(true);
   });
 
   it("renders and reads quick-action CRUD fields and pinned preview length", () => {
@@ -44,7 +47,6 @@ describe("settings drawer controller", () => {
       <input name="skipWhileStreaming" type="checkbox" />
       <input name="safeCollapseEnabled" type="checkbox" />
       <input name="diagnosticsEnabled" type="checkbox" />
-      <input name="replyToolbarCollapsed" type="checkbox" />
       <input name="composerToolbarCollapsed" type="checkbox" />
       <span id="sidepanel-quick-action-count"></span>
       <div id="sidepanel-quick-actions-list"></div>

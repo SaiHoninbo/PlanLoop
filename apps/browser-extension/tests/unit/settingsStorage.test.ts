@@ -96,4 +96,21 @@ describe("settings storage", () => {
       diagnosticsEnabled: true,
     });
   });
+
+  it("round-trips the legacy reply collapse value while updating composer collapse", async () => {
+    const storage = new MemorySettingsStorage();
+    await saveSharedSettings(storage, {
+      quickActionToolbarCollapse: { reply: true, composer: false },
+    });
+
+    // Side Panel writes the complete compatibility object returned by its
+    // controller. The obsolete reply value must survive that write unchanged.
+    await saveSharedSettings(storage, {
+      quickActionToolbarCollapse: { reply: true, composer: true },
+    });
+
+    await expect(loadSharedSettings(storage)).resolves.toMatchObject({
+      quickActionToolbarCollapse: { reply: true, composer: true },
+    });
+  });
 });
