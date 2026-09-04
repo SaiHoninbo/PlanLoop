@@ -77,6 +77,7 @@ const MAX_DIAGNOSTIC_AUDIENCES = 64;
 const MAX_DIAGNOSTIC_AUDIENCE_LENGTH = 512;
 const MAX_DIAGNOSTIC_ISSUER_LENGTH = 2_048;
 const MAX_DIAGNOSTIC_WAIT_MS = 50;
+const MAX_SUBJECT_LENGTH = 512;
 
 function sanitizePredicateDiagnostic(value: unknown): ProviderTokenPredicateDiagnostic | null {
   if (typeof value !== "object" || value === null) return null;
@@ -225,7 +226,12 @@ export async function validateCloudAccessToken(
       });
       if (typeof result.payload.iss !== "string" || !result.payload.iss.trim()) continue;
       if (normalizeIssuer(result.payload.iss) !== candidate.normalizedIssuer) continue;
-      if (typeof result.payload.sub !== "string" || typeof result.payload.exp !== "number") continue;
+      if (
+        typeof result.payload.sub !== "string" ||
+        !result.payload.sub.trim() ||
+        result.payload.sub.length > MAX_SUBJECT_LENGTH ||
+        typeof result.payload.exp !== "number"
+      ) continue;
       if (result.payload.nbf !== undefined && typeof result.payload.nbf !== "number") continue;
       let verifiedIssuer: string;
       try {

@@ -402,6 +402,20 @@ describe("provider authority resolution", () => {
       .setExpirationTime("10m")
       .sign(secret), store(cloudflareCandidate))).rejects.toMatchObject({ code: "ACCESS_ASSERTION_TOKEN_TYPE_INVALID" });
 
+    for (const invalidSubject of ["", "   ", "x".repeat(513)]) {
+      const serviceAssertion = await new SignJWT({ sub: invalidSubject, type: "app" })
+        .setProtectedHeader({ alg: "HS256" })
+        .setIssuer(cloudflareCandidate.normalizedIssuer)
+        .setAudience(cloudflareCandidate.canonicalAudience)
+        .setIssuedAt()
+        .setExpirationTime("10m")
+        .sign(secret);
+      await expect(validateCloudflareAccessAssertion(serviceAssertion, store(cloudflareCandidate))).rejects.toMatchObject({
+        code: "ACCESS_TOKEN_NOT_AUTHORIZED",
+        httpStatus: 401,
+      });
+    }
+
     const spoofedCloudflareCandidate: ProviderCandidate = {
       ...cloudflareCandidate,
       id: "spoofed-cloudflare-binding",
