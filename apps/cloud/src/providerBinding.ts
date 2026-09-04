@@ -30,13 +30,85 @@ export interface PublicProviderDiscovery {
   providers: readonly PublicProviderMetadata[];
 }
 
+/**
+ * A deliberately value-free view of the provider predicates used to bound
+ * access-token validation.  This is suitable for a sanitized diagnostic sink:
+ * it contains no token material, claim values, provider identifiers, or
+ * cryptographic errors.
+ */
+export interface ProviderTokenPredicateDiagnostic {
+  issuerMatchesAnyEnabledBinding: boolean;
+  audienceMatchesAnyEnabledBinding: boolean;
+  issuerAudienceCandidateMatch: boolean;
+  candidateCount: number;
+}
+
 export interface ProviderCandidateStore {
   findCandidates(input: {
     unverifiedIssuer: string;
     unverifiedAudiences: readonly string[];
     unverifiedKeyId?: string;
   }): Promise<readonly ProviderCandidate[]>;
+  /**
+   * Reads only the enabled binding predicates.  Implementations must not
+   * resolve JWKS or return binding identities from this diagnostic path.
+   */
+  findEnabledPredicateMatches?(input: {
+    normalizedIssuer: string;
+    unverifiedAudiences: readonly string[];
+  }): Promise<ProviderTokenPredicateDiagnostic>;
   findPublicProviders?(organizationSlug: string): Promise<PublicProviderDiscovery | null>;
+}
+
+export type ProviderTokenPredicateDiagnosticSink = (
+  diagnostic: ProviderTokenPredicateDiagnostic,
+) => void | Promise<void>;
+
+export interface ValidateCloudAccessTokenOptions {
+  /**
+   * Optional, failure-only, sanitized observation.  Sink failures are
+   * intentionally ignored so diagnostics can never alter authorization.
+   */
+  onPredicateDiagnostic?: ProviderTokenPredicateDiagnosticSink;
+}
+
+const MAX_DIAGNOSTIC_CANDIDATE_COUNT = 1_000;
+const MAX_DIAGNOSTIC_AUDIENCES = 64;
+const MAX_DIAGNOSTIC_AUDIENCE_LENGTH = 512;
+const MAX_DIAGNOSTIC_ISSUER_LENGTH = 2_048;
+const MAX_DIAGNOSTIC_WAIT_MS = 50;
+
+function sanitizePredicateDiagnostic(value: unknown): ProviderTokenPredicateDiagnostic | null {
+  if (typeof value !== "object" || value === null) return null;
+  const candidate = value as Record<string, unknown>;
+  const issuerMatchesAnyEnabledBinding = candidate.issuerMatchesAnyEnabledBinding;
+  const audienceMatchesAnyEnabledBinding = candidate.audienceMatchesAnyEnabledBinding;
+  const issuerAudienceCandidateMatch = candidate.issuerAudienceCandidateMatch;
+  const candidateCount = candidate.candidateCount;
+  if (
+    typeof issuerMatchesAnyEnabledBinding !== "boolean" ||
+    typeof audienceMatchesAnyEnabledBinding !== "boolean" ||
+    typeof issuerAudienceCandidateMatch !== "boolean" ||
+    typeof candidateCount !== "number" ||
+    !Number.isSafeInteger(candidateCount) ||
+    candidateCount < 0 ||
+    candidateCount > MAX_DIAGNOSTIC_CANDIDATE_COUNT
+  ) {
+    return null;
+  }
+  if (
+    (candidateCount === 0 && issuerAudienceCandidateMatch) ||
+    (candidateCount > 0 && !issuerAudienceCandidateMatch) ||
+    (issuerAudienceCandidateMatch && (!issuerMatchesAnyEnabledBinding || !audienceMatchesAnyEnabledBinding))
+  ) {
+    return null;
+  }
+  return {
+    issuerMatchesAnyEnabledBinding,
+    audienceMatchesAnyEnabledBinding,
+    issuerAudienceCandidateMatch,
+    candidateCount,
+  };
 }
 
 export interface ValidatedCloudIdentity {
@@ -67,14 +139,59 @@ export function assertProviderBindingSet(bindings: readonly ProviderBindingDescr
 
 function asAudiences(value: unknown): string[] {
   if (typeof value === "string") return [value];
-  if (Array.isArray(value) && value.every((item) => typeof item === "string")) return value;
+  if (Array.isArray(value) && Array.from(value).every((item) => typeof item === "string")) return value;
   return [];
+}
+
+/**
+ * Decode only the unverified authority hints and ask the configured store for
+ * a value-free predicate split.  A missing diagnostic capability or malformed
+ * token yields no observation rather than weakening the normal validator.
+ */
+export async function inspectCloudAccessTokenPredicates(
+  token: string,
+  store: ProviderCandidateStore,
+): Promise<ProviderTokenPredicateDiagnostic | null> {
+  if (!store.findEnabledPredicateMatches) return null;
+  let unverifiedClaims: JWTPayload;
+  let unverifiedHeader: ReturnType<typeof decodeProtectedHeader>;
+  try {
+    unverifiedClaims = decodeJwt(token);
+    unverifiedHeader = decodeProtectedHeader(token);
+  } catch {
+    return null;
+  }
+  const unverifiedIssuer = typeof unverifiedClaims.iss === "string" ? unverifiedClaims.iss : "";
+  const unverifiedAudiences = asAudiences(unverifiedClaims.aud);
+  if (
+    !unverifiedIssuer ||
+    unverifiedIssuer.length > MAX_DIAGNOSTIC_ISSUER_LENGTH ||
+    !unverifiedAudiences.length ||
+    unverifiedAudiences.length > MAX_DIAGNOSTIC_AUDIENCES ||
+    unverifiedAudiences.some((audience) => !audience.trim() || audience.length > MAX_DIAGNOSTIC_AUDIENCE_LENGTH) ||
+    typeof unverifiedHeader.alg !== "string"
+  ) return null;
+  let normalizedIssuer: string;
+  try {
+    normalizedIssuer = normalizeIssuer(unverifiedIssuer);
+  } catch {
+    return null;
+  }
+  try {
+    return sanitizePredicateDiagnostic(await store.findEnabledPredicateMatches({
+      normalizedIssuer,
+      unverifiedAudiences,
+    }));
+  } catch {
+    return null;
+  }
 }
 
 export async function validateCloudAccessToken(
   token: string,
   store: ProviderCandidateStore,
   now = Date.now(),
+  options: ValidateCloudAccessTokenOptions = {},
 ): Promise<ValidatedCloudIdentity> {
   let unverifiedClaims: JWTPayload;
   let unverifiedHeader: ReturnType<typeof decodeProtectedHeader>;
@@ -141,6 +258,31 @@ export async function validateCloudAccessToken(
   }
 
   if (validated.length === 0) {
+    if (options.onPredicateDiagnostic) {
+      // Keep the observational lookup bounded: a slow or failing diagnostic
+      // implementation must not change denial semantics or hold the request
+      // open indefinitely.  The sink itself is still fire-and-forget.
+      let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+      const timeout = new Promise<null>((resolve) => {
+        timeoutHandle = setTimeout(() => resolve(null), MAX_DIAGNOSTIC_WAIT_MS);
+      });
+      try {
+        const diagnostic = await Promise.race([inspectCloudAccessTokenPredicates(token, store), timeout]);
+        if (diagnostic) {
+          // Defer invocation itself so a synchronous sink implementation cannot
+          // delay the authorization denial path. Promise chaining also catches
+          // both synchronous throws and rejected sink promises.
+          void Promise.resolve()
+            .then(() => options.onPredicateDiagnostic!(diagnostic))
+            .catch(() => undefined);
+        }
+      } catch {
+        // Diagnostics are strictly observational and must never alter the
+        // authorization result or leak storage/cryptographic failures.
+      } finally {
+        if (timeoutHandle) clearTimeout(timeoutHandle);
+      }
+    }
     throw new CloudDomainError("ACCESS_TOKEN_NOT_AUTHORIZED", "no provider binding validated the token", 401);
   }
   if (validated.length !== 1) {
@@ -153,8 +295,9 @@ export async function validateCloudflareAccessAssertion(
   assertion: string,
   store: ProviderCandidateStore,
   now = Date.now(),
+  options: ValidateCloudAccessTokenOptions = {},
 ): Promise<ValidatedCloudIdentity> {
-  const identity = await validateCloudAccessToken(assertion, store, now);
+  const identity = await validateCloudAccessToken(assertion, store, now, options);
   if (identity.claims.type !== "app") {
     throw new CloudDomainError("ACCESS_ASSERTION_TOKEN_TYPE_INVALID", "Cloudflare Access application token is required", 401);
   }
@@ -172,6 +315,54 @@ export async function validateCloudflareAccessAssertion(
 
 export class InMemoryProviderCandidateStore implements ProviderCandidateStore {
   constructor(private readonly candidates: readonly ProviderCandidate[]) {}
+
+  async findEnabledPredicateMatches(input: {
+    normalizedIssuer: string;
+    unverifiedAudiences: readonly string[];
+  }): Promise<ProviderTokenPredicateDiagnostic> {
+    if (
+      typeof input.normalizedIssuer !== "string" ||
+      input.normalizedIssuer.length > MAX_DIAGNOSTIC_ISSUER_LENGTH ||
+      !Array.isArray(input.unverifiedAudiences) ||
+      input.unverifiedAudiences.length > MAX_DIAGNOSTIC_AUDIENCES ||
+      Array.from(input.unverifiedAudiences).some((audience) =>
+        typeof audience !== "string" || !audience.trim() || audience.length > MAX_DIAGNOSTIC_AUDIENCE_LENGTH,
+      )
+    ) {
+      return {
+        issuerMatchesAnyEnabledBinding: false,
+        audienceMatchesAnyEnabledBinding: false,
+        issuerAudienceCandidateMatch: false,
+        candidateCount: 0,
+      };
+    }
+    let normalizedIssuer: string;
+    try {
+      normalizedIssuer = normalizeIssuer(input.normalizedIssuer);
+    } catch {
+      return {
+        issuerMatchesAnyEnabledBinding: false,
+        audienceMatchesAnyEnabledBinding: false,
+        issuerAudienceCandidateMatch: false,
+        candidateCount: 0,
+      };
+    }
+
+    const enabled = this.candidates.filter((candidate) => candidate.enabled);
+    const issuerMatchesAnyEnabledBinding = enabled.some((candidate) => candidate.normalizedIssuer === normalizedIssuer);
+    const audienceMatchesAnyEnabledBinding = enabled.some((candidate) => input.unverifiedAudiences.includes(candidate.canonicalAudience));
+    const matchingCandidates = enabled.filter((candidate) =>
+      candidate.normalizedIssuer === normalizedIssuer &&
+      input.unverifiedAudiences.includes(candidate.canonicalAudience),
+    );
+    const matchingBindingIds = new Set(matchingCandidates.map((candidate) => candidate.id));
+    return {
+      issuerMatchesAnyEnabledBinding,
+      audienceMatchesAnyEnabledBinding,
+      issuerAudienceCandidateMatch: matchingBindingIds.size > 0,
+      candidateCount: Math.min(matchingBindingIds.size, MAX_DIAGNOSTIC_CANDIDATE_COUNT),
+    };
+  }
 
   async findCandidates(input: {
     unverifiedIssuer: string;

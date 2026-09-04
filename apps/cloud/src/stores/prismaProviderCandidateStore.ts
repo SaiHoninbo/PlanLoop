@@ -6,17 +6,88 @@ import type {
   PublicProviderDiscovery,
   ProviderCandidate,
   ProviderCandidateStore,
+  ProviderTokenPredicateDiagnostic,
 } from "../providerBinding.js";
 
 function resolutionMode(value: ProviderResolutionMode): ProviderCandidate["resolutionMode"] {
   return value === "ISSUER_AUDIENCE_TENANT_CLAIM" ? value : "ISSUER_AUDIENCE_UNIQUE";
 }
 
+const MAX_PREDICATE_AUDIENCES = 64;
+const MAX_PREDICATE_COUNT = 1_000;
+
 export class PrismaProviderCandidateStore implements ProviderCandidateStore {
   constructor(
     private readonly prisma: PrismaClient,
     private readonly jwks: JwksResolver,
   ) {}
+
+  async findEnabledPredicateMatches(input: {
+    normalizedIssuer: string;
+    unverifiedAudiences: readonly string[];
+  }): Promise<ProviderTokenPredicateDiagnostic> {
+    if (
+      typeof input.normalizedIssuer !== "string" ||
+      input.normalizedIssuer.length > 2_048 ||
+      !Array.isArray(input.unverifiedAudiences) ||
+      input.unverifiedAudiences.length > MAX_PREDICATE_AUDIENCES
+    ) {
+      return {
+        issuerMatchesAnyEnabledBinding: false,
+        audienceMatchesAnyEnabledBinding: false,
+        issuerAudienceCandidateMatch: false,
+        candidateCount: 0,
+      };
+    }
+    let normalizedIssuer: string;
+    try {
+      normalizedIssuer = normalizeIssuer(input.normalizedIssuer);
+    } catch {
+      return {
+        issuerMatchesAnyEnabledBinding: false,
+        audienceMatchesAnyEnabledBinding: false,
+        issuerAudienceCandidateMatch: false,
+        candidateCount: 0,
+      };
+    }
+
+    const audiences = [...new Set(input.unverifiedAudiences)]
+      .filter((audience): audience is string => typeof audience === "string")
+      .slice(0, MAX_PREDICATE_AUDIENCES);
+    if (
+      audiences.length === 0 ||
+      input.unverifiedAudiences.some((audience) => typeof audience !== "string" || !audience.trim() || audience.length > 512)
+    ) {
+      return {
+        issuerMatchesAnyEnabledBinding: false,
+        audienceMatchesAnyEnabledBinding: false,
+        issuerAudienceCandidateMatch: false,
+        candidateCount: 0,
+      };
+    }
+
+    // These aggregate queries intentionally read only predicate existence and
+    // cardinality.  They neither resolve JWKS nor expose provider identities,
+    // tenant values, or other persisted configuration to the diagnostic
+    // caller, and avoid returning an attacker-sized row set.
+    const [issuerCount, audienceCount, matchingCount] = await Promise.all([
+      this.prisma.organizationIdentityProvider.count({
+        where: { enabled: true, normalizedIssuer },
+      }),
+      this.prisma.organizationIdentityProvider.count({
+        where: { enabled: true, canonicalAudience: { in: audiences } },
+      }),
+      this.prisma.organizationIdentityProvider.count({
+        where: { enabled: true, normalizedIssuer, canonicalAudience: { in: audiences } },
+      }),
+    ]);
+    return {
+      issuerMatchesAnyEnabledBinding: issuerCount > 0,
+      audienceMatchesAnyEnabledBinding: audienceCount > 0,
+      issuerAudienceCandidateMatch: matchingCount > 0,
+      candidateCount: Math.min(matchingCount, MAX_PREDICATE_COUNT),
+    };
+  }
 
   async findCandidates(input: {
     unverifiedIssuer: string;

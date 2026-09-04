@@ -5,6 +5,7 @@ import { CloudDomainError } from "../src/errors.js";
 import {
   assertProviderBindingSet,
   InMemoryProviderCandidateStore,
+  inspectCloudAccessTokenPredicates,
   validateCloudAccessToken,
   validateCloudflareAccessAssertion,
   type ProviderCandidate,
@@ -39,7 +40,234 @@ function store(...candidates: ProviderCandidate[]) {
   return new InMemoryProviderCandidateStore(candidates);
 }
 
+async function flushDiagnosticDispatch(): Promise<void> {
+  await new Promise<void>((resolve) => setTimeout(resolve, 0));
+}
+
 describe("provider authority resolution", () => {
+  it("splits issuer, audience, and same-binding predicates without exposing values", async () => {
+    const signed = await token({ aud: ["planloop-cloud"] });
+    const diagnostic = await inspectCloudAccessTokenPredicates(signed, store(
+      { ...base, verificationKey: secret },
+      { ...base, id: "audience-only", normalizedIssuer: "https://other.example", verificationKey: secret },
+      { ...base, id: "disabled", enabled: false, verificationKey: secret },
+    ));
+
+    expect(diagnostic).toEqual({
+      issuerMatchesAnyEnabledBinding: true,
+      audienceMatchesAnyEnabledBinding: true,
+      issuerAudienceCandidateMatch: true,
+      candidateCount: 1,
+    });
+    expect(Object.keys(diagnostic ?? {}).sort()).toEqual([
+      "audienceMatchesAnyEnabledBinding",
+      "candidateCount",
+      "issuerAudienceCandidateMatch",
+      "issuerMatchesAnyEnabledBinding",
+    ]);
+  });
+
+  it("distinguishes issuer-only and audience-only matches", async () => {
+    const issuerOnly = await new SignJWT({ sub: "user-1" })
+      .setProtectedHeader({ alg: "HS256" })
+      .setIssuer("https://idp.example")
+      .setAudience("unbound-audience")
+      .setIssuedAt()
+      .setExpirationTime("10m")
+      .sign(secret);
+    await expect(inspectCloudAccessTokenPredicates(issuerOnly, store({ ...base, verificationKey: secret }))).resolves.toEqual({
+      issuerMatchesAnyEnabledBinding: true,
+      audienceMatchesAnyEnabledBinding: false,
+      issuerAudienceCandidateMatch: false,
+      candidateCount: 0,
+    });
+
+    const audienceOnly = await new SignJWT({ sub: "user-1" })
+      .setProtectedHeader({ alg: "HS256" })
+      .setIssuer("https://other.example")
+      .setAudience("planloop-cloud")
+      .setIssuedAt()
+      .setExpirationTime("10m")
+      .sign(secret);
+    await expect(inspectCloudAccessTokenPredicates(audienceOnly, store({ ...base, verificationKey: secret }))).resolves.toEqual({
+      issuerMatchesAnyEnabledBinding: false,
+      audienceMatchesAnyEnabledBinding: true,
+      issuerAudienceCandidateMatch: false,
+      candidateCount: 0,
+    });
+  });
+
+  it("reports both independent hints while rejecting a cross-binding pair", async () => {
+    const crossBindingToken = await new SignJWT({ sub: "user-1" })
+      .setProtectedHeader({ alg: "HS256" })
+      .setIssuer("https://idp.example")
+      .setAudience("desktop-audience")
+      .setIssuedAt()
+      .setExpirationTime("10m")
+      .sign(secret);
+    await expect(inspectCloudAccessTokenPredicates(crossBindingToken, store(
+      { ...base, canonicalAudience: "operator-audience", verificationKey: secret },
+      { ...base, id: "desktop-binding", normalizedIssuer: "https://desktop.example", canonicalAudience: "desktop-audience", verificationKey: secret },
+    ))).resolves.toEqual({
+      issuerMatchesAnyEnabledBinding: true,
+      audienceMatchesAnyEnabledBinding: true,
+      issuerAudienceCandidateMatch: false,
+      candidateCount: 0,
+    });
+    await expect(validateCloudAccessToken(crossBindingToken, store(
+      { ...base, canonicalAudience: "operator-audience", verificationKey: secret },
+      { ...base, id: "desktop-binding", normalizedIssuer: "https://desktop.example", canonicalAudience: "desktop-audience", verificationKey: secret },
+    ))).rejects.toMatchObject({ code: "ACCESS_TOKEN_NOT_AUTHORIZED", httpStatus: 401 });
+  });
+
+  it("keeps an unknown audience and disabled matches out of enabled predicates", async () => {
+    const unknownAudience = await new SignJWT({ sub: "user-1" })
+      .setProtectedHeader({ alg: "HS256" })
+      .setIssuer("https://idp.example")
+      .setAudience("unknown-audience")
+      .setIssuedAt()
+      .setExpirationTime("10m")
+      .sign(secret);
+    await expect(inspectCloudAccessTokenPredicates(unknownAudience, store(
+      { ...base, canonicalAudience: "operator-audience", verificationKey: secret },
+      { ...base, id: "desktop", canonicalAudience: "desktop-audience", verificationKey: secret },
+    ))).resolves.toEqual({
+      issuerMatchesAnyEnabledBinding: true,
+      audienceMatchesAnyEnabledBinding: false,
+      issuerAudienceCandidateMatch: false,
+      candidateCount: 0,
+    });
+
+    await expect(inspectCloudAccessTokenPredicates(await token(), store({
+      ...base,
+      enabled: false,
+      verificationKey: secret,
+    }))).resolves.toEqual({
+      issuerMatchesAnyEnabledBinding: false,
+      audienceMatchesAnyEnabledBinding: false,
+      issuerAudienceCandidateMatch: false,
+      candidateCount: 0,
+    });
+  });
+
+  it("reports one binding for duplicate key material while authorization remains fail-closed", async () => {
+    const duplicate = { ...base, verificationKey: secret };
+    await expect(inspectCloudAccessTokenPredicates(await token(), store(duplicate, duplicate))).resolves.toEqual({
+      issuerMatchesAnyEnabledBinding: true,
+      audienceMatchesAnyEnabledBinding: true,
+      issuerAudienceCandidateMatch: true,
+      candidateCount: 1,
+    });
+    await expect(validateCloudAccessToken(await token(), store(duplicate, duplicate))).rejects.toMatchObject({
+      code: "AMBIGUOUS_PROVIDER_BINDING",
+      httpStatus: 401,
+    });
+  });
+
+  it("invokes a sanitized predicate sink only for ACCESS_TOKEN_NOT_AUTHORIZED", async () => {
+    const rejected = await new SignJWT({ sub: "user-1" })
+      .setProtectedHeader({ alg: "HS256" })
+      .setIssuer("https://idp.example")
+      .setAudience("wrong-audience")
+      .setIssuedAt()
+      .setExpirationTime("10m")
+      .sign(secret);
+    const diagnostics: unknown[] = [];
+    await expect(validateCloudAccessToken(rejected, store({ ...base, verificationKey: secret }), Date.now(), {
+      onPredicateDiagnostic: (value) => { diagnostics.push(value); },
+    })).rejects.toMatchObject({ code: "ACCESS_TOKEN_NOT_AUTHORIZED", httpStatus: 401 });
+    await flushDiagnosticDispatch();
+    expect(diagnostics).toEqual([{
+      issuerMatchesAnyEnabledBinding: true,
+      audienceMatchesAnyEnabledBinding: false,
+      issuerAudienceCandidateMatch: false,
+      candidateCount: 0,
+    }]);
+
+    const malformedDiagnostics: unknown[] = [];
+    await expect(validateCloudAccessToken("not-a-jwt", store({ ...base, verificationKey: secret }), Date.now(), {
+      onPredicateDiagnostic: (value) => { malformedDiagnostics.push(value); },
+    })).rejects.toMatchObject({ code: "INVALID_ACCESS_TOKEN", httpStatus: 401 });
+    expect(malformedDiagnostics).toEqual([]);
+  });
+
+  it("drops unexpected diagnostic fields and rejects invalid candidate counts", async () => {
+    const signed = await new SignJWT({ sub: "user-1" })
+      .setProtectedHeader({ alg: "HS256" })
+      .setIssuer("https://idp.example")
+      .setAudience("wrong-audience")
+      .setIssuedAt()
+      .setExpirationTime("10m")
+      .sign(secret);
+    const diagnostics: unknown[] = [];
+    const leakingStore: ProviderCandidateStore = {
+      async findCandidates() { return []; },
+      async findEnabledPredicateMatches() {
+        return {
+          issuerMatchesAnyEnabledBinding: true,
+          audienceMatchesAnyEnabledBinding: true,
+          issuerAudienceCandidateMatch: true,
+          candidateCount: 1,
+          token: signed,
+        } as never;
+      },
+    };
+    const inspected = await inspectCloudAccessTokenPredicates(signed, leakingStore);
+    expect(inspected).toEqual({
+      issuerMatchesAnyEnabledBinding: true,
+      audienceMatchesAnyEnabledBinding: true,
+      issuerAudienceCandidateMatch: true,
+      candidateCount: 1,
+    });
+    await expect(validateCloudAccessToken(signed, leakingStore, Date.now(), {
+      onPredicateDiagnostic: (value) => { diagnostics.push(value); },
+    })).rejects.toMatchObject({ code: "ACCESS_TOKEN_NOT_AUTHORIZED" });
+    await flushDiagnosticDispatch();
+    expect(diagnostics).toEqual([inspected]);
+
+    const invalidCountStore: ProviderCandidateStore = {
+      async findCandidates() { return []; },
+      async findEnabledPredicateMatches() {
+        return {
+          issuerMatchesAnyEnabledBinding: true,
+          audienceMatchesAnyEnabledBinding: false,
+          issuerAudienceCandidateMatch: false,
+          candidateCount: Number.POSITIVE_INFINITY,
+        };
+      },
+    };
+    await expect(inspectCloudAccessTokenPredicates(signed, invalidCountStore)).resolves.toBeNull();
+  });
+
+  it("does not invoke the sink for successful or ambiguous validation", async () => {
+    const signed = await token();
+    const diagnostics: unknown[] = [];
+    await expect(validateCloudAccessToken(signed, store({ ...base, verificationKey: secret }), Date.now(), {
+      onPredicateDiagnostic: (value) => { diagnostics.push(value); },
+    })).resolves.toMatchObject({ organizationId: "org-1" });
+    await expect(validateCloudAccessToken(signed, store(
+      { ...base, verificationKey: secret },
+      { ...base, id: "binding-2", organizationId: "org-2", verificationKey: secret },
+    ), Date.now(), {
+      onPredicateDiagnostic: (value) => { diagnostics.push(value); },
+    })).rejects.toMatchObject({ code: "AMBIGUOUS_PROVIDER_BINDING", httpStatus: 401 });
+    expect(diagnostics).toEqual([]);
+  });
+
+  it("contains synchronous diagnostic sink failures without changing denial", async () => {
+    const rejected = await new SignJWT({ sub: "user-1" })
+      .setProtectedHeader({ alg: "HS256" })
+      .setIssuer("https://idp.example")
+      .setAudience("wrong-audience")
+      .setIssuedAt()
+      .setExpirationTime("10m")
+      .sign(secret);
+    await expect(validateCloudAccessToken(rejected, store({ ...base, verificationKey: secret }), Date.now(), {
+      onPredicateDiagnostic: () => { throw new Error("sink failure"); },
+    })).rejects.toMatchObject({ code: "ACCESS_TOKEN_NOT_AUTHORIZED", httpStatus: 401 });
+    await flushDiagnosticDispatch();
+  });
+
   it("accepts a signed token when the verified issuer has a trailing slash", async () => {
     const signed = await new SignJWT({ sub: "user-1" })
       .setProtectedHeader({ alg: "HS256" })
