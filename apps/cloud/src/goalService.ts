@@ -34,7 +34,18 @@ function stableSerialize(value: unknown): string {
 }
 
 function requestDigest(value: unknown): string {
-  return createHash("sha256").update(stableSerialize(value)).digest("hex");
+  // `terminalizationMode` was added after bound-mode dispositions already
+  // existed.  Keep the default BOUND_GOAL request byte-compatible with the
+  // legacy payload so an idempotent retry cannot be rejected merely because
+  // the parser now materializes the default.  Administrative recovery is an
+  // explicit new operation and therefore remains part of its digest.
+  let digestMaterial = value;
+  if (value && typeof value === "object" && !Array.isArray(value) &&
+      (value as Record<string, unknown>).terminalizationMode === "BOUND_GOAL") {
+    const { terminalizationMode: _terminalizationMode, ...legacyShape } = value as Record<string, unknown>;
+    digestMaterial = legacyShape;
+  }
+  return createHash("sha256").update(stableSerialize(digestMaterial)).digest("hex");
 }
 
 async function lockGoal(tx: Tx, goalId: string): Promise<any | null> {
@@ -197,16 +208,44 @@ export async function terminalizeBlockedGoal(prisma: PrismaClient, actorUserId: 
       deny("GOAL_ALREADY_TERMINAL", "the Goal already has an immutable terminal disposition");
     }
     if (goal.status !== "ACTIVE" || goal.runtimeDisposition) deny("GOAL_ALREADY_TERMINAL", "only an active Goal may be terminalized");
-    const binding = await tx.goalRepoBinding.findFirst({ where: { goalId: goal.id, workspaceId: goal.workspaceId, organizationId: goal.organizationId, repositoryId: request.repositoryId }, orderBy: { boundAt: "desc" } });
-    if (!binding) deny("GOAL_REPOSITORY_BINDING_REQUIRED", "a repository binding is required before terminalization");
+    const terminalizationMode = request.terminalizationMode ?? "BOUND_GOAL";
+    const binding = await tx.goalRepoBinding.findFirst({
+      where: terminalizationMode === "ADMINISTRATIVE_PRE_BINDING_RECOVERY"
+        ? { goalId: goal.id, workspaceId: goal.workspaceId, organizationId: goal.organizationId }
+        : { goalId: goal.id, workspaceId: goal.workspaceId, organizationId: goal.organizationId, repositoryId: request.repositoryId },
+      orderBy: { boundAt: "desc" },
+    });
+    if (terminalizationMode === "BOUND_GOAL" && !binding) deny("GOAL_REPOSITORY_BINDING_REQUIRED", "a repository binding is required before terminalization");
+    if (terminalizationMode === "ADMINISTRATIVE_PRE_BINDING_RECOVERY" && binding) deny("GOAL_REPOSITORY_BINDING_ALREADY_EXISTS", "pre-binding recovery is only valid before a GoalRepoBinding exists");
     const repository = await tx.logicalRepository.findUnique({ where: { id: request.repositoryId } });
-    if (!session || session.status !== "ACTIVE" || session.currentGoalRepoBindingId !== binding.id || session.authorityRevision !== request.expectedAuthorityRevision || session.deviceId !== request.deviceId || session.membershipId !== request.membershipId) deny("STALE_AUTHORITY_REVISION", "current session authority is stale", 409);
+    const assignment = tx.membershipRepositoryAssignment?.findUnique
+      ? await tx.membershipRepositoryAssignment.findUnique({ where: { membershipId_repositoryId: { membershipId: request.membershipId, repositoryId: request.repositoryId } } })
+      : null;
+    if (!session || session.status !== "ACTIVE" || session.authorityRevision !== request.expectedAuthorityRevision || session.deviceId !== request.deviceId || session.membershipId !== request.membershipId) deny("STALE_AUTHORITY_REVISION", "current session authority is stale", 409);
+    if (terminalizationMode === "BOUND_GOAL" && (!binding ||
+      session.currentGoalRepoBindingId !== binding.id ||
+      session.currentGoalRepoBindingOrganizationId !== binding.organizationId ||
+      session.currentGoalRepoBindingWorkspaceId !== binding.workspaceId ||
+      session.repositoryId !== binding.repositoryId ||
+      session.activeGoalRef !== binding.legacyActiveGoalRef)) deny("STALE_AUTHORITY_REVISION", "current session authority is stale", 409);
+    if (terminalizationMode === "ADMINISTRATIVE_PRE_BINDING_RECOVERY") {
+      if (session.repositoryId !== request.repositoryId) deny("REPOSITORY_AUTHORITY_INVALID", "the session repository does not match the requested repository", 403);
+      if (session.currentGoalRepoBindingId !== null && session.currentGoalRepoBindingId !== undefined ||
+          session.currentGoalRepoBindingOrganizationId !== null && session.currentGoalRepoBindingOrganizationId !== undefined ||
+          session.currentGoalRepoBindingWorkspaceId !== null && session.currentGoalRepoBindingWorkspaceId !== undefined) deny("STALE_AUTHORITY_REVISION", "pre-binding recovery cannot use a session with a current GoalRepoBinding", 409);
+      if (session.activeGoalRef !== null && session.activeGoalRef !== undefined && session.activeGoalRef !== request.providerGoalId) deny("PROVIDER_GOAL_ID_MISMATCH", "the session active Goal does not match the provider Goal", 409);
+      if (tx.membershipRepositoryAssignment?.findUnique && (!assignment || assignment.organizationId !== goal.organizationId || assignment.workspaceId !== goal.workspaceId || assignment.membershipId !== request.membershipId || assignment.repositoryId !== request.repositoryId)) deny("REPOSITORY_ASSIGNMENT_REQUIRED", "the requested repository is not assigned to the active membership", 403);
+    }
     if (!membership || membership.status !== "ACTIVE" || membership.workspaceId !== goal.workspaceId) deny("MEMBERSHIP_AUTHORITY_INVALID", "membership authority is not active", 403);
     if (!device || device.status !== "ACTIVE" || device.membershipId !== request.membershipId || !device.desktopLeaseExpiresAt || new Date(device.desktopLeaseExpiresAt).getTime() <= Date.now()) deny("DESKTOP_LEASE_REQUIRED", "an active desktop lease is required", 409);
     if (!repository || repository.status !== "ACTIVE" || repository.organizationId !== goal.organizationId || repository.workspaceId !== goal.workspaceId) deny("REPOSITORY_AUTHORITY_INVALID", "repository authority is not active", 403);
-    if (binding.sessionId !== request.sessionId || binding.authorityRevision !== request.expectedAuthorityRevision || binding.inheritedHead !== request.expectedHead) deny("STALE_AUTHORITY_REVISION", "repository binding authority is stale", 409);
+    if (terminalizationMode === "BOUND_GOAL" && (!binding || binding.sessionId !== request.sessionId || binding.authorityRevision !== request.expectedAuthorityRevision || binding.inheritedHead !== request.expectedHead)) deny("STALE_AUTHORITY_REVISION", "repository binding authority is stale", 409);
     const thread = await lockProviderThread(tx, request.providerThreadId);
-    if (thread && (thread.goalId !== goal.id || thread.providerGoalId !== request.providerGoalId || !thread.reusable)) deny("PROVIDER_THREAD_NOT_REUSABLE", "provider thread is already bound or terminal");
+    const threadForGoal = tx.providerThreadBinding.findUnique
+      ? await tx.providerThreadBinding.findUnique({ where: { providerGoalId: request.providerGoalId } })
+      : null;
+    if (threadForGoal && threadForGoal.providerThreadId !== request.providerThreadId) deny("PROVIDER_THREAD_NOT_REUSABLE", "provider Goal is already bound to a different provider thread");
+    if (thread && (thread.goalId !== goal.id || thread.providerGoalId !== request.providerGoalId || !thread.reusable || thread.terminalAt || thread.terminalDisposition)) deny("PROVIDER_THREAD_NOT_REUSABLE", "provider thread is already bound or terminal");
     const now = new Date();
     const disposition = await tx.goalLifecycleDisposition.create({ data: { id: randomUUID(), organizationId: goal.organizationId, workspaceId: goal.workspaceId, goalId: goal.id, disposition: "BLOCKED_MATERIAL", providerState: "BLOCKED", providerGoalId: request.providerGoalId, providerThreadId: request.providerThreadId, providerThreadReusable: false, actorUserId, reason: request.reason, idempotencyKey: request.idempotencyKey, requestDigest: digest, terminalAt: now } });
     if (thread) {
@@ -215,7 +254,7 @@ export async function terminalizeBlockedGoal(prisma: PrismaClient, actorUserId: 
       await tx.providerThreadBinding.create({ data: { id: randomUUID(), organizationId: goal.organizationId, workspaceId: goal.workspaceId, goalId: goal.id, providerGoalId: request.providerGoalId, providerThreadId: request.providerThreadId, reusable: false, terminalDisposition: "BLOCKED_MATERIAL", terminalAt: now, actorUserId } });
     }
     await tx.goal.update({ where: { id: goal.id }, data: { status: "BLOCKED", runtimeDisposition: "BLOCKED_MATERIAL" } });
-    await tx.auditEvent.create({ data: { organizationId: goal.organizationId, actorUserId, action: "GOAL_TERMINALIZED_BLOCKED", resourceType: "GOAL", resourceId: goal.id, metadata: { dispositionId: disposition.id, providerGoalId: request.providerGoalId, providerThreadId: request.providerThreadId, providerState: "BLOCKED", reason: request.reason, idempotencyKey: request.idempotencyKey, providerThreadReusable: false } } });
+    await tx.auditEvent.create({ data: { organizationId: goal.organizationId, actorUserId, action: "GOAL_TERMINALIZED_BLOCKED", resourceType: "GOAL", resourceId: goal.id, metadata: { dispositionId: disposition.id, providerGoalId: request.providerGoalId, providerThreadId: request.providerThreadId, providerState: "BLOCKED", terminalizationMode, reason: request.reason, idempotencyKey: request.idempotencyKey, providerThreadReusable: false } } });
     return readback(tx, goal.id);
   });
 }
@@ -230,7 +269,9 @@ export async function createGoalSuccessor(prisma: PrismaClient, actorUserId: str
     await assertScope(tx, predecessor.organizationId, predecessor.workspaceId);
     await assertActor(tx, actorUserId, predecessor.workspaceId);
     const disposition = await lockDisposition(tx, predecessor.id, predecessor.organizationId, predecessor.workspaceId);
-    if (!disposition || disposition.disposition !== "BLOCKED_MATERIAL" || disposition.providerState !== "BLOCKED" || disposition.providerGoalId !== request.predecessorProviderGoalId || disposition.providerThreadId !== request.predecessorProviderThreadId) deny("GOAL_TERMINAL_DISPOSITION_REQUIRED", "a matching blocked terminal disposition is required");
+    if (!disposition || predecessor.status !== "BLOCKED" || predecessor.runtimeDisposition !== "BLOCKED_MATERIAL" || disposition.disposition !== "BLOCKED_MATERIAL" || disposition.providerState !== "BLOCKED" || disposition.providerGoalId !== request.predecessorProviderGoalId || disposition.providerThreadId !== request.predecessorProviderThreadId) deny("GOAL_TERMINAL_DISPOSITION_REQUIRED", "a matching blocked terminal disposition is required");
+    const predecessorThread = await lockProviderThread(tx, request.predecessorProviderThreadId);
+    if (!predecessorThread || predecessorThread.goalId !== predecessor.id || predecessorThread.providerGoalId !== request.predecessorProviderGoalId || predecessorThread.reusable || predecessorThread.terminalDisposition !== "BLOCKED_MATERIAL" || !predecessorThread.terminalAt) deny("GOAL_TERMINAL_DISPOSITION_REQUIRED", "the predecessor provider thread is not durably fenced");
     const existing = await tx.goalSuccession.findUnique({ where: { predecessorGoalId_organizationId_workspaceId: { predecessorGoalId: predecessor.id, organizationId: predecessor.organizationId, workspaceId: predecessor.workspaceId } } });
     if (existing) {
       if (existing.idempotencyKey === request.idempotencyKey && existing.requestDigest === digest) return readback(tx, predecessor.id);
@@ -241,6 +282,10 @@ export async function createGoalSuccessor(prisma: PrismaClient, actorUserId: str
     if (providerGoal) deny("SUCCESSOR_PROVIDER_GOAL_REUSED", "successor provider Goal identity is already bound");
     const providerThread = await lockProviderThread(tx, request.successorProviderThreadId);
     if (providerThread) deny("SUCCESSOR_PROVIDER_THREAD_REUSED", "successor provider thread identity is already bound");
+    const providerGoalThread = tx.providerThreadBinding.findUnique
+      ? await tx.providerThreadBinding.findUnique({ where: { providerGoalId: request.successorProviderGoalId } })
+      : null;
+    if (providerGoalThread) deny("SUCCESSOR_PROVIDER_GOAL_REUSED", "successor provider Goal identity is already bound");
     const successor = await tx.goal.create({ data: { id: randomUUID(), organizationId: predecessor.organizationId, workspaceId: predecessor.workspaceId, codexGoalId: request.successorProviderGoalId, status: "ACTIVE", createdByUserId: actorUserId } });
     await tx.providerThreadBinding.create({ data: { id: randomUUID(), organizationId: predecessor.organizationId, workspaceId: predecessor.workspaceId, goalId: successor.id, providerGoalId: request.successorProviderGoalId, providerThreadId: request.successorProviderThreadId, reusable: true, actorUserId } });
     await tx.goalSuccession.create({ data: { id: randomUUID(), organizationId: predecessor.organizationId, workspaceId: predecessor.workspaceId, predecessorGoalId: predecessor.id, successorGoalId: successor.id, predecessorDispositionId: disposition.id, predecessorDispositionOrganizationId: predecessor.organizationId, predecessorDispositionWorkspaceId: predecessor.workspaceId, predecessorProviderGoalId: request.predecessorProviderGoalId, predecessorProviderThreadId: request.predecessorProviderThreadId, successorProviderGoalId: request.successorProviderGoalId, successorProviderThreadId: request.successorProviderThreadId, successorProviderState: request.successorProviderState, actorUserId, reason: request.reason, idempotencyKey: request.idempotencyKey, requestDigest: digest } });

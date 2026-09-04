@@ -9,7 +9,7 @@ const databaseUrl = process.env.TEST_DATABASE_URL;
 let prisma: PrismaClient | null = null;
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
 
-async function setup() {
+async function setup(withBinding = true) {
   prisma ??= new PrismaClient({ datasources: { db: { url: databaseUrl! } } });
   const fixture = await createPrismaFixture(prisma);
   const repositoryId = randomUUID();
@@ -19,12 +19,12 @@ async function setup() {
   await prisma.device.create({ data: { id: deviceId, organizationId: fixture.organizationId, workspaceId: fixture.workspaceId, publicKeyPem: "lifecycle-device", publicKeyHash: digest(deviceId), membershipId: fixture.membershipId, status: "ACTIVE", desktopLeaseExpiresAt: new Date(Date.now() + 120_000) } });
   await prisma.logicalRepository.create({ data: { id: repositoryId, organizationId: fixture.organizationId, workspaceId: fixture.workspaceId, logicalKey: "lifecycle-repository", displayName: "Lifecycle Repository", normalizedRemoteIdentity: "https://example.com/lifecycle", defaultBranch: "main", status: "ACTIVE" } });
   await prisma.membershipRepositoryAssignment.create({ data: { id: randomUUID(), organizationId: fixture.organizationId, workspaceId: fixture.workspaceId, membershipId: fixture.membershipId, repositoryId } });
-  await prisma.controlSession.create({ data: { id: sessionId, organizationId: fixture.organizationId, workspaceId: fixture.workspaceId, deviceId, membershipId: fixture.membershipId, authorityRevision: 1, status: "ACTIVE" } });
+  await prisma.controlSession.create({ data: { id: sessionId, organizationId: fixture.organizationId, workspaceId: fixture.workspaceId, deviceId, membershipId: fixture.membershipId, repositoryId, authorityRevision: 1, status: "ACTIVE" } });
   await prisma.goal.create({ data: { id: goalId, organizationId: fixture.organizationId, workspaceId: fixture.workspaceId, codexGoalId: `provider-goal-${goalId}`, createdByUserId: fixture.userId } });
   const version = await createGoalVersion(prisma, { goalId, workspaceId: fixture.workspaceId, actorUserId: fixture.userId, version: 1, contractSchemaVersion: 1, contractPayload: { objective: "lifecycle", acceptanceCriteria: [{ criterionId: "one", description: "one", required: true, verification: { verifierId: "v", verifierVersion: "1", verifierPolicyVersion: "1", typedParameters: {}, expectedResult: {}, freeFormCommand: false } }], constraints: [], nonGoals: [], stopConditions: [], verificationPolicy: {} } });
   await transitionGoalVersion(prisma, { goalVersionId: version.id, workspaceId: fixture.workspaceId, actorUserId: fixture.userId, toStatus: "ACTIVE", changeReason: "activate", diffDigest: digest("activate"), evidenceValidityImpact: "none", planInvalidationAssessment: "none" });
-  const binding = await bindGoalRepository(prisma, fixture.userId, { workspaceId: fixture.workspaceId, sessionId, goalId, goalVersionId: version.id, expectedAuthorityRevision: 1, repositoryId, canonicalRemoteIdentity: "https://example.com/lifecycle", branch: "main", inheritedHead: digest("head"), inheritedStatusDigest: digest("status") });
-  return { fixture, repositoryId, deviceId, sessionId, goalId, providerGoalId: `provider-goal-${goalId}`, expectedAuthorityRevision: binding.authorityRevision, expectedHead: digest("head") };
+  const binding = withBinding ? await bindGoalRepository(prisma, fixture.userId, { workspaceId: fixture.workspaceId, sessionId, goalId, goalVersionId: version.id, expectedAuthorityRevision: 1, repositoryId, canonicalRemoteIdentity: "https://example.com/lifecycle", branch: "main", inheritedHead: digest("head"), inheritedStatusDigest: digest("status") }) : null;
+  return { fixture, repositoryId, deviceId, sessionId, goalId, providerGoalId: `provider-goal-${goalId}`, expectedAuthorityRevision: binding?.authorityRevision ?? 1, expectedHead: digest("head") };
 }
 
 async function cleanup(state: Awaited<ReturnType<typeof setup>>) {
@@ -65,6 +65,41 @@ describe.skipIf(!databaseUrl)("Prisma Goal lifecycle durability", () => {
       expect(new Set(results.map((result) => result.terminalIdempotencyKey)).size).toBe(1);
       await expect(prisma!.goalLifecycleDisposition.count({ where: { goalId: state.goalId } })).resolves.toBe(1);
       await expect(prisma!.providerThreadBinding.count({ where: { goalId: state.goalId } })).resolves.toBe(1);
+    } finally { await cleanup(state); }
+  });
+
+  it("recovers a blocked pre-binding Goal without creating a synthetic repository binding", async () => {
+    const state = await setup(false);
+    try {
+      const terminal = await terminalizeBlockedGoal(prisma!, state.fixture.userId, state.goalId, {
+        workspaceId: state.fixture.workspaceId,
+        sessionId: state.sessionId,
+        deviceId: state.deviceId,
+        membershipId: state.fixture.membershipId,
+        repositoryId: state.repositoryId,
+        expectedAuthorityRevision: state.expectedAuthorityRevision,
+        expectedHead: state.expectedHead,
+        providerGoalId: state.providerGoalId,
+        providerThreadId: "provider-thread-pre-binding",
+        providerState: "BLOCKED",
+        terminalizationMode: "ADMINISTRATIVE_PRE_BINDING_RECOVERY",
+        reason: "blocked before repository custody was established",
+        idempotencyKey: "pre-binding-terminal-once",
+      });
+      expect(terminal.planloopDisposition).toBe("BLOCKED_MATERIAL");
+      expect(await prisma!.goalRepoBinding.count({ where: { goalId: state.goalId } })).toBe(0);
+      const successor = await createGoalSuccessor(prisma!, state.fixture.userId, state.goalId, {
+        workspaceId: state.fixture.workspaceId,
+        predecessorProviderGoalId: state.providerGoalId,
+        predecessorProviderThreadId: "provider-thread-pre-binding",
+        successorProviderGoalId: "provider-goal-pre-binding-successor",
+        successorProviderThreadId: "provider-thread-pre-binding-successor",
+        successorProviderState: "ACTIVE",
+        reason: "resume with a distinct provider Goal/thread",
+        idempotencyKey: "pre-binding-successor-once",
+      });
+      expect(successor.successorProviderState).toBe("ACTIVE");
+      expect(await prisma!.providerThreadBinding.count({ where: { goalId: state.goalId } })).toBe(1);
     } finally { await cleanup(state); }
   });
 });

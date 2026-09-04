@@ -13,6 +13,9 @@ describe("Goal lifecycle contract", () => {
     expect(() => parseTerminalizeBlockedGoalRequest({ ...valid, providerState: "COMPLETE" })).toThrow();
     expect(() => parseTerminalizeBlockedGoalRequest({ ...valid, activeGoalRef: "legacy" })).toThrow();
     expect(parseTerminalizeBlockedGoalRequest(valid).providerState).toBe("BLOCKED");
+    expect(parseTerminalizeBlockedGoalRequest(valid).terminalizationMode).toBe("BOUND_GOAL");
+    expect(parseTerminalizeBlockedGoalRequest({ ...valid, terminalizationMode: "ADMINISTRATIVE_PRE_BINDING_RECOVERY" }).terminalizationMode).toBe("ADMINISTRATIVE_PRE_BINDING_RECOVERY");
+    expect(() => parseTerminalizeBlockedGoalRequest({ ...valid, terminalizationMode: "unknown" })).toThrow(/terminalization mode/i);
   });
 
   it("requires a distinct active successor provider identity", () => {

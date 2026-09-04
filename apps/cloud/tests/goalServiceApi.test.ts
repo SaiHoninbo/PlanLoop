@@ -72,6 +72,32 @@ function app(withPersistence = false) {
   });
 }
 
+function preBindingTerminalizationPrisma() {
+  const state: any = {
+    goal: { id: goalId, organizationId, workspaceId, codexGoalId: providerGoalId, status: "ACTIVE", runtimeDisposition: null },
+    session: { id: sessionId, organizationId, workspaceId, deviceId, membershipId, repositoryId, activeGoalRef: null, currentGoalRepoBindingId: null, currentGoalRepoBindingOrganizationId: null, currentGoalRepoBindingWorkspaceId: null, authorityRevision: 1, status: "ACTIVE" },
+    disposition: null,
+    threads: new Map<string, any>(),
+  };
+  const tx: any = {
+    $queryRaw: async () => [],
+    organization: { findUnique: async () => ({ id: organizationId, active: true }) },
+    workspace: { findUnique: async () => ({ id: workspaceId, organizationId, active: true }) },
+    membership: { findUnique: async () => ({ id: membershipId, userId: actorUserId, workspaceId, status: "ACTIVE", role: "workspace_admin" }), findFirst: async () => ({ id: membershipId, userId: actorUserId, workspaceId, status: "ACTIVE", role: "workspace_admin" }) },
+    device: { findUnique: async () => ({ id: deviceId, membershipId, status: "ACTIVE", desktopLeaseExpiresAt: new Date(Date.now() + 60_000) }) },
+    controlSession: { findUnique: async () => state.session },
+    logicalRepository: { findUnique: async () => ({ id: repositoryId, organizationId, workspaceId, status: "ACTIVE" }) },
+    membershipRepositoryAssignment: { findUnique: async () => ({ organizationId, workspaceId, membershipId, repositoryId }) },
+    goalRepoBinding: { findFirst: async () => null },
+    goal: { findUnique: async () => state.goal, update: async ({ data }: any) => Object.assign(state.goal, data) },
+    goalLifecycleDisposition: { findUnique: async () => state.disposition, create: async ({ data }: any) => { state.disposition = data; return data; } },
+    providerThreadBinding: { findUnique: async ({ where }: any) => state.threads.get(where.providerThreadId) ?? null, create: async ({ data }: any) => { state.threads.set(data.providerThreadId, data); return data; }, update: async ({ where, data }: any) => Object.assign(state.threads.get(where.providerThreadId), data) },
+    goalSuccession: { findUnique: async () => null },
+    auditEvent: { create: async () => ({}) },
+  };
+  return { state, $transaction: async (callback: (value: any) => unknown) => callback(tx) };
+}
+
 describe("Goal lifecycle HTTP boundary", () => {
   it("fails closed when lifecycle persistence is unavailable", async () => {
     const server = app();
@@ -86,6 +112,26 @@ describe("Goal lifecycle HTTP boundary", () => {
     const response = await server.inject({ method: "POST", url: `/v1/goals/${goalId}/terminal-blocked`, payload: { workspaceId, sessionId: "66666666-6666-4666-8666-666666666666", deviceId: "77777777-7777-4777-8777-777777777777", membershipId: "88888888-8888-4888-8888-888888888888", repositoryId: "44444444-4444-4444-8444-444444444444", expectedAuthorityRevision: 1, expectedHead: "head", providerGoalId: "provider-goal", providerThreadId: "provider-thread", providerState: "BLOCKED", reason: "blocked", idempotencyKey: "once", activeGoalRef: "legacy" } });
     expect(response.statusCode).toBe(400);
     expect(response.json()).toEqual({ error: "INVALID_REQUEST" });
+    await server.close();
+  });
+
+  it("allows an authenticated administrator to use explicit pre-binding recovery", async () => {
+    const persistence = preBindingTerminalizationPrisma();
+    const server = buildCloudApp({
+      providerStore: new InMemoryProviderCandidateStore([recoveryProvider]),
+      deviceStore: new InMemoryDeviceStore(),
+      goalBindingPrisma: persistence as any,
+      resolveMembership: async () => ({ membershipActive: true, role: "workspace_admin", membershipId, userId: actorUserId }),
+    });
+    const response = await server.inject({
+      method: "POST",
+      url: `/v1/goals/${goalId}/terminal-blocked`,
+      headers: { authorization: `Bearer ${await recoveryToken()}` },
+      payload: { workspaceId, sessionId, deviceId, membershipId, repositoryId, expectedAuthorityRevision: 1, expectedHead: "unverified-head", providerGoalId, providerThreadId: "provider-thread-pre-binding", providerState: "BLOCKED", terminalizationMode: "ADMINISTRATIVE_PRE_BINDING_RECOVERY", reason: "blocked before binding", idempotencyKey: "pre-binding-api-once" },
+    });
+    expect(response.statusCode).toBe(201);
+    expect(response.json()).toMatchObject({ goalId, planloopDisposition: "BLOCKED_MATERIAL", providerState: "BLOCKED", providerThreadReusable: false });
+    expect(persistence.state.goal.runtimeDisposition).toBe("BLOCKED_MATERIAL");
     await server.close();
   });
 

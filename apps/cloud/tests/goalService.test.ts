@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { assertGoalIsResumable, createGoalSuccessor, terminalizeBlockedGoal } from "../src/goalService.js";
 
@@ -16,7 +17,7 @@ function fakePrisma(actorUserId = ids.actorUserId) {
     succession: null,
     threads: new Map<string, any>(),
     goals: new Map<string, any>(),
-    session: { id: "66666666-6666-4666-8666-666666666666", organizationId: ids.organizationId, workspaceId: ids.workspaceId, deviceId: "77777777-7777-4777-8777-777777777777", membershipId: "88888888-8888-4888-8888-888888888888", status: "ACTIVE", currentGoalRepoBindingId: "binding", authorityRevision: 2 },
+    session: { id: "66666666-6666-4666-8666-666666666666", organizationId: ids.organizationId, workspaceId: ids.workspaceId, deviceId: "77777777-7777-4777-8777-777777777777", membershipId: "88888888-8888-4888-8888-888888888888", repositoryId: ids.repositoryId, activeGoalRef: "provider-goal-a", currentGoalRepoBindingId: "binding", currentGoalRepoBindingOrganizationId: ids.organizationId, currentGoalRepoBindingWorkspaceId: ids.workspaceId, status: "ACTIVE", authorityRevision: 2 },
     leaseExpiresAt: new Date(Date.now() + 60_000),
     audits: [],
   };
@@ -35,7 +36,7 @@ function fakePrisma(actorUserId = ids.actorUserId) {
       create: async ({ data }: any) => { const goal = { ...data, runtimeDisposition: null }; state.goals.set(goal.id, goal); return goal; },
       update: async ({ data }: any) => { Object.assign(state.goal, data); return state.goal; },
     },
-    goalRepoBinding: { findFirst: async ({ where }: any) => where.repositoryId === ids.repositoryId ? ({ id: "binding", goalId: ids.goalId, organizationId: ids.organizationId, workspaceId: ids.workspaceId, repositoryId: ids.repositoryId, sessionId: state.session.id, authorityRevision: 2, inheritedHead: "head-a" }) : null },
+    goalRepoBinding: { findFirst: async ({ where }: any) => !where.repositoryId || where.repositoryId === ids.repositoryId ? ({ id: "binding", goalId: ids.goalId, organizationId: ids.organizationId, workspaceId: ids.workspaceId, repositoryId: ids.repositoryId, legacyActiveGoalRef: "provider-goal-a", sessionId: state.session.id, authorityRevision: 2, inheritedHead: "head-a" }) : null },
     goalLifecycleDisposition: {
       findUnique: async () => state.disposition,
       create: async ({ data }: any) => { state.disposition = data; return data; },
@@ -45,7 +46,9 @@ function fakePrisma(actorUserId = ids.actorUserId) {
       create: async ({ data }: any) => { state.succession = data; return data; },
     },
     providerThreadBinding: {
-      findUnique: async ({ where }: any) => state.threads.get(where.providerThreadId) ?? null,
+      findUnique: async ({ where }: any) => where.providerThreadId
+        ? state.threads.get(where.providerThreadId) ?? null
+        : [...state.threads.values()].find((thread) => thread.providerGoalId === where.providerGoalId) ?? null,
       create: async ({ data }: any) => { state.threads.set(data.providerThreadId, data); return data; },
       update: async ({ where, data }: any) => { const row = state.threads.get(where.providerThreadId); Object.assign(row, data); return row; },
     },
@@ -70,6 +73,11 @@ const terminalInput = {
   idempotencyKey: "terminal-once",
 };
 
+function legacyRequestDigest(value: Record<string, unknown>): string {
+  const serialized = `{${Object.entries(value).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([key, item]) => `${JSON.stringify(key)}:${JSON.stringify(item)}`).join(",")}}`;
+  return createHash("sha256").update(serialized).digest("hex");
+}
+
 describe("Goal runtime lifecycle", () => {
   it("records BLOCKED_MATERIAL and fences the provider thread", async () => {
     const prisma = fakePrisma();
@@ -90,6 +98,14 @@ describe("Goal runtime lifecycle", () => {
     await expect(terminalizeBlockedGoal(prisma, ids.actorUserId, ids.goalId, { ...terminalInput, providerState: "COMPLETE" })).rejects.toThrow();
   });
 
+  it("replays a legacy bound disposition after the default mode is materialized", async () => {
+    const prisma: any = fakePrisma();
+    const first = await terminalizeBlockedGoal(prisma, ids.actorUserId, ids.goalId, terminalInput);
+    prisma._state.disposition.requestDigest = legacyRequestDigest(terminalInput);
+    const replay = await terminalizeBlockedGoal(prisma, ids.actorUserId, ids.goalId, terminalInput);
+    expect(replay.terminalIdempotencyKey).toBe(first.terminalIdempotencyKey);
+  });
+
   it("fails closed for stale authority, expired lease, wrong repository, and unauthorized actor", async () => {
     await expect(terminalizeBlockedGoal(fakePrisma(), ids.actorUserId, ids.goalId, { ...terminalInput, expectedAuthorityRevision: 3 })).rejects.toMatchObject({ code: "STALE_AUTHORITY_REVISION" });
     const expired = fakePrisma();
@@ -108,5 +124,63 @@ describe("Goal runtime lifecycle", () => {
     const duplicate = await createGoalSuccessor(prisma, ids.actorUserId, ids.goalId, successorInput);
     expect(duplicate.successorGoalId).toBe(result.successorGoalId);
     await expect(createGoalSuccessor(prisma, ids.actorUserId, ids.goalId, { ...successorInput, successorProviderThreadId: "provider-thread-a", idempotencyKey: "successor-two" })).rejects.toThrow();
+  });
+
+  it("supports explicit pre-binding recovery without manufacturing repository custody", async () => {
+    const prisma: any = fakePrisma();
+    const state = prisma._state;
+    state.session.currentGoalRepoBindingId = null;
+    state.session.currentGoalRepoBindingOrganizationId = null;
+    state.session.currentGoalRepoBindingWorkspaceId = null;
+    state.session.repositoryId = ids.repositoryId;
+    state.session.activeGoalRef = null;
+    prisma.goalRepoBinding.findFirst = async () => null;
+    prisma.membershipRepositoryAssignment = {
+      findUnique: async () => ({ organizationId: ids.organizationId, workspaceId: ids.workspaceId, membershipId: state.session.membershipId, repositoryId: ids.repositoryId }),
+    };
+    const result = await terminalizeBlockedGoal(prisma, ids.actorUserId, ids.goalId, {
+      ...terminalInput,
+      expectedHead: "unverified-head",
+      terminalizationMode: "ADMINISTRATIVE_PRE_BINDING_RECOVERY",
+      idempotencyKey: "pre-binding-terminal-once",
+    });
+    expect(result.planloopDisposition).toBe("BLOCKED_MATERIAL");
+    expect(result.providerThreadReusable).toBe(false);
+    expect(prisma._state.goalRepoBinding).toBeUndefined();
+    const successor = await createGoalSuccessor(prisma, ids.actorUserId, ids.goalId, {
+      workspaceId: ids.workspaceId,
+      predecessorProviderGoalId: "provider-goal-a",
+      predecessorProviderThreadId: "provider-thread-a",
+      successorProviderGoalId: "provider-goal-pre-binding-successor",
+      successorProviderThreadId: "provider-thread-pre-binding-successor",
+      successorProviderState: "ACTIVE",
+      reason: "continue from administrative recovery",
+      idempotencyKey: "pre-binding-successor-once",
+    });
+    expect(successor.successorProviderGoalId).toBe("provider-goal-pre-binding-successor");
+  });
+
+  it("fails closed when pre-binding recovery is attempted after binding or without assignment", async () => {
+    const bound = fakePrisma();
+    await expect(terminalizeBlockedGoal(bound, ids.actorUserId, ids.goalId, { ...terminalInput, terminalizationMode: "ADMINISTRATIVE_PRE_BINDING_RECOVERY" })).rejects.toMatchObject({ code: "GOAL_REPOSITORY_BINDING_ALREADY_EXISTS" });
+    const unassigned: any = fakePrisma();
+    unassigned._state.session.currentGoalRepoBindingId = null;
+    unassigned._state.session.currentGoalRepoBindingOrganizationId = null;
+    unassigned._state.session.currentGoalRepoBindingWorkspaceId = null;
+    unassigned._state.session.repositoryId = ids.repositoryId;
+    unassigned._state.session.activeGoalRef = null;
+    unassigned.goalRepoBinding.findFirst = async () => null;
+    unassigned.membershipRepositoryAssignment = { findUnique: async () => null };
+    await expect(terminalizeBlockedGoal(unassigned, ids.actorUserId, ids.goalId, { ...terminalInput, terminalizationMode: "ADMINISTRATIVE_PRE_BINDING_RECOVERY" })).rejects.toMatchObject({ code: "REPOSITORY_ASSIGNMENT_REQUIRED" });
+
+    const historicalBinding: any = fakePrisma();
+    historicalBinding._state.session.currentGoalRepoBindingId = null;
+    historicalBinding._state.session.currentGoalRepoBindingOrganizationId = null;
+    historicalBinding._state.session.currentGoalRepoBindingWorkspaceId = null;
+    historicalBinding._state.session.repositoryId = ids.repositoryId;
+    historicalBinding._state.session.activeGoalRef = null;
+    historicalBinding.goalRepoBinding.findFirst = async ({ where }: any) => where.repositoryId ? null : ({ id: "historical-binding", goalId: ids.goalId, organizationId: ids.organizationId, workspaceId: ids.workspaceId, repositoryId: "99999999-9999-4999-8999-999999999999" });
+    historicalBinding.membershipRepositoryAssignment = { findUnique: async () => ({ organizationId: ids.organizationId, workspaceId: ids.workspaceId, membershipId: historicalBinding._state.session.membershipId, repositoryId: ids.repositoryId }) };
+    await expect(terminalizeBlockedGoal(historicalBinding, ids.actorUserId, ids.goalId, { ...terminalInput, terminalizationMode: "ADMINISTRATIVE_PRE_BINDING_RECOVERY" })).rejects.toMatchObject({ code: "GOAL_REPOSITORY_BINDING_ALREADY_EXISTS" });
   });
 });

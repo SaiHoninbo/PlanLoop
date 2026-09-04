@@ -4,6 +4,15 @@ import type { CloudGoalLifecycleCloseoutReadback } from "./goalLifecycleCloseout
 export const GOAL_RUNTIME_DISPOSITIONS = ["BLOCKED_MATERIAL"] as const;
 export type GoalRuntimeDisposition = typeof GOAL_RUNTIME_DISPOSITIONS[number];
 
+/**
+ * Terminalization remains one lifecycle operation with an explicit mode. The
+ * default bound mode preserves the historical repository-custody requirement;
+ * the administrative pre-binding mode is only for an already-persisted Goal
+ * that became blocked before a GoalRepoBinding could exist.
+ */
+export const GOAL_TERMINALIZATION_MODES = ["BOUND_GOAL", "ADMINISTRATIVE_PRE_BINDING_RECOVERY"] as const;
+export type GoalTerminalizationMode = typeof GOAL_TERMINALIZATION_MODES[number];
+
 export const PROVIDER_GOAL_STATES = ["ACTIVE", "BLOCKED", "COMPLETE"] as const;
 export type ProviderGoalState = typeof PROVIDER_GOAL_STATES[number];
 
@@ -27,6 +36,7 @@ export interface TerminalizeBlockedGoalRequest {
   providerGoalId: string;
   providerThreadId: string;
   providerState: "BLOCKED";
+  terminalizationMode?: GoalTerminalizationMode;
   reason: string;
   idempotencyKey: string;
 }
@@ -175,8 +185,10 @@ function positiveInt(value: unknown, name: string): number {
 
 export function parseTerminalizeBlockedGoalRequest(input: unknown): TerminalizeBlockedGoalRequest {
   const root = record(input, "terminalizeBlockedGoalRequest");
-  exact(root, ["workspaceId", "sessionId", "deviceId", "membershipId", "repositoryId", "expectedAuthorityRevision", "expectedHead", "providerGoalId", "providerThreadId", "providerState", "reason", "idempotencyKey"], "terminalizeBlockedGoalRequest");
+  exact(root, ["workspaceId", "sessionId", "deviceId", "membershipId", "repositoryId", "expectedAuthorityRevision", "expectedHead", "providerGoalId", "providerThreadId", "providerState", "terminalizationMode", "reason", "idempotencyKey"], "terminalizeBlockedGoalRequest");
   if (root.providerState !== "BLOCKED") throw new Error("providerState must be BLOCKED");
+  const terminalizationMode = root.terminalizationMode === undefined ? "BOUND_GOAL" : root.terminalizationMode;
+  if (!GOAL_TERMINALIZATION_MODES.includes(terminalizationMode as GoalTerminalizationMode)) throw new Error("unsupported terminalization mode");
   return {
     workspaceId: uuid(root.workspaceId, "workspaceId"),
     sessionId: uuid(root.sessionId, "sessionId"),
@@ -188,6 +200,7 @@ export function parseTerminalizeBlockedGoalRequest(input: unknown): TerminalizeB
     providerGoalId: nonEmpty(root.providerGoalId, "providerGoalId"),
     providerThreadId: nonEmpty(root.providerThreadId, "providerThreadId"),
     providerState: "BLOCKED",
+    terminalizationMode: terminalizationMode as GoalTerminalizationMode,
     reason: nonEmpty(root.reason, "reason"),
     idempotencyKey: nonEmpty(root.idempotencyKey, "idempotencyKey"),
   };
