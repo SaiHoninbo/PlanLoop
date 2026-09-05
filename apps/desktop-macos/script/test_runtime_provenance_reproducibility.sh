@@ -51,6 +51,34 @@ printf '%s\n' 'closure mutation fixture' >> "$fixture/components/planloop-mcp/sr
 }
 echo "Runtime closure digest isolation: PASS ($base_digest)"
 
+ordered_one="$TEMP_ROOT/order-one"
+ordered_two="$TEMP_ROOT/order-two"
+mkdir -p "$ordered_one" "$ordered_two"
+rsync -a "$MCP_SNAPSHOT/" "$ordered_one/"
+rsync -a "$MCP_SNAPSHOT/" "$ordered_two/"
+mkdir -p "$ordered_one/components/planloop-mcp/digest-order" "$ordered_two/components/planloop-mcp/digest-order"
+printf '%s\n' 'first' > "$ordered_one/components/planloop-mcp/digest-order/a.txt"
+printf '%s\n' 'second' > "$ordered_one/components/planloop-mcp/digest-order/b.txt"
+printf '%s\n' 'third' > "$ordered_one/components/planloop-mcp/digest-order/c.txt"
+printf '%s\n' 'third' > "$ordered_two/components/planloop-mcp/digest-order/c.txt"
+printf '%s\n' 'first' > "$ordered_two/components/planloop-mcp/digest-order/a.txt"
+printf '%s\n' 'second' > "$ordered_two/components/planloop-mcp/digest-order/b.txt"
+[[ "$(snapshot_content_digest "$ordered_one")" == "$(snapshot_content_digest "$ordered_two")" ]] || {
+  echo "Runtime closure digest depends on file creation order." >&2
+  exit 1
+}
+echo "Runtime closure digest ordering: PASS"
+
+missing="$TEMP_ROOT/missing-closure"
+mkdir -p "$missing"
+rsync -a "$MCP_SNAPSHOT/" "$missing/"
+rm -rf "$missing/packages/shared-contracts"
+if snapshot_content_digest "$missing" >/dev/null 2>&1; then
+  echo "Runtime closure digest did not fail closed for a missing subtree." >&2
+  exit 1
+fi
+echo "Runtime closure digest missing-input guard: PASS"
+
 artifact_digest() {
   local bundle="$1"
   (

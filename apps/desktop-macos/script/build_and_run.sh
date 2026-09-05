@@ -218,12 +218,28 @@ run_npm() {
 
 snapshot_content_digest() {
   local source="$1"
+  # This identity is the Desktop MCP runtime build-input closure. Broader
+  # Cloud/authority evidence snapshots are a separate provenance concept.
+  local closure_path
+  local closure_paths=(
+    components/planloop-mcp
+    packages/planloop-review-skills
+    packages/shared-contracts
+  )
+  [[ -d "$source" ]] || {
+    echo "Snapshot source directory is missing: $source" >&2
+    return 1
+  }
+  for closure_path in "${closure_paths[@]}"; do
+    [[ -d "$source/$closure_path" ]] || {
+      echo "Runtime closure subtree is missing: $closure_path" >&2
+      return 1
+    }
+  done
   (
     cd "$source"
     find \
-      components/planloop-mcp \
-      packages/planloop-review-skills \
-      packages/shared-contracts \
+      "${closure_paths[@]}" \
       -type f \
       ! -path '*/node_modules/*' \
       ! -path 'components/planloop-mcp/dist/*' \
