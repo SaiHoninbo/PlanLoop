@@ -13,11 +13,15 @@ export interface OwnerSubjectRebindConfig {
 export interface OwnerSubjectReadbackConfig {
   operationId: string;
   operatorKeySha256: string;
+  targetUserId: string;
+  targetWorkspaceId: string;
 }
 
 export interface OwnerSubjectReadbackResult {
   targetUserId: string;
   currentSubjectHashDigest: string;
+  currentIdentityMatchesStoredSubjectHash: boolean;
+  currentIdentityHashAssignedToDifferentUser: boolean;
 }
 
 export interface OwnerSubjectRebindPersistence {
@@ -31,7 +35,11 @@ export interface OwnerSubjectRebindPersistence {
 }
 
 export interface OwnerSubjectReadbackPersistence {
-  readOwnerSubjectRebindTarget(input: { identity: ValidatedCloudIdentity }): Promise<OwnerSubjectReadbackResult>;
+  readOwnerSubjectRebindTarget(input: {
+    targetUserId: string;
+    targetWorkspaceId: string;
+    identity: ValidatedCloudIdentity;
+  }): Promise<OwnerSubjectReadbackResult>;
 }
 
 export interface OwnerSubjectRebindRuntime {
@@ -43,9 +51,6 @@ export interface OwnerSubjectReadbackRuntime {
   config: OwnerSubjectReadbackConfig;
   persistence: OwnerSubjectReadbackPersistence;
 }
-
-export const OWNER_SUBJECT_READBACK_ORGANIZATION_SLUG = "foodiebro";
-export const OWNER_SUBJECT_READBACK_WORKSPACE_SLUG = "planloop-internal-beta";
 
 function sha256Hex(value: string): string {
   return createHash("sha256").update(value, "utf8").digest("hex");
@@ -86,5 +91,9 @@ export async function executeOwnerSubjectReadback(
   if (!input.operatorKey || !hasMatchingDigest(input.operatorKey, runtime.config.operatorKeySha256)) {
     throw new CloudDomainError("OPERATOR_KEY_INVALID", "operator key is not authorized", 403);
   }
-  return runtime.persistence.readOwnerSubjectRebindTarget({ identity: input.identity });
+  return runtime.persistence.readOwnerSubjectRebindTarget({
+    targetUserId: runtime.config.targetUserId,
+    targetWorkspaceId: runtime.config.targetWorkspaceId,
+    identity: input.identity,
+  });
 }

@@ -419,12 +419,22 @@ describe("Cloud HTTP contract", () => {
   it("returns only the fixed readback identity and digest after operator authentication", async () => {
     const operationId = "00000000-0000-4000-8000-000000000001";
     const operatorKey = "one-time-readback-key";
-    const result = { targetUserId: "00000000-0000-4000-8000-000000000002", currentSubjectHashDigest: "b".repeat(64) };
+    const result = {
+      targetUserId: "00000000-0000-4000-8000-000000000002",
+      currentSubjectHashDigest: "b".repeat(64),
+      currentIdentityMatchesStoredSubjectHash: false,
+      currentIdentityHashAssignedToDifferentUser: false,
+    };
     const server = buildCloudApp({
       providerStore: new InMemoryProviderCandidateStore([enrollmentProvider]),
       deviceStore: new InMemoryDeviceStore(),
       ownerSubjectReadback: {
-        config: { operationId, operatorKeySha256: createHash("sha256").update(operatorKey).digest("hex") },
+        config: {
+          operationId,
+          operatorKeySha256: createHash("sha256").update(operatorKey).digest("hex"),
+          targetUserId: "00000000-0000-4000-8000-000000000002",
+          targetWorkspaceId: "00000000-0000-4000-8000-000000000003",
+        },
         persistence: { readOwnerSubjectRebindTarget: async () => result },
       },
       resolveMembership: async () => ({ membershipActive: true, role: "workspace_owner" }),
@@ -442,7 +452,12 @@ describe("Cloud HTTP contract", () => {
     const readback = await server.inject({ method: "POST", url: "/v1/operator/owner-subject-rebind-target/readback", headers: { authorization: `Bearer ${token}`, "x-planloop-operator-key": operatorKey }, payload: { operationId } });
     expect(readback.statusCode).toBe(200);
     expect(readback.json()).toEqual(result);
-    expect(Object.keys(readback.json()).sort()).toEqual(["currentSubjectHashDigest", "targetUserId"]);
+    expect(Object.keys(readback.json()).sort()).toEqual([
+      "currentIdentityHashAssignedToDifferentUser",
+      "currentIdentityMatchesStoredSubjectHash",
+      "currentSubjectHashDigest",
+      "targetUserId",
+    ]);
     await server.close();
   });
 

@@ -45,6 +45,8 @@ function loadOwnerSubjectReadbackConfig(env: NodeJS.ProcessEnv): OwnerSubjectRea
   return {
     operationId: assertUuid(requiredEnv(env, "OWNER_SUBJECT_REBIND_READBACK_OPERATION_ID", gate), "OWNER_SUBJECT_REBIND_READBACK_OPERATION_ID"),
     operatorKeySha256: assertSha256Hex(requiredEnv(env, "OWNER_SUBJECT_REBIND_READBACK_OPERATOR_KEY_SHA256", gate), "OWNER_SUBJECT_REBIND_READBACK_OPERATOR_KEY_SHA256"),
+    targetUserId: assertUuid(requiredEnv(env, "OWNER_SUBJECT_REBIND_READBACK_TARGET_USER_ID", gate), "OWNER_SUBJECT_REBIND_READBACK_TARGET_USER_ID"),
+    targetWorkspaceId: assertUuid(requiredEnv(env, "OWNER_SUBJECT_REBIND_READBACK_TARGET_WORKSPACE_ID", gate), "OWNER_SUBJECT_REBIND_READBACK_TARGET_WORKSPACE_ID"),
   };
 }
 

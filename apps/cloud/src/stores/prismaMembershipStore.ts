@@ -4,8 +4,6 @@ import { classifySubjectHashMatches, deriveSubjectHash, planSubjectHashRehash } 
 import type { ValidatedCloudIdentity } from "../providerBinding.js";
 import { CloudDomainError } from "../errors.js";
 import {
-  OWNER_SUBJECT_READBACK_ORGANIZATION_SLUG,
-  OWNER_SUBJECT_READBACK_WORKSPACE_SLUG,
   type OwnerSubjectReadbackPersistence,
   type OwnerSubjectRebindPersistence,
 } from "../ownerSubjectRebindService.js";
@@ -335,38 +333,60 @@ export class PrismaMembershipStore implements OwnerSubjectRebindPersistence, Own
     }
   }
 
-  async readOwnerSubjectRebindTarget(input: { identity: ValidatedCloudIdentity }): Promise<{ targetUserId: string; currentSubjectHashDigest: string }> {
+  async readOwnerSubjectRebindTarget(input: {
+    targetUserId: string;
+    targetWorkspaceId: string;
+    identity: ValidatedCloudIdentity;
+  }): Promise<{
+    targetUserId: string;
+    currentSubjectHashDigest: string;
+    currentIdentityMatchesStoredSubjectHash: boolean;
+    currentIdentityHashAssignedToDifferentUser: boolean;
+  }> {
     return this.prisma.$transaction(async (tx) => {
+      const workspace = await tx.workspace.findUnique({
+        where: { id: input.targetWorkspaceId },
+        select: { id: true, organizationId: true, active: true, organization: { select: { active: true } } },
+      });
+      if (!workspace || !workspace.active || !workspace.organization.active) {
+        throw new CloudDomainError("OWNER_READBACK_PRECONDITION", "exact target workspace must be active", 409);
+      }
+      if (workspace.organizationId !== input.identity.organizationId) {
+        throw new CloudDomainError("OWNER_READBACK_ORGANIZATION_MISMATCH", "operator identity is outside the target organization", 403);
+      }
+
       const memberships = await tx.membership.findMany({
         where: {
+          userId: input.targetUserId,
+          workspaceId: input.targetWorkspaceId,
           role: "workspace_owner",
           status: MembershipStatus.ACTIVE,
           workspace: {
-            slug: OWNER_SUBJECT_READBACK_WORKSPACE_SLUG,
             active: true,
-            organization: { slug: OWNER_SUBJECT_READBACK_ORGANIZATION_SLUG, active: true },
+            organization: { id: input.identity.organizationId, active: true },
           },
         },
         select: {
           userId: true,
           workspaceId: true,
           user: { select: { id: true, subjectHash: true } },
-          workspace: { select: { id: true, organizationId: true } },
         },
       });
       if (memberships.length !== 1) {
         throw new CloudDomainError("OWNER_READBACK_PRECONDITION", "exactly one active workspace owner is required", 409);
       }
       const membership = memberships[0];
-      if (!membership || membership.user.id !== membership.userId || membership.workspace.id !== membership.workspaceId) {
+      if (!membership || membership.user.id !== input.targetUserId || membership.userId !== input.targetUserId || membership.workspaceId !== input.targetWorkspaceId) {
         throw new CloudDomainError("OWNER_READBACK_SCOPE_MISMATCH", "owner readback scope does not match", 409);
       }
-      if (membership.workspace.organizationId !== input.identity.organizationId) {
-        throw new CloudDomainError("OWNER_READBACK_ORGANIZATION_MISMATCH", "operator identity is outside the target organization", 403);
-      }
+
+      const derivedCurrentHash = deriveSubjectHash(input.identity.normalizedIssuer, input.identity.subject, this.subjectHashSecret);
+      const currentIdentityUser = await tx.user.findUnique({ where: { subjectHash: derivedCurrentHash }, select: { id: true } });
       return {
-        targetUserId: membership.user.id,
+        targetUserId: input.targetUserId,
         currentSubjectHashDigest: sha256Hex(membership.user.subjectHash),
+        currentIdentityMatchesStoredSubjectHash: membership.user.subjectHash === derivedCurrentHash,
+        currentIdentityHashAssignedToDifferentUser: currentIdentityUser !== null && currentIdentityUser.id !== input.targetUserId,
       };
     });
   }

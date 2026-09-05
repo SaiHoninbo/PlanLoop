@@ -4,7 +4,6 @@ import { createHash, randomUUID } from "node:crypto";
 import { deriveSubjectHash } from "../src/subjectIdentity.js";
 import { JwksResolver } from "../src/jwksResolver.js";
 import { PrismaMembershipStore } from "../src/stores/prismaMembershipStore.js";
-import { OWNER_SUBJECT_READBACK_ORGANIZATION_SLUG, OWNER_SUBJECT_READBACK_WORKSPACE_SLUG } from "../src/ownerSubjectRebindService.js";
 import { PrismaProviderCandidateStore } from "../src/stores/prismaProviderCandidateStore.js";
 import { cleanupPrismaFixture, createPrismaFixture, TEST_SUBJECT_HASH_SECRET, type PrismaFixture } from "./helpers/prismaFixtures.js";
 
@@ -190,15 +189,44 @@ describe.skipIf(!databaseUrl)("Prisma provider and membership integration", () =
     });
   });
 
-  it("reads only the fixed owner id and subject hash digest", async () => {
+  it("reads only the config-fixed owner and compares the validated identity without exposing hashes", async () => {
     await withFixture(async (fixture) => {
-      await db().organization.update({ where: { id: fixture.organizationId }, data: { slug: OWNER_SUBJECT_READBACK_ORGANIZATION_SLUG } });
-      await db().workspace.update({ where: { id: fixture.workspaceId }, data: { slug: OWNER_SUBJECT_READBACK_WORKSPACE_SLUG } });
       const store = new PrismaMembershipStore(db(), TEST_SUBJECT_HASH_SECRET);
       const expectedDigest = createHash("sha256").update(deriveSubjectHash(fixture.issuer, fixture.subject, TEST_SUBJECT_HASH_SECRET), "utf8").digest("hex");
 
-      await expect(store.readOwnerSubjectRebindTarget({ identity: fixture.identity })).resolves.toEqual({ targetUserId: fixture.userId, currentSubjectHashDigest: expectedDigest });
+      await expect(store.readOwnerSubjectRebindTarget({ targetUserId: fixture.userId, targetWorkspaceId: fixture.workspaceId, identity: fixture.identity })).resolves.toEqual({
+        targetUserId: fixture.userId,
+        currentSubjectHashDigest: expectedDigest,
+        currentIdentityMatchesStoredSubjectHash: true,
+        currentIdentityHashAssignedToDifferentUser: false,
+      });
       await expect(db().membership.count({ where: { id: fixture.membershipId } })).resolves.toBe(1);
+    });
+  });
+
+  it("distinguishes an unassigned current principal from a principal assigned to another user", async () => {
+    await withFixture(async (fixture) => {
+      const store = new PrismaMembershipStore(db(), TEST_SUBJECT_HASH_SECRET);
+      const unassignedIdentity = { ...fixture.identity, subject: `${fixture.subject}-unassigned` };
+      await expect(store.readOwnerSubjectRebindTarget({ targetUserId: fixture.userId, targetWorkspaceId: fixture.workspaceId, identity: unassignedIdentity })).resolves.toMatchObject({
+        targetUserId: fixture.userId,
+        currentIdentityMatchesStoredSubjectHash: false,
+        currentIdentityHashAssignedToDifferentUser: false,
+      });
+
+      const otherUserId = randomUUID();
+      const otherHash = deriveSubjectHash(fixture.issuer, `${fixture.subject}-collision`, TEST_SUBJECT_HASH_SECRET);
+      await db().user.create({ data: { id: otherUserId, subjectHash: otherHash } });
+      try {
+        const collisionIdentity = { ...fixture.identity, subject: `${fixture.subject}-collision` };
+        await expect(store.readOwnerSubjectRebindTarget({ targetUserId: fixture.userId, targetWorkspaceId: fixture.workspaceId, identity: collisionIdentity })).resolves.toMatchObject({
+          targetUserId: fixture.userId,
+          currentIdentityMatchesStoredSubjectHash: false,
+          currentIdentityHashAssignedToDifferentUser: true,
+        });
+      } finally {
+        await db().user.delete({ where: { id: otherUserId } });
+      }
     });
   });
 });

@@ -19,6 +19,8 @@ function readbackConfig(): OwnerSubjectReadbackConfig {
   return {
     operationId,
     operatorKeySha256: createHash("sha256").update(operatorKey).digest("hex"),
+    targetUserId: "00000000-0000-4000-8000-000000000002",
+    targetWorkspaceId: "00000000-0000-4000-8000-000000000003",
   };
 }
 
@@ -56,12 +58,21 @@ describe("owner subject rebind operator action", () => {
   });
 
   it("passes no caller-selected target to the readback persistence", async () => {
-    const result = { targetUserId: "00000000-0000-4000-8000-000000000002", currentSubjectHashDigest: "b".repeat(64) };
+    const result = {
+      targetUserId: "00000000-0000-4000-8000-000000000002",
+      currentSubjectHashDigest: "b".repeat(64),
+      currentIdentityMatchesStoredSubjectHash: false,
+      currentIdentityHashAssignedToDifferentUser: false,
+    };
     const persistence = { readOwnerSubjectRebindTarget: vi.fn().mockResolvedValue(result) };
     const runtime = { config: readbackConfig(), persistence };
 
     await expect(executeOwnerSubjectReadback(runtime, { operationId, operatorKey, identity })).resolves.toEqual(result);
-    expect(persistence.readOwnerSubjectRebindTarget).toHaveBeenCalledWith({ identity });
+    expect(persistence.readOwnerSubjectRebindTarget).toHaveBeenCalledWith({
+      targetUserId: readbackConfig().targetUserId,
+      targetWorkspaceId: readbackConfig().targetWorkspaceId,
+      identity,
+    });
   });
 
   it("rejects an invalid readback operation or key before persistence", async () => {
