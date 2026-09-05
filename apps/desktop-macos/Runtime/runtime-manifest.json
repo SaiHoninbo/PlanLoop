@@ -1,24 +1,21 @@
 {
   "manifest_version": 1,
   "node": {
-    "source": "Homebrew:/opt/homebrew/bin/node",
+    "source": "Node.js official release:https://nodejs.org/dist/v26.5.0/node-v26.5.0-darwin-arm64.tar.gz",
+    "archive": "node-v26.5.0-darwin-arm64.tar.gz",
+    "archive_sha256": "ee920559aaa2391569cff4d737e3b83963430e3a14dedd91bfe0ff53171b5af9",
     "version": "v26.5.0",
     "architecture": "arm64",
-    "sha256": "19fa44ac565968cd4dbf38277854c829e441598f0872223881002efb471b40e9",
-    "private_dependencies": [
-      {
-        "install_name": "/opt/homebrew/opt/ada-url/lib/libada.3.dylib",
-        "resolved_basename": "libada.3.4.4.dylib",
-        "architecture": "arm64",
-        "sha256": "e4b04b323411a5ca0f06086ad54378f21d02831fb571f09ea61db8f20dfdedc4"
-      }
-    ]
+    "sha256": "cbee2298aee5cc476bf8d5441e7348b627254a39d869743a5b04489028c729d4",
+    "private_dependencies": []
   },
   "cloudflared": {
-    "source": "Cloudflare official binary:/opt/homebrew/bin/cloudflared",
+    "source": "Cloudflare official release:https://github.com/cloudflare/cloudflared/releases/download/2026.6.1/cloudflared-darwin-arm64.tgz",
+    "archive": "cloudflared-darwin-arm64.tgz",
+    "archive_sha256": "f6d4c439c6c782b83264951d327989ce5e23373acc5942b872411601fedb020d",
     "version": "2026.6.1",
     "architecture": "arm64",
-    "sha256": "dc91c8e5e2c02b802c5daa06867e1d74a909af2a89f83c5ac5ac1703222edcc0"
+    "sha256": "ae6ee90188ae5833c687ce937c3693e28403677607c06c65a2ff2b6a022f50e4"
   },
   "ripgrep": {
     "source": "GitHub:BurntSushi/ripgrep release 15.1.0",
@@ -29,13 +26,23 @@
     "sha256": "4fdf1d8365af224bc70e3c1490d8461d859c37cc70e739a11e987af0215f3e94"
   },
   "planloop_mcp": {
-    "source_identity_type": "COMPLETE_CONTENT_ADDRESSED_SNAPSHOT",
+    "source_identity_type": "CLEAN_GIT_DERIVED_RUNTIME_CLOSURE",
     "source_head_context": "061ce3318c5cc5aaca6ceee198b420bd34a0de03",
-    "source_snapshot_digest": "6e9b45d86f4f37ddef8af64e9deda705ce31a80eaa2d1e3e4ee2ba5fe40b6d94",
+    "source_snapshot_digest": "f3ac7fea8d8a0fdf9a2c4856ccaadc0443b1b0fc88bcb718cd9ffce8ceab515f",
+    "runtime_closure_paths": [
+      "components/planloop-mcp",
+      "packages/planloop-review-skills",
+      "packages/shared-contracts"
+    ],
     "source_commit": "7b8ff256b75c62dc6a84b236a529be1fadf09135",
     "source_tree": "078d3fe87c5e561dc9f00299ce12a53d828d9de5",
     "package_lock_sha256": "093cd8a5dfbc9063f58512afb4beae9ca34acfd3c294bc2c2a68d7b9c4e1c3fd",
-    "artifact_sha256": "2b51090aee08e47dd5e03e13c27f3d03e9b19274466612c24e9f05d3f88386ce"
+    "artifact_sha256": "40ad33b7d9f32f3d9e02fa88b91c24b8af932a65c7947742021f1fe9b68e11f9"
+  },
+  "shared_contracts": {
+    "source_commit": "faf80418285de279480afeb10d55a337eaa7b768",
+    "source_tree": "37a9e5be86fcb4d6258641317a089a580ee6f34d",
+    "package_lock_sha256": "16365537365ead32cb72f0b9889cfeab5127a6ee9ffc1512f1fc1813399f93ed"
   },
   "review_skills": {
     "source_commit": "03cc7130e1ea7da1d866378cd381ce1f9a9ffa2f",

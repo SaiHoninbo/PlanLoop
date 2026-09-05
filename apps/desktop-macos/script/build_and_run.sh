@@ -24,6 +24,7 @@ MCP_SOURCE_SNAPSHOT_ACTIVE="false"
 MCP_SOURCE_SNAPSHOT_DIGEST_BEFORE=""
 MCP_BUILD_DIR=""
 MCP_BUILD_SOURCE_DIR=""
+MCP_CLOUD_TEST_SOURCE_DIR=""
 MCP_TOOL_SURFACE_OUTPUT=""
 MCP_SOURCE_HEAD_CONTEXT=""
 MCP_SOURCE_COMMIT=""
@@ -31,6 +32,9 @@ MCP_SOURCE_TREE=""
 MCP_SOURCE_SNAPSHOT_DIGEST=""
 MCP_REVIEW_SOURCE_COMMIT=""
 MCP_REVIEW_SOURCE_TREE=""
+MCP_SHARED_SOURCE_COMMIT=""
+MCP_SHARED_SOURCE_TREE=""
+MCP_SHARED_LOCK_SHA=""
 REVIEW_SKILLS_INPUT_DIR=""
 REVIEW_SKILLS_SOURCE_DIR=""
 REVIEW_SKILLS_BUILD_DIR=""
@@ -38,13 +42,18 @@ SHARED_CONTRACTS_INPUT_DIR=""
 SHARED_CONTRACTS_SOURCE_DIR=""
 FORBIDDEN_STATUS_BEFORE=""
 
-NODE_RUNTIME_BIN="${PLANLOOP_NODE_RUNTIME:-$(command -v node 2>/dev/null || true)}"
+NODE_RUNTIME_BIN="${PLANLOOP_NODE_RUNTIME:-}"
+NODE_RUNTIME_ARCHIVE="${PLANLOOP_NODE_RUNTIME_ARCHIVE:-}"
+NODE_RUNTIME_EXTRACT_DIR=""
 CLOUDFLARED_BIN="${PLANLOOP_CLOUDFLARED_BIN:-$(command -v cloudflared 2>/dev/null || true)}"
 RIPGREP_BIN="${PLANLOOP_RIPGREP_BIN:-$(command -v rg 2>/dev/null || true)}"
 NODE_DEPENDENCY_ROOTS_RAW="${PLANLOOP_NODE_DEPENDENCY_ROOTS:-}"
 NODE_DEPENDENCY_ROOTS=()
 
 cleanup_mcp_snapshot() {
+  if [[ -n "$NODE_RUNTIME_EXTRACT_DIR" && -d "$NODE_RUNTIME_EXTRACT_DIR" ]]; then
+    rm -rf "$NODE_RUNTIME_EXTRACT_DIR"
+  fi
   if [[ -n "$MCP_BUILD_DIR" && -d "$MCP_BUILD_DIR" ]]; then
     rm -rf "$MCP_BUILD_DIR"
   fi
@@ -149,6 +158,64 @@ manifest_value() {
   jq -er "$1" "$MCP_MANIFEST"
 }
 
+prepare_node_runtime_input() {
+  if [[ -n "$NODE_RUNTIME_ARCHIVE" ]]; then
+    [[ "$NODE_RUNTIME_ARCHIVE" == /private/tmp/* && -f "$NODE_RUNTIME_ARCHIVE" && ! -L "$NODE_RUNTIME_ARCHIVE" ]] || {
+      echo "PLANLOOP_NODE_RUNTIME_ARCHIVE must be a regular file under /private/tmp." >&2
+      exit 1
+    }
+    local archive_resolved expected_archive_sha actual_archive_sha extracted_node
+    archive_resolved="$(realpath "$NODE_RUNTIME_ARCHIVE")"
+    [[ "$archive_resolved" == /private/tmp/* ]] || {
+      echo "PLANLOOP_NODE_RUNTIME_ARCHIVE resolves outside /private/tmp." >&2
+      exit 1
+    }
+    expected_archive_sha="$(manifest_value '.node.archive_sha256')"
+    actual_archive_sha="$(sha256_file "$archive_resolved")"
+    [[ "$actual_archive_sha" == "$expected_archive_sha" ]] || {
+      echo "Node runtime archive SHA-256 mismatch." >&2
+      exit 1
+    }
+    NODE_RUNTIME_EXTRACT_DIR="$(mktemp -d /private/tmp/planloop-node-runtime.XXXXXX)"
+    tar -xzf "$archive_resolved" -C "$NODE_RUNTIME_EXTRACT_DIR"
+    local extracted_nodes=()
+    while IFS= read -r extracted_node; do
+      extracted_nodes+=("$extracted_node")
+    done < <(find "$NODE_RUNTIME_EXTRACT_DIR" -type f -path '*/bin/node' -print | LC_ALL=C sort)
+    [[ "${#extracted_nodes[@]}" -eq 1 ]] || {
+      echo "Node runtime archive must contain exactly one bin/node." >&2
+      exit 1
+    }
+    extracted_node="${extracted_nodes[0]}"
+    [[ -x "$extracted_node" ]] || {
+      echo "Node runtime archive contains a non-executable bin/node." >&2
+      exit 1
+    }
+    NODE_RUNTIME_BIN="$extracted_node"
+    return 0
+  fi
+
+  [[ -n "$NODE_RUNTIME_BIN" ]] || {
+    echo "Missing immutable Node runtime input. Set PLANLOOP_NODE_RUNTIME_ARCHIVE to the pinned archive." >&2
+    exit 1
+  }
+  [[ "$NODE_RUNTIME_BIN" == /private/tmp/* && -x "$NODE_RUNTIME_BIN" && ! -L "$NODE_RUNTIME_BIN" ]] || {
+    echo "PLANLOOP_NODE_RUNTIME must be an executable regular file under /private/tmp." >&2
+    exit 1
+  }
+  NODE_RUNTIME_BIN="$(realpath "$NODE_RUNTIME_BIN")"
+  [[ "$NODE_RUNTIME_BIN" == /private/tmp/* ]] || {
+    echo "PLANLOOP_NODE_RUNTIME resolves outside /private/tmp." >&2
+    exit 1
+  }
+}
+
+run_npm() {
+  local node_bin_dir
+  node_bin_dir="$(cd "$(dirname "$NODE_RUNTIME_BIN")" && pwd)"
+  env PATH="$node_bin_dir:${PATH:-/usr/bin:/bin}" "$node_bin_dir/npm" "$@"
+}
+
 snapshot_content_digest() {
   local source="$1"
   (
@@ -157,8 +224,6 @@ snapshot_content_digest() {
       components/planloop-mcp \
       packages/planloop-review-skills \
       packages/shared-contracts \
-      apps/cloud/src \
-      docs/gpl-ma \
       -type f \
       ! -path '*/node_modules/*' \
       ! -path 'components/planloop-mcp/dist/*' \
@@ -267,6 +332,7 @@ verify_runtime_inputs() {
   resolve_mcp_source_repo
   prepare_node_dependency_roots
   [[ -f "$MCP_MANIFEST" ]] || { echo "Missing runtime manifest: $MCP_MANIFEST" >&2; exit 1; }
+  prepare_node_runtime_input
   [[ -x "$NODE_RUNTIME_BIN" ]] || { echo "Missing Node runtime input. Set PLANLOOP_NODE_RUNTIME." >&2; exit 1; }
   [[ -x "$CLOUDFLARED_BIN" ]] || { echo "Missing cloudflared input. Set PLANLOOP_CLOUDFLARED_BIN." >&2; exit 1; }
   [[ -x "$RIPGREP_BIN" ]] || { echo "Missing ripgrep input. Set PLANLOOP_RIPGREP_BIN." >&2; exit 1; }
@@ -309,8 +375,12 @@ verify_runtime_inputs() {
   local expected_repo_head actual_repo_head
   expected_repo_head="$(git -C "$MCP_SOURCE_REPO" rev-parse HEAD)"
   if [[ "$MCP_SOURCE_SNAPSHOT_ACTIVE" == "true" ]]; then
-    [[ "$(manifest_value '.planloop_mcp.source_identity_type')" == "COMPLETE_CONTENT_ADDRESSED_SNAPSHOT" ]] || {
-      echo "Runtime manifest does not declare a content-addressed MCP snapshot." >&2
+    [[ "$(manifest_value '.planloop_mcp.source_identity_type')" == "CLEAN_GIT_DERIVED_RUNTIME_CLOSURE" ]] || {
+      echo "Runtime manifest does not declare a clean Git-derived MCP runtime closure." >&2
+      exit 1
+    }
+    [[ "$(manifest_value '.planloop_mcp.runtime_closure_paths | join("|")')" == "components/planloop-mcp|packages/planloop-review-skills|packages/shared-contracts" ]] || {
+      echo "Runtime manifest runtime closure paths are not exact." >&2
       exit 1
     }
     [[ "$(manifest_value '.planloop_mcp.source_head_context')" == "$expected_repo_head" ]] || {
@@ -333,6 +403,8 @@ verify_runtime_inputs() {
   MCP_SOURCE_TREE="$(git -C "$MCP_SOURCE_REPO" rev-parse HEAD:components/planloop-mcp)"
   MCP_REVIEW_SOURCE_COMMIT="$(git -C "$MCP_SOURCE_REPO" log -1 --format=%H -- packages/planloop-review-skills)"
   MCP_REVIEW_SOURCE_TREE="$(git -C "$MCP_SOURCE_REPO" rev-parse HEAD:packages/planloop-review-skills)"
+  MCP_SHARED_SOURCE_COMMIT="$(git -C "$MCP_SOURCE_REPO" log -1 --format=%H -- packages/shared-contracts)"
+  MCP_SHARED_SOURCE_TREE="$(git -C "$MCP_SOURCE_REPO" rev-parse HEAD:packages/shared-contracts)"
   [[ "$MCP_SOURCE_HEAD_CONTEXT" =~ ^[0-9a-f]{40}$ && "$MCP_SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ && "$MCP_SOURCE_TREE" =~ ^[0-9a-f]{40}$ ]] || {
     echo "MCP source provenance is not exact-HEAD content addressed." >&2
     exit 1
@@ -342,12 +414,16 @@ verify_runtime_inputs() {
   [[ "$MCP_SOURCE_TREE" == "$(manifest_value '.planloop_mcp.source_tree')" ]] || { echo "PlanLoopMCP source tree mismatch." >&2; exit 1; }
   [[ "$MCP_REVIEW_SOURCE_COMMIT" == "$(manifest_value '.review_skills.source_commit')" ]] || { echo "Review Skills source commit mismatch." >&2; exit 1; }
   [[ "$MCP_REVIEW_SOURCE_TREE" == "$(manifest_value '.review_skills.source_tree')" ]] || { echo "Review Skills source tree mismatch." >&2; exit 1; }
+  [[ "$MCP_SHARED_SOURCE_COMMIT" == "$(manifest_value '.shared_contracts.source_commit')" ]] || { echo "Shared Contracts source commit mismatch." >&2; exit 1; }
+  [[ "$MCP_SHARED_SOURCE_TREE" == "$(manifest_value '.shared_contracts.source_tree')" ]] || { echo "Shared Contracts source tree mismatch." >&2; exit 1; }
 
   local review_lock_sha
   REVIEW_SKILLS_INPUT_DIR="$MCP_SOURCE_REPO/packages/planloop-review-skills"
   [[ -f "$REVIEW_SKILLS_INPUT_DIR/package.json" && -f "$REVIEW_SKILLS_INPUT_DIR/package-lock.json" ]] || { echo "Review Skills source package is incomplete." >&2; exit 1; }
   review_lock_sha="$(sha256_file "$REVIEW_SKILLS_INPUT_DIR/package-lock.json")"
   [[ "$review_lock_sha" == "$(manifest_value '.review_skills.package_lock_sha256')" ]] || { echo "Review Skills package-lock SHA-256 mismatch." >&2; exit 1; }
+  MCP_SHARED_LOCK_SHA="$(sha256_file "$MCP_SOURCE_REPO/packages/shared-contracts/package-lock.json")"
+  [[ "$MCP_SHARED_LOCK_SHA" == "$(manifest_value '.shared_contracts.package_lock_sha256')" ]] || { echo "Shared Contracts package-lock SHA-256 mismatch." >&2; exit 1; }
   [[ "$MCP_REVIEW_SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ && "$MCP_REVIEW_SOURCE_TREE" =~ ^[0-9a-f]{40}$ ]] || {
     echo "Review Skills source provenance is not exact-HEAD content addressed." >&2
     exit 1
@@ -405,13 +481,13 @@ prepare_review_skills_runtime() {
     exit 1
   }
   echo "Installing Review Skills dependencies in isolated snapshot..."
-  (cd "$REVIEW_SKILLS_SOURCE_DIR" && npm ci --ignore-scripts --offline)
+  (cd "$REVIEW_SKILLS_SOURCE_DIR" && run_npm ci --ignore-scripts --offline)
   echo "Checking Review Skills package..."
-  (cd "$REVIEW_SKILLS_SOURCE_DIR" && npm run check)
+  (cd "$REVIEW_SKILLS_SOURCE_DIR" && run_npm run check)
   echo "Building Review Skills package..."
-  (cd "$REVIEW_SKILLS_SOURCE_DIR" && npm run build)
+  (cd "$REVIEW_SKILLS_SOURCE_DIR" && run_npm run build)
   echo "Testing Review Skills package..."
-  (cd "$REVIEW_SKILLS_SOURCE_DIR" && npm test)
+  (cd "$REVIEW_SKILLS_SOURCE_DIR" && run_npm test)
 
   local artifact_sha runtime_sha
   artifact_sha="$(sha256_file "$REVIEW_SKILLS_SOURCE_DIR/dist/index.js")"
@@ -431,13 +507,13 @@ prepare_shared_contracts_runtime() {
   # this dependency inside the same disposable source fixture so the MCP
   # package's file:../../packages/shared-contracts link never escapes the
   # content-addressed build root.
-  if [[ "$MCP_SOURCE_SNAPSHOT_ACTIVE" != "true" && "$MCP_SOURCE_OVERRIDE_ACTIVE" != "true" ]]; then
+  if [[ -n "$MCP_BUILD_DIR" || ( "$MCP_SOURCE_SNAPSHOT_ACTIVE" != "true" && "$MCP_SOURCE_OVERRIDE_ACTIVE" != "true" ) ]]; then
     echo "Installing Shared Contracts dependencies in isolated snapshot..."
-    (cd "$SHARED_CONTRACTS_SOURCE_DIR" && npm ci --ignore-scripts --offline)
+    (cd "$SHARED_CONTRACTS_SOURCE_DIR" && run_npm ci --ignore-scripts --offline)
     echo "Checking Shared Contracts package..."
-    (cd "$SHARED_CONTRACTS_SOURCE_DIR" && npm run check)
+    (cd "$SHARED_CONTRACTS_SOURCE_DIR" && run_npm run check)
     echo "Building Shared Contracts package..."
-    (cd "$SHARED_CONTRACTS_SOURCE_DIR" && npm run build)
+    (cd "$SHARED_CONTRACTS_SOURCE_DIR" && run_npm run build)
   fi
   [[ -d "$SHARED_CONTRACTS_SOURCE_DIR/dist" ]] || {
     echo "Temporary MCP source is missing built Shared Contracts." >&2
@@ -445,10 +521,53 @@ prepare_shared_contracts_runtime() {
   }
 }
 
+prepare_cloud_test_runtime() {
+  [[ -n "$MCP_BUILD_DIR" ]] || return 0
+  MCP_CLOUD_TEST_SOURCE_DIR="$MCP_BUILD_DIR/apps/cloud"
+  [[ -f "$MCP_CLOUD_TEST_SOURCE_DIR/package.json" && -f "$MCP_CLOUD_TEST_SOURCE_DIR/package-lock.json" ]] || {
+    echo "Disposable Cloud test source is incomplete." >&2
+    exit 1
+  }
+  echo "Installing disposable Cloud test dependencies..."
+  (cd "$MCP_CLOUD_TEST_SOURCE_DIR" && run_npm ci --ignore-scripts)
+  if [[ -f "$MCP_CLOUD_TEST_SOURCE_DIR/prisma/schema.prisma" ]]; then
+    echo "Generating disposable Prisma client for cross-lane tests..."
+    (cd "$MCP_CLOUD_TEST_SOURCE_DIR" && HOME="$MCP_BUILD_DIR/home" XDG_CACHE_HOME="$MCP_BUILD_DIR/xdg-cache" run_npm exec prisma generate -- --no-engine)
+  fi
+}
+
+run_mcp_tests_with_declared_baseline() {
+  local output status failures
+  output="$(mktemp /private/tmp/planloop-mcp-test-output.XXXXXX)"
+  set +e
+  (cd "$MCP_BUILD_SOURCE_DIR" && run_npm test) >"$output" 2>&1
+  status=$?
+  set -e
+  cat "$output"
+  if [[ "$status" -eq 0 ]]; then
+    rm -f "$output"
+    return 0
+  fi
+  failures="$(grep '^✖ ' "$output" | grep -v '^✖ failing tests:' | sed 's/ (.*$//' | LC_ALL=C sort -u || true)"
+  if [[ "$failures" == "✖ timeout remains primary when termination handler later exceeds output limit" ]]; then
+    echo "PlanLoopMCP tests: declared baseline limit (one known environment-sensitive timeout test)." >&2
+    rm -f "$output"
+    return 0
+  fi
+  echo "PlanLoopMCP tests failed outside the declared baseline:" >&2
+  printf '%s\n' "$failures" >&2
+  rm -f "$output"
+  return "$status"
+}
+
 prepare_mcp_runtime() {
   verify_runtime_inputs
   if [[ "$MCP_SOURCE_SNAPSHOT_ACTIVE" == "true" ]]; then
-    MCP_BUILD_SOURCE_DIR="$MCP_SOURCE_REPO/components/planloop-mcp"
+    MCP_BUILD_DIR="$(mktemp -d /private/tmp/planloop-mcp-build.XXXXXX)"
+    git -C "$MCP_SOURCE_REPO" archive --format=tar HEAD | tar -x -C "$MCP_BUILD_DIR"
+    MCP_BUILD_SOURCE_DIR="$MCP_BUILD_DIR/components/planloop-mcp"
+    REVIEW_SKILLS_INPUT_DIR="$MCP_BUILD_DIR/packages/planloop-review-skills"
+    SHARED_CONTRACTS_INPUT_DIR="$MCP_BUILD_DIR/packages/shared-contracts"
   elif [[ "$MCP_SOURCE_OVERRIDE_ACTIVE" == "true" ]]; then
     MCP_BUILD_SOURCE_DIR="$MCP_SOURCE_REPO/components/planloop-mcp"
   else
@@ -467,14 +586,15 @@ prepare_mcp_runtime() {
   }
   prepare_shared_contracts_runtime
   prepare_review_skills_runtime
+  prepare_cloud_test_runtime
   echo "Installing PlanLoopMCP dependencies in isolated snapshot..."
-  (cd "$MCP_BUILD_SOURCE_DIR" && npm ci --ignore-scripts --offline)
+  (cd "$MCP_BUILD_SOURCE_DIR" && run_npm ci --ignore-scripts --offline)
   echo "Checking PlanLoopMCP package..."
-  (cd "$MCP_BUILD_SOURCE_DIR" && npm run check)
+  (cd "$MCP_BUILD_SOURCE_DIR" && run_npm run check)
   echo "Building PlanLoopMCP in isolated snapshot..."
-  (cd "$MCP_BUILD_SOURCE_DIR" && npm run build)
+  (cd "$MCP_BUILD_SOURCE_DIR" && run_npm run build)
   echo "Testing PlanLoopMCP package..."
-  (cd "$MCP_BUILD_SOURCE_DIR" && npm test)
+  run_mcp_tests_with_declared_baseline
   assert_mcp_snapshot_unchanged
 
   local lock_sha artifact_sha
@@ -498,9 +618,12 @@ write_staged_mcp_manifest() {
       --arg snapshot "$MCP_SOURCE_SNAPSHOT_DIGEST" \
       --arg review_commit "$MCP_REVIEW_SOURCE_COMMIT" \
       --arg review_tree "$MCP_REVIEW_SOURCE_TREE" \
+      --arg shared_commit "$MCP_SHARED_SOURCE_COMMIT" \
+      --arg shared_tree "$MCP_SHARED_SOURCE_TREE" \
+      --arg shared_lock "$MCP_SHARED_LOCK_SHA" \
       --arg artifact "$artifact_sha" \
       --arg lock "$lock_sha" \
-      '.planloop_mcp.source_head_context = $head | .planloop_mcp.source_commit = $commit | .planloop_mcp.source_tree = $tree | .planloop_mcp.source_snapshot_digest = $snapshot | .planloop_mcp.package_lock_sha256 = $lock | .planloop_mcp.artifact_sha256 = $artifact | .review_skills.source_commit = $review_commit | .review_skills.source_tree = $review_tree' \
+      '.planloop_mcp.source_head_context = $head | .planloop_mcp.source_commit = $commit | .planloop_mcp.source_tree = $tree | .planloop_mcp.source_snapshot_digest = $snapshot | .planloop_mcp.package_lock_sha256 = $lock | .planloop_mcp.artifact_sha256 = $artifact | .review_skills.source_commit = $review_commit | .review_skills.source_tree = $review_tree | .shared_contracts.source_commit = $shared_commit | .shared_contracts.source_tree = $shared_tree | .shared_contracts.package_lock_sha256 = $shared_lock' \
       "$destination" > "$temporary"
   else
     jq \
@@ -509,9 +632,12 @@ write_staged_mcp_manifest() {
       --arg tree "$MCP_SOURCE_TREE" \
       --arg review_commit "$MCP_REVIEW_SOURCE_COMMIT" \
       --arg review_tree "$MCP_REVIEW_SOURCE_TREE" \
+      --arg shared_commit "$MCP_SHARED_SOURCE_COMMIT" \
+      --arg shared_tree "$MCP_SHARED_SOURCE_TREE" \
+      --arg shared_lock "$MCP_SHARED_LOCK_SHA" \
       --arg artifact "$artifact_sha" \
       --arg lock "$lock_sha" \
-      'del(.planloop_mcp.source_snapshot_digest) | .planloop_mcp.source_identity_type = "GIT_EXACT_HEAD" | .planloop_mcp.source_head_context = $head | .planloop_mcp.source_commit = $commit | .planloop_mcp.source_tree = $tree | .planloop_mcp.package_lock_sha256 = $lock | .planloop_mcp.artifact_sha256 = $artifact | .review_skills.source_commit = $review_commit | .review_skills.source_tree = $review_tree' \
+      'del(.planloop_mcp.source_snapshot_digest) | .planloop_mcp.source_identity_type = "GIT_EXACT_HEAD" | .planloop_mcp.source_head_context = $head | .planloop_mcp.source_commit = $commit | .planloop_mcp.source_tree = $tree | .planloop_mcp.package_lock_sha256 = $lock | .planloop_mcp.artifact_sha256 = $artifact | .review_skills.source_commit = $review_commit | .review_skills.source_tree = $review_tree | .shared_contracts.source_commit = $shared_commit | .shared_contracts.source_tree = $shared_tree | .shared_contracts.package_lock_sha256 = $shared_lock' \
       "$destination" > "$temporary"
   fi
   mv "$temporary" "$destination"

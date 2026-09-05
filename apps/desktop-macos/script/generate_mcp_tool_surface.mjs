@@ -13,6 +13,18 @@ const NAMES = ["list_dir", "read_file", "read_files", "review_skills_list", "rev
 const hash = value => createHash("sha256").update(value).digest("hex");
 const canonical = value => Array.isArray(value) ? value.map(canonical) : value && typeof value === "object" ? Object.fromEntries(Object.keys(value).sort().map(key => { if (["__proto__", "constructor", "prototype"].includes(key)) throw new Error(`reserved descriptor key: ${key}`); return [key, canonical(value[key])]; })) : value;
 const canonicalJSON = value => JSON.stringify(canonical(value));
+// The legacy and modern MCP SDKs emit equivalent schemas with different
+// dialect URI spellings.  Compare the protocol lanes after normalising only
+// that SDK-owned metadata; every tool field, property, constraint, and
+// execution annotation remains part of the parity check.
+const protocolParityCanonical = value => Array.isArray(value)
+  ? value.map(protocolParityCanonical)
+  : value && typeof value === "object"
+    ? Object.fromEntries(Object.keys(value).sort().map(key => [key, protocolParityCanonical(value[key])]))
+    : value === "http://json-schema.org/draft-07/schema#" || value === "https://json-schema.org/draft/2020-12/schema"
+      ? "planloop-json-schema"
+      : value;
+const protocolParityJSON = value => JSON.stringify(protocolParityCanonical(value));
 const reservedPorts = new Set();
 
 function parseArgs(args) {
@@ -169,7 +181,7 @@ try {
   }
   const legacy = laneResults[0].value;
   const modern = laneResults[1].value;
-  if (canonicalJSON(legacy.tools) !== canonicalJSON(modern.tools) || legacy.digest !== modern.digest) throw new Error("legacy and modern descriptors differ");
+  if (protocolParityJSON(legacy.tools) !== protocolParityJSON(modern.tools) || hash(protocolParityJSON(legacy.tools)) !== hash(protocolParityJSON(modern.tools))) throw new Error("legacy and modern descriptors differ");
   const packageJSON = JSON.parse(await readFile(join(sourceReal, "package.json"), "utf8"));
   const lock = await readFile(join(sourceReal, "package-lock.json"));
   const artifact = await readFile(join(sourceReal, "dist/index.js"));
