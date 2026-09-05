@@ -67,6 +67,16 @@ protocol DesktopProviderGoalAdoptionCloudAPI: Sendable {
     ) async throws -> ProviderGoalAdoptionResponse
 }
 
+/// Optional, explicit transport for zero-to-one Genesis admission. Keeping it
+/// separate from the baseline lifecycle prevents ordinary startup/login from
+/// ever creating a Goal as a side effect.
+protocol DesktopGenesisAdmissionCloudAPI: Sendable {
+    func admitInitialGenesis(
+        accessToken: String,
+        input: InitialGenesisAdmissionInput,
+    ) async throws -> GenesisAdmissionResponse
+}
+
 protocol DesktopLeaseCloudAPI: Sendable {
     func acquireDesktopLease(
         accessToken: String,
@@ -131,6 +141,7 @@ protocol AsyncDesktopBoundOAuthCredentialPersistence: DesktopBoundOAuthCredentia
 
 extension CloudDeviceClient: DesktopIdentityCloudAPI {}
 extension CloudDeviceClient: DesktopProviderGoalAdoptionCloudAPI {}
+extension CloudDeviceClient: DesktopGenesisAdmissionCloudAPI {}
 extension CloudDeviceClient: DesktopLeaseCloudAPI {}
 extension CloudDeviceClient: DesktopRepoDiscoveryCloudAPI {}
 extension OAuthPKCEClient: DesktopOAuthAPI {}
@@ -199,6 +210,7 @@ enum DesktopIdentityLifecycleError: LocalizedError, Equatable {
     case desktopLeaseUnavailable
     case localRepositoryDeclarationRebindRequired
     case providerGoalAdoptionUnavailable
+    case genesisAdmissionUnavailable
 
     var errorDescription: String? {
         switch self {
@@ -212,6 +224,7 @@ enum DesktopIdentityLifecycleError: LocalizedError, Equatable {
         case .desktopLeaseUnavailable: return "Desktop lease authority 尚未可用，為安全起見不啟動 runtime"
         case .localRepositoryDeclarationRebindRequired: return "本機 Repo 與既有 Cloud declaration 不一致；需由獨立授權的 declaration／rebind operation 處理"
         case .providerGoalAdoptionUnavailable: return "目前 Cloud client 未提供明確的 Genesis provider Goal adoption operation"
+        case .genesisAdmissionUnavailable: return "目前 Cloud client 未提供明確的 zero-to-one Genesis admission operation"
         }
     }
 }
@@ -480,6 +493,20 @@ final class DesktopIdentityLifecycleService: ObservableObject {
             throw DesktopIdentityLifecycleError.providerGoalAdoptionUnavailable
         }
         return try await adoptionCloud.adoptInitialProviderGoal(accessToken: accessToken, input: input)
+    }
+
+    /// Creates the first Cloud-authoritative Goal only when an explicit caller
+    /// supplies the full Genesis contract/evidence input. This method is never
+    /// invoked from `start`, login, heartbeat, or any normal lifecycle path.
+    func admitInitialGenesis(
+        cloud: any DesktopIdentityCloudAPI,
+        accessToken: String,
+        input: InitialGenesisAdmissionInput,
+    ) async throws -> GenesisAdmissionResponse {
+        guard let genesisCloud = cloud as? any DesktopGenesisAdmissionCloudAPI else {
+            throw DesktopIdentityLifecycleError.genesisAdmissionUnavailable
+        }
+        return try await genesisCloud.admitInitialGenesis(accessToken: accessToken, input: input)
     }
 
     private func run(

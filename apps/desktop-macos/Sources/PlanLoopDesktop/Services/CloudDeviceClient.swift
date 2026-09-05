@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import os
 
 struct CloudDeviceClientTraceEvent: Equatable, Sendable {
@@ -293,14 +294,14 @@ struct DeviceRepositoryDeclarationResponse: Decodable {
     let registryRevision: Int
 }
 
-private struct DiscoveryDynamicCodingKey: CodingKey {
+fileprivate struct DiscoveryDynamicCodingKey: CodingKey {
     let stringValue: String
     let intValue: Int? = nil
     init?(stringValue: String) { self.stringValue = stringValue }
     init?(intValue: Int) { return nil }
 }
 
-private func rejectUnknownDiscoveryKeys(_ decoder: Decoder, allowed: Set<String>) throws {
+func rejectUnknownDiscoveryKeys(_ decoder: Decoder, allowed: Set<String>) throws {
     let container = try decoder.container(keyedBy: DiscoveryDynamicCodingKey.self)
     guard container.allKeys.allSatisfy({ allowed.contains($0.stringValue) }) else {
         throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "unknown repository discovery field"))
@@ -529,6 +530,7 @@ private enum CloudRequestOperation {
     case repositoryDiscovery
     case repositoryBinding
     case providerGoalAdoption
+    case genesisAdmission
 
     var name: String {
         switch self {
@@ -544,6 +546,7 @@ private enum CloudRequestOperation {
         case .repositoryDiscovery: return "repositoryDiscovery"
         case .repositoryBinding: return "repositoryBinding"
         case .providerGoalAdoption: return "providerGoalAdoption"
+        case .genesisAdmission: return "genesisAdmission"
         }
     }
 
@@ -560,6 +563,7 @@ private enum CloudRequestOperation {
         case .repositoryDiscovery: return "/v1/repositories/discovery"
         case .repositoryBinding: return "/v1/repositories/bind"
         case .providerGoalAdoption: return "/v1/provider-goals/adoption"
+        case .genesisAdmission: return "/v1/genesis"
         }
     }
 }
@@ -948,6 +952,212 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, @unchecked Se
             throw CloudDeviceClientError.invalidResponse
         }
         return response
+    }
+
+    /// Explicit zero-to-one Genesis admission. This operation is intentionally
+    /// separate from `start`, login, heartbeat, and provider adoption: a caller
+    /// must supply the Goal contract and the already-established authority
+    /// evidence before a first Cloud Goal can be created.
+    func admitInitialGenesis(
+        accessToken: String,
+        input: InitialGenesisAdmissionInput,
+    ) async throws -> GenesisAdmissionResponse {
+        let request: URLRequest
+        let expectedRequestDigest: String
+        if let asyncIdentity = identity as? any AsyncDeviceProofSigner {
+            (request, expectedRequestDigest) = try await makeInitialGenesisRequestPartsAsync(
+                accessToken: accessToken,
+                input: input,
+                identity: asyncIdentity,
+            )
+        } else {
+            (request, expectedRequestDigest) = try makeInitialGenesisRequestParts(
+                accessToken: accessToken,
+                input: input,
+            )
+        }
+        return try await executeGenesis(
+            request,
+            input: input,
+            expectedRequestDigest: expectedRequestDigest,
+        )
+    }
+
+    /// Request-construction hook used by Desktop contract tests and by callers
+    /// that need to inspect the exact signed wire body before sending it.
+    func makeInitialGenesisRequest(
+        accessToken: String,
+        input: InitialGenesisAdmissionInput,
+    ) throws -> URLRequest {
+        try makeInitialGenesisRequestParts(accessToken: accessToken, input: input).request
+    }
+
+    private func makeInitialGenesisRequestParts(
+        accessToken: String,
+        input: InitialGenesisAdmissionInput,
+    ) throws -> (request: URLRequest, requestDigest: String) {
+        guard validInitialGenesisInput(input),
+              !accessToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        let proofBytes = try GenesisProofCanonicalizer.proofBytes(for: input)
+        let signature = try identity.sign(proofBytes)
+        return try makeSignedGenesisRequest(
+            accessToken: accessToken,
+            input: input,
+            proofBytes: proofBytes,
+            signature: signature,
+        )
+    }
+
+    private func makeInitialGenesisRequestPartsAsync(
+        accessToken: String,
+        input: InitialGenesisAdmissionInput,
+        identity: any AsyncDeviceProofSigner,
+    ) async throws -> (request: URLRequest, requestDigest: String) {
+        guard validInitialGenesisInput(input),
+              !accessToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        let proofBytes = try GenesisProofCanonicalizer.proofBytes(for: input)
+        let signature = try await identity.signAsync(proofBytes)
+        return try makeSignedGenesisRequest(
+            accessToken: accessToken,
+            input: input,
+            proofBytes: proofBytes,
+            signature: signature,
+        )
+    }
+
+    private func makeSignedGenesisRequest(
+        accessToken: String,
+        input: InitialGenesisAdmissionInput,
+        proofBytes: Data,
+        signature: String,
+    ) throws -> (request: URLRequest, requestDigest: String) {
+        guard signature.range(of: "^[A-Za-z0-9_-]{80,128}$", options: .regularExpression) != nil else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        let proofDigest = SHA256.hash(data: proofBytes).map { String(format: "%02x", $0) }.joined()
+        let signedBody = GenesisAdmissionRequestBody(
+            input: input,
+            deviceProofDigest: proofDigest,
+            deviceKeySignature: signature,
+        )
+        let requestDigest = SHA256.hash(data: try GenesisProofCanonicalizer.requestBytes(for: signedBody))
+            .map { String(format: "%02x", $0) }
+            .joined()
+        let body = GenesisAdmissionRequestBody(
+            input: input,
+            deviceProofDigest: proofDigest,
+            deviceKeySignature: signature,
+            requestDigest: requestDigest,
+        )
+        var request = bearerRequest(path: "v1/genesis", accessToken: accessToken)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(body)
+        return (request, requestDigest)
+    }
+
+    private func validInitialGenesisInput(_ input: InitialGenesisAdmissionInput) -> Bool {
+        let identifiers = [
+            input.operationId, input.organizationId, input.workspaceId, input.repositoryId,
+            input.sessionId, input.deviceId, input.membershipId, input.deviceRepositoryLocationId,
+            input.proofRequestId,
+        ]
+        let digests = [input.inheritedStatusDigest, input.deviceRepositoryPathDigest]
+        let texts = [input.goalRef, input.canonicalRemoteIdentity, input.branch, input.inheritedHead]
+        let timestamp = parseGenesisTimestamp(input.deviceRepositoryObservedAt) != nil &&
+            parseGenesisTimestamp(input.proofIssuedAt) != nil
+        let uuidPattern = "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89aAbB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$"
+        let validUUID = { (value: String) in value.range(of: uuidPattern, options: .regularExpression) != nil }
+        return identifiers.allSatisfy(validUUID) &&
+            digests.allSatisfy { $0.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil } &&
+            texts.allSatisfy { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } &&
+            input.goalRef.count <= 256 && input.canonicalRemoteIdentity.count <= 2048 &&
+            input.branch.count <= 255 && input.inheritedHead.count <= 256 &&
+            input.expectedAuthorityRevision > 0 &&
+            input.deviceRepositoryLocationRevision > 0 &&
+            input.goalContractSchemaVersion > 0 &&
+            input.goalContractPayload.acceptanceCriteria.allSatisfy {
+                !$0.criterionId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+                !$0.description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+                !$0.verification.verifierId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+                !$0.verification.verifierVersion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+                !$0.verification.verifierPolicyVersion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+                !$0.verification.freeFormCommand
+            } &&
+            !input.goalContractPayload.objective.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+            input.proofNonce.range(of: "^[A-Za-z0-9_-]{8,256}$", options: .regularExpression) != nil &&
+            timestamp
+    }
+
+    private func executeGenesis(
+        _ request: URLRequest,
+        input: InitialGenesisAdmissionInput,
+        expectedRequestDigest: String,
+    ) async throws -> GenesisAdmissionResponse {
+        let requestID = input.operationId
+        let startedAt = DispatchTime.now().uptimeNanoseconds
+        trace("genesisAdmission.request.started", detail: traceDetail(requestLocation(request), requestID: requestID, startedAt: startedAt))
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse,
+                  response.url?.scheme?.lowercased() == request.url?.scheme?.lowercased(),
+                  response.url?.host?.lowercased() == request.url?.host?.lowercased(),
+                  response.url?.port == request.url?.port,
+                  response.url?.path == request.url?.path else {
+                throw CloudDeviceClientError.invalidResponse
+            }
+            trace("genesisAdmission.response.received", detail: traceDetail("status=\(http.statusCode)", requestID: requestID, startedAt: startedAt))
+            try validate(response, data: data)
+            guard http.statusCode == 200 || http.statusCode == 201 else {
+                throw CloudDeviceClientError.invalidResponse
+            }
+            let decoded: GenesisAdmissionResponse
+            do {
+                decoded = try JSONDecoder().decode(GenesisAdmissionResponse.self, from: data)
+            } catch {
+                throw CloudDeviceClientError.invalidResponse
+            }
+            guard decoded.created == (http.statusCode == 201),
+                  validateGenesisAdmissionResponse(decoded, input: input, expectedRequestDigest: expectedRequestDigest) else {
+                throw CloudDeviceClientError.invalidResponse
+            }
+            trace("genesisAdmission.response.validated", detail: traceDetail("created=\(decoded.created)", requestID: requestID, startedAt: startedAt))
+            return decoded
+        } catch {
+            if !(error is CloudDeviceClientError) {
+                trace("genesisAdmission.request.failed", detail: traceDetail("errorType=\(String(reflecting: type(of: error)))", requestID: requestID, startedAt: startedAt))
+            }
+            throw error
+        }
+    }
+
+    private func validateGenesisAdmissionResponse(
+        _ response: GenesisAdmissionResponse,
+        input: InitialGenesisAdmissionInput,
+        expectedRequestDigest: String,
+    ) -> Bool {
+        let identifiers = [response.genesisId, response.guardId, response.operationId, response.organizationId, response.workspaceId, response.repositoryId, response.actorUserId]
+        let digests = [response.requestDigest, response.resultDigest, response.auditDigest]
+        return response.status == "ACTIVE" &&
+            response.operationId == input.operationId &&
+            response.organizationId == input.organizationId &&
+            response.workspaceId == input.workspaceId &&
+            response.repositoryId == input.repositoryId &&
+            response.requestDigest == expectedRequestDigest &&
+            identifiers.allSatisfy { UUID(uuidString: $0) != nil } &&
+            digests.allSatisfy { $0.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil } &&
+            parseGenesisTimestamp(response.createdAt) != nil
+    }
+
+    private func parseGenesisTimestamp(_ value: String) -> Date? {
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = fractional.date(from: value) { return date }
+        return ISO8601DateFormatter().date(from: value)
     }
 
     func closeControlSession(accessToken: String, sessionId: String) async throws {
