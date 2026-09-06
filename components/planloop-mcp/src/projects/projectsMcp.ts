@@ -138,7 +138,7 @@ export function registerProjectsResource(server: McpServer): void {
 
 export function registerProjectsTools(server: McpServer, context: ProjectsServerContext): void {
   server.registerTool("projects_list", {
-    description: "List Cloud-authoritative Projects in the requested workspace.",
+    description: "Use this when you need to resolve the available Cloud-authoritative Projects in a workspace before working on Cards.",
     inputSchema: projectListInput,
     outputSchema: projectsListOutput,
     ...registerToolMetadata(true, false, true),
@@ -158,7 +158,7 @@ export function registerProjectsTools(server: McpServer, context: ProjectsServer
   });
 
   server.registerTool("project_cards_list", {
-    description: "List non-deleted Cards for a Cloud-authoritative Project.",
+    description: "Use this to read the current non-deleted Cards before modifying a Project and again afterward to verify authoritative Cloud state.",
     inputSchema: cardListInput,
     outputSchema: cardsListOutput,
     ...registerToolMetadata(true, false, true),
@@ -168,7 +168,7 @@ export function registerProjectsTools(server: McpServer, context: ProjectsServer
   });
 
   server.registerTool("project_card_create", {
-    description: "Create a Card in a Cloud-authoritative Project.",
+    description: "Use this to create one Card in a Cloud-authoritative Project. Call it repeatedly in the same user task when several Cards are needed.",
     inputSchema: cardCreateInput,
     outputSchema: cardCreateOutput,
     ...registerToolMetadata(false, false),
@@ -178,7 +178,7 @@ export function registerProjectsTools(server: McpServer, context: ProjectsServer
   });
 
   server.registerTool("project_cards_batch_delete", {
-    description: "Soft-delete selected Cards atomically in Cloud.",
+    description: "Use this to soft-delete multiple confirmed obsolete or duplicate Cards atomically in Cloud when authorization permits. Pass exact Card IDs returned by project_cards_list; do not delete by title guesses.",
     inputSchema: batchDeleteInput,
     outputSchema: batchDeleteOutput,
     ...registerToolMetadata(false, true),

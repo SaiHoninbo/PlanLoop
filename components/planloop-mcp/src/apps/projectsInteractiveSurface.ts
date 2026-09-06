@@ -29,6 +29,7 @@ button.secondary { background:#fff; color:#273a68; } button.danger { background:
 button:disabled { opacity:.48; cursor:not-allowed; }
 .row { display:flex; align-items:end; gap:10px; } .row > * { flex:1; } .row > button { flex:0 0 auto; }
 .toolbar { display:flex; flex-wrap:wrap; align-items:center; gap:8px; } .toolbar span { margin-right:auto; color:#53627d; font-size:13px; }
+.summary { margin-top:10px; color:#53627d; font-size:12px; }
 #status { min-height:22px; margin:8px 0; font-size:13px; } #status.error { color:#a8243a; } #status.ok { color:#237a50; }
 ul { list-style:none; padding:0; margin:10px 0 0; } li { display:flex; gap:10px; align-items:center; padding:11px 4px; border-top:1px solid #edf0f6; }
 li span { overflow-wrap:anywhere; } .empty { color:#74809a; padding:18px 4px; } .muted { color:#74809a; font-size:12px; }
@@ -55,6 +56,7 @@ li span { overflow-wrap:anywhere; } .empty { color:#74809a; padding:18px 4px; } 
 </section>
 <section>
   <div class="toolbar"><span id="selected-count">0 selected</span><button id="select-all" class="secondary" type="button">Select all</button><button id="clear-all" class="secondary" type="button">Clear all</button><button id="delete" class="danger" type="button" disabled>Delete selected</button></div>
+  <div id="card-summary" class="summary" aria-live="polite">Cards: 0</div>
   <ul id="cards" aria-label="Project cards"><li class="empty">Choose a Project to load Cards.</li></ul>
 </section>
 </main>
@@ -120,7 +122,7 @@ li span { overflow-wrap:anywhere; } .empty { color:#74809a; padding:18px 4px; } 
     if (!state.cards.length) { const item = document.createElement("li"); item.className = "empty"; item.textContent = "No Cards yet."; list.append(item); updateCount(); return; }
     state.cards.forEach(card => { const item = document.createElement("li"); const checkbox = document.createElement("input"); checkbox.type = "checkbox"; checkbox.checked = state.selectedCardIds.has(card.id); checkbox.addEventListener("change", () => { if (checkbox.checked) state.selectedCardIds.add(card.id); else state.selectedCardIds.delete(card.id); persist(); updateCount(); }); const title = document.createElement("span"); title.textContent = card.title; item.append(checkbox, title); list.append(item); }); updateCount();
   }
-  function updateCount() { const visible = new Set(state.cards.map(card => card.id)); state.selectedCardIds = new Set(Array.from(state.selectedCardIds).filter(id => visible.has(id))); el("selected-count").textContent = state.selectedCardIds.size + " selected"; el("delete").disabled = state.selectedCardIds.size === 0; }
+  function updateCount() { const visible = new Set(state.cards.map(card => card.id)); state.selectedCardIds = new Set(Array.from(state.selectedCardIds).filter(id => visible.has(id))); el("selected-count").textContent = state.selectedCardIds.size + " selected"; el("delete").disabled = state.selectedCardIds.size === 0; const summary = el("card-summary"); if (summary) summary.textContent = "Cards: " + state.cards.length; }
   async function reload() { state.workspaceId = el("workspace").value.trim(); if (!state.workspaceId) { state.projects = []; state.cards = []; renderProjects(); renderCards(); setStatus("A workspace scope is required.", "error"); return; } setStatus("Loading Projects…"); try { const result = structured(await callTool("projects_list", { workspaceId: state.workspaceId, limit: 50 })); state.projects = Array.isArray(result.projects) ? result.projects : []; renderProjects(); await reloadCards(); setStatus("Projects loaded.", "ok"); persist(); } catch (error) { state.projects = []; state.cards = []; renderProjects(); renderCards(); reportError(error); } }
   async function reloadCards() { if (!state.selectedProjectId) { state.cards = []; renderCards(); return; } const result = structured(await callTool("project_cards_list", { projectId: state.selectedProjectId, workspaceId: state.workspaceId, limit: 100 })); state.cards = Array.isArray(result.cards) ? result.cards : []; renderCards(); persist(); }
   el("workspace").addEventListener("change", reload); el("reload").addEventListener("click", reload);

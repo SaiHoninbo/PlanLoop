@@ -12,6 +12,7 @@ test("Projects widget is a dedicated Cloud-backed surface with ephemeral widget 
   assert.match(PROJECTS_INTERACTIVE_SURFACE_HTML, /selectedProjectId/);
   assert.match(PROJECTS_INTERACTIVE_SURFACE_HTML, /selectedCardIds/);
   assert.match(PROJECTS_INTERACTIVE_SURFACE_HTML, /presentationState/);
+  assert.match(PROJECTS_INTERACTIVE_SURFACE_HTML, /card-summary/);
   assert.match(PROJECTS_INTERACTIVE_SURFACE_HTML, /textContent/);
   assert.doesNotMatch(PROJECTS_INTERACTIVE_SURFACE_HTML, /projectsPrototypeCards/);
   assert.doesNotMatch(PROJECTS_INTERACTIVE_SURFACE_HTML, /demo-cs-android-loading/);
@@ -45,7 +46,7 @@ class WidgetNode {
 }
 
 async function mountWidget(callTool: (name: string, args: Record<string, unknown>) => Promise<unknown>) {
-  const ids = ["status", "workspace", "reload", "project", "new-project", "project-name", "card-title", "add-card", "selected-count", "select-all", "clear-all", "delete", "cards", "fullscreen"];
+  const ids = ["status", "workspace", "reload", "project", "new-project", "project-name", "card-title", "add-card", "selected-count", "select-all", "clear-all", "delete", "card-summary", "cards", "fullscreen"];
   const nodes = Object.fromEntries(ids.map(id => [id, new WidgetNode()])) as Record<string, WidgetNode>;
   const persisted: Array<Record<string, unknown>> = [];
   const window = {
@@ -89,6 +90,7 @@ test("Projects widget keeps the draft and reports a Card-create isError", async 
   assert.match(mounted.nodes["status"].textContent, /temporarily unavailable/);
   assert.doesNotMatch(mounted.nodes["status"].textContent, /Card added/);
   assert.equal(calls.filter(name => name === "project_cards_list").length, 1);
+  assert.equal(mounted.nodes["card-summary"].textContent, "Cards: 1");
 });
 
 test("Projects widget clears the Card draft only after a successful Card create", async () => {
@@ -105,6 +107,7 @@ test("Projects widget clears the Card draft only after a successful Card create"
   assert.equal(mounted.nodes["card-title"].value, "");
   assert.match(mounted.nodes["status"].textContent, /Card added/);
   assert.equal(cardLists, 2);
+  assert.equal(mounted.nodes["card-summary"].textContent, "Cards: 1");
 });
 
 test("Projects widget preserves selection and visible Cards after batch-delete isError", async () => {
@@ -123,6 +126,7 @@ test("Projects widget preserves selection and visible Cards after batch-delete i
   assert.equal(mounted.nodes["selected-count"].textContent, "1 selected");
   assert.equal(mounted.nodes["cards"].children.length, 1);
   assert.equal(mounted.nodes["cards"].children[0]?.children[1]?.textContent, card.title);
+  assert.equal(mounted.nodes["card-summary"].textContent, "Cards: 1");
   assert.match(mounted.nodes["status"].textContent, /temporarily unavailable/);
   assert.doesNotMatch(mounted.nodes["status"].textContent, /Cards deleted/);
 });
@@ -144,6 +148,7 @@ test("Projects widget clears selection only after a successful batch delete and 
   assert.equal(mounted.nodes["selected-count"].textContent, "0 selected");
   assert.equal(mounted.nodes["cards"].children.length, 1);
   assert.equal(cardLists, 2);
+  assert.equal(mounted.nodes["card-summary"].textContent, "Cards: 1");
   assert.match(mounted.nodes["status"].textContent, /Cards deleted/);
 });
 

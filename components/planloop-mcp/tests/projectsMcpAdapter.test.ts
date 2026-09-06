@@ -10,6 +10,7 @@ import { createPolicyContext } from "../src/policy.js";
 import { FROZEN_TOOL_NAMES } from "../src/toolSurface.js";
 import { PROJECTS_INTERACTIVE_SURFACE_URI } from "../src/apps/projectsInteractiveSurface.js";
 import { PROJECTS_TOOL_NAMES } from "../src/projects/projectsMcp.js";
+import { ProjectsCloudError } from "../src/projects/projectsCloudClient.js";
 
 const workspaceId = "00000000-0000-4000-8000-000000000001";
 const projectId = "00000000-0000-4000-8000-000000000002";
@@ -29,12 +30,16 @@ function parseEvents(body: string): Array<Record<string, unknown>> {
   });
 }
 
-async function withApp(run: (baseUrl: string) => Promise<void>): Promise<void> {
+async function withCustomApp(projectsCloudClient: unknown, run: (baseUrl: string) => Promise<void>): Promise<void> {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-projects-mcp-"));
-  const app = createReadonlyApp(await createPolicyContext(parseConfig(["--root", root])), { projectsCloudClient: fakeClient as never });
+  const app = createReadonlyApp(await createPolicyContext(parseConfig(["--root", root])), { projectsCloudClient: projectsCloudClient as never });
   const server = await new Promise<http.Server>((resolve, reject) => { const candidate = app.listen(0, "127.0.0.1", () => resolve(candidate)); candidate.once("error", reject); });
   const address = server.address(); assert.ok(address && typeof address === "object");
   try { await run(`http://127.0.0.1:${address.port}`); } finally { await new Promise<void>(resolve => server.close(() => resolve())); await fs.rm(root, { recursive: true, force: true }); }
+}
+
+async function withApp(run: (baseUrl: string) => Promise<void>): Promise<void> {
+  await withCustomApp(fakeClient, run);
 }
 
 async function post(baseUrl: string, pathName: string, payload: Record<string, unknown>, auth = true): Promise<{ status: number; body: string }> {
@@ -55,8 +60,14 @@ test("Projects MCP lane is bearer-gated and exposes only the five Projects tools
     assert.ok(tools.every(tool => !(FROZEN_TOOL_NAMES as readonly string[]).includes(String(tool.name))));
     const readOnly = tools.find(tool => tool.name === "projects_list");
     assert.deepEqual(readOnly?.annotations, { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
+    assert.match(String(readOnly?.description), /resolve the available Cloud-authoritative Projects/);
+    const cardsRead = tools.find(tool => tool.name === "project_cards_list");
+    assert.match(String(cardsRead?.description), /before modifying a Project and again afterward/);
+    const cardCreate = tools.find(tool => tool.name === "project_card_create");
+    assert.match(String(cardCreate?.description), /repeatedly in the same user task/);
     const destructive = tools.find(tool => tool.name === "project_cards_batch_delete");
     assert.equal((destructive?.annotations as Record<string, unknown>)?.destructiveHint, true);
+    assert.match(String(destructive?.description), /exact Card IDs returned by project_cards_list/);
     for (const tool of tools) assert.equal((tool._meta as Record<string, unknown>)?.["openai/outputTemplate"], PROJECTS_INTERACTIVE_SURFACE_URI);
   });
 });
@@ -79,5 +90,78 @@ test("Projects MCP resource and tool call remain separate from engineering /mcp"
     const engineeringTools = (parseEvents(engineering.body)[0]?.result as { tools?: Array<Record<string, unknown>> } | undefined)?.tools ?? [];
     assert.deepEqual(engineeringTools.map(tool => tool.name).sort(), [...FROZEN_TOOL_NAMES].sort());
     assert.equal(engineeringTools.some(tool => tool.name === "projects_list"), false);
+  });
+});
+
+test("deterministic model-like workflow repeats single-card creates, recovers from partial failure, and reconciles exact IDs", async () => {
+  const initialCards = new Map<string, Record<string, unknown>>([
+    ["00000000-0000-4000-8000-000000000010", { id: "00000000-0000-4000-8000-000000000010", organizationId: "00000000-0000-4000-8000-000000000004", workspaceId, projectId, title: "Verify OAuth", createdByUserId: "00000000-0000-4000-8000-000000000005", createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), deletedAt: null }],
+    ["00000000-0000-4000-8000-000000000011", { id: "00000000-0000-4000-8000-000000000011", organizationId: "00000000-0000-4000-8000-000000000004", workspaceId, projectId, title: "Web ChatGPT test", createdByUserId: "00000000-0000-4000-8000-000000000005", createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), deletedAt: null }],
+  ]);
+  let nextCard = 12;
+  let failRecoveryCreate = true;
+  const createTitles: string[] = [];
+  const workflowClient = {
+    ...fakeClient,
+    listProjectCards: async () => [...initialCards.values()],
+    createProjectCard: async (_token: string, _project: string, _workspace: string, title: string) => {
+      createTitles.push(title);
+      if (title === "Record audit readback" && failRecoveryCreate) {
+        failRecoveryCreate = false;
+        throw new ProjectsCloudError("CLOUD_TIMEOUT", "temporary failure", 503);
+      }
+      const id = `00000000-0000-4000-8000-${String(nextCard++).padStart(12, "0")}`;
+      const card = { id, organizationId: "00000000-0000-4000-8000-000000000004", workspaceId, projectId, title, createdByUserId: "00000000-0000-4000-8000-000000000005", createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), deletedAt: null };
+      initialCards.set(id, card);
+      return card;
+    },
+    batchDeleteProjectCards: async (_token: string, _project: string, _workspace: string, cardIds: string[]) => {
+      for (const id of cardIds) initialCards.delete(id);
+      return { projectId, workspaceId, deletedCount: cardIds.length, cardIds };
+    },
+  };
+
+  await withCustomApp(workflowClient, async baseUrl => {
+    const call = async (name: string, args: Record<string, unknown>, id: number): Promise<Record<string, unknown>> => {
+      const response = await post(baseUrl, "/projects/mcp", { jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } });
+      assert.equal(response.status, 200);
+      const result = parseEvents(response.body)[0]?.result;
+      assert.ok(result && typeof result === "object");
+      return result as Record<string, unknown>;
+    };
+    const listCards = async (id: number): Promise<Array<Record<string, unknown>>> => {
+      const result = await call("project_cards_list", { projectId, workspaceId, limit: 100 }, id);
+      assert.equal(result.isError, undefined);
+      const cards = (result.structuredContent as { cards?: Array<Record<string, unknown>> } | undefined)?.cards;
+      assert.ok(Array.isArray(cards));
+      return cards;
+    };
+
+    const projects = await call("projects_list", { workspaceId, limit: 10 }, 9);
+    assert.equal(projects.isError, undefined);
+    assert.equal((projects.structuredContent as { projects?: unknown[] } | undefined)?.projects?.length, 1);
+    const before = await listCards(10);
+    assert.equal(before.length, 2);
+    const firstCreate = await call("project_card_create", { projectId, workspaceId, title: "Deploy Projects runtime" }, 11);
+    assert.equal(firstCreate.isError, undefined);
+    const secondCreate = await call("project_card_create", { projectId, workspaceId, title: "Run live Web ChatGPT E2E" }, 12);
+    assert.equal(secondCreate.isError, undefined);
+    const partialFailure = await call("project_card_create", { projectId, workspaceId, title: "Record audit readback" }, 13);
+    assert.equal(partialFailure.isError, true);
+    const afterFailure = await listCards(14);
+    assert.equal(afterFailure.length, 4);
+    const recoveryCreate = await call("project_card_create", { projectId, workspaceId, title: "Record audit readback" }, 15);
+    assert.equal(recoveryCreate.isError, undefined);
+
+    const duplicate = afterFailure.find(card => card.title === "Verify OAuth");
+    assert.ok(duplicate && typeof duplicate.id === "string");
+    const deleteResult = await call("project_cards_batch_delete", { projectId, workspaceId, cardIds: [duplicate.id as string] }, 16);
+    assert.equal(deleteResult.isError, undefined);
+    assert.equal((deleteResult.structuredContent as { deletedCount?: number } | undefined)?.deletedCount, 1);
+
+    const after = await listCards(17);
+    assert.equal(after.length, before.length + 3 - 1);
+    assert.equal(after.some(card => card.id === duplicate.id), false);
+    assert.deepEqual(createTitles, ["Deploy Projects runtime", "Run live Web ChatGPT E2E", "Record audit readback", "Record audit readback"]);
   });
 });
