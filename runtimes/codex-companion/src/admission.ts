@@ -1,0 +1,74 @@
+import {
+  assertBindingIntegrity,
+  type AuthorityLeaseSnapshot,
+  type CodexExecutionBinding,
+  type RepositoryReadback,
+} from "./executionBinding.js";
+
+export interface TurnAdmissionRequest {
+  binding: CodexExecutionBinding;
+  repository: RepositoryReadback;
+  lease: AuthorityLeaseSnapshot;
+}
+
+export interface InterruptAdmissionRequest {
+  binding: CodexExecutionBinding;
+  lease: AuthorityLeaseSnapshot;
+}
+
+export interface ReplacementAdmissionRequest {
+  previousTerminal: boolean;
+  freshRepository: RepositoryReadback;
+  previousFencingToken: number;
+  replacement: CodexExecutionBinding;
+  replacementLease: AuthorityLeaseSnapshot;
+}
+
+export interface CodexExecutionAdmission {
+  admitTurnStart(request: TurnAdmissionRequest): Promise<void>;
+  admitInterrupt(request: InterruptAdmissionRequest): Promise<void>;
+  admitReplacement(request: ReplacementAdmissionRequest): Promise<void>;
+}
+
+function exactLease(binding: CodexExecutionBinding, lease: AuthorityLeaseSnapshot): void {
+  if (lease.status !== "ACTIVE") throw new Error("WRITER_ADMISSION_DENIED: lease is not ACTIVE.");
+  if (lease.leaseId !== binding.leaseId || lease.epoch !== binding.epoch || lease.fencingToken !== binding.fencingToken) {
+    throw new Error("WRITER_ADMISSION_DENIED: lease identity does not exactly match the execution binding.");
+  }
+}
+
+export class FailClosedAdmission implements CodexExecutionAdmission {
+  private fenced = false;
+
+  async admitTurnStart(request: TurnAdmissionRequest): Promise<void> {
+    assertBindingIntegrity(request.binding);
+    if (this.fenced) throw new Error("WRITER_ADMISSION_DENIED: execution has been fenced.");
+    if (request.repository.head !== request.binding.expectedHead) throw new Error("WRITER_ADMISSION_DENIED: repository HEAD is stale or ambiguous.");
+    exactLease(request.binding, request.lease);
+  }
+
+  async admitInterrupt(request: InterruptAdmissionRequest): Promise<void> {
+    assertBindingIntegrity(request.binding);
+    if (!request.binding.activeTurnId) throw new Error("INTERRUPT_DENIED: no exact active turn is bound.");
+    if (request.lease.leaseId !== request.binding.leaseId || request.lease.epoch !== request.binding.epoch || request.lease.fencingToken !== request.binding.fencingToken) {
+      throw new Error("INTERRUPT_DENIED: interrupt authority does not reference the bound lease.");
+    }
+    if (request.lease.status !== "ACTIVE" && request.lease.status !== "FENCED") throw new Error("INTERRUPT_DENIED: incompatible writer authority state.");
+  }
+
+  async admitReplacement(request: ReplacementAdmissionRequest): Promise<void> {
+    assertBindingIntegrity(request.replacement);
+    if (!request.previousTerminal) throw new Error("WRITER_REPLACEMENT_BLOCKED: prior runtime is not terminal.");
+    if (!request.freshRepository.head) throw new Error("WRITER_REPLACEMENT_BLOCKED: fresh repository HEAD is missing.");
+    if (request.replacement.fencingToken <= request.previousFencingToken) throw new Error("WRITER_REPLACEMENT_BLOCKED: replacement fencing token must be strictly higher.");
+    exactLease(request.replacement, request.replacementLease);
+  }
+
+  fence(): void {
+    this.fenced = true;
+  }
+
+  isFenced(): boolean {
+    return this.fenced;
+  }
+}

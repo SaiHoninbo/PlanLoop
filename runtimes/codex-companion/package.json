@@ -1,0 +1,13 @@
+{
+  "name": "@planloop/codex-companion",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "PlanLoop-owned Codex app-server execution host.",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "check": "tsc --noEmit -p tsconfig.json",
+    "test": "node --test dist/tests/*.test.js"
+  }
+}

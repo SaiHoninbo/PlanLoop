@@ -1,0 +1,129 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  CodexExecutionHost,
+  FailClosedAdmission,
+  type CodexAppServerTransport,
+  type JsonRpcMessage,
+  createExecutionBinding,
+  type AuthorityLeaseSnapshot,
+  type RepositoryReadback,
+} from "../src/index.js";
+
+const repository: RepositoryReadback = { head: "head-1" };
+const lease: AuthorityLeaseSnapshot = { status: "ACTIVE", leaseId: "lease-1", epoch: 2, fencingToken: 7 };
+const binding = { goalVersionId: "goal-v1", repositoryBindingId: "repo-1", executionRunId: "run-1", expectedHead: repository.head, leaseId: lease.leaseId, epoch: lease.epoch, fencingToken: lease.fencingToken };
+
+class FakeTransport implements CodexAppServerTransport {
+  readonly requests: Array<{ method: string; params: Record<string, unknown> }> = [];
+  constructor(private readonly emitEarlyTerminal = false) {}
+  private readonly notifications = new Set<(message: JsonRpcMessage) => void>();
+  private readonly exits = new Set<(code: number | null, signal: NodeJS.Signals | null) => void>();
+
+  async request(method: string, params: Record<string, unknown>): Promise<JsonRpcMessage> {
+    this.requests.push({ method, params });
+    if (method === "thread/start") return { thread: { id: "thread-1" } };
+    if (method === "turn/start") {
+      if (this.emitEarlyTerminal) this.emit({ method: "turn/completed", params: { threadId: "thread-1", turn: { id: "turn-1", status: "completed" } } });
+      return { turn: { id: "turn-1", status: "inProgress" } };
+    }
+    if (method === "turn/interrupt") {
+      queueMicrotask(() => this.emit({ method: "turn/completed", params: { threadId: "thread-1", turn: { id: "turn-1", status: "interrupted" } } }));
+      return {};
+    }
+    throw new Error(`unexpected request ${method}`);
+  }
+
+  notify(): void { /* not used by the host fake */ }
+  onNotification(handler: (message: JsonRpcMessage) => void): () => void { this.notifications.add(handler); return () => this.notifications.delete(handler); }
+  onExit(handler: (code: number | null, signal: NodeJS.Signals | null) => void): () => void { this.exits.add(handler); return () => this.exits.delete(handler); }
+  close(): void { /* no-op */ }
+  emit(message: JsonRpcMessage): void { for (const handler of this.notifications) handler(message); }
+  emitExit(code: number | null = 1, signal: NodeJS.Signals | null = null): void { for (const handler of this.exits) handler(code, signal); }
+}
+
+function host(transport = new FakeTransport(), admission = new FailClosedAdmission()): { host: CodexExecutionHost; transport: FakeTransport; admission: FailClosedAdmission } {
+  return { host: new CodexExecutionHost({ binding, repository, lease, transport, admission, repositoryPath: "/private/tmp/disposable" }), transport, admission };
+}
+
+test("binding digest is deterministic and does not infer identity from cwd", () => {
+  const a = createExecutionBinding(binding);
+  const b = createExecutionBinding(binding);
+  assert.equal(a.bindingDigest, b.bindingDigest);
+  assert.equal(a.threadId, undefined);
+  // Changed inputs produce a different digest, not a cwd-derived identity.
+  assert.notEqual(a.bindingDigest, createExecutionBinding({ ...binding, expectedHead: "other-head" }).bindingDigest);
+});
+
+test("fresh exact ACTIVE lease and HEAD are required before thread and turn start", async () => {
+  const transport = new FakeTransport();
+  const admission = new FailClosedAdmission();
+  const denied = new CodexExecutionHost({ binding, repository: { head: "stale-head" }, lease, transport, admission, repositoryPath: "/private/tmp/disposable" });
+  await assert.rejects(() => denied.start(), /HEAD is stale/);
+  assert.deepEqual(transport.requests, []);
+
+  const accepted = host();
+  await accepted.host.start();
+  const turnId = await accepted.host.startTurn([{ type: "text", text: "read-only" }]);
+  assert.equal(turnId, "turn-1");
+  assert.deepEqual(accepted.transport.requests.map(request => request.method), ["thread/start", "turn/start"]);
+});
+
+test("a changed lease epoch or fencing token fails closed before any thread request", async () => {
+  const transport = new FakeTransport();
+  const mismatchedLease = { ...lease, epoch: lease.epoch + 1 };
+  const denied = new CodexExecutionHost({ binding, repository, lease: mismatchedLease, transport, admission: new FailClosedAdmission(), repositoryPath: "/private/tmp/disposable" });
+  await assert.rejects(() => denied.start(), /lease identity does not exactly match/);
+  assert.deepEqual(transport.requests, []);
+});
+
+test("fence interrupts exactly the bound turn, waits for terminal, and cannot be reopened by late events", async () => {
+  const { host: executionHost, transport } = host();
+  await executionHost.start();
+  await executionHost.startTurn([{ type: "text", text: "bounded" }]);
+  const proof = await executionHost.fenceAndInterrupt();
+  assert.deepEqual(proof, { threadId: "thread-1", turnId: "turn-1", status: "interrupted" });
+  assert.equal(executionHost.currentState, "TERMINAL");
+  assert.equal(transport.requests.filter(request => request.method === "turn/interrupt").length, 1);
+  transport.emit({ method: "turn/completed", params: { threadId: "thread-1", turn: { id: "turn-1", status: "completed" } } });
+  assert.equal(executionHost.currentState, "TERMINAL");
+  await assert.rejects(() => executionHost.startTurn([]), /host state is TERMINAL/);
+});
+
+test("fencing closes the admission boundary before the interrupt RPC settles", async () => {
+  const { host: executionHost } = host();
+  await executionHost.start();
+  await executionHost.startTurn([{ type: "text", text: "bounded" }]);
+  const interrupt = executionHost.fenceAndInterrupt();
+  await assert.rejects(() => executionHost.startTurn([{ type: "text", text: "late mutation" }]), /host state is FENCED/);
+  await interrupt;
+});
+
+test("a terminal notification racing the turn/start response is buffered and still closes the exact turn", async () => {
+  const transport = new FakeTransport(true);
+  const executionHost = new CodexExecutionHost({ binding, repository, lease, transport, admission: new FailClosedAdmission(), repositoryPath: "/private/tmp/disposable" });
+  await executionHost.start();
+  const turnId = await executionHost.startTurn([{ type: "text", text: "bounded" }]);
+  assert.equal(turnId, "turn-1");
+  const proof = await executionHost.waitForTerminal(1000);
+  assert.deepEqual(proof, { threadId: "thread-1", turnId: "turn-1", status: "completed" });
+  assert.equal(executionHost.currentState, "TERMINAL");
+});
+
+test("process death during a nonterminal turn is NOT_PROVEN and blocks replacement", async () => {
+  const { host: executionHost, transport } = host();
+  await executionHost.start();
+  await executionHost.startTurn([{ type: "text", text: "bounded" }]);
+  const terminal = executionHost.waitForTerminal(1000);
+  transport.emitExit(9, "SIGKILL");
+  await assert.rejects(() => terminal, /exited before the execution turn became terminal/);
+  assert.equal(executionHost.currentState, "NOT_PROVEN");
+  await assert.rejects(() => executionHost.assertReplacementAllowed({ previousTerminal: false, freshRepository: { head: "head-2" }, previousFencingToken: 7, replacement: { ...binding, fencingToken: 8 }, replacementLease: { ...lease, fencingToken: 8 } }), /prior runtime is not terminal/);
+});
+
+test("replacement requires terminal proof, fresh HEAD, exact active lease, and a strictly higher fencing token", async () => {
+  const { host: executionHost } = host();
+  await assert.rejects(() => executionHost.assertReplacementAllowed({ previousTerminal: true, freshRepository: { head: "head-2" }, previousFencingToken: 7, replacement: { ...binding, fencingToken: 7 }, replacementLease: { ...lease, fencingToken: 7 } }), /strictly higher/);
+  await assert.rejects(() => executionHost.assertReplacementAllowed({ previousTerminal: true, freshRepository: { head: "" }, previousFencingToken: 7, replacement: { ...binding, fencingToken: 8 }, replacementLease: { ...lease, fencingToken: 8 } }), /fresh repository HEAD/);
+  await assert.doesNotReject(() => executionHost.assertReplacementAllowed({ previousTerminal: true, freshRepository: { head: "head-2" }, previousFencingToken: 7, replacement: { ...binding, fencingToken: 8 }, replacementLease: { ...lease, fencingToken: 8 } }));
+});
