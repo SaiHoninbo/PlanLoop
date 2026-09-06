@@ -23,6 +23,17 @@ test("Projects Cloud client uses request-scoped bearer and bounded list calls", 
   assert.equal(calls[0].init.credentials, "omit");
 });
 
+test("Projects Cloud client validates human identity without returning identity payload", async () => {
+  const calls: Array<{ path: string; method?: string; authorization?: string }> = [];
+  const client = new ProjectsCloudClient({ baseUrl: "https://projects.example.test", fetchImpl: async (input, init) => {
+    const url = new URL(String(input));
+    calls.push({ path: url.pathname, method: init?.method, authorization: (init?.headers as Record<string, string>).authorization });
+    return response({ identity: { organizationId: "00000000-0000-4000-8000-000000000004", subject: "opaque" } });
+  } });
+  assert.equal(await client.validateHumanIdentity(token), undefined);
+  assert.deepEqual(calls, [{ path: "/v1/identity/validate", method: "POST", authorization: token }]);
+});
+
 test("Projects Cloud client normalizes status failures without exposing bearer", async () => {
   for (const [status, code] of [[401, "AUTH_REQUIRED"], [403, "FORBIDDEN"], [404, "NOT_FOUND"], [409, "CONFLICT"], [503, "CLOUD_UNAVAILABLE"]] as const) {
     const client = new ProjectsCloudClient({ baseUrl: "https://projects.example.test", fetchImpl: async () => response({ error: "server detail" }, { status }) });

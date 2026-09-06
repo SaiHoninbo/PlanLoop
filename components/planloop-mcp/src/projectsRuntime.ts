@@ -1,0 +1,243 @@
+import { createMcpExpressApp } from "@modelcontextprotocol/sdk/server/express.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import type { Request, Response } from "express";
+import type { Server as HttpServer } from "node:http";
+import { buildProjectsMcpServer, normalizeProjectsToolsListWireBody, parseProjectsBearer } from "./projects/projectsMcp.js";
+import { ProjectsCloudClient, ProjectsCloudError, type ProjectsCloudClientOptions } from "./projects/projectsCloudClient.js";
+
+/** Configuration for the standalone Projects product runtime.
+ *
+ * This deliberately has no root, repository, policy, or control-plane fields:
+ * the Projects lane is Cloud-authoritative and must not inherit filesystem or
+ * engineering authority from createReadonlyApp().
+ */
+export interface ProjectsRuntimeConfig {
+  host: string;
+  port: number;
+  publicOrigin: string;
+  allowedHosts?: string[];
+  cloudClient?: ProjectsCloudClient;
+  projectsCloudUrl?: string;
+  projectsCloudTimeoutMs?: number;
+  oauthIssuer?: string;
+  oauthScopes?: string[];
+}
+
+export interface ProjectsRuntimeDependencies {
+  cloudClient?: ProjectsCloudClient;
+}
+
+const LOOPBACK_HOSTS = ["127.0.0.1", "localhost", "[::1]"];
+const DEFAULT_HOST = "127.0.0.1";
+const DEFAULT_PORT = 8790;
+export const PROJECTS_RUNTIME_MCP_PATH = "/mcp";
+export const PROJECTS_RESOURCE_METADATA_PATH = "/.well-known/oauth-protected-resource/mcp";
+
+function envInteger(name: string, fallback: number, min: number, max: number): number {
+  const raw = process.env[name];
+  if (!raw) return fallback;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < min || value > max) {
+    throw new Error(`${name} must be an integer between ${min} and ${max}.`);
+  }
+  return value;
+}
+
+function parseCloudOrigin(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  let url: URL;
+  try { url = new URL(raw); } catch { throw new Error("PLANLOOP_PROJECTS_CLOUD_URL must be an absolute HTTPS origin."); }
+  const loopbackHttp = url.protocol === "http:" && LOOPBACK_HOSTS.includes(url.hostname);
+  if ((url.protocol !== "https:" && !loopbackHttp) || url.username || url.password || url.search || url.hash || (url.pathname !== "" && url.pathname !== "/")) {
+    throw new Error("PLANLOOP_PROJECTS_CLOUD_URL must be a credential-free HTTPS origin (or loopback HTTP origin).");
+  }
+  return url.origin;
+}
+
+function parseIssuer(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  let url: URL;
+  try { url = new URL(raw); } catch { throw new Error("PLANLOOP_PROJECTS_OAUTH_ISSUER must be an absolute HTTPS origin."); }
+  if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash) {
+    throw new Error("PLANLOOP_PROJECTS_OAUTH_ISSUER must be a credential-free HTTPS origin.");
+  }
+  return url.origin;
+}
+
+function parsePublicOrigin(raw: string | undefined, host: string, port: number): string {
+  const value = raw ?? (LOOPBACK_HOSTS.includes(host) ? `http://${host}:${port}` : undefined);
+  if (!value) throw new Error("PLANLOOP_PROJECTS_PUBLIC_ORIGIN is required for non-loopback Projects runtime binds.");
+  let url: URL;
+  try { url = new URL(value); } catch { throw new Error("PLANLOOP_PROJECTS_PUBLIC_ORIGIN must be an absolute origin."); }
+  const loopbackHttp = url.protocol === "http:" && LOOPBACK_HOSTS.includes(url.hostname);
+  if ((url.protocol !== "https:" && !loopbackHttp) || url.username || url.password || url.search || url.hash || (url.pathname !== "" && url.pathname !== "/")) {
+    throw new Error("PLANLOOP_PROJECTS_PUBLIC_ORIGIN must be a credential-free HTTPS origin (or loopback HTTP origin).");
+  }
+  url.pathname = "";
+  return url.origin;
+}
+
+export function parseProjectsRuntimeConfig(argv: string[] = process.argv.slice(2)): ProjectsRuntimeConfig {
+  let host = process.env.PLANLOOP_PROJECTS_HOST?.trim() || DEFAULT_HOST;
+  let port = envInteger("PLANLOOP_PROJECTS_PORT", DEFAULT_PORT, 1, 65_535);
+  let publicOrigin = process.env.PLANLOOP_PROJECTS_PUBLIC_ORIGIN?.trim();
+  const allowedHosts = (process.env.PLANLOOP_PROJECTS_ALLOWED_HOSTS ?? "")
+    .split(",").map(value => value.trim()).filter(Boolean);
+
+  for (let index = 0; index < argv.length; index += 1) {
+    const token = argv[index];
+    if (token === "--host") host = argv[++index] ?? "";
+    else if (token === "--port") {
+      const raw = argv[++index];
+      const value = Number(raw);
+      if (!Number.isInteger(value) || value < 1 || value > 65_535) throw new Error(`Invalid --port value: ${raw}`);
+      port = value;
+    } else if (token === "--public-origin") publicOrigin = argv[++index] ?? "";
+    else if (token === "--allowed-host") allowedHosts.push(argv[++index] ?? "");
+    else if (token !== "--unsafe-allow-public-bind") throw new Error(`Unknown argument: ${token}`);
+  }
+  if (!host) throw new Error("Missing value for --host");
+  const loopback = LOOPBACK_HOSTS.includes(host);
+  if (!loopback && !argv.includes("--unsafe-allow-public-bind")) {
+    throw new Error("Refusing to bind the Projects runtime publicly without --unsafe-allow-public-bind.");
+  }
+  return {
+    host,
+    port,
+    publicOrigin: parsePublicOrigin(publicOrigin, host, port),
+    allowedHosts,
+    projectsCloudUrl: parseCloudOrigin(process.env.PLANLOOP_PROJECTS_CLOUD_URL ?? process.env.MCP_PROJECTS_CLOUD_URL),
+    projectsCloudTimeoutMs: envInteger("PLANLOOP_PROJECTS_CLOUD_TIMEOUT_MS", 5_000, 100, 30_000),
+    oauthIssuer: parseIssuer(process.env.PLANLOOP_PROJECTS_OAUTH_ISSUER),
+    oauthScopes: (process.env.PLANLOOP_PROJECTS_OAUTH_SCOPES ?? "openid profile").split(/\s+/u).filter(Boolean),
+  };
+}
+
+function buildProjectsCloudClient(config: ProjectsRuntimeConfig, dependencies: ProjectsRuntimeDependencies): ProjectsCloudClient | undefined {
+  if (config.cloudClient) return config.cloudClient;
+  if (dependencies.cloudClient) return dependencies.cloudClient;
+  if (!config.projectsCloudUrl) return undefined;
+  const options: ProjectsCloudClientOptions = {
+    baseUrl: config.projectsCloudUrl,
+    timeoutMs: config.projectsCloudTimeoutMs,
+  };
+  return new ProjectsCloudClient(options);
+}
+
+async function handleProjectsMcpRequest(req: Request, res: Response, run: () => Promise<void>): Promise<void> {
+  if (!req.body || typeof req.body !== "object" || (req.body as { method?: unknown }).method !== "tools/list") {
+    await run();
+    return;
+  }
+  const originalWrite = res.write.bind(res);
+  const originalEnd = res.end.bind(res);
+  const originalWriteHead = res.writeHead.bind(res);
+  const chunks: Buffer[] = [];
+  const capture = (chunk: unknown): void => {
+    if (chunk === undefined || chunk === null) return;
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as string | Uint8Array));
+  };
+  res.write = ((chunk: unknown) => { capture(chunk); return true; }) as typeof res.write;
+  res.writeHead = ((statusCode: number, ...args: unknown[]) => {
+    res.removeHeader("content-length");
+    const sanitized = args.map(argument => {
+      if (!argument || typeof argument !== "object" || Array.isArray(argument)) return argument;
+      const headers = { ...(argument as Record<string, unknown>) };
+      for (const key of Object.keys(headers)) if (key.toLowerCase() === "content-length") delete headers[key];
+      return headers;
+    });
+    return originalWriteHead(statusCode, ...sanitized as [any]);
+  }) as typeof res.writeHead;
+  res.end = ((chunk?: unknown) => {
+    capture(chunk);
+    res.write = originalWrite as typeof res.write;
+    res.end = originalEnd as typeof res.end;
+    res.writeHead = originalWriteHead as typeof res.writeHead;
+    const raw = Buffer.concat(chunks).toString("utf8");
+    const normalized = normalizeProjectsToolsListWireBody(raw);
+    return originalEnd(Buffer.from(normalized, "utf8"));
+  }) as typeof res.end;
+  await run();
+}
+
+/**
+ * Build the standalone Cloud-authoritative Projects MCP app.
+ *
+ * There is intentionally no createPolicyContext(), filesystem root, console,
+ * control-plane exchange, or engineering MCP registry in this function.
+ */
+export function createProjectsApp(config: ProjectsRuntimeConfig, dependencies: ProjectsRuntimeDependencies = {}) {
+  const cloudClient = buildProjectsCloudClient(config, dependencies);
+  const allowedHosts = [...new Set([...LOOPBACK_HOSTS, ...(config.allowedHosts ?? [])])];
+  const app = createMcpExpressApp({ host: config.host, allowedHosts });
+  const resourceUri = `${config.publicOrigin}${PROJECTS_RUNTIME_MCP_PATH}`;
+  const resourceMetadataUri = `${config.publicOrigin}${PROJECTS_RESOURCE_METADATA_PATH}`;
+
+  app.get("/health", (_req: Request, res: Response) => {
+    res.json({ status: "ok", service: "planloop-projects", endpoint: PROJECTS_RUNTIME_MCP_PATH, toolCount: 5 });
+  });
+
+  const protectedResourceMetadata = (req: Request, res: Response) => {
+    if (!config.oauthIssuer) {
+      res.status(503).json({ error: "OAUTH_NOT_CONFIGURED" });
+      return;
+    }
+    res.json({
+      resource: resourceUri,
+      authorization_servers: [config.oauthIssuer],
+      scopes_supported: config.oauthScopes ?? ["openid", "profile"],
+      bearer_methods_supported: ["header"],
+    });
+  };
+  app.get("/.well-known/oauth-protected-resource", protectedResourceMetadata);
+  app.get("/.well-known/oauth-protected-resource/mcp", protectedResourceMetadata);
+
+  app.post(PROJECTS_RUNTIME_MCP_PATH, async (req: Request, res: Response) => {
+    try {
+      const bearer = parseProjectsBearer(req.headers.authorization);
+      if (!cloudClient) throw new ProjectsCloudError("CLOUD_UNAVAILABLE", "Projects Cloud is not configured.", 503);
+      await cloudClient.validateHumanIdentity(bearer);
+      const server = buildProjectsMcpServer({ cloudClient, bearer, resourceMetadataUri });
+      const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+      res.on("close", () => { void transport.close(); void server.close(); });
+      await server.connect(transport);
+      await handleProjectsMcpRequest(req, res, async () => await transport.handleRequest(req, res, req.body));
+    } catch (error) {
+      if (res.headersSent) return;
+      const isAuth = error instanceof ProjectsCloudError && error.code === "AUTH_REQUIRED";
+      if (isAuth) {
+        const metadata = config.oauthIssuer ? `, resource_metadata="${resourceMetadataUri}"` : "";
+        res.setHeader("www-authenticate", `Bearer realm="planloop-projects"${metadata}`);
+      }
+      const cloudUnavailable = error instanceof ProjectsCloudError && (error.code === "CLOUD_UNAVAILABLE" || error.code === "CLOUD_TIMEOUT");
+      const status = cloudUnavailable ? 503 : error instanceof ProjectsCloudError ? error.httpStatus : 500;
+      const code = error instanceof ProjectsCloudError ? error.code : "PROJECTS_MCP_UNAVAILABLE";
+      res.status(status).json({ error: code });
+    }
+  });
+
+  app.options(PROJECTS_RUNTIME_MCP_PATH, (_req: Request, res: Response) => res.status(204).end());
+  app.get(PROJECTS_RUNTIME_MCP_PATH, (_req: Request, res: Response) => res.status(405).json({ error: "METHOD_NOT_ALLOWED" }));
+  app.delete(PROJECTS_RUNTIME_MCP_PATH, (_req: Request, res: Response) => res.status(405).json({ error: "METHOD_NOT_ALLOWED" }));
+  return app;
+}
+
+async function main(): Promise<void> {
+  const config = parseProjectsRuntimeConfig();
+  const app = createProjectsApp(config);
+  const httpServer = await new Promise<HttpServer>((resolve, reject) => {
+    const server = app.listen(config.port, config.host, () => {
+      console.log(`planloop-projects listening on http://${config.host}:${config.port}${PROJECTS_RUNTIME_MCP_PATH}`);
+      console.log(`health endpoint: http://${config.host}:${config.port}/health`);
+      resolve(server);
+    });
+    server.once("error", reject);
+  });
+  const shutdown = () => { httpServer.close(() => process.exit(0)); };
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
+}
+
+if (process.argv[1] && new URL(`file://${process.argv[1]}`).href === import.meta.url) {
+  main().catch(error => { console.error(error instanceof Error ? error.message : String(error)); process.exit(1); });
+}

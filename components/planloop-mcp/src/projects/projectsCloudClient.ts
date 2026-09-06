@@ -235,6 +235,20 @@ export class ProjectsCloudClient {
     }
   }
 
+  /** Validate the human bearer before a Projects MCP transport is opened. */
+  async validateHumanIdentity(bearer: string): Promise<void> {
+    await this.request(bearer, "/v1/identity/validate", { method: "POST" }, value => {
+      if (!value || typeof value !== "object" || Array.isArray(value)) {
+        throw new ProjectsCloudError("CLOUD_RESPONSE_INVALID", "Cloud identity response is malformed.", 502);
+      }
+      const identity = (value as Record<string, unknown>).identity;
+      if (!identity || typeof identity !== "object" || Array.isArray(identity)) {
+        throw new ProjectsCloudError("CLOUD_RESPONSE_INVALID", "Cloud identity response is malformed.", 502);
+      }
+      return undefined;
+    });
+  }
+
   listProjects(bearer: string, workspaceId: string, limit?: number): Promise<ProjectRecord[]> {
     validateId(workspaceId, "workspaceId");
     const bounded = boundedLimit(limit);

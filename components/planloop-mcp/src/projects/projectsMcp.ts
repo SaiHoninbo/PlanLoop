@@ -18,6 +18,10 @@ export const PROJECTS_TOOL_NAMES = [
   "project_cards_batch_delete",
 ] as const;
 
+export const PROJECTS_TOOL_SECURITY_SCHEMES = [
+  { type: "oauth2", scopes: ["openid", "profile"] },
+] as const;
+
 const uuid = z.string().uuid();
 const boundedText = z.string().trim().min(1).max(120);
 const listLimit = z.number().int().min(1).max(100).default(50);
@@ -45,6 +49,9 @@ const cardSchema = z.object({
 const toolMeta = {
   ui: { resourceUri: PROJECTS_INTERACTIVE_SURFACE_URI },
   "openai/outputTemplate": PROJECTS_INTERACTIVE_SURFACE_URI,
+  // The installed MCP SDK version does not yet serialize top-level
+  // securitySchemes; retain the Apps SDK compatibility mirror in _meta.
+  securitySchemes: PROJECTS_TOOL_SECURITY_SCHEMES,
 } as const;
 
 const projectListInput = z.object({ workspaceId: uuid, limit: listLimit }).strict();
@@ -61,11 +68,22 @@ const cardsListOutput = z.object({ cards: z.array(cardSchema).max(100) });
 const cardCreateOutput = z.object({ card: cardSchema });
 const batchDeleteOutput = z.object({ projectId: uuid, workspaceId: uuid, deletedCount: z.number().int().min(1).max(100), cardIds: z.array(uuid).max(100) });
 
-type ProjectsServerContext = { cloudClient?: ProjectsCloudClient; bearer: string };
+export type ProjectsServerContext = { cloudClient?: ProjectsCloudClient; bearer: string; resourceMetadataUri?: string };
 
-function safeErrorResponse(error: unknown): { content: [{ type: "text"; text: string }]; isError: true } {
+function safeErrorResponse(error: unknown, context: ProjectsServerContext): { content: [{ type: "text"; text: string }]; isError: true; _meta?: Record<string, unknown> } {
   const code = error instanceof ProjectsCloudError ? error.code : "PROJECTS_CLOUD_UNAVAILABLE";
-  return { content: [{ type: "text", text: JSON.stringify({ error: code }) }], isError: true };
+  if (code !== "AUTH_REQUIRED" || !context.resourceMetadataUri) {
+    return { content: [{ type: "text", text: JSON.stringify({ error: code }) }], isError: true };
+  }
+  return {
+    content: [{ type: "text", text: JSON.stringify({ error: code }) }],
+    isError: true,
+    _meta: {
+      "mcp/www_authenticate": [
+        `Bearer resource_metadata="${context.resourceMetadataUri}", error="invalid_token", error_description="Authentication is required"`,
+      ],
+    },
+  };
 }
 
 function requireClient(context: ProjectsServerContext): ProjectsCloudClient {
@@ -75,6 +93,7 @@ function requireClient(context: ProjectsServerContext): ProjectsCloudClient {
 
 function registerToolMetadata(readOnly: boolean, destructive: boolean, idempotent?: boolean) {
   return {
+    securitySchemes: [{ type: "oauth2", scopes: ["openid", "profile"] }],
     annotations: {
       readOnlyHint: readOnly,
       destructiveHint: destructive,
@@ -125,7 +144,7 @@ export function registerProjectsTools(server: McpServer, context: ProjectsServer
     ...registerToolMetadata(true, false, true),
   }, async ({ workspaceId, limit }) => {
     try { return { structuredContent: { projects: await requireClient(context).listProjects(context.bearer, workspaceId, limit) }, content: [{ type: "text", text: "Projects loaded." }] }; }
-    catch (error) { return safeErrorResponse(error); }
+    catch (error) { return safeErrorResponse(error, context); }
   });
 
   server.registerTool("project_create", {
@@ -135,7 +154,7 @@ export function registerProjectsTools(server: McpServer, context: ProjectsServer
     ...registerToolMetadata(false, false),
   }, async ({ workspaceId, name }) => {
     try { return { structuredContent: { project: await requireClient(context).createProject(context.bearer, workspaceId, name) }, content: [{ type: "text", text: "Project created." }] }; }
-    catch (error) { return safeErrorResponse(error); }
+    catch (error) { return safeErrorResponse(error, context); }
   });
 
   server.registerTool("project_cards_list", {
@@ -145,7 +164,7 @@ export function registerProjectsTools(server: McpServer, context: ProjectsServer
     ...registerToolMetadata(true, false, true),
   }, async ({ projectId, workspaceId, limit }) => {
     try { return { structuredContent: { cards: await requireClient(context).listProjectCards(context.bearer, projectId, workspaceId, limit) }, content: [{ type: "text", text: "Cards loaded." }] }; }
-    catch (error) { return safeErrorResponse(error); }
+    catch (error) { return safeErrorResponse(error, context); }
   });
 
   server.registerTool("project_card_create", {
@@ -155,7 +174,7 @@ export function registerProjectsTools(server: McpServer, context: ProjectsServer
     ...registerToolMetadata(false, false),
   }, async ({ projectId, workspaceId, title }) => {
     try { return { structuredContent: { card: await requireClient(context).createProjectCard(context.bearer, projectId, workspaceId, title) }, content: [{ type: "text", text: "Card created." }] }; }
-    catch (error) { return safeErrorResponse(error); }
+    catch (error) { return safeErrorResponse(error, context); }
   });
 
   server.registerTool("project_cards_batch_delete", {
@@ -167,8 +186,40 @@ export function registerProjectsTools(server: McpServer, context: ProjectsServer
     try {
       const result: ProjectBatchDeleteRecord = await requireClient(context).batchDeleteProjectCards(context.bearer, projectId, workspaceId, cardIds);
       return { structuredContent: { ...result }, content: [{ type: "text", text: "Cards deleted." }] };
-    } catch (error) { return safeErrorResponse(error); }
+    } catch (error) { return safeErrorResponse(error, context); }
   });
+}
+
+/**
+ * The installed MCP SDK currently drops unknown top-level tool descriptor
+ * fields during registration. Normalize the actual tools/list wire payload so
+ * ChatGPT receives the Apps SDK OAuth declaration without a dependency bump.
+ */
+export function normalizeProjectsToolsListWireBody(body: string): string {
+  const normalize = (payload: unknown): unknown => {
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) return payload;
+    const envelope = payload as Record<string, unknown>;
+    const result = envelope.result;
+    if (!result || typeof result !== "object" || Array.isArray(result)) return payload;
+    const tools = (result as Record<string, unknown>).tools;
+    if (!Array.isArray(tools)) return payload;
+    return {
+      ...envelope,
+      result: {
+        ...(result as Record<string, unknown>),
+        tools: tools.map(tool => tool && typeof tool === "object" && !Array.isArray(tool)
+          ? { ...(tool as Record<string, unknown>), securitySchemes: PROJECTS_TOOL_SECURITY_SCHEMES }
+          : tool),
+      },
+    };
+  };
+  const normalizeJson = (json: string): string => {
+    try { return JSON.stringify(normalize(JSON.parse(json))); } catch { return json; }
+  };
+  if (body.includes("data:")) {
+    return body.replace(/^data:\s*(\{.*\})\s*$/gmu, (_match, json: string) => `data: ${normalizeJson(json)}`);
+  }
+  return normalizeJson(body);
 }
 
 export function buildProjectsMcpServer(context: ProjectsServerContext): McpServer {

@@ -27,6 +27,7 @@
     "orchestrator:review-request": "tsx src/orchestrator/reviewRequestCli.ts",
     "orchestrator:review-import": "tsx src/orchestrator/reviewImportCli.ts",
     "start": "node dist/index.js",
+    "start:projects": "node dist/projectsRuntime.js",
     "d11:diagnose": "node scripts/d11-runtime-diagnostics.mjs",
     "pm:readback-pack": "tsx src/orchestrator/pmReadbackPackCli.ts",
     "test": "tsx --test tests/**/*.test.ts",
