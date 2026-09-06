@@ -82,8 +82,11 @@ model User {
   providerGoalBindingAttestations ProviderGoalBindingAttestation[] @relation("ProviderGoalBindingAttestationActors")
   genesisBootstraps GenesisBootstrap[] @relation("GenesisBootstrapActors")
   genesisAuditEvents GenesisAuditEvent[] @relation("GenesisAuditEventActors")
+  goalGitCustodyRevisions GoalGitCustodyRevision[] @relation("GoalGitCustodyRevisionActors")
   platformBootstrapAudits PlatformBootstrapAuditEvent[] @relation("PlatformBootstrapAuditUser")
   platformBootstrapAuditActors PlatformBootstrapAuditEvent[] @relation("PlatformBootstrapAuditActors")
+  createdProjects Project[] @relation("ProjectCreators")
+  createdProjectCards ProjectCard[] @relation("ProjectCardCreators")
 }
 
 model Organization {
@@ -104,6 +107,8 @@ model Organization {
   enrollmentRequests EnrollmentRequest[]
   membershipRepositoryAssignments MembershipRepositoryAssignment[]
   goals Goal[]
+  goalGitCustodies GoalGitCustody[]
+  goalGitCustodyRevisions GoalGitCustodyRevision[]
   goalRepoBindings GoalRepoBinding[]
   repositoryAliases RepositoryAlias[]
   deviceRepositoryLocations DeviceRepositoryLocation[]
@@ -117,6 +122,8 @@ model Organization {
   genesisBootstraps GenesisBootstrap[]
   genesisAuditEvents GenesisAuditEvent[]
   platformBootstrapAudits PlatformBootstrapAuditEvent[]
+  projects Project[]
+  projectCards ProjectCard[]
 }
 
 model Workspace {
@@ -139,6 +146,8 @@ model Workspace {
   enrollmentRequests EnrollmentRequest[]
   membershipRepositoryAssignments MembershipRepositoryAssignment[]
   goals Goal[]
+  goalGitCustodies GoalGitCustody[]
+  goalGitCustodyRevisions GoalGitCustodyRevision[]
   goalRepoBindings GoalRepoBinding[]
   repositoryAliases RepositoryAlias[]
   deviceRepositoryLocations DeviceRepositoryLocation[]
@@ -152,6 +161,8 @@ model Workspace {
   genesisBootstraps GenesisBootstrap[]
   genesisAuditEvents GenesisAuditEvent[]
   platformBootstrapAudits PlatformBootstrapAuditEvent[]
+  projects Project[]
+  projectCards ProjectCard[]
   @@unique([organizationId, slug])
   @@unique([id, organizationId])
   @@index([organizationId, active])
@@ -182,6 +193,40 @@ model Membership {
   @@unique([id, workspaceId])
   @@unique([id, workspaceId, userId], map: "Membership_attestation_identity_key")
   @@index([workspaceId, status])
+}
+
+model Project {
+  id              String        @id @default(uuid()) @db.Uuid
+  organizationId  String        @db.Uuid
+  workspaceId     String        @db.Uuid
+  name            String
+  createdByUserId String        @db.Uuid
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+  organization    Organization  @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  workspace       Workspace     @relation(fields: [workspaceId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  createdByUser   User          @relation("ProjectCreators", fields: [createdByUserId], references: [id], onDelete: Restrict)
+  cards           ProjectCard[]
+  @@unique([id, organizationId, workspaceId], map: "Project_id_organizationId_workspaceId_key")
+  @@index([workspaceId, createdAt])
+}
+
+model ProjectCard {
+  id              String       @id @default(uuid()) @db.Uuid
+  organizationId  String       @db.Uuid
+  workspaceId     String       @db.Uuid
+  projectId       String       @db.Uuid
+  title           String
+  createdByUserId String       @db.Uuid
+  createdAt       DateTime     @default(now())
+  updatedAt       DateTime     @updatedAt
+  deletedAt       DateTime?
+  organization    Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  workspace       Workspace    @relation(fields: [workspaceId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  project         Project      @relation(fields: [projectId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict)
+  createdByUser   User         @relation("ProjectCardCreators", fields: [createdByUserId], references: [id], onDelete: Restrict)
+  @@index([projectId, workspaceId, deletedAt, createdAt])
+  @@index([workspaceId, createdByUserId, deletedAt])
 }
 
 model Invitation {
@@ -378,6 +423,7 @@ model LogicalRepository {
   deviceRepositoryLocations DeviceRepositoryLocation[]
   providerGoalBindingAttestations ProviderGoalBindingAttestation[]
   goalLifecycleCloseouts GoalLifecycleCloseout[]
+  goalGitCustodies GoalGitCustody[]
   genesisGuards GenesisGuard[]
   genesisBootstraps GenesisBootstrap[]
   @@unique([id, organizationId, workspaceId])
@@ -403,6 +449,8 @@ model Goal {
   runtimeDisposition String?
   lifecycleDisposition GoalLifecycleDisposition?
   lifecycleCloseout GoalLifecycleCloseout?
+  gitCustodies GoalGitCustody[]
+  gitCustodyRevisions GoalGitCustodyRevision[]
   predecessorSuccessions GoalSuccession[] @relation("GoalSuccessionPredecessor")
   successorSuccessions GoalSuccession[] @relation("GoalSuccessionSuccessor")
   providerThreadBindings ProviderThreadBinding[]
@@ -428,6 +476,7 @@ model GoalVersion {
   goal                 Goal              @relation(fields: [goalId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict)
   createdByUser        User              @relation("GoalVersionCreators", fields: [createdByUserId], references: [id], onDelete: Restrict)
   bindings             GoalRepoBinding[] @relation("GoalRepoBindingVersion")
+  goalGitCustodies     GoalGitCustody[]
   providerGoalBindingAttestations ProviderGoalBindingAttestation[]
   goalLifecycleCloseouts GoalLifecycleCloseout[]
   genesisBootstraps GenesisBootstrap[]
@@ -435,6 +484,90 @@ model GoalVersion {
   @@unique([id, organizationId, workspaceId])
   @@unique([id, organizationId, workspaceId, goalId, version, contractDigest], map: "GoalVersion_attestation_identity_key")
   @@index([workspaceId, status])
+}
+
+/// Durable custody aggregate for one immutable Goal/repository-binding custody
+/// identity. The accepted Phase A identity is stored as canonical JSON in
+/// acceptedIdentity and is covered by identityDigest. Git observations remain
+/// evidence; currentRevision and the append-only revision ledger are Cloud
+/// authority used by lifecycle admission.
+model GoalGitCustody {
+  id                    String   @id @default(uuid()) @db.Uuid
+  organizationId        String   @db.Uuid
+  workspaceId           String   @db.Uuid
+  goalId                String   @db.Uuid
+  repositoryId          String   @db.Uuid
+  repositoryBindingId   String   @db.Uuid
+  goalVersionId         String   @db.Uuid
+  contractVersion       String
+  mode                  String
+  custodyRevision       Int?
+  acceptedIdentity      Json?
+  identityDigest        String
+  currentRevision       Int      @default(0)
+  currentState          String?
+  currentDecisionDigest String?
+  createdAt             DateTime @default(now())
+  updatedAt             DateTime @updatedAt
+  organization          Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  workspace             Workspace @relation(fields: [workspaceId, organizationId], references: [id, organizationId], onDelete: Restrict, onUpdate: Restrict)
+  goal                  Goal @relation(fields: [goalId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict, onUpdate: Restrict)
+  repository            LogicalRepository @relation(fields: [repositoryId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict, onUpdate: Restrict)
+  repositoryBinding     GoalRepoBinding @relation(fields: [repositoryBindingId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict, onUpdate: Restrict)
+  goalVersionRecord     GoalVersion @relation(fields: [goalVersionId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict, onUpdate: Restrict)
+  revisions             GoalGitCustodyRevision[]
+  lifecycleCloseouts    GoalLifecycleCloseout[]
+  @@unique([id, organizationId, workspaceId], map: "GoalGitCustody_id_scope_key")
+  @@unique([goalId, organizationId, workspaceId, mode, identityDigest], map: "GoalGitCustody_identity_key")
+  @@index([goalId, organizationId, workspaceId, currentRevision])
+  @@index([repositoryBindingId, organizationId, workspaceId])
+}
+
+/// Append-only authoritative custody revisions. The evaluation JSON stores the
+/// complete accepted Phase A input (including the discriminated mode), while
+/// decision stores the deterministic pure-evaluator output. Both payloads have
+/// independent digests so readback can detect tampering without treating local
+/// Git facts as Cloud authority.
+model GoalGitCustodyRevision {
+  id                      String   @id @default(uuid()) @db.Uuid
+  custodyId               String   @db.Uuid
+  organizationId          String   @db.Uuid
+  workspaceId             String   @db.Uuid
+  goalId                  String   @db.Uuid
+  revision                Int
+  contractVersion         String
+  mode                    String
+  identityDigest          String
+  evaluation              Json
+  evaluationDigest        String
+  state                   String
+  commitEligible          Boolean
+  pushEligible            Boolean
+  sourceCustodyClosed     Boolean
+  retirementEligible      Boolean
+  successorAdmission      String
+  decision                Json
+  decisionDigest          String
+  idempotencyKey          String
+  requestDigest           String
+  observedAt              DateTime
+  auditEventId            String   @unique @db.Uuid
+  writerLeaseAuditEventId String?  @db.Uuid
+  recordedByUserId        String?  @db.Uuid
+  createdAt               DateTime @default(now())
+  custody                 GoalGitCustody @relation(fields: [custodyId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  goal                    Goal @relation(fields: [goalId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict, onUpdate: Restrict)
+  organization            Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  workspace               Workspace @relation(fields: [workspaceId, organizationId], references: [id, organizationId], onDelete: Restrict, onUpdate: Restrict)
+  auditEvent              AuditEvent @relation("GoalGitCustodyRevisionAudit", fields: [auditEventId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  writerLeaseAuditEvent   AuditEvent? @relation("GoalGitCustodyRevisionWriterLease", fields: [writerLeaseAuditEventId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  recordedByUser          User? @relation("GoalGitCustodyRevisionActors", fields: [recordedByUserId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  lifecycleCloseouts      GoalLifecycleCloseout[]
+  @@unique([id, organizationId, workspaceId], map: "GoalGitCustodyRevision_id_scope_key")
+  @@unique([custodyId, revision], map: "GoalGitCustodyRevision_revision_key")
+  @@unique([custodyId, idempotencyKey], map: "GoalGitCustodyRevision_idempotency_key")
+  @@index([goalId])
+  @@index([organizationId, workspaceId, observedAt])
 }
 
 model GoalRepoBinding {
@@ -464,6 +597,7 @@ model GoalRepoBinding {
   boundByUser             User @relation("GoalBindingActors", fields: [boundByUserId], references: [id], onDelete: Restrict)
   providerGoalBindingAttestations ProviderGoalBindingAttestation[] @relation("ProviderGoalBindingAttestationGoalRepoBinding")
   goalLifecycleCloseouts GoalLifecycleCloseout[]
+  goalGitCustodies      GoalGitCustody[]
   genesisBootstraps GenesisBootstrap[]
   @@unique([id, organizationId, workspaceId])
   @@unique([id, organizationId, workspaceId, goalId, goalVersionId, goalVersion, sessionId, repositoryId, canonicalRemoteIdentity, branch, inheritedHead, inheritedStatusDigest, authorityRevision], map: "GoalRepoBinding_attestation_identity_key")
@@ -508,6 +642,10 @@ model GoalLifecycleCloseout {
   workspaceId                    String   @db.Uuid
   goalId                         String   @db.Uuid
   dispositionId                  String   @db.Uuid
+  goalGitCustodyId               String?  @db.Uuid
+  goalGitCustodyRevisionId       String?  @db.Uuid
+  goalGitCustodyRevision         Int?
+  goalGitCustodyIdentityDigest   String?
   providerGoalId                 String
   providerThreadId               String
   providerAttestationId         String   @db.Uuid
@@ -565,6 +703,8 @@ model GoalLifecycleCloseout {
   deviceRepositoryLocation       DeviceRepositoryLocation @relation(fields: [deviceRepositoryLocationId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict, onUpdate: Restrict)
   providerAttestation            ProviderGoalBindingAttestation @relation(fields: [providerAttestationId, organizationId, workspaceId, deviceId, sessionId, providerEvidenceDigest], references: [id, organizationId, workspaceId, deviceId, sessionId, providerEvidenceDigest], onDelete: Restrict, onUpdate: Restrict)
   closeoutActor                   User @relation("GoalLifecycleCloseoutActors", fields: [closeoutActorUserId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  goalGitCustody                  GoalGitCustody? @relation(fields: [goalGitCustodyId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  goalGitCustodyRevisionRecord    GoalGitCustodyRevision? @relation(fields: [goalGitCustodyRevisionId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   @@unique([goalId, organizationId, workspaceId], map: "GoalLifecycleCloseout_goal_scope_key")
   @@unique([dispositionId, organizationId, workspaceId], map: "GoalLifecycleCloseout_disposition_scope_key")
   @@unique([id, organizationId, workspaceId], map: "GoalLifecycleCloseout_id_scope_key")
@@ -859,6 +999,8 @@ model AuditEvent {
   createdAt      DateTime     @default(now())
   organization   Organization @relation(fields: [organizationId], references: [id])
   actorUser      User?        @relation(fields: [actorUserId], references: [id])
+  goalGitCustodyRevisionAudit GoalGitCustodyRevision? @relation("GoalGitCustodyRevisionAudit")
+  goalGitCustodyRevisionWriterLease GoalGitCustodyRevision[] @relation("GoalGitCustodyRevisionWriterLease")
   @@index([organizationId, createdAt])
 }
 

@@ -48,6 +48,15 @@ if grep -Fq '無效選項' <<<"$FORMAL_OUTPUT"; then
   exit 1
 fi
 
+D11_OUTPUT="$(MCP_ROOT_MANAGER_SOURCE_ONLY=1 bash -c 'source "$1"; curl() { printf "%s" '\''{"tool_surface":{"descriptor_fingerprint":{"algorithm":"PLANLOOP_MCP_TOOL_SURFACE_V1","digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","tool_count":18}},"runtime_diagnosis":{"d11_algorithm":"PLANLOOP_MCP_D11_DIAGNOSTICS_V1","host_observation":"NOT_OBSERVABLE","project_targets_state":"VALID"}}'\''; }; show_d11_runtime_readback' bash "$SOURCE_ROOT/scripts/manage-mcp-roots.sh" 2>&1)"
+grep -Fq 'tool surface: algorithm=PLANLOOP_MCP_TOOL_SURFACE_V1' <<<"$D11_OUTPUT"
+grep -Fq 'tool_count=18' <<<"$D11_OUTPUT"
+grep -Fq 'host_observation=NOT_OBSERVABLE' <<<"$D11_OUTPUT"
+if grep -Eq '/Users/|/private/|Bearer |eyJ[A-Za-z0-9_-]+\.' <<<"$D11_OUTPUT"; then
+  echo "D11 readback must not print local paths or credential material." >&2
+  exit 1
+fi
+
 LOCAL_TEST_ROOT="$(mktemp -d)"
 trap 'rm -rf "$LOCAL_TEST_ROOT"' EXIT
 LOCAL_REPO="$LOCAL_TEST_ROOT/repo"

@@ -1,0 +1,526 @@
+import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+
+/**
+ * Versioned MCP App resource for the bounded PlanLoop PM surface.  The URI is
+ * intentionally stable for one UI contract and changes whenever the HTML
+ * contract changes, so hosts can safely use it as a cache key.
+ */
+export const PM_INTERACTIVE_SURFACE_URI = "ui://planloop/pm-interactive-surface/v1.html" as const;
+export const PM_INTERACTIVE_SURFACE_MIME_TYPE = "text/html;profile=mcp-app" as const;
+export const PM_INTERACTIVE_SURFACE_DOMAIN = "https://mcp.foodiebro.tech" as const;
+export const PM_INTERACTIVE_SURFACE_GENESIS_HANDOFF_URL = `${PM_INTERACTIVE_SURFACE_DOMAIN}/genesis/handoff` as const;
+
+const PM_INTERACTIVE_SURFACE_NAME = "planloop-pm-interactive-surface" as const;
+
+/**
+ * The UI is self-contained: no network requests, external domains, iframes,
+ * credentials, or filesystem paths are needed.  Tool results are rendered
+ * through textContent after a small allowlist projection in the iframe.
+ */
+export const PM_INTERACTIVE_SURFACE_HTML = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'none'; connect-src 'none'; frame-src 'none';">
+  <title>PlanLoop PM surface</title>
+  <style>
+    :root { color-scheme: light; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; background: #f7f7f5; color: #252422; }
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 18px; }
+    main { display: grid; gap: 14px; max-width: 960px; margin: 0 auto; }
+    header { display: grid; gap: 4px; }
+    h1 { margin: 0; font-size: 1.35rem; letter-spacing: -0.02em; }
+    h2 { margin: 0; font-size: 0.98rem; }
+    p { margin: 0; line-height: 1.5; }
+    .lede, .muted { color: #5f5d58; font-size: 0.86rem; }
+    .notice { padding: 10px 12px; border: 1px solid #ded9cf; border-radius: 10px; background: #fffdf9; font-size: 0.84rem; }
+    .grid { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); }
+    section { display: grid; gap: 9px; padding: 14px; border: 1px solid #ded9cf; border-radius: 12px; background: #fff; }
+    .wide { grid-column: 1 / -1; }
+    .row { display: flex; gap: 8px; align-items: center; justify-content: space-between; flex-wrap: wrap; }
+    button, select { border: 1px solid #bdb7ad; border-radius: 7px; padding: 6px 9px; background: #fff; color: inherit; font: inherit; font-size: 0.82rem; }
+    button { cursor: pointer; }
+    button:disabled { cursor: default; opacity: 0.55; }
+    select { min-width: 170px; max-width: 100%; }
+    .card { display: grid; gap: 5px; padding: 9px 10px; border-radius: 8px; background: #f7f5f0; }
+    .card strong { font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.06em; color: #6d675e; }
+    .value { overflow-wrap: anywhere; white-space: pre-wrap; font-size: 0.88rem; }
+    .list { display: grid; gap: 6px; }
+    .empty { color: #77736c; font-size: 0.83rem; }
+    .status { min-height: 1.2em; color: #6d675e; font-size: 0.78rem; }
+    .badge { display: inline-flex; align-items: center; width: fit-content; padding: 3px 7px; border-radius: 999px; background: #ebe7df; color: #4d4942; font-size: 0.74rem; }
+    .projects-prototype { border-color: #b9c9df; background: #fbfdff; }
+    .projects-prototype .badge { background: #e5eef9; color: #315b8a; }
+    .projects-input { display: flex; gap: 8px; align-items: center; }
+    .projects-input input { min-width: 0; flex: 1 1 220px; border: 1px solid #bdb7ad; border-radius: 7px; padding: 7px 9px; background: #fff; color: inherit; font: inherit; font-size: 0.84rem; }
+    .projects-input input:focus-visible, button:focus-visible, input[type="checkbox"]:focus-visible { outline: 2px solid #4778ad; outline-offset: 2px; }
+    .projects-list { display: grid; gap: 6px; }
+    .project-card { display: flex; gap: 9px; align-items: flex-start; padding: 9px 10px; border: 1px solid #e1e7ef; border-radius: 8px; background: #fff; }
+    .project-card input[type="checkbox"] { margin: 3px 0 0; flex: 0 0 auto; }
+    .project-card-title { min-width: 0; overflow-wrap: anywhere; white-space: pre-wrap; font-size: 0.88rem; }
+    .projects-toolbar { align-items: center; }
+    .projects-toolbar label { display: inline-flex; gap: 7px; align-items: center; font-size: 0.82rem; }
+    .projects-count { color: #5f5d58; font-size: 0.82rem; }
+    @media (max-width: 420px) {
+      body { padding: 12px; }
+      .projects-input { align-items: stretch; flex-direction: column; }
+      .projects-input button { width: 100%; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>PlanLoop PM interactive surface</h1>
+      <p class="lede">Readonly, evidence-backed local projections. This surface never grants authority, changes files, or makes an acceptance decision.</p>
+    </header>
+    <div class="notice" role="status" id="notice">Waiting for the host tool result…</div>
+    <div class="grid">
+      <section id="repo-selector" aria-labelledby="repo-title">
+        <div class="row"><h2 id="repo-title">Repo Selector</h2><button type="button" data-action="repositories">Refresh</button></div>
+        <label for="repo-choice" class="muted">Readonly repository context</label>
+        <select id="repo-choice"><option value="">No repository loaded</option></select>
+        <div class="status" id="repo-status"></div>
+      </section>
+      <section id="goal-selector" aria-labelledby="goal-title">
+        <div class="row"><h2 id="goal-title">Goal Selector</h2><button type="button" data-action="goal">Refresh</button></div>
+        <label for="goal-choice" class="muted">Readonly Goal identity</label>
+        <select id="goal-choice" disabled><option>No materialized Goal</option></select>
+        <div class="card"><strong>Current Goal truth</strong><div class="value" id="goal-state">NOT_MATERIALIZED / NOT_PROVEN</div></div>
+        <div class="status" id="goal-status"></div>
+      </section>
+      <section id="current-state-card" class="wide" aria-labelledby="state-title">
+        <div class="row"><h2 id="state-title">Current State Card</h2><button type="button" data-action="state">Refresh</button></div>
+        <div class="list" id="state-list"><div class="empty">No project state has been received.</div></div>
+      </section>
+      <section id="evidence-drawer" aria-labelledby="evidence-title">
+        <div class="row"><h2 id="evidence-title">Evidence Drawer</h2><div><button type="button" data-action="runs">Runs</button><button type="button" data-action="evidence">Gaps</button></div></div>
+        <div class="row"><label for="run-choice" class="muted">Selected evidence run</label><div><select id="run-choice" disabled><option value="">Load runs to select</option></select><button type="button" data-action="run">Run detail</button><button type="button" data-action="review">Review</button></div></div>
+        <div class="list" id="evidence-list"><div class="empty">No evidence projection has been received.</div></div>
+      </section>
+      <section id="pm-review-card" aria-labelledby="review-title">
+        <div class="row"><h2 id="review-title">PM Review Card</h2><button type="button" data-action="review">Refresh</button></div>
+        <div class="list" id="review-list"><div class="empty">No review packet has been received.</div></div>
+      </section>
+      <section id="material-decision-card" class="wide" aria-labelledby="decision-title">
+        <div class="row"><h2 id="decision-title">Material Decision Card</h2><span class="badge">Readonly projection</span></div>
+        <div class="card"><strong>Decision boundary</strong><div class="value" id="decision-value">A PM decision is not synthesized by this UI.</div></div>
+      </section>
+      <section id="genesis-admission" class="wide" aria-labelledby="genesis-title">
+        <div class="row"><h2 id="genesis-title">PlanLoop Desktop Genesis</h2><span class="badge">Explicit action</span></div>
+        <p class="muted">Send a typed, non-authoritative Goal intent to PlanLoop Desktop. Desktop re-checks repository and Cloud authority and always asks for final confirmation.</p>
+        <button type="button" data-action="genesis">Open PlanLoop Desktop handoff</button>
+        <div class="status" id="genesis-status"></div>
+      </section>
+      <section id="projects-prototype" class="wide projects-prototype" aria-labelledby="projects-title">
+        <div class="row"><div><h2 id="projects-title">Projects</h2><p class="muted">Prototype</p></div><span class="badge">Widget state · 非權威</span></div>
+        <p class="muted">這是只在 ChatGPT Widget 中暫存的 Card 試作，不會寫入 Projects Cloud，也不會改變 PlanLoop 資料。</p>
+        <div class="projects-input">
+          <label for="project-card-title" class="muted">Card 標題</label>
+          <input id="project-card-title" type="text" maxlength="120" autocomplete="off" placeholder="新增 Card 標題…">
+          <button type="button" data-action="projects-add">新增</button>
+        </div>
+        <div class="row projects-toolbar">
+          <label for="projects-select-all"><input id="projects-select-all" type="checkbox"> 全選／取消全選</label>
+          <span class="projects-count" id="projects-selected-count">已選 0 張</span>
+          <button id="projects-delete" type="button" data-action="projects-delete" disabled>批次刪除</button>
+        </div>
+        <div class="projects-list" id="projects-list" aria-live="polite"><div class="empty">目前沒有 Card。</div></div>
+        <button type="button" data-action="projects-fullscreen">展開 Projects</button>
+        <div class="status" id="projects-status"></div>
+      </section>
+    </div>
+  </main>
+  <script>
+    (() => {
+      "use strict";
+      const allowedTools = new Set([
+        "list_repositories", "planloop_goal_state_get", "planloop_project_state_get",
+        "planloop_implementation_gap_get", "planloop_review_packet_get", "planloop_runs_list", "planloop_run_get",
+        "planloop_genesis_admission_intent_prepare"
+      ]);
+      const state = { repositories: [], selectedAlias: "planloop", selectedRunId: "", latestProject: null, latestGoal: null, requests: 0, lastToolName: "planloop_project_state_get" };
+      const projectTitleLimit = 120;
+      const demoProjectCards = [
+        { id: "demo-cs-android-loading", title: "CS：Android 結帳 loading", createdAt: 1710000000000 },
+        { id: "demo-projects-widget", title: "Projects Widget 測試", createdAt: 1710000001000 },
+        { id: "demo-mcp-ui", title: "MCP UI 驗證", createdAt: 1710000002000 },
+      ];
+      const projectState = { cards: [], selectedIds: new Set(), idCounter: 0 };
+      const pending = new Map();
+      const byId = id => document.getElementById(id);
+      const asRecord = value => value && typeof value === "object" && !Array.isArray(value) ? value : {};
+      const safeText = value => {
+        if (value === null || value === undefined) return "";
+        const text = String(value);
+        if (/(?:[A-Za-z]:[\\/]|(?:^|[\\s"'=:(\\[])[\\/]|(?:file|https?):\\/\\/)/i.test(text)) return "[redacted]";
+        return text.length > 240 ? text.slice(0, 237) + "…" : text;
+      };
+      const safeKey = key => /^(alias|name|display_?name|repository_alias|repositories|logical_?repository_?id|target_kind|status|state|source|authority|goal|plan|slice|branch|head|revision|kind|code|message|summary|count|total|run_?count|review_?pack_?count|runs|updated_?at|created_?at|latest_?run_?id|run_?id|evidence|decision|review|result|project_?state|goal_?state|artifact_?availability|request_?summary|boundary_?summary|verification_?result|recommended_?next_?gate|decision_?outcome|route_?type|checks|final_?report|handoff|bounded_?summary|manifest_?available|chain|stage|note|truncated|warnings|errors|cloud_?authoritative|execution_?authority|approval_?authority|pm_?acceptance_?authority)$/i.test(key);
+      const projection = (value, depth = 0, seen = new WeakSet()) => {
+        if (depth > 6) return "[bounded]";
+        if (Array.isArray(value)) return value.slice(0, 24).map(item => projection(item, depth + 1, seen));
+        if (!value || typeof value !== "object") return safeText(value);
+        if (seen.has(value)) return "[bounded]";
+        seen.add(value);
+        const result = {};
+        Object.entries(value).slice(0, 32).forEach(([key, item]) => { if (safeKey(key)) result[key] = projection(item, depth + 1, seen); });
+        return result;
+      };
+      const envelopeData = value => {
+        const envelope = asRecord(value);
+        return Object.prototype.hasOwnProperty.call(envelope, "data") ? envelope.data : envelope;
+      };
+      const setStatus = (id, value) => { const node = byId(id); if (node) node.textContent = safeText(value); };
+      const normalizeProjectCard = value => {
+        const record = asRecord(value);
+        const title = typeof record.title === "string" ? record.title.trim().slice(0, projectTitleLimit) : "";
+        const id = typeof record.id === "string" ? record.id.slice(0, 160) : "";
+        const createdAt = typeof record.createdAt === "number" && Number.isFinite(record.createdAt) ? record.createdAt : Date.now();
+        return id && title ? { id, title, createdAt } : null;
+      };
+      const projectCardsFromWidgetState = () => {
+        const openai = window.openai;
+        if (!openai || typeof openai !== "object") return { supported: false, present: false, cards: null };
+        if (Array.isArray(openai.widgetState)) return { supported: true, present: true, cards: openai.widgetState.map(normalizeProjectCard).filter(Boolean) };
+        const widgetState = asRecord(openai.widgetState);
+        const keys = ["projectsPrototypeCards", "projectCards", "projectsCards", "projects", "cards"];
+        for (const key of keys) {
+          if (!Object.prototype.hasOwnProperty.call(widgetState, key)) continue;
+          const value = widgetState[key];
+          if (!Array.isArray(value)) return { supported: true, present: true, cards: [] };
+          return { supported: true, present: true, cards: value.map(normalizeProjectCard).filter(Boolean) };
+        }
+        return { supported: true, present: false, cards: null };
+      };
+      const persistProjectCards = () => {
+        const openai = window.openai;
+        if (!openai || typeof openai.setWidgetState !== "function") return;
+        const current = asRecord(openai.widgetState);
+        const next = { ...current, projectsPrototypeCards: projectState.cards.map(card => ({ ...card })) };
+        try {
+          const result = openai.setWidgetState(next);
+          if (result && typeof result.catch === "function") result.catch(() => setStatus("projects-status", "Widget state 暫存失敗，已保留在目前畫面。"));
+        } catch {
+          setStatus("projects-status", "Widget state 暫存失敗，已保留在目前畫面。");
+        }
+      };
+      const updateProjectControls = () => {
+        projectState.selectedIds.forEach(id => { if (!projectState.cards.some(card => card.id === id)) projectState.selectedIds.delete(id); });
+        const selectedCount = projectState.selectedIds.size;
+        const count = byId("projects-selected-count");
+        if (count) count.textContent = "已選 " + selectedCount + " 張";
+        const deleteButton = byId("projects-delete");
+        if (deleteButton) deleteButton.disabled = selectedCount === 0;
+        const selectAll = byId("projects-select-all");
+        if (selectAll) {
+          selectAll.checked = projectState.cards.length > 0 && selectedCount === projectState.cards.length;
+          selectAll.indeterminate = selectedCount > 0 && selectedCount < projectState.cards.length;
+        }
+      };
+      const renderProjectCards = () => {
+        const list = byId("projects-list");
+        if (list) {
+          list.replaceChildren();
+          if (!projectState.cards.length) {
+            const empty = document.createElement("div");
+            empty.className = "empty";
+            empty.textContent = "目前沒有 Card。";
+            list.append(empty);
+          } else {
+            projectState.cards.forEach(card => {
+              const row = document.createElement("div");
+              row.className = "project-card";
+              const checkbox = document.createElement("input");
+              checkbox.type = "checkbox";
+              checkbox.checked = projectState.selectedIds.has(card.id);
+              if (typeof checkbox.setAttribute === "function") checkbox.setAttribute("aria-label", "選取 Card：" + card.title);
+              checkbox.addEventListener("change", () => {
+                if (checkbox.checked) projectState.selectedIds.add(card.id);
+                else projectState.selectedIds.delete(card.id);
+                updateProjectControls();
+              });
+              const title = document.createElement("span");
+              title.className = "project-card-title";
+              title.textContent = card.title;
+              row.append(checkbox, title);
+              list.append(row);
+            });
+          }
+        }
+        updateProjectControls();
+      };
+      const addProjectCard = () => {
+        const input = byId("project-card-title");
+        const title = input && typeof input.value === "string" ? input.value.trim().slice(0, projectTitleLimit) : "";
+        if (!title) {
+          setStatus("projects-status", "請輸入 Card 標題；空白標題不會建立 Card。");
+          return;
+        }
+        projectState.idCounter += 1;
+        projectState.cards.push({ id: "project-card-" + Date.now() + "-" + projectState.idCounter, title, createdAt: Date.now() });
+        if (input) input.value = "";
+        persistProjectCards();
+        renderProjectCards();
+        setStatus("projects-status", "已新增 Card。這只存在於 Widget prototype state。");
+      };
+      const setAllProjectCards = checked => {
+        projectState.selectedIds = checked ? new Set(projectState.cards.map(card => card.id)) : new Set();
+        renderProjectCards();
+      };
+      const deleteSelectedProjectCards = () => {
+        const selectedCount = projectState.selectedIds.size;
+        if (!selectedCount) {
+          setStatus("projects-status", "請先選取要刪除的 Card。");
+          return;
+        }
+        projectState.cards = projectState.cards.filter(card => !projectState.selectedIds.has(card.id));
+        projectState.selectedIds = new Set();
+        persistProjectCards();
+        renderProjectCards();
+        setStatus("projects-status", "已刪除 " + selectedCount + " 張 prototype Card。");
+      };
+      const restoreProjectCards = () => {
+        const restored = projectCardsFromWidgetState();
+        projectState.cards = restored.present && restored.cards ? restored.cards : demoProjectCards.map(card => ({ ...card }));
+        projectState.selectedIds = new Set();
+        renderProjectCards();
+        if (!restored.present) {
+          persistProjectCards();
+          setStatus("projects-status", restored.supported ? "已載入示範 Cards；可在 Widget state 中繼續操作。" : "主機未提供 Widget state；目前使用記憶體 prototype state。");
+        } else {
+          setStatus("projects-status", "已從 Widget state 還原 " + projectState.cards.length + " 張 prototype Card。");
+        }
+      };
+      const requestProjectsFullscreen = () => {
+        const openai = window.openai;
+        if (!openai || typeof openai.requestDisplayMode !== "function") {
+          setStatus("projects-status", "此主機不支援全螢幕展開；仍可在目前 Widget 操作 Projects。");
+          return;
+        }
+        try {
+          const result = openai.requestDisplayMode({ mode: "fullscreen" });
+          Promise.resolve(result).then(() => setStatus("projects-status", "Projects 已要求全螢幕顯示。"), () => setStatus("projects-status", "主機未接受全螢幕展開；仍可在目前 Widget 操作。"));
+        } catch {
+          setStatus("projects-status", "主機未接受全螢幕展開；仍可在目前 Widget 操作。");
+        }
+      };
+      const renderList = (id, value) => {
+        const node = byId(id); if (!node) return;
+        node.replaceChildren();
+        const projected = projection(envelopeData(value));
+        const items = Array.isArray(projected) ? projected : Object.entries(asRecord(projected)).map(([key, item]) => ({ name: key, value: item }));
+        if (!items.length) { const empty = document.createElement("div"); empty.className = "empty"; empty.textContent = "No bounded records received."; node.append(empty); return; }
+        items.slice(0, 24).forEach(item => {
+          const card = document.createElement("div"); card.className = "card";
+          const label = document.createElement("strong"); label.textContent = Array.isArray(item) ? "record" : safeText(item.name || item.alias || item.kind || "record");
+          const value = document.createElement("div"); value.className = "value";
+          try { value.textContent = safeText(JSON.stringify(Array.isArray(item) ? item : item.value === undefined ? item : item.value, null, 2)); }
+          catch { value.textContent = "[redacted]"; }
+          card.append(label, value); node.append(card);
+        });
+      };
+      const renderCurrentState = () => {
+        const current = {};
+        if (state.latestProject !== null) current.project_state = state.latestProject;
+        if (state.latestGoal !== null) current.goal_state = state.latestGoal;
+        renderList("state-list", current);
+      };
+      const handleToolResult = params => {
+        const payload = asRecord(params);
+        const correlationId = safeText(payload.toolCallId || payload.call_id || payload.id);
+        const correlatedName = correlationId ? pending.get(correlationId) : undefined;
+        const name = safeText(payload.name || payload.toolName || payload.tool_name || correlatedName || state.lastToolName);
+        if (correlationId) pending.delete(correlationId);
+        const rawResult = payload.result !== undefined ? payload.result : payload.structuredContent !== undefined ? payload.structuredContent : payload;
+        const rawResultRecord = asRecord(rawResult);
+        const result = rawResultRecord && Object.prototype.hasOwnProperty.call(rawResultRecord, "structuredContent")
+          ? rawResultRecord.structuredContent
+          : rawResult;
+        const data = envelopeData(result);
+        if (name === "list_repositories") {
+          const records = Array.isArray(data) ? data : Array.isArray(asRecord(data).repositories) ? asRecord(data).repositories : [];
+          state.repositories = records.map(item => asRecord(item)).filter(item => safeText(item.repository_alias || item.alias || item.name));
+          const selectedPlanloop = state.repositories.find(item => safeText(item.repository_alias).toLowerCase() === "planloop" && safeText(item.status || "ACTIVE").toUpperCase() === "ACTIVE");
+          state.selectedAlias = selectedPlanloop ? "planloop" : "";
+          state.selectedRunId = "";
+          const select = byId("repo-choice"); if (select) { select.replaceChildren(); state.repositories.forEach(item => { const alias = safeText(item.repository_alias || item.alias || item.name); const display = safeText(item.display_name || item.name || alias); const status = safeText(item.status || "ACTIVE"); const option = document.createElement("option"); option.value = alias; option.textContent = [display, alias, status].filter(Boolean).join(" — "); select.append(option); }); if (!state.repositories.length) { const option = document.createElement("option"); option.textContent = "No repositories returned"; select.append(option); } select.value = state.selectedAlias; }
+          const runSelect = byId("run-choice"); if (runSelect) { runSelect.replaceChildren(); runSelect.disabled = true; runSelect.value = ""; }
+          const errors = Array.isArray(asRecord(data).errors) ? asRecord(data).errors.map(asRecord) : [];
+          setStatus("repo-status", errors[0]?.code ? "Repository discovery unavailable: " + safeText(errors[0].code) : state.repositories.length + " bounded repository record(s)");
+        } else if (name === "planloop_goal_state_get") {
+          const record = asRecord(data); state.latestGoal = record; setStatus("goal-state", record.state || record.status || "NOT_MATERIALIZED / NOT_PROVEN"); setStatus("goal-status", record.goal_id ? "Goal identity is locally projected." : "No materialized Goal identity; authority remains NOT_PROVEN."); renderCurrentState();
+        } else if (name === "planloop_project_state_get") { state.latestProject = asRecord(data); renderCurrentState(); }
+        else if (name === "planloop_implementation_gap_get" || name === "planloop_runs_list" || name === "planloop_run_get") {
+          renderList("evidence-list", result);
+          if (name === "planloop_runs_list") {
+            const records = Array.isArray(data) ? data : Array.isArray(asRecord(data).runs) ? asRecord(data).runs : [];
+            const select = byId("run-choice");
+            if (select) { select.replaceChildren(); select.disabled = records.length === 0; records.map(asRecord).forEach(item => { const id = safeText(item.run_id || item.id); if (!id) return; const option = document.createElement("option"); option.value = id; option.textContent = safeText(id + (item.status ? " — " + item.status : "")); select.append(option); }); }
+            const first = records.map(asRecord).find(item => typeof item.run_id === "string" || typeof item.id === "string");
+            if (first) state.selectedRunId = safeText(first.run_id || first.id);
+          }
+        }
+        else if (name === "planloop_review_packet_get") renderList("review-list", result);
+        setStatus("notice", name ? "Readonly result received: " + name : "Readonly tool result received.");
+      };
+      const sendCall = (name, args) => {
+        if (!allowedTools.has(name)) return;
+        state.requests += 1;
+        const id = "pm-ui-" + state.requests;
+        state.lastToolName = name;
+        pending.set(id, name);
+        const message = { jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args || {} } };
+        if (window.openai && typeof window.openai.callTool === "function") { window.openai.callTool(name, args || {}).then(result => { pending.delete(id); handleToolResult({ name, result }); }).catch(() => { pending.delete(id); setStatus("notice", "Readonly tool request failed."); }); return; }
+        window.parent.postMessage(message, "*");
+      };
+      const semanticArgs = () => {
+        if (state.selectedAlias.toLowerCase() === "planloop") return { repository_alias: "planloop" };
+        setStatus("notice", state.selectedAlias ? "PlanLoop semantic projections are unavailable for the selected repository." : "Select the PlanLoop repository for semantic projections.");
+        setStatus("goal-state", "NOT_PROVEN");
+        setStatus("goal-status", "NOT_PROVEN: semantic projection is limited to PlanLoop.");
+        return null;
+      };
+      const hostIntent = () => {
+        const openai = window.openai;
+        const candidates = [openai && openai.toolOutput, openai && openai.toolInput, state.latestGoal];
+        for (const candidate of candidates) {
+          const record = asRecord(candidate);
+          const intent = record.genesisAdmissionIntent;
+          if (intent && typeof intent === "object" && !Array.isArray(intent)) return intent;
+        }
+        return null;
+      };
+      const base64Url = value => {
+        const json = JSON.stringify(value);
+        const bytes = new TextEncoder().encode(json);
+        if (bytes.byteLength > 16384) throw new Error("intent exceeds the measured carrier budget");
+        let binary = "";
+        bytes.forEach(byte => { binary += String.fromCharCode(byte); });
+        return btoa(binary).replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/g, "");
+      };
+      const openGenesisHandoff = () => {
+        const intent = hostIntent();
+        if (!intent) {
+          setStatus("genesis-status", "No explicit typed Genesis intent is available from the host.");
+          return;
+        }
+        if (!window.openai || typeof window.openai.openExternal !== "function") {
+          setStatus("genesis-status", "This host does not expose the bounded external handoff capability.");
+          return;
+        }
+        try {
+          const encoded = base64Url(intent);
+          // Keep the non-authoritative Goal contract in the fragment so it is
+          // not sent to the HTTPS server, reverse proxy, or access logs.
+          const href = "${PM_INTERACTIVE_SURFACE_GENESIS_HANDOFF_URL}#intent=" + encodeURIComponent(encoded);
+          Promise.resolve(window.openai.openExternal({ href })).then(() => {
+            setStatus("genesis-status", "Handoff opened; PlanLoop Desktop will require final confirmation.");
+          }).catch(() => setStatus("genesis-status", "Handoff was not opened."));
+        } catch {
+          setStatus("genesis-status", "Genesis intent is outside the bounded carrier format.");
+        }
+      };
+      byId("repo-choice")?.addEventListener("change", event => { state.selectedAlias = safeText(event.target.value); state.selectedRunId = ""; const runSelect = byId("run-choice"); if (runSelect) { runSelect.replaceChildren(); runSelect.disabled = true; runSelect.value = ""; } state.latestProject = null; state.latestGoal = null; renderCurrentState(); });
+      byId("run-choice")?.addEventListener("change", event => { state.selectedRunId = safeText(event.target.value); });
+      byId("projects-select-all")?.addEventListener("change", event => setAllProjectCards(Boolean(event.target.checked)));
+      byId("project-card-title")?.addEventListener("keydown", event => { if (event.key === "Enter") addProjectCard(); });
+      document.querySelectorAll("button[data-action]").forEach(button => button.addEventListener("click", () => {
+        const action = button.getAttribute("data-action");
+        if (action === "repositories") sendCall("list_repositories", { source_scope: "LOCAL_ONLY" });
+        if (action === "goal") { const args = semanticArgs(); if (args) sendCall("planloop_goal_state_get", args); }
+        if (action === "state") { const args = semanticArgs(); if (args) sendCall("planloop_project_state_get", args); }
+        if (action === "runs") { const args = semanticArgs(); if (args) sendCall("planloop_runs_list", { ...args, limit: 10 }); }
+        if (action === "evidence") { const args = semanticArgs(); if (args) sendCall("planloop_implementation_gap_get", args); }
+        if (action === "run" && state.selectedRunId) { const args = semanticArgs(); if (args) sendCall("planloop_run_get", { ...args, run_id: state.selectedRunId }); }
+        if (action === "review") {
+          const args = semanticArgs();
+          if (args && state.selectedRunId) sendCall("planloop_review_packet_get", { ...args, run_id: state.selectedRunId });
+          else if (args) sendCall("planloop_runs_list", { ...args, limit: 10 });
+        }
+        if (action === "genesis") openGenesisHandoff();
+        if (action === "projects-add") addProjectCard();
+        if (action === "projects-delete") deleteSelectedProjectCards();
+        if (action === "projects-fullscreen") requestProjectsFullscreen();
+      }));
+      window.addEventListener("message", event => {
+        if (event.source !== window.parent) return;
+        const message = asRecord(event.data);
+        if (message.jsonrpc !== "2.0") return;
+        const method = safeText(message.method);
+        if (message.jsonrpc === "2.0" && message.id !== undefined && (message.result !== undefined || message.error !== undefined)) {
+          const id = safeText(message.id);
+          const name = pending.get(id);
+          pending.delete(id);
+          if (name === "__ui_initialize__") {
+            if (message.error === undefined) window.parent.postMessage({ jsonrpc: "2.0", method: "ui/notifications/initialized", params: {} }, "*");
+            return;
+          }
+          if (message.error !== undefined) setStatus("notice", "Readonly tool request failed.");
+          else handleToolResult({ name, result: message.result });
+          return;
+        }
+        if (method === "ui/notifications/tool-result") handleToolResult(message.params);
+        if (method === "ui/notifications/tool-input") {
+          const input = asRecord(message.params);
+          const inputName = safeText(input.name || input.toolName || input.tool_name);
+          if (allowedTools.has(inputName)) state.lastToolName = inputName;
+        }
+        if (method === "ui/initialize") window.parent.postMessage({ jsonrpc: "2.0", id: message.id, result: { protocolVersion: "2026-01-26", capabilities: {} } }, "*");
+        if (method === "ui/resource-teardown" && message.id !== undefined) window.parent.postMessage({ jsonrpc: "2.0", id: message.id, result: {} }, "*");
+      });
+      pending.set("pm-ui-init", "__ui_initialize__");
+      window.parent.postMessage({
+        jsonrpc: "2.0",
+        id: "pm-ui-init",
+        method: "ui/initialize",
+        params: {
+          protocolVersion: "2026-01-26",
+          appInfo: { name: "planloop-pm-interactive-surface", title: "PlanLoop PM interactive surface", version: "1" },
+          appCapabilities: {},
+        },
+      }, "*");
+      restoreProjectCards();
+      setStatus("notice", "Readonly PM surface loaded; waiting for a host result.");
+    })();
+  </script>
+</body>
+</html>`;
+
+export function registerPmInteractiveSurface(server: McpServer): void {
+  server.registerResource(
+    PM_INTERACTIVE_SURFACE_NAME,
+    PM_INTERACTIVE_SURFACE_URI,
+    {
+      title: "PlanLoop PM interactive surface",
+      description: "Bounded readonly PlanLoop PM UI with six local projection cards and a prototype-only Projects widget.",
+      mimeType: PM_INTERACTIVE_SURFACE_MIME_TYPE,
+      _meta: {
+        "openai/widgetDomain": PM_INTERACTIVE_SURFACE_DOMAIN,
+        ui: {
+          prefersBorder: true,
+          domain: PM_INTERACTIVE_SURFACE_DOMAIN,
+          csp: { connectDomains: [], resourceDomains: [], frameDomains: [] },
+        },
+        "openai/widgetCSP": { redirect_domains: [PM_INTERACTIVE_SURFACE_DOMAIN] },
+      },
+    },
+    async uri => ({
+      contents: [{
+        uri: uri.href,
+        mimeType: PM_INTERACTIVE_SURFACE_MIME_TYPE,
+        text: PM_INTERACTIVE_SURFACE_HTML,
+        _meta: {
+          "openai/widgetDomain": PM_INTERACTIVE_SURFACE_DOMAIN,
+          ui: {
+            prefersBorder: true,
+            domain: PM_INTERACTIVE_SURFACE_DOMAIN,
+            csp: { connectDomains: [], resourceDomains: [], frameDomains: [] },
+          },
+          "openai/widgetCSP": { redirect_domains: [PM_INTERACTIVE_SURFACE_DOMAIN] },
+        },
+      }],
+    }),
+  );
+}

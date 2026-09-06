@@ -19,7 +19,7 @@ struct DesktopProductReadinessTests {
 
         #expect(snapshot.state == .needsChatGPTConnection)
         #expect(snapshot.chatGPTSummary == "尚未連接")
-        #expect(snapshot.primaryActionTitle == "開啟 ChatGPT")
+        #expect(snapshot.primaryActionTitle == "連接 ChatGPT")
     }
 
     @Test
@@ -30,7 +30,8 @@ struct DesktopProductReadinessTests {
         )
 
         #expect(snapshot.state == .needsAuthority)
-        #expect(snapshot.primaryActionTitle == "連接此 Mac")
+        #expect(snapshot.title == "連接此 Mac")
+        #expect(snapshot.primaryActionTitle == "登入 PlanLoop")
     }
 
     @Test
@@ -40,6 +41,9 @@ struct DesktopProductReadinessTests {
 
         #expect(snapshot.state == .readyChatGPTUnverified)
         #expect(snapshot.chatGPTSummary == "已記錄連接（待驗證）")
+        #expect(snapshot.title != "可以開始使用")
+        #expect(snapshot.title != "已準備好")
+        #expect(snapshot.title == "等待完成驗證")
     }
 
     @Test
@@ -58,6 +62,23 @@ struct DesktopProductReadinessTests {
 
         #expect(snapshot.state == .starting)
         #expect(snapshot.primaryActionTitle == "準備中…")
+        #expect(DesktopProductReadinessPresentation.primaryActionDisabled(for: snapshot, hasPendingEnrollmentApproval: false))
+        #expect(DesktopProductReadinessPresentation.primaryActionTitle(for: snapshot, hasPendingEnrollmentApproval: false) == "準備中…")
+    }
+
+    @Test
+    func pendingEnrollmentKeepsStartingStateActionable() throws {
+        let receipt = try ChatGPTOnboardingReceipt(endpoint: "https://mcp.example.test/mcp")
+        let snapshot = resolve(
+            identity: DesktopIdentityLifecycleSnapshot(state: .awaitingApproval),
+            receipt: receipt,
+        )
+
+        #expect(snapshot.state == .starting)
+        #expect(DesktopProductReadinessPresentation.title(for: snapshot, hasPendingEnrollmentApproval: true) == "等待核准此 Mac")
+        #expect(DesktopProductReadinessPresentation.detail(for: snapshot, hasPendingEnrollmentApproval: true) == "此 Mac 需要完成裝置核准後才能繼續。")
+        #expect(DesktopProductReadinessPresentation.primaryActionTitle(for: snapshot, hasPendingEnrollmentApproval: true) == "核准此 Mac")
+        #expect(!DesktopProductReadinessPresentation.primaryActionDisabled(for: snapshot, hasPendingEnrollmentApproval: true))
     }
 
     @Test
@@ -79,6 +100,35 @@ struct DesktopProductReadinessTests {
         let snapshot = resolve(roots: roots)
 
         #expect(snapshot.repositorySummary == "2 個專案")
+    }
+
+    @Test
+    func onboardingUsesExactlyFourProductSteps() throws {
+        #expect(DesktopOnboardingStep.allCases.map(\.title) == [
+            "加入專案",
+            "連接此 Mac",
+            "連接 ChatGPT",
+            "驗證完成",
+        ])
+
+        #expect(DesktopOnboardingProgress.currentStep(
+            for: resolve(roots: []),
+            hasPendingEnrollmentApproval: false,
+        ) == .joinProject)
+        #expect(DesktopOnboardingProgress.currentStep(
+            for: resolve(identity: DesktopIdentityLifecycleSnapshot(state: .notConfigured)),
+            hasPendingEnrollmentApproval: false,
+        ) == .connectMac)
+        #expect(DesktopOnboardingProgress.currentStep(
+            for: resolve(),
+            hasPendingEnrollmentApproval: false,
+        ) == .connectChatGPT)
+
+        let receipt = try ChatGPTOnboardingReceipt(endpoint: "https://mcp.example.test/mcp")
+        #expect(DesktopOnboardingProgress.currentStep(
+            for: resolve(receipt: receipt),
+            hasPendingEnrollmentApproval: false,
+        ) == .verification)
     }
 
     private func resolve(

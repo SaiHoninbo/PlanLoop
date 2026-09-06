@@ -20,7 +20,7 @@ const projectionBase = {
     displayName: "PlanLoop",
     normalizedRemoteIdentity: "https://github.com/example/planloop",
     defaultBranch: "main",
-    location: { workspaceId: "workspace-1", deviceId: "device-1", canonicalRepoPathHash: "a".repeat(64), locationRevision: 1 },
+    location: { workspaceId: "workspace-1", deviceId: "device-1", deviceRepositoryLocationId: "00000000-0000-4000-8000-000000000005", deviceRepositoryObservedAt: "2026-08-07T00:00:00.000Z", canonicalRepoPathHash: "a".repeat(64), locationRevision: 1 },
   }],
 };
 

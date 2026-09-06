@@ -7,6 +7,10 @@ struct RepoRoot: Codable, Hashable, Identifiable, Sendable {
     var normalizedRemoteIdentity: String?
     var defaultBranch: String?
     var observedHead: String?
+    /// SHA-256 of the raw, NUL-delimited porcelain-v1 status output captured
+    /// without optional index locks. Older configuration records may omit it;
+    /// confirmation always rematerializes this value before admission.
+    var observedStatusDigest: String?
     var filesystemDeviceId: String?
     var filesystemInode: String?
 
@@ -17,6 +21,7 @@ struct RepoRoot: Codable, Hashable, Identifiable, Sendable {
         normalizedRemoteIdentity: String? = nil,
         defaultBranch: String? = nil,
         observedHead: String? = nil,
+        observedStatusDigest: String? = nil,
         filesystemDeviceId: String? = nil,
         filesystemInode: String? = nil,
     ) {
@@ -26,6 +31,7 @@ struct RepoRoot: Codable, Hashable, Identifiable, Sendable {
         self.normalizedRemoteIdentity = normalizedRemoteIdentity
         self.defaultBranch = defaultBranch
         self.observedHead = observedHead
+        self.observedStatusDigest = observedStatusDigest
         self.filesystemDeviceId = filesystemDeviceId
         self.filesystemInode = filesystemInode
     }
@@ -169,18 +175,6 @@ enum AccessState: String {
         case .authenticationRequired: return "需要 Cloudflare Access 授權"
         case .authorized: return "Edge 已授權"
         case .failed: return "檢查失敗"
-        }
-    }
-}
-
-enum GPTWebAuthorizationState: String {
-    case manualSetupRequired = "MANUAL_SETUP_REQUIRED"
-    case configuredUnknown = "CONFIGURED_BUT_NOT_VERIFIED"
-
-    var title: String {
-        switch self {
-        case .manualSetupRequired: return "需要在 GPT Web 設定"
-        case .configuredUnknown: return "已標記設定，仍需 GPT Web 驗證"
         }
     }
 }

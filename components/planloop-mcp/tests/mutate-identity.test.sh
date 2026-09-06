@@ -116,6 +116,122 @@ const repos = payload.targets.filter(target => target.kind === "repository");
 const paths = new Set(repos.map(target => target.canonical_path_digest));
 if (repos.length !== 2 || paths.size !== 2 || repos.some(target => target.status !== "ACTIVE")) process.exit(1);
 NODE
+# A later discovery pass must preserve explicitly confirmed ACTIVE aliases;
+# duplicate detection is not allowed to downgrade them back to PENDING.
+printf '%s\n' '確認匯入' |
+  node "$SOURCE_ROOT/scripts/discover-mcp-projects.mjs" "$D14_ROOT/parent" "$D14_ROOT/mcp-roots.conf" "$D14_ROOT/mcp-project-targets.json" >"$TMP_ROOT/d14-rescan.out" 2>&1
+[[ "$(grep -Ev '^[[:space:]]*(#|$)' "$D14_ROOT/mcp-roots.conf" | wc -l | tr -d ' ')" == 2 ]]
+node - "$D14_ROOT/mcp-project-targets.json" <<'NODE'
+const fs = require("node:fs");
+const payload = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+const repos = payload.targets.filter(target => target.kind === "repository");
+if (repos.length !== 2 || repos.some(target => target.status !== "ACTIVE")) process.exit(1);
+NODE
+
+# A stale sidecar classification must not turn an ordinary folder into an
+# ACTIVE root after its source/repository markers disappear.
+STALE_ROOT="$TMP_ROOT/stale"
+mkdir -p "$STALE_ROOT/ordinary"
+new_state "$STALE_ROOT"
+node - "$STALE_ROOT/mcp-project-targets.json" "$STALE_ROOT/ordinary" <<'NODE'
+const fs = require("node:fs");
+const path = require("node:path");
+const crypto = require("node:crypto");
+const metadataPath = process.argv[2];
+const ordinary = fs.realpathSync.native(process.argv[3]);
+const digest = value => crypto.createHash("sha256").update(value, "utf8").digest("hex");
+const target = {
+  project_identity: `path:${digest(ordinary)}`,
+  display_name: "ordinary",
+  selected_parent: path.dirname(ordinary),
+  alias: "stale",
+  kind: "repository",
+  status: "PENDING",
+  canonical_path: ordinary,
+  canonical_path_digest: digest(ordinary),
+  scan_depth: 1,
+  scan_status: "PENDING",
+  classification_basis: "source_manifest",
+  reason: "SOURCE_MANIFEST",
+  discovered_at: "2026-09-04T00:00:00.000Z",
+};
+fs.writeFileSync(metadataPath, `${JSON.stringify({ schemaVersion: 1, targets: [target] })}\n`);
+NODE
+STALE_CONFIG_BEFORE="$(shasum -a 256 "$STALE_ROOT/mcp-roots.conf" | awk '{print $1}')"
+STALE_METADATA_BEFORE="$(shasum -a 256 "$STALE_ROOT/mcp-project-targets.json" | awk '{print $1}')"
+expect_rejected "$TMP_ROOT/stale.out" env MCP_ROOT_ALIAS=stale node "$MUTATE" add "$STALE_ROOT/ordinary" "$STALE_ROOT/mcp-roots.conf" "$STALE_ROOT/mcp-project-targets.json"
+grep -Fq '普通資料夾' "$TMP_ROOT/stale.out"
+[[ "$(shasum -a 256 "$STALE_ROOT/mcp-roots.conf" | awk '{print $1}')" == "$STALE_CONFIG_BEFORE" ]]
+[[ "$(shasum -a 256 "$STALE_ROOT/mcp-project-targets.json" | awk '{print $1}')" == "$STALE_METADATA_BEFORE" ]]
+
+# A stale repository classification must not override a fresh evidence
+# classification for the same path.
+TRANSITION_ROOT="$TMP_ROOT/transition"
+mkdir -p "$TRANSITION_ROOT/test-report"
+new_state "$TRANSITION_ROOT"
+node - "$TRANSITION_ROOT/mcp-project-targets.json" "$TRANSITION_ROOT/test-report" <<'NODE'
+const fs = require("node:fs");
+const path = require("node:path");
+const crypto = require("node:crypto");
+const metadataPath = process.argv[2];
+const targetPath = fs.realpathSync.native(process.argv[3]);
+const digest = value => crypto.createHash("sha256").update(value, "utf8").digest("hex");
+const target = {
+  project_identity: `path:${digest(targetPath)}`,
+  display_name: "test-report",
+  selected_parent: path.dirname(targetPath),
+  alias: "stale",
+  kind: "repository",
+  status: "PENDING",
+  canonical_path: targetPath,
+  canonical_path_digest: digest(targetPath),
+  scan_depth: 1,
+  scan_status: "PENDING",
+  classification_basis: "source_manifest",
+  reason: "SOURCE_MANIFEST",
+  discovered_at: "2026-09-04T00:00:00.000Z",
+};
+fs.writeFileSync(metadataPath, `${JSON.stringify({ schemaVersion: 1, targets: [target] })}\n`);
+NODE
+MCP_ROOT_ALIAS=report node "$MUTATE" add "$TRANSITION_ROOT/test-report" "$TRANSITION_ROOT/mcp-roots.conf" "$TRANSITION_ROOT/mcp-project-targets.json" >/dev/null
+node - "$TRANSITION_ROOT/mcp-project-targets.json" <<'NODE'
+const fs = require("node:fs");
+const payload = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+const target = payload.targets.find(item => item.alias === "report");
+if (!target || target.kind !== "evidence" || target.classification_basis !== "evidence_signal" || target.reason !== "EVIDENCE_SIGNAL" || target.status !== "ACTIVE") process.exit(1);
+NODE
+
+# The standalone sidecar loader must reject control bytes in path fields just
+# as the TypeScript loader does.
+NUL_METADATA="$TMP_ROOT/nul-targets.json"
+node --input-type=module - "$NUL_METADATA" <<'NODE'
+import fs from "node:fs";
+import crypto from "node:crypto";
+const metadataPath = process.argv[2];
+const badPath = "/tmp/invalid\u0000path";
+const digest = value => crypto.createHash("sha256").update(value, "utf8").digest("hex");
+const target = {
+  project_identity: `path:${digest(badPath)}`,
+  display_name: "bad",
+  selected_parent: "/tmp",
+  alias: "bad",
+  kind: "repository",
+  status: "PENDING",
+  canonical_path: badPath,
+  canonical_path_digest: digest(badPath),
+  scan_depth: 1,
+  scan_status: "PENDING",
+  classification_basis: "source_manifest",
+  reason: "SOURCE_MANIFEST",
+};
+fs.writeFileSync(metadataPath, `${JSON.stringify({ schemaVersion: 1, targets: [target] })}\n`);
+NODE
+node --input-type=module - "$NUL_METADATA" "$SOURCE_ROOT/scripts/mcp-root-materialization.mjs" <<'NODE'
+const metadataPath = process.argv[2];
+const modulePath = process.argv[3];
+const { loadSidecar } = await import(modulePath);
+if (loadSidecar(metadataPath).state !== "INVALID") process.exit(1);
+NODE
 
 # A one-character typo warning is advisory only: distinct identities remain
 # separate and are never fuzzy-merged.

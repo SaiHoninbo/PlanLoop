@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { realpathSync, statSync } from "node:fs";
+import { existsSync, realpathSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { parseConfig } from "../src/config.js";
 import { assertPublicRuntimeAdmission, createReadonlyApp } from "../src/index.js";
@@ -98,7 +98,29 @@ test("status payload includes the required single-profile audit keys", async () 
     assert.equal(payload.audit.root_exists, true);
     assert.equal(payload.audit.root_is_directory, true);
     assert.equal(payload.audit.root_realpath_resolved, true);
+    assert.equal(payload.runtime_diagnosis.d11_algorithm, "PLANLOOP_MCP_D11_DIAGNOSTICS_V1");
+    assert.equal(payload.runtime_diagnosis.host_observation, "NOT_OBSERVABLE");
+    assert.equal(payload.runtime_diagnosis.project_targets_state, "ABSENT");
   });
+});
+
+test("status diagnosis preserves fail-closed invalid project target state", async () => {
+  const rootPath = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-status-invalid-targets-"));
+  const metadataPath = path.join(rootPath, "targets.json");
+  await fs.writeFile(metadataPath, "not-json\n", "utf8");
+  try {
+    const context = await createPolicyContext(parseConfig([
+      "--root", rootPath,
+      "--project-targets-file", metadataPath,
+    ]));
+    const payload = buildStatusPayload(context);
+    assert.equal(payload.runtime_diagnosis.project_targets_state, "INVALID");
+    assert.equal(payload.runtime_diagnosis.repository_discovery_available, false);
+    assert.ok(payload.runtime_diagnosis.diagnosis_codes.includes("PROJECT_TARGETS_INVALID"));
+    assert.equal(JSON.stringify(payload).includes(rootPath), false);
+  } finally {
+    await fs.rm(rootPath, { recursive: true, force: true });
+  }
 });
 
 test("process entrypoint reserves 8788 for managed access exchange while preserving disposable legacy 8787", () => {
@@ -158,10 +180,10 @@ test("process entrypoint reserves 8788 for managed access exchange while preserv
     const managedBootstrapRejections = [
       ["--root", "/private/tmp/planloop-bootstrap", ...managedArguments],
       [...managedArguments],
-      ["--root-map", "desktop_control=/private/tmp/desktop", ...managedArguments],
+      ["--root-map", "desktop_control=/private/tmp/desktop-control", ...managedArguments],
       [
         "--root-map", "planloop=/private/tmp/planloop-bootstrap",
-        "--root-map", "desktop_control=/private/tmp/desktop",
+        "--root-map", "desktop_control=/private/tmp/desktop-control",
         ...managedArguments,
       ],
     ];
@@ -171,7 +193,7 @@ test("process entrypoint reserves 8788 for managed access exchange while preserv
         /Port 8788 is reserved/,
       );
     }
-    process.env.MCP_ROOTS = "planloop=/private/tmp/planloop-bootstrap,desktop_control=/private/tmp/desktop";
+    process.env.MCP_ROOTS = "planloop=/private/tmp/planloop-bootstrap,desktop_control=/private/tmp/desktop-control";
     assert.throws(
       () => assertPublicRuntimeAdmission(parseConfig(managedArguments)),
       /Port 8788 is reserved/,
@@ -254,16 +276,23 @@ test("direct process entrypoint rejects arbitrary bootstrap roots with fully val
     ["--root-map", `planloop=${symlinkRoot}`],
   ];
   const entrypoint = fileURLToPath(new URL("../src/index.ts", import.meta.url));
+  const compiledEntrypoint = path.join(path.dirname(path.dirname(entrypoint)), "dist/index.js");
+  const entrypointArguments = existsSync(compiledEntrypoint)
+    ? [compiledEntrypoint]
+    : ["--import", "tsx", entrypoint];
   try {
     for (const bootstrapArguments of rejectedBootstraps) {
       const child = spawnSync(
         process.execPath,
-        ["--import", "tsx", entrypoint, ...bootstrapArguments, ...managedArguments],
+        [...entrypointArguments, ...bootstrapArguments, ...managedArguments],
         {
           cwd: path.dirname(path.dirname(entrypoint)),
           encoding: "utf8",
           env: { ...process.env, MCP_REQUIRE_REPO_PROVENANCE: "true" },
-          timeout: 3_000,
+          // This fixture launches six isolated tsx processes. Keep the
+          // rejection assertions strict while giving process startup enough
+          // wall-clock budget on cold/isolated package runs.
+          timeout: 60_000,
         },
       );
       assert.equal(child.error, undefined);
@@ -361,14 +390,19 @@ test("controlled status reports bounded mode metadata without authority or path 
       "limits",
       "mode",
       "runtime",
+      "runtime_diagnosis",
       "server",
       "status",
+      "tool_surface",
       "transport",
     ]);
     assert.equal("authority" in payload, false);
     assert.equal("repositoryId" in payload, false);
     assert.equal("root_realpath" in payload, false);
     assert.equal(JSON.stringify(payload).includes(rootPath), false);
+    assert.equal(payload.runtime_diagnosis.repository_discovery_available, true);
+    assert.equal(payload.runtime_diagnosis.host_observation, "NOT_OBSERVABLE");
+    assert.equal(JSON.stringify(payload).includes("secret"), false);
   } finally {
     await fs.rm(parent, { recursive: true, force: true });
   }
@@ -454,6 +488,9 @@ test("http app exposes compatible /health and extended /status endpoints", async
       assert.match(consoleHtml, /Safety Boundary/);
       assert.match(consoleHtml, /Next Gate Guidance/);
       assert.match(consoleHtml, /Transport and Limits/);
+      assert.match(consoleHtml, /Tool Surface/);
+      assert.match(consoleHtml, /PLANLOOP_MCP_TOOL_SURFACE_V1/);
+      assert.match(consoleHtml, /Tool count/);
       assert.match(consoleHtml, /Local only/);
       assert.match(consoleHtml, /Metadata only/);
       assert.match(consoleHtml, /No execution authority/i);

@@ -11,6 +11,7 @@ import {
   type TerminalizeBlockedGoalRequest,
 } from "@planloop/shared-contracts";
 import { CloudDomainError } from "./errors.js";
+import { assertAuthoritativePredecessorCustody } from "./goalGitCustodyService.js";
 
 type Db = PrismaClient & Record<string, any>;
 type Tx = any;
@@ -155,6 +156,10 @@ async function readback(tx: Tx, goalId: string): Promise<GoalLifecycleReadback> 
     closeoutRequestDigest: closeout.closeoutRequestDigest,
     closeoutAttestationDigest: closeout.closeoutAttestationDigest,
     closedAt: new Date(closeout.closedAt).toISOString(),
+    goalGitCustodyId: closeout.goalGitCustodyId ?? null,
+    goalGitCustodyRevisionId: closeout.goalGitCustodyRevisionId ?? null,
+    goalGitCustodyRevision: closeout.goalGitCustodyRevision ?? null,
+    goalGitCustodyIdentityDigest: closeout.goalGitCustodyIdentityDigest ?? null,
   } : null;
   return {
     goalId: goal.id,
@@ -278,6 +283,11 @@ export async function createGoalSuccessor(prisma: PrismaClient, actorUserId: str
       if (existing.idempotencyKey === request.idempotencyKey) deny("GOAL_IDEMPOTENCY_CONFLICT", "the idempotency key was reused with a different successor request");
       deny("GOAL_SUCCESSOR_ALREADY_EXISTS", "the predecessor already has a successor");
     }
+    await assertAuthoritativePredecessorCustody(tx, predecessor.id, request.goalGitCustodyId === undefined ? undefined : {
+      custodyId: request.goalGitCustodyId,
+      revision: request.goalGitCustodyRevision!,
+      identityDigest: request.goalGitCustodyIdentityDigest!,
+    });
     const providerGoal = await tx.goal.findUnique({ where: { codexGoalId: request.successorProviderGoalId } });
     if (providerGoal) deny("SUCCESSOR_PROVIDER_GOAL_REUSED", "successor provider Goal identity is already bound");
     const providerThread = await lockProviderThread(tx, request.successorProviderThreadId);

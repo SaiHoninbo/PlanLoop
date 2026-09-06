@@ -19,7 +19,7 @@ enum DesktopProductReadiness: String, Codable, Equatable, Sendable {
         case .starting: return "正在準備"
         case .degraded: return "需要重新連線"
         case .needsChatGPTConnection: return "連接 ChatGPT"
-        case .readyChatGPTUnverified: return "可以開始使用"
+        case .readyChatGPTUnverified: return "等待完成驗證"
         case .ready: return "已準備好"
         }
     }
@@ -27,11 +27,11 @@ enum DesktopProductReadiness: String, Codable, Equatable, Sendable {
     var detail: String {
         switch self {
         case .needsRepo: return "選擇一個本機專案，PlanLoop 會在本機保存必要的連線設定。"
-        case .needsAuthority: return "先連接此 Mac，建立受 Cloud 驗證的專案 authority。"
+        case .needsAuthority: return "登入 PlanLoop，讓此 Mac 建立安全連線。"
         case .starting: return "正在啟動安全的本機 readonly 連線。"
         case .degraded: return "連線目前不完整；可以重新連線，既有設定會保留。"
         case .needsChatGPTConnection: return "在 ChatGPT 的 Settings → Apps 連接 PlanLoop，完成 Scan Tools。"
-        case .readyChatGPTUnverified: return "PlanLoop 已就緒；ChatGPT 連線尚未由權威 evidence 驗證。"
+        case .readyChatGPTUnverified: return "此 Mac 已連線；請在 ChatGPT 完成最後驗證後開始使用。"
         case .ready: return "PlanLoop 與 ChatGPT connector 已由權威 evidence 對齊。"
         }
     }
@@ -39,10 +39,10 @@ enum DesktopProductReadiness: String, Codable, Equatable, Sendable {
     var primaryActionTitle: String {
         switch self {
         case .needsRepo: return "加入專案"
-        case .needsAuthority: return "連接此 Mac"
+        case .needsAuthority: return "登入 PlanLoop"
         case .starting: return "準備中…"
         case .degraded: return "重新連線"
-        case .needsChatGPTConnection, .readyChatGPTUnverified: return "開啟 ChatGPT"
+        case .needsChatGPTConnection, .readyChatGPTUnverified: return "連接 ChatGPT"
         case .ready: return "開始使用"
         }
     }
@@ -60,13 +60,72 @@ enum DesktopProductReadiness: String, Codable, Equatable, Sendable {
     }
 }
 
+/// Presentation-only overrides for an existing lifecycle snapshot.  Pending
+/// enrollment remains owned by DesktopIdentityLifecycleService; this helper
+/// only keeps the product flow actionable while approval is required.
+enum DesktopProductReadinessPresentation {
+    static func title(for snapshot: DesktopProductReadinessSnapshot, hasPendingEnrollmentApproval: Bool) -> String {
+        if snapshot.state == .starting && hasPendingEnrollmentApproval { return "等待核准此 Mac" }
+        return snapshot.title
+    }
+
+    static func detail(for snapshot: DesktopProductReadinessSnapshot, hasPendingEnrollmentApproval: Bool) -> String {
+        if snapshot.state == .starting && hasPendingEnrollmentApproval {
+            return "此 Mac 需要完成裝置核准後才能繼續。"
+        }
+        return snapshot.detail
+    }
+
+    static func primaryActionTitle(for snapshot: DesktopProductReadinessSnapshot, hasPendingEnrollmentApproval: Bool) -> String {
+        if snapshot.state == .starting && hasPendingEnrollmentApproval { return "核准此 Mac" }
+        return snapshot.primaryActionTitle
+    }
+
+    static func primaryActionDisabled(for snapshot: DesktopProductReadinessSnapshot, hasPendingEnrollmentApproval: Bool) -> Bool {
+        snapshot.state == .starting && !hasPendingEnrollmentApproval
+    }
+}
+
+/// The onboarding journey has four product steps.  These are a presentation
+/// of the existing readiness snapshot, not a second lifecycle owner.
+enum DesktopOnboardingStep: Int, CaseIterable, Sendable {
+    case joinProject = 1
+    case connectMac
+    case connectChatGPT
+    case verification
+
+    var title: String {
+        switch self {
+        case .joinProject: return "加入專案"
+        case .connectMac: return "連接此 Mac"
+        case .connectChatGPT: return "連接 ChatGPT"
+        case .verification: return "驗證完成"
+        }
+    }
+}
+
+enum DesktopOnboardingProgress {
+    static func currentStep(
+        for snapshot: DesktopProductReadinessSnapshot,
+        hasPendingEnrollmentApproval _: Bool,
+    ) -> DesktopOnboardingStep {
+        switch snapshot.state {
+        case .needsRepo:
+            return .joinProject
+        case .needsAuthority, .starting, .degraded:
+            return .connectMac
+        case .needsChatGPTConnection:
+            return .connectChatGPT
+        case .readyChatGPTUnverified, .ready:
+            return .verification
+        }
+    }
+}
+
 struct DesktopProductReadinessSnapshot: Equatable, Sendable {
     let state: DesktopProductReadiness
     let repositorySummary: String
     let chatGPTSummary: String
-    let mcpSummary: String
-    let compatibilitySummary: String
-    let connectorSyncSummary: String
 
     var title: String { state.title }
     var detail: String { state.detail }
@@ -77,9 +136,6 @@ struct DesktopProductReadinessSnapshot: Equatable, Sendable {
         state: .needsRepo,
         repositorySummary: "尚未加入專案",
         chatGPTSummary: "尚未連接",
-        mcpSummary: "17 個 readonly tools",
-        compatibilitySummary: "尚未觀測",
-        connectorSyncSummary: "尚未驗證",
     )
 }
 
@@ -121,16 +177,18 @@ enum DesktopProductReadinessResolver {
             repositorySummary = "\(roots.count) 個專案"
         }
 
-        let chatGPTSummary = onboardingReceipt == nil ? "尚未連接" : "已記錄連接（待驗證）"
-        let mcpSummary = compatibility.currentRuntime.map { "\($0.toolCount) 個 readonly tools" } ?? "17 個 readonly tools"
-
+        let chatGPTSummary: String
+        if let onboardingReceipt, onboardingReceipt.source == ChatGPTOnboardingReceipt.authenticatedReadbackSource {
+            chatGPTSummary = "已驗證 readonly 連線"
+        } else if onboardingReceipt == nil {
+            chatGPTSummary = "尚未連接"
+        } else {
+            chatGPTSummary = "已記錄連接（待驗證）"
+        }
         return DesktopProductReadinessSnapshot(
             state: state,
             repositorySummary: repositorySummary,
             chatGPTSummary: chatGPTSummary,
-            mcpSummary: mcpSummary,
-            compatibilitySummary: compatibility.refreshTitle,
-            connectorSyncSummary: compatibility.connectorSync.title,
         )
     }
 }

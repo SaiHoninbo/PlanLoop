@@ -1,0 +1,333 @@
+import { describe, expect, it } from "vitest";
+import {
+  evaluateGoalGitCustody,
+  goalGitCustodyIdentityDigest,
+  parseGoalGitCustodyEvaluationInput,
+  type GoalGitCustodyCurrentIdentity,
+  type GoalGitCustodyEvaluationInput,
+  type GoalGitCustodyIdentity,
+  type GoalGitCustodyObservation,
+  type GoalGitCustodyProofs,
+  type GoalGitCustodyWriterAuthority,
+} from "../src/goalGitCustody.js";
+
+const HASH = "a".repeat(64);
+const HASH_B = "b".repeat(64);
+const COMMIT = "c".repeat(40);
+const COMMIT_B = "d".repeat(40);
+
+function identity(): GoalGitCustodyIdentity {
+  return {
+    repositoryBindingId: "binding-1",
+    goalId: "goal-1",
+    goalVersionId: "goal-version-1",
+    custodyRevision: 3,
+    writerLease: {
+      leaseId: "lease-1",
+      epoch: 3,
+      fencingToken: 7,
+      leaseDigest: HASH,
+    },
+    acceptedCandidate: {
+      baselineCommit: COMMIT,
+      escrowDigest: HASH_B,
+      diffSha256: HASH,
+      changedPathsDigest: HASH_B,
+    },
+  };
+}
+
+function currentIdentity(source = identity()): GoalGitCustodyCurrentIdentity {
+  return {
+    repositoryBindingId: source.repositoryBindingId,
+    goalId: source.goalId,
+    goalVersionId: source.goalVersionId,
+    custodyRevision: source.custodyRevision,
+    acceptedCandidate: { ...source.acceptedCandidate },
+  };
+}
+
+function observation(overrides: Partial<GoalGitCustodyObservation> = {}): GoalGitCustodyObservation {
+  return {
+    branchRef: "phase-a-candidate",
+    worktreeRealpath: "/private/tmp/planloop-phase-a.eSuWNS",
+    worktreeStatusDigest: HASH,
+    worktreeState: "CLEAN",
+    indexState: "EMPTY",
+    currentHead: COMMIT,
+    canonicalHead: COMMIT,
+    remoteHead: COMMIT,
+    committedSha: null,
+    containment: "NOT_PROVEN",
+    uniqueCommits: [],
+    untrackedState: "NONE",
+    ...overrides,
+  };
+}
+
+function writerAuthority(overrides: Partial<GoalGitCustodyWriterAuthority> = {}): GoalGitCustodyWriterAuthority {
+  return {
+    status: "ACTIVE",
+    referencedLeaseId: "lease-1",
+    referencedLeaseDigest: HASH,
+    currentEpoch: 3,
+    currentFencingToken: 7,
+    transitionProof: {
+      valid: false,
+      transition: "NONE",
+      referencesAcceptedLease: false,
+      occurredAfterIntegration: false,
+    },
+    supersedingWriterActive: false,
+    ...overrides,
+  };
+}
+
+function proofs(overrides: Partial<GoalGitCustodyProofs> = {}): GoalGitCustodyProofs {
+  return {
+    pmAcceptance: "VALID",
+    verifier: "PASS",
+    durableEscrowVerified: true,
+    currentCandidateBytesMatchEscrow: true,
+    observedGoalOwnedDeltaMatches: true,
+    outOfScopeBytes: false,
+    overlappingWriter: false,
+    canonicalAncestryAdmissible: true,
+    matchingCommitObserved: false,
+    commitTreeMatchesAcceptedRevision: true,
+    expectedParentMatches: true,
+    extraLocalCommits: false,
+    freshRemoteReadback: true,
+    remoteContainsMatchingCommit: false,
+    forcePushRequired: false,
+    explicitPushAuthority: true,
+    canonicalLineageAdvanced: false,
+    remoteLineageAdvanced: false,
+    integrationContainmentProven: false,
+    remoteContainmentProven: false,
+    ambiguousUniqueSourceBytes: false,
+    childGoalReferencesCustody: false,
+    durableEscrowOutsideDisposableWorkspace: true,
+    retirementObserved: false,
+    ...overrides,
+  };
+}
+
+function sourceInput(overrides: {
+  acceptedIdentity?: Partial<GoalGitCustodyIdentity>;
+  currentAuthorityReadback?: Partial<GoalGitCustodyCurrentIdentity>;
+  currentWriterAuthority?: Partial<GoalGitCustodyWriterAuthority>;
+  observation?: Partial<GoalGitCustodyObservation>;
+  proofs?: Partial<GoalGitCustodyProofs>;
+} = {}): Extract<GoalGitCustodyEvaluationInput, { mode: "SOURCE_CHANGE" }> {
+  const accepted = { ...identity(), ...overrides.acceptedIdentity };
+  return {
+    mode: "SOURCE_CHANGE",
+    acceptedIdentity: accepted,
+    currentAuthorityReadback: {
+      ...currentIdentity(accepted),
+      ...overrides.currentAuthorityReadback,
+    },
+    currentWriterAuthority: {
+      ...writerAuthority(),
+      ...overrides.currentWriterAuthority,
+    },
+    observation: observation(overrides.observation),
+    proofs: proofs(overrides.proofs),
+  };
+}
+
+describe("Goal-bound Git custody contract", () => {
+  it("keeps no-source-change separate from source-change identity", () => {
+    const result = evaluateGoalGitCustody({
+      mode: "NO_SOURCE_CHANGE",
+      repositoryBindingId: "binding-1",
+      goalId: "goal-1",
+      goalVersionId: "goal-version-1",
+      explicitTerminalProof: true,
+    });
+    expect(result).toEqual({
+      state: "WORKING",
+      commitEligible: false,
+      pushEligible: false,
+      sourceCustodyClosed: false,
+      retirementEligible: false,
+      successorAdmission: "ALLOWED",
+      reasons: ["NO_SOURCE_CHANGE_TERMINAL"],
+    });
+
+    expect(() => parseGoalGitCustodyEvaluationInput({
+      mode: "NO_SOURCE_CHANGE",
+      repositoryBindingId: "binding-1",
+      goalId: "goal-1",
+      goalVersionId: "goal-version-1",
+      explicitTerminalProof: true,
+      acceptedIdentity: identity(),
+    })).toThrow(/UNKNOWN_FIELD/);
+  });
+
+  it("excludes branch and worktree metadata from the authoritative identity digest", () => {
+    const left = sourceInput();
+    const right = sourceInput({ observation: { branchRef: "renamed", worktreeRealpath: "/relocated/worktree" } });
+    expect(goalGitCustodyIdentityDigest(left.acceptedIdentity)).toBe(goalGitCustodyIdentityDigest(right.acceptedIdentity));
+    expect(() => parseGoalGitCustodyEvaluationInput({
+      ...left,
+      observation: { ...left.observation, writerLeaseAuthority: "ACTIVE" },
+    })).toThrow(/UNKNOWN_FIELD_writerLeaseAuthority/);
+  });
+
+  it("requires an exact ACTIVE accepted lease for commit eligibility", () => {
+    expect(evaluateGoalGitCustody(sourceInput()).state).toBe("COMMIT_ELIGIBLE");
+    expect(evaluateGoalGitCustody(sourceInput({
+      currentWriterAuthority: {
+        status: "RELEASED",
+        transitionProof: {
+          valid: true,
+          transition: "RELEASE",
+          referencesAcceptedLease: true,
+          occurredAfterIntegration: false,
+        },
+      },
+    })).state).toBe("CUSTODY_STALE");
+    const released = evaluateGoalGitCustody(sourceInput({
+      currentWriterAuthority: {
+        status: "RELEASED",
+        currentEpoch: 4,
+        currentFencingToken: 8,
+        transitionProof: {
+          valid: true,
+          transition: "RELEASE",
+          referencesAcceptedLease: true,
+          occurredAfterIntegration: true,
+        },
+      },
+      proofs: { integrationContainmentProven: true },
+    }));
+    expect(released.state).toBe("CUSTODY_STALE");
+    expect(released.commitEligible).toBe(false);
+  });
+
+  it("classifies commit, push, and remote observation deterministically", () => {
+    const committed = sourceInput({
+      observation: { committedSha: COMMIT_B },
+      proofs: { matchingCommitObserved: true },
+    });
+    expect(evaluateGoalGitCustody(committed).state).toBe("PUSH_ELIGIBLE");
+    expect(evaluateGoalGitCustody({
+      ...committed,
+      proofs: { ...committed.proofs, remoteContainsMatchingCommit: true },
+    }).state).toBe("PUSH_OBSERVED");
+    expect(evaluateGoalGitCustody(committed).pushEligible).toBe(true);
+  });
+
+  it("requires the accepted/current identity comparison and classifies lineage drift", () => {
+    expect(evaluateGoalGitCustody(sourceInput({
+      currentAuthorityReadback: { custodyRevision: 4 },
+    })).state).toBe("CUSTODY_STALE");
+    expect(evaluateGoalGitCustody(sourceInput({
+      proofs: { canonicalLineageAdvanced: true },
+    })).state).toBe("RECONCILIATION_REQUIRED");
+    expect(evaluateGoalGitCustody(sourceInput({
+      proofs: { currentCandidateBytesMatchEscrow: false },
+    })).state).toBe("CUSTODY_STALE");
+    expect(evaluateGoalGitCustody(sourceInput({
+      proofs: { pmAcceptance: "ABSENT", canonicalLineageAdvanced: true },
+    })).state).toBe("WORKING");
+  });
+
+  it("closes custody only after integration and a valid terminal writer transition", () => {
+    const integrated = sourceInput({
+      observation: { committedSha: COMMIT_B, containment: "PROVEN" },
+      currentWriterAuthority: {
+        status: "RELEASED",
+        currentEpoch: 4,
+        currentFencingToken: 8,
+        transitionProof: {
+          valid: true,
+          transition: "RELEASE",
+          referencesAcceptedLease: true,
+          occurredAfterIntegration: true,
+        },
+      },
+      proofs: {
+        matchingCommitObserved: true,
+        remoteContainsMatchingCommit: true,
+        integrationContainmentProven: true,
+      },
+    });
+    const result = evaluateGoalGitCustody(integrated);
+    expect(result.state).toBe("SOURCE_CUSTODY_CLOSED");
+    expect(result.sourceCustodyClosed).toBe(true);
+    expect(result.successorAdmission).toBe("ALLOWED");
+  });
+
+  it("keeps closure monotonic through retirement eligibility and retirement observation", () => {
+    const base = sourceInput({
+      observation: { committedSha: COMMIT_B, containment: "PROVEN" },
+      currentWriterAuthority: {
+        status: "FENCED",
+        currentEpoch: 4,
+        currentFencingToken: 8,
+        transitionProof: {
+          valid: true,
+          transition: "FENCE",
+          referencesAcceptedLease: true,
+          occurredAfterIntegration: true,
+        },
+      },
+      proofs: {
+        matchingCommitObserved: true,
+        remoteContainsMatchingCommit: true,
+        integrationContainmentProven: true,
+        remoteContainmentProven: true,
+      },
+    });
+    const closed = evaluateGoalGitCustody(base);
+    expect(closed.state).toBe("RETIREMENT_ELIGIBLE");
+    expect(closed.sourceCustodyClosed).toBe(true);
+    expect(closed.successorAdmission).toBe("ALLOWED");
+    const retired = evaluateGoalGitCustody({ ...base, proofs: { ...base.proofs, retirementObserved: true } });
+    expect(retired.state).toBe("RETIRED");
+    expect(retired.sourceCustodyClosed).toBe(true);
+    expect(retired.successorAdmission).toBe("ALLOWED");
+  });
+
+  it("does not accept a retirement observation without closed custody", () => {
+    const result = evaluateGoalGitCustody(sourceInput({ proofs: { retirementObserved: true } }));
+    expect(result.state).toBe("CUSTODY_STALE");
+    expect(result.sourceCustodyClosed).toBe(false);
+    expect(result.successorAdmission).toBe("BLOCKED");
+    expect(result.reasons).toContain("RETIRED_WITHOUT_CLOSED_CUSTODY");
+  });
+
+  it("blocks contaminated, ambiguous, and incomplete paths without side effects", () => {
+    expect(evaluateGoalGitCustody(sourceInput({ observation: { indexState: "CONTAMINATED" } })).state).toBe("CANDIDATE_ACCEPTED");
+    expect(evaluateGoalGitCustody(sourceInput({ proofs: { overlappingWriter: true } })).reasons).toContain("OVERLAPPING_WRITER");
+    expect(evaluateGoalGitCustody(sourceInput({
+      observation: { committedSha: COMMIT_B },
+      proofs: { matchingCommitObserved: true, extraLocalCommits: true },
+    })).reasons).toContain("EXTRA_LOCAL_COMMITS");
+    const input = sourceInput({ observation: { worktreeRealpath: null } });
+    expect(evaluateGoalGitCustody(input).state).toBe("COMMIT_ELIGIBLE");
+    expect(input).toEqual(sourceInput({ observation: { worktreeRealpath: null } }));
+  });
+
+  it("emits stable reason ordering for identical input", () => {
+    const input = sourceInput({
+      proofs: {
+        verifier: "FAIL",
+        overlappingWriter: true,
+        outOfScopeBytes: true,
+      },
+    });
+    const first = evaluateGoalGitCustody(input);
+    const second = evaluateGoalGitCustody(input);
+    expect(first).toEqual(second);
+    expect(first.reasons).toEqual([
+      "VERIFIER_NOT_PASS",
+      "OVERLAPPING_WRITER",
+      "OUT_OF_SCOPE_BYTES",
+      "COMMIT_NOT_OBSERVED",
+    ]);
+  });
+});

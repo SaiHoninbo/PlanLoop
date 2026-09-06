@@ -77,6 +77,18 @@ protocol DesktopGenesisAdmissionCloudAPI: Sendable {
     ) async throws -> GenesisAdmissionResponse
 }
 
+/// Optional, explicit transport for binding the active control session to the
+/// repository selected during a confirmed Genesis admission.  Keeping this
+/// mutation capability separate from the readonly discovery API prevents
+/// repository selection/readback callers from acquiring a session mutation by
+/// conforming to the discovery contract.
+protocol DesktopRepositoryBindingCloudAPI: Sendable {
+    func bindDeclaredRepository(
+        accessToken: String,
+        input: RepositoryBindingBody,
+    ) async throws -> DeviceRepositoryBindingResponse
+}
+
 protocol DesktopLeaseCloudAPI: Sendable {
     func acquireDesktopLease(
         accessToken: String,
@@ -142,6 +154,7 @@ protocol AsyncDesktopBoundOAuthCredentialPersistence: DesktopBoundOAuthCredentia
 extension CloudDeviceClient: DesktopIdentityCloudAPI {}
 extension CloudDeviceClient: DesktopProviderGoalAdoptionCloudAPI {}
 extension CloudDeviceClient: DesktopGenesisAdmissionCloudAPI {}
+extension CloudDeviceClient: DesktopRepositoryBindingCloudAPI {}
 extension CloudDeviceClient: DesktopLeaseCloudAPI {}
 extension CloudDeviceClient: DesktopRepoDiscoveryCloudAPI {}
 extension OAuthPKCEClient: DesktopOAuthAPI {}
@@ -211,6 +224,7 @@ enum DesktopIdentityLifecycleError: LocalizedError, Equatable {
     case localRepositoryDeclarationRebindRequired
     case providerGoalAdoptionUnavailable
     case genesisAdmissionUnavailable
+    case repositoryBindingUnavailable
 
     var errorDescription: String? {
         switch self {
@@ -225,6 +239,7 @@ enum DesktopIdentityLifecycleError: LocalizedError, Equatable {
         case .localRepositoryDeclarationRebindRequired: return "本機 Repo 與既有 Cloud declaration 不一致；需由獨立授權的 declaration／rebind operation 處理"
         case .providerGoalAdoptionUnavailable: return "目前 Cloud client 未提供明確的 Genesis provider Goal adoption operation"
         case .genesisAdmissionUnavailable: return "目前 Cloud client 未提供明確的 zero-to-one Genesis admission operation"
+        case .repositoryBindingUnavailable: return "目前 Cloud client 未提供明確的 repository binding operation"
         }
     }
 }
@@ -289,6 +304,9 @@ enum DesktopRepositoryDiscoveryValidator {
                   !repository.defaultBranch.contains(where: { $0.isWhitespace }),
                   repository.location.workspaceId == workspaceId,
                   repository.location.deviceId == deviceId,
+                  UUID(uuidString: repository.location.deviceRepositoryLocationId) != nil,
+                  let observedAt = parseTimestamp(repository.location.deviceRepositoryObservedAt),
+                  observedAt <= now.addingTimeInterval(maximumClockSkew),
                   matches(digestPattern, repository.location.canonicalRepoPathHash),
                   repository.location.locationRevision > 0,
                   Set(repository.synonyms).count == repository.synonyms.count else {
@@ -323,6 +341,8 @@ enum DesktopRepositoryDiscoveryValidator {
                     "\"location\":{" +
                     "\"workspaceId\":\(jsonString(repository.location.workspaceId))," +
                     "\"deviceId\":\(jsonString(repository.location.deviceId))," +
+                    "\"deviceRepositoryLocationId\":\(jsonString(repository.location.deviceRepositoryLocationId))," +
+                    "\"deviceRepositoryObservedAt\":\(jsonString(repository.location.deviceRepositoryObservedAt))," +
                     "\"canonicalRepoPathHash\":\(jsonString(repository.location.canonicalRepoPathHash))," +
                     "\"locationRevision\":\(repository.location.locationRevision)" +
                     "}}"
@@ -391,6 +411,12 @@ final class DesktopIdentityLifecycleService: ObservableObject {
     private var lifecycleTask: Task<Void, Never>?
     private var heartbeatTask: Task<Void, Never>?
     private var activeAuthority: DesktopIdentityAuthority?
+    /// Retained only for the lifetime of an ACTIVE authority session.  The
+    /// credential never crosses into DesktopStore or SwiftUI; explicit
+    /// Genesis admission consumes it inside this lifecycle owner.
+    private var activeCloud: (any DesktopIdentityCloudAPI)?
+    private var activeCredential: StoredOAuthCredential?
+    private var activeLifecycleConfiguration: DesktopIdentityLifecycleConfiguration?
     private var pendingEnrollmentContext: PendingEnrollmentApprovalContext?
     private var activeDesktopLease: ActiveDesktopLeaseContext?
 
@@ -417,6 +443,8 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         self.userInfoProbe = userInfoProbe
         self.heartbeatIntervalNanoseconds = heartbeatIntervalNanoseconds
     }
+
+    var currentAuthority: DesktopIdentityAuthority? { activeAuthority }
 
     func start(
         configuration: DesktopConfiguration,
@@ -461,6 +489,9 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         heartbeatTask = nil
         releaseDesktopLeaseIfHeld()
         activeAuthority = nil
+        activeCloud = nil
+        activeCredential = nil
+        activeLifecycleConfiguration = nil
         pendingEnrollmentContext = nil
         isApprovingPendingEnrollment = false
         onAuthorityChanged?(nil)
@@ -507,6 +538,247 @@ final class DesktopIdentityLifecycleService: ObservableObject {
             throw DesktopIdentityLifecycleError.genesisAdmissionUnavailable
         }
         return try await genesisCloud.admitInitialGenesis(accessToken: accessToken, input: input)
+    }
+
+    /// Lifecycle-owned Genesis entrypoint used by the Desktop confirmation
+    /// gate. It deliberately accepts only a non-authoritative intent and a
+    /// freshly materialized local RepoRoot. Authority, repository binding,
+    /// location evidence, and the reusable OAuth credential are all resolved
+    /// here from the active lifecycle state; none are supplied by the widget.
+    func admitInitialGenesis(
+        intent: GenesisAdmissionIntent,
+        repositoryRoot: RepoRoot,
+    ) async throws -> GenesisAdmissionResponse {
+        guard let initialAuthority = activeAuthority,
+              initialAuthority.deviceStatus == "ACTIVE",
+              initialAuthority.sessionStatus == "ACTIVE",
+              (initialAuthority.activeGoalRef?.isEmpty ?? true),
+              let cloud = activeCloud,
+              let credential = activeCredential,
+              credential.isReusable(),
+              credential.organizationId == initialAuthority.organizationId.lowercased(),
+              let configuration = activeLifecycleConfiguration,
+              configuration.organizationId == initialAuthority.organizationId,
+              configuration.workspaceId == initialAuthority.workspaceId,
+              configuration.membershipId == initialAuthority.membershipId,
+              let genesisCloud = cloud as? any DesktopGenesisAdmissionCloudAPI,
+              UUID(uuidString: intent.idempotencyKey) != nil,
+              let remote = repositoryRoot.normalizedRemoteIdentity,
+              let branch = repositoryRoot.defaultBranch,
+              let head = repositoryRoot.observedHead,
+              let statusDigest = repositoryRoot.observedStatusDigest else {
+            throw DesktopIdentityLifecycleError.genesisAdmissionUnavailable
+        }
+
+        let bindings = initialAuthority.repositoryBindings.filter {
+            $0.root.alias == intent.repositoryClaim.repositoryAlias
+        }
+        guard bindings.count == 1, let binding = bindings.first,
+              binding.root.alias == repositoryRoot.alias,
+              binding.root.path == repositoryRoot.path,
+              binding.root.normalizedRemoteIdentity == remote,
+              binding.root.defaultBranch == branch,
+              binding.canonicalRepoPathHash == Self.repositoryPathDigest(path: repositoryRoot.path),
+              binding.root.filesystemDeviceId == repositoryRoot.filesystemDeviceId,
+              binding.root.filesystemInode == repositoryRoot.filesystemInode,
+              binding.deviceRepositoryLocationId.isEmpty == false,
+              UUID(uuidString: binding.deviceRepositoryLocationId) != nil,
+              binding.locationRevision > 0,
+              !binding.deviceRepositoryObservedAt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              remote == intent.repositoryClaim.canonicalRemoteIdentity,
+              branch == intent.repositoryClaim.branch,
+              head == intent.repositoryClaim.inheritedHead,
+              statusDigest == intent.repositoryClaim.inheritedStatusDigest else {
+            throw DesktopIdentityLifecycleError.responseBindingMismatch
+        }
+
+        var authority = initialAuthority
+        if let boundRepositoryId = authority.repositoryId {
+            // A session bound to a different repository is never silently
+            // rebound as a side effect of an intent.  Rebinding remains an
+            // independently authorized operation.
+            guard boundRepositoryId == binding.repositoryId else {
+                throw DesktopIdentityLifecycleError.responseBindingMismatch
+            }
+        } else {
+            guard let bindingCloud = cloud as? any DesktopRepositoryBindingCloudAPI else {
+                throw DesktopIdentityLifecycleError.repositoryBindingUnavailable
+            }
+            let bindInput = RepositoryBindingBody(
+                organizationId: authority.organizationId,
+                workspaceId: authority.workspaceId,
+                membershipId: authority.membershipId,
+                deviceId: authority.deviceId,
+                sessionId: authority.sessionId,
+                repositoryId: binding.repositoryId,
+                expectedLocationRevision: binding.locationRevision,
+                expectedRegistryRevision: binding.registryRevision,
+                expectedAuthorityRevision: authority.authorityRevision,
+            )
+            let bindResponse = try await bindingCloud.bindDeclaredRepository(
+                accessToken: credential.tokens.accessToken,
+                input: bindInput,
+            )
+            guard Self.validateRepositoryBindingResponse(
+                bindResponse,
+                input: bindInput,
+                expectedAlias: binding.root.alias,
+            ) else {
+                throw DesktopIdentityLifecycleError.responseBindingMismatch
+            }
+            authority = try reconcileActiveAuthority(
+                authority,
+                repositoryId: bindResponse.repositoryId,
+                activeGoalRef: authority.activeGoalRef,
+                authorityRevision: bindResponse.authorityRevision,
+            )
+        }
+
+        let input = InitialGenesisAdmissionInput(
+            organizationId: authority.organizationId,
+            workspaceId: authority.workspaceId,
+            repositoryId: binding.repositoryId,
+            sessionId: authority.sessionId,
+            deviceId: authority.deviceId,
+            membershipId: authority.membershipId,
+            expectedAuthorityRevision: authority.authorityRevision,
+            canonicalRemoteIdentity: remote,
+            branch: branch,
+            inheritedHead: head,
+            inheritedStatusDigest: statusDigest,
+            deviceRepositoryLocationId: binding.deviceRepositoryLocationId,
+            deviceRepositoryLocationRevision: binding.locationRevision,
+            deviceRepositoryPathDigest: binding.canonicalRepoPathHash,
+            deviceRepositoryObservedAt: binding.deviceRepositoryObservedAt,
+            goalRef: intent.goalRef,
+            goalContractPayload: intent.goalContractPayload,
+            goalContractSchemaVersion: intent.contractSchemaVersion,
+            operationId: intent.idempotencyKey,
+        )
+        let response = try await genesisCloud.admitInitialGenesis(
+            accessToken: credential.tokens.accessToken,
+            input: input,
+        )
+        guard Self.validateGenesisResponse(response, input: input) else {
+            throw DesktopIdentityLifecycleError.responseBindingMismatch
+        }
+        // Genesis creates the GoalRepoBinding and advances the same session
+        // authority once more.  Reconcile only to the persisted revision
+        // returned by Cloud; never infer the post-Genesis revision locally.
+        _ = try reconcileActiveAuthority(
+            authority,
+            repositoryId: binding.repositoryId,
+            activeGoalRef: intent.goalRef,
+            authorityRevision: response.authorityRevision,
+        )
+        return response
+    }
+
+    private static func validateRepositoryBindingResponse(
+        _ response: DeviceRepositoryBindingResponse,
+        input: RepositoryBindingBody,
+        expectedAlias: String,
+    ) -> Bool {
+        guard response.authorityVersion == 1,
+              response.authorityKind == "REPOSITORY_BINDING",
+              UUID(uuidString: response.bindingId) != nil,
+              response.workspaceId == input.workspaceId,
+              response.membershipId == input.membershipId,
+              response.deviceId == input.deviceId,
+              response.repositoryId == input.repositoryId,
+              response.canonicalAlias == expectedAlias,
+              response.locationRevision == input.expectedLocationRevision,
+              response.registryRevision == input.expectedRegistryRevision,
+              response.authorityRevision == input.expectedAuthorityRevision + 1,
+              let issuedAt = parseISO8601(response.issuedAt),
+              let expiresAt = parseISO8601(response.expiresAt),
+              expiresAt > issuedAt else {
+            return false
+        }
+        return true
+    }
+
+    private static func validateGenesisResponse(
+        _ response: GenesisAdmissionResponse,
+        input: InitialGenesisAdmissionInput,
+    ) -> Bool {
+        let identifiers = [
+            response.genesisId, response.guardId, response.operationId, response.organizationId,
+            response.workspaceId, response.actorUserId, response.goalId, response.goalVersionId,
+            response.goalRepoBindingId,
+        ]
+        let digests = [response.requestDigest, response.resultDigest, response.auditDigest]
+        return response.status == "ACTIVE" &&
+            response.operationId == input.operationId &&
+            response.organizationId == input.organizationId &&
+            response.workspaceId == input.workspaceId &&
+            response.repositoryId == input.repositoryId &&
+            response.goalVersion == 1 &&
+            response.authorityRevision == input.expectedAuthorityRevision + 1 &&
+            identifiers.allSatisfy { UUID(uuidString: $0) != nil } &&
+            digests.allSatisfy { $0.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil } &&
+            parseISO8601(response.createdAt) != nil
+    }
+
+    private static func parseISO8601(_ value: String) -> Date? {
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = fractional.date(from: value) { return date }
+        return ISO8601DateFormatter().date(from: value)
+    }
+
+    private func reconcileActiveAuthority(
+        _ authority: DesktopIdentityAuthority,
+        repositoryId: String?,
+        activeGoalRef: String?,
+        authorityRevision: Int,
+    ) throws -> DesktopIdentityAuthority {
+        guard authorityRevision > authority.authorityRevision,
+              let current = activeAuthority,
+              current.sessionId == authority.sessionId,
+              current.authorityRevision == authority.authorityRevision else {
+            throw DesktopIdentityLifecycleError.responseBindingMismatch
+        }
+        var managedRuntime = authority.managedRuntime
+        if authority.managedRuntime != nil {
+            guard let managedRuntimeStore,
+                  let configuration = activeLifecycleConfiguration else {
+                throw DesktopIdentityLifecycleError.responseBindingMismatch
+            }
+            managedRuntime = try managedRuntimeStore.materialize(
+                configuration: configuration.configuration,
+                deviceId: authority.deviceId,
+                workspaceId: authority.workspaceId,
+                repositoryId: repositoryId,
+                activeGoalRef: activeGoalRef,
+                authorityRevision: authorityRevision,
+                repositoryBindings: authority.repositoryBindings,
+                now: Date(),
+            )
+        }
+        let updated = DesktopIdentityAuthority(
+            deviceId: authority.deviceId,
+            sessionId: authority.sessionId,
+            organizationId: authority.organizationId,
+            workspaceId: authority.workspaceId,
+            membershipId: authority.membershipId,
+            deviceStatus: authority.deviceStatus,
+            sessionStatus: authority.sessionStatus,
+            repositoryId: repositoryId,
+            activeGoalRef: activeGoalRef,
+            authorityRevision: authorityRevision,
+            endpointIdentity: authority.endpointIdentity,
+            managedRuntime: managedRuntime,
+            repositoryBindings: authority.repositoryBindings,
+        )
+        activeAuthority = updated
+        onAuthorityChanged?(updated)
+        return updated
+    }
+
+    private static func repositoryPathDigest(path: String) -> String {
+        let canonicalPath = URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath().path
+        return SHA256.hash(data: Data(canonicalPath.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
     private func run(
@@ -556,6 +828,9 @@ final class DesktopIdentityLifecycleService: ObservableObject {
             provider: provider,
             configuration: configuration,
         )
+        activeCloud = cloud
+        activeCredential = await readBoundCredential()
+        activeLifecycleConfiguration = configuration
         trace("oauthAuthorization.completed")
         let accessToken = tokens.accessToken
         trace("userinfoProbe.started")
@@ -679,6 +954,8 @@ final class DesktopIdentityLifecycleService: ObservableObject {
 
         do {
             let cloud = cloudFactory(context.configuration.cloudBaseURL, identity)
+            activeCloud = cloud
+            activeLifecycleConfiguration = context.configuration
             let approval = try await cloud.approveEnrollment(
                 accessToken: context.accessToken,
                 requestId: context.requestId,
@@ -714,6 +991,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
                 configuration: context.configuration,
                 repositoryOperation: context.repositoryOperation,
             )
+            activeCredential = await readBoundCredential()
             pendingEnrollmentContext = nil
         } catch {
             pendingEnrollmentContext = nil
@@ -829,6 +1107,8 @@ final class DesktopIdentityLifecycleService: ObservableObject {
                     managedRepositoryBindings.append(ManagedMCPRepositoryBinding(
                         root: root,
                         repositoryId: selected.logicalRepositoryId,
+                        deviceRepositoryLocationId: selected.location.deviceRepositoryLocationId,
+                        deviceRepositoryObservedAt: selected.location.deviceRepositoryObservedAt,
                         canonicalRepoPathHash: selected.location.canonicalRepoPathHash,
                         locationRevision: selected.location.locationRevision,
                         registryRevision: discovery.projection.registryRevision,
@@ -900,6 +1180,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
             authorityRevision: boundAuthorityRevision,
             endpointIdentity: endpointIdentity,
             managedRuntime: managedRuntime,
+            repositoryBindings: managedRepositoryBindings,
         )
         activeAuthority = authority
         snapshot = DesktopIdentityLifecycleSnapshot(
@@ -1079,6 +1360,9 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         heartbeatTask = nil
         releaseDesktopLeaseIfHeld()
         activeAuthority = nil
+        activeCloud = nil
+        activeCredential = nil
+        activeLifecycleConfiguration = nil
         pendingEnrollmentContext = nil
         isApprovingPendingEnrollment = false
         onAuthorityChanged?(nil)
@@ -1126,4 +1410,5 @@ struct DesktopIdentityAuthority: Equatable {
     let authorityRevision: Int
     let endpointIdentity: String?
     let managedRuntime: ManagedMCPRuntimeConfiguration?
+    let repositoryBindings: [ManagedMCPRepositoryBinding]
 }

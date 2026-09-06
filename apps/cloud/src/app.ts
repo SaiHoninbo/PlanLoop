@@ -7,6 +7,7 @@ import type { PrismaClient } from "@prisma/client";
 import { bindGoalRepository, createGoalVersion, getAuthoritativeGoalRepoBindingReadback, getCurrentGoalRepositoryBinding, transitionGoalVersion } from "./goalBindingService.js";
 import { createGoalSuccessor, getGoalLifecycle, readGoalLifecycleByProviderIdentity, terminalizeBlockedGoal } from "./goalService.js";
 import { createGoalLifecycleCloseout } from "./goalLifecycleCloseoutService.js";
+import { readGoalGitCustody, recordGoalGitCustodyRevision } from "./goalGitCustodyService.js";
 import { attestProviderGoalBinding } from "./providerGoalBindingAttestationService.js";
 import { adoptGenericProviderGoal, adoptProviderGoal } from "./lifecycleResolverService.js";
 import { validateCloudHumanAccessToken, validateCloudflareAccessAssertion, type ProviderCandidateStore, type ValidatedCloudIdentity, type ValidateCloudHumanAccessTokenOptions } from "./providerBinding.js";
@@ -32,6 +33,7 @@ import {
   setActiveGoal,
   type ControlPlaneStore,
 } from "./controlPlaneService.js";
+import { batchDeleteProjectCards, createProject, createProjectCard, listProjectCards, listProjects } from "./projectsService.js";
 
 const uuid = z.string().uuid();
 const enrollmentSchema = z.object({
@@ -111,7 +113,9 @@ const writerLeaseRecoverySchema = z.object({
   idempotencyKey: z.string().trim().min(1).max(128),
 }).strict();
 const goalTerminalizationSchema = z.object({ workspaceId: uuid, sessionId: uuid, deviceId: uuid, membershipId: uuid, repositoryId: uuid, expectedAuthorityRevision: z.number().int().positive(), expectedHead: z.string().trim().min(1), providerGoalId: z.string().trim().min(1), providerThreadId: z.string().trim().min(1), providerState: z.literal("BLOCKED"), terminalizationMode: z.enum(["BOUND_GOAL", "ADMINISTRATIVE_PRE_BINDING_RECOVERY"]).optional(), reason: z.string().trim().min(1), idempotencyKey: z.string().trim().min(1) }).strict();
-const goalSuccessorSchema = z.object({ workspaceId: uuid, predecessorProviderGoalId: z.string().trim().min(1), predecessorProviderThreadId: z.string().trim().min(1), successorProviderGoalId: z.string().trim().min(1), successorProviderThreadId: z.string().trim().min(1), successorProviderState: z.literal("ACTIVE"), reason: z.string().trim().min(1), idempotencyKey: z.string().trim().min(1) }).strict();
+const goalSuccessorSchema = z.object({ workspaceId: uuid, predecessorProviderGoalId: z.string().trim().min(1), predecessorProviderThreadId: z.string().trim().min(1), successorProviderGoalId: z.string().trim().min(1), successorProviderThreadId: z.string().trim().min(1), successorProviderState: z.literal("ACTIVE"), goalGitCustodyId: uuid.optional(), goalGitCustodyRevision: z.number().int().positive().optional(), goalGitCustodyIdentityDigest: z.string().regex(/^[a-f0-9]{64}$/i).optional(), reason: z.string().trim().min(1), idempotencyKey: z.string().trim().min(1) }).strict();
+const goalGitCustodyRevisionSchema = z.object({ organizationId: uuid, workspaceId: uuid, idempotencyKey: z.string().trim().min(1).max(256), evaluation: z.unknown(), writerLeaseAuditEventId: uuid.nullable().optional(), expectedCurrentRevision: z.number().int().min(0).optional() }).strict();
+const goalGitCustodyReadbackQuerySchema = z.object({ workspaceId: uuid, custodyId: uuid.optional(), revision: z.number().int().positive().optional() }).strict();
 const genesisAdmissionSchema = z.object({ operationId: uuid, organizationId: uuid, workspaceId: uuid, repositoryId: uuid, sessionId: uuid, deviceId: uuid, membershipId: uuid, goalId: uuid.optional(), goalVersionId: uuid.optional(), goalVersion: z.number().int().positive().optional(), goalContractDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(), goalContractPayload: z.unknown().optional(), goalContractSchemaVersion: z.number().int().positive().optional(), goalRef: z.string().trim().min(1).max(256).optional(), goalRepoBindingId: uuid.optional(), expectedAuthorityRevision: z.number().int().positive(), canonicalRemoteIdentity: z.string().trim().min(1).max(2048), branch: z.string().trim().min(1).max(255), inheritedHead: z.string().trim().min(1).max(256), inheritedStatusDigest: z.string().regex(/^[a-f0-9]{64}$/), providerGoalId: z.string().trim().min(1).max(256).optional(), providerThreadId: z.string().trim().min(1).max(512).optional(), providerThreadBindingId: uuid.optional(), providerAttestationId: uuid.optional(), providerEvidenceDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(), deviceRepositoryLocationId: uuid, deviceRepositoryLocationRevision: z.number().int().positive(), deviceRepositoryPathDigest: z.string().regex(/^[a-f0-9]{64}$/), deviceRepositoryObservedAt: z.string().datetime({ offset: true }), proofRequestId: uuid, proofNonce: z.string().regex(/^[A-Za-z0-9_-]{8,256}$/), proofIssuedAt: z.string().datetime({ offset: true }), deviceProofDigest: z.string().regex(/^[a-f0-9]{64}$/), deviceKeySignature: z.string().regex(/^[A-Za-z0-9_-]{80,128}$/).optional(), requestDigest: z.string().regex(/^[a-f0-9]{64}$/).optional() }).strict();
 const providerGoalAdoptionSchema = z.object({
   organizationId: uuid,
@@ -199,6 +203,13 @@ const ownerSubjectRebindSchema = z.object({ operationId: uuid }).strict();
 const platformBootstrapSchema = z.object({ operationId: uuid, organizationSlug: z.string().trim().regex(/^[a-z0-9][a-z0-9-]{0,62}[a-z0-9]$/), organizationDisplayName: z.string().trim().min(1).max(256), workspaceSlug: z.string().trim().regex(/^[a-z0-9][a-z0-9-]{0,62}[a-z0-9]$/), workspaceDisplayName: z.string().trim().min(1).max(256) }).strict();
 const bootstrapOauthStartSchema = platformBootstrapSchema;
 const bootstrapOauthCallbackSchema = z.object({ code: z.string().trim().min(1).max(8_192).optional(), state: z.string().trim().min(1).max(1_024).optional(), error: z.string().trim().min(1).max(256).optional(), error_description: z.string().trim().max(1_024).optional() }).strict();
+const projectsCreateSchema = z.object({ workspaceId: uuid, name: z.string().trim().min(1).max(120) }).strict();
+const projectsQuerySchema = z.object({ workspaceId: uuid, limit: z.coerce.number().int().min(1).max(100).default(50) }).strict();
+const projectPathSchema = z.object({ projectId: uuid }).strict();
+const projectCardCreateSchema = z.object({ workspaceId: uuid, title: z.string().trim().min(1).max(120) }).strict();
+const projectCardBatchDeleteSchema = z.object({ workspaceId: uuid, cardIds: z.array(uuid).min(1).max(100) }).strict().superRefine((value, context) => {
+  if (new Set(value.cardIds).size !== value.cardIds.length) context.addIssue({ code: z.ZodIssueCode.custom, path: ["cardIds"], message: "cardIds must not contain duplicates" });
+});
 
 function bearer(request: { headers: { authorization?: unknown } }): string {
   const raw = request.headers.authorization;
@@ -263,6 +274,7 @@ export interface CloudAppDependencies {
   deviceStore: DeviceStore;
   controlPlaneStore?: ControlPlaneStore;
   goalBindingPrisma?: PrismaClient;
+  projectsPrisma?: PrismaClient;
   authoritySnapshotStore?: AuthoritySnapshotStore;
   desktopConcurrencyStore?: DesktopConcurrencyStore;
   repoLocalAuthorityPrisma?: PrismaClient;
@@ -749,6 +761,8 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
             locations: [{
               workspaceId: repository.workspaceId,
               deviceId: repository.deviceId,
+              deviceRepositoryLocationId: repository.deviceRepositoryLocationId,
+              deviceRepositoryObservedAt: repository.deviceRepositoryObservedAt,
               canonicalRepoPathHash: repository.canonicalRepoPathHash,
               locationRevision: repository.locationRevision,
             }],
@@ -782,7 +796,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       const now = new Date();
       const exchange = issueDeviceRepoDiscoveryExchange(
         { authorityId: randomUUID(), workspaceId: device.workspaceId, deviceId: device.id, membershipId: device.membershipId, authorityRevision: Math.max(1, listed.registryRevision), issuedAt: now.toISOString(), expiresAt: new Date(now.getTime() + 300_000).toISOString() },
-        { workspaceId: device.workspaceId, deviceId: device.id, membershipId: device.membershipId, registryRevision: listed.registryRevision, issuedAt: now.toISOString(), expiresAt: new Date(now.getTime() + 300_000).toISOString(), repositories: listed.repositories.map(repository => ({ logicalRepositoryId: repository.logicalRepositoryId, canonicalAlias: repository.canonicalAlias, synonyms: repository.synonyms, displayName: repository.displayName, normalizedRemoteIdentity: repository.normalizedRemoteIdentity, defaultBranch: repository.defaultBranch, active: true, locations: [{ workspaceId: repository.workspaceId, deviceId: repository.deviceId, canonicalRepoPathHash: repository.canonicalRepoPathHash, locationRevision: repository.locationRevision }] })) },
+        { workspaceId: device.workspaceId, deviceId: device.id, membershipId: device.membershipId, registryRevision: listed.registryRevision, issuedAt: now.toISOString(), expiresAt: new Date(now.getTime() + 300_000).toISOString(), repositories: listed.repositories.map(repository => ({ logicalRepositoryId: repository.logicalRepositoryId, canonicalAlias: repository.canonicalAlias, synonyms: repository.synonyms, displayName: repository.displayName, normalizedRemoteIdentity: repository.normalizedRemoteIdentity, defaultBranch: repository.defaultBranch, active: true, locations: [{ workspaceId: repository.workspaceId, deviceId: repository.deviceId, deviceRepositoryLocationId: repository.deviceRepositoryLocationId, deviceRepositoryObservedAt: repository.deviceRepositoryObservedAt, canonicalRepoPathHash: repository.canonicalRepoPathHash, locationRevision: repository.locationRevision }] })) },
       );
       return reply.code(201).send(exchange);
     } catch (error) {
@@ -1176,6 +1190,50 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
     }
   });
 
+  app.post<{ Params: { goalId: string } }>("/v1/goals/:goalId/git-custody/revisions", async (request, reply) => {
+    try {
+      if (!dependencies.goalBindingPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "Goal Git custody persistence is not configured", 503);
+      const params = goalLifecyclePathSchema.parse(request.params);
+      const body = goalGitCustodyRevisionSchema.parse(request.body);
+      const identity = await validateHumanBearer(request, dependencies);
+      if (identity.organizationId !== body.organizationId) throw new CloudDomainError("ORGANIZATION_MISMATCH", "custody is outside the identity organization", 403);
+      const membership = await dependencies.resolveMembership(identity, body.workspaceId);
+      if (!membership.membershipActive || !membership.userId || !["workspace_owner", "workspace_admin"].includes(membership.role)) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
+      const evaluation = body.evaluation as Record<string, any>;
+      const evaluationGoalId = evaluation?.mode === "NO_SOURCE_CHANGE" ? evaluation.goalId : evaluation?.acceptedIdentity?.goalId;
+      if (!evaluation || evaluationGoalId !== params.goalId) throw new CloudDomainError("GOAL_PATH_BINDING_MISMATCH", "the custody identity does not match the request path", 400);
+      const result = await recordGoalGitCustodyRevision(dependencies.goalBindingPrisma, {
+        organizationId: body.organizationId,
+        workspaceId: body.workspaceId,
+        idempotencyKey: body.idempotencyKey,
+        evaluation: body.evaluation as any,
+        writerLeaseAuditEventId: body.writerLeaseAuditEventId,
+        expectedCurrentRevision: body.expectedCurrentRevision,
+        recordedByUserId: membership.userId,
+      });
+      return reply.code(201).send(result);
+    } catch (error) {
+      const domain = asCloudError(error, "GOAL_GIT_CUSTODY_REVISION_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.get<{ Params: { goalId: string } }>("/v1/goals/:goalId/git-custody", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.goalBindingPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "Goal Git custody persistence is not configured", 503);
+      const params = goalLifecyclePathSchema.parse(request.params);
+      const query = goalGitCustodyReadbackQuerySchema.parse(request.query);
+      const identity = await validateHumanBearer(request, dependencies);
+      const membership = await dependencies.resolveMembership(identity, query.workspaceId);
+      if (!membership.membershipActive) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active membership is required", 403);
+      return reply.send(await readGoalGitCustody(dependencies.goalBindingPrisma, { organizationId: identity.organizationId, workspaceId: query.workspaceId, goalId: params.goalId, custodyId: query.custodyId, revision: query.revision }));
+    } catch (error) {
+      const domain = asCloudError(error, "GOAL_GIT_CUSTODY_READ_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
   app.post<{ Params: { goalId: string } }>("/v1/goals/:goalId/successor", async (request, reply) => {
     try {
       if (!dependencies.goalBindingPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "goal lifecycle persistence is not configured", 503);
@@ -1304,6 +1362,83 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       return reply.send(readback);
     } catch (error) {
       const domain = asCloudError(error, "GOAL_REPO_BINDING_READ_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post("/v1/projects", async (request, reply) => {
+    try {
+      if (!dependencies.projectsPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "Projects persistence is not configured", 503);
+      const body = projectsCreateSchema.parse(request.body);
+      const identity = await validateHumanBearer(request, dependencies);
+      const membership = await dependencies.resolveMembership(identity, body.workspaceId);
+      if (!membership.membershipActive || !membership.userId) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "an active workspace membership is required", 403);
+      const project = await createProject(dependencies.projectsPrisma, { organizationId: identity.organizationId, workspaceId: body.workspaceId, actorUserId: membership.userId, name: body.name });
+      return reply.code(201).send(project);
+    } catch (error) {
+      const domain = asCloudError(error, "PROJECT_CREATE_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.get("/v1/projects", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.projectsPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "Projects persistence is not configured", 503);
+      const query = projectsQuerySchema.parse(request.query);
+      const identity = await validateHumanBearer(request, dependencies);
+      const membership = await dependencies.resolveMembership(identity, query.workspaceId);
+      if (!membership.membershipActive || !membership.userId) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "an active workspace membership is required", 403);
+      return reply.send({ projects: await listProjects(dependencies.projectsPrisma, { organizationId: identity.organizationId, workspaceId: query.workspaceId, actorUserId: membership.userId, limit: query.limit }) });
+    } catch (error) {
+      const domain = asCloudError(error, "PROJECT_LIST_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post<{ Params: { projectId: string } }>("/v1/projects/:projectId/cards", async (request, reply) => {
+    try {
+      if (!dependencies.projectsPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "Projects persistence is not configured", 503);
+      const params = projectPathSchema.parse(request.params);
+      const body = projectCardCreateSchema.parse(request.body);
+      const identity = await validateHumanBearer(request, dependencies);
+      const membership = await dependencies.resolveMembership(identity, body.workspaceId);
+      if (!membership.membershipActive || !membership.userId) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "an active workspace membership is required", 403);
+      const card = await createProjectCard(dependencies.projectsPrisma, { organizationId: identity.organizationId, workspaceId: body.workspaceId, actorUserId: membership.userId, projectId: params.projectId, title: body.title });
+      return reply.code(201).send(card);
+    } catch (error) {
+      const domain = asCloudError(error, "PROJECT_CARD_CREATE_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.get<{ Params: { projectId: string } }>("/v1/projects/:projectId/cards", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.projectsPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "Projects persistence is not configured", 503);
+      const params = projectPathSchema.parse(request.params);
+      const query = projectsQuerySchema.parse(request.query);
+      const identity = await validateHumanBearer(request, dependencies);
+      const membership = await dependencies.resolveMembership(identity, query.workspaceId);
+      if (!membership.membershipActive || !membership.userId) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "an active workspace membership is required", 403);
+      return reply.send({ cards: await listProjectCards(dependencies.projectsPrisma, { organizationId: identity.organizationId, workspaceId: query.workspaceId, actorUserId: membership.userId, projectId: params.projectId, limit: query.limit }) });
+    } catch (error) {
+      const domain = asCloudError(error, "PROJECT_CARD_LIST_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post<{ Params: { projectId: string } }>("/v1/projects/:projectId/cards/batch-delete", async (request, reply) => {
+    try {
+      if (!dependencies.projectsPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "Projects persistence is not configured", 503);
+      const params = projectPathSchema.parse(request.params);
+      const body = projectCardBatchDeleteSchema.parse(request.body);
+      const identity = await validateHumanBearer(request, dependencies);
+      const membership = await dependencies.resolveMembership(identity, body.workspaceId);
+      if (!membership.membershipActive || !membership.userId) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "an active workspace membership is required", 403);
+      return reply.send(await batchDeleteProjectCards(dependencies.projectsPrisma, { organizationId: identity.organizationId, workspaceId: body.workspaceId, actorUserId: membership.userId, projectId: params.projectId, cardIds: body.cardIds }));
+    } catch (error) {
+      const domain = asCloudError(error, "PROJECT_CARD_BATCH_DELETE_REJECTED", 400);
       return reply.code(domain.httpStatus).send({ error: domain.code });
     }
   });

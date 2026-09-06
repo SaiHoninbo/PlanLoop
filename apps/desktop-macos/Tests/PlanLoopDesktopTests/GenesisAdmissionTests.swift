@@ -155,6 +155,46 @@ struct GenesisAdmissionTests {
     }
 
     @Test
+    func rejectsGenesisReadbackWithWrongAuthoritativeRevision() async throws {
+        let input = makeInput()
+        let client = makeClient()
+        GenesisURLProtocol.reset(statusCode: 201, created: true, wrongAuthorityRevision: true)
+        await #expect(throws: CloudDeviceClientError.self) {
+            _ = try await client.admitInitialGenesis(accessToken: "human-token", input: input)
+        }
+    }
+
+    @Test
+    func rejectsGenesisReadbackMissingAuthoritativeRevision() async throws {
+        let input = makeInput()
+        let client = makeClient()
+        GenesisURLProtocol.reset(statusCode: 201, created: true, missingAuthorityRevision: true)
+        await #expect(throws: CloudDeviceClientError.self) {
+            _ = try await client.admitInitialGenesis(accessToken: "human-token", input: input)
+        }
+    }
+
+    @Test
+    func rejectsGenesisReadbackWithMalformedGoalIdentity() async throws {
+        let input = makeInput()
+        let client = makeClient()
+        GenesisURLProtocol.reset(statusCode: 201, created: true, malformedGoalIds: true)
+        await #expect(throws: CloudDeviceClientError.self) {
+            _ = try await client.admitInitialGenesis(accessToken: "human-token", input: input)
+        }
+    }
+
+    @Test
+    func rejectsGenesisReadbackWithWrongZeroToOneVersion() async throws {
+        let input = makeInput()
+        let client = makeClient()
+        GenesisURLProtocol.reset(statusCode: 201, created: true, wrongGoalVersion: true)
+        await #expect(throws: CloudDeviceClientError.self) {
+            _ = try await client.admitInitialGenesis(accessToken: "human-token", input: input)
+        }
+    }
+
+    @Test
     @MainActor
     func genesisIsExplicitAndDoesNotBecomeNormalLifecycleSideEffect() async throws {
         let spy = ExplicitGenesisSpy()
@@ -281,6 +321,11 @@ private enum GenesisAdmissionResponseFixture {
             "repositoryId": input.repositoryId,
             "actorUserId": "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
             "status": "ACTIVE",
+            "goalId": "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+            "goalVersionId": "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+            "goalVersion": 1,
+            "goalRepoBindingId": "ffffffff-ffff-4fff-8fff-ffffffffffff",
+            "authorityRevision": input.expectedAuthorityRevision + 1,
             "requestDigest": String(repeating: "0", count: 64),
             "resultDigest": String(repeating: "1", count: 64),
             "auditDigest": String(repeating: "2", count: 64),
@@ -296,6 +341,10 @@ private final class GenesisURLProtocol: URLProtocol {
     nonisolated(unsafe) private static var storedCreated = true
     nonisolated(unsafe) private static var storedMalformed = false
     nonisolated(unsafe) private static var storedMismatchedScope = false
+    nonisolated(unsafe) private static var storedWrongAuthorityRevision = false
+    nonisolated(unsafe) private static var storedMissingAuthorityRevision = false
+    nonisolated(unsafe) private static var storedMalformedGoalIds = false
+    nonisolated(unsafe) private static var storedWrongGoalVersion = false
     nonisolated(unsafe) private static var storedExpectedRequestDigest = String(repeating: "0", count: 64)
     nonisolated(unsafe) private static var storedRequestCount = 0
 
@@ -304,12 +353,26 @@ private final class GenesisURLProtocol: URLProtocol {
         return storedRequestCount
     }
 
-    static func reset(statusCode: Int, created: Bool, malformed: Bool = false, mismatchedScope: Bool = false, expectedRequestDigest: String = String(repeating: "0", count: 64)) {
+    static func reset(
+        statusCode: Int,
+        created: Bool,
+        malformed: Bool = false,
+        mismatchedScope: Bool = false,
+        wrongAuthorityRevision: Bool = false,
+        missingAuthorityRevision: Bool = false,
+        malformedGoalIds: Bool = false,
+        wrongGoalVersion: Bool = false,
+        expectedRequestDigest: String = String(repeating: "0", count: 64),
+    ) {
         lock.lock()
         storedStatusCode = statusCode
         storedCreated = created
         storedMalformed = malformed
         storedMismatchedScope = mismatchedScope
+        storedWrongAuthorityRevision = wrongAuthorityRevision
+        storedMissingAuthorityRevision = missingAuthorityRevision
+        storedMalformedGoalIds = malformedGoalIds
+        storedWrongGoalVersion = wrongGoalVersion
         storedExpectedRequestDigest = expectedRequestDigest
         storedRequestCount = 0
         lock.unlock()
@@ -325,6 +388,10 @@ private final class GenesisURLProtocol: URLProtocol {
         let created = Self.storedCreated
         let malformed = Self.storedMalformed
         let mismatchedScope = Self.storedMismatchedScope
+        let wrongAuthorityRevision = Self.storedWrongAuthorityRevision
+        let missingAuthorityRevision = Self.storedMissingAuthorityRevision
+        let malformedGoalIds = Self.storedMalformedGoalIds
+        let wrongGoalVersion = Self.storedWrongGoalVersion
         let expectedRequestDigest = Self.storedExpectedRequestDigest
         Self.lock.unlock()
 
@@ -343,6 +410,13 @@ private final class GenesisURLProtocol: URLProtocol {
             "auditDigest": String(repeating: "2", count: 64),
             "createdAt": "2026-09-05T00:00:02.000Z",
         ]
+        payload["goalId"] = malformedGoalIds ? "not-a-uuid" : "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+        payload["goalVersionId"] = malformedGoalIds ? "not-a-uuid" : "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
+        payload["goalVersion"] = wrongGoalVersion ? 2 : 1
+        payload["goalRepoBindingId"] = malformedGoalIds ? "not-a-uuid" : "ffffffff-ffff-4fff-8fff-ffffffffffff"
+        if !missingAuthorityRevision {
+            payload["authorityRevision"] = wrongAuthorityRevision ? 9 : 8
+        }
         if malformed { payload["unexpected"] = true }
         let data = try! JSONSerialization.data(withJSONObject: payload)
         let response = HTTPURLResponse(url: request.url!, statusCode: statusCode, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!

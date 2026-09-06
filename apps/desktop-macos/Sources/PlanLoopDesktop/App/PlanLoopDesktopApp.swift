@@ -4,6 +4,7 @@ import SwiftUI
 final class AppDelegate: NSObject, NSApplicationDelegate {
     var onDidFinishLaunching: (() -> Void)?
     var onWillTerminate: (() -> Void)?
+    var onOpenURL: ((URL) -> Void)?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
@@ -13,6 +14,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         onWillTerminate?()
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        urls.forEach { onOpenURL?($0) }
     }
 }
 
@@ -26,6 +31,7 @@ struct PlanLoopDesktopApp: App {
         _store = StateObject(wrappedValue: store)
         appDelegate.onDidFinishLaunching = { store.autoStartIfConfigured() }
         appDelegate.onWillTerminate = { store.stopEverything() }
+        appDelegate.onOpenURL = { url in store.receiveGenesisDeepLink(url) }
     }
 
     var body: some Scene {
@@ -35,11 +41,11 @@ struct PlanLoopDesktopApp: App {
         }
         .commands {
             CommandGroup(after: .newItem) {
-                Button("加入本地 repo") { store.addFolders() }
+                Button("加入專案") { store.addFolders() }
                     .keyboardShortcut("o", modifiers: [.command, .shift])
             }
             CommandGroup(replacing: .appInfo) {
-                Button("開啟 GPT Web App 設定") { store.openGPTWebSettings() }
+                Button("開啟 ChatGPT") { store.openGPTWebSettings() }
             }
         }
 

@@ -111,7 +111,7 @@ final class MCPCompatibilityService {
         document.configSchemaVersion = MCPCompatibilityDocument.currentSchemaVersion
         // A positive compatibility result is reserved for the exact frozen
         // client-visible surface.  Generic observations remain useful for
-        // release-change diagnostics, but arbitrary 17-name payloads cannot
+        // release-change diagnostics, but arbitrary name payloads cannot
         // claim compatibility.
         let compatibilityStatus: MCPCompatibilityStatus
         if artifact != nil && exactFrozenSurface && resolvedReleaseKey != "UNKNOWN" {

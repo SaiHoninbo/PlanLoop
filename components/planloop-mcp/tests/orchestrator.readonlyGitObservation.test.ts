@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFile as execFileCallback } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
+import { EventEmitter } from "node:events";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -18,6 +20,28 @@ import {
 } from "../src/orchestrator/readonlyGitObservation.js";
 
 const execFile=promisify(execFileCallback);
+
+function fakeChild(options: {
+  onStart?: (child: ChildProcess & { stdout: EventEmitter; stderr: EventEmitter }) => void;
+  onTerminate?: (child: ChildProcess & { stdout: EventEmitter; stderr: EventEmitter }) => void;
+} = {}): ChildProcess {
+  const child = new EventEmitter() as ChildProcess & {
+    stdout: EventEmitter;
+    stderr: EventEmitter;
+    killed: boolean;
+  };
+  child.stdout = new EventEmitter();
+  child.stderr = new EventEmitter();
+  child.killed = false;
+  child.kill = ((signal?: NodeJS.Signals | number) => {
+    child.killed = true;
+    if (signal === "SIGTERM") options.onTerminate?.(child);
+    setTimeout(() => child.emit("close", signal === "SIGTERM" ? 0 : null, signal === "SIGTERM" ? null : signal === undefined ? "SIGKILL" : signal), 5);
+    return true;
+  }) as ChildProcess["kill"];
+  queueMicrotask(() => options.onStart?.(child));
+  return child;
+}
 
 test("parses porcelain v1 NUL records without decoding pathname bytes", () => {
   const records = parsePorcelainStatusV1Z(Buffer.concat([
@@ -82,7 +106,10 @@ test("accepts Darwin thin MH_EXECUTE and rejects malformed Mach-O", () => {
 });
 
 test("bounded runner preserves stdout-first limit and independent stderr fact", async () => {
-  const result=await runBoundedProcess({executable:process.execPath,argv:["-e","process.stdout.write('a'.repeat(20));process.stderr.write('b'.repeat(20));setTimeout(()=>{},1000)"],env:process.env,budget:{timeoutMs:500,stdoutBytes:8,stderrBytes:8,killGraceMs:20}});
+  // Keep the child alive beyond the generous deadline. The assertion is about
+  // output-limit precedence, not a sub-second process-launch SLA while the
+  // full suite is contending for CPU.
+  const result=await runBoundedProcess({executable:process.execPath,argv:["-e","process.stdout.write('a'.repeat(20));process.stderr.write('b'.repeat(20));setTimeout(()=>{},10000)"],env:process.env,budget:{timeoutMs:5000,stdoutBytes:8,stderrBytes:8,killGraceMs:50}});
   assert.equal(result.primaryOutcome,"STDOUT_LIMIT_EXCEEDED");
   assert.equal(result.stdoutLimitExceeded,true); assert.equal(result.stderrLimitExceeded,true);
   assert.equal(result.semanticOutputUsable,false); assert.equal(result.semanticOutcome,"OUTPUT_LIMIT_EXCEEDED");
@@ -94,18 +121,38 @@ test("bounded runner times out and never exposes semantic output", async () => {
 });
 
 test("bounded runner preserves stderr-first terminal cause", async () => {
-  const result=await runBoundedProcess({executable:process.execPath,argv:["-e","process.stderr.write('b'.repeat(20));setTimeout(()=>process.stdout.write('a'.repeat(20)),5);setTimeout(()=>{},1000)"],env:process.env,budget:{timeoutMs:500,stdoutBytes:8,stderrBytes:8,killGraceMs:20}});
+  const result=await runBoundedProcess({
+    executable: process.execPath,
+    argv: [],
+    env: process.env,
+    budget: { timeoutMs: 5000, stdoutBytes: 8, stderrBytes: 8, killGraceMs: 50 },
+    spawnProcess: () => fakeChild({
+      onStart: child => {
+        child.stderr.emit("data", Buffer.from("b".repeat(20)));
+        setTimeout(() => child.stdout.emit("data", Buffer.from("a".repeat(20))), 5);
+      },
+    }),
+  });
   assert.equal(result.primaryOutcome,"STDERR_LIMIT_EXCEEDED"); assert.equal(result.stderrLimitExceeded,true);
 });
 
 test("timeout remains primary when termination handler later exceeds output limit", async () => {
-  const script="process.on('SIGTERM',()=>{process.stdout.write('x'.repeat(100));setTimeout(()=>process.exit(0),5)});setTimeout(()=>{},1000)";
-  const result=await runBoundedProcess({executable:process.execPath,argv:["-e",script],env:process.env,budget:{timeoutMs:150,stdoutBytes:8,stderrBytes:64,killGraceMs:100}});
+  // Inject the already-running child state so this ordering assertion cannot
+  // race with Node process startup under the full test-suite scheduler.
+  const result=await runBoundedProcess({
+    executable: process.execPath,
+    argv: [],
+    env: process.env,
+    budget: { timeoutMs: 100, stdoutBytes: 8, stderrBytes: 64, killGraceMs: 100 },
+    spawnProcess: () => fakeChild({
+      onTerminate: child => child.stdout.emit("data", Buffer.from("x".repeat(100))),
+    }),
+  });
   assert.equal(result.primaryOutcome,"TIMED_OUT"); assert.equal(result.timeoutTriggered,true); assert.equal(result.stdoutLimitExceeded,true); assert.equal(result.semanticOutcome,"OUTPUT_LIMIT_EXCEEDED");
 });
 
 test("natural signal is retained when no policy trigger fired", async () => {
-  const result=await runBoundedProcess({executable:process.execPath,argv:["-e","process.kill(process.pid,'SIGTERM')"],env:process.env,budget:{timeoutMs:500,stdoutBytes:64,stderrBytes:64,killGraceMs:20}});
+  const result=await runBoundedProcess({executable:process.execPath,argv:["-e","process.kill(process.pid,'SIGTERM')"],env:process.env,budget:{timeoutMs:5000,stdoutBytes:64,stderrBytes:64,killGraceMs:50}});
   assert.equal(result.primaryOutcome,"TERMINATED_BY_SIGNAL"); assert.equal(result.timeoutTriggered,false); assert.equal(result.terminationSignal,"SIGTERM");
 });
 

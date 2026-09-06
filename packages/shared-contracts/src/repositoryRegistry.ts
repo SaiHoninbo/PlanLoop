@@ -6,6 +6,10 @@ export const REPOSITORY_REGISTRY_CONTRACT_VERSION = 1 as const;
 export interface DeviceRepositoryLocationProjection {
   workspaceId: string;
   deviceId: string;
+  /** Stable persisted DeviceRepositoryLocation identity used by Genesis. */
+  deviceRepositoryLocationId: string;
+  /** Exact persisted observation timestamp used by Genesis evidence. */
+  deviceRepositoryObservedAt: string;
   canonicalRepoPathHash: string;
   locationRevision: number;
 }
@@ -39,7 +43,10 @@ const BRANCH_PATTERN = /^[^\s]{1,255}$/;
 const compareCanonicalString = (left: string, right: string): number =>
   left < right ? -1 : left > right ? 1 : 0;
 
-const LOCATION_KEYS = new Set(["workspaceId", "deviceId", "canonicalRepoPathHash", "locationRevision"]);
+const LOCATION_KEYS = new Set([
+  "workspaceId", "deviceId", "deviceRepositoryLocationId", "deviceRepositoryObservedAt",
+  "canonicalRepoPathHash", "locationRevision",
+]);
 const ENTRY_KEYS = new Set([
   "logicalRepositoryId", "canonicalAlias", "synonyms", "displayName",
   "normalizedRemoteIdentity", "defaultBranch", "location",
@@ -113,6 +120,8 @@ function parseLocation(input: unknown, expectedWorkspaceId: string, expectedDevi
   return {
     workspaceId,
     deviceId,
+    deviceRepositoryLocationId: requiredString(value.deviceRepositoryLocationId, "location.deviceRepositoryLocationId"),
+    deviceRepositoryObservedAt: timestamp(value.deviceRepositoryObservedAt, "location.deviceRepositoryObservedAt"),
     canonicalRepoPathHash: requiredString(value.canonicalRepoPathHash, "location.canonicalRepoPathHash", HASH_PATTERN).toLowerCase(),
     locationRevision: positiveInteger(value.locationRevision, "location.locationRevision"),
   };
@@ -179,6 +188,8 @@ export function canonicalRepositoryRegistryProjectionBytes(input: Omit<Repositor
       location: {
         workspaceId: repository.location.workspaceId,
         deviceId: repository.location.deviceId,
+        deviceRepositoryLocationId: repository.location.deviceRepositoryLocationId,
+        deviceRepositoryObservedAt: repository.location.deviceRepositoryObservedAt,
         canonicalRepoPathHash: repository.location.canonicalRepoPathHash,
         locationRevision: repository.location.locationRevision,
       },

@@ -15,3 +15,5 @@ export * from "./workspaceRepoDiscoveryAuthority.js";
 export * from "./repoLocalAuthority.js";
 export * from "./candidateEscrow.js";
 export * from "./goalLifecycleCloseout.js";
+export * from "./genesisAdmissionIntent.js";
+export * from "./goalGitCustody.js";

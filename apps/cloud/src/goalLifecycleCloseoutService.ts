@@ -9,6 +9,7 @@ import {
 } from "@planloop/shared-contracts";
 import { getGoalLifecycle } from "./goalService.js";
 import { CloudDomainError } from "./errors.js";
+import { assertAuthoritativeCloseoutCustody } from "./goalGitCustodyService.js";
 
 type Db = PrismaClient & Record<string, any>;
 type Tx = Record<string, any>;
@@ -100,6 +101,12 @@ async function transactOnTx(tx: Tx, actorUserId: string, goalId: string, request
   if (!providerAttestation || providerAttestation.organizationId !== goal.organizationId || providerAttestation.workspaceId !== goal.workspaceId || providerAttestation.goalId !== goal.id || providerAttestation.goalRepoBindingId !== binding.id || providerAttestation.providerThreadBindingId !== providerThread.id || providerAttestation.sessionId !== request.sessionId || providerAttestation.deviceId !== request.deviceId || providerAttestation.membershipId !== request.membershipId || providerAttestation.repositoryId !== request.repositoryId || providerAttestation.goalVersionId !== request.goalVersionId || providerAttestation.goalVersion !== request.goalVersion || providerAttestation.goalContractDigest !== request.goalContractDigest || providerAttestation.providerGoalId !== request.providerGoalId || providerAttestation.providerThreadId !== request.providerThreadId || providerAttestation.providerEvidenceDigest !== request.providerEvidenceDigest || providerAttestation.canonicalRemoteIdentity !== request.canonicalRemoteIdentity || providerAttestation.branch !== request.branch || providerAttestation.inheritedHead !== request.inheritedHead || providerAttestation.inheritedStatusDigest !== request.inheritedStatusDigest || providerAttestation.authorityRevision !== request.authorityRevision || providerAttestation.deviceRepositoryLocationId !== request.deviceRepositoryLocationId || providerAttestation.deviceRepositoryLocationRevision !== request.deviceRepositoryLocationRevision || providerAttestation.deviceRepositoryPathDigest !== request.deviceRepositoryPathDigest || new Date(providerAttestation.deviceRepositoryObservedAt).toISOString() !== request.deviceRepositoryObservedAt || providerAttestation.observedState !== "ACTIVE" || providerAttestation.provenanceKind !== "DEVICE_ATTESTED_PROVIDER_OBSERVATION" || new Date(providerAttestation.expiresAt).getTime() <= now || new Date(providerAttestation.observedAt).getTime() > new Date(providerThread.terminalAt).getTime() || new Date(providerAttestation.proofIssuedAt).getTime() > new Date(providerThread.terminalAt).getTime()) fail("PROVIDER_ATTESTATION_INVALID", "the provider attestation is missing, stale, or mismatched", 409);
   if (request.candidateBytesPreserved === "VERIFIED") fail("CUSTODY_ATTESTATION_REQUIRED", "verified candidate bytes require an independently authenticated escrow authority", 409);
 
+  const custody = await assertAuthoritativeCloseoutCustody(tx, goalId, request.goalGitCustodyId === undefined ? undefined : {
+    custodyId: request.goalGitCustodyId,
+    revision: request.goalGitCustodyRevision!,
+    identityDigest: request.goalGitCustodyIdentityDigest!,
+  });
+
   // Verify freshness and the enrolled-device signature before any idempotent
   // replay path. A matching idempotency key must never turn an unsigned or
   // stale request into a successful readback.
@@ -119,6 +126,7 @@ async function transactOnTx(tx: Tx, actorUserId: string, goalId: string, request
 
   const closeout = await tx.goalLifecycleCloseout.create({ data: {
     id: randomUUID(), organizationId: goal.organizationId, workspaceId: goal.workspaceId, goalId: goal.id, dispositionId: disposition.id,
+    goalGitCustodyId: custody?.custodyId ?? null, goalGitCustodyRevisionId: custody?.revisionId ?? null, goalGitCustodyRevision: custody?.revision ?? null, goalGitCustodyIdentityDigest: custody?.identityDigest ?? null,
     providerGoalId: request.providerGoalId, providerThreadId: request.providerThreadId, providerAttestationId: request.providerAttestationId, providerEvidenceDigest: request.providerEvidenceDigest, finalObservedProviderState: "BLOCKED", closeoutMode: request.closeoutMode,
     acceptedCandidateDiffSha256: request.acceptedCandidateDiffSha256, acceptedCandidateEscrowDigest: request.acceptedCandidateEscrowDigest, candidateIdentityPreserved: true, candidateBytesPreserved: request.candidateBytesPreserved, custodyVerificationMethod: request.custodyVerificationMethod, rewritten: false, planloopClosed: true,
     baselineCommit: request.baselineCommit, changedPathsDigest: request.changedPathsDigest, sessionId: request.sessionId, deviceId: request.deviceId, membershipId: request.membershipId, repositoryId: request.repositoryId, goalRepoBindingId: request.goalRepoBindingId, goalVersionId: request.goalVersionId, goalVersion: request.goalVersion, goalContractDigest: request.goalContractDigest, authorityRevision: request.authorityRevision,

@@ -21,7 +21,7 @@ import {
   PolicyError,
 } from "../src/policy.js";
 import { createReadonlyApp } from "../src/index.js";
-import type { ControlAuthoritySnapshot } from "@planloop/shared-contracts";
+import type { AuthoritativeGoalRepoBindingReadback, ControlAuthoritySnapshot } from "@planloop/shared-contracts";
 import { computeMappingFingerprint } from "../src/localRootApprovals.js";
 
 const VALID_TOKEN = "capability_12345678901234567890";
@@ -106,6 +106,43 @@ function mapping(absolutePath: string, overrides: Record<string, unknown> = {}) 
     filesystemDeviceId: statSync(realpathSync(absolutePath), { bigint: true }).dev.toString(),
     filesystemInode: statSync(realpathSync(absolutePath), { bigint: true }).ino.toString(),
     ...overrides,
+  };
+}
+
+function authoritativeGoalReadback(): AuthoritativeGoalRepoBindingReadback {
+  return {
+    authority: "CLOUD_AUTHORITATIVE",
+    source: "cloud_control_plane",
+    goal: {
+      goalId: "11111111-1111-4111-8111-111111111111",
+      workspaceId: "22222222-2222-4222-8222-222222222222",
+      organizationId: "33333333-3333-4333-8333-333333333333",
+      codexGoalId: "codex-goal-1",
+      planloopDisposition: null,
+      providerState: "ACTIVE",
+    },
+    goalVersion: {
+      goalVersionId: "44444444-4444-4444-8444-444444444444",
+      goalVersion: 3,
+      contractDigest: "a".repeat(64),
+      contractSchemaVersion: 1,
+    },
+    binding: {
+      bindingId: "55555555-5555-4555-8555-555555555555",
+      workspaceId: "22222222-2222-4222-8222-222222222222",
+      sessionId: "77777777-7777-4777-8777-777777777777",
+      goalId: "11111111-1111-4111-8111-111111111111",
+      goalVersionId: "44444444-4444-4444-8444-444444444444",
+      goalVersion: 3,
+      legacyActiveGoalRef: "codex-goal-1",
+      repositoryId: "66666666-6666-4666-8666-666666666666",
+      canonicalRemoteIdentity: "https://github.com/example/planloop",
+      branch: "main",
+      inheritedHead: "f".repeat(40),
+      inheritedStatusDigest: "b".repeat(64),
+      authorityRevision: 7,
+      boundAt: "2026-09-05T00:00:00.000Z",
+    },
   };
 }
 
@@ -469,6 +506,152 @@ test("controlled MCP POST introspects every request and fails closed before file
       const secondValid = await fetch(`http://127.0.0.1:${address.port}/mcp`, { ...validRequest, body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }) });
       assert.notEqual(secondValid.status, 401);
       assert.equal(introspections, 2);
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  });
+});
+
+test("controlled Goal semantic requests use only the request-scoped Cloud readback", async () => {
+  await withTempDir(async tempDir => {
+    const root = path.join(tempDir, "repo");
+    const mappings = path.join(tempDir, "mappings.json");
+    await fs.mkdir(root);
+    await fs.writeFile(path.join(root, "README.md"), "bound\n", "utf8");
+    const workspaceId = "22222222-2222-4222-8222-222222222222";
+    const repositoryId = "66666666-6666-4666-8666-666666666666";
+    const sessionId = "77777777-7777-4777-8777-777777777777";
+    await writeMappings(mappings, [mapping(root, { workspaceId, logicalRepoId: repositoryId })]);
+
+    const authority = makeAuthority({
+      canonicalRepoPathHash: pathDigest(root),
+      workspaceId,
+      repositoryId,
+      sessionId,
+      activeGoalRef: "codex-goal-1",
+      authorityRevision: 7,
+    });
+    const readback = authoritativeGoalReadback();
+    let suppliedReadback: AuthoritativeGoalRepoBindingReadback | undefined = readback;
+    let readbackCalls = 0;
+    const config = parseConfig([
+      "--root", root,
+      "--controlled",
+      "--device-repo-mappings-file", mappings,
+      ...approvalArgs(mappings),
+      "--control-plane-url", "https://cloud.example",
+    ]);
+    const baseContext = await createPolicyContext(config);
+    const app = createReadonlyApp(baseContext, {
+      controlPlaneClient: {
+        introspectCapability: async token => {
+          assert.equal(token, VALID_TOKEN);
+          return authority;
+        },
+        getAuthoritativeGoalRepoBindingReadback: async (token, sessionId) => {
+          readbackCalls += 1;
+          assert.equal(token, VALID_TOKEN);
+          assert.equal(sessionId, authority.sessionId);
+          if (!suppliedReadback) throw new ControlledAuthorityError("GOAL_REPO_BINDING_NOT_FOUND", "not found", 404);
+          return suppliedReadback;
+        },
+      } as never,
+    });
+    const server = await new Promise<import("node:http").Server>(resolve => {
+      const listener = app.listen(0, "127.0.0.1", () => resolve(listener));
+    });
+    try {
+      const address = server.address();
+      assert.ok(address && typeof address !== "string");
+      const fetchGoal = async () => await fetch(`http://127.0.0.1:${address.port}/mcp`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${VALID_TOKEN}`, accept: "application/json, text/event-stream", "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "goal-readback",
+          method: "tools/call",
+          params: { name: "planloop_goal_state_get", arguments: { repository_alias: "planloop" } },
+        }),
+      });
+      const response = await fetchGoal();
+      assert.equal(response.status, 200);
+      const body = await response.text();
+      const dataLine = body.split(/\r?\n/).find(line => line.startsWith("data:"));
+      assert.ok(dataLine);
+      const payload = JSON.parse(dataLine.slice("data:".length).trim()) as { result?: { structuredContent?: { data?: { state?: string; authoritative_readback?: { authority?: string; source?: string } | null } } } };
+      assert.equal(readbackCalls, 1);
+      assert.equal(payload.result?.structuredContent?.data?.state, "PROVEN");
+      assert.equal(payload.result?.structuredContent?.data?.authoritative_readback?.authority, "CLOUD_AUTHORITATIVE");
+      assert.equal(payload.result?.structuredContent?.data?.authoritative_readback?.source, "cloud_control_plane");
+
+      for (const mismatched of [
+        { ...readback, binding: { ...readback.binding, sessionId: "88888888-8888-4888-8888-888888888888" } },
+        { ...readback, binding: { ...readback.binding, workspaceId: "99999999-9999-4999-8999-999999999999" } },
+        { ...readback, binding: { ...readback.binding, repositoryId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" } },
+        { ...readback, binding: { ...readback.binding, authorityRevision: 8 } },
+        { ...readback, binding: { ...readback.binding, legacyActiveGoalRef: "different-goal" } },
+      ]) {
+        suppliedReadback = mismatched;
+        const mismatchResponse = await fetchGoal();
+        assert.equal(mismatchResponse.status, 200);
+        const mismatchBody = await mismatchResponse.text();
+        const mismatchLine = mismatchBody.split(/\r?\n/).find(line => line.startsWith("data:"));
+        assert.ok(mismatchLine);
+        const mismatchPayload = JSON.parse(mismatchLine.slice("data:".length).trim()) as { result?: { structuredContent?: { data?: { state?: string; authoritative_readback?: unknown } } } };
+        assert.equal(mismatchPayload.result?.structuredContent?.data?.state, "NOT_MATERIALIZED");
+        assert.equal(mismatchPayload.result?.structuredContent?.data?.authoritative_readback, null);
+      }
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  });
+});
+
+test("controlled Goal semantic requests stay non-materialized when Cloud readback is unavailable", async () => {
+  await withTempDir(async tempDir => {
+    const root = path.join(tempDir, "repo");
+    const mappings = path.join(tempDir, "mappings.json");
+    await fs.mkdir(root);
+    await writeMappings(mappings, [mapping(root)]);
+    const authority = makeAuthority({ canonicalRepoPathHash: pathDigest(root) });
+    const config = parseConfig([
+      "--root", root,
+      "--controlled",
+      "--device-repo-mappings-file", mappings,
+      ...approvalArgs(mappings),
+      "--control-plane-url", "https://cloud.example",
+    ]);
+    const app = createReadonlyApp(await createPolicyContext(config), {
+      controlPlaneClient: {
+        introspectCapability: async () => authority,
+        getAuthoritativeGoalRepoBindingReadback: async () => {
+          throw new ControlledAuthorityError("GOAL_REPO_BINDING_NOT_FOUND", "not found", 404);
+        },
+      } as never,
+    });
+    const server = await new Promise<import("node:http").Server>(resolve => {
+      const listener = app.listen(0, "127.0.0.1", () => resolve(listener));
+    });
+    try {
+      const address = server.address();
+      assert.ok(address && typeof address !== "string");
+      const response = await fetch(`http://127.0.0.1:${address.port}/mcp`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${VALID_TOKEN}`, accept: "application/json, text/event-stream", "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "goal-readback-missing",
+          method: "tools/call",
+          params: { name: "planloop_goal_state_get", arguments: { repository_alias: "planloop" } },
+        }),
+      });
+      assert.equal(response.status, 200);
+      const body = await response.text();
+      const dataLine = body.split(/\r?\n/).find(line => line.startsWith("data:"));
+      assert.ok(dataLine);
+      const payload = JSON.parse(dataLine.slice("data:".length).trim()) as { result?: { structuredContent?: { data?: { state?: string; authoritative_readback?: unknown } } } };
+      assert.equal(payload.result?.structuredContent?.data?.state, "NOT_MATERIALIZED");
+      assert.equal(payload.result?.structuredContent?.data?.authoritative_readback, null);
     } finally {
       await new Promise<void>(resolve => server.close(() => resolve()));
     }

@@ -1,7 +1,9 @@
 import {
   parseControlAccessExchangeResponse,
+  parseAuthoritativeGoalRepoBindingReadback,
   type ControlAccessExchangeResponse,
   type ControlAuthoritySnapshot,
+  type AuthoritativeGoalRepoBindingReadback,
 } from "@planloop/shared-contracts";
 import { parseDiscoveryExchange, type WorkspaceRepoDiscoveryExchange } from "./workspaceRepoDiscoveryVerifier.js";
 import {
@@ -23,6 +25,7 @@ export interface ControlPlaneClient {
   exchangeAccessAssertion(assertion: string, endpointIdentity: string, repositoryAlias?: string, traceContext?: McpTraceContext): Promise<ControlAccessExchangeResponse>;
   exchangeDiscoveryAssertion(assertion: string, endpointIdentity: string, traceContext?: McpTraceContext): Promise<WorkspaceRepoDiscoveryExchange>;
   introspectCapability(token: string, traceContext?: McpTraceContext): Promise<ControlAuthoritySnapshot>;
+  getAuthoritativeGoalRepoBindingReadback(token: string, sessionId: string, traceContext?: McpTraceContext): Promise<AuthoritativeGoalRepoBindingReadback>;
 }
 
 export class HttpControlPlaneClient implements ControlPlaneClient {
@@ -239,6 +242,81 @@ export class HttpControlPlaneClient implements ControlPlaneClient {
       }
       const unavailableError = new ControlledAuthorityError("CONTROL_PLANE_UNAVAILABLE", "Control authority is unavailable.", 503);
       traceContext?.channel.write({ request_id: traceContext.requestId, stage: "authority.introspection.result", http_status: null, error_code: unavailableError.code, elapsed_ms: Date.now() - startedAt });
+      throw unavailableError;
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  async getAuthoritativeGoalRepoBindingReadback(token: string, sessionId: string, traceContext?: McpTraceContext): Promise<AuthoritativeGoalRepoBindingReadback> {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), this.timeoutMs);
+    const startedAt = Date.now();
+    let resultTraced = false;
+    traceContext?.channel.write({
+      request_id: traceContext.requestId,
+      stage: "goal.readback.attempted",
+      attempted: true,
+    });
+    try {
+      const response = await this.fetchImpl(`${this.baseUrl}/v1/control-capabilities/goal-repo-bindings/current/${encodeURIComponent(sessionId)}`, {
+        method: "GET",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        signal: controller.signal,
+        redirect: "error",
+      });
+      if (!response.ok) {
+        let code = "GOAL_REPO_BINDING_READ_REJECTED";
+        try {
+          const body = await response.json() as { error?: unknown };
+          if (typeof body.error === "string") code = sanitizeTraceErrorCode(body.error);
+        } catch {
+          // Do not expose response content or the capability on failure.
+        }
+        traceContext?.channel.write({
+          request_id: traceContext.requestId,
+          stage: "goal.readback.result",
+          http_status: response.status,
+          error_code: code,
+          elapsed_ms: Date.now() - startedAt,
+        });
+        resultTraced = true;
+        throw new ControlledAuthorityError(code, "Authoritative Goal readback was rejected.", response.status >= 500 ? 503 : response.status === 404 ? 404 : 401);
+      }
+      let payload: unknown;
+      try {
+        payload = await response.json();
+      } catch {
+        throw new ControlledAuthorityError("AUTHORITY_RESPONSE_INVALID", "Authoritative Goal readback is invalid.", 503);
+      }
+      try {
+        const parsed = parseAuthoritativeGoalRepoBindingReadback(payload);
+        traceContext?.channel.write({
+          request_id: traceContext.requestId,
+          stage: "goal.readback.result",
+          http_status: response.status,
+          error_code: null,
+          elapsed_ms: Date.now() - startedAt,
+        });
+        resultTraced = true;
+        return parsed;
+      } catch {
+        throw new ControlledAuthorityError("AUTHORITY_RESPONSE_INVALID", "Authoritative Goal readback is invalid.", 503);
+      }
+    } catch (error) {
+      if (error instanceof ControlledAuthorityError) {
+        if (!resultTraced) {
+          traceContext?.channel.write({ request_id: traceContext.requestId, stage: "goal.readback.result", http_status: null, error_code: error.code, elapsed_ms: Date.now() - startedAt });
+        }
+        throw error;
+      }
+      if (controller.signal.aborted) {
+        const timeoutError = new ControlledAuthorityError("CONTROL_PLANE_TIMEOUT", "Control authority request timed out.", 503);
+        traceContext?.channel.write({ request_id: traceContext.requestId, stage: "goal.readback.result", http_status: null, error_code: timeoutError.code, elapsed_ms: Date.now() - startedAt });
+        throw timeoutError;
+      }
+      const unavailableError = new ControlledAuthorityError("CONTROL_PLANE_UNAVAILABLE", "Control authority is unavailable.", 503);
+      traceContext?.channel.write({ request_id: traceContext.requestId, stage: "goal.readback.result", http_status: null, error_code: unavailableError.code, elapsed_ms: Date.now() - startedAt });
       throw unavailableError;
     } finally {
       clearTimeout(timeout);

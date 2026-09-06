@@ -1213,6 +1213,88 @@ struct DesktopIdentityLifecycleServiceTests {
     }
 
     @Test
+    func repositoryDiscoveryValidatorRejectsInvalidLocationIdentityAndObservation() throws {
+        let now = Date()
+        let valid = Self.discoveryResponse(now: now)
+        for location in [
+            DeviceRepositoryDiscoveryLocation(
+                workspaceId: valid.projection.workspaceId,
+                deviceId: valid.projection.deviceId,
+                deviceRepositoryLocationId: "not-a-uuid",
+                deviceRepositoryObservedAt: "2026-08-09T00:00:00.000Z",
+                canonicalRepoPathHash: valid.projection.repositories[0].location.canonicalRepoPathHash,
+                locationRevision: 1,
+            ),
+            DeviceRepositoryDiscoveryLocation(
+                workspaceId: valid.projection.workspaceId,
+                deviceId: valid.projection.deviceId,
+                deviceRepositoryLocationId: valid.projection.repositories[0].location.deviceRepositoryLocationId,
+                deviceRepositoryObservedAt: "not-a-timestamp",
+                canonicalRepoPathHash: valid.projection.repositories[0].location.canonicalRepoPathHash,
+                locationRevision: 1,
+            ),
+        ] {
+            let entry = DeviceRepositoryDiscoveryEntry(
+                logicalRepositoryId: valid.projection.repositories[0].logicalRepositoryId,
+                canonicalAlias: valid.projection.repositories[0].canonicalAlias,
+                synonyms: valid.projection.repositories[0].synonyms,
+                displayName: valid.projection.repositories[0].displayName,
+                normalizedRemoteIdentity: valid.projection.repositories[0].normalizedRemoteIdentity,
+                defaultBranch: valid.projection.repositories[0].defaultBranch,
+                location: location,
+            )
+            let projectionWithoutDigest = DeviceRepositoryDiscoveryProjection(
+                projectionVersion: 1,
+                workspaceId: valid.projection.workspaceId,
+                deviceId: valid.projection.deviceId,
+                membershipId: valid.projection.membershipId,
+                registryRevision: 1,
+                projectionDigest: "",
+                issuedAt: valid.projection.issuedAt,
+                expiresAt: valid.projection.expiresAt,
+                repositories: [entry],
+            )
+            let digest = DesktopRepositoryDiscoveryValidator.projectionDigest(projectionWithoutDigest)
+            let projection = DeviceRepositoryDiscoveryProjection(
+                projectionVersion: projectionWithoutDigest.projectionVersion,
+                workspaceId: projectionWithoutDigest.workspaceId,
+                deviceId: projectionWithoutDigest.deviceId,
+                membershipId: projectionWithoutDigest.membershipId,
+                registryRevision: projectionWithoutDigest.registryRevision,
+                projectionDigest: digest,
+                issuedAt: projectionWithoutDigest.issuedAt,
+                expiresAt: projectionWithoutDigest.expiresAt,
+                repositories: projectionWithoutDigest.repositories,
+            )
+            let response = DeviceRepositoryDiscoveryResponse(
+                authority: DeviceRepositoryDiscoveryAuthority(
+                    authorityVersion: 1,
+                    authorityKind: "WORKSPACE_REPO_DISCOVERY",
+                    authorityId: "authority-1",
+                    workspaceId: projection.workspaceId,
+                    deviceId: projection.deviceId,
+                    membershipId: projection.membershipId,
+                    projectionDigest: digest,
+                    scope: ["repository:list", "repository:resolve"],
+                    authorityRevision: 1,
+                    issuedAt: projection.issuedAt,
+                    expiresAt: projection.expiresAt,
+                ),
+                projection: projection,
+            )
+            #expect(throws: DesktopIdentityLifecycleError.responseBindingMismatch) {
+                _ = try DesktopRepositoryDiscoveryValidator.validate(
+                    response,
+                    workspaceId: projection.workspaceId,
+                    deviceId: projection.deviceId,
+                    membershipId: projection.membershipId,
+                    now: now,
+                )
+            }
+        }
+    }
+
+    @Test
     func genericProviderAdoptionIsExplicitAndFailsClosedWhenCloudDoesNotAdvertiseCapability() async throws {
         let cloud = MockLifecycleCloud()
         let service = DesktopIdentityLifecycleService(
@@ -1231,6 +1313,220 @@ struct DesktopIdentityLifecycleServiceTests {
         }
         #expect(cloud.createdSessionCount == 0)
         #expect(cloud.heartbeatCount == 0)
+    }
+
+    @Test
+    func explicitGenesisBindsAnUnboundSessionAndUsesThePostBindRevision() async throws {
+        let rootURL = try temporaryRepositoryDirectory()
+        defer { try? FileManager.default.removeItem(at: rootURL) }
+        let root = RepoRoot(
+            alias: "planloop",
+            path: rootURL.path,
+            normalizedRemoteIdentity: "https://github.com/example/planloop",
+            defaultBranch: "main",
+        )
+        let cloud = MockLifecycleCloud()
+        cloud.repositoryDiscoveryEntries = [MockLifecycleCloud.discoveryEntry(
+            repositoryId: "repository-1",
+            alias: "planloop",
+            remote: "https://github.com/example/planloop",
+            pathHash: repositoryPathHash(rootURL),
+            locationRevision: 1,
+        )]
+        let tokenStore = try Self.boundTokenStore()
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: tokenStore,
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+            heartbeatIntervalNanoseconds: 1_000_000,
+        )
+        service.start(configuration: Self.configuration(roots: [root]))
+        try await waitUntil { service.snapshot.state == .active }
+
+        let freshRoot = RepoRoot(
+            id: root.id,
+            alias: root.alias,
+            path: root.path,
+            normalizedRemoteIdentity: root.normalizedRemoteIdentity,
+            defaultBranch: root.defaultBranch,
+            observedHead: String(repeating: "a", count: 40),
+            observedStatusDigest: String(repeating: "b", count: 64),
+        )
+        let response = try await service.admitInitialGenesis(
+            intent: Self.genesisIntent(repositoryAlias: "planloop", inheritedHead: freshRoot.observedHead!, inheritedStatusDigest: freshRoot.observedStatusDigest!),
+            repositoryRoot: freshRoot,
+        )
+
+        #expect(response.created)
+        #expect(cloud.bindingCount == 1)
+        #expect(cloud.genesisCallCount == 1)
+        #expect(cloud.lastGenesisInput?.expectedAuthorityRevision == 2)
+        #expect(service.currentAuthority?.repositoryId == "repository-1")
+        #expect(service.currentAuthority?.authorityRevision == 3)
+        #expect(service.currentAuthority?.activeGoalRef == "goal/genesis-1")
+        service.stop()
+    }
+
+    @Test
+    func explicitGenesisDoesNotDuplicateAnExistingRepositoryBinding() async throws {
+        let rootURL = try temporaryRepositoryDirectory()
+        defer { try? FileManager.default.removeItem(at: rootURL) }
+        let root = RepoRoot(
+            alias: "planloop",
+            path: rootURL.path,
+            normalizedRemoteIdentity: "https://github.com/example/planloop",
+            defaultBranch: "main",
+        )
+        let cloud = MockLifecycleCloud()
+        cloud.sessionRepositoryId = "repository-1"
+        cloud.repositoryDiscoveryEntries = [MockLifecycleCloud.discoveryEntry(
+            repositoryId: "repository-1",
+            alias: "planloop",
+            remote: "https://github.com/example/planloop",
+            pathHash: repositoryPathHash(rootURL),
+            locationRevision: 1,
+        )]
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: try Self.boundTokenStore(),
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+            heartbeatIntervalNanoseconds: 1_000_000,
+        )
+        service.start(configuration: Self.configuration(roots: [root]))
+        try await waitUntil { service.snapshot.state == .active }
+        let freshRoot = RepoRoot(
+            id: root.id,
+            alias: root.alias,
+            path: root.path,
+            normalizedRemoteIdentity: root.normalizedRemoteIdentity,
+            defaultBranch: root.defaultBranch,
+            observedHead: String(repeating: "a", count: 40),
+            observedStatusDigest: String(repeating: "b", count: 64),
+        )
+
+        _ = try await service.admitInitialGenesis(
+            intent: Self.genesisIntent(repositoryAlias: "planloop", inheritedHead: freshRoot.observedHead!, inheritedStatusDigest: freshRoot.observedStatusDigest!),
+            repositoryRoot: freshRoot,
+        )
+
+        #expect(cloud.bindingCount == 0)
+        #expect(cloud.genesisCallCount == 1)
+        #expect(cloud.lastGenesisInput?.expectedAuthorityRevision == 1)
+        #expect(service.currentAuthority?.authorityRevision == 2)
+        service.stop()
+    }
+
+    @Test
+    func explicitGenesisFailsClosedWhenSessionIsBoundToAnotherRepository() async throws {
+        let rootURL = try temporaryRepositoryDirectory()
+        defer { try? FileManager.default.removeItem(at: rootURL) }
+        let planloop = RepoRoot(
+            alias: "planloop",
+            path: rootURL.path,
+            normalizedRemoteIdentity: "https://github.com/example/planloop",
+            defaultBranch: "main",
+        )
+        let otherURL = try temporaryRepositoryDirectory()
+        defer { try? FileManager.default.removeItem(at: otherURL) }
+        let other = RepoRoot(alias: "other", path: otherURL.path, normalizedRemoteIdentity: "https://github.com/example/other", defaultBranch: "main")
+        let cloud = MockLifecycleCloud()
+        cloud.sessionRepositoryId = "repository-2"
+        cloud.repositoryDiscoveryEntries = [
+            MockLifecycleCloud.discoveryEntry(repositoryId: "repository-1", alias: "planloop", remote: "https://github.com/example/planloop", pathHash: repositoryPathHash(rootURL), locationRevision: 1),
+            MockLifecycleCloud.discoveryEntry(repositoryId: "repository-2", alias: "other", remote: "https://github.com/example/other", pathHash: repositoryPathHash(otherURL), locationRevision: 1),
+        ]
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: try Self.boundTokenStore(),
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+            heartbeatIntervalNanoseconds: 1_000_000,
+        )
+        service.start(configuration: Self.configuration(roots: [planloop, other]))
+        try await waitUntil { service.snapshot.state == .active }
+        let freshRoot = RepoRoot(
+            id: planloop.id,
+            alias: planloop.alias,
+            path: planloop.path,
+            normalizedRemoteIdentity: planloop.normalizedRemoteIdentity,
+            defaultBranch: planloop.defaultBranch,
+            observedHead: String(repeating: "a", count: 40),
+            observedStatusDigest: String(repeating: "b", count: 64),
+        )
+
+        await #expect(throws: DesktopIdentityLifecycleError.responseBindingMismatch) {
+            _ = try await service.admitInitialGenesis(
+                intent: Self.genesisIntent(repositoryAlias: "planloop", inheritedHead: freshRoot.observedHead!, inheritedStatusDigest: freshRoot.observedStatusDigest!),
+                repositoryRoot: freshRoot,
+            )
+        }
+        #expect(cloud.bindingCount == 0)
+        #expect(cloud.genesisCallCount == 0)
+        service.stop()
+    }
+
+    @Test
+    func explicitGenesisRejectsStaleRepositoryBindRevision() async throws {
+        let rootURL = try temporaryRepositoryDirectory()
+        defer { try? FileManager.default.removeItem(at: rootURL) }
+        let root = RepoRoot(alias: "planloop", path: rootURL.path, normalizedRemoteIdentity: "https://github.com/example/planloop", defaultBranch: "main")
+        let cloud = MockLifecycleCloud()
+        cloud.bindingResponseAuthorityRevisionOffset = 2
+        cloud.repositoryDiscoveryEntries = [MockLifecycleCloud.discoveryEntry(repositoryId: "repository-1", alias: "planloop", remote: "https://github.com/example/planloop", pathHash: repositoryPathHash(rootURL), locationRevision: 1)]
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: try Self.boundTokenStore(),
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+            heartbeatIntervalNanoseconds: 1_000_000,
+        )
+        service.start(configuration: Self.configuration(roots: [root]))
+        try await waitUntil { service.snapshot.state == .active }
+        let freshRoot = RepoRoot(id: root.id, alias: root.alias, path: root.path, normalizedRemoteIdentity: root.normalizedRemoteIdentity, defaultBranch: root.defaultBranch, observedHead: String(repeating: "a", count: 40), observedStatusDigest: String(repeating: "b", count: 64))
+
+        await #expect(throws: DesktopIdentityLifecycleError.responseBindingMismatch) {
+            _ = try await service.admitInitialGenesis(
+                intent: Self.genesisIntent(repositoryAlias: "planloop", inheritedHead: freshRoot.observedHead!, inheritedStatusDigest: freshRoot.observedStatusDigest!),
+                repositoryRoot: freshRoot,
+            )
+        }
+        #expect(cloud.bindingCount == 1)
+        #expect(cloud.genesisCallCount == 0)
+        #expect(service.currentAuthority?.repositoryId == nil)
+        service.stop()
+    }
+
+    @Test
+    func explicitGenesisRejectsRepositoryBindScopeMismatch() async throws {
+        let rootURL = try temporaryRepositoryDirectory()
+        defer { try? FileManager.default.removeItem(at: rootURL) }
+        let root = RepoRoot(alias: "planloop", path: rootURL.path, normalizedRemoteIdentity: "https://github.com/example/planloop", defaultBranch: "main")
+        let cloud = MockLifecycleCloud()
+        cloud.bindingResponseWorkspaceIdOverride = "00000000-0000-0000-0000-000000000099"
+        cloud.repositoryDiscoveryEntries = [MockLifecycleCloud.discoveryEntry(repositoryId: "repository-1", alias: "planloop", remote: "https://github.com/example/planloop", pathHash: repositoryPathHash(rootURL), locationRevision: 1)]
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: try Self.boundTokenStore(),
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+            heartbeatIntervalNanoseconds: 1_000_000,
+        )
+        service.start(configuration: Self.configuration(roots: [root]))
+        try await waitUntil { service.snapshot.state == .active }
+        let freshRoot = RepoRoot(id: root.id, alias: root.alias, path: root.path, normalizedRemoteIdentity: root.normalizedRemoteIdentity, defaultBranch: root.defaultBranch, observedHead: String(repeating: "a", count: 40), observedStatusDigest: String(repeating: "b", count: 64))
+
+        await #expect(throws: DesktopIdentityLifecycleError.responseBindingMismatch) {
+            _ = try await service.admitInitialGenesis(
+                intent: Self.genesisIntent(repositoryAlias: "planloop", inheritedHead: freshRoot.observedHead!, inheritedStatusDigest: freshRoot.observedStatusDigest!),
+                repositoryRoot: freshRoot,
+            )
+        }
+        #expect(cloud.bindingCount == 1)
+        #expect(cloud.genesisCallCount == 0)
+        #expect(service.currentAuthority?.repositoryId == nil)
+        service.stop()
     }
 
     private static func providerAdoptionInput() -> InitialProviderGoalAdoptionInput {
@@ -1262,6 +1558,63 @@ struct DesktopIdentityLifecycleServiceTests {
         )
     }
 
+    private static func boundTokenStore() throws -> BoundMemoryOAuthTokenStore {
+        let store = BoundMemoryOAuthTokenStore()
+        store.boundValue = try StoredOAuthCredential(
+            tokens: OAuthTokens(accessToken: "access-token", tokenType: "Bearer", expiresIn: 3600, refreshToken: "refresh-token"),
+            savedAt: Date(),
+            providerBindingId: "provider-binding-01",
+            normalizedIssuer: "https://idp.example",
+            canonicalAudience: "https://api.planloop.example",
+            clientId: "desktop-client",
+            redirectURI: "com.planloop.desktop://oauth/callback",
+            organizationId: Self.configuration().organizationId,
+        )
+        return store
+    }
+
+    private static func genesisIntent(
+        repositoryAlias: String,
+        inheritedHead: String,
+        inheritedStatusDigest: String,
+    ) -> GenesisAdmissionIntent {
+        GenesisAdmissionIntent(
+            messageId: "message-genesis-1",
+            correlationId: "correlation-genesis-1",
+            idempotencyKey: "88888888-8888-4888-8888-888888888888",
+            issuedAt: "2026-09-05T00:00:00.000Z",
+            expiresAt: "2099-09-05T00:00:00.000Z",
+            goalRef: "goal/genesis-1",
+            goalContractPayload: GoalContractPayload(
+                objective: "Create the first Goal",
+                acceptanceCriteria: [GoalAcceptanceCriterion(
+                    criterionId: "criterion-1",
+                    description: "The Genesis chain is active",
+                    required: true,
+                    verification: GoalVerificationContract(
+                        verifierId: "desktop.genesis",
+                        verifierVersion: "1.0.0",
+                        verifierPolicyVersion: "policy-1",
+                        typedParameters: ["scope": .string("workspace")],
+                        expectedResult: ["status": .string("ACTIVE")],
+                    ),
+                )],
+                constraints: ["readonly-source-evidence"],
+                nonGoals: ["provider-adoption"],
+                stopConditions: ["authority-mismatch"],
+                verificationPolicy: ["mode": .string("strict")],
+            ),
+            contractSchemaVersion: 1,
+            repositoryClaim: GenesisAdmissionRepositoryClaim(
+                repositoryAlias: repositoryAlias,
+                canonicalRemoteIdentity: "https://github.com/example/planloop",
+                branch: "main",
+                inheritedHead: inheritedHead,
+                inheritedStatusDigest: inheritedStatusDigest,
+            ),
+        )
+    }
+
     private static func discoveryResponse(now: Date) -> DeviceRepositoryDiscoveryResponse {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -1274,7 +1627,7 @@ struct DesktopIdentityLifecycleServiceTests {
             displayName: "PlanLoop",
             normalizedRemoteIdentity: "https://github.com/example/planloop",
             defaultBranch: "main",
-            location: DeviceRepositoryDiscoveryLocation(workspaceId: Self.configuration().workspaceId, deviceId: FixedLifecycleIdentity.device, canonicalRepoPathHash: String(repeating: "b", count: 64), locationRevision: 1),
+            location: DeviceRepositoryDiscoveryLocation(workspaceId: Self.configuration().workspaceId, deviceId: FixedLifecycleIdentity.device, deviceRepositoryLocationId: "00000000-0000-4000-8000-000000000005", deviceRepositoryObservedAt: "2026-08-09T00:00:00.000Z", canonicalRepoPathHash: String(repeating: "b", count: 64), locationRevision: 1),
         )
         let unsigned = DeviceRepositoryDiscoveryProjection(projectionVersion: 1, workspaceId: Self.configuration().workspaceId, deviceId: FixedLifecycleIdentity.device, membershipId: Self.configuration().membershipId, registryRevision: 1, projectionDigest: "", issuedAt: issuedAt, expiresAt: expiresAt, repositories: [entry])
         let digest = DesktopRepositoryDiscoveryValidator.projectionDigest(unsigned)
@@ -1319,7 +1672,7 @@ struct DesktopIdentityLifecycleServiceTests {
     }
 }
 
-private final class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI, DesktopRepoDiscoveryCloudAPI, @unchecked Sendable {
+private final class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI, DesktopRepoDiscoveryCloudAPI, DesktopRepositoryBindingCloudAPI, DesktopGenesisAdmissionCloudAPI, @unchecked Sendable {
     struct DeclarationCall: Equatable {
         let repositoryId: String?
         let canonicalAlias: String
@@ -1364,6 +1717,13 @@ private final class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseClo
     var declarationError: Error?
     var repositoryRegistryRevision = 1
     var repositoryDiscoveryEntries: [DeviceRepositoryDiscoveryEntry] = []
+    var genesisCallCount = 0
+    var lastGenesisInput: InitialGenesisAdmissionInput?
+    var genesisError: Error?
+    var bindingResponseAuthorityRevisionOffset = 1
+    var bindingResponseLocationRevisionOverride: Int?
+    var bindingResponseRegistryRevisionOverride: Int?
+    var bindingResponseWorkspaceIdOverride: String?
 
     static func discoveryEntry(
         repositoryId: String,
@@ -1382,6 +1742,8 @@ private final class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseClo
             location: DeviceRepositoryDiscoveryLocation(
                 workspaceId: "00000000-0000-0000-0000-000000000002",
                 deviceId: Self.device,
+                deviceRepositoryLocationId: "00000000-0000-4000-8000-000000000005",
+                deviceRepositoryObservedAt: "2026-08-09T00:00:00.000Z",
                 canonicalRepoPathHash: pathHash,
                 locationRevision: locationRevision,
             ),
@@ -1512,6 +1874,8 @@ private final class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseClo
             displayName: displayName,
             normalizedRemoteIdentity: normalizedRemoteIdentity,
             defaultBranch: defaultBranch,
+            deviceRepositoryLocationId: entry.location.deviceRepositoryLocationId,
+            deviceRepositoryObservedAt: entry.location.deviceRepositoryObservedAt,
             canonicalRepoPathHash: canonicalRepoPathHash,
             locationRevision: locationRevision,
             registryRevision: repositoryRegistryRevision,
@@ -1572,17 +1936,47 @@ private final class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseClo
         return DeviceRepositoryBindingResponse(
             authorityVersion: 1,
             authorityKind: "REPOSITORY_BINDING",
-            bindingId: "binding-1",
-            workspaceId: input.workspaceId,
+            bindingId: "00000000-0000-4000-8000-000000000010",
+            workspaceId: bindingResponseWorkspaceIdOverride ?? input.workspaceId,
             membershipId: input.membershipId,
             deviceId: input.deviceId,
             repositoryId: input.repositoryId,
             canonicalAlias: repository.canonicalAlias,
-            locationRevision: repository.location.locationRevision,
-            registryRevision: repositoryRegistryRevision,
-            authorityRevision: input.expectedAuthorityRevision + 1,
+            locationRevision: bindingResponseLocationRevisionOverride ?? repository.location.locationRevision,
+            registryRevision: bindingResponseRegistryRevisionOverride ?? repositoryRegistryRevision,
+            authorityRevision: input.expectedAuthorityRevision + bindingResponseAuthorityRevisionOffset,
             issuedAt: "2026-08-09T00:00:00.000Z",
             expiresAt: "2099-08-09T00:10:00.000Z",
+        )
+    }
+
+    func admitInitialGenesis(accessToken: String, input: InitialGenesisAdmissionInput) async throws -> GenesisAdmissionResponse {
+        genesisCallCount += 1
+        lastGenesisInput = input
+        if let genesisError { throw genesisError }
+        let object: [String: Any] = [
+            "created": true,
+            "genesisId": "00000000-0000-4000-8000-000000000011",
+            "guardId": "00000000-0000-4000-8000-000000000012",
+            "operationId": input.operationId,
+            "organizationId": input.organizationId,
+            "workspaceId": input.workspaceId,
+            "repositoryId": input.repositoryId,
+            "actorUserId": "00000000-0000-4000-8000-000000000013",
+            "status": "ACTIVE",
+            "goalId": "00000000-0000-4000-8000-000000000014",
+            "goalVersionId": "00000000-0000-4000-8000-000000000015",
+            "goalVersion": 1,
+            "goalRepoBindingId": "00000000-0000-4000-8000-000000000016",
+            "authorityRevision": input.expectedAuthorityRevision + 1,
+            "requestDigest": String(repeating: "0", count: 64),
+            "resultDigest": String(repeating: "1", count: 64),
+            "auditDigest": String(repeating: "2", count: 64),
+            "createdAt": "2026-09-05T00:00:02.000Z",
+        ]
+        return try JSONDecoder().decode(
+            GenesisAdmissionResponse.self,
+            from: JSONSerialization.data(withJSONObject: object),
         )
     }
 

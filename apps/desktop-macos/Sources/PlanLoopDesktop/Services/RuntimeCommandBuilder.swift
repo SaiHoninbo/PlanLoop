@@ -49,6 +49,7 @@ struct RuntimeEnvironmentBuilder {
         runtimeDirectory: URL,
         ripgrepURL: URL,
         requireRepositoryProvenance: Bool = false,
+        readbackTraceURL: URL? = nil,
     ) -> [String: String] {
         var environment = [
             "PATH": runtimeDirectory.path,
@@ -56,6 +57,9 @@ struct RuntimeEnvironmentBuilder {
         ]
         if requireRepositoryProvenance {
             environment["MCP_REQUIRE_REPO_PROVENANCE"] = "true"
+        }
+        if let readbackTraceURL, readbackTraceURL.path.hasPrefix("/") {
+            environment["PLANLOOP_MCP_TRACE_PATH"] = readbackTraceURL.path
         }
         return environment
     }

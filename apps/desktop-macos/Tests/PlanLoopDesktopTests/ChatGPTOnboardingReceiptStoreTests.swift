@@ -23,6 +23,23 @@ struct ChatGPTOnboardingReceiptStoreTests {
     }
 
     @Test
+    func authenticatedReadbackReceiptUsesDedicatedSource() throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let fileURL = directory.appendingPathComponent("receipt.json")
+        let store = ChatGPTOnboardingReceiptStore(fileURL: fileURL)
+
+        let saved = try store.saveAuthenticatedReadback(
+            endpoint: "https://mcp.example.test/mcp",
+            acknowledgedAt: Date(timeIntervalSince1970: 1_700_000_001),
+        )
+        let loaded = ChatGPTOnboardingReceiptStore(fileURL: fileURL).load()
+
+        #expect(loaded == saved)
+        #expect(saved.source == ChatGPTOnboardingReceipt.authenticatedReadbackSource)
+    }
+
+    @Test
     func malformedReceiptFailsClosedAndIsPreservedByContentDigest() throws {
         let directory = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }

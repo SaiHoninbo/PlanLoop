@@ -289,6 +289,8 @@ struct DeviceRepositoryDeclarationResponse: Decodable {
     let displayName: String
     let normalizedRemoteIdentity: String
     let defaultBranch: String
+    let deviceRepositoryLocationId: String
+    let deviceRepositoryObservedAt: String
     let canonicalRepoPathHash: String
     let locationRevision: Int
     let registryRevision: Int
@@ -311,22 +313,35 @@ func rejectUnknownDiscoveryKeys(_ decoder: Decoder, allowed: Set<String>) throws
 struct DeviceRepositoryDiscoveryLocation: Decodable {
     let workspaceId: String
     let deviceId: String
+    let deviceRepositoryLocationId: String
+    let deviceRepositoryObservedAt: String
     let canonicalRepoPathHash: String
     let locationRevision: Int
 
-    init(workspaceId: String, deviceId: String, canonicalRepoPathHash: String, locationRevision: Int) {
+    init(
+        workspaceId: String,
+        deviceId: String,
+        deviceRepositoryLocationId: String,
+        deviceRepositoryObservedAt: String,
+        canonicalRepoPathHash: String,
+        locationRevision: Int,
+    ) {
         self.workspaceId = workspaceId
         self.deviceId = deviceId
+        self.deviceRepositoryLocationId = deviceRepositoryLocationId
+        self.deviceRepositoryObservedAt = deviceRepositoryObservedAt
         self.canonicalRepoPathHash = canonicalRepoPathHash
         self.locationRevision = locationRevision
     }
 
-    private enum CodingKeys: String, CodingKey, CaseIterable { case workspaceId, deviceId, canonicalRepoPathHash, locationRevision }
+    private enum CodingKeys: String, CodingKey, CaseIterable { case workspaceId, deviceId, deviceRepositoryLocationId, deviceRepositoryObservedAt, canonicalRepoPathHash, locationRevision }
     init(from decoder: Decoder) throws {
         try rejectUnknownDiscoveryKeys(decoder, allowed: Set(CodingKeys.allCases.map(\.rawValue)))
         let value = try decoder.container(keyedBy: CodingKeys.self)
         workspaceId = try value.decode(String.self, forKey: .workspaceId)
         deviceId = try value.decode(String.self, forKey: .deviceId)
+        deviceRepositoryLocationId = try value.decode(String.self, forKey: .deviceRepositoryLocationId)
+        deviceRepositoryObservedAt = try value.decode(String.self, forKey: .deviceRepositoryObservedAt)
         canonicalRepoPathHash = try value.decode(String.self, forKey: .canonicalRepoPathHash)
         locationRevision = try value.decode(Int.self, forKey: .locationRevision)
     }
@@ -481,6 +496,60 @@ struct DeviceRepositoryBindingResponse: Decodable {
     let authorityRevision: Int
     let issuedAt: String
     let expiresAt: String
+
+    init(
+        authorityVersion: Int,
+        authorityKind: String,
+        bindingId: String,
+        workspaceId: String,
+        membershipId: String,
+        deviceId: String,
+        repositoryId: String,
+        canonicalAlias: String,
+        locationRevision: Int,
+        registryRevision: Int,
+        authorityRevision: Int,
+        issuedAt: String,
+        expiresAt: String,
+    ) {
+        self.authorityVersion = authorityVersion
+        self.authorityKind = authorityKind
+        self.bindingId = bindingId
+        self.workspaceId = workspaceId
+        self.membershipId = membershipId
+        self.deviceId = deviceId
+        self.repositoryId = repositoryId
+        self.canonicalAlias = canonicalAlias
+        self.locationRevision = locationRevision
+        self.registryRevision = registryRevision
+        self.authorityRevision = authorityRevision
+        self.issuedAt = issuedAt
+        self.expiresAt = expiresAt
+    }
+
+    private enum CodingKeys: String, CodingKey, CaseIterable {
+        case authorityVersion, authorityKind, bindingId, workspaceId, membershipId, deviceId,
+             repositoryId, canonicalAlias, locationRevision, registryRevision, authorityRevision,
+             issuedAt, expiresAt
+    }
+
+    init(from decoder: Decoder) throws {
+        try rejectUnknownDiscoveryKeys(decoder, allowed: Set(CodingKeys.allCases.map(\.rawValue)))
+        let value = try decoder.container(keyedBy: CodingKeys.self)
+        authorityVersion = try value.decode(Int.self, forKey: .authorityVersion)
+        authorityKind = try value.decode(String.self, forKey: .authorityKind)
+        bindingId = try value.decode(String.self, forKey: .bindingId)
+        workspaceId = try value.decode(String.self, forKey: .workspaceId)
+        membershipId = try value.decode(String.self, forKey: .membershipId)
+        deviceId = try value.decode(String.self, forKey: .deviceId)
+        repositoryId = try value.decode(String.self, forKey: .repositoryId)
+        canonicalAlias = try value.decode(String.self, forKey: .canonicalAlias)
+        locationRevision = try value.decode(Int.self, forKey: .locationRevision)
+        registryRevision = try value.decode(Int.self, forKey: .registryRevision)
+        authorityRevision = try value.decode(Int.self, forKey: .authorityRevision)
+        issuedAt = try value.decode(String.self, forKey: .issuedAt)
+        expiresAt = try value.decode(String.self, forKey: .expiresAt)
+    }
 }
 
 enum CloudDeviceClientError: LocalizedError {
@@ -861,7 +930,34 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, @unchecked Se
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONEncoder().encode(input)
-        return try await execute(request, operation: .repositoryBinding)
+        let response: DeviceRepositoryBindingResponse = try await execute(request, operation: .repositoryBinding)
+        guard validateRepositoryBindingResponse(response, input: input) else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        return response
+    }
+
+    private func validateRepositoryBindingResponse(
+        _ response: DeviceRepositoryBindingResponse,
+        input: RepositoryBindingBody,
+    ) -> Bool {
+        guard response.authorityVersion == 1,
+              response.authorityKind == "REPOSITORY_BINDING",
+              UUID(uuidString: response.bindingId) != nil,
+              response.workspaceId == input.workspaceId,
+              response.membershipId == input.membershipId,
+              response.deviceId == input.deviceId,
+              response.repositoryId == input.repositoryId,
+              !response.canonicalAlias.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              response.locationRevision == input.expectedLocationRevision,
+              response.registryRevision == input.expectedRegistryRevision,
+              response.authorityRevision == input.expectedAuthorityRevision + 1,
+              let issuedAt = parseGenesisTimestamp(response.issuedAt),
+              let expiresAt = parseGenesisTimestamp(response.expiresAt),
+              expiresAt > issuedAt else {
+            return false
+        }
+        return true
     }
 
     /// Explicitly performs the bounded Genesis placeholder -> provider Goal
@@ -1140,13 +1236,19 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, @unchecked Se
         input: InitialGenesisAdmissionInput,
         expectedRequestDigest: String,
     ) -> Bool {
-        let identifiers = [response.genesisId, response.guardId, response.operationId, response.organizationId, response.workspaceId, response.repositoryId, response.actorUserId]
+        let identifiers = [
+            response.genesisId, response.guardId, response.operationId, response.organizationId,
+            response.workspaceId, response.repositoryId, response.actorUserId,
+            response.goalId, response.goalVersionId, response.goalRepoBindingId,
+        ]
         let digests = [response.requestDigest, response.resultDigest, response.auditDigest]
         return response.status == "ACTIVE" &&
             response.operationId == input.operationId &&
             response.organizationId == input.organizationId &&
             response.workspaceId == input.workspaceId &&
             response.repositoryId == input.repositoryId &&
+            response.goalVersion == 1 &&
+            response.authorityRevision == input.expectedAuthorityRevision + 1 &&
             response.requestDigest == expectedRequestDigest &&
             identifiers.allSatisfy { UUID(uuidString: $0) != nil } &&
             digests.allSatisfy { $0.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil } &&

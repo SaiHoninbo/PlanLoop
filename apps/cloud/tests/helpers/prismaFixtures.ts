@@ -88,6 +88,8 @@ export async function cleanupPrismaFixture(prisma: PrismaClient, fixture: Prisma
     await tx.controlSession.deleteMany({ where: { organizationId: fixture.organizationId } });
     await tx.membershipRepositoryAssignment.deleteMany({ where: { organizationId: fixture.organizationId } });
     await tx.logicalRepository.deleteMany({ where: { organizationId: fixture.organizationId } });
+    await tx.projectCard.deleteMany({ where: { organizationId: fixture.organizationId } });
+    await tx.project.deleteMany({ where: { organizationId: fixture.organizationId } });
     await tx.auditEvent.deleteMany({ where: { organizationId: fixture.organizationId } });
     await tx.deviceEnrollment.deleteMany({ where: { challenge: { organizationId: fixture.organizationId } } });
     await tx.heartbeat.deleteMany({ where: { organizationId: fixture.organizationId } });

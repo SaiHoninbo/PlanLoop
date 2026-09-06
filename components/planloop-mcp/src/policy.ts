@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { Minimatch } from "minimatch";
-import type { ControlAuthoritySnapshot } from "@planloop/shared-contracts";
+import type { AuthoritativeGoalRepoBindingReadback, ControlAuthoritySnapshot } from "@planloop/shared-contracts";
 import type { AppConfig } from "./config.js";
 import { loadDeviceRepoMappings } from "./deviceRepoMappings.js";
 import { computeMappingFingerprint, loadLocalRootApprovals } from "./localRootApprovals.js";
@@ -81,6 +81,7 @@ export interface PolicyContext {
   rootByAlias: Map<string, RootPolicyContext>;
   searchEngine: SearchEngine;
   authority?: ControlAuthoritySnapshot;
+  authoritativeGoalReadback?: AuthoritativeGoalRepoBindingReadback;
   repositoryAlias?: string;
   discoveryExchange?: WorkspaceRepoDiscoveryExchange;
   projectTargets?: ProjectTargetsFileV1;
@@ -501,6 +502,10 @@ async function resolvePathWithinRoot(
   }
 
   ensureInsideRoot(rootContext.rootRealPath, realPath);
+  const realRelativePath = path.relative(rootContext.rootRealPath, realPath).replaceAll(path.sep, "/") || ".";
+  if (realRelativePath !== "." && isDenied(realRelativePath, context.denyMatchers)) {
+    throw new PolicyError("deny_pattern", `Access denied for path: ${normalized}`);
+  }
 
   return {
     alias: rootContext.alias,

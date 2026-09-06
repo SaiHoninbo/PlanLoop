@@ -107,8 +107,37 @@ export async function declareRepositoryForDevice(prisma: PrismaClient, input: De
     }
     const updatedWorkspace = await tx.workspace.update({ where: { id: input.workspaceId }, data: { registryRevision: { increment: 1 } } });
     await tx.auditEvent.create({ data: { organizationId: input.organizationId, actorUserId: input.actorUserId, action: "DEVICE_REPOSITORY_DECLARED", resourceType: "DEVICE_REPOSITORY_LOCATION", resourceId: location.id, metadata: { repositoryId: repository.id, deviceId: input.deviceId, locationRevision: location.locationRevision, registryRevision: updatedWorkspace.registryRevision, capabilitiesRevoked: sessions.length > 0 } } });
-    return { workspaceId: input.workspaceId, membershipId: input.membershipId, deviceId: input.deviceId, logicalRepositoryId: repository.id, canonicalAlias, synonyms, displayName: repository.displayName, normalizedRemoteIdentity: repository.normalizedRemoteIdentity ?? remote, defaultBranch: repository.defaultBranch ?? defaultBranch, canonicalRepoPathHash: location.canonicalRepoPathHash, locationRevision: location.locationRevision, registryRevision: updatedWorkspace.registryRevision };
+    return { workspaceId: input.workspaceId, membershipId: input.membershipId, deviceId: input.deviceId, logicalRepositoryId: repository.id, canonicalAlias, synonyms, displayName: repository.displayName, normalizedRemoteIdentity: repository.normalizedRemoteIdentity ?? remote, defaultBranch: repository.defaultBranch ?? defaultBranch, deviceRepositoryLocationId: location.id, deviceRepositoryObservedAt: location.observedAt.toISOString(), canonicalRepoPathHash: location.canonicalRepoPathHash, locationRevision: location.locationRevision, registryRevision: updatedWorkspace.registryRevision };
   });
+}
+
+/**
+ * Projects one persisted DeviceRepositoryLocation row into the strict
+ * discovery contract. Keeping this as a pure projection makes it impossible
+ * for the discovery route to accidentally omit the stable location identity
+ * or its observation timestamp.
+ */
+export function projectDeclaredRepositoryLocation(row: any, registryRevision: number): DeclaredRepositoryLocation {
+  const canonical = row.repository.repositoryAliases.find((a: any) => a.kind === "CANONICAL");
+  if (!canonical || !row.repository.normalizedRemoteIdentity || !row.repository.defaultBranch) {
+    throw new CloudDomainError("REGISTRY_PROJECTION_INVALID_OR_EQUIVALENT", "declared repository identity is incomplete", 409);
+  }
+  return {
+    workspaceId: row.workspaceId,
+    membershipId: row.membershipId,
+    deviceId: row.deviceId,
+    logicalRepositoryId: row.repositoryId,
+    canonicalAlias: canonical.alias,
+    synonyms: row.repository.repositoryAliases.filter((a: any) => a.kind === "SYNONYM").map((a: any) => a.alias),
+    displayName: row.repository.displayName,
+    normalizedRemoteIdentity: row.repository.normalizedRemoteIdentity,
+    defaultBranch: row.repository.defaultBranch,
+    deviceRepositoryLocationId: row.id,
+    deviceRepositoryObservedAt: new Date(row.observedAt).toISOString(),
+    canonicalRepoPathHash: row.canonicalRepoPathHash,
+    locationRevision: row.locationRevision,
+    registryRevision,
+  };
 }
 
 export async function listDeclaredRepositories(prisma: PrismaClient, input: { workspaceId: string; membershipId: string; deviceId: string; now?: number }): Promise<{ registryRevision: number; repositories: readonly DeclaredRepositoryLocation[] }> {
@@ -121,7 +150,7 @@ export async function listDeclaredRepositories(prisma: PrismaClient, input: { wo
     const membership = await db.membership.findUnique({ where: { id_workspaceId: { id: input.membershipId, workspaceId: input.workspaceId } } });
     if (!membership || membership.status !== "ACTIVE" || !device.workspace.active || !device.workspace.organization.active) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active membership is required", 403);
     const rows = await db.deviceRepositoryLocation.findMany({ where: { workspaceId: input.workspaceId, membershipId: input.membershipId, deviceId: input.deviceId, repository: { status: "ACTIVE" } }, include: { repository: { include: { repositoryAliases: { orderBy: [{ kind: "asc" }, { normalizedAlias: "asc" }] } } } }, orderBy: [{ repositoryId: "asc" }] });
-    return { registryRevision: device.workspace.registryRevision, repositories: rows.map((row: any) => { const canonical = row.repository.repositoryAliases.find((a: any) => a.kind === "CANONICAL"); if (!canonical || !row.repository.normalizedRemoteIdentity || !row.repository.defaultBranch) throw new CloudDomainError("REGISTRY_PROJECTION_INVALID_OR_EQUIVALENT", "declared repository identity is incomplete", 409); return { workspaceId: row.workspaceId, membershipId: row.membershipId, deviceId: row.deviceId, logicalRepositoryId: row.repositoryId, canonicalAlias: canonical.alias, synonyms: row.repository.repositoryAliases.filter((a: any) => a.kind === "SYNONYM").map((a: any) => a.alias), displayName: row.repository.displayName, normalizedRemoteIdentity: row.repository.normalizedRemoteIdentity, defaultBranch: row.repository.defaultBranch, canonicalRepoPathHash: row.canonicalRepoPathHash, locationRevision: row.locationRevision, registryRevision: device.workspace.registryRevision }; }) };
+    return { registryRevision: device.workspace.registryRevision, repositories: rows.map((row: any) => projectDeclaredRepositoryLocation(row, device.workspace.registryRevision)) };
   });
 }
 

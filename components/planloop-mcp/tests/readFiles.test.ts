@@ -114,6 +114,27 @@ test("read_files returns ordered partial item results and enforces batch size", 
   });
 });
 
+test("read_file and read_files deny symlinks whose resolved target matches a secret pattern", async t => {
+  await withRoot(async root => {
+    await fs.writeFile(path.join(root, ".env"), "TOPSECRET\n", "utf8");
+    try {
+      await fs.symlink(path.join(root, ".env"), path.join(root, "public.txt"));
+    } catch (error) {
+      t.skip(`Symlink creation unavailable: ${String(error)}`);
+      return;
+    }
+    const context = await createPolicyContext(parseConfig(["--root", root]));
+    const readFile = capture(registerReadFileTool, context);
+    const readFiles = capture(registerReadFilesTool, context);
+    const one = await readFile({ relative_path: "public.txt" });
+    assert.equal(one.structuredContent.errors[0]?.code, "deny_pattern");
+    assert.equal(one.structuredContent.data.content, "");
+    const batch = await readFiles({ requests: [{ relative_path: "public.txt" }] });
+    assert.equal(batch.structuredContent.data.items[0].errors[0]?.code, "deny_pattern");
+    assert.equal(batch.structuredContent.data.items[0].content, "");
+  });
+});
+
 test("read_files aggregate output is bounded and per-item hard limit is fail-closed", async () => {
   await withRoot(async root => {
     const large = "x".repeat(16 * 1024);

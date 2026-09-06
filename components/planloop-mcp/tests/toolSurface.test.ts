@@ -1,6 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { canonicalizeToolDescriptor, fingerprintToolSurface, FROZEN_TOOL_NAMES } from "../src/toolSurface.js";
+import {
+  applyReadonlyToolContract,
+  buildToolSurfaceStatusReadback,
+  canonicalizeToolDescriptor,
+  fingerprintToolSurface,
+  FROZEN_TOOL_NAMES,
+  HUMAN_TOOL_TITLES,
+  HUMAN_TOOL_SURFACE_METADATA_ALGORITHM,
+} from "../src/toolSurface.js";
+import { PM_INTERACTIVE_SURFACE_URI } from "../src/apps/pmInteractiveSurface.js";
 
 test("tool surface canonicalization is order independent and recursive", () => {
   const first = fingerprintToolSurface({ result: { tools: [
@@ -20,13 +29,13 @@ test("reserved descriptor keys fail closed", () => {
   assert.throws(() => canonicalizeToolDescriptor({ name: "x", constructor: "bad" }));
 });
 
-test("frozen surface names remain exactly seventeen", () => {
-  assert.equal(FROZEN_TOOL_NAMES.length, 17);
-  assert.equal(new Set(FROZEN_TOOL_NAMES).size, 17);
+test("frozen surface names remain unique and versioned", () => {
+  assert.equal(FROZEN_TOOL_NAMES.length, 18);
+  assert.equal(new Set(FROZEN_TOOL_NAMES).size, 18);
 });
 
-test("a seventeen-tool payload must use the frozen names", () => {
-  const tools = Array.from({ length: 17 }, (_, index) => ({ name: `fake_${index}` }));
+test("an eighteen-tool payload must use the frozen names", () => {
+  const tools = Array.from({ length: 18 }, (_, index) => ({ name: `fake_${index}` }));
   assert.throws(() => fingerprintToolSurface({ tools }));
 });
 
@@ -45,7 +54,48 @@ test("identical tool names with different schemas do not pass descriptor parity"
   assert.notEqual(legacy.perToolDigest.read_file, modern.perToolDigest.read_file);
 });
 
+test("bounded UI metadata changes the descriptor fingerprint while unrelated metadata is ignored", () => {
+  const plain = fingerprintToolSurface({ tools: [{ name: "read_file" }] });
+  const bound = fingerprintToolSurface({ tools: [{ name: "read_file", _meta: { ui: { resourceUri: PM_INTERACTIVE_SURFACE_URI } } }] });
+  const wrongResource = fingerprintToolSurface({ tools: [{ name: "read_file", _meta: { ui: { resourceUri: "ui://other/surface.html" }, arbitrary: "ignored" } }] });
+  const wrongOutputTemplate = fingerprintToolSurface({ tools: [{ name: "read_file", _meta: { "openai/outputTemplate": "ui://other/surface.html" } }] });
+  assert.notEqual(bound.digest, plain.digest);
+  assert.notEqual(bound.perToolDigest.read_file, plain.perToolDigest.read_file);
+  assert.equal(wrongResource.digest, plain.digest);
+  assert.equal(wrongOutputTemplate.digest, plain.digest);
+});
+
 test("duplicate and missing tool names fail closed", () => {
   assert.throws(() => fingerprintToolSurface({ tools: [{ name: "read_file" }, { name: "read_file" }] }), /duplicate tool name/);
   assert.throws(() => fingerprintToolSurface({ tools: [{ description: "missing name" }] }), /missing a name/);
+});
+
+test("human-readable metadata retains the frozen tool keyset", () => {
+  assert.deepEqual(Object.keys(HUMAN_TOOL_TITLES).sort(), [...FROZEN_TOOL_NAMES]);
+  assert.equal(HUMAN_TOOL_SURFACE_METADATA_ALGORITHM, "PLANLOOP_MCP_HUMAN_TOOL_SURFACE_METADATA_V1");
+  for (const title of Object.values(HUMAN_TOOL_TITLES)) {
+    assert.ok(title.length > 0 && title.length <= 96);
+  }
+});
+
+test("status readback derives a bounded descriptor and human metadata fingerprint", () => {
+  const server = {
+    _registeredTools: Object.fromEntries(FROZEN_TOOL_NAMES.map(name => [name, {
+      description: "Read-only test tool.",
+      inputSchema: {},
+    }])),
+  };
+  applyReadonlyToolContract(server);
+  const readback = buildToolSurfaceStatusReadback(server);
+  assert.equal(readback.descriptor_fingerprint.tool_count, 18);
+  assert.deepEqual(readback.descriptor_fingerprint.tool_names, FROZEN_TOOL_NAMES);
+  assert.match(readback.descriptor_fingerprint.digest, /^[a-f0-9]{64}$/);
+  assert.match(readback.human_metadata_fingerprint.digest, /^[a-f0-9]{64}$/);
+  assert.equal(readback.tools.length, 18);
+  assert.deepEqual(readback.readonly_annotations, {
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  });
 });

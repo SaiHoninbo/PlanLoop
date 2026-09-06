@@ -8,6 +8,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
+import type { ControlAuthoritySnapshot } from "@planloop/shared-contracts";
 import { LEGACY_LOCAL_PORT, MANAGED_RUNTIME_PORT, parseConfig, type AppConfig } from "./config.js";
 import {
   buildSafeDeviceRepoMappingsOverview,
@@ -20,7 +21,7 @@ import {
   parseCloudflareAccessAssertion,
   type McpTraceChannel,
 } from "./controlledAuthority.js";
-import { HttpControlPlaneClient, type ControlPlaneClient } from "./controlPlaneClient.js";
+import { HttpControlPlaneClient, type ControlPlaneClient, type McpTraceContext } from "./controlPlaneClient.js";
 import {
   buildHealthPayload,
   buildStatusPayload,
@@ -43,6 +44,11 @@ import { registerReviewSkillsTools } from "./tools/reviewSkills.js";
 import { registerSearchTextTool } from "./tools/searchText.js";
 import { registerRepositorySelectionTools } from "./tools/repositorySelection.js";
 import { registerPlanloopSemanticTools } from "./tools/planloopSemantic.js";
+import { registerPmInteractiveSurface } from "./apps/pmInteractiveSurface.js";
+import { registerGenesisAdmissionHandoff } from "./apps/genesisAdmissionHandoff.js";
+import { registerGenesisAdmissionIntentTool } from "./tools/genesisAdmissionIntent.js";
+import { buildProjectsMcpServer, parseProjectsBearer, PROJECTS_MCP_PATH } from "./projects/projectsMcp.js";
+import { ProjectsCloudClient, ProjectsCloudError } from "./projects/projectsCloudClient.js";
 import { createLegacyProtocolAdapter } from "./protocolAdapter.js";
 import {
   createModernProtocolHandler,
@@ -52,7 +58,12 @@ import {
   writeProtocolVersionHeaderError,
   writeModernRuntimeDisabled,
 } from "./modernProtocolAdapter.js";
-import { applyReadonlyToolContract, FROZEN_TOOL_NAMES } from "./toolSurface.js";
+import {
+  applyReadonlyToolContract,
+  buildToolSurfaceStatusReadback,
+  FROZEN_TOOL_NAMES,
+  type ToolSurfaceStatusReadback,
+} from "./toolSurface.js";
 
 const LOCALHOST_CONSOLE_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
 const REPOSITORY_ALIAS_HEADER = "x-planloop-repository-alias";
@@ -96,6 +107,51 @@ function extractToolCallTraceContext(body: unknown): { callId?: string; toolName
     ? rawName
     : undefined;
   return { callId, toolName };
+}
+
+type RequestPolicyContext = Awaited<ReturnType<typeof createPolicyContext>>;
+
+/**
+ * Attach a verified Cloud Goal/repository binding only to the current semantic
+ * request.  The capability and readback never enter persistent policy state;
+ * failures deliberately leave the semantic provider in its conservative
+ * NOT_MATERIALIZED / NOT_PROVEN state.
+ */
+async function attachAuthoritativeGoalReadback(
+  context: RequestPolicyContext,
+  controlPlaneClient: ControlPlaneClient,
+  capabilityToken: string,
+  authority: ControlAuthoritySnapshot,
+  toolName: string | undefined,
+  traceContext: McpTraceContext,
+): Promise<RequestPolicyContext> {
+  if (toolName !== "planloop_goal_state_get") return context;
+  try {
+    const readback = await controlPlaneClient.getAuthoritativeGoalRepoBindingReadback(
+      capabilityToken,
+      authority.sessionId,
+      traceContext,
+    );
+    // Cloud validates these identities before issuing the response. Keep the
+    // same request-local guard here so a mismatched response can never be
+    // projected even if a dependency is replaced or a transport is faulty.
+    if (
+      readback.binding.sessionId !== authority.sessionId ||
+      readback.binding.workspaceId !== authority.workspaceId ||
+      readback.binding.repositoryId !== authority.repositoryId ||
+      readback.binding.authorityRevision !== authority.authorityRevision ||
+      readback.binding.legacyActiveGoalRef !== authority.activeGoalRef
+    ) {
+      throw new ControlledAuthorityError("CAPABILITY_STALE", "Authoritative Goal readback does not match the verified capability.", 401);
+    }
+    return { ...context, authoritativeGoalReadback: readback };
+  } catch (error) {
+    // A missing, stale, rejected, malformed, or unavailable Cloud binding is
+    // not a reason to fail the readonly semantic request.  Without a valid
+    // request-scoped readback the provider must remain non-authoritative.
+    if (error instanceof ControlledAuthorityError) return context;
+    throw error;
+  }
 }
 
 function isRepositoryDiscoveryRequest(body: unknown): boolean {
@@ -177,8 +233,9 @@ function renderMappingDetails(overview: Awaited<ReturnType<typeof buildSafeDevic
 
 async function renderReadonlyConsole(
   policyContext: Awaited<ReturnType<typeof createPolicyContext>>,
+  toolSurface: ToolSurfaceStatusReadback,
 ): Promise<string> {
-  const status = buildStatusPayload(policyContext);
+  const status = buildStatusPayload(policyContext, toolSurface);
   const deviceRepoMappings = await buildSafeDeviceRepoMappingsOverview(
     policyContext.config.deviceRepoMappingsFile,
   );
@@ -223,6 +280,13 @@ async function renderReadonlyConsole(
     ["Realpath resolved", String(status.audit.root_realpath_resolved)],
     ["Deny pattern count", String(status.audit.deny_pattern_count)],
   ];
+  const toolSurfaceItems = [
+    ["Algorithm", status.tool_surface.descriptor_fingerprint.algorithm],
+    ["Descriptor digest", status.tool_surface.descriptor_fingerprint.digest],
+    ["Tool count", String(status.tool_surface.descriptor_fingerprint.tool_count)],
+    ["Readonly annotations", "read-only / non-destructive / idempotent / closed-world"],
+    ["Project targets", status.runtime_diagnosis.project_targets_state],
+  ];
   const modePillMarkup = modePills
     .map(item => `<li>${escapeHtml(item)}</li>`)
     .join("");
@@ -232,6 +296,11 @@ async function renderReadonlyConsole(
     })
     .join("\n");
   const telemetryList = telemetryItems
+    .map(([label, value]) => {
+      return `<li><strong>${escapeHtml(label)}:</strong> ${escapeHtml(value)}</li>`;
+    })
+    .join("");
+  const toolSurfaceList = toolSurfaceItems
     .map(([label, value]) => {
       return `<li><strong>${escapeHtml(label)}:</strong> ${escapeHtml(value)}</li>`;
     })
@@ -318,6 +387,9 @@ async function renderReadonlyConsole(
     '          <aside class="detail-panel">',
     "            <h3>Transport and Limits</h3>",
     `            <ul>${telemetryList}</ul>`,
+    "            <h3>Tool Surface</h3>",
+    "            <p>Human-readable guidance is metadata-only; the machine surface remains the frozen readonly tool surface.</p>",
+    `            <ul>${toolSurfaceList}</ul>`,
     "          </aside>",
     mappingPanel,
     "        </div>",
@@ -352,13 +424,14 @@ async function sendReadonlyConsole(
   req: Request,
   res: Response,
   policyContext: Awaited<ReturnType<typeof createPolicyContext>>,
+  toolSurface: ToolSurfaceStatusReadback,
 ): Promise<void> {
   if (policyContext.config.accessExchangeMode || !isLocalConsoleRequest(req)) {
     res.status(404).type("text/plain").send("Not found.");
     return;
   }
 
-  res.type("html").send(await renderReadonlyConsole(policyContext));
+  res.type("html").send(await renderReadonlyConsole(policyContext, toolSurface));
 }
 
 async function sendRenderedViewerPage(
@@ -396,6 +469,8 @@ function buildMcpServer(policyContext: Awaited<ReturnType<typeof createPolicyCon
   registerSearchTextTool(server, policyContext);
   registerRepositorySelectionTools(server, policyContext);
   registerPlanloopSemanticTools(server, policyContext);
+  registerGenesisAdmissionIntentTool(server, policyContext);
+  registerPmInteractiveSurface(server);
   applyReadonlyToolContract(server);
 
   return server;
@@ -425,6 +500,8 @@ function buildModernMcpServer(policyContext: Awaited<ReturnType<typeof createPol
   registerSearchTextTool(compatibleServer, policyContext);
   registerRepositorySelectionTools(compatibleServer, policyContext);
   registerPlanloopSemanticTools(compatibleServer, policyContext);
+  registerGenesisAdmissionIntentTool(compatibleServer, policyContext);
+  registerPmInteractiveSurface(compatibleServer);
   applyReadonlyToolContract(server);
 
   // The legacy SDK advertises draft-07 JSON Schema while the 2026 SDK defaults
@@ -437,6 +514,7 @@ function buildModernMcpServer(policyContext: Awaited<ReturnType<typeof createPol
       outputSchema?: unknown;
       outputSchemaJson?: Record<string, unknown>;
       execution?: { taskSupport?: string };
+      _meta?: Record<string, unknown>;
     }>;
     _toolInputSchemaJson?: Record<string, Record<string, unknown>>;
   };
@@ -445,7 +523,7 @@ function buildModernMcpServer(policyContext: Awaited<ReturnType<typeof createPol
   }
   const registeredNames = Object.keys(internals._registeredTools).sort();
   if (registeredNames.length !== FROZEN_TOOL_NAMES.length || registeredNames.some((name, index) => name !== FROZEN_TOOL_NAMES[index])) {
-    throw new Error("modern MCP SDK tool registry does not expose the frozen 17-tool contract");
+    throw new Error("modern MCP SDK tool registry does not expose the frozen readonly tool contract");
   }
   for (const [name, tool] of Object.entries(internals._registeredTools)) {
     if (tool.inputSchema) {
@@ -502,6 +580,7 @@ function schemaJSON(schema: unknown, io: "input" | "output"): Record<string, unk
 
 export interface ReadonlyAppDependencies {
   controlPlaneClient?: ControlPlaneClient;
+  projectsCloudClient?: ProjectsCloudClient;
   modernRuntimeEnabled?: boolean;
   traceChannel?: McpTraceChannel;
 }
@@ -511,9 +590,17 @@ export function createReadonlyApp(
   dependencies: ReadonlyAppDependencies = {},
 ) {
   const { config } = policyContext;
+  // Build one disconnected registry solely for status/console readback. It
+  // never receives a request or creates a transport/authority surface.
+  const statusToolSurface = buildToolSurfaceStatusReadback(buildMcpServer(policyContext));
   const controlPlaneClient = dependencies.controlPlaneClient ?? (
     config.controlPlaneUrl
       ? new HttpControlPlaneClient(config.controlPlaneUrl, config.controlPlaneTimeoutMs)
+      : undefined
+  );
+  const projectsCloudClient = dependencies.projectsCloudClient ?? (
+    config.projectsCloudUrl
+      ? new ProjectsCloudClient({ baseUrl: config.projectsCloudUrl, timeoutMs: config.projectsCloudTimeoutMs })
       : undefined
   );
   const modernRuntimeEnabled = dependencies.modernRuntimeEnabled ?? isModernRuntimeEnabled();
@@ -522,12 +609,17 @@ export function createReadonlyApp(
   const app = createMcpExpressApp({ host: config.host, allowedHosts });
   const traceChannel = dependencies.traceChannel ?? createMcpTraceChannel();
 
+  // Stateless carrier page for the explicit Desktop Genesis handoff.  This is
+  // a GET-only presentation route; it does not grant authority or mutate MCP,
+  // repository, Cloud, or runtime state.
+  registerGenesisAdmissionHandoff(app);
+
   app.get("/", async (req: Request, res: Response) => {
-    await sendReadonlyConsole(req, res, policyContext);
+    await sendReadonlyConsole(req, res, policyContext, statusToolSurface);
   });
 
   app.get("/console", async (req: Request, res: Response) => {
-    await sendReadonlyConsole(req, res, policyContext);
+    await sendReadonlyConsole(req, res, policyContext, statusToolSurface);
   });
 
   app.get("/console/runs", async (req: Request, res: Response) => {
@@ -560,11 +652,43 @@ export function createReadonlyApp(
   });
 
   app.get("/health", (_req: Request, res: Response) => {
-    res.json(buildHealthPayload(policyContext));
+    res.json(buildHealthPayload(policyContext, statusToolSurface));
   });
 
   app.get("/status", (_req: Request, res: Response) => {
-    res.json(buildStatusPayload(policyContext));
+    res.json(buildStatusPayload(policyContext, statusToolSurface));
+  });
+
+  // Projects is an independent Apps SDK lane. It deliberately does not enter
+  // the engineering policy/authority pipeline or share the frozen /mcp
+  // server registry. A request-scoped human bearer is captured only in the
+  // closure for this transport and is never returned or logged.
+  app.post(PROJECTS_MCP_PATH, async (req: Request, res: Response) => {
+    try {
+      const bearer = parseProjectsBearer(req.headers.authorization);
+      const server = buildProjectsMcpServer({ cloudClient: projectsCloudClient, bearer });
+      const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+      res.on("close", () => { void transport.close(); void server.close(); });
+      await server.connect(transport);
+      await transport.handleRequest(req, res, req.body);
+    } catch (error) {
+      if (res.headersSent) return;
+      const status = error instanceof ProjectsCloudError ? error.httpStatus : 500;
+      const code = error instanceof ProjectsCloudError ? error.code : "PROJECTS_MCP_UNAVAILABLE";
+      res.status(status).json({ error: code });
+    }
+  });
+
+  app.options(PROJECTS_MCP_PATH, (_req: Request, res: Response) => {
+    res.status(204).end();
+  });
+
+  app.get(PROJECTS_MCP_PATH, (_req: Request, res: Response) => {
+    res.status(405).json({ error: "METHOD_NOT_ALLOWED" });
+  });
+
+  app.delete(PROJECTS_MCP_PATH, (_req: Request, res: Response) => {
+    res.status(405).json({ error: "METHOD_NOT_ALLOWED" });
   });
 
   app.post(config.mcpPath, async (req: Request, res: Response) => {
@@ -665,6 +789,14 @@ export function createReadonlyApp(
               authority,
               policyContext.searchEngine,
             );
+            requestPolicyContext = await attachAuthoritativeGoalReadback(
+              requestPolicyContext,
+              controlPlaneClient,
+              exchange.capabilityToken,
+              authority,
+              toolCallTrace.toolName,
+              traceContext,
+            );
             traceChannel.write({
               request_id: requestId,
               stage: "controlled.policy.created",
@@ -719,6 +851,14 @@ export function createReadonlyApp(
             config,
             authority,
             policyContext.searchEngine,
+          );
+          requestPolicyContext = await attachAuthoritativeGoalReadback(
+            requestPolicyContext,
+            controlPlaneClient,
+            capability,
+            authority,
+            toolCallTrace.toolName,
+            traceContext,
           );
           traceChannel.write({
             request_id: requestId,

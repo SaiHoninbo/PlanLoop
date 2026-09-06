@@ -114,13 +114,21 @@ NODE
 }
 
 load_config_mappings() {
+  local sidecar_path="${MCP_PROJECT_TARGETS_FILE:-$(dirname "$CONFIG_PATH")/mcp-project-targets.json}"
+  local projection_output
+  projection_output="$(mktemp)"
+  if ! node "$ROOT_DIR/scripts/runtime-root-projection.mjs" \
+    --config "$CONFIG_PATH" \
+    --sidecar "$sidecar_path" \
+    --format lines > "$projection_output"; then
+    rm -f "$projection_output"
+    echo "Unable to derive safe runtime roots from the configured bindings and project-target sidecar." >&2
+    return 1
+  fi
   while IFS= read -r line; do
-    line="$(printf '%s' "$line" | tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
-    if [[ -z "$line" || "$line" == \#* ]]; then
-      continue
-    fi
-    ROOT_MAPPINGS+=("$line")
-  done < "$CONFIG_PATH"
+    [[ -z "$line" ]] || ROOT_MAPPINGS+=("$line")
+  done < "$projection_output"
+  rm -f "$projection_output"
 }
 
 if [[ "$PORT" == "$MANAGED_RUNTIME_PORT" ]]; then

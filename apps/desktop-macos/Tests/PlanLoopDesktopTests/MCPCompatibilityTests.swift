@@ -16,12 +16,27 @@ struct MCPCompatibilityTests {
     }
 
     @Test
-    func seventeenToolSurfaceMustUseFrozenNames() throws {
-        let tools = (0..<17).map { ["name": "fake_\($0)"] }
+    func frozenReadonlyToolSurfaceMustUseFrozenNames() throws {
+        let tools = (0..<MCPToolSurfaceFingerprint.frozenToolNames.count).map { ["name": "fake_\($0)"] }
         let data = try JSONSerialization.data(withJSONObject: ["tools": tools])
         #expect(throws: MCPToolSurfaceFingerprintError.frozenToolContractMismatch) {
             try MCPToolSurfaceFingerprint.make(from: data)
         }
+    }
+
+    @Test
+    func frozenReadonlyToolSurfaceHasExactlyTheCanonicalEighteenNames() {
+        let expected = [
+            "list_dir", "list_repositories", "planloop_context_get", "planloop_genesis_admission_intent_prepare", "planloop_goal_state_get",
+            "planloop_implementation_gap_get", "planloop_project_state_get", "planloop_review_packet_get",
+            "planloop_run_get", "planloop_runs_list", "planloop_source_change_summary_get", "read_file",
+            "read_files", "resolve_repository", "review_skills_list", "review_skills_resolve",
+            "review_skills_validate", "search_text",
+        ]
+        #expect(MCPToolSurfaceFingerprint.frozenToolNames.count == 18)
+        #expect(MCPToolSurfaceFingerprint.frozenToolNames == expected)
+        #expect(Set(MCPToolSurfaceFingerprint.frozenToolNames).count == 18)
+        #expect(MCPCompatibilityArtifact.frozenToolNames == expected)
     }
 
     @Test

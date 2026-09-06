@@ -54,6 +54,9 @@ export interface GoalLifecycleCloseoutAttestationRequest {
   proofNonce: string;
   issuedAt: string;
   expiresAt: string;
+  goalGitCustodyId?: string;
+  goalGitCustodyRevision?: number;
+  goalGitCustodyIdentityDigest?: string;
   idempotencyKey: string;
   deviceKeySignature: string;
 }
@@ -105,6 +108,10 @@ export interface CloudGoalLifecycleCloseoutReadback {
   closeoutRequestDigest: string;
   closeoutAttestationDigest: string;
   closedAt: string;
+  goalGitCustodyId?: string | null;
+  goalGitCustodyRevisionId?: string | null;
+  goalGitCustodyRevision?: number | null;
+  goalGitCustodyIdentityDigest?: string | null;
 }
 
 function record(value: unknown, name: string): Record<string, unknown> {
@@ -161,7 +168,7 @@ export function parseGoalLifecycleCloseoutAttestationRequest(input: unknown): Go
     "baselineCommit", "changedPathsDigest", "sessionId", "deviceId", "membershipId", "repositoryId", "goalRepoBindingId", "goalVersionId", "goalVersion", "goalContractDigest",
     "authorityRevision", "canonicalRemoteIdentity", "branch", "inheritedHead", "inheritedStatusDigest",
     "deviceRepositoryLocationId", "deviceRepositoryLocationRevision", "deviceRepositoryPathDigest", "deviceRepositoryObservedAt",
-    "proofRequestId", "proofNonce", "issuedAt", "expiresAt", "idempotencyKey", "deviceKeySignature",
+    "proofRequestId", "proofNonce", "issuedAt", "expiresAt", "goalGitCustodyId", "goalGitCustodyRevision", "goalGitCustodyIdentityDigest", "idempotencyKey", "deviceKeySignature",
   ] as const;
   exact(root, keys, "goalLifecycleCloseoutAttestationRequest");
   if (root.finalObservedProviderState !== "BLOCKED") throw new Error("finalObservedProviderState must be BLOCKED");
@@ -177,6 +184,9 @@ export function parseGoalLifecycleCloseoutAttestationRequest(input: unknown): Go
   if (custody === "NOT_PROVEN" && escrow !== null) throw new Error("NOT_PROVEN custody cannot include acceptedCandidateEscrowDigest");
   const signature = text(root.deviceKeySignature, "deviceKeySignature", 256);
   if (!/^[A-Za-z0-9_-]{86}$/.test(signature)) throw new Error("deviceKeySignature must be an Ed25519 base64url signature");
+  const custodyFields = [root.goalGitCustodyId, root.goalGitCustodyRevision, root.goalGitCustodyIdentityDigest];
+  const custodyPresent = custodyFields.some((value) => value !== undefined);
+  if (custodyPresent && custodyFields.some((value) => value === undefined)) throw new Error("Goal Git custody assertion must include id, revision, and identity digest");
   return {
     organizationId: uuid(root.organizationId, "organizationId"), workspaceId: uuid(root.workspaceId, "workspaceId"), goalId: uuid(root.goalId, "goalId"),
     codexGoalId: text(root.codexGoalId, "codexGoalId", 256), providerGoalId: text(root.providerGoalId, "providerGoalId", 256), providerThreadId: text(root.providerThreadId, "providerThreadId", 512), providerAttestationId: uuid(root.providerAttestationId, "providerAttestationId"), providerEvidenceDigest: digest(root.providerEvidenceDigest, "providerEvidenceDigest"),
@@ -188,7 +198,9 @@ export function parseGoalLifecycleCloseoutAttestationRequest(input: unknown): Go
     sessionId: uuid(root.sessionId, "sessionId"), deviceId: uuid(root.deviceId, "deviceId"), membershipId: uuid(root.membershipId, "membershipId"), repositoryId: uuid(root.repositoryId, "repositoryId"), goalRepoBindingId: uuid(root.goalRepoBindingId, "goalRepoBindingId"), goalVersionId: uuid(root.goalVersionId, "goalVersionId"), goalVersion: positiveInt(root.goalVersion, "goalVersion"), goalContractDigest: digest(root.goalContractDigest, "goalContractDigest"),
     authorityRevision: positiveInt(root.authorityRevision, "authorityRevision"), canonicalRemoteIdentity: text(root.canonicalRemoteIdentity, "canonicalRemoteIdentity", 2048), branch: text(root.branch, "branch", 255), inheritedHead: commit(root.inheritedHead, "inheritedHead"), inheritedStatusDigest: digest(root.inheritedStatusDigest, "inheritedStatusDigest"),
     deviceRepositoryLocationId: uuid(root.deviceRepositoryLocationId, "deviceRepositoryLocationId"), deviceRepositoryLocationRevision: positiveInt(root.deviceRepositoryLocationRevision, "deviceRepositoryLocationRevision"), deviceRepositoryPathDigest: digest(root.deviceRepositoryPathDigest, "deviceRepositoryPathDigest"), deviceRepositoryObservedAt: iso(root.deviceRepositoryObservedAt, "deviceRepositoryObservedAt"),
-    proofRequestId: uuid(root.proofRequestId, "proofRequestId"), proofNonce: text(root.proofNonce, "proofNonce", 256), issuedAt: iso(root.issuedAt, "issuedAt"), expiresAt: iso(root.expiresAt, "expiresAt"), idempotencyKey: text(root.idempotencyKey, "idempotencyKey", 256), deviceKeySignature: signature,
+    proofRequestId: uuid(root.proofRequestId, "proofRequestId"), proofNonce: text(root.proofNonce, "proofNonce", 256), issuedAt: iso(root.issuedAt, "issuedAt"), expiresAt: iso(root.expiresAt, "expiresAt"),
+    ...(custodyPresent ? { goalGitCustodyId: uuid(root.goalGitCustodyId, "goalGitCustodyId"), goalGitCustodyRevision: positiveInt(root.goalGitCustodyRevision, "goalGitCustodyRevision"), goalGitCustodyIdentityDigest: digest(root.goalGitCustodyIdentityDigest, "goalGitCustodyIdentityDigest") } : {}),
+    idempotencyKey: text(root.idempotencyKey, "idempotencyKey", 256), deviceKeySignature: signature,
   };
 }
 
@@ -201,8 +213,16 @@ export function canonicalGoalLifecycleCloseoutAttestationBytes(goalId: string, r
     ["accepted_candidate_diff_sha256", request.acceptedCandidateDiffSha256], ["accepted_candidate_escrow_digest", request.acceptedCandidateEscrowDigest ?? ""], ["candidate_identity_preserved", String(request.candidateIdentityPreserved)], ["candidate_bytes_preserved", request.candidateBytesPreserved], ["custody_verification_method", request.custodyVerificationMethod],
     ["baseline_commit", request.baselineCommit], ["changed_paths_digest", request.changedPathsDigest], ["session_id", request.sessionId], ["device_id", request.deviceId], ["membership_id", request.membershipId], ["repository_id", request.repositoryId], ["goal_repo_binding_id", request.goalRepoBindingId], ["goal_version_id", request.goalVersionId], ["goal_version", String(request.goalVersion)], ["goal_contract_digest", request.goalContractDigest], ["authority_revision", String(request.authorityRevision)],
     ["canonical_remote_identity", request.canonicalRemoteIdentity], ["branch", request.branch], ["inherited_head", request.inheritedHead], ["inherited_status_digest", request.inheritedStatusDigest], ["device_repository_location_id", request.deviceRepositoryLocationId], ["device_repository_location_revision", String(request.deviceRepositoryLocationRevision)], ["device_repository_path_digest", request.deviceRepositoryPathDigest], ["device_repository_observed_at", request.deviceRepositoryObservedAt],
-    ["proof_request_id", request.proofRequestId], ["proof_nonce", request.proofNonce], ["issued_at", request.issuedAt], ["expires_at", request.expiresAt], ["idempotency_key", request.idempotencyKey],
+    ["proof_request_id", request.proofRequestId], ["proof_nonce", request.proofNonce], ["issued_at", request.issuedAt], ["expires_at", request.expiresAt],
   ];
+  if (request.goalGitCustodyId !== undefined) {
+    fields.push(
+      ["goal_git_custody_id", request.goalGitCustodyId],
+      ["goal_git_custody_revision", String(request.goalGitCustodyRevision)],
+      ["goal_git_custody_identity_digest", request.goalGitCustodyIdentityDigest ?? ""],
+    );
+  }
+  fields.push(["idempotency_key", request.idempotencyKey]);
   return canonicalContractBytes("GOAL_LIFECYCLE_CLOSEOUT", fields);
 }
 

@@ -155,7 +155,7 @@ export function loadSidecar(metadataPath) {
     if (typeof item.project_identity !== "string" || !/^(path|remote):[a-f0-9]{64}$/iu.test(item.project_identity)) return { state: "INVALID", targets: [], parent_confirmations: [] };
     if (typeof item.display_name !== "string" || item.display_name.length > 160 || /[\u0000-\u001f\u007f]/u.test(item.display_name)) return { state: "INVALID", targets: [], parent_confirmations: [] };
     if (typeof item.selected_parent !== "string" || !path.isAbsolute(item.selected_parent) || path.resolve(item.selected_parent) !== item.selected_parent || /[\u0000-\u001f\u007f]/u.test(item.selected_parent)) return { state: "INVALID", targets: [], parent_confirmations: [] };
-    if (typeof item.canonical_path !== "string" || !path.isAbsolute(item.canonical_path) || path.resolve(item.canonical_path) !== item.canonical_path) return { state: "INVALID", targets: [], parent_confirmations: [] };
+    if (typeof item.canonical_path !== "string" || !path.isAbsolute(item.canonical_path) || path.resolve(item.canonical_path) !== item.canonical_path || /[\u0000-\u001f\u007f]/u.test(item.canonical_path)) return { state: "INVALID", targets: [], parent_confirmations: [] };
     if (typeof item.canonical_path_digest !== "string" || !/^[a-f0-9]{64}$/iu.test(item.canonical_path_digest) || digest(item.canonical_path) !== item.canonical_path_digest.toLowerCase()) return { state: "INVALID", targets: [], parent_confirmations: [] };
     if (paths.has(item.canonical_path_digest.toLowerCase())) return { state: "INVALID", targets: [], parent_confirmations: [] };
     paths.add(item.canonical_path_digest.toLowerCase());

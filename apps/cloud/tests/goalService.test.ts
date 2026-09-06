@@ -20,6 +20,8 @@ function fakePrisma(actorUserId = ids.actorUserId) {
     session: { id: "66666666-6666-4666-8666-666666666666", organizationId: ids.organizationId, workspaceId: ids.workspaceId, deviceId: "77777777-7777-4777-8777-777777777777", membershipId: "88888888-8888-4888-8888-888888888888", repositoryId: ids.repositoryId, activeGoalRef: "provider-goal-a", currentGoalRepoBindingId: "binding", currentGoalRepoBindingOrganizationId: ids.organizationId, currentGoalRepoBindingWorkspaceId: ids.workspaceId, status: "ACTIVE", authorityRevision: 2 },
     leaseExpiresAt: new Date(Date.now() + 60_000),
     audits: [],
+    custody: null,
+    custodyRevision: null,
   };
   state.goals.set(state.goal.id, state.goal);
   const tx: any = {
@@ -45,6 +47,13 @@ function fakePrisma(actorUserId = ids.actorUserId) {
       findUnique: async () => state.succession,
       create: async ({ data }: any) => { state.succession = data; return data; },
     },
+    goalGitCustody: {
+      findFirst: async ({ where }: any) => state.custody && Object.entries(where).every(([key, value]) => state.custody[key] === value) ? state.custody : null,
+      findUnique: async ({ where }: any) => state.custody?.id === where.id ? state.custody : null,
+    },
+    goalGitCustodyRevision: {
+      findFirst: async ({ where }: any) => state.custodyRevision && Object.entries(where).every(([key, value]) => state.custodyRevision[key] === value) ? state.custodyRevision : null,
+    },
     providerThreadBinding: {
       findUnique: async ({ where }: any) => where.providerThreadId
         ? state.threads.get(where.providerThreadId) ?? null
@@ -56,6 +65,26 @@ function fakePrisma(actorUserId = ids.actorUserId) {
   };
   tx._state = state;
   return tx;
+}
+
+function custodyDigest(value: unknown): string {
+  const stable = (item: unknown): string => {
+    if (Array.isArray(item)) return `[${item.map(stable).join(",")}]`;
+    if (item && typeof item === "object") return `{${Object.entries(item as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b)).map(([key, child]) => `${JSON.stringify(key)}:${stable(child)}`).join(",")}}`;
+    return JSON.stringify(item);
+  };
+  return createHash("sha256").update(stable(value)).digest("hex");
+}
+
+function seedNoSourceCustody(prisma: any) {
+  const evaluation = { mode: "NO_SOURCE_CHANGE", repositoryBindingId: ids.repositoryId, goalId: ids.goalId, goalVersionId: ids.goalId, explicitTerminalProof: true };
+  const decision = { state: "WORKING", commitEligible: false, pushEligible: false, sourceCustodyClosed: false, retirementEligible: false, successorAdmission: "ALLOWED", reasons: ["NO_SOURCE_CHANGE_TERMINAL"] };
+  const identityDigest = custodyDigest({ domain: "GOAL_GIT_CUSTODY_NO_SOURCE_CHANGE", mode: evaluation.mode, repositoryBindingId: evaluation.repositoryBindingId, goalId: evaluation.goalId, goalVersionId: evaluation.goalVersionId, explicitTerminalProof: true });
+  const custodyId = "99999999-9999-4999-8999-999999999999";
+  const revisionId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  prisma._state.custody = { id: custodyId, organizationId: ids.organizationId, workspaceId: ids.workspaceId, goalId: ids.goalId, repositoryId: ids.repositoryId, repositoryBindingId: ids.repositoryId, goalVersionId: ids.goalId, mode: "NO_SOURCE_CHANGE", custodyRevision: null, acceptedIdentity: null, identityDigest, currentRevision: 1, currentState: "WORKING", currentDecisionDigest: custodyDigest(decision) };
+  prisma._state.custodyRevision = { id: revisionId, custodyId, organizationId: ids.organizationId, workspaceId: ids.workspaceId, goalId: ids.goalId, revision: 1, mode: "NO_SOURCE_CHANGE", identityDigest, evaluation, evaluationDigest: custodyDigest(evaluation), state: "WORKING", decision, decisionDigest: custodyDigest(decision), auditEventId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", writerLeaseAuditEventId: null, recordedByUserId: null, observedAt: new Date(), createdAt: new Date() };
+  return { goalGitCustodyId: custodyId, goalGitCustodyRevision: 1, goalGitCustodyIdentityDigest: identityDigest };
 }
 
 const terminalInput = {
@@ -118,7 +147,7 @@ describe("Goal runtime lifecycle", () => {
   it("creates exactly one distinct successor and rejects thread reuse", async () => {
     const prisma = fakePrisma();
     await terminalizeBlockedGoal(prisma, ids.actorUserId, ids.goalId, terminalInput);
-    const successorInput = { workspaceId: ids.workspaceId, predecessorProviderGoalId: "provider-goal-a", predecessorProviderThreadId: "provider-thread-a", successorProviderGoalId: "provider-goal-b", successorProviderThreadId: "provider-thread-b", successorProviderState: "ACTIVE" as const, reason: "new provider thread", idempotencyKey: "successor-once" };
+    const successorInput = { workspaceId: ids.workspaceId, predecessorProviderGoalId: "provider-goal-a", predecessorProviderThreadId: "provider-thread-a", successorProviderGoalId: "provider-goal-b", successorProviderThreadId: "provider-thread-b", successorProviderState: "ACTIVE" as const, ...seedNoSourceCustody(prisma), reason: "new provider thread", idempotencyKey: "successor-once" };
     const result = await createGoalSuccessor(prisma, ids.actorUserId, ids.goalId, successorInput);
     expect(result.successorProviderGoalId).toBe("provider-goal-b");
     const duplicate = await createGoalSuccessor(prisma, ids.actorUserId, ids.goalId, successorInput);
@@ -147,6 +176,7 @@ describe("Goal runtime lifecycle", () => {
     expect(result.planloopDisposition).toBe("BLOCKED_MATERIAL");
     expect(result.providerThreadReusable).toBe(false);
     expect(prisma._state.goalRepoBinding).toBeUndefined();
+    const custodyAssertion = seedNoSourceCustody(prisma);
     const successor = await createGoalSuccessor(prisma, ids.actorUserId, ids.goalId, {
       workspaceId: ids.workspaceId,
       predecessorProviderGoalId: "provider-goal-a",
@@ -154,6 +184,7 @@ describe("Goal runtime lifecycle", () => {
       successorProviderGoalId: "provider-goal-pre-binding-successor",
       successorProviderThreadId: "provider-thread-pre-binding-successor",
       successorProviderState: "ACTIVE",
+      ...custodyAssertion,
       reason: "continue from administrative recovery",
       idempotencyKey: "pre-binding-successor-once",
     });

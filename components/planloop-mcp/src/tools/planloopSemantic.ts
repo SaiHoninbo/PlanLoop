@@ -1,11 +1,13 @@
 import * as z from "zod";
+import path from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import type { PolicyContext } from "../policy.js";
+import type { PolicyContext, RootPolicyContext } from "../policy.js";
 import { PolicyError, requireRepositoryAlias } from "../policy.js";
 import {
   LocalArtifactSemanticProvider,
   type EvidenceState,
 } from "../semantic/localArtifactSemanticProvider.js";
+import { PM_INTERACTIVE_SURFACE_URI } from "../apps/pmInteractiveSurface.js";
 
 const emptyInputSchema = z.object({
   repository_alias: z.string().optional(),
@@ -75,28 +77,37 @@ function errorEnvelope(error: unknown): { code: string; message: string } {
   };
 }
 
-function providerFor(context: PolicyContext): LocalArtifactSemanticProvider {
+function providerFor(context: PolicyContext, root: RootPolicyContext): LocalArtifactSemanticProvider {
   return new LocalArtifactSemanticProvider({
-    artifactRoot: context.rootPath,
-    rootLabel: context.config.rootLabel,
+    // Git/source observations cover the PlanLoop repository. Local semantic
+    // artifacts belong to the nested MCP component and must not be looked up
+    // relative to the repository root.
+    repositoryRoot: root.rootRealPath,
+    artifactRoot: path.join(root.rootRealPath, "components", "planloop-mcp"),
+    authoritativeGoalReadback: context.authoritativeGoalReadback,
+    rootLabel: root.rootLabel,
     maxOutputBytes: context.config.maxStructuredContentBytes,
     maxItems: Math.min(context.config.maxSearchResults, 100),
   });
 }
 
-function assertPlanloopScope(context: PolicyContext, alias: string | undefined): void {
+function resolvePlanloopSemanticRoot(context: PolicyContext, alias: string | undefined): RootPolicyContext {
   const normalized = requireRepositoryAlias(context, alias);
-  const primary = context.roots[0];
-  if (!primary) throw new PolicyError("REPOSITORY_CONTEXT_REQUIRED", "A PlanLoop root is not configured.");
-  if (primary.alias.toLowerCase() !== "planloop" || primary.rootLabel !== "PLANLOOP") {
+  const planloopRoot = context.rootByAlias.get("planloop") ?? (
+    context.serverMode === "controlled_readonly" && context.repositoryAlias === "planloop" && context.roots.length === 1
+      ? context.roots[0]
+      : undefined
+  );
+  if (!planloopRoot || (planloopRoot.rootLabel !== "PLANLOOP" && planloopRoot.rootLabel !== "BOUND_REPOSITORY")) {
     throw new PolicyError("REPOSITORY_CONTEXT_REQUIRED", "Semantic tools require the canonical PlanLoop root.");
   }
   if (context.roots.length > 1 && normalized === undefined) {
     throw new PolicyError("REPOSITORY_SELECTION_REQUIRED", "An explicit PlanLoop repository alias is required for a multi-root request.");
   }
-  if (normalized !== undefined && normalized !== primary.alias.toLowerCase()) {
+  if (normalized !== undefined && normalized !== "planloop") {
     throw new PolicyError("REPOSITORY_ALIAS_NOT_FOUND", "Semantic tools are restricted to the configured PlanLoop root.");
   }
+  return planloopRoot;
 }
 
 function success(
@@ -194,13 +205,15 @@ async function invoke(
   alias: string | undefined,
   operation: (provider: LocalArtifactSemanticProvider) => Promise<unknown>,
 ) {
+  let rootLabel = context.config.rootLabel;
   try {
-    assertPlanloopScope(context, alias);
-    const provider = providerFor(context);
+    const root = resolvePlanloopSemanticRoot(context, alias);
+    rootLabel = root.rootLabel;
+    const provider = providerFor(context, root);
     const bounded = boundedData(provider, await operation(provider));
-    return response({ ...success(tool, context.config.rootLabel, bounded.data), truncated: bounded.truncated, warnings: bounded.truncated ? [{ code: "truncated_output", message: "Semantic output was bounded to the configured limit." }] : [] });
+    return response({ ...success(tool, root.rootLabel, bounded.data), truncated: bounded.truncated, warnings: bounded.truncated ? [{ code: "truncated_output", message: "Semantic output was bounded to the configured limit." }] : [] });
   } catch (error) {
-    return response(failure(tool, context.config.rootLabel, error), true);
+    return response(failure(tool, rootLabel, error), true);
   }
 }
 
@@ -269,6 +282,10 @@ export function registerPlanloopSemanticTools(server: McpServer, context: Policy
       description: "Get bounded project state derived from local PlanLoop artifacts only.",
       inputSchema: emptyInputSchema,
       outputSchema: envelopeSchema,
+      _meta: {
+        ui: { resourceUri: PM_INTERACTIVE_SURFACE_URI },
+        "openai/outputTemplate": PM_INTERACTIVE_SURFACE_URI,
+      },
     },
     async ({ repository_alias }) => invoke(context, "planloop_project_state_get", repository_alias, provider => provider.projectState()),
   );

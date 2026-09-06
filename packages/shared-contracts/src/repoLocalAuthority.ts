@@ -12,6 +12,8 @@ export interface DeclaredRepositoryLocation {
   displayName: string;
   normalizedRemoteIdentity: string;
   defaultBranch: string;
+  deviceRepositoryLocationId: string;
+  deviceRepositoryObservedAt: string;
   canonicalRepoPathHash: string;
   locationRevision: number;
   registryRevision: number;

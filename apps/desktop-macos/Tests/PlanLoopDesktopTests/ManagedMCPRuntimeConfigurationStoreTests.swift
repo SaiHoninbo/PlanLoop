@@ -31,6 +31,8 @@ struct ManagedMCPRuntimeConfigurationStoreTests {
             ManagedMCPRepositoryBinding(
                 root: configuration.roots[0],
                 repositoryId: "repository-1",
+                deviceRepositoryLocationId: "00000000-0000-4000-8000-000000000005",
+                deviceRepositoryObservedAt: "2026-08-09T00:00:00.000Z",
                 canonicalRepoPathHash: rootHash,
                 locationRevision: 1,
                 registryRevision: 1,
@@ -163,8 +165,8 @@ struct ManagedMCPRuntimeConfigurationStoreTests {
             activeGoalRef: "goal",
             authorityRevision: 1,
             repositoryBindings: [
-                ManagedMCPRepositoryBinding(root: configuration.roots[0], repositoryId: "repository-1", canonicalRepoPathHash: firstRootHash, locationRevision: 2, registryRevision: 3),
-                ManagedMCPRepositoryBinding(root: configuration.roots[1], repositoryId: "repository-2", canonicalRepoPathHash: secondRootHash, locationRevision: 4, registryRevision: 3),
+                ManagedMCPRepositoryBinding(root: configuration.roots[0], repositoryId: "repository-1", deviceRepositoryLocationId: "00000000-0000-4000-8000-000000000005", deviceRepositoryObservedAt: "2026-08-09T00:00:00.000Z", canonicalRepoPathHash: firstRootHash, locationRevision: 2, registryRevision: 3),
+                ManagedMCPRepositoryBinding(root: configuration.roots[1], repositoryId: "repository-2", deviceRepositoryLocationId: "00000000-0000-4000-8000-000000000006", deviceRepositoryObservedAt: "2026-08-09T00:00:00.000Z", canonicalRepoPathHash: secondRootHash, locationRevision: 4, registryRevision: 3),
             ],
         )
         let mappings = try JSONSerialization.jsonObject(with: Data(contentsOf: result.mappingsURL)) as? [String: Any]
@@ -217,8 +219,8 @@ struct ManagedMCPRuntimeConfigurationStoreTests {
                 activeGoalRef: "goal",
                 authorityRevision: 1,
                 repositoryBindings: [
-                    ManagedMCPRepositoryBinding(root: first, repositoryId: "repo-1", canonicalRepoPathHash: hash, locationRevision: 1, registryRevision: 1),
-                    ManagedMCPRepositoryBinding(root: second, repositoryId: "repo-2", canonicalRepoPathHash: hash, locationRevision: 2, registryRevision: 1),
+                    ManagedMCPRepositoryBinding(root: first, repositoryId: "repo-1", deviceRepositoryLocationId: "00000000-0000-4000-8000-000000000005", deviceRepositoryObservedAt: "2026-08-09T00:00:00.000Z", canonicalRepoPathHash: hash, locationRevision: 1, registryRevision: 1),
+                    ManagedMCPRepositoryBinding(root: second, repositoryId: "repo-2", deviceRepositoryLocationId: "00000000-0000-4000-8000-000000000006", deviceRepositoryObservedAt: "2026-08-09T00:00:00.000Z", canonicalRepoPathHash: hash, locationRevision: 2, registryRevision: 1),
                 ],
             )
         }
@@ -252,8 +254,8 @@ struct ManagedMCPRuntimeConfigurationStoreTests {
                 activeGoalRef: "goal",
                 authorityRevision: 1,
                 repositoryBindings: [
-                    ManagedMCPRepositoryBinding(root: planloop, repositoryId: "repo-1", canonicalRepoPathHash: hash, locationRevision: 1, registryRevision: 1),
-                    ManagedMCPRepositoryBinding(root: linked, repositoryId: "repo-2", canonicalRepoPathHash: hash, locationRevision: 2, registryRevision: 1),
+                    ManagedMCPRepositoryBinding(root: planloop, repositoryId: "repo-1", deviceRepositoryLocationId: "00000000-0000-4000-8000-000000000005", deviceRepositoryObservedAt: "2026-08-09T00:00:00.000Z", canonicalRepoPathHash: hash, locationRevision: 1, registryRevision: 1),
+                    ManagedMCPRepositoryBinding(root: linked, repositoryId: "repo-2", deviceRepositoryLocationId: "00000000-0000-4000-8000-000000000006", deviceRepositoryObservedAt: "2026-08-09T00:00:00.000Z", canonicalRepoPathHash: hash, locationRevision: 2, registryRevision: 1),
                 ],
             )
         }

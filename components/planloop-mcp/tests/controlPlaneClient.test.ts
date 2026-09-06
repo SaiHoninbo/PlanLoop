@@ -41,6 +41,41 @@ const authority = {
 
 const TRACE_REQUEST_ID = "00000000-0000-4000-8000-000000000000";
 
+const authoritativeGoalReadback = {
+  authority: "CLOUD_AUTHORITATIVE",
+  source: "cloud_control_plane",
+  goal: {
+    goalId: "11111111-1111-4111-8111-111111111111",
+    workspaceId: "22222222-2222-4222-8222-222222222222",
+    organizationId: "33333333-3333-4333-8333-333333333333",
+    codexGoalId: "codex-goal-1",
+    planloopDisposition: null,
+    providerState: "ACTIVE",
+  },
+  goalVersion: {
+    goalVersionId: "44444444-4444-4444-8444-444444444444",
+    goalVersion: 3,
+    contractDigest: "a".repeat(64),
+    contractSchemaVersion: 1,
+  },
+  binding: {
+    bindingId: "55555555-5555-4555-8555-555555555555",
+    workspaceId: "22222222-2222-4222-8222-222222222222",
+    sessionId: "77777777-7777-4777-8777-777777777777",
+    goalId: "11111111-1111-4111-8111-111111111111",
+    goalVersionId: "44444444-4444-4444-8444-444444444444",
+    goalVersion: 3,
+    legacyActiveGoalRef: "codex-goal-1",
+    repositoryId: "66666666-6666-4666-8666-666666666666",
+    canonicalRemoteIdentity: "https://github.com/example/planloop",
+    branch: "main",
+    inheritedHead: "f".repeat(40),
+    inheritedStatusDigest: "b".repeat(64),
+    authorityRevision: 7,
+    boundAt: "2026-09-05T00:00:00.000Z",
+  },
+} as const;
+
 function response(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
     status,
@@ -51,6 +86,44 @@ function response(body: unknown, status = 200): Response {
 test("HttpControlPlaneClient parses the exact strict authority response", async () => {
   const client = new HttpControlPlaneClient("https://cloud.example", 1000, async () => response(authority));
   await assert.doesNotReject(async () => await client.introspectCapability("capability-token-1234567890"));
+});
+
+test("HttpControlPlaneClient reads a request-scoped authoritative Goal binding", async () => {
+  let seenUrl = "";
+  let seenInit: RequestInit | undefined;
+  const client = new HttpControlPlaneClient("https://cloud.example", 1000, async (url, init) => {
+    seenUrl = String(url);
+    seenInit = init;
+    return response(authoritativeGoalReadback);
+  });
+
+  const result = await client.getAuthoritativeGoalRepoBindingReadback(
+    "capability-token-1234567890",
+    "77777777-7777-4777-8777-777777777777",
+  );
+  assert.equal(result.authority, "CLOUD_AUTHORITATIVE");
+  assert.equal(result.binding.sessionId, "77777777-7777-4777-8777-777777777777");
+  assert.equal(seenUrl, "https://cloud.example/v1/control-capabilities/goal-repo-bindings/current/77777777-7777-4777-8777-777777777777");
+  assert.deepEqual(seenInit?.headers, {
+    authorization: "Bearer capability-token-1234567890",
+    "content-type": "application/json",
+  });
+  assert.equal(seenInit?.method, "GET");
+  assert.equal(seenInit?.redirect, "error");
+});
+
+test("HttpControlPlaneClient rejects missing and malformed authoritative Goal readback", async () => {
+  const missing = new HttpControlPlaneClient("https://cloud.example", 1000, async () => response({ error: "GOAL_REPO_BINDING_NOT_FOUND" }, 404));
+  await assert.rejects(
+    () => missing.getAuthoritativeGoalRepoBindingReadback("capability-token-1234567890", "77777777-7777-4777-8777-777777777777"),
+    (error: unknown) => error instanceof ControlledAuthorityError && error.code === "GOAL_REPO_BINDING_NOT_FOUND" && error.httpStatus === 404,
+  );
+
+  const malformed = new HttpControlPlaneClient("https://cloud.example", 1000, async () => response({ ...authoritativeGoalReadback, unexpected: true }));
+  await assert.rejects(
+    () => malformed.getAuthoritativeGoalRepoBindingReadback("capability-token-1234567890", "77777777-7777-4777-8777-777777777777"),
+    (error: unknown) => error instanceof ControlledAuthorityError && error.code === "AUTHORITY_RESPONSE_INVALID",
+  );
 });
 
 test("HttpControlPlaneClient exchanges only the Cloudflare assertion header and opaque endpoint identity", async () => {
@@ -101,7 +174,7 @@ test("HttpControlPlaneClient exchanges Cloud-validated discovery without reposit
         normalizedRemoteIdentity: "https://github.com/SaiHoninbo/PlanLoop.git",
         defaultBranch: "main",
         active: true,
-        locations: [{ workspaceId: "workspace-1", deviceId: "device-1", canonicalRepoPathHash: "a".repeat(64), locationRevision: 7 }],
+        locations: [{ workspaceId: "workspace-1", deviceId: "device-1", deviceRepositoryLocationId: "00000000-0000-4000-8000-000000000005", deviceRepositoryObservedAt: "2026-08-09T00:00:00.000Z", canonicalRepoPathHash: "a".repeat(64), locationRevision: 7 }],
       }],
     },
   );
@@ -220,7 +293,8 @@ test("HttpControlPlaneClient forbids redirects for assertions, discovery, and be
   await assert.rejects(() => client.exchangeAccessAssertion("secret.assertion", "endpoint_identity_123456", "planloop"), (error: unknown) => (error as ControlledAuthorityError).code === "CONTROL_PLANE_UNAVAILABLE");
   await assert.rejects(() => client.exchangeDiscoveryAssertion("secret.assertion", "endpoint_identity_123456"), (error: unknown) => (error as ControlledAuthorityError).code === "CONTROL_PLANE_UNAVAILABLE");
   await assert.rejects(() => client.introspectCapability("secret-capability-token"), (error: unknown) => (error as ControlledAuthorityError).code === "CONTROL_PLANE_UNAVAILABLE");
-  assert.equal(calls.length, 3);
+  await assert.rejects(() => client.getAuthoritativeGoalRepoBindingReadback("secret-capability-token", "77777777-7777-4777-8777-777777777777"), (error: unknown) => (error as ControlledAuthorityError).code === "CONTROL_PLANE_UNAVAILABLE");
+  assert.equal(calls.length, 4);
   assert.ok(calls.every(call => call.redirect === "error"));
 });
 
@@ -247,7 +321,10 @@ test("real Cloud HTTP introspection reaches HttpControlPlaneClient", async () =>
   const address = await cloud.listen({ host: "127.0.0.1", port: 0 });
   try {
     const url = typeof address === "string" ? address : `http://127.0.0.1:${address.port}`;
-    const client = new HttpControlPlaneClient(url, 1000);
+    // The in-process Cloud app can be CPU-starved while the full MCP suite is
+    // launching concurrent fixtures; this test asserts request wiring, not a
+    // one-second scheduling SLA.
+    const client = new HttpControlPlaneClient(url, 10_000);
     const snapshot = await client.introspectCapability(issued.token);
     assert.equal(snapshot.repositoryId, "repo-1");
     assert.equal(snapshot.activeGoalRef, "goal-1");

@@ -20,6 +20,7 @@ const TRACE_ERROR_CODES = new Set([
   "CAPABILITY_NOT_FOUND",
   "CAPABILITY_REQUIRED",
   "CAPABILITY_REVOKED",
+  "CAPABILITY_SCOPE_INVALID",
   "CAPABILITY_STALE",
   "CONTROL_ACCESS_EXCHANGE_REJECTED",
   "CONTROL_PLANE_TIMEOUT",
@@ -41,6 +42,8 @@ const TRACE_ERROR_CODES = new Set([
   "INVALID_ENDPOINT_IDENTITY",
   "MEMBERSHIP_NOT_AUTHORIZED",
   "ORGANIZATION_MISMATCH",
+  "GOAL_REPO_BINDING_NOT_FOUND",
+  "GOAL_REPO_BINDING_READ_REJECTED",
   "REPOSITORY_BINDING_MISMATCH",
   "REPOSITORY_AUTHORITY_INVALID",
   "REPOSITORY_AUTHORITY_MISMATCH",
@@ -78,6 +81,8 @@ const TRACE_STAGES = new Set([
   "controlled.policy.created",
   "mcp.transport.entered",
   "mcp.transport.response",
+  "goal.readback.attempted",
+  "goal.readback.result",
   "tool.call.result",
 ]);
 

@@ -1,0 +1,522 @@
+import { createHash, randomUUID } from "node:crypto";
+import { Prisma, type PrismaClient } from "@prisma/client";
+import {
+  GOAL_GIT_CUSTODY_CONTRACT_VERSION,
+  computeWriterLeaseDigest,
+  evaluateGoalGitCustody,
+  goalGitCustodyIdentityDigest,
+  parseWriterLease,
+  parseGoalGitCustodyEvaluationInput,
+  type GoalGitCustodyDecision,
+  type GoalGitCustodyEvaluationInput,
+} from "@planloop/shared-contracts";
+import { CloudDomainError } from "./errors.js";
+import {
+  PrismaWriterLeaseCustodyStore,
+  readWriterLeaseCustody,
+  WRITER_LEASE_LEDGER_ACTIONS,
+  type WriterLeaseCustodyScope,
+} from "./writerLeaseRecoveryService.js";
+
+type Db = PrismaClient & Record<string, any>;
+type Tx = Record<string, any>;
+
+export interface GoalGitCustodyAssertion {
+  custodyId: string;
+  revision: number;
+  identityDigest: string;
+}
+
+export interface RecordGoalGitCustodyRevisionInput {
+  organizationId: string;
+  workspaceId: string;
+  idempotencyKey: string;
+  evaluation: GoalGitCustodyEvaluationInput;
+  writerLeaseAuditEventId?: string | null;
+  recordedByUserId?: string | null;
+  expectedCurrentRevision?: number;
+}
+
+export interface GoalGitCustodyReadback {
+  custodyId: string;
+  organizationId: string;
+  workspaceId: string;
+  goalId: string;
+  repositoryId: string;
+  repositoryBindingId: string;
+  goalVersionId: string;
+  mode: "SOURCE_CHANGE" | "NO_SOURCE_CHANGE";
+  custodyRevision: number | null;
+  identityDigest: string;
+  currentRevision: number;
+  currentState: string;
+  currentDecisionDigest: string;
+  revisionId: string;
+  revision: number;
+  evaluation: GoalGitCustodyEvaluationInput;
+  decision: GoalGitCustodyDecision;
+  auditEventId: string;
+  writerLeaseAuditEventId: string | null;
+  recordedByUserId: string | null;
+  observedAt: string;
+  createdAt: string;
+}
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+function fail(code: string, message: string, status = 409): never {
+  throw new CloudDomainError(code, message, status);
+}
+
+function bounded(value: unknown, field: string, max = 256): string {
+  if (typeof value !== "string") fail("GOAL_GIT_CUSTODY_REQUEST_INVALID", `${field} must be a string`, 400);
+  const normalized = value.trim();
+  if (!normalized || normalized.length > max) fail("GOAL_GIT_CUSTODY_REQUEST_INVALID", `${field} must be bounded and non-empty`, 400);
+  return normalized;
+}
+
+function uuid(value: unknown, field: string): string {
+  const normalized = bounded(value, field, 64);
+  if (!UUID.test(normalized)) fail("GOAL_GIT_CUSTODY_REQUEST_INVALID", `${field} must be a UUID`, 400);
+  return normalized;
+}
+
+function stableSerialize(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(stableSerialize).join(",")}]`;
+  if (value && typeof value === "object") {
+    return `{${Object.entries(value as Record<string, unknown>)
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([key, item]) => `${JSON.stringify(key)}:${stableSerialize(item)}`)
+      .join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+
+function digest(value: unknown): string {
+  return createHash("sha256").update(stableSerialize(value)).digest("hex");
+}
+
+function iso(value: unknown, field: string): string {
+  const date = value instanceof Date ? value : new Date(String(value));
+  if (!Number.isFinite(date.getTime())) fail("GOAL_GIT_CUSTODY_LEDGER_INTEGRITY_FAILURE", `${field} is invalid`, 500);
+  return date.toISOString();
+}
+
+function hasModel(tx: Tx): boolean {
+  return Boolean(tx.goalGitCustody && tx.goalGitCustodyRevision);
+}
+
+function scopeOf(evaluation: GoalGitCustodyEvaluationInput): {
+  mode: "SOURCE_CHANGE" | "NO_SOURCE_CHANGE";
+  goalId: string;
+  repositoryBindingId: string;
+  goalVersionId: string;
+} {
+  if (evaluation.mode === "NO_SOURCE_CHANGE") {
+    return {
+      mode: evaluation.mode,
+      goalId: uuid(evaluation.goalId, "goalId"),
+      repositoryBindingId: uuid(evaluation.repositoryBindingId, "repositoryBindingId"),
+      goalVersionId: uuid(evaluation.goalVersionId, "goalVersionId"),
+    };
+  }
+  return {
+    mode: evaluation.mode,
+    goalId: uuid(evaluation.acceptedIdentity.goalId, "acceptedIdentity.goalId"),
+    repositoryBindingId: uuid(evaluation.acceptedIdentity.repositoryBindingId, "acceptedIdentity.repositoryBindingId"),
+    goalVersionId: uuid(evaluation.acceptedIdentity.goalVersionId, "acceptedIdentity.goalVersionId"),
+  };
+}
+
+function evaluationIdentityDigest(evaluation: GoalGitCustodyEvaluationInput): string {
+  if (evaluation.mode === "SOURCE_CHANGE") return goalGitCustodyIdentityDigest(evaluation.acceptedIdentity);
+  return digest({
+    domain: "GOAL_GIT_CUSTODY_NO_SOURCE_CHANGE",
+    mode: evaluation.mode,
+    repositoryBindingId: evaluation.repositoryBindingId,
+    goalId: evaluation.goalId,
+    goalVersionId: evaluation.goalVersionId,
+    explicitTerminalProof: evaluation.explicitTerminalProof,
+  });
+}
+
+async function lockGoal(tx: Tx, goalId: string): Promise<any | null> {
+  if (typeof tx.$queryRaw === "function") {
+    await tx.$queryRaw`SELECT "id" FROM "Goal" WHERE "id" = ${goalId}::uuid FOR UPDATE`;
+  }
+  return tx.goal?.findUnique ? tx.goal.findUnique({ where: { id: goalId } }) : null;
+}
+
+async function findCustody(tx: Tx, where: Record<string, unknown>): Promise<any | null> {
+  if (!tx.goalGitCustody || typeof tx.goalGitCustody.findFirst !== "function") return null;
+  return tx.goalGitCustody.findFirst({ where });
+}
+
+async function findRevision(tx: Tx, custodyId: string, where: Record<string, unknown>): Promise<any | null> {
+  if (!tx.goalGitCustodyRevision || typeof tx.goalGitCustodyRevision.findFirst !== "function") return null;
+  return tx.goalGitCustodyRevision.findFirst({ where: { ...where, custodyId }, orderBy: { revision: "desc" } });
+}
+
+async function lockCustody(tx: Tx, custodyId: string): Promise<any | null> {
+  if (typeof tx.$queryRaw === "function") {
+    await tx.$queryRaw`SELECT "id" FROM "GoalGitCustody" WHERE "id" = ${custodyId}::uuid FOR UPDATE`;
+  }
+  return tx.goalGitCustody.findUnique ? tx.goalGitCustody.findUnique({ where: { id: custodyId } }) : null;
+}
+
+function assertIdentityMatchesAggregate(aggregate: any, evaluation: GoalGitCustodyEvaluationInput, identityDigest: string, scope: ReturnType<typeof scopeOf>): void {
+  const expectedAcceptedIdentity = evaluation.mode === "SOURCE_CHANGE" ? evaluation.acceptedIdentity : null;
+  const pairs: Array<[string, unknown, unknown]> = [
+    ["organizationId", aggregate.organizationId, undefined],
+    ["workspaceId", aggregate.workspaceId, undefined],
+    ["goalId", aggregate.goalId, scope.goalId],
+    ["repositoryId", aggregate.repositoryId, undefined],
+    ["repositoryBindingId", aggregate.repositoryBindingId, scope.repositoryBindingId],
+    ["goalVersionId", aggregate.goalVersionId, scope.goalVersionId],
+    ["mode", aggregate.mode, scope.mode],
+    ["custodyRevision", aggregate.custodyRevision, evaluation.mode === "SOURCE_CHANGE" ? evaluation.acceptedIdentity.custodyRevision : null],
+    ["identityDigest", aggregate.identityDigest, identityDigest],
+  ];
+  for (const [field, actual, expected] of pairs) {
+    if (expected !== undefined && actual !== expected) fail("GOAL_GIT_CUSTODY_IDENTITY_CONFLICT", `${field} does not match the durable custody identity`);
+  }
+  const storedAcceptedIdentity = aggregate.acceptedIdentity === Prisma.DbNull ? null : aggregate.acceptedIdentity ?? null;
+  if (stableSerialize(storedAcceptedIdentity) !== stableSerialize(expectedAcceptedIdentity)) {
+    fail("GOAL_GIT_CUSTODY_IDENTITY_CONFLICT", "acceptedIdentity does not match the durable custody identity");
+  }
+}
+
+async function assertWriterLeaseAuditEvent(tx: Tx, input: RecordGoalGitCustodyRevisionInput, evaluation: GoalGitCustodyEvaluationInput): Promise<void> {
+  const eventId = input.writerLeaseAuditEventId ?? null;
+  if (evaluation.mode === "NO_SOURCE_CHANGE") {
+    if (eventId !== null) fail("WRITER_LEASE_AUDIT_SCOPE_INVALID", "NO_SOURCE_CHANGE cannot reference a writer lease audit event");
+    return;
+  }
+  const authorityStatus = evaluation.currentWriterAuthority.status;
+  if (authorityStatus === "UNPROVEN") {
+    if (eventId !== null) fail("WRITER_LEASE_AUDIT_SCOPE_INVALID", "UNPROVEN writer authority cannot reference a writer lease audit event");
+    return;
+  }
+  if (eventId === null) fail("WRITER_LEASE_AUDIT_REQUIRED", "writer authority observations require an existing WriterLease AuditEvent identity");
+  if (!tx.auditEvent?.findUnique) fail("WRITER_LEASE_AUDIT_UNAVAILABLE", "writer lease audit authority is unavailable", 503);
+  const event = await tx.auditEvent.findUnique({ where: { id: eventId } });
+  const acceptedLease = evaluation.acceptedIdentity.writerLease;
+  const bindingId = evaluation.acceptedIdentity.repositoryBindingId;
+  if (!event || event.organizationId !== input.organizationId || event.resourceType !== "WRITER_LEASE" || event.resourceId !== bindingId || !(WRITER_LEASE_LEDGER_ACTIONS as readonly string[]).includes(event.action)) {
+    fail("WRITER_LEASE_AUDIT_INVALID", "the referenced WriterLease AuditEvent is missing or outside the custody scope");
+  }
+  if (!event.metadata || typeof event.metadata !== "object" || Array.isArray(event.metadata)) {
+    fail("WRITER_LEASE_AUDIT_INVALID", "the WriterLease AuditEvent metadata is missing");
+  }
+  const metadata = event.metadata as Record<string, unknown>;
+  if (metadata.organizationId !== input.organizationId || metadata.workspaceId !== input.workspaceId || metadata.repositoryBindingId !== bindingId || metadata.action !== event.action) {
+    fail("WRITER_LEASE_AUDIT_INVALID", "the WriterLease AuditEvent scope metadata is invalid");
+  }
+  let lease: ReturnType<typeof parseWriterLease>;
+  try {
+    lease = parseWriterLease(metadata.lease);
+  } catch {
+    fail("WRITER_LEASE_AUDIT_INVALID", "the WriterLease AuditEvent lease payload is invalid");
+  }
+  if (lease.repositoryBindingId !== bindingId || lease.leaseId !== acceptedLease.leaseId || lease.epoch !== acceptedLease.epoch || lease.fencingToken !== acceptedLease.fencingToken || computeWriterLeaseDigest(lease) !== acceptedLease.leaseDigest) {
+    fail("WRITER_LEASE_AUDIT_INVALID", "the WriterLease AuditEvent lease identity or fence is invalid");
+  }
+  const scope: WriterLeaseCustodyScope = {
+    organizationId: input.organizationId,
+    workspaceId: input.workspaceId,
+    repositoryBindingId: bindingId,
+  };
+  const store = new PrismaWriterLeaseCustodyStore(tx as PrismaClient);
+  const readOnlyStore = {
+    listEvents: (requestedScope: WriterLeaseCustodyScope) => store.listEvents(requestedScope),
+    appendEvent: async () => { fail("WRITER_LEASE_AUDIT_INVALID", "custody verification cannot append WriterLease events"); },
+  };
+  let custody;
+  try {
+    custody = await readWriterLeaseCustody(readOnlyStore, scope);
+  } catch {
+    fail("WRITER_LEASE_AUDIT_INVALID", "the WriterLease AuditEvent ledger is stale, ambiguous, or malformed");
+  }
+  if (!custody.lease || custody.lease.leaseId !== acceptedLease.leaseId || computeWriterLeaseDigest(custody.lease) !== acceptedLease.leaseDigest) {
+    fail("WRITER_LEASE_AUDIT_INVALID", "the WriterLease custody readback does not match the accepted lease");
+  }
+  const authority = evaluation.currentWriterAuthority;
+  if (authority.status === "ACTIVE") {
+    if (custody.resolutionStatus !== "ACTIVE" || custody.writerAuthority !== "ACTIVE" || custody.currentEpoch !== acceptedLease.epoch || custody.currentFencingToken !== acceptedLease.fencingToken) {
+      fail("WRITER_LEASE_AUDIT_INVALID", "the active WriterLease custody readback is stale or fenced");
+    }
+  } else if (authority.status === "RELEASED" || authority.status === "FENCED" || authority.status === "SUPERSEDED") {
+    if (custody.resolutionStatus !== "FENCED" || custody.writerAuthority !== "RELEASED" || (custody.currentEpoch ?? 0) <= acceptedLease.epoch || (custody.currentFencingToken ?? 0) <= acceptedLease.fencingToken) {
+      fail("WRITER_LEASE_AUDIT_INVALID", "the terminal WriterLease custody readback is stale or unproven");
+    }
+  }
+}
+
+function readback(aggregate: any, revision: any): GoalGitCustodyReadback {
+  if (!aggregate || !revision) fail("GOAL_GIT_CUSTODY_NOT_PROVEN", "the Goal has no authoritative durable custody revision");
+  if (aggregate.currentRevision !== revision.revision || aggregate.currentDecisionDigest !== revision.decisionDigest || aggregate.identityDigest !== revision.identityDigest || aggregate.currentState !== revision.state) {
+    fail("GOAL_GIT_CUSTODY_LEDGER_INTEGRITY_FAILURE", "the durable custody aggregate and revision ledger disagree", 500);
+  }
+  if (digest(revision.evaluation) !== revision.evaluationDigest || digest(revision.decision) !== revision.decisionDigest) {
+    fail("GOAL_GIT_CUSTODY_LEDGER_INTEGRITY_FAILURE", "the durable custody payload digest is invalid", 500);
+  }
+  let evaluation: GoalGitCustodyEvaluationInput;
+  try {
+    evaluation = parseGoalGitCustodyEvaluationInput(revision.evaluation);
+  } catch {
+    fail("GOAL_GIT_CUSTODY_LEDGER_INTEGRITY_FAILURE", "the durable custody evaluation payload is invalid", 500);
+  }
+  if (evaluation.mode !== revision.mode) fail("GOAL_GIT_CUSTODY_LEDGER_INTEGRITY_FAILURE", "the durable custody mode is invalid", 500);
+  const decision = revision.decision as GoalGitCustodyDecision;
+  return {
+    custodyId: aggregate.id,
+    organizationId: aggregate.organizationId,
+    workspaceId: aggregate.workspaceId,
+    goalId: aggregate.goalId,
+    repositoryId: aggregate.repositoryId,
+    repositoryBindingId: aggregate.repositoryBindingId,
+    goalVersionId: aggregate.goalVersionId,
+    mode: aggregate.mode,
+    custodyRevision: aggregate.custodyRevision ?? null,
+    identityDigest: aggregate.identityDigest,
+    currentRevision: aggregate.currentRevision,
+    currentState: aggregate.currentState,
+    currentDecisionDigest: aggregate.currentDecisionDigest,
+    revisionId: revision.id,
+    revision: revision.revision,
+    evaluation,
+    decision,
+    auditEventId: revision.auditEventId,
+    writerLeaseAuditEventId: revision.writerLeaseAuditEventId ?? null,
+    recordedByUserId: revision.recordedByUserId ?? null,
+    observedAt: iso(revision.observedAt, "observedAt"),
+    createdAt: iso(revision.createdAt, "createdAt"),
+  };
+}
+
+async function readbackForCustody(tx: Tx, aggregate: any): Promise<GoalGitCustodyReadback> {
+  const revision = await findRevision(tx, aggregate.id, { revision: aggregate.currentRevision });
+  return readback(aggregate, revision);
+}
+
+async function recordWithinTransaction(tx: Tx, input: RecordGoalGitCustodyRevisionInput): Promise<GoalGitCustodyReadback> {
+  if (!hasModel(tx)) fail("RUNTIME_NOT_READY", "Goal Git custody persistence is not configured", 503);
+  const evaluation = parseGoalGitCustodyEvaluationInput(input.evaluation);
+  const scope = scopeOf(evaluation);
+  const identityDigest = evaluationIdentityDigest(evaluation);
+  const requestDigest = digest({ evaluation, writerLeaseAuditEventId: input.writerLeaseAuditEventId ?? null });
+  const goal = await lockGoal(tx, scope.goalId);
+  if (!goal || goal.organizationId !== input.organizationId || goal.workspaceId !== input.workspaceId) fail("GOAL_NOT_FOUND", "the Goal was not found in the requested scope", 404);
+
+  if (tx.organization?.findUnique && tx.workspace?.findUnique) {
+    const [organization, workspace] = await Promise.all([
+      tx.organization.findUnique({ where: { id: input.organizationId }, select: { id: true, active: true } }),
+      tx.workspace.findUnique({ where: { id: input.workspaceId }, select: { id: true, organizationId: true, active: true } }),
+    ]);
+    if (!organization?.active || !workspace?.active || workspace.organizationId !== input.organizationId) fail("WORKSPACE_AUTHORITY_INVALID", "organization and workspace authority must be active", 403);
+  }
+
+  const binding = tx.goalRepoBinding?.findUnique
+    ? await tx.goalRepoBinding.findUnique({ where: { id: scope.repositoryBindingId } })
+    : null;
+  if (tx.goalRepoBinding?.findUnique && (!binding || binding.organizationId !== input.organizationId || binding.workspaceId !== input.workspaceId || binding.goalId !== scope.goalId || binding.goalVersionId !== scope.goalVersionId)) {
+    fail("GOAL_REPOSITORY_BINDING_NOT_FOUND", "the custody identity references no matching GoalRepoBinding", 404);
+  }
+  const version = tx.goalVersion?.findUnique
+    ? await tx.goalVersion.findUnique({ where: { id: scope.goalVersionId } })
+    : null;
+  if (tx.goalVersion?.findUnique && (!version || version.organizationId !== input.organizationId || version.workspaceId !== input.workspaceId || version.goalId !== scope.goalId || version.id !== scope.goalVersionId)) {
+    fail("GOAL_VERSION_NOT_FOUND", "the custody identity references no matching GoalVersion", 404);
+  }
+  const repositoryId = binding?.repositoryId ?? (tx.logicalRepository?.findUnique ? undefined : scope.repositoryBindingId);
+  const repository = tx.logicalRepository?.findUnique && repositoryId
+    ? await tx.logicalRepository.findUnique({ where: { id: repositoryId } })
+    : null;
+  if (tx.logicalRepository?.findUnique && (!repository || repository.organizationId !== input.organizationId || repository.workspaceId !== input.workspaceId)) {
+    fail("REPOSITORY_NOT_FOUND", "the custody identity references no repository in the requested scope", 404);
+  }
+
+  let aggregate = await findCustody(tx, { goalId: scope.goalId, organizationId: input.organizationId, workspaceId: input.workspaceId, mode: scope.mode, identityDigest });
+  if (!aggregate) {
+    if (!tx.goalGitCustody?.create) fail("RUNTIME_NOT_READY", "Goal Git custody persistence is not configured", 503);
+    aggregate = await tx.goalGitCustody.create({ data: {
+      id: randomUUID(),
+      organizationId: input.organizationId,
+      workspaceId: input.workspaceId,
+      goalId: scope.goalId,
+      repositoryId: repositoryId ?? scope.repositoryBindingId,
+      repositoryBindingId: scope.repositoryBindingId,
+      goalVersionId: scope.goalVersionId,
+      contractVersion: GOAL_GIT_CUSTODY_CONTRACT_VERSION,
+      mode: scope.mode,
+      custodyRevision: evaluation.mode === "SOURCE_CHANGE" ? evaluation.acceptedIdentity.custodyRevision : null,
+      // Prisma's DbNull is SQL NULL. Passing JS null would write JSON null and
+      // violate the NO_SOURCE_CHANGE source-identity check.
+      acceptedIdentity: evaluation.mode === "SOURCE_CHANGE" ? evaluation.acceptedIdentity : Prisma.DbNull,
+      identityDigest,
+      currentRevision: 0,
+      currentState: null,
+      currentDecisionDigest: null,
+    } });
+  }
+  aggregate = await lockCustody(tx, aggregate.id) ?? aggregate;
+  assertIdentityMatchesAggregate(aggregate, evaluation, identityDigest, scope);
+
+  const existingRevision = await findRevision(tx, aggregate.id, { idempotencyKey: input.idempotencyKey });
+  if (existingRevision) {
+    if (existingRevision.requestDigest !== requestDigest) fail("GOAL_GIT_CUSTODY_IDEMPOTENCY_CONFLICT", "the custody idempotency key was reused with different evidence");
+    return readback(aggregate, existingRevision);
+  }
+  if (input.expectedCurrentRevision !== undefined && input.expectedCurrentRevision !== aggregate.currentRevision) fail("GOAL_GIT_CUSTODY_REVISION_STALE", "the custody aggregate revision is stale");
+
+  const decision = evaluateGoalGitCustody(evaluation);
+  await assertWriterLeaseAuditEvent(tx, input, evaluation);
+  const revision = aggregate.currentRevision + 1;
+  const evaluationDigest = digest(evaluation);
+  const decisionDigest = digest(decision);
+  const auditEventId = randomUUID();
+  const revisionData = {
+    id: randomUUID(),
+    custodyId: aggregate.id,
+    organizationId: input.organizationId,
+    workspaceId: input.workspaceId,
+    goalId: scope.goalId,
+    revision,
+    contractVersion: GOAL_GIT_CUSTODY_CONTRACT_VERSION,
+    mode: scope.mode,
+    identityDigest,
+    evaluation,
+    evaluationDigest,
+    state: decision.state,
+    commitEligible: decision.commitEligible,
+    pushEligible: decision.pushEligible,
+    sourceCustodyClosed: decision.sourceCustodyClosed,
+    retirementEligible: decision.retirementEligible,
+    successorAdmission: decision.successorAdmission,
+    decision,
+    decisionDigest,
+    idempotencyKey: bounded(input.idempotencyKey, "idempotencyKey"),
+    requestDigest,
+    observedAt: new Date(),
+    auditEventId,
+    writerLeaseAuditEventId: input.writerLeaseAuditEventId ?? null,
+    recordedByUserId: input.recordedByUserId ?? null,
+  };
+  await tx.auditEvent.create({ data: {
+    id: auditEventId,
+    organizationId: input.organizationId,
+    actorUserId: input.recordedByUserId ?? null,
+    action: "GOAL_GIT_CUSTODY_REVISION_RECORDED",
+    resourceType: "GOAL_GIT_CUSTODY",
+    resourceId: aggregate.id,
+    metadata: {
+      custodyId: aggregate.id,
+      goalId: scope.goalId,
+      mode: scope.mode,
+      revision,
+      identityDigest,
+      state: decision.state,
+      decisionDigest,
+      evaluationDigest,
+      requestDigest,
+      writerLeaseAuditEventId: input.writerLeaseAuditEventId ?? null,
+    },
+  } });
+  const created = await tx.goalGitCustodyRevision.create({ data: revisionData });
+  const updated = await tx.goalGitCustody.update({
+    where: { id: aggregate.id },
+    data: { currentRevision: revision, currentState: decision.state, currentDecisionDigest: decisionDigest },
+  });
+  return readback(updated, created);
+}
+
+async function serializable<T>(prisma: Db, work: (tx: Tx) => Promise<T>): Promise<T> {
+  let lastError: unknown;
+  const maxAttempts = 5;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    try {
+      return await prisma.$transaction(work, { isolationLevel: "Serializable" });
+    } catch (error: any) {
+      // Prisma surfaces a serialization failure raised by an explicit
+      // SELECT ... FOR UPDATE as P2010 with PostgreSQL SQLSTATE 40001,
+      // while transaction-level conflicts may be reported as P2034. Treat
+      // both forms (plus the unique-race P2002) as safe, bounded retries so
+      // concurrent custody writers converge on monotonic revisions.
+      const sqlState = typeof error?.meta?.code === "string" ? error.meta.code : undefined;
+      const retryable = error?.code === "P2002"
+        || error?.code === "P2034"
+        || (error?.code === "P2010" && (sqlState === "40001" || sqlState === "40P01"));
+      if (!retryable) throw error;
+      if (attempt === maxAttempts - 1) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 5 * (attempt + 1)));
+    }
+  }
+  throw new Error("GOAL_GIT_CUSTODY_TRANSACTION_RETRY_EXHAUSTED");
+}
+
+export async function recordGoalGitCustodyRevision(prisma: PrismaClient, input: RecordGoalGitCustodyRevisionInput): Promise<GoalGitCustodyReadback> {
+  return serializable(prisma as Db, (tx) => recordWithinTransaction(tx, input));
+}
+
+export async function readGoalGitCustody(prisma: PrismaClient, input: { organizationId: string; workspaceId: string; goalId: string; custodyId?: string; revision?: number }): Promise<GoalGitCustodyReadback> {
+  return serializable(prisma as Db, async (tx) => {
+    if (!hasModel(tx)) fail("RUNTIME_NOT_READY", "Goal Git custody persistence is not configured", 503);
+    const goalId = uuid(input.goalId, "goalId");
+    let aggregate: any | null;
+    if (input.custodyId) {
+      aggregate = await findCustody(tx, { id: input.custodyId, organizationId: input.organizationId, workspaceId: input.workspaceId, goalId });
+    } else if (typeof tx.goalGitCustody.findMany === "function") {
+      const aggregates = await tx.goalGitCustody.findMany({ where: { organizationId: input.organizationId, workspaceId: input.workspaceId, goalId }, orderBy: { createdAt: "asc" } });
+      if (aggregates.length > 1) fail("GOAL_GIT_CUSTODY_AMBIGUOUS", "the Goal has multiple durable custody identities; an explicit custodyId is required");
+      aggregate = aggregates[0] ?? null;
+    } else {
+      aggregate = await findCustody(tx, { organizationId: input.organizationId, workspaceId: input.workspaceId, goalId });
+    }
+    if (!aggregate) fail("GOAL_GIT_CUSTODY_NOT_PROVEN", "the Goal has no authoritative durable custody aggregate");
+    if (input.revision !== undefined && input.revision !== aggregate.currentRevision) fail("GOAL_GIT_CUSTODY_REVISION_STALE", "the requested custody revision is not current");
+    return readbackForCustody(tx, aggregate);
+  });
+}
+
+async function assertionForGoal(tx: Tx, goalId: string, assertion: GoalGitCustodyAssertion): Promise<GoalGitCustodyReadback> {
+  if (!hasModel(tx)) return null as never;
+  const located = await findCustody(tx, { id: assertion.custodyId, goalId: uuid(goalId, "goalId") });
+  const aggregate = located ? await lockCustody(tx, located.id) ?? located : null;
+  if (!aggregate || aggregate.goalId !== goalId || aggregate.identityDigest !== assertion.identityDigest) fail("GOAL_GIT_CUSTODY_ASSERTION_INVALID", "the custody assertion does not match the predecessor Goal");
+  if (aggregate.currentRevision !== assertion.revision) fail("CUSTODY_STALE", "the predecessor custody revision is stale");
+  return readbackForCustody(tx, aggregate);
+}
+
+function successorAllowed(read: GoalGitCustodyReadback): void {
+  const decision = read.decision;
+  if (decision.successorAdmission !== "ALLOWED") fail("CUSTODY_STALE", "successor admission is blocked by authoritative source custody");
+  if (decision.state === "CUSTODY_STALE" || decision.state === "RECONCILIATION_REQUIRED") fail("CUSTODY_STALE", "successor admission is blocked by authoritative source custody");
+  if (read.evaluation.mode === "NO_SOURCE_CHANGE") {
+    if (!read.evaluation.explicitTerminalProof) fail("RECONCILIATION_REQUIRED", "NO_SOURCE_CHANGE requires explicit terminal proof");
+    return;
+  }
+  if (!decision.sourceCustodyClosed || !["SOURCE_CUSTODY_CLOSED", "RETIREMENT_ELIGIBLE", "RETIRED"].includes(decision.state)) {
+    fail("RECONCILIATION_REQUIRED", "successor admission requires closed source custody");
+  }
+}
+
+export async function assertAuthoritativePredecessorCustody(prismaOrTx: PrismaClient | Tx, goalId: string, assertion?: GoalGitCustodyAssertion): Promise<void> {
+  const db = prismaOrTx as Db;
+  const work = async (tx: Tx) => {
+    if (!hasModel(tx)) fail("RUNTIME_NOT_READY", "Goal Git custody persistence is not configured", 503);
+    if (!assertion) fail("GOAL_GIT_CUSTODY_REQUIRED", "authoritative predecessor custody is required for successor admission");
+    successorAllowed(await assertionForGoal(tx, goalId, assertion));
+  };
+  if (typeof db.$transaction === "function") await serializable(db, work);
+  else await work(db);
+}
+
+export async function assertAuthoritativeCloseoutCustody(tx: Tx, goalId: string, assertion?: GoalGitCustodyAssertion): Promise<GoalGitCustodyReadback | null> {
+  if (!hasModel(tx)) fail("RUNTIME_NOT_READY", "Goal Git custody persistence is not configured", 503);
+  if (!assertion) fail("GOAL_GIT_CUSTODY_REQUIRED", "authoritative source custody is required for lifecycle closeout");
+  const read = await assertionForGoal(tx, goalId, assertion);
+  if (!read.decision.sourceCustodyClosed || !["SOURCE_CUSTODY_CLOSED", "RETIREMENT_ELIGIBLE", "RETIRED"].includes(read.decision.state)) {
+    fail("SOURCE_CUSTODY_NOT_CLOSED", "lifecycle closeout requires SOURCE_CUSTODY_CLOSED authority");
+  }
+  return read;
+}

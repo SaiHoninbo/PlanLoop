@@ -12,13 +12,15 @@ const servicePath = join(cloudDir, "src", "goalLifecycleCloseoutService.ts");
 const baseline = "281ad1fc9bebd465c6e006cdde43edb87c36dfdb";
 
 describe("0017 Goal lifecycle closeout migration", () => {
-  it("remains ordered immediately before the approved successor migration", () => {
+  it("remains ordered in the accepted forward migration lineage", () => {
     const migrations = readdirSync(migrationsDir).filter((entry) => /^\d{4}_/.test(entry)).sort();
-    expect(migrations).toHaveLength(18);
+    expect(migrations).toHaveLength(20);
     expect(migrations[0]).toMatch(/^0001_/);
-    expect(migrations.at(-2)).toBe("0017_goal_lifecycle_closeout_escrow");
-    expect(migrations.at(-1)).toBe("0018_goal_repo_binding_append_only");
-    expect(migrations.map((entry) => Number(entry.slice(0, 4)))).toEqual(Array.from({ length: 18 }, (_, index) => index + 1));
+    expect(migrations.at(-4)).toBe("0017_goal_lifecycle_closeout_escrow");
+    expect(migrations.at(-3)).toBe("0018_goal_repo_binding_append_only");
+    expect(migrations.at(-2)).toBe("0019_projects_card_persistence");
+    expect(migrations.at(-1)).toBe("0020_goal_git_custody_durable");
+    expect(migrations.map((entry) => Number(entry.slice(0, 4)))).toEqual(Array.from({ length: 20 }, (_, index) => index + 1));
   });
 
   it("leaves 0001-0016 byte-identical and makes 0017 additive", () => {

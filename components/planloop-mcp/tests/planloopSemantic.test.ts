@@ -1,9 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import type { AuthoritativeGoalRepoBindingReadback } from "@planloop/shared-contracts";
 import { LocalArtifactSemanticProvider } from "../src/semantic/localArtifactSemanticProvider.js";
 import { parseConfig } from "../src/config.js";
 import { createPolicyContext } from "../src/policy.js";
@@ -16,6 +18,75 @@ async function withTempRoot<T>(run: (root: string) => Promise<T>): Promise<T> {
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }
+}
+
+async function createPlanloopComponentFixture(repositoryRoot: string): Promise<string> {
+  const componentRoot = path.join(repositoryRoot, "components", "planloop-mcp");
+  await Promise.all([
+    fs.mkdir(path.join(componentRoot, "docs"), { recursive: true }),
+    fs.mkdir(path.join(componentRoot, "src"), { recursive: true }),
+    fs.mkdir(path.join(componentRoot, "tests"), { recursive: true }),
+    fs.mkdir(path.join(componentRoot, ".mcp-runtime"), { recursive: true }),
+  ]);
+  await Promise.all([
+    fs.writeFile(path.join(componentRoot, "docs", "planloop-product-boundary.md"), "# boundary\n", "utf8"),
+    fs.writeFile(path.join(componentRoot, "src", "index.ts"), "export {};\n", "utf8"),
+  ]);
+  return componentRoot;
+}
+
+function git(repositoryRoot: string, args: string[]): void {
+  execFileSync("git", args, { cwd: repositoryRoot, stdio: "ignore" });
+}
+
+function gitOutput(repositoryRoot: string, args: string[]): string {
+  return execFileSync("git", args, { cwd: repositoryRoot, encoding: "utf8" }).trim();
+}
+
+const AUTHORITATIVE_GOAL_ID = "11111111-1111-4111-8111-111111111111";
+const AUTHORITATIVE_WORKSPACE_ID = "22222222-2222-4222-8222-222222222222";
+const AUTHORITATIVE_ORGANIZATION_ID = "33333333-3333-4333-8333-333333333333";
+const AUTHORITATIVE_VERSION_ID = "44444444-4444-4444-8444-444444444444";
+const AUTHORITATIVE_BINDING_ID = "55555555-5555-4555-8555-555555555555";
+const AUTHORITATIVE_REPOSITORY_ID = "66666666-6666-4666-8666-666666666666";
+const AUTHORITATIVE_SESSION_ID = "77777777-7777-4777-8777-777777777777";
+const AUTHORITATIVE_REMOTE = "https://github.com/example/planloop";
+
+function authoritativeReadback(remote = AUTHORITATIVE_REMOTE): AuthoritativeGoalRepoBindingReadback {
+  return {
+    authority: "CLOUD_AUTHORITATIVE",
+    source: "cloud_control_plane",
+    goal: {
+      goalId: AUTHORITATIVE_GOAL_ID,
+      workspaceId: AUTHORITATIVE_WORKSPACE_ID,
+      organizationId: AUTHORITATIVE_ORGANIZATION_ID,
+      codexGoalId: "codex-goal-1",
+      planloopDisposition: null,
+      providerState: "ACTIVE",
+    },
+    goalVersion: {
+      goalVersionId: AUTHORITATIVE_VERSION_ID,
+      goalVersion: 3,
+      contractDigest: "a".repeat(64),
+      contractSchemaVersion: 1,
+    },
+    binding: {
+      bindingId: AUTHORITATIVE_BINDING_ID,
+      workspaceId: AUTHORITATIVE_WORKSPACE_ID,
+      sessionId: AUTHORITATIVE_SESSION_ID,
+      goalId: AUTHORITATIVE_GOAL_ID,
+      goalVersionId: AUTHORITATIVE_VERSION_ID,
+      goalVersion: 3,
+      legacyActiveGoalRef: "codex-goal-1",
+      repositoryId: AUTHORITATIVE_REPOSITORY_ID,
+      canonicalRemoteIdentity: remote,
+      branch: "main",
+      inheritedHead: "f".repeat(40),
+      inheritedStatusDigest: "b".repeat(64),
+      authorityRevision: 7,
+      boundAt: new Date(Date.now() - 2_000).toISOString(),
+    },
+  };
 }
 
 test("LocalArtifactSemanticProvider uses its explicit artifact root", async () => {
@@ -36,6 +107,59 @@ test("LocalArtifactSemanticProvider uses its explicit artifact root", async () =
   });
 });
 
+test("semantic provider separates component artifacts from the monorepo Git root", async () => {
+  await withTempRoot(async repositoryRoot => {
+    const componentRoot = await createPlanloopComponentFixture(repositoryRoot);
+    await fs.writeFile(path.join(repositoryRoot, "README.md"), "# PlanLoop\n", "utf8");
+    git(repositoryRoot, ["init", "-q"]);
+    git(repositoryRoot, ["add", "."]);
+    git(repositoryRoot, ["-c", "user.name=PlanLoop Test", "-c", "user.email=test@example.com", "commit", "-qm", "fixture"]);
+
+    const provider = new LocalArtifactSemanticProvider({
+      artifactRoot: componentRoot,
+      repositoryRoot,
+      rootLabel: "PLANLOOP",
+    });
+    const gap = await provider.implementationGap();
+    assert.deepEqual(gap.chain.map(stage => stage.state), ["PROVEN", "PROVEN", "PROVEN", "PROVEN", "PROVEN"]);
+
+    const source = await provider.sourceChangeSummary({ baselineHead: gitOutput(repositoryRoot, ["rev-parse", "HEAD"]), comparisonRef: "HEAD" });
+    assert.equal(source.state, "PROVEN");
+    assert.equal(source.alignment, "EQUAL");
+    assert.match(source.observed_head ?? "", /^[0-9a-f]{40}$/);
+  });
+});
+
+test("semantic provider fails closed when the component root is missing or escapes the repository", async () => {
+  await withTempRoot(async repositoryRoot => {
+    const missingComponentRoot = path.join(repositoryRoot, "components", "planloop-mcp");
+    const missing = new LocalArtifactSemanticProvider({ artifactRoot: missingComponentRoot, repositoryRoot });
+    assert.deepEqual((await missing.implementationGap()).chain.map(stage => stage.state), [
+      "NOT_FOUND", "NOT_FOUND", "NOT_FOUND", "NOT_FOUND", "NOT_FOUND",
+    ]);
+
+    await assert.rejects(
+      Promise.resolve().then(() => new LocalArtifactSemanticProvider({
+        artifactRoot: path.join(repositoryRoot, "..", "outside"),
+        repositoryRoot,
+      })),
+      /within repositoryRoot/,
+    );
+
+    const outside = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-semantic-component-outside-"));
+    const link = path.join(repositoryRoot, "components-link");
+    try {
+      await fs.symlink(outside, link);
+      const symlinked = new LocalArtifactSemanticProvider({ artifactRoot: link, repositoryRoot });
+      assert.deepEqual((await symlinked.implementationGap()).chain.map(stage => stage.state), [
+        "NOT_FOUND", "NOT_FOUND", "NOT_FOUND", "NOT_FOUND", "NOT_FOUND",
+      ]);
+    } finally {
+      await fs.rm(outside, { recursive: true, force: true });
+    }
+  });
+});
+
 test("semantic provider rejects unsafe and missing run artifacts without path disclosure", async () => {
   await withTempRoot(async root => {
     const provider = new LocalArtifactSemanticProvider({ artifactRoot: root });
@@ -44,6 +168,49 @@ test("semantic provider rejects unsafe and missing run artifacts without path di
     const goal = await provider.goalState();
     assert.equal(goal.state, "NOT_MATERIALIZED");
     assert.equal(goal.authority, "NOT_PROVEN");
+  });
+});
+
+test("semantic provider projects only a verified request-scoped Cloud Goal binding", async () => {
+  const readback = authoritativeReadback();
+  const provider = new LocalArtifactSemanticProvider({
+    artifactRoot: "/tmp",
+    authoritativeGoalReadback: readback,
+    rootLabel: "PLANLOOP",
+  });
+  const goal = await provider.goalState();
+  assert.equal(goal.state, "PROVEN");
+  assert.equal(goal.goal_id, AUTHORITATIVE_GOAL_ID);
+  assert.equal(goal.plan_id, null);
+  assert.equal(goal.slice_id, null);
+  assert.equal(goal.authority, "NOT_PROVEN");
+  assert.equal(goal.source, "local_artifact_only");
+  assert.equal(goal.authoritative_readback?.authority, "CLOUD_AUTHORITATIVE");
+  assert.equal(goal.authoritative_readback?.source, "cloud_control_plane");
+  assert.equal(goal.authoritative_readback?.authority_revision, 7);
+});
+
+test("semantic provider does not consume local forged or legacy Goal files", async () => {
+  await withTempRoot(async root => {
+    await fs.mkdir(path.join(root, ".mcp-runtime"), { recursive: true });
+    await fs.writeFile(path.join(root, ".mcp-runtime", "authoritative-goal-repo-binding.json"), JSON.stringify(authoritativeReadback()), "utf8");
+    await fs.writeFile(path.join(root, ".mcp-runtime", "CODEX_GOAL_BINDING_READBACK.yaml"), "authority: CLOUD_AUTHORITATIVE\n", "utf8");
+    const provider = new LocalArtifactSemanticProvider({ artifactRoot: root, rootLabel: "PLANLOOP" });
+    const goal = await provider.goalState();
+    assert.equal(goal.state, "NOT_MATERIALIZED");
+    assert.equal(goal.goal_id, null);
+    assert.equal(goal.authoritative_readback, null);
+  });
+});
+
+test("semantic provider requires the request-scoped readback object to be supplied by the caller", async () => {
+  await withTempRoot(async root => {
+    const provider = new LocalArtifactSemanticProvider({ artifactRoot: root, rootLabel: "PLANLOOP" });
+    const goal = await provider.goalState();
+    assert.equal(goal.state, "NOT_MATERIALIZED");
+    assert.equal(goal.authority, "NOT_PROVEN");
+    assert.equal(goal.goal_id, null);
+    assert.equal(goal.authoritative_readback, null);
   });
 });
 
@@ -58,7 +225,7 @@ test("source change summary stays UNPROVEN without an explicit baseline", async 
   });
 });
 
-test("legacy tools/list exposes all seventeen tools", async () => {
+test("legacy tools/list exposes the frozen readonly tool surface", async () => {
   await withTempRoot(async root => {
     const config = parseConfig(["--root", root, "--port", "18887"]);
     const context = await createPolicyContext(config);
@@ -91,6 +258,7 @@ test("legacy tools/list exposes all seventeen tools", async () => {
         "list_repositories",
         "resolve_repository",
         "planloop_context_get",
+        "planloop_genesis_admission_intent_prepare",
         "planloop_runs_list",
         "planloop_run_get",
         "planloop_review_packet_get",
@@ -176,6 +344,84 @@ test("semantic provider rejects foreign aliases and non-PlanLoop primary roots",
         });
         assert.equal(response.status, 200);
         assert.match(await response.text(), /REPOSITORY_ALIAS_NOT_FOUND/);
+      } finally {
+        await new Promise<void>(resolve => server.close(() => resolve()));
+      }
+    });
+  });
+});
+
+test("semantic tools resolve the named PlanLoop root when it is not roots[0]", async () => {
+  await withTempRoot(async foreignRoot => {
+    await withTempRoot(async planloopRoot => {
+      const runId = "20260905T120000Z-aabbccdd";
+      const componentRoot = await createPlanloopComponentFixture(planloopRoot);
+      await fs.mkdir(path.join(componentRoot, ".orchestrator", "runs", runId), { recursive: true });
+      await fs.writeFile(path.join(componentRoot, ".orchestrator", "runs", runId, "request.md"), "# Selected PlanLoop root\n", "utf8");
+      await fs.mkdir(path.join(foreignRoot, ".orchestrator", "runs", "20260905T120000Z-deadbeef"), { recursive: true });
+      await fs.writeFile(path.join(foreignRoot, ".orchestrator", "runs", "20260905T120000Z-deadbeef", "request.md"), "# Foreign root\n", "utf8");
+
+      const config = parseConfig([
+        "--root-map", `foreign=${foreignRoot}`,
+        "--root-map", `planloop=${planloopRoot}`,
+        "--port", "18887",
+      ]);
+      const context = await createPolicyContext(config);
+      const app = createReadonlyApp(context);
+      const server = await new Promise<http.Server>((resolve, reject) => {
+        const candidate = app.listen(0, "127.0.0.1", () => resolve(candidate));
+        candidate.once("error", reject);
+      });
+      const call = async (name: string, args: Record<string, unknown>) => {
+        const address = server.address();
+        assert.ok(address && typeof address === "object");
+        const result = await fetch(`http://127.0.0.1:${address.port}/mcp`, {
+          method: "POST",
+          headers: { accept: "application/json, text/event-stream", "content-type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: name, method: "tools/call", params: { name, arguments: args } }),
+        });
+        const body = await result.text();
+        const dataLine = body.split(/\r?\n/).find(line => line.startsWith("data:"));
+        assert.ok(dataLine, name);
+        const payload = JSON.parse(dataLine.slice("data:".length).trim()) as { result?: { structuredContent?: Record<string, unknown> } };
+        return payload.result?.structuredContent ?? {};
+      };
+
+      try {
+        const runs = await call("planloop_runs_list", { repository_alias: "planloop" });
+        assert.equal(runs.root_label, "PLANLOOP");
+        assert.deepEqual(runs.errors, []);
+        assert.equal(((runs.data as { runs?: Array<{ run_id?: string }> }).runs ?? [])[0]?.run_id, runId);
+
+        const project = await call("planloop_project_state_get", { repository_alias: "planloop" });
+        assert.equal(project.root_label, "PLANLOOP");
+        assert.deepEqual(project.errors, []);
+        assert.equal((project.data as { state?: string }).state, "PROVEN");
+
+        const gap = await call("planloop_implementation_gap_get", { repository_alias: "planloop" });
+        assert.deepEqual(
+          ((gap.data as { chain?: Array<{ state?: string }> }).chain ?? []).map(stage => stage.state),
+          ["PROVEN", "PROVEN", "PROVEN", "PROVEN", "PROVEN"],
+        );
+
+        const goal = await call("planloop_goal_state_get", { repository_alias: "planloop" });
+        assert.equal(goal.root_label, "PLANLOOP");
+        assert.deepEqual(goal.errors, []);
+        assert.equal((goal.data as { state?: string }).state, "NOT_MATERIALIZED");
+
+        const source = await call("planloop_source_change_summary_get", {
+          repository_alias: "planloop",
+          baseline_head: "HEAD",
+          comparison_ref: "HEAD",
+        });
+        assert.equal(source.root_label, "PLANLOOP");
+        assert.deepEqual(source.errors, []);
+
+        const missingAlias = await call("planloop_project_state_get", {});
+        assert.equal((missingAlias.errors as Array<{ code?: string }>)[0]?.code, "REPOSITORY_SELECTION_REQUIRED");
+
+        const foreignAlias = await call("planloop_project_state_get", { repository_alias: "foreign" });
+        assert.equal((foreignAlias.errors as Array<{ code?: string }>)[0]?.code, "REPOSITORY_ALIAS_NOT_FOUND");
       } finally {
         await new Promise<void>(resolve => server.close(() => resolve()));
       }

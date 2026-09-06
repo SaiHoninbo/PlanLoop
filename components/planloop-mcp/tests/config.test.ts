@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { parseConfig } from "../src/config.js";
+import { isDangerousRootCandidate, parseConfig } from "../src/config.js";
 
 test("parseConfig assigns the default single active profile", () => {
   const config = parseConfig([]);
@@ -21,6 +21,12 @@ test("parseConfig preserves dangerous root protection", () => {
     () => parseConfig(["--root", "/"]),
     /Refusing to use dangerous root path:/,
   );
+});
+
+test("dangerous root basename protection is case insensitive", () => {
+  assert.equal(isDangerousRootCandidate("/tmp/Downloads"), true);
+  assert.equal(isDangerousRootCandidate("/tmp/downloads"), true);
+  assert.equal(isDangerousRootCandidate("/tmp/DOWNLOADS"), true);
 });
 
 test("parseConfig supports multi-root mappings", () => {

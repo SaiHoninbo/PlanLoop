@@ -21,11 +21,12 @@ const scanDepth = Number.isFinite(requestedDepth) ? Math.max(1, Math.min(2, requ
 const digest = value => crypto.createHash("sha256").update(value, "utf8").digest("hex");
 const canonical = value => fs.realpathSync.native(path.resolve(value));
 const requestedParent = path.resolve(parentArg);
+const dangerousChildBasenames = new Set(["desktop", "downloads"]);
 const dangerousParent = value => {
   const lower = value.toLowerCase();
   const exact = new Set(["/", "/private", "/etc", "/var", "/system", "/library", "/users/md"]);
   const withoutPrivate = lower.startsWith("/private/") ? lower.slice("/private".length) : lower;
-  return exact.has(lower) || exact.has(withoutPrivate);
+  return exact.has(lower) || exact.has(withoutPrivate) || dangerousChildBasenames.has(path.basename(value).toLowerCase());
 };
 if (dangerousParent(requestedParent)) {
   console.error(`拒絕掃描危險父資料夾：${requestedParent}`);
@@ -39,7 +40,6 @@ if (dangerousParent(parent) || [home.toLowerCase(), path.join(home, ".codex").to
   process.exit(3);
 }
 
-const dangerousChildBasenames = new Set(["Desktop", "Downloads"]);
 const evidenceNames = new Set(["evidence", "evidence-bundle", "evidence_bundle", "test-report", "test-reports", "test_report", "test_reports", "測試報告", "證據"]);
 const inside = candidate => {
   const relative = path.relative(parent, candidate);
@@ -159,7 +159,7 @@ const scan = (directory, depth) => {
       records.push({ project_identity: `path:${lexicalDigest}`, display_name: entry.name, selected_parent: parent, kind: "excluded", status: "REJECTED", canonical_path: lexical, canonical_path_digest: lexicalDigest, scan_depth: depth, scan_status: "ERROR", classification_basis: "symlink_escape", reason: "SYMLINK_ESCAPE", discovered_at: new Date().toISOString() });
       continue;
     }
-    if (!escaped && (dangerousParent(canonicalPath) || dangerousChildBasenames.has(path.basename(canonicalPath)) || [home.toLowerCase(), path.join(home, ".codex").toLowerCase()].includes(canonicalPath.toLowerCase()))) {
+    if (!escaped && (dangerousParent(canonicalPath) || dangerousChildBasenames.has(path.basename(canonicalPath).toLowerCase()) || [home.toLowerCase(), path.join(home, ".codex").toLowerCase()].includes(canonicalPath.toLowerCase()))) {
       records.push({ project_identity: `path:${pathDigest}`, display_name: entry.name.normalize("NFC").slice(0, 160), selected_parent: parent, kind: "excluded", status: "REJECTED", canonical_path: canonicalPath, canonical_path_digest: pathDigest, scan_depth: depth, scan_status: "ERROR", classification_basis: "unknown", reason: "DANGEROUS_PATH", discovered_at: new Date().toISOString() });
       continue;
     }
@@ -316,6 +316,12 @@ const identityRelation = (left, right) => {
   return undefined;
 };
 const duplicateIdentityReasons = new Map();
+const duplicateIdentityPeers = new Map();
+const addDuplicatePeer = (digestValue, peer) => {
+  const peers = duplicateIdentityPeers.get(digestValue) || [];
+  peers.push(peer);
+  duplicateIdentityPeers.set(digestValue, peers);
+};
 for (let index = 0; index < records.length; index += 1) {
   const record = records[index];
   if (record.kind !== "repository") continue;
@@ -324,9 +330,11 @@ for (let index = 0; index < records.length; index += 1) {
     if (previous.kind !== "repository") continue;
     const relation = identityRelation(previous, record);
     if (relation) {
-      duplicateIdentityReasons.set(record.canonical_path_digest, relation);
-      console.warn(`${relation}：${record.display_name} 與 ${previous.display_name} 屬於同一 repository identity；第二個 target 保持 PENDING。`);
-      break;
+      const firstDuplicate = !duplicateIdentityReasons.has(record.canonical_path_digest);
+      if (firstDuplicate) duplicateIdentityReasons.set(record.canonical_path_digest, relation);
+      if (!duplicateIdentityPeers.get(record.canonical_path_digest)?.some(peer => peer.canonical_path_digest === previous.canonical_path_digest)) addDuplicatePeer(record.canonical_path_digest, previous);
+      if (!duplicateIdentityPeers.get(previous.canonical_path_digest)?.some(peer => peer.canonical_path_digest === record.canonical_path_digest)) addDuplicatePeer(previous.canonical_path_digest, record);
+      if (firstDuplicate) console.warn(`${relation}：${record.display_name} 與 ${previous.display_name} 屬於同一 repository identity；第二個 target 保持 PENDING。`);
     }
   }
 }
@@ -381,7 +389,11 @@ const materialized = records.map(record => {
   const confirmedEvidence = record.kind === "evidence" && record.classification_basis === "evidence_signal" && !parentConfirmed;
   const moved = movedByDigest.get(record.canonical_path_digest);
   const duplicateIdentity = duplicateIdentityReasons.get(record.canonical_path_digest);
-  return { ...record, status: duplicateIdentity ? "PENDING" : initialScan || previouslyActive || confirmedEvidence || moved?.status === "ACTIVE" ? "ACTIVE" : "PENDING", ...(duplicateIdentity ? { reason: duplicateIdentity } : moved ? { reason: "MOVED_EXISTING_TARGET" } : {}) };
+  const duplicatePeers = duplicateIdentityPeers.get(record.canonical_path_digest) || [];
+  const hasExistingActiveDuplicate = duplicatePeers.some(peer => existingAliases.has(peer.canonical_path));
+  const duplicateRequiresApproval = Boolean(!previouslyActive && (duplicateIdentity || hasExistingActiveDuplicate));
+  const canActivate = initialScan || previouslyActive || confirmedEvidence || moved?.status === "ACTIVE";
+  return { ...record, status: duplicateRequiresApproval ? "PENDING" : canActivate ? "ACTIVE" : "PENDING", ...(duplicateRequiresApproval ? { reason: duplicateIdentity || "SAME_REPOSITORY_IDENTITY" } : moved ? { reason: "MOVED_EXISTING_TARGET" } : {}) };
 });
 const discoveredDigests = new Set(materialized.map(record => record.canonical_path_digest));
 for (const old of metadataTargets) if (!discoveredDigests.has(old.canonical_path_digest)) materialized.push(old);

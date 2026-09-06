@@ -51,7 +51,7 @@ function zeroToOnePrisma(actorUserId: string, input: GenesisAdmissionRequest, de
   const organization = { id: input.organizationId, active: true };
   const workspace = { id: input.workspaceId, organizationId: input.organizationId, active: true };
   const membership = { id: input.membershipId, workspaceId: input.workspaceId, userId: actorUserId, status: "ACTIVE", role: "workspace_owner" };
-  const session = { id: input.sessionId, organizationId: input.organizationId, workspaceId: input.workspaceId, deviceId: input.deviceId, membershipId: input.membershipId, repositoryId: input.repositoryId, activeGoalRef: null, currentGoalRepoBindingId: null, authorityRevision: 1, status: "ACTIVE" };
+  const session = { id: input.sessionId, organizationId: input.organizationId, workspaceId: input.workspaceId, deviceId: input.deviceId, membershipId: input.membershipId, repositoryId: input.repositoryId, activeGoalRef: null, currentGoalRepoBindingId: null, authorityRevision: input.expectedAuthorityRevision, status: "ACTIVE" };
   const device = { id: input.deviceId, organizationId: input.organizationId, workspaceId: input.workspaceId, membershipId: input.membershipId, publicKeyPem: devicePublicKeyPem, status: "ACTIVE", desktopLeaseExpiresAt: new Date(Date.now() + 60_000) };
   const repository = { id: input.repositoryId, organizationId: input.organizationId, workspaceId: input.workspaceId, status: "ACTIVE", normalizedRemoteIdentity: input.canonicalRemoteIdentity, defaultBranch: input.branch };
   const location = { id: input.deviceRepositoryLocationId, organizationId: input.organizationId, workspaceId: input.workspaceId, membershipId: input.membershipId, deviceId: input.deviceId, repositoryId: input.repositoryId, locationRevision: input.deviceRepositoryLocationRevision, canonicalRepoPathHash: input.deviceRepositoryPathDigest, observedAt: new Date(input.deviceRepositoryObservedAt) };
@@ -123,6 +123,11 @@ describe("Genesis request contract", () => {
     expect(prisma.state.sessionUpdates[0].activeGoalRef).toBe(input.goalRef);
     expect(prisma.state.sessionUpdates[0].authorityRevision).toBe(2);
     expect(prisma.state.bootstraps[0].providerGoalId).toBeNull();
+    expect(result.goalId).toBe(prisma.state.goals[0].id);
+    expect(result.goalVersionId).toBe(prisma.state.versions[0].id);
+    expect(result.goalVersion).toBe(1);
+    expect(result.goalRepoBindingId).toBe(prisma.state.bindings[0].id);
+    expect(result.authorityRevision).toBe(2);
   });
 
   it("returns an exact replay and rejects a conflicting replay/duplicate active Genesis", async () => {
@@ -132,8 +137,25 @@ describe("Genesis request contract", () => {
     const replay = await admitGenesis(prisma, actorUserId, input);
     expect(replay.created).toBe(false);
     expect(replay.genesisId).toBe(first.genesisId);
+    expect(replay.goalId).toBe(first.goalId);
+    expect(replay.goalVersionId).toBe(first.goalVersionId);
+    expect(replay.goalVersion).toBe(first.goalVersion);
+    expect(replay.goalRepoBindingId).toBe(first.goalRepoBindingId);
+    expect(replay.authorityRevision).toBe(first.authorityRevision);
     await expect(admitGenesis(prisma, actorUserId, resignZeroRequest({ ...input, goalRef: `${input.goalRef}-conflict` }, devicePrivateKey))).rejects.toThrow(/already exists|conflict|different/i);
     await expect(admitGenesis(prisma, actorUserId, resignZeroRequest({ ...input, operationId: randomUUID() }, devicePrivateKey))).rejects.toThrow(/already exists|conflict|different/i);
+  });
+
+  it("returns the persisted post-bind revision for a repository-bound session", async () => {
+    const { input, actorUserId, devicePublicKeyPem, devicePrivateKey } = zeroToOneRequest();
+    const postBindInput = resignZeroRequest({ ...input, expectedAuthorityRevision: 2 }, devicePrivateKey);
+    const prisma = zeroToOnePrisma(actorUserId, postBindInput, devicePublicKeyPem);
+    const result = await admitGenesis(prisma, actorUserId, postBindInput);
+    expect(result.authorityRevision).toBe(3);
+    expect(prisma.state.sessionUpdates[0].authorityRevision).toBe(3);
+    expect(result.goalId).toBe(prisma.state.goals[0].id);
+    expect(result.goalVersionId).toBe(prisma.state.versions[0].id);
+    expect(result.goalRepoBindingId).toBe(prisma.state.bindings[0].id);
   });
 
   it("leaves no partial chain when the atomic GoalVersion write fails", async () => {

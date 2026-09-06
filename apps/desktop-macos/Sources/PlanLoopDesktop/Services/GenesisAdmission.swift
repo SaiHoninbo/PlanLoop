@@ -248,7 +248,9 @@ enum GenesisProofCanonicalizer {
     }
 }
 
-private enum GenesisCanonicalJSON {
+// Internal so the companion deep-link carrier can reuse the exact same
+// canonical JSON implementation for deterministic intent digests.
+enum GenesisCanonicalJSON {
     static func canonicalBytes<T: Encodable>(for value: T, mutate: (inout [String: Any]) -> Void) throws -> Data {
         let encoded = try JSONEncoder().encode(value)
         guard var object = try JSONSerialization.jsonObject(with: encoded) as? [String: Any] else {
@@ -368,6 +370,11 @@ struct GenesisAdmissionResponse: Decodable, Equatable, Sendable {
     let repositoryId: String
     let actorUserId: String
     let status: String
+    let goalId: String
+    let goalVersionId: String
+    let goalVersion: Int
+    let goalRepoBindingId: String
+    let authorityRevision: Int
     let requestDigest: String
     let resultDigest: String
     let auditDigest: String
@@ -375,7 +382,8 @@ struct GenesisAdmissionResponse: Decodable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey, CaseIterable {
         case created, genesisId, guardId, operationId, organizationId, workspaceId, repositoryId,
-             actorUserId, status, requestDigest, resultDigest, auditDigest, createdAt
+             actorUserId, status, goalId, goalVersionId, goalVersion, goalRepoBindingId,
+             authorityRevision, requestDigest, resultDigest, auditDigest, createdAt
     }
 
     init(from decoder: Decoder) throws {
@@ -390,6 +398,11 @@ struct GenesisAdmissionResponse: Decodable, Equatable, Sendable {
         repositoryId = try value.decode(String.self, forKey: .repositoryId)
         actorUserId = try value.decode(String.self, forKey: .actorUserId)
         status = try value.decode(String.self, forKey: .status)
+        goalId = try value.decode(String.self, forKey: .goalId)
+        goalVersionId = try value.decode(String.self, forKey: .goalVersionId)
+        goalVersion = try value.decode(Int.self, forKey: .goalVersion)
+        goalRepoBindingId = try value.decode(String.self, forKey: .goalRepoBindingId)
+        authorityRevision = try value.decode(Int.self, forKey: .authorityRevision)
         requestDigest = try value.decode(String.self, forKey: .requestDigest)
         resultDigest = try value.decode(String.self, forKey: .resultDigest)
         auditDigest = try value.decode(String.self, forKey: .auditDigest)

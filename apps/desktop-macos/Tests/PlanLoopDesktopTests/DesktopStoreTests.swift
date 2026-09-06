@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import Testing
 @testable import PlanLoopDesktop
 
@@ -16,6 +17,28 @@ struct DesktopStoreTests {
         #expect(root.path == repository.resolvingSymlinksInPath().path)
         #expect(root.normalizedRemoteIdentity == "https://github.com/saihoninbo/planloop")
         #expect(root.defaultBranch == "main")
+        #expect(root.observedStatusDigest?.count == 64)
+    }
+
+    @Test
+    func inheritedStatusDigestIsRawByteStableAcrossCleanDirtyAndUnicodeStates() throws {
+        let repository = try makeRepository(remote: "https://github.com/SaiHoninbo/PlanLoop.git")
+        defer { try? FileManager.default.removeItem(at: repository) }
+
+        let clean = try DesktopStore.inheritedStatusDigest(for: repository.path)
+        #expect(clean == (try DesktopStore.inheritedStatusDigest(for: repository.path)))
+
+        try Data("modified\n".utf8).write(to: repository.appendingPathComponent("README.md"))
+        let dirty = try DesktopStore.inheritedStatusDigest(for: repository.path)
+        #expect(dirty != clean)
+
+        try Data("unicode\n".utf8).write(to: repository.appendingPathComponent("未追蹤.txt"))
+        let untracked = try DesktopStore.inheritedStatusDigest(for: repository.path)
+        #expect(untracked != dirty)
+
+        try FileManager.default.removeItem(at: repository.appendingPathComponent("未追蹤.txt"))
+        let dirtyAgain = try DesktopStore.inheritedStatusDigest(for: repository.path)
+        #expect(dirtyAgain == dirty)
     }
 
     @Test
@@ -52,11 +75,47 @@ struct DesktopStoreTests {
 
     @Test
     func authorityAliasesAreExplicitAndNeverDerivedFromFolderNames() {
-        #expect(DesktopStore.requiredRepositoryAliases == ["planloop", "desktop_control", "idin_pm"])
+        #expect(DesktopStore.requiredRepositoryAliases == ["planloop", "idin_pm"])
+        #expect(DesktopStore.requiredRepositoryAliases.contains("desktop_control") == false)
         #expect(DesktopStore.requiredRepositoryAliases.contains("點了沒 Old-idin-PM(連線adminboss後台版本)") == false)
         #expect(DesktopStore.isCanonicalRepositoryAlias("planloop"))
         #expect(DesktopStore.isCanonicalRepositoryAlias("desktop_control"))
         #expect(DesktopStore.isCanonicalRepositoryAlias("idin_pm"))
+    }
+
+    @Test
+    func migratesPersistedLegacyDesktopControlBindingWithoutTouchingPhysicalFolder() throws {
+        let legacyRepository = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PlanLoopLegacyDesktopControl-\(UUID().uuidString)", isDirectory: true)
+        let marker = legacyRepository.appendingPathComponent("must-remain.txt")
+        let configurationURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PlanLoopDesktopMigration-\(UUID().uuidString).json")
+        let planLoopPath = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PlanLoopMigrationPlanLoop-\(UUID().uuidString)")
+        let idinPMPath = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PlanLoopMigrationIdinPM-\(UUID().uuidString)")
+        defer {
+            try? FileManager.default.removeItem(at: legacyRepository)
+            try? FileManager.default.removeItem(at: configurationURL)
+            try? FileManager.default.removeItem(at: planLoopPath)
+            try? FileManager.default.removeItem(at: idinPMPath)
+        }
+        try FileManager.default.createDirectory(at: legacyRepository, withIntermediateDirectories: true)
+        try Data("keep this checkout\n".utf8).write(to: marker)
+        let legacyConfiguration = DesktopConfiguration(roots: [
+            RepoRoot(alias: "desktop_control", path: legacyRepository.path),
+            RepoRoot(alias: "planloop", path: planLoopPath.path),
+            RepoRoot(alias: "idin_pm", path: idinPMPath.path),
+        ])
+        try JSONEncoder().encode(legacyConfiguration).write(to: configurationURL)
+
+        let store = DesktopStore(configurationURL: configurationURL)
+
+        #expect(store.configuration.roots.map(\.alias) == ["planloop", "idin_pm"])
+        let persisted = try JSONDecoder().decode(DesktopConfiguration.self, from: Data(contentsOf: configurationURL))
+        #expect(persisted.roots.map(\.alias) == ["planloop", "idin_pm"])
+        #expect(FileManager.default.fileExists(atPath: legacyRepository.path))
+        #expect(try Data(contentsOf: marker) == Data("keep this checkout\n".utf8))
     }
 
     @Test
@@ -93,6 +152,7 @@ struct DesktopStoreTests {
             try? FileManager.default.removeItem(at: receiptDirectory)
         }
         let receiptStore = ChatGPTOnboardingReceiptStore(fileURL: receiptURL)
+        _ = try receiptStore.save(endpoint: "https://mcp.example.test/mcp")
         let store = DesktopStore(configurationURL: configuration, onboardingReceiptStore: receiptStore)
 
         #expect(store.productReadiness.state == .needsRepo)
@@ -100,9 +160,7 @@ struct DesktopStoreTests {
         store.confirmCurrentRepositorySelection(alias: "planloop")
         #expect(store.productReadiness.state == .needsAuthority)
 
-        store.markGPTWebConfigured()
         #expect(store.onboardingReceipt != nil)
-        #expect(store.gptWebAuthorizationState == .configuredUnknown)
         #expect(store.productReadiness.state == .needsAuthority)
         #expect(FileManager.default.fileExists(atPath: receiptURL.path))
     }
@@ -184,10 +242,10 @@ struct DesktopStoreTests {
             _ = try DesktopStore.materializeConfirmedRepositoryRoot(alias: "planloop", path: second.path, existingRoots: [existing])
         }
         #expect(throws: DesktopStore.RepositoryIdentityError.duplicateRepositoryPath) {
-            _ = try DesktopStore.materializeConfirmedRepositoryRoot(alias: "desktop_control", path: first.path, existingRoots: [existing])
+            _ = try DesktopStore.materializeConfirmedRepositoryRoot(alias: "idin_pm", path: first.path, existingRoots: [existing])
         }
         #expect(throws: DesktopStore.RepositoryIdentityError.duplicateRepositoryRemote) {
-            _ = try DesktopStore.materializeConfirmedRepositoryRoot(alias: "desktop_control", path: second.path, existingRoots: [existing])
+            _ = try DesktopStore.materializeConfirmedRepositoryRoot(alias: "idin_pm", path: second.path, existingRoots: [existing])
         }
     }
 

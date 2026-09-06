@@ -72,6 +72,18 @@ struct RuntimeEnvironmentBuilderTests {
 
         #expect(environment["MCP_REQUIRE_REPO_PROVENANCE"] == "true")
     }
+
+    @Test
+    func managedRuntimeCanReceivePrivateReadbackTraceDestination() {
+        let environment = RuntimeEnvironmentBuilder().environment(
+            runtimeDirectory: URL(fileURLWithPath: "/Applications/PlanLoop.app/Contents/Resources/Runtime/planloop-mcp"),
+            ripgrepURL: URL(fileURLWithPath: "/Applications/PlanLoop.app/Contents/Resources/Runtime/rg"),
+            requireRepositoryProvenance: true,
+            readbackTraceURL: URL(fileURLWithPath: "/Users/test/Library/Application Support/PlanLoop Desktop/diagnostics/mcp-trace.jsonl"),
+        )
+
+        #expect(environment["PLANLOOP_MCP_TRACE_PATH"]?.hasSuffix("mcp-trace.jsonl") == true)
+    }
 }
 
 @Suite

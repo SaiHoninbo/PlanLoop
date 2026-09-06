@@ -562,6 +562,30 @@ show_web_gpt_e2e_guidance() {
   echo "本機 manager 不持有 Cloud credential，也不會偽造這項驗證。"
 }
 
+show_d11_runtime_readback() {
+  echo "D11 local runtime readback（唯讀；不代表 Web GPT adoption）："
+  local status_json
+  status_json="$(curl -fsS "$STATUS_URL" 2>/dev/null)" || {
+    echo "- MCP localhost /status: 無法連線（不將其分類為 host stale）"
+    return 1
+  }
+
+  STATUS_JSON="$status_json" node <<'NODE'
+const payload = JSON.parse(process.env.STATUS_JSON ?? "{}");
+const surface = payload.tool_surface?.descriptor_fingerprint ?? {};
+const diagnosis = payload.runtime_diagnosis ?? {};
+const safe = (value, fallback = "NOT_OBSERVABLE") => typeof value === "string" && /^[A-Za-z0-9_.:-]{1,128}$/.test(value) ? value : fallback;
+const digest = typeof surface.digest === "string" && /^[a-f0-9]{64}$/.test(surface.digest) ? surface.digest : "NOT_OBSERVABLE";
+const rawCount = surface.tool_count ?? surface.toolCount;
+const count = Number.isInteger(rawCount) ? rawCount : "NOT_OBSERVABLE";
+const state = ["ABSENT", "VALID", "INVALID"].includes(diagnosis.project_targets_state) ? diagnosis.project_targets_state : "NOT_OBSERVABLE";
+const host = diagnosis.host_observation === "NOT_OBSERVABLE" ? diagnosis.host_observation : "NOT_OBSERVABLE";
+console.log(`- tool surface: algorithm=${safe(surface.algorithm)} digest=${digest} tool_count=${count}`);
+console.log(`- D11: algorithm=${safe(diagnosis.d11_algorithm)} host_observation=${host} project_targets=${state}`);
+console.log("- no local paths, schemas, credentials, or Web GPT adoption claim emitted");
+NODE
+}
+
 verify_runtime_identity() {
   local status_json
   status_json="$(curl -fsS "$STATUS_URL")" || {

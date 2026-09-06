@@ -177,6 +177,7 @@ main() {
         ;;
       D11|d11)
         show_web_gpt_e2e_guidance || true
+        show_d11_runtime_readback || true
         pause_entry_screen
         ;;
       D12|d12)

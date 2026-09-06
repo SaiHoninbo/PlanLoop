@@ -16,7 +16,7 @@ enum MCPToolSurfaceFingerprintError: LocalizedError, Equatable {
         case .invalidToolDescriptor: return "MCP tools/list 包含無效工具描述"
         case let .duplicateToolName(name): return "MCP tools/list 包含重複工具：\(name)"
         case let .normalizedKeyCollision(key): return "MCP tools/list 欄位 canonicalization 衝突：\(key)"
-        case .frozenToolContractMismatch: return "MCP tools/list 不符合 frozen 17-tool contract"
+        case .frozenToolContractMismatch: return "MCP tools/list 不符合 frozen readonly tool contract"
         }
     }
 }
@@ -24,7 +24,7 @@ enum MCPToolSurfaceFingerprintError: LocalizedError, Equatable {
 struct MCPToolSurfaceFingerprint {
     static let algorithm = "PLANLOOP_MCP_TOOL_SURFACE_V1"
     static let frozenToolNames = [
-        "list_dir", "list_repositories", "planloop_context_get", "planloop_goal_state_get",
+        "list_dir", "list_repositories", "planloop_context_get", "planloop_genesis_admission_intent_prepare", "planloop_goal_state_get",
         "planloop_implementation_gap_get", "planloop_project_state_get", "planloop_review_packet_get",
         "planloop_run_get", "planloop_runs_list", "planloop_source_change_summary_get", "read_file",
         "read_files", "resolve_repository", "review_skills_list", "review_skills_resolve",

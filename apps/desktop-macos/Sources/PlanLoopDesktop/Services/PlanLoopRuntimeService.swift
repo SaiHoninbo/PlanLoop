@@ -90,6 +90,7 @@ final class PlanLoopRuntimeService: ObservableObject {
     func startManaged(
         configuration: DesktopConfiguration,
         managedRuntime: ManagedMCPRuntimeConfiguration,
+        readbackTraceURL: URL? = nil,
         onReady: @escaping @MainActor () -> Void,
         onExit: @escaping @MainActor () -> Void = {},
     ) {
@@ -135,6 +136,7 @@ final class PlanLoopRuntimeService: ObservableObject {
                     runtimeDirectory: runtimeDirectory,
                     ripgrepURL: ripgrepURL,
                     requireRepositoryProvenance: true,
+                    readbackTraceURL: readbackTraceURL,
                 ),
                 currentDirectoryURL: runtimeDirectory,
                 onOutput: { [weak self] output in

@@ -191,7 +191,7 @@ async function gitValue(cwd: string, args: string[]): Promise<string | undefined
   }
 }
 
-function sanitizeRemoteIdentity(raw: string | undefined): string | undefined {
+export function sanitizeRemoteIdentity(raw: string | undefined): string | undefined {
   if (!raw || /[\u0000-\u001f\u007f]/u.test(raw)) return undefined;
   const value = raw.trim();
   if (!value) return undefined;
@@ -729,6 +729,13 @@ export async function materializeApprovedTargets(filePath: string, discovery: Pr
       };
     }
     if (target.kind === "excluded") return { ...target, status: "REJECTED" as const };
+    // Identity-dedup fences are not bypassed by a generic target approval.
+    // A second checkout requires the explicit mutation command's
+    // --confirm-identity-duplicate path; discovery approval alone must keep
+    // SAME_* duplicates pending.
+    if (typeof target.reason === "string" && /^SAME_(?:FILESYSTEM_IDENTITY|REPO_WORKTREE|LOGICAL_REPO)$/u.test(target.reason)) {
+      return { ...target, status: "PENDING" as const };
+    }
     if (!approved.has(target.canonical_path_digest)) return { ...target, status: "PENDING" as const };
     const alias = allocateStableAlias(target.display_name, target.canonical_path, usedAliases, target.identity?.remote);
     usedAliases.add(aliasCollisionKey(alias));

@@ -186,6 +186,32 @@ test("discovery fences duplicate repository identities with transient common-dir
   }
 });
 
+test("materialization approval does not bypass duplicate repository identity fences", async () => {
+  const parent = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-identity-materialization-"));
+  try {
+    const one = path.join(parent, "one");
+    const two = path.join(parent, "two");
+    await fs.mkdir(one);
+    await fs.mkdir(two);
+    await execFileAsync("git", ["init", "-q", one]);
+    await execFileAsync("git", ["init", "-q", two]);
+    await execFileAsync("git", ["-C", one, "remote", "add", "origin", "https://example.invalid/materialize.git"]);
+    await execFileAsync("git", ["-C", two, "remote", "add", "origin", "https://example.invalid/materialize.git/"]);
+    const discovery = await discoverProjectTargets(parent);
+    const repositories = discovery.targets.filter(target => target.kind === "repository");
+    assert.equal(repositories.length, 2);
+    const materialized = await materializeApprovedTargets(
+      path.join(parent, "targets.json"),
+      discovery,
+      repositories.map(target => target.canonical_path_digest),
+    );
+    assert.equal(materialized.filter(target => target.kind === "repository" && target.status === "ACTIVE").length, 1);
+    assert.equal(materialized.filter(target => target.kind === "repository" && target.status === "PENDING").length, 1);
+  } finally {
+    await fs.rm(parent, { recursive: true, force: true });
+  }
+});
+
 test("source manifests classify exported project trees without reading manifest contents", async () => {
   const parent = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-source-manifest-"));
   try {

@@ -5,6 +5,7 @@ import Foundation
 struct ChatGPTOnboardingReceipt: Codable, Equatable, Sendable {
     static let currentSchemaVersion = 1
     static let presentationOnlySource = "PRESENTATION_ONLY"
+    static let authenticatedReadbackSource = "AUTHENTICATED_READONLY_READBACK"
 
     let schemaVersion: Int
     let endpoint: String
@@ -19,7 +20,7 @@ struct ChatGPTOnboardingReceipt: Codable, Equatable, Sendable {
         guard let normalized = Self.normalizeEndpoint(endpoint) else {
             throw ChatGPTOnboardingReceiptError.invalidEndpoint
         }
-        guard source == Self.presentationOnlySource else {
+        guard source == Self.presentationOnlySource || source == Self.authenticatedReadbackSource else {
             throw ChatGPTOnboardingReceiptError.invalidReceipt
         }
         self.schemaVersion = Self.currentSchemaVersion
@@ -46,7 +47,7 @@ struct ChatGPTOnboardingReceipt: Codable, Equatable, Sendable {
 
     func validated() throws -> Bool {
         guard schemaVersion == Self.currentSchemaVersion,
-              source == Self.presentationOnlySource,
+              source == Self.presentationOnlySource || source == Self.authenticatedReadbackSource,
               Self.normalizeEndpoint(endpoint) == endpoint else {
             throw ChatGPTOnboardingReceiptError.invalidReceipt
         }
@@ -121,8 +122,20 @@ final class ChatGPTOnboardingReceiptStore {
 
     @discardableResult
     func save(endpoint: String, acknowledgedAt: Date = Date()) throws -> ChatGPTOnboardingReceipt {
+        try saveReceipt(endpoint: endpoint, acknowledgedAt: acknowledgedAt, source: ChatGPTOnboardingReceipt.presentationOnlySource)
+    }
+
+    /// Saves a receipt only after the runtime readback ingress has validated a
+    /// successful authenticated readonly exchange. Presentation code cannot
+    /// select this source through the public `save` API.
+    @discardableResult
+    func saveAuthenticatedReadback(endpoint: String, acknowledgedAt: Date = Date()) throws -> ChatGPTOnboardingReceipt {
+        try saveReceipt(endpoint: endpoint, acknowledgedAt: acknowledgedAt, source: ChatGPTOnboardingReceipt.authenticatedReadbackSource)
+    }
+
+    private func saveReceipt(endpoint: String, acknowledgedAt: Date, source: String) throws -> ChatGPTOnboardingReceipt {
         guard !isMalformed else { throw ChatGPTOnboardingReceiptStoreError.invalidReceipt }
-        let receipt = try ChatGPTOnboardingReceipt(endpoint: endpoint, acknowledgedAt: acknowledgedAt)
+        let receipt = try ChatGPTOnboardingReceipt(endpoint: endpoint, acknowledgedAt: acknowledgedAt, source: source)
         try prepareDirectory()
         if fileManager.fileExists(atPath: fileURL.path) {
             // Revalidate an existing file before replacing it.  This keeps a

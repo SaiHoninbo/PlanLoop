@@ -1,6 +1,9 @@
 import fs from "node:fs/promises";
 import { constants as fsConstants } from "node:fs";
 import path from "node:path";
+import {
+  type AuthoritativeGoalRepoBindingReadback,
+} from "@planloop/shared-contracts";
 import { observeReadonlyGit } from "../orchestrator/readonlyGitObservation.js";
 import { projectReadonlyGitSnapshot } from "../orchestrator/readonlyGitMarkdownProjection.js";
 
@@ -8,6 +11,19 @@ export type EvidenceState = "PROVEN" | "UNPROVEN" | "NOT_FOUND" | "NOT_MATERIALI
 
 export interface LocalArtifactSemanticProviderOptions {
   artifactRoot: string;
+  /**
+   * The repository root whose Git state is observed.  This is intentionally
+   * separate from artifactRoot: a PlanLoop MCP checkout is a component inside
+   * the wider PlanLoop repository, while local semantic artifacts live in the
+   * component directory.
+   */
+  repositoryRoot?: string;
+  /**
+   * Request-scoped, already-validated Cloud readback. This is intentionally
+   * an input from the controlled transport path; no local artifact is trusted
+   * to populate it.
+   */
+  authoritativeGoalReadback?: AuthoritativeGoalRepoBindingReadback;
   rootLabel?: string;
   maxOutputBytes?: number;
   maxItems?: number;
@@ -61,6 +77,24 @@ export interface GoalStateProjection {
   slice_id: string | null;
   source: "local_artifact_only";
   note: string;
+  authoritative_readback: AuthoritativeGoalReadbackProjection | null;
+}
+
+export interface AuthoritativeGoalReadbackProjection {
+  authority: "CLOUD_AUTHORITATIVE";
+  source: "cloud_control_plane";
+  goal_id: string;
+  goal_version_id: string;
+  goal_version: number;
+  repository_id: string;
+  canonical_remote_identity: string;
+  provider_state: "ACTIVE" | "BLOCKED" | "COMPLETE" | null;
+  planloop_disposition: "BLOCKED_MATERIAL" | null;
+  binding_id: string;
+  authority_revision: number;
+  bound_at: string;
+  contract_digest: string;
+  contract_schema_version: number;
 }
 
 export interface ProjectStateProjection {
@@ -248,6 +282,8 @@ function boundedBullets(text: string | null, heading: string, maxItems: number):
 
 export class LocalArtifactSemanticProvider {
   readonly artifactRoot: string;
+  readonly repositoryRoot: string;
+  readonly authoritativeGoalReadback?: AuthoritativeGoalRepoBindingReadback;
   readonly rootLabel: string;
   readonly maxOutputBytes: number;
   readonly maxItems: number;
@@ -256,7 +292,21 @@ export class LocalArtifactSemanticProvider {
     if (!options.artifactRoot || !path.isAbsolute(options.artifactRoot)) {
       throw new Error("artifactRoot must be an absolute path");
     }
+    const repositoryRoot = options.repositoryRoot ?? options.artifactRoot;
+    if (!repositoryRoot || !path.isAbsolute(repositoryRoot)) {
+      throw new Error("repositoryRoot must be an absolute path");
+    }
     this.artifactRoot = path.resolve(options.artifactRoot);
+    this.repositoryRoot = path.resolve(repositoryRoot);
+    this.authoritativeGoalReadback = options.authoritativeGoalReadback;
+    const relativeArtifactRoot = path.relative(this.repositoryRoot, this.artifactRoot);
+    if (
+      relativeArtifactRoot === ".." ||
+      relativeArtifactRoot.startsWith(`..${path.sep}`) ||
+      path.isAbsolute(relativeArtifactRoot)
+    ) {
+      throw new Error("artifactRoot must be within repositoryRoot");
+    }
     this.rootLabel = safeText(options.rootLabel, "PLANLOOP").slice(0, 128);
     const requestedOutput = options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
     const requestedItems = options.maxItems ?? DEFAULT_MAX_ITEMS;
@@ -272,9 +322,30 @@ export class LocalArtifactSemanticProvider {
     return file ? exists(file) : false;
   }
 
+  private async canonicalRoots(): Promise<{ artifactRoot: string; repositoryRoot: string } | null> {
+    const [artifactRoot, repositoryRoot] = await Promise.all([
+      fs.realpath(this.artifactRoot).catch(() => null),
+      fs.realpath(this.repositoryRoot).catch(() => null),
+    ]);
+    if (!artifactRoot || !repositoryRoot) return null;
+    const [artifactStat, repositoryStat] = await Promise.all([
+      fs.stat(artifactRoot).catch(() => null),
+      fs.stat(repositoryRoot).catch(() => null),
+    ]);
+    if (!artifactStat?.isDirectory() || !repositoryStat?.isDirectory()) return null;
+    const relativeArtifactRoot = path.relative(repositoryRoot, artifactRoot);
+    if (
+      relativeArtifactRoot === ".." ||
+      relativeArtifactRoot.startsWith(`..${path.sep}`) ||
+      path.isAbsolute(relativeArtifactRoot)
+    ) return null;
+    return { artifactRoot, repositoryRoot };
+  }
+
   private async safePath(relativePath: string): Promise<string | null> {
-    const root = await fs.realpath(this.artifactRoot).catch(() => null);
-    if (!root) return null;
+    const roots = await this.canonicalRoots();
+    if (!roots) return null;
+    const root = roots.artifactRoot;
     const candidate = path.resolve(root, relativePath);
     const canonical = await fs.realpath(candidate).catch(() => null);
     if (!canonical) return null;
@@ -390,6 +461,34 @@ export class LocalArtifactSemanticProvider {
   }
 
   async goalState(): Promise<GoalStateProjection> {
+    const readback = this.authoritativeGoalReadback;
+    if (readback) {
+      return {
+        state: "PROVEN",
+        authority: "NOT_PROVEN",
+        goal_id: readback.goal.goalId,
+        plan_id: null,
+        slice_id: null,
+        source: "local_artifact_only",
+        note: "Validated request-scoped readback of a Cloud-authoritative Goal repository binding; MCP remains non-authoritative.",
+        authoritative_readback: {
+          authority: "CLOUD_AUTHORITATIVE",
+          source: "cloud_control_plane",
+          goal_id: readback.goal.goalId,
+          goal_version_id: readback.goalVersion.goalVersionId,
+          goal_version: readback.goalVersion.goalVersion,
+          repository_id: readback.binding.repositoryId,
+          canonical_remote_identity: readback.binding.canonicalRemoteIdentity,
+          provider_state: readback.goal.providerState,
+          planloop_disposition: readback.goal.planloopDisposition,
+          binding_id: readback.binding.bindingId,
+          authority_revision: readback.binding.authorityRevision,
+          bound_at: readback.binding.boundAt,
+          contract_digest: readback.goalVersion.contractDigest,
+          contract_schema_version: readback.goalVersion.contractSchemaVersion,
+        },
+      };
+    }
     return {
       state: "NOT_MATERIALIZED",
       authority: "NOT_PROVEN",
@@ -397,7 +496,8 @@ export class LocalArtifactSemanticProvider {
       plan_id: null,
       slice_id: null,
       source: "local_artifact_only",
-      note: "Local artifacts do not establish a live Cloud Goal, Plan, Slice, or GoalRepoBinding.",
+      note: "No verified request-scoped Cloud Goal readback is available; local artifacts do not establish a live Cloud Goal, Plan, Slice, or GoalRepoBinding.",
+      authoritative_readback: null,
     };
   }
 
@@ -451,8 +551,9 @@ export class LocalArtifactSemanticProvider {
       };
     }
     try {
-      const canonicalRoot = await fs.realpath(this.artifactRoot);
-      const snapshot = await observeReadonlyGit({ rootPath: canonicalRoot, comparisonRef });
+      const roots = await this.canonicalRoots();
+      if (!roots) throw new Error("SEMANTIC_ROOT_BOUNDARY_UNRESOLVED");
+      const snapshot = await observeReadonlyGit({ rootPath: roots.repositoryRoot, comparisonRef });
       const projection = projectReadonlyGitSnapshot(snapshot);
       const observedHead = snapshot.headBefore.semanticOutputUsable
         ? snapshot.headBefore.stdout.toString("utf8").trim()

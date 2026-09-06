@@ -67,6 +67,11 @@ export interface GenesisAdmissionReadback {
   repositoryId: string;
   actorUserId: string;
   status: "ACTIVE";
+  goalId: string;
+  goalVersionId: string;
+  goalVersion: number;
+  goalRepoBindingId: string;
+  authorityRevision: number;
   requestDigest: string;
   resultDigest: string;
   auditDigest: string;
@@ -274,6 +279,11 @@ function mapReadback(bootstrap: any, audit: any, created: boolean): GenesisAdmis
     repositoryId: bootstrap.repositoryId,
     actorUserId: bootstrap.actorUserId,
     status: "ACTIVE",
+    goalId: bootstrap.goalId,
+    goalVersionId: bootstrap.goalVersionId,
+    goalVersion: bootstrap.goalVersion,
+    goalRepoBindingId: bootstrap.goalRepoBindingId,
+    authorityRevision: bootstrap.authorityRevision,
     requestDigest: bootstrap.requestDigest,
     resultDigest: bootstrap.resultDigest,
     auditDigest: audit.auditDigest,

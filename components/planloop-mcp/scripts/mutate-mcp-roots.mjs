@@ -91,8 +91,7 @@ if (operation === "add") {
   let identity;
   try { identity = inspectFilesystemIdentity(real); } catch { fail(`無法讀取路徑 identity：${real}`); }
   const classification = classifyFilesystemTarget(real, identity);
-  const knownTarget = targets.find(target => target.canonical_path === real && (target.kind === "repository" || target.kind === "evidence"));
-  if (classification.kind === "excluded" && !knownTarget) {
+  if (classification.kind === "excluded") {
     fail("拒絕加入普通資料夾：未偵測到 Git top-level、source manifest 或 evidence signal；請改用父資料夾 discovery。" );
   }
 
@@ -131,9 +130,12 @@ if (operation === "add") {
     console.warn(warning);
   }
   const remote = identity.identity.remote;
-  const targetKind = knownTarget?.kind ?? classification.kind;
-  const targetBasis = knownTarget?.classification_basis ?? classification.classification_basis;
-  const targetReason = knownTarget?.reason ?? classification.reason;
+  // Fresh filesystem classification is authoritative for this mutation. A
+  // stale sidecar record may provide history, but it must not override a
+  // current kind, basis, or reason after the path changes classification.
+  const targetKind = classification.kind;
+  const targetBasis = classification.classification_basis;
+  const targetReason = classification.reason;
   const target = {
     project_identity: remote ? `remote:${crypto.createHash("sha256").update(remote, "utf8").digest("hex")}` : `path:${crypto.createHash("sha256").update(real, "utf8").digest("hex")}`,
     display_name: path.basename(real).normalize("NFC").slice(0, 160) || "Unnamed project",

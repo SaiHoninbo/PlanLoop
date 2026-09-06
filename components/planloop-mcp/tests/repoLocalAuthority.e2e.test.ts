@@ -19,7 +19,7 @@ function exchangeFor(scopeOverrides: Record<string, unknown> = {}) {
       displayName: "PlanLoop",
       normalizedRemoteIdentity: "https://github.com/example/planloop",
       defaultBranch: "main",
-      location: { workspaceId: "workspace-1", deviceId: "device-1", canonicalRepoPathHash: "b".repeat(64), locationRevision: 2 },
+      location: { workspaceId: "workspace-1", deviceId: "device-1", deviceRepositoryLocationId: "00000000-0000-4000-8000-000000000005", deviceRepositoryObservedAt: "2026-08-07T00:00:00.000Z", canonicalRepoPathHash: "b".repeat(64), locationRevision: 2 },
     }],
   };
   const projectionDigest = repositoryRegistryProjectionDigest(projection);

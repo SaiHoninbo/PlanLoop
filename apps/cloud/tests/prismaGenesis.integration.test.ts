@@ -68,6 +68,12 @@ describe.skipIf(!databaseUrl)("Prisma Genesis admission durability", () => {
       expect(first.created).toBe(true);
       expect(replay.created).toBe(false);
       expect(replay.genesisId).toBe(first.genesisId);
+      expect(replay.goalId).toBe(first.goalId);
+      expect(replay.goalVersionId).toBe(first.goalVersionId);
+      expect(replay.goalVersion).toBe(first.goalVersion);
+      expect(replay.goalRepoBindingId).toBe(first.goalRepoBindingId);
+      expect(replay.authorityRevision).toBe(first.authorityRevision);
+      expect(first.authorityRevision).toBe(state.request.expectedAuthorityRevision + 1);
       await expect(admitGenesis(prisma!, state.fixture.userId, { ...state.request, branch: "release" })).rejects.toMatchObject({ code: "GENESIS_IDEMPOTENCY_CONFLICT" });
       await expect((prisma! as any).genesisGuard.count({ where: { workspaceId: state.fixture.workspaceId, repositoryId: state.repositoryId } })).resolves.toBe(1);
       await expect((prisma! as any).genesisAuditEvent.count({ where: { genesisId: first.genesisId } })).resolves.toBe(1);

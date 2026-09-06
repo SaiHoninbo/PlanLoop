@@ -16,9 +16,29 @@ struct ManagedMCPRuntimeConfiguration: Equatable, Sendable {
 struct ManagedMCPRepositoryBinding: Equatable, Sendable {
     let root: RepoRoot
     let repositoryId: String
+    let deviceRepositoryLocationId: String
+    let deviceRepositoryObservedAt: String
     let canonicalRepoPathHash: String
     let locationRevision: Int
     let registryRevision: Int
+
+    init(
+        root: RepoRoot,
+        repositoryId: String,
+        deviceRepositoryLocationId: String,
+        deviceRepositoryObservedAt: String,
+        canonicalRepoPathHash: String,
+        locationRevision: Int,
+        registryRevision: Int,
+    ) {
+        self.root = root
+        self.repositoryId = repositoryId
+        self.deviceRepositoryLocationId = deviceRepositoryLocationId
+        self.deviceRepositoryObservedAt = deviceRepositoryObservedAt
+        self.canonicalRepoPathHash = canonicalRepoPathHash
+        self.locationRevision = locationRevision
+        self.registryRevision = registryRevision
+    }
 }
 
 @MainActor
@@ -50,6 +70,13 @@ final class ManagedMCPRuntimeConfigurationStore: ManagedMCPRuntimeConfigurationS
         self.runtimeDirectory = runtimeDirectory ?? fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("PlanLoop Desktop", isDirectory: true)
             .appendingPathComponent("runtime", isDirectory: true)
+    }
+
+    private static func parseTimestamp(_ value: String) -> Date? {
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = fractional.date(from: value) { return date }
+        return ISO8601DateFormatter().date(from: value)
     }
 
     func loadOrCreateEndpointIdentity() throws -> String {
@@ -110,6 +137,8 @@ final class ManagedMCPRuntimeConfigurationStore: ManagedMCPRuntimeConfigurationS
               bindings.allSatisfy({ binding in
                   configuration.roots.contains(binding.root) &&
                   !binding.repositoryId.isEmpty &&
+                  UUID(uuidString: binding.deviceRepositoryLocationId) != nil &&
+                  Self.parseTimestamp(binding.deviceRepositoryObservedAt) != nil &&
                   binding.locationRevision >= 1 &&
                   binding.registryRevision >= 1 &&
                   binding.canonicalRepoPathHash.count == 64

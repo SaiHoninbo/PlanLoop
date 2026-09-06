@@ -17,7 +17,10 @@ final class DesktopStore: ObservableObject {
         }
     }
 
-    static let requiredRepositoryAliases = ["planloop", "desktop_control", "idin_pm"]
+    /// Product aliases that can be explicitly confirmed in PlanLoop Desktop.
+    /// Legacy `desktop_control` bindings are retired; persisted records are
+    /// removed by `loadConfiguration(from:)` without touching their folders.
+    static let requiredRepositoryAliases = ["planloop", "idin_pm"]
 
     enum RepositoryIdentityError: LocalizedError, Equatable {
         case pathIsNotDirectory(String)
@@ -53,7 +56,7 @@ final class DesktopStore: ObservableObject {
             case .invalidRepositoryAlias:
                 return "Repo alias 必須是 1–64 字元的小寫 canonical alias"
             case .repositoryAliasNotRequired:
-                return "Repo alias 必須從 planloop、desktop_control、idin_pm 中明確選擇"
+                return "Repo alias 必須從 planloop、idin_pm 中明確選擇"
             case .duplicateRepositoryAlias:
                 return "Repo alias 已被使用；未保存重複 authority"
             case .duplicateRepositoryPath:
@@ -75,9 +78,9 @@ final class DesktopStore: ObservableObject {
     }
     @Published var selectedRootID: UUID?
     @Published private(set) var pendingRepositorySelections: [PendingRepositorySelection] = []
-    @Published var gptWebAuthorizationState: GPTWebAuthorizationState = .manualSetupRequired
     @Published private(set) var mcpCompatibilityState: MCPCompatibilityState = .unknown
     @Published private(set) var productReadiness: DesktopProductReadinessSnapshot = .empty
+    @Published private(set) var pendingGenesisAdmission: PendingGenesisAdmission? = nil
     @Published var notice: String = ""
 
     let runtimeService: PlanLoopRuntimeService
@@ -85,11 +88,14 @@ final class DesktopStore: ObservableObject {
     let authorityBrokerService: AuthorityBrokerService
     let identityLifecycleService: DesktopIdentityLifecycleService
     let mcpCompatibilityService: MCPCompatibilityService
+    let chatGPTReadbackIngress: ChatGPTReadbackIngress
 
     private let configurationURL: URL
     let onboardingReceiptStore: ChatGPTOnboardingReceiptStore
     private(set) var onboardingReceipt: ChatGPTOnboardingReceipt?
     private var readinessCancellables = Set<AnyCancellable>()
+    private let genesisDeepLinkReceiver = GenesisAdmissionDeepLinkReceiver()
+    private var managedEndpointIdentity: String?
 
     init(
         runtimeService: PlanLoopRuntimeService? = nil,
@@ -97,6 +103,7 @@ final class DesktopStore: ObservableObject {
         authorityBrokerService: AuthorityBrokerService? = nil,
         identityLifecycleService: DesktopIdentityLifecycleService? = nil,
         mcpCompatibilityService: MCPCompatibilityService? = nil,
+        chatGPTReadbackIngress: ChatGPTReadbackIngress? = nil,
         configurationURL: URL? = nil,
         onboardingReceiptStore: ChatGPTOnboardingReceiptStore? = nil,
     ) {
@@ -107,6 +114,7 @@ final class DesktopStore: ObservableObject {
             managedRuntimeStore: ManagedMCPRuntimeConfigurationStore(),
         )
         self.mcpCompatibilityService = mcpCompatibilityService ?? MCPCompatibilityService()
+        self.chatGPTReadbackIngress = chatGPTReadbackIngress ?? ChatGPTReadbackIngress()
         let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("PlanLoop Desktop", isDirectory: true)
         let resolvedConfigurationURL = configurationURL ?? directory.appendingPathComponent("configuration.json")
@@ -115,7 +123,9 @@ final class DesktopStore: ObservableObject {
         self.configuration = Self.loadConfiguration(from: resolvedConfigurationURL)
         self.selectedRootID = configuration.roots.first?.id
         self.onboardingReceipt = self.onboardingReceiptStore.load()
-        self.gptWebAuthorizationState = self.onboardingReceipt == nil ? .manualSetupRequired : .configuredUnknown
+        self.chatGPTReadbackIngress.onObservation = { [weak self] observation in
+            self?.consumeChatGPTReadback(observation)
+        }
         refreshMCPCompatibility()
         self.identityLifecycleService.onAuthorityChanged = { [weak self] authority in
             self?.applyIdentityAuthority(authority)
@@ -244,6 +254,16 @@ final class DesktopStore: ObservableObject {
         ) else {
             throw RepositoryIdentityError.missingDefaultBranch
         }
+        // A detached checkout has no trustworthy branch claim for a Genesis
+        // handoff, even when the remote's default branch ref exists.
+        let checkoutBranch = try runGit(
+            arguments: ["symbolic-ref", "--quiet", "--short", "HEAD"],
+            in: candidateURL,
+            allowFailure: true,
+        )
+        guard normalizedBranch(checkoutBranch) != nil else {
+            throw RepositoryIdentityError.missingDefaultBranch
+        }
         let head = try runGit(arguments: ["rev-parse", "HEAD"], in: candidateURL)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard head.range(of: "^[a-f0-9]{40}$", options: .regularExpression) != nil else {
@@ -256,6 +276,7 @@ final class DesktopStore: ObservableObject {
               inode.uint64Value > 0 else {
             throw RepositoryIdentityError.pathIsNotDirectory(candidateURL.path)
         }
+        let statusDigest = try inheritedStatusDigest(for: candidateURL.path)
 
         return RepoRoot(
             alias: alias,
@@ -263,9 +284,37 @@ final class DesktopStore: ObservableObject {
             normalizedRemoteIdentity: remote,
             defaultBranch: branch,
             observedHead: head,
+            observedStatusDigest: statusDigest,
             filesystemDeviceId: device.stringValue,
             filesystemInode: inode.stringValue,
         )
+    }
+
+    /// Computes the frozen Genesis inherited-status digest over the exact raw
+    /// bytes emitted by Git. The command intentionally disables optional index
+    /// locks and fsmonitor/index refreshes so confirmation remains readonly.
+    nonisolated static func inheritedStatusDigest(for path: String) throws -> String {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        process.arguments = [
+            "--no-pager", "--no-optional-locks", "--no-lazy-fetch",
+            "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false",
+            "-C", path, "status", "--porcelain=v1", "-z", "--untracked-files=all",
+        ]
+        let output = Pipe()
+        process.standardOutput = output
+        process.standardError = Pipe()
+        do {
+            try process.run()
+        } catch {
+            throw RepositoryIdentityError.gitCommandFailed("status --porcelain=v1 -z --untracked-files=all")
+        }
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else {
+            throw RepositoryIdentityError.gitCommandFailed("status --porcelain=v1 -z --untracked-files=all")
+        }
+        let bytes = output.fileHandleForReading.readDataToEndOfFile()
+        return SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
     }
 
     private static func runGit(arguments: [String], in directory: URL, allowFailure: Bool = false) throws -> String {
@@ -343,7 +392,7 @@ final class DesktopStore: ObservableObject {
                 repositoryOperation: .declareOrRebindConfiguredRepositories
             )
         } catch {
-            notice = "建立 Repo authority 前的本機 identity revalidation 失敗：\(error.localizedDescription)"
+            notice = "登入前的本機 identity revalidation 失敗：\(error.localizedDescription)"
         }
         refreshProductReadiness()
     }
@@ -443,7 +492,54 @@ final class DesktopStore: ObservableObject {
         authorityBrokerService.stop()
         tunnelService.stop()
         runtimeService.stop()
+        chatGPTReadbackIngress.stop()
         refreshProductReadiness()
+    }
+
+    /// Consumes only a correlated successful call from the managed runtime's
+    /// authenticated readonly trace. All binding fields are taken from the
+    /// current Desktop authority/runtime snapshots; the trace cannot select a
+    /// different endpoint, release, or tool-surface digest.
+    func consumeChatGPTReadback(_ observation: ChatGPTReadbackObservation) {
+        guard let current = mcpCompatibilityState.currentRuntime,
+              mcpCompatibilityState.compatibilityStatus == .compatible,
+              current.toolNames.contains(observation.toolName),
+              let endpointIdentity = managedEndpointIdentity else {
+            return
+        }
+        let evidenceId = "chatgpt-readback-\(observation.requestId)-\(observation.callId)"
+        let evidence = ChatGPTReadbackEvidence(
+            requestId: observation.requestId,
+            callId: observation.callId,
+            toolName: observation.toolName,
+            digest: current.digest,
+            releaseKey: current.releaseKey,
+            endpointIdentity: endpointIdentity,
+            evidenceId: evidenceId,
+            observedAt: observation.observedAt,
+        )
+        do {
+            try evidence.validate()
+            mcpCompatibilityState = try mcpCompatibilityService.recordChatGPTVerification(
+                digest: evidence.digest,
+                evidenceId: evidence.evidenceId,
+                endpointIdentity: evidence.endpointIdentity,
+                verifiedAt: evidence.observedAt,
+            )
+            let endpoint = tunnelService.snapshot.endpoint.isEmpty
+                ? "https://\(configuration.tunnelHostname)/mcp"
+                : tunnelService.snapshot.endpoint
+            onboardingReceipt = try onboardingReceiptStore.saveAuthenticatedReadback(
+                endpoint: endpoint,
+                acknowledgedAt: evidence.observedAt,
+            )
+            notice = "已收到 ChatGPT 真實 readonly readback；runtime 與 connector 已驗證。"
+            refreshProductReadiness()
+        } catch {
+            // Invalid, stale, or mismatched evidence is diagnostic-only. It
+            // must never advance product readiness or replace a valid receipt.
+            notice = "ChatGPT readback 未通過目前 runtime／authority binding；保持未驗證。"
+        }
     }
 
     func startIdentityLifecycle() {
@@ -467,20 +563,107 @@ final class DesktopStore: ObservableObject {
     func openGPTWebSettings() {
         guard let url = URL(string: "https://chatgpt.com/") else { return }
         NSWorkspace.shared.open(url)
-        notice = "請在 GPT Web 的 Settings → Apps 中連接／授權 PlanLoop MCP app；Desktop 不會偽造授權成功。"
+        notice = "請在 ChatGPT 的 Settings → Apps 連接 PlanLoop，接著實際呼叫一個 readonly tool；Desktop 會用該次受保護 readback 完成驗證。"
     }
 
-    func markGPTWebConfigured() {
-        let endpoint = tunnelService.snapshot.endpoint.isEmpty
-            ? "https://\(configuration.tunnelHostname)/mcp"
-            : tunnelService.snapshot.endpoint
+    /// Accepts only the non-authoritative intent carried by a planloop:// URL.
+    /// Parsing, expiry, size, and replay checks happen in the strict receiver;
+    /// this method additionally compares claims with the configured local Repo.
+    /// It never calls Cloud or creates a Goal.
+    func receiveGenesisDeepLink(_ url: URL) {
         do {
-            onboardingReceipt = try onboardingReceiptStore.save(endpoint: endpoint)
-            gptWebAuthorizationState = .configuredUnknown
-            notice = "已記錄人工設定完成；仍須以 GPT Web 實際 Scan Tools／呼叫測試驗證。"
+            let pending = try genesisDeepLinkReceiver.receive(url)
+            guard let root = configuration.roots.first(where: {
+                $0.alias == pending.intent.repositoryClaim.repositoryAlias
+            }) else {
+                throw GenesisAdmissionCarrierError.repositoryClaimMismatch("repositoryAlias")
+            }
+            guard root.normalizedRemoteIdentity == pending.intent.repositoryClaim.canonicalRemoteIdentity else {
+                throw GenesisAdmissionCarrierError.repositoryClaimMismatch("canonicalRemoteIdentity")
+            }
+            guard root.defaultBranch == pending.intent.repositoryClaim.branch else {
+                throw GenesisAdmissionCarrierError.repositoryClaimMismatch("branch")
+            }
+            guard root.observedHead == pending.intent.repositoryClaim.inheritedHead else {
+                throw GenesisAdmissionCarrierError.repositoryClaimMismatch("inheritedHead")
+            }
+            pendingGenesisAdmission = pending
+            notice = "已收到 Genesis intent；請確認後由 Desktop 重新取得 status/location evidence。"
         } catch {
-            gptWebAuthorizationState = .manualSetupRequired
-            notice = "GPT Web 設定 receipt 已 fail closed：\(error.localizedDescription)"
+            pendingGenesisAdmission = nil
+            notice = "Genesis handoff 已 fail closed：\(error.localizedDescription)"
+        }
+        refreshProductReadiness()
+    }
+
+    func cancelPendingGenesisAdmission() {
+        pendingGenesisAdmission = nil
+        notice = "已取消 Genesis handoff；未呼叫 Cloud。"
+        refreshProductReadiness()
+    }
+
+    /// Re-materializes local Git evidence and delegates the only mutating
+    /// operation to the lifecycle-owned credential boundary. The button in
+    /// the confirmation sheet is the sole caller of this method.
+    func confirmPendingGenesisAdmission() {
+        guard let pending = pendingGenesisAdmission else {
+            notice = "沒有待確認的 Genesis intent。"
+            return
+        }
+
+        guard let configuredRoot = configuration.roots.first(where: {
+            $0.alias == pending.intent.repositoryClaim.repositoryAlias
+        }) else {
+            notice = "Genesis confirmation 已 fail closed：找不到已設定的 Repo。"
+            refreshProductReadiness()
+            return
+        }
+
+        do {
+            // This is intentionally a fresh read rather than trusting the
+            // values carried by the widget or the persisted configuration.
+            let freshRoot = try Self.materializeRepositoryRoot(
+                alias: configuredRoot.alias,
+                path: configuredRoot.path,
+            )
+            let trustedClaim = GenesisAdmissionRepositoryClaim(
+                repositoryAlias: freshRoot.alias,
+                canonicalRemoteIdentity: freshRoot.normalizedRemoteIdentity ?? "",
+                branch: freshRoot.defaultBranch ?? "",
+                inheritedHead: freshRoot.observedHead ?? "",
+                inheritedStatusDigest: freshRoot.observedStatusDigest ?? "",
+            )
+            try GenesisAdmissionDeepLinkReceiver.compareRepositoryClaim(
+                pending.intent,
+                against: trustedClaim,
+            )
+            guard freshRoot.observedStatusDigest != nil else {
+                throw RepositoryIdentityError.gitCommandFailed("status digest")
+            }
+            notice = "Repo evidence 已重新確認；等待 Cloud authority 與可重用 credential，未接受任何 intent 權威欄位。"
+            let lifecycle = identityLifecycleService
+            Task { [weak self] in
+                do {
+                    let response = try await lifecycle.admitInitialGenesis(
+                        intent: pending.intent,
+                        repositoryRoot: freshRoot,
+                    )
+                    guard let self else { return }
+                    self.pendingGenesisAdmission = nil
+                    self.notice = response.created
+                        ? "Genesis 已由使用者確認並建立 ACTIVE Goal。"
+                        : "Genesis intent 已安全重播；Cloud 回傳既有 ACTIVE Goal。"
+                    self.refreshProductReadiness()
+                } catch {
+                    guard let self else { return }
+                    // Keep the pending intent visible so a failed or stale
+                    // authority cannot be mistaken for successful admission.
+                    self.notice = "Genesis admission 已 fail closed：\(error.localizedDescription)"
+                    self.refreshProductReadiness()
+                }
+            }
+        } catch {
+            notice = "Genesis confirmation 已 fail closed：\(error.localizedDescription)"
         }
         refreshProductReadiness()
     }
@@ -561,10 +744,18 @@ final class DesktopStore: ObservableObject {
             configuration.activeSessionId = authority.sessionId
             authorityBrokerService.start(configuration: configuration)
             guard let managedRuntime = authority.managedRuntime else {
+                managedEndpointIdentity = nil
                 notice = "Cloud authority 缺少 managed MCP binding，已 fail closed"
                 refreshProductReadiness()
                 return
             }
+            guard let endpointIdentity = authority.endpointIdentity else {
+                managedEndpointIdentity = nil
+                notice = "Cloud authority 缺少 endpoint identity，已 fail closed"
+                refreshProductReadiness()
+                return
+            }
+            managedEndpointIdentity = endpointIdentity
             refreshMCPCompatibility()
             guard mcpCompatibilityState.compatibilityStatus == .compatible else {
                 runtimeService.stop()
@@ -573,20 +764,26 @@ final class DesktopStore: ObservableObject {
                 return
             }
             notice = "Cloud repository authority 已 materialize；Desktop 正式 runtime 使用 planloop-tunnel / local 8788。Descriptor：\(managedRuntime.descriptorURL.lastPathComponent)"
+            chatGPTReadbackIngress.beginSession()
+            chatGPTReadbackIngress.start()
             runtimeService.startManaged(
                 configuration: configuration,
                 managedRuntime: managedRuntime,
+                readbackTraceURL: chatGPTReadbackIngress.evidenceStore.fileURL,
                 onReady: { [weak self] in
                     guard let self else { return }
                     self.tunnelService.start(configuration: self.configuration)
                 },
                 onExit: { [weak self] in
+                    self?.chatGPTReadbackIngress.stop()
                     self?.tunnelService.stop()
                 },
             )
         } else {
             configuration.enrolledDeviceId = ""
             configuration.activeSessionId = ""
+            managedEndpointIdentity = nil
+            chatGPTReadbackIngress.stop()
             tunnelService.stop()
             runtimeService.stop()
         }
@@ -607,9 +804,32 @@ final class DesktopStore: ObservableObject {
 
     private static func loadConfiguration(from url: URL) -> DesktopConfiguration {
         guard let data = try? Data(contentsOf: url),
-              let value = try? JSONDecoder().decode(DesktopConfiguration.self, from: data) else {
+              var value = try? JSONDecoder().decode(DesktopConfiguration.self, from: data) else {
             return DesktopConfiguration()
         }
+        let migratedRoots = value.roots.filter { $0.alias != "desktop_control" }
+        guard migratedRoots.count != value.roots.count else { return value }
+        value.roots = migratedRoots
+        persistMigratedConfiguration(value, to: url)
         return value
+    }
+
+    /// Removes only the retired product binding from an existing local
+    /// configuration. The physical checkout is intentionally never inspected,
+    /// moved, deleted, or passed to Git; this is a bounded JSON migration.
+    private static func persistMigratedConfiguration(_ configuration: DesktopConfiguration, to url: URL) {
+        let fileManager = FileManager.default
+        guard url.path != "/",
+              url.path == url.standardizedFileURL.path,
+              url.path == url.resolvingSymlinksInPath().path else { return }
+        do {
+            let parent = url.deletingLastPathComponent()
+            try fileManager.createDirectory(at: parent, withIntermediateDirectories: true)
+            let data = try JSONEncoder().encode(configuration)
+            try data.write(to: url, options: .atomic)
+        } catch {
+            // Keep the migrated value in memory even if a local persistence
+            // failure occurs; the next normal configuration save retries it.
+        }
     }
 }

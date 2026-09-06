@@ -31,6 +31,8 @@ export interface AppConfig {
   endpointIdentity?: string;
   controlPlaneUrl?: string;
   controlPlaneTimeoutMs: number;
+  projectsCloudUrl?: string;
+  projectsCloudTimeoutMs: number;
 }
 
 export interface RootConfig {
@@ -49,7 +51,7 @@ export const MANAGED_RUNTIME_PORT = 8788;
 const DEFAULT_PORT = LEGACY_LOCAL_PORT;
 const DEFAULT_HOST = "127.0.0.1";
 const DEFAULT_MCP_PATH = "/mcp";
-const DANGEROUS_BASENAMES = new Set(["Desktop", "Downloads"]);
+const DANGEROUS_BASENAMES = new Set(["desktop", "downloads"]);
 const DANGEROUS_EXACT_ROOTS = new Set(["/private", "/etc", "/var", "/system", "/library"]);
 
 function expandHome(input: string): string {
@@ -110,6 +112,25 @@ function parseControlPlaneTimeout(raw: string | undefined): number {
   if (!Number.isInteger(value) || value < 100 || value > 30_000) {
     throw new Error("MCP_CONTROL_PLANE_TIMEOUT_MS must be between 100 and 30000.");
   }
+  return value;
+}
+
+function parseProjectsCloudUrl(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  try {
+    const url = new URL(raw);
+    const loopbackHttp = url.protocol === "http:" && (url.hostname === "127.0.0.1" || url.hostname === "localhost" || url.hostname === "[::1]");
+    if ((url.protocol !== "https:" && !loopbackHttp) || url.username || url.password || url.search || url.hash || (url.pathname !== "" && url.pathname !== "/")) throw new Error();
+    return url.origin;
+  } catch {
+    throw new Error("Projects Cloud URL must be a credential-free HTTPS origin (or disposable loopback HTTP origin).");
+  }
+}
+
+function parseProjectsCloudTimeout(raw: string | undefined): number {
+  if (!raw) return 5_000;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < 100 || value > 30_000) throw new Error("MCP_PROJECTS_CLOUD_TIMEOUT_MS must be between 100 and 30000.");
   return value;
 }
 
@@ -203,7 +224,7 @@ export function isDangerousRootCandidate(rootPath: string): boolean {
     const exactCandidate = candidate.startsWith("/private/") ? candidate.slice("/private".length) : candidate;
     if (DANGEROUS_EXACT_ROOTS.has(candidate.toLowerCase()) || DANGEROUS_EXACT_ROOTS.has(exactCandidate.toLowerCase())) return true;
     if (candidate === path.resolve(home, ".codex")) return true;
-    return DANGEROUS_BASENAMES.has(path.basename(candidate));
+    return DANGEROUS_BASENAMES.has(path.basename(candidate).toLowerCase());
   });
 }
 
@@ -237,6 +258,8 @@ export function parseConfig(argv: string[]): AppConfig {
   let endpointIdentity = process.env.MCP_ENDPOINT_IDENTITY?.trim() || undefined;
   let controlPlaneUrl = parseControlPlaneUrl(process.env.MCP_CONTROL_PLANE_URL);
   const controlPlaneTimeoutMs = parseControlPlaneTimeout(process.env.MCP_CONTROL_PLANE_TIMEOUT_MS);
+  let projectsCloudUrl = parseProjectsCloudUrl(process.env.MCP_PROJECTS_CLOUD_URL);
+  const projectsCloudTimeoutMs = parseProjectsCloudTimeout(process.env.MCP_PROJECTS_CLOUD_TIMEOUT_MS);
 
   for (let index = 0; index < argv.length; index += 1) {
     const token = argv[index];
@@ -297,6 +320,10 @@ export function parseConfig(argv: string[]): AppConfig {
         break;
       case "--control-plane-url":
         controlPlaneUrl = parseControlPlaneUrl(argv[index + 1] ?? "");
+        index += 1;
+        break;
+      case "--projects-cloud-url":
+        projectsCloudUrl = parseProjectsCloudUrl(argv[index + 1] ?? "");
         index += 1;
         break;
       default:
@@ -395,5 +422,7 @@ export function parseConfig(argv: string[]): AppConfig {
     endpointIdentity,
     controlPlaneUrl,
     controlPlaneTimeoutMs,
+    projectsCloudUrl,
+    projectsCloudTimeoutMs,
   };
 }

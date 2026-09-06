@@ -8,7 +8,7 @@ import { parseConfig } from "../src/config.js";
 import { createReadonlyApp } from "../src/index.js";
 import { createLegacyProtocolAdapter, MODERN_PROTOCOL_VERSION, LEGACY_PROTOCOL_VERSION } from "../src/protocolAdapter.js";
 import { createPolicyContext } from "../src/policy.js";
-import { fingerprintToolSurface } from "../src/toolSurface.js";
+import { fingerprintToolSurface, FROZEN_TOOL_NAMES } from "../src/toolSurface.js";
 
 type RawResponse = {
   status: number;
@@ -304,7 +304,7 @@ test("modern server/discover and tools requests use the v2 per-request lane", as
   }, true);
 });
 
-test("legacy and modern tools/list expose the same seventeen-tool contract", async () => {
+test("legacy and modern tools/list expose the same frozen readonly contract", async () => {
   await withApp(async baseUrl => {
     const legacy = await postJson(baseUrl, {
       jsonrpc: "2.0",
@@ -313,7 +313,7 @@ test("legacy and modern tools/list expose the same seventeen-tool contract", asy
       params: {},
     });
     const legacyEvents = jsonRpcEvents(legacy.body);
-    const legacyTools = (legacyEvents[0]?.result as { tools?: Array<{ name?: string; annotations?: Record<string, unknown>; description?: string }> } | undefined)?.tools ?? [];
+    const legacyTools = (legacyEvents[0]?.result as { tools?: Array<{ name?: string; title?: string; annotations?: Record<string, unknown>; description?: string; inputSchema?: { properties?: Record<string, { title?: string; description?: string }> } }> } | undefined)?.tools ?? [];
     const legacyNames = legacyTools
       ?.map(tool => tool.name).filter((name): name is string => Boolean(name)) ?? [];
 
@@ -325,7 +325,7 @@ test("legacy and modern tools/list expose the same seventeen-tool contract", asy
         "mcp-method": "tools/list",
       },
     );
-    const modernPayload = JSON.parse(modern.body) as { result?: { tools?: Array<{ name?: string; annotations?: Record<string, unknown>; description?: string }> } };
+    const modernPayload = JSON.parse(modern.body) as { result?: { tools?: Array<{ name?: string; title?: string; annotations?: Record<string, unknown>; description?: string; inputSchema?: { properties?: Record<string, { title?: string; description?: string }> } }> } };
     const modernTools = modernPayload.result?.tools ?? [];
     const modernNames = modernTools
       ?.map(tool => tool.name).filter((name): name is string => Boolean(name)) ?? [];
@@ -335,11 +335,32 @@ test("legacy and modern tools/list expose the same seventeen-tool contract", asy
     const modernFingerprint = fingerprintToolSurface(modernPayload);
     assert.equal(modernFingerprint.digest, legacyFingerprint.digest);
     assert.deepEqual(modernFingerprint.perToolDigest, legacyFingerprint.perToolDigest);
-    assert.equal(legacyNames.length, 17);
-    assert.equal(new Set(legacyNames).size, 17);
+    assert.equal(legacyNames.length, FROZEN_TOOL_NAMES.length);
+    assert.equal(new Set(legacyNames).size, FROZEN_TOOL_NAMES.length);
     assert.deepEqual(new Set(modernNames), new Set(legacyNames));
+    const statusResponse = await fetch(`${baseUrl}/status`);
+    assert.equal(statusResponse.status, 200);
+    const statusPayload = await statusResponse.json() as {
+      tool_surface?: {
+        descriptor_fingerprint?: { digest?: string; tool_count?: number; tool_names?: string[] };
+        human_metadata_fingerprint?: { algorithm?: string; digest?: string };
+        tools?: Array<{ name: string; title: string; description: string; when_to_use: string; input?: { properties: Array<{ name: string; title?: string; description?: string }> } }>;
+        readonly_annotations?: Record<string, unknown>;
+      };
+    };
+    assert.equal(statusPayload.tool_surface?.descriptor_fingerprint?.digest, legacyFingerprint.digest);
+    assert.equal(statusPayload.tool_surface?.descriptor_fingerprint?.tool_count, FROZEN_TOOL_NAMES.length);
+    assert.deepEqual(statusPayload.tool_surface?.descriptor_fingerprint?.tool_names, FROZEN_TOOL_NAMES);
+    assert.equal(statusPayload.tool_surface?.human_metadata_fingerprint?.algorithm, "PLANLOOP_MCP_HUMAN_TOOL_SURFACE_METADATA_V1");
+    assert.equal(statusPayload.tool_surface?.tools?.length, FROZEN_TOOL_NAMES.length);
+    assert.deepEqual(statusPayload.tool_surface?.readonly_annotations, {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    });
     for (const tools of [legacyTools, modernTools]) {
-      assert.equal(tools.length, 17);
+      assert.equal(tools.length, FROZEN_TOOL_NAMES.length);
       for (const tool of tools) {
         assert.deepEqual(tool.annotations, {
           readOnlyHint: true,
@@ -348,6 +369,12 @@ test("legacy and modern tools/list expose the same seventeen-tool contract", asy
           openWorldHint: false,
         });
         assert.match(tool.description ?? "", /When to use:/);
+        assert.equal(typeof tool.title, "string");
+        assert.ok(tool.inputSchema);
+        for (const field of Object.values(tool.inputSchema?.properties ?? {})) {
+          assert.equal(typeof field.title, "string");
+          assert.equal(typeof field.description, "string");
+        }
       }
     }
   }, true);

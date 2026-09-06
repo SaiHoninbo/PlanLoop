@@ -48,6 +48,9 @@ export interface GoalSuccessorRequest {
   successorProviderGoalId: string;
   successorProviderThreadId: string;
   successorProviderState: "ACTIVE";
+  goalGitCustodyId?: string;
+  goalGitCustodyRevision?: number;
+  goalGitCustodyIdentityDigest?: string;
   reason: string;
   idempotencyKey: string;
 }
@@ -90,6 +93,9 @@ export interface GoalLifecycleCloseoutRequest {
   acceptedCandidateEscrowDigest: string | null;
   candidateIdentityPreserved: true;
   candidateBytesPreserved: CandidateByteCustodyState;
+  goalGitCustodyId?: string;
+  goalGitCustodyRevision?: number;
+  goalGitCustodyIdentityDigest?: string;
   idempotencyKey: string;
 }
 
@@ -106,6 +112,9 @@ export interface GoalLifecycleCloseoutReadback {
   acceptedCandidateEscrowDigest: string | null;
   candidateIdentityPreserved: true;
   candidateBytesPreserved: CandidateByteCustodyState;
+  goalGitCustodyId?: string | null;
+  goalGitCustodyRevision?: number | null;
+  goalGitCustodyIdentityDigest?: string | null;
 }
 
 export interface PersistedCandidateEscrowResolver {
@@ -208,9 +217,15 @@ export function parseTerminalizeBlockedGoalRequest(input: unknown): TerminalizeB
 
 export function parseGoalSuccessorRequest(input: unknown): GoalSuccessorRequest {
   const root = record(input, "goalSuccessorRequest");
-  exact(root, ["workspaceId", "predecessorProviderGoalId", "predecessorProviderThreadId", "successorProviderGoalId", "successorProviderThreadId", "successorProviderState", "reason", "idempotencyKey"], "goalSuccessorRequest");
+  exact(root, ["workspaceId", "predecessorProviderGoalId", "predecessorProviderThreadId", "successorProviderGoalId", "successorProviderThreadId", "successorProviderState", "goalGitCustodyId", "goalGitCustodyRevision", "goalGitCustodyIdentityDigest", "reason", "idempotencyKey"], "goalSuccessorRequest");
   if (root.successorProviderState !== "ACTIVE") throw new Error("successorProviderState must be ACTIVE");
   if (root.predecessorProviderGoalId === root.successorProviderGoalId || root.predecessorProviderThreadId === root.successorProviderThreadId) throw new Error("successor provider identities must be distinct");
+  const custodyFields = [root.goalGitCustodyId, root.goalGitCustodyRevision, root.goalGitCustodyIdentityDigest];
+  const custodyPresent = custodyFields.some((value) => value !== undefined);
+  if (custodyPresent && custodyFields.some((value) => value === undefined)) throw new Error("Goal Git custody assertion must include id, revision, and identity digest");
+  if (custodyPresent && (typeof root.goalGitCustodyId !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(root.goalGitCustodyId) || typeof root.goalGitCustodyIdentityDigest !== "string" || !/^[a-f0-9]{64}$/i.test(root.goalGitCustodyIdentityDigest))) {
+    throw new Error("Goal Git custody assertion identity is invalid");
+  }
   return {
     workspaceId: uuid(root.workspaceId, "workspaceId"),
     predecessorProviderGoalId: nonEmpty(root.predecessorProviderGoalId, "predecessorProviderGoalId"),
@@ -218,6 +233,7 @@ export function parseGoalSuccessorRequest(input: unknown): GoalSuccessorRequest 
     successorProviderGoalId: nonEmpty(root.successorProviderGoalId, "successorProviderGoalId"),
     successorProviderThreadId: nonEmpty(root.successorProviderThreadId, "successorProviderThreadId"),
     successorProviderState: "ACTIVE",
+    ...(custodyPresent ? { goalGitCustodyId: nonEmpty(root.goalGitCustodyId, "goalGitCustodyId"), goalGitCustodyRevision: positiveInt(root.goalGitCustodyRevision, "goalGitCustodyRevision"), goalGitCustodyIdentityDigest: nonEmpty(root.goalGitCustodyIdentityDigest, "goalGitCustodyIdentityDigest").toLowerCase() } : {}),
     reason: nonEmpty(root.reason, "reason"),
     idempotencyKey: nonEmpty(root.idempotencyKey, "idempotencyKey"),
   };
@@ -228,7 +244,7 @@ export function parseGoalLifecycleCloseoutRequest(input: unknown): GoalLifecycle
   exact(root, [
     "workspaceId", "codexGoalId", "providerGoalId", "finalObservedProviderState", "rewritten", "planloopClosed",
     "closeoutMode", "acceptedCandidateDiffSha256", "acceptedCandidateEscrowDigest", "candidateIdentityPreserved",
-    "candidateBytesPreserved", "idempotencyKey",
+    "candidateBytesPreserved", "goalGitCustodyId", "goalGitCustodyRevision", "goalGitCustodyIdentityDigest", "idempotencyKey",
   ], "goalLifecycleCloseoutRequest");
   if (root.finalObservedProviderState !== "BLOCKED") throw new Error("finalObservedProviderState must remain BLOCKED");
   if (root.rewritten !== false) throw new Error("rewritten must be false");
@@ -249,6 +265,10 @@ export function parseGoalLifecycleCloseoutRequest(input: unknown): GoalLifecycle
   if (candidateBytesPreserved === "NOT_PROVEN" && acceptedCandidateEscrowDigest !== null) {
     throw new Error("NOT_PROVEN candidate bytes cannot claim an escrow digest");
   }
+  const custodyFields = [root.goalGitCustodyId, root.goalGitCustodyRevision, root.goalGitCustodyIdentityDigest];
+  const custodyPresent = custodyFields.some((value) => value !== undefined);
+  if (custodyPresent && custodyFields.some((value) => value === undefined)) throw new Error("Goal Git custody assertion must include id, revision, and identity digest");
+  if (custodyPresent && (typeof root.goalGitCustodyId !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(root.goalGitCustodyId) || !Number.isInteger(root.goalGitCustodyRevision) || (root.goalGitCustodyRevision as number) < 1 || typeof root.goalGitCustodyIdentityDigest !== "string" || !/^[a-f0-9]{64}$/i.test(root.goalGitCustodyIdentityDigest))) throw new Error("Goal Git custody assertion is invalid");
   return {
     workspaceId: uuid(root.workspaceId, "workspaceId"),
     codexGoalId: nonEmpty(root.codexGoalId, "codexGoalId"),
@@ -261,6 +281,7 @@ export function parseGoalLifecycleCloseoutRequest(input: unknown): GoalLifecycle
     acceptedCandidateEscrowDigest,
     candidateIdentityPreserved: true,
     candidateBytesPreserved,
+    ...(custodyPresent ? { goalGitCustodyId: uuid(root.goalGitCustodyId, "goalGitCustodyId"), goalGitCustodyRevision: positiveInt(root.goalGitCustodyRevision, "goalGitCustodyRevision"), goalGitCustodyIdentityDigest: nonEmpty(root.goalGitCustodyIdentityDigest, "goalGitCustodyIdentityDigest").toLowerCase() } : {}),
     idempotencyKey: nonEmpty(root.idempotencyKey, "idempotencyKey"),
   };
 }

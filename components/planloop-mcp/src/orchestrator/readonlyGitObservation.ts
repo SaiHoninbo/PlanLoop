@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 
@@ -298,6 +299,22 @@ async function runGit(rootPath: string, args: readonly string[], budget: Process
   const executable = await resolveGitExecutable(env);
   await ensureGitCapability({executable,env});
   return runBoundedProcess({ executable, argv:[...FIXED_GIT_PREFIX,"-C",rootPath,...args], env, budget });
+}
+
+/** Read one bounded scalar through the same hardened Git execution lane used
+ * by the readonly observation snapshot. */
+export async function readReadonlyGitValue(input: {
+  rootPath: string;
+  args: readonly string[];
+  budget?: ProcessBudget;
+}): Promise<string | null> {
+  const result = await runGit(input.rootPath, input.args, input.budget ?? SCALAR_BUDGET);
+  return validScalar(result);
+}
+
+/** Freeze the Genesis inherited-status claim at the raw-byte boundary. */
+export function genesisInheritedStatusDigest(rawPorcelainBytes: Uint8Array): string {
+  return createHash("sha256").update(rawPorcelainBytes).digest("hex");
 }
 
 function validScalar(result: CommandProjection): string | null {

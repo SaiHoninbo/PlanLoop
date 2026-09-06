@@ -7,7 +7,7 @@ const migrationPath = resolve(dirname(fileURLToPath(import.meta.url)), "../prism
 const migrationRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../prisma/migrations");
 
 describe("0016 bootstrap OIDC callback transport migration", () => {
-  it("is the sole next migration after 0015 and defines durable replay guards", async () => {
+  it("remains ordered after 0015 and defines durable replay guards", async () => {
     const entries = (await import("node:fs/promises")).readdir(migrationRoot, { withFileTypes: true });
     const names = (await entries).filter(entry => entry.isDirectory()).map(entry => entry.name).sort();
     expect(names).toEqual([
@@ -29,6 +29,8 @@ describe("0016 bootstrap OIDC callback transport migration", () => {
       "0016_bootstrap_oidc_callback_transport",
       "0017_goal_lifecycle_closeout_escrow",
       "0018_goal_repo_binding_append_only",
+      "0019_projects_card_persistence",
+      "0020_goal_git_custody_durable",
     ]);
     const sql = await readFile(migrationPath, "utf8");
     expect(sql).toContain('CREATE TABLE "BootstrapOidcTransaction"');
