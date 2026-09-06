@@ -79,6 +79,27 @@ describe("Writer lease orphan recovery contract", () => {
     expect(readback.predecessor.pmPass).toBe("NOT_CLAIMED");
   });
 
+  it("parses a normal managed terminal release without recovery evidence", () => {
+    const readback = parseWriterLeaseRecoveryReadback({
+      contractVersion: WRITER_LEASE_RECOVERY_CONTRACT_VERSION,
+      messageType: "writer.lease.custody.readback",
+      repositoryBindingId: lease.repositoryBindingId,
+      resolutionStatus: "FENCED",
+      lease,
+      writerAuthority: "RELEASED",
+      authorityScope: "CUSTODY_LEDGER_ONLY",
+      reason: "LEASE_RELEASED",
+      currentEpoch: 4,
+      currentFencingToken: 8,
+      renewalAfterRenewByObserved: false,
+      predecessor: { completion: "NOT_CLAIMED", pmPass: "NOT_CLAIMED", disposition: "INTERRUPTED_ORPHANED" },
+      nextGoalAdmission: "ALLOWED_AFTER_FRESH_BASELINE",
+      recovery: null,
+    });
+    expect(readback.reason).toBe("LEASE_RELEASED");
+    expect(readback.recovery).toBeNull();
+  });
+
   it("rejects a recovery status that is inconsistent with a released fence", () => {
     expect(() => parseWriterLeaseRecoveryReadback({
       contractVersion: WRITER_LEASE_RECOVERY_CONTRACT_VERSION,

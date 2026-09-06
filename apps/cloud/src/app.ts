@@ -18,7 +18,7 @@ import { parseAuthoritySnapshotRequest, parseControlAccessExchangeRequest, parse
 import { issueDeviceRepoDiscoveryExchange } from "./workspaceRepoDiscoveryService.js";
 import { bindDeclaredRepository, declareRepositoryForDevice, listDeclaredRepositories, resolveDeclaredRepositoryAlias } from "./repoLocalAuthorityService.js";
 import { executeOwnerSubjectReadback, executeOwnerSubjectRebind, type OwnerSubjectReadbackRuntime, type OwnerSubjectRebindRuntime } from "./ownerSubjectRebindService.js";
-import { readWriterLeaseCustody, recoverOrphanedWriter, type WriterLeaseCustodyStore } from "./writerLeaseRecoveryService.js";
+import { readWriterLeaseCustody, recoverOrphanedWriter, releaseWriterLease, type WriterLeaseCustodyStore } from "./writerLeaseRecoveryService.js";
 import { admitPlatformBootstrap, type PlatformBootstrapRuntime } from "./platformBootstrapService.js";
 import { completeBootstrapOauth, startBootstrapOauth, type BootstrapOauthRuntime } from "./bootstrapOauthService.js";
 import {
@@ -99,6 +99,7 @@ const orphanedGoalRecoveryQuerySchema = z.object({
   providerThreadId: z.string().trim().min(1).max(512),
 }).strict();
 const writerLeaseRecoveryQuerySchema = z.object({ workspaceId: uuid, repositoryBindingId: z.string().trim().min(1).max(128) }).strict();
+const writerLeaseAuthorityQuerySchema = writerLeaseRecoveryQuerySchema;
 const writerLeaseRecoverySchema = z.object({
   workspaceId: uuid,
   repositoryBindingId: z.string().trim().min(1).max(128),
@@ -111,6 +112,18 @@ const writerLeaseRecoverySchema = z.object({
   fencedWorktreeDigests: z.array(z.string().regex(/^[a-f0-9]{64}$/)).max(256),
   overlappingPaths: z.array(z.string().trim().min(1).max(512)).max(256),
   idempotencyKey: z.string().trim().min(1).max(128),
+}).strict();
+const writerLeaseReleaseSchema = z.object({
+  workspaceId: uuid,
+  repositoryBindingId: z.string().trim().min(1).max(128),
+  leaseId: z.string().trim().min(1).max(128),
+  expectedEpoch: z.number().int().positive(),
+  expectedFencingToken: z.number().int().positive(),
+  expectedLeaseDigest: z.string().regex(/^[a-f0-9]{64}$/),
+  terminalProofDigest: z.string().regex(/^[a-f0-9]{64}$/),
+  canonicalHead: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/),
+  changedPathsDigest: z.string().regex(/^[a-f0-9]{64}$/),
+  terminalAt: z.string().datetime({ offset: true }).optional(),
 }).strict();
 const goalTerminalizationSchema = z.object({ workspaceId: uuid, sessionId: uuid, deviceId: uuid, membershipId: uuid, repositoryId: uuid, expectedAuthorityRevision: z.number().int().positive(), expectedHead: z.string().trim().min(1), providerGoalId: z.string().trim().min(1), providerThreadId: z.string().trim().min(1), providerState: z.literal("BLOCKED"), terminalizationMode: z.enum(["BOUND_GOAL", "ADMINISTRATIVE_PRE_BINDING_RECOVERY"]).optional(), reason: z.string().trim().min(1), idempotencyKey: z.string().trim().min(1) }).strict();
 const goalSuccessorSchema = z.object({ workspaceId: uuid, predecessorProviderGoalId: z.string().trim().min(1), predecessorProviderThreadId: z.string().trim().min(1), successorProviderGoalId: z.string().trim().min(1), successorProviderThreadId: z.string().trim().min(1), successorProviderState: z.literal("ACTIVE"), goalGitCustodyId: uuid.optional(), goalGitCustodyRevision: z.number().int().positive().optional(), goalGitCustodyIdentityDigest: z.string().regex(/^[a-f0-9]{64}$/i).optional(), reason: z.string().trim().min(1), idempotencyKey: z.string().trim().min(1) }).strict();
@@ -1266,6 +1279,43 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       return reply.send(await readWriterLeaseCustody(dependencies.writerLeaseCustody, { organizationId: identity.organizationId, workspaceId: query.workspaceId, repositoryBindingId: query.repositoryBindingId }));
     } catch (error) {
       const domain = asCloudError(error, "WRITER_LEASE_RECOVERY_READ_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  // Managed execution consumes this steady-state authority readback. It is
+  // intentionally separate from the orphan-recovery endpoint: reading an
+  // active lease never performs recovery or changes custody.
+  app.get("/v1/writer-leases/authority", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.writerLeaseCustody) throw new CloudDomainError("RUNTIME_NOT_READY", "writer lease custody is not configured", 503);
+      const query = writerLeaseAuthorityQuerySchema.parse(request.query);
+      const identity = await validateHumanBearer(request, dependencies);
+      const membership = await dependencies.resolveMembership(identity, query.workspaceId);
+      if (!membership.membershipActive || !membership.userId || !["workspace_owner", "workspace_admin"].includes(membership.role)) {
+        throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
+      }
+      return reply.send(await readWriterLeaseCustody(dependencies.writerLeaseCustody, { organizationId: identity.organizationId, workspaceId: query.workspaceId, repositoryBindingId: query.repositoryBindingId }));
+    } catch (error) {
+      const domain = asCloudError(error, "WRITER_LEASE_AUTHORITY_READ_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post("/v1/writer-leases/release", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.writerLeaseCustody) throw new CloudDomainError("RUNTIME_NOT_READY", "writer lease custody is not configured", 503);
+      const body = writerLeaseReleaseSchema.parse(request.body);
+      const identity = await validateHumanBearer(request, dependencies);
+      const membership = await dependencies.resolveMembership(identity, body.workspaceId);
+      if (!membership.membershipActive || !membership.userId || !["workspace_owner", "workspace_admin"].includes(membership.role)) {
+        throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
+      }
+      return reply.send(await releaseWriterLease(dependencies.writerLeaseCustody, { ...body, organizationId: identity.organizationId, actorUserId: membership.userId }));
+    } catch (error) {
+      const domain = asCloudError(error, "WRITER_LEASE_RELEASE_REJECTED", 400);
       return reply.code(domain.httpStatus).send({ error: domain.code });
     }
   });

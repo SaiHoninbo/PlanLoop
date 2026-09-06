@@ -13,6 +13,7 @@ export type WriterLeaseCustodyReason =
   | "LEASE_EXPIRED_REQUIRES_FENCING"
   | "LEASE_EXPIRED_AND_FENCED"
   | "LEASE_SUPERSEDED_AND_FENCED"
+  | "LEASE_RELEASED"
   | "LEASE_NOT_FOUND"
   | "LEASE_ALREADY_FENCED";
 
@@ -198,7 +199,7 @@ export function parseWriterLeaseRecoveryReadback(input: unknown): WriterLeaseCus
   if (value.authorityScope !== "CUSTODY_LEDGER_ONLY") throw new Error("Invalid writer recovery authority scope");
   if (typeof writerAuthority !== "string" || !(["ACTIVE", "RELEASED", "UNPROVEN"] as const).includes(writerAuthority as WriterLeaseAuthorityStatus)) throw new Error("Invalid writer recovery authority status");
   const reason = value.reason;
-  if (typeof reason !== "string" || !(["LEASE_ACTIVE", "LEASE_EXPIRED_REQUIRES_FENCING", "LEASE_EXPIRED_AND_FENCED", "LEASE_SUPERSEDED_AND_FENCED", "LEASE_NOT_FOUND", "LEASE_ALREADY_FENCED"] as const).includes(reason as WriterLeaseCustodyReason)) throw new Error("Invalid writer recovery reason");
+  if (typeof reason !== "string" || !(["LEASE_ACTIVE", "LEASE_EXPIRED_REQUIRES_FENCING", "LEASE_EXPIRED_AND_FENCED", "LEASE_SUPERSEDED_AND_FENCED", "LEASE_RELEASED", "LEASE_NOT_FOUND", "LEASE_ALREADY_FENCED"] as const).includes(reason as WriterLeaseCustodyReason)) throw new Error("Invalid writer recovery reason");
   const predecessor = record(value.predecessor, "predecessor");
   for (const key of Object.keys(predecessor)) if (!PREDECESSOR_KEYS.has(key)) throw new Error(`Invalid writer recovery predecessor: unknown field ${key}`);
   if (predecessor.completion !== "NOT_CLAIMED" || predecessor.pmPass !== "NOT_CLAIMED" || predecessor.disposition !== "INTERRUPTED_ORPHANED") throw new Error("Writer recovery predecessor must remain unclaimed");
@@ -222,7 +223,7 @@ export function parseWriterLeaseRecoveryReadback(input: unknown): WriterLeaseCus
   if (resolutionStatus === "NOT_FOUND" && (parsedLease !== null || writerAuthority !== "UNPROVEN" || reason !== "LEASE_NOT_FOUND" || value.currentEpoch !== null || value.currentFencingToken !== null || recovery !== null || nextGoalAdmission !== "HOLD")) throw new Error("Inconsistent missing writer lease readback");
   if (resolutionStatus === "ACTIVE" && (parsedLease === null || writerAuthority !== "ACTIVE" || reason !== "LEASE_ACTIVE" || value.currentEpoch === null || value.currentFencingToken === null || recovery !== null || nextGoalAdmission !== "HOLD")) throw new Error("Inconsistent active writer lease readback");
   if (resolutionStatus === "EXPIRED" && (parsedLease === null || writerAuthority !== "UNPROVEN" || reason !== "LEASE_EXPIRED_REQUIRES_FENCING" || value.currentEpoch === null || value.currentFencingToken === null || recovery !== null || nextGoalAdmission !== "HOLD")) throw new Error("Inconsistent expired writer lease readback");
-  if (resolutionStatus === "FENCED" && (parsedLease === null || writerAuthority !== "RELEASED" || recovery === null || value.currentEpoch === null || value.currentFencingToken === null || nextGoalAdmission !== "ALLOWED_AFTER_FRESH_BASELINE" || (reason !== "LEASE_EXPIRED_AND_FENCED" && reason !== "LEASE_SUPERSEDED_AND_FENCED" && reason !== "LEASE_ALREADY_FENCED"))) throw new Error("Inconsistent fenced writer lease readback");
+  if (resolutionStatus === "FENCED" && (parsedLease === null || writerAuthority !== "RELEASED" || value.currentEpoch === null || value.currentFencingToken === null || nextGoalAdmission !== "ALLOWED_AFTER_FRESH_BASELINE" || (reason !== "LEASE_EXPIRED_AND_FENCED" && reason !== "LEASE_SUPERSEDED_AND_FENCED" && reason !== "LEASE_RELEASED" && reason !== "LEASE_ALREADY_FENCED") || (reason === "LEASE_RELEASED" ? recovery !== null : recovery === null))) throw new Error("Inconsistent fenced writer lease readback");
   if (resolutionStatus === "FENCED" && value.renewalAfterRenewByObserved) throw new Error("A fenced writer lease readback cannot contain a late renewal");
   if (resolutionStatus === "FENCED" && parsedLease && (value.currentEpoch === null || value.currentFencingToken === null || value.currentEpoch <= parsedLease.epoch || value.currentFencingToken <= parsedLease.fencingToken)) throw new Error("A fenced writer lease readback must carry advanced fence counters");
   if (resolutionStatus === "SUPERSEDED") throw new Error("SUPERSEDED writer lease readback is not emitted by this contract version");

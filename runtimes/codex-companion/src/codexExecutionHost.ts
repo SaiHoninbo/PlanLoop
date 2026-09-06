@@ -27,6 +27,9 @@ export interface CodexExecutionHostOptions {
   transport: CodexAppServerTransport;
   admission: CodexExecutionAdmission;
   repositoryPath: string;
+  /** Production-managed runs must provide an isolated workspace proof. */
+  isolatedWorkspace?: { path: string; baselineHead: string; canonicalPath?: string };
+  requireIsolatedWorkspace?: boolean;
 }
 
 export interface TurnTerminalProof {
@@ -77,12 +80,19 @@ export class CodexExecutionHost {
   private activeTurnTerminal?: Promise<TurnTerminalProof>;
   private resolveTerminal?: (proof: TurnTerminalProof) => void;
   private rejectTerminal?: (error: Error) => void;
+  private terminalBinding?: CodexExecutionBinding;
   private interruptIssued = false;
   private readonly earlyTerminalProofs = new Map<string, TurnTerminalProof>();
   private readonly removeNotification: () => void;
   private readonly removeExit: () => void;
 
   constructor(private readonly options: CodexExecutionHostOptions) {
+    if (options.requireIsolatedWorkspace && !options.isolatedWorkspace) throw new Error("ISOLATED_WORKSPACE_REQUIRED: a managed run must provide an isolated workspace proof.");
+    if (options.isolatedWorkspace) {
+      if (options.repositoryPath !== options.isolatedWorkspace.path) throw new Error("ISOLATED_WORKSPACE_REQUIRED: app-server cwd does not match the admitted workspace.");
+      if (options.isolatedWorkspace.canonicalPath && options.repositoryPath === options.isolatedWorkspace.canonicalPath) throw new Error("ISOLATED_WORKSPACE_REQUIRED: canonical repository cannot be an execution cwd.");
+      if (options.isolatedWorkspace.baselineHead !== options.binding.expectedHead) throw new Error("ISOLATED_WORKSPACE_REQUIRED: workspace baseline HEAD does not match the execution binding.");
+    }
     this.binding = createExecutionBinding(options.binding);
     this.removeNotification = options.transport.onNotification(message => this.onNotification(message));
     this.removeExit = options.transport.onExit((code, signal) => this.onExit(code, signal));
@@ -142,6 +152,17 @@ export class CodexExecutionHost {
     ]);
   }
 
+  async releaseAfterTerminal(proof?: TurnTerminalProof): Promise<void> {
+    if (this.state !== "TERMINAL" || !this.terminalBinding) throw new Error("WRITER_RELEASE_BLOCKED: terminal proof is not established.");
+    const terminalProof = proof ?? { threadId: this.terminalBinding.threadId!, turnId: "", status: "completed" };
+    if (!terminalProof.turnId) throw new Error("WRITER_RELEASE_BLOCKED: exact terminal turn is required.");
+    if (!this.options.admission.releaseAfterTerminal) {
+      if (this.options.requireIsolatedWorkspace) throw new Error("WRITER_RELEASE_BLOCKED: authoritative release adapter is unavailable.");
+      return;
+    }
+    await this.options.admission.releaseAfterTerminal(this.terminalBinding, terminalProof);
+  }
+
   async close(): Promise<void> {
     this.removeNotification();
     this.removeExit();
@@ -183,6 +204,7 @@ export class CodexExecutionHost {
   }
 
   private completeTurn(proof: TurnTerminalProof): void {
+    this.terminalBinding = this.binding;
     this.state = "TERMINAL";
     this.binding = clearTurn(this.binding);
     this.resolveTerminal?.(proof);

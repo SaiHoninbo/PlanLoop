@@ -55,6 +55,11 @@ test("binding digest is deterministic and does not infer identity from cwd", () 
   assert.notEqual(a.bindingDigest, createExecutionBinding({ ...binding, expectedHead: "other-head" }).bindingDigest);
 });
 
+test("managed runs require an isolated workspace proof and reject canonical cwd", () => {
+  assert.throws(() => new CodexExecutionHost({ binding, repository, lease, transport: new FakeTransport(), admission: new FailClosedAdmission(), repositoryPath: "/repo", requireIsolatedWorkspace: true }), /ISOLATED_WORKSPACE_REQUIRED/);
+  assert.throws(() => new CodexExecutionHost({ binding, repository, lease, transport: new FakeTransport(), admission: new FailClosedAdmission(), repositoryPath: "/repo", requireIsolatedWorkspace: true, isolatedWorkspace: { path: "/repo", canonicalPath: "/repo", baselineHead: binding.expectedHead } }), /canonical repository/);
+});
+
 test("fresh exact ACTIVE lease and HEAD are required before thread and turn start", async () => {
   const transport = new FakeTransport();
   const admission = new FailClosedAdmission();

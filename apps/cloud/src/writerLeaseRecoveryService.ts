@@ -20,10 +20,12 @@ export const WRITER_LEASE_LEDGER_ACTIONS = [
   "WRITER_LEASE_ISSUED",
   "WRITER_LEASE_RENEWED",
   "WRITER_LEASE_FENCED",
+  "WRITER_LEASE_RELEASED",
 ] as const;
 export type WriterLeaseLedgerAction = typeof WRITER_LEASE_LEDGER_ACTIONS[number];
-const WRITER_LEASE_LEDGER_KEYS = new Set(["schemaVersion", "action", "organizationId", "workspaceId", "repositoryBindingId", "lease", "occurredAt", "actorUserId", "currentEpoch", "currentFencingToken", "recovery"]);
+const WRITER_LEASE_LEDGER_KEYS = new Set(["schemaVersion", "action", "organizationId", "workspaceId", "repositoryBindingId", "lease", "occurredAt", "actorUserId", "currentEpoch", "currentFencingToken", "recovery", "terminal"]);
 const WRITER_LEASE_RECOVERY_KEYS = new Set(["recoveryId", "idempotencyKey", "requestDigest", "reason", "canonicalHead", "canonicalStatusDigest", "fencedWorktreeDigests", "overlappingPaths"]);
+const WRITER_LEASE_TERMINAL_KEYS = new Set(["terminalProofDigest", "canonicalHead", "changedPathsDigest", "terminalAt"]);
 const RFC3339_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 const PATH = /^[^\u0000\u0001-\u001f\u007f\\]+$/;
 
@@ -46,6 +48,12 @@ export interface WriterLeaseLedgerEvent {
     canonicalStatusDigest: string;
     fencedWorktreeDigests: readonly string[];
     overlappingPaths: readonly string[];
+  } | null;
+  terminal?: {
+    terminalProofDigest: string;
+    canonicalHead: string;
+    changedPathsDigest: string;
+    terminalAt: string;
   } | null;
 }
 
@@ -97,6 +105,7 @@ function eventMetadata(event: WriterLeaseLedgerEvent): Record<string, unknown> {
     currentEpoch: event.currentEpoch,
     currentFencingToken: event.currentFencingToken,
     recovery: event.recovery,
+    terminal: event.terminal,
   };
 }
 
@@ -125,7 +134,8 @@ function strictTimestamp(value: unknown, field: string): string {
 function parseLedgerEvent(value: unknown): WriterLeaseLedgerEvent {
   if (!isRecord(value)) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease ledger event is invalid", 500);
   for (const key of Object.keys(value)) if (!WRITER_LEASE_LEDGER_KEYS.has(key)) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", `writer lease ledger event has unknown field ${key}`, 500);
-  if (!hasExactKeys(value, WRITER_LEASE_LEDGER_KEYS)) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease ledger event has missing field", 500);
+  const legacyKeys = new Set([...WRITER_LEASE_LEDGER_KEYS].filter((key) => key !== "terminal"));
+  if (!hasExactKeys(value, legacyKeys) && !hasExactKeys(value, WRITER_LEASE_LEDGER_KEYS)) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease ledger event has missing field", 500);
   if (value.schemaVersion !== 1) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease ledger schema version is invalid", 500);
   const action = value.action;
   if (typeof action !== "string" || !(WRITER_LEASE_LEDGER_ACTIONS as readonly string[]).includes(action)) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease ledger action is invalid", 500);
@@ -143,7 +153,7 @@ function parseLedgerEvent(value: unknown): WriterLeaseLedgerEvent {
   if (Date.parse(occurredAt) < Date.parse(lease.issuedAt)) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease event predates lease issuance", 500);
   if (action === "WRITER_LEASE_ISSUED" || action === "WRITER_LEASE_RENEWED") {
     if (value.currentEpoch !== lease.epoch || value.currentFencingToken !== lease.fencingToken) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease issue or renewal counters must equal lease counters", 500);
-  } else if (value.currentEpoch <= lease.epoch || value.currentFencingToken <= lease.fencingToken) {
+  } else if ((action === "WRITER_LEASE_FENCED" || action === "WRITER_LEASE_RELEASED") && (value.currentEpoch <= lease.epoch || value.currentFencingToken <= lease.fencingToken)) {
     throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease fence counters must advance beyond the lease", 500);
   }
   let recovery: WriterLeaseLedgerEvent["recovery"] = null;
@@ -166,8 +176,18 @@ function parseLedgerEvent(value: unknown): WriterLeaseLedgerEvent {
       overlappingPaths: overlappingPaths as string[],
     };
   }
+  const rawTerminal = value.terminal;
+  let terminal: WriterLeaseLedgerEvent["terminal"] = null;
+  if (rawTerminal !== undefined && rawTerminal !== null) {
+    if (!isRecord(rawTerminal) || !hasExactKeys(rawTerminal, WRITER_LEASE_TERMINAL_KEYS) || typeof rawTerminal.terminalProofDigest !== "string" || !/^[a-f0-9]{64}$/.test(rawTerminal.terminalProofDigest) || typeof rawTerminal.canonicalHead !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(rawTerminal.canonicalHead) || typeof rawTerminal.changedPathsDigest !== "string" || !/^[a-f0-9]{64}$/.test(rawTerminal.changedPathsDigest)) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease terminal metadata is invalid", 500);
+    const terminalAt = strictTimestamp(rawTerminal.terminalAt, "terminalAt");
+    if (Date.parse(terminalAt) < Date.parse(lease.issuedAt) || Date.parse(terminalAt) > Date.parse(occurredAt)) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease terminal timestamp is outside the transition window", 500);
+    terminal = { terminalProofDigest: rawTerminal.terminalProofDigest, canonicalHead: rawTerminal.canonicalHead, changedPathsDigest: rawTerminal.changedPathsDigest, terminalAt };
+  }
   if (action === "WRITER_LEASE_FENCED" && recovery === null) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "a fenced writer lease event requires recovery metadata", 500);
   if (action !== "WRITER_LEASE_FENCED" && recovery !== null) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "only a fenced writer lease event may carry recovery metadata", 500);
+  if (action === "WRITER_LEASE_RELEASED" && terminal === null) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "a released writer lease event requires terminal metadata", 500);
+  if (action !== "WRITER_LEASE_RELEASED" && terminal !== null) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "only a released writer lease event may carry terminal metadata", 500);
   if (value.actorUserId !== null && value.actorUserId !== undefined && typeof value.actorUserId !== "string") throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease actor is invalid", 500);
   return {
     action: action as WriterLeaseLedgerAction,
@@ -180,6 +200,7 @@ function parseLedgerEvent(value: unknown): WriterLeaseLedgerEvent {
     currentEpoch: value.currentEpoch,
     currentFencingToken: value.currentFencingToken,
     recovery,
+    terminal,
   };
 }
 
@@ -213,6 +234,8 @@ interface LeaseState {
   lease: WriterLease;
   fenced: boolean;
   lastAction: WriterLeaseLedgerAction;
+  terminalReason: "LEASE_RELEASED" | null;
+  terminal: WriterLeaseLedgerEvent["terminal"];
   recovery: WriterLeaseLedgerEvent["recovery"];
   recoveryOccurredAt: string | null;
   issuedOccurredAt: string;
@@ -254,16 +277,16 @@ function replay(events: readonly WriterLeaseLedgerEvent[], now: number): ReplayS
     if (!exactDuplicateIssue && event.action === "WRITER_LEASE_ISSUED" && (event.currentEpoch <= previousEpoch || event.currentFencingToken <= previousFencingToken || event.lease.epoch <= previousEpoch || event.lease.fencingToken <= previousFencingToken)) {
       throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "a new writer lease did not advance the scope fence counters", 500);
     }
-    if (event.action === "WRITER_LEASE_ISSUED" && !existing && [...leases.values()].some((entry) => entry.fenced)) {
+    if (event.action === "WRITER_LEASE_ISSUED" && !existing && [...leases.values()].some((entry) => entry.fenced && entry.terminalReason !== "LEASE_RELEASED")) {
       throw domain("WRITER_LEASE_SUCCESSOR_OUT_OF_SCOPE", "V1 does not permit successor issuance after a fenced predecessor", 409);
     }
     if (event.action === "WRITER_LEASE_ISSUED" && !existing && [...leases.values()].some((entry) => !entry.fenced)) {
       throw domain("WRITER_LEASE_MULTIPLE_UNFENCED", "a second unfenced writer lease cannot be issued for the repository binding", 409);
     }
-    if (event.action === "WRITER_LEASE_FENCED" && (event.currentEpoch <= previousEpoch || event.currentFencingToken <= previousFencingToken)) {
+    if ((event.action === "WRITER_LEASE_FENCED" || event.action === "WRITER_LEASE_RELEASED") && (event.currentEpoch <= previousEpoch || event.currentFencingToken <= previousFencingToken)) {
       throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "a writer lease fence did not advance the scope fence counters", 500);
     }
-    if (event.action === "WRITER_LEASE_FENCED" && (event.currentEpoch <= event.lease.epoch || event.currentFencingToken <= event.lease.fencingToken)) {
+    if ((event.action === "WRITER_LEASE_FENCED" || event.action === "WRITER_LEASE_RELEASED") && (event.currentEpoch <= event.lease.epoch || event.currentFencingToken <= event.lease.fencingToken)) {
       throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "a writer lease fence did not advance beyond the lease counters", 500);
     }
     previousEpoch = event.currentEpoch;
@@ -288,7 +311,7 @@ function replay(events: readonly WriterLeaseLedgerEvent[], now: number): ReplayS
         throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease identity changed in the append-only ledger", 500);
       }
     }
-    const state: LeaseState = existing ?? { lease: event.lease, fenced: false, lastAction: event.action, recovery: null, recoveryOccurredAt: null, issuedOccurredAt: event.occurredAt, issuedActorUserId: event.actorUserId };
+    const state: LeaseState = existing ?? { lease: event.lease, fenced: false, lastAction: event.action, terminalReason: null, terminal: null, recovery: null, recoveryOccurredAt: null, issuedOccurredAt: event.occurredAt, issuedActorUserId: event.actorUserId };
     if (event.action === "WRITER_LEASE_RENEWED") state.lease = event.lease;
     state.lastAction = event.action;
     if (event.recovery) {
@@ -297,7 +320,12 @@ function replay(events: readonly WriterLeaseLedgerEvent[], now: number): ReplayS
     }
     if (event.action === "WRITER_LEASE_FENCED") {
       state.fenced = true;
+      state.terminalReason = null;
       if (event.recovery) recoveryEvents.push(event);
+    } else if (event.action === "WRITER_LEASE_RELEASED") {
+      state.fenced = true;
+      state.terminalReason = "LEASE_RELEASED";
+      state.terminal = event.terminal;
     } else if (event.action === "WRITER_LEASE_RENEWED" && previousRenewBy !== undefined && Date.parse(event.occurredAt) > Date.parse(previousRenewBy)) {
       renewalAfterRenewByObserved = true;
     }
@@ -314,7 +342,7 @@ function readbackFromState(scope: WriterLeaseCustodyScope, state: ReplayState, n
   const candidates = [...state.leases.values()];
   const active = candidates.filter((entry) => !entry.fenced && Date.parse(entry.lease.expiresAt) > now);
   if (active.length > 1) throw domain("WRITER_LEASE_MULTIPLE_ACTIVE", "more than one active writer lease exists for the repository binding", 409);
-  if (active.length > 0 && candidates.some((entry) => entry.fenced)) throw domain("WRITER_LEASE_MULTIPLE_ACTIVE", "an active writer lease coexists with a fenced lease transition", 409);
+  if (active.length > 0 && candidates.some((entry) => entry.fenced && entry.terminalReason !== "LEASE_RELEASED")) throw domain("WRITER_LEASE_MULTIPLE_ACTIVE", "an active writer lease coexists with a fenced lease transition", 409);
   const latest = candidates.sort((left, right) => (right.lease.epoch - left.lease.epoch) || (right.lease.fencingToken - left.lease.fencingToken))[0];
   if (!latest) return {
     contractVersion: 1,
@@ -340,7 +368,7 @@ function readbackFromState(scope: WriterLeaseCustodyScope, state: ReplayState, n
     lease: latest.lease,
     writerAuthority: "RELEASED",
     authorityScope: "CUSTODY_LEDGER_ONLY",
-    reason: latest.recovery?.reason ?? "LEASE_ALREADY_FENCED",
+    reason: latest.terminalReason ?? latest.recovery?.reason ?? "LEASE_ALREADY_FENCED",
     currentEpoch: state.currentEpoch,
     currentFencingToken: state.currentFencingToken,
     renewalAfterRenewByObserved: state.renewalAfterRenewByObserved,
@@ -494,7 +522,7 @@ export async function recoverOrphanedWriter(store: WriterLeaseLedgerStore, input
       fencedWorktreeDigests: request.fencedWorktreeDigests,
       overlappingPaths: request.overlappingPaths,
     };
-    const fenceEvent: WriterLeaseLedgerEvent = { action: "WRITER_LEASE_FENCED", organizationId: scope.organizationId, workspaceId: scope.workspaceId, repositoryBindingId: scope.repositoryBindingId, lease: target.lease, occurredAt, actorUserId: input.actorUserId, currentEpoch: nextEpoch, currentFencingToken: nextFencingToken, recovery };
+    const fenceEvent: WriterLeaseLedgerEvent = { action: "WRITER_LEASE_FENCED", organizationId: scope.organizationId, workspaceId: scope.workspaceId, repositoryBindingId: scope.repositoryBindingId, lease: target.lease, occurredAt, actorUserId: input.actorUserId, currentEpoch: nextEpoch, currentFencingToken: nextFencingToken, recovery, terminal: null };
     replay([...events, fenceEvent], now);
     await lockedStore.appendEvent(fenceEvent);
     const after = replay([...events, fenceEvent], now);
@@ -510,7 +538,7 @@ export async function recordWriterLease(store: WriterLeaseLedgerStore, input: { 
   const parsedLease = parseWriterLease(input.lease);
   if (parsedLease.repositoryBindingId.length === 0) throw domain("WRITER_LEASE_SCOPE_INVALID", "writer lease repository binding is required", 400);
   const scope: WriterLeaseCustodyScope = { organizationId: input.organizationId, workspaceId: input.workspaceId, repositoryBindingId: parsedLease.repositoryBindingId };
-  const event: WriterLeaseLedgerEvent = { action: "WRITER_LEASE_ISSUED", organizationId: scope.organizationId, workspaceId: scope.workspaceId, repositoryBindingId: scope.repositoryBindingId, lease: parsedLease, occurredAt, actorUserId: input.actorUserId ?? null, currentEpoch: parsedLease.epoch, currentFencingToken: parsedLease.fencingToken, recovery: null };
+  const event: WriterLeaseLedgerEvent = { action: "WRITER_LEASE_ISSUED", organizationId: scope.organizationId, workspaceId: scope.workspaceId, repositoryBindingId: scope.repositoryBindingId, lease: parsedLease, occurredAt, actorUserId: input.actorUserId ?? null, currentEpoch: parsedLease.epoch, currentFencingToken: parsedLease.fencingToken, recovery: null, terminal: null };
   const append = async (lockedStore: WriterLeaseLedgerStore): Promise<void> => {
     const existing = scopeEvents(await lockedStore.listEvents(scope), scope);
     replay([...existing, event], Date.now());
@@ -519,18 +547,67 @@ export async function recordWriterLease(store: WriterLeaseLedgerStore, input: { 
   await withScopeLock(scope, append);
 }
 
+export interface WriterLeaseReleaseInput {
+  organizationId: string;
+  workspaceId: string;
+  repositoryBindingId: string;
+  leaseId: string;
+  expectedEpoch: number;
+  expectedFencingToken: number;
+  expectedLeaseDigest: string;
+  terminalProofDigest: string;
+  canonicalHead: string;
+  changedPathsDigest: string;
+  actorUserId?: string | null;
+  occurredAt?: string;
+  terminalAt?: string;
+  now?: number;
+}
+
+/**
+ * Records a normal managed-execution terminal transition. This is deliberately
+ * an append-only release in the existing writer lease ledger; it is not the
+ * orphan-recovery endpoint and it does not mutate Goal lifecycle state.
+ */
+export async function releaseWriterLease(store: WriterLeaseLedgerStore, input: WriterLeaseReleaseInput): Promise<WriterLeaseCustodyReadback> {
+  const withScopeLock = requireScopeLock(store);
+  const now = input.now ?? Date.now();
+  const occurredAt = input.occurredAt ?? new Date(now).toISOString();
+  const terminalAt = input.terminalAt ? new Date(input.terminalAt).toISOString() : occurredAt;
+  const scope: WriterLeaseCustodyScope = { organizationId: input.organizationId, workspaceId: input.workspaceId, repositoryBindingId: input.repositoryBindingId };
+  const run = async (lockedStore: WriterLeaseLedgerStore): Promise<WriterLeaseCustodyReadback> => {
+    const scopedEvents = scopeEvents(await lockedStore.listEvents(scope), scope);
+    const state = replay(scopedEvents, now);
+    const target = state.leases.get(input.leaseId);
+    if (!target) throw domain("WRITER_LEASE_NOT_FOUND", "writer lease was not found", 404);
+    if (target.lease.epoch !== input.expectedEpoch || target.lease.fencingToken !== input.expectedFencingToken || computeWriterLeaseDigest(target.lease) !== input.expectedLeaseDigest) throw domain("WRITER_LEASE_TARGET_CHANGED", "writer lease target no longer matches the release request", 409);
+    if (target.fenced) throw domain("WRITER_LEASE_ALREADY_FENCED", "writer lease is already terminal", 409);
+    if (Date.parse(target.lease.expiresAt) <= now) throw domain("WRITER_LEASE_EXPIRED", "expired writer lease requires orphan recovery", 409);
+    if (!/^[a-f0-9]{64}$/.test(input.terminalProofDigest) || !/^[a-f0-9]{64}$/.test(input.changedPathsDigest) || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(input.canonicalHead)) throw domain("WRITER_LEASE_TERMINAL_PROOF_INVALID", "terminal release evidence is invalid", 400);
+    if (Date.parse(terminalAt) < Date.parse(target.lease.issuedAt) || Date.parse(terminalAt) > Date.parse(occurredAt)) throw domain("WRITER_LEASE_TERMINAL_PROOF_INVALID", "terminal release timestamp is outside the lease transition window", 400);
+    const nextEpoch = Math.max(state.currentEpoch, target.lease.epoch) + 1;
+    const nextFencingToken = Math.max(state.currentFencingToken, target.lease.fencingToken) + 1;
+    const terminal = { terminalProofDigest: input.terminalProofDigest, canonicalHead: input.canonicalHead, changedPathsDigest: input.changedPathsDigest, terminalAt } satisfies NonNullable<WriterLeaseLedgerEvent["terminal"]>;
+    const releaseEvent: WriterLeaseLedgerEvent = { action: "WRITER_LEASE_RELEASED", organizationId: scope.organizationId, workspaceId: scope.workspaceId, repositoryBindingId: scope.repositoryBindingId, lease: target.lease, occurredAt, actorUserId: input.actorUserId ?? null, currentEpoch: nextEpoch, currentFencingToken: nextFencingToken, recovery: null, terminal };
+    replay([...scopedEvents, releaseEvent], now);
+    await lockedStore.appendEvent(releaseEvent);
+    return readbackFromState(scope, replay([...scopedEvents, releaseEvent], now), now);
+  };
+  return withScopeLock(scope, run);
+}
+
 export class InMemoryWriterLeaseCustodyStore implements WriterLeaseLedgerStore {
   private readonly events: WriterLeaseLedgerEvent[] = [];
   private readonly locks = new Map<string, Promise<void>>();
 
   seedLease(input: { organizationId: string; workspaceId: string; lease: WriterLease; occurredAt?: string }): void {
-    const event = { action: "WRITER_LEASE_ISSUED" as const, organizationId: input.organizationId, workspaceId: input.workspaceId, repositoryBindingId: input.lease.repositoryBindingId, lease: parseWriterLease(input.lease), occurredAt: input.occurredAt ?? input.lease.issuedAt, actorUserId: null, currentEpoch: input.lease.epoch, currentFencingToken: input.lease.fencingToken, recovery: null };
+    const event = { action: "WRITER_LEASE_ISSUED" as const, organizationId: input.organizationId, workspaceId: input.workspaceId, repositoryBindingId: input.lease.repositoryBindingId, lease: parseWriterLease(input.lease), occurredAt: input.occurredAt ?? input.lease.issuedAt, actorUserId: null, currentEpoch: input.lease.epoch, currentFencingToken: input.lease.fencingToken, recovery: null, terminal: null };
     const parsed = parseLedgerEvent({ schemaVersion: 1, ...event });
-    this.events.push({ ...parsed, lease: { ...parsed.lease, allowedRelativePaths: [...parsed.lease.allowedRelativePaths] }, recovery: null });
+    this.events.push({ ...parsed, lease: { ...parsed.lease, allowedRelativePaths: [...parsed.lease.allowedRelativePaths] }, recovery: null, terminal: null });
   }
 
   async listEvents(scope: WriterLeaseCustodyScope): Promise<readonly WriterLeaseLedgerEvent[]> {
-    return this.events.filter((event) => event.organizationId === scope.organizationId && event.workspaceId === scope.workspaceId && event.repositoryBindingId === scope.repositoryBindingId).map((event) => ({ ...event, lease: { ...event.lease, allowedRelativePaths: [...event.lease.allowedRelativePaths] }, recovery: event.recovery ? { ...event.recovery, fencedWorktreeDigests: [...event.recovery.fencedWorktreeDigests], overlappingPaths: [...event.recovery.overlappingPaths] } : null }));
+  return this.events.filter((event) => event.organizationId === scope.organizationId && event.workspaceId === scope.workspaceId && event.repositoryBindingId === scope.repositoryBindingId).map((event) => ({ ...event, lease: { ...event.lease, allowedRelativePaths: [...event.lease.allowedRelativePaths] }, recovery: event.recovery ? { ...event.recovery, fencedWorktreeDigests: [...event.recovery.fencedWorktreeDigests], overlappingPaths: [...event.recovery.overlappingPaths] } : null, terminal: event.terminal ? { ...event.terminal } : null }));
   }
 
   async appendEvent(event: WriterLeaseLedgerEvent): Promise<void> {
@@ -541,6 +618,7 @@ export class InMemoryWriterLeaseCustodyStore implements WriterLeaseLedgerStore {
       ...parsed,
       lease: { ...parsed.lease, allowedRelativePaths: [...parsed.lease.allowedRelativePaths] },
       recovery: parsed.recovery ? { ...parsed.recovery, fencedWorktreeDigests: [...parsed.recovery.fencedWorktreeDigests], overlappingPaths: [...parsed.recovery.overlappingPaths] } : null,
+      terminal: parsed.terminal ? { ...parsed.terminal } : null,
     });
   }
 

@@ -26,6 +26,8 @@ export interface AuthorityLeaseSnapshot {
 
 export interface RepositoryReadback {
   head: string;
+  /** Optional post-turn observation used for lease-scope containment. */
+  changedPaths?: readonly string[];
 }
 
 function assertNonEmpty(name: string, value: string): void {

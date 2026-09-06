@@ -28,6 +28,7 @@ export interface CodexExecutionAdmission {
   admitTurnStart(request: TurnAdmissionRequest): Promise<void>;
   admitInterrupt(request: InterruptAdmissionRequest): Promise<void>;
   admitReplacement(request: ReplacementAdmissionRequest): Promise<void>;
+  releaseAfterTerminal?(binding: CodexExecutionBinding, proof: { threadId: string; turnId: string; status: string }): Promise<void>;
 }
 
 function exactLease(binding: CodexExecutionBinding, lease: AuthorityLeaseSnapshot): void {

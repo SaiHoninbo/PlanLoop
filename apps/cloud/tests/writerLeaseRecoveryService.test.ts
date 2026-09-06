@@ -4,6 +4,7 @@ import {
   InMemoryWriterLeaseCustodyStore,
   recoverOrphanedWriter,
   recordWriterLease,
+  releaseWriterLease,
   readWriterLeaseCustody,
 } from "../src/writerLeaseRecoveryService.js";
 
@@ -189,5 +190,28 @@ describe("Writer lease orphan recovery authority", () => {
     const store = new InMemoryWriterLeaseCustodyStore();
     store.seedLease({ organizationId, workspaceId, lease });
     await expect(store.appendEvent({ action: "WRITER_LEASE_FENCED", organizationId, workspaceId, repositoryBindingId, lease, occurredAt: "2026-08-28T00:00:00.000Z", actorUserId: null, currentEpoch: lease.epoch, currentFencingToken: lease.fencingToken, recovery: { recoveryId: "recovery-equal", idempotencyKey: "idempotency-equal", requestDigest: baseRequest.expectedLeaseDigest, reason: "LEASE_ALREADY_FENCED", canonicalHead: lease.expectedHead, canonicalStatusDigest: baseRequest.canonicalStatusDigest, fencedWorktreeDigests: baseRequest.fencedWorktreeDigests, overlappingPaths: baseRequest.overlappingPaths } })).rejects.toMatchObject({ code: "WRITER_LEASE_LEDGER_INTEGRITY_FAILURE" });
+  });
+
+  it("records a normal terminal release and admits only a higher-token successor", async () => {
+    const store = new InMemoryWriterLeaseCustodyStore();
+    store.seedLease({ organizationId, workspaceId, lease });
+    const now = Date.parse("2026-08-27T00:30:00.000Z");
+    const released = await releaseWriterLease(store, {
+      organizationId,
+      workspaceId,
+      repositoryBindingId,
+      leaseId: lease.leaseId,
+      expectedEpoch: lease.epoch,
+      expectedFencingToken: lease.fencingToken,
+      expectedLeaseDigest: computeWriterLeaseDigest(lease),
+      terminalProofDigest: "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      canonicalHead: lease.expectedHead,
+      changedPathsDigest: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      now,
+    });
+    expect(released).toMatchObject({ resolutionStatus: "FENCED", writerAuthority: "RELEASED", reason: "LEASE_RELEASED", nextGoalAdmission: "ALLOWED_AFTER_FRESH_BASELINE" });
+    const successor = { ...lease, leaseId: "lease-successor-managed", ownerId: "writer-successor-managed", epoch: 5, fencingToken: 9, issuedAt: "2026-08-27T00:31:00.000Z", expiresAt: "2026-08-27T01:31:00.000Z", renewBy: "2026-08-27T01:21:00.000Z" };
+    await store.appendEvent({ action: "WRITER_LEASE_ISSUED", organizationId, workspaceId, repositoryBindingId, lease: successor, occurredAt: successor.issuedAt, actorUserId: null, currentEpoch: 5, currentFencingToken: 9, recovery: null, terminal: null });
+    await expect(readWriterLeaseCustody(store, { organizationId, workspaceId, repositoryBindingId }, now)).resolves.toMatchObject({ resolutionStatus: "ACTIVE", writerAuthority: "ACTIVE", lease: successor });
   });
 });

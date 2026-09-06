@@ -78,6 +78,43 @@ function recoveryPayload(overrides: Record<string, unknown> = {}) {
 }
 
 describe("Writer lease custody recovery HTTP boundary", () => {
+  it("exposes steady-state authority readback separately from orphan recovery", async () => {
+    const store = new InMemoryWriterLeaseCustodyStore();
+    store.seedLease({ organizationId, workspaceId, lease });
+    const server = app(store);
+    const response = await server.inject({ method: "GET", url: `/v1/writer-leases/authority?workspaceId=${workspaceId}&repositoryBindingId=${repositoryBindingId}`, headers: { authorization: `Bearer ${await token()}` } });
+    expect(response.statusCode).toBe(200);
+    expect(response.headers["cache-control"]).toBe("no-store");
+    expect(response.json()).toMatchObject({ messageType: "writer.lease.custody.readback", repositoryBindingId });
+    await server.close();
+  });
+
+  it("records a normal managed execution release through its separate endpoint", async () => {
+    const activeLease = { ...lease, expiresAt: "2099-08-27T01:00:00.000Z", renewBy: "2099-08-27T00:50:00.000Z" };
+    const store = new InMemoryWriterLeaseCustodyStore();
+    store.seedLease({ organizationId, workspaceId, lease: activeLease });
+    const server = app(store);
+    const response = await server.inject({
+      method: "POST",
+      url: "/v1/writer-leases/release",
+      headers: { authorization: `Bearer ${await token()}` },
+      payload: {
+        workspaceId,
+        repositoryBindingId,
+        leaseId: activeLease.leaseId,
+        expectedEpoch: activeLease.epoch,
+        expectedFencingToken: activeLease.fencingToken,
+        expectedLeaseDigest: computeWriterLeaseDigest(activeLease),
+        terminalProofDigest: "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        canonicalHead: activeLease.expectedHead,
+        changedPathsDigest: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      },
+    });
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toMatchObject({ resolutionStatus: "FENCED", writerAuthority: "RELEASED", reason: "LEASE_RELEASED" });
+    await server.close();
+  });
+
   it("fails closed when the custody authority is not configured", async () => {
     const server = app();
     const response = await server.inject({ method: "GET", url: `/v1/writer-leases/recovery?workspaceId=${workspaceId}&repositoryBindingId=${repositoryBindingId}` });
