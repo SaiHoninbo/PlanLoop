@@ -1,11 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { PROJECTS_INTERACTIVE_SURFACE_HTML, PROJECTS_INTERACTIVE_SURFACE_MIME_TYPE, PROJECTS_INTERACTIVE_SURFACE_URI } from "../src/apps/projectsInteractiveSurface.js";
+import { PROJECTS_INTERACTIVE_SURFACE_DOMAIN, PROJECTS_INTERACTIVE_SURFACE_HTML, PROJECTS_INTERACTIVE_SURFACE_MIME_TYPE, PROJECTS_INTERACTIVE_SURFACE_URI } from "../src/apps/projectsInteractiveSurface.js";
 import vm from "node:vm";
 
 test("Projects widget is a dedicated Cloud-backed surface with ephemeral widget state only", () => {
   assert.equal(PROJECTS_INTERACTIVE_SURFACE_MIME_TYPE, "text/html;profile=mcp-app");
   assert.equal(PROJECTS_INTERACTIVE_SURFACE_URI, "ui://planloop/projects/v1.html");
+  assert.equal(PROJECTS_INTERACTIVE_SURFACE_DOMAIN, "https://projects-mcp.foodiebro.tech");
   assert.match(PROJECTS_INTERACTIVE_SURFACE_HTML, /projects_list/);
   assert.match(PROJECTS_INTERACTIVE_SURFACE_HTML, /project_cards_batch_delete/);
   assert.match(PROJECTS_INTERACTIVE_SURFACE_HTML, /setWidgetState/);

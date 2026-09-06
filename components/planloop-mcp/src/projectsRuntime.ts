@@ -15,6 +15,7 @@ export interface ProjectsRuntimeConfig {
   host: string;
   port: number;
   publicOrigin: string;
+  authMode?: ProjectsAuthMode;
   allowedHosts?: string[];
   cloudClient?: ProjectsCloudClient;
   projectsCloudUrl?: string;
@@ -27,9 +28,13 @@ export interface ProjectsRuntimeDependencies {
   cloudClient?: ProjectsCloudClient;
 }
 
+export type ProjectsAuthMode = "direct_bearer" | "cloudflare_access";
+
 const LOOPBACK_HOSTS = ["127.0.0.1", "localhost", "[::1]"];
 const DEFAULT_HOST = "127.0.0.1";
 const DEFAULT_PORT = 8790;
+const DEFAULT_AUTH_MODE: ProjectsAuthMode = "direct_bearer";
+const MAX_ACCESS_ASSERTION_BYTES = 8_192;
 export const PROJECTS_RUNTIME_MCP_PATH = "/mcp";
 export const PROJECTS_RESOURCE_METADATA_PATH = "/.well-known/oauth-protected-resource/mcp";
 
@@ -62,6 +67,12 @@ function parseIssuer(raw: string | undefined): string | undefined {
     throw new Error("PLANLOOP_PROJECTS_OAUTH_ISSUER must be a credential-free HTTPS origin.");
   }
   return url.origin;
+}
+
+function parseAuthMode(raw: string | undefined): ProjectsAuthMode {
+  if (!raw || raw === "direct_bearer") return "direct_bearer";
+  if (raw === "cloudflare_access") return "cloudflare_access";
+  throw new Error("PLANLOOP_PROJECTS_AUTH_MODE must be direct_bearer or cloudflare_access.");
 }
 
 function parsePublicOrigin(raw: string | undefined, host: string, port: number): string {
@@ -105,12 +116,25 @@ export function parseProjectsRuntimeConfig(argv: string[] = process.argv.slice(2
     host,
     port,
     publicOrigin: parsePublicOrigin(publicOrigin, host, port),
+    authMode: parseAuthMode(process.env.PLANLOOP_PROJECTS_AUTH_MODE),
     allowedHosts,
     projectsCloudUrl: parseCloudOrigin(process.env.PLANLOOP_PROJECTS_CLOUD_URL ?? process.env.MCP_PROJECTS_CLOUD_URL),
     projectsCloudTimeoutMs: envInteger("PLANLOOP_PROJECTS_CLOUD_TIMEOUT_MS", 5_000, 100, 30_000),
     oauthIssuer: parseIssuer(process.env.PLANLOOP_PROJECTS_OAUTH_ISSUER),
     oauthScopes: (process.env.PLANLOOP_PROJECTS_OAUTH_SCOPES ?? "openid profile").split(/\s+/u).filter(Boolean),
   };
+}
+
+function parseCloudflareAccessAssertion(raw: string | string[] | undefined): string {
+  const value = Array.isArray(raw) ? (raw.length === 1 ? raw[0] : undefined) : raw;
+  const assertion = typeof value === "string" ? value.trim() : "";
+  if (
+    !assertion || assertion.includes(",") || Buffer.byteLength(assertion, "utf8") > MAX_ACCESS_ASSERTION_BYTES ||
+    !/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/u.test(assertion)
+  ) {
+    throw new ProjectsCloudError("AUTH_REQUIRED", "A Cloudflare Access assertion is required.", 401);
+  }
+  return `Bearer ${assertion}`;
 }
 
 function buildProjectsCloudClient(config: ProjectsRuntimeConfig, dependencies: ProjectsRuntimeDependencies): ProjectsCloudClient | undefined {
@@ -168,6 +192,7 @@ async function handleProjectsMcpRequest(req: Request, res: Response, run: () => 
  */
 export function createProjectsApp(config: ProjectsRuntimeConfig, dependencies: ProjectsRuntimeDependencies = {}) {
   const cloudClient = buildProjectsCloudClient(config, dependencies);
+  const authMode = config.authMode ?? DEFAULT_AUTH_MODE;
   const allowedHosts = [...new Set([...LOOPBACK_HOSTS, ...(config.allowedHosts ?? [])])];
   const app = createMcpExpressApp({ host: config.host, allowedHosts });
   const resourceUri = `${config.publicOrigin}${PROJECTS_RUNTIME_MCP_PATH}`;
@@ -194,7 +219,10 @@ export function createProjectsApp(config: ProjectsRuntimeConfig, dependencies: P
 
   app.post(PROJECTS_RUNTIME_MCP_PATH, async (req: Request, res: Response) => {
     try {
-      const bearer = parseProjectsBearer(req.headers.authorization);
+      const incomingBearer = parseProjectsBearer(req.headers.authorization);
+      const bearer = authMode === "cloudflare_access"
+        ? parseCloudflareAccessAssertion(req.headers["cf-access-jwt-assertion"])
+        : incomingBearer;
       if (!cloudClient) throw new ProjectsCloudError("CLOUD_UNAVAILABLE", "Projects Cloud is not configured.", 503);
       await cloudClient.validateHumanIdentity(bearer);
       const server = buildProjectsMcpServer({ cloudClient, bearer, resourceMetadataUri });

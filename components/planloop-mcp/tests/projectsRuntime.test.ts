@@ -13,6 +13,7 @@ const fakeClient = {
   createProjectCard: async () => ({ id: "00000000-0000-4000-8000-000000000005", organizationId: "00000000-0000-4000-8000-000000000002", workspaceId: "00000000-0000-4000-8000-000000000003", projectId: "00000000-0000-4000-8000-000000000001", title: "Card", createdByUserId: "00000000-0000-4000-8000-000000000004", createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), deletedAt: null }),
   batchDeleteProjectCards: async () => ({ projectId: "00000000-0000-4000-8000-000000000001", workspaceId: "00000000-0000-4000-8000-000000000003", deletedCount: 1, cardIds: ["00000000-0000-4000-8000-000000000005"] }),
 };
+const workspaceId = "00000000-0000-4000-8000-000000000003";
 
 function parseEvents(body: string): Array<Record<string, unknown>> {
   return body.split(/\r?\n/).flatMap(line => {
@@ -38,6 +39,29 @@ async function post(baseUrl: string, body: Record<string, unknown>, auth = true)
     headers: { accept: "application/json, text/event-stream", "content-type": "application/json", ...(auth ? { authorization: "Bearer standalone-test" } : {}) },
     body: JSON.stringify(body),
   });
+}
+
+async function postWithHeaders(baseUrl: string, body: Record<string, unknown>, headers: HeadersInit): Promise<Response> {
+  return fetch(`${baseUrl}/mcp`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(body),
+  });
+}
+
+async function withConfiguredApp(
+  config: Parameters<typeof createProjectsApp>[0],
+  client: unknown,
+  run: (baseUrl: string) => Promise<void>,
+): Promise<void> {
+  const app = createProjectsApp(config, { cloudClient: client as never });
+  const server = await new Promise<http.Server>((resolve, reject) => {
+    const candidate = app.listen(0, "127.0.0.1", () => resolve(candidate));
+    candidate.once("error", reject);
+  });
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  try { await run(`http://127.0.0.1:${address.port}`); } finally { await new Promise<void>(resolve => server.close(() => resolve())); }
 }
 
 test("standalone Projects runtime exposes health and exactly five bearer-gated tools without a filesystem root", async () => {
@@ -100,6 +124,152 @@ test("standalone Projects runtime publishes protected-resource metadata only whe
 test("standalone Projects runtime config requires explicit opt-in for public bind", () => {
   assert.throws(() => parseProjectsRuntimeConfig(["--host", "0.0.0.0"]), /unsafe-allow-public-bind/);
   assert.equal(parseProjectsRuntimeConfig(["--host", "0.0.0.0", "--public-origin", "https://projects.example.test", "--unsafe-allow-public-bind"]).host, "0.0.0.0");
+});
+
+test("Projects runtime defaults to direct_bearer and forwards the incoming bearer", async () => {
+  let seenBearer: string | undefined;
+  const client = { ...fakeClient, validateHumanIdentity: async (bearer: string) => { seenBearer = bearer; } };
+  await withConfiguredApp({ host: "127.0.0.1", port: 0, publicOrigin: "http://127.0.0.1:8790", authMode: "direct_bearer" }, client, async baseUrl => {
+    const response = await post(baseUrl, { jsonrpc: "2.0", id: 21, method: "tools/list", params: {} });
+    assert.equal(response.status, 200);
+    assert.equal(seenBearer, "Bearer standalone-test");
+  });
+});
+
+test("cloudflare_access mode forwards only the Access assertion and never the opaque bearer", async () => {
+  let seenBearer: string | undefined;
+  let seenToolBearer: string | undefined;
+  const opaqueBearer = "Bearer opaque-managed-token";
+  const assertion = "header.payload.signature";
+  const client = {
+    ...fakeClient,
+    validateHumanIdentity: async (bearer: string) => { seenBearer = bearer; },
+    listProjects: async (bearer: string) => { seenToolBearer = bearer; return []; },
+  };
+  await withConfiguredApp({ host: "127.0.0.1", port: 0, publicOrigin: "https://projects-mcp.foodiebro.tech", authMode: "cloudflare_access" }, client, async baseUrl => {
+    const response = await postWithHeaders(baseUrl, {
+      jsonrpc: "2.0",
+      id: 22,
+      method: "tools/call",
+      params: { name: "projects_list", arguments: { workspaceId, limit: 10 } },
+    }, {
+      accept: "application/json, text/event-stream",
+      "content-type": "application/json",
+      authorization: opaqueBearer,
+      "cf-access-jwt-assertion": assertion,
+    });
+    const body = await response.text();
+    assert.equal(response.status, 200);
+    assert.equal(seenBearer, `Bearer ${assertion}`);
+    assert.equal(seenToolBearer, `Bearer ${assertion}`);
+    assert.doesNotMatch(body, /opaque-managed-token/);
+  });
+});
+
+test("cloudflare_access mode fails closed before transport for missing, malformed, multiple, or oversized assertions", async () => {
+  const cases: Array<{ name: string; headers: Headers }> = [];
+  const baseHeaders = () => new Headers({ accept: "application/json", "content-type": "application/json", authorization: "Bearer opaque-managed-token" });
+  cases.push({ name: "missing", headers: baseHeaders() });
+  const missingAuthorization = new Headers({ accept: "application/json", "content-type": "application/json", "cf-access-jwt-assertion": "header.payload.signature" });
+  cases.push({ name: "missing-authorization", headers: missingAuthorization });
+  const malformed = baseHeaders(); malformed.set("cf-access-jwt-assertion", "not-a-jwt"); cases.push({ name: "malformed", headers: malformed });
+  const multiple = baseHeaders(); multiple.append("cf-access-jwt-assertion", "header.payload.signature"); multiple.append("cf-access-jwt-assertion", "header2.payload.signature"); cases.push({ name: "multiple", headers: multiple });
+  const oversized = baseHeaders(); oversized.set("cf-access-jwt-assertion", `${"a".repeat(8_193)}.payload.signature`); cases.push({ name: "oversized", headers: oversized });
+
+  for (const testCase of cases) {
+    let validationCalls = 0;
+    const client = { ...fakeClient, validateHumanIdentity: async () => { validationCalls += 1; } };
+    await withConfiguredApp({ host: "127.0.0.1", port: 0, publicOrigin: "https://projects-mcp.foodiebro.tech", authMode: "cloudflare_access" }, client, async baseUrl => {
+      const response = await postWithHeaders(baseUrl, { jsonrpc: "2.0", id: 23, method: "tools/list", params: {} }, testCase.headers);
+      const body = await response.text();
+      assert.equal(response.status, 401, testCase.name);
+      assert.equal(validationCalls, 0, testCase.name);
+      assert.doesNotMatch(body, /opaque-managed-token|header\.payload\.signature/);
+    });
+  }
+});
+
+test("cloudflare_access mode pins HTTP and tool auth challenges to the configured public origin", async () => {
+  const assertion = "header.payload.signature";
+  const authErrorClient = {
+    ...fakeClient,
+    listProjects: async () => { throw new ProjectsCloudError("AUTH_REQUIRED", "stale", 401); },
+  };
+  await withConfiguredApp({
+    host: "127.0.0.1",
+    port: 0,
+    publicOrigin: "https://projects-mcp.foodiebro.tech",
+    oauthIssuer: "https://identity.example.test",
+    authMode: "cloudflare_access",
+  }, authErrorClient, async baseUrl => {
+    const missingAssertion = await postWithHeaders(baseUrl, { jsonrpc: "2.0", id: 25, method: "tools/list", params: {} }, {
+      accept: "application/json",
+      "content-type": "application/json",
+      authorization: "Bearer opaque-managed-token",
+      host: "attacker.example.test",
+    });
+    assert.equal(missingAssertion.status, 401);
+    assert.match(missingAssertion.headers.get("www-authenticate") ?? "", /resource_metadata="https:\/\/projects-mcp\.foodiebro\.tech\/.well-known\/oauth-protected-resource\/mcp"/);
+    assert.doesNotMatch(missingAssertion.headers.get("www-authenticate") ?? "", /attacker\.example\.test/);
+
+    const toolResponse = await postWithHeaders(baseUrl, {
+      jsonrpc: "2.0",
+      id: 26,
+      method: "tools/call",
+      params: { name: "projects_list", arguments: { workspaceId, limit: 10 } },
+    }, {
+      accept: "application/json, text/event-stream",
+      "content-type": "application/json",
+      authorization: "Bearer opaque-managed-token",
+      "cf-access-jwt-assertion": assertion,
+      host: "attacker.example.test",
+    });
+    assert.equal(toolResponse.status, 200);
+    const result = parseEvents(await toolResponse.text())[0]?.result as { _meta?: Record<string, unknown> } | undefined;
+    const challenge = (result?._meta?.["mcp/www_authenticate"] as string[] | undefined)?.[0] ?? "";
+    assert.match(challenge, /^Bearer resource_metadata="https:\/\/projects-mcp\.foodiebro\.tech\/.well-known\/oauth-protected-resource\/mcp",/);
+    assert.doesNotMatch(challenge, /attacker\.example\.test/);
+  });
+});
+
+test("cloudflare_access mode maps Cloud assertion rejection and outage without opening MCP transport", async () => {
+  const assertion = "header.payload.signature";
+  for (const [error, expectedStatus] of [
+    [new ProjectsCloudError("AUTH_REQUIRED", "rejected", 401), 401],
+    [new ProjectsCloudError("CLOUD_UNAVAILABLE", "unavailable", 503), 503],
+  ] as const) {
+    let toolCalls = 0;
+    const client = {
+      ...fakeClient,
+      validateHumanIdentity: async () => { throw error; },
+      listProjects: async () => { toolCalls += 1; return []; },
+    };
+    await withConfiguredApp({ host: "127.0.0.1", port: 0, publicOrigin: "https://projects-mcp.foodiebro.tech", authMode: "cloudflare_access" }, client, async baseUrl => {
+      const response = await postWithHeaders(baseUrl, { jsonrpc: "2.0", id: 24, method: "tools/list", params: {} }, {
+        accept: "application/json",
+        "content-type": "application/json",
+        authorization: "Bearer opaque-managed-token",
+        "cf-access-jwt-assertion": assertion,
+      });
+      const body = await response.text();
+      assert.equal(response.status, expectedStatus);
+      assert.equal(toolCalls, 0);
+      assert.doesNotMatch(body, /opaque-managed-token|header\.payload\.signature/);
+    });
+  }
+});
+
+test("Projects runtime parses the explicit auth mode environment variable", () => {
+  const previous = process.env.PLANLOOP_PROJECTS_AUTH_MODE;
+  try {
+    process.env.PLANLOOP_PROJECTS_AUTH_MODE = "cloudflare_access";
+    assert.equal(parseProjectsRuntimeConfig(["--host", "127.0.0.1"]).authMode, "cloudflare_access");
+    process.env.PLANLOOP_PROJECTS_AUTH_MODE = "invalid";
+    assert.throws(() => parseProjectsRuntimeConfig(["--host", "127.0.0.1"]), /PLANLOOP_PROJECTS_AUTH_MODE/);
+  } finally {
+    if (previous === undefined) delete process.env.PLANLOOP_PROJECTS_AUTH_MODE;
+    else process.env.PLANLOOP_PROJECTS_AUTH_MODE = previous;
+  }
 });
 
 test("standalone Projects runtime validates the bearer before MCP transport", async () => {

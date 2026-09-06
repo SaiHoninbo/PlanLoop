@@ -1,6 +1,6 @@
 export const PROJECTS_INTERACTIVE_SURFACE_URI = "ui://planloop/projects/v1.html";
 export const PROJECTS_INTERACTIVE_SURFACE_MIME_TYPE = "text/html;profile=mcp-app";
-export const PROJECTS_INTERACTIVE_SURFACE_DOMAIN = "https://mcp.foodiebro.tech";
+export const PROJECTS_INTERACTIVE_SURFACE_DOMAIN = "https://projects-mcp.foodiebro.tech";
 
 /**
  * Projects is deliberately a separate user-facing app surface from the
