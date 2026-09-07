@@ -86,9 +86,14 @@ describe("PM operating contract and Engineering Intent", () => {
     });
     expect(codexProjection).toMatchObject({
       role: "EXECUTION_PROVIDER",
-      executionAllowed: true,
-      readonlyConsultOnly: true,
+      readonlyConsultRequired: false,
+      goalAdmissionEligible: true,
+      executionAuthority: "NOT_PROVEN",
+      executionAuthorized: false,
+      consultMode: "GOAL_ADMISSION",
     });
+    expect(codexProjection).not.toHaveProperty("executionAllowed");
+    expect(codexProjection).not.toHaveProperty("readonlyConsultOnly");
     expect(pmProjection.intentDigest).toBe(codexProjection.intentDigest);
 
     const needsEngineering = intent({
@@ -97,13 +102,25 @@ describe("PM operating contract and Engineering Intent", () => {
       revisionIdentity: { revisionId: "revision-2", revisionNumber: 2, reason: "PM_INTENT_RESOLUTION_ERROR" },
     });
     expect(projectEngineeringIntentForPm(needsEngineering).nextAction).toBe("REQUEST_ENGINEERING_READBACK");
-    expect(projectEngineeringIntentForCodex(needsEngineering).executionAllowed).toBe(false);
+    expect(projectEngineeringIntentForCodex(needsEngineering)).toMatchObject({
+      readonlyConsultRequired: true,
+      goalAdmissionEligible: false,
+      executionAuthority: "NOT_PROVEN",
+      executionAuthorized: false,
+      consultMode: "READ_ONLY",
+    });
     expect(() => parseEngineeringIntent({ ...ready, state: "INTENT_READY", engineeringQuestions: [{ questionId: "q-1", question: "unresolved" }] })).toThrow();
     expect(() => parseEngineeringIntent({
       ...needsEngineering,
       unresolvedMaterialDecisions: [{ decisionId: "d-1", question: "Choose a product policy", impact: "Changes user-visible behavior." }],
     })).toThrow();
     expect(() => parseEngineeringIntent({ ...ready, acceptance: [criterion, criterion] })).toThrow();
+    expect(() => parseEngineeringIntent({ ...ready, acceptance: [] })).toThrow();
+    expect(() => parseEngineeringIntent({
+      ...ready,
+      acceptance: [{ ...criterion, required: false }],
+    })).toThrow();
+    expect(() => engineeringIntentToGoalContractPayload({ ...ready, acceptance: [] })).toThrow();
   });
 
   it("converts only INTENT_READY into the existing Goal contract shape", () => {

@@ -196,8 +196,15 @@ export interface CodexEngineeringIntentProjection {
   readonly assumptions: readonly string[];
   readonly engineeringQuestions: readonly EngineeringIntentQuestion[];
   readonly unresolvedMaterialDecisions: readonly EngineeringIntentMaterialDecision[];
-  readonly readonlyConsultOnly: true;
-  readonly executionAllowed: boolean;
+  /** Whether Codex must remain in the readonly engineering-fact consult path. */
+  readonly readonlyConsultRequired: boolean;
+  /** Intent readiness permits Goal admission, but does not authorize execution. */
+  readonly goalAdmissionEligible: boolean;
+  /** Execution authority is owned by the existing Goal/Authority/Custody lifecycle. */
+  readonly executionAuthority: "NOT_PROVEN";
+  /** This projection never grants execution; authorization is resolved after Goal admission. */
+  readonly executionAuthorized: false;
+  readonly consultMode: "NONE" | "READ_ONLY" | "GOAL_ADMISSION";
   readonly operatingContract: PmOperatingContract;
 }
 
@@ -360,7 +367,10 @@ export function parseEngineeringIntent(input: unknown): EngineeringIntent {
   };
   if (result.state === "NEEDS_ENGINEERING_READBACK" && (result.engineeringQuestions.length === 0 || result.unresolvedMaterialDecisions.length > 0)) throw new Error("NEEDS_ENGINEERING_READBACK requires engineeringQuestions and no material product decisions");
   if (result.state === "NEEDS_HUMAN_DECISION" && result.unresolvedMaterialDecisions.length === 0) throw new Error("NEEDS_HUMAN_DECISION requires unresolvedMaterialDecisions");
-  if (result.state === "INTENT_READY" && (result.engineeringQuestions.length > 0 || result.unresolvedMaterialDecisions.length > 0)) throw new Error("INTENT_READY requires all questions and material decisions to be resolved");
+  if (result.state === "INTENT_READY") {
+    if (result.engineeringQuestions.length > 0 || result.unresolvedMaterialDecisions.length > 0) throw new Error("INTENT_READY requires all questions and material decisions to be resolved");
+    if (result.acceptance.length === 0 || !result.acceptance.some(criterion => criterion.required)) throw new Error("INTENT_READY requires at least one required acceptance criterion");
+  }
   return result;
 }
 
@@ -427,7 +437,11 @@ export function engineeringIntentDigest(value: EngineeringIntent): string {
 }
 
 export function isEngineeringIntentReady(value: EngineeringIntent): boolean {
-  return value.state === "INTENT_READY" && value.unresolvedMaterialDecisions.length === 0 && value.engineeringQuestions.length === 0;
+  return value.state === "INTENT_READY"
+    && value.unresolvedMaterialDecisions.length === 0
+    && value.engineeringQuestions.length === 0
+    && value.acceptance.length > 0
+    && value.acceptance.some(criterion => criterion.required);
 }
 
 export function validateEngineeringIntentRevision(previous: EngineeringIntent, next: EngineeringIntent): void {
@@ -472,6 +486,8 @@ export function projectEngineeringIntentForPm(intent: EngineeringIntent): PmEngi
 }
 
 export function projectEngineeringIntentForCodex(intent: EngineeringIntent): CodexEngineeringIntentProjection {
+  const needsEngineeringReadback = intent.state === "NEEDS_ENGINEERING_READBACK";
+  const goalAdmissionEligible = isEngineeringIntentReady(intent);
   return {
     role: "EXECUTION_PROVIDER",
     source: "DERIVED_FROM_ENGINEERING_INTENT",
@@ -488,8 +504,11 @@ export function projectEngineeringIntentForCodex(intent: EngineeringIntent): Cod
     assumptions: intent.assumptions,
     engineeringQuestions: intent.engineeringQuestions,
     unresolvedMaterialDecisions: intent.unresolvedMaterialDecisions,
-    readonlyConsultOnly: true,
-    executionAllowed: isEngineeringIntentReady(intent),
+    readonlyConsultRequired: needsEngineeringReadback,
+    goalAdmissionEligible,
+    executionAuthority: "NOT_PROVEN",
+    executionAuthorized: false,
+    consultMode: needsEngineeringReadback ? "READ_ONLY" : goalAdmissionEligible ? "GOAL_ADMISSION" : "NONE",
     operatingContract: PM_OPERATING_CONTRACT,
   };
 }
