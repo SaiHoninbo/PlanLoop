@@ -103,7 +103,13 @@ test("LocalArtifactSemanticProvider uses its explicit artifact root", async () =
     const runs = await provider.runsList();
     assert.equal(runs.runs.length, 1);
     assert.equal(runs.runs[0]?.run_id, runId);
-    assert.equal((await provider.context()).cloud_authoritative, false);
+    const context = await provider.context();
+    assert.equal(context.cloud_authoritative, false);
+    assert.equal(context.pm_operating_contract.contractId, "ENGINEERING_INTENT_AND_PM_OPERATING_CONTRACT_V1");
+    assert.equal(context.engineering_intent_boundary.ready_gate, "INTENT_READY");
+    assert.equal(context.engineering_intent_boundary.readonly_consult_kind, "planloop.engineering-readonly-consult");
+    assert.deepEqual(context.engineering_intent_boundary.readonly_consult_tools, ["planloop_context_get", "planloop_source_change_summary_get", "search_text", "read_file", "read_files"]);
+    assert.equal(context.engineering_intent_boundary.execution_allowed_before_ready, false);
   });
 });
 

@@ -1,0 +1,171 @@
+import { describe, expect, it } from "vitest";
+import {
+  ENGINEERING_INTENT_KIND,
+  ENGINEERING_INTENT_VERSION,
+  PM_OPERATING_CONTRACT,
+  buildEngineeringReadonlyConsultRequest,
+  engineeringIntentDigest,
+  engineeringIntentToGoalContractPayload,
+  getPmOperatingContract,
+  isEngineeringIntentReady,
+  parseEngineeringIntent,
+  parseEngineeringReadonlyConsultReadback,
+  parseEngineeringReadonlyConsultRequest,
+  parsePmOperatingContract,
+  pmOperatingContractDigest,
+  projectEngineeringIntentForCodex,
+  projectEngineeringIntentForPm,
+  validateEngineeringIntentRevision,
+  type EngineeringIntent,
+} from "../src/engineeringIntent.js";
+
+const criterion = {
+  criterionId: "criterion-1",
+  description: "The resolved capability is covered by the independent verifier.",
+  required: true,
+  verification: {
+    verifierId: "planloop.verifier",
+    verifierVersion: "1",
+    verifierPolicyVersion: "1",
+    typedParameters: { mode: "bounded" },
+    expectedResult: { outcome: "PASS" },
+    freeFormCommand: false,
+  },
+};
+
+function intent(overrides: Partial<EngineeringIntent> = {}): EngineeringIntent {
+  return parseEngineeringIntent({
+    kind: ENGINEERING_INTENT_KIND,
+    version: ENGINEERING_INTENT_VERSION,
+    intentId: "intent-1",
+    state: "INTENT_READY",
+    originalHumanIntentReference: "human-request-1",
+    problem: "Engineering handoff loses the resolved scope.",
+    desiredOutcome: "A typed intent can be handed to the existing Goal flow.",
+    currentReality: "Goal and handoff contracts exist, but no shared intent state exists.",
+    targetCapability: "Versioned Human to PM to Codex intent resolution.",
+    engineeringDelta: "Add strict shared intent/projection contracts without adding an execution engine.",
+    nonGoals: ["parallel planning", "new UI"],
+    acceptance: [criterion],
+    assumptions: ["Low-risk reversible ambiguity can remain an explicit assumption."],
+    unresolvedMaterialDecisions: [],
+    engineeringQuestions: [],
+    revisionIdentity: { revisionId: "revision-1", revisionNumber: 1, reason: "HUMAN_REQUIREMENT_CHANGED" },
+    ...overrides,
+  });
+}
+
+describe("PM operating contract and Engineering Intent", () => {
+  it("exposes one versioned responsibility contract with fail-closed routing", () => {
+    expect(getPmOperatingContract()).toEqual(PM_OPERATING_CONTRACT);
+    expect(parsePmOperatingContract(PM_OPERATING_CONTRACT)).toEqual(PM_OPERATING_CONTRACT);
+    expect(PM_OPERATING_CONTRACT.routing).toEqual({
+      materialProductAmbiguity: "NEEDS_HUMAN_DECISION",
+      engineeringFactMissing: "NEEDS_ENGINEERING_READBACK",
+      lowRiskReversibleAmbiguity: "BOUNDED_ASSUMPTION",
+      executionEntry: "INTENT_READY",
+    });
+    expect(pmOperatingContractDigest()).toHaveLength(64);
+    expect(() => parsePmOperatingContract({ ...PM_OPERATING_CONTRACT, version: 2 })).toThrow();
+    expect(() => parsePmOperatingContract({
+      ...PM_OPERATING_CONTRACT,
+      responsibilities: { ...PM_OPERATING_CONTRACT.responsibilities, codex: ["PRODUCT_DECISIONS"] },
+    })).toThrow();
+  });
+
+  it("keeps the original human reference separate and gates readiness", () => {
+    const ready = intent();
+    expect(isEngineeringIntentReady(ready)).toBe(true);
+    const pmProjection = projectEngineeringIntentForPm(ready);
+    const codexProjection = projectEngineeringIntentForCodex(ready);
+    expect(pmProjection).toMatchObject({
+      role: "WEB_GPT_PM",
+      state: "INTENT_READY",
+      nextAction: "ADMIT_GOAL",
+      originalHumanIntentReference: "human-request-1",
+    });
+    expect(codexProjection).toMatchObject({
+      role: "EXECUTION_PROVIDER",
+      executionAllowed: true,
+      readonlyConsultOnly: true,
+    });
+    expect(pmProjection.intentDigest).toBe(codexProjection.intentDigest);
+
+    const needsEngineering = intent({
+      state: "NEEDS_ENGINEERING_READBACK",
+      engineeringQuestions: [{ questionId: "q-1", question: "Which existing boundary owns this state?" }],
+      revisionIdentity: { revisionId: "revision-2", revisionNumber: 2, reason: "PM_INTENT_RESOLUTION_ERROR" },
+    });
+    expect(projectEngineeringIntentForPm(needsEngineering).nextAction).toBe("REQUEST_ENGINEERING_READBACK");
+    expect(projectEngineeringIntentForCodex(needsEngineering).executionAllowed).toBe(false);
+    expect(() => parseEngineeringIntent({ ...ready, state: "INTENT_READY", engineeringQuestions: [{ questionId: "q-1", question: "unresolved" }] })).toThrow();
+    expect(() => parseEngineeringIntent({
+      ...needsEngineering,
+      unresolvedMaterialDecisions: [{ decisionId: "d-1", question: "Choose a product policy", impact: "Changes user-visible behavior." }],
+    })).toThrow();
+    expect(() => parseEngineeringIntent({ ...ready, acceptance: [criterion, criterion] })).toThrow();
+  });
+
+  it("converts only INTENT_READY into the existing Goal contract shape", () => {
+    const payload = engineeringIntentToGoalContractPayload(intent());
+    expect(payload.objective).toBe(intent().desiredOutcome);
+    expect(payload.acceptanceCriteria).toEqual([criterion]);
+    expect(payload.nonGoals).toEqual(["parallel planning", "new UI"]);
+    expect(payload.verificationPolicy).toMatchObject({
+      source: ENGINEERING_INTENT_KIND,
+      intentId: "intent-1",
+      intentRevisionId: "revision-1",
+    });
+    expect(() => engineeringIntentToGoalContractPayload(intent({
+      state: "NEEDS_HUMAN_DECISION",
+      unresolvedMaterialDecisions: [{ decisionId: "d-1", question: "Choose a product policy", impact: "Changes user-visible behavior." }],
+      revisionIdentity: { revisionId: "revision-2", revisionNumber: 2, reason: "HUMAN_REQUIREMENT_CHANGED" },
+    }))).toThrow();
+  });
+
+  it("creates and parses an explicit readonly engineering consult boundary", () => {
+    const consultIntent = intent({
+      state: "NEEDS_ENGINEERING_READBACK",
+      engineeringQuestions: [{ questionId: "q-1", question: "What is the current repository lifecycle boundary?" }],
+      revisionIdentity: { revisionId: "revision-2", revisionNumber: 2, reason: "PM_INTENT_RESOLUTION_ERROR" },
+    });
+    const request = buildEngineeringReadonlyConsultRequest(consultIntent, { requestId: "consult-1", repositoryAlias: "planloop" });
+    expect(parseEngineeringReadonlyConsultRequest(request)).toEqual(request);
+    expect(request.authority).toBe("READ_ONLY");
+
+    const unavailable = {
+      kind: request.kind,
+      version: request.version,
+      requestId: request.requestId,
+      intentId: request.intentId,
+      intentRevisionId: request.intentRevisionId,
+      state: "UNAVAILABLE" as const,
+      source: "LOCAL_READONLY_MCP" as const,
+      authority: "NOT_PROVEN" as const,
+      observedAt: null,
+      answers: [],
+      limitations: ["Fresh repository observation was unavailable."],
+    };
+    expect(parseEngineeringReadonlyConsultReadback(unavailable)).toEqual(unavailable);
+    expect(() => parseEngineeringReadonlyConsultReadback({ ...unavailable, limitations: [] })).toThrow();
+    expect(() => parseEngineeringReadonlyConsultReadback({
+      ...unavailable,
+      state: "AVAILABLE",
+      observedAt: "2026-09-07T00:00:00.000Z",
+    })).toThrow();
+    expect(() => parseEngineeringReadonlyConsultReadback({
+      ...unavailable,
+      answers: [{ questionId: "q-1", answer: "found", evidenceReference: "/Users/boss/private" }],
+    })).toThrow();
+    expect(() => buildEngineeringReadonlyConsultRequest(intent(), { requestId: "consult-2", repositoryAlias: "planloop" })).toThrow();
+  });
+
+  it("requires explicit revision continuity and reason semantics", () => {
+    const previous = intent();
+    const next = intent({ revisionIdentity: { revisionId: "revision-2", revisionNumber: 2, reason: "PM_INTENT_RESOLUTION_ERROR" } });
+    expect(() => validateEngineeringIntentRevision(previous, next)).not.toThrow();
+    expect(() => validateEngineeringIntentRevision(previous, intent({ revisionIdentity: { revisionId: "revision-3", revisionNumber: 3, reason: "PM_INTENT_RESOLUTION_ERROR" } }))).toThrow();
+    expect(() => validateEngineeringIntentRevision(previous, intent({ originalHumanIntentReference: "human-request-2", revisionIdentity: { revisionId: "revision-2", revisionNumber: 2, reason: "PM_INTENT_RESOLUTION_ERROR" } }))).toThrow();
+    expect(engineeringIntentDigest(previous)).toHaveLength(64);
+  });
+});

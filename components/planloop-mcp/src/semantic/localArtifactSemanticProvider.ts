@@ -3,6 +3,12 @@ import { constants as fsConstants } from "node:fs";
 import path from "node:path";
 import {
   type AuthoritativeGoalRepoBindingReadback,
+  ENGINEERING_INTENT_STATES,
+  ENGINEERING_READONLY_CONSULT_KIND,
+  ENGINEERING_READONLY_CONSULT_TOOLS,
+  getPmOperatingContract,
+  pmOperatingContractDigest,
+  type PmOperatingContract,
 } from "@planloop/shared-contracts";
 import { observeReadonlyGit } from "../orchestrator/readonlyGitObservation.js";
 import { projectReadonlyGitSnapshot } from "../orchestrator/readonlyGitMarkdownProjection.js";
@@ -38,6 +44,15 @@ export interface SemanticProviderContext {
   approval_authority: false;
   pm_acceptance_authority: false;
   authority: "NOT_PROVEN";
+  pm_operating_contract: PmOperatingContract;
+  pm_operating_contract_digest: string;
+  engineering_intent_boundary: {
+    states: typeof ENGINEERING_INTENT_STATES;
+    ready_gate: "INTENT_READY";
+    readonly_consult_kind: typeof ENGINEERING_READONLY_CONSULT_KIND;
+    readonly_consult_tools: typeof ENGINEERING_READONLY_CONSULT_TOOLS;
+    execution_allowed_before_ready: false;
+  };
 }
 
 export interface RunSummaryProjection {
@@ -374,6 +389,15 @@ export class LocalArtifactSemanticProvider {
       approval_authority: false,
       pm_acceptance_authority: false,
       authority: "NOT_PROVEN",
+      pm_operating_contract: getPmOperatingContract(),
+      pm_operating_contract_digest: pmOperatingContractDigest(),
+      engineering_intent_boundary: {
+        states: ENGINEERING_INTENT_STATES,
+        ready_gate: "INTENT_READY",
+        readonly_consult_kind: ENGINEERING_READONLY_CONSULT_KIND,
+        readonly_consult_tools: ENGINEERING_READONLY_CONSULT_TOOLS,
+        execution_allowed_before_ready: false,
+      },
     };
   }
 
