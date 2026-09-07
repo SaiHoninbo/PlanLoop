@@ -219,10 +219,9 @@ export function createProjectsApp(config: ProjectsRuntimeConfig, dependencies: P
 
   app.post(PROJECTS_RUNTIME_MCP_PATH, async (req: Request, res: Response) => {
     try {
-      const incomingBearer = parseProjectsBearer(req.headers.authorization);
       const bearer = authMode === "cloudflare_access"
         ? parseCloudflareAccessAssertion(req.headers["cf-access-jwt-assertion"])
-        : incomingBearer;
+        : parseProjectsBearer(req.headers.authorization);
       if (!cloudClient) throw new ProjectsCloudError("CLOUD_UNAVAILABLE", "Projects Cloud is not configured.", 503);
       await cloudClient.validateHumanIdentity(bearer);
       const server = buildProjectsMcpServer({ cloudClient, bearer, resourceMetadataUri });

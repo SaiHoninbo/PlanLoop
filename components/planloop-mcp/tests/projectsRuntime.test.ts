@@ -136,20 +136,37 @@ test("Projects runtime defaults to direct_bearer and forwards the incoming beare
   });
 });
 
-test("cloudflare_access mode forwards only the Access assertion and never the opaque bearer", async () => {
-  let seenBearer: string | undefined;
-  let seenToolBearer: string | undefined;
+test("cloudflare_access mode accepts assertion-only requests and ignores an opaque bearer", async () => {
+  const seenBearers: string[] = [];
+  const seenToolBearers: string[] = [];
   const opaqueBearer = "Bearer opaque-managed-token";
   const assertion = "header.payload.signature";
   const client = {
     ...fakeClient,
-    validateHumanIdentity: async (bearer: string) => { seenBearer = bearer; },
-    listProjects: async (bearer: string) => { seenToolBearer = bearer; return []; },
+    validateHumanIdentity: async (bearer: string) => { seenBearers.push(bearer); },
+    listProjects: async (bearer: string) => { seenToolBearers.push(bearer); return []; },
   };
   await withConfiguredApp({ host: "127.0.0.1", port: 0, publicOrigin: "https://projects-mcp.foodiebro.tech", authMode: "cloudflare_access" }, client, async baseUrl => {
-    const response = await postWithHeaders(baseUrl, {
+    const assertionOnly = await postWithHeaders(baseUrl, {
       jsonrpc: "2.0",
       id: 22,
+      method: "tools/call",
+      params: { name: "projects_list", arguments: { workspaceId, limit: 10 } },
+    }, {
+      accept: "application/json, text/event-stream",
+      "content-type": "application/json",
+      "cf-access-jwt-assertion": assertion,
+    });
+    const assertionOnlyBody = await assertionOnly.text();
+    assert.equal(assertionOnly.status, 200);
+    const assertionOnlyEvent = parseEvents(assertionOnlyBody)[0];
+    assert.ok(assertionOnlyEvent);
+    assert.notEqual((assertionOnlyEvent.result as { isError?: boolean } | undefined)?.isError, true);
+    assert.doesNotMatch(assertionOnlyBody, /opaque-managed-token/);
+
+    const opaqueWithAssertion = await postWithHeaders(baseUrl, {
+      jsonrpc: "2.0",
+      id: 23,
       method: "tools/call",
       params: { name: "projects_list", arguments: { workspaceId, limit: 10 } },
     }, {
@@ -158,11 +175,14 @@ test("cloudflare_access mode forwards only the Access assertion and never the op
       authorization: opaqueBearer,
       "cf-access-jwt-assertion": assertion,
     });
-    const body = await response.text();
-    assert.equal(response.status, 200);
-    assert.equal(seenBearer, `Bearer ${assertion}`);
-    assert.equal(seenToolBearer, `Bearer ${assertion}`);
-    assert.doesNotMatch(body, /opaque-managed-token/);
+    const opaqueWithAssertionBody = await opaqueWithAssertion.text();
+    assert.equal(opaqueWithAssertion.status, 200);
+    const opaqueWithAssertionEvent = parseEvents(opaqueWithAssertionBody)[0];
+    assert.ok(opaqueWithAssertionEvent);
+    assert.notEqual((opaqueWithAssertionEvent.result as { isError?: boolean } | undefined)?.isError, true);
+    assert.deepEqual(seenBearers, [`Bearer ${assertion}`, `Bearer ${assertion}`]);
+    assert.deepEqual(seenToolBearers, [`Bearer ${assertion}`, `Bearer ${assertion}`]);
+    assert.doesNotMatch(opaqueWithAssertionBody, /opaque-managed-token/);
   });
 });
 
@@ -170,8 +190,6 @@ test("cloudflare_access mode fails closed before transport for missing, malforme
   const cases: Array<{ name: string; headers: Headers }> = [];
   const baseHeaders = () => new Headers({ accept: "application/json", "content-type": "application/json", authorization: "Bearer opaque-managed-token" });
   cases.push({ name: "missing", headers: baseHeaders() });
-  const missingAuthorization = new Headers({ accept: "application/json", "content-type": "application/json", "cf-access-jwt-assertion": "header.payload.signature" });
-  cases.push({ name: "missing-authorization", headers: missingAuthorization });
   const malformed = baseHeaders(); malformed.set("cf-access-jwt-assertion", "not-a-jwt"); cases.push({ name: "malformed", headers: malformed });
   const multiple = baseHeaders(); multiple.append("cf-access-jwt-assertion", "header.payload.signature"); multiple.append("cf-access-jwt-assertion", "header2.payload.signature"); cases.push({ name: "multiple", headers: multiple });
   const oversized = baseHeaders(); oversized.set("cf-access-jwt-assertion", `${"a".repeat(8_193)}.payload.signature`); cases.push({ name: "oversized", headers: oversized });
