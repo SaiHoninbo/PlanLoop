@@ -51,6 +51,15 @@ import { buildProjectsMcpServer, parseProjectsBearer, PROJECTS_MCP_PATH } from "
 import { ProjectsCloudClient, ProjectsCloudError } from "./projects/projectsCloudClient.js";
 import { EngineeringIntentCloudClient, EngineeringIntentCloudError } from "./pm/engineeringIntentCloudClient.js";
 import { buildEngineeringIntentMcpServer, parseEngineeringIntentBearer, PM_INTENT_MCP_PATH } from "./pm/engineeringIntentMcp.js";
+import {
+  buildPmIntentResourceMetadata,
+  buildPmIntentResourceMetadataUri,
+  buildPmIntentHttpWwwAuthenticate,
+  buildPmIntentWwwAuthenticate,
+  PM_INTENT_RESOURCE_METADATA_PATH,
+  resolveEngineeringIntentMcpOAuth,
+  type EngineeringIntentMcpOAuthConfig,
+} from "./pm/engineeringIntentOAuth.js";
 import { createLegacyProtocolAdapter } from "./protocolAdapter.js";
 import {
   createModernProtocolHandler,
@@ -596,6 +605,7 @@ export interface ReadonlyAppDependencies {
   controlPlaneClient?: ControlPlaneClient;
   projectsCloudClient?: ProjectsCloudClient;
   engineeringIntentCloudClient?: EngineeringIntentCloudClient;
+  engineeringIntentMcpOAuth?: EngineeringIntentMcpOAuthConfig;
   modernRuntimeEnabled?: boolean;
   traceChannel?: McpTraceChannel;
 }
@@ -623,6 +633,8 @@ export function createReadonlyApp(
       ? new EngineeringIntentCloudClient({ baseUrl: config.controlPlaneUrl, timeoutMs: config.controlPlaneTimeoutMs })
       : undefined
   );
+  const engineeringIntentMcpOAuth = dependencies.engineeringIntentMcpOAuth ?? resolveEngineeringIntentMcpOAuth(config);
+  const pmResourceMetadataUri = engineeringIntentMcpOAuth ? buildPmIntentResourceMetadataUri(engineeringIntentMcpOAuth) : undefined;
   const modernRuntimeEnabled = dependencies.modernRuntimeEnabled ?? isModernRuntimeEnabled();
   const localhostHosts = ["127.0.0.1", "localhost", "[::1]"];
   const allowedHosts = [...new Set([...localhostHosts, ...config.allowedHosts])];
@@ -711,6 +723,14 @@ export function createReadonlyApp(
     res.status(405).json({ error: "METHOD_NOT_ALLOWED" });
   });
 
+  app.get(PM_INTENT_RESOURCE_METADATA_PATH, (_req: Request, res: Response) => {
+    if (!engineeringIntentMcpOAuth) {
+      res.status(503).json({ error: "OAUTH_NOT_CONFIGURED" });
+      return;
+    }
+    res.json(buildPmIntentResourceMetadata(engineeringIntentMcpOAuth));
+  });
+
   // Engineering Intent writes are an independent, human-bearer-authenticated
   // PM lane. The canonical /mcp filesystem connector remains readonly and
   // keeps its frozen eighteen-tool surface; this route only exposes the two
@@ -718,13 +738,16 @@ export function createReadonlyApp(
   app.post(PM_INTENT_MCP_PATH, async (req: Request, res: Response) => {
     try {
       const bearer = parseEngineeringIntentBearer(req.headers.authorization);
-      const server = buildEngineeringIntentMcpServer({ cloudClient: engineeringIntentCloudClient, bearer });
+      const server = buildEngineeringIntentMcpServer({ cloudClient: engineeringIntentCloudClient, bearer, resourceMetadataUri: pmResourceMetadataUri, oauthScopes: engineeringIntentMcpOAuth?.oauthScopes });
       const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
       res.on("close", () => { void transport.close(); void server.close(); });
       await server.connect(transport);
       await transport.handleRequest(req, res, req.body);
     } catch (error) {
       if (res.headersSent) return;
+      if (error instanceof EngineeringIntentCloudError && error.code === "AUTH_REQUIRED" && pmResourceMetadataUri) {
+        res.setHeader("www-authenticate", buildPmIntentHttpWwwAuthenticate(pmResourceMetadataUri));
+      }
       const status = error instanceof EngineeringIntentCloudError ? error.httpStatus : 500;
       const code = error instanceof EngineeringIntentCloudError ? error.code : "ENGINEERING_INTENT_MCP_UNAVAILABLE";
       res.status(status).json({ error: code });
