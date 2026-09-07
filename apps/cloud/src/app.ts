@@ -34,6 +34,7 @@ import {
   type ControlPlaneStore,
 } from "./controlPlaneService.js";
 import { batchDeleteProjectCards, createProject, createProjectCard, listProjectCards, listProjects } from "./projectsService.js";
+import { getGoalVclt } from "./vcltService.js";
 
 const uuid = z.string().uuid();
 const enrollmentSchema = z.object({
@@ -93,6 +94,7 @@ const goalBindingRequestSchema = z.object({ workspaceId: uuid, sessionId: uuid, 
 const goalVersionTransitionSchema = z.object({ workspaceId: uuid, toStatus: z.enum(["DRAFT", "ACTIVE", "SUPERSEDED", "ARCHIVED"]), changeReason: z.string().trim().min(1), diffDigest: z.string().regex(/^[a-f0-9]{64}$/i), evidenceValidityImpact: z.string().trim().min(1), planInvalidationAssessment: z.string().trim().min(1) }).strict();
 const goalLifecyclePathSchema = z.object({ goalId: uuid }).strict();
 const goalLifecycleQuerySchema = z.object({ workspaceId: uuid }).strict();
+const goalVcltQuerySchema = z.object({ workspaceId: uuid, evidenceMaxAgeMs: z.coerce.number().int().min(0).max(86_400_000).optional() }).strict();
 const orphanedGoalRecoveryQuerySchema = z.object({
   workspaceId: uuid,
   providerGoalId: z.string().trim().min(1).max(256),
@@ -1375,6 +1377,25 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       return reply.send(result);
     } catch (error) {
       const domain = asCloudError(error, "GOAL_LIFECYCLE_READ_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  // PM consumes the same Cloud-owned lifecycle/evidence facts through a
+  // readonly VCLT projection. This route never accepts a caller-supplied
+  // timestamp, verdict, or acceptance decision.
+  app.get<{ Params: { goalId: string } }>("/v1/goals/:goalId/vclt", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.goalBindingPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "VCLT readback persistence is not configured", 503);
+      const params = goalLifecyclePathSchema.parse(request.params);
+      const query = goalVcltQuerySchema.parse(request.query);
+      const identity = await validateHumanBearer(request, dependencies);
+      const membership = await dependencies.resolveMembership(identity, query.workspaceId);
+      if (!membership.membershipActive) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active membership is required", 403);
+      return reply.send(await getGoalVclt(dependencies.goalBindingPrisma, params.goalId, query.workspaceId, { now: Date.now(), evidenceMaxAgeMs: query.evidenceMaxAgeMs }));
+    } catch (error) {
+      const domain = asCloudError(error, "VCLT_READBACK_REJECTED", 400);
       return reply.code(domain.httpStatus).send({ error: domain.code });
     }
   });

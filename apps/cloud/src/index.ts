@@ -17,3 +17,4 @@ export * from "./stores/prismaDeviceStore.js";
 export * from "./stores/prismaMembershipStore.js";
 export * from "./stores/prismaProviderCandidateStore.js";
 export * from "./managedExecutionAuthority.js";
+export * from "./vcltService.js";

@@ -138,3 +138,24 @@ test("PM readback validator rejects a stale full classification even with a vali
   assert.equal(validatePmReadbackPack(staleFull, now).ok, false);
   assert.equal(validatePmReadbackPack(full, now).ok, true);
 });
+
+test("PM readback pack carries VCLT as a derived, evidence-only projection", () => {
+  const pack = buildPmReadbackPack({
+    ...input,
+    vclt: {
+      goalStartedAt: "2026-09-05T00:00:00.000Z",
+      observations: [
+        { observationId: "admission-end", idempotencyKey: "admission-end", stage: "ADMISSION_CONTEXT", phase: "END", at: "2026-09-05T00:03:00.000Z", source: "CLOUD_AUDIT_EVENT", provenance: "PROVEN" },
+        { observationId: "verifier-start", idempotencyKey: "verifier-start", stage: "INDEPENDENT_VERIFICATION", phase: "START", at: "2026-09-05T00:03:00.000Z", source: "CLOUD_AUDIT_EVENT", provenance: "PROVEN" },
+        { observationId: "verifier-end", idempotencyKey: "verifier-end", stage: "INDEPENDENT_VERIFICATION", phase: "END", at: "2026-09-05T00:08:00.000Z", source: "CLOUD_AUDIT_EVENT", provenance: "PROVEN", outcome: "PASS" },
+        { observationId: "pm-start", idempotencyKey: "pm-start", stage: "PM_ACCEPTANCE", phase: "START", at: "2026-09-05T00:08:00.000Z", source: "CLOUD_AUDIT_EVENT", provenance: "PROVEN" },
+        { observationId: "pm-end", idempotencyKey: "pm-end", stage: "PM_ACCEPTANCE", phase: "END", at: "2026-09-05T00:09:00.000Z", source: "CLOUD_AUDIT_EVENT", provenance: "PROVEN" },
+      ],
+    },
+  }, now);
+  assert.equal(pack.vclt?.totalMs, 9 * 60_000);
+  assert.equal(pack.vclt?.totalClassification, "DERIVED");
+  assert.equal(pack.authority, "EVIDENCE_ONLY");
+  assert.equal(validatePmReadbackPack(pack, now).ok, true);
+  assert.equal(validatePmReadbackPack({ ...pack, vclt: { ...pack.vclt!, readbackDigest: "0".repeat(64) } }, now).ok, false);
+});

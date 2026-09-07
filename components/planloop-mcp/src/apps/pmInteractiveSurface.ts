@@ -94,6 +94,10 @@ export const PM_INTERACTIVE_SURFACE_HTML = `<!doctype html>
         <div class="row"><h2 id="state-title">Current State Card</h2><button type="button" data-action="state">Refresh</button></div>
         <div class="list" id="state-list"><div class="empty">No project state has been received.</div></div>
       </section>
+      <section id="vclt-card" class="wide" aria-labelledby="vclt-title">
+        <div class="row"><h2 id="vclt-title">Verified Capability Lead Time</h2><span class="badge">Evidence only</span></div>
+        <div class="list" id="vclt-list"><div class="empty">No VCLT readback has been received.</div></div>
+      </section>
       <section id="evidence-drawer" aria-labelledby="evidence-title">
         <div class="row"><h2 id="evidence-title">Evidence Drawer</h2><div><button type="button" data-action="runs">Runs</button><button type="button" data-action="evidence">Gaps</button></div></div>
         <div class="row"><label for="run-choice" class="muted">Selected evidence run</label><div><select id="run-choice" disabled><option value="">Load runs to select</option></select><button type="button" data-action="run">Run detail</button><button type="button" data-action="review">Review</button></div></div>
@@ -140,7 +144,7 @@ export const PM_INTERACTIVE_SURFACE_HTML = `<!doctype html>
         "planloop_implementation_gap_get", "planloop_review_packet_get", "planloop_runs_list", "planloop_run_get",
         "planloop_genesis_admission_intent_prepare"
       ]);
-      const state = { repositories: [], selectedAlias: "planloop", selectedRunId: "", latestProject: null, latestGoal: null, requests: 0, lastToolName: "planloop_project_state_get" };
+      const state = { repositories: [], selectedAlias: "planloop", selectedRunId: "", latestProject: null, latestGoal: null, latestVclt: null, requests: 0, lastToolName: "planloop_project_state_get" };
       const projectTitleLimit = 120;
       const demoProjectCards = [
         { id: "demo-cs-android-loading", title: "CS：Android 結帳 loading", createdAt: 1710000000000 },
@@ -157,7 +161,7 @@ export const PM_INTERACTIVE_SURFACE_HTML = `<!doctype html>
         if (/(?:[A-Za-z]:[\\/]|(?:^|[\\s"'=:(\\[])[\\/]|(?:file|https?):\\/\\/)/i.test(text)) return "[redacted]";
         return text.length > 240 ? text.slice(0, 237) + "…" : text;
       };
-      const safeKey = key => /^(alias|name|display_?name|repository_alias|repositories|logical_?repository_?id|target_kind|status|state|source|authority|goal|plan|slice|branch|head|revision|kind|code|message|summary|count|total|run_?count|review_?pack_?count|runs|updated_?at|created_?at|latest_?run_?id|run_?id|evidence|decision|review|result|project_?state|goal_?state|artifact_?availability|request_?summary|boundary_?summary|verification_?result|recommended_?next_?gate|decision_?outcome|route_?type|checks|final_?report|handoff|bounded_?summary|manifest_?available|chain|stage|note|truncated|warnings|errors|cloud_?authoritative|execution_?authority|approval_?authority|pm_?acceptance_?authority)$/i.test(key);
+      const safeKey = key => /^(alias|name|display_?name|repository_alias|repositories|logical_?repository_?id|target_kind|status|state|source|authority|goal|plan|slice|branch|head|revision|kind|code|message|summary|count|total|run_?count|review_?pack_?count|runs|updated_?at|created_?at|latest_?run_?id|run_?id|evidence|decision|review|result|project_?state|goal_?state|artifact_?availability|request_?summary|boundary_?summary|verification_?result|recommended_?next_?gate|decision_?outcome|route_?type|checks|final_?report|handoff|bounded_?summary|manifest_?available|chain|stage|stages|note|truncated|warnings|errors|cloud_?authoritative|execution_?authority|approval_?authority|pm_?acceptance_?authority|vclt|contract_?version|goal_?started_?at|verified_?capability_?at|total_?ms|total_?classification|total_?provenance|unavailable_?stages|largest_?bottleneck|share_?percent|avoidable_?latency_?ms|avoidable_?latency_?classification|evidence_?freshness|readback_?digest|started_?at|completed_?at|duration_?ms|classification|provenance|source_?refs|intervals|reason|status|observed_?at|expires_?at|contradiction|contradiction_?reason)$/i.test(key);
       const projection = (value, depth = 0, seen = new WeakSet()) => {
         if (depth > 6) return "[bounded]";
         if (Array.isArray(value)) return value.slice(0, 24).map(item => projection(item, depth + 1, seen));
@@ -321,11 +325,54 @@ export const PM_INTERACTIVE_SURFACE_HTML = `<!doctype html>
           card.append(label, value); node.append(card);
         });
       };
+      const extractVclt = value => {
+        const record = asRecord(envelopeData(value));
+        const candidate = asRecord(record.vclt);
+        if (candidate.contractVersion === "VCLT_V1") return candidate;
+        return record.contractVersion === "VCLT_V1" ? record : null;
+      };
+      const formatDuration = value => {
+        if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return "UNAVAILABLE";
+        const totalSeconds = Math.round(value / 1000);
+        const hours = Math.floor(totalSeconds / 3600);
+        const minutes = Math.floor((totalSeconds % 3600) / 60);
+        const seconds = totalSeconds % 60;
+        return (hours ? hours + "h " : "") + (minutes ? minutes + "m " : "") + seconds + "s";
+      };
+      const renderVclt = value => {
+        const node = byId("vclt-list");
+        if (!node) return;
+        node.replaceChildren();
+        const metric = extractVclt(value);
+        if (!metric) { const empty = document.createElement("div"); empty.className = "empty"; empty.textContent = "No VCLT readback has been received."; node.append(empty); return; }
+        const add = (labelText, valueText) => { const card = document.createElement("div"); card.className = "card"; const label = document.createElement("strong"); label.textContent = labelText; const content = document.createElement("div"); content.className = "value"; content.textContent = safeText(valueText); card.append(label, content); node.append(card); };
+        const stages = Array.isArray(metric.stages) ? metric.stages.map(asRecord) : [];
+        const stage = name => stages.find(item => item.stage === name) || null;
+        const verifier = stage("INDEPENDENT_VERIFICATION");
+        const pmAcceptance = stage("PM_ACCEPTANCE");
+        const totalBoundaryValid = typeof metric.goalStartedAt === "string" && typeof metric.verifiedCapabilityAt === "string" && pmAcceptance?.completedAt === metric.verifiedCapabilityAt && typeof verifier?.durationMs === "number" && typeof pmAcceptance?.durationMs === "number";
+        add("Total", totalBoundaryValid && typeof metric.totalMs === "number" ? formatDuration(metric.totalMs) : "UNAVAILABLE");
+        add("Verified capability (PM Acceptance)", totalBoundaryValid ? safeText(metric.verifiedCapabilityAt) : "UNAVAILABLE");
+        const largest = asRecord(metric.largestBottleneck);
+        const unavailable = stages.filter(item => item.durationMs === null).map(item => safeText(item.stage)).filter(Boolean);
+        const requiredBottleneckStages = ["ADMISSION_CONTEXT", "EXECUTION", "TEST_BUILD", "REPAIR", "INDEPENDENT_VERIFICATION", "PM_ACCEPTANCE"];
+        const bottleneckCoverageIncomplete = requiredBottleneckStages.some(name => {
+          const item = stage(name);
+          return !item || typeof item.startedAt !== "string" || typeof item.completedAt !== "string" || typeof item.durationMs !== "number";
+        });
+        const largestStageAllowed = requiredBottleneckStages.includes(String(largest.stage));
+        add("Largest bottleneck", totalBoundaryValid && !bottleneckCoverageIncomplete && largestStageAllowed && typeof largest.durationMs === "number" ? safeText(largest.stage) + " — " + formatDuration(largest.durationMs) + " (" + safeText(largest.sharePercent) + "%)" : "UNAVAILABLE (lifecycle coverage incomplete)");
+        add("Avoidable latency (causal evidence required)", "UNAVAILABLE");
+        add("Evidence", safeText(metric.totalClassification) + " / " + safeText(metric.totalProvenance) + " / freshness " + safeText(asRecord(metric.evidenceFreshness).status));
+        add("Unavailable stages", unavailable.length ? unavailable.join(", ") : "None");
+        stages.slice(0, 7).forEach(item => { const label = item.stage === "CLOSEOUT_TRANSITION" ? "Post-acceptance closeout" : safeText(item.stage || "stage"); add(label, item.durationMs === null ? safeText(item.classification || "UNAVAILABLE") + (item.reason ? " — " + safeText(item.reason) : "") : formatDuration(item.durationMs) + " · " + safeText(item.classification || "DERIVED")); });
+      };
       const renderCurrentState = () => {
         const current = {};
         if (state.latestProject !== null) current.project_state = state.latestProject;
         if (state.latestGoal !== null) current.goal_state = state.latestGoal;
         renderList("state-list", current);
+        renderVclt(state.latestVclt);
       };
       const handleToolResult = params => {
         const payload = asRecord(params);
@@ -339,6 +386,8 @@ export const PM_INTERACTIVE_SURFACE_HTML = `<!doctype html>
           ? rawResultRecord.structuredContent
           : rawResult;
         const data = envelopeData(result);
+        const vclt = extractVclt(data) ?? extractVclt(result);
+        if (vclt) { state.latestVclt = vclt; renderVclt(vclt); }
         if (name === "list_repositories") {
           const records = Array.isArray(data) ? data : Array.isArray(asRecord(data).repositories) ? asRecord(data).repositories : [];
           state.repositories = records.map(item => asRecord(item)).filter(item => safeText(item.repository_alias || item.alias || item.name));
@@ -422,7 +471,7 @@ export const PM_INTERACTIVE_SURFACE_HTML = `<!doctype html>
           setStatus("genesis-status", "Genesis intent is outside the bounded carrier format.");
         }
       };
-      byId("repo-choice")?.addEventListener("change", event => { state.selectedAlias = safeText(event.target.value); state.selectedRunId = ""; const runSelect = byId("run-choice"); if (runSelect) { runSelect.replaceChildren(); runSelect.disabled = true; runSelect.value = ""; } state.latestProject = null; state.latestGoal = null; renderCurrentState(); });
+      byId("repo-choice")?.addEventListener("change", event => { state.selectedAlias = safeText(event.target.value); state.selectedRunId = ""; const runSelect = byId("run-choice"); if (runSelect) { runSelect.replaceChildren(); runSelect.disabled = true; runSelect.value = ""; } state.latestProject = null; state.latestGoal = null; state.latestVclt = null; renderCurrentState(); });
       byId("run-choice")?.addEventListener("change", event => { state.selectedRunId = safeText(event.target.value); });
       byId("projects-select-all")?.addEventListener("change", event => setAllProjectCards(Boolean(event.target.checked)));
       byId("project-card-title")?.addEventListener("keydown", event => { if (event.key === "Enter") addProjectCard(); });

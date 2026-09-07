@@ -174,6 +174,7 @@ test("PM surface HTML is self-contained and uses safe text rendering", () => {
   assert.match(PM_INTERACTIVE_SURFACE_HTML, /Repo Selector/);
   assert.match(PM_INTERACTIVE_SURFACE_HTML, /Goal Selector/);
   assert.match(PM_INTERACTIVE_SURFACE_HTML, /Current State Card/);
+  assert.match(PM_INTERACTIVE_SURFACE_HTML, /Verified Capability Lead Time/);
   assert.match(PM_INTERACTIVE_SURFACE_HTML, /Evidence Drawer/);
   assert.match(PM_INTERACTIVE_SURFACE_HTML, /PM Review Card/);
   assert.match(PM_INTERACTIVE_SURFACE_HTML, /Material Decision Card/);
@@ -224,7 +225,7 @@ test("inline UI projection renders bounded runs and evidence while redacting pat
     replaceChildren(...children: FakeNode[]): void { this.children = children; }
     append(...children: FakeNode[]): void { this.children.push(...children); }
   }
-  const ids = ["notice", "repo-choice", "repo-status", "goal-state", "goal-status", "state-list", "evidence-list", "review-list", "run-choice"];
+  const ids = ["notice", "repo-choice", "repo-status", "goal-state", "goal-status", "state-list", "vclt-list", "evidence-list", "review-list", "run-choice"];
   const nodes = Object.fromEntries(ids.map(id => [id, new FakeNode()])) as Record<string, FakeNode>;
   const buttons = ["repositories", "goal", "state", "runs", "evidence", "run", "review"].map(action => new FakeNode({ "data-action": action }));
   const messages: Array<Record<string, unknown>> = [];
@@ -250,7 +251,15 @@ test("inline UI projection renders bounded runs and evidence while redacting pat
   buttons.find(button => button.getAttribute("data-action") === "goal")?.dispatch("click");
   assert.equal(JSON.stringify(messages.at(-1)?.params), JSON.stringify({ name: "planloop_goal_state_get", arguments: { repository_alias: "planloop" } }));
   send({ jsonrpc: "2.0", method: "ui/notifications/tool-input", params: { name: "planloop_goal_state_get" } });
-  send({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { data: { state: "NOT_MATERIALIZED", authority: "NOT_PROVEN", goal_id: null } } } });
+  send({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { data: { state: "NOT_MATERIALIZED", authority: "NOT_PROVEN", goal_id: null, vclt: { contractVersion: "VCLT_V1", totalMs: null, totalClassification: "UNAVAILABLE", totalProvenance: "UNAVAILABLE", largestBottleneck: { stage: "CLOSEOUT_TRANSITION", durationMs: 2000, sharePercent: 66.67 }, avoidableLatencyMs: 60000, avoidableLatencyClassification: "DERIVED", evidenceFreshness: { status: "FRESH" }, stages: [{ stage: "EXECUTION", durationMs: 2000, classification: "DERIVED" }] } } } } });
+  const vcltText = nodes["vclt-list"].children.map(child => child.children[1]?.textContent ?? "").join(" ");
+  assert.match(vcltText, /UNAVAILABLE|2s|FRESH/);
+  assert.doesNotMatch(vcltText, /66\.67%|1m/);
+  const fullStage = (stage: string, minute: number) => ({ stage, startedAt: `2026-09-07T00:${String(minute).padStart(2, "0")}:00.000Z`, completedAt: `2026-09-07T00:${String(minute + 1).padStart(2, "0")}:00.000Z`, durationMs: 60000, classification: "DERIVED" });
+  send({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { name: "vclt_readback", structuredContent: { data: { vclt: { contractVersion: "VCLT_V1", goalStartedAt: "2026-09-07T00:00:00.000Z", verifiedCapabilityAt: "2026-09-07T00:07:00.000Z", totalMs: 420000, totalClassification: "DERIVED", totalProvenance: "PROVEN", largestBottleneck: { stage: "CLOSEOUT_TRANSITION", durationMs: 360000, sharePercent: 85.71 }, avoidableLatencyMs: 60000, avoidableLatencyClassification: "DERIVED", evidenceFreshness: { status: "FRESH" }, unavailableStages: [], stages: [fullStage("ADMISSION_CONTEXT", 0), fullStage("EXECUTION", 1), fullStage("TEST_BUILD", 2), fullStage("REPAIR", 3), fullStage("INDEPENDENT_VERIFICATION", 4), fullStage("PM_ACCEPTANCE", 6), fullStage("CLOSEOUT_TRANSITION", 7)] } } } } });
+  const correctedVcltText = nodes["vclt-list"].children.map(child => child.children[1]?.textContent ?? "").join(" ");
+  assert.match(correctedVcltText, /lifecycle coverage incomplete|UNAVAILABLE/);
+  assert.doesNotMatch(correctedVcltText, /85\.71%/);
   assert.match(nodes["state-list"].children[0]?.children[1]?.textContent ?? "", /NOT_MATERIALIZED/);
   send({ jsonrpc: "2.0", method: "ui/notifications/tool-input", params: { name: "planloop_project_state_get" } });
   send({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { data: { state: "PROVEN", run_count: 1, latest_run_id: "run-1", authority: "NOT_PROVEN" } } } });

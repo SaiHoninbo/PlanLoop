@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
+import { deriveVerifiedCapabilityLeadTime, parseVerifiedCapabilityLeadTime, type VcltDerivationInput, type VerifiedCapabilityLeadTime } from "@planloop/shared-contracts";
 
 export const PM_READBACK_ALGORITHM = "PLANLOOP_PM_READBACK_PACK_V1" as const;
 export const PM_READBACK_SCHEMA_VERSION = 1 as const;
@@ -54,6 +55,8 @@ export interface PmReadbackPackInput {
   readonly verification?: unknown;
   readonly sourceEvidence?: readonly PmReadbackSourceEvidenceInput[];
   readonly provenance?: unknown;
+  /** Optional VCLT source facts. The resulting metric remains evidence-only. */
+  readonly vclt?: VcltDerivationInput;
 }
 
 export interface PmReadbackPack {
@@ -107,6 +110,7 @@ export interface PmReadbackPack {
   }[];
   readonly truncated: boolean;
   readonly limitations: readonly string[];
+  readonly vclt?: VerifiedCapabilityLeadTime;
 }
 
 function compareUtf8(left: string, right: string): number {
@@ -329,13 +333,16 @@ export function buildPmReadbackPack(input: PmReadbackPackInput, now = new Date()
   const mcp = mcpProjection(input.mcp);
   const freshnessValue = freshness(input.observedAt, input.maxAgeMs, now);
   const directComplete = input.directRepositoryRead === true && isCompleteRepository(repository) && freshnessValue.state === "FRESH";
-  const hasEvidence = input.repository !== undefined || input.mcp !== undefined || input.verification !== undefined || (Array.isArray(input.sourceEvidence) && input.sourceEvidence.length > 0);
+  const hasEvidence = input.repository !== undefined || input.mcp !== undefined || input.verification !== undefined || input.vclt !== undefined || (Array.isArray(input.sourceEvidence) && input.sourceEvidence.length > 0);
   const mode: PmReadbackMode = directComplete ? "FULL_REPO_READBACK" : hasEvidence ? "DEGRADED_EVIDENCE_READBACK" : "BLIND";
   const source = sourceProjection(input.sourceEvidence);
+  const vclt = input.vclt === undefined ? undefined : deriveVerifiedCapabilityLeadTime(input.vclt);
   const limitations = [
     ...(mode === "DEGRADED_EVIDENCE_READBACK" ? ["DIRECT_REPOSITORY_TRANSPORT_NOT_PROVEN"] : []),
     ...(freshnessValue.state !== "FRESH" ? ["EVIDENCE_FRESHNESS_NOT_CURRENT"] : []),
     ...(source.truncated ? ["SOURCE_EVIDENCE_BOUNDED_OR_REDACTED"] : []),
+    ...(vclt && vclt.totalMs === null ? ["VCLT_TOTAL_UNAVAILABLE"] : []),
+    ...(vclt && vclt.unavailableStages.length > 0 ? ["VCLT_STAGE_UNAVAILABLE"] : []),
   ];
   const generatedAt = safeString(input.generatedAt, 64) && Number.isFinite(Date.parse(String(input.generatedAt))) ? new Date(String(input.generatedAt)).toISOString() : now.toISOString();
   const core = {
@@ -352,6 +359,7 @@ export function buildPmReadbackPack(input: PmReadbackPackInput, now = new Date()
     source_readback: source.items,
     truncated: source.truncated,
     limitations: [...new Set(limitations)],
+    ...(vclt ? { vclt } : {}),
   };
   return {
     ...core,
@@ -367,6 +375,9 @@ export function validatePmReadbackPack(value: unknown, now = new Date()): { ok: 
   if (!safeEnum(pack.classification, ["FULL_REPO_READBACK", "DEGRADED_EVIDENCE_READBACK", "BLIND"] as const)) return { ok: false, reason: "PACK_CLASSIFICATION_INVALID" };
   if (typeof pack.content_digest !== "string" || !/^[a-f0-9]{64}$/iu.test(pack.content_digest)) return { ok: false, reason: "PACK_DIGEST_INVALID" };
   if (!pack.repository || typeof pack.repository !== "object" || !pack.mcp || typeof pack.mcp !== "object" || !pack.freshness || typeof pack.freshness !== "object") return { ok: false, reason: "PACK_PROJECTION_INVALID" };
+  if (pack.vclt !== undefined) {
+    try { parseVerifiedCapabilityLeadTime(pack.vclt); } catch { return { ok: false, reason: "PACK_VCLT_INVALID" }; }
+  }
   const { content_digest: _ignored, generated_at: _generated, ...core } = pack;
   try {
     if (digest(core) !== String(pack.content_digest).toLowerCase()) return { ok: false, reason: "PACK_DIGEST_MISMATCH" };
