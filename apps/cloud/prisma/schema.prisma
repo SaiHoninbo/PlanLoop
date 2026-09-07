@@ -87,6 +87,8 @@ model User {
   platformBootstrapAuditActors PlatformBootstrapAuditEvent[] @relation("PlatformBootstrapAuditActors")
   createdProjects Project[] @relation("ProjectCreators")
   createdProjectCards ProjectCard[] @relation("ProjectCardCreators")
+  engineeringIntents EngineeringIntent[] @relation("EngineeringIntentCreators")
+  engineeringIntentRevisions EngineeringIntentRevision[] @relation("EngineeringIntentRevisionActors")
 }
 
 model Organization {
@@ -124,6 +126,8 @@ model Organization {
   platformBootstrapAudits PlatformBootstrapAuditEvent[]
   projects Project[]
   projectCards ProjectCard[]
+  engineeringIntents EngineeringIntent[]
+  engineeringIntentRevisions EngineeringIntentRevision[]
 }
 
 model Workspace {
@@ -163,6 +167,8 @@ model Workspace {
   platformBootstrapAudits PlatformBootstrapAuditEvent[]
   projects Project[]
   projectCards ProjectCard[]
+  engineeringIntents EngineeringIntent[]
+  engineeringIntentRevisions EngineeringIntentRevision[]
   @@unique([organizationId, slug])
   @@unique([id, organizationId])
   @@index([organizationId, active])
@@ -456,8 +462,52 @@ model Goal {
   providerThreadBindings ProviderThreadBinding[]
   providerGoalBindingAttestations ProviderGoalBindingAttestation[]
   genesisBootstraps GenesisBootstrap[]
+  engineeringIntents EngineeringIntent[]
   @@unique([id, organizationId, workspaceId])
   @@index([workspaceId, status])
+}
+
+/// Authoritative mutable head for the pre-Goal Engineering Intent lifecycle.
+/// Revision payloads remain append-only in EngineeringIntentRevision.
+model EngineeringIntent {
+  id                String   @id
+  organizationId    String   @db.Uuid
+  workspaceId       String   @db.Uuid
+  currentRevision   Int
+  currentState      String
+  goalId            String?  @db.Uuid
+  createdByUserId   String   @db.Uuid
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+  organization      Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  workspace         Workspace @relation(fields: [workspaceId, organizationId], references: [id, organizationId], onDelete: Restrict, onUpdate: Restrict)
+  goal              Goal? @relation(fields: [goalId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict, onUpdate: Restrict)
+  createdByUser     User @relation("EngineeringIntentCreators", fields: [createdByUserId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  revisions         EngineeringIntentRevision[]
+  @@unique([id, organizationId, workspaceId], map: "EngineeringIntent_id_scope_key")
+  @@index([workspaceId, currentState, updatedAt])
+  @@index([goalId, organizationId, workspaceId])
+}
+
+/// Immutable, full-payload revision history for one Engineering Intent.
+model EngineeringIntentRevision {
+  id                String   @id
+  intentId          String
+  organizationId    String   @db.Uuid
+  workspaceId       String   @db.Uuid
+  revisionNumber    Int
+  payload           Json
+  payloadDigest     String
+  reason            String
+  recordedByUserId  String   @db.Uuid
+  createdAt         DateTime @default(now())
+  intent            EngineeringIntent @relation(fields: [intentId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict, onUpdate: Restrict)
+  organization      Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  workspace         Workspace @relation(fields: [workspaceId, organizationId], references: [id, organizationId], onDelete: Restrict, onUpdate: Restrict)
+  recordedByUser    User @relation("EngineeringIntentRevisionActors", fields: [recordedByUserId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  @@unique([id, organizationId, workspaceId], map: "EngineeringIntentRevision_id_scope_key")
+  @@unique([intentId, revisionNumber], map: "EngineeringIntentRevision_version_key")
+  @@index([organizationId, workspaceId, createdAt])
 }
 
 model GoalVersion {

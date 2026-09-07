@@ -83,6 +83,7 @@ const TRACE_STAGES = new Set([
   "mcp.transport.response",
   "goal.readback.attempted",
   "goal.readback.result",
+  "pm.bootstrap.readback",
   "tool.call.result",
 ]);
 
@@ -106,6 +107,7 @@ export type McpTraceEvent = {
   mapping_count?: number;
   unique_mapping?: boolean;
   authority_fields_complete?: boolean;
+  pm_bootstrap_available?: boolean;
   response_status?: number;
   response_completed?: boolean;
   tool_name?: string;
@@ -150,6 +152,7 @@ function sanitizeTraceEvent(event: McpTraceEvent): McpTraceEvent | undefined {
   }
   if (typeof event.unique_mapping === "boolean") safe.unique_mapping = event.unique_mapping;
   if (typeof event.authority_fields_complete === "boolean") safe.authority_fields_complete = event.authority_fields_complete;
+  if (typeof event.pm_bootstrap_available === "boolean") safe.pm_bootstrap_available = event.pm_bootstrap_available;
   if (typeof event.response_status === "number" && Number.isInteger(event.response_status)) safe.response_status = event.response_status;
   if (typeof event.response_completed === "boolean") safe.response_completed = event.response_completed;
   if (typeof event.tool_name === "string" && /^[a-z][a-z0-9_]{0,63}$/u.test(event.tool_name)) safe.tool_name = event.tool_name;

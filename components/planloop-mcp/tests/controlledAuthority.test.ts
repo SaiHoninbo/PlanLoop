@@ -780,6 +780,57 @@ test("managed access exchange mode exchanges the assertion before MCP authority 
   });
 });
 
+test("managed access exchange mode routes pre-Goal PM bootstrap through the Cloudflare assertion path", async () => {
+  await withTempDir(async tempDir => {
+    const root = path.join(tempDir, "repo");
+    await fs.mkdir(root);
+    const config = parseConfig([
+      "--root", root,
+      "--cloudflare-access-exchange",
+      "--endpoint-identity", "endpoint_identity_123456",
+      "--control-plane-url", "https://cloud.example",
+    ]);
+    const baseContext = await createPolicyContext(config);
+    let bootstrapped = 0;
+    const app = createReadonlyApp(baseContext, {
+      controlPlaneClient: {
+        getPmBootstrapFromAccessAssertion: async (assertion, intentId, workspaceId) => {
+          bootstrapped += 1;
+          assert.equal(assertion, "header.payload.signature");
+          assert.equal(intentId, "intent-mcp-pre-goal");
+          assert.equal(workspaceId, "22222222-2222-4222-8222-222222222222");
+          return {
+            kind: "planloop.engineering-intent-pm-bootstrap",
+            version: 1,
+            intent: { id: intentId, revision: 1, revisionId: "revision-1", state: "INTENT_DRAFT" },
+            authority: { executionAuthorized: false },
+          } as any;
+        },
+      },
+    });
+    const server = await new Promise<import("node:http").Server>(resolve => {
+      const listener = app.listen(0, "127.0.0.1", () => resolve(listener));
+    });
+    try {
+      const address = server.address();
+      assert.ok(address && typeof address !== "string");
+      const response = await fetch(`http://127.0.0.1:${address.port}/mcp`, {
+        method: "POST",
+        headers: { "cf-access-jwt-assertion": "header.payload.signature", accept: "application/json, text/event-stream", "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "planloop_context_get", arguments: { intent_id: "intent-mcp-pre-goal", workspace_id: "22222222-2222-4222-8222-222222222222" } } }),
+      });
+      assert.equal(response.status, 200);
+      const dataLine = (await response.text()).split(/\r?\n/).find(line => line.startsWith("data:"));
+      assert.ok(dataLine);
+      const payload = JSON.parse(dataLine.slice("data:".length).trim()) as { result?: { structuredContent?: { data?: { cloud_pm_context?: { intent?: { id?: string } } } } } };
+      assert.equal(payload.result?.structuredContent?.data?.cloud_pm_context?.intent?.id, "intent-mcp-pre-goal");
+      assert.equal(bootstrapped, 1);
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  });
+});
+
 test("Cloud unavailable and timeout are explicit fail-closed transport outcomes", async () => {
   const unavailable = new HttpControlPlaneClient(
     "https://cloud.example",

@@ -35,6 +35,7 @@ import {
 } from "./controlPlaneService.js";
 import { batchDeleteProjectCards, createProject, createProjectCard, listProjectCards, listProjects } from "./projectsService.js";
 import { getGoalVclt } from "./vcltService.js";
+import { appendEngineeringIntentRevision, createEngineeringIntent, linkEngineeringIntentGoal, projectPmBootstrap, readEngineeringIntent } from "./engineeringIntentService.js";
 
 const uuid = z.string().uuid();
 const enrollmentSchema = z.object({
@@ -131,6 +132,12 @@ const goalTerminalizationSchema = z.object({ workspaceId: uuid, sessionId: uuid,
 const goalSuccessorSchema = z.object({ workspaceId: uuid, predecessorProviderGoalId: z.string().trim().min(1), predecessorProviderThreadId: z.string().trim().min(1), successorProviderGoalId: z.string().trim().min(1), successorProviderThreadId: z.string().trim().min(1), successorProviderState: z.literal("ACTIVE"), goalGitCustodyId: uuid.optional(), goalGitCustodyRevision: z.number().int().positive().optional(), goalGitCustodyIdentityDigest: z.string().regex(/^[a-f0-9]{64}$/i).optional(), reason: z.string().trim().min(1), idempotencyKey: z.string().trim().min(1) }).strict();
 const goalGitCustodyRevisionSchema = z.object({ organizationId: uuid, workspaceId: uuid, idempotencyKey: z.string().trim().min(1).max(256), evaluation: z.unknown(), writerLeaseAuditEventId: uuid.nullable().optional(), expectedCurrentRevision: z.number().int().min(0).optional() }).strict();
 const goalGitCustodyReadbackQuerySchema = z.object({ workspaceId: uuid, custodyId: uuid.optional(), revision: z.number().int().positive().optional() }).strict();
+const engineeringIntentIdSchema = z.string().trim().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u);
+const engineeringIntentCreateSchema = z.object({ organizationId: uuid, workspaceId: uuid, payload: z.unknown(), payloadDigest: z.string().regex(/^[a-f0-9]{64}$/i) }).strict();
+const engineeringIntentRevisionSchema = z.object({ organizationId: uuid, workspaceId: uuid, expectedCurrentRevision: z.number().int().positive(), payload: z.unknown(), payloadDigest: z.string().regex(/^[a-f0-9]{64}$/i) }).strict();
+const engineeringIntentReadbackQuerySchema = z.object({ workspaceId: uuid }).strict();
+const engineeringIntentGoalLinkSchema = z.object({ organizationId: uuid, workspaceId: uuid, expectedCurrentRevision: z.number().int().positive(), goalId: uuid }).strict();
+const pmBootstrapQuerySchema = z.object({ intentId: engineeringIntentIdSchema, workspaceId: uuid }).strict();
 const genesisAdmissionSchema = z.object({ operationId: uuid, organizationId: uuid, workspaceId: uuid, repositoryId: uuid, sessionId: uuid, deviceId: uuid, membershipId: uuid, goalId: uuid.optional(), goalVersionId: uuid.optional(), goalVersion: z.number().int().positive().optional(), goalContractDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(), goalContractPayload: z.unknown().optional(), goalContractSchemaVersion: z.number().int().positive().optional(), goalRef: z.string().trim().min(1).max(256).optional(), goalRepoBindingId: uuid.optional(), expectedAuthorityRevision: z.number().int().positive(), canonicalRemoteIdentity: z.string().trim().min(1).max(2048), branch: z.string().trim().min(1).max(255), inheritedHead: z.string().trim().min(1).max(256), inheritedStatusDigest: z.string().regex(/^[a-f0-9]{64}$/), providerGoalId: z.string().trim().min(1).max(256).optional(), providerThreadId: z.string().trim().min(1).max(512).optional(), providerThreadBindingId: uuid.optional(), providerAttestationId: uuid.optional(), providerEvidenceDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(), deviceRepositoryLocationId: uuid, deviceRepositoryLocationRevision: z.number().int().positive(), deviceRepositoryPathDigest: z.string().regex(/^[a-f0-9]{64}$/), deviceRepositoryObservedAt: z.string().datetime({ offset: true }), proofRequestId: uuid, proofNonce: z.string().regex(/^[A-Za-z0-9_-]{8,256}$/), proofIssuedAt: z.string().datetime({ offset: true }), deviceProofDigest: z.string().regex(/^[a-f0-9]{64}$/), deviceKeySignature: z.string().regex(/^[A-Za-z0-9_-]{80,128}$/).optional(), requestDigest: z.string().regex(/^[a-f0-9]{64}$/).optional() }).strict();
 const providerGoalAdoptionSchema = z.object({
   organizationId: uuid,
@@ -289,6 +296,7 @@ export interface CloudAppDependencies {
   deviceStore: DeviceStore;
   controlPlaneStore?: ControlPlaneStore;
   goalBindingPrisma?: PrismaClient;
+  engineeringIntentPrisma?: PrismaClient;
   projectsPrisma?: PrismaClient;
   authoritySnapshotStore?: AuthoritySnapshotStore;
   desktopConcurrencyStore?: DesktopConcurrencyStore;
@@ -319,6 +327,17 @@ async function validateHumanBearer(
     Date.now(),
     dependencies.humanAccessTokenValidation,
   );
+}
+
+async function validatePmBootstrapIdentity(
+  request: { headers: { authorization?: unknown; [key: string]: unknown } },
+  dependencies: Pick<CloudAppDependencies, "providerStore" | "humanAccessTokenValidation">,
+): Promise<ValidatedCloudIdentity> {
+  const assertion = request.headers["cf-access-jwt-assertion"];
+  if (typeof assertion === "string" && assertion.length > 0) {
+    return validateCloudflareAccessAssertion(assertion, dependencies.providerStore);
+  }
+  return validateHumanBearer(request, dependencies);
 }
 
 export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstance {
@@ -1040,6 +1059,86 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
     }
   });
 
+  app.post("/v1/engineering-intents", async (request, reply) => {
+    try {
+      if (!dependencies.engineeringIntentPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "Engineering Intent persistence is not configured", 503);
+      const body = engineeringIntentCreateSchema.parse(request.body);
+      const identity = await validateHumanBearer(request, dependencies);
+      if (identity.organizationId !== body.organizationId) throw new CloudDomainError("ORGANIZATION_MISMATCH", "human identity is not in the requested organization", 403);
+      const membership = await dependencies.resolveMembership(identity, body.workspaceId);
+      if (!membership.membershipActive || !membership.userId) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "an active workspace membership is required", 403);
+      const result = await createEngineeringIntent(dependencies.engineeringIntentPrisma, membership.userId, body);
+      return reply.code(201).send(result);
+    } catch (error) {
+      const domain = asCloudError(error, "ENGINEERING_INTENT_CREATE_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post<{ Params: { intentId: string } }>("/v1/engineering-intents/:intentId/revisions", async (request, reply) => {
+    try {
+      if (!dependencies.engineeringIntentPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "Engineering Intent persistence is not configured", 503);
+      const params = { intentId: engineeringIntentIdSchema.parse(request.params.intentId) };
+      const body = engineeringIntentRevisionSchema.parse(request.body);
+      const identity = await validateHumanBearer(request, dependencies);
+      if (identity.organizationId !== body.organizationId) throw new CloudDomainError("ORGANIZATION_MISMATCH", "human identity is not in the requested organization", 403);
+      const membership = await dependencies.resolveMembership(identity, body.workspaceId);
+      if (!membership.membershipActive || !membership.userId) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "an active workspace membership is required", 403);
+      return reply.code(201).send(await appendEngineeringIntentRevision(dependencies.engineeringIntentPrisma, membership.userId, { ...body, intentId: params.intentId }));
+    } catch (error) {
+      const domain = asCloudError(error, "ENGINEERING_INTENT_REVISION_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.get<{ Params: { intentId: string } }>("/v1/engineering-intents/:intentId", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.engineeringIntentPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "Engineering Intent persistence is not configured", 503);
+      const params = { intentId: engineeringIntentIdSchema.parse(request.params.intentId) };
+      const query = engineeringIntentReadbackQuerySchema.parse(request.query);
+      const identity = await validateHumanBearer(request, dependencies);
+      const membership = await dependencies.resolveMembership(identity, query.workspaceId);
+      if (!membership.membershipActive) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "an active workspace membership is required", 403);
+      return reply.send(await readEngineeringIntent(dependencies.engineeringIntentPrisma, params.intentId, identity.organizationId, query.workspaceId));
+    } catch (error) {
+      const domain = asCloudError(error, "ENGINEERING_INTENT_READ_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post<{ Params: { intentId: string } }>("/v1/engineering-intents/:intentId/goal-link", async (request, reply) => {
+    try {
+      if (!dependencies.engineeringIntentPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "Engineering Intent persistence is not configured", 503);
+      if (!dependencies.goalBindingPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "Goal persistence is not configured", 503);
+      const params = { intentId: engineeringIntentIdSchema.parse(request.params.intentId) };
+      const body = engineeringIntentGoalLinkSchema.parse(request.body);
+      const identity = await validateHumanBearer(request, dependencies);
+      if (identity.organizationId !== body.organizationId) throw new CloudDomainError("ORGANIZATION_MISMATCH", "human identity is not in the requested organization", 403);
+      const membership = await dependencies.resolveMembership(identity, body.workspaceId);
+      if (!membership.membershipActive || !membership.userId || !["workspace_owner", "workspace_admin"].includes(membership.role)) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
+      return reply.send(await linkEngineeringIntentGoal(dependencies.engineeringIntentPrisma, membership.userId, { ...body, intentId: params.intentId }));
+    } catch (error) {
+      const domain = asCloudError(error, "ENGINEERING_INTENT_GOAL_LINK_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.get("/v1/pm/bootstrap", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.engineeringIntentPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "Engineering Intent persistence is not configured", 503);
+      const query = pmBootstrapQuerySchema.parse(request.query);
+      const identity = await validatePmBootstrapIdentity(request, dependencies);
+      const membership = await dependencies.resolveMembership(identity, query.workspaceId);
+      if (!membership.membershipActive) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "an active workspace membership is required", 403);
+      return reply.send(projectPmBootstrap(await readEngineeringIntent(dependencies.engineeringIntentPrisma, query.intentId, identity.organizationId, query.workspaceId)));
+    } catch (error) {
+      const domain = asCloudError(error, "PM_BOOTSTRAP_READ_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
   app.post("/v1/goal-versions", async (request, reply) => {
     try {
       if (!dependencies.goalBindingPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "goal persistence is not configured", 503);
@@ -1433,6 +1532,22 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       return reply.send(readback);
     } catch (error) {
       const domain = asCloudError(error, "GOAL_REPO_BINDING_READ_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.get("/v1/control-capabilities/pm/bootstrap", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.engineeringIntentPrisma || !dependencies.controlPlaneStore) throw new CloudDomainError("RUNTIME_NOT_READY", "PM bootstrap authority is not configured", 503);
+      const query = pmBootstrapQuerySchema.parse(request.query);
+      const capability = await introspectReadonlyCapability(capabilityBearer(request), dependencies.controlPlaneStore);
+      if (capability.workspaceId !== query.workspaceId || !capability.scope.includes("readonly_filesystem")) throw new CloudDomainError("CAPABILITY_STALE", "PM bootstrap capability is not scoped to the requested workspace", 401);
+      const session = await dependencies.controlPlaneStore.getSession(capability.sessionId);
+      if (!session || session.workspaceId !== query.workspaceId) throw new CloudDomainError("CAPABILITY_STALE", "PM bootstrap session is stale", 401);
+      return reply.send(projectPmBootstrap(await readEngineeringIntent(dependencies.engineeringIntentPrisma, query.intentId, session.organizationId, query.workspaceId)));
+    } catch (error) {
+      const domain = asCloudError(error, "PM_BOOTSTRAP_READ_REJECTED", 400);
       return reply.code(domain.httpStatus).send({ error: domain.code });
     }
   });

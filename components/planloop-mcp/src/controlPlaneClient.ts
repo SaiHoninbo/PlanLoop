@@ -1,9 +1,11 @@
 import {
   parseControlAccessExchangeResponse,
   parseAuthoritativeGoalRepoBindingReadback,
+  parseEngineeringIntentBootstrap,
   type ControlAccessExchangeResponse,
   type ControlAuthoritySnapshot,
   type AuthoritativeGoalRepoBindingReadback,
+  type EngineeringIntentBootstrapContext,
 } from "@planloop/shared-contracts";
 import { parseDiscoveryExchange, type WorkspaceRepoDiscoveryExchange } from "./workspaceRepoDiscoveryVerifier.js";
 import {
@@ -26,6 +28,8 @@ export interface ControlPlaneClient {
   exchangeDiscoveryAssertion(assertion: string, endpointIdentity: string, traceContext?: McpTraceContext): Promise<WorkspaceRepoDiscoveryExchange>;
   introspectCapability(token: string, traceContext?: McpTraceContext): Promise<ControlAuthoritySnapshot>;
   getAuthoritativeGoalRepoBindingReadback(token: string, sessionId: string, traceContext?: McpTraceContext): Promise<AuthoritativeGoalRepoBindingReadback>;
+  getPmBootstrap?(token: string, intentId: string, workspaceId: string, traceContext?: McpTraceContext): Promise<EngineeringIntentBootstrapContext>;
+  getPmBootstrapFromAccessAssertion?(assertion: string, intentId: string, workspaceId: string, traceContext?: McpTraceContext): Promise<EngineeringIntentBootstrapContext>;
 }
 
 export class HttpControlPlaneClient implements ControlPlaneClient {
@@ -323,4 +327,49 @@ export class HttpControlPlaneClient implements ControlPlaneClient {
     }
   }
 
+  async getPmBootstrap(token: string, intentId: string, workspaceId: string, traceContext?: McpTraceContext): Promise<EngineeringIntentBootstrapContext> {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), this.timeoutMs);
+    try {
+      const query = new URLSearchParams({ intentId, workspaceId });
+      const response = await this.fetchImpl(`${this.baseUrl}/v1/control-capabilities/pm/bootstrap?${query.toString()}`, {
+        method: "GET",
+        headers: { authorization: `Bearer ${token}` },
+        signal: controller.signal,
+        redirect: "error",
+      });
+      if (!response.ok) throw new ControlledAuthorityError("PM_BOOTSTRAP_REJECTED", "Cloud PM bootstrap readback was rejected.", response.status >= 500 ? 503 : 401);
+      let payload: unknown;
+      try { payload = await response.json(); } catch { throw new ControlledAuthorityError("PM_BOOTSTRAP_RESPONSE_INVALID", "Cloud PM bootstrap response is invalid.", 503); }
+      try { return parseEngineeringIntentBootstrap(payload); } catch { throw new ControlledAuthorityError("PM_BOOTSTRAP_RESPONSE_INVALID", "Cloud PM bootstrap response is invalid.", 503); }
+    } catch (error) {
+      if (error instanceof ControlledAuthorityError) throw error;
+      throw new ControlledAuthorityError("PM_BOOTSTRAP_UNAVAILABLE", "Cloud PM bootstrap is unavailable.", 503);
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  async getPmBootstrapFromAccessAssertion(assertion: string, intentId: string, workspaceId: string, traceContext?: McpTraceContext): Promise<EngineeringIntentBootstrapContext> {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), this.timeoutMs);
+    try {
+      const query = new URLSearchParams({ intentId, workspaceId });
+      const response = await this.fetchImpl(`${this.baseUrl}/v1/pm/bootstrap?${query.toString()}`, {
+        method: "GET",
+        headers: { "cf-access-jwt-assertion": assertion },
+        signal: controller.signal,
+        redirect: "error",
+      });
+      if (!response.ok) throw new ControlledAuthorityError("PM_BOOTSTRAP_REJECTED", "Cloud PM bootstrap readback was rejected.", response.status >= 500 ? 503 : 401);
+      let payload: unknown;
+      try { payload = await response.json(); } catch { throw new ControlledAuthorityError("PM_BOOTSTRAP_RESPONSE_INVALID", "Cloud PM bootstrap response is invalid.", 503); }
+      try { return parseEngineeringIntentBootstrap(payload); } catch { throw new ControlledAuthorityError("PM_BOOTSTRAP_RESPONSE_INVALID", "Cloud PM bootstrap response is invalid.", 503); }
+    } catch (error) {
+      if (error instanceof ControlledAuthorityError) throw error;
+      throw new ControlledAuthorityError("PM_BOOTSTRAP_UNAVAILABLE", "Cloud PM bootstrap is unavailable.", 503);
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
 }

@@ -12,6 +12,11 @@ import { PM_INTERACTIVE_SURFACE_URI } from "../apps/pmInteractiveSurface.js";
 const emptyInputSchema = z.object({
   repository_alias: z.string().optional(),
 }).strict();
+const contextInputSchema = z.object({
+  repository_alias: z.string().optional(),
+  intent_id: z.string().trim().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u).optional(),
+  workspace_id: z.string().uuid().optional(),
+}).strict();
 const limitInputSchema = z.object({
   repository_alias: z.string().optional(),
   limit: z.number().int().min(1).max(100).optional(),
@@ -221,11 +226,26 @@ export function registerPlanloopSemanticTools(server: McpServer, context: Policy
   server.registerTool(
     "planloop_context_get",
     {
-      description: "Get bounded local PlanLoop semantic context. It never returns Cloud authority or execution permission.",
-      inputSchema: emptyInputSchema,
+      description: "Get bounded local PlanLoop semantic context, or an explicitly requested nested Cloud PM bootstrap. Cloud PM data remains request-scoped and never grants execution permission.",
+      inputSchema: contextInputSchema,
       outputSchema: envelopeSchema,
     },
-    async ({ repository_alias }) => invoke(context, "planloop_context_get", repository_alias, provider => provider.context()),
+    async ({ repository_alias, intent_id, workspace_id }) => {
+      if (intent_id !== undefined || workspace_id !== undefined) {
+        const rootLabel = context.config.rootLabel;
+        if (!intent_id || !workspace_id || !context.authoritativePmBootstrap || context.authoritativePmBootstrap.intent.id !== intent_id) {
+          return response(failure("planloop_context_get", rootLabel, new PolicyError("PM_BOOTSTRAP_UNAVAILABLE", "The request-scoped Cloud PM bootstrap is unavailable.")), true);
+        }
+        return response({
+          ...success("planloop_context_get", rootLabel, {
+            local_context: null,
+            cloud_pm_context: context.authoritativePmBootstrap,
+          }),
+          warnings: [{ code: "cloud_pm_context_nested", message: "Cloud PM bootstrap is authoritative only inside the nested cloud_pm_context field; the MCP tool remains readonly and non-authoritative for execution." }],
+        });
+      }
+      return invoke(context, "planloop_context_get", repository_alias, provider => provider.context());
+    },
   );
 
   server.registerTool(

@@ -19,3 +19,4 @@ export * from "./genesisAdmissionIntent.js";
 export * from "./goalGitCustody.js";
 export * from "./verifiedCapabilityLeadTime.js";
 export * from "./engineeringIntent.js";
+export * from "./engineeringIntentBootstrap.js";

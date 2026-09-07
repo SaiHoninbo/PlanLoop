@@ -49,6 +49,8 @@ import { registerGenesisAdmissionHandoff } from "./apps/genesisAdmissionHandoff.
 import { registerGenesisAdmissionIntentTool } from "./tools/genesisAdmissionIntent.js";
 import { buildProjectsMcpServer, parseProjectsBearer, PROJECTS_MCP_PATH } from "./projects/projectsMcp.js";
 import { ProjectsCloudClient, ProjectsCloudError } from "./projects/projectsCloudClient.js";
+import { EngineeringIntentCloudClient, EngineeringIntentCloudError } from "./pm/engineeringIntentCloudClient.js";
+import { buildEngineeringIntentMcpServer, parseEngineeringIntentBearer, PM_INTENT_MCP_PATH } from "./pm/engineeringIntentMcp.js";
 import { createLegacyProtocolAdapter } from "./protocolAdapter.js";
 import {
   createModernProtocolHandler,
@@ -107,6 +109,18 @@ function extractToolCallTraceContext(body: unknown): { callId?: string; toolName
     ? rawName
     : undefined;
   return { callId, toolName };
+}
+
+function extractPmBootstrapRequest(body: unknown): { intentId: string; workspaceId: string } | undefined {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return undefined;
+  const request = body as { method?: unknown; params?: unknown };
+  if (request.method !== "tools/call" || !request.params || typeof request.params !== "object" || Array.isArray(request.params)) return undefined;
+  const params = request.params as { name?: unknown; arguments?: unknown };
+  if (params.name !== "planloop_context_get" || !params.arguments || typeof params.arguments !== "object" || Array.isArray(params.arguments)) return undefined;
+  const args = params.arguments as Record<string, unknown>;
+  if (typeof args.intent_id !== "string" || typeof args.workspace_id !== "string") return undefined;
+  if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u.test(args.intent_id) || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu.test(args.workspace_id)) return undefined;
+  return { intentId: args.intent_id, workspaceId: args.workspace_id };
 }
 
 type RequestPolicyContext = Awaited<ReturnType<typeof createPolicyContext>>;
@@ -581,6 +595,7 @@ function schemaJSON(schema: unknown, io: "input" | "output"): Record<string, unk
 export interface ReadonlyAppDependencies {
   controlPlaneClient?: ControlPlaneClient;
   projectsCloudClient?: ProjectsCloudClient;
+  engineeringIntentCloudClient?: EngineeringIntentCloudClient;
   modernRuntimeEnabled?: boolean;
   traceChannel?: McpTraceChannel;
 }
@@ -601,6 +616,11 @@ export function createReadonlyApp(
   const projectsCloudClient = dependencies.projectsCloudClient ?? (
     config.projectsCloudUrl
       ? new ProjectsCloudClient({ baseUrl: config.projectsCloudUrl, timeoutMs: config.projectsCloudTimeoutMs })
+      : undefined
+  );
+  const engineeringIntentCloudClient = dependencies.engineeringIntentCloudClient ?? (
+    config.controlPlaneUrl
+      ? new EngineeringIntentCloudClient({ baseUrl: config.controlPlaneUrl, timeoutMs: config.controlPlaneTimeoutMs })
       : undefined
   );
   const modernRuntimeEnabled = dependencies.modernRuntimeEnabled ?? isModernRuntimeEnabled();
@@ -691,10 +711,43 @@ export function createReadonlyApp(
     res.status(405).json({ error: "METHOD_NOT_ALLOWED" });
   });
 
+  // Engineering Intent writes are an independent, human-bearer-authenticated
+  // PM lane. The canonical /mcp filesystem connector remains readonly and
+  // keeps its frozen eighteen-tool surface; this route only exposes the two
+  // typed Cloud Intent operations.
+  app.post(PM_INTENT_MCP_PATH, async (req: Request, res: Response) => {
+    try {
+      const bearer = parseEngineeringIntentBearer(req.headers.authorization);
+      const server = buildEngineeringIntentMcpServer({ cloudClient: engineeringIntentCloudClient, bearer });
+      const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+      res.on("close", () => { void transport.close(); void server.close(); });
+      await server.connect(transport);
+      await transport.handleRequest(req, res, req.body);
+    } catch (error) {
+      if (res.headersSent) return;
+      const status = error instanceof EngineeringIntentCloudError ? error.httpStatus : 500;
+      const code = error instanceof EngineeringIntentCloudError ? error.code : "ENGINEERING_INTENT_MCP_UNAVAILABLE";
+      res.status(status).json({ error: code });
+    }
+  });
+
+  app.options(PM_INTENT_MCP_PATH, (_req: Request, res: Response) => {
+    res.status(204).end();
+  });
+
+  app.get(PM_INTENT_MCP_PATH, (_req: Request, res: Response) => {
+    res.status(405).json({ error: "METHOD_NOT_ALLOWED" });
+  });
+
+  app.delete(PM_INTENT_MCP_PATH, (_req: Request, res: Response) => {
+    res.status(405).json({ error: "METHOD_NOT_ALLOWED" });
+  });
+
   app.post(config.mcpPath, async (req: Request, res: Response) => {
     let requestPolicyContext = policyContext;
     const requestId = randomUUID();
     const toolCallTrace = extractToolCallTraceContext(req.body);
+    const pmBootstrapRequest = extractPmBootstrapRequest(req.body);
     const traceContextChannel = {
       write: (event: Parameters<typeof traceChannel.write>[0]) => traceChannel.write({
         ...event,
@@ -772,15 +825,24 @@ export function createReadonlyApp(
 
     try {
       if (config.accessExchangeMode) {
-        if (!controlPlaneClient || !config.endpointIdentity) {
+        if (!controlPlaneClient) {
           throw new ControlledAuthorityError("CONTROL_PLANE_UNAVAILABLE", "Control authority is unavailable.", 503);
         }
         const assertion = parseCloudflareAccessAssertion(req.headers);
-        const repositoryAlias = resolveTransportRepositoryAlias(req.body, req.headers[REPOSITORY_ALIAS_HEADER]);
-        if (repositoryAlias === undefined && !isRepositoryDiscoveryRequest(req.body)) {
-          throw new ControlledAuthorityError("REPOSITORY_SELECTION_REQUIRED", "An explicit repository_alias is required for filesystem calls.", 403);
-        }
-        if (repositoryAlias !== undefined) {
+        if (pmBootstrapRequest) {
+          if (!controlPlaneClient.getPmBootstrapFromAccessAssertion) throw new ControlledAuthorityError("PM_BOOTSTRAP_UNAVAILABLE", "Cloud PM bootstrap is unavailable.", 503);
+          const bootstrap = await controlPlaneClient.getPmBootstrapFromAccessAssertion(assertion, pmBootstrapRequest.intentId, pmBootstrapRequest.workspaceId, traceContext);
+          requestPolicyContext = { ...policyContext, authoritativePmBootstrap: bootstrap };
+          traceChannel.write({ request_id: requestId, stage: "pm.bootstrap.readback", pm_bootstrap_available: true, authority_fields_complete: true });
+        } else {
+          if (!config.endpointIdentity) {
+            throw new ControlledAuthorityError("CONTROL_PLANE_UNAVAILABLE", "Control authority is unavailable.", 503);
+          }
+          const repositoryAlias = resolveTransportRepositoryAlias(req.body, req.headers[REPOSITORY_ALIAS_HEADER]);
+          if (repositoryAlias === undefined && !isRepositoryDiscoveryRequest(req.body)) {
+            throw new ControlledAuthorityError("REPOSITORY_SELECTION_REQUIRED", "An explicit repository_alias is required for filesystem calls.", 403);
+          }
+          if (repositoryAlias !== undefined) {
           const exchange = await controlPlaneClient.exchangeAccessAssertion(assertion, config.endpointIdentity, repositoryAlias, traceContext);
           const authority = await controlPlaneClient.introspectCapability(exchange.capabilityToken, traceContext);
           try {
@@ -820,31 +882,37 @@ export function createReadonlyApp(
             });
             throw error;
           }
-        } else if (isRepositoryDiscoveryRequest(req.body)) {
-          const discoveryExchange = await controlPlaneClient.exchangeDiscoveryAssertion(assertion, config.endpointIdentity, traceContext);
-          requestPolicyContext = { ...policyContext, discoveryExchange };
-          traceChannel.write({
-            request_id: requestId,
-            stage: "discovery.policy.created",
-            policy_created: true,
-            mapping_count: discoveryExchange.projection.repositories.length,
-            unique_mapping: false,
-          });
-        } else {
-          traceChannel.write({
-            request_id: requestId,
-            stage: "controlled.policy.created",
-            policy_created: false,
-            mapping_count: 0,
-            unique_mapping: false,
-            authority_fields_complete: false,
-          });
+          } else if (isRepositoryDiscoveryRequest(req.body)) {
+            const discoveryExchange = await controlPlaneClient.exchangeDiscoveryAssertion(assertion, config.endpointIdentity, traceContext);
+            requestPolicyContext = { ...policyContext, discoveryExchange };
+            traceChannel.write({
+              request_id: requestId,
+              stage: "discovery.policy.created",
+              policy_created: true,
+              mapping_count: discoveryExchange.projection.repositories.length,
+              unique_mapping: false,
+            });
+          } else {
+            traceChannel.write({
+              request_id: requestId,
+              stage: "controlled.policy.created",
+              policy_created: false,
+              mapping_count: 0,
+              unique_mapping: false,
+              authority_fields_complete: false,
+            });
+          }
         }
       } else if (config.controlledMode) {
         if (!controlPlaneClient) {
           throw new ControlledAuthorityError("CONTROL_PLANE_UNAVAILABLE", "Control authority is unavailable.", 503);
         }
         const capability = parseCapabilityBearer(req.headers);
+        if (pmBootstrapRequest && controlPlaneClient.getPmBootstrap) {
+          const bootstrap = await controlPlaneClient.getPmBootstrap(capability, pmBootstrapRequest.intentId, pmBootstrapRequest.workspaceId, traceContext);
+          requestPolicyContext = { ...policyContext, authoritativePmBootstrap: bootstrap };
+          traceChannel.write({ request_id: requestId, stage: "pm.bootstrap.readback", pm_bootstrap_available: true, authority_fields_complete: true });
+        } else {
         const authority = await controlPlaneClient.introspectCapability(capability, traceContext);
         try {
           requestPolicyContext = await createControlledPolicyContext(
@@ -882,6 +950,7 @@ export function createReadonlyApp(
             authority_fields_complete: false,
           });
           throw error;
+        }
         }
       }
 

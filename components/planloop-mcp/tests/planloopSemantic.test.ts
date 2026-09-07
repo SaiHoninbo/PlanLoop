@@ -326,6 +326,41 @@ test("all semantic tools dispatch through the readonly envelope", async () => {
   });
 });
 
+test("planloop_context_get can carry an explicit request-scoped Cloud PM bootstrap", async () => {
+  await withTempRoot(async root => {
+    const config = parseConfig(["--root", root, "--port", "18887"]);
+    const context = await createPolicyContext(config);
+    const bootstrap = {
+      kind: "planloop.engineering-intent-pm-bootstrap",
+      version: 1,
+      intent: { id: "intent-mcp-1", revision: 2, revisionId: "revision-mcp-2", state: "NEEDS_ENGINEERING_READBACK" },
+      authority: { executionAuthorized: false },
+    };
+    const app = createReadonlyApp({ ...context, authoritativePmBootstrap: bootstrap as any });
+    const server = await new Promise<http.Server>((resolve, reject) => {
+      const candidate = app.listen(0, "127.0.0.1", () => resolve(candidate));
+      candidate.once("error", reject);
+    });
+    try {
+      const address = server.address();
+      assert.ok(address && typeof address === "object");
+      const result = await fetch(`http://127.0.0.1:${address.port}/mcp`, {
+        method: "POST",
+        headers: { accept: "application/json, text/event-stream", "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "planloop_context_get", arguments: { intent_id: "intent-mcp-1", workspace_id: "22222222-2222-4222-8222-222222222222" } } }),
+      });
+      assert.equal(result.status, 200);
+      const line = (await result.text()).split(/\r?\n/).find(value => value.startsWith("data:"));
+      assert.ok(line);
+      const payload = JSON.parse(line.slice("data:".length).trim()) as { result?: { structuredContent?: { data?: { cloud_pm_context?: typeof bootstrap }; warnings?: unknown[] } } };
+      assert.equal(payload.result?.structuredContent?.data?.cloud_pm_context?.intent.id, "intent-mcp-1");
+      assert.equal(payload.result?.structuredContent?.data?.cloud_pm_context?.authority.executionAuthorized, false);
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  });
+});
+
 test("semantic provider rejects foreign aliases and non-PlanLoop primary roots", async () => {
   await withTempRoot(async planloopRoot => {
     await withTempRoot(async foreignRoot => {

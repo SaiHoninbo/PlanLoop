@@ -1,0 +1,50 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { EngineeringIntentCloudClient, EngineeringIntentCloudError } from "../src/pm/engineeringIntentCloudClient.js";
+import { ENGINEERING_INTENT_KIND, ENGINEERING_INTENT_VERSION, PM_OPERATING_CONTRACT, engineeringIntentDigest, parseEngineeringIntent, pmOperatingContractDigest } from "@planloop/shared-contracts";
+
+const organizationId = "00000000-0000-4000-8000-000000000001";
+const workspaceId = "00000000-0000-4000-8000-000000000002";
+const criterion = { criterionId: "criterion-1", description: "The write client remains typed.", required: true, verification: { verifierId: "planloop.verifier", verifierVersion: "1", verifierPolicyVersion: "1", typedParameters: {}, expectedResult: { outcome: "PASS" }, freeFormCommand: false as const } };
+const intent = parseEngineeringIntent({ kind: ENGINEERING_INTENT_KIND, version: ENGINEERING_INTENT_VERSION, intentId: "intent-cloud-client-1", state: "INTENT_DRAFT", originalHumanIntentReference: "human-request-1", problem: "A typed write client is needed.", desiredOutcome: "Cloud receives the Intent.", currentReality: "No PM write lane exists.", targetCapability: "Controlled Intent writes.", engineeringDelta: "POST typed Intent and read bootstrap.", nonGoals: ["execution"], acceptance: [criterion], assumptions: [], unresolvedMaterialDecisions: [], engineeringQuestions: [], revisionIdentity: { revisionId: "revision-1", revisionNumber: 1, reason: "HUMAN_REQUIREMENT_CHANGED" } });
+const bootstrap = {
+  kind: "planloop.engineering-intent-pm-bootstrap" as const,
+  version: 1 as const,
+  operatingContract: { id: "ENGINEERING_INTENT_AND_PM_OPERATING_CONTRACT_V1" as const, version: 1 as const, digest: pmOperatingContractDigest(), contract: PM_OPERATING_CONTRACT },
+  identity: { role: "WEB_GPT_PM" as const },
+  intent: { id: intent.intentId, revision: 1, revisionId: intent.revisionIdentity.revisionId, state: intent.state, payloadDigest: engineeringIntentDigest(intent), payload: intent },
+  goal: { id: null, authority: "NOT_PROVEN" as const, relationship: "NONE" as const },
+  baton: { owner: "WEB_GPT_PM" as const, state: intent.state },
+  nextAction: "CONTINUE_DRAFT" as const,
+  responsibility: PM_OPERATING_CONTRACT.responsibilities,
+  unresolved: { engineeringQuestions: [], materialDecisions: [] },
+  provenance: { intent: "CLOUD_AUTHORITATIVE" as const, goal: "NOT_PROVEN" as const },
+  authority: { executionAuthorized: false as const },
+};
+
+function jsonResponse(value: unknown, status = 200): Response { return new Response(JSON.stringify(value), { status, headers: { "content-type": "application/json" } }); }
+
+test("Engineering Intent Cloud client posts typed data and reads authoritative PM bootstrap", async () => {
+  const calls: Array<{ url: string; method: string; headers: Headers }> = [];
+  const client = new EngineeringIntentCloudClient({ baseUrl: "https://cloud.example", fetchImpl: async (url, init) => {
+    calls.push({ url: String(url), method: String(init?.method), headers: new Headers(init?.headers) });
+    return calls.length === 1 ? jsonResponse({ authority: "CLOUD_AUTHORITATIVE" }, 201) : jsonResponse(bootstrap);
+  } });
+  const result = await client.createIntent("Bearer human-token", { organizationId, workspaceId, payload: intent, payloadDigest: engineeringIntentDigest(intent) });
+  assert.equal(result.intent.id, intent.intentId);
+  assert.equal(calls[0]?.url, "https://cloud.example/v1/engineering-intents");
+  assert.equal(calls[0]?.method, "POST");
+  assert.equal(calls[0]?.headers.get("authorization"), "Bearer human-token");
+  assert.equal(calls[1]?.url, `https://cloud.example/v1/pm/bootstrap?intentId=${encodeURIComponent(intent.intentId)}&workspaceId=${workspaceId}`);
+  assert.equal(calls[1]?.method, "GET");
+});
+
+test("Engineering Intent Cloud client rejects a client-side digest mismatch before transport", async () => {
+  let calls = 0;
+  const client = new EngineeringIntentCloudClient({ baseUrl: "https://cloud.example", fetchImpl: async () => { calls += 1; return jsonResponse(bootstrap); } });
+  await assert.rejects(
+    () => client.createIntent("Bearer human-token", { organizationId, workspaceId, payload: intent, payloadDigest: "0".repeat(64) }),
+    (error: unknown) => error instanceof EngineeringIntentCloudError && error.code === "INTENT_DIGEST_MISMATCH",
+  );
+  assert.equal(calls, 0);
+});

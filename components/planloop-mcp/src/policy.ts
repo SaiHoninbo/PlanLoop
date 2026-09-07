@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { Minimatch } from "minimatch";
-import type { AuthoritativeGoalRepoBindingReadback, ControlAuthoritySnapshot } from "@planloop/shared-contracts";
+import type { AuthoritativeGoalRepoBindingReadback, ControlAuthoritySnapshot, EngineeringIntentBootstrapContext } from "@planloop/shared-contracts";
 import type { AppConfig } from "./config.js";
 import { loadDeviceRepoMappings } from "./deviceRepoMappings.js";
 import { computeMappingFingerprint, loadLocalRootApprovals } from "./localRootApprovals.js";
@@ -82,6 +82,8 @@ export interface PolicyContext {
   searchEngine: SearchEngine;
   authority?: ControlAuthoritySnapshot;
   authoritativeGoalReadback?: AuthoritativeGoalRepoBindingReadback;
+  /** Request-scoped Cloud PM bootstrap; never persisted into local policy state. */
+  authoritativePmBootstrap?: EngineeringIntentBootstrapContext;
   repositoryAlias?: string;
   discoveryExchange?: WorkspaceRepoDiscoveryExchange;
   projectTargets?: ProjectTargetsFileV1;
