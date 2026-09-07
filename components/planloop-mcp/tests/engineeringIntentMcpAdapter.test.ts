@@ -80,6 +80,11 @@ async function post(baseUrl: string, pathName: string, payload: Record<string, u
 }
 
 const fakeClient = {
+  readBootstrap: async (_bearer: string, requestedIntentId: string, requestedWorkspaceId: string) => {
+    assert.equal(requestedIntentId, intent.intentId);
+    assert.equal(requestedWorkspaceId, workspaceId);
+    return bootstrap;
+  },
   createIntent: async (_bearer: string, input: unknown) => { assert.ok(input); return bootstrap; },
   appendRevision: async (_bearer: string, input: unknown) => { assert.ok(input); return bootstrap; },
 };
@@ -95,23 +100,32 @@ test("PM Intent write lane is bearer-gated and remains separate from readonly /m
     const tools = (parseEvents(listed.body)[0]?.result as { tools?: Array<Record<string, unknown>> } | undefined)?.tools ?? [];
     assert.deepEqual(tools.map(tool => tool.name), ENGINEERING_INTENT_TOOL_NAMES);
     assert.ok(tools.every(tool => !(FROZEN_TOOL_NAMES as readonly string[]).includes(String(tool.name))));
-    for (const tool of tools) {
-      assert.deepEqual(tool.annotations, { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false });
-    }
+    assert.deepEqual(tools[0]?.annotations, { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
+    for (const tool of tools.slice(1)) assert.deepEqual(tool.annotations, { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false });
 
-    const created = await post(baseUrl, PM_INTENT_MCP_PATH, { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "planloop_engineering_intent_create", arguments: { organizationId, workspaceId, payload: intent, payloadDigest: engineeringIntentDigest(intent) } } });
+    const read = await post(baseUrl, PM_INTENT_MCP_PATH, { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "planloop_pm_context_get", arguments: { intentId: intent.intentId, workspaceId } } });
+    assert.equal(read.status, 200);
+    const readResult = parseEvents(read.body)[0]?.result as { structuredContent?: typeof bootstrap; isError?: boolean } | undefined;
+    assert.equal(readResult?.isError, undefined);
+    assert.equal(readResult?.structuredContent?.intent.revision, 1);
+    assert.equal(readResult?.structuredContent?.intent.state, "INTENT_DRAFT");
+    assert.equal(readResult?.structuredContent?.baton.owner, "WEB_GPT_PM");
+    assert.equal(readResult?.structuredContent?.nextAction, "CONTINUE_DRAFT");
+    assert.equal(readResult?.structuredContent?.authority.executionAuthorized, false);
+
+    const created = await post(baseUrl, PM_INTENT_MCP_PATH, { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "planloop_engineering_intent_create", arguments: { organizationId, workspaceId, payload: intent, payloadDigest: engineeringIntentDigest(intent) } } });
     assert.equal(created.status, 200);
     const createResult = parseEvents(created.body)[0]?.result as { structuredContent?: { pm_context?: typeof bootstrap }; isError?: boolean } | undefined;
     assert.equal(createResult?.isError, undefined);
     assert.equal(createResult?.structuredContent?.pm_context?.intent.id, intent.intentId);
 
-    const appended = await post(baseUrl, PM_INTENT_MCP_PATH, { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "planloop_engineering_intent_revision_append", arguments: { intentId: intent.intentId, organizationId, workspaceId, expectedCurrentRevision: 1, payload: intent, payloadDigest: engineeringIntentDigest(intent) } } });
+    const appended = await post(baseUrl, PM_INTENT_MCP_PATH, { jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "planloop_engineering_intent_revision_append", arguments: { intentId: intent.intentId, organizationId, workspaceId, expectedCurrentRevision: 1, payload: intent, payloadDigest: engineeringIntentDigest(intent) } } });
     assert.equal(appended.status, 200);
     const appendResult = parseEvents(appended.body)[0]?.result as { structuredContent?: { pm_context?: typeof bootstrap }; isError?: boolean } | undefined;
     assert.equal(appendResult?.isError, undefined);
     assert.equal(appendResult?.structuredContent?.pm_context?.authority.executionAuthorized, false);
 
-    const engineering = await post(baseUrl, "/mcp", { jsonrpc: "2.0", id: 5, method: "tools/list", params: {} }, false);
+    const engineering = await post(baseUrl, "/mcp", { jsonrpc: "2.0", id: 6, method: "tools/list", params: {} }, false);
     assert.equal(engineering.status, 200);
     const engineeringTools = (parseEvents(engineering.body)[0]?.result as { tools?: Array<Record<string, unknown>> } | undefined)?.tools ?? [];
     assert.deepEqual(engineeringTools.map(tool => tool.name).sort(), [...FROZEN_TOOL_NAMES].sort());

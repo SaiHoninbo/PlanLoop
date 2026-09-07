@@ -10,6 +10,7 @@ import { buildPmIntentWwwAuthenticate } from "./engineeringIntentOAuth.js";
 
 export const PM_INTENT_MCP_PATH = "/pm/mcp";
 export const ENGINEERING_INTENT_TOOL_NAMES = [
+  "planloop_pm_context_get",
   "planloop_engineering_intent_create",
   "planloop_engineering_intent_revision_append",
 ] as const;
@@ -19,9 +20,56 @@ export function buildEngineeringIntentToolSecuritySchemes(scopes: readonly strin
 }
 export const ENGINEERING_INTENT_TOOL_SECURITY_SCHEMES = buildEngineeringIntentToolSecuritySchemes();
 
+/**
+ * The installed MCP SDK currently drops unknown top-level tool descriptor
+ * fields during registration. Normalize the actual PM tools/list wire payload
+ * so both OAuth declarations remain visible to a host without a dependency
+ * bump. The caller supplies the request-scoped OAuth scopes used by the
+ * server registration, keeping the top-level declaration and its _meta mirror
+ * on one source of truth.
+ */
+export function normalizeEngineeringIntentToolsListWireBody(body: string, scopes: readonly string[] = ENGINEERING_INTENT_DEFAULT_OAUTH_SCOPES): string {
+  const securitySchemes = buildEngineeringIntentToolSecuritySchemes(scopes);
+  const normalize = (payload: unknown): unknown => {
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) return payload;
+    const envelope = payload as Record<string, unknown>;
+    const result = envelope.result;
+    if (!result || typeof result !== "object" || Array.isArray(result)) return payload;
+    const tools = (result as Record<string, unknown>).tools;
+    if (!Array.isArray(tools)) return payload;
+    return {
+      ...envelope,
+      result: {
+        ...(result as Record<string, unknown>),
+        tools: tools.map(tool => {
+          if (!tool || typeof tool !== "object" || Array.isArray(tool)) return tool;
+          const descriptor = tool as Record<string, unknown>;
+          const existingMeta = descriptor._meta;
+          const meta = existingMeta && typeof existingMeta === "object" && !Array.isArray(existingMeta)
+            ? existingMeta as Record<string, unknown>
+            : {};
+          return {
+            ...descriptor,
+            securitySchemes,
+            _meta: { ...meta, securitySchemes },
+          };
+        }),
+      },
+    };
+  };
+  const normalizeJson = (json: string): string => {
+    try { return JSON.stringify(normalize(JSON.parse(json))); } catch { return json; }
+  };
+  if (body.includes("data:")) {
+    return body.replace(/^data:\s*(\{.*\})\s*$/gmu, (_match, json: string) => `data: ${normalizeJson(json)}`);
+  }
+  return normalizeJson(body);
+}
+
 const uuid = z.string().uuid();
 const intentId = z.string().trim().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u);
 const digest = z.string().regex(/^[a-f0-9]{64}$/iu);
+const contextGetInput = z.object({ intentId, workspaceId: uuid }).strict();
 const createInput = z.object({ organizationId: uuid, workspaceId: uuid, payload: z.unknown(), payloadDigest: digest }).strict();
 const appendInput = z.object({ intentId, organizationId: uuid, workspaceId: uuid, expectedCurrentRevision: z.number().int().positive(), payload: z.unknown(), payloadDigest: digest }).strict();
 const output = z.object({ pm_context: z.unknown() }).strict();
@@ -50,12 +98,12 @@ function safeErrorResponse(error: unknown, context: EngineeringIntentMcpContext)
   };
 }
 
-function metadata(idempotent: boolean, scopes?: readonly string[]) {
+function metadata(readOnly: boolean, idempotent: boolean, scopes?: readonly string[]) {
   const securitySchemes = buildEngineeringIntentToolSecuritySchemes(scopes);
   return {
     securitySchemes,
     annotations: {
-      readOnlyHint: false,
+      readOnlyHint: readOnly,
       destructiveHint: false,
       idempotentHint: idempotent,
       openWorldHint: false,
@@ -67,11 +115,24 @@ function metadata(idempotent: boolean, scopes?: readonly string[]) {
 }
 
 export function registerEngineeringIntentTools(server: McpServer, context: EngineeringIntentMcpContext): void {
+  server.registerTool("planloop_pm_context_get", {
+    description: "Read the Cloud-authoritative Engineering Intent PM bootstrap for a workspace. This is a read-only projection for Web GPT PM session resume and write acknowledgement reconciliation; it does not authorize Goal execution.",
+    inputSchema: contextGetInput,
+    ...metadata(true, true, context.oauthScopes),
+  }, async ({ intentId, workspaceId }) => {
+    try {
+      const bootstrap = await requireClient(context).readBootstrap(context.bearer, intentId, workspaceId);
+      return { structuredContent: bootstrap as unknown as Record<string, unknown>, content: [{ type: "text", text: "Cloud-authoritative PM context read." }] };
+    } catch (error) {
+      return safeErrorResponse(error, context);
+    }
+  });
+
   server.registerTool("planloop_engineering_intent_create", {
     description: "Create a typed Engineering Intent revision 1 in PlanLoop Cloud. Cloud validates tenant membership, canonical payload digest, lifecycle state, and returns authoritative PM context; this does not authorize Goal execution.",
     inputSchema: createInput,
     outputSchema: output,
-    ...metadata(false, context.oauthScopes),
+    ...metadata(false, false, context.oauthScopes),
   }, async ({ organizationId, workspaceId, payload, payloadDigest }) => {
     try {
       const request: EngineeringIntentCreateRequest = { organizationId, workspaceId, payload, payloadDigest };
@@ -85,7 +146,7 @@ export function registerEngineeringIntentTools(server: McpServer, context: Engin
     description: "Append one complete typed Engineering Intent revision using expectedCurrentRevision. Cloud performs optimistic concurrency, canonical digest, lifecycle validation, immutable history, audit evidence, and authoritative PM readback; this does not authorize Goal execution.",
     inputSchema: appendInput,
     outputSchema: output,
-    ...metadata(false, context.oauthScopes),
+    ...metadata(false, false, context.oauthScopes),
   }, async ({ intentId, organizationId, workspaceId, expectedCurrentRevision, payload, payloadDigest }) => {
     try {
       const request: EngineeringIntentRevisionAppendRequest = { intentId, organizationId, workspaceId, expectedCurrentRevision, payload, payloadDigest };

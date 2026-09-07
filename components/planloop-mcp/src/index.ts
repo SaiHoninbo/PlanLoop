@@ -50,7 +50,7 @@ import { registerGenesisAdmissionIntentTool } from "./tools/genesisAdmissionInte
 import { buildProjectsMcpServer, parseProjectsBearer, PROJECTS_MCP_PATH } from "./projects/projectsMcp.js";
 import { ProjectsCloudClient, ProjectsCloudError } from "./projects/projectsCloudClient.js";
 import { EngineeringIntentCloudClient, EngineeringIntentCloudError } from "./pm/engineeringIntentCloudClient.js";
-import { buildEngineeringIntentMcpServer, parseEngineeringIntentBearer, PM_INTENT_MCP_PATH } from "./pm/engineeringIntentMcp.js";
+import { buildEngineeringIntentMcpServer, normalizeEngineeringIntentToolsListWireBody, parseEngineeringIntentBearer, PM_INTENT_MCP_PATH } from "./pm/engineeringIntentMcp.js";
 import {
   buildPmIntentResourceMetadata,
   buildPmIntentResourceMetadataUri,
@@ -193,6 +193,47 @@ function resolveTransportRepositoryAlias(body: unknown, header: string | string[
     throw new ControlledAuthorityError("REPOSITORY_ALIAS_MISMATCH", "Repository alias header and tool argument do not match.", 400);
   }
   return bodyAlias ?? headerAlias;
+}
+
+async function handleEngineeringIntentToolsListRequest(
+  req: Request,
+  res: Response,
+  oauthScopes: readonly string[] | undefined,
+  run: () => Promise<void>,
+): Promise<void> {
+  if (!req.body || typeof req.body !== "object" || (req.body as { method?: unknown }).method !== "tools/list") {
+    await run();
+    return;
+  }
+  const originalWrite = res.write.bind(res);
+  const originalEnd = res.end.bind(res);
+  const originalWriteHead = res.writeHead.bind(res);
+  const chunks: Buffer[] = [];
+  const capture = (chunk: unknown): void => {
+    if (chunk === undefined || chunk === null) return;
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as string | Uint8Array));
+  };
+  res.write = ((chunk: unknown) => { capture(chunk); return true; }) as typeof res.write;
+  res.writeHead = ((statusCode: number, ...args: unknown[]) => {
+    res.removeHeader("content-length");
+    const sanitized = args.map(argument => {
+      if (!argument || typeof argument !== "object" || Array.isArray(argument)) return argument;
+      const headers = { ...(argument as Record<string, unknown>) };
+      for (const key of Object.keys(headers)) if (key.toLowerCase() === "content-length") delete headers[key];
+      return headers;
+    });
+    return originalWriteHead(statusCode, ...sanitized as [any]);
+  }) as typeof res.writeHead;
+  res.end = ((chunk?: unknown) => {
+    capture(chunk);
+    res.write = originalWrite as typeof res.write;
+    res.end = originalEnd as typeof res.end;
+    res.writeHead = originalWriteHead as typeof res.writeHead;
+    const raw = Buffer.concat(chunks).toString("utf8");
+    const normalized = normalizeEngineeringIntentToolsListWireBody(raw, oauthScopes);
+    return originalEnd(Buffer.from(normalized, "utf8"));
+  }) as typeof res.end;
+  await run();
 }
 
 function escapeHtml(value: string): string {
@@ -742,7 +783,7 @@ export function createReadonlyApp(
       const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
       res.on("close", () => { void transport.close(); void server.close(); });
       await server.connect(transport);
-      await transport.handleRequest(req, res, req.body);
+      await handleEngineeringIntentToolsListRequest(req, res, engineeringIntentMcpOAuth?.oauthScopes, async () => await transport.handleRequest(req, res, req.body));
     } catch (error) {
       if (res.headersSent) return;
       if (error instanceof EngineeringIntentCloudError && error.code === "AUTH_REQUIRED" && pmResourceMetadataUri) {

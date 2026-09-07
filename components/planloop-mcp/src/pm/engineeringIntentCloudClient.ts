@@ -181,7 +181,9 @@ export class EngineeringIntentCloudClient {
     }
   }
 
-  private async readBootstrap(bearer: string, intentId: string, workspaceId: string): Promise<EngineeringIntentBootstrapContext> {
+  async readBootstrap(bearer: string, intentId: string, workspaceId: string): Promise<EngineeringIntentBootstrapContext> {
+    validateIntentId(intentId);
+    validateUuid(workspaceId, "workspaceId");
     const query = new URLSearchParams({ intentId, workspaceId });
     const payload = await this.request(bearer, `/v1/pm/bootstrap?${query.toString()}`, { method: "GET" });
     try {

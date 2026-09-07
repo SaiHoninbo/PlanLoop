@@ -48,3 +48,26 @@ test("Engineering Intent Cloud client rejects a client-side digest mismatch befo
   );
   assert.equal(calls, 0);
 });
+
+test("Engineering Intent Cloud client exposes the authoritative bootstrap read with bearer and bounded identifiers", async () => {
+  const calls: Array<{ url: string; method: string; authorization: string | null }> = [];
+  const client = new EngineeringIntentCloudClient({ baseUrl: "https://cloud.example", fetchImpl: async (url, init) => {
+    calls.push({ url: String(url), method: String(init?.method), authorization: new Headers(init?.headers).get("authorization") });
+    return jsonResponse(bootstrap);
+  } });
+  const result = await client.readBootstrap("Bearer human-token", intent.intentId, workspaceId);
+  assert.equal(result.intent.id, intent.intentId);
+  assert.deepEqual(calls, [{
+    url: `https://cloud.example/v1/pm/bootstrap?intentId=${encodeURIComponent(intent.intentId)}&workspaceId=${workspaceId}`,
+    method: "GET",
+    authorization: "Bearer human-token",
+  }]);
+});
+
+test("Engineering Intent Cloud client fails closed when the authoritative bootstrap is malformed", async () => {
+  const client = new EngineeringIntentCloudClient({ baseUrl: "https://cloud.example", fetchImpl: async () => jsonResponse({ ...bootstrap, authority: { executionAuthorized: true } }) });
+  await assert.rejects(
+    () => client.readBootstrap("Bearer human-token", intent.intentId, workspaceId),
+    (error: unknown) => error instanceof EngineeringIntentCloudError && error.code === "CLOUD_RESPONSE_INVALID",
+  );
+});
