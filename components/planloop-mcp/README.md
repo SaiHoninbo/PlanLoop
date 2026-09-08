@@ -52,6 +52,23 @@ by this script. For compatibility with the old exit input, `13` also exits. When
 the legacy mapping is empty on first use, option `1` prompts for a repo path and
 alias before starting the runtime.
 
+To put a local bearer guard in front of 8787, explicitly set
+`MCP_LOCAL_AUTH_REQUIRED=true` before starting the Root Manager. The launcher
+creates an owner-only (`0600`) random token at
+`.mcp-runtime/mcp-local-auth-token`; every route except the minimal `/health`
+liveness response then requires `Authorization: Bearer <token>`. An existing
+owner-only regular file can be selected with
+`MCP_LOCAL_AUTH_TOKEN_FILE=/absolute/path/to/token`. The token is never written
+to logs, status payloads, the repository, or Cloud authority. This protects the
+temporary 8787 lane only; it is not OAuth and is separate from managed 8888.
+Once the default token file exists, ordinary Root Manager restarts reuse it even
+without repeating the environment flag, so a forgotten flag cannot silently
+downgrade 8787 to an unauthenticated process.
+The current OpenLoop connector has no bearer/OAuth configuration, so enabling
+this guard makes its public requests return `401 LOCAL_AUTH_REQUIRED` until the
+connector authorization is wired. Do not use the Cloudflare tunnel token as
+the local bearer token.
+
 The formal Desktop flow first materializes a private, non-secret runtime
 descriptor, device mapping, and local approval ledger, then starts the managed
 server on local port `8788` once the ACTIVE authority readiness callback fires.

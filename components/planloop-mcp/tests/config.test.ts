@@ -1,5 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { isDangerousRootCandidate, parseConfig } from "../src/config.js";
 
 test("parseConfig assigns the default single active profile", () => {
@@ -124,4 +127,30 @@ test("parseConfig accepts an explicit local root approvals file", () => {
   ]);
 
   assert.equal(config.localRootApprovalsFile, "/tmp/local-root-approvals.json");
+});
+
+test("parseConfig accepts an owner-only 8787 local auth token file", async () => {
+  const parent = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-local-auth-"));
+  const tokenFile = path.join(parent, "token");
+  const token = "a".repeat(48);
+  await fs.writeFile(tokenFile, `${token}\n`, { encoding: "utf8", mode: 0o600 });
+  try {
+    assert.throws(
+      () => parseConfig(["--local-auth-token-file"]),
+      /Missing value for --local-auth-token-file/,
+    );
+    const config = parseConfig(["--local-auth-token-file", tokenFile]);
+    assert.equal(config.localAuthToken, token);
+    assert.throws(
+      () => parseConfig(["--port", "8888", "--local-auth-token-file", tokenFile]),
+      /only valid on port 8787/,
+    );
+    await fs.chmod(tokenFile, 0o644);
+    assert.throws(
+      () => parseConfig(["--local-auth-token-file", tokenFile]),
+      /must be owner-only/,
+    );
+  } finally {
+    await fs.rm(parent, { recursive: true, force: true });
+  }
 });

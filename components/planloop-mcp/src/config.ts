@@ -1,6 +1,11 @@
 import os from "node:os";
 import path from "node:path";
 import fs from "node:fs";
+import {
+  LOCAL_AUTH_TOKEN_ENV,
+  LOCAL_AUTH_TOKEN_FILE_ENV,
+  validateLocalAuthToken,
+} from "./localAuth.js";
 
 export interface AppConfig {
   profileName: string;
@@ -28,6 +33,11 @@ export interface AppConfig {
   maxStructuredContentBytes: number;
   controlledMode: boolean;
   accessExchangeMode: boolean;
+  /**
+   * Optional shared-secret guard for the temporary 8787 mcp-local lane.
+   * This is intentionally not part of the managed 8888 authority model.
+   */
+  localAuthToken?: string;
   endpointIdentity?: string;
   controlPlaneUrl?: string;
   controlPlaneTimeoutMs: number;
@@ -208,6 +218,46 @@ function parseAbsoluteLocalJsonPath(
   return expanded;
 }
 
+function parseLocalAuthTokenFile(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  const expanded = expandHome(raw.trim());
+  if (!path.isAbsolute(expanded)) {
+    throw new Error(`${LOCAL_AUTH_TOKEN_FILE_ENV} must be an absolute local path.`);
+  }
+
+  let stats: fs.Stats;
+  try {
+    stats = fs.lstatSync(expanded);
+  } catch {
+    throw new Error(`${LOCAL_AUTH_TOKEN_FILE_ENV} does not exist: ${expanded}`);
+  }
+  if (!stats.isFile()) {
+    throw new Error(`${LOCAL_AUTH_TOKEN_FILE_ENV} must point to a regular file.`);
+  }
+  // A token file must not be readable by group/other users.  Reject rather
+  // than silently chmod an existing file so launch configuration stays
+  // explicit and fail-closed.
+  if ((stats.mode & 0o077) !== 0) {
+    throw new Error(`${LOCAL_AUTH_TOKEN_FILE_ENV} must be owner-only (chmod 600 or stricter).`);
+  }
+
+  let content: string;
+  try {
+    content = fs.readFileSync(expanded, "utf8");
+  } catch {
+    throw new Error(`${LOCAL_AUTH_TOKEN_FILE_ENV} could not be read: ${expanded}`);
+  }
+  return validateLocalAuthToken(content, LOCAL_AUTH_TOKEN_FILE_ENV);
+}
+
+function parseLocalAuthToken(rawToken: string | undefined, rawTokenFile: string | undefined): string | undefined {
+  if (rawToken && rawTokenFile) {
+    throw new Error(`Set only one of ${LOCAL_AUTH_TOKEN_ENV} or ${LOCAL_AUTH_TOKEN_FILE_ENV}.`);
+  }
+  if (rawToken) return validateLocalAuthToken(rawToken);
+  return parseLocalAuthTokenFile(rawTokenFile);
+}
+
 export function isDangerousRootCandidate(rootPath: string): boolean {
   const normalized = path.resolve(rootPath);
   const home = path.resolve(os.homedir());
@@ -255,6 +305,10 @@ export function parseConfig(argv: string[]): AppConfig {
   let allowPublicBind = false;
   let controlledMode = process.env.MCP_CONTROLLED_MODE === "true";
   let accessExchangeMode = process.env.MCP_ACCESS_EXCHANGE_MODE === "true";
+  let localAuthToken = parseLocalAuthToken(
+    process.env[LOCAL_AUTH_TOKEN_ENV],
+    process.env[LOCAL_AUTH_TOKEN_FILE_ENV],
+  );
   let endpointIdentity = process.env.MCP_ENDPOINT_IDENTITY?.trim() || undefined;
   let controlPlaneUrl = parseControlPlaneUrl(process.env.MCP_CONTROL_PLANE_URL);
   const controlPlaneTimeoutMs = parseControlPlaneTimeout(process.env.MCP_CONTROL_PLANE_TIMEOUT_MS);
@@ -314,6 +368,13 @@ export function parseConfig(argv: string[]): AppConfig {
       case "--cloudflare-access-exchange":
         accessExchangeMode = true;
         break;
+      case "--local-auth-token-file":
+        if (!argv[index + 1]?.trim()) {
+          throw new Error("Missing value for --local-auth-token-file.");
+        }
+        localAuthToken = parseLocalAuthToken(undefined, argv[index + 1]);
+        index += 1;
+        break;
       case "--endpoint-identity":
         endpointIdentity = (argv[index + 1] ?? "").trim();
         index += 1;
@@ -357,6 +418,12 @@ export function parseConfig(argv: string[]): AppConfig {
 
   if (controlledMode && !controlPlaneUrl) {
     throw new Error("Controlled mode requires --control-plane-url or MCP_CONTROL_PLANE_URL.");
+  }
+
+  if (localAuthToken && port !== LEGACY_LOCAL_PORT) {
+    throw new Error(
+      `Local mcp-local authentication is only valid on port ${LEGACY_LOCAL_PORT}; managed authority belongs on port ${MANAGED_RUNTIME_PORT}.`,
+    );
   }
 
   const expandedRoot = expandHome(root);
@@ -419,6 +486,7 @@ export function parseConfig(argv: string[]): AppConfig {
     maxStructuredContentBytes: 64 * 1024,
     controlledMode,
     accessExchangeMode,
+    localAuthToken,
     endpointIdentity,
     controlPlaneUrl,
     controlPlaneTimeoutMs,

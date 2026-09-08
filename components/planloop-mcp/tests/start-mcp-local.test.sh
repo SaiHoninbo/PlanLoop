@@ -29,7 +29,7 @@ if [[ -n "${MCP_ACCESS_EXCHANGE_MODE:-}" || -n "${MCP_CONTROLLED_MODE:-}" || -n 
   exit 42
 fi
 
-printf 'PORT=%s\nHOST=%s\nALLOWED_HOSTS=%s\nMCP_ROOTS_FILE=%s\n' "$PORT" "$HOST" "$ALLOWED_HOSTS" "$MCP_ROOTS_FILE" > "$MCP_LOCAL_CAPTURE"
+printf 'PORT=%s\nHOST=%s\nALLOWED_HOSTS=%s\nMCP_ROOTS_FILE=%s\nMCP_LOCAL_AUTH_TOKEN_FILE=%s\n' "$PORT" "$HOST" "$ALLOWED_HOSTS" "$MCP_ROOTS_FILE" "${MCP_LOCAL_AUTH_TOKEN_FILE:-}" > "$MCP_LOCAL_CAPTURE"
 EOF
 chmod +x "$COMPONENT_ROOT/scripts/start-mcp-local.sh" "$COMPONENT_ROOT/scripts/start-multi-root-from-file.sh"
 
@@ -63,6 +63,31 @@ if grep -Fxq 'HOST=mcp.foodiebro.tech' "$CAPTURE_FILE"; then
   exit 1
 fi
 grep -Fxq "MCP_ROOTS_FILE=$CONFIG_FILE" "$CAPTURE_FILE"
+grep -Fxq 'MCP_LOCAL_AUTH_TOKEN_FILE=' "$CAPTURE_FILE"
+
+AUTH_FILE="$TEMP_ROOT/mcp-local-auth-token"
+printf '%s\n' 'abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKL' > "$AUTH_FILE"
+chmod 600 "$AUTH_FILE"
+PATH="$BIN_DIR:/usr/bin:/bin" \
+  MCP_ROOTS_FILE="$CONFIG_FILE" \
+  MCP_LOCAL_CAPTURE="$CAPTURE_FILE" \
+  MCP_LOCAL_AUTH_TOKEN_FILE="$AUTH_FILE" \
+  PLANLOOP_MCP_LOCAL_START_TUNNEL=false \
+  bash "$COMPONENT_ROOT/scripts/start-mcp-local.sh" >/dev/null
+grep -Fxq "MCP_LOCAL_AUTH_TOKEN_FILE=$AUTH_FILE" "$CAPTURE_FILE"
+
+# A normal menu restart must retain the secure mode once the default runtime
+# token exists, even when the caller does not repeat the enable flag.
+mkdir -p "$COMPONENT_ROOT/.mcp-runtime"
+DEFAULT_AUTH_FILE="$COMPONENT_ROOT/.mcp-runtime/mcp-local-auth-token"
+printf '%s\n' 'abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKL' > "$DEFAULT_AUTH_FILE"
+chmod 600 "$DEFAULT_AUTH_FILE"
+PATH="$BIN_DIR:/usr/bin:/bin" \
+  MCP_ROOTS_FILE="$CONFIG_FILE" \
+  MCP_LOCAL_CAPTURE="$CAPTURE_FILE" \
+  PLANLOOP_MCP_LOCAL_START_TUNNEL=false \
+  bash "$COMPONENT_ROOT/scripts/start-mcp-local.sh" >/dev/null
+grep -Fxq "MCP_LOCAL_AUTH_TOKEN_FILE=$DEFAULT_AUTH_FILE" "$CAPTURE_FILE"
 
 if PATH="$BIN_DIR:/usr/bin:/bin" \
   PORT=8787 \

@@ -75,6 +75,7 @@ import {
   FROZEN_TOOL_NAMES,
   type ToolSurfaceStatusReadback,
 } from "./toolSurface.js";
+import { localAuthTokenMatches } from "./localAuth.js";
 
 const LOCALHOST_CONSOLE_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
 const REPOSITORY_ALIAS_HEADER = "x-planloop-repository-alias";
@@ -681,6 +682,26 @@ export function createReadonlyApp(
   const allowedHosts = [...new Set([...localhostHosts, ...config.allowedHosts])];
   const app = createMcpExpressApp({ host: config.host, allowedHosts });
   const traceChannel = dependencies.traceChannel ?? createMcpTraceChannel();
+
+  // mcp-local is intentionally a separate security lane from the managed
+  // 8888 access-exchange runtime.  When explicitly configured, protect every
+  // route except the deliberately minimal liveness check.  Do not accept a
+  // loopback bypass here: a Cloudflare tunnel process also connects through
+  // loopback, so a source-address exception would defeat the guard.
+  if (config.port === LEGACY_LOCAL_PORT && config.localAuthToken) {
+    app.use((req: Request, res: Response, next) => {
+      if (req.path === "/health") {
+        next();
+        return;
+      }
+      if (!localAuthTokenMatches(req.headers, config.localAuthToken!)) {
+        res.setHeader("www-authenticate", 'Bearer realm="mcp-local"');
+        res.status(401).json({ error: "LOCAL_AUTH_REQUIRED" });
+        return;
+      }
+      next();
+    });
+  }
 
   // Stateless carrier page for the explicit Desktop Genesis handoff.  This is
   // a GET-only presentation route; it does not grant authority or mutate MCP,

@@ -50,6 +50,20 @@ token 所屬 tunnel identity 仍由 Cloudflare 設定決定，`.command` 不會�
 首次使用若 legacy mapping 是空的，選項 `1` 會在互動式 Terminal 先提示輸入 repo
 path 與 alias，再啟動 runtime。
 
+若要先替 8787 加上本地 bearer guard，可在啟動 Root Manager 前明確設定
+`MCP_LOCAL_AUTH_REQUIRED=true`。啟動器會在 `.mcp-runtime/mcp-local-auth-token`
+建立一個 owner-only（`0600`）的隨機 token；除 `/health` 的最小 liveness response
+外，`/mcp`、`/status`、console 與其他 route 都必須帶
+`Authorization: Bearer <token>`。也可以直接指定
+`MCP_LOCAL_AUTH_TOKEN_FILE=/absolute/path/to/token`，但該檔案必須是一般檔案且
+權限為 owner-only。Token 不會寫入 log、status payload、repo 或 Cloud authority。
+預設 token file 一旦存在，之後不帶環境變數的一般 Root Manager 重啟也會自動沿用，
+避免因忘記旗標而把 8787 降回未保護狀態。
+這是 8787 temporary lane 的防護，不是 8888 managed authority，也不等於 OAuth。
+目前沒有 bearer/OAuth 設定的 OpenLoop connector 在啟用後會收到 `401
+LOCAL_AUTH_REQUIRED`，需先完成 connector 的授權接線再使用 public tunnel；不要把
+Cloudflare tunnel token 當成本地 bearer token。
+
 Desktop 正式流程則先 materialize 私有且不含 secret 的 runtime descriptor、device
 mapping 與 local approval ledger；Root Manager（若手動執行）驗證這些檔案後，
 啟動本機 `8788` managed server（收到 ACTIVE authority 後由 Desktop readiness

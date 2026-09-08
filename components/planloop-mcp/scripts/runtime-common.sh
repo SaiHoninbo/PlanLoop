@@ -170,6 +170,12 @@ submit_mcp_server_job() {
   if [[ -n "${MCP_PROJECT_TARGETS_FILE:-}" ]]; then
     launch_env+=("MCP_PROJECT_TARGETS_FILE=$MCP_PROJECT_TARGETS_FILE")
   fi
+  # Optional 8787 mcp-local bearer guard.  Pass only the owner-readable token
+  # file path; the secret itself is read by the Node process and is never put
+  # in launch arguments, logs, or status payloads.
+  if [[ -n "${MCP_LOCAL_AUTH_TOKEN_FILE:-}" ]]; then
+    launch_env+=("MCP_LOCAL_AUTH_TOKEN_FILE=$MCP_LOCAL_AUTH_TOKEN_FILE")
+  fi
 
   submit_launchctl_job \
     "$label" \

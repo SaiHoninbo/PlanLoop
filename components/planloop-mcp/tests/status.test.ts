@@ -555,6 +555,47 @@ test("http app exposes compatible /health and extended /status endpoints", async
   });
 });
 
+test("configured 8787 local auth protects every route except minimal health", async () => {
+  await withPolicyContext([], async ({ policyContext }) => {
+    const token = "b".repeat(48);
+    policyContext.config.localAuthToken = token;
+    const app = createReadonlyApp(policyContext);
+    const server = await new Promise<import("node:http").Server>(resolve => {
+      const httpServer = app.listen(0, "127.0.0.1", () => resolve(httpServer));
+    });
+
+    try {
+      const address = server.address();
+      assert.ok(address && typeof address !== "string");
+      const baseUrl = `http://127.0.0.1:${address.port}`;
+
+      assert.equal((await fetch(`${baseUrl}/health`)).status, 200);
+
+      const unauthenticated = await fetch(`${baseUrl}/status`);
+      assert.equal(unauthenticated.status, 401);
+      assert.equal(unauthenticated.headers.get("www-authenticate"), 'Bearer realm="mcp-local"');
+      assert.deepEqual(await unauthenticated.json(), { error: "LOCAL_AUTH_REQUIRED" });
+
+      const wrongToken = await fetch(`${baseUrl}/status`, {
+        headers: { authorization: `Bearer ${"c".repeat(48)}` },
+      });
+      assert.equal(wrongToken.status, 401);
+
+      const authenticated = await fetch(`${baseUrl}/status`, {
+        headers: { authorization: `Bearer ${token}` },
+      });
+      assert.equal(authenticated.status, 200);
+      const authenticatedPayload = await authenticated.json() as Record<string, unknown>;
+      assert.equal(JSON.stringify(authenticatedPayload).includes(token), false);
+
+      const rootRoute = await fetch(`${baseUrl}/`);
+      assert.equal(rootRoute.status, 401);
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  });
+});
+
 test("console displays safe device repo mapping summary without expanding /status", async () => {
   await withPolicyContext(["--allowed-host", "console.example.test"], async ({ policyContext, rootPath }) => {
     const mappingRepoPath = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-mapping-repo-"));
