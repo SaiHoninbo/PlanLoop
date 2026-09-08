@@ -13,13 +13,15 @@ if grep -Fq 'scripts/start-mcp-local.sh' "$ENTRY"; then
 fi
 
 grep -Fq '1. 啟動 mcp-local temporary local readonly (8787)' "$MENU"
+grep -Fq '啟動前會檢查已刪除 repo，逐筆詢問是否移除 local mapping' "$MENU"
 grep -Fq '4. 顯示 mcp-local repo 清單' "$MENU"
 grep -Fq '5. 新增 mcp-local repo（手動輸入）' "$MENU"
 grep -Fq '6. 新增 mcp-local repo（剪貼簿路徑）' "$MENU"
 grep -Fq '7. 移除 mcp-local repo' "$MENU"
 grep -Fq '8. 編輯 mcp-roots.conf' "$MENU"
 grep -Fq '9. 清空 mcp-local repo 清單' "$MENU"
-grep -Fq 'D1. 啟動 Desktop managed MCP server（server-only / local 8788）' "$MENU"
+grep -Fq '10. 修改 mcp-local repo alias' "$MENU"
+grep -Fq 'D1. 啟動 Desktop managed MCP server（server-only / local 8888）' "$MENU"
 grep -Fq 'manage-mcp-roots.sh' "$MENU"
 grep -Fq '請先選 1 啟動' "$MENU"
 if grep -Fq '請先選 L1 啟動' "$MENU"; then
@@ -29,11 +31,11 @@ fi
 
 MENU_OUTPUT="$(printf '13\n' | bash "$MENU" 2>&1 || true)"
 grep -Fq 'mcp-local：127.0.0.1:8787' <<<"$MENU_OUTPUT"
-grep -Fq 'Desktop managed：127.0.0.1:8788' <<<"$MENU_OUTPUT"
+grep -Fq 'Desktop managed：127.0.0.1:8888' <<<"$MENU_OUTPUT"
 grep -Fq '1. 啟動 mcp-local temporary local readonly (8787)' <<<"$MENU_OUTPUT"
-grep -Fq 'D1. 啟動 Desktop managed MCP server（server-only / local 8788）' <<<"$MENU_OUTPUT"
+grep -Fq 'D1. 啟動 Desktop managed MCP server（server-only / local 8888）' <<<"$MENU_OUTPUT"
 grep -Fq 'D13. 離開' <<<"$MENU_OUTPUT"
-grep -Fq '請選擇 [1-9 / D1-D13]' "$MENU"
+grep -Fq '請選擇 [1-10 / D1-D13]' "$MENU"
 
 OVERRIDE_OUTPUT="$(printf '2\n\n13\n' | LEGACY_LOCAL_PORT=9999 bash "$MENU" 2>&1 || true)"
 if grep -Fq '127.0.0.1:9999' <<<"$OVERRIDE_OUTPUT"; then
@@ -64,13 +66,69 @@ LOCAL_CONFIG="$LOCAL_TEST_ROOT/mcp-roots.conf"
 LOCAL_OUTPUT="$LOCAL_TEST_ROOT/menu-output.txt"
 mkdir -p "$LOCAL_REPO/src"
 printf '%s\n' '{"name":"legacy-fixture"}' >"$LOCAL_REPO/package.json"
-printf '5\n%s\nlegacy\n\n4\n\n7\n1\n\n13\n' "$LOCAL_REPO" |
+printf '5\n%s\nlegacy\n\n10\n1\nrenamed\n\n4\n\n7\nrenamed\n1\n\n13\n' "$LOCAL_REPO" |
   MCP_ROOTS_FILE="$LOCAL_CONFIG" bash "$MENU" >"$LOCAL_OUTPUT" 2>&1
 grep -Fq "已加入：legacy -> $LOCAL_REPO" "$LOCAL_OUTPUT"
-grep -Fq "1. legacy -> $LOCAL_REPO" "$LOCAL_OUTPUT"
-grep -Fq '已刪除 legacy local compatibility 設定：legacy' "$LOCAL_OUTPUT"
+grep -Fq '已修改 alias：legacy -> renamed' "$LOCAL_OUTPUT"
+grep -Fq "1. renamed -> $LOCAL_REPO" "$LOCAL_OUTPUT"
+grep -Fq '已刪除 legacy local compatibility 設定：renamed' "$LOCAL_OUTPUT"
 if [[ -f "$LOCAL_CONFIG" ]] && grep -Ev '^[[:space:]]*(#|$)' "$LOCAL_CONFIG" | grep -q .; then
   echo "local menu add/remove flow must leave the mapping empty after removal." >&2
+  exit 1
+fi
+
+# Non-ASCII aliases and basenames must not abort add. The persisted protocol
+# remains ASCII-only, so the interactive flow should materialize a deterministic
+# repo_<digest> fallback instead of returning an empty alias.
+UNICODE_ROOT="$LOCAL_TEST_ROOT/測試報告"
+UNICODE_CONFIG="$LOCAL_TEST_ROOT/unicode-roots.conf"
+UNICODE_OUTPUT="$LOCAL_TEST_ROOT/unicode-output.txt"
+mkdir -p "$UNICODE_ROOT"
+printf '%s\n' '{"name":"unicode-fixture"}' >"$UNICODE_ROOT/package.json"
+printf '5\n%s\n點了沒主程式平板測試報告\n\n13\n' "$UNICODE_ROOT" |
+  MCP_ROOTS_FILE="$UNICODE_CONFIG" bash "$MENU" >"$UNICODE_OUTPUT" 2>&1
+grep -Eq '輸入 alias 含有不支援字元，已自動產生 ASCII alias：repo_[0-9a-f]{10}' "$UNICODE_OUTPUT"
+grep -Eq '^repo_[0-9a-f]{10}=' "$UNICODE_CONFIG"
+
+UNICODE_BASENAME_CONFIG="$LOCAL_TEST_ROOT/unicode-basename-roots.conf"
+UNICODE_BASENAME_OUTPUT="$LOCAL_TEST_ROOT/unicode-basename-output.txt"
+printf '5\n%s\n\n\n13\n' "$UNICODE_ROOT" |
+  MCP_ROOTS_FILE="$UNICODE_BASENAME_CONFIG" bash "$MENU" >"$UNICODE_BASENAME_OUTPUT" 2>&1
+grep -Eq '資料夾名稱含有不支援字元，已自動產生 ASCII alias：repo_[0-9a-f]{10}' "$UNICODE_BASENAME_OUTPUT"
+grep -Eq '^repo_[0-9a-f]{10}=' "$UNICODE_BASENAME_CONFIG"
+
+# Option 1 must detect deleted local repo paths before startup and ask whether
+# to remove only the stale mapping. Declining keeps the mapping and blocks
+# startup; accepting removes the mapping atomically and allows startup.
+STALE_CONFIG="$LOCAL_TEST_ROOT/stale-start-roots.conf"
+STALE_MISSING="$LOCAL_TEST_ROOT/deleted-repo"
+STALE_LIVE="$LOCAL_TEST_ROOT/live-repo"
+mkdir -p "$STALE_LIVE"
+printf 'deleted=%s\nlive=%s\n' "$STALE_MISSING" "$STALE_LIVE" >"$STALE_CONFIG"
+
+STALE_DECLINE_OUTPUT="$(printf 'n\n' |
+  MCP_ROOTS_FILE="$STALE_CONFIG" MCP_ROOT_ENTRY_MENU_SOURCE_ONLY=1 \
+  bash -c 'source "$1"; start_local_runtime() { echo LOCAL_STARTED; }; start_local' bash "$MENU" 2>&1 || true)"
+grep -Fq '偵測到以下 local repo 路徑已不存在' <<<"$STALE_DECLINE_OUTPUT"
+grep -Fq '仍有 1 筆不存在的 local mapping' <<<"$STALE_DECLINE_OUTPUT"
+if grep -Fq 'LOCAL_STARTED' <<<"$STALE_DECLINE_OUTPUT"; then
+  echo "declining stale repo cleanup must block option 1 startup." >&2
+  exit 1
+fi
+grep -Fq "deleted=$STALE_MISSING" "$STALE_CONFIG"
+
+STALE_ACCEPT_OUTPUT="$(printf '是\n' |
+  MCP_ROOTS_FILE="$STALE_CONFIG" MCP_ROOT_ENTRY_MENU_SOURCE_ONLY=1 \
+  bash -c 'source "$1"; start_local_runtime() { echo LOCAL_STARTED; }; start_local' bash "$MENU" 2>&1)"
+grep -Fq '已移除 1 筆不存在的 local mapping；準備啟動 8787。' <<<"$STALE_ACCEPT_OUTPUT"
+grep -Fq 'LOCAL_STARTED' <<<"$STALE_ACCEPT_OUTPUT"
+if grep -Fq "deleted=$STALE_MISSING" "$STALE_CONFIG"; then
+  echo "accepting stale repo cleanup must remove the mapping." >&2
+  exit 1
+fi
+grep -Fq "live=$STALE_LIVE" "$STALE_CONFIG"
+if [[ ! -d "$STALE_LIVE" ]]; then
+  echo "stale repo cleanup must not remove the live repo directory." >&2
   exit 1
 fi
 

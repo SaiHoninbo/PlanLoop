@@ -106,6 +106,19 @@ next_available_alias() {
   printf '%s\n' "$candidate"
 }
 
+fallback_alias_for_value() {
+  local seed="$1"
+  local digest
+
+  if command -v shasum >/dev/null 2>&1; then
+    digest="$(printf '%s' "$seed" | shasum -a 256 | awk '{print substr($1, 1, 10)}')"
+  else
+    digest="$(printf '%s' "$seed" | cksum | awk '{print $1}')"
+  fi
+
+  printf 'repo_%s\n' "$digest"
+}
+
 ensure_runtime_dir() {
   mkdir -p "$RUNTIME_DIR"
 }
@@ -205,14 +218,18 @@ collect_alias_for_path() {
 
   if [[ -z "$alias_input" ]]; then
     alias_name="$(normalize_alias "$(basename "$repo_path")")"
+    if [[ -z "$alias_name" ]]; then
+      alias_name="$(fallback_alias_for_value "$repo_path")"
+      echo "資料夾名稱含有不支援字元，已自動產生 ASCII alias：$alias_name"
+    fi
     alias_name="$(next_available_alias "$alias_name")"
   else
     alias_name="$(normalize_alias "$alias_input")"
-  fi
-
-  if [[ -z "$alias_name" ]]; then
-    echo "Alias 正規化後為空，請重新命名。"
-    return 1
+    if [[ -z "$alias_name" ]]; then
+      alias_name="$(fallback_alias_for_value "${repo_path}|${alias_input}")"
+      echo "輸入 alias 含有不支援字元，已自動產生 ASCII alias：$alias_name"
+      alias_name="$(next_available_alias "$alias_name")"
+    fi
   fi
 
   append_repo_mapping "$alias_name" "$repo_path"
@@ -321,7 +338,81 @@ remove_repo() {
 
   local node_bin
   node_bin="$(find_node_bin)"
+  remove_repo_alias "$alias_name" "$node_bin"
+}
+
+remove_repo_alias() {
+  local alias_name="$1"
+  local node_bin="${2:-}"
+
+  if [[ -z "$alias_name" ]]; then
+    echo "沒有提供要刪除的 alias。" >&2
+    return 1
+  fi
+
+  if [[ -z "$node_bin" ]]; then
+    node_bin="$(find_node_bin)"
+  fi
+
   "$node_bin" "$ROOT_MUTATION_SCRIPT" remove "$alias_name" "$CONFIG_PATH" "${MCP_PROJECT_TARGETS_FILE:-$(dirname "$CONFIG_PATH")/mcp-project-targets.json}"
+}
+
+rename_repo_alias() {
+  ensure_config
+  load_roots
+
+  if [[ "${#ROOT_ALIASES[@]}" -eq 0 ]]; then
+    echo "目前沒有任何 repo 可修改 alias。"
+    return 0
+  fi
+
+  list_roots
+
+  local target
+  local alias_name
+  read -r -p "請輸入要修改 alias 的項目或編號: " target
+  target="$(trim_line "$target")"
+
+  if [[ -z "$target" ]]; then
+    echo "沒有輸入內容。"
+    return 1
+  fi
+
+  if [[ "$target" =~ ^[0-9]+$ ]]; then
+    local index=$((target - 1))
+    if (( index < 0 || index >= ${#ROOT_ALIASES[@]} )); then
+      echo "編號不存在：$target"
+      return 1
+    fi
+    alias_name="${ROOT_ALIASES[$index]}"
+  else
+    alias_name="$target"
+    local alias_found=1
+    local existing_index
+    for existing_index in "${!ROOT_ALIASES[@]}"; do
+      if [[ "${ROOT_ALIASES[$existing_index]}" == "$target" ]]; then
+        alias_name="${ROOT_ALIASES[$existing_index]}"
+        alias_found=0
+        break
+      fi
+    done
+    if (( alias_found != 0 )); then
+      echo "Alias 不存在：$alias_name"
+      return 1
+    fi
+  fi
+
+  local new_alias
+  read -r -p "請輸入新的 alias: " new_alias
+  new_alias="$(trim_line "$new_alias")"
+  if [[ -z "$new_alias" ]]; then
+    echo "沒有輸入新的 alias。"
+    return 1
+  fi
+
+  local node_bin
+  node_bin="$(find_node_bin)"
+  "$node_bin" "$ROOT_MUTATION_SCRIPT" rename "$alias_name" "$new_alias" "$CONFIG_PATH" "${MCP_PROJECT_TARGETS_FILE:-$(dirname "$CONFIG_PATH")/mcp-project-targets.json}"
 }
 
 remove_all_repos() {
@@ -385,7 +476,7 @@ const expectedKeys = ["accessExchangeMode", "approvalsFile", "controlPlaneURL", 
 let controlPlane;
 try { controlPlane = new URL(descriptor.controlPlaneURL); } catch { process.exit(3); }
 if (keys !== expectedKeys || descriptor.schemaVersion !== 1 || descriptor.accessExchangeMode !== true ||
-    descriptor.requireRepoProvenance !== true || descriptor.port !== 8788 ||
+    descriptor.requireRepoProvenance !== true || descriptor.port !== 8888 ||
     controlPlane.protocol !== "https:" || !controlPlane.hostname || controlPlane.username || controlPlane.password ||
     controlPlane.search || controlPlane.hash || (controlPlane.pathname !== "" && controlPlane.pathname !== "/") ||
     descriptor.controlPlaneURL !== controlPlane.origin) process.exit(3);

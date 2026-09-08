@@ -13,6 +13,7 @@ import {
   canonical,
   classifyFilesystemTarget,
   inspectFilesystemIdentity,
+  aliasOrFallback,
   loadSidecar,
   metadataText,
   normalizeAlias,
@@ -22,12 +23,18 @@ import {
 
 const args = process.argv.slice(2);
 const operation = args.shift();
+const minimumArgs = operation === "remove-all" ? 1 : operation === "rename" ? 3 : 2;
+if (!["add", "remove", "rename", "remove-all"].includes(operation) || args.length < minimumArgs) {
+  console.error("usage: mutate-mcp-roots.mjs add PATH CONFIG [METADATA] [--confirm-identity-duplicate] | remove ALIAS CONFIG [METADATA] | rename OLD_ALIAS NEW_ALIAS CONFIG [METADATA] | remove-all CONFIG [METADATA]");
+  process.exit(2);
+}
 const value = operation === "remove-all" ? undefined : args.shift();
+const nextValue = operation === "rename" ? args.shift() : undefined;
 const configArg = args.shift();
 const metadataArg = args.shift();
 const confirmIdentityDuplicate = args.includes("--confirm-identity-duplicate");
-if (!["add", "remove", "remove-all"].includes(operation) || !configArg) {
-  console.error("usage: mutate-mcp-roots.mjs add PATH CONFIG [METADATA] [--confirm-identity-duplicate] | remove ALIAS CONFIG [METADATA] | remove-all CONFIG [METADATA]");
+if (!configArg) {
+  console.error("usage: mutate-mcp-roots.mjs add PATH CONFIG [METADATA] [--confirm-identity-duplicate] | remove ALIAS CONFIG [METADATA] | rename OLD_ALIAS NEW_ALIAS CONFIG [METADATA] | remove-all CONFIG [METADATA]");
   process.exit(2);
 }
 if (args.some(argument => argument !== "--confirm-identity-duplicate")) {
@@ -81,8 +88,13 @@ if (operation === "add") {
   try { real = canonical(value); } catch { fail(`路徑不存在：${value}`); }
   if (dangerous(real)) fail(`拒絕使用危險 root path：${real}`);
   if (configPaths.has(real)) fail("Repo 已存在：existing mapping");
-  const alias = normalizeAlias(process.env.MCP_ROOT_ALIAS || path.basename(real));
-  if (!alias || !/^[a-z0-9][a-z0-9_-]{0,63}$/u.test(alias)) fail("Alias 正規化後為空，請重新命名。");
+  const requestedAlias = process.env.MCP_ROOT_ALIAS || path.basename(real);
+  const normalizedRequestedAlias = normalizeAlias(requestedAlias);
+  const alias = aliasOrFallback(requestedAlias, `${real}\u0000${requestedAlias}`);
+  if (!normalizedRequestedAlias) {
+    console.warn(`Alias 含有不支援字元；已自動產生 ASCII alias：${alias}`);
+  }
+  if (!/^[a-z0-9][a-z0-9_-]{0,63}$/u.test(alias)) fail("Alias 正規化後為空或格式無效，請重新命名。");
   const candidatePathDigest = crypto.createHash("sha256").update(real, "utf8").digest("hex");
   const knownTargetAtPath = targets.find(target => target.canonical_path_digest === candidatePathDigest);
   const aliasKey = aliasCollisionKey(alias);
@@ -158,6 +170,43 @@ if (operation === "add") {
   }
   atomicWritePair({ configPath, metadataPath, configText: renderConfigPreservingComments(configText, nextEntries), metadataText: metadataText(nextTargets, parentConfirmations), expectedConfigSha, expectedMetadataSha });
   console.log(`已加入：${alias} -> ${value}`);
+} else if (operation === "rename") {
+  if (!value || !nextValue) fail("需要提供原 alias 與新 alias。");
+  const oldAliasKey = aliasCollisionKey(value);
+  const existing = entries.find(entry => aliasCollisionKey(entry.alias) === oldAliasKey);
+  if (!existing) fail(`Alias 不存在：${value}`);
+
+  const normalizedNextAlias = normalizeAlias(nextValue);
+  const alias = aliasOrFallback(nextValue, `${existing.path}\u0000${nextValue}`);
+  if (!normalizedNextAlias) {
+    console.warn(`新 alias 含有不支援字元；已自動產生 ASCII alias：${alias}`);
+  }
+  if (!/^[a-z0-9][a-z0-9_-]{0,63}$/u.test(alias)) fail("新 alias 正規化後為空或格式無效，請重新命名。");
+  const aliasKey = aliasCollisionKey(alias);
+  if (aliasKey === oldAliasKey) fail("新 alias 與原本相同，沒有需要修改的內容。");
+
+  if (entries.some(entry => aliasCollisionKey(entry.alias) === aliasKey)) {
+    fail(`Alias 已存在：${alias}`);
+  }
+  if (targets.some(target => {
+    const targetAliasKey = aliasCollisionKey(target.alias || "");
+    return targetAliasKey === aliasKey && targetAliasKey !== oldAliasKey;
+  })) {
+    fail(`Alias 已存在於 project target metadata：${alias}`);
+  }
+
+  const nearAlias = [...entries.map(entry => entry.alias), ...targets.flatMap(target => target.alias ? [target.alias] : [])]
+    .filter(existingAlias => aliasCollisionKey(existingAlias) !== oldAliasKey)
+    .find(existingAlias => aliasNear(alias, existingAlias));
+  if (nearAlias) {
+    console.warn(`Alias 近似警告：${alias} 與既有 ${nearAlias} 僅有 bounded typo 差異；仍會保留這次明確修改。`);
+  }
+
+  const nextEntries = entries.map(entry => entry === existing ? { ...entry, alias } : entry);
+  const nextTargets = targets.map(target => aliasCollisionKey(target.alias || "") === oldAliasKey ? { ...target, alias } : target);
+  atomicWritePair({ configPath, metadataPath, configText: renderConfigPreservingComments(configText, nextEntries), metadataText: metadataText(nextTargets, parentConfirmations), expectedConfigSha, expectedMetadataSha });
+  console.log(`已修改 alias：${existing.alias} -> ${alias}`);
+  console.log("這只會修改 legacy local compatibility alias；不會修改硬碟路徑或 Desktop／Cloud declaration。");
 } else if (operation === "remove") {
   const aliasKey = aliasCollisionKey(value || "");
   const removed = entries.find(entry => aliasCollisionKey(entry.alias) === aliasKey);

@@ -34,6 +34,17 @@ export function normalizeAlias(value) {
     .slice(0, 64);
 }
 
+/**
+ * Keep the persisted alias protocol ASCII-only while making non-ASCII project
+ * names usable.  The path/name seed makes the fallback deterministic for the
+ * same target, and the caller still applies its normal collision checks.
+ */
+export function aliasOrFallback(value, seed = value) {
+  const normalized = normalizeAlias(value);
+  if (normalized) return normalized;
+  return `repo_${digest(String(seed ?? "")).slice(0, 10)}`;
+}
+
 const CONFUSABLES = new Map([
   ["а", "a"], ["ｅ", "e"], ["і", "i"], ["ο", "o"], ["о", "o"],
   ["р", "p"], ["с", "c"], ["х", "x"], ["у", "y"], ["Α", "a"],

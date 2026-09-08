@@ -13,8 +13,8 @@ LOCAL_PORT="$LEGACY_LOCAL_PORT"
 LOCAL_HEALTH_URL="http://${LOCAL_HOST}:${LOCAL_PORT}/health"
 
 # Load the formal manager's functions without entering its second-level menu.
-# The .command-compatible 1-9 choices start/manage the temporary local 8787 lane,
-# while D1-D13 expose the complete formal Desktop 8788 manager.
+# The .command-compatible 1-10 choices start/manage the temporary local 8787 lane,
+# while D1-D13 expose the complete formal Desktop 8888 manager.
 MCP_ROOT_MANAGER_SOURCE_ONLY=1
 source "$FORMAL_MANAGER"
 unset MCP_ROOT_MANAGER_SOURCE_ONLY
@@ -26,7 +26,7 @@ MCP Root Manager
 ============================================
 本機 temporary 與 Desktop formal runtime 分開管理：
 - mcp-local：127.0.0.1:8787（legacy local readonly）
-- Desktop managed：127.0.0.1:8788（Cloud authority / descriptor）
+- Desktop managed：127.0.0.1:8888（Cloud authority / descriptor）
 EOF
 }
 
@@ -35,6 +35,7 @@ show_entry_menu() {
 
 [Temporary mcp-local / 8787]
 1. 啟動 mcp-local temporary local readonly (8787)
+   （啟動前會檢查已刪除 repo，逐筆詢問是否移除 local mapping）
 2. mcp-local localhost 健康檢查 (8787)
 3. 顯示 mcp-local connector URL
 4. 顯示 mcp-local repo 清單
@@ -43,9 +44,10 @@ show_entry_menu() {
 7. 移除 mcp-local repo
 8. 編輯 mcp-roots.conf
 9. 清空 mcp-local repo 清單
+10. 修改 mcp-local repo alias
 
-[Server / Health — Desktop managed / 8788]
-D1. 啟動 Desktop managed MCP server（server-only / local 8788）
+[Server / Health — Desktop managed / 8888]
+D1. 啟動 Desktop managed MCP server（server-only / local 8888）
 D2. localhost 健康與 runtime identity
 D3. 顯示 connector URL
 D4. public connector readonly health
@@ -69,8 +71,79 @@ pause_entry_screen() {
   read -r -p "按 Enter 返回主選單..." || true
 }
 
-start_local() {
+collect_missing_local_roots() {
+  ensure_config
+  load_roots
+
+  MISSING_ROOT_ALIASES=()
+  MISSING_ROOT_PATHS=()
+
+  local index
+  local repo_path
+  for index in "${!ROOT_ALIASES[@]}"; do
+    repo_path="$(strip_wrapping_quotes "${ROOT_PATHS[$index]}")"
+    repo_path="$(expand_home_path "$repo_path")"
+    if [[ ! -d "$repo_path" ]]; then
+      MISSING_ROOT_ALIASES+=("${ROOT_ALIASES[$index]}")
+      MISSING_ROOT_PATHS+=("$repo_path")
+    fi
+  done
+}
+
+confirm_and_remove_missing_local_roots() {
+  collect_missing_local_roots
+
+  if (( ${#MISSING_ROOT_ALIASES[@]} == 0 )); then
+    return 0
+  fi
+
+  echo "偵測到以下 local repo 路徑已不存在："
+  local index
+  for index in "${!MISSING_ROOT_ALIASES[@]}"; do
+    printf '  - %s -> %s\n' "${MISSING_ROOT_ALIASES[$index]}" "${MISSING_ROOT_PATHS[$index]}"
+  done
+  echo "以下確認只會移除 local mapping／project target；不會刪除硬碟資料夾，也不會修改 Desktop／Cloud declaration。"
+
+  local confirmation
+  local normalized_confirmation
+  local removed_count=0
+  for index in "${!MISSING_ROOT_ALIASES[@]}"; do
+    read -r -p "要移除 ${MISSING_ROOT_ALIASES[$index]} 的 local mapping 嗎？[y/N] " confirmation || confirmation=""
+    normalized_confirmation="$(printf '%s' "$confirmation" | tr '[:upper:]' '[:lower:]')"
+    normalized_confirmation="$(trim_line "$normalized_confirmation")"
+    case "$normalized_confirmation" in
+      y|yes|是|確認|確認刪除)
+        if remove_repo_alias "${MISSING_ROOT_ALIASES[$index]}"; then
+          removed_count=$((removed_count + 1))
+        else
+          echo "移除 ${MISSING_ROOT_ALIASES[$index]} 失敗；mapping 已保留。" >&2
+        fi
+        ;;
+      *)
+        echo "已保留 ${MISSING_ROOT_ALIASES[$index]}。"
+        ;;
+    esac
+  done
+
+  collect_missing_local_roots
+  if (( ${#MISSING_ROOT_ALIASES[@]} > 0 )); then
+    echo "仍有 ${#MISSING_ROOT_ALIASES[@]} 筆不存在的 local mapping；為避免啟動後進入 PROJECT_TARGETS_INVALID，這次不啟動 8787。"
+    return 1
+  fi
+
+  echo "已移除 ${removed_count} 筆不存在的 local mapping；準備啟動 8787。"
+  return 0
+}
+
+start_local_runtime() {
   bash "$LOCAL_LAUNCHER"
+}
+
+start_local() {
+  if ! confirm_and_remove_missing_local_roots; then
+    return 1
+  fi
+  start_local_runtime
 }
 
 show_local_health() {
@@ -89,7 +162,7 @@ main() {
   while true; do
     print_entry_header
     show_entry_menu
-    if ! read -r -p "請選擇 [1-9 / D1-D13]（另有 D14 掃描匯入）: " choice; then
+    if ! read -r -p "請選擇 [1-10 / D1-D13]（另有 D14 掃描匯入）: " choice; then
       exit 0
     fi
     case "$choice" in
@@ -128,6 +201,10 @@ main() {
         ;;
       9)
         remove_all_repos || true
+        pause_entry_screen
+        ;;
+      10)
+        rename_repo_alias || true
         pause_entry_screen
         ;;
       D1|d1)
