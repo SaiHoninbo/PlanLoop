@@ -31,6 +31,9 @@ describe("0016 bootstrap OIDC callback transport migration", () => {
       "0018_goal_repo_binding_append_only",
       "0019_projects_card_persistence",
       "0020_goal_git_custody_durable",
+      "0021_engineering_intent_persistence",
+      "0022_capability_policy_foundation",
+      "0023_proposal_decision_persistence",
     ]);
     const sql = await readFile(migrationPath, "utf8");
     expect(sql).toContain('CREATE TABLE "BootstrapOidcTransaction"');

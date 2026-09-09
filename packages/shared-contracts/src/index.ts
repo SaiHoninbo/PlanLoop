@@ -20,3 +20,6 @@ export * from "./goalGitCustody.js";
 export * from "./verifiedCapabilityLeadTime.js";
 export * from "./engineeringIntent.js";
 export * from "./engineeringIntentBootstrap.js";
+export * from "./engineeringContextMatrix.js";
+export * from "./engineeringProposalPolicy.js";
+export * from "./engineeringContextReconciliation.js";

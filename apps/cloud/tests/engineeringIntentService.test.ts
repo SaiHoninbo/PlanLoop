@@ -5,6 +5,7 @@ import {
   appendEngineeringIntentRevision,
   createEngineeringIntent,
   linkEngineeringIntentGoal,
+  recordEngineeringProposalDecision,
   projectPmBootstrap,
   readEngineeringIntent,
 } from "../src/engineeringIntentService.js";
@@ -50,7 +51,7 @@ function payload(overrides: Partial<EngineeringIntent> = {}): EngineeringIntent 
 }
 
 function store() {
-  const state: any = { heads: new Map<string, any>(), revisions: new Map<string, any>(), audits: [] as any[], goals: new Map<string, any>(), goalVersions: new Map<string, any>() };
+  const state: any = { heads: new Map<string, any>(), revisions: new Map<string, any>(), decisions: new Map<string, any>(), audits: [] as any[], goals: new Map<string, any>(), goalVersions: new Map<string, any>() };
   const tx: any = {
     organization: { findUnique: async () => ({ id: organizationId, active: true }) },
     workspace: { findUnique: async () => ({ id: workspaceId, organizationId, active: true }) },
@@ -63,9 +64,13 @@ function store() {
       findUnique: async ({ where }: any) => state.revisions.get(`${where.intentId_revisionNumber.intentId}:${where.intentId_revisionNumber.revisionNumber}`) ?? null,
       create: async ({ data }: any) => { const row = { ...data }; state.revisions.set(`${row.intentId}:${row.revisionNumber}`, row); return row; },
     },
+    engineeringProposalDecision: {
+      create: async ({ data }: any) => { const row = { ...data }; state.decisions.set(row.id, row); return row; },
+      findFirst: async ({ where }: any) => [...state.decisions.values()].find((row: any) => Object.entries(where).filter(([key]) => key !== "intentRevision").every(([key, value]) => row[key] === value) && row.intentRevision === where.intentRevision) ?? null,
+    },
     goal: { findUnique: async ({ where }: any) => state.goals.get(where.id) ?? null },
     goalVersion: { findFirst: async ({ where }: any) => [...state.goalVersions.values()].find((version: any) => version.goalId === where.goalId && version.organizationId === where.organizationId && version.workspaceId === where.workspaceId && version.status === where.status) ?? null },
-    auditEvent: { create: async ({ data }: any) => { state.audits.push(data); return data; } },
+    auditEvent: { findUnique: async ({ where }: any) => state.audits.find((row: any) => row.id === where.id) ?? null, create: async ({ data }: any) => { state.audits.push(data); return data; } },
   };
   return { state, $transaction: async (callback: (value: any) => unknown) => callback(tx) } as any;
 }
@@ -123,5 +128,101 @@ describe("Engineering Intent Cloud persistence", () => {
     const contradictoryGoalId = randomUUID();
     prisma.state.goals.set(contradictoryGoalId, { id: contradictoryGoalId, organizationId, workspaceId });
     await expect(linkEngineeringIntentGoal(prisma, actorUserId, { intentId: ready.intentId, organizationId, workspaceId, expectedCurrentRevision: 1, goalId: contradictoryGoalId })).rejects.toThrow(/different Goal/i);
+  });
+
+  it("requires and persists a qualifying decision before a ready Intent can change", async () => {
+    const prisma = store();
+    const ready = payload({ state: "INTENT_READY", revisionIdentity: { revisionId: "revision-ready", revisionNumber: 1, reason: "HUMAN_REQUIREMENT_CHANGED" } });
+    await createEngineeringIntent(prisma, actorUserId, { organizationId, workspaceId, payload: ready, payloadDigest: engineeringIntentDigest(ready) });
+    const next = payload({ state: "INTENT_READY", revisionIdentity: { revisionId: "revision-ready-2", revisionNumber: 2, reason: "PM_INTENT_RESOLUTION_ERROR" } });
+    prisma.state.audits.push({ id: "valid-new-evidence", organizationId, resourceId: ready.intentId, action: "ENGINEERING_EVIDENCE_RECORDED" });
+    await expect(appendEngineeringIntentRevision(prisma, actorUserId, { intentId: ready.intentId, organizationId, workspaceId, expectedCurrentRevision: 1, payload: next, payloadDigest: engineeringIntentDigest(next) })).rejects.toThrow(/proposal decision/i);
+    const appended = await appendEngineeringIntentRevision(prisma, actorUserId, {
+      intentId: ready.intentId, organizationId, workspaceId, expectedCurrentRevision: 1, payload: next, payloadDigest: engineeringIntentDigest(next),
+      proposalDecision: {
+        baseRevision: 1, frozenScopeDigest: engineeringIntentDigest(ready), incomingSemanticIdentityDigest: "b".repeat(64), requestedDisposition: "REQUIRED_CHANGE",
+        promotionBasis: "NEW_EVIDENCE", evidenceReferences: ["valid-new-evidence"], materiality: "MATERIAL",
+      },
+    });
+    expect(appended.intent.revision).toBe(2);
+    expect(appended.proposalDecision).toMatchObject({ disposition: "PROMOTE_REQUIRED_CHANGE", intentRevision: 2, proposalDigest: engineeringIntentDigest(next) });
+    expect(prisma.state.decisions.size).toBe(1);
+    expect(prisma.state.audits.some((event: any) => event.action === "ENGINEERING_PROPOSAL_DECISION_RECORDED")).toBe(true);
+  });
+
+  it("does not require a proposal decision for first-time draft admission to INTENT_READY", async () => {
+    const prisma = store();
+    const draft = payload();
+    await createEngineeringIntent(prisma, actorUserId, { organizationId, workspaceId, payload: draft, payloadDigest: engineeringIntentDigest(draft) });
+    const ready = payload({ state: "INTENT_READY", revisionIdentity: { revisionId: "revision-ready-2", revisionNumber: 2, reason: "PM_INTENT_RESOLUTION_ERROR" } });
+    const admitted = await appendEngineeringIntentRevision(prisma, actorUserId, { intentId: draft.intentId, organizationId, workspaceId, expectedCurrentRevision: 1, payload: ready, payloadDigest: engineeringIntentDigest(ready) });
+    expect(admitted.intent.state).toBe("INTENT_READY");
+    expect(admitted.intent.frozenScopeDigest).toBe(engineeringIntentDigest(ready));
+  });
+
+  it("durably records non-promoting dispositions without allowing a revision", async () => {
+    const prisma = store();
+    const ready = payload({ state: "INTENT_READY", revisionIdentity: { revisionId: "revision-ready", revisionNumber: 1, reason: "HUMAN_REQUIREMENT_CHANGED" } });
+    await createEngineeringIntent(prisma, actorUserId, { organizationId, workspaceId, payload: ready, payloadDigest: engineeringIntentDigest(ready) });
+    const next = payload({ state: "INTENT_READY", revisionIdentity: { revisionId: "revision-ready-2", revisionNumber: 2, reason: "PM_INTENT_RESOLUTION_ERROR" } });
+    const nextDigest = engineeringIntentDigest(next);
+    const decision = await recordEngineeringProposalDecision(prisma, actorUserId, {
+      intentId: ready.intentId, organizationId, workspaceId, expectedCurrentRevision: 1, proposalDigest: nextDigest,
+      proposalDecision: { baseRevision: 1, frozenScopeDigest: engineeringIntentDigest(ready), incomingSemanticIdentityDigest: engineeringIntentDigest(ready) },
+    });
+    expect(decision.disposition).toBe("ECHO_NO_CHANGE");
+    await expect(appendEngineeringIntentRevision(prisma, actorUserId, {
+      intentId: ready.intentId, organizationId, workspaceId, expectedCurrentRevision: 1, payload: next, payloadDigest: nextDigest,
+      proposalDecision: { baseRevision: 1, frozenScopeDigest: engineeringIntentDigest(ready), incomingSemanticIdentityDigest: engineeringIntentDigest(ready) },
+    })).rejects.toThrow(/cannot authorize/i);
+    expect(prisma.state.decisions.size).toBe(1);
+    expect(prisma.state.heads.get(ready.intentId).currentRevision).toBe(1);
+  });
+
+  it("rejects stale decision replay and allows a new-evidence decision context", async () => {
+    const prisma = store();
+    const ready = payload({ state: "INTENT_READY", revisionIdentity: { revisionId: "revision-ready", revisionNumber: 1, reason: "HUMAN_REQUIREMENT_CHANGED" } });
+    await createEngineeringIntent(prisma, actorUserId, { organizationId, workspaceId, payload: ready, payloadDigest: engineeringIntentDigest(ready) });
+    const next = payload({ state: "INTENT_READY", revisionIdentity: { revisionId: "revision-ready-2", revisionNumber: 2, reason: "PM_INTENT_RESOLUTION_ERROR" } });
+    const scope = engineeringIntentDigest(ready);
+    prisma.state.audits.push({ id: "valid-re-evaluation", organizationId, resourceId: ready.intentId, action: "ENGINEERING_EVIDENCE_RECORDED" });
+    const first = await recordEngineeringProposalDecision(prisma, actorUserId, { intentId: ready.intentId, organizationId, workspaceId, expectedCurrentRevision: 1, proposalDigest: engineeringIntentDigest(next), proposalDecision: { baseRevision: 1, frozenScopeDigest: scope, incomingSemanticIdentityDigest: "d".repeat(64) } });
+    expect(first.disposition).toBe("KEEP_AS_DISCOVERY");
+    const promoted = await recordEngineeringProposalDecision(prisma, actorUserId, { intentId: ready.intentId, organizationId, workspaceId, expectedCurrentRevision: 1, proposalDigest: engineeringIntentDigest(next), proposalDecision: { baseRevision: 1, frozenScopeDigest: scope, incomingSemanticIdentityDigest: "e".repeat(64), promotionBasis: "NEW_EVIDENCE", evidenceReferences: ["valid-re-evaluation"], materiality: "MATERIAL" } });
+    expect(promoted.disposition).toBe("PROMOTE_REQUIRED_CHANGE");
+    expect(prisma.state.decisions.size).toBe(2);
+    await appendEngineeringIntentRevision(prisma, actorUserId, { intentId: ready.intentId, organizationId, workspaceId, expectedCurrentRevision: 1, payload: next, payloadDigest: engineeringIntentDigest(next), proposalDecision: { baseRevision: 1, frozenScopeDigest: scope, incomingSemanticIdentityDigest: "e".repeat(64), promotionBasis: "NEW_EVIDENCE", evidenceReferences: ["valid-re-evaluation"], materiality: "MATERIAL" } });
+    const third = payload({ state: "INTENT_READY", revisionIdentity: { revisionId: "revision-ready-3", revisionNumber: 3, reason: "PM_INTENT_RESOLUTION_ERROR" } });
+    await expect(appendEngineeringIntentRevision(prisma, actorUserId, { intentId: ready.intentId, organizationId, workspaceId, expectedCurrentRevision: 2, payload: third, payloadDigest: engineeringIntentDigest(third), proposalDecision: { baseRevision: 1, frozenScopeDigest: scope, incomingSemanticIdentityDigest: "e".repeat(64), promotionBasis: "NEW_EVIDENCE", evidenceReferences: ["valid-re-evaluation"], materiality: "MATERIAL" } })).rejects.toThrow(/stale|current Intent revision/i);
+  });
+
+  it("rejects fabricated and cross-scope evidence references", async () => {
+    const prisma = store();
+    const ready = payload({ state: "INTENT_READY", revisionIdentity: { revisionId: "revision-ready", revisionNumber: 1, reason: "HUMAN_REQUIREMENT_CHANGED" } });
+    await createEngineeringIntent(prisma, actorUserId, { organizationId, workspaceId, payload: ready, payloadDigest: engineeringIntentDigest(ready) });
+    const base = { intentId: ready.intentId, organizationId, workspaceId, expectedCurrentRevision: 1, proposalDigest: "f".repeat(64) };
+    const decision = { baseRevision: 1, frozenScopeDigest: engineeringIntentDigest(ready), incomingSemanticIdentityDigest: "e".repeat(64), promotionBasis: "NEW_EVIDENCE" as const, evidenceReferences: ["fabricated"], materiality: "MATERIAL" as const };
+    await expect(recordEngineeringProposalDecision(prisma, actorUserId, { ...base, proposalDecision: decision })).rejects.toThrow(/evidence/i);
+    prisma.state.audits.push({ id: "wrong-scope", organizationId: randomUUID(), resourceId: ready.intentId });
+    await expect(recordEngineeringProposalDecision(prisma, actorUserId, { ...base, proposalDecision: { ...decision, evidenceReferences: ["wrong-scope"] } })).rejects.toThrow(/evidence/i);
+  });
+
+  it("requires the trusted event classification to match promotionBasis", async () => {
+    const prisma = store();
+    const ready = payload({ state: "INTENT_READY", revisionIdentity: { revisionId: "revision-ready", revisionNumber: 1, reason: "HUMAN_REQUIREMENT_CHANGED" } });
+    await createEngineeringIntent(prisma, actorUserId, { organizationId, workspaceId, payload: ready, payloadDigest: engineeringIntentDigest(ready) });
+    const scope = engineeringIntentDigest(ready);
+    const events = [
+      ["new", "ENGINEERING_EVIDENCE_RECORDED", "NEW_EVIDENCE"],
+      ["gap", "ENGINEERING_ACCEPTANCE_GAP_RECORDED", "ACCEPTANCE_GAP"],
+      ["risk", "ENGINEERING_MATERIAL_RISK_RECORDED", "MATERIAL_RISK"],
+      ["contradiction", "ENGINEERING_MATERIAL_CONTRADICTION_RECORDED", "MATERIAL_CONTRADICTION"],
+    ] as const;
+    for (const [id, action, basis] of events) {
+      prisma.state.audits.push({ id, organizationId, resourceId: ready.intentId, action });
+      const result = await recordEngineeringProposalDecision(prisma, actorUserId, { intentId: ready.intentId, organizationId, workspaceId, expectedCurrentRevision: 1, proposalDigest: createHash("sha256").update(basis + "-proposal").digest("hex"), proposalDecision: { baseRevision: 1, frozenScopeDigest: scope, incomingSemanticIdentityDigest: createHash("sha256").update(basis + "-semantic").digest("hex"), promotionBasis: basis, evidenceReferences: [id], materiality: "MATERIAL" } });
+      expect(result.disposition).toBe("PROMOTE_REQUIRED_CHANGE");
+    }
+    await expect(recordEngineeringProposalDecision(prisma, actorUserId, { intentId: ready.intentId, organizationId, workspaceId, expectedCurrentRevision: 1, proposalDigest: "a".repeat(64), proposalDecision: { baseRevision: 1, frozenScopeDigest: scope, incomingSemanticIdentityDigest: "b".repeat(64), promotionBasis: "ACCEPTANCE_GAP", evidenceReferences: ["new"], materiality: "MATERIAL" } })).rejects.toThrow(/evidence/i);
   });
 });

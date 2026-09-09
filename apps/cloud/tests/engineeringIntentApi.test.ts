@@ -51,14 +51,15 @@ async function cloudflareAssertion(): Promise<string> {
 }
 
 function persistence() {
-  const state: any = { heads: new Map<string, any>(), revisions: new Map<string, any>(), audits: [] as any[], goals: new Map<string, any>() };
+  const state: any = { heads: new Map<string, any>(), revisions: new Map<string, any>(), decisions: new Map<string, any>(), audits: [] as any[], goals: new Map<string, any>() };
   const tx: any = {
     organization: { findUnique: async () => ({ id: organizationId, active: true }) },
     workspace: { findUnique: async () => ({ id: workspaceId, organizationId, active: true }) },
     engineeringIntent: { findUnique: async ({ where }: any) => state.heads.get(where.id) ?? null, create: async ({ data }: any) => { state.heads.set(data.id, { ...data }); return data; }, update: async ({ where, data }: any) => Object.assign(state.heads.get(where.id), data) },
     engineeringIntentRevision: { findUnique: async ({ where }: any) => state.revisions.get(`${where.intentId_revisionNumber.intentId}:${where.intentId_revisionNumber.revisionNumber}`) ?? null, create: async ({ data }: any) => { state.revisions.set(`${data.intentId}:${data.revisionNumber}`, { ...data }); return data; } },
+    engineeringProposalDecision: { findFirst: async ({ where }: any) => [...state.decisions.values()].find((row: any) => row.intentId === where.intentId && row.intentRevision === where.intentRevision) ?? null, create: async ({ data }: any) => { state.decisions.set(data.id, { ...data }); return data; } },
     goal: { findUnique: async ({ where }: any) => state.goals.get(where.id) ?? null },
-    auditEvent: { create: async ({ data }: any) => { state.audits.push(data); return data; } },
+    auditEvent: { findUnique: async ({ where }: any) => state.audits.find((row: any) => row.id === where.id) ?? null, create: async ({ data }: any) => { state.audits.push(data); return data; } },
   };
   return { state, $transaction: async (callback: (value: any) => unknown) => callback(tx) } as any;
 }
@@ -98,6 +99,13 @@ describe("Engineering Intent Cloud API", () => {
     const created = await app.inject({ method: "POST", url: "/v1/engineering-intents", headers: { authorization }, payload: { organizationId, workspaceId, payload, payloadDigest: engineeringIntentDigest(payload as any) } });
     expect(created.statusCode).toBe(201);
     expect(created.json()).toMatchObject({ authority: "CLOUD_AUTHORITATIVE", intent: { id: "intent-api-1", revision: 1, state: "INTENT_DRAFT" } });
+    persistenceStore.state.audits.push({ id: "api-evidence", organizationId, resourceId: "intent-api-1", action: "ENGINEERING_EVIDENCE_RECORDED" });
+    const decision = await app.inject({ method: "POST", url: "/v1/engineering-intents/intent-api-1/proposal-decisions", headers: { authorization }, payload: {
+      organizationId, workspaceId, expectedCurrentRevision: 1, proposalDigest: engineeringIntentDigest(payload as any),
+      proposalDecision: { baseRevision: 1, frozenScopeDigest: "a".repeat(64), incomingSemanticIdentityDigest: "b".repeat(64), requestedDisposition: "REQUIRED_CHANGE", promotionBasis: "NEW_EVIDENCE", evidenceReferences: ["api-evidence"], materiality: "MATERIAL" },
+    } });
+    expect(decision.statusCode).toBe(201);
+    expect(decision.json()).toMatchObject({ disposition: "PROMOTE_REQUIRED_CHANGE", intentId: "intent-api-1", intentRevision: 2 });
     const bootstrap = await app.inject({ method: "GET", url: "/v1/pm/bootstrap?intentId=intent-api-1&workspaceId=" + workspaceId, headers: { authorization } });
     expect(bootstrap.statusCode).toBe(200);
     expect(bootstrap.json()).toMatchObject({ identity: { role: "WEB_GPT_PM" }, intent: { id: "intent-api-1", state: "INTENT_DRAFT" }, authority: { executionAuthorized: false }, nextAction: "CONTINUE_DRAFT" });

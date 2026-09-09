@@ -35,7 +35,7 @@ import {
 } from "./controlPlaneService.js";
 import { batchDeleteProjectCards, createProject, createProjectCard, listProjectCards, listProjects } from "./projectsService.js";
 import { getGoalVclt } from "./vcltService.js";
-import { appendEngineeringIntentRevision, createEngineeringIntent, linkEngineeringIntentGoal, projectPmBootstrap, readEngineeringIntent } from "./engineeringIntentService.js";
+import { appendEngineeringIntentRevision, createEngineeringIntent, linkEngineeringIntentGoal, projectPmBootstrap, readEngineeringIntent, recordEngineeringProposalDecision } from "./engineeringIntentService.js";
 
 const uuid = z.string().uuid();
 const enrollmentSchema = z.object({
@@ -134,7 +134,18 @@ const goalGitCustodyRevisionSchema = z.object({ organizationId: uuid, workspaceI
 const goalGitCustodyReadbackQuerySchema = z.object({ workspaceId: uuid, custodyId: uuid.optional(), revision: z.number().int().positive().optional() }).strict();
 const engineeringIntentIdSchema = z.string().trim().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u);
 const engineeringIntentCreateSchema = z.object({ organizationId: uuid, workspaceId: uuid, payload: z.unknown(), payloadDigest: z.string().regex(/^[a-f0-9]{64}$/i) }).strict();
-const engineeringIntentRevisionSchema = z.object({ organizationId: uuid, workspaceId: uuid, expectedCurrentRevision: z.number().int().positive(), payload: z.unknown(), payloadDigest: z.string().regex(/^[a-f0-9]{64}$/i) }).strict();
+const engineeringProposalDecisionSchema = z.object({
+  baseRevision: z.number().int().positive(),
+  frozenScopeDigest: z.string().regex(/^[a-f0-9]{64}$/i),
+  incomingSemanticIdentityDigest: z.string().regex(/^[a-f0-9]{64}$/i).nullable().optional(),
+  requestedDisposition: z.enum(["DISCOVERY", "OPTIONAL", "REQUIRED_CHANGE"]).optional(),
+  promotionBasis: z.enum(["NEW_EVIDENCE", "MATERIAL_CONTRADICTION", "ACCEPTANCE_GAP", "MATERIAL_RISK"]).nullable().optional(),
+  evidenceReferences: z.array(z.string().trim().min(1).max(512)).max(256).optional(),
+  materiality: z.enum(["REVERSIBLE", "MATERIAL"]).optional(),
+  proposalSource: z.string().trim().min(1).max(256).nullable().optional(),
+}).strict();
+const engineeringProposalDecisionRecordSchema = z.object({ organizationId: uuid, workspaceId: uuid, expectedCurrentRevision: z.number().int().positive(), proposalDigest: z.string().regex(/^[a-f0-9]{64}$/i), proposalDecision: engineeringProposalDecisionSchema }).strict();
+const engineeringIntentRevisionSchema = z.object({ organizationId: uuid, workspaceId: uuid, expectedCurrentRevision: z.number().int().positive(), payload: z.unknown(), payloadDigest: z.string().regex(/^[a-f0-9]{64}$/i), proposalDecision: engineeringProposalDecisionSchema.optional() }).strict();
 const engineeringIntentReadbackQuerySchema = z.object({ workspaceId: uuid }).strict();
 const engineeringIntentGoalLinkSchema = z.object({ organizationId: uuid, workspaceId: uuid, expectedCurrentRevision: z.number().int().positive(), goalId: uuid }).strict();
 const pmBootstrapQuerySchema = z.object({ intentId: engineeringIntentIdSchema, workspaceId: uuid }).strict();
@@ -1071,6 +1082,22 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       return reply.code(201).send(result);
     } catch (error) {
       const domain = asCloudError(error, "ENGINEERING_INTENT_CREATE_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post<{ Params: { intentId: string } }>("/v1/engineering-intents/:intentId/proposal-decisions", async (request, reply) => {
+    try {
+      if (!dependencies.engineeringIntentPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "Engineering Intent persistence is not configured", 503);
+      const params = { intentId: engineeringIntentIdSchema.parse(request.params.intentId) };
+      const body = engineeringProposalDecisionRecordSchema.parse(request.body);
+      const identity = await validateHumanBearer(request, dependencies);
+      if (identity.organizationId !== body.organizationId) throw new CloudDomainError("ORGANIZATION_MISMATCH", "human identity is not in the requested organization", 403);
+      const membership = await dependencies.resolveMembership(identity, body.workspaceId);
+      if (!membership.membershipActive || !membership.userId) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "an active workspace membership is required", 403);
+      return reply.code(201).send(await recordEngineeringProposalDecision(dependencies.engineeringIntentPrisma, membership.userId, { ...body, intentId: params.intentId }));
+    } catch (error) {
+      const domain = asCloudError(error, "ENGINEERING_PROPOSAL_DECISION_REJECTED", 400);
       return reply.code(domain.httpStatus).send({ error: domain.code });
     }
   });

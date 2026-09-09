@@ -11,6 +11,10 @@ import {
   PM_OPERATING_CONTRACT,
   pmOperatingContractDigest,
   validateEngineeringIntentRevision,
+  evaluateEngineeringProposalTransition,
+  type EngineeringProposalMateriality,
+  type EngineeringProposalPromotionBasis,
+  type EngineeringProposalRequestedDisposition,
   type EngineeringIntent,
 } from "@planloop/shared-contracts";
 import {
@@ -37,6 +41,33 @@ export interface EngineeringIntentRevisionInput {
   expectedCurrentRevision: number;
   payload: unknown;
   payloadDigest: string;
+  proposalDecision?: EngineeringProposalDecisionInput;
+}
+
+export interface EngineeringProposalDecisionInput {
+  baseRevision: number;
+  frozenScopeDigest: string;
+  incomingSemanticIdentityDigest?: string | null;
+  requestedDisposition?: EngineeringProposalRequestedDisposition;
+  promotionBasis?: EngineeringProposalPromotionBasis | null;
+  evidenceReferences?: readonly string[];
+  materiality?: EngineeringProposalMateriality;
+  proposalSource?: string | null;
+}
+
+export interface EngineeringProposalDecisionReadback {
+  id: string;
+  intentId: string;
+  intentRevision: number;
+  baseRevision: number;
+  proposalDigest: string;
+  frozenScopeDigest: string;
+  decisionDigest: string;
+  disposition: string;
+  promotionBasis: string | null;
+  evidenceReferences: readonly string[];
+  policyVersion: number;
+  decidedAt: string;
 }
 
 export interface EngineeringIntentGoalLinkInput {
@@ -58,6 +89,7 @@ export interface EngineeringIntentReadback {
     revisionId: string;
     state: EngineeringIntent["state"];
     payloadDigest: string;
+    frozenScopeDigest: string | null;
     payload: EngineeringIntent;
     createdAt: string;
     updatedAt: string;
@@ -67,10 +99,17 @@ export interface EngineeringIntentReadback {
     relationship: "NONE" | "LINKED_FROM_INTENT_REVISION";
     authority: "CLOUD_AUTHORITATIVE" | "NOT_PROVEN";
   };
+  proposalDecision: EngineeringProposalDecisionReadback | null;
 }
 
 const DIGEST_PATTERN = /^[a-f0-9]{64}$/u;
 const INTENT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u;
+const PROMOTION_EVENT_ACTIONS: Record<EngineeringProposalPromotionBasis, readonly string[]> = {
+  NEW_EVIDENCE: ["ENGINEERING_EVIDENCE_RECORDED", "ENGINEERING_VERIFIER_EVIDENCE_RECORDED", "ENGINEERING_RUNTIME_EVIDENCE_RECORDED"],
+  ACCEPTANCE_GAP: ["ENGINEERING_ACCEPTANCE_GAP_RECORDED"],
+  MATERIAL_RISK: ["ENGINEERING_MATERIAL_RISK_RECORDED"],
+  MATERIAL_CONTRADICTION: ["ENGINEERING_MATERIAL_CONTRADICTION_RECORDED"],
+};
 
 function db(value: PrismaClient | Tx): Db {
   return value as Db;
@@ -90,8 +129,146 @@ function assertIntentId(value: unknown): string {
   return value;
 }
 
+function maturityForState(state: string): "FRAMING" | "DIVERGENCE" | "CHALLENGE" | "CONVERGENCE" | "FROZEN" | "EXECUTION" | "EVIDENCE_FEEDBACK" | "NOT_PROVEN" {
+  if (state === "INTENT_READY") return "FROZEN";
+  if (state === "NEEDS_ENGINEERING_READBACK") return "CHALLENGE";
+  if (state === "INTENT_DRAFT") return "FRAMING";
+  return "NOT_PROVEN";
+}
+
+function proposalDecisionReadback(row: any): EngineeringProposalDecisionReadback {
+  return {
+    id: row.id,
+    intentId: row.intentId,
+    intentRevision: row.intentRevision,
+    baseRevision: row.baseRevision,
+    proposalDigest: row.proposalDigest,
+    frozenScopeDigest: row.frozenScopeDigest,
+    decisionDigest: row.decisionDigest,
+    disposition: row.disposition,
+    promotionBasis: row.promotionBasis ?? null,
+    evidenceReferences: Array.isArray(row.evidenceReferences) ? row.evidenceReferences : [],
+    policyVersion: row.policyVersion,
+    decidedAt: new Date(row.decidedAt).toISOString(),
+  };
+}
+
+function proposalDecisionContextDigest(input: {
+  result: ReturnType<typeof evaluateEngineeringProposalTransition>;
+  baseRevision: number;
+  frozenScopeDigest: string;
+  incomingSemanticIdentityDigest?: string | null;
+  requestedDisposition?: EngineeringProposalRequestedDisposition;
+  promotionBasis?: EngineeringProposalPromotionBasis | null;
+  materiality?: EngineeringProposalMateriality;
+}): string {
+  return createHash("sha256").update(JSON.stringify({
+    policyVersion: input.result.policyVersion,
+    baseRevision: input.baseRevision,
+    frozenScopeDigest: input.frozenScopeDigest,
+    incomingSemanticIdentityDigest: input.incomingSemanticIdentityDigest ?? null,
+    requestedDisposition: input.requestedDisposition ?? null,
+    promotionBasis: input.promotionBasis ?? null,
+    materiality: input.materiality ?? null,
+    disposition: input.result.disposition,
+    rationale: input.result.rationale,
+    evidenceReferences: input.result.evidenceReferences,
+  })).digest("hex");
+}
+
+async function persistProposalDecision(tx: Tx, input: {
+  actorUserId: string;
+  head: any;
+  targetRevision: number;
+  proposalDigest: string;
+  decision: EngineeringProposalDecisionInput;
+}): Promise<EngineeringProposalDecisionReadback> {
+  if (!tx.engineeringProposalDecision?.create) domain("PROPOSAL_DECISION_PERSISTENCE_UNAVAILABLE", "proposal decision persistence is not configured", 503);
+  const frozenScopeDigest = assertDigest(input.decision.frozenScopeDigest, "frozenScopeDigest");
+  if (!Number.isInteger(input.decision.baseRevision) || input.decision.baseRevision < 1 || input.decision.baseRevision !== input.head.currentRevision || input.targetRevision !== input.decision.baseRevision + 1) {
+    domain("PROPOSAL_DECISION_STALE", "proposal decision does not apply to the current Intent revision", 409);
+  }
+  if (input.head.frozenScopeDigest !== null && input.head.frozenScopeDigest !== undefined && input.head.frozenScopeDigest !== frozenScopeDigest) {
+    domain("PROPOSAL_DECISION_STALE", "proposal decision frozen scope does not match the authoritative Intent scope", 409);
+  }
+  const result = evaluateEngineeringProposalTransition({
+    currentMaturity: maturityForState(input.head.currentState),
+    frozenSemanticIdentityDigest: frozenScopeDigest,
+    incomingSemanticIdentityDigest: input.decision.incomingSemanticIdentityDigest,
+    incomingProposalDigest: input.proposalDigest,
+    requestedDisposition: input.decision.requestedDisposition,
+    promotionBasis: input.decision.promotionBasis,
+    evidenceReferences: input.decision.evidenceReferences,
+    currentIntentId: input.head.id,
+    proposalIntentId: input.head.id,
+    materiality: input.decision.materiality,
+    proposalSource: input.decision.proposalSource,
+  });
+  const decisionDigest = proposalDecisionContextDigest({
+    result,
+    baseRevision: input.decision.baseRevision,
+    frozenScopeDigest,
+    incomingSemanticIdentityDigest: input.decision.incomingSemanticIdentityDigest,
+    requestedDisposition: input.decision.requestedDisposition,
+    promotionBasis: input.decision.promotionBasis,
+    materiality: input.decision.materiality,
+  });
+  if (result.disposition === "PROMOTE_REQUIRED_CHANGE" && result.promotionBasis !== null) await assertEvidenceReferences(tx, input.head, result.promotionBasis, result.evidenceReferences);
+  const existing = tx.engineeringProposalDecision.findFirst
+    ? await tx.engineeringProposalDecision.findFirst({ where: {
+      intentId: input.head.id,
+      organizationId: input.head.organizationId,
+      workspaceId: input.head.workspaceId,
+      intentRevision: input.targetRevision,
+      baseRevision: input.decision.baseRevision,
+      proposalDigest: input.proposalDigest,
+      frozenScopeDigest,
+      decisionDigest,
+      policyVersion: result.policyVersion,
+    }, orderBy: { decidedAt: "asc" } })
+    : null;
+  if (existing) return proposalDecisionReadback(existing);
+  const row = await tx.engineeringProposalDecision.create({ data: {
+    id: randomUUID(),
+    organizationId: input.head.organizationId,
+    workspaceId: input.head.workspaceId,
+    intentId: input.head.id,
+      intentRevision: input.targetRevision,
+      baseRevision: input.decision.baseRevision,
+    proposalDigest: input.proposalDigest,
+    frozenScopeDigest,
+    disposition: result.disposition,
+    promotionBasis: result.promotionBasis,
+    evidenceReferences: result.evidenceReferences as any,
+      policyVersion: result.policyVersion,
+      decisionDigest,
+    decidedAt: new Date(),
+  } });
+  await appendAudit(tx, input.actorUserId, input.head.organizationId, input.head.id, "ENGINEERING_PROPOSAL_DECISION_RECORDED", {
+    intentRevision: input.targetRevision,
+    proposalDigest: input.proposalDigest,
+    frozenScopeDigest,
+    disposition: result.disposition,
+    promotionBasis: result.promotionBasis,
+    evidenceReferences: result.evidenceReferences,
+    policyVersion: result.policyVersion,
+  });
+  return proposalDecisionReadback(row);
+}
+
 function assertScope(row: any, organizationId: string, workspaceId: string, code = "INTENT_SCOPE_MISMATCH"): void {
   if (!row || row.organizationId !== organizationId || row.workspaceId !== workspaceId) domain(code, "Engineering Intent scope does not match the requested organization and workspace", 403);
+}
+
+async function assertEvidenceReferences(tx: Tx, head: any, basis: EngineeringProposalPromotionBasis, references: readonly string[]): Promise<void> {
+  if (references.length === 0) domain("PROPOSAL_EVIDENCE_REQUIRED", "qualifying promotion requires authoritative evidence references", 409);
+  if (!tx.auditEvent?.findUnique) domain("PROPOSAL_EVIDENCE_AUTHORITY_UNAVAILABLE", "authoritative evidence lookup is not configured", 503);
+  for (const reference of references) {
+    const evidence = await tx.auditEvent.findUnique({ where: { id: reference } });
+    if (!evidence || evidence.organizationId !== head.organizationId || evidence.resourceId !== head.id || !PROMOTION_EVENT_ACTIONS[basis].includes(evidence.action)) {
+      domain("PROPOSAL_EVIDENCE_REFERENCE_INVALID", "evidence reference is missing or outside the Intent scope", 409);
+    }
+  }
 }
 
 async function assertTenant(tx: Tx, organizationId: string, workspaceId: string): Promise<void> {
@@ -138,7 +315,7 @@ async function lockHead(tx: Tx, intentId: string): Promise<any> {
 }
 
 async function readbackInTransaction(tx: Tx, intentId: string, scope?: { organizationId?: string; workspaceId?: string }): Promise<EngineeringIntentReadback> {
-  const head = await tx.engineeringIntent.findUnique({ where: { id: intentId } });
+  const head: any = await tx.engineeringIntent.findUnique({ where: { id: intentId } });
   if (!head) domain("INTENT_NOT_FOUND", "Engineering Intent was not found", 404);
   if (scope?.organizationId !== undefined && scope?.workspaceId !== undefined) assertScope(head, scope.organizationId, scope.workspaceId);
   const revision = await tx.engineeringIntentRevision.findUnique({ where: { intentId_revisionNumber: { intentId, revisionNumber: head.currentRevision } } });
@@ -151,6 +328,13 @@ async function readbackInTransaction(tx: Tx, intentId: string, scope?: { organiz
     if (!goal || goal.organizationId !== head.organizationId || goal.workspaceId !== head.workspaceId) domain("INTENT_GOAL_LINK_CORRUPT", "linked Goal does not match the authoritative Intent scope", 503);
     await assertLinkedGoalVersion(tx, head, revision, goal);
   }
+  let proposalDecision: EngineeringProposalDecisionReadback | null = null;
+  if (tx.engineeringProposalDecision?.findFirst) {
+    const decision = await tx.engineeringProposalDecision.findFirst({ where: {
+      intentId: head.id, organizationId: head.organizationId, workspaceId: head.workspaceId, intentRevision: head.currentRevision,
+    }, orderBy: { decidedAt: "desc" } });
+    if (decision) proposalDecision = proposalDecisionReadback(decision);
+  }
   return {
     authority: "CLOUD_AUTHORITATIVE",
     source: "CLOUD_CONTROL_PLANE",
@@ -162,6 +346,7 @@ async function readbackInTransaction(tx: Tx, intentId: string, scope?: { organiz
       revisionId: revision.id,
       state: parsed.state,
       payloadDigest: revision.payloadDigest,
+      frozenScopeDigest: head.frozenScopeDigest ?? null,
       payload: parsed,
       createdAt: new Date(head.createdAt).toISOString(),
       updatedAt: new Date(head.updatedAt).toISOString(),
@@ -171,6 +356,7 @@ async function readbackInTransaction(tx: Tx, intentId: string, scope?: { organiz
       relationship: goal ? "LINKED_FROM_INTENT_REVISION" : "NONE",
       authority: goal ? "CLOUD_AUTHORITATIVE" : "NOT_PROVEN",
     },
+    proposalDecision,
   };
 }
 
@@ -186,8 +372,9 @@ export async function createEngineeringIntent(prisma: PrismaClient, actorUserId:
     const now = new Date();
     await tx.engineeringIntent.create({ data: {
       id: intentId, organizationId: input.organizationId, workspaceId: input.workspaceId, currentRevision: 1, currentState: payload.state,
+      frozenScopeDigest: payload.state === "INTENT_READY" ? digest : null,
       goalId: null, createdByUserId: actorUserId, createdAt: now, updatedAt: now,
-    } });
+    } as any });
     await tx.engineeringIntentRevision.create({ data: {
       id: payload.revisionIdentity.revisionId, intentId, organizationId: input.organizationId, workspaceId: input.workspaceId,
       revisionNumber: 1, payload: payload as any, payloadDigest: digest, reason: payload.revisionIdentity.reason, recordedByUserId: actorUserId, createdAt: now,
@@ -214,14 +401,65 @@ export async function appendEngineeringIntentRevision(prisma: PrismaClient, acto
     const previous = parsedPayload(current.payload, current.payloadDigest).payload;
     if (previous.revisionIdentity.revisionNumber !== head.currentRevision) domain("INTENT_READBACK_CORRUPT", "current Engineering Intent revision number is corrupt", 503);
     if (payload.revisionIdentity.revisionNumber !== head.currentRevision + 1) domain("INTENT_REVISION_INVALID", "next Engineering Intent revision must increment by one", 409);
+    if (head.currentState === "INTENT_READY" && !input.proposalDecision) {
+      domain("PROPOSAL_DECISION_REQUIRED", "an Intent revision from INTENT_READY requires a persisted qualifying proposal decision", 409);
+    }
     try { validateEngineeringIntentRevision(previous, payload); } catch { domain("INTENT_REVISION_TRANSITION_INVALID", "Engineering Intent revision transition is invalid", 409); }
+    let persistedDecision: EngineeringProposalDecisionReadback | null = null;
+    if (input.proposalDecision) {
+      persistedDecision = await persistProposalDecision(tx, {
+        actorUserId,
+        head,
+        targetRevision: payload.revisionIdentity.revisionNumber,
+        proposalDigest: digest,
+        decision: input.proposalDecision,
+      });
+      if (persistedDecision.disposition !== "PROMOTE_REQUIRED_CHANGE") {
+        domain("PROPOSAL_TRANSITION_NOT_AUTHORIZED", `proposal disposition ${persistedDecision.disposition} cannot authorize an Intent revision`, 409);
+      }
+    }
     await tx.engineeringIntentRevision.create({ data: {
       id: payload.revisionIdentity.revisionId, intentId, organizationId: head.organizationId, workspaceId: head.workspaceId,
       revisionNumber: payload.revisionIdentity.revisionNumber, payload: payload as any, payloadDigest: digest, reason: payload.revisionIdentity.reason, recordedByUserId: actorUserId,
-    } });
-    await tx.engineeringIntent.update({ where: { id: intentId }, data: { currentRevision: payload.revisionIdentity.revisionNumber, currentState: payload.state, updatedAt: new Date() } });
-    await appendAudit(tx, actorUserId, head.organizationId, intentId, "ENGINEERING_INTENT_REVISION_APPENDED", { revision: payload.revisionIdentity.revisionNumber, state: payload.state, payloadDigest: digest });
+      proposalDecisionId: persistedDecision?.id ?? null,
+    } as any });
+    await tx.engineeringIntent.update({ where: { id: intentId }, data: { currentRevision: payload.revisionIdentity.revisionNumber, currentState: payload.state, frozenScopeDigest: head.frozenScopeDigest ?? (payload.state === "INTENT_READY" ? digest : null), updatedAt: new Date() } as any });
+    await appendAudit(tx, actorUserId, head.organizationId, intentId, "ENGINEERING_INTENT_REVISION_APPENDED", { revision: payload.revisionIdentity.revisionNumber, state: payload.state, payloadDigest: digest, proposalDecisionId: persistedDecision?.id ?? null });
     return readbackInTransaction(tx, intentId, input);
+  });
+}
+
+export interface EngineeringProposalDecisionRecordInput {
+  intentId: string;
+  organizationId: string;
+  workspaceId: string;
+  expectedCurrentRevision: number;
+  proposalDigest: string;
+  proposalDecision: EngineeringProposalDecisionInput;
+}
+
+/**
+ * Persist a deterministic proposal disposition without mutating the Intent.
+ * This is the durable cross-chat/restart handoff for ECHO, DISCOVERY,
+ * OPTIONAL, PM_DECISION_REQUIRED, and qualifying promotion decisions.
+ */
+export async function recordEngineeringProposalDecision(prisma: PrismaClient, actorUserId: string, input: EngineeringProposalDecisionRecordInput): Promise<EngineeringProposalDecisionReadback> {
+  const intentId = assertIntentId(input.intentId);
+  const proposalDigest = assertDigest(input.proposalDigest, "proposalDigest");
+  if (!Number.isInteger(input.expectedCurrentRevision) || input.expectedCurrentRevision < 1) domain("INTENT_REVISION_INVALID", "expectedCurrentRevision must be positive", 400);
+  const client = db(prisma);
+  return (client.$transaction as any)(async (tx: Tx) => {
+    const head = await lockHead(tx, intentId);
+    if (!head) domain("INTENT_NOT_FOUND", "Engineering Intent was not found", 404);
+    assertScope(head, input.organizationId, input.workspaceId);
+    if (head.currentRevision !== input.expectedCurrentRevision) domain("INTENT_REVISION_CONFLICT", "Engineering Intent head is stale; proposal decision was not recorded", 409);
+    return persistProposalDecision(tx, {
+      actorUserId,
+      head,
+      targetRevision: input.expectedCurrentRevision + 1,
+      proposalDigest,
+      decision: input.proposalDecision,
+    });
   });
 }
 

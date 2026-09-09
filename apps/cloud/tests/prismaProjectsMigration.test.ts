@@ -13,9 +13,12 @@ describe("Projects Prisma persistence contract", () => {
       .filter((entry) => entry.isDirectory())
       .map((entry) => entry.name)
       .sort();
-    expect(migrations.at(-3)).toBe("0018_goal_repo_binding_append_only");
-    expect(migrations.at(-2)).toBe(migrationName);
-    expect(migrations.at(-1)).toBe("0020_goal_git_custody_durable");
+    expect(migrations.at(-6)).toBe("0018_goal_repo_binding_append_only");
+    expect(migrations.at(-5)).toBe(migrationName);
+    expect(migrations.at(-4)).toBe("0020_goal_git_custody_durable");
+    expect(migrations.at(-3)).toBe("0021_engineering_intent_persistence");
+    expect(migrations.at(-2)).toBe("0022_capability_policy_foundation");
+    expect(migrations.at(-1)).toBe("0023_proposal_decision_persistence");
   });
 
   it("creates durable Project and ProjectCard tables with isolation FKs and no destructive DDL", () => {
