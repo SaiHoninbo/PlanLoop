@@ -8,7 +8,7 @@ import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { parseConfig } from "../src/config.js";
+import { MANAGED_RUNTIME_PORT, parseConfig } from "../src/config.js";
 import { assertPublicRuntimeAdmission, createReadonlyApp } from "../src/index.js";
 import { createControlledPolicyContext, createPolicyContext } from "../src/policy.js";
 import { buildHealthPayload, buildStatusPayload } from "../src/status.js";
@@ -123,21 +123,21 @@ test("status diagnosis preserves fail-closed invalid project target state", asyn
   }
 });
 
-test("process entrypoint reserves 8788 for managed access exchange while preserving disposable legacy 8787", () => {
+test("process entrypoint reserves 8888 for managed access exchange while preserving disposable legacy 8787", () => {
   const previousProvenance = process.env.MCP_REQUIRE_REPO_PROVENANCE;
   const previousRoots = process.env.MCP_ROOTS;
   try {
     delete process.env.MCP_REQUIRE_REPO_PROVENANCE;
     const rejectedArguments = [
-      ["--root", "/private/tmp/legacy-root", "--port", "8788"],
-      ["--root-map", "first=/private/tmp/first", "--port", "8788"],
-      ["--root-map", "first=/private/tmp/first", "--root-map", "second=/private/tmp/second", "--port", "8788"],
-      ["--root", "/private/tmp/legacy-root", "--controlled", "--control-plane-url", "https://cloud.example", "--port", "8788"],
+      ["--root", "/private/tmp/legacy-root", "--port", String(MANAGED_RUNTIME_PORT)],
+      ["--root-map", "first=/private/tmp/first", "--port", String(MANAGED_RUNTIME_PORT)],
+      ["--root-map", "first=/private/tmp/first", "--root-map", "second=/private/tmp/second", "--port", String(MANAGED_RUNTIME_PORT)],
+      ["--root", "/private/tmp/legacy-root", "--controlled", "--control-plane-url", "https://cloud.example", "--port", String(MANAGED_RUNTIME_PORT)],
     ];
     for (const arguments_ of rejectedArguments) {
       assert.throws(
         () => assertPublicRuntimeAdmission(parseConfig(arguments_)),
-        /Port 8788 is reserved/,
+        new RegExp(`Port ${MANAGED_RUNTIME_PORT} is reserved`),
       );
     }
     process.env.MCP_ROOTS = "first=/private/tmp/first,second=/private/tmp/second";
@@ -175,7 +175,7 @@ test("process entrypoint reserves 8788 for managed access exchange while preserv
       "--local-root-approvals-file",
       "/private/tmp/local-root-approvals.json",
       "--port",
-      "8788",
+      String(MANAGED_RUNTIME_PORT),
     ];
     const managedBootstrapRejections = [
       ["--root", "/private/tmp/planloop-bootstrap", ...managedArguments],
@@ -190,13 +190,13 @@ test("process entrypoint reserves 8788 for managed access exchange while preserv
     for (const arguments_ of managedBootstrapRejections) {
       assert.throws(
         () => assertPublicRuntimeAdmission(parseConfig(arguments_)),
-        /Port 8788 is reserved/,
+        new RegExp(`Port ${MANAGED_RUNTIME_PORT} is reserved`),
       );
     }
     process.env.MCP_ROOTS = "planloop=/private/tmp/planloop-bootstrap,desktop_control=/private/tmp/desktop-control";
     assert.throws(
       () => assertPublicRuntimeAdmission(parseConfig(managedArguments)),
-      /Port 8788 is reserved/,
+      new RegExp(`Port ${MANAGED_RUNTIME_PORT} is reserved`),
     );
     delete process.env.MCP_ROOTS;
 
@@ -262,7 +262,7 @@ test("direct process entrypoint rejects arbitrary bootstrap roots with fully val
     "--control-plane-url", "https://cloud.example",
     "--device-repo-mappings-file", mappingsPath,
     "--local-root-approvals-file", approvalsPath,
-    "--port", "8788",
+    "--port", String(MANAGED_RUNTIME_PORT),
   ];
   const rejectedBootstraps = [
     ["--root", attackerRoot],
@@ -299,7 +299,7 @@ test("direct process entrypoint rejects arbitrary bootstrap roots with fully val
       assert.equal(child.status, 1);
       assert.match(
         `${child.stderr}\n${child.stdout}`,
-        /Port 8788 is reserved|MANAGED_REPOSITORY_AUTHORITY_INVALID/,
+        new RegExp(`Port ${MANAGED_RUNTIME_PORT} is reserved|MANAGED_REPOSITORY_AUTHORITY_INVALID`),
       );
       assert.doesNotMatch(`${child.stderr}\n${child.stdout}`, /listening on/);
     }
@@ -590,6 +590,48 @@ test("configured 8787 local auth protects every route except minimal health", as
 
       const rootRoute = await fetch(`${baseUrl}/`);
       assert.equal(rootRoute.status, 401);
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  });
+});
+
+test("configured 8787 Cloudflare Access mode exposes metadata and rejects unsigned requests", async () => {
+  await withPolicyContext([], async ({ policyContext }) => {
+    policyContext.config.localAuthMode = "cloudflare_access";
+    policyContext.config.cloudflareAccessAuth = {
+      teamDomain: "https://team.cloudflareaccess.test",
+      audience: "mcp-audience-tag",
+      publicOrigin: "https://mcp.foodiebro.tech",
+      oauthScopes: ["openid", "profile"],
+    };
+    const app = createReadonlyApp(policyContext);
+    const server = await new Promise<import("node:http").Server>(resolve => {
+      const httpServer = app.listen(0, "127.0.0.1", () => resolve(httpServer));
+    });
+
+    try {
+      const address = server.address();
+      assert.ok(address && typeof address !== "string");
+      const baseUrl = `http://127.0.0.1:${address.port}`;
+
+      assert.equal((await fetch(`${baseUrl}/health`)).status, 200);
+      const metadata = await fetch(`${baseUrl}/.well-known/oauth-protected-resource/mcp`);
+      assert.equal(metadata.status, 200);
+      assert.deepEqual(await metadata.json(), {
+        resource: "https://mcp.foodiebro.tech/mcp",
+        authorization_servers: ["https://mcp.foodiebro.tech"],
+        scopes_supported: ["openid", "profile"],
+        bearer_methods_supported: ["header"],
+      });
+
+      const unauthenticated = await fetch(`${baseUrl}/status`);
+      assert.equal(unauthenticated.status, 401);
+      assert.equal(
+        unauthenticated.headers.get("www-authenticate"),
+        'Bearer resource_metadata="https://mcp.foodiebro.tech/.well-known/oauth-protected-resource/mcp"',
+      );
+      assert.deepEqual(await unauthenticated.json(), { error: "LOCAL_AUTH_REQUIRED" });
     } finally {
       await new Promise<void>(resolve => server.close(() => resolve()));
     }

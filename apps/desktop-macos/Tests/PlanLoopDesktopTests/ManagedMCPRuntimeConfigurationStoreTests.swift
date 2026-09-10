@@ -60,7 +60,7 @@ struct ManagedMCPRuntimeConfigurationStoreTests {
         )
 
         #expect(first.endpointIdentity == second.endpointIdentity)
-        #expect(first.port == 8788)
+        #expect(first.port == DesktopConfiguration.managedMCPPort)
         #expect(first.rootPath == root.path)
         #expect((try FileManager.default.attributesOfItem(atPath: first.endpointIdentityURL.path)[.posixPermissions] as? NSNumber)?.intValue == 0o600)
         #expect((try FileManager.default.attributesOfItem(atPath: first.mappingsURL.path)[.posixPermissions] as? NSNumber)?.intValue == 0o600)
@@ -90,7 +90,7 @@ struct ManagedMCPRuntimeConfigurationStoreTests {
         #expect(descriptor?["endpointIdentityFile"] as? String == first.endpointIdentityURL.path)
         #expect(descriptor?["mappingsFile"] as? String == first.mappingsURL.path)
         #expect(descriptor?["approvalsFile"] as? String == first.approvalsURL.path)
-        #expect(descriptor?["port"] as? Int == 8788)
+        #expect(descriptor?["port"] as? Int == DesktopConfiguration.managedMCPPort)
     }
 
     @Test

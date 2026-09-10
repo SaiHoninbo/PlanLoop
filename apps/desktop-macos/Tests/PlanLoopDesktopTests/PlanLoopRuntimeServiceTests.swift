@@ -62,7 +62,7 @@ struct PlanLoopRuntimeServiceTests {
           "mode": "controlled_readonly",
           "server": { "name": "readonly-filesystem-mcp", "version": "0.1.0" },
           "active_profile": { "name": "default", "root_label": "BOUND_REPOSITORY", "root_count": 1 },
-          "transport": { "host": "127.0.0.1", "port": 8788, "mcp_path": "/mcp" }
+          "transport": { "host": "127.0.0.1", "port": 8888, "mcp_path": "/mcp" }
         }
         """.utf8)
 
@@ -72,7 +72,7 @@ struct PlanLoopRuntimeServiceTests {
         #expect(decoded.mode == "controlled_readonly")
         #expect(decoded.activeProfile.rootLabel == "BOUND_REPOSITORY")
         #expect(decoded.activeProfile.rootCount == 1)
-        #expect(decoded.transport.port == 8788)
+        #expect(decoded.transport.port == DesktopConfiguration.managedMCPPort)
         #expect(decoded.transport.host == "127.0.0.1")
         #expect(decoded.transport.mcpPath == "/mcp")
     }

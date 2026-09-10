@@ -870,7 +870,7 @@ final class DesktopStore: ObservableObject {
                 refreshProductReadiness()
                 return
             }
-            notice = "Cloud repository authority 已 materialize；Desktop 正式 runtime 使用 planloop-tunnel / local 8788。Descriptor：\(managedRuntime.descriptorURL.lastPathComponent)"
+            notice = "Cloud repository authority 已 materialize；Desktop 正式 runtime 使用 planloop-tunnel / local 8888。Descriptor：\(managedRuntime.descriptorURL.lastPathComponent)"
             chatGPTReadbackIngress.beginSession()
             chatGPTReadbackIngress.start()
             runtimeService.startManaged(

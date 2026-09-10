@@ -27,7 +27,7 @@ struct MCPToolSurfaceFingerprint {
         "list_dir", "list_repositories", "planloop_context_get", "planloop_genesis_admission_intent_prepare", "planloop_goal_state_get",
         "planloop_implementation_gap_get", "planloop_project_state_get", "planloop_review_packet_get",
         "planloop_run_get", "planloop_runs_list", "planloop_source_change_summary_get", "read_file",
-        "read_files", "resolve_repository", "review_skills_list", "review_skills_resolve",
+        "read_files", "repo_git_snapshot_get", "resolve_repository", "review_skills_list", "review_skills_resolve",
         "review_skills_validate", "search_text",
     ]
     private static let reservedKeys: Set<String> = ["__proto__", "constructor", "prototype"]

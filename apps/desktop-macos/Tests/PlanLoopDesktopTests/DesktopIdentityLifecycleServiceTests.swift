@@ -773,7 +773,7 @@ struct DesktopIdentityLifecycleServiceTests {
         #expect(managedStore.materializationCount == 1)
         let activeAuthority = authorities.values.compactMap { $0 }.last
         #expect(activeAuthority?.endpointIdentity == "endpoint_identity_123456")
-        #expect(activeAuthority?.managedRuntime?.port == 8788)
+        #expect(activeAuthority?.managedRuntime?.port == DesktopConfiguration.managedMCPPort)
         #expect(activeAuthority?.repositoryId == "repository-1")
         service.stop()
     }
@@ -2160,7 +2160,7 @@ private final class MockManagedRuntimeStore: ManagedMCPRuntimeConfigurationStori
             descriptorURL: URL(fileURLWithPath: "/tmp/managed-mcp-runtime.json"),
             rootAlias: "planloop",
             rootPath: "/tmp/PlanLoop",
-            port: 8788,
+            port: DesktopConfiguration.managedMCPPort,
             controlPlaneURL: URL(string: "https://cloud.example")!,
         )
     }

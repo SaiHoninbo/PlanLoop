@@ -7,7 +7,7 @@ export const FROZEN_TOOL_NAMES = [
   "list_dir", "list_repositories", "planloop_context_get", "planloop_genesis_admission_intent_prepare", "planloop_goal_state_get",
   "planloop_implementation_gap_get", "planloop_project_state_get", "planloop_review_packet_get",
   "planloop_run_get", "planloop_runs_list", "planloop_source_change_summary_get", "read_file",
-  "read_files", "resolve_repository", "review_skills_list", "review_skills_resolve",
+  "read_files", "repo_git_snapshot_get", "resolve_repository", "review_skills_list", "review_skills_resolve",
   "review_skills_validate", "search_text",
 ] as const;
 
@@ -39,6 +39,7 @@ export const PHASE2_TOOL_ROUTING_GUIDANCE: Readonly<Record<string, string>> = Ob
   review_skills_resolve: "Use to resolve a caller-provided Review Skills request; it does not execute a skill.",
   review_skills_validate: "Use to validate a Review Skills request or registry projection without making an acceptance decision.",
   search_text: "Use for bounded literal text search under an explicitly selected allowlisted root after repository resolution. Next best tool: read_file for a hit, then read_files for known related files; broaden a zero-hit search at most once.",
+  repo_git_snapshot_get: "Use to read current local Git branch, HEAD, comparison ref, cleanliness, and bounded changed-path metadata for an explicit repository alias. It never writes, refreshes remotes, or exposes absolute paths.",
 });
 
 export type FrozenToolName = typeof FROZEN_TOOL_NAMES[number];
@@ -66,6 +67,7 @@ export const HUMAN_TOOL_TITLES: Readonly<Record<FrozenToolName, string>> = Objec
   review_skills_list: "List Review Skills",
   review_skills_resolve: "Resolve Review Skill",
   review_skills_validate: "Validate Review Skill",
+  repo_git_snapshot_get: "Get Repository Git Snapshot",
   search_text: "Search Text",
 });
 
@@ -88,6 +90,7 @@ const HUMAN_TOOL_DESCRIPTIONS: Readonly<Record<FrozenToolName, string>> = Object
   review_skills_resolve: "Resolve a caller-provided Review Skills request without executing it.",
   review_skills_validate: "Validate a Review Skills request or registry projection.",
   search_text: "Search bounded literal text beneath an allowlisted repository root.",
+  repo_git_snapshot_get: "Read a bounded local Git snapshot for an explicit repository and local comparison ref.",
 });
 
 type ToolRegistryEntry = {

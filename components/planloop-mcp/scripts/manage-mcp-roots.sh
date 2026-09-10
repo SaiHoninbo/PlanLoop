@@ -198,12 +198,14 @@ append_repo_mapping() {
   fi
   if grep -Eq 'SAME_REPO_WORKTREE|SAME_LOGICAL_REPO' <<<"$mutation_output"; then
     local confirmation
-    read -r -p "要建立第二個 ACTIVE checkout 嗎？輸入「確認第二個 ACTIVE」: " confirmation
+    read -r -p "要建立第二個 ACTIVE checkout 嗎？[y/N] " confirmation || confirmation=""
+    confirmation="$(printf '%s' "$confirmation" | tr '[:upper:]' '[:lower:]')"
     confirmation="$(trim_line "$confirmation")"
-    if [[ "$confirmation" == "確認第二個 ACTIVE" ]]; then
+    if [[ "$confirmation" == "y" ]]; then
       MCP_ROOT_ALIAS="$alias_name" "$node_bin" "$ROOT_MUTATION_SCRIPT" add "$repo_path" "$CONFIG_PATH" "$metadata_path" --confirm-identity-duplicate
       return $?
     fi
+    echo "已取消建立第二個 ACTIVE checkout。"
   fi
   return "$mutation_status"
 }

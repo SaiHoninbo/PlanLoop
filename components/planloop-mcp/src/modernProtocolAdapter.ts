@@ -12,7 +12,17 @@ import {
 import type { PolicyContext } from "./policy.js";
 
 export const MODERN_RUNTIME_ENABLEMENT_ENV = "PLANLOOP_MCP_MODERN_RUNTIME_ENABLED" as const;
-const LEGACY_PROTOCOL_VERSION = "2025-11-25" as const;
+/**
+ * ChatGPT and other MCP clients may still negotiate any of the published
+ * 2025 revisions. Keep this an explicit allow-list: accepting every
+ * date-shaped value would turn a protocol typo or future incompatible
+ * revision into an accidental legacy downgrade.
+ */
+const LEGACY_PROTOCOL_VERSIONS = new Set([
+  "2025-03-26",
+  "2025-06-18",
+  "2025-11-25",
+]);
 const MODERN_PROTOCOL_VERSION = "2026-07-28" as const;
 
 export type ProtocolVersionHeaderValidation =
@@ -48,7 +58,7 @@ export function validateProtocolVersionHeader(
       message: "MCP-Protocol-Version must be an ISO date version.",
     };
   }
-  if (header !== LEGACY_PROTOCOL_VERSION && header !== MODERN_PROTOCOL_VERSION) {
+  if (!LEGACY_PROTOCOL_VERSIONS.has(header) && header !== MODERN_PROTOCOL_VERSION) {
     return {
       valid: false,
       code: -32022,

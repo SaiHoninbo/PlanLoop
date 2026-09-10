@@ -38,7 +38,7 @@ struct RuntimeCommandBuilder {
             "--local-root-approvals-file", approvalsURL.path,
             // The managed mapping/approval files provide request-scoped
             // authority. This single bootstrap mapping is still required so
-            // the 8788 process has a stable PLANLOOP runtime identity.
+            // the 8888 process has a stable PLANLOOP runtime identity.
             "--root-map", "\(root.alias)=\(root.path)",
         ]
     }

@@ -43,6 +43,7 @@ import { registerReadFilesTool } from "./tools/readFiles.js";
 import { registerReviewSkillsTools } from "./tools/reviewSkills.js";
 import { registerSearchTextTool } from "./tools/searchText.js";
 import { registerRepositorySelectionTools } from "./tools/repositorySelection.js";
+import { registerRepositoryGitSnapshotTool } from "./tools/repositoryGitSnapshot.js";
 import { registerPlanloopSemanticTools } from "./tools/planloopSemantic.js";
 import { registerPmInteractiveSurface } from "./apps/pmInteractiveSurface.js";
 import { registerGenesisAdmissionHandoff } from "./apps/genesisAdmissionHandoff.js";
@@ -76,6 +77,11 @@ import {
   type ToolSurfaceStatusReadback,
 } from "./toolSurface.js";
 import { localAuthTokenMatches } from "./localAuth.js";
+import {
+  buildCloudflareResourceMetadata,
+  buildCloudflareWwwAuthenticate,
+  cloudflareAccessAssertionMatches,
+} from "./cloudflareAccessAuth.js";
 
 const LOCALHOST_CONSOLE_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
 const REPOSITORY_ALIAS_HEADER = "x-planloop-repository-alias";
@@ -533,6 +539,7 @@ function buildMcpServer(policyContext: Awaited<ReturnType<typeof createPolicyCon
   registerReviewSkillsTools(server);
   registerSearchTextTool(server, policyContext);
   registerRepositorySelectionTools(server, policyContext);
+  registerRepositoryGitSnapshotTool(server, policyContext);
   registerPlanloopSemanticTools(server, policyContext);
   registerGenesisAdmissionIntentTool(server, policyContext);
   registerPmInteractiveSurface(server);
@@ -564,6 +571,7 @@ function buildModernMcpServer(policyContext: Awaited<ReturnType<typeof createPol
   registerReviewSkillsTools(compatibleServer);
   registerSearchTextTool(compatibleServer, policyContext);
   registerRepositorySelectionTools(compatibleServer, policyContext);
+  registerRepositoryGitSnapshotTool(compatibleServer, policyContext);
   registerPlanloopSemanticTools(compatibleServer, policyContext);
   registerGenesisAdmissionIntentTool(compatibleServer, policyContext);
   registerPmInteractiveSurface(compatibleServer);
@@ -688,14 +696,28 @@ export function createReadonlyApp(
   // route except the deliberately minimal liveness check.  Do not accept a
   // loopback bypass here: a Cloudflare tunnel process also connects through
   // loopback, so a source-address exception would defeat the guard.
-  if (config.port === LEGACY_LOCAL_PORT && config.localAuthToken) {
-    app.use((req: Request, res: Response, next) => {
-      if (req.path === "/health") {
+  // `localAuthMode` is populated by parseConfig. Keep the token-only fallback
+  // for callers that construct an AppConfig directly (including older tests and
+  // embedded users) so adding the explicit mode does not silently remove an
+  // already-configured bearer guard.
+  const localAuthMode = config.localAuthMode ?? (config.localAuthToken ? "bearer" : undefined);
+  if (config.port === LEGACY_LOCAL_PORT && localAuthMode) {
+    app.use(async (req: Request, res: Response, next) => {
+      const isResourceMetadata = req.path === "/.well-known/oauth-protected-resource" || req.path === "/.well-known/oauth-protected-resource/mcp";
+      if (req.path === "/health" || isResourceMetadata) {
         next();
         return;
       }
-      if (!localAuthTokenMatches(req.headers, config.localAuthToken!)) {
-        res.setHeader("www-authenticate", 'Bearer realm="mcp-local"');
+
+      const authenticated = localAuthMode === "bearer"
+        ? Boolean(config.localAuthToken && localAuthTokenMatches(req.headers, config.localAuthToken))
+        : Boolean(config.cloudflareAccessAuth && await cloudflareAccessAssertionMatches(req.headers, config.cloudflareAccessAuth));
+      if (!authenticated) {
+        if (localAuthMode === "cloudflare_access" && config.cloudflareAccessAuth) {
+          res.setHeader("www-authenticate", buildCloudflareWwwAuthenticate(config.cloudflareAccessAuth, config.mcpPath));
+        } else {
+          res.setHeader("www-authenticate", 'Bearer realm="mcp-local"');
+        }
         res.status(401).json({ error: "LOCAL_AUTH_REQUIRED" });
         return;
       }
@@ -749,6 +771,16 @@ export function createReadonlyApp(
     res.json(buildHealthPayload(policyContext, statusToolSurface));
   });
 
+  if (config.cloudflareAccessAuth) {
+    const metadata = buildCloudflareResourceMetadata(config.cloudflareAccessAuth, config.mcpPath);
+    app.get("/.well-known/oauth-protected-resource", (_req: Request, res: Response) => {
+      res.json(metadata);
+    });
+    app.get("/.well-known/oauth-protected-resource/mcp", (_req: Request, res: Response) => {
+      res.json(metadata);
+    });
+  }
+
   app.get("/status", (_req: Request, res: Response) => {
     res.json(buildStatusPayload(policyContext, statusToolSurface));
   });
@@ -795,7 +827,7 @@ export function createReadonlyApp(
 
   // Engineering Intent writes are an independent, human-bearer-authenticated
   // PM lane. The canonical /mcp filesystem connector remains readonly and
-  // keeps its frozen eighteen-tool surface; this route only exposes the two
+  // keeps its frozen nineteen-tool surface; this route only exposes the two
   // typed Cloud Intent operations.
   app.post(PM_INTENT_MCP_PATH, async (req: Request, res: Response) => {
     try {

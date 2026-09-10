@@ -19,6 +19,23 @@ CAPTURE_FILE="$TEMP_ROOT/local-launch.txt"
 mkdir -p "$COMPONENT_ROOT/scripts" "$BIN_DIR" "$TEMP_ROOT/repo"
 cp "$SOURCE_ROOT/scripts/runtime-common.sh" "$COMPONENT_ROOT/scripts/runtime-common.sh"
 cp "$SOURCE_ROOT/scripts/start-mcp-local.sh" "$COMPONENT_ROOT/scripts/start-mcp-local.sh"
+mkdir -p "$COMPONENT_ROOT/config"
+cp "$SOURCE_ROOT/config/access-identity-binding.json" "$COMPONENT_ROOT/config/access-identity-binding.json"
+
+BINDING_VALUES="$(node --input-type=module - "$COMPONENT_ROOT/config/access-identity-binding.json" <<'NODE'
+import fs from "node:fs";
+import crypto from "node:crypto";
+const binding = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+process.stdout.write([
+  binding.teamDomain,
+  binding.publicOrigin,
+  binding.canonicalAudience,
+  binding.canonicalAudienceDigest,
+  String(binding.canonicalAudienceLength),
+].join("\t"));
+NODE
+)"
+IFS=$'\t' read -r EXPECTED_TEAM_DOMAIN EXPECTED_PUBLIC_ORIGIN EXPECTED_AUDIENCE EXPECTED_AUDIENCE_DIGEST EXPECTED_AUDIENCE_LENGTH <<< "$BINDING_VALUES"
 
 cat > "$COMPONENT_ROOT/scripts/start-multi-root-from-file.sh" <<'EOF'
 #!/usr/bin/env bash
@@ -29,7 +46,7 @@ if [[ -n "${MCP_ACCESS_EXCHANGE_MODE:-}" || -n "${MCP_CONTROLLED_MODE:-}" || -n 
   exit 42
 fi
 
-printf 'PORT=%s\nHOST=%s\nALLOWED_HOSTS=%s\nMCP_ROOTS_FILE=%s\nMCP_LOCAL_AUTH_TOKEN_FILE=%s\n' "$PORT" "$HOST" "$ALLOWED_HOSTS" "$MCP_ROOTS_FILE" "${MCP_LOCAL_AUTH_TOKEN_FILE:-}" > "$MCP_LOCAL_CAPTURE"
+printf 'PORT=%s\nHOST=%s\nALLOWED_HOSTS=%s\nMCP_ROOTS_FILE=%s\nPLANLOOP_MCP_MODERN_RUNTIME_ENABLED=%s\nMCP_LOCAL_AUTH_TOKEN_FILE=%s\nMCP_LOCAL_AUTH_MODE=%s\nMCP_CLOUDFLARE_ACCESS_TEAM_DOMAIN=%s\nMCP_CLOUDFLARE_ACCESS_AUDIENCE=%s\nMCP_PUBLIC_ORIGIN=%s\n' "$PORT" "$HOST" "$ALLOWED_HOSTS" "$MCP_ROOTS_FILE" "${PLANLOOP_MCP_MODERN_RUNTIME_ENABLED:-}" "${MCP_LOCAL_AUTH_TOKEN_FILE:-}" "${MCP_LOCAL_AUTH_MODE:-}" "${MCP_CLOUDFLARE_ACCESS_TEAM_DOMAIN:-}" "${MCP_CLOUDFLARE_ACCESS_AUDIENCE:-}" "${MCP_PUBLIC_ORIGIN:-}" > "$MCP_LOCAL_CAPTURE"
 EOF
 chmod +x "$COMPONENT_ROOT/scripts/start-mcp-local.sh" "$COMPONENT_ROOT/scripts/start-multi-root-from-file.sh"
 
@@ -63,6 +80,7 @@ if grep -Fxq 'HOST=mcp.foodiebro.tech' "$CAPTURE_FILE"; then
   exit 1
 fi
 grep -Fxq "MCP_ROOTS_FILE=$CONFIG_FILE" "$CAPTURE_FILE"
+grep -Fxq 'PLANLOOP_MCP_MODERN_RUNTIME_ENABLED=true' "$CAPTURE_FILE"
 grep -Fxq 'MCP_LOCAL_AUTH_TOKEN_FILE=' "$CAPTURE_FILE"
 
 AUTH_FILE="$TEMP_ROOT/mcp-local-auth-token"
@@ -88,6 +106,91 @@ PATH="$BIN_DIR:/usr/bin:/bin" \
   PLANLOOP_MCP_LOCAL_START_TUNNEL=false \
   bash "$COMPONENT_ROOT/scripts/start-mcp-local.sh" >/dev/null
 grep -Fxq "MCP_LOCAL_AUTH_TOKEN_FILE=$DEFAULT_AUTH_FILE" "$CAPTURE_FILE"
+
+PATH="$BIN_DIR:/usr/bin:/bin" \
+  MCP_ROOTS_FILE="$CONFIG_FILE" \
+  MCP_LOCAL_CAPTURE="$CAPTURE_FILE" \
+  MCP_LOCAL_AUTH_MODE=cloudflare_access \
+  PLANLOOP_MCP_ACCESS_IDENTITY_BINDING_FILE="$COMPONENT_ROOT/config/access-identity-binding.json" \
+  PLANLOOP_MCP_LOCAL_START_TUNNEL=false \
+  bash "$COMPONENT_ROOT/scripts/start-mcp-local.sh" >/dev/null
+grep -Fxq 'MCP_LOCAL_AUTH_MODE=cloudflare_access' "$CAPTURE_FILE"
+grep -Fxq "MCP_CLOUDFLARE_ACCESS_TEAM_DOMAIN=$EXPECTED_TEAM_DOMAIN" "$CAPTURE_FILE"
+grep -Fxq "MCP_CLOUDFLARE_ACCESS_AUDIENCE=$EXPECTED_AUDIENCE" "$CAPTURE_FILE"
+grep -Fxq "MCP_PUBLIC_ORIGIN=$EXPECTED_PUBLIC_ORIGIN" "$CAPTURE_FILE"
+
+# An inherited Cloudflare value cannot override or silently drift from the
+# single binding source.
+if PATH="$BIN_DIR:/usr/bin:/bin" \
+  MCP_ROOTS_FILE="$CONFIG_FILE" \
+  MCP_LOCAL_CAPTURE="$CAPTURE_FILE" \
+  MCP_LOCAL_AUTH_MODE=cloudflare_access \
+  MCP_CLOUDFLARE_ACCESS_AUDIENCE=stale-audience \
+  PLANLOOP_MCP_ACCESS_IDENTITY_BINDING_FILE="$COMPONENT_ROOT/config/access-identity-binding.json" \
+  PLANLOOP_MCP_LOCAL_START_TUNNEL=false \
+  bash "$COMPONENT_ROOT/scripts/start-mcp-local.sh" >/dev/null 2>&1; then
+  echo "stale inherited Cloudflare audience must fail closed." >&2
+  exit 1
+fi
+
+# A damaged binding is rejected before the child launcher is invoked.
+INVALID_BINDING="$TEMP_ROOT/invalid-binding.json"
+sed "s/\"canonicalAudienceLength\": $EXPECTED_AUDIENCE_LENGTH/\"canonicalAudienceLength\": 63/" \
+  "$COMPONENT_ROOT/config/access-identity-binding.json" > "$INVALID_BINDING"
+if PATH="$BIN_DIR:/usr/bin:/bin" \
+  MCP_ROOTS_FILE="$CONFIG_FILE" \
+  MCP_LOCAL_CAPTURE="$CAPTURE_FILE" \
+  MCP_LOCAL_AUTH_MODE=cloudflare_access \
+  PLANLOOP_MCP_ACCESS_IDENTITY_BINDING_FILE="$INVALID_BINDING" \
+  PLANLOOP_MCP_LOCAL_START_TUNNEL=false \
+  bash "$COMPONENT_ROOT/scripts/start-mcp-local.sh" >/dev/null 2>&1; then
+  echo "invalid access identity binding must fail closed." >&2
+  exit 1
+fi
+
+# A 65-character audience with a self-consistent length and digest is still
+# rejected because Cloudflare's audience contract is capped at 64 characters.
+OVERSIZED_BINDING="$TEMP_ROOT/oversized-binding.json"
+node --input-type=module - "$COMPONENT_ROOT/config/access-identity-binding.json" "$OVERSIZED_BINDING" <<'NODE'
+import fs from "node:fs";
+import crypto from "node:crypto";
+const source = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+source.canonicalAudience = "a".repeat(65);
+source.canonicalAudienceLength = source.canonicalAudience.length;
+source.canonicalAudienceDigest = crypto.createHash("sha256").update(source.canonicalAudience).digest("hex");
+fs.writeFileSync(process.argv[3], `${JSON.stringify(source)}\n`);
+NODE
+if PATH="$BIN_DIR:/usr/bin:/bin" \
+  MCP_ROOTS_FILE="$CONFIG_FILE" \
+  MCP_LOCAL_CAPTURE="$CAPTURE_FILE" \
+  MCP_LOCAL_AUTH_MODE=cloudflare_access \
+  PLANLOOP_MCP_ACCESS_IDENTITY_BINDING_FILE="$OVERSIZED_BINDING" \
+  PLANLOOP_MCP_LOCAL_START_TUNNEL=false \
+  bash "$COMPONENT_ROOT/scripts/start-mcp-local.sh" >/dev/null 2>&1; then
+  echo "a self-consistent 65-character audience must fail closed." >&2
+  exit 1
+fi
+
+for duplicated_setting in \
+  'LOCAL_CLOUDFLARE_ACCESS_TEAM_DOMAIN=' \
+  'LOCAL_CLOUDFLARE_ACCESS_AUDIENCE=' \
+  'LOCAL_PUBLIC_ORIGIN='; do
+  if grep -Fq "$duplicated_setting" "$SOURCE_ROOT/scripts/mcp-root-manager-menu.sh"; then
+    echo "mcp-root-manager-menu.sh must not own a second hardcoded access identity setting: $duplicated_setting" >&2
+    exit 1
+  fi
+done
+
+READBACK="$TEMP_ROOT/binding-readback.txt"
+PATH="$BIN_DIR:/usr/bin:/bin" \
+  PLANLOOP_MCP_ACCESS_IDENTITY_BINDING_FILE="$COMPONENT_ROOT/config/access-identity-binding.json" \
+  bash -c 'source "$1/scripts/runtime-common.sh"; access_identity_binding_readback' bash "$COMPONENT_ROOT" > "$READBACK"
+grep -Fxq "canonicalAudienceLength=$EXPECTED_AUDIENCE_LENGTH" "$READBACK"
+grep -Fxq "canonicalAudienceDigest=$EXPECTED_AUDIENCE_DIGEST" "$READBACK"
+if grep -Fq "$EXPECTED_AUDIENCE" "$READBACK"; then
+  echo "binding readback must not expose the full audience." >&2
+  exit 1
+fi
 
 if PATH="$BIN_DIR:/usr/bin:/bin" \
   PORT=8787 \

@@ -2,10 +2,20 @@ import os from "node:os";
 import path from "node:path";
 import fs from "node:fs";
 import {
+  CLOUDFLARE_ACCESS_AUDIENCE_ENV,
+  CLOUDFLARE_ACCESS_MODE,
+  CLOUDFLARE_ACCESS_TEAM_DOMAIN_ENV,
+  MCP_OAUTH_SCOPES_ENV,
+  MCP_PUBLIC_ORIGIN_ENV,
+  type CloudflareAccessAuthConfig,
+} from "./cloudflareAccessAuth.js";
+import {
   LOCAL_AUTH_TOKEN_ENV,
   LOCAL_AUTH_TOKEN_FILE_ENV,
   validateLocalAuthToken,
 } from "./localAuth.js";
+
+export type LocalAuthMode = "bearer" | typeof CLOUDFLARE_ACCESS_MODE;
 
 export interface AppConfig {
   profileName: string;
@@ -34,10 +44,12 @@ export interface AppConfig {
   controlledMode: boolean;
   accessExchangeMode: boolean;
   /**
-   * Optional shared-secret guard for the temporary 8787 mcp-local lane.
+   * Optional authentication guard for the temporary 8787 mcp-local lane.
    * This is intentionally not part of the managed 8888 authority model.
    */
+  localAuthMode?: LocalAuthMode;
   localAuthToken?: string;
+  cloudflareAccessAuth?: CloudflareAccessAuthConfig;
   endpointIdentity?: string;
   controlPlaneUrl?: string;
   controlPlaneTimeoutMs: number;
@@ -57,7 +69,7 @@ const DEFAULT_ROOT_LABEL = "MCP_TEST";
 const DEFAULT_ROOT_ALIAS = "default";
 const MULTI_ROOT_LABEL = "MULTI_ROOT";
 export const LEGACY_LOCAL_PORT = 8787;
-export const MANAGED_RUNTIME_PORT = 8788;
+export const MANAGED_RUNTIME_PORT = 8888;
 const DEFAULT_PORT = LEGACY_LOCAL_PORT;
 const DEFAULT_HOST = "127.0.0.1";
 const DEFAULT_MCP_PATH = "/mcp";
@@ -258,6 +270,78 @@ function parseLocalAuthToken(rawToken: string | undefined, rawTokenFile: string 
   return parseLocalAuthTokenFile(rawTokenFile);
 }
 
+function parseHttpsOrigin(raw: string | undefined, name: string): string | undefined {
+  if (!raw?.trim()) return undefined;
+  let url: URL;
+  try {
+    url = new URL(raw.trim());
+  } catch {
+    throw new Error(`${name} must be an absolute HTTPS origin.`);
+  }
+  if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash || (url.pathname !== "" && url.pathname !== "/")) {
+    throw new Error(`${name} must be a credential-free HTTPS origin.`);
+  }
+  return url.origin;
+}
+
+function parseCloudflareAccessAudience(raw: string | undefined): string | undefined {
+  const value = raw?.trim();
+  if (!value) return undefined;
+  if (value.length > 64 || !/^[A-Za-z0-9._:-]+$/u.test(value)) {
+    throw new Error(`${CLOUDFLARE_ACCESS_AUDIENCE_ENV} must be a bounded audience tag.`);
+  }
+  return value;
+}
+
+function parseOAuthScopes(raw: string | undefined): string[] {
+  const scopes = (raw?.trim() || "openid profile")
+    .split(/\s+/u)
+    .filter(Boolean);
+  if (scopes.length === 0 || scopes.length > 32 || scopes.some(scope => scope.length > 128 || !/^[A-Za-z0-9._:-]+$/u.test(scope))) {
+    throw new Error(`${MCP_OAUTH_SCOPES_ENV} must contain bounded OAuth scope tokens.`);
+  }
+  return [...new Set(scopes)];
+}
+
+function parseLocalAuthMode(raw: string | undefined, localAuthToken: string | undefined): LocalAuthMode | undefined {
+  const configured = raw?.trim();
+  if (!configured) return localAuthToken ? "bearer" : undefined;
+  if (configured === "bearer") return "bearer";
+  if (configured === CLOUDFLARE_ACCESS_MODE) return CLOUDFLARE_ACCESS_MODE;
+  throw new Error(`MCP_LOCAL_AUTH_MODE must be bearer or ${CLOUDFLARE_ACCESS_MODE}.`);
+}
+
+function parseCloudflareAccessAuth(
+  mode: LocalAuthMode | undefined,
+  localAuthToken: string | undefined,
+): CloudflareAccessAuthConfig | undefined {
+  const teamDomain = parseHttpsOrigin(process.env[CLOUDFLARE_ACCESS_TEAM_DOMAIN_ENV], CLOUDFLARE_ACCESS_TEAM_DOMAIN_ENV);
+  const audience = parseCloudflareAccessAudience(process.env[CLOUDFLARE_ACCESS_AUDIENCE_ENV]);
+  const publicOrigin = parseHttpsOrigin(process.env[MCP_PUBLIC_ORIGIN_ENV], MCP_PUBLIC_ORIGIN_ENV);
+  const hasAnyCloudflareSetting = Boolean(teamDomain || audience || publicOrigin || process.env[MCP_OAUTH_SCOPES_ENV]);
+
+  if (mode !== CLOUDFLARE_ACCESS_MODE) {
+    if (hasAnyCloudflareSetting) {
+      throw new Error(`Cloudflare Access settings require MCP_LOCAL_AUTH_MODE=${CLOUDFLARE_ACCESS_MODE}.`);
+    }
+    return undefined;
+  }
+  if (localAuthToken) {
+    throw new Error("Cloudflare Access mode cannot be combined with a local bearer token.");
+  }
+  if (!teamDomain || !audience || !publicOrigin) {
+    throw new Error(
+      `${CLOUDFLARE_ACCESS_TEAM_DOMAIN_ENV}, ${CLOUDFLARE_ACCESS_AUDIENCE_ENV}, and ${MCP_PUBLIC_ORIGIN_ENV} are required for Cloudflare Access mode.`,
+    );
+  }
+  return {
+    teamDomain,
+    audience,
+    publicOrigin,
+    oauthScopes: parseOAuthScopes(process.env[MCP_OAUTH_SCOPES_ENV]),
+  };
+}
+
 export function isDangerousRootCandidate(rootPath: string): boolean {
   const normalized = path.resolve(rootPath);
   const home = path.resolve(os.homedir());
@@ -309,6 +393,7 @@ export function parseConfig(argv: string[]): AppConfig {
     process.env[LOCAL_AUTH_TOKEN_ENV],
     process.env[LOCAL_AUTH_TOKEN_FILE_ENV],
   );
+  const localAuthMode = parseLocalAuthMode(process.env.MCP_LOCAL_AUTH_MODE, localAuthToken);
   let endpointIdentity = process.env.MCP_ENDPOINT_IDENTITY?.trim() || undefined;
   let controlPlaneUrl = parseControlPlaneUrl(process.env.MCP_CONTROL_PLANE_URL);
   const controlPlaneTimeoutMs = parseControlPlaneTimeout(process.env.MCP_CONTROL_PLANE_TIMEOUT_MS);
@@ -420,7 +505,11 @@ export function parseConfig(argv: string[]): AppConfig {
     throw new Error("Controlled mode requires --control-plane-url or MCP_CONTROL_PLANE_URL.");
   }
 
-  if (localAuthToken && port !== LEGACY_LOCAL_PORT) {
+  // Resolve this after CLI parsing so a token supplied by
+  // `--local-auth-token-file` cannot be combined with Cloudflare Access mode.
+  const cloudflareAccessAuth = parseCloudflareAccessAuth(localAuthMode, localAuthToken);
+
+  if ((localAuthToken || localAuthMode === CLOUDFLARE_ACCESS_MODE) && port !== LEGACY_LOCAL_PORT) {
     throw new Error(
       `Local mcp-local authentication is only valid on port ${LEGACY_LOCAL_PORT}; managed authority belongs on port ${MANAGED_RUNTIME_PORT}.`,
     );
@@ -486,7 +575,9 @@ export function parseConfig(argv: string[]): AppConfig {
     maxStructuredContentBytes: 64 * 1024,
     controlledMode,
     accessExchangeMode,
+    localAuthMode,
     localAuthToken,
+    cloudflareAccessAuth,
     endpointIdentity,
     controlPlaneUrl,
     controlPlaneTimeoutMs,

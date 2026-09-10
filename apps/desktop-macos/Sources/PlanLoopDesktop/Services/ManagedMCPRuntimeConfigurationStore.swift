@@ -226,7 +226,7 @@ final class ManagedMCPRuntimeConfigurationStore: ManagedMCPRuntimeConfigurationS
             endpointIdentityFile: endpointIdentityURL.path,
             mappingsFile: mappingsURL.path,
             approvalsFile: approvalsURL.path,
-            port: 8788,
+            port: DesktopConfiguration.managedMCPPort,
         )), to: descriptorURL)
 
         let selected = repositoryId.flatMap { id in bindings.first(where: { $0.repositoryId == id }) }
@@ -239,7 +239,7 @@ final class ManagedMCPRuntimeConfigurationStore: ManagedMCPRuntimeConfigurationS
             descriptorURL: descriptorURL,
             rootAlias: selected?.root.alias ?? (bindings.count == 1 ? bindings[0].root.alias : ""),
             rootPath: selected.map { URL(fileURLWithPath: $0.root.path).standardizedFileURL.resolvingSymlinksInPath().path } ?? (bindings.count == 1 ? URL(fileURLWithPath: bindings[0].root.path).standardizedFileURL.resolvingSymlinksInPath().path : ""),
-            port: 8788,
+            port: DesktopConfiguration.managedMCPPort,
             controlPlaneURL: canonicalControlPlaneURL,
         )
     }

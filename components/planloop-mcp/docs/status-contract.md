@@ -24,7 +24,7 @@ It is intended to help future consumers understand the current readonly server c
   },
   "transport": {
     "host": "127.0.0.1",
-    "port": 8788,
+    "port": 8888,
     "mcp_path": "/mcp"
   },
   "runtime": {
@@ -85,7 +85,7 @@ It is intended to help future consumers understand the current readonly server c
 - `transport.host`: current local bind host.
 - `transport.port`: current local bind port.
 
-The formal Desktop-managed profile uses local port `8788` (the
+The formal Desktop-managed profile uses local port `8888` (the
 `planloop-tunnel` lane). The temporary `.command`/`mcp-local` profile uses
 loopback-only port `8787`; it is not a managed authority profile and must not
 be treated as a public connector by consumers.

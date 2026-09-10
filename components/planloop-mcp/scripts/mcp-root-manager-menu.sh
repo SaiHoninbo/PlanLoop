@@ -12,6 +12,15 @@ LOCAL_HOST="127.0.0.1"
 LOCAL_PORT="$LEGACY_LOCAL_PORT"
 LOCAL_HEALTH_URL="http://${LOCAL_HOST}:${LOCAL_PORT}/health"
 
+# mcp-local is published only as mcp.foodiebro.tech.  Keep the menu's
+# ordinary option 1 on the same Cloudflare Access lane after a restart; an
+# omitted environment must never silently downgrade 8787 to bearer or
+# unauthenticated mode.  The launcher derives non-secret routing/verification
+# values from the access identity binding; the signed Access assertion is
+# supplied by Cloudflare per request.
+LOCAL_AUTH_MODE="cloudflare_access"
+LOCAL_OAUTH_SCOPES="openid profile"
+
 # Load the formal manager's functions without entering its second-level menu.
 # The .command-compatible 1-10 choices start/manage the temporary local 8787 lane,
 # while D1-D13 expose the complete formal Desktop 8888 manager.
@@ -136,7 +145,9 @@ confirm_and_remove_missing_local_roots() {
 }
 
 start_local_runtime() {
-  bash "$LOCAL_LAUNCHER"
+  MCP_LOCAL_AUTH_MODE="$LOCAL_AUTH_MODE" \
+  MCP_OAUTH_SCOPES="$LOCAL_OAUTH_SCOPES" \
+    bash "$LOCAL_LAUNCHER"
 }
 
 start_local() {

@@ -3,7 +3,7 @@
 PlanLoop Desktop 是 macOS SwiftUI Internal Beta MVP，負責讓團隊成員在本機：
 
 1. 選擇一個或多個 local repo。
-2. 啟動 bundled Node.js readonly MCP runtime（正式 managed upstream 為 `127.0.0.1:8788`）。
+2. 啟動 bundled Node.js readonly MCP runtime（正式 managed upstream 為 `127.0.0.1:8888`）。
 3. 啟動 bundled `cloudflared` child process。
 4. 觀察 local liveness、MCP protocol readiness、tunnel reachability 與 Cloudflare Access 狀態。
 5. 管理本機 process lifecycle 與 Cloudflare token。
@@ -68,7 +68,7 @@ bundled MCP runtime 會透過 `MCP_RG_BIN` 明確使用
 本地 repo、完成 Cloud repository authority/enrollment，並在設定頁將
 `planloop-tunnel` 的 Cloudflare token 保存到 macOS Keychain。按下「建立 Repo
 authority」並收到 ACTIVE authority 後，Desktop 才會啟動唯讀 managed runtime
-`127.0.0.1:8788`，再由 Cloudflare Tunnel 將外部 route 指向這個 upstream。
+`127.0.0.1:8888`，再由 Cloudflare Tunnel 將外部 route 指向這個 upstream。
 Cloudflare tunnel 名稱與 route 由 token／Cloudflare 設定決定；Desktop 不會嘗試
 修改 tunnel、DNS 或 token。
 

@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "bindingRevision": 1,
+  "teamDomain": "https://foodiebrotech.cloudflareaccess.com",
+  "publicOrigin": "https://mcp.foodiebro.tech",
+  "canonicalAudience": "4aa93bf0c17b64d838f97585594e91aeca70bd1681ed606cde16dfdf6a04098a",
+  "canonicalAudienceLength": 64,
+  "canonicalAudienceDigest": "3791e290227b8d0216829e41c57b1ba69a654946361dfd4f76e21cd5bc2ae65b"
+}

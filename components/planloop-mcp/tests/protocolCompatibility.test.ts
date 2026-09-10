@@ -227,6 +227,40 @@ test("concurrent legacy requests remain independently transport-scoped", async (
   });
 });
 
+for (const protocolVersion of ["2025-03-26", "2025-06-18"] as const) {
+  test(`published legacy protocol header ${protocolVersion} remains compatible`, async () => {
+    await withApp(async baseUrl => {
+      const response = await postJson(
+        baseUrl,
+        {
+          jsonrpc: "2.0",
+          id: 13,
+          method: "initialize",
+          params: {
+            protocolVersion,
+            capabilities: {},
+            clientInfo: { name: "legacy-compatibility-test", version: "1.0.0" },
+          },
+        },
+        { "mcp-protocol-version": protocolVersion },
+      );
+      assert.equal(response.status, 200);
+      assert.ok(response.body.includes(protocolVersion));
+
+      const list = await postJson(
+        baseUrl,
+        { jsonrpc: "2.0", id: 14, method: "tools/list", params: {} },
+        { "mcp-protocol-version": protocolVersion },
+      );
+      assert.equal(list.status, 200);
+      assert.ok(jsonRpcEvents(list.body).some(event => {
+        const tools = (event.result as { tools?: Array<{ name?: string }> } | undefined)?.tools;
+        return tools?.some(tool => tool.name === "list_dir") === true;
+      }));
+    });
+  });
+}
+
 test("modern requests fail closed when the explicit runtime gate is disabled", async () => {
   await withApp(async baseUrl => {
     const response = await postJson(

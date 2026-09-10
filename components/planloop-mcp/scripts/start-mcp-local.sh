@@ -13,12 +13,38 @@ LOCAL_HOST="127.0.0.1"
 LOCAL_ALLOWED_HOSTS="127.0.0.1,localhost,[::1],mcp.foodiebro.tech"
 LOCAL_PORT="${LEGACY_LOCAL_PORT:-8787}"
 LOCAL_AUTH_REQUIRED="${MCP_LOCAL_AUTH_REQUIRED:-false}"
+LOCAL_AUTH_MODE="${MCP_LOCAL_AUTH_MODE:-}"
 
 prepare_local_auth() {
   case "$LOCAL_AUTH_REQUIRED" in
     true|false) ;;
     *)
       echo "MCP_LOCAL_AUTH_REQUIRED must be true or false." >&2
+      return 1
+      ;;
+  esac
+
+  case "$LOCAL_AUTH_MODE" in
+    ""|bearer)
+      ;;
+    cloudflare_access)
+      if ! apply_access_identity_binding; then
+        return 1
+      fi
+      if [[ "$LOCAL_AUTH_REQUIRED" == "true" || -n "${MCP_LOCAL_AUTH_TOKEN:-}" || -n "${MCP_LOCAL_AUTH_TOKEN_FILE:-}" ]]; then
+        echo "Cloudflare Access mode cannot be combined with MCP_LOCAL_AUTH_REQUIRED or a local bearer token." >&2
+        return 1
+      fi
+      if [[ -z "${MCP_CLOUDFLARE_ACCESS_TEAM_DOMAIN:-}" || -z "${MCP_CLOUDFLARE_ACCESS_AUDIENCE:-}" || -z "${MCP_PUBLIC_ORIGIN:-}" ]]; then
+        echo "Cloudflare Access mode requires MCP_CLOUDFLARE_ACCESS_TEAM_DOMAIN, MCP_CLOUDFLARE_ACCESS_AUDIENCE, and MCP_PUBLIC_ORIGIN." >&2
+        return 1
+      fi
+      export MCP_LOCAL_AUTH_MODE
+      echo "mcp-local Cloudflare Access Managed OAuth mode enabled; origin assertions will be verified on 8787"
+      return 0
+      ;;
+    *)
+      echo "MCP_LOCAL_AUTH_MODE must be bearer or cloudflare_access." >&2
       return 1
       ;;
   esac
@@ -113,8 +139,27 @@ declare -a LOCAL_ENV=(
   "MCP_ROOTS_FILE=$CONFIG_PATH"
   "MCP_PROJECT_TARGETS_FILE=$PROJECT_TARGETS_PATH"
 )
+# The public mcp.foodiebro.tech connector negotiates the modern MCP wire
+# protocol.  Enable that lane only for this explicit 8787 launcher; the
+# generic runtime keeps the modern gate closed unless a caller opts in.
+LOCAL_ENV+=("PLANLOOP_MCP_MODERN_RUNTIME_ENABLED=true")
 if [[ -n "${MCP_LOCAL_AUTH_TOKEN_FILE:-}" ]]; then
   LOCAL_ENV+=("MCP_LOCAL_AUTH_TOKEN_FILE=$MCP_LOCAL_AUTH_TOKEN_FILE")
+fi
+if [[ -n "${MCP_LOCAL_AUTH_MODE:-}" ]]; then
+  LOCAL_ENV+=("MCP_LOCAL_AUTH_MODE=$MCP_LOCAL_AUTH_MODE")
+fi
+if [[ -n "${MCP_CLOUDFLARE_ACCESS_TEAM_DOMAIN:-}" ]]; then
+  LOCAL_ENV+=("MCP_CLOUDFLARE_ACCESS_TEAM_DOMAIN=$MCP_CLOUDFLARE_ACCESS_TEAM_DOMAIN")
+fi
+if [[ -n "${MCP_CLOUDFLARE_ACCESS_AUDIENCE:-}" ]]; then
+  LOCAL_ENV+=("MCP_CLOUDFLARE_ACCESS_AUDIENCE=$MCP_CLOUDFLARE_ACCESS_AUDIENCE")
+fi
+if [[ -n "${MCP_PUBLIC_ORIGIN:-}" ]]; then
+  LOCAL_ENV+=("MCP_PUBLIC_ORIGIN=$MCP_PUBLIC_ORIGIN")
+fi
+if [[ -n "${MCP_OAUTH_SCOPES:-}" ]]; then
+  LOCAL_ENV+=("MCP_OAUTH_SCOPES=$MCP_OAUTH_SCOPES")
 fi
 
 env \

@@ -41,7 +41,14 @@ function targetForRoot(context: PolicyContext, rootPath: string): ProjectTargetR
   return targets.find(target => target.canonical_path_digest === digest && target.status === "ACTIVE");
 }
 
-function localRepositories(context: PolicyContext): RepositorySummary[] {
+/**
+ * Return the locally declared repositories using the same project-target
+ * eligibility policy as list_repositories and resolve_repository.
+ *
+ * Filesystem tools use this helper as a gate rather than maintaining a second
+ * interpretation of the project-target sidecar.
+ */
+export function localRepositories(context: PolicyContext): RepositorySummary[] {
   if (context.projectTargetsState === "INVALID") {
     throw new PolicyError("PROJECT_TARGETS_INVALID", "Local project classification metadata is invalid; repository discovery is unavailable.");
   }

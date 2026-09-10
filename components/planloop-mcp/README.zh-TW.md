@@ -3,7 +3,7 @@
 語言：[English](README.md) · 繁體中文
 
 PlanLoopMCP 是唯讀 filesystem connector。Desktop 正式 managed runtime 使用
-8788 port（`planloop-tunnel` 的本機 upstream），並以 Cloud 驗證過的 repository discovery 與 request-scoped
+8888 port（`planloop-tunnel` 的本機 upstream），並以 Cloud 驗證過的 repository discovery 與 request-scoped
 repository authority 運作；它不會把一組本機 roots 當成 ambient authority
 直接暴露給呼叫端。
 
@@ -38,15 +38,19 @@ Public invariants：
 
 ## Root Manager
 
-雙擊 `MCP Root Manager.command` 會顯示完整入口選單。`1–9` 是暫時的
+雙擊 `MCP Root Manager.command` 會顯示完整入口選單。`1–10` 是暫時的
 `mcp-local` 本機唯讀入口：固定綁定 `127.0.0.1:8787`、讀取 legacy
 `mcp-roots.conf`，包含啟動、health、URL、列出 repo、新增 repo（手動／剪貼簿）、
-移除 repo、編輯設定與清空 legacy repo 清單；它不要求 Desktop descriptor，也不
+移除 repo、修改 repo alias、編輯設定與清空 legacy repo 清單；它不要求 Desktop descriptor，也不
 取得 Cloud authority。Desktop managed Root Manager 的完整 `D1–D13` 選項則直接保留
-在同一個畫面，使用正式 `8788` 與 declaration／authority 流程。若設定了 mcp-local
+在同一個畫面，使用正式 `8888` 與 declaration／authority 流程。若設定了 mcp-local
 的 tunnel token/config，選項 `1` 可以把同一個 8787 upstream 交給 named tunnel；
 token 所屬 tunnel identity 仍由 Cloudflare 設定決定，`.command` 不會替換它。為相容
 舊的離開輸入，`13` 也會直接離開。
+選項 `1` 啟動的 8787 public local lane 會明確開啟 MCP 2026 modern protocol，
+同時保留 2025 legacy 相容；一般直接執行的 runtime 仍維持 modern gate 關閉，
+正式 managed `8888` 也不會繼承這個 opt-in。兩個協定 lane 共用同一組固定 19 個
+唯讀工具與 annotations，不會因為啟用 discovery 而增加寫入能力。
 首次使用若 legacy mapping 是空的，選項 `1` 會在互動式 Terminal 先提示輸入 repo
 path 與 alias，再啟動 runtime。
 
@@ -64,9 +68,35 @@ path 與 alias，再啟動 runtime。
 LOCAL_AUTH_REQUIRED`，需先完成 connector 的授權接線再使用 public tunnel；不要把
 Cloudflare tunnel token 當成本地 bearer token。
 
+若要給公開的 `mcp.foodiebro.tech` connector 使用正式 OAuth，請改用明確的
+Cloudflare Access Managed OAuth 模式，不要把本機 bearer token 填進 connector。
+8787 啟動器會從唯一的非秘密身分綁定
+`config/access-identity-binding.json` 讀取 Cloudflare 設定；不要再把 team domain、
+AUD 或 public origin 複製到其他 shell script／環境檔。綁定檔會在啟動前驗證，
+不存在、格式錯誤或發生漂移時會 fail closed：
+
+```bash
+export MCP_LOCAL_AUTH_MODE=cloudflare_access
+# 可省略，預設為：openid profile
+export MCP_OAUTH_SCOPES="openid profile"
+```
+
+綁定檔保留完整 AUD，是因為 8787 必須用精確值比對傳入 assertion；digest 與長度
+只供 readback／顯示，不能取代 AUD。正式 Desktop `8888` managed runtime 不讀取這份
+綁定，也不繼承它的 authority；Desktop 只能透過既有 readiness surface 唯讀顯示驗證狀態。
+
+接著在 Cloudflare Zero Trust 為 `mcp.foodiebro.tech` 建立／選擇 Access
+application，開啟 MCP server 的 Managed OAuth，並把同一個 AUD tag 填入上面設定。
+OAuth discovery 與 client flow 由公開 hostname 的 Cloudflare Access 處理；Cloudflare
+轉送到 8787 origin 的是簽名的 `Cf-Access-Jwt-Assertion`。8787 會用 Access team
+公開的 signing keys 驗證 JWT 的 issuer、audience、時間範圍與 RS256 簽章；此模式不接受
+任意 `Authorization` header。`cloudflare_access` 與本機 bearer 模式互斥。ChatGPT
+connector 仍填公開 URL：`https://mcp.foodiebro.tech/mcp`；`127.0.0.1:8787` 只是
+Cloudflare origin，不是要填進 connector 的網址。
+
 Desktop 正式流程則先 materialize 私有且不含 secret 的 runtime descriptor、device
 mapping 與 local approval ledger；Root Manager（若手動執行）驗證這些檔案後，
-啟動本機 `8788` managed server（收到 ACTIVE authority 後由 Desktop readiness
+啟動本機 `8888` managed server（收到 ACTIVE authority 後由 Desktop readiness
 callback 啟動）。Desktop 的 Keychain token 必須是
 `planloop-tunnel` 的 token；正式 runtime 不讀取 Repo 內的 mcp-local token。
 
@@ -100,7 +130,7 @@ MCP runtime，避免 stale `dist` 成為 authority。啟動時還必須具備：
 
 Legacy `--root`、重複 `--root-map`、`npm run root:switch` 與
 `npm run tunnel:restart` 只保留給非 public port 的 disposable 測試。
-它們在 managed 8788 上一律禁止，也不是 repository authority。8787 只代表
+它們在 managed 8888 上一律禁止，也不是 repository authority。8787 只代表
 `.command` 的 loopback-only `mcp-local` temporary lane；不得把它當成正式
 Cloud authority，也不得因為兩個
 checkout 的 remote、branch、HEAD 相同，就用這些舊流程互相替代。
@@ -126,12 +156,15 @@ connector。
   64KB，所有限制取最嚴格者；
 - `search_text` 固定採 literal matching（`--fixed-strings`、`--no-config`），
   並保留 ripgrep／filesystem fallback 的 bounded budget；
+- `repo_git_snapshot_get` 以明確 `repository_alias` 與本機 `comparison_ref` 回傳
+  受限 Git 分支、HEAD、清潔度、對齊與變更路徑中繼資料；重用既有
+  `observeReadonlyGit`，不重新整理 remote、不接受絕對路徑或 shell 輸入，也不執行 Git 寫入；
 - absolute path、traversal、symlink escape、binary read、oversize output 與
   credential leaves 都會 fail closed；
 - search 與 directory traversal 有全域 work／output budget；
 - accepted `.mcp-runtime` PM evidence 仍可讀取，但 tunnel-token 等精確
   credential leaf 一律禁止。
 
-PlanLoopMCP 不提供 write、edit、delete、move、shell 或 Git tool，也不持有
-Cloud human bearer credential。Provider Goal lifecycle 與 PM acceptance 仍是
-不同的 authority boundary。
+PlanLoopMCP 不提供 write、edit、delete、move、shell 或 Git write tool，也不持有
+Cloud human bearer credential。`repo_git_snapshot_get` 僅是唯讀 Git 快照；Provider
+Goal lifecycle 與 PM acceptance 仍是不同的 authority boundary。

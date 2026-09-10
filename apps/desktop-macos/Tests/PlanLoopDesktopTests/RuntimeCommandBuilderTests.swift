@@ -26,7 +26,7 @@ struct RuntimeCommandBuilderTests {
 
     @Test
     func buildsControlledAccessExchangeSingleRootArguments() {
-        let builder = RuntimeCommandBuilder(port: 8788, host: "127.0.0.1", allowedHost: "mcp.foodiebro.tech")
+        let builder = RuntimeCommandBuilder(port: DesktopConfiguration.managedMCPPort, host: "127.0.0.1", allowedHost: "mcp.foodiebro.tech")
         let arguments = builder.managedArguments(
             root: RepoRoot(alias: "planloop", path: "/Users/test/PlanLoop"),
             endpointIdentity: "endpoint_identity_123456",
@@ -45,7 +45,7 @@ struct RuntimeCommandBuilderTests {
         #expect(arguments.contains("--local-root-approvals-file"))
         #expect(arguments.contains("--root-map"))
         #expect(arguments.contains("planloop=/Users/test/PlanLoop"))
-        #expect(arguments.contains("8788"))
+        #expect(arguments.contains(String(DesktopConfiguration.managedMCPPort)))
     }
 }
 

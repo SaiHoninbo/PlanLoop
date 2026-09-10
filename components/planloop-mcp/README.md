@@ -3,7 +3,7 @@
 Language: English · [繁體中文](README.zh-TW.md)
 
 PlanLoopMCP is a read-only filesystem connector. The Desktop-managed formal
-runtime uses local port 8788 (the `planloop-tunnel` upstream) with
+runtime uses local port 8888 (the `planloop-tunnel` upstream) with
 Cloud-validated repository discovery and request-scoped
 repository authority. It does not expose an ambient collection of local roots.
 
@@ -39,18 +39,23 @@ Public invariants:
 ## Root Manager
 
 Double-click `MCP Root Manager.command` to open the complete entry menu. Options
-`1–9` are the temporary `mcp-local` loopback-only controls on `127.0.0.1:8787`:
+`1–10` are the temporary `mcp-local` loopback-only controls on `127.0.0.1:8787`:
 start, health, URL, list repos, add a repo (manual or clipboard), remove a repo,
-edit `mcp-roots.conf`, and clear the legacy repo list. They read legacy
+rename a repo alias, edit `mcp-roots.conf`, and clear the legacy repo list. They read legacy
 `mcp-roots.conf`, do not require a Desktop descriptor, and do not obtain Cloud
 authority. The Desktop managed Root Manager's complete `D1–D13` choices remain
-visible on the same screen and continue to use the formal `8788`
+visible on the same screen and continue to use the formal `8888`
 declaration/authority flow. If the mcp-local tunnel token/config is present,
 option `1` may hand that same 8787 upstream to the named tunnel; the Cloudflare
 tunnel identity remains defined by the external token/config and is not replaced
 by this script. For compatibility with the old exit input, `13` also exits. When
 the legacy mapping is empty on first use, option `1` prompts for a repo path and
 alias before starting the runtime.
+Option `1` explicitly enables the MCP 2026 modern protocol on the public local
+8787 lane while retaining 2025 legacy compatibility. Direct generic runtime
+starts keep the modern gate closed, and the formal managed `8888` lane never
+inherits this opt-in. Both protocol lanes expose the same frozen set of 19
+readonly tools and annotations; enabling discovery does not add write access.
 
 To put a local bearer guard in front of 8787, explicitly set
 `MCP_LOCAL_AUTH_REQUIRED=true` before starting the Root Manager. The launcher
@@ -69,9 +74,42 @@ this guard makes its public requests return `401 LOCAL_AUTH_REQUIRED` until the
 connector authorization is wired. Do not use the Cloudflare tunnel token as
 the local bearer token.
 
+For the public `mcp.foodiebro.tech` connector, use the explicit Cloudflare
+Access Managed OAuth mode instead of the local bearer guard. The 8787 launcher
+reads its non-secret Cloudflare identity from the single
+`config/access-identity-binding.json` binding. Do not copy the team domain,
+AUD, or public origin into another shell script or environment file. The
+binding is validated before launch and an absent, malformed, or drifted
+binding fails closed:
+
+```bash
+export MCP_LOCAL_AUTH_MODE=cloudflare_access
+# Optional; defaults to: openid profile
+export MCP_OAUTH_SCOPES="openid profile"
+```
+
+The full audience is intentionally stored in the binding because 8787 must
+compare the incoming assertion against the exact value. The binding digest and
+length are readback metadata, not substitutes for the audience. The formal
+Desktop `8888` managed runtime does not read this binding or inherit its
+authority; Desktop may only display its validation state through an existing
+readiness surface.
+
+In Cloudflare Zero Trust, create or select an Access application for
+`mcp.foodiebro.tech`, enable Managed OAuth for the MCP server, and set its AUD
+tag to the value used above. Cloudflare then handles the OAuth discovery and
+client flow at the public hostname and forwards a signed
+`Cf-Access-Jwt-Assertion` to the origin. The 8787 process verifies that JWT's
+issuer, audience, time bounds, and RS256 signature against the Access team's
+published keys before serving `/mcp`; it does not accept an arbitrary
+`Authorization` header in this mode. `cloudflare_access` and the local bearer
+mode are mutually exclusive. The public connector URL remains
+`https://mcp.foodiebro.tech/mcp`; `127.0.0.1:8787` is only the Cloudflare
+origin, not a URL to enter in ChatGPT.
+
 The formal Desktop flow first materializes a private, non-secret runtime
 descriptor, device mapping, and local approval ledger, then starts the managed
-server on local port `8788` once the ACTIVE authority readiness callback fires.
+server on local port `8888` once the ACTIVE authority readiness callback fires.
 The Desktop Keychain token must belong to
 `planloop-tunnel`; the formal runtime does not read a repository token file.
 
@@ -107,7 +145,7 @@ runtime so a stale `dist` cannot become authority. It then requires:
 Legacy `--root`, repeated `--root-map`, `npm run root:switch`, and
 `npm run tunnel:restart` are retained only for the temporary loopback `mcp-local`
 lane or other disposable non-public test ports. They are forbidden on managed
-port 8788 and are not repository authority. The explicit 8787 `.command` lane
+port 8888 and are not repository authority. The explicit 8787 `.command` lane
 is not a Cloud-authorized replacement for Desktop. Never
 use them to claim public multi-repository integration or to replace a checkout
 merely because remote, branch, and HEAD match.
@@ -142,12 +180,16 @@ existing public connector.
   `planloop_source_change_summary_get` remain local-artifact-only and report
   `authority: NOT_PROVEN`; they never synthesize Cloud Goal or repository
   authority.
+- `repo_git_snapshot_get` exposes a bounded local Git snapshot for an explicit
+  `repository_alias` and `comparison_ref`. It reuses `observeReadonlyGit`, never
+  refreshes remotes, accepts no absolute paths or shell input, and returns only
+  branch/commit/status metadata and safely rendered changed paths.
 - absolute paths, traversal, symlink escape, binary reads, oversize output, and
   credential leaves fail closed.
 - search and directory traversal have global work/output budgets.
 - accepted `.mcp-runtime` PM evidence remains readable, while exact credential
   leaves such as tunnel-token files remain denied.
 
-PlanLoopMCP has no write/edit/delete/move/shell/Git tool and holds no Cloud
-human bearer credential. Provider Goal lifecycle and PM acceptance remain
-separate authorities.
+PlanLoopMCP has no write/edit/delete/move/shell/Git-write tool and holds no Cloud
+human bearer credential. Its Git snapshot is strictly readonly. Provider Goal
+lifecycle and PM acceptance remain separate authorities.

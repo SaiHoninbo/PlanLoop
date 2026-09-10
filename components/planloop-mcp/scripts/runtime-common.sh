@@ -8,7 +8,7 @@ RUNTIME_DIR="$ROOT_DIR/.mcp-runtime"
 # environment-overridable: the TypeScript admission gate and Desktop
 # descriptor must agree with the shell launchers.
 LEGACY_LOCAL_PORT=8787
-MANAGED_RUNTIME_PORT=8788
+MANAGED_RUNTIME_PORT=8888
 SERVER_LOG="$RUNTIME_DIR/server.log"
 SERVER_PID_FILE="$RUNTIME_DIR/server.pid"
 CURRENT_ROOT_FILE="$RUNTIME_DIR/current-root.txt"
@@ -17,6 +17,166 @@ TUNNEL_LOG="$RUNTIME_DIR/cloudflared.log"
 TUNNEL_PID_FILE="$RUNTIME_DIR/cloudflared.pid"
 URL_FILE="$RUNTIME_DIR/connector-url.txt"
 TUNNEL_TOKEN_RUNTIME_FILE="$RUNTIME_DIR/cloudflared-token.txt"
+ACCESS_IDENTITY_BINDING_DEFAULT_PATH="$ROOT_DIR/config/access-identity-binding.json"
+
+load_access_identity_binding() {
+  local binding_path="${PLANLOOP_MCP_ACCESS_IDENTITY_BINDING_FILE:-$ACCESS_IDENTITY_BINDING_DEFAULT_PATH}"
+  if [[ "$binding_path" != /* ]]; then
+    echo "PLANLOOP_MCP_ACCESS_IDENTITY_BINDING_FILE must be an absolute path." >&2
+    return 1
+  fi
+  if [[ ! -f "$binding_path" || -L "$binding_path" ]]; then
+    echo "Access identity binding must be a regular, non-symlink file: $binding_path" >&2
+    return 1
+  fi
+
+  local node_bin
+  node_bin="$(find_node_bin)"
+  local binding_record
+  if ! binding_record="$("$node_bin" --input-type=module - "$binding_path" <<'NODE'
+import fs from "node:fs";
+import crypto from "node:crypto";
+
+const filePath = process.argv[2];
+const fail = message => {
+  process.stderr.write(`${message}\n`);
+  process.exit(1);
+};
+
+let binding;
+try {
+  binding = JSON.parse(fs.readFileSync(filePath, "utf8"));
+} catch {
+  fail("binding JSON could not be read or parsed");
+}
+
+if (!binding || Array.isArray(binding) || typeof binding !== "object") {
+  fail("binding must be a JSON object");
+}
+
+const expectedKeys = [
+  "schemaVersion",
+  "bindingRevision",
+  "teamDomain",
+  "publicOrigin",
+  "canonicalAudience",
+  "canonicalAudienceLength",
+  "canonicalAudienceDigest",
+].sort();
+const actualKeys = Object.keys(binding).sort();
+if (actualKeys.length !== expectedKeys.length || actualKeys.some((key, index) => key !== expectedKeys[index])) {
+  fail("binding contains an unexpected or missing field");
+}
+
+if (binding.schemaVersion !== 1) fail("binding schemaVersion must be 1");
+if (!Number.isSafeInteger(binding.bindingRevision) || binding.bindingRevision < 1) {
+  fail("binding bindingRevision must be a positive integer");
+}
+
+const validateOrigin = (name, value) => {
+  if (typeof value !== "string" || !value.trim()) fail(`binding ${name} must be an HTTPS origin`);
+  let parsed;
+  try {
+    parsed = new URL(value);
+  } catch {
+    fail(`binding ${name} must be an HTTPS origin`);
+  }
+  if (parsed.protocol !== "https:" || parsed.username || parsed.password || parsed.search || parsed.hash || (parsed.pathname !== "" && parsed.pathname !== "/") || parsed.origin !== value) {
+    fail(`binding ${name} must be a canonical credential-free HTTPS origin`);
+  }
+};
+validateOrigin("teamDomain", binding.teamDomain);
+validateOrigin("publicOrigin", binding.publicOrigin);
+
+const audience = binding.canonicalAudience;
+if (typeof audience !== "string" || !audience || audience.length > 64 || !/^[A-Za-z0-9._:-]+$/u.test(audience)) {
+  fail("binding canonicalAudience must be a bounded audience tag");
+}
+if (!Number.isSafeInteger(binding.canonicalAudienceLength) || binding.canonicalAudienceLength !== audience.length) {
+  fail("binding canonicalAudienceLength does not match canonicalAudience");
+}
+
+const digest = crypto.createHash("sha256").update(audience, "utf8").digest("hex");
+if (typeof binding.canonicalAudienceDigest !== "string" || !/^[a-f0-9]{64}$/u.test(binding.canonicalAudienceDigest) || binding.canonicalAudienceDigest !== digest) {
+  fail("binding canonicalAudienceDigest does not match canonicalAudience");
+}
+
+process.stdout.write([
+  binding.teamDomain,
+  binding.publicOrigin,
+  audience,
+  String(binding.bindingRevision),
+  String(binding.canonicalAudienceLength),
+  binding.canonicalAudienceDigest,
+].join("\t"));
+NODE
+)"; then
+    echo "Invalid access identity binding: $binding_path" >&2
+    return 1
+  fi
+
+  local team_domain public_origin audience revision audience_length audience_digest
+  IFS=$'\t' read -r team_domain public_origin audience revision audience_length audience_digest <<< "$binding_record"
+  if [[ -z "$team_domain" || -z "$public_origin" || -z "$audience" || -z "$revision" || -z "$audience_length" || -z "$audience_digest" ]]; then
+    echo "Invalid access identity binding readback: $binding_path" >&2
+    return 1
+  fi
+
+  ACCESS_IDENTITY_BINDING_PATH="$binding_path"
+  ACCESS_IDENTITY_BINDING_TEAM_DOMAIN="$team_domain"
+  ACCESS_IDENTITY_BINDING_PUBLIC_ORIGIN="$public_origin"
+  ACCESS_IDENTITY_BINDING_AUDIENCE="$audience"
+  ACCESS_IDENTITY_BINDING_REVISION="$revision"
+  ACCESS_IDENTITY_BINDING_AUDIENCE_LENGTH="$audience_length"
+  ACCESS_IDENTITY_BINDING_AUDIENCE_DIGEST="$audience_digest"
+  export ACCESS_IDENTITY_BINDING_PATH
+  export ACCESS_IDENTITY_BINDING_TEAM_DOMAIN
+  export ACCESS_IDENTITY_BINDING_PUBLIC_ORIGIN
+  export ACCESS_IDENTITY_BINDING_AUDIENCE
+  export ACCESS_IDENTITY_BINDING_REVISION
+  export ACCESS_IDENTITY_BINDING_AUDIENCE_LENGTH
+  export ACCESS_IDENTITY_BINDING_AUDIENCE_DIGEST
+}
+
+apply_access_identity_binding() {
+  if ! load_access_identity_binding; then
+    return 1
+  fi
+
+  if [[ "${MCP_CLOUDFLARE_ACCESS_TEAM_DOMAIN+x}" == x && "${MCP_CLOUDFLARE_ACCESS_TEAM_DOMAIN}" != "$ACCESS_IDENTITY_BINDING_TEAM_DOMAIN" ]]; then
+    echo "MCP_CLOUDFLARE_ACCESS_TEAM_DOMAIN conflicts with the access identity binding." >&2
+    return 1
+  fi
+  if [[ "${MCP_CLOUDFLARE_ACCESS_AUDIENCE+x}" == x && "${MCP_CLOUDFLARE_ACCESS_AUDIENCE}" != "$ACCESS_IDENTITY_BINDING_AUDIENCE" ]]; then
+    echo "MCP_CLOUDFLARE_ACCESS_AUDIENCE conflicts with the access identity binding." >&2
+    return 1
+  fi
+  if [[ "${MCP_PUBLIC_ORIGIN+x}" == x && "${MCP_PUBLIC_ORIGIN}" != "$ACCESS_IDENTITY_BINDING_PUBLIC_ORIGIN" ]]; then
+    echo "MCP_PUBLIC_ORIGIN conflicts with the access identity binding." >&2
+    return 1
+  fi
+
+  MCP_CLOUDFLARE_ACCESS_TEAM_DOMAIN="$ACCESS_IDENTITY_BINDING_TEAM_DOMAIN"
+  MCP_CLOUDFLARE_ACCESS_AUDIENCE="$ACCESS_IDENTITY_BINDING_AUDIENCE"
+  MCP_PUBLIC_ORIGIN="$ACCESS_IDENTITY_BINDING_PUBLIC_ORIGIN"
+  export MCP_CLOUDFLARE_ACCESS_TEAM_DOMAIN
+  export MCP_CLOUDFLARE_ACCESS_AUDIENCE
+  export MCP_PUBLIC_ORIGIN
+}
+
+access_identity_binding_readback() {
+  if ! load_access_identity_binding; then
+    return 1
+  fi
+
+  printf 'bindingPath=%s\n' "$ACCESS_IDENTITY_BINDING_PATH"
+  printf 'schemaVersion=1\n'
+  printf 'bindingRevision=%s\n' "$ACCESS_IDENTITY_BINDING_REVISION"
+  printf 'teamDomain=%s\n' "$ACCESS_IDENTITY_BINDING_TEAM_DOMAIN"
+  printf 'publicOrigin=%s\n' "$ACCESS_IDENTITY_BINDING_PUBLIC_ORIGIN"
+  printf 'canonicalAudienceLength=%s\n' "$ACCESS_IDENTITY_BINDING_AUDIENCE_LENGTH"
+  printf 'canonicalAudienceDigest=%s\n' "$ACCESS_IDENTITY_BINDING_AUDIENCE_DIGEST"
+}
 
 reject_managed_configuration_on_legacy_port() {
   local port="$1"
@@ -164,9 +324,15 @@ submit_mcp_server_job() {
     "PATH=$ripgrep_dir:$RUNTIME_DIR:/usr/bin:/bin"
     "NODE_OPTIONS=--preserve-symlinks"
   )
+  # Only the public 8787 mcp-local lane opts into the modern MCP protocol.
+  # Keep this out of the managed 8888 launch even if an inherited shell
+  # environment happens to contain the opt-in flag.
+  if [[ "${PORT:-}" == "$LEGACY_LOCAL_PORT" && "${PLANLOOP_MCP_MODERN_RUNTIME_ENABLED:-}" == "true" ]]; then
+    launch_env+=("PLANLOOP_MCP_MODERN_RUNTIME_ENABLED=true")
+  fi
   # The sidecar is advisory metadata only, but the local lane must retain its
   # explicit path across launchd's scrubbed environment so LOCAL_ONLY can
-  # filter classified active targets. Managed 8788 never relies on it.
+  # filter classified active targets. Managed 8888 never relies on it.
   if [[ -n "${MCP_PROJECT_TARGETS_FILE:-}" ]]; then
     launch_env+=("MCP_PROJECT_TARGETS_FILE=$MCP_PROJECT_TARGETS_FILE")
   fi
@@ -175,6 +341,25 @@ submit_mcp_server_job() {
   # in launch arguments, logs, or status payloads.
   if [[ -n "${MCP_LOCAL_AUTH_TOKEN_FILE:-}" ]]; then
     launch_env+=("MCP_LOCAL_AUTH_TOKEN_FILE=$MCP_LOCAL_AUTH_TOKEN_FILE")
+  fi
+  # Cloudflare Access Managed OAuth configuration is non-secret routing and
+  # verification metadata. Pass it through launchd so the 8787 origin sees the
+  # same explicit mode after a restart; the signed assertion itself is sent by
+  # Cloudflare at request time and is never persisted here.
+  if [[ -n "${MCP_LOCAL_AUTH_MODE:-}" ]]; then
+    launch_env+=("MCP_LOCAL_AUTH_MODE=$MCP_LOCAL_AUTH_MODE")
+  fi
+  if [[ -n "${MCP_CLOUDFLARE_ACCESS_TEAM_DOMAIN:-}" ]]; then
+    launch_env+=("MCP_CLOUDFLARE_ACCESS_TEAM_DOMAIN=$MCP_CLOUDFLARE_ACCESS_TEAM_DOMAIN")
+  fi
+  if [[ -n "${MCP_CLOUDFLARE_ACCESS_AUDIENCE:-}" ]]; then
+    launch_env+=("MCP_CLOUDFLARE_ACCESS_AUDIENCE=$MCP_CLOUDFLARE_ACCESS_AUDIENCE")
+  fi
+  if [[ -n "${MCP_PUBLIC_ORIGIN:-}" ]]; then
+    launch_env+=("MCP_PUBLIC_ORIGIN=$MCP_PUBLIC_ORIGIN")
+  fi
+  if [[ -n "${MCP_OAUTH_SCOPES:-}" ]]; then
+    launch_env+=("MCP_OAUTH_SCOPES=$MCP_OAUTH_SCOPES")
   fi
 
   submit_launchctl_job \

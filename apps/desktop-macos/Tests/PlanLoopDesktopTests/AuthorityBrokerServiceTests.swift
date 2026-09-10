@@ -154,7 +154,7 @@ struct AuthorityBrokerServiceTests {
         DesktopConfiguration(
             roots: [],
             tunnelHostname: "mcp.example.com",
-            localPort: 8788,
+            localPort: DesktopConfiguration.managedMCPPort,
             cloudflareAccessExpected: true,
             cloudBaseURL: "https://cloud.example",
             enrolledDeviceId: "device-1",

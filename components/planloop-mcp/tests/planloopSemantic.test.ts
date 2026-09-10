@@ -272,6 +272,7 @@ test("legacy tools/list exposes the frozen readonly tool surface", async () => {
         "planloop_project_state_get",
         "planloop_implementation_gap_get",
         "planloop_source_change_summary_get",
+        "repo_git_snapshot_get",
       ]));
     } finally {
       await new Promise<void>(resolve => server.close(() => resolve()));

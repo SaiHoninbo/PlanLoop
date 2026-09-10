@@ -129,6 +129,72 @@ test("parseConfig accepts an explicit local root approvals file", () => {
   assert.equal(config.localRootApprovalsFile, "/tmp/local-root-approvals.json");
 });
 
+test("parseConfig accepts explicit Cloudflare Access mode for the local 8787 origin", () => {
+  const keys = [
+    "MCP_LOCAL_AUTH_MODE",
+    "MCP_LOCAL_AUTH_TOKEN",
+    "MCP_LOCAL_AUTH_TOKEN_FILE",
+    "MCP_CLOUDFLARE_ACCESS_TEAM_DOMAIN",
+    "MCP_CLOUDFLARE_ACCESS_AUDIENCE",
+    "MCP_PUBLIC_ORIGIN",
+    "MCP_OAUTH_SCOPES",
+  ];
+  const previous = new Map(keys.map(key => [key, process.env[key]]));
+  process.env.MCP_LOCAL_AUTH_MODE = "cloudflare_access";
+  delete process.env.MCP_LOCAL_AUTH_TOKEN;
+  delete process.env.MCP_LOCAL_AUTH_TOKEN_FILE;
+  process.env.MCP_CLOUDFLARE_ACCESS_TEAM_DOMAIN = "https://team.cloudflareaccess.com";
+  process.env.MCP_CLOUDFLARE_ACCESS_AUDIENCE = "mcp-audience-tag";
+  process.env.MCP_PUBLIC_ORIGIN = "https://mcp.foodiebro.tech";
+  process.env.MCP_OAUTH_SCOPES = "openid profile";
+
+  try {
+    const config = parseConfig([]);
+    assert.equal(config.localAuthMode, "cloudflare_access");
+    assert.deepEqual(config.cloudflareAccessAuth, {
+      teamDomain: "https://team.cloudflareaccess.com",
+      audience: "mcp-audience-tag",
+      publicOrigin: "https://mcp.foodiebro.tech",
+      oauthScopes: ["openid", "profile"],
+    });
+    assert.throws(
+      () => parseConfig(["--port", "8888"]),
+      /Local mcp-local authentication is only valid on port 8787/,
+    );
+  } finally {
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+});
+
+test("parseConfig rejects a Cloudflare audience longer than 64 characters", () => {
+  const keys = [
+    "MCP_LOCAL_AUTH_MODE",
+    "MCP_CLOUDFLARE_ACCESS_TEAM_DOMAIN",
+    "MCP_CLOUDFLARE_ACCESS_AUDIENCE",
+    "MCP_PUBLIC_ORIGIN",
+  ];
+  const previous = new Map(keys.map(key => [key, process.env[key]]));
+  process.env.MCP_LOCAL_AUTH_MODE = "cloudflare_access";
+  process.env.MCP_CLOUDFLARE_ACCESS_TEAM_DOMAIN = "https://team.cloudflareaccess.com";
+  process.env.MCP_CLOUDFLARE_ACCESS_AUDIENCE = "a".repeat(65);
+  process.env.MCP_PUBLIC_ORIGIN = "https://mcp.foodiebro.tech";
+
+  try {
+    assert.throws(
+      () => parseConfig([]),
+      /MCP_CLOUDFLARE_ACCESS_AUDIENCE must be a bounded audience tag/,
+    );
+  } finally {
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+});
+
 test("parseConfig accepts an owner-only 8787 local auth token file", async () => {
   const parent = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-local-auth-"));
   const tokenFile = path.join(parent, "token");

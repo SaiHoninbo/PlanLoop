@@ -24,6 +24,11 @@ grep -Fq '10. 修改 mcp-local repo alias' "$MENU"
 grep -Fq 'D1. 啟動 Desktop managed MCP server（server-only / local 8888）' "$MENU"
 grep -Fq 'manage-mcp-roots.sh' "$MENU"
 grep -Fq '請先選 1 啟動' "$MENU"
+grep -Fq '要建立第二個 ACTIVE checkout 嗎？[y/N]' "$SOURCE_ROOT/scripts/manage-mcp-roots.sh"
+if grep -Fq '輸入「確認第二個 ACTIVE」' "$SOURCE_ROOT/scripts/manage-mcp-roots.sh"; then
+  echo "duplicate checkout confirmation should use y/n instead of a long phrase." >&2
+  exit 1
+fi
 if grep -Fq '請先選 L1 啟動' "$MENU"; then
   echo "local health guidance must point to the numeric local option 1." >&2
   exit 1
@@ -50,9 +55,9 @@ if grep -Fq '無效選項' <<<"$FORMAL_OUTPUT"; then
   exit 1
 fi
 
-D11_OUTPUT="$(MCP_ROOT_MANAGER_SOURCE_ONLY=1 bash -c 'source "$1"; curl() { printf "%s" '\''{"tool_surface":{"descriptor_fingerprint":{"algorithm":"PLANLOOP_MCP_TOOL_SURFACE_V1","digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","tool_count":18}},"runtime_diagnosis":{"d11_algorithm":"PLANLOOP_MCP_D11_DIAGNOSTICS_V1","host_observation":"NOT_OBSERVABLE","project_targets_state":"VALID"}}'\''; }; show_d11_runtime_readback' bash "$SOURCE_ROOT/scripts/manage-mcp-roots.sh" 2>&1)"
+D11_OUTPUT="$(MCP_ROOT_MANAGER_SOURCE_ONLY=1 bash -c 'source "$1"; curl() { printf "%s" '\''{"tool_surface":{"descriptor_fingerprint":{"algorithm":"PLANLOOP_MCP_TOOL_SURFACE_V1","digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","tool_count":19}},"runtime_diagnosis":{"d11_algorithm":"PLANLOOP_MCP_D11_DIAGNOSTICS_V1","host_observation":"NOT_OBSERVABLE","project_targets_state":"VALID"}}'\''; }; show_d11_runtime_readback' bash "$SOURCE_ROOT/scripts/manage-mcp-roots.sh" 2>&1)"
 grep -Fq 'tool surface: algorithm=PLANLOOP_MCP_TOOL_SURFACE_V1' <<<"$D11_OUTPUT"
-grep -Fq 'tool_count=18' <<<"$D11_OUTPUT"
+  grep -Fq 'tool_count=19' <<<"$D11_OUTPUT"
 grep -Fq 'host_observation=NOT_OBSERVABLE' <<<"$D11_OUTPUT"
 if grep -Eq '/Users/|/private/|Bearer |eyJ[A-Za-z0-9_-]+\.' <<<"$D11_OUTPUT"; then
   echo "D11 readback must not print local paths or credential material." >&2
@@ -92,7 +97,10 @@ grep -Eq '^repo_[0-9a-f]{10}=' "$UNICODE_CONFIG"
 
 UNICODE_BASENAME_CONFIG="$LOCAL_TEST_ROOT/unicode-basename-roots.conf"
 UNICODE_BASENAME_OUTPUT="$LOCAL_TEST_ROOT/unicode-basename-output.txt"
-printf '5\n%s\n\n\n13\n' "$UNICODE_ROOT" |
+UNICODE_BASENAME_ROOT="$LOCAL_TEST_ROOT/另一個測試報告"
+mkdir -p "$UNICODE_BASENAME_ROOT/src"
+printf '%s\n' '{"name":"unicode-basename-fixture"}' >"$UNICODE_BASENAME_ROOT/package.json"
+printf '5\n%s\n\n\n13\n' "$UNICODE_BASENAME_ROOT" |
   MCP_ROOTS_FILE="$UNICODE_BASENAME_CONFIG" bash "$MENU" >"$UNICODE_BASENAME_OUTPUT" 2>&1
 grep -Eq '資料夾名稱含有不支援字元，已自動產生 ASCII alias：repo_[0-9a-f]{10}' "$UNICODE_BASENAME_OUTPUT"
 grep -Eq '^repo_[0-9a-f]{10}=' "$UNICODE_BASENAME_CONFIG"

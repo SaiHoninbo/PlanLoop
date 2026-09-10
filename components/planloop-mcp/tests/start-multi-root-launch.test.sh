@@ -70,7 +70,7 @@ case "${1:-}" in
   print)
     printf '%s\n' "$EXPECTED_SERVER_BINARY_FOR_STUB"
     printf '%s\n' "planloop=$PLANLOOP_ROOT_FOR_STUB"
-    printf '%s\n\t\t%s\n' '--port' '8788'
+    printf '%s\n\t\t%s\n' '--port' '8888'
     ;;
 esac
 EOF
@@ -104,7 +104,8 @@ MCP_ENDPOINT_IDENTITY="endpoint_identity_123456" \
 MCP_DEVICE_REPO_MAPPINGS_FILE="$MAPPINGS_FILE" \
 MCP_LOCAL_ROOT_APPROVALS_FILE="$APPROVALS_FILE" \
 MCP_RG_BIN="$(command -v rg)" \
-PORT=8788 \
+PLANLOOP_MCP_MODERN_RUNTIME_ENABLED=true \
+PORT=8888 \
   "$COMPONENT_ROOT/scripts/start-multi-root-from-file.sh" >/dev/null
 
 grep -Fxq -- '--cloudflare-access-exchange' "$CAPTURE_FILE"
@@ -121,7 +122,22 @@ grep -Fxq -- "planloop=$PLANLOOP_ROOT" "$CAPTURE_FILE"
 ROOT_MAP_COUNT="$(grep -Fxc -- '--root-map' "$CAPTURE_FILE")"
 [[ "$ROOT_MAP_COUNT" == "1" ]]
 ! grep -Eqi 'cloudflared|tunnel-token|bearer|authorization|access-token' "$CAPTURE_FILE"
+! grep -Fxq -- 'PLANLOOP_MCP_MODERN_RUNTIME_ENABLED=true' "$CAPTURE_FILE"
 ! grep -Fq -- "desktop_control=$(cd "$TEMP_ROOT/desktop_control" && pwd -P)" "$CAPTURE_FILE"
 ! grep -Fq -- "idin_pm=$(cd "$TEMP_ROOT/idin_pm" && pwd -P)" "$CAPTURE_FILE"
+
+# The explicit public local launcher is the only lane allowed to propagate
+# the modern MCP opt-in.  Exercise the shared launch helper directly with a
+# disposable 8787 mapping and verify the flag reaches launchd there.
+PATH="$BIN_DIR:$PATH" \
+MCP_RG_BIN="$(command -v rg)" \
+CAPTURE_FILE="$CAPTURE_FILE" \
+STATE_FILE="$STATE_FILE" \
+EXPECTED_SERVER_BINARY_FOR_STUB="$COMPONENT_ROOT/dist/index.js" \
+PLANLOOP_ROOT_FOR_STUB="$PLANLOOP_ROOT" \
+PLANLOOP_MCP_MODERN_RUNTIME_ENABLED=true \
+PORT=8787 \
+  "$COMPONENT_ROOT/scripts/start-multi-root.sh" "planloop=$PLANLOOP_ROOT" >/dev/null
+grep -Fxq -- 'PLANLOOP_MCP_MODERN_RUNTIME_ENABLED=true' "$CAPTURE_FILE"
 
 echo "start-multi-root controlled launch propagation test passed."

@@ -38,9 +38,11 @@ struct RepoRoot: Codable, Hashable, Identifiable, Sendable {
 }
 
 struct DesktopConfiguration: Codable {
+    static let managedMCPPort = 8888
+
     var roots: [RepoRoot] = []
     var tunnelHostname: String = "mcp.foodiebro.tech"
-    var localPort: Int = 8788
+    var localPort: Int = DesktopConfiguration.managedMCPPort
     var cloudflareAccessExpected: Bool = true
     var cloudBaseURL: String = ""
     var organizationSlug: String = ""
@@ -54,7 +56,7 @@ struct DesktopConfiguration: Codable {
     init(
         roots: [RepoRoot] = [],
         tunnelHostname: String = "mcp.foodiebro.tech",
-        localPort: Int = 8788,
+        localPort: Int = DesktopConfiguration.managedMCPPort,
         cloudflareAccessExpected: Bool = true,
         cloudBaseURL: String = "",
         organizationSlug: String = "",
@@ -98,7 +100,7 @@ struct DesktopConfiguration: Codable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         roots = try container.decodeIfPresent([RepoRoot].self, forKey: .roots) ?? []
         tunnelHostname = try container.decodeIfPresent(String.self, forKey: .tunnelHostname) ?? "mcp.foodiebro.tech"
-        localPort = try container.decodeIfPresent(Int.self, forKey: .localPort) ?? 8788
+        localPort = try container.decodeIfPresent(Int.self, forKey: .localPort) ?? DesktopConfiguration.managedMCPPort
         cloudflareAccessExpected = try container.decodeIfPresent(Bool.self, forKey: .cloudflareAccessExpected) ?? true
         cloudBaseURL = try container.decodeIfPresent(String.self, forKey: .cloudBaseURL) ?? ""
         organizationSlug = try container.decodeIfPresent(String.self, forKey: .organizationSlug) ?? ""
@@ -185,7 +187,7 @@ struct RuntimeSnapshot {
     var protocolReady: Bool = false
     var message: String = "尚未檢查 bundled runtime"
     var controlledMode: Bool = false
-    var port: Int = 8788
+    var port: Int = DesktopConfiguration.managedMCPPort
 }
 
 struct TunnelSnapshot {

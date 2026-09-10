@@ -201,6 +201,29 @@ const target = payload.targets.find(item => item.alias === "report");
 if (!target || target.kind !== "evidence" || target.classification_basis !== "evidence_signal" || target.reason !== "EVIDENCE_SIGNAL" || target.status !== "ACTIVE") process.exit(1);
 NODE
 
+# Alias changes use the same single-writer transaction as add/remove and keep
+# the repository path and sidecar identity stable.
+RENAME_ROOT="$TMP_ROOT/rename"
+mkdir -p "$RENAME_ROOT/repo"
+git init -q "$RENAME_ROOT/repo"
+printf '# keep this comment\n' > "$RENAME_ROOT/mcp-roots.conf"
+printf '%s\n' '{"schemaVersion":1,"targets":[]}' > "$RENAME_ROOT/mcp-project-targets.json"
+MCP_ROOT_ALIAS=legacy node "$MUTATE" add "$RENAME_ROOT/repo" "$RENAME_ROOT/mcp-roots.conf" "$RENAME_ROOT/mcp-project-targets.json" >/dev/null
+node "$MUTATE" rename legacy 'Renamed Alias' "$RENAME_ROOT/mcp-roots.conf" "$RENAME_ROOT/mcp-project-targets.json" >"$TMP_ROOT/rename.out"
+grep -Fq '已修改 alias：legacy -> renamed_alias' "$TMP_ROOT/rename.out"
+grep -Fq "renamed_alias=$RENAME_ROOT/repo" "$RENAME_ROOT/mcp-roots.conf"
+grep -Fq '# keep this comment' "$RENAME_ROOT/mcp-roots.conf"
+node - "$RENAME_ROOT/mcp-project-targets.json" "$RENAME_ROOT/repo" <<'NODE'
+const fs = require("node:fs");
+const payload = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+const target = payload.targets.find(item => item.canonical_path === fs.realpathSync.native(process.argv[3]));
+if (!target || target.alias !== "renamed_alias" || target.status !== "ACTIVE") process.exit(1);
+NODE
+mkdir -p "$RENAME_ROOT/other"
+printf 'other=%s\n' "$RENAME_ROOT/other" >> "$RENAME_ROOT/mcp-roots.conf"
+expect_rejected "$TMP_ROOT/rename-collision.out" node "$MUTATE" rename renamed_alias other "$RENAME_ROOT/mcp-roots.conf" "$RENAME_ROOT/mcp-project-targets.json"
+grep -Fq 'Alias 已存在：other' "$TMP_ROOT/rename-collision.out"
+
 # The standalone sidecar loader must reject control bytes in path fields just
 # as the TypeScript loader does.
 NUL_METADATA="$TMP_ROOT/nul-targets.json"
