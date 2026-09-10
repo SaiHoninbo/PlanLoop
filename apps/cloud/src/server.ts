@@ -15,6 +15,7 @@ import { type BootstrapOauthRuntime } from "./bootstrapOauthService.js";
 import { createSubjectHashProductionWiring, type SubjectHashProductionWiring } from "./subjectHashProductionWiring.js";
 import { PrismaSubjectHashRehashActorAuthority, PrismaSubjectHashRehashClaimAuthorizer, PrismaSubjectHashSecretRotationControl } from "./subjectHashProductionAuthority.js";
 import { PrismaWriterLeaseCustodyStore } from "./writerLeaseRecoveryService.js";
+import { PrismaProviderBindingCutoverStore } from "./providerBindingCutoverService.js";
 
 export async function createProductionServer(env: NodeJS.ProcessEnv = process.env) {
   const config = loadRuntimeConfig(env);
@@ -95,6 +96,7 @@ export async function createProductionServer(env: NodeJS.ProcessEnv = process.en
     writerLeaseCustody: new PrismaWriterLeaseCustodyStore(prisma),
     ownerSubjectRebind: config.ownerSubjectRebind ? { config: config.ownerSubjectRebind, persistence: membershipStore } : undefined,
     ownerSubjectReadback: config.ownerSubjectReadback ? { config: config.ownerSubjectReadback, persistence: membershipStore } : undefined,
+    providerBindingCutover: config.providerBindingCutover ? { config: config.providerBindingCutover, persistence: new PrismaProviderBindingCutoverStore(prisma) } : undefined,
     platformBootstrap,
     bootstrapOauth,
     resolveMembership: (identity, workspaceId) => membershipStore.resolveMembership(identity, workspaceId),

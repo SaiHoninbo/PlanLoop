@@ -126,4 +126,66 @@ describe("cloud runtime configuration", () => {
       targetWorkspaceId: "00000000-0000-4000-8000-000000000003",
     });
   });
+
+  it("keeps provider binding cutover disabled unless explicitly configured", () => {
+    expect(loadRuntimeConfig({ NODE_ENV: "test" }).providerBindingCutover).toBeNull();
+  });
+
+  it("loads a credential-free, canonical provider binding cutover configuration", () => {
+    const config = loadRuntimeConfig({
+      NODE_ENV: "test",
+      PLANLOOP_PROVIDER_BINDING_CUTOVER_ENABLED: "true",
+      PLANLOOP_PROVIDER_BINDING_CUTOVER_OPERATION_ID: "00000000-0000-4000-8000-000000000011",
+      PLANLOOP_PROVIDER_BINDING_CUTOVER_OPERATOR_KEY_SHA256: "a".repeat(64),
+      PLANLOOP_PROVIDER_BINDING_CUTOVER_ORGANIZATION_ID: "00000000-0000-4000-8000-000000000012",
+      PLANLOOP_PROVIDER_BINDING_CUTOVER_ORGANIZATION_SLUG: "PlanLoop",
+      PLANLOOP_PROVIDER_BINDING_CUTOVER_EXPECTED_BETA_PROVIDER_BINDING_ID: "00000000-0000-4000-8000-000000000013",
+      PLANLOOP_PROVIDER_BINDING_CUTOVER_PRODUCTION_PROVIDER_BINDING_ID: "00000000-0000-4000-8000-000000000014",
+      PLANLOOP_PROVIDER_BINDING_CUTOVER_PRODUCTION_ISSUER: "https://team.cloudflareaccess.com/cdn-cgi/access/sso/oidc/production-client/",
+      PLANLOOP_PROVIDER_BINDING_CUTOVER_PRODUCTION_AUDIENCE: "planloop-cloud",
+      PLANLOOP_PROVIDER_BINDING_CUTOVER_PRODUCTION_JWKS_URI: "https://team.cloudflareaccess.com/cdn-cgi/access/sso/oidc/production-client/jwks",
+      PLANLOOP_PROVIDER_BINDING_CUTOVER_PRODUCTION_AUTHORIZATION_ENDPOINT: "https://team.cloudflareaccess.com/cdn-cgi/access/sso/oidc/production-client/authorize",
+      PLANLOOP_PROVIDER_BINDING_CUTOVER_PRODUCTION_TOKEN_ENDPOINT: "https://team.cloudflareaccess.com/cdn-cgi/access/sso/oidc/production-client/token",
+      PLANLOOP_PROVIDER_BINDING_CUTOVER_PRODUCTION_OAUTH_CLIENT_ID: "production-client",
+      PLANLOOP_PROVIDER_BINDING_CUTOVER_PRODUCTION_OAUTH_SCOPES: "openid, profile",
+    }).providerBindingCutover;
+
+    expect(config).toMatchObject({
+      enabled: true,
+      operationId: "00000000-0000-4000-8000-000000000011",
+      organizationId: "00000000-0000-4000-8000-000000000012",
+      organizationSlug: "planloop",
+      expectedBetaProviderBindingId: "00000000-0000-4000-8000-000000000013",
+      production: {
+        id: "00000000-0000-4000-8000-000000000014",
+        normalizedIssuer: "https://team.cloudflareaccess.com/cdn-cgi/access/sso/oidc/production-client",
+        canonicalAudience: "planloop-cloud",
+        oauthScopes: ["openid", "profile"],
+        redirectUri: "com.planloop.desktop://oauth/callback",
+      },
+    });
+  });
+
+  it("rejects unsafe or cross-origin provider cutover metadata", () => {
+    const base = {
+      NODE_ENV: "test",
+      PLANLOOP_PROVIDER_BINDING_CUTOVER_ENABLED: "true",
+      PLANLOOP_PROVIDER_BINDING_CUTOVER_OPERATION_ID: "00000000-0000-4000-8000-000000000011",
+      PLANLOOP_PROVIDER_BINDING_CUTOVER_OPERATOR_KEY_SHA256: "a".repeat(64),
+      PLANLOOP_PROVIDER_BINDING_CUTOVER_ORGANIZATION_ID: "00000000-0000-4000-8000-000000000012",
+      PLANLOOP_PROVIDER_BINDING_CUTOVER_ORGANIZATION_SLUG: "planloop",
+      PLANLOOP_PROVIDER_BINDING_CUTOVER_EXPECTED_BETA_PROVIDER_BINDING_ID: "00000000-0000-4000-8000-000000000013",
+      PLANLOOP_PROVIDER_BINDING_CUTOVER_PRODUCTION_PROVIDER_BINDING_ID: "00000000-0000-4000-8000-000000000014",
+      PLANLOOP_PROVIDER_BINDING_CUTOVER_PRODUCTION_ISSUER: "https://team.cloudflareaccess.com/cdn-cgi/access/sso/oidc/production-client",
+      PLANLOOP_PROVIDER_BINDING_CUTOVER_PRODUCTION_AUDIENCE: "planloop-cloud",
+      PLANLOOP_PROVIDER_BINDING_CUTOVER_PRODUCTION_JWKS_URI: "https://team.cloudflareaccess.com/cdn-cgi/access/sso/oidc/production-client/jwks",
+      PLANLOOP_PROVIDER_BINDING_CUTOVER_PRODUCTION_AUTHORIZATION_ENDPOINT: "https://team.cloudflareaccess.com/cdn-cgi/access/sso/oidc/production-client/authorize",
+      PLANLOOP_PROVIDER_BINDING_CUTOVER_PRODUCTION_TOKEN_ENDPOINT: "https://team.cloudflareaccess.com/cdn-cgi/access/sso/oidc/production-client/token",
+      PLANLOOP_PROVIDER_BINDING_CUTOVER_PRODUCTION_OAUTH_CLIENT_ID: "production-client",
+      PLANLOOP_PROVIDER_BINDING_CUTOVER_PRODUCTION_OAUTH_SCOPES: "openid,profile",
+    };
+    expect(() => loadRuntimeConfig({ ...base, PLANLOOP_PROVIDER_BINDING_CUTOVER_PRODUCTION_JWKS_URI: "http://attacker.example/jwks" })).toThrowError("credential-free HTTPS URL");
+    expect(() => loadRuntimeConfig({ ...base, PLANLOOP_PROVIDER_BINDING_CUTOVER_PRODUCTION_TOKEN_ENDPOINT: "https://attacker.example/token" })).toThrowError("share the issuer origin");
+    expect(() => loadRuntimeConfig({ ...base, PLANLOOP_PROVIDER_BINDING_CUTOVER_PRODUCTION_ISSUER: "https://attacker.example/issuer" })).toThrowError("Cloudflare Access issuer");
+  });
 });

@@ -5,6 +5,7 @@ export * from "./genesisService.js";
 export * from "./platformBootstrapService.js";
 export * from "./bootstrapOauthService.js";
 export * from "./providerBinding.js";
+export * from "./providerBindingCutoverService.js";
 export * from "./jwksResolver.js";
 export * from "./runtimeConfig.js";
 export * from "./subjectIdentity.js";

@@ -21,6 +21,7 @@ import { executeOwnerSubjectReadback, executeOwnerSubjectRebind, type OwnerSubje
 import { readWriterLeaseCustody, recoverOrphanedWriter, releaseWriterLease, type WriterLeaseCustodyStore } from "./writerLeaseRecoveryService.js";
 import { admitPlatformBootstrap, type PlatformBootstrapRuntime } from "./platformBootstrapService.js";
 import { completeBootstrapOauth, startBootstrapOauth, type BootstrapOauthRuntime } from "./bootstrapOauthService.js";
+import { executeProviderBindingCutover, type ProviderBindingCutoverRuntime } from "./providerBindingCutoverService.js";
 import {
   bindRepository,
   closeControlSession,
@@ -247,6 +248,7 @@ export interface MembershipRecoveryRequest {
   membershipId: string;
 }
 const ownerSubjectRebindSchema = z.object({ operationId: uuid }).strict();
+const providerBindingCutoverSchema = z.object({ operationId: uuid }).strict();
 const platformBootstrapSchema = z.object({ operationId: uuid, organizationSlug: z.string().trim().regex(/^[a-z0-9][a-z0-9-]{0,62}[a-z0-9]$/), organizationDisplayName: z.string().trim().min(1).max(256), workspaceSlug: z.string().trim().regex(/^[a-z0-9][a-z0-9-]{0,62}[a-z0-9]$/), workspaceDisplayName: z.string().trim().min(1).max(256) }).strict();
 const bootstrapOauthStartSchema = platformBootstrapSchema;
 const bootstrapOauthCallbackSchema = z.object({ code: z.string().trim().min(1).max(8_192).optional(), state: z.string().trim().min(1).max(1_024).optional(), error: z.string().trim().min(1).max(256).optional(), error_description: z.string().trim().max(1_024).optional() }).strict();
@@ -328,6 +330,7 @@ export interface CloudAppDependencies {
   repoLocalAuthorityPrisma?: PrismaClient;
   ownerSubjectRebind?: OwnerSubjectRebindRuntime;
   ownerSubjectReadback?: OwnerSubjectReadbackRuntime;
+  providerBindingCutover?: ProviderBindingCutoverRuntime;
   platformBootstrap?: PlatformBootstrapRuntime;
   bootstrapOauth?: BootstrapOauthRuntime;
   resolveMembership(identity: ValidatedCloudIdentity, workspaceId: string): Promise<{ membershipActive: boolean; role: string; membershipId?: string | null; userId?: string | null }>;
@@ -437,6 +440,24 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
         return reply.send(result);
       } catch (error) {
         const domain = asCloudError(error, "OWNER_SUBJECT_READBACK_REJECTED", 403);
+        return reply.code(domain.httpStatus).send({ error: domain.code });
+      }
+    });
+  }
+
+  if (dependencies.providerBindingCutover) {
+    app.post("/v1/operator/provider-binding-cutover", async (request, reply) => {
+      try {
+        const body = providerBindingCutoverSchema.parse(request.body);
+        const identity = await validateHumanBearer(request, dependencies);
+        const result = await executeProviderBindingCutover(dependencies.providerBindingCutover!, {
+          operationId: body.operationId,
+          operatorKey: operatorKey(request),
+          identity,
+        });
+        return reply.send(result);
+      } catch (error) {
+        const domain = asCloudError(error, "PROVIDER_BINDING_CUTOVER_REJECTED", 403);
         return reply.code(domain.httpStatus).send({ error: domain.code });
       }
     });

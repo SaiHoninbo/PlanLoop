@@ -1,6 +1,7 @@
 import type { OwnerSubjectReadbackConfig, OwnerSubjectRebindConfig } from "./ownerSubjectRebindService.js";
 import type { PlatformBootstrapConfig } from "./platformBootstrapService.js";
 import type { BootstrapOauthConfig } from "./bootstrapOauthService.js";
+import type { ProviderBindingCutoverConfig } from "./providerBindingCutoverService.js";
 import { canonicalAudience, normalizeIssuer } from "@planloop/shared-contracts";
 
 const PLATFORM_BOOTSTRAP_ALLOWED_ALGORITHMS = new Set(["RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512", "EdDSA"]);
@@ -18,6 +19,7 @@ export interface CloudRuntimeConfig {
   jwksMaxResponseBytes: number;
   ownerSubjectRebind: OwnerSubjectRebindConfig | null;
   ownerSubjectReadback: OwnerSubjectReadbackConfig | null;
+  providerBindingCutover: ProviderBindingCutoverConfig | null;
   platformBootstrap: PlatformBootstrapConfig | null;
   bootstrapOauth: BootstrapOauthConfig | null;
 }
@@ -77,6 +79,60 @@ function requiredCsv(env: NodeJS.ProcessEnv, name: string, gate: string): string
   const value = requiredEnv(env, name, gate).split(",").map(item => item.trim()).filter(Boolean);
   if (value.length === 0) throw new Error(`${name} must contain at least one value`);
   return value;
+}
+
+function loadProviderBindingCutoverConfig(env: NodeJS.ProcessEnv): ProviderBindingCutoverConfig | null {
+  if (env.PLANLOOP_PROVIDER_BINDING_CUTOVER_ENABLED !== "true") return null;
+  const gate = "PLANLOOP_PROVIDER_BINDING_CUTOVER_ENABLED";
+  const safeHttpsUrl = (name: string): string => {
+    const value = requiredEnv(env, name, gate);
+    try {
+      const url = new URL(value);
+      if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash) throw new Error("unsafe URL");
+      return url.toString().replace(/\/$/u, "");
+    } catch {
+      throw new Error(`${name} must be a credential-free HTTPS URL`);
+    }
+  };
+  let normalizedIssuer: string;
+  try {
+    normalizedIssuer = normalizeIssuer(safeHttpsUrl("PLANLOOP_PROVIDER_BINDING_CUTOVER_PRODUCTION_ISSUER"));
+  } catch {
+    throw new Error("PLANLOOP_PROVIDER_BINDING_CUTOVER_PRODUCTION_ISSUER must be a canonical HTTPS issuer");
+  }
+  const issuerURL = new URL(normalizedIssuer);
+  if (!issuerURL.hostname.endsWith(".cloudflareaccess.com")) throw new Error("PLANLOOP_PROVIDER_BINDING_CUTOVER_PRODUCTION_ISSUER must be a Cloudflare Access issuer");
+  const canonicalAudienceValue = canonicalAudience(requiredEnv(env, "PLANLOOP_PROVIDER_BINDING_CUTOVER_PRODUCTION_AUDIENCE", gate));
+  const jwksUri = safeHttpsUrl("PLANLOOP_PROVIDER_BINDING_CUTOVER_PRODUCTION_JWKS_URI");
+  const authorizationEndpoint = safeHttpsUrl("PLANLOOP_PROVIDER_BINDING_CUTOVER_PRODUCTION_AUTHORIZATION_ENDPOINT");
+  const tokenEndpoint = safeHttpsUrl("PLANLOOP_PROVIDER_BINDING_CUTOVER_PRODUCTION_TOKEN_ENDPOINT");
+  for (const [name, value] of [["JWKS_URI", jwksUri], ["AUTHORIZATION_ENDPOINT", authorizationEndpoint], ["TOKEN_ENDPOINT", tokenEndpoint]] as const) {
+    if (new URL(value).origin !== issuerURL.origin) throw new Error(`PLANLOOP_PROVIDER_BINDING_CUTOVER_PRODUCTION_${name} must share the issuer origin`);
+  }
+  const organizationSlug = requiredEnv(env, "PLANLOOP_PROVIDER_BINDING_CUTOVER_ORGANIZATION_SLUG", gate).trim().toLowerCase();
+  if (!/^[a-z0-9][a-z0-9-]{0,62}[a-z0-9]$/u.test(organizationSlug)) throw new Error("PLANLOOP_PROVIDER_BINDING_CUTOVER_ORGANIZATION_SLUG is invalid");
+  const redirectUri = "com.planloop.desktop://oauth/callback" as const;
+  const oauthScopes = requiredCsv(env, "PLANLOOP_PROVIDER_BINDING_CUTOVER_PRODUCTION_OAUTH_SCOPES", gate);
+  if (!oauthScopes.includes("openid")) throw new Error("PLANLOOP_PROVIDER_BINDING_CUTOVER_PRODUCTION_OAUTH_SCOPES must include openid");
+  return {
+    enabled: true,
+    operationId: assertUuid(requiredEnv(env, "PLANLOOP_PROVIDER_BINDING_CUTOVER_OPERATION_ID", gate), "PLANLOOP_PROVIDER_BINDING_CUTOVER_OPERATION_ID"),
+    operatorKeySha256: assertSha256Hex(requiredEnv(env, "PLANLOOP_PROVIDER_BINDING_CUTOVER_OPERATOR_KEY_SHA256", gate), "PLANLOOP_PROVIDER_BINDING_CUTOVER_OPERATOR_KEY_SHA256"),
+    organizationId: assertUuid(requiredEnv(env, "PLANLOOP_PROVIDER_BINDING_CUTOVER_ORGANIZATION_ID", gate), "PLANLOOP_PROVIDER_BINDING_CUTOVER_ORGANIZATION_ID"),
+    organizationSlug,
+    expectedBetaProviderBindingId: assertUuid(requiredEnv(env, "PLANLOOP_PROVIDER_BINDING_CUTOVER_EXPECTED_BETA_PROVIDER_BINDING_ID", gate), "PLANLOOP_PROVIDER_BINDING_CUTOVER_EXPECTED_BETA_PROVIDER_BINDING_ID"),
+    production: {
+      id: assertUuid(requiredEnv(env, "PLANLOOP_PROVIDER_BINDING_CUTOVER_PRODUCTION_PROVIDER_BINDING_ID", gate), "PLANLOOP_PROVIDER_BINDING_CUTOVER_PRODUCTION_PROVIDER_BINDING_ID"),
+      normalizedIssuer,
+      canonicalAudience: canonicalAudienceValue,
+      jwksUri,
+      authorizationEndpoint,
+      tokenEndpoint,
+      oauthClientId: requiredEnv(env, "PLANLOOP_PROVIDER_BINDING_CUTOVER_PRODUCTION_OAUTH_CLIENT_ID", gate),
+      oauthScopes,
+      redirectUri,
+    },
+  };
 }
 
 function loadPlatformBootstrapConfig(env: NodeJS.ProcessEnv): PlatformBootstrapConfig | null {
@@ -193,6 +249,7 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): CloudRu
     jwksMaxResponseBytes: boundedInteger(env.JWKS_MAX_RESPONSE_BYTES, DEFAULT_JWKS_MAX_RESPONSE_BYTES, "JWKS_MAX_RESPONSE_BYTES"),
     ownerSubjectRebind: loadOwnerSubjectRebindConfig(env),
     ownerSubjectReadback: loadOwnerSubjectReadbackConfig(env),
+    providerBindingCutover: loadProviderBindingCutoverConfig(env),
     platformBootstrap,
     bootstrapOauth: loadBootstrapOauthConfig(env, platformBootstrap),
   };
