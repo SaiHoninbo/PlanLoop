@@ -26,9 +26,8 @@
     "sha256": "4fdf1d8365af224bc70e3c1490d8461d859c37cc70e739a11e987af0215f3e94"
   },
   "planloop_mcp": {
-    "source_identity_type": "CLEAN_GIT_DERIVED_RUNTIME_CLOSURE",
-    "source_head_context": "a63dc051d4b408d25956df5637829a3f5e65dca4",
-    "source_snapshot_digest": "5e9a58d147e92900e8fec373004d5d3060b57af870c54ef0e25dcd2591b23f86",
+    "source_identity_type": "GIT_EXACT_HEAD",
+    "source_head_context": "fdac3e9243ab5b61bf269a5785c68dd996d52951",
     "runtime_closure_paths": [
       "components/planloop-mcp",
       "packages/planloop-review-skills",
