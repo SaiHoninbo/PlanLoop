@@ -713,6 +713,7 @@ final class DesktopStore: ObservableObject {
                 authority: authority,
                 repositoryObservation: nil,
             )
+            refreshAuthoritativeEngineeringWorkStatus(localObservation: nil)
             return
         }
         do {
@@ -737,19 +738,21 @@ final class DesktopStore: ObservableObject {
                 status = .partial
                 reason = "Repo 可識別，但 branch、HEAD 或 status digest 缺少完整 correlation。"
             }
+            let observation = EngineeringRepositoryObservation(
+                root: freshRoot,
+                currentBranch: currentBranch,
+                currentHead: freshRoot.observedHead,
+                currentStatusDigest: freshRoot.observedStatusDigest,
+                status: status,
+                reason: reason,
+            )
             engineeringWorkStatus = EngineeringWorkStatusReadbackResolver.resolve(
                 configuration: configuration,
                 identity: identityLifecycleService.snapshot,
                 authority: authority,
-                repositoryObservation: EngineeringRepositoryObservation(
-                    root: freshRoot,
-                    currentBranch: currentBranch,
-                    currentHead: freshRoot.observedHead,
-                    currentStatusDigest: freshRoot.observedStatusDigest,
-                    status: status,
-                    reason: reason,
-                ),
+                repositoryObservation: observation,
             )
+            refreshAuthoritativeEngineeringWorkStatus(localObservation: observation)
         } catch {
             engineeringWorkStatus = EngineeringWorkStatusReadbackResolver.resolve(
                 configuration: configuration,
@@ -764,6 +767,33 @@ final class DesktopStore: ObservableObject {
                     reason: "本次唯讀 Repo readback 失敗：\(error.localizedDescription)",
                 ),
             )
+            refreshAuthoritativeEngineeringWorkStatus(localObservation: nil)
+        }
+    }
+
+    /// Enriches the local readback only when the lifecycle owner can obtain a
+    /// validated Cloud-authoritative projection. Failure deliberately leaves
+    /// the local projection visible and never changes continuation authority.
+    private func refreshAuthoritativeEngineeringWorkStatus(localObservation: EngineeringRepositoryObservation?) {
+        let branch = localObservation?.currentBranch
+        let head = localObservation?.currentHead
+        let statusDigest = localObservation?.currentStatusDigest
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let authoritative = try await self.identityLifecycleService.fetchAuthoritativeEngineeringWorkStatus(
+                    currentBranch: branch,
+                    currentHead: head,
+                    currentStatusDigest: statusDigest,
+                )
+                self.engineeringWorkStatus = EngineeringWorkStatusReadbackResolver.resolve(
+                    authoritative: authoritative,
+                    localObservation: localObservation,
+                )
+            } catch {
+                // Cloud unavailable or not yet active: retain the bounded
+                // local readback and keep all unknown authority fields closed.
+            }
         }
     }
 

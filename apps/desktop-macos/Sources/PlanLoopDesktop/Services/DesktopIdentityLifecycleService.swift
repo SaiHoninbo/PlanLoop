@@ -157,6 +157,7 @@ extension CloudDeviceClient: DesktopGenesisAdmissionCloudAPI {}
 extension CloudDeviceClient: DesktopRepositoryBindingCloudAPI {}
 extension CloudDeviceClient: DesktopLeaseCloudAPI {}
 extension CloudDeviceClient: DesktopRepoDiscoveryCloudAPI {}
+extension CloudDeviceClient: DesktopAuthoritativeEngineeringWorkStatusCloudAPI {}
 extension OAuthPKCEClient: DesktopOAuthAPI {}
 extension DeviceIdentityStore: DesktopDeviceIdentity {}
 extension DeviceIdentityStore: AsyncDesktopDeviceIdentity {}
@@ -225,6 +226,7 @@ enum DesktopIdentityLifecycleError: LocalizedError, Equatable {
     case providerGoalAdoptionUnavailable
     case genesisAdmissionUnavailable
     case repositoryBindingUnavailable
+    case authoritativeReadbackUnavailable
 
     var errorDescription: String? {
         switch self {
@@ -240,6 +242,7 @@ enum DesktopIdentityLifecycleError: LocalizedError, Equatable {
         case .providerGoalAdoptionUnavailable: return "目前 Cloud client 未提供明確的 Genesis provider Goal adoption operation"
         case .genesisAdmissionUnavailable: return "目前 Cloud client 未提供明確的 zero-to-one Genesis admission operation"
         case .repositoryBindingUnavailable: return "目前 Cloud client 未提供明確的 repository binding operation"
+        case .authoritativeReadbackUnavailable: return "目前沒有 active Cloud authority 的工程工作狀態 readback"
         }
     }
 }
@@ -445,6 +448,39 @@ final class DesktopIdentityLifecycleService: ObservableObject {
     }
 
     var currentAuthority: DesktopIdentityAuthority? { activeAuthority }
+
+    /// Reads the Cloud-owned engineering work status through an explicit
+    /// read-only capability. OAuth credentials remain inside this lifecycle
+    /// owner and never cross into DesktopStore or SwiftUI.
+    func fetchAuthoritativeEngineeringWorkStatus(
+        currentBranch: String?,
+        currentHead: String?,
+        currentStatusDigest: String?,
+    ) async throws -> EngineeringWorkStatusCloudReadback {
+        guard let cloud = activeCloud as? any DesktopAuthoritativeEngineeringWorkStatusCloudAPI,
+              let credential = activeCredential,
+              let configuration = activeLifecycleConfiguration,
+              let authority = activeAuthority else {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
+        let readback = try await cloud.fetchEngineeringWorkStatus(
+            accessToken: credential.tokens.accessToken,
+            organizationId: authority.organizationId,
+            workspaceId: configuration.workspaceId,
+            sessionId: authority.sessionId,
+            intentId: configuration.projectRef,
+            deviceId: authority.deviceId,
+            currentBranch: currentBranch,
+            currentHead: currentHead,
+            currentStatusDigest: currentStatusDigest,
+        )
+        guard readback.identity.organizationId == authority.organizationId,
+              readback.identity.workspaceId == configuration.workspaceId,
+              readback.identity.membershipId == authority.membershipId || readback.identity.membershipId == nil else {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
+        return readback
+    }
 
     func start(
         configuration: DesktopConfiguration,

@@ -1,0 +1,377 @@
+import { createHash, createPublicKey, verify as verifySignature } from "node:crypto";
+import type { PrismaClient } from "@prisma/client";
+import {
+  canonicalEngineeringWorkStatusObservationBytes,
+  evaluateEngineeringEvidenceApplicability,
+  evaluateEngineeringReconciliation,
+  type EngineeringEvidenceApplicabilityResult,
+  type EngineeringReconciliationResult,
+  type AuthoritativeGoalRepoBindingReadback,
+  type WriterLeaseCustodyReadback,
+} from "@planloop/shared-contracts";
+import { CloudDomainError } from "./errors.js";
+import { readEngineeringIntent, type EngineeringIntentReadback } from "./engineeringIntentService.js";
+import { getAuthoritativeGoalRepoBindingReadback } from "./goalBindingService.js";
+import { readWriterLeaseCustody, type WriterLeaseCustodyStore } from "./writerLeaseRecoveryService.js";
+import type { ControlPlaneStore, ControlSessionRecord } from "./controlPlaneService.js";
+import type { DeviceStore } from "./deviceService.js";
+import type { AuthoritySnapshotStore } from "./authoritySnapshotService.js";
+
+const DEVICE_PROOF_CLOCK_WINDOW_MS = 5 * 60_000;
+const OBSERVATION_PROOF_NONCE_RETENTION_MS = 15 * 60_000;
+const IDENTIFIER_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/u;
+const NONCE_PATTERN = /^[A-Za-z0-9_-]{8,256}$/u;
+const SIGNATURE_PATTERN = /^[A-Za-z0-9_-]{86}$/u;
+
+type ObservationProvenanceSource = "CLOUD_CONTROL_PLANE" | "DESKTOP_READONLY_OBSERVATION" | "DESKTOP_ATTESTED_OBSERVATION" | "P1_POLICY";
+
+interface EngineeringWorkStatusObservationAttestation {
+  status: "ATTESTED" | "NOT_PROVEN";
+  requestId: string | null;
+  issuedAt: string | null;
+  reason: string;
+}
+
+export interface EngineeringWorkStatusQuery {
+  organizationId: string;
+  workspaceId: string;
+  sessionId: string;
+  intentId: string;
+  deviceId?: string;
+  currentBranch?: string;
+  currentHead?: string;
+  currentStatusDigest?: string;
+  observationRequestId?: string;
+  observationNonce?: string;
+  observationIssuedAt?: string;
+  observationDeviceKeySignature?: string;
+}
+
+export interface EngineeringWorkStatusReadback {
+  contractVersion: 1;
+  authority: "CLOUD_AUTHORITATIVE";
+  source: "CLOUD_CONTROL_PLANE";
+  observedAt: string;
+  freshness: "FRESH" | "PARTIAL" | "STALE" | "UNAVAILABLE" | "AMBIGUOUS" | "NOT_PROVEN";
+  identity: {
+    organizationId: string;
+    workspaceId: string;
+    sessionId: string;
+    deviceId: string;
+    membershipId: string | null;
+    authorityRevision: number;
+    sessionStatus: "ACTIVE" | "CLOSED";
+  };
+  goal: {
+    goalId: string | null;
+    goalRef: string | null;
+    goalVersionId: string | null;
+    goalVersion: number | null;
+    intentId: string;
+    intentRevision: number;
+    intentRevisionId: string;
+    intentState: string;
+    frozenScopeDigest: string | null;
+    terminal: boolean | null;
+  };
+  repository: {
+    repositoryId: string | null;
+    repositoryBindingId: string | null;
+    canonicalRemoteIdentity: string | null;
+    branch: string | null;
+    inheritedHead: string | null;
+    inheritedStatusDigest: string | null;
+    currentBranch: string | null;
+    currentHead: string | null;
+    currentStatusDigest: string | null;
+  };
+  writer: {
+    status: "ACTIVE" | "EXPIRED" | "SUPERSEDED" | "FENCED" | "NOT_FOUND" | "UNPROVEN";
+    writerAuthority: "ACTIVE" | "RELEASED" | "UNPROVEN";
+    leaseId: string | null;
+    epoch: number | null;
+    fencingToken: number | null;
+    expiresAt: string | null;
+    reason: string;
+  };
+  authorityRevision: {
+    value: number;
+    status: "MATCH" | "MISMATCH" | "NOT_PROVEN";
+    reason: string;
+  };
+  runtime: {
+    status: "BOUND" | "NOT_PROVEN";
+    reason: string;
+  };
+  localObservationAttestation: EngineeringWorkStatusObservationAttestation;
+  evidence: EngineeringEvidenceApplicabilityResult;
+  evidenceCeiling: {
+    level: "NO_LOCAL_REPO_CLAIM" | "IDENTIFIED_ONLY" | "PARTIAL_REPO_EVIDENCE" | "FRESH_REPO_EVIDENCE" | "VERIFIED_EVIDENCE" | "EXECUTION_EVIDENCE";
+    reason: string;
+  };
+  reconciliation: EngineeringReconciliationResult;
+  provenance: readonly {
+    field: string;
+    source: ObservationProvenanceSource;
+    observedAt: string;
+  }[];
+  executionAuthority: false;
+  automaticContinuation: false;
+  contentDigest: string;
+}
+
+function digest(value: unknown): string {
+  return createHash("sha256").update(JSON.stringify(value)).digest("hex");
+}
+
+function terminalFrom(readback: AuthoritativeGoalRepoBindingReadback | null, session: ControlSessionRecord): boolean | null {
+  if (session.status === "CLOSED") return true;
+  if (!readback) return null;
+  return readback.goal.providerState === "BLOCKED" || readback.goal.providerState === "COMPLETE" || readback.goal.planloopDisposition === "BLOCKED_MATERIAL";
+}
+
+function localFreshness(input: EngineeringWorkStatusQuery, binding: AuthoritativeGoalRepoBindingReadback | null): EngineeringWorkStatusReadback["freshness"] {
+  if (!binding || !input.currentHead || !input.currentStatusDigest || !input.currentBranch) return "PARTIAL";
+  if (input.currentBranch !== binding.binding.branch || input.currentHead.toLowerCase() !== binding.binding.inheritedHead.toLowerCase() || input.currentStatusDigest.toLowerCase() !== binding.binding.inheritedStatusDigest.toLowerCase()) return "STALE";
+  return "FRESH";
+}
+
+function writerReadback(custody: WriterLeaseCustodyReadback | null): EngineeringWorkStatusReadback["writer"] {
+  if (!custody) return { status: "UNPROVEN", writerAuthority: "UNPROVEN", leaseId: null, epoch: null, fencingToken: null, expiresAt: null, reason: "沒有 repository binding 或 writer custody readback。" };
+  return {
+    status: custody.resolutionStatus,
+    writerAuthority: custody.writerAuthority,
+    leaseId: custody.lease?.leaseId ?? null,
+    epoch: custody.lease?.epoch ?? null,
+    fencingToken: custody.lease?.fencingToken ?? null,
+    expiresAt: custody.lease?.expiresAt ?? null,
+    reason: custody.reason,
+  };
+}
+
+function proofFieldsPresent(input: EngineeringWorkStatusQuery): boolean {
+  return input.observationRequestId !== undefined || input.observationNonce !== undefined || input.observationIssuedAt !== undefined || input.observationDeviceKeySignature !== undefined;
+}
+
+function invalidObservationProof(message: string): never {
+  throw new CloudDomainError("INVALID_DEVICE_PROOF", message, 401);
+}
+
+async function verifyLocalObservation(
+  input: EngineeringWorkStatusQuery,
+  session: ControlSessionRecord,
+  dependencies: {
+    deviceStore: DeviceStore;
+    authoritySnapshotStore?: AuthoritySnapshotStore;
+  },
+): Promise<EngineeringWorkStatusObservationAttestation> {
+  const fields = [input.observationRequestId, input.observationNonce, input.observationIssuedAt, input.observationDeviceKeySignature];
+  if (!proofFieldsPresent(input)) {
+    return {
+      status: "NOT_PROVEN",
+      requestId: null,
+      issuedAt: null,
+      reason: "沒有 device-attested local observation；Human Bearer 不足以證明本機 Repo reality。",
+    };
+  }
+  if (fields.some(value => value === undefined) || !input.deviceId || !input.currentBranch || !input.currentHead || !input.currentStatusDigest) {
+    invalidObservationProof("local repository observation proof must cover device, identity, and all current repository facts");
+  }
+  const requestId = input.observationRequestId as string;
+  const nonce = input.observationNonce as string;
+  const issuedAt = input.observationIssuedAt as string;
+  const signatureText = input.observationDeviceKeySignature as string;
+  if (!IDENTIFIER_PATTERN.test(requestId) || !NONCE_PATTERN.test(nonce) || !SIGNATURE_PATTERN.test(signatureText)) {
+    invalidObservationProof("local repository observation proof identity or signature is invalid");
+  }
+  const issuedAtMs = Date.parse(issuedAt);
+  const now = Date.now();
+  if (!Number.isFinite(issuedAtMs) || issuedAtMs > now || now - issuedAtMs > DEVICE_PROOF_CLOCK_WINDOW_MS) {
+    throw new CloudDomainError("STALE_DEVICE_PROOF", "local repository observation proof is outside the bounded clock window", 401);
+  }
+  const device = await dependencies.deviceStore.getDevice(input.deviceId as string);
+  if (!device) throw new CloudDomainError("DEVICE_NOT_FOUND", "the observation proof device was not found", 401);
+  if (device.status !== "ACTIVE") throw new CloudDomainError("DEVICE_NOT_ACTIVE", "the observation proof device is not active", 403);
+  if (device.organizationId !== input.organizationId || device.workspaceId !== input.workspaceId || device.id !== session.deviceId || session.deviceId !== input.deviceId) {
+    throw new CloudDomainError("DEVICE_SESSION_BINDING_MISMATCH", "the observation proof device is not bound to the requested session", 401);
+  }
+  const canonicalBytes = canonicalEngineeringWorkStatusObservationBytes({
+    organizationId: input.organizationId,
+    workspaceId: input.workspaceId,
+    sessionId: session.id,
+    deviceId: input.deviceId as string,
+    intentId: input.intentId,
+    currentBranch: input.currentBranch as string,
+    currentHead: input.currentHead as string,
+    currentStatusDigest: input.currentStatusDigest as string,
+    requestId,
+    nonce,
+    issuedAt,
+  });
+  try {
+    const signature = Buffer.from(signatureText, "base64url");
+    const publicKey = createPublicKey(device.publicKeyPem);
+    if (publicKey.asymmetricKeyType !== "ed25519" || signature.length !== 64 || signature.toString("base64url") !== signatureText || !verifySignature(null, Buffer.from(canonicalBytes), publicKey, signature)) {
+      invalidObservationProof("local repository observation proof signature is invalid");
+    }
+  } catch (error) {
+    if (error instanceof CloudDomainError) throw error;
+    invalidObservationProof("local repository observation proof signature is invalid");
+  }
+  if (!dependencies.authoritySnapshotStore?.consumeEngineeringWorkStatusObservationNonce) {
+    throw new CloudDomainError("RUNTIME_NOT_READY", "device observation nonce persistence is not configured", 503);
+  }
+  await dependencies.authoritySnapshotStore.consumeEngineeringWorkStatusObservationNonce({
+    deviceId: input.deviceId as string,
+    sessionId: session.id,
+    requestId,
+    nonce,
+    issuedAt: issuedAtMs,
+    retentionExpiresAt: now + OBSERVATION_PROOF_NONCE_RETENTION_MS,
+  });
+  return {
+    status: "ATTESTED",
+    requestId,
+    issuedAt: new Date(issuedAtMs).toISOString(),
+    reason: "由已綁定 device 在 freshness window 內簽署 exact local Repo observation。",
+  };
+}
+
+export async function readAuthoritativeEngineeringWorkStatus(
+  input: EngineeringWorkStatusQuery,
+  dependencies: {
+    engineeringIntentPrisma: PrismaClient;
+    goalBindingPrisma?: PrismaClient;
+    controlPlaneStore: ControlPlaneStore;
+    writerLeaseCustody?: WriterLeaseCustodyStore;
+    deviceStore: DeviceStore;
+    authoritySnapshotStore?: AuthoritySnapshotStore;
+  },
+): Promise<EngineeringWorkStatusReadback> {
+  const session = await dependencies.controlPlaneStore.getSession(input.sessionId);
+  if (!session || session.organizationId !== input.organizationId || session.workspaceId !== input.workspaceId) {
+    throw new CloudDomainError("SESSION_NOT_FOUND", "the requested control session was not found in the requested scope", 404);
+  }
+  if (input.deviceId !== undefined && input.deviceId !== session.deviceId) {
+    throw new CloudDomainError("SESSION_BINDING_MISMATCH", "the requested device does not match the control session", 409);
+  }
+  // Desktop sends its immutable projectRef as the Engineering Intent identity.
+  // Do not compose a session with a caller-selected Intent from another
+  // project; a missing legacy projectRef remains explicitly unproven.
+  if (session.projectRef !== null && session.projectRef !== undefined && session.projectRef !== input.intentId) {
+    throw new CloudDomainError("INTENT_SESSION_BINDING_MISMATCH", "the requested Engineering Intent does not match the control session project binding", 409);
+  }
+  const intent = await readEngineeringIntent(dependencies.engineeringIntentPrisma, input.intentId, input.organizationId, input.workspaceId);
+  let binding: AuthoritativeGoalRepoBindingReadback | null = null;
+  if (dependencies.goalBindingPrisma && session.status === "ACTIVE" && session.currentGoalRepoBindingId) {
+    binding = await getAuthoritativeGoalRepoBindingReadback(dependencies.goalBindingPrisma, session.id);
+    if (intent.goal.linkedGoalId !== null && intent.goal.linkedGoalId !== binding.goal.goalId) {
+      throw new CloudDomainError("GOAL_INTENT_BINDING_MISMATCH", "the Engineering Intent linked Goal does not match the current Goal repository binding", 409);
+    }
+  }
+  let custody: WriterLeaseCustodyReadback | null = null;
+  if (binding && dependencies.writerLeaseCustody) {
+    custody = await readWriterLeaseCustody(dependencies.writerLeaseCustody, {
+      organizationId: input.organizationId,
+      workspaceId: input.workspaceId,
+      repositoryBindingId: binding.binding.bindingId,
+    });
+  }
+
+  const now = new Date().toISOString();
+  const currentHead = input.currentHead?.toLowerCase() ?? null;
+  const currentBranch = input.currentBranch ?? null;
+  const currentStatusDigest = input.currentStatusDigest?.toLowerCase() ?? null;
+  const observationAttestation = await verifyLocalObservation(input, session, dependencies);
+  const observationTrusted = observationAttestation.status === "ATTESTED";
+  const normalizedInput = { ...input, currentHead: currentHead ?? undefined, currentStatusDigest: currentStatusDigest ?? undefined };
+  const freshness = observationTrusted
+    ? localFreshness(normalizedInput, binding)
+    : currentHead && currentStatusDigest && currentBranch ? "PARTIAL" as const : "NOT_PROVEN" as const;
+  const previousHead = binding?.binding.inheritedHead?.toLowerCase() ?? null;
+  const previousDirtyDigest = binding?.binding.inheritedStatusDigest?.toLowerCase() ?? null;
+  const trustedHead = observationTrusted ? currentHead : null;
+  const trustedBranch = observationTrusted ? currentBranch : null;
+  const trustedStatusDigest = observationTrusted ? currentStatusDigest : null;
+  const headLineage = trustedHead === null || previousHead === null ? "NOT_PROVEN" as const : trustedHead === previousHead ? "SAME" as const : "NOT_PROVEN" as const;
+  const dirtyChange = trustedStatusDigest === null || previousDirtyDigest === null ? "NOT_PROVEN" as const : trustedStatusDigest === previousDirtyDigest ? "UNCHANGED" as const : "NOT_PROVEN" as const;
+  const writerStatus = custody?.writerAuthority === "ACTIVE" ? "MATCH" as const : custody?.writerAuthority === "RELEASED" ? "REFRESHED" as const : "NOT_PROVEN" as const;
+  const authorityStatus = binding && binding.binding.authorityRevision === session.authorityRevision ? "MATCH" as const : binding ? "MISMATCH" as const : "NOT_PROVEN" as const;
+  const reconciliation = evaluateEngineeringReconciliation({
+    previousGoalId: binding?.goal.goalId ?? null,
+    currentGoalId: binding?.goal.goalId ?? null,
+    previousGoalVersionId: binding?.goalVersion.goalVersionId ?? null,
+    currentGoalVersionId: binding?.goalVersion.goalVersionId ?? null,
+    previousRepositoryId: binding?.binding.repositoryId ?? null,
+    currentRepositoryId: binding?.binding.repositoryId ?? null,
+    previousRepositoryBindingId: binding?.binding.bindingId ?? null,
+    currentRepositoryBindingId: binding?.binding.bindingId ?? null,
+    previousBranch: binding?.binding.branch ?? null,
+    currentBranch: trustedBranch,
+    previousWorktree: null,
+    currentWorktree: null,
+    headLineage,
+    previousHead,
+    currentHead: trustedHead,
+    previousDirtyDigest,
+    currentDirtyDigest: trustedStatusDigest,
+    dirtyChange,
+    writerCustody: writerStatus,
+    previousWriterLeaseId: custody?.lease?.leaseId ?? null,
+    currentWriterLeaseId: custody?.lease?.leaseId ?? null,
+    authorityRevision: authorityStatus,
+    runtimeBinding: "NOT_PROVEN",
+    runtimeRequired: false,
+    localRepository: trustedHead && trustedStatusDigest ? "PROVEN" : "UNAVAILABLE",
+    goalTerminal: terminalFrom(binding, session),
+    executionRunTerminal: null,
+    workIdentityTerminal: session.status === "CLOSED",
+  });
+  const evidence = evaluateEngineeringEvidenceApplicability({
+    evidence: {},
+    current: {
+      goalVersionId: binding?.goalVersion.goalVersionId,
+      repositoryBindingId: binding?.binding.bindingId,
+      head: trustedHead ?? undefined,
+      branch: trustedBranch ?? undefined,
+      deviceId: observationTrusted ? session.deviceId : undefined,
+      authorityRevision: session.authorityRevision,
+    },
+  });
+  const evidenceCeiling: EngineeringWorkStatusReadback["evidenceCeiling"] = freshness === "FRESH" && observationTrusted
+    ? { level: "FRESH_REPO_EVIDENCE", reason: "Repo identity、HEAD、branch 與 status digest 均已由本機 readback 與 Cloud binding 對應。" }
+    : freshness === "PARTIAL" || freshness === "STALE"
+      ? { level: "PARTIAL_REPO_EVIDENCE", reason: "Repo 可部分識別，但 freshness 或 cross-source correlation 尚不足以宣稱完整 Fresh Repo evidence。" }
+      : { level: "NO_LOCAL_REPO_CLAIM", reason: "沒有足夠 local Repo correlation，拒絕宣稱 evidence。" };
+  const writer = writerReadback(custody);
+  const resultWithoutDigest: Omit<EngineeringWorkStatusReadback, "contentDigest"> = {
+    contractVersion: 1,
+    authority: "CLOUD_AUTHORITATIVE",
+    source: "CLOUD_CONTROL_PLANE",
+    observedAt: now,
+    freshness,
+    identity: { organizationId: input.organizationId, workspaceId: input.workspaceId, sessionId: session.id, deviceId: session.deviceId, membershipId: session.membershipId, authorityRevision: session.authorityRevision, sessionStatus: session.status },
+    goal: { goalId: binding?.goal.goalId ?? null, goalRef: binding?.goal.codexGoalId ?? session.activeGoalRef, goalVersionId: binding?.goalVersion.goalVersionId ?? null, goalVersion: binding?.goalVersion.goalVersion ?? null, intentId: intent.intent.id, intentRevision: intent.intent.revision, intentRevisionId: intent.intent.revisionId, intentState: intent.intent.state, frozenScopeDigest: intent.intent.frozenScopeDigest, terminal: terminalFrom(binding, session) },
+    repository: { repositoryId: binding?.binding.repositoryId ?? session.repositoryId, repositoryBindingId: binding?.binding.bindingId ?? session.currentGoalRepoBindingId ?? null, canonicalRemoteIdentity: binding?.binding.canonicalRemoteIdentity ?? null, branch: binding?.binding.branch ?? null, inheritedHead: previousHead, inheritedStatusDigest: previousDirtyDigest, currentBranch, currentHead, currentStatusDigest },
+    writer,
+    authorityRevision: { value: session.authorityRevision, status: authorityStatus, reason: authorityStatus === "MATCH" ? "Control session 與 GoalRepoBinding authority revision 相符。" : "缺少或不一致的 authoritative GoalRepoBinding revision。" },
+    runtime: { status: "NOT_PROVEN", reason: "此 readback 不會把 managed runtime presence 推導成 execution capability。" },
+    localObservationAttestation: observationAttestation,
+    evidence,
+    evidenceCeiling,
+    reconciliation,
+    provenance: [
+      { field: "goal", source: "CLOUD_CONTROL_PLANE", observedAt: now },
+      { field: "repository.binding", source: binding || session.currentGoalRepoBindingId || session.repositoryId ? "CLOUD_CONTROL_PLANE" : "DESKTOP_READONLY_OBSERVATION", observedAt: now },
+      { field: "repository.currentBranch", source: observationTrusted ? "DESKTOP_ATTESTED_OBSERVATION" : "DESKTOP_READONLY_OBSERVATION", observedAt: now },
+      { field: "repository.currentHead", source: observationTrusted ? "DESKTOP_ATTESTED_OBSERVATION" : "DESKTOP_READONLY_OBSERVATION", observedAt: now },
+      { field: "repository.currentStatusDigest", source: observationTrusted ? "DESKTOP_ATTESTED_OBSERVATION" : "DESKTOP_READONLY_OBSERVATION", observedAt: now },
+      { field: "writer", source: custody ? "CLOUD_CONTROL_PLANE" : "DESKTOP_READONLY_OBSERVATION", observedAt: now },
+      { field: "evidence", source: "P1_POLICY", observedAt: now },
+      { field: "reconciliation", source: "P1_POLICY", observedAt: now },
+    ],
+    executionAuthority: false,
+    automaticContinuation: false,
+  };
+  return { ...resultWithoutDigest, contentDigest: digest(resultWithoutDigest) } satisfies EngineeringWorkStatusReadback;
+}

@@ -47,6 +47,37 @@ enum ProviderContractV11 {
         ])
     }
 
+    static func engineeringWorkStatusObservationBytes(
+        organizationId: String,
+        workspaceId: String,
+        sessionId: String,
+        deviceId: String,
+        intentId: String,
+        currentBranch: String?,
+        currentHead: String?,
+        currentStatusDigest: String?,
+        requestId: String,
+        nonce: String,
+        issuedAt: String,
+    ) -> Data {
+        canonicalBytes(domain: "ENGINEERING_WORK_STATUS_OBSERVATION", fields: [
+            ("request_version", "1"),
+            ("organization_id", organizationId),
+            ("workspace_id", workspaceId),
+            ("session_id", sessionId),
+            ("device_id", deviceId),
+            ("intent_id", intentId),
+            ("current_branch", currentBranch ?? "null"),
+            ("current_head", currentHead ?? "null"),
+            ("current_status_digest", currentStatusDigest ?? "null"),
+            ("request_id", requestId),
+            ("nonce", nonce),
+            ("issued_at", issuedAt),
+            ("http_method", "GET"),
+            ("request_path", "/v1/engineering-work-status"),
+        ])
+    }
+
     private static func appendLengthPrefixed(_ value: String, to data: inout Data) {
         let bytes = Data(value.utf8)
         data.append(Data("\(bytes.count):".utf8))

@@ -23,3 +23,4 @@ export * from "./engineeringIntentBootstrap.js";
 export * from "./engineeringContextMatrix.js";
 export * from "./engineeringProposalPolicy.js";
 export * from "./engineeringContextReconciliation.js";
+export * from "./engineeringWorkStatusObservation.js";

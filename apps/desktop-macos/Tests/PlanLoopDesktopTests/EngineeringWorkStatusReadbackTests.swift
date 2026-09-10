@@ -121,4 +121,73 @@ struct EngineeringWorkStatusReadbackTests {
         #expect(result.goalIntent.status == .partial)
         #expect(result.goalIntent.value.contains("intent-1"))
     }
+
+    @Test
+    func authoritativeCloudCompositionReplacesOnlyProvenFieldsAndKeepsAuthorityReadOnly() {
+        let root = RepoRoot(alias: "planloop", path: "/Users/test/PlanLoop")
+        let digest = String(repeating: "a", count: 64)
+        let head = String(repeating: "b", count: 40)
+        let cloud = EngineeringWorkStatusCloudReadback(
+            contractVersion: 1,
+            authority: "CLOUD_AUTHORITATIVE",
+            source: "CLOUD_CONTROL_PLANE",
+            observedAt: "2026-09-10T00:00:00.000Z",
+            freshness: "FRESH",
+            identity: EngineeringWorkStatusCloudIdentity(organizationId: "org-1", workspaceId: "workspace-1", sessionId: "session-1", deviceId: "device-1", membershipId: "membership-1", authorityRevision: 8, sessionStatus: "ACTIVE"),
+            goal: EngineeringWorkStatusCloudGoal(goalId: "goal-1", goalRef: "goal-ref-1", goalVersionId: "goal-version-1", goalVersion: 1, intentId: "intent-1", intentRevision: 2, intentRevisionId: "intent-revision-2", intentState: "INTENT_READY", frozenScopeDigest: digest, terminal: false),
+            repository: EngineeringWorkStatusCloudRepository(repositoryId: "repo-1", repositoryBindingId: "binding-1", canonicalRemoteIdentity: "https://github.com/example/planloop", branch: "main", inheritedHead: head, inheritedStatusDigest: digest, currentBranch: "main", currentHead: head, currentStatusDigest: digest),
+            writer: EngineeringWorkStatusCloudWriter(status: "ACTIVE", writerAuthority: "ACTIVE", leaseId: "lease-1", epoch: 1, fencingToken: 1, expiresAt: "2026-09-10T00:10:00.000Z", reason: "LEASE_ACTIVE"),
+            authorityRevision: EngineeringWorkStatusCloudAuthorityRevision(value: 8, status: "MATCH", reason: "authority matches"),
+            runtime: EngineeringWorkStatusCloudRuntime(status: "NOT_PROVEN", reason: "runtime is not an execution grant"),
+            localObservationAttestation: EngineeringWorkStatusCloudObservationAttestation(status: "ATTESTED", requestId: "observation-1", issuedAt: "2026-09-10T00:00:00.000Z", reason: "device attested"),
+            evidence: EngineeringWorkStatusCloudEvidence(applicability: "REUSABLE", reasons: ["DECLARED_DEPENDENCIES_MATCH"], contentDigest: digest),
+            evidenceCeiling: EngineeringWorkStatusCloudEvidenceCeiling(level: "FRESH_REPO_EVIDENCE", reason: "fresh repo"),
+            reconciliation: EngineeringWorkStatusCloudReconciliation(decision: "CONTINUE_ALLOWED", reasons: ["IDENTITY_MATCH"], contentDigest: digest),
+            provenance: [EngineeringWorkStatusCloudProvenance(field: "goal", source: "CLOUD_CONTROL_PLANE", observedAt: "2026-09-10T00:00:00.000Z")],
+            executionAuthority: false,
+            automaticContinuation: false,
+            contentDigest: digest,
+        )
+        let result = EngineeringWorkStatusReadbackResolver.resolve(
+            authoritative: cloud,
+            localObservation: EngineeringRepositoryObservation(root: root, currentBranch: "main", currentHead: head, currentStatusDigest: digest, status: .fresh, reason: "fresh local readback"),
+        )
+
+        #expect(result.goalIntent.status == .fresh)
+        #expect(result.frozenRequiredScope.status == .fresh)
+        #expect(result.evidenceCeiling.status == .fresh)
+        #expect(result.writer.status == .fresh)
+        #expect(result.continuation == .continueAllowed)
+        #expect(result.contentIsReadonly)
+        #expect(result.executionAuthority == false)
+
+        let untrustedCloud = EngineeringWorkStatusCloudReadback(
+            contractVersion: cloud.contractVersion,
+            authority: cloud.authority,
+            source: cloud.source,
+            observedAt: cloud.observedAt,
+            freshness: cloud.freshness,
+            identity: cloud.identity,
+            goal: cloud.goal,
+            repository: cloud.repository,
+            writer: cloud.writer,
+            authorityRevision: cloud.authorityRevision,
+            runtime: cloud.runtime,
+            localObservationAttestation: EngineeringWorkStatusCloudObservationAttestation(status: "NOT_PROVEN", requestId: nil, issuedAt: nil, reason: "bearer-only readback"),
+            evidence: cloud.evidence,
+            evidenceCeiling: cloud.evidenceCeiling,
+            reconciliation: cloud.reconciliation,
+            provenance: cloud.provenance,
+            executionAuthority: cloud.executionAuthority,
+            automaticContinuation: cloud.automaticContinuation,
+            contentDigest: cloud.contentDigest,
+        )
+        let untrustedResult = EngineeringWorkStatusReadbackResolver.resolve(
+            authoritative: untrustedCloud,
+            localObservation: EngineeringRepositoryObservation(root: root, currentBranch: "main", currentHead: head, currentStatusDigest: digest, status: .fresh, reason: "fresh local readback"),
+        )
+        #expect(untrustedResult.localReality.status == .notProven)
+        #expect(untrustedResult.evidenceCeiling.value == EngineeringReadbackClaimLevel.partialRepoEvidence.rawValue)
+        #expect(untrustedResult.evidenceCeiling.status != .fresh)
+    }
 }

@@ -600,6 +600,7 @@ private enum CloudRequestOperation {
     case repositoryBinding
     case providerGoalAdoption
     case genesisAdmission
+    case engineeringWorkStatus
 
     var name: String {
         switch self {
@@ -616,6 +617,7 @@ private enum CloudRequestOperation {
         case .repositoryBinding: return "repositoryBinding"
         case .providerGoalAdoption: return "providerGoalAdoption"
         case .genesisAdmission: return "genesisAdmission"
+        case .engineeringWorkStatus: return "engineeringWorkStatus"
         }
     }
 
@@ -633,6 +635,7 @@ private enum CloudRequestOperation {
         case .repositoryBinding: return "/v1/repositories/bind"
         case .providerGoalAdoption: return "/v1/provider-goals/adoption"
         case .genesisAdmission: return "/v1/genesis"
+        case .engineeringWorkStatus: return "/v1/engineering-work-status"
         }
     }
 }
@@ -1268,6 +1271,82 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, @unchecked Se
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = Data("{}".utf8)
         let _: ControlSessionCloseResponse = try await execute(request)
+    }
+
+    func fetchEngineeringWorkStatus(
+        accessToken: String,
+        organizationId: String,
+        workspaceId: String,
+        sessionId: String,
+        intentId: String,
+        deviceId: String,
+        currentBranch: String?,
+        currentHead: String?,
+        currentStatusDigest: String?,
+    ) async throws -> EngineeringWorkStatusCloudReadback {
+        guard var components = URLComponents(url: baseURL.appendingPathComponent("v1/engineering-work-status"), resolvingAgainstBaseURL: false) else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        var queryItems = [
+            URLQueryItem(name: "workspaceId", value: workspaceId),
+            URLQueryItem(name: "sessionId", value: sessionId),
+            URLQueryItem(name: "intentId", value: intentId),
+            URLQueryItem(name: "deviceId", value: deviceId),
+        ]
+        if let currentBranch { queryItems.append(URLQueryItem(name: "currentBranch", value: currentBranch)) }
+        if let currentHead { queryItems.append(URLQueryItem(name: "currentHead", value: currentHead)) }
+        if let currentStatusDigest { queryItems.append(URLQueryItem(name: "currentStatusDigest", value: currentStatusDigest)) }
+        let observationRequestId = UUID().uuidString.lowercased()
+        let observationNonce = UUID().uuidString.lowercased()
+        let observationIssuedAt = ISO8601DateFormatter().string(from: Date())
+        if let currentBranch, let currentHead, let currentStatusDigest {
+            let bytes = ProviderContractV11.engineeringWorkStatusObservationBytes(
+                organizationId: organizationId,
+                workspaceId: workspaceId,
+                sessionId: sessionId,
+                deviceId: deviceId,
+                intentId: intentId,
+                currentBranch: currentBranch,
+                currentHead: currentHead,
+                currentStatusDigest: currentStatusDigest,
+                requestId: observationRequestId,
+                nonce: observationNonce,
+                issuedAt: observationIssuedAt,
+            )
+            let signature: String
+            if let asyncIdentity = identity as? any AsyncDeviceProofSigner {
+                signature = try await asyncIdentity.signAsync(bytes)
+            } else {
+                signature = try identity.sign(bytes)
+            }
+            queryItems.append(URLQueryItem(name: "observationRequestId", value: observationRequestId))
+            queryItems.append(URLQueryItem(name: "observationNonce", value: observationNonce))
+            queryItems.append(URLQueryItem(name: "observationIssuedAt", value: observationIssuedAt))
+            queryItems.append(URLQueryItem(name: "observationDeviceKeySignature", value: signature))
+        }
+        components.queryItems = queryItems
+        guard let url = components.url else { throw CloudDeviceClientError.invalidResponse }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        let response: EngineeringWorkStatusCloudReadback = try await execute(request, operation: .engineeringWorkStatus)
+        guard response.contractVersion == 1,
+              response.authority == "CLOUD_AUTHORITATIVE",
+              response.source == "CLOUD_CONTROL_PLANE",
+              response.executionAuthority == false,
+              response.automaticContinuation == false,
+              response.identity.organizationId == organizationId,
+              response.identity.workspaceId == workspaceId,
+              response.identity.sessionId == sessionId,
+              response.identity.deviceId == deviceId,
+              response.goal.intentId == intentId,
+              response.localObservationAttestation.status == (currentBranch != nil && currentHead != nil && currentStatusDigest != nil ? "ATTESTED" : "NOT_PROVEN"),
+              response.localObservationAttestation.requestId == (currentBranch != nil && currentHead != nil && currentStatusDigest != nil ? observationRequestId : nil),
+              (response.localObservationAttestation.issuedAt != nil) == (currentBranch != nil && currentHead != nil && currentStatusDigest != nil),
+              response.contentDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        return response
     }
 
     func makeHeartbeatRequest(

@@ -8,6 +8,7 @@ import {
 } from "@prisma/client";
 import { CloudDomainError } from "../errors.js";
 import type {
+  EngineeringWorkStatusObservationNonceInput,
   AuthoritySnapshotNonceInput,
   AuthoritySnapshotState,
   AuthoritySnapshotStore,
@@ -101,6 +102,29 @@ export class PrismaAuthoritySnapshotStore implements AuthoritySnapshotStore {
   async readDevice(deviceId: string): Promise<DeviceRecord | null> {
     const row = await this.prisma.device.findUnique({ where: { id: deviceId } });
     return row ? toDevice(row) : null;
+  }
+
+  async consumeEngineeringWorkStatusObservationNonce(input: EngineeringWorkStatusObservationNonceInput): Promise<void> {
+    try {
+      await this.prisma.authoritySnapshotNonce.create({
+        data: {
+          id: randomUUID(),
+          deviceId: input.deviceId,
+          sessionId: input.sessionId,
+          nonce: input.nonce,
+          requestId: input.requestId,
+          runId: input.requestId,
+          purpose: "ENGINEERING_WORK_STATUS_OBSERVATION",
+          expectedAuthorityRevision: null,
+          issuedAt: new Date(input.issuedAt),
+          retentionExpiresAt: new Date(input.retentionExpiresAt),
+          consumedAt: new Date(),
+        },
+      });
+    } catch (error) {
+      if (isUniqueViolation(error)) throw new CloudDomainError("ENGINEERING_WORK_STATUS_PROOF_REPLAY", "engineering work status observation proof nonce was already consumed", 409);
+      throw error;
+    }
   }
 
   async consumeNonceAndReadAuthority(input: AuthoritySnapshotNonceInput): Promise<AuthoritySnapshotState> {

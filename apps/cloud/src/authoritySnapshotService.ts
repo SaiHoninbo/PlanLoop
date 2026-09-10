@@ -32,6 +32,15 @@ export interface AuthoritySnapshotNonceInput {
   retentionExpiresAt: number;
 }
 
+export interface EngineeringWorkStatusObservationNonceInput {
+  deviceId: string;
+  sessionId: string;
+  requestId: string;
+  nonce: string;
+  issuedAt: number;
+  retentionExpiresAt: number;
+}
+
 export interface AuthoritySnapshotState {
   device: DeviceRecord | null;
   session: ControlSessionRecord | null;
@@ -42,6 +51,8 @@ export interface AuthoritySnapshotState {
 export interface AuthoritySnapshotStore {
   readDevice(deviceId: string): Promise<DeviceRecord | null>;
   consumeNonceAndReadAuthority(input: AuthoritySnapshotNonceInput): Promise<AuthoritySnapshotState>;
+  /** Reuses the existing append-only nonce ledger for read-only observations. */
+  consumeEngineeringWorkStatusObservationNonce?(input: EngineeringWorkStatusObservationNonceInput): Promise<void>;
 }
 
 export class InMemoryAuthoritySnapshotStore implements AuthoritySnapshotStore {
@@ -87,6 +98,14 @@ export class InMemoryAuthoritySnapshotStore implements AuthoritySnapshotStore {
       this.consumedNonces.delete(nonceKey);
       throw error;
     }
+  }
+
+  async consumeEngineeringWorkStatusObservationNonce(input: EngineeringWorkStatusObservationNonceInput): Promise<void> {
+    const nonceKey = `${input.deviceId}\u0000${input.nonce}`;
+    if (this.consumedNonces.has(nonceKey)) {
+      throw new CloudDomainError("ENGINEERING_WORK_STATUS_PROOF_REPLAY", "engineering work status observation proof nonce was already consumed", 409);
+    }
+    this.consumedNonces.add(nonceKey);
   }
 }
 

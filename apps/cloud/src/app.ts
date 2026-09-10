@@ -36,6 +36,7 @@ import {
 import { batchDeleteProjectCards, createProject, createProjectCard, listProjectCards, listProjects } from "./projectsService.js";
 import { getGoalVclt } from "./vcltService.js";
 import { appendEngineeringIntentRevision, createEngineeringIntent, linkEngineeringIntentGoal, projectPmBootstrap, readEngineeringIntent, recordEngineeringProposalDecision } from "./engineeringIntentService.js";
+import { readAuthoritativeEngineeringWorkStatus } from "./engineeringWorkStatusService.js";
 
 const uuid = z.string().uuid();
 const enrollmentSchema = z.object({
@@ -148,6 +149,19 @@ const engineeringProposalDecisionRecordSchema = z.object({ organizationId: uuid,
 const engineeringIntentRevisionSchema = z.object({ organizationId: uuid, workspaceId: uuid, expectedCurrentRevision: z.number().int().positive(), payload: z.unknown(), payloadDigest: z.string().regex(/^[a-f0-9]{64}$/i), proposalDecision: engineeringProposalDecisionSchema.optional() }).strict();
 const engineeringIntentReadbackQuerySchema = z.object({ workspaceId: uuid }).strict();
 const engineeringIntentGoalLinkSchema = z.object({ organizationId: uuid, workspaceId: uuid, expectedCurrentRevision: z.number().int().positive(), goalId: uuid }).strict();
+const engineeringWorkStatusQuerySchema = z.object({
+  workspaceId: uuid,
+  sessionId: uuid,
+  intentId: engineeringIntentIdSchema,
+  deviceId: uuid.optional(),
+  currentBranch: z.string().trim().min(1).max(255).regex(/^[A-Za-z0-9._/-]+$/).optional(),
+  currentHead: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i).optional(),
+  currentStatusDigest: z.string().regex(/^[a-f0-9]{64}$/i).optional(),
+  observationRequestId: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/u).optional(),
+  observationNonce: z.string().regex(/^[A-Za-z0-9_-]{8,256}$/u).optional(),
+  observationIssuedAt: z.string().datetime({ offset: true }).optional(),
+  observationDeviceKeySignature: z.string().regex(/^[A-Za-z0-9_-]{86}$/u).optional(),
+}).strict();
 const pmBootstrapQuerySchema = z.object({ intentId: engineeringIntentIdSchema, workspaceId: uuid }).strict();
 const genesisAdmissionSchema = z.object({ operationId: uuid, organizationId: uuid, workspaceId: uuid, repositoryId: uuid, sessionId: uuid, deviceId: uuid, membershipId: uuid, goalId: uuid.optional(), goalVersionId: uuid.optional(), goalVersion: z.number().int().positive().optional(), goalContractDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(), goalContractPayload: z.unknown().optional(), goalContractSchemaVersion: z.number().int().positive().optional(), goalRef: z.string().trim().min(1).max(256).optional(), goalRepoBindingId: uuid.optional(), expectedAuthorityRevision: z.number().int().positive(), canonicalRemoteIdentity: z.string().trim().min(1).max(2048), branch: z.string().trim().min(1).max(255), inheritedHead: z.string().trim().min(1).max(256), inheritedStatusDigest: z.string().regex(/^[a-f0-9]{64}$/), providerGoalId: z.string().trim().min(1).max(256).optional(), providerThreadId: z.string().trim().min(1).max(512).optional(), providerThreadBindingId: uuid.optional(), providerAttestationId: uuid.optional(), providerEvidenceDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(), deviceRepositoryLocationId: uuid, deviceRepositoryLocationRevision: z.number().int().positive(), deviceRepositoryPathDigest: z.string().regex(/^[a-f0-9]{64}$/), deviceRepositoryObservedAt: z.string().datetime({ offset: true }), proofRequestId: uuid, proofNonce: z.string().regex(/^[A-Za-z0-9_-]{8,256}$/), proofIssuedAt: z.string().datetime({ offset: true }), deviceProofDigest: z.string().regex(/^[a-f0-9]{64}$/), deviceKeySignature: z.string().regex(/^[A-Za-z0-9_-]{80,128}$/).optional(), requestDigest: z.string().regex(/^[a-f0-9]{64}$/).optional() }).strict();
 const providerGoalAdoptionSchema = z.object({
@@ -1130,6 +1144,35 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       return reply.send(await readEngineeringIntent(dependencies.engineeringIntentPrisma, params.intentId, identity.organizationId, query.workspaceId));
     } catch (error) {
       const domain = asCloudError(error, "ENGINEERING_INTENT_READ_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  // Bounded read-only composition of existing authoritative work facts. This
+  // route does not mutate Goal, Intent, writer custody, or runtime state.
+  app.get("/v1/engineering-work-status", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.engineeringIntentPrisma || !dependencies.controlPlaneStore) {
+        throw new CloudDomainError("RUNTIME_NOT_READY", "engineering work status readback is not configured", 503);
+      }
+      const query = engineeringWorkStatusQuerySchema.parse(request.query);
+      const identity = await validateHumanBearer(request, dependencies);
+      const membership = await dependencies.resolveMembership(identity, query.workspaceId);
+      if (!membership.membershipActive) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "an active workspace membership is required", 403);
+      return reply.send(await readAuthoritativeEngineeringWorkStatus(
+        { organizationId: identity.organizationId, ...query },
+        {
+          engineeringIntentPrisma: dependencies.engineeringIntentPrisma,
+          goalBindingPrisma: dependencies.goalBindingPrisma,
+          controlPlaneStore: dependencies.controlPlaneStore,
+          writerLeaseCustody: dependencies.writerLeaseCustody,
+          deviceStore: dependencies.deviceStore,
+          authoritySnapshotStore: dependencies.authoritySnapshotStore,
+        },
+      ));
+    } catch (error) {
+      const domain = asCloudError(error, "ENGINEERING_WORK_STATUS_READ_REJECTED", 400);
       return reply.code(domain.httpStatus).send({ error: domain.code });
     }
   });
