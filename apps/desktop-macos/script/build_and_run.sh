@@ -553,7 +553,10 @@ prepare_mcp_runtime() {
     # Preserve the package-relative workspace expected by the MCP package's
     # file dependencies.  Archiving only components/planloop-mcp creates
     # broken node_modules symlinks in the disposable build source.
-    git -C "$MCP_SOURCE_REPO" archive --format=tar HEAD | tar -x -C "$MCP_BUILD_DIR"
+    git -C "$MCP_SOURCE_REPO" archive --format=tar HEAD \
+      components/planloop-mcp \
+      packages/planloop-review-skills \
+      packages/shared-contracts | tar -x -C "$MCP_BUILD_DIR"
     MCP_BUILD_SOURCE_DIR="$MCP_BUILD_DIR/components/planloop-mcp"
     REVIEW_SKILLS_INPUT_DIR="$MCP_BUILD_DIR/packages/planloop-review-skills"
     SHARED_CONTRACTS_INPUT_DIR="$MCP_BUILD_DIR/packages/shared-contracts"
@@ -570,8 +573,8 @@ prepare_mcp_runtime() {
   (cd "$MCP_BUILD_SOURCE_DIR" && run_npm run check)
   echo "Building PlanLoopMCP in isolated snapshot..."
   (cd "$MCP_BUILD_SOURCE_DIR" && run_npm run build)
-  echo "Testing PlanLoopMCP package..."
-  (cd "$MCP_BUILD_SOURCE_DIR" && run_npm test)
+  echo "Testing artifact-local PlanLoopMCP package..."
+  (cd "$MCP_BUILD_SOURCE_DIR" && run_npm run test:artifact-local)
   assert_mcp_snapshot_unchanged
 
   local lock_sha artifact_sha
