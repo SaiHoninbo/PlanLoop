@@ -235,11 +235,19 @@ struct HomeView: View {
                     value: store.productReadiness.repositorySummary,
                     detail: "專案資料只留在本機",
                 )
+
+                EngineeringWorkStatusCard(
+                    readback: store.engineeringWorkStatus,
+                    refresh: store.refreshEngineeringWorkStatus,
+                )
             }
             .padding(28)
         }
         .background(.windowBackground)
-        .onAppear { store.refreshProductReadiness() }
+        .onAppear {
+            store.refreshProductReadiness()
+            store.refreshEngineeringWorkStatus()
+        }
     }
 
     private var presentationTitle: String {
@@ -265,6 +273,91 @@ struct HomeView: View {
         case .starting: return .orange
         case .degraded: return .red
         default: return .secondary
+        }
+    }
+}
+
+private struct EngineeringWorkStatusCard: View {
+    let readback: EngineeringWorkStatusReadback
+    let refresh: () -> Void
+
+    var body: some View {
+        StatusCard(title: "工程工作狀態（唯讀）", systemImage: "scope") {
+            HStack(alignment: .firstTextBaseline) {
+                Text("重新取得 Fresh Repo reality 後的目前工作上下文。")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("重新讀取") { refresh() }
+                    .buttonStyle(.bordered)
+            }
+
+            EngineeringReadbackLine(label: "Goal / Intent", field: readback.goalIntent)
+            EngineeringReadbackLine(label: "Repo", field: readback.repository)
+            EngineeringReadbackLine(label: "Branch", field: readback.branch)
+            EngineeringReadbackLine(label: "Worktree", field: readback.worktree)
+            EngineeringReadbackLine(label: "Local reality", field: readback.localReality)
+            EngineeringReadbackLine(label: "Frozen required scope", field: readback.frozenRequiredScope)
+            EngineeringReadbackLine(label: "Evidence ceiling", field: readback.evidenceCeiling)
+            EngineeringReadbackLine(label: "Writer", field: readback.writer)
+            EngineeringReadbackLine(label: "Authority", field: readback.authority)
+
+            Divider()
+            StatusLine(
+                label: "Continuation",
+                value: readback.continuation.title,
+                tint: continuationTint,
+            )
+            Text(readback.continuationReason)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+            Text("這個 readback 只顯示條件相容性；CONTINUE_ALLOWED 永遠不等於 execution authorization。此面不會自動續跑、不會取得 writer、不會授權執行。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private var continuationTint: Color {
+        switch readback.continuation {
+        case .continueAllowed: return .green
+        case .reconcileAndContinue: return .orange
+        case .pmDecisionRequired: return .red
+        case .notProven: return .secondary
+        }
+    }
+}
+
+private struct EngineeringReadbackLine: View {
+    let label: String
+    let field: EngineeringReadbackField
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(label).foregroundStyle(.secondary)
+                Spacer()
+                Text(field.status.title)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(statusTint)
+            }
+            Text(field.value)
+                .font(.callout.weight(.semibold))
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Text(field.reason)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var statusTint: Color {
+        switch field.status {
+        case .fresh: return .green
+        case .partial: return .orange
+        case .stale: return .orange
+        case .unavailable, .ambiguous: return .red
+        case .notProven: return .secondary
         }
     }
 }

@@ -1,0 +1,232 @@
+import Foundation
+
+/// Presentation states for one readback dimension. This is deliberately not
+/// a lifecycle owner or an authority state machine.
+enum EngineeringReadbackStatus: String, CaseIterable, Equatable, Sendable {
+    case fresh = "FRESH"
+    case partial = "PARTIAL"
+    case stale = "STALE"
+    case unavailable = "UNAVAILABLE"
+    case ambiguous = "AMBIGUOUS"
+    case notProven = "NOT_PROVEN"
+
+    var title: String {
+        switch self {
+        case .fresh: return "Fresh"
+        case .partial: return "Partial"
+        case .stale: return "Stale"
+        case .unavailable: return "Unavailable"
+        case .ambiguous: return "Ambiguous"
+        case .notProven: return "Not proven"
+        }
+    }
+}
+
+enum EngineeringReadbackClaimLevel: String, CaseIterable, Equatable, Sendable {
+    case noLocalRepoClaim = "NO_LOCAL_REPO_CLAIM"
+    case identifiedOnly = "IDENTIFIED_ONLY"
+    case partialRepoEvidence = "PARTIAL_REPO_EVIDENCE"
+    case freshRepoEvidence = "FRESH_REPO_EVIDENCE"
+    case verifiedEvidence = "VERIFIED_EVIDENCE"
+    case executionEvidence = "EXECUTION_EVIDENCE"
+
+    var title: String {
+        switch self {
+        case .noLocalRepoClaim: return "No local Repo claim"
+        case .identifiedOnly: return "Identified only"
+        case .partialRepoEvidence: return "Partial Repo evidence"
+        case .freshRepoEvidence: return "Fresh Repo evidence"
+        case .verifiedEvidence: return "Verified evidence"
+        case .executionEvidence: return "Execution evidence"
+        }
+    }
+}
+
+enum EngineeringReadbackContinuationDecision: String, CaseIterable, Equatable, Sendable {
+    case continueAllowed = "CONTINUE_ALLOWED"
+    case reconcileAndContinue = "RECONCILE_AND_CONTINUE"
+    case pmDecisionRequired = "PM_DECISION_REQUIRED"
+    case notProven = "NOT_PROVEN"
+
+    var title: String {
+        switch self {
+        case .continueAllowed: return "CONTINUE_ALLOWED"
+        case .reconcileAndContinue: return "RECONCILE_AND_CONTINUE"
+        case .pmDecisionRequired: return "PM_DECISION_REQUIRED"
+        case .notProven: return "NOT_PROVEN"
+        }
+    }
+}
+
+struct EngineeringReadbackField: Equatable, Sendable {
+    let value: String
+    let status: EngineeringReadbackStatus
+    let reason: String
+}
+
+struct EngineeringWorkStatusReadback: Equatable, Sendable {
+    let goalIntent: EngineeringReadbackField
+    let repository: EngineeringReadbackField
+    let branch: EngineeringReadbackField
+    let worktree: EngineeringReadbackField
+    let localReality: EngineeringReadbackField
+    let frozenRequiredScope: EngineeringReadbackField
+    let evidenceCeiling: EngineeringReadbackField
+    let writer: EngineeringReadbackField
+    let authority: EngineeringReadbackField
+    let continuation: EngineeringReadbackContinuationDecision
+    let continuationReason: String
+    let contentIsReadonly: Bool
+    let executionAuthority: Bool
+
+    static let empty = EngineeringWorkStatusReadback(
+        goalIntent: EngineeringReadbackField(value: "未證明 Goal / Intent", status: .notProven, reason: "目前沒有 authoritative Goal / Intent readback。"),
+        repository: EngineeringReadbackField(value: "未加入 Repo", status: .unavailable, reason: "先加入本機 Repo 才能建立 readback。"),
+        branch: EngineeringReadbackField(value: "未證明 branch", status: .notProven, reason: "目前沒有 branch readback。"),
+        worktree: EngineeringReadbackField(value: "未證明 worktree", status: .notProven, reason: "目前沒有 worktree readback。"),
+        localReality: EngineeringReadbackField(value: "Unavailable", status: .unavailable, reason: "尚未取得本機 Repo 現實。"),
+        frozenRequiredScope: EngineeringReadbackField(value: "未證明 frozen required scope", status: .notProven, reason: "Desktop 尚未接入 Engineering Intent frozen-scope readback。"),
+        evidenceCeiling: EngineeringReadbackField(value: EngineeringReadbackClaimLevel.noLocalRepoClaim.title, status: .notProven, reason: "沒有本機 Repo readback 就不宣稱 evidence。"),
+        writer: EngineeringReadbackField(value: "未證明 writer custody", status: .notProven, reason: "Desktop 不從 reconnect 推導 writer custody。"),
+        authority: EngineeringReadbackField(value: "未證明 authority", status: .notProven, reason: "尚未取得 Cloud authority readback。"),
+        continuation: .notProven,
+        continuationReason: "readback 尚未完成；此面不會自動授權續跑。",
+        contentIsReadonly: true,
+        executionAuthority: false,
+    )
+}
+
+struct EngineeringRepositoryObservation: Equatable, Sendable {
+    let root: RepoRoot
+    let currentBranch: String?
+    let currentHead: String?
+    let currentStatusDigest: String?
+    let status: EngineeringReadbackStatus
+    let reason: String
+}
+
+enum EngineeringWorkStatusReadbackResolver {
+    static func resolve(
+        configuration: DesktopConfiguration,
+        identity: DesktopIdentityLifecycleSnapshot,
+        authority: DesktopIdentityAuthority?,
+        repositoryObservation: EngineeringRepositoryObservation?,
+    ) -> EngineeringWorkStatusReadback {
+        let authoritativeGoal = authority?.activeGoalRef?.nilIfEmpty
+        let configuredIntent = configuration.projectRef.nilIfEmpty
+        let goal = authoritativeGoal ?? configuredIntent
+        let goalStatus: EngineeringReadbackStatus
+        if authoritativeGoal != nil, identity.state == .active {
+            goalStatus = .fresh
+        } else if goal != nil {
+            goalStatus = .partial
+        } else {
+            goalStatus = .notProven
+        }
+        let goalIntent = EngineeringReadbackField(
+            value: "Goal: \(goal ?? "未證明") · Intent: \(configuredIntent ?? "未證明")",
+            status: goalStatus,
+            reason: authoritativeGoal != nil && identity.state == .active
+                ? "來源為既有 active Cloud authority；不代表執行授權。"
+                : goal == nil
+                    ? "目前沒有 authoritative Goal / Intent identity。"
+                    : "目前只有 Desktop project reference；尚未由 authoritative Goal authority 證明。",
+        )
+
+        let repositoryField: EngineeringReadbackField
+        let branchField: EngineeringReadbackField
+        let worktreeField: EngineeringReadbackField
+        let realityField: EngineeringReadbackField
+        if let observation = repositoryObservation {
+            repositoryField = EngineeringReadbackField(
+                value: "\(observation.root.alias) · \(observation.root.normalizedRemoteIdentity ?? "remote 未證明")",
+                status: observation.status,
+                reason: observation.reason,
+            )
+            branchField = EngineeringReadbackField(
+                value: observation.currentBranch ?? "branch 未證明",
+                status: observation.currentBranch == nil ? .notProven : observation.status,
+                reason: observation.currentBranch == nil ? "Git checkout branch 尚未讀取。" : "來自本次唯讀 Git readback。",
+            )
+            worktreeField = EngineeringReadbackField(
+                value: observation.root.path,
+                status: observation.status,
+                reason: "worktree path 僅在本機顯示；未上傳 path 或 source。",
+            )
+            realityField = EngineeringReadbackField(
+                value: observation.status.title,
+                status: observation.status,
+                reason: observation.reason,
+            )
+        } else {
+            repositoryField = EngineeringReadbackField(value: "未加入 Repo", status: .unavailable, reason: "目前沒有可用的本機 Repo。")
+            branchField = EngineeringReadbackField(value: "branch 未證明", status: .notProven, reason: "沒有 Repo 就不宣稱 branch。")
+            worktreeField = EngineeringReadbackField(value: "worktree 未證明", status: .notProven, reason: "沒有 Repo 就不宣稱 worktree。")
+            realityField = EngineeringReadbackField(value: "Unavailable", status: .unavailable, reason: "本機 Repo 尚未可用。")
+        }
+
+        let frozenScope = EngineeringReadbackField(
+            value: "未證明 frozen required scope",
+            status: .notProven,
+            reason: "Desktop 目前沒有安全的 Engineering Intent frozen-scope readback seam。",
+        )
+        let evidenceLevel: EngineeringReadbackClaimLevel
+        switch realityField.status {
+        case .fresh: evidenceLevel = .freshRepoEvidence
+        case .partial: evidenceLevel = .partialRepoEvidence
+        case .stale: evidenceLevel = .partialRepoEvidence
+        case .unavailable, .ambiguous, .notProven: evidenceLevel = .noLocalRepoClaim
+        }
+        let evidence = EngineeringReadbackField(
+            value: evidenceLevel.title,
+            status: realityField.status == .fresh ? .fresh : realityField.status,
+            reason: "此處只投影本機 Repo readback；不把 runtime／PM acceptance／execution evidence 混入。",
+        )
+
+        let authorityField: EngineeringReadbackField
+        if let authority {
+            authorityField = EngineeringReadbackField(
+                value: "Cloud authority active · revision \(authority.authorityRevision)",
+                status: identity.state == .active ? .fresh : .stale,
+                reason: "來自既有 DesktopIdentityLifecycle authority readback；不能由此面授予執行權。",
+            )
+        } else {
+            authorityField = EngineeringReadbackField(value: "未證明 authority", status: .notProven, reason: "目前沒有 active Cloud authority。")
+        }
+        let writerField = EngineeringReadbackField(
+            value: "未證明 writer custody",
+            status: .notProven,
+            reason: "現有 Desktop readback 沒有可安全投影的 writer custody identity；reconnect 不會恢復 writer。",
+        )
+
+        let continuationReason: String
+        if identity.state != .active {
+            continuationReason = "Desktop identity 尚未 active；無法證明 Goal、authority 與 writer continuity。"
+        } else if realityField.status != .fresh {
+            continuationReason = "本機 Repo 現實不是 Fresh；不能安全恢復續跑。"
+        } else {
+            continuationReason = "條件只能在 readback 中呈現；Desktop 尚未接入 continuation enforcement，且 CONTINUE_ALLOWED 不等於 execution authorization。"
+        }
+        return EngineeringWorkStatusReadback(
+            goalIntent: goalIntent,
+            repository: repositoryField,
+            branch: branchField,
+            worktree: worktreeField,
+            localReality: realityField,
+            frozenRequiredScope: frozenScope,
+            evidenceCeiling: evidence,
+            writer: writerField,
+            authority: authorityField,
+            continuation: .pmDecisionRequired,
+            continuationReason: continuationReason,
+            contentIsReadonly: true,
+            executionAuthority: false,
+        )
+    }
+}
+
+private extension String {
+    var nilIfEmpty: String? {
+        isEmpty ? nil : self
+    }
+}

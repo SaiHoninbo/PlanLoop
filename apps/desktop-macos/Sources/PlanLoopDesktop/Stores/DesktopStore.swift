@@ -80,6 +80,7 @@ final class DesktopStore: ObservableObject {
     @Published private(set) var pendingRepositorySelections: [PendingRepositorySelection] = []
     @Published private(set) var mcpCompatibilityState: MCPCompatibilityState = .unknown
     @Published private(set) var productReadiness: DesktopProductReadinessSnapshot = .empty
+    @Published private(set) var engineeringWorkStatus: EngineeringWorkStatusReadback = .empty
     @Published private(set) var pendingGenesisAdmission: PendingGenesisAdmission? = nil
     @Published var notice: String = ""
 
@@ -132,6 +133,7 @@ final class DesktopStore: ObservableObject {
         }
         observeReadinessDependencies()
         refreshProductReadiness()
+        refreshEngineeringWorkStatus()
     }
 
     func addFolders() {
@@ -699,6 +701,72 @@ final class DesktopStore: ObservableObject {
         )
     }
 
+    /// Refreshes the engineering work readback from current local Git facts.
+    /// This is a read-only observation; it never writes Git, Cloud, Goal, or
+    /// authority state. Missing local facts remain explicitly unavailable.
+    func refreshEngineeringWorkStatus() {
+        let authority = identityLifecycleService.currentAuthority
+        guard let configuredRoot = configuration.roots.first else {
+            engineeringWorkStatus = EngineeringWorkStatusReadbackResolver.resolve(
+                configuration: configuration,
+                identity: identityLifecycleService.snapshot,
+                authority: authority,
+                repositoryObservation: nil,
+            )
+            return
+        }
+        do {
+            let freshRoot = try Self.materializeRepositoryRoot(alias: configuredRoot.alias, path: configuredRoot.path)
+            let currentBranch = try Self.currentCheckoutBranch(for: configuredRoot.path)
+            let status: EngineeringReadbackStatus
+            let reason: String
+            if let previousHead = configuredRoot.observedHead,
+               let currentHead = freshRoot.observedHead,
+               previousHead != currentHead {
+                status = .stale
+                reason = "HEAD 與上次保存的 Repo observation 不同；舊 evidence 不自動重用。"
+            } else if let previousStatus = configuredRoot.observedStatusDigest,
+                      let currentStatus = freshRoot.observedStatusDigest,
+                      previousStatus != currentStatus {
+                status = .stale
+                reason = "dirty status digest 與上次保存的 Repo observation 不同；需重新校正。"
+            } else if freshRoot.observedHead != nil, freshRoot.observedStatusDigest != nil, currentBranch != nil {
+                status = .fresh
+                reason = "本次由唯讀 Git readback 取得 remote、branch、HEAD 與 status digest。"
+            } else {
+                status = .partial
+                reason = "Repo 可識別，但 branch、HEAD 或 status digest 缺少完整 correlation。"
+            }
+            engineeringWorkStatus = EngineeringWorkStatusReadbackResolver.resolve(
+                configuration: configuration,
+                identity: identityLifecycleService.snapshot,
+                authority: authority,
+                repositoryObservation: EngineeringRepositoryObservation(
+                    root: freshRoot,
+                    currentBranch: currentBranch,
+                    currentHead: freshRoot.observedHead,
+                    currentStatusDigest: freshRoot.observedStatusDigest,
+                    status: status,
+                    reason: reason,
+                ),
+            )
+        } catch {
+            engineeringWorkStatus = EngineeringWorkStatusReadbackResolver.resolve(
+                configuration: configuration,
+                identity: identityLifecycleService.snapshot,
+                authority: authority,
+                repositoryObservation: EngineeringRepositoryObservation(
+                    root: configuredRoot,
+                    currentBranch: nil,
+                    currentHead: nil,
+                    currentStatusDigest: nil,
+                    status: .unavailable,
+                    reason: "本次唯讀 Repo readback 失敗：\(error.localizedDescription)",
+                ),
+            )
+        }
+    }
+
     func saveCloudflareToken(_ token: String) {
         do {
             try tunnelService.saveToken(token)
@@ -724,6 +792,15 @@ final class DesktopStore: ObservableObject {
         return alias.utf8.allSatisfy { byte in
             (byte >= 97 && byte <= 122) || (byte >= 48 && byte <= 57) || byte == 46 || byte == 95 || byte == 45
         }
+    }
+
+    static func currentCheckoutBranch(for path: String) throws -> String? {
+        let output = try runGit(
+            arguments: ["symbolic-ref", "--quiet", "--short", "HEAD"],
+            in: URL(fileURLWithPath: path),
+            allowFailure: true,
+        )
+        return normalizedBranch(output)
     }
 
     private func saveConfiguration() {
