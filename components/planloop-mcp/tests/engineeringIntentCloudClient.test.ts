@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { EngineeringIntentCloudClient, EngineeringIntentCloudError } from "../src/pm/engineeringIntentCloudClient.js";
-import { ENGINEERING_INTENT_KIND, ENGINEERING_INTENT_VERSION, PM_OPERATING_CONTRACT, engineeringIntentDigest, parseEngineeringIntent, pmOperatingContractDigest } from "@planloop/shared-contracts";
+import { ENGINEERING_INTENT_KIND, ENGINEERING_INTENT_VERSION, PM_OPERATING_CONTRACT, createFreshSessionWorkContextReadback, engineeringIntentDigest, parseEngineeringIntent, pmOperatingContractDigest } from "@planloop/shared-contracts";
 
 const organizationId = "00000000-0000-4000-8000-000000000001";
 const workspaceId = "00000000-0000-4000-8000-000000000002";
@@ -68,6 +68,43 @@ test("Engineering Intent Cloud client fails closed when the authoritative bootst
   const client = new EngineeringIntentCloudClient({ baseUrl: "https://cloud.example", fetchImpl: async () => jsonResponse({ ...bootstrap, authority: { executionAuthorized: true } }) });
   await assert.rejects(
     () => client.readBootstrap("Bearer human-token", intent.intentId, workspaceId),
+    (error: unknown) => error instanceof EngineeringIntentCloudError && error.code === "CLOUD_RESPONSE_INVALID",
+  );
+});
+
+test("Engineering Intent Cloud client resolves a fresh session without requiring an Intent id", async () => {
+  const fresh = createFreshSessionWorkContextReadback({
+    kind: "planloop.fresh-session-work-context-resolution",
+    version: 1,
+    authority: "CLOUD_AUTHORITATIVE",
+    source: "CLOUD_CONTROL_PLANE",
+    observedAt: "2026-09-11T00:00:00.000Z",
+    sessionId: null,
+    repositoryId: null,
+    projectRef: null,
+    identityClassification: "NEW_ONLY",
+    workspaceScope: { completeness: "COMPLETE", returnedCount: 0, truncated: false },
+    workspaces: [],
+    resolution: "FIRST_USE_ZERO_WORKSPACE",
+    selected: null,
+    workspaceId: null,
+    selectedIntentId: null,
+    executionAuthorized: false,
+  });
+  const calls: Array<{ url: string; method: string; authorization: string | null }> = [];
+  const client = new EngineeringIntentCloudClient({ baseUrl: "https://cloud.example", fetchImpl: async (url, init) => {
+    calls.push({ url: String(url), method: String(init?.method), authorization: new Headers(init?.headers).get("authorization") });
+    return jsonResponse(fresh);
+  } });
+  const result = await client.resolveFreshSessionWorkContext("Bearer human-token");
+  assert.equal(result.resolution, "FIRST_USE_ZERO_WORKSPACE");
+  assert.deepEqual(calls, [{ url: "https://cloud.example/v1/engineering-work-context/fresh-session", method: "GET", authorization: "Bearer human-token" }]);
+});
+
+test("Engineering Work Status client refuses an authority-escalating response", async () => {
+  const client = new EngineeringIntentCloudClient({ baseUrl: "https://cloud.example", fetchImpl: async () => jsonResponse({ executionAuthority: true }) });
+  await assert.rejects(
+    () => client.readEngineeringWorkStatus("Bearer human-token", { workspaceId, sessionId: "00000000-0000-4000-8000-000000000003", intentId: intent.intentId }),
     (error: unknown) => error instanceof EngineeringIntentCloudError && error.code === "CLOUD_RESPONSE_INVALID",
   );
 });

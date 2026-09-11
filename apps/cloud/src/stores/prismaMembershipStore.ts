@@ -15,6 +15,11 @@ export interface MembershipResolution {
   userId?: string | null;
 }
 
+export interface SubjectIdentityResolution {
+  status: import("../subjectIdentity.js").SubjectHashMatchStatus;
+  userId: string | null;
+}
+
 export interface MembershipClaimRequest {
   organizationId: string;
   workspaceId: string;
@@ -92,6 +97,15 @@ export class PrismaMembershipStore implements OwnerSubjectRebindPersistence, Own
     private readonly previousSubjectHashSecret: string | null = null,
     private readonly rehashAuthorizer: SubjectHashRehashAuthorizer | null = null,
   ) {}
+
+  /** Read-only identity classification used by fresh-session discovery. */
+  async resolveSubjectIdentity(identity: ValidatedCloudIdentity): Promise<SubjectIdentityResolution> {
+    const currentHash = deriveSubjectHash(identity.normalizedIssuer, identity.subject, this.subjectHashSecret);
+    const previousHash = this.previousSubjectHashSecret ? deriveSubjectHash(identity.normalizedIssuer, identity.subject, this.previousSubjectHashSecret) : undefined;
+    const users = await this.prisma.user.findMany({ where: { subjectHash: { in: previousHash ? [currentHash, previousHash] : [currentHash] } }, select: { id: true, subjectHash: true } });
+    const match = classifySubjectHashMatches({ currentHash, previousHash, matches: users });
+    return { status: match.status, userId: match.userId ?? null };
+  }
 
   async resolveMembership(identity: ValidatedCloudIdentity, workspaceId: string): Promise<MembershipResolution> {
     const currentHash = deriveSubjectHash(identity.normalizedIssuer, identity.subject, this.subjectHashSecret);

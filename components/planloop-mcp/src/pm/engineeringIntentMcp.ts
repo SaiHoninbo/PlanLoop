@@ -13,6 +13,7 @@ export const ENGINEERING_INTENT_TOOL_NAMES = [
   "planloop_pm_context_get",
   "planloop_engineering_intent_create",
   "planloop_engineering_intent_revision_append",
+  "planloop_engineering_work_status_get",
 ] as const;
 export const ENGINEERING_INTENT_DEFAULT_OAUTH_SCOPES = ["openid", "profile"] as const;
 export function buildEngineeringIntentToolSecuritySchemes(scopes: readonly string[] = ENGINEERING_INTENT_DEFAULT_OAUTH_SCOPES): Array<{ type: "oauth2"; scopes: string[] }> {
@@ -73,6 +74,16 @@ const contextGetInput = z.object({ intentId, workspaceId: uuid }).strict();
 const createInput = z.object({ organizationId: uuid, workspaceId: uuid, payload: z.unknown(), payloadDigest: digest }).strict();
 const appendInput = z.object({ intentId, organizationId: uuid, workspaceId: uuid, expectedCurrentRevision: z.number().int().positive(), payload: z.unknown(), payloadDigest: digest }).strict();
 const output = z.object({ pm_context: z.unknown() }).strict();
+const freshWorkStatusInput = z.object({
+  session_id: uuid.optional(),
+  repository_id: uuid.optional(),
+  project_ref: intentId.optional(),
+  intent_id: intentId.optional(),
+  device_id: uuid.optional(),
+  current_branch: z.string().trim().min(1).max(255).optional(),
+  current_head: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/iu).optional(),
+  current_status_digest: digest.optional(),
+}).strict();
 
 export type EngineeringIntentMcpContext = {
   cloudClient?: EngineeringIntentCloudClient;
@@ -151,6 +162,38 @@ export function registerEngineeringIntentTools(server: McpServer, context: Engin
     try {
       const request: EngineeringIntentRevisionAppendRequest = { intentId, organizationId, workspaceId, expectedCurrentRevision, payload, payloadDigest };
       return { structuredContent: { pm_context: await requireClient(context).appendRevision(context.bearer, request) }, content: [{ type: "text", text: "Engineering Intent revision appended in Cloud." }] };
+    } catch (error) {
+      return safeErrorResponse(error, context);
+    }
+  });
+
+  server.registerTool("planloop_engineering_work_status_get", {
+    description: "Resolve the Cloud-authoritative WorkContext for a fresh GPT/Desktop session and, when an active session is supplied, read its bounded engineering work status. This is read-only, never creates an Intent, and never grants execution authority.",
+    inputSchema: freshWorkStatusInput,
+    ...metadata(true, true, context.oauthScopes),
+  }, async ({ session_id, repository_id, project_ref, intent_id, device_id, current_branch, current_head, current_status_digest }) => {
+    try {
+      const workContext = await requireClient(context).resolveFreshSessionWorkContext(context.bearer, {
+        ...(session_id ? { sessionId: session_id } : {}),
+        ...(repository_id ? { repositoryId: repository_id } : {}),
+        ...(project_ref ?? intent_id ? { projectRef: project_ref ?? intent_id } : {}),
+      });
+      let engineeringWorkStatus: Record<string, unknown> | null = null;
+      if (workContext.resolution === "AUTO_BOUND" && workContext.workspaceId && workContext.selectedIntentId && workContext.sessionId) {
+        engineeringWorkStatus = await requireClient(context).readEngineeringWorkStatus(context.bearer, {
+          workspaceId: workContext.workspaceId,
+          sessionId: workContext.sessionId,
+          intentId: workContext.selectedIntentId,
+          ...(device_id ? { deviceId: device_id } : {}),
+          ...(current_branch ? { currentBranch: current_branch } : {}),
+          ...(current_head ? { currentHead: current_head } : {}),
+          ...(current_status_digest ? { currentStatusDigest: current_status_digest } : {}),
+        });
+      }
+      return {
+        structuredContent: { work_context: workContext, engineering_work_status: engineeringWorkStatus, executionAuthorized: false },
+        content: [{ type: "text", text: "Cloud-authoritative fresh-session WorkContext read." }],
+      };
     } catch (error) {
       return safeErrorResponse(error, context);
     }

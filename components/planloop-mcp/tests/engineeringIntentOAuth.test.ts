@@ -141,7 +141,7 @@ test("PM MCP publishes path-specific protected-resource metadata with a fixed re
   });
 });
 
-test("PM MCP advertises exactly one authoritative read and two OAuth write tools with matching scopes", async () => {
+test("PM MCP advertises authoritative reads and two OAuth write tools with matching scopes", async () => {
   await withApp(availableClient, async baseUrl => {
     const response = await post(baseUrl, { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }, "Bearer pm-oauth-test");
     assert.equal(response.status, 200);
@@ -152,7 +152,7 @@ test("PM MCP advertises exactly one authoritative read and two OAuth write tools
     for (const tool of tools) {
       assert.deepEqual(tool.securitySchemes, expectedSchemes);
       assert.deepEqual((tool._meta as Record<string, unknown> | undefined)?.securitySchemes, expectedSchemes);
-      if (tool.name !== "planloop_pm_context_get") {
+      if (tool.name !== "planloop_pm_context_get" && tool.name !== "planloop_engineering_work_status_get") {
         assert.deepEqual(tool.annotations, { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false });
       }
     }

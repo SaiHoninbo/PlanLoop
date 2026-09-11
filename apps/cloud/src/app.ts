@@ -38,6 +38,8 @@ import { batchDeleteProjectCards, createProject, createProjectCard, listProjectC
 import { getGoalVclt } from "./vcltService.js";
 import { appendEngineeringIntentRevision, createEngineeringIntent, linkEngineeringIntentGoal, projectPmBootstrap, readEngineeringIntent, recordEngineeringProposalDecision } from "./engineeringIntentService.js";
 import { readAuthoritativeEngineeringWorkStatus } from "./engineeringWorkStatusService.js";
+import { resolveFreshSessionWorkContext } from "./freshSessionWorkContextService.js";
+import type { SubjectHashMatchStatus } from "./subjectIdentity.js";
 
 const uuid = z.string().uuid();
 const enrollmentSchema = z.object({
@@ -162,6 +164,11 @@ const engineeringWorkStatusQuerySchema = z.object({
   observationNonce: z.string().regex(/^[A-Za-z0-9_-]{8,256}$/u).optional(),
   observationIssuedAt: z.string().datetime({ offset: true }).optional(),
   observationDeviceKeySignature: z.string().regex(/^[A-Za-z0-9_-]{86}$/u).optional(),
+}).strict();
+const freshSessionWorkContextQuerySchema = z.object({
+  sessionId: uuid.optional(),
+  repositoryId: uuid.optional(),
+  projectRef: z.string().trim().min(1).max(256).regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/u).optional(),
 }).strict();
 const pmBootstrapQuerySchema = z.object({ intentId: engineeringIntentIdSchema, workspaceId: uuid }).strict();
 const genesisAdmissionSchema = z.object({ operationId: uuid, organizationId: uuid, workspaceId: uuid, repositoryId: uuid, sessionId: uuid, deviceId: uuid, membershipId: uuid, goalId: uuid.optional(), goalVersionId: uuid.optional(), goalVersion: z.number().int().positive().optional(), goalContractDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(), goalContractPayload: z.unknown().optional(), goalContractSchemaVersion: z.number().int().positive().optional(), goalRef: z.string().trim().min(1).max(256).optional(), goalRepoBindingId: uuid.optional(), expectedAuthorityRevision: z.number().int().positive(), canonicalRemoteIdentity: z.string().trim().min(1).max(2048), branch: z.string().trim().min(1).max(255), inheritedHead: z.string().trim().min(1).max(256), inheritedStatusDigest: z.string().regex(/^[a-f0-9]{64}$/), providerGoalId: z.string().trim().min(1).max(256).optional(), providerThreadId: z.string().trim().min(1).max(512).optional(), providerThreadBindingId: uuid.optional(), providerAttestationId: uuid.optional(), providerEvidenceDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(), deviceRepositoryLocationId: uuid, deviceRepositoryLocationRevision: z.number().int().positive(), deviceRepositoryPathDigest: z.string().regex(/^[a-f0-9]{64}$/), deviceRepositoryObservedAt: z.string().datetime({ offset: true }), proofRequestId: uuid, proofNonce: z.string().regex(/^[A-Za-z0-9_-]{8,256}$/), proofIssuedAt: z.string().datetime({ offset: true }), deviceProofDigest: z.string().regex(/^[a-f0-9]{64}$/), deviceKeySignature: z.string().regex(/^[A-Za-z0-9_-]{80,128}$/).optional(), requestDigest: z.string().regex(/^[a-f0-9]{64}$/).optional() }).strict();
@@ -334,6 +341,8 @@ export interface CloudAppDependencies {
   platformBootstrap?: PlatformBootstrapRuntime;
   bootstrapOauth?: BootstrapOauthRuntime;
   resolveMembership(identity: ValidatedCloudIdentity, workspaceId: string): Promise<{ membershipActive: boolean; role: string; membershipId?: string | null; userId?: string | null }>;
+  /** Read-only identity classification for a fresh session; never creates or merges a User. */
+  resolveFreshSessionIdentity?: (identity: ValidatedCloudIdentity) => Promise<{ status: SubjectHashMatchStatus; userId: string | null }>;
   recoverMembership?: (
     identity: ValidatedCloudIdentity,
     request: MembershipRecoveryRequest,
@@ -1194,6 +1203,62 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       ));
     } catch (error) {
       const domain = asCloudError(error, "ENGINEERING_WORK_STATUS_READ_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  // Fresh-session discovery is intentionally an authenticated, read-only
+  // Cloud entry seam: it can represent zero Workspaces before a Workspace or
+  // Intent has been selected. It never grants execution or mutates authority.
+  app.get("/v1/engineering-work-context/fresh-session", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.engineeringIntentPrisma || !dependencies.resolveFreshSessionIdentity) {
+        throw new CloudDomainError("RUNTIME_NOT_READY", "fresh-session work-context resolution is not configured", 503);
+      }
+      if (request.query && typeof request.query !== "object") throw new CloudDomainError("INVALID_REQUEST", "request query is invalid", 400);
+      const query = freshSessionWorkContextQuerySchema.parse(request.query);
+      const identity = await validateHumanBearer(request, dependencies);
+      const identityResolution = await dependencies.resolveFreshSessionIdentity(identity);
+      let sessionId = query.sessionId ?? null;
+      let sessionWorkspaceId: string | null = null;
+      let repositoryId: string | null = null;
+      let projectRef = query.projectRef ?? null;
+      if (!sessionId && query.repositoryId !== undefined) {
+        throw new CloudDomainError("REPOSITORY_BINDING_UNRESOLVED", "repositoryId requires an authoritative control session binding", 409);
+      }
+      if (sessionId) {
+        if (!dependencies.controlPlaneStore) throw new CloudDomainError("RUNTIME_NOT_READY", "control session readback is not configured", 503);
+        const session = await dependencies.controlPlaneStore.getSession(sessionId);
+        if (!session || session.organizationId !== identity.organizationId) throw new CloudDomainError("SESSION_BINDING_MISMATCH", "the requested control session is outside the authenticated organization", 409);
+        if (session.status !== "ACTIVE") throw new CloudDomainError("SESSION_NOT_ACTIVE", "the requested control session is not active", 409);
+        sessionWorkspaceId = session.workspaceId;
+        const sessionMembership = await dependencies.resolveMembership(identity, session.workspaceId);
+        if (!sessionMembership.membershipActive || !sessionMembership.userId || (identityResolution.userId !== null && sessionMembership.userId !== identityResolution.userId)) {
+          throw new CloudDomainError("SESSION_BINDING_MISMATCH", "the requested control session is outside the authenticated membership scope", 409);
+        }
+        if (session.repositoryId !== null) {
+          if (query.repositoryId !== undefined && query.repositoryId !== session.repositoryId) throw new CloudDomainError("SESSION_BINDING_MISMATCH", "repositoryId conflicts with the authoritative control session", 409);
+          repositoryId = session.repositoryId;
+        } else if (query.repositoryId !== undefined) {
+          throw new CloudDomainError("SESSION_BINDING_MISMATCH", "the control session has no authoritative repository binding", 409);
+        }
+        if (session.projectRef !== null) {
+          if (projectRef !== null && projectRef !== session.projectRef) throw new CloudDomainError("SESSION_BINDING_MISMATCH", "projectRef conflicts with the authoritative control session", 409);
+          projectRef = session.projectRef;
+        }
+      }
+      return reply.send(await resolveFreshSessionWorkContext(dependencies.engineeringIntentPrisma, {
+        organizationId: identity.organizationId,
+        userId: identityResolution.userId,
+        identityClassification: identityResolution.status,
+        workspaceId: sessionWorkspaceId,
+        sessionId,
+        repositoryId,
+        projectRef,
+      }));
+    } catch (error) {
+      const domain = asCloudError(error, "FRESH_SESSION_WORK_CONTEXT_READ_REJECTED", 400);
       return reply.code(domain.httpStatus).send({ error: domain.code });
     }
   });

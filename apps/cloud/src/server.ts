@@ -100,6 +100,7 @@ export async function createProductionServer(env: NodeJS.ProcessEnv = process.en
     platformBootstrap,
     bootstrapOauth,
     resolveMembership: (identity, workspaceId) => membershipStore.resolveMembership(identity, workspaceId),
+    resolveFreshSessionIdentity: (identity) => membershipStore.resolveSubjectIdentity(identity),
     recoverMembership,
     onMembershipResolutionRejected: logMembershipResolutionRejected,
     readiness: () => assertDatabaseReady(prisma),
