@@ -128,7 +128,15 @@ test("semantic context resolves existing product reality without PlanLoop contin
     assert.equal(reality.nextCapability, "EXISTING_DESIGN_GUARD");
     assert.equal(reality.planloopContinuity, "NOT_PROVEN");
     assert.equal(reality.authoritySummary.executionAuthorized, false);
-    assert.equal((await provider.context()).product_reality.result, "EXISTING_PRODUCT");
+    const context = await provider.context();
+    assert.equal(context.product_reality.result, "EXISTING_PRODUCT");
+    assert.equal(context.existing_design_guard.product_reality, "EXISTING_PRODUCT");
+    assert.equal(context.existing_design_guard.evidence.completeness, "PARTIAL");
+    assert.equal(context.existing_design_guard.evidence.freshness, "NOT_PROVEN");
+    assert.equal(context.existing_design_guard.invariants.proven.length, 0);
+    assert.ok(context.existing_design_guard.invariants.not_proven.length >= 1);
+    assert.equal(context.existing_design_guard.downstream_guard.unknown_design_must_not_be_invented, true);
+    assert.equal(context.existing_design_guard.authority_summary.execution_authorized, false);
   });
 });
 
@@ -159,7 +167,7 @@ test("planloop_context_get exposes the Product Reality projection at the MCP HTT
       assert.equal(response.status, 200);
       const line = (await response.text()).split(/\r?\n/).find(value => value.startsWith("data:"));
       assert.ok(line);
-      const payload = JSON.parse(line.slice("data:".length).trim()) as { result?: { structuredContent?: { data?: { product_reality?: Record<string, unknown> }; errors?: unknown[] } } };
+      const payload = JSON.parse(line.slice("data:".length).trim()) as { result?: { structuredContent?: { data?: { product_reality?: Record<string, unknown>; existing_design_guard?: Record<string, unknown> }; errors?: unknown[] } } };
       const envelope = payload.result?.structuredContent;
       assert.deepEqual(envelope?.errors, []);
       const productReality = envelope?.data?.product_reality;
@@ -172,6 +180,13 @@ test("planloop_context_get exposes the Product Reality projection at the MCP HTT
       assert.equal(productReality.planloopContinuity, "NOT_PROVEN");
       assert.equal((productReality.authoritySummary as { executionAuthorized?: boolean }).executionAuthorized, false);
       assert.equal((productReality.repositoryIdentity as { status?: string }).status, "PROVEN");
+      const designGuard = envelope?.data?.existing_design_guard;
+      assert.ok(designGuard);
+      assert.equal(designGuard.product_reality, "EXISTING_PRODUCT");
+      assert.equal((designGuard.evidence as { completeness?: string }).completeness, "PARTIAL");
+      assert.equal((designGuard.evidence as { freshness?: string }).freshness, "NOT_PROVEN");
+      assert.equal((designGuard.downstream_guard as { unknown_design_must_not_be_invented?: boolean }).unknown_design_must_not_be_invented, true);
+      assert.equal((designGuard.authority_summary as { execution_authorized?: boolean }).execution_authorized, false);
     } finally {
       await new Promise<void>(resolve => server.close(() => resolve()));
     }
@@ -186,6 +201,11 @@ test("semantic product reality fails closed for an empty repository", async () =
     assert.equal(reality.result, "PRODUCT_REALITY_NOT_PROVEN");
     assert.equal(reality.nextCapability, "BOUNDED_PRODUCT_REALITY_DISCOVERY");
     assert.equal(reality.authoritySummary.goalCreated, false);
+    const designGuard = await provider.existingDesignGuard(reality);
+    assert.equal(designGuard.product_reality, "PRODUCT_REALITY_NOT_PROVEN");
+    assert.equal(designGuard.invariants.proven.length, 0);
+    assert.ok(designGuard.invariants.not_proven.length >= 1);
+    assert.equal(designGuard.authority_summary.goal_created, false);
   });
 });
 

@@ -6,8 +6,10 @@ import {
   ENGINEERING_INTENT_STATES,
   ENGINEERING_READONLY_CONSULT_KIND,
   ENGINEERING_READONLY_CONSULT_TOOLS,
+  resolveExistingDesignGuard,
   getPmOperatingContract,
   pmOperatingContractDigest,
+  type ExistingDesignGuardReadback,
   type PmOperatingContract,
   resolveProductReality,
   type ProductRealityReadback,
@@ -57,6 +59,8 @@ export interface SemanticProviderContext {
   };
   /** Read-only product/source reality; never an authority or Goal decision. */
   product_reality: ProductRealityReadback;
+  /** Evidence-backed design reality; unknown visual/runtime claims stay unknown. */
+  existing_design_guard: ExistingDesignGuardReadback;
 }
 
 export interface RunSummaryProjection {
@@ -419,6 +423,7 @@ export class LocalArtifactSemanticProvider {
 
   async context(): Promise<SemanticProviderContext> {
     const productReality = await this.productReality();
+    const existingDesignGuard = await this.existingDesignGuard(productReality);
     return {
       provider: "LocalArtifactSemanticProvider",
       source: "local_artifact_only",
@@ -438,6 +443,7 @@ export class LocalArtifactSemanticProvider {
         execution_allowed_before_ready: false,
       },
       product_reality: productReality,
+      existing_design_guard: existingDesignGuard,
     };
   }
 
@@ -547,6 +553,195 @@ export class LocalArtifactSemanticProvider {
       },
       planloopContinuity: "NOT_PROVEN",
       evidence,
+    });
+  }
+
+  /**
+   * Project only bounded, local design signals.  Root markers can establish
+   * that a mature product has source or design artifacts, but they do not
+   * establish rendered UX, interaction behavior, responsive behavior, or
+   * navigation semantics.  Those claims therefore remain PARTIAL or
+   * NOT_PROVEN until an independent runtime/design observation is supplied.
+   */
+  async existingDesignGuard(productReality?: ProductRealityReadback): Promise<ExistingDesignGuardReadback> {
+    const reality = productReality ?? await this.productReality();
+    const observedAt = reality.observedAt;
+    const root = await this.canonicalRoots();
+    if (!root) {
+      return resolveExistingDesignGuard({
+        product_reality: reality,
+        observed_at: observedAt,
+        evidence: [],
+        invariants: [{
+          id: "design.reality.available",
+          status: "NOT_PROVEN",
+          claim: "Existing design reality is available for this repository.",
+          evidence_domains: ["DESIGN_ARTIFACT"],
+          evidence_refs: [],
+          known_constraints: ["Repository root is unavailable to the readonly provider."],
+          runtime_verification_required: true,
+        }],
+        surfaces: [],
+      });
+    }
+
+    const shape = await boundedRootReality(root.repositoryRoot);
+    const head = reality.repositoryIdentity.head;
+    const sourceObservedAt = reality.repositoryIdentity.provenance?.observedAt ?? observedAt;
+    const sourceRevision = head;
+    const sourceMarkers = shape.sourceMarkers.slice(0, 16);
+    const designMarkers = shape.designMarkers.slice(0, 16);
+    const sourcePresent = sourceMarkers.length > 0;
+    const designArtifactPresent = designMarkers.length > 0;
+    const configurationPresent = shape.sourceMarkers.some(marker => SOURCE_MANIFEST_MARKERS.has(marker));
+
+    const evidence = [
+      {
+        domain: "DESIGN_ARTIFACT" as const,
+        status: designArtifactPresent ? "PARTIAL" as const : "NOT_PROVEN" as const,
+        source_reference: "local.design.artifact-markers",
+        source_revision: sourceRevision,
+        observed_at: observedAt,
+        payload_digest: null,
+        detail: designArtifactPresent
+          ? `bounded root markers observed: ${designMarkers.join(", ")}`
+          : "no bounded design artifact marker was observed",
+      },
+      {
+        domain: "SOURCE_IMPLEMENTATION" as const,
+        status: sourcePresent ? "PARTIAL" as const : "NOT_PROVEN" as const,
+        source_reference: "local.design.source-markers",
+        source_revision: sourceRevision,
+        observed_at: sourceObservedAt,
+        payload_digest: reality.repositoryIdentity.provenance?.payloadDigest ?? null,
+        detail: sourcePresent
+          ? `bounded source markers observed: ${sourceMarkers.join(", ")}; source shape does not prove rendered UX`
+          : "no bounded source marker was observed",
+      },
+      {
+        domain: "RUNTIME_SURFACE" as const,
+        status: "NOT_PROVEN" as const,
+        source_reference: "local.design.runtime-surface",
+        source_revision: sourceRevision,
+        observed_at: observedAt,
+        payload_digest: null,
+        detail: "No rendered runtime surface was inspected by the readonly MCP provider",
+      },
+      {
+        domain: "PRODUCT_CONFIGURATION" as const,
+        status: configurationPresent ? "PARTIAL" as const : "NOT_PROVEN" as const,
+        source_reference: "local.design.product-configuration",
+        source_revision: sourceRevision,
+        observed_at: observedAt,
+        payload_digest: null,
+        detail: configurationPresent
+          ? "A bounded source manifest marker was observed; visual configuration remains unverified"
+          : "no bounded product configuration marker was observed",
+      },
+      {
+        domain: "RESPONSIVE_BEHAVIOR" as const,
+        status: "NOT_PROVEN" as const,
+        source_reference: "local.design.responsive-behavior",
+        source_revision: sourceRevision,
+        observed_at: observedAt,
+        payload_digest: null,
+        detail: "Responsive behavior requires runtime or design artifact verification",
+      },
+      {
+        domain: "INTERACTION_PATTERN" as const,
+        status: "NOT_PROVEN" as const,
+        source_reference: "local.design.interaction-pattern",
+        source_revision: sourceRevision,
+        observed_at: observedAt,
+        payload_digest: null,
+        detail: "Interaction patterns were not inferred from names or source markers",
+      },
+      {
+        domain: "NAVIGATION_INFORMATION_ARCHITECTURE" as const,
+        status: "NOT_PROVEN" as const,
+        source_reference: "local.design.navigation-ia",
+        source_revision: sourceRevision,
+        observed_at: observedAt,
+        payload_digest: null,
+        detail: "Navigation and information architecture require explicit evidence",
+      },
+      {
+        domain: "DESIGN_SYSTEM_OR_COMPONENT_PATTERN" as const,
+        status: "NOT_PROVEN" as const,
+        source_reference: "local.design.component-pattern",
+        source_revision: sourceRevision,
+        observed_at: observedAt,
+        payload_digest: null,
+        detail: "Component naming alone does not prove a design-system pattern",
+      },
+    ];
+
+    const invariants = [
+      {
+        id: "design.source_surface.present",
+        status: sourcePresent ? "PARTIAL" as const : "NOT_PROVEN" as const,
+        claim: "A bounded source surface exists for an existing product.",
+        evidence_domains: ["SOURCE_IMPLEMENTATION"] as const,
+        evidence_refs: ["local.design.source-markers"],
+        known_constraints: ["Source structure does not prove the current rendered design or interaction behavior."],
+        runtime_verification_required: false,
+      },
+      {
+        id: "design.artifact.signal.present",
+        status: designArtifactPresent ? "PARTIAL" as const : "NOT_PROVEN" as const,
+        claim: "A bounded design-artifact signal exists for an existing product.",
+        evidence_domains: ["DESIGN_ARTIFACT"] as const,
+        evidence_refs: ["local.design.artifact-markers"],
+        known_constraints: ["Marker presence does not prove that the artifact is current or complete."],
+        runtime_verification_required: true,
+      },
+      {
+        id: "design.runtime_visual_behavior.verified",
+        status: "NOT_PROVEN" as const,
+        claim: "Rendered visual, responsive, and interaction behavior is verified.",
+        evidence_domains: ["RUNTIME_SURFACE", "RESPONSIVE_BEHAVIOR", "INTERACTION_PATTERN"] as const,
+        evidence_refs: [
+          "local.design.runtime-surface",
+          "local.design.responsive-behavior",
+          "local.design.interaction-pattern",
+        ],
+        known_constraints: ["No runtime surface was available to this readonly projection."],
+        runtime_verification_required: true,
+      },
+    ];
+
+    const surfaces: Array<{
+      surface_identity: string;
+      evidence_status: "PARTIAL";
+      evidence_sources: string[];
+      known_constraints: string[];
+      runtime_verification_required: boolean;
+    }> = [];
+    if (await isDirectory(path.join(root.repositoryRoot, "components", "planloop-mcp"))) {
+      surfaces.push({
+        surface_identity: "PlanLoopMCP",
+        evidence_status: "PARTIAL",
+        evidence_sources: ["local.design.source-markers", "local.design.runtime-surface"],
+        known_constraints: ["MCP source/console surface is observed; rendered UX and interaction behavior are not verified."],
+        runtime_verification_required: true,
+      });
+    }
+    if (await isDirectory(path.join(root.repositoryRoot, "apps", "desktop-macos", "Sources", "PlanLoopDesktop"))) {
+      surfaces.push({
+        surface_identity: "PlanLoopDesktop",
+        evidence_status: "PARTIAL",
+        evidence_sources: ["local.design.source-markers", "local.design.runtime-surface"],
+        known_constraints: ["Desktop source surface is observed; runtime rendering and responsive behavior are not verified."],
+        runtime_verification_required: true,
+      });
+    }
+
+    return resolveExistingDesignGuard({
+      product_reality: reality,
+      observed_at: observedAt,
+      evidence,
+      invariants,
+      surfaces,
     });
   }
 
