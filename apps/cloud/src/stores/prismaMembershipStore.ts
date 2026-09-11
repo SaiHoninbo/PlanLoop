@@ -102,7 +102,7 @@ export class PrismaMembershipStore implements OwnerSubjectRebindPersistence, Own
   async resolveSubjectIdentity(identity: ValidatedCloudIdentity): Promise<SubjectIdentityResolution> {
     const currentHash = deriveSubjectHash(identity.normalizedIssuer, identity.subject, this.subjectHashSecret);
     const previousHash = this.previousSubjectHashSecret ? deriveSubjectHash(identity.normalizedIssuer, identity.subject, this.previousSubjectHashSecret) : undefined;
-    const users = await this.prisma.user.findMany({ where: { subjectHash: { in: previousHash ? [currentHash, previousHash] : [currentHash] } }, select: { id: true, subjectHash: true } });
+    const users = (await this.prisma.user.findMany({ where: { subjectHash: { in: previousHash ? [currentHash, previousHash] : [currentHash] } }, select: { id: true, subjectHash: true } })).filter((user): user is { id: string; subjectHash: string } => typeof user.subjectHash === "string");
     const match = classifySubjectHashMatches({ currentHash, previousHash, matches: users });
     return { status: match.status, userId: match.userId ?? null };
   }
@@ -110,7 +110,7 @@ export class PrismaMembershipStore implements OwnerSubjectRebindPersistence, Own
   async resolveMembership(identity: ValidatedCloudIdentity, workspaceId: string): Promise<MembershipResolution> {
     const currentHash = deriveSubjectHash(identity.normalizedIssuer, identity.subject, this.subjectHashSecret);
     const previousHash = this.previousSubjectHashSecret ? deriveSubjectHash(identity.normalizedIssuer, identity.subject, this.previousSubjectHashSecret) : undefined;
-    const users = await this.prisma.user.findMany({ where: { subjectHash: { in: previousHash ? [currentHash, previousHash] : [currentHash] } }, select: { id: true, subjectHash: true } });
+    const users = (await this.prisma.user.findMany({ where: { subjectHash: { in: previousHash ? [currentHash, previousHash] : [currentHash] } }, select: { id: true, subjectHash: true } })).filter((user): user is { id: string; subjectHash: string } => typeof user.subjectHash === "string");
     const match = classifySubjectHashMatches({ currentHash, previousHash, matches: users });
     if (match.status === "NONE" || match.status === "AMBIGUOUS" || match.status === "SAME_USER_DUAL_MATCH" || !match.userId) {
       return { membershipActive: false, role: "", membershipId: null, userId: null };
@@ -167,7 +167,7 @@ export class PrismaMembershipStore implements OwnerSubjectRebindPersistence, Own
     if (!sameDigest(subjectHashFingerprint(currentHash), targetFingerprint)) throw new CloudDomainError("SUBJECT_HASH_COMPATIBILITY_FINGERPRINT_MISMATCH", "subject hash target fingerprint does not match identity", 409);
     const previousHash = this.previousSubjectHashSecret ? deriveSubjectHash(identity.normalizedIssuer, identity.subject, this.previousSubjectHashSecret) : undefined;
     return this.prisma.$transaction(async (tx) => {
-      const users = await tx.user.findMany({ where: { subjectHash: { in: previousHash ? [currentHash, previousHash] : [currentHash] } }, select: { id: true, subjectHash: true } });
+      const users = (await tx.user.findMany({ where: { subjectHash: { in: previousHash ? [currentHash, previousHash] : [currentHash] } }, select: { id: true, subjectHash: true } })).filter((user): user is { id: string; subjectHash: string } => typeof user.subjectHash === "string");
       const plan = planSubjectHashRehash({ currentHash, previousHash, matches: users });
       if (plan.status === "AMBIGUOUS") return { status: "AMBIGUOUS", targetFingerprint };
       if (!plan.userId) return { status: "NO_MATCH", targetFingerprint };
@@ -202,7 +202,7 @@ export class PrismaMembershipStore implements OwnerSubjectRebindPersistence, Own
     const currentHash = deriveSubjectHash(identity.normalizedIssuer, identity.subject, this.subjectHashSecret);
     const previousHash = deriveSubjectHash(identity.normalizedIssuer, identity.subject, this.previousSubjectHashSecret);
     return this.prisma.$transaction(async (tx) => {
-      const users = await tx.user.findMany({ where: { subjectHash: { in: [currentHash, previousHash] } }, select: { id: true, subjectHash: true } });
+      const users = (await tx.user.findMany({ where: { subjectHash: { in: [currentHash, previousHash] } }, select: { id: true, subjectHash: true } })).filter((user): user is { id: string; subjectHash: string } => typeof user.subjectHash === "string");
       const plan = planSubjectHashRehash({ currentHash, previousHash, matches: users });
       if (plan.status === "AMBIGUOUS") throw new CloudDomainError("SUBJECT_HASH_COMPATIBILITY_AMBIGUOUS", "subject hash compatibility match is ambiguous", 409);
       if (plan.status === "NO_REHASH") return plan.userId ? { status: "NEW_ONLY", userId: plan.userId } : { status: "NO_MATCH" };
@@ -248,7 +248,7 @@ export class PrismaMembershipStore implements OwnerSubjectRebindPersistence, Own
     }
     return this.prisma.$transaction(async (tx) => {
       const user = await tx.user.findUnique({ where: { id: binding.targetUserId }, select: { id: true, subjectHash: true } });
-      if (!user) throw new CloudDomainError("SUBJECT_HASH_COMPATIBILITY_AUTHORITY_UNRESOLVED", "subject hash target user is unresolved", 409);
+      if (!user || typeof user.subjectHash !== "string") throw new CloudDomainError("SUBJECT_HASH_COMPATIBILITY_AUTHORITY_UNRESOLVED", "subject hash target user is unresolved", 409);
       const membership = await tx.membership.findFirst({
         where: { userId: user.id, workspaceId, status: MembershipStatus.ACTIVE, role: { in: [...AUTHORITY_ROLES] }, workspace: { active: true, organizationId: identity.organizationId, organization: { active: true } } },
         select: { id: true },
@@ -393,6 +393,9 @@ export class PrismaMembershipStore implements OwnerSubjectRebindPersistence, Own
       if (!membership || membership.user.id !== input.targetUserId || membership.userId !== input.targetUserId || membership.workspaceId !== input.targetWorkspaceId) {
         throw new CloudDomainError("OWNER_READBACK_SCOPE_MISMATCH", "owner readback scope does not match", 409);
       }
+      if (typeof membership.user.subjectHash !== "string") {
+        throw new CloudDomainError("OWNER_READBACK_PRECONDITION", "owner subject identity is unresolved", 409);
+      }
 
       const derivedCurrentHash = deriveSubjectHash(input.identity.normalizedIssuer, input.identity.subject, this.subjectHashSecret);
       const currentIdentityUser = await tx.user.findUnique({ where: { subjectHash: derivedCurrentHash }, select: { id: true } });
@@ -435,7 +438,7 @@ export class PrismaMembershipStore implements OwnerSubjectRebindPersistence, Own
       }
 
       const user = await tx.user.findUnique({ where: { id: input.targetUserId }, select: { id: true, subjectHash: true } });
-      if (!user || user.id !== membership.userId) {
+      if (!user || user.id !== membership.userId || typeof user.subjectHash !== "string") {
         throw new CloudDomainError("OWNER_TARGET_NOT_FOUND", "exact owner target was not found", 409);
       }
       if (!sameDigest(sha256Hex(user.subjectHash), input.expectedHashDigest)) {

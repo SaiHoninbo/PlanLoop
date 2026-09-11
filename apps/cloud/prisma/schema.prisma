@@ -60,9 +60,28 @@ enum RepositoryAliasKind {
   SYNONYM
 }
 
+enum PlanLoopAccountStatus {
+  ACTIVE
+  SUSPENDED
+  REVOKED
+}
+
+enum PlanLoopAuthSessionStatus {
+  ACTIVE
+  REVOKED
+  EXPIRED
+}
+
+enum PlanLoopAuthGrantStatus {
+  ISSUED
+  CONSUMED
+  REVOKED
+  EXPIRED
+}
+
 model User {
   id          String       @id @default(uuid()) @db.Uuid
-  subjectHash String       @unique
+  subjectHash String?      @unique
   createdAt   DateTime     @default(now())
   updatedAt   DateTime     @updatedAt
   memberships Membership[]
@@ -89,6 +108,87 @@ model User {
   createdProjectCards ProjectCard[] @relation("ProjectCardCreators")
   engineeringIntents EngineeringIntent[] @relation("EngineeringIntentCreators")
   engineeringIntentRevisions EngineeringIntentRevision[] @relation("EngineeringIntentRevisionActors")
+  planLoopAccount PlanLoopAccount? @relation("PlanLoopAccountOwner")
+}
+
+/// Canonical PlanLoop-owned account aggregate. This is intentionally separate
+/// from the legacy external subject hash and from engineering ControlSession
+/// authority.
+model PlanLoopAccount {
+  id          String                @id @default(uuid()) @db.Uuid
+  userId      String                @unique @db.Uuid
+  status      PlanLoopAccountStatus  @default(ACTIVE)
+  createdAt   DateTime              @default(now())
+  updatedAt   DateTime              @updatedAt
+  user        User                  @relation("PlanLoopAccountOwner", fields: [userId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  identities  PlanLoopAccountIdentity[]
+  sessions    PlanLoopAuthSession[]
+  grants      PlanLoopAuthGrant[]
+  @@index([status, updatedAt], map: "PlanLoopAccount_status_updated_idx")
+}
+
+/// A verified external credential identity attached explicitly to one
+/// PlanLoop account. Only a one-way subject digest is persisted; email is not
+/// an account merge key.
+model PlanLoopAccountIdentity {
+  id                String          @id @default(uuid()) @db.Uuid
+  accountId         String          @db.Uuid
+  provider          String
+  normalizedIssuer  String
+  subjectHash       String
+  createdAt         DateTime        @default(now())
+  lastSeenAt        DateTime        @default(now())
+  account           PlanLoopAccount @relation(fields: [accountId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  grants            PlanLoopAuthGrant[]
+  @@unique([provider, normalizedIssuer, subjectHash], map: "PlanLoopAccountIdentity_provider_subject_key")
+  @@index([accountId, provider], map: "PlanLoopAccountIdentity_account_provider_idx")
+}
+
+/// PlanLoop access-session authority. Refresh secrets are never stored; only
+/// a digest is retained and rotated atomically. This is not ControlSession.
+model PlanLoopAuthSession {
+  id                    String                    @id @default(uuid()) @db.Uuid
+  accountId             String                    @db.Uuid
+  organizationId        String                    @db.Uuid
+  provider              String
+  normalizedIssuer      String
+  subjectHash           String
+  refreshTokenDigest    String                    @unique
+  refreshGeneration     Int                       @default(0)
+  status                PlanLoopAuthSessionStatus @default(ACTIVE)
+  createdAt             DateTime                  @default(now())
+  lastSeenAt            DateTime                  @default(now())
+  expiresAt             DateTime
+  revokedAt             DateTime?
+  account               PlanLoopAccount            @relation(fields: [accountId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  organization          Organization               @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  @@index([accountId, status, expiresAt], map: "PlanLoopAuthSession_account_status_expiry_idx")
+  @@index([organizationId, status, expiresAt], map: "PlanLoopAuthSession_org_status_expiry_idx")
+}
+
+/// Bounded authorization-code exchange record. Raw codes and raw refresh
+/// secrets never cross the persistence boundary.
+model PlanLoopAuthGrant {
+  id               String                 @id @default(uuid()) @db.Uuid
+  accountId        String                 @db.Uuid
+  identityId       String                 @db.Uuid
+  organizationId   String                 @db.Uuid
+  provider         String
+  clientId         String
+  redirectUri      String
+  codeDigest       String                 @unique
+  codeChallenge    String
+  stateHash        String
+  status           PlanLoopAuthGrantStatus @default(ISSUED)
+  createdAt        DateTime               @default(now())
+  issuedAt         DateTime               @default(now())
+  expiresAt        DateTime
+  consumedAt       DateTime?
+  account          PlanLoopAccount        @relation(fields: [accountId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  identity         PlanLoopAccountIdentity @relation(fields: [identityId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  organization     Organization           @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  @@index([accountId, createdAt], map: "PlanLoopAuthGrant_account_created_idx")
+  @@index([organizationId, createdAt], map: "PlanLoopAuthGrant_org_created_idx")
 }
 
 model Organization {
@@ -129,6 +229,8 @@ model Organization {
   engineeringIntents EngineeringIntent[]
   engineeringIntentRevisions EngineeringIntentRevision[]
   engineeringProposalDecisions EngineeringProposalDecision[]
+  planLoopAuthSessions PlanLoopAuthSession[]
+  planLoopAuthGrants PlanLoopAuthGrant[]
   capabilityPolicies WorkspaceCapabilityPolicy[]
   capabilityPolicyOverrides WorkspaceCapabilityPolicyOverride[]
 }

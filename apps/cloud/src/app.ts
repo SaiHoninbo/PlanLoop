@@ -1,5 +1,6 @@
 import Fastify, { type FastifyInstance } from "fastify";
 import { randomUUID } from "node:crypto";
+import { parse as parseForm } from "node:querystring";
 import { z } from "zod";
 import { CloudDomainError } from "./errors.js";
 import { admitGenesis } from "./genesisService.js";
@@ -40,6 +41,7 @@ import { appendEngineeringIntentRevision, createEngineeringIntent, linkEngineeri
 import { readAuthoritativeEngineeringWorkStatus } from "./engineeringWorkStatusService.js";
 import { resolveFreshSessionWorkContext } from "./freshSessionWorkContextService.js";
 import type { SubjectHashMatchStatus } from "./subjectIdentity.js";
+import type { PlanLoopAccountAuthService } from "./accountAuthService.js";
 
 const uuid = z.string().uuid();
 const enrollmentSchema = z.object({
@@ -263,6 +265,10 @@ const providerBindingCutoverSchema = z.object({ operationId: uuid }).strict();
 const platformBootstrapSchema = z.object({ operationId: uuid, organizationSlug: z.string().trim().regex(/^[a-z0-9][a-z0-9-]{0,62}[a-z0-9]$/), organizationDisplayName: z.string().trim().min(1).max(256), workspaceSlug: z.string().trim().regex(/^[a-z0-9][a-z0-9-]{0,62}[a-z0-9]$/), workspaceDisplayName: z.string().trim().min(1).max(256) }).strict();
 const bootstrapOauthStartSchema = platformBootstrapSchema;
 const bootstrapOauthCallbackSchema = z.object({ code: z.string().trim().min(1).max(8_192).optional(), state: z.string().trim().min(1).max(1_024).optional(), error: z.string().trim().min(1).max(256).optional(), error_description: z.string().trim().max(1_024).optional() }).strict();
+const accountAuthStartSchema = z.object({ response_type: z.literal("code"), client_id: z.string().trim().min(1).max(256), redirect_uri: z.string().trim().min(1).max(2_048), scope: z.string().trim().min(1).max(1_024).optional(), audience: z.string().trim().min(1).max(1_024).optional(), state: z.string().trim().min(1).max(1_024), code_challenge: z.string().trim().min(43).max(128), code_challenge_method: z.literal("S256") }).strict();
+const accountAuthCallbackSchema = z.object({ code: z.string().trim().min(1).max(8_192).optional(), state: z.string().trim().min(1).max(16_384).optional(), error: z.string().trim().min(1).max(256).optional(), error_description: z.string().trim().max(1_024).optional() }).strict();
+const accountAuthTokenSchema = z.object({ grant_type: z.literal("authorization_code"), client_id: z.string().trim().min(1).max(256), code: z.string().trim().min(1).max(8_192), redirect_uri: z.string().trim().min(1).max(2_048), code_verifier: z.string().trim().min(1).max(512), state: z.string().trim().min(1).max(1_024) }).strict();
+const accountAuthRefreshSchema = z.object({ grant_type: z.literal("refresh_token"), client_id: z.string().trim().min(1).max(256), refresh_token: z.string().trim().min(1).max(512) }).strict();
 const projectsCreateSchema = z.object({ workspaceId: uuid, name: z.string().trim().min(1).max(120) }).strict();
 const projectsQuerySchema = z.object({ workspaceId: uuid, limit: z.coerce.number().int().min(1).max(100).default(50) }).strict();
 const projectPathSchema = z.object({ projectId: uuid }).strict();
@@ -344,6 +350,7 @@ export interface CloudAppDependencies {
   providerBindingCutover?: ProviderBindingCutoverRuntime;
   platformBootstrap?: PlatformBootstrapRuntime;
   bootstrapOauth?: BootstrapOauthRuntime;
+  accountAuth?: PlanLoopAccountAuthService;
   resolveMembership(identity: ValidatedCloudIdentity, workspaceId: string): Promise<{ membershipActive: boolean; role: string; membershipId?: string | null; userId?: string | null }>;
   /** Read-only identity classification for a fresh session; never creates or merges a User. */
   resolveFreshSessionIdentity?: (identity: ValidatedCloudIdentity) => Promise<{ status: SubjectHashMatchStatus; userId: string | null }>;
@@ -360,19 +367,24 @@ export interface CloudAppDependencies {
 
 async function validateHumanBearer(
   request: { headers: { authorization?: unknown } },
-  dependencies: Pick<CloudAppDependencies, "providerStore" | "humanAccessTokenValidation">,
+  dependencies: Pick<CloudAppDependencies, "providerStore" | "humanAccessTokenValidation" | "accountAuth">,
 ): Promise<ValidatedCloudIdentity> {
-  return validateCloudHumanAccessToken(
-    bearer(request),
-    dependencies.providerStore,
-    Date.now(),
-    dependencies.humanAccessTokenValidation,
-  );
+  const accessToken = bearer(request);
+  if (dependencies.accountAuth) {
+    try {
+      return await dependencies.accountAuth.validateAccessToken(accessToken);
+    } catch (error) {
+      // A valid PlanLoop token is authoritative. Only a cryptographically
+      // invalid token may fall through to the legacy external-provider path.
+      if (error instanceof CloudDomainError && error.code !== "INVALID_ACCESS_TOKEN") throw error;
+    }
+  }
+  return validateCloudHumanAccessToken(accessToken, dependencies.providerStore, Date.now(), dependencies.humanAccessTokenValidation);
 }
 
 async function validatePmBootstrapIdentity(
   request: { headers: { authorization?: unknown; [key: string]: unknown } },
-  dependencies: Pick<CloudAppDependencies, "providerStore" | "humanAccessTokenValidation">,
+  dependencies: Pick<CloudAppDependencies, "providerStore" | "humanAccessTokenValidation" | "accountAuth">,
 ): Promise<ValidatedCloudIdentity> {
   const assertion = request.headers["cf-access-jwt-assertion"];
   if (typeof assertion === "string" && assertion.length > 0) {
@@ -383,6 +395,13 @@ async function validatePmBootstrapIdentity(
 
 export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstance {
   const app = Fastify({ logger: false });
+  app.addContentTypeParser("application/x-www-form-urlencoded", { parseAs: "string" }, (_request, body, done) => {
+    try {
+      done(null, parseForm(String(body)));
+    } catch {
+      done(new CloudDomainError("INVALID_REQUEST", "request body could not be parsed", 400));
+    }
+  });
   app.get("/healthz", async () => ({ status: "ok", service: "planloop-cloud", contractVersion: "1.1" }));
 
   app.get("/readyz", async (_request, reply) => {
@@ -397,6 +416,9 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
   app.post("/v1/identity/providers/discovery", async (request, reply) => {
     try {
       const body = discoverySchema.parse(request.body);
+      if (dependencies.accountAuth && body.organizationSlug === dependencies.accountAuth.publicProviderDiscovery().organizationSlug) {
+        return reply.send(dependencies.accountAuth.publicProviderDiscovery());
+      }
       const store = dependencies.providerStore;
       if (!store.findPublicProviders) {
         throw new CloudDomainError("PROVIDER_DISCOVERY_UNAVAILABLE", "provider discovery is not configured", 503);
@@ -411,6 +433,76 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       return reply.code(domain.httpStatus).send({ error: domain.code });
     }
   });
+
+  if (dependencies.accountAuth) {
+    app.get("/v1/auth/start", async (request, reply) => {
+      try {
+        const query = accountAuthStartSchema.parse(request.query);
+        const result = await dependencies.accountAuth!.startAuthorization({
+          clientId: query.client_id,
+          redirectUri: query.redirect_uri,
+          state: query.state,
+          codeChallenge: query.code_challenge,
+          codeChallengeMethod: query.code_challenge_method,
+          scope: query.scope,
+          audience: query.audience,
+        });
+        return reply.header("Cache-Control", "no-store").redirect(result.authorizationUrl);
+      } catch (error) {
+        const domain = asCloudError(error, "AUTHORIZATION_START_FAILED", 400);
+        return reply.header("Cache-Control", "no-store").code(domain.httpStatus).send({ error: domain.code });
+      }
+    });
+
+    app.get("/v1/auth/callback", async (request, reply) => {
+      try {
+        const query = accountAuthCallbackSchema.parse(request.query);
+        const result = await dependencies.accountAuth!.completeAuthorizationCallback({ code: query.code, state: query.state, error: query.error, errorDescription: query.error_description });
+        return reply.header("Cache-Control", "no-store").redirect(result.redirectUri);
+      } catch (error) {
+        const domain = asCloudError(error, "AUTHORIZATION_CALLBACK_FAILED", 401);
+        return reply.header("Cache-Control", "no-store").code(domain.httpStatus).send({ error: domain.code });
+      }
+    });
+
+    app.post("/v1/auth/token", async (request, reply) => {
+      try {
+        const body = accountAuthTokenSchema.parse(request.body);
+        const tokens = await dependencies.accountAuth!.exchangeAuthorizationCode({
+          code: body.code,
+          codeVerifier: body.code_verifier,
+          clientId: body.client_id,
+          redirectUri: body.redirect_uri,
+          state: body.state,
+        });
+        return reply.header("Cache-Control", "no-store").send({ access_token: tokens.accessToken, token_type: tokens.tokenType, expires_in: tokens.expiresIn, refresh_token: tokens.refreshToken });
+      } catch (error) {
+        const domain = asCloudError(error, "AUTHORIZATION_CODE_EXCHANGE_FAILED", 401);
+        return reply.header("Cache-Control", "no-store").code(domain.httpStatus).send({ error: domain.code });
+      }
+    });
+
+    app.post("/v1/auth/refresh", async (request, reply) => {
+      try {
+        const body = accountAuthRefreshSchema.parse(request.body);
+        const tokens = await dependencies.accountAuth!.refresh(body.refresh_token, body.client_id);
+        return reply.header("Cache-Control", "no-store").send({ access_token: tokens.accessToken, token_type: tokens.tokenType, expires_in: tokens.expiresIn, refresh_token: tokens.refreshToken });
+      } catch (error) {
+        const domain = asCloudError(error, "AUTH_REFRESH_FAILED", 401);
+        return reply.header("Cache-Control", "no-store").code(domain.httpStatus).send({ error: domain.code });
+      }
+    });
+
+    app.post("/v1/auth/logout", async (request, reply) => {
+      try {
+        await dependencies.accountAuth!.revokeAccessToken(bearer(request));
+        return reply.header("Cache-Control", "no-store").send({ revoked: true });
+      } catch (error) {
+        const domain = asCloudError(error, "AUTH_LOGOUT_FAILED", 401);
+        return reply.header("Cache-Control", "no-store").code(domain.httpStatus).send({ error: domain.code });
+      }
+    });
+  }
 
   app.post("/v1/identity/validate", async (request, reply) => {
     try {

@@ -131,6 +131,67 @@ describe("cloud runtime configuration", () => {
     expect(loadRuntimeConfig({ NODE_ENV: "test" }).providerBindingCutover).toBeNull();
   });
 
+  it("keeps PlanLoop-owned account auth disabled by default", () => {
+    expect(loadRuntimeConfig({ NODE_ENV: "test" }).accountAuth).toBeNull();
+  });
+
+  it("loads a credential-free Auth0 verifier configuration for PlanLoop-owned sessions", () => {
+    const config = loadRuntimeConfig({
+      NODE_ENV: "test",
+      SUBJECT_HASH_SECRET_V1: "12345678901234567890123456789012",
+      PLANLOOP_ACCOUNT_AUTH_ENABLED: "true",
+      PLANLOOP_ACCOUNT_AUTH_ORGANIZATION_ID: "00000000-0000-4000-8000-000000000021",
+      PLANLOOP_ACCOUNT_AUTH_ORGANIZATION_SLUG: "PlanLoop",
+      PLANLOOP_AUTH0_ISSUER: "https://planloop-example.us.auth0.com/",
+      PLANLOOP_AUTH0_AUTHORIZATION_ENDPOINT: "https://planloop-example.us.auth0.com/authorize",
+      PLANLOOP_AUTH0_TOKEN_ENDPOINT: "https://planloop-example.us.auth0.com/oauth/token",
+      PLANLOOP_AUTH0_JWKS_URI: "https://planloop-example.us.auth0.com/.well-known/jwks.json",
+      PLANLOOP_ACCOUNT_AUTH_TOKEN_ENDPOINT: "https://planloop-cloud.example/v1/auth/token",
+      PLANLOOP_AUTH0_CLIENT_ID: "planloop-desktop",
+      PLANLOOP_AUTH0_AUDIENCE: "https://planloop-cloud.example/api",
+      PLANLOOP_AUTH0_SCOPES: "openid, profile",
+      PLANLOOP_AUTH_SIGNING_SECRET: "planloop-auth-signing-secret-32-bytes!",
+    }).accountAuth;
+
+    expect(config).toMatchObject({
+      enabled: true,
+      organizationId: "00000000-0000-4000-8000-000000000021",
+      organizationSlug: "planloop",
+      issuer: "https://planloop-example.us.auth0.com",
+      auth0TokenEndpoint: "https://planloop-example.us.auth0.com/oauth/token",
+      tokenEndpoint: "https://planloop-cloud.example/v1/auth/token",
+      tokenIssuer: "PLANLOOP_CLOUD",
+      tokenAudience: "planloop-desktop",
+      redirectUri: "com.planloop.desktop://oauth/callback",
+      scopes: ["openid", "profile"],
+    });
+    expect(config?.signingSecret.byteLength).toBeGreaterThanOrEqual(32);
+  });
+
+  it("rejects incomplete or unsafe Auth0 account auth configuration", () => {
+    const base = {
+      NODE_ENV: "test",
+      SUBJECT_HASH_SECRET_V1: "12345678901234567890123456789012",
+      PLANLOOP_ACCOUNT_AUTH_ENABLED: "true",
+      PLANLOOP_ACCOUNT_AUTH_ORGANIZATION_ID: "00000000-0000-4000-8000-000000000021",
+      PLANLOOP_ACCOUNT_AUTH_ORGANIZATION_SLUG: "planloop",
+      PLANLOOP_AUTH0_ISSUER: "https://planloop-example.us.auth0.com",
+      PLANLOOP_AUTH0_AUTHORIZATION_ENDPOINT: "https://planloop-example.us.auth0.com/authorize",
+      PLANLOOP_AUTH0_TOKEN_ENDPOINT: "https://planloop-example.us.auth0.com/oauth/token",
+      PLANLOOP_AUTH0_JWKS_URI: "https://planloop-example.us.auth0.com/.well-known/jwks.json",
+      PLANLOOP_ACCOUNT_AUTH_TOKEN_ENDPOINT: "https://planloop-cloud.example/v1/auth/token",
+      PLANLOOP_AUTH0_CLIENT_ID: "planloop-desktop",
+      PLANLOOP_AUTH0_AUDIENCE: "https://planloop-cloud.example/api",
+      PLANLOOP_AUTH0_SCOPES: "openid",
+      PLANLOOP_AUTH_SIGNING_SECRET: "planloop-auth-signing-secret-32-bytes!",
+    };
+    expect(() => loadRuntimeConfig({ ...base, PLANLOOP_AUTH0_JWKS_URI: "http://attacker.example/jwks" })).toThrowError("credential-free HTTPS URL");
+    expect(() => loadRuntimeConfig({ ...base, PLANLOOP_AUTH0_TOKEN_ENDPOINT: "https://attacker.example/oauth/token" })).toThrowError("share the Auth0 issuer origin");
+    expect(() => loadRuntimeConfig({ ...base, PLANLOOP_AUTH0_SCOPES: "profile" })).toThrowError("must include openid");
+    expect(() => loadRuntimeConfig({ ...base, PLANLOOP_AUTH_SIGNING_SECRET: "short" })).toThrowError("at least 256 bits");
+    expect(() => loadRuntimeConfig({ ...base, SUBJECT_HASH_SECRET_V1: undefined })).toThrowError("requires SUBJECT_HASH_SECRET_V1");
+  });
+
   it("loads a credential-free, canonical provider binding cutover configuration", () => {
     const config = loadRuntimeConfig({
       NODE_ENV: "test",

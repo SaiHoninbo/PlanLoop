@@ -16,6 +16,7 @@ import { createSubjectHashProductionWiring, type SubjectHashProductionWiring } f
 import { PrismaSubjectHashRehashActorAuthority, PrismaSubjectHashRehashClaimAuthorizer, PrismaSubjectHashSecretRotationControl } from "./subjectHashProductionAuthority.js";
 import { PrismaWriterLeaseCustodyStore } from "./writerLeaseRecoveryService.js";
 import { PrismaProviderBindingCutoverStore } from "./providerBindingCutoverService.js";
+import { Auth0CredentialProvider, PlanLoopAccountAuthService, PrismaPlanLoopAccountAuthStore } from "./accountAuthService.js";
 
 export async function createProductionServer(env: NodeJS.ProcessEnv = process.env) {
   const config = loadRuntimeConfig(env);
@@ -26,6 +27,9 @@ export async function createProductionServer(env: NodeJS.ProcessEnv = process.en
     maxResponseBytes: config.jwksMaxResponseBytes,
   });
   const providerStore = new PrismaProviderCandidateStore(prisma, jwks);
+  const accountAuth = config.accountAuth
+    ? new PlanLoopAccountAuthService(config.accountAuth, new PrismaPlanLoopAccountAuthStore(prisma), new Auth0CredentialProvider(config.accountAuth, jwks))
+    : undefined;
   // Previous-secret compatibility remains read-only unless an explicit runtime
   // gate is enabled. The production wiring only rehydrates authority from the
   // append-only AuditEvent ledger; external authority remains responsible for
@@ -99,6 +103,7 @@ export async function createProductionServer(env: NodeJS.ProcessEnv = process.en
     providerBindingCutover: config.providerBindingCutover ? { config: config.providerBindingCutover, persistence: new PrismaProviderBindingCutoverStore(prisma) } : undefined,
     platformBootstrap,
     bootstrapOauth,
+    accountAuth,
     resolveMembership: (identity, workspaceId) => membershipStore.resolveMembership(identity, workspaceId),
     resolveFreshSessionIdentity: (identity) => membershipStore.resolveSubjectIdentity(identity),
     recoverMembership,

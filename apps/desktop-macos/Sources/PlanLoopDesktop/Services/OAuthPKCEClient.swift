@@ -226,16 +226,24 @@ final class OAuthPKCEClient: NSObject, ASWebAuthenticationPresentationContextPro
     }
 
     func exchangeCode(_ code: String, verifier: String) async throws -> OAuthTokens {
+        try await exchangeCode(code, verifier: verifier, state: nil)
+    }
+
+    func exchangeCode(_ code: String, verifier: String, state: String?) async throws -> OAuthTokens {
         var request = URLRequest(url: configuration.tokenEndpoint)
         request.httpMethod = "POST"
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-        request.httpBody = [
+        var fields = [
             "grant_type=authorization_code",
             "client_id=\(configuration.clientId.formEncoded)",
             "code=\(code.formEncoded)",
             "redirect_uri=\(configuration.redirectURI.formEncoded)",
             "code_verifier=\(verifier.formEncoded)",
-        ].joined(separator: "&").data(using: .utf8)
+        ]
+        if let state, !state.isEmpty {
+            fields.append("state=\(state.formEncoded)")
+        }
+        request.httpBody = fields.joined(separator: "&").data(using: .utf8)
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             throw OAuthPKCEError.tokenExchangeFailed

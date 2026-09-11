@@ -113,7 +113,14 @@ protocol DesktopRepoDiscoveryCloudAPI: Sendable {
 @MainActor protocol DesktopOAuthAPI: Sendable {
     func authorize(state: String) async throws -> (code: String, verifier: String)
     func exchangeCode(_ code: String, verifier: String) async throws -> OAuthTokens
+    func exchangeCode(_ code: String, verifier: String, state: String?) async throws -> OAuthTokens
     func refreshAccessToken(_ refreshToken: String) async throws -> OAuthTokens
+}
+
+extension DesktopOAuthAPI {
+    func exchangeCode(_ code: String, verifier: String, state: String?) async throws -> OAuthTokens {
+        try await exchangeCode(code, verifier: verifier)
+    }
 }
 
 protocol DesktopDeviceIdentity: DeviceProofSigner, Sendable {
@@ -1265,10 +1272,12 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         }
 
         trace("oauthAuthorization.started")
+        let state = UUID().uuidString
         return try await authorizeInBrowser(
             oauth: oauth,
             provider: provider,
             configuration: configuration,
+            state: state,
         )
     }
 
@@ -1276,9 +1285,10 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         oauth: any DesktopOAuthAPI,
         provider: OAuthProviderMetadata,
         configuration: DesktopIdentityLifecycleConfiguration,
+        state: String,
     ) async throws -> OAuthTokens {
-        let authorization = try await oauth.authorize(state: UUID().uuidString)
-        let tokens = try await oauth.exchangeCode(authorization.code, verifier: authorization.verifier)
+        let authorization = try await oauth.authorize(state: state)
+        let tokens = try await oauth.exchangeCode(authorization.code, verifier: authorization.verifier, state: state)
         if tokenStore is any DesktopBoundOAuthCredentialPersistence {
             guard let credential = try? makeStoredCredential(
                 tokens: tokens,

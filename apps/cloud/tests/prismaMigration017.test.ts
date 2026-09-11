@@ -14,16 +14,17 @@ const baseline = "281ad1fc9bebd465c6e006cdde43edb87c36dfdb";
 describe("0017 Goal lifecycle closeout migration", () => {
   it("remains ordered in the accepted forward migration lineage", () => {
     const migrations = readdirSync(migrationsDir).filter((entry) => /^\d{4}_/.test(entry)).sort();
-    expect(migrations).toHaveLength(23);
+    expect(migrations).toHaveLength(24);
     expect(migrations[0]).toMatch(/^0001_/);
-    expect(migrations.at(-7)).toBe("0017_goal_lifecycle_closeout_escrow");
-    expect(migrations.at(-6)).toBe("0018_goal_repo_binding_append_only");
-    expect(migrations.at(-5)).toBe("0019_projects_card_persistence");
-    expect(migrations.at(-4)).toBe("0020_goal_git_custody_durable");
-    expect(migrations.at(-3)).toBe("0021_engineering_intent_persistence");
-    expect(migrations.at(-2)).toBe("0022_capability_policy_foundation");
-    expect(migrations.at(-1)).toBe("0023_proposal_decision_persistence");
-    expect(migrations.map((entry) => Number(entry.slice(0, 4)))).toEqual(Array.from({ length: 23 }, (_, index) => index + 1));
+    expect(migrations.at(-8)).toBe("0017_goal_lifecycle_closeout_escrow");
+    expect(migrations.at(-7)).toBe("0018_goal_repo_binding_append_only");
+    expect(migrations.at(-6)).toBe("0019_projects_card_persistence");
+    expect(migrations.at(-5)).toBe("0020_goal_git_custody_durable");
+    expect(migrations.at(-4)).toBe("0021_engineering_intent_persistence");
+    expect(migrations.at(-3)).toBe("0022_capability_policy_foundation");
+    expect(migrations.at(-2)).toBe("0023_proposal_decision_persistence");
+    expect(migrations.at(-1)).toBe("0024_cloud_owned_account_auth");
+    expect(migrations.map((entry) => Number(entry.slice(0, 4)))).toEqual(Array.from({ length: 24 }, (_, index) => index + 1));
   });
 
   it("leaves 0001-0016 byte-identical and makes 0017 additive", () => {
