@@ -27,7 +27,7 @@
   },
   "planloop_mcp": {
     "source_identity_type": "GIT_EXACT_HEAD",
-    "source_head_context": "02d696652beb3863d4964dff6b721d96c67087e2",
+    "source_head_context": "43d74f50656b4b74ff629617f29f694cddbf6ae4",
     "runtime_closure_paths": [
       "components/planloop-mcp",
       "packages/planloop-review-skills",
