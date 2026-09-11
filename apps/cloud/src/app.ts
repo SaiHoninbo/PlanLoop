@@ -43,6 +43,7 @@ import { resolveFreshSessionWorkContext } from "./freshSessionWorkContextService
 import type { SubjectHashMatchStatus } from "./subjectIdentity.js";
 import type { FreshSessionRepositoryResolution, FreshSessionWorkspaceResolution } from "./stores/prismaMembershipStore.js";
 import type { PlanLoopAccountAuthService } from "./accountAuthService.js";
+import { assignRepositoryToMembership } from "./membershipRepositoryAssignmentService.js";
 
 const uuid = z.string().uuid();
 const enrollmentSchema = z.object({
@@ -182,6 +183,7 @@ const freshSessionDiscoveryQuerySchema = z.object({
   repositoryId: uuid.optional(),
   projectRef: engineeringIntentIdSchema.optional(),
 }).strict();
+const repositoryAssignmentPathSchema = z.object({ workspaceId: uuid, membershipId: uuid, repositoryId: uuid }).strict();
 const pmBootstrapQuerySchema = z.object({ intentId: engineeringIntentIdSchema, workspaceId: uuid }).strict();
 const genesisAdmissionSchema = z.object({ operationId: uuid, organizationId: uuid, workspaceId: uuid, repositoryId: uuid, sessionId: uuid, deviceId: uuid, membershipId: uuid, goalId: uuid.optional(), goalVersionId: uuid.optional(), goalVersion: z.number().int().positive().optional(), goalContractDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(), goalContractPayload: z.unknown().optional(), goalContractSchemaVersion: z.number().int().positive().optional(), goalRef: z.string().trim().min(1).max(256).optional(), goalRepoBindingId: uuid.optional(), expectedAuthorityRevision: z.number().int().positive(), canonicalRemoteIdentity: z.string().trim().min(1).max(2048), branch: z.string().trim().min(1).max(255), inheritedHead: z.string().trim().min(1).max(256), inheritedStatusDigest: z.string().regex(/^[a-f0-9]{64}$/), providerGoalId: z.string().trim().min(1).max(256).optional(), providerThreadId: z.string().trim().min(1).max(512).optional(), providerThreadBindingId: uuid.optional(), providerAttestationId: uuid.optional(), providerEvidenceDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(), deviceRepositoryLocationId: uuid, deviceRepositoryLocationRevision: z.number().int().positive(), deviceRepositoryPathDigest: z.string().regex(/^[a-f0-9]{64}$/), deviceRepositoryObservedAt: z.string().datetime({ offset: true }), proofRequestId: uuid, proofNonce: z.string().regex(/^[A-Za-z0-9_-]{8,256}$/), proofIssuedAt: z.string().datetime({ offset: true }), deviceProofDigest: z.string().regex(/^[a-f0-9]{64}$/), deviceKeySignature: z.string().regex(/^[A-Za-z0-9_-]{80,128}$/).optional(), requestDigest: z.string().regex(/^[a-f0-9]{64}$/).optional() }).strict();
 const providerGoalAdoptionSchema = z.object({
@@ -351,6 +353,7 @@ export interface CloudAppDependencies {
   authoritySnapshotStore?: AuthoritySnapshotStore;
   desktopConcurrencyStore?: DesktopConcurrencyStore;
   repoLocalAuthorityPrisma?: PrismaClient;
+  membershipRepositoryAssignmentPrisma?: PrismaClient;
   ownerSubjectRebind?: OwnerSubjectRebindRuntime;
   ownerSubjectReadback?: OwnerSubjectReadbackRuntime;
   providerBindingCutover?: ProviderBindingCutoverRuntime;
@@ -890,6 +893,29 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       return reply.send(endpoint);
     } catch (error) {
       const domain = asCloudError(error, "ENDPOINT_REGISTRATION_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.put<{ Params: { workspaceId: string; membershipId: string; repositoryId: string } }>("/v1/workspaces/:workspaceId/memberships/:membershipId/repository-assignments/:repositoryId", async (request, reply) => {
+    try {
+      if (!dependencies.membershipRepositoryAssignmentPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "repository assignment persistence is not configured", 503);
+      const params = repositoryAssignmentPathSchema.parse(request.params);
+      const identity = await validateHumanBearer(request, dependencies);
+      const actor = await dependencies.resolveMembership(identity, params.workspaceId);
+      if (!actor.membershipActive || !actor.userId || !["workspace_owner", "workspace_admin"].includes(actor.role)) {
+        throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
+      }
+      const assignment = await assignRepositoryToMembership(dependencies.membershipRepositoryAssignmentPrisma, {
+        organizationId: identity.organizationId,
+        workspaceId: params.workspaceId,
+        membershipId: params.membershipId,
+        repositoryId: params.repositoryId,
+        actorUserId: actor.userId,
+      });
+      return reply.code(assignment.created ? 201 : 200).send(assignment);
+    } catch (error) {
+      const domain = asCloudError(error, "REPOSITORY_ASSIGNMENT_REJECTED", 400);
       return reply.code(domain.httpStatus).send({ error: domain.code });
     }
   });

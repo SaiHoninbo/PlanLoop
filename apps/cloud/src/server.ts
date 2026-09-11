@@ -95,6 +95,7 @@ export async function createProductionServer(env: NodeJS.ProcessEnv = process.en
     engineeringIntentPrisma: prisma,
     projectsPrisma: prisma,
     repoLocalAuthorityPrisma: prisma,
+    membershipRepositoryAssignmentPrisma: prisma,
     authoritySnapshotStore: new PrismaAuthoritySnapshotStore(prisma),
     desktopConcurrencyStore: new PrismaDesktopConcurrencyStore(prisma),
     writerLeaseCustody: new PrismaWriterLeaseCustodyStore(prisma),
