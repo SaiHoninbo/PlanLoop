@@ -25,4 +25,6 @@ export * from "./engineeringProposalPolicy.js";
 export * from "./engineeringContextReconciliation.js";
 export * from "./engineeringWorkStatusObservation.js";
 export * from "./freshSessionWorkContext.js";
+export * from "./productReality.js";
+export * from "./existingDesignGuard.js";
 export * from "./freshSessionWorkContextDiscovery.js";

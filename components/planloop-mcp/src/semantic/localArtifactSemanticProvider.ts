@@ -6,9 +6,13 @@ import {
   ENGINEERING_INTENT_STATES,
   ENGINEERING_READONLY_CONSULT_KIND,
   ENGINEERING_READONLY_CONSULT_TOOLS,
+  resolveExistingDesignGuard,
   getPmOperatingContract,
   pmOperatingContractDigest,
+  type ExistingDesignGuardReadback,
   type PmOperatingContract,
+  resolveProductReality,
+  type ProductRealityReadback,
 } from "@planloop/shared-contracts";
 import { observeReadonlyGit } from "../orchestrator/readonlyGitObservation.js";
 import { projectReadonlyGitSnapshot } from "../orchestrator/readonlyGitMarkdownProjection.js";
@@ -53,6 +57,10 @@ export interface SemanticProviderContext {
     readonly_consult_tools: typeof ENGINEERING_READONLY_CONSULT_TOOLS;
     execution_allowed_before_ready: false;
   };
+  /** Read-only product/source reality; never an authority or Goal decision. */
+  product_reality: ProductRealityReadback;
+  /** Evidence-backed design reality; unknown visual/runtime claims stay unknown. */
+  existing_design_guard: ExistingDesignGuardReadback;
 }
 
 export interface RunSummaryProjection {
@@ -321,6 +329,40 @@ async function isDirectory(filePath: string): Promise<boolean> {
   }
 }
 
+const SOURCE_MANIFEST_MARKERS = new Set([
+  "package.json", "pyproject.toml", "Cargo.toml", "go.mod", "composer.json",
+  "pom.xml", "build.gradle", "Package.swift", "pubspec.yaml", "mix.exs",
+]);
+const SOURCE_DIRECTORY_MARKERS = new Set([
+  "src", "app", "apps", "packages", "lib", "cmd", "server", "client",
+  "backend", "frontend", "web", "ios", "android", "components",
+]);
+const DESIGN_MARKERS = new Set(["docs", "design", "product", "spec", "specs", "README.md"]);
+
+/**
+ * Inspect only bounded root-level names.  This deliberately avoids reading
+ * source contents, recursively walking the tree, or treating an empty root
+ * as greenfield proof.
+ */
+async function boundedRootReality(root: string): Promise<{ sourceMarkers: string[]; designMarkers: string[] }> {
+  let handle: Awaited<ReturnType<typeof fs.opendir>> | undefined;
+  try {
+    handle = await fs.opendir(root);
+    const entries: string[] = [];
+    for await (const entry of handle) {
+      if (entries.length >= 128) break;
+      if (/^[^\u0000-\u001f\u007f]{1,256}$/u.test(entry.name)) entries.push(entry.name);
+    }
+    const sourceMarkers = entries.filter(name => SOURCE_MANIFEST_MARKERS.has(name) || SOURCE_DIRECTORY_MARKERS.has(name)).sort();
+    const designMarkers = entries.filter(name => DESIGN_MARKERS.has(name)).sort();
+    return { sourceMarkers, designMarkers };
+  } catch {
+    return { sourceMarkers: [], designMarkers: [] };
+  } finally {
+    await handle?.close().catch(() => undefined);
+  }
+}
+
 async function directoryNames(directory: string | null, maxItems: number): Promise<string[]> {
   if (!directory) return [];
   let handle: Awaited<ReturnType<typeof fs.opendir>> | undefined;
@@ -455,6 +497,8 @@ export class LocalArtifactSemanticProvider {
   }
 
   async context(): Promise<SemanticProviderContext> {
+    const productReality = await this.productReality();
+    const existingDesignGuard = await this.existingDesignGuard(productReality);
     return {
       provider: "LocalArtifactSemanticProvider",
       source: "local_artifact_only",
@@ -473,7 +517,307 @@ export class LocalArtifactSemanticProvider {
         readonly_consult_tools: ENGINEERING_READONLY_CONSULT_TOOLS,
         execution_allowed_before_ready: false,
       },
+      product_reality: productReality,
+      existing_design_guard: existingDesignGuard,
     };
+  }
+
+  /**
+   * Resolve product reality from the existing readonly Git observation and a
+   * bounded root-level source/design shape.  Missing PlanLoop artifacts are
+   * intentionally represented as NOT_PROVEN; they can never prove greenfield.
+   */
+  async productReality(): Promise<ProductRealityReadback> {
+    const observedAt = new Date().toISOString();
+    const root = await this.canonicalRoots();
+    if (!root) {
+      return resolveProductReality({
+        source: "LOCAL_READONLY_GIT",
+        observedAt,
+        repositoryIdentity: {
+          status: "NOT_PROVEN",
+          repositoryId: null,
+          remoteIdentity: null,
+          branch: null,
+          head: null,
+          cleanliness: "UNKNOWN",
+          provenance: null,
+        },
+        planloopContinuity: "NOT_PROVEN",
+        evidence: [{
+          kind: "REPOSITORY_IDENTITY",
+          status: "NOT_PROVEN",
+          sourceReference: "local.readonly.repository",
+          sourceRevision: null,
+          observedAt,
+          payloadDigest: null,
+          detail: "repository root is unavailable",
+        }],
+      });
+    }
+
+    let gitObservation: Awaited<ReturnType<typeof observeReadonlyGit>> | null = null;
+    try {
+      gitObservation = await observeReadonlyGit({ rootPath: root.repositoryRoot, comparisonRef: "HEAD" });
+    } catch {
+      gitObservation = null;
+    }
+    const shape = await boundedRootReality(root.repositoryRoot);
+    const sourceDirectoryCount = shape.sourceMarkers.filter(marker => SOURCE_DIRECTORY_MARKERS.has(marker)).length;
+    const sourceManifestCount = shape.sourceMarkers.filter(marker => SOURCE_MANIFEST_MARKERS.has(marker)).length;
+    const meaningfulSource = sourceDirectoryCount >= 2 || (sourceDirectoryCount >= 1 && sourceManifestCount >= 1);
+    const meaningfulDesign = shape.designMarkers.includes("docs") || shape.designMarkers.includes("design") || shape.designMarkers.includes("product") || (shape.designMarkers.includes("README.md") && meaningfulSource);
+    const branch = gitObservation?.branch.semanticOutputUsable ? gitObservation.branch.stdout.toString("utf8").trim() || null : null;
+    const head = gitObservation?.headBefore.semanticOutputUsable ? gitObservation.headBefore.stdout.toString("utf8").trim() || null : null;
+    const identityStatus = gitObservation?.observationCoherence === "COHERENT" ? "PROVEN" as const : gitObservation ? "PARTIAL" as const : "NOT_PROVEN" as const;
+    const evidenceObservedAt = gitObservation?.observedAt ?? observedAt;
+    const evidence = [
+      {
+        kind: "REPOSITORY_IDENTITY" as const,
+        status: identityStatus,
+        sourceReference: "local.readonly.git.observation",
+        sourceRevision: head,
+        observedAt: evidenceObservedAt,
+        payloadDigest: gitObservation?.statusDigest ?? null,
+        detail: gitObservation ? `Git repository observed with ${gitObservation.cleanliness.toLowerCase()} working tree` : "Git repository observation unavailable",
+      },
+      {
+        kind: "SOURCE_STRUCTURE" as const,
+        status: meaningfulSource ? "PROVEN" as const : "NOT_PROVEN" as const,
+        sourceReference: "local.readonly.root.shape",
+        sourceRevision: head,
+        observedAt,
+        payloadDigest: null,
+        detail: meaningfulSource ? `bounded markers: ${shape.sourceMarkers.slice(0, 16).join(", ")}` : "no bounded meaningful source structure was observed",
+      },
+      {
+        kind: "DESIGN_ARTIFACT" as const,
+        status: meaningfulDesign ? "PROVEN" as const : "NOT_PROVEN" as const,
+        sourceReference: "local.readonly.root.shape",
+        sourceRevision: head,
+        observedAt,
+        payloadDigest: null,
+        detail: meaningfulDesign ? `bounded design markers: ${shape.designMarkers.slice(0, 16).join(", ")}` : "no bounded design artifact signal was observed",
+      },
+      {
+        kind: "PLANLOOP_CONTINUITY" as const,
+        status: "NOT_PROVEN" as const,
+        sourceReference: "local.planloop.continuity",
+        sourceRevision: null,
+        observedAt,
+        payloadDigest: null,
+        detail: "local semantic artifacts do not establish Cloud-authoritative continuity",
+      },
+    ];
+    return resolveProductReality({
+      source: "LOCAL_READONLY_GIT",
+      observedAt,
+      repositoryIdentity: {
+        status: identityStatus,
+        repositoryId: null,
+        remoteIdentity: null,
+        branch,
+        head,
+        cleanliness: gitObservation?.cleanliness ?? "UNKNOWN",
+        provenance: gitObservation ? {
+          sourceReference: "local.readonly.git.observation",
+          sourceRevision: head,
+          observedAt: evidenceObservedAt,
+          payloadDigest: gitObservation.statusDigest ?? null,
+        } : null,
+      },
+      planloopContinuity: "NOT_PROVEN",
+      evidence,
+    });
+  }
+
+  /**
+   * Project only bounded, local design signals.  Root markers can establish
+   * that a mature product has source or design artifacts, but they do not
+   * establish rendered UX, interaction behavior, responsive behavior, or
+   * navigation semantics.  Those claims therefore remain PARTIAL or
+   * NOT_PROVEN until an independent runtime/design observation is supplied.
+   */
+  async existingDesignGuard(productReality?: ProductRealityReadback): Promise<ExistingDesignGuardReadback> {
+    const reality = productReality ?? await this.productReality();
+    const observedAt = reality.observedAt;
+    const root = await this.canonicalRoots();
+    if (!root) {
+      return resolveExistingDesignGuard({
+        product_reality: reality,
+        observed_at: observedAt,
+        evidence: [],
+        invariants: [{
+          id: "design.reality.available",
+          status: "NOT_PROVEN",
+          claim: "Existing design reality is available for this repository.",
+          evidence_domains: ["DESIGN_ARTIFACT"],
+          evidence_refs: [],
+          known_constraints: ["Repository root is unavailable to the readonly provider."],
+          runtime_verification_required: true,
+        }],
+        surfaces: [],
+      });
+    }
+
+    const shape = await boundedRootReality(root.repositoryRoot);
+    const head = reality.repositoryIdentity.head;
+    const sourceObservedAt = reality.repositoryIdentity.provenance?.observedAt ?? observedAt;
+    const sourceRevision = head;
+    const sourceMarkers = shape.sourceMarkers.slice(0, 16);
+    const designMarkers = shape.designMarkers.slice(0, 16);
+    const sourcePresent = sourceMarkers.length > 0;
+    const designArtifactPresent = designMarkers.length > 0;
+    const configurationPresent = shape.sourceMarkers.some(marker => SOURCE_MANIFEST_MARKERS.has(marker));
+
+    const evidence = [
+      {
+        domain: "DESIGN_ARTIFACT" as const,
+        status: designArtifactPresent ? "PARTIAL" as const : "NOT_PROVEN" as const,
+        source_reference: "local.design.artifact-markers",
+        source_revision: sourceRevision,
+        observed_at: observedAt,
+        payload_digest: null,
+        detail: designArtifactPresent
+          ? `bounded root markers observed: ${designMarkers.join(", ")}`
+          : "no bounded design artifact marker was observed",
+      },
+      {
+        domain: "SOURCE_IMPLEMENTATION" as const,
+        status: sourcePresent ? "PARTIAL" as const : "NOT_PROVEN" as const,
+        source_reference: "local.design.source-markers",
+        source_revision: sourceRevision,
+        observed_at: sourceObservedAt,
+        payload_digest: reality.repositoryIdentity.provenance?.payloadDigest ?? null,
+        detail: sourcePresent
+          ? `bounded source markers observed: ${sourceMarkers.join(", ")}; source shape does not prove rendered UX`
+          : "no bounded source marker was observed",
+      },
+      {
+        domain: "RUNTIME_SURFACE" as const,
+        status: "NOT_PROVEN" as const,
+        source_reference: "local.design.runtime-surface",
+        source_revision: sourceRevision,
+        observed_at: observedAt,
+        payload_digest: null,
+        detail: "No rendered runtime surface was inspected by the readonly MCP provider",
+      },
+      {
+        domain: "PRODUCT_CONFIGURATION" as const,
+        status: configurationPresent ? "PARTIAL" as const : "NOT_PROVEN" as const,
+        source_reference: "local.design.product-configuration",
+        source_revision: sourceRevision,
+        observed_at: observedAt,
+        payload_digest: null,
+        detail: configurationPresent
+          ? "A bounded source manifest marker was observed; visual configuration remains unverified"
+          : "no bounded product configuration marker was observed",
+      },
+      {
+        domain: "RESPONSIVE_BEHAVIOR" as const,
+        status: "NOT_PROVEN" as const,
+        source_reference: "local.design.responsive-behavior",
+        source_revision: sourceRevision,
+        observed_at: observedAt,
+        payload_digest: null,
+        detail: "Responsive behavior requires runtime or design artifact verification",
+      },
+      {
+        domain: "INTERACTION_PATTERN" as const,
+        status: "NOT_PROVEN" as const,
+        source_reference: "local.design.interaction-pattern",
+        source_revision: sourceRevision,
+        observed_at: observedAt,
+        payload_digest: null,
+        detail: "Interaction patterns were not inferred from names or source markers",
+      },
+      {
+        domain: "NAVIGATION_INFORMATION_ARCHITECTURE" as const,
+        status: "NOT_PROVEN" as const,
+        source_reference: "local.design.navigation-ia",
+        source_revision: sourceRevision,
+        observed_at: observedAt,
+        payload_digest: null,
+        detail: "Navigation and information architecture require explicit evidence",
+      },
+      {
+        domain: "DESIGN_SYSTEM_OR_COMPONENT_PATTERN" as const,
+        status: "NOT_PROVEN" as const,
+        source_reference: "local.design.component-pattern",
+        source_revision: sourceRevision,
+        observed_at: observedAt,
+        payload_digest: null,
+        detail: "Component naming alone does not prove a design-system pattern",
+      },
+    ];
+
+    const invariants = [
+      {
+        id: "design.source_surface.present",
+        status: sourcePresent ? "PARTIAL" as const : "NOT_PROVEN" as const,
+        claim: "A bounded source surface exists for an existing product.",
+        evidence_domains: ["SOURCE_IMPLEMENTATION"] as const,
+        evidence_refs: ["local.design.source-markers"],
+        known_constraints: ["Source structure does not prove the current rendered design or interaction behavior."],
+        runtime_verification_required: false,
+      },
+      {
+        id: "design.artifact.signal.present",
+        status: designArtifactPresent ? "PARTIAL" as const : "NOT_PROVEN" as const,
+        claim: "A bounded design-artifact signal exists for an existing product.",
+        evidence_domains: ["DESIGN_ARTIFACT"] as const,
+        evidence_refs: ["local.design.artifact-markers"],
+        known_constraints: ["Marker presence does not prove that the artifact is current or complete."],
+        runtime_verification_required: true,
+      },
+      {
+        id: "design.runtime_visual_behavior.verified",
+        status: "NOT_PROVEN" as const,
+        claim: "Rendered visual, responsive, and interaction behavior is verified.",
+        evidence_domains: ["RUNTIME_SURFACE", "RESPONSIVE_BEHAVIOR", "INTERACTION_PATTERN"] as const,
+        evidence_refs: [
+          "local.design.runtime-surface",
+          "local.design.responsive-behavior",
+          "local.design.interaction-pattern",
+        ],
+        known_constraints: ["No runtime surface was available to this readonly projection."],
+        runtime_verification_required: true,
+      },
+    ];
+
+    const surfaces: Array<{
+      surface_identity: string;
+      evidence_status: "PARTIAL";
+      evidence_sources: string[];
+      known_constraints: string[];
+      runtime_verification_required: boolean;
+    }> = [];
+    if (await isDirectory(path.join(root.repositoryRoot, "components", "planloop-mcp"))) {
+      surfaces.push({
+        surface_identity: "PlanLoopMCP",
+        evidence_status: "PARTIAL",
+        evidence_sources: ["local.design.source-markers", "local.design.runtime-surface"],
+        known_constraints: ["MCP source/console surface is observed; rendered UX and interaction behavior are not verified."],
+        runtime_verification_required: true,
+      });
+    }
+    if (await isDirectory(path.join(root.repositoryRoot, "apps", "desktop-macos", "Sources", "PlanLoopDesktop"))) {
+      surfaces.push({
+        surface_identity: "PlanLoopDesktop",
+        evidence_status: "PARTIAL",
+        evidence_sources: ["local.design.source-markers", "local.design.runtime-surface"],
+        known_constraints: ["Desktop source surface is observed; runtime rendering and responsive behavior are not verified."],
+        runtime_verification_required: true,
+      });
+    }
+
+    return resolveExistingDesignGuard({
+      product_reality: reality,
+      observed_at: observedAt,
+      evidence,
+      invariants,
+      surfaces,
+    });
   }
 
   async runsList(limit = this.maxItems): Promise<{ runs: RunSummaryProjection[]; truncated: boolean }> {
