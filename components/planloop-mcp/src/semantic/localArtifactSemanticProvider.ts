@@ -9,6 +9,8 @@ import {
   getPmOperatingContract,
   pmOperatingContractDigest,
   type PmOperatingContract,
+  resolveProductReality,
+  type ProductRealityReadback,
 } from "@planloop/shared-contracts";
 import { observeReadonlyGit } from "../orchestrator/readonlyGitObservation.js";
 import { projectReadonlyGitSnapshot } from "../orchestrator/readonlyGitMarkdownProjection.js";
@@ -53,6 +55,8 @@ export interface SemanticProviderContext {
     readonly_consult_tools: typeof ENGINEERING_READONLY_CONSULT_TOOLS;
     execution_allowed_before_ready: false;
   };
+  /** Read-only product/source reality; never an authority or Goal decision. */
+  product_reality: ProductRealityReadback;
 }
 
 export interface RunSummaryProjection {
@@ -246,6 +250,40 @@ async function isDirectory(filePath: string): Promise<boolean> {
   }
 }
 
+const SOURCE_MANIFEST_MARKERS = new Set([
+  "package.json", "pyproject.toml", "Cargo.toml", "go.mod", "composer.json",
+  "pom.xml", "build.gradle", "Package.swift", "pubspec.yaml", "mix.exs",
+]);
+const SOURCE_DIRECTORY_MARKERS = new Set([
+  "src", "app", "apps", "packages", "lib", "cmd", "server", "client",
+  "backend", "frontend", "web", "ios", "android", "components",
+]);
+const DESIGN_MARKERS = new Set(["docs", "design", "product", "spec", "specs", "README.md"]);
+
+/**
+ * Inspect only bounded root-level names.  This deliberately avoids reading
+ * source contents, recursively walking the tree, or treating an empty root
+ * as greenfield proof.
+ */
+async function boundedRootReality(root: string): Promise<{ sourceMarkers: string[]; designMarkers: string[] }> {
+  let handle: Awaited<ReturnType<typeof fs.opendir>> | undefined;
+  try {
+    handle = await fs.opendir(root);
+    const entries: string[] = [];
+    for await (const entry of handle) {
+      if (entries.length >= 128) break;
+      if (/^[^\u0000-\u001f\u007f]{1,256}$/u.test(entry.name)) entries.push(entry.name);
+    }
+    const sourceMarkers = entries.filter(name => SOURCE_MANIFEST_MARKERS.has(name) || SOURCE_DIRECTORY_MARKERS.has(name)).sort();
+    const designMarkers = entries.filter(name => DESIGN_MARKERS.has(name)).sort();
+    return { sourceMarkers, designMarkers };
+  } catch {
+    return { sourceMarkers: [], designMarkers: [] };
+  } finally {
+    await handle?.close().catch(() => undefined);
+  }
+}
+
 async function directoryNames(directory: string | null, maxItems: number): Promise<string[]> {
   if (!directory) return [];
   let handle: Awaited<ReturnType<typeof fs.opendir>> | undefined;
@@ -380,6 +418,7 @@ export class LocalArtifactSemanticProvider {
   }
 
   async context(): Promise<SemanticProviderContext> {
+    const productReality = await this.productReality();
     return {
       provider: "LocalArtifactSemanticProvider",
       source: "local_artifact_only",
@@ -398,7 +437,117 @@ export class LocalArtifactSemanticProvider {
         readonly_consult_tools: ENGINEERING_READONLY_CONSULT_TOOLS,
         execution_allowed_before_ready: false,
       },
+      product_reality: productReality,
     };
+  }
+
+  /**
+   * Resolve product reality from the existing readonly Git observation and a
+   * bounded root-level source/design shape.  Missing PlanLoop artifacts are
+   * intentionally represented as NOT_PROVEN; they can never prove greenfield.
+   */
+  async productReality(): Promise<ProductRealityReadback> {
+    const observedAt = new Date().toISOString();
+    const root = await this.canonicalRoots();
+    if (!root) {
+      return resolveProductReality({
+        source: "LOCAL_READONLY_GIT",
+        observedAt,
+        repositoryIdentity: {
+          status: "NOT_PROVEN",
+          repositoryId: null,
+          remoteIdentity: null,
+          branch: null,
+          head: null,
+          cleanliness: "UNKNOWN",
+          provenance: null,
+        },
+        planloopContinuity: "NOT_PROVEN",
+        evidence: [{
+          kind: "REPOSITORY_IDENTITY",
+          status: "NOT_PROVEN",
+          sourceReference: "local.readonly.repository",
+          sourceRevision: null,
+          observedAt,
+          payloadDigest: null,
+          detail: "repository root is unavailable",
+        }],
+      });
+    }
+
+    let gitObservation: Awaited<ReturnType<typeof observeReadonlyGit>> | null = null;
+    try {
+      gitObservation = await observeReadonlyGit({ rootPath: root.repositoryRoot, comparisonRef: "HEAD" });
+    } catch {
+      gitObservation = null;
+    }
+    const shape = await boundedRootReality(root.repositoryRoot);
+    const sourceDirectoryCount = shape.sourceMarkers.filter(marker => SOURCE_DIRECTORY_MARKERS.has(marker)).length;
+    const sourceManifestCount = shape.sourceMarkers.filter(marker => SOURCE_MANIFEST_MARKERS.has(marker)).length;
+    const meaningfulSource = sourceDirectoryCount >= 2 || (sourceDirectoryCount >= 1 && sourceManifestCount >= 1);
+    const meaningfulDesign = shape.designMarkers.includes("docs") || shape.designMarkers.includes("design") || shape.designMarkers.includes("product") || (shape.designMarkers.includes("README.md") && meaningfulSource);
+    const branch = gitObservation?.branch.semanticOutputUsable ? gitObservation.branch.stdout.toString("utf8").trim() || null : null;
+    const head = gitObservation?.headBefore.semanticOutputUsable ? gitObservation.headBefore.stdout.toString("utf8").trim() || null : null;
+    const identityStatus = gitObservation?.observationCoherence === "COHERENT" ? "PROVEN" as const : gitObservation ? "PARTIAL" as const : "NOT_PROVEN" as const;
+    const evidenceObservedAt = gitObservation?.observedAt ?? observedAt;
+    const evidence = [
+      {
+        kind: "REPOSITORY_IDENTITY" as const,
+        status: identityStatus,
+        sourceReference: "local.readonly.git.observation",
+        sourceRevision: head,
+        observedAt: evidenceObservedAt,
+        payloadDigest: gitObservation?.statusDigest ?? null,
+        detail: gitObservation ? `Git repository observed with ${gitObservation.cleanliness.toLowerCase()} working tree` : "Git repository observation unavailable",
+      },
+      {
+        kind: "SOURCE_STRUCTURE" as const,
+        status: meaningfulSource ? "PROVEN" as const : "NOT_PROVEN" as const,
+        sourceReference: "local.readonly.root.shape",
+        sourceRevision: head,
+        observedAt,
+        payloadDigest: null,
+        detail: meaningfulSource ? `bounded markers: ${shape.sourceMarkers.slice(0, 16).join(", ")}` : "no bounded meaningful source structure was observed",
+      },
+      {
+        kind: "DESIGN_ARTIFACT" as const,
+        status: meaningfulDesign ? "PROVEN" as const : "NOT_PROVEN" as const,
+        sourceReference: "local.readonly.root.shape",
+        sourceRevision: head,
+        observedAt,
+        payloadDigest: null,
+        detail: meaningfulDesign ? `bounded design markers: ${shape.designMarkers.slice(0, 16).join(", ")}` : "no bounded design artifact signal was observed",
+      },
+      {
+        kind: "PLANLOOP_CONTINUITY" as const,
+        status: "NOT_PROVEN" as const,
+        sourceReference: "local.planloop.continuity",
+        sourceRevision: null,
+        observedAt,
+        payloadDigest: null,
+        detail: "local semantic artifacts do not establish Cloud-authoritative continuity",
+      },
+    ];
+    return resolveProductReality({
+      source: "LOCAL_READONLY_GIT",
+      observedAt,
+      repositoryIdentity: {
+        status: identityStatus,
+        repositoryId: null,
+        remoteIdentity: null,
+        branch,
+        head,
+        cleanliness: gitObservation?.cleanliness ?? "UNKNOWN",
+        provenance: gitObservation ? {
+          sourceReference: "local.readonly.git.observation",
+          sourceRevision: head,
+          observedAt: evidenceObservedAt,
+          payloadDigest: gitObservation.statusDigest ?? null,
+        } : null,
+      },
+      planloopContinuity: "NOT_PROVEN",
+      evidence,
+    });
   }
 
   async runsList(limit = this.maxItems): Promise<{ runs: RunSummaryProjection[]; truncated: boolean }> {

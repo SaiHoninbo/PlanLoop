@@ -113,6 +113,82 @@ test("LocalArtifactSemanticProvider uses its explicit artifact root", async () =
   });
 });
 
+test("semantic context resolves existing product reality without PlanLoop continuity", async () => {
+  await withTempRoot(async repositoryRoot => {
+    const componentRoot = await createPlanloopComponentFixture(repositoryRoot);
+    await fs.writeFile(path.join(repositoryRoot, "README.md"), "# Mature product\n", "utf8");
+    await fs.mkdir(path.join(repositoryRoot, "src"), { recursive: true });
+    git(repositoryRoot, ["init", "-q"]);
+    git(repositoryRoot, ["add", "."]);
+    git(repositoryRoot, ["-c", "user.name=PlanLoop Test", "-c", "user.email=test@example.com", "commit", "-qm", "fixture"]);
+
+    const provider = new LocalArtifactSemanticProvider({ artifactRoot: componentRoot, repositoryRoot, rootLabel: "PLANLOOP" });
+    const reality = await provider.productReality();
+    assert.equal(reality.result, "EXISTING_PRODUCT");
+    assert.equal(reality.nextCapability, "EXISTING_DESIGN_GUARD");
+    assert.equal(reality.planloopContinuity, "NOT_PROVEN");
+    assert.equal(reality.authoritySummary.executionAuthorized, false);
+    assert.equal((await provider.context()).product_reality.result, "EXISTING_PRODUCT");
+  });
+});
+
+test("planloop_context_get exposes the Product Reality projection at the MCP HTTP surface", async () => {
+  await withTempRoot(async repositoryRoot => {
+    const componentRoot = await createPlanloopComponentFixture(repositoryRoot);
+    await fs.mkdir(path.join(repositoryRoot, "src"), { recursive: true });
+    await fs.writeFile(path.join(repositoryRoot, "README.md"), "# Mature product\n", "utf8");
+    git(repositoryRoot, ["init", "-q"]);
+    git(repositoryRoot, ["add", "."]);
+    git(repositoryRoot, ["-c", "user.name=PlanLoop Test", "-c", "user.email=test@example.com", "commit", "-qm", "fixture"]);
+
+    const config = parseConfig(["--root-map", `planloop=${repositoryRoot}`, "--port", "18887"]);
+    const context = await createPolicyContext(config);
+    const app = createReadonlyApp(context);
+    const server = await new Promise<http.Server>((resolve, reject) => {
+      const candidate = app.listen(0, "127.0.0.1", () => resolve(candidate));
+      candidate.once("error", reject);
+    });
+    try {
+      const address = server.address();
+      assert.ok(address && typeof address === "object");
+      const response = await fetch(`http://127.0.0.1:${address.port}/mcp`, {
+        method: "POST",
+        headers: { accept: "application/json, text/event-stream", "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "planloop_context_get", arguments: {} } }),
+      });
+      assert.equal(response.status, 200);
+      const line = (await response.text()).split(/\r?\n/).find(value => value.startsWith("data:"));
+      assert.ok(line);
+      const payload = JSON.parse(line.slice("data:".length).trim()) as { result?: { structuredContent?: { data?: { product_reality?: Record<string, unknown> }; errors?: unknown[] } } };
+      const envelope = payload.result?.structuredContent;
+      assert.deepEqual(envelope?.errors, []);
+      const productReality = envelope?.data?.product_reality;
+      assert.ok(productReality);
+      assert.equal(productReality.kind, "planloop.product-reality-resolution");
+      assert.equal(productReality.authority, "READONLY_PROJECTION");
+      assert.equal(productReality.source, "LOCAL_READONLY_GIT");
+      assert.equal(productReality.result, "EXISTING_PRODUCT");
+      assert.equal(productReality.nextCapability, "EXISTING_DESIGN_GUARD");
+      assert.equal(productReality.planloopContinuity, "NOT_PROVEN");
+      assert.equal((productReality.authoritySummary as { executionAuthorized?: boolean }).executionAuthorized, false);
+      assert.equal((productReality.repositoryIdentity as { status?: string }).status, "PROVEN");
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  });
+});
+
+test("semantic product reality fails closed for an empty repository", async () => {
+  await withTempRoot(async repositoryRoot => {
+    git(repositoryRoot, ["init", "-q"]);
+    const provider = new LocalArtifactSemanticProvider({ artifactRoot: repositoryRoot, repositoryRoot, rootLabel: "EMPTY" });
+    const reality = await provider.productReality();
+    assert.equal(reality.result, "PRODUCT_REALITY_NOT_PROVEN");
+    assert.equal(reality.nextCapability, "BOUNDED_PRODUCT_REALITY_DISCOVERY");
+    assert.equal(reality.authoritySummary.goalCreated, false);
+  });
+});
+
 test("semantic provider separates component artifacts from the monorepo Git root", async () => {
   await withTempRoot(async repositoryRoot => {
     const componentRoot = await createPlanloopComponentFixture(repositoryRoot);
