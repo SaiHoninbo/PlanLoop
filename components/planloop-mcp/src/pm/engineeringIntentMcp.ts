@@ -11,6 +11,7 @@ import { buildPmIntentWwwAuthenticate } from "./engineeringIntentOAuth.js";
 export const PM_INTENT_MCP_PATH = "/pm/mcp";
 export const ENGINEERING_INTENT_TOOL_NAMES = [
   "planloop_pm_context_get",
+  "planloop_fresh_session_work_context_get",
   "planloop_engineering_intent_create",
   "planloop_engineering_intent_revision_append",
   "planloop_engineering_work_status_get",
@@ -71,6 +72,7 @@ const uuid = z.string().uuid();
 const intentId = z.string().trim().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u);
 const digest = z.string().regex(/^[a-f0-9]{64}$/iu);
 const contextGetInput = z.object({ intentId, workspaceId: uuid }).strict();
+const freshSessionWorkContextInput = z.object({ workspaceId: uuid.optional(), repositoryId: uuid.optional(), projectRef: intentId.optional() }).strict();
 const createInput = z.object({ organizationId: uuid, workspaceId: uuid, payload: z.unknown(), payloadDigest: digest }).strict();
 const appendInput = z.object({ intentId, organizationId: uuid, workspaceId: uuid, expectedCurrentRevision: z.number().int().positive(), payload: z.unknown(), payloadDigest: digest }).strict();
 const output = z.object({ pm_context: z.unknown() }).strict();
@@ -134,6 +136,19 @@ export function registerEngineeringIntentTools(server: McpServer, context: Engin
     try {
       const bootstrap = await requireClient(context).readBootstrap(context.bearer, intentId, workspaceId);
       return { structuredContent: bootstrap as unknown as Record<string, unknown>, content: [{ type: "text", text: "Cloud-authoritative PM context read." }] };
+    } catch (error) {
+      return safeErrorResponse(error, context);
+    }
+  });
+
+  server.registerTool("planloop_fresh_session_work_context_get", {
+    description: "Resolve bounded Cloud Workspace, Repo, and Engineering Intent candidates for a newly opened PM session without requiring an existing Intent or ControlSession. Read-only; it never creates authority, rebinds a session, or authorizes execution.",
+    inputSchema: freshSessionWorkContextInput,
+    ...metadata(true, true, context.oauthScopes),
+  }, async ({ workspaceId, repositoryId, projectRef }) => {
+    try {
+      const readback = await requireClient(context).readFreshSessionWorkContext(context.bearer, { workspaceId, repositoryId, projectRef });
+      return { structuredContent: readback as unknown as Record<string, unknown>, content: [{ type: "text", text: "Cloud fresh-session work context read." }] };
     } catch (error) {
       return safeErrorResponse(error, context);
     }

@@ -152,7 +152,7 @@ test("PM MCP advertises authoritative reads and two OAuth write tools with match
     for (const tool of tools) {
       assert.deepEqual(tool.securitySchemes, expectedSchemes);
       assert.deepEqual((tool._meta as Record<string, unknown> | undefined)?.securitySchemes, expectedSchemes);
-      if (tool.name !== "planloop_pm_context_get" && tool.name !== "planloop_engineering_work_status_get") {
+      if (tool.name !== "planloop_pm_context_get" && tool.name !== "planloop_fresh_session_work_context_get" && tool.name !== "planloop_engineering_work_status_get") {
         assert.deepEqual(tool.annotations, { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false });
       }
     }

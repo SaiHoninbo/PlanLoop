@@ -1,5 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { createFreshSessionWorkContextReadback, engineeringEvidenceApplicabilityDigest, engineeringReconciliationDigest } from "@planloop/shared-contracts";
 import { HttpControlPlaneClient } from "../src/controlPlaneClient.js";
 import { ControlledAuthorityError } from "../src/controlledAuthority.js";
 
@@ -82,6 +84,17 @@ const authoritativeGoalReadback = {
     contractDigest: "a".repeat(64),
     contractSchemaVersion: 1,
   },
+  providerThread: {
+    providerGoalId: "codex-goal-1",
+    providerThreadId: "provider-thread-1",
+    reusable: true,
+    executionState: "ACTIVE_ATTESTED",
+    objective: "Validate handoff",
+    observedAt: "2026-09-03T08:00:00.000Z",
+    expiresAt: "2026-09-03T08:10:00.000Z",
+    terminalDisposition: null,
+    terminalAt: null,
+  },
   binding: {
     bindingId: "55555555-5555-4555-8555-555555555555",
     workspaceId: "22222222-2222-4222-8222-222222222222",
@@ -127,6 +140,7 @@ test("HttpControlPlaneClient reads a request-scoped authoritative Goal binding",
   );
   assert.equal(result.authority, "CLOUD_AUTHORITATIVE");
   assert.equal(result.binding.sessionId, "77777777-7777-4777-8777-777777777777");
+  assert.equal(result.providerThread?.providerThreadId, "provider-thread-1");
   assert.equal(seenUrl, "https://cloud.example/v1/control-capabilities/goal-repo-bindings/current/77777777-7777-4777-8777-777777777777");
   assert.deepEqual(seenInit?.headers, {
     authorization: "Bearer capability-token-1234567890",
@@ -134,6 +148,138 @@ test("HttpControlPlaneClient reads a request-scoped authoritative Goal binding",
   });
   assert.equal(seenInit?.method, "GET");
   assert.equal(seenInit?.redirect, "error");
+});
+
+test("HttpControlPlaneClient reads engineering work status through the existing readonly endpoint", async () => {
+  let seenUrl = "";
+  let seenInit: RequestInit | undefined;
+  const evidence = { applicability: "NOT_PROVEN" as const, reasons: ["DEPENDENCY_METADATA_MISSING"], contentDigest: "" };
+  evidence.contentDigest = engineeringEvidenceApplicabilityDigest(evidence);
+  const reconciliation = { decision: "PM_DECISION_REQUIRED" as const, reasons: ["REQUIRED_FACT_NOT_PROVEN"], contentDigest: "" };
+  reconciliation.contentDigest = engineeringReconciliationDigest(reconciliation);
+  const readback = {
+    contractVersion: 1, authority: "CLOUD_AUTHORITATIVE", source: "CLOUD_CONTROL_PLANE", observedAt: "2026-09-10T00:00:00.000Z", freshness: "PARTIAL",
+    identity: { organizationId: "org-1", workspaceId: "workspace-1", sessionId: "session-1", deviceId: "device-1", membershipId: null, authorityRevision: 3, sessionStatus: "ACTIVE" },
+    goal: { goalId: null, goalRef: "goal-1", goalVersionId: null, goalVersion: null, intentId: "intent-1", intentRevision: 1, intentRevisionId: "intent-revision-1", intentState: "ACTIVE", frozenScopeDigest: null, terminal: null },
+    providerThread: null,
+    repositoryExecutions: [{ goalId: "goal-1", goalRef: "goal-1", goalRepoBindingId: "binding-1", providerGoalId: "provider-goal-1", providerThreadBindingId: "thread-binding-1", providerThreadId: "thread-1", reusable: true, objective: null, executionState: "ACTIVE_ATTESTED", observedAt: "2026-09-10T00:00:00.000Z", expiresAt: "2026-09-10T01:00:00.000Z", terminalDisposition: null, terminalAt: null }],
+    repositoryExecutionCoverage: { completeness: "COMPLETE", returnedCount: 1, truncated: false },
+    repository: { repositoryId: "repo-1", repositoryBindingId: "binding-1", canonicalRemoteIdentity: null, branch: null, inheritedHead: null, inheritedStatusDigest: null, currentBranch: null, currentHead: null, currentStatusDigest: null },
+    writer: { status: "UNPROVEN", writerAuthority: "UNPROVEN", leaseId: null, epoch: null, fencingToken: null, expiresAt: null, reason: "not observed" },
+    authorityRevision: { value: 3, status: "MATCH", reason: "matched" }, runtime: { status: "NOT_PROVEN", reason: "not observed" },
+    localObservationAttestation: { status: "NOT_PROVEN", requestId: null, issuedAt: null, reason: "not observed" }, evidence, evidenceCeiling: { level: "IDENTIFIED_ONLY", reason: "identified" }, reconciliation, provenance: [], executionAuthority: false, automaticContinuation: false,
+  };
+  const { contentDigest: _ignored, ...withoutDigest } = readback;
+  const client = new HttpControlPlaneClient("https://cloud.example", 1000, async (url, init) => {
+    seenUrl = String(url);
+    seenInit = init;
+    return response({ ...readback, contentDigest: createHash("sha256").update(JSON.stringify(withoutDigest)).digest("hex") });
+  });
+
+  const result = await client.getEngineeringWorkStatus!("capability-token-1234567890", {
+    workspaceId: "workspace-1",
+    sessionId: "session-1",
+    intentId: "intent-1",
+    deviceId: "device-1",
+  });
+
+  assert.equal(result.authority, "CLOUD_AUTHORITATIVE");
+  assert.equal((result.repositoryExecutionCoverage as { returnedCount: number }).returnedCount, 1);
+  assert.equal(seenUrl, "https://cloud.example/v1/control-capabilities/engineering-work-status?workspaceId=workspace-1&sessionId=session-1&intentId=intent-1&deviceId=device-1");
+  assert.deepEqual(seenInit?.headers, { authorization: "Bearer capability-token-1234567890" });
+  assert.equal(seenInit?.method, "GET");
+  assert.equal(seenInit?.redirect, "error");
+});
+
+test("HttpControlPlaneClient rejects malformed engineering work status readback", async () => {
+  const client = new HttpControlPlaneClient("https://cloud.example", 1000, async () => response({ contractVersion: 1, authority: "CLOUD_AUTHORITATIVE" }));
+  await assert.rejects(
+    () => client.getEngineeringWorkStatus!("capability-token-1234567890", { workspaceId: "workspace-1", sessionId: "session-1", intentId: "intent-1", deviceId: "device-1" }),
+    (error: unknown) => error instanceof ControlledAuthorityError && error.code === "ENGINEERING_WORK_STATUS_RESPONSE_INVALID",
+  );
+});
+
+test("HttpControlPlaneClient resolves fresh-session work context through the readonly capability endpoint", async () => {
+  let seenUrl = "";
+  let seenInit: RequestInit | undefined;
+  const readback = createFreshSessionWorkContextReadback({
+    kind: "planloop.fresh-session-work-context-resolution",
+    version: 1,
+    authority: "CLOUD_AUTHORITATIVE",
+    source: "CLOUD_CONTROL_PLANE",
+    observedAt: "2026-09-11T00:00:00.000Z",
+    workspaceId: "22222222-2222-4222-8222-222222222222",
+    sessionId: "44444444-4444-4444-8444-444444444444",
+    repositoryId: "55555555-5555-4555-8555-555555555555",
+    projectRef: null,
+    identityClassification: "NONE",
+    workspaceScope: { completeness: "COMPLETE", returnedCount: 1, truncated: false },
+    workspaces: [{
+      workspaceId: "22222222-2222-4222-8222-222222222222",
+      displayName: "Workspace 1",
+      intentScope: { completeness: "COMPLETE", returnedCount: 1, truncated: false },
+      candidates: [{ intentId: "intent-1", revision: 1, state: "INTENT_DRAFT", goalLinked: false, updatedAt: "2026-09-11T00:00:00.000Z" }],
+    }],
+    resolution: "AUTO_BOUND",
+    selected: { workspaceId: "22222222-2222-4222-8222-222222222222", intentId: "intent-1" },
+    workspaceId: "22222222-2222-4222-8222-222222222222",
+    selectedIntentId: "intent-1",
+    executionAuthorized: false,
+  });
+  const client = new HttpControlPlaneClient("https://cloud.example", 1000, async (url, init) => {
+    seenUrl = String(url);
+    seenInit = init;
+    return response(readback);
+  });
+  const result = await client.resolveFreshSessionWorkContext!("capability-token-1234567890", {
+    workspaceId: "22222222-2222-4222-8222-222222222222",
+    sessionId: "44444444-4444-4444-8444-444444444444",
+    deviceId: "55555555-5555-4555-8555-555555555555",
+  });
+  assert.equal(result.resolution, "AUTO_BOUND");
+  assert.equal(result.selectedIntentId, "intent-1");
+  assert.equal(seenUrl, "https://cloud.example/v1/control-capabilities/fresh-session-work-context?workspaceId=22222222-2222-4222-8222-222222222222&sessionId=44444444-4444-4444-8444-444444444444&deviceId=55555555-5555-4555-8555-555555555555");
+  assert.deepEqual(seenInit?.headers, { authorization: "Bearer capability-token-1234567890" });
+  assert.equal(seenInit?.method, "GET");
+  assert.equal(seenInit?.redirect, "error");
+});
+
+test("HttpControlPlaneClient preserves safe fresh-session rejection codes and traces only metadata", async () => {
+  const events: Array<Record<string, unknown>> = [];
+  const channel = {
+    write: (event: Record<string, unknown>) => events.push(event),
+    flush: async () => undefined,
+    close: async () => undefined,
+  };
+  const client = new HttpControlPlaneClient("https://cloud.example", 1000, async () => response({ error: "CAPABILITY_STALE", detail: "private detail" }, 401));
+  await assert.rejects(
+    () => client.resolveFreshSessionWorkContext!("capability-token-1234567890", {
+      workspaceId: "22222222-2222-4222-8222-222222222222",
+      sessionId: "44444444-4444-4444-8444-444444444444",
+    }, { requestId: TRACE_REQUEST_ID, channel }),
+    (error: unknown) => error instanceof ControlledAuthorityError && error.code === "CAPABILITY_STALE" && !error.message.includes("private detail"),
+  );
+  assert.deepEqual(events.map(event => event.stage), ["work-context.resolution.attempted", "work-context.resolution.result"]);
+  assert.equal(events[1]?.error_code, "CAPABILITY_STALE");
+  assert.equal(events[1]?.http_status, 401);
+  assert.doesNotMatch(JSON.stringify(events), /capability-token|private detail/);
+});
+
+test("HttpControlPlaneClient preserves safe engineering-status rejection codes", async () => {
+  const events: Array<Record<string, unknown>> = [];
+  const channel = { write: (event: Record<string, unknown>) => events.push(event), flush: async () => undefined, close: async () => undefined };
+  const client = new HttpControlPlaneClient("https://cloud.example", 1000, async () => response({ error: "SESSION_NOT_FOUND" }, 404));
+  await assert.rejects(
+    () => client.getEngineeringWorkStatus!("capability-token-1234567890", {
+      workspaceId: "workspace-1",
+      sessionId: "session-1",
+      intentId: "intent-1",
+    }, { requestId: TRACE_REQUEST_ID, channel }),
+    (error: unknown) => error instanceof ControlledAuthorityError && error.code === "SESSION_NOT_FOUND",
+  );
+  assert.equal(events[0]?.stage, "engineering.work-status.attempted");
+  assert.equal(events[1]?.stage, "engineering.work-status.result");
+  assert.equal(events[1]?.error_code, "SESSION_NOT_FOUND");
 });
 
 test("HttpControlPlaneClient rejects missing and malformed authoritative Goal readback", async () => {

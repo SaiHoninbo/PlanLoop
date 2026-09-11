@@ -81,6 +81,12 @@ final class DesktopStore: ObservableObject {
     @Published private(set) var mcpCompatibilityState: MCPCompatibilityState = .unknown
     @Published private(set) var productReadiness: DesktopProductReadinessSnapshot = .empty
     @Published private(set) var engineeringWorkStatus: EngineeringWorkStatusReadback = .empty
+    /// Presentation-only handoff projection. It never grants execution
+    /// authority and remains explicit when Chat/Turn data is unavailable.
+    @Published private(set) var engineeringHandoff: EngineeringHandoffSnapshot = .empty
+    /// Candidate-only fresh-session readback. It remains idle until the user
+    /// explicitly asks Desktop to resolve the current Workspace/Repo/Intent scope.
+    @Published private(set) var freshSessionWorkContextDiscovery: FreshSessionWorkContextDiscoveryState = .initial
     @Published private(set) var pendingGenesisAdmission: PendingGenesisAdmission? = nil
     @Published var notice: String = ""
 
@@ -95,6 +101,7 @@ final class DesktopStore: ObservableObject {
     let onboardingReceiptStore: ChatGPTOnboardingReceiptStore
     private(set) var onboardingReceipt: ChatGPTOnboardingReceipt?
     private var readinessCancellables = Set<AnyCancellable>()
+    private var freshSessionDiscoveryTask: Task<Void, Never>?
     private let genesisDeepLinkReceiver = GenesisAdmissionDeepLinkReceiver()
     private var managedEndpointIdentity: String?
 
@@ -713,6 +720,10 @@ final class DesktopStore: ObservableObject {
                 authority: authority,
                 repositoryObservation: nil,
             )
+            engineeringHandoff = EngineeringHandoffSnapshot.from(
+                readback: engineeringWorkStatus,
+                observedAt: Date(),
+            )
             refreshAuthoritativeEngineeringWorkStatus(localObservation: nil)
             return
         }
@@ -752,6 +763,11 @@ final class DesktopStore: ObservableObject {
                 authority: authority,
                 repositoryObservation: observation,
             )
+            engineeringHandoff = EngineeringHandoffSnapshot.from(
+                readback: engineeringWorkStatus,
+                observedAt: Date(),
+                repositoryAlias: freshRoot.alias,
+            )
             refreshAuthoritativeEngineeringWorkStatus(localObservation: observation)
         } catch {
             engineeringWorkStatus = EngineeringWorkStatusReadbackResolver.resolve(
@@ -767,7 +783,77 @@ final class DesktopStore: ObservableObject {
                     reason: "本次唯讀 Repo readback 失敗：\(error.localizedDescription)",
                 ),
             )
+            engineeringHandoff = EngineeringHandoffSnapshot.from(
+                readback: engineeringWorkStatus,
+                observedAt: Date(),
+                repositoryAlias: configuredRoot.alias,
+            )
             refreshAuthoritativeEngineeringWorkStatus(localObservation: nil)
+        }
+    }
+
+    /// Resolve a fresh-session work context through the existing lifecycle
+    /// owner. This is an explicit, read-only user action: it never guesses an
+    /// Intent, creates a ControlSession, rebinds a provider thread, or grants
+    /// execution authority.
+    func resolveFreshSessionWorkContext(
+        workspaceId: String? = nil,
+        repositoryId: String? = nil,
+        projectRef: String? = nil,
+    ) {
+        guard freshSessionDiscoveryTask == nil else { return }
+        freshSessionWorkContextDiscovery = .loading
+        let lifecycle = identityLifecycleService
+        freshSessionDiscoveryTask = Task { @MainActor [weak self] in
+            defer { self?.freshSessionDiscoveryTask = nil }
+            do {
+                let readback = try await lifecycle.fetchFreshSessionWorkContext(
+                    workspaceId: workspaceId,
+                    repositoryId: repositoryId,
+                    projectRef: projectRef,
+                )
+                guard let self else { return }
+                self.freshSessionWorkContextDiscovery = .loaded(readback)
+                self.notice = self.freshSessionDiscoveryNotice(for: readback)
+            } catch is CancellationError {
+                self?.freshSessionWorkContextDiscovery = .idle
+            } catch {
+                guard let self else { return }
+                // Do not retain a failed response as if it were a candidate
+                // readback. The localized error contains no credential data.
+                self.freshSessionWorkContextDiscovery = .unavailable(error.localizedDescription)
+                self.notice = "Fresh-session work context 已 fail closed：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    func clearFreshSessionWorkContextDiscovery() {
+        freshSessionDiscoveryTask?.cancel()
+        freshSessionDiscoveryTask = nil
+        freshSessionWorkContextDiscovery = .idle
+    }
+
+    private func freshSessionDiscoveryNotice(
+        for readback: FreshSessionWorkContextDiscoveryCloudReadback,
+    ) -> String {
+        if readback.workspaceResolution == "AMBIGUOUS_WORKSPACES" {
+            return "找到多個 Workspace；請在唯讀候選中明確選取。"
+        }
+        if readback.repositoryResolution == "AMBIGUOUS_REPOSITORIES" {
+            return "找到多個 Repo；請在唯讀候選中明確選取。"
+        }
+        if readback.repositoryResolution == "REPOSITORY_SELECTION_UNRESOLVED" {
+            return "Repo 工作上下文尚未確定；不會猜測或查詢未綁定的 Intent。"
+        }
+        switch readback.intentResolution {
+        case "AUTO_BOUND_SINGLE_INTENT":
+            return "已找到唯一可用 Intent；尚未自動綁定或授權執行。"
+        case "FIRST_USE_ZERO_INTENT":
+            return "目前 Workspace 沒有可用 Intent；需要明確建立流程。"
+        case "AMBIGUOUS_INTENTS":
+            return "找到多個 Intent；尚未自動選擇，請先明確選取工作上下文。"
+        default:
+            return "Fresh-session work context 已取得；目前仍維持唯讀、未授權狀態。"
         }
     }
 
@@ -789,6 +875,15 @@ final class DesktopStore: ObservableObject {
                 self.engineeringWorkStatus = EngineeringWorkStatusReadbackResolver.resolve(
                     authoritative: authoritative,
                     localObservation: localObservation,
+                )
+                let observedAtFormatter = ISO8601DateFormatter()
+                observedAtFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+                let observedAt = observedAtFormatter.date(from: authoritative.observedAt)
+                self.engineeringHandoff = EngineeringHandoffSnapshot.from(
+                    readback: self.engineeringWorkStatus,
+                    observedAt: observedAt,
+                    authoritativeGoal: authoritative.goal.goalRef ?? authoritative.goal.goalId,
+                    repositoryAlias: localObservation?.root.alias ?? authoritative.repository.repositoryId,
                 )
             } catch {
                 // Cloud unavailable or not yet active: retain the bounded
@@ -845,6 +940,7 @@ final class DesktopStore: ObservableObject {
     }
 
     private func applyIdentityAuthority(_ authority: DesktopIdentityAuthority?) {
+        clearFreshSessionWorkContextDiscovery()
         authorityBrokerService.stop()
         if let authority {
             configuration.enrolledDeviceId = authority.deviceId

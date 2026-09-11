@@ -234,6 +234,7 @@ enum DesktopIdentityLifecycleError: LocalizedError, Equatable {
     case genesisAdmissionUnavailable
     case repositoryBindingUnavailable
     case authoritativeReadbackUnavailable
+    case freshSessionDiscoveryUnavailable
 
     var errorDescription: String? {
         switch self {
@@ -250,6 +251,7 @@ enum DesktopIdentityLifecycleError: LocalizedError, Equatable {
         case .genesisAdmissionUnavailable: return "目前 Cloud client 未提供明確的 zero-to-one Genesis admission operation"
         case .repositoryBindingUnavailable: return "目前 Cloud client 未提供明確的 repository binding operation"
         case .authoritativeReadbackUnavailable: return "目前沒有 active Cloud authority 的工程工作狀態 readback"
+        case .freshSessionDiscoveryUnavailable: return "目前沒有 active OAuth authority 的 fresh-session discovery readback"
         }
     }
 }
@@ -485,6 +487,38 @@ final class DesktopIdentityLifecycleService: ObservableObject {
               readback.identity.workspaceId == configuration.workspaceId,
               readback.identity.membershipId == authority.membershipId || readback.identity.membershipId == nil else {
             throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
+        return readback
+    }
+
+    /// Explicitly reads the bounded fresh-session Workspace/Repo/Intent candidates.
+    /// This method is intentionally not called by `start`, login, heartbeat,
+    /// or `onAuthorityChanged`; the caller must present a user-facing action.
+    /// It never creates an Intent, rebinds a session, or grants execution.
+    func fetchFreshSessionWorkContext(
+        workspaceId: String? = nil,
+        repositoryId: String? = nil,
+        projectRef: String? = nil,
+    ) async throws -> FreshSessionWorkContextDiscoveryCloudReadback {
+        guard let cloud = activeCloud as? any DesktopFreshSessionWorkContextDiscoveryCloudAPI,
+              let credential = activeCredential,
+              credential.isReusable(),
+              let authority = activeAuthority,
+              authority.deviceStatus == "ACTIVE",
+              authority.sessionStatus == "ACTIVE" else {
+            throw DesktopIdentityLifecycleError.freshSessionDiscoveryUnavailable
+        }
+        let readback = try await cloud.fetchFreshSessionWorkContext(
+            accessToken: credential.tokens.accessToken,
+            workspaceId: workspaceId,
+            repositoryId: repositoryId,
+            projectRef: projectRef,
+        )
+        guard readback.executionAuthorized == false,
+              readback.workspaceCandidates.allSatisfy({ $0.organizationId.lowercased() == authority.organizationId.lowercased() }),
+              readback.repositoryCandidates.allSatisfy({ $0.organizationId.lowercased() == authority.organizationId.lowercased() }),
+              (readback.selectedWorkspaceId == nil || readback.repositoryCandidates.allSatisfy({ $0.workspaceId == readback.selectedWorkspaceId })) else {
+            throw DesktopIdentityLifecycleError.responseBindingMismatch
         }
         return readback
     }

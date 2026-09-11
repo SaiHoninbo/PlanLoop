@@ -120,10 +120,10 @@ test("PM Intent write lane is bearer-gated and remains separate from readonly /m
     assert.equal(listed.status, 200);
     const tools = (parseEvents(listed.body)[0]?.result as { tools?: Array<Record<string, unknown>> } | undefined)?.tools ?? [];
     assert.deepEqual(tools.map(tool => tool.name), ENGINEERING_INTENT_TOOL_NAMES);
-    assert.ok(tools.every(tool => !(FROZEN_TOOL_NAMES as readonly string[]).includes(String(tool.name))));
+    assert.ok(tools.every(tool => !(FROZEN_TOOL_NAMES as readonly string[]).includes(String(tool.name)) || tool.name === "planloop_engineering_work_status_get"));
     assert.deepEqual(tools[0]?.annotations, { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
     for (const tool of tools.slice(1)) {
-      if (tool.name === "planloop_engineering_work_status_get") {
+      if (tool.name === "planloop_fresh_session_work_context_get" || tool.name === "planloop_engineering_work_status_get") {
         assert.deepEqual(tool.annotations, { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
       } else {
         assert.deepEqual(tool.annotations, { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false });

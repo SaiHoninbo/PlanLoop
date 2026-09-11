@@ -11,7 +11,7 @@ import {
 } from "@planloop/shared-contracts";
 import { CloudDomainError } from "./errors.js";
 import { readEngineeringIntent, type EngineeringIntentReadback } from "./engineeringIntentService.js";
-import { getAuthoritativeGoalRepoBindingReadback } from "./goalBindingService.js";
+import { getAuthoritativeGoalRepoBindingReadback, getRepositoryExecutionReadback, type RepositoryExecutionCoverage, type RepositoryExecutionReadback } from "./goalBindingService.js";
 import { readWriterLeaseCustody, type WriterLeaseCustodyStore } from "./writerLeaseRecoveryService.js";
 import type { ControlPlaneStore, ControlSessionRecord } from "./controlPlaneService.js";
 import type { DeviceStore } from "./deviceService.js";
@@ -43,6 +43,16 @@ export interface EngineeringWorkStatusRepositoryReality {
   goalWorktreeBinding: "PROVEN" | "PARTIAL" | "NOT_PROVEN" | "STALE" | "MISMATCH";
   localVsTrackingRef: "ALIGNED" | "AHEAD" | "BEHIND" | "DIVERGED" | "NOT_PROVEN";
   localVsLiveRemote: "ALIGNED" | "AHEAD" | "BEHIND" | "DIVERGED" | "NOT_PROVEN";
+}
+
+interface EngineeringWorkStatusLocalObservation {
+  observationId: string | null;
+  observedAt: string | null;
+  source: "DESKTOP_READONLY_OBSERVATION" | "DESKTOP_ATTESTED_OBSERVATION";
+  coherence: ObservationCoherence;
+  worktreeIdentity: WorktreeIdentityStatus;
+  goalWorktreeBinding: "PROVEN" | "PARTIAL" | "NOT_PROVEN";
+  statusDigest: string | null;
 }
 
 export interface EngineeringWorkStatusQuery {
@@ -91,6 +101,19 @@ export interface EngineeringWorkStatusReadback {
     frozenScopeDigest: string | null;
     terminal: boolean | null;
   };
+  providerThread: {
+    providerGoalId: string;
+    providerThreadId: string;
+    reusable: boolean;
+    executionState: "ACTIVE_ATTESTED" | "TERMINAL" | "BOUND_NOT_PROVEN";
+    objective: string | null;
+    observedAt: string | null;
+    expiresAt: string | null;
+    terminalDisposition: string | null;
+    terminalAt: string | null;
+  } | null;
+  repositoryExecutions: RepositoryExecutionReadback[];
+  repositoryExecutionCoverage: RepositoryExecutionCoverage;
   repository: {
     repositoryId: string | null;
     repositoryBindingId: string | null;
@@ -122,6 +145,7 @@ export interface EngineeringWorkStatusReadback {
   };
   localObservationAttestation: EngineeringWorkStatusObservationAttestation;
   repositoryReality: EngineeringWorkStatusRepositoryReality;
+  localObservation: EngineeringWorkStatusLocalObservation;
   evidence: EngineeringEvidenceApplicabilityResult;
   evidenceCeiling: {
     level: "NO_LOCAL_REPO_CLAIM" | "IDENTIFIED_ONLY" | "PARTIAL_REPO_EVIDENCE" | "FRESH_REPO_EVIDENCE" | "VERIFIED_EVIDENCE" | "EXECUTION_EVIDENCE";
@@ -301,6 +325,13 @@ export async function readAuthoritativeEngineeringWorkStatus(
       throw new CloudDomainError("GOAL_INTENT_BINDING_MISMATCH", "the Engineering Intent linked Goal does not match the current Goal repository binding", 409);
     }
   }
+  const repositoryExecutionReadback = binding && dependencies.goalBindingPrisma
+    ? await getRepositoryExecutionReadback(dependencies.goalBindingPrisma, {
+      organizationId: input.organizationId,
+      workspaceId: input.workspaceId,
+      repositoryId: binding.binding.repositoryId,
+    })
+    : { executions: [], coverage: { completeness: "COMPLETE" as const, returnedCount: 0, truncated: false } };
   let custody: WriterLeaseCustodyReadback | null = null;
   if (binding && dependencies.writerLeaseCustody) {
     custody = await readWriterLeaseCustody(dependencies.writerLeaseCustody, {
@@ -317,17 +348,14 @@ export async function readAuthoritativeEngineeringWorkStatus(
   const observationAttestation = await verifyLocalObservation(input, session, dependencies);
   const observationTrusted = observationAttestation.status === "ATTESTED";
   const worktreeIdentity: WorktreeIdentityStatus = observationTrusted && input.worktreeIdentityDigest ? "PROVEN" : "NOT_PROVEN";
-  // A local worktree digest proves the observed checkout's identity, but the
-  // current persisted GoalRepoBinding does not carry a matching physical
-  // worktree identity. Keep the Goal → worktree relationship NOT_PROVEN
-  // rather than inferring it from repository id, branch, or HEAD.
-  const goalWorktreeBinding: EngineeringWorkStatusRepositoryReality["goalWorktreeBinding"] = "NOT_PROVEN";
-  // Observation coherence is an independent property of the signed local
-  // read.  Do not downgrade a coherent snapshot merely because the separate
-  // Goal → worktree binding is not yet persisted/proven; the claim ceiling
-  // combines both facts below.
+  // A local worktree digest alone cannot prove the Goal-bound physical
+  // worktree. Keep this PARTIAL until authoritative custody carries that
+  // comparison; never infer it from repository id, branch, or HEAD.
+  const goalWorktreeBinding: EngineeringWorkStatusRepositoryReality["goalWorktreeBinding"] = binding && observationTrusted
+    ? "PARTIAL"
+    : "NOT_PROVEN";
   const observationCoherence: ObservationCoherence = observationTrusted && input.observationCoherence
-    ? input.observationCoherence
+    ? input.observationCoherence === "COHERENT" ? "PARTIAL" : input.observationCoherence
     : "NOT_PROVEN";
   const repositoryReality: EngineeringWorkStatusRepositoryReality = {
     observationId: observationTrusted ? (input.observationId ?? null) : null,
@@ -338,6 +366,15 @@ export async function readAuthoritativeEngineeringWorkStatus(
     goalWorktreeBinding,
     localVsTrackingRef: "NOT_PROVEN",
     localVsLiveRemote: "NOT_PROVEN",
+  };
+  const localObservation: EngineeringWorkStatusLocalObservation = {
+    observationId: observationTrusted ? (input.observationId ?? null) : null,
+    observedAt: observationTrusted ? (input.observationObservedAt ?? observationAttestation.issuedAt) : null,
+    source: observationTrusted ? "DESKTOP_ATTESTED_OBSERVATION" : "DESKTOP_READONLY_OBSERVATION",
+    coherence: observationCoherence,
+    worktreeIdentity,
+    goalWorktreeBinding,
+    statusDigest: observationTrusted ? currentStatusDigest : null,
   };
   const normalizedInput = { ...input, currentHead: currentHead ?? undefined, currentStatusDigest: currentStatusDigest ?? undefined };
   const freshness = observationTrusted
@@ -407,12 +444,16 @@ export async function readAuthoritativeEngineeringWorkStatus(
     freshness,
     identity: { organizationId: input.organizationId, workspaceId: input.workspaceId, sessionId: session.id, deviceId: session.deviceId, membershipId: session.membershipId, authorityRevision: session.authorityRevision, sessionStatus: session.status },
     goal: { goalId: binding?.goal.goalId ?? null, goalRef: binding?.goal.codexGoalId ?? session.activeGoalRef, goalVersionId: binding?.goalVersion.goalVersionId ?? null, goalVersion: binding?.goalVersion.goalVersion ?? null, intentId: intent.intent.id, intentRevision: intent.intent.revision, intentRevisionId: intent.intent.revisionId, intentState: intent.intent.state, frozenScopeDigest: intent.intent.frozenScopeDigest, terminal: terminalFrom(binding, session) },
+    providerThread: binding?.providerThread ?? null,
+    repositoryExecutions: repositoryExecutionReadback.executions,
+    repositoryExecutionCoverage: repositoryExecutionReadback.coverage,
     repository: { repositoryId: binding?.binding.repositoryId ?? session.repositoryId, repositoryBindingId: binding?.binding.bindingId ?? session.currentGoalRepoBindingId ?? null, canonicalRemoteIdentity: binding?.binding.canonicalRemoteIdentity ?? null, branch: binding?.binding.branch ?? null, inheritedHead: previousHead, inheritedStatusDigest: previousDirtyDigest, currentBranch, currentHead, currentStatusDigest },
     writer,
     authorityRevision: { value: session.authorityRevision, status: authorityStatus, reason: authorityStatus === "MATCH" ? "Control session 與 GoalRepoBinding authority revision 相符。" : "缺少或不一致的 authoritative GoalRepoBinding revision。" },
     runtime: { status: "NOT_PROVEN", reason: "此 readback 不會把 managed runtime presence 推導成 execution capability。" },
     localObservationAttestation: observationAttestation,
     repositoryReality,
+    localObservation,
     evidence,
     evidenceCeiling,
     reconciliation,
@@ -423,6 +464,7 @@ export async function readAuthoritativeEngineeringWorkStatus(
       { field: "repository.currentHead", source: observationTrusted ? "DESKTOP_ATTESTED_OBSERVATION" : "DESKTOP_READONLY_OBSERVATION", observedAt: now },
       { field: "repository.currentStatusDigest", source: observationTrusted ? "DESKTOP_ATTESTED_OBSERVATION" : "DESKTOP_READONLY_OBSERVATION", observedAt: now },
       { field: "repository.reality", source: observationTrusted ? "DESKTOP_ATTESTED_OBSERVATION" : "DESKTOP_READONLY_OBSERVATION", observedAt: now },
+      { field: "repository.localObservation", source: observationTrusted ? "DESKTOP_ATTESTED_OBSERVATION" : "DESKTOP_READONLY_OBSERVATION", observedAt: now },
       { field: "writer", source: custody ? "CLOUD_CONTROL_PLANE" : "DESKTOP_READONLY_OBSERVATION", observedAt: now },
       { field: "evidence", source: "P1_POLICY", observedAt: now },
       { field: "reconciliation", source: "P1_POLICY", observedAt: now },

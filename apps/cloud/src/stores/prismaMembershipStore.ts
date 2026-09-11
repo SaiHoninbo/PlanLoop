@@ -7,6 +7,11 @@ import {
   type OwnerSubjectReadbackPersistence,
   type OwnerSubjectRebindPersistence,
 } from "../ownerSubjectRebindService.js";
+import type {
+  FreshSessionDiscoveryIdentityStatus,
+  FreshSessionDiscoveryRepositoryCandidate,
+  FreshSessionDiscoveryWorkspaceCandidate,
+} from "@planloop/shared-contracts";
 
 export interface MembershipResolution {
   membershipActive: boolean;
@@ -18,6 +23,18 @@ export interface MembershipResolution {
 export interface SubjectIdentityResolution {
   status: import("../subjectIdentity.js").SubjectHashMatchStatus;
   userId: string | null;
+}
+
+export interface FreshSessionWorkspaceResolution {
+  identityResolution: FreshSessionDiscoveryIdentityStatus;
+  userId: string | null;
+  workspaces: readonly FreshSessionDiscoveryWorkspaceCandidate[];
+  truncated: boolean;
+}
+
+export interface FreshSessionRepositoryResolution {
+  repositories: readonly FreshSessionDiscoveryRepositoryCandidate[];
+  truncated: boolean;
 }
 
 export interface MembershipClaimRequest {
@@ -129,6 +146,146 @@ export class PrismaMembershipStore implements OwnerSubjectRebindPersistence, Own
     });
     if (!membership) return { membershipActive: false, role: "", membershipId: null, userId: user.id };
     return { membershipActive: true, role: membership.role, membershipId: membership.id, userId: membership.userId };
+  }
+
+  /**
+   * Read-only discovery for a newly authenticated session. It deliberately
+   * uses the same current/previous subject-hash classification as ordinary
+   * membership checks, but never creates a session, capability, Intent, or
+   * rebind operation.
+   */
+  async resolveFreshSessionWorkspaces(identity: ValidatedCloudIdentity): Promise<FreshSessionWorkspaceResolution> {
+    const currentHash = deriveSubjectHash(identity.normalizedIssuer, identity.subject, this.subjectHashSecret);
+    const previousHash = this.previousSubjectHashSecret ? deriveSubjectHash(identity.normalizedIssuer, identity.subject, this.previousSubjectHashSecret) : undefined;
+    const users = (await this.prisma.user.findMany({
+      where: { subjectHash: { in: previousHash ? [currentHash, previousHash] : [currentHash] } },
+      select: { id: true, subjectHash: true },
+    })).filter((user): user is { id: string; subjectHash: string } => typeof user.subjectHash === "string");
+    const match = classifySubjectHashMatches({ currentHash, previousHash, matches: users });
+    if (match.status === "NONE") return { identityResolution: "NONE", userId: null, workspaces: [], truncated: false };
+    if (match.status === "AMBIGUOUS" || match.status === "SAME_USER_DUAL_MATCH" || !match.userId) {
+      return { identityResolution: match.status, userId: null, workspaces: [], truncated: false };
+    }
+    const rows = await this.prisma.membership.findMany({
+      where: {
+        userId: match.userId,
+        status: MembershipStatus.ACTIVE,
+        workspace: { active: true, organizationId: identity.organizationId, organization: { active: true } },
+      },
+      orderBy: [{ workspaceId: "asc" }, { id: "asc" }],
+      take: 33,
+      select: { id: true, role: true, workspaceId: true, workspace: { select: { organizationId: true, displayName: true, active: true } } },
+    });
+    const workspaceIds = new Set<string>();
+    const workspaces = rows.slice(0, 32).map((row, index) => {
+      if (
+        !row || typeof row.workspaceId !== "string" || workspaceIds.has(row.workspaceId) ||
+        typeof row.id !== "string" || typeof row.role !== "string" || row.role.length < 1 || row.role.length > 64 ||
+        !row.workspace || row.workspace.organizationId !== identity.organizationId || row.workspace.active !== true ||
+        typeof row.workspace.displayName !== "string" || row.workspace.displayName.length < 1 || row.workspace.displayName.length > 256
+      ) {
+        throw new CloudDomainError("FRESH_SESSION_WORKSPACE_CANDIDATE_INVALID", `fresh-session workspace candidate ${index + 1} is invalid`, 503);
+      }
+      workspaceIds.add(row.workspaceId);
+      return {
+        organizationId: row.workspace.organizationId,
+        workspaceId: row.workspaceId,
+        membershipId: row.id,
+        role: row.role,
+        status: "ACTIVE" as const,
+        displayName: row.workspace.displayName,
+      };
+    });
+    return { identityResolution: match.status, userId: match.userId, workspaces, truncated: rows.length > 32 };
+  }
+
+  /**
+   * Read-only repository discovery for a selected workspace in a fresh
+   * session. Repository assignments are membership-scoped, so this repeats
+   * the same current/previous subject-hash resolution used by workspace
+   * discovery and never trusts a caller-provided user or membership id.
+   */
+  async resolveFreshSessionRepositories(identity: ValidatedCloudIdentity, workspaceId: string): Promise<FreshSessionRepositoryResolution> {
+    const currentHash = deriveSubjectHash(identity.normalizedIssuer, identity.subject, this.subjectHashSecret);
+    const previousHash = this.previousSubjectHashSecret ? deriveSubjectHash(identity.normalizedIssuer, identity.subject, this.previousSubjectHashSecret) : undefined;
+    const users = (await this.prisma.user.findMany({
+      where: { subjectHash: { in: previousHash ? [currentHash, previousHash] : [currentHash] } },
+      select: { id: true, subjectHash: true },
+    })).filter((user): user is { id: string; subjectHash: string } => typeof user.subjectHash === "string");
+    const match = classifySubjectHashMatches({ currentHash, previousHash, matches: users });
+    if (match.status === "NONE" || match.status === "AMBIGUOUS" || match.status === "SAME_USER_DUAL_MATCH" || !match.userId) {
+      return { repositories: [], truncated: false };
+    }
+
+    const membership = await this.prisma.membership.findFirst({
+      where: {
+        userId: match.userId,
+        workspaceId,
+        status: MembershipStatus.ACTIVE,
+        workspace: { active: true, organizationId: identity.organizationId, organization: { active: true } },
+      },
+      select: { id: true },
+    });
+    if (!membership) return { repositories: [], truncated: false };
+
+    const db = this.prisma as any;
+    if (!db.membershipRepositoryAssignment?.findMany) {
+      throw new CloudDomainError("FRESH_SESSION_REPOSITORY_RESOLUTION_UNAVAILABLE", "fresh-session repository candidate readback is not configured", 503);
+    }
+    let rows: any[];
+    try {
+      rows = await db.membershipRepositoryAssignment.findMany({
+        where: {
+          organizationId: identity.organizationId,
+          workspaceId,
+          membershipId: membership.id,
+          repository: { status: "ACTIVE" },
+        },
+        orderBy: [{ repositoryId: "asc" }],
+        take: 33,
+        select: {
+          repositoryId: true,
+          repository: {
+            select: {
+              id: true,
+              organizationId: true,
+              workspaceId: true,
+              displayName: true,
+              status: true,
+              repositoryAliases: { where: { kind: "CANONICAL" }, orderBy: [{ normalizedAlias: "asc" }], take: 2, select: { alias: true, normalizedAlias: true } },
+            },
+          },
+        },
+      });
+    } catch {
+      throw new CloudDomainError("FRESH_SESSION_REPOSITORY_RESOLUTION_UNAVAILABLE", "fresh-session repository candidate readback is unavailable", 503);
+    }
+    if (!Array.isArray(rows)) throw new CloudDomainError("FRESH_SESSION_REPOSITORY_RESOLUTION_UNAVAILABLE", "fresh-session repository candidate readback is unavailable", 503);
+
+    const repositories = rows.slice(0, 32).map((row, index) => {
+      const repository = row?.repository;
+      const canonicals = Array.isArray(repository?.repositoryAliases) ? repository.repositoryAliases : [];
+      // A repository identity must have exactly one canonical alias. Never
+      // silently select the first alias when corrupted data exposes two.
+      const canonical = canonicals.length === 1 ? canonicals[0] : null;
+      if (
+        !row || typeof row.repositoryId !== "string" ||
+        !repository || repository.id !== row.repositoryId || repository.organizationId !== identity.organizationId || repository.workspaceId !== workspaceId || repository.status !== "ACTIVE" ||
+        !canonical || typeof canonical.alias !== "string" || typeof canonical.normalizedAlias !== "string" || canonical.alias !== canonical.normalizedAlias ||
+        !/^[a-z0-9][a-z0-9._-]{0,63}$/.test(canonical.normalizedAlias) || typeof repository.displayName !== "string" || repository.displayName.length < 1 || repository.displayName.length > 256
+      ) {
+        throw new CloudDomainError("FRESH_SESSION_REPOSITORY_CANDIDATE_INVALID", `fresh-session repository candidate ${index + 1} is invalid`, 503);
+      }
+      return {
+        organizationId: identity.organizationId,
+        workspaceId,
+        repositoryId: row.repositoryId,
+        canonicalAlias: canonical.normalizedAlias,
+        displayName: repository.displayName,
+        status: "ACTIVE" as const,
+      };
+    });
+    return { repositories, truncated: rows.length > 32 };
   }
 
   /** Read-only actor authority check for the separately governed production adapter. */

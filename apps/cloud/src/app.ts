@@ -37,10 +37,11 @@ import {
 } from "./controlPlaneService.js";
 import { batchDeleteProjectCards, createProject, createProjectCard, listProjectCards, listProjects } from "./projectsService.js";
 import { getGoalVclt } from "./vcltService.js";
-import { appendEngineeringIntentRevision, createEngineeringIntent, linkEngineeringIntentGoal, projectPmBootstrap, readEngineeringIntent, recordEngineeringProposalDecision } from "./engineeringIntentService.js";
+import { appendEngineeringIntentRevision, createEngineeringIntent, linkEngineeringIntentGoal, projectPmBootstrap, readEngineeringIntent, recordEngineeringProposalDecision, resolveFreshSessionWorkContextDiscovery } from "./engineeringIntentService.js";
 import { readAuthoritativeEngineeringWorkStatus } from "./engineeringWorkStatusService.js";
 import { resolveFreshSessionWorkContext } from "./freshSessionWorkContextService.js";
 import type { SubjectHashMatchStatus } from "./subjectIdentity.js";
+import type { FreshSessionRepositoryResolution, FreshSessionWorkspaceResolution } from "./stores/prismaMembershipStore.js";
 import type { PlanLoopAccountAuthService } from "./accountAuthService.js";
 
 const uuid = z.string().uuid();
@@ -175,6 +176,11 @@ const freshSessionWorkContextQuerySchema = z.object({
   sessionId: uuid.optional(),
   repositoryId: uuid.optional(),
   projectRef: z.string().trim().min(1).max(256).regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/u).optional(),
+}).strict();
+const freshSessionDiscoveryQuerySchema = z.object({
+  workspaceId: uuid.optional(),
+  repositoryId: uuid.optional(),
+  projectRef: engineeringIntentIdSchema.optional(),
 }).strict();
 const pmBootstrapQuerySchema = z.object({ intentId: engineeringIntentIdSchema, workspaceId: uuid }).strict();
 const genesisAdmissionSchema = z.object({ operationId: uuid, organizationId: uuid, workspaceId: uuid, repositoryId: uuid, sessionId: uuid, deviceId: uuid, membershipId: uuid, goalId: uuid.optional(), goalVersionId: uuid.optional(), goalVersion: z.number().int().positive().optional(), goalContractDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(), goalContractPayload: z.unknown().optional(), goalContractSchemaVersion: z.number().int().positive().optional(), goalRef: z.string().trim().min(1).max(256).optional(), goalRepoBindingId: uuid.optional(), expectedAuthorityRevision: z.number().int().positive(), canonicalRemoteIdentity: z.string().trim().min(1).max(2048), branch: z.string().trim().min(1).max(255), inheritedHead: z.string().trim().min(1).max(256), inheritedStatusDigest: z.string().regex(/^[a-f0-9]{64}$/), providerGoalId: z.string().trim().min(1).max(256).optional(), providerThreadId: z.string().trim().min(1).max(512).optional(), providerThreadBindingId: uuid.optional(), providerAttestationId: uuid.optional(), providerEvidenceDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(), deviceRepositoryLocationId: uuid, deviceRepositoryLocationRevision: z.number().int().positive(), deviceRepositoryPathDigest: z.string().regex(/^[a-f0-9]{64}$/), deviceRepositoryObservedAt: z.string().datetime({ offset: true }), proofRequestId: uuid, proofNonce: z.string().regex(/^[A-Za-z0-9_-]{8,256}$/), proofIssuedAt: z.string().datetime({ offset: true }), deviceProofDigest: z.string().regex(/^[a-f0-9]{64}$/), deviceKeySignature: z.string().regex(/^[A-Za-z0-9_-]{80,128}$/).optional(), requestDigest: z.string().regex(/^[a-f0-9]{64}$/).optional() }).strict();
@@ -354,6 +360,10 @@ export interface CloudAppDependencies {
   resolveMembership(identity: ValidatedCloudIdentity, workspaceId: string): Promise<{ membershipActive: boolean; role: string; membershipId?: string | null; userId?: string | null }>;
   /** Read-only identity classification for a fresh session; never creates or merges a User. */
   resolveFreshSessionIdentity?: (identity: ValidatedCloudIdentity) => Promise<{ status: SubjectHashMatchStatus; userId: string | null }>;
+  /** Read-only workspace discovery for a newly authenticated session. */
+  resolveFreshSessionWorkspaces?: (identity: ValidatedCloudIdentity) => Promise<FreshSessionWorkspaceResolution>;
+  /** Read-only repository discovery for the selected fresh-session workspace. */
+  resolveFreshSessionRepositories?: (identity: ValidatedCloudIdentity, workspaceId: string) => Promise<FreshSessionRepositoryResolution>;
   recoverMembership?: (
     identity: ValidatedCloudIdentity,
     request: MembershipRecoveryRequest,
@@ -1299,6 +1309,93 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       ));
     } catch (error) {
       const domain = asCloudError(error, "ENGINEERING_WORK_STATUS_READ_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  // Request-scoped readonly capability adapter for MCP. The human bearer
+  // route above intentionally remains unchanged; capability tokens must not
+  // be accepted by that user-facing boundary.
+  app.get("/v1/control-capabilities/engineering-work-status", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.engineeringIntentPrisma || !dependencies.controlPlaneStore) {
+        throw new CloudDomainError("RUNTIME_NOT_READY", "engineering work status readback is not configured", 503);
+      }
+      const query = engineeringWorkStatusQuerySchema.parse(request.query);
+      const capability = await introspectReadonlyCapability(capabilityBearer(request), dependencies.controlPlaneStore);
+      if (!capability.scope.includes("readonly_filesystem")) throw new CloudDomainError("CAPABILITY_SCOPE_INVALID", "readonly filesystem capability scope is required", 403);
+      if (capability.workspaceId !== query.workspaceId || capability.sessionId !== query.sessionId) {
+        throw new CloudDomainError("CAPABILITY_STALE", "capability is not scoped to the requested control session", 401);
+      }
+      if (query.deviceId !== undefined && query.deviceId !== capability.deviceId) {
+        throw new CloudDomainError("CAPABILITY_STALE", "capability device does not match the requested readback", 401);
+      }
+      const session = await dependencies.controlPlaneStore.getSession(capability.sessionId);
+      if (!session || session.organizationId === undefined || session.workspaceId !== capability.workspaceId || session.deviceId !== capability.deviceId || session.repositoryId !== capability.repositoryId || session.activeGoalRef !== capability.activeGoalRef || session.authorityRevision !== capability.authorityRevision) {
+        throw new CloudDomainError("CAPABILITY_STALE", "capability no longer matches the active control authority", 401);
+      }
+      const readback = await readAuthoritativeEngineeringWorkStatus(
+        { organizationId: session.organizationId, ...query },
+        {
+          engineeringIntentPrisma: dependencies.engineeringIntentPrisma,
+          goalBindingPrisma: dependencies.goalBindingPrisma,
+          controlPlaneStore: dependencies.controlPlaneStore,
+          writerLeaseCustody: dependencies.writerLeaseCustody,
+          deviceStore: dependencies.deviceStore,
+          authoritySnapshotStore: dependencies.authoritySnapshotStore,
+        },
+      );
+      if (
+        readback.identity.sessionId !== capability.sessionId ||
+        readback.identity.workspaceId !== capability.workspaceId ||
+        readback.identity.deviceId !== capability.deviceId ||
+        readback.identity.authorityRevision !== capability.authorityRevision ||
+        readback.repository.repositoryId !== capability.repositoryId ||
+        readback.goal.goalRef !== capability.activeGoalRef
+      ) {
+        throw new CloudDomainError("CAPABILITY_STALE", "engineering work status is outside the capability authority", 401);
+      }
+      return reply.send(readback);
+    } catch (error) {
+      const domain = asCloudError(error, "ENGINEERING_WORK_STATUS_CAPABILITY_READ_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  // Fresh-session discovery is human-authenticated and read-only. It can
+  // represent zero Workspaces before a Workspace or Intent is selected and
+  // never creates authority, a session, or an Intent.
+  app.get("/v1/fresh-session-work-context", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.engineeringIntentPrisma || !dependencies.resolveFreshSessionWorkspaces || !dependencies.resolveFreshSessionRepositories) {
+        throw new CloudDomainError("FRESH_SESSION_DISCOVERY_UNAVAILABLE", "fresh-session work-context discovery is not configured", 503);
+      }
+      const query = freshSessionDiscoveryQuerySchema.parse(request.query);
+      const identity = await validateHumanBearer(request, dependencies);
+      const workspaces = await dependencies.resolveFreshSessionWorkspaces(identity);
+      const identityCanSelectWorkspace = workspaces.identityResolution === "NEW_ONLY" || workspaces.identityResolution === "OLD_ONLY";
+      const selectedWorkspace = query.workspaceId
+        ? workspaces.workspaces.find(candidate => candidate.workspaceId === query.workspaceId)
+        : !workspaces.truncated && identityCanSelectWorkspace && workspaces.workspaces.length === 1 ? workspaces.workspaces[0]
+        : undefined;
+      const repositories = selectedWorkspace
+        ? await dependencies.resolveFreshSessionRepositories(identity, selectedWorkspace.workspaceId)
+        : { repositories: [], truncated: false };
+      return reply.send(await resolveFreshSessionWorkContextDiscovery(dependencies.engineeringIntentPrisma, {
+        organizationId: identity.organizationId,
+        workspaceId: query.workspaceId ?? null,
+        repositoryId: query.repositoryId ?? null,
+        projectRef: query.projectRef ?? null,
+        identityResolution: workspaces.identityResolution,
+        workspaceCandidates: workspaces.workspaces,
+        workspaceCandidatesTruncated: workspaces.truncated,
+        repositoryCandidates: repositories.repositories,
+        repositoryCandidatesTruncated: repositories.truncated,
+      }));
+    } catch (error) {
+      const domain = asCloudError(error, "FRESH_SESSION_WORK_CONTEXT_DISCOVERY_REJECTED", 400);
       return reply.code(domain.httpStatus).send({ error: domain.code });
     }
   });

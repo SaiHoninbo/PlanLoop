@@ -74,6 +74,17 @@ export interface AuthoritativeGoalRepoBindingReadback {
     contractDigest: string;
     contractSchemaVersion: number;
   };
+  providerThread?: {
+    providerGoalId: string;
+    providerThreadId: string;
+    reusable: boolean;
+    executionState: "ACTIVE_ATTESTED" | "TERMINAL" | "BOUND_NOT_PROVEN";
+    objective: string | null;
+    observedAt: string | null;
+    expiresAt: string | null;
+    terminalDisposition: string | null;
+    terminalAt: string | null;
+  } | null;
   binding: Omit<GoalRepoBindingReadback, "boundByUserId">;
 }
 
@@ -317,7 +328,7 @@ export function parseGoalRepoBindingReadback(input: unknown): GoalRepoBindingRea
 
 export function parseAuthoritativeGoalRepoBindingReadback(input: unknown): AuthoritativeGoalRepoBindingReadback {
   const value = object(input, "authoritativeGoalRepoBindingReadback");
-  exact(value, ["authority", "source", "goal", "goalVersion", "binding"], "authoritativeGoalRepoBindingReadback");
+  exact(value, ["authority", "source", "goal", "goalVersion", "providerThread", "binding"], "authoritativeGoalRepoBindingReadback");
   if (value.authority !== "CLOUD_AUTHORITATIVE" || value.source !== "cloud_control_plane") throw new Error("invalid authoritative readback authority");
   const goal = object(value.goal, "goal");
   exact(goal, ["goalId", "workspaceId", "organizationId", "codexGoalId", "planloopDisposition", "providerState"], "goal");
@@ -337,5 +348,28 @@ export function parseAuthoritativeGoalRepoBindingReadback(input: unknown): Autho
   const organizationId = uuidField(goal.organizationId, "goal.organizationId");
   const goalVersionId = uuidField(goalVersion.goalVersionId, "goalVersion.goalVersionId");
   if (binding.goalId !== goalId || binding.workspaceId !== workspaceId || binding.goalVersionId !== goalVersionId || binding.goalVersion !== goalVersion.goalVersion || binding.legacyActiveGoalRef !== goal.codexGoalId) throw new Error("authoritative Goal and binding identities do not match");
-  return { authority: "CLOUD_AUTHORITATIVE", source: "cloud_control_plane", goal: { goalId, workspaceId, organizationId, codexGoalId: stringField(goal.codexGoalId, "goal.codexGoalId"), planloopDisposition: goal.planloopDisposition as "BLOCKED_MATERIAL" | null, providerState: goal.providerState as "ACTIVE" | "BLOCKED" | "COMPLETE" | null }, goalVersion: { goalVersionId, goalVersion: goalVersion.goalVersion as number, contractDigest, contractSchemaVersion: goalVersion.contractSchemaVersion as number }, binding: binding as Omit<GoalRepoBindingReadback, "boundByUserId"> };
+  let providerThread: AuthoritativeGoalRepoBindingReadback["providerThread"] = null;
+  if (value.providerThread !== null && value.providerThread !== undefined) {
+    const rawProviderThread = object(value.providerThread, "providerThread");
+    exact(rawProviderThread, ["providerGoalId", "providerThreadId", "reusable", "executionState", "objective", "observedAt", "expiresAt", "terminalDisposition", "terminalAt"], "providerThread");
+    const providerGoalId = stringField(rawProviderThread.providerGoalId, "providerThread.providerGoalId");
+    const providerThreadId = stringField(rawProviderThread.providerThreadId, "providerThread.providerThreadId");
+    if (providerGoalId !== goal.codexGoalId || providerGoalId !== binding.legacyActiveGoalRef) throw new Error("providerThread.providerGoalId does not match the current Goal");
+    if (typeof rawProviderThread.reusable !== "boolean") throw new Error("providerThread.reusable must be boolean");
+    const executionState = rawProviderThread.executionState === undefined ? undefined : stringField(rawProviderThread.executionState, "providerThread.executionState");
+    if (executionState !== undefined && !["ACTIVE_ATTESTED", "TERMINAL", "BOUND_NOT_PROVEN"].includes(executionState)) throw new Error("providerThread.executionState is invalid");
+    const objective = rawProviderThread.objective === undefined || rawProviderThread.objective === null ? null : stringField(rawProviderThread.objective, "providerThread.objective");
+    const observedAt = rawProviderThread.observedAt === undefined || rawProviderThread.observedAt === null ? null : timestampField(rawProviderThread.observedAt, "providerThread.observedAt");
+    const expiresAt = rawProviderThread.expiresAt === undefined || rawProviderThread.expiresAt === null ? null : timestampField(rawProviderThread.expiresAt, "providerThread.expiresAt");
+    if ((observedAt === null) !== (expiresAt === null)) throw new Error("providerThread observation timestamps must be paired");
+    const terminalDisposition = rawProviderThread.terminalDisposition === null ? null : stringField(rawProviderThread.terminalDisposition, "providerThread.terminalDisposition");
+    const terminalAt = rawProviderThread.terminalAt === null ? null : timestampField(rawProviderThread.terminalAt, "providerThread.terminalAt");
+    if ((terminalDisposition === null) !== (terminalAt === null)) throw new Error("providerThread terminal fields must be paired");
+    const normalizedState = (executionState ?? "BOUND_NOT_PROVEN") as "ACTIVE_ATTESTED" | "TERMINAL" | "BOUND_NOT_PROVEN";
+    if (normalizedState === "ACTIVE_ATTESTED" && (observedAt === null || expiresAt === null || terminalDisposition !== null || terminalAt !== null)) throw new Error("ACTIVE_ATTESTED providerThread requires observation timestamps and no terminal claims");
+    if (normalizedState === "TERMINAL" && (terminalDisposition === null || terminalAt === null)) throw new Error("TERMINAL providerThread requires terminal proof");
+    if (normalizedState === "BOUND_NOT_PROVEN" && (observedAt !== null || expiresAt !== null || terminalDisposition !== null || terminalAt !== null)) throw new Error("BOUND_NOT_PROVEN providerThread cannot carry active or terminal proof");
+    providerThread = { providerGoalId, providerThreadId, reusable: rawProviderThread.reusable, executionState: normalizedState, objective, observedAt, expiresAt, terminalDisposition, terminalAt };
+  }
+  return { authority: "CLOUD_AUTHORITATIVE", source: "cloud_control_plane", goal: { goalId, workspaceId, organizationId, codexGoalId: stringField(goal.codexGoalId, "goal.codexGoalId"), planloopDisposition: goal.planloopDisposition as "BLOCKED_MATERIAL" | null, providerState: goal.providerState as "ACTIVE" | "BLOCKED" | "COMPLETE" | null }, goalVersion: { goalVersionId, goalVersion: goalVersion.goalVersion as number, contractDigest, contractSchemaVersion: goalVersion.contractSchemaVersion as number }, providerThread, binding: binding as Omit<GoalRepoBindingReadback, "boundByUserId"> };
 }

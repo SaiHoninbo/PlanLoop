@@ -81,6 +81,8 @@ export interface PolicyContext {
   rootByAlias: Map<string, RootPolicyContext>;
   searchEngine: SearchEngine;
   authority?: ControlAuthoritySnapshot;
+  /** Request-scoped capability carrier; never persisted or rendered. */
+  capabilityToken?: string;
   authoritativeGoalReadback?: AuthoritativeGoalRepoBindingReadback;
   /** Request-scoped Cloud PM bootstrap; never persisted into local policy state. */
   authoritativePmBootstrap?: EngineeringIntentBootstrapContext;

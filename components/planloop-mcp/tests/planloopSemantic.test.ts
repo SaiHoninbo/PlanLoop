@@ -103,6 +103,11 @@ test("LocalArtifactSemanticProvider uses its explicit artifact root", async () =
     const runs = await provider.runsList();
     assert.equal(runs.runs.length, 1);
     assert.equal(runs.runs[0]?.run_id, runId);
+    assert.equal(runs.runs[0]?.handoff_footer.role, "READONLY_OBSERVER");
+    assert.equal(runs.runs[0]?.handoff_footer.authority, "OBSERVATION_ONLY");
+    assert.equal(runs.runs[0]?.handoff_footer.goal_identity.run_id, runId);
+    assert.equal(runs.runs[0]?.handoff_footer.execution_surface.progress, "NOT_PROVEN");
+    assert.deepEqual(runs.runs[0]?.handoff_footer.execution_surface.chats, []);
     const context = await provider.context();
     assert.equal(context.cloud_authoritative, false);
     assert.equal(context.pm_operating_contract.contractId, "ENGINEERING_INTENT_AND_PM_OPERATING_CONTRACT_V1");
@@ -251,8 +256,11 @@ test("legacy tools/list exposes the frozen readonly tool surface", async () => {
       const body = await response.text();
       const dataLine = body.split(/\r?\n/).find(line => line.startsWith("data:"));
       assert.ok(dataLine);
-      const payload = JSON.parse(dataLine.slice("data:".length).trim()) as { result?: { tools?: Array<{ name?: string }> } };
-      const names = payload.result?.tools?.map(tool => tool.name).filter((name): name is string => Boolean(name)) ?? [];
+      const payload = JSON.parse(dataLine.slice("data:".length).trim()) as { result?: { tools?: Array<{ name?: string; inputSchema?: { required?: string[] } }> } };
+      const tools = payload.result?.tools ?? [];
+      const names = tools.map(tool => tool.name).filter((name): name is string => Boolean(name));
+      const workStatus = tools.find(tool => tool.name === "planloop_engineering_work_status_get");
+      assert.ok(workStatus?.inputSchema?.required?.includes("repository_alias"));
       assert.deepEqual(new Set(names), new Set([
         "list_dir",
         "read_file",
@@ -264,6 +272,7 @@ test("legacy tools/list exposes the frozen readonly tool surface", async () => {
         "list_repositories",
         "resolve_repository",
         "planloop_context_get",
+        "planloop_engineering_work_status_get",
         "planloop_genesis_admission_intent_prepare",
         "planloop_runs_list",
         "planloop_run_get",
