@@ -24,12 +24,25 @@ const NONCE_PATTERN = /^[A-Za-z0-9_-]{8,256}$/u;
 const SIGNATURE_PATTERN = /^[A-Za-z0-9_-]{86}$/u;
 
 type ObservationProvenanceSource = "CLOUD_CONTROL_PLANE" | "DESKTOP_READONLY_OBSERVATION" | "DESKTOP_ATTESTED_OBSERVATION" | "P1_POLICY";
+type ObservationCoherence = "COHERENT" | "PARTIAL" | "NOT_PROVEN";
+type WorktreeIdentityStatus = "PROVEN" | "PARTIAL" | "NOT_PROVEN";
 
 interface EngineeringWorkStatusObservationAttestation {
   status: "ATTESTED" | "NOT_PROVEN";
   requestId: string | null;
   issuedAt: string | null;
   reason: string;
+}
+
+export interface EngineeringWorkStatusRepositoryReality {
+  observationId: string | null;
+  observedAt: string | null;
+  observationSource: "DESKTOP_READONLY_OBSERVATION" | "DESKTOP_ATTESTED_OBSERVATION";
+  observationCoherence: ObservationCoherence;
+  worktreeIdentity: WorktreeIdentityStatus;
+  goalWorktreeBinding: "PROVEN" | "PARTIAL" | "NOT_PROVEN" | "STALE" | "MISMATCH";
+  localVsTrackingRef: "ALIGNED" | "AHEAD" | "BEHIND" | "DIVERGED" | "NOT_PROVEN";
+  localVsLiveRemote: "ALIGNED" | "AHEAD" | "BEHIND" | "DIVERGED" | "NOT_PROVEN";
 }
 
 export interface EngineeringWorkStatusQuery {
@@ -45,6 +58,10 @@ export interface EngineeringWorkStatusQuery {
   observationNonce?: string;
   observationIssuedAt?: string;
   observationDeviceKeySignature?: string;
+  observationId?: string;
+  observationObservedAt?: string;
+  observationCoherence?: ObservationCoherence;
+  worktreeIdentityDigest?: string;
 }
 
 export interface EngineeringWorkStatusReadback {
@@ -104,6 +121,7 @@ export interface EngineeringWorkStatusReadback {
     reason: string;
   };
   localObservationAttestation: EngineeringWorkStatusObservationAttestation;
+  repositoryReality: EngineeringWorkStatusRepositoryReality;
   evidence: EngineeringEvidenceApplicabilityResult;
   evidenceCeiling: {
     level: "NO_LOCAL_REPO_CLAIM" | "IDENTIFIED_ONLY" | "PARTIAL_REPO_EVIDENCE" | "FRESH_REPO_EVIDENCE" | "VERIFIED_EVIDENCE" | "EXECUTION_EVIDENCE";
@@ -181,11 +199,21 @@ async function verifyLocalObservation(
   const nonce = input.observationNonce as string;
   const issuedAt = input.observationIssuedAt as string;
   const signatureText = input.observationDeviceKeySignature as string;
+  const now = Date.now();
   if (!IDENTIFIER_PATTERN.test(requestId) || !NONCE_PATTERN.test(nonce) || !SIGNATURE_PATTERN.test(signatureText)) {
     invalidObservationProof("local repository observation proof identity or signature is invalid");
   }
+  if (input.observationId !== undefined && !/^[a-f0-9]{64}$/iu.test(input.observationId)) invalidObservationProof("observationId is invalid");
+  if (input.observationObservedAt !== undefined) {
+    const observedAtMs = Date.parse(input.observationObservedAt);
+    if (!Number.isFinite(observedAtMs)) invalidObservationProof("observationObservedAt is invalid");
+    if (observedAtMs > now || now - observedAtMs > DEVICE_PROOF_CLOCK_WINDOW_MS) {
+      throw new CloudDomainError("STALE_DEVICE_PROOF", "local repository observation is outside the bounded freshness window", 401);
+    }
+  }
+  if (input.observationCoherence !== undefined && !["COHERENT", "PARTIAL", "NOT_PROVEN"].includes(input.observationCoherence)) invalidObservationProof("observationCoherence is invalid");
+  if (input.worktreeIdentityDigest !== undefined && !/^[a-f0-9]{64}$/iu.test(input.worktreeIdentityDigest)) invalidObservationProof("worktreeIdentityDigest is invalid");
   const issuedAtMs = Date.parse(issuedAt);
-  const now = Date.now();
   if (!Number.isFinite(issuedAtMs) || issuedAtMs > now || now - issuedAtMs > DEVICE_PROOF_CLOCK_WINDOW_MS) {
     throw new CloudDomainError("STALE_DEVICE_PROOF", "local repository observation proof is outside the bounded clock window", 401);
   }
@@ -204,6 +232,10 @@ async function verifyLocalObservation(
     currentBranch: input.currentBranch as string,
     currentHead: input.currentHead as string,
     currentStatusDigest: input.currentStatusDigest as string,
+    ...(input.observationId !== undefined ? { observationId: input.observationId } : {}),
+    ...(input.observationObservedAt !== undefined ? { observationObservedAt: input.observationObservedAt } : {}),
+    ...(input.observationCoherence !== undefined ? { observationCoherence: input.observationCoherence } : {}),
+    ...(input.worktreeIdentityDigest !== undefined ? { worktreeIdentityDigest: input.worktreeIdentityDigest } : {}),
     requestId,
     nonce,
     issuedAt,
@@ -284,6 +316,29 @@ export async function readAuthoritativeEngineeringWorkStatus(
   const currentStatusDigest = input.currentStatusDigest?.toLowerCase() ?? null;
   const observationAttestation = await verifyLocalObservation(input, session, dependencies);
   const observationTrusted = observationAttestation.status === "ATTESTED";
+  const worktreeIdentity: WorktreeIdentityStatus = observationTrusted && input.worktreeIdentityDigest ? "PROVEN" : "NOT_PROVEN";
+  // A local worktree digest proves the observed checkout's identity, but the
+  // current persisted GoalRepoBinding does not carry a matching physical
+  // worktree identity. Keep the Goal → worktree relationship NOT_PROVEN
+  // rather than inferring it from repository id, branch, or HEAD.
+  const goalWorktreeBinding: EngineeringWorkStatusRepositoryReality["goalWorktreeBinding"] = "NOT_PROVEN";
+  // Observation coherence is an independent property of the signed local
+  // read.  Do not downgrade a coherent snapshot merely because the separate
+  // Goal → worktree binding is not yet persisted/proven; the claim ceiling
+  // combines both facts below.
+  const observationCoherence: ObservationCoherence = observationTrusted && input.observationCoherence
+    ? input.observationCoherence
+    : "NOT_PROVEN";
+  const repositoryReality: EngineeringWorkStatusRepositoryReality = {
+    observationId: observationTrusted ? (input.observationId ?? null) : null,
+    observedAt: observationTrusted ? (input.observationObservedAt ?? observationAttestation.issuedAt) : null,
+    observationSource: observationTrusted ? "DESKTOP_ATTESTED_OBSERVATION" : "DESKTOP_READONLY_OBSERVATION",
+    observationCoherence,
+    worktreeIdentity,
+    goalWorktreeBinding,
+    localVsTrackingRef: "NOT_PROVEN",
+    localVsLiveRemote: "NOT_PROVEN",
+  };
   const normalizedInput = { ...input, currentHead: currentHead ?? undefined, currentStatusDigest: currentStatusDigest ?? undefined };
   const freshness = observationTrusted
     ? localFreshness(normalizedInput, binding)
@@ -338,9 +393,9 @@ export async function readAuthoritativeEngineeringWorkStatus(
       authorityRevision: session.authorityRevision,
     },
   });
-  const evidenceCeiling: EngineeringWorkStatusReadback["evidenceCeiling"] = freshness === "FRESH" && observationTrusted
-    ? { level: "FRESH_REPO_EVIDENCE", reason: "Repo identity、HEAD、branch 與 status digest 均已由本機 readback 與 Cloud binding 對應。" }
-    : freshness === "PARTIAL" || freshness === "STALE"
+  const evidenceCeiling: EngineeringWorkStatusReadback["evidenceCeiling"] = freshness === "FRESH" && observationTrusted && repositoryReality.observationCoherence === "COHERENT" && repositoryReality.worktreeIdentity === "PROVEN" && repositoryReality.goalWorktreeBinding === "PROVEN"
+    ? { level: "FRESH_REPO_EVIDENCE", reason: "Repo identity、HEAD、branch、status digest、worktree identity 與 Goal/worktree binding 均已由一致的本機 observation 對應。" }
+    : freshness === "FRESH" || freshness === "PARTIAL" || freshness === "STALE"
       ? { level: "PARTIAL_REPO_EVIDENCE", reason: "Repo 可部分識別，但 freshness 或 cross-source correlation 尚不足以宣稱完整 Fresh Repo evidence。" }
       : { level: "NO_LOCAL_REPO_CLAIM", reason: "沒有足夠 local Repo correlation，拒絕宣稱 evidence。" };
   const writer = writerReadback(custody);
@@ -357,6 +412,7 @@ export async function readAuthoritativeEngineeringWorkStatus(
     authorityRevision: { value: session.authorityRevision, status: authorityStatus, reason: authorityStatus === "MATCH" ? "Control session 與 GoalRepoBinding authority revision 相符。" : "缺少或不一致的 authoritative GoalRepoBinding revision。" },
     runtime: { status: "NOT_PROVEN", reason: "此 readback 不會把 managed runtime presence 推導成 execution capability。" },
     localObservationAttestation: observationAttestation,
+    repositoryReality,
     evidence,
     evidenceCeiling,
     reconciliation,
@@ -366,6 +422,7 @@ export async function readAuthoritativeEngineeringWorkStatus(
       { field: "repository.currentBranch", source: observationTrusted ? "DESKTOP_ATTESTED_OBSERVATION" : "DESKTOP_READONLY_OBSERVATION", observedAt: now },
       { field: "repository.currentHead", source: observationTrusted ? "DESKTOP_ATTESTED_OBSERVATION" : "DESKTOP_READONLY_OBSERVATION", observedAt: now },
       { field: "repository.currentStatusDigest", source: observationTrusted ? "DESKTOP_ATTESTED_OBSERVATION" : "DESKTOP_READONLY_OBSERVATION", observedAt: now },
+      { field: "repository.reality", source: observationTrusted ? "DESKTOP_ATTESTED_OBSERVATION" : "DESKTOP_READONLY_OBSERVATION", observedAt: now },
       { field: "writer", source: custody ? "CLOUD_CONTROL_PLANE" : "DESKTOP_READONLY_OBSERVATION", observedAt: now },
       { field: "evidence", source: "P1_POLICY", observedAt: now },
       { field: "reconciliation", source: "P1_POLICY", observedAt: now },

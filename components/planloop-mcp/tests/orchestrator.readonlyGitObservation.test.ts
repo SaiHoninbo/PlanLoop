@@ -185,3 +185,77 @@ test("root preflight accepts exact top-level and symlink but rejects nested root
     const link=path.join(temp,"link"); await fs.symlink(repo,link); const linked=await observeReadonlyGit({rootPath:link,comparisonRef:"origin/main"}); assert.equal(linked.rootPath,await fs.realpath(repo));
   } finally { await fs.rm(temp,{recursive:true,force:true}); }
 });
+
+test("readonly observation records coherent worktree identity and tracking provenance", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "readonly-git-identity-"));
+  try {
+    await execFile("git", ["init", "-q", "-b", "main"], { cwd: root });
+    await execFile("git", ["config", "user.name", "PlanLoop Test"], { cwd: root });
+    await execFile("git", ["config", "user.email", "test@example.invalid"], { cwd: root });
+    await fs.writeFile(path.join(root, "README.md"), "fixture\n", "utf8");
+    await execFile("git", ["add", "README.md"], { cwd: root });
+    await execFile("git", ["commit", "-q", "-m", "fixture"], { cwd: root });
+    await execFile("git", ["update-ref", "refs/remotes/origin/main", "HEAD"], { cwd: root });
+
+    const aligned = await observeReadonlyGit({ rootPath: root, comparisonRef: "origin/main" });
+    assert.equal(aligned.completeness, "COMPLETE");
+    assert.equal(aligned.observationSource, "LOCAL_READONLY_GIT");
+    assert.equal(aligned.observationCoherence, "COHERENT");
+    assert.match(aligned.observationId ?? "", /^[a-f0-9]{64}$/u);
+    assert.ok(aligned.observedAt && Number.isFinite(Date.parse(aligned.observedAt)));
+    assert.match(aligned.statusDigest ?? "", /^[a-f0-9]{64}$/u);
+    assert.equal(aligned.localVsComparisonRef, "ALIGNED");
+    assert.equal(aligned.worktreeIdentity?.status, "PROVEN");
+    assert.match(aligned.worktreeIdentity?.pathDigest ?? "", /^[a-f0-9]{64}$/u);
+    assert.ok(aligned.worktreeIdentity?.device);
+    assert.ok(aligned.worktreeIdentity?.inode);
+
+    await fs.writeFile(path.join(root, "local.txt"), "local\n", "utf8");
+    await execFile("git", ["add", "local.txt"], { cwd: root });
+    await execFile("git", ["commit", "-q", "-m", "local"], { cwd: root });
+    const ahead = await observeReadonlyGit({ rootPath: root, comparisonRef: "origin/main" });
+    assert.equal(ahead.localVsComparisonRef, "AHEAD");
+    assert.equal(ahead.cleanliness, "CLEAN");
+    assert.equal(ahead.observationCoherence, "COHERENT");
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("readonly observation keeps directional tracking-ref relations distinct", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "readonly-git-divergence-"));
+  try {
+    await execFile("git", ["init", "-q", "-b", "main"], { cwd: root });
+    await execFile("git", ["config", "user.name", "PlanLoop Test"], { cwd: root });
+    await execFile("git", ["config", "user.email", "test@example.invalid"], { cwd: root });
+    await fs.writeFile(path.join(root, "README.md"), "base\n", "utf8");
+    await execFile("git", ["add", "README.md"], { cwd: root });
+    await execFile("git", ["commit", "-q", "-m", "base"], { cwd: root });
+    const base = (await execFile("git", ["rev-parse", "HEAD"], { cwd: root })).stdout.trim();
+    await execFile("git", ["update-ref", "refs/remotes/origin/main", base], { cwd: root });
+
+    await fs.writeFile(path.join(root, "local.txt"), "local\n", "utf8");
+    await execFile("git", ["add", "local.txt"], { cwd: root });
+    await execFile("git", ["commit", "-q", "-m", "local"], { cwd: root });
+    assert.equal((await observeReadonlyGit({ rootPath: root, comparisonRef: "origin/main" })).localVsComparisonRef, "AHEAD");
+
+    const localHead = (await execFile("git", ["rev-parse", "HEAD"], { cwd: root })).stdout.trim();
+    await execFile("git", ["update-ref", "refs/remotes/origin/main", localHead], { cwd: root });
+    await execFile("git", ["checkout", "-q", "-b", "behind", base], { cwd: root });
+    assert.equal((await observeReadonlyGit({ rootPath: root, comparisonRef: "origin/main" })).localVsComparisonRef, "BEHIND");
+
+    await execFile("git", ["checkout", "-q", "-b", "remote-sim", base], { cwd: root });
+    await fs.writeFile(path.join(root, "remote.txt"), "remote\n", "utf8");
+    await execFile("git", ["add", "remote.txt"], { cwd: root });
+    await execFile("git", ["commit", "-q", "-m", "remote"], { cwd: root });
+    const remoteHead = (await execFile("git", ["rev-parse", "HEAD"], { cwd: root })).stdout.trim();
+    await execFile("git", ["checkout", "-q", "-b", "divergent", base], { cwd: root });
+    await fs.writeFile(path.join(root, "other-local.txt"), "other\n", "utf8");
+    await execFile("git", ["add", "other-local.txt"], { cwd: root });
+    await execFile("git", ["commit", "-q", "-m", "other local"], { cwd: root });
+    await execFile("git", ["update-ref", "refs/remotes/origin/main", remoteHead], { cwd: root });
+    assert.equal((await observeReadonlyGit({ rootPath: root, comparisonRef: "origin/main" })).localVsComparisonRef, "DIVERGED");
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});

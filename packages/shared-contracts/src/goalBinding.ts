@@ -77,6 +77,112 @@ export interface AuthoritativeGoalRepoBindingReadback {
   binding: Omit<GoalRepoBindingReadback, "boundByUserId">;
 }
 
+/**
+ * Request-scoped worktree identity.  This is deliberately not persisted:
+ * repository aliases, remote names, branches, and HEADs cannot substitute for
+ * the physical worktree identity observed by the local reader.
+ */
+export const GOAL_WORKTREE_BINDING_STATUSES = ["PROVEN", "PARTIAL", "NOT_PROVEN", "STALE", "MISMATCH"] as const;
+export type GoalWorktreeBindingStatus = typeof GOAL_WORKTREE_BINDING_STATUSES[number];
+export const GOAL_WORKTREE_BINDING_FRESHNESS = ["FRESH", "STALE", "NOT_PROVEN"] as const;
+export type GoalWorktreeBindingFreshness = typeof GOAL_WORKTREE_BINDING_FRESHNESS[number];
+export const GOAL_WORKTREE_BINDING_PROVENANCE = [
+  "CLOUD_CONTROL_PLANE",
+  "LOCAL_READONLY_GIT_OBSERVATION",
+  "DESKTOP_ATTESTED_OBSERVATION",
+  "COMPOSED",
+] as const;
+export type GoalWorktreeBindingProvenance = typeof GOAL_WORKTREE_BINDING_PROVENANCE[number];
+
+export interface WorktreeIdentityProjection {
+  status: "PROVEN" | "PARTIAL" | "NOT_PROVEN";
+  pathDigest: string | null;
+  device: string | null;
+  inode: string | null;
+  locationRevision?: number | null;
+}
+
+export interface GoalWorktreeBindingProjection {
+  status: GoalWorktreeBindingStatus;
+  freshness: GoalWorktreeBindingFreshness;
+  provenance: GoalWorktreeBindingProvenance;
+  goalId: string | null;
+  repositoryId: string | null;
+  bindingId: string | null;
+  worktreeIdentity: WorktreeIdentityProjection;
+  reason: string;
+}
+
+export interface GoalWorktreeBindingProjectionInput {
+  goalId?: string | null;
+  repositoryId?: string | null;
+  bindingId?: string | null;
+  boundGoalId?: string | null;
+  boundRepositoryId?: string | null;
+  boundWorktreeIdentity?: WorktreeIdentityProjection | null;
+  observedWorktreeIdentity?: WorktreeIdentityProjection | null;
+  freshness?: GoalWorktreeBindingFreshness;
+  provenance?: GoalWorktreeBindingProvenance;
+}
+
+function worktreeIdentityEqual(left: WorktreeIdentityProjection, right: WorktreeIdentityProjection): boolean {
+  const validDigest = (value: string | null): value is string => /^[a-f0-9]{64}$/iu.test(value ?? "");
+  const validDevice = (value: string | null): value is string => value !== null && value.length > 0;
+  const validInode = (value: string | null): value is string => value !== null && value.length > 0;
+  const revisionsMatch = left.locationRevision === undefined || left.locationRevision === null
+    ? right.locationRevision === undefined || right.locationRevision === null
+    : right.locationRevision === left.locationRevision;
+  return left.status === "PROVEN"
+    && right.status === "PROVEN"
+    && validDigest(left.pathDigest)
+    && validDigest(right.pathDigest)
+    && left.pathDigest.toLowerCase() === right.pathDigest.toLowerCase()
+    && (left.device === null || right.device === null || (validDevice(left.device) && validDevice(right.device) && left.device === right.device))
+    && (left.inode === null || right.inode === null || (validInode(left.inode) && validInode(right.inode) && left.inode === right.inode))
+    && revisionsMatch;
+}
+
+function worktreeIdentityComplete(value: WorktreeIdentityProjection | null | undefined, requireFilesystemTuple = true): value is WorktreeIdentityProjection {
+  return value?.status === "PROVEN"
+    && /^[a-f0-9]{64}$/iu.test(value.pathDigest ?? "")
+    && (!requireFilesystemTuple || (value.device !== null && value.device.length > 0 && value.inode !== null && value.inode.length > 0))
+    && (value.locationRevision === undefined || value.locationRevision === null || (Number.isSafeInteger(value.locationRevision) && value.locationRevision >= 1));
+}
+
+/**
+ * Resolve Goal → Repository → Worktree without inferring from display names,
+ * remotes, branches, or HEADs.  Only exact identity matches with fresh
+ * observations produce PROVEN.
+ */
+export function projectGoalWorktreeBinding(input: GoalWorktreeBindingProjectionInput): GoalWorktreeBindingProjection {
+  const goalId = input.goalId ?? null;
+  const repositoryId = input.repositoryId ?? null;
+  const bindingId = input.bindingId ?? null;
+  const freshness = input.freshness ?? "NOT_PROVEN";
+  const provenance = input.provenance ?? "COMPOSED";
+  const observed = input.observedWorktreeIdentity ?? { status: "NOT_PROVEN" as const, pathDigest: null, device: null, inode: null };
+  const base = { goalId, repositoryId, bindingId, freshness, provenance, worktreeIdentity: observed };
+  if (!goalId || !repositoryId) return { ...base, status: "NOT_PROVEN", reason: "Goal or repository identity is unavailable." };
+  if (!bindingId || !input.boundGoalId || !input.boundRepositoryId) return { ...base, status: "NOT_PROVEN", reason: "Authoritative Goal/Repository binding is unavailable." };
+  if (input.boundGoalId !== goalId) return { ...base, status: "MISMATCH", reason: "Goal/Repository binding points at a different Goal." };
+  if (input.boundRepositoryId !== repositoryId) return { ...base, status: "MISMATCH", reason: "Goal/Repository binding points at a different repository." };
+  if (freshness === "STALE") return { ...base, status: "STALE", reason: "The binding or worktree observation is stale." };
+  if (freshness !== "FRESH") return { ...base, status: "NOT_PROVEN", reason: "Fresh binding observation is not proven." };
+  // Cloud's existing DeviceRepositoryLocation authority carries the stable
+  // path digest/revision, while the local observer additionally has the
+  // filesystem device/inode tuple.  Accept the authoritative subset only when
+  // the local side still proves its complete tuple.
+  if (!worktreeIdentityComplete(input.boundWorktreeIdentity, false)) return { ...base, status: "PARTIAL", reason: "The authoritative binding has no complete proven worktree identity." };
+  if (observed.status === "PARTIAL") return { ...base, status: "PARTIAL", reason: "The current worktree identity is only partially observed." };
+  if (observed.status !== "PROVEN") return { ...base, status: "NOT_PROVEN", reason: "The current worktree identity is not proven." };
+  if (!worktreeIdentityComplete(observed)) return { ...base, status: "NOT_PROVEN", reason: "The current worktree identity is incomplete." };
+  if (input.boundWorktreeIdentity.locationRevision !== undefined && input.boundWorktreeIdentity.locationRevision !== null && (observed.locationRevision === undefined || observed.locationRevision === null)) {
+    return { ...base, status: "NOT_PROVEN", reason: "The current worktree observation lacks the bound location revision." };
+  }
+  if (!worktreeIdentityEqual(input.boundWorktreeIdentity, observed)) return { ...base, status: "MISMATCH", reason: "Observed worktree identity does not match the Goal-bound worktree." };
+  return { ...base, status: "PROVEN", reason: "Goal, repository, and worktree identities match under a fresh observation." };
+}
+
 const object = (value: unknown, name: string): Record<string, unknown> => {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`${name} must be an object`);
   return value as Record<string, unknown>;

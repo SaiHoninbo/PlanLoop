@@ -17,6 +17,7 @@ function fresh(overrides: EngineeringContextMatrixInput = {}): EngineeringContex
     runtimeCapability: { status: "PROVEN", value: "AVAILABLE", provenance, details: { desktopInstalled: true, desktopRunning: true, mcpReachable: true, providerChatBound: true, localEngineeringServiceAvailable: true } },
     environmentBinding: { status: "PROVEN", value: { repositoryBindingId: "binding-1", head: "abc123" }, provenance },
     correlation: { currentRepositoryBindingId: "binding-1", evidenceRepositoryBindingId: "binding-1", environmentRepositoryBindingId: "binding-1", evidenceHead: "abc123", environmentHead: "abc123" },
+    repositoryReality: { observationCoherence: "COHERENT", worktreeIdentity: "PROVEN", goalWorktreeBinding: "PROVEN" },
     ...overrides,
   };
 }
@@ -45,7 +46,8 @@ describe("EngineeringContextMatrix", () => {
   });
 
   it("keeps fresh source claims when runtime or applicability is not proven", () => {
-    expect(deriveEngineeringContextClaimCeiling({ visibility: "FRESH_READ", consistency: "CONSISTENT", runtime: "DISCONNECTED", evidence: { provenance: "PROVEN", freshness: "FRESH", coverage: "COMPLETE", applicability: "NOT_PROVEN", verification: "NOT_PROVEN", runtimeExecution: "NOT_PROVEN" } })).toBe("FRESH_REPO_EVIDENCE");
+    expect(deriveEngineeringContextClaimCeiling({ visibility: "FRESH_READ", consistency: "CONSISTENT", runtime: "DISCONNECTED", evidence: { provenance: "PROVEN", freshness: "FRESH", coverage: "COMPLETE", applicability: "NOT_PROVEN", verification: "NOT_PROVEN", runtimeExecution: "NOT_PROVEN" }, repositoryReality: { observationCoherence: "COHERENT", worktreeIdentity: "PROVEN", goalWorktreeBinding: "PROVEN" } })).toBe("FRESH_REPO_EVIDENCE");
+    expect(deriveEngineeringContextClaimCeiling({ visibility: "FRESH_READ", consistency: "CONSISTENT", runtime: "DISCONNECTED", evidence: { provenance: "PROVEN", freshness: "FRESH", coverage: "COMPLETE", applicability: "NOT_PROVEN", verification: "NOT_PROVEN", runtimeExecution: "NOT_PROVEN" } })).toBe("PARTIAL_REPO_EVIDENCE");
   });
 
   it("allows PM acceptance with declared limits without runtime evidence", () => {

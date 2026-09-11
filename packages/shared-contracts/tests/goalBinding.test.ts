@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { canonicalGoalVersionBytes, parseAuthoritativeGoalRepoBindingReadback, parseGoalContractPayload, parseGoalVersionBindingRequest, type GoalContractPayload } from "../src/goalBinding.js";
+import { canonicalGoalVersionBytes, parseAuthoritativeGoalRepoBindingReadback, parseGoalContractPayload, parseGoalVersionBindingRequest, projectGoalWorktreeBinding, type GoalContractPayload } from "../src/goalBinding.js";
 import { createHash } from "node:crypto";
 
 const payload: GoalContractPayload = { objective: "bind", acceptanceCriteria: [{ criterionId: "c1", description: "works", required: true, verification: { verifierId: "tests", verifierVersion: "1", verifierPolicyVersion: "1", typedParameters: {}, expectedResult: { passed: true }, freeFormCommand: false } }], constraints: [], nonGoals: [], stopConditions: [], verificationPolicy: {} };
@@ -30,5 +30,40 @@ describe("Goal binding contracts", () => {
     expect(parseAuthoritativeGoalRepoBindingReadback(readback).binding.boundAt).toBe("2026-09-03T08:00:00.000Z");
     expect(() => parseAuthoritativeGoalRepoBindingReadback({ ...readback, binding: { ...readback.binding, boundByUserId: id } })).toThrow();
     expect(() => parseAuthoritativeGoalRepoBindingReadback({ ...readback, goal: { ...readback.goal, codexGoalId: "different" } })).toThrow();
+  });
+
+  it("proves exact Goal/repository/worktree identity without pathname or display-name guessing", () => {
+    const worktreeA = { status: "PROVEN" as const, pathDigest: "a".repeat(64), device: "1", inode: "101", locationRevision: 2 };
+    const worktreeB = { status: "PROVEN" as const, pathDigest: "b".repeat(64), device: "1", inode: "102", locationRevision: 3 };
+    const proven = projectGoalWorktreeBinding({
+      goalId: "goal-a", repositoryId: "repo-1", bindingId: "binding-a",
+      boundGoalId: "goal-a", boundRepositoryId: "repo-1",
+      boundWorktreeIdentity: worktreeA, observedWorktreeIdentity: worktreeA,
+      freshness: "FRESH", provenance: "COMPOSED",
+    });
+    expect(proven.status).toBe("PROVEN");
+    expect(projectGoalWorktreeBinding({
+      goalId: "goal-a", repositoryId: "repo-1", bindingId: "binding-a",
+      boundGoalId: "goal-a", boundRepositoryId: "repo-1",
+      boundWorktreeIdentity: worktreeA, observedWorktreeIdentity: worktreeB,
+      freshness: "FRESH",
+    }).status).toBe("MISMATCH");
+    expect(projectGoalWorktreeBinding({
+      goalId: "goal-a", repositoryId: "repo-1", bindingId: "binding-a",
+      boundGoalId: "goal-a", boundRepositoryId: "repo-1",
+      boundWorktreeIdentity: worktreeA,
+      observedWorktreeIdentity: { ...worktreeA, locationRevision: 3 },
+      freshness: "FRESH",
+    }).status).toBe("MISMATCH");
+  });
+
+  it("fails closed for missing, stale, and incomplete worktree evidence", () => {
+    const identity = { status: "PROVEN" as const, pathDigest: "c".repeat(64), device: "1", inode: "103" };
+    expect(projectGoalWorktreeBinding({ goalId: "goal-a", repositoryId: "repo-1", observedWorktreeIdentity: identity }).status).toBe("NOT_PROVEN");
+    expect(projectGoalWorktreeBinding({ goalId: "goal-a", repositoryId: "repo-1", bindingId: "binding-a", boundGoalId: "goal-a", boundRepositoryId: "repo-1", boundWorktreeIdentity: identity, observedWorktreeIdentity: identity, freshness: "STALE" }).status).toBe("STALE");
+    expect(projectGoalWorktreeBinding({ goalId: "goal-a", repositoryId: "repo-1", bindingId: "binding-a", boundGoalId: "goal-a", boundRepositoryId: "repo-1", boundWorktreeIdentity: identity, observedWorktreeIdentity: { status: "NOT_PROVEN", pathDigest: null, device: null, inode: null }, freshness: "FRESH" }).status).toBe("NOT_PROVEN");
+    expect(projectGoalWorktreeBinding({ goalId: "goal-a", repositoryId: "repo-1", bindingId: "binding-a", boundGoalId: "goal-a", boundRepositoryId: "repo-1", boundWorktreeIdentity: identity, observedWorktreeIdentity: { status: "PARTIAL", pathDigest: null, device: null, inode: null }, freshness: "FRESH" }).status).toBe("PARTIAL");
+    expect(projectGoalWorktreeBinding({ goalId: "goal-a", repositoryId: "repo-1", bindingId: "binding-a", boundGoalId: "goal-b", boundRepositoryId: "repo-1", boundWorktreeIdentity: identity, observedWorktreeIdentity: identity, freshness: "FRESH" }).status).toBe("MISMATCH");
+    expect(projectGoalWorktreeBinding({ goalId: "goal-a", repositoryId: "repo-1", bindingId: "binding-a", boundGoalId: "goal-a", boundRepositoryId: "repo-2", boundWorktreeIdentity: identity, observedWorktreeIdentity: identity, freshness: "FRESH" }).status).toBe("MISMATCH");
   });
 });

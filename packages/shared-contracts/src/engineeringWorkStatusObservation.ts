@@ -17,6 +17,11 @@ export interface EngineeringWorkStatusObservationProofPayload {
   currentBranch: string | null;
   currentHead: string | null;
   currentStatusDigest: string | null;
+  /** Optional repository-reality facts supplied by the local observer. */
+  observationId?: string | null;
+  observationObservedAt?: string | null;
+  observationCoherence?: "COHERENT" | "PARTIAL" | "NOT_PROVEN" | null;
+  worktreeIdentityDigest?: string | null;
   requestId: string;
   nonce: string;
   issuedAt: string;
@@ -25,7 +30,7 @@ export interface EngineeringWorkStatusObservationProofPayload {
 export function canonicalEngineeringWorkStatusObservationBytes(
   payload: EngineeringWorkStatusObservationProofPayload,
 ): Uint8Array {
-  return canonicalContractBytes("ENGINEERING_WORK_STATUS_OBSERVATION", [
+  const fields: Array<[string, string]> = [
     ["request_version", String(ENGINEERING_WORK_STATUS_OBSERVATION_REQUEST_VERSION)],
     ["organization_id", payload.organizationId],
     ["workspace_id", payload.workspaceId],
@@ -40,5 +45,18 @@ export function canonicalEngineeringWorkStatusObservationBytes(
     ["issued_at", payload.issuedAt],
     ["http_method", "GET"],
     ["request_path", ENGINEERING_WORK_STATUS_OBSERVATION_PATH],
-  ]);
+  ];
+  // Keep the V1 proof bytes backward-compatible for existing Desktop builds:
+  // the extended repository-reality fields are part of the signed statement
+  // only when a caller actually supplies at least one of them. Once present,
+  // all four slots are explicit so omission cannot be confused with null.
+  if (payload.observationId !== undefined || payload.observationObservedAt !== undefined || payload.observationCoherence !== undefined || payload.worktreeIdentityDigest !== undefined) {
+    fields.splice(9, 0,
+      ["observation_id", payload.observationId ?? "null"],
+      ["observation_observed_at", payload.observationObservedAt ?? "null"],
+      ["observation_coherence", payload.observationCoherence ?? "null"],
+      ["worktree_identity_digest", payload.worktreeIdentityDigest ?? "null"],
+    );
+  }
+  return canonicalContractBytes("ENGINEERING_WORK_STATUS_OBSERVATION", fields);
 }

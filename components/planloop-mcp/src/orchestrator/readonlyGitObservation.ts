@@ -53,6 +53,16 @@ export interface ReadonlyGitSnapshot {
   headStability: "STABLE" | "CHANGED" | "UNKNOWN";
   comparisonRefStability: "STABLE" | "CHANGED" | "UNKNOWN";
   alignment: "EQUAL" | "DIFFERENT" | "UNKNOWN";
+  /** Identity and coherence of this one bounded local observation. */
+  observationId?: string;
+  observedAt?: string;
+  observationSource?: "LOCAL_READONLY_GIT";
+  observationCoherence?: "COHERENT" | "PARTIAL" | "NOT_PROVEN";
+  /** Hash of the raw porcelain status bytes; this is status evidence only. */
+  statusDigest?: string | null;
+  /** Relationship to the locally available comparison ref, never a live remote claim. */
+  localVsComparisonRef?: "ALIGNED" | "AHEAD" | "BEHIND" | "DIVERGED" | "NOT_PROVEN";
+  worktreeIdentity?: { status: "PROVEN" | "PARTIAL" | "NOT_PROVEN"; pathDigest: string | null; device: string | null; inode: string | null; locationRevision?: number | null };
 }
 
 function invalid(): never { throw new Error("INVALID_OUTPUT"); }
@@ -324,6 +334,20 @@ function validScalar(result: CommandProjection): string | null {
   const trimmed = text.trim(); return trimmed === "" ? null : trimmed;
 }
 function stability(before: CommandProjection, after: CommandProjection): "STABLE" | "CHANGED" | "UNKNOWN" { const a=validScalar(before), b=validScalar(after); return a===null||b===null?"UNKNOWN":a===b?"STABLE":"CHANGED"; }
+function localVsComparison(result: CommandProjection): ReadonlyGitSnapshot["localVsComparisonRef"] {
+  const value = validScalar(result);
+  if (!value) return "NOT_PROVEN";
+  const match = /^(\d+)\s+(\d+)$/.exec(value);
+  if (!match) return "NOT_PROVEN";
+  const localOnly = Number(match[1]);
+  const comparisonOnly = Number(match[2]);
+  if (!Number.isSafeInteger(localOnly) || !Number.isSafeInteger(comparisonOnly)) return "NOT_PROVEN";
+  if (localOnly === 0 && comparisonOnly === 0) return "ALIGNED";
+  if (localOnly > 0 && comparisonOnly === 0) return "AHEAD";
+  if (localOnly === 0 && comparisonOnly > 0) return "BEHIND";
+  if (localOnly > 0 && comparisonOnly > 0) return "DIVERGED";
+  return "NOT_PROVEN";
+}
 function comparisonResult(result: CommandProjection): CommandProjection {
   if (result.primaryOutcome === "NONZERO_EXIT") return { ...result, semanticOutcome:"UNRESOLVED", semanticOutputUsable:false };
   if (result.semanticOutputUsable && validScalar(result) === null) return { ...result, semanticOutcome:"INVALID_OUTPUT", semanticOutputUsable:false };
@@ -340,6 +364,13 @@ export async function observeReadonlyGit(input: { rootPath: string; comparisonRe
   let rootPath: string;
   try { rootPath = await fs.realpath(input.rootPath); } catch { throw new Error("REQUESTED_ROOT_REALPATH_FAILED"); }
   const stat = await fs.stat(rootPath).catch(() => null); if (!stat?.isDirectory()) throw new Error("REQUESTED_ROOT_NOT_DIRECTORY");
+  const worktreeIdentity = {
+    status: "PROVEN" as const,
+    pathDigest: createHash("sha256").update(rootPath).digest("hex"),
+    device: typeof stat.dev === "number" || typeof stat.dev === "bigint" ? String(stat.dev) : null,
+    inode: typeof stat.ino === "number" || typeof stat.ino === "bigint" ? String(stat.ino) : null,
+    locationRevision: null,
+  };
   const worktree = await runGit(rootPath,["rev-parse","--is-inside-work-tree"],SCALAR_BUDGET);
   const worktreeText = validScalar(worktree);
   if (worktree.primaryOutcome === "NONZERO_EXIT") throw new Error("NOT_GIT_REPOSITORY");
@@ -354,7 +385,11 @@ export async function observeReadonlyGit(input: { rootPath: string; comparisonRe
     runGit(rootPath,["branch","--show-current"],SCALAR_BUDGET),runGit(rootPath,["rev-parse","--verify","--end-of-options","HEAD^{commit}"],SCALAR_BUDGET),runGit(rootPath,refArgs,SCALAR_BUDGET),
     runGit(rootPath,["status","--porcelain=v1","-z","--untracked-files=all"],PATH_SET_BUDGET),runGit(rootPath,["diff","--no-ext-diff","--no-textconv","--no-color","--name-status","-z"],PATH_SET_BUDGET),runGit(rootPath,["diff","--cached","--no-ext-diff","--no-textconv","--no-color","--name-status","-z"],PATH_SET_BUDGET),
   ]);
-  const [headAfter,comparisonAfterRaw]=await Promise.all([runGit(rootPath,["rev-parse","--verify","--end-of-options","HEAD^{commit}"],SCALAR_BUDGET),runGit(rootPath,refArgs,SCALAR_BUDGET)]);
+  const [headAfter,comparisonAfterRaw,relationship]=await Promise.all([
+    runGit(rootPath,["rev-parse","--verify","--end-of-options","HEAD^{commit}"],SCALAR_BUDGET),
+    runGit(rootPath,refArgs,SCALAR_BUDGET),
+    runGit(rootPath,["rev-list","--left-right","--count","--end-of-options","HEAD..." + input.comparisonRef],SCALAR_BUDGET),
+  ]);
   const comparisonBefore=comparisonResult(comparisonBeforeRaw), comparisonAfter=comparisonResult(comparisonAfterRaw);
   const status=parseRecords(statusBase,parsePorcelainStatusV1Z), unstagedDiff=parseRecords(unstagedBase,parseNameStatusZ), stagedDiff=parseRecords(stagedBase,parseNameStatusZ);
   const observationComplete=[status,unstagedDiff,stagedDiff].every(item=>item.records!==null);
@@ -363,7 +398,20 @@ export async function observeReadonlyGit(input: { rootPath: string; comparisonRe
   const complete=observationComplete&&anchorsComplete&&branchComplete;
   const dirty=observationComplete&&[status,unstagedDiff,stagedDiff].some(item=>item.records!.length>0);
   const head=validScalar(headBefore), comparison=validScalar(comparisonBefore);
+  const observedAt = new Date().toISOString();
+  const statusDigest = statusBase.semanticOutputUsable ? genesisInheritedStatusDigest(statusBase.stdout) : null;
+  const observationCoherence = complete && stability(headBefore, headAfter) === "STABLE" && stability(comparisonBefore, comparisonAfter) === "STABLE"
+    ? "COHERENT" as const
+    : complete ? "PARTIAL" as const : "NOT_PROVEN" as const;
+  const observationId = createHash("sha256")
+    .update(rootPath).update("\0").update(input.comparisonRef).update("\0")
+    .update(headBefore.stdout).update("\0").update(comparisonBefore.stdout).update("\0")
+    .update(statusBase.stdout).update("\0").update(unstagedBase.stdout).update("\0").update(stagedBase.stdout)
+    .update("\0").update(headAfter.stdout).update("\0").update(comparisonAfter.stdout).update("\0").update(observedAt)
+    .digest("hex");
   return { rootPath,comparisonRef:input.comparisonRef,branch,headBefore,comparisonBefore,status,unstagedDiff,stagedDiff,headAfter,comparisonAfter,
     completeness:complete?"COMPLETE":"PARTIAL",cleanliness:observationComplete?(dirty?"DIRTY":anchorsComplete?"CLEAN":"UNKNOWN"):"UNKNOWN",
-    headStability:stability(headBefore,headAfter),comparisonRefStability:stability(comparisonBefore,comparisonAfter),alignment:head&&comparison?head===comparison?"EQUAL":"DIFFERENT":"UNKNOWN" };
+    headStability:stability(headBefore,headAfter),comparisonRefStability:stability(comparisonBefore,comparisonAfter),alignment:head&&comparison?head===comparison?"EQUAL":"DIFFERENT":"UNKNOWN",
+    observationId, observedAt, observationSource:"LOCAL_READONLY_GIT", observationCoherence, statusDigest,
+    localVsComparisonRef: localVsComparison(relationship), worktreeIdentity };
 }

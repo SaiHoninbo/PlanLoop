@@ -164,6 +164,10 @@ const engineeringWorkStatusQuerySchema = z.object({
   observationNonce: z.string().regex(/^[A-Za-z0-9_-]{8,256}$/u).optional(),
   observationIssuedAt: z.string().datetime({ offset: true }).optional(),
   observationDeviceKeySignature: z.string().regex(/^[A-Za-z0-9_-]{86}$/u).optional(),
+  observationId: z.string().regex(/^[a-f0-9]{64}$/i).optional(),
+  observationObservedAt: z.string().datetime({ offset: true }).optional(),
+  observationCoherence: z.enum(["COHERENT", "PARTIAL", "NOT_PROVEN"]).optional(),
+  worktreeIdentityDigest: z.string().regex(/^[a-f0-9]{64}$/i).optional(),
 }).strict();
 const freshSessionWorkContextQuerySchema = z.object({
   sessionId: uuid.optional(),
