@@ -119,6 +119,90 @@ struct DesktopStoreTests {
     }
 
     @Test
+    func migratesPersistedTemporaryLaneToManagedHostnameAndPort() throws {
+        let configurationURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PlanLoopDesktopLegacyLane-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: configurationURL) }
+
+        var legacyConfiguration = DesktopConfiguration(
+            tunnelHostname: DesktopConfiguration.legacyTemporaryMCPHostname,
+            localPort: DesktopConfiguration.legacyTemporaryMCPPort,
+            cloudBaseURL: "https://cloud.example.test",
+        )
+        legacyConfiguration.activeSessionId = "session-preserved"
+        try JSONEncoder().encode(legacyConfiguration).write(to: configurationURL)
+
+        let store = DesktopStore(configurationURL: configurationURL)
+
+        #expect(store.configuration.tunnelHostname == DesktopConfiguration.managedMCPHostname)
+        #expect(store.configuration.localPort == DesktopConfiguration.managedMCPPort)
+        #expect(store.configuration.cloudBaseURL == "https://cloud.example.test")
+        #expect(store.configuration.activeSessionId == "session-preserved")
+
+        let persisted = try JSONDecoder().decode(
+            DesktopConfiguration.self,
+            from: Data(contentsOf: configurationURL),
+        )
+        #expect(persisted.tunnelHostname == DesktopConfiguration.managedMCPHostname)
+        #expect(persisted.localPort == DesktopConfiguration.managedMCPPort)
+    }
+
+    @Test
+    func preservesCurrentAndUnrelatedConfigurationValuesDuringLoad() throws {
+        let currentURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PlanLoopDesktopCurrentConfig-\(UUID().uuidString).json")
+        let customURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PlanLoopDesktopCustomConfig-\(UUID().uuidString).json")
+        defer {
+            try? FileManager.default.removeItem(at: currentURL)
+            try? FileManager.default.removeItem(at: customURL)
+        }
+
+        let currentConfiguration = DesktopConfiguration(
+            tunnelHostname: DesktopConfiguration.managedMCPHostname,
+            localPort: DesktopConfiguration.managedMCPPort,
+            cloudBaseURL: "https://current.example.test",
+        )
+        let currentData = try JSONEncoder().encode(currentConfiguration)
+        try currentData.write(to: currentURL)
+        let currentStore = DesktopStore(configurationURL: currentURL)
+        #expect(currentStore.configuration.tunnelHostname == DesktopConfiguration.managedMCPHostname)
+        #expect(currentStore.configuration.localPort == DesktopConfiguration.managedMCPPort)
+        #expect(try Data(contentsOf: currentURL) == currentData)
+
+        let customConfiguration = DesktopConfiguration(
+            tunnelHostname: "custom.example.test",
+            localPort: DesktopConfiguration.legacyTemporaryMCPPort,
+            cloudBaseURL: "https://custom.example.test",
+        )
+        let customData = try JSONEncoder().encode(customConfiguration)
+        try customData.write(to: customURL)
+        let customStore = DesktopStore(configurationURL: customURL)
+        #expect(customStore.configuration.tunnelHostname == "custom.example.test")
+        #expect(customStore.configuration.localPort == DesktopConfiguration.legacyTemporaryMCPPort)
+        #expect(customStore.configuration.cloudBaseURL == "https://custom.example.test")
+        #expect(try Data(contentsOf: customURL) == customData)
+    }
+
+    @Test
+    func migratesLegacyHostnameWithoutOverwritingAnUnrelatedPort() throws {
+        let configurationURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PlanLoopDesktopLegacyHostname-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: configurationURL) }
+
+        let legacyConfiguration = DesktopConfiguration(
+            tunnelHostname: DesktopConfiguration.legacyTemporaryMCPHostname,
+            localPort: 8999,
+        )
+        try JSONEncoder().encode(legacyConfiguration).write(to: configurationURL)
+
+        let store = DesktopStore(configurationURL: configurationURL)
+
+        #expect(store.configuration.tunnelHostname == DesktopConfiguration.managedMCPHostname)
+        #expect(store.configuration.localPort == 8999)
+    }
+
+    @Test
     func explicitAliasConfirmationPersistsOnlySelectedCanonicalAlias() throws {
         let repository = try makeRepository(remote: "https://github.com/SaiHoninbo/PlanLoop.git")
         let configuration = FileManager.default.temporaryDirectory

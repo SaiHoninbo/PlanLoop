@@ -892,24 +892,6 @@ final class DesktopStore: ObservableObject {
         }
     }
 
-    func saveCloudflareToken(_ token: String) {
-        do {
-            try tunnelService.saveToken(token)
-            notice = "Cloudflare token 已保存至 Keychain。"
-        } catch {
-            notice = error.localizedDescription
-        }
-    }
-
-    func removeCloudflareToken() {
-        do {
-            try tunnelService.removeToken()
-            notice = "Cloudflare token 已從 Keychain 移除。"
-        } catch {
-            notice = error.localizedDescription
-        }
-    }
-
     nonisolated static func isCanonicalRepositoryAlias(_ alias: String) -> Bool {
         guard !alias.isEmpty, alias.utf8.count <= 64,
               let first = alias.utf8.first,
@@ -966,7 +948,7 @@ final class DesktopStore: ObservableObject {
                 refreshProductReadiness()
                 return
             }
-            notice = "Cloud repository authority 已 materialize；Desktop 正式 runtime 使用 planloop-tunnel / local 8888。Descriptor：\(managedRuntime.descriptorURL.lastPathComponent)"
+            notice = "Cloud repository authority 已 materialize；Desktop 正式 managed runtime 使用 local 8888。Descriptor：\(managedRuntime.descriptorURL.lastPathComponent)"
             chatGPTReadbackIngress.beginSession()
             chatGPTReadbackIngress.start()
             runtimeService.startManaged(
@@ -1010,10 +992,29 @@ final class DesktopStore: ObservableObject {
               var value = try? JSONDecoder().decode(DesktopConfiguration.self, from: data) else {
             return DesktopConfiguration()
         }
+
+        var requiresMigration = false
+
+        // The persisted temporary lane used a distinct hostname and port.
+        // Migrate only that exact, proven product pair; a custom hostname or
+        // custom port is user-owned data and must remain untouched.
+        if value.tunnelHostname == DesktopConfiguration.legacyTemporaryMCPHostname {
+            value.tunnelHostname = DesktopConfiguration.managedMCPHostname
+            requiresMigration = true
+            if value.localPort == DesktopConfiguration.legacyTemporaryMCPPort {
+                value.localPort = DesktopConfiguration.managedMCPPort
+                requiresMigration = true
+            }
+        }
+
         let migratedRoots = value.roots.filter { $0.alias != "desktop_control" }
-        guard migratedRoots.count != value.roots.count else { return value }
-        value.roots = migratedRoots
-        persistMigratedConfiguration(value, to: url)
+        if migratedRoots.count != value.roots.count {
+            value.roots = migratedRoots
+            requiresMigration = true
+        }
+        if requiresMigration {
+            persistMigratedConfiguration(value, to: url)
+        }
         return value
     }
 

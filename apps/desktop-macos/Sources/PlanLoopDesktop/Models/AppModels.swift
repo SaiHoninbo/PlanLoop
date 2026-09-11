@@ -38,10 +38,21 @@ struct RepoRoot: Codable, Hashable, Identifiable, Sendable {
 }
 
 struct DesktopConfiguration: Codable {
+    /// The public origin used by the formal Desktop-managed MCP runtime.
+    ///
+    /// This is deliberately owned by the Desktop configuration contract so
+    /// launch, tunnel reachability, and persisted-config migration cannot
+    /// drift to different hostnames.
+    static let managedMCPHostname = "mcp.foodiebro.tech"
     static let managedMCPPort = 8888
 
+    /// Values written by the retired temporary Desktop lane.  They are kept
+    /// only as migration markers; new configuration must never emit them.
+    static let legacyTemporaryMCPHostname = "planloop-tunnel.foodiebro.tech"
+    static let legacyTemporaryMCPPort = 8788
+
     var roots: [RepoRoot] = []
-    var tunnelHostname: String = "mcp.foodiebro.tech"
+    var tunnelHostname: String = DesktopConfiguration.managedMCPHostname
     var localPort: Int = DesktopConfiguration.managedMCPPort
     var cloudflareAccessExpected: Bool = true
     var cloudBaseURL: String = ""
@@ -55,7 +66,7 @@ struct DesktopConfiguration: Codable {
 
     init(
         roots: [RepoRoot] = [],
-        tunnelHostname: String = "mcp.foodiebro.tech",
+        tunnelHostname: String = DesktopConfiguration.managedMCPHostname,
         localPort: Int = DesktopConfiguration.managedMCPPort,
         cloudflareAccessExpected: Bool = true,
         cloudBaseURL: String = "",
@@ -99,7 +110,7 @@ struct DesktopConfiguration: Codable {
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         roots = try container.decodeIfPresent([RepoRoot].self, forKey: .roots) ?? []
-        tunnelHostname = try container.decodeIfPresent(String.self, forKey: .tunnelHostname) ?? "mcp.foodiebro.tech"
+        tunnelHostname = try container.decodeIfPresent(String.self, forKey: .tunnelHostname) ?? DesktopConfiguration.managedMCPHostname
         localPort = try container.decodeIfPresent(Int.self, forKey: .localPort) ?? DesktopConfiguration.managedMCPPort
         cloudflareAccessExpected = try container.decodeIfPresent(Bool.self, forKey: .cloudflareAccessExpected) ?? true
         cloudBaseURL = try container.decodeIfPresent(String.self, forKey: .cloudBaseURL) ?? ""
@@ -194,7 +205,7 @@ struct TunnelSnapshot {
     var state: TunnelState = .notConfigured
     var accessState: AccessState = .notConfigured
     var endpoint: String = ""
-    var message: String = "尚未設定 Cloudflare Tunnel"
+    var message: String = "尚未設定受管 Cloudflare Tunnel credential"
 }
 
 enum AuthorityBrokerState: String {

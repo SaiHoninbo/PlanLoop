@@ -23,7 +23,7 @@ final class CloudflareTunnelService: ObservableObject {
     func refreshTokenState() {
         tokenConfigured = (try? keychain.readTunnelToken())?.map { !$0.isEmpty } ?? false
         if snapshot.state == .notConfigured && tokenConfigured {
-            snapshot.message = "Cloudflare token 已存入 Keychain"
+            snapshot.message = "受管 tunnel credential 已存入 Keychain"
         }
     }
 
@@ -33,14 +33,14 @@ final class CloudflareTunnelService: ObservableObject {
         try keychain.saveTunnelToken(trimmed)
         tokenConfigured = true
         snapshot.state = .disconnected
-        snapshot.message = "Cloudflare token 已安全保存至 macOS Keychain"
+        snapshot.message = "受管 tunnel credential 已安全保存至 macOS Keychain"
     }
 
     func removeToken() throws {
         try keychain.deleteTunnelToken()
         tokenConfigured = false
         if process.isRunning { stop() }
-        snapshot = TunnelSnapshot(message: "尚未設定 Cloudflare Tunnel")
+        snapshot = TunnelSnapshot(message: "尚未設定受管 Cloudflare Tunnel credential")
     }
 
     func start(configuration: DesktopConfiguration) {
@@ -50,12 +50,12 @@ final class CloudflareTunnelService: ObservableObject {
             return
         }
         guard !configuration.tunnelHostname.isEmpty else {
-            fail("請先設定 Cloudflare hostname")
+            fail("尚未配置受管 tunnel hostname；請聯絡部署管理員")
             return
         }
         guard let token = try? keychain.readTunnelToken(), !token.isEmpty else {
             snapshot.state = .notConfigured
-            snapshot.message = "請先在設定中保存 Cloudflare Tunnel token"
+            snapshot.message = "尚未配置受管 tunnel credential；請聯絡部署管理員"
             return
         }
 

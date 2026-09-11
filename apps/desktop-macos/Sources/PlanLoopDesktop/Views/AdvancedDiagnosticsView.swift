@@ -153,7 +153,7 @@ struct TunnelCard: View {
         StatusCard(title: "Cloudflare Tunnel", systemImage: "network") {
             StatusLine(label: "process", value: snapshot.state.title, tint: tint(snapshot.state))
             StatusLine(label: "edge", value: snapshot.accessState.title, tint: tint(snapshot.accessState))
-            StatusLine(label: "token", value: tokenConfigured ? "Keychain 已設定" : "未設定", tint: tokenConfigured ? .green : .orange)
+            StatusLine(label: "managed credential", value: tokenConfigured ? "Keychain 已設定" : "未設定", tint: tokenConfigured ? .green : .orange)
             if !snapshot.endpoint.isEmpty {
                 Button(snapshot.endpoint, action: openEndpoint)
                     .buttonStyle(.link)
