@@ -105,6 +105,8 @@ export async function createProductionServer(env: NodeJS.ProcessEnv = process.en
     bootstrapOauth,
     accountAuth,
     resolveMembership: (identity, workspaceId) => membershipStore.resolveMembership(identity, workspaceId),
+    resolveFreshSessionWorkspaces: (identity) => membershipStore.resolveFreshSessionWorkspaces(identity),
+    resolveFreshSessionRepositories: (identity, workspaceId) => membershipStore.resolveFreshSessionRepositories(identity, workspaceId),
     resolveFreshSessionIdentity: (identity) => membershipStore.resolveSubjectIdentity(identity),
     recoverMembership,
     onMembershipResolutionRejected: logMembershipResolutionRejected,

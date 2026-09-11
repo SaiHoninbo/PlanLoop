@@ -30,12 +30,12 @@ test("reserved descriptor keys fail closed", () => {
 });
 
 test("frozen surface names remain unique and versioned", () => {
-  assert.equal(FROZEN_TOOL_NAMES.length, 19);
-  assert.equal(new Set(FROZEN_TOOL_NAMES).size, 19);
+  assert.equal(FROZEN_TOOL_NAMES.length, 20);
+  assert.equal(new Set(FROZEN_TOOL_NAMES).size, 20);
 });
 
-test("a nineteen-tool payload must use the frozen names", () => {
-  const tools = Array.from({ length: 19 }, (_, index) => ({ name: `fake_${index}` }));
+test("a twenty-tool payload must use the frozen names", () => {
+  const tools = Array.from({ length: 20 }, (_, index) => ({ name: `fake_${index}` }));
   assert.throws(() => fingerprintToolSurface({ tools }));
 });
 
@@ -87,11 +87,11 @@ test("status readback derives a bounded descriptor and human metadata fingerprin
   };
   applyReadonlyToolContract(server);
   const readback = buildToolSurfaceStatusReadback(server);
-  assert.equal(readback.descriptor_fingerprint.tool_count, 19);
+  assert.equal(readback.descriptor_fingerprint.tool_count, 20);
   assert.deepEqual(readback.descriptor_fingerprint.tool_names, FROZEN_TOOL_NAMES);
   assert.match(readback.descriptor_fingerprint.digest, /^[a-f0-9]{64}$/);
   assert.match(readback.human_metadata_fingerprint.digest, /^[a-f0-9]{64}$/);
-  assert.equal(readback.tools.length, 19);
+  assert.equal(readback.tools.length, 20);
   assert.deepEqual(readback.readonly_annotations, {
     readOnlyHint: true,
     destructiveHint: false,

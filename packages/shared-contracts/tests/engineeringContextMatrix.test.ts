@@ -50,6 +50,16 @@ describe("EngineeringContextMatrix", () => {
     expect(deriveEngineeringContextClaimCeiling({ visibility: "FRESH_READ", consistency: "CONSISTENT", runtime: "DISCONNECTED", evidence: { provenance: "PROVEN", freshness: "FRESH", coverage: "COMPLETE", applicability: "NOT_PROVEN", verification: "NOT_PROVEN", runtimeExecution: "NOT_PROVEN" } })).toBe("PARTIAL_REPO_EVIDENCE");
   });
 
+  it("permits the fresh repository ceiling only with a proven reality projection", () => {
+    expect(deriveEngineeringContextClaimCeiling({
+      visibility: "FRESH_READ",
+      consistency: "CONSISTENT",
+      runtime: "DISCONNECTED",
+      evidence: { provenance: "PROVEN", freshness: "FRESH", coverage: "COMPLETE", applicability: "NOT_PROVEN", verification: "NOT_PROVEN", runtimeExecution: "NOT_PROVEN" },
+      repositoryReality: { observationCoherence: "COHERENT", worktreeIdentity: "PROVEN", goalWorktreeBinding: "PROVEN" },
+    })).toBe("FRESH_REPO_EVIDENCE");
+  });
+
   it("allows PM acceptance with declared limits without runtime evidence", () => {
     const matrix = buildEngineeringContextMatrix(fresh({ pmAcceptance: { status: "ACCEPTED_WITH_DECLARED_LIMITS", acceptedClaimCeiling: "VERIFIED_EVIDENCE", provenance } }));
     expect(matrix.claimCeiling).toBe("VERIFIED_EVIDENCE");

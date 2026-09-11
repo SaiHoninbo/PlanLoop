@@ -48,6 +48,7 @@ import { registerPlanloopSemanticTools } from "./tools/planloopSemantic.js";
 import { registerPmInteractiveSurface } from "./apps/pmInteractiveSurface.js";
 import { registerGenesisAdmissionHandoff } from "./apps/genesisAdmissionHandoff.js";
 import { registerGenesisAdmissionIntentTool } from "./tools/genesisAdmissionIntent.js";
+import { registerEngineeringWorkStatusTool } from "./tools/engineeringWorkStatus.js";
 import { buildProjectsMcpServer, parseProjectsBearer, PROJECTS_MCP_PATH } from "./projects/projectsMcp.js";
 import { ProjectsCloudClient, ProjectsCloudError } from "./projects/projectsCloudClient.js";
 import { EngineeringIntentCloudClient, EngineeringIntentCloudError } from "./pm/engineeringIntentCloudClient.js";
@@ -520,7 +521,7 @@ async function sendRenderedViewerPage(
   res.status(rendered.statusCode).type("html").send(rendered.html);
 }
 
-function buildMcpServer(policyContext: Awaited<ReturnType<typeof createPolicyContext>>): McpServer {
+function buildMcpServer(policyContext: Awaited<ReturnType<typeof createPolicyContext>>, controlPlaneClient?: ControlPlaneClient, traceContext?: McpTraceContext): McpServer {
   const server = new McpServer(
     {
       name: SERVER_NAME,
@@ -542,13 +543,14 @@ function buildMcpServer(policyContext: Awaited<ReturnType<typeof createPolicyCon
   registerRepositoryGitSnapshotTool(server, policyContext);
   registerPlanloopSemanticTools(server, policyContext);
   registerGenesisAdmissionIntentTool(server, policyContext);
+  registerEngineeringWorkStatusTool(server, policyContext, controlPlaneClient, traceContext);
   registerPmInteractiveSurface(server);
   applyReadonlyToolContract(server);
 
   return server;
 }
 
-function buildModernMcpServer(policyContext: Awaited<ReturnType<typeof createPolicyContext>>): ModernMcpServer {
+function buildModernMcpServer(policyContext: Awaited<ReturnType<typeof createPolicyContext>>, controlPlaneClient?: ControlPlaneClient, traceContext?: McpTraceContext): ModernMcpServer {
   const server = new ModernMcpServer(
     {
       name: SERVER_NAME,
@@ -574,6 +576,7 @@ function buildModernMcpServer(policyContext: Awaited<ReturnType<typeof createPol
   registerRepositoryGitSnapshotTool(compatibleServer, policyContext);
   registerPlanloopSemanticTools(compatibleServer, policyContext);
   registerGenesisAdmissionIntentTool(compatibleServer, policyContext);
+  registerEngineeringWorkStatusTool(compatibleServer, policyContext, controlPlaneClient, traceContext);
   registerPmInteractiveSurface(compatibleServer);
   applyReadonlyToolContract(server);
 
@@ -827,7 +830,7 @@ export function createReadonlyApp(
 
   // Engineering Intent writes are an independent, human-bearer-authenticated
   // PM lane. The canonical /mcp filesystem connector remains readonly and
-  // keeps its frozen nineteen-tool surface; this route only exposes the two
+  // keeps its frozen twenty-tool surface; this route only exposes the two
   // typed Cloud Intent operations.
   app.post(PM_INTENT_MCP_PATH, async (req: Request, res: Response) => {
     try {
@@ -968,6 +971,7 @@ export function createReadonlyApp(
               authority,
               policyContext.searchEngine,
             );
+            requestPolicyContext = { ...requestPolicyContext, capabilityToken: exchange.capabilityToken };
             requestPolicyContext = await attachAuthoritativeGoalReadback(
               requestPolicyContext,
               controlPlaneClient,
@@ -1037,6 +1041,7 @@ export function createReadonlyApp(
             authority,
             policyContext.searchEngine,
           );
+          requestPolicyContext = { ...requestPolicyContext, capabilityToken: capability };
           requestPolicyContext = await attachAuthoritativeGoalReadback(
             requestPolicyContext,
             controlPlaneClient,
@@ -1121,13 +1126,13 @@ export function createReadonlyApp(
 
         const modernHandler = createModernProtocolHandler(
           requestPolicyContext,
-          buildModernMcpServer,
+          context => buildModernMcpServer(context, controlPlaneClient, traceContext),
         );
         await modernHandler.handle(req, res, req.body);
         return;
       }
 
-      const server = buildMcpServer(requestPolicyContext);
+      const server = buildMcpServer(requestPolicyContext, controlPlaneClient, traceContext);
       const protocolAdapter = createLegacyProtocolAdapter();
       const protocolHeader = req.headers["mcp-protocol-version"];
       const protocolVersion = Array.isArray(protocolHeader) ? protocolHeader[0] : protocolHeader;

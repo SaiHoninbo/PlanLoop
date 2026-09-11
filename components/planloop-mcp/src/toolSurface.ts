@@ -4,7 +4,7 @@ import { PM_INTERACTIVE_SURFACE_URI } from "./apps/pmInteractiveSurface.js";
 /** The descriptor fingerprint is deliberately independent of transport. */
 export const TOOL_SURFACE_ALGORITHM = "PLANLOOP_MCP_TOOL_SURFACE_V1" as const;
 export const FROZEN_TOOL_NAMES = [
-  "list_dir", "list_repositories", "planloop_context_get", "planloop_genesis_admission_intent_prepare", "planloop_goal_state_get",
+  "list_dir", "list_repositories", "planloop_context_get", "planloop_engineering_work_status_get", "planloop_genesis_admission_intent_prepare", "planloop_goal_state_get",
   "planloop_implementation_gap_get", "planloop_project_state_get", "planloop_review_packet_get",
   "planloop_run_get", "planloop_runs_list", "planloop_source_change_summary_get", "read_file",
   "read_files", "repo_git_snapshot_get", "resolve_repository", "review_skills_list", "review_skills_resolve",
@@ -40,6 +40,7 @@ export const PHASE2_TOOL_ROUTING_GUIDANCE: Readonly<Record<string, string>> = Ob
   review_skills_validate: "Use to validate a Review Skills request or registry projection without making an acceptance decision.",
   search_text: "Use for bounded literal text search under an explicitly selected allowlisted root after repository resolution. Next best tool: read_file for a hit, then read_files for known related files; broaden a zero-hit search at most once.",
   repo_git_snapshot_get: "Use to read current local Git branch, HEAD, comparison ref, cleanliness, and bounded changed-path metadata for an explicit repository alias. It never writes, refreshes remotes, or exposes absolute paths.",
+  planloop_engineering_work_status_get: "Use to read the authoritative engineering work-status composition for the bound session and repository, including repo-wide execution coverage. It never grants execution or approval authority.",
 });
 
 export type FrozenToolName = typeof FROZEN_TOOL_NAMES[number];
@@ -69,6 +70,7 @@ export const HUMAN_TOOL_TITLES: Readonly<Record<FrozenToolName, string>> = Objec
   review_skills_validate: "Validate Review Skill",
   repo_git_snapshot_get: "Get Repository Git Snapshot",
   search_text: "Search Text",
+  planloop_engineering_work_status_get: "Get Engineering Work Status",
 });
 
 const HUMAN_TOOL_DESCRIPTIONS: Readonly<Record<FrozenToolName, string>> = Object.freeze({
@@ -91,6 +93,7 @@ const HUMAN_TOOL_DESCRIPTIONS: Readonly<Record<FrozenToolName, string>> = Object
   review_skills_validate: "Validate a Review Skills request or registry projection.",
   search_text: "Search bounded literal text beneath an allowlisted repository root.",
   repo_git_snapshot_get: "Read a bounded local Git snapshot for an explicit repository and local comparison ref.",
+  planloop_engineering_work_status_get: "Read authoritative engineering work status for the bound session and repository.",
 });
 
 type ToolRegistryEntry = {

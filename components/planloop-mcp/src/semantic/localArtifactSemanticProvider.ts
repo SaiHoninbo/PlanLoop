@@ -71,8 +71,38 @@ export interface RunSummaryProjection {
   route_type: string;
   recommended_next_gate: string;
   artifact_availability: string;
+  handoff_footer: HandoffFooterProjection;
   source: "local_artifact_only";
   authority: "NOT_PROVEN";
+}
+
+/**
+ * Existing run-artifact truth projected for Desktop / Plugin consumers. This
+ * deliberately reports Chat/Turn fields as unavailable until a real provider
+ * supplies them; it is not a second execution lifecycle.
+ */
+export interface HandoffFooterProjection {
+  schema_version: 1;
+  authority: "OBSERVATION_ONLY";
+  role: "READONLY_OBSERVER";
+  state: string;
+  next_actor: string;
+  goal_identity: { run_id: string };
+  summary: string;
+  temporal_provenance: {
+    observed_at: string;
+    timezone: "UTC";
+    freshness_basis: "RUN_ID_CREATED_AT";
+    freshness: "NOT_OBSERVABLE";
+  };
+  execution_surface: {
+    repository: string;
+    chats: readonly unknown[];
+    active_chat: null;
+    progress: "NOT_PROVEN";
+    terminal_state: "NOT_PROVEN";
+    termination_notification: "NOT_PROVEN";
+  };
 }
 
 export interface RunDetailProjection extends RunSummaryProjection {
@@ -118,6 +148,17 @@ export interface AuthoritativeGoalReadbackProjection {
   bound_at: string;
   contract_digest: string;
   contract_schema_version: number;
+  provider_thread: {
+    provider_goal_id: string;
+    provider_thread_id: string;
+    reusable: boolean;
+    execution_state: "ACTIVE_ATTESTED" | "TERMINAL" | "BOUND_NOT_PROVEN";
+    objective: string | null;
+    observed_at: string | null;
+    expires_at: string | null;
+    terminal_disposition: string | null;
+    terminal_at: string | null;
+  } | null;
 }
 
 export interface ProjectStateProjection {
@@ -199,9 +240,43 @@ function safeRunId(value: string): boolean {
 }
 
 function runTimestamp(runId: string): string {
+  const iso = runObservedAt(runId);
+  return iso === "unavailable" ? iso : iso.replace("T", " ").replace("Z", " UTC");
+}
+
+function runObservedAt(runId: string): string {
   if (!RUN_ID_PATTERN.test(runId)) return "unavailable";
-  const iso = `${runId.slice(0, 4)}-${runId.slice(4, 6)}-${runId.slice(6, 8)}T${runId.slice(9, 11)}:${runId.slice(11, 13)}:${runId.slice(13, 15)}Z`;
-  return iso.replace("T", " ").replace("Z", " UTC");
+  return `${runId.slice(0, 4)}-${runId.slice(4, 6)}-${runId.slice(6, 8)}T${runId.slice(9, 11)}:${runId.slice(11, 13)}:${runId.slice(13, 15)}Z`;
+}
+
+function handoffFooter(
+  runId: string,
+  reviewResult: string,
+  recommendedNextGate: string,
+): HandoffFooterProjection {
+  return {
+    schema_version: 1,
+    authority: "OBSERVATION_ONLY",
+    role: "READONLY_OBSERVER",
+    state: reviewResult,
+    next_actor: recommendedNextGate,
+    goal_identity: { run_id: runId },
+    summary: safeEvidenceText(`${reviewResult} / ${recommendedNextGate}`),
+    temporal_provenance: {
+      observed_at: runObservedAt(runId),
+      timezone: "UTC",
+      freshness_basis: "RUN_ID_CREATED_AT",
+      freshness: "NOT_OBSERVABLE",
+    },
+    execution_surface: {
+      repository: "local_artifact_only",
+      chats: [],
+      active_chat: null,
+      progress: "NOT_PROVEN",
+      terminal_state: "NOT_PROVEN",
+      termination_notification: "NOT_PROVEN",
+    },
+  };
 }
 
 async function readText(filePath: string, maxBytes: number): Promise<string | null> {
@@ -773,16 +848,19 @@ export class LocalArtifactSemanticProvider {
       handoff !== null,
       await this.safeExists(path.join(".orchestrator", "runs", runId, "execution-prep-handoff.md")),
     ].filter(Boolean).length;
+    const reviewResult = safeEvidenceText(scalar(review, "review_result"));
+    const recommendedNextGate = safeEvidenceText(
+      decision?.recommended_next_gate ?? review?.recommended_next_gate,
+    );
     return {
       run_id: runId,
       created_at: runTimestamp(runId),
-      review_result: safeEvidenceText(scalar(review, "review_result")),
+      review_result: reviewResult,
       decision_outcome: safeEvidenceText(scalar(decision, "decision_outcome")),
       route_type: safeEvidenceText(scalar(handoff, "route_type")),
-      recommended_next_gate: safeEvidenceText(
-        decision?.recommended_next_gate ?? review?.recommended_next_gate,
-      ),
+      recommended_next_gate: recommendedNextGate,
       artifact_availability: `${artifactCount}/5 artifacts available`,
+      handoff_footer: handoffFooter(runId, reviewResult, recommendedNextGate),
       source: "local_artifact_only",
       authority: "NOT_PROVEN",
       request_summary: firstHeading(request),
@@ -854,6 +932,17 @@ export class LocalArtifactSemanticProvider {
           bound_at: readback.binding.boundAt,
           contract_digest: readback.goalVersion.contractDigest,
           contract_schema_version: readback.goalVersion.contractSchemaVersion,
+          provider_thread: readback.providerThread ? {
+            provider_goal_id: readback.providerThread.providerGoalId,
+            provider_thread_id: readback.providerThread.providerThreadId,
+            reusable: readback.providerThread.reusable,
+            execution_state: readback.providerThread.executionState,
+            objective: readback.providerThread.objective,
+            observed_at: readback.providerThread.observedAt,
+            expires_at: readback.providerThread.expiresAt,
+            terminal_disposition: readback.providerThread.terminalDisposition,
+            terminal_at: readback.providerThread.terminalAt,
+          } : null,
         },
       };
     }

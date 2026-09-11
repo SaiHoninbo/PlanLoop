@@ -2,8 +2,10 @@ import {
   engineeringIntentDigest,
   parseEngineeringIntent,
   parseEngineeringIntentBootstrap,
+  parseFreshSessionWorkContextDiscoveryReadback,
   parseFreshSessionWorkContextReadback,
   type FreshSessionWorkContextReadback,
+  type FreshSessionWorkContextDiscoveryReadback,
   type EngineeringIntent,
   type EngineeringIntentBootstrapContext,
 } from "@planloop/shared-contracts";
@@ -34,6 +36,12 @@ export interface EngineeringIntentRevisionAppendRequest {
 
 export interface FreshSessionWorkContextRequest {
   sessionId?: string;
+  repositoryId?: string;
+  projectRef?: string;
+}
+
+export interface FreshSessionWorkContextDiscoveryQuery {
+  workspaceId?: string;
   repositoryId?: string;
   projectRef?: string;
 }
@@ -242,6 +250,27 @@ export class EngineeringIntentCloudClient {
     });
     assertObject(response);
     return this.readBootstrap(bearer, input.intentId, input.workspaceId);
+  }
+
+  /** Read-only bounded Workspace/Repo/Intent candidates for a new session. */
+  async readFreshSessionWorkContext(
+    bearer: string,
+    query: FreshSessionWorkContextDiscoveryQuery = {},
+  ): Promise<FreshSessionWorkContextDiscoveryReadback> {
+    if (query.workspaceId !== undefined) validateUuid(query.workspaceId, "workspaceId");
+    if (query.repositoryId !== undefined) validateUuid(query.repositoryId, "repositoryId");
+    if (query.projectRef !== undefined) validateIntentId(query.projectRef);
+    const params = new URLSearchParams();
+    if (query.workspaceId) params.set("workspaceId", query.workspaceId);
+    if (query.repositoryId) params.set("repositoryId", query.repositoryId);
+    if (query.projectRef) params.set("projectRef", query.projectRef);
+    const suffix = params.toString() ? `?${params.toString()}` : "";
+    const payload = await this.request(bearer, `/v1/fresh-session-work-context${suffix}`, { method: "GET" });
+    try {
+      return parseFreshSessionWorkContextDiscoveryReadback(payload);
+    } catch {
+      throw new EngineeringIntentCloudError("CLOUD_RESPONSE_INVALID", "Cloud fresh-session work-context response is malformed.", 502);
+    }
   }
 
   /** Read-only fresh-session WorkContext resolution; no Intent/Goal is created. */

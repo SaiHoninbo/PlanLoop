@@ -601,6 +601,7 @@ private enum CloudRequestOperation {
     case providerGoalAdoption
     case genesisAdmission
     case engineeringWorkStatus
+    case freshSessionWorkContextDiscovery
 
     var name: String {
         switch self {
@@ -618,6 +619,7 @@ private enum CloudRequestOperation {
         case .providerGoalAdoption: return "providerGoalAdoption"
         case .genesisAdmission: return "genesisAdmission"
         case .engineeringWorkStatus: return "engineeringWorkStatus"
+        case .freshSessionWorkContextDiscovery: return "freshSessionWorkContextDiscovery"
         }
     }
 
@@ -636,6 +638,7 @@ private enum CloudRequestOperation {
         case .providerGoalAdoption: return "/v1/provider-goals/adoption"
         case .genesisAdmission: return "/v1/genesis"
         case .engineeringWorkStatus: return "/v1/engineering-work-status"
+        case .freshSessionWorkContextDiscovery: return "/v1/fresh-session-work-context"
         }
     }
 }
@@ -1345,6 +1348,105 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, @unchecked Se
               (response.localObservationAttestation.issuedAt != nil) == (currentBranch != nil && currentHead != nil && currentStatusDigest != nil),
               response.contentDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil else {
             throw CloudDeviceClientError.invalidResponse
+        }
+        return response
+    }
+
+    /// Reads bounded Workspace/Repo/Intent candidates for a newly opened session.
+    /// The endpoint is human-authenticated and intentionally carries no
+    /// ControlSession or Intent requirement. It is only exposed through the
+    /// explicit discovery protocol; normal lifecycle startup never calls it.
+    func fetchFreshSessionWorkContext(
+        accessToken: String,
+        workspaceId: String?,
+        repositoryId: String?,
+        projectRef: String?,
+    ) async throws -> FreshSessionWorkContextDiscoveryCloudReadback {
+        guard var components = URLComponents(url: baseURL.appendingPathComponent("v1/fresh-session-work-context"), resolvingAgainstBaseURL: false) else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        var queryItems: [URLQueryItem] = []
+        if let workspaceId { queryItems.append(URLQueryItem(name: "workspaceId", value: workspaceId)) }
+        if let repositoryId { queryItems.append(URLQueryItem(name: "repositoryId", value: repositoryId)) }
+        if let projectRef { queryItems.append(URLQueryItem(name: "projectRef", value: projectRef)) }
+        components.queryItems = queryItems.isEmpty ? nil : queryItems
+        guard let url = components.url else { throw CloudDeviceClientError.invalidResponse }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        let response: FreshSessionWorkContextDiscoveryCloudReadback = try await execute(
+            request,
+            operation: .freshSessionWorkContextDiscovery,
+        )
+        guard response.kind == "planloop.fresh-session-work-context-discovery",
+              response.version == 1,
+              response.authority == "CLOUD_AUTHORITATIVE",
+              response.source == "CLOUD_CONTROL_PLANE",
+              response.executionAuthorized == false,
+              response.workspaceCandidates.count <= 32,
+              response.repositoryCandidates.count <= 32,
+              response.candidates.count <= 32,
+              response.contentDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
+              parseGenesisTimestamp(response.observedAt) != nil else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        let validUUID = { (value: String) in UUID(uuidString: value) != nil }
+        let hasNoControlCharacters = { (value: String) in value.rangeOfCharacter(from: .controlCharacters) == nil }
+        let validIntentId = { (value: String) in
+            value.range(of: "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$", options: .regularExpression) != nil && hasNoControlCharacters(value)
+        }
+        let validAlias = { (value: String) in
+            value.range(of: "^[a-z0-9][a-z0-9._-]{0,63}$", options: .regularExpression) != nil
+        }
+        let validState = Set(["INTENT_DRAFT", "NEEDS_ENGINEERING_READBACK", "NEEDS_HUMAN_DECISION", "INTENT_READY"])
+        guard response.workspaceCandidates.allSatisfy({ candidate in
+            validUUID(candidate.organizationId) && validUUID(candidate.workspaceId) &&
+            (candidate.membershipId.map(validUUID) ?? true) &&
+            candidate.status == "ACTIVE" && !candidate.role.isEmpty && candidate.role.count <= 64 && hasNoControlCharacters(candidate.role) &&
+            (candidate.displayName.map { !$0.isEmpty && $0.count <= 256 && hasNoControlCharacters($0) } ?? true)
+        }), response.repositoryCandidates.allSatisfy({ candidate in
+            validUUID(candidate.organizationId) && validUUID(candidate.workspaceId) && validUUID(candidate.repositoryId) &&
+            candidate.status == "ACTIVE" && validAlias(candidate.canonicalAlias) && !candidate.displayName.isEmpty && candidate.displayName.count <= 256 && hasNoControlCharacters(candidate.displayName)
+        }), response.candidates.allSatisfy({ candidate in
+            validIntentId(candidate.intentId) && candidate.revision >= 1 && validState.contains(candidate.state) &&
+            candidate.goalLinked == (candidate.goalId != nil) && (candidate.goalId.map(validUUID) ?? true) && parseGenesisTimestamp(candidate.updatedAt) != nil
+        }) else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        guard Set(response.workspaceCandidates.map(\.workspaceId)).count == response.workspaceCandidates.count,
+              Set(response.repositoryCandidates.map(\.repositoryId)).count == response.repositoryCandidates.count,
+              Set(response.candidates.map(\.intentId)).count == response.candidates.count else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        if let selectedWorkspaceId = response.selectedWorkspaceId {
+            guard response.workspaceCandidates.contains(where: { $0.workspaceId == selectedWorkspaceId }) else {
+                throw CloudDeviceClientError.invalidResponse
+            }
+        }
+        if let selectedRepositoryId = response.selectedRepositoryId {
+            guard response.repositoryCandidates.contains(where: { $0.repositoryId == selectedRepositoryId }) else {
+                throw CloudDeviceClientError.invalidResponse
+            }
+        }
+        if let repositoryId = response.repositoryId, let selectedRepositoryId = response.selectedRepositoryId {
+            guard repositoryId == selectedRepositoryId else { throw CloudDeviceClientError.invalidResponse }
+        }
+        if response.repositoryId != nil && response.selectedRepositoryId == nil {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        if let selectedWorkspaceId = response.selectedWorkspaceId {
+            guard response.repositoryCandidates.allSatisfy({ $0.workspaceId == selectedWorkspaceId }) else {
+                throw CloudDeviceClientError.invalidResponse
+            }
+        } else {
+            guard response.repositoryCandidates.isEmpty || response.repositoryScopeCompleteness == "NOT_PROVEN" else {
+                throw CloudDeviceClientError.invalidResponse
+            }
+        }
+        if let selectedIntentId = response.selectedIntentId {
+            guard response.candidates.contains(where: { $0.intentId == selectedIntentId }) else {
+                throw CloudDeviceClientError.invalidResponse
+            }
         }
         return response
     }
