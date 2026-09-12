@@ -45,6 +45,7 @@ import type { SubjectHashMatchStatus } from "./subjectIdentity.js";
 import type { FreshSessionRepositoryResolution, FreshSessionWorkspaceResolution } from "./stores/prismaMembershipStore.js";
 import type { PlanLoopAccountAuthService } from "./accountAuthService.js";
 import { assignRepositoryToMembership } from "./membershipRepositoryAssignmentService.js";
+import { createUnavailableRuntimeProvenanceReader, type RuntimeProvenanceReader } from "./runtimeProvenance.js";
 
 const uuid = z.string().uuid();
 const enrollmentSchema = z.object({
@@ -381,6 +382,7 @@ export interface CloudAppDependencies {
   readiness?: () => Promise<void>;
   writerLeaseCustody?: WriterLeaseCustodyStore;
   humanAccessTokenValidation?: ValidateCloudHumanAccessTokenOptions;
+  runtimeProvenance?: RuntimeProvenanceReader;
 }
 
 async function validateHumanBearer(
@@ -413,6 +415,12 @@ async function validatePmBootstrapIdentity(
 
 export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstance {
   const app = Fastify({ logger: false });
+  const fallbackProviderDiscoveryMode = dependencies.accountAuth ? "ACCOUNT_AUTH" as const : "PRISMA_PROVIDER_STORE" as const;
+  const fallbackAccountAuthComposed = Boolean(dependencies.accountAuth);
+  const runtimeProvenance = dependencies.runtimeProvenance ?? createUnavailableRuntimeProvenanceReader({
+    providerDiscoveryMode: fallbackProviderDiscoveryMode,
+    accountAuthComposed: fallbackAccountAuthComposed,
+  });
   app.addContentTypeParser("application/x-www-form-urlencoded", { parseAs: "string" }, (_request, body, done) => {
     try {
       done(null, parseForm(String(body)));
@@ -421,6 +429,28 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
     }
   });
   app.get("/healthz", async () => ({ status: "ok", service: "planloop-cloud", contractVersion: "1.1" }));
+
+  app.get("/v1/runtime/provenance", async (_request, reply) => {
+    try {
+      return reply.header("Cache-Control", "no-store").send(await runtimeProvenance.read());
+    } catch {
+      // Diagnostic metadata must never affect liveness or leak connection
+      // details if a provider implementation unexpectedly fails.
+      return reply.header("Cache-Control", "no-store").send({
+        schemaVersion: 1,
+        service: "planloop-cloud",
+        sourceRevision: null,
+        sourceRevisionStatus: "NOT_PROVEN",
+        runtimeEnvironment: null,
+        runtimeEnvironmentStatus: "NOT_PROVEN",
+        databaseBindingFingerprint: null,
+        databaseBindingStatus: "NOT_PROVEN",
+        providerDiscoveryMode: fallbackProviderDiscoveryMode,
+        accountAuthComposed: fallbackAccountAuthComposed,
+        deploymentIdentityDigest: null,
+      });
+    }
+  });
 
   app.get("/readyz", async (_request, reply) => {
     try {

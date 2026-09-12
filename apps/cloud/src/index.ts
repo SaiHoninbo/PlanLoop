@@ -10,6 +10,7 @@ export * from "./prospectiveProviderIdentityPreflightService.js";
 export * from "./accountAuthService.js";
 export * from "./jwksResolver.js";
 export * from "./runtimeConfig.js";
+export * from "./runtimeProvenance.js";
 export * from "./subjectIdentity.js";
 export * from "./subjectHashRehashRunner.js";
 export * from "./subjectHashRehashProductionAdapter.js";

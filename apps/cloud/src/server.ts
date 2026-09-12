@@ -17,6 +17,7 @@ import { PrismaSubjectHashRehashActorAuthority, PrismaSubjectHashRehashClaimAuth
 import { PrismaWriterLeaseCustodyStore } from "./writerLeaseRecoveryService.js";
 import { PrismaProviderBindingCutoverStore } from "./providerBindingCutoverService.js";
 import { GenericOidcCredentialProvider, PlanLoopAccountAuthService, PrismaPlanLoopAccountAuthStore, resolvePlanLoopAccountAuthConfig } from "./accountAuthService.js";
+import { createRuntimeProvenanceReader, resolvePlatformSourceRevision, type RuntimeDatabaseIdentity } from "./runtimeProvenance.js";
 
 export async function createProductionServer(env: NodeJS.ProcessEnv = process.env) {
   const config = loadRuntimeConfig(env);
@@ -91,6 +92,22 @@ export async function createProductionServer(env: NodeJS.ProcessEnv = process.en
       ].join(" "),
     );
   };
+  const accountAuthService = await accountAuth;
+  const runtimeProvenance = createRuntimeProvenanceReader({
+    sourceRevision: resolvePlatformSourceRevision(env),
+    runtimeEnvironment: config.nodeEnv,
+    databaseUrl: config.databaseUrl,
+    readDatabaseIdentity: async (): Promise<RuntimeDatabaseIdentity> => {
+      const rows = await prisma.$queryRaw<Array<{ databaseName: string; schemaName: string }>>`
+        SELECT current_database() AS "databaseName", current_schema() AS "schemaName"
+      `;
+      const row = rows[0];
+      if (!row) throw new Error("database identity unavailable");
+      return { databaseName: row.databaseName, schemaName: row.schemaName };
+    },
+    providerDiscoveryMode: accountAuthService ? "ACCOUNT_AUTH" : "PRISMA_PROVIDER_STORE",
+    accountAuthComposed: Boolean(accountAuthService),
+  });
   const app = buildCloudApp({
     providerStore,
     deviceStore: new PrismaDeviceStore(prisma),
@@ -112,7 +129,7 @@ export async function createProductionServer(env: NodeJS.ProcessEnv = process.en
     } : undefined,
     platformBootstrap,
     bootstrapOauth,
-    accountAuth: await accountAuth,
+    accountAuth: accountAuthService,
     resolveMembership: (identity, workspaceId) => membershipStore.resolveMembership(identity, workspaceId),
     resolveFreshSessionWorkspaces: (identity) => membershipStore.resolveFreshSessionWorkspaces(identity),
     resolveFreshSessionRepositories: (identity, workspaceId) => membershipStore.resolveFreshSessionRepositories(identity, workspaceId),
@@ -120,6 +137,7 @@ export async function createProductionServer(env: NodeJS.ProcessEnv = process.en
     recoverMembership,
     onMembershipResolutionRejected: logMembershipResolutionRejected,
     readiness: () => assertDatabaseReady(prisma),
+    runtimeProvenance,
   });
   app.addHook("onClose", async () => {
     await prisma.$disconnect();
