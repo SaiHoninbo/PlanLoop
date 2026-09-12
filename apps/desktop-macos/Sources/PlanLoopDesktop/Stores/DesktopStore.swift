@@ -745,7 +745,14 @@ final class DesktopStore: ObservableObject {
             let currentBranch = try Self.currentCheckoutBranch(for: configuredRoot.path)
             let status: EngineeringReadbackStatus
             let reason: String
-            if let previousHead = configuredRoot.observedHead,
+            if let previousDevice = configuredRoot.filesystemDeviceId,
+               let currentDevice = freshRoot.filesystemDeviceId,
+               let previousInode = configuredRoot.filesystemInode,
+               let currentInode = freshRoot.filesystemInode,
+               (previousDevice != currentDevice || previousInode != currentInode) {
+                status = .stale
+                reason = "filesystem device/inode 與上次保存的 worktree observation 不同；舊 evidence 不自動重用。"
+            } else if let previousHead = configuredRoot.observedHead,
                let currentHead = freshRoot.observedHead,
                previousHead != currentHead {
                 status = .stale
@@ -877,6 +884,9 @@ final class DesktopStore: ObservableObject {
         let branch = localObservation?.currentBranch
         let head = localObservation?.currentHead
         let statusDigest = localObservation?.currentStatusDigest
+        let filesystemDeviceId = localObservation?.root.filesystemDeviceId
+        let filesystemInode = localObservation?.root.filesystemInode
+        let worktreeIdentityDigest = localObservation.map { Self.sha256(Data(URL(fileURLWithPath: $0.root.path).standardizedFileURL.path.utf8)) }
         Task { @MainActor [weak self] in
             guard let self else { return }
             do {
@@ -884,6 +894,9 @@ final class DesktopStore: ObservableObject {
                     currentBranch: branch,
                     currentHead: head,
                     currentStatusDigest: statusDigest,
+                    filesystemDeviceId: filesystemDeviceId,
+                    filesystemInode: filesystemInode,
+                    worktreeIdentityDigest: worktreeIdentityDigest,
                 )
                 self.engineeringWorkStatus = EngineeringWorkStatusReadbackResolver.resolve(
                     authoritative: authoritative,

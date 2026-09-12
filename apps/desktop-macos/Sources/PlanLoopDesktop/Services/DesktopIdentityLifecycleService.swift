@@ -465,6 +465,9 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         currentBranch: String?,
         currentHead: String?,
         currentStatusDigest: String?,
+        filesystemDeviceId: String?,
+        filesystemInode: String?,
+        worktreeIdentityDigest: String?,
     ) async throws -> EngineeringWorkStatusCloudReadback {
         guard let cloud = activeCloud as? any DesktopAuthoritativeEngineeringWorkStatusCloudAPI,
               let credential = activeCredential,
@@ -482,6 +485,9 @@ final class DesktopIdentityLifecycleService: ObservableObject {
             currentBranch: currentBranch,
             currentHead: currentHead,
             currentStatusDigest: currentStatusDigest,
+            filesystemDeviceId: filesystemDeviceId,
+            filesystemInode: filesystemInode,
+            worktreeIdentityDigest: worktreeIdentityDigest,
         )
         guard readback.identity.organizationId == authority.organizationId,
               readback.identity.workspaceId == configuration.workspaceId,

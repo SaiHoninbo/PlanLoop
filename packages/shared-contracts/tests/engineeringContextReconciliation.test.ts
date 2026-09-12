@@ -53,6 +53,8 @@ function evidence(overrides: Partial<EngineeringEvidenceDependencies> = {}): Eng
     branch: "feature/one",
     worktree: "/worktrees/one",
     deviceId: "device-1",
+    filesystemDeviceId: "disk-1",
+    filesystemInode: "inode-1",
     environmentId: "env-1",
     toolchain: "node-24",
     runtime: "local",
@@ -69,6 +71,8 @@ function current(overrides: Partial<EngineeringCurrentEvidenceContext> = {}): En
     branch: "feature/one",
     worktree: "/worktrees/one",
     deviceId: "device-1",
+    filesystemDeviceId: "disk-1",
+    filesystemInode: "inode-1",
     environmentId: "env-1",
     toolchain: "node-24",
     runtime: "local",
@@ -114,6 +118,21 @@ describe("engineering reconciliation", () => {
     expect(evaluateEngineeringReconciliation(continuation({ runtimeBinding: "NOT_PROVEN" })).decision).toBe("CONTINUE_ALLOWED");
   });
 
+  it("allows unchanged physical identity and requires bounded reconciliation when it changes", () => {
+    const same = continuation({ previousFilesystemDeviceId: "disk-1", currentFilesystemDeviceId: "disk-1", previousFilesystemInode: "inode-1", currentFilesystemInode: "inode-1" });
+    expect(evaluateEngineeringReconciliation(same).decision).toBe("CONTINUE_ALLOWED");
+    const changed = continuation({ ...same, currentFilesystemInode: "inode-2" });
+    const result = evaluateEngineeringReconciliation(changed);
+    expect(result.decision).toBe("RECONCILE_AND_CONTINUE");
+    expect(result.reasons).toContain("FILESYSTEM_IDENTITY_CHANGED");
+  });
+
+  it("fails closed for an incomplete physical identity pair", () => {
+    const result = evaluateEngineeringReconciliation(continuation({ currentFilesystemDeviceId: "disk-1" }));
+    expect(result.decision).toBe("PM_DECISION_REQUIRED");
+    expect(result.reasons).toContain("FILESYSTEM_IDENTITY_INCOMPLETE");
+  });
+
   it("returns a partial fail-closed result when local repo is unavailable", () => {
     const result = evaluateEngineeringReconciliation(continuation({ localRepository: "UNAVAILABLE" }));
     expect(result.decision).toBe("PM_DECISION_REQUIRED");
@@ -157,6 +176,25 @@ describe("engineering evidence applicability", () => {
 
   it("marks evidence from another environment inapplicable", () => {
     expect(evaluateEngineeringEvidenceApplicability({ evidence: evidence({ environmentId: "env-other" }), current: current() }).applicability).toBe("INAPPLICABLE");
+  });
+
+  it("reuses evidence when the physical worktree identity is unchanged", () => {
+    expect(evaluateEngineeringEvidenceApplicability({ evidence: evidence(), current: current() }).applicability).toBe("REUSABLE");
+  });
+
+  it.each([
+    ["device", { filesystemDeviceId: "disk-2" }, "FILESYSTEMDEVICEID_MISMATCH"],
+    ["inode", { filesystemInode: "inode-2" }, "FILESYSTEMINODE_MISMATCH"],
+  ])("invalidates evidence when the filesystem %s changes", (_label, overrides, reason) => {
+    const result = evaluateEngineeringEvidenceApplicability({ evidence: evidence(), current: current(overrides) });
+    expect(result.applicability).toBe("INAPPLICABLE");
+    expect(result.reasons).toContain(reason);
+  });
+
+  it("does not accept a partial physical identity pair", () => {
+    const result = evaluateEngineeringEvidenceApplicability({ evidence: evidence({ filesystemDeviceId: undefined }), current: current() });
+    expect(result.applicability).toBe("NOT_PROVEN");
+    expect(result.reasons).toContain("DEPENDENCY_CORRELATION_INCOMPLETE");
   });
 
   it("returns NOT_PROVEN when dependency correlation is incomplete", () => {
