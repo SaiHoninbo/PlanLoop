@@ -8,6 +8,7 @@ import type {
   ProviderCandidateStore,
   HumanProviderBinding,
   ProviderTokenPredicateDiagnostic,
+  AccountAuthProviderMetadata,
 } from "../providerBinding.js";
 
 function resolutionMode(value: ProviderResolutionMode): ProviderCandidate["resolutionMode"] {
@@ -199,6 +200,37 @@ export class PrismaProviderCandidateStore implements ProviderCandidateStore {
         pkceMethod: "S256" as const,
         redirectUri: provider.redirectUri,
       })),
+    };
+  }
+
+  async findAccountAuthProvider(input: {
+    organizationSlug: string;
+    providerBindingId?: string;
+  }): Promise<AccountAuthProviderMetadata | null> {
+    const organization = await this.prisma.organization.findFirst({
+      where: { slug: input.organizationSlug, active: true },
+      include: { providerBindings: { where: { enabled: true }, orderBy: { id: "asc" } } },
+    });
+    if (!organization) return null;
+    const candidates = input.providerBindingId
+      ? organization.providerBindings.filter((provider) => provider.id === input.providerBindingId)
+      : organization.providerBindings;
+    if (candidates.length !== 1) return null;
+    const provider = candidates[0];
+    if (provider.pkceMethod !== "S256" || !provider.oauthScopes.includes("openid")) return null;
+    return {
+      providerBindingId: provider.id,
+      organizationId: organization.id,
+      organizationSlug: organization.slug,
+      normalizedIssuer: provider.normalizedIssuer,
+      canonicalAudience: provider.canonicalAudience,
+      jwksUri: provider.jwksUri,
+      authorizationEndpoint: provider.authorizationEndpoint,
+      tokenEndpoint: provider.tokenEndpoint,
+      clientId: provider.oauthClientId,
+      scopes: provider.oauthScopes,
+      pkceMethod: "S256",
+      redirectUri: provider.redirectUri,
     };
   }
 }

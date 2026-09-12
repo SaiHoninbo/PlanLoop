@@ -5,9 +5,14 @@ import { normalizeIssuer } from "@planloop/shared-contracts";
 import { CloudDomainError } from "./errors.js";
 import { deriveSubjectHash } from "./subjectIdentity.js";
 import { JwksResolver } from "./jwksResolver.js";
-import type { PublicProviderDiscovery, ValidatedCloudIdentity } from "./providerBinding.js";
+import type {
+  AccountAuthProviderMetadata,
+  PublicProviderDiscovery,
+  ProviderCandidateStore,
+  ValidatedCloudIdentity,
+} from "./providerBinding.js";
 
-export const PLANLOOP_AUTH_PROVIDER = "AUTH0" as const;
+export const PLANLOOP_AUTH_PROVIDER = "OIDC" as const;
 export const PLANLOOP_AUTH_REDIRECT_URI = "com.planloop.desktop://oauth/callback" as const;
 export const PLANLOOP_AUTH_TOKEN_ISSUER = "PLANLOOP_CLOUD" as const;
 export const PLANLOOP_AUTH_GRANT_TYPE = "authorization_code" as const;
@@ -28,19 +33,11 @@ export function planloopAuthStartEndpoint(config: Pick<PlanLoopAccountAuthConfig
   return endpoint.toString();
 }
 
-export interface PlanLoopAccountAuthConfig {
+export interface PlanLoopAccountAuthRuntimeConfig {
   enabled: true;
-  providerBindingId: string;
-  organizationId: string;
   organizationSlug: string;
-  authorizationEndpoint: string;
-  auth0TokenEndpoint: string;
   tokenEndpoint: string;
-  clientId: string;
-  audience: string;
-  issuer: string;
-  jwksUri: string;
-  scopes: readonly string[];
+  providerBindingId?: string;
   redirectUri: typeof PLANLOOP_AUTH_REDIRECT_URI;
   tokenIssuer: string;
   tokenAudience: string;
@@ -51,21 +48,85 @@ export interface PlanLoopAccountAuthConfig {
   grantTtlSeconds: number;
 }
 
-export interface Auth0AuthorizationCodeInput {
+export interface PlanLoopAccountAuthConfig extends PlanLoopAccountAuthRuntimeConfig {
+  providerBindingId: string;
+  organizationId: string;
+  upstream: AccountAuthProviderMetadata;
+}
+
+export interface GenericOidcAuthorizationCodeInput {
   code: string;
   codeVerifier: string;
   clientId: string;
   redirectUri: string;
 }
 
-export interface Auth0VerifiedIdentity {
+export interface GenericOidcVerifiedIdentity {
   normalizedIssuer: string;
   subject: string;
   claims: JWTPayload;
 }
 
-export interface Auth0CredentialVerifier {
-  exchangeAuthorizationCode(input: Auth0AuthorizationCodeInput): Promise<Auth0VerifiedIdentity>;
+export interface GenericOidcCredentialVerifier {
+  exchangeAuthorizationCode(input: GenericOidcAuthorizationCodeInput): Promise<GenericOidcVerifiedIdentity>;
+}
+
+/**
+ * Account Auth is the PlanLoop-owned authority.  It may consume metadata for
+ * an upstream OIDC provider, but it must never select itself as that provider.
+ * Keep this guard at the resolution boundary so a bad persisted binding fails
+ * closed before an authorization URL or token exchange can be created.
+ */
+function isRecursiveAccountAuthProvider(
+  runtimeConfig: PlanLoopAccountAuthRuntimeConfig,
+  upstream: AccountAuthProviderMetadata,
+): boolean {
+  try {
+    const localTokenEndpoint = assertSafeHttpsUrl(runtimeConfig.tokenEndpoint, "Account Auth token endpoint");
+    const upstreamIssuer = assertSafeHttpsUrl(upstream.normalizedIssuer, "OIDC issuer");
+    const upstreamAuthorizationEndpoint = assertSafeHttpsUrl(upstream.authorizationEndpoint, "OIDC authorization endpoint");
+    const upstreamTokenEndpoint = assertSafeHttpsUrl(upstream.tokenEndpoint, "OIDC token endpoint");
+    const localStartEndpoint = new URL(planloopAuthStartEndpoint(runtimeConfig));
+    const localCallbackEndpoint = new URL(planloopAuthCallbackEndpoint(runtimeConfig));
+
+    // Same-origin metadata is PlanLoop Account Auth metadata, not an external
+    // trust root.  Exact endpoint checks cover deployments with a distinct
+    // issuer path while the origin check covers issuer-only self recursion.
+    return upstreamIssuer.origin === localTokenEndpoint.origin
+      || upstreamTokenEndpoint.origin === localTokenEndpoint.origin
+      || upstreamTokenEndpoint.href === localTokenEndpoint.href
+      || upstreamAuthorizationEndpoint.href === localStartEndpoint.href
+      || upstreamAuthorizationEndpoint.href === localCallbackEndpoint.href;
+  } catch {
+    // Resolution must never turn malformed metadata into a usable provider.
+    return true;
+  }
+}
+
+export async function resolvePlanLoopAccountAuthConfig(
+  runtimeConfig: PlanLoopAccountAuthRuntimeConfig,
+  providerStore: ProviderCandidateStore,
+): Promise<PlanLoopAccountAuthConfig> {
+  if (!providerStore.findAccountAuthProvider) {
+    throw new CloudDomainError("AUTH_PROVIDER_METADATA_UNAVAILABLE", "Account Auth provider metadata is not available", 503);
+  }
+  const upstream = await providerStore.findAccountAuthProvider({
+    organizationSlug: runtimeConfig.organizationSlug,
+    providerBindingId: runtimeConfig.providerBindingId,
+  });
+  if (!upstream) {
+    throw new CloudDomainError("AUTH_PROVIDER_METADATA_UNAVAILABLE", "Account Auth provider binding is missing or ambiguous", 503);
+  }
+  if (isRecursiveAccountAuthProvider(runtimeConfig, upstream)) {
+    throw new CloudDomainError("AUTH_PROVIDER_METADATA_UNAVAILABLE", "Account Auth provider binding is recursive", 503);
+  }
+  return {
+    ...runtimeConfig,
+    providerBindingId: upstream.providerBindingId,
+    organizationId: upstream.organizationId,
+    organizationSlug: upstream.organizationSlug,
+    upstream,
+  };
 }
 
 interface AccountRecord {
@@ -204,9 +265,9 @@ function assertSafeHttpsUrl(value: string, name: string): URL {
   return url;
 }
 
-function assertAuth0Identity(value: Auth0VerifiedIdentity, config: PlanLoopAccountAuthConfig): void {
-  if (value.normalizedIssuer !== config.issuer || !value.subject.trim() || value.subject.length > 512) {
-    throw new CloudDomainError("AUTH0_IDENTITY_INVALID", "Auth0 identity did not satisfy the configured trust root", 401);
+function assertGenericOidcIdentity(value: GenericOidcVerifiedIdentity, config: PlanLoopAccountAuthConfig): void {
+  if (value.normalizedIssuer !== config.upstream.normalizedIssuer || !value.subject.trim() || value.subject.length > 512) {
+    throw new CloudDomainError("OIDC_IDENTITY_INVALID", "OIDC identity did not satisfy the configured trust root", 401);
   }
 }
 
@@ -254,16 +315,17 @@ function parseRefreshToken(value: string): { sessionId: string; secret: string }
 }
 
 function parseJsonRecord(value: unknown): Record<string, unknown> {
-  if (!value || typeof value !== "object" || Array.isArray(value)) throw new CloudDomainError("AUTH0_TOKEN_RESPONSE_INVALID", "Auth0 token response is invalid", 401);
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new CloudDomainError("OIDC_TOKEN_RESPONSE_INVALID", "OIDC token response is invalid", 401);
   return value as Record<string, unknown>;
 }
 
 /**
- * Auth0 is deliberately kept behind this small verifier boundary. The
- * adapter exchanges a code and validates the signed id_token; it never makes
- * Auth0's user record the PlanLoop authority and never persists raw tokens.
+ * The upstream provider is deliberately kept behind this small generic OIDC
+ * verifier boundary. The adapter exchanges a code and validates the signed
+ * id_token; it never makes the upstream provider's user record the PlanLoop
+ * authority and never persists raw tokens.
  */
-export class Auth0CredentialProvider implements Auth0CredentialVerifier {
+export class GenericOidcCredentialProvider implements GenericOidcCredentialVerifier {
   private readonly fetchImpl: typeof fetch;
 
   constructor(
@@ -272,18 +334,18 @@ export class Auth0CredentialProvider implements Auth0CredentialVerifier {
     fetchImpl: typeof fetch = fetch,
   ) {
     this.fetchImpl = fetchImpl;
-    const issuerOrigin = assertSafeHttpsUrl(config.issuer, "Auth0 issuer").origin;
-    for (const [name, value] of [["Auth0 JWKS URI", config.jwksUri], ["Auth0 authorization endpoint", config.authorizationEndpoint], ["Auth0 token endpoint", config.auth0TokenEndpoint]] as const) {
-      if (assertSafeHttpsUrl(value, name).origin !== issuerOrigin) throw new CloudDomainError("AUTH_CONFIG_INVALID", `${name} must share the Auth0 issuer origin`, 500);
+    const issuerOrigin = assertSafeHttpsUrl(config.upstream.normalizedIssuer, "OIDC issuer").origin;
+    for (const [name, value] of [["OIDC JWKS URI", config.upstream.jwksUri], ["OIDC authorization endpoint", config.upstream.authorizationEndpoint], ["OIDC token endpoint", config.upstream.tokenEndpoint]] as const) {
+      if (assertSafeHttpsUrl(value, name).origin !== issuerOrigin) throw new CloudDomainError("AUTH_CONFIG_INVALID", `${name} must share the OIDC issuer origin`, 500);
     }
     if (config.signingSecret.byteLength < 32) throw new CloudDomainError("AUTH_CONFIG_INVALID", "PlanLoop auth signing secret is too short", 500);
   }
 
-  async exchangeAuthorizationCode(input: Auth0AuthorizationCodeInput): Promise<Auth0VerifiedIdentity> {
+  async exchangeAuthorizationCode(input: GenericOidcAuthorizationCodeInput): Promise<GenericOidcVerifiedIdentity> {
     if (!input.code.trim() || input.code.length > 8192 || !input.codeVerifier.trim() || input.codeVerifier.length > 512) {
       throw new CloudDomainError("AUTHORIZATION_CODE_INVALID", "authorization code is invalid", 400);
     }
-    if (input.clientId !== this.config.clientId || input.redirectUri !== planloopAuthCallbackEndpoint(this.config)) {
+    if (input.clientId !== this.config.upstream.clientId || input.redirectUri !== planloopAuthCallbackEndpoint(this.config)) {
       throw new CloudDomainError("AUTH_CLIENT_BINDING_INVALID", "OAuth client binding is invalid", 401);
     }
 
@@ -291,13 +353,13 @@ export class Auth0CredentialProvider implements Auth0CredentialVerifier {
     const timeout = setTimeout(() => controller.abort(), 5_000);
     let response: Response;
     try {
-      response = await this.fetchImpl(this.config.auth0TokenEndpoint, {
+      response = await this.fetchImpl(this.config.upstream.tokenEndpoint, {
         method: "POST",
         redirect: "manual",
         headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
         body: new URLSearchParams({
           grant_type: PLANLOOP_AUTH_GRANT_TYPE,
-          client_id: this.config.clientId,
+          client_id: this.config.upstream.clientId,
           code: input.code,
           redirect_uri: input.redirectUri,
           code_verifier: input.codeVerifier,
@@ -305,12 +367,12 @@ export class Auth0CredentialProvider implements Auth0CredentialVerifier {
         signal: controller.signal,
       });
     } catch {
-      throw new CloudDomainError("AUTH0_TOKEN_EXCHANGE_FAILED", "Auth0 authorization code exchange failed", 401);
+      throw new CloudDomainError("OIDC_TOKEN_EXCHANGE_FAILED", "OIDC authorization code exchange failed", 401);
     } finally {
       clearTimeout(timeout);
     }
     if (!response.ok || (response.status >= 300 && response.status < 400)) {
-      throw new CloudDomainError("AUTH0_TOKEN_EXCHANGE_FAILED", "Auth0 authorization code exchange failed", 401);
+      throw new CloudDomainError("OIDC_TOKEN_EXCHANGE_FAILED", "OIDC authorization code exchange failed", 401);
     }
 
     let payload: Record<string, unknown>;
@@ -318,42 +380,42 @@ export class Auth0CredentialProvider implements Auth0CredentialVerifier {
       payload = parseJsonRecord(await response.json());
     } catch (error) {
       if (error instanceof CloudDomainError) throw error;
-      throw new CloudDomainError("AUTH0_TOKEN_RESPONSE_INVALID", "Auth0 token response is invalid", 401);
+      throw new CloudDomainError("OIDC_TOKEN_RESPONSE_INVALID", "OIDC token response is invalid", 401);
     }
     const idToken = payload.id_token;
-    if (typeof idToken !== "string" || !idToken) throw new CloudDomainError("AUTH0_TOKEN_RESPONSE_INVALID", "Auth0 token response did not contain an id_token", 401);
+    if (typeof idToken !== "string" || !idToken) throw new CloudDomainError("OIDC_TOKEN_RESPONSE_INVALID", "OIDC token response did not contain an id_token", 401);
 
     let protectedHeader: { alg?: string; kid?: string };
     try {
       const encodedHeader = idToken.split(".")[0];
       protectedHeader = JSON.parse(Buffer.from(encodedHeader, "base64url").toString("utf8")) as { alg?: string; kid?: string };
     } catch {
-      throw new CloudDomainError("AUTH0_ID_TOKEN_INVALID", "Auth0 id_token header is invalid", 401);
+      throw new CloudDomainError("OIDC_ID_TOKEN_INVALID", "OIDC id_token header is invalid", 401);
     }
     if (protectedHeader.alg !== "RS256" || typeof protectedHeader.kid !== "string" || !protectedHeader.kid) {
-      throw new CloudDomainError("AUTH0_ID_TOKEN_INVALID", "Auth0 id_token algorithm is invalid", 401);
+      throw new CloudDomainError("OIDC_ID_TOKEN_INVALID", "OIDC id_token algorithm is invalid", 401);
     }
 
     let key: JWK;
     try {
-      const keys = await this.jwks.resolve(this.config.jwksUri, protectedHeader.kid);
-      if (keys.length !== 1) throw new Error("ambiguous Auth0 signing key");
+      const keys = await this.jwks.resolve(this.config.upstream.jwksUri, protectedHeader.kid);
+      if (keys.length !== 1) throw new Error("ambiguous OIDC signing key");
       key = keys[0];
     } catch {
-      throw new CloudDomainError("AUTH0_ID_TOKEN_INVALID", "Auth0 signing key could not be resolved", 401);
+      throw new CloudDomainError("OIDC_ID_TOKEN_INVALID", "OIDC signing key could not be resolved", 401);
     }
 
     try {
       const cryptoKey = await importJWK(key, "RS256");
       const verified = await jwtVerify(idToken, cryptoKey, {
         algorithms: ["RS256"],
-        issuer: this.config.issuer,
-        audience: this.config.audience,
+        issuer: this.config.upstream.normalizedIssuer,
+        audience: this.config.upstream.canonicalAudience,
       });
       if (typeof verified.payload.sub !== "string" || !verified.payload.sub.trim()) throw new Error("subject missing");
-      return { normalizedIssuer: normalizeIssuer(this.config.issuer), subject: verified.payload.sub, claims: verified.payload };
+      return { normalizedIssuer: normalizeIssuer(this.config.upstream.normalizedIssuer), subject: verified.payload.sub, claims: verified.payload };
     } catch {
-      throw new CloudDomainError("AUTH0_ID_TOKEN_INVALID", "Auth0 id_token verification failed", 401);
+      throw new CloudDomainError("OIDC_ID_TOKEN_INVALID", "OIDC id_token verification failed", 401);
     }
   }
 }
@@ -362,7 +424,7 @@ export class PlanLoopAccountAuthService {
   constructor(
     private readonly config: PlanLoopAccountAuthConfig,
     private readonly store: PlanLoopAccountAuthStore,
-    private readonly credentialProvider: Auth0CredentialVerifier,
+    private readonly credentialProvider: GenericOidcCredentialVerifier,
     private readonly now: () => number = Date.now,
     private readonly random: (size: number) => Uint8Array = (size) => randomBytes(size),
   ) {
@@ -375,15 +437,15 @@ export class PlanLoopAccountAuthService {
       organizationId: this.config.organizationId,
       organizationSlug: this.config.organizationSlug,
       providers: [{
-        providerBindingId: this.config.providerBindingId,
-        authorizationIssuer: this.config.issuer,
-        canonicalAudience: this.config.audience,
-        // Desktop starts at PlanLoop Cloud. Auth0 is an internal credential
-        // verifier and is never exposed as the Desktop callback authority.
+        providerBindingId: this.config.upstream.providerBindingId,
+        authorizationIssuer: this.config.upstream.normalizedIssuer,
+        canonicalAudience: this.config.upstream.canonicalAudience,
+        // Desktop starts at PlanLoop Cloud. The upstream OIDC provider is an
+        // internal credential verifier and is never exposed as the callback authority.
         authorizationEndpoint: planloopAuthStartEndpoint(this.config),
         tokenEndpoint: this.config.tokenEndpoint,
-        clientId: this.config.clientId,
-        scopes: [...this.config.scopes],
+        clientId: this.config.upstream.clientId,
+        scopes: [...this.config.upstream.scopes],
         pkceMethod: "S256",
         redirectUri: this.config.redirectUri,
       }],
@@ -399,16 +461,16 @@ export class PlanLoopAccountAuthService {
     scope?: string;
     audience?: string;
   }): Promise<{ authorizationUrl: string; expiresAt: Date }> {
-    if (input.clientId !== this.config.clientId || input.redirectUri !== this.config.redirectUri) {
+    if (input.clientId !== this.config.upstream.clientId || input.redirectUri !== this.config.redirectUri) {
       throw new CloudDomainError("AUTH_CLIENT_BINDING_INVALID", "OAuth client binding is invalid", 401);
     }
     assertClientState(input.state);
-    if (input.audience !== undefined && input.audience.trim() !== this.config.audience) {
+    if (input.audience !== undefined && input.audience.trim() !== this.config.upstream.canonicalAudience) {
       throw new CloudDomainError("AUTH_CLIENT_BINDING_INVALID", "OAuth audience binding is invalid", 401);
     }
     if (input.scope !== undefined) {
       const requestedScopes = input.scope.split(/\s+/u).filter(Boolean);
-      if (!requestedScopes.includes("openid") || requestedScopes.some(scope => !this.config.scopes.includes(scope))) {
+      if (!requestedScopes.includes("openid") || requestedScopes.some(scope => !this.config.upstream.scopes.includes(scope))) {
         throw new CloudDomainError("AUTH_SCOPE_INVALID", "OAuth scope is invalid", 400);
       }
     }
@@ -419,7 +481,7 @@ export class PlanLoopAccountAuthService {
     const expiresAt = new Date(issuedAt + this.config.grantTtlSeconds * 1_000);
     const providerCodeVerifier = randomOpaque(this.random, 32);
     const providerState = await new EncryptJWT({
-      purpose: "PLANLOOP_AUTH0_CALLBACK",
+      purpose: "PLANLOOP_OIDC_CALLBACK",
       clientState: input.state,
       clientId: input.clientId,
       redirectUri: input.redirectUri,
@@ -433,12 +495,12 @@ export class PlanLoopAccountAuthService {
       .setJti(randomUUID())
       .setExpirationTime(Math.floor(expiresAt.getTime() / 1_000))
       .encrypt(authStateKey(this.config.signingSecret));
-    const authorizationUrl = new URL(this.config.authorizationEndpoint);
+    const authorizationUrl = new URL(this.config.upstream.authorizationEndpoint);
     authorizationUrl.searchParams.set("response_type", "code");
-    authorizationUrl.searchParams.set("client_id", this.config.clientId);
+    authorizationUrl.searchParams.set("client_id", this.config.upstream.clientId);
     authorizationUrl.searchParams.set("redirect_uri", planloopAuthCallbackEndpoint(this.config));
-    authorizationUrl.searchParams.set("scope", input.scope?.trim() || this.config.scopes.join(" "));
-    authorizationUrl.searchParams.set("audience", input.audience?.trim() || this.config.audience);
+    authorizationUrl.searchParams.set("scope", input.scope?.trim() || this.config.upstream.scopes.join(" "));
+    authorizationUrl.searchParams.set("audience", input.audience?.trim() || this.config.upstream.canonicalAudience);
     authorizationUrl.searchParams.set("state", providerState);
     authorizationUrl.searchParams.set("code_challenge", codeChallenge(providerCodeVerifier));
     authorizationUrl.searchParams.set("code_challenge_method", "S256");
@@ -466,13 +528,13 @@ export class PlanLoopAccountAuthService {
     } catch {
       throw new CloudDomainError("AUTH_CALLBACK_STATE_INVALID", "authorization callback state is invalid or expired", 401);
     }
-    if (payload.purpose !== "PLANLOOP_AUTH0_CALLBACK") throw new CloudDomainError("AUTH_CALLBACK_STATE_INVALID", "authorization callback state is invalid", 401);
+    if (payload.purpose !== "PLANLOOP_OIDC_CALLBACK") throw new CloudDomainError("AUTH_CALLBACK_STATE_INVALID", "authorization callback state is invalid", 401);
     const clientId = typeof payload.clientId === "string" ? payload.clientId : "";
     const redirectUri = typeof payload.redirectUri === "string" ? payload.redirectUri : "";
     const clientState = typeof payload.clientState === "string" ? payload.clientState : "";
     const desktopCodeChallenge = typeof payload.desktopCodeChallenge === "string" ? payload.desktopCodeChallenge : "";
     const providerCodeVerifier = typeof payload.providerCodeVerifier === "string" ? payload.providerCodeVerifier : "";
-    if (clientId !== this.config.clientId || redirectUri !== this.config.redirectUri || !clientState || !desktopCodeChallenge || !providerCodeVerifier) {
+    if (clientId !== this.config.upstream.clientId || redirectUri !== this.config.redirectUri || !clientState || !desktopCodeChallenge || !providerCodeVerifier) {
       throw new CloudDomainError("AUTH_CALLBACK_STATE_INVALID", "authorization callback binding is invalid", 401);
     }
     const verified = await this.credentialProvider.exchangeAuthorizationCode({
@@ -481,7 +543,7 @@ export class PlanLoopAccountAuthService {
       clientId,
       redirectUri: planloopAuthCallbackEndpoint(this.config),
     });
-    assertAuth0Identity(verified, this.config);
+    assertGenericOidcIdentity(verified, this.config);
     const subjectHash = deriveSubjectHash(verified.normalizedIssuer, verified.subject, this.config.subjectHashSecret);
     const account = await this.store.ensureAccountForIdentity({ provider: PLANLOOP_AUTH_PROVIDER, normalizedIssuer: verified.normalizedIssuer, subjectHash });
     if (account.status !== "ACTIVE" || !account.identityId) throw new CloudDomainError("ACCOUNT_NOT_ACTIVE", "PlanLoop account is not active", 403);
@@ -521,7 +583,7 @@ export class PlanLoopAccountAuthService {
     redirectUri: string;
     state: string;
   }): Promise<{ accessToken: string; tokenType: "Bearer"; expiresIn: number; refreshToken: string }> {
-    if (input.clientId !== this.config.clientId || input.redirectUri !== this.config.redirectUri) {
+    if (input.clientId !== this.config.upstream.clientId || input.redirectUri !== this.config.redirectUri) {
       throw new CloudDomainError("AUTH_CLIENT_BINDING_INVALID", "OAuth client binding is invalid", 401);
     }
     assertClientState(input.state);
@@ -574,8 +636,8 @@ export class PlanLoopAccountAuthService {
     return { accessToken, tokenType: "Bearer", expiresIn: this.config.accessTokenTtlSeconds, refreshToken };
   }
 
-  async refresh(refreshToken: string, clientId = this.config.clientId): Promise<{ accessToken: string; tokenType: "Bearer"; expiresIn: number; refreshToken: string }> {
-    if (clientId !== this.config.clientId) throw new CloudDomainError("AUTH_CLIENT_BINDING_INVALID", "OAuth client binding is invalid", 401);
+  async refresh(refreshToken: string, clientId = this.config.upstream.clientId): Promise<{ accessToken: string; tokenType: "Bearer"; expiresIn: number; refreshToken: string }> {
+    if (clientId !== this.config.upstream.clientId) throw new CloudDomainError("AUTH_CLIENT_BINDING_INVALID", "OAuth client binding is invalid", 401);
     const parsed = parseRefreshToken(refreshToken);
     const now = new Date(this.now());
     const expectedDigest = refreshTokenDigest(this.config.signingSecret, refreshToken);

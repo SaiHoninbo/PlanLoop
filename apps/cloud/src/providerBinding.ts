@@ -37,6 +37,26 @@ export interface PublicProviderDiscovery {
 }
 
 /**
+ * The provider binding/store is the single owner of upstream OIDC metadata
+ * consumed by PlanLoop Account Auth.  This is intentionally richer than the
+ * public discovery projection while remaining free of credentials or tokens.
+ */
+export interface AccountAuthProviderMetadata {
+  providerBindingId: string;
+  organizationId: string;
+  organizationSlug: string;
+  normalizedIssuer: string;
+  canonicalAudience: string;
+  jwksUri: string;
+  authorizationEndpoint: string;
+  tokenEndpoint: string;
+  clientId: string;
+  scopes: readonly string[];
+  pkceMethod: "S256";
+  redirectUri: string;
+}
+
+/**
  * A deliberately value-free view of the provider predicates used to bound
  * access-token validation.  This is suitable for a sanitized diagnostic sink:
  * it contains no token material, claim values, provider identifiers, or
@@ -68,6 +88,14 @@ export interface ProviderCandidateStore {
     normalizedIssuer: string;
   }): Promise<readonly HumanProviderBinding[]>;
   findPublicProviders?(organizationSlug: string): Promise<PublicProviderDiscovery | null>;
+  /**
+   * Resolves one enabled provider binding for the Cloud-owned Account Auth
+   * flow.  Implementations must fail closed when a selector is ambiguous.
+   */
+  findAccountAuthProvider?(input: {
+    organizationSlug: string;
+    providerBindingId?: string;
+  }): Promise<AccountAuthProviderMetadata | null>;
 }
 
 export type ProviderTokenPredicateDiagnosticSink = (

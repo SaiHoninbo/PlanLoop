@@ -16,7 +16,7 @@ import { createSubjectHashProductionWiring, type SubjectHashProductionWiring } f
 import { PrismaSubjectHashRehashActorAuthority, PrismaSubjectHashRehashClaimAuthorizer, PrismaSubjectHashSecretRotationControl } from "./subjectHashProductionAuthority.js";
 import { PrismaWriterLeaseCustodyStore } from "./writerLeaseRecoveryService.js";
 import { PrismaProviderBindingCutoverStore } from "./providerBindingCutoverService.js";
-import { Auth0CredentialProvider, PlanLoopAccountAuthService, PrismaPlanLoopAccountAuthStore } from "./accountAuthService.js";
+import { GenericOidcCredentialProvider, PlanLoopAccountAuthService, PrismaPlanLoopAccountAuthStore, resolvePlanLoopAccountAuthConfig } from "./accountAuthService.js";
 
 export async function createProductionServer(env: NodeJS.ProcessEnv = process.env) {
   const config = loadRuntimeConfig(env);
@@ -28,8 +28,12 @@ export async function createProductionServer(env: NodeJS.ProcessEnv = process.en
   });
   const providerStore = new PrismaProviderCandidateStore(prisma, jwks);
   const accountAuth = config.accountAuth
-    ? new PlanLoopAccountAuthService(config.accountAuth, new PrismaPlanLoopAccountAuthStore(prisma), new Auth0CredentialProvider(config.accountAuth, jwks))
-    : undefined;
+    ? (() => {
+      const providerStoreForAuth = providerStore;
+      return resolvePlanLoopAccountAuthConfig(config.accountAuth!, providerStoreForAuth)
+        .then((accountAuthConfig) => new PlanLoopAccountAuthService(accountAuthConfig, new PrismaPlanLoopAccountAuthStore(prisma), new GenericOidcCredentialProvider(accountAuthConfig, jwks)));
+    })()
+    : Promise.resolve(undefined);
   // Previous-secret compatibility remains read-only unless an explicit runtime
   // gate is enabled. The production wiring only rehydrates authority from the
   // append-only AuditEvent ledger; external authority remains responsible for
@@ -108,7 +112,7 @@ export async function createProductionServer(env: NodeJS.ProcessEnv = process.en
     } : undefined,
     platformBootstrap,
     bootstrapOauth,
-    accountAuth,
+    accountAuth: await accountAuth,
     resolveMembership: (identity, workspaceId) => membershipStore.resolveMembership(identity, workspaceId),
     resolveFreshSessionWorkspaces: (identity) => membershipStore.resolveFreshSessionWorkspaces(identity),
     resolveFreshSessionRepositories: (identity, workspaceId) => membershipStore.resolveFreshSessionRepositories(identity, workspaceId),

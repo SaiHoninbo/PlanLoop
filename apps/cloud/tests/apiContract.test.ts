@@ -230,7 +230,7 @@ describe("Cloud HTTP contract", () => {
     await server.close();
   });
 
-  it("accepts an Auth0-style trailing-slash issuer for enrollment challenge", async () => {
+  it("accepts a Cloudflare-shaped trailing-slash issuer for enrollment challenge", async () => {
     const deviceStore = new InMemoryDeviceStore();
     const organizationId = "00000000-0000-4000-8000-000000000001";
     const workspaceId = "00000000-0000-4000-8000-000000000002";

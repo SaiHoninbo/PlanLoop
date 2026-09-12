@@ -3,7 +3,7 @@ import type { PlatformBootstrapConfig } from "./platformBootstrapService.js";
 import type { BootstrapOauthConfig } from "./bootstrapOauthService.js";
 import type { ProviderBindingCutoverConfig } from "./providerBindingCutoverService.js";
 import type { ProspectiveProviderIdentityPreflightConfig } from "./prospectiveProviderIdentityPreflightService.js";
-import type { PlanLoopAccountAuthConfig } from "./accountAuthService.js";
+import type { PlanLoopAccountAuthRuntimeConfig } from "./accountAuthService.js";
 import { PLANLOOP_AUTH_REDIRECT_URI, PLANLOOP_AUTH_TOKEN_ISSUER } from "./accountAuthService.js";
 import { canonicalAudience, normalizeIssuer } from "@planloop/shared-contracts";
 
@@ -26,7 +26,7 @@ export interface CloudRuntimeConfig {
   prospectiveProviderIdentityPreflight: ProspectiveProviderIdentityPreflightConfig | null;
   platformBootstrap: PlatformBootstrapConfig | null;
   bootstrapOauth: BootstrapOauthConfig | null;
-  accountAuth: PlanLoopAccountAuthConfig | null;
+  accountAuth: PlanLoopAccountAuthRuntimeConfig | null;
 }
 
 const DEFAULT_JWKS_CACHE_TTL_SECONDS = 300;
@@ -229,7 +229,7 @@ function loadBootstrapOauthConfig(env: NodeJS.ProcessEnv, platformBootstrap: Pla
   return { enabled: true, cookieKey: Buffer.from(keyHex, "hex"), ttlSeconds };
 }
 
-function loadAccountAuthConfig(env: NodeJS.ProcessEnv, subjectHashSecret: string | null): PlanLoopAccountAuthConfig | null {
+function loadAccountAuthConfig(env: NodeJS.ProcessEnv, subjectHashSecret: string | null): PlanLoopAccountAuthRuntimeConfig | null {
   if (env.PLANLOOP_ACCOUNT_AUTH_ENABLED !== "true") return null;
   const gate = "PLANLOOP_ACCOUNT_AUTH_ENABLED";
   const required = (name: string): string => requiredEnv(env, name, gate).trim();
@@ -243,39 +243,19 @@ function loadAccountAuthConfig(env: NodeJS.ProcessEnv, subjectHashSecret: string
       throw new Error(`${name} must be a credential-free HTTPS URL`);
     }
   };
-  const organizationId = assertUuid(required("PLANLOOP_ACCOUNT_AUTH_ORGANIZATION_ID"), "PLANLOOP_ACCOUNT_AUTH_ORGANIZATION_ID");
   const organizationSlug = required("PLANLOOP_ACCOUNT_AUTH_ORGANIZATION_SLUG").toLowerCase();
   if (!/^[a-z0-9][a-z0-9-]{0,62}[a-z0-9]$/u.test(organizationSlug)) throw new Error("PLANLOOP_ACCOUNT_AUTH_ORGANIZATION_SLUG is invalid");
-  const issuer = normalizeIssuer(httpsUrl("PLANLOOP_AUTH0_ISSUER"));
-  const authorizationEndpoint = httpsUrl("PLANLOOP_AUTH0_AUTHORIZATION_ENDPOINT");
-  const auth0TokenEndpoint = httpsUrl("PLANLOOP_AUTH0_TOKEN_ENDPOINT");
-  const jwksUri = httpsUrl("PLANLOOP_AUTH0_JWKS_URI");
-  const issuerOrigin = new URL(issuer).origin;
-  for (const [name, value] of [["PLANLOOP_AUTH0_AUTHORIZATION_ENDPOINT", authorizationEndpoint], ["PLANLOOP_AUTH0_TOKEN_ENDPOINT", auth0TokenEndpoint], ["PLANLOOP_AUTH0_JWKS_URI", jwksUri]] as const) {
-    if (new URL(value).origin !== issuerOrigin) throw new Error(`${name} must share the Auth0 issuer origin`);
-  }
   const tokenEndpoint = httpsUrl("PLANLOOP_ACCOUNT_AUTH_TOKEN_ENDPOINT");
-  const scopes = required("PLANLOOP_AUTH0_SCOPES").split(",").map(value => value.trim()).filter(Boolean);
-  if (!scopes.includes("openid")) throw new Error("PLANLOOP_AUTH0_SCOPES must include openid");
   if (!subjectHashSecret) throw new Error(`${gate} requires SUBJECT_HASH_SECRET_V1`);
   const signingSecretValue = required("PLANLOOP_AUTH_SIGNING_SECRET");
   if (Buffer.byteLength(signingSecretValue, "utf8") < 32) throw new Error("PLANLOOP_AUTH_SIGNING_SECRET must contain at least 256 bits");
   const tokenIssuer = env.PLANLOOP_AUTH_TOKEN_ISSUER?.trim() || PLANLOOP_AUTH_TOKEN_ISSUER;
   const tokenAudience = env.PLANLOOP_AUTH_TOKEN_AUDIENCE?.trim() || "planloop-desktop";
-  const providerBindingId = env.PLANLOOP_ACCOUNT_AUTH_PROVIDER_BINDING_ID?.trim() || "planloop-account-auth-v1";
   return {
     enabled: true,
-    providerBindingId,
-    organizationId,
     organizationSlug,
-    authorizationEndpoint,
-    auth0TokenEndpoint,
     tokenEndpoint,
-    clientId: required("PLANLOOP_AUTH0_CLIENT_ID"),
-    audience: required("PLANLOOP_AUTH0_AUDIENCE"),
-    issuer,
-    jwksUri,
-    scopes,
+    providerBindingId: env.PLANLOOP_ACCOUNT_AUTH_PROVIDER_BINDING_ID?.trim() || undefined,
     redirectUri: PLANLOOP_AUTH_REDIRECT_URI,
     tokenIssuer,
     tokenAudience,
