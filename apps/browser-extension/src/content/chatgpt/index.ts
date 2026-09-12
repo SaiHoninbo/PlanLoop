@@ -32,6 +32,7 @@ import {
   createQuickActionUi,
   fillComposer,
   submitComposer,
+  hasUsableComposer,
   type ClipboardActivation,
   type ComposerSelection,
   type ExpectedComposer,
@@ -85,6 +86,7 @@ let contentReadySent = false;
 let floatingLogo: FloatingLogoHandle | null = null;
 let conversationRail: ConversationRailHandle | null = null;
 let routeObserverCleanup: (() => void) | null = null;
+let composerDiscoveryHandle: number | null = null;
 const conversationScanCache = new ConversationScanCache();
 type PanelLifecycleState = "UNKNOWN" | "CLOSED" | "OPENING" | "OPEN" | "CLOSING";
 let panelLifecycleState: PanelLifecycleState = "UNKNOWN";
@@ -641,6 +643,23 @@ function setFloatingCollapsedCount(count: number): void {
   floatingLogo?.setCollapsedCount(count);
 }
 
+function watchForComposerMount(): void {
+  if (composerDiscoveryHandle !== null || hasUsableComposer(document)) return;
+  let attempts = 0;
+  const poll = (): void => {
+    composerDiscoveryHandle = null;
+    const ready = hasUsableComposer(document);
+    if (ready) {
+      schedule();
+      return;
+    }
+    attempts += 1;
+    if (attempts >= 100 || document.hidden || !runtimeEnabled()) return;
+    composerDiscoveryHandle = window.setTimeout(poll, 100);
+  };
+  composerDiscoveryHandle = window.setTimeout(poll, 0);
+}
+
 function disposeCollapseSession(restoreContent = false): void {
   const current = session;
   current?.dispose();
@@ -1029,6 +1048,8 @@ function renderQuickActionUi(root: HTMLElement, messages: readonly HTMLElement[]
     message.dataset.messageAuthorRole === "assistant" && message.dataset.messageStreaming !== "true",
   ) ?? null;
   const enabledActions = extensionSettings.quickActions.filter(action => action.enabled && action.label.trim() && action.prompt.trim());
+  const composerPresent = Boolean(document.querySelector(SELECTORS.composer));
+  const composerReady = hasUsableComposer(document);
   const pinnedIdList = [...pinnedIds].sort();
   const signature = JSON.stringify({
     latest: latestAssistant?.dataset.messageId ?? null,
@@ -1037,6 +1058,8 @@ function renderQuickActionUi(root: HTMLElement, messages: readonly HTMLElement[]
     // longer a user-visible or runtime surface and must not trigger a UI
     // rebuild when it changes.
     composerCollapsed: extensionSettings.quickActionToolbarCollapse.composer,
+    composerPresent,
+    composerReady,
     pinnedIds: pinnedIdList,
     streaming,
   });
@@ -1045,8 +1068,9 @@ function renderQuickActionUi(root: HTMLElement, messages: readonly HTMLElement[]
   quickActionUi = null;
   quickActionUiRoot = root;
   quickActionUiSignature = signature;
-  if (enabledActions.length === 0 && !document.querySelector(SELECTORS.composer)) return;
-  const hasComposer = Boolean(document.querySelector<HTMLElement>(SELECTORS.composer));
+  if (!composerReady) watchForComposerMount();
+  if (enabledActions.length === 0 && !composerPresent) return;
+  const hasComposer = composerPresent;
   if (
     enabledActions.length === 0
     && !hasComposer
@@ -1431,6 +1455,10 @@ function connect(): void {
 function disconnect(): void {
   setPanelLifecycleState("UNKNOWN");
   floatingLogo?.closeMenu();
+  if (composerDiscoveryHandle !== null) {
+    window.clearTimeout(composerDiscoveryHandle);
+    composerDiscoveryHandle = null;
+  }
   observer?.disconnect();
   observer = null;
   rootDiscoveryObserver?.disconnect();
