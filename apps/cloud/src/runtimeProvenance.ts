@@ -5,6 +5,9 @@ const SAFE_DATABASE_NAME_PATTERN = /^[A-Za-z0-9_.$-]{1,256}$/u;
 const SAFE_SCHEMA_NAME_PATTERN = /^[A-Za-z0-9_.$-]{1,256}$/u;
 
 export const RUNTIME_PROVENANCE_SCHEMA_VERSION = 1 as const;
+export const DATABASE_OBSERVATION_METHOD = "POSTGRES_SYSTEM_IDENTIFIER_V1" as const;
+const DATABASE_OBSERVATION_VERSION = "planloop-db-observation-v1" as const;
+const MAX_POSTGRES_SYSTEM_IDENTIFIER = 18_446_744_073_709_551_615n;
 
 export type RuntimeProvenanceStatus = "PROVEN" | "NOT_PROVEN";
 export type RuntimeProviderDiscoveryMode = "PRISMA_PROVIDER_STORE" | "ACCOUNT_AUTH" | "NOT_PROVEN";
@@ -23,6 +26,9 @@ export interface RuntimeProvenanceSnapshot {
   runtimeEnvironmentStatus: RuntimeProvenanceStatus;
   databaseBindingFingerprint: string | null;
   databaseBindingStatus: RuntimeProvenanceStatus;
+  databaseObservationFingerprint: string | null;
+  databaseObservationStatus: RuntimeProvenanceStatus;
+  databaseObservationMethod: typeof DATABASE_OBSERVATION_METHOD;
   providerDiscoveryMode: RuntimeProviderDiscoveryMode;
   accountAuthComposed: boolean;
   deploymentIdentityDigest?: string | null;
@@ -38,6 +44,8 @@ export interface RuntimeProvenanceReaderOptions {
   runtimeEnvironment?: string | null;
   databaseUrl?: string | null;
   readDatabaseIdentity?: () => Promise<RuntimeDatabaseIdentity>;
+  /** Reads only PostgreSQL's cluster system identifier; failures are NOT_PROVEN. */
+  readDatabaseSystemIdentifier?: () => Promise<unknown>;
   providerDiscoveryMode?: RuntimeProviderDiscoveryMode;
   accountAuthComposed: boolean;
   deploymentIdentityDigest?: string | null;
@@ -105,6 +113,50 @@ export function computeDatabaseBindingFingerprint(
   return `sha256:${createHash("sha256").update(canonicalTuple, "utf8").digest("hex")}`;
 }
 
+function normalizePostgresSystemIdentifier(value: unknown): string | null {
+  let candidate: bigint;
+  if (typeof value === "bigint") {
+    candidate = value;
+  } else if (typeof value === "number") {
+    if (!Number.isSafeInteger(value) || value < 0) return null;
+    candidate = BigInt(value);
+  } else if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!/^\d{1,20}$/u.test(trimmed)) return null;
+    try {
+      candidate = BigInt(trimmed);
+    } catch {
+      return null;
+    }
+  } else {
+    return null;
+  }
+  if (candidate < 0n || candidate > MAX_POSTGRES_SYSTEM_IDENTIFIER) return null;
+  return candidate.toString(10);
+}
+
+/**
+ * Produces a database-observable identity that an authorized PostgreSQL
+ * operator can independently recompute without DATABASE_URL or platform
+ * metadata. The versioned JSON tuple is delimiter-safe and length-bounded by
+ * the existing database/schema normalization.
+ */
+export function computeDatabaseObservationFingerprint(
+  systemIdentifier: unknown,
+  identity: RuntimeDatabaseIdentity | null | undefined,
+): string | null {
+  const normalizedSystemIdentifier = normalizePostgresSystemIdentifier(systemIdentifier);
+  const normalizedIdentity = normalizeDatabaseIdentity(identity);
+  if (!normalizedSystemIdentifier || !normalizedIdentity) return null;
+  const canonicalTuple = JSON.stringify({
+    version: DATABASE_OBSERVATION_VERSION,
+    systemIdentifier: normalizedSystemIdentifier,
+    databaseName: normalizedIdentity.databaseName,
+    schemaName: normalizedIdentity.schemaName,
+  });
+  return `sha256:${createHash("sha256").update(canonicalTuple, "utf8").digest("hex")}`;
+}
+
 function normalizeDigest(value: string | null | undefined): string | null {
   const candidate = value?.trim() ?? "";
   return /^[a-f0-9]{64}$/iu.test(candidate) ? `sha256:${candidate.toLowerCase()}` : null;
@@ -122,6 +174,9 @@ function baseSnapshot(options: RuntimeProvenanceReaderOptions): RuntimeProvenanc
     runtimeEnvironmentStatus: runtimeEnvironment ? "PROVEN" : "NOT_PROVEN",
     databaseBindingFingerprint: null,
     databaseBindingStatus: "NOT_PROVEN",
+    databaseObservationFingerprint: null,
+    databaseObservationStatus: "NOT_PROVEN",
+    databaseObservationMethod: DATABASE_OBSERVATION_METHOD,
     providerDiscoveryMode: options.providerDiscoveryMode ?? "NOT_PROVEN",
     accountAuthComposed: options.accountAuthComposed,
     deploymentIdentityDigest: normalizeDigest(options.deploymentIdentityDigest),
@@ -132,16 +187,39 @@ export function createRuntimeProvenanceReader(options: RuntimeProvenanceReaderOp
   return {
     async read(): Promise<RuntimeProvenanceSnapshot> {
       const snapshot = baseSnapshot(options);
-      if (!options.databaseUrl || !options.readDatabaseIdentity) return snapshot;
-      try {
-        const fingerprint = computeDatabaseBindingFingerprint(options.databaseUrl, await options.readDatabaseIdentity());
-        if (!fingerprint) return snapshot;
-        return { ...snapshot, databaseBindingFingerprint: fingerprint, databaseBindingStatus: "PROVEN" };
-      } catch {
-        // Metadata failures intentionally become NOT_PROVEN and never expose
-        // connection errors or any credential-bearing connection string.
-        return snapshot;
+      let identity: RuntimeDatabaseIdentity | null = null;
+      if (options.readDatabaseIdentity) {
+        try {
+          identity = await options.readDatabaseIdentity();
+        } catch {
+          // Database metadata failures intentionally become NOT_PROVEN and
+          // never expose connection errors or credential-bearing strings.
+        }
       }
+
+      const result = { ...snapshot };
+      if (options.databaseUrl && identity) {
+        const fingerprint = computeDatabaseBindingFingerprint(options.databaseUrl, identity);
+        if (fingerprint) {
+          result.databaseBindingFingerprint = fingerprint;
+          result.databaseBindingStatus = "PROVEN";
+        }
+      }
+      if (options.readDatabaseSystemIdentifier && identity) {
+        try {
+          const observationFingerprint = computeDatabaseObservationFingerprint(
+            await options.readDatabaseSystemIdentifier(),
+            identity,
+          );
+          if (observationFingerprint) {
+            result.databaseObservationFingerprint = observationFingerprint;
+            result.databaseObservationStatus = "PROVEN";
+          }
+        } catch {
+          // Permission, query, and driver-shape failures remain NOT_PROVEN.
+        }
+      }
+      return result;
     },
   };
 }

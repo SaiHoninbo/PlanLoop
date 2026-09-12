@@ -105,6 +105,14 @@ export async function createProductionServer(env: NodeJS.ProcessEnv = process.en
       if (!row) throw new Error("database identity unavailable");
       return { databaseName: row.databaseName, schemaName: row.schemaName };
     },
+    readDatabaseSystemIdentifier: async (): Promise<unknown> => {
+      const rows = await prisma.$queryRaw<Array<{ systemIdentifier: unknown }>>`
+        SELECT system_identifier AS "systemIdentifier" FROM pg_control_system()
+      `;
+      const row = rows[0];
+      if (!row) throw new Error("database system identifier unavailable");
+      return row.systemIdentifier;
+    },
     providerDiscoveryMode: accountAuthService ? "ACCOUNT_AUTH" : "PRISMA_PROVIDER_STORE",
     accountAuthComposed: Boolean(accountAuthService),
   });
