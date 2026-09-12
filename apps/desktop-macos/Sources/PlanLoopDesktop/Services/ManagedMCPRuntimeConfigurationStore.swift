@@ -13,6 +13,41 @@ struct ManagedMCPRuntimeConfiguration: Equatable, Sendable {
     let controlPlaneURL: URL
 }
 
+/// A public tunnel is a separate product boundary from the local managed MCP
+/// runtime. This proof is intentionally optional: Cloud authority currently
+/// materializes local 8888 only, so Desktop keeps the public tunnel stopped
+/// until an authority response explicitly binds this endpoint to this origin.
+enum ManagedIngressBindingProvenance: String, Equatable, Sendable {
+    case cloudAuthority
+}
+
+struct ManagedIngressBinding: Equatable, Sendable {
+    let provenance: ManagedIngressBindingProvenance
+    let deviceId: String
+    let endpointIdentity: String
+    let hostname: String
+    let originPort: Int
+}
+
+enum ManagedIngressPolicy {
+    /// A missing binding is fail-closed and is never inferred from a
+    /// hostname, tunnel token, or local runtime readiness.
+    static func isProven(
+        _ binding: ManagedIngressBinding?,
+        authority: DesktopIdentityAuthority,
+        configuration: DesktopConfiguration,
+        managedRuntime: ManagedMCPRuntimeConfiguration,
+    ) -> Bool {
+        guard let binding, binding.provenance == .cloudAuthority else { return false }
+        return binding.deviceId == authority.deviceId &&
+            authority.endpointIdentity == binding.endpointIdentity &&
+            binding.endpointIdentity == managedRuntime.endpointIdentity &&
+            binding.hostname == configuration.tunnelHostname &&
+            binding.originPort == DesktopConfiguration.managedMCPPort &&
+            managedRuntime.port == DesktopConfiguration.managedMCPPort
+    }
+}
+
 struct ManagedMCPRepositoryBinding: Equatable, Sendable {
     let root: RepoRoot
     let repositoryId: String

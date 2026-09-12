@@ -698,6 +698,18 @@ final class DesktopStore: ObservableObject {
     }
 
     func refreshProductReadiness() {
+        let managedIngressProven: Bool
+        if let authority = identityLifecycleService.currentAuthority,
+           let managedRuntime = authority.managedRuntime {
+            managedIngressProven = ManagedIngressPolicy.isProven(
+                authority.managedIngressBinding,
+                authority: authority,
+                configuration: configuration,
+                managedRuntime: managedRuntime,
+            )
+        } else {
+            managedIngressProven = false
+        }
         productReadiness = DesktopProductReadinessResolver.resolve(
             roots: configuration.roots,
             identity: identityLifecycleService.snapshot,
@@ -705,6 +717,7 @@ final class DesktopStore: ObservableObject {
             tunnel: tunnelService.snapshot,
             compatibility: mcpCompatibilityState,
             onboardingReceipt: onboardingReceipt,
+            managedIngressProven: managedIngressProven,
         )
     }
 
@@ -957,6 +970,17 @@ final class DesktopStore: ObservableObject {
                 readbackTraceURL: chatGPTReadbackIngress.evidenceStore.fileURL,
                 onReady: { [weak self] in
                     guard let self else { return }
+                    guard let authority = self.identityLifecycleService.currentAuthority,
+                          ManagedIngressPolicy.isProven(
+                              authority.managedIngressBinding,
+                              authority: authority,
+                              configuration: self.configuration,
+                              managedRuntime: managedRuntime,
+                          ) else {
+                        self.notice = "managed MCP local 8888 已就緒；尚未有已證明的 public ingress binding，Tunnel 保持停止。"
+                        self.refreshProductReadiness()
+                        return
+                    }
                     self.tunnelService.start(configuration: self.configuration)
                 },
                 onExit: { [weak self] in

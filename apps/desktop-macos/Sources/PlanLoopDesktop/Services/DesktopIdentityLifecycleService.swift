@@ -847,6 +847,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
             endpointIdentity: authority.endpointIdentity,
             managedRuntime: managedRuntime,
             repositoryBindings: authority.repositoryBindings,
+            managedIngressBinding: authority.managedIngressBinding,
         )
         activeAuthority = updated
         onAuthorityChanged?(updated)
@@ -1491,4 +1492,40 @@ struct DesktopIdentityAuthority: Equatable {
     let endpointIdentity: String?
     let managedRuntime: ManagedMCPRuntimeConfiguration?
     let repositoryBindings: [ManagedMCPRepositoryBinding]
+    /// Optional Cloud-authoritative proof that public ingress belongs to this
+    /// device/endpoint and terminates at the managed 8888 origin. Existing
+    /// authority responses omit it and therefore remain local-only.
+    let managedIngressBinding: ManagedIngressBinding?
+
+    init(
+        deviceId: String,
+        sessionId: String,
+        organizationId: String,
+        workspaceId: String,
+        membershipId: String,
+        deviceStatus: String,
+        sessionStatus: String,
+        repositoryId: String?,
+        activeGoalRef: String?,
+        authorityRevision: Int,
+        endpointIdentity: String?,
+        managedRuntime: ManagedMCPRuntimeConfiguration?,
+        repositoryBindings: [ManagedMCPRepositoryBinding],
+        managedIngressBinding: ManagedIngressBinding? = nil,
+    ) {
+        self.deviceId = deviceId
+        self.sessionId = sessionId
+        self.organizationId = organizationId
+        self.workspaceId = workspaceId
+        self.membershipId = membershipId
+        self.deviceStatus = deviceStatus
+        self.sessionStatus = sessionStatus
+        self.repositoryId = repositoryId
+        self.activeGoalRef = activeGoalRef
+        self.authorityRevision = authorityRevision
+        self.endpointIdentity = endpointIdentity
+        self.managedRuntime = managedRuntime
+        self.repositoryBindings = repositoryBindings
+        self.managedIngressBinding = managedIngressBinding
+    }
 }
