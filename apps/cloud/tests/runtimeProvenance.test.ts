@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   canonicalDatabaseConnectionIdentity,
   computeDatabaseBindingFingerprint,
+  computeDatabaseObservationFingerprint,
   createRuntimeProvenanceReader,
   normalizeSourceRevision,
   resolvePlatformSourceRevision,
@@ -35,12 +36,28 @@ describe("runtime provenance projection", () => {
     expect(computeDatabaseBindingFingerprint(databaseUrl, null)).toBeNull();
   });
 
+  it("computes a deterministic database-observable fingerprint", () => {
+    const identity = { databaseName: "planloop", schemaName: "public" };
+    const first = computeDatabaseObservationFingerprint("123456789", identity);
+    expect(first).toMatch(/^sha256:[a-f0-9]{64}$/);
+    expect(computeDatabaseObservationFingerprint(123456789n, identity)).toBe(first);
+    expect(computeDatabaseObservationFingerprint("000123456789", identity)).toBe(first);
+    expect(computeDatabaseObservationFingerprint("123456788", identity)).not.toBe(first);
+    expect(computeDatabaseObservationFingerprint("123456789", { databaseName: "other", schemaName: "public" })).not.toBe(first);
+    expect(computeDatabaseObservationFingerprint("123456789", { databaseName: "planloop", schemaName: "private" })).not.toBe(first);
+    expect(computeDatabaseObservationFingerprint("not-a-system-identifier", identity)).toBeNull();
+    expect(computeDatabaseObservationFingerprint(1.5, identity)).toBeNull();
+    expect(computeDatabaseObservationFingerprint("18446744073709551616", identity)).toBeNull();
+    expect(computeDatabaseObservationFingerprint("123456789", null)).toBeNull();
+  });
+
   it("projects a proven source/database composition without exposing credentials", async () => {
     const reader = createRuntimeProvenanceReader({
       sourceRevision: revision,
       runtimeEnvironment: "staging",
       databaseUrl,
       readDatabaseIdentity: async () => ({ databaseName: "planloop", schemaName: "public" }),
+      readDatabaseSystemIdentifier: async () => "123456789",
       providerDiscoveryMode: "PRISMA_PROVIDER_STORE",
       accountAuthComposed: false,
     });
@@ -53,10 +70,13 @@ describe("runtime provenance projection", () => {
       runtimeEnvironment: "staging",
       runtimeEnvironmentStatus: "PROVEN",
       databaseBindingStatus: "PROVEN",
+      databaseObservationStatus: "PROVEN",
+      databaseObservationMethod: "POSTGRES_SYSTEM_IDENTIFIER_V1",
       providerDiscoveryMode: "PRISMA_PROVIDER_STORE",
       accountAuthComposed: false,
     });
     expect(result.databaseBindingFingerprint).toMatch(/^sha256:[a-f0-9]{64}$/);
+    expect(result.databaseObservationFingerprint).toMatch(/^sha256:[a-f0-9]{64}$/);
     expect(JSON.stringify(result)).not.toContain("super-secret");
     expect(JSON.stringify(result)).not.toContain("runtime-user");
   });
@@ -67,6 +87,7 @@ describe("runtime provenance projection", () => {
       runtimeEnvironment: "production",
       databaseUrl,
       readDatabaseIdentity: vi.fn(async () => { throw new Error("connection string contains a secret"); }),
+      readDatabaseSystemIdentifier: vi.fn(async () => "987654321"),
       providerDiscoveryMode: "ACCOUNT_AUTH",
       accountAuthComposed: true,
     });
@@ -74,8 +95,36 @@ describe("runtime provenance projection", () => {
       sourceRevisionStatus: "PROVEN",
       databaseBindingFingerprint: null,
       databaseBindingStatus: "NOT_PROVEN",
+      databaseObservationFingerprint: null,
+      databaseObservationStatus: "NOT_PROVEN",
       providerDiscoveryMode: "ACCOUNT_AUTH",
       accountAuthComposed: true,
+    });
+  });
+
+  it("fails closed when PostgreSQL system identity is unavailable or malformed", async () => {
+    const identity = { databaseName: "planloop", schemaName: "public" };
+    const permissionDenied = createRuntimeProvenanceReader({
+      databaseUrl,
+      readDatabaseIdentity: async () => identity,
+      readDatabaseSystemIdentifier: async () => { throw new Error("permission denied"); },
+      accountAuthComposed: false,
+    });
+    await expect(permissionDenied.read()).resolves.toMatchObject({
+      databaseBindingStatus: "PROVEN",
+      databaseObservationFingerprint: null,
+      databaseObservationStatus: "NOT_PROVEN",
+      databaseObservationMethod: "POSTGRES_SYSTEM_IDENTIFIER_V1",
+    });
+
+    const malformed = createRuntimeProvenanceReader({
+      readDatabaseIdentity: async () => identity,
+      readDatabaseSystemIdentifier: async () => ({ systemIdentifier: "not-a-number" }),
+      accountAuthComposed: false,
+    });
+    await expect(malformed.read()).resolves.toMatchObject({
+      databaseObservationFingerprint: null,
+      databaseObservationStatus: "NOT_PROVEN",
     });
   });
 });
