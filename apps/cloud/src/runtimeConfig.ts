@@ -2,6 +2,7 @@ import type { OwnerSubjectReadbackConfig, OwnerSubjectRebindConfig } from "./own
 import type { PlatformBootstrapConfig } from "./platformBootstrapService.js";
 import type { BootstrapOauthConfig } from "./bootstrapOauthService.js";
 import type { ProviderBindingCutoverConfig } from "./providerBindingCutoverService.js";
+import type { ProspectiveProviderIdentityPreflightConfig } from "./prospectiveProviderIdentityPreflightService.js";
 import type { PlanLoopAccountAuthConfig } from "./accountAuthService.js";
 import { PLANLOOP_AUTH_REDIRECT_URI, PLANLOOP_AUTH_TOKEN_ISSUER } from "./accountAuthService.js";
 import { canonicalAudience, normalizeIssuer } from "@planloop/shared-contracts";
@@ -22,6 +23,7 @@ export interface CloudRuntimeConfig {
   ownerSubjectRebind: OwnerSubjectRebindConfig | null;
   ownerSubjectReadback: OwnerSubjectReadbackConfig | null;
   providerBindingCutover: ProviderBindingCutoverConfig | null;
+  prospectiveProviderIdentityPreflight: ProspectiveProviderIdentityPreflightConfig | null;
   platformBootstrap: PlatformBootstrapConfig | null;
   bootstrapOauth: BootstrapOauthConfig | null;
   accountAuth: PlanLoopAccountAuthConfig | null;
@@ -135,6 +137,27 @@ function loadProviderBindingCutoverConfig(env: NodeJS.ProcessEnv): ProviderBindi
       oauthScopes,
       redirectUri,
     },
+  };
+}
+
+function loadProspectiveProviderIdentityPreflightConfig(
+  env: NodeJS.ProcessEnv,
+  providerBindingCutover: ProviderBindingCutoverConfig | null,
+): ProspectiveProviderIdentityPreflightConfig | null {
+  if (env.PLANLOOP_PROSPECTIVE_PROVIDER_IDENTITY_PREFLIGHT_ENABLED !== "true") return null;
+  const gate = "PLANLOOP_PROSPECTIVE_PROVIDER_IDENTITY_PREFLIGHT_ENABLED";
+  if (!providerBindingCutover) {
+    throw new Error(`${gate} requires PLANLOOP_PROVIDER_BINDING_CUTOVER_ENABLED=true so approved Production metadata has one source`);
+  }
+  return {
+    enabled: true,
+    operationId: assertUuid(requiredEnv(env, "PLANLOOP_PROSPECTIVE_PROVIDER_IDENTITY_PREFLIGHT_OPERATION_ID", gate), "PLANLOOP_PROSPECTIVE_PROVIDER_IDENTITY_PREFLIGHT_OPERATION_ID"),
+    operatorKeySha256: assertSha256Hex(requiredEnv(env, "PLANLOOP_PROSPECTIVE_PROVIDER_IDENTITY_PREFLIGHT_OPERATOR_KEY_SHA256", gate), "PLANLOOP_PROSPECTIVE_PROVIDER_IDENTITY_PREFLIGHT_OPERATOR_KEY_SHA256"),
+    organizationId: providerBindingCutover.organizationId,
+    organizationSlug: providerBindingCutover.organizationSlug,
+    targetUserId: assertUuid(requiredEnv(env, "PLANLOOP_PROSPECTIVE_PROVIDER_IDENTITY_PREFLIGHT_TARGET_USER_ID", gate), "PLANLOOP_PROSPECTIVE_PROVIDER_IDENTITY_PREFLIGHT_TARGET_USER_ID"),
+    targetWorkspaceId: assertUuid(requiredEnv(env, "PLANLOOP_PROSPECTIVE_PROVIDER_IDENTITY_PREFLIGHT_TARGET_WORKSPACE_ID", gate), "PLANLOOP_PROSPECTIVE_PROVIDER_IDENTITY_PREFLIGHT_TARGET_WORKSPACE_ID"),
+    production: providerBindingCutover.production,
   };
 }
 
@@ -299,6 +322,7 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): CloudRu
 
   const platformBootstrap = loadPlatformBootstrapConfig(env);
   const accountAuth = loadAccountAuthConfig(env, subjectHashSecret);
+  const providerBindingCutover = loadProviderBindingCutoverConfig(env);
   return {
     nodeEnv,
     databaseUrl,
@@ -311,7 +335,8 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): CloudRu
     jwksMaxResponseBytes: boundedInteger(env.JWKS_MAX_RESPONSE_BYTES, DEFAULT_JWKS_MAX_RESPONSE_BYTES, "JWKS_MAX_RESPONSE_BYTES"),
     ownerSubjectRebind: loadOwnerSubjectRebindConfig(env),
     ownerSubjectReadback: loadOwnerSubjectReadbackConfig(env),
-    providerBindingCutover: loadProviderBindingCutoverConfig(env),
+    providerBindingCutover,
+    prospectiveProviderIdentityPreflight: loadProspectiveProviderIdentityPreflightConfig(env, providerBindingCutover),
     platformBootstrap,
     bootstrapOauth: loadBootstrapOauthConfig(env, platformBootstrap),
     accountAuth,

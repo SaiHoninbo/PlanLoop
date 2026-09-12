@@ -102,6 +102,10 @@ export async function createProductionServer(env: NodeJS.ProcessEnv = process.en
     ownerSubjectRebind: config.ownerSubjectRebind ? { config: config.ownerSubjectRebind, persistence: membershipStore } : undefined,
     ownerSubjectReadback: config.ownerSubjectReadback ? { config: config.ownerSubjectReadback, persistence: membershipStore } : undefined,
     providerBindingCutover: config.providerBindingCutover ? { config: config.providerBindingCutover, persistence: new PrismaProviderBindingCutoverStore(prisma) } : undefined,
+    prospectiveProviderIdentityPreflight: config.prospectiveProviderIdentityPreflight ? {
+      config: config.prospectiveProviderIdentityPreflight,
+      ownerSubjectReadback: membershipStore,
+    } : undefined,
     platformBootstrap,
     bootstrapOauth,
     accountAuth,
