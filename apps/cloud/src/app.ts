@@ -23,6 +23,7 @@ import { readWriterLeaseCustody, recoverOrphanedWriter, releaseWriterLease, type
 import { admitPlatformBootstrap, type PlatformBootstrapRuntime } from "./platformBootstrapService.js";
 import { completeBootstrapOauth, startBootstrapOauth, type BootstrapOauthRuntime } from "./bootstrapOauthService.js";
 import { executeProviderBindingCutover, type ProviderBindingCutoverRuntime } from "./providerBindingCutoverService.js";
+import { executeProspectiveProviderIdentityPreflight, type ProspectiveProviderIdentityPreflightRuntime } from "./prospectiveProviderIdentityPreflightService.js";
 import {
   bindRepository,
   closeControlSession,
@@ -270,6 +271,7 @@ export interface MembershipRecoveryRequest {
 }
 const ownerSubjectRebindSchema = z.object({ operationId: uuid }).strict();
 const providerBindingCutoverSchema = z.object({ operationId: uuid }).strict();
+const prospectiveProviderIdentityPreflightSchema = z.object({ operationId: uuid }).strict();
 const platformBootstrapSchema = z.object({ operationId: uuid, organizationSlug: z.string().trim().regex(/^[a-z0-9][a-z0-9-]{0,62}[a-z0-9]$/), organizationDisplayName: z.string().trim().min(1).max(256), workspaceSlug: z.string().trim().regex(/^[a-z0-9][a-z0-9-]{0,62}[a-z0-9]$/), workspaceDisplayName: z.string().trim().min(1).max(256) }).strict();
 const bootstrapOauthStartSchema = platformBootstrapSchema;
 const bootstrapOauthCallbackSchema = z.object({ code: z.string().trim().min(1).max(8_192).optional(), state: z.string().trim().min(1).max(1_024).optional(), error: z.string().trim().min(1).max(256).optional(), error_description: z.string().trim().max(1_024).optional() }).strict();
@@ -357,6 +359,7 @@ export interface CloudAppDependencies {
   ownerSubjectRebind?: OwnerSubjectRebindRuntime;
   ownerSubjectReadback?: OwnerSubjectReadbackRuntime;
   providerBindingCutover?: ProviderBindingCutoverRuntime;
+  prospectiveProviderIdentityPreflight?: ProspectiveProviderIdentityPreflightRuntime;
   platformBootstrap?: PlatformBootstrapRuntime;
   bootstrapOauth?: BootstrapOauthRuntime;
   accountAuth?: PlanLoopAccountAuthService;
@@ -577,6 +580,23 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       } catch (error) {
         const domain = asCloudError(error, "PROVIDER_BINDING_CUTOVER_REJECTED", 403);
         return reply.code(domain.httpStatus).send({ error: domain.code });
+      }
+    });
+  }
+
+  if (dependencies.prospectiveProviderIdentityPreflight) {
+    app.post("/v1/operator/prospective-provider-identity-preflight", async (request, reply) => {
+      try {
+        const body = prospectiveProviderIdentityPreflightSchema.parse(request.body);
+        const result = await executeProspectiveProviderIdentityPreflight(dependencies.prospectiveProviderIdentityPreflight!, {
+          operationId: body.operationId,
+          operatorKey: operatorKey(request),
+          productionBearer: bearer(request),
+        });
+        return reply.header("Cache-Control", "no-store").send(result);
+      } catch (error) {
+        const domain = asCloudError(error, "PROSPECTIVE_IDENTITY_PREFLIGHT_REJECTED", 403);
+        return reply.header("Cache-Control", "no-store").code(domain.httpStatus).send({ error: domain.code });
       }
     });
   }

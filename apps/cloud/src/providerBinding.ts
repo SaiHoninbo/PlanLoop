@@ -87,6 +87,8 @@ export interface ValidateCloudHumanAccessTokenOptions extends ValidateCloudAcces
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
   maxResponseBytes?: number;
+  /** Optional exact audience required by a caller that owns the binding view. */
+  expectedAudience?: string;
 }
 
 const MAX_DIAGNOSTIC_CANDIDATE_COUNT = 1_000;
@@ -438,6 +440,10 @@ async function validateCloudflareGenericOidcUserInfo(
   binding: HumanProviderBinding,
   options: ValidateCloudHumanAccessTokenOptions,
 ): Promise<ValidatedCloudIdentity> {
+  if (options.expectedAudience !== undefined) {
+    const audiences = asAudiences(decodeJwt(token).aud);
+    if (!audiences.includes(options.expectedAudience)) throw new Error("access token audience mismatch");
+  }
   const issuer = new URL(binding.normalizedIssuer);
   const discoveryUrl = new URL(`${issuer.pathname}/.well-known/openid-configuration`, issuer.origin);
   const fetchImpl = options.fetchImpl ?? fetch;

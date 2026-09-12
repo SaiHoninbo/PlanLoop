@@ -131,6 +131,14 @@ describe("cloud runtime configuration", () => {
     expect(loadRuntimeConfig({ NODE_ENV: "test" }).providerBindingCutover).toBeNull();
   });
 
+  it("keeps prospective provider identity preflight disabled unless explicitly configured", () => {
+    expect(loadRuntimeConfig({ NODE_ENV: "test" }).prospectiveProviderIdentityPreflight).toBeNull();
+    expect(() => loadRuntimeConfig({
+      NODE_ENV: "test",
+      PLANLOOP_PROSPECTIVE_PROVIDER_IDENTITY_PREFLIGHT_ENABLED: "true",
+    })).toThrowError("requires PLANLOOP_PROVIDER_BINDING_CUTOVER_ENABLED=true");
+  });
+
   it("keeps PlanLoop-owned account auth disabled by default", () => {
     expect(loadRuntimeConfig({ NODE_ENV: "test" }).accountAuth).toBeNull();
   });
