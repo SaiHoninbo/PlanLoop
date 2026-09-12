@@ -40,3 +40,27 @@ test("conversation replacement waits for a burst of messages to settle", async (
   await expect(page.locator('[data-planloop-companion-collapsed-v1="true"]')).toHaveCount(0);
   await expect(page.locator('[data-planloop-companion-collapsed-v1="true"]')).toHaveCount(40, { timeout: 2_000 });
 });
+
+test("rebuilds the composer toolbar after a hidden composer becomes usable", async ({ loadFixture }) => {
+  const page = await loadFixture("short.html", "/c/composer-readiness");
+  const toolbar = page.locator('[data-planloop-quick-action-location="composer"]');
+  await expect(toolbar).toHaveCount(1);
+
+  await page.evaluate(() => {
+    document.querySelector('[data-planloop-quick-actions="true"]')?.remove();
+    const composer = document.querySelector<HTMLElement>("textarea[aria-label='Message']");
+    if (!composer) throw new Error("composer missing");
+    composer.style.display = "none";
+    const root = document.querySelector("main");
+    if (!root) throw new Error("conversation root missing");
+    root.replaceWith(root.cloneNode(true));
+  });
+  await expect(toolbar).toHaveCount(0);
+
+  await page.evaluate(() => {
+    const composer = document.querySelector<HTMLElement>("textarea[aria-label='Message']");
+    if (!composer) throw new Error("composer missing");
+    composer.style.display = "block";
+  });
+  await expect(toolbar).toHaveCount(1, { timeout: 5_000 });
+});
