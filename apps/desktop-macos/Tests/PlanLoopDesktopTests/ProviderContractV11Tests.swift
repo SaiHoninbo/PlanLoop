@@ -31,6 +31,43 @@ struct ProviderContractV11Tests {
         #expect(request.value(forHTTPHeaderField: "Authorization") == nil)
         #expect(request.httpMethod == "POST")
     }
+
+    @Test
+    func engineeringWorkStatusPhysicalIdentityUsesExtendedSignedLayout() {
+        let legacy = ProviderContractV11.engineeringWorkStatusObservationBytes(
+            organizationId: "org-1",
+            workspaceId: "workspace-1",
+            sessionId: "session-1",
+            deviceId: "device-1",
+            intentId: "intent-1",
+            currentBranch: "main",
+            currentHead: String(repeating: "a", count: 40),
+            currentStatusDigest: String(repeating: "b", count: 64),
+            requestId: "request-1",
+            nonce: "nonce-1234",
+            issuedAt: "2026-09-11T01:00:00.000Z",
+        )
+        let extended = ProviderContractV11.engineeringWorkStatusObservationBytes(
+            organizationId: "org-1",
+            workspaceId: "workspace-1",
+            sessionId: "session-1",
+            deviceId: "device-1",
+            intentId: "intent-1",
+            currentBranch: "main",
+            currentHead: String(repeating: "a", count: 40),
+            currentStatusDigest: String(repeating: "b", count: 64),
+            requestId: "request-1",
+            nonce: "nonce-1234",
+            issuedAt: "2026-09-11T01:00:00.000Z",
+            worktreeIdentityDigest: String(repeating: "c", count: 64),
+            filesystemDeviceId: "disk-1",
+            filesystemInode: "inode-1",
+        )
+        #expect(legacy != extended)
+        #expect(String(decoding: extended, as: UTF8.self).contains("filesystem_device_id"))
+        #expect(String(decoding: extended, as: UTF8.self).contains("filesystem_inode"))
+        #expect(String(decoding: extended, as: UTF8.self).contains("worktree_identity_digest"))
+    }
 }
 
 private struct TestSigner: DeviceProofSigner {

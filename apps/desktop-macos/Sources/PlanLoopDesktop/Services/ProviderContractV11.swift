@@ -59,8 +59,12 @@ enum ProviderContractV11 {
         requestId: String,
         nonce: String,
         issuedAt: String,
+        worktreeIdentityDigest: String? = nil,
+        filesystemDeviceId: String? = nil,
+        filesystemInode: String? = nil,
     ) -> Data {
-        canonicalBytes(domain: "ENGINEERING_WORK_STATUS_OBSERVATION", fields: [
+        precondition((filesystemDeviceId == nil) == (filesystemInode == nil), "filesystem device/inode must be supplied together")
+        var fields: [(String, String)] = [
             ("request_version", "1"),
             ("organization_id", organizationId),
             ("workspace_id", workspaceId),
@@ -70,16 +74,24 @@ enum ProviderContractV11 {
             ("current_branch", currentBranch ?? "null"),
             ("current_head", currentHead ?? "null"),
             ("current_status_digest", currentStatusDigest ?? "null"),
-            ("observation_id", "null"),
-            ("observation_observed_at", "null"),
-            ("observation_coherence", "null"),
-            ("worktree_identity_digest", "null"),
             ("request_id", requestId),
             ("nonce", nonce),
             ("issued_at", issuedAt),
             ("http_method", "GET"),
             ("request_path", "/v1/engineering-work-status"),
-        ])
+        ]
+        if let worktreeIdentityDigest {
+            fields.insert(("observation_id", "null"), at: 9)
+            fields.insert(("observation_observed_at", "null"), at: 10)
+            fields.insert(("observation_coherence", "null"), at: 11)
+            fields.insert(("worktree_identity_digest", worktreeIdentityDigest), at: 12)
+        }
+        if let filesystemDeviceId, let filesystemInode {
+            let index = worktreeIdentityDigest == nil ? 9 : 13
+            fields.insert(("filesystem_device_id", filesystemDeviceId), at: index)
+            fields.insert(("filesystem_inode", filesystemInode), at: index + 1)
+        }
+        return canonicalBytes(domain: "ENGINEERING_WORK_STATUS_OBSERVATION", fields: fields)
     }
 
     private static func appendLengthPrefixed(_ value: String, to data: inout Data) {

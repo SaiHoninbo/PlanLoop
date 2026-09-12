@@ -22,6 +22,9 @@ export interface EngineeringWorkStatusObservationProofPayload {
   observationObservedAt?: string | null;
   observationCoherence?: "COHERENT" | "PARTIAL" | "NOT_PROVEN" | null;
   worktreeIdentityDigest?: string | null;
+  /** Observation-scoped physical worktree identity. Both fields are required together. */
+  filesystemDeviceId?: string | null;
+  filesystemInode?: string | null;
   requestId: string;
   nonce: string;
   issuedAt: string;
@@ -30,6 +33,11 @@ export interface EngineeringWorkStatusObservationProofPayload {
 export function canonicalEngineeringWorkStatusObservationBytes(
   payload: EngineeringWorkStatusObservationProofPayload,
 ): Uint8Array {
+  const hasFilesystemDevice = payload.filesystemDeviceId !== undefined;
+  const hasFilesystemInode = payload.filesystemInode !== undefined;
+  if (hasFilesystemDevice !== hasFilesystemInode || (hasFilesystemDevice && (!payload.filesystemDeviceId || !payload.filesystemInode))) {
+    throw new Error("filesystemDeviceId and filesystemInode must be supplied together as non-empty values");
+  }
   const fields: Array<[string, string]> = [
     ["request_version", String(ENGINEERING_WORK_STATUS_OBSERVATION_REQUEST_VERSION)],
     ["organization_id", payload.organizationId],
@@ -58,5 +66,47 @@ export function canonicalEngineeringWorkStatusObservationBytes(
       ["worktree_identity_digest", payload.worktreeIdentityDigest ?? "null"],
     );
   }
+  if (hasFilesystemDevice && hasFilesystemInode) {
+    fields.splice(9 + (payload.observationId !== undefined || payload.observationObservedAt !== undefined || payload.observationCoherence !== undefined || payload.worktreeIdentityDigest !== undefined ? 4 : 0), 0,
+      ["filesystem_device_id", payload.filesystemDeviceId as string],
+      ["filesystem_inode", payload.filesystemInode as string],
+    );
+  }
+  return canonicalContractBytes("ENGINEERING_WORK_STATUS_OBSERVATION", fields);
+}
+
+/**
+ * Compatibility verifier for the short-lived V1 Desktop layout that emitted
+ * the four repository-reality slots as explicit nulls even when no such facts
+ * were supplied. New callers must use the legacy layout above or the extended
+ * physical-identity layout; this helper exists only to accept already-issued
+ * signatures without weakening the signed request contract.
+ */
+export function canonicalEngineeringWorkStatusObservationBytesWithLegacyRealitySlots(
+  payload: EngineeringWorkStatusObservationProofPayload,
+): Uint8Array {
+  if (payload.filesystemDeviceId !== undefined || payload.filesystemInode !== undefined) {
+    throw new Error("legacy reality-slot layout cannot carry filesystem identity");
+  }
+  const fields: Array<[string, string]> = [
+    ["request_version", String(ENGINEERING_WORK_STATUS_OBSERVATION_REQUEST_VERSION)],
+    ["organization_id", payload.organizationId],
+    ["workspace_id", payload.workspaceId],
+    ["session_id", payload.sessionId],
+    ["device_id", payload.deviceId],
+    ["intent_id", payload.intentId],
+    ["current_branch", payload.currentBranch ?? "null"],
+    ["current_head", payload.currentHead ?? "null"],
+    ["current_status_digest", payload.currentStatusDigest ?? "null"],
+    ["observation_id", payload.observationId ?? "null"],
+    ["observation_observed_at", payload.observationObservedAt ?? "null"],
+    ["observation_coherence", payload.observationCoherence ?? "null"],
+    ["worktree_identity_digest", payload.worktreeIdentityDigest ?? "null"],
+    ["request_id", payload.requestId],
+    ["nonce", payload.nonce],
+    ["issued_at", payload.issuedAt],
+    ["http_method", "GET"],
+    ["request_path", ENGINEERING_WORK_STATUS_OBSERVATION_PATH],
+  ];
   return canonicalContractBytes("ENGINEERING_WORK_STATUS_OBSERVATION", fields);
 }

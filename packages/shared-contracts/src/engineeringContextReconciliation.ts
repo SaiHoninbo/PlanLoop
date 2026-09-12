@@ -19,6 +19,8 @@ export const ENGINEERING_RECONCILIATION_REASON_CODES = [
   "REPOSITORY_BINDING_MISMATCH",
   "BRANCH_MISMATCH",
   "WORKTREE_MISMATCH",
+  "FILESYSTEM_IDENTITY_CHANGED",
+  "FILESYSTEM_IDENTITY_INCOMPLETE",
   "HEAD_LINEAGE_DIVERGED",
   "HEAD_LINEAGE_NOT_PROVEN",
   "DIRTY_STATE_CHANGED",
@@ -55,6 +57,11 @@ export interface EngineeringContinuationFacts {
   readonly currentBranch: string | null;
   readonly previousWorktree: string | null;
   readonly currentWorktree: string | null;
+  /** Optional observation-scoped physical worktree identity. */
+  readonly previousFilesystemDeviceId?: string | null;
+  readonly currentFilesystemDeviceId?: string | null;
+  readonly previousFilesystemInode?: string | null;
+  readonly currentFilesystemInode?: string | null;
   readonly headLineage: EngineeringHeadLineage;
   readonly previousHead: string | null;
   readonly currentHead: string | null;
@@ -127,6 +134,20 @@ export function evaluateEngineeringReconciliation(input: EngineeringContinuation
   }
   reasons.push("IDENTITY_MATCH");
 
+  const physicalValues = [input.previousFilesystemDeviceId, input.previousFilesystemInode, input.currentFilesystemDeviceId, input.currentFilesystemInode];
+  const anyPhysicalIdentity = physicalValues.some(value => value !== undefined);
+  if (anyPhysicalIdentity) {
+    const previousComplete = input.previousFilesystemDeviceId !== undefined && input.previousFilesystemDeviceId !== null
+      && input.previousFilesystemInode !== undefined && input.previousFilesystemInode !== null;
+    const currentComplete = input.currentFilesystemDeviceId !== undefined && input.currentFilesystemDeviceId !== null
+      && input.currentFilesystemInode !== undefined && input.currentFilesystemInode !== null;
+    if (!previousComplete || !currentComplete) return result("PM_DECISION_REQUIRED", ["FILESYSTEM_IDENTITY_INCOMPLETE"]);
+    if (input.previousFilesystemDeviceId !== input.currentFilesystemDeviceId || input.previousFilesystemInode !== input.currentFilesystemInode) {
+      requiresReconcile = true;
+      reasons.push("FILESYSTEM_IDENTITY_CHANGED");
+    }
+  }
+
   if (input.headLineage === "DIVERGED") return result("PM_DECISION_REQUIRED", ["HEAD_LINEAGE_DIVERGED"]);
   if (input.headLineage === "NOT_PROVEN") return result("PM_DECISION_REQUIRED", ["HEAD_LINEAGE_NOT_PROVEN"]);
   if (missingPair(input.previousHead, input.currentHead) || typeof input.previousHead !== "string" || typeof input.currentHead !== "string" || !HEAD.test(input.previousHead) || !HEAD.test(input.currentHead)) {
@@ -180,6 +201,9 @@ export interface EngineeringEvidenceDependencies {
   readonly branch?: string;
   readonly worktree?: string;
   readonly deviceId?: string;
+  /** Observation-scoped physical worktree identity (never durable Repo identity). */
+  readonly filesystemDeviceId?: string;
+  readonly filesystemInode?: string;
   readonly environmentId?: string;
   readonly toolchain?: string;
   readonly runtime?: string;
@@ -194,6 +218,9 @@ export interface EngineeringCurrentEvidenceContext {
   readonly branch?: string;
   readonly worktree?: string;
   readonly deviceId?: string;
+  /** Observation-scoped physical worktree identity (never durable Repo identity). */
+  readonly filesystemDeviceId?: string;
+  readonly filesystemInode?: string;
   readonly environmentId?: string;
   readonly toolchain?: string;
   readonly runtime?: string;
@@ -224,8 +251,12 @@ function evidenceResult(applicability: EngineeringEvidenceApplicability, reasons
 export function evaluateEngineeringEvidenceApplicability(input: EngineeringEvidenceApplicabilityInput): EngineeringEvidenceApplicabilityResult {
   const evidence = input.evidence;
   const current = input.current;
-  const dependencyKeys = ["goalVersionId", "repositoryBindingId", "head", "branch", "worktree", "deviceId", "environmentId", "toolchain", "runtime", "authorityRevision"] as const;
+  const dependencyKeys = ["goalVersionId", "repositoryBindingId", "head", "branch", "worktree", "deviceId", "filesystemDeviceId", "filesystemInode", "environmentId", "toolchain", "runtime", "authorityRevision"] as const;
   if (Object.keys(evidence).length === 0) return evidenceResult("NOT_PROVEN", ["DEPENDENCY_METADATA_MISSING"]);
+  if ((evidence.filesystemDeviceId === undefined) !== (evidence.filesystemInode === undefined)
+    || (current.filesystemDeviceId === undefined) !== (current.filesystemInode === undefined)) {
+    return evidenceResult("NOT_PROVEN", ["DEPENDENCY_CORRELATION_INCOMPLETE"]);
+  }
 
   // Applicability is claim-specific in the authoritative evidence record. In
   // this provider-neutral projection we require at least one correlation
@@ -235,7 +266,7 @@ export function evaluateEngineeringEvidenceApplicability(input: EngineeringEvide
   if (evidence.goalVersionId === undefined || evidence.repositoryBindingId === undefined) return evidenceResult("NOT_PROVEN", ["DEPENDENCY_METADATA_MISSING"]);
   if (declaredCorrelation.some(key => evidence[key] !== undefined && current[key] === undefined)) return evidenceResult("NOT_PROVEN", ["DEPENDENCY_CORRELATION_INCOMPLETE"]);
 
-  for (const key of ["deviceId", "environmentId", "toolchain", "runtime"] as const) {
+  for (const key of ["deviceId", "filesystemDeviceId", "filesystemInode", "environmentId", "toolchain", "runtime"] as const) {
     if (evidence[key] !== undefined && current[key] !== undefined && evidence[key] !== current[key]) return evidenceResult("INAPPLICABLE", [`${key.toUpperCase()}_MISMATCH`]);
   }
   for (const key of ["goalVersionId", "repositoryBindingId", "branch", "worktree", "authorityRevision"] as const) {

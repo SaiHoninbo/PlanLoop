@@ -2,8 +2,10 @@ import { createHash, createPublicKey, verify as verifySignature } from "node:cry
 import type { PrismaClient } from "@prisma/client";
 import {
   canonicalEngineeringWorkStatusObservationBytes,
+  canonicalEngineeringWorkStatusObservationBytesWithLegacyRealitySlots,
   evaluateEngineeringEvidenceApplicability,
   evaluateEngineeringReconciliation,
+  projectGoalWorktreeBinding,
   type EngineeringEvidenceApplicabilityResult,
   type EngineeringReconciliationResult,
   type AuthoritativeGoalRepoBindingReadback,
@@ -53,6 +55,8 @@ interface EngineeringWorkStatusLocalObservation {
   worktreeIdentity: WorktreeIdentityStatus;
   goalWorktreeBinding: "PROVEN" | "PARTIAL" | "NOT_PROVEN";
   statusDigest: string | null;
+  filesystemDeviceId: string | null;
+  filesystemInode: string | null;
 }
 
 export interface EngineeringWorkStatusQuery {
@@ -72,6 +76,8 @@ export interface EngineeringWorkStatusQuery {
   observationObservedAt?: string;
   observationCoherence?: ObservationCoherence;
   worktreeIdentityDigest?: string;
+  filesystemDeviceId?: string;
+  filesystemInode?: string;
 }
 
 export interface EngineeringWorkStatusReadback {
@@ -195,6 +201,10 @@ function proofFieldsPresent(input: EngineeringWorkStatusQuery): boolean {
   return input.observationRequestId !== undefined || input.observationNonce !== undefined || input.observationIssuedAt !== undefined || input.observationDeviceKeySignature !== undefined;
 }
 
+function trustedPhysicalIdentity(trusted: boolean, value: string | undefined): string | undefined {
+  return trusted && value !== undefined ? value : undefined;
+}
+
 function invalidObservationProof(message: string): never {
   throw new CloudDomainError("INVALID_DEVICE_PROOF", message, 401);
 }
@@ -207,6 +217,14 @@ async function verifyLocalObservation(
     authoritySnapshotStore?: AuthoritySnapshotStore;
   },
 ): Promise<EngineeringWorkStatusObservationAttestation> {
+  const hasFilesystemDevice = input.filesystemDeviceId !== undefined;
+  const hasFilesystemInode = input.filesystemInode !== undefined;
+  if (hasFilesystemDevice !== hasFilesystemInode) {
+    invalidObservationProof("filesystemDeviceId and filesystemInode must be supplied together");
+  }
+  if (hasFilesystemDevice && (!IDENTIFIER_PATTERN.test(input.filesystemDeviceId as string) || !IDENTIFIER_PATTERN.test(input.filesystemInode as string))) {
+    invalidObservationProof("filesystem identity is invalid");
+  }
   const fields = [input.observationRequestId, input.observationNonce, input.observationIssuedAt, input.observationDeviceKeySignature];
   if (!proofFieldsPresent(input)) {
     return {
@@ -260,6 +278,8 @@ async function verifyLocalObservation(
     ...(input.observationObservedAt !== undefined ? { observationObservedAt: input.observationObservedAt } : {}),
     ...(input.observationCoherence !== undefined ? { observationCoherence: input.observationCoherence } : {}),
     ...(input.worktreeIdentityDigest !== undefined ? { worktreeIdentityDigest: input.worktreeIdentityDigest } : {}),
+    ...(input.filesystemDeviceId !== undefined ? { filesystemDeviceId: input.filesystemDeviceId } : {}),
+    ...(input.filesystemInode !== undefined ? { filesystemInode: input.filesystemInode } : {}),
     requestId,
     nonce,
     issuedAt,
@@ -267,7 +287,36 @@ async function verifyLocalObservation(
   try {
     const signature = Buffer.from(signatureText, "base64url");
     const publicKey = createPublicKey(device.publicKeyPem);
-    if (publicKey.asymmetricKeyType !== "ed25519" || signature.length !== 64 || signature.toString("base64url") !== signatureText || !verifySignature(null, Buffer.from(canonicalBytes), publicKey, signature)) {
+    const verified = publicKey.asymmetricKeyType === "ed25519"
+      && signature.length === 64
+      && signature.toString("base64url") === signatureText
+      && verifySignature(null, Buffer.from(canonicalBytes), publicKey, signature);
+    // A deployed V1 Desktop build briefly emitted the four repository-reality
+    // slots as explicit nulls. Accept that exact historical layout only for
+    // requests that do not carry physical identity; it cannot be used to
+    // authenticate unsigned filesystem facts or an extended request.
+    const legacyVerified = !hasFilesystemDevice
+      && input.observationId === undefined
+      && input.observationObservedAt === undefined
+      && input.observationCoherence === undefined
+      && input.worktreeIdentityDigest === undefined
+      && publicKey.asymmetricKeyType === "ed25519"
+      && signature.length === 64
+      && signature.toString("base64url") === signatureText
+      && verifySignature(null, Buffer.from(canonicalEngineeringWorkStatusObservationBytesWithLegacyRealitySlots({
+        organizationId: input.organizationId,
+        workspaceId: input.workspaceId,
+        sessionId: session.id,
+        deviceId: input.deviceId as string,
+        intentId: input.intentId,
+        currentBranch: input.currentBranch as string,
+        currentHead: input.currentHead as string,
+        currentStatusDigest: input.currentStatusDigest as string,
+        requestId,
+        nonce,
+        issuedAt,
+      })), publicKey, signature);
+    if (!verified && !legacyVerified) {
       invalidObservationProof("local repository observation proof signature is invalid");
     }
   } catch (error) {
@@ -347,15 +396,36 @@ export async function readAuthoritativeEngineeringWorkStatus(
   const currentStatusDigest = input.currentStatusDigest?.toLowerCase() ?? null;
   const observationAttestation = await verifyLocalObservation(input, session, dependencies);
   const observationTrusted = observationAttestation.status === "ATTESTED";
+  const authorityStatus = binding && binding.binding.authorityRevision === session.authorityRevision ? "MATCH" as const : binding ? "MISMATCH" as const : "NOT_PROVEN" as const;
   const worktreeIdentity: WorktreeIdentityStatus = observationTrusted && input.worktreeIdentityDigest ? "PROVEN" : "NOT_PROVEN";
-  // A local worktree digest alone cannot prove the Goal-bound physical
-  // worktree. Keep this PARTIAL until authoritative custody carries that
-  // comparison; never infer it from repository id, branch, or HEAD.
-  const goalWorktreeBinding: EngineeringWorkStatusRepositoryReality["goalWorktreeBinding"] = binding && observationTrusted
-    ? "PARTIAL"
-    : "NOT_PROVEN";
+  // Compare the signed local path/physical tuple with the existing provider
+  // Goal attestation's repository-location projection. No repository id,
+  // branch, HEAD, or reconnect fact is sufficient by itself.
+  const observedWorktreeIdentity = {
+    status: observationTrusted && input.worktreeIdentityDigest && input.filesystemDeviceId && input.filesystemInode ? "PROVEN" as const : observationTrusted && (input.worktreeIdentityDigest || input.filesystemDeviceId || input.filesystemInode) ? "PARTIAL" as const : "NOT_PROVEN" as const,
+    pathDigest: observationTrusted ? (input.worktreeIdentityDigest ?? null) : null,
+    device: observationTrusted ? (input.filesystemDeviceId ?? null) : null,
+    inode: observationTrusted ? (input.filesystemInode ?? null) : null,
+    locationRevision: observationTrusted && input.worktreeIdentityDigest && input.filesystemDeviceId && input.filesystemInode && binding?.repositoryLocation
+      ? binding.repositoryLocation.locationRevision
+      : null,
+  };
+  const goalWorktreeProjection = binding && binding.repositoryLocation && authorityStatus === "MATCH"
+    ? projectGoalWorktreeBinding({
+      goalId: binding.goal.goalId,
+      repositoryId: binding.binding.repositoryId,
+      bindingId: binding.binding.bindingId,
+      boundGoalId: binding.goal.goalId,
+      boundRepositoryId: binding.binding.repositoryId,
+      boundWorktreeIdentity: { status: "PROVEN", pathDigest: binding.repositoryLocation.pathDigest, device: null, inode: null, locationRevision: binding.repositoryLocation.locationRevision },
+      observedWorktreeIdentity,
+      freshness: observationTrusted ? "FRESH" : "NOT_PROVEN",
+      provenance: "DESKTOP_ATTESTED_OBSERVATION",
+    })
+    : null;
+  const goalWorktreeBinding: EngineeringWorkStatusRepositoryReality["goalWorktreeBinding"] = goalWorktreeProjection?.status ?? "NOT_PROVEN";
   const observationCoherence: ObservationCoherence = observationTrusted && input.observationCoherence
-    ? input.observationCoherence === "COHERENT" ? "PARTIAL" : input.observationCoherence
+    ? input.observationCoherence === "COHERENT" && goalWorktreeBinding !== "PROVEN" ? "PARTIAL" : input.observationCoherence
     : "NOT_PROVEN";
   const repositoryReality: EngineeringWorkStatusRepositoryReality = {
     observationId: observationTrusted ? (input.observationId ?? null) : null,
@@ -373,8 +443,10 @@ export async function readAuthoritativeEngineeringWorkStatus(
     source: observationTrusted ? "DESKTOP_ATTESTED_OBSERVATION" : "DESKTOP_READONLY_OBSERVATION",
     coherence: observationCoherence,
     worktreeIdentity,
-    goalWorktreeBinding,
+    goalWorktreeBinding: goalWorktreeBinding === "MISMATCH" || goalWorktreeBinding === "STALE" ? "NOT_PROVEN" : goalWorktreeBinding,
     statusDigest: observationTrusted ? currentStatusDigest : null,
+    filesystemDeviceId: observationTrusted ? (input.filesystemDeviceId ?? null) : null,
+    filesystemInode: observationTrusted ? (input.filesystemInode ?? null) : null,
   };
   const normalizedInput = { ...input, currentHead: currentHead ?? undefined, currentStatusDigest: currentStatusDigest ?? undefined };
   const freshness = observationTrusted
@@ -388,7 +460,6 @@ export async function readAuthoritativeEngineeringWorkStatus(
   const headLineage = trustedHead === null || previousHead === null ? "NOT_PROVEN" as const : trustedHead === previousHead ? "SAME" as const : "NOT_PROVEN" as const;
   const dirtyChange = trustedStatusDigest === null || previousDirtyDigest === null ? "NOT_PROVEN" as const : trustedStatusDigest === previousDirtyDigest ? "UNCHANGED" as const : "NOT_PROVEN" as const;
   const writerStatus = custody?.writerAuthority === "ACTIVE" ? "MATCH" as const : custody?.writerAuthority === "RELEASED" ? "REFRESHED" as const : "NOT_PROVEN" as const;
-  const authorityStatus = binding && binding.binding.authorityRevision === session.authorityRevision ? "MATCH" as const : binding ? "MISMATCH" as const : "NOT_PROVEN" as const;
   const reconciliation = evaluateEngineeringReconciliation({
     previousGoalId: binding?.goal.goalId ?? null,
     currentGoalId: binding?.goal.goalId ?? null,
@@ -402,6 +473,8 @@ export async function readAuthoritativeEngineeringWorkStatus(
     currentBranch: trustedBranch,
     previousWorktree: null,
     currentWorktree: null,
+    currentFilesystemDeviceId: trustedPhysicalIdentity(observationTrusted, input.filesystemDeviceId),
+    currentFilesystemInode: trustedPhysicalIdentity(observationTrusted, input.filesystemInode),
     headLineage,
     previousHead,
     currentHead: trustedHead,

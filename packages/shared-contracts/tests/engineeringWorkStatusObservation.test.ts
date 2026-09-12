@@ -51,4 +51,29 @@ describe("Engineering Work Status observation proof contract", () => {
     });
     expect(Buffer.from(changed)).not.toEqual(Buffer.from(first));
   });
+
+  it("binds the physical filesystem pair into the V1 extended layout", () => {
+    const first = canonicalEngineeringWorkStatusObservationBytes({
+      ...base,
+      filesystemDeviceId: "disk-1",
+      filesystemInode: "inode-1",
+    });
+    const changedDevice = canonicalEngineeringWorkStatusObservationBytes({
+      ...base,
+      filesystemDeviceId: "disk-2",
+      filesystemInode: "inode-1",
+    });
+    const changedInode = canonicalEngineeringWorkStatusObservationBytes({
+      ...base,
+      filesystemDeviceId: "disk-1",
+      filesystemInode: "inode-2",
+    });
+    expect(Buffer.from(changedDevice)).not.toEqual(Buffer.from(first));
+    expect(Buffer.from(changedInode)).not.toEqual(Buffer.from(first));
+  });
+
+  it("rejects a partial physical filesystem pair", () => {
+    expect(() => canonicalEngineeringWorkStatusObservationBytes({ ...base, filesystemDeviceId: "disk-1" })).toThrow(/supplied together/);
+    expect(() => canonicalEngineeringWorkStatusObservationBytes({ ...base, filesystemInode: "inode-1" })).toThrow(/supplied together/);
+  });
 });

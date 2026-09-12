@@ -108,6 +108,8 @@ struct EngineeringWorkStatusCloudLocalObservation: Decodable, Equatable, Sendabl
     let worktreeIdentity: String
     let goalWorktreeBinding: String
     let statusDigest: String?
+    let filesystemDeviceId: String?
+    let filesystemInode: String?
 }
 
 struct EngineeringWorkStatusCloudEvidence: Decodable, Equatable, Sendable {
@@ -201,5 +203,8 @@ protocol DesktopAuthoritativeEngineeringWorkStatusCloudAPI: Sendable {
         currentBranch: String?,
         currentHead: String?,
         currentStatusDigest: String?,
+        filesystemDeviceId: String?,
+        filesystemInode: String?,
+        worktreeIdentityDigest: String?,
     ) async throws -> EngineeringWorkStatusCloudReadback
 }

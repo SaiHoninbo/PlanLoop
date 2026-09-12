@@ -1286,6 +1286,9 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, @unchecked Se
         currentBranch: String?,
         currentHead: String?,
         currentStatusDigest: String?,
+        filesystemDeviceId: String?,
+        filesystemInode: String?,
+        worktreeIdentityDigest: String?,
     ) async throws -> EngineeringWorkStatusCloudReadback {
         guard var components = URLComponents(url: baseURL.appendingPathComponent("v1/engineering-work-status"), resolvingAgainstBaseURL: false) else {
             throw CloudDeviceClientError.invalidResponse
@@ -1299,6 +1302,9 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, @unchecked Se
         if let currentBranch { queryItems.append(URLQueryItem(name: "currentBranch", value: currentBranch)) }
         if let currentHead { queryItems.append(URLQueryItem(name: "currentHead", value: currentHead)) }
         if let currentStatusDigest { queryItems.append(URLQueryItem(name: "currentStatusDigest", value: currentStatusDigest)) }
+        if let filesystemDeviceId { queryItems.append(URLQueryItem(name: "filesystemDeviceId", value: filesystemDeviceId)) }
+        if let filesystemInode { queryItems.append(URLQueryItem(name: "filesystemInode", value: filesystemInode)) }
+        if let worktreeIdentityDigest { queryItems.append(URLQueryItem(name: "worktreeIdentityDigest", value: worktreeIdentityDigest)) }
         let observationRequestId = UUID().uuidString.lowercased()
         let observationNonce = UUID().uuidString.lowercased()
         let observationIssuedAt = ISO8601DateFormatter().string(from: Date())
@@ -1315,6 +1321,9 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, @unchecked Se
                 requestId: observationRequestId,
                 nonce: observationNonce,
                 issuedAt: observationIssuedAt,
+                worktreeIdentityDigest: worktreeIdentityDigest,
+                filesystemDeviceId: filesystemDeviceId,
+                filesystemInode: filesystemInode,
             )
             let signature: String
             if let asyncIdentity = identity as? any AsyncDeviceProofSigner {

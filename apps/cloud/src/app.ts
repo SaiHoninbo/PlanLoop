@@ -173,6 +173,8 @@ const engineeringWorkStatusQuerySchema = z.object({
   observationObservedAt: z.string().datetime({ offset: true }).optional(),
   observationCoherence: z.enum(["COHERENT", "PARTIAL", "NOT_PROVEN"]).optional(),
   worktreeIdentityDigest: z.string().regex(/^[a-f0-9]{64}$/i).optional(),
+  filesystemDeviceId: z.string().trim().min(1).max(256).regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/u).optional(),
+  filesystemInode: z.string().trim().min(1).max(256).regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/u).optional(),
 }).strict();
 const freshSessionWorkContextQuerySchema = z.object({
   sessionId: uuid.optional(),

@@ -85,6 +85,11 @@ export interface AuthoritativeGoalRepoBindingReadback {
     terminalDisposition: string | null;
     terminalAt: string | null;
   } | null;
+  /** Existing device-repository location authority, projected only for comparison. */
+  repositoryLocation?: {
+    pathDigest: string;
+    locationRevision: number;
+  } | null;
   binding: Omit<GoalRepoBindingReadback, "boundByUserId">;
 }
 
@@ -328,7 +333,7 @@ export function parseGoalRepoBindingReadback(input: unknown): GoalRepoBindingRea
 
 export function parseAuthoritativeGoalRepoBindingReadback(input: unknown): AuthoritativeGoalRepoBindingReadback {
   const value = object(input, "authoritativeGoalRepoBindingReadback");
-  exact(value, ["authority", "source", "goal", "goalVersion", "providerThread", "binding"], "authoritativeGoalRepoBindingReadback");
+  exact(value, ["authority", "source", "goal", "goalVersion", "providerThread", "repositoryLocation", "binding"], "authoritativeGoalRepoBindingReadback");
   if (value.authority !== "CLOUD_AUTHORITATIVE" || value.source !== "cloud_control_plane") throw new Error("invalid authoritative readback authority");
   const goal = object(value.goal, "goal");
   exact(goal, ["goalId", "workspaceId", "organizationId", "codexGoalId", "planloopDisposition", "providerState"], "goal");
@@ -371,5 +376,15 @@ export function parseAuthoritativeGoalRepoBindingReadback(input: unknown): Autho
     if (normalizedState === "BOUND_NOT_PROVEN" && (observedAt !== null || expiresAt !== null || terminalDisposition !== null || terminalAt !== null)) throw new Error("BOUND_NOT_PROVEN providerThread cannot carry active or terminal proof");
     providerThread = { providerGoalId, providerThreadId, reusable: rawProviderThread.reusable, executionState: normalizedState, objective, observedAt, expiresAt, terminalDisposition, terminalAt };
   }
-  return { authority: "CLOUD_AUTHORITATIVE", source: "cloud_control_plane", goal: { goalId, workspaceId, organizationId, codexGoalId: stringField(goal.codexGoalId, "goal.codexGoalId"), planloopDisposition: goal.planloopDisposition as "BLOCKED_MATERIAL" | null, providerState: goal.providerState as "ACTIVE" | "BLOCKED" | "COMPLETE" | null }, goalVersion: { goalVersionId, goalVersion: goalVersion.goalVersion as number, contractDigest, contractSchemaVersion: goalVersion.contractSchemaVersion as number }, providerThread, binding: binding as Omit<GoalRepoBindingReadback, "boundByUserId"> };
+  let repositoryLocation: AuthoritativeGoalRepoBindingReadback["repositoryLocation"] = null;
+  if (value.repositoryLocation !== undefined && value.repositoryLocation !== null) {
+    const rawLocation = object(value.repositoryLocation, "repositoryLocation");
+    exact(rawLocation, ["pathDigest", "locationRevision"], "repositoryLocation");
+    repositoryLocation = {
+      pathDigest: sha256Field(rawLocation.pathDigest, "repositoryLocation.pathDigest"),
+      locationRevision: rawLocation.locationRevision as number,
+    };
+    if (!Number.isInteger(repositoryLocation.locationRevision) || repositoryLocation.locationRevision < 1) throw new Error("repositoryLocation.locationRevision must be positive");
+  }
+  return { authority: "CLOUD_AUTHORITATIVE", source: "cloud_control_plane", goal: { goalId, workspaceId, organizationId, codexGoalId: stringField(goal.codexGoalId, "goal.codexGoalId"), planloopDisposition: goal.planloopDisposition as "BLOCKED_MATERIAL" | null, providerState: goal.providerState as "ACTIVE" | "BLOCKED" | "COMPLETE" | null }, goalVersion: { goalVersionId, goalVersion: goalVersion.goalVersion as number, contractDigest, contractSchemaVersion: goalVersion.contractSchemaVersion as number }, providerThread, repositoryLocation, binding: binding as Omit<GoalRepoBindingReadback, "boundByUserId"> };
 }
