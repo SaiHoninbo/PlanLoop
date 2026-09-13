@@ -6,15 +6,18 @@ import {
   ENGINEERING_INTENT_STATES,
   ENGINEERING_READONLY_CONSULT_KIND,
   ENGINEERING_READONLY_CONSULT_TOOLS,
+  buildEngineeringContextMatrix,
+  projectGoalWorktreeBinding,
   resolveExistingDesignGuard,
   getPmOperatingContract,
   pmOperatingContractDigest,
   type ExistingDesignGuardReadback,
+  type EngineeringContextMatrix,
   type PmOperatingContract,
   resolveProductReality,
   type ProductRealityReadback,
 } from "@planloop/shared-contracts";
-import { observeReadonlyGit } from "../orchestrator/readonlyGitObservation.js";
+import { observeReadonlyGit, type ReadonlyGitSnapshot } from "../orchestrator/readonlyGitObservation.js";
 import { projectReadonlyGitSnapshot } from "../orchestrator/readonlyGitMarkdownProjection.js";
 
 export type EvidenceState = "PROVEN" | "UNPROVEN" | "NOT_FOUND" | "NOT_MATERIALIZED";
@@ -61,6 +64,12 @@ export interface SemanticProviderContext {
   product_reality: ProductRealityReadback;
   /** Evidence-backed design reality; unknown visual/runtime claims stay unknown. */
   existing_design_guard: ExistingDesignGuardReadback;
+  /**
+   * Bounded composition of existing local observations and optional,
+   * request-scoped Cloud Goal readback.  This is a projection only: it never
+   * grants execution, approval, continuation, or writer authority.
+   */
+  engineering_context_matrix: EngineeringContextMatrix;
 }
 
 export interface RunSummaryProjection {
@@ -412,6 +421,36 @@ function boundedBullets(text: string | null, heading: string, maxItems: number):
   return result;
 }
 
+function commandOutput(command: { semanticOutputUsable: boolean; stdout: Buffer }): string | null {
+  if (!command.semanticOutputUsable) return null;
+  const value = command.stdout.toString("utf8").trim();
+  return value.length > 0 && !value.includes("\0") && !value.includes("�") ? value : null;
+}
+
+function localObservationProvenance(snapshot: ReadonlyGitSnapshot | null) {
+  if (!snapshot) return null;
+  return {
+    sourceReference: "local.readonly.git.observation",
+    sourceRevision: commandOutput(snapshot.headBefore),
+    // The observation itself carries a wall-clock timestamp, but including it
+    // in the matrix would make an otherwise identical projection change its
+    // digest on every read.  Stable revision/status evidence is sufficient for
+    // this deterministic projection; callers can use the surrounding tool
+    // observation metadata when they need the exact observation time.
+    observedAt: null,
+    payloadDigest: snapshot.statusDigest ?? null,
+  };
+}
+
+function cloudReadbackProvenance(readback: AuthoritativeGoalRepoBindingReadback) {
+  return {
+    sourceReference: "cloud.control_plane.goal-repository-binding-readback",
+    sourceRevision: readback.binding.authorityRevision,
+    observedAt: readback.binding.boundAt,
+    payloadDigest: readback.goalVersion.contractDigest,
+  };
+}
+
 export class LocalArtifactSemanticProvider {
   readonly artifactRoot: string;
   readonly repositoryRoot: string;
@@ -496,9 +535,161 @@ export class LocalArtifactSemanticProvider {
     return file ? readJson(file, this.maxOutputBytes) : null;
   }
 
+  /**
+   * Compose the existing readonly Git observation and (when supplied through
+   * the controlled transport) the validated Cloud Goal readback into the
+   * shared EngineeringContextMatrix contract.  No local artifact, branch
+   * name, or worktree path is allowed to stand in for authoritative identity.
+   */
+  private async engineeringContextMatrix(): Promise<EngineeringContextMatrix> {
+    let gitObservation: ReadonlyGitSnapshot | null = null;
+    try {
+      gitObservation = await observeReadonlyGit({ rootPath: this.repositoryRoot, comparisonRef: "HEAD" });
+    } catch {
+      gitObservation = null;
+    }
+
+    const readback = this.authoritativeGoalReadback;
+    const localProvenance = localObservationProvenance(gitObservation);
+    const cloudProvenance = readback
+      ? cloudReadbackProvenance(readback)
+      : null;
+    const coherent = gitObservation?.observationCoherence === "COHERENT";
+    const complete = gitObservation?.completeness === "COMPLETE";
+    const visibility = gitObservation === null
+      ? readback
+        ? { status: "PARTIAL" as const, value: "IDENTIFIED_ONLY" as const, provenance: cloudProvenance }
+        : { status: "UNAVAILABLE" as const, value: "UNAVAILABLE" as const, provenance: null }
+      : coherent
+        ? { status: "PROVEN" as const, value: "FRESH_READ" as const, provenance: localProvenance }
+        : { status: "PARTIAL" as const, value: "PARTIAL_READ" as const, provenance: localProvenance };
+    const freshness = coherent
+      ? "FRESH" as const
+      : gitObservation?.headStability === "CHANGED" || gitObservation?.comparisonRefStability === "CHANGED"
+        ? "STALE" as const
+        : "NOT_PROVEN" as const;
+    const evidenceSummary = gitObservation === null
+      ? { status: "NOT_PROVEN" as const, value: { provenance: "NOT_PROVEN" as const, freshness: "NOT_PROVEN" as const, coverage: "NOT_PROVEN" as const, applicability: "NOT_PROVEN" as const, verification: "NOT_PROVEN" as const, runtimeExecution: "NOT_PROVEN" as const }, provenance: null }
+      : {
+        status: coherent ? "PROVEN" as const : complete ? "PARTIAL" as const : "NOT_PROVEN" as const,
+        value: {
+          provenance: coherent ? "PROVEN" as const : complete ? "PARTIAL" as const : "NOT_PROVEN" as const,
+          freshness,
+          coverage: complete ? "COMPLETE" as const : "PARTIAL" as const,
+          applicability: "NOT_PROVEN" as const,
+          verification: "NOT_PROVEN" as const,
+          runtimeExecution: "NOT_PROVEN" as const,
+        },
+        provenance: localProvenance,
+      };
+
+    const workIdentity = readback
+      ? {
+        status: "PROVEN" as const,
+        value: {
+          goalId: readback.goal.goalId,
+          goalVersionId: readback.goalVersion.goalVersionId,
+          sessionId: readback.binding.sessionId,
+          repositoryBindingId: readback.binding.bindingId,
+        },
+        provenance: cloudProvenance,
+      }
+      : { status: "NOT_PROVEN" as const, value: null, provenance: null };
+
+    const authoritySummary = readback
+      ? {
+        status: "PROVEN" as const,
+        value: {
+          pm: "NOT_PROVEN" as const,
+          goal: "AUTHORIZED" as const,
+          writer: "NOT_PROVEN" as const,
+          reviewer: "NOT_PROVEN" as const,
+          runtime: "NOT_PROVEN" as const,
+          observedExecutionAuthorization: "NOT_PROVEN" as const,
+        },
+        provenance: cloudProvenance,
+      }
+      : {
+        status: "NOT_PROVEN" as const,
+        value: {
+          pm: "NOT_PROVEN" as const,
+          goal: "NOT_PROVEN" as const,
+          writer: "NOT_PROVEN" as const,
+          reviewer: "NOT_PROVEN" as const,
+          runtime: "NOT_PROVEN" as const,
+          observedExecutionAuthorization: "NOT_PROVEN" as const,
+        },
+        provenance: null,
+      };
+
+    const branch = gitObservation ? commandOutput(gitObservation.branch) : null;
+    const head = gitObservation ? commandOutput(gitObservation.headBefore) : null;
+    const environmentValue: { repositoryId?: string; branch?: string; head?: string } = {};
+    if (readback) environmentValue.repositoryId = readback.binding.repositoryId;
+    if (branch) environmentValue.branch = branch;
+    if (head) environmentValue.head = head;
+    const environmentBinding = Object.keys(environmentValue).length === 0
+      ? { status: "NOT_PROVEN" as const, value: null, provenance: null }
+      : {
+        status: coherent ? "PROVEN" as const : "PARTIAL" as const,
+        value: environmentValue,
+        provenance: coherent ? localProvenance : localProvenance,
+      };
+
+    const observedWorktreeIdentity = gitObservation?.worktreeIdentity
+      ? {
+        status: gitObservation.worktreeIdentity.status,
+        pathDigest: gitObservation.worktreeIdentity.pathDigest,
+        device: gitObservation.worktreeIdentity.device,
+        inode: gitObservation.worktreeIdentity.inode,
+      }
+      : { status: "NOT_PROVEN" as const, pathDigest: null, device: null, inode: null };
+    const goalWorktreeBinding = readback
+      ? projectGoalWorktreeBinding({
+        goalId: readback.goal.goalId,
+        repositoryId: readback.binding.repositoryId,
+        bindingId: readback.binding.bindingId,
+        boundGoalId: readback.binding.goalId,
+        boundRepositoryId: readback.binding.repositoryId,
+        boundWorktreeIdentity: readback.repositoryLocation
+          ? {
+            status: "PROVEN" as const,
+            pathDigest: readback.repositoryLocation.pathDigest,
+            device: null,
+            inode: null,
+            locationRevision: readback.repositoryLocation.locationRevision,
+          }
+          : null,
+        observedWorktreeIdentity,
+        freshness: coherent ? "FRESH" : "NOT_PROVEN",
+        provenance: "COMPOSED",
+      }).status
+      : "NOT_PROVEN" as const;
+
+    return buildEngineeringContextMatrix({
+      workIdentity,
+      engineeringVisibility: visibility,
+      evidenceSummary,
+      authoritySummary,
+      environmentBinding,
+      correlation: readback ? {
+        currentGoalVersionId: readback.goalVersion.goalVersionId,
+        authorityGoalVersionId: readback.goalVersion.goalVersionId,
+        currentRepositoryBindingId: readback.binding.bindingId,
+        authorityRepositoryBindingId: readback.binding.bindingId,
+      } : undefined,
+      repositoryReality: {
+        observationCoherence: gitObservation?.observationCoherence ?? "NOT_PROVEN",
+        worktreeIdentity: gitObservation?.worktreeIdentity?.status ?? "NOT_PROVEN",
+        goalWorktreeBinding,
+      },
+    });
+  }
+
   async context(): Promise<SemanticProviderContext> {
     const productReality = await this.productReality();
     const existingDesignGuard = await this.existingDesignGuard(productReality);
+    const engineeringContextMatrix = await this.engineeringContextMatrix();
     return {
       provider: "LocalArtifactSemanticProvider",
       source: "local_artifact_only",
@@ -519,6 +710,7 @@ export class LocalArtifactSemanticProvider {
       },
       product_reality: productReality,
       existing_design_guard: existingDesignGuard,
+      engineering_context_matrix: engineeringContextMatrix,
     };
   }
 
