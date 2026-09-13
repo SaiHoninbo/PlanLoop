@@ -29,3 +29,4 @@ export * from "./productReality.js";
 export * from "./existingDesignGuard.js";
 export * from "./freshSessionWorkContextDiscovery.js";
 export * from "./engineeringPreExecutionContextProjection.js";
+export * from "./architectureConformance.js";

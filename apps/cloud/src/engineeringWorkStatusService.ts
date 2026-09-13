@@ -3,12 +3,14 @@ import type { PrismaClient } from "@prisma/client";
 import {
   canonicalEngineeringWorkStatusObservationBytes,
   canonicalEngineeringWorkStatusObservationBytesWithLegacyRealitySlots,
+  architectureInvariantProjectionDigest,
   evaluateEngineeringEvidenceApplicability,
   evaluateEngineeringReconciliation,
   projectGoalWorktreeBinding,
   type EngineeringEvidenceApplicabilityResult,
   type EngineeringReconciliationResult,
   type AuthoritativeGoalRepoBindingReadback,
+  type GoalContractPayload,
   type WriterLeaseCustodyReadback,
 } from "@planloop/shared-contracts";
 import { CloudDomainError } from "./errors.js";
@@ -106,6 +108,13 @@ export interface EngineeringWorkStatusReadback {
     intentState: string;
     frozenScopeDigest: string | null;
     terminal: boolean | null;
+    /** Validated GoalVersion contract for downstream readonly projections. */
+    goalContract?: {
+      contractSchemaVersion: number;
+      contractDigest: string;
+      architectureInvariants: GoalContractPayload["architectureInvariants"] | null;
+      projectionDigest: string;
+    } | null;
   };
   providerThread: {
     providerGoalId: string;
@@ -516,7 +525,7 @@ export async function readAuthoritativeEngineeringWorkStatus(
     observedAt: now,
     freshness,
     identity: { organizationId: input.organizationId, workspaceId: input.workspaceId, sessionId: session.id, deviceId: session.deviceId, membershipId: session.membershipId, authorityRevision: session.authorityRevision, sessionStatus: session.status },
-    goal: { goalId: binding?.goal.goalId ?? null, goalRef: binding?.goal.codexGoalId ?? session.activeGoalRef, goalVersionId: binding?.goalVersion.goalVersionId ?? null, goalVersion: binding?.goalVersion.goalVersion ?? null, intentId: intent.intent.id, intentRevision: intent.intent.revision, intentRevisionId: intent.intent.revisionId, intentState: intent.intent.state, frozenScopeDigest: intent.intent.frozenScopeDigest, terminal: terminalFrom(binding, session) },
+    goal: { goalId: binding?.goal.goalId ?? null, goalRef: binding?.goal.codexGoalId ?? session.activeGoalRef, goalVersionId: binding?.goalVersion.goalVersionId ?? null, goalVersion: binding?.goalVersion.goalVersion ?? null, intentId: intent.intent.id, intentRevision: intent.intent.revision, intentRevisionId: intent.intent.revisionId, intentState: intent.intent.state, frozenScopeDigest: intent.intent.frozenScopeDigest, terminal: terminalFrom(binding, session), goalContract: binding ? { contractSchemaVersion: binding.goalVersion.contractSchemaVersion, contractDigest: binding.goalVersion.contractDigest, architectureInvariants: binding.goalVersion.architectureInvariants ?? null, projectionDigest: architectureInvariantProjectionDigest({ contractSchemaVersion: binding.goalVersion.contractSchemaVersion, contractDigest: binding.goalVersion.contractDigest, architectureInvariants: binding.goalVersion.architectureInvariants }) } : null },
     providerThread: binding?.providerThread ?? null,
     repositoryExecutions: repositoryExecutionReadback.executions,
     repositoryExecutionCoverage: repositoryExecutionReadback.coverage,

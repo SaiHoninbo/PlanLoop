@@ -1,3 +1,6 @@
+import { createHash } from "node:crypto";
+import { parseArchitectureInvariants, type ArchitectureInvariant } from "./architectureConformance.js";
+
 export const GOAL_VERSION_STATUSES = ["DRAFT", "ACTIVE", "SUPERSEDED", "ARCHIVED"] as const;
 export type GoalVersionStatus = typeof GOAL_VERSION_STATUSES[number];
 
@@ -24,6 +27,12 @@ export interface GoalContractPayload {
   nonGoals: string[];
   stopConditions: string[];
   verificationPolicy: Record<string, unknown>;
+  /** Required only for contract schema version 2. V1 remains byte-compatible. */
+  architectureInvariants?: readonly ArchitectureInvariant[];
+}
+
+export interface GoalContractPayloadV2 extends GoalContractPayload {
+  readonly architectureInvariants: readonly ArchitectureInvariant[];
 }
 
 export interface GoalVersionBindingRequest {
@@ -73,6 +82,7 @@ export interface AuthoritativeGoalRepoBindingReadback {
     goalVersion: number;
     contractDigest: string;
     contractSchemaVersion: number;
+    architectureInvariants?: readonly ArchitectureInvariant[];
   };
   providerThread?: {
     providerGoalId: string;
@@ -226,9 +236,13 @@ const timestampField = (value: unknown, name: string): string => {
   return new Date(result).toISOString();
 };
 
-export function parseGoalContractPayload(input: unknown): GoalContractPayload {
+export function parseGoalContractPayload(input: unknown, contractSchemaVersion = 1): GoalContractPayload {
   const root = object(input, "contractPayload");
-  exact(root, ["objective", "acceptanceCriteria", "constraints", "nonGoals", "stopConditions", "verificationPolicy"], "contractPayload");
+  if (contractSchemaVersion !== 1 && contractSchemaVersion !== 2) throw new Error("UNSUPPORTED_GOAL_CONTRACT_SCHEMA");
+  const keys = contractSchemaVersion === 2
+    ? ["objective", "acceptanceCriteria", "constraints", "nonGoals", "stopConditions", "verificationPolicy", "architectureInvariants"] as const
+    : ["objective", "acceptanceCriteria", "constraints", "nonGoals", "stopConditions", "verificationPolicy"] as const;
+  exact(root, keys, "contractPayload");
   const acceptance = root.acceptanceCriteria;
   if (!Array.isArray(acceptance)) throw new Error("acceptanceCriteria must be an array");
   const criteria = acceptance.map((raw, index) => {
@@ -256,7 +270,7 @@ export function parseGoalContractPayload(input: unknown): GoalContractPayload {
     if (!Array.isArray(value)) throw new Error(`${name} must be an array`);
     return value.map((entry, index) => stringField(entry, `${name}[${index}]`));
   };
-  return {
+  const payload: GoalContractPayload = {
     objective: stringField(root.objective, "objective"),
     acceptanceCriteria: criteria,
     constraints: list(root.constraints, "constraints"),
@@ -264,6 +278,8 @@ export function parseGoalContractPayload(input: unknown): GoalContractPayload {
     stopConditions: list(root.stopConditions, "stopConditions"),
     verificationPolicy: object(root.verificationPolicy, "verificationPolicy"),
   };
+  if (contractSchemaVersion === 2) payload.architectureInvariants = parseArchitectureInvariants(root.architectureInvariants);
+  return payload;
 }
 
 export function canonicalGoalContractBytes(payload: GoalContractPayload): Uint8Array {
@@ -302,7 +318,8 @@ export function canonicalJson(value: unknown): string {
 
 export function canonicalGoalVersionBytes(payload: GoalContractPayload, contractSchemaVersion: number): Uint8Array {
   if (!Number.isInteger(contractSchemaVersion) || contractSchemaVersion < 1) throw new Error("contractSchemaVersion must be a positive integer");
-  return new TextEncoder().encode(canonicalJson({ contractPayload: payload, contractSchemaVersion }));
+  const parsed = parseGoalContractPayload(payload, contractSchemaVersion);
+  return new TextEncoder().encode(canonicalJson({ contractPayload: parsed, contractSchemaVersion }));
 }
 
 export function parseGoalVersionStatus(value: unknown): GoalVersionStatus {
@@ -340,10 +357,22 @@ export function parseAuthoritativeGoalRepoBindingReadback(input: unknown): Autho
   if (goal.planloopDisposition !== null && goal.planloopDisposition !== "BLOCKED_MATERIAL") throw new Error("goal.planloopDisposition is invalid");
   if (goal.providerState !== null && !["ACTIVE", "BLOCKED", "COMPLETE"].includes(goal.providerState as string)) throw new Error("goal.providerState is invalid");
   const goalVersion = object(value.goalVersion, "goalVersion");
-  exact(goalVersion, ["goalVersionId", "goalVersion", "contractDigest", "contractSchemaVersion"], "goalVersion");
+  exact(goalVersion, ["goalVersionId", "goalVersion", "contractDigest", "contractSchemaVersion", "contractPayload", "architectureInvariants"], "goalVersion");
   if (!Number.isInteger(goalVersion.goalVersion) || (goalVersion.goalVersion as number) < 1) throw new Error("goalVersion.goalVersion must be positive");
   const contractDigest = sha256Field(goalVersion.contractDigest, "goalVersion.contractDigest");
   if (!Number.isInteger(goalVersion.contractSchemaVersion) || (goalVersion.contractSchemaVersion as number) < 1) throw new Error("goalVersion.contractSchemaVersion must be positive");
+  let architectureInvariants: readonly ArchitectureInvariant[] | undefined;
+  if (goalVersion.architectureInvariants !== undefined && goalVersion.architectureInvariants !== null) {
+    architectureInvariants = parseArchitectureInvariants(goalVersion.architectureInvariants);
+    if (goalVersion.contractSchemaVersion === 1) throw new Error("V1 GoalVersion cannot carry architecture invariants");
+  }
+  if (goalVersion.contractPayload !== undefined && goalVersion.contractPayload !== null) {
+    const contractPayload = parseGoalContractPayload(goalVersion.contractPayload, goalVersion.contractSchemaVersion as number);
+    const computedDigest = createHash("sha256").update(canonicalGoalVersionBytes(contractPayload, goalVersion.contractSchemaVersion as number)).digest("hex");
+    if (computedDigest !== contractDigest) throw new Error("goalVersion.contractPayload digest mismatch");
+    if (architectureInvariants !== undefined && canonicalJson(architectureInvariants) !== canonicalJson(contractPayload.architectureInvariants ?? null)) throw new Error("goalVersion architecture invariant projection mismatch");
+    architectureInvariants = contractPayload.architectureInvariants;
+  }
   const rawBinding = object(value.binding, "binding");
   exact(rawBinding, AUTHORITATIVE_BINDING_READBACK_KEYS, "binding");
   const binding = { bindingId: uuidField(rawBinding.bindingId, "binding.bindingId"), workspaceId: uuidField(rawBinding.workspaceId, "binding.workspaceId"), sessionId: uuidField(rawBinding.sessionId, "binding.sessionId"), goalId: uuidField(rawBinding.goalId, "binding.goalId"), goalVersionId: uuidField(rawBinding.goalVersionId, "binding.goalVersionId"), goalVersion: rawBinding.goalVersion, legacyActiveGoalRef: stringField(rawBinding.legacyActiveGoalRef, "binding.legacyActiveGoalRef"), repositoryId: uuidField(rawBinding.repositoryId, "binding.repositoryId"), canonicalRemoteIdentity: stringField(rawBinding.canonicalRemoteIdentity, "binding.canonicalRemoteIdentity"), branch: stringField(rawBinding.branch, "binding.branch"), inheritedHead: stringField(rawBinding.inheritedHead, "binding.inheritedHead"), inheritedStatusDigest: sha256Field(rawBinding.inheritedStatusDigest, "binding.inheritedStatusDigest"), authorityRevision: rawBinding.authorityRevision, boundAt: timestampField(rawBinding.boundAt, "binding.boundAt") };
@@ -386,5 +415,5 @@ export function parseAuthoritativeGoalRepoBindingReadback(input: unknown): Autho
     };
     if (!Number.isInteger(repositoryLocation.locationRevision) || repositoryLocation.locationRevision < 1) throw new Error("repositoryLocation.locationRevision must be positive");
   }
-  return { authority: "CLOUD_AUTHORITATIVE", source: "cloud_control_plane", goal: { goalId, workspaceId, organizationId, codexGoalId: stringField(goal.codexGoalId, "goal.codexGoalId"), planloopDisposition: goal.planloopDisposition as "BLOCKED_MATERIAL" | null, providerState: goal.providerState as "ACTIVE" | "BLOCKED" | "COMPLETE" | null }, goalVersion: { goalVersionId, goalVersion: goalVersion.goalVersion as number, contractDigest, contractSchemaVersion: goalVersion.contractSchemaVersion as number }, providerThread, repositoryLocation, binding: binding as Omit<GoalRepoBindingReadback, "boundByUserId"> };
+  return { authority: "CLOUD_AUTHORITATIVE", source: "cloud_control_plane", goal: { goalId, workspaceId, organizationId, codexGoalId: stringField(goal.codexGoalId, "goal.codexGoalId"), planloopDisposition: goal.planloopDisposition as "BLOCKED_MATERIAL" | null, providerState: goal.providerState as "ACTIVE" | "BLOCKED" | "COMPLETE" | null }, goalVersion: { goalVersionId, goalVersion: goalVersion.goalVersion as number, contractDigest, contractSchemaVersion: goalVersion.contractSchemaVersion as number, ...(architectureInvariants ? { architectureInvariants } : {}) }, providerThread, repositoryLocation, binding: binding as Omit<GoalRepoBindingReadback, "boundByUserId"> };
 }
