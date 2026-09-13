@@ -6,7 +6,7 @@ import { ControlledAuthorityError } from "../controlledAuthority.js";
 import type { PolicyContext } from "../policy.js";
 import { PolicyError, requireRepositoryAlias } from "../policy.js";
 import { parseEngineeringWorkStatusReadback } from "../engineeringWorkStatusContract.js";
-import type { FreshSessionWorkContextReadback } from "@planloop/shared-contracts";
+import { buildEngineeringPreExecutionContextProjection, parseEngineeringPreExecutionContextProjection, type ArchitectureInvariant, type FreshSessionWorkContextReadback, type GoalWorktreeBindingStatus } from "@planloop/shared-contracts";
 
 const inputSchema = z.object({
   repository_alias: z.string().trim().min(1).max(64),
@@ -47,6 +47,75 @@ function projectDigest(data: Record<string, unknown>): Record<string, unknown> {
   const { contentDigest: _sourceDigest, ...withoutDigest } = data;
   return { ...withoutDigest, contentDigest: createHash("sha256").update(JSON.stringify(withoutDigest)).digest("hex") };
 }
+
+function preExecutionProjection(data: Record<string, unknown>) {
+  const asRecord = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+  const identity = asRecord(data.identity);
+  const goal = asRecord(data.goal);
+  const repository = asRecord(data.repository);
+  const writer = asRecord(data.writer);
+  const localObservation = asRecord(data.localObservation);
+  // The work-status contract carries local repository reality under the
+  // readonly observation object; never infer it from a missing ad-hoc field.
+  const reality = {
+    goalWorktreeBinding: localObservation.goalWorktreeBinding,
+    observationCoherence: localObservation.coherence,
+    localVsLiveRemote: data.freshness,
+  };
+  const authorityRevision = asRecord(data.authorityRevision);
+  const runtime = asRecord(data.runtime);
+  const evidence = asRecord(data.evidence);
+  const goalContract = goal.goalContract && typeof goal.goalContract === "object" ? goal.goalContract as {
+    contractSchemaVersion: number;
+    contractDigest: string;
+    architectureInvariants: readonly ArchitectureInvariant[] | null;
+    projectionDigest: string;
+  } : null;
+  return parseEngineeringPreExecutionContextProjection(buildEngineeringPreExecutionContextProjection({
+    goalContract,
+    identity: {
+      workspaceId: typeof identity.workspaceId === "string" ? identity.workspaceId : null,
+      goalId: typeof goal.goalId === "string" ? goal.goalId : null,
+      goalVersionId: typeof goal.goalVersionId === "string" ? goal.goalVersionId : null,
+      sessionId: typeof identity.sessionId === "string" ? identity.sessionId : null,
+      repositoryId: typeof repository.repositoryId === "string" ? repository.repositoryId : null,
+      repositoryBindingId: typeof repository.repositoryBindingId === "string" ? repository.repositoryBindingId : null,
+      branch: typeof repository.currentBranch === "string" ? repository.currentBranch : null,
+      head: typeof repository.currentHead === "string" ? repository.currentHead : null,
+      dirtyStatusDigest: typeof repository.currentStatusDigest === "string" ? repository.currentStatusDigest : null,
+      authorityRevision: typeof identity.authorityRevision === "number" ? identity.authorityRevision : null,
+      repositoryReality: typeof reality.goalWorktreeBinding === "string" && ["PROVEN", "PARTIAL", "NOT_PROVEN", "STALE", "MISMATCH"].includes(reality.goalWorktreeBinding) ? reality.goalWorktreeBinding as GoalWorktreeBindingStatus : "NOT_PROVEN",
+      status: data.freshness === "FRESH" ? "PROVEN" : data.freshness === "STALE" ? "STALE" : "PARTIAL",
+    },
+    writerCustody: {
+      status: writer.status === "FENCED" ? "FENCED" : writer.writerAuthority === "ACTIVE" ? "ACTIVE" : writer.writerAuthority === "RELEASED" ? "RELEASED" : "UNPROVEN",
+      activeSourceWriter: writer.writerAuthority === "ACTIVE" && typeof writer.leaseId === "string" ? writer.leaseId : null,
+      leaseId: typeof writer.leaseId === "string" ? writer.leaseId : null,
+      fenceStatus: writer.status === "FENCED" ? "PROVEN" : "NOT_PROVEN",
+      sourceReference: "cloud.engineering-work-status.writer",
+      sourceRevision: typeof writer.epoch === "number" ? writer.epoch : null,
+      observedAt: typeof data.observedAt === "string" ? data.observedAt : null,
+      payloadDigest: typeof data.contentDigest === "string" ? data.contentDigest : null,
+    },
+    reality: {
+      cloudGovernance: { status: authorityRevision.status === "MATCH" ? "PROVEN" : "NOT_PROVEN", summary: typeof authorityRevision.reason === "string" ? authorityRevision.reason : null },
+      localEngineering: { status: reality.observationCoherence === "COHERENT" ? "PROVEN" : reality.observationCoherence === "PARTIAL" ? "PARTIAL" : "NOT_PROVEN", summary: typeof reality.observationCoherence === "string" ? reality.observationCoherence : null },
+      remoteScm: { status: "NOT_PROVEN", summary: typeof reality.localVsLiveRemote === "string" ? reality.localVsLiveRemote : "NOT_PROVEN" },
+      runtime: { status: runtime.status === "BOUND" ? "PROVEN" : "NOT_PROVEN", summary: typeof runtime.reason === "string" ? runtime.reason : null },
+      evidence: { status: evidence.applicability === "REUSABLE" ? "PROVEN" : evidence.applicability === "STALE" ? "STALE" : "NOT_PROVEN", summary: typeof evidence.applicability === "string" ? evidence.applicability : null },
+    },
+    completionContract: {
+      status: "PARTIAL",
+      ciEvidence: "NOT_PROVEN",
+      runtimeVerification: runtime.status === "BOUND" ? "PARTIAL" : "NOT_PROVEN",
+      independentVerifier: "NOT_PROVEN",
+      evidenceApplicability: evidence.applicability === "REUSABLE" ? "PROVEN" : "NOT_PROVEN",
+      pmAcceptanceCeiling: typeof (data.evidenceCeiling as Record<string, unknown>).level === "string" ? (data.evidenceCeiling as Record<string, unknown>).level as never : null,
+      provenance: { sourceReference: "cloud.engineering-work-status", sourceRevision: typeof data.contentDigest === "string" ? data.contentDigest : null, observedAt: typeof data.observedAt === "string" ? data.observedAt : null, payloadDigest: typeof data.contentDigest === "string" ? data.contentDigest : null, freshness: data.freshness === "FRESH" ? "FRESH" : data.freshness === "STALE" ? "STALE" : "NOT_PROVEN", applicability: evidence.applicability === "REUSABLE" ? "PROVEN" : "NOT_PROVEN" },
+    },
+  }));
+}
+
 
 export function fitEngineeringWorkStatusOutput(envelope: Envelope, budget: number): Envelope {
   if (utf8Bytes(envelope) <= budget || !envelope.data) return envelope;
@@ -102,15 +171,16 @@ export function registerEngineeringWorkStatusTool(server: McpServer, context: Po
         }
         resolvedIntentId = workContext.selectedIntentId;
       }
-      const data = parseEngineeringWorkStatusReadback(await client.getEngineeringWorkStatus(context.capabilityToken, {
+      const sourceData = parseEngineeringWorkStatusReadback(await client.getEngineeringWorkStatus(context.capabilityToken, {
         workspaceId: authority.workspaceId,
         sessionId: authority.sessionId,
         intentId: resolvedIntentId,
         deviceId: authority.deviceId,
       }, traceContext));
-      const readbackRepository = data.repository && typeof data.repository === "object" ? (data.repository as Record<string, unknown>).repositoryId : undefined;
+      const readbackRepository = sourceData.repository && typeof sourceData.repository === "object" ? (sourceData.repository as Record<string, unknown>).repositoryId : undefined;
       if (readbackRepository !== authority.repositoryId) throw new PolicyError("REPOSITORY_AUTHORITY_MISMATCH", "engineering work status is outside the bound repository.");
-      const envelope: Envelope = { tool: "planloop_engineering_work_status_get", authority: "CLOUD_AUTHORITATIVE", source: "CLOUD_CONTROL_PLANE", data, warnings: [], errors: [], ...(workContext ? { workContext } : {}) };
+      const data = projectDigest({ ...sourceData, preExecutionContext: preExecutionProjection(sourceData) });
+      const envelope: Envelope = { tool: "planloop_engineering_work_status_get", authority: "CLOUD_AUTHORITATIVE", source: "CLOUD_CONTROL_PLANE", data, sourceContentDigest: typeof sourceData.contentDigest === "string" ? sourceData.contentDigest : undefined, warnings: [], errors: [], ...(workContext ? { workContext } : {}) };
       const bounded = fitEngineeringWorkStatusOutput(envelope, context.config.maxStructuredContentBytes);
       return {
         content: [{ type: "text" as const, text: JSON.stringify(bounded, null, 2) }],

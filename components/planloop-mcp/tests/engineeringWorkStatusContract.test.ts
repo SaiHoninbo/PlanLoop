@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { engineeringEvidenceApplicabilityDigest, engineeringReconciliationDigest } from "@planloop/shared-contracts";
+import { architectureInvariantProjectionDigest, engineeringEvidenceApplicabilityDigest, engineeringReconciliationDigest } from "@planloop/shared-contracts";
 import { parseEngineeringWorkStatusReadback } from "../src/engineeringWorkStatusContract.js";
 import { fitEngineeringWorkStatusOutput } from "../src/tools/engineeringWorkStatus.js";
 
@@ -56,4 +56,37 @@ test("engineering work status output removes complete execution entries at the b
   assert.equal(bounded.warnings[0]?.code, "structured_content_budget");
   assert.equal(bounded.sourceContentDigest, data.contentDigest);
   assert.doesNotThrow(() => parseEngineeringWorkStatusReadback(boundedData));
+});
+
+test("engineering work status carries an integrity-checked typed Goal contract projection", () => {
+  const invariant = {
+    invariantId: "MCP_PROJECTION",
+    requiredCapability: "ENGINEERING_WORK_STATUS",
+    requiredOwner: "PLANLOOP_MCP",
+    forbiddenOwners: [],
+    requiredRole: null,
+    forbiddenRoles: [],
+  };
+  const projectionDigest = architectureInvariantProjectionDigest({
+    contractSchemaVersion: 2,
+    contractDigest: "a".repeat(64),
+    architectureInvariants: [invariant],
+  });
+  const value = readback();
+  value.goal = {
+    ...(value.goal as Record<string, unknown>),
+    goalContract: {
+      contractSchemaVersion: 2,
+      contractDigest: "a".repeat(64),
+      architectureInvariants: [invariant],
+      projectionDigest,
+    },
+  };
+  const { contentDigest: _ignored, ...withoutDigest } = value;
+  value.contentDigest = createHash("sha256").update(JSON.stringify(withoutDigest)).digest("hex");
+  assert.doesNotThrow(() => parseEngineeringWorkStatusReadback(value));
+  const tampered = { ...value, goal: { ...(value.goal as Record<string, unknown>), goalContract: { ...(value.goal as Record<string, any>).goalContract, architectureInvariants: [] } } };
+  const { contentDigest: _tamperedIgnored, ...tamperedWithoutDigest } = tampered;
+  tampered.contentDigest = createHash("sha256").update(JSON.stringify(tamperedWithoutDigest)).digest("hex");
+  assert.throws(() => parseEngineeringWorkStatusReadback(tampered), /projection digest mismatch/u);
 });

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { createFreshSessionWorkContextReadback, engineeringEvidenceApplicabilityDigest, engineeringReconciliationDigest } from "@planloop/shared-contracts";
+import { createFreshSessionWorkContextReadback, engineeringEvidenceApplicabilityDigest, engineeringReconciliationDigest, parseEngineeringPreExecutionContextProjection } from "@planloop/shared-contracts";
 import { registerEngineeringWorkStatusTool } from "../src/tools/engineeringWorkStatus.js";
 import { ControlledAuthorityError } from "../src/controlledAuthority.js";
 
@@ -114,6 +114,12 @@ test("engineering work status auto-binds the only fresh-session Intent", async (
   assert.equal(resolverCalls, 1);
   assert.equal(seenIntent, "intent-unique");
   assert.equal(result.structuredContent.data && (result.structuredContent.data as Record<string, unknown>).goal && ((result.structuredContent.data as Record<string, any>).goal.intentId), "intent-unique");
+  const projection = parseEngineeringPreExecutionContextProjection((result.structuredContent.data as Record<string, any>).preExecutionContext);
+  assert.equal(projection.executionAuthority, false);
+  assert.equal(projection.canGrantExecution, false);
+  assert.equal(projection.automaticContinuation, false);
+  assert.deepEqual(Object.keys(projection.navigation), ["WHAT_TO_DO", "WHAT_NOT_TO_DO", "HOW_TO_DO_IT", "HOW_TO_PROVE_IT", "WHERE_TO_RESUME"]);
+  assert.equal(projection.architectureConformance, "NOT_PROVEN");
   assert.equal(result.structuredContent.workContext.resolution, "AUTO_BOUND");
   assert.equal(result.structuredContent.workContext.executionAuthorized, false);
 });

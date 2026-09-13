@@ -15,6 +15,7 @@ import type { EngineeringReconciliationResult } from "./engineeringContextReconc
 import type { EngineeringIntent, EngineeringIntentState } from "./engineeringIntent.js";
 import type { EngineeringIntentBootstrapContext } from "./engineeringIntentBootstrap.js";
 import type { FreshSessionWorkContextReadback } from "./freshSessionWorkContext.js";
+import { ARCHITECTURE_CONFORMANCE_STATES, ARCHITECTURE_FIT_STATES, LEGACY_IMPLEMENTATION_STATES, evaluateArchitectureConformance, parseArchitectureInvariants, type ArchitectureConformanceState, type ArchitectureInvariant, type LegacyImplementationState, type PrimitiveOwnerFit, type PrimitiveOwnerObservation } from "./architectureConformance.js";
 
 /**
  * Read-only, provider-neutral projection for the context an execution
@@ -123,6 +124,14 @@ export interface LunaExecutionNavigationValue {
   readonly WHERE_TO_RESUME: string;
 }
 
+export interface LunaArchitectureProjection {
+  readonly architectureInvariantsApplicability: "REQUIRED" | "NOT_APPLICABLE" | "NOT_PROVEN";
+  readonly architectureInvariants: readonly ArchitectureInvariant[] | null;
+  readonly primitiveOwnerFit: readonly PrimitiveOwnerFit[];
+  readonly architectureConformance: ArchitectureConformanceState;
+  readonly legacyImplementation: LegacyImplementationState;
+}
+
 export interface LunaPreExecutionContextProjection {
   readonly kind: typeof ENGINEERING_PRE_EXECUTION_CONTEXT_PROJECTION_KIND;
   readonly version: typeof ENGINEERING_PRE_EXECUTION_CONTEXT_PROJECTION_VERSION;
@@ -139,6 +148,11 @@ export interface LunaPreExecutionContextProjection {
   readonly executionAuthority: false;
   readonly canGrantExecution: false;
   readonly automaticContinuation: false;
+  readonly architectureInvariantsApplicability: LunaArchitectureProjection["architectureInvariantsApplicability"];
+  readonly architectureInvariants: readonly ArchitectureInvariant[] | null;
+  readonly primitiveOwnerFit: readonly PrimitiveOwnerFit[];
+  readonly architectureConformance: ArchitectureConformanceState;
+  readonly legacyImplementation: LegacyImplementationState;
   readonly provenance: readonly LunaProjectionProvenance[];
   readonly contentDigest: string;
 }
@@ -172,6 +186,13 @@ export interface LunaCompletionContractInput {
   readonly provenance?: LunaProjectionProvenance | null;
 }
 
+export interface LunaGoalContractInput {
+  readonly contractSchemaVersion: number;
+  readonly contractDigest: string;
+  readonly architectureInvariants: readonly ArchitectureInvariant[] | null;
+  readonly projectionDigest?: string;
+}
+
 export interface LunaRuntimeInput {
   readonly capability?: EngineeringContextRuntimeCapability;
   readonly summary?: string | null;
@@ -202,6 +223,8 @@ export interface LunaPreExecutionContextProjectionInput {
   } | null;
   readonly runtime?: LunaRuntimeInput | null;
   readonly completionContract?: LunaCompletionContractInput | null;
+  readonly goalContract?: LunaGoalContractInput | null;
+  readonly primitiveOwnerObservations?: readonly PrimitiveOwnerObservation[];
   readonly navigation?: Partial<LunaExecutionNavigationValue> | null;
   readonly observedAt?: string | null;
 }
@@ -384,6 +407,22 @@ export function buildEngineeringPreExecutionContextProjection(input: LunaPreExec
   const binding = input.repositoryBinding ?? null;
   const reconciliation = input.reconciliation ?? null;
   const writer = input.writerCustody ?? null;
+  const goalContract = input.goalContract ?? null;
+  const architectureInvariantsApplicability: LunaArchitectureProjection["architectureInvariantsApplicability"] = goalContract === null
+    ? "NOT_PROVEN"
+    : goalContract.contractSchemaVersion === 1
+      ? "NOT_APPLICABLE"
+      : goalContract.contractSchemaVersion === 2 && goalContract.architectureInvariants !== null
+        ? "REQUIRED"
+        : "NOT_PROVEN";
+  const architectureEvaluation = goalContract?.contractSchemaVersion === 2 && goalContract.architectureInvariants !== null
+    ? evaluateArchitectureConformance({ invariants: goalContract.architectureInvariants, observations: input.primitiveOwnerObservations })
+    : { architectureConformance: goalContract?.contractSchemaVersion === 1 ? "CONFORMANT" as const : "NOT_PROVEN" as const, legacyImplementation: "NOT_PROVEN" as const, primitiveOwnerFit: [] as PrimitiveOwnerFit[] };
+  const architectureStatus: LunaProjectionStatus = architectureInvariantsApplicability === "NOT_APPLICABLE"
+    ? "PROVEN"
+    : architectureEvaluation.architectureConformance === "ARCHITECTURE_DRIFT"
+      ? "AMBIGUOUS"
+      : architectureEvaluation.architectureConformance === "NOT_PROVEN" ? "NOT_PROVEN" : "PROVEN";
   const matrixIdentity = matrix?.workIdentity.value ?? null;
   const matrixEnvironment = matrix?.environmentBinding.value ?? null;
   const identityInput = input.identity ?? {};
@@ -476,15 +515,19 @@ export function buildEngineeringPreExecutionContextProjection(input: LunaPreExec
   const realityStatus = ambiguousIdentity ? "AMBIGUOUS" : worstStatus(Object.values(realityValue).map(item => item.status));
   const engineeringReality = section(realityStatus, realityValue, realityProvenance);
 
-  const continuation = matrix?.continuationDecision !== undefined && matrix.continuationDecision !== "NOT_PROVEN"
+  const baseContinuation = matrix?.continuationDecision !== undefined && matrix.continuationDecision !== "NOT_PROVEN"
     ? matrix.continuationDecision
     : reconciliation?.decision ?? matrix?.continuationDecision ?? "NOT_PROVEN";
+  const continuation = architectureInvariantsApplicability === "REQUIRED" && architectureEvaluation.architectureConformance !== "CONFORMANT"
+    ? "PM_DECISION_REQUIRED" as const
+    : baseContinuation;
   const situationStatuses = [
     matrix?.lifecyclePhase.status ?? "NOT_PROVEN",
     matrix?.deliberationMaturity.status ?? "NOT_PROVEN",
     matrix?.engineeringVisibility.status ?? "UNAVAILABLE",
     matrix === null ? "NOT_PROVEN" : matrix.repositoryReality.goalWorktreeBinding === "STALE" ? "STALE" : matrix.repositoryReality.goalWorktreeBinding === "MISMATCH" ? "AMBIGUOUS" : matrix.repositoryReality.goalWorktreeBinding === "PROVEN" ? "PROVEN" : "PARTIAL",
   ] as LunaProjectionStatus[];
+  situationStatuses.push(architectureStatus);
   const situationStatus = ambiguousIdentity ? "AMBIGUOUS" : worstStatus(situationStatuses);
   const situationValue: LunaEngineeringSituationValue = {
     lifecyclePhase: matrix?.lifecyclePhase.value ?? "NOT_PROVEN",
@@ -492,7 +535,11 @@ export function buildEngineeringPreExecutionContextProjection(input: LunaPreExec
     engineeringVisibility: matrix?.engineeringVisibility.value ?? "UNAVAILABLE",
     claimCeiling: claimWithCap(matrix?.claimCeiling ?? "NO_LOCAL_REPO_CLAIM", situationStatus),
     continuationDecision: continuation,
-    reasons: reconciliation?.reasons ? [...reconciliation.reasons] : [],
+    reasons: [
+      ...(reconciliation?.reasons ? [...reconciliation.reasons] : []),
+      ...(architectureEvaluation.architectureConformance === "ARCHITECTURE_DRIFT" ? ["architecture owner fit is inconsistent with the Goal contract"] : []),
+      ...(architectureInvariantsApplicability === "REQUIRED" && architectureEvaluation.architectureConformance === "NOT_PROVEN" ? ["required architecture owner facts are not proven"] : []),
+    ],
   };
   const situationProvenance = [
     ...provenanceFromDimension(matrix?.lifecyclePhase, "engineeringContextMatrix.lifecyclePhase"),
@@ -567,6 +614,11 @@ export function buildEngineeringPreExecutionContextProjection(input: LunaPreExec
     executionAuthority: false as const,
     canGrantExecution: false as const,
     automaticContinuation: false as const,
+    architectureInvariantsApplicability,
+    architectureInvariants: goalContract?.architectureInvariants ?? null,
+    primitiveOwnerFit: architectureEvaluation.primitiveOwnerFit,
+    architectureConformance: architectureEvaluation.architectureConformance,
+    legacyImplementation: architectureEvaluation.legacyImplementation,
     provenance: allProvenance,
   };
   return { ...core, contentDigest: digestProjection(core) };
@@ -684,7 +736,7 @@ function parseNavigation(value: unknown, name: string): LunaExecutionNavigationV
 /** Strict parser and digest verifier for the projection readback. */
 export function parseEngineeringPreExecutionContextProjection(input: unknown): LunaPreExecutionContextProjection {
   const root = record(input, "EngineeringPreExecutionContextProjection");
-  exact(root, ["kind", "version", "status", "workIdentity", "workIntent", "engineeringReality", "engineeringSituation", "completionContract", "executionNavigation", "navigation", "claimCeiling", "continuationDecision", "executionAuthority", "canGrantExecution", "automaticContinuation", "provenance", "contentDigest"], "EngineeringPreExecutionContextProjection");
+  exact(root, ["kind", "version", "status", "workIdentity", "workIntent", "engineeringReality", "engineeringSituation", "completionContract", "executionNavigation", "navigation", "claimCeiling", "continuationDecision", "executionAuthority", "canGrantExecution", "automaticContinuation", "architectureInvariantsApplicability", "architectureInvariants", "primitiveOwnerFit", "architectureConformance", "legacyImplementation", "provenance", "contentDigest"], "EngineeringPreExecutionContextProjection");
   if (root.kind !== ENGINEERING_PRE_EXECUTION_CONTEXT_PROJECTION_KIND || root.version !== ENGINEERING_PRE_EXECUTION_CONTEXT_PROJECTION_VERSION) throw new Error("unsupported EngineeringPreExecutionContextProjection version");
   const parsedStatus = parseStatus(root.status, "status");
   const workIdentity = parseSection(root.workIdentity, "workIdentity", parseIdentity);
@@ -697,6 +749,19 @@ export function parseEngineeringPreExecutionContextProjection(input: unknown): L
   if (typeof root.claimCeiling !== "string" || !Object.prototype.hasOwnProperty.call(CLAIM_RANK, root.claimCeiling)) throw new Error("claimCeiling is invalid");
   if (typeof root.continuationDecision !== "string" || !["CONTINUE_ALLOWED", "RECONCILE_AND_CONTINUE", "PM_DECISION_REQUIRED", "NOT_PROVEN"].includes(root.continuationDecision)) throw new Error("continuationDecision is invalid");
   if (root.executionAuthority !== false || root.canGrantExecution !== false || root.automaticContinuation !== false) throw new Error("projection authority flags must remain false");
+  if (!(root.architectureInvariantsApplicability === "REQUIRED" || root.architectureInvariantsApplicability === "NOT_APPLICABLE" || root.architectureInvariantsApplicability === "NOT_PROVEN")) throw new Error("architectureInvariantsApplicability is invalid");
+  const architectureInvariants = root.architectureInvariants === null ? null : parseArchitectureInvariants(root.architectureInvariants);
+  if (root.architectureInvariantsApplicability === "REQUIRED" && architectureInvariants === null) throw new Error("required architecture invariants are missing");
+  if (root.architectureInvariantsApplicability === "NOT_APPLICABLE" && architectureInvariants !== null) throw new Error("V1 projection cannot carry architecture invariants");
+  if (!Array.isArray(root.primitiveOwnerFit)) throw new Error("primitiveOwnerFit is invalid");
+  const primitiveOwnerFit = root.primitiveOwnerFit.map((item, index) => {
+    const fit = record(item, `primitiveOwnerFit[${index}]`);
+    exact(fit, ["invariantId", "capabilityFit", "ownerFit", "reasons"], `primitiveOwnerFit[${index}]`);
+    if (typeof fit.invariantId !== "string" || !(ARCHITECTURE_FIT_STATES as readonly string[]).includes(String(fit.capabilityFit)) || !(ARCHITECTURE_FIT_STATES as readonly string[]).includes(String(fit.ownerFit)) || !Array.isArray(fit.reasons) || fit.reasons.some(reason => typeof reason !== "string")) throw new Error(`primitiveOwnerFit[${index}] is invalid`);
+    return fit as unknown as PrimitiveOwnerFit;
+  });
+  if (!ARCHITECTURE_CONFORMANCE_STATES.includes(root.architectureConformance as ArchitectureConformanceState) || !LEGACY_IMPLEMENTATION_STATES.includes(root.legacyImplementation as LegacyImplementationState)) throw new Error("architecture conformance projection is invalid");
+  if (root.architectureConformance === "ARCHITECTURE_DRIFT" && root.continuationDecision !== "PM_DECISION_REQUIRED") throw new Error("architecture drift requires PM decision");
   const expectedStatus = worstStatus([workIdentity.status, workIntent.status, engineeringReality.status, engineeringSituation.status, completionContract.status]);
   if (parsedStatus !== expectedStatus || executionNavigation.status !== parsedStatus) throw new Error("projection status is inconsistent with its sections");
   if (engineeringSituation.value && root.continuationDecision !== engineeringSituation.value.continuationDecision) throw new Error("continuationDecision does not match engineeringSituation");
@@ -707,7 +772,7 @@ export function parseEngineeringPreExecutionContextProjection(input: unknown): L
   const provenance = root.provenance.map((item, index) => parseProvenance(item, `provenance[${index}]`));
   if (parsedStatus === "PROVEN" && provenance.length === 0) throw new Error("PROVEN projection requires provenance");
   if (typeof root.contentDigest !== "string" || !DIGEST.test(root.contentDigest)) throw new Error("contentDigest is invalid");
-  const parsed = { kind: ENGINEERING_PRE_EXECUTION_CONTEXT_PROJECTION_KIND, version: 1 as const, status: parsedStatus, workIdentity, workIntent, engineeringReality, engineeringSituation, completionContract, executionNavigation, navigation, claimCeiling: root.claimCeiling as EngineeringContextClaimCeiling, continuationDecision: root.continuationDecision as LunaPreExecutionContextProjection["continuationDecision"], executionAuthority: false as const, canGrantExecution: false as const, automaticContinuation: false as const, provenance, contentDigest: root.contentDigest.toLowerCase() };
+  const parsed = { kind: ENGINEERING_PRE_EXECUTION_CONTEXT_PROJECTION_KIND, version: 1 as const, status: parsedStatus, workIdentity, workIntent, engineeringReality, engineeringSituation, completionContract, executionNavigation, navigation, claimCeiling: root.claimCeiling as EngineeringContextClaimCeiling, continuationDecision: root.continuationDecision as LunaPreExecutionContextProjection["continuationDecision"], executionAuthority: false as const, canGrantExecution: false as const, automaticContinuation: false as const, architectureInvariantsApplicability: root.architectureInvariantsApplicability as LunaArchitectureProjection["architectureInvariantsApplicability"], architectureInvariants, primitiveOwnerFit, architectureConformance: root.architectureConformance as ArchitectureConformanceState, legacyImplementation: root.legacyImplementation as LegacyImplementationState, provenance, contentDigest: root.contentDigest.toLowerCase() };
   const { contentDigest: _ignored, ...withoutDigest } = parsed;
   if (digestProjection(withoutDigest) !== parsed.contentDigest) throw new Error("contentDigest mismatch");
   return parsed;

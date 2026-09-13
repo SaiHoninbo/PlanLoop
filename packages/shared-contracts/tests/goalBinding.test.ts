@@ -19,7 +19,8 @@ describe("Goal binding contracts", () => {
     const reordered = { ...payload, verificationPolicy: { z: { b: 2, a: 1 }, a: true }, acceptanceCriteria: [{ ...payload.acceptanceCriteria[0], verification: { ...payload.acceptanceCriteria[0].verification, typedParameters: { z: 2, a: 1 }, expectedResult: { z: 2, a: 1 } } }] };
     const digest = (value: unknown, schema: number) => createHash("sha256").update(canonicalGoalVersionBytes(value as typeof payload, schema)).digest("hex");
     expect(digest(ordered, 1)).toBe(digest(reordered, 1));
-    expect(digest(ordered, 1)).not.toBe(digest(ordered, 2));
+    const orderedV2 = { ...ordered, architectureInvariants: [] };
+    expect(digest(ordered, 1)).not.toBe(digest(orderedV2, 2));
     expect(digest({ ...ordered, constraints: ["b", "a"] }, 1)).not.toBe(digest({ ...ordered, constraints: ["a", "b"] }, 1));
     expect(() => canonicalGoalVersionBytes({ ...payload, verificationPolicy: { bad: Number.NaN } }, 1)).toThrow();
   });
