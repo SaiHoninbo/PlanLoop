@@ -103,12 +103,17 @@ export class CodexExecutionHost {
 
   async start(): Promise<CodexExecutionBinding> {
     assertBindingIntegrity(this.binding);
-    await this.options.transport.start?.();
     const admission: TurnAdmissionRequest = { binding: this.binding, repository: this.options.repository, lease: this.options.lease };
     await this.options.admission.admitTurnStart(admission);
-    const result = await this.options.transport.request("thread/start", { cwd: this.options.repositoryPath, ephemeral: true });
-    this.binding = bindThread(this.binding, nestedThreadId(result));
-    return this.binding;
+    try {
+      await this.options.transport.start?.();
+      const result = await this.options.transport.request("thread/start", { cwd: this.options.repositoryPath, ephemeral: true });
+      this.binding = bindThread(this.binding, nestedThreadId(result));
+      return this.binding;
+    } catch (error) {
+      this.options.transport.close();
+      throw error;
+    }
   }
 
   async startTurn(input: Array<Record<string, unknown>>): Promise<string> {
@@ -154,8 +159,10 @@ export class CodexExecutionHost {
 
   async releaseAfterTerminal(proof?: TurnTerminalProof): Promise<void> {
     if (this.state !== "TERMINAL" || !this.terminalBinding) throw new Error("WRITER_RELEASE_BLOCKED: terminal proof is not established.");
-    const terminalProof = proof ?? { threadId: this.terminalBinding.threadId!, turnId: "", status: "completed" };
-    if (!terminalProof.turnId) throw new Error("WRITER_RELEASE_BLOCKED: exact terminal turn is required.");
+    const terminalProof = proof;
+    if (!terminalProof || terminalProof.threadId !== this.terminalBinding.threadId || terminalProof.turnId !== this.terminalBinding.activeTurnId || !["completed", "interrupted", "failed", "cancelled"].includes(terminalProof.status)) {
+      throw new Error("WRITER_RELEASE_BLOCKED: terminal proof does not exactly match the bound terminal turn.");
+    }
     if (!this.options.admission.releaseAfterTerminal) {
       if (this.options.requireIsolatedWorkspace) throw new Error("WRITER_RELEASE_BLOCKED: authoritative release adapter is unavailable.");
       return;
