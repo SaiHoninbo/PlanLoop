@@ -520,7 +520,7 @@ async function sendRenderedViewerPage(
   res.status(rendered.statusCode).type("html").send(rendered.html);
 }
 
-function buildMcpServer(policyContext: Awaited<ReturnType<typeof createPolicyContext>>): McpServer {
+function buildMcpServer(policyContext: Awaited<ReturnType<typeof createPolicyContext>>, controlPlaneClient?: ControlPlaneClient, traceContext?: McpTraceContext): McpServer {
   const server = new McpServer(
     {
       name: SERVER_NAME,
@@ -540,7 +540,11 @@ function buildMcpServer(policyContext: Awaited<ReturnType<typeof createPolicyCon
   registerSearchTextTool(server, policyContext);
   registerRepositorySelectionTools(server, policyContext);
   registerRepositoryGitSnapshotTool(server, policyContext);
-  registerPlanloopSemanticTools(server, policyContext);
+  registerPlanloopSemanticTools(server, policyContext, {
+    controlPlaneClient,
+    capabilityToken: (policyContext as typeof policyContext & { capabilityToken?: string }).capabilityToken,
+    traceContext,
+  });
   registerGenesisAdmissionIntentTool(server, policyContext);
   registerPmInteractiveSurface(server);
   applyReadonlyToolContract(server);
@@ -548,7 +552,7 @@ function buildMcpServer(policyContext: Awaited<ReturnType<typeof createPolicyCon
   return server;
 }
 
-function buildModernMcpServer(policyContext: Awaited<ReturnType<typeof createPolicyContext>>): ModernMcpServer {
+function buildModernMcpServer(policyContext: Awaited<ReturnType<typeof createPolicyContext>>, controlPlaneClient?: ControlPlaneClient, traceContext?: McpTraceContext): ModernMcpServer {
   const server = new ModernMcpServer(
     {
       name: SERVER_NAME,
@@ -572,7 +576,11 @@ function buildModernMcpServer(policyContext: Awaited<ReturnType<typeof createPol
   registerSearchTextTool(compatibleServer, policyContext);
   registerRepositorySelectionTools(compatibleServer, policyContext);
   registerRepositoryGitSnapshotTool(compatibleServer, policyContext);
-  registerPlanloopSemanticTools(compatibleServer, policyContext);
+  registerPlanloopSemanticTools(compatibleServer, policyContext, {
+    controlPlaneClient,
+    capabilityToken: (policyContext as typeof policyContext & { capabilityToken?: string }).capabilityToken,
+    traceContext,
+  });
   registerGenesisAdmissionIntentTool(compatibleServer, policyContext);
   registerPmInteractiveSurface(compatibleServer);
   applyReadonlyToolContract(server);
@@ -968,6 +976,7 @@ export function createReadonlyApp(
               authority,
               policyContext.searchEngine,
             );
+            requestPolicyContext = { ...requestPolicyContext, capabilityToken: exchange.capabilityToken };
             requestPolicyContext = await attachAuthoritativeGoalReadback(
               requestPolicyContext,
               controlPlaneClient,
@@ -1037,6 +1046,7 @@ export function createReadonlyApp(
             authority,
             policyContext.searchEngine,
           );
+          requestPolicyContext = { ...requestPolicyContext, capabilityToken: capability };
           requestPolicyContext = await attachAuthoritativeGoalReadback(
             requestPolicyContext,
             controlPlaneClient,
@@ -1121,13 +1131,13 @@ export function createReadonlyApp(
 
         const modernHandler = createModernProtocolHandler(
           requestPolicyContext,
-          buildModernMcpServer,
+          context => buildModernMcpServer(context, controlPlaneClient, traceContext),
         );
         await modernHandler.handle(req, res, req.body);
         return;
       }
 
-      const server = buildMcpServer(requestPolicyContext);
+      const server = buildMcpServer(requestPolicyContext, controlPlaneClient, traceContext);
       const protocolAdapter = createLegacyProtocolAdapter();
       const protocolHeader = req.headers["mcp-protocol-version"];
       const protocolVersion = Array.isArray(protocolHeader) ? protocolHeader[0] : protocolHeader;

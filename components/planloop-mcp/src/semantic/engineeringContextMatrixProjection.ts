@@ -4,10 +4,13 @@ import {
   type EngineeringContextDimension,
   type EngineeringContextEvidenceSummary,
   type EngineeringContextEnvironmentBinding,
+  type EngineeringContextLifecyclePhase,
   type EngineeringContextMatrix,
+  type EngineeringContextRepositoryReality,
   type EngineeringContextRuntimeDetails,
   type EngineeringContextRuntimeCapability,
   type EngineeringContextSourceProvenance,
+  type EngineeringContextContinuationState,
   type EngineeringContextVisibility,
   type EngineeringContextWorkIdentity,
 } from "@planloop/shared-contracts";
@@ -26,6 +29,11 @@ export interface EngineeringContextRuntimeObservation {
   readonly desktopRunning?: boolean | null;
   readonly providerChatBound?: boolean | null;
   readonly localEngineeringServiceAvailable?: boolean | null;
+}
+
+export interface EngineeringContextContinuationObservation {
+  readonly state: EngineeringContextContinuationState;
+  readonly provenance: EngineeringContextSourceProvenance;
 }
 
 function scalar(result: CommandProjection): string | null {
@@ -125,6 +133,19 @@ function workIdentityDimension(goal: Awaited<ReturnType<LocalArtifactSemanticPro
   ));
 }
 
+function lifecyclePhaseDimension(goal: Awaited<ReturnType<LocalArtifactSemanticProvider["goalState"]>>): EngineeringContextDimension<EngineeringContextLifecyclePhase> {
+  const readback = goal.authoritative_readback;
+  if (goal.state !== "PROVEN" || !readback || readback.provider_state === null) return notProven<EngineeringContextLifecyclePhase>();
+
+  const source = provenance(CLOUD_GOAL_SOURCE, readback.authority_revision, readback.bound_at);
+  if (readback.provider_state === "ACTIVE") return dimension("PROVEN", "EXECUTION", source);
+  if (readback.provider_state === "COMPLETE") return dimension("PROVEN", "CLOSEOUT", source);
+  if (readback.provider_state === "BLOCKED" && readback.planloop_disposition === "BLOCKED_MATERIAL") {
+    return dimension("PROVEN", "CLOSEOUT", source);
+  }
+  return notProven<EngineeringContextLifecyclePhase>();
+}
+
 function authorityDimension(): EngineeringContextDimension<EngineeringContextAuthoritySummary> {
   return dimension("NOT_PROVEN", {
     pm: "NOT_PROVEN",
@@ -178,6 +199,28 @@ function runtimeDimension(
   };
 }
 
+function repositoryRealityDimension(snapshot: ReadonlyGitSnapshot | null, facts: ReturnType<typeof gitFacts>): EngineeringContextRepositoryReality {
+  if (!snapshot) {
+    return { observationCoherence: "NOT_PROVEN", worktreeIdentity: "NOT_PROVEN", goalWorktreeBinding: "NOT_PROVEN" };
+  }
+
+  const observationCoherence = snapshot.completeness !== "COMPLETE"
+    ? "NOT_PROVEN"
+    : facts.fresh && snapshot.observationCoherence === "COHERENT"
+      ? "COHERENT"
+      : "PARTIAL";
+  const worktreeIdentity = snapshot.worktreeIdentity?.status === "PROVEN"
+    ? "PROVEN"
+    : snapshot.worktreeIdentity
+      ? "PARTIAL"
+      : "NOT_PROVEN";
+
+  // A local Git observation cannot establish an authoritative Goal↔worktree
+  // correlation. That evidence must come from an independently validated
+  // Goal binding readback, which is intentionally not consumed here.
+  return { observationCoherence, worktreeIdentity, goalWorktreeBinding: "NOT_PROVEN" };
+}
+
 /**
  * Compose a bounded local engineering-context projection from existing
  * read-only observations. This layer never grants execution, PM, writer, or
@@ -185,19 +228,21 @@ function runtimeDimension(
  */
 export async function projectEngineeringContextMatrix(
   provider: LocalArtifactSemanticProvider,
-  options: { readonly runtime?: EngineeringContextRuntimeObservation } = {},
+  options: { readonly runtime?: EngineeringContextRuntimeObservation; readonly continuation?: EngineeringContextContinuationObservation } = {},
 ): Promise<EngineeringContextMatrix> {
   const snapshot = await observeReadonlyGit({ rootPath: provider.repositoryRoot, comparisonRef: "HEAD" }).catch(() => null);
   const [goal, gap] = await Promise.all([provider.goalState(), provider.implementationGap()]);
   const facts = gitFacts(snapshot);
   return buildEngineeringContextMatrix({
     workIdentity: workIdentityDimension(goal),
-    lifecyclePhase: notProven(),
+    lifecyclePhase: lifecyclePhaseDimension(goal),
     deliberationMaturity: notProven(),
     engineeringVisibility: visibilityDimension(snapshot, facts),
     evidenceSummary: evidenceDimension(snapshot, facts, goal, gap),
     authoritySummary: authorityDimension(),
     runtimeCapability: runtimeDimension(options.runtime, facts),
     environmentBinding: environmentDimension(facts),
+    repositoryReality: repositoryRealityDimension(snapshot, facts),
+    ...(options.continuation ? { existingContinuationResult: options.continuation } : {}),
   });
 }

@@ -1,13 +1,15 @@
 import * as z from "zod";
 import path from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { AuthoritativeGoalRepoBindingReadback, EngineeringIntentBootstrapContext } from "@planloop/shared-contracts";
+import type { ControlPlaneClient, McpTraceContext } from "../controlPlaneClient.js";
 import type { PolicyContext, RootPolicyContext } from "../policy.js";
 import { PolicyError, requireRepositoryAlias } from "../policy.js";
 import {
   LocalArtifactSemanticProvider,
   type EvidenceState,
 } from "../semantic/localArtifactSemanticProvider.js";
-import { projectEngineeringContextMatrix } from "../semantic/engineeringContextMatrixProjection.js";
+import { projectEngineeringContextMatrix, type EngineeringContextContinuationObservation } from "../semantic/engineeringContextMatrixProjection.js";
 import { PM_INTERACTIVE_SURFACE_URI } from "../apps/pmInteractiveSurface.js";
 
 const emptyInputSchema = z.object({
@@ -83,18 +85,68 @@ function errorEnvelope(error: unknown): { code: string; message: string } {
   };
 }
 
-function providerFor(context: PolicyContext, root: RootPolicyContext): LocalArtifactSemanticProvider {
+function providerFor(
+  context: PolicyContext,
+  root: RootPolicyContext,
+  authoritativeGoalReadback: AuthoritativeGoalRepoBindingReadback | null | undefined = context.authoritativeGoalReadback,
+): LocalArtifactSemanticProvider {
   return new LocalArtifactSemanticProvider({
     // Git/source observations cover the PlanLoop repository. Local semantic
     // artifacts belong to the nested MCP component and must not be looked up
     // relative to the repository root.
     repositoryRoot: root.rootRealPath,
     artifactRoot: path.join(root.rootRealPath, "components", "planloop-mcp"),
-    authoritativeGoalReadback: context.authoritativeGoalReadback,
+    ...(authoritativeGoalReadback ? { authoritativeGoalReadback } : {}),
     rootLabel: root.rootLabel,
     maxOutputBytes: context.config.maxStructuredContentBytes,
     maxItems: Math.min(context.config.maxSearchResults, 100),
   });
+}
+
+function correlatedGoalReadback(
+  bootstrap: EngineeringIntentBootstrapContext,
+  workspaceId: string,
+  readback: AuthoritativeGoalRepoBindingReadback | undefined,
+): AuthoritativeGoalRepoBindingReadback | undefined {
+  if (!readback || readback.authority !== "CLOUD_AUTHORITATIVE" || readback.source !== "cloud_control_plane") return undefined;
+  if (!bootstrap || !bootstrap.goal || bootstrap.goal.authority !== "CLOUD_AUTHORITATIVE" || typeof bootstrap.goal.id !== "string" || bootstrap.goal.id.length === 0) return undefined;
+  if (readback.binding.workspaceId !== workspaceId || readback.goal.goalId !== bootstrap.goal.id) return undefined;
+  return readback;
+}
+
+function continuationObservation(
+  bootstrap: EngineeringIntentBootstrapContext,
+  requestedWorkspaceId: string,
+  expectedSessionId: string,
+  requestedIntentId: string,
+  expectedGoalId: string,
+  readback: Record<string, unknown> | undefined,
+  authorityRepositoryId: string | undefined,
+): EngineeringContextContinuationObservation | undefined {
+  if (!readback || readback.authority !== "CLOUD_AUTHORITATIVE" || readback.source !== "CLOUD_CONTROL_PLANE") return undefined;
+  const identity = readback.identity;
+  const goal = readback.goal;
+  const repository = readback.repository;
+  const reconciliation = readback.reconciliation;
+  if (!identity || typeof identity !== "object" || Array.isArray(identity) || !goal || typeof goal !== "object" || Array.isArray(goal) || !repository || typeof repository !== "object" || Array.isArray(repository) || !reconciliation || typeof reconciliation !== "object" || Array.isArray(reconciliation)) return undefined;
+  const identityRecord = identity as Record<string, unknown>;
+  const goalRecord = goal as Record<string, unknown>;
+  const repositoryRecord = repository as Record<string, unknown>;
+  const reconciliationRecord = reconciliation as Record<string, unknown>;
+  if (identityRecord.workspaceId !== requestedWorkspaceId || identityRecord.sessionId !== expectedSessionId || bootstrap.intent.id !== requestedIntentId || goalRecord.intentId !== requestedIntentId || goalRecord.goalId !== expectedGoalId) return undefined;
+  if (!authorityRepositoryId || repositoryRecord.repositoryId !== authorityRepositoryId) return undefined;
+  if (typeof goalRecord.goalId !== "string" || goalRecord.goalId.length === 0) return undefined;
+  if (typeof reconciliationRecord.decision !== "string" || !["CONTINUE_ALLOWED", "RECONCILE_AND_CONTINUE", "PM_DECISION_REQUIRED"].includes(reconciliationRecord.decision)) return undefined;
+  if (typeof readback.observedAt !== "string" || typeof readback.contentDigest !== "string") return undefined;
+  return {
+    state: reconciliationRecord.decision as EngineeringContextContinuationObservation["state"],
+    provenance: {
+      sourceReference: "cloud_engineering_work_status_readback",
+      sourceRevision: typeof identityRecord.authorityRevision === "number" ? identityRecord.authorityRevision : null,
+      observedAt: readback.observedAt,
+      payloadDigest: readback.contentDigest,
+    },
+  };
 }
 
 function resolvePlanloopSemanticRoot(context: PolicyContext, alias: string | undefined): RootPolicyContext {
@@ -223,7 +275,13 @@ async function invoke(
   }
 }
 
-export function registerPlanloopSemanticTools(server: McpServer, context: PolicyContext): void {
+export interface PlanloopSemanticRuntimeDependencies {
+  readonly controlPlaneClient?: ControlPlaneClient;
+  readonly capabilityToken?: string;
+  readonly traceContext?: McpTraceContext;
+}
+
+export function registerPlanloopSemanticTools(server: McpServer, context: PolicyContext, dependencies: PlanloopSemanticRuntimeDependencies = {}): void {
   server.registerTool(
     "planloop_context_get",
     {
@@ -233,16 +291,85 @@ export function registerPlanloopSemanticTools(server: McpServer, context: Policy
     },
     async ({ repository_alias, intent_id, workspace_id }) => {
       if (intent_id !== undefined || workspace_id !== undefined) {
-        const rootLabel = context.config.rootLabel;
+        let rootLabel = context.config.rootLabel;
         if (!intent_id || !workspace_id || !context.authoritativePmBootstrap || context.authoritativePmBootstrap.intent.id !== intent_id) {
           return response(failure("planloop_context_get", rootLabel, new PolicyError("PM_BOOTSTRAP_UNAVAILABLE", "The request-scoped Cloud PM bootstrap is unavailable.")), true);
         }
+
+        // The explicit PM bootstrap is request-scoped Cloud context.  Compose
+        // it with a local matrix, but deliberately omit any ambient
+        // authoritative Goal readback so an unrelated Goal cannot be mixed
+        // into this request's identity.
+        let engineeringContextMatrix: unknown = null;
+        let matrixTruncated = false;
+        let matrixWarning: { code: string; message: string } | null = null;
+        try {
+          const root = resolvePlanloopSemanticRoot(context, repository_alias);
+          rootLabel = root.rootLabel;
+          const correlatedReadback = correlatedGoalReadback(
+            context.authoritativePmBootstrap,
+            workspace_id,
+            context.authoritativeGoalReadback,
+          );
+          // `null` is an intentional suppression sentinel: an uncorrelated
+          // request must not fall back to an ambient Goal readback through a
+          // default parameter.
+          const provider = providerFor(context, root, correlatedReadback ?? null);
+          let continuation: EngineeringContextContinuationObservation | undefined;
+          if (correlatedReadback && dependencies.controlPlaneClient?.getEngineeringWorkStatus && dependencies.capabilityToken && context.authority?.sessionId && context.authority.workspaceId === workspace_id) {
+            try {
+              const statusReadback = await dependencies.controlPlaneClient.getEngineeringWorkStatus(dependencies.capabilityToken, {
+                workspaceId: workspace_id,
+                sessionId: context.authority.sessionId,
+                intentId: intent_id,
+                ...(context.authority.deviceId ? { deviceId: context.authority.deviceId } : {}),
+              }, dependencies.traceContext);
+              continuation = continuationObservation(
+                context.authoritativePmBootstrap,
+                workspace_id,
+                context.authority.sessionId,
+                intent_id,
+                correlatedReadback.goal.goalId,
+                statusReadback,
+                context.authority.repositoryId,
+              );
+            } catch {
+              continuation = undefined;
+            }
+          }
+          const bounded = boundedData(provider, await projectEngineeringContextMatrix(provider, {
+            runtime: { mcpReachable: true, localEngineeringServiceAvailable: true },
+            ...(continuation ? { continuation } : {}),
+          }));
+          engineeringContextMatrix = bounded.data;
+          matrixTruncated = bounded.truncated;
+        } catch {
+          // A local projection problem must not erase an otherwise valid
+          // request-scoped Cloud PM bootstrap.  Keep the matrix explicitly
+          // null and report the local limitation without changing authority.
+          matrixWarning = {
+            code: "local_engineering_context_unavailable",
+            message: "The local Engineering Context Matrix is unavailable for this request; the nested Cloud PM bootstrap remains available.",
+          };
+        }
+
+        const warnings = [
+          {
+            code: "cloud_pm_context_nested",
+            message: "Cloud PM bootstrap is authoritative only inside the nested cloud_pm_context field; the MCP tool remains readonly and non-authoritative for execution.",
+          },
+          ...(matrixWarning ? [matrixWarning] : []),
+          ...(matrixTruncated ? [{ code: "truncated_output", message: "Semantic output was bounded to the configured limit." }] : []),
+        ];
         return response({
           ...success("planloop_context_get", rootLabel, {
             local_context: null,
+            engineering_context_matrix: engineeringContextMatrix,
             cloud_pm_context: context.authoritativePmBootstrap,
           }),
-          warnings: [{ code: "cloud_pm_context_nested", message: "Cloud PM bootstrap is authoritative only inside the nested cloud_pm_context field; the MCP tool remains readonly and non-authoritative for execution." }],
+          root_label: rootLabel,
+          truncated: matrixTruncated,
+          warnings,
         });
       }
       return invoke(context, "planloop_context_get", repository_alias, async provider => ({
