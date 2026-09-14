@@ -7,6 +7,24 @@ import Testing
 @Suite
 struct DesktopStoreTests {
     @Test
+    func missingConfigurationUsesPublicCloudBootstrapWithoutAuthorityIds() throws {
+        let configurationURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PlanLoopDesktopCleanInstall-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: configurationURL) }
+
+        let store = DesktopStore(configurationURL: configurationURL)
+
+        #expect(store.configuration.cloudBaseURL == DesktopConfiguration.defaultCloudBaseURL)
+        #expect(store.configuration.organizationSlug == DesktopConfiguration.defaultOrganizationSlug)
+        #expect(store.configuration.organizationId.isEmpty)
+        #expect(store.configuration.workspaceId.isEmpty)
+        #expect(store.configuration.membershipId.isEmpty)
+        #expect(store.configuration.projectRef.isEmpty)
+        #expect(store.configuration.enrolledDeviceId.isEmpty)
+        #expect(store.configuration.activeSessionId.isEmpty)
+    }
+
+    @Test
     func materializesRemoteIdentityAndDefaultBranchBeforeSavingRoot() throws {
         let repository = try makeRepository(remote: "https://github.com/SaiHoninbo/PlanLoop.git")
         defer { try? FileManager.default.removeItem(at: repository) }

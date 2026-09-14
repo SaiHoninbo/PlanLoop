@@ -39,6 +39,19 @@ struct RepoRoot: Codable, Hashable, Identifiable, Sendable {
 
 struct DesktopConfiguration: Codable {
     static let managedMCPPort = 8888
+    /// Public, non-secret beta bootstrap values used only when a Desktop
+    /// configuration has never been created. These values identify the Cloud
+    /// surface; they do not identify an organization membership, workspace,
+    /// project, device, or session.
+    static let defaultCloudBaseURL = "https://planloop-cloud-beta.foodiebro.tech"
+    static let defaultOrganizationSlug = "foodiebro"
+
+    static func cleanInstallBootstrap() -> Self {
+        Self(
+            cloudBaseURL: defaultCloudBaseURL,
+            organizationSlug: defaultOrganizationSlug,
+        )
+    }
 
     var roots: [RepoRoot] = []
     var tunnelHostname: String = "mcp.foodiebro.tech"

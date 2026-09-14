@@ -847,8 +847,16 @@ final class DesktopStore: ObservableObject {
     private func applyIdentityAuthority(_ authority: DesktopIdentityAuthority?) {
         authorityBrokerService.stop()
         if let authority {
-            configuration.enrolledDeviceId = authority.deviceId
-            configuration.activeSessionId = authority.sessionId
+            var updatedConfiguration = configuration
+            updatedConfiguration.organizationId = authority.organizationId
+            updatedConfiguration.workspaceId = authority.workspaceId
+            updatedConfiguration.membershipId = authority.membershipId
+            if let projectRef = authority.projectRef, !projectRef.isEmpty {
+                updatedConfiguration.projectRef = projectRef
+            }
+            updatedConfiguration.enrolledDeviceId = authority.deviceId
+            updatedConfiguration.activeSessionId = authority.sessionId
+            configuration = updatedConfiguration
             authorityBrokerService.start(configuration: configuration)
             guard let managedRuntime = authority.managedRuntime else {
                 managedEndpointIdentity = nil
@@ -912,7 +920,20 @@ final class DesktopStore: ObservableObject {
     private static func loadConfiguration(from url: URL) -> DesktopConfiguration {
         guard let data = try? Data(contentsOf: url),
               var value = try? JSONDecoder().decode(DesktopConfiguration.self, from: data) else {
-            return DesktopConfiguration()
+            // A clean install has no user-controlled Cloud binding yet. Use
+            // only the public Cloud bootstrap surface so OAuth can start;
+            // organization/workspace/membership/project values remain empty
+            // until Cloud returns an authoritative fresh-session readback.
+            return DesktopConfiguration.cleanInstallBootstrap()
+        }
+        var bootstrapChanged = false
+        if value.cloudBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            value.cloudBaseURL = DesktopConfiguration.defaultCloudBaseURL
+            bootstrapChanged = true
+        }
+        if value.organizationSlug.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            value.organizationSlug = DesktopConfiguration.defaultOrganizationSlug
+            bootstrapChanged = true
         }
         let migratedRoots = value.roots.filter { $0.alias != "desktop_control" }
         guard migratedRoots.count != value.roots.count else { return value }
