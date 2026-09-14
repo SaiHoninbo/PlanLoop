@@ -6,15 +6,18 @@ SOURCE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TEMP_ROOT="$(mktemp -d)"
 trap 'rm -rf "$TEMP_ROOT"' EXIT
 
-COMPONENT_ROOT="$TEMP_ROOT/readonly-filesystem-mcp"
+COMPONENT_ROOT="$TEMP_ROOT/repo/components/planloop-mcp"
 BIN_DIR="$TEMP_ROOT/bin"
 CAPTURE_FILE="$TEMP_ROOT/launchctl-submit.txt"
 STATE_FILE="$TEMP_ROOT/launchctl-label.txt"
-mkdir -p "$COMPONENT_ROOT/scripts" "$COMPONENT_ROOT/dist" "$BIN_DIR"
+mkdir -p "$COMPONENT_ROOT/scripts" "$COMPONENT_ROOT/dist" "$COMPONENT_ROOT/node_modules/@planloop" "$TEMP_ROOT/repo/packages/shared-contracts/dist" "$BIN_DIR"
 cp "$SOURCE_ROOT/scripts/runtime-common.sh" "$COMPONENT_ROOT/scripts/runtime-common.sh"
 cp "$SOURCE_ROOT/scripts/start-multi-root.sh" "$COMPONENT_ROOT/scripts/start-multi-root.sh"
 cp "$SOURCE_ROOT/scripts/start-multi-root-from-file.sh" "$COMPONENT_ROOT/scripts/start-multi-root-from-file.sh"
 touch "$COMPONENT_ROOT/dist/index.js"
+printf '%s\n' '{"name":"@planloop/shared-contracts","main":"./dist/index.js"}' > "$TEMP_ROOT/repo/packages/shared-contracts/package.json"
+printf '%s\n' 'export const durable = true;' > "$TEMP_ROOT/repo/packages/shared-contracts/dist/index.js"
+ln -s "$TEMP_ROOT/repo/packages/shared-contracts" "$COMPONENT_ROOT/node_modules/@planloop/shared-contracts"
 chmod +x "$COMPONENT_ROOT/scripts/"*.sh
 
 for alias_name in planloop desktop_control idin_pm; do
@@ -129,6 +132,8 @@ ROOT_MAP_COUNT="$(grep -Fxc -- '--root-map' "$CAPTURE_FILE")"
 # The explicit public local launcher is the only lane allowed to propagate
 # the modern MCP opt-in.  Exercise the shared launch helper directly with a
 # disposable 8787 mapping and verify the flag reaches launchd there.
+rm -f "$COMPONENT_ROOT/node_modules/@planloop/shared-contracts"
+ln -s "$TEMP_ROOT/deleted-isolated-worktree/packages/shared-contracts" "$COMPONENT_ROOT/node_modules/@planloop/shared-contracts"
 PATH="$BIN_DIR:$PATH" \
 MCP_RG_BIN="$(command -v rg)" \
 CAPTURE_FILE="$CAPTURE_FILE" \
@@ -136,8 +141,9 @@ STATE_FILE="$STATE_FILE" \
 EXPECTED_SERVER_BINARY_FOR_STUB="$COMPONENT_ROOT/dist/index.js" \
 PLANLOOP_ROOT_FOR_STUB="$PLANLOOP_ROOT" \
 PLANLOOP_MCP_MODERN_RUNTIME_ENABLED=true \
-PORT=8787 \
+  PORT=8787 \
   "$COMPONENT_ROOT/scripts/start-multi-root.sh" "planloop=$PLANLOOP_ROOT" >/dev/null
 grep -Fxq -- 'PLANLOOP_MCP_MODERN_RUNTIME_ENABLED=true' "$CAPTURE_FILE"
+[[ "$(realpath "$COMPONENT_ROOT/node_modules/@planloop/shared-contracts")" == "$(realpath "$TEMP_ROOT/repo/packages/shared-contracts")" ]]
 
 echo "start-multi-root controlled launch propagation test passed."
