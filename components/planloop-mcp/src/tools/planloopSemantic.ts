@@ -11,6 +11,7 @@ import {
   type EvidenceState,
 } from "../semantic/localArtifactSemanticProvider.js";
 import { projectEngineeringContextMatrix, type EngineeringContextContinuationObservation, type EngineeringContextEvidenceApplicabilityObservation } from "../semantic/engineeringContextMatrixProjection.js";
+import { projectEngineeringGoalStateDelivery } from "../semantic/engineeringGoalStateDeliveryProjection.js";
 import { PM_INTERACTIVE_SURFACE_URI } from "../apps/pmInteractiveSurface.js";
 
 const emptyInputSchema = z.object({
@@ -345,6 +346,7 @@ export function registerPlanloopSemanticTools(server: McpServer, context: Policy
         // authoritative Goal readback so an unrelated Goal cannot be mixed
         // into this request's identity.
         let engineeringContextMatrix: unknown = null;
+        let engineeringGoalStateDelivery: unknown = null;
         let matrixTruncated = false;
         let matrixWarning: { code: string; message: string } | null = null;
         try {
@@ -388,12 +390,16 @@ export function registerPlanloopSemanticTools(server: McpServer, context: Policy
               evidenceApplicability = null;
             }
           }
-          const bounded = boundedData(provider, await projectEngineeringContextMatrix(provider, {
+          const matrix = await projectEngineeringContextMatrix(provider, {
             runtime: { mcpReachable: true, localEngineeringServiceAvailable: true },
             ...(continuation ? { continuation } : {}),
             evidenceApplicability,
-          }));
-          engineeringContextMatrix = bounded.data;
+          });
+          const delivery = projectEngineeringGoalStateDelivery(matrix);
+          const bounded = boundedData(provider, { engineering_context_matrix: matrix, engineering_goal_state_delivery: delivery });
+          const boundedProjection = bounded.data as { engineering_context_matrix?: unknown; engineering_goal_state_delivery?: unknown } | null;
+          engineeringContextMatrix = boundedProjection?.engineering_context_matrix ?? null;
+          engineeringGoalStateDelivery = boundedProjection?.engineering_goal_state_delivery ?? null;
           matrixTruncated = bounded.truncated;
         } catch {
           // A local projection problem must not erase an otherwise valid
@@ -417,6 +423,7 @@ export function registerPlanloopSemanticTools(server: McpServer, context: Policy
           ...success("planloop_context_get", rootLabel, {
             local_context: null,
             engineering_context_matrix: engineeringContextMatrix,
+            engineering_goal_state_delivery: engineeringGoalStateDelivery,
             cloud_pm_context: context.authoritativePmBootstrap,
           }),
           root_label: rootLabel,
@@ -424,12 +431,18 @@ export function registerPlanloopSemanticTools(server: McpServer, context: Policy
           warnings,
         });
       }
-      return invoke(context, "planloop_context_get", repository_alias, async provider => ({
-        ...(await provider.context()),
-        engineering_context_matrix: await projectEngineeringContextMatrix(provider, {
+      return invoke(context, "planloop_context_get", repository_alias, async provider => {
+        // Keep the delivery projection derived from the same Matrix value so
+        // consumers cannot observe two independently sampled realities.
+        const matrix = await projectEngineeringContextMatrix(provider, {
           runtime: { mcpReachable: true, localEngineeringServiceAvailable: true },
-        }),
-      }));
+        });
+        return {
+          ...(await provider.context()),
+          engineering_context_matrix: matrix,
+          engineering_goal_state_delivery: projectEngineeringGoalStateDelivery(matrix),
+        };
+      });
     },
   );
 
