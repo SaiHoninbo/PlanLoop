@@ -1,6 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { execFile as nodeExecFile } from "node:child_process";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { promisify } from "node:util";
 import { GitIsolatedWorkspaceProvider, type GitCommandRunner } from "../src/index.js";
+
+const execFile = promisify(nodeExecFile);
 
 test("Git isolated workspace provider verifies baseline and never uses canonical cwd as worktree", async () => {
   const calls: Array<{ args: readonly string[]; cwd?: string }> = [];
@@ -24,4 +31,81 @@ test("Git isolated workspace provider fails closed on a stale canonical HEAD", a
   const run: GitCommandRunner = async () => ({ stdout: "other-head\n", stderr: "" });
   const provider = new GitIsolatedWorkspaceProvider("/canonical/repo", "/tmp", run);
   await assert.rejects(() => provider.create("head-1"), /ISOLATED_WORKSPACE_BASELINE_STALE/);
+});
+
+test("named Goal workspace creation binds the exact branchRef and baseline", async () => {
+  const calls: Array<{ args: readonly string[]; cwd?: string }> = [];
+  const run: GitCommandRunner = async (args, cwd) => {
+    calls.push({ args, cwd });
+    if (args[0] === "rev-parse") return { stdout: "head-1\n", stderr: "" };
+    if (args[0] === "worktree" && args[1] === "add") return { stdout: "", stderr: "" };
+    throw new Error(`unexpected git call: ${args.join(" ")}`);
+  };
+  const provider = new GitIsolatedWorkspaceProvider("/canonical/repo", "/tmp", run);
+  const workspace = await provider.createNamed("head-1", "planloop/goal-v1");
+  assert.equal(workspace.branchRef, "planloop/goal-v1");
+  assert.equal(workspace.baselineHead, "head-1");
+  assert.deepEqual(calls.map(call => call.args.slice(0, 3)), [["rev-parse", "HEAD"], ["worktree", "add", "-b"]]);
+  assert.deepEqual(calls[1]?.args.slice(3), ["planloop/goal-v1", workspace.path, "head-1"]);
+});
+
+test("named Goal branch refs fail closed before any Git mutation when unsafe", async () => {
+  let calls = 0;
+  const run: GitCommandRunner = async () => { calls += 1; return { stdout: "head-1\n", stderr: "" }; };
+  const provider = new GitIsolatedWorkspaceProvider("/canonical/repo", "/tmp", run);
+  await assert.rejects(() => provider.createNamed("head-1", "../foreign"), /GOAL_BRANCH_INVALID/);
+  assert.equal(calls, 0);
+});
+
+test("named branch retirement requires existing closed-custody evidence and exact clean branch", async () => {
+  const calls: string[] = [];
+  const run: GitCommandRunner = async (args) => {
+    calls.push(args.join(" "));
+    if (args[0] === "status") return { stdout: "", stderr: "" };
+    if (args[0] === "symbolic-ref") return { stdout: "planloop/goal-v1\n", stderr: "" };
+    return { stdout: "", stderr: "" };
+  };
+  const provider = new GitIsolatedWorkspaceProvider("/canonical/repo", "/tmp", run);
+  await provider.retireNamed(
+    { path: "/tmp/goal-v1", canonicalPath: "/canonical/repo", baselineHead: "head-1", branchRef: "planloop/goal-v1" },
+    { sourceCustodyClosed: true, integrationContainmentProven: true, retirementEligible: true },
+  );
+  assert.deepEqual(calls, [
+    "status --porcelain=v1 --untracked-files=all",
+    "symbolic-ref --quiet --short HEAD",
+    "worktree remove /tmp/goal-v1",
+    "branch -d planloop/goal-v1",
+  ]);
+});
+
+test("named branch retirement never mutates when custody or cleanliness is unproven", async () => {
+  let calls = 0;
+  const run: GitCommandRunner = async () => { calls += 1; return { stdout: "src/dirty.ts\n", stderr: "" }; };
+  const provider = new GitIsolatedWorkspaceProvider("/canonical/repo", "/tmp", run);
+  const workspace = { path: "/tmp/goal-v1", canonicalPath: "/canonical/repo", baselineHead: "head-1", branchRef: "planloop/goal-v1" };
+  await assert.rejects(() => provider.retireNamed(workspace, { sourceCustodyClosed: false, integrationContainmentProven: true, retirementEligible: true }), /GOAL_BRANCH_RETIREMENT_NOT_ELIGIBLE/);
+  assert.equal(calls, 0);
+  await assert.rejects(() => provider.retireNamed(workspace, { sourceCustodyClosed: true, integrationContainmentProven: true, retirementEligible: true }), /GOAL_BRANCH_RETIREMENT_BLOCKED/);
+  assert.equal(calls, 1);
+});
+
+test("named Goal branch is created and retired against a disposable Git repository", async () => {
+  const root = await mkdtemp(join(tmpdir(), "planloop-named-branch-test-"));
+  const canonical = join(root, "repo");
+  await mkdir(canonical);
+  try {
+    await execFile("git", ["init", "-b", "main"], { cwd: canonical });
+    await writeFile(join(canonical, "README.md"), "disposable\n", "utf8");
+    await execFile("git", ["add", "README.md"], { cwd: canonical });
+    await execFile("git", ["-c", "user.name=PlanLoop Test", "-c", "user.email=planloop@example.invalid", "commit", "-m", "fixture"], { cwd: canonical });
+    const head = (await execFile("git", ["rev-parse", "HEAD"], { cwd: canonical })).stdout.trim();
+    const provider = new GitIsolatedWorkspaceProvider(canonical, root);
+    const workspace = await provider.createNamed(head, "planloop/goal-retire-v1");
+    assert.equal(await provider.readBranch(workspace.path), "planloop/goal-retire-v1");
+    assert.equal((await readFile(join(workspace.path, "README.md"), "utf8")), "disposable\n");
+    await provider.retireNamed(workspace, { sourceCustodyClosed: true, integrationContainmentProven: true, retirementEligible: true });
+    await assert.rejects(() => execFile("git", ["show-ref", "--verify", "refs/heads/planloop/goal-retire-v1"], { cwd: canonical }));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });

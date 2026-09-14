@@ -10,6 +10,15 @@ export interface IsolatedWorkspace {
   path: string;
   baselineHead: string;
   canonicalPath: string;
+  /** Present when the worktree is bound to a named Goal branch. */
+  branchRef?: string;
+}
+
+export interface NamedWorkspaceRetirementProof {
+  /** Readonly evidence produced by the existing GoalGitCustody evaluator. */
+  sourceCustodyClosed: boolean;
+  integrationContainmentProven: boolean;
+  retirementEligible: boolean;
 }
 
 export interface IsolatedWorkspaceProvider {
@@ -32,6 +41,14 @@ function parseStatusPaths(status: string): readonly string[] {
     if (path) paths.push(path);
   }
   return paths.sort();
+}
+
+function assertBranchRef(branchRef: string): void {
+  if (typeof branchRef !== "string" || branchRef.trim() === "") throw new Error("GOAL_BRANCH_REQUIRED: a named Goal branch is required.");
+  const value = branchRef.trim();
+  if (value !== branchRef || value.startsWith("-") || value.endsWith("/") || value.includes("..") || /[~^:?*[\\\x00\s]/u.test(value)) {
+    throw new Error("GOAL_BRANCH_INVALID: branchRef is not a safe Git branch name.");
+  }
 }
 
 export class GitIsolatedWorkspaceProvider implements IsolatedWorkspaceProvider {
@@ -61,8 +78,32 @@ export class GitIsolatedWorkspaceProvider implements IsolatedWorkspaceProvider {
     }
   }
 
+  /** Create a worktree on a Goal-owned named branch instead of detached HEAD. */
+  async createNamed(expectedHead: string, branchRef: string): Promise<IsolatedWorkspace & { branchRef: string }> {
+    assertBranchRef(branchRef);
+    const canonical = resolve(this.canonicalPath);
+    const observedHead = (await this.run(["rev-parse", "HEAD"], canonical)).stdout.trim();
+    if (!observedHead || observedHead !== expectedHead) throw new Error("ISOLATED_WORKSPACE_BASELINE_STALE: canonical HEAD does not match the execution binding.");
+    const path = await mkdtemp(join(this.root, "planloop-named-"));
+    await rm(path, { recursive: true, force: true });
+    try {
+      await this.run(["worktree", "add", "-b", branchRef, path, expectedHead], canonical);
+      const workspace = { path: resolve(path), baselineHead: expectedHead, canonicalPath: canonical, branchRef };
+      if (workspace.path === workspace.canonicalPath) throw new Error("ISOLATED_WORKSPACE_REQUIRED: worktree path resolves to canonical repository.");
+      return workspace;
+    } catch (error) {
+      await rm(path, { recursive: true, force: true });
+      throw error;
+    }
+  }
+
   async readHead(workspacePath: string): Promise<string> {
     return (await this.run(["rev-parse", "HEAD"], resolve(workspacePath))).stdout.trim();
+  }
+
+  async readBranch(workspacePath: string): Promise<string | null> {
+    const value = (await this.run(["symbolic-ref", "--quiet", "--short", "HEAD"], resolve(workspacePath))).stdout.trim();
+    return value || null;
   }
 
   async readChangedPaths(workspacePath: string): Promise<readonly string[]> {
@@ -75,5 +116,23 @@ export class GitIsolatedWorkspaceProvider implements IsolatedWorkspaceProvider {
     if (changed.length > 0) throw new Error("ISOLATED_WORKSPACE_DISPOSAL_BLOCKED: uncommitted or untracked bytes remain.");
     await this.run(["worktree", "remove", workspace.path], workspace.canonicalPath);
   }
-}
 
+  /**
+   * Retire a named Goal branch only with existing custody evidence. This is a
+   * local Git operation; it never infers retirement from directory names or
+   * from a clean worktree alone.
+   */
+  async retireNamed(workspace: IsolatedWorkspace & { branchRef: string }, proof: NamedWorkspaceRetirementProof): Promise<void> {
+    assertBranchRef(workspace.branchRef);
+    if (!proof || proof.sourceCustodyClosed !== true || proof.integrationContainmentProven !== true || proof.retirementEligible !== true) {
+      throw new Error("GOAL_BRANCH_RETIREMENT_NOT_ELIGIBLE: closed custody, integration containment, and retirement eligibility are required.");
+    }
+    if (resolve(workspace.canonicalPath) !== resolve(this.canonicalPath)) throw new Error("ISOLATED_WORKSPACE_DISPOSAL_REJECTED: canonical repository identity changed.");
+    const changed = await this.readChangedPaths(workspace.path);
+    if (changed.length > 0) throw new Error("GOAL_BRANCH_RETIREMENT_BLOCKED: named worktree is not clean.");
+    const branch = await this.readBranch(workspace.path);
+    if (branch !== workspace.branchRef) throw new Error("GOAL_BRANCH_RETIREMENT_BLOCKED: worktree branch does not match the Goal branchRef.");
+    await this.run(["worktree", "remove", workspace.path], workspace.canonicalPath);
+    await this.run(["branch", "-d", workspace.branchRef], workspace.canonicalPath);
+  }
+}
