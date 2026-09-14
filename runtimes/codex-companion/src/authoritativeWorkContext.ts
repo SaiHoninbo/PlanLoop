@@ -123,10 +123,13 @@ function projectionMetadata(root: Record<string, unknown>): Pick<AuthoritativeWo
   const identity = objectOrNull(root.identity);
   const goal = objectOrNull(root.goal);
   const repository = objectOrNull(root.repository);
-  // Engineering-work-status calls this section localObservation today;
-  // accept the canonical worktree spelling as well so the Companion remains
-  // compatible with the existing Work Context vocabulary.
-  const worktree = objectOrNull(root.worktree) ?? objectOrNull(root.localObservation);
+  // Accept both the canonical worktree spelling and the legacy
+  // engineering-work-status localObservation spelling.
+  const explicitWorktree = objectOrNull(root.worktree) ?? objectOrNull(root.localObservation);
+  // Cloud's localObservationAttestation proves signed repository facts, not
+  // an execution-worktree path or Goal/worktree binding. Keep that evidence
+  // visible in the raw readback, but do not promote it into worktree proof.
+  const worktree = explicitWorktree;
   const writer = objectOrNull(root.writer);
   const provenance = Array.isArray(root.provenance)
     ? root.provenance.filter((entry): entry is Record<string, unknown> => record(entry) !== null)

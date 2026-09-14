@@ -42,6 +42,13 @@ const query: EngineeringWorkStatusQuery = {
   sessionId: "session-1",
   intentId: "intent-1",
   deviceId: "device-1",
+  currentBranch: "main",
+  currentHead: bindingInput.expectedHead,
+  currentStatusDigest: "b".repeat(64),
+  observationRequestId: "observation-1",
+  observationNonce: "nonce-12345678",
+  observationIssuedAt: "2026-09-14T03:00:00.000Z",
+  observationDeviceKeySignature: "s".repeat(86),
 };
 
 function turnRequest(binding: CodexExecutionBinding) {
@@ -67,6 +74,36 @@ test("wires the existing acquisition callback and re-reads on each admission", a
   assert.equal(admission.currentProjection?.executionAuthorized, false);
 });
 
+test("accepts the existing Cloud attestation-shaped readback without promoting it to worktree proof", async () => {
+  const binding = createExecutionBinding(bindingInput);
+  const admission = createCloudEngineeringWorkContextAdmission({
+    query,
+    acquire: async () => {
+      const value = workStatus(binding);
+      value.localObservationAttestation = {
+        status: "ATTESTED",
+        requestId: query.observationRequestId,
+        issuedAt: query.observationIssuedAt,
+        reason: "device-attested local observation",
+      };
+      value.repository = {
+        repositoryId: "repository-1",
+        repositoryBindingId: binding.repositoryBindingId,
+        currentBranch: query.currentBranch,
+        currentHead: binding.expectedHead,
+        currentStatusDigest: query.currentStatusDigest,
+      };
+      const { contentDigest: _ignored, ...withoutDigest } = value;
+      value.contentDigest = createHash("sha256").update(JSON.stringify(withoutDigest), "utf8").digest("hex");
+      return value;
+    },
+    delegate: new FailClosedAdmission(),
+  });
+  await admission.admitTurnStart(turnRequest(binding));
+  assert.equal(admission.currentProjection?.status, "PROVEN");
+  assert.equal(admission.currentProjection?.worktree, null);
+});
+
 test("keeps Cloud credentials outside Companion and fails closed when acquisition is unavailable", async () => {
   const binding = createExecutionBinding(bindingInput);
   let received: EngineeringWorkStatusQuery | undefined;
@@ -86,4 +123,9 @@ test("rejects malformed query configuration before contacting Cloud", () => {
     acquire: async () => workStatus(createExecutionBinding(bindingInput)),
     delegate: new FailClosedAdmission(),
   }), /sessionId must be non-empty/);
+  assert.throws(() => createCloudEngineeringWorkContextAdmission({
+    query: { ...query, currentHead: "" },
+    acquire: async () => workStatus(createExecutionBinding(bindingInput)),
+    delegate: new FailClosedAdmission(),
+  }), /currentHead must be non-empty/);
 });

@@ -14,6 +14,15 @@ export interface EngineeringWorkStatusQuery {
   sessionId: string;
   intentId: string;
   deviceId?: string;
+  /** Read-only repository facts used by Cloud to establish FRESH status. */
+  currentBranch?: string;
+  currentHead?: string;
+  currentStatusDigest?: string;
+  /** Optional device-attestation envelope; credentials remain outside Companion. */
+  observationRequestId?: string;
+  observationNonce?: string;
+  observationIssuedAt?: string;
+  observationDeviceKeySignature?: string;
 }
 
 /**
@@ -32,6 +41,13 @@ function copyQuery(query: EngineeringWorkStatusQuery): EngineeringWorkStatusQuer
   required("sessionId", query.sessionId);
   required("intentId", query.intentId);
   if (query.deviceId !== undefined) required("deviceId", query.deviceId);
+  if (query.currentBranch !== undefined) required("currentBranch", query.currentBranch);
+  if (query.currentHead !== undefined) required("currentHead", query.currentHead);
+  if (query.currentStatusDigest !== undefined) required("currentStatusDigest", query.currentStatusDigest);
+  if (query.observationRequestId !== undefined) required("observationRequestId", query.observationRequestId);
+  if (query.observationNonce !== undefined) required("observationNonce", query.observationNonce);
+  if (query.observationIssuedAt !== undefined) required("observationIssuedAt", query.observationIssuedAt);
+  if (query.observationDeviceKeySignature !== undefined) required("observationDeviceKeySignature", query.observationDeviceKeySignature);
   return { ...query };
 }
 
