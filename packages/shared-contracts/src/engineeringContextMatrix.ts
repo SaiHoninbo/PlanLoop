@@ -114,6 +114,13 @@ export interface EngineeringContextCorrelationFacts {
   readonly environmentWorktree?: string | null;
 }
 
+/** Repository/worktree facts used by readonly projections; never authority. */
+export interface EngineeringContextRepositoryReality {
+  readonly observationCoherence: "COHERENT" | "PARTIAL" | "NOT_PROVEN";
+  readonly worktreeIdentity: "PROVEN" | "PARTIAL" | "NOT_PROVEN";
+  readonly goalWorktreeBinding: "PROVEN" | "PARTIAL" | "NOT_PROVEN" | "STALE" | "MISMATCH";
+}
+
 export interface EngineeringContextMatrixInput {
   readonly workIdentity?: EngineeringContextDimension<EngineeringContextWorkIdentity>;
   readonly lifecyclePhase?: EngineeringContextDimension<EngineeringContextLifecyclePhase>;
@@ -124,6 +131,7 @@ export interface EngineeringContextMatrixInput {
   readonly runtimeCapability?: EngineeringContextDimension<EngineeringContextRuntimeCapability> & { readonly details?: EngineeringContextRuntimeDetails };
   readonly environmentBinding?: EngineeringContextDimension<EngineeringContextEnvironmentBinding>;
   readonly correlation?: EngineeringContextCorrelationFacts;
+  readonly repositoryReality?: EngineeringContextRepositoryReality;
   readonly existingContinuationResult?: { readonly state: EngineeringContextContinuationState; readonly provenance: EngineeringContextSourceProvenance };
   readonly pmAcceptance?: { readonly status: EngineeringContextPmAcceptanceStatus; readonly acceptedClaimCeiling: EngineeringContextClaimCeiling | null; readonly provenance: EngineeringContextSourceProvenance | null };
 }
@@ -149,6 +157,7 @@ export interface EngineeringContextMatrix {
   readonly pmAcceptance: EngineeringContextPmAcceptance;
   readonly continuationDecision: EngineeringContextContinuationState | "NOT_PROVEN";
   readonly consistency: EngineeringContextConsistency;
+  readonly repositoryReality: EngineeringContextRepositoryReality;
   readonly provenance: readonly EngineeringContextSourceProvenance[];
   readonly projectionAuthority: { readonly canGrantExecution: false };
   readonly contentDigest: string;
@@ -203,11 +212,22 @@ export function deriveEngineeringContextClaimCeiling(input: {
   readonly evidence: EngineeringContextEvidenceSummary;
   readonly runtime: EngineeringContextRuntimeCapability;
   readonly consistency: EngineeringContextConsistency;
+  readonly repositoryReality?: EngineeringContextRepositoryReality;
 }): EngineeringContextClaimCeiling {
   const { visibility, evidence, runtime, consistency } = input;
   if (visibility === "UNAVAILABLE" || visibility === "AMBIGUOUS") return "NO_LOCAL_REPO_CLAIM";
   if (visibility === "IDENTIFIED_ONLY") return "IDENTIFIED_ONLY";
   if (visibility !== "FRESH_READ" || consistency !== "CONSISTENT" || evidence.coverage !== "COMPLETE" || evidence.freshness !== "FRESH") {
+    return "PARTIAL_REPO_EVIDENCE";
+  }
+  // Missing repository/worktree facts are not evidence.  Keep the claim
+  // ceiling fail-closed until every required correlation is proven.
+  const repositoryReality = input.repositoryReality ?? {
+    observationCoherence: "NOT_PROVEN" as const,
+    worktreeIdentity: "NOT_PROVEN" as const,
+    goalWorktreeBinding: "NOT_PROVEN" as const,
+  };
+  if (repositoryReality.observationCoherence !== "COHERENT" || repositoryReality.worktreeIdentity !== "PROVEN" || repositoryReality.goalWorktreeBinding !== "PROVEN") {
     return "PARTIAL_REPO_EVIDENCE";
   }
   if (evidence.verification !== "PROVEN" || evidence.applicability !== "PROVEN") return "FRESH_REPO_EVIDENCE";
@@ -232,9 +252,14 @@ export function buildEngineeringContextMatrix(input: EngineeringContextMatrixInp
   const runtimeCapability = { ...dimension(runtimeInput, { status: "NOT_PROVEN", value: "NOT_PROVEN", provenance: null } as EngineeringContextDimension<EngineeringContextRuntimeCapability>), details: runtimeInput?.details ?? null };
   const environmentBinding = dimension(input.environmentBinding, notProven<EngineeringContextEnvironmentBinding>());
   const consistency = deriveEngineeringContextConsistency(input.correlation);
+  const repositoryReality = input.repositoryReality ?? {
+    observationCoherence: "NOT_PROVEN" as const,
+    worktreeIdentity: "NOT_PROVEN" as const,
+    goalWorktreeBinding: "NOT_PROVEN" as const,
+  };
   const evidence = evidenceSummary.value ?? { provenance: "NOT_PROVEN", freshness: "NOT_PROVEN", coverage: "NOT_PROVEN", applicability: "NOT_PROVEN", verification: "NOT_PROVEN", runtimeExecution: "NOT_PROVEN" };
   const runtime = runtimeCapability.value ?? "NOT_PROVEN";
-  const claimCeiling = deriveEngineeringContextClaimCeiling({ visibility: engineeringVisibility.value ?? "UNAVAILABLE", evidence, runtime, consistency });
+  const claimCeiling = deriveEngineeringContextClaimCeiling({ visibility: engineeringVisibility.value ?? "UNAVAILABLE", evidence, runtime, consistency, repositoryReality });
   const pmAcceptance = input.pmAcceptance ?? { status: "NOT_PROVEN" as const, acceptedClaimCeiling: null, provenance: null };
   assertPmAcceptance(pmAcceptance, claimCeiling);
   const continuationDecision: EngineeringContextMatrix["continuationDecision"] = input.existingContinuationResult?.state ?? "NOT_PROVEN";
@@ -255,6 +280,7 @@ export function buildEngineeringContextMatrix(input: EngineeringContextMatrixInp
     pmAcceptance,
     continuationDecision,
     consistency,
+    repositoryReality,
     provenance,
     projectionAuthority: { canGrantExecution: false as const },
   };
@@ -295,7 +321,7 @@ function assertEnum(value: unknown, values: readonly string[], name: string): vo
 
 export function parseEngineeringContextMatrix(input: unknown): EngineeringContextMatrix {
   if (!isRecord(input)) throw new Error("Invalid EngineeringContextMatrix");
-  const allowed = new Set(["kind", "version", "workIdentity", "lifecyclePhase", "deliberationMaturity", "engineeringVisibility", "evidenceSummary", "authoritySummary", "runtimeCapability", "environmentBinding", "claimCeiling", "pmAcceptance", "continuationDecision", "consistency", "provenance", "projectionAuthority", "contentDigest"]);
+  const allowed = new Set(["kind", "version", "workIdentity", "lifecyclePhase", "deliberationMaturity", "engineeringVisibility", "evidenceSummary", "authoritySummary", "runtimeCapability", "environmentBinding", "claimCeiling", "pmAcceptance", "continuationDecision", "consistency", "repositoryReality", "provenance", "projectionAuthority", "contentDigest"]);
   for (const key of Object.keys(input)) if (!allowed.has(key)) throw new Error(`EngineeringContextMatrix contains unknown field ${key}`);
   if (input.kind !== ENGINEERING_CONTEXT_MATRIX_KIND || input.version !== ENGINEERING_CONTEXT_MATRIX_VERSION) throw new Error("Unsupported EngineeringContextMatrix version");
   const dimensions = [
@@ -315,6 +341,12 @@ export function parseEngineeringContextMatrix(input: unknown): EngineeringContex
   if (deliberation.value !== null) assertEnum(deliberation.value, ENGINEERING_CONTEXT_DELIBERATION_MATURITIES, "deliberationMaturity.value");
   const visibility = input.engineeringVisibility as unknown as EngineeringContextDimension<EngineeringContextVisibility>;
   if (visibility.value !== null) assertEnum(visibility.value, ENGINEERING_CONTEXT_VISIBILITY_STATES, "engineeringVisibility.value");
+  const repositoryReality = input.repositoryReality;
+  if (!isRecord(repositoryReality)) throw new Error("repositoryReality is invalid");
+  assertExactKeys(repositoryReality, ["observationCoherence", "worktreeIdentity", "goalWorktreeBinding"], "repositoryReality");
+  assertEnum(repositoryReality.observationCoherence, ["COHERENT", "PARTIAL", "NOT_PROVEN"], "repositoryReality.observationCoherence");
+  assertEnum(repositoryReality.worktreeIdentity, ["PROVEN", "PARTIAL", "NOT_PROVEN"], "repositoryReality.worktreeIdentity");
+  assertEnum(repositoryReality.goalWorktreeBinding, ["PROVEN", "PARTIAL", "NOT_PROVEN", "STALE", "MISMATCH"], "repositoryReality.goalWorktreeBinding");
   const evidenceDimension = input.evidenceSummary as unknown as EngineeringContextDimension<EngineeringContextEvidenceSummary>;
   if (evidenceDimension.value !== null) {
     if (!isRecord(evidenceDimension.value)) throw new Error("evidenceSummary.value is invalid");

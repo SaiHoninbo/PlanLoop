@@ -4,7 +4,7 @@ import { PM_INTERACTIVE_SURFACE_URI } from "./apps/pmInteractiveSurface.js";
 /** The descriptor fingerprint is deliberately independent of transport. */
 export const TOOL_SURFACE_ALGORITHM = "PLANLOOP_MCP_TOOL_SURFACE_V1" as const;
 export const FROZEN_TOOL_NAMES = [
-  "list_dir", "list_repositories", "planloop_context_get", "planloop_genesis_admission_intent_prepare", "planloop_goal_state_get",
+  "list_dir", "list_repositories", "planloop_context_get", "planloop_engineering_work_status_get", "planloop_genesis_admission_intent_prepare", "planloop_goal_state_get",
   "planloop_implementation_gap_get", "planloop_project_state_get", "planloop_review_packet_get",
   "planloop_run_get", "planloop_runs_list", "planloop_source_change_summary_get", "read_file",
   "read_files", "repo_git_snapshot_get", "resolve_repository", "review_skills_list", "review_skills_resolve",
@@ -24,6 +24,7 @@ export const PHASE2_TOOL_ROUTING_GUIDANCE: Readonly<Record<string, string>> = Ob
   list_dir: "Use for bounded directory names and safe root metadata after selecting repository_alias. Next best tool: search_text for a scoped name/content lookup.",
   list_repositories: "Use to discover repository metadata; omit source_scope for Cloud-validated discovery or use LOCAL_ONLY for explicitly classified local repositories. Next best tool: resolve_repository once an alias or display name is known.",
   planloop_context_get: "Use for bounded local PlanLoop context, or provide intent_id and workspace_id for an explicitly nested Cloud PM bootstrap; neither path grants execution authority.",
+  planloop_engineering_work_status_get: "Use to read authoritative engineering work status for the bound session and repository. It never grants execution or approval authority.",
   planloop_genesis_admission_intent_prepare: "Use only after the caller supplies an explicit Goal contract; it prepares a non-authoritative Desktop handoff and never calls Cloud or creates a Goal.",
   planloop_goal_state_get: "Use to inspect a locally projected Goal state; do not treat it as an execution or acceptance decision.",
   planloop_implementation_gap_get: "Use for evidence-backed implementation gaps in local artifacts; it does not infer failure or authorize repair.",
@@ -53,6 +54,7 @@ export const HUMAN_TOOL_TITLES: Readonly<Record<FrozenToolName, string>> = Objec
   list_dir: "List Directory",
   list_repositories: "List Repositories",
   planloop_context_get: "Get PlanLoop Context",
+  planloop_engineering_work_status_get: "Get Engineering Work Status",
   planloop_genesis_admission_intent_prepare: "Prepare Genesis Intent",
   planloop_goal_state_get: "Get PlanLoop Goal State",
   planloop_implementation_gap_get: "Get Implementation Gaps",
@@ -75,6 +77,7 @@ const HUMAN_TOOL_DESCRIPTIONS: Readonly<Record<FrozenToolName, string>> = Object
   list_dir: "List safe names and metadata within an allowlisted repository root.",
   list_repositories: "List safe metadata for repositories available to this readonly session.",
   planloop_context_get: "Read bounded local context or an explicitly nested Cloud PM bootstrap without execution authority.",
+  planloop_engineering_work_status_get: "Read authoritative engineering work status for the bound session and repository.",
   planloop_genesis_admission_intent_prepare: "Prepare a readonly Genesis intent for explicit Desktop confirmation.",
   planloop_goal_state_get: "Read a locally projected PlanLoop Goal state.",
   planloop_implementation_gap_get: "Read evidence-backed implementation gaps from local artifacts.",

@@ -264,6 +264,7 @@ test("legacy tools/list exposes the frozen readonly tool surface", async () => {
         "list_repositories",
         "resolve_repository",
         "planloop_context_get",
+        "planloop_engineering_work_status_get",
         "planloop_genesis_admission_intent_prepare",
         "planloop_runs_list",
         "planloop_run_get",

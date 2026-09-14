@@ -9,7 +9,7 @@ const LEGACY = "2025-11-25";
 const MODERN = "2026-07-28";
 const CANONICALIZATION = "planloop-mcp-tool-surface-v1";
 const ALGORITHM = "PLANLOOP_MCP_TOOL_SURFACE_V1";
-const NAMES = ["list_dir", "read_file", "read_files", "review_skills_list", "review_skills_validate", "review_skills_resolve", "repo_git_snapshot_get", "search_text", "list_repositories", "resolve_repository", "planloop_context_get", "planloop_genesis_admission_intent_prepare", "planloop_runs_list", "planloop_run_get", "planloop_review_packet_get", "planloop_goal_state_get", "planloop_project_state_get", "planloop_implementation_gap_get", "planloop_source_change_summary_get"].sort();
+const NAMES = ["list_dir", "read_file", "read_files", "review_skills_list", "review_skills_validate", "review_skills_resolve", "repo_git_snapshot_get", "search_text", "list_repositories", "resolve_repository", "planloop_context_get", "planloop_engineering_work_status_get", "planloop_genesis_admission_intent_prepare", "planloop_runs_list", "planloop_run_get", "planloop_review_packet_get", "planloop_goal_state_get", "planloop_project_state_get", "planloop_implementation_gap_get", "planloop_source_change_summary_get"].sort();
 const hash = value => createHash("sha256").update(value).digest("hex");
 const canonical = value => Array.isArray(value) ? value.map(canonical) : value && typeof value === "object" ? Object.fromEntries(Object.keys(value).sort().map(key => { if (["__proto__", "constructor", "prototype"].includes(key)) throw new Error(`reserved descriptor key: ${key}`); return [key, canonical(value[key])]; })) : value;
 const canonicalJSON = value => JSON.stringify(canonical(value));
@@ -83,7 +83,7 @@ function surface(body) {
     if (descriptor.execution && typeof descriptor.execution === "object" && !Array.isArray(descriptor.execution) && Object.keys(descriptor.execution).every(key => key === "taskSupport")) delete descriptor.execution;
     return descriptor;
   }).sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
-  if (normalized.length !== NAMES.length || JSON.stringify(normalized.map(tool => tool.name)) !== JSON.stringify(NAMES) || new Set(normalized.map(tool => tool.name)).size !== normalized.length) throw new Error("MCP tool contract is not exactly the frozen 19-tool set");
+  if (normalized.length !== NAMES.length || JSON.stringify(normalized.map(tool => tool.name)) !== JSON.stringify(NAMES) || new Set(normalized.map(tool => tool.name)).size !== normalized.length) throw new Error("MCP tool contract is not exactly the frozen 20-tool set");
   const per = normalized.map(tool => ({ name: tool.name, digest: hash(canonicalJSON(tool)) }));
   return { tools: normalized, digest: hash(canonicalJSON(normalized)), per };
 }

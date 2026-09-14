@@ -68,6 +68,12 @@ const TRACE_ERROR_CODES = new Set([
   "SESSION_NOT_FOUND",
   "STALE_AUTHORITY_REVISION",
   "WORKSPACE_ORGANIZATION_MISMATCH",
+  "ENGINEERING_WORK_STATUS_REJECTED",
+  "ENGINEERING_WORK_STATUS_RESPONSE_INVALID",
+  "ENGINEERING_WORK_STATUS_UNAVAILABLE",
+  "FRESH_SESSION_WORK_CONTEXT_REJECTED",
+  "FRESH_SESSION_WORK_CONTEXT_RESPONSE_INVALID",
+  "FRESH_SESSION_WORK_CONTEXT_UNAVAILABLE",
 ]);
 
 const TRACE_STAGES = new Set([
@@ -84,6 +90,10 @@ const TRACE_STAGES = new Set([
   "goal.readback.attempted",
   "goal.readback.result",
   "pm.bootstrap.readback",
+  "engineering.work-status.attempted",
+  "engineering.work-status.result",
+  "work-context.resolution.attempted",
+  "work-context.resolution.result",
   "tool.call.result",
 ]);
 
@@ -108,6 +118,11 @@ export type McpTraceEvent = {
   unique_mapping?: boolean;
   authority_fields_complete?: boolean;
   pm_bootstrap_available?: boolean;
+  workspace_id_present?: boolean;
+  repository_id_present?: boolean;
+  readback_valid?: boolean;
+  candidate_count?: number;
+  resolution?: string;
   response_status?: number;
   response_completed?: boolean;
   tool_name?: string;
@@ -153,6 +168,11 @@ function sanitizeTraceEvent(event: McpTraceEvent): McpTraceEvent | undefined {
   if (typeof event.unique_mapping === "boolean") safe.unique_mapping = event.unique_mapping;
   if (typeof event.authority_fields_complete === "boolean") safe.authority_fields_complete = event.authority_fields_complete;
   if (typeof event.pm_bootstrap_available === "boolean") safe.pm_bootstrap_available = event.pm_bootstrap_available;
+  if (typeof event.workspace_id_present === "boolean") safe.workspace_id_present = event.workspace_id_present;
+  if (typeof event.repository_id_present === "boolean") safe.repository_id_present = event.repository_id_present;
+  if (typeof event.readback_valid === "boolean") safe.readback_valid = event.readback_valid;
+  if (typeof event.candidate_count === "number" && Number.isSafeInteger(event.candidate_count) && event.candidate_count >= 0) safe.candidate_count = event.candidate_count;
+  if (typeof event.resolution === "string" && /^[A-Z_]{1,64}$/u.test(event.resolution)) safe.resolution = event.resolution;
   if (typeof event.response_status === "number" && Number.isInteger(event.response_status)) safe.response_status = event.response_status;
   if (typeof event.response_completed === "boolean") safe.response_completed = event.response_completed;
   if (typeof event.tool_name === "string" && /^[a-z][a-z0-9_]{0,63}$/u.test(event.tool_name)) safe.tool_name = event.tool_name;

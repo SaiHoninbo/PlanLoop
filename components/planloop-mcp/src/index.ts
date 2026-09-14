@@ -48,6 +48,7 @@ import { registerPlanloopSemanticTools } from "./tools/planloopSemantic.js";
 import { registerPmInteractiveSurface } from "./apps/pmInteractiveSurface.js";
 import { registerGenesisAdmissionHandoff } from "./apps/genesisAdmissionHandoff.js";
 import { registerGenesisAdmissionIntentTool } from "./tools/genesisAdmissionIntent.js";
+import { registerEngineeringWorkStatusTool } from "./tools/engineeringWorkStatus.js";
 import { buildProjectsMcpServer, parseProjectsBearer, PROJECTS_MCP_PATH } from "./projects/projectsMcp.js";
 import { ProjectsCloudClient, ProjectsCloudError } from "./projects/projectsCloudClient.js";
 import { EngineeringIntentCloudClient, EngineeringIntentCloudError } from "./pm/engineeringIntentCloudClient.js";
@@ -551,6 +552,7 @@ function buildMcpServer(policyContext: Awaited<ReturnType<typeof createPolicyCon
     traceContext,
   });
   registerGenesisAdmissionIntentTool(server, policyContext);
+  registerEngineeringWorkStatusTool(server, policyContext, controlPlaneClient, traceContext);
   registerPmInteractiveSurface(server);
   applyReadonlyToolContract(server);
 
@@ -587,6 +589,7 @@ function buildModernMcpServer(policyContext: Awaited<ReturnType<typeof createPol
     traceContext,
   });
   registerGenesisAdmissionIntentTool(compatibleServer, policyContext);
+  registerEngineeringWorkStatusTool(compatibleServer, policyContext, controlPlaneClient, traceContext);
   registerPmInteractiveSurface(compatibleServer);
   applyReadonlyToolContract(server);
 
