@@ -525,7 +525,12 @@ prepare_shared_contracts_runtime() {
   # this dependency inside the same disposable source fixture so the MCP
   # package's file:../../packages/shared-contracts link never escapes the
   # content-addressed build root.
-  if [[ "$MCP_SOURCE_SNAPSHOT_ACTIVE" == "true" || "$MCP_SOURCE_OVERRIDE_ACTIVE" != "true" ]]; then
+  # Every MCP build input is disposable by the time this function runs:
+  # either a content-addressed snapshot, a private override, or the archive
+  # created for the canonical repository. Rebuild the generated output for
+  # all of those inputs so a prebuilt dist directory can never bypass the
+  # pinned source/lockfile checks.
+  if [[ "$MCP_SOURCE_SNAPSHOT_ACTIVE" == "true" || "$MCP_SOURCE_OVERRIDE_ACTIVE" == "true" || -n "$MCP_BUILD_DIR" ]]; then
     # Generated output is never trusted from an inherited or prebuilt source
     # tree. Recreate it from the pinned lockfile and the source-only closure.
     rm -rf "$SHARED_CONTRACTS_SOURCE_DIR/dist"
@@ -540,6 +545,43 @@ prepare_shared_contracts_runtime() {
     echo "Temporary MCP source is missing built Shared Contracts." >&2
     exit 1
   }
+}
+
+materialize_mcp_local_dependencies() {
+  # npm represents the workspace `file:` entries in package-lock.json as
+  # symlinks. That is correct for the source workspace but is not reliable in
+  # the artifact-local test boundary: npm ci may leave a link absent/broken
+  # before the package is copied into the bundle. Materialize the already
+  # built packages as regular directories in the disposable MCP fixture.
+  # Never run this against the canonical worktree.
+  [[ "$MCP_SOURCE_SNAPSHOT_ACTIVE" == "true" || "$MCP_SOURCE_OVERRIDE_ACTIVE" == "true" || -n "$MCP_BUILD_DIR" ]] || return 0
+
+  local destination source
+
+  source="${SHARED_CONTRACTS_SOURCE_DIR:-$MCP_SOURCE_REPO/packages/shared-contracts}"
+  destination="$MCP_BUILD_SOURCE_DIR/node_modules/@planloop/shared-contracts"
+  [[ -f "$source/package.json" && -d "$source/dist" ]] || {
+    echo "Temporary MCP source is missing built Shared Contracts for local dependency materialization." >&2
+    exit 1
+  }
+  rm -rf "$destination"
+  mkdir -p "$destination"
+  cp "$source/package.json" "$destination/"
+  cp -R "$source/dist" "$destination/dist"
+
+  source="${REVIEW_SKILLS_SOURCE_DIR:-$MCP_SOURCE_REPO/packages/planloop-review-skills}"
+  destination="$MCP_BUILD_SOURCE_DIR/node_modules/@planloop/review-skills"
+  [[ -f "$source/package.json" && -f "$source/package-lock.json" && -d "$source/dist" ]] || {
+    echo "Temporary MCP source is missing built Review Skills for local dependency materialization." >&2
+    exit 1
+  }
+  rm -rf "$destination"
+  mkdir -p "$destination"
+  cp "$source/package.json" "$source/package-lock.json" "$destination/"
+  cp -R "$source/dist" "$destination/dist"
+  for directory in compatibility skills profiles schemas; do
+    cp -R "$source/$directory" "$destination/$directory"
+  done
 }
 
 prepare_mcp_runtime() {
@@ -567,6 +609,7 @@ prepare_mcp_runtime() {
   prepare_review_skills_runtime
   echo "Installing PlanLoopMCP dependencies in isolated snapshot..."
   (cd "$MCP_BUILD_SOURCE_DIR" && run_npm ci --ignore-scripts --offline)
+  materialize_mcp_local_dependencies
   echo "Checking PlanLoopMCP package..."
   (cd "$MCP_BUILD_SOURCE_DIR" && run_npm run check)
   echo "Building PlanLoopMCP in isolated snapshot..."
