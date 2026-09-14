@@ -16,6 +16,30 @@ import { createSubjectHashProductionWiring, type SubjectHashProductionWiring } f
 import { PrismaSubjectHashRehashActorAuthority, PrismaSubjectHashRehashClaimAuthorizer, PrismaSubjectHashSecretRotationControl } from "./subjectHashProductionAuthority.js";
 import { PrismaWriterLeaseCustodyStore } from "./writerLeaseRecoveryService.js";
 
+/**
+ * Resolve the port supplied by the deployment runtime.
+ *
+ * Cloud is a remote deployment surface, so it must never silently claim one
+ * of PlanLoop's fixed local ports when the platform forgets to provide PORT.
+ * Failing before listening keeps a misconfigured deployment observable and
+ * prevents an accidental local-port contract from becoming production
+ * behavior.
+ */
+export function resolveCloudListenPort(env: { PORT?: string } = process.env): number {
+  const rawPort = env.PORT?.trim();
+  if (!rawPort) {
+    throw new Error("PlanLoop Cloud requires an explicit PORT from the deployment environment.");
+  }
+  if (!/^[0-9]+$/.test(rawPort)) {
+    throw new Error("PlanLoop Cloud PORT must be a decimal integer between 1 and 65535.");
+  }
+  const port = Number(rawPort);
+  if (!Number.isSafeInteger(port) || port < 1 || port > 65535) {
+    throw new Error("PlanLoop Cloud PORT must be a decimal integer between 1 and 65535.");
+  }
+  return port;
+}
+
 export async function createProductionServer(env: NodeJS.ProcessEnv = process.env) {
   const config = loadRuntimeConfig(env);
   const prisma = createPrismaClient();
@@ -110,6 +134,6 @@ export async function createProductionServer(env: NodeJS.ProcessEnv = process.en
 
 if (import.meta.url === `file://${process.argv[1]}`) {
   const { app } = await createProductionServer();
-  const port = Number(process.env.PORT ?? 8787);
+  const port = resolveCloudListenPort(process.env);
   await app.listen({ host: "0.0.0.0", port });
 }

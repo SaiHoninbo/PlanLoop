@@ -174,8 +174,12 @@ valid proposals 與 explicit roots。
 #### `read_file`
 
 - 責任：讀取安全範圍內的文字檔
-- 主要輸入：`relative_path`
-- 主要輸出：`path`、`content`、`byte_length`
+- 主要輸入：`relative_path`；可加 `start_line`、`max_lines`、`max_bytes`、`preview`
+- 行號採 1-based 且包含端點；line、byte、preview 與 server output limits
+  共同取最嚴格的 bound
+- 主要輸出：`path`、`content`、`byte_length`、`returned_byte_length`
+- UTF-8 projection 不會輸出半個字元；`byte_length` 是來源檔案大小，
+  `returned_byte_length` 是實際 payload 大小
 - 特殊行為：拒絕空 path、目錄、binary file、超大檔案
 
 #### `read_files`
@@ -192,6 +196,14 @@ valid proposals 與 explicit roots。
 - 主要輸出：matches 清單與 `total_matches`
 - 特殊行為：優先使用 `rg`，不可用時 fallback 到 filesystem traversal
 - literal semantics：ripgrep 使用 `--fixed-strings`、`--no-config` 與 `--`，不把 query 當成 regex 或 option
+
+### Reader registration and authority boundary
+
+- `read_files` 在 legacy、modern、controlled server builders 中都必須註冊。
+- MCP public surface 維持 readonly；不提供 source-write、shell、Git、Cloud
+  或 approval authority。
+- Local filesystem result 只代表本機 bounded projection，不得合成 Cloud
+  repository、Goal 或 PM acceptance authority。
 
 ### 模組邊界
 
