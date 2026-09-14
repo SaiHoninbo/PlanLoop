@@ -1,12 +1,34 @@
 import type { AuthoritativeWorkContextAdmission, AuthoritativeWorkContextProjection } from "./authoritativeWorkContext.js";
 import type { CodexExecutionHost, TurnTerminalProof } from "./codexExecutionHost.js";
 
+/** Structural slice of the existing GoalGitCustodyDecision consumed here. */
+export interface SourceCustodyAdmissionDecision {
+  readonly state: string;
+  readonly commitEligible?: boolean;
+  readonly pushEligible?: boolean;
+  readonly sourceCustodyClosed: boolean;
+  readonly retirementEligible?: boolean;
+  readonly successorAdmission: "ALLOWED" | "BLOCKED";
+  readonly reasons?: readonly string[];
+}
+
+const SUCCESSOR_ADMISSION_CUSTODY_STATES = new Set<string>([
+  "SOURCE_CUSTODY_CLOSED",
+  "RETIREMENT_ELIGIBLE",
+  "RETIRED",
+]);
+
 export interface TerminalReleaseLoopInput {
   host: CodexExecutionHost;
   input: Array<Record<string, unknown>>;
   timeoutMs?: number;
   /** Must be the same admission instance injected into `host`. */
   authoritativeContext?: AuthoritativeWorkContextAdmission;
+  /**
+   * Readonly custody evaluation supplied by the existing shared-contract
+   * evaluator. It is consumed only after terminal proof and writer release.
+   */
+  custodyDecision?: SourceCustodyAdmissionDecision;
 }
 
 export interface TerminalReleaseLoopResult {
@@ -16,7 +38,8 @@ export interface TerminalReleaseLoopResult {
   releaseContext: AuthoritativeWorkContextProjection;
   /** Terminal release never grants successor execution authority. */
   successorExecutionAuthorized: false;
-  successorAdmission: "BLOCKED_UNTIL_SOURCE_CUSTODY_CLOSED";
+  successorAdmission: "SUCCESSOR_ADMISSION_ELIGIBLE" | "BLOCKED_UNTIL_SOURCE_CUSTODY_CLOSED";
+  custodyDecision: SourceCustodyAdmissionDecision | null;
 }
 
 function contextFor(options: TerminalReleaseLoopInput): AuthoritativeWorkContextAdmission {
@@ -38,9 +61,19 @@ function requireCoherentProjection(projection: AuthoritativeWorkContextProjectio
     throw new Error("TERMINAL_RELEASE_WORKTREE_NOT_PROVEN: Goal/worktree coherence is not authoritative.");
   }
   const writer = projection.writer;
-  if (!writer || writer.status !== "ACTIVE" || writer.writerAuthority !== "ACTIVE") {
+  const writerStatusValid = operation === "RELEASE"
+    ? writer?.status === "ACTIVE" || writer?.status === "FENCED" || writer?.status === "RELEASED"
+    : writer?.status === "ACTIVE";
+  if (!writer || !writerStatusValid || writer.writerAuthority !== "ACTIVE") {
     throw new Error("TERMINAL_RELEASE_WRITER_NOT_PROVEN: active writer custody is required before release.");
   }
+}
+
+function successorAdmissionFor(decision: SourceCustodyAdmissionDecision | undefined): "SUCCESSOR_ADMISSION_ELIGIBLE" | "BLOCKED_UNTIL_SOURCE_CUSTODY_CLOSED" {
+  if (!decision || decision.successorAdmission !== "ALLOWED" || !decision.sourceCustodyClosed || !SUCCESSOR_ADMISSION_CUSTODY_STATES.has(decision.state)) {
+    return "BLOCKED_UNTIL_SOURCE_CUSTODY_CLOSED";
+  }
+  return "SUCCESSOR_ADMISSION_ELIGIBLE";
 }
 
 /** Run one authoritative-context-admitted turn through terminal proof and writer release. */
@@ -55,12 +88,14 @@ export async function runTerminalReleaseLoop(options: TerminalReleaseLoopInput):
   const releaseContext = context.currentProjection;
   if (!releaseContext) throw new Error("TERMINAL_RELEASE_CONTEXT_NOT_PROVEN: release admission produced no projection.");
   requireCoherentProjection(releaseContext, "RELEASE");
+  const successorAdmission = successorAdmissionFor(options.custodyDecision);
   return {
     turnId,
     terminalProof,
     released: true,
     releaseContext,
     successorExecutionAuthorized: false,
-    successorAdmission: "BLOCKED_UNTIL_SOURCE_CUSTODY_CLOSED",
+    successorAdmission,
+    custodyDecision: options.custodyDecision ?? null,
   };
 }

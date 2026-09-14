@@ -6,6 +6,7 @@ import {
   CodexExecutionHost,
   FailClosedAdmission,
   runTerminalReleaseLoop,
+  type SourceCustodyAdmissionDecision,
   type CodexAppServerTransport,
   type CodexExecutionAdmission,
   type JsonRpcMessage,
@@ -72,9 +73,53 @@ test("terminal release loop carries one turn through terminal proof and release"
   assert.equal(result.releaseContext.operation, "RELEASE");
   assert.equal(result.successorExecutionAuthorized, false);
   assert.equal(result.successorAdmission, "BLOCKED_UNTIL_SOURCE_CUSTODY_CLOSED");
+  assert.equal(result.custodyDecision, null);
   assert.deepEqual(releaseProofs, [result.terminalProof]);
   assert.deepEqual(transport.requests, ["thread/start", "turn/start"]);
   assert.deepEqual(operations, ["read", "read", "read", "read"]);
+});
+
+function custodyDecision(state: string, overrides: Partial<SourceCustodyAdmissionDecision> = {}): SourceCustodyAdmissionDecision {
+  return {
+    state,
+    commitEligible: false,
+    pushEligible: false,
+    sourceCustodyClosed: state === "SOURCE_CUSTODY_CLOSED" || state === "RETIREMENT_ELIGIBLE" || state === "RETIRED",
+    retirementEligible: state === "RETIREMENT_ELIGIBLE" || state === "RETIRED",
+    successorAdmission: "ALLOWED",
+    reasons: [],
+    ...overrides,
+  };
+}
+
+test("closed source custody makes successor admission eligible without execution authority", async () => {
+  for (const state of ["SOURCE_CUSTODY_CLOSED", "RETIREMENT_ELIGIBLE", "RETIRED"] as const) {
+    const transport = new LoopTransport();
+    const admission = new AuthoritativeWorkContextAdmission({ read: async () => workContextReadback() }, new FailClosedAdmission());
+    const host = new CodexExecutionHost({ binding, repository, lease, transport, admission, repositoryPath: "/private/tmp/disposable" });
+    const decision = custodyDecision(state);
+    const result = await runTerminalReleaseLoop({ host, authoritativeContext: admission, custodyDecision: decision, input: [], timeoutMs: 1_000 });
+    assert.equal(result.successorAdmission, "SUCCESSOR_ADMISSION_ELIGIBLE");
+    assert.equal(result.successorExecutionAuthorized, false);
+    assert.deepEqual(result.custodyDecision, decision);
+  }
+});
+
+test("integration-only, stale, ambiguous, or incomplete custody remains blocked", async () => {
+  const decisions: SourceCustodyAdmissionDecision[] = [
+    custodyDecision("INTEGRATION_PROVEN", { successorAdmission: "BLOCKED", sourceCustodyClosed: false }),
+    custodyDecision("CUSTODY_STALE", { successorAdmission: "BLOCKED", sourceCustodyClosed: false }),
+    custodyDecision("RECONCILIATION_REQUIRED", { successorAdmission: "BLOCKED", sourceCustodyClosed: false }),
+    custodyDecision("SOURCE_CUSTODY_CLOSED", { successorAdmission: "ALLOWED", sourceCustodyClosed: false }),
+  ];
+  for (const decision of decisions) {
+    const transport = new LoopTransport();
+    const admission = new AuthoritativeWorkContextAdmission({ read: async () => workContextReadback() }, new FailClosedAdmission());
+    const host = new CodexExecutionHost({ binding, repository, lease, transport, admission, repositoryPath: "/private/tmp/disposable" });
+    const result = await runTerminalReleaseLoop({ host, authoritativeContext: admission, custodyDecision: decision, input: [], timeoutMs: 1_000 });
+    assert.equal(result.successorAdmission, "BLOCKED_UNTIL_SOURCE_CUSTODY_CLOSED");
+    assert.equal(result.successorExecutionAuthorized, false);
+  }
 });
 
 test("terminal release loop fails closed before starting a thread when authoritative context is unavailable", async () => {
