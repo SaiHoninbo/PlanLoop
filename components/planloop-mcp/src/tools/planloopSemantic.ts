@@ -247,7 +247,9 @@ export function registerPlanloopSemanticTools(server: McpServer, context: Policy
       }
       return invoke(context, "planloop_context_get", repository_alias, async provider => ({
         ...(await provider.context()),
-        engineering_context_matrix: await projectEngineeringContextMatrix(provider),
+        engineering_context_matrix: await projectEngineeringContextMatrix(provider, {
+          runtime: { mcpReachable: true, localEngineeringServiceAvailable: true },
+        }),
       }));
     },
   );

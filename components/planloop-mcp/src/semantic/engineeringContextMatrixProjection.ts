@@ -5,6 +5,7 @@ import {
   type EngineeringContextEvidenceSummary,
   type EngineeringContextEnvironmentBinding,
   type EngineeringContextMatrix,
+  type EngineeringContextRuntimeDetails,
   type EngineeringContextRuntimeCapability,
   type EngineeringContextSourceProvenance,
   type EngineeringContextVisibility,
@@ -17,6 +18,15 @@ import type { LocalArtifactSemanticProvider } from "./localArtifactSemanticProvi
 const LOCAL_GIT_SOURCE = "local_readonly_git_observation";
 const LOCAL_GAP_SOURCE = "local_artifact_implementation_gap";
 const CLOUD_GOAL_SOURCE = "request_scoped_cloud_goal_readback";
+const LOCAL_RUNTIME_SOURCE = "local_readonly_mcp_runtime";
+
+export interface EngineeringContextRuntimeObservation {
+  readonly mcpReachable?: boolean;
+  readonly desktopInstalled?: boolean | null;
+  readonly desktopRunning?: boolean | null;
+  readonly providerChatBound?: boolean | null;
+  readonly localEngineeringServiceAvailable?: boolean | null;
+}
 
 function scalar(result: CommandProjection): string | null {
   if (!result.semanticOutputUsable) return null;
@@ -147,8 +157,25 @@ function evidenceDimension(
   return dimension("PARTIAL", value, facts.source ?? (provenStages > 0 ? provenance(LOCAL_GAP_SOURCE, null) : null));
 }
 
-function runtimeDimension(): EngineeringContextDimension<EngineeringContextRuntimeCapability> {
-  return dimension("NOT_PROVEN", "NOT_PROVEN", null);
+function runtimeDimension(
+  observation: EngineeringContextRuntimeObservation | undefined,
+  facts: ReturnType<typeof gitFacts>,
+): EngineeringContextDimension<EngineeringContextRuntimeCapability> & { details?: EngineeringContextRuntimeDetails } {
+  if (!observation || observation.mcpReachable === undefined) {
+    return dimension("NOT_PROVEN", "NOT_PROVEN", null);
+  }
+  const source = provenance(LOCAL_RUNTIME_SOURCE, facts.head);
+  const details = {
+    desktopInstalled: observation.desktopInstalled ?? null,
+    desktopRunning: observation.desktopRunning ?? null,
+    mcpReachable: observation.mcpReachable,
+    providerChatBound: observation.providerChatBound ?? null,
+    localEngineeringServiceAvailable: observation.localEngineeringServiceAvailable ?? null,
+  };
+  return {
+    ...dimension("PROVEN", observation.mcpReachable ? "RESTRICTED" : "DISCONNECTED", source),
+    details,
+  };
 }
 
 /**
@@ -158,6 +185,7 @@ function runtimeDimension(): EngineeringContextDimension<EngineeringContextRunti
  */
 export async function projectEngineeringContextMatrix(
   provider: LocalArtifactSemanticProvider,
+  options: { readonly runtime?: EngineeringContextRuntimeObservation } = {},
 ): Promise<EngineeringContextMatrix> {
   const snapshot = await observeReadonlyGit({ rootPath: provider.repositoryRoot, comparisonRef: "HEAD" }).catch(() => null);
   const [goal, gap] = await Promise.all([provider.goalState(), provider.implementationGap()]);
@@ -169,7 +197,7 @@ export async function projectEngineeringContextMatrix(
     engineeringVisibility: visibilityDimension(snapshot, facts),
     evidenceSummary: evidenceDimension(snapshot, facts, goal, gap),
     authoritySummary: authorityDimension(),
-    runtimeCapability: runtimeDimension(),
+    runtimeCapability: runtimeDimension(options.runtime, facts),
     environmentBinding: environmentDimension(facts),
   });
 }
