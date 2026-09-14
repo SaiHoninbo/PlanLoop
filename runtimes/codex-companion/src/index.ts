@@ -5,6 +5,7 @@ export * from "./executionBinding.js";
 export * from "./cloudAuthority.js";
 export * from "./isolatedWorkspace.js";
 export * from "./managedExecutionWorkspace.js";
+export * from "./managedExecutionIngress.js";
 export * from "./fastPath.js";
 export * from "./terminalReleaseLoop.js";
 export * from "./authoritativeWorkContext.js";

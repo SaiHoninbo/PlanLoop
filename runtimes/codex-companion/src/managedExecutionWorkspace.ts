@@ -7,6 +7,8 @@ export interface ManagedExecutionRunBinding {
   goalVersionId: string;
   repositoryBindingId: string;
   expectedBranch: string;
+  /** Required by write-capable ingress; names the Goal-owned branch. */
+  branchRef?: string;
   execution: CodexExecutionBindingInput;
 }
 
@@ -70,6 +72,8 @@ function assertRunBinding(input: ManagedExecutionRunBinding): void {
   nonEmpty(input.goalVersionId, "goalVersionId");
   nonEmpty(input.repositoryBindingId, "repositoryBindingId");
   nonEmpty(input.expectedBranch, "expectedBranch");
+  if (input.branchRef !== undefined) nonEmpty(input.branchRef, "branchRef");
+  if (input.branchRef !== undefined && input.branchRef !== input.expectedBranch) throw new Error("MANAGED_BINDING_MISMATCH: Goal branchRef must match the admitted worktree branch.");
   if (!input.execution || typeof input.execution !== "object") throw new Error("MANAGED_BINDING_REQUIRED: execution binding is missing.");
   if (input.execution.goalVersionId !== input.goalVersionId) throw new Error("MANAGED_BINDING_MISMATCH: Goal identity does not match the execution binding.");
   if (input.execution.repositoryBindingId !== input.repositoryBindingId) throw new Error("MANAGED_BINDING_MISMATCH: repository identity does not match the execution binding.");
@@ -82,6 +86,10 @@ function assertWorkspaceIdentity(workspace: IsolatedWorkspace, expectedHead: str
   nonEmpty(workspace.baselineHead, "workspace.baselineHead");
   if (workspace.baselineHead !== expectedHead) throw new Error("ISOLATED_WORKSPACE_BASELINE_STALE: admitted workspace baseline HEAD does not match the execution baseline.");
   if (resolve(workspace.path) === resolve(workspace.canonicalPath)) throw new Error("ISOLATED_WORKSPACE_REQUIRED: canonical repository cannot be an execution workspace.");
+}
+
+function assertNamedWorkspace(workspace: IsolatedWorkspace, branchRef: string): asserts workspace is IsolatedWorkspace & { branchRef: string } {
+  if (workspace.branchRef !== branchRef) throw new Error("GOAL_BRANCH_BINDING_MISMATCH: named workspace branchRef does not match the admitted Goal branch.");
 }
 
 function assertAuthorityReadback(readback: ManagedExecutionAuthorityReadback, binding: CodexExecutionBinding, workspace: IsolatedWorkspace, expectedBranch: string): asserts readback is ManagedExecutionAuthorityReadback & { custody: { lease: AuthorityLeaseSnapshot } } {
@@ -149,9 +157,15 @@ export class ManagedExecutionWorkspaceLifecycle {
     let disposalFailure: unknown;
     try {
       const expectedHead = bindingInput.execution.expectedHead;
-      workspace = await this.options.provider.create(expectedHead);
+      if (bindingInput.branchRef !== undefined) {
+        if (typeof this.options.provider.createNamed !== "function") throw new Error("GOAL_BRANCH_REQUIRED: managed write ingress requires a named Goal branch provider.");
+        workspace = await this.options.provider.createNamed(expectedHead, bindingInput.branchRef);
+      } else {
+        workspace = await this.options.provider.create(expectedHead);
+      }
       this.workspace = workspace;
       assertWorkspaceIdentity(workspace, expectedHead);
+      if (bindingInput.branchRef !== undefined) assertNamedWorkspace(workspace, bindingInput.branchRef);
       // The provider has returned a validated non-canonical workspace. It is
       // safe to dispose this fresh fixture on a pre-callback admission error;
       // later execution/custody failures explicitly revoke this flag.

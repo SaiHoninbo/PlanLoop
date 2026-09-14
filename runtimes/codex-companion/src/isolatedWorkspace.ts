@@ -23,6 +23,8 @@ export interface NamedWorkspaceRetirementProof {
 
 export interface IsolatedWorkspaceProvider {
   create(expectedHead: string): Promise<IsolatedWorkspace>;
+  /** Write-capable managed ingress must use a Goal-owned named branch. */
+  createNamed?(expectedHead: string, branchRef: string): Promise<IsolatedWorkspace & { branchRef: string }>;
   readHead(workspacePath: string): Promise<string>;
   readChangedPaths(workspacePath: string): Promise<readonly string[]>;
   dispose(workspace: IsolatedWorkspace): Promise<void>;
