@@ -264,6 +264,57 @@ find_cloudflared_bin() {
   exit 1
 }
 
+# The 8787 lane is a persistent, repo-local runtime. npm's file: dependency
+# is normally represented by a symlink, so a symlink created while building a
+# disposable worktree can outlive that worktree and leave launchd restarting a
+# server that can never resolve @planloop/shared-contracts. Keep this guard at
+# the startup owner and bind it to the durable source package, not to a path
+# prefix such as /private/tmp.
+ensure_persistent_shared_contracts_dependency() {
+  local dependency_link="$ROOT_DIR/node_modules/@planloop/shared-contracts"
+  local repo_root durable_source durable_target resolved_target
+
+  repo_root="$(cd "$ROOT_DIR/../.." && pwd -P)"
+  durable_source="$repo_root/packages/shared-contracts"
+
+  if [[ ! -d "$durable_source" || -L "$durable_source" ]]; then
+    echo "Persistent 8787 runtime requires the durable Shared Contracts source: $durable_source" >&2
+    echo "The stable repo-local dependency is missing or is itself a symlink; refusing to guess another worktree." >&2
+    return 1
+  fi
+  durable_target="$(realpath "$durable_source" 2>/dev/null || true)"
+  if [[ -z "$durable_target" || "$durable_target" != "$durable_source" ||
+        ! -f "$durable_target/package.json" || ! -f "$durable_target/dist/index.js" ]]; then
+    echo "Persistent 8787 runtime Shared Contracts source is incomplete or not durably rooted: $durable_source" >&2
+    return 1
+  fi
+
+  if [[ -L "$dependency_link" ]]; then
+    resolved_target="$(realpath "$dependency_link" 2>/dev/null || true)"
+    if [[ "$resolved_target" == "$durable_target" ]]; then
+      return 0
+    fi
+
+    echo "Repairing stale 8787 Shared Contracts link: $dependency_link" >&2
+    echo "  observed target: ${resolved_target:-MISSING}" >&2
+    rm -f "$dependency_link"
+  elif [[ -e "$dependency_link" ]]; then
+    echo "Persistent 8787 Shared Contracts dependency must be a symlink to the durable repo-local source: $dependency_link" >&2
+    echo "A regular file or directory is not replaced automatically; refusing to overwrite it." >&2
+    return 1
+  else
+    echo "Materializing missing 8787 Shared Contracts link: $dependency_link" >&2
+  fi
+
+  mkdir -p "$(dirname "$dependency_link")"
+  ln -s "$durable_target" "$dependency_link"
+  resolved_target="$(realpath "$dependency_link" 2>/dev/null || true)"
+  if [[ "$resolved_target" != "$durable_target" ]]; then
+    echo "Persistent 8787 Shared Contracts link verification failed." >&2
+    return 1
+  fi
+}
+
 launchctl_remove_quiet() {
   launchctl remove "$1" >/dev/null 2>&1 || true
 }
