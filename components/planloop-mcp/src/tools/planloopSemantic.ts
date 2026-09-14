@@ -7,6 +7,7 @@ import {
   LocalArtifactSemanticProvider,
   type EvidenceState,
 } from "../semantic/localArtifactSemanticProvider.js";
+import { projectEngineeringContextMatrix } from "../semantic/engineeringContextMatrixProjection.js";
 import { PM_INTERACTIVE_SURFACE_URI } from "../apps/pmInteractiveSurface.js";
 
 const emptyInputSchema = z.object({
@@ -244,7 +245,10 @@ export function registerPlanloopSemanticTools(server: McpServer, context: Policy
           warnings: [{ code: "cloud_pm_context_nested", message: "Cloud PM bootstrap is authoritative only inside the nested cloud_pm_context field; the MCP tool remains readonly and non-authoritative for execution." }],
         });
       }
-      return invoke(context, "planloop_context_get", repository_alias, provider => provider.context());
+      return invoke(context, "planloop_context_get", repository_alias, async provider => ({
+        ...(await provider.context()),
+        engineering_context_matrix: await projectEngineeringContextMatrix(provider),
+      }));
     },
   );
 
