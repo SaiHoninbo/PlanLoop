@@ -109,10 +109,13 @@ function correlatedGoalReadback(
   bootstrap: EngineeringIntentBootstrapContext,
   workspaceId: string,
   readback: AuthoritativeGoalRepoBindingReadback | undefined,
+  authority?: PolicyContext["authority"],
 ): AuthoritativeGoalRepoBindingReadback | undefined {
   if (!readback || readback.authority !== "CLOUD_AUTHORITATIVE" || readback.source !== "cloud_control_plane") return undefined;
   if (!bootstrap || !bootstrap.goal || bootstrap.goal.authority !== "CLOUD_AUTHORITATIVE" || typeof bootstrap.goal.id !== "string" || bootstrap.goal.id.length === 0) return undefined;
   if (readback.binding.workspaceId !== workspaceId || readback.goal.goalId !== bootstrap.goal.id) return undefined;
+  if (readback.goal.workspaceId !== workspaceId || readback.binding.goalId !== readback.goal.goalId || readback.binding.goalVersionId !== readback.goalVersion.goalVersionId) return undefined;
+  if (authority && (readback.binding.workspaceId !== authority.workspaceId || readback.binding.repositoryId !== authority.repositoryId || readback.binding.sessionId !== authority.sessionId || (typeof authority.authorityRevision === "number" && readback.binding.authorityRevision !== authority.authorityRevision))) return undefined;
   return readback;
 }
 
@@ -356,6 +359,7 @@ export function registerPlanloopSemanticTools(server: McpServer, context: Policy
             context.authoritativePmBootstrap,
             workspace_id,
             context.authoritativeGoalReadback,
+            context.authority,
           );
           // `null` is an intentional suppression sentinel: an uncorrelated
           // request must not fall back to an ambient Goal readback through a
@@ -394,6 +398,14 @@ export function registerPlanloopSemanticTools(server: McpServer, context: Policy
             runtime: { mcpReachable: true, localEngineeringServiceAvailable: true },
             ...(continuation ? { continuation } : {}),
             evidenceApplicability,
+            // Only the explicitly correlated PM request may consume a Goal /
+            // repository binding readback. The projection remains readonly
+            // and conservative without a bound-worktree attestation.
+            goalWorktreeBinding: {
+              readback: correlatedReadback ?? null,
+              repositoryId: context.authority?.repositoryId ?? null,
+              provenance: "COMPOSED",
+            },
           });
           const delivery = projectEngineeringGoalStateDelivery(matrix);
           const bounded = boundedData(provider, { engineering_context_matrix: matrix, engineering_goal_state_delivery: delivery });

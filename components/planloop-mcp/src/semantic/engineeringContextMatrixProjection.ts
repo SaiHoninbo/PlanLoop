@@ -1,6 +1,12 @@
 import {
   buildEngineeringContextMatrix,
   engineeringEvidenceApplicabilityDigest,
+  projectGoalWorktreeBinding,
+  type AuthoritativeGoalRepoBindingReadback,
+  type GoalWorktreeBindingProjection,
+  type GoalWorktreeBindingFreshness,
+  type GoalWorktreeBindingProvenance,
+  type WorktreeIdentityProjection,
   type EngineeringEvidenceApplicabilityResult,
   type EngineeringContextAuthoritySummary,
   type EngineeringContextDimension,
@@ -49,6 +55,17 @@ export interface EngineeringContextEvidenceApplicabilityObservation {
   readonly observedAt?: string | null;
 }
 
+/** Request-scoped, independently correlated Goal/repository/worktree evidence. */
+export interface EngineeringContextGoalWorktreeBindingObservation {
+  readonly readback?: AuthoritativeGoalRepoBindingReadback | null;
+  /** Repository identity supplied by the already-authorized request context. */
+  readonly repositoryId?: string | null;
+  /** Independent attestation of the Goal-bound worktree identity, when present. */
+  readonly boundWorktreeIdentity?: WorktreeIdentityProjection | null;
+  readonly freshness?: GoalWorktreeBindingFreshness;
+  readonly provenance?: GoalWorktreeBindingProvenance;
+}
+
 function scalar(result: CommandProjection): string | null {
   if (!result.semanticOutputUsable) return null;
   const value = result.stdout.toString("utf8").trim();
@@ -65,6 +82,17 @@ function safeBranch(result: CommandProjection | undefined): string | null {
   const value = result ? scalar(result) : null;
   if (!value || value.startsWith("/") || value.startsWith("\\") || /^[A-Za-z]:/u.test(value)) return null;
   return /^[A-Za-z0-9._/-]{1,256}$/u.test(value) ? value : null;
+}
+
+function safeHeadValue(value: unknown): string | null {
+  return typeof value === "string" && /^[0-9a-f]{40}$/u.test(value.trim()) ? value.trim().toLowerCase() : null;
+}
+
+function safeBranchValue(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.startsWith("/") || trimmed.startsWith("\\") || /^[A-Za-z]:/u.test(trimmed)) return null;
+  return /^[A-Za-z0-9._/-]{1,256}$/u.test(trimmed) ? trimmed : null;
 }
 
 function safeToken(value: unknown): string | undefined {
@@ -256,7 +284,69 @@ function runtimeDimension(
   };
 }
 
-function repositoryRealityDimension(snapshot: ReadonlyGitSnapshot | null, facts: ReturnType<typeof gitFacts>): EngineeringContextRepositoryReality {
+function mapGoalWorktreeBindingStatus(projection: GoalWorktreeBindingProjection): EngineeringContextRepositoryReality["goalWorktreeBinding"] {
+  if (projection.status === "PROVEN") return "PROVEN";
+  if (projection.status === "PARTIAL") return "PARTIAL";
+  return "NOT_PROVEN";
+}
+
+function goalWorktreeBindingProjection(
+  snapshot: ReadonlyGitSnapshot | null,
+  facts: ReturnType<typeof gitFacts>,
+  goal: Awaited<ReturnType<LocalArtifactSemanticProvider["goalState"]>>,
+  observation: EngineeringContextGoalWorktreeBindingObservation | null | undefined,
+): GoalWorktreeBindingProjection | null {
+  if (observation === undefined) return null;
+  if (observation === null) {
+    return projectGoalWorktreeBinding({ observedWorktreeIdentity: snapshot?.worktreeIdentity ?? { status: "NOT_PROVEN", pathDigest: null, device: null, inode: null }, freshness: "NOT_PROVEN", provenance: "COMPOSED" });
+  }
+  const readback = observation.readback ?? null;
+  const localReadback = goal.authoritative_readback;
+  const observedWorktreeIdentity = snapshot?.worktreeIdentity ?? { status: "NOT_PROVEN" as const, pathDigest: null, device: null, inode: null };
+  if (!readback || goal.state !== "PROVEN" || !localReadback || readback.authority !== "CLOUD_AUTHORITATIVE" || readback.source !== "cloud_control_plane") {
+    return projectGoalWorktreeBinding({ observedWorktreeIdentity, freshness: "NOT_PROVEN", provenance: observation.provenance ?? "COMPOSED" });
+  }
+
+  const goalId = safeToken(readback.goal.goalId) ?? null;
+  const localGoalId = safeToken(localReadback.goal_id) ?? null;
+  const goalVersionId = safeToken(readback.goalVersion.goalVersionId) ?? null;
+  const localGoalVersionId = safeToken(localReadback.goal_version_id) ?? null;
+  const bindingId = safeToken(readback.binding.bindingId) ?? null;
+  const localBindingId = safeToken(localReadback.binding_id) ?? null;
+  const repositoryId = safeToken(readback.binding.repositoryId) ?? null;
+  const localRepositoryId = safeToken(localReadback.repository_id) ?? null;
+  const requestedRepositoryId = safeToken(observation.repositoryId) ?? null;
+  const boundGoalId = safeToken(readback.binding.goalId) ?? null;
+  const boundRepositoryId = safeToken(readback.binding.repositoryId) ?? null;
+  const branch = facts.branch;
+  const boundBranch = safeBranchValue(readback.binding.branch);
+  const inheritedHead = safeHeadValue(readback.binding.inheritedHead);
+  const branchMatches = branch !== null && boundBranch !== null && branch === boundBranch;
+  const headMatches = facts.head !== null && inheritedHead !== null && facts.head.toLowerCase() === inheritedHead;
+  const identityMatches = goalId !== null && localGoalId !== null && goalId === localGoalId
+    && goalVersionId !== null && localGoalVersionId !== null && goalVersionId === localGoalVersionId
+    && bindingId !== null && bindingId === localBindingId && repositoryId !== null && repositoryId === localRepositoryId && requestedRepositoryId !== null
+    && repositoryId === requestedRepositoryId && boundGoalId === goalId && boundRepositoryId === requestedRepositoryId;
+  const freshObservation = Boolean(snapshot && facts.fresh && snapshot.observationCoherence === "COHERENT" && observedWorktreeIdentity.status === "PROVEN" && branchMatches && headMatches);
+  return projectGoalWorktreeBinding({
+    goalId,
+    repositoryId,
+    bindingId,
+    boundGoalId: identityMatches ? boundGoalId : null,
+    boundRepositoryId: identityMatches ? boundRepositoryId : null,
+    boundWorktreeIdentity: freshObservation ? observation.boundWorktreeIdentity ?? null : null,
+    observedWorktreeIdentity,
+    freshness: freshObservation && identityMatches ? (observation.freshness ?? "FRESH") : "NOT_PROVEN",
+    provenance: observation.provenance ?? "COMPOSED",
+  });
+}
+
+function repositoryRealityDimension(
+  snapshot: ReadonlyGitSnapshot | null,
+  facts: ReturnType<typeof gitFacts>,
+  goal: Awaited<ReturnType<LocalArtifactSemanticProvider["goalState"]>>,
+  bindingObservation: EngineeringContextGoalWorktreeBindingObservation | null | undefined,
+): EngineeringContextRepositoryReality {
   if (!snapshot) {
     return { observationCoherence: "NOT_PROVEN", worktreeIdentity: "NOT_PROVEN", goalWorktreeBinding: "NOT_PROVEN" };
   }
@@ -272,10 +362,8 @@ function repositoryRealityDimension(snapshot: ReadonlyGitSnapshot | null, facts:
       ? "PARTIAL"
       : "NOT_PROVEN";
 
-  // A local Git observation cannot establish an authoritative Goal↔worktree
-  // correlation. That evidence must come from an independently validated
-  // Goal binding readback, which is intentionally not consumed here.
-  return { observationCoherence, worktreeIdentity, goalWorktreeBinding: "NOT_PROVEN" };
+  const binding = goalWorktreeBindingProjection(snapshot, facts, goal, bindingObservation);
+  return { observationCoherence, worktreeIdentity, goalWorktreeBinding: binding ? mapGoalWorktreeBindingStatus(binding) : "NOT_PROVEN" };
 }
 
 /**
@@ -290,6 +378,8 @@ export async function projectEngineeringContextMatrix(
     readonly continuation?: EngineeringContextContinuationObservation;
     /** undefined = local-only; null = explicit non-consuming readback failure. */
     readonly evidenceApplicability?: EngineeringContextEvidenceApplicabilityObservation | null;
+    /** undefined = local-only; null = explicit uncorrelated binding failure. */
+    readonly goalWorktreeBinding?: EngineeringContextGoalWorktreeBindingObservation | null;
   } = {},
 ): Promise<EngineeringContextMatrix> {
   const snapshot = await observeReadonlyGit({ rootPath: provider.repositoryRoot, comparisonRef: "HEAD" }).catch(() => null);
@@ -304,7 +394,7 @@ export async function projectEngineeringContextMatrix(
     authoritySummary: authorityDimension(),
     runtimeCapability: runtimeDimension(options.runtime, facts),
     environmentBinding: environmentDimension(facts),
-    repositoryReality: repositoryRealityDimension(snapshot, facts),
+    repositoryReality: repositoryRealityDimension(snapshot, facts, goal, options.goalWorktreeBinding),
     ...(options.continuation ? { existingContinuationResult: options.continuation } : {}),
   });
 }
