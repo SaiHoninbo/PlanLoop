@@ -324,7 +324,13 @@ export async function issueReadonlyCapability(
   };
 }
 
-export async function exchangeCloudflareAccessAssertion(
+/**
+ * Resolve an endpoint-bound human identity into the existing short-lived
+ * readonly capability. This accepts an already validated Cloud identity;
+ * callers own authentication while this helper owns endpoint/device/session,
+ * repository, Goal, and capability authority checks.
+ */
+export async function exchangeValidatedHumanIdentityForCapability(
   human: ValidatedCloudIdentity,
   endpointIdentity: string,
   devices: DeviceReadStore & { findEndpointRegistrationsByIdentity(endpointIdentity: string): Promise<readonly DeviceEndpointRegistrationRecord[]> },
@@ -434,6 +440,29 @@ export async function exchangeCloudflareAccessAssertion(
     capabilityToken: issued.token,
     expiresAt: issued.expiresAt,
   };
+}
+
+/** Backwards-compatible Cloudflare assertion exchange entry point. */
+export async function exchangeCloudflareAccessAssertion(
+  human: ValidatedCloudIdentity,
+  endpointIdentity: string,
+  devices: DeviceReadStore & { findEndpointRegistrationsByIdentity(endpointIdentity: string): Promise<readonly DeviceEndpointRegistrationRecord[]> },
+  store: ControlPlaneStore,
+  resolveMembership: (workspaceId: string) => Promise<{ membershipActive: boolean; membershipId?: string | null }>,
+  now = Date.now(),
+  repositoryAlias?: string,
+  resolveRepositoryAlias?: ResolveDeclaredRepositoryAlias,
+): Promise<ControlAccessExchangeResult> {
+  return exchangeValidatedHumanIdentityForCapability(
+    human,
+    endpointIdentity,
+    devices,
+    store,
+    resolveMembership,
+    now,
+    repositoryAlias,
+    resolveRepositoryAlias,
+  );
 }
 
 export async function introspectReadonlyCapability(

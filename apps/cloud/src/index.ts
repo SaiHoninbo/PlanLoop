@@ -19,3 +19,4 @@ export * from "./stores/prismaProviderCandidateStore.js";
 export * from "./managedExecutionAuthority.js";
 export * from "./vcltService.js";
 export * from "./engineeringIntentService.js";
+export * from "./pluginHumanBearerExchangeService.js";

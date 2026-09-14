@@ -33,6 +33,7 @@ import {
   setActiveGoal,
   type ControlPlaneStore,
 } from "./controlPlaneService.js";
+import { exchangeValidatedPluginHumanIdentity } from "./pluginHumanBearerExchangeService.js";
 import { batchDeleteProjectCards, createProject, createProjectCard, listProjectCards, listProjects } from "./projectsService.js";
 import { getGoalVclt } from "./vcltService.js";
 import { appendEngineeringIntentRevision, createEngineeringIntent, linkEngineeringIntentGoal, projectPmBootstrap, readEngineeringIntent, recordEngineeringProposalDecision } from "./engineeringIntentService.js";
@@ -936,6 +937,50 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       return reply.code(201).send(result);
     } catch (error) {
       const domain = asCloudError(error, "CONTROL_ACCESS_EXCHANGE_REJECTED", 403);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  /**
+   * Plugin-facing exchange: an approved external OIDC human bearer is
+   * authenticated by Cloud, then enters the same endpoint/device/lease,
+   * membership, session, repository, Goal, and short-lived capability path as
+   * the legacy Cloudflare transport. Cloudflare assertions are intentionally
+   * not accepted on this route.
+   */
+  app.post("/v1/plugin-access/exchange", async (request, reply) => {
+    try {
+      reply.header("cache-control", "no-store");
+      if (!dependencies.controlPlaneStore) throw new CloudDomainError("RUNTIME_NOT_READY", "control-plane persistence is not configured", 503);
+      let body;
+      try {
+        body = parseControlAccessExchangeRequest(request.body);
+      } catch {
+        throw new CloudDomainError("INVALID_CONTROL_ACCESS_EXCHANGE_REQUEST", "plugin access exchange request is invalid", 400);
+      }
+      if (!body.repositoryAlias) {
+        throw new CloudDomainError("REPOSITORY_SELECTION_REQUIRED", "an explicit repository alias is required", 403);
+      }
+      const identity = await validateHumanBearer(request, dependencies);
+      const result = await exchangeValidatedPluginHumanIdentity(
+        identity,
+        { endpointIdentity: body.endpointIdentity, repositoryAlias: body.repositoryAlias },
+        {
+          deviceStore: dependencies.deviceStore,
+          controlPlaneStore: dependencies.controlPlaneStore,
+          resolveMembership: async (validatedIdentity, workspaceId) => {
+            const membership = await dependencies.resolveMembership(validatedIdentity, workspaceId);
+            return { membershipActive: membership.membershipActive, membershipId: membership.membershipId };
+          },
+          resolveRepositoryAlias: async ({ workspaceId, membershipId, deviceId, alias }) => {
+            if (!dependencies.repoLocalAuthorityPrisma) throw new CloudDomainError("REPOSITORY_SELECTION_UNAVAILABLE", "repository selection is unavailable", 503);
+            return resolveDeclaredRepositoryAlias(dependencies.repoLocalAuthorityPrisma, { workspaceId, membershipId, deviceId, alias });
+          },
+        },
+      );
+      return reply.code(201).send(result);
+    } catch (error) {
+      const domain = asCloudError(error, "PLUGIN_AUTH_EXCHANGE_REJECTED", 403);
       return reply.code(domain.httpStatus).send({ error: domain.code });
     }
   });

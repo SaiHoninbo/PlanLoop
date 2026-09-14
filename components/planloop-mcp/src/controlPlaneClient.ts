@@ -25,11 +25,27 @@ export type McpTraceContext = {
 
 export interface ControlPlaneClient {
   exchangeAccessAssertion(assertion: string, endpointIdentity: string, repositoryAlias?: string, traceContext?: McpTraceContext): Promise<ControlAccessExchangeResponse>;
+  /** Exchange an approved external OIDC bearer for a short-lived capability. */
+  exchangePluginHumanBearer?(bearer: string, endpointIdentity: string, repositoryAlias?: string, traceContext?: McpTraceContext): Promise<ControlAccessExchangeResponse>;
   exchangeDiscoveryAssertion(assertion: string, endpointIdentity: string, traceContext?: McpTraceContext): Promise<WorkspaceRepoDiscoveryExchange>;
   introspectCapability(token: string, traceContext?: McpTraceContext): Promise<ControlAuthoritySnapshot>;
   getAuthoritativeGoalRepoBindingReadback(token: string, sessionId: string, traceContext?: McpTraceContext): Promise<AuthoritativeGoalRepoBindingReadback>;
   getPmBootstrap?(token: string, intentId: string, workspaceId: string, traceContext?: McpTraceContext): Promise<EngineeringIntentBootstrapContext>;
   getPmBootstrapFromAccessAssertion?(assertion: string, intentId: string, workspaceId: string, traceContext?: McpTraceContext): Promise<EngineeringIntentBootstrapContext>;
+}
+
+/**
+ * Read only the bounded error code emitted by a Cloud route.  Response
+ * details are deliberately ignored; unknown values remain UNPARSEABLE so a
+ * remote service can never inject arbitrary text into traces or tool output.
+ */
+async function readSafeResponseErrorCode(response: Response, fallback: string): Promise<string> {
+  try {
+    const body = await response.json() as { error?: unknown };
+    return typeof body.error === "string" ? sanitizeTraceErrorCode(body.error) : fallback;
+  } catch {
+    return fallback;
+  }
 }
 
 export class HttpControlPlaneClient implements ControlPlaneClient {
@@ -116,6 +132,94 @@ export class HttpControlPlaneClient implements ControlPlaneClient {
       const unavailableError = new ControlledAuthorityError("CONTROL_PLANE_UNAVAILABLE", "Control authority is unavailable.", 503);
       traceContext?.channel.write({ request_id: traceContext.requestId, stage: "authority.exchange.result", http_status: null, error_code: unavailableError.code, elapsed_ms: Date.now() - startedAt });
       throw unavailableError;
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  async exchangePluginHumanBearer(bearer: string, endpointIdentity: string, repositoryAlias?: string, traceContext?: McpTraceContext): Promise<ControlAccessExchangeResponse> {
+    // Keep the adapter strict even when called without parsePluginHumanBearer;
+    // an arbitrary value must never be forwarded as an Authorization header.
+    if (
+      typeof bearer !== "string" || Buffer.byteLength(bearer, "utf8") > 8 * 1024 ||
+      !/^Bearer\s+[^\s]+$/u.test(bearer)
+    ) {
+      throw new ControlledAuthorityError("PLUGIN_HUMAN_BEARER_REQUIRED", "An approved external OIDC bearer is required.", 401);
+    }
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), this.timeoutMs);
+    const startedAt = Date.now();
+    let resultTraced = false;
+    traceContext?.channel.write({
+      request_id: traceContext.requestId,
+      stage: "authority.exchange.attempted",
+      attempted: true,
+    });
+    try {
+      const response = await this.fetchImpl(`${this.baseUrl}/v1/plugin-access/exchange`, {
+        method: "POST",
+        // The value is request-scoped and intentionally not copied to any
+        // trace payload. Cloud performs all identity, membership, device,
+        // session, repository, and Goal authorization checks.
+        headers: { authorization: bearer, "content-type": "application/json" },
+        body: JSON.stringify({ exchangeVersion: 1, endpointIdentity, ...(repositoryAlias ? { repositoryAlias } : {}) }),
+        signal: controller.signal,
+        redirect: "error",
+      });
+      if (!response.ok) {
+        const code = await readSafeResponseErrorCode(response, "PLUGIN_AUTH_EXCHANGE_REJECTED");
+        traceContext?.channel.write({
+          request_id: traceContext.requestId,
+          stage: "authority.exchange.result",
+          http_status: response.status,
+          error_code: code,
+          elapsed_ms: Date.now() - startedAt,
+        });
+        resultTraced = true;
+        const status = response.status >= 500 ? 503 : response.status === 401 ? 401 : response.status === 403 ? 403 : 400;
+        throw new ControlledAuthorityError(code, "Plugin human-bearer exchange was rejected by PlanLoop Cloud.", status);
+      }
+      let payload: unknown;
+      try { payload = await response.json(); }
+      catch { throw new ControlledAuthorityError("AUTHORITY_RESPONSE_INVALID", "Plugin human-bearer exchange response is invalid.", 503); }
+      try {
+        const parsed = parseControlAccessExchangeResponse(payload);
+        traceContext?.channel.write({
+          request_id: traceContext.requestId,
+          stage: "authority.exchange.result",
+          http_status: response.status,
+          error_code: null,
+          elapsed_ms: Date.now() - startedAt,
+        });
+        resultTraced = true;
+        return parsed;
+      } catch {
+        throw new ControlledAuthorityError("AUTHORITY_RESPONSE_INVALID", "Plugin human-bearer exchange response is invalid.", 503);
+      }
+    } catch (error) {
+      if (error instanceof ControlledAuthorityError) {
+        if (!resultTraced) {
+          traceContext?.channel.write({
+            request_id: traceContext.requestId,
+            stage: "authority.exchange.result",
+            http_status: null,
+            error_code: error.code,
+            elapsed_ms: Date.now() - startedAt,
+          });
+        }
+        throw error;
+      }
+      const unavailable = controller.signal.aborted
+        ? new ControlledAuthorityError("CONTROL_PLANE_TIMEOUT", "Plugin human-bearer exchange timed out.", 503)
+        : new ControlledAuthorityError("CONTROL_PLANE_UNAVAILABLE", "Control authority is unavailable.", 503);
+      traceContext?.channel.write({
+        request_id: traceContext.requestId,
+        stage: "authority.exchange.result",
+        http_status: null,
+        error_code: unavailable.code,
+        elapsed_ms: Date.now() - startedAt,
+      });
+      throw unavailable;
     } finally {
       clearTimeout(timeout);
     }

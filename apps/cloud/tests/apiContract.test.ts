@@ -349,6 +349,32 @@ describe("Cloud HTTP contract", () => {
     await server.close();
   });
 
+  it("keeps the Plugin exchange on the external human-bearer boundary", async () => {
+    const server = buildCloudApp({
+      providerStore: new InMemoryProviderCandidateStore([]),
+      deviceStore: new InMemoryDeviceStore(),
+      controlPlaneStore: new InMemoryControlPlaneStore(),
+      resolveMembership: async () => ({ membershipActive: true, role: "workspace_owner" }),
+    });
+    const missingBearer = await server.inject({
+      method: "POST",
+      url: "/v1/plugin-access/exchange",
+      payload: { exchangeVersion: 1, endpointIdentity: "endpoint_identity_123456", repositoryAlias: "planloop" },
+    });
+    expect(missingBearer.statusCode).toBe(401);
+    expect(missingBearer.json()).toEqual({ error: "MISSING_BEARER_TOKEN" });
+
+    const cloudflareOnly = await server.inject({
+      method: "POST",
+      url: "/v1/plugin-access/exchange",
+      headers: { "cf-access-jwt-assertion": "header.payload.signature" },
+      payload: { exchangeVersion: 1, endpointIdentity: "endpoint_identity_123456", repositoryAlias: "planloop" },
+    });
+    expect(cloudflareOnly.statusCode).toBe(401);
+    expect(cloudflareOnly.json()).toEqual({ error: "MISSING_BEARER_TOKEN" });
+    await server.close();
+  });
+
   it("keeps health liveness separate from readiness", async () => {
     const server = app();
 

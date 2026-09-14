@@ -82,6 +82,11 @@ import {
   buildCloudflareWwwAuthenticate,
   cloudflareAccessAssertionMatches,
 } from "./cloudflareAccessAuth.js";
+import {
+  buildPluginResourceMetadata,
+  buildPluginWwwAuthenticate,
+  parsePluginHumanBearer,
+} from "./pluginAuth.js";
 
 const LOCALHOST_CONSOLE_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
 const REPOSITORY_ALIAS_HEADER = "x-planloop-repository-alias";
@@ -779,7 +784,15 @@ export function createReadonlyApp(
     res.json(buildHealthPayload(policyContext, statusToolSurface));
   });
 
-  if (config.cloudflareAccessAuth) {
+  if (config.pluginMcpOAuth) {
+    const metadata = buildPluginResourceMetadata(config.pluginMcpOAuth, config.mcpPath);
+    app.get("/.well-known/oauth-protected-resource", (_req: Request, res: Response) => {
+      res.json(metadata);
+    });
+    app.get("/.well-known/oauth-protected-resource/mcp", (_req: Request, res: Response) => {
+      res.json(metadata);
+    });
+  } else if (config.cloudflareAccessAuth) {
     const metadata = buildCloudflareResourceMetadata(config.cloudflareAccessAuth, config.mcpPath);
     app.get("/.well-known/oauth-protected-resource", (_req: Request, res: Response) => {
       res.json(metadata);
@@ -949,7 +962,68 @@ export function createReadonlyApp(
     });
 
     try {
-      if (config.accessExchangeMode) {
+      if (config.pluginMcpOAuth) {
+        if (!controlPlaneClient) {
+          throw new ControlledAuthorityError("CONTROL_PLANE_UNAVAILABLE", "Control authority is unavailable.", 503);
+        }
+        if (pmBootstrapRequest) {
+          throw new ControlledAuthorityError("PM_BOOTSTRAP_UNAVAILABLE", "Plugin human-bearer mode does not grant PM bootstrap authority.", 503);
+        }
+        if (!config.endpointIdentity) {
+          throw new ControlledAuthorityError("CONTROL_PLANE_UNAVAILABLE", "Control authority is unavailable.", 503);
+        }
+        const exchangePluginHumanBearer = controlPlaneClient.exchangePluginHumanBearer;
+        if (typeof exchangePluginHumanBearer !== "function") {
+          throw new ControlledAuthorityError("PLUGIN_AUTH_EXCHANGE_UNAVAILABLE", "Plugin human-bearer exchange is unavailable.", 503);
+        }
+        const bearer = parsePluginHumanBearer(req.headers);
+        const repositoryAlias = resolveTransportRepositoryAlias(req.body, req.headers[REPOSITORY_ALIAS_HEADER]);
+        if (repositoryAlias === undefined) {
+          throw new ControlledAuthorityError("REPOSITORY_SELECTION_REQUIRED", "An explicit repository_alias is required for Plugin filesystem calls.", 403);
+        }
+        const exchange = await exchangePluginHumanBearer.call(
+          controlPlaneClient,
+          bearer,
+          config.endpointIdentity,
+          repositoryAlias,
+          traceContext,
+        );
+        const authority = await controlPlaneClient.introspectCapability(exchange.capabilityToken, traceContext);
+        try {
+          requestPolicyContext = await createControlledPolicyContext(config, authority, policyContext.searchEngine);
+          requestPolicyContext = { ...requestPolicyContext, capabilityToken: exchange.capabilityToken };
+          requestPolicyContext = await attachAuthoritativeGoalReadback(
+            requestPolicyContext,
+            controlPlaneClient,
+            exchange.capabilityToken,
+            authority,
+            toolCallTrace.toolName,
+            traceContext,
+          );
+          traceChannel.write({
+            request_id: requestId,
+            stage: "controlled.policy.created",
+            policy_created: true,
+            mapping_count: requestPolicyContext.roots.length,
+            unique_mapping: requestPolicyContext.roots.length === 1,
+            authority_fields_complete: Boolean(
+              authority.sessionId && authority.workspaceId && authority.deviceId && authority.repositoryId &&
+              authority.canonicalAlias && authority.canonicalRepoPathHash && authority.locationRevision > 0 &&
+              authority.registryRevision > 0 && authority.activeGoalRef && authority.expiresAt,
+            ),
+          });
+        } catch (error) {
+          traceChannel.write({
+            request_id: requestId,
+            stage: "controlled.policy.created",
+            policy_created: false,
+            mapping_count: 0,
+            unique_mapping: false,
+            authority_fields_complete: false,
+          });
+          throw error;
+        }
+      } else if (config.accessExchangeMode) {
         if (!controlPlaneClient) {
           throw new ControlledAuthorityError("CONTROL_PLANE_UNAVAILABLE", "Control authority is unavailable.", 503);
         }
@@ -1151,6 +1225,9 @@ export function createReadonlyApp(
     } catch (error) {
       if (!res.headersSent) {
         if (error instanceof ControlledAuthorityError) {
+          if (config.pluginMcpOAuth && error.httpStatus === 401) {
+            res.setHeader("www-authenticate", buildPluginWwwAuthenticate(config.pluginMcpOAuth, config.mcpPath));
+          }
           res.status(error.httpStatus).json({ error: error.code });
         } else if (error instanceof PolicyError) {
           const status = error.code === "CAPABILITY_EXPIRED" ? 401
@@ -1235,7 +1312,7 @@ export function assertPublicRuntimeAdmission(config: AppConfig): void {
     config.roots[0]?.alias === "planloop" &&
     config.rootLabel === "PLANLOOP" &&
     bootstrapIsCanonical;
-  const admitted = config.accessExchangeMode &&
+  const admitted = (config.accessExchangeMode || Boolean(config.pluginMcpOAuth)) &&
     config.controlledMode &&
     Boolean(config.deviceRepoMappingsFile) &&
     Boolean(config.localRootApprovalsFile) &&
