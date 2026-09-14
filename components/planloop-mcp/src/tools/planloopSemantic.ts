@@ -1,7 +1,8 @@
 import * as z from "zod";
+import { createHash } from "node:crypto";
 import path from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import type { AuthoritativeGoalRepoBindingReadback, EngineeringIntentBootstrapContext } from "@planloop/shared-contracts";
+import { engineeringEvidenceApplicabilityDigest, type AuthoritativeGoalRepoBindingReadback, type EngineeringEvidenceApplicabilityResult, type EngineeringIntentBootstrapContext } from "@planloop/shared-contracts";
 import type { ControlPlaneClient, McpTraceContext } from "../controlPlaneClient.js";
 import type { PolicyContext, RootPolicyContext } from "../policy.js";
 import { PolicyError, requireRepositoryAlias } from "../policy.js";
@@ -9,7 +10,7 @@ import {
   LocalArtifactSemanticProvider,
   type EvidenceState,
 } from "../semantic/localArtifactSemanticProvider.js";
-import { projectEngineeringContextMatrix, type EngineeringContextContinuationObservation } from "../semantic/engineeringContextMatrixProjection.js";
+import { projectEngineeringContextMatrix, type EngineeringContextContinuationObservation, type EngineeringContextEvidenceApplicabilityObservation } from "../semantic/engineeringContextMatrixProjection.js";
 import { PM_INTERACTIVE_SURFACE_URI } from "../apps/pmInteractiveSurface.js";
 
 const emptyInputSchema = z.object({
@@ -147,6 +148,49 @@ function continuationObservation(
       payloadDigest: readback.contentDigest,
     },
   };
+}
+
+/**
+ * Extract only the already-evaluated evidence applicability result from a
+ * request-correlated work-status readback. The full identity checks remain in
+ * continuationObservation; this helper additionally validates the evidence
+ * shape and both digests so payload content alone can never become
+ * applicability.
+ */
+function evidenceApplicabilityObservation(
+  readback: Record<string, unknown> | undefined,
+  continuation: EngineeringContextContinuationObservation | undefined,
+): EngineeringContextEvidenceApplicabilityObservation | undefined {
+  if (!readback || !continuation) return undefined;
+  if (typeof readback.observedAt !== "string" || !Number.isFinite(Date.parse(readback.observedAt))) return undefined;
+  if (typeof readback.contentDigest !== "string" || !/^[a-f0-9]{64}$/iu.test(readback.contentDigest)) return undefined;
+  const { contentDigest: readbackDigest, ...readbackWithoutDigest } = readback;
+  const expectedReadbackDigest = createHash("sha256").update(JSON.stringify(readbackWithoutDigest)).digest("hex");
+  if (expectedReadbackDigest !== readbackDigest.toLowerCase()) return undefined;
+  const evidence = readback.evidence;
+  if (!evidence || typeof evidence !== "object" || Array.isArray(evidence)) return undefined;
+  const value = evidence as Record<string, unknown>;
+  if (!( ["REUSABLE", "STALE", "INAPPLICABLE", "NOT_PROVEN"] as readonly unknown[]).includes(value.applicability)) return undefined;
+  if (!Array.isArray(value.reasons) || value.reasons.some(reason => typeof reason !== "string")) return undefined;
+  if (typeof value.contentDigest !== "string" || !/^[a-f0-9]{64}$/iu.test(value.contentDigest)) return undefined;
+  const result = {
+    applicability: value.applicability,
+    reasons: value.reasons,
+    contentDigest: value.contentDigest.toLowerCase(),
+  } as EngineeringEvidenceApplicabilityResult;
+  try {
+    if (engineeringEvidenceApplicabilityDigest(result) !== result.contentDigest) return undefined;
+  } catch {
+    return undefined;
+  }
+  const identity = readback.identity;
+  const identityRecord = identity && typeof identity === "object" && !Array.isArray(identity)
+    ? identity as Record<string, unknown>
+    : undefined;
+  const sourceRevision = identityRecord && typeof identityRecord.authorityRevision === "number" && Number.isInteger(identityRecord.authorityRevision) && identityRecord.authorityRevision > 0
+    ? identityRecord.authorityRevision
+    : null;
+  return { result, sourceRevision, observedAt: readback.observedAt };
 }
 
 function resolvePlanloopSemanticRoot(context: PolicyContext, alias: string | undefined): RootPolicyContext {
@@ -316,6 +360,11 @@ export function registerPlanloopSemanticTools(server: McpServer, context: Policy
           // default parameter.
           const provider = providerFor(context, root, correlatedReadback ?? null);
           let continuation: EngineeringContextContinuationObservation | undefined;
+          // Request-scoped calls must explicitly mark evidence as
+          // non-consumable until a fully correlated, digest-validated status
+          // readback is available. This prevents a correlated Goal readback
+          // from making local evidence appear reusable on fetch failure.
+          let evidenceApplicability: EngineeringContextEvidenceApplicabilityObservation | null = null;
           if (correlatedReadback && dependencies.controlPlaneClient?.getEngineeringWorkStatus && dependencies.capabilityToken && context.authority?.sessionId && context.authority.workspaceId === workspace_id) {
             try {
               const statusReadback = await dependencies.controlPlaneClient.getEngineeringWorkStatus(dependencies.capabilityToken, {
@@ -333,13 +382,16 @@ export function registerPlanloopSemanticTools(server: McpServer, context: Policy
                 statusReadback,
                 context.authority.repositoryId,
               );
+              evidenceApplicability = evidenceApplicabilityObservation(statusReadback, continuation) ?? null;
             } catch {
               continuation = undefined;
+              evidenceApplicability = null;
             }
           }
           const bounded = boundedData(provider, await projectEngineeringContextMatrix(provider, {
             runtime: { mcpReachable: true, localEngineeringServiceAvailable: true },
             ...(continuation ? { continuation } : {}),
+            evidenceApplicability,
           }));
           engineeringContextMatrix = bounded.data;
           matrixTruncated = bounded.truncated;

@@ -1,5 +1,7 @@
 import {
   buildEngineeringContextMatrix,
+  engineeringEvidenceApplicabilityDigest,
+  type EngineeringEvidenceApplicabilityResult,
   type EngineeringContextAuthoritySummary,
   type EngineeringContextDimension,
   type EngineeringContextEvidenceSummary,
@@ -34,6 +36,17 @@ export interface EngineeringContextRuntimeObservation {
 export interface EngineeringContextContinuationObservation {
   readonly state: EngineeringContextContinuationState;
   readonly provenance: EngineeringContextSourceProvenance;
+}
+
+/**
+ * A request-correlated, already validated work-status evidence result. The
+ * matrix only consumes this projection; it never treats the evidence result
+ * as execution or Goal authority.
+ */
+export interface EngineeringContextEvidenceApplicabilityObservation {
+  readonly result: Pick<EngineeringEvidenceApplicabilityResult, "applicability" | "reasons" | "contentDigest">;
+  readonly sourceRevision?: string | number | null;
+  readonly observedAt?: string | null;
 }
 
 function scalar(result: CommandProjection): string | null {
@@ -157,17 +170,33 @@ function authorityDimension(): EngineeringContextDimension<EngineeringContextAut
   }, null);
 }
 
+function validEvidenceApplicability(
+  observation: EngineeringContextEvidenceApplicabilityObservation,
+): boolean {
+  const result = observation.result;
+  if (!result || typeof result !== "object") return false;
+  if (!["REUSABLE", "STALE", "INAPPLICABLE", "NOT_PROVEN"].includes(result.applicability)) return false;
+  if (!Array.isArray(result.reasons) || result.reasons.some(reason => typeof reason !== "string")) return false;
+  if (typeof result.contentDigest !== "string" || !/^[a-f0-9]{64}$/iu.test(result.contentDigest)) return false;
+  try {
+    return engineeringEvidenceApplicabilityDigest(result as EngineeringEvidenceApplicabilityResult) === result.contentDigest.toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
 function evidenceDimension(
   snapshot: ReadonlyGitSnapshot | null,
   facts: ReturnType<typeof gitFacts>,
   goal: Awaited<ReturnType<LocalArtifactSemanticProvider["goalState"]>>,
   gap: Awaited<ReturnType<LocalArtifactSemanticProvider["implementationGap"]>>,
+  evidenceApplicability: EngineeringContextEvidenceApplicabilityObservation | null | undefined,
 ): EngineeringContextDimension<EngineeringContextEvidenceSummary> {
   const provenStages = gap.chain.filter(stage => stage.state === "PROVEN").length;
   const coverage: EngineeringContextEvidenceSummary["coverage"] = gap.chain.length > 0 && provenStages === gap.chain.length
     ? "COMPLETE"
     : provenStages > 0 ? "PARTIAL" : "NOT_PROVEN";
-  const value: EngineeringContextEvidenceSummary = {
+  const localValue: EngineeringContextEvidenceSummary = {
     provenance: goal.state === "PROVEN" ? "PROVEN" : facts.source ? "PARTIAL" : "NOT_PROVEN",
     freshness: facts.fresh ? "FRESH" : snapshot ? "NOT_PROVEN" : "NOT_PROVEN",
     coverage,
@@ -175,7 +204,35 @@ function evidenceDimension(
     verification: "NOT_PROVEN",
     runtimeExecution: "NOT_PROVEN",
   };
-  return dimension("PARTIAL", value, facts.source ?? (provenStages > 0 ? provenance(LOCAL_GAP_SOURCE, null) : null));
+  const localSource = facts.source ?? (provenStages > 0 ? provenance(LOCAL_GAP_SOURCE, null) : null);
+
+  // An omitted option is the legacy local-only projection. A null option is
+  // an explicit request-scoped readback failure/mismatch and must not fall
+  // back to local Goal state to manufacture applicability.
+  if (evidenceApplicability === undefined) return dimension("PARTIAL", localValue, localSource);
+  if (evidenceApplicability === null || !validEvidenceApplicability(evidenceApplicability)) {
+    return dimension("PARTIAL", {
+      ...localValue,
+      freshness: "NOT_PROVEN",
+      applicability: "NOT_PROVEN",
+    }, localSource);
+  }
+
+  const result = evidenceApplicability.result;
+  const evidenceSource = provenance(
+    "cloud_engineering_work_status_evidence",
+    evidenceApplicability.sourceRevision ?? null,
+    evidenceApplicability.observedAt ?? null,
+    result.contentDigest,
+  );
+  const reusable = result.applicability === "REUSABLE" && facts.fresh;
+  const stale = result.applicability === "STALE";
+  return dimension("PARTIAL", {
+    ...localValue,
+    provenance: reusable ? "PROVEN" : stale ? "PARTIAL" : localValue.provenance,
+    freshness: reusable ? "FRESH" : stale ? "STALE" : "NOT_PROVEN",
+    applicability: reusable ? "PROVEN" : "NOT_PROVEN",
+  }, evidenceSource);
 }
 
 function runtimeDimension(
@@ -228,7 +285,12 @@ function repositoryRealityDimension(snapshot: ReadonlyGitSnapshot | null, facts:
  */
 export async function projectEngineeringContextMatrix(
   provider: LocalArtifactSemanticProvider,
-  options: { readonly runtime?: EngineeringContextRuntimeObservation; readonly continuation?: EngineeringContextContinuationObservation } = {},
+  options: {
+    readonly runtime?: EngineeringContextRuntimeObservation;
+    readonly continuation?: EngineeringContextContinuationObservation;
+    /** undefined = local-only; null = explicit non-consuming readback failure. */
+    readonly evidenceApplicability?: EngineeringContextEvidenceApplicabilityObservation | null;
+  } = {},
 ): Promise<EngineeringContextMatrix> {
   const snapshot = await observeReadonlyGit({ rootPath: provider.repositoryRoot, comparisonRef: "HEAD" }).catch(() => null);
   const [goal, gap] = await Promise.all([provider.goalState(), provider.implementationGap()]);
@@ -238,7 +300,7 @@ export async function projectEngineeringContextMatrix(
     lifecyclePhase: lifecyclePhaseDimension(goal),
     deliberationMaturity: notProven(),
     engineeringVisibility: visibilityDimension(snapshot, facts),
-    evidenceSummary: evidenceDimension(snapshot, facts, goal, gap),
+    evidenceSummary: evidenceDimension(snapshot, facts, goal, gap, options.evidenceApplicability),
     authoritySummary: authorityDimension(),
     runtimeCapability: runtimeDimension(options.runtime, facts),
     environmentBinding: environmentDimension(facts),
