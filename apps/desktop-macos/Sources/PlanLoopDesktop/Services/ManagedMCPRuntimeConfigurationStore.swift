@@ -1,6 +1,105 @@
 import CryptoKit
 import Foundation
 
+struct ManagedMCPPluginAuthConfiguration: Equatable, Sendable {
+    let mode: String
+    let publicOrigin: String
+    let oauthIssuer: String
+    let oauthScopes: [String]
+
+    init(
+        provider: OAuthProviderMetadata,
+        tunnelHostname: String,
+    ) throws {
+        let hostname = tunnelHostname.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !hostname.isEmpty,
+              hostname.rangeOfCharacter(from: .controlCharacters) == nil,
+              !hostname.contains("/"),
+              !hostname.contains("?"),
+              !hostname.contains("#"),
+              let origin = URL(string: "https://\(hostname)"),
+              origin.scheme?.lowercased() == "https",
+              origin.host?.isEmpty == false,
+              origin.user == nil,
+              origin.password == nil,
+              origin.query == nil,
+              origin.fragment == nil,
+              origin.path.isEmpty || origin.path == "/" else {
+            throw ManagedMCPRuntimeError.invalidManagedBinding
+        }
+        try self.init(
+            mode: "human_bearer",
+            publicOrigin: origin.originString,
+            oauthIssuer: provider.authorizationIssuer,
+            oauthScopes: provider.scopes,
+        )
+    }
+
+    init(
+        mode: String,
+        publicOrigin: String,
+        oauthIssuer: String,
+        oauthScopes: [String],
+    ) throws {
+        let normalizedMode = mode.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedOrigin = publicOrigin.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedIssuer = oauthIssuer.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard normalizedMode == "human_bearer",
+              let origin = URL(string: normalizedOrigin),
+              origin.scheme?.lowercased() == "https",
+              origin.host?.isEmpty == false,
+              origin.user == nil,
+              origin.password == nil,
+              origin.query == nil,
+              origin.fragment == nil,
+              origin.path.isEmpty || origin.path == "/",
+              let issuer = URL(string: normalizedIssuer),
+              issuer.scheme?.lowercased() == "https",
+              issuer.host?.isEmpty == false,
+              issuer.user == nil,
+              issuer.password == nil,
+              issuer.query == nil,
+              issuer.fragment == nil,
+              !Self.isCloudflareIssuer(issuer),
+              !oauthScopes.isEmpty,
+              oauthScopes.count <= 32 else {
+            throw ManagedMCPRuntimeError.invalidManagedBinding
+        }
+        let scopes = oauthScopes.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        guard scopes.allSatisfy({
+            !$0.isEmpty && $0.count <= 128 &&
+            $0.range(of: "^[A-Za-z0-9._:-]+$", options: .regularExpression) != nil
+        }) else {
+            throw ManagedMCPRuntimeError.invalidManagedBinding
+        }
+        self.mode = normalizedMode
+        self.publicOrigin = origin.originString
+        // Preserve the provider's exact issuer string; Cloud/plugin compare
+        // issuer identity exactly (including any path/trailing slash).
+        self.oauthIssuer = normalizedIssuer
+        var uniqueScopes: [String] = []
+        for scope in scopes where !uniqueScopes.contains(scope) {
+            uniqueScopes.append(scope)
+        }
+        self.oauthScopes = uniqueScopes
+    }
+
+    private static func isCloudflareIssuer(_ url: URL) -> Bool {
+        let host = (url.host ?? "").lowercased()
+        return host == "cloudflareaccess.com" || host.hasSuffix(".cloudflareaccess.com")
+    }
+}
+
+private extension URL {
+    var originString: String {
+        var components = URLComponents()
+        components.scheme = scheme?.lowercased()
+        components.host = host?.lowercased()
+        components.port = port
+        return components.url?.absoluteString ?? absoluteString
+    }
+}
+
 struct ManagedMCPRuntimeConfiguration: Equatable, Sendable {
     let endpointIdentity: String
     let endpointIdentityURL: URL
@@ -11,6 +110,40 @@ struct ManagedMCPRuntimeConfiguration: Equatable, Sendable {
     let rootPath: String
     let port: Int
     let controlPlaneURL: URL
+    let pluginAuthMode: String
+    let pluginPublicOrigin: String
+    let pluginOAuthIssuer: String
+    let pluginOAuthScopes: [String]
+
+    init(
+        endpointIdentity: String,
+        endpointIdentityURL: URL,
+        mappingsURL: URL,
+        approvalsURL: URL,
+        descriptorURL: URL,
+        rootAlias: String,
+        rootPath: String,
+        port: Int,
+        controlPlaneURL: URL,
+        pluginAuthMode: String,
+        pluginPublicOrigin: String,
+        pluginOAuthIssuer: String,
+        pluginOAuthScopes: [String],
+    ) {
+        self.endpointIdentity = endpointIdentity
+        self.endpointIdentityURL = endpointIdentityURL
+        self.mappingsURL = mappingsURL
+        self.approvalsURL = approvalsURL
+        self.descriptorURL = descriptorURL
+        self.rootAlias = rootAlias
+        self.rootPath = rootPath
+        self.port = port
+        self.controlPlaneURL = controlPlaneURL
+        self.pluginAuthMode = pluginAuthMode
+        self.pluginPublicOrigin = pluginPublicOrigin
+        self.pluginOAuthIssuer = pluginOAuthIssuer
+        self.pluginOAuthScopes = pluginOAuthScopes
+    }
 }
 
 struct ManagedMCPRepositoryBinding: Equatable, Sendable {
@@ -52,6 +185,7 @@ protocol ManagedMCPRuntimeConfigurationStoring: AnyObject {
         activeGoalRef: String?,
         authorityRevision: Int,
         repositoryBindings: [ManagedMCPRepositoryBinding],
+        provider: OAuthProviderMetadata?,
         now: Date,
     ) throws -> ManagedMCPRuntimeConfiguration
 }
@@ -104,6 +238,7 @@ final class ManagedMCPRuntimeConfigurationStore: ManagedMCPRuntimeConfigurationS
         activeGoalRef: String?,
         authorityRevision: Int,
         repositoryBindings: [ManagedMCPRepositoryBinding] = [],
+        provider: OAuthProviderMetadata? = nil,
         now: Date = Date(),
     ) throws -> ManagedMCPRuntimeConfiguration {
         guard !configuration.roots.isEmpty,
@@ -128,6 +263,11 @@ final class ManagedMCPRuntimeConfigurationStore: ManagedMCPRuntimeConfigurationS
         guard let canonicalControlPlaneURL = canonicalControlPlaneComponents.url else {
             throw ManagedMCPRuntimeError.invalidManagedBinding
         }
+
+        let pluginAuth = try resolvedPluginAuth(
+            configuration: configuration,
+            provider: provider,
+        )
 
         let bindings = repositoryBindings
         guard !bindings.isEmpty,
@@ -220,8 +360,12 @@ final class ManagedMCPRuntimeConfigurationStore: ManagedMCPRuntimeConfigurationS
         try writePrivate(try JSONEncoder().encode(ManagedLocalRootApprovals(schemaVersion: 1, approvals: approvals)), to: approvalsURL)
         try writePrivate(try JSONEncoder().encode(ManagedMCPRuntimeDescriptor(
             schemaVersion: 1,
-            accessExchangeMode: true,
+            accessExchangeMode: false,
             requireRepoProvenance: true,
+            pluginAuthMode: pluginAuth.mode,
+            pluginPublicOrigin: pluginAuth.publicOrigin,
+            pluginOAuthIssuer: pluginAuth.oauthIssuer,
+            pluginOAuthScopes: pluginAuth.oauthScopes,
             controlPlaneURL: canonicalControlPlaneURL.absoluteString,
             endpointIdentityFile: endpointIdentityURL.path,
             mappingsFile: mappingsURL.path,
@@ -241,6 +385,37 @@ final class ManagedMCPRuntimeConfigurationStore: ManagedMCPRuntimeConfigurationS
             rootPath: selected.map { URL(fileURLWithPath: $0.root.path).standardizedFileURL.resolvingSymlinksInPath().path } ?? (bindings.count == 1 ? URL(fileURLWithPath: bindings[0].root.path).standardizedFileURL.resolvingSymlinksInPath().path : ""),
             port: DesktopConfiguration.managedMCPPort,
             controlPlaneURL: canonicalControlPlaneURL,
+            pluginAuthMode: pluginAuth.mode,
+            pluginPublicOrigin: pluginAuth.publicOrigin,
+            pluginOAuthIssuer: pluginAuth.oauthIssuer,
+            pluginOAuthScopes: pluginAuth.oauthScopes,
+        )
+    }
+
+    private func resolvedPluginAuth(
+        configuration: DesktopConfiguration,
+        provider: OAuthProviderMetadata?,
+    ) throws -> ManagedMCPPluginAuthConfiguration {
+        if let provider {
+            return try ManagedMCPPluginAuthConfiguration(
+                provider: provider,
+                tunnelHostname: configuration.tunnelHostname,
+            )
+        }
+        guard fileManager.fileExists(atPath: descriptorURL.path),
+              let data = try? Data(contentsOf: descriptorURL),
+              let descriptor = try? JSONDecoder().decode(ManagedMCPRuntimeDescriptor.self, from: data),
+              let mode = descriptor.pluginAuthMode,
+              let publicOrigin = descriptor.pluginPublicOrigin,
+              let issuer = descriptor.pluginOAuthIssuer,
+              let scopes = descriptor.pluginOAuthScopes else {
+            throw ManagedMCPRuntimeError.invalidManagedBinding
+        }
+        return try ManagedMCPPluginAuthConfiguration(
+            mode: mode,
+            publicOrigin: publicOrigin,
+            oauthIssuer: issuer,
+            oauthScopes: scopes,
         )
     }
 
@@ -399,6 +574,10 @@ private struct ManagedMCPRuntimeDescriptor: Codable {
     let schemaVersion: Int
     let accessExchangeMode: Bool
     let requireRepoProvenance: Bool
+    let pluginAuthMode: String?
+    let pluginPublicOrigin: String?
+    let pluginOAuthIssuer: String?
+    let pluginOAuthScopes: [String]?
     let controlPlaneURL: String
     let endpointIdentityFile: String
     let mappingsFile: String

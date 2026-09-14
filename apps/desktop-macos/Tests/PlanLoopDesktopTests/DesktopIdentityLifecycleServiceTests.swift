@@ -946,6 +946,8 @@ struct DesktopIdentityLifecycleServiceTests {
         #expect(activeAuthority?.endpointIdentity == "endpoint_identity_123456")
         #expect(activeAuthority?.managedRuntime?.port == DesktopConfiguration.managedMCPPort)
         #expect(activeAuthority?.repositoryId == "repository-1")
+        #expect(managedStore.lastProvider?.authorizationIssuer == "https://idp.example")
+        #expect(managedStore.lastProvider?.scopes == ["openid", "profile"])
         service.stop()
     }
 
@@ -2414,6 +2416,7 @@ private final class MockManagedRuntimeStore: ManagedMCPRuntimeConfigurationStori
     var materializationCount = 0
     var lastActiveGoalRef: String?
     var lastRepositoryBindingCount = 0
+    var lastProvider: OAuthProviderMetadata?
 
     func loadOrCreateEndpointIdentity() throws -> String { "endpoint_identity_123456" }
 
@@ -2425,11 +2428,13 @@ private final class MockManagedRuntimeStore: ManagedMCPRuntimeConfigurationStori
         activeGoalRef: String?,
         authorityRevision: Int,
         repositoryBindings: [ManagedMCPRepositoryBinding],
+        provider: OAuthProviderMetadata?,
         now: Date,
     ) throws -> ManagedMCPRuntimeConfiguration {
         materializationCount += 1
         lastActiveGoalRef = activeGoalRef
         lastRepositoryBindingCount = repositoryBindings.count
+        lastProvider = provider
         return ManagedMCPRuntimeConfiguration(
             endpointIdentity: "endpoint_identity_123456",
             endpointIdentityURL: URL(fileURLWithPath: "/tmp/endpoint-identity"),
@@ -2440,6 +2445,10 @@ private final class MockManagedRuntimeStore: ManagedMCPRuntimeConfigurationStori
             rootPath: "/tmp/PlanLoop",
             port: DesktopConfiguration.managedMCPPort,
             controlPlaneURL: URL(string: "https://cloud.example")!,
+            pluginAuthMode: "human_bearer",
+            pluginPublicOrigin: "https://mcp.example.com",
+            pluginOAuthIssuer: provider?.authorizationIssuer ?? "https://accounts.example.com",
+            pluginOAuthScopes: provider?.scopes ?? ["openid", "profile"],
         )
     }
 }

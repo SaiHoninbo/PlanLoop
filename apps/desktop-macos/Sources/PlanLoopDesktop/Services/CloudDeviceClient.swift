@@ -11,7 +11,7 @@ protocol CloudDeviceClientTraceConfigurable: AnyObject {
     func setTraceHandler(_ handler: (@Sendable (CloudDeviceClientTraceEvent) -> Void)?)
 }
 
-struct OAuthProviderMetadata {
+struct OAuthProviderMetadata: Equatable, Sendable {
     let providerBindingId: String
     let authorizationIssuer: String
     let canonicalAudience: String

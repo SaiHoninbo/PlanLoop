@@ -137,6 +137,7 @@ final class PlanLoopRuntimeService: ObservableObject {
                     ripgrepURL: ripgrepURL,
                     requireRepositoryProvenance: true,
                     readbackTraceURL: readbackTraceURL,
+                    managedRuntime: managedRuntime,
                 ),
                 currentDirectoryURL: runtimeDirectory,
                 onOutput: { [weak self] output in

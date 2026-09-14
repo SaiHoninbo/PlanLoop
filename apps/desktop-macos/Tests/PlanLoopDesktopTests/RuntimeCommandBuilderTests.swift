@@ -25,7 +25,7 @@ struct RuntimeCommandBuilderTests {
     }
 
     @Test
-    func buildsControlledAccessExchangeSingleRootArguments() {
+    func buildsControlledHumanBearerSingleRootArguments() {
         let builder = RuntimeCommandBuilder(port: DesktopConfiguration.managedMCPPort, host: "127.0.0.1", allowedHost: "mcp.foodiebro.tech")
         let arguments = builder.managedArguments(
             root: RepoRoot(alias: "planloop", path: "/Users/test/PlanLoop"),
@@ -36,7 +36,7 @@ struct RuntimeCommandBuilderTests {
         )
 
         #expect(arguments.contains("--controlled"))
-        #expect(arguments.contains("--cloudflare-access-exchange"))
+        #expect(!arguments.contains("--cloudflare-access-exchange"))
         #expect(arguments.contains("--endpoint-identity"))
         #expect(arguments.contains("endpoint_identity_123456"))
         #expect(arguments.contains("--control-plane-url"))
@@ -83,6 +83,37 @@ struct RuntimeEnvironmentBuilderTests {
         )
 
         #expect(environment["PLANLOOP_MCP_TRACE_PATH"]?.hasSuffix("mcp-trace.jsonl") == true)
+    }
+
+    @Test
+    func managedRuntimeReceivesOnlyPublicHumanBearerMetadata() throws {
+        let runtime = ManagedMCPRuntimeConfiguration(
+            endpointIdentity: "endpoint_identity_123456",
+            endpointIdentityURL: URL(fileURLWithPath: "/tmp/endpoint-identity"),
+            mappingsURL: URL(fileURLWithPath: "/tmp/device-repo-mappings.json"),
+            approvalsURL: URL(fileURLWithPath: "/tmp/local-root-approvals.json"),
+            descriptorURL: URL(fileURLWithPath: "/tmp/managed-mcp-runtime.json"),
+            rootAlias: "planloop",
+            rootPath: "/Users/test/PlanLoop",
+            port: DesktopConfiguration.managedMCPPort,
+            controlPlaneURL: URL(string: "https://planloop-cloud-beta.foodiebro.tech")!,
+            pluginAuthMode: "human_bearer",
+            pluginPublicOrigin: "https://mcp.example.com",
+            pluginOAuthIssuer: "https://accounts.example.com",
+            pluginOAuthScopes: ["openid", "profile"],
+        )
+        let environment = RuntimeEnvironmentBuilder().environment(
+            runtimeDirectory: URL(fileURLWithPath: "/Applications/PlanLoop.app/Contents/Resources/Runtime/planloop-mcp"),
+            ripgrepURL: URL(fileURLWithPath: "/Applications/PlanLoop.app/Contents/Resources/Runtime/rg"),
+            requireRepositoryProvenance: true,
+            managedRuntime: runtime,
+        )
+
+        #expect(environment["MCP_PLUGIN_AUTH_MODE"] == "human_bearer")
+        #expect(environment["MCP_PUBLIC_ORIGIN"] == "https://mcp.example.com")
+        #expect(environment["MCP_PLUGIN_OAUTH_ISSUER"] == "https://accounts.example.com")
+        #expect(environment["MCP_PLUGIN_OAUTH_SCOPES"] == "openid profile")
+        #expect(environment.values.allSatisfy { !$0.contains("Bearer") && !$0.contains("token") })
     }
 }
 

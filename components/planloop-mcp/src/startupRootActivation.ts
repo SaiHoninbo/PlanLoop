@@ -422,7 +422,7 @@ export async function buildStartupRootActivation(
 }
 
 export async function activateApprovedStartupRoots(config: AppConfig): Promise<AppConfig> {
-  if (config.accessExchangeMode) {
+  if (config.accessExchangeMode || config.pluginMcpOAuth) {
     let validation: StartupRootActivationResult;
     try {
       validation = await buildStartupRootActivation(

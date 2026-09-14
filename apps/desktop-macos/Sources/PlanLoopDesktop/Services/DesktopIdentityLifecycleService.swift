@@ -229,6 +229,7 @@ private struct PendingEnrollmentApprovalContext: Sendable {
     let requestId: String
     let deviceId: String
     let configuration: DesktopIdentityLifecycleConfiguration
+    let provider: OAuthProviderMetadata
     let repositoryOperation: DesktopRepositoryAuthorityOperation
 }
 
@@ -916,6 +917,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
                 activeGoalRef: activeGoalRef,
                 authorityRevision: authorityRevision,
                 repositoryBindings: authority.repositoryBindings,
+                provider: nil,
                 now: Date(),
             )
         }
@@ -1181,6 +1183,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
                 deviceId: deviceId,
                 deviceStatus: "ACTIVE",
                 configuration: configuration,
+                provider: provider,
                 repositoryOperation: repositoryOperation,
             )
             return
@@ -1218,6 +1221,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
                 requestId: enrollment.requestId,
                 deviceId: deviceId,
                 configuration: configuration,
+                provider: provider,
                 repositoryOperation: repositoryOperation,
             )
             snapshot.message = "等待 workspace owner／admin 核准；請按「核准此裝置 enrollment」；heartbeat 與 session 均保持停止"
@@ -1244,6 +1248,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
             deviceId: deviceId,
             deviceStatus: status.deviceStatus,
             configuration: configuration,
+            provider: provider,
             repositoryOperation: repositoryOperation,
         )
     }
@@ -1290,6 +1295,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
                 deviceId: context.deviceId,
                 deviceStatus: status.deviceStatus,
                 configuration: context.configuration,
+                provider: context.provider,
                 repositoryOperation: context.repositoryOperation,
             )
             activeCredential = await readBoundCredential()
@@ -1346,6 +1352,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         deviceId: String,
         deviceStatus: String,
         configuration: DesktopIdentityLifecycleConfiguration,
+        provider: OAuthProviderMetadata,
         repositoryOperation: DesktopRepositoryAuthorityOperation,
     ) async throws {
         let session = try await cloud.createControlSession(
@@ -1463,6 +1470,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
                 activeGoalRef: session.activeGoalRef,
                 authorityRevision: boundAuthorityRevision,
                 repositoryBindings: managedRepositoryBindings,
+                provider: provider,
                 now: Date(),
             )
             endpointIdentity = identity
