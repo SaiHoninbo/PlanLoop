@@ -100,6 +100,8 @@ export class CodexExecutionHost {
 
   get currentBinding(): CodexExecutionBinding { return this.binding; }
   get currentState(): CompanionHostState { return this.state; }
+  /** Exposes the injected admission port for bounded orchestration only. */
+  get admission(): CodexExecutionAdmission { return this.options.admission; }
 
   async start(): Promise<CodexExecutionBinding> {
     assertBindingIntegrity(this.binding);
