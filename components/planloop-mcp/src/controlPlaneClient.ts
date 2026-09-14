@@ -26,6 +26,26 @@ export type McpTraceContext = {
   toolName?: string;
 };
 
+/**
+ * Request-scoped facts accepted by the Cloud engineering-work-status
+ * capability route.  Repository facts and the optional device attestation
+ * are forwarded unchanged so Cloud can distinguish a fresh readback from a
+ * partial or stale observation; credentials never enter this value.
+ */
+export interface EngineeringWorkStatusClientQuery {
+  workspaceId: string;
+  sessionId: string;
+  intentId: string;
+  deviceId?: string;
+  currentBranch?: string;
+  currentHead?: string;
+  currentStatusDigest?: string;
+  observationRequestId?: string;
+  observationNonce?: string;
+  observationIssuedAt?: string;
+  observationDeviceKeySignature?: string;
+}
+
 export interface ControlPlaneClient {
   exchangeAccessAssertion(assertion: string, endpointIdentity: string, repositoryAlias?: string, traceContext?: McpTraceContext): Promise<ControlAccessExchangeResponse>;
   /** Exchange an approved external OIDC bearer for a short-lived capability. */
@@ -34,7 +54,7 @@ export interface ControlPlaneClient {
   introspectCapability(token: string, traceContext?: McpTraceContext): Promise<ControlAuthoritySnapshot>;
   getAuthoritativeGoalRepoBindingReadback(token: string, sessionId: string, traceContext?: McpTraceContext): Promise<AuthoritativeGoalRepoBindingReadback>;
   resolveFreshSessionWorkContext?(token: string, query: { workspaceId: string; sessionId: string; deviceId?: string }, traceContext?: McpTraceContext): Promise<FreshSessionWorkContextReadback>;
-  getEngineeringWorkStatus?(token: string, query: { workspaceId: string; sessionId: string; intentId: string; deviceId?: string }, traceContext?: McpTraceContext): Promise<Record<string, unknown>>;
+  getEngineeringWorkStatus?(token: string, query: EngineeringWorkStatusClientQuery, traceContext?: McpTraceContext): Promise<Record<string, unknown>>;
   getPmBootstrap?(token: string, intentId: string, workspaceId: string, traceContext?: McpTraceContext): Promise<EngineeringIntentBootstrapContext>;
   getPmBootstrapFromAccessAssertion?(assertion: string, intentId: string, workspaceId: string, traceContext?: McpTraceContext): Promise<EngineeringIntentBootstrapContext>;
 }
@@ -436,14 +456,26 @@ export class HttpControlPlaneClient implements ControlPlaneClient {
     }
   }
 
-  async getEngineeringWorkStatus(token: string, query: { workspaceId: string; sessionId: string; intentId: string; deviceId?: string }, traceContext?: McpTraceContext): Promise<Record<string, unknown>> {
+  async getEngineeringWorkStatus(token: string, query: EngineeringWorkStatusClientQuery, traceContext?: McpTraceContext): Promise<Record<string, unknown>> {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), this.timeoutMs);
     const startedAt = Date.now();
     let resultTraced = false;
     traceContext?.channel.write({ request_id: traceContext.requestId, stage: "engineering.work-status.attempted", attempted: true, workspace_id_present: Boolean(query.workspaceId), repository_id_present: false });
     try {
-      const params = new URLSearchParams({ workspaceId: query.workspaceId, sessionId: query.sessionId, intentId: query.intentId, ...(query.deviceId ? { deviceId: query.deviceId } : {}) });
+      const params = new URLSearchParams({
+        workspaceId: query.workspaceId,
+        sessionId: query.sessionId,
+        intentId: query.intentId,
+        ...(query.deviceId ? { deviceId: query.deviceId } : {}),
+        ...(query.currentBranch ? { currentBranch: query.currentBranch } : {}),
+        ...(query.currentHead ? { currentHead: query.currentHead } : {}),
+        ...(query.currentStatusDigest ? { currentStatusDigest: query.currentStatusDigest } : {}),
+        ...(query.observationRequestId ? { observationRequestId: query.observationRequestId } : {}),
+        ...(query.observationNonce ? { observationNonce: query.observationNonce } : {}),
+        ...(query.observationIssuedAt ? { observationIssuedAt: query.observationIssuedAt } : {}),
+        ...(query.observationDeviceKeySignature ? { observationDeviceKeySignature: query.observationDeviceKeySignature } : {}),
+      });
       const response = await this.fetchImpl(`${this.baseUrl}/v1/control-capabilities/engineering-work-status?${params.toString()}`, { method: "GET", headers: { authorization: `Bearer ${token}` }, signal: controller.signal, redirect: "error" });
       if (!response.ok) {
         const code = await readSafeResponseErrorCode(response, "ENGINEERING_WORK_STATUS_REJECTED");

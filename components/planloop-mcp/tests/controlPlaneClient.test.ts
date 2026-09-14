@@ -150,6 +150,47 @@ test("HttpControlPlaneClient rejects missing and malformed authoritative Goal re
   );
 });
 
+test("HttpControlPlaneClient uses the capability work-status route and forwards freshness proof facts", async () => {
+  let seenUrl = "";
+  let seenInit: RequestInit | undefined;
+  const client = new HttpControlPlaneClient("https://cloud.example", 1000, async (url, init) => {
+    seenUrl = String(url);
+    seenInit = init;
+    return response({});
+  });
+  await assert.rejects(
+    () => client.getEngineeringWorkStatus("capability-token-1234567890", {
+      workspaceId: "22222222-2222-4222-8222-222222222222",
+      sessionId: "77777777-7777-4777-8777-777777777777",
+      intentId: "intent-work-status-1",
+      deviceId: "88888888-8888-4888-8888-888888888888",
+      currentBranch: "planloop/live-authority-v1",
+      currentHead: "a".repeat(40),
+      currentStatusDigest: "b".repeat(64),
+      observationRequestId: "observation-1",
+      observationNonce: "nonce-12345678",
+      observationIssuedAt: "2026-09-15T00:00:00.000Z",
+      observationDeviceKeySignature: "s".repeat(86),
+    }),
+    (error: unknown) => error instanceof ControlledAuthorityError && error.code === "ENGINEERING_WORK_STATUS_RESPONSE_INVALID",
+  );
+  const parsed = new URL(seenUrl);
+  assert.equal(parsed.pathname, "/v1/control-capabilities/engineering-work-status");
+  assert.equal(parsed.searchParams.get("workspaceId"), "22222222-2222-4222-8222-222222222222");
+  assert.equal(parsed.searchParams.get("sessionId"), "77777777-7777-4777-8777-777777777777");
+  assert.equal(parsed.searchParams.get("intentId"), "intent-work-status-1");
+  assert.equal(parsed.searchParams.get("currentBranch"), "planloop/live-authority-v1");
+  assert.equal(parsed.searchParams.get("currentHead"), "a".repeat(40));
+  assert.equal(parsed.searchParams.get("currentStatusDigest"), "b".repeat(64));
+  assert.equal(parsed.searchParams.get("observationRequestId"), "observation-1");
+  assert.equal(parsed.searchParams.get("observationNonce"), "nonce-12345678");
+  assert.equal(parsed.searchParams.get("observationIssuedAt"), "2026-09-15T00:00:00.000Z");
+  assert.equal(parsed.searchParams.get("observationDeviceKeySignature"), "s".repeat(86));
+  assert.deepEqual(seenInit?.headers, { authorization: "Bearer capability-token-1234567890" });
+  assert.equal(seenInit?.method, "GET");
+  assert.equal(seenInit?.redirect, "error");
+});
+
 test("HttpControlPlaneClient exchanges only the Cloudflare assertion header and opaque endpoint identity", async () => {
   const assertion = "header.payload.signature";
   let seenUrl = "";

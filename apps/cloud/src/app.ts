@@ -1093,6 +1093,66 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
     }
   });
 
+  // Request-scoped capability adapter for the authoritative engineering
+  // work-status composition. The user-facing human-bearer route remains a
+  // separate boundary; MCP must present the short-lived readonly capability
+  // issued for this exact session, repository, and active Goal.
+  app.get("/v1/control-capabilities/engineering-work-status", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.engineeringIntentPrisma || !dependencies.controlPlaneStore) {
+        throw new CloudDomainError("RUNTIME_NOT_READY", "engineering work status readback is not configured", 503);
+      }
+      const query = engineeringWorkStatusQuerySchema.parse(request.query);
+      const capability = await introspectReadonlyCapability(capabilityBearer(request), dependencies.controlPlaneStore);
+      if (!capability.scope.includes("readonly_filesystem")) {
+        throw new CloudDomainError("CAPABILITY_SCOPE_INVALID", "readonly filesystem capability scope is required", 403);
+      }
+      if (capability.workspaceId !== query.workspaceId || capability.sessionId !== query.sessionId) {
+        throw new CloudDomainError("CAPABILITY_STALE", "capability is not scoped to the requested control session", 401);
+      }
+      if (query.deviceId !== undefined && query.deviceId !== capability.deviceId) {
+        throw new CloudDomainError("CAPABILITY_STALE", "capability device does not match the requested readback", 401);
+      }
+      const session = await dependencies.controlPlaneStore.getSession(capability.sessionId);
+      if (
+        !session ||
+        session.workspaceId !== capability.workspaceId ||
+        session.deviceId !== capability.deviceId ||
+        session.repositoryId !== capability.repositoryId ||
+        session.activeGoalRef !== capability.activeGoalRef ||
+        session.authorityRevision !== capability.authorityRevision
+      ) {
+        throw new CloudDomainError("CAPABILITY_STALE", "capability no longer matches the active control authority", 401);
+      }
+      const readback = await readAuthoritativeEngineeringWorkStatus(
+        { organizationId: session.organizationId, ...query },
+        {
+          engineeringIntentPrisma: dependencies.engineeringIntentPrisma,
+          goalBindingPrisma: dependencies.goalBindingPrisma,
+          controlPlaneStore: dependencies.controlPlaneStore,
+          writerLeaseCustody: dependencies.writerLeaseCustody,
+          deviceStore: dependencies.deviceStore,
+          authoritySnapshotStore: dependencies.authoritySnapshotStore,
+        },
+      );
+      if (
+        readback.identity.sessionId !== capability.sessionId ||
+        readback.identity.workspaceId !== capability.workspaceId ||
+        readback.identity.deviceId !== capability.deviceId ||
+        readback.identity.authorityRevision !== capability.authorityRevision ||
+        readback.repository.repositoryId !== capability.repositoryId ||
+        readback.goal.goalRef !== capability.activeGoalRef
+      ) {
+        throw new CloudDomainError("CAPABILITY_STALE", "engineering work status is outside the capability authority", 401);
+      }
+      return reply.send(readback);
+    } catch (error) {
+      const domain = asCloudError(error, "ENGINEERING_WORK_STATUS_CAPABILITY_READ_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
   app.post<{ Params: { capabilityId: string } }>("/v1/control-capabilities/:capabilityId/revoke", async (request, reply) => {
     try {
       if (!dependencies.controlPlaneStore) throw new CloudDomainError("RUNTIME_NOT_READY", "control-plane persistence is not configured", 503);

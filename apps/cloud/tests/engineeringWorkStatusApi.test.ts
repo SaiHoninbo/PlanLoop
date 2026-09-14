@@ -7,6 +7,13 @@ import { InMemoryDeviceStore } from "../src/deviceService.js";
 import { InMemoryAuthoritySnapshotStore } from "../src/authoritySnapshotService.js";
 import { InMemoryProviderCandidateStore, type ProviderCandidate } from "../src/providerBinding.js";
 import { createEngineeringIntent } from "../src/engineeringIntentService.js";
+import {
+  InMemoryControlPlaneStore,
+  bindRepository,
+  createControlSession,
+  issueReadonlyCapability,
+  setActiveGoal,
+} from "../src/controlPlaneService.js";
 
 const organizationId = "11111111-1111-4111-8111-111111111111";
 const workspaceId = "22222222-2222-4222-8222-222222222222";
@@ -105,6 +112,54 @@ function observationProof(input: {
 }
 
 describe("Engineering Work Status read-only API", () => {
+  it("serves the same readback through the readonly capability route used by MCP", async () => {
+    const persistenceStore = persistence();
+    const payload = draftPayload();
+    await createEngineeringIntent(persistenceStore, actorUserId, {
+      organizationId,
+      workspaceId,
+      payload,
+      payloadDigest: engineeringIntentDigest(payload as any),
+    });
+    const membershipId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const repositoryId = "99999999-9999-4999-8999-999999999999";
+    const devices = new InMemoryDeviceStore();
+    await devices.saveDevice({ id: deviceId, organizationId, workspaceId, membershipId, publicKeyPem: "pem", status: "ACTIVE", lastHeartbeatAt: null });
+    const controlPlane = new InMemoryControlPlaneStore();
+    controlPlane.addMembership(membershipId);
+    controlPlane.addRepository({ id: repositoryId, organizationId, workspaceId, logicalKey: "planloop", displayName: "PlanLoop", normalizedRemoteIdentity: null, status: "ACTIVE" });
+    controlPlane.addMembershipRepositoryAssignment(membershipId, repositoryId);
+    controlPlane.addDeviceRepositoryDeclaration(membershipId, repositoryId, workspaceId, deviceId);
+    const human = { subject: actorUserId, normalizedIssuer: provider.normalizedIssuer, organizationId, membershipId, membershipActive: true, providerBindingId: provider.id, tenantClaimValue: null, claims: {} };
+    const session = await createControlSession(human, { workspaceId, deviceId, membershipId, projectRef: "intent-work-status-1" }, controlPlane, devices);
+    await bindRepository(session.id, repositoryId, controlPlane);
+    await setActiveGoal(session.id, "intent-work-status-1", controlPlane);
+    const issued = await issueReadonlyCapability(session.id, {}, controlPlane);
+    const app = buildCloudApp({
+      providerStore: new InMemoryProviderCandidateStore([provider]),
+      deviceStore: devices,
+      engineeringIntentPrisma: persistenceStore,
+      controlPlaneStore: controlPlane,
+      resolveMembership: async () => ({ membershipActive: true, role: "workspace_member", membershipId, userId: actorUserId }),
+    });
+    const response = await app.inject({
+      method: "GET",
+      url: `/v1/control-capabilities/engineering-work-status?workspaceId=${workspaceId}&sessionId=${session.id}&intentId=intent-work-status-1&deviceId=${deviceId}`,
+      headers: { authorization: `Bearer ${issued.token}` },
+    });
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toMatchObject({
+      authority: "CLOUD_AUTHORITATIVE",
+      source: "CLOUD_CONTROL_PLANE",
+      identity: { workspaceId, sessionId: session.id, deviceId, authorityRevision: expect.any(Number) },
+      goal: { intentId: "intent-work-status-1", goalRef: "intent-work-status-1" },
+      repository: { repositoryId },
+      executionAuthority: false,
+      automaticContinuation: false,
+    });
+    await app.close();
+  });
+
   it("composes authoritative Intent facts and fails closed when binding facts are absent", async () => {
     const persistenceStore = persistence();
     const payload = draftPayload();
