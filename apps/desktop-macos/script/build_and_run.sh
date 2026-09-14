@@ -472,6 +472,7 @@ compile_with_swiftc_fallback() {
 
   swiftc \
     -sdk "$sdk_path" \
+    -target arm64-apple-macosx14.0 \
     -module-cache-path "$module_cache" \
     -o "$APP_BINARY" \
     "${swift_sources[@]}" \
