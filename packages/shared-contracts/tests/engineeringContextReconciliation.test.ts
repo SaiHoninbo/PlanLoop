@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   engineeringReconciliationDigest,
+  engineeringEvidenceApplicabilityDigest,
   evaluateEngineeringEvidenceApplicability,
   evaluateEngineeringReconciliation,
   parseEngineeringReconciliationResult,
@@ -167,5 +168,80 @@ describe("engineering evidence applicability", () => {
   it("does not use payloadDigest as a substitute for dependencies", () => {
     const result = evaluateEngineeringEvidenceApplicability({ evidence: { payloadDigest: "a".repeat(64) } as EngineeringEvidenceDependencies, current: current({ head: headB }) });
     expect(result.applicability).toBe("NOT_PROVEN");
+  });
+
+  it("marks deterministically expired evidence stale", () => {
+    const result = evaluateEngineeringEvidenceApplicability({
+      evidence: evidence({ observedAt: "2026-09-14T10:00:00.000Z", expiresAt: "2026-09-14T11:00:00.000Z" }),
+      current: current({ asOf: "2026-09-14T11:00:00.000Z" }),
+    });
+    expect(result.applicability).toBe("STALE");
+    expect(result.reasons).toEqual(["EVIDENCE_EXPIRED"]);
+  });
+
+  it("supports a bounded max-age freshness window", () => {
+    const fresh = evaluateEngineeringEvidenceApplicability({
+      evidence: evidence({ observedAt: "2026-09-14T10:00:00.000Z", maxAgeMs: 3_600_000 }),
+      current: current({ asOf: "2026-09-14T10:59:59.999Z" }),
+    });
+    expect(fresh.applicability).toBe("REUSABLE");
+    const expired = evaluateEngineeringEvidenceApplicability({
+      evidence: evidence({ observedAt: "2026-09-14T10:00:00.000Z", maxAgeMs: 3_600_000 }),
+      current: current({ asOf: "2026-09-14T11:00:00.000Z" }),
+    });
+    expect(expired.applicability).toBe("STALE");
+  });
+
+  it("accepts the deterministic clock alias without consulting wall time", () => {
+    const result = evaluateEngineeringEvidenceApplicability({
+      evidence: evidence({ observedAt: "2026-09-14T10:00:00.000Z", expiresAt: "2026-09-14T11:00:00.000Z" }),
+      current: current({ now: "2026-09-14T10:30:00.000Z" }),
+    });
+    expect(result.applicability).toBe("REUSABLE");
+  });
+
+  it("fails closed when freshness metadata is invalid or incomplete", () => {
+    expect(evaluateEngineeringEvidenceApplicability({
+      evidence: evidence({ observedAt: "not-a-time", expiresAt: "2026-09-14T11:00:00.000Z" }),
+      current: current({ asOf: "2026-09-14T10:30:00.000Z" }),
+    }).applicability).toBe("NOT_PROVEN");
+    expect(evaluateEngineeringEvidenceApplicability({
+      evidence: evidence({ observedAt: "2026-09-14T10:00:00.000Z", expiresAt: "2026-09-14T11:00:00.000Z" }),
+      current: current(),
+    }).applicability).toBe("NOT_PROVEN");
+    expect(evaluateEngineeringEvidenceApplicability({
+      evidence: evidence({ observedAt: "2026-09-14T10:00:00.000Z", expiresAt: "2026-09-14T11:00:00.000Z" }),
+      current: current({ asOf: "not-a-time" }),
+    }).reasons).toEqual(["INVALID_AS_OF"]);
+    expect(evaluateEngineeringEvidenceApplicability({
+      evidence: evidence({ observedAt: "2026-09-14T10:00:00.000Z", expiresAt: null }),
+      current: current({ asOf: "2026-09-14T10:30:00.000Z" }),
+    }).applicability).toBe("NOT_PROVEN");
+    expect(evaluateEngineeringEvidenceApplicability({
+      evidence: evidence({ observedAt: "2026-09-14T10:00:00.000Z", maxAgeMs: 0 }),
+      current: current({ asOf: "2026-09-14T10:30:00.000Z" }),
+    }).applicability).toBe("NOT_PROVEN");
+    const earlierExplicitExpiry = evaluateEngineeringEvidenceApplicability({
+      evidence: evidence({ observedAt: "2026-09-14T10:00:00.000Z", expiresAt: "2026-09-14T10:30:00.000Z", maxAgeMs: 7_200_000 }),
+      current: current({ asOf: "2026-09-14T10:15:00.000Z" }),
+    });
+    expect(earlierExplicitExpiry.applicability).toBe("REUSABLE");
+    const expiredAtEarlierExplicitDeadline = evaluateEngineeringEvidenceApplicability({
+      evidence: evidence({ observedAt: "2026-09-14T10:00:00.000Z", expiresAt: "2026-09-14T10:30:00.000Z", maxAgeMs: 7_200_000 }),
+      current: current({ asOf: "2026-09-14T10:30:00.000Z" }),
+    });
+    expect(expiredAtEarlierExplicitDeadline.reasons).toEqual(["EVIDENCE_EXPIRED"]);
+  });
+
+  it("keeps expiry decisions deterministic and digest-covered", () => {
+    const input = {
+      evidence: evidence({ observedAt: "2026-09-14T10:00:00.000Z", expiresAt: "2026-09-14T11:00:00.000Z" }),
+      current: current({ asOf: "2026-09-14T10:30:00.000Z" }),
+    };
+    const first = evaluateEngineeringEvidenceApplicability(input);
+    const second = evaluateEngineeringEvidenceApplicability(input);
+    expect(second).toEqual(first);
+    expect(first.contentDigest).toMatch(/^[a-f0-9]{64}$/u);
+    expect(first.contentDigest).toBe(engineeringEvidenceApplicabilityDigest(first));
   });
 });

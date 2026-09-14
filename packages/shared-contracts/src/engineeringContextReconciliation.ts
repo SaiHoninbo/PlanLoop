@@ -173,6 +173,25 @@ export function evaluateEngineeringReconciliation(input: EngineeringContinuation
 export const ENGINEERING_EVIDENCE_APPLICABILITY_STATES = ["REUSABLE", "STALE", "INAPPLICABLE", "NOT_PROVEN"] as const;
 export type EngineeringEvidenceApplicability = typeof ENGINEERING_EVIDENCE_APPLICABILITY_STATES[number];
 
+export const ENGINEERING_EVIDENCE_APPLICABILITY_REASON_CODES = [
+  "DEPENDENCY_METADATA_MISSING",
+  "DEPENDENCY_CORRELATION_INCOMPLETE",
+  "HEAD_CHANGED_OUTSIDE_DECLARED_DEPENDENCIES",
+  "HEAD_CHANGED",
+  "DECLARED_SOURCE_PATH_CHANGED",
+  "DECLARED_DEPENDENCIES_MATCH",
+  "EVIDENCE_EXPIRED",
+  "FRESHNESS_METADATA_MISSING",
+  "FRESHNESS_AS_OF_MISSING",
+  "INVALID_AS_OF",
+  "INVALID_OBSERVED_AT",
+  "INVALID_EXPIRES_AT",
+  "INVALID_MAX_AGE",
+  "FRESHNESS_EXPIRY_CONFLICT",
+  "OBSERVED_AFTER_AS_OF",
+] as const;
+export type EngineeringEvidenceApplicabilityReasonCode = typeof ENGINEERING_EVIDENCE_APPLICABILITY_REASON_CODES[number];
+
 export interface EngineeringEvidenceDependencies {
   readonly goalVersionId?: string;
   readonly repositoryBindingId?: string;
@@ -185,6 +204,11 @@ export interface EngineeringEvidenceDependencies {
   readonly runtime?: string;
   readonly authorityRevision?: number;
   readonly sourcePaths?: readonly string[];
+  /** Optional explicit freshness metadata. Omitted means no age claim. */
+  readonly observedAt?: string | null;
+  readonly expiresAt?: string | null;
+  /** Bounded freshness window, measured from observedAt. */
+  readonly maxAgeMs?: number | null;
 }
 
 export interface EngineeringCurrentEvidenceContext {
@@ -199,11 +223,17 @@ export interface EngineeringCurrentEvidenceContext {
   readonly runtime?: string;
   readonly authorityRevision?: number;
   readonly changedPaths?: readonly string[];
+  /** Deterministic evaluation instant; Date.now() is never consulted. */
+  readonly asOf?: string | number | null;
+  /** Backward-compatible alias for asOf used by callers that model a clock. */
+  readonly now?: string | number | null;
 }
 
 export interface EngineeringEvidenceApplicabilityInput {
   readonly evidence: EngineeringEvidenceDependencies;
   readonly current: EngineeringCurrentEvidenceContext;
+  /** Deterministic evaluation instant; wall-clock time is never consulted. */
+  readonly now?: string | number | null;
 }
 
 export interface EngineeringEvidenceApplicabilityResult {
@@ -215,6 +245,52 @@ export interface EngineeringEvidenceApplicabilityResult {
 function evidenceResult(applicability: EngineeringEvidenceApplicability, reasons: string[]): EngineeringEvidenceApplicabilityResult {
   const core = { applicability, reasons: [...new Set(reasons)] };
   return { ...core, contentDigest: digest(core) };
+}
+
+const MAX_EVIDENCE_MAX_AGE_MS = 31_536_000_000;
+
+function parseTimestamp(value: string | number | null | undefined): number | null {
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  if (typeof value !== "string" || value.trim().length === 0) return null;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function evaluateEvidenceFreshness(input: EngineeringEvidenceApplicabilityInput): EngineeringEvidenceApplicabilityResult | null {
+  const evidence = input.evidence;
+  const current = input.current;
+  const hasFreshnessMetadata = Object.prototype.hasOwnProperty.call(evidence, "observedAt")
+    || Object.prototype.hasOwnProperty.call(evidence, "expiresAt")
+    || Object.prototype.hasOwnProperty.call(evidence, "maxAgeMs");
+  if (!hasFreshnessMetadata) return null;
+
+  const observedAt = evidence.observedAt === undefined || evidence.observedAt === null ? null : parseTimestamp(evidence.observedAt);
+  if (evidence.observedAt !== undefined && evidence.observedAt !== null && observedAt === null) return evidenceResult("NOT_PROVEN", ["INVALID_OBSERVED_AT"]);
+  const asOfValue = input.now ?? current.asOf ?? current.now;
+  const asOf = parseTimestamp(asOfValue);
+  if (asOf === null) return evidenceResult("NOT_PROVEN", [asOfValue === undefined || asOfValue === null ? "FRESHNESS_AS_OF_MISSING" : "INVALID_AS_OF"]);
+  if (observedAt !== null && asOf < observedAt) return evidenceResult("NOT_PROVEN", ["OBSERVED_AFTER_AS_OF"]);
+
+  let expiresAt: number | null = null;
+  if (evidence.expiresAt !== undefined && evidence.expiresAt !== null) {
+    expiresAt = parseTimestamp(evidence.expiresAt);
+    if (expiresAt === null) return evidenceResult("NOT_PROVEN", ["INVALID_EXPIRES_AT"]);
+    if (observedAt !== null && expiresAt <= observedAt) return evidenceResult("NOT_PROVEN", ["INVALID_EXPIRES_AT"]);
+  }
+  if (evidence.maxAgeMs !== undefined && evidence.maxAgeMs !== null) {
+    if (!Number.isInteger(evidence.maxAgeMs) || evidence.maxAgeMs <= 0 || evidence.maxAgeMs > MAX_EVIDENCE_MAX_AGE_MS) {
+      return evidenceResult("NOT_PROVEN", ["INVALID_MAX_AGE"]);
+    }
+    if (observedAt === null) return evidenceResult("NOT_PROVEN", ["FRESHNESS_METADATA_MISSING"]);
+    const maxAgeExpiry = observedAt + evidence.maxAgeMs;
+    // Multiple freshness constraints compose conservatively: the earliest
+    // deadline is authoritative (for example, a Cloud expiry can be earlier
+    // than a local verifier max-age window).
+    expiresAt = expiresAt === null ? maxAgeExpiry : Math.min(expiresAt, maxAgeExpiry);
+  }
+  if (expiresAt === null) return evidenceResult("NOT_PROVEN", ["FRESHNESS_METADATA_MISSING"]);
+  if (asOf >= expiresAt) return evidenceResult("STALE", ["EVIDENCE_EXPIRED"]);
+  return null;
 }
 
 /**
@@ -245,19 +321,25 @@ export function evaluateEngineeringEvidenceApplicability(input: EngineeringEvide
     const changedSet = new Set(current.changedPaths);
     if (evidence.sourcePaths.some(path => changedSet.has(path))) return evidenceResult("STALE", ["DECLARED_SOURCE_PATH_CHANGED"]);
   }
+  let headChangedOutsideDeclaredDependencies = false;
   if (evidence.head !== undefined && current.head !== undefined && evidence.head !== current.head) {
     const declared = evidence.sourcePaths;
     const changed = current.changedPaths;
     if (declared !== undefined && changed !== undefined) {
       const changedSet = new Set(changed);
       const affected = declared.some(path => changedSet.has(path));
-      if (!affected) return evidenceResult("REUSABLE", ["HEAD_CHANGED_OUTSIDE_DECLARED_DEPENDENCIES"]);
+      if (!affected) headChangedOutsideDeclaredDependencies = true;
+      else return evidenceResult("STALE", ["HEAD_CHANGED"]);
+    } else {
+      return evidenceResult("STALE", ["HEAD_CHANGED"]);
     }
-    return evidenceResult("STALE", ["HEAD_CHANGED"]);
   }
 
   const missing = dependencyKeys.some(key => evidence[key] !== undefined && current[key] === undefined);
   if (missing) return evidenceResult("NOT_PROVEN", ["DEPENDENCY_CORRELATION_INCOMPLETE"]);
+  const freshnessResult = evaluateEvidenceFreshness(input);
+  if (freshnessResult !== null) return freshnessResult;
+  if (headChangedOutsideDeclaredDependencies) return evidenceResult("REUSABLE", ["HEAD_CHANGED_OUTSIDE_DECLARED_DEPENDENCIES"]);
   return evidenceResult("REUSABLE", ["DECLARED_DEPENDENCIES_MATCH"]);
 }
 
