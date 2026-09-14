@@ -74,6 +74,13 @@ export interface EngineeringWorkStatusReadback {
     frozenScopeDigest: string | null;
     terminal: boolean | null;
   };
+  /** Provider-thread and repository-execution projections are intentionally
+   * empty for this read-only service until a separately attested execution
+   * source is available. They remain explicit so the MCP contract can parse
+   * the complete response without inferring execution evidence. */
+  providerThread: null;
+  repositoryExecutions: readonly Record<string, unknown>[];
+  repositoryExecutionCoverage: { completeness: "COMPLETE" | "PARTIAL"; returnedCount: number; truncated: boolean };
   repository: {
     repositoryId: string | null;
     repositoryBindingId: string | null;
@@ -104,6 +111,15 @@ export interface EngineeringWorkStatusReadback {
     reason: string;
   };
   localObservationAttestation: EngineeringWorkStatusObservationAttestation;
+  localObservation: {
+    observationId: string | null;
+    observedAt: string | null;
+    source: "DESKTOP_READONLY_OBSERVATION" | "DESKTOP_ATTESTED_OBSERVATION";
+    coherence: "COHERENT" | "PARTIAL" | "NOT_PROVEN";
+    worktreeIdentity: "PROVEN" | "PARTIAL" | "NOT_PROVEN";
+    goalWorktreeBinding: "PROVEN" | "PARTIAL" | "NOT_PROVEN";
+    statusDigest: string | null;
+  };
   evidence: EngineeringEvidenceApplicabilityResult;
   evidenceCeiling: {
     level: "NO_LOCAL_REPO_CLAIM" | "IDENTIFIED_ONLY" | "PARTIAL_REPO_EVIDENCE" | "FRESH_REPO_EVIDENCE" | "VERIFIED_EVIDENCE" | "EXECUTION_EVIDENCE";
@@ -352,11 +368,23 @@ export async function readAuthoritativeEngineeringWorkStatus(
     freshness,
     identity: { organizationId: input.organizationId, workspaceId: input.workspaceId, sessionId: session.id, deviceId: session.deviceId, membershipId: session.membershipId, authorityRevision: session.authorityRevision, sessionStatus: session.status },
     goal: { goalId: binding?.goal.goalId ?? null, goalRef: binding?.goal.codexGoalId ?? session.activeGoalRef, goalVersionId: binding?.goalVersion.goalVersionId ?? null, goalVersion: binding?.goalVersion.goalVersion ?? null, intentId: intent.intent.id, intentRevision: intent.intent.revision, intentRevisionId: intent.intent.revisionId, intentState: intent.intent.state, frozenScopeDigest: intent.intent.frozenScopeDigest, terminal: terminalFrom(binding, session) },
+    providerThread: null,
+    repositoryExecutions: [],
+    repositoryExecutionCoverage: { completeness: "COMPLETE", returnedCount: 0, truncated: false },
     repository: { repositoryId: binding?.binding.repositoryId ?? session.repositoryId, repositoryBindingId: binding?.binding.bindingId ?? session.currentGoalRepoBindingId ?? null, canonicalRemoteIdentity: binding?.binding.canonicalRemoteIdentity ?? null, branch: binding?.binding.branch ?? null, inheritedHead: previousHead, inheritedStatusDigest: previousDirtyDigest, currentBranch, currentHead, currentStatusDigest },
     writer,
     authorityRevision: { value: session.authorityRevision, status: authorityStatus, reason: authorityStatus === "MATCH" ? "Control session 與 GoalRepoBinding authority revision 相符。" : "缺少或不一致的 authoritative GoalRepoBinding revision。" },
     runtime: { status: "NOT_PROVEN", reason: "此 readback 不會把 managed runtime presence 推導成 execution capability。" },
     localObservationAttestation: observationAttestation,
+    localObservation: {
+      observationId: observationAttestation.requestId,
+      observedAt: observationAttestation.issuedAt,
+      source: observationTrusted ? "DESKTOP_ATTESTED_OBSERVATION" : "DESKTOP_READONLY_OBSERVATION",
+      coherence: observationTrusted ? "COHERENT" : "NOT_PROVEN",
+      worktreeIdentity: "NOT_PROVEN",
+      goalWorktreeBinding: "NOT_PROVEN",
+      statusDigest: trustedStatusDigest,
+    },
     evidence,
     evidenceCeiling,
     reconciliation,
