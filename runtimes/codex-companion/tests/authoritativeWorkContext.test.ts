@@ -27,9 +27,28 @@ function readback(overrides: Record<string, unknown> = {}): Record<string, unkno
     observedAt: "2026-09-14T02:30:00.000Z",
     freshness: "FRESH",
     identity: { workspaceId: "workspace-1", sessionId: "session-1", deviceId: "device-1", authorityRevision: 4 },
-    goal: { goalId: "goal-1", goalVersionId: binding.goalVersionId, intentId: "intent-1" },
-    repository: { repositoryId: "repository-1", repositoryBindingId: binding.repositoryBindingId, currentHead: binding.expectedHead },
+    goal: { goalId: "goal-1", goalRef: "goal-ref-1", goalVersionId: binding.goalVersionId, intentId: "intent-1" },
+    repository: {
+      repositoryId: "repository-1",
+      repositoryBindingId: binding.repositoryBindingId,
+      canonicalRemoteIdentity: "github.com/example/planloop",
+      branch: "main",
+      inheritedHead: binding.expectedHead,
+      inheritedStatusDigest: "b".repeat(64),
+      currentBranch: "main",
+      currentHead: binding.expectedHead,
+      currentStatusDigest: "b".repeat(64),
+    },
     writer: { status: "ACTIVE", writerAuthority: "ACTIVE", leaseId: binding.leaseId, epoch: binding.epoch, fencingToken: binding.fencingToken },
+    localObservation: {
+      observationId: "c".repeat(64),
+      observedAt: "2026-09-14T02:29:59.000Z",
+      source: "DESKTOP_ATTESTED_OBSERVATION",
+      coherence: "COHERENT",
+      worktreeIdentity: "PROVEN",
+      goalWorktreeBinding: "PROVEN",
+      statusDigest: "b".repeat(64),
+    },
     runtime: { status: "NOT_PROVEN", reason: "runtime is not authorized by readback" },
     executionAuthority: false,
     automaticContinuation: false,
@@ -43,6 +62,20 @@ function readback(overrides: Record<string, unknown> = {}): Record<string, unkno
 test("projects a matching fresh authoritative context without granting execution", () => {
   const projection = projectAuthoritativeWorkContext(readback(), createExecutionBinding(binding));
   assert.equal(projection.status, "PROVEN");
+  assert.deepEqual(projection.goal, {
+    goalId: "goal-1",
+    goalRef: "goal-ref-1",
+    goalVersionId: binding.goalVersionId,
+    intentId: "intent-1",
+  });
+  assert.equal(projection.repository?.repositoryId, "repository-1");
+  assert.equal(projection.repository?.currentHead, binding.expectedHead);
+  assert.equal(projection.worktree?.identityStatus, "PROVEN");
+  assert.equal(projection.worktree?.goalBinding, "PROVEN");
+  assert.equal(projection.binding.coherence, "PROVEN");
+  assert.equal(projection.authority, "CLOUD_AUTHORITATIVE");
+  assert.equal(projection.source, "CLOUD_CONTROL_PLANE");
+  assert.equal(projection.observedAt, "2026-09-14T02:30:00.000Z");
   assert.equal(projection.executionAuthorized, false);
   assert.equal(projection.automaticContinuation, false);
   assert.match(projection.reason, /execution authority remains false/);
@@ -71,4 +104,15 @@ test("context admission guards every operation and delegates only after a matchi
   assert.equal(admission.currentProjection?.status, "PROVEN");
   const blocked = new AuthoritativeWorkContextAdmission({ read: async () => { throw new Error("Cloud unavailable"); } }, new FailClosedAdmission());
   await assert.rejects(() => blocked.admitTurnStart({ binding: executionBinding, repository: { head: binding.expectedHead }, lease: { status: "ACTIVE", leaseId: binding.leaseId, epoch: binding.epoch, fencingToken: binding.fencingToken } }), /AUTHORITATIVE_WORK_CONTEXT_NOT_PROVEN/);
+});
+
+test("exposes a read-only unavailable projection without opening the admission boundary", async () => {
+  const executionBinding = createExecutionBinding(binding);
+  const admission = new AuthoritativeWorkContextAdmission({ read: async () => { throw new Error("Cloud unavailable"); } }, new FailClosedAdmission());
+  const projection = await admission.read(executionBinding);
+  assert.equal(projection.status, "UNAVAILABLE");
+  assert.equal(projection.executionAuthorized, false);
+  assert.equal(projection.automaticContinuation, false);
+  assert.equal(projection.binding.coherence, "UNAVAILABLE");
+  await assert.rejects(() => admission.admitTurnStart({ binding: executionBinding, repository: { head: binding.expectedHead }, lease: { status: "ACTIVE", leaseId: binding.leaseId, epoch: binding.epoch, fencingToken: binding.fencingToken } }), /AUTHORITATIVE_WORK_CONTEXT_NOT_PROVEN/);
 });
