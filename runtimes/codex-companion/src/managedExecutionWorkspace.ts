@@ -1,0 +1,216 @@
+import { resolve } from "node:path";
+import { createExecutionBinding, type AuthorityLeaseSnapshot, type CodexExecutionBinding, type CodexExecutionBindingInput, type RepositoryReadback } from "./executionBinding.js";
+import type { IsolatedWorkspace, IsolatedWorkspaceProvider } from "./isolatedWorkspace.js";
+
+/** The immutable Goal/repository identity admitted for one managed run. */
+export interface ManagedExecutionRunBinding {
+  goalVersionId: string;
+  repositoryBindingId: string;
+  expectedBranch: string;
+  execution: CodexExecutionBindingInput;
+}
+
+export interface ManagedExecutionBindingReadback {
+  goalVersionId: string;
+  repositoryBindingId: string;
+  canonicalPath: string;
+  worktreePath: string;
+  branch: string;
+  head: string;
+  worktreeIdentity: "PROVEN" | "NOT_PROVEN";
+}
+
+export interface ManagedExecutionCustodyReadback {
+  writerAuthority: "ACTIVE" | "RELEASED" | "UNPROVEN";
+  lease: AuthorityLeaseSnapshot | null;
+}
+
+export interface ManagedExecutionAuthorityReadback {
+  binding: ManagedExecutionBindingReadback;
+  repository: RepositoryReadback;
+  custody: ManagedExecutionCustodyReadback;
+}
+
+/**
+ * Adapter for the existing authoritative Goal/binding/custody path.
+ *
+ * The lifecycle never manufactures this evidence. A Cloud-backed adapter can
+ * implement this port, while tests may provide a deterministic readback stub.
+ */
+export interface ManagedExecutionAuthorityPort {
+  read(binding: CodexExecutionBinding, workspace: IsolatedWorkspace, expectedBranch: string): Promise<ManagedExecutionAuthorityReadback>;
+}
+
+/**
+ * The only workspace context exposed to a managed execution callback.
+ * `requireIsolatedWorkspace` is a literal true so a managed callback cannot
+ * accidentally fall back to the canonical repository cwd.
+ */
+export interface ManagedExecutionWorkspaceContext extends IsolatedWorkspace {
+  readonly repositoryPath: string;
+  readonly requireIsolatedWorkspace: true;
+  readonly binding: CodexExecutionBinding;
+  readonly branch: string;
+  readonly repository: RepositoryReadback;
+  readonly lease: AuthorityLeaseSnapshot;
+  readonly authorityReadback: ManagedExecutionAuthorityReadback;
+}
+
+export interface ManagedExecutionWorkspaceLifecycleOptions {
+  provider: IsolatedWorkspaceProvider;
+  authority: ManagedExecutionAuthorityPort;
+}
+
+function nonEmpty(value: string, name: string): void {
+  if (typeof value !== "string" || value.trim() === "") throw new Error(`${name} must be non-empty.`);
+}
+
+function assertRunBinding(input: ManagedExecutionRunBinding): void {
+  if (!input || typeof input !== "object") throw new Error("MANAGED_BINDING_REQUIRED: an exact Goal/repository/worktree binding is required.");
+  nonEmpty(input.goalVersionId, "goalVersionId");
+  nonEmpty(input.repositoryBindingId, "repositoryBindingId");
+  nonEmpty(input.expectedBranch, "expectedBranch");
+  if (!input.execution || typeof input.execution !== "object") throw new Error("MANAGED_BINDING_REQUIRED: execution binding is missing.");
+  if (input.execution.goalVersionId !== input.goalVersionId) throw new Error("MANAGED_BINDING_MISMATCH: Goal identity does not match the execution binding.");
+  if (input.execution.repositoryBindingId !== input.repositoryBindingId) throw new Error("MANAGED_BINDING_MISMATCH: repository identity does not match the execution binding.");
+}
+
+function assertWorkspaceIdentity(workspace: IsolatedWorkspace, expectedHead: string): void {
+  if (!workspace || typeof workspace !== "object") throw new Error("ISOLATED_WORKSPACE_REQUIRED: workspace provider returned no workspace.");
+  nonEmpty(workspace.path, "workspace.path");
+  nonEmpty(workspace.canonicalPath, "workspace.canonicalPath");
+  nonEmpty(workspace.baselineHead, "workspace.baselineHead");
+  if (workspace.baselineHead !== expectedHead) throw new Error("ISOLATED_WORKSPACE_BASELINE_STALE: admitted workspace baseline HEAD does not match the execution baseline.");
+  if (resolve(workspace.path) === resolve(workspace.canonicalPath)) throw new Error("ISOLATED_WORKSPACE_REQUIRED: canonical repository cannot be an execution workspace.");
+}
+
+function assertAuthorityReadback(readback: ManagedExecutionAuthorityReadback, binding: CodexExecutionBinding, workspace: IsolatedWorkspace, expectedBranch: string): asserts readback is ManagedExecutionAuthorityReadback & { custody: { lease: AuthorityLeaseSnapshot } } {
+  if (!readback || typeof readback !== "object") throw new Error("MANAGED_AUTHORITY_NOT_PROVEN: authoritative readback is missing.");
+  const identity = readback.binding;
+  if (!identity || typeof identity !== "object") throw new Error("GOAL_WORKTREE_BINDING_NOT_PROVEN: authoritative binding readback is missing.");
+  if (identity.goalVersionId !== binding.goalVersionId || identity.repositoryBindingId !== binding.repositoryBindingId) throw new Error("GOAL_WORKTREE_BINDING_MISMATCH: Goal or repository identity does not match the admitted binding.");
+  if (resolve(identity.canonicalPath) !== resolve(workspace.canonicalPath) || resolve(identity.worktreePath) !== resolve(workspace.path)) throw new Error("GOAL_WORKTREE_BINDING_MISMATCH: canonical/worktree paths do not match the admitted workspace.");
+  if (identity.branch !== expectedBranch) throw new Error("GOAL_WORKTREE_BINDING_MISMATCH: branch does not match the admitted binding.");
+  if (identity.head !== binding.expectedHead || readback.repository?.head !== binding.expectedHead) throw new Error("GOAL_WORKTREE_BINDING_MISMATCH: authoritative HEAD is stale or ambiguous.");
+  if (identity.worktreeIdentity !== "PROVEN") throw new Error("GOAL_WORKTREE_BINDING_NOT_PROVEN: worktree identity is not proven.");
+  const custody = readback.custody;
+  const lease = custody?.lease;
+  if (!custody || custody.writerAuthority !== "ACTIVE" || !lease || lease.status !== "ACTIVE") throw new Error("WRITER_CUSTODY_NOT_PROVEN: authoritative active writer custody is required before mutation.");
+  if (lease.leaseId !== binding.leaseId || lease.epoch !== binding.epoch || lease.fencingToken !== binding.fencingToken) throw new Error("WRITER_CUSTODY_MISMATCH: custody lease does not match the admitted execution binding.");
+}
+
+function samePaths(left: readonly string[], right: readonly string[]): boolean {
+  if (left.length !== right.length) return false;
+  const a = [...left].sort();
+  const b = [...right].sort();
+  return a.every((path, index) => path === b[index]);
+}
+
+function aggregateFailures(runFailure: unknown, disposalFailure: unknown): Error {
+  const runError = runFailure instanceof Error ? runFailure : new Error(String(runFailure));
+  const disposeError = disposalFailure instanceof Error ? disposalFailure : new Error(String(disposalFailure));
+  return new AggregateError([runError, disposeError], `MANAGED_WORKSPACE_LIFECYCLE_FAILED: ${runError.message}; disposal: ${disposeError.message}`);
+}
+
+// A process-wide guard prevents two lifecycle instances from concurrently
+// presenting themselves as the single local writer for the same canonical repo.
+const activeCanonicalWriters = new Set<string>();
+
+/**
+ * Enforces the managed workspace lifecycle around one callback.
+ *
+ * Mutation is admitted only after a fresh authoritative binding and active
+ * writer-custody readback. The local overlap guard is an additional safety
+ * fence; it is never treated as Cloud custody. Dirty/advanced workspaces are
+ * deliberately preserved for explicit handoff instead of being cleaned.
+ */
+export class ManagedExecutionWorkspaceLifecycle {
+  private busy = false;
+  private workspace?: IsolatedWorkspace;
+
+  constructor(private readonly options: ManagedExecutionWorkspaceLifecycleOptions) {}
+
+  get activeWorkspace(): IsolatedWorkspace | undefined {
+    return this.workspace;
+  }
+
+  async run<T>(bindingInput: ManagedExecutionRunBinding, callback: (workspace: ManagedExecutionWorkspaceContext) => Promise<T>): Promise<T> {
+    assertRunBinding(bindingInput);
+    if (typeof callback !== "function") throw new Error("MANAGED_WORKSPACE_CALLBACK_REQUIRED: an execution callback is required.");
+    if (this.busy) throw new Error("MANAGED_WORKSPACE_OVERLAP: another managed execution workspace is active.");
+
+    this.busy = true;
+    let workspace: IsolatedWorkspace | undefined;
+    let canonicalKey: string | undefined;
+    let safeToDispose = false;
+    let canonicalBefore: readonly string[] | undefined;
+    let result!: T;
+    let runFailure: unknown;
+    let disposalFailure: unknown;
+    try {
+      const expectedHead = bindingInput.execution.expectedHead;
+      workspace = await this.options.provider.create(expectedHead);
+      this.workspace = workspace;
+      assertWorkspaceIdentity(workspace, expectedHead);
+      // The provider has returned a validated non-canonical workspace. It is
+      // safe to dispose this fresh fixture on a pre-callback admission error;
+      // later execution/custody failures explicitly revoke this flag.
+      safeToDispose = true;
+      canonicalKey = resolve(workspace.canonicalPath);
+      if (activeCanonicalWriters.has(canonicalKey)) throw new Error("MANAGED_WORKSPACE_OVERLAP: another managed execution writer is active for this canonical repository.");
+      activeCanonicalWriters.add(canonicalKey);
+
+      canonicalBefore = await this.options.provider.readChangedPaths(workspace.canonicalPath);
+      if (!Array.isArray(canonicalBefore)) throw new Error("MANAGED_CANONICAL_READBACK_INVALID: canonical changed-path readback is not a list.");
+      const observedHead = await this.options.provider.readHead(workspace.path);
+      if (observedHead !== expectedHead) throw new Error("ISOLATED_WORKSPACE_BASELINE_STALE: workspace HEAD changed before managed execution started.");
+      const inheritedChanges = await this.options.provider.readChangedPaths(workspace.path);
+      if (inheritedChanges.length > 0) throw new Error("ISOLATED_WORKSPACE_NOT_CLEAN: managed execution workspace contains inherited changes.");
+
+      const binding = createExecutionBinding(bindingInput.execution);
+      const authorityReadback = await this.options.authority.read(binding, workspace, bindingInput.expectedBranch);
+      assertAuthorityReadback(authorityReadback, binding, workspace, bindingInput.expectedBranch);
+
+      result = await callback({
+        ...workspace,
+        repositoryPath: workspace.path,
+        requireIsolatedWorkspace: true,
+        binding,
+        branch: bindingInput.expectedBranch,
+        repository: authorityReadback.repository,
+        lease: authorityReadback.custody.lease,
+        authorityReadback,
+      });
+
+      const finalHead = await this.options.provider.readHead(workspace.path);
+      if (finalHead !== expectedHead) {
+        safeToDispose = false;
+        runFailure = new Error("MANAGED_WORKSPACE_HEAD_ADVANCED: managed execution changed the workspace HEAD; custody handoff is required before disposal.");
+      }
+
+      const canonicalAfter = await this.options.provider.readChangedPaths(workspace.canonicalPath);
+      if (!Array.isArray(canonicalAfter) || !samePaths(canonicalBefore ?? [], canonicalAfter)) {
+        safeToDispose = false;
+        runFailure = new Error("MANAGED_CANONICAL_OVERLAP: canonical repository changed during managed execution; writer overlap requires reconciliation.");
+      }
+    } catch (error) {
+      runFailure = runFailure ?? error;
+    }
+
+    if (workspace && safeToDispose) {
+      try {
+        await this.options.provider.dispose(workspace);
+      } catch (error) {
+        disposalFailure = error;
+      }
+    }
+    if (canonicalKey) activeCanonicalWriters.delete(canonicalKey);
+    this.workspace = undefined;
+    this.busy = false;
+
+    if (runFailure && disposalFailure) throw aggregateFailures(runFailure, disposalFailure);
+    if (runFailure) throw runFailure;
+    if (disposalFailure) throw disposalFailure;
+    return result;
+  }
+}
