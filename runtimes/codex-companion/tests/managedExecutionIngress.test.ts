@@ -87,6 +87,7 @@ function provider(overrides: Partial<IsolatedWorkspaceProvider> = {}): IsolatedW
     async createNamed(head, ref) { calls.push(`createNamed:${head}:${ref}`); return admitted; },
     async readHead(path) { calls.push(`readHead:${path}`); return expectedHead; },
     async readChangedPaths(path) { calls.push(`readChangedPaths:${path}`); return []; },
+    async readChangedPathSnapshots(path) { calls.push(`readChangedPathSnapshots:${path}`); return []; },
     async dispose(workspace) { calls.push(`dispose:${workspace.path}`); },
     ...overrides,
   };

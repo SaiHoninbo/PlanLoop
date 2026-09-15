@@ -113,6 +113,7 @@ function provider(): IsolatedWorkspaceProvider & { calls: string[] } {
     async createNamed(head, branch) { calls.push(`createNamed:${head}:${branch}`); return { ...workspace, baselineHead: head, branchRef: branch }; },
     async readHead(path) { calls.push(`readHead:${path}`); return expectedHead; },
     async readChangedPaths(path) { calls.push(`readChangedPaths:${path}`); return []; },
+    async readChangedPathSnapshots(path) { calls.push(`readChangedPathSnapshots:${path}`); return []; },
     async dispose(value) { calls.push(`dispose:${value.path}`); },
   };
 }

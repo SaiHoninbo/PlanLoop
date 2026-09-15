@@ -1,5 +1,6 @@
 import { execFile as nodeExecFile } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { lstat, mkdtemp, readFile, readlink, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -12,6 +13,12 @@ export interface IsolatedWorkspace {
   canonicalPath: string;
   /** Present when the worktree is bound to a named Goal branch. */
   branchRef?: string;
+}
+
+/** A deterministic snapshot of one currently changed path. */
+export interface ChangedPathSnapshot {
+  path: string;
+  digest: string;
 }
 
 export interface NamedWorkspaceRetirementProof {
@@ -27,6 +34,8 @@ export interface IsolatedWorkspaceProvider {
   createNamed?(expectedHead: string, branchRef: string): Promise<IsolatedWorkspace & { branchRef: string }>;
   readHead(workspacePath: string): Promise<string>;
   readChangedPaths(workspacePath: string): Promise<readonly string[]>;
+  /** Read changed paths together with content/type digests for drift detection. */
+  readChangedPathSnapshots(workspacePath: string): Promise<readonly ChangedPathSnapshot[]>;
   dispose(workspace: IsolatedWorkspace): Promise<void>;
 }
 
@@ -43,6 +52,39 @@ function parseStatusPaths(status: string): readonly string[] {
     if (path) paths.push(path);
   }
   return paths.sort();
+}
+
+function assertSafeRelativePath(path: string): void {
+  if (typeof path !== "string" || path.length === 0 || path.startsWith("/") || path.split("/").includes("..")) {
+    throw new Error("ISOLATED_WORKSPACE_PATH_INVALID: changed path is not a safe relative path.");
+  }
+}
+
+async function digestChangedPath(workspacePath: string, path: string): Promise<string> {
+  assertSafeRelativePath(path);
+  const absolutePath = join(resolve(workspacePath), path);
+  const hash = createHash("sha256");
+  let stat: Awaited<ReturnType<typeof lstat>>;
+  try {
+    stat = await lstat(absolutePath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      hash.update("deleted\0");
+      return hash.digest("hex");
+    }
+    throw error;
+  }
+  hash.update(`${stat.mode.toString(8)}\0`);
+  if (stat.isSymbolicLink()) {
+    hash.update("symlink\0");
+    hash.update(await readlink(absolutePath), "utf8");
+  } else if (stat.isFile()) {
+    hash.update("file\0");
+    hash.update(await readFile(absolutePath));
+  } else {
+    throw new Error("ISOLATED_WORKSPACE_PATH_UNSUPPORTED: changed path is not a regular file or symlink.");
+  }
+  return hash.digest("hex");
 }
 
 function assertBranchRef(branchRef: string): void {
@@ -110,6 +152,11 @@ export class GitIsolatedWorkspaceProvider implements IsolatedWorkspaceProvider {
 
   async readChangedPaths(workspacePath: string): Promise<readonly string[]> {
     return parseStatusPaths((await this.run(["status", "--porcelain=v1", "--untracked-files=all"], resolve(workspacePath))).stdout);
+  }
+
+  async readChangedPathSnapshots(workspacePath: string): Promise<readonly ChangedPathSnapshot[]> {
+    const paths = await this.readChangedPaths(workspacePath);
+    return Promise.all(paths.map(async path => ({ path, digest: await digestChangedPath(workspacePath, path) })));
   }
 
   async dispose(workspace: IsolatedWorkspace): Promise<void> {

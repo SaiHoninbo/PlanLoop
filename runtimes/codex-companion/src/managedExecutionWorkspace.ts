@@ -1,6 +1,6 @@
 import { resolve } from "node:path";
 import { createExecutionBinding, type AuthorityLeaseSnapshot, type CodexExecutionBinding, type CodexExecutionBindingInput, type RepositoryReadback } from "./executionBinding.js";
-import type { IsolatedWorkspace, IsolatedWorkspaceProvider } from "./isolatedWorkspace.js";
+import type { ChangedPathSnapshot, IsolatedWorkspace, IsolatedWorkspaceProvider } from "./isolatedWorkspace.js";
 
 /** The immutable Goal/repository identity admitted for one managed run. */
 export interface ManagedExecutionRunBinding {
@@ -107,11 +107,20 @@ function assertAuthorityReadback(readback: ManagedExecutionAuthorityReadback, bi
   if (lease.leaseId !== binding.leaseId || lease.epoch !== binding.epoch || lease.fencingToken !== binding.fencingToken) throw new Error("WRITER_CUSTODY_MISMATCH: custody lease does not match the admitted execution binding.");
 }
 
-function samePaths(left: readonly string[], right: readonly string[]): boolean {
+function sameSnapshots(left: readonly ChangedPathSnapshot[], right: readonly ChangedPathSnapshot[]): boolean {
   if (left.length !== right.length) return false;
-  const a = [...left].sort();
-  const b = [...right].sort();
-  return a.every((path, index) => path === b[index]);
+  const normalize = (snapshots: readonly ChangedPathSnapshot[]) => [...snapshots]
+    .map(snapshot => `${snapshot.path}\0${snapshot.digest}`)
+    .sort();
+  const a = normalize(left);
+  const b = normalize(right);
+  return a.every((snapshot, index) => snapshot === b[index]);
+}
+
+function assertSnapshots(value: readonly ChangedPathSnapshot[] | undefined): asserts value is readonly ChangedPathSnapshot[] {
+  if (!Array.isArray(value) || value.some(snapshot => !snapshot || typeof snapshot.path !== "string" || snapshot.path.length === 0 || typeof snapshot.digest !== "string" || snapshot.digest.length === 0)) {
+    throw new Error("MANAGED_CANONICAL_READBACK_INVALID: canonical changed-path digest readback is invalid.");
+  }
 }
 
 function aggregateFailures(runFailure: unknown, disposalFailure: unknown): Error {
@@ -151,7 +160,7 @@ export class ManagedExecutionWorkspaceLifecycle {
     let workspace: IsolatedWorkspace | undefined;
     let canonicalKey: string | undefined;
     let safeToDispose = false;
-    let canonicalBefore: readonly string[] | undefined;
+    let canonicalBefore: readonly ChangedPathSnapshot[] | undefined;
     let result!: T;
     let runFailure: unknown;
     let disposalFailure: unknown;
@@ -174,8 +183,11 @@ export class ManagedExecutionWorkspaceLifecycle {
       if (activeCanonicalWriters.has(canonicalKey)) throw new Error("MANAGED_WORKSPACE_OVERLAP: another managed execution writer is active for this canonical repository.");
       activeCanonicalWriters.add(canonicalKey);
 
-      canonicalBefore = await this.options.provider.readChangedPaths(workspace.canonicalPath);
-      if (!Array.isArray(canonicalBefore)) throw new Error("MANAGED_CANONICAL_READBACK_INVALID: canonical changed-path readback is not a list.");
+      if (typeof this.options.provider.readChangedPathSnapshots !== "function") {
+        throw new Error("MANAGED_CANONICAL_DIGEST_READBACK_REQUIRED: canonical byte-level drift evidence is required before managed mutation.");
+      }
+      canonicalBefore = await this.options.provider.readChangedPathSnapshots(workspace.canonicalPath);
+      assertSnapshots(canonicalBefore);
       const observedHead = await this.options.provider.readHead(workspace.path);
       if (observedHead !== expectedHead) throw new Error("ISOLATED_WORKSPACE_BASELINE_STALE: workspace HEAD changed before managed execution started.");
       const inheritedChanges = await this.options.provider.readChangedPaths(workspace.path);
@@ -202,10 +214,11 @@ export class ManagedExecutionWorkspaceLifecycle {
         runFailure = new Error("MANAGED_WORKSPACE_HEAD_ADVANCED: managed execution changed the workspace HEAD; custody handoff is required before disposal.");
       }
 
-      const canonicalAfter = await this.options.provider.readChangedPaths(workspace.canonicalPath);
-      if (!Array.isArray(canonicalAfter) || !samePaths(canonicalBefore ?? [], canonicalAfter)) {
+      const canonicalAfter = await this.options.provider.readChangedPathSnapshots(workspace.canonicalPath);
+      assertSnapshots(canonicalAfter);
+      if (!sameSnapshots(canonicalBefore ?? [], canonicalAfter)) {
         safeToDispose = false;
-        runFailure = new Error("MANAGED_CANONICAL_OVERLAP: canonical repository changed during managed execution; writer overlap requires reconciliation.");
+        runFailure = new Error("MANAGED_CANONICAL_OVERLAP: canonical repository paths or bytes changed during managed execution; writer overlap requires reconciliation.");
       }
     } catch (error) {
       runFailure = runFailure ?? error;

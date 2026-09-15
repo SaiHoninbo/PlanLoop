@@ -27,6 +27,28 @@ test("Git isolated workspace provider verifies baseline and never uses canonical
   assert.deepEqual(calls.map((call) => call.args.slice(0, 2)), [["rev-parse", "HEAD"], ["worktree", "add"], ["status", "--porcelain=v1"]]);
 });
 
+test("Git isolated workspace provider snapshots changed bytes for same-path drift detection", async () => {
+  const root = await mkdtemp(join(tmpdir(), "planloop-digest-test-"));
+  const canonical = join(root, "repo");
+  await mkdir(canonical);
+  try {
+    await execFile("git", ["init", "-b", "main"], { cwd: canonical });
+    await writeFile(join(canonical, "README.md"), "before\n", "utf8");
+    await execFile("git", ["add", "README.md"], { cwd: canonical });
+    await execFile("git", ["-c", "user.name=PlanLoop Test", "-c", "user.email=planloop@example.invalid", "commit", "-m", "fixture"], { cwd: canonical });
+    const provider = new GitIsolatedWorkspaceProvider(canonical, root);
+    await writeFile(join(canonical, "README.md"), "first\n", "utf8");
+    const before = await provider.readChangedPathSnapshots(canonical);
+    await writeFile(join(canonical, "README.md"), "second\n", "utf8");
+    const after = await provider.readChangedPathSnapshots(canonical);
+    assert.deepEqual(before.map(snapshot => snapshot.path), ["README.md"]);
+    assert.deepEqual(after.map(snapshot => snapshot.path), ["README.md"]);
+    assert.notEqual(before[0]?.digest, after[0]?.digest);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("Git isolated workspace provider fails closed on a stale canonical HEAD", async () => {
   const run: GitCommandRunner = async () => ({ stdout: "other-head\n", stderr: "" });
   const provider = new GitIsolatedWorkspaceProvider("/canonical/repo", "/tmp", run);

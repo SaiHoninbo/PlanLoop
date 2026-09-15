@@ -66,6 +66,7 @@ function provider(overrides: Partial<IsolatedWorkspaceProvider> = {}): IsolatedW
     async create(head) { calls.push(`create:${head}`); return admitted; },
     async readHead(path) { calls.push(`readHead:${path}`); return expectedHead; },
     async readChangedPaths(path) { calls.push(`readChangedPaths:${path}`); return []; },
+    async readChangedPathSnapshots(path) { calls.push(`readChangedPathSnapshots:${path}`); return []; },
     async dispose(workspace) { calls.push(`dispose:${workspace.path}`); },
     ...overrides,
   };
@@ -88,11 +89,11 @@ test("managed lifecycle proves binding and active custody before invoking the ca
   assert.equal(lifecycle.activeWorkspace, undefined);
   assert.deepEqual(worktree.calls, [
     `create:${expectedHead}`,
-    `readChangedPaths:${admitted.canonicalPath}`,
+    `readChangedPathSnapshots:${admitted.canonicalPath}`,
     `readHead:${admitted.path}`,
     `readChangedPaths:${admitted.path}`,
     `readHead:${admitted.path}`,
-    `readChangedPaths:${admitted.canonicalPath}`,
+    `readChangedPathSnapshots:${admitted.canonicalPath}`,
     `dispose:${admitted.path}`,
   ]);
 });
@@ -182,10 +183,10 @@ test("canonical drift during execution fails closed and preserves the isolated w
   let canonicalReads = 0;
   let disposed = false;
   const worktree = provider({
-    async readChangedPaths(path) {
+    async readChangedPathSnapshots(path) {
       if (path === admitted.canonicalPath) {
         canonicalReads += 1;
-        return canonicalReads === 1 ? [] : ["foreign/live-writer.ts"];
+        return canonicalReads === 1 ? [{ path: "foreign/live-writer.ts", digest: "before" }] : [{ path: "foreign/live-writer.ts", digest: "after" }];
       }
       return [];
     },
@@ -193,4 +194,34 @@ test("canonical drift during execution fails closed and preserves the isolated w
   });
   await assert.rejects(() => new ManagedExecutionWorkspaceLifecycle({ provider: worktree, authority: authority() }).run(runBinding, async () => "result"), /MANAGED_CANONICAL_OVERLAP/);
   assert.equal(disposed, false);
+});
+
+test("same canonical dirty path changing bytes fails closed even when its path set is unchanged", async () => {
+  let canonicalReads = 0;
+  let disposed = false;
+  const worktree = provider({
+    async readChangedPathSnapshots(path) {
+      if (path === admitted.canonicalPath) {
+        canonicalReads += 1;
+        return [{ path: "foreign/live-writer.ts", digest: canonicalReads === 1 ? "sha-before" : "sha-after" }];
+      }
+      return [];
+    },
+    async dispose() { disposed = true; },
+  });
+  await assert.rejects(
+    () => new ManagedExecutionWorkspaceLifecycle({ provider: worktree, authority: authority() }).run(runBinding, async () => "result"),
+    /MANAGED_CANONICAL_OVERLAP/,
+  );
+  assert.equal(disposed, false);
+});
+
+test("missing canonical digest readback fails closed before invoking the callback", async () => {
+  const worktree = provider({ readChangedPathSnapshots: undefined as never });
+  let callbackCalled = false;
+  await assert.rejects(
+    () => new ManagedExecutionWorkspaceLifecycle({ provider: worktree, authority: authority() }).run(runBinding, async () => { callbackCalled = true; return undefined; }),
+    /MANAGED_CANONICAL_DIGEST_READBACK_REQUIRED/,
+  );
+  assert.equal(callbackCalled, false);
 });

@@ -615,6 +615,7 @@ export function evaluateGoalGitCustody(input: GoalGitCustodyEvaluationInput): Go
   }
 
   const retirementEligible = proofs.remoteContainmentProven
+    && proofs.durableEscrowOutsideDisposableWorkspace
     && observation.worktreeState === "CLEAN"
     && observation.indexState === "EMPTY"
     && observation.untrackedState === "NONE"
@@ -622,7 +623,10 @@ export function evaluateGoalGitCustody(input: GoalGitCustodyEvaluationInput): Go
     && !proofs.childGoalReferencesCustody
     && !authority.supersedingWriterActive;
   if (proofs.retirementObserved && !retirementEligible) {
-    return decision("SOURCE_CUSTODY_CLOSED", false, false, true, false, "ALLOWED", { RETIREMENT_OBSERVATION_INCOMPLETE: true });
+    return decision("SOURCE_CUSTODY_CLOSED", false, false, true, false, "ALLOWED", {
+      RETIREMENT_OBSERVATION_INCOMPLETE: true,
+      DURABLE_ESCROW_NOT_EXTERNAL: !proofs.durableEscrowOutsideDisposableWorkspace,
+    });
   }
   if (proofs.retirementObserved) {
     return decision("RETIRED", false, false, true, true, "ALLOWED", {});
