@@ -14,6 +14,10 @@ export const MANAGED_TRANSPORT_BOOTSTRAP_MAX_TTL_SECONDS = 300;
 export const MANAGED_TRANSPORT_BOOTSTRAP_ISSUED_ACTION = "MANAGED_TRANSPORT_BOOTSTRAP_ISSUED" as const;
 export const MANAGED_TRANSPORT_BOOTSTRAP_CONSUMED_ACTION = "MANAGED_TRANSPORT_BOOTSTRAP_CONSUMED" as const;
 export const MANAGED_TRANSPORT_BOOTSTRAP_RESOURCE_TYPE = "MANAGED_TRANSPORT_BOOTSTRAP" as const;
+/** The PlanLoop grant is one-shot; this does not shorten a provider token. */
+export const MANAGED_TRANSPORT_BOOTSTRAP_LIFETIME_SEMANTICS = "PLANLOOP_GRANT_ONE_SHOT" as const;
+/** Remotely-managed cloudflared tokens remain valid until provider rotation. */
+export const MANAGED_TRANSPORT_PROVIDER_TOKEN_LIFETIME_SEMANTICS = "PROVIDER_TOKEN_UNTIL_ROTATION" as const;
 
 export interface ManagedTransportBootstrapRequest {
   deviceId: string;
@@ -72,7 +76,15 @@ export interface ManagedTransportBootstrapProvider {
   issue(
     input: ManagedTransportBootstrapBinding,
     context: { tunnelHostname: string; ttlSeconds: number; now: number },
-  ): Promise<{ token: string }>;
+  ): Promise<ManagedTransportBootstrapProviderIssueResult>;
+}
+
+export interface ManagedTransportBootstrapProviderIssueResult {
+  token: string;
+  /** Provider adapters may replace the deployment-wide hostname per endpoint. */
+  tunnelHostname?: string;
+  /** Explicitly names the provider-token lifetime; never inferred from PlanLoop TTL. */
+  providerTokenLifetime?: typeof MANAGED_TRANSPORT_PROVIDER_TOKEN_LIFETIME_SEMANTICS;
 }
 
 export interface ManagedTransportBootstrapReplayStore {
@@ -472,14 +484,14 @@ export class ProviderManagedTransportBootstrapIssuer implements ManagedTransport
   ) {}
 
   async issue(input: ManagedTransportBootstrapBinding, context: { tunnelHostname: string; ttlSeconds: number; now: number }): Promise<ManagedTransportBootstrapResponse> {
-    let grant: { token: string };
+    let grant: ManagedTransportBootstrapProviderIssueResult;
     try {
       grant = await this.provider.issue(input, context);
     } catch (error) {
       if (error instanceof CloudDomainError) throw error;
       throw new CloudDomainError("MANAGED_TRANSPORT_BOOTSTRAP_PROVIDER_UNAVAILABLE", "managed transport provider is unavailable", 503);
     }
-    if (!grant || typeof grant.token !== "string") {
+    if (!grant || typeof grant.token !== "string" || (grant.providerTokenLifetime !== undefined && grant.providerTokenLifetime !== MANAGED_TRANSPORT_PROVIDER_TOKEN_LIFETIME_SEMANTICS)) {
       throw new CloudDomainError("MANAGED_TRANSPORT_BOOTSTRAP_PROVIDER_INVALID", "managed transport provider returned an invalid grant", 503);
     }
     const response: ManagedTransportBootstrapResponse = {
@@ -493,7 +505,7 @@ export class ProviderManagedTransportBootstrapIssuer implements ManagedTransport
       membershipId: input.membershipId,
       sessionId: input.sessionId,
       endpointIdentity: input.endpointIdentity,
-      tunnelHostname: context.tunnelHostname,
+      tunnelHostname: grant.tunnelHostname ?? context.tunnelHostname,
       token: grant.token,
       issuedAt: new Date(context.now).toISOString(),
       expiresAt: new Date(context.now + context.ttlSeconds * 1_000).toISOString(),

@@ -21,3 +21,4 @@ export * from "./vcltService.js";
 export * from "./engineeringIntentService.js";
 export * from "./pluginHumanBearerExchangeService.js";
 export * from "./managedTransportBootstrapService.js";
+export * from "./cloudflareManagedTransportProvider.js";
