@@ -6,11 +6,11 @@ final class CloudflareTunnelService: ObservableObject {
     @Published private(set) var snapshot = TunnelSnapshot()
 
     private let process = ManagedProcess()
-    private let keychain = KeychainStore()
     private let locator: BundleRuntimeLocator
     private let tunnelCommand = TunnelCommandBuilder()
     private let tokenFileStore: EphemeralTokenFileStore
     private var reachabilityTask: Task<Void, Never>?
+    private var pendingManagedTransportBootstrap: ManagedTransportBootstrapResponse?
 
     init(bundle: Bundle = .main, tokenFileStore: EphemeralTokenFileStore? = nil) {
         locator = BundleRuntimeLocator(bundle: bundle)
@@ -19,18 +19,31 @@ final class CloudflareTunnelService: ObservableObject {
     }
 
     func start(configuration: DesktopConfiguration) {
+        guard let bootstrap = pendingManagedTransportBootstrap else {
+            snapshot.state = .notConfigured
+            snapshot.message = "Cloud authority 尚未提供 managed transport bootstrap"
+            return
+        }
+        pendingManagedTransportBootstrap = nil
+        start(configuration: configuration, bootstrap: bootstrap)
+    }
+
+    /// Receives a validated one-shot credential from the identity lifecycle.
+    /// It is held in memory only until `start` consumes it.
+    func prepareManagedTransportBootstrap(_ bootstrap: ManagedTransportBootstrapResponse?) {
+        pendingManagedTransportBootstrap = bootstrap
+    }
+
+    private func start(configuration: DesktopConfiguration, bootstrap: ManagedTransportBootstrapResponse) {
         guard let cloudflaredURL = locator.cloudflaredURL,
               FileManager.default.isExecutableFile(atPath: cloudflaredURL.path) else {
             fail("缺少 bundled cloudflared")
             return
         }
-        guard !configuration.tunnelHostname.isEmpty else {
-            fail("請先設定 managed transport hostname")
-            return
-        }
-        guard let token = try? keychain.readTunnelToken(), !token.isEmpty else {
-            snapshot.state = .notConfigured
-            snapshot.message = "managed transport credential 尚未由內部 bootstrap 提供"
+        do {
+            try bootstrap.validateShape()
+        } catch {
+            fail("managed transport bootstrap 無效：\(error.localizedDescription)")
             return
         }
 
@@ -41,12 +54,12 @@ final class CloudflareTunnelService: ObservableObject {
         tokenFileStore.recoverStaleFile()
         snapshot = TunnelSnapshot(
             state: .starting,
-            endpoint: "https://\(configuration.tunnelHostname)/mcp",
+            endpoint: "https://\(bootstrap.tunnelHostname)/mcp",
             message: "正在啟動 managed transport…",
         )
 
         do {
-            let tokenFile = try createEphemeralTokenFile(token)
+            let tokenFile = try createEphemeralTokenFile(bootstrap.token)
             try process.start(
                 executableURL: cloudflaredURL,
                 arguments: tunnelCommand.arguments(tokenFileURL: tokenFile),
@@ -67,13 +80,13 @@ final class CloudflareTunnelService: ObservableObject {
                     } else {
                         self.snapshot = TunnelSnapshot(
                             state: .failed,
-                            endpoint: "https://\(configuration.tunnelHostname)/mcp",
+                            endpoint: "https://\(bootstrap.tunnelHostname)/mcp",
                             message: "managed transport process 已結束，exit code \(status)",
                         )
                     }
                 },
             )
-            beginReachabilityChecks(hostname: configuration.tunnelHostname)
+            beginReachabilityChecks(hostname: bootstrap.tunnelHostname)
         } catch {
             deleteEphemeralTokenFile()
             fail("managed transport 啟動失敗：\(error.localizedDescription)")
@@ -81,6 +94,7 @@ final class CloudflareTunnelService: ObservableObject {
     }
 
     func stop() {
+        pendingManagedTransportBootstrap = nil
         reachabilityTask?.cancel()
         reachabilityTask = nil
         deleteEphemeralTokenFile()

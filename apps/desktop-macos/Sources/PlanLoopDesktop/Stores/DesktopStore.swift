@@ -131,6 +131,9 @@ final class DesktopStore: ObservableObject {
         self.identityLifecycleService.onAuthorityChanged = { [weak self] authority in
             self?.applyIdentityAuthority(authority)
         }
+        self.identityLifecycleService.onManagedTransportBootstrapReady = { [weak self] bootstrap in
+            self?.tunnelService.prepareManagedTransportBootstrap(bootstrap)
+        }
         observeReadinessDependencies()
         refreshProductReadiness()
         refreshEngineeringWorkStatus()

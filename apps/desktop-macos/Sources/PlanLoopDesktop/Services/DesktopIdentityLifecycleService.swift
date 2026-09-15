@@ -56,6 +56,21 @@ protocol DesktopIdentityCloudAPI: Sendable {
     func closeControlSession(accessToken: String, sessionId: String) async throws
 }
 
+/// Optional transport bootstrap capability. Keeping this separate from the
+/// baseline identity API prevents fakes and read-only lifecycle callers from
+/// accidentally acquiring a tunnel credential operation.
+protocol DesktopManagedTransportBootstrapCloudAPI: Sendable {
+    func requestManagedTransportBootstrap(
+        accessToken: String,
+        deviceId: String,
+        organizationId: String,
+        workspaceId: String,
+        membershipId: String,
+        sessionId: String,
+        endpointIdentity: String,
+    ) async throws -> ManagedTransportBootstrapResponse
+}
+
 /// Optional, explicit transport for the one-time Genesis provider adoption.
 /// It is deliberately not part of `DesktopIdentityCloudAPI`, so normal
 /// identity lifecycle implementations and mocks cannot accidentally acquire
@@ -152,6 +167,7 @@ protocol AsyncDesktopBoundOAuthCredentialPersistence: DesktopBoundOAuthCredentia
 }
 
 extension CloudDeviceClient: DesktopIdentityCloudAPI {}
+extension CloudDeviceClient: DesktopManagedTransportBootstrapCloudAPI {}
 extension CloudDeviceClient: DesktopProviderGoalAdoptionCloudAPI {}
 extension CloudDeviceClient: DesktopGenesisAdmissionCloudAPI {}
 extension CloudDeviceClient: DesktopRepositoryBindingCloudAPI {}
@@ -434,6 +450,9 @@ final class DesktopIdentityLifecycleService: ObservableObject {
     var hasPendingEnrollmentApproval: Bool { pendingEnrollmentContext != nil }
 
     var onAuthorityChanged: ((DesktopIdentityAuthority?) -> Void)?
+    /// Delivers a validated, one-shot transport credential to the existing
+    /// tunnel adapter. The token never enters DesktopIdentityAuthority/UI.
+    var onManagedTransportBootstrapReady: ((ManagedTransportBootstrapResponse?) -> Void)?
     var onTrace: ((DesktopIdentityLifecycleTraceEvent) -> Void)?
     private(set) var traceEvents: [DesktopIdentityLifecycleTraceEvent] = []
     private(set) var startInvocationCount = 0
@@ -653,6 +672,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         activeCloud = nil
         activeCredential = nil
         activeLifecycleConfiguration = nil
+        onManagedTransportBootstrapReady?(nil)
         pendingEnrollmentContext = nil
         isApprovingPendingEnrollment = false
         onAuthorityChanged?(nil)
@@ -1463,6 +1483,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
                 now: Date(),
             )
             endpointIdentity = identity
+
         }
 
         let authority = DesktopIdentityAuthority(
@@ -1482,6 +1503,42 @@ final class DesktopIdentityLifecycleService: ObservableObject {
             repositoryBindings: managedRepositoryBindings,
         )
         activeAuthority = authority
+
+        // Transport bootstrap is requested only after the complete Desktop
+        // authority has been materialized (ACTIVE device, lease, session and
+        // endpoint). The secret stays in this lifecycle owner and is handed
+        // to the existing tunnel adapter through a one-shot callback.
+        if let managedRuntime, let endpointIdentity {
+            if let transportCloud = cloud as? any DesktopManagedTransportBootstrapCloudAPI {
+                let binding = ManagedTransportBootstrapBinding(
+                    organizationId: configuration.organizationId,
+                    deviceId: deviceId,
+                    workspaceId: configuration.workspaceId,
+                    membershipId: configuration.membershipId,
+                    sessionId: session.sessionId,
+                    endpointIdentity: endpointIdentity,
+                )
+                let bootstrap = try await transportCloud.requestManagedTransportBootstrap(
+                    accessToken: accessToken,
+                    deviceId: deviceId,
+                    organizationId: configuration.organizationId,
+                    workspaceId: configuration.workspaceId,
+                    membershipId: configuration.membershipId,
+                    sessionId: session.sessionId,
+                    endpointIdentity: endpointIdentity,
+                )
+                do {
+                    try bootstrap.validate(for: binding)
+                } catch {
+                    throw DesktopIdentityLifecycleError.responseBindingMismatch
+                }
+                onManagedTransportBootstrapReady?(bootstrap)
+                trace("managedTransportBootstrap.validated", detail: "device=\(deviceId) endpoint=\(endpointIdentity)")
+            } else {
+                onManagedTransportBootstrapReady?(nil)
+                trace("managedTransportBootstrap.unavailable", detail: "cloud adapter does not implement managed transport")
+            }
+        }
         snapshot = DesktopIdentityLifecycleSnapshot(
             state: .active,
             deviceId: authority.deviceId,
@@ -1671,6 +1728,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         activeCloud = nil
         activeCredential = nil
         activeLifecycleConfiguration = nil
+        onManagedTransportBootstrapReady?(nil)
         pendingEnrollmentContext = nil
         isApprovingPendingEnrollment = false
         onAuthorityChanged?(nil)

@@ -20,3 +20,4 @@ export * from "./managedExecutionAuthority.js";
 export * from "./vcltService.js";
 export * from "./engineeringIntentService.js";
 export * from "./pluginHumanBearerExchangeService.js";
+export * from "./managedTransportBootstrapService.js";

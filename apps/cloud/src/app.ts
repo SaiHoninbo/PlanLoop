@@ -38,6 +38,8 @@ import { batchDeleteProjectCards, createProject, createProjectCard, listProjectC
 import { getGoalVclt } from "./vcltService.js";
 import { appendEngineeringIntentRevision, createEngineeringIntent, linkEngineeringIntentGoal, projectPmBootstrap, readEngineeringIntent, recordEngineeringProposalDecision } from "./engineeringIntentService.js";
 import { readAuthoritativeEngineeringWorkStatus } from "./engineeringWorkStatusService.js";
+import { issueManagedTransportBootstrap, type ManagedTransportBootstrapRuntime } from "./managedTransportBootstrapService.js";
+import { assertApprovedPluginIssuer } from "./pluginHumanBearerExchangeService.js";
 
 const uuid = z.string().uuid();
 const enrollmentSchema = z.object({
@@ -88,6 +90,10 @@ const repositoryBindSchema = z.object({ repositoryId: uuid }).strict();
 const activeGoalSchema = z.object({ activeGoalRef: z.string().trim().min(1).max(256) }).strict();
 const capabilityIssueSchema = z.object({ ttlSeconds: z.number().int().min(1).max(900).optional() }).strict();
 const endpointSchema = z.object({ endpointIdentity: z.string().regex(/^[A-Za-z0-9_-]{16,256}$/) }).strict();
+const managedTransportBootstrapSchema = z.object({
+  sessionId: uuid,
+  endpointIdentity: z.string().regex(/^[A-Za-z0-9_-]{16,256}$/),
+}).strict();
 const discoveryExchangeSchema = endpointSchema;
 const desktopLeaseScopeSchema = z.object({ organizationId: uuid, workspaceId: uuid, membershipId: uuid }).strict();
 const desktopPolicyUpdateSchema = z.object({ organizationId: uuid, desktopConcurrentLimit: z.number().int().min(1).max(32) }).strict();
@@ -341,6 +347,7 @@ export interface CloudAppDependencies {
   readiness?: () => Promise<void>;
   writerLeaseCustody?: WriterLeaseCustodyStore;
   humanAccessTokenValidation?: ValidateCloudHumanAccessTokenOptions;
+  managedTransportBootstrap?: ManagedTransportBootstrapRuntime;
 }
 
 async function validateHumanBearer(
@@ -755,6 +762,43 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       return reply.send(endpoint);
     } catch (error) {
       const domain = asCloudError(error, "ENDPOINT_REGISTRATION_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  /**
+   * Issues a short-lived, one-shot transport bootstrap only after the same
+   * Cloud authority used by Desktop identity has been proven. The opaque
+   * credential is never persisted or logged by this route; an injected
+   * adapter owns the provider-specific issuance details.
+   */
+  app.post<{ Params: { deviceId: string } }>("/v1/devices/:deviceId/managed-transport/bootstrap", async (request, reply) => {
+    try {
+      reply.header("cache-control", "no-store");
+      if (!dependencies.controlPlaneStore || !dependencies.desktopConcurrencyStore) {
+        throw new CloudDomainError("RUNTIME_NOT_READY", "managed transport authority dependencies are not configured", 503);
+      }
+      const params = devicePathSchema.parse(request.params);
+      const body = managedTransportBootstrapSchema.parse(request.body);
+      const identity = await validateHumanBearer(request, dependencies);
+      assertApprovedPluginIssuer(identity);
+      const response = await issueManagedTransportBootstrap(
+        identity,
+        { deviceId: params.deviceId, sessionId: body.sessionId, endpointIdentity: body.endpointIdentity },
+        dependencies.managedTransportBootstrap,
+        {
+          deviceStore: dependencies.deviceStore,
+          controlPlaneStore: dependencies.controlPlaneStore,
+          desktopConcurrencyStore: dependencies.desktopConcurrencyStore,
+          resolveMembership: async (validatedIdentity, workspaceId) => {
+            const membership = await dependencies.resolveMembership(validatedIdentity, workspaceId);
+            return { membershipActive: membership.membershipActive, membershipId: membership.membershipId };
+          },
+        },
+      );
+      return reply.code(201).send(response);
+    } catch (error) {
+      const domain = asCloudError(error, "MANAGED_TRANSPORT_BOOTSTRAP_REJECTED", 403);
       return reply.code(domain.httpStatus).send({ error: domain.code });
     }
   });

@@ -86,6 +86,11 @@ struct ControlSessionResponse: Decodable {
     let status: String
 }
 
+private struct ManagedTransportBootstrapRequestBody: Encodable {
+    let sessionId: String
+    let endpointIdentity: String
+}
+
 /// The exact, bounded input needed for the one-time Genesis-created placeholder
 /// to provider Goal handoff. This is intentionally separate from the normal
 /// Desktop identity bootstrap surface so a caller cannot accidentally adopt a
@@ -593,6 +598,7 @@ private enum CloudRequestOperation {
     case enrollmentApproval
     case controlSession
     case endpointRegistration
+    case managedTransportBootstrap
     case desktopLeaseAcquire
     case desktopLeaseRelease
     case repositoryDeclaration
@@ -611,6 +617,7 @@ private enum CloudRequestOperation {
         case .enrollmentApproval: return "enrollmentApproval"
         case .controlSession: return "controlSession"
         case .endpointRegistration: return "endpointRegistration"
+        case .managedTransportBootstrap: return "managedTransportBootstrap"
         case .desktopLeaseAcquire: return "desktopLeaseAcquire"
         case .desktopLeaseRelease: return "desktopLeaseRelease"
         case .repositoryDeclaration: return "repositoryDeclaration"
@@ -630,6 +637,7 @@ private enum CloudRequestOperation {
         case .enrollmentStatus, .enrollmentApproval: return "/v1/devices/enrollment-requests/:requestId"
         case .controlSession: return "/v1/control-sessions"
         case .endpointRegistration: return "/v1/devices/:deviceId/endpoint"
+        case .managedTransportBootstrap: return "/v1/devices/:deviceId/managed-transport/bootstrap"
         case .desktopLeaseAcquire: return "/v1/devices/:deviceId/desktop-lease"
         case .desktopLeaseRelease: return "/v1/devices/:deviceId/desktop-lease"
         case .repositoryDeclaration: return "/v1/repositories/declarations"
@@ -844,6 +852,57 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, @unchecked Se
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONEncoder().encode(EndpointRegistrationBody(endpointIdentity: endpointIdentity))
         return try await execute(request, operation: .endpointRegistration)
+    }
+
+    func requestManagedTransportBootstrap(
+        accessToken: String,
+        deviceId: String,
+        organizationId: String,
+        workspaceId: String,
+        membershipId: String,
+        sessionId: String,
+        endpointIdentity: String,
+    ) async throws -> ManagedTransportBootstrapResponse {
+        let request = try makeManagedTransportBootstrapRequest(
+            accessToken: accessToken,
+            deviceId: deviceId,
+            sessionId: sessionId,
+            endpointIdentity: endpointIdentity,
+        )
+        let response: ManagedTransportBootstrapResponse = try await execute(request, operation: .managedTransportBootstrap)
+        do {
+            try response.validate(for: ManagedTransportBootstrapBinding(
+                organizationId: organizationId,
+                deviceId: deviceId,
+                workspaceId: workspaceId,
+                membershipId: membershipId,
+                sessionId: sessionId,
+                endpointIdentity: endpointIdentity,
+            ))
+        } catch {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        return response
+    }
+
+    func makeManagedTransportBootstrapRequest(
+        accessToken: String,
+        deviceId: String,
+        sessionId: String,
+        endpointIdentity: String,
+    ) throws -> URLRequest {
+        var request = bearerRequest(
+            path: "v1/devices/\(deviceId)/managed-transport/bootstrap",
+            accessToken: accessToken,
+        )
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        request.httpBody = try JSONEncoder().encode(ManagedTransportBootstrapRequestBody(
+            sessionId: sessionId,
+            endpointIdentity: endpointIdentity,
+        ))
+        return request
     }
 
     func acquireDesktopLease(

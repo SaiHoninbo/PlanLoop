@@ -40,6 +40,25 @@ struct CloudDeviceClientContractTests {
         #expect(status.httpMethod == "GET")
         #expect(status.value(forHTTPHeaderField: "Authorization") == "Bearer human-token")
     }
+
+    @Test
+    func managedTransportBootstrapRequestCarriesOnlyDerivedSessionAndEndpoint() throws {
+        let client = CloudDeviceClient(baseURL: URL(string: "https://cloud.example")!, identity: ContractTestSigner())
+        let request = try client.makeManagedTransportBootstrapRequest(
+            accessToken: "human-token",
+            deviceId: "00000000-0000-4000-8000-000000000001",
+            sessionId: "00000000-0000-4000-8000-000000000002",
+            endpointIdentity: "endpoint_identity_123456",
+        )
+        let body = try JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as? [String: String]
+        #expect(request.url?.path == "/v1/devices/00000000-0000-4000-8000-000000000001/managed-transport/bootstrap")
+        #expect(request.httpMethod == "POST")
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer human-token")
+        #expect(request.value(forHTTPHeaderField: "Cache-Control") == "no-store")
+        #expect(body?.keys.sorted() == ["endpointIdentity", "sessionId"])
+        #expect(body?["sessionId"] == "00000000-0000-4000-8000-000000000002")
+        #expect(body?["endpointIdentity"] == "endpoint_identity_123456")
+    }
 }
 
 private struct ContractTestSigner: DeviceProofSigner {

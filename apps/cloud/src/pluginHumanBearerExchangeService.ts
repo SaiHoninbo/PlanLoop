@@ -46,7 +46,7 @@ function assertHumanBearerToken(token: string): string {
   return token;
 }
 
-function assertApprovedPluginIssuer(identity: ValidatedCloudIdentity): void {
+export function assertApprovedPluginIssuer(identity: ValidatedCloudIdentity): void {
   let hostname: string;
   try {
     hostname = new URL(identity.normalizedIssuer).hostname.toLowerCase();
