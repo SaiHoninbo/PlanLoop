@@ -75,10 +75,9 @@ export interface CloudflareTunnelApi {
   listConnections(tunnelId: string): Promise<readonly CloudflareConnector[]>;
   getConnector(tunnelId: string, connectorId: string): Promise<CloudflareConnector>;
   /**
-   * Cloudflare's public API exposes token retrieval and connection cleanup;
-   * remotely-managed token rotation is controlled by the deployment owner.
-   * A deployment may inject this hook without putting that credential logic in
-   * PlanLoop Cloud core.
+   * Tunnel token rotation is a provider-owned operation. The deployment owns
+   * the API credential and may replace this implementation without putting
+   * credential logic in PlanLoop Cloud core.
    */
   rotateTunnelToken(tunnelId: string): Promise<string>;
   deleteConnections(tunnelId: string, clientId?: string): Promise<void>;
@@ -239,11 +238,13 @@ export class CloudflareApiClient implements CloudflareTunnelApi {
           Authorization: `Bearer ${this.#apiToken}`,
           ...(body === undefined ? {} : { "content-type": "application/json" }),
         },
+        redirect: "error",
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       });
     } catch {
       throw providerError("CLOUDFLARE_API_UNAVAILABLE", "Cloudflare API request failed");
     }
+    if (response.status === 204) return undefined as T;
     let payload: unknown = null;
     try {
       payload = await response.json();
@@ -352,7 +353,7 @@ function bindingMatchesInput(binding: CloudflareManagedTransportBinding, input: 
 
 function bindingRecordFromMetadata(metadata: unknown): CloudflareManagedTransportBinding | null {
   if (!isRecord(metadata) || metadata.schemaVersion !== 1 || metadata.providerType !== CLOUDFLARE_PROVIDER_TYPE || typeof metadata.organizationId !== "string" || typeof metadata.deviceId !== "string" || typeof metadata.endpointIdentity !== "string" || typeof metadata.tunnelId !== "string" || typeof metadata.publicHostname !== "string" || typeof metadata.state !== "string" || typeof metadata.updatedAt !== "string") return null;
-  if (!UUID.test(metadata.organizationId) || !UUID.test(metadata.deviceId) || !UUID.test(metadata.tunnelId) || !isValidEndpointIdentity(metadata.endpointIdentity) || !isManagedTransportBootstrapHostname(metadata.publicHostname) || !["PROVISIONING", "ACTIVE", "RETIRED"].includes(metadata.state)) return null;
+  if (!UUID.test(metadata.organizationId) || !UUID.test(metadata.deviceId) || !UUID.test(metadata.tunnelId) || !isValidEndpointIdentity(metadata.endpointIdentity) || !isManagedTransportBootstrapHostname(metadata.publicHostname) || !["PROVISIONING", "ACTIVE", "RETIRED"].includes(metadata.state) || !Number.isFinite(Date.parse(metadata.updatedAt))) return null;
   return {
     organizationId: metadata.organizationId,
     deviceId: metadata.deviceId,
@@ -400,7 +401,7 @@ export class PrismaCloudflareManagedTransportBindingStore implements CloudflareM
     assertUuid(binding.organizationId, "organizationId");
     assertUuid(binding.deviceId, "deviceId");
     assertUuid(binding.tunnelId, "tunnelId");
-    if (binding.providerType !== CLOUDFLARE_PROVIDER_TYPE || !["PROVISIONING", "ACTIVE", "RETIRED"].includes(binding.state) || !isValidEndpointIdentity(binding.endpointIdentity) || !isManagedTransportBootstrapHostname(binding.publicHostname)) throw providerError("CLOUDFLARE_PROVIDER_BINDING_INVALID", "Cloudflare provider binding is invalid");
+    if (binding.providerType !== CLOUDFLARE_PROVIDER_TYPE || !["PROVISIONING", "ACTIVE", "RETIRED"].includes(binding.state) || !isValidEndpointIdentity(binding.endpointIdentity) || !isManagedTransportBootstrapHostname(binding.publicHostname) || !Number.isFinite(Date.parse(binding.updatedAt))) throw providerError("CLOUDFLARE_PROVIDER_BINDING_INVALID", "Cloudflare provider binding is invalid");
     const key = bindingKey(binding);
     await serializable(this.prisma, async (tx) => {
       await lockBinding(tx, key);
@@ -424,7 +425,7 @@ export class InMemoryCloudflareManagedTransportBindingStore implements Cloudflar
     assertUuid(binding.organizationId, "organizationId");
     assertUuid(binding.deviceId, "deviceId");
     assertUuid(binding.tunnelId, "tunnelId");
-    if (binding.providerType !== CLOUDFLARE_PROVIDER_TYPE || !["PROVISIONING", "ACTIVE", "RETIRED"].includes(binding.state) || !isValidEndpointIdentity(binding.endpointIdentity) || !isManagedTransportBootstrapHostname(binding.publicHostname)) throw providerError("CLOUDFLARE_PROVIDER_BINDING_INVALID", "Cloudflare provider binding is invalid");
+    if (binding.providerType !== CLOUDFLARE_PROVIDER_TYPE || !["PROVISIONING", "ACTIVE", "RETIRED"].includes(binding.state) || !isValidEndpointIdentity(binding.endpointIdentity) || !isManagedTransportBootstrapHostname(binding.publicHostname) || !Number.isFinite(Date.parse(binding.updatedAt))) throw providerError("CLOUDFLARE_PROVIDER_BINDING_INVALID", "Cloudflare provider binding is invalid");
     const key = bindingKey(binding);
     const existing = this.bindings.get(key);
     if (existing && existing.state !== "RETIRED" && (existing.tunnelId !== binding.tunnelId || existing.publicHostname !== binding.publicHostname)) throw providerError("CLOUDFLARE_PROVIDER_BINDING_CONFLICT", "Cloudflare provider binding conflicts with an active endpoint route");
@@ -514,6 +515,8 @@ export class CloudflareManagedTransportBootstrapProvider implements ManagedTrans
     return this.rotateToken(input, "ENDPOINT_REBIND");
   }
   async onDeviceRevoked(input: Pick<ManagedTransportBootstrapBinding, "organizationId" | "deviceId" | "endpointIdentity">): Promise<void> {
+    const binding = await this.bindingStore.find(input);
+    if (!binding || binding.state === "RETIRED") return;
     await this.rotateToken(input, "DEVICE_REVOKED");
     await this.retire(input);
   }
@@ -521,6 +524,8 @@ export class CloudflareManagedTransportBootstrapProvider implements ManagedTrans
     return this.rotateToken(input, "CREDENTIAL_COMPROMISE");
   }
   async onTransportRetirement(input: Pick<ManagedTransportBootstrapBinding, "organizationId" | "deviceId" | "endpointIdentity">): Promise<void> {
+    const binding = await this.bindingStore.find(input);
+    if (!binding || binding.state === "RETIRED") return;
     await this.rotateToken(input, "TRANSPORT_RETIREMENT");
     await this.retire(input);
   }

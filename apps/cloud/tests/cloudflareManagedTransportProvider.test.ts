@@ -147,6 +147,9 @@ describe("Cloudflare managed transport provider", () => {
     expect(api.rotateTunnelToken).toHaveBeenCalledOnce();
     expect(api.deleteConnections).toHaveBeenCalledOnce();
     await expect(store.find(bindingA)).resolves.toMatchObject({ state: "RETIRED" });
+    await expect(provider.onDeviceRevoked(bindingA)).resolves.toBeUndefined();
+    expect(api.rotateTunnelToken).toHaveBeenCalledOnce();
+    expect(api.deleteConnections).toHaveBeenCalledOnce();
   });
 
   it("rejects an endpoint collision instead of moving an active route", async () => {
@@ -182,6 +185,8 @@ describe("Cloudflare managed transport provider", () => {
     await expect(rotation.rotateTunnelToken(bindingA.deviceId)).rejects.toMatchObject({ code: "CLOUDFLARE_AUTHORIZATION_FAILED" });
     const timeout = new CloudflareApiClient({ accountId: "account-1", zoneId: "zone-1", apiToken: "secret-api-token", apiBaseUrl: "https://api.example.test", fetch: vi.fn(async () => { throw new Error("timeout"); }) });
     await expect(timeout.getTunnel(bindingA.deviceId)).rejects.toMatchObject({ code: "CLOUDFLARE_API_UNAVAILABLE" });
+    const noContent = new CloudflareApiClient({ accountId: "account-1", zoneId: "zone-1", apiToken: "secret-api-token", apiBaseUrl: "https://api.example.test", fetch: vi.fn(async () => new Response(null, { status: 204 })) });
+    await expect(noContent.deleteConnections(bindingA.deviceId)).resolves.toBeUndefined();
   });
 
   it("uses the documented native-fetch API paths for tunnel, configuration, DNS, token, and connector readback", async () => {
@@ -268,5 +273,14 @@ describe("durable Cloudflare provider binding projection", () => {
     await store.save(valid);
     prisma.rows[0].metadata = { schemaVersion: 1, providerType: "cloudflare" };
     await expect(store.find(bindingA)).rejects.toMatchObject({ code: "CLOUDFLARE_PROVIDER_BINDING_CORRUPT", httpStatus: 503 });
+  });
+
+  it("rejects a malformed binding timestamp", async () => {
+    const prisma = fakePrisma();
+    const store = new PrismaCloudflareManagedTransportBindingStore(prisma as any);
+    const valid = { organizationId: bindingA.organizationId, deviceId: bindingA.deviceId, endpointIdentity: bindingA.endpointIdentity, tunnelId: "00000000-0000-4000-8000-000000000497", publicHostname: "pl-test.mcp.example.test", providerType: "cloudflare" as const, state: "ACTIVE" as const, updatedAt: "2026-09-15T00:00:00.000Z" };
+    await store.save(valid);
+    prisma.rows[0].metadata.updatedAt = "not-a-timestamp";
+    await expect(store.find(bindingA)).rejects.toMatchObject({ code: "CLOUDFLARE_PROVIDER_BINDING_CORRUPT" });
   });
 });
