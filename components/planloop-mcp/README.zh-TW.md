@@ -49,7 +49,7 @@ token 所屬 tunnel identity 仍由 Cloudflare 設定決定，`.command` 不會�
 舊的離開輸入，`13` 也會直接離開。
 選項 `1` 啟動的 8787 public local lane 會明確開啟 MCP 2026 modern protocol，
 同時保留 2025 legacy 相容；一般直接執行的 runtime 仍維持 modern gate 關閉，
-正式 managed `8888` 也不會繼承這個 opt-in。兩個協定 lane 共用同一組固定 19 個
+正式 managed `8888` 也不會繼承這個 opt-in。兩個協定 lane 共用同一組固定 20 個
 唯讀工具與 annotations，不會因為啟用 discovery 而增加寫入能力。
 首次使用若 legacy mapping 是空的，選項 `1` 會在互動式 Terminal 先提示輸入 repo
 path 與 alias，再啟動 runtime。

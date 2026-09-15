@@ -365,6 +365,8 @@ test("legacy and modern tools/list expose the same frozen readonly contract", as
       ?.map(tool => tool.name).filter((name): name is string => Boolean(name)) ?? [];
     assert.equal(legacy.status, 200);
     assert.equal(modern.status, 200);
+    assert.equal(FROZEN_TOOL_NAMES.length, 20);
+    assert.ok(FROZEN_TOOL_NAMES.includes("planloop_engineering_work_status_get"));
     const legacyFingerprint = fingerprintToolSurface(legacyEvents[0]);
     const modernFingerprint = fingerprintToolSurface(modernPayload);
     assert.equal(modernFingerprint.digest, legacyFingerprint.digest);

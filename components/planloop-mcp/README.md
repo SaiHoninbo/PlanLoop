@@ -54,7 +54,7 @@ alias before starting the runtime.
 Option `1` explicitly enables the MCP 2026 modern protocol on the public local
 8787 lane while retaining 2025 legacy compatibility. Direct generic runtime
 starts keep the modern gate closed, and the formal managed `8888` lane never
-inherits this opt-in. Both protocol lanes expose the same frozen set of 19
+inherits this opt-in. Both protocol lanes expose the same frozen set of 20
 readonly tools and annotations; enabling discovery does not add write access.
 
 To put a local bearer guard in front of 8787, explicitly set
