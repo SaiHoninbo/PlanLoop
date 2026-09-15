@@ -12,6 +12,12 @@ import { PrismaDesktopConcurrencyStore } from "./stores/prismaDesktopConcurrency
 import { loadRuntimeConfig } from "./runtimeConfig.js";
 import { type PlatformBootstrapRuntime } from "./platformBootstrapService.js";
 import { type BootstrapOauthRuntime } from "./bootstrapOauthService.js";
+import {
+  createManagedTransportBootstrapRuntime,
+  type ManagedTransportBootstrapProvider,
+  type ManagedTransportBootstrapReplayStore,
+  type ManagedTransportBootstrapRuntime,
+} from "./managedTransportBootstrapService.js";
 import { createSubjectHashProductionWiring, type SubjectHashProductionWiring } from "./subjectHashProductionWiring.js";
 import { PrismaSubjectHashRehashActorAuthority, PrismaSubjectHashRehashClaimAuthorizer, PrismaSubjectHashSecretRotationControl } from "./subjectHashProductionAuthority.js";
 import { PrismaWriterLeaseCustodyStore } from "./writerLeaseRecoveryService.js";
@@ -40,7 +46,17 @@ export function resolveCloudListenPort(env: { PORT?: string } = process.env): nu
   return port;
 }
 
-export async function createProductionServer(env: NodeJS.ProcessEnv = process.env) {
+export interface ProductionServerOptions {
+  /** Provider-specific secret/API implementation; never constructed from UI input. */
+  managedTransportProvider?: ManagedTransportBootstrapProvider;
+  /** Durable replay implementation supplied by the deployment/runtime owner. */
+  managedTransportReplayStore?: ManagedTransportBootstrapReplayStore;
+}
+
+export async function createProductionServer(
+  env: NodeJS.ProcessEnv = process.env,
+  options: ProductionServerOptions = {},
+) {
   const config = loadRuntimeConfig(env);
   const prisma = createPrismaClient();
   const jwks = new JwksResolver({
@@ -65,6 +81,12 @@ export async function createProductionServer(env: NodeJS.ProcessEnv = process.en
     : undefined;
   const platformBootstrap: PlatformBootstrapRuntime | undefined = config.platformBootstrap ? { config: config.platformBootstrap, prisma, jwks, subjectHashSecret: config.subjectHashSecret! } : undefined;
   const bootstrapOauth: BootstrapOauthRuntime | undefined = config.bootstrapOauth && platformBootstrap ? { config: config.bootstrapOauth, prisma, platformBootstrap } : undefined;
+  // Runtime configuration only describes the public transport contract. The
+  // provider (and any secret/API client it owns) is injected by the deployment
+  // surface, so a missing provider fails closed at the existing 503 route.
+  const managedTransportBootstrap: ManagedTransportBootstrapRuntime | undefined = config.managedTransportBootstrap && options.managedTransportProvider && (config.nodeEnv !== "production" || options.managedTransportReplayStore)
+    ? createManagedTransportBootstrapRuntime(config.managedTransportBootstrap, options.managedTransportProvider, options.managedTransportReplayStore)
+    : undefined;
   let recoveryState: "available" | "in-flight" | "consumed" = config.internalBetaRecoveryHeaderFile ? "available" : "consumed";
   const recoveryHeaderMatches = async (provided: string): Promise<boolean> => {
     if (!config.internalBetaRecoveryHeaderFile || recoveryState !== "available") return false;
@@ -121,6 +143,7 @@ export async function createProductionServer(env: NodeJS.ProcessEnv = process.en
     ownerSubjectReadback: config.ownerSubjectReadback ? { config: config.ownerSubjectReadback, persistence: membershipStore } : undefined,
     platformBootstrap,
     bootstrapOauth,
+    managedTransportBootstrap,
     resolveMembership: (identity, workspaceId) => membershipStore.resolveMembership(identity, workspaceId),
     recoverMembership,
     onMembershipResolutionRejected: logMembershipResolutionRejected,
@@ -129,7 +152,7 @@ export async function createProductionServer(env: NodeJS.ProcessEnv = process.en
   app.addHook("onClose", async () => {
     await prisma.$disconnect();
   });
-  return { app, prisma, subjectHashProduction };
+  return { app, prisma, subjectHashProduction, managedTransportBootstrap };
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {

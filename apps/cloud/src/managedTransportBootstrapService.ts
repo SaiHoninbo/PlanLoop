@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { CloudDomainError } from "./errors.js";
 import type { ControlPlaneStore } from "./controlPlaneService.js";
 import type { DesktopConcurrencyStore } from "./desktopConcurrencyService.js";
@@ -46,7 +46,51 @@ export interface ManagedTransportBootstrapIssuer {
     input: ManagedTransportBootstrapBinding,
     context: { tunnelHostname: string; ttlSeconds: number; now: number },
   ): Promise<ManagedTransportBootstrapResponse>;
+  /**
+   * Consume the opaque grant at the provider/runtime boundary. Issuance and
+   * consumption are deliberately separate so a response can be handed to
+   * the existing cloudflared adapter without persisting the raw token.
+   */
+  consume?(
+    input: ManagedTransportBootstrapConsumptionRequest,
+    binding: ManagedTransportBootstrapBinding,
+    now: number,
+  ): Promise<void>;
 }
+
+export interface ManagedTransportBootstrapConsumptionRequest {
+  bootstrapId: string;
+  token: string;
+}
+
+export interface ManagedTransportBootstrapProvider {
+  /** Provider-specific issuance. Secret/API handling stays inside this adapter. */
+  issue(
+    input: ManagedTransportBootstrapBinding,
+    context: { tunnelHostname: string; ttlSeconds: number; now: number },
+  ): Promise<{ token: string }>;
+}
+
+export interface ManagedTransportBootstrapReplayStore {
+  register(input: {
+    response: ManagedTransportBootstrapResponse;
+    binding: ManagedTransportBootstrapBinding;
+    now: number;
+  }): Promise<void>;
+  consume(input: {
+    request: ManagedTransportBootstrapConsumptionRequest;
+    binding: ManagedTransportBootstrapBinding;
+    now: number;
+  }): Promise<ManagedTransportBootstrapConsumeResult>;
+}
+
+export type ManagedTransportBootstrapConsumeResult =
+  | "CONSUMED"
+  | "REPLAY"
+  | "NOT_FOUND"
+  | "EXPIRED"
+  | "BINDING_MISMATCH"
+  | "TOKEN_MISMATCH";
 
 export interface ManagedTransportBootstrapRuntime {
   issuer: ManagedTransportBootstrapIssuer;
@@ -66,7 +110,7 @@ export interface ManagedTransportBootstrapAuthorizationDependencies {
   }>;
 }
 
-function isValidHostname(value: string): boolean {
+export function isManagedTransportBootstrapHostname(value: string): boolean {
   return value.length > 0 && value.length <= 253 &&
     !value.includes("/") && !value.includes("?") && !value.includes("#") &&
     !value.includes("@") && !value.includes(" ") &&
@@ -110,7 +154,7 @@ export function validateManagedTransportBootstrapResponse(
     !isUUID(response.membershipId) ||
     !isUUID(response.sessionId) ||
     !isValidOpaqueToken(response.token) ||
-    !isValidHostname(response.tunnelHostname) ||
+    !isManagedTransportBootstrapHostname(response.tunnelHostname) ||
     response.endpointIdentity !== input.endpointIdentity ||
     response.organizationId !== input.organizationId ||
     response.deviceId !== input.deviceId ||
@@ -135,7 +179,7 @@ export async function issueManagedTransportBootstrap(
   dependencies: ManagedTransportBootstrapAuthorizationDependencies,
   now = Date.now(),
 ): Promise<ManagedTransportBootstrapResponse> {
-  if (!runtime || !isValidHostname(runtime.tunnelHostname)) {
+  if (!runtime || !isManagedTransportBootstrapHostname(runtime.tunnelHostname)) {
     throw new CloudDomainError("MANAGED_TRANSPORT_BOOTSTRAP_UNAVAILABLE", "managed transport bootstrap is not configured", 503);
   }
   const ttlSeconds = runtime.ttlSeconds ?? MANAGED_TRANSPORT_BOOTSTRAP_DEFAULT_TTL_SECONDS;
@@ -197,30 +241,158 @@ export async function issueManagedTransportBootstrap(
   return response;
 }
 
-/** A disposable issuer for local tests and bootstrap simulations only. */
-export class InMemoryManagedTransportBootstrapIssuer implements ManagedTransportBootstrapIssuer {
-  constructor(private readonly hostname = "mcp.example.test") {}
+function bindingMatches(left: ManagedTransportBootstrapBinding, right: ManagedTransportBootstrapBinding): boolean {
+  return left.organizationId === right.organizationId &&
+    left.deviceId === right.deviceId &&
+    left.workspaceId === right.workspaceId &&
+    left.membershipId === right.membershipId &&
+    left.sessionId === right.sessionId &&
+    left.endpointIdentity === right.endpointIdentity;
+}
+
+function tokenDigest(token: string): Buffer {
+  return createHash("sha256").update(token, "utf8").digest();
+}
+
+function digestMatches(token: string, expected: Buffer): boolean {
+  const actual = tokenDigest(token);
+  return actual.length === expected.length && timingSafeEqual(actual, expected);
+}
+
+/**
+ * A small replay guard for local/bootstrap runtimes. It stores only a token
+ * digest and the authoritative binding, never the opaque provider token.
+ * Production deployments should inject a durable provider/replay store.
+ */
+export class InMemoryManagedTransportBootstrapReplayStore implements ManagedTransportBootstrapReplayStore {
+  private readonly records = new Map<string, {
+    tokenDigest: Buffer;
+    binding: ManagedTransportBootstrapBinding;
+    expiresAt: number;
+    consumedAt: number | null;
+  }>();
+
+  async register(input: { response: ManagedTransportBootstrapResponse; binding: ManagedTransportBootstrapBinding; now: number }): Promise<void> {
+    const existing = this.records.get(input.response.bootstrapId);
+    if (existing) {
+      if (existing.expiresAt === Date.parse(input.response.expiresAt) && bindingMatches(existing.binding, input.binding)) return;
+      throw new CloudDomainError("MANAGED_TRANSPORT_BOOTSTRAP_ISSUER_CONFLICT", "managed transport bootstrap id was reused", 409);
+    }
+    this.records.set(input.response.bootstrapId, {
+      tokenDigest: tokenDigest(input.response.token),
+      binding: { ...input.binding },
+      expiresAt: Date.parse(input.response.expiresAt),
+      consumedAt: null,
+    });
+  }
+
+  async consume(input: { request: ManagedTransportBootstrapConsumptionRequest; binding: ManagedTransportBootstrapBinding; now: number }): Promise<ManagedTransportBootstrapConsumeResult> {
+    const record = this.records.get(input.request.bootstrapId);
+    if (!record) return "NOT_FOUND";
+    if (!bindingMatches(record.binding, input.binding)) return "BINDING_MISMATCH";
+    if (!digestMatches(input.request.token, record.tokenDigest)) return "TOKEN_MISMATCH";
+    if (record.expiresAt <= input.now) return "EXPIRED";
+    if (record.consumedAt !== null) return "REPLAY";
+    record.consumedAt = input.now;
+    return "CONSUMED";
+  }
+}
+
+/**
+ * Adapts a provider-specific token issuer to the canonical PlanLoop response
+ * and one-shot replay contract. The provider owns credentials and API calls;
+ * this adapter owns binding, lifetime, and replay semantics.
+ */
+export class ProviderManagedTransportBootstrapIssuer implements ManagedTransportBootstrapIssuer {
+  constructor(
+    private readonly provider: ManagedTransportBootstrapProvider,
+    private readonly replayStore: ManagedTransportBootstrapReplayStore = new InMemoryManagedTransportBootstrapReplayStore(),
+  ) {}
 
   async issue(input: ManagedTransportBootstrapBinding, context: { tunnelHostname: string; ttlSeconds: number; now: number }): Promise<ManagedTransportBootstrapResponse> {
-    const bootstrapId = randomUUID();
-    const issuedAt = new Date(context.now).toISOString();
-    const expiresAt = new Date(context.now + context.ttlSeconds * 1_000).toISOString();
-    return {
+    let grant: { token: string };
+    try {
+      grant = await this.provider.issue(input, context);
+    } catch (error) {
+      if (error instanceof CloudDomainError) throw error;
+      throw new CloudDomainError("MANAGED_TRANSPORT_BOOTSTRAP_PROVIDER_UNAVAILABLE", "managed transport provider is unavailable", 503);
+    }
+    if (!grant || typeof grant.token !== "string") {
+      throw new CloudDomainError("MANAGED_TRANSPORT_BOOTSTRAP_PROVIDER_INVALID", "managed transport provider returned an invalid grant", 503);
+    }
+    const response: ManagedTransportBootstrapResponse = {
       kind: MANAGED_TRANSPORT_BOOTSTRAP_KIND,
       version: MANAGED_TRANSPORT_BOOTSTRAP_VERSION,
       transport: MANAGED_TRANSPORT_BOOTSTRAP_TRANSPORT,
-      bootstrapId,
+      bootstrapId: randomUUID(),
       organizationId: input.organizationId,
       deviceId: input.deviceId,
       workspaceId: input.workspaceId,
       membershipId: input.membershipId,
       sessionId: input.sessionId,
       endpointIdentity: input.endpointIdentity,
-      tunnelHostname: context.tunnelHostname || this.hostname,
-      token: randomBytes(48).toString("base64url"),
-      issuedAt,
-      expiresAt,
+      tunnelHostname: context.tunnelHostname,
+      token: grant.token,
+      issuedAt: new Date(context.now).toISOString(),
+      expiresAt: new Date(context.now + context.ttlSeconds * 1_000).toISOString(),
       oneShot: true,
     };
+    validateManagedTransportBootstrapResponse(response, input, context.now);
+    try {
+      await this.replayStore.register({ response, binding: input, now: context.now });
+    } catch (error) {
+      if (error instanceof CloudDomainError) throw error;
+      throw new CloudDomainError("MANAGED_TRANSPORT_BOOTSTRAP_REPLAY_STORE_UNAVAILABLE", "managed transport replay store is unavailable", 503);
+    }
+    return response;
+  }
+
+  async consume(input: ManagedTransportBootstrapConsumptionRequest, binding: ManagedTransportBootstrapBinding, now: number): Promise<void> {
+    const result = await this.replayStore.consume({ request: input, binding, now });
+    switch (result) {
+      case "CONSUMED": return;
+      case "REPLAY": throw new CloudDomainError("MANAGED_TRANSPORT_BOOTSTRAP_REPLAY", "managed transport bootstrap was already consumed", 409);
+      case "EXPIRED": throw new CloudDomainError("MANAGED_TRANSPORT_BOOTSTRAP_EXPIRED", "managed transport bootstrap has expired", 401);
+      case "BINDING_MISMATCH": throw new CloudDomainError("MANAGED_TRANSPORT_BOOTSTRAP_BINDING_MISMATCH", "managed transport bootstrap binding does not match", 409);
+      case "NOT_FOUND":
+      case "TOKEN_MISMATCH":
+        throw new CloudDomainError("MANAGED_TRANSPORT_BOOTSTRAP_INVALID", "managed transport bootstrap is invalid", 401);
+    }
+  }
+}
+
+export function createManagedTransportBootstrapRuntime(
+  config: { enabled: boolean; tunnelHostname: string; ttlSeconds: number },
+  provider: ManagedTransportBootstrapProvider,
+  replayStore?: ManagedTransportBootstrapReplayStore,
+): ManagedTransportBootstrapRuntime | undefined {
+  if (!config.enabled) return undefined;
+  return {
+    issuer: new ProviderManagedTransportBootstrapIssuer(provider, replayStore),
+    tunnelHostname: config.tunnelHostname,
+    ttlSeconds: config.ttlSeconds,
+  };
+}
+
+export async function consumeManagedTransportBootstrap(
+  runtime: ManagedTransportBootstrapRuntime | undefined,
+  request: ManagedTransportBootstrapConsumptionRequest,
+  binding: ManagedTransportBootstrapBinding,
+  now = Date.now(),
+): Promise<void> {
+  if (!runtime?.issuer.consume) {
+    throw new CloudDomainError("MANAGED_TRANSPORT_BOOTSTRAP_CONSUMPTION_UNAVAILABLE", "managed transport bootstrap consumption is not configured", 503);
+  }
+  if (!isUUID(request.bootstrapId) || !isValidOpaqueToken(request.token)) {
+    throw new CloudDomainError("MANAGED_TRANSPORT_BOOTSTRAP_INVALID", "managed transport bootstrap is invalid", 401);
+  }
+  await runtime.issuer.consume(request, binding, now);
+}
+
+/** A disposable issuer for local tests and bootstrap simulations only. */
+export class InMemoryManagedTransportBootstrapIssuer extends ProviderManagedTransportBootstrapIssuer {
+  constructor(hostname = "mcp.example.test", replayStore?: ManagedTransportBootstrapReplayStore) {
+    super({ issue: async () => ({ token: randomBytes(48).toString("base64url") }) }, replayStore);
+    void hostname;
   }
 }

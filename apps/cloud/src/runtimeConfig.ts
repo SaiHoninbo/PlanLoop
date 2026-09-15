@@ -1,6 +1,7 @@
 import type { OwnerSubjectReadbackConfig, OwnerSubjectRebindConfig } from "./ownerSubjectRebindService.js";
 import type { PlatformBootstrapConfig } from "./platformBootstrapService.js";
 import type { BootstrapOauthConfig } from "./bootstrapOauthService.js";
+import { isManagedTransportBootstrapHostname, MANAGED_TRANSPORT_BOOTSTRAP_DEFAULT_TTL_SECONDS, MANAGED_TRANSPORT_BOOTSTRAP_MAX_TTL_SECONDS } from "./managedTransportBootstrapService.js";
 import { canonicalAudience, normalizeIssuer } from "@planloop/shared-contracts";
 
 const PLATFORM_BOOTSTRAP_ALLOWED_ALGORITHMS = new Set(["RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512", "EdDSA"]);
@@ -20,6 +21,13 @@ export interface CloudRuntimeConfig {
   ownerSubjectReadback: OwnerSubjectReadbackConfig | null;
   platformBootstrap: PlatformBootstrapConfig | null;
   bootstrapOauth: BootstrapOauthConfig | null;
+  managedTransportBootstrap: ManagedTransportBootstrapConfig | null;
+}
+
+export interface ManagedTransportBootstrapConfig {
+  enabled: true;
+  tunnelHostname: string;
+  ttlSeconds: number;
 }
 
 const DEFAULT_JWKS_CACHE_TTL_SECONDS = 300;
@@ -147,6 +155,29 @@ function loadBootstrapOauthConfig(env: NodeJS.ProcessEnv, platformBootstrap: Pla
   return { enabled: true, cookieKey: Buffer.from(keyHex, "hex"), ttlSeconds };
 }
 
+function loadManagedTransportBootstrapConfig(env: NodeJS.ProcessEnv): ManagedTransportBootstrapConfig | null {
+  // The short alias is accepted for local development; deployments should use
+  // the fully-qualified bootstrap gate so issuer availability is explicit.
+  const enabledName = env.PLANLOOP_MANAGED_TRANSPORT_BOOTSTRAP_ENABLED !== undefined
+    ? "PLANLOOP_MANAGED_TRANSPORT_BOOTSTRAP_ENABLED"
+    : "PLANLOOP_MANAGED_TRANSPORT_ENABLED";
+  if (env[enabledName] !== "true") return null;
+  const gate = enabledName;
+  const hostname = (env.PLANLOOP_MANAGED_TRANSPORT_BOOTSTRAP_HOSTNAME ?? env.PLANLOOP_MANAGED_TRANSPORT_HOSTNAME)?.trim();
+  if (!hostname || !isManagedTransportBootstrapHostname(hostname)) {
+    throw new Error(`${gate} requires a valid managed transport hostname`);
+  }
+  const ttlSeconds = boundedInteger(
+    env.PLANLOOP_MANAGED_TRANSPORT_BOOTSTRAP_TTL_SECONDS ?? env.PLANLOOP_MANAGED_TRANSPORT_TTL_SECONDS,
+    MANAGED_TRANSPORT_BOOTSTRAP_DEFAULT_TTL_SECONDS,
+    "PLANLOOP_MANAGED_TRANSPORT_BOOTSTRAP_TTL_SECONDS",
+  );
+  if (ttlSeconds > MANAGED_TRANSPORT_BOOTSTRAP_MAX_TTL_SECONDS) {
+    throw new Error(`PLANLOOP_MANAGED_TRANSPORT_BOOTSTRAP_TTL_SECONDS exceeds the ${MANAGED_TRANSPORT_BOOTSTRAP_MAX_TTL_SECONDS} second bound`);
+  }
+  return { enabled: true, tunnelHostname: hostname, ttlSeconds };
+}
+
 export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): CloudRuntimeConfig {
   const nodeEnv = env.NODE_ENV ?? "development";
   const databaseUrl = env.DATABASE_URL ?? null;
@@ -195,5 +226,6 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): CloudRu
     ownerSubjectReadback: loadOwnerSubjectReadbackConfig(env),
     platformBootstrap,
     bootstrapOauth: loadBootstrapOauthConfig(env, platformBootstrap),
+    managedTransportBootstrap: loadManagedTransportBootstrapConfig(env),
   };
 }

@@ -20,6 +20,41 @@ describe("cloud runtime configuration", () => {
     expect(config.internalBetaRecoveryHeaderFile).toBeNull();
     expect(config.subjectHashPreviousSecret).toBeNull();
     expect(config.subjectHashRuntimeEnabled).toBe(false);
+    expect(config.managedTransportBootstrap).toBeNull();
+  });
+
+  it("loads the managed transport contract without accepting provider secrets", () => {
+    const config = loadRuntimeConfig({
+      NODE_ENV: "staging",
+      DATABASE_URL: "postgresql://staging",
+      SUBJECT_HASH_SECRET_V1: "12345678901234567890123456789012",
+      PLANLOOP_MANAGED_TRANSPORT_BOOTSTRAP_ENABLED: "true",
+      PLANLOOP_MANAGED_TRANSPORT_BOOTSTRAP_HOSTNAME: "mcp.staging.example",
+      PLANLOOP_MANAGED_TRANSPORT_BOOTSTRAP_TTL_SECONDS: "120",
+      PLANLOOP_MANAGED_TRANSPORT_PROVIDER_SECRET: "must-not-be-read-by-config",
+    });
+
+    expect(config.managedTransportBootstrap).toEqual({
+      enabled: true,
+      tunnelHostname: "mcp.staging.example",
+      ttlSeconds: 120,
+    });
+    expect(config).not.toHaveProperty("managedTransportProviderSecret");
+  });
+
+  it("fails closed for an invalid managed transport hostname or lifetime", () => {
+    const base = {
+      NODE_ENV: "test",
+      PLANLOOP_MANAGED_TRANSPORT_BOOTSTRAP_ENABLED: "true",
+      PLANLOOP_MANAGED_TRANSPORT_BOOTSTRAP_HOSTNAME: "https://mcp.example",
+    };
+    expect(() => loadRuntimeConfig(base)).toThrowError("valid managed transport hostname");
+    expect(() => loadRuntimeConfig({
+      NODE_ENV: "test",
+      PLANLOOP_MANAGED_TRANSPORT_BOOTSTRAP_ENABLED: "true",
+      PLANLOOP_MANAGED_TRANSPORT_BOOTSTRAP_HOSTNAME: "mcp.example",
+      PLANLOOP_MANAGED_TRANSPORT_BOOTSTRAP_TTL_SECONDS: "301",
+    })).toThrowError("exceeds the 300 second bound");
   });
 
   it("loads and validates an optional previous subject hash secret", () => {
