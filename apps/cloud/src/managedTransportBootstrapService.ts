@@ -1,4 +1,5 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import type { PrismaClient } from "@prisma/client";
 import { CloudDomainError } from "./errors.js";
 import type { ControlPlaneStore } from "./controlPlaneService.js";
 import type { DesktopConcurrencyStore } from "./desktopConcurrencyService.js";
@@ -10,6 +11,9 @@ export const MANAGED_TRANSPORT_BOOTSTRAP_VERSION = 1 as const;
 export const MANAGED_TRANSPORT_BOOTSTRAP_TRANSPORT = "cloudflared" as const;
 export const MANAGED_TRANSPORT_BOOTSTRAP_DEFAULT_TTL_SECONDS = 90;
 export const MANAGED_TRANSPORT_BOOTSTRAP_MAX_TTL_SECONDS = 300;
+export const MANAGED_TRANSPORT_BOOTSTRAP_ISSUED_ACTION = "MANAGED_TRANSPORT_BOOTSTRAP_ISSUED" as const;
+export const MANAGED_TRANSPORT_BOOTSTRAP_CONSUMED_ACTION = "MANAGED_TRANSPORT_BOOTSTRAP_CONSUMED" as const;
+export const MANAGED_TRANSPORT_BOOTSTRAP_RESOURCE_TYPE = "MANAGED_TRANSPORT_BOOTSTRAP" as const;
 
 export interface ManagedTransportBootstrapRequest {
   deviceId: string;
@@ -259,6 +263,164 @@ function digestMatches(token: string, expected: Buffer): boolean {
   return actual.length === expected.length && timingSafeEqual(actual, expected);
 }
 
+type ManagedTransportBootstrapDb = PrismaClient & Record<string, any>;
+type ManagedTransportBootstrapTx = Record<string, any>;
+
+function durableMetadataOf(row: unknown): Record<string, unknown> {
+  if (!row || typeof row !== "object") return {};
+  const metadata = (row as { metadata?: unknown }).metadata;
+  return metadata && typeof metadata === "object" && !Array.isArray(metadata)
+    ? metadata as Record<string, unknown>
+    : {};
+}
+
+function durableBindingFromMetadata(metadata: Record<string, unknown>): ManagedTransportBootstrapBinding | null {
+  const binding = metadata.binding;
+  if (!binding || typeof binding !== "object" || Array.isArray(binding)) return null;
+  const candidate = binding as Record<string, unknown>;
+  const uuidFields = ["organizationId", "deviceId", "workspaceId", "membershipId", "sessionId"] as const;
+  if (uuidFields.some(field => typeof candidate[field] !== "string" || !isUUID(candidate[field] as string))) return null;
+  if (typeof candidate.endpointIdentity !== "string" || candidate.endpointIdentity.length === 0 || candidate.endpointIdentity.length > 512 || /[\u0000-\u001f\u007f]/.test(candidate.endpointIdentity)) return null;
+  return {
+    organizationId: candidate.organizationId as string,
+    deviceId: candidate.deviceId as string,
+    workspaceId: candidate.workspaceId as string,
+    membershipId: candidate.membershipId as string,
+    sessionId: candidate.sessionId as string,
+    endpointIdentity: candidate.endpointIdentity as string,
+  };
+}
+
+function durableIssuedMetadata(row: unknown): {
+  binding: ManagedTransportBootstrapBinding;
+  tokenDigestHex: string;
+  issuedAt: number;
+  expiresAt: number;
+  } | null {
+  const metadata = durableMetadataOf(row);
+  if (metadata.schemaVersion !== 1 || metadata.oneShot !== true || typeof metadata.tokenDigest !== "string" || !/^[0-9a-f]{64}$/i.test(metadata.tokenDigest)) return null;
+  const binding = durableBindingFromMetadata(metadata);
+  const issuedAt = typeof metadata.issuedAt === "string" ? parseTimestamp(metadata.issuedAt) : null;
+  const expiresAt = typeof metadata.expiresAt === "string" ? parseTimestamp(metadata.expiresAt) : null;
+  if (!binding || issuedAt === null || expiresAt === null || expiresAt <= issuedAt) return null;
+  return { binding, tokenDigestHex: metadata.tokenDigest.toLowerCase(), issuedAt, expiresAt };
+}
+
+async function durableSerializable<T>(prisma: ManagedTransportBootstrapDb, callback: (tx: ManagedTransportBootstrapTx) => Promise<T>): Promise<T> {
+  if (typeof prisma.$transaction !== "function") throw new Error("managed transport durable replay persistence is unavailable");
+  return prisma.$transaction(callback, { isolationLevel: "Serializable" });
+}
+
+async function durableLock(tx: ManagedTransportBootstrapTx, bootstrapId: string): Promise<void> {
+  if (typeof tx.$executeRaw === "function") {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`${MANAGED_TRANSPORT_BOOTSTRAP_RESOURCE_TYPE}:${bootstrapId}`}, 0))`;
+  }
+}
+
+/**
+ * Durable one-shot replay storage backed by the existing append-only
+ * AuditEvent ledger. The ledger records only a SHA-256 token digest and the
+ * authoritative binding; the provider's opaque token is never persisted.
+ * Serializable transactions plus a per-bootstrap advisory lock make the
+ * consume operation an atomic one-shot claim without a new schema/table.
+ */
+export class PrismaManagedTransportBootstrapReplayStore implements ManagedTransportBootstrapReplayStore {
+  constructor(private readonly prisma: ManagedTransportBootstrapDb) {}
+
+  async register(input: { response: ManagedTransportBootstrapResponse; binding: ManagedTransportBootstrapBinding; now: number }): Promise<void> {
+    await durableSerializable(this.prisma, async (tx) => {
+      await durableLock(tx, input.response.bootstrapId);
+      const existing = await tx.auditEvent.findFirst({
+        where: {
+          organizationId: input.binding.organizationId,
+          action: MANAGED_TRANSPORT_BOOTSTRAP_ISSUED_ACTION,
+          resourceId: input.response.bootstrapId,
+        },
+        orderBy: { createdAt: "desc" },
+      });
+      if (existing) {
+        const metadata = durableIssuedMetadata(existing);
+        const sameGrant = metadata &&
+          metadata.tokenDigestHex === tokenDigest(input.response.token).toString("hex") &&
+          metadata.expiresAt === parseTimestamp(input.response.expiresAt) &&
+          bindingMatches(metadata.binding, input.binding);
+        if (sameGrant) return;
+        throw new CloudDomainError("MANAGED_TRANSPORT_BOOTSTRAP_ISSUER_CONFLICT", "managed transport bootstrap id was reused", 409);
+      }
+      const issuedAt = parseTimestamp(input.response.issuedAt);
+      const expiresAt = parseTimestamp(input.response.expiresAt);
+      if (issuedAt === null || expiresAt === null || expiresAt <= issuedAt) {
+        throw new CloudDomainError("MANAGED_TRANSPORT_BOOTSTRAP_ISSUER_CONFLICT", "managed transport bootstrap lifetime is invalid", 409);
+      }
+      await tx.auditEvent.create({
+        data: {
+          organizationId: input.binding.organizationId,
+          actorUserId: null,
+          action: MANAGED_TRANSPORT_BOOTSTRAP_ISSUED_ACTION,
+          resourceType: MANAGED_TRANSPORT_BOOTSTRAP_RESOURCE_TYPE,
+          resourceId: input.response.bootstrapId,
+          metadata: {
+            schemaVersion: 1,
+            bootstrapId: input.response.bootstrapId,
+            binding: { ...input.binding },
+            tokenDigest: tokenDigest(input.response.token).toString("hex"),
+            issuedAt: input.response.issuedAt,
+            expiresAt: input.response.expiresAt,
+            oneShot: true,
+          },
+          createdAt: new Date(input.now),
+        },
+      });
+    });
+  }
+
+  async consume(input: { request: ManagedTransportBootstrapConsumptionRequest; binding: ManagedTransportBootstrapBinding; now: number }): Promise<ManagedTransportBootstrapConsumeResult> {
+    return durableSerializable(this.prisma, async (tx) => {
+      await durableLock(tx, input.request.bootstrapId);
+      const issued = await tx.auditEvent.findFirst({
+        where: {
+          organizationId: input.binding.organizationId,
+          action: MANAGED_TRANSPORT_BOOTSTRAP_ISSUED_ACTION,
+          resourceId: input.request.bootstrapId,
+        },
+        orderBy: { createdAt: "desc" },
+      });
+      const metadata = durableIssuedMetadata(issued);
+      if (!metadata) return "NOT_FOUND";
+      if (!bindingMatches(metadata.binding, input.binding)) return "BINDING_MISMATCH";
+      if (!digestMatches(input.request.token, Buffer.from(metadata.tokenDigestHex, "hex"))) return "TOKEN_MISMATCH";
+      if (metadata.expiresAt <= input.now) return "EXPIRED";
+      const consumed = await tx.auditEvent.findFirst({
+        where: {
+          organizationId: input.binding.organizationId,
+          action: MANAGED_TRANSPORT_BOOTSTRAP_CONSUMED_ACTION,
+          resourceId: input.request.bootstrapId,
+        },
+        orderBy: { createdAt: "desc" },
+      });
+      if (consumed) return "REPLAY";
+      await tx.auditEvent.create({
+        data: {
+          organizationId: input.binding.organizationId,
+          actorUserId: null,
+          action: MANAGED_TRANSPORT_BOOTSTRAP_CONSUMED_ACTION,
+          resourceType: MANAGED_TRANSPORT_BOOTSTRAP_RESOURCE_TYPE,
+          resourceId: input.request.bootstrapId,
+          metadata: {
+            schemaVersion: 1,
+            bootstrapId: input.request.bootstrapId,
+            binding: { ...input.binding },
+            consumedAt: new Date(input.now).toISOString(),
+            oneShot: true,
+          },
+          createdAt: new Date(input.now),
+        },
+      });
+      return "CONSUMED";
+    });
+  }
+}
+
 /**
  * A small replay guard for local/bootstrap runtimes. It stores only a token
  * digest and the authoritative binding, never the opaque provider token.
@@ -348,7 +510,13 @@ export class ProviderManagedTransportBootstrapIssuer implements ManagedTransport
   }
 
   async consume(input: ManagedTransportBootstrapConsumptionRequest, binding: ManagedTransportBootstrapBinding, now: number): Promise<void> {
-    const result = await this.replayStore.consume({ request: input, binding, now });
+    let result: ManagedTransportBootstrapConsumeResult;
+    try {
+      result = await this.replayStore.consume({ request: input, binding, now });
+    } catch (error) {
+      if (error instanceof CloudDomainError) throw error;
+      throw new CloudDomainError("MANAGED_TRANSPORT_BOOTSTRAP_REPLAY_STORE_UNAVAILABLE", "managed transport replay store is unavailable", 503);
+    }
     switch (result) {
       case "CONSUMED": return;
       case "REPLAY": throw new CloudDomainError("MANAGED_TRANSPORT_BOOTSTRAP_REPLAY", "managed transport bootstrap was already consumed", 409);

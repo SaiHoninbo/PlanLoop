@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  PrismaManagedTransportBootstrapReplayStore,
   ProviderManagedTransportBootstrapIssuer,
   consumeManagedTransportBootstrap,
   type ManagedTransportBootstrapBinding,
@@ -16,6 +17,32 @@ const binding: ManagedTransportBootstrapBinding = {
 
 function runtime(issuer: ProviderManagedTransportBootstrapIssuer) {
   return { issuer, tunnelHostname: "mcp.example.test", ttlSeconds: 90 };
+}
+
+function fakePrismaAuditLedger() {
+  const rows: any[] = [];
+  const tx = {
+    auditEvent: {
+      findFirst: async ({ where }: { where: Record<string, unknown> }) => rows
+        .filter(row => Object.entries(where).every(([key, value]) => row[key] === value))
+        .sort((left, right) => right.createdAt.getTime() - left.createdAt.getTime())[0] ?? null,
+      create: async ({ data }: { data: Record<string, unknown> }) => {
+        const row = { id: `audit-${rows.length + 1}`, ...data, createdAt: data.createdAt ?? new Date() };
+        rows.push(row);
+        return row;
+      },
+    },
+  };
+  let tail = Promise.resolve();
+  const prisma = {
+    rows,
+    $transaction: async (callback: (transaction: typeof tx) => Promise<unknown>) => {
+      const run = tail.then(() => callback(tx));
+      tail = run.then(() => undefined, () => undefined);
+      return run;
+    },
+  };
+  return prisma;
 }
 
 describe("managed transport production adapter", () => {
@@ -79,5 +106,56 @@ describe("managed transport production adapter", () => {
       code: "MANAGED_TRANSPORT_BOOTSTRAP_INVALID",
       httpStatus: 503,
     });
+  });
+
+  it("uses the existing AuditEvent ledger for durable, digest-only, atomic one-shot consumption", async () => {
+    const prisma = fakePrismaAuditLedger();
+    const replayStore = new PrismaManagedTransportBootstrapReplayStore(prisma as any);
+    const token = "d".repeat(48);
+    const issuer = new ProviderManagedTransportBootstrapIssuer({ issue: async () => ({ token }) }, replayStore);
+    const now = Date.parse("2026-09-15T00:00:00.000Z");
+    const response = await issuer.issue(binding, { tunnelHostname: "mcp.example.test", ttlSeconds: 90, now });
+
+    expect(JSON.stringify(prisma.rows)).not.toContain(token);
+    expect(prisma.rows).toHaveLength(1);
+
+    const results = await Promise.all([
+      replayStore.consume({ request: { bootstrapId: response.bootstrapId, token }, binding, now: now + 1 }),
+      replayStore.consume({ request: { bootstrapId: response.bootstrapId, token }, binding, now: now + 1 }),
+    ]);
+    expect(results.sort()).toEqual(["CONSUMED", "REPLAY"]);
+    expect(prisma.rows).toHaveLength(2);
+    expect(prisma.rows.filter(row => row.action === "MANAGED_TRANSPORT_BOOTSTRAP_CONSUMED")).toHaveLength(1);
+  });
+
+  it("keeps durable replay fail-closed for wrong binding, wrong token, and expiry", async () => {
+    const prisma = fakePrismaAuditLedger();
+    const replayStore = new PrismaManagedTransportBootstrapReplayStore(prisma as any);
+    const token = "e".repeat(48);
+    const issuer = new ProviderManagedTransportBootstrapIssuer({ issue: async () => ({ token }) }, replayStore);
+    const now = Date.parse("2026-09-15T00:00:00.000Z");
+    const response = await issuer.issue(binding, { tunnelHostname: "mcp.example.test", ttlSeconds: 1, now });
+
+    await expect(replayStore.consume({ request: { bootstrapId: response.bootstrapId, token }, binding: { ...binding, sessionId: "00000000-0000-4000-8000-000000000399" }, now: now + 1 }))
+      .resolves.toBe("BINDING_MISMATCH");
+    await expect(replayStore.consume({ request: { bootstrapId: response.bootstrapId, token: "f".repeat(48) }, binding, now: now + 1 }))
+      .resolves.toBe("TOKEN_MISMATCH");
+    await expect(replayStore.consume({ request: { bootstrapId: response.bootstrapId, token }, binding, now: now + 1_001 }))
+      .resolves.toBe("EXPIRED");
+    expect(prisma.rows).toHaveLength(1);
+  });
+
+  it("maps durable replay-store failures to a 503 instead of granting consumption", async () => {
+    const unavailable = new ProviderManagedTransportBootstrapIssuer(
+      { issue: async () => ({ token: "g".repeat(48) }) },
+      {
+        register: async () => undefined,
+        consume: async () => { throw new Error("database unavailable"); },
+      },
+    );
+    const now = Date.parse("2026-09-15T00:00:00.000Z");
+    const response = await unavailable.issue(binding, { tunnelHostname: "mcp.example.test", ttlSeconds: 90, now });
+    await expect(consumeManagedTransportBootstrap(runtime(unavailable), { bootstrapId: response.bootstrapId, token: response.token }, binding, now + 1))
+      .rejects.toMatchObject({ code: "MANAGED_TRANSPORT_BOOTSTRAP_REPLAY_STORE_UNAVAILABLE", httpStatus: 503 });
   });
 });
