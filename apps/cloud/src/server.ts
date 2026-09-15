@@ -3,6 +3,7 @@ import { timingSafeEqual } from "node:crypto";
 import { buildCloudApp, type MembershipResolutionDiagnostic } from "./app.js";
 import { JwksResolver } from "./jwksResolver.js";
 import { createPrismaClient, assertDatabaseReady } from "./prismaClient.js";
+import type { PrismaClient } from "@prisma/client";
 import { PrismaDeviceStore } from "./stores/prismaDeviceStore.js";
 import { PrismaMembershipStore } from "./stores/prismaMembershipStore.js";
 import { PrismaProviderCandidateStore } from "./stores/prismaProviderCandidateStore.js";
@@ -14,10 +15,17 @@ import { type PlatformBootstrapRuntime } from "./platformBootstrapService.js";
 import { type BootstrapOauthRuntime } from "./bootstrapOauthService.js";
 import {
   createManagedTransportBootstrapRuntime,
+  PrismaManagedTransportBootstrapReplayStore,
   type ManagedTransportBootstrapProvider,
   type ManagedTransportBootstrapReplayStore,
   type ManagedTransportBootstrapRuntime,
 } from "./managedTransportBootstrapService.js";
+import {
+  CloudflareManagedTransportBootstrapProvider,
+  PrismaCloudflareManagedTransportBindingStore,
+  type CloudflareTunnelApi,
+} from "./cloudflareManagedTransportProvider.js";
+import type { ManagedTransportBootstrapConfig } from "./runtimeConfig.js";
 import { createSubjectHashProductionWiring, type SubjectHashProductionWiring } from "./subjectHashProductionWiring.js";
 import { PrismaSubjectHashRehashActorAuthority, PrismaSubjectHashRehashClaimAuthorizer, PrismaSubjectHashSecretRotationControl } from "./subjectHashProductionAuthority.js";
 import { PrismaWriterLeaseCustodyStore } from "./writerLeaseRecoveryService.js";
@@ -53,6 +61,39 @@ export interface ProductionServerOptions {
   managedTransportReplayStore?: ManagedTransportBootstrapReplayStore;
 }
 
+export interface ManagedTransportProductionWiring {
+  provider: ManagedTransportBootstrapProvider;
+  replayStore: ManagedTransportBootstrapReplayStore;
+}
+
+/**
+ * Construct the production managed-transport dependencies from deployment
+ * configuration. The API token is consumed only while constructing the
+ * provider and is never returned in the wiring or runtime configuration.
+ * Tests may provide a fake Cloudflare API; production uses the provider's
+ * native fetch client by default.
+ */
+export function createManagedTransportProductionWiring(
+  config: ManagedTransportBootstrapConfig,
+  env: NodeJS.ProcessEnv,
+  prisma: PrismaClient,
+  api?: CloudflareTunnelApi,
+): ManagedTransportProductionWiring {
+  const apiToken = env.PLANLOOP_CLOUDFLARE_API_TOKEN?.trim();
+  if (!apiToken) throw new Error("PLANLOOP_CLOUDFLARE_API_TOKEN is required when PLANLOOP_MANAGED_TRANSPORT_BOOTSTRAP_ENABLED=true");
+  const bindingStore = new PrismaCloudflareManagedTransportBindingStore(prisma);
+  const replayStore = new PrismaManagedTransportBootstrapReplayStore(prisma);
+  const provider = new CloudflareManagedTransportBootstrapProvider({
+    accountId: config.cloudflare.accountId,
+    zoneId: config.cloudflare.zoneId,
+    apiToken,
+    managedBaseDomain: config.cloudflare.managedBaseDomain,
+    api,
+    bindingStore,
+  });
+  return { provider, replayStore };
+}
+
 export async function createProductionServer(
   env: NodeJS.ProcessEnv = process.env,
   options: ProductionServerOptions = {},
@@ -81,11 +122,18 @@ export async function createProductionServer(
     : undefined;
   const platformBootstrap: PlatformBootstrapRuntime | undefined = config.platformBootstrap ? { config: config.platformBootstrap, prisma, jwks, subjectHashSecret: config.subjectHashSecret! } : undefined;
   const bootstrapOauth: BootstrapOauthRuntime | undefined = config.bootstrapOauth && platformBootstrap ? { config: config.bootstrapOauth, prisma, platformBootstrap } : undefined;
-  // Runtime configuration only describes the public transport contract. The
-  // provider (and any secret/API client it owns) is injected by the deployment
-  // surface, so a missing provider fails closed at the existing 503 route.
-  const managedTransportBootstrap: ManagedTransportBootstrapRuntime | undefined = config.managedTransportBootstrap && options.managedTransportProvider && (config.nodeEnv !== "production" || options.managedTransportReplayStore)
-    ? createManagedTransportBootstrapRuntime(config.managedTransportBootstrap, options.managedTransportProvider, options.managedTransportReplayStore)
+  // Runtime configuration describes the public transport contract while the
+  // executable entrypoint owns construction of the provider and durable
+  // stores. Explicit options remain a narrow injection seam for tests and
+  // controlled runtimes; production startup otherwise wires the native
+  // Cloudflare adapter and existing AuditEvent-backed stores automatically.
+  const productionWiring = config.managedTransportBootstrap && (!options.managedTransportProvider || !options.managedTransportReplayStore)
+    ? createManagedTransportProductionWiring(config.managedTransportBootstrap, env, prisma)
+    : undefined;
+  const managedTransportProvider = options.managedTransportProvider ?? productionWiring?.provider;
+  const managedTransportReplayStore = options.managedTransportReplayStore ?? productionWiring?.replayStore;
+  const managedTransportBootstrap: ManagedTransportBootstrapRuntime | undefined = config.managedTransportBootstrap && managedTransportProvider && (config.nodeEnv !== "production" || managedTransportReplayStore)
+    ? createManagedTransportBootstrapRuntime(config.managedTransportBootstrap, managedTransportProvider, managedTransportReplayStore)
     : undefined;
   let recoveryState: "available" | "in-flight" | "consumed" = config.internalBetaRecoveryHeaderFile ? "available" : "consumed";
   const recoveryHeaderMatches = async (provided: string): Promise<boolean> => {

@@ -31,6 +31,10 @@ describe("cloud runtime configuration", () => {
       PLANLOOP_MANAGED_TRANSPORT_BOOTSTRAP_ENABLED: "true",
       PLANLOOP_MANAGED_TRANSPORT_BOOTSTRAP_HOSTNAME: "mcp.staging.example",
       PLANLOOP_MANAGED_TRANSPORT_BOOTSTRAP_TTL_SECONDS: "120",
+      PLANLOOP_CLOUDFLARE_ACCOUNT_ID: "account-1",
+      PLANLOOP_CLOUDFLARE_ZONE_ID: "zone-1",
+      PLANLOOP_CLOUDFLARE_API_TOKEN: "must-not-be-read-by-config",
+      PLANLOOP_MANAGED_TRANSPORT_BASE_DOMAIN: "mcp.staging.example",
       PLANLOOP_MANAGED_TRANSPORT_PROVIDER_SECRET: "must-not-be-read-by-config",
     });
 
@@ -38,8 +42,26 @@ describe("cloud runtime configuration", () => {
       enabled: true,
       tunnelHostname: "mcp.staging.example",
       ttlSeconds: 120,
+      cloudflare: {
+        accountId: "account-1",
+        zoneId: "zone-1",
+        managedBaseDomain: "mcp.staging.example",
+      },
     });
     expect(config).not.toHaveProperty("managedTransportProviderSecret");
+    expect(config.managedTransportBootstrap).not.toHaveProperty("cloudflare.apiToken");
+  });
+
+  it("fails closed when managed transport is enabled without Cloudflare deployment configuration", () => {
+    const base = {
+      NODE_ENV: "test",
+      PLANLOOP_MANAGED_TRANSPORT_BOOTSTRAP_ENABLED: "true",
+      PLANLOOP_MANAGED_TRANSPORT_BOOTSTRAP_HOSTNAME: "mcp.example.test",
+    };
+    expect(() => loadRuntimeConfig(base)).toThrowError("PLANLOOP_CLOUDFLARE_ACCOUNT_ID");
+    expect(() => loadRuntimeConfig({ ...base, PLANLOOP_CLOUDFLARE_ACCOUNT_ID: "account-1" })).toThrowError("PLANLOOP_CLOUDFLARE_ZONE_ID");
+    expect(() => loadRuntimeConfig({ ...base, PLANLOOP_CLOUDFLARE_ACCOUNT_ID: "account-1", PLANLOOP_CLOUDFLARE_ZONE_ID: "zone-1" })).toThrowError("PLANLOOP_CLOUDFLARE_API_TOKEN");
+    expect(() => loadRuntimeConfig({ ...base, PLANLOOP_CLOUDFLARE_ACCOUNT_ID: "account-1", PLANLOOP_CLOUDFLARE_ZONE_ID: "zone-1", PLANLOOP_CLOUDFLARE_API_TOKEN: "token" })).toThrowError("PLANLOOP_MANAGED_TRANSPORT_BASE_DOMAIN");
   });
 
   it("fails closed for an invalid managed transport hostname or lifetime", () => {

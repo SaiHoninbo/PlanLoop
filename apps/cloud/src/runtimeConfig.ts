@@ -28,6 +28,12 @@ export interface ManagedTransportBootstrapConfig {
   enabled: true;
   tunnelHostname: string;
   ttlSeconds: number;
+  /** Non-secret deployment identity used to construct the provider adapter. */
+  cloudflare: {
+    accountId: string;
+    zoneId: string;
+    managedBaseDomain: string;
+  };
 }
 
 const DEFAULT_JWKS_CACHE_TTL_SECONDS = 300;
@@ -175,7 +181,22 @@ function loadManagedTransportBootstrapConfig(env: NodeJS.ProcessEnv): ManagedTra
   if (ttlSeconds > MANAGED_TRANSPORT_BOOTSTRAP_MAX_TTL_SECONDS) {
     throw new Error(`PLANLOOP_MANAGED_TRANSPORT_BOOTSTRAP_TTL_SECONDS exceeds the ${MANAGED_TRANSPORT_BOOTSTRAP_MAX_TTL_SECONDS} second bound`);
   }
-  return { enabled: true, tunnelHostname: hostname, ttlSeconds };
+  const accountId = requiredEnv(env, "PLANLOOP_CLOUDFLARE_ACCOUNT_ID", gate).trim();
+  const zoneId = requiredEnv(env, "PLANLOOP_CLOUDFLARE_ZONE_ID", gate).trim();
+  const apiToken = requiredEnv(env, "PLANLOOP_CLOUDFLARE_API_TOKEN", gate).trim();
+  const managedBaseDomain = requiredEnv(env, "PLANLOOP_MANAGED_TRANSPORT_BASE_DOMAIN", gate).trim();
+  if (!accountId) throw new Error("PLANLOOP_CLOUDFLARE_ACCOUNT_ID must not be empty");
+  if (!zoneId) throw new Error("PLANLOOP_CLOUDFLARE_ZONE_ID must not be empty");
+  if (!apiToken) throw new Error("PLANLOOP_CLOUDFLARE_API_TOKEN must not be empty");
+  if (!managedBaseDomain || !isManagedTransportBootstrapHostname(managedBaseDomain)) {
+    throw new Error("PLANLOOP_MANAGED_TRANSPORT_BASE_DOMAIN must be a valid managed transport hostname");
+  }
+  return {
+    enabled: true,
+    tunnelHostname: hostname,
+    ttlSeconds,
+    cloudflare: { accountId, zoneId, managedBaseDomain },
+  };
 }
 
 export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): CloudRuntimeConfig {
