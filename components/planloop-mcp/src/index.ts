@@ -541,7 +541,11 @@ function buildMcpServer(policyContext: Awaited<ReturnType<typeof createPolicyCon
   registerSearchTextTool(server, policyContext);
   registerRepositorySelectionTools(server, policyContext);
   registerRepositoryGitSnapshotTool(server, policyContext);
-  registerPlanloopSemanticTools(server, policyContext);
+  registerPlanloopSemanticTools(server, policyContext, {
+    controlPlaneClient,
+    capabilityToken: (policyContext as typeof policyContext & { capabilityToken?: string }).capabilityToken,
+    traceContext,
+  });
   registerGenesisAdmissionIntentTool(server, policyContext);
   registerEngineeringWorkStatusTool(server, policyContext, controlPlaneClient, traceContext);
   registerPmInteractiveSurface(server);
@@ -574,7 +578,11 @@ function buildModernMcpServer(policyContext: Awaited<ReturnType<typeof createPol
   registerSearchTextTool(compatibleServer, policyContext);
   registerRepositorySelectionTools(compatibleServer, policyContext);
   registerRepositoryGitSnapshotTool(compatibleServer, policyContext);
-  registerPlanloopSemanticTools(compatibleServer, policyContext);
+  registerPlanloopSemanticTools(compatibleServer, policyContext, {
+    controlPlaneClient,
+    capabilityToken: (policyContext as typeof policyContext & { capabilityToken?: string }).capabilityToken,
+    traceContext,
+  });
   registerGenesisAdmissionIntentTool(compatibleServer, policyContext);
   registerEngineeringWorkStatusTool(compatibleServer, policyContext, controlPlaneClient, traceContext);
   registerPmInteractiveSurface(compatibleServer);
