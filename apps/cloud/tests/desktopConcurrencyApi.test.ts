@@ -84,6 +84,73 @@ describe("desktop concurrency HTTP boundary", () => {
     await app.close();
   });
 
+  it("runs transport retirement after committed device revocation without exposing endpoint identity", async () => {
+    const devices = new InMemoryDeviceStore();
+    await devices.saveDevice({ id: deviceA, organizationId, workspaceId, membershipId, publicKeyPem: "pem", status: "ACTIVE", lastHeartbeatAt: null, desktopLeaseExpiresAt: Date.now() + 60_000 });
+    await devices.registerEndpointAtomically({ deviceId: deviceA, organizationId, workspaceId, endpointIdentity: "endpoint_identity_123456" });
+    const callbacks: unknown[] = [];
+    const app = buildCloudApp({
+      providerStore: new InMemoryProviderCandidateStore([provider]),
+      deviceStore: devices,
+      resolveMembership: async () => ({ membershipActive: true, role: "workspace_owner", membershipId, userId: "v2-user" }),
+      onDeviceRevokedTransport: async input => { callbacks.push(input); },
+    });
+
+    const response = await app.inject({ method: "POST", url: `/v1/devices/${deviceA}/revoke`, headers: { authorization: `Bearer ${await token()}` }, payload: { reason: "DEVICE_LOST" } });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toMatchObject({ deviceId: deviceA, status: "REVOKED" });
+    expect(response.json()).not.toHaveProperty("endpointIdentity");
+    expect(callbacks).toEqual([{ organizationId, deviceId: deviceA, endpointIdentity: "endpoint_identity_123456" }]);
+    expect(await devices.getDevice(deviceA)).toMatchObject({ status: "REVOKED", desktopLeaseExpiresAt: null });
+    await app.close();
+  });
+
+  it("keeps revocation committed and returns a bounded error when transport cleanup fails, then retries", async () => {
+    const devices = new InMemoryDeviceStore();
+    await devices.saveDevice({ id: deviceA, organizationId, workspaceId, membershipId, publicKeyPem: "pem", status: "ACTIVE", lastHeartbeatAt: null, desktopLeaseExpiresAt: Date.now() + 60_000 });
+    await devices.registerEndpointAtomically({ deviceId: deviceA, organizationId, workspaceId, endpointIdentity: "endpoint_identity_123456" });
+    let calls = 0;
+    const app = buildCloudApp({
+      providerStore: new InMemoryProviderCandidateStore([provider]),
+      deviceStore: devices,
+      resolveMembership: async () => ({ membershipActive: true, role: "workspace_owner", membershipId, userId: "v2-user" }),
+      onDeviceRevokedTransport: async () => {
+        calls += 1;
+        if (calls === 1) throw new Error("provider token must never escape");
+      },
+    });
+    const headers = { authorization: `Bearer ${await token()}` };
+
+    const failed = await app.inject({ method: "POST", url: `/v1/devices/${deviceA}/revoke`, headers, payload: { reason: "SECURITY_RESPONSE" } });
+    expect(failed.statusCode).toBe(503);
+    expect(failed.json()).toEqual({ error: "DEVICE_REVOKED_TRANSPORT_CLEANUP_FAILED" });
+    expect(JSON.stringify(failed.json())).not.toContain("provider token");
+    expect(await devices.getDevice(deviceA)).toMatchObject({ status: "REVOKED", desktopLeaseExpiresAt: null });
+
+    const retried = await app.inject({ method: "POST", url: `/v1/devices/${deviceA}/revoke`, headers, payload: { reason: "SECURITY_RESPONSE" } });
+    expect(retried.statusCode).toBe(200);
+    expect(retried.json()).toMatchObject({ deviceId: deviceA, status: "REVOKED" });
+    expect(calls).toBe(2);
+    await app.close();
+  });
+
+  it("does not invoke transport cleanup when no persisted endpoint exists", async () => {
+    const devices = new InMemoryDeviceStore();
+    await devices.saveDevice({ id: deviceA, organizationId, workspaceId, membershipId, publicKeyPem: "pem", status: "ACTIVE", lastHeartbeatAt: null });
+    let calls = 0;
+    const app = buildCloudApp({
+      providerStore: new InMemoryProviderCandidateStore([provider]),
+      deviceStore: devices,
+      resolveMembership: async () => ({ membershipActive: true, role: "workspace_owner", membershipId, userId: "v2-user" }),
+      onDeviceRevokedTransport: async () => { calls += 1; },
+    });
+    const response = await app.inject({ method: "POST", url: `/v1/devices/${deviceA}/revoke`, headers: { authorization: `Bearer ${await token()}` }, payload: {} });
+    expect(response.statusCode).toBe(200);
+    expect(calls).toBe(0);
+    await app.close();
+  });
+
   it("rejects endpoint registration when the member has no active lease", async () => {
     const { app } = await memberApp(deviceA, false);
     const response = await app.inject({ method: "PUT", url: `/v1/devices/${deviceA}/endpoint`, headers: { authorization: `Bearer ${await token()}` }, payload: { endpointIdentity: "endpoint_identity_123456" } });

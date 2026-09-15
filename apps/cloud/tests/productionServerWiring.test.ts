@@ -31,7 +31,7 @@ function fakePrisma() {
 }
 
 describe("production managed transport entrypoint wiring", () => {
-  it("constructs the native provider and existing durable stores from deployment configuration", () => {
+  it("constructs the native provider and existing durable stores from deployment configuration", async () => {
     const config = loadRuntimeConfig(deploymentEnv);
     expect(config.managedTransportBootstrap?.cloudflare).toEqual({
       accountId: "account-1",
@@ -53,6 +53,11 @@ describe("production managed transport entrypoint wiring", () => {
     expect((wiring.provider as CloudflareManagedTransportBootstrapProvider).bindingStore)
       .toBeInstanceOf(PrismaCloudflareManagedTransportBindingStore);
     expect(JSON.stringify(wiring.provider)).not.toContain(deploymentEnv.PLANLOOP_CLOUDFLARE_API_TOKEN);
+
+    const revoked: unknown[] = [];
+    (wiring.provider as CloudflareManagedTransportBootstrapProvider).onDeviceRevoked = async input => { revoked.push(input); };
+    await wiring.onDeviceRevokedTransport({ organizationId: "org-1", deviceId: "device-1", endpointIdentity: "endpoint-1" });
+    expect(revoked).toEqual([{ organizationId: "org-1", deviceId: "device-1", endpointIdentity: "endpoint-1" }]);
 
     const runtime = createManagedTransportBootstrapRuntime(
       config.managedTransportBootstrap!,

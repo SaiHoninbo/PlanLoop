@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { timingSafeEqual } from "node:crypto";
-import { buildCloudApp, type MembershipResolutionDiagnostic } from "./app.js";
+import { buildCloudApp, type DeviceRevokedTransportInput, type MembershipResolutionDiagnostic } from "./app.js";
 import { JwksResolver } from "./jwksResolver.js";
 import { createPrismaClient, assertDatabaseReady } from "./prismaClient.js";
 import type { PrismaClient } from "@prisma/client";
@@ -59,11 +59,14 @@ export interface ProductionServerOptions {
   managedTransportProvider?: ManagedTransportBootstrapProvider;
   /** Durable replay implementation supplied by the deployment/runtime owner. */
   managedTransportReplayStore?: ManagedTransportBootstrapReplayStore;
+  /** Required when a custom provider is injected while managed transport is enabled. */
+  onDeviceRevokedTransport?: (input: DeviceRevokedTransportInput) => Promise<void>;
 }
 
 export interface ManagedTransportProductionWiring {
   provider: ManagedTransportBootstrapProvider;
   replayStore: ManagedTransportBootstrapReplayStore;
+  onDeviceRevokedTransport: (input: DeviceRevokedTransportInput) => Promise<void>;
 }
 
 /**
@@ -91,7 +94,11 @@ export function createManagedTransportProductionWiring(
     api,
     bindingStore,
   });
-  return { provider, replayStore };
+  return {
+    provider,
+    replayStore,
+    onDeviceRevokedTransport: (input) => provider.onDeviceRevoked(input),
+  };
 }
 
 export async function createProductionServer(
@@ -127,11 +134,21 @@ export async function createProductionServer(
   // stores. Explicit options remain a narrow injection seam for tests and
   // controlled runtimes; production startup otherwise wires the native
   // Cloudflare adapter and existing AuditEvent-backed stores automatically.
-  const productionWiring = config.managedTransportBootstrap && (!options.managedTransportProvider || !options.managedTransportReplayStore)
+  const managedTransportEnabled = Boolean(config.managedTransportBootstrap);
+  const customProvider = options.managedTransportProvider !== undefined;
+  const customReplayStore = options.managedTransportReplayStore !== undefined;
+  if (managedTransportEnabled && customProvider !== customReplayStore) {
+    throw new Error("managed transport provider and replay store must be supplied together");
+  }
+  if (managedTransportEnabled && customProvider && !options.onDeviceRevokedTransport) {
+    throw new Error("onDeviceRevokedTransport is required when a custom managed transport provider is supplied");
+  }
+  const productionWiring = config.managedTransportBootstrap && !customProvider
     ? createManagedTransportProductionWiring(config.managedTransportBootstrap, env, prisma)
     : undefined;
   const managedTransportProvider = options.managedTransportProvider ?? productionWiring?.provider;
   const managedTransportReplayStore = options.managedTransportReplayStore ?? productionWiring?.replayStore;
+  const onDeviceRevokedTransport = options.onDeviceRevokedTransport ?? productionWiring?.onDeviceRevokedTransport;
   const managedTransportBootstrap: ManagedTransportBootstrapRuntime | undefined = config.managedTransportBootstrap && managedTransportProvider && (config.nodeEnv !== "production" || managedTransportReplayStore)
     ? createManagedTransportBootstrapRuntime(config.managedTransportBootstrap, managedTransportProvider, managedTransportReplayStore)
     : undefined;
@@ -192,6 +209,7 @@ export async function createProductionServer(
     platformBootstrap,
     bootstrapOauth,
     managedTransportBootstrap,
+    onDeviceRevokedTransport,
     resolveMembership: (identity, workspaceId) => membershipStore.resolveMembership(identity, workspaceId),
     recoverMembership,
     onMembershipResolutionRejected: logMembershipResolutionRejected,

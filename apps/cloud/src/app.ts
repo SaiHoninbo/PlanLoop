@@ -348,6 +348,14 @@ export interface CloudAppDependencies {
   writerLeaseCustody?: WriterLeaseCustodyStore;
   humanAccessTokenValidation?: ValidateCloudHumanAccessTokenOptions;
   managedTransportBootstrap?: ManagedTransportBootstrapRuntime;
+  /** Generic post-commit hook for retiring an endpoint-bound transport. */
+  onDeviceRevokedTransport?: (input: DeviceRevokedTransportInput) => Promise<void>;
+}
+
+export interface DeviceRevokedTransportInput {
+  organizationId: string;
+  deviceId: string;
+  endpointIdentity: string;
 }
 
 async function validateHumanBearer(
@@ -729,6 +737,20 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
         actorUserId: membership.userId,
         reason: body.reason ?? null,
       });
+      // The device transaction has committed before this callback runs. A
+      // transport cleanup failure must not roll back authorization revocation;
+      // callers receive only a bounded domain code, never provider details.
+      if (result.endpointIdentity !== null && dependencies.onDeviceRevokedTransport) {
+        try {
+          await dependencies.onDeviceRevokedTransport({
+            organizationId: device.organizationId,
+            deviceId: result.deviceId,
+            endpointIdentity: result.endpointIdentity,
+          });
+        } catch {
+          throw new CloudDomainError("DEVICE_REVOKED_TRANSPORT_CLEANUP_FAILED", "device authorization was revoked but transport cleanup failed", 503);
+        }
+      }
       return reply.send({
         deviceId: result.deviceId,
         status: result.status,

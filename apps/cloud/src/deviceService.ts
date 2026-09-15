@@ -129,6 +129,8 @@ export interface DeviceRevocationResult {
   status: DeviceStatus;
   revokedAt: number | null;
   stateChanged: boolean;
+  /** Persisted endpoint identity, used only by the post-commit transport seam. */
+  endpointIdentity: string | null;
 }
 
 export interface DeviceReadStore {
@@ -644,15 +646,25 @@ export class InMemoryDeviceStore implements AtomicDeviceStore, LegacyInMemoryDev
     if (device.organizationId !== request.organizationId || device.workspaceId !== request.workspaceId) {
       throw new CloudDomainError("ORGANIZATION_MISMATCH", "device does not belong to this organization", 403);
     }
+    const endpoint = this.endpoints.get(device.id);
+    const endpointIdentity = endpoint?.endpointIdentity ?? null;
     if (device.status === "REVOKED") {
-      return { deviceId: device.id, status: device.status, revokedAt: device.revokedAt ?? null, stateChanged: false };
+      // Retries converge the endpoint state but never rewrite the original
+      // device revocation timestamp or actor.
+      const convergenceAt = device.revokedAt ?? request.now ?? Date.now();
+      if (endpoint?.status === "ACTIVE") {
+        this.endpoints.set(device.id, { ...endpoint, status: "REVOKED", revokedAt: endpoint.revokedAt ?? convergenceAt });
+      }
+      if (device.desktopLeaseExpiresAt !== null && device.desktopLeaseExpiresAt !== undefined) {
+        this.devices.set(device.id, { ...device, desktopLeaseExpiresAt: null });
+      }
+      return { deviceId: device.id, status: device.status, revokedAt: device.revokedAt ?? null, stateChanged: false, endpointIdentity };
     }
     const revokedAt = request.now ?? Date.now();
-    const next = { ...device, status: "REVOKED" as const, revokedAt, revokedByUserId: request.actorUserId };
+    const next = { ...device, status: "REVOKED" as const, revokedAt, revokedByUserId: request.actorUserId, desktopLeaseExpiresAt: null };
     this.devices.set(device.id, next);
-    const endpoint = this.endpoints.get(device.id);
-    if (endpoint) this.endpoints.set(device.id, { ...endpoint, status: "REVOKED", revokedAt });
-    return { deviceId: next.id, status: next.status, revokedAt, stateChanged: true };
+    if (endpoint) this.endpoints.set(device.id, { ...endpoint, status: "REVOKED", revokedAt: endpoint.revokedAt ?? revokedAt });
+    return { deviceId: next.id, status: next.status, revokedAt, stateChanged: true, endpointIdentity };
   }
 
   async registerEndpointAtomically(request: DeviceEndpointRegistrationRequest): Promise<DeviceEndpointRegistrationRecord> {
