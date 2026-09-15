@@ -61,6 +61,7 @@ export class FailClosedAdmission implements CodexExecutionAdmission {
     assertBindingIntegrity(request.replacement);
     if (!request.previousTerminal) throw new Error("WRITER_REPLACEMENT_BLOCKED: prior runtime is not terminal.");
     if (!request.freshRepository.head) throw new Error("WRITER_REPLACEMENT_BLOCKED: fresh repository HEAD is missing.");
+    if (request.freshRepository.head !== request.replacement.expectedHead) throw new Error("WRITER_REPLACEMENT_BLOCKED: fresh repository HEAD does not match the replacement baseline.");
     if (request.replacement.fencingToken <= request.previousFencingToken) throw new Error("WRITER_REPLACEMENT_BLOCKED: replacement fencing token must be strictly higher.");
     exactLease(request.replacement, request.replacementLease);
   }

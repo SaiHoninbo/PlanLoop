@@ -300,6 +300,70 @@ describe("Goal-bound Git custody contract", () => {
     expect(result.reasons).toContain("RETIRED_WITHOUT_CLOSED_CUSTODY");
   });
 
+  it("requires escrow outside the disposable workspace before retirement eligibility", () => {
+    const base = sourceInput({
+      observation: { committedSha: COMMIT_B, containment: "PROVEN" },
+      currentWriterAuthority: {
+        status: "FENCED",
+        currentEpoch: 4,
+        currentFencingToken: 8,
+        transitionProof: {
+          valid: true,
+          transition: "FENCE",
+          referencesAcceptedLease: true,
+          occurredAfterIntegration: true,
+        },
+      },
+      proofs: {
+        matchingCommitObserved: true,
+        remoteContainsMatchingCommit: true,
+        integrationContainmentProven: true,
+        remoteContainmentProven: true,
+        durableEscrowOutsideDisposableWorkspace: false,
+      },
+    });
+
+    const result = evaluateGoalGitCustody(base);
+    expect(result.state).toBe("SOURCE_CUSTODY_CLOSED");
+    expect(result.sourceCustodyClosed).toBe(true);
+    expect(result.retirementEligible).toBe(false);
+    expect(result.successorAdmission).toBe("ALLOWED");
+    expect(result.reasons).toContain("DURABLE_ESCROW_NOT_EXTERNAL");
+  });
+
+  it("does not accept retirement observation without external durable escrow", () => {
+    const base = sourceInput({
+      observation: { committedSha: COMMIT_B, containment: "PROVEN" },
+      currentWriterAuthority: {
+        status: "FENCED",
+        currentEpoch: 4,
+        currentFencingToken: 8,
+        transitionProof: {
+          valid: true,
+          transition: "FENCE",
+          referencesAcceptedLease: true,
+          occurredAfterIntegration: true,
+        },
+      },
+      proofs: {
+        matchingCommitObserved: true,
+        remoteContainsMatchingCommit: true,
+        integrationContainmentProven: true,
+        remoteContainmentProven: true,
+        durableEscrowOutsideDisposableWorkspace: false,
+        retirementObserved: true,
+      },
+    });
+
+    const result = evaluateGoalGitCustody(base);
+    expect(result.state).toBe("SOURCE_CUSTODY_CLOSED");
+    expect(result.sourceCustodyClosed).toBe(true);
+    expect(result.retirementEligible).toBe(false);
+    expect(result.successorAdmission).toBe("ALLOWED");
+    expect(result.reasons).toContain("RETIREMENT_OBSERVATION_INCOMPLETE");
+    expect(result.reasons).toContain("DURABLE_ESCROW_NOT_EXTERNAL");
+  });
+
   it("blocks contaminated, ambiguous, and incomplete paths without side effects", () => {
     expect(evaluateGoalGitCustody(sourceInput({ observation: { indexState: "CONTAMINATED" } })).state).toBe("CANDIDATE_ACCEPTED");
     expect(evaluateGoalGitCustody(sourceInput({ proofs: { overlappingWriter: true } })).reasons).toContain("OVERLAPPING_WRITER");

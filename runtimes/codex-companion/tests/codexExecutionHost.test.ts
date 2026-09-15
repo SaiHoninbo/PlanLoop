@@ -128,7 +128,18 @@ test("process death during a nonterminal turn is NOT_PROVEN and blocks replaceme
 
 test("replacement requires terminal proof, fresh HEAD, exact active lease, and a strictly higher fencing token", async () => {
   const { host: executionHost } = host();
-  await assert.rejects(() => executionHost.assertReplacementAllowed({ previousTerminal: true, freshRepository: { head: "head-2" }, previousFencingToken: 7, replacement: { ...binding, fencingToken: 7 }, replacementLease: { ...lease, fencingToken: 7 } }), /strictly higher/);
+  await assert.rejects(() => executionHost.assertReplacementAllowed({ previousTerminal: true, freshRepository: { head: "head-1" }, previousFencingToken: 7, replacement: { ...binding, fencingToken: 7 }, replacementLease: { ...lease, fencingToken: 7 } }), /strictly higher/);
   await assert.rejects(() => executionHost.assertReplacementAllowed({ previousTerminal: true, freshRepository: { head: "" }, previousFencingToken: 7, replacement: { ...binding, fencingToken: 8 }, replacementLease: { ...lease, fencingToken: 8 } }), /fresh repository HEAD/);
-  await assert.doesNotReject(() => executionHost.assertReplacementAllowed({ previousTerminal: true, freshRepository: { head: "head-2" }, previousFencingToken: 7, replacement: { ...binding, fencingToken: 8 }, replacementLease: { ...lease, fencingToken: 8 } }));
+  await assert.rejects(() => executionHost.assertReplacementAllowed({ previousTerminal: true, freshRepository: { head: "head-2" }, previousFencingToken: 7, replacement: { ...binding, fencingToken: 8 }, replacementLease: { ...lease, fencingToken: 8 } }), /fresh repository HEAD does not match/);
+  await assert.doesNotReject(() => executionHost.assertReplacementAllowed({ previousTerminal: true, freshRepository: { head: "head-2" }, previousFencingToken: 7, replacement: { ...binding, expectedHead: "head-2", fencingToken: 8 }, replacementLease: { ...lease, fencingToken: 8 } }));
+});
+
+test("release requires exact terminal proof", async () => {
+  const { host: executionHost } = host();
+  await executionHost.start();
+  await executionHost.startTurn([{ type: "text", text: "bounded" }]);
+  await executionHost.fenceAndInterrupt();
+  await assert.rejects(() => executionHost.releaseAfterTerminal({ threadId: "thread-1", turnId: "other-turn", status: "interrupted" }), /terminal proof does not exactly match/);
+  await assert.rejects(() => executionHost.releaseAfterTerminal({ threadId: "thread-1", turnId: "turn-1", status: "running" as never }), /terminal proof does not exactly match/);
+  await assert.doesNotReject(() => executionHost.releaseAfterTerminal({ threadId: "thread-1", turnId: "turn-1", status: "interrupted" }));
 });
