@@ -35,7 +35,7 @@ struct ManagedMCPRuntimeConfigurationStoreTests {
 
         let configuration = DesktopConfiguration(
             roots: [RepoRoot(alias: "planloop", path: root.path)],
-            cloudBaseURL: "https://planloop-cloud-beta.foodiebro.tech",
+            cloudBaseURL: "https://planloop.foodiebro.tech",
             organizationSlug: "foodiebro",
             organizationId: "00000000-0000-0000-0000-000000000001",
             workspaceId: "00000000-0000-0000-0000-000000000002",

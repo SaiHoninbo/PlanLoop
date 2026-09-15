@@ -1,6 +1,6 @@
 # PlanLoop Cloud Foundation
 
-This is the internal-beta metadata plane foundation for Node 24 LTS, Fastify,
+This is the PlanLoop Cloud metadata plane foundation for Node 24 LTS, Fastify,
 Postgres, and Prisma.
 
 The implementation boundary is deliberately metadata-only. It does not store

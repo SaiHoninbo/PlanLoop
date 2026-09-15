@@ -30,7 +30,7 @@ struct RuntimeCommandBuilderTests {
         let arguments = builder.managedArguments(
             root: RepoRoot(alias: "planloop", path: "/Users/test/PlanLoop"),
             endpointIdentity: "endpoint_identity_123456",
-            controlPlaneURL: URL(string: "https://planloop-cloud-beta.foodiebro.tech")!,
+            controlPlaneURL: URL(string: "https://planloop.foodiebro.tech")!,
             mappingsURL: URL(fileURLWithPath: "/tmp/device-repo-mappings.json"),
             approvalsURL: URL(fileURLWithPath: "/tmp/local-root-approvals.json"),
         )
@@ -40,7 +40,7 @@ struct RuntimeCommandBuilderTests {
         #expect(arguments.contains("--endpoint-identity"))
         #expect(arguments.contains("endpoint_identity_123456"))
         #expect(arguments.contains("--control-plane-url"))
-        #expect(arguments.contains("https://planloop-cloud-beta.foodiebro.tech"))
+        #expect(arguments.contains("https://planloop.foodiebro.tech"))
         #expect(arguments.contains("--device-repo-mappings-file"))
         #expect(arguments.contains("--local-root-approvals-file"))
         #expect(arguments.contains("--root-map"))
@@ -96,7 +96,7 @@ struct RuntimeEnvironmentBuilderTests {
             rootAlias: "planloop",
             rootPath: "/Users/test/PlanLoop",
             port: DesktopConfiguration.managedMCPPort,
-            controlPlaneURL: URL(string: "https://planloop-cloud-beta.foodiebro.tech")!,
+            controlPlaneURL: URL(string: "https://planloop.foodiebro.tech")!,
             pluginAuthMode: "human_bearer",
             pluginPublicOrigin: "https://mcp.example.com",
             pluginOAuthIssuer: "https://accounts.example.com",

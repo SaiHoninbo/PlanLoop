@@ -109,7 +109,7 @@ if [[ "$PORT" == "8888" ]]; then
 fi
 runtime_args+=(
   --endpoint-identity managed_smoke_endpoint_v1
-  --control-plane-url https://planloop-cloud-beta.foodiebro.tech
+  --control-plane-url https://planloop.foodiebro.tech
   --device-repo-mappings-file "$MAPPINGS_FILE"
   --local-root-approvals-file "$APPROVALS_FILE"
 )

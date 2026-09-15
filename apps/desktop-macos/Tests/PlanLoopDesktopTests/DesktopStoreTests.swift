@@ -15,6 +15,7 @@ struct DesktopStoreTests {
         let store = DesktopStore(configurationURL: configurationURL)
 
         #expect(store.configuration.cloudBaseURL == DesktopConfiguration.defaultCloudBaseURL)
+        #expect(store.configuration.cloudBaseURL == "https://planloop.foodiebro.tech")
         #expect(store.configuration.organizationSlug == DesktopConfiguration.defaultOrganizationSlug)
         #expect(store.configuration.organizationId.isEmpty)
         #expect(store.configuration.workspaceId.isEmpty)

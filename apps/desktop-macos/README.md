@@ -1,6 +1,6 @@
 # PlanLoop Desktop
 
-PlanLoop Desktop 是 macOS SwiftUI Internal Beta MVP，負責讓團隊成員在本機：
+PlanLoop Desktop 是 macOS SwiftUI 桌面應用程式，負責讓團隊成員在本機：
 
 1. 選擇一個或多個 local repo。
 2. 啟動 bundled Node.js readonly MCP runtime（正式 managed upstream 為 `127.0.0.1:8888`）。
