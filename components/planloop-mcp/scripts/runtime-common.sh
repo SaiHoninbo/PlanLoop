@@ -4,6 +4,8 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 RUNTIME_DIR="$ROOT_DIR/.mcp-runtime"
+MCP_BUILD_PROVENANCE_FILE="$ROOT_DIR/dist/.planloop-build-provenance.json"
+MCP_BUILD_REBUILT=0
 # These lanes are part of the cross-component contract. Do not make them
 # environment-overridable: the TypeScript admission gate and Desktop
 # descriptor must agree with the shell launchers.
@@ -223,6 +225,115 @@ find_node_bin() {
 
   echo "Missing required command: node" >&2
   exit 1
+}
+
+# A present dist/index.js is not sufficient evidence that the launcher is
+# running the current source. Keep a deterministic provenance record next to
+# the ignored build output and fail closed when it is absent, stale, malformed,
+# or inconsistent with the artifact bytes. This is freshness evidence only;
+# it never grants authority or changes the source.
+mcp_build_provenance_readback() {
+  local mode="$1"
+  local node_bin
+  node_bin="$(find_node_bin)"
+  "$node_bin" --input-type=module - "$ROOT_DIR" "$MCP_BUILD_PROVENANCE_FILE" "$mode" <<'NODE'
+import fs from "node:fs";
+import path from "node:path";
+import crypto from "node:crypto";
+
+const [root, provenancePath, mode] = process.argv.slice(2);
+const sourceRoot = path.join(root, "src");
+const artifactPath = path.join(root, "dist", "index.js");
+const algorithm = "PLANLOOP_MCP_BUILD_FRESHNESS_V1";
+const fail = message => {
+  process.stderr.write(`${message}\n`);
+  process.exit(1);
+};
+
+const files = [];
+const walk = (directory, relative = "") => {
+  let entries;
+  try {
+    entries = fs.readdirSync(directory, { withFileTypes: true }).sort((left, right) => left.name < right.name ? -1 : left.name > right.name ? 1 : 0);
+  } catch {
+    fail(`Unable to read MCP source directory: ${directory}`);
+  }
+  for (const entry of entries) {
+    const entryRelative = relative ? path.join(relative, entry.name) : entry.name;
+    const entryPath = path.join(directory, entry.name);
+    if (entry.isSymbolicLink()) fail(`MCP source freshness does not accept symlinked inputs: ${entryRelative}`);
+    if (entry.isDirectory()) walk(entryPath, entryRelative);
+    else if (entry.isFile()) files.push(entryRelative);
+    else fail(`MCP source freshness does not accept special input: ${entryRelative}`);
+  }
+};
+
+if (!fs.existsSync(sourceRoot) || !fs.statSync(sourceRoot).isDirectory()) fail("MCP source directory is missing.");
+walk(sourceRoot, "src");
+for (const relative of ["package.json", "package-lock.json", "tsconfig.json"]) {
+  const absolute = path.join(root, relative);
+  if (!fs.existsSync(absolute) || !fs.statSync(absolute).isFile()) fail(`MCP build freshness input is missing: ${relative}`);
+  files.push(relative);
+}
+files.sort((left, right) => left < right ? -1 : left > right ? 1 : 0);
+
+const sourceHash = crypto.createHash("sha256");
+for (const relative of files) {
+  sourceHash.update(relative, "utf8");
+  sourceHash.update("\0", "utf8");
+  sourceHash.update(fs.readFileSync(path.join(root, relative)));
+  sourceHash.update("\0", "utf8");
+}
+const sourceSnapshotDigest = sourceHash.digest("hex");
+if (!fs.existsSync(artifactPath) || !fs.statSync(artifactPath).isFile()) fail("MCP build artifact is missing: dist/index.js");
+const artifactSha256 = crypto.createHash("sha256").update(fs.readFileSync(artifactPath)).digest("hex");
+const expected = { schemaVersion: 1, algorithm, sourceSnapshotDigest, artifactSha256 };
+
+if (mode === "write") {
+  const temporaryPath = `${provenancePath}.tmp.${process.pid}`;
+  fs.writeFileSync(temporaryPath, `${JSON.stringify(expected)}\n`, { encoding: "utf8", mode: 0o600 });
+  fs.renameSync(temporaryPath, provenancePath);
+  process.exit(0);
+}
+if (mode !== "verify") fail(`Unknown MCP build freshness mode: ${mode}`);
+let recorded;
+try {
+  recorded = JSON.parse(fs.readFileSync(provenancePath, "utf8"));
+} catch {
+  fail("MCP build provenance is missing or invalid JSON.");
+}
+const keys = Object.keys(recorded ?? {}).sort();
+const expectedKeys = Object.keys(expected).sort();
+if (keys.length !== expectedKeys.length || keys.some((key, index) => key !== expectedKeys[index])) fail("MCP build provenance has unexpected or missing fields.");
+for (const key of expectedKeys) if (recorded[key] !== expected[key]) fail(`MCP build freshness mismatch: ${key}`);
+NODE
+}
+
+write_mcp_build_provenance() {
+  mkdir -p "$(dirname "$MCP_BUILD_PROVENANCE_FILE")"
+  mcp_build_provenance_readback write
+}
+
+ensure_fresh_build() {
+  local artifact="$ROOT_DIR/dist/index.js"
+  local needs_build=0
+  MCP_BUILD_REBUILT=0
+  if [[ ! -f "$artifact" ]]; then
+    echo "Build output missing. Running npm run build..."
+    needs_build=1
+  elif [[ ! -f "$MCP_BUILD_PROVENANCE_FILE" ]] || ! mcp_build_provenance_readback verify >/dev/null 2>&1; then
+    echo "Build output freshness is not proven. Running npm run build..."
+    needs_build=1
+  fi
+  if [[ "$needs_build" -eq 1 ]]; then
+    (cd "$ROOT_DIR" && npm run build)
+    write_mcp_build_provenance
+    MCP_BUILD_REBUILT=1
+  fi
+  if ! mcp_build_provenance_readback verify; then
+    echo "MCP build freshness verification failed; refusing to launch." >&2
+    return 1
+  fi
 }
 
 find_ripgrep_bin() {

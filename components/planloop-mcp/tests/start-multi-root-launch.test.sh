@@ -6,18 +6,24 @@ SOURCE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TEMP_ROOT="$(mktemp -d)"
 trap 'rm -rf "$TEMP_ROOT"' EXIT
 
-COMPONENT_ROOT="$TEMP_ROOT/repo/components/planloop-mcp"
+REPO_ROOT="$TEMP_ROOT/repo"
+COMPONENT_ROOT="$REPO_ROOT/components/planloop-mcp"
+DURABLE_SOURCE="$REPO_ROOT/packages/shared-contracts"
 BIN_DIR="$TEMP_ROOT/bin"
 CAPTURE_FILE="$TEMP_ROOT/launchctl-submit.txt"
 STATE_FILE="$TEMP_ROOT/launchctl-label.txt"
-mkdir -p "$COMPONENT_ROOT/scripts" "$COMPONENT_ROOT/dist" "$COMPONENT_ROOT/node_modules/@planloop" "$TEMP_ROOT/repo/packages/shared-contracts/dist" "$BIN_DIR"
+mkdir -p "$COMPONENT_ROOT/scripts" "$COMPONENT_ROOT/dist" "$COMPONENT_ROOT/src" "$COMPONENT_ROOT/node_modules/@planloop" "$DURABLE_SOURCE/dist" "$BIN_DIR"
 cp "$SOURCE_ROOT/scripts/runtime-common.sh" "$COMPONENT_ROOT/scripts/runtime-common.sh"
 cp "$SOURCE_ROOT/scripts/start-multi-root.sh" "$COMPONENT_ROOT/scripts/start-multi-root.sh"
 cp "$SOURCE_ROOT/scripts/start-multi-root-from-file.sh" "$COMPONENT_ROOT/scripts/start-multi-root-from-file.sh"
 touch "$COMPONENT_ROOT/dist/index.js"
-printf '%s\n' '{"name":"@planloop/shared-contracts","main":"./dist/index.js"}' > "$TEMP_ROOT/repo/packages/shared-contracts/package.json"
-printf '%s\n' 'export const durable = true;' > "$TEMP_ROOT/repo/packages/shared-contracts/dist/index.js"
-ln -s "$TEMP_ROOT/repo/packages/shared-contracts" "$COMPONENT_ROOT/node_modules/@planloop/shared-contracts"
+printf 'export const fixture = true;\n' > "$COMPONENT_ROOT/src/index.ts"
+printf '{"name":"fixture","scripts":{"build":"true"}}\n' > "$COMPONENT_ROOT/package.json"
+printf '{"lockfileVersion":3}\n' > "$COMPONENT_ROOT/package-lock.json"
+printf '{"compilerOptions":{}}\n' > "$COMPONENT_ROOT/tsconfig.json"
+printf '%s\n' '{"name":"@planloop/shared-contracts","main":"./dist/index.js"}' > "$DURABLE_SOURCE/package.json"
+printf '%s\n' 'export const durable = true;' > "$DURABLE_SOURCE/dist/index.js"
+ln -s "$DURABLE_SOURCE" "$COMPONENT_ROOT/node_modules/@planloop/shared-contracts"
 chmod +x "$COMPONENT_ROOT/scripts/"*.sh
 
 for alias_name in planloop desktop_control idin_pm; do
@@ -83,6 +89,18 @@ cat > "$BIN_DIR/lsof" <<'EOF'
 exit 1
 EOF
 
+BUILD_COUNT_FILE="$TEMP_ROOT/build-count"
+printf '0\n' > "$BUILD_COUNT_FILE"
+cat > "$BIN_DIR/npm" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "$*" == "run build" ]] || exit 1
+count="$(cat "$MCP_TEST_BUILD_COUNT_FILE")"
+printf '%s\n' "$((count + 1))" > "$MCP_TEST_BUILD_COUNT_FILE"
+printf 'rebuilt fixture %s\n' "$((count + 1))" > "$MCP_TEST_COMPONENT_ROOT/dist/index.js"
+EOF
+chmod +x "$BIN_DIR/npm"
+
 cat > "$BIN_DIR/curl" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -99,6 +117,8 @@ CAPTURE_FILE="$CAPTURE_FILE" \
 STATE_FILE="$STATE_FILE" \
 EXPECTED_SERVER_BINARY_FOR_STUB="$COMPONENT_ROOT/dist/index.js" \
 PLANLOOP_ROOT_FOR_STUB="$PLANLOOP_ROOT" \
+MCP_TEST_COMPONENT_ROOT="$COMPONENT_ROOT" \
+MCP_TEST_BUILD_COUNT_FILE="$BUILD_COUNT_FILE" \
 PLANLOOP_CANONICAL_ROOT="$PLANLOOP_ROOT" \
 MCP_ACCESS_EXCHANGE_MODE=true \
 MCP_REQUIRE_REPO_PROVENANCE=true \
@@ -110,6 +130,8 @@ MCP_RG_BIN="$(command -v rg)" \
 PLANLOOP_MCP_MODERN_RUNTIME_ENABLED=true \
 PORT=8888 \
   "$COMPONENT_ROOT/scripts/start-multi-root-from-file.sh" >/dev/null
+
+[[ "$(cat "$BUILD_COUNT_FILE")" == "1" ]]
 
 grep -Fxq -- '--cloudflare-access-exchange' "$CAPTURE_FILE"
 grep -Fxq -- '--control-plane-url' "$CAPTURE_FILE"
@@ -140,10 +162,43 @@ CAPTURE_FILE="$CAPTURE_FILE" \
 STATE_FILE="$STATE_FILE" \
 EXPECTED_SERVER_BINARY_FOR_STUB="$COMPONENT_ROOT/dist/index.js" \
 PLANLOOP_ROOT_FOR_STUB="$PLANLOOP_ROOT" \
+MCP_TEST_COMPONENT_ROOT="$COMPONENT_ROOT" \
+MCP_TEST_BUILD_COUNT_FILE="$BUILD_COUNT_FILE" \
 PLANLOOP_MCP_MODERN_RUNTIME_ENABLED=true \
   PORT=8787 \
   "$COMPONENT_ROOT/scripts/start-multi-root.sh" "planloop=$PLANLOOP_ROOT" >/dev/null
 grep -Fxq -- 'PLANLOOP_MCP_MODERN_RUNTIME_ENABLED=true' "$CAPTURE_FILE"
-[[ "$(realpath "$COMPONENT_ROOT/node_modules/@planloop/shared-contracts")" == "$(realpath "$TEMP_ROOT/repo/packages/shared-contracts")" ]]
+[[ "$(realpath "$COMPONENT_ROOT/node_modules/@planloop/shared-contracts")" == "$(realpath "$DURABLE_SOURCE")" ]]
+[[ "$(cat "$BUILD_COUNT_FILE")" == "1" ]]
+
+# Existing dist must not survive a source mutation without a rebuild.
+printf 'export const fixture = false;\n' > "$COMPONENT_ROOT/src/index.ts"
+PATH="$BIN_DIR:$PATH" \
+MCP_RG_BIN="$(command -v rg)" \
+CAPTURE_FILE="$CAPTURE_FILE" \
+STATE_FILE="$STATE_FILE" \
+EXPECTED_SERVER_BINARY_FOR_STUB="$COMPONENT_ROOT/dist/index.js" \
+PLANLOOP_ROOT_FOR_STUB="$PLANLOOP_ROOT" \
+MCP_TEST_COMPONENT_ROOT="$COMPONENT_ROOT" \
+MCP_TEST_BUILD_COUNT_FILE="$BUILD_COUNT_FILE" \
+PLANLOOP_CANONICAL_ROOT="$PLANLOOP_ROOT" \
+PORT=8787 \
+  "$COMPONENT_ROOT/scripts/start-multi-root.sh" "planloop=$PLANLOOP_ROOT" >/dev/null
+[[ "$(cat "$BUILD_COUNT_FILE")" == "2" ]]
+
+# Artifact tampering is also stale even when source inputs are unchanged.
+printf 'tampered fixture\n' > "$COMPONENT_ROOT/dist/index.js"
+PATH="$BIN_DIR:$PATH" \
+MCP_RG_BIN="$(command -v rg)" \
+CAPTURE_FILE="$CAPTURE_FILE" \
+STATE_FILE="$STATE_FILE" \
+EXPECTED_SERVER_BINARY_FOR_STUB="$COMPONENT_ROOT/dist/index.js" \
+PLANLOOP_ROOT_FOR_STUB="$PLANLOOP_ROOT" \
+MCP_TEST_COMPONENT_ROOT="$COMPONENT_ROOT" \
+MCP_TEST_BUILD_COUNT_FILE="$BUILD_COUNT_FILE" \
+PLANLOOP_CANONICAL_ROOT="$PLANLOOP_ROOT" \
+PORT=8787 \
+  "$COMPONENT_ROOT/scripts/start-multi-root.sh" "planloop=$PLANLOOP_ROOT" >/dev/null
+[[ "$(cat "$BUILD_COUNT_FILE")" == "3" ]]
 
 echo "start-multi-root controlled launch propagation test passed."
