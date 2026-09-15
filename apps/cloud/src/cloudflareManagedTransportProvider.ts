@@ -453,9 +453,10 @@ export class CloudflareManagedTransportBootstrapProvider implements ManagedTrans
   private readonly managedBaseDomain: string;
 
   constructor(options: CloudflareManagedTransportProviderOptions) {
+    if (!options.bindingStore) throw providerError("CLOUDFLARE_PROVIDER_BINDING_STORE_REQUIRED", "a durable Cloudflare provider binding store is required");
     this.managedBaseDomain = options.managedBaseDomain;
     this.api = options.api ?? new CloudflareApiClient(options);
-    this.bindingStore = options.bindingStore ?? new InMemoryCloudflareManagedTransportBindingStore();
+    this.bindingStore = options.bindingStore;
     if (!isManagedTransportBootstrapHostname(this.managedBaseDomain)) throw providerError("CLOUDFLARE_PROVIDER_CONFIGURATION_INVALID", "managed base domain is invalid");
   }
 

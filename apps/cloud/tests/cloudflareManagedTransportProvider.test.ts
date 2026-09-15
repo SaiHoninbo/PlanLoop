@@ -75,6 +75,10 @@ function apiResponse(result: unknown, status = 200): Response {
 }
 
 describe("Cloudflare managed transport provider", () => {
+  it("requires durable binding storage at the production adapter boundary", () => {
+    expect(() => new CloudflareManagedTransportBootstrapProvider({ accountId: "account-1", zoneId: "zone-1", apiToken: "test-api-token", managedBaseDomain: "mcp.example.test", api: fakeCloudflareApi() })).toThrowError(expect.objectContaining({ code: "CLOUDFLARE_PROVIDER_BINDING_STORE_REQUIRED" }));
+  });
+
   it("derives deterministic, DNS-safe dedicated routes per endpoint", () => {
     const first = deriveCloudflareManagedTransportRoute(bindingA, "mcp.example.test");
     const second = deriveCloudflareManagedTransportRoute(bindingB, "mcp.example.test");
