@@ -6,11 +6,13 @@ SOURCE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TEMP_ROOT="$(mktemp -d)"
 trap 'rm -rf "$TEMP_ROOT"' EXIT
 
-COMPONENT_ROOT="$TEMP_ROOT/readonly-filesystem-mcp"
+REPO_ROOT="$TEMP_ROOT/repo"
+COMPONENT_ROOT="$REPO_ROOT/components/planloop-mcp"
+DURABLE_SOURCE="$REPO_ROOT/packages/shared-contracts"
 BIN_DIR="$TEMP_ROOT/bin"
 CAPTURE_FILE="$TEMP_ROOT/launchctl-submit.txt"
 STATE_FILE="$TEMP_ROOT/launchctl-label.txt"
-mkdir -p "$COMPONENT_ROOT/scripts" "$COMPONENT_ROOT/dist" "$COMPONENT_ROOT/src" "$BIN_DIR"
+mkdir -p "$COMPONENT_ROOT/scripts" "$COMPONENT_ROOT/dist" "$COMPONENT_ROOT/src" "$COMPONENT_ROOT/node_modules/@planloop" "$DURABLE_SOURCE/dist" "$BIN_DIR"
 cp "$SOURCE_ROOT/scripts/runtime-common.sh" "$COMPONENT_ROOT/scripts/runtime-common.sh"
 cp "$SOURCE_ROOT/scripts/start-multi-root.sh" "$COMPONENT_ROOT/scripts/start-multi-root.sh"
 cp "$SOURCE_ROOT/scripts/start-multi-root-from-file.sh" "$COMPONENT_ROOT/scripts/start-multi-root-from-file.sh"
@@ -19,6 +21,9 @@ printf 'export const fixture = true;\n' > "$COMPONENT_ROOT/src/index.ts"
 printf '{"name":"fixture","scripts":{"build":"true"}}\n' > "$COMPONENT_ROOT/package.json"
 printf '{"lockfileVersion":3}\n' > "$COMPONENT_ROOT/package-lock.json"
 printf '{"compilerOptions":{}}\n' > "$COMPONENT_ROOT/tsconfig.json"
+printf '%s\n' '{"name":"@planloop/shared-contracts","main":"./dist/index.js"}' > "$DURABLE_SOURCE/package.json"
+printf '%s\n' 'export const durable = true;' > "$DURABLE_SOURCE/dist/index.js"
+ln -s "$DURABLE_SOURCE" "$COMPONENT_ROOT/node_modules/@planloop/shared-contracts"
 chmod +x "$COMPONENT_ROOT/scripts/"*.sh
 
 for alias_name in planloop desktop_control idin_pm; do
@@ -149,6 +154,8 @@ ROOT_MAP_COUNT="$(grep -Fxc -- '--root-map' "$CAPTURE_FILE")"
 # The explicit public local launcher is the only lane allowed to propagate
 # the modern MCP opt-in.  Exercise the shared launch helper directly with a
 # disposable 8787 mapping and verify the flag reaches launchd there.
+rm -f "$COMPONENT_ROOT/node_modules/@planloop/shared-contracts"
+ln -s "$TEMP_ROOT/deleted-isolated-worktree/packages/shared-contracts" "$COMPONENT_ROOT/node_modules/@planloop/shared-contracts"
 PATH="$BIN_DIR:$PATH" \
 MCP_RG_BIN="$(command -v rg)" \
 CAPTURE_FILE="$CAPTURE_FILE" \
@@ -158,9 +165,10 @@ PLANLOOP_ROOT_FOR_STUB="$PLANLOOP_ROOT" \
 MCP_TEST_COMPONENT_ROOT="$COMPONENT_ROOT" \
 MCP_TEST_BUILD_COUNT_FILE="$BUILD_COUNT_FILE" \
 PLANLOOP_MCP_MODERN_RUNTIME_ENABLED=true \
-PORT=8787 \
+  PORT=8787 \
   "$COMPONENT_ROOT/scripts/start-multi-root.sh" "planloop=$PLANLOOP_ROOT" >/dev/null
 grep -Fxq -- 'PLANLOOP_MCP_MODERN_RUNTIME_ENABLED=true' "$CAPTURE_FILE"
+[[ "$(realpath "$COMPONENT_ROOT/node_modules/@planloop/shared-contracts")" == "$(realpath "$DURABLE_SOURCE")" ]]
 [[ "$(cat "$BUILD_COUNT_FILE")" == "1" ]]
 
 # Existing dist must not survive a source mutation without a rebuild.

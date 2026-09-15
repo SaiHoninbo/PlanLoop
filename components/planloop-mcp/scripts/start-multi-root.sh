@@ -85,6 +85,10 @@ for index in "${!ROOT_MAPPINGS[@]}"; do
   ROOT_MAPPINGS[$index]="$alias_name=$root_path"
 done
 
+if [[ "$PORT" == "$LEGACY_LOCAL_PORT" ]]; then
+  ensure_persistent_shared_contracts_dependency
+fi
+
 ensure_fresh_build
 
 wait_for_health() {
