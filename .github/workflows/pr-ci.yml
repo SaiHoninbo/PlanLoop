@@ -32,11 +32,35 @@ jobs:
       - name: Type-check shared contracts
         run: npm --prefix packages/shared-contracts run check
 
-      - name: Run Product Reality and Existing Design Guard tests
-        run: >-
-          npm --prefix packages/shared-contracts run test --
-          tests/productReality.test.ts
-          tests/existingDesignGuard.test.ts
+      - name: Run shared-contracts regression tests
+        run: npm --prefix packages/shared-contracts run test
+
+  review-skills:
+    name: Review skills contracts
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out pull request
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: packages/planloop-review-skills/package-lock.json
+
+      - name: Install review-skills dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund --prefix packages/planloop-review-skills
+
+      - name: Type-check review skills
+        run: npm --prefix packages/planloop-review-skills run check
+
+      - name: Build review skills for CLI package verification
+        run: npm --prefix packages/planloop-review-skills run build
+
+      - name: Run review-skills regression tests
+        run: npm --prefix packages/planloop-review-skills run test
 
   mcp-semantic:
     name: MCP semantic projection

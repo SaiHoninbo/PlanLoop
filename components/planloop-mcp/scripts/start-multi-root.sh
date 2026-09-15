@@ -89,10 +89,7 @@ if [[ "$PORT" == "$LEGACY_LOCAL_PORT" ]]; then
   ensure_persistent_shared_contracts_dependency
 fi
 
-if [[ ! -f "$ROOT_DIR/dist/index.js" ]]; then
-  echo "Build output missing. Running npm run build..."
-  (cd "$ROOT_DIR" && npm run build)
-fi
+ensure_fresh_build
 
 wait_for_health() {
   local health_url="http://$HOST:$PORT/health"
