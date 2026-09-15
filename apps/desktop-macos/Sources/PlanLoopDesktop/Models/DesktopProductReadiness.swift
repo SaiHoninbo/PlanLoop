@@ -157,7 +157,7 @@ enum DesktopProductReadinessResolver {
         } else if identity.state != .active {
             state = .needsAuthority
         } else if runtime.state == .failed || runtime.state == .degraded || runtime.state == .incompatible ||
-                    tunnel.state == .failed || tunnel.state == .degraded || tunnel.accessState == .authenticationRequired ||
+                    tunnel.state == .failed || tunnel.state == .degraded ||
                     compatibility.compatibilityStatus == .incompatible || compatibility.compatibilityStatus == .unknown {
             state = .degraded
         } else if onboardingReceipt == nil {

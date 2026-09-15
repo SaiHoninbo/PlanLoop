@@ -135,7 +135,7 @@ struct DesktopProductReadinessTests {
         roots: [RepoRoot] = [RepoRoot(alias: "planloop", path: "/tmp/planloop")],
         identity: DesktopIdentityLifecycleSnapshot = DesktopIdentityLifecycleSnapshot(state: .active),
         runtime: RuntimeSnapshot = RuntimeSnapshot(state: .running, liveness: true, protocolReady: true),
-        tunnel: TunnelSnapshot = TunnelSnapshot(state: .connected, accessState: .authorized, endpoint: "https://mcp.example.test/mcp"),
+        tunnel: TunnelSnapshot = TunnelSnapshot(state: .connected, endpoint: "https://mcp.example.test/mcp"),
         compatibilityStatus: MCPCompatibilityStatus = .compatible,
         connectorSync: MCPConnectorSyncStatus = .unknown,
         receipt: ChatGPTOnboardingReceipt? = nil,

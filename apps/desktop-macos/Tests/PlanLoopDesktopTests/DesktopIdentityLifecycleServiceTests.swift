@@ -334,56 +334,6 @@ struct DesktopIdentityLifecycleServiceTests {
     }
 
     @Test
-    func userInfoProbeIsSingleShotAndNeverBlocksEnrollment() async throws {
-        let cloud = MockLifecycleCloud()
-        let probe = RecordingUserInfoProbe(outcome: .failed(.httpUnauthorized))
-        let service = DesktopIdentityLifecycleService(
-            identity: FixedLifecycleIdentity(),
-            tokenStore: MemoryOAuthTokenStore(),
-            cloudFactory: { _, _ in cloud },
-            oauthFactory: { _ in MockLifecycleOAuth() },
-            userInfoProbe: probe,
-            heartbeatIntervalNanoseconds: 1_000_000,
-        )
-
-        service.start(configuration: Self.configuration())
-        try await waitUntil { service.snapshot.state == .active }
-
-        #expect(await probe.callCount() == 1)
-        #expect(cloud.challengeRequestCount == 1)
-        #expect(cloud.lastAccessToken == "access-token")
-        #expect(service.traceEvents.contains { $0.stage == "userinfoProbe.started" })
-        #expect(service.traceEvents.contains { $0.stage == "userinfoProbe.failed" && $0.detail == "failureClass=HTTP_UNAUTHORIZED" })
-        service.stop()
-    }
-
-    @Test
-    func stoppingDuringUserInfoProbeDoesNotStartEnrollment() async throws {
-        let cloud = MockLifecycleCloud()
-        let probe = BlockingUserInfoProbe()
-        let service = DesktopIdentityLifecycleService(
-            identity: FixedLifecycleIdentity(),
-            tokenStore: MemoryOAuthTokenStore(),
-            cloudFactory: { _, _ in cloud },
-            oauthFactory: { _ in MockLifecycleOAuth() },
-            userInfoProbe: probe,
-            heartbeatIntervalNanoseconds: 1_000_000,
-        )
-
-        service.start(configuration: Self.configuration())
-        for _ in 0..<200 {
-            if await probe.callCount() == 1 { break }
-            try await Task.sleep(nanoseconds: 1_000_000)
-        }
-        #expect(await probe.callCount() == 1)
-        service.stop()
-        try await Task.sleep(nanoseconds: 10_000_000)
-
-        #expect(cloud.challengeRequestCount == 0)
-        #expect(service.snapshot.state == .stopped)
-    }
-
-    @Test
     func mismatchedProviderCredentialNeverReachesCloud() async throws {
         let cloud = MockLifecycleCloud()
         let oauth = MockLifecycleOAuth()
@@ -2489,49 +2439,6 @@ private final class MockLifecycleOAuth: DesktopOAuthAPI, @unchecked Sendable {
         if let refreshError { throw refreshError }
         return OAuthTokens(accessToken: "refreshed-access-token", tokenType: "Bearer", expiresIn: 3600, refreshToken: refreshToken)
     }
-}
-
-private actor RecordingUserInfoProbe: OidcUserInfoCompatibilityProbing {
-    private var calls = 0
-    private let outcome: OidcUserInfoCompatibilityProbeOutcome
-
-    init(outcome: OidcUserInfoCompatibilityProbeOutcome) {
-        self.outcome = outcome
-    }
-
-    func probe(
-        provider: OAuthProviderMetadata,
-        accessToken: String,
-    ) async -> OidcUserInfoCompatibilityProbeOutcome {
-        calls += 1
-        #expect(accessToken == "access-token")
-        return outcome
-    }
-
-    func callCount() -> Int { calls }
-}
-
-private actor BlockingUserInfoProbe: OidcUserInfoCompatibilityProbing {
-    private var calls = 0
-
-    func probe(
-        provider: OAuthProviderMetadata,
-        accessToken: String,
-    ) async -> OidcUserInfoCompatibilityProbeOutcome {
-        calls += 1
-        while !Task.isCancelled {
-            do {
-                try await Task.sleep(nanoseconds: 1_000_000_000)
-            } catch {
-                break
-            }
-        }
-        // Return a sanitized failure; the lifecycle cancellation check must
-        // still prevent any enrollment request from starting.
-        return .failed(.timeout)
-    }
-
-    func callCount() -> Int { calls }
 }
 
 private final class BoundMemoryOAuthTokenStore: DesktopOAuthTokenPersistence, AsyncDesktopOAuthTokenPersistence, DesktopBoundOAuthCredentialPersistence, AsyncDesktopBoundOAuthCredentialPersistence, @unchecked Sendable {

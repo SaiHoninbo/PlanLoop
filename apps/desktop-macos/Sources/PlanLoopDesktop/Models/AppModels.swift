@@ -56,7 +56,6 @@ struct DesktopConfiguration: Codable {
     var roots: [RepoRoot] = []
     var tunnelHostname: String = "mcp.foodiebro.tech"
     var localPort: Int = DesktopConfiguration.managedMCPPort
-    var cloudflareAccessExpected: Bool = true
     var cloudBaseURL: String = ""
     var organizationSlug: String = ""
     var organizationId: String = ""
@@ -70,7 +69,6 @@ struct DesktopConfiguration: Codable {
         roots: [RepoRoot] = [],
         tunnelHostname: String = "mcp.foodiebro.tech",
         localPort: Int = DesktopConfiguration.managedMCPPort,
-        cloudflareAccessExpected: Bool = true,
         cloudBaseURL: String = "",
         organizationSlug: String = "",
         organizationId: String = "",
@@ -83,7 +81,6 @@ struct DesktopConfiguration: Codable {
         self.roots = roots
         self.tunnelHostname = tunnelHostname
         self.localPort = localPort
-        self.cloudflareAccessExpected = cloudflareAccessExpected
         self.cloudBaseURL = cloudBaseURL
         self.organizationSlug = organizationSlug
         self.organizationId = organizationId
@@ -98,7 +95,6 @@ struct DesktopConfiguration: Codable {
         case roots
         case tunnelHostname
         case localPort
-        case cloudflareAccessExpected
         case cloudBaseURL
         case organizationSlug
         case organizationId
@@ -114,7 +110,6 @@ struct DesktopConfiguration: Codable {
         roots = try container.decodeIfPresent([RepoRoot].self, forKey: .roots) ?? []
         tunnelHostname = try container.decodeIfPresent(String.self, forKey: .tunnelHostname) ?? "mcp.foodiebro.tech"
         localPort = try container.decodeIfPresent(Int.self, forKey: .localPort) ?? DesktopConfiguration.managedMCPPort
-        cloudflareAccessExpected = try container.decodeIfPresent(Bool.self, forKey: .cloudflareAccessExpected) ?? true
         cloudBaseURL = try container.decodeIfPresent(String.self, forKey: .cloudBaseURL) ?? ""
         organizationSlug = try container.decodeIfPresent(String.self, forKey: .organizationSlug) ?? ""
         organizationId = try container.decodeIfPresent(String.self, forKey: .organizationId) ?? ""
@@ -174,26 +169,6 @@ enum TunnelState: String {
     }
 }
 
-enum AccessState: String {
-    case notConfigured = "NOT_CONFIGURED"
-    case checking = "CHECKING"
-    case reachable = "REACHABLE_ACCESS_UNKNOWN"
-    case authenticationRequired = "AUTHENTICATION_REQUIRED"
-    case authorized = "AUTHORIZED_BY_EDGE"
-    case failed = "FAILED"
-
-    var title: String {
-        switch self {
-        case .notConfigured: return "未設定"
-        case .checking: return "檢查中"
-        case .reachable: return "已到達 Edge，授權未知"
-        case .authenticationRequired: return "需要 Cloudflare Access 授權"
-        case .authorized: return "Edge 已授權"
-        case .failed: return "檢查失敗"
-        }
-    }
-}
-
 struct RuntimeSnapshot {
     var state: RuntimeState = .notInstalled
     var liveness: Bool = false
@@ -205,9 +180,8 @@ struct RuntimeSnapshot {
 
 struct TunnelSnapshot {
     var state: TunnelState = .notConfigured
-    var accessState: AccessState = .notConfigured
     var endpoint: String = ""
-    var message: String = "尚未設定 Cloudflare Tunnel"
+    var message: String = "尚未設定 managed transport"
 }
 
 enum AuthorityBrokerState: String {

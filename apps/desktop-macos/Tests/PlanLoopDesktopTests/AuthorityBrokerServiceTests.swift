@@ -155,7 +155,6 @@ struct AuthorityBrokerServiceTests {
             roots: [],
             tunnelHostname: "mcp.example.com",
             localPort: DesktopConfiguration.managedMCPPort,
-            cloudflareAccessExpected: true,
             cloudBaseURL: "https://cloud.example",
             enrolledDeviceId: "device-1",
             activeSessionId: activeSessionId,

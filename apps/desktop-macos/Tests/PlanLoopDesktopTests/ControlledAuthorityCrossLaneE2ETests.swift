@@ -264,7 +264,6 @@ private struct CrossLaneFixture {
             roots: [],
             tunnelHostname: "localhost",
             localPort: 0,
-            cloudflareAccessExpected: false,
             cloudBaseURL: cloudURL.absoluteString,
             workspaceId: workspaceId,
             enrolledDeviceId: deviceId,

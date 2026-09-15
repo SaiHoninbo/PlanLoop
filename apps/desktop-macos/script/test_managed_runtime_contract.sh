@@ -85,18 +85,36 @@ fs.chmodSync(mappingsFile, 0o600);
 fs.chmodSync(approvalsFile, 0o600);
 NODE
 
-MCP_CONTROL_PLANE_TIMEOUT_MS=100 \
-  "$NODE_BIN" "$MCP_ENTRY" \
-  --host 127.0.0.1 \
-  --port "$PORT" \
-  --allowed-host mcp.foodiebro.tech \
-  --root-map "planloop=$TEST_ROOT/repo" \
-  --controlled \
-  --cloudflare-access-exchange \
-  --endpoint-identity managed_smoke_endpoint_v1 \
-  --control-plane-url https://planloop-cloud-beta.foodiebro.tech \
-  --device-repo-mappings-file "$MAPPINGS_FILE" \
-  --local-root-approvals-file "$APPROVALS_FILE" \
+runtime_env=(
+  MCP_REQUIRE_REPO_PROVENANCE=true
+  MCP_CONTROL_PLANE_TIMEOUT_MS=100
+)
+if [[ "$PORT" == "8888" ]]; then
+  runtime_env+=(
+    MCP_PLUGIN_AUTH_MODE=human_bearer
+    MCP_PUBLIC_ORIGIN=https://mcp.foodiebro.tech
+    MCP_PLUGIN_OAUTH_ISSUER=https://accounts.example.com
+    MCP_PLUGIN_OAUTH_SCOPES="openid profile"
+  )
+fi
+
+runtime_args=(
+  --host 127.0.0.1
+  --port "$PORT"
+  --allowed-host mcp.foodiebro.tech
+  --controlled
+)
+if [[ "$PORT" == "8888" ]]; then
+  runtime_args+=(--root-map "planloop=$TEST_ROOT/repo")
+fi
+runtime_args+=(
+  --endpoint-identity managed_smoke_endpoint_v1
+  --control-plane-url https://planloop-cloud-beta.foodiebro.tech
+  --device-repo-mappings-file "$MAPPINGS_FILE"
+  --local-root-approvals-file "$APPROVALS_FILE"
+)
+
+env "${runtime_env[@]}" "$NODE_BIN" "$MCP_ENTRY" "${runtime_args[@]}" \
   >"$TEST_ROOT/runtime.log" 2>&1 &
 MCP_PID=$!
 
@@ -129,6 +147,25 @@ jq -e '
   .active_profile.root_count == 1 and
   .transport.port == ('"$PORT"' | tonumber)
 ' "$status_file" >/dev/null
+
+if [[ "$PORT" == "8888" ]]; then
+  metadata_file="$TEST_ROOT/protected-resource-metadata.json"
+  curl -fsS "http://127.0.0.1:$PORT/.well-known/oauth-protected-resource/mcp" >"$metadata_file"
+  jq -e '
+    .resource == "https://mcp.foodiebro.tech/mcp" and
+    .authorization_servers == ["https://accounts.example.com"] and
+    .scopes_supported == ["openid", "profile"] and
+    .bearer_methods_supported == ["header"]
+  ' "$metadata_file" >/dev/null
+
+  mcp_response_file="$TEST_ROOT/mcp-unauthenticated.json"
+  mcp_status="$(curl -sS -o "$mcp_response_file" -w '%{http_code}' \
+    -X POST "http://127.0.0.1:$PORT/mcp" \
+    -H 'Content-Type: application/json' \
+    --data '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}')"
+  [[ "$mcp_status" == "401" ]]
+  jq -e '.error == "PLUGIN_HUMAN_BEARER_REQUIRED"' "$mcp_response_file" >/dev/null
+fi
 
 kill -0 "$MCP_PID" 2>/dev/null
 echo "managed runtime contract: PASS"

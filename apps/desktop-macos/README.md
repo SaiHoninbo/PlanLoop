@@ -5,7 +5,7 @@ PlanLoop Desktop 是 macOS SwiftUI Internal Beta MVP，負責讓團隊成員在�
 1. 選擇一個或多個 local repo。
 2. 啟動 bundled Node.js readonly MCP runtime（正式 managed upstream 為 `127.0.0.1:8888`）。
 3. 啟動 bundled `cloudflared` child process。
-4. 觀察 local liveness、MCP protocol readiness、tunnel reachability 與 Cloudflare Access 狀態。
+4. 觀察 local liveness、MCP protocol readiness、managed transport reachability 與 Cloud authority 狀態。
 5. 管理本機 process lifecycle 與 Cloudflare token。
 
 Desktop 不會把 absolute local path 或 file content 上傳至 Cloud，也不會把 tunnel reachability 當成 authorization proof。
@@ -15,7 +15,7 @@ Desktop 不會把 absolute local path 或 file content 上傳至 Cloud，也不�
 Cloudflare Tunnel 只提供 HTTPS reachability。GPT Web 的 PlanLoop MCP app 仍必須在 ChatGPT Web 的 Settings → Apps 中另外完成：
 
 - 連接 MCP app endpoint。
-- 選擇並完成 Cloudflare Access／OAuth authorization。
+- 透過 PlanLoop Cloud 完成 external OIDC／OAuth authorization。
 - `Scan Tools`。
 - 使用 readonly tool 完成實際連線測試。
 

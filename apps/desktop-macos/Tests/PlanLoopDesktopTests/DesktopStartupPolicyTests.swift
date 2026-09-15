@@ -8,4 +8,15 @@ final class DesktopStartupPolicyTests: XCTestCase {
         XCTAssertEqual(root.normalizedRemoteIdentity, "https://github.com/example/planloop")
         XCTAssertEqual(root.defaultBranch, "main")
     }
+
+    func testAutoStartUsesRepositoryAndRuntimeAvailabilityNotTransportCredential() {
+        let configuration = DesktopConfiguration(
+            roots: [RepoRoot(alias: "planloop", path: "/tmp/planloop")],
+            cloudBaseURL: "https://cloud.example",
+            organizationSlug: "foodiebro",
+        )
+
+        XCTAssertTrue(DesktopStartupPolicy.shouldAutoStart(configuration: configuration, runtimeAvailable: true))
+        XCTAssertFalse(DesktopStartupPolicy.shouldAutoStart(configuration: configuration, runtimeAvailable: false))
+    }
 }

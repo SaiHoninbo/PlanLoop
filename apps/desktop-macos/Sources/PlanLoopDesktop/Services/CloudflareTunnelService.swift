@@ -4,7 +4,6 @@ import AppKit
 @MainActor
 final class CloudflareTunnelService: ObservableObject {
     @Published private(set) var snapshot = TunnelSnapshot()
-    @Published private(set) var tokenConfigured = false
 
     private let process = ManagedProcess()
     private let keychain = KeychainStore()
@@ -17,30 +16,6 @@ final class CloudflareTunnelService: ObservableObject {
         locator = BundleRuntimeLocator(bundle: bundle)
         self.tokenFileStore = tokenFileStore ?? EphemeralTokenFileStore()
         self.tokenFileStore.recoverStaleFile()
-        refreshTokenState()
-    }
-
-    func refreshTokenState() {
-        tokenConfigured = (try? keychain.readTunnelToken())?.map { !$0.isEmpty } ?? false
-        if snapshot.state == .notConfigured && tokenConfigured {
-            snapshot.message = "Cloudflare token 已存入 Keychain"
-        }
-    }
-
-    func saveToken(_ token: String) throws {
-        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { throw TunnelError.emptyToken }
-        try keychain.saveTunnelToken(trimmed)
-        tokenConfigured = true
-        snapshot.state = .disconnected
-        snapshot.message = "Cloudflare token 已安全保存至 macOS Keychain"
-    }
-
-    func removeToken() throws {
-        try keychain.deleteTunnelToken()
-        tokenConfigured = false
-        if process.isRunning { stop() }
-        snapshot = TunnelSnapshot(message: "尚未設定 Cloudflare Tunnel")
     }
 
     func start(configuration: DesktopConfiguration) {
@@ -50,25 +25,24 @@ final class CloudflareTunnelService: ObservableObject {
             return
         }
         guard !configuration.tunnelHostname.isEmpty else {
-            fail("請先設定 Cloudflare hostname")
+            fail("請先設定 managed transport hostname")
             return
         }
         guard let token = try? keychain.readTunnelToken(), !token.isEmpty else {
             snapshot.state = .notConfigured
-            snapshot.message = "請先在設定中保存 Cloudflare Tunnel token"
+            snapshot.message = "managed transport credential 尚未由內部 bootstrap 提供"
             return
         }
 
         guard !process.isRunning else {
-            snapshot.message = "Cloudflare Tunnel 已在執行中"
+            snapshot.message = "managed transport 已在執行中"
             return
         }
         tokenFileStore.recoverStaleFile()
         snapshot = TunnelSnapshot(
             state: .starting,
-            accessState: configuration.cloudflareAccessExpected ? .checking : .reachable,
             endpoint: "https://\(configuration.tunnelHostname)/mcp",
-            message: "正在啟動 Cloudflare Tunnel…",
+            message: "正在啟動 managed transport…",
         )
 
         do {
@@ -89,20 +63,20 @@ final class CloudflareTunnelService: ObservableObject {
                     self.deleteEphemeralTokenFile()
                     if self.snapshot.state == .stopping {
                         self.snapshot.state = .disconnected
-                        self.snapshot.message = "Cloudflare Tunnel 已停止"
+                        self.snapshot.message = "managed transport 已停止"
                     } else {
                         self.snapshot = TunnelSnapshot(
                             state: .failed,
                             endpoint: "https://\(configuration.tunnelHostname)/mcp",
-                            message: "cloudflared 已結束，exit code \(status)",
+                            message: "managed transport process 已結束，exit code \(status)",
                         )
                     }
                 },
             )
-            beginReachabilityChecks(hostname: configuration.tunnelHostname, accessExpected: configuration.cloudflareAccessExpected)
+            beginReachabilityChecks(hostname: configuration.tunnelHostname)
         } catch {
             deleteEphemeralTokenFile()
-            fail("Cloudflare Tunnel 啟動失敗：\(error.localizedDescription)")
+            fail("managed transport 啟動失敗：\(error.localizedDescription)")
         }
     }
 
@@ -112,11 +86,11 @@ final class CloudflareTunnelService: ObservableObject {
         deleteEphemeralTokenFile()
         guard process.isRunning else {
             snapshot.state = .disconnected
-            snapshot.message = "Cloudflare Tunnel 已停止"
+            snapshot.message = "managed transport 已停止"
             return
         }
         snapshot.state = .stopping
-        snapshot.message = "正在停止 Cloudflare Tunnel…"
+        snapshot.message = "正在停止 managed transport…"
         process.stop()
     }
 
@@ -133,7 +107,7 @@ final class CloudflareTunnelService: ObservableObject {
         tokenFileStore.remove()
     }
 
-    private func beginReachabilityChecks(hostname: String, accessExpected: Bool) {
+    private func beginReachabilityChecks(hostname: String) {
         reachabilityTask?.cancel()
         reachabilityTask = Task { [weak self] in
             guard let self else { return }
@@ -142,48 +116,40 @@ final class CloudflareTunnelService: ObservableObject {
                 let result = await Self.probe(url: "https://\(hostname)/health")
                 await MainActor.run {
                     self.snapshot.state = result.reachable ? .connected : .starting
-                    self.snapshot.accessState = result.isAuthenticationRequired ? .authenticationRequired : (accessExpected ? .reachable : .reachable)
-                    self.snapshot.message = result.reachable
-                        ? (result.isAuthenticationRequired ? "Edge 可到達，但 Cloudflare Access 需要授權" : "Edge 可到達；authorization 仍需分開驗證")
-                        : "等待 Cloudflare edge reachability…"
+                    if let statusCode = result.statusCode, result.reachable {
+                        self.snapshot.message = "managed transport 已到達 HTTP \(statusCode)；Cloud authority 仍需獨立驗證"
+                    } else {
+                        self.snapshot.message = "等待 managed transport reachability…"
+                    }
                 }
                 if result.reachable { return }
                 try? await Task.sleep(for: .milliseconds(1000))
             }
             await MainActor.run {
                 self.snapshot.state = .degraded
-                self.snapshot.accessState = .failed
-                self.snapshot.message = "Tunnel process 存在，但 edge reachability 尚未通過"
+                self.snapshot.message = "managed transport process 存在，但 reachability 尚未通過"
             }
         }
     }
 
-    nonisolated private static func probe(url: String) async -> (reachable: Bool, isAuthenticationRequired: Bool) {
-        guard let endpoint = URL(string: url) else { return (false, false) }
+    nonisolated private static func probe(url: String) async -> (reachable: Bool, statusCode: Int?) {
+        guard let endpoint = URL(string: url) else { return (false, nil) }
         var request = URLRequest(url: endpoint)
         request.timeoutInterval = 3
         do {
             let (_, response) = try await URLSession.shared.data(for: request)
-            guard let http = response as? HTTPURLResponse else { return (false, false) }
-            return (true, http.statusCode == 401 || http.statusCode == 403 || http.statusCode == 302)
+            guard let http = response as? HTTPURLResponse else { return (false, nil) }
+            // A response proves transport reachability only.  It never grants
+            // authentication or Cloud authority; 5xx edge/origin failures
+            // remain unavailable for the managed transport lane.
+            return (http.statusCode >= 200 && http.statusCode < 500, http.statusCode)
         } catch {
-            return (false, false)
+            return (false, nil)
         }
     }
 
     private func fail(_ message: String) {
         snapshot.state = .failed
-        snapshot.accessState = .failed
         snapshot.message = message
-    }
-}
-
-enum TunnelError: LocalizedError {
-    case emptyToken
-
-    var errorDescription: String? {
-        switch self {
-        case .emptyToken: return "Cloudflare Tunnel token 不可為空"
-        }
     }
 }
