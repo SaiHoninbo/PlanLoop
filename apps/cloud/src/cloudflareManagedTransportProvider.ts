@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import type { PrismaClient } from "@prisma/client";
 import { CloudDomainError } from "./errors.js";
 import {
@@ -329,7 +329,14 @@ export class CloudflareApiClient implements CloudflareTunnelApi {
   }
 
   async rotateTunnelToken(_tunnelId: string): Promise<string> {
-    throw providerError("CLOUDFLARE_TUNNEL_TOKEN_ROTATION_REQUIRES_PROVIDER_CONTROL", "remotely managed tunnel token rotation requires the deployment provider control hook");
+    if (!UUID.test(_tunnelId)) throw providerError("CLOUDFLARE_PROVIDER_BINDING_INVALID", "tunnel id is invalid");
+    // Cloudflare's tunnel-secret update endpoint is the provider rotation
+    // primitive. The generated secret is request-scoped and is never logged,
+    // persisted, or returned; cloudflared receives only the refreshed token.
+    const tunnelSecret = randomBytes(32).toString("base64");
+    const updated = parseTunnelSummary(await this.request<unknown>("PATCH", this.accountPath(`/cfd_tunnel/${encodeURIComponent(_tunnelId)}`), { tunnel_secret: tunnelSecret }));
+    if (updated.id !== _tunnelId || updated.configSrc !== "cloudflare") throw providerError("CLOUDFLARE_TUNNEL_MODE_MISMATCH", "rotated tunnel is not remotely managed");
+    return this.getTunnelToken(_tunnelId);
   }
 
   async deleteConnections(tunnelId: string, clientId?: string): Promise<void> {

@@ -170,7 +170,7 @@ describe("Cloudflare managed transport provider", () => {
     expect(rotated.reason).toBe("CREDENTIAL_COMPROMISE");
   });
 
-  it("maps Cloudflare HTTP failures, malformed responses, and rotation availability fail closed", async () => {
+  it("maps Cloudflare HTTP failures, malformed responses, timeout, and rotation failures fail closed", async () => {
     for (const status of [401, 403, 429, 500]) {
       const fetchImpl = vi.fn(async () => apiResponse({ error: "do-not-forward" }, status));
       const client = new CloudflareApiClient({ accountId: "account-1", zoneId: "zone-1", apiToken: "secret-api-token", apiBaseUrl: "https://api.example.test", fetch: fetchImpl });
@@ -178,8 +178,8 @@ describe("Cloudflare managed transport provider", () => {
     }
     const malformed = new CloudflareApiClient({ accountId: "account-1", zoneId: "zone-1", apiToken: "secret-api-token", apiBaseUrl: "https://api.example.test", fetch: vi.fn(async () => new Response("not-json", { status: 200 })) });
     await expect(malformed.createTunnel({ name: "planloop-test", configSrc: "cloudflare" })).rejects.toMatchObject({ code: "CLOUDFLARE_RESPONSE_INVALID" });
-    const rotation = new CloudflareApiClient({ accountId: "account-1", zoneId: "zone-1", apiToken: "secret-api-token", apiBaseUrl: "https://api.example.test", fetch: vi.fn() });
-    await expect(rotation.rotateTunnelToken(bindingA.deviceId)).rejects.toMatchObject({ code: "CLOUDFLARE_TUNNEL_TOKEN_ROTATION_REQUIRES_PROVIDER_CONTROL" });
+    const rotation = new CloudflareApiClient({ accountId: "account-1", zoneId: "zone-1", apiToken: "secret-api-token", apiBaseUrl: "https://api.example.test", fetch: vi.fn(async () => apiResponse({ error: "do-not-forward" }, 403)) });
+    await expect(rotation.rotateTunnelToken(bindingA.deviceId)).rejects.toMatchObject({ code: "CLOUDFLARE_AUTHORIZATION_FAILED" });
     const timeout = new CloudflareApiClient({ accountId: "account-1", zoneId: "zone-1", apiToken: "secret-api-token", apiBaseUrl: "https://api.example.test", fetch: vi.fn(async () => { throw new Error("timeout"); }) });
     await expect(timeout.getTunnel(bindingA.deviceId)).rejects.toMatchObject({ code: "CLOUDFLARE_API_UNAVAILABLE" });
   });
@@ -196,6 +196,7 @@ describe("Cloudflare managed transport provider", () => {
       requests.push({ url, method, body, authorization: headers.get("authorization") });
       if (method === "POST" && url.endsWith("/cfd_tunnel")) return apiResponse({ id: tunnelId, name: "planloop-test", config_src: "cloudflare" });
       if (method === "GET" && url.endsWith(`/cfd_tunnel/${tunnelId}`)) return apiResponse({ id: tunnelId, config_src: "cloudflare", status: "healthy" });
+      if (method === "PATCH" && url.endsWith(`/cfd_tunnel/${tunnelId}`)) return apiResponse({ id: tunnelId, config_src: "cloudflare", status: "healthy" });
       if (method === "PUT" && url.endsWith(`/cfd_tunnel/${tunnelId}/configurations`)) return apiResponse({});
       if (method === "GET" && url.endsWith(`/cfd_tunnel/${tunnelId}/token`)) return apiResponse("f".repeat(48));
       if (method === "GET" && url.includes("/dns_records?")) return apiResponse([]);
@@ -217,6 +218,8 @@ describe("Cloudflare managed transport provider", () => {
     await client.listConnections(tunnel.id);
     await client.getConnector(tunnel.id, connectorId);
     await client.deleteConnections(tunnel.id, connectorId);
+    const rotatedToken = await client.rotateTunnelToken(tunnel.id);
+    expect(rotatedToken).toBe("f".repeat(48));
     expect(requests.map(request => `${request.method} ${new URL(request.url).pathname}`)).toEqual([
       "POST /accounts/account-1/cfd_tunnel",
       `GET /accounts/account-1/cfd_tunnel/${tunnelId}`,
@@ -228,6 +231,8 @@ describe("Cloudflare managed transport provider", () => {
       `GET /accounts/account-1/cfd_tunnel/${tunnelId}/connections`,
       `GET /accounts/account-1/cfd_tunnel/${tunnelId}/connectors/${connectorId}`,
       `DELETE /accounts/account-1/cfd_tunnel/${tunnelId}/connections`,
+      `PATCH /accounts/account-1/cfd_tunnel/${tunnelId}`,
+      `GET /accounts/account-1/cfd_tunnel/${tunnelId}/token`,
     ]);
     expect(requests.every(request => request.authorization === "Bearer secret-api-token")).toBe(true);
     expect(JSON.stringify(requests)).not.toContain("tunnel-token");
