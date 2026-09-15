@@ -85,10 +85,7 @@ for index in "${!ROOT_MAPPINGS[@]}"; do
   ROOT_MAPPINGS[$index]="$alias_name=$root_path"
 done
 
-if [[ ! -f "$ROOT_DIR/dist/index.js" ]]; then
-  echo "Build output missing. Running npm run build..."
-  (cd "$ROOT_DIR" && npm run build)
-fi
+ensure_fresh_build
 
 wait_for_health() {
   local health_url="http://$HOST:$PORT/health"

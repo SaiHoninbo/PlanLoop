@@ -121,26 +121,25 @@ probe_health() {
   return 1
 }
 
-ensure_build() {
-  if [[ ! -f "$ROOT_DIR/dist/index.js" ]]; then
-    echo "Build output missing. Running npm run build..."
-    (cd "$ROOT_DIR" && npm run build)
-  fi
-}
-
 restart_server_if_needed() {
   local listener_pid
   listener_pid="$(find_listener_pid || true)"
 
   if probe_health; then
     if listener_matches_owned_server "$listener_pid"; then
-      echo "MCP server already healthy at $health_url"
-      return 0
+      # A healthy process can still be running an older artifact. Verify the
+      # current source/artifact pair before reusing it; a rebuild forces a
+      # restart so the listener cannot outlive its freshness proof.
+      ensure_fresh_build
+      if [[ "$MCP_BUILD_REBUILT" -eq 0 ]]; then
+        echo "MCP server already healthy at $health_url"
+        return 0
+      fi
+    else
+      echo "Port $PORT is responding, but the listener is not the expected PlanLoop server." >&2
+      echo "Refusing to treat a foreign MCP runtime as healthy." >&2
+      exit 1
     fi
-
-    echo "Port $PORT is responding, but the listener is not the expected PlanLoop server." >&2
-    echo "Refusing to treat a foreign MCP runtime as healthy." >&2
-    exit 1
   fi
 
   local listener_verified=0
@@ -165,7 +164,7 @@ restart_server_if_needed() {
     done
   fi
 
-  ensure_build
+  ensure_fresh_build
 
   echo "Starting MCP server on $local_mcp_url"
   submit_mcp_server_job \
