@@ -82,7 +82,7 @@ test("parseConfig rejects duplicate canonical root paths and dangerous symlink t
   const parent = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-config-dangerous-"));
   try {
     const link = path.join(parent, "private-link");
-    await fs.symlink("/private", link);
+    await fs.symlink("/etc", link);
     assert.throws(() => parseConfig(["--root-map", `link=${link}`]), /Refusing to use dangerous root path:/);
   } finally {
     await fs.rm(parent, { recursive: true, force: true });
