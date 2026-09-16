@@ -1,0 +1,19 @@
+FROM node:22-alpine AS build
+WORKDIR /app
+
+COPY cloud-native.package.json package.json
+COPY cloud-native.tsconfig.json tsconfig.json
+RUN npm install
+
+COPY src/projectsRuntime.ts src/projectsRuntime.ts
+COPY src/projects src/projects
+COPY src/apps/projectsInteractiveSurface.ts src/apps/projectsInteractiveSurface.ts
+RUN ./node_modules/.bin/tsc -p tsconfig.json
+
+FROM node:22-alpine
+WORKDIR /app
+COPY cloud-native.package.json package.json
+RUN npm install --omit=dev
+COPY --from=build /app/dist dist
+ENV NODE_ENV=production
+CMD ["node", "dist/projectsRuntime.js", "--cloud-native"]
