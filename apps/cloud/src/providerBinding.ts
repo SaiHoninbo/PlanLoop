@@ -138,6 +138,9 @@ export interface ValidatedCloudIdentity {
   organizationId: string;
   providerBindingId: string;
   tenantClaimValue: string | null;
+  /** Original verified upstream identity for Cloud-owned first-party tokens. */
+  subjectHashIssuer?: string;
+  subjectHashSubject?: string;
   claims: JWTPayload;
 }
 

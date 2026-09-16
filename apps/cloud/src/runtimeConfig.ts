@@ -2,6 +2,7 @@ import type { OwnerSubjectReadbackConfig, OwnerSubjectRebindConfig } from "./own
 import type { PlatformBootstrapConfig } from "./platformBootstrapService.js";
 import type { BootstrapOauthConfig } from "./bootstrapOauthService.js";
 import type { ProviderBindingReconciliationConfig } from "./providerBindingReconciliationService.js";
+import type { FirstPartyHumanAuthConfig } from "./firstPartyHumanAuthService.js";
 import { canonicalProviderReconciliationMetadata, CANONICAL_PROVIDER_ORGANIZATION_SLUG } from "./providerBindingReconciliationService.js";
 import { isManagedTransportBootstrapHostname, MANAGED_TRANSPORT_BOOTSTRAP_DEFAULT_TTL_SECONDS, MANAGED_TRANSPORT_BOOTSTRAP_MAX_TTL_SECONDS } from "./managedTransportBootstrapService.js";
 import { canonicalAudience, normalizeIssuer } from "@planloop/shared-contracts";
@@ -23,6 +24,7 @@ export interface CloudRuntimeConfig {
   ownerSubjectReadback: OwnerSubjectReadbackConfig | null;
   platformBootstrap: PlatformBootstrapConfig | null;
   providerBindingReconciliation: ProviderBindingReconciliationConfig | null;
+  firstPartyHumanAuth: FirstPartyHumanAuthConfig | null;
   bootstrapOauth: BootstrapOauthConfig | null;
   managedTransportBootstrap: ManagedTransportBootstrapConfig | null;
 }
@@ -197,6 +199,41 @@ function loadProviderBindingReconciliationConfig(env: NodeJS.ProcessEnv): Provid
   };
 }
 
+function loadFirstPartyHumanAuthConfig(
+  env: NodeJS.ProcessEnv,
+  providerBindingReconciliation: ProviderBindingReconciliationConfig | null,
+): FirstPartyHumanAuthConfig | null {
+  if (env.PLANLOOP_FIRST_PARTY_HUMAN_AUTH_ENABLED !== "true") return null;
+  if (!providerBindingReconciliation) {
+    throw new Error("PLANLOOP_FIRST_PARTY_HUMAN_AUTH_ENABLED requires the existing server-side upstream provider configuration");
+  }
+  const gate = "PLANLOOP_FIRST_PARTY_HUMAN_AUTH_ENABLED";
+  const issuerValue = requiredEnv(env, "PLANLOOP_FIRST_PARTY_HUMAN_AUTH_ISSUER", gate);
+  let issuer: string;
+  try {
+    const url = new URL(issuerValue);
+    if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash) throw new Error("unsafe issuer");
+    issuer = url.toString().replace(/\/$/u, "");
+  } catch {
+    throw new Error("PLANLOOP_FIRST_PARTY_HUMAN_AUTH_ISSUER must be a safe HTTPS issuer");
+  }
+  const audience = requiredEnv(env, "PLANLOOP_FIRST_PARTY_HUMAN_AUTH_AUDIENCE", gate);
+  const signingSecret = requiredEnv(env, "PLANLOOP_FIRST_PARTY_HUMAN_AUTH_SIGNING_SECRET_V1", gate);
+  if (Buffer.byteLength(signingSecret, "utf8") < 32) throw new Error("PLANLOOP_FIRST_PARTY_HUMAN_AUTH_SIGNING_SECRET_V1 must contain at least 256 bits");
+  const ttlSeconds = boundedInteger(env.PLANLOOP_FIRST_PARTY_HUMAN_AUTH_TTL_SECONDS, 900, "PLANLOOP_FIRST_PARTY_HUMAN_AUTH_TTL_SECONDS");
+  if (ttlSeconds > 3_600) throw new Error("PLANLOOP_FIRST_PARTY_HUMAN_AUTH_TTL_SECONDS must be at most 3600");
+  return {
+    enabled: true,
+    issuer,
+    audience,
+    organizationId: providerBindingReconciliation.organizationId,
+    organizationSlug: providerBindingReconciliation.organizationSlug,
+    signingSecret,
+    ttlSeconds,
+    upstream: providerBindingReconciliation.production,
+  };
+}
+
 function loadBootstrapOauthConfig(env: NodeJS.ProcessEnv, platformBootstrap: PlatformBootstrapConfig | null): BootstrapOauthConfig | null {
   if (env.PLANLOOP_BOOTSTRAP_OIDC_TRANSPORT_ENABLED !== "true") return null;
   const gate = "PLANLOOP_BOOTSTRAP_OIDC_TRANSPORT_ENABLED";
@@ -282,6 +319,7 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): CloudRu
 
   const platformBootstrap = loadPlatformBootstrapConfig(env);
   const providerBindingReconciliation = loadProviderBindingReconciliationConfig(env);
+  const firstPartyHumanAuth = loadFirstPartyHumanAuthConfig(env, providerBindingReconciliation);
   return {
     nodeEnv,
     databaseUrl,
@@ -296,6 +334,7 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): CloudRu
     ownerSubjectReadback: loadOwnerSubjectReadbackConfig(env),
     platformBootstrap,
     providerBindingReconciliation,
+    firstPartyHumanAuth,
     bootstrapOauth: loadBootstrapOauthConfig(env, platformBootstrap),
     managedTransportBootstrap: loadManagedTransportBootstrapConfig(env),
   };

@@ -31,6 +31,7 @@ import type { ManagedTransportBootstrapConfig } from "./runtimeConfig.js";
 import { createSubjectHashProductionWiring, type SubjectHashProductionWiring } from "./subjectHashProductionWiring.js";
 import { PrismaSubjectHashRehashActorAuthority, PrismaSubjectHashRehashClaimAuthorizer, PrismaSubjectHashSecretRotationControl } from "./subjectHashProductionAuthority.js";
 import { PrismaWriterLeaseCustodyStore } from "./writerLeaseRecoveryService.js";
+import type { FirstPartyHumanAuthRuntime } from "./firstPartyHumanAuthService.js";
 
 /**
  * Resolve the port supplied by the deployment runtime.
@@ -162,6 +163,9 @@ export async function createProductionServer(
       };
     }
     : undefined;
+  const firstPartyHumanAuth: FirstPartyHumanAuthRuntime | undefined = config.firstPartyHumanAuth
+    ? { config: config.firstPartyHumanAuth, upstreamStore: configuredProviderReconciliationOperatorStore!, upstreamValidation: { fetchImpl: fetch } }
+    : undefined;
   const bootstrapOauth: BootstrapOauthRuntime | undefined = config.bootstrapOauth && platformBootstrap ? { config: config.bootstrapOauth, prisma, platformBootstrap } : undefined;
   // Runtime configuration describes the public transport contract while the
   // executable entrypoint owns construction of the provider and durable
@@ -243,6 +247,7 @@ export async function createProductionServer(
     platformBootstrap,
     providerBindingReconciliation,
     providerBindingReconciliationOperator,
+    firstPartyHumanAuth,
     bootstrapOauth,
     managedTransportBootstrap,
     onDeviceRevokedTransport,

@@ -94,8 +94,10 @@ export class PrismaMembershipStore implements OwnerSubjectRebindPersistence, Own
   ) {}
 
   async resolveMembership(identity: ValidatedCloudIdentity, workspaceId: string): Promise<MembershipResolution> {
-    const currentHash = deriveSubjectHash(identity.normalizedIssuer, identity.subject, this.subjectHashSecret);
-    const previousHash = this.previousSubjectHashSecret ? deriveSubjectHash(identity.normalizedIssuer, identity.subject, this.previousSubjectHashSecret) : undefined;
+    const subjectHashIssuer = identity.subjectHashIssuer ?? identity.normalizedIssuer;
+    const subjectHashSubject = identity.subjectHashSubject ?? identity.subject;
+    const currentHash = deriveSubjectHash(subjectHashIssuer, subjectHashSubject, this.subjectHashSecret);
+    const previousHash = this.previousSubjectHashSecret ? deriveSubjectHash(subjectHashIssuer, subjectHashSubject, this.previousSubjectHashSecret) : undefined;
     const users = await this.prisma.user.findMany({ where: { subjectHash: { in: previousHash ? [currentHash, previousHash] : [currentHash] } }, select: { id: true, subjectHash: true } });
     const match = classifySubjectHashMatches({ currentHash, previousHash, matches: users });
     if (match.status === "NONE" || match.status === "AMBIGUOUS" || match.status === "SAME_USER_DUAL_MATCH" || !match.userId) {

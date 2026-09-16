@@ -41,6 +41,7 @@ import { appendEngineeringIntentRevision, createEngineeringIntent, linkEngineeri
 import { readAuthoritativeEngineeringWorkStatus } from "./engineeringWorkStatusService.js";
 import { issueManagedTransportBootstrap, type ManagedTransportBootstrapRuntime } from "./managedTransportBootstrapService.js";
 import { assertApprovedPluginIssuer } from "./pluginHumanBearerExchangeService.js";
+import { completeFirstPartyHumanToken, startFirstPartyHumanAuthorization, validatePlanLoopHumanBearer, PLANLOOP_HUMAN_AUTH_CLIENT_ID, PLANLOOP_HUMAN_AUTH_REDIRECT_URI, type FirstPartyHumanAuthRuntime, type HumanAuthorizationRequest, type HumanTokenRequest } from "./firstPartyHumanAuthService.js";
 
 const uuid = z.string().uuid();
 const enrollmentSchema = z.object({
@@ -74,6 +75,26 @@ const challengeSchema = z.object({
 
 const discoverySchema = z.object({
   organizationSlug: z.string().trim().min(1).transform((value) => value.toLowerCase()),
+}).strict();
+
+const humanAuthorizationQuerySchema = z.object({
+  response_type: z.string(),
+  client_id: z.string(),
+  redirect_uri: z.string(),
+  scope: z.string(),
+  audience: z.string().optional(),
+  state: z.string(),
+  code_challenge: z.string(),
+  code_challenge_method: z.string(),
+}).strict();
+
+const humanTokenSchema = z.object({
+  grant_type: z.string(),
+  client_id: z.string(),
+  code: z.string(),
+  redirect_uri: z.string(),
+  code_verifier: z.string(),
+  state: z.string(),
 }).strict();
 
 const revokeSchema = z.object({
@@ -355,6 +376,8 @@ export interface CloudAppDependencies {
   writerLeaseCustody?: WriterLeaseCustodyStore;
   humanAccessTokenValidation?: ValidateCloudHumanAccessTokenOptions;
   managedTransportBootstrap?: ManagedTransportBootstrapRuntime;
+  /** Cloud-owned human auth broker. Upstream IdP metadata remains server-side. */
+  firstPartyHumanAuth?: FirstPartyHumanAuthRuntime;
   /** Generic post-commit hook for retiring an endpoint-bound transport. */
   onDeviceRevokedTransport?: (input: DeviceRevokedTransportInput) => Promise<void>;
 }
@@ -367,14 +390,21 @@ export interface DeviceRevokedTransportInput {
 
 async function validateHumanBearer(
   request: { headers: { authorization?: unknown } },
-  dependencies: Pick<CloudAppDependencies, "providerStore" | "humanAccessTokenValidation">,
+  dependencies: Pick<CloudAppDependencies, "providerStore" | "humanAccessTokenValidation" | "firstPartyHumanAuth">,
 ): Promise<ValidatedCloudIdentity> {
-  return validateCloudHumanAccessToken(
-    bearer(request),
-    dependencies.providerStore,
-    Date.now(),
-    dependencies.humanAccessTokenValidation,
-  );
+  const token = bearer(request);
+  if (dependencies.firstPartyHumanAuth) {
+    try {
+      const decoded = JSON.parse(Buffer.from(token.split(".")[1] ?? "", "base64url").toString("utf8")) as { iss?: unknown };
+      if (decoded.iss === dependencies.firstPartyHumanAuth.config.issuer) {
+        return await validatePlanLoopHumanBearer(token, dependencies.firstPartyHumanAuth);
+      }
+    } catch {
+      // Fall through to the existing external-provider validator. A malformed
+      // external token must never be treated as a first-party credential.
+    }
+  }
+  return validateCloudHumanAccessToken(token, dependencies.providerStore, Date.now(), dependencies.humanAccessTokenValidation);
 }
 
 async function validatePmBootstrapIdentity(
@@ -390,6 +420,12 @@ async function validatePmBootstrapIdentity(
 
 export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstance {
   const app = Fastify({ logger: false });
+  // OAuth token requests use the standards-defined URL-encoded form body.
+  app.addContentTypeParser(
+    "application/x-www-form-urlencoded",
+    { parseAs: "string" },
+    (_request, body, done) => done(null, body),
+  );
   app.get("/healthz", async () => ({ status: "ok", service: "planloop-cloud", contractVersion: "1.1" }));
 
   app.get("/readyz", async (_request, reply) => {
@@ -398,6 +434,48 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       return reply.send({ status: "ready", service: "planloop-cloud", contractVersion: "1.1" });
     } catch {
       return reply.code(503).send({ error: "NOT_READY" });
+    }
+  });
+
+  app.get("/v1/auth/human/authorize", async (request, reply) => {
+    try {
+      if (!dependencies.firstPartyHumanAuth) throw new CloudDomainError("HUMAN_AUTH_DISABLED", "first-party human authentication is not configured", 404);
+      const query = humanAuthorizationQuerySchema.parse(request.query);
+      const result = await startFirstPartyHumanAuthorization(dependencies.firstPartyHumanAuth, {
+        responseType: query.response_type,
+        clientId: query.client_id,
+        redirectUri: query.redirect_uri,
+        scope: query.scope,
+        audience: query.audience,
+        state: query.state,
+        codeChallenge: query.code_challenge,
+        codeChallengeMethod: query.code_challenge_method,
+      } satisfies HumanAuthorizationRequest);
+      return reply.redirect(result.authorizationUrl);
+    } catch (error) {
+      const domain = asCloudError(error, "HUMAN_AUTH_START_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post("/v1/auth/human/token", async (request, reply) => {
+    try {
+      reply.header("cache-control", "no-store");
+      if (!dependencies.firstPartyHumanAuth) throw new CloudDomainError("HUMAN_AUTH_DISABLED", "first-party human authentication is not configured", 404);
+      const body = typeof request.body === "string" ? Object.fromEntries(new URLSearchParams(request.body).entries()) : request.body;
+      const parsed = humanTokenSchema.parse(body);
+      const result = await completeFirstPartyHumanToken(dependencies.firstPartyHumanAuth, {
+        grantType: parsed.grant_type,
+        clientId: parsed.client_id,
+        code: parsed.code,
+        redirectUri: parsed.redirect_uri,
+        codeVerifier: parsed.code_verifier,
+        state: parsed.state,
+      } satisfies HumanTokenRequest);
+      return reply.send(result);
+    } catch (error) {
+      const domain = asCloudError(error, "HUMAN_AUTH_TOKEN_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
     }
   });
 
