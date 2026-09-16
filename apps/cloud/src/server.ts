@@ -33,7 +33,7 @@ import { PrismaSubjectHashRehashActorAuthority, PrismaSubjectHashRehashClaimAuth
 import { PrismaWriterLeaseCustodyStore } from "./writerLeaseRecoveryService.js";
 import type { FirstPartyHumanAuthRuntime } from "./firstPartyHumanAuthService.js";
 import { PrismaHumanAuthPersistence } from "./stores/prismaHumanAuthPersistence.js";
-import { UnconfiguredEmailOtpSender, type EmailOtpSender } from "./emailOtpHumanAuthService.js";
+import { UnconfiguredEmailOtpSender, ZeaburEmailOtpSender, type EmailOtpSender } from "./emailOtpHumanAuthService.js";
 
 /**
  * Resolve the port supplied by the deployment runtime.
@@ -171,7 +171,11 @@ export async function createProductionServer(
     ? { config: config.firstPartyHumanAuth, upstreamStore: configuredProviderReconciliationOperatorStore!, upstreamValidation: { fetchImpl: fetch }, emailOtpRuntime: config.firstPartyHumanAuth.emailOtp ? {
       config: config.firstPartyHumanAuth as any,
       persistence: new PrismaHumanAuthPersistence(prisma),
-      sender: options.emailOtpSender ?? new UnconfiguredEmailOtpSender(),
+      sender: options.emailOtpSender ?? (
+        config.firstPartyHumanAuth.emailOtp
+          ? new ZeaburEmailOtpSender(config.firstPartyHumanAuth.emailOtp)
+          : new UnconfiguredEmailOtpSender()
+      ),
     } : undefined }
     : undefined;
   const bootstrapOauth: BootstrapOauthRuntime | undefined = config.bootstrapOauth && platformBootstrap ? { config: config.bootstrapOauth, prisma, platformBootstrap } : undefined;
