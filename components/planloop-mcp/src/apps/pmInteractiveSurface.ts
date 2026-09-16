@@ -46,6 +46,18 @@ export const PM_INTERACTIVE_SURFACE_HTML = `<!doctype html>
     .card { display: grid; gap: 5px; padding: 9px 10px; border-radius: 8px; background: #f7f5f0; }
     .card strong { font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.06em; color: #6d675e; }
     .value { overflow-wrap: anywhere; white-space: pre-wrap; font-size: 0.88rem; }
+    .progress-shell { display: grid; gap: 9px; }
+    .progress-meter { height: 10px; overflow: hidden; border: 1px solid #d8d2c8; border-radius: 999px; background: #efede8; }
+    .progress-meter-fill { width: 0; height: 100%; background: #4778ad; transition: width 180ms ease-out; }
+    .progress-meter-fill[data-state="NOT_PROVEN"], .progress-meter-fill[data-state="BLOCKED"] { background: #a85b52; }
+    .progress-meter-fill[data-state="IN_PROGRESS"] { background: #b27c33; }
+    .progress-meter-fill[data-state="N/A"] { background: #aaa59d; }
+    .progress-stage-grid { display: grid; gap: 8px; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); }
+    .progress-stage { display: grid; gap: 4px; padding: 9px 10px; border: 1px solid #e1ddd5; border-radius: 8px; background: #fbfaf7; }
+    .progress-stage strong { font-size: 0.76rem; letter-spacing: 0.05em; color: #6d675e; }
+    .progress-stage .value { font-size: 0.84rem; }
+    .dashboard-grid { display: grid; gap: 8px; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); }
+    .dashboard-grid .card { min-width: 0; }
     .list { display: grid; gap: 6px; }
     .empty { color: #77736c; font-size: 0.83rem; }
     .status { min-height: 1.2em; color: #6d675e; font-size: 0.78rem; }
@@ -93,6 +105,28 @@ export const PM_INTERACTIVE_SURFACE_HTML = `<!doctype html>
       <section id="current-state-card" class="wide" aria-labelledby="state-title">
         <div class="row"><h2 id="state-title">Current State Card</h2><button type="button" data-action="state">Refresh</button></div>
         <div class="list" id="state-list"><div class="empty">No project state has been received.</div></div>
+      </section>
+      <section id="progress-dashboard" class="wide" aria-labelledby="progress-title">
+        <div class="row"><h2 id="progress-title">Goal Progress Dashboard</h2><div><span class="badge" id="progress-status-badge">NOT_PROVEN</span> <button type="button" data-action="context">Refresh projection</button></div></div>
+        <div class="progress-shell" aria-live="polite">
+          <div class="row"><strong id="progress-percent">NOT_PROVEN</strong><span class="muted" id="progress-count">Denominator NOT_PROVEN</span></div>
+          <div class="progress-meter" role="progressbar" aria-label="Overall Goal progress" aria-valuemin="0" aria-valuemax="100" aria-valuetext="NOT_PROVEN"><div class="progress-meter-fill" id="progress-meter-fill" data-state="NOT_PROVEN"></div></div>
+        </div>
+        <div class="progress-stage-grid" id="progress-stages">
+          <div class="progress-stage"><strong>Local</strong><div class="value" id="progress-local">NOT_PROVEN</div></div>
+          <div class="progress-stage"><strong>Live</strong><div class="value" id="progress-live">NOT_PROVEN</div></div>
+          <div class="progress-stage"><strong>Delivery</strong><div class="value" id="progress-delivery">NOT_PROVEN</div></div>
+        </div>
+        <div class="dashboard-grid">
+          <div class="card"><strong>Current checkpoint</strong><div class="value" id="progress-checkpoint">NOT_PROVEN</div></div>
+          <div class="card"><strong>Next execution path</strong><div class="value" id="progress-next-path">NOT_PROVEN</div></div>
+          <div class="card"><strong>Material Gate</strong><div class="value" id="progress-material-gate">NOT_PROVEN</div></div>
+          <div class="card"><strong>Git custody</strong><div class="value" id="progress-git-custody">NOT_PROVEN</div></div>
+          <div class="card"><strong>Verifier</strong><div class="value" id="progress-verifier">NOT_PROVEN</div></div>
+          <div class="card"><strong>Runtime readiness</strong><div class="value" id="progress-runtime">NOT_PROVEN</div></div>
+          <div class="card"><strong>Verified gates</strong><div class="value" id="progress-verified-gates">NOT_PROVEN</div></div>
+        </div>
+        <div class="status" id="progress-status">No authoritative Goal progress projection has been received.</div>
       </section>
       <section id="vclt-card" class="wide" aria-labelledby="vclt-title">
         <div class="row"><h2 id="vclt-title">Verified Capability Lead Time</h2><span class="badge">Evidence only</span></div>
@@ -142,9 +176,9 @@ export const PM_INTERACTIVE_SURFACE_HTML = `<!doctype html>
       const allowedTools = new Set([
         "list_repositories", "planloop_goal_state_get", "planloop_project_state_get",
         "planloop_implementation_gap_get", "planloop_review_packet_get", "planloop_runs_list", "planloop_run_get",
-        "planloop_genesis_admission_intent_prepare"
+        "planloop_genesis_admission_intent_prepare", "planloop_context_get"
       ]);
-      const state = { repositories: [], selectedAlias: "planloop", selectedRunId: "", latestProject: null, latestGoal: null, latestVclt: null, requests: 0, lastToolName: "planloop_project_state_get" };
+      const state = { repositories: [], selectedAlias: "planloop", selectedRunId: "", latestProject: null, latestGoal: null, latestDelivery: null, latestVclt: null, requests: 0, lastToolName: "planloop_project_state_get" };
       const projectTitleLimit = 120;
       const demoProjectCards = [
         { id: "demo-cs-android-loading", title: "CS：Android 結帳 loading", createdAt: 1710000000000 },
@@ -161,7 +195,7 @@ export const PM_INTERACTIVE_SURFACE_HTML = `<!doctype html>
         if (/(?:[A-Za-z]:[\\/]|(?:^|[\\s"'=:(\\[])[\\/]|(?:file|https?):\\/\\/)/i.test(text)) return "[redacted]";
         return text.length > 240 ? text.slice(0, 237) + "…" : text;
       };
-      const safeKey = key => /^(alias|name|display_?name|repository_alias|repositories|logical_?repository_?id|target_kind|status|state|source|authority|goal|plan|slice|branch|head|revision|kind|code|message|summary|count|total|run_?count|review_?pack_?count|runs|updated_?at|created_?at|latest_?run_?id|run_?id|evidence|decision|review|result|project_?state|goal_?state|artifact_?availability|request_?summary|boundary_?summary|verification_?result|recommended_?next_?gate|decision_?outcome|route_?type|checks|final_?report|handoff|bounded_?summary|manifest_?available|chain|stage|stages|note|truncated|warnings|errors|cloud_?authoritative|execution_?authority|approval_?authority|pm_?acceptance_?authority|vclt|contract_?version|goal_?started_?at|verified_?capability_?at|total_?ms|total_?classification|total_?provenance|unavailable_?stages|largest_?bottleneck|share_?percent|avoidable_?latency_?ms|avoidable_?latency_?classification|evidence_?freshness|readback_?digest|started_?at|completed_?at|duration_?ms|classification|provenance|source_?refs|intervals|reason|status|observed_?at|expires_?at|contradiction|contradiction_?reason)$/i.test(key);
+      const safeKey = key => /^(alias|name|display_?name|repository_alias|repositories|logical_?repository_?id|target_kind|status|state|source|authority|goal|plan|slice|branch|head|revision|kind|code|message|summary|count|total|run_?count|review_?pack_?count|runs|updated_?at|created_?at|latest_?run_?id|run_?id|evidence|decision|review|result|project_?state|goal_?state|engineering_?goal_?state_?delivery|criteria_?progress|aggregate_?status|percent|completed|applicable|total_?applicable|local|live|delivery|checkpoint|current_?checkpoint|next_?execution_?path|material_?gate|git_?custody|verifier|verifier_?state|runtime|runtime_?readiness|verified_?gates|gate_?count|artifact_?availability|request_?summary|boundary_?summary|verification_?result|recommended_?next_?gate|decision_?outcome|route_?type|checks|final_?report|handoff|bounded_?summary|manifest_?available|chain|stage|stages|note|truncated|warnings|errors|cloud_?authoritative|execution_?authority|approval_?authority|pm_?acceptance_?authority|vclt|contract_?version|goal_?started_?at|verified_?capability_?at|total_?ms|total_?classification|total_?provenance|unavailable_?stages|largest_?bottleneck|share_?percent|avoidable_?latency_?ms|avoidable_?classification|avoidable_?latency_?classification|evidence_?freshness|readback_?digest|started_?at|completed_?at|duration_?ms|classification|provenance|source_?refs|intervals|reason|observed_?at|expires_?at|contradiction|contradiction_?reason)$/i.test(key);
       const projection = (value, depth = 0, seen = new WeakSet()) => {
         if (depth > 6) return "[bounded]";
         if (Array.isArray(value)) return value.slice(0, 24).map(item => projection(item, depth + 1, seen));
@@ -331,6 +365,12 @@ export const PM_INTERACTIVE_SURFACE_HTML = `<!doctype html>
         if (candidate.contractVersion === "VCLT_V1") return candidate;
         return record.contractVersion === "VCLT_V1" ? record : null;
       };
+      const extractDelivery = value => {
+        const record = asRecord(envelopeData(value));
+        const candidate = asRecord(record.engineering_goal_state_delivery);
+        if (candidate.kind === "planloop.engineering-goal-state-delivery") return candidate;
+        return record.kind === "planloop.engineering-goal-state-delivery" ? record : null;
+      };
       const formatDuration = value => {
         if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return "UNAVAILABLE";
         const totalSeconds = Math.round(value / 1000);
@@ -367,12 +407,54 @@ export const PM_INTERACTIVE_SURFACE_HTML = `<!doctype html>
         add("Unavailable stages", unavailable.length ? unavailable.join(", ") : "None");
         stages.slice(0, 7).forEach(item => { const label = item.stage === "CLOSEOUT_TRANSITION" ? "Post-acceptance closeout" : safeText(item.stage || "stage"); add(label, item.durationMs === null ? safeText(item.classification || "UNAVAILABLE") + (item.reason ? " — " + safeText(item.reason) : "") : formatDuration(item.durationMs) + " · " + safeText(item.classification || "DERIVED")); });
       };
+      const formatStageProgress = value => {
+        const stage = asRecord(value);
+        const status = safeText(stage.status || "NOT_PROVEN");
+        const percent = typeof stage.percent === "number" && Number.isFinite(stage.percent) ? safeText(stage.percent) + "%" : "percent withheld";
+        const completed = typeof stage.completed === "number" && Number.isSafeInteger(stage.completed) ? safeText(stage.completed) : "?";
+        const total = typeof stage.total === "number" && Number.isSafeInteger(stage.total) ? safeText(stage.total) : "?";
+        return status + " · " + percent + " · " + completed + "/" + total;
+      };
+      const renderGoalProgress = value => {
+        const delivery = asRecord(value);
+        const progress = asRecord(delivery.criteriaProgress);
+        const status = safeText(progress.status || "NOT_PROVEN");
+        const percent = typeof progress.percent === "number" && Number.isFinite(progress.percent) && progress.percent >= 0 && progress.percent <= 100 ? progress.percent : null;
+        const percentText = percent === null ? status : safeText(percent) + "%";
+        setStatus("progress-status-badge", status);
+        setStatus("progress-percent", percentText);
+        setStatus("progress-count", typeof progress.completed === "number" && typeof progress.total === "number" ? safeText(progress.completed) + "/" + safeText(progress.total) + " applicable criteria" : "Denominator NOT_PROVEN");
+        const meter = byId("progress-meter-fill");
+        if (meter) {
+          if (typeof meter.setAttribute === "function") meter.setAttribute("data-state", status);
+          if (meter.style) meter.style.width = percent === null ? "0%" : safeText(percent) + "%";
+        }
+        const progressBar = byId("progress-meter-fill")?.parentNode;
+        if (progressBar && typeof progressBar.setAttribute === "function") {
+          progressBar.setAttribute("aria-valuetext", percent === null ? status : safeText(percent) + "%");
+          if (percent === null) progressBar.removeAttribute?.("aria-valuenow");
+          else progressBar.setAttribute("aria-valuenow", safeText(percent));
+        }
+        const stages = asRecord(progress.stages);
+        setStatus("progress-local", formatStageProgress(stages.LOCAL));
+        setStatus("progress-live", formatStageProgress(stages.LIVE));
+        setStatus("progress-delivery", formatStageProgress(stages.DELIVERY));
+        setStatus("progress-checkpoint", delivery.currentCheckpoint || "NOT_PROVEN");
+        setStatus("progress-next-path", delivery.nextExecutionPath || "NOT_PROVEN");
+        setStatus("progress-material-gate", delivery.materialGate || "NOT_PROVEN");
+        setStatus("progress-git-custody", delivery.gitCustody || "NOT_PROVEN");
+        setStatus("progress-verifier", delivery.verifierState || "NOT_PROVEN");
+        setStatus("progress-runtime", delivery.runtimeReadiness || "NOT_PROVEN");
+        setStatus("progress-verified-gates", typeof delivery.verifiedGateCount === "number" ? delivery.verifiedGateCount : "NOT_PROVEN");
+        setStatus("progress-status", status === "NOT_PROVEN" ? "Authoritative Goal progress is incomplete; percentage is withheld." : "Readonly Goal progress projection received.");
+      };
       const renderCurrentState = () => {
         const current = {};
         if (state.latestProject !== null) current.project_state = state.latestProject;
         if (state.latestGoal !== null) current.goal_state = state.latestGoal;
         renderList("state-list", current);
         renderVclt(state.latestVclt);
+        renderGoalProgress(state.latestDelivery);
       };
       const handleToolResult = params => {
         const payload = asRecord(params);
@@ -388,6 +470,8 @@ export const PM_INTERACTIVE_SURFACE_HTML = `<!doctype html>
         const data = envelopeData(result);
         const vclt = extractVclt(data) ?? extractVclt(result);
         if (vclt) { state.latestVclt = vclt; renderVclt(vclt); }
+        const delivery = extractDelivery(data) ?? extractDelivery(result);
+        if (delivery) { state.latestDelivery = delivery; renderGoalProgress(delivery); }
         if (name === "list_repositories") {
           const records = Array.isArray(data) ? data : Array.isArray(asRecord(data).repositories) ? asRecord(data).repositories : [];
           state.repositories = records.map(item => asRecord(item)).filter(item => safeText(item.repository_alias || item.alias || item.name));
@@ -401,6 +485,11 @@ export const PM_INTERACTIVE_SURFACE_HTML = `<!doctype html>
         } else if (name === "planloop_goal_state_get") {
           const record = asRecord(data); state.latestGoal = record; setStatus("goal-state", record.state || record.status || "NOT_MATERIALIZED / NOT_PROVEN"); setStatus("goal-status", record.goal_id ? "Goal identity is locally projected." : "No materialized Goal identity; authority remains NOT_PROVEN."); renderCurrentState();
         } else if (name === "planloop_project_state_get") { state.latestProject = asRecord(data); renderCurrentState(); }
+        else if (name === "planloop_context_get") {
+          const context = asRecord(data);
+          const contextDelivery = extractDelivery(context);
+          if (contextDelivery) { state.latestDelivery = contextDelivery; renderGoalProgress(contextDelivery); }
+        }
         else if (name === "planloop_implementation_gap_get" || name === "planloop_runs_list" || name === "planloop_run_get") {
           renderList("evidence-list", result);
           if (name === "planloop_runs_list") {
@@ -471,7 +560,7 @@ export const PM_INTERACTIVE_SURFACE_HTML = `<!doctype html>
           setStatus("genesis-status", "Genesis intent is outside the bounded carrier format.");
         }
       };
-      byId("repo-choice")?.addEventListener("change", event => { state.selectedAlias = safeText(event.target.value); state.selectedRunId = ""; const runSelect = byId("run-choice"); if (runSelect) { runSelect.replaceChildren(); runSelect.disabled = true; runSelect.value = ""; } state.latestProject = null; state.latestGoal = null; state.latestVclt = null; renderCurrentState(); });
+      byId("repo-choice")?.addEventListener("change", event => { state.selectedAlias = safeText(event.target.value); state.selectedRunId = ""; const runSelect = byId("run-choice"); if (runSelect) { runSelect.replaceChildren(); runSelect.disabled = true; runSelect.value = ""; } state.latestProject = null; state.latestGoal = null; state.latestDelivery = null; state.latestVclt = null; renderCurrentState(); });
       byId("run-choice")?.addEventListener("change", event => { state.selectedRunId = safeText(event.target.value); });
       byId("projects-select-all")?.addEventListener("change", event => setAllProjectCards(Boolean(event.target.checked)));
       byId("project-card-title")?.addEventListener("keydown", event => { if (event.key === "Enter") addProjectCard(); });
@@ -479,6 +568,7 @@ export const PM_INTERACTIVE_SURFACE_HTML = `<!doctype html>
         const action = button.getAttribute("data-action");
         if (action === "repositories") sendCall("list_repositories", { source_scope: "LOCAL_ONLY" });
         if (action === "goal") { const args = semanticArgs(); if (args) sendCall("planloop_goal_state_get", args); }
+        if (action === "context") { const args = semanticArgs(); if (args) sendCall("planloop_context_get", args); }
         if (action === "state") { const args = semanticArgs(); if (args) sendCall("planloop_project_state_get", args); }
         if (action === "runs") { const args = semanticArgs(); if (args) sendCall("planloop_runs_list", { ...args, limit: 10 }); }
         if (action === "evidence") { const args = semanticArgs(); if (args) sendCall("planloop_implementation_gap_get", args); }
