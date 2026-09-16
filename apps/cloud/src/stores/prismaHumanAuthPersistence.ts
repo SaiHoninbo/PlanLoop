@@ -68,8 +68,27 @@ export class PrismaHumanAuthPersistence implements HumanAuthPersistence {
     return row ? challenge(row) : null;
   }
 
-  async recordChallengeAttempt(id: string, attemptCount: number, consumedAt: Date | null): Promise<void> {
-    await (this.prisma as Db).humanAuthChallenge.update({ where: { id }, data: { attemptCount, consumedAt } });
+  async consumeOtp(id: string, expectedOtpHash: string, now: Date): Promise<boolean> {
+    const row = await (this.prisma as Db).humanAuthChallenge.findUnique({ where: { id }, select: { attemptCount: true, maxAttempts: true, expiresAt: true, consumedAt: true } });
+    if (!row || row.consumedAt || row.expiresAt <= now || row.attemptCount >= row.maxAttempts) return false;
+    const result = await (this.prisma as Db).humanAuthChallenge.updateMany({
+      where: { id, otpHash: expectedOtpHash, consumedAt: null, expiresAt: { gt: now }, attemptCount: row.attemptCount },
+      data: { consumedAt: now },
+    });
+    return result.count === 1;
+  }
+
+  async recordFailedChallengeAttempt(id: string, now: Date): Promise<void> {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const row = await (this.prisma as Db).humanAuthChallenge.findUnique({ where: { id }, select: { attemptCount: true, maxAttempts: true, consumedAt: true, expiresAt: true } });
+      if (!row || row.consumedAt || row.expiresAt <= now || row.attemptCount >= row.maxAttempts) return;
+      const nextAttemptCount = row.attemptCount + 1;
+      const result = await (this.prisma as Db).humanAuthChallenge.updateMany({
+        where: { id, consumedAt: null, attemptCount: row.attemptCount },
+        data: { attemptCount: nextAttemptCount, ...(nextAttemptCount >= row.maxAttempts ? { consumedAt: now } : {}) },
+      });
+      if (result.count === 1) return;
+    }
   }
 
   async issueAuthorizationCode(input: { challengeId: string; authorizationCodeHash: string; authorizationCodeExpiresAt: Date }): Promise<void> {
@@ -79,6 +98,11 @@ export class PrismaHumanAuthPersistence implements HumanAuthPersistence {
   async consumeAuthorizationCode(id: string, now: Date): Promise<boolean> {
     const result = await (this.prisma as Db).humanAuthChallenge.updateMany({ where: { id, authorizationCodeConsumedAt: null, authorizationCodeExpiresAt: { gt: now } }, data: { authorizationCodeConsumedAt: now } });
     return result.count === 1;
+  }
+
+  async isProviderBindingActive(id: string, organizationId: string): Promise<boolean> {
+    const row = await (this.prisma as Db).organizationIdentityProvider.findFirst({ where: { id, organizationId, enabled: true }, select: { id: true } });
+    return Boolean(row);
   }
 
   async recordAudit(input: { organizationId: string; action: string; resourceId: string; metadata: Record<string, unknown> }): Promise<void> {

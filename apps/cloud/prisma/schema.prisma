@@ -155,10 +155,12 @@ model HumanIdentityBinding {
   updatedAt         DateTime                  @updatedAt
   organization      Organization              @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: Cascade)
   user              User                      @relation(fields: [userId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  providerBinding   OrganizationIdentityProvider @relation(fields: [providerBindingId], references: [id], onDelete: Restrict, onUpdate: Cascade)
   challenges        HumanAuthChallenge[]
   @@unique([emailNormalized])
   @@index([organizationId, status])
   @@index([subjectHashIssuer, subjectHashSubject])
+  @@index([providerBindingId])
 }
 
 model HumanAuthChallenge {
@@ -372,6 +374,7 @@ model OrganizationIdentityProvider {
   createdAt                  DateTime               @default(now())
   updatedAt                  DateTime               @updatedAt
   organization               Organization           @relation(fields: [organizationId], references: [id])
+  humanIdentityBindings      HumanIdentityBinding[]
   platformBootstrapAudits    PlatformBootstrapAuditEvent[]
   @@index([normalizedIssuer, canonicalAudience, enabled])
   @@index([organizationId, enabled])

@@ -42,6 +42,7 @@ CREATE TABLE "HumanAuthChallenge" (
 CREATE UNIQUE INDEX "HumanIdentityBinding_emailNormalized_key" ON "HumanIdentityBinding"("emailNormalized");
 CREATE INDEX "HumanIdentityBinding_organizationId_status_idx" ON "HumanIdentityBinding"("organizationId", "status");
 CREATE INDEX "HumanIdentityBinding_subjectHashIssuer_subjectHashSubject_idx" ON "HumanIdentityBinding"("subjectHashIssuer", "subjectHashSubject");
+CREATE INDEX "HumanIdentityBinding_providerBindingId_idx" ON "HumanIdentityBinding"("providerBindingId");
 CREATE UNIQUE INDEX "HumanAuthChallenge_authorizationCodeHash_key" ON "HumanAuthChallenge"("authorizationCodeHash");
 CREATE INDEX "HumanAuthChallenge_emailNormalized_expiresAt_consumedAt_idx" ON "HumanAuthChallenge"("emailNormalized", "expiresAt", "consumedAt");
 CREATE INDEX "HumanAuthChallenge_transactionHash_idx" ON "HumanAuthChallenge"("transactionHash");
@@ -49,7 +50,8 @@ CREATE INDEX "HumanAuthChallenge_authorizationCodeExpiresAt_authorizationCodeCon
 
 ALTER TABLE "HumanIdentityBinding"
   ADD CONSTRAINT "HumanIdentityBinding_organizationId_fkey" FOREIGN KEY ("organizationId") REFERENCES "Organization"("id") ON DELETE RESTRICT ON UPDATE CASCADE,
-  ADD CONSTRAINT "HumanIdentityBinding_userId_fkey" FOREIGN KEY ("userId") REFERENCES "User"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
+  ADD CONSTRAINT "HumanIdentityBinding_userId_fkey" FOREIGN KEY ("userId") REFERENCES "User"("id") ON DELETE RESTRICT ON UPDATE CASCADE,
+  ADD CONSTRAINT "HumanIdentityBinding_providerBindingId_fkey" FOREIGN KEY ("providerBindingId") REFERENCES "OrganizationIdentityProvider"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
 
 ALTER TABLE "HumanAuthChallenge"
   ADD CONSTRAINT "HumanAuthChallenge_organizationId_fkey" FOREIGN KEY ("organizationId") REFERENCES "Organization"("id") ON DELETE RESTRICT ON UPDATE CASCADE,

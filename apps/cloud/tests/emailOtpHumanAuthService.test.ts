@@ -64,6 +64,7 @@ function makeRuntime() {
     status: "ACTIVE",
     verifiedAt: new Date(1_699_999_000_000),
   });
+  persistence.providerBindings.set(providerId, { organizationId, enabled: true });
   return { runtime, firstParty, persistence, sender };
 }
 
@@ -152,5 +153,19 @@ describe("PlanLoop native Email OTP", () => {
     } as const;
     await completeEmailOtpHumanToken(runtime, req, () => Promise.resolve({ access_token: "unused", token_type: "Bearer", expires_in: 300 }));
     await expect(completeEmailOtpHumanToken(runtime, req, () => Promise.resolve({ access_token: "unused", token_type: "Bearer", expires_in: 300 }))).rejects.toMatchObject({ code: "HUMAN_AUTH_CODE_INVALID" });
+  });
+
+  it("accepts a correct OTP at most once under concurrent verification", async () => {
+    const { runtime, persistence, sender } = makeRuntime();
+    const started = await beginEmailOtpAuthorization(runtime, request());
+    await requestEmailOtp(runtime, { transaction: started.transaction, email: "it@foodiebro.tech" });
+    const challenge = [...persistence.challenges.values()][0]!;
+    const results = await Promise.allSettled([
+      verifyEmailOtp(runtime, { transaction: started.transaction, challengeId: challenge.id, otp: sender.deliveries[0]!.otp }),
+      verifyEmailOtp(runtime, { transaction: started.transaction, challengeId: challenge.id, otp: sender.deliveries[0]!.otp }),
+    ]);
+    expect(results.filter(result => result.status === "fulfilled")).toHaveLength(1);
+    expect(results.filter(result => result.status === "rejected")).toHaveLength(1);
+    expect(persistence.challenges.get(challenge.id)?.consumedAt).toBeInstanceOf(Date);
   });
 });

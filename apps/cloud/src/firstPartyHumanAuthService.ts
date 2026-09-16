@@ -332,7 +332,10 @@ export async function issuePlanLoopHumanBearerForBinding(
   binding: HumanIdentityBindingRecord,
 ): Promise<HumanTokenResponse> {
   assertEnabled(runtime);
-  if (!runtime.config.emailOtp || binding.organizationId !== runtime.config.organizationId || binding.status !== "ACTIVE" || binding.providerBindingId !== runtime.config.upstream.id) {
+  const providerBindingActive = runtime.emailOtpRuntime
+    ? await runtime.emailOtpRuntime.persistence.isProviderBindingActive(binding.providerBindingId, runtime.config.organizationId)
+    : false;
+  if (!runtime.config.emailOtp || binding.organizationId !== runtime.config.organizationId || binding.status !== "ACTIVE" || binding.providerBindingId !== runtime.config.upstream.id || !providerBindingActive) {
     throw new CloudDomainError("HUMAN_AUTH_IDENTITY_NOT_AUTHORIZED", "identity binding is not authorized", 401);
   }
   const now = nowMs(runtime);

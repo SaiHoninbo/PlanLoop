@@ -64,15 +64,26 @@ export interface HumanAuthPersistence {
   findChallenge(id: string): Promise<HumanAuthChallengeRecord | null>;
   findChallengeByAuthorizationCode(authorizationCodeHash: string): Promise<HumanAuthChallengeRecord | null>;
   findLatestChallengeForEmail(emailNormalized: string): Promise<HumanAuthChallengeRecord | null>;
-  recordChallengeAttempt(id: string, attemptCount: number, consumedAt: Date | null): Promise<void>;
+  /** Atomically consumes a still-valid OTP. Exactly one concurrent caller may win. */
+  consumeOtp(id: string, expectedOtpHash: string, now: Date): Promise<boolean>;
+  /** Atomically records a failed attempt and consumes the challenge at the limit. */
+  recordFailedChallengeAttempt(id: string, now: Date): Promise<void>;
   issueAuthorizationCode(input: { challengeId: string; authorizationCodeHash: string; authorizationCodeExpiresAt: Date }): Promise<void>;
   consumeAuthorizationCode(id: string, now: Date): Promise<boolean>;
+  isProviderBindingActive(id: string, organizationId: string): Promise<boolean>;
   recordAudit?(input: { organizationId: string; action: string; resourceId: string; metadata: Record<string, unknown> }): Promise<void>;
 }
 
 export interface EmailOtpSender {
   send(input: { to: string; otp: string; expiresAt: Date }): Promise<void>;
 }
+
+export interface EmailOtpProviderResponse {
+  ok: boolean;
+  status: number;
+}
+
+export type EmailOtpFetch = (input: RequestInfo | URL, init?: RequestInit) => Promise<EmailOtpProviderResponse>;
 
 export interface EmailOtpConfig {
   enabled: true;
@@ -90,6 +101,7 @@ export class InMemoryHumanAuthPersistence implements HumanAuthPersistence {
   readonly identities: HumanIdentityBindingRecord[] = [];
   readonly challenges = new Map<string, HumanAuthChallengeRecord>();
   readonly audits: Array<{ organizationId: string; action: string; resourceId: string; metadata: Record<string, unknown> }> = [];
+  readonly providerBindings = new Map<string, { organizationId: string; enabled: boolean }>();
 
   async findIdentityBindingsByEmail(emailNormalized: string): Promise<readonly HumanIdentityBindingRecord[]> {
     return this.identities.filter(item => item.emailNormalized === emailNormalized);
@@ -108,9 +120,17 @@ export class InMemoryHumanAuthPersistence implements HumanAuthPersistence {
   async findLatestChallengeForEmail(emailNormalized: string): Promise<HumanAuthChallengeRecord | null> {
     return [...this.challenges.values()].filter(item => item.emailNormalized === emailNormalized).sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())[0] ?? null;
   }
-  async recordChallengeAttempt(id: string, attemptCount: number, consumedAt: Date | null): Promise<void> {
+  async consumeOtp(id: string, expectedOtpHash: string, now: Date): Promise<boolean> {
     const record = this.challenges.get(id);
-    if (record) { record.attemptCount = attemptCount; record.consumedAt = consumedAt; }
+    if (!record || record.otpHash !== expectedOtpHash || record.consumedAt || record.expiresAt <= now || record.attemptCount >= record.maxAttempts) return false;
+    record.consumedAt = now;
+    return true;
+  }
+  async recordFailedChallengeAttempt(id: string, now: Date): Promise<void> {
+    const record = this.challenges.get(id);
+    if (!record || record.consumedAt || record.expiresAt <= now || record.attemptCount >= record.maxAttempts) return;
+    record.attemptCount += 1;
+    if (record.attemptCount >= record.maxAttempts) record.consumedAt = now;
   }
   async issueAuthorizationCode(input: { challengeId: string; authorizationCodeHash: string; authorizationCodeExpiresAt: Date }): Promise<void> {
     const record = this.challenges.get(input.challengeId);
@@ -122,12 +142,52 @@ export class InMemoryHumanAuthPersistence implements HumanAuthPersistence {
     record.authorizationCodeConsumedAt = now;
     return true;
   }
+  async isProviderBindingActive(id: string, organizationId: string): Promise<boolean> {
+    const provider = this.providerBindings.get(id);
+    return provider?.organizationId === organizationId && provider.enabled === true;
+  }
   async recordAudit(input: { organizationId: string; action: string; resourceId: string; metadata: Record<string, unknown> }): Promise<void> { this.audits.push(input); }
 }
 
 export class MemoryEmailOtpSender implements EmailOtpSender {
   readonly deliveries: Array<{ to: string; otp: string; expiresAt: Date }> = [];
   async send(input: { to: string; otp: string; expiresAt: Date }): Promise<void> { this.deliveries.push(input); }
+}
+
+/**
+ * Zeabur Email adapter for production. The endpoint is supplied by the
+ * deployment-owned configuration and must be the documented Zeabur Email API
+ * endpoint. The API credential is used only in the Authorization header and
+ * is never included in errors or logs.
+ */
+export class ZeaburEmailOtpSender implements EmailOtpSender {
+  constructor(
+    private readonly config: Pick<EmailOtpConfig, "fromAddress" | "providerEndpoint" | "providerToken">,
+    private readonly fetchImpl: EmailOtpFetch = fetch,
+  ) {}
+
+  async send(input: { to: string; otp: string; expiresAt: Date }): Promise<void> {
+    const expiresInMinutes = Math.max(1, Math.ceil((input.expiresAt.getTime() - Date.now()) / 60_000));
+    const text = `Your PlanLoop verification code is ${input.otp}. It expires in ${expiresInMinutes} minute${expiresInMinutes === 1 ? "" : "s"}.`;
+    const html = `<p>Your PlanLoop verification code is <strong>${input.otp}</strong>.</p><p>It expires in ${expiresInMinutes} minute${expiresInMinutes === 1 ? "" : "s"}.</p>`;
+    const response = await this.fetchImpl(this.config.providerEndpoint, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${this.config.providerToken}`,
+      },
+      body: JSON.stringify({
+        from: this.config.fromAddress,
+        to: [input.to],
+        subject: "Your PlanLoop verification code",
+        html,
+        text,
+      }),
+    });
+    if (!response.ok || response.status < 200 || response.status >= 300) {
+      throw new CloudDomainError("HUMAN_AUTH_EMAIL_DELIVERY_FAILED", "verification email could not be sent", 503);
+    }
+  }
 }
 
 /** Production deployments must inject an approved mail-provider adapter. The
@@ -258,7 +318,7 @@ export async function requestEmailOtp(runtime: EmailOtpRuntime, input: { transac
     throw new CloudDomainError(bindings.length === 0 ? "HUMAN_AUTH_IDENTITY_NOT_PROVISIONED" : "HUMAN_AUTH_IDENTITY_AMBIGUOUS", "this email is not authorized for PlanLoop", 403);
   }
   const identity = bindings[0]!;
-  if (identity.status !== "ACTIVE" || identity.organizationId !== runtime.config.organizationId || !identity.providerBindingId) {
+  if (identity.status !== "ACTIVE" || identity.organizationId !== runtime.config.organizationId || !identity.providerBindingId || !await runtime.persistence.isProviderBindingActive(identity.providerBindingId, runtime.config.organizationId)) {
     throw new CloudDomainError("HUMAN_AUTH_IDENTITY_NOT_AUTHORIZED", "this email is not authorized for PlanLoop", 403);
   }
   const now = new Date(nowMs(runtime));
@@ -304,11 +364,12 @@ export async function verifyEmailOtp(runtime: EmailOtpRuntime, input: { transact
   if (!/^\d{6}$/u.test(input.otp)) throw new CloudDomainError("HUMAN_AUTH_OTP_INVALID", "verification code is invalid or expired", 401);
   const expected = otpHash(runtime, challenge.id, challenge.emailNormalized, input.otp);
   if (expected !== challenge.otpHash) {
-    const attempts = challenge.attemptCount + 1;
-    await runtime.persistence.recordChallengeAttempt(challenge.id, attempts, attempts >= challenge.maxAttempts ? now : null);
+    await runtime.persistence.recordFailedChallengeAttempt(challenge.id, now);
     throw new CloudDomainError("HUMAN_AUTH_OTP_INVALID", "verification code is invalid or expired", 401);
   }
-  await runtime.persistence.recordChallengeAttempt(challenge.id, challenge.attemptCount, now);
+  if (!await runtime.persistence.consumeOtp(challenge.id, expected, now)) {
+    throw new CloudDomainError("HUMAN_AUTH_OTP_INVALID", "verification code is invalid or expired", 401);
+  }
   const authorizationCode = randomUUID().replace(/-/gu, "") + randomUUID().replace(/-/gu, "");
   await runtime.persistence.issueAuthorizationCode({
     challengeId: challenge.id,
