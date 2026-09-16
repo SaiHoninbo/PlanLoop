@@ -11,7 +11,9 @@ import { PrismaControlPlaneStore } from "./stores/prismaControlPlaneStore.js";
 import { PrismaAuthoritySnapshotStore } from "./stores/prismaAuthoritySnapshotStore.js";
 import { PrismaDesktopConcurrencyStore } from "./stores/prismaDesktopConcurrencyStore.js";
 import { loadRuntimeConfig } from "./runtimeConfig.js";
-import { type PlatformBootstrapRuntime } from "./platformBootstrapService.js";
+import { type PlatformBootstrapRuntime, validatePlatformBootstrapOperatorToken } from "./platformBootstrapService.js";
+import { ConfiguredProviderReconciliationOperatorStore, PrismaProviderBindingReconciliationStore, type ProviderBindingReconciliationRuntime } from "./providerBindingReconciliationService.js";
+import { validateCloudAccessToken } from "./providerBinding.js";
 import { type BootstrapOauthRuntime } from "./bootstrapOauthService.js";
 import {
   createManagedTransportBootstrapRuntime,
@@ -128,6 +130,38 @@ export async function createProductionServer(
     })
     : undefined;
   const platformBootstrap: PlatformBootstrapRuntime | undefined = config.platformBootstrap ? { config: config.platformBootstrap, prisma, jwks, subjectHashSecret: config.subjectHashSecret! } : undefined;
+  const providerBindingReconciliation: ProviderBindingReconciliationRuntime | undefined = config.providerBindingReconciliation
+    ? { config: config.providerBindingReconciliation, persistence: new PrismaProviderBindingReconciliationStore(prisma) }
+    : undefined;
+  const configuredProviderReconciliationOperatorStore = providerBindingReconciliation
+    ? new ConfiguredProviderReconciliationOperatorStore(providerBindingReconciliation.config, jwks)
+    : undefined;
+  const providerBindingReconciliationOperator = providerBindingReconciliation
+    ? async (request: { headers: { authorization?: unknown } }) => {
+      const raw = request.headers.authorization;
+      if (typeof raw !== "string" || !raw.startsWith("Bearer ") || raw.slice("Bearer ".length).length === 0) {
+        throw new Error("operator bearer token is required");
+      }
+      if (platformBootstrap) {
+        const identity = await validatePlatformBootstrapOperatorToken(platformBootstrap, raw.slice("Bearer ".length));
+        return {
+          subject: identity.subject,
+          normalizedIssuer: identity.normalizedIssuer,
+          organizationId: providerBindingReconciliation.config.organizationId,
+          providerBindingId: null,
+          authoritySource: "PLATFORM_BOOTSTRAP" as const,
+        };
+      }
+      const identity = await validateCloudAccessToken(raw.slice("Bearer ".length), configuredProviderReconciliationOperatorStore!);
+      return {
+        subject: identity.subject,
+        normalizedIssuer: identity.normalizedIssuer,
+        organizationId: identity.organizationId,
+        providerBindingId: null,
+        authoritySource: "CONFIGURED_TRUST_ROOT" as const,
+      };
+    }
+    : undefined;
   const bootstrapOauth: BootstrapOauthRuntime | undefined = config.bootstrapOauth && platformBootstrap ? { config: config.bootstrapOauth, prisma, platformBootstrap } : undefined;
   // Runtime configuration describes the public transport contract while the
   // executable entrypoint owns construction of the provider and durable
@@ -207,6 +241,8 @@ export async function createProductionServer(
     ownerSubjectRebind: config.ownerSubjectRebind ? { config: config.ownerSubjectRebind, persistence: membershipStore } : undefined,
     ownerSubjectReadback: config.ownerSubjectReadback ? { config: config.ownerSubjectReadback, persistence: membershipStore } : undefined,
     platformBootstrap,
+    providerBindingReconciliation,
+    providerBindingReconciliationOperator,
     bootstrapOauth,
     managedTransportBootstrap,
     onDeviceRevokedTransport,

@@ -1,6 +1,8 @@
 import type { OwnerSubjectReadbackConfig, OwnerSubjectRebindConfig } from "./ownerSubjectRebindService.js";
 import type { PlatformBootstrapConfig } from "./platformBootstrapService.js";
 import type { BootstrapOauthConfig } from "./bootstrapOauthService.js";
+import type { ProviderBindingReconciliationConfig } from "./providerBindingReconciliationService.js";
+import { canonicalProviderReconciliationMetadata, CANONICAL_PROVIDER_ORGANIZATION_SLUG } from "./providerBindingReconciliationService.js";
 import { isManagedTransportBootstrapHostname, MANAGED_TRANSPORT_BOOTSTRAP_DEFAULT_TTL_SECONDS, MANAGED_TRANSPORT_BOOTSTRAP_MAX_TTL_SECONDS } from "./managedTransportBootstrapService.js";
 import { canonicalAudience, normalizeIssuer } from "@planloop/shared-contracts";
 
@@ -20,6 +22,7 @@ export interface CloudRuntimeConfig {
   ownerSubjectRebind: OwnerSubjectRebindConfig | null;
   ownerSubjectReadback: OwnerSubjectReadbackConfig | null;
   platformBootstrap: PlatformBootstrapConfig | null;
+  providerBindingReconciliation: ProviderBindingReconciliationConfig | null;
   bootstrapOauth: BootstrapOauthConfig | null;
   managedTransportBootstrap: ManagedTransportBootstrapConfig | null;
 }
@@ -149,6 +152,51 @@ function loadPlatformBootstrapConfig(env: NodeJS.ProcessEnv): PlatformBootstrapC
   };
 }
 
+function loadProviderBindingReconciliationConfig(env: NodeJS.ProcessEnv): ProviderBindingReconciliationConfig | null {
+  if (env.PLANLOOP_PROVIDER_BINDING_RECONCILIATION_ENABLED !== "true") return null;
+  const gate = "PLANLOOP_PROVIDER_BINDING_RECONCILIATION_ENABLED";
+  const httpsUrl = (name: string): string => {
+    const value = requiredEnv(env, name, gate);
+    try {
+      const url = new URL(value);
+      if (url.protocol !== "https:" || url.username || url.password || url.hash || url.search) throw new Error("not a safe https URL");
+      return url.toString().replace(/\/$/u, "");
+    } catch {
+      throw new Error(`${name} must be a safe HTTPS URL`);
+    }
+  };
+  let normalizedIssuer: string;
+  try {
+    normalizedIssuer = normalizeIssuer(requiredEnv(env, "PLANLOOP_PROVIDER_BINDING_RECONCILIATION_ISSUER", gate));
+  } catch {
+    throw new Error("PLANLOOP_PROVIDER_BINDING_RECONCILIATION_ISSUER must be a canonical HTTPS issuer");
+  }
+  let audience: string;
+  try {
+    audience = canonicalAudience(requiredEnv(env, "PLANLOOP_PROVIDER_BINDING_RECONCILIATION_AUDIENCE", gate));
+  } catch {
+    throw new Error("PLANLOOP_PROVIDER_BINDING_RECONCILIATION_AUDIENCE must be canonical");
+  }
+  const metadata = canonicalProviderReconciliationMetadata({
+    id: assertUuid(requiredEnv(env, "PLANLOOP_PROVIDER_BINDING_RECONCILIATION_PROVIDER_ID", gate), "PLANLOOP_PROVIDER_BINDING_RECONCILIATION_PROVIDER_ID"),
+    normalizedIssuer,
+    canonicalAudience: audience,
+    jwksUri: httpsUrl("PLANLOOP_PROVIDER_BINDING_RECONCILIATION_JWKS_URI"),
+    authorizationEndpoint: httpsUrl("PLANLOOP_PROVIDER_BINDING_RECONCILIATION_AUTHORIZATION_ENDPOINT"),
+    tokenEndpoint: httpsUrl("PLANLOOP_PROVIDER_BINDING_RECONCILIATION_TOKEN_ENDPOINT"),
+    oauthClientId: requiredEnv(env, "PLANLOOP_PROVIDER_BINDING_RECONCILIATION_OAUTH_CLIENT_ID", gate),
+    oauthScopes: requiredCsv(env, "PLANLOOP_PROVIDER_BINDING_RECONCILIATION_OAUTH_SCOPES", gate),
+  });
+  return {
+    enabled: true,
+    operationId: assertUuid(requiredEnv(env, "PLANLOOP_PROVIDER_BINDING_RECONCILIATION_OPERATION_ID", gate), "PLANLOOP_PROVIDER_BINDING_RECONCILIATION_OPERATION_ID"),
+    operatorKeySha256: assertSha256Hex(requiredEnv(env, "PLANLOOP_PROVIDER_BINDING_RECONCILIATION_OPERATOR_KEY_SHA256", gate), "PLANLOOP_PROVIDER_BINDING_RECONCILIATION_OPERATOR_KEY_SHA256"),
+    organizationId: assertUuid(requiredEnv(env, "PLANLOOP_PROVIDER_BINDING_RECONCILIATION_ORGANIZATION_ID", gate), "PLANLOOP_PROVIDER_BINDING_RECONCILIATION_ORGANIZATION_ID"),
+    organizationSlug: CANONICAL_PROVIDER_ORGANIZATION_SLUG,
+    production: metadata,
+  };
+}
+
 function loadBootstrapOauthConfig(env: NodeJS.ProcessEnv, platformBootstrap: PlatformBootstrapConfig | null): BootstrapOauthConfig | null {
   if (env.PLANLOOP_BOOTSTRAP_OIDC_TRANSPORT_ENABLED !== "true") return null;
   const gate = "PLANLOOP_BOOTSTRAP_OIDC_TRANSPORT_ENABLED";
@@ -233,6 +281,7 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): CloudRu
   }
 
   const platformBootstrap = loadPlatformBootstrapConfig(env);
+  const providerBindingReconciliation = loadProviderBindingReconciliationConfig(env);
   return {
     nodeEnv,
     databaseUrl,
@@ -246,6 +295,7 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): CloudRu
     ownerSubjectRebind: loadOwnerSubjectRebindConfig(env),
     ownerSubjectReadback: loadOwnerSubjectReadbackConfig(env),
     platformBootstrap,
+    providerBindingReconciliation,
     bootstrapOauth: loadBootstrapOauthConfig(env, platformBootstrap),
     managedTransportBootstrap: loadManagedTransportBootstrapConfig(env),
   };

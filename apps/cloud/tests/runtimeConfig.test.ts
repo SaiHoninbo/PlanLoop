@@ -52,6 +52,46 @@ describe("cloud runtime configuration", () => {
     expect(config.managedTransportBootstrap).not.toHaveProperty("cloudflare.apiToken");
   });
 
+  it("keeps provider reconciliation disabled by default and validates its bounded target config", () => {
+    expect(loadRuntimeConfig({ NODE_ENV: "test" }).providerBindingReconciliation).toBeNull();
+    const config = loadRuntimeConfig({
+      NODE_ENV: "test",
+      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_ENABLED: "true",
+      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_OPERATION_ID: "00000000-0000-4000-8000-000000000001",
+      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_OPERATOR_KEY_SHA256: "a".repeat(64),
+      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_ORGANIZATION_ID: "00000000-0000-4000-8000-000000000002",
+      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_PROVIDER_ID: "00000000-0000-4000-8000-000000000003",
+      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_ISSUER: "https://tenant.cloudflareaccess.com/cdn-cgi/access/sso/oidc/client",
+      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_AUDIENCE: "planloop-desktop",
+      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_JWKS_URI: "https://tenant.cloudflareaccess.com/cdn-cgi/access/sso/oidc/client/keys",
+      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_AUTHORIZATION_ENDPOINT: "https://tenant.cloudflareaccess.com/cdn-cgi/access/sso/oidc/client/authorize",
+      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_TOKEN_ENDPOINT: "https://tenant.cloudflareaccess.com/cdn-cgi/access/sso/oidc/client/token",
+      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_OAUTH_CLIENT_ID: "client",
+      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_OAUTH_SCOPES: "openid,profile,email",
+    });
+    expect(config.providerBindingReconciliation).toMatchObject({
+      enabled: true,
+      organizationSlug: "foodiebro",
+      organizationId: "00000000-0000-4000-8000-000000000002",
+      production: { id: "00000000-0000-4000-8000-000000000003", canonicalAudience: "planloop-desktop" },
+    });
+    expect(() => loadRuntimeConfig({
+      NODE_ENV: "test",
+      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_ENABLED: "true",
+      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_OPERATION_ID: "00000000-0000-4000-8000-000000000001",
+      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_OPERATOR_KEY_SHA256: "a".repeat(64),
+      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_ORGANIZATION_ID: "00000000-0000-4000-8000-000000000002",
+      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_PROVIDER_ID: "00000000-0000-4000-8000-000000000003",
+      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_ISSUER: "https://idp.example/client",
+      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_AUDIENCE: "planloop-desktop",
+      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_JWKS_URI: "https://idp.example/client/keys",
+      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_AUTHORIZATION_ENDPOINT: "https://idp.example/client/authorize",
+      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_TOKEN_ENDPOINT: "https://idp.example/client/token",
+      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_OAUTH_CLIENT_ID: "client",
+      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_OAUTH_SCOPES: "openid",
+    })).toThrowError("Cloudflare Access issuer");
+  });
+
   it("fails closed when managed transport is enabled without Cloudflare deployment configuration", () => {
     const base = {
       NODE_ENV: "test",

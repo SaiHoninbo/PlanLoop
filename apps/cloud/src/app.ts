@@ -21,6 +21,7 @@ import { executeOwnerSubjectReadback, executeOwnerSubjectRebind, type OwnerSubje
 import { readWriterLeaseCustody, recoverOrphanedWriter, releaseWriterLease, type WriterLeaseCustodyStore } from "./writerLeaseRecoveryService.js";
 import { admitPlatformBootstrap, type PlatformBootstrapRuntime } from "./platformBootstrapService.js";
 import { completeBootstrapOauth, startBootstrapOauth, type BootstrapOauthRuntime } from "./bootstrapOauthService.js";
+import { executeProviderBindingReconciliation, providerReconciliationIdentityFromValidated, type ProviderBindingReconciliationOperatorIdentity, type ProviderBindingReconciliationRuntime } from "./providerBindingReconciliationService.js";
 import {
   bindRepository,
   closeControlSession,
@@ -254,6 +255,7 @@ export interface MembershipRecoveryRequest {
   membershipId: string;
 }
 const ownerSubjectRebindSchema = z.object({ operationId: uuid }).strict();
+const providerBindingReconciliationSchema = z.object({ operationId: uuid }).strict();
 const platformBootstrapSchema = z.object({ operationId: uuid, organizationSlug: z.string().trim().regex(/^[a-z0-9][a-z0-9-]{0,62}[a-z0-9]$/), organizationDisplayName: z.string().trim().min(1).max(256), workspaceSlug: z.string().trim().regex(/^[a-z0-9][a-z0-9-]{0,62}[a-z0-9]$/), workspaceDisplayName: z.string().trim().min(1).max(256) }).strict();
 const bootstrapOauthStartSchema = platformBootstrapSchema;
 const bootstrapOauthCallbackSchema = z.object({ code: z.string().trim().min(1).max(8_192).optional(), state: z.string().trim().min(1).max(1_024).optional(), error: z.string().trim().min(1).max(256).optional(), error_description: z.string().trim().max(1_024).optional() }).strict();
@@ -335,6 +337,11 @@ export interface CloudAppDependencies {
   repoLocalAuthorityPrisma?: PrismaClient;
   ownerSubjectRebind?: OwnerSubjectRebindRuntime;
   ownerSubjectReadback?: OwnerSubjectReadbackRuntime;
+  providerBindingReconciliation?: ProviderBindingReconciliationRuntime;
+  /** Optional first-provider operator verifier; does not consult provider rows. */
+  providerBindingReconciliationOperator?: (
+    request: { headers: { authorization?: unknown } },
+  ) => Promise<ProviderBindingReconciliationOperatorIdentity>;
   platformBootstrap?: PlatformBootstrapRuntime;
   bootstrapOauth?: BootstrapOauthRuntime;
   resolveMembership(identity: ValidatedCloudIdentity, workspaceId: string): Promise<{ membershipActive: boolean; role: string; membershipId?: string | null; userId?: string | null }>;
@@ -453,6 +460,26 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
         return reply.send(result);
       } catch (error) {
         const domain = asCloudError(error, "OWNER_SUBJECT_READBACK_REJECTED", 403);
+        return reply.code(domain.httpStatus).send({ error: domain.code });
+      }
+    });
+  }
+
+  if (dependencies.providerBindingReconciliation) {
+    app.post("/v1/operator/provider-binding-reconcile", async (request, reply) => {
+      try {
+        const body = providerBindingReconciliationSchema.parse(request.body);
+        const identity = dependencies.providerBindingReconciliationOperator
+          ? await dependencies.providerBindingReconciliationOperator(request)
+          : providerReconciliationIdentityFromValidated(await validateHumanBearer(request, dependencies));
+        const result = await executeProviderBindingReconciliation(dependencies.providerBindingReconciliation!, {
+          operationId: body.operationId,
+          operatorKey: operatorKey(request),
+          identity,
+        });
+        return reply.code(result.disposition === "CREATED" ? 201 : 200).send(result);
+      } catch (error) {
+        const domain = asCloudError(error, "PROVIDER_RECONCILIATION_REJECTED", 403);
         return reply.code(domain.httpStatus).send({ error: domain.code });
       }
     });
