@@ -3,6 +3,7 @@ import type { PlatformBootstrapConfig } from "./platformBootstrapService.js";
 import type { BootstrapOauthConfig } from "./bootstrapOauthService.js";
 import type { ProviderBindingReconciliationConfig } from "./providerBindingReconciliationService.js";
 import type { FirstPartyHumanAuthConfig } from "./firstPartyHumanAuthService.js";
+import type { EmailOtpConfig } from "./emailOtpHumanAuthService.js";
 import { canonicalProviderReconciliationMetadata, CANONICAL_PROVIDER_ORGANIZATION_SLUG } from "./providerBindingReconciliationService.js";
 import { isManagedTransportBootstrapHostname, MANAGED_TRANSPORT_BOOTSTRAP_DEFAULT_TTL_SECONDS, MANAGED_TRANSPORT_BOOTSTRAP_MAX_TTL_SECONDS } from "./managedTransportBootstrapService.js";
 import { canonicalAudience, normalizeIssuer } from "@planloop/shared-contracts";
@@ -222,6 +223,9 @@ function loadFirstPartyHumanAuthConfig(
   if (Buffer.byteLength(signingSecret, "utf8") < 32) throw new Error("PLANLOOP_FIRST_PARTY_HUMAN_AUTH_SIGNING_SECRET_V1 must contain at least 256 bits");
   const ttlSeconds = boundedInteger(env.PLANLOOP_FIRST_PARTY_HUMAN_AUTH_TTL_SECONDS, 900, "PLANLOOP_FIRST_PARTY_HUMAN_AUTH_TTL_SECONDS");
   if (ttlSeconds > 3_600) throw new Error("PLANLOOP_FIRST_PARTY_HUMAN_AUTH_TTL_SECONDS must be at most 3600");
+  const emailOtp = env.PLANLOOP_FIRST_PARTY_HUMAN_AUTH_EMAIL_OTP_ENABLED === "true"
+    ? loadEmailOtpConfig(env)
+    : undefined;
   return {
     enabled: true,
     issuer,
@@ -231,7 +235,34 @@ function loadFirstPartyHumanAuthConfig(
     signingSecret,
     ttlSeconds,
     upstream: providerBindingReconciliation.production,
+    emailOtp,
   };
+}
+
+function loadEmailOtpConfig(env: NodeJS.ProcessEnv): EmailOtpConfig {
+  const gate = "PLANLOOP_FIRST_PARTY_HUMAN_AUTH_EMAIL_OTP_ENABLED";
+  const fromAddress = requiredEnv(env, "PLANLOOP_FIRST_PARTY_HUMAN_AUTH_EMAIL_FROM", gate).trim().toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/u.test(fromAddress)) throw new Error("PLANLOOP_FIRST_PARTY_HUMAN_AUTH_EMAIL_FROM must be a valid email address");
+  const endpoint = requiredEnv(env, "PLANLOOP_FIRST_PARTY_HUMAN_AUTH_EMAIL_PROVIDER_ENDPOINT", gate);
+  let providerEndpoint: string;
+  try {
+    const url = new URL(endpoint);
+    if (url.protocol !== "https:" || url.username || url.password || url.hash) throw new Error("unsafe endpoint");
+    providerEndpoint = url.toString();
+  } catch {
+    throw new Error("PLANLOOP_FIRST_PARTY_HUMAN_AUTH_EMAIL_PROVIDER_ENDPOINT must be a safe HTTPS URL");
+  }
+  const providerToken = requiredEnv(env, "PLANLOOP_FIRST_PARTY_HUMAN_AUTH_EMAIL_PROVIDER_TOKEN", gate);
+  if (Buffer.byteLength(providerToken, "utf8") < 32) throw new Error("PLANLOOP_FIRST_PARTY_HUMAN_AUTH_EMAIL_PROVIDER_TOKEN must contain at least 256 bits");
+  const challengeTtlSeconds = boundedInteger(env.PLANLOOP_FIRST_PARTY_HUMAN_AUTH_EMAIL_CHALLENGE_TTL_SECONDS, 600, "PLANLOOP_FIRST_PARTY_HUMAN_AUTH_EMAIL_CHALLENGE_TTL_SECONDS");
+  if (challengeTtlSeconds > 900) throw new Error("PLANLOOP_FIRST_PARTY_HUMAN_AUTH_EMAIL_CHALLENGE_TTL_SECONDS exceeds 15 minutes");
+  const authorizationCodeTtlSeconds = boundedInteger(env.PLANLOOP_FIRST_PARTY_HUMAN_AUTH_EMAIL_AUTHORIZATION_CODE_TTL_SECONDS, 120, "PLANLOOP_FIRST_PARTY_HUMAN_AUTH_EMAIL_AUTHORIZATION_CODE_TTL_SECONDS");
+  if (authorizationCodeTtlSeconds > 300) throw new Error("PLANLOOP_FIRST_PARTY_HUMAN_AUTH_EMAIL_AUTHORIZATION_CODE_TTL_SECONDS exceeds 5 minutes");
+  const maxAttempts = boundedInteger(env.PLANLOOP_FIRST_PARTY_HUMAN_AUTH_EMAIL_MAX_ATTEMPTS, 5, "PLANLOOP_FIRST_PARTY_HUMAN_AUTH_EMAIL_MAX_ATTEMPTS");
+  if (maxAttempts > 10) throw new Error("PLANLOOP_FIRST_PARTY_HUMAN_AUTH_EMAIL_MAX_ATTEMPTS exceeds 10");
+  const resendCooldownSeconds = boundedInteger(env.PLANLOOP_FIRST_PARTY_HUMAN_AUTH_EMAIL_RESEND_COOLDOWN_SECONDS, 30, "PLANLOOP_FIRST_PARTY_HUMAN_AUTH_EMAIL_RESEND_COOLDOWN_SECONDS");
+  if (resendCooldownSeconds > 300) throw new Error("PLANLOOP_FIRST_PARTY_HUMAN_AUTH_EMAIL_RESEND_COOLDOWN_SECONDS exceeds 5 minutes");
+  return { enabled: true, fromAddress, providerEndpoint, providerToken, challengeTtlSeconds, authorizationCodeTtlSeconds, maxAttempts, resendCooldownSeconds };
 }
 
 function loadBootstrapOauthConfig(env: NodeJS.ProcessEnv, platformBootstrap: PlatformBootstrapConfig | null): BootstrapOauthConfig | null {

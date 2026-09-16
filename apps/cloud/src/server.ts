@@ -32,6 +32,8 @@ import { createSubjectHashProductionWiring, type SubjectHashProductionWiring } f
 import { PrismaSubjectHashRehashActorAuthority, PrismaSubjectHashRehashClaimAuthorizer, PrismaSubjectHashSecretRotationControl } from "./subjectHashProductionAuthority.js";
 import { PrismaWriterLeaseCustodyStore } from "./writerLeaseRecoveryService.js";
 import type { FirstPartyHumanAuthRuntime } from "./firstPartyHumanAuthService.js";
+import { PrismaHumanAuthPersistence } from "./stores/prismaHumanAuthPersistence.js";
+import { UnconfiguredEmailOtpSender, type EmailOtpSender } from "./emailOtpHumanAuthService.js";
 
 /**
  * Resolve the port supplied by the deployment runtime.
@@ -64,6 +66,8 @@ export interface ProductionServerOptions {
   managedTransportReplayStore?: ManagedTransportBootstrapReplayStore;
   /** Required when a custom provider is injected while managed transport is enabled. */
   onDeviceRevokedTransport?: (input: DeviceRevokedTransportInput) => Promise<void>;
+  /** Approved deployment-owned mail adapter. No external provider is guessed. */
+  emailOtpSender?: EmailOtpSender;
 }
 
 export interface ManagedTransportProductionWiring {
@@ -164,7 +168,11 @@ export async function createProductionServer(
     }
     : undefined;
   const firstPartyHumanAuth: FirstPartyHumanAuthRuntime | undefined = config.firstPartyHumanAuth
-    ? { config: config.firstPartyHumanAuth, upstreamStore: configuredProviderReconciliationOperatorStore!, upstreamValidation: { fetchImpl: fetch } }
+    ? { config: config.firstPartyHumanAuth, upstreamStore: configuredProviderReconciliationOperatorStore!, upstreamValidation: { fetchImpl: fetch }, emailOtpRuntime: config.firstPartyHumanAuth.emailOtp ? {
+      config: config.firstPartyHumanAuth as any,
+      persistence: new PrismaHumanAuthPersistence(prisma),
+      sender: options.emailOtpSender ?? new UnconfiguredEmailOtpSender(),
+    } : undefined }
     : undefined;
   const bootstrapOauth: BootstrapOauthRuntime | undefined = config.bootstrapOauth && platformBootstrap ? { config: config.bootstrapOauth, prisma, platformBootstrap } : undefined;
   // Runtime configuration describes the public transport contract while the

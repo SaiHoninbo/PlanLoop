@@ -21,5 +21,7 @@ export * from "./vcltService.js";
 export * from "./engineeringIntentService.js";
 export * from "./pluginHumanBearerExchangeService.js";
 export * from "./firstPartyHumanAuthService.js";
+export * from "./emailOtpHumanAuthService.js";
 export * from "./managedTransportBootstrapService.js";
 export * from "./cloudflareManagedTransportProvider.js";
+export * from "./stores/prismaHumanAuthPersistence.js";

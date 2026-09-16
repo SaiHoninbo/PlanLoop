@@ -1,0 +1,363 @@
+import { createHash, createHmac, randomInt, randomUUID } from "node:crypto";
+import { EncryptJWT, jwtDecrypt } from "jose";
+import { CloudDomainError } from "./errors.js";
+import type {
+  FirstPartyHumanAuthConfig,
+  FirstPartyHumanAuthProviderMetadata,
+  HumanAuthorizationRequest,
+  HumanTokenRequest,
+  HumanTokenResponse,
+} from "./firstPartyHumanAuthService.js";
+
+export const PLANLOOP_EMAIL_OTP_TRANSACTION_KIND = "planloop-human-email-otp-transaction" as const;
+
+export interface HumanIdentityBindingRecord {
+  id: string;
+  organizationId: string;
+  userId: string;
+  emailNormalized: string;
+  subjectHashIssuer: string;
+  subjectHashSubject: string;
+  providerBindingId: string;
+  status: "ACTIVE" | "REVOKED";
+  verifiedAt: Date | null;
+}
+
+export interface HumanAuthChallengeRecord {
+  id: string;
+  organizationId: string;
+  identityBindingId: string;
+  emailNormalized: string;
+  transactionHash: string;
+  otpHash: string;
+  codeChallenge: string;
+  redirectUri: string;
+  clientId: string;
+  stateHash: string;
+  expiresAt: Date;
+  attemptCount: number;
+  maxAttempts: number;
+  consumedAt: Date | null;
+  authorizationCodeHash: string | null;
+  authorizationCodeExpiresAt: Date | null;
+  authorizationCodeConsumedAt: Date | null;
+  createdAt: Date;
+}
+
+export interface HumanAuthPersistence {
+  findIdentityBindingsByEmail(emailNormalized: string): Promise<readonly HumanIdentityBindingRecord[]>;
+  createChallenge(input: {
+    id: string;
+    organizationId: string;
+    identityBindingId: string;
+    emailNormalized: string;
+    transactionHash: string;
+    otpHash: string;
+    codeChallenge: string;
+    redirectUri: string;
+    clientId: string;
+    stateHash: string;
+    expiresAt: Date;
+    maxAttempts: number;
+    createdAt: Date;
+  }): Promise<HumanAuthChallengeRecord>;
+  findChallenge(id: string): Promise<HumanAuthChallengeRecord | null>;
+  findChallengeByAuthorizationCode(authorizationCodeHash: string): Promise<HumanAuthChallengeRecord | null>;
+  findLatestChallengeForEmail(emailNormalized: string): Promise<HumanAuthChallengeRecord | null>;
+  recordChallengeAttempt(id: string, attemptCount: number, consumedAt: Date | null): Promise<void>;
+  issueAuthorizationCode(input: { challengeId: string; authorizationCodeHash: string; authorizationCodeExpiresAt: Date }): Promise<void>;
+  consumeAuthorizationCode(id: string, now: Date): Promise<boolean>;
+  recordAudit?(input: { organizationId: string; action: string; resourceId: string; metadata: Record<string, unknown> }): Promise<void>;
+}
+
+export interface EmailOtpSender {
+  send(input: { to: string; otp: string; expiresAt: Date }): Promise<void>;
+}
+
+export interface EmailOtpConfig {
+  enabled: true;
+  fromAddress: string;
+  providerEndpoint: string;
+  providerToken: string;
+  challengeTtlSeconds: number;
+  authorizationCodeTtlSeconds: number;
+  maxAttempts: number;
+  resendCooldownSeconds: number;
+}
+
+/** Deterministic test custody; production uses PrismaHumanAuthPersistence. */
+export class InMemoryHumanAuthPersistence implements HumanAuthPersistence {
+  readonly identities: HumanIdentityBindingRecord[] = [];
+  readonly challenges = new Map<string, HumanAuthChallengeRecord>();
+  readonly audits: Array<{ organizationId: string; action: string; resourceId: string; metadata: Record<string, unknown> }> = [];
+
+  async findIdentityBindingsByEmail(emailNormalized: string): Promise<readonly HumanIdentityBindingRecord[]> {
+    return this.identities.filter(item => item.emailNormalized === emailNormalized);
+  }
+
+  async createChallenge(input: Parameters<HumanAuthPersistence["createChallenge"]>[0]): Promise<HumanAuthChallengeRecord> {
+    const record: HumanAuthChallengeRecord = { ...input, attemptCount: 0, consumedAt: null, authorizationCodeHash: null, authorizationCodeExpiresAt: null, authorizationCodeConsumedAt: null };
+    this.challenges.set(record.id, record);
+    return record;
+  }
+
+  async findChallenge(id: string): Promise<HumanAuthChallengeRecord | null> { return this.challenges.get(id) ?? null; }
+  async findChallengeByAuthorizationCode(authorizationCodeHash: string): Promise<HumanAuthChallengeRecord | null> {
+    return [...this.challenges.values()].find(item => item.authorizationCodeHash === authorizationCodeHash) ?? null;
+  }
+  async findLatestChallengeForEmail(emailNormalized: string): Promise<HumanAuthChallengeRecord | null> {
+    return [...this.challenges.values()].filter(item => item.emailNormalized === emailNormalized).sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())[0] ?? null;
+  }
+  async recordChallengeAttempt(id: string, attemptCount: number, consumedAt: Date | null): Promise<void> {
+    const record = this.challenges.get(id);
+    if (record) { record.attemptCount = attemptCount; record.consumedAt = consumedAt; }
+  }
+  async issueAuthorizationCode(input: { challengeId: string; authorizationCodeHash: string; authorizationCodeExpiresAt: Date }): Promise<void> {
+    const record = this.challenges.get(input.challengeId);
+    if (record) { record.authorizationCodeHash = input.authorizationCodeHash; record.authorizationCodeExpiresAt = input.authorizationCodeExpiresAt; }
+  }
+  async consumeAuthorizationCode(id: string, now: Date): Promise<boolean> {
+    const record = this.challenges.get(id);
+    if (!record || record.authorizationCodeConsumedAt || !record.authorizationCodeExpiresAt || record.authorizationCodeExpiresAt <= now) return false;
+    record.authorizationCodeConsumedAt = now;
+    return true;
+  }
+  async recordAudit(input: { organizationId: string; action: string; resourceId: string; metadata: Record<string, unknown> }): Promise<void> { this.audits.push(input); }
+}
+
+export class MemoryEmailOtpSender implements EmailOtpSender {
+  readonly deliveries: Array<{ to: string; otp: string; expiresAt: Date }> = [];
+  async send(input: { to: string; otp: string; expiresAt: Date }): Promise<void> { this.deliveries.push(input); }
+}
+
+/** Production deployments must inject an approved mail-provider adapter. The
+ * core auth module intentionally does not guess an external provider or send
+ * credentials to an unproven endpoint. */
+export class UnconfiguredEmailOtpSender implements EmailOtpSender {
+  async send(): Promise<void> {
+    throw new CloudDomainError("HUMAN_AUTH_EMAIL_DELIVERY_NOT_CONFIGURED", "an approved email delivery adapter is not configured", 503);
+  }
+}
+
+export interface EmailOtpRuntime {
+  config: FirstPartyHumanAuthConfig & { emailOtp: EmailOtpConfig };
+  persistence: HumanAuthPersistence;
+  sender: EmailOtpSender;
+  now?: () => number;
+}
+
+interface EmailOtpTransactionClaims {
+  typ: typeof PLANLOOP_EMAIL_OTP_TRANSACTION_KIND;
+  client_id: string;
+  redirect_uri: string;
+  code_challenge: string;
+  state: string;
+  organization_id: string;
+}
+
+function nowMs(runtime: EmailOtpRuntime): number {
+  return runtime.now?.() ?? Date.now();
+}
+
+function key(runtime: EmailOtpRuntime): Uint8Array {
+  return createHash("sha256")
+    .update("planloop-human-email-otp-transaction-v1\u0000", "utf8")
+    .update(runtime.config.signingSecret, "utf8")
+    .digest();
+}
+
+function hash(value: string): string {
+  return createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+function otpHash(runtime: EmailOtpRuntime, challengeId: string, emailNormalized: string, otp: string): string {
+  return createHmac("sha256", runtime.config.signingSecret)
+    .update(`${challengeId}\u0000${emailNormalized}\u0000${otp}`, "utf8")
+    .digest("hex");
+}
+
+function normalizeEmail(value: unknown): string {
+  if (typeof value !== "string") throw new CloudDomainError("HUMAN_AUTH_EMAIL_INVALID", "email is invalid", 400);
+  const normalized = value.trim().toLowerCase();
+  if (normalized.length < 3 || normalized.length > 320 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/u.test(normalized)) {
+    throw new CloudDomainError("HUMAN_AUTH_EMAIL_INVALID", "email is invalid", 400);
+  }
+  return normalized;
+}
+
+function assertRequest(request: HumanAuthorizationRequest, expectedAudience: string): void {
+  if (request.responseType !== "code" || request.clientId !== "planloop-desktop" || request.redirectUri !== "com.planloop.desktop://oauth/callback" || request.codeChallengeMethod !== "S256") {
+    throw new CloudDomainError("HUMAN_AUTH_REQUEST_INVALID", "the first-party OAuth contract is invalid", 400);
+  }
+  if (request.audience !== undefined && request.audience !== expectedAudience) {
+    throw new CloudDomainError("HUMAN_AUTH_REQUEST_INVALID", "the first-party OAuth audience is invalid", 400);
+  }
+  if (!request.scope.split(/\s+/u).includes("openid")) throw new CloudDomainError("HUMAN_AUTH_REQUEST_INVALID", "openid scope is required", 400);
+  if (!request.state || request.state.length > 2_048 || !request.codeChallenge || !/^[A-Za-z0-9_-]+$/u.test(request.codeChallenge)) {
+    throw new CloudDomainError("HUMAN_AUTH_REQUEST_INVALID", "OAuth state or PKCE challenge is invalid", 400);
+  }
+}
+
+async function decryptTransaction(runtime: EmailOtpRuntime, transaction: string): Promise<EmailOtpTransactionClaims> {
+  try {
+    const result = await jwtDecrypt(transaction, key(runtime), {
+      keyManagementAlgorithms: ["dir"],
+      contentEncryptionAlgorithms: ["A256GCM"],
+      issuer: runtime.config.issuer,
+      audience: runtime.config.audience,
+      currentDate: new Date(nowMs(runtime)),
+    });
+    const claims = result.payload as Partial<EmailOtpTransactionClaims>;
+    if (claims.typ !== PLANLOOP_EMAIL_OTP_TRANSACTION_KIND || typeof claims.client_id !== "string" || typeof claims.redirect_uri !== "string" || typeof claims.code_challenge !== "string" || typeof claims.state !== "string" || claims.organization_id !== runtime.config.organizationId) throw new Error("invalid transaction");
+    return claims as EmailOtpTransactionClaims;
+  } catch {
+    throw new CloudDomainError("HUMAN_AUTH_STATE_INVALID", "first-party OAuth state is invalid or expired", 401);
+  }
+}
+
+function escapeHtml(value: string): string {
+  return value.replace(/[&<>"']/gu, character => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" })[character] ?? character);
+}
+
+function page(title: string, body: string): string {
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(title)}</title></head><body><main><h1>${escapeHtml(title)}</h1>${body}</main></body></html>`;
+}
+
+export async function beginEmailOtpAuthorization(runtime: EmailOtpRuntime, request: HumanAuthorizationRequest): Promise<{ transaction: string; html: string }> {
+  if (!runtime.config.emailOtp.enabled) throw new CloudDomainError("HUMAN_AUTH_DISABLED", "first-party human authentication is disabled", 404);
+  assertRequest(request, runtime.config.audience);
+  const now = nowMs(runtime);
+  const transaction = await new EncryptJWT({
+    typ: PLANLOOP_EMAIL_OTP_TRANSACTION_KIND,
+    client_id: request.clientId,
+    redirect_uri: request.redirectUri,
+    code_challenge: request.codeChallenge,
+    state: request.state,
+    organization_id: runtime.config.organizationId,
+  } satisfies EmailOtpTransactionClaims)
+    .setProtectedHeader({ alg: "dir", enc: "A256GCM", typ: "JWT" })
+    .setIssuer(runtime.config.issuer)
+    .setAudience(runtime.config.audience)
+    .setSubject(request.state)
+    .setJti(randomUUID())
+    .setIssuedAt(Math.floor(now / 1_000))
+    .setExpirationTime(Math.floor(now / 1_000) + runtime.config.ttlSeconds)
+    .encrypt(key(runtime));
+  const escaped = escapeHtml(transaction);
+  return {
+    transaction,
+    html: page("Sign in to PlanLoop", `<p>Use your approved PlanLoop email address.</p><form method="post" action="/v1/auth/human/otp/request"><input type="hidden" name="transaction" value="${escaped}"><label>Email <input name="email" type="email" autocomplete="email" required maxlength="320"></label><button type="submit">Send verification code</button></form>`),
+  };
+}
+
+export async function requestEmailOtp(runtime: EmailOtpRuntime, input: { transaction: string; email: string }): Promise<string> {
+  const transaction = await decryptTransaction(runtime, input.transaction);
+  const emailNormalized = normalizeEmail(input.email);
+  const bindings = await runtime.persistence.findIdentityBindingsByEmail(emailNormalized);
+  if (bindings.length !== 1) {
+    throw new CloudDomainError(bindings.length === 0 ? "HUMAN_AUTH_IDENTITY_NOT_PROVISIONED" : "HUMAN_AUTH_IDENTITY_AMBIGUOUS", "this email is not authorized for PlanLoop", 403);
+  }
+  const identity = bindings[0]!;
+  if (identity.status !== "ACTIVE" || identity.organizationId !== runtime.config.organizationId || !identity.providerBindingId) {
+    throw new CloudDomainError("HUMAN_AUTH_IDENTITY_NOT_AUTHORIZED", "this email is not authorized for PlanLoop", 403);
+  }
+  const now = new Date(nowMs(runtime));
+  const recent = await runtime.persistence.findLatestChallengeForEmail(emailNormalized);
+  if (recent && !recent.consumedAt && now.getTime() - recent.createdAt.getTime() < runtime.config.emailOtp.resendCooldownSeconds * 1_000) {
+    throw new CloudDomainError("HUMAN_AUTH_OTP_RATE_LIMITED", "a verification code was recently requested", 429);
+  }
+  const challengeId = randomUUID();
+  const otp = String(randomInt(0, 1_000_000)).padStart(6, "0");
+  const expiresAt = new Date(now.getTime() + runtime.config.emailOtp.challengeTtlSeconds * 1_000);
+  await runtime.persistence.createChallenge({
+    id: challengeId,
+    organizationId: identity.organizationId,
+    identityBindingId: identity.id,
+    emailNormalized,
+    transactionHash: hash(input.transaction),
+    otpHash: otpHash(runtime, challengeId, emailNormalized, otp),
+    codeChallenge: transaction.code_challenge,
+    redirectUri: transaction.redirect_uri,
+    clientId: transaction.client_id,
+    stateHash: hash(transaction.state),
+    expiresAt,
+    maxAttempts: runtime.config.emailOtp.maxAttempts,
+    createdAt: now,
+  });
+  try {
+    await runtime.sender.send({ to: emailNormalized, otp, expiresAt });
+  } catch {
+    throw new CloudDomainError("HUMAN_AUTH_EMAIL_DELIVERY_FAILED", "verification email could not be sent", 503);
+  }
+  await runtime.persistence.recordAudit?.({ organizationId: identity.organizationId, action: "HUMAN_AUTH_OTP_ISSUED", resourceId: challengeId, metadata: { emailHash: hash(emailNormalized), expiresAt: expiresAt.toISOString() } });
+  const escapedTransaction = escapeHtml(input.transaction);
+  return page("Verify your PlanLoop email", `<p>A verification code was sent to the approved address.</p><form method="post" action="/v1/auth/human/otp/verify"><input type="hidden" name="transaction" value="${escapedTransaction}"><input type="hidden" name="challenge_id" value="${escapeHtml(challengeId)}"><label>Code <input name="otp" inputmode="numeric" pattern="[0-9]{6}" minlength="6" maxlength="6" required autocomplete="one-time-code"></label><button type="submit">Verify</button></form>`);
+}
+
+export async function verifyEmailOtp(runtime: EmailOtpRuntime, input: { transaction: string; challengeId: string; otp: string }): Promise<{ redirectUrl: string }> {
+  const transaction = await decryptTransaction(runtime, input.transaction);
+  const challenge = await runtime.persistence.findChallenge(input.challengeId);
+  const now = new Date(nowMs(runtime));
+  if (!challenge || challenge.transactionHash !== hash(input.transaction) || challenge.consumedAt || challenge.expiresAt.getTime() <= now.getTime()) {
+    throw new CloudDomainError("HUMAN_AUTH_OTP_INVALID", "verification code is invalid or expired", 401);
+  }
+  if (!/^\d{6}$/u.test(input.otp)) throw new CloudDomainError("HUMAN_AUTH_OTP_INVALID", "verification code is invalid or expired", 401);
+  const expected = otpHash(runtime, challenge.id, challenge.emailNormalized, input.otp);
+  if (expected !== challenge.otpHash) {
+    const attempts = challenge.attemptCount + 1;
+    await runtime.persistence.recordChallengeAttempt(challenge.id, attempts, attempts >= challenge.maxAttempts ? now : null);
+    throw new CloudDomainError("HUMAN_AUTH_OTP_INVALID", "verification code is invalid or expired", 401);
+  }
+  await runtime.persistence.recordChallengeAttempt(challenge.id, challenge.attemptCount, now);
+  const authorizationCode = randomUUID().replace(/-/gu, "") + randomUUID().replace(/-/gu, "");
+  await runtime.persistence.issueAuthorizationCode({
+    challengeId: challenge.id,
+    authorizationCodeHash: hash(authorizationCode),
+    authorizationCodeExpiresAt: new Date(now.getTime() + runtime.config.emailOtp.authorizationCodeTtlSeconds * 1_000),
+  });
+  await runtime.persistence.recordAudit?.({ organizationId: challenge.organizationId, action: "HUMAN_AUTH_OTP_VERIFIED", resourceId: challenge.id, metadata: { authorizationCodeIssued: true } });
+  const redirect = new URL(transaction.redirect_uri);
+  redirect.searchParams.set("code", authorizationCode);
+  redirect.searchParams.set("state", transaction.state);
+  return { redirectUrl: redirect.toString() };
+}
+
+function assertTokenRequest(request: HumanTokenRequest): void {
+  if (request.grantType !== "authorization_code" || request.clientId !== "planloop-desktop" || request.redirectUri !== "com.planloop.desktop://oauth/callback") throw new CloudDomainError("HUMAN_AUTH_TOKEN_REQUEST_INVALID", "the first-party token contract is invalid", 400);
+  if (!request.code || request.code.length > 4_096 || !request.codeVerifier || request.codeVerifier.length > 512 || !request.state) throw new CloudDomainError("HUMAN_AUTH_TOKEN_REQUEST_INVALID", "the first-party token request is invalid", 400);
+}
+
+function assertPkce(verifier: string, challenge: string): void {
+  const actual = createHash("sha256").update(verifier, "ascii").digest("base64url");
+  if (actual !== challenge) throw new CloudDomainError("HUMAN_AUTH_PKCE_INVALID", "first-party OAuth PKCE binding is invalid", 401);
+}
+
+export async function completeEmailOtpHumanToken(runtime: EmailOtpRuntime, request: HumanTokenRequest, issueBearer: (identity: HumanIdentityBindingRecord) => Promise<HumanTokenResponse>): Promise<HumanTokenResponse> {
+  assertTokenRequest(request);
+  const now = new Date(nowMs(runtime));
+  const challenge = await runtime.persistence.findChallengeByAuthorizationCode?.(hash(request.code));
+  if (!challenge || !challenge.authorizationCodeExpiresAt || challenge.authorizationCodeExpiresAt.getTime() <= now.getTime() || challenge.authorizationCodeConsumedAt || challenge.stateHash !== hash(request.state)) {
+    throw new CloudDomainError("HUMAN_AUTH_CODE_INVALID", "authorization code is invalid, expired, or already used", 401);
+  }
+  assertPkce(request.codeVerifier, challenge.codeChallenge);
+  const consumed = await runtime.persistence.consumeAuthorizationCode(challenge.id, now);
+  if (!consumed) throw new CloudDomainError("HUMAN_AUTH_CODE_REPLAYED", "authorization code is invalid, expired, or already used", 401);
+  const bindings = await runtime.persistence.findIdentityBindingsByEmail(challenge.emailNormalized);
+  if (bindings.length !== 1 || bindings[0]!.id !== challenge.identityBindingId || bindings[0]!.status !== "ACTIVE" || bindings[0]!.organizationId !== runtime.config.organizationId) {
+    throw new CloudDomainError("HUMAN_AUTH_IDENTITY_NOT_AUTHORIZED", "identity binding is not authorized", 401);
+  }
+  await runtime.persistence.recordAudit?.({ organizationId: challenge.organizationId, action: "HUMAN_AUTH_TOKEN_ISSUED", resourceId: challenge.id, metadata: { authorizationCodeConsumed: true } });
+  return issueBearer(bindings[0]!);
+}
+
+export function emailOtpProviderMetadata(baseURL: URL, audience = "planloop-desktop"): FirstPartyHumanAuthProviderMetadata {
+  const origin = new URL(baseURL.toString());
+  return {
+    authorizationEndpoint: new URL("/v1/auth/human/authorize", origin).toString(),
+    tokenEndpoint: new URL("/v1/auth/human/token", origin).toString(),
+    clientId: "planloop-desktop",
+    audience,
+    redirectUri: "com.planloop.desktop://oauth/callback",
+    scopes: ["openid"],
+  };
+}

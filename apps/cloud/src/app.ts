@@ -41,7 +41,8 @@ import { appendEngineeringIntentRevision, createEngineeringIntent, linkEngineeri
 import { readAuthoritativeEngineeringWorkStatus } from "./engineeringWorkStatusService.js";
 import { issueManagedTransportBootstrap, type ManagedTransportBootstrapRuntime } from "./managedTransportBootstrapService.js";
 import { assertApprovedPluginIssuer } from "./pluginHumanBearerExchangeService.js";
-import { completeFirstPartyHumanToken, startFirstPartyHumanAuthorization, validatePlanLoopHumanBearer, PLANLOOP_HUMAN_AUTH_CLIENT_ID, PLANLOOP_HUMAN_AUTH_REDIRECT_URI, type FirstPartyHumanAuthRuntime, type HumanAuthorizationRequest, type HumanTokenRequest } from "./firstPartyHumanAuthService.js";
+import { completeFirstPartyHumanToken, issuePlanLoopHumanBearerForBinding, startFirstPartyHumanAuthorization, validatePlanLoopHumanBearer, PLANLOOP_HUMAN_AUTH_CLIENT_ID, PLANLOOP_HUMAN_AUTH_REDIRECT_URI, type FirstPartyHumanAuthRuntime, type HumanAuthorizationRequest, type HumanTokenRequest } from "./firstPartyHumanAuthService.js";
+import { beginEmailOtpAuthorization, completeEmailOtpHumanToken, requestEmailOtp, verifyEmailOtp } from "./emailOtpHumanAuthService.js";
 
 const uuid = z.string().uuid();
 const enrollmentSchema = z.object({
@@ -96,6 +97,8 @@ const humanTokenSchema = z.object({
   code_verifier: z.string(),
   state: z.string(),
 }).strict();
+const humanOtpRequestSchema = z.object({ transaction: z.string().min(1).max(12_000), email: z.string().min(3).max(320) }).strict();
+const humanOtpVerifySchema = z.object({ transaction: z.string().min(1).max(12_000), challenge_id: z.string().uuid(), otp: z.string().regex(/^\d{6}$/u) }).strict();
 
 const revokeSchema = z.object({
   reason: z.enum(["ADMIN_REQUEST", "DEVICE_LOST", "DEVICE_REPLACED", "SECURITY_RESPONSE"]).nullable().optional(),
@@ -441,7 +444,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
     try {
       if (!dependencies.firstPartyHumanAuth) throw new CloudDomainError("HUMAN_AUTH_DISABLED", "first-party human authentication is not configured", 404);
       const query = humanAuthorizationQuerySchema.parse(request.query);
-      const result = await startFirstPartyHumanAuthorization(dependencies.firstPartyHumanAuth, {
+      const authorizationRequest = {
         responseType: query.response_type,
         clientId: query.client_id,
         redirectUri: query.redirect_uri,
@@ -450,10 +453,43 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
         state: query.state,
         codeChallenge: query.code_challenge,
         codeChallengeMethod: query.code_challenge_method,
-      } satisfies HumanAuthorizationRequest);
+      } satisfies HumanAuthorizationRequest;
+      if (dependencies.firstPartyHumanAuth.emailOtpRuntime) {
+        const result = await beginEmailOtpAuthorization(dependencies.firstPartyHumanAuth.emailOtpRuntime, authorizationRequest);
+        return reply.type("text/html; charset=utf-8").header("cache-control", "no-store").send(result.html);
+      }
+      const result = await startFirstPartyHumanAuthorization(dependencies.firstPartyHumanAuth, authorizationRequest);
       return reply.redirect(result.authorizationUrl);
     } catch (error) {
       const domain = asCloudError(error, "HUMAN_AUTH_START_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post("/v1/auth/human/otp/request", async (request, reply) => {
+    try {
+      const runtime = dependencies.firstPartyHumanAuth?.emailOtpRuntime;
+      if (!runtime) throw new CloudDomainError("HUMAN_AUTH_DISABLED", "first-party email authentication is not configured", 404);
+      const raw = typeof request.body === "string" ? Object.fromEntries(new URLSearchParams(request.body).entries()) : request.body;
+      const body = humanOtpRequestSchema.parse(raw);
+      const html = await requestEmailOtp(runtime, body);
+      return reply.type("text/html; charset=utf-8").header("cache-control", "no-store").send(html);
+    } catch (error) {
+      const domain = asCloudError(error, "HUMAN_AUTH_OTP_REQUEST_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post("/v1/auth/human/otp/verify", async (request, reply) => {
+    try {
+      const runtime = dependencies.firstPartyHumanAuth?.emailOtpRuntime;
+      if (!runtime) throw new CloudDomainError("HUMAN_AUTH_DISABLED", "first-party email authentication is not configured", 404);
+      const raw = typeof request.body === "string" ? Object.fromEntries(new URLSearchParams(request.body).entries()) : request.body;
+      const body = humanOtpVerifySchema.parse(raw);
+      const result = await verifyEmailOtp(runtime, { transaction: body.transaction, challengeId: body.challenge_id, otp: body.otp });
+      return reply.redirect(result.redirectUrl);
+    } catch (error) {
+      const domain = asCloudError(error, "HUMAN_AUTH_OTP_VERIFY_REJECTED", 401);
       return reply.code(domain.httpStatus).send({ error: domain.code });
     }
   });
@@ -464,6 +500,20 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       if (!dependencies.firstPartyHumanAuth) throw new CloudDomainError("HUMAN_AUTH_DISABLED", "first-party human authentication is not configured", 404);
       const body = typeof request.body === "string" ? Object.fromEntries(new URLSearchParams(request.body).entries()) : request.body;
       const parsed = humanTokenSchema.parse(body);
+      if (dependencies.firstPartyHumanAuth.emailOtpRuntime) {
+        return reply.send(await completeEmailOtpHumanToken(
+          dependencies.firstPartyHumanAuth.emailOtpRuntime,
+          {
+            grantType: parsed.grant_type,
+            clientId: parsed.client_id,
+            code: parsed.code,
+            redirectUri: parsed.redirect_uri,
+            codeVerifier: parsed.code_verifier,
+            state: parsed.state,
+          } satisfies HumanTokenRequest,
+          binding => issuePlanLoopHumanBearerForBinding(dependencies.firstPartyHumanAuth!, binding),
+        ));
+      }
       const result = await completeFirstPartyHumanToken(dependencies.firstPartyHumanAuth, {
         grantType: parsed.grant_type,
         clientId: parsed.client_id,

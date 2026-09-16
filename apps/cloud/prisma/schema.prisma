@@ -89,6 +89,7 @@ model User {
   createdProjectCards ProjectCard[] @relation("ProjectCardCreators")
   engineeringIntents EngineeringIntent[] @relation("EngineeringIntentCreators")
   engineeringIntentRevisions EngineeringIntentRevision[] @relation("EngineeringIntentRevisionActors")
+  humanIdentityBindings HumanIdentityBinding[]
 }
 
 model Organization {
@@ -131,6 +132,59 @@ model Organization {
   engineeringProposalDecisions EngineeringProposalDecision[]
   capabilityPolicies WorkspaceCapabilityPolicy[]
   capabilityPolicyOverrides WorkspaceCapabilityPolicyOverride[]
+  humanIdentityBindings HumanIdentityBinding[]
+  humanAuthChallenges HumanAuthChallenge[]
+}
+
+enum HumanIdentityBindingStatus {
+  ACTIVE
+  REVOKED
+}
+
+model HumanIdentityBinding {
+  id                String                    @id @default(uuid()) @db.Uuid
+  organizationId    String                    @db.Uuid
+  userId            String                    @db.Uuid
+  emailNormalized   String
+  subjectHashIssuer String
+  subjectHashSubject String
+  providerBindingId String                    @db.Uuid
+  status            HumanIdentityBindingStatus @default(ACTIVE)
+  verifiedAt        DateTime?
+  createdAt         DateTime                  @default(now())
+  updatedAt         DateTime                  @updatedAt
+  organization      Organization              @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  user              User                      @relation(fields: [userId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  challenges        HumanAuthChallenge[]
+  @@unique([emailNormalized])
+  @@index([organizationId, status])
+  @@index([subjectHashIssuer, subjectHashSubject])
+}
+
+model HumanAuthChallenge {
+  id                            String                 @id @default(uuid()) @db.Uuid
+  organizationId               String                 @db.Uuid
+  identityBindingId            String                 @db.Uuid
+  emailNormalized              String
+  transactionHash              String
+  otpHash                      String
+  codeChallenge                String
+  redirectUri                  String
+  clientId                     String
+  stateHash                    String
+  expiresAt                    DateTime
+  attemptCount                 Int                    @default(0)
+  maxAttempts                  Int
+  consumedAt                   DateTime?
+  authorizationCodeHash        String?                @unique
+  authorizationCodeExpiresAt   DateTime?
+  authorizationCodeConsumedAt  DateTime?
+  createdAt                    DateTime               @default(now())
+  organization                 Organization           @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  identityBinding              HumanIdentityBinding   @relation(fields: [identityBindingId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  @@index([emailNormalized, expiresAt, consumedAt])
+  @@index([transactionHash])
+  @@index([authorizationCodeExpiresAt, authorizationCodeConsumedAt])
 }
 
 model Workspace {
