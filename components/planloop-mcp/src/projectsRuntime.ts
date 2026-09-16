@@ -15,6 +15,12 @@ export interface ProjectsRuntimeConfig {
   host: string;
   port: number;
   publicOrigin: string;
+  /**
+   * Runtime profile.  The cloud_native profile is the deployable remote MCP
+   * surface; it deliberately has no relationship to the local 8787/8888
+   * lanes used by the legacy filesystem runtime.
+   */
+  profile?: "local" | "cloud_native";
   authMode?: ProjectsAuthMode;
   allowedHosts?: string[];
   cloudClient?: ProjectsCloudClient;
@@ -89,15 +95,22 @@ function parsePublicOrigin(raw: string | undefined, host: string, port: number):
 }
 
 export function parseProjectsRuntimeConfig(argv: string[] = process.argv.slice(2)): ProjectsRuntimeConfig {
-  let host = process.env.PLANLOOP_PROJECTS_HOST?.trim() || DEFAULT_HOST;
-  let port = envInteger("PLANLOOP_PROJECTS_PORT", DEFAULT_PORT, 1, 65_535);
+  let profile: "local" | "cloud_native" = process.env.PLANLOOP_MCP_RUNTIME_PROFILE?.trim() === "cloud_native" ? "cloud_native" : "local";
+  let host = process.env.PLANLOOP_PROJECTS_HOST?.trim() || (profile === "cloud_native" ? process.env.HOST?.trim() || "0.0.0.0" : DEFAULT_HOST);
+  let port = profile === "cloud_native"
+    ? envInteger("PLANLOOP_PROJECTS_PORT", envInteger("PORT", 8080, 1, 65_535), 1, 65_535)
+    : envInteger("PLANLOOP_PROJECTS_PORT", DEFAULT_PORT, 1, 65_535);
   let publicOrigin = process.env.PLANLOOP_PROJECTS_PUBLIC_ORIGIN?.trim();
   const allowedHosts = (process.env.PLANLOOP_PROJECTS_ALLOWED_HOSTS ?? "")
     .split(",").map(value => value.trim()).filter(Boolean);
 
   for (let index = 0; index < argv.length; index += 1) {
     const token = argv[index];
-    if (token === "--host") host = argv[++index] ?? "";
+    if (token === "--cloud-native") {
+      profile = "cloud_native";
+      host = process.env.PLANLOOP_PROJECTS_HOST?.trim() || process.env.HOST?.trim() || "0.0.0.0";
+      if (!process.env.PLANLOOP_PROJECTS_PORT && process.env.PORT) port = envInteger("PORT", 8080, 1, 65_535);
+    } else if (token === "--host") host = argv[++index] ?? "";
     else if (token === "--port") {
       const raw = argv[++index];
       const value = Number(raw);
@@ -109,16 +122,25 @@ export function parseProjectsRuntimeConfig(argv: string[] = process.argv.slice(2
   }
   if (!host) throw new Error("Missing value for --host");
   const loopback = LOOPBACK_HOSTS.includes(host);
-  if (!loopback && !argv.includes("--unsafe-allow-public-bind")) {
+  if (!loopback && profile !== "cloud_native" && !argv.includes("--unsafe-allow-public-bind")) {
     throw new Error("Refusing to bind the Projects runtime publicly without --unsafe-allow-public-bind.");
+  }
+  const authMode = parseAuthMode(process.env.PLANLOOP_PROJECTS_AUTH_MODE);
+  if (profile === "cloud_native" && authMode !== "direct_bearer") {
+    throw new Error("Cloud-native MCP runtime accepts PlanLoop bearer auth only; Cloudflare Access is not a product user-auth path.");
+  }
+  const projectsCloudUrl = parseCloudOrigin(process.env.PLANLOOP_PROJECTS_CLOUD_URL ?? process.env.MCP_PROJECTS_CLOUD_URL ?? (profile === "cloud_native" ? process.env.PLANLOOP_CLOUD_URL : undefined));
+  if (profile === "cloud_native" && !projectsCloudUrl) {
+    throw new Error("Cloud-native MCP runtime requires PLANLOOP_PROJECTS_CLOUD_URL or PLANLOOP_CLOUD_URL.");
   }
   return {
     host,
     port,
     publicOrigin: parsePublicOrigin(publicOrigin, host, port),
-    authMode: parseAuthMode(process.env.PLANLOOP_PROJECTS_AUTH_MODE),
+    profile,
+    authMode,
     allowedHosts,
-    projectsCloudUrl: parseCloudOrigin(process.env.PLANLOOP_PROJECTS_CLOUD_URL ?? process.env.MCP_PROJECTS_CLOUD_URL),
+    projectsCloudUrl,
     projectsCloudTimeoutMs: envInteger("PLANLOOP_PROJECTS_CLOUD_TIMEOUT_MS", 5_000, 100, 30_000),
     oauthIssuer: parseIssuer(process.env.PLANLOOP_PROJECTS_OAUTH_ISSUER),
     oauthScopes: (process.env.PLANLOOP_PROJECTS_OAUTH_SCOPES ?? "openid profile").split(/\s+/u).filter(Boolean),
@@ -193,13 +215,23 @@ async function handleProjectsMcpRequest(req: Request, res: Response, run: () => 
 export function createProjectsApp(config: ProjectsRuntimeConfig, dependencies: ProjectsRuntimeDependencies = {}) {
   const cloudClient = buildProjectsCloudClient(config, dependencies);
   const authMode = config.authMode ?? DEFAULT_AUTH_MODE;
-  const allowedHosts = [...new Set([...LOOPBACK_HOSTS, ...(config.allowedHosts ?? [])])];
+  if (config.profile === "cloud_native" && authMode !== "direct_bearer") {
+    throw new Error("Cloud-native MCP runtime accepts PlanLoop bearer auth only.");
+  }
+  const publicHostname = new URL(config.publicOrigin).hostname;
+  const allowedHosts = [...new Set([...LOOPBACK_HOSTS, publicHostname, ...(config.allowedHosts ?? [])])];
   const app = createMcpExpressApp({ host: config.host, allowedHosts });
   const resourceUri = `${config.publicOrigin}${PROJECTS_RUNTIME_MCP_PATH}`;
   const resourceMetadataUri = `${config.publicOrigin}${PROJECTS_RESOURCE_METADATA_PATH}`;
 
   app.get("/health", (_req: Request, res: Response) => {
-    res.json({ status: "ok", service: "planloop-projects", endpoint: PROJECTS_RUNTIME_MCP_PATH, toolCount: 5 });
+    res.json({
+      status: "ok",
+      service: config.profile === "cloud_native" ? "planloop-cloud-native-mcp" : "planloop-projects",
+      endpoint: PROJECTS_RUNTIME_MCP_PATH,
+      toolCount: 5,
+      ...(config.profile === "cloud_native" ? { profile: "cloud_native" } : {}),
+    });
   });
 
   const protectedResourceMetadata = (req: Request, res: Response) => {
