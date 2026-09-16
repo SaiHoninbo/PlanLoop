@@ -14,6 +14,23 @@ import { projectEngineeringContextMatrix, type EngineeringContextContinuationObs
 import { projectEngineeringGoalStateDelivery } from "../semantic/engineeringGoalStateDeliveryProjection.js";
 import { PM_INTERACTIVE_SURFACE_URI } from "../apps/pmInteractiveSurface.js";
 
+function materialGateObservation(
+  readback: AuthoritativeGoalRepoBindingReadback | null | undefined,
+  bootstrap?: EngineeringIntentBootstrapContext,
+) {
+  if (readback?.goal.planloopDisposition === "BLOCKED_MATERIAL") return { status: "BLOCKED" as const, authoritative: true as const };
+  // A request-correlated, Cloud-authoritative PM bootstrap explicitly carries
+  // the unresolved material-decision list.  An empty validated list is a
+  // positive NONE attestation; a non-empty list is a material gate.
+  const materialDecisions = bootstrap?.unresolved?.materialDecisions;
+  if (bootstrap?.provenance?.intent === "CLOUD_AUTHORITATIVE" && Array.isArray(materialDecisions)) {
+    return materialDecisions.length > 0
+      ? { status: "BLOCKED" as const, authoritative: true as const }
+      : { status: "NONE" as const, authoritative: true as const };
+  }
+  return undefined;
+}
+
 const emptyInputSchema = z.object({
   repository_alias: z.string().optional(),
 }).strict();
@@ -407,7 +424,9 @@ export function registerPlanloopSemanticTools(server: McpServer, context: Policy
               provenance: "COMPOSED",
             },
           });
-          const delivery = projectEngineeringGoalStateDelivery(matrix);
+          const delivery = projectEngineeringGoalStateDelivery(matrix, {
+            materialGate: materialGateObservation(correlatedReadback, context.authoritativePmBootstrap),
+          });
           const bounded = boundedData(provider, { engineering_context_matrix: matrix, engineering_goal_state_delivery: delivery });
           const boundedProjection = bounded.data as { engineering_context_matrix?: unknown; engineering_goal_state_delivery?: unknown } | null;
           engineeringContextMatrix = boundedProjection?.engineering_context_matrix ?? null;
@@ -452,7 +471,9 @@ export function registerPlanloopSemanticTools(server: McpServer, context: Policy
         return {
           ...(await provider.context()),
           engineering_context_matrix: matrix,
-          engineering_goal_state_delivery: projectEngineeringGoalStateDelivery(matrix),
+          engineering_goal_state_delivery: projectEngineeringGoalStateDelivery(matrix, {
+            materialGate: materialGateObservation(context.authoritativeGoalReadback),
+          }),
         };
       });
     },

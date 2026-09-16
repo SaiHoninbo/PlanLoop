@@ -174,6 +174,8 @@ test("PM surface HTML is self-contained and uses safe text rendering", () => {
   assert.match(PM_INTERACTIVE_SURFACE_HTML, /Repo Selector/);
   assert.match(PM_INTERACTIVE_SURFACE_HTML, /Goal Selector/);
   assert.match(PM_INTERACTIVE_SURFACE_HTML, /Current State Card/);
+  assert.match(PM_INTERACTIVE_SURFACE_HTML, /Goal Progress Dashboard/);
+  assert.match(PM_INTERACTIVE_SURFACE_HTML, /criteriaProgress/);
   assert.match(PM_INTERACTIVE_SURFACE_HTML, /Verified Capability Lead Time/);
   assert.match(PM_INTERACTIVE_SURFACE_HTML, /Evidence Drawer/);
   assert.match(PM_INTERACTIVE_SURFACE_HTML, /PM Review Card/);
@@ -225,9 +227,9 @@ test("inline UI projection renders bounded runs and evidence while redacting pat
     replaceChildren(...children: FakeNode[]): void { this.children = children; }
     append(...children: FakeNode[]): void { this.children.push(...children); }
   }
-  const ids = ["notice", "repo-choice", "repo-status", "goal-state", "goal-status", "state-list", "vclt-list", "evidence-list", "review-list", "run-choice"];
+  const ids = ["notice", "repo-choice", "repo-status", "goal-state", "goal-status", "state-list", "progress-status-badge", "progress-percent", "progress-count", "progress-meter-fill", "progress-local", "progress-live", "progress-delivery", "progress-checkpoint", "progress-next-path", "progress-material-gate", "progress-git-custody", "progress-verifier", "progress-runtime", "progress-verified-gates", "progress-status", "vclt-list", "evidence-list", "review-list", "run-choice"];
   const nodes = Object.fromEntries(ids.map(id => [id, new FakeNode()])) as Record<string, FakeNode>;
-  const buttons = ["repositories", "goal", "state", "runs", "evidence", "run", "review"].map(action => new FakeNode({ "data-action": action }));
+  const buttons = ["repositories", "context", "goal", "state", "runs", "evidence", "run", "review"].map(action => new FakeNode({ "data-action": action }));
   const messages: Array<Record<string, unknown>> = [];
   const parent = { postMessage(message: Record<string, unknown>): void { messages.push(message); } };
   const listeners: Record<string, (event: { source: unknown; data: unknown }) => void> = {};
@@ -248,6 +250,32 @@ test("inline UI projection renders bounded runs and evidence while redacting pat
   send({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { repositories: [{ repository_alias: "planloop", display_name: "PlanLoop", status: "ACTIVE" }] } } });
   assert.match(nodes["repo-choice"].children[0]?.textContent ?? "", /PlanLoop — planloop — ACTIVE/);
   assert.equal(nodes["repo-choice"].value, "planloop");
+  send({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { name: "planloop_context_get", structuredContent: { data: { engineering_goal_state_delivery: {
+    kind: "planloop.engineering-goal-state-delivery",
+    criteriaProgress: {
+      status: "IN_PROGRESS", completed: 1, total: 2, percent: 50,
+      stages: {
+        LOCAL: { status: "PASS", completed: 1, total: 1, percent: 100 },
+        LIVE: { status: "IN_PROGRESS", completed: 0, total: 1, percent: 0 },
+        DELIVERY: { status: "N/A", completed: null, total: null, percent: null },
+      },
+    },
+    currentCheckpoint: "EXECUTION",
+    nextExecutionPath: "CONTINUE_ALLOWED",
+    materialGate: "NOT_PROVEN",
+    gitCustody: "NOT_PROVEN",
+    verifierState: "PROVEN",
+    runtimeReadiness: "NOT_PROVEN",
+    verifiedGateCount: null,
+  } } } } });
+  assert.equal(nodes["progress-status-badge"].textContent, "IN_PROGRESS");
+  assert.equal(nodes["progress-percent"].textContent, "50%");
+  assert.equal(nodes["progress-count"].textContent, "1/2 applicable criteria");
+  assert.match(nodes["progress-local"].textContent, /PASS · 100% · 1\/1/);
+  assert.match(nodes["progress-live"].textContent, /IN_PROGRESS · 0% · 0\/1/);
+  assert.match(nodes["progress-delivery"].textContent, /N\/A · percent withheld/);
+  assert.equal(nodes["progress-material-gate"].textContent, "NOT_PROVEN");
+  assert.equal(nodes["progress-checkpoint"].textContent, "EXECUTION");
   buttons.find(button => button.getAttribute("data-action") === "goal")?.dispatch("click");
   assert.equal(JSON.stringify(messages.at(-1)?.params), JSON.stringify({ name: "planloop_goal_state_get", arguments: { repository_alias: "planloop" } }));
   send({ jsonrpc: "2.0", method: "ui/notifications/tool-input", params: { name: "planloop_goal_state_get" } });
