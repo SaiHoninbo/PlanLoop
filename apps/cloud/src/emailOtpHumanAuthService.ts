@@ -151,6 +151,9 @@ export class InMemoryHumanAuthPersistence implements HumanAuthPersistence {
     if (this.identities.some(item => item.userId === input.userId && item.status === "ACTIVE")) {
       throw new CloudDomainError("HUMAN_AUTH_IDENTITY_CONFLICT", "the target user already has an active external identity binding", 409);
     }
+    if (this.identities.some(item => item.emailNormalized === input.emailNormalized && item.status === "ACTIVE")) {
+      throw new CloudDomainError("HUMAN_AUTH_IDENTITY_CONFLICT", "email is already bound to an external identity", 409);
+    }
     const existing = this.nativePrincipals.filter(item => item.emailNormalized === input.emailNormalized && item.organizationId === input.organizationId);
     if (existing.some(item => item.userId !== input.userId)) throw new CloudDomainError("HUMAN_AUTH_IDENTITY_CONFLICT", "email is already bound to another native user", 409);
     const candidate = this.nativePrincipals.find(item => item.userId === input.userId && item.membershipId === input.membershipId && item.organizationId === input.organizationId);

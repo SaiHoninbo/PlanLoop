@@ -130,6 +130,10 @@ export class PrismaHumanAuthPersistence implements HumanAuthPersistence {
       if (externalBindings.length > 0) {
         throw new CloudDomainError("HUMAN_AUTH_IDENTITY_CONFLICT", "the target user already has an active external identity binding", 409);
       }
+      const emailExternalBinding = await tx.humanIdentityBinding.findFirst({ where: { emailNormalized: input.emailNormalized, status: "ACTIVE" }, select: { id: true, userId: true } });
+      if (emailExternalBinding) {
+        throw new CloudDomainError("HUMAN_AUTH_IDENTITY_CONFLICT", "email is already bound to an external identity", 409);
+      }
       const conflicting = await tx.user.findFirst({ where: { emailNormalized: input.emailNormalized, NOT: { id: user.id } }, select: { id: true } });
       if (conflicting) throw new CloudDomainError("HUMAN_AUTH_IDENTITY_CONFLICT", "email is already bound to another user", 409);
       if (user.passwordCredential?.active) throw new CloudDomainError("HUMAN_AUTH_CREDENTIAL_CONFLICT", "the target user already has an active password credential", 409);

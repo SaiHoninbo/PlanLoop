@@ -213,4 +213,40 @@ describe("PlanLoop password-primary human auth", () => {
       rawOperatorKey: "wrong-key",
     })).rejects.toMatchObject({ code: "OPERATOR_KEY_INVALID" });
   });
+
+  it("fails native activation closed when the email belongs to an external identity", async () => {
+    const { runtime } = await makeRuntime();
+    runtime.persistence.identities.push({
+      id: "33333333-3333-4333-8333-333333333333",
+      organizationId,
+      userId: "66666666-6666-4666-8666-666666666666",
+      providerBindingId: providerId,
+      emailNormalized: "it@foodiebro.tech",
+      subject: "external-subject",
+      status: "ACTIVE",
+    });
+    await expect(activateNativeAccount(runtime, {
+      organizationId,
+      userId,
+      membershipId: "55555555-5555-4555-8555-555555555555",
+      email: "it@foodiebro.tech",
+    }, {
+      config: {
+        enabled: true,
+        operationId: "77777777-7777-4777-8777-777777777777",
+        operatorKeySha256: createHash("sha256").update("operator-key").digest("hex"),
+        organizationId,
+        organizationSlug: "foodiebro",
+        production: activationOperatorProduction,
+      },
+      identity: {
+        subject: "trusted-operator",
+        normalizedIssuer: activationOperatorProduction.normalizedIssuer,
+        organizationId,
+        providerBindingId: null,
+        authoritySource: "CONFIGURED_TRUST_ROOT",
+      },
+      rawOperatorKey: "operator-key",
+    })).rejects.toMatchObject({ code: "HUMAN_AUTH_IDENTITY_CONFLICT" });
+  });
 });
