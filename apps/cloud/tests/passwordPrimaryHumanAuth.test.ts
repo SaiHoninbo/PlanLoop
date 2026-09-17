@@ -183,6 +183,70 @@ describe("PlanLoop password-primary human auth", () => {
     expect(runtime.persistence.audits.map(item => item.action)).toContain("HUMAN_AUTH_NATIVE_IDENTITY_BOUND");
   });
 
+  it("replays the fixed activation operation without issuing a second challenge", async () => {
+    const { runtime } = await makeRuntime();
+    runtime.passwordAuth = { config: { enabled: true, maxAttempts: 3, lockSeconds: 900 }, store: new InMemoryPasswordCredentialLifecycleStore() };
+    const config = {
+      enabled: true as const,
+      operationId: "77777777-7777-4777-8777-777777777777",
+      operatorKeySha256: createHash("sha256").update("operator-key").digest("hex"),
+      organizationId,
+      organizationSlug: "foodiebro" as const,
+      production: activationOperatorProduction,
+    };
+    const identity = {
+      subject: "trusted-operator",
+      normalizedIssuer: activationOperatorProduction.normalizedIssuer,
+      organizationId,
+      providerBindingId: null,
+      authoritySource: "CONFIGURED_TRUST_ROOT" as const,
+    };
+    const [first, replay] = await Promise.all([
+      activateCanonicalNativeAccount(runtime, { config, identity, rawOperatorKey: "operator-key" }),
+      activateCanonicalNativeAccount(runtime, { config, identity, rawOperatorKey: "operator-key" }),
+    ]);
+    expect(replay.challengeId).toBe(first.challengeId);
+    expect((runtime.sender as MemoryEmailOtpSender).deliveries).toHaveLength(1);
+    const persistence = runtime.persistence as InMemoryHumanAuthPersistence;
+    expect(persistence.audits.filter(item => item.action === "HUMAN_AUTH_NATIVE_IDENTITY_BOUND")).toHaveLength(1);
+  });
+
+  it("fails closed when a fixed-operation audit replay is inconsistent", async () => {
+    const { runtime } = await makeRuntime();
+    const persistence = runtime.persistence as InMemoryHumanAuthPersistence;
+    persistence.audits.push({
+      organizationId,
+      action: "HUMAN_AUTH_NATIVE_IDENTITY_BOUND",
+      resourceId: userId,
+      metadata: {
+        operationId: "77777777-7777-4777-8777-777777777777",
+        targetUserId: userId,
+        targetMembershipId: "55555555-5555-4555-8555-555555555555",
+        targetEmail: "other@example.com",
+        activationChallengeId: "66666666-6666-4666-8666-666666666666",
+        result: "ACTIVATION_CODE_SENT",
+      },
+    });
+    await expect(activateCanonicalNativeAccount(runtime, {
+      config: {
+        enabled: true,
+        operationId: "77777777-7777-4777-8777-777777777777",
+        operatorKeySha256: createHash("sha256").update("operator-key").digest("hex"),
+        organizationId,
+        organizationSlug: "foodiebro",
+        production: activationOperatorProduction,
+      },
+      identity: {
+        subject: "trusted-operator",
+        normalizedIssuer: activationOperatorProduction.normalizedIssuer,
+        organizationId,
+        providerBindingId: null,
+        authoritySource: "CONFIGURED_TRUST_ROOT",
+      },
+      rawOperatorKey: "operator-key",
+    })).rejects.toMatchObject({ code: "HUMAN_AUTH_ACTIVATION_REPLAY_INVALID" });
+  });
+
   it("fails native activation closed when the operator key or explicit target conflicts", async () => {
     const { runtime } = await makeRuntime();
     await expect(activateCanonicalNativeAccount(runtime, {

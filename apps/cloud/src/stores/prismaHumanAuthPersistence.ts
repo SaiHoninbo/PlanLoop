@@ -249,6 +249,20 @@ export class PrismaHumanAuthPersistence implements HumanAuthPersistence {
     return Boolean(row);
   }
 
+  async findNativeActivationAudit(input: { organizationId: string; operationId: string }): Promise<{ resourceId: string | null; metadata: Record<string, unknown> } | null> {
+    const row = await (this.prisma as Db).auditEvent.findFirst({
+      where: {
+        organizationId: input.organizationId,
+        action: "HUMAN_AUTH_NATIVE_IDENTITY_BOUND",
+        metadata: { path: ["operationId"], equals: input.operationId },
+      },
+      orderBy: { createdAt: "desc" },
+      select: { resourceId: true, metadata: true },
+    });
+    if (!row || !row.metadata || typeof row.metadata !== "object" || Array.isArray(row.metadata)) return null;
+    return { resourceId: row.resourceId ?? null, metadata: row.metadata as Record<string, unknown> };
+  }
+
   async recordAudit(input: { organizationId: string; action: string; resourceId: string; metadata: Record<string, unknown> }): Promise<void> {
     await (this.prisma as Db).auditEvent.create({ data: { organizationId: input.organizationId, action: input.action, resourceType: "HumanAuthChallenge", resourceId: input.resourceId, metadata: input.metadata as any } });
   }

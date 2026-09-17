@@ -13,11 +13,11 @@ import {
 } from "./emailOtpHumanAuthService.js";
 
 /**
- * The activation capability is intentionally application-owned and internal.
- * It is not registered as an HTTP route: a trusted operator/one-shot command
- * invokes this function with the existing two-factor operator custody. A
- * separate trusted invocation consumes the emailed OTP and the user-chosen
- * password; no public provisioning endpoint is introduced.
+ * The activation capability is application-owned and control-plane only.  The
+ * fixed operator transport (when enabled) invokes this function with the
+ * existing two-factor custody; it never accepts a caller-selected target or
+ * arbitrary command. A separate trusted invocation consumes the emailed OTP
+ * and the user-chosen password.
  */
 export interface NativeAccountActivationInput {
   organizationId: string;
@@ -32,12 +32,59 @@ export interface NativeAccountActivationResult {
   principal: NativeHumanPrincipalRecord;
 }
 
+/** Serialize the one fixed operation within a running application instance.
+ * Durable audit replay handles later invocations; this in-process fence closes
+ * the check-then-act window for concurrent calls on the same instance. */
+const activationOperationLocks = new Map<string, Promise<void>>();
+
+async function withActivationOperationLock<T>(key: string, operation: () => Promise<T>): Promise<T> {
+  const previous = activationOperationLocks.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>(resolve => { release = resolve; });
+  activationOperationLocks.set(key, current);
+  await previous;
+  try {
+    return await operation();
+  } finally {
+    release();
+    if (activationOperationLocks.get(key) === current) activationOperationLocks.delete(key);
+  }
+}
+
+function replayPrincipal(
+  metadata: Record<string, unknown>,
+  target: NativeActivationTargetRecord,
+  operationId: string,
+): NativeAccountActivationResult | null {
+  if (
+    metadata.operationId !== operationId
+    || metadata.targetEmail !== CANONICAL_NATIVE_ACCOUNT_EMAIL
+    || metadata.result !== "ACTIVATION_CODE_SENT"
+    || metadata.targetUserId !== target.userId
+    || metadata.targetMembershipId !== target.membershipId
+    || typeof metadata.activationChallengeId !== "string"
+  ) return null;
+  return {
+    status: "ACTIVATION_CODE_SENT",
+    challengeId: metadata.activationChallengeId,
+    principal: {
+      userId: target.userId,
+      membershipId: target.membershipId,
+      organizationId: target.organizationId,
+      emailNormalized: CANONICAL_NATIVE_ACCOUNT_EMAIL,
+      subject: `planloop-native-user:${target.userId}`,
+      userActive: target.userActive,
+      membershipActive: target.membershipActive,
+    },
+  };
+}
+
 /** The first native account is a fixed control-plane target, not a generic
  * account-provisioning surface. Keep this policy in the application boundary
  * so callers cannot widen it through environment variables or argv. */
 export const CANONICAL_NATIVE_ACCOUNT_EMAIL = "it@foodiebro.tech" as const;
 
-function assertNativeActivationOperator(
+export function assertNativeActivationOperator(
   operator: {
     config: ProviderBindingReconciliationConfig;
     identity: ProviderBindingReconciliationOperatorIdentity;
@@ -112,7 +159,7 @@ async function activateNativeAccountForResolvedTarget(
 /** Resolve the one approved production target from the authoritative store.
  * The command boundary must not accept arbitrary user, membership, or email
  * identifiers. Ambiguity and absence fail closed before any mutation. */
-export async function activateCanonicalNativeAccount(
+async function activateCanonicalNativeAccountOnce(
   runtime: EmailOtpRuntime,
   operator: {
     config: ProviderBindingReconciliationConfig;
@@ -123,6 +170,8 @@ export async function activateCanonicalNativeAccount(
   if (!runtime.persistence.findNativeActivationCandidates && !runtime.persistence.findNativePrincipalsByEmail) {
     throw new CloudDomainError("HUMAN_AUTH_NATIVE_UNAVAILABLE", "canonical native target resolver is not configured", 503);
   }
+  assertNativeActivationOperator(operator);
+  assertProviderReconciliationOperatorKey(operator.config, operator.rawOperatorKey);
   const candidates: readonly NativeActivationTargetRecord[] = runtime.persistence.findNativeActivationCandidates
     ? await runtime.persistence.findNativeActivationCandidates(CANONICAL_NATIVE_ACCOUNT_EMAIL, runtime.config.organizationId)
     : (await runtime.persistence.findNativePrincipalsByEmail?.(CANONICAL_NATIVE_ACCOUNT_EMAIL, runtime.config.organizationId) ?? []).map(item => ({ ...item }));
@@ -136,10 +185,28 @@ export async function activateCanonicalNativeAccount(
   if (!target || target.emailNormalized !== CANONICAL_NATIVE_ACCOUNT_EMAIL || target.organizationId !== runtime.config.organizationId || !target.userActive || !target.membershipActive) {
     throw new CloudDomainError("HUMAN_AUTH_ACTIVATION_TARGET_INVALID", "canonical native activation target is not active", 409);
   }
+  const prior = await runtime.persistence.findNativeActivationAudit?.({ organizationId: runtime.config.organizationId, operationId: operator.config.operationId });
+  if (prior) {
+    const replay = replayPrincipal(prior.metadata, target, operator.config.operationId);
+    if (!replay) throw new CloudDomainError("HUMAN_AUTH_ACTIVATION_REPLAY_INVALID", "fixed activation replay evidence is inconsistent", 409);
+    return replay;
+  }
   return activateNativeAccountForResolvedTarget(runtime, {
     organizationId: runtime.config.organizationId,
     userId: target.userId,
     membershipId: target.membershipId,
     email: CANONICAL_NATIVE_ACCOUNT_EMAIL,
   }, operator);
+}
+
+export function activateCanonicalNativeAccount(
+  runtime: EmailOtpRuntime,
+  operator: {
+    config: ProviderBindingReconciliationConfig;
+    identity: ProviderBindingReconciliationOperatorIdentity;
+    rawOperatorKey: string;
+  },
+): Promise<NativeAccountActivationResult> {
+  const key = `${operator.config.organizationId}:${operator.config.operationId}`;
+  return withActivationOperationLock(key, () => activateCanonicalNativeAccountOnce(runtime, operator));
 }

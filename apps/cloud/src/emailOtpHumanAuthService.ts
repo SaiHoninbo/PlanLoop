@@ -112,6 +112,13 @@ export interface HumanAuthPersistence {
   issueAuthorizationCode(input: { challengeId: string; authorizationCodeHash: string; authorizationCodeExpiresAt: Date }): Promise<void>;
   consumeAuthorizationCode(id: string, now: Date): Promise<boolean>;
   isProviderBindingActive(id: string, organizationId: string): Promise<boolean>;
+  /** Read the durable result of the one fixed native activation operation.
+   * Implementations must match the exact operation id and action; callers
+   * still re-authenticate both operator factors before using this readback. */
+  findNativeActivationAudit?(input: { organizationId: string; operationId: string }): Promise<{
+    resourceId: string | null;
+    metadata: Record<string, unknown>;
+  } | null>;
   recordAudit?(input: { organizationId: string; action: string; resourceId: string; metadata: Record<string, unknown> }): Promise<void>;
 }
 
@@ -229,6 +236,11 @@ export class InMemoryHumanAuthPersistence implements HumanAuthPersistence {
   async isProviderBindingActive(id: string, organizationId: string): Promise<boolean> {
     const provider = this.providerBindings.get(id);
     return provider?.organizationId === organizationId && provider.enabled === true;
+  }
+
+  async findNativeActivationAudit(input: { organizationId: string; operationId: string }): Promise<{ resourceId: string | null; metadata: Record<string, unknown> } | null> {
+    const audit = [...this.audits].reverse().find(item => item.organizationId === input.organizationId && item.action === "HUMAN_AUTH_NATIVE_IDENTITY_BOUND" && item.metadata.operationId === input.operationId);
+    return audit ? { resourceId: audit.resourceId, metadata: { ...audit.metadata } } : null;
   }
   async recordAudit(input: { organizationId: string; action: string; resourceId: string; metadata: Record<string, unknown> }): Promise<void> { this.audits.push(input); }
 }

@@ -11,6 +11,9 @@ function required(name: string): string {
 
 async function main(): Promise<void> {
   const mode = process.argv[2];
+  if (process.argv.length !== 3 || (mode !== "bind" && mode !== "complete")) {
+    throw new Error("usage: nativeAccountActivationCommand.js bind|complete");
+  }
   const server = await createProductionServer();
   try {
     const runtime = server.firstPartyHumanAuth?.emailOtpRuntime;
@@ -20,6 +23,9 @@ async function main(): Promise<void> {
       const config = server.providerBindingReconciliation?.config;
       const operator = server.providerBindingReconciliationOperator;
       if (!config || !operator) throw new Error("native activation operator custody is not configured on this trusted execution surface");
+      if (!runtime.persistence.findNativeActivationAudit || !runtime.persistence.recordAudit) {
+        throw new Error("native activation durable audit/idempotency is not configured on this trusted execution surface");
+      }
       const bearer = required("PLANLOOP_NATIVE_ACTIVATION_OPERATOR_BEARER");
       const rawOperatorKey = required("PLANLOOP_NATIVE_ACTIVATION_OPERATOR_KEY");
       const identity = await operator({ headers: { authorization: `Bearer ${bearer}` } });
