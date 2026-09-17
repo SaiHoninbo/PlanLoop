@@ -56,6 +56,35 @@ export interface PasswordAuthRuntime {
   store: PasswordCredentialStore;
 }
 
+/** Verify a primary password factor for an already-resolved PlanLoop user.
+ * Identity lookup and authorization-code issuance remain owned by the human
+ * auth broker; this helper only applies the bounded credential policy. */
+export async function authenticatePlanLoopPassword(
+  runtime: PasswordAuthRuntime,
+  input: { userId: string; password: string; now?: number },
+): Promise<PasswordCredentialRecord> {
+  const userId = assertUserId(input.userId);
+  const password = validatePasswordInput(input.password);
+  const now = input.now ?? Date.now();
+  const credential = await runtime.store.findByUserId(userId);
+  const locked = credential?.lockedUntil !== null && credential?.lockedUntil !== undefined && credential.lockedUntil > now;
+  const valid = Boolean(credential?.active && !locked && await verifyPlanLoopPassword(password, credential.passwordHash));
+  if (!credential || !valid) {
+    let failureLocked = false;
+    if (credential?.active && !locked) {
+      const failed = await runtime.store.recordFailure({
+        userId,
+        now,
+        maxAttempts: passwordAuthMaxAttempts(runtime.config),
+        lockSeconds: passwordAuthLockSeconds(runtime.config),
+      });
+      failureLocked = failed.lockedUntil !== null && failed.lockedUntil !== undefined && failed.lockedUntil > now;
+    }
+    throw new CloudDomainError(locked || failureLocked ? "PASSWORD_AUTH_LOCKED" : "PASSWORD_AUTH_INVALID", "email or password was not accepted", 401);
+  }
+  return runtime.store.recordSuccessfulLogin({ userId, now });
+}
+
 export interface PasswordCredentialLifecycleRuntime {
   config: PasswordAuthConfig;
   store: PasswordCredentialLifecycleStore;

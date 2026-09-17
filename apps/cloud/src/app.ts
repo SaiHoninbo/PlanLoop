@@ -42,7 +42,7 @@ import { readAuthoritativeEngineeringWorkStatus } from "./engineeringWorkStatusS
 import { issueManagedTransportBootstrap, type ManagedTransportBootstrapRuntime } from "./managedTransportBootstrapService.js";
 import { assertApprovedPluginIssuer } from "./pluginHumanBearerExchangeService.js";
 import { completeFirstPartyHumanToken, issuePlanLoopHumanBearerForBinding, startFirstPartyHumanAuthorization, validatePlanLoopHumanBearer, PLANLOOP_HUMAN_AUTH_CLIENT_ID, PLANLOOP_HUMAN_AUTH_REDIRECT_URI, type FirstPartyHumanAuthRuntime, type HumanAuthorizationRequest, type HumanTokenRequest } from "./firstPartyHumanAuthService.js";
-import { beginEmailOtpAuthorization, completeEmailOtpHumanToken, requestEmailOtp, verifyEmailOtp } from "./emailOtpHumanAuthService.js";
+import { beginEmailOtpAuthorization, beginPasswordAuthorization, completeEmailOtpHumanToken, requestEmailOtp, verifyEmailOtp, verifyEmailPassword } from "./emailOtpHumanAuthService.js";
 
 const uuid = z.string().uuid();
 const enrollmentSchema = z.object({
@@ -99,6 +99,7 @@ const humanTokenSchema = z.object({
 }).strict();
 const humanOtpRequestSchema = z.object({ transaction: z.string().min(1).max(12_000), email: z.string().min(3).max(320) }).strict();
 const humanOtpVerifySchema = z.object({ transaction: z.string().min(1).max(12_000), challenge_id: z.string().uuid(), otp: z.string().regex(/^\d{6}$/u) }).strict();
+const humanPasswordVerifySchema = z.object({ transaction: z.string().min(1).max(12_000), email: z.string().min(3).max(320), password: z.string().min(1).max(512) }).strict();
 
 const revokeSchema = z.object({
   reason: z.enum(["ADMIN_REQUEST", "DEVICE_LOST", "DEVICE_REPLACED", "SECURITY_RESPONSE"]).nullable().optional(),
@@ -455,7 +456,9 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
         codeChallengeMethod: query.code_challenge_method,
       } satisfies HumanAuthorizationRequest;
       if (dependencies.firstPartyHumanAuth.emailOtpRuntime) {
-        const result = await beginEmailOtpAuthorization(dependencies.firstPartyHumanAuth.emailOtpRuntime, authorizationRequest);
+        const result = dependencies.firstPartyHumanAuth.emailOtpRuntime.passwordAuth
+          ? await beginPasswordAuthorization(dependencies.firstPartyHumanAuth.emailOtpRuntime, authorizationRequest)
+          : await beginEmailOtpAuthorization(dependencies.firstPartyHumanAuth.emailOtpRuntime, authorizationRequest);
         return reply.type("text/html; charset=utf-8").header("cache-control", "no-store").send(result.html);
       }
       const result = await startFirstPartyHumanAuthorization(dependencies.firstPartyHumanAuth, authorizationRequest);
@@ -490,6 +493,20 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       return reply.redirect(result.redirectUrl);
     } catch (error) {
       const domain = asCloudError(error, "HUMAN_AUTH_OTP_VERIFY_REJECTED", 401);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post("/v1/auth/human/password/verify", async (request, reply) => {
+    try {
+      const runtime = dependencies.firstPartyHumanAuth?.emailOtpRuntime;
+      if (!runtime?.passwordAuth) throw new CloudDomainError("PASSWORD_AUTH_DISABLED", "password authentication is not configured", 404);
+      const raw = typeof request.body === "string" ? Object.fromEntries(new URLSearchParams(request.body).entries()) : request.body;
+      const body = humanPasswordVerifySchema.parse(raw);
+      const result = await verifyEmailPassword(runtime, body);
+      return reply.redirect(result.redirectUrl);
+    } catch (error) {
+      const domain = asCloudError(error, "PASSWORD_AUTH_REJECTED", 401);
       return reply.code(domain.httpStatus).send({ error: domain.code });
     }
   });

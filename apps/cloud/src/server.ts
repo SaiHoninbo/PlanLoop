@@ -34,6 +34,7 @@ import { PrismaWriterLeaseCustodyStore } from "./writerLeaseRecoveryService.js";
 import type { FirstPartyHumanAuthRuntime } from "./firstPartyHumanAuthService.js";
 import { PrismaHumanAuthPersistence } from "./stores/prismaHumanAuthPersistence.js";
 import { UnconfiguredEmailOtpSender, ZeaburEmailOtpSender, type EmailOtpSender } from "./emailOtpHumanAuthService.js";
+import { PrismaPasswordCredentialStore } from "./stores/prismaPasswordCredentialStore.js";
 
 /**
  * Resolve the port supplied by the deployment runtime.
@@ -167,10 +168,12 @@ export async function createProductionServer(
       };
     }
     : undefined;
+  const passwordCredentialStore = config.passwordAuth ? new PrismaPasswordCredentialStore(prisma) : undefined;
   const firstPartyHumanAuth: FirstPartyHumanAuthRuntime | undefined = config.firstPartyHumanAuth
     ? { config: config.firstPartyHumanAuth, upstreamStore: configuredProviderReconciliationOperatorStore!, upstreamValidation: { fetchImpl: fetch }, emailOtpRuntime: config.firstPartyHumanAuth.emailOtp ? {
       config: config.firstPartyHumanAuth as any,
       persistence: new PrismaHumanAuthPersistence(prisma),
+      passwordAuth: config.passwordAuth && passwordCredentialStore ? { config: config.passwordAuth, store: passwordCredentialStore } : undefined,
       sender: options.emailOtpSender ?? (
         config.firstPartyHumanAuth.emailOtp
           ? new ZeaburEmailOtpSender(config.firstPartyHumanAuth.emailOtp)

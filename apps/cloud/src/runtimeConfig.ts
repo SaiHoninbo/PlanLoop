@@ -4,6 +4,7 @@ import type { BootstrapOauthConfig } from "./bootstrapOauthService.js";
 import type { ProviderBindingReconciliationConfig } from "./providerBindingReconciliationService.js";
 import type { FirstPartyHumanAuthConfig } from "./firstPartyHumanAuthService.js";
 import type { EmailOtpConfig } from "./emailOtpHumanAuthService.js";
+import type { PasswordAuthConfig } from "./passwordAuthService.js";
 import { canonicalProviderReconciliationMetadata, CANONICAL_PROVIDER_ORGANIZATION_SLUG } from "./providerBindingReconciliationService.js";
 import { isManagedTransportBootstrapHostname, MANAGED_TRANSPORT_BOOTSTRAP_DEFAULT_TTL_SECONDS, MANAGED_TRANSPORT_BOOTSTRAP_MAX_TTL_SECONDS } from "./managedTransportBootstrapService.js";
 import { canonicalAudience, normalizeIssuer } from "@planloop/shared-contracts";
@@ -26,6 +27,7 @@ export interface CloudRuntimeConfig {
   platformBootstrap: PlatformBootstrapConfig | null;
   providerBindingReconciliation: ProviderBindingReconciliationConfig | null;
   firstPartyHumanAuth: FirstPartyHumanAuthConfig | null;
+  passwordAuth: PasswordAuthConfig | null;
   bootstrapOauth: BootstrapOauthConfig | null;
   managedTransportBootstrap: ManagedTransportBootstrapConfig | null;
 }
@@ -265,6 +267,18 @@ function loadEmailOtpConfig(env: NodeJS.ProcessEnv): EmailOtpConfig {
   return { enabled: true, fromAddress, providerEndpoint, providerToken, challengeTtlSeconds, authorizationCodeTtlSeconds, maxAttempts, resendCooldownSeconds };
 }
 
+function loadPasswordAuthConfig(env: NodeJS.ProcessEnv): PasswordAuthConfig | null {
+  if (env.PLANLOOP_PASSWORD_AUTH_ENABLED !== "true") return null;
+  if (env.PLANLOOP_FIRST_PARTY_HUMAN_AUTH_ENABLED !== "true") {
+    throw new Error("PLANLOOP_PASSWORD_AUTH_ENABLED requires PLANLOOP_FIRST_PARTY_HUMAN_AUTH_ENABLED=true");
+  }
+  return {
+    enabled: true,
+    maxAttempts: boundedInteger(env.PLANLOOP_PASSWORD_AUTH_MAX_ATTEMPTS, 5, "PLANLOOP_PASSWORD_AUTH_MAX_ATTEMPTS"),
+    lockSeconds: boundedInteger(env.PLANLOOP_PASSWORD_AUTH_LOCK_SECONDS, 900, "PLANLOOP_PASSWORD_AUTH_LOCK_SECONDS"),
+  };
+}
+
 function loadBootstrapOauthConfig(env: NodeJS.ProcessEnv, platformBootstrap: PlatformBootstrapConfig | null): BootstrapOauthConfig | null {
   if (env.PLANLOOP_BOOTSTRAP_OIDC_TRANSPORT_ENABLED !== "true") return null;
   const gate = "PLANLOOP_BOOTSTRAP_OIDC_TRANSPORT_ENABLED";
@@ -351,6 +365,7 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): CloudRu
   const platformBootstrap = loadPlatformBootstrapConfig(env);
   const providerBindingReconciliation = loadProviderBindingReconciliationConfig(env);
   const firstPartyHumanAuth = loadFirstPartyHumanAuthConfig(env, providerBindingReconciliation);
+  const passwordAuth = loadPasswordAuthConfig(env);
   return {
     nodeEnv,
     databaseUrl,
@@ -366,6 +381,7 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): CloudRu
     platformBootstrap,
     providerBindingReconciliation,
     firstPartyHumanAuth,
+    passwordAuth,
     bootstrapOauth: loadBootstrapOauthConfig(env, platformBootstrap),
     managedTransportBootstrap: loadManagedTransportBootstrapConfig(env),
   };

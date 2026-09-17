@@ -25,3 +25,5 @@ export * from "./emailOtpHumanAuthService.js";
 export * from "./managedTransportBootstrapService.js";
 export * from "./cloudflareManagedTransportProvider.js";
 export * from "./stores/prismaHumanAuthPersistence.js";
+export * from "./passwordAuthService.js";
+export * from "./stores/prismaPasswordCredentialStore.js";

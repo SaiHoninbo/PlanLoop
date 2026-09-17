@@ -1,6 +1,8 @@
 import { createHash, createHmac, randomInt, randomUUID } from "node:crypto";
 import { EncryptJWT, jwtDecrypt } from "jose";
 import { CloudDomainError } from "./errors.js";
+import type { PasswordAuthRuntime } from "./passwordAuthService.js";
+import { authenticatePlanLoopPassword } from "./passwordAuthService.js";
 import type {
   FirstPartyHumanAuthConfig,
   FirstPartyHumanAuthProviderMetadata,
@@ -203,8 +205,12 @@ export interface EmailOtpRuntime {
   config: FirstPartyHumanAuthConfig & { emailOtp: EmailOtpConfig };
   persistence: HumanAuthPersistence;
   sender: EmailOtpSender;
+  /** Optional primary password factor; OTP remains activation/recovery. */
+  passwordAuth?: PasswordAuthRuntime;
   now?: () => number;
 }
+
+export const PLANLOOP_PASSWORD_AUTH_CHALLENGE_PREFIX = "planloop-password-auth-v1:" as const;
 
 interface EmailOtpTransactionClaims {
   typ: typeof PLANLOOP_EMAIL_OTP_TRANSACTION_KIND;
@@ -308,6 +314,65 @@ export async function beginEmailOtpAuthorization(runtime: EmailOtpRuntime, reque
     transaction,
     html: page("Sign in to PlanLoop", `<p>Use your approved PlanLoop email address.</p><form method="post" action="/v1/auth/human/otp/request"><input type="hidden" name="transaction" value="${escaped}"><label>Email <input name="email" type="email" autocomplete="email" required maxlength="320"></label><button type="submit">Send verification code</button></form>`),
   };
+}
+
+/** Password is the normal Desktop factor. The existing encrypted transaction,
+ * PKCE state and OTP persistence remain the shared authorization boundary. */
+export async function beginPasswordAuthorization(runtime: EmailOtpRuntime, request: HumanAuthorizationRequest): Promise<{ transaction: string; html: string }> {
+  const result = await beginEmailOtpAuthorization(runtime, request);
+  if (!runtime.passwordAuth) throw new CloudDomainError("PASSWORD_AUTH_DISABLED", "password authentication is not configured", 404);
+  return {
+    transaction: result.transaction,
+    html: result.html
+      .replace("/v1/auth/human/otp/request", "/v1/auth/human/password/verify")
+      .replace("Send verification code", "Sign in with password")
+      .replace("Use your approved PlanLoop email address.", "Sign in with your PlanLoop email and password.")
+      .replace('name="email" type="email"', 'name="email" type="email"')
+      .replace('</label><button type="submit">Sign in with password</button>', '</label><label>Password <input name="password" type="password" autocomplete="current-password" required maxlength="512"></label><button type="submit">Sign in with password</button>'),
+  };
+}
+
+export async function verifyEmailPassword(
+  runtime: EmailOtpRuntime,
+  input: { transaction: string; email: string; password: string },
+): Promise<{ redirectUrl: string }> {
+  if (!runtime.passwordAuth) throw new CloudDomainError("PASSWORD_AUTH_DISABLED", "password authentication is not configured", 404);
+  const transaction = await decryptTransaction(runtime, input.transaction);
+  const emailNormalized = normalizeEmail(input.email);
+  const bindings = await runtime.persistence.findIdentityBindingsByEmail(emailNormalized);
+  if (bindings.length !== 1) {
+    throw new CloudDomainError("PASSWORD_AUTH_INVALID", "email or password was not accepted", 401);
+  }
+  const identity = bindings[0]!;
+  if (identity.status !== "ACTIVE" || identity.organizationId !== runtime.config.organizationId || !identity.providerBindingId || !await runtime.persistence.isProviderBindingActive(identity.providerBindingId, runtime.config.organizationId)) {
+    throw new CloudDomainError("PASSWORD_AUTH_INVALID", "email or password was not accepted", 401);
+  }
+  const now = new Date(nowMs(runtime));
+  await authenticatePlanLoopPassword(runtime.passwordAuth, { userId: identity.userId, password: input.password, now: now.getTime() });
+  const challengeId = randomUUID();
+  const authorizationCode = randomUUID().replace(/-/gu, "") + randomUUID().replace(/-/gu, "");
+  const authorizationCodeExpiresAt = new Date(now.getTime() + runtime.config.emailOtp.authorizationCodeTtlSeconds * 1_000);
+  await runtime.persistence.createChallenge({
+    id: challengeId,
+    organizationId: identity.organizationId,
+    identityBindingId: identity.id,
+    emailNormalized,
+    transactionHash: hash(input.transaction),
+    otpHash: hash(`${PLANLOOP_PASSWORD_AUTH_CHALLENGE_PREFIX}${challengeId}`),
+    codeChallenge: transaction.code_challenge,
+    redirectUri: transaction.redirect_uri,
+    clientId: transaction.client_id,
+    stateHash: hash(transaction.state),
+    expiresAt: authorizationCodeExpiresAt,
+    maxAttempts: 1,
+    createdAt: now,
+  });
+  await runtime.persistence.issueAuthorizationCode({ challengeId, authorizationCodeHash: hash(authorizationCode), authorizationCodeExpiresAt });
+  await runtime.persistence.recordAudit?.({ organizationId: identity.organizationId, action: "HUMAN_AUTH_PASSWORD_AUTHORIZED", resourceId: challengeId, metadata: { authorizationCodeIssued: true } });
+  const redirect = new URL(transaction.redirect_uri);
+  redirect.searchParams.set("code", authorizationCode);
+  redirect.searchParams.set("state", transaction.state);
+  return { redirectUrl: redirect.toString() };
 }
 
 export async function requestEmailOtp(runtime: EmailOtpRuntime, input: { transaction: string; email: string }): Promise<string> {
