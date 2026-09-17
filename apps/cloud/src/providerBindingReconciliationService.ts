@@ -400,9 +400,7 @@ export async function executeProviderBindingReconciliation(
   if (input.operationId !== runtime.config.operationId) {
     throw new CloudDomainError("OPERATOR_OPERATION_ID_INVALID", "provider reconciliation operation is not authorized", 403);
   }
-  if (!input.operatorKey || !matchesDigest(input.operatorKey, runtime.config.operatorKeySha256)) {
-    throw new CloudDomainError("OPERATOR_KEY_INVALID", "provider reconciliation operator key is not authorized", 403);
-  }
+  assertProviderReconciliationOperatorKey(runtime.config, input.operatorKey);
   if (input.identity.organizationId !== runtime.config.organizationId) {
     throw new CloudDomainError("PROVIDER_RECONCILIATION_ORGANIZATION_MISMATCH", "operator identity is outside the target organization", 403);
   }
@@ -411,6 +409,16 @@ export async function executeProviderBindingReconciliation(
     actorUserId: null,
     actorAttribution: actorAttribution(input.identity, runtime.config.organizationId),
   });
+}
+
+/** Validate the existing operator-key factor without performing provider
+ * reconciliation. Native account activation reuses this bounded operator
+ * authority but must not mutate provider rows. */
+export function assertProviderReconciliationOperatorKey(config: ProviderBindingReconciliationConfig, operatorKey: string): void {
+  assertProviderBindingReconciliationConfig(config);
+  if (!operatorKey || !matchesDigest(operatorKey, config.operatorKeySha256)) {
+    throw new CloudDomainError("OPERATOR_KEY_INVALID", "provider reconciliation operator key is not authorized", 403);
+  }
 }
 
 export class PrismaProviderBindingReconciliationStore implements ProviderBindingReconciliationPersistence {

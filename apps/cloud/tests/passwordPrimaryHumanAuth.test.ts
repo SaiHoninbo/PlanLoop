@@ -13,6 +13,7 @@ import {
 import { issuePlanLoopHumanBearerForBinding, issuePlanLoopNativeHumanBearer, validatePlanLoopHumanBearer, type FirstPartyHumanAuthRuntime } from "../src/firstPartyHumanAuthService.js";
 import { InMemoryProviderCandidateStore } from "../src/providerBinding.js";
 import { hashPlanLoopPassword, InMemoryPasswordCredentialLifecycleStore } from "../src/passwordAuthService.js";
+import { activateNativeAccount } from "../src/nativeAccountActivationService.js";
 
 const organizationId = "11111111-1111-4111-8111-111111111111";
 const providerId = "22222222-2222-4222-8222-222222222222";
@@ -27,6 +28,13 @@ const upstream = {
   tokenEndpoint: "https://identity.example.test/token",
   oauthClientId: "legacy-unused-client",
   oauthScopes: ["openid"],
+} as const;
+const activationOperatorProduction = {
+  ...upstream,
+  normalizedIssuer: "https://foodiebrotech.cloudflareaccess.com",
+  jwksUri: "https://foodiebrotech.cloudflareaccess.com/cdn-cgi/access/certs",
+  authorizationEndpoint: "https://foodiebrotech.cloudflareaccess.com/cdn-cgi/access/oidc/authorize",
+  tokenEndpoint: "https://foodiebrotech.cloudflareaccess.com/cdn-cgi/access/oidc/token",
 } as const;
 
 async function makeRuntime() {
@@ -142,5 +150,67 @@ describe("PlanLoop password-primary human auth", () => {
     await verifyNativePasswordRecoveryOtp(runtime, { challengeId: issued.challengeId, otp: delivery.otp, newPassword: "new native password 123" });
     const started = await beginPasswordAuthorization(runtime, request());
     await expect(verifyEmailPassword(runtime, { transaction: started.transaction, email: "it@foodiebro.tech", password: "new native password 123" })).resolves.toHaveProperty("redirectUrl");
+  });
+
+  it("activates an explicitly bound native account through the existing OTP and password lifecycle", async () => {
+    const { runtime } = await makeRuntime();
+    runtime.passwordAuth = { config: { enabled: true, maxAttempts: 3, lockSeconds: 900 }, store: new InMemoryPasswordCredentialLifecycleStore() };
+    const sender = runtime.sender as MemoryEmailOtpSender;
+    const activated = await activateNativeAccount(runtime, {
+      organizationId,
+      userId,
+      membershipId: "55555555-5555-4555-8555-555555555555",
+      email: "IT@foodiebro.tech",
+    }, {
+      config: {
+        enabled: true,
+        operationId: "77777777-7777-4777-8777-777777777777",
+        operatorKeySha256: createHash("sha256").update("operator-key").digest("hex"),
+        organizationId,
+        organizationSlug: "foodiebro",
+        production: activationOperatorProduction,
+      },
+      identity: {
+        subject: "trusted-operator",
+        normalizedIssuer: activationOperatorProduction.normalizedIssuer,
+        organizationId,
+        providerBindingId: null,
+        authoritySource: "CONFIGURED_TRUST_ROOT",
+      },
+      rawOperatorKey: "operator-key",
+    });
+    expect(activated.status).toBe("ACTIVATION_CODE_SENT");
+    expect(runtime.persistence.identities).toHaveLength(0);
+    expect(sender.deliveries).toHaveLength(1);
+    await verifyNativePasswordRecoveryOtp(runtime, { challengeId: activated.challengeId, otp: sender.deliveries[0]!.otp, newPassword: "native activation password 123" });
+    expect(await runtime.passwordAuth.store.findByUserId(userId)).toMatchObject({ userId, active: true });
+    expect(runtime.persistence.audits.map(item => item.action)).toContain("HUMAN_AUTH_NATIVE_IDENTITY_BOUND");
+  });
+
+  it("fails native activation closed when the operator key or explicit target conflicts", async () => {
+    const { runtime } = await makeRuntime();
+    await expect(activateNativeAccount(runtime, {
+      organizationId,
+      userId,
+      membershipId: "55555555-5555-4555-8555-555555555555",
+      email: "it@foodiebro.tech",
+    }, {
+      config: {
+        enabled: true,
+        operationId: "77777777-7777-4777-8777-777777777777",
+        operatorKeySha256: "a".repeat(64),
+        organizationId,
+        organizationSlug: "foodiebro",
+        production: activationOperatorProduction,
+      },
+      identity: {
+        subject: "trusted-operator",
+        normalizedIssuer: activationOperatorProduction.normalizedIssuer,
+        organizationId,
+        providerBindingId: null,
+        authoritySource: "CONFIGURED_TRUST_ROOT",
+      },
+      rawOperatorKey: "wrong-key",
+    })).rejects.toMatchObject({ code: "OPERATOR_KEY_INVALID" });
   });
 });

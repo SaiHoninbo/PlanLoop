@@ -1,4 +1,5 @@
 import type { PrismaClient } from "@prisma/client";
+import { CloudDomainError } from "../errors.js";
 import type { HumanAuthChallengeRecord, HumanAuthPersistence, HumanIdentityBindingRecord, NativeHumanPrincipalRecord, HumanAuthAuthorityKind, HumanAuthChallengePurpose } from "../emailOtpHumanAuthService.js";
 
 type Db = PrismaClient & Record<string, any>;
@@ -53,7 +54,7 @@ export class PrismaHumanAuthPersistence implements HumanAuthPersistence {
   }
 
   async findNativePrincipalsByEmail(emailNormalized: string, organizationId: string): Promise<readonly NativeHumanPrincipalRecord[]> {
-    const rows = await (this.prisma as Db).user.findMany({
+    const rows = await (this.prisma as any).user.findMany({
       where: {
         emailNormalized,
         active: true,
@@ -88,7 +89,7 @@ export class PrismaHumanAuthPersistence implements HumanAuthPersistence {
   }
 
   async findNativePrincipal(input: { userId: string; membershipId: string; organizationId: string }): Promise<NativeHumanPrincipalRecord | null> {
-    const row = await (this.prisma as Db).user.findUnique({
+    const row = await (this.prisma as any).user.findUnique({
       where: { id: input.userId },
       select: {
         id: true,
@@ -111,6 +112,38 @@ export class PrismaHumanAuthPersistence implements HumanAuthPersistence {
       userActive: row.active === true,
       membershipActive: membership.status === "ACTIVE" && membership.workspace.active === true && membership.workspace.organization.active === true,
     };
+  }
+
+  async bindNativeIdentity(input: { organizationId: string; userId: string; membershipId: string; emailNormalized: string }): Promise<NativeHumanPrincipalRecord> {
+    const db = this.prisma as any;
+    return db.$transaction(async (tx: any) => {
+      const organization = await tx.organization.findUnique({ where: { id: input.organizationId }, select: { id: true, active: true } });
+      const user = await tx.user.findUnique({ where: { id: input.userId }, select: { id: true, emailNormalized: true, active: true, passwordCredential: { select: { id: true, active: true } } } });
+      const membership = await tx.membership.findUnique({ where: { id: input.membershipId }, select: { id: true, userId: true, status: true, workspace: { select: { organizationId: true, active: true, organization: { select: { active: true } } } } } });
+      if (!organization?.active || !user?.active || !membership || membership.userId !== user.id || membership.status !== "ACTIVE" || !membership.workspace.active || membership.workspace.organizationId !== organization.id || !membership.workspace.organization.active) {
+        throw new CloudDomainError("HUMAN_AUTH_ACTIVATION_TARGET_INVALID", "the explicit native activation target is not active", 409);
+      }
+      if (user.emailNormalized && user.emailNormalized !== input.emailNormalized) {
+        throw new CloudDomainError("HUMAN_AUTH_IDENTITY_CONFLICT", "the target user already has a different email identity", 409);
+      }
+      const externalBindings = await tx.humanIdentityBinding.findMany({ where: { userId: user.id, status: "ACTIVE" }, select: { id: true } });
+      if (externalBindings.length > 0) {
+        throw new CloudDomainError("HUMAN_AUTH_IDENTITY_CONFLICT", "the target user already has an active external identity binding", 409);
+      }
+      const conflicting = await tx.user.findFirst({ where: { emailNormalized: input.emailNormalized, NOT: { id: user.id } }, select: { id: true } });
+      if (conflicting) throw new CloudDomainError("HUMAN_AUTH_IDENTITY_CONFLICT", "email is already bound to another user", 409);
+      if (user.passwordCredential?.active) throw new CloudDomainError("HUMAN_AUTH_CREDENTIAL_CONFLICT", "the target user already has an active password credential", 409);
+      await tx.user.update({ where: { id: user.id }, data: { emailNormalized: input.emailNormalized } });
+      return {
+        userId: user.id,
+        membershipId: membership.id,
+        organizationId: organization.id,
+        emailNormalized: input.emailNormalized,
+        subject: `planloop-native-user:${user.id}`,
+        userActive: true,
+        membershipActive: true,
+      };
+    });
   }
 
   async createChallenge(input: Parameters<HumanAuthPersistence["createChallenge"]>[0]): Promise<HumanAuthChallengeRecord> {

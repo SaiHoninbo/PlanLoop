@@ -274,7 +274,15 @@ export async function createProductionServer(
   app.addHook("onClose", async () => {
     await prisma.$disconnect();
   });
-  return { app, prisma, subjectHashProduction, managedTransportBootstrap };
+  return {
+    app,
+    prisma,
+    subjectHashProduction,
+    managedTransportBootstrap,
+    firstPartyHumanAuth,
+    providerBindingReconciliation,
+    providerBindingReconciliationOperator,
+  };
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
