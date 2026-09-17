@@ -1,7 +1,7 @@
 import { stdin as input } from "node:process";
 import { createProductionServer } from "./server.js";
-import { activateNativeAccount } from "./nativeAccountActivationService.js";
-import { verifyNativePasswordRecoveryOtp } from "./emailOtpHumanAuthService.js";
+import { activateCanonicalNativeAccount } from "./nativeAccountActivationService.js";
+import { verifyNativePasswordActivationOtp } from "./emailOtpHumanAuthService.js";
 
 function required(name: string): string {
   const value = process.env[name]?.trim();
@@ -23,12 +23,7 @@ async function main(): Promise<void> {
       const bearer = required("PLANLOOP_NATIVE_ACTIVATION_OPERATOR_BEARER");
       const rawOperatorKey = required("PLANLOOP_NATIVE_ACTIVATION_OPERATOR_KEY");
       const identity = await operator({ headers: { authorization: `Bearer ${bearer}` } });
-      const result = await activateNativeAccount(runtime, {
-        organizationId: required("PLANLOOP_NATIVE_ACTIVATION_ORGANIZATION_ID"),
-        userId: required("PLANLOOP_NATIVE_ACTIVATION_USER_ID"),
-        membershipId: required("PLANLOOP_NATIVE_ACTIVATION_MEMBERSHIP_ID"),
-        email: required("PLANLOOP_NATIVE_ACTIVATION_EMAIL"),
-      }, { config, identity, rawOperatorKey });
+      const result = await activateCanonicalNativeAccount(runtime, { config, identity, rawOperatorKey });
       process.stdout.write(JSON.stringify({ status: result.status, challengeId: result.challengeId, organizationId: result.principal.organizationId, userId: result.principal.userId, membershipId: result.principal.membershipId }) + "\n");
       return;
     }
@@ -43,7 +38,7 @@ async function main(): Promise<void> {
       });
       const [otp, newPassword] = raw.replace(/\r\n/gu, "\n").split("\n", 2);
       if (!otp || !newPassword) throw new Error("activation completion requires OTP and password on separate stdin lines");
-      await verifyNativePasswordRecoveryOtp(runtime, { challengeId, otp, newPassword });
+      await verifyNativePasswordActivationOtp(runtime, { challengeId, otp, newPassword });
       process.stdout.write(JSON.stringify({ status: "PASSWORD_ACTIVATED" }) + "\n");
       return;
     }

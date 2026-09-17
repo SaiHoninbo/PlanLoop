@@ -6,6 +6,7 @@ import {
   InMemoryHumanAuthPersistence,
   MemoryEmailOtpSender,
   requestNativePasswordRecoveryOtp,
+  verifyNativePasswordActivationOtp,
   verifyNativePasswordRecoveryOtp,
   verifyEmailPassword,
   type EmailOtpRuntime,
@@ -13,7 +14,7 @@ import {
 import { issuePlanLoopHumanBearerForBinding, issuePlanLoopNativeHumanBearer, validatePlanLoopHumanBearer, type FirstPartyHumanAuthRuntime } from "../src/firstPartyHumanAuthService.js";
 import { InMemoryProviderCandidateStore } from "../src/providerBinding.js";
 import { hashPlanLoopPassword, InMemoryPasswordCredentialLifecycleStore } from "../src/passwordAuthService.js";
-import { activateNativeAccount } from "../src/nativeAccountActivationService.js";
+import { activateCanonicalNativeAccount } from "../src/nativeAccountActivationService.js";
 
 const organizationId = "11111111-1111-4111-8111-111111111111";
 const providerId = "22222222-2222-4222-8222-222222222222";
@@ -156,12 +157,7 @@ describe("PlanLoop password-primary human auth", () => {
     const { runtime } = await makeRuntime();
     runtime.passwordAuth = { config: { enabled: true, maxAttempts: 3, lockSeconds: 900 }, store: new InMemoryPasswordCredentialLifecycleStore() };
     const sender = runtime.sender as MemoryEmailOtpSender;
-    const activated = await activateNativeAccount(runtime, {
-      organizationId,
-      userId,
-      membershipId: "55555555-5555-4555-8555-555555555555",
-      email: "IT@foodiebro.tech",
-    }, {
+    const activated = await activateCanonicalNativeAccount(runtime, {
       config: {
         enabled: true,
         operationId: "77777777-7777-4777-8777-777777777777",
@@ -182,19 +178,14 @@ describe("PlanLoop password-primary human auth", () => {
     expect(activated.status).toBe("ACTIVATION_CODE_SENT");
     expect(runtime.persistence.identities).toHaveLength(0);
     expect(sender.deliveries).toHaveLength(1);
-    await verifyNativePasswordRecoveryOtp(runtime, { challengeId: activated.challengeId, otp: sender.deliveries[0]!.otp, newPassword: "native activation password 123" });
+    await verifyNativePasswordActivationOtp(runtime, { challengeId: activated.challengeId, otp: sender.deliveries[0]!.otp, newPassword: "native activation password 123" });
     expect(await runtime.passwordAuth.store.findByUserId(userId)).toMatchObject({ userId, active: true });
     expect(runtime.persistence.audits.map(item => item.action)).toContain("HUMAN_AUTH_NATIVE_IDENTITY_BOUND");
   });
 
   it("fails native activation closed when the operator key or explicit target conflicts", async () => {
     const { runtime } = await makeRuntime();
-    await expect(activateNativeAccount(runtime, {
-      organizationId,
-      userId,
-      membershipId: "55555555-5555-4555-8555-555555555555",
-      email: "it@foodiebro.tech",
-    }, {
+    await expect(activateCanonicalNativeAccount(runtime, {
       config: {
         enabled: true,
         operationId: "77777777-7777-4777-8777-777777777777",
@@ -225,12 +216,7 @@ describe("PlanLoop password-primary human auth", () => {
       subject: "external-subject",
       status: "ACTIVE",
     });
-    await expect(activateNativeAccount(runtime, {
-      organizationId,
-      userId,
-      membershipId: "55555555-5555-4555-8555-555555555555",
-      email: "it@foodiebro.tech",
-    }, {
+    await expect(activateCanonicalNativeAccount(runtime, {
       config: {
         enabled: true,
         operationId: "77777777-7777-4777-8777-777777777777",
@@ -248,5 +234,170 @@ describe("PlanLoop password-primary human auth", () => {
       },
       rawOperatorKey: "operator-key",
     })).rejects.toMatchObject({ code: "HUMAN_AUTH_IDENTITY_CONFLICT" });
+  });
+
+  it("resolves the canonical activation target and records operator provenance", async () => {
+    const { runtime } = await makeRuntime();
+    runtime.passwordAuth = { config: { enabled: true, maxAttempts: 3, lockSeconds: 900 }, store: new InMemoryPasswordCredentialLifecycleStore() };
+    const result = await activateCanonicalNativeAccount(runtime, {
+      config: {
+        enabled: true,
+        operationId: "77777777-7777-4777-8777-777777777777",
+        operatorKeySha256: createHash("sha256").update("operator-key").digest("hex"),
+        organizationId,
+        organizationSlug: "foodiebro",
+        production: activationOperatorProduction,
+      },
+      identity: {
+        subject: "trusted-operator",
+        normalizedIssuer: activationOperatorProduction.normalizedIssuer,
+        organizationId,
+        providerBindingId: null,
+        authoritySource: "CONFIGURED_TRUST_ROOT",
+      },
+      rawOperatorKey: "operator-key",
+    });
+    expect(result.status).toBe("ACTIVATION_CODE_SENT");
+    expect(runtime.persistence.audits.at(-1)?.metadata).toMatchObject({
+      operationId: "77777777-7777-4777-8777-777777777777",
+      operatorSubject: "trusted-operator",
+      operatorIssuer: activationOperatorProduction.normalizedIssuer,
+      operatorAuthoritySource: "CONFIGURED_TRUST_ROOT",
+      operatorProviderBindingId: null,
+      targetUserId: userId,
+      targetMembershipId: "55555555-5555-4555-8555-555555555555",
+      targetEmail: "it@foodiebro.tech",
+      result: "ACTIVATION_CODE_SENT",
+    });
+  });
+
+  it("fails closed when only an unbound NULL-email candidate exists", async () => {
+    const { runtime } = await makeRuntime();
+    (runtime.persistence as InMemoryHumanAuthPersistence).nativeActivationCandidates.push({
+      userId,
+      membershipId: "55555555-5555-4555-8555-555555555555",
+      organizationId,
+      emailNormalized: null,
+      userActive: true,
+      membershipActive: true,
+    });
+    (runtime.persistence as InMemoryHumanAuthPersistence).nativePrincipals.splice(0);
+    await expect(activateCanonicalNativeAccount(runtime, {
+      config: {
+        enabled: true,
+        operationId: "77777777-7777-4777-8777-777777777777",
+        operatorKeySha256: createHash("sha256").update("operator-key").digest("hex"),
+        organizationId,
+        organizationSlug: "foodiebro",
+        production: activationOperatorProduction,
+      },
+      identity: {
+        subject: "trusted-operator",
+        normalizedIssuer: activationOperatorProduction.normalizedIssuer,
+        organizationId,
+        providerBindingId: null,
+        authoritySource: "CONFIGURED_TRUST_ROOT",
+      },
+      rawOperatorKey: "operator-key",
+    })).rejects.toMatchObject({ code: "HUMAN_AUTH_ACTIVATION_TARGET_NOT_FOUND" });
+  });
+
+  it("rejects provider-backed or malformed operator principals before key verification", async () => {
+    const { runtime } = await makeRuntime();
+    await expect(activateCanonicalNativeAccount(runtime, {
+      config: {
+        enabled: true,
+        operationId: "77777777-7777-4777-8777-777777777777",
+        operatorKeySha256: "0".repeat(64),
+        organizationId,
+        organizationSlug: "foodiebro",
+        production: activationOperatorProduction,
+      },
+      identity: {
+        subject: "provider-operator",
+        normalizedIssuer: activationOperatorProduction.normalizedIssuer,
+        organizationId,
+        providerBindingId: providerId,
+        authoritySource: "PERSISTED_PROVIDER",
+      },
+      rawOperatorKey: "wrong-key",
+    })).rejects.toMatchObject({ code: "HUMAN_AUTH_ACTIVATION_OPERATOR_INVALID" });
+
+    const { runtime: issuerRuntime } = await makeRuntime();
+    await expect(activateCanonicalNativeAccount(issuerRuntime, {
+      config: {
+        enabled: true,
+        operationId: "77777777-7777-4777-8777-777777777777",
+        operatorKeySha256: createHash("sha256").update("operator-key").digest("hex"),
+        organizationId,
+        organizationSlug: "foodiebro",
+        production: activationOperatorProduction,
+      },
+      identity: {
+        subject: "trusted-operator",
+        normalizedIssuer: "https://unexpected.example.test",
+        organizationId,
+        providerBindingId: null,
+        authoritySource: "CONFIGURED_TRUST_ROOT",
+      },
+      rawOperatorKey: "operator-key",
+    })).rejects.toMatchObject({ code: "HUMAN_AUTH_ACTIVATION_OPERATOR_INVALID" });
+  });
+
+  it("fails closed when the canonical target is ambiguous", async () => {
+    const { runtime } = await makeRuntime();
+    runtime.persistence.nativePrincipals.push({ ...runtime.persistence.nativePrincipals[0]!, userId: "66666666-6666-4666-8666-666666666666", subject: "planloop-native-user:66666666-6666-4666-8666-666666666666" });
+    await expect(activateCanonicalNativeAccount(runtime, {
+      config: {
+        enabled: true,
+        operationId: "77777777-7777-4777-8777-777777777777",
+        operatorKeySha256: createHash("sha256").update("operator-key").digest("hex"),
+        organizationId,
+        organizationSlug: "foodiebro",
+        production: activationOperatorProduction,
+      },
+      identity: {
+        subject: "trusted-operator",
+        normalizedIssuer: activationOperatorProduction.normalizedIssuer,
+        organizationId,
+        providerBindingId: null,
+        authoritySource: "CONFIGURED_TRUST_ROOT",
+      },
+      rawOperatorKey: "operator-key",
+    })).rejects.toMatchObject({ code: "HUMAN_AUTH_ACTIVATION_TARGET_AMBIGUOUS" });
+  });
+
+  it("rejects a recovery challenge from another organization", async () => {
+    const { runtime } = await makeRuntime();
+    const sender = runtime.sender as MemoryEmailOtpSender;
+    const issued = await requestNativePasswordRecoveryOtp(runtime, { email: "it@foodiebro.tech" });
+    const challenge = runtime.persistence.challenges.get(issued.challengeId)!;
+    challenge.organizationId = "99999999-9999-4999-8999-999999999999";
+    await expect(verifyNativePasswordRecoveryOtp(runtime, {
+      challengeId: issued.challengeId,
+      otp: sender.deliveries[0]!.otp,
+      newPassword: "new native password 123",
+    })).rejects.toMatchObject({ code: "HUMAN_AUTH_OTP_INVALID" });
+
+    const emailMismatch = await makeRuntime();
+    const emailSender = emailMismatch.runtime.sender as MemoryEmailOtpSender;
+    const emailIssued = await requestNativePasswordRecoveryOtp(emailMismatch.runtime, { email: "it@foodiebro.tech" });
+    emailMismatch.runtime.persistence.nativePrincipals[0]!.emailNormalized = "other@example.com";
+    await expect(verifyNativePasswordRecoveryOtp(emailMismatch.runtime, {
+      challengeId: emailIssued.challengeId,
+      otp: emailSender.deliveries[0]!.otp,
+      newPassword: "new native password 123",
+    })).rejects.toMatchObject({ code: "HUMAN_AUTH_IDENTITY_NOT_AUTHORIZED" });
+  });
+
+  it("does not let activation completion consume a recovery challenge", async () => {
+    const { runtime } = await makeRuntime();
+    const sender = runtime.sender as MemoryEmailOtpSender;
+    const issued = await requestNativePasswordRecoveryOtp(runtime, { email: "it@foodiebro.tech" });
+    await expect(verifyNativePasswordActivationOtp(runtime, {
+      challengeId: issued.challengeId,
+      otp: sender.deliveries[0]!.otp,
+      newPassword: "new native password 123",
+    })).rejects.toMatchObject({ code: "HUMAN_AUTH_OTP_INVALID" });
   });
 });

@@ -1,6 +1,6 @@
 import type { PrismaClient } from "@prisma/client";
 import { CloudDomainError } from "../errors.js";
-import type { HumanAuthChallengeRecord, HumanAuthPersistence, HumanIdentityBindingRecord, NativeHumanPrincipalRecord, HumanAuthAuthorityKind, HumanAuthChallengePurpose } from "../emailOtpHumanAuthService.js";
+import type { HumanAuthChallengeRecord, HumanAuthPersistence, HumanIdentityBindingRecord, NativeActivationTargetRecord, NativeHumanPrincipalRecord, HumanAuthAuthorityKind, HumanAuthChallengePurpose } from "../emailOtpHumanAuthService.js";
 
 type Db = PrismaClient & Record<string, any>;
 
@@ -83,6 +83,40 @@ export class PrismaHumanAuthPersistence implements HumanAuthPersistence {
       organizationId,
       emailNormalized: row.emailNormalized,
       subject: `planloop-native-user:${row.id}`,
+      userActive: row.active === true,
+      membershipActive: membership.status === "ACTIVE" && membership.workspace.active === true && membership.workspace.organization.active === true,
+    })));
+  }
+
+  async findNativeActivationCandidates(emailNormalized: string, organizationId: string): Promise<readonly NativeActivationTargetRecord[]> {
+    const rows = await (this.prisma as any).user.findMany({
+      where: {
+        active: true,
+        emailNormalized,
+        memberships: {
+          some: {
+            status: "ACTIVE",
+            workspace: { active: true, organizationId, organization: { active: true } },
+          },
+        },
+      },
+      select: {
+        id: true,
+        emailNormalized: true,
+        active: true,
+        memberships: {
+          where: { status: "ACTIVE", workspace: { active: true, organizationId, organization: { active: true } } },
+          select: { id: true, status: true, workspace: { select: { organizationId: true, active: true, organization: { select: { active: true } } } } },
+          orderBy: { id: "asc" },
+        },
+      },
+      orderBy: { id: "asc" },
+    });
+    return rows.flatMap((row: any) => row.memberships.map((membership: any) => ({
+      userId: row.id,
+      membershipId: membership.id,
+      organizationId,
+      emailNormalized: row.emailNormalized ?? null,
       userActive: row.active === true,
       membershipActive: membership.status === "ACTIVE" && membership.workspace.active === true && membership.workspace.organization.active === true,
     })));
