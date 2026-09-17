@@ -148,6 +148,7 @@ model Organization {
   engineeringIntents EngineeringIntent[]
   engineeringIntentRevisions EngineeringIntentRevision[]
   engineeringProposalDecisions EngineeringProposalDecision[]
+  humanAuthChallenges HumanAuthChallenge[]
   capabilityPolicies WorkspaceCapabilityPolicy[]
   capabilityPolicyOverrides WorkspaceCapabilityPolicyOverride[]
 }
@@ -1218,6 +1219,41 @@ model BootstrapOidcTransaction {
   @@index([status, expiresAt])
   @@index([attemptId, status])
   @@index([operationId, status])
+}
+
+/// Durable PlanLoop-native human authentication transaction. Raw email, OTP,
+/// source/IP, bearer, and delivery credentials never cross this persistence
+/// boundary; only keyed/opaque digests and the bounded OAuth state machine are
+/// retained. The production store admits a challenge and its subject/source
+/// rate limits in one serializable transaction (or equivalent CAS boundary).
+model HumanAuthChallenge {
+  id                           String       @id @default(uuid()) @db.Uuid
+  organizationId              String       @db.Uuid
+  stateHash                    String       @unique
+  clientId                     String
+  redirectUri                  String
+  audience                     String
+  codeChallenge                String
+  codeChallengeMethod          String
+  subjectHash                  String?
+  rateSourceKeyHash            String?
+  challengeHash                String?
+  attemptCount                 Int          @default(0)
+  maxAttempts                  Int
+  createdAt                    DateTime     @default(now())
+  expiresAt                    DateTime
+  challengeExpiresAt           DateTime?
+  authorizationCodeHash        String?      @unique
+  authorizationCodeExpiresAt   DateTime?
+  consumedAt                   DateTime?
+  lockedAt                     DateTime?
+  authorizationCodeConsumedAt  DateTime?
+  status                       String       @default("EMAIL_PENDING")
+  organization                 Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@index([organizationId, status, expiresAt], map: "HumanAuthChallenge_org_status_expiry_idx")
+  @@index([organizationId, subjectHash, createdAt], map: "HumanAuthChallenge_org_subject_created_idx")
+  @@index([organizationId, rateSourceKeyHash, createdAt], map: "HumanAuthChallenge_org_source_created_idx")
 }
 
 model GenesisGuard {

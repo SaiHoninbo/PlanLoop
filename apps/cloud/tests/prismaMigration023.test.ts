@@ -13,9 +13,11 @@ const schemaPath = join(cloudDir, "prisma", "schema.prisma");
 describe("0023 proposal decision persistence migration", () => {
   it("is the additive successor to the accepted 0022 lineage", () => {
     const migrations = readdirSync(migrationsDir).filter(entry => /^\d{4}_/.test(entry)).sort();
-    expect(migrations.at(-2)).toBe("0022_capability_policy_foundation");
-    expect(migrations.at(-1)).toBe(migrationName);
-    expect(migrations.map(entry => Number(entry.slice(0, 4)))).toEqual(Array.from({ length: 23 }, (_, index) => index + 1));
+    expect(migrations.at(-4)).toBe("0022_capability_policy_foundation");
+    expect(migrations.at(-3)).toBe(migrationName);
+    expect(migrations.at(-2)).toBe("0024_native_human_auth_challenge");
+    expect(migrations.at(-1)).toBe("0025_password_credential");
+    expect(migrations.map(entry => Number(entry.slice(0, 4)))).toEqual(Array.from({ length: 25 }, (_, index) => index + 1));
   });
 
   it("stores only bounded deterministic decision metadata and keeps it append-only", () => {

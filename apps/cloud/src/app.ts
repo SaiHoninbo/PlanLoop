@@ -2,6 +2,7 @@ import Fastify, { type FastifyInstance } from "fastify";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { CloudDomainError } from "./errors.js";
+import { deriveSubjectHash } from "./subjectIdentity.js";
 import { admitGenesis } from "./genesisService.js";
 import type { PrismaClient } from "@prisma/client";
 import { bindGoalRepository, createGoalVersion, getAuthoritativeGoalRepoBindingReadback, getCurrentGoalRepositoryBinding, transitionGoalVersion } from "./goalBindingService.js";
@@ -41,6 +42,9 @@ import { appendEngineeringIntentRevision, createEngineeringIntent, linkEngineeri
 import { readAuthoritativeEngineeringWorkStatus } from "./engineeringWorkStatusService.js";
 import { issueManagedTransportBootstrap, type ManagedTransportBootstrapRuntime } from "./managedTransportBootstrapService.js";
 import { assertApprovedPluginIssuer } from "./pluginHumanBearerExchangeService.js";
+import { completeFirstPartyHumanToken, startFirstPartyHumanAuthorization, validatePlanLoopHumanBearer, PLANLOOP_HUMAN_AUTH_CLIENT_ID, PLANLOOP_HUMAN_AUTH_REDIRECT_URI, type FirstPartyHumanAuthRuntime, type HumanAuthorizationRequest, type HumanTokenRequest } from "./firstPartyHumanAuthService.js";
+import { changeNativeHumanPassword, completeNativeHumanToken, normalizeCanonicalHumanEmail, requestNativeHumanVerificationCode, startNativeHumanAuthorization, validateNativePlanLoopHumanBearer, verifyNativeHumanChallenge, verifyNativeHumanPassword, type NativeHumanAuthRuntime, type NativeHumanAuthorizationRequest, type NativeHumanTokenRequest } from "./nativeHumanAuthService.js";
+import { createOrReplacePlanLoopPasswordCredential } from "./passwordAuthService.js";
 
 const uuid = z.string().uuid();
 const enrollmentSchema = z.object({
@@ -74,6 +78,60 @@ const challengeSchema = z.object({
 
 const discoverySchema = z.object({
   organizationSlug: z.string().trim().min(1).transform((value) => value.toLowerCase()),
+}).strict();
+
+const humanAuthorizationQuerySchema = z.object({
+  response_type: z.string(),
+  client_id: z.string(),
+  redirect_uri: z.string(),
+  scope: z.string(),
+  audience: z.string().optional(),
+  state: z.string(),
+  code_challenge: z.string(),
+  code_challenge_method: z.string(),
+}).strict();
+
+const humanTokenSchema = z.object({
+  grant_type: z.string(),
+  client_id: z.string(),
+  code: z.string(),
+  redirect_uri: z.string(),
+  code_verifier: z.string(),
+  state: z.string(),
+}).strict();
+
+const nativeHumanVerificationQuerySchema = z.object({
+  transaction_id: z.string().trim().min(1).max(256),
+  state: z.string().min(1).max(2_048),
+}).strict();
+
+const nativeHumanVerificationSchema = z.object({
+  transaction_id: z.string().trim().min(1).max(256),
+  state: z.string().min(1).max(2_048),
+  email: z.string().trim().min(1).max(320),
+}).strict();
+
+const nativeHumanChallengeVerificationSchema = z.object({
+  transaction_id: z.string().trim().min(1).max(256),
+  state: z.string().min(1).max(2_048),
+  email: z.string().trim().min(1).max(320),
+  code: z.string().min(1).max(64),
+}).strict();
+
+const nativeHumanPasswordVerificationSchema = z.object({
+  transaction_id: z.string().trim().min(1).max(256),
+  state: z.string().min(1).max(2_048),
+  email: z.string().trim().min(1).max(320),
+  password: z.string().min(1).max(512),
+}).strict();
+
+const nativeHumanPasswordChangeSchema = z.object({
+  current_password: z.string().min(1).max(512),
+  new_password: z.string().min(1).max(512),
+}).strict();
+
+const nativeHumanPasswordResetSchema = nativeHumanChallengeVerificationSchema.extend({
+  new_password: z.string().min(1).max(512),
 }).strict();
 
 const revokeSchema = z.object({
@@ -307,6 +365,60 @@ function asCloudError(error: unknown, fallbackCode: string, fallbackStatus = 400
   return new CloudDomainError(fallbackCode, "cloud operation failed", fallbackStatus);
 }
 
+function parseOAuthForm(body: unknown): unknown {
+  if (typeof body === "string") {
+    const values = Object.fromEntries(new URLSearchParams(body).entries());
+    return values;
+  }
+  return body;
+}
+
+function wantsJson(request: { headers: { accept?: unknown } }): boolean {
+  return typeof request.headers.accept === "string" && request.headers.accept.toLowerCase().includes("application/json");
+}
+
+function escapeHtml(value: string): string {
+  return value.replace(/[&<>"']/gu, character => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#39;",
+  })[character] ?? character);
+}
+
+function verificationPageShell(title: string, body: string): string {
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(title)}</title></head><body><main>${body}</main></body></html>`;
+}
+
+function renderEmailVerificationPage(transactionId: string, state: string): string {
+  return verificationPageShell(
+    "Verify your PlanLoop account",
+    `<h1>Sign in to PlanLoop</h1><p>Use your PlanLoop email and password.</p><form method="post" action="/v1/auth/human/password" autocomplete="on"><input type="hidden" name="transaction_id" value="${escapeHtml(transactionId)}"><input type="hidden" name="state" value="${escapeHtml(state)}"><label>Email <input type="email" name="email" required maxlength="320" autocomplete="username"></label><label>Password <input type="password" name="password" required maxlength="512" autocomplete="current-password"></label><button type="submit">Sign in</button></form><hr><p>Need activation or recovery? <a href="/v1/auth/human/verify?transaction_id=${encodeURIComponent(transactionId)}&state=${encodeURIComponent(state)}">Use email verification</a>.</p>`,
+  );
+}
+
+function renderCodeVerificationPage(transactionId: string, state: string, email: string): string {
+  return verificationPageShell(
+    "Enter your PlanLoop verification code",
+    `<h1>Enter your verification code</h1><p>We sent a code to your email address.</p><form method="post" action="/v1/auth/human/verify/complete" autocomplete="one-time-code"><input type="hidden" name="transaction_id" value="${escapeHtml(transactionId)}"><input type="hidden" name="state" value="${escapeHtml(state)}"><input type="hidden" name="email" value="${escapeHtml(email)}"><label>Verification code <input type="text" name="code" inputmode="numeric" pattern="[0-9]{6}" required maxlength="6" autocomplete="one-time-code"></label><button type="submit">Continue</button></form>`,
+  );
+}
+
+function renderVerificationErrorPage(): string {
+  return verificationPageShell(
+    "PlanLoop verification",
+    "<h1>Verification could not be completed</h1><p>Please start the sign-in flow again.</p>",
+  );
+}
+
+function desktopCallbackUrl(redirectUri: string, code: string, state: string): string {
+  const callback = new URL(redirectUri);
+  callback.searchParams.set("code", code);
+  callback.searchParams.set("state", state);
+  return callback.toString();
+}
+
 async function requireActiveDesktopLease(
   dependencies: Pick<CloudAppDependencies, "desktopConcurrencyStore">,
   scope: { organizationId: string; workspaceId: string; membershipId: string; deviceId: string },
@@ -355,6 +467,12 @@ export interface CloudAppDependencies {
   writerLeaseCustody?: WriterLeaseCustodyStore;
   humanAccessTokenValidation?: ValidateCloudHumanAccessTokenOptions;
   managedTransportBootstrap?: ManagedTransportBootstrapRuntime;
+  /** Legacy upstream broker compatibility. Native PlanLoop auth takes precedence when configured. */
+  firstPartyHumanAuth?: FirstPartyHumanAuthRuntime;
+  /** PlanLoop-owned native human auth seam; durable store and delivery remain deployment-owned. */
+  nativeHumanAuth?: NativeHumanAuthRuntime;
+  /** Normal-user auth policy. Production wiring defaults to native-only. */
+  humanAuthMode?: "NATIVE_ONLY" | "LEGACY_COMPAT";
   /** Generic post-commit hook for retiring an endpoint-bound transport. */
   onDeviceRevokedTransport?: (input: DeviceRevokedTransportInput) => Promise<void>;
 }
@@ -367,14 +485,42 @@ export interface DeviceRevokedTransportInput {
 
 async function validateHumanBearer(
   request: { headers: { authorization?: unknown } },
-  dependencies: Pick<CloudAppDependencies, "providerStore" | "humanAccessTokenValidation">,
+  dependencies: Pick<CloudAppDependencies, "providerStore" | "humanAccessTokenValidation" | "firstPartyHumanAuth" | "nativeHumanAuth" | "humanAuthMode">,
 ): Promise<ValidatedCloudIdentity> {
-  return validateCloudHumanAccessToken(
-    bearer(request),
-    dependencies.providerStore,
-    Date.now(),
-    dependencies.humanAccessTokenValidation,
-  );
+  const token = bearer(request);
+  const humanAuthMode = dependencies.humanAuthMode ?? "LEGACY_COMPAT";
+  if (humanAuthMode === "NATIVE_ONLY") {
+    if (!dependencies.nativeHumanAuth) {
+      throw new CloudDomainError("HUMAN_AUTH_NATIVE_REQUIRED", "PlanLoop native human authentication is required", 503);
+    }
+    // Native-only mode deliberately does not inspect or forward upstream
+    // credentials. A Cloudflare Access or legacy provider bearer is rejected
+    // by the native issuer/signature validator below.
+    return validateNativePlanLoopHumanBearer(token, dependencies.nativeHumanAuth);
+  }
+  if (dependencies.nativeHumanAuth) {
+    let decodedIssuer: unknown;
+    try {
+      decodedIssuer = JSON.parse(Buffer.from(token.split(".")[1] ?? "", "base64url").toString("utf8")).iss;
+    } catch {
+      decodedIssuer = undefined;
+    }
+    if (decodedIssuer === dependencies.nativeHumanAuth.config.issuer) {
+      return validateNativePlanLoopHumanBearer(token, dependencies.nativeHumanAuth);
+    }
+  }
+  if (dependencies.firstPartyHumanAuth) {
+    try {
+      const decoded = JSON.parse(Buffer.from(token.split(".")[1] ?? "", "base64url").toString("utf8")) as { iss?: unknown };
+      if (decoded.iss === dependencies.firstPartyHumanAuth.config.issuer) {
+        return await validatePlanLoopHumanBearer(token, dependencies.firstPartyHumanAuth);
+      }
+    } catch {
+      // Fall through to the existing external-provider validator. A malformed
+      // external token must never be treated as a first-party credential.
+    }
+  }
+  return validateCloudHumanAccessToken(token, dependencies.providerStore, Date.now(), dependencies.humanAccessTokenValidation);
 }
 
 async function validatePmBootstrapIdentity(
@@ -390,6 +536,14 @@ async function validatePmBootstrapIdentity(
 
 export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstance {
   const app = Fastify({ logger: false });
+  // OAuth token requests use the standards-defined URL-encoded form body. The
+  // Cloud app otherwise has no form parser installed and Fastify would reject
+  // the request with 415 before the bounded broker can validate it.
+  app.addContentTypeParser(
+    "application/x-www-form-urlencoded",
+    { parseAs: "string" },
+    (_request, body, done) => done(null, body),
+  );
   app.get("/healthz", async () => ({ status: "ok", service: "planloop-cloud", contractVersion: "1.1" }));
 
   app.get("/readyz", async (_request, reply) => {
@@ -398,6 +552,223 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       return reply.send({ status: "ready", service: "planloop-cloud", contractVersion: "1.1" });
     } catch {
       return reply.code(503).send({ error: "NOT_READY" });
+    }
+  });
+
+  /**
+   * Product-owned OAuth boundary. Native deployments redirect to the
+   * PlanLoop-owned verification seam. The legacy upstream broker is reachable
+   * only when the explicit LEGACY_COMPAT mode is selected and never changes
+   * the Desktop contract.
+   */
+  app.get("/v1/auth/human/authorize", async (request, reply) => {
+    try {
+      reply.header("cache-control", "no-store");
+      const humanAuthMode = dependencies.humanAuthMode ?? "LEGACY_COMPAT";
+      if (humanAuthMode === "NATIVE_ONLY" && !dependencies.nativeHumanAuth) {
+        throw new CloudDomainError("HUMAN_AUTH_NATIVE_REQUIRED", "PlanLoop native human authentication is required", 503);
+      }
+      if (!dependencies.nativeHumanAuth && !dependencies.firstPartyHumanAuth) throw new CloudDomainError("HUMAN_AUTH_DISABLED", "human authentication is not configured", 404);
+      const query = humanAuthorizationQuerySchema.parse(request.query);
+      if (dependencies.nativeHumanAuth) {
+        const result = await startNativeHumanAuthorization(dependencies.nativeHumanAuth, {
+          responseType: query.response_type,
+          clientId: query.client_id,
+          redirectUri: query.redirect_uri,
+          scope: query.scope,
+          audience: query.audience,
+          state: query.state,
+          codeChallenge: query.code_challenge,
+          codeChallengeMethod: query.code_challenge_method,
+        } satisfies NativeHumanAuthorizationRequest);
+        return reply.redirect(result.authorizationUrl);
+      }
+      if (!dependencies.firstPartyHumanAuth) throw new CloudDomainError("HUMAN_AUTH_DISABLED", "human authentication is not configured", 404);
+      const result = await startFirstPartyHumanAuthorization(dependencies.firstPartyHumanAuth, {
+        responseType: query.response_type,
+        clientId: query.client_id,
+        redirectUri: query.redirect_uri,
+        scope: query.scope,
+        audience: query.audience,
+        state: query.state,
+        codeChallenge: query.code_challenge,
+        codeChallengeMethod: query.code_challenge_method,
+      } satisfies HumanAuthorizationRequest);
+      return reply.redirect(result.authorizationUrl);
+    } catch (error) {
+      const domain = asCloudError(error, "HUMAN_AUTH_START_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post("/v1/auth/human/token", async (request, reply) => {
+    try {
+      reply.header("cache-control", "no-store");
+      const humanAuthMode = dependencies.humanAuthMode ?? "LEGACY_COMPAT";
+      if (humanAuthMode === "NATIVE_ONLY" && !dependencies.nativeHumanAuth) {
+        throw new CloudDomainError("HUMAN_AUTH_NATIVE_REQUIRED", "PlanLoop native human authentication is required", 503);
+      }
+      if (!dependencies.nativeHumanAuth && !dependencies.firstPartyHumanAuth) throw new CloudDomainError("HUMAN_AUTH_DISABLED", "human authentication is not configured", 404);
+      const parsed = humanTokenSchema.parse(parseOAuthForm(request.body));
+      if (dependencies.nativeHumanAuth) {
+        const result = await completeNativeHumanToken(dependencies.nativeHumanAuth, {
+          grantType: parsed.grant_type,
+          clientId: parsed.client_id,
+          code: parsed.code,
+          redirectUri: parsed.redirect_uri,
+          codeVerifier: parsed.code_verifier,
+          state: parsed.state,
+        } satisfies NativeHumanTokenRequest);
+        return reply.send(result);
+      }
+      if (!dependencies.firstPartyHumanAuth) throw new CloudDomainError("HUMAN_AUTH_DISABLED", "human authentication is not configured", 404);
+      const result = await completeFirstPartyHumanToken(dependencies.firstPartyHumanAuth, {
+        grantType: parsed.grant_type,
+        clientId: parsed.client_id,
+        code: parsed.code,
+        redirectUri: parsed.redirect_uri,
+        codeVerifier: parsed.code_verifier,
+        state: parsed.state,
+      } satisfies HumanTokenRequest);
+      return reply.send(result);
+    } catch (error) {
+      const domain = asCloudError(error, "HUMAN_AUTH_TOKEN_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  /** PlanLoop-owned native verification browser surface. JSON remains
+   * available to service clients that explicitly request it. */
+  app.get("/v1/auth/human/verify", async (request, reply) => {
+    try {
+      reply.header("cache-control", "no-store");
+      if (!dependencies.nativeHumanAuth) throw new CloudDomainError("HUMAN_AUTH_DISABLED", "native human authentication is not configured", 404);
+      const query = nativeHumanVerificationQuerySchema.parse(request.query);
+      if (wantsJson(request)) {
+        return reply.send({ transactionId: query.transaction_id, state: query.state, status: "EMAIL_REQUIRED" });
+      }
+      return reply.type("text/html; charset=utf-8").send(renderEmailVerificationPage(query.transaction_id, query.state));
+    } catch (error) {
+      const domain = asCloudError(error, "HUMAN_AUTH_VERIFICATION_REJECTED", 400);
+      if (!wantsJson(request)) return reply.code(domain.httpStatus).type("text/html; charset=utf-8").send(renderVerificationErrorPage());
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post("/v1/auth/human/password", async (request, reply) => {
+    try {
+      reply.header("cache-control", "no-store");
+      if (!dependencies.nativeHumanAuth) throw new CloudDomainError("HUMAN_AUTH_DISABLED", "native human authentication is not configured", 404);
+      const body = nativeHumanPasswordVerificationSchema.parse(parseOAuthForm(request.body));
+      const result = await verifyNativeHumanPassword(dependencies.nativeHumanAuth, {
+        transactionId: body.transaction_id,
+        state: body.state,
+        email: body.email,
+        password: body.password,
+      });
+      if (wantsJson(request)) return reply.send(result);
+      return reply.redirect(desktopCallbackUrl(result.redirectUri, result.code, result.state));
+    } catch (error) {
+      const domain = asCloudError(error, "PASSWORD_AUTH_REJECTED", 401);
+      if (!wantsJson(request)) return reply.code(domain.httpStatus).type("text/html; charset=utf-8").send(renderVerificationErrorPage());
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  /** Password change is bearer-protected and never creates a second session. */
+  app.post("/v1/auth/human/password/change", async (request, reply) => {
+    try {
+      reply.header("cache-control", "no-store");
+      if (!dependencies.nativeHumanAuth) throw new CloudDomainError("HUMAN_AUTH_DISABLED", "native human authentication is not configured", 404);
+      const body = nativeHumanPasswordChangeSchema.parse(parseOAuthForm(request.body));
+      const identity = await validateNativePlanLoopHumanBearer(bearer(request), dependencies.nativeHumanAuth);
+      const subject = normalizeCanonicalHumanEmail(identity.subject);
+      const subjectHash = deriveSubjectHash(dependencies.nativeHumanAuth.config.issuer, subject, dependencies.nativeHumanAuth.config.subjectHashSecret);
+      const user = await dependencies.nativeHumanAuth.identityStore.resolveUserBySubjectHash({ organizationId: dependencies.nativeHumanAuth.config.organizationId, subjectHash });
+      if (!user) throw new CloudDomainError("PASSWORD_AUTH_INVALID", "password credential was not accepted", 401);
+      const result = await changeNativeHumanPassword(dependencies.nativeHumanAuth, {
+        userId: user.userId,
+        currentPassword: body.current_password,
+        newPassword: body.new_password,
+      });
+      return reply.send(result);
+    } catch (error) {
+      const domain = asCloudError(error, "PASSWORD_AUTH_CHANGE_REJECTED", 401);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post("/v1/auth/human/verify", async (request, reply) => {
+    try {
+      reply.header("cache-control", "no-store");
+      if (!dependencies.nativeHumanAuth) throw new CloudDomainError("HUMAN_AUTH_DISABLED", "native human authentication is not configured", 404);
+      const body = nativeHumanVerificationSchema.parse(parseOAuthForm(request.body));
+      const result = await requestNativeHumanVerificationCode(dependencies.nativeHumanAuth, {
+        transactionId: body.transaction_id,
+        state: body.state,
+        email: body.email,
+        // Never trust a client-supplied rate-limit key. Fastify's request IP
+        // is the coarse network source; deployments may replace it with a
+        // trusted edge-derived value in their runtime adapter.
+        sourceKey: request.ip,
+      });
+      if (wantsJson(request)) return reply.send(result);
+      return reply.type("text/html; charset=utf-8").send(renderCodeVerificationPage(result.transactionId, body.state, body.email));
+    } catch (error) {
+      const domain = asCloudError(error, "HUMAN_AUTH_VERIFICATION_REJECTED", 400);
+      if (!wantsJson(request)) return reply.code(domain.httpStatus).type("text/html; charset=utf-8").send(renderVerificationErrorPage());
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post("/v1/auth/human/verify/complete", async (request, reply) => {
+    try {
+      reply.header("cache-control", "no-store");
+      if (!dependencies.nativeHumanAuth) throw new CloudDomainError("HUMAN_AUTH_DISABLED", "native human authentication is not configured", 404);
+      const body = nativeHumanChallengeVerificationSchema.parse(parseOAuthForm(request.body));
+      const result = await verifyNativeHumanChallenge(dependencies.nativeHumanAuth, {
+        transactionId: body.transaction_id,
+        state: body.state,
+        email: body.email,
+        code: body.code,
+      });
+      if (wantsJson(request)) return reply.send(result);
+      return reply.redirect(desktopCallbackUrl(result.redirectUri, result.code, result.state));
+    } catch (error) {
+      const domain = asCloudError(error, "HUMAN_AUTH_VERIFICATION_REJECTED", 400);
+      if (!wantsJson(request)) return reply.code(domain.httpStatus).type("text/html; charset=utf-8").send(renderVerificationErrorPage());
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  /**
+   * OTP is retained for activation/recovery. A successful recovery rotates
+   * only the existing User's password factor, then returns the same PKCE
+   * authorization callback as the normal OTP flow.
+   */
+  app.post("/v1/auth/human/password/reset", async (request, reply) => {
+    try {
+      reply.header("cache-control", "no-store");
+      if (!dependencies.nativeHumanAuth) throw new CloudDomainError("HUMAN_AUTH_DISABLED", "native human authentication is not configured", 404);
+      const body = nativeHumanPasswordResetSchema.parse(parseOAuthForm(request.body));
+      if (!dependencies.nativeHumanAuth.passwordCredentialLifecycle) throw new CloudDomainError("PASSWORD_AUTH_DISABLED", "password lifecycle is not configured", 404);
+      const email = normalizeCanonicalHumanEmail(body.email);
+      const subjectHash = deriveSubjectHash(dependencies.nativeHumanAuth.config.issuer, email, dependencies.nativeHumanAuth.config.subjectHashSecret);
+      const user = await dependencies.nativeHumanAuth.identityStore.resolveUserBySubjectHash({ organizationId: dependencies.nativeHumanAuth.config.organizationId, subjectHash });
+      if (!user) throw new CloudDomainError("PASSWORD_AUTH_INVALID", "password credential was not accepted", 401);
+      const result = await verifyNativeHumanChallenge(dependencies.nativeHumanAuth, {
+        transactionId: body.transaction_id,
+        state: body.state,
+        email: body.email,
+        code: body.code,
+      });
+      await createOrReplacePlanLoopPasswordCredential(dependencies.nativeHumanAuth.passwordCredentialLifecycle, { userId: user.userId, password: body.new_password });
+      if (wantsJson(request)) return reply.send(result);
+      return reply.redirect(desktopCallbackUrl(result.redirectUri, result.code, result.state));
+    } catch (error) {
+      const domain = asCloudError(error, "PASSWORD_AUTH_RESET_REJECTED", 401);
+      if (!wantsJson(request)) return reply.code(domain.httpStatus).type("text/html; charset=utf-8").send(renderVerificationErrorPage());
+      return reply.code(domain.httpStatus).send({ error: domain.code });
     }
   });
 
