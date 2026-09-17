@@ -12,6 +12,8 @@ import {
   type ValidateCloudHumanAccessTokenOptions,
 } from "./providerBinding.js";
 import { CloudDomainError } from "./errors.js";
+import type { FirstPartyHumanAuthRuntime } from "./firstPartyHumanAuthService.js";
+import { validatePlanLoopHumanBearer } from "./firstPartyHumanAuthService.js";
 
 const MAX_HUMAN_BEARER_BYTES = 8_192;
 
@@ -32,6 +34,8 @@ export interface PluginHumanBearerExchangeRuntime {
   }>;
   resolveRepositoryAlias: ResolveDeclaredRepositoryAlias;
   humanAccessTokenValidation?: ValidateCloudHumanAccessTokenOptions;
+  /** Optional Cloud-owned validator for native PlanLoop human bearers. */
+  firstPartyHumanAuth?: FirstPartyHumanAuthRuntime;
 }
 
 function assertHumanBearerToken(token: string): string {
@@ -80,12 +84,20 @@ export async function exchangePluginHumanBearer(
     throw new CloudDomainError("INVALID_CONTROL_ACCESS_EXCHANGE_REQUEST", "plugin access exchange request is invalid", 400);
   }
 
-  const identity = await validateCloudHumanAccessToken(
-    bearer,
-    runtime.providerStore,
-    now,
-    runtime.humanAccessTokenValidation,
-  );
+  let identity: ValidatedCloudIdentity;
+  const firstParty = runtime.firstPartyHumanAuth;
+  if (firstParty) {
+    let issuer: unknown;
+    try {
+      const claims = JSON.parse(Buffer.from(bearer.split(".")[1] ?? "", "base64url").toString("utf8")) as { iss?: unknown };
+      issuer = claims.iss;
+    } catch { /* malformed tokens are handled by the provider validator below */ }
+    identity = issuer === firstParty.config.issuer
+      ? await validatePlanLoopHumanBearer(bearer, firstParty)
+      : await validateCloudHumanAccessToken(bearer, runtime.providerStore, now, runtime.humanAccessTokenValidation);
+  } else {
+    identity = await validateCloudHumanAccessToken(bearer, runtime.providerStore, now, runtime.humanAccessTokenValidation);
+  }
   assertApprovedPluginIssuer(identity);
   return exchangeValidatedHumanIdentityForCapability(
     identity,

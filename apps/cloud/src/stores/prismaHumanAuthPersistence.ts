@@ -1,5 +1,5 @@
 import type { PrismaClient } from "@prisma/client";
-import type { HumanAuthChallengeRecord, HumanAuthPersistence, HumanIdentityBindingRecord } from "../emailOtpHumanAuthService.js";
+import type { HumanAuthChallengeRecord, HumanAuthPersistence, HumanIdentityBindingRecord, NativeHumanPrincipalRecord, HumanAuthAuthorityKind, HumanAuthChallengePurpose } from "../emailOtpHumanAuthService.js";
 
 type Db = PrismaClient & Record<string, any>;
 
@@ -21,7 +21,11 @@ function challenge(row: any): HumanAuthChallengeRecord {
   return {
     id: row.id,
     organizationId: row.organizationId,
-    identityBindingId: row.identityBindingId,
+    authorityKind: row.authorityKind ?? "EXTERNAL_PROVIDER",
+    purpose: row.purpose ?? "LOGIN",
+    identityBindingId: row.identityBindingId ?? null,
+    nativeUserId: row.nativeUserId ?? null,
+    nativeMembershipId: row.nativeMembershipId ?? null,
     emailNormalized: row.emailNormalized,
     transactionHash: row.transactionHash,
     otpHash: row.otpHash,
@@ -48,8 +52,77 @@ export class PrismaHumanAuthPersistence implements HumanAuthPersistence {
     return rows.map(identity);
   }
 
+  async findNativePrincipalsByEmail(emailNormalized: string, organizationId: string): Promise<readonly NativeHumanPrincipalRecord[]> {
+    const rows = await (this.prisma as Db).user.findMany({
+      where: {
+        emailNormalized,
+        active: true,
+        memberships: {
+          some: {
+            status: "ACTIVE",
+            workspace: { active: true, organizationId, organization: { active: true } },
+          },
+        },
+      },
+      select: {
+        id: true,
+        emailNormalized: true,
+        active: true,
+        memberships: {
+          where: { status: "ACTIVE", workspace: { active: true, organizationId, organization: { active: true } } },
+          select: { id: true, userId: true, status: true, workspace: { select: { organizationId: true, active: true, organization: { select: { active: true } } } } },
+          orderBy: { id: "asc" },
+        },
+      },
+      orderBy: { id: "asc" },
+    });
+    return rows.flatMap((row: any) => row.memberships.map((membership: any) => ({
+      userId: row.id,
+      membershipId: membership.id,
+      organizationId,
+      emailNormalized: row.emailNormalized,
+      subject: `planloop-native-user:${row.id}`,
+      userActive: row.active === true,
+      membershipActive: membership.status === "ACTIVE" && membership.workspace.active === true && membership.workspace.organization.active === true,
+    })));
+  }
+
+  async findNativePrincipal(input: { userId: string; membershipId: string; organizationId: string }): Promise<NativeHumanPrincipalRecord | null> {
+    const row = await (this.prisma as Db).user.findUnique({
+      where: { id: input.userId },
+      select: {
+        id: true,
+        emailNormalized: true,
+        active: true,
+        memberships: {
+          where: { id: input.membershipId, status: "ACTIVE", workspace: { active: true, organizationId: input.organizationId, organization: { active: true } } },
+          select: { id: true, status: true, workspace: { select: { organizationId: true, active: true, organization: { select: { active: true } } } } },
+        },
+      },
+    });
+    const membership = row?.memberships?.[0];
+    if (!row || !membership || typeof row.emailNormalized !== "string") return null;
+    return {
+      userId: row.id,
+      membershipId: membership.id,
+      organizationId: input.organizationId,
+      emailNormalized: row.emailNormalized,
+      subject: `planloop-native-user:${row.id}`,
+      userActive: row.active === true,
+      membershipActive: membership.status === "ACTIVE" && membership.workspace.active === true && membership.workspace.organization.active === true,
+    };
+  }
+
   async createChallenge(input: Parameters<HumanAuthPersistence["createChallenge"]>[0]): Promise<HumanAuthChallengeRecord> {
-    const row = await (this.prisma as Db).humanAuthChallenge.create({ data: input });
+    const authorityKind: HumanAuthAuthorityKind = input.authorityKind ?? "EXTERNAL_PROVIDER";
+    const purpose: HumanAuthChallengePurpose = input.purpose ?? "LOGIN";
+    const identityBindingId = input.identityBindingId ?? null;
+    const nativeUserId = input.nativeUserId ?? null;
+    const nativeMembershipId = input.nativeMembershipId ?? null;
+    const nativeShape = authorityKind === "PLANLOOP_NATIVE" && identityBindingId === null && nativeUserId !== null && nativeMembershipId !== null;
+    const externalShape = authorityKind === "EXTERNAL_PROVIDER" && identityBindingId !== null && nativeUserId === null && nativeMembershipId === null;
+    if (!nativeShape && !externalShape) throw new Error("invalid human auth challenge principal");
+    const row = await (this.prisma as Db).humanAuthChallenge.create({ data: { ...input, authorityKind, purpose, identityBindingId, nativeUserId, nativeMembershipId } });
     return challenge(row);
   }
 

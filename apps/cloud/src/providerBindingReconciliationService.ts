@@ -171,6 +171,9 @@ function matchesDigest(value: string, expectedHex: string): boolean {
 export function providerReconciliationIdentityFromValidated(
   identity: ValidatedCloudIdentity,
 ): ProviderBindingReconciliationOperatorIdentity {
+  if (identity.authorityKind === "PLANLOOP_NATIVE" || !identity.providerBindingId) {
+    throw new CloudDomainError("PROVIDER_RECONCILIATION_ACTOR_INVALID", "native identity cannot authorize provider reconciliation", 403);
+  }
   return {
     subject: identity.subject,
     normalizedIssuer: identity.normalizedIssuer,

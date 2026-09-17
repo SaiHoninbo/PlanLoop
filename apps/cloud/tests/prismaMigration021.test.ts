@@ -12,11 +12,15 @@ const schemaPath = join(cloudDir, "prisma", "schema.prisma");
 describe("0021 Engineering Intent persistence migration", () => {
   it("is the ordered additive successor to 0020", () => {
     const migrations = readdirSync(migrationsDir).filter(entry => /^\d{4}_/.test(entry)).sort();
-    expect(migrations.at(-4)).toBe("0021_engineering_intent_persistence");
-    expect(migrations.at(-3)).toBe("0022_capability_policy_foundation");
-    expect(migrations.at(-2)).toBe("0023_proposal_decision_persistence");
-    expect(migrations.at(-1)).toBe("0024_cloud_native_human_auth_email_otp");
-    expect(migrations.map(entry => Number(entry.slice(0, 4)))).toEqual(Array.from({ length: 24 }, (_, index) => index + 1));
+    expect(migrations.slice(-6)).toEqual([
+      "0021_engineering_intent_persistence",
+      "0022_capability_policy_foundation",
+      "0023_proposal_decision_persistence",
+      "0024_cloud_native_human_auth_email_otp",
+      "0025_password_credential",
+      "0026_native_human_auth_principal",
+    ]);
+    expect(migrations.map(entry => Number(entry.slice(0, 4)))).toEqual(Array.from({ length: 26 }, (_, index) => index + 1));
   });
 
   it("creates only the approved head and immutable revision tables", () => {

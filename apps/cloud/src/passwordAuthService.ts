@@ -184,6 +184,18 @@ export async function changePlanLoopPassword(
   return runtime.store.changePassword({ userId, passwordHash, now });
 }
 
+/** Reset a native credential after the caller has completed a verified
+ * recovery/activation challenge. This is intentionally narrower than CRUD:
+ * it only targets the already-resolved User and always clears lockout state. */
+export async function resetPlanLoopPassword(
+  runtime: PasswordCredentialLifecycleRuntime,
+  input: { userId: string; newPassword: string },
+): Promise<PasswordCredentialRecord> {
+  const userId = assertUserId(input.userId);
+  const passwordHash = await hashPlanLoopPassword(input.newPassword);
+  return runtime.store.changePassword({ userId, passwordHash, now: Date.now() });
+}
+
 export class InMemoryPasswordCredentialStore implements PasswordCredentialStore {
   protected readonly records: Map<string, PasswordCredentialRecord>;
 

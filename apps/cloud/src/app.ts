@@ -41,7 +41,7 @@ import { appendEngineeringIntentRevision, createEngineeringIntent, linkEngineeri
 import { readAuthoritativeEngineeringWorkStatus } from "./engineeringWorkStatusService.js";
 import { issueManagedTransportBootstrap, type ManagedTransportBootstrapRuntime } from "./managedTransportBootstrapService.js";
 import { assertApprovedPluginIssuer } from "./pluginHumanBearerExchangeService.js";
-import { completeFirstPartyHumanToken, issuePlanLoopHumanBearerForBinding, startFirstPartyHumanAuthorization, validatePlanLoopHumanBearer, PLANLOOP_HUMAN_AUTH_CLIENT_ID, PLANLOOP_HUMAN_AUTH_REDIRECT_URI, type FirstPartyHumanAuthRuntime, type HumanAuthorizationRequest, type HumanTokenRequest } from "./firstPartyHumanAuthService.js";
+import { completeFirstPartyHumanToken, issuePlanLoopHumanBearerForBinding, issuePlanLoopNativeHumanBearer, startFirstPartyHumanAuthorization, validatePlanLoopHumanBearer, PLANLOOP_HUMAN_AUTH_CLIENT_ID, PLANLOOP_HUMAN_AUTH_REDIRECT_URI, type FirstPartyHumanAuthRuntime, type HumanAuthorizationRequest, type HumanTokenRequest } from "./firstPartyHumanAuthService.js";
 import { beginEmailOtpAuthorization, beginPasswordAuthorization, completeEmailOtpHumanToken, requestEmailOtp, verifyEmailOtp, verifyEmailPassword } from "./emailOtpHumanAuthService.js";
 
 const uuid = z.string().uuid();
@@ -529,6 +529,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
             state: parsed.state,
           } satisfies HumanTokenRequest,
           binding => issuePlanLoopHumanBearerForBinding(dependencies.firstPartyHumanAuth!, binding),
+          principal => issuePlanLoopNativeHumanBearer(dependencies.firstPartyHumanAuth!, principal),
         ));
       }
       const result = await completeFirstPartyHumanToken(dependencies.firstPartyHumanAuth, {

@@ -136,7 +136,11 @@ export interface ValidatedCloudIdentity {
   subject: string;
   normalizedIssuer: string;
   organizationId: string;
-  providerBindingId: string;
+  providerBindingId: string | null;
+  /** Explicitly distinguishes a native PlanLoop bearer from legacy provider identity. */
+  authorityKind?: "PLANLOOP_NATIVE" | "EXTERNAL_PROVIDER";
+  nativeUserId?: string;
+  nativeMembershipId?: string;
   tenantClaimValue: string | null;
   /** Original verified upstream identity for Cloud-owned first-party tokens. */
   subjectHashIssuer?: string;

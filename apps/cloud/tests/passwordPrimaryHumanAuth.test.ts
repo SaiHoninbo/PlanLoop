@@ -5,17 +5,18 @@ import {
   completeEmailOtpHumanToken,
   InMemoryHumanAuthPersistence,
   MemoryEmailOtpSender,
+  requestNativePasswordRecoveryOtp,
+  verifyNativePasswordRecoveryOtp,
   verifyEmailPassword,
   type EmailOtpRuntime,
 } from "../src/emailOtpHumanAuthService.js";
-import { issuePlanLoopHumanBearerForBinding, validatePlanLoopHumanBearer, type FirstPartyHumanAuthRuntime } from "../src/firstPartyHumanAuthService.js";
+import { issuePlanLoopHumanBearerForBinding, issuePlanLoopNativeHumanBearer, validatePlanLoopHumanBearer, type FirstPartyHumanAuthRuntime } from "../src/firstPartyHumanAuthService.js";
 import { InMemoryProviderCandidateStore } from "../src/providerBinding.js";
 import { hashPlanLoopPassword, InMemoryPasswordCredentialLifecycleStore } from "../src/passwordAuthService.js";
 
 const organizationId = "11111111-1111-4111-8111-111111111111";
 const providerId = "22222222-2222-4222-8222-222222222222";
 const userId = "44444444-4444-4444-8444-444444444444";
-const identityId = "33333333-3333-4333-8333-333333333333";
 const signingSecret = "password-primary-test-signing-secret-with-at-least-256-bits-123456";
 const upstream = {
   id: providerId,
@@ -66,18 +67,15 @@ async function makeRuntime() {
     emailOtpRuntime: runtime,
     now: runtime.now,
   };
-  persistence.identities.push({
-    id: identityId,
-    organizationId,
+  persistence.nativePrincipals.push({
     userId,
+    membershipId: "55555555-5555-4555-8555-555555555555",
+    organizationId,
     emailNormalized: "it@foodiebro.tech",
-    subjectHashIssuer: upstream.normalizedIssuer,
-    subjectHashSubject: "existing-subject",
-    providerBindingId: providerId,
-    status: "ACTIVE",
-    verifiedAt: new Date(1_699_999_000_000),
+    subject: `planloop-native-user:${userId}`,
+    userActive: true,
+    membershipActive: true,
   });
-  persistence.providerBindings.set(providerId, { organizationId, enabled: true });
   return { runtime, firstParty };
 }
 
@@ -108,15 +106,41 @@ describe("PlanLoop password-primary human auth", () => {
       redirectUri: "com.planloop.desktop://oauth/callback",
       codeVerifier: "verifier-0123456789abcdefghijklmnopqrstuvwxyz",
       state: callback.searchParams.get("state")!,
-    }, binding => issuePlanLoopHumanBearerForBinding(firstParty, binding));
+    }, binding => issuePlanLoopHumanBearerForBinding(firstParty, binding), principal => issuePlanLoopNativeHumanBearer(firstParty, principal));
     const identity = await validatePlanLoopHumanBearer(tokenResponse.access_token, firstParty);
     expect(identity.organizationId).toBe(organizationId);
-    expect(identity.providerBindingId).toBe(providerId);
+    expect(identity.providerBindingId).toBeNull();
+    expect(identity.authorityKind).toBe("PLANLOOP_NATIVE");
+    expect(identity.nativeUserId).toBe(userId);
   });
 
   it("rejects an invalid password without issuing an authorization code", async () => {
     const { runtime } = await makeRuntime();
     const started = await beginPasswordAuthorization(runtime, request());
     await expect(verifyEmailPassword(runtime, { transaction: started.transaction, email: "it@foodiebro.tech", password: "wrong password that is long enough" })).rejects.toMatchObject({ code: "PASSWORD_AUTH_INVALID" });
+  });
+
+  it("fails closed for ambiguous or inactive native principals without consulting providers", async () => {
+    const { runtime } = await makeRuntime();
+    runtime.persistence.nativePrincipals.push({ ...runtime.persistence.nativePrincipals[0]!, userId: "66666666-6666-4666-8666-666666666666", subject: "planloop-native-user:66666666-6666-4666-8666-666666666666" });
+    const started = await beginPasswordAuthorization(runtime, request());
+    await expect(verifyEmailPassword(runtime, { transaction: started.transaction, email: "it@foodiebro.tech", password: "correct horse battery staple" })).rejects.toMatchObject({ code: "PASSWORD_AUTH_INVALID" });
+
+    const single = await makeRuntime();
+    single.runtime.persistence.nativePrincipals[0]!.membershipActive = false;
+    const inactive = await beginPasswordAuthorization(single.runtime, request());
+    await expect(verifyEmailPassword(single.runtime, { transaction: inactive.transaction, email: "it@foodiebro.tech", password: "correct horse battery staple" })).rejects.toMatchObject({ code: "PASSWORD_AUTH_INVALID" });
+  });
+
+  it("uses OTP for native password recovery without creating a provider identity or login code", async () => {
+    const { runtime } = await makeRuntime();
+    const sender = runtime.sender as MemoryEmailOtpSender;
+    const issued = await requestNativePasswordRecoveryOtp(runtime, { email: "IT@foodiebro.tech" });
+    expect(runtime.persistence.identities).toHaveLength(0);
+    expect(sender.deliveries).toHaveLength(1);
+    const delivery = sender.deliveries[0]!;
+    await verifyNativePasswordRecoveryOtp(runtime, { challengeId: issued.challengeId, otp: delivery.otp, newPassword: "new native password 123" });
+    const started = await beginPasswordAuthorization(runtime, request());
+    await expect(verifyEmailPassword(runtime, { transaction: started.transaction, email: "it@foodiebro.tech", password: "new native password 123" })).resolves.toHaveProperty("redirectUrl");
   });
 });

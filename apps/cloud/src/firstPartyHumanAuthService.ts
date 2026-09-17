@@ -9,7 +9,7 @@ import {
   type ValidateCloudHumanAccessTokenOptions,
 } from "./providerBinding.js";
 import { DESKTOP_PROVIDER_REDIRECT_URI, type ProviderBindingReconciliationProviderMetadata } from "./providerBindingReconciliationService.js";
-import type { EmailOtpConfig, EmailOtpRuntime, HumanIdentityBindingRecord } from "./emailOtpHumanAuthService.js";
+import type { EmailOtpConfig, EmailOtpRuntime, HumanIdentityBindingRecord, NativeHumanPrincipalRecord } from "./emailOtpHumanAuthService.js";
 
 /** Public OAuth client contract used by Desktop.  Upstream provider metadata
  * never crosses this boundary. */
@@ -96,9 +96,12 @@ interface HumanAuthTransactionClaims {
 interface PlanLoopHumanClaims {
   typ: typeof PLANLOOP_HUMAN_AUTH_TOKEN_KIND;
   pl_org: string;
-  pl_provider: string;
-  pl_identity_iss: string;
   pl_identity_sub: string;
+  pl_identity_authority?: "PLANLOOP_NATIVE" | "EXTERNAL_PROVIDER";
+  pl_user?: string;
+  pl_membership?: string;
+  pl_provider?: string;
+  pl_identity_iss?: string;
 }
 
 const MAX_CODE_BYTES = 4_096;
@@ -304,11 +307,13 @@ export async function completeFirstPartyHumanToken(
     throw new CloudDomainError("HUMAN_AUTH_STATE_INVALID", "first-party OAuth state no longer matches server authority", 401);
   }
   const identity = await exchangeUpstreamCode(runtime, transaction, request);
+  if (!identity.providerBindingId) throw new CloudDomainError("HUMAN_AUTH_UPSTREAM_IDENTITY_INVALID", "upstream identity did not include a provider binding", 401);
   const now = nowMs(runtime);
   const expiresIn = runtime.config.ttlSeconds;
   const token = await new SignJWT({
     typ: PLANLOOP_HUMAN_AUTH_TOKEN_KIND,
     pl_org: runtime.config.organizationId,
+    pl_identity_authority: "EXTERNAL_PROVIDER",
     pl_provider: identity.providerBindingId,
     pl_identity_iss: identity.normalizedIssuer,
     pl_identity_sub: identity.subject,
@@ -324,9 +329,47 @@ export async function completeFirstPartyHumanToken(
   return { access_token: token, token_type: PLANLOOP_HUMAN_AUTH_TOKEN_TYPE, expires_in: expiresIn };
 }
 
-/** Issue the product-owned bearer after native identity verification. The
- * binding preserves the existing provider id and subject-hash lineage so the
- * membership/device/session authority remains unchanged. */
+/** Issues a PlanLoop-native bearer without fabricating an external provider.
+ * The native principal is already resolved against the organization and active
+ * membership by the password/OTP persistence layer. */
+export async function issuePlanLoopNativeHumanBearer(
+  runtime: FirstPartyHumanAuthRuntime,
+  principal: NativeHumanPrincipalRecord,
+): Promise<HumanTokenResponse> {
+  assertEnabled(runtime);
+  if (
+    principal.organizationId !== runtime.config.organizationId ||
+    !principal.userActive ||
+    !principal.membershipActive ||
+    principal.subject !== `planloop-native-user:${principal.userId}`
+  ) {
+    throw new CloudDomainError("HUMAN_AUTH_IDENTITY_NOT_AUTHORIZED", "native identity is not authorized", 401);
+  }
+  const now = nowMs(runtime);
+  const expiresIn = runtime.config.ttlSeconds;
+  const token = await new SignJWT({
+    typ: PLANLOOP_HUMAN_AUTH_TOKEN_KIND,
+    pl_org: runtime.config.organizationId,
+    pl_identity_authority: "PLANLOOP_NATIVE",
+    pl_user: principal.userId,
+    pl_membership: principal.membershipId,
+    pl_identity_sub: principal.subject,
+  } satisfies PlanLoopHumanClaims)
+    .setProtectedHeader({ alg: "HS256", typ: "JWT" })
+    .setIssuer(runtime.config.issuer)
+    .setAudience(runtime.config.audience)
+    .setSubject(principal.subject)
+    .setJti(Buffer.from(randomBytes(18)).toString("base64url"))
+    .setIssuedAt(Math.floor(now / 1_000))
+    .setExpirationTime(Math.floor(now / 1_000) + expiresIn)
+    .sign(signingKey(runtime.config.signingSecret));
+  return { access_token: token, token_type: PLANLOOP_HUMAN_AUTH_TOKEN_TYPE, expires_in: expiresIn };
+}
+
+/** Issue the product-owned bearer after legacy external-provider identity
+ * verification. The binding preserves the existing provider id and
+ * subject-hash lineage so the membership/device/session authority remains
+ * unchanged. Native principals use issuePlanLoopNativeHumanBearer instead. */
 export async function issuePlanLoopHumanBearerForBinding(
   runtime: FirstPartyHumanAuthRuntime,
   binding: HumanIdentityBindingRecord,
@@ -343,6 +386,7 @@ export async function issuePlanLoopHumanBearerForBinding(
   const token = await new SignJWT({
     typ: PLANLOOP_HUMAN_AUTH_TOKEN_KIND,
     pl_org: runtime.config.organizationId,
+    pl_identity_authority: "EXTERNAL_PROVIDER",
     pl_provider: binding.providerBindingId,
     pl_identity_iss: binding.subjectHashIssuer,
     pl_identity_sub: binding.subjectHashSubject,
@@ -376,13 +420,34 @@ export async function validatePlanLoopHumanBearer(
       currentDate: new Date(nowMs(runtime)),
     });
     const payload = result.payload as Partial<PlanLoopHumanClaims>;
-    if (payload.typ !== PLANLOOP_HUMAN_AUTH_TOKEN_KIND || typeof result.payload.sub !== "string" || typeof payload.pl_org !== "string" || payload.pl_org !== runtime.config.organizationId || payload.pl_provider !== runtime.config.upstream.id || typeof payload.pl_identity_iss !== "string" || payload.pl_identity_iss !== runtime.config.upstream.normalizedIssuer || typeof payload.pl_identity_sub !== "string") throw new Error("invalid first-party claims");
+    if (payload.typ !== PLANLOOP_HUMAN_AUTH_TOKEN_KIND || typeof result.payload.sub !== "string" || typeof payload.pl_org !== "string" || payload.pl_org !== runtime.config.organizationId || typeof payload.pl_identity_sub !== "string") throw new Error("invalid first-party claims");
+    if (payload.pl_identity_authority === "PLANLOOP_NATIVE") {
+      if (typeof payload.pl_user !== "string" || typeof payload.pl_membership !== "string" || payload.pl_identity_sub !== `planloop-native-user:${payload.pl_user}` || payload.pl_provider !== undefined || payload.pl_identity_iss !== undefined || result.payload.sub !== payload.pl_identity_sub) throw new Error("invalid native claims");
+      const principal = runtime.emailOtpRuntime?.persistence.findNativePrincipal
+        ? await runtime.emailOtpRuntime.persistence.findNativePrincipal({ userId: payload.pl_user, membershipId: payload.pl_membership, organizationId: runtime.config.organizationId })
+        : null;
+      if (!principal || !principal.userActive || !principal.membershipActive || principal.subject !== payload.pl_identity_sub) throw new Error("native principal is not active");
+      return {
+        subject: payload.pl_identity_sub,
+        normalizedIssuer: runtime.config.issuer,
+        organizationId: payload.pl_org,
+        providerBindingId: null,
+        authorityKind: "PLANLOOP_NATIVE",
+        nativeUserId: payload.pl_user,
+        nativeMembershipId: payload.pl_membership,
+        tenantClaimValue: null,
+        claims: result.payload,
+      };
+    }
+    if (payload.pl_identity_authority !== undefined && payload.pl_identity_authority !== "EXTERNAL_PROVIDER") throw new Error("unknown identity authority");
+    if (payload.pl_provider !== runtime.config.upstream.id || typeof payload.pl_identity_iss !== "string" || payload.pl_identity_iss !== runtime.config.upstream.normalizedIssuer) throw new Error("invalid external claims");
     const identityIssuer = normalizeIssuer(payload.pl_identity_iss);
     return {
       subject: payload.pl_identity_sub,
       normalizedIssuer: runtime.config.issuer,
       organizationId: payload.pl_org,
       providerBindingId: payload.pl_provider,
+      authorityKind: "EXTERNAL_PROVIDER",
       tenantClaimValue: null,
       subjectHashIssuer: identityIssuer,
       subjectHashSubject: payload.pl_identity_sub,

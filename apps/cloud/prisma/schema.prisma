@@ -63,6 +63,8 @@ enum RepositoryAliasKind {
 model User {
   id          String       @id @default(uuid()) @db.Uuid
   subjectHash String       @unique
+  emailNormalized String?  @unique
+  active      Boolean      @default(true)
   createdAt   DateTime     @default(now())
   updatedAt   DateTime     @updatedAt
   memberships Membership[]
@@ -90,6 +92,7 @@ model User {
   engineeringIntents EngineeringIntent[] @relation("EngineeringIntentCreators")
   engineeringIntentRevisions EngineeringIntentRevision[] @relation("EngineeringIntentRevisionActors")
   humanIdentityBindings HumanIdentityBinding[]
+  nativeHumanAuthChallenges HumanAuthChallenge[] @relation("NativeHumanAuthChallengeUsers")
   passwordCredential PasswordCredential?
 }
 
@@ -185,7 +188,11 @@ model HumanIdentityBinding {
 model HumanAuthChallenge {
   id                            String                 @id @default(uuid()) @db.Uuid
   organizationId               String                 @db.Uuid
-  identityBindingId            String                 @db.Uuid
+  authorityKind                HumanAuthAuthorityKind @default(EXTERNAL_PROVIDER)
+  purpose                      HumanAuthChallengePurpose @default(LOGIN)
+  identityBindingId            String?                @db.Uuid
+  nativeUserId                 String?                @db.Uuid
+  nativeMembershipId           String?                @db.Uuid
   emailNormalized              String
   transactionHash              String
   otpHash                      String
@@ -202,10 +209,23 @@ model HumanAuthChallenge {
   authorizationCodeConsumedAt  DateTime?
   createdAt                    DateTime               @default(now())
   organization                 Organization           @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: Cascade)
-  identityBinding              HumanIdentityBinding   @relation(fields: [identityBindingId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  identityBinding              HumanIdentityBinding?  @relation(fields: [identityBindingId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  nativeUser                   User?                 @relation("NativeHumanAuthChallengeUsers", fields: [nativeUserId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  nativeMembership             Membership?           @relation("NativeHumanAuthChallengeMemberships", fields: [nativeMembershipId], references: [id], onDelete: Restrict, onUpdate: Cascade)
   @@index([emailNormalized, expiresAt, consumedAt])
   @@index([transactionHash])
   @@index([authorizationCodeExpiresAt, authorizationCodeConsumedAt])
+}
+
+enum HumanAuthAuthorityKind {
+  PLANLOOP_NATIVE
+  EXTERNAL_PROVIDER
+}
+
+enum HumanAuthChallengePurpose {
+  LOGIN
+  ACTIVATION
+  RECOVERY
 }
 
 model Workspace {
@@ -310,6 +330,7 @@ model Membership {
   enrollmentRequests EnrollmentRequest[]
   repositoryAssignments MembershipRepositoryAssignment[]
   controlSessions ControlSession[]
+  nativeHumanAuthChallenges HumanAuthChallenge[] @relation("NativeHumanAuthChallengeMemberships")
   capabilities ReadonlyCapability[]
   deviceRepositoryLocations DeviceRepositoryLocation[]
   providerGoalBindingAttestations ProviderGoalBindingAttestation[]

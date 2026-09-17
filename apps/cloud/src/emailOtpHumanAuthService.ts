@@ -2,7 +2,8 @@ import { createHash, createHmac, randomInt, randomUUID } from "node:crypto";
 import { EncryptJWT, jwtDecrypt } from "jose";
 import { CloudDomainError } from "./errors.js";
 import type { PasswordAuthRuntime } from "./passwordAuthService.js";
-import { authenticatePlanLoopPassword } from "./passwordAuthService.js";
+import { authenticatePlanLoopPassword, resetPlanLoopPassword, type PasswordCredentialLifecycleStore } from "./passwordAuthService.js";
+import { PLANLOOP_HUMAN_AUTH_REDIRECT_URI } from "./firstPartyHumanAuthService.js";
 import type {
   FirstPartyHumanAuthConfig,
   FirstPartyHumanAuthProviderMetadata,
@@ -12,6 +13,23 @@ import type {
 } from "./firstPartyHumanAuthService.js";
 
 export const PLANLOOP_EMAIL_OTP_TRANSACTION_KIND = "planloop-human-email-otp-transaction" as const;
+
+export type HumanAuthAuthorityKind = "PLANLOOP_NATIVE" | "EXTERNAL_PROVIDER";
+export type HumanAuthChallengePurpose = "LOGIN" | "ACTIVATION" | "RECOVERY";
+
+export interface NativeHumanPrincipalRecord {
+  userId: string;
+  membershipId: string;
+  organizationId: string;
+  emailNormalized: string;
+  subject: string;
+  userActive: boolean;
+  membershipActive: boolean;
+}
+
+export function planLoopNativeSubject(userId: string): string {
+  return `planloop-native-user:${userId}`;
+}
 
 export interface HumanIdentityBindingRecord {
   id: string;
@@ -28,7 +46,11 @@ export interface HumanIdentityBindingRecord {
 export interface HumanAuthChallengeRecord {
   id: string;
   organizationId: string;
-  identityBindingId: string;
+  authorityKind: HumanAuthAuthorityKind;
+  purpose: HumanAuthChallengePurpose;
+  identityBindingId: string | null;
+  nativeUserId: string | null;
+  nativeMembershipId: string | null;
   emailNormalized: string;
   transactionHash: string;
   otpHash: string;
@@ -48,10 +70,16 @@ export interface HumanAuthChallengeRecord {
 
 export interface HumanAuthPersistence {
   findIdentityBindingsByEmail(emailNormalized: string): Promise<readonly HumanIdentityBindingRecord[]>;
+  findNativePrincipalsByEmail?(emailNormalized: string, organizationId: string): Promise<readonly NativeHumanPrincipalRecord[]>;
+  findNativePrincipal?(input: { userId: string; membershipId: string; organizationId: string }): Promise<NativeHumanPrincipalRecord | null>;
   createChallenge(input: {
     id: string;
     organizationId: string;
-    identityBindingId: string;
+    authorityKind?: HumanAuthAuthorityKind;
+    purpose?: HumanAuthChallengePurpose;
+    identityBindingId?: string | null;
+    nativeUserId?: string | null;
+    nativeMembershipId?: string | null;
     emailNormalized: string;
     transactionHash: string;
     otpHash: string;
@@ -101,6 +129,7 @@ export interface EmailOtpConfig {
 /** Deterministic test custody; production uses PrismaHumanAuthPersistence. */
 export class InMemoryHumanAuthPersistence implements HumanAuthPersistence {
   readonly identities: HumanIdentityBindingRecord[] = [];
+  readonly nativePrincipals: NativeHumanPrincipalRecord[] = [];
   readonly challenges = new Map<string, HumanAuthChallengeRecord>();
   readonly audits: Array<{ organizationId: string; action: string; resourceId: string; metadata: Record<string, unknown> }> = [];
   readonly providerBindings = new Map<string, { organizationId: string; enabled: boolean }>();
@@ -109,8 +138,24 @@ export class InMemoryHumanAuthPersistence implements HumanAuthPersistence {
     return this.identities.filter(item => item.emailNormalized === emailNormalized);
   }
 
+  async findNativePrincipalsByEmail(emailNormalized: string, organizationId: string): Promise<readonly NativeHumanPrincipalRecord[]> {
+    return this.nativePrincipals.filter(item => item.emailNormalized === emailNormalized && item.organizationId === organizationId);
+  }
+
+  async findNativePrincipal(input: { userId: string; membershipId: string; organizationId: string }): Promise<NativeHumanPrincipalRecord | null> {
+    return this.nativePrincipals.find(item => item.userId === input.userId && item.membershipId === input.membershipId && item.organizationId === input.organizationId) ?? null;
+  }
+
   async createChallenge(input: Parameters<HumanAuthPersistence["createChallenge"]>[0]): Promise<HumanAuthChallengeRecord> {
-    const record: HumanAuthChallengeRecord = { ...input, attemptCount: 0, consumedAt: null, authorizationCodeHash: null, authorizationCodeExpiresAt: null, authorizationCodeConsumedAt: null };
+    const authorityKind = input.authorityKind ?? "EXTERNAL_PROVIDER";
+    const purpose = input.purpose ?? "LOGIN";
+    const identityBindingId = input.identityBindingId ?? null;
+    const nativeUserId = input.nativeUserId ?? null;
+    const nativeMembershipId = input.nativeMembershipId ?? null;
+    const nativeShape = authorityKind === "PLANLOOP_NATIVE" && identityBindingId === null && nativeUserId !== null && nativeMembershipId !== null;
+    const externalShape = authorityKind === "EXTERNAL_PROVIDER" && identityBindingId !== null && nativeUserId === null && nativeMembershipId === null;
+    if (!nativeShape && !externalShape) throw new CloudDomainError("HUMAN_AUTH_PRINCIPAL_INVALID", "human auth challenge principal is invalid", 400);
+    const record: HumanAuthChallengeRecord = { ...input, authorityKind, purpose, identityBindingId, nativeUserId, nativeMembershipId, attemptCount: 0, consumedAt: null, authorizationCodeHash: null, authorizationCodeExpiresAt: null, authorizationCodeConsumedAt: null };
     this.challenges.set(record.id, record);
     return record;
   }
@@ -211,6 +256,7 @@ export interface EmailOtpRuntime {
 }
 
 export const PLANLOOP_PASSWORD_AUTH_CHALLENGE_PREFIX = "planloop-password-auth-v1:" as const;
+export const PLANLOOP_PASSWORD_RECOVERY_CHALLENGE_PREFIX = "planloop-password-recovery-v1:" as const;
 
 interface EmailOtpTransactionClaims {
   typ: typeof PLANLOOP_EMAIL_OTP_TRANSACTION_KIND;
@@ -339,23 +385,34 @@ export async function verifyEmailPassword(
   if (!runtime.passwordAuth) throw new CloudDomainError("PASSWORD_AUTH_DISABLED", "password authentication is not configured", 404);
   const transaction = await decryptTransaction(runtime, input.transaction);
   const emailNormalized = normalizeEmail(input.email);
-  const bindings = await runtime.persistence.findIdentityBindingsByEmail(emailNormalized);
-  if (bindings.length !== 1) {
-    throw new CloudDomainError("PASSWORD_AUTH_INVALID", "email or password was not accepted", 401);
-  }
-  const identity = bindings[0]!;
-  if (identity.status !== "ACTIVE" || identity.organizationId !== runtime.config.organizationId || !identity.providerBindingId || !await runtime.persistence.isProviderBindingActive(identity.providerBindingId, runtime.config.organizationId)) {
-    throw new CloudDomainError("PASSWORD_AUTH_INVALID", "email or password was not accepted", 401);
+  const nativePrincipals = runtime.persistence.findNativePrincipalsByEmail
+    ? await runtime.persistence.findNativePrincipalsByEmail(emailNormalized, runtime.config.organizationId)
+    : [];
+  if (nativePrincipals.length > 1) throw new CloudDomainError("PASSWORD_AUTH_INVALID", "email or password was not accepted", 401);
+  const native = nativePrincipals[0];
+  let identity: HumanIdentityBindingRecord | null = null;
+  if (native) {
+    if (!native.userActive || !native.membershipActive) throw new CloudDomainError("PASSWORD_AUTH_INVALID", "email or password was not accepted", 401);
+  } else {
+    const bindings = await runtime.persistence.findIdentityBindingsByEmail(emailNormalized);
+    if (bindings.length !== 1) throw new CloudDomainError("PASSWORD_AUTH_INVALID", "email or password was not accepted", 401);
+    identity = bindings[0]!;
+    if (identity.status !== "ACTIVE" || identity.organizationId !== runtime.config.organizationId || !identity.providerBindingId || !await runtime.persistence.isProviderBindingActive(identity.providerBindingId, runtime.config.organizationId)) {
+      throw new CloudDomainError("PASSWORD_AUTH_INVALID", "email or password was not accepted", 401);
+    }
   }
   const now = new Date(nowMs(runtime));
-  await authenticatePlanLoopPassword(runtime.passwordAuth, { userId: identity.userId, password: input.password, now: now.getTime() });
+  await authenticatePlanLoopPassword(runtime.passwordAuth, { userId: native?.userId ?? identity!.userId, password: input.password, now: now.getTime() });
   const challengeId = randomUUID();
   const authorizationCode = randomUUID().replace(/-/gu, "") + randomUUID().replace(/-/gu, "");
   const authorizationCodeExpiresAt = new Date(now.getTime() + runtime.config.emailOtp.authorizationCodeTtlSeconds * 1_000);
   await runtime.persistence.createChallenge({
     id: challengeId,
-    organizationId: identity.organizationId,
-    identityBindingId: identity.id,
+    organizationId: native?.organizationId ?? identity!.organizationId,
+    authorityKind: native ? "PLANLOOP_NATIVE" : "EXTERNAL_PROVIDER",
+    identityBindingId: native ? null : identity!.id,
+    nativeUserId: native?.userId ?? null,
+    nativeMembershipId: native?.membershipId ?? null,
     emailNormalized,
     transactionHash: hash(input.transaction),
     otpHash: hash(`${PLANLOOP_PASSWORD_AUTH_CHALLENGE_PREFIX}${challengeId}`),
@@ -368,7 +425,7 @@ export async function verifyEmailPassword(
     createdAt: now,
   });
   await runtime.persistence.issueAuthorizationCode({ challengeId, authorizationCodeHash: hash(authorizationCode), authorizationCodeExpiresAt });
-  await runtime.persistence.recordAudit?.({ organizationId: identity.organizationId, action: "HUMAN_AUTH_PASSWORD_AUTHORIZED", resourceId: challengeId, metadata: { authorizationCodeIssued: true } });
+  await runtime.persistence.recordAudit?.({ organizationId: native?.organizationId ?? identity!.organizationId, action: "HUMAN_AUTH_PASSWORD_AUTHORIZED", resourceId: challengeId, metadata: { authorizationCodeIssued: true, authorityKind: native ? "PLANLOOP_NATIVE" : "EXTERNAL_PROVIDER" } });
   const redirect = new URL(transaction.redirect_uri);
   redirect.searchParams.set("code", authorizationCode);
   redirect.searchParams.set("state", transaction.state);
@@ -419,6 +476,61 @@ export async function requestEmailOtp(runtime: EmailOtpRuntime, input: { transac
   return page("Verify your PlanLoop email", `<p>A verification code was sent to the approved address.</p><form method="post" action="/v1/auth/human/otp/verify"><input type="hidden" name="transaction" value="${escapedTransaction}"><input type="hidden" name="challenge_id" value="${escapeHtml(challengeId)}"><label>Code <input name="otp" inputmode="numeric" pattern="[0-9]{6}" minlength="6" maxlength="6" required autocomplete="one-time-code"></label><button type="submit">Verify</button></form>`);
 }
 
+/** Issue an OTP strictly for native password activation/recovery. It never
+ * creates a login authorization code and does not consult provider bindings. */
+export async function requestNativePasswordRecoveryOtp(runtime: EmailOtpRuntime, input: { email: string }): Promise<{ challengeId: string }> {
+  if (!runtime.passwordAuth) throw new CloudDomainError("PASSWORD_AUTH_DISABLED", "password authentication is not configured", 404);
+  if (!runtime.persistence.findNativePrincipalsByEmail) throw new CloudDomainError("HUMAN_AUTH_NATIVE_UNAVAILABLE", "native identity persistence is not configured", 503);
+  const emailNormalized = normalizeEmail(input.email);
+  const principals = await runtime.persistence.findNativePrincipalsByEmail(emailNormalized, runtime.config.organizationId);
+  if (principals.length !== 1 || !principals[0]!.userActive || !principals[0]!.membershipActive) throw new CloudDomainError("HUMAN_AUTH_IDENTITY_NOT_AUTHORIZED", "this email is not authorized for PlanLoop", 403);
+  const now = new Date(nowMs(runtime));
+  const recent = await runtime.persistence.findLatestChallengeForEmail(emailNormalized);
+  if (recent && !recent.consumedAt && now.getTime() - recent.createdAt.getTime() < runtime.config.emailOtp.resendCooldownSeconds * 1_000) throw new CloudDomainError("HUMAN_AUTH_OTP_RATE_LIMITED", "a verification code was recently requested", 429);
+  const challengeId = randomUUID();
+  const otp = String(randomInt(0, 1_000_000)).padStart(6, "0");
+  const expiresAt = new Date(now.getTime() + runtime.config.emailOtp.challengeTtlSeconds * 1_000);
+  await runtime.persistence.createChallenge({
+    id: challengeId,
+    organizationId: runtime.config.organizationId,
+    authorityKind: "PLANLOOP_NATIVE",
+    purpose: "RECOVERY",
+    identityBindingId: null,
+    nativeUserId: principals[0]!.userId,
+    nativeMembershipId: principals[0]!.membershipId,
+    emailNormalized,
+    transactionHash: hash(`${PLANLOOP_PASSWORD_RECOVERY_CHALLENGE_PREFIX}${challengeId}`),
+    otpHash: otpHash(runtime, challengeId, emailNormalized, otp),
+    codeChallenge: "native-password-recovery",
+    redirectUri: PLANLOOP_HUMAN_AUTH_REDIRECT_URI,
+    clientId: "planloop-desktop",
+    stateHash: hash(challengeId),
+    expiresAt,
+    maxAttempts: runtime.config.emailOtp.maxAttempts,
+    createdAt: now,
+  });
+  await runtime.sender.send({ to: emailNormalized, otp, expiresAt });
+  await runtime.persistence.recordAudit?.({ organizationId: runtime.config.organizationId, action: "HUMAN_AUTH_PASSWORD_RECOVERY_OTP_ISSUED", resourceId: challengeId, metadata: { emailHash: hash(emailNormalized), expiresAt: expiresAt.toISOString() } });
+  return { challengeId };
+}
+
+/** Consume a native recovery OTP and replace only the existing User's
+ * PasswordCredential. No authorization code or bearer is minted. */
+export async function verifyNativePasswordRecoveryOtp(runtime: EmailOtpRuntime, input: { challengeId: string; otp: string; newPassword: string }): Promise<void> {
+  if (!runtime.passwordAuth || !("changePassword" in runtime.passwordAuth.store)) throw new CloudDomainError("PASSWORD_AUTH_RECOVERY_UNAVAILABLE", "password recovery is not configured", 503);
+  const challenge = await runtime.persistence.findChallenge(input.challengeId);
+  const now = new Date(nowMs(runtime));
+  if (!challenge || challenge.authorityKind !== "PLANLOOP_NATIVE" || challenge.purpose !== "RECOVERY" || !challenge.nativeUserId || !challenge.nativeMembershipId || challenge.identityBindingId !== null || challenge.expiresAt <= now || challenge.consumedAt) throw new CloudDomainError("HUMAN_AUTH_OTP_INVALID", "verification code is invalid or expired", 401);
+  if (!/^\d{6}$/u.test(input.otp)) throw new CloudDomainError("HUMAN_AUTH_OTP_INVALID", "verification code is invalid or expired", 401);
+  const expected = otpHash(runtime, challenge.id, challenge.emailNormalized, input.otp);
+  if (expected !== challenge.otpHash || !await runtime.persistence.consumeOtp(challenge.id, expected, now)) throw new CloudDomainError("HUMAN_AUTH_OTP_INVALID", "verification code is invalid or expired", 401);
+  if (!runtime.persistence.findNativePrincipal) throw new CloudDomainError("HUMAN_AUTH_NATIVE_UNAVAILABLE", "native identity persistence is not configured", 503);
+  const principal = await runtime.persistence.findNativePrincipal({ userId: challenge.nativeUserId, membershipId: challenge.nativeMembershipId, organizationId: runtime.config.organizationId });
+  if (!principal || !principal.userActive || !principal.membershipActive) throw new CloudDomainError("HUMAN_AUTH_IDENTITY_NOT_AUTHORIZED", "native identity is not authorized", 401);
+  await resetPlanLoopPassword({ config: runtime.passwordAuth.config, store: runtime.passwordAuth.store as PasswordCredentialLifecycleStore }, { userId: principal.userId, newPassword: input.newPassword });
+  await runtime.persistence.recordAudit?.({ organizationId: runtime.config.organizationId, action: "HUMAN_AUTH_PASSWORD_RECOVERED", resourceId: challenge.id, metadata: { passwordCredentialReset: true, authorizationCodeIssued: false } });
+}
+
 export async function verifyEmailOtp(runtime: EmailOtpRuntime, input: { transaction: string; challengeId: string; otp: string }): Promise<{ redirectUrl: string }> {
   const transaction = await decryptTransaction(runtime, input.transaction);
   const challenge = await runtime.persistence.findChallenge(input.challengeId);
@@ -426,6 +538,7 @@ export async function verifyEmailOtp(runtime: EmailOtpRuntime, input: { transact
   if (!challenge || challenge.transactionHash !== hash(input.transaction) || challenge.consumedAt || challenge.expiresAt.getTime() <= now.getTime()) {
     throw new CloudDomainError("HUMAN_AUTH_OTP_INVALID", "verification code is invalid or expired", 401);
   }
+  if (challenge.purpose !== "LOGIN") throw new CloudDomainError("HUMAN_AUTH_OTP_PURPOSE_INVALID", "this verification code is not a login challenge", 401);
   if (!/^\d{6}$/u.test(input.otp)) throw new CloudDomainError("HUMAN_AUTH_OTP_INVALID", "verification code is invalid or expired", 401);
   const expected = otpHash(runtime, challenge.id, challenge.emailNormalized, input.otp);
   if (expected !== challenge.otpHash) {
@@ -458,7 +571,12 @@ function assertPkce(verifier: string, challenge: string): void {
   if (actual !== challenge) throw new CloudDomainError("HUMAN_AUTH_PKCE_INVALID", "first-party OAuth PKCE binding is invalid", 401);
 }
 
-export async function completeEmailOtpHumanToken(runtime: EmailOtpRuntime, request: HumanTokenRequest, issueBearer: (identity: HumanIdentityBindingRecord) => Promise<HumanTokenResponse>): Promise<HumanTokenResponse> {
+export async function completeEmailOtpHumanToken(
+  runtime: EmailOtpRuntime,
+  request: HumanTokenRequest,
+  issueBearer: (identity: HumanIdentityBindingRecord) => Promise<HumanTokenResponse>,
+  issueNativeBearer?: (principal: NativeHumanPrincipalRecord) => Promise<HumanTokenResponse>,
+): Promise<HumanTokenResponse> {
   assertTokenRequest(request);
   const now = new Date(nowMs(runtime));
   const challenge = await runtime.persistence.findChallengeByAuthorizationCode?.(hash(request.code));
@@ -468,6 +586,20 @@ export async function completeEmailOtpHumanToken(runtime: EmailOtpRuntime, reque
   assertPkce(request.codeVerifier, challenge.codeChallenge);
   const consumed = await runtime.persistence.consumeAuthorizationCode(challenge.id, now);
   if (!consumed) throw new CloudDomainError("HUMAN_AUTH_CODE_REPLAYED", "authorization code is invalid, expired, or already used", 401);
+  if (challenge.authorityKind === "PLANLOOP_NATIVE") {
+    if (!challenge.nativeUserId || !challenge.nativeMembershipId || challenge.identityBindingId !== null || !runtime.persistence.findNativePrincipal || !issueNativeBearer) {
+      throw new CloudDomainError("HUMAN_AUTH_PRINCIPAL_INVALID", "native human auth challenge principal is invalid", 401);
+    }
+    const principal = await runtime.persistence.findNativePrincipal({ userId: challenge.nativeUserId, membershipId: challenge.nativeMembershipId, organizationId: runtime.config.organizationId });
+    if (!principal || principal.emailNormalized !== challenge.emailNormalized || !principal.userActive || !principal.membershipActive) {
+      throw new CloudDomainError("HUMAN_AUTH_IDENTITY_NOT_AUTHORIZED", "native identity is not authorized", 401);
+    }
+    await runtime.persistence.recordAudit?.({ organizationId: challenge.organizationId, action: "HUMAN_AUTH_TOKEN_ISSUED", resourceId: challenge.id, metadata: { authorizationCodeConsumed: true, authorityKind: "PLANLOOP_NATIVE" } });
+    return issueNativeBearer(principal);
+  }
+  if (challenge.authorityKind !== "EXTERNAL_PROVIDER" || !challenge.identityBindingId || challenge.nativeUserId !== null || challenge.nativeMembershipId !== null) {
+    throw new CloudDomainError("HUMAN_AUTH_PRINCIPAL_INVALID", "human auth challenge principal is invalid", 401);
+  }
   const bindings = await runtime.persistence.findIdentityBindingsByEmail(challenge.emailNormalized);
   if (bindings.length !== 1 || bindings[0]!.id !== challenge.identityBindingId || bindings[0]!.status !== "ACTIVE" || bindings[0]!.organizationId !== runtime.config.organizationId) {
     throw new CloudDomainError("HUMAN_AUTH_IDENTITY_NOT_AUTHORIZED", "identity binding is not authorized", 401);

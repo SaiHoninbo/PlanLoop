@@ -94,6 +94,24 @@ export class PrismaMembershipStore implements OwnerSubjectRebindPersistence, Own
   ) {}
 
   async resolveMembership(identity: ValidatedCloudIdentity, workspaceId: string): Promise<MembershipResolution> {
+    if (identity.authorityKind === "PLANLOOP_NATIVE") {
+      if (!identity.nativeUserId || !identity.nativeMembershipId || identity.providerBindingId !== null) {
+        return { membershipActive: false, role: "", membershipId: null, userId: null };
+      }
+      const membership = await this.prisma.membership.findFirst({
+        where: {
+          id: identity.nativeMembershipId,
+          userId: identity.nativeUserId,
+          workspaceId,
+          status: MembershipStatus.ACTIVE,
+          user: { active: true },
+          workspace: { active: true, organizationId: identity.organizationId, organization: { active: true } },
+        },
+        select: { id: true, role: true, userId: true },
+      });
+      if (!membership) return { membershipActive: false, role: "", membershipId: null, userId: identity.nativeUserId };
+      return { membershipActive: true, role: membership.role, membershipId: membership.id, userId: membership.userId };
+    }
     const subjectHashIssuer = identity.subjectHashIssuer ?? identity.normalizedIssuer;
     const subjectHashSubject = identity.subjectHashSubject ?? identity.subject;
     const currentHash = deriveSubjectHash(subjectHashIssuer, subjectHashSubject, this.subjectHashSecret);
