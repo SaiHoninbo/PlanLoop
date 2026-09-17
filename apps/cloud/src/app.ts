@@ -1306,7 +1306,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       const identity = await validateHumanBearer(request, dependencies);
       if (identity.organizationId !== body.organizationId) throw new CloudDomainError("ORGANIZATION_MISMATCH", "human identity is not in the requested organization", 403);
       const membership = await dependencies.resolveMembership(identity, body.workspaceId);
-      if (!membership.membershipActive || !membership.userId) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "an active workspace membership is required", 403);
+      if (!membership.membershipActive || !membership.userId || !["workspace_owner", "workspace_admin"].includes(membership.role)) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "PM/Human product authority is required for a promotion decision", 403);
       return reply.code(201).send(await recordEngineeringProposalDecision(dependencies.engineeringIntentPrisma, membership.userId, { ...body, intentId: params.intentId }));
     } catch (error) {
       const domain = asCloudError(error, "ENGINEERING_PROPOSAL_DECISION_REJECTED", 400);
