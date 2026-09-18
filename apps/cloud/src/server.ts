@@ -35,6 +35,7 @@ import type { FirstPartyHumanAuthRuntime } from "./firstPartyHumanAuthService.js
 import { PrismaHumanAuthPersistence } from "./stores/prismaHumanAuthPersistence.js";
 import { UnconfiguredEmailOtpSender, ZeaburEmailOtpSender, type EmailOtpSender } from "./emailOtpHumanAuthService.js";
 import { PrismaPasswordCredentialStore } from "./stores/prismaPasswordCredentialStore.js";
+import { PrismaCloudAdminAccessRuntime } from "./cloudAdminAccessService.js";
 
 /**
  * Resolve the port supplied by the deployment runtime.
@@ -181,6 +182,9 @@ export async function createProductionServer(
       ),
     } : undefined }
     : undefined;
+  const cloudAdminAccess = config.firstPartyHumanAuth?.emailOtp && firstPartyHumanAuth?.emailOtpRuntime && config.subjectHashSecret
+    ? new PrismaCloudAdminAccessRuntime({ prisma, nativeIssuer: config.firstPartyHumanAuth.issuer, subjectHashSecret: config.subjectHashSecret, emailOtpRuntime: firstPartyHumanAuth.emailOtpRuntime })
+    : undefined;
   const bootstrapOauth: BootstrapOauthRuntime | undefined = config.bootstrapOauth && platformBootstrap ? { config: config.bootstrapOauth, prisma, platformBootstrap } : undefined;
   // Runtime configuration describes the public transport contract while the
   // executable entrypoint owns construction of the provider and durable
@@ -263,6 +267,7 @@ export async function createProductionServer(
     providerBindingReconciliation,
     providerBindingReconciliationOperator,
     firstPartyHumanAuth,
+    cloudAdminAccess,
     bootstrapOauth,
     managedTransportBootstrap,
     onDeviceRevokedTransport,

@@ -123,7 +123,7 @@ export interface HumanAuthPersistence {
 }
 
 export interface EmailOtpSender {
-  send(input: { to: string; otp: string; expiresAt: Date }): Promise<void>;
+  send(input: { to: string; otp: string; expiresAt: Date; purpose?: "LOGIN" | "ACTIVATION" | "RECOVERY"; actionUrl?: string }): Promise<void>;
 }
 
 export interface EmailOtpProviderResponse {
@@ -246,8 +246,8 @@ export class InMemoryHumanAuthPersistence implements HumanAuthPersistence {
 }
 
 export class MemoryEmailOtpSender implements EmailOtpSender {
-  readonly deliveries: Array<{ to: string; otp: string; expiresAt: Date }> = [];
-  async send(input: { to: string; otp: string; expiresAt: Date }): Promise<void> { this.deliveries.push(input); }
+  readonly deliveries: Array<{ to: string; otp: string; expiresAt: Date; purpose?: "LOGIN" | "ACTIVATION" | "RECOVERY"; actionUrl?: string }> = [];
+  async send(input: { to: string; otp: string; expiresAt: Date; purpose?: "LOGIN" | "ACTIVATION" | "RECOVERY"; actionUrl?: string }): Promise<void> { this.deliveries.push(input); }
 }
 
 /**
@@ -262,10 +262,12 @@ export class ZeaburEmailOtpSender implements EmailOtpSender {
     private readonly fetchImpl: EmailOtpFetch = fetch,
   ) {}
 
-  async send(input: { to: string; otp: string; expiresAt: Date }): Promise<void> {
+  async send(input: { to: string; otp: string; expiresAt: Date; purpose?: "LOGIN" | "ACTIVATION" | "RECOVERY"; actionUrl?: string }): Promise<void> {
     const expiresInMinutes = Math.max(1, Math.ceil((input.expiresAt.getTime() - Date.now()) / 60_000));
-    const text = `Your PlanLoop verification code is ${input.otp}. It expires in ${expiresInMinutes} minute${expiresInMinutes === 1 ? "" : "s"}.`;
-    const html = `<p>Your PlanLoop verification code is <strong>${input.otp}</strong>.</p><p>It expires in ${expiresInMinutes} minute${expiresInMinutes === 1 ? "" : "s"}.</p>`;
+    const actionUrl = input.actionUrl ? escapeHtml(input.actionUrl) : "";
+    const action = actionUrl ? ` Open ${input.actionUrl} to complete this ${input.purpose === "RECOVERY" ? "password recovery" : "account activation"}.` : "";
+    const text = `Your PlanLoop verification code is ${input.otp}. It expires in ${expiresInMinutes} minute${expiresInMinutes === 1 ? "" : "s"}.${action}`;
+    const html = `<p>Your PlanLoop verification code is <strong>${input.otp}</strong>.</p><p>It expires in ${expiresInMinutes} minute${expiresInMinutes === 1 ? "" : "s"}.</p>${actionUrl ? `<p><a href="${actionUrl}">Continue securely in PlanLoop</a></p>` : ""}`;
     const response = await this.fetchImpl(this.config.providerEndpoint, {
       method: "POST",
       headers: {
@@ -306,6 +308,11 @@ export interface EmailOtpRuntime {
 
 export const PLANLOOP_PASSWORD_AUTH_CHALLENGE_PREFIX = "planloop-password-auth-v1:" as const;
 export const PLANLOOP_PASSWORD_RECOVERY_CHALLENGE_PREFIX = "planloop-password-recovery-v1:" as const;
+export const PLANLOOP_CLOUD_ADMIN_AUTH_CLIENT_ID = "planloop-cloud-admin" as const;
+
+export function planLoopCloudAdminRedirectUri(issuer: string): string {
+  return new URL("/admin/callback", issuer).toString();
+}
 
 interface EmailOtpTransactionClaims {
   typ: typeof PLANLOOP_EMAIL_OTP_TRANSACTION_KIND;
@@ -346,8 +353,10 @@ export function normalizeEmail(value: unknown): string {
   return normalized;
 }
 
-function assertRequest(request: HumanAuthorizationRequest, expectedAudience: string): void {
-  if (request.responseType !== "code" || request.clientId !== "planloop-desktop" || request.redirectUri !== "com.planloop.desktop://oauth/callback" || request.codeChallengeMethod !== "S256") {
+function assertRequest(request: HumanAuthorizationRequest, expectedAudience: string, issuer: string): void {
+  const desktopClient = request.clientId === "planloop-desktop" && request.redirectUri === "com.planloop.desktop://oauth/callback";
+  const adminClient = request.clientId === PLANLOOP_CLOUD_ADMIN_AUTH_CLIENT_ID && request.redirectUri === planLoopCloudAdminRedirectUri(issuer);
+  if (request.responseType !== "code" || (!desktopClient && !adminClient) || request.codeChallengeMethod !== "S256") {
     throw new CloudDomainError("HUMAN_AUTH_REQUEST_INVALID", "the first-party OAuth contract is invalid", 400);
   }
   if (request.audience !== undefined && request.audience !== expectedAudience) {
@@ -386,7 +395,7 @@ function page(title: string, body: string): string {
 
 export async function beginEmailOtpAuthorization(runtime: EmailOtpRuntime, request: HumanAuthorizationRequest): Promise<{ transaction: string; html: string }> {
   if (!runtime.config.emailOtp.enabled) throw new CloudDomainError("HUMAN_AUTH_DISABLED", "first-party human authentication is disabled", 404);
-  assertRequest(request, runtime.config.audience);
+  assertRequest(request, runtime.config.audience, runtime.config.issuer);
   const now = nowMs(runtime);
   const transaction = await new EncryptJWT({
     typ: PLANLOOP_EMAIL_OTP_TRANSACTION_KIND,
@@ -527,11 +536,11 @@ export async function requestEmailOtp(runtime: EmailOtpRuntime, input: { transac
 
 /** Issue an OTP strictly for native password activation/recovery. It never
  * creates a login authorization code and does not consult provider bindings. */
-export async function requestNativePasswordRecoveryOtp(runtime: EmailOtpRuntime, input: { email: string }): Promise<{ challengeId: string }> {
+export async function requestNativePasswordRecoveryOtp(runtime: EmailOtpRuntime, input: { email: string; membershipId?: string }): Promise<{ challengeId: string }> {
   if (!runtime.passwordAuth) throw new CloudDomainError("PASSWORD_AUTH_DISABLED", "password authentication is not configured", 404);
   if (!runtime.persistence.findNativePrincipalsByEmail) throw new CloudDomainError("HUMAN_AUTH_NATIVE_UNAVAILABLE", "native identity persistence is not configured", 503);
   const emailNormalized = normalizeEmail(input.email);
-  const principals = await runtime.persistence.findNativePrincipalsByEmail(emailNormalized, runtime.config.organizationId);
+  const principals = (await runtime.persistence.findNativePrincipalsByEmail(emailNormalized, runtime.config.organizationId)).filter(principal => !input.membershipId || principal.membershipId === input.membershipId);
   if (principals.length !== 1 || !principals[0]!.userActive || !principals[0]!.membershipActive) throw new CloudDomainError("HUMAN_AUTH_IDENTITY_NOT_AUTHORIZED", "this email is not authorized for PlanLoop", 403);
   const now = new Date(nowMs(runtime));
   const recent = await runtime.persistence.findLatestChallengeForEmail(emailNormalized);
@@ -558,18 +567,18 @@ export async function requestNativePasswordRecoveryOtp(runtime: EmailOtpRuntime,
     maxAttempts: runtime.config.emailOtp.maxAttempts,
     createdAt: now,
   });
-  await runtime.sender.send({ to: emailNormalized, otp, expiresAt });
+  await runtime.sender.send({ to: emailNormalized, otp, expiresAt, purpose: "RECOVERY", actionUrl: `${runtime.config.issuer}/recover?challenge=${encodeURIComponent(challengeId)}` });
   await runtime.persistence.recordAudit?.({ organizationId: runtime.config.organizationId, action: "HUMAN_AUTH_PASSWORD_RECOVERY_OTP_ISSUED", resourceId: challengeId, metadata: { emailHash: hash(emailNormalized), expiresAt: expiresAt.toISOString() } });
   return { challengeId };
 }
 
 /** Send the one-time activation challenge after an operator has explicitly
  * bound the email to a User/Membership. Activation never creates a bearer. */
-export async function requestNativePasswordActivationOtp(runtime: EmailOtpRuntime, input: { email: string }): Promise<{ challengeId: string }> {
+export async function requestNativePasswordActivationOtp(runtime: EmailOtpRuntime, input: { email: string; membershipId?: string }): Promise<{ challengeId: string }> {
   if (!runtime.passwordAuth) throw new CloudDomainError("PASSWORD_AUTH_DISABLED", "password authentication is not configured", 404);
   if (!runtime.persistence.findNativePrincipalsByEmail) throw new CloudDomainError("HUMAN_AUTH_NATIVE_UNAVAILABLE", "native identity persistence is not configured", 503);
   const emailNormalized = normalizeEmail(input.email);
-  const principals = await runtime.persistence.findNativePrincipalsByEmail(emailNormalized, runtime.config.organizationId);
+  const principals = (await runtime.persistence.findNativePrincipalsByEmail(emailNormalized, runtime.config.organizationId)).filter(principal => !input.membershipId || principal.membershipId === input.membershipId);
   if (principals.length !== 1 || !principals[0]!.userActive || !principals[0]!.membershipActive) throw new CloudDomainError("HUMAN_AUTH_IDENTITY_NOT_AUTHORIZED", "this email is not authorized for PlanLoop", 403);
   const now = new Date(nowMs(runtime));
   const recent = await runtime.persistence.findLatestChallengeForEmail(emailNormalized);
@@ -597,7 +606,7 @@ export async function requestNativePasswordActivationOtp(runtime: EmailOtpRuntim
     createdAt: now,
   });
   try {
-    await runtime.sender.send({ to: emailNormalized, otp, expiresAt });
+    await runtime.sender.send({ to: emailNormalized, otp, expiresAt, purpose: "ACTIVATION", actionUrl: `${runtime.config.issuer}/activate?challenge=${encodeURIComponent(challengeId)}` });
   } catch {
     throw new CloudDomainError("HUMAN_AUTH_EMAIL_DELIVERY_FAILED", "activation email could not be sent", 503);
   }
@@ -664,8 +673,10 @@ export async function verifyEmailOtp(runtime: EmailOtpRuntime, input: { transact
   return { redirectUrl: redirect.toString() };
 }
 
-function assertTokenRequest(request: HumanTokenRequest): void {
-  if (request.grantType !== "authorization_code" || request.clientId !== "planloop-desktop" || request.redirectUri !== "com.planloop.desktop://oauth/callback") throw new CloudDomainError("HUMAN_AUTH_TOKEN_REQUEST_INVALID", "the first-party token contract is invalid", 400);
+function assertTokenRequest(request: HumanTokenRequest, issuer: string): void {
+  const desktopClient = request.clientId === "planloop-desktop" && request.redirectUri === "com.planloop.desktop://oauth/callback";
+  const adminClient = request.clientId === PLANLOOP_CLOUD_ADMIN_AUTH_CLIENT_ID && request.redirectUri === planLoopCloudAdminRedirectUri(issuer);
+  if (request.grantType !== "authorization_code" || (!desktopClient && !adminClient)) throw new CloudDomainError("HUMAN_AUTH_TOKEN_REQUEST_INVALID", "the first-party token contract is invalid", 400);
   if (!request.code || request.code.length > 4_096 || !request.codeVerifier || request.codeVerifier.length > 512 || !request.state) throw new CloudDomainError("HUMAN_AUTH_TOKEN_REQUEST_INVALID", "the first-party token request is invalid", 400);
 }
 
@@ -680,10 +691,10 @@ export async function completeEmailOtpHumanToken(
   issueBearer: (identity: HumanIdentityBindingRecord) => Promise<HumanTokenResponse>,
   issueNativeBearer?: (principal: NativeHumanPrincipalRecord) => Promise<HumanTokenResponse>,
 ): Promise<HumanTokenResponse> {
-  assertTokenRequest(request);
+  assertTokenRequest(request, runtime.config.issuer);
   const now = new Date(nowMs(runtime));
   const challenge = await runtime.persistence.findChallengeByAuthorizationCode?.(hash(request.code));
-  if (!challenge || !challenge.authorizationCodeExpiresAt || challenge.authorizationCodeExpiresAt.getTime() <= now.getTime() || challenge.authorizationCodeConsumedAt || challenge.stateHash !== hash(request.state)) {
+  if (!challenge || !challenge.authorizationCodeExpiresAt || challenge.authorizationCodeExpiresAt.getTime() <= now.getTime() || challenge.authorizationCodeConsumedAt || challenge.stateHash !== hash(request.state) || challenge.clientId !== request.clientId || challenge.redirectUri !== request.redirectUri) {
     throw new CloudDomainError("HUMAN_AUTH_CODE_INVALID", "authorization code is invalid, expired, or already used", 401);
   }
   assertPkce(request.codeVerifier, challenge.codeChallenge);

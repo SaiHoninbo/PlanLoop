@@ -42,7 +42,9 @@ import { readAuthoritativeEngineeringWorkStatus } from "./engineeringWorkStatusS
 import { issueManagedTransportBootstrap, type ManagedTransportBootstrapRuntime } from "./managedTransportBootstrapService.js";
 import { assertApprovedPluginIssuer } from "./pluginHumanBearerExchangeService.js";
 import { completeFirstPartyHumanToken, issuePlanLoopHumanBearerForBinding, issuePlanLoopNativeHumanBearer, startFirstPartyHumanAuthorization, validatePlanLoopHumanBearer, PLANLOOP_HUMAN_AUTH_CLIENT_ID, PLANLOOP_HUMAN_AUTH_REDIRECT_URI, type FirstPartyHumanAuthRuntime, type HumanAuthorizationRequest, type HumanTokenRequest } from "./firstPartyHumanAuthService.js";
-import { beginEmailOtpAuthorization, beginPasswordAuthorization, completeEmailOtpHumanToken, requestEmailOtp, verifyEmailOtp, verifyEmailPassword } from "./emailOtpHumanAuthService.js";
+import { beginEmailOtpAuthorization, beginPasswordAuthorization, completeEmailOtpHumanToken, requestEmailOtp, verifyEmailOtp, verifyEmailPassword, verifyNativePasswordActivationOtp, verifyNativePasswordRecoveryOtp } from "./emailOtpHumanAuthService.js";
+import type { CloudAdminAccessRuntime } from "./cloudAdminAccessService.js";
+import { renderCloudAdminCallbackPage, renderCloudAdminLoginPage, renderNativePasswordPage } from "./cloudAdminSurface.js";
 
 const uuid = z.string().uuid();
 const enrollmentSchema = z.object({
@@ -100,6 +102,14 @@ const humanTokenSchema = z.object({
 const humanOtpRequestSchema = z.object({ transaction: z.string().min(1).max(12_000), email: z.string().min(3).max(320) }).strict();
 const humanOtpVerifySchema = z.object({ transaction: z.string().min(1).max(12_000), challenge_id: z.string().uuid(), otp: z.string().regex(/^\d{6}$/u) }).strict();
 const humanPasswordVerifySchema = z.object({ transaction: z.string().min(1).max(12_000), email: z.string().min(3).max(320), password: z.string().min(1).max(512) }).strict();
+const cloudAdminWorkspacePathSchema = z.object({ workspaceId: uuid }).strict();
+const cloudAdminUserPathSchema = z.object({ workspaceId: uuid, userId: uuid }).strict();
+const cloudAdminMembershipPathSchema = z.object({ workspaceId: uuid, membershipId: uuid }).strict();
+const cloudAdminInviteSchema = z.object({ email: z.string().trim().min(3).max(320), role: z.string().trim().min(1).max(64) }).strict();
+const cloudAdminRoleSchema = z.object({ role: z.string().trim().min(1).max(64) }).strict();
+const cloudAdminMembershipStatusSchema = z.object({ status: z.enum(["ACTIVE", "SUSPENDED", "REVOKED"]) }).strict();
+const nativePasswordCompletionSchema = z.object({ challenge_id: uuid, otp: z.string().regex(/^\d{6}$/u), new_password: z.string().min(12).max(512), confirm_password: z.string().min(12).max(512) }).strict();
+const nativeChallengeQuerySchema = z.object({ challenge: uuid }).strict();
 
 const revokeSchema = z.object({
   reason: z.enum(["ADMIN_REQUEST", "DEVICE_LOST", "DEVICE_REPLACED", "SECURITY_RESPONSE"]).nullable().optional(),
@@ -382,6 +392,8 @@ export interface CloudAppDependencies {
   managedTransportBootstrap?: ManagedTransportBootstrapRuntime;
   /** Cloud-owned human auth broker. Upstream IdP metadata remains server-side. */
   firstPartyHumanAuth?: FirstPartyHumanAuthRuntime;
+  /** Bounded Organization Admin user/membership surface; never accepts passwords or operator credentials. */
+  cloudAdminAccess?: CloudAdminAccessRuntime;
   /** Generic post-commit hook for retiring an endpoint-bound transport. */
   onDeviceRevokedTransport?: (input: DeviceRevokedTransportInput) => Promise<void>;
 }
@@ -422,6 +434,16 @@ async function validatePmBootstrapIdentity(
   return validateHumanBearer(request, dependencies);
 }
 
+async function requireCloudAdmin(
+  request: { headers: { authorization?: unknown } },
+  workspaceId: string,
+  dependencies: Pick<CloudAppDependencies, "providerStore" | "humanAccessTokenValidation" | "firstPartyHumanAuth" | "cloudAdminAccess">,
+) {
+  if (!dependencies.cloudAdminAccess) throw new CloudDomainError("CLOUD_ADMIN_DISABLED", "Cloud Admin access management is not configured", 404);
+  const identity = await validateHumanBearer(request, dependencies);
+  return dependencies.cloudAdminAccess.authorizeActor(identity, workspaceId);
+}
+
 export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstance {
   const app = Fastify({ logger: false });
   // OAuth token requests use the standards-defined URL-encoded form body.
@@ -438,6 +460,34 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       return reply.send({ status: "ready", service: "planloop-cloud", contractVersion: "1.1" });
     } catch {
       return reply.code(503).send({ error: "NOT_READY" });
+    }
+  });
+
+  app.get("/admin", async (_request, reply) => reply.redirect("/admin/login"));
+  app.get("/admin/login", async (_request, reply) => {
+    if (!dependencies.firstPartyHumanAuth?.emailOtpRuntime) return reply.code(404).send({ error: "HUMAN_AUTH_NATIVE_DISABLED" });
+    return reply.type("text/html; charset=utf-8").header("cache-control", "no-store").send(renderCloudAdminLoginPage(dependencies.firstPartyHumanAuth.config.issuer));
+  });
+  app.get("/admin/callback", async (_request, reply) => {
+    if (!dependencies.firstPartyHumanAuth?.emailOtpRuntime) return reply.code(404).send({ error: "HUMAN_AUTH_NATIVE_DISABLED" });
+    return reply.type("text/html; charset=utf-8").header("cache-control", "no-store").send(renderCloudAdminCallbackPage(dependencies.firstPartyHumanAuth.config.issuer));
+  });
+  app.get("/activate", async (request, reply) => {
+    try {
+      const query = nativeChallengeQuerySchema.parse(request.query);
+      return reply.type("text/html; charset=utf-8").header("cache-control", "no-store").send(renderNativePasswordPage("ACTIVATION", query.challenge));
+    } catch (error) {
+      const domain = asCloudError(error, "HUMAN_AUTH_ACTIVATION_PAGE_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+  app.get("/recover", async (request, reply) => {
+    try {
+      const query = nativeChallengeQuerySchema.parse(request.query);
+      return reply.type("text/html; charset=utf-8").header("cache-control", "no-store").send(renderNativePasswordPage("RECOVERY", query.challenge));
+    } catch (error) {
+      const domain = asCloudError(error, "HUMAN_AUTH_RECOVERY_PAGE_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
     }
   });
 
@@ -493,6 +543,36 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       return reply.redirect(result.redirectUrl);
     } catch (error) {
       const domain = asCloudError(error, "HUMAN_AUTH_OTP_VERIFY_REJECTED", 401);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post("/v1/auth/human/native/activation/complete", async (request, reply) => {
+    try {
+      const runtime = dependencies.firstPartyHumanAuth?.emailOtpRuntime;
+      if (!runtime) throw new CloudDomainError("HUMAN_AUTH_DISABLED", "first-party email authentication is not configured", 404);
+      const raw = typeof request.body === "string" ? Object.fromEntries(new URLSearchParams(request.body).entries()) : request.body;
+      const body = nativePasswordCompletionSchema.parse(raw);
+      if (body.new_password !== body.confirm_password) throw new CloudDomainError("PASSWORD_AUTH_CONFIRMATION_MISMATCH", "password confirmation does not match", 400);
+      await verifyNativePasswordActivationOtp(runtime, { challengeId: body.challenge_id, otp: body.otp, newPassword: body.new_password });
+      return reply.type("text/html; charset=utf-8").header("cache-control", "no-store").send("<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>PlanLoop account activated</title><p>Your PlanLoop account is active. You can now sign in from Desktop.</p>");
+    } catch (error) {
+      const domain = asCloudError(error, "HUMAN_AUTH_ACTIVATION_REJECTED", 401);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post("/v1/auth/human/native/recovery/complete", async (request, reply) => {
+    try {
+      const runtime = dependencies.firstPartyHumanAuth?.emailOtpRuntime;
+      if (!runtime) throw new CloudDomainError("HUMAN_AUTH_DISABLED", "first-party email authentication is not configured", 404);
+      const raw = typeof request.body === "string" ? Object.fromEntries(new URLSearchParams(request.body).entries()) : request.body;
+      const body = nativePasswordCompletionSchema.parse(raw);
+      if (body.new_password !== body.confirm_password) throw new CloudDomainError("PASSWORD_AUTH_CONFIRMATION_MISMATCH", "password confirmation does not match", 400);
+      await verifyNativePasswordRecoveryOtp(runtime, { challengeId: body.challenge_id, otp: body.otp, newPassword: body.new_password });
+      return reply.type("text/html; charset=utf-8").header("cache-control", "no-store").send("<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>PlanLoop password reset</title><p>Your PlanLoop password has been reset. You can now sign in from Desktop.</p>");
+    } catch (error) {
+      const domain = asCloudError(error, "HUMAN_AUTH_RECOVERY_REJECTED", 401);
       return reply.code(domain.httpStatus).send({ error: domain.code });
     }
   });
@@ -574,6 +654,101 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       return reply.code(domain.httpStatus).send({ error: domain.code });
     }
   });
+
+  /** Bounded Cloud Admin user-access management. Only a PlanLoop-native
+   * owner/admin bearer may reach these routes; passwords and operator keys are
+   * never accepted by the surface. */
+  if (dependencies.cloudAdminAccess) {
+    app.get("/v1/admin/workspaces", async (request, reply) => {
+      try {
+        const identity = await validateHumanBearer(request, dependencies);
+        return reply.send({ workspaces: await dependencies.cloudAdminAccess!.listWorkspaces(identity) });
+      } catch (error) {
+        const domain = asCloudError(error, "CLOUD_ADMIN_WORKSPACE_LIST_REJECTED", 403);
+        return reply.code(domain.httpStatus).send({ error: domain.code });
+      }
+    });
+
+    app.get("/v1/admin/workspaces/:workspaceId/users", async (request, reply) => {
+      try {
+        const params = cloudAdminWorkspacePathSchema.parse(request.params);
+        const actor = await requireCloudAdmin(request, params.workspaceId, dependencies);
+        return reply.send({ users: await dependencies.cloudAdminAccess!.listUsers(actor) });
+      } catch (error) {
+        const domain = asCloudError(error, "CLOUD_ADMIN_USER_LIST_REJECTED", 403);
+        return reply.code(domain.httpStatus).send({ error: domain.code });
+      }
+    });
+
+    app.get("/v1/admin/workspaces/:workspaceId/users/:userId", async (request, reply) => {
+      try {
+        const params = cloudAdminUserPathSchema.parse(request.params);
+        const actor = await requireCloudAdmin(request, params.workspaceId, dependencies);
+        return reply.send({ user: await dependencies.cloudAdminAccess!.getUser(actor, params.userId) });
+      } catch (error) {
+        const domain = asCloudError(error, "CLOUD_ADMIN_USER_DETAIL_REJECTED", 403);
+        return reply.code(domain.httpStatus).send({ error: domain.code });
+      }
+    });
+
+    app.post("/v1/admin/workspaces/:workspaceId/users/invite", async (request, reply) => {
+      try {
+        const params = cloudAdminWorkspacePathSchema.parse(request.params);
+        const body = cloudAdminInviteSchema.parse(request.body);
+        const actor = await requireCloudAdmin(request, params.workspaceId, dependencies);
+        return reply.code(201).send(await dependencies.cloudAdminAccess!.inviteUser(actor, body));
+      } catch (error) {
+        const domain = asCloudError(error, "CLOUD_ADMIN_INVITE_REJECTED", 403);
+        return reply.code(domain.httpStatus).send({ error: domain.code });
+      }
+    });
+
+    app.patch("/v1/admin/workspaces/:workspaceId/memberships/:membershipId/role", async (request, reply) => {
+      try {
+        const params = cloudAdminMembershipPathSchema.parse(request.params);
+        const body = cloudAdminRoleSchema.parse(request.body);
+        const actor = await requireCloudAdmin(request, params.workspaceId, dependencies);
+        return reply.send({ user: await dependencies.cloudAdminAccess!.changeRole(actor, params.membershipId, body.role) });
+      } catch (error) {
+        const domain = asCloudError(error, "CLOUD_ADMIN_ROLE_UPDATE_REJECTED", 403);
+        return reply.code(domain.httpStatus).send({ error: domain.code });
+      }
+    });
+
+    app.patch("/v1/admin/workspaces/:workspaceId/memberships/:membershipId/status", async (request, reply) => {
+      try {
+        const params = cloudAdminMembershipPathSchema.parse(request.params);
+        const body = cloudAdminMembershipStatusSchema.parse(request.body);
+        const actor = await requireCloudAdmin(request, params.workspaceId, dependencies);
+        return reply.send({ user: await dependencies.cloudAdminAccess!.changeMembershipStatus(actor, params.membershipId, body.status) });
+      } catch (error) {
+        const domain = asCloudError(error, "CLOUD_ADMIN_MEMBERSHIP_STATUS_REJECTED", 403);
+        return reply.code(domain.httpStatus).send({ error: domain.code });
+      }
+    });
+
+    app.post("/v1/admin/workspaces/:workspaceId/memberships/:membershipId/resend-activation", async (request, reply) => {
+      try {
+        const params = cloudAdminMembershipPathSchema.parse(request.params);
+        const actor = await requireCloudAdmin(request, params.workspaceId, dependencies);
+        return reply.send(await dependencies.cloudAdminAccess!.resendActivation(actor, params.membershipId));
+      } catch (error) {
+        const domain = asCloudError(error, "CLOUD_ADMIN_ACTIVATION_RESEND_REJECTED", 403);
+        return reply.code(domain.httpStatus).send({ error: domain.code });
+      }
+    });
+
+    app.post("/v1/admin/workspaces/:workspaceId/memberships/:membershipId/password-recovery", async (request, reply) => {
+      try {
+        const params = cloudAdminMembershipPathSchema.parse(request.params);
+        const actor = await requireCloudAdmin(request, params.workspaceId, dependencies);
+        return reply.send(await dependencies.cloudAdminAccess!.requestPasswordRecovery(actor, params.membershipId));
+      } catch (error) {
+        const domain = asCloudError(error, "CLOUD_ADMIN_PASSWORD_RECOVERY_REJECTED", 403);
+        return reply.code(domain.httpStatus).send({ error: domain.code });
+      }
+    });
+  }
 
   if (dependencies.ownerSubjectRebind) {
     app.post("/v1/operator/owner-subject-rebind", async (request, reply) => {
