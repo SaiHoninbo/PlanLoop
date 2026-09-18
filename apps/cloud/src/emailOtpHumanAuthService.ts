@@ -389,8 +389,8 @@ function escapeHtml(value: string): string {
   return value.replace(/[&<>"']/gu, character => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" })[character] ?? character);
 }
 
-function page(title: string, body: string): string {
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(title)}</title></head><body><main><h1>${escapeHtml(title)}</h1>${body}</main></body></html>`;
+function page(title: string, body: string, script = ""): string {
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light"><title>${escapeHtml(title)}</title><style>:root{font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#172033;background:#f7f8fc}*{box-sizing:border-box}body{margin:0;min-height:100vh;background:radial-gradient(circle at 15% 0,#eef0ff 0,transparent 38%),#f7f8fc}main{min-height:100vh;display:grid;place-items:center;padding:clamp(1rem,5vw,3rem)}.auth-shell{width:min(100%,460px)}.auth-card{background:#fff;border:1px solid #e5e7f0;border-radius:22px;box-shadow:0 20px 60px #25315b18;padding:clamp(1.5rem,5vw,2.5rem);display:grid;gap:1.25rem}.brand{display:flex;align-items:center;gap:.7rem;color:#4338ca;font-weight:750;letter-spacing:-.02em}.brand-mark{display:grid;place-items:center;width:2.25rem;height:2.25rem;border-radius:.75rem;background:linear-gradient(135deg,#4f46e5,#7c3aed);color:#fff;font-weight:800;box-shadow:0 8px 18px #4f46e533}.auth-card h1{margin:0;font-size:clamp(1.65rem,4vw,2rem);letter-spacing:-.035em}.auth-card .lead{margin:0;color:#667085;line-height:1.55}.auth-card form{border:0;padding:0;display:grid;gap:.85rem}label{display:grid;gap:.4rem;font-weight:600;color:#344054}input,button{font:inherit;min-height:48px;padding:.7rem .8rem;border-radius:10px;border:1px solid #cfd5e3}input:focus{outline:3px solid #c7d2fe;border-color:#6366f1}button{cursor:pointer;background:#4f46e5;color:#fff;border:0;font-weight:700}button:hover{background:#4338ca}.password-field{display:grid;grid-template-columns:1fr auto;gap:.5rem}.password-field button{background:#eef2ff;color:#3730a3;border:1px solid #c7d2fe;padding-inline:.85rem}.muted{color:#667085}.auth-help{margin:0;color:#667085;font-size:.92rem;line-height:1.5}.auth-footer{margin:0;text-align:center;color:#98a2b3;font-size:.82rem}</style></head><body><main><div class="auth-shell"><section class="auth-card" aria-labelledby="page-title"><div class="brand"><span class="brand-mark" aria-hidden="true">P</span><span>PlanLoop Cloud</span></div><h1 id="page-title">${escapeHtml(title)}</h1>${body}<p class="auth-footer">PlanLoop Cloud</p></section></div></main>${script}</body></html>`;
 }
 
 export async function beginEmailOtpAuthorization(runtime: EmailOtpRuntime, request: HumanAuthorizationRequest): Promise<{ transaction: string; html: string }> {
@@ -416,7 +416,7 @@ export async function beginEmailOtpAuthorization(runtime: EmailOtpRuntime, reque
   const escaped = escapeHtml(transaction);
   return {
     transaction,
-    html: page("Sign in to PlanLoop", `<p>Use your approved PlanLoop email address.</p><form method="post" action="/v1/auth/human/otp/request"><input type="hidden" name="transaction" value="${escaped}"><label>Email <input name="email" type="email" autocomplete="email" required maxlength="320"></label><button type="submit">Send verification code</button></form>`),
+    html: page("Sign in to PlanLoop", `<p class="lead">Use your approved PlanLoop email address.</p><form method="post" action="/v1/auth/human/otp/request"><input type="hidden" name="transaction" value="${escaped}"><label>Email <input name="email" type="email" autocomplete="email" required maxlength="320"></label><button type="submit">Send verification code</button></form><p class="auth-help">New to PlanLoop or forgot your password? Ask your PlanLoop administrator to send an activation or recovery email.</p>`, `<script>document.querySelectorAll('[data-password-toggle]').forEach(button=>button.addEventListener('click',()=>{const input=document.querySelector('#'+button.dataset.passwordToggle);if(!input)return;const visible=input.type==='text';input.type=visible?'password':'text';button.textContent=visible?'Show':'Hide';button.setAttribute('aria-label',visible?'Show password':'Hide password')}));</script>`),
   };
 }
 
@@ -432,7 +432,7 @@ export async function beginPasswordAuthorization(runtime: EmailOtpRuntime, reque
       .replace("Send verification code", "Sign in with password")
       .replace("Use your approved PlanLoop email address.", "Sign in with your PlanLoop email and password.")
       .replace('name="email" type="email"', 'name="email" type="email"')
-      .replace('</label><button type="submit">Sign in with password</button>', '</label><label>Password <input name="password" type="password" autocomplete="current-password" required maxlength="512"></label><button type="submit">Sign in with password</button>'),
+      .replace('</label><button type="submit">Sign in with password</button>', '</label><label>Password <span class="password-field"><input id="password" name="password" type="password" autocomplete="current-password" required maxlength="512"><button type="button" data-password-toggle="password" aria-label="Show password">Show</button></span></label><button type="submit">Sign in with password</button>'),
   };
 }
 
