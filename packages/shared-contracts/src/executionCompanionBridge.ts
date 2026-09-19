@@ -5,6 +5,7 @@ export const EXECUTION_COMPANION_BRIDGE_CONTRACT_VERSION = 1 as const;
 export const EXECUTION_COMPANION_BRIDGE_PROTOCOL = "execution-companion-bridge" as const;
 export const BRIDGE_TIMEOUT_MIN_MS = 100 as const;
 export const BRIDGE_TIMEOUT_MAX_MS = 300_000 as const;
+export const BRIDGE_RETRY_AFTER_MAX_MS = 86_400_000 as const;
 export const BRIDGE_CLOCK_SKEW_MS = 300_000 as const;
 
 export const DIRECTIVE_KINDS = [
@@ -41,6 +42,15 @@ export const SAFE_ERROR_CODES = [
   "IDENTITY_MISMATCH",
   "EVIDENCE_HASH_MISMATCH",
   "INTERNAL_RETRYABLE",
+  "USAGE_LIMIT_EXHAUSTED",
+  "QUOTA_EXHAUSTED",
+  "RATE_LIMITED",
+  "CAPACITY_EXHAUSTED",
+  "STALL_DETECTED",
+  "EXECUTOR_DEAD",
+  "LEASE_LOST",
+  "EXTERNAL_DEPENDENCY",
+  "MATERIAL_GATE_REQUIRED",
 ] as const;
 export type SafeErrorCode = typeof SAFE_ERROR_CODES[number];
 
@@ -103,6 +113,8 @@ export interface SafeError {
   code: SafeErrorCode;
   retryable: boolean;
   retryAfterMs: number | null;
+  /** Optional provider reset boundary; it never authorizes an executor swap. */
+  resetAt?: string | null;
   message: string;
 }
 
@@ -396,12 +408,13 @@ export function parseDirectiveRequest(input: unknown): DirectiveRequestEnvelope 
 function parseSafeError(value: unknown): SafeError | null {
   if (value === null) return null;
   if (!isRecord(value)) throw new Error("Invalid bridge safe error");
-  assertKnownKeys(value, new Set(["code", "retryable", "retryAfterMs", "message"]), "Invalid bridge safe error");
+  assertKnownKeys(value, new Set(["code", "retryable", "retryAfterMs", "resetAt", "message"]), "Invalid bridge safe error");
   if (typeof value.code !== "string" || !(SAFE_ERROR_CODES as readonly string[]).includes(value.code)) throw new Error("Invalid bridge safe error code");
   if (typeof value.retryable !== "boolean") throw new Error("Invalid bridge safe error retryability");
-  if (value.retryAfterMs !== null && (typeof value.retryAfterMs !== "number" || value.retryAfterMs < 0 || value.retryAfterMs > BRIDGE_TIMEOUT_MAX_MS)) throw new Error("Invalid bridge retry delay");
+  if (value.retryAfterMs !== null && (typeof value.retryAfterMs !== "number" || !Number.isSafeInteger(value.retryAfterMs) || value.retryAfterMs < 0 || value.retryAfterMs > BRIDGE_RETRY_AFTER_MAX_MS)) throw new Error("Invalid bridge retry delay");
+  if (value.resetAt !== undefined && value.resetAt !== null) requiredTimestamp(value.resetAt, "resetAt");
   if (typeof value.message !== "string" || !SAFE_TEXT.test(value.message) || SECRET_KEY.test(value.message)) throw new Error("Unsafe bridge error message");
-  return { code: value.code as SafeErrorCode, retryable: value.retryable, retryAfterMs: value.retryAfterMs as number | null, message: value.message };
+  return { code: value.code as SafeErrorCode, retryable: value.retryable, retryAfterMs: value.retryAfterMs as number | null, ...(value.resetAt === undefined ? {} : { resetAt: value.resetAt as string | null }), message: value.message };
 }
 
 const EVENT_KEYS = new Set([

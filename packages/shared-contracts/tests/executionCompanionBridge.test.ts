@@ -135,6 +135,17 @@ describe("execution companion bridge contracts", () => {
       safeError: null,
     });
     expect(event.sequence).toBe(1);
+    const capacityEvent = parseExecutionEvent({
+      ...event,
+      safeError: {
+        code: "USAGE_LIMIT_EXHAUSTED",
+        retryable: true,
+        retryAfterMs: 86_400_000,
+        resetAt: "2099-01-02T00:00:00.000Z",
+        message: "provider capacity is temporarily unavailable",
+      },
+    });
+    expect(capacityEvent.safeError?.resetAt).toBe("2099-01-02T00:00:00.000Z");
     expect(() => parseExecutionEvent({ ...event, summary: "token=abc" })).toThrow(/Unsafe/);
     expect(() => parseExecutionEvent({ ...event, issuedAt: "2099-01-01T00:02:00.000Z", expiresAt: "2099-01-01T00:01:00.000Z" }, Date.parse(now))).toThrow(/expiry precedes/);
     expect(() => parseExecutionEvent({ ...event, issuedAt: "2099-01-01T01:00:00.000Z", expiresAt: "2099-01-01T01:10:00.000Z" }, Date.parse(now))).toThrow(/future/);
