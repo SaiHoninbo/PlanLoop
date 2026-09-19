@@ -36,6 +36,7 @@ import type { NativeHumanAuthRuntime } from "./nativeHumanAuthService.js";
 import { PrismaNativeHumanAuthIdentityStore, PrismaNativeHumanAuthStore } from "./stores/prismaNativeHumanAuthStore.js";
 import { PrismaPasswordCredentialStore } from "./stores/prismaPasswordCredentialStore.js";
 import { CloudflareEmailVerificationDelivery } from "./cloudflareEmailVerificationDelivery.js";
+import { createFreshSessionDiscoveryResolvers } from "./freshSessionWorkContextDiscoveryService.js";
 
 /**
  * Resolve the port supplied by the deployment runtime.
@@ -154,6 +155,9 @@ export async function createProductionServer(
   // creating actor/admission/cutover/retirement evidence.
   const rehashAuthorizer = config.subjectHashRuntimeEnabled ? new PrismaSubjectHashRehashClaimAuthorizer(prisma) : null;
   const membershipStore = new PrismaMembershipStore(prisma, config.subjectHashSecret!, config.subjectHashPreviousSecret, rehashAuthorizer);
+  const freshSessionDiscovery = config.subjectHashSecret
+    ? createFreshSessionDiscoveryResolvers({ prisma, subjectHashSecret: config.subjectHashSecret, previousSubjectHashSecret: config.subjectHashPreviousSecret })
+    : undefined;
   const subjectHashProduction: SubjectHashProductionWiring | undefined = config.subjectHashRuntimeEnabled
     ? createSubjectHashProductionWiring({
       prisma,
@@ -291,6 +295,8 @@ export async function createProductionServer(
     managedTransportBootstrap,
     onDeviceRevokedTransport,
     resolveMembership: (identity, workspaceId) => membershipStore.resolveMembership(identity, workspaceId),
+    resolveFreshSessionWorkspaces: freshSessionDiscovery?.resolveFreshSessionWorkspaces,
+    resolveFreshSessionRepositories: freshSessionDiscovery?.resolveFreshSessionRepositories,
     recoverMembership,
     onMembershipResolutionRejected: logMembershipResolutionRejected,
     readiness: () => assertDatabaseReady(prisma),

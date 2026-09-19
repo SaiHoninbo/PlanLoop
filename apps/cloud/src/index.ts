@@ -20,6 +20,7 @@ export * from "./managedExecutionAuthority.js";
 export * from "./vcltService.js";
 export * from "./engineeringIntentService.js";
 export * from "./freshSessionWorkContextService.js";
+export * from "./freshSessionWorkContextDiscoveryService.js";
 export * from "./materialAuthorizationService.js";
 export * from "./pluginHumanBearerExchangeService.js";
 export * from "./firstPartyHumanAuthService.js";

@@ -41,6 +41,7 @@ import { getGoalVclt } from "./vcltService.js";
 import { appendEngineeringIntentRevision, createEngineeringIntent, linkEngineeringIntentGoal, projectPmBootstrap, readEngineeringIntent, recordEngineeringProposalDecision } from "./engineeringIntentService.js";
 import { readAuthoritativeEngineeringWorkStatus } from "./engineeringWorkStatusService.js";
 import { readFreshSessionWorkContext } from "./freshSessionWorkContextService.js";
+import { resolveFreshSessionWorkContextDiscovery, type FreshSessionRepositoryResolution, type FreshSessionWorkspaceResolution } from "./freshSessionWorkContextDiscoveryService.js";
 import { consumeMaterialAuthorization, readMaterialAuthorization } from "./materialAuthorizationService.js";
 import { issueManagedTransportBootstrap, type ManagedTransportBootstrapRuntime } from "./managedTransportBootstrapService.js";
 import { assertApprovedPluginIssuer } from "./pluginHumanBearerExchangeService.js";
@@ -144,6 +145,7 @@ const devicePathSchema = z.object({ deviceId: uuid }).strict();
 const enrollmentRequestPathSchema = z.object({ requestId: uuid }).strict();
 const controlSessionPathSchema = z.object({ sessionId: uuid }).strict();
 const goalBindingReadbackQuerySchema = z.object({ codexGoalId: z.string().trim().min(1).max(256).optional() }).strict();
+const freshSessionDiscoveryQuerySchema = z.object({ workspaceId: uuid.optional(), repositoryId: uuid.optional(), projectRef: z.string().trim().min(1).max(256).regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/u).optional() }).strict();
 const freshSessionWorkContextQuerySchema = z.object({ workspaceId: uuid, sessionId: uuid, deviceId: uuid.optional() }).strict();
 const materialAuthorizationPathSchema = z.object({ approvalRef: z.string().trim().min(1).max(256) }).strict();
 const materialAuthorizationReadbackQuerySchema = z.object({
@@ -476,6 +478,9 @@ export interface CloudAppDependencies {
   authoritySnapshotStore?: AuthoritySnapshotStore;
   desktopConcurrencyStore?: DesktopConcurrencyStore;
   repoLocalAuthorityPrisma?: PrismaClient;
+  /** Read-only pre-ControlSession discovery over the existing identity stores. */
+  resolveFreshSessionWorkspaces?: (identity: ValidatedCloudIdentity) => Promise<FreshSessionWorkspaceResolution>;
+  resolveFreshSessionRepositories?: (identity: ValidatedCloudIdentity, workspaceId: string) => Promise<FreshSessionRepositoryResolution>;
   ownerSubjectRebind?: OwnerSubjectRebindRuntime;
   ownerSubjectReadback?: OwnerSubjectReadbackRuntime;
   providerBindingReconciliation?: ProviderBindingReconciliationRuntime;
@@ -1642,6 +1647,46 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       return reply.send(readback);
     } catch (error) {
       const domain = asCloudError(error, "ENGINEERING_WORK_STATUS_CAPABILITY_READ_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  // Fresh Desktop clean-install discovery is deliberately pre-ControlSession:
+  // it is human-authenticated, read-only candidate projection only. It does
+  // not create a session, bind a repository, create an Intent, or authorize
+  // execution. The later capability route below is a different stage and
+  // remains session/capability scoped.
+  app.get("/v1/fresh-session-work-context", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.engineeringIntentPrisma || !dependencies.resolveFreshSessionWorkspaces || !dependencies.resolveFreshSessionRepositories) {
+        throw new CloudDomainError("FRESH_SESSION_DISCOVERY_UNAVAILABLE", "fresh-session work-context discovery is not configured", 503);
+      }
+      const query = freshSessionDiscoveryQuerySchema.parse(request.query);
+      const identity = await validateHumanBearer(request, dependencies);
+      const workspaces = await dependencies.resolveFreshSessionWorkspaces(identity);
+      const identityCanAutoSelect = workspaces.identityResolution === "NEW_ONLY" || workspaces.identityResolution === "OLD_ONLY";
+      const selectedWorkspace = query.workspaceId
+        ? workspaces.workspaces.find(candidate => candidate.workspaceId === query.workspaceId)
+        : !workspaces.truncated && identityCanAutoSelect && workspaces.workspaces.length === 1
+          ? workspaces.workspaces[0]
+          : undefined;
+      const repositories = selectedWorkspace
+        ? await dependencies.resolveFreshSessionRepositories(identity, selectedWorkspace.workspaceId)
+        : { repositories: [], truncated: false };
+      return reply.send(await resolveFreshSessionWorkContextDiscovery(dependencies.engineeringIntentPrisma, {
+        organizationId: identity.organizationId,
+        workspaceId: query.workspaceId ?? null,
+        repositoryId: query.repositoryId ?? null,
+        projectRef: query.projectRef ?? null,
+        identityResolution: workspaces.identityResolution,
+        workspaceCandidates: workspaces.workspaces,
+        workspaceCandidatesTruncated: workspaces.truncated,
+        repositoryCandidates: repositories.repositories,
+        repositoryCandidatesTruncated: repositories.truncated,
+      }));
+    } catch (error) {
+      const domain = asCloudError(error, "FRESH_SESSION_WORK_CONTEXT_DISCOVERY_REJECTED", 400);
       return reply.code(domain.httpStatus).send({ error: domain.code });
     }
   });
