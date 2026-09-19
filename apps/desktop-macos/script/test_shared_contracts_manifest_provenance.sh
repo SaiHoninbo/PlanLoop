@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+TEMP_ROOT="$(mktemp -d /private/tmp/planloop-shared-contracts-manifest.XXXXXX)"
+
+cleanup() {
+  rm -rf "$TEMP_ROOT"
+}
+trap cleanup EXIT
+
+fail() {
+  echo "Shared Contracts manifest provenance regression failed: $*" >&2
+  exit 1
+}
+
+assert_eq() {
+  local expected="$1" actual="$2" message="$3"
+  [[ "$expected" == "$actual" ]] || fail "$message (expected $expected, got $actual)"
+}
+
+export PLANLOOP_BUILD_AND_RUN_SOURCE_ONLY=true
+source "$ROOT_DIR/script/build_and_run.sh"
+
+MCP_BUILD_SOURCE_DIR="$TEMP_ROOT/mcp"
+APP_RESOURCES="$TEMP_ROOT/resources"
+mkdir -p "$MCP_BUILD_SOURCE_DIR/dist" "$APP_RESOURCES"
+printf '%s\n' 'emitted MCP artifact' > "$MCP_BUILD_SOURCE_DIR/dist/index.js"
+printf '%s\n' '{"name":"shared-contracts-fixture"}' > "$MCP_BUILD_SOURCE_DIR/package-lock.json"
+
+MCP_SOURCE_SNAPSHOT_DIGEST=""
+MCP_SOURCE_HEAD_CONTEXT="1111111111111111111111111111111111111111"
+MCP_SOURCE_COMMIT="2222222222222222222222222222222222222222"
+MCP_SOURCE_TREE="3333333333333333333333333333333333333333"
+MCP_REVIEW_SOURCE_COMMIT="4444444444444444444444444444444444444444"
+MCP_REVIEW_SOURCE_TREE="5555555555555555555555555555555555555555"
+MCP_SHARED_SOURCE_COMMIT="6666666666666666666666666666666666666666"
+MCP_SHARED_SOURCE_TREE="7777777777777777777777777777777777777777"
+MCP_SHARED_PACKAGE_LOCK_SHA256="$(sha256_file "$MCP_BUILD_SOURCE_DIR/package-lock.json")"
+
+cat > "$APP_RESOURCES/runtime-manifest.json" <<'JSON'
+{
+  "planloop_mcp": {
+    "source_head_context": "1111111111111111111111111111111111111111",
+    "source_commit": "2222222222222222222222222222222222222222",
+    "source_tree": "3333333333333333333333333333333333333333",
+    "package_lock_sha256": "9999999999999999999999999999999999999999999999999999999999999999",
+    "artifact_sha256": "stale-mcp-artifact"
+  },
+  "shared_contracts": {
+    "source_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "source_tree": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "package_lock_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+  },
+  "review_skills": {
+    "source_commit": "4444444444444444444444444444444444444444",
+    "source_tree": "5555555555555555555555555555555555555555"
+  }
+}
+JSON
+
+cp "$APP_RESOURCES/runtime-manifest.json" "$TEMP_ROOT/template.json"
+write_staged_mcp_manifest
+
+manifest="$APP_RESOURCES/runtime-manifest.json"
+assert_eq "$MCP_SHARED_SOURCE_COMMIT" "$(jq -r '.shared_contracts.source_commit' "$manifest")" "actual Shared Contracts source commit must replace stale metadata"
+assert_eq "$MCP_SHARED_SOURCE_TREE" "$(jq -r '.shared_contracts.source_tree' "$manifest")" "actual Shared Contracts source tree must be emitted"
+assert_eq "$MCP_SHARED_PACKAGE_LOCK_SHA256" "$(jq -r '.shared_contracts.package_lock_sha256' "$manifest")" "actual Shared Contracts package-lock digest must be emitted"
+assert_eq "$MCP_SOURCE_COMMIT" "$(jq -r '.planloop_mcp.source_commit' "$manifest")" "PlanLoopMCP provenance must remain unchanged"
+assert_eq "$MCP_SOURCE_TREE" "$(jq -r '.planloop_mcp.source_tree' "$manifest")" "PlanLoopMCP tree must remain unchanged"
+assert_eq "$MCP_REVIEW_SOURCE_COMMIT" "$(jq -r '.review_skills.source_commit' "$manifest")" "Review Skills provenance must remain unchanged"
+assert_eq "$MCP_REVIEW_SOURCE_TREE" "$(jq -r '.review_skills.source_tree' "$manifest")" "Review Skills tree must remain unchanged"
+assert_eq "$(sha256_file "$MCP_BUILD_SOURCE_DIR/dist/index.js")" "$(jq -r '.planloop_mcp.artifact_sha256' "$manifest")" "MCP artifact digest must match emitted bytes"
+
+# Exercise the snapshot writer branch as well. The source identity values are
+# still derived from the same build input; only the snapshot marker changes.
+cp "$TEMP_ROOT/template.json" "$manifest"
+MCP_SOURCE_SNAPSHOT_DIGEST="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+write_staged_mcp_manifest
+assert_eq "$MCP_SOURCE_SNAPSHOT_DIGEST" "$(jq -r '.planloop_mcp.source_snapshot_digest' "$manifest")" "snapshot identity must be preserved"
+assert_eq "$MCP_SHARED_SOURCE_COMMIT" "$(jq -r '.shared_contracts.source_commit' "$manifest")" "snapshot branch must emit Shared Contracts source commit"
+assert_eq "$MCP_SHARED_SOURCE_TREE" "$(jq -r '.shared_contracts.source_tree' "$manifest")" "snapshot branch must emit Shared Contracts source tree"
+assert_eq "$MCP_SHARED_PACKAGE_LOCK_SHA256" "$(jq -r '.shared_contracts.package_lock_sha256' "$manifest")" "snapshot branch must emit Shared Contracts package-lock digest"
+
+echo "Shared Contracts manifest provenance regression: PASS"

@@ -31,6 +31,9 @@ MCP_SOURCE_TREE=""
 MCP_SOURCE_SNAPSHOT_DIGEST=""
 MCP_REVIEW_SOURCE_COMMIT=""
 MCP_REVIEW_SOURCE_TREE=""
+MCP_SHARED_SOURCE_COMMIT=""
+MCP_SHARED_SOURCE_TREE=""
+MCP_SHARED_PACKAGE_LOCK_SHA256=""
 REVIEW_SKILLS_INPUT_DIR=""
 REVIEW_SKILLS_SOURCE_DIR=""
 REVIEW_SKILLS_BUILD_DIR=""
@@ -427,8 +430,15 @@ verify_runtime_inputs() {
   MCP_SOURCE_TREE="$(git -C "$MCP_SOURCE_REPO" rev-parse HEAD:components/planloop-mcp)"
   MCP_REVIEW_SOURCE_COMMIT="$(git -C "$MCP_SOURCE_REPO" log -1 --format=%H -- packages/planloop-review-skills)"
   MCP_REVIEW_SOURCE_TREE="$(git -C "$MCP_SOURCE_REPO" rev-parse HEAD:packages/planloop-review-skills)"
+  MCP_SHARED_SOURCE_COMMIT="$(git -C "$MCP_SOURCE_REPO" log -1 --format=%H -- packages/shared-contracts)"
+  MCP_SHARED_SOURCE_TREE="$(git -C "$MCP_SOURCE_REPO" rev-parse HEAD:packages/shared-contracts)"
+  MCP_SHARED_PACKAGE_LOCK_SHA256="$(sha256_file "$MCP_SOURCE_REPO/packages/shared-contracts/package-lock.json")"
   [[ "$MCP_SOURCE_HEAD_CONTEXT" =~ ^[0-9a-f]{40}$ && "$MCP_SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ && "$MCP_SOURCE_TREE" =~ ^[0-9a-f]{40}$ ]] || {
     echo "MCP source provenance is not exact-HEAD content addressed." >&2
+    exit 1
+  }
+  [[ "$MCP_SHARED_SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ && "$MCP_SHARED_SOURCE_TREE" =~ ^[0-9a-f]{40}$ && "$MCP_SHARED_PACKAGE_LOCK_SHA256" =~ ^[0-9a-f]{64}$ ]] || {
+    echo "Shared Contracts source provenance is not exact-HEAD content addressed." >&2
     exit 1
   }
 
@@ -640,9 +650,12 @@ write_staged_mcp_manifest() {
       --arg snapshot "$MCP_SOURCE_SNAPSHOT_DIGEST" \
       --arg review_commit "$MCP_REVIEW_SOURCE_COMMIT" \
       --arg review_tree "$MCP_REVIEW_SOURCE_TREE" \
+      --arg shared_commit "$MCP_SHARED_SOURCE_COMMIT" \
+      --arg shared_tree "$MCP_SHARED_SOURCE_TREE" \
+      --arg shared_lock "$MCP_SHARED_PACKAGE_LOCK_SHA256" \
       --arg artifact "$artifact_sha" \
       --arg lock "$lock_sha" \
-      '.planloop_mcp.source_head_context = $head | .planloop_mcp.source_commit = $commit | .planloop_mcp.source_tree = $tree | .planloop_mcp.source_snapshot_digest = $snapshot | .planloop_mcp.package_lock_sha256 = $lock | .planloop_mcp.artifact_sha256 = $artifact | .review_skills.source_commit = $review_commit | .review_skills.source_tree = $review_tree' \
+      '.planloop_mcp.source_head_context = $head | .planloop_mcp.source_commit = $commit | .planloop_mcp.source_tree = $tree | .planloop_mcp.source_snapshot_digest = $snapshot | .planloop_mcp.package_lock_sha256 = $lock | .planloop_mcp.artifact_sha256 = $artifact | .shared_contracts.source_commit = $shared_commit | .shared_contracts.source_tree = $shared_tree | .shared_contracts.package_lock_sha256 = $shared_lock | .review_skills.source_commit = $review_commit | .review_skills.source_tree = $review_tree' \
       "$destination" > "$temporary"
   else
     jq \
@@ -651,9 +664,12 @@ write_staged_mcp_manifest() {
       --arg tree "$MCP_SOURCE_TREE" \
       --arg review_commit "$MCP_REVIEW_SOURCE_COMMIT" \
       --arg review_tree "$MCP_REVIEW_SOURCE_TREE" \
+      --arg shared_commit "$MCP_SHARED_SOURCE_COMMIT" \
+      --arg shared_tree "$MCP_SHARED_SOURCE_TREE" \
+      --arg shared_lock "$MCP_SHARED_PACKAGE_LOCK_SHA256" \
       --arg artifact "$artifact_sha" \
       --arg lock "$lock_sha" \
-      'del(.planloop_mcp.source_snapshot_digest) | .planloop_mcp.source_identity_type = "GIT_EXACT_HEAD" | .planloop_mcp.source_head_context = $head | .planloop_mcp.source_commit = $commit | .planloop_mcp.source_tree = $tree | .planloop_mcp.package_lock_sha256 = $lock | .planloop_mcp.artifact_sha256 = $artifact | .review_skills.source_commit = $review_commit | .review_skills.source_tree = $review_tree' \
+      'del(.planloop_mcp.source_snapshot_digest) | .planloop_mcp.source_identity_type = "GIT_EXACT_HEAD" | .planloop_mcp.source_head_context = $head | .planloop_mcp.source_commit = $commit | .planloop_mcp.source_tree = $tree | .planloop_mcp.package_lock_sha256 = $lock | .planloop_mcp.artifact_sha256 = $artifact | .shared_contracts.source_commit = $shared_commit | .shared_contracts.source_tree = $shared_tree | .shared_contracts.package_lock_sha256 = $shared_lock | .review_skills.source_commit = $review_commit | .review_skills.source_tree = $review_tree' \
       "$destination" > "$temporary"
   fi
   mv "$temporary" "$destination"
@@ -691,6 +707,18 @@ stage_runtime() {
   assert_no_broken_bundle_symlinks
   cp "$MCP_MANIFEST" "$APP_RESOURCES/runtime-manifest.json"
   write_staged_mcp_manifest
+  [[ "$(jq -er '.shared_contracts.source_commit' "$APP_RESOURCES/runtime-manifest.json")" == "$MCP_SHARED_SOURCE_COMMIT" ]] || {
+    echo "Staged Shared Contracts source commit mismatch." >&2
+    exit 1
+  }
+  [[ "$(jq -er '.shared_contracts.source_tree' "$APP_RESOURCES/runtime-manifest.json")" == "$MCP_SHARED_SOURCE_TREE" ]] || {
+    echo "Staged Shared Contracts source tree mismatch." >&2
+    exit 1
+  }
+  [[ "$(jq -er '.shared_contracts.package_lock_sha256' "$APP_RESOURCES/runtime-manifest.json")" == "$MCP_SHARED_PACKAGE_LOCK_SHA256" ]] || {
+    echo "Staged Shared Contracts package-lock SHA-256 mismatch." >&2
+    exit 1
+  }
 }
 
 materialize_review_skills_dependency() {
