@@ -19,6 +19,8 @@ export * from "./stores/prismaProviderCandidateStore.js";
 export * from "./managedExecutionAuthority.js";
 export * from "./vcltService.js";
 export * from "./engineeringIntentService.js";
+export * from "./freshSessionWorkContextService.js";
+export * from "./materialAuthorizationService.js";
 export * from "./pluginHumanBearerExchangeService.js";
 export * from "./firstPartyHumanAuthService.js";
 export * from "./nativeHumanAuthService.js";

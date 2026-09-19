@@ -273,6 +273,7 @@ export async function createProductionServer(
     controlPlaneStore: new PrismaControlPlaneStore(prisma),
     goalBindingPrisma: prisma,
     engineeringIntentPrisma: prisma,
+    materialAuthorizationPrisma: prisma,
     projectsPrisma: prisma,
     repoLocalAuthorityPrisma: prisma,
     authoritySnapshotStore: new PrismaAuthoritySnapshotStore(prisma),

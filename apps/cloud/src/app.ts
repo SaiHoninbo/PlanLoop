@@ -40,6 +40,8 @@ import { batchDeleteProjectCards, createProject, createProjectCard, listProjectC
 import { getGoalVclt } from "./vcltService.js";
 import { appendEngineeringIntentRevision, createEngineeringIntent, linkEngineeringIntentGoal, projectPmBootstrap, readEngineeringIntent, recordEngineeringProposalDecision } from "./engineeringIntentService.js";
 import { readAuthoritativeEngineeringWorkStatus } from "./engineeringWorkStatusService.js";
+import { readFreshSessionWorkContext } from "./freshSessionWorkContextService.js";
+import { consumeMaterialAuthorization, readMaterialAuthorization } from "./materialAuthorizationService.js";
 import { issueManagedTransportBootstrap, type ManagedTransportBootstrapRuntime } from "./managedTransportBootstrapService.js";
 import { assertApprovedPluginIssuer } from "./pluginHumanBearerExchangeService.js";
 import { completeFirstPartyHumanToken, startFirstPartyHumanAuthorization, validatePlanLoopHumanBearer, PLANLOOP_HUMAN_AUTH_CLIENT_ID, PLANLOOP_HUMAN_AUTH_REDIRECT_URI, type FirstPartyHumanAuthRuntime, type HumanAuthorizationRequest, type HumanTokenRequest } from "./firstPartyHumanAuthService.js";
@@ -142,6 +144,32 @@ const devicePathSchema = z.object({ deviceId: uuid }).strict();
 const enrollmentRequestPathSchema = z.object({ requestId: uuid }).strict();
 const controlSessionPathSchema = z.object({ sessionId: uuid }).strict();
 const goalBindingReadbackQuerySchema = z.object({ codexGoalId: z.string().trim().min(1).max(256).optional() }).strict();
+const freshSessionWorkContextQuerySchema = z.object({ workspaceId: uuid, sessionId: uuid, deviceId: uuid.optional() }).strict();
+const materialAuthorizationPathSchema = z.object({ approvalRef: z.string().trim().min(1).max(256) }).strict();
+const materialAuthorizationReadbackQuerySchema = z.object({
+  workspaceId: uuid,
+  sessionId: uuid,
+  deviceId: uuid.optional(),
+  goalId: uuid,
+  operation: z.string().trim().min(1).max(256),
+  scopeDigest: z.string().regex(/^[a-f0-9]{64}$/iu),
+  targetDigest: z.string().regex(/^[a-f0-9]{64}$/iu).optional(),
+  planDigest: z.string().regex(/^[a-f0-9]{64}$/iu).optional(),
+  authorityRevision: z.coerce.number().int().positive(),
+}).strict();
+const materialAuthorizationConsumeSchema = z.object({
+  workspaceId: uuid,
+  sessionId: uuid,
+  deviceId: uuid,
+  goalId: uuid,
+  operation: z.string().trim().min(1).max(256),
+  scopeDigest: z.string().regex(/^[a-f0-9]{64}$/iu),
+  targetDigest: z.string().regex(/^[a-f0-9]{64}$/iu).nullable().optional(),
+  planDigest: z.string().regex(/^[a-f0-9]{64}$/iu).nullable().optional(),
+  authorityRevision: z.coerce.number().int().positive(),
+  consumedBy: z.string().trim().min(1).max(256),
+  consumptionRef: z.string().trim().min(1).max(256),
+}).strict();
 const capabilityPathSchema = z.object({ capabilityId: uuid }).strict();
 const controlSessionCreateSchema = z.object({ deviceId: uuid, workspaceId: uuid, projectRef: z.string().trim().min(1).max(256) }).strict();
 const projectRefSchema = z.object({ projectRef: z.string().trim().min(1).max(256) }).strict();
@@ -443,6 +471,7 @@ export interface CloudAppDependencies {
   controlPlaneStore?: ControlPlaneStore;
   goalBindingPrisma?: PrismaClient;
   engineeringIntentPrisma?: PrismaClient;
+  materialAuthorizationPrisma?: PrismaClient;
   projectsPrisma?: PrismaClient;
   authoritySnapshotStore?: AuthoritySnapshotStore;
   desktopConcurrencyStore?: DesktopConcurrencyStore;
@@ -1613,6 +1642,119 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       return reply.send(readback);
     } catch (error) {
       const domain = asCloudError(error, "ENGINEERING_WORK_STATUS_CAPABILITY_READ_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  // Fresh Desktop/MCP sessions consume the same Cloud session authority as
+  // engineering-work-status. This route is a readonly projection only: it
+  // never creates or binds a workspace, Intent, Goal, repository, or grant.
+  app.get("/v1/control-capabilities/fresh-session-work-context", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.engineeringIntentPrisma || !dependencies.controlPlaneStore) {
+        throw new CloudDomainError("RUNTIME_NOT_READY", "fresh-session work-context readback is not configured", 503);
+      }
+      const query = freshSessionWorkContextQuerySchema.parse(request.query);
+      const capability = await introspectReadonlyCapability(capabilityBearer(request), dependencies.controlPlaneStore);
+      if (!capability.scope.includes("readonly_filesystem")) {
+        throw new CloudDomainError("CAPABILITY_SCOPE_INVALID", "readonly filesystem capability scope is required", 403);
+      }
+      if (capability.workspaceId !== query.workspaceId || capability.sessionId !== query.sessionId || (query.deviceId !== undefined && query.deviceId !== capability.deviceId)) {
+        throw new CloudDomainError("CAPABILITY_STALE", "capability is not scoped to the requested control session", 401);
+      }
+      const session = await dependencies.controlPlaneStore.getSession(capability.sessionId);
+      if (
+        !session ||
+        session.status !== "ACTIVE" ||
+        session.workspaceId !== capability.workspaceId ||
+        session.deviceId !== capability.deviceId ||
+        session.repositoryId !== capability.repositoryId ||
+        session.activeGoalRef !== capability.activeGoalRef ||
+        session.authorityRevision !== capability.authorityRevision
+      ) {
+        throw new CloudDomainError("CAPABILITY_STALE", "capability no longer matches the active control authority", 401);
+      }
+      const readback = await readFreshSessionWorkContext(
+        { organizationId: session.organizationId, workspaceId: query.workspaceId, sessionId: query.sessionId, deviceId: query.deviceId },
+        { controlPlaneStore: dependencies.controlPlaneStore, engineeringIntentPrisma: dependencies.engineeringIntentPrisma },
+      );
+      if (readback.sessionId !== capability.sessionId || (readback.workspaceId !== null && readback.workspaceId !== capability.workspaceId) || readback.repositoryId !== session.repositoryId) {
+        throw new CloudDomainError("CAPABILITY_STALE", "fresh-session work-context is outside the capability authority", 401);
+      }
+      return reply.send(readback);
+    } catch (error) {
+      const domain = asCloudError(error, "FRESH_SESSION_WORK_CONTEXT_READ_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  // Material authorization readback is Cloud-owned and append-only. Issue,
+  // consume, and revoke remain service-level operations behind their own
+  // material policy; this capability route only proves the exact grant that a
+  // Desktop/Companion continuation is asking to reuse.
+  app.get<{ Params: { approvalRef: string } }>("/v1/control-capabilities/material-authorizations/:approvalRef", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.materialAuthorizationPrisma || !dependencies.controlPlaneStore || !dependencies.goalBindingPrisma) {
+        throw new CloudDomainError("RUNTIME_NOT_READY", "material authorization readback is not configured", 503);
+      }
+      const params = materialAuthorizationPathSchema.parse(request.params);
+      const query = materialAuthorizationReadbackQuerySchema.parse(request.query);
+      const capability = await introspectReadonlyCapability(capabilityBearer(request), dependencies.controlPlaneStore);
+      if (!capability.scope.includes("readonly_filesystem")) throw new CloudDomainError("CAPABILITY_SCOPE_INVALID", "readonly filesystem capability scope is required", 403);
+      if (capability.workspaceId !== query.workspaceId || capability.sessionId !== query.sessionId || (query.deviceId !== undefined && query.deviceId !== capability.deviceId)) throw new CloudDomainError("CAPABILITY_STALE", "capability is not scoped to the requested control session", 401);
+      const session = await dependencies.controlPlaneStore.getSession(capability.sessionId);
+      if (!session || session.status !== "ACTIVE" || session.workspaceId !== capability.workspaceId || session.deviceId !== capability.deviceId || session.repositoryId !== capability.repositoryId || session.activeGoalRef !== capability.activeGoalRef || session.authorityRevision !== capability.authorityRevision) throw new CloudDomainError("CAPABILITY_STALE", "capability no longer matches the active control authority", 401);
+      const goal = await (dependencies.goalBindingPrisma as any).goal.findUnique({ where: { id_organizationId_workspaceId: { id: query.goalId, organizationId: session.organizationId, workspaceId: session.workspaceId } }, select: { id: true, codexGoalId: true, status: true } });
+      if (!goal || goal.id !== query.goalId || goal.status !== "ACTIVE" || goal.codexGoalId !== capability.activeGoalRef) throw new CloudDomainError("CAPABILITY_STALE", "material authorization Goal is outside the active capability authority", 401);
+      const grant = await readMaterialAuthorization(dependencies.materialAuthorizationPrisma, session.organizationId, params.approvalRef);
+      if (grant.goalId !== query.goalId || grant.operation !== query.operation || grant.scopeDigest !== query.scopeDigest.toLowerCase() || grant.targetDigest !== (query.targetDigest?.toLowerCase() ?? null) || grant.planDigest !== (query.planDigest?.toLowerCase() ?? null) || grant.authorityRevision !== query.authorityRevision) throw new CloudDomainError("MATERIAL_AUTHORIZATION_SCOPE_MISMATCH", "material authorization does not match the exact requested operation", 409);
+      return reply.send(grant);
+    } catch (error) {
+      const domain = asCloudError(error, "MATERIAL_AUTHORIZATION_READ_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  // The only remote material-authorization mutation surface. This is a
+  // request-scoped consume operation, not a generic grant-admin API: the
+  // existing Cloud capability/session authority must still prove the exact
+  // workspace, device, repository, active Goal, and authority revision before
+  // the serializable ledger transition is attempted.
+  app.post<{ Params: { approvalRef: string } }>("/v1/control-capabilities/material-authorizations/:approvalRef/consume", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.materialAuthorizationPrisma || !dependencies.controlPlaneStore || !dependencies.goalBindingPrisma) {
+        throw new CloudDomainError("RUNTIME_NOT_READY", "material authorization consume is not configured", 503);
+      }
+      const params = materialAuthorizationPathSchema.parse(request.params);
+      const body = materialAuthorizationConsumeSchema.parse(request.body);
+      const capability = await introspectReadonlyCapability(capabilityBearer(request), dependencies.controlPlaneStore);
+      if (!capability.scope.includes("readonly_filesystem")) throw new CloudDomainError("CAPABILITY_SCOPE_INVALID", "readonly filesystem capability scope is required", 403);
+      if (capability.workspaceId !== body.workspaceId || capability.sessionId !== body.sessionId || capability.deviceId !== body.deviceId || capability.authorityRevision !== body.authorityRevision) throw new CloudDomainError("CAPABILITY_STALE", "capability is not scoped to the requested control session", 401);
+      const session = await dependencies.controlPlaneStore.getSession(capability.sessionId);
+      if (!session || session.status !== "ACTIVE" || session.workspaceId !== capability.workspaceId || session.deviceId !== capability.deviceId || session.repositoryId !== capability.repositoryId || session.activeGoalRef !== capability.activeGoalRef || session.authorityRevision !== capability.authorityRevision || !session.repositoryId || !session.activeGoalRef || !session.membershipId) throw new CloudDomainError("CAPABILITY_STALE", "capability no longer matches the active control authority", 401);
+      if (dependencies.controlPlaneStore.isDeviceActive && !(await dependencies.controlPlaneStore.isDeviceActive(session.deviceId, session.workspaceId))) throw new CloudDomainError("DEVICE_NOT_ACTIVE", "device is not active", 401);
+      if (!(await dependencies.controlPlaneStore.isRepositoryAssignedToMembership(session.membershipId, session.repositoryId, session.workspaceId)) || !(await dependencies.controlPlaneStore.isRepositoryDeclaredForDevice(session.membershipId, session.repositoryId, session.workspaceId, session.deviceId))) throw new CloudDomainError("REPOSITORY_DECLARATION_REQUIRED", "repository is not authorized for this active device session", 401);
+      const goal = await (dependencies.goalBindingPrisma as any).goal.findUnique({ where: { id_organizationId_workspaceId: { id: body.goalId, organizationId: session.organizationId, workspaceId: session.workspaceId } }, select: { id: true, codexGoalId: true, status: true } });
+      if (!goal || goal.id !== body.goalId || goal.status !== "ACTIVE" || goal.codexGoalId !== capability.activeGoalRef) throw new CloudDomainError("CAPABILITY_STALE", "material authorization Goal is outside the active capability authority", 401);
+      const grant = await consumeMaterialAuthorization(dependencies.materialAuthorizationPrisma, {
+        organizationId: session.organizationId,
+        approvalRef: params.approvalRef,
+        goalId: body.goalId,
+        operation: body.operation,
+        scopeDigest: body.scopeDigest.toLowerCase(),
+        targetDigest: body.targetDigest?.toLowerCase() ?? null,
+        planDigest: body.planDigest?.toLowerCase() ?? null,
+        authorityRevision: body.authorityRevision,
+        consumedBy: body.consumedBy,
+        consumptionRef: body.consumptionRef,
+      });
+      if (grant.status !== "CONSUMED" || grant.goalId !== body.goalId || grant.operation !== body.operation || grant.scopeDigest !== body.scopeDigest.toLowerCase() || grant.targetDigest !== (body.targetDigest?.toLowerCase() ?? null) || grant.planDigest !== (body.planDigest?.toLowerCase() ?? null) || grant.authorityRevision !== body.authorityRevision || grant.consumedBy !== body.consumedBy || grant.consumptionRef !== body.consumptionRef) throw new CloudDomainError("MATERIAL_AUTHORIZATION_READBACK_INVALID", "consumed material authorization readback is outside the exact request", 409);
+      return reply.send(grant);
+    } catch (error) {
+      const domain = asCloudError(error, "MATERIAL_AUTHORIZATION_CONSUME_REJECTED", 400);
       return reply.code(domain.httpStatus).send({ error: domain.code });
     }
   });
