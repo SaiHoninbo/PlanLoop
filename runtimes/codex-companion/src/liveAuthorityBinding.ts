@@ -15,6 +15,15 @@ import {
   type ManagedExecutionWorkspaceContext,
 } from "./managedExecutionWorkspace.js";
 import { ManagedCodexExecutionIngress } from "./managedExecutionIngress.js";
+import {
+  createAuthenticatedCloudTrustedOperatorRuntimeComposition,
+  type AuthenticatedCloudTrustedOperatorRuntimeCompositionOwnerInput,
+  type AuthenticatedTrustedOperatorRuntimeComposition,
+} from "./authenticatedTrustedOperatorRuntimeComposition.js";
+import {
+  createAuthenticatedCloudRuntimeChannels,
+  type AuthenticatedCloudRuntimeChannelTransportInput,
+} from "./authenticatedCloudRuntimeChannels.js";
 
 export interface LiveAuthorityBindingOptions {
   /** The existing Cloud-backed reader. Authentication remains outside Companion. */
@@ -37,6 +46,12 @@ export interface LiveManagedCodexExecutionIngressOptions {
   reader: AuthoritativeWorkContextReader;
   delegate: CodexExecutionAdmission;
   createTransport: (context: ManagedExecutionWorkspaceContext) => CodexAppServerTransport | Promise<CodexAppServerTransport>;
+  /** Optional authenticated Cloud trusted-operator channels owned by the same live runtime. */
+  trustedOperatorRuntime?: AuthenticatedCloudTrustedOperatorRuntimeCompositionOwnerInput;
+  /** Callback-only channel transports from the authenticated runtime owner. */
+  authenticatedCloudRuntimeChannels?: AuthenticatedCloudRuntimeChannelTransportInput & Pick<AuthenticatedCloudTrustedOperatorRuntimeCompositionOwnerInput, "materialAuthorizationContext" | "executionJournalPath" | "now">;
+  /** Explicitly fail closed when trusted execution is enabled without all channels. */
+  trustedOperatorRuntimeEnabled?: boolean;
   now?: () => number;
 }
 
@@ -45,6 +60,8 @@ export interface LiveManagedCodexExecutionIngress {
   lifecycle: ManagedExecutionWorkspaceLifecycle;
   authority: ManagedExecutionAuthorityPort;
   admission: AuthoritativeWorkContextAdmission;
+  /** Product-facing bounded ingress; provider/backend/journal stay private. */
+  trustedOperatorRuntime?: AuthenticatedTrustedOperatorRuntimeComposition;
 }
 
 function deny(message: string): never {
@@ -176,10 +193,17 @@ export function createLiveAuthorityBinding(options: LiveAuthorityBindingOptions)
 
 /**
  * Build the production-shaped ingress with one reader shared by lifecycle and
- * host admission. Callers still supply the authenticated Cloud delegate; no
- * credential or execution authority is created by this helper.
+ * host admission. Callers still supply the authenticated Cloud delegate; the
+ * optional trusted-operator composition is only constructed from explicit
+ * authenticated channels and exposes no credentials or internal authority.
  */
 export function createLiveManagedCodexExecutionIngress(options: LiveManagedCodexExecutionIngressOptions): LiveManagedCodexExecutionIngress {
+  if (options.trustedOperatorRuntime && options.authenticatedCloudRuntimeChannels) {
+    throw new Error("TRUSTED_OPERATOR_RUNTIME_CONFIGURATION_INVALID: provide channels or a prebuilt owner seam, not both.");
+  }
+  if (options.trustedOperatorRuntimeEnabled && !options.trustedOperatorRuntime && !options.authenticatedCloudRuntimeChannels) {
+    throw new Error("TRUSTED_OPERATOR_RUNTIME_UNAVAILABLE: authenticated runtime/material channels are required.");
+  }
   const live = createLiveAuthorityBinding({ reader: options.reader, delegate: options.delegate, now: options.now });
   const lifecycle = new ManagedExecutionWorkspaceLifecycle({ provider: options.provider, authority: live.authority });
   const ingress = new ManagedCodexExecutionIngress({
@@ -187,7 +211,22 @@ export function createLiveManagedCodexExecutionIngress(options: LiveManagedCodex
     createTransport: options.createTransport,
     createAdmission: () => live.admission,
   });
-  return { ingress, lifecycle, authority: live.authority, admission: live.admission };
+  const channelOwnerInput = options.authenticatedCloudRuntimeChannels
+    ? (() => {
+      const channels = createAuthenticatedCloudRuntimeChannels(options.authenticatedCloudRuntimeChannels);
+      return {
+        runtimeChannel: channels.runtimeChannel,
+        materialAuthorizationChannel: channels.materialAuthorizationChannel,
+        materialAuthorizationContext: options.authenticatedCloudRuntimeChannels.materialAuthorizationContext,
+        executionJournalPath: options.authenticatedCloudRuntimeChannels.executionJournalPath,
+        now: options.authenticatedCloudRuntimeChannels.now,
+      } satisfies AuthenticatedCloudTrustedOperatorRuntimeCompositionOwnerInput;
+    })()
+    : options.trustedOperatorRuntime;
+  const trustedOperatorRuntime = channelOwnerInput
+    ? createAuthenticatedCloudTrustedOperatorRuntimeComposition(channelOwnerInput)
+    : undefined;
+  return { ingress, lifecycle, authority: live.authority, admission: live.admission, ...(trustedOperatorRuntime ? { trustedOperatorRuntime } : {}) };
 }
 
 /** Stable alias for callers that name the adapter after its Cloud source. */
