@@ -21,3 +21,4 @@ export * from "./authenticatedCloudMaterialAuthorizationAdapter.js";
 export * from "./authenticatedCloudRuntimeChannels.js";
 export * from "./executionResilience.js";
 export * from "./worktreeCustodyInventory.js";
+export * from "./managedCompanionRuntime.js";
