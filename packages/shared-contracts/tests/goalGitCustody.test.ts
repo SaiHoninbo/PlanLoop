@@ -10,6 +10,7 @@ import {
   type GoalGitCustodyProofs,
   type GoalGitCustodyWriterAuthority,
 } from "../src/goalGitCustody.js";
+import { evaluateGoalGitLifecycleReconciliation } from "../src/goalGitLifecycle.js";
 
 const HASH = "a".repeat(64);
 const HASH_B = "b".repeat(64);
@@ -290,6 +291,50 @@ describe("Goal-bound Git custody contract", () => {
     expect(retired.state).toBe("RETIRED");
     expect(retired.sourceCustodyClosed).toBe(true);
     expect(retired.successorAdmission).toBe("ALLOWED");
+  });
+
+  it("consumes supplied lifecycle reconciliation at source closeout without inventing missing evidence", () => {
+    const base = sourceInput({
+      observation: { committedSha: COMMIT_B, containment: "PROVEN" },
+      currentWriterAuthority: {
+        status: "FENCED",
+        currentEpoch: 4,
+        currentFencingToken: 8,
+        transitionProof: {
+          valid: true,
+          transition: "FENCE",
+          referencesAcceptedLease: true,
+          occurredAfterIntegration: true,
+        },
+      },
+      proofs: {
+        matchingCommitObserved: true,
+        remoteContainsMatchingCommit: true,
+        integrationContainmentProven: true,
+      },
+    });
+    const lifecyclePass = evaluateGoalGitLifecycleReconciliation({ sourceCustodyClosed: true, classifications: [] });
+    const lifecycleBlocked = evaluateGoalGitLifecycleReconciliation({
+      sourceCustodyClosed: true,
+      classifications: [{
+        path: "src/unknown.ts",
+        ownership: "UNKNOWN_ORPHANED",
+        overlap: "OVERLAPPING_CURRENT_GOAL",
+        disposition: "UNRESOLVED",
+        evidenceRef: "custody/unknown",
+        evidenceDigest: HASH,
+        provenance: "AUTHORITATIVE_EVIDENCE",
+      }],
+    });
+    const blocked = evaluateGoalGitCustody({ ...base, lifecycleReconciliation: lifecycleBlocked });
+    expect(blocked.sourceCustodyClosed).toBe(false);
+    expect(blocked.reasons).toContain("GOAL_GIT_LIFECYCLE_RECONCILIATION_BLOCKED");
+    expect(blocked.lifecycleReconciliation?.status).toBe("BLOCKED");
+
+    const closed = evaluateGoalGitCustody({ ...base, lifecycleReconciliation: lifecyclePass });
+    expect(closed.sourceCustodyClosed).toBe(true);
+    expect(closed.lifecycleReconciliation?.status).toBe("PASS");
+    expect(parseGoalGitCustodyEvaluationInput({ ...base, lifecycleReconciliation: lifecyclePass }).mode).toBe("SOURCE_CHANGE");
   });
 
   it("does not accept a retirement observation without closed custody", () => {
