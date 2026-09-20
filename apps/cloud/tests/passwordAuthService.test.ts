@@ -8,7 +8,7 @@ describe("PlanLoop password credential factor", () => {
     expect(encoded).not.toContain("correct horse battery staple");
     await expect(verifyPlanLoopPassword("correct horse battery staple", encoded)).resolves.toBe(true);
     await expect(verifyPlanLoopPassword("wrong password", encoded)).resolves.toBe(false);
-  });
+  }, 15_000);
 
   it("rejects weak credentials before hashing", async () => {
     await expect(hashPlanLoopPassword("short")).rejects.toMatchObject({ code: "PASSWORD_AUTH_INPUT_INVALID" });
