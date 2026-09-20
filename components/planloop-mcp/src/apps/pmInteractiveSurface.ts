@@ -144,7 +144,7 @@ export const PM_INTERACTIVE_SURFACE_HTML = `<!doctype html>
         "planloop_implementation_gap_get", "planloop_review_packet_get", "planloop_runs_list", "planloop_run_get",
         "planloop_genesis_admission_intent_prepare"
       ]);
-      const state = { repositories: [], selectedAlias: "planloop", selectedRunId: "", latestProject: null, latestGoal: null, latestVclt: null, requests: 0, lastToolName: "planloop_project_state_get" };
+      const state = { repositories: [], selectedAlias: "planloop", selectedRunId: "", latestProject: null, latestGoal: null, latestVclt: null, requests: 0 };
       const projectTitleLimit = 120;
       const demoProjectCards = [
         { id: "demo-cs-android-loading", title: "CS：Android 結帳 loading", createdAt: 1710000000000 },
@@ -376,10 +376,15 @@ export const PM_INTERACTIVE_SURFACE_HTML = `<!doctype html>
       };
       const handleToolResult = params => {
         const payload = asRecord(params);
-        const correlationId = safeText(payload.toolCallId || payload.call_id || payload.id);
-        const correlatedName = correlationId ? pending.get(correlationId) : undefined;
-        const name = safeText(payload.name || payload.toolName || payload.tool_name || correlatedName || state.lastToolName);
-        if (correlationId) pending.delete(correlationId);
+        const metadata = asRecord(payload._meta);
+        const correlationId = safeText(payload.toolCallId || payload.tool_call_id || payload.call_id || payload.id || payload.requestId || metadata.requestId);
+        if (!correlationId) { setStatus("notice", "Unbound readonly tool result ignored."); return; }
+        const correlatedName = pending.get(correlationId);
+        if (!correlatedName) { setStatus("notice", "Unknown readonly tool result ignored."); return; }
+        const explicitName = safeText(payload.name || payload.toolName || payload.tool_name);
+        if (explicitName && explicitName !== correlatedName) { setStatus("notice", "Mismatched readonly tool result ignored."); return; }
+        pending.delete(correlationId);
+        const name = correlatedName;
         const rawResult = payload.result !== undefined ? payload.result : payload.structuredContent !== undefined ? payload.structuredContent : payload;
         const rawResultRecord = asRecord(rawResult);
         const result = rawResultRecord && Object.prototype.hasOwnProperty.call(rawResultRecord, "structuredContent")
@@ -418,10 +423,9 @@ export const PM_INTERACTIVE_SURFACE_HTML = `<!doctype html>
         if (!allowedTools.has(name)) return;
         state.requests += 1;
         const id = "pm-ui-" + state.requests;
-        state.lastToolName = name;
         pending.set(id, name);
         const message = { jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args || {} } };
-        if (window.openai && typeof window.openai.callTool === "function") { window.openai.callTool(name, args || {}).then(result => { pending.delete(id); handleToolResult({ name, result }); }).catch(() => { pending.delete(id); setStatus("notice", "Readonly tool request failed."); }); return; }
+        if (window.openai && typeof window.openai.callTool === "function") { window.openai.callTool(name, args || {}).then(result => { handleToolResult({ toolCallId: id, result }); }).catch(() => { if (pending.delete(id)) setStatus("notice", "Readonly tool request failed."); }); return; }
         window.parent.postMessage(message, "*");
       };
       const semanticArgs = () => {
@@ -501,21 +505,17 @@ export const PM_INTERACTIVE_SURFACE_HTML = `<!doctype html>
         if (message.jsonrpc === "2.0" && message.id !== undefined && (message.result !== undefined || message.error !== undefined)) {
           const id = safeText(message.id);
           const name = pending.get(id);
-          pending.delete(id);
           if (name === "__ui_initialize__") {
+            pending.delete(id);
             if (message.error === undefined) window.parent.postMessage({ jsonrpc: "2.0", method: "ui/notifications/initialized", params: {} }, "*");
             return;
           }
-          if (message.error !== undefined) setStatus("notice", "Readonly tool request failed.");
-          else handleToolResult({ name, result: message.result });
+          if (!name) { setStatus("notice", "Unknown readonly tool result ignored."); return; }
+          if (message.error !== undefined) { pending.delete(id); setStatus("notice", "Readonly tool request failed."); }
+          else handleToolResult({ toolCallId: id, result: message.result });
           return;
         }
         if (method === "ui/notifications/tool-result") handleToolResult(message.params);
-        if (method === "ui/notifications/tool-input") {
-          const input = asRecord(message.params);
-          const inputName = safeText(input.name || input.toolName || input.tool_name);
-          if (allowedTools.has(inputName)) state.lastToolName = inputName;
-        }
         if (method === "ui/initialize") window.parent.postMessage({ jsonrpc: "2.0", id: message.id, result: { protocolVersion: "2026-01-26", capabilities: {} } }, "*");
         if (method === "ui/resource-teardown" && message.id !== undefined) window.parent.postMessage({ jsonrpc: "2.0", id: message.id, result: {} }, "*");
       });
