@@ -86,7 +86,11 @@ jobs:
         with:
           node-version: 24
           cache: npm
-          cache-dependency-path: runtimes/codex-companion/package-lock.json
+          cache-dependency-path: |
+            packages/shared-contracts/package-lock.json
+            runtimes/codex-companion/package-lock.json
+      - run: npm ci --ignore-scripts --no-audit --no-fund --prefix packages/shared-contracts
+      - run: npm --prefix packages/shared-contracts run build
       - run: npm ci --ignore-scripts --no-audit --no-fund --prefix runtimes/codex-companion
       - run: npm --prefix runtimes/codex-companion run check
       - run: npm --prefix runtimes/codex-companion run build
