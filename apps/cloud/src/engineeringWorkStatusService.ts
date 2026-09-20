@@ -2,8 +2,14 @@ import { createHash, createPublicKey, verify as verifySignature } from "node:cry
 import type { PrismaClient } from "@prisma/client";
 import {
   canonicalEngineeringWorkStatusObservationBytes,
+  canonicalEngineeringWorkStatusObservationV2Bytes,
+  canonicalGoalVersionBytes,
   evaluateEngineeringEvidenceApplicability,
   evaluateEngineeringReconciliation,
+  parseGoalContractPayload,
+  predecessorAnchorFromVerificationPolicy,
+  type EngineeringWorkStatusObservationV2ProofPayload,
+  type EngineeringWorkStatusObservationWorktreeIdentityProjection as ObservationWorktreeIdentityProjection,
   type EngineeringEvidenceApplicabilityResult,
   type EngineeringReconciliationResult,
   type AuthoritativeGoalRepoBindingReadback,
@@ -12,6 +18,7 @@ import {
 import { CloudDomainError } from "./errors.js";
 import { readEngineeringIntent, type EngineeringIntentReadback } from "./engineeringIntentService.js";
 import { getAuthoritativeGoalRepoBindingReadback } from "./goalBindingService.js";
+import { assertAuthoritativePredecessorAnchor, readGoalGitCustody, type GoalGitCustodyReadback } from "./goalGitCustodyService.js";
 import { readWriterLeaseCustody, type WriterLeaseCustodyStore } from "./writerLeaseRecoveryService.js";
 import type { ControlPlaneStore, ControlSessionRecord } from "./controlPlaneService.js";
 import type { DeviceStore } from "./deviceService.js";
@@ -27,6 +34,7 @@ type ObservationProvenanceSource = "CLOUD_CONTROL_PLANE" | "DESKTOP_READONLY_OBS
 
 interface EngineeringWorkStatusObservationAttestation {
   status: "ATTESTED" | "NOT_PROVEN";
+  proofVersion?: "V1" | "V2";
   requestId: string | null;
   issuedAt: string | null;
   reason: string;
@@ -38,9 +46,23 @@ export interface EngineeringWorkStatusQuery {
   sessionId: string;
   intentId: string;
   deviceId?: string;
+  /** Explicit signed-observation discriminator. Omitted means legacy V1. */
+  proofVersion?: "V1" | "V2";
+  repositoryId?: string;
+  goalId?: string;
+  goalVersionId?: string;
+  goalRepoBindingId?: string;
   currentBranch?: string;
   currentHead?: string;
   currentStatusDigest?: string;
+  worktreePathDigest?: string;
+  worktreeDevice?: string;
+  worktreeInode?: string;
+  worktreeLocationRevision?: number;
+  currentWorktreePathDigest?: string;
+  currentWorktreeDevice?: string;
+  currentWorktreeInode?: string;
+  currentWorktreeLocationRevision?: number;
   observationRequestId?: string;
   observationNonce?: string;
   observationIssuedAt?: string;
@@ -173,21 +195,54 @@ function invalidObservationProof(message: string): never {
   throw new CloudDomainError("INVALID_DEVICE_PROOF", message, 401);
 }
 
+interface VerifiedLocalObservation {
+  attestation: EngineeringWorkStatusObservationAttestation;
+  proofVersion: "V1" | "V2" | null;
+  worktreeIdentity: ObservationWorktreeIdentityProjection | null;
+}
+
+function worktreeField(input: EngineeringWorkStatusQuery, primary: keyof EngineeringWorkStatusQuery, alias: keyof EngineeringWorkStatusQuery): unknown {
+  const first = input[primary];
+  const second = input[alias];
+  if (first !== undefined && second !== undefined && first !== second) invalidObservationProof(`conflicting ${String(primary)} and ${String(alias)} values`);
+  return first ?? second;
+}
+
+function normalizedWorktreeIdentity(input: EngineeringWorkStatusQuery): ObservationWorktreeIdentityProjection {
+  const pathDigest = worktreeField(input, "worktreePathDigest", "currentWorktreePathDigest");
+  const device = worktreeField(input, "worktreeDevice", "currentWorktreeDevice");
+  const inode = worktreeField(input, "worktreeInode", "currentWorktreeInode");
+  const locationRevision = worktreeField(input, "worktreeLocationRevision", "currentWorktreeLocationRevision");
+  return {
+    pathDigest: typeof pathDigest === "string" ? pathDigest.toLowerCase() : null,
+    device: typeof device === "string" ? device : null,
+    inode: typeof inode === "string" ? inode : null,
+    locationRevision: typeof locationRevision === "number" ? locationRevision : null,
+  };
+}
+
+function assertCompleteV2Worktree(identity: ObservationWorktreeIdentityProjection): void {
+  if (!identity.pathDigest || !/^[a-f0-9]{64}$/i.test(identity.pathDigest) || !identity.device || !identity.inode || identity.locationRevision === undefined || identity.locationRevision === null || !Number.isSafeInteger(identity.locationRevision) || identity.locationRevision < 1) {
+    invalidObservationProof("V2 worktree identity must include pathDigest, filesystem device, inode, and locationRevision");
+  }
+}
+
 async function verifyLocalObservation(
   input: EngineeringWorkStatusQuery,
   session: ControlSessionRecord,
   dependencies: {
     deviceStore: DeviceStore;
     authoritySnapshotStore?: AuthoritySnapshotStore;
+    binding: AuthoritativeGoalRepoBindingReadback | null;
+    deferBindingValidation?: boolean;
   },
-): Promise<EngineeringWorkStatusObservationAttestation> {
+): Promise<VerifiedLocalObservation> {
   const fields = [input.observationRequestId, input.observationNonce, input.observationIssuedAt, input.observationDeviceKeySignature];
   if (!proofFieldsPresent(input)) {
     return {
-      status: "NOT_PROVEN",
-      requestId: null,
-      issuedAt: null,
-      reason: "沒有 device-attested local observation；Human Bearer 不足以證明本機 Repo reality。",
+      attestation: { status: "NOT_PROVEN", requestId: null, issuedAt: null, reason: "沒有 device-attested local observation；Human Bearer 不足以證明本機 Repo reality。" },
+      proofVersion: null,
+      worktreeIdentity: null,
     };
   }
   if (fields.some(value => value === undefined) || !input.deviceId || !input.currentBranch || !input.currentHead || !input.currentStatusDigest) {
@@ -197,33 +252,66 @@ async function verifyLocalObservation(
   const nonce = input.observationNonce as string;
   const issuedAt = input.observationIssuedAt as string;
   const signatureText = input.observationDeviceKeySignature as string;
+  const hasV2Context = input.repositoryId !== undefined || input.goalId !== undefined || input.goalVersionId !== undefined || input.goalRepoBindingId !== undefined
+    || input.worktreePathDigest !== undefined || input.worktreeDevice !== undefined || input.worktreeInode !== undefined || input.worktreeLocationRevision !== undefined
+    || input.currentWorktreePathDigest !== undefined || input.currentWorktreeDevice !== undefined || input.currentWorktreeInode !== undefined || input.currentWorktreeLocationRevision !== undefined;
+  if (input.proofVersion === undefined && hasV2Context) invalidObservationProof("V2 proof discriminator is required when worktree or Goal binding context is supplied");
+  const proofVersion = input.proofVersion ?? "V1";
+  if (proofVersion !== "V1" && proofVersion !== "V2") invalidObservationProof("unknown signed observation proof version");
   if (!IDENTIFIER_PATTERN.test(requestId) || !NONCE_PATTERN.test(nonce) || !SIGNATURE_PATTERN.test(signatureText)) {
     invalidObservationProof("local repository observation proof identity or signature is invalid");
   }
-  const issuedAtMs = Date.parse(issuedAt);
-  const now = Date.now();
-  if (!Number.isFinite(issuedAtMs) || issuedAtMs > now || now - issuedAtMs > DEVICE_PROOF_CLOCK_WINDOW_MS) {
-    throw new CloudDomainError("STALE_DEVICE_PROOF", "local repository observation proof is outside the bounded clock window", 401);
-  }
+  // The public key is retrieved only to verify the signed bytes. Authority
+  // status/scope checks intentionally occur after signature, freshness, and
+  // nonce validation so an invalid V2 statement cannot probe Cloud state.
   const device = await dependencies.deviceStore.getDevice(input.deviceId as string);
   if (!device) throw new CloudDomainError("DEVICE_NOT_FOUND", "the observation proof device was not found", 401);
-  if (device.status !== "ACTIVE") throw new CloudDomainError("DEVICE_NOT_ACTIVE", "the observation proof device is not active", 403);
-  if (device.organizationId !== input.organizationId || device.workspaceId !== input.workspaceId || device.id !== session.deviceId || session.deviceId !== input.deviceId) {
-    throw new CloudDomainError("DEVICE_SESSION_BINDING_MISMATCH", "the observation proof device is not bound to the requested session", 401);
+  const issuedAtMs = Date.parse(issuedAt);
+  const now = Date.now();
+  let worktreeIdentity: ObservationWorktreeIdentityProjection | null = null;
+  let canonicalBytes: Uint8Array;
+  if (proofVersion === "V2") {
+    if (!input.repositoryId || !input.goalId || !input.goalVersionId || !input.goalRepoBindingId || !input.currentBranch || !input.currentHead || !input.currentStatusDigest) {
+      invalidObservationProof("V2 proof must cover the authoritative Goal, repository binding, and current repository facts");
+    }
+    worktreeIdentity = normalizedWorktreeIdentity(input);
+    const payload: EngineeringWorkStatusObservationV2ProofPayload = {
+      proofVersion: "V2",
+      organizationId: input.organizationId,
+      workspaceId: input.workspaceId,
+      sessionId: session.id,
+      deviceId: input.deviceId as string,
+      intentId: input.intentId,
+      repositoryId: input.repositoryId,
+      goalId: input.goalId,
+      goalVersionId: input.goalVersionId,
+      goalRepoBindingId: input.goalRepoBindingId,
+      currentBranch: input.currentBranch,
+      currentHead: input.currentHead,
+      currentStatusDigest: input.currentStatusDigest,
+      worktreeIdentity,
+      requestId,
+      nonce,
+      issuedAt,
+    };
+    canonicalBytes = canonicalEngineeringWorkStatusObservationV2Bytes(payload);
+  } else {
+    // V1 is deliberately repo-only. Any supplemental worktree fields remain
+    // unsigned metadata and can never upgrade the proof to a worktree claim.
+    canonicalBytes = canonicalEngineeringWorkStatusObservationBytes({
+      organizationId: input.organizationId,
+      workspaceId: input.workspaceId,
+      sessionId: session.id,
+      deviceId: input.deviceId as string,
+      intentId: input.intentId,
+      currentBranch: input.currentBranch as string,
+      currentHead: input.currentHead as string,
+      currentStatusDigest: input.currentStatusDigest as string,
+      requestId,
+      nonce,
+      issuedAt,
+    });
   }
-  const canonicalBytes = canonicalEngineeringWorkStatusObservationBytes({
-    organizationId: input.organizationId,
-    workspaceId: input.workspaceId,
-    sessionId: session.id,
-    deviceId: input.deviceId as string,
-    intentId: input.intentId,
-    currentBranch: input.currentBranch as string,
-    currentHead: input.currentHead as string,
-    currentStatusDigest: input.currentStatusDigest as string,
-    requestId,
-    nonce,
-    issuedAt,
-  });
   try {
     const signature = Buffer.from(signatureText, "base64url");
     const publicKey = createPublicKey(device.publicKeyPem);
@@ -233,6 +321,9 @@ async function verifyLocalObservation(
   } catch (error) {
     if (error instanceof CloudDomainError) throw error;
     invalidObservationProof("local repository observation proof signature is invalid");
+  }
+  if (!Number.isFinite(issuedAtMs) || issuedAtMs > now || now - issuedAtMs > DEVICE_PROOF_CLOCK_WINDOW_MS) {
+    throw new CloudDomainError("STALE_DEVICE_PROOF", "local repository observation proof is outside the bounded clock window", 401);
   }
   if (!dependencies.authoritySnapshotStore?.consumeEngineeringWorkStatusObservationNonce) {
     throw new CloudDomainError("RUNTIME_NOT_READY", "device observation nonce persistence is not configured", 503);
@@ -245,12 +336,118 @@ async function verifyLocalObservation(
     issuedAt: issuedAtMs,
     retentionExpiresAt: now + OBSERVATION_PROOF_NONCE_RETENTION_MS,
   });
+  if (device.status !== "ACTIVE") throw new CloudDomainError("DEVICE_NOT_ACTIVE", "the observation proof device is not active", 403);
+  if (device.organizationId !== input.organizationId || device.workspaceId !== input.workspaceId || device.id !== session.deviceId || session.deviceId !== input.deviceId) {
+    throw new CloudDomainError("DEVICE_SESSION_BINDING_MISMATCH", "the observation proof device is not bound to the requested session", 401);
+  }
+  if (proofVersion === "V2") {
+    if (!dependencies.binding && !dependencies.deferBindingValidation) {
+      invalidObservationProof("V2 proof requires an authoritative GoalRepoBinding");
+    }
+    if (dependencies.binding && (input.repositoryId !== dependencies.binding.binding.repositoryId || input.goalId !== dependencies.binding.goal.goalId || input.goalVersionId !== dependencies.binding.goalVersion.goalVersionId || input.goalRepoBindingId !== dependencies.binding.binding.bindingId)) {
+      invalidObservationProof("V2 proof identity does not match the authoritative GoalRepoBinding");
+    }
+  }
   return {
-    status: "ATTESTED",
-    requestId,
-    issuedAt: new Date(issuedAtMs).toISOString(),
-    reason: "由已綁定 device 在 freshness window 內簽署 exact local Repo observation。",
+    attestation: {
+      status: "ATTESTED",
+      proofVersion,
+      requestId,
+      issuedAt: new Date(issuedAtMs).toISOString(),
+      reason: proofVersion === "V2"
+        ? "由已綁定 device 在 freshness window 內簽署包含 Goal、Repo binding 與完整 worktree identity 的 V2 observation。"
+        : "由已綁定 device 在 freshness window 內簽署 exact local Repo observation。",
+    },
+    proofVersion,
+    worktreeIdentity,
   };
+}
+
+interface HistoricalContinuationState {
+  goalId: string;
+  goalVersionId: string;
+  repositoryId: string;
+  repositoryBindingId: string;
+  branch: string | null;
+  worktree: string | null;
+  head: string | null;
+  dirtyDigest: string | null;
+  writerLeaseId: string | null;
+}
+
+function worktreeKey(value: string | null | undefined): string | null {
+  if (!value) return null;
+  // Goal Git custody stores the historical realpath; V2 carries its digest.
+  // Hashing here is a deterministic projection, not an identity inference.
+  if (/^[a-f0-9]{64}$/i.test(value)) return value.toLowerCase();
+  return createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+/**
+ * Resolve OLD facts only through the immutable typed predecessor anchor.  No
+ * version ordering, timestamps, nearest rows, or current facts participate in
+ * this lookup. Any malformed or unavailable historical state is represented
+ * as null so the policy evaluator fails closed to PM_DECISION_REQUIRED.
+ */
+async function resolveHistoricalContinuationState(
+  binding: AuthoritativeGoalRepoBindingReadback | null,
+  dependencies: { goalBindingPrisma?: PrismaClient },
+  organizationId: string,
+  workspaceId: string,
+): Promise<HistoricalContinuationState | null> {
+  if (!binding || !dependencies.goalBindingPrisma) return null;
+  const db = dependencies.goalBindingPrisma as any;
+  const resolve = async (tx: any): Promise<HistoricalContinuationState | null> => {
+    if (!tx.goalVersion?.findUnique || !tx.goalRepoBinding?.findUnique) return null;
+    const currentVersion = await tx.goalVersion.findUnique({ where: { id: binding.goalVersion.goalVersionId } });
+    if (!currentVersion || currentVersion.id !== binding.goalVersion.goalVersionId || currentVersion.goalId !== binding.goal.goalId || currentVersion.organizationId !== organizationId || currentVersion.workspaceId !== workspaceId) return null;
+    const payload = parseGoalContractPayload(currentVersion.contractPayload);
+    if (typeof currentVersion.contractDigest !== "string" || !/^[a-f0-9]{64}$/i.test(currentVersion.contractDigest) || createHash("sha256").update(canonicalGoalVersionBytes(payload, currentVersion.contractSchemaVersion)).digest("hex") !== currentVersion.contractDigest.toLowerCase()) return null;
+    const anchor = predecessorAnchorFromVerificationPolicy(payload.verificationPolicy);
+    if (!anchor) return null;
+    if (anchor.predecessorGoalVersionId === currentVersion.id) return null;
+
+    // This validator checks exact GoalVersion/GoalRepoBinding/custody scope,
+    // ledger revision, identityDigest and mixed historical-state rejection. It
+    // deliberately does not apply successorAdmission/sourceCustodyClosed.
+    await assertAuthoritativePredecessorAnchor(tx, binding.goal.goalId, anchor);
+
+    const predecessorVersion = await tx.goalVersion.findUnique({ where: { id: anchor.predecessorGoalVersionId } });
+    const predecessorBinding = await tx.goalRepoBinding.findUnique({ where: { id: anchor.predecessorGoalRepoBindingId } });
+    if (!predecessorVersion || !predecessorBinding || predecessorVersion.id !== anchor.predecessorGoalVersionId || predecessorBinding.id !== anchor.predecessorGoalRepoBindingId) return null;
+    if (predecessorVersion.goalId !== binding.goal.goalId || predecessorBinding.goalId !== binding.goal.goalId || predecessorBinding.goalVersionId !== predecessorVersion.id || predecessorBinding.organizationId !== organizationId || predecessorBinding.workspaceId !== workspaceId) return null;
+
+    const custody = await readGoalGitCustody(tx, { organizationId, workspaceId, goalId: binding.goal.goalId, custodyId: anchor.custodyId, revision: anchor.revision });
+    if (custody.custodyId !== anchor.custodyId || custody.revision !== anchor.revision || custody.identityDigest !== anchor.identityDigest || custody.repositoryBindingId !== predecessorBinding.id || custody.goalVersionId !== predecessorVersion.id) return null;
+    const evaluation = custody.evaluation;
+    if (evaluation.mode === "NO_SOURCE_CHANGE") {
+      // NO_SOURCE_CHANGE intentionally carries no historical worktree/Git
+      // identity. It remains an unresolved predecessor for continuation.
+      return null;
+    }
+    const observation = evaluation.observation;
+    const accepted = evaluation.acceptedIdentity;
+    if (accepted.goalId !== predecessorVersion.goalId || accepted.goalVersionId !== predecessorVersion.id || accepted.repositoryBindingId !== predecessorBinding.id) return null;
+    return {
+      goalId: predecessorVersion.goalId,
+      goalVersionId: predecessorVersion.id,
+      repositoryId: predecessorBinding.repositoryId,
+      repositoryBindingId: predecessorBinding.id,
+      branch: observation.branchRef,
+      worktree: worktreeKey(observation.worktreeRealpath),
+      head: observation.currentHead ?? observation.canonicalHead,
+      dirtyDigest: observation.worktreeStatusDigest,
+      writerLeaseId: accepted.writerLease.leaseId,
+    };
+  };
+  try {
+    if (typeof db.$transaction === "function") {
+      return await db.$transaction((tx: any) => resolve(tx), { isolationLevel: "Serializable" });
+    }
+    return await resolve(db);
+  } catch {
+    return null;
+  }
 }
 
 export async function readAuthoritativeEngineeringWorkStatus(
@@ -279,14 +476,15 @@ export async function readAuthoritativeEngineeringWorkStatus(
   }
   const intent = await readEngineeringIntent(dependencies.engineeringIntentPrisma, input.intentId, input.organizationId, input.workspaceId);
   let binding: AuthoritativeGoalRepoBindingReadback | null = null;
-  if (dependencies.goalBindingPrisma && session.status === "ACTIVE" && session.currentGoalRepoBindingId) {
+  const explicitV2 = input.proofVersion === "V2";
+  if (!explicitV2 && dependencies.goalBindingPrisma && session.status === "ACTIVE" && session.currentGoalRepoBindingId) {
     binding = await getAuthoritativeGoalRepoBindingReadback(dependencies.goalBindingPrisma, session.id);
     if (intent.goal.linkedGoalId !== null && intent.goal.linkedGoalId !== binding.goal.goalId) {
       throw new CloudDomainError("GOAL_INTENT_BINDING_MISMATCH", "the Engineering Intent linked Goal does not match the current Goal repository binding", 409);
     }
   }
   let custody: WriterLeaseCustodyReadback | null = null;
-  if (binding && dependencies.writerLeaseCustody) {
+  if (binding && dependencies.writerLeaseCustody && !explicitV2) {
     custody = await readWriterLeaseCustody(dependencies.writerLeaseCustody, {
       organizationId: input.organizationId,
       workspaceId: input.workspaceId,
@@ -298,34 +496,68 @@ export async function readAuthoritativeEngineeringWorkStatus(
   const currentHead = input.currentHead?.toLowerCase() ?? null;
   const currentBranch = input.currentBranch ?? null;
   const currentStatusDigest = input.currentStatusDigest?.toLowerCase() ?? null;
-  const observationAttestation = await verifyLocalObservation(input, session, dependencies);
+  const verifiedObservation = await verifyLocalObservation(input, session, { ...dependencies, binding, deferBindingValidation: explicitV2 });
+  const observationAttestation = verifiedObservation.attestation;
   const observationTrusted = observationAttestation.status === "ATTESTED";
+  const currentWorktreeIdentity = verifiedObservation.worktreeIdentity;
+  if (explicitV2) {
+    if (!observationTrusted || !currentWorktreeIdentity) {
+      invalidObservationProof("V2 proof requires a complete signed current observation");
+    }
+    if (!dependencies.goalBindingPrisma || session.status !== "ACTIVE" || !session.currentGoalRepoBindingId) {
+      invalidObservationProof("V2 proof requires an active authoritative GoalRepoBinding");
+    }
+    binding = await getAuthoritativeGoalRepoBindingReadback(dependencies.goalBindingPrisma, session.id);
+    if (input.repositoryId !== binding.binding.repositoryId || input.goalId !== binding.goal.goalId || input.goalVersionId !== binding.goalVersion.goalVersionId || input.goalRepoBindingId !== binding.binding.bindingId) {
+      invalidObservationProof("V2 proof identity does not match the authoritative GoalRepoBinding");
+    }
+    if (intent.goal.linkedGoalId !== null && intent.goal.linkedGoalId !== binding.goal.goalId) {
+      throw new CloudDomainError("GOAL_INTENT_BINDING_MISMATCH", "the Engineering Intent linked Goal does not match the current Goal repository binding", 409);
+    }
+    // Completeness is checked only after the signed proof has been matched to
+    // the authoritative GoalRepoBinding (Cloud validation step 11).
+    assertCompleteV2Worktree(currentWorktreeIdentity as ObservationWorktreeIdentityProjection);
+    if (dependencies.writerLeaseCustody) {
+      custody = await readWriterLeaseCustody(dependencies.writerLeaseCustody, {
+        organizationId: input.organizationId,
+        workspaceId: input.workspaceId,
+        repositoryBindingId: binding.binding.bindingId,
+      });
+    }
+  }
+  const historical = await resolveHistoricalContinuationState(binding, dependencies, input.organizationId, input.workspaceId);
   const normalizedInput = { ...input, currentHead: currentHead ?? undefined, currentStatusDigest: currentStatusDigest ?? undefined };
   const freshness = observationTrusted
     ? localFreshness(normalizedInput, binding)
     : currentHead && currentStatusDigest && currentBranch ? "PARTIAL" as const : "NOT_PROVEN" as const;
-  const previousHead = binding?.binding.inheritedHead?.toLowerCase() ?? null;
-  const previousDirtyDigest = binding?.binding.inheritedStatusDigest?.toLowerCase() ?? null;
+  const previousHead = historical?.head?.toLowerCase() ?? null;
+  const previousDirtyDigest = historical?.dirtyDigest?.toLowerCase() ?? null;
   const trustedHead = observationTrusted ? currentHead : null;
   const trustedBranch = observationTrusted ? currentBranch : null;
   const trustedStatusDigest = observationTrusted ? currentStatusDigest : null;
   const headLineage = trustedHead === null || previousHead === null ? "NOT_PROVEN" as const : trustedHead === previousHead ? "SAME" as const : "NOT_PROVEN" as const;
   const dirtyChange = trustedStatusDigest === null || previousDirtyDigest === null ? "NOT_PROVEN" as const : trustedStatusDigest === previousDirtyDigest ? "UNCHANGED" as const : "NOT_PROVEN" as const;
-  const writerStatus = custody?.writerAuthority === "ACTIVE" ? "MATCH" as const : custody?.writerAuthority === "RELEASED" ? "REFRESHED" as const : "NOT_PROVEN" as const;
+  const previousWriterLeaseId = historical?.writerLeaseId ?? null;
+  const currentWriterLeaseId = custody?.lease?.leaseId ?? null;
+  const writerStatus = !custody || !previousWriterLeaseId || !currentWriterLeaseId
+    ? "NOT_PROVEN" as const
+    : previousWriterLeaseId !== currentWriterLeaseId
+      ? "MISMATCH" as const
+      : custody.writerAuthority === "ACTIVE" ? "MATCH" as const : custody.writerAuthority === "RELEASED" ? "REFRESHED" as const : "NOT_PROVEN" as const;
   const authorityStatus = binding && binding.binding.authorityRevision === session.authorityRevision ? "MATCH" as const : binding ? "MISMATCH" as const : "NOT_PROVEN" as const;
   const reconciliation = evaluateEngineeringReconciliation({
-    previousGoalId: binding?.goal.goalId ?? null,
+    previousGoalId: historical?.goalId ?? null,
     currentGoalId: binding?.goal.goalId ?? null,
-    previousGoalVersionId: binding?.goalVersion.goalVersionId ?? null,
+    previousGoalVersionId: historical?.goalVersionId ?? null,
     currentGoalVersionId: binding?.goalVersion.goalVersionId ?? null,
-    previousRepositoryId: binding?.binding.repositoryId ?? null,
+    previousRepositoryId: historical?.repositoryId ?? null,
     currentRepositoryId: binding?.binding.repositoryId ?? null,
-    previousRepositoryBindingId: binding?.binding.bindingId ?? null,
+    previousRepositoryBindingId: historical?.repositoryBindingId ?? null,
     currentRepositoryBindingId: binding?.binding.bindingId ?? null,
-    previousBranch: binding?.binding.branch ?? null,
+    previousBranch: historical?.branch ?? null,
     currentBranch: trustedBranch,
-    previousWorktree: null,
-    currentWorktree: null,
+    previousWorktree: historical?.worktree ?? null,
+    currentWorktree: currentWorktreeIdentity?.pathDigest ?? null,
     headLineage,
     previousHead,
     currentHead: trustedHead,
@@ -333,8 +565,8 @@ export async function readAuthoritativeEngineeringWorkStatus(
     currentDirtyDigest: trustedStatusDigest,
     dirtyChange,
     writerCustody: writerStatus,
-    previousWriterLeaseId: custody?.lease?.leaseId ?? null,
-    currentWriterLeaseId: custody?.lease?.leaseId ?? null,
+    previousWriterLeaseId,
+    currentWriterLeaseId,
     authorityRevision: authorityStatus,
     runtimeBinding: "NOT_PROVEN",
     runtimeRequired: false,
@@ -381,8 +613,8 @@ export async function readAuthoritativeEngineeringWorkStatus(
       observedAt: observationAttestation.issuedAt,
       source: observationTrusted ? "DESKTOP_ATTESTED_OBSERVATION" : "DESKTOP_READONLY_OBSERVATION",
       coherence: observationTrusted ? "COHERENT" : "NOT_PROVEN",
-      worktreeIdentity: "NOT_PROVEN",
-      goalWorktreeBinding: "NOT_PROVEN",
+      worktreeIdentity: observationTrusted && currentWorktreeIdentity ? "PROVEN" : "NOT_PROVEN",
+      goalWorktreeBinding: observationTrusted && currentWorktreeIdentity && binding ? "PROVEN" : "NOT_PROVEN",
       statusDigest: trustedStatusDigest,
     },
     evidence,

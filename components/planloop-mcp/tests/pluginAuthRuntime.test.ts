@@ -13,6 +13,7 @@ test("Plugin runtime publishes external issuer metadata and bearer challenge", a
   try {
     const config = parseConfig([
       "--root", root,
+      "--port", "8888",
       "--controlled",
       "--control-plane-url", "https://cloud.example",
       "--endpoint-identity", "endpoint_identity_123456",

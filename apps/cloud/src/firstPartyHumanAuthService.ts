@@ -9,7 +9,6 @@ import {
   type ValidateCloudHumanAccessTokenOptions,
 } from "./providerBinding.js";
 import { DESKTOP_PROVIDER_REDIRECT_URI, type ProviderBindingReconciliationProviderMetadata } from "./providerBindingReconciliationService.js";
-import type { EmailOtpConfig, EmailOtpRuntime, HumanIdentityBindingRecord } from "./emailOtpHumanAuthService.js";
 
 /** Public OAuth client contract used by Desktop.  Upstream provider metadata
  * never crosses this boundary. */
@@ -28,14 +27,12 @@ export interface FirstPartyHumanAuthConfig {
   signingSecret: string;
   ttlSeconds: number;
   upstream: ProviderBindingReconciliationProviderMetadata;
-  emailOtp?: EmailOtpConfig;
 }
 
 export interface FirstPartyHumanAuthRuntime {
   config: FirstPartyHumanAuthConfig;
   upstreamStore: ProviderCandidateStore;
   upstreamValidation?: ValidateCloudHumanAccessTokenOptions;
-  emailOtpRuntime?: EmailOtpRuntime;
   now?: () => number;
 }
 
@@ -317,40 +314,6 @@ export async function completeFirstPartyHumanToken(
     .setIssuer(runtime.config.issuer)
     .setAudience(runtime.config.audience)
     .setSubject(identity.subject)
-    .setJti(Buffer.from(randomBytes(18)).toString("base64url"))
-    .setIssuedAt(Math.floor(now / 1_000))
-    .setExpirationTime(Math.floor(now / 1_000) + expiresIn)
-    .sign(signingKey(runtime.config.signingSecret));
-  return { access_token: token, token_type: PLANLOOP_HUMAN_AUTH_TOKEN_TYPE, expires_in: expiresIn };
-}
-
-/** Issue the product-owned bearer after native identity verification. The
- * binding preserves the existing provider id and subject-hash lineage so the
- * membership/device/session authority remains unchanged. */
-export async function issuePlanLoopHumanBearerForBinding(
-  runtime: FirstPartyHumanAuthRuntime,
-  binding: HumanIdentityBindingRecord,
-): Promise<HumanTokenResponse> {
-  assertEnabled(runtime);
-  const providerBindingActive = runtime.emailOtpRuntime
-    ? await runtime.emailOtpRuntime.persistence.isProviderBindingActive(binding.providerBindingId, runtime.config.organizationId)
-    : false;
-  if (!runtime.config.emailOtp || binding.organizationId !== runtime.config.organizationId || binding.status !== "ACTIVE" || binding.providerBindingId !== runtime.config.upstream.id || !providerBindingActive) {
-    throw new CloudDomainError("HUMAN_AUTH_IDENTITY_NOT_AUTHORIZED", "identity binding is not authorized", 401);
-  }
-  const now = nowMs(runtime);
-  const expiresIn = runtime.config.ttlSeconds;
-  const token = await new SignJWT({
-    typ: PLANLOOP_HUMAN_AUTH_TOKEN_KIND,
-    pl_org: runtime.config.organizationId,
-    pl_provider: binding.providerBindingId,
-    pl_identity_iss: binding.subjectHashIssuer,
-    pl_identity_sub: binding.subjectHashSubject,
-  } satisfies PlanLoopHumanClaims)
-    .setProtectedHeader({ alg: "HS256", typ: "JWT" })
-    .setIssuer(runtime.config.issuer)
-    .setAudience(runtime.config.audience)
-    .setSubject(binding.subjectHashSubject)
     .setJti(Buffer.from(randomBytes(18)).toString("base64url"))
     .setIssuedAt(Math.floor(now / 1_000))
     .setExpirationTime(Math.floor(now / 1_000) + expiresIn)

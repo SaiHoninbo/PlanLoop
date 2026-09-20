@@ -27,7 +27,17 @@ struct BundleRuntimeLocator {
         runtimeDirectory?.appendingPathComponent("mcp-tool-surface.json", isDirectory: false)
     }
 
-    func missingResources() -> [String] {
+    /// Source-materialized Companion artifact.  It is intentionally separate
+    /// from MCP readiness; 8888 being healthy does not authorize execution.
+    var companionRuntimeDirectory: URL? {
+        runtimeDirectory?.appendingPathComponent("codex-companion", isDirectory: true)
+    }
+
+    var companionEntrypointURL: URL? {
+        companionRuntimeDirectory?.appendingPathComponent("dist/src/companionProcess.js", isDirectory: false)
+    }
+
+    func missingMCPResources() -> [String] {
         let executableResources: [(URL?, String)] = [
             (nodeURL, "bundled Node runtime"),
             (cloudflaredURL, "bundled cloudflared"),
@@ -40,15 +50,23 @@ struct BundleRuntimeLocator {
         ]
 
         return executableResources.compactMap { url, label in
-            guard let url, FileManager.default.isExecutableFile(atPath: url.path) else {
-                return label
-            }
+            guard let url, FileManager.default.isExecutableFile(atPath: url.path) else { return label }
             return nil
         } + fileResources.compactMap { url, label in
-            guard let url, FileManager.default.fileExists(atPath: url.path) else {
-                return label
-            }
+            guard let url, FileManager.default.fileExists(atPath: url.path) else { return label }
             return nil
         }
+    }
+
+    func missingCompanionResources() -> [String] {
+        guard let entrypoint = companionEntrypointURL,
+              FileManager.default.fileExists(atPath: entrypoint.path) else {
+            return ["bundled PlanLoop Companion build"]
+        }
+        return []
+    }
+
+    func missingResources() -> [String] {
+        missingMCPResources()
     }
 }

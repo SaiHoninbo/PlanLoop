@@ -9,6 +9,7 @@ import {
   isMultiRoot,
   requireRepositoryAlias,
   readTextFile,
+  sha256Text,
   resolveScopedPath,
   scopePathForRepositoryAlias,
   toErrorEnvelope,
@@ -32,6 +33,8 @@ const readFileInputSchema = z.object({
   max_lines: z.number().int().positive().optional(),
   max_bytes: z.number().int().positive().optional(),
   preview: z.boolean().optional(),
+  /** Optional content identity supplied by a prior search observation. */
+  expected_content_digest: z.string().regex(/^[a-f0-9]{64}$/iu).optional(),
 }).strict();
 
 const readFileOutputSchema = z.object({
@@ -47,12 +50,44 @@ const readFileOutputSchema = z.object({
     content: z.string(),
     byte_length: z.number(),
     returned_byte_length: z.number(),
+    full_source_content_digest: z.string().nullable(),
+    digest_basis: z.enum(["COMPLETE_SOURCE_BYTES", "UNAVAILABLE"]),
+    returned_projection_digest: z.string().nullable(),
+    observed_at: z.string(),
+    observation_id: z.string().nullable(),
+    head_anchor: z.string().nullable(),
+    status_digest: z.string().nullable(),
+    worktree_identity: z.object({
+      status: z.enum(["PROVEN", "PARTIAL", "NOT_PROVEN"]),
+      path_digest: z.string().nullable(),
+      device: z.string().nullable(),
+      inode: z.string().nullable(),
+    }),
     range: z.object({
       requested_start_line: z.number().nullable(),
       requested_max_lines: z.number().nullable(),
       returned_start_line: z.number().nullable(),
       returned_end_line: z.number().nullable(),
     }).nullable(),
+    returned_range: z.object({
+      requested_start_line: z.number().nullable(),
+      requested_max_lines: z.number().nullable(),
+      returned_start_line: z.number().nullable(),
+      returned_end_line: z.number().nullable(),
+    }).nullable(),
+    read_observation: z.object({
+      observed_at: z.string(),
+      observation_id: z.string().nullable(),
+      observation_coherence: z.enum(["COHERENT", "PARTIAL", "NOT_PROVEN"]),
+      head_anchor: z.string().nullable(),
+      status_digest: z.string().nullable(),
+      worktree_identity: z.object({
+        status: z.enum(["PROVEN", "PARTIAL", "NOT_PROVEN"]),
+        path_digest: z.string().nullable(),
+        device: z.string().nullable(),
+        inode: z.string().nullable(),
+      }),
+    }),
   }),
 });
 
@@ -70,7 +105,7 @@ export function registerReadFileTool(server: McpServer, context: PolicyContext):
       inputSchema: readFileInputSchema,
       outputSchema: readFileOutputSchema,
     },
-    async ({ repository_alias, relative_path, source_scope, start_line, max_lines, max_bytes, preview }) => {
+    async ({ repository_alias, relative_path, source_scope, start_line, max_lines, max_bytes, preview, expected_content_digest }) => {
       const state = createToolState();
       let sourceAuthority: SourceAuthorityEnvelope = sourceAuthorityError(context, source_scope);
 
@@ -104,6 +139,9 @@ export function registerReadFileTool(server: McpServer, context: PolicyContext):
         }
 
         const readResult = await readTextFile(context, resolved);
+        if (expected_content_digest !== undefined && expected_content_digest.toLowerCase() !== readResult.fullSourceContentDigest) {
+          throw new PolicyError("OBSERVATION_DRIFT", "The file content no longer matches the prior search observation.");
+        }
         const boundedRequest = start_line !== undefined || max_lines !== undefined || max_bytes !== undefined || preview === true;
         let content = readResult.content;
         let returnedByteLength = Buffer.byteLength(content, "utf8");
@@ -166,7 +204,34 @@ export function registerReadFileTool(server: McpServer, context: PolicyContext):
             content,
             byte_length: readResult.byteLength,
             returned_byte_length: returnedByteLength,
+            full_source_content_digest: readResult.fullSourceContentDigest,
+            digest_basis: readResult.digestBasis,
+            returned_projection_digest: sha256Text(content),
+            observed_at: readResult.readObservation.observedAt,
+            observation_id: readResult.readObservation.observationId,
+            head_anchor: readResult.readObservation.headAnchor,
+            status_digest: readResult.readObservation.statusDigest,
+            worktree_identity: {
+              status: readResult.readObservation.worktreeIdentity.status,
+              path_digest: readResult.readObservation.worktreeIdentity.pathDigest,
+              device: readResult.readObservation.worktreeIdentity.device,
+              inode: readResult.readObservation.worktreeIdentity.inode,
+            },
             range,
+            returned_range: range,
+            read_observation: {
+              observed_at: readResult.readObservation.observedAt,
+              observation_id: readResult.readObservation.observationId,
+              observation_coherence: readResult.readObservation.observationCoherence,
+              head_anchor: readResult.readObservation.headAnchor,
+              status_digest: readResult.readObservation.statusDigest,
+              worktree_identity: {
+                status: readResult.readObservation.worktreeIdentity.status,
+                path_digest: readResult.readObservation.worktreeIdentity.pathDigest,
+                device: readResult.readObservation.worktreeIdentity.device,
+                inode: readResult.readObservation.worktreeIdentity.inode,
+              },
+            },
           },
         };
 
@@ -189,7 +254,24 @@ export function registerReadFileTool(server: McpServer, context: PolicyContext):
             content: "",
             byte_length: 0,
             returned_byte_length: 0,
+            full_source_content_digest: null,
+            digest_basis: "UNAVAILABLE",
+            returned_projection_digest: null,
+            observed_at: new Date().toISOString(),
+            observation_id: null,
+            head_anchor: null,
+            status_digest: null,
+            worktree_identity: { status: "NOT_PROVEN", path_digest: null, device: null, inode: null },
             range: null,
+            returned_range: null,
+            read_observation: {
+              observed_at: new Date().toISOString(),
+              observation_id: null,
+              observation_coherence: "NOT_PROVEN",
+              head_anchor: null,
+              status_digest: null,
+              worktree_identity: { status: "NOT_PROVEN", path_digest: null, device: null, inode: null },
+            },
           },
         };
 

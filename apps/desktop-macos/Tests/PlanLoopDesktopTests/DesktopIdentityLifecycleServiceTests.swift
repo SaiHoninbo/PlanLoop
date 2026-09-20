@@ -36,7 +36,7 @@ struct DesktopIdentityLifecycleServiceTests {
         #expect(authorities.compactMap { $0 }.last?.sessionId == MockLifecycleCloud.session)
 
         service.signOut()
-        try await Task.sleep(nanoseconds: 5_000_000)
+        try await waitUntil { cloud.leaseReleaseCount == 1 }
         #expect(service.snapshot.state == .stopped)
         #expect(cloud.leaseReleaseCount == 1)
         #expect((authorities.last ?? nil) == nil)
@@ -637,6 +637,7 @@ struct DesktopIdentityLifecycleServiceTests {
         #expect(cloud.heartbeatCount > 0)
         #expect(cloud.declarationCalls.isEmpty)
         #expect(cloud.bindingCount == 0)
+        try await waitUntil { cloud.leaseReleaseCount == 1 }
         #expect(cloud.leaseReleaseCount == 1)
     }
 
@@ -971,6 +972,7 @@ struct DesktopIdentityLifecycleServiceTests {
         #expect(cloud.endpointRegistrationCount == 0)
         #expect(cloud.heartbeatCount == 0)
         #expect(service.snapshot.message.contains("獨立授權"))
+        try await waitUntil { cloud.leaseReleaseCount == 1 }
         #expect(cloud.leaseReleaseCount == 1)
     }
 
@@ -1010,6 +1012,7 @@ struct DesktopIdentityLifecycleServiceTests {
         #expect(cloud.endpointRegistrationCount == 0)
         #expect(cloud.heartbeatCount == 0)
         #expect(service.snapshot.message.contains("獨立授權"))
+        try await waitUntil { cloud.leaseReleaseCount == 1 }
         #expect(cloud.leaseReleaseCount == 1)
     }
 
@@ -1036,6 +1039,7 @@ struct DesktopIdentityLifecycleServiceTests {
         try await waitUntil { service.snapshot.state == .failed }
 
         #expect(cloud.leaseAcquireCount == 1)
+        try await waitUntil { cloud.leaseReleaseCount == 1 }
         #expect(cloud.leaseReleaseCount == 1)
         #expect(cloud.endpointRegistrationCount == 0)
         #expect(cloud.declarationCallCount == 0)
@@ -1148,7 +1152,37 @@ struct DesktopIdentityLifecycleServiceTests {
 
         #expect(cloud.declarationCalls.isEmpty)
         #expect(cloud.bindingCount == 0)
+        try await waitUntil { cloud.leaseReleaseCount == 1 }
         #expect(cloud.leaseReleaseCount == 1)
+    }
+
+    @Test
+    func restartWaitsForPreviousDesktopLeaseReleaseBeforeAcquiringAgain() async throws {
+        let cloud = MockLifecycleCloud()
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: MemoryOAuthTokenStore(),
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+            managedRuntimeStore: MockManagedRuntimeStore(),
+        )
+
+        service.start(configuration: Self.configuration())
+        try await waitUntil { service.snapshot.state == .active }
+        cloud.leaseReleaseDelayNanoseconds = 50_000_000
+
+        service.stop()
+        service.start(configuration: Self.configuration())
+
+        try await Task.sleep(nanoseconds: 10_000_000)
+        #expect(cloud.leaseAcquireCount == 1)
+        #expect(cloud.leaseReleaseCount == 1)
+
+        try await waitUntil { service.snapshot.state == .active }
+        #expect(cloud.leaseAcquireCount == 2)
+
+        service.stop()
+        try await waitUntil { cloud.leaseReleaseCount == 2 }
     }
 
     @Test
@@ -1878,9 +1912,15 @@ struct DesktopIdentityLifecycleServiceTests {
     private func waitUntil(
         _ predicate: @escaping @MainActor () -> Bool,
     ) async throws {
-        for _ in 0..<200 {
+        // Lifecycle bootstrap crosses several bounded async authority seams
+        // (OAuth, lease, session, repository readback, and managed runtime).
+        // A 200ms ceiling made the full Swift Testing suite report cascading
+        // assertions under normal scheduler pressure even though the same
+        // lifecycle completed when isolated. Keep the wait bounded, but give
+        // the suite enough time to observe the already-authorized result.
+        for _ in 0..<1_000 {
             if predicate() { return }
-            try await Task.sleep(nanoseconds: 1_000_000)
+            try await Task.sleep(nanoseconds: 5_000_000)
         }
         Issue.record("Timed out waiting for lifecycle state")
     }
@@ -1926,6 +1966,7 @@ private final class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseClo
     var sessionActiveGoalRef: String?
     var leaseAcquireCount = 0
     var leaseReleaseCount = 0
+    var leaseReleaseDelayNanoseconds: UInt64 = 0
     var leaseError: Error?
     var discoveryCount = 0
     var bindingCount = 0
@@ -2055,6 +2096,9 @@ private final class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseClo
 
     func releaseDesktopLease(accessToken: String, deviceId: String, organizationId: String, workspaceId: String, membershipId: String) async throws {
         leaseReleaseCount += 1
+        if leaseReleaseDelayNanoseconds > 0 {
+            try await Task.sleep(nanoseconds: leaseReleaseDelayNanoseconds)
+        }
     }
 
     func declareRepository(
@@ -2379,6 +2423,7 @@ private final class MockManagedRuntimeStore: ManagedMCPRuntimeConfigurationStori
         authorityRevision: Int,
         repositoryBindings: [ManagedMCPRepositoryBinding],
         provider: OAuthProviderMetadata?,
+        capabilityPolicyV2: CapabilityPolicyV2Snapshot?,
         now: Date,
     ) throws -> ManagedMCPRuntimeConfiguration {
         materializationCount += 1

@@ -5,6 +5,7 @@ export const EXECUTION_COMPANION_BRIDGE_CONTRACT_VERSION = 1 as const;
 export const EXECUTION_COMPANION_BRIDGE_PROTOCOL = "execution-companion-bridge" as const;
 export const BRIDGE_TIMEOUT_MIN_MS = 100 as const;
 export const BRIDGE_TIMEOUT_MAX_MS = 300_000 as const;
+export const BRIDGE_RETRY_AFTER_MAX_MS = 86_400_000 as const;
 export const BRIDGE_CLOCK_SKEW_MS = 300_000 as const;
 
 export const DIRECTIVE_KINDS = [
@@ -41,6 +42,15 @@ export const SAFE_ERROR_CODES = [
   "IDENTITY_MISMATCH",
   "EVIDENCE_HASH_MISMATCH",
   "INTERNAL_RETRYABLE",
+  "USAGE_LIMIT_EXHAUSTED",
+  "QUOTA_EXHAUSTED",
+  "RATE_LIMITED",
+  "CAPACITY_EXHAUSTED",
+  "STALL_DETECTED",
+  "EXECUTOR_DEAD",
+  "LEASE_LOST",
+  "EXTERNAL_DEPENDENCY",
+  "MATERIAL_GATE_REQUIRED",
 ] as const;
 export type SafeErrorCode = typeof SAFE_ERROR_CODES[number];
 
@@ -103,6 +113,8 @@ export interface SafeError {
   code: SafeErrorCode;
   retryable: boolean;
   retryAfterMs: number | null;
+  /** Optional provider reset boundary; it never authorizes an executor swap. */
+  resetAt?: string | null;
   message: string;
 }
 
@@ -210,6 +222,50 @@ export interface CapabilityNegotiation {
   contractVersion: typeof EXECUTION_COMPANION_BRIDGE_CONTRACT_VERSION;
   peerNodeId: string;
   acceptedFeatures: readonly BridgeFeature[];
+  expiresAt: string;
+}
+
+/**
+ * Authenticated Desktop owner binding for the sibling Companion process.
+ *
+ * This envelope carries only Cloud readback identity and fixed capability
+ * references.  It deliberately contains no bearer, cookie, secret, command,
+ * or callback implementation; the Desktop remains the credential owner and
+ * the Companion must still receive its concrete owner callbacks separately.
+ */
+export interface CompanionOwnerBinding {
+  contractVersion: typeof EXECUTION_COMPANION_BRIDGE_CONTRACT_VERSION;
+  messageType: "owner.binding";
+  bindingId: string;
+  ownerRole: "DESKTOP_AUTHENTICATED_CLOUD_OWNER";
+  organizationId: string;
+  workspaceId: string;
+  sessionId: string;
+  deviceId: string;
+  repositoryId: string;
+  goalId: string;
+  goalVersionId: string;
+  goalRepoBindingId: string;
+  expectedHead: string;
+  authorityRevision: number;
+  writerLeaseId: string;
+  writerEpoch: number;
+  writerFencingToken: number;
+  capabilityReferences: {
+    workContextReader: "cloud.work-context.reader";
+    writerAdmission: "cloud.writer.admission";
+    runtimeChannels: "cloud.trusted-runtime.channels";
+    materialAuthorization: "cloud.material-authorization";
+  };
+  issuedAt: string;
+  expiresAt: string;
+}
+
+export interface CompanionOwnerBindingAccepted {
+  contractVersion: typeof EXECUTION_COMPANION_BRIDGE_CONTRACT_VERSION;
+  messageType: "owner.binding.accepted";
+  bindingId: string;
+  authorityRevision: number;
   expiresAt: string;
 }
 
@@ -396,12 +452,13 @@ export function parseDirectiveRequest(input: unknown): DirectiveRequestEnvelope 
 function parseSafeError(value: unknown): SafeError | null {
   if (value === null) return null;
   if (!isRecord(value)) throw new Error("Invalid bridge safe error");
-  assertKnownKeys(value, new Set(["code", "retryable", "retryAfterMs", "message"]), "Invalid bridge safe error");
+  assertKnownKeys(value, new Set(["code", "retryable", "retryAfterMs", "resetAt", "message"]), "Invalid bridge safe error");
   if (typeof value.code !== "string" || !(SAFE_ERROR_CODES as readonly string[]).includes(value.code)) throw new Error("Invalid bridge safe error code");
   if (typeof value.retryable !== "boolean") throw new Error("Invalid bridge safe error retryability");
-  if (value.retryAfterMs !== null && (typeof value.retryAfterMs !== "number" || value.retryAfterMs < 0 || value.retryAfterMs > BRIDGE_TIMEOUT_MAX_MS)) throw new Error("Invalid bridge retry delay");
+  if (value.retryAfterMs !== null && (typeof value.retryAfterMs !== "number" || !Number.isSafeInteger(value.retryAfterMs) || value.retryAfterMs < 0 || value.retryAfterMs > BRIDGE_RETRY_AFTER_MAX_MS)) throw new Error("Invalid bridge retry delay");
+  if (value.resetAt !== undefined && value.resetAt !== null) requiredTimestamp(value.resetAt, "resetAt");
   if (typeof value.message !== "string" || !SAFE_TEXT.test(value.message) || SECRET_KEY.test(value.message)) throw new Error("Unsafe bridge error message");
-  return { code: value.code as SafeErrorCode, retryable: value.retryable, retryAfterMs: value.retryAfterMs as number | null, message: value.message };
+  return { code: value.code as SafeErrorCode, retryable: value.retryable, retryAfterMs: value.retryAfterMs as number | null, ...(value.resetAt === undefined ? {} : { resetAt: value.resetAt as string | null }), message: value.message };
 }
 
 const EVENT_KEYS = new Set([
@@ -563,6 +620,65 @@ export function assertLeaseUsable(lease: WriterLease, now = Date.now(), fencingT
 
 const HELLO_KEYS = new Set(["contractVersion", "messageType", "nodeId", "role", "supportedVersions", "features", "requiredFeatures", "issuedAt", "expiresAt"]);
 const ROLES = new Set(["PLANLOOP_CONTROL_PLANE", "EXECUTION_COMPANION", "CODEX_APP_SERVER_ADAPTER"]);
+
+const OWNER_BINDING_KEYS = new Set([
+  "contractVersion", "messageType", "bindingId", "ownerRole", "organizationId", "workspaceId", "sessionId", "deviceId",
+  "repositoryId", "goalId", "goalVersionId", "goalRepoBindingId", "expectedHead", "authorityRevision", "writerLeaseId",
+  "writerEpoch", "writerFencingToken", "capabilityReferences", "issuedAt", "expiresAt",
+]);
+const OWNER_CAPABILITY_KEYS = new Set(["workContextReader", "writerAdmission", "runtimeChannels", "materialAuthorization"]);
+
+export function parseCompanionOwnerBinding(input: unknown, now?: number): CompanionOwnerBinding {
+  if (!isRecord(input)) throw new Error("Invalid Companion owner binding");
+  assertKnownKeys(input, OWNER_BINDING_KEYS, "Invalid Companion owner binding");
+  if (input.contractVersion !== EXECUTION_COMPANION_BRIDGE_CONTRACT_VERSION || input.messageType !== "owner.binding") {
+    throw new Error("Unsupported Companion owner binding version or type");
+  }
+  if (input.ownerRole !== "DESKTOP_AUTHENTICATED_CLOUD_OWNER") throw new Error("Invalid Companion owner binding role");
+  const capabilities = input.capabilityReferences;
+  if (!isRecord(capabilities)) throw new Error("Invalid Companion owner capability references");
+  assertKnownKeys(capabilities, OWNER_CAPABILITY_KEYS, "Invalid Companion owner capability references");
+  if (capabilities.workContextReader !== "cloud.work-context.reader"
+    || capabilities.writerAdmission !== "cloud.writer.admission"
+    || capabilities.runtimeChannels !== "cloud.trusted-runtime.channels"
+    || capabilities.materialAuthorization !== "cloud.material-authorization") {
+    throw new Error("Unsupported Companion owner capability reference");
+  }
+  const issuedAt = requiredTimestamp(input.issuedAt, "issuedAt");
+  const expiresAt = requiredTimestamp(input.expiresAt, "expiresAt");
+  if (Date.parse(expiresAt) <= Date.parse(issuedAt)) throw new Error("Companion owner binding expiry is invalid");
+  if (now !== undefined && Date.parse(expiresAt) <= now) throw new Error("Companion owner binding expired");
+  const authorityRevision = requiredRevision(input.authorityRevision, "authorityRevision");
+  const writerEpoch = requiredRevision(input.writerEpoch, "writerEpoch");
+  const writerFencingToken = requiredRevision(input.writerFencingToken, "writerFencingToken");
+  return {
+    contractVersion: EXECUTION_COMPANION_BRIDGE_CONTRACT_VERSION,
+    messageType: "owner.binding",
+    bindingId: requiredOpaque(input.bindingId, "bindingId"),
+    ownerRole: "DESKTOP_AUTHENTICATED_CLOUD_OWNER",
+    organizationId: requiredIdentifier(input.organizationId, "organizationId"),
+    workspaceId: requiredIdentifier(input.workspaceId, "workspaceId"),
+    sessionId: requiredIdentifier(input.sessionId, "sessionId"),
+    deviceId: requiredIdentifier(input.deviceId, "deviceId"),
+    repositoryId: requiredIdentifier(input.repositoryId, "repositoryId"),
+    goalId: requiredIdentifier(input.goalId, "goalId"),
+    goalVersionId: requiredIdentifier(input.goalVersionId, "goalVersionId"),
+    goalRepoBindingId: requiredIdentifier(input.goalRepoBindingId, "goalRepoBindingId"),
+    expectedHead: requiredHeadDigest(input.expectedHead, "expectedHead"),
+    authorityRevision,
+    writerLeaseId: requiredOpaque(input.writerLeaseId, "writerLeaseId"),
+    writerEpoch,
+    writerFencingToken,
+    capabilityReferences: {
+      workContextReader: "cloud.work-context.reader",
+      writerAdmission: "cloud.writer.admission",
+      runtimeChannels: "cloud.trusted-runtime.channels",
+      materialAuthorization: "cloud.material-authorization",
+    },
+    issuedAt,
+    expiresAt,
+  };
+}
 
 export function parseCapabilityHello(input: unknown): CapabilityHello {
   if (!isRecord(input)) throw new Error("Invalid bridge capability hello");

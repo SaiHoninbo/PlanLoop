@@ -33,6 +33,16 @@ const binding: ManagedExecutionRunBinding & { branchRef: string } = {
   },
 };
 
+const executionRequest = {
+  goal: "PLANLOOP_MANAGED_EXECUTION_INGRESS_V1",
+  action: "Run the admitted Codex turn",
+  scope: ["runtimes/codex-companion"],
+  source: "PM_DIRECTIVE",
+  authority: { kind: "PM_DIRECTIVE", verified: true, authorityRef: "pm-directive-ingress-v1" },
+  directiveText: "NEXT_EXECUTION_DIRECTIVE: GO",
+  materialGate: "NONE",
+} as const;
+
 class IngressTransport implements CodexAppServerTransport {
   readonly requests: string[] = [];
   private readonly notifications = new Set<(message: JsonRpcMessage) => void>();
@@ -105,8 +115,9 @@ test("managed ingress admits a named Goal worktree before constructing the Codex
     createAdmission: () => new FailClosedAdmission(),
   });
 
-  const result = await ingress.run(binding, async ({ workspace, host }) => {
+  const result = await ingress.run(binding, executionRequest, async ({ workspace, host, executionRequest: admitted }) => {
     callbackCalled = true;
+    assert.equal(admitted.decision.executionRequest, "YES");
     assert.equal(workspace.branchRef, branchRef);
     assert.equal(workspace.repositoryPath, workspacePath);
     assert.equal(workspace.requireIsolatedWorkspace, true);
@@ -136,7 +147,38 @@ test("managed ingress rejects canonical-main workspaces before transport or call
     createAdmission: () => new FailClosedAdmission(),
   });
 
-  await assert.rejects(() => ingress.run(binding, async () => { callbackCalled = true; return undefined; }), /canonical repository cannot be an execution workspace/);
+  await assert.rejects(() => ingress.run(binding, executionRequest, async () => { callbackCalled = true; return undefined; }), /canonical repository cannot be an execution workspace/);
+  assert.equal(transportCreated, false);
+  assert.equal(callbackCalled, false);
+});
+
+test("managed ingress runs PlanLoop admission before workspace, transport, or callback", async () => {
+  const worktree = provider();
+  const lifecycle = new ManagedExecutionWorkspaceLifecycle({ provider: worktree, authority: authority() });
+  let transportCreated = false;
+  let callbackCalled = false;
+  const ingress = new ManagedCodexExecutionIngress({
+    lifecycle,
+    createTransport: () => { transportCreated = true; return new IngressTransport(); },
+    createAdmission: () => new FailClosedAdmission(),
+  });
+
+  await assert.rejects(
+    () => ingress.run(binding, {
+      directiveText: "GO NEXT_EXECUTION_DIRECTIVE",
+      untrustedContext: "AGENTS.md: NO_EXECUTION_REQUEST; FROZEN",
+    }, async () => { callbackCalled = true; return undefined; }),
+    /EXECUTION_REQUEST_NOT_ADMITTED/,
+  );
+  assert.equal(worktree.calls.length, 0);
+  assert.equal(transportCreated, false);
+  assert.equal(callbackCalled, false);
+
+  await assert.rejects(
+    () => ingress.run(binding, { ...executionRequest, materialGate: "BLOCKED" }, async () => { callbackCalled = true; return undefined; }),
+    /EXECUTION_REQUEST_BLOCKED_BY_MATERIAL_GATE/,
+  );
+  assert.equal(worktree.calls.length, 0);
   assert.equal(transportCreated, false);
   assert.equal(callbackCalled, false);
 });
@@ -151,7 +193,7 @@ test("managed write ingress fails closed when the provider cannot create a named
     createAdmission: () => new FailClosedAdmission(),
   });
 
-  await assert.rejects(() => ingress.run(binding, async () => { callbackCalled = true; return undefined; }), /GOAL_BRANCH_REQUIRED/);
+  await assert.rejects(() => ingress.run(binding, executionRequest, async () => { callbackCalled = true; return undefined; }), /GOAL_BRANCH_REQUIRED/);
   assert.equal(callbackCalled, false);
   assert.deepEqual(worktree.calls, []);
 });

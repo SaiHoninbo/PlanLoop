@@ -24,6 +24,7 @@ struct RuntimeCommandBuilder {
         controlPlaneURL: URL,
         mappingsURL: URL,
         approvalsURL: URL,
+        googleAccountBindingURL: URL = URL(fileURLWithPath: "/private/tmp/google-account-binding.json"),
     ) -> [String] {
         [
             "dist/index.js",
@@ -35,6 +36,7 @@ struct RuntimeCommandBuilder {
             "--control-plane-url", controlPlaneURL.absoluteString,
             "--device-repo-mappings-file", mappingsURL.path,
             "--local-root-approvals-file", approvalsURL.path,
+            "--google-account-binding-file", googleAccountBindingURL.path,
             // The managed mapping/approval files provide request-scoped
             // authority. This single bootstrap mapping is still required so
             // the 8888 process has a stable PLANLOOP runtime identity.
@@ -70,6 +72,11 @@ struct RuntimeEnvironmentBuilder {
             environment["MCP_PUBLIC_ORIGIN"] = managedRuntime.pluginPublicOrigin
             environment["MCP_PLUGIN_OAUTH_ISSUER"] = managedRuntime.pluginOAuthIssuer
             environment["MCP_PLUGIN_OAUTH_SCOPES"] = managedRuntime.pluginOAuthScopes.joined(separator: " ")
+            if let policy = managedRuntime.capabilityPolicyV2,
+               let data = try? JSONEncoder().encode(policy),
+               let json = String(data: data, encoding: .utf8) {
+                environment["MCP_CAPABILITY_POLICY_V2_JSON"] = json
+            }
         }
         return environment
     }

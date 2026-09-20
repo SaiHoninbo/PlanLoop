@@ -23,7 +23,7 @@ const ISSUER = "https://login.example.test";
 
 function pluginConfig() {
   return resolvePluginMcpOAuth(
-    { host: "127.0.0.1", port: 8787 },
+    { host: "127.0.0.1", port: 8888 },
     {
       [PLUGIN_AUTH_MODE_ENV]: "human_bearer",
       MCP_PUBLIC_ORIGIN: PLUGIN_ORIGIN,
@@ -77,7 +77,7 @@ test("Plugin metadata advertises an approved external issuer and no authority", 
 test("Cloudflare Access cannot be configured as Plugin OAuth issuer", () => {
   assert.throws(
     () => resolvePluginMcpOAuth(
-      { host: "127.0.0.1", port: 8787 },
+      { host: "127.0.0.1", port: 8888 },
       {
         [PLUGIN_AUTH_MODE_ENV]: "human_bearer",
         MCP_PUBLIC_ORIGIN: PLUGIN_ORIGIN,
@@ -85,6 +85,20 @@ test("Cloudflare Access cannot be configured as Plugin OAuth issuer", () => {
       },
     ),
     /must identify an approved external OIDC provider, not Cloudflare Access/,
+  );
+});
+
+test("Plugin human-bearer mode cannot be resolved on legacy 8787", () => {
+  assert.throws(
+    () => resolvePluginMcpOAuth(
+      { host: "127.0.0.1", port: 8787 },
+      {
+        [PLUGIN_AUTH_MODE_ENV]: "human_bearer",
+        MCP_PUBLIC_ORIGIN: PLUGIN_ORIGIN,
+        [PLUGIN_OAUTH_ISSUER_ENV]: ISSUER,
+      },
+    ),
+    /only valid on managed MCP port 8888/,
   );
 });
 

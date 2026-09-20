@@ -1,7 +1,7 @@
 import { createHash, createSecretKey, generateKeyPairSync, randomUUID, sign as signBytes } from "node:crypto";
 import { SignJWT } from "jose";
 import { describe, expect, it } from "vitest";
-import { canonicalEngineeringWorkStatusObservationBytes, canonicalGoalVersionBytes, engineeringIntentDigest, type GoalContractPayload } from "@planloop/shared-contracts";
+import { canonicalEngineeringWorkStatusObservationBytes, canonicalEngineeringWorkStatusObservationV2Bytes, canonicalGoalVersionBytes, engineeringIntentDigest, type GoalContractPayload, type EngineeringWorkStatusObservationV2ProofPayload } from "@planloop/shared-contracts";
 import { buildCloudApp } from "../src/app.js";
 import { InMemoryDeviceStore } from "../src/deviceService.js";
 import { InMemoryAuthoritySnapshotStore } from "../src/authoritySnapshotService.js";
@@ -108,6 +108,38 @@ function observationProof(input: {
       lastHeartbeatAt: null,
     },
     query: { ...payload, observationRequestId: requestId, observationNonce: nonce, observationIssuedAt: issuedAt, observationDeviceKeySignature: signature },
+  };
+}
+
+function observationProofV2(input: Omit<EngineeringWorkStatusObservationV2ProofPayload, "requestId" | "nonce" | "issuedAt" | "proofVersion"> & { issuedAt?: string }) {
+  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+  const requestId = `observation-${randomUUID()}`;
+  const nonce = `nonce-${randomUUID()}`;
+  const issuedAt = input.issuedAt ?? new Date().toISOString();
+  const payload: EngineeringWorkStatusObservationV2ProofPayload = { ...input, proofVersion: "V2", requestId, nonce, issuedAt };
+  const signature = signBytes(null, Buffer.from(canonicalEngineeringWorkStatusObservationV2Bytes(payload)), privateKey).toString("base64url");
+  return {
+    device: {
+      id: input.deviceId,
+      organizationId: input.organizationId,
+      workspaceId: input.workspaceId,
+      publicKeyPem: publicKey.export({ type: "spki", format: "pem" }).toString(),
+      status: "ACTIVE" as const,
+      membershipId: null,
+      lastHeartbeatAt: null,
+    },
+    query: {
+      ...payload,
+      proofVersion: "V2" as const,
+      observationRequestId: requestId,
+      observationNonce: nonce,
+      observationIssuedAt: issuedAt,
+      observationDeviceKeySignature: signature,
+      worktreePathDigest: payload.worktreeIdentity.pathDigest as string,
+      worktreeDevice: payload.worktreeIdentity.device as string,
+      worktreeInode: payload.worktreeIdentity.inode as string,
+      worktreeLocationRevision: payload.worktreeIdentity.locationRevision as number,
+    },
   };
 }
 
@@ -277,6 +309,59 @@ describe("Engineering Work Status read-only API", () => {
     expect(response.statusCode).toBe(200);
     expect(response.json()).toMatchObject({ freshness: "FRESH", localObservationAttestation: { status: "ATTESTED" }, evidenceCeiling: { level: "FRESH_REPO_EVIDENCE" }, executionAuthority: false, automaticContinuation: false });
     expect(response.json().provenance).toEqual(expect.arrayContaining([expect.objectContaining({ field: "repository.binding", source: "CLOUD_CONTROL_PLANE" }), expect.objectContaining({ field: "repository.currentHead", source: "DESKTOP_ATTESTED_OBSERVATION" })]));
+    await app.close();
+  });
+
+  it("accepts a coherent explicitly discriminated V2 worktree observation", async () => {
+    const persistenceStore = persistence();
+    const payload = draftPayload();
+    await createEngineeringIntent(persistenceStore, actorUserId, { organizationId, workspaceId, payload, payloadDigest: engineeringIntentDigest(payload as any) });
+    const goalId = "66666666-6666-4666-8666-666666666666";
+    const goalVersionId = "77777777-7777-4777-8777-777777777777";
+    const bindingId = "88888888-8888-4888-8888-888888888888";
+    const repositoryId = "99999999-9999-4999-8999-999999999999";
+    const goalPayload: GoalContractPayload = { objective: "work-status", acceptanceCriteria: [], constraints: [], nonGoals: [], stopConditions: [], verificationPolicy: {} };
+    const goalContractDigest = createHash("sha256").update(canonicalGoalVersionBytes(goalPayload, 1)).digest("hex");
+    const binding = { id: bindingId, organizationId, workspaceId, sessionId, goalId, goalVersionId, goalVersion: 1, legacyActiveGoalRef: "provider-goal", repositoryId, canonicalRemoteIdentity: "https://github.com/example/planloop.git", branch: "main", inheritedHead: "a".repeat(40), inheritedStatusDigest: "b".repeat(64), authorityRevision: 1, boundAt: new Date("2026-09-10T00:00:00.000Z") };
+    const session = { id: sessionId, organizationId, workspaceId, deviceId, membershipId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", repositoryId, activeGoalRef: "provider-goal", currentGoalRepoBindingId: bindingId, currentGoalRepoBindingOrganizationId: organizationId, currentGoalRepoBindingWorkspaceId: workspaceId, authorityRevision: 1, status: "ACTIVE", createdByUserId: actorUserId, closedAt: null, projectRef: "intent-work-status-1", currentGoalRepoBinding: binding };
+    const tx = {
+      controlSession: { findUnique: async () => session },
+      organization: { findUnique: async () => ({ id: organizationId, active: true }) },
+      workspace: { findUnique: async () => ({ id: workspaceId, organizationId, active: true }) },
+      logicalRepository: { findUnique: async () => ({ id: repositoryId, organizationId, workspaceId, status: "ACTIVE", normalizedRemoteIdentity: binding.canonicalRemoteIdentity, defaultBranch: "main" }) },
+      goal: { findUnique: async () => ({ id: goalId, organizationId, workspaceId, codexGoalId: "provider-goal", status: "ACTIVE", runtimeDisposition: null }) },
+      goalVersion: { findUnique: async () => ({ id: goalVersionId, organizationId, workspaceId, goalId, version: 1, status: "ACTIVE", contractPayload: goalPayload, contractDigest: goalContractDigest, contractSchemaVersion: 1 }) },
+      goalLifecycleDisposition: { findUnique: async () => null },
+      membership: { findUnique: async () => ({ id: session.membershipId, workspaceId, status: "ACTIVE", role: "workspace_owner" }) },
+      device: { findUnique: async () => ({ id: deviceId, organizationId, workspaceId, membershipId: session.membershipId, status: "ACTIVE" }) },
+    };
+    const goalBindingPrisma = { $transaction: async (callback: (value: any) => unknown) => callback(tx) } as any;
+    const devices = new InMemoryDeviceStore();
+    const controlPlane = { getSession: async () => session } as any;
+    const worktreePathDigest = "c".repeat(64);
+    const proof = observationProofV2({ organizationId, workspaceId, sessionId, deviceId, intentId: "intent-work-status-1", repositoryId, goalId, goalVersionId, goalRepoBindingId: bindingId, currentBranch: "main", currentHead: binding.inheritedHead, currentStatusDigest: binding.inheritedStatusDigest, worktreeIdentity: { pathDigest: worktreePathDigest, device: "42", inode: "9001", locationRevision: 7 } });
+    await devices.saveDevice({ ...proof.device, membershipId: session.membershipId });
+    const app = buildCloudApp({ providerStore: new InMemoryProviderCandidateStore([provider]), deviceStore: devices, engineeringIntentPrisma: persistenceStore, goalBindingPrisma, controlPlaneStore: controlPlane, authoritySnapshotStore: new InMemoryAuthoritySnapshotStore(controlPlane, devices), resolveMembership: async () => ({ membershipActive: true, role: "workspace_owner", membershipId: session.membershipId, userId: actorUserId }) });
+    const query = new URLSearchParams({ workspaceId, sessionId, intentId: "intent-work-status-1", deviceId, proofVersion: "V2", repositoryId, goalId, goalVersionId, goalRepoBindingId: bindingId, currentBranch: proof.query.currentBranch as string, currentHead: proof.query.currentHead as string, currentStatusDigest: proof.query.currentStatusDigest as string, worktreePathDigest, worktreeDevice: "42", worktreeInode: "9001", worktreeLocationRevision: "7", observationRequestId: proof.query.observationRequestId, observationNonce: proof.query.observationNonce, observationIssuedAt: proof.query.observationIssuedAt, observationDeviceKeySignature: proof.query.observationDeviceKeySignature }).toString();
+    const response = await app.inject({ method: "GET", url: `/v1/engineering-work-status?${query}`, headers: { authorization: `Bearer ${await token()}` } });
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toMatchObject({ freshness: "FRESH", localObservationAttestation: { status: "ATTESTED", proofVersion: "V2" }, localObservation: { worktreeIdentity: "PROVEN", goalWorktreeBinding: "PROVEN" }, executionAuthority: false, automaticContinuation: false });
+    await app.close();
+  });
+
+  it("does not let V1 or unsigned worktree metadata satisfy a worktree proof", async () => {
+    const persistenceStore = persistence();
+    const payload = draftPayload();
+    await createEngineeringIntent(persistenceStore, actorUserId, { organizationId, workspaceId, payload, payloadDigest: engineeringIntentDigest(payload as any) });
+    const devices = new InMemoryDeviceStore();
+    const controlPlane = { getSession: async () => ({ id: sessionId, organizationId, workspaceId, deviceId, membershipId: null, projectRef: "intent-work-status-1", repositoryId: null, activeGoalRef: null, authorityRevision: 1, status: "ACTIVE", createdByUserId: actorUserId, closedAt: null }), getRepository: async () => null } as any;
+    const proof = observationProof({ organizationId, workspaceId, sessionId, deviceId, intentId: "intent-work-status-1", currentBranch: "main", currentHead: "a".repeat(40), currentStatusDigest: "b".repeat(64) });
+    await devices.saveDevice(proof.device);
+    const app = buildCloudApp({ providerStore: new InMemoryProviderCandidateStore([provider]), deviceStore: devices, engineeringIntentPrisma: persistenceStore, controlPlaneStore: controlPlane, authoritySnapshotStore: new InMemoryAuthoritySnapshotStore(controlPlane, devices), resolveMembership: async () => ({ membershipActive: true, role: "workspace_member", membershipId: null, userId: actorUserId }) });
+    const query = new URLSearchParams({ workspaceId, sessionId, intentId: "intent-work-status-1", deviceId, currentBranch: proof.query.currentBranch, currentHead: proof.query.currentHead, currentStatusDigest: proof.query.currentStatusDigest, worktreePathDigest: "c".repeat(64), worktreeDevice: "42", worktreeInode: "9001", worktreeLocationRevision: "7", observationRequestId: proof.query.observationRequestId, observationNonce: proof.query.observationNonce, observationIssuedAt: proof.query.observationIssuedAt, observationDeviceKeySignature: proof.query.observationDeviceKeySignature }).toString();
+    const response = await app.inject({ method: "GET", url: `/v1/engineering-work-status?${query}`, headers: { authorization: `Bearer ${await token()}` } });
+    expect(response.statusCode).toBe(401);
+    expect(response.json()).toEqual({ error: "INVALID_DEVICE_PROOF" });
     await app.close();
   });
 

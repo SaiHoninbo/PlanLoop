@@ -37,9 +37,25 @@ export interface EngineeringWorkStatusClientQuery {
   sessionId: string;
   intentId: string;
   deviceId?: string;
+  /** Explicit signed-observation discriminator; omitted preserves V1. */
+  proofVersion?: "V1" | "V2";
+  /** V2 exact Goal/repository binding identities. */
+  repositoryId?: string;
+  goalId?: string;
+  goalVersionId?: string;
+  goalRepoBindingId?: string;
   currentBranch?: string;
   currentHead?: string;
   currentStatusDigest?: string;
+  /** V2 signed worktree identity projection. */
+  worktreePathDigest?: string;
+  worktreeDevice?: string;
+  worktreeInode?: string;
+  worktreeLocationRevision?: number;
+  currentWorktreePathDigest?: string;
+  currentWorktreeDevice?: string;
+  currentWorktreeInode?: string;
+  currentWorktreeLocationRevision?: number;
   observationRequestId?: string;
   observationNonce?: string;
   observationIssuedAt?: string;
@@ -468,9 +484,22 @@ export class HttpControlPlaneClient implements ControlPlaneClient {
         sessionId: query.sessionId,
         intentId: query.intentId,
         ...(query.deviceId ? { deviceId: query.deviceId } : {}),
+        ...(query.proofVersion ? { proofVersion: query.proofVersion } : {}),
+        ...(query.repositoryId ? { repositoryId: query.repositoryId } : {}),
+        ...(query.goalId ? { goalId: query.goalId } : {}),
+        ...(query.goalVersionId ? { goalVersionId: query.goalVersionId } : {}),
+        ...(query.goalRepoBindingId ? { goalRepoBindingId: query.goalRepoBindingId } : {}),
         ...(query.currentBranch ? { currentBranch: query.currentBranch } : {}),
         ...(query.currentHead ? { currentHead: query.currentHead } : {}),
         ...(query.currentStatusDigest ? { currentStatusDigest: query.currentStatusDigest } : {}),
+        ...(query.worktreePathDigest ? { worktreePathDigest: query.worktreePathDigest } : {}),
+        ...(query.worktreeDevice ? { worktreeDevice: query.worktreeDevice } : {}),
+        ...(query.worktreeInode ? { worktreeInode: query.worktreeInode } : {}),
+        ...(query.worktreeLocationRevision !== undefined ? { worktreeLocationRevision: String(query.worktreeLocationRevision) } : {}),
+        ...(query.currentWorktreePathDigest ? { currentWorktreePathDigest: query.currentWorktreePathDigest } : {}),
+        ...(query.currentWorktreeDevice ? { currentWorktreeDevice: query.currentWorktreeDevice } : {}),
+        ...(query.currentWorktreeInode ? { currentWorktreeInode: query.currentWorktreeInode } : {}),
+        ...(query.currentWorktreeLocationRevision !== undefined ? { currentWorktreeLocationRevision: String(query.currentWorktreeLocationRevision) } : {}),
         ...(query.observationRequestId ? { observationRequestId: query.observationRequestId } : {}),
         ...(query.observationNonce ? { observationNonce: query.observationNonce } : {}),
         ...(query.observationIssuedAt ? { observationIssuedAt: query.observationIssuedAt } : {}),

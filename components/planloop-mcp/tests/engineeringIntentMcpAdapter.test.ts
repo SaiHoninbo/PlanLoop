@@ -66,9 +66,9 @@ function parseEvents(body: string): Array<Record<string, unknown>> {
   });
 }
 
-async function withApp(client: unknown, run: (baseUrl: string) => Promise<void>): Promise<void> {
+async function withApp(client: unknown, run: (baseUrl: string) => Promise<void>, authorizeOperation?: (operation: string) => Promise<boolean> | boolean): Promise<void> {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-intent-mcp-"));
-  const app = createReadonlyApp(await createPolicyContext(parseConfig(["--root", root])), { engineeringIntentCloudClient: client as never });
+  const app = createReadonlyApp(await createPolicyContext(parseConfig(["--root", root])), { engineeringIntentCloudClient: client as never, authorizeOperation });
   const server = await new Promise<http.Server>((resolve, reject) => { const candidate = app.listen(0, "127.0.0.1", () => resolve(candidate)); candidate.once("error", reject); });
   const address = server.address(); assert.ok(address && typeof address === "object");
   try { await run(`http://127.0.0.1:${address.port}`); } finally { await new Promise<void>(resolve => server.close(() => resolve())); await fs.rm(root, { recursive: true, force: true }); }
@@ -131,4 +131,21 @@ test("PM Intent write lane is bearer-gated and remains separate from readonly /m
     assert.deepEqual(engineeringTools.map(tool => tool.name).sort(), [...FROZEN_TOOL_NAMES].sort());
     assert.equal(engineeringTools.some(tool => tool.name === "planloop_engineering_intent_create"), false);
   });
+});
+
+test("PM operations honor injected capability admission and deny before Cloud", async () => {
+  let createCalls = 0;
+  const guardedClient = {
+    ...fakeClient,
+    createIntent: async (...args: Parameters<typeof fakeClient.createIntent>) => { createCalls += 1; return fakeClient.createIntent(...args); },
+  };
+  await withApp(guardedClient, async baseUrl => {
+    const denied = await post(baseUrl, PM_INTENT_MCP_PATH, { jsonrpc: "2.0", id: 20, method: "tools/call", params: { name: "planloop_engineering_intent_create", arguments: { organizationId, workspaceId, payload: intent, payloadDigest: engineeringIntentDigest(intent) } } });
+    assert.equal(denied.status, 200);
+    assert.match(denied.body, /FORBIDDEN/);
+    assert.equal(createCalls, 0);
+    const allowed = await post(baseUrl, PM_INTENT_MCP_PATH, { jsonrpc: "2.0", id: 21, method: "tools/call", params: { name: "planloop_pm_context_get", arguments: { intentId: intent.intentId, workspaceId } } });
+    assert.equal(allowed.status, 200);
+    assert.doesNotMatch(allowed.body, /FORBIDDEN/);
+  }, operation => operation === "pm.planloop_pm_context_get");
 });

@@ -26,6 +26,27 @@ export interface GoalContractPayload {
   verificationPolicy: Record<string, unknown>;
 }
 
+/**
+ * A typed, bounded anchor for same-Goal continuation.  The anchor is carried
+ * inside GoalVersion.contractPayload.verificationPolicy so it remains part of
+ * the existing immutable GoalVersion contract and therefore of contractDigest.
+ *
+ * Every identity component is explicit.  Consumers must not derive a
+ * predecessor from version ordering, timestamps, or any other current fact.
+ */
+export const GOAL_PREDECESSOR_ANCHOR_KIND = "SAME_GOAL_PREDECESSOR_ANCHOR" as const;
+export const GOAL_PREDECESSOR_ANCHOR_VERSION = 1 as const;
+
+export interface GoalVersionPredecessorAnchor {
+  kind: typeof GOAL_PREDECESSOR_ANCHOR_KIND;
+  version: typeof GOAL_PREDECESSOR_ANCHOR_VERSION;
+  predecessorGoalVersionId: string;
+  predecessorGoalRepoBindingId: string;
+  custodyId: string;
+  revision: number;
+  identityDigest: string;
+}
+
 export interface GoalVersionBindingRequest {
   workspaceId: string;
   sessionId: string;
@@ -196,6 +217,30 @@ const timestampField = (value: unknown, name: string): string => {
   return new Date(result).toISOString();
 };
 
+/** Parse the explicit same-Goal predecessor anchor carried by verificationPolicy. */
+export function parseGoalVersionPredecessorAnchor(input: unknown): GoalVersionPredecessorAnchor {
+  const root = object(input, "verificationPolicy.predecessorAnchor");
+  exact(root, ["kind", "version", "predecessorGoalVersionId", "predecessorGoalRepoBindingId", "custodyId", "revision", "identityDigest"], "verificationPolicy.predecessorAnchor");
+  if (root.kind !== GOAL_PREDECESSOR_ANCHOR_KIND) throw new Error("unsupported predecessor anchor kind");
+  if (root.version !== GOAL_PREDECESSOR_ANCHOR_VERSION) throw new Error("unsupported predecessor anchor version");
+  if (!Number.isSafeInteger(root.revision) || (root.revision as number) < 1) throw new Error("predecessor anchor revision must be a positive safe integer");
+  return {
+    kind: GOAL_PREDECESSOR_ANCHOR_KIND,
+    version: GOAL_PREDECESSOR_ANCHOR_VERSION,
+    predecessorGoalVersionId: uuidField(root.predecessorGoalVersionId, "predecessorGoalVersionId"),
+    predecessorGoalRepoBindingId: uuidField(root.predecessorGoalRepoBindingId, "predecessorGoalRepoBindingId"),
+    custodyId: uuidField(root.custodyId, "custodyId"),
+    revision: root.revision as number,
+    identityDigest: sha256Field(root.identityDigest, "identityDigest"),
+  };
+}
+
+/** Return the explicit predecessor anchor, if one was supplied in a policy. */
+export function predecessorAnchorFromVerificationPolicy(policy: Record<string, unknown>): GoalVersionPredecessorAnchor | null {
+  if (!Object.prototype.hasOwnProperty.call(policy, "predecessorAnchor")) return null;
+  return parseGoalVersionPredecessorAnchor(policy.predecessorAnchor);
+}
+
 export function parseGoalContractPayload(input: unknown): GoalContractPayload {
   const root = object(input, "contractPayload");
   exact(root, ["objective", "acceptanceCriteria", "constraints", "nonGoals", "stopConditions", "verificationPolicy"], "contractPayload");
@@ -226,13 +271,20 @@ export function parseGoalContractPayload(input: unknown): GoalContractPayload {
     if (!Array.isArray(value)) throw new Error(`${name} must be an array`);
     return value.map((entry, index) => stringField(entry, `${name}[${index}]`));
   };
+  const verificationPolicy = object(root.verificationPolicy, "verificationPolicy");
+  // Parse and canonicalize the optional anchor at the contract boundary.  A
+  // malformed, unknown, or unsupported typed anchor must never be persisted as
+  // an untyped policy value.
+  const predecessorAnchor = predecessorAnchorFromVerificationPolicy(verificationPolicy);
   return {
     objective: stringField(root.objective, "objective"),
     acceptanceCriteria: criteria,
     constraints: list(root.constraints, "constraints"),
     nonGoals: list(root.nonGoals, "nonGoals"),
     stopConditions: list(root.stopConditions, "stopConditions"),
-    verificationPolicy: object(root.verificationPolicy, "verificationPolicy"),
+    verificationPolicy: predecessorAnchor
+      ? { ...verificationPolicy, predecessorAnchor }
+      : verificationPolicy,
   };
 }
 

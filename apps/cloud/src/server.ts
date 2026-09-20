@@ -32,8 +32,13 @@ import { createSubjectHashProductionWiring, type SubjectHashProductionWiring } f
 import { PrismaSubjectHashRehashActorAuthority, PrismaSubjectHashRehashClaimAuthorizer, PrismaSubjectHashSecretRotationControl } from "./subjectHashProductionAuthority.js";
 import { PrismaWriterLeaseCustodyStore } from "./writerLeaseRecoveryService.js";
 import type { FirstPartyHumanAuthRuntime } from "./firstPartyHumanAuthService.js";
-import { PrismaHumanAuthPersistence } from "./stores/prismaHumanAuthPersistence.js";
-import { UnconfiguredEmailOtpSender, ZeaburEmailOtpSender, type EmailOtpSender } from "./emailOtpHumanAuthService.js";
+import type { NativeHumanAuthRuntime } from "./nativeHumanAuthService.js";
+import { PrismaNativeHumanAuthIdentityStore, PrismaNativeHumanAuthStore } from "./stores/prismaNativeHumanAuthStore.js";
+import { PrismaNativeAccountActivationStore } from "./stores/prismaNativeAccountActivationStore.js";
+import type { NativeAccountActivationRuntime } from "./nativeAccountActivationService.js";
+import { PrismaPasswordCredentialStore } from "./stores/prismaPasswordCredentialStore.js";
+import { CloudflareEmailVerificationDelivery } from "./cloudflareEmailVerificationDelivery.js";
+import { createFreshSessionDiscoveryResolvers } from "./freshSessionWorkContextDiscoveryService.js";
 
 /**
  * Resolve the port supplied by the deployment runtime.
@@ -66,14 +71,42 @@ export interface ProductionServerOptions {
   managedTransportReplayStore?: ManagedTransportBootstrapReplayStore;
   /** Required when a custom provider is injected while managed transport is enabled. */
   onDeviceRevokedTransport?: (input: DeviceRevokedTransportInput) => Promise<void>;
-  /** Approved deployment-owned mail adapter. No external provider is guessed. */
-  emailOtpSender?: EmailOtpSender;
+  /** Optional native human-auth runtime supplied by an authorized deployment owner. */
+  nativeHumanAuth?: NativeHumanAuthRuntime;
+  /** Optional bounded Gate-1 activation runtime supplied by a controlled test/runtime owner. */
+  nativeAccountActivation?: NativeAccountActivationRuntime;
 }
 
 export interface ManagedTransportProductionWiring {
   provider: ManagedTransportBootstrapProvider;
   replayStore: ManagedTransportBootstrapReplayStore;
   onDeviceRevokedTransport: (input: DeviceRevokedTransportInput) => Promise<void>;
+}
+
+export function createNativeHumanAuthProductionWiring(
+  config: NonNullable<ReturnType<typeof loadRuntimeConfig>["nativeHumanAuth"]>,
+  deliveryConfig: NonNullable<ReturnType<typeof loadRuntimeConfig>["nativeHumanAuthDelivery"]>,
+  env: NodeJS.ProcessEnv,
+  prisma: PrismaClient,
+  passwordConfig: ReturnType<typeof loadRuntimeConfig>["passwordAuth"] = null,
+): NativeHumanAuthRuntime {
+  const apiToken = env.PLANLOOP_CLOUDFLARE_EMAIL_API_TOKEN?.trim();
+  return {
+    config,
+    store: new PrismaNativeHumanAuthStore(prisma),
+    identityStore: new PrismaNativeHumanAuthIdentityStore(prisma),
+    ...(passwordConfig ? (() => {
+      const passwordStore = new PrismaPasswordCredentialStore(prisma);
+      const passwordRuntime = { config: passwordConfig, store: passwordStore };
+      return { passwordAuth: passwordRuntime, passwordCredentialLifecycle: passwordRuntime };
+    })() : {}),
+    // A missing deployment-owned token intentionally leaves the native auth
+    // runtime without delivery; the service then fails closed without ever
+    // falling back to an upstream identity provider.
+    delivery: apiToken
+      ? new CloudflareEmailVerificationDelivery({ ...deliveryConfig, apiToken })
+      : undefined,
+  };
 }
 
 /**
@@ -126,6 +159,9 @@ export async function createProductionServer(
   // creating actor/admission/cutover/retirement evidence.
   const rehashAuthorizer = config.subjectHashRuntimeEnabled ? new PrismaSubjectHashRehashClaimAuthorizer(prisma) : null;
   const membershipStore = new PrismaMembershipStore(prisma, config.subjectHashSecret!, config.subjectHashPreviousSecret, rehashAuthorizer);
+  const freshSessionDiscovery = config.subjectHashSecret
+    ? createFreshSessionDiscoveryResolvers({ prisma, subjectHashSecret: config.subjectHashSecret, previousSubjectHashSecret: config.subjectHashPreviousSecret })
+    : undefined;
   const subjectHashProduction: SubjectHashProductionWiring | undefined = config.subjectHashRuntimeEnabled
     ? createSubjectHashProductionWiring({
       prisma,
@@ -168,16 +204,16 @@ export async function createProductionServer(
     }
     : undefined;
   const firstPartyHumanAuth: FirstPartyHumanAuthRuntime | undefined = config.firstPartyHumanAuth
-    ? { config: config.firstPartyHumanAuth, upstreamStore: configuredProviderReconciliationOperatorStore!, upstreamValidation: { fetchImpl: fetch }, emailOtpRuntime: config.firstPartyHumanAuth.emailOtp ? {
-      config: config.firstPartyHumanAuth as any,
-      persistence: new PrismaHumanAuthPersistence(prisma),
-      sender: options.emailOtpSender ?? (
-        config.firstPartyHumanAuth.emailOtp
-          ? new ZeaburEmailOtpSender(config.firstPartyHumanAuth.emailOtp)
-          : new UnconfiguredEmailOtpSender()
-      ),
-    } : undefined }
+    ? { config: config.firstPartyHumanAuth, upstreamStore: configuredProviderReconciliationOperatorStore!, upstreamValidation: { fetchImpl: fetch } }
     : undefined;
+  const nativeHumanAuth: NativeHumanAuthRuntime | undefined = options.nativeHumanAuth
+    ?? (config.nativeHumanAuth && config.nativeHumanAuthDelivery
+      ? createNativeHumanAuthProductionWiring(config.nativeHumanAuth, config.nativeHumanAuthDelivery, env, prisma, config.passwordAuth)
+      : undefined);
+  const nativeAccountActivation: NativeAccountActivationRuntime | undefined = options.nativeAccountActivation
+    ?? (config.providerBindingReconciliation
+      ? { config: config.providerBindingReconciliation, persistence: new PrismaNativeAccountActivationStore(prisma) }
+      : undefined);
   const bootstrapOauth: BootstrapOauthRuntime | undefined = config.bootstrapOauth && platformBootstrap ? { config: config.bootstrapOauth, prisma, platformBootstrap } : undefined;
   // Runtime configuration describes the public transport contract while the
   // executable entrypoint owns construction of the provider and durable
@@ -249,6 +285,7 @@ export async function createProductionServer(
     controlPlaneStore: new PrismaControlPlaneStore(prisma),
     goalBindingPrisma: prisma,
     engineeringIntentPrisma: prisma,
+    materialAuthorizationPrisma: prisma,
     projectsPrisma: prisma,
     repoLocalAuthorityPrisma: prisma,
     authoritySnapshotStore: new PrismaAuthoritySnapshotStore(prisma),
@@ -260,10 +297,14 @@ export async function createProductionServer(
     providerBindingReconciliation,
     providerBindingReconciliationOperator,
     firstPartyHumanAuth,
+    nativeHumanAuth,
+    humanAuthMode: config.humanAuthMode,
     bootstrapOauth,
     managedTransportBootstrap,
     onDeviceRevokedTransport,
     resolveMembership: (identity, workspaceId) => membershipStore.resolveMembership(identity, workspaceId),
+    resolveFreshSessionWorkspaces: freshSessionDiscovery?.resolveFreshSessionWorkspaces,
+    resolveFreshSessionRepositories: freshSessionDiscovery?.resolveFreshSessionRepositories,
     recoverMembership,
     onMembershipResolutionRejected: logMembershipResolutionRejected,
     readiness: () => assertDatabaseReady(prisma),
@@ -271,7 +312,15 @@ export async function createProductionServer(
   app.addHook("onClose", async () => {
     await prisma.$disconnect();
   });
-  return { app, prisma, subjectHashProduction, managedTransportBootstrap };
+  return {
+    app,
+    prisma,
+    subjectHashProduction,
+    managedTransportBootstrap,
+    nativeAccountActivation,
+    providerBindingReconciliation,
+    providerBindingReconciliationOperator,
+  };
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {

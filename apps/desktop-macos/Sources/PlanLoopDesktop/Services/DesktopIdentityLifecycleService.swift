@@ -56,6 +56,13 @@ protocol DesktopIdentityCloudAPI: Sendable {
     func closeControlSession(accessToken: String, sessionId: String) async throws
 }
 
+/// Product-owned authentication contract. The returned metadata points only
+/// at PlanLoop Cloud's broker endpoints; upstream issuer/client/JWKS details
+/// remain server-side.
+protocol DesktopPlanLoopHumanAuthCloudAPI: Sendable {
+    func discoverPlanLoopHumanAuth() async throws -> OAuthProviderMetadata
+}
+
 /// Optional transport bootstrap capability. Keeping this separate from the
 /// baseline identity API prevents fakes and read-only lifecycle callers from
 /// accidentally acquiring a tunnel credential operation.
@@ -167,6 +174,7 @@ protocol AsyncDesktopBoundOAuthCredentialPersistence: DesktopBoundOAuthCredentia
 }
 
 extension CloudDeviceClient: DesktopIdentityCloudAPI {}
+extension CloudDeviceClient: DesktopPlanLoopHumanAuthCloudAPI {}
 extension CloudDeviceClient: DesktopManagedTransportBootstrapCloudAPI {}
 extension CloudDeviceClient: DesktopProviderGoalAdoptionCloudAPI {}
 extension CloudDeviceClient: DesktopGenesisAdmissionCloudAPI {}
@@ -477,6 +485,15 @@ final class DesktopIdentityLifecycleService: ObservableObject {
     private var activeLifecycleConfiguration: DesktopIdentityLifecycleConfiguration?
     private var pendingEnrollmentContext: PendingEnrollmentApprovalContext?
     private var activeDesktopLease: ActiveDesktopLeaseContext?
+    /// Cleanup is intentionally asynchronous so stopping authority never
+    /// blocks the UI. A later acquire must nevertheless wait for this task;
+    /// otherwise a quick stop/start can race the Cloud concurrency lease.
+    private var pendingDesktopLeaseReleaseTask: Task<Void, Never>?
+    /// Last Cloud-authoritative readback is retained only as a bounded source
+    /// of Goal/GoalVersion/GoalRepoBinding identifiers for the next refresh.
+    /// It is never treated as local reality and is accepted only when its
+    /// session and identity still match the active authority.
+    private var lastEngineeringWorkStatusReadback: EngineeringWorkStatusCloudReadback?
 
     init(
         identity: any DesktopDeviceIdentity = DeviceIdentityStore(),
@@ -509,6 +526,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         currentBranch: String?,
         currentHead: String?,
         currentStatusDigest: String?,
+        localObservation: EngineeringRepositoryObservation? = nil,
     ) async throws -> EngineeringWorkStatusCloudReadback {
         guard let cloud = activeCloud as? any DesktopAuthoritativeEngineeringWorkStatusCloudAPI,
               let credential = activeCredential,
@@ -516,6 +534,11 @@ final class DesktopIdentityLifecycleService: ObservableObject {
               let authority = activeAuthority else {
             throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
         }
+        let v2Context = engineeringWorkStatusV2Context(
+            authority: authority,
+            localObservation: localObservation,
+            previousReadback: lastEngineeringWorkStatusReadback,
+        )
         let readback = try await cloud.fetchEngineeringWorkStatus(
             accessToken: credential.tokens.accessToken,
             organizationId: authority.organizationId,
@@ -526,13 +549,92 @@ final class DesktopIdentityLifecycleService: ObservableObject {
             currentBranch: currentBranch,
             currentHead: currentHead,
             currentStatusDigest: currentStatusDigest,
+            v2Context: v2Context,
         )
         guard readback.identity.organizationId == authority.organizationId,
               readback.identity.workspaceId == configuration.workspaceId,
               readback.identity.membershipId == authority.membershipId || readback.identity.membershipId == nil else {
             throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
         }
+        lastEngineeringWorkStatusReadback = readback
         return readback
+    }
+
+    /// Builds V2 input only from a validated active Goal chain, its exact
+    /// repository binding, and the freshly materialized local filesystem
+    /// identity.  Any missing or mismatched component returns nil so the
+    /// Cloud client keeps the legacy V1 repository-only proof path.
+    private func engineeringWorkStatusV2Context(
+        authority: DesktopIdentityAuthority,
+        localObservation: EngineeringRepositoryObservation?,
+        previousReadback: EngineeringWorkStatusCloudReadback?,
+    ) -> EngineeringWorkStatusV2Context? {
+        guard let localObservation,
+              let filesystemDevice = localObservation.root.filesystemDeviceId,
+              let filesystemInode = localObservation.root.filesystemInode else {
+            return nil
+        }
+        if let previousReadback {
+            guard previousReadback.identity.organizationId == authority.organizationId,
+                  previousReadback.identity.workspaceId == authority.workspaceId,
+                  previousReadback.identity.sessionId == authority.sessionId,
+                  previousReadback.identity.deviceId == authority.deviceId,
+                  previousReadback.goal.intentId == activeLifecycleConfiguration?.projectRef,
+                  authority.activeGoalRef == nil || previousReadback.goal.goalRef == authority.activeGoalRef else {
+                return nil
+            }
+            // A prior readback may fill missing Goal-chain identifiers only
+            // while the active session authority revision is unchanged.  If
+            // the revision advanced, discard the cache and stay V1 until a
+            // fresh Cloud response supplies the new authoritative IDs.
+            let authorityHasCompleteGoalContext = authority.repositoryId != nil &&
+                authority.goalId != nil &&
+                authority.goalVersionId != nil &&
+                authority.goalRepoBindingId != nil
+            if !authorityHasCompleteGoalContext {
+                guard previousReadback.identity.authorityRevision == authority.authorityRevision else {
+                    return nil
+                }
+            }
+        }
+        let repositoryId = authority.repositoryId ?? previousReadback?.repository.repositoryId
+        let goalId = authority.goalId ?? previousReadback?.goal.goalId
+        let goalVersionId = authority.goalVersionId ?? previousReadback?.goal.goalVersionId
+        let goalRepoBindingId = authority.goalRepoBindingId ?? previousReadback?.repository.repositoryBindingId
+        guard let repositoryId, let goalId, let goalVersionId, let goalRepoBindingId else {
+            return nil
+        }
+        if let authoritativeRepositoryId = authority.repositoryId,
+           let previousRepositoryId = previousReadback?.repository.repositoryId,
+           authoritativeRepositoryId != previousRepositoryId {
+            return nil
+        }
+        let matchingBindings = authority.repositoryBindings.filter {
+            $0.repositoryId == repositoryId &&
+            $0.root.alias == localObservation.root.alias &&
+            Self.repositoryPathDigest(path: $0.root.path) == Self.repositoryPathDigest(path: localObservation.root.path) &&
+            $0.canonicalRepoPathHash == Self.repositoryPathDigest(path: localObservation.root.path) &&
+            $0.root.filesystemDeviceId == localObservation.root.filesystemDeviceId &&
+            $0.root.filesystemInode == localObservation.root.filesystemInode
+        }
+        guard matchingBindings.count == 1, let binding = matchingBindings.first else {
+            return nil
+        }
+        guard let worktreeIdentity = EngineeringWorkStatusV2Context.WorktreeIdentityProjection(
+            pathDigest: binding.canonicalRepoPathHash,
+            device: filesystemDevice,
+            inode: filesystemInode,
+            locationRevision: binding.locationRevision,
+        ) else {
+            return nil
+        }
+        return EngineeringWorkStatusV2Context(
+            repositoryId: repositoryId,
+            goalId: goalId,
+            goalVersionId: goalVersionId,
+            goalRepoBindingId: goalRepoBindingId,
+            worktreeIdentity: worktreeIdentity,
+        )
     }
 
     /// Explicitly reads the bounded fresh-session Workspace/Repo/Intent candidates.
@@ -610,7 +712,11 @@ final class DesktopIdentityLifecycleService: ObservableObject {
 
         let provider: OAuthProviderMetadata
         do {
-            provider = try await cloud.discoverProvider(organizationSlug: configuration.organizationSlug)
+            if let firstPartyCloud = cloud as? any DesktopPlanLoopHumanAuthCloudAPI {
+                provider = try await firstPartyCloud.discoverPlanLoopHumanAuth()
+            } else {
+                provider = try await cloud.discoverProvider(organizationSlug: configuration.organizationSlug)
+            }
         } catch {
             throw DesktopIdentityLifecycleError.providerDiscoveryFailed
         }
@@ -851,6 +957,10 @@ final class DesktopIdentityLifecycleService: ObservableObject {
             repositoryId: binding.repositoryId,
             activeGoalRef: intent.goalRef,
             authorityRevision: response.authorityRevision,
+            capabilityPolicyV2: response.capabilityPolicyV2,
+            goalId: response.goalId,
+            goalVersionId: response.goalVersionId,
+            goalRepoBindingId: response.goalRepoBindingId,
         )
         return response
     }
@@ -913,6 +1023,10 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         repositoryId: String?,
         activeGoalRef: String?,
         authorityRevision: Int,
+        capabilityPolicyV2: CapabilityPolicyV2Snapshot? = nil,
+        goalId: String? = nil,
+        goalVersionId: String? = nil,
+        goalRepoBindingId: String? = nil,
     ) throws -> DesktopIdentityAuthority {
         guard authorityRevision > authority.authorityRevision,
               let current = activeAuthority,
@@ -935,6 +1049,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
                 authorityRevision: authorityRevision,
                 repositoryBindings: authority.repositoryBindings,
                 provider: nil,
+                capabilityPolicyV2: capabilityPolicyV2 ?? authority.managedRuntime?.capabilityPolicyV2,
                 now: Date(),
             )
         }
@@ -949,6 +1064,9 @@ final class DesktopIdentityLifecycleService: ObservableObject {
             sessionStatus: authority.sessionStatus,
             repositoryId: repositoryId,
             activeGoalRef: activeGoalRef,
+            goalId: goalId ?? authority.goalId,
+            goalVersionId: goalVersionId ?? authority.goalVersionId,
+            goalRepoBindingId: goalRepoBindingId ?? authority.goalRepoBindingId,
             authorityRevision: authorityRevision,
             endpointIdentity: authority.endpointIdentity,
             managedRuntime: managedRuntime,
@@ -1073,13 +1191,27 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         }
         trace("cloudClient.created", detail: "host=\(bootstrapConfiguration.cloudBaseURL.host ?? "-")")
         let provider: OAuthProviderMetadata
-        do {
-            provider = try await cloud.discoverProvider(organizationSlug: bootstrapConfiguration.organizationSlug)
-        } catch {
-            trace("providerDiscovery.failed", detail: "errorType=\(String(reflecting: type(of: error)))")
-            throw DesktopIdentityLifecycleError.providerDiscoveryFailed
+        if let firstPartyCloud = cloud as? any DesktopPlanLoopHumanAuthCloudAPI {
+            do {
+                provider = try await firstPartyCloud.discoverPlanLoopHumanAuth()
+            } catch {
+                trace("planLoopHumanAuth.failed", detail: "errorType=\(String(reflecting: type(of: error)))")
+                throw DesktopIdentityLifecycleError.providerDiscoveryFailed
+            }
+            trace("planLoopHumanAuth.ready", detail: "providerMetadata=cloud-owned")
+        } else {
+            // Compatibility seam for test doubles and explicitly legacy
+            // callers. The production CloudDeviceClient always implements the
+            // Cloud-owned contract above, so normal Desktop login never needs
+            // provider discovery to reach an external IdP.
+            do {
+                provider = try await cloud.discoverProvider(organizationSlug: bootstrapConfiguration.organizationSlug)
+            } catch {
+                trace("providerDiscovery.failed", detail: "errorType=\(String(reflecting: type(of: error)))")
+                throw DesktopIdentityLifecycleError.providerDiscoveryFailed
+            }
+            trace("providerDiscovery.completed", detail: "legacy-compatibility")
         }
-        trace("providerDiscovery.completed", detail: "pkce=\(provider.pkceMethod)")
         guard provider.pkceMethod == "S256", !provider.canonicalAudience.isEmpty else {
             throw DesktopIdentityLifecycleError.providerContractInvalid
         }
@@ -1321,6 +1453,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         deviceId: String,
         configuration: DesktopIdentityLifecycleConfiguration,
     ) async throws {
+        try await awaitPendingDesktopLeaseRelease()
         guard let leaseCloud = cloud as? any DesktopLeaseCloudAPI else {
             if managedRuntimeStore != nil { throw DesktopIdentityLifecycleError.desktopLeaseUnavailable }
             return
@@ -1480,6 +1613,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
                 authorityRevision: boundAuthorityRevision,
                 repositoryBindings: managedRepositoryBindings,
                 provider: provider,
+                capabilityPolicyV2: session.capabilityPolicyV2,
                 now: Date(),
             )
             endpointIdentity = identity
@@ -1741,7 +1875,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
     private func releaseDesktopLeaseIfHeld() {
         guard let lease = activeDesktopLease else { return }
         activeDesktopLease = nil
-        Task {
+        pendingDesktopLeaseReleaseTask = Task { [lease] in
             try? await lease.cloud.releaseDesktopLease(
                 accessToken: lease.accessToken,
                 deviceId: lease.deviceId,
@@ -1750,6 +1884,19 @@ final class DesktopIdentityLifecycleService: ObservableObject {
                 membershipId: lease.membershipId,
             )
         }
+    }
+
+    /// The local lifecycle may become stopped/failed as soon as it has revoked
+    /// its own authority. Before it asks Cloud for another desktop lease,
+    /// however, it must wait until the previous release request has completed.
+    /// This preserves fail-closed restart behavior without making `stop()` a
+    /// blocking UI operation.
+    private func awaitPendingDesktopLeaseRelease() async throws {
+        if let releaseTask = pendingDesktopLeaseReleaseTask {
+            await releaseTask.value
+            pendingDesktopLeaseReleaseTask = nil
+        }
+        try Task.checkCancellation()
     }
 
     private func trace(_ stage: String, detail: String = "", persistToFile: Bool = true) {
@@ -1774,6 +1921,13 @@ struct DesktopIdentityAuthority: Equatable {
     let sessionStatus: String
     let repositoryId: String?
     let activeGoalRef: String?
+    /// Goal-chain identifiers are populated only from a validated Genesis or
+    /// other Cloud-authoritative binding response.  They remain nil on a
+    /// legacy/session-only authority, which deliberately keeps work-status
+    /// observations on V1.
+    let goalId: String?
+    let goalVersionId: String?
+    let goalRepoBindingId: String?
     let authorityRevision: Int
     let endpointIdentity: String?
     let managedRuntime: ManagedMCPRuntimeConfiguration?
@@ -1790,6 +1944,9 @@ struct DesktopIdentityAuthority: Equatable {
         sessionStatus: String,
         repositoryId: String?,
         activeGoalRef: String?,
+        goalId: String? = nil,
+        goalVersionId: String? = nil,
+        goalRepoBindingId: String? = nil,
         authorityRevision: Int,
         endpointIdentity: String?,
         managedRuntime: ManagedMCPRuntimeConfiguration?,
@@ -1805,6 +1962,9 @@ struct DesktopIdentityAuthority: Equatable {
         self.sessionStatus = sessionStatus
         self.repositoryId = repositoryId
         self.activeGoalRef = activeGoalRef
+        self.goalId = goalId
+        self.goalVersionId = goalVersionId
+        self.goalRepoBindingId = goalRepoBindingId
         self.authorityRevision = authorityRevision
         self.endpointIdentity = endpointIdentity
         self.managedRuntime = managedRuntime

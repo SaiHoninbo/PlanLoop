@@ -84,6 +84,46 @@ struct ControlSessionResponse: Decodable {
     let activeGoalRef: String?
     let authorityRevision: Int
     let status: String
+    let capabilityPolicyV2: CapabilityPolicyV2Snapshot?
+
+    init(
+        sessionId: String,
+        workspaceId: String,
+        deviceId: String,
+        projectRef: String,
+        repositoryId: String?,
+        activeGoalRef: String?,
+        authorityRevision: Int,
+        status: String,
+        capabilityPolicyV2: CapabilityPolicyV2Snapshot? = nil,
+    ) {
+        self.sessionId = sessionId
+        self.workspaceId = workspaceId
+        self.deviceId = deviceId
+        self.projectRef = projectRef
+        self.repositoryId = repositoryId
+        self.activeGoalRef = activeGoalRef
+        self.authorityRevision = authorityRevision
+        self.status = status
+        self.capabilityPolicyV2 = capabilityPolicyV2
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case sessionId, workspaceId, deviceId, projectRef, repositoryId, activeGoalRef, authorityRevision, status, capabilityPolicyV2
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        sessionId = try container.decode(String.self, forKey: .sessionId)
+        workspaceId = try container.decode(String.self, forKey: .workspaceId)
+        deviceId = try container.decode(String.self, forKey: .deviceId)
+        projectRef = try container.decode(String.self, forKey: .projectRef)
+        repositoryId = try container.decodeIfPresent(String.self, forKey: .repositoryId)
+        activeGoalRef = try container.decodeIfPresent(String.self, forKey: .activeGoalRef)
+        authorityRevision = try container.decode(Int.self, forKey: .authorityRevision)
+        status = try container.decode(String.self, forKey: .status)
+        capabilityPolicyV2 = try container.decodeIfPresent(CapabilityPolicyV2Snapshot.self, forKey: .capabilityPolicyV2)
+    }
 }
 
 private struct ManagedTransportBootstrapRequestBody: Encodable {
@@ -747,6 +787,27 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, @unchecked Se
         return provider
     }
 
+    /// Returns the Cloud-owned human-auth contract. This is deliberately a
+    /// local projection of fixed PlanLoop endpoints, not an upstream provider
+    /// discovery response; Desktop never receives issuer/client/JWKS metadata.
+    func discoverPlanLoopHumanAuth() async throws -> OAuthProviderMetadata {
+        guard let authorizationEndpoint = URL(string: "/v1/auth/human/authorize", relativeTo: baseURL)?.absoluteURL,
+              let tokenEndpoint = URL(string: "/v1/auth/human/token", relativeTo: baseURL)?.absoluteURL else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        return OAuthProviderMetadata(
+            providerBindingId: "planloop-first-party-human-auth",
+            authorizationIssuer: baseURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/")),
+            canonicalAudience: "planloop-desktop",
+            authorizationEndpoint: authorizationEndpoint,
+            tokenEndpoint: tokenEndpoint,
+            clientId: "planloop-desktop",
+            scopes: ["openid"],
+            pkceMethod: "S256",
+            redirectUri: Self.desktopOAuthRedirectURI,
+        )
+    }
+
     func requestEnrollmentChallenge(
         accessToken: String,
         deviceId: String,
@@ -1345,6 +1406,7 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, @unchecked Se
         currentBranch: String?,
         currentHead: String?,
         currentStatusDigest: String?,
+        v2Context: EngineeringWorkStatusV2Context? = nil,
     ) async throws -> EngineeringWorkStatusCloudReadback {
         guard var components = URLComponents(url: baseURL.appendingPathComponent("v1/engineering-work-status"), resolvingAgainstBaseURL: false) else {
             throw CloudDeviceClientError.invalidResponse
@@ -1362,19 +1424,59 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, @unchecked Se
         let observationNonce = UUID().uuidString.lowercased()
         let observationIssuedAt = ISO8601DateFormatter().string(from: Date())
         if let currentBranch, let currentHead, let currentStatusDigest {
-            let bytes = ProviderContractV11.engineeringWorkStatusObservationBytes(
-                organizationId: organizationId,
-                workspaceId: workspaceId,
-                sessionId: sessionId,
-                deviceId: deviceId,
-                intentId: intentId,
-                currentBranch: currentBranch,
-                currentHead: currentHead,
-                currentStatusDigest: currentStatusDigest,
-                requestId: observationRequestId,
-                nonce: observationNonce,
-                issuedAt: observationIssuedAt,
-            )
+            let bytes: Data
+            if let v2Context {
+                // V2 is emitted only with the complete authoritative binding
+                // and filesystem projection.  The context type is failable,
+                // so callers cannot accidentally downgrade a partial tuple
+                // into a claimed CURRENT worktree proof.
+                queryItems.append(URLQueryItem(name: "proofVersion", value: "V2"))
+                queryItems.append(URLQueryItem(name: "repositoryId", value: v2Context.repositoryId))
+                queryItems.append(URLQueryItem(name: "goalId", value: v2Context.goalId))
+                queryItems.append(URLQueryItem(name: "goalVersionId", value: v2Context.goalVersionId))
+                queryItems.append(URLQueryItem(name: "goalRepoBindingId", value: v2Context.goalRepoBindingId))
+                queryItems.append(URLQueryItem(name: "worktreePathDigest", value: v2Context.worktreeIdentity.pathDigest))
+                queryItems.append(URLQueryItem(name: "worktreeDevice", value: v2Context.worktreeIdentity.device))
+                queryItems.append(URLQueryItem(name: "worktreeInode", value: v2Context.worktreeIdentity.inode))
+                queryItems.append(URLQueryItem(name: "worktreeLocationRevision", value: String(v2Context.worktreeIdentity.locationRevision)))
+                bytes = ProviderContractV11.engineeringWorkStatusObservationV2Bytes(
+                    organizationId: organizationId,
+                    workspaceId: workspaceId,
+                    sessionId: sessionId,
+                    deviceId: deviceId,
+                    intentId: intentId,
+                    repositoryId: v2Context.repositoryId,
+                    goalId: v2Context.goalId,
+                    goalVersionId: v2Context.goalVersionId,
+                    goalRepoBindingId: v2Context.goalRepoBindingId,
+                    currentBranch: currentBranch,
+                    currentHead: currentHead,
+                    currentStatusDigest: currentStatusDigest,
+                    worktreePathDigest: v2Context.worktreeIdentity.pathDigest,
+                    worktreeDevice: v2Context.worktreeIdentity.device,
+                    worktreeInode: v2Context.worktreeIdentity.inode,
+                    worktreeLocationRevision: v2Context.worktreeIdentity.locationRevision,
+                    requestId: observationRequestId,
+                    nonce: observationNonce,
+                    issuedAt: observationIssuedAt,
+                )
+            } else {
+                // Preserve the existing V1 bytes and repository-only query
+                // shape whenever no complete V2 context is available.
+                bytes = ProviderContractV11.engineeringWorkStatusObservationBytes(
+                    organizationId: organizationId,
+                    workspaceId: workspaceId,
+                    sessionId: sessionId,
+                    deviceId: deviceId,
+                    intentId: intentId,
+                    currentBranch: currentBranch,
+                    currentHead: currentHead,
+                    currentStatusDigest: currentStatusDigest,
+                    requestId: observationRequestId,
+                    nonce: observationNonce,
+                    issuedAt: observationIssuedAt,
+                )
+            }
             let signature: String
             if let asyncIdentity = identity as? any AsyncDeviceProofSigner {
                 signature = try await asyncIdentity.signAsync(bytes)

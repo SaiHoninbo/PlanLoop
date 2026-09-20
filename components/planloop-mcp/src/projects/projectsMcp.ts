@@ -68,7 +68,13 @@ const cardsListOutput = z.object({ cards: z.array(cardSchema).max(100) });
 const cardCreateOutput = z.object({ card: cardSchema });
 const batchDeleteOutput = z.object({ projectId: uuid, workspaceId: uuid, deletedCount: z.number().int().min(1).max(100), cardIds: z.array(uuid).max(100) });
 
-export type ProjectsServerContext = { cloudClient?: ProjectsCloudClient; bearer: string; resourceMetadataUri?: string };
+export type ProjectsServerContext = {
+  cloudClient?: ProjectsCloudClient;
+  bearer: string;
+  resourceMetadataUri?: string;
+  /** Request-scoped capability admission; absent means legacy/non-formal lane. */
+  authorizeOperation?: (operation: string) => Promise<boolean> | boolean;
+};
 
 function safeErrorResponse(error: unknown, context: ProjectsServerContext): { content: [{ type: "text"; text: string }]; isError: true; _meta?: Record<string, unknown> } {
   const code = error instanceof ProjectsCloudError ? error.code : "PROJECTS_CLOUD_UNAVAILABLE";
@@ -89,6 +95,13 @@ function safeErrorResponse(error: unknown, context: ProjectsServerContext): { co
 function requireClient(context: ProjectsServerContext): ProjectsCloudClient {
   if (!context.cloudClient) throw new ProjectsCloudError("CLOUD_UNAVAILABLE", "Projects Cloud is not configured.", 503);
   return context.cloudClient;
+}
+
+async function requireCapability(context: ProjectsServerContext, operation: string): Promise<void> {
+  if (!context.authorizeOperation) return;
+  if (!(await context.authorizeOperation(operation))) {
+    throw new ProjectsCloudError("FORBIDDEN", "The operation is not allowed by the authoritative capability policy.", 403);
+  }
 }
 
 function registerToolMetadata(readOnly: boolean, destructive: boolean, idempotent?: boolean) {
@@ -143,7 +156,7 @@ export function registerProjectsTools(server: McpServer, context: ProjectsServer
     outputSchema: projectsListOutput,
     ...registerToolMetadata(true, false, true),
   }, async ({ workspaceId, limit }) => {
-    try { return { structuredContent: { projects: await requireClient(context).listProjects(context.bearer, workspaceId, limit) }, content: [{ type: "text", text: "Projects loaded." }] }; }
+    try { await requireCapability(context, "projects.projects_list"); return { structuredContent: { projects: await requireClient(context).listProjects(context.bearer, workspaceId, limit) }, content: [{ type: "text", text: "Projects loaded." }] }; }
     catch (error) { return safeErrorResponse(error, context); }
   });
 
@@ -153,7 +166,7 @@ export function registerProjectsTools(server: McpServer, context: ProjectsServer
     outputSchema: projectCreateOutput,
     ...registerToolMetadata(false, false),
   }, async ({ workspaceId, name }) => {
-    try { return { structuredContent: { project: await requireClient(context).createProject(context.bearer, workspaceId, name) }, content: [{ type: "text", text: "Project created." }] }; }
+    try { await requireCapability(context, "projects.project_create"); return { structuredContent: { project: await requireClient(context).createProject(context.bearer, workspaceId, name) }, content: [{ type: "text", text: "Project created." }] }; }
     catch (error) { return safeErrorResponse(error, context); }
   });
 
@@ -163,7 +176,7 @@ export function registerProjectsTools(server: McpServer, context: ProjectsServer
     outputSchema: cardsListOutput,
     ...registerToolMetadata(true, false, true),
   }, async ({ projectId, workspaceId, limit }) => {
-    try { return { structuredContent: { cards: await requireClient(context).listProjectCards(context.bearer, projectId, workspaceId, limit) }, content: [{ type: "text", text: "Cards loaded." }] }; }
+    try { await requireCapability(context, "projects.project_cards_list"); return { structuredContent: { cards: await requireClient(context).listProjectCards(context.bearer, projectId, workspaceId, limit) }, content: [{ type: "text", text: "Cards loaded." }] }; }
     catch (error) { return safeErrorResponse(error, context); }
   });
 
@@ -173,7 +186,7 @@ export function registerProjectsTools(server: McpServer, context: ProjectsServer
     outputSchema: cardCreateOutput,
     ...registerToolMetadata(false, false),
   }, async ({ projectId, workspaceId, title }) => {
-    try { return { structuredContent: { card: await requireClient(context).createProjectCard(context.bearer, projectId, workspaceId, title) }, content: [{ type: "text", text: "Card created." }] }; }
+    try { await requireCapability(context, "projects.project_card_create"); return { structuredContent: { card: await requireClient(context).createProjectCard(context.bearer, projectId, workspaceId, title) }, content: [{ type: "text", text: "Card created." }] }; }
     catch (error) { return safeErrorResponse(error, context); }
   });
 
@@ -184,6 +197,7 @@ export function registerProjectsTools(server: McpServer, context: ProjectsServer
     ...registerToolMetadata(false, true),
   }, async ({ projectId, workspaceId, cardIds }) => {
     try {
+      await requireCapability(context, "projects.project_cards_batch_delete");
       const result: ProjectBatchDeleteRecord = await requireClient(context).batchDeleteProjectCards(context.bearer, projectId, workspaceId, cardIds);
       return { structuredContent: { ...result }, content: [{ type: "text", text: "Cards deleted." }] };
     } catch (error) { return safeErrorResponse(error, context); }

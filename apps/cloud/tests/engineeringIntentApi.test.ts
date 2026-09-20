@@ -88,11 +88,12 @@ function draftPayload() {
 describe("Engineering Intent Cloud API", () => {
   it("authenticates create and PM bootstrap readback without granting execution", async () => {
     const persistenceStore = persistence();
+    let role: "workspace_member" | "workspace_owner" = "workspace_member";
     const app = buildCloudApp({
       providerStore: new InMemoryProviderCandidateStore([provider, cloudflareProvider]),
       deviceStore: new InMemoryDeviceStore(),
       engineeringIntentPrisma: persistenceStore,
-      resolveMembership: async () => ({ membershipActive: true, role: "workspace_member", membershipId: "membership-1", userId: actorUserId }),
+      resolveMembership: async () => ({ membershipActive: true, role, membershipId: "membership-1", userId: actorUserId }),
     });
     const authorization = `Bearer ${await token()}`;
     const payload = draftPayload();
@@ -100,10 +101,17 @@ describe("Engineering Intent Cloud API", () => {
     expect(created.statusCode).toBe(201);
     expect(created.json()).toMatchObject({ authority: "CLOUD_AUTHORITATIVE", intent: { id: "intent-api-1", revision: 1, state: "INTENT_DRAFT" } });
     persistenceStore.state.audits.push({ id: "api-evidence", organizationId, resourceId: "intent-api-1", action: "ENGINEERING_EVIDENCE_RECORDED" });
-    const decision = await app.inject({ method: "POST", url: "/v1/engineering-intents/intent-api-1/proposal-decisions", headers: { authorization }, payload: {
+    const decisionPayload = {
       organizationId, workspaceId, expectedCurrentRevision: 1, proposalDigest: engineeringIntentDigest(payload as any),
       proposalDecision: { baseRevision: 1, frozenScopeDigest: "a".repeat(64), incomingSemanticIdentityDigest: "b".repeat(64), requestedDisposition: "REQUIRED_CHANGE", promotionBasis: "NEW_EVIDENCE", evidenceReferences: ["api-evidence"], materiality: "MATERIAL" },
-    } });
+    };
+    // Intent creation is member-authorized, but a material proposal decision
+    // must remain reserved to the workspace owner/admin authority.
+    const memberDecision = await app.inject({ method: "POST", url: "/v1/engineering-intents/intent-api-1/proposal-decisions", headers: { authorization }, payload: decisionPayload });
+    expect(memberDecision.statusCode).toBe(403);
+    expect(memberDecision.json()).toEqual({ error: "MEMBERSHIP_NOT_AUTHORIZED" });
+    role = "workspace_owner";
+    const decision = await app.inject({ method: "POST", url: "/v1/engineering-intents/intent-api-1/proposal-decisions", headers: { authorization }, payload: decisionPayload });
     expect(decision.statusCode).toBe(201);
     expect(decision.json()).toMatchObject({ disposition: "PROMOTE_REQUIRED_CHANGE", intentId: "intent-api-1", intentRevision: 2 });
     const bootstrap = await app.inject({ method: "GET", url: "/v1/pm/bootstrap?intentId=intent-api-1&workspaceId=" + workspaceId, headers: { authorization } });

@@ -108,6 +108,60 @@ struct EngineeringWorkStatusCloudReadback: Decodable, Equatable, Sendable {
     let contentDigest: String
 }
 
+/// The complete, already-authorized context needed to emit a CURRENT
+/// worktree observation.  This is intentionally optional at the caller
+/// boundary: a missing or incomplete projection must keep the request on the
+/// byte-compatible V1 repository-only path rather than inventing Goal or
+/// filesystem identity.
+struct EngineeringWorkStatusV2Context: Equatable, Sendable {
+    struct WorktreeIdentityProjection: Equatable, Sendable {
+        let pathDigest: String
+        let device: String
+        let inode: String
+        let locationRevision: Int
+
+        init?(pathDigest: String?, device: String?, inode: String?, locationRevision: Int?) {
+            guard let pathDigest, pathDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
+                  let device, !device.isEmpty,
+                  let inode, !inode.isEmpty,
+                  let locationRevision, locationRevision > 0 else {
+                return nil
+            }
+            self.pathDigest = pathDigest
+            self.device = device
+            self.inode = inode
+            self.locationRevision = locationRevision
+        }
+    }
+
+    let repositoryId: String
+    let goalId: String
+    let goalVersionId: String
+    let goalRepoBindingId: String
+    let worktreeIdentity: WorktreeIdentityProjection
+
+    init?(
+        repositoryId: String?,
+        goalId: String?,
+        goalVersionId: String?,
+        goalRepoBindingId: String?,
+        worktreeIdentity: WorktreeIdentityProjection?,
+    ) {
+        guard let repositoryId, !repositoryId.isEmpty,
+              let goalId, !goalId.isEmpty,
+              let goalVersionId, !goalVersionId.isEmpty,
+              let goalRepoBindingId, !goalRepoBindingId.isEmpty,
+              let worktreeIdentity else {
+            return nil
+        }
+        self.repositoryId = repositoryId
+        self.goalId = goalId
+        self.goalVersionId = goalVersionId
+        self.goalRepoBindingId = goalRepoBindingId
+        self.worktreeIdentity = worktreeIdentity
+    }
+}
+
 protocol DesktopAuthoritativeEngineeringWorkStatusCloudAPI: Sendable {
     func fetchEngineeringWorkStatus(
         accessToken: String,
@@ -119,5 +173,6 @@ protocol DesktopAuthoritativeEngineeringWorkStatusCloudAPI: Sendable {
         currentBranch: String?,
         currentHead: String?,
         currentStatusDigest: String?,
+        v2Context: EngineeringWorkStatusV2Context?,
     ) async throws -> EngineeringWorkStatusCloudReadback
 }

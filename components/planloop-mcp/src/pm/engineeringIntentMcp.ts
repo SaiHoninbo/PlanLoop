@@ -79,11 +79,20 @@ export type EngineeringIntentMcpContext = {
   bearer: string;
   resourceMetadataUri?: string;
   oauthScopes?: readonly string[];
+  /** Request-scoped capability admission; absent means legacy/non-formal lane. */
+  authorizeOperation?: (operation: string) => Promise<boolean> | boolean;
 };
 
 function requireClient(context: EngineeringIntentMcpContext): EngineeringIntentCloudClient {
   if (!context.cloudClient) throw new EngineeringIntentCloudError("CLOUD_UNAVAILABLE", "Engineering Intent Cloud is not configured.", 503);
   return context.cloudClient;
+}
+
+async function requireCapability(context: EngineeringIntentMcpContext, operation: string): Promise<void> {
+  if (!context.authorizeOperation) return;
+  if (!(await context.authorizeOperation(operation))) {
+    throw new EngineeringIntentCloudError("FORBIDDEN", "The operation is not allowed by the authoritative capability policy.", 403);
+  }
 }
 
 function safeErrorResponse(error: unknown, context: EngineeringIntentMcpContext): { content: [{ type: "text"; text: string }]; isError: true; _meta?: Record<string, unknown> } {
@@ -121,6 +130,7 @@ export function registerEngineeringIntentTools(server: McpServer, context: Engin
     ...metadata(true, true, context.oauthScopes),
   }, async ({ intentId, workspaceId }) => {
     try {
+      await requireCapability(context, "pm.planloop_pm_context_get");
       const bootstrap = await requireClient(context).readBootstrap(context.bearer, intentId, workspaceId);
       return { structuredContent: bootstrap as unknown as Record<string, unknown>, content: [{ type: "text", text: "Cloud-authoritative PM context read." }] };
     } catch (error) {
@@ -135,6 +145,7 @@ export function registerEngineeringIntentTools(server: McpServer, context: Engin
     ...metadata(false, false, context.oauthScopes),
   }, async ({ organizationId, workspaceId, payload, payloadDigest }) => {
     try {
+      await requireCapability(context, "pm.planloop_engineering_intent_create");
       const request: EngineeringIntentCreateRequest = { organizationId, workspaceId, payload, payloadDigest };
       return { structuredContent: { pm_context: await requireClient(context).createIntent(context.bearer, request) }, content: [{ type: "text", text: "Engineering Intent created in Cloud." }] };
     } catch (error) {
@@ -149,6 +160,7 @@ export function registerEngineeringIntentTools(server: McpServer, context: Engin
     ...metadata(false, false, context.oauthScopes),
   }, async ({ intentId, organizationId, workspaceId, expectedCurrentRevision, payload, payloadDigest }) => {
     try {
+      await requireCapability(context, "pm.planloop_engineering_intent_revision_append");
       const request: EngineeringIntentRevisionAppendRequest = { intentId, organizationId, workspaceId, expectedCurrentRevision, payload, payloadDigest };
       return { structuredContent: { pm_context: await requireClient(context).appendRevision(context.bearer, request) }, content: [{ type: "text", text: "Engineering Intent revision appended in Cloud." }] };
     } catch (error) {

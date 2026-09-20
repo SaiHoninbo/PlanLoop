@@ -1,13 +1,15 @@
 import { createHash, createSecretKey, generateKeyPairSync, randomUUID, sign as signBytes } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   canonicalEngineeringWorkStatusObservationBytes,
+  canonicalEngineeringWorkStatusObservationV2Bytes,
   canonicalGoalVersionBytes,
   engineeringIntentDigest,
+  type EngineeringWorkStatusObservationV2ProofPayload,
   type GoalContractPayload,
   type WriterLease,
 } from "@planloop/shared-contracts";
@@ -191,26 +193,71 @@ async function gitFixture(): Promise<{ path: string; head: string }> {
 async function signedQuery(input: {
   sessionId: string;
   privateKey: ReturnType<typeof generateKeyPairSync>["privateKey"];
-  query: { workspaceId: string; sessionId: string; intentId: string; deviceId: string; currentBranch: string; currentHead: string; currentStatusDigest: string };
+  query: {
+    workspaceId: string;
+    sessionId: string;
+    intentId: string;
+    deviceId: string;
+    proofVersion?: "V1" | "V2";
+    repositoryId?: string;
+    goalId?: string;
+    goalVersionId?: string;
+    goalRepoBindingId?: string;
+    currentBranch: string;
+    currentHead: string;
+    currentStatusDigest: string;
+    worktreePathDigest?: string;
+    worktreeDevice?: string;
+    worktreeInode?: string;
+    worktreeLocationRevision?: number;
+  };
   counter: number;
 }) {
   const requestId = `e2e-request-${input.counter}`;
   const nonce = `e2e-nonce-${input.counter}`;
   const issuedAt = new Date().toISOString();
-  const unsigned = {
-    organizationId,
-    workspaceId,
-    sessionId: input.sessionId,
-    deviceId,
-    intentId,
-    currentBranch: input.query.currentBranch,
-    currentHead: input.query.currentHead,
-    currentStatusDigest: input.query.currentStatusDigest,
-    requestId,
-    nonce,
-    issuedAt,
-  };
-  const signature = signBytes(null, Buffer.from(canonicalEngineeringWorkStatusObservationBytes(unsigned)), input.privateKey).toString("base64url");
+  const unsigned = input.query.proofVersion === "V2"
+    ? {
+      proofVersion: "V2" as const,
+      organizationId,
+      workspaceId,
+      sessionId: input.sessionId,
+      deviceId,
+      intentId,
+      repositoryId: input.query.repositoryId ?? null,
+      goalId: input.query.goalId ?? null,
+      goalVersionId: input.query.goalVersionId ?? null,
+      goalRepoBindingId: input.query.goalRepoBindingId ?? null,
+      currentBranch: input.query.currentBranch,
+      currentHead: input.query.currentHead,
+      currentStatusDigest: input.query.currentStatusDigest,
+      worktreeIdentity: {
+        pathDigest: input.query.worktreePathDigest ?? null,
+        device: input.query.worktreeDevice ?? null,
+        inode: input.query.worktreeInode ?? null,
+        locationRevision: input.query.worktreeLocationRevision ?? null,
+      },
+      requestId,
+      nonce,
+      issuedAt,
+    } satisfies EngineeringWorkStatusObservationV2ProofPayload
+    : {
+      organizationId,
+      workspaceId,
+      sessionId: input.sessionId,
+      deviceId,
+      intentId,
+      currentBranch: input.query.currentBranch,
+      currentHead: input.query.currentHead,
+      currentStatusDigest: input.query.currentStatusDigest,
+      requestId,
+      nonce,
+      issuedAt,
+    };
+  const canonical = input.query.proofVersion === "V2"
+    ? canonicalEngineeringWorkStatusObservationV2Bytes(unsigned as EngineeringWorkStatusObservationV2ProofPayload)
+    : canonicalEngineeringWorkStatusObservationBytes(unsigned);
+  const signature = signBytes(null, Buffer.from(canonical), input.privateKey).toString("base64url");
   return {
     ...input.query,
     observationRequestId: requestId,
@@ -251,6 +298,8 @@ describe("live authority local E2E runtime", () => {
     const formal = { ...current, currentGoalRepoBindingId: bindingId, currentGoalRepoBindingOrganizationId: organizationId, currentGoalRepoBindingWorkspaceId: workspaceId };
     (controlPlane as any).sessions.set(session.id, formal);
     controlPlane.addFormalGoalFilesystemAuthority(session.id);
+    const worktreeStat = await stat(fixture.path);
+    const worktreePathDigest = createHash("sha256").update(fixture.path, "utf8").digest("hex");
 
     const payload = intentPayload();
     const persistence = intentPersistence();
@@ -290,7 +339,24 @@ describe("live authority local E2E runtime", () => {
     const address = await app.listen({ host: "127.0.0.1", port: 0 });
     const client = new HttpControlPlaneClient(address, 10_000);
     const issued = await issueReadonlyCapability(session.id, { ttlSeconds: 300 }, controlPlane);
-    const baseQuery = { workspaceId, sessionId: session.id, intentId, deviceId, currentBranch: branch, currentHead: fixture.head, currentStatusDigest: statusDigest };
+    const baseQuery = {
+      workspaceId,
+      sessionId: session.id,
+      intentId,
+      deviceId,
+      proofVersion: "V2" as const,
+      repositoryId,
+      goalId,
+      goalVersionId,
+      goalRepoBindingId: bindingId,
+      currentBranch: branch,
+      currentHead: fixture.head,
+      currentStatusDigest: statusDigest,
+      worktreePathDigest,
+      worktreeDevice: String(worktreeStat.dev),
+      worktreeInode: String(worktreeStat.ino),
+      worktreeLocationRevision: 1,
+    };
     let counter = 0;
     const readbacks: Record<string, unknown>[] = [];
     const acquire = async (query: any) => {
@@ -321,7 +387,15 @@ describe("live authority local E2E runtime", () => {
     const before = execFileSync("git", ["status", "--porcelain=v2", "--untracked-files=all"], { cwd: fixture.path, encoding: "utf8" });
     let after = "";
     try {
-      await live.ingress.run(runBinding, async ({ host, workspace }) => {
+      await live.ingress.run(runBinding, {
+        goal: goalRef,
+        action: "Run the bounded read-only engineering probe",
+        scope: ["apps/cloud/tests/liveAuthorityLocalE2E.test.ts"],
+        source: "PM_DIRECTIVE",
+        authority: { kind: "PM_DIRECTIVE", verified: true, authorityRef: "pm-directive-live-e2e-v1" },
+        directiveText: "NEXT_EXECUTION_DIRECTIVE: GO",
+        materialGate: "NONE",
+      }, async ({ host, workspace }) => {
         expect(workspace.requireIsolatedWorkspace).toBe(true);
         expect(workspace.branchRef).toBe(branch);
         expect(workspace.lease).toMatchObject({ leaseId: lease.leaseId, epoch: 3, fencingToken: 7 });
@@ -341,7 +415,19 @@ describe("live authority local E2E runtime", () => {
       expect(after).toBe(before);
       expect(live.lifecycle.activeWorkspace).toBeUndefined();
       expect(readbacks.length).toBeGreaterThanOrEqual(4);
-      expect(readbacks.at(-1)).toMatchObject({ authority: "CLOUD_AUTHORITATIVE", source: "CLOUD_CONTROL_PLANE", freshness: "FRESH", executionAuthority: false, automaticContinuation: false, identity: { workspaceId, sessionId: session.id, deviceId, authorityRevision: 3 }, goal: { goalVersionId, goalRef }, repository: { repositoryId, repositoryBindingId: bindingId, branch, currentBranch: branch, currentHead: fixture.head }, writer: { status: "ACTIVE", writerAuthority: "ACTIVE", leaseId: lease.leaseId, epoch: 3, fencingToken: 7 } });
+      expect(readbacks.at(-1)).toMatchObject({
+        authority: "CLOUD_AUTHORITATIVE",
+        source: "CLOUD_CONTROL_PLANE",
+        freshness: "FRESH",
+        executionAuthority: false,
+        automaticContinuation: false,
+        localObservationAttestation: { status: "ATTESTED", proofVersion: "V2" },
+        localObservation: { coherence: "COHERENT", worktreeIdentity: "PROVEN", goalWorktreeBinding: "PROVEN" },
+        identity: { workspaceId, sessionId: session.id, deviceId, authorityRevision: 3 },
+        goal: { goalVersionId, goalRef },
+        repository: { repositoryId, repositoryBindingId: bindingId, branch, currentBranch: branch, currentHead: fixture.head },
+        writer: { status: "ACTIVE", writerAuthority: "ACTIVE", leaseId: lease.leaseId, epoch: 3, fencingToken: 7 },
+      });
 
       const workspaceEvidence: IsolatedWorkspace & { branchRef: string } = { path: "/private/tmp/live-authority-e2e-proof", canonicalPath: fixture.path, baselineHead: fixture.head, branchRef: branch };
       const executionBinding = live.authority;

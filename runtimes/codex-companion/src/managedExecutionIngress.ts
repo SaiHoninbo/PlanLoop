@@ -2,6 +2,12 @@ import type { CodexAppServerTransport } from "./codexAppServerProcess.js";
 import { CodexExecutionHost } from "./codexExecutionHost.js";
 import type { CodexExecutionAdmission } from "./admission.js";
 import {
+  admitExecutionRequestPayload,
+  parseExecutionRequestAdmissionInput,
+  type ExecutionRequestAdmissionInput,
+  type ExecutionRequestAdmissionResult,
+} from "@planloop/shared-contracts";
+import {
   ManagedExecutionWorkspaceLifecycle,
   type ManagedExecutionRunBinding,
   type ManagedExecutionWorkspaceContext,
@@ -18,6 +24,14 @@ export interface ManagedCodexExecutionIngressOptions {
 export interface ManagedCodexExecutionContext {
   readonly workspace: ManagedExecutionWorkspaceContext;
   readonly host: CodexExecutionHost;
+  readonly executionRequest: ManagedCodexExecutionRequest;
+}
+
+export interface ManagedCodexExecutionRequest {
+  /** PM/user directive and explicit Goal/action/scope are admitted together. */
+  readonly admission: ExecutionRequestAdmissionInput;
+  /** The classifier result is exposed for evidence, never as execution authority. */
+  readonly decision: ExecutionRequestAdmissionResult;
 }
 
 /**
@@ -31,9 +45,21 @@ export class ManagedCodexExecutionIngress {
 
   async run<T>(
     binding: ManagedExecutionRunBinding & { branchRef: string },
+    executionRequest: unknown,
     callback: (context: ManagedCodexExecutionContext) => Promise<T>,
   ): Promise<T> {
     if (typeof callback !== "function") throw new Error("MANAGED_INGRESS_CALLBACK_REQUIRED: a managed execution callback is required.");
+
+    const decision = admitExecutionRequestPayload(executionRequest);
+    if (decision.executionRequest !== "YES") {
+      throw new Error(`EXECUTION_REQUEST_NOT_ADMITTED: ${decision.reasonCodes.join(",")}`);
+    }
+    if (decision.decision === "BLOCKED_BY_MATERIAL_GATE") {
+      throw new Error("EXECUTION_REQUEST_BLOCKED_BY_MATERIAL_GATE: the request is recognized but a material gate remains active.");
+    }
+    // Re-parse only after the result is positive. This gives the callback a
+    // typed, sanitized request without making the classifier an authority.
+    const requestAdmission = parseExecutionRequestAdmissionInput(executionRequest);
     if (typeof binding?.branchRef !== "string" || binding.branchRef.trim() === "") {
       throw new Error("GOAL_BRANCH_REQUIRED: managed write ingress requires a named Goal branch.");
     }
@@ -55,7 +81,7 @@ export class ManagedCodexExecutionIngress {
         requireIsolatedWorkspace: true,
       });
       try {
-        return await callback({ workspace, host });
+        return await callback({ workspace, host, executionRequest: { admission: requestAdmission, decision } });
       } finally {
         await host.close();
       }

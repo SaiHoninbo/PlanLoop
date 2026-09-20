@@ -191,6 +191,49 @@ test("HttpControlPlaneClient uses the capability work-status route and forwards 
   assert.equal(seenInit?.redirect, "error");
 });
 
+test("HttpControlPlaneClient forwards the complete signed V2 binding and worktree projection", async () => {
+  let seenUrl = "";
+  const client = new HttpControlPlaneClient("https://cloud.example", 1000, async (url) => {
+    seenUrl = String(url);
+    return response({});
+  });
+  await assert.rejects(
+    () => client.getEngineeringWorkStatus("capability-token-1234567890", {
+      workspaceId: "22222222-2222-4222-8222-222222222222",
+      sessionId: "77777777-7777-4777-8777-777777777777",
+      intentId: "intent-work-status-v2",
+      deviceId: "88888888-8888-4888-8888-888888888888",
+      proofVersion: "V2",
+      repositoryId: "99999999-9999-4999-8999-999999999999",
+      goalId: "66666666-6666-4666-8666-666666666666",
+      goalVersionId: "77777777-7777-4777-8777-777777777777",
+      goalRepoBindingId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      currentBranch: "planloop/live-authority-v2",
+      currentHead: "a".repeat(40),
+      currentStatusDigest: "b".repeat(64),
+      worktreePathDigest: "c".repeat(64),
+      worktreeDevice: "42",
+      worktreeInode: "9001",
+      worktreeLocationRevision: 7,
+      observationRequestId: "observation-v2",
+      observationNonce: "nonce-v2-123456",
+      observationIssuedAt: "2026-09-15T00:00:00.000Z",
+      observationDeviceKeySignature: "s".repeat(86),
+    }),
+    (error: unknown) => error instanceof ControlledAuthorityError && error.code === "ENGINEERING_WORK_STATUS_RESPONSE_INVALID",
+  );
+  const parsed = new URL(seenUrl);
+  assert.equal(parsed.searchParams.get("proofVersion"), "V2");
+  assert.equal(parsed.searchParams.get("repositoryId"), "99999999-9999-4999-8999-999999999999");
+  assert.equal(parsed.searchParams.get("goalId"), "66666666-6666-4666-8666-666666666666");
+  assert.equal(parsed.searchParams.get("goalVersionId"), "77777777-7777-4777-8777-777777777777");
+  assert.equal(parsed.searchParams.get("goalRepoBindingId"), "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
+  assert.equal(parsed.searchParams.get("worktreePathDigest"), "c".repeat(64));
+  assert.equal(parsed.searchParams.get("worktreeDevice"), "42");
+  assert.equal(parsed.searchParams.get("worktreeInode"), "9001");
+  assert.equal(parsed.searchParams.get("worktreeLocationRevision"), "7");
+});
+
 test("HttpControlPlaneClient exchanges only the Cloudflare assertion header and opaque endpoint identity", async () => {
   const assertion = "header.payload.signature";
   let seenUrl = "";

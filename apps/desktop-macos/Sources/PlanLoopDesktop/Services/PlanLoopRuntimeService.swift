@@ -7,6 +7,7 @@ final class PlanLoopRuntimeService: ObservableObject {
     @Published private(set) var logs: String = ""
 
     private let process = ManagedProcess()
+    private let companionProcess = CompanionChildProcess()
     private let locator: BundleRuntimeLocator
     private let environmentBuilder = RuntimeEnvironmentBuilder()
     private var healthTask: Task<Void, Never>?
@@ -23,6 +24,10 @@ final class PlanLoopRuntimeService: ObservableObject {
     }
 
     func start(configuration: DesktopConfiguration) {
+        guard !Self.isFormalManagedPort(configuration.localPort) else {
+            fail("formal managed MCP port 8888 requires Cloud-authorized startManaged; diagnostic startup cannot use the formal lane.")
+            return
+        }
         guard !configuration.roots.isEmpty else {
             fail("請先選擇至少一個本地 repo")
             return
@@ -94,6 +99,10 @@ final class PlanLoopRuntimeService: ObservableObject {
         onReady: @escaping @MainActor () -> Void,
         onExit: @escaping @MainActor () -> Void = {},
     ) {
+        guard Self.isFormalManagedPort(managedRuntime.port) else {
+            fail("managed MCP runtime must use the formal 8888 port; diagnostic ports cannot satisfy formal readiness.")
+            return
+        }
         guard let root = Self.managedBootstrapRoot(from: configuration.roots) else {
             fail("managed MCP 必須綁定唯一且存在的 planloop bootstrap repo")
             return
@@ -131,6 +140,7 @@ final class PlanLoopRuntimeService: ObservableObject {
                     controlPlaneURL: managedRuntime.controlPlaneURL,
                     mappingsURL: managedRuntime.mappingsURL,
                     approvalsURL: managedRuntime.approvalsURL,
+                    googleAccountBindingURL: managedRuntime.googleAccountBindingURL,
                 ),
                 environment: environmentBuilder.environment(
                     runtimeDirectory: runtimeDirectory,
@@ -173,6 +183,10 @@ final class PlanLoopRuntimeService: ObservableObject {
         return root
     }
 
+    nonisolated static func isFormalManagedPort(_ port: Int) -> Bool {
+        port == DesktopConfiguration.managedMCPPort
+    }
+
     /// A preflight collision check prevents a stale local listener from being
     /// mistaken for the child we are about to launch. Readiness remains
     /// bounded and loopback-only; the child still has to pass /health and
@@ -197,6 +211,7 @@ final class PlanLoopRuntimeService: ObservableObject {
     func stop() {
         healthTask?.cancel()
         healthTask = nil
+        companionProcess.stop()
         guard process.isRunning else {
             if snapshot.state != .notInstalled { snapshot.state = .stopped }
             return
@@ -204,6 +219,87 @@ final class PlanLoopRuntimeService: ObservableObject {
         snapshot.state = .stopping
         snapshot.message = "正在停止 readonly MCP runtime…"
         process.stop()
+    }
+
+    /// Starts only the bundled Companion artifact owned by this Desktop
+    /// lifecycle.  Authority/lease/runtime construction remains owner-supplied
+    /// by the authenticated Cloud path; this method never creates identity or
+    /// starts execution by itself.
+    @discardableResult
+    func startCompanion(
+        currentDirectoryURL: URL? = nil,
+        onMessage: (@MainActor @Sendable (Data) -> Void)? = nil,
+        onErrorOutput: (@MainActor @Sendable (String) -> Void)? = nil,
+        onExit: (@MainActor @Sendable (Int32) -> Void)? = nil,
+    ) -> Bool {
+        guard companionProcess.isRunning == false,
+              locator.missingCompanionResources().isEmpty,
+              let nodeURL = locator.nodeURL,
+              let entrypointURL = locator.companionEntrypointURL,
+              let runtimeDirectory = locator.runtimeDirectory else {
+            return false
+        }
+        do {
+            try companionProcess.start(
+                // Companion is an ES-module JavaScript artifact. Launch it
+                // through the bundled Node runtime; executing the .js file as
+                // a native binary would fail before the bridge can remain
+                // construction-only and fail closed.
+                executableURL: nodeURL,
+                arguments: [entrypointURL.path],
+                currentDirectoryURL: currentDirectoryURL ?? runtimeDirectory,
+                onMessage: onMessage,
+                onErrorOutput: onErrorOutput,
+                onExit: onExit,
+            )
+            // Complete the existing bridge-family capability handshake. This
+            // is only a versioned, secret-free hello; no authority, lease,
+            // grant, or execution is created by startup.
+            try companionProcess.writeEnvelope(Self.companionControlPlaneHello())
+            return true
+        } catch {
+            companionProcess.stop()
+            fail("Companion 啟動失敗：\(error.localizedDescription)")
+            return false
+        }
+    }
+
+    /// Sends one validated Cloud owner binding over the existing strict child
+    /// bridge.  The binding is identity/fencing metadata only; it does not
+    /// provision a runtime, consume a grant, or execute a directive.
+    @discardableResult
+    func bindCompanionOwner(_ binding: DesktopCompanionOwnerBinding) -> Bool {
+        guard companionProcess.isRunning else { return false }
+        do {
+            try companionProcess.writeEnvelope(binding.bridgeEnvelope)
+            return true
+        } catch {
+            fail("Companion Cloud owner binding 失敗：\(error.localizedDescription)")
+            return false
+        }
+    }
+
+    private static func companionControlPlaneHello(now: Date = Date()) -> [String: Any] {
+        let formatter = ISO8601DateFormatter()
+        let issuedAt = formatter.string(from: now)
+        let expiresAt = formatter.string(from: now.addingTimeInterval(300))
+        return [
+            "contractVersion": 1,
+            "messageType": "capability.hello",
+            "nodeId": "planloop-desktop-control-plane",
+            "role": "PLANLOOP_CONTROL_PLANE",
+            "supportedVersions": [1],
+            "features": [
+                "directive.execute",
+                "event.sequence",
+                "evidence.collection",
+                "lease.fencing",
+                "thread.resume",
+            ],
+            "requiredFeatures": [],
+            "issuedAt": issuedAt,
+            "expiresAt": expiresAt,
+        ]
     }
 
     private func beginReadinessChecks(port: Int) {
@@ -300,6 +396,7 @@ final class PlanLoopRuntimeService: ObservableObject {
     }
 
     nonisolated private static func probeManagedStatus(url: String, port: Int) async -> Bool {
+        guard isFormalManagedPort(port) else { return false }
         guard let endpoint = URL(string: url) else { return false }
         var request = URLRequest(url: endpoint)
         request.timeoutInterval = 2

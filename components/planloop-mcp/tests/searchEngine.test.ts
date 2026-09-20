@@ -7,6 +7,7 @@ import { parseConfig } from "../src/config.js";
 import { createPolicyContext } from "../src/policy.js";
 import { resolveSearchEngine } from "../src/searchEngine.js";
 import { registerSearchTextTool } from "../src/tools/searchText.js";
+import { registerReadFileTool } from "../src/tools/readFile.js";
 
 async function withExecutable(
   run: (root: string) => Promise<void>,
@@ -139,7 +140,118 @@ test("search_text uses the bounded filesystem fallback when startup has no rg", 
     assert.deepEqual(result.structuredContent.data.matches.map(match => match.path), [
       "needle.txt",
     ]);
+    assert.match(result.structuredContent.data.matches[0]?.content_digest ?? "", /^[a-f0-9]{64}$/u);
+    assert.equal(result.structuredContent.data.scope_complete, false);
+    assert.equal(result.structuredContent.data.scope_content_identity, "PARTIAL");
     assert.equal(result.structuredContent.warnings[0]?.code, "rg_unavailable");
+  });
+});
+
+test("search_text zero hits remain informational without complete scope content identity", async () => {
+  await withExecutable(async root => {
+    await fs.writeFile(path.join(root, "quiet.txt"), "no matching term\n", "utf8");
+    const context = await createPolicyContext(parseConfig(["--root", root]), {
+      kind: "filesystem_fallback",
+      source: "filesystem_fallback",
+    });
+    let handler: ((input: { query: string; relative_path?: string }) => Promise<{ structuredContent: { data: { matches: unknown[]; scope_complete: boolean; scope_content_identity: string } } }>) | undefined;
+    const server = { registerTool(_name: string, _definition: unknown, callback: typeof handler): void { handler = callback; } };
+    registerSearchTextTool(server as never, context);
+    assert.ok(handler);
+    const result = await handler({ query: "absent-term", relative_path: "." });
+    assert.equal(result.structuredContent.data.matches.length, 0);
+    assert.equal(result.structuredContent.data.scope_complete, false);
+    assert.equal(result.structuredContent.data.scope_content_identity, "NOT_PROVEN");
+  });
+});
+
+test("search_text single-file scope binds matches and zero hits to one read snapshot", async () => {
+  await withExecutable(async root => {
+    await fs.writeFile(path.join(root, "target.txt"), "needle\nquiet\n", "utf8");
+    const context = await createPolicyContext(parseConfig(["--root", root]), {
+      kind: "filesystem_fallback",
+      source: "filesystem_fallback",
+    });
+    let handler:
+      | ((input: { query: string; relative_path?: string }) => Promise<{
+          structuredContent: {
+            data: {
+              matches: Array<{ content_digest?: string | null; digest_basis?: string; observed_at?: string }>;
+              scope_complete: boolean;
+              scope_content_identity: string;
+              observed_at: string | null;
+            };
+          };
+        }>)
+      | undefined;
+    const server = { registerTool(_name: string, _definition: unknown, callback: typeof handler): void { handler = callback; } };
+    registerSearchTextTool(server as never, context);
+    assert.ok(handler);
+
+    const hit = await handler({ query: "needle", relative_path: "target.txt" });
+    assert.equal(hit.structuredContent.data.matches.length, 1);
+    assert.match(hit.structuredContent.data.matches[0]?.content_digest ?? "", /^[a-f0-9]{64}$/u);
+    assert.equal(hit.structuredContent.data.matches[0]?.digest_basis, "COMPLETE_SOURCE_BYTES");
+    assert.equal(hit.structuredContent.data.scope_complete, true);
+    assert.equal(hit.structuredContent.data.scope_content_identity, "PROVEN");
+    assert.match(hit.structuredContent.data.scope_content_digest ?? "", /^[a-f0-9]{64}$/u);
+    assert.ok(hit.structuredContent.data.observed_at);
+
+    const miss = await handler({ query: "absent", relative_path: "target.txt" });
+    assert.equal(miss.structuredContent.data.matches.length, 0);
+    assert.equal(miss.structuredContent.data.scope_complete, true);
+    assert.equal(miss.structuredContent.data.scope_content_identity, "PROVEN");
+    assert.match(miss.structuredContent.data.scope_content_digest ?? "", /^[a-f0-9]{64}$/u);
+    assert.ok(miss.structuredContent.data.observed_at);
+  });
+});
+
+test("search_text does not claim complete identity for a binary single-file scope", async () => {
+  await withExecutable(async root => {
+    await fs.writeFile(path.join(root, "binary.dat"), Buffer.from([0, 1, 2, 3]));
+    const context = await createPolicyContext(parseConfig(["--root", root]), {
+      kind: "filesystem_fallback",
+      source: "filesystem_fallback",
+    });
+    let handler: ((input: { query: string; relative_path?: string }) => Promise<{ structuredContent: { data: { matches: unknown[]; scope_complete: boolean; scope_content_identity: string } } }>) | undefined;
+    const server = { registerTool(_name: string, _definition: unknown, callback: typeof handler): void { handler = callback; } };
+    registerSearchTextTool(server as never, context);
+    assert.ok(handler);
+    const result = await handler({ query: "absent", relative_path: "binary.dat" });
+    assert.equal(result.structuredContent.data.matches.length, 0);
+    assert.equal(result.structuredContent.data.scope_complete, false);
+    assert.equal(result.structuredContent.data.scope_content_identity, "NOT_PROVEN");
+  });
+});
+
+test("single-file zero-hit evidence is invalidated when the same dirty path changes", async () => {
+  await withExecutable(async root => {
+    const file = path.join(root, "dirty-zero.txt");
+    await fs.writeFile(file, "quiet\n", "utf8");
+    const context = await createPolicyContext(parseConfig(["--root", root]));
+    let searchHandler: ((input: { query: string; relative_path?: string }) => Promise<{ structuredContent: { data: { matches: unknown[]; scope_complete: boolean; scope_content_identity: string; scope_content_digest: string | null } } }>) | undefined;
+    let readHandler: ((input: { relative_path: string; expected_content_digest?: string | null }) => Promise<{ isError?: boolean; structuredContent: { errors: Array<{ code: string }>; data: { content: string } } }>) | undefined;
+    const server = {
+      registerTool(_name: string, _definition: unknown, callback: typeof searchHandler): void { searchHandler = callback; },
+    };
+    registerSearchTextTool(server as never, context);
+    const readServer = {
+      registerTool(_name: string, _definition: unknown, callback: typeof readHandler): void { readHandler = callback; },
+    };
+    registerReadFileTool(readServer as never, context);
+    assert.ok(searchHandler);
+    assert.ok(readHandler);
+
+    const zero = await searchHandler({ query: "needle", relative_path: "dirty-zero.txt" });
+    assert.equal(zero.structuredContent.data.matches.length, 0);
+    assert.equal(zero.structuredContent.data.scope_complete, true);
+    assert.equal(zero.structuredContent.data.scope_content_identity, "PROVEN");
+    assert.match(zero.structuredContent.data.scope_content_digest ?? "", /^[a-f0-9]{64}$/u);
+    await fs.writeFile(file, "needle\n", "utf8");
+    const stale = await readHandler({ relative_path: "dirty-zero.txt", expected_content_digest: zero.structuredContent.data.scope_content_digest });
+    assert.equal(stale.isError, true);
+    assert.equal(stale.structuredContent.errors[0]?.code, "OBSERVATION_DRIFT");
+    assert.equal(stale.structuredContent.data.content, "");
   });
 });
 

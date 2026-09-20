@@ -62,6 +62,26 @@ export interface ReadonlyGitSnapshot {
   worktreeIdentity?: { status: "PROVEN" | "PARTIAL" | "NOT_PROVEN"; pathDigest: string | null; device: string | null; inode: string | null; locationRevision?: number | null };
 }
 
+/**
+ * A small repository observation used by decision-grade file reads.  This is
+ * deliberately narrower than ReadonlyGitSnapshot: it anchors a read to the
+ * observed worktree/HEAD/status without claiming an immutable filesystem
+ * snapshot or source-revision identity.
+ */
+export interface ReadObservationAnchors {
+  readonly observedAt: string;
+  readonly headAnchor: string | null;
+  readonly statusDigest: string | null;
+  readonly observationId: string | null;
+  readonly observationCoherence: "COHERENT" | "PARTIAL" | "NOT_PROVEN";
+  readonly worktreeIdentity: {
+    readonly status: "PROVEN" | "PARTIAL" | "NOT_PROVEN";
+    readonly pathDigest: string | null;
+    readonly device: string | null;
+    readonly inode: string | null;
+  };
+}
+
 function invalid(): never { throw new Error("INVALID_OUTPUT"); }
 
 function splitNul(buffer: Buffer): Buffer[] {
@@ -317,6 +337,77 @@ export async function readReadonlyGitValue(input: {
 }): Promise<string | null> {
   const result = await runGit(input.rootPath, input.args, input.budget ?? SCALAR_BUDGET);
   return validScalar(result);
+}
+
+/**
+ * Read only the bounded Git anchors needed to describe a source-read
+ * observation.  The status bytes are hashed exactly as returned by Git; the
+ * digest is an observation anchor, not a content revision.
+ */
+export async function observeReadAnchors(rootPath: string): Promise<ReadObservationAnchors> {
+  const observedAt = new Date().toISOString();
+  let canonicalRoot: string | null = null;
+  let worktreeIdentity: ReadObservationAnchors["worktreeIdentity"] = {
+    status: "NOT_PROVEN",
+    pathDigest: null,
+    device: null,
+    inode: null,
+  };
+  try {
+    canonicalRoot = await fs.realpath(rootPath);
+    const stat = await fs.stat(canonicalRoot, { bigint: true });
+    if (!stat.isDirectory()) throw new Error("ROOT_NOT_DIRECTORY");
+    worktreeIdentity = {
+      status: "PROVEN",
+      pathDigest: createHash("sha256").update(canonicalRoot, "utf8").digest("hex"),
+      device: String(stat.dev),
+      inode: String(stat.ino),
+    };
+  } catch {
+    return { observedAt, headAnchor: null, statusDigest: null, observationId: null, observationCoherence: "NOT_PROVEN", worktreeIdentity };
+  }
+
+  // Avoid spawning Git for ordinary non-repository roots.  A linked
+  // worktree still has a `.git` entry (usually a file), so this remains a
+  // conservative preflight rather than an authority decision.
+  try {
+    await fs.lstat(path.join(canonicalRoot, ".git"));
+  } catch {
+    return { observedAt, headAnchor: null, statusDigest: null, observationId: null, observationCoherence: "NOT_PROVEN", worktreeIdentity };
+  }
+
+  try {
+    const [headBefore, status, headAfter] = await Promise.all([
+      runGit(canonicalRoot, ["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"], SCALAR_BUDGET),
+      runGit(canonicalRoot, ["status", "--porcelain=v1", "-z", "--untracked-files=all"], PATH_SET_BUDGET),
+      runGit(canonicalRoot, ["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"], SCALAR_BUDGET),
+    ]);
+    const headBeforeValue = validScalar(headBefore);
+    const headAfterValue = validScalar(headAfter);
+    const statusDigest = status.semanticOutputUsable ? genesisInheritedStatusDigest(status.stdout) : null;
+    const coherent = headBeforeValue !== null && headAfterValue !== null && headBeforeValue === headAfterValue && statusDigest !== null;
+    const observationId = coherent
+      ? createHash("sha256")
+        .update(canonicalRoot, "utf8")
+        .update("\0")
+        .update(headBeforeValue, "utf8")
+        .update("\0")
+        .update(status.stdout)
+        .update("\0")
+        .update(observedAt, "utf8")
+        .digest("hex")
+      : null;
+    return {
+      observedAt,
+      headAnchor: coherent ? headBeforeValue : headBeforeValue,
+      statusDigest,
+      observationId,
+      observationCoherence: coherent ? "COHERENT" : "PARTIAL",
+      worktreeIdentity,
+    };
+  } catch {
+    return { observedAt, headAnchor: null, statusDigest: null, observationId: null, observationCoherence: "PARTIAL", worktreeIdentity };
+  }
 }
 
 /** Freeze the Genesis inherited-status claim at the raw-byte boundary. */

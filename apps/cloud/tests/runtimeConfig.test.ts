@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { loadRuntimeConfig } from "../src/runtimeConfig.js";
+import { createNativeHumanAuthProductionWiring } from "../src/server.js";
 
 describe("cloud runtime configuration", () => {
   it("requires database and subject hash secrets outside test", () => {
@@ -21,6 +22,62 @@ describe("cloud runtime configuration", () => {
     expect(config.subjectHashPreviousSecret).toBeNull();
     expect(config.subjectHashRuntimeEnabled).toBe(false);
     expect(config.managedTransportBootstrap).toBeNull();
+    expect(config.humanAuthMode).toBe("LEGACY_COMPAT");
+  });
+
+  it("defaults production normal-user auth to native-only and accepts explicit legacy compatibility", () => {
+    const production = loadRuntimeConfig({
+      NODE_ENV: "production",
+      DATABASE_URL: "postgresql://production",
+      SUBJECT_HASH_SECRET_V1: "12345678901234567890123456789012",
+    });
+    expect(production.humanAuthMode).toBe("NATIVE_ONLY");
+    expect(loadRuntimeConfig({ NODE_ENV: "test", PLANLOOP_HUMAN_AUTH_MODE: "LEGACY_COMPAT" }).humanAuthMode).toBe("LEGACY_COMPAT");
+    expect(loadRuntimeConfig({ NODE_ENV: "test", PLANLOOP_HUMAN_AUTH_MODE: "NATIVE_ONLY" }).humanAuthMode).toBe("NATIVE_ONLY");
+    expect(() => loadRuntimeConfig({ NODE_ENV: "test", PLANLOOP_HUMAN_AUTH_MODE: "upstream" })).toThrowError("PLANLOOP_HUMAN_AUTH_MODE");
+  });
+
+  it("loads native Human Auth without placing the delivery secret in runtime config and wires durable dependencies", () => {
+    const env = {
+      NODE_ENV: "staging",
+      DATABASE_URL: "postgresql://staging",
+      SUBJECT_HASH_SECRET_V1: "12345678901234567890123456789012",
+      PLANLOOP_NATIVE_HUMAN_AUTH_ENABLED: "true",
+      PLANLOOP_NATIVE_HUMAN_AUTH_ISSUER: "https://auth.planloop.example",
+      PLANLOOP_NATIVE_HUMAN_AUTH_AUDIENCE: "planloop-desktop",
+      PLANLOOP_NATIVE_HUMAN_AUTH_ORGANIZATION_ID: "00000000-0000-4000-8000-000000000001",
+      PLANLOOP_NATIVE_HUMAN_AUTH_SIGNING_SECRET_V1: "native-signing-secret-32-bytes-long!",
+      PLANLOOP_CLOUDFLARE_EMAIL_ACCOUNT_ID: "account-1",
+      PLANLOOP_NATIVE_HUMAN_AUTH_FROM_ADDRESS: "no-reply@example.test",
+    };
+    const config = loadRuntimeConfig(env);
+    expect(config.nativeHumanAuth).toMatchObject({ enabled: true, audience: "planloop-desktop" });
+    expect(config.nativeHumanAuthDelivery).toMatchObject({ accountId: "account-1", fromAddress: "no-reply@example.test" });
+    expect(config.nativeHumanAuthDelivery).not.toHaveProperty("apiToken");
+
+    const runtime = createNativeHumanAuthProductionWiring(config.nativeHumanAuth!, config.nativeHumanAuthDelivery!, { ...env, PLANLOOP_CLOUDFLARE_EMAIL_API_TOKEN: "delivery-secret" }, {} as never);
+    expect(runtime.store.constructor.name).toBe("PrismaNativeHumanAuthStore");
+    expect(runtime.identityStore.constructor.name).toBe("PrismaNativeHumanAuthIdentityStore");
+    expect(runtime.delivery?.constructor.name).toBe("CloudflareEmailVerificationDelivery");
+  });
+
+  it("loads password authentication only as an explicit native-auth factor", () => {
+    const config = loadRuntimeConfig({
+      NODE_ENV: "test",
+      SUBJECT_HASH_SECRET_V1: "12345678901234567890123456789012",
+      PLANLOOP_NATIVE_HUMAN_AUTH_ENABLED: "true",
+      PLANLOOP_NATIVE_HUMAN_AUTH_ISSUER: "https://auth.example.test",
+      PLANLOOP_NATIVE_HUMAN_AUTH_AUDIENCE: "planloop-desktop",
+      PLANLOOP_NATIVE_HUMAN_AUTH_ORGANIZATION_ID: "00000000-0000-4000-8000-000000000001",
+      PLANLOOP_NATIVE_HUMAN_AUTH_SIGNING_SECRET_V1: "native-signing-secret-32-bytes-long!",
+      PLANLOOP_CLOUDFLARE_EMAIL_ACCOUNT_ID: "account-1",
+      PLANLOOP_NATIVE_HUMAN_AUTH_FROM_ADDRESS: "no-reply@example.test",
+      PLANLOOP_PASSWORD_AUTH_ENABLED: "true",
+      PLANLOOP_PASSWORD_AUTH_MAX_ATTEMPTS: "7",
+      PLANLOOP_PASSWORD_AUTH_LOCK_SECONDS: "600",
+    });
+    expect(config.passwordAuth).toEqual({ enabled: true, maxAttempts: 7, lockSeconds: 600 });
+    expect(() => loadRuntimeConfig({ NODE_ENV: "test", PLANLOOP_PASSWORD_AUTH_ENABLED: "true" })).toThrowError("requires PLANLOOP_NATIVE_HUMAN_AUTH_ENABLED=true");
   });
 
   it("loads the managed transport contract without accepting provider secrets", () => {

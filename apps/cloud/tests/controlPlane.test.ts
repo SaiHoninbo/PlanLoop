@@ -78,6 +78,61 @@ async function issueCapabilityFixture(
 }
 
 describe("control-session authority", () => {
+  it("authorizes a bounded Cloud policy replacement with explicit registered capabilities and CAS revision", async () => {
+    const store = new InMemoryControlPlaneStore();
+    await expect(store.readWorkspaceCapabilityPolicy!("org-1", "workspace-1")).resolves.toMatchObject({ revision: 0, overrides: [] });
+
+    const first = await store.replaceWorkspaceCapabilityPolicy!({
+      organizationId: "org-1",
+      workspaceId: "workspace-1",
+      expectedRevision: 0,
+      overrides: [{ capabilityId: "LOCAL_REPO_READONLY", effect: "ALLOW" }],
+      actorUserId: "user-1",
+    });
+    expect(first).toMatchObject({ revision: 1, overrides: [{ capabilityId: "LOCAL_REPO_READONLY", effect: "ALLOW" }] });
+    expect(store.getAuditEvents()).toContainEqual(expect.objectContaining({ action: "WORKSPACE_CAPABILITY_POLICY_UPDATED", actorUserId: "user-1", metadata: expect.objectContaining({ policyDigest: expect.stringMatching(/^[a-f0-9]{64}$/) }) }));
+
+    await expect(store.replaceWorkspaceCapabilityPolicy!({
+      organizationId: "org-1",
+      workspaceId: "workspace-1",
+      expectedRevision: 0,
+      overrides: [],
+      actorUserId: "user-1",
+    })).rejects.toMatchObject({ code: "CAPABILITY_POLICY_REVISION_CONFLICT" });
+    await expect(store.replaceWorkspaceCapabilityPolicy!({
+      organizationId: "org-1",
+      workspaceId: "workspace-1",
+      expectedRevision: 1,
+      overrides: [{ capabilityId: "UNKNOWN", effect: "ALLOW" }],
+      actorUserId: "user-1",
+    })).rejects.toMatchObject({ code: "CAPABILITY_POLICY_INVALID" });
+  });
+
+  it("projects the Cloud-owned V2 capability policy through the existing session authority", async () => {
+    const fixture = await issueCapabilityFixture();
+    fixture.store.setWorkspaceCapabilityPolicy("workspace-1", {
+      revision: 7,
+      overrides: [{ capabilityId: "LOCAL_REPO_READONLY", effect: "ALLOW" }],
+    });
+
+    const snapshot = await fixture.store.readCapabilityPolicyV2ForSession!(fixture.session.id, authorityNow + 1);
+    expect(snapshot.snapshotVersion).toBe(2);
+    expect(snapshot.defaultEffect).toBe("DENY");
+    expect(snapshot.capabilities).toHaveLength(1);
+    expect(snapshot.capabilities[0]).toMatchObject({
+      capabilityId: "LOCAL_REPO_READONLY",
+      effect: "ALLOW",
+      authorityRevision: snapshot.authorityRevision,
+      binding: {
+        workspaceId: "workspace-1",
+        sessionId: fixture.session.id,
+        deviceId: "device-1",
+        repositoryId: "repo-1",
+        goalRef: "goal-1",
+      },
+    });
+  });
+
   it("reuses one exact active session without creating a duplicate", async () => {
     const devices = new InMemoryDeviceStore();
     const store = new InMemoryControlPlaneStore();

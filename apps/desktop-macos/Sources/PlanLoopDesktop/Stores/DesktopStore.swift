@@ -82,14 +82,19 @@ final class DesktopStore: ObservableObject {
     @Published private(set) var productReadiness: DesktopProductReadinessSnapshot = .empty
     @Published private(set) var engineeringWorkStatus: EngineeringWorkStatusReadback = .empty
     @Published private(set) var pendingGenesisAdmission: PendingGenesisAdmission? = nil
+    @Published private(set) var pendingMaterialOperation: PendingMaterialOperationEvent? = nil
+    @Published private(set) var materialApprovalState: MaterialApprovalUIState = .idle
+    @Published private(set) var materialAuthorizationReadback: MaterialAuthorizationReadback? = nil
     @Published var notice: String = ""
 
     let runtimeService: PlanLoopRuntimeService
     let tunnelService: CloudflareTunnelService
     let authorityBrokerService: AuthorityBrokerService
     let identityLifecycleService: DesktopIdentityLifecycleService
+    let googleAccountAuthorizationService: GoogleAccountAuthorizationService
     let mcpCompatibilityService: MCPCompatibilityService
     let chatGPTReadbackIngress: ChatGPTReadbackIngress
+    let materialApprovalAdapter: any MaterialApprovalAuthoritativeAdapter
 
     private let configurationURL: URL
     let onboardingReceiptStore: ChatGPTOnboardingReceiptStore
@@ -97,14 +102,17 @@ final class DesktopStore: ObservableObject {
     private var readinessCancellables = Set<AnyCancellable>()
     private let genesisDeepLinkReceiver = GenesisAdmissionDeepLinkReceiver()
     private var managedEndpointIdentity: String?
+    private var pendingCompanionOwnerBinding: DesktopCompanionOwnerBinding?
 
     init(
         runtimeService: PlanLoopRuntimeService? = nil,
         tunnelService: CloudflareTunnelService? = nil,
         authorityBrokerService: AuthorityBrokerService? = nil,
         identityLifecycleService: DesktopIdentityLifecycleService? = nil,
+        googleAccountAuthorizationService: GoogleAccountAuthorizationService? = nil,
         mcpCompatibilityService: MCPCompatibilityService? = nil,
         chatGPTReadbackIngress: ChatGPTReadbackIngress? = nil,
+        materialApprovalAdapter: (any MaterialApprovalAuthoritativeAdapter)? = nil,
         configurationURL: URL? = nil,
         onboardingReceiptStore: ChatGPTOnboardingReceiptStore? = nil,
     ) {
@@ -114,8 +122,10 @@ final class DesktopStore: ObservableObject {
         self.identityLifecycleService = identityLifecycleService ?? DesktopIdentityLifecycleService(
             managedRuntimeStore: ManagedMCPRuntimeConfigurationStore(),
         )
+        self.googleAccountAuthorizationService = googleAccountAuthorizationService ?? GoogleAccountAuthorizationService()
         self.mcpCompatibilityService = mcpCompatibilityService ?? MCPCompatibilityService()
         self.chatGPTReadbackIngress = chatGPTReadbackIngress ?? ChatGPTReadbackIngress()
+        self.materialApprovalAdapter = materialApprovalAdapter ?? UnavailableMaterialApprovalAuthoritativeAdapter()
         let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("PlanLoop Desktop", isDirectory: true)
         let resolvedConfigurationURL = configurationURL ?? directory.appendingPathComponent("configuration.json")
@@ -137,6 +147,78 @@ final class DesktopStore: ObservableObject {
         observeReadinessDependencies()
         refreshProductReadiness()
         refreshEngineeringWorkStatus()
+    }
+
+    /// Accept only an authoritative pending-operation event. This is a UI
+    /// projection boundary; it does not grant authority or create a grant.
+    func receivePendingMaterialOperation(_ event: PendingMaterialOperationEvent) {
+        guard event.source == .cloudAuthoritative else {
+            materialApprovalState = .failed(MaterialApprovalContractError.eventNotAuthoritative.localizedDescription)
+            return
+        }
+        pendingMaterialOperation = event
+        materialApprovalState = .pending
+        materialAuthorizationReadback = nil
+    }
+
+    /// Reconcile a pending event against the existing authoritative grant.
+    /// A reusable exact grant dismisses the card; any mismatch leaves the card
+    /// pending so the user can make a new material decision.
+    func restoreMaterialApproval(for event: PendingMaterialOperationEvent) async {
+        do {
+            let readback = try await materialApprovalAdapter.readMaterialAuthorization(for: event)
+            guard let readback else {
+                receivePendingMaterialOperation(event)
+                return
+            }
+            guard readback.matches(event) else {
+                receivePendingMaterialOperation(event)
+                materialApprovalState = .failed(MaterialApprovalContractError.readbackMismatch.localizedDescription)
+                return
+            }
+            materialAuthorizationReadback = readback
+            if readback.isReusable() {
+                pendingMaterialOperation = nil
+                materialApprovalState = .approved
+                notice = "已重用這個 exact material approval；不需要再次核准。"
+            } else {
+                receivePendingMaterialOperation(event)
+                materialApprovalState = .pending
+            }
+        } catch {
+            receivePendingMaterialOperation(event)
+            materialApprovalState = .failed(error.localizedDescription)
+        }
+    }
+
+    func cancelPendingMaterialOperation() {
+        pendingMaterialOperation = nil
+        materialApprovalState = .idle
+        notice = "已取消這次 material operation；未修改 authorization。"
+    }
+
+    /// Submit exactly one card decision to the authoritative adapter, then
+    /// require an exact durable readback before dismissing the card.
+    func approvePendingMaterialOperation() async {
+        guard let event = pendingMaterialOperation else { return }
+        materialApprovalState = .approving
+        do {
+            let approved = try await materialApprovalAdapter.approveMaterialOperation(event)
+            guard approved.matches(event), approved.isReusable() else {
+                throw MaterialApprovalContractError.readbackMismatch
+            }
+            let readback = try await materialApprovalAdapter.readMaterialAuthorization(for: event)
+            guard let readback, readback.matches(event), readback.isReusable() else {
+                throw MaterialApprovalContractError.readbackMismatch
+            }
+            materialAuthorizationReadback = readback
+            pendingMaterialOperation = nil
+            materialApprovalState = .approved
+            notice = "已批准並取得 exact durable approval；同一 operation 不會重複詢問。"
+        } catch {
+            materialApprovalState = .failed(error.localizedDescription)
+            notice = "Material approval 維持 fail closed：\(error.localizedDescription)"
+        }
     }
 
     func addFolders() {
@@ -314,11 +396,14 @@ final class DesktopStore: ObservableObject {
         } catch {
             throw RepositoryIdentityError.gitCommandFailed("status --porcelain=v1 -z --untracked-files=all")
         }
+        // Drain stdout before waiting for termination.  A dirty worktree can
+        // produce more status bytes than a Pipe's kernel buffer; waiting
+        // first would deadlock Git while the parent waits for Git to exit.
+        let bytes = output.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
         guard process.terminationStatus == 0 else {
             throw RepositoryIdentityError.gitCommandFailed("status --porcelain=v1 -z --untracked-files=all")
         }
-        let bytes = output.fileHandleForReading.readDataToEndOfFile()
         return SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
     }
 
@@ -498,6 +583,8 @@ final class DesktopStore: ObservableObject {
         tunnelService.stop()
         runtimeService.stop()
         chatGPTReadbackIngress.stop()
+        pendingMaterialOperation = nil
+        materialApprovalState = .idle
         refreshProductReadiness()
     }
 
@@ -555,6 +642,36 @@ final class DesktopStore: ObservableObject {
         refreshProductReadiness()
     }
 
+    /// Starts the Google account link for the canonical PlanLoop workspace.
+    /// The OAuth browser and token exchange stay inside Desktop; MCP only
+    /// observes the token-free binding readback emitted by the service.
+    func authorizeGoogleAccount() {
+        guard identityLifecycleService.snapshot.state == .active,
+              !configuration.workspaceId.isEmpty else {
+            notice = "請先完成 PlanLoop Desktop 授權，才能綁定 Google 帳號。"
+            return
+        }
+        guard !configuration.googleOAuthClientId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            notice = "尚未設定 Google OAuth client ID；未開啟瀏覽器授權。"
+            return
+        }
+        let workspaceId = configuration.workspaceId
+        let clientId = configuration.googleOAuthClientId
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await self.googleAccountAuthorizationService.authorize(
+                    planloopAlias: "planloop",
+                    workspaceId: workspaceId,
+                    clientId: clientId,
+                )
+                self.notice = "Google 帳號已綁定 planloop；MCP 將在下一次 readback 看到授權能力。"
+            } catch {
+                self.notice = "Google 授權已 fail closed：\(error.localizedDescription)"
+            }
+        }
+    }
+
     func approvePendingEnrollment() {
         Task { await identityLifecycleService.approvePendingEnrollment() }
     }
@@ -562,6 +679,9 @@ final class DesktopStore: ObservableObject {
     func signOutIdentity() {
         identityLifecycleService.signOut()
         authorityBrokerService.stop()
+        pendingMaterialOperation = nil
+        materialApprovalState = .idle
+        materialAuthorizationReadback = nil
         refreshProductReadiness()
     }
 
@@ -793,10 +913,24 @@ final class DesktopStore: ObservableObject {
                     authoritative: authoritative,
                     localObservation: localObservation,
                 )
+                if let authority = self.identityLifecycleService.currentAuthority,
+                   let binding = DesktopCompanionOwnerBinding(authority: authority, readback: authoritative) {
+                    self.pendingCompanionOwnerBinding = binding
+                    self.bindCompanionOwnerIfAvailable()
+                }
             } catch {
                 // Cloud unavailable or not yet active: retain the bounded
                 // local readback and keep all unknown authority fields closed.
             }
+        }
+    }
+
+    /// Binds Companion only after a fresh Cloud work-status readback proves the
+    /// exact Goal/repository/HEAD and active writer fencing identity.
+    private func bindCompanionOwnerIfAvailable() {
+        guard let binding = pendingCompanionOwnerBinding else { return }
+        if runtimeService.bindCompanionOwner(binding) {
+            pendingCompanionOwnerBinding = nil
         }
     }
 
@@ -872,6 +1006,36 @@ final class DesktopStore: ObservableObject {
                 readbackTraceURL: chatGPTReadbackIngress.evidenceStore.fileURL,
                 onReady: { [weak self] in
                     guard let self else { return }
+                    // The Companion is a sibling execution child, not part of
+                    // the 8888 authority surface. Starting it here proves the
+                    // real Desktop lifecycle callsite while the child remains
+                    // construction-only until a complete Cloud owner binding
+                    // and explicit directive arrive.
+                    guard self.runtimeService.startCompanion(
+                        onMessage: { [weak self] data in
+                            guard let self,
+                                  let value = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                                  let messageType = value["messageType"] as? String else { return }
+                            switch messageType {
+                            case "capability.hello":
+                                self.notice = "Companion bridge 已啟動，等待 Cloud execution authority。"
+                            case "owner.binding.accepted":
+                                self.notice = "Companion 已接受 Cloud owner binding；execution 仍受 Cloud lease / material gate 約束。"
+                            default:
+                                break
+                            }
+                        },
+                        onErrorOutput: { [weak self] _ in
+                            // Do not project child stderr into UI or persisted
+                            // state; the bridge owns bounded, secret-free
+                            // diagnostics and the lifecycle remains closed.
+                            self?.notice = "Companion bridge 保持 fail closed；等待有效 Cloud authority。"
+                        },
+                    ) else {
+                        self.notice = "Companion artifact 尚未可用；8888 維持獨立，execution 保持 fail closed。"
+                        return
+                    }
+                    self.bindCompanionOwnerIfAvailable()
                     self.tunnelService.start(configuration: self.configuration)
                 },
                 onExit: { [weak self] in
@@ -880,6 +1044,7 @@ final class DesktopStore: ObservableObject {
                 },
             )
         } else {
+            googleAccountAuthorizationService.clearRuntimeBinding()
             configuration.enrolledDeviceId = ""
             configuration.activeSessionId = ""
             managedEndpointIdentity = nil

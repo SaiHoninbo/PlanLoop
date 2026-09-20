@@ -64,6 +64,9 @@ struct DesktopConfiguration: Codable {
     var projectRef: String = ""
     var enrolledDeviceId: String = ""
     var activeSessionId: String = ""
+    /// Public Google OAuth client id used only to start Desktop-side account
+    /// linking. Google access/refresh tokens never enter this configuration.
+    var googleOAuthClientId: String = ""
 
     init(
         roots: [RepoRoot] = [],
@@ -77,6 +80,7 @@ struct DesktopConfiguration: Codable {
         projectRef: String = "",
         enrolledDeviceId: String = "",
         activeSessionId: String = "",
+        googleOAuthClientId: String = "",
     ) {
         self.roots = roots
         self.tunnelHostname = tunnelHostname
@@ -89,6 +93,7 @@ struct DesktopConfiguration: Codable {
         self.projectRef = projectRef
         self.enrolledDeviceId = enrolledDeviceId
         self.activeSessionId = activeSessionId
+        self.googleOAuthClientId = googleOAuthClientId
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -103,6 +108,7 @@ struct DesktopConfiguration: Codable {
         case projectRef
         case enrolledDeviceId
         case activeSessionId
+        case googleOAuthClientId
     }
 
     init(from decoder: Decoder) throws {
@@ -118,6 +124,7 @@ struct DesktopConfiguration: Codable {
         projectRef = try container.decodeIfPresent(String.self, forKey: .projectRef) ?? ""
         enrolledDeviceId = try container.decodeIfPresent(String.self, forKey: .enrolledDeviceId) ?? ""
         activeSessionId = try container.decodeIfPresent(String.self, forKey: .activeSessionId) ?? ""
+        googleOAuthClientId = try container.decodeIfPresent(String.self, forKey: .googleOAuthClientId) ?? ""
     }
 }
 

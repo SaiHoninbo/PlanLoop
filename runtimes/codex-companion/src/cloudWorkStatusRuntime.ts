@@ -14,10 +14,26 @@ export interface EngineeringWorkStatusQuery {
   sessionId: string;
   intentId: string;
   deviceId?: string;
+  /** Explicit signed-observation discriminator; omitted preserves V1. */
+  proofVersion?: "V1" | "V2";
+  /** V2 exact Goal/repository binding identities. */
+  repositoryId?: string;
+  goalId?: string;
+  goalVersionId?: string;
+  goalRepoBindingId?: string;
   /** Read-only repository facts used by Cloud to establish FRESH status. */
   currentBranch?: string;
   currentHead?: string;
   currentStatusDigest?: string;
+  /** V2 signed worktree identity projection. */
+  worktreePathDigest?: string;
+  worktreeDevice?: string;
+  worktreeInode?: string;
+  worktreeLocationRevision?: number;
+  currentWorktreePathDigest?: string;
+  currentWorktreeDevice?: string;
+  currentWorktreeInode?: string;
+  currentWorktreeLocationRevision?: number;
   /** Optional device-attestation envelope; credentials remain outside Companion. */
   observationRequestId?: string;
   observationNonce?: string;
@@ -41,9 +57,20 @@ function copyQuery(query: EngineeringWorkStatusQuery): EngineeringWorkStatusQuer
   required("sessionId", query.sessionId);
   required("intentId", query.intentId);
   if (query.deviceId !== undefined) required("deviceId", query.deviceId);
+  if (query.proofVersion !== undefined) required("proofVersion", query.proofVersion);
+  if (query.repositoryId !== undefined) required("repositoryId", query.repositoryId);
+  if (query.goalId !== undefined) required("goalId", query.goalId);
+  if (query.goalVersionId !== undefined) required("goalVersionId", query.goalVersionId);
+  if (query.goalRepoBindingId !== undefined) required("goalRepoBindingId", query.goalRepoBindingId);
   if (query.currentBranch !== undefined) required("currentBranch", query.currentBranch);
   if (query.currentHead !== undefined) required("currentHead", query.currentHead);
   if (query.currentStatusDigest !== undefined) required("currentStatusDigest", query.currentStatusDigest);
+  if (query.worktreePathDigest !== undefined) required("worktreePathDigest", query.worktreePathDigest);
+  if (query.worktreeDevice !== undefined) required("worktreeDevice", query.worktreeDevice);
+  if (query.worktreeInode !== undefined) required("worktreeInode", query.worktreeInode);
+  if (query.currentWorktreePathDigest !== undefined) required("currentWorktreePathDigest", query.currentWorktreePathDigest);
+  if (query.currentWorktreeDevice !== undefined) required("currentWorktreeDevice", query.currentWorktreeDevice);
+  if (query.currentWorktreeInode !== undefined) required("currentWorktreeInode", query.currentWorktreeInode);
   if (query.observationRequestId !== undefined) required("observationRequestId", query.observationRequestId);
   if (query.observationNonce !== undefined) required("observationNonce", query.observationNonce);
   if (query.observationIssuedAt !== undefined) required("observationIssuedAt", query.observationIssuedAt);

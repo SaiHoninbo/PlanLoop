@@ -30,9 +30,9 @@ function parseEvents(body: string): Array<Record<string, unknown>> {
   });
 }
 
-async function withCustomApp(projectsCloudClient: unknown, run: (baseUrl: string) => Promise<void>): Promise<void> {
+async function withCustomApp(projectsCloudClient: unknown, run: (baseUrl: string) => Promise<void>, authorizeOperation?: (operation: string) => Promise<boolean> | boolean): Promise<void> {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-projects-mcp-"));
-  const app = createReadonlyApp(await createPolicyContext(parseConfig(["--root", root])), { projectsCloudClient: projectsCloudClient as never });
+  const app = createReadonlyApp(await createPolicyContext(parseConfig(["--root", root])), { projectsCloudClient: projectsCloudClient as never, authorizeOperation });
   const server = await new Promise<http.Server>((resolve, reject) => { const candidate = app.listen(0, "127.0.0.1", () => resolve(candidate)); candidate.once("error", reject); });
   const address = server.address(); assert.ok(address && typeof address === "object");
   try { await run(`http://127.0.0.1:${address.port}`); } finally { await new Promise<void>(resolve => server.close(() => resolve())); await fs.rm(root, { recursive: true, force: true }); }
@@ -91,6 +91,24 @@ test("Projects MCP resource and tool call remain separate from engineering /mcp"
     assert.deepEqual(engineeringTools.map(tool => tool.name).sort(), [...FROZEN_TOOL_NAMES].sort());
     assert.equal(engineeringTools.some(tool => tool.name === "projects_list"), false);
   });
+});
+
+test("Projects operations honor the injected capability admission and fail closed before Cloud", async () => {
+  const calls: string[] = [];
+  await withCustomApp({
+    ...fakeClient,
+    listProjects: async () => { calls.push("projects_list"); return fakeClient.listProjects(); },
+    createProject: async (...args: Parameters<typeof fakeClient.createProject>) => { calls.push("project_create"); return fakeClient.createProject(...args); },
+  }, async baseUrl => {
+    const denied = await post(baseUrl, "/projects/mcp", { jsonrpc: "2.0", id: 18, method: "tools/call", params: { name: "project_create", arguments: { workspaceId, name: "Denied" } } });
+    assert.equal(denied.status, 200);
+    assert.match(denied.body, /FORBIDDEN/);
+    assert.deepEqual(calls, []);
+    const allowed = await post(baseUrl, "/projects/mcp", { jsonrpc: "2.0", id: 19, method: "tools/call", params: { name: "projects_list", arguments: { workspaceId, limit: 10 } } });
+    assert.equal(allowed.status, 200);
+    assert.doesNotMatch(allowed.body, /FORBIDDEN/);
+    assert.deepEqual(calls, ["projects_list"]);
+  }, operation => operation === "projects.projects_list");
 });
 
 test("deterministic model-like workflow repeats single-card creates, recovers from partial failure, and reconciles exact IDs", async () => {

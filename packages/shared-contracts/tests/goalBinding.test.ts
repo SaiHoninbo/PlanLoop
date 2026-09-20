@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { canonicalGoalVersionBytes, parseAuthoritativeGoalRepoBindingReadback, parseGoalContractPayload, parseGoalVersionBindingRequest, type GoalContractPayload } from "../src/goalBinding.js";
+import { canonicalGoalVersionBytes, parseAuthoritativeGoalRepoBindingReadback, parseGoalContractPayload, parseGoalVersionBindingRequest, parseGoalVersionPredecessorAnchor, predecessorAnchorFromVerificationPolicy, GOAL_PREDECESSOR_ANCHOR_KIND, GOAL_PREDECESSOR_ANCHOR_VERSION, type GoalContractPayload } from "../src/goalBinding.js";
 import { createHash } from "node:crypto";
 
 const payload: GoalContractPayload = { objective: "bind", acceptanceCriteria: [{ criterionId: "c1", description: "works", required: true, verification: { verifierId: "tests", verifierVersion: "1", verifierPolicyVersion: "1", typedParameters: {}, expectedResult: { passed: true }, freeFormCommand: false } }], constraints: [], nonGoals: [], stopConditions: [], verificationPolicy: {} };
@@ -9,6 +9,30 @@ describe("Goal binding contracts", () => {
     expect(parseGoalContractPayload(payload).objective).toBe("bind");
     expect(() => parseGoalContractPayload({ ...payload, extra: true })).toThrow();
     expect(() => parseGoalContractPayload({ ...payload, acceptanceCriteria: [{ ...payload.acceptanceCriteria[0], verification: { ...payload.acceptanceCriteria[0].verification, freeFormCommand: true } }] })).toThrow();
+  });
+  it("parses an explicit bounded same-Goal predecessor anchor", () => {
+    const id = "11111111-1111-4111-8111-111111111111";
+    const anchor = {
+      kind: GOAL_PREDECESSOR_ANCHOR_KIND,
+      version: GOAL_PREDECESSOR_ANCHOR_VERSION,
+      predecessorGoalVersionId: id,
+      predecessorGoalRepoBindingId: id,
+      custodyId: id,
+      revision: 3,
+      identityDigest: "A".repeat(64),
+    };
+    expect(parseGoalVersionPredecessorAnchor(anchor)).toEqual({ ...anchor, identityDigest: "a".repeat(64) });
+    expect(predecessorAnchorFromVerificationPolicy({ predecessorAnchor: anchor })).toEqual({ ...anchor, identityDigest: "a".repeat(64) });
+    const parsed = parseGoalContractPayload({ ...payload, verificationPolicy: { predecessorAnchor: anchor } });
+    expect(parsed.verificationPolicy).toEqual({ predecessorAnchor: { ...anchor, identityDigest: "a".repeat(64) } });
+  });
+  it("rejects missing, unsupported, or extra predecessor-anchor fields", () => {
+    const id = "11111111-1111-4111-8111-111111111111";
+    const anchor = { kind: GOAL_PREDECESSOR_ANCHOR_KIND, version: GOAL_PREDECESSOR_ANCHOR_VERSION, predecessorGoalVersionId: id, predecessorGoalRepoBindingId: id, custodyId: id, revision: 1, identityDigest: "a".repeat(64) };
+    expect(() => parseGoalVersionPredecessorAnchor({ ...anchor, revision: 0 })).toThrow();
+    expect(() => parseGoalVersionPredecessorAnchor({ ...anchor, version: 2 })).toThrow();
+    expect(() => parseGoalVersionPredecessorAnchor({ ...anchor, extra: true })).toThrow();
+    expect(() => parseGoalContractPayload({ ...payload, verificationPolicy: { predecessorAnchor: null } })).toThrow();
   });
   it("requires explicit goalVersionId and expected revision", () => {
     expect(parseGoalVersionBindingRequest({ workspaceId: "w", sessionId: "s", goalId: "g", goalVersionId: "v", expectedAuthorityRevision: 1, repositoryId: "r", canonicalRemoteIdentity: "https://example", branch: "main", inheritedHead: "h", inheritedStatusDigest: "d" }).goalVersionId).toBe("v");

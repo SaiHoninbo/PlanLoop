@@ -22,9 +22,28 @@ struct OAuthConfiguration {
     let authorizationEndpoint: URL
     let tokenEndpoint: URL
     let clientId: String
-    let audience: String
+    let audience: String?
     let redirectURI: String
     let scopes: [String]
+    let additionalAuthorizationParameters: [URLQueryItem]
+
+    init(
+        authorizationEndpoint: URL,
+        tokenEndpoint: URL,
+        clientId: String,
+        audience: String? = nil,
+        redirectURI: String,
+        scopes: [String],
+        additionalAuthorizationParameters: [URLQueryItem] = [],
+    ) {
+        self.authorizationEndpoint = authorizationEndpoint
+        self.tokenEndpoint = tokenEndpoint
+        self.clientId = clientId
+        self.audience = audience
+        self.redirectURI = redirectURI
+        self.scopes = scopes
+        self.additionalAuthorizationParameters = additionalAuthorizationParameters
+    }
 }
 
 struct OAuthAuthorizationRequest {
@@ -37,28 +56,44 @@ struct OAuthAuthorizationRequest {
         components.queryItems = [
             URLQueryItem(name: "response_type", value: "code"),
             URLQueryItem(name: "client_id", value: configuration.clientId),
-            URLQueryItem(name: "audience", value: configuration.audience),
             URLQueryItem(name: "redirect_uri", value: configuration.redirectURI),
             URLQueryItem(name: "scope", value: configuration.scopes.joined(separator: " ")),
             URLQueryItem(name: "state", value: state),
             URLQueryItem(name: "code_challenge", value: pkce.challenge),
             URLQueryItem(name: "code_challenge_method", value: "S256"),
-        ]
+        ] + (configuration.audience.map { [URLQueryItem(name: "audience", value: $0)] } ?? [])
+            + configuration.additionalAuthorizationParameters
         self.url = components.url!
     }
 }
 
-struct OAuthTokens: Codable, Sendable {
+struct OAuthTokens: Codable, Equatable, Sendable {
     let accessToken: String
     let tokenType: String
     let expiresIn: Int?
     let refreshToken: String?
+    let idToken: String?
+
+    init(
+        accessToken: String,
+        tokenType: String,
+        expiresIn: Int?,
+        refreshToken: String?,
+        idToken: String? = nil,
+    ) {
+        self.accessToken = accessToken
+        self.tokenType = tokenType
+        self.expiresIn = expiresIn
+        self.refreshToken = refreshToken
+        self.idToken = idToken
+    }
 
     enum CodingKeys: String, CodingKey {
         case accessToken = "access_token"
         case tokenType = "token_type"
         case expiresIn = "expires_in"
         case refreshToken = "refresh_token"
+        case idToken = "id_token"
     }
 }
 
@@ -112,6 +147,10 @@ final class OAuthPKCEClient: NSObject, ASWebAuthenticationPresentationContextPro
     private let presentationAnchorProvider: @MainActor () -> ASPresentationAnchor?
     private var authenticationSession: (any OAuthAuthenticationSession)?
     private var currentPresentationAnchor: ASPresentationAnchor?
+    /// State is retained only for the active authorization transaction so the
+    /// PlanLoop Cloud auth boundary can bind token exchange to the same signed
+    /// upstream transaction. It is cleared when the browser callback arrives.
+    private var currentAuthorizationState: String?
     private var traceHandler: ((OAuthPKCETraceEvent) -> Void)?
 
     init(
@@ -145,6 +184,7 @@ final class OAuthPKCEClient: NSObject, ASWebAuthenticationPresentationContextPro
     func authorize(state: String) async throws -> (code: String, verifier: String) {
         trace("oauth.authorize.enter", detail: "host=\(configuration.authorizationEndpoint.host ?? "-")")
         let request = authorizationRequest(state: state)
+        currentAuthorizationState = state
         let callbackURLScheme = URL(string: configuration.redirectURI)?.scheme
         trace("oauth.request.prepared", detail: "callbackScheme=\(callbackURLScheme ?? "-")")
         guard let anchor = presentationAnchorProvider() else {
@@ -219,9 +259,10 @@ final class OAuthPKCEClient: NSObject, ASWebAuthenticationPresentationContextPro
               let code = queryItems.first(where: { $0.name == "code" })?.value,
               !code.isEmpty,
               let returnedState = queryItems.first(where: { $0.name == "state" })?.value,
-              returnedState == state else {
+              (returnedState == state || (configuration.clientId == "planloop-desktop" && returnedState.hasPrefix("\(state)."))) else {
             throw OAuthPKCEError.invalidCallback
         }
+        currentAuthorizationState = returnedState
         return (code, request.pkce.verifier)
     }
 
@@ -229,19 +270,28 @@ final class OAuthPKCEClient: NSObject, ASWebAuthenticationPresentationContextPro
         var request = URLRequest(url: configuration.tokenEndpoint)
         request.httpMethod = "POST"
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-        request.httpBody = [
+        var fields = [
             "grant_type=authorization_code",
             "client_id=\(configuration.clientId.formEncoded)",
             "code=\(code.formEncoded)",
             "redirect_uri=\(configuration.redirectURI.formEncoded)",
             "code_verifier=\(verifier.formEncoded)",
-        ].joined(separator: "&").data(using: .utf8)
+        ]
+        // Only the Cloud-owned broker consumes the signed transaction state at
+        // token exchange. External OAuth providers retain their historical
+        // form contract and must not receive this internal field.
+        if configuration.clientId == "planloop-desktop", let currentAuthorizationState {
+            fields.append("state=\(currentAuthorizationState.formEncoded)")
+        }
+        request.httpBody = fields.joined(separator: "&").data(using: .utf8)
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             throw OAuthPKCEError.tokenExchangeFailed
         }
         do {
-            return try JSONDecoder().decode(OAuthTokens.self, from: data)
+            let tokens = try JSONDecoder().decode(OAuthTokens.self, from: data)
+            currentAuthorizationState = nil
+            return tokens
         } catch {
             throw OAuthPKCEError.tokenExchangeFailed
         }

@@ -56,6 +56,9 @@ test("PM readback pack is bounded, evidence-only, and deterministic", () => {
   assert.equal(validatePmReadbackPack(first, now).ok, true);
   assert.deepEqual(first.repository.changed_paths, ["README.md", "src/index.ts"]);
   assert.deepEqual(first.mcp.active_aliases, ["crm", "planloop"]);
+  assert.equal(first.mcp.runtime_selection.formal.classification, "NOT_PROVEN");
+  assert.equal(first.mcp.runtime_selection.legacyDiagnostic.classification, "LEGACY_DIAGNOSTIC");
+  assert.equal(first.mcp.runtime_selection.fallbackAllowed, false);
   assert.equal(first.source_readback.length, 1);
   assert.doesNotMatch(JSON.stringify(first), /\/Users\/boss|TOKEN=|do-not-export/);
   assert.match(first.source_readback[0]?.preview ?? "", /PATH_REDACTED/);
@@ -73,6 +76,30 @@ test("PM readback mode distinguishes full, degraded, and blind states", () => {
   const pack = buildPmReadbackPack(input, now);
   assert.equal(classifyPmReadbackMode({ pack, now }), "DEGRADED_EVIDENCE_READBACK");
   assert.equal(classifyPmReadbackMode({}), "BLIND");
+});
+
+test("PM readback keeps formal 8888 authority separate from legacy 8787", () => {
+  const pack = buildPmReadbackPack({
+    ...input,
+    mcp: {
+      ...input.mcp,
+      runtimeIdentity: "readonly-filesystem-mcp@0.1.0:127.0.0.1:8888/mcp",
+      formalRuntime: {
+        port: 8888,
+        present: true,
+        health: "PASS",
+        managedRuntime: true,
+        pluginAuthMode: "human_bearer",
+        oauthIssuer: "https://login.planloop.example",
+        managedAuthority: "PROVEN",
+        bindingCoherent: true,
+      },
+      legacyDiagnosticRuntime: { port: 8787, present: false, health: "NOT_PROVEN" },
+    },
+  }, now);
+  assert.equal(pack.mcp.runtime_selection.formal.classification, "FORMAL_DESKTOP_PLUGIN");
+  assert.equal(pack.mcp.runtime_selection.legacyDiagnostic.classification, "LEGACY_DIAGNOSTIC");
+  assert.equal(pack.mcp.runtime_selection.fallbackAllowed, false);
 });
 
 test("PM readback pack rejects tampering and never treats stale evidence as full", () => {

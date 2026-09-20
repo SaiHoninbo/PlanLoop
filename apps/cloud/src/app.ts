@@ -39,10 +39,28 @@ import { batchDeleteProjectCards, createProject, createProjectCard, listProjectC
 import { getGoalVclt } from "./vcltService.js";
 import { appendEngineeringIntentRevision, createEngineeringIntent, linkEngineeringIntentGoal, projectPmBootstrap, readEngineeringIntent, recordEngineeringProposalDecision } from "./engineeringIntentService.js";
 import { readAuthoritativeEngineeringWorkStatus } from "./engineeringWorkStatusService.js";
+import { readFreshSessionWorkContext } from "./freshSessionWorkContextService.js";
+import { resolveFreshSessionWorkContextDiscovery, type FreshSessionRepositoryResolution, type FreshSessionWorkspaceResolution } from "./freshSessionWorkContextDiscoveryService.js";
+import { consumeMaterialAuthorization, readMaterialAuthorization } from "./materialAuthorizationService.js";
 import { issueManagedTransportBootstrap, type ManagedTransportBootstrapRuntime } from "./managedTransportBootstrapService.js";
 import { assertApprovedPluginIssuer } from "./pluginHumanBearerExchangeService.js";
-import { completeFirstPartyHumanToken, issuePlanLoopHumanBearerForBinding, startFirstPartyHumanAuthorization, validatePlanLoopHumanBearer, PLANLOOP_HUMAN_AUTH_CLIENT_ID, PLANLOOP_HUMAN_AUTH_REDIRECT_URI, type FirstPartyHumanAuthRuntime, type HumanAuthorizationRequest, type HumanTokenRequest } from "./firstPartyHumanAuthService.js";
-import { beginEmailOtpAuthorization, completeEmailOtpHumanToken, requestEmailOtp, verifyEmailOtp } from "./emailOtpHumanAuthService.js";
+import { completeFirstPartyHumanToken, startFirstPartyHumanAuthorization, validatePlanLoopHumanBearer, PLANLOOP_HUMAN_AUTH_CLIENT_ID, PLANLOOP_HUMAN_AUTH_REDIRECT_URI, type FirstPartyHumanAuthRuntime, type HumanAuthorizationRequest, type HumanTokenRequest } from "./firstPartyHumanAuthService.js";
+import {
+  changeNativeHumanPassword,
+  completeNativeHumanToken,
+  normalizeCanonicalHumanEmail,
+  requestNativeHumanVerificationCode,
+  resolveNativeHumanPrincipalByEmail,
+  resolveNativeHumanPrincipalFromValidatedBearer,
+  startNativeHumanAuthorization,
+  validateNativePlanLoopHumanBearer,
+  verifyNativeHumanChallenge,
+  verifyNativeHumanPassword,
+  type NativeHumanAuthRuntime,
+  type NativeHumanAuthorizationRequest,
+  type NativeHumanTokenRequest,
+} from "./nativeHumanAuthService.js";
+import { createOrReplacePlanLoopPasswordCredential } from "./passwordAuthService.js";
 
 const uuid = z.string().uuid();
 const enrollmentSchema = z.object({
@@ -97,8 +115,40 @@ const humanTokenSchema = z.object({
   code_verifier: z.string(),
   state: z.string(),
 }).strict();
-const humanOtpRequestSchema = z.object({ transaction: z.string().min(1).max(12_000), email: z.string().min(3).max(320) }).strict();
-const humanOtpVerifySchema = z.object({ transaction: z.string().min(1).max(12_000), challenge_id: z.string().uuid(), otp: z.string().regex(/^\d{6}$/u) }).strict();
+
+const nativeHumanVerificationQuerySchema = z.object({
+  transaction_id: z.string().trim().min(1).max(1024),
+  state: z.string().min(1).max(2_048),
+}).strict();
+
+const nativeHumanVerificationSchema = z.object({
+  transaction_id: z.string().trim().min(1).max(1024),
+  state: z.string().min(1).max(2_048),
+  email: z.string().trim().min(1).max(320),
+}).strict();
+
+const nativeHumanChallengeVerificationSchema = z.object({
+  transaction_id: z.string().trim().min(1).max(1024),
+  state: z.string().min(1).max(2_048),
+  email: z.string().trim().min(1).max(320),
+  code: z.string().min(1).max(64),
+}).strict();
+
+const nativeHumanPasswordVerificationSchema = z.object({
+  transaction_id: z.string().trim().min(1).max(1024),
+  state: z.string().min(1).max(2_048),
+  email: z.string().trim().min(1).max(320),
+  password: z.string().min(1).max(512),
+}).strict();
+
+const nativeHumanPasswordChangeSchema = z.object({
+  current_password: z.string().min(1).max(512),
+  new_password: z.string().min(1).max(512),
+}).strict();
+
+const nativeHumanPasswordResetSchema = nativeHumanChallengeVerificationSchema.extend({
+  new_password: z.string().min(1).max(512),
+}).strict();
 
 const revokeSchema = z.object({
   reason: z.enum(["ADMIN_REQUEST", "DEVICE_LOST", "DEVICE_REPLACED", "SECURITY_RESPONSE"]).nullable().optional(),
@@ -108,6 +158,33 @@ const devicePathSchema = z.object({ deviceId: uuid }).strict();
 const enrollmentRequestPathSchema = z.object({ requestId: uuid }).strict();
 const controlSessionPathSchema = z.object({ sessionId: uuid }).strict();
 const goalBindingReadbackQuerySchema = z.object({ codexGoalId: z.string().trim().min(1).max(256).optional() }).strict();
+const freshSessionDiscoveryQuerySchema = z.object({ workspaceId: uuid.optional(), repositoryId: uuid.optional(), projectRef: z.string().trim().min(1).max(256).regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/u).optional() }).strict();
+const freshSessionWorkContextQuerySchema = z.object({ workspaceId: uuid, sessionId: uuid, deviceId: uuid.optional() }).strict();
+const materialAuthorizationPathSchema = z.object({ approvalRef: z.string().trim().min(1).max(256) }).strict();
+const materialAuthorizationReadbackQuerySchema = z.object({
+  workspaceId: uuid,
+  sessionId: uuid,
+  deviceId: uuid.optional(),
+  goalId: uuid,
+  operation: z.string().trim().min(1).max(256),
+  scopeDigest: z.string().regex(/^[a-f0-9]{64}$/iu),
+  targetDigest: z.string().regex(/^[a-f0-9]{64}$/iu).optional(),
+  planDigest: z.string().regex(/^[a-f0-9]{64}$/iu).optional(),
+  authorityRevision: z.coerce.number().int().positive(),
+}).strict();
+const materialAuthorizationConsumeSchema = z.object({
+  workspaceId: uuid,
+  sessionId: uuid,
+  deviceId: uuid,
+  goalId: uuid,
+  operation: z.string().trim().min(1).max(256),
+  scopeDigest: z.string().regex(/^[a-f0-9]{64}$/iu),
+  targetDigest: z.string().regex(/^[a-f0-9]{64}$/iu).nullable().optional(),
+  planDigest: z.string().regex(/^[a-f0-9]{64}$/iu).nullable().optional(),
+  authorityRevision: z.coerce.number().int().positive(),
+  consumedBy: z.string().trim().min(1).max(256),
+  consumptionRef: z.string().trim().min(1).max(256),
+}).strict();
 const capabilityPathSchema = z.object({ capabilityId: uuid }).strict();
 const controlSessionCreateSchema = z.object({ deviceId: uuid, workspaceId: uuid, projectRef: z.string().trim().min(1).max(256) }).strict();
 const projectRefSchema = z.object({ projectRef: z.string().trim().min(1).max(256) }).strict();
@@ -123,6 +200,12 @@ const discoveryExchangeSchema = endpointSchema;
 const desktopLeaseScopeSchema = z.object({ organizationId: uuid, workspaceId: uuid, membershipId: uuid }).strict();
 const desktopPolicyUpdateSchema = z.object({ organizationId: uuid, desktopConcurrentLimit: z.number().int().min(1).max(32) }).strict();
 const desktopPolicyQuerySchema = z.object({ organizationId: uuid }).strict();
+const capabilityPolicyUpdateSchema = z.object({
+  organizationId: uuid,
+  expectedRevision: z.number().int().min(0),
+  overrides: z.array(z.object({ capabilityId: z.string().trim().min(1).max(128), effect: z.enum(["ALLOW", "RESTRICT"]) }).strict()).max(32),
+}).strict();
+const capabilityPolicyQuerySchema = z.object({ organizationId: uuid }).strict();
 const goalVersionCreateSchema = z.object({ goalId: uuid, workspaceId: uuid, version: z.number().int().positive(), contractPayload: z.unknown(), contractSchemaVersion: z.number().int().positive(), status: z.enum(["DRAFT", "ACTIVE", "SUPERSEDED", "ARCHIVED"]).optional() }).strict();
 const goalBindingRequestSchema = z.object({ workspaceId: uuid, sessionId: uuid, goalId: uuid, goalVersionId: uuid, expectedAuthorityRevision: z.number().int().positive(), repositoryId: uuid, canonicalRemoteIdentity: z.string().min(1), branch: z.string().min(1), inheritedHead: z.string().min(1), inheritedStatusDigest: z.string().min(1) }).strict();
 const goalVersionTransitionSchema = z.object({ workspaceId: uuid, toStatus: z.enum(["DRAFT", "ACTIVE", "SUPERSEDED", "ARCHIVED"]), changeReason: z.string().trim().min(1), diffDigest: z.string().regex(/^[a-f0-9]{64}$/i), evidenceValidityImpact: z.string().trim().min(1), planInvalidationAssessment: z.string().trim().min(1) }).strict();
@@ -186,9 +269,26 @@ const engineeringWorkStatusQuerySchema = z.object({
   sessionId: uuid,
   intentId: engineeringIntentIdSchema,
   deviceId: uuid.optional(),
+  // The discriminator is explicit: omitted is the legacy V1 repo-only proof.
+  // Worktree fields never upgrade an observation to V2 implicitly.
+  proofVersion: z.enum(["V1", "V2"]).optional(),
+  repositoryId: uuid.optional(),
+  goalId: uuid.optional(),
+  goalVersionId: uuid.optional(),
+  goalRepoBindingId: uuid.optional(),
   currentBranch: z.string().trim().min(1).max(255).regex(/^[A-Za-z0-9._/-]+$/).optional(),
   currentHead: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i).optional(),
   currentStatusDigest: z.string().regex(/^[a-f0-9]{64}$/i).optional(),
+  worktreePathDigest: z.string().regex(/^[a-f0-9]{64}$/i).optional(),
+  worktreeDevice: z.string().trim().min(1).max(256).optional(),
+  worktreeInode: z.string().trim().min(1).max(256).optional(),
+  worktreeLocationRevision: z.coerce.number().int().positive().optional(),
+  // Accept the explicit `currentWorktree*` spelling as a wire-compatible
+  // alias; canonical signing always uses WorktreeIdentityProjection.
+  currentWorktreePathDigest: z.string().regex(/^[a-f0-9]{64}$/i).optional(),
+  currentWorktreeDevice: z.string().trim().min(1).max(256).optional(),
+  currentWorktreeInode: z.string().trim().min(1).max(256).optional(),
+  currentWorktreeLocationRevision: z.coerce.number().int().positive().optional(),
   observationRequestId: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/u).optional(),
   observationNonce: z.string().regex(/^[A-Za-z0-9_-]{8,256}$/u).optional(),
   observationIssuedAt: z.string().datetime({ offset: true }).optional(),
@@ -331,6 +431,60 @@ function asCloudError(error: unknown, fallbackCode: string, fallbackStatus = 400
   return new CloudDomainError(fallbackCode, "cloud operation failed", fallbackStatus);
 }
 
+function parseOAuthForm(body: unknown): unknown {
+  if (typeof body === "string") {
+    const values = Object.fromEntries(new URLSearchParams(body).entries());
+    return values;
+  }
+  return body;
+}
+
+function wantsJson(request: { headers: { accept?: unknown } }): boolean {
+  return typeof request.headers.accept === "string" && request.headers.accept.toLowerCase().includes("application/json");
+}
+
+function escapeHtml(value: string): string {
+  return value.replace(/[&<>"']/gu, character => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#39;",
+  })[character] ?? character);
+}
+
+function verificationPageShell(title: string, body: string): string {
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(title)}</title></head><body><main>${body}</main></body></html>`;
+}
+
+function renderEmailVerificationPage(transactionId: string, state: string): string {
+  return verificationPageShell(
+    "Verify your PlanLoop account",
+    `<h1>Sign in to PlanLoop</h1><p>Use your PlanLoop email and password.</p><form method="post" action="/v1/auth/human/password" autocomplete="on"><input type="hidden" name="transaction_id" value="${escapeHtml(transactionId)}"><input type="hidden" name="state" value="${escapeHtml(state)}"><label>Email <input type="email" name="email" required maxlength="320" autocomplete="username"></label><label>Password <input type="password" name="password" required maxlength="512" autocomplete="current-password"></label><button type="submit">Sign in</button></form><hr><p>Need activation or recovery? <a href="/v1/auth/human/verify?transaction_id=${encodeURIComponent(transactionId)}&state=${encodeURIComponent(state)}">Use email verification</a>.</p>`,
+  );
+}
+
+function renderCodeVerificationPage(transactionId: string, state: string, email: string): string {
+  return verificationPageShell(
+    "Enter your PlanLoop verification code",
+    `<h1>Enter your verification code</h1><p>We sent a code to your email address.</p><form method="post" action="/v1/auth/human/verify/complete" autocomplete="one-time-code"><input type="hidden" name="transaction_id" value="${escapeHtml(transactionId)}"><input type="hidden" name="state" value="${escapeHtml(state)}"><input type="hidden" name="email" value="${escapeHtml(email)}"><label>Verification code <input type="text" name="code" inputmode="numeric" pattern="[0-9]{6}" required maxlength="6" autocomplete="one-time-code"></label><button type="submit">Continue</button></form>`,
+  );
+}
+
+function renderVerificationErrorPage(): string {
+  return verificationPageShell(
+    "PlanLoop verification",
+    "<h1>Verification could not be completed</h1><p>Please start the sign-in flow again.</p>",
+  );
+}
+
+function desktopCallbackUrl(redirectUri: string, code: string, state: string): string {
+  const callback = new URL(redirectUri);
+  callback.searchParams.set("code", code);
+  callback.searchParams.set("state", state);
+  return callback.toString();
+}
+
 async function requireActiveDesktopLease(
   dependencies: Pick<CloudAppDependencies, "desktopConcurrencyStore">,
   scope: { organizationId: string; workspaceId: string; membershipId: string; deviceId: string },
@@ -355,10 +509,14 @@ export interface CloudAppDependencies {
   controlPlaneStore?: ControlPlaneStore;
   goalBindingPrisma?: PrismaClient;
   engineeringIntentPrisma?: PrismaClient;
+  materialAuthorizationPrisma?: PrismaClient;
   projectsPrisma?: PrismaClient;
   authoritySnapshotStore?: AuthoritySnapshotStore;
   desktopConcurrencyStore?: DesktopConcurrencyStore;
   repoLocalAuthorityPrisma?: PrismaClient;
+  /** Read-only pre-ControlSession discovery over the existing identity stores. */
+  resolveFreshSessionWorkspaces?: (identity: ValidatedCloudIdentity) => Promise<FreshSessionWorkspaceResolution>;
+  resolveFreshSessionRepositories?: (identity: ValidatedCloudIdentity, workspaceId: string) => Promise<FreshSessionRepositoryResolution>;
   ownerSubjectRebind?: OwnerSubjectRebindRuntime;
   ownerSubjectReadback?: OwnerSubjectReadbackRuntime;
   providerBindingReconciliation?: ProviderBindingReconciliationRuntime;
@@ -379,8 +537,12 @@ export interface CloudAppDependencies {
   writerLeaseCustody?: WriterLeaseCustodyStore;
   humanAccessTokenValidation?: ValidateCloudHumanAccessTokenOptions;
   managedTransportBootstrap?: ManagedTransportBootstrapRuntime;
-  /** Cloud-owned human auth broker. Upstream IdP metadata remains server-side. */
+  /** Legacy upstream broker compatibility. Native PlanLoop auth takes precedence when configured. */
   firstPartyHumanAuth?: FirstPartyHumanAuthRuntime;
+  /** PlanLoop-owned native human auth seam; durable store and delivery remain deployment-owned. */
+  nativeHumanAuth?: NativeHumanAuthRuntime;
+  /** Normal-user auth policy. Production wiring defaults to native-only. */
+  humanAuthMode?: "NATIVE_ONLY" | "LEGACY_COMPAT";
   /** Generic post-commit hook for retiring an endpoint-bound transport. */
   onDeviceRevokedTransport?: (input: DeviceRevokedTransportInput) => Promise<void>;
 }
@@ -393,9 +555,30 @@ export interface DeviceRevokedTransportInput {
 
 async function validateHumanBearer(
   request: { headers: { authorization?: unknown } },
-  dependencies: Pick<CloudAppDependencies, "providerStore" | "humanAccessTokenValidation" | "firstPartyHumanAuth">,
+  dependencies: Pick<CloudAppDependencies, "providerStore" | "humanAccessTokenValidation" | "firstPartyHumanAuth" | "nativeHumanAuth" | "humanAuthMode">,
 ): Promise<ValidatedCloudIdentity> {
   const token = bearer(request);
+  const humanAuthMode = dependencies.humanAuthMode ?? "LEGACY_COMPAT";
+  if (humanAuthMode === "NATIVE_ONLY") {
+    if (!dependencies.nativeHumanAuth) {
+      throw new CloudDomainError("HUMAN_AUTH_NATIVE_REQUIRED", "PlanLoop native human authentication is required", 503);
+    }
+    // Native-only mode deliberately does not inspect or forward upstream
+    // credentials. A Cloudflare Access or legacy provider bearer is rejected
+    // by the native issuer/signature validator below.
+    return validateNativePlanLoopHumanBearer(token, dependencies.nativeHumanAuth);
+  }
+  if (dependencies.nativeHumanAuth) {
+    let decodedIssuer: unknown;
+    try {
+      decodedIssuer = JSON.parse(Buffer.from(token.split(".")[1] ?? "", "base64url").toString("utf8")).iss;
+    } catch {
+      decodedIssuer = undefined;
+    }
+    if (decodedIssuer === dependencies.nativeHumanAuth.config.issuer) {
+      return validateNativePlanLoopHumanBearer(token, dependencies.nativeHumanAuth);
+    }
+  }
   if (dependencies.firstPartyHumanAuth) {
     try {
       const decoded = JSON.parse(Buffer.from(token.split(".")[1] ?? "", "base64url").toString("utf8")) as { iss?: unknown };
@@ -423,7 +606,9 @@ async function validatePmBootstrapIdentity(
 
 export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstance {
   const app = Fastify({ logger: false });
-  // OAuth token requests use the standards-defined URL-encoded form body.
+  // OAuth token requests use the standards-defined URL-encoded form body. The
+  // Cloud app otherwise has no form parser installed and Fastify would reject
+  // the request with 415 before the bounded broker can validate it.
   app.addContentTypeParser(
     "application/x-www-form-urlencoded",
     { parseAs: "string" },
@@ -440,11 +625,36 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
     }
   });
 
+  /**
+   * Product-owned OAuth boundary. Native deployments redirect to the
+   * PlanLoop-owned verification seam. The legacy upstream broker is reachable
+   * only when the explicit LEGACY_COMPAT mode is selected and never changes
+   * the Desktop contract.
+   */
   app.get("/v1/auth/human/authorize", async (request, reply) => {
     try {
-      if (!dependencies.firstPartyHumanAuth) throw new CloudDomainError("HUMAN_AUTH_DISABLED", "first-party human authentication is not configured", 404);
+      reply.header("cache-control", "no-store");
+      const humanAuthMode = dependencies.humanAuthMode ?? "LEGACY_COMPAT";
+      if (humanAuthMode === "NATIVE_ONLY" && !dependencies.nativeHumanAuth) {
+        throw new CloudDomainError("HUMAN_AUTH_NATIVE_REQUIRED", "PlanLoop native human authentication is required", 503);
+      }
+      if (!dependencies.nativeHumanAuth && !dependencies.firstPartyHumanAuth) throw new CloudDomainError("HUMAN_AUTH_DISABLED", "human authentication is not configured", 404);
       const query = humanAuthorizationQuerySchema.parse(request.query);
-      const authorizationRequest = {
+      if (dependencies.nativeHumanAuth) {
+        const result = await startNativeHumanAuthorization(dependencies.nativeHumanAuth, {
+          responseType: query.response_type,
+          clientId: query.client_id,
+          redirectUri: query.redirect_uri,
+          scope: query.scope,
+          audience: query.audience,
+          state: query.state,
+          codeChallenge: query.code_challenge,
+          codeChallengeMethod: query.code_challenge_method,
+        } satisfies NativeHumanAuthorizationRequest);
+        return reply.redirect(result.authorizationUrl);
+      }
+      if (!dependencies.firstPartyHumanAuth) throw new CloudDomainError("HUMAN_AUTH_DISABLED", "human authentication is not configured", 404);
+      const result = await startFirstPartyHumanAuthorization(dependencies.firstPartyHumanAuth, {
         responseType: query.response_type,
         clientId: query.client_id,
         redirectUri: query.redirect_uri,
@@ -453,12 +663,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
         state: query.state,
         codeChallenge: query.code_challenge,
         codeChallengeMethod: query.code_challenge_method,
-      } satisfies HumanAuthorizationRequest;
-      if (dependencies.firstPartyHumanAuth.emailOtpRuntime) {
-        const result = await beginEmailOtpAuthorization(dependencies.firstPartyHumanAuth.emailOtpRuntime, authorizationRequest);
-        return reply.type("text/html; charset=utf-8").header("cache-control", "no-store").send(result.html);
-      }
-      const result = await startFirstPartyHumanAuthorization(dependencies.firstPartyHumanAuth, authorizationRequest);
+      } satisfies HumanAuthorizationRequest);
       return reply.redirect(result.authorizationUrl);
     } catch (error) {
       const domain = asCloudError(error, "HUMAN_AUTH_START_REJECTED", 400);
@@ -466,54 +671,27 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
     }
   });
 
-  app.post("/v1/auth/human/otp/request", async (request, reply) => {
-    try {
-      const runtime = dependencies.firstPartyHumanAuth?.emailOtpRuntime;
-      if (!runtime) throw new CloudDomainError("HUMAN_AUTH_DISABLED", "first-party email authentication is not configured", 404);
-      const raw = typeof request.body === "string" ? Object.fromEntries(new URLSearchParams(request.body).entries()) : request.body;
-      const body = humanOtpRequestSchema.parse(raw);
-      const html = await requestEmailOtp(runtime, body);
-      return reply.type("text/html; charset=utf-8").header("cache-control", "no-store").send(html);
-    } catch (error) {
-      const domain = asCloudError(error, "HUMAN_AUTH_OTP_REQUEST_REJECTED", 400);
-      return reply.code(domain.httpStatus).send({ error: domain.code });
-    }
-  });
-
-  app.post("/v1/auth/human/otp/verify", async (request, reply) => {
-    try {
-      const runtime = dependencies.firstPartyHumanAuth?.emailOtpRuntime;
-      if (!runtime) throw new CloudDomainError("HUMAN_AUTH_DISABLED", "first-party email authentication is not configured", 404);
-      const raw = typeof request.body === "string" ? Object.fromEntries(new URLSearchParams(request.body).entries()) : request.body;
-      const body = humanOtpVerifySchema.parse(raw);
-      const result = await verifyEmailOtp(runtime, { transaction: body.transaction, challengeId: body.challenge_id, otp: body.otp });
-      return reply.redirect(result.redirectUrl);
-    } catch (error) {
-      const domain = asCloudError(error, "HUMAN_AUTH_OTP_VERIFY_REJECTED", 401);
-      return reply.code(domain.httpStatus).send({ error: domain.code });
-    }
-  });
-
   app.post("/v1/auth/human/token", async (request, reply) => {
     try {
       reply.header("cache-control", "no-store");
-      if (!dependencies.firstPartyHumanAuth) throw new CloudDomainError("HUMAN_AUTH_DISABLED", "first-party human authentication is not configured", 404);
-      const body = typeof request.body === "string" ? Object.fromEntries(new URLSearchParams(request.body).entries()) : request.body;
-      const parsed = humanTokenSchema.parse(body);
-      if (dependencies.firstPartyHumanAuth.emailOtpRuntime) {
-        return reply.send(await completeEmailOtpHumanToken(
-          dependencies.firstPartyHumanAuth.emailOtpRuntime,
-          {
-            grantType: parsed.grant_type,
-            clientId: parsed.client_id,
-            code: parsed.code,
-            redirectUri: parsed.redirect_uri,
-            codeVerifier: parsed.code_verifier,
-            state: parsed.state,
-          } satisfies HumanTokenRequest,
-          binding => issuePlanLoopHumanBearerForBinding(dependencies.firstPartyHumanAuth!, binding),
-        ));
+      const humanAuthMode = dependencies.humanAuthMode ?? "LEGACY_COMPAT";
+      if (humanAuthMode === "NATIVE_ONLY" && !dependencies.nativeHumanAuth) {
+        throw new CloudDomainError("HUMAN_AUTH_NATIVE_REQUIRED", "PlanLoop native human authentication is required", 503);
       }
+      if (!dependencies.nativeHumanAuth && !dependencies.firstPartyHumanAuth) throw new CloudDomainError("HUMAN_AUTH_DISABLED", "human authentication is not configured", 404);
+      const parsed = humanTokenSchema.parse(parseOAuthForm(request.body));
+      if (dependencies.nativeHumanAuth) {
+        const result = await completeNativeHumanToken(dependencies.nativeHumanAuth, {
+          grantType: parsed.grant_type,
+          clientId: parsed.client_id,
+          code: parsed.code,
+          redirectUri: parsed.redirect_uri,
+          codeVerifier: parsed.code_verifier,
+          state: parsed.state,
+        } satisfies NativeHumanTokenRequest);
+        return reply.send(result);
+      }
+      if (!dependencies.firstPartyHumanAuth) throw new CloudDomainError("HUMAN_AUTH_DISABLED", "human authentication is not configured", 404);
       const result = await completeFirstPartyHumanToken(dependencies.firstPartyHumanAuth, {
         grantType: parsed.grant_type,
         clientId: parsed.client_id,
@@ -525,6 +703,136 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       return reply.send(result);
     } catch (error) {
       const domain = asCloudError(error, "HUMAN_AUTH_TOKEN_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  /** PlanLoop-owned native verification browser surface. JSON remains
+   * available to service clients that explicitly request it. */
+  app.get("/v1/auth/human/verify", async (request, reply) => {
+    try {
+      reply.header("cache-control", "no-store");
+      if (!dependencies.nativeHumanAuth) throw new CloudDomainError("HUMAN_AUTH_DISABLED", "native human authentication is not configured", 404);
+      const query = nativeHumanVerificationQuerySchema.parse(request.query);
+      if (wantsJson(request)) {
+        return reply.send({ transactionId: query.transaction_id, state: query.state, status: "EMAIL_REQUIRED" });
+      }
+      return reply.type("text/html; charset=utf-8").send(renderEmailVerificationPage(query.transaction_id, query.state));
+    } catch (error) {
+      const domain = asCloudError(error, "HUMAN_AUTH_VERIFICATION_REJECTED", 400);
+      if (!wantsJson(request)) return reply.code(domain.httpStatus).type("text/html; charset=utf-8").send(renderVerificationErrorPage());
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post("/v1/auth/human/password", async (request, reply) => {
+    try {
+      reply.header("cache-control", "no-store");
+      if (!dependencies.nativeHumanAuth) throw new CloudDomainError("HUMAN_AUTH_DISABLED", "native human authentication is not configured", 404);
+      const body = nativeHumanPasswordVerificationSchema.parse(parseOAuthForm(request.body));
+      const result = await verifyNativeHumanPassword(dependencies.nativeHumanAuth, {
+        transactionId: body.transaction_id,
+        state: body.state,
+        email: body.email,
+        password: body.password,
+      });
+      if (wantsJson(request)) return reply.send(result);
+      return reply.redirect(desktopCallbackUrl(result.redirectUri, result.code, result.state));
+    } catch (error) {
+      const domain = asCloudError(error, "PASSWORD_AUTH_REJECTED", 401);
+      if (!wantsJson(request)) return reply.code(domain.httpStatus).type("text/html; charset=utf-8").send(renderVerificationErrorPage());
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  /** Password change is bearer-protected and never creates a second session. */
+  app.post("/v1/auth/human/password/change", async (request, reply) => {
+    try {
+      reply.header("cache-control", "no-store");
+      if (!dependencies.nativeHumanAuth) throw new CloudDomainError("HUMAN_AUTH_DISABLED", "native human authentication is not configured", 404);
+      const body = nativeHumanPasswordChangeSchema.parse(parseOAuthForm(request.body));
+      const identity = await validateNativePlanLoopHumanBearer(bearer(request), dependencies.nativeHumanAuth);
+      const principal = await resolveNativeHumanPrincipalFromValidatedBearer(dependencies.nativeHumanAuth, identity);
+      const result = await changeNativeHumanPassword(dependencies.nativeHumanAuth, {
+        userId: principal.userId,
+        currentPassword: body.current_password,
+        newPassword: body.new_password,
+      });
+      return reply.send(result);
+    } catch (error) {
+      const domain = asCloudError(error, "PASSWORD_AUTH_CHANGE_REJECTED", 401);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post("/v1/auth/human/verify", async (request, reply) => {
+    try {
+      reply.header("cache-control", "no-store");
+      if (!dependencies.nativeHumanAuth) throw new CloudDomainError("HUMAN_AUTH_DISABLED", "native human authentication is not configured", 404);
+      const body = nativeHumanVerificationSchema.parse(parseOAuthForm(request.body));
+      const result = await requestNativeHumanVerificationCode(dependencies.nativeHumanAuth, {
+        transactionId: body.transaction_id,
+        state: body.state,
+        email: body.email,
+        // Never trust a client-supplied rate-limit key. Fastify's request IP
+        // is the coarse network source; deployments may replace it with a
+        // trusted edge-derived value in their runtime adapter.
+        sourceKey: request.ip,
+      });
+      if (wantsJson(request)) return reply.send(result);
+      return reply.type("text/html; charset=utf-8").send(renderCodeVerificationPage(result.transactionId, body.state, body.email));
+    } catch (error) {
+      const domain = asCloudError(error, "HUMAN_AUTH_VERIFICATION_REJECTED", 400);
+      if (!wantsJson(request)) return reply.code(domain.httpStatus).type("text/html; charset=utf-8").send(renderVerificationErrorPage());
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post("/v1/auth/human/verify/complete", async (request, reply) => {
+    try {
+      reply.header("cache-control", "no-store");
+      if (!dependencies.nativeHumanAuth) throw new CloudDomainError("HUMAN_AUTH_DISABLED", "native human authentication is not configured", 404);
+      const body = nativeHumanChallengeVerificationSchema.parse(parseOAuthForm(request.body));
+      const result = await verifyNativeHumanChallenge(dependencies.nativeHumanAuth, {
+        transactionId: body.transaction_id,
+        state: body.state,
+        email: body.email,
+        code: body.code,
+      });
+      if (wantsJson(request)) return reply.send(result);
+      return reply.redirect(desktopCallbackUrl(result.redirectUri, result.code, result.state));
+    } catch (error) {
+      const domain = asCloudError(error, "HUMAN_AUTH_VERIFICATION_REJECTED", 400);
+      if (!wantsJson(request)) return reply.code(domain.httpStatus).type("text/html; charset=utf-8").send(renderVerificationErrorPage());
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  /**
+   * OTP is retained for activation/recovery. A successful recovery rotates
+   * only the existing User's password factor, then returns the same PKCE
+   * authorization callback as the normal OTP flow.
+   */
+  app.post("/v1/auth/human/password/reset", async (request, reply) => {
+    try {
+      reply.header("cache-control", "no-store");
+      if (!dependencies.nativeHumanAuth) throw new CloudDomainError("HUMAN_AUTH_DISABLED", "native human authentication is not configured", 404);
+      const body = nativeHumanPasswordResetSchema.parse(parseOAuthForm(request.body));
+      if (!dependencies.nativeHumanAuth.passwordCredentialLifecycle) throw new CloudDomainError("PASSWORD_AUTH_DISABLED", "password lifecycle is not configured", 404);
+      const result = await verifyNativeHumanChallenge(dependencies.nativeHumanAuth, {
+        transactionId: body.transaction_id,
+        state: body.state,
+        email: body.email,
+        code: body.code,
+      });
+      const principal = await resolveNativeHumanPrincipalByEmail(dependencies.nativeHumanAuth, normalizeCanonicalHumanEmail(body.email));
+      if (!principal) throw new CloudDomainError("PASSWORD_AUTH_INVALID", "password credential was not accepted", 401);
+      await createOrReplacePlanLoopPasswordCredential(dependencies.nativeHumanAuth.passwordCredentialLifecycle, { userId: principal.userId, password: body.new_password });
+      if (wantsJson(request)) return reply.send(result);
+      return reply.redirect(desktopCallbackUrl(result.redirectUri, result.code, result.state));
+    } catch (error) {
+      const domain = asCloudError(error, "PASSWORD_AUTH_RESET_REJECTED", 401);
+      if (!wantsJson(request)) return reply.code(domain.httpStatus).type("text/html; charset=utf-8").send(renderVerificationErrorPage());
       return reply.code(domain.httpStatus).send({ error: domain.code });
     }
   });
@@ -852,6 +1160,44 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
     }
   });
 
+  app.get<{ Params: { workspaceId: string }; Querystring: { organizationId: string } }>("/v1/workspaces/:workspaceId/capability-policy", async (request, reply) => {
+    try {
+      if (!dependencies.controlPlaneStore?.readWorkspaceCapabilityPolicy) throw new CloudDomainError("RUNTIME_NOT_READY", "capability policy authoring is not configured", 503);
+      const params = z.object({ workspaceId: uuid }).parse(request.params);
+      const query = capabilityPolicyQuerySchema.parse(request.query);
+      const identity = await validateHumanBearer(request, dependencies);
+      if (identity.organizationId !== query.organizationId) throw new CloudDomainError("ORGANIZATION_MISMATCH", "capability policy is outside the identity organization", 403);
+      const actor = await dependencies.resolveMembership(identity, params.workspaceId);
+      if (!actor.membershipActive || !["workspace_owner", "workspace_admin"].includes(actor.role)) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "workspace administration is required", 403);
+      return reply.send(await dependencies.controlPlaneStore.readWorkspaceCapabilityPolicy(query.organizationId, params.workspaceId));
+    } catch (error) {
+      const domain = asCloudError(error, "CAPABILITY_POLICY_READ_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.put<{ Params: { workspaceId: string } }>("/v1/workspaces/:workspaceId/capability-policy", async (request, reply) => {
+    try {
+      if (!dependencies.controlPlaneStore?.replaceWorkspaceCapabilityPolicy) throw new CloudDomainError("RUNTIME_NOT_READY", "capability policy authoring is not configured", 503);
+      const params = z.object({ workspaceId: uuid }).parse(request.params);
+      const body = capabilityPolicyUpdateSchema.parse(request.body);
+      const identity = await validateHumanBearer(request, dependencies);
+      if (identity.organizationId !== body.organizationId) throw new CloudDomainError("ORGANIZATION_MISMATCH", "capability policy is outside the identity organization", 403);
+      const actor = await dependencies.resolveMembership(identity, params.workspaceId);
+      if (!actor.membershipActive || !actor.userId || !["workspace_owner", "workspace_admin"].includes(actor.role)) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "workspace administration is required", 403);
+      return reply.send(await dependencies.controlPlaneStore.replaceWorkspaceCapabilityPolicy({
+        organizationId: body.organizationId,
+        workspaceId: params.workspaceId,
+        expectedRevision: body.expectedRevision,
+        overrides: body.overrides,
+        actorUserId: actor.userId,
+      }));
+    } catch (error) {
+      const domain = asCloudError(error, "CAPABILITY_POLICY_UPDATE_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
   app.get<{ Params: { workspaceId: string; membershipId: string }; Querystring: { organizationId: string } }>("/v1/workspaces/:workspaceId/memberships/:membershipId/devices", async (request, reply) => {
     try {
       if (!dependencies.desktopConcurrencyStore) throw new CloudDomainError("RUNTIME_NOT_READY", "desktop concurrency is not configured", 503);
@@ -1119,7 +1465,15 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
         deviceId: body.deviceId,
       });
       const session = await createControlSession({ ...identity, userId: membership.userId, membershipId: membership.membershipId, membershipActive: membership.membershipActive }, { ...body, membershipId: membership.membershipId }, dependencies.controlPlaneStore, dependencies.deviceStore);
-      return reply.code(201).send({ sessionId: session.id, workspaceId: session.workspaceId, deviceId: session.deviceId, projectRef: session.projectRef, repositoryId: session.repositoryId, activeGoalRef: session.activeGoalRef, authorityRevision: session.authorityRevision, status: session.status });
+      // A newly created session may still be awaiting the existing explicit
+      // repository/Goal binding flow.  Project V2 only once that authority is
+      // complete; do not turn the additive field into a new prerequisite for
+      // the pre-binding session response.
+      const capabilityPolicyV2 = dependencies.controlPlaneStore.readCapabilityPolicyV2ForSession &&
+        session.repositoryId && session.activeGoalRef
+        ? await dependencies.controlPlaneStore.readCapabilityPolicyV2ForSession(session.id, Date.now())
+        : undefined;
+      return reply.code(201).send({ sessionId: session.id, workspaceId: session.workspaceId, deviceId: session.deviceId, projectRef: session.projectRef, repositoryId: session.repositoryId, activeGoalRef: session.activeGoalRef, authorityRevision: session.authorityRevision, status: session.status, ...(capabilityPolicyV2 ? { capabilityPolicyV2 } : {}) });
     } catch (error) {
       const domain = asCloudError(error, "CONTROL_SESSION_CREATE_REJECTED", 400);
       return reply.code(domain.httpStatus).send({ error: domain.code });
@@ -1374,6 +1728,159 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
     }
   });
 
+  // Fresh Desktop clean-install discovery is deliberately pre-ControlSession:
+  // it is human-authenticated, read-only candidate projection only. It does
+  // not create a session, bind a repository, create an Intent, or authorize
+  // execution. The later capability route below is a different stage and
+  // remains session/capability scoped.
+  app.get("/v1/fresh-session-work-context", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.engineeringIntentPrisma || !dependencies.resolveFreshSessionWorkspaces || !dependencies.resolveFreshSessionRepositories) {
+        throw new CloudDomainError("FRESH_SESSION_DISCOVERY_UNAVAILABLE", "fresh-session work-context discovery is not configured", 503);
+      }
+      const query = freshSessionDiscoveryQuerySchema.parse(request.query);
+      const identity = await validateHumanBearer(request, dependencies);
+      const workspaces = await dependencies.resolveFreshSessionWorkspaces(identity);
+      const identityCanAutoSelect = workspaces.identityResolution === "NEW_ONLY" || workspaces.identityResolution === "OLD_ONLY";
+      const selectedWorkspace = query.workspaceId
+        ? workspaces.workspaces.find(candidate => candidate.workspaceId === query.workspaceId)
+        : !workspaces.truncated && identityCanAutoSelect && workspaces.workspaces.length === 1
+          ? workspaces.workspaces[0]
+          : undefined;
+      const repositories = selectedWorkspace
+        ? await dependencies.resolveFreshSessionRepositories(identity, selectedWorkspace.workspaceId)
+        : { repositories: [], truncated: false };
+      return reply.send(await resolveFreshSessionWorkContextDiscovery(dependencies.engineeringIntentPrisma, {
+        organizationId: identity.organizationId,
+        workspaceId: query.workspaceId ?? null,
+        repositoryId: query.repositoryId ?? null,
+        projectRef: query.projectRef ?? null,
+        identityResolution: workspaces.identityResolution,
+        workspaceCandidates: workspaces.workspaces,
+        workspaceCandidatesTruncated: workspaces.truncated,
+        repositoryCandidates: repositories.repositories,
+        repositoryCandidatesTruncated: repositories.truncated,
+      }));
+    } catch (error) {
+      const domain = asCloudError(error, "FRESH_SESSION_WORK_CONTEXT_DISCOVERY_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  // Fresh Desktop/MCP sessions consume the same Cloud session authority as
+  // engineering-work-status. This route is a readonly projection only: it
+  // never creates or binds a workspace, Intent, Goal, repository, or grant.
+  app.get("/v1/control-capabilities/fresh-session-work-context", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.engineeringIntentPrisma || !dependencies.controlPlaneStore) {
+        throw new CloudDomainError("RUNTIME_NOT_READY", "fresh-session work-context readback is not configured", 503);
+      }
+      const query = freshSessionWorkContextQuerySchema.parse(request.query);
+      const capability = await introspectReadonlyCapability(capabilityBearer(request), dependencies.controlPlaneStore);
+      if (!capability.scope.includes("readonly_filesystem")) {
+        throw new CloudDomainError("CAPABILITY_SCOPE_INVALID", "readonly filesystem capability scope is required", 403);
+      }
+      if (capability.workspaceId !== query.workspaceId || capability.sessionId !== query.sessionId || (query.deviceId !== undefined && query.deviceId !== capability.deviceId)) {
+        throw new CloudDomainError("CAPABILITY_STALE", "capability is not scoped to the requested control session", 401);
+      }
+      const session = await dependencies.controlPlaneStore.getSession(capability.sessionId);
+      if (
+        !session ||
+        session.status !== "ACTIVE" ||
+        session.workspaceId !== capability.workspaceId ||
+        session.deviceId !== capability.deviceId ||
+        session.repositoryId !== capability.repositoryId ||
+        session.activeGoalRef !== capability.activeGoalRef ||
+        session.authorityRevision !== capability.authorityRevision
+      ) {
+        throw new CloudDomainError("CAPABILITY_STALE", "capability no longer matches the active control authority", 401);
+      }
+      const readback = await readFreshSessionWorkContext(
+        { organizationId: session.organizationId, workspaceId: query.workspaceId, sessionId: query.sessionId, deviceId: query.deviceId },
+        { controlPlaneStore: dependencies.controlPlaneStore, engineeringIntentPrisma: dependencies.engineeringIntentPrisma },
+      );
+      if (readback.sessionId !== capability.sessionId || (readback.workspaceId !== null && readback.workspaceId !== capability.workspaceId) || readback.repositoryId !== session.repositoryId) {
+        throw new CloudDomainError("CAPABILITY_STALE", "fresh-session work-context is outside the capability authority", 401);
+      }
+      return reply.send(readback);
+    } catch (error) {
+      const domain = asCloudError(error, "FRESH_SESSION_WORK_CONTEXT_READ_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  // Material authorization readback is Cloud-owned and append-only. Issue,
+  // consume, and revoke remain service-level operations behind their own
+  // material policy; this capability route only proves the exact grant that a
+  // Desktop/Companion continuation is asking to reuse.
+  app.get<{ Params: { approvalRef: string } }>("/v1/control-capabilities/material-authorizations/:approvalRef", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.materialAuthorizationPrisma || !dependencies.controlPlaneStore || !dependencies.goalBindingPrisma) {
+        throw new CloudDomainError("RUNTIME_NOT_READY", "material authorization readback is not configured", 503);
+      }
+      const params = materialAuthorizationPathSchema.parse(request.params);
+      const query = materialAuthorizationReadbackQuerySchema.parse(request.query);
+      const capability = await introspectReadonlyCapability(capabilityBearer(request), dependencies.controlPlaneStore);
+      if (!capability.scope.includes("readonly_filesystem")) throw new CloudDomainError("CAPABILITY_SCOPE_INVALID", "readonly filesystem capability scope is required", 403);
+      if (capability.workspaceId !== query.workspaceId || capability.sessionId !== query.sessionId || (query.deviceId !== undefined && query.deviceId !== capability.deviceId)) throw new CloudDomainError("CAPABILITY_STALE", "capability is not scoped to the requested control session", 401);
+      const session = await dependencies.controlPlaneStore.getSession(capability.sessionId);
+      if (!session || session.status !== "ACTIVE" || session.workspaceId !== capability.workspaceId || session.deviceId !== capability.deviceId || session.repositoryId !== capability.repositoryId || session.activeGoalRef !== capability.activeGoalRef || session.authorityRevision !== capability.authorityRevision) throw new CloudDomainError("CAPABILITY_STALE", "capability no longer matches the active control authority", 401);
+      const goal = await (dependencies.goalBindingPrisma as any).goal.findUnique({ where: { id_organizationId_workspaceId: { id: query.goalId, organizationId: session.organizationId, workspaceId: session.workspaceId } }, select: { id: true, codexGoalId: true, status: true } });
+      if (!goal || goal.id !== query.goalId || goal.status !== "ACTIVE" || goal.codexGoalId !== capability.activeGoalRef) throw new CloudDomainError("CAPABILITY_STALE", "material authorization Goal is outside the active capability authority", 401);
+      const grant = await readMaterialAuthorization(dependencies.materialAuthorizationPrisma, session.organizationId, params.approvalRef);
+      if (grant.goalId !== query.goalId || grant.operation !== query.operation || grant.scopeDigest !== query.scopeDigest.toLowerCase() || grant.targetDigest !== (query.targetDigest?.toLowerCase() ?? null) || grant.planDigest !== (query.planDigest?.toLowerCase() ?? null) || grant.authorityRevision !== query.authorityRevision) throw new CloudDomainError("MATERIAL_AUTHORIZATION_SCOPE_MISMATCH", "material authorization does not match the exact requested operation", 409);
+      return reply.send(grant);
+    } catch (error) {
+      const domain = asCloudError(error, "MATERIAL_AUTHORIZATION_READ_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  // The only remote material-authorization mutation surface. This is a
+  // request-scoped consume operation, not a generic grant-admin API: the
+  // existing Cloud capability/session authority must still prove the exact
+  // workspace, device, repository, active Goal, and authority revision before
+  // the serializable ledger transition is attempted.
+  app.post<{ Params: { approvalRef: string } }>("/v1/control-capabilities/material-authorizations/:approvalRef/consume", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.materialAuthorizationPrisma || !dependencies.controlPlaneStore || !dependencies.goalBindingPrisma) {
+        throw new CloudDomainError("RUNTIME_NOT_READY", "material authorization consume is not configured", 503);
+      }
+      const params = materialAuthorizationPathSchema.parse(request.params);
+      const body = materialAuthorizationConsumeSchema.parse(request.body);
+      const capability = await introspectReadonlyCapability(capabilityBearer(request), dependencies.controlPlaneStore);
+      if (!capability.scope.includes("readonly_filesystem")) throw new CloudDomainError("CAPABILITY_SCOPE_INVALID", "readonly filesystem capability scope is required", 403);
+      if (capability.workspaceId !== body.workspaceId || capability.sessionId !== body.sessionId || capability.deviceId !== body.deviceId || capability.authorityRevision !== body.authorityRevision) throw new CloudDomainError("CAPABILITY_STALE", "capability is not scoped to the requested control session", 401);
+      const session = await dependencies.controlPlaneStore.getSession(capability.sessionId);
+      if (!session || session.status !== "ACTIVE" || session.workspaceId !== capability.workspaceId || session.deviceId !== capability.deviceId || session.repositoryId !== capability.repositoryId || session.activeGoalRef !== capability.activeGoalRef || session.authorityRevision !== capability.authorityRevision || !session.repositoryId || !session.activeGoalRef || !session.membershipId) throw new CloudDomainError("CAPABILITY_STALE", "capability no longer matches the active control authority", 401);
+      if (dependencies.controlPlaneStore.isDeviceActive && !(await dependencies.controlPlaneStore.isDeviceActive(session.deviceId, session.workspaceId))) throw new CloudDomainError("DEVICE_NOT_ACTIVE", "device is not active", 401);
+      if (!(await dependencies.controlPlaneStore.isRepositoryAssignedToMembership(session.membershipId, session.repositoryId, session.workspaceId)) || !(await dependencies.controlPlaneStore.isRepositoryDeclaredForDevice(session.membershipId, session.repositoryId, session.workspaceId, session.deviceId))) throw new CloudDomainError("REPOSITORY_DECLARATION_REQUIRED", "repository is not authorized for this active device session", 401);
+      const goal = await (dependencies.goalBindingPrisma as any).goal.findUnique({ where: { id_organizationId_workspaceId: { id: body.goalId, organizationId: session.organizationId, workspaceId: session.workspaceId } }, select: { id: true, codexGoalId: true, status: true } });
+      if (!goal || goal.id !== body.goalId || goal.status !== "ACTIVE" || goal.codexGoalId !== capability.activeGoalRef) throw new CloudDomainError("CAPABILITY_STALE", "material authorization Goal is outside the active capability authority", 401);
+      const grant = await consumeMaterialAuthorization(dependencies.materialAuthorizationPrisma, {
+        organizationId: session.organizationId,
+        approvalRef: params.approvalRef,
+        goalId: body.goalId,
+        operation: body.operation,
+        scopeDigest: body.scopeDigest.toLowerCase(),
+        targetDigest: body.targetDigest?.toLowerCase() ?? null,
+        planDigest: body.planDigest?.toLowerCase() ?? null,
+        authorityRevision: body.authorityRevision,
+        consumedBy: body.consumedBy,
+        consumptionRef: body.consumptionRef,
+      });
+      if (grant.status !== "CONSUMED" || grant.goalId !== body.goalId || grant.operation !== body.operation || grant.scopeDigest !== body.scopeDigest.toLowerCase() || grant.targetDigest !== (body.targetDigest?.toLowerCase() ?? null) || grant.planDigest !== (body.planDigest?.toLowerCase() ?? null) || grant.authorityRevision !== body.authorityRevision || grant.consumedBy !== body.consumedBy || grant.consumptionRef !== body.consumptionRef) throw new CloudDomainError("MATERIAL_AUTHORIZATION_READBACK_INVALID", "consumed material authorization readback is outside the exact request", 409);
+      return reply.send(grant);
+    } catch (error) {
+      const domain = asCloudError(error, "MATERIAL_AUTHORIZATION_CONSUME_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
   app.post<{ Params: { capabilityId: string } }>("/v1/control-capabilities/:capabilityId/revoke", async (request, reply) => {
     try {
       if (!dependencies.controlPlaneStore) throw new CloudDomainError("RUNTIME_NOT_READY", "control-plane persistence is not configured", 503);
@@ -1434,7 +1941,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       const identity = await validateHumanBearer(request, dependencies);
       if (identity.organizationId !== body.organizationId) throw new CloudDomainError("ORGANIZATION_MISMATCH", "human identity is not in the requested organization", 403);
       const membership = await dependencies.resolveMembership(identity, body.workspaceId);
-      if (!membership.membershipActive || !membership.userId) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "an active workspace membership is required", 403);
+      if (!membership.membershipActive || !membership.userId || !["workspace_owner", "workspace_admin"].includes(membership.role)) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "PM/Human product authority is required for a promotion decision", 403);
       return reply.code(201).send(await recordEngineeringProposalDecision(dependencies.engineeringIntentPrisma, membership.userId, { ...body, intentId: params.intentId }));
     } catch (error) {
       const domain = asCloudError(error, "ENGINEERING_PROPOSAL_DECISION_REJECTED", 400);
@@ -1574,7 +2081,10 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       const membership = await dependencies.resolveMembership(identity, body.workspaceId);
       if (!membership.membershipActive || !membership.userId || membership.membershipId !== body.membershipId || !["workspace_owner", "workspace_admin"].includes(membership.role)) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
       const result = await admitGenesis(dependencies.goalBindingPrisma, membership.userId, body);
-      return reply.code(result.created ? 201 : 200).send(result);
+      const capabilityPolicyV2 = dependencies.controlPlaneStore?.readCapabilityPolicyV2ForSession
+        ? await dependencies.controlPlaneStore.readCapabilityPolicyV2ForSession(body.sessionId, Date.now())
+        : undefined;
+      return reply.code(result.created ? 201 : 200).send({ ...result, ...(capabilityPolicyV2 ? { capabilityPolicyV2 } : {}) });
     } catch (error) {
       const domain = asCloudError(error, "GENESIS_ADMISSION_REJECTED", 400);
       return reply.code(domain.httpStatus).send({ error: domain.code });

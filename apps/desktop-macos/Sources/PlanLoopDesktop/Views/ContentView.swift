@@ -53,8 +53,119 @@ struct ContentView: View {
         ) {
             if let pending = store.pendingGenesisAdmission {
                 GenesisAdmissionConfirmationView(store: store, pending: pending)
-                    .id(pending.intentDigest)
+                .id(pending.intentDigest)
             }
+        }
+        .sheet(
+            isPresented: Binding(
+                get: { store.pendingMaterialOperation != nil },
+                set: { presented in
+                    if !presented { store.cancelPendingMaterialOperation() }
+                }
+            )
+        ) {
+            if let pending = store.pendingMaterialOperation {
+                MaterialApprovalCardView(store: store, event: pending)
+                    .id(pending.eventId)
+            }
+        }
+    }
+}
+
+private struct MaterialApprovalCardView: View {
+    @ObservedObject var store: DesktopStore
+    let event: PendingMaterialOperationEvent
+    @State private var showTechnicalDetails = false
+
+    private var card: MaterialApprovalCard { event.card }
+    private var isApproving: Bool { store.materialApprovalState == .approving }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            Label("需要你的批准", systemImage: "checkmark.shield")
+                .font(.title2.bold())
+                .foregroundStyle(.tint)
+            Text(card.title)
+                .font(.title3.weight(.semibold))
+            Text(card.purpose)
+                .fixedSize(horizontal: false, vertical: true)
+
+            VStack(alignment: .leading, spacing: 10) {
+                ApprovalImpactRow(label: "影響", value: card.impact)
+                ApprovalImpactRow(label: "作用目標", value: card.target)
+                ApprovalImpactRow(label: "範圍", value: card.scope)
+                ApprovalImpactRow(label: "服務中斷", value: card.interruption)
+                ApprovalImpactRow(label: "復原方式", value: card.reversibility)
+                ApprovalImpactRow(label: "有效時間", value: card.duration)
+            }
+            .padding(14)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+
+            DisclosureGroup("查看技術細節", isExpanded: $showTechnicalDetails) {
+                VStack(alignment: .leading, spacing: 6) {
+                    TechnicalDetailRow(label: "Approval ref", value: card.technicalDetails.approvalRef ?? "核准後由 authoritative path 產生")
+                    TechnicalDetailRow(label: "Goal", value: card.technicalDetails.goalId)
+                    TechnicalDetailRow(label: "Operation", value: card.technicalDetails.operation)
+                    TechnicalDetailRow(label: "Scope digest", value: card.technicalDetails.scopeDigest)
+                    TechnicalDetailRow(label: "Target digest", value: card.technicalDetails.targetDigest ?? "無")
+                    TechnicalDetailRow(label: "Plan digest", value: card.technicalDetails.planDigest ?? "無")
+                    TechnicalDetailRow(label: "Authority revision", value: String(card.technicalDetails.authorityRevision))
+                    TechnicalDetailRow(label: "Event", value: card.technicalDetails.eventId)
+                }
+                .padding(.top, 8)
+            }
+
+            if case let .failed(reason) = store.materialApprovalState {
+                Text(reason)
+                    .font(.callout)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            HStack {
+                Button("取消") { store.cancelPendingMaterialOperation() }
+                    .disabled(isApproving)
+                Spacer()
+                Button("批准並繼續") {
+                    Task { await store.approvePendingMaterialOperation() }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(isApproving)
+            }
+        }
+        .padding(24)
+        .frame(minWidth: 560)
+    }
+}
+
+private struct ApprovalImpactRow: View {
+    let label: String
+    let value: String
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            Text(label)
+                .foregroundStyle(.secondary)
+                .frame(width: 76, alignment: .leading)
+            Text(value)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+private struct TechnicalDetailRow: View {
+    let label: String
+    let value: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(label)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(.caption.monospaced())
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 }

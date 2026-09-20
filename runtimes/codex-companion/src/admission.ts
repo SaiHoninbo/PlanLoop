@@ -31,6 +31,13 @@ export interface CodexExecutionAdmission {
   releaseAfterTerminal?(binding: CodexExecutionBinding, proof: { threadId: string; turnId: string; status: string }): Promise<void>;
 }
 
+/**
+ * Product-facing name for the existing execution admission seam. Keeping
+ * this alias avoids introducing a second admission subsystem while allowing
+ * governance binding callers to describe the request boundary explicitly.
+ */
+export type ExecutionRequestAdmission = CodexExecutionAdmission;
+
 function exactLease(binding: CodexExecutionBinding, lease: AuthorityLeaseSnapshot): void {
   if (lease.status !== "ACTIVE") throw new Error("WRITER_ADMISSION_DENIED: lease is not ACTIVE.");
   if (lease.leaseId !== binding.leaseId || lease.epoch !== binding.epoch || lease.fencingToken !== binding.fencingToken) {

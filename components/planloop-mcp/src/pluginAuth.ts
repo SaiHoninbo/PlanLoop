@@ -108,12 +108,12 @@ export function resolvePluginMcpOAuth(
     // remains the owner of those settings.
     return undefined;
   }
+  if (config.port !== 8888) {
+    throw new Error(`${PLUGIN_AUTH_MODE_ENV} is only valid on managed MCP port 8888.`);
+  }
   if (!configuredOrigin || !configuredIssuer) {
     throw new Error(`${PLUGIN_AUTH_MODE_ENV} requires MCP_PUBLIC_ORIGIN and ${PLUGIN_OAUTH_ISSUER_ENV}.`);
   }
-  // `port` is intentionally accepted for parity with other OAuth resolvers;
-  // this adapter does not silently relax the managed-runtime bind guard.
-  void config.port;
   return {
     publicOrigin: parsePublicOrigin(configuredOrigin, "MCP_PUBLIC_ORIGIN"),
     oauthIssuer: parseIssuer(configuredIssuer),

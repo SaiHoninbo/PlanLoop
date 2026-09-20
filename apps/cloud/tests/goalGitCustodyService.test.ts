@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { Prisma } from "@prisma/client";
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { computeWriterLeaseDigest } from "@planloop/shared-contracts";
 import {
   assertAuthoritativeCloseoutCustody,
@@ -240,6 +240,19 @@ function addWriterFence(prisma: any) {
 }
 
 describe("Phase B durable custody reconciled with Phase A", () => {
+  // This suite models a live lease issued on 2026-09-04 and expires on
+  // 2026-09-07. Pin the evaluation clock within that interval so advancing
+  // wall time cannot silently turn the intended ACTIVE-lease scenarios into
+  // expiry/fencing tests.
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-09-06T00:00:00.000Z"));
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   it("persists the latest SOURCE_CHANGE payload and exact durable readback", async () => {
     const prisma: any = makePrisma();
     addWriterAudit(prisma);

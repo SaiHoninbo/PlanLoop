@@ -410,6 +410,16 @@ export async function executeProviderBindingReconciliation(
   });
 }
 
+/** Validate the existing operator-key factor without performing provider
+ * reconciliation. The bounded native-account activation lane reuses this
+ * custody primitive but must not mutate provider rows. */
+export function assertProviderReconciliationOperatorKey(config: ProviderBindingReconciliationConfig, operatorKey: string): void {
+  assertProviderBindingReconciliationConfig(config);
+  if (!operatorKey || !matchesDigest(operatorKey, config.operatorKeySha256)) {
+    throw new CloudDomainError("OPERATOR_KEY_INVALID", "provider reconciliation operator key is not authorized", 403);
+  }
+}
+
 export class PrismaProviderBindingReconciliationStore implements ProviderBindingReconciliationPersistence {
   constructor(private readonly prisma: PrismaClient) {}
 

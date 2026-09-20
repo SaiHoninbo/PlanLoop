@@ -800,6 +800,299 @@ struct CloudDeviceClientTests {
     }
 }
 
+@Suite(.serialized)
+struct EngineeringWorkStatusCloudClientTests {
+    private let organizationId = "org-1"
+    private let workspaceId = "workspace-1"
+    private let sessionId = "session-1"
+    private let deviceId = "device-1"
+    private let intentId = "intent-1"
+    private let branch = "main"
+    private let head = String(repeating: "a", count: 40)
+    private let statusDigest = String(repeating: "b", count: 64)
+
+    @Test
+    func productionCloudClientEmitsV2WithExactBindingAndWorktreeContext() async throws {
+        EngineeringWorkStatusURLProtocol.reset()
+        let signer = RecordingDeviceIdentity()
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [EngineeringWorkStatusURLProtocol.self]
+        let client = CloudDeviceClient(
+            baseURL: URL(string: "https://cloud.example")!,
+            session: URLSession(configuration: configuration),
+            identity: signer,
+        )
+        let projection = EngineeringWorkStatusV2Context.WorktreeIdentityProjection(
+            pathDigest: String(repeating: "c", count: 64),
+            device: "43",
+            inode: "9002",
+            locationRevision: 8,
+        )!
+        let context = EngineeringWorkStatusV2Context(
+            repositoryId: "repo-1",
+            goalId: "goal-1",
+            goalVersionId: "goal-version-1",
+            goalRepoBindingId: "goal-repo-binding-1",
+            worktreeIdentity: projection,
+        )!
+
+        let response = try await client.fetchEngineeringWorkStatus(
+            accessToken: "access-token",
+            organizationId: organizationId,
+            workspaceId: workspaceId,
+            sessionId: sessionId,
+            intentId: intentId,
+            deviceId: deviceId,
+            currentBranch: branch,
+            currentHead: head,
+            currentStatusDigest: statusDigest,
+            v2Context: context,
+        )
+
+        let request = try #require(EngineeringWorkStatusURLProtocol.lastRequest)
+        let query = Self.query(from: request)
+        #expect(query["proofVersion"] == "V2")
+        #expect(query["repositoryId"] == context.repositoryId)
+        #expect(query["goalId"] == context.goalId)
+        #expect(query["goalVersionId"] == context.goalVersionId)
+        #expect(query["goalRepoBindingId"] == context.goalRepoBindingId)
+        #expect(query["worktreePathDigest"] == projection.pathDigest)
+        #expect(query["worktreeDevice"] == projection.device)
+        #expect(query["worktreeInode"] == projection.inode)
+        #expect(query["worktreeLocationRevision"] == String(projection.locationRevision))
+        #expect(query["currentBranch"] == branch)
+        #expect(query["currentHead"] == head)
+        #expect(query["currentStatusDigest"] == statusDigest)
+        #expect(response.executionAuthority == false)
+        #expect(response.automaticContinuation == false)
+
+        let requestId = try #require(query["observationRequestId"])
+        let nonce = try #require(query["observationNonce"])
+        let issuedAt = try #require(query["observationIssuedAt"])
+        let expectedBytes = ProviderContractV11.engineeringWorkStatusObservationV2Bytes(
+            organizationId: organizationId,
+            workspaceId: workspaceId,
+            sessionId: sessionId,
+            deviceId: deviceId,
+            intentId: intentId,
+            repositoryId: context.repositoryId,
+            goalId: context.goalId,
+            goalVersionId: context.goalVersionId,
+            goalRepoBindingId: context.goalRepoBindingId,
+            currentBranch: branch,
+            currentHead: head,
+            currentStatusDigest: statusDigest,
+            worktreePathDigest: projection.pathDigest,
+            worktreeDevice: projection.device,
+            worktreeInode: projection.inode,
+            worktreeLocationRevision: projection.locationRevision,
+            requestId: requestId,
+            nonce: nonce,
+            issuedAt: issuedAt,
+        )
+        #expect(signer.signedBytes == [expectedBytes])
+    }
+
+    @Test
+    func incompleteContextDoesNotFakeV2AndV1FallbackRemainsByteCompatible() async throws {
+        let incompleteProjection = EngineeringWorkStatusV2Context.WorktreeIdentityProjection(
+            pathDigest: nil,
+            device: "43",
+            inode: "9002",
+            locationRevision: 8,
+        )
+        #expect(incompleteProjection == nil)
+        #expect(EngineeringWorkStatusV2Context(
+            repositoryId: "repo-1",
+            goalId: nil,
+            goalVersionId: "goal-version-1",
+            goalRepoBindingId: "goal-repo-binding-1",
+            worktreeIdentity: incompleteProjection,
+        ) == nil)
+        EngineeringWorkStatusURLProtocol.reset()
+        let signer = RecordingDeviceIdentity()
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [EngineeringWorkStatusURLProtocol.self]
+        let client = CloudDeviceClient(
+            baseURL: URL(string: "https://cloud.example")!,
+            session: URLSession(configuration: configuration),
+            identity: signer,
+        )
+
+        _ = try await client.fetchEngineeringWorkStatus(
+            accessToken: "access-token",
+            organizationId: organizationId,
+            workspaceId: workspaceId,
+            sessionId: sessionId,
+            intentId: intentId,
+            deviceId: deviceId,
+            currentBranch: branch,
+            currentHead: head,
+            currentStatusDigest: statusDigest,
+            v2Context: nil,
+        )
+
+        let request = try #require(EngineeringWorkStatusURLProtocol.lastRequest)
+        let query = Self.query(from: request)
+        #expect(query["proofVersion"] == nil)
+        #expect(query["repositoryId"] == nil)
+        #expect(query["goalId"] == nil)
+        #expect(query["goalVersionId"] == nil)
+        #expect(query["goalRepoBindingId"] == nil)
+        #expect(query["worktreePathDigest"] == nil)
+        let requestId = try #require(query["observationRequestId"])
+        let nonce = try #require(query["observationNonce"])
+        let issuedAt = try #require(query["observationIssuedAt"])
+        let expectedBytes = ProviderContractV11.engineeringWorkStatusObservationBytes(
+            organizationId: organizationId,
+            workspaceId: workspaceId,
+            sessionId: sessionId,
+            deviceId: deviceId,
+            intentId: intentId,
+            currentBranch: branch,
+            currentHead: head,
+            currentStatusDigest: statusDigest,
+            requestId: requestId,
+            nonce: nonce,
+            issuedAt: issuedAt,
+        )
+        #expect(signer.signedBytes == [expectedBytes])
+    }
+
+    private static func query(from request: URLRequest) -> [String: String] {
+        guard let url = request.url,
+              let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems else {
+            return [:]
+        }
+        return Dictionary(uniqueKeysWithValues: items.compactMap { item in
+            item.value.map { (item.name, $0) }
+        })
+    }
+}
+
+private final class RecordingDeviceIdentity: DeviceProofSigner, @unchecked Sendable {
+    private let lock = NSLock()
+    private var storedSignedBytes: [Data] = []
+
+    var signedBytes: [Data] {
+        lock.lock()
+        defer { lock.unlock() }
+        return storedSignedBytes
+    }
+
+    func publicKeyPEM() throws -> String { "public-key" }
+
+    func sign(_ data: Data) throws -> String {
+        lock.lock()
+        storedSignedBytes.append(data)
+        lock.unlock()
+        return "signature"
+    }
+}
+
+private final class EngineeringWorkStatusURLProtocol: URLProtocol {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var storedLastRequest: URLRequest?
+
+    static var lastRequest: URLRequest? {
+        lock.lock()
+        defer { lock.unlock() }
+        return storedLastRequest
+    }
+
+    static func reset() {
+        lock.lock()
+        storedLastRequest = nil
+        lock.unlock()
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        Self.lock.lock()
+        Self.storedLastRequest = request
+        Self.lock.unlock()
+        guard let url = request.url,
+              let response = HTTPURLResponse(
+                  url: url,
+                  statusCode: 200,
+                  httpVersion: nil,
+                  headerFields: ["Content-Type": "application/json"],
+              ),
+              let payload = Self.payload(for: request) else {
+            client?.urlProtocol(self, didFailWithError: CloudDeviceClientError.invalidResponse)
+            return
+        }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: payload)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+
+    private static func payload(for request: URLRequest) -> Data? {
+        let query = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        let values = Dictionary(uniqueKeysWithValues: query.compactMap { item in item.value.map { (item.name, $0) } })
+        let body: [String: Any] = [
+            "contractVersion": 1,
+            "authority": "CLOUD_AUTHORITATIVE",
+            "source": "CLOUD_CONTROL_PLANE",
+            "observedAt": "2026-09-16T00:00:00.000Z",
+            "freshness": "FRESH",
+            "identity": [
+                "organizationId": values["organizationId"] ?? "org-1",
+                "workspaceId": values["workspaceId"] ?? "workspace-1",
+                "sessionId": values["sessionId"] ?? "session-1",
+                "deviceId": values["deviceId"] ?? "device-1",
+                "membershipId": NSNull(),
+                "authorityRevision": 1,
+                "sessionStatus": "ACTIVE",
+            ],
+            "goal": [
+                "goalId": values["goalId"] ?? "goal-1",
+                "goalRef": "goal-ref-1",
+                "goalVersionId": values["goalVersionId"] ?? "goal-version-1",
+                "goalVersion": 1,
+                "intentId": values["intentId"] ?? "intent-1",
+                "intentRevision": 1,
+                "intentRevisionId": "intent-revision-1",
+                "intentState": "INTENT_READY",
+                "frozenScopeDigest": NSNull(),
+                "terminal": false,
+            ],
+            "repository": [
+                "repositoryId": values["repositoryId"] ?? "repo-1",
+                "repositoryBindingId": values["goalRepoBindingId"] ?? "goal-repo-binding-1",
+                "canonicalRemoteIdentity": "https://github.com/example/repo",
+                "branch": "main",
+                "inheritedHead": String(repeating: "a", count: 40),
+                "inheritedStatusDigest": String(repeating: "b", count: 64),
+                "currentBranch": values["currentBranch"] ?? "main",
+                "currentHead": values["currentHead"] ?? String(repeating: "a", count: 40),
+                "currentStatusDigest": values["currentStatusDigest"] ?? String(repeating: "b", count: 64),
+            ],
+            "writer": ["status": "ACTIVE", "writerAuthority": "ACTIVE", "leaseId": NSNull(), "epoch": NSNull(), "fencingToken": NSNull(), "expiresAt": NSNull(), "reason": "LEASE_ACTIVE"],
+            "authorityRevision": ["value": 1, "status": "MATCH", "reason": "authority matches"],
+            "runtime": ["status": "NOT_PROVEN", "reason": "readback is not execution"],
+            "localObservationAttestation": [
+                "status": "ATTESTED",
+                "requestId": values["observationRequestId"] ?? "request-1",
+                "issuedAt": values["observationIssuedAt"] ?? "2026-09-16T00:00:00.000Z",
+                "reason": "device attested",
+            ],
+            "evidence": ["applicability": "REUSABLE", "reasons": ["IDENTITY_MATCH"], "contentDigest": String(repeating: "d", count: 64)],
+            "evidenceCeiling": ["level": "FRESH_REPO_EVIDENCE", "reason": "fresh repo"],
+            "reconciliation": ["decision": "CONTINUE_ALLOWED", "reasons": ["IDENTITY_MATCH"], "contentDigest": String(repeating: "d", count: 64)],
+            "provenance": [["field": "goal", "source": "CLOUD_CONTROL_PLANE", "observedAt": "2026-09-16T00:00:00.000Z"]],
+            "executionAuthority": false,
+            "automaticContinuation": false,
+            "contentDigest": String(repeating: "d", count: 64),
+        ]
+        return try? JSONSerialization.data(withJSONObject: body)
+    }
+}
+
 private final class RepositoryDiscoveryURLProtocol: URLProtocol {
     private static let lock = NSLock()
     nonisolated(unsafe) private static var storedStatusCode = 200

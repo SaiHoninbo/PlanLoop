@@ -15,6 +15,7 @@ import {
   validateLocalAuthToken,
 } from "./localAuth.js";
 import { resolvePluginMcpOAuth, type PluginMcpOAuthConfig } from "./pluginAuth.js";
+import { parseControlAuthoritySnapshotV2, type ControlAuthoritySnapshotV2 } from "@planloop/shared-contracts";
 
 export type LocalAuthMode = "bearer" | typeof CLOUDFLARE_ACCESS_MODE;
 
@@ -58,6 +59,10 @@ export interface AppConfig {
   controlPlaneTimeoutMs: number;
   projectsCloudUrl?: string;
   projectsCloudTimeoutMs: number;
+  /** Desktop-owned, token-free Google account binding readback. */
+  googleAccountBindingFile?: string;
+  /** Immutable Cloud-authoritative V2 policy carried by formal managed 8888. */
+  capabilityPolicyV2?: ControlAuthoritySnapshotV2;
 }
 
 export interface RootConfig {
@@ -403,6 +408,19 @@ export function parseConfig(argv: string[]): AppConfig {
   const controlPlaneTimeoutMs = parseControlPlaneTimeout(process.env.MCP_CONTROL_PLANE_TIMEOUT_MS);
   let projectsCloudUrl = parseProjectsCloudUrl(process.env.MCP_PROJECTS_CLOUD_URL);
   const projectsCloudTimeoutMs = parseProjectsCloudTimeout(process.env.MCP_PROJECTS_CLOUD_TIMEOUT_MS);
+  let googleAccountBindingFile = parseAbsoluteLocalJsonPath(
+    process.env.MCP_GOOGLE_ACCOUNT_BINDING_FILE,
+    "MCP_GOOGLE_ACCOUNT_BINDING_FILE",
+  );
+  let capabilityPolicyV2: ControlAuthoritySnapshotV2 | undefined;
+  const rawCapabilityPolicyV2 = process.env.MCP_CAPABILITY_POLICY_V2_JSON?.trim();
+  if (rawCapabilityPolicyV2) {
+    try {
+      capabilityPolicyV2 = parseControlAuthoritySnapshotV2(JSON.parse(rawCapabilityPolicyV2));
+    } catch {
+      throw new Error("MCP_CAPABILITY_POLICY_V2_JSON must be a valid authoritative V2 policy.");
+    }
+  }
 
   for (let index = 0; index < argv.length; index += 1) {
     const token = argv[index];
@@ -474,6 +492,13 @@ export function parseConfig(argv: string[]): AppConfig {
         break;
       case "--projects-cloud-url":
         projectsCloudUrl = parseProjectsCloudUrl(argv[index + 1] ?? "");
+        index += 1;
+        break;
+      case "--google-account-binding-file":
+        googleAccountBindingFile = parseAbsoluteLocalJsonPath(
+          argv[index + 1] ?? "",
+          "--google-account-binding-file",
+        );
         index += 1;
         break;
       default:
@@ -598,5 +623,7 @@ export function parseConfig(argv: string[]): AppConfig {
     controlPlaneTimeoutMs,
     projectsCloudUrl,
     projectsCloudTimeoutMs,
+    googleAccountBindingFile,
+    capabilityPolicyV2,
   };
 }

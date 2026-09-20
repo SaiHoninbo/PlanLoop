@@ -1,8 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
 import { PrismaClient } from "@prisma/client";
-import { canonicalGoalVersionBytes, normalizeRepositoryRemoteIdentity, parseGoalContractPayload, parseGoalVersionBindingRequest, parseGoalVersionStatus, parseGoalRuntimeDisposition, parseProviderGoalState, type AuthoritativeGoalRepoBindingReadback, type GoalContractPayload, type GoalRepoBindingReadback, type GoalVersionStatus } from "@planloop/shared-contracts";
+import { canonicalGoalVersionBytes, normalizeRepositoryRemoteIdentity, parseGoalContractPayload, predecessorAnchorFromVerificationPolicy, parseGoalVersionBindingRequest, parseGoalVersionStatus, parseGoalRuntimeDisposition, parseProviderGoalState, ENGINEERING_INTENT_KIND, parseEngineeringIntent, evaluateProductContractPrecedence, type AuthoritativeGoalRepoBindingReadback, type GoalContractPayload, type GoalRepoBindingReadback, type GoalVersionPredecessorAnchor, type GoalVersionStatus } from "@planloop/shared-contracts";
 import { CloudDomainError } from "./errors.js";
 import { assertGoalIsResumable } from "./goalService.js";
+import { assertAuthoritativePredecessorAnchor } from "./goalGitCustodyService.js";
 
 type Db = PrismaClient & Record<string, any>;
 const GOAL_AUTHORITY_ROLES = ["workspace_owner", "workspace_admin"] as const;
@@ -53,11 +54,85 @@ function assertActorMembership(membership: any | null, workspaceId: string): voi
   if (!membership || membership.workspaceId !== workspaceId || membership.status !== "ACTIVE" || !isGoalAuthorityRole(membership.role)) actorDenied();
 }
 
+function parseVersionContract(input: unknown): GoalContractPayload {
+  try {
+    return parseGoalContractPayload(input);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "";
+    if (/predecessorAnchor|predecessor anchor/i.test(message)) {
+      throw new CloudDomainError("GOAL_PREDECESSOR_ANCHOR_INVALID", "the same-Goal predecessor anchor is invalid", 409);
+    }
+    throw new CloudDomainError("GOAL_VERSION_CONTRACT_INVALID", "GoalVersion contractPayload is invalid", 400);
+  }
+}
+
+function predecessorAnchor(payload: GoalContractPayload): GoalVersionPredecessorAnchor | null {
+  try {
+    return predecessorAnchorFromVerificationPolicy(payload.verificationPolicy);
+  } catch {
+    // parseGoalContractPayload already validates this path. Keep this guard so
+    // callers that pass a typed payload object cannot bypass the contract
+    // boundary when extracting an anchor.
+    throw new CloudDomainError("GOAL_PREDECESSOR_ANCHOR_INVALID", "the same-Goal predecessor anchor is invalid", 409);
+  }
+}
+
+function productContractIntentReference(payload: GoalContractPayload): { intentId: string; intentRevisionId: string } | null {
+  const policy = payload.verificationPolicy;
+  if (policy.source !== ENGINEERING_INTENT_KIND) return null;
+  if (typeof policy.intentId !== "string" || typeof policy.intentRevisionId !== "string") {
+    throw new CloudDomainError("PRODUCT_CONTRACT_PROVENANCE_INVALID", "Product Contract provenance is incomplete", 409);
+  }
+  return { intentId: policy.intentId, intentRevisionId: policy.intentRevisionId };
+}
+
+async function assertIntentBackedProductContractPromotion(
+  tx: any,
+  goal: any,
+  version: any,
+  predecessor: any,
+  anchor: GoalVersionPredecessorAnchor,
+): Promise<void> {
+  if (!predecessor || predecessor.id !== anchor.predecessorGoalVersionId || typeof predecessor.contractDigest !== "string") {
+    throw new CloudDomainError("PRODUCT_CONTRACT_PREDECESSOR_NOT_PROVEN", "the accepted Product Contract predecessor is not authoritative", 409);
+  }
+  const reference = productContractIntentReference(parseVersionContract(version.contractPayload));
+  if (!reference) return;
+  if (!tx.engineeringIntentRevision?.findUnique || !tx.engineeringProposalDecision?.findUnique) {
+    throw new CloudDomainError("PRODUCT_CONTRACT_PROMOTION_AUTHORITY_UNAVAILABLE", "Product Contract promotion authority is not configured", 503);
+  }
+  const revision = await tx.engineeringIntentRevision.findUnique({ where: { id: reference.intentRevisionId } });
+  if (!revision || revision.intentId !== reference.intentId || revision.organizationId !== goal.organizationId || revision.workspaceId !== goal.workspaceId || revision.proposalDecisionId === null) {
+    throw new CloudDomainError("PRODUCT_CONTRACT_PROMOTION_DECISION_REQUIRED", "an authoritative proposal decision is required before Product Contract promotion", 409);
+  }
+  let intent;
+  try { intent = parseEngineeringIntent(revision.payload); } catch { throw new CloudDomainError("PRODUCT_CONTRACT_PROVENANCE_INVALID", "the Product Contract Intent revision is invalid", 409); }
+  if (intent.state !== "INTENT_READY" || intent.intentId !== reference.intentId || intent.revisionIdentity.revisionId !== reference.intentRevisionId) {
+    throw new CloudDomainError("PRODUCT_CONTRACT_PM_HUMAN_AUTHORITY_REQUIRED", "Product Contract promotion requires a PM/Human-resolved Intent revision", 409);
+  }
+  const decision = await tx.engineeringProposalDecision.findUnique({ where: { id: revision.proposalDecisionId } });
+  if (!decision || decision.intentId !== reference.intentId || decision.organizationId !== goal.organizationId || decision.workspaceId !== goal.workspaceId || decision.intentRevision !== revision.revisionNumber || decision.disposition !== "PROMOTE_REQUIRED_CHANGE" || !decision.promotionBasis) {
+    throw new CloudDomainError("PRODUCT_CONTRACT_PROMOTION_NOT_AUTHORIZED", "the proposal decision does not authorize Product Contract promotion", 409);
+  }
+  const evidenceReferences = Array.isArray(decision.evidenceReferences) ? decision.evidenceReferences.filter((value: unknown): value is string => typeof value === "string" && value.trim().length > 0) : [];
+  const result = evaluateProductContractPrecedence({
+    acceptedContractDigest: predecessor.contractDigest,
+    incomingContractDigest: version.contractDigest,
+    predecessorContractDigest: predecessor.contractDigest,
+    disposition: "PROMOTE_REQUIRED_CHANGE",
+    promotionBasis: decision.promotionBasis,
+    evidenceReferences,
+    authority: "PM_HUMAN",
+  });
+  if (!result.allowed) throw new CloudDomainError(`PRODUCT_CONTRACT_${result.reason}`, "Product Contract precedence rejected the proposed mutation", 409);
+}
+
 export async function createGoalVersion(
   prisma: PrismaClient,
   input: { goalId: string; workspaceId: string; actorUserId: string; version: number; contractPayload: unknown; contractSchemaVersion: number; status?: "DRAFT" | "ACTIVE" | "SUPERSEDED" | "ARCHIVED" },
 ) {
-  const payload = parseGoalContractPayload(input.contractPayload);
+  const payload = parseVersionContract(input.contractPayload);
+  const anchor = predecessorAnchor(payload);
   if (!Number.isInteger(input.version) || input.version < 1) throw new CloudDomainError("INVALID_GOAL_VERSION", "goal version must be a positive integer", 400);
   if (!Number.isInteger(input.contractSchemaVersion) || input.contractSchemaVersion < 1) throw new CloudDomainError("INVALID_GOAL_CONTRACT_SCHEMA", "contract schema version is invalid", 400);
   return (prisma as Db).$transaction(async (tx: any) => {
@@ -74,6 +149,7 @@ export async function createGoalVersion(
     const status = input.status ?? "DRAFT";
     parseGoalVersionStatus(status);
     if (status !== "DRAFT") throw new CloudDomainError("GOAL_VERSION_TRANSITION_REQUIRED", "new GoalVersion rows must start in DRAFT", 409);
+    if (anchor) await assertAuthoritativePredecessorAnchor(tx, goal.id, anchor);
     const created = await tx.goalVersion.create({ data: { id: randomUUID(), organizationId: goal.organizationId, workspaceId: goal.workspaceId, goalId: goal.id, version: input.version, status, contractPayload: payload, contractDigest: digest(payload, input.contractSchemaVersion), contractSchemaVersion: input.contractSchemaVersion, createdByUserId: input.actorUserId } });
     await tx.auditEvent.create({ data: { organizationId: goal.organizationId, actorUserId: input.actorUserId, action: "GOAL_VERSION_CREATED", resourceType: "GOAL_VERSION", resourceId: created.id, metadata: { goalId: goal.id, version: created.version, contractDigest: created.contractDigest, contractSchemaVersion: created.contractSchemaVersion } } });
     return created;
@@ -108,6 +184,23 @@ export async function transitionGoalVersion(
     assertGoalIsResumable(versionGoal);
     parseGoalVersionStatus(input.toStatus);
     if (!allowedTransitions[version.status as GoalVersionStatus].includes(input.toStatus)) throw new CloudDomainError("GOAL_VERSION_TRANSITION_INVALID", "GoalVersion lifecycle transition is not permitted", 409);
+    if (input.toStatus === "ACTIVE") {
+      const payload = parseVersionContract(version.contractPayload);
+      if (typeof version.contractDigest !== "string" || !/^[a-f0-9]{64}$/i.test(version.contractDigest) || !Number.isInteger(version.contractSchemaVersion) || version.contractSchemaVersion < 1 || digest(payload, version.contractSchemaVersion) !== version.contractDigest.toLowerCase()) {
+        throw new CloudDomainError("GOAL_VERSION_CONTRACT_INVALID", "the persisted GoalVersion contract digest is invalid", 409);
+      }
+      const anchor = predecessorAnchor(payload);
+      const intentReference = productContractIntentReference(payload);
+      if (intentReference && version.version > 1 && !anchor) {
+        throw new CloudDomainError("PRODUCT_CONTRACT_PREDECESSOR_REQUIRED", "a changed Product Contract must name its accepted predecessor", 409);
+      }
+      if (anchor) {
+        if (anchor.predecessorGoalVersionId === version.id) throw new CloudDomainError("GOAL_PREDECESSOR_SELF_REFERENCE", "a GoalVersion cannot anchor itself as its predecessor", 409);
+        await assertAuthoritativePredecessorAnchor(tx, version.goalId, anchor);
+        const predecessor = await tx.goalVersion.findUnique({ where: { id: anchor.predecessorGoalVersionId } });
+        if (intentReference) await assertIntentBackedProductContractPromotion(tx, versionGoal, version, predecessor, anchor);
+      }
+    }
     if (input.toStatus === "ACTIVE") {
       const active = await tx.goalVersion.findFirst({ where: { goalId: version.goalId, status: "ACTIVE", id: { not: version.id } } });
       if (active) throw new CloudDomainError("ACTIVE_GOAL_VERSION_EXISTS", "a Goal may have only one ACTIVE GoalVersion", 409);

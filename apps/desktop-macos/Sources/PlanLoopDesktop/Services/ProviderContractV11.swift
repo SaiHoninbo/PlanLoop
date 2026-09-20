@@ -78,6 +78,62 @@ enum ProviderContractV11 {
         ])
     }
 
+    /// Canonical bytes for the explicitly discriminated CURRENT worktree
+    /// observation contract.  This is intentionally a separate helper and
+    /// domain: callers that still use `engineeringWorkStatusObservationBytes`
+    /// continue to produce the byte-for-byte V1 repository-only proof.
+    ///
+    /// `deviceId` is the enrolled PlanLoop signing identity.  The worktree
+    /// `device` value is the filesystem device identity and must not be
+    /// conflated with it.
+    static func engineeringWorkStatusObservationV2Bytes(
+        organizationId: String,
+        workspaceId: String,
+        sessionId: String,
+        deviceId: String,
+        intentId: String,
+        repositoryId: String?,
+        goalId: String?,
+        goalVersionId: String?,
+        goalRepoBindingId: String?,
+        currentBranch: String?,
+        currentHead: String?,
+        currentStatusDigest: String?,
+        worktreePathDigest: String?,
+        worktreeDevice: String?,
+        worktreeInode: String?,
+        worktreeLocationRevision: Int?,
+        requestId: String,
+        nonce: String,
+        issuedAt: String,
+    ) -> Data {
+        canonicalBytes(domain: "ENGINEERING_WORK_STATUS_OBSERVATION_V2", fields: [
+            ("request_version", "2"),
+            ("proof_version", "V2"),
+            ("organization_id", organizationId),
+            ("workspace_id", workspaceId),
+            ("session_id", sessionId),
+            ("device_id", deviceId),
+            ("intent_id", intentId),
+            ("repository_id", repositoryId ?? "null"),
+            ("goal_id", goalId ?? "null"),
+            ("goal_version_id", goalVersionId ?? "null"),
+            ("goal_repo_binding_id", goalRepoBindingId ?? "null"),
+            ("current_branch", currentBranch ?? "null"),
+            ("current_head", currentHead ?? "null"),
+            ("current_status_digest", currentStatusDigest ?? "null"),
+            ("worktree_path_digest", worktreePathDigest ?? "null"),
+            ("worktree_device", worktreeDevice ?? "null"),
+            ("worktree_inode", worktreeInode ?? "null"),
+            ("worktree_location_revision", worktreeLocationRevision.map(String.init) ?? "null"),
+            ("request_id", requestId),
+            ("nonce", nonce),
+            ("issued_at", issuedAt),
+            ("http_method", "GET"),
+            ("request_path", "/v1/engineering-work-status"),
+        ])
+    }
+
     private static func appendLengthPrefixed(_ value: String, to data: inout Data) {
         let bytes = Data(value.utf8)
         data.append(Data("\(bytes.count):".utf8))

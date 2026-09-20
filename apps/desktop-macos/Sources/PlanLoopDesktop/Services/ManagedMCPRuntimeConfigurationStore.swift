@@ -105,6 +105,7 @@ struct ManagedMCPRuntimeConfiguration: Equatable, Sendable {
     let endpointIdentityURL: URL
     let mappingsURL: URL
     let approvalsURL: URL
+    let googleAccountBindingURL: URL
     let descriptorURL: URL
     let rootAlias: String
     let rootPath: String
@@ -114,12 +115,14 @@ struct ManagedMCPRuntimeConfiguration: Equatable, Sendable {
     let pluginPublicOrigin: String
     let pluginOAuthIssuer: String
     let pluginOAuthScopes: [String]
+    let capabilityPolicyV2: CapabilityPolicyV2Snapshot?
 
     init(
         endpointIdentity: String,
         endpointIdentityURL: URL,
         mappingsURL: URL,
         approvalsURL: URL,
+        googleAccountBindingURL: URL = URL(fileURLWithPath: "/private/tmp/google-account-binding.json"),
         descriptorURL: URL,
         rootAlias: String,
         rootPath: String,
@@ -129,11 +132,13 @@ struct ManagedMCPRuntimeConfiguration: Equatable, Sendable {
         pluginPublicOrigin: String,
         pluginOAuthIssuer: String,
         pluginOAuthScopes: [String],
+        capabilityPolicyV2: CapabilityPolicyV2Snapshot? = nil,
     ) {
         self.endpointIdentity = endpointIdentity
         self.endpointIdentityURL = endpointIdentityURL
         self.mappingsURL = mappingsURL
         self.approvalsURL = approvalsURL
+        self.googleAccountBindingURL = googleAccountBindingURL
         self.descriptorURL = descriptorURL
         self.rootAlias = rootAlias
         self.rootPath = rootPath
@@ -143,6 +148,7 @@ struct ManagedMCPRuntimeConfiguration: Equatable, Sendable {
         self.pluginPublicOrigin = pluginPublicOrigin
         self.pluginOAuthIssuer = pluginOAuthIssuer
         self.pluginOAuthScopes = pluginOAuthScopes
+        self.capabilityPolicyV2 = capabilityPolicyV2
     }
 }
 
@@ -186,6 +192,7 @@ protocol ManagedMCPRuntimeConfigurationStoring: AnyObject {
         authorityRevision: Int,
         repositoryBindings: [ManagedMCPRepositoryBinding],
         provider: OAuthProviderMetadata?,
+        capabilityPolicyV2: CapabilityPolicyV2Snapshot?,
         now: Date,
     ) throws -> ManagedMCPRuntimeConfiguration
 }
@@ -239,6 +246,7 @@ final class ManagedMCPRuntimeConfigurationStore: ManagedMCPRuntimeConfigurationS
         authorityRevision: Int,
         repositoryBindings: [ManagedMCPRepositoryBinding] = [],
         provider: OAuthProviderMetadata? = nil,
+        capabilityPolicyV2: CapabilityPolicyV2Snapshot? = nil,
         now: Date = Date(),
     ) throws -> ManagedMCPRuntimeConfiguration {
         guard !configuration.roots.isEmpty,
@@ -287,6 +295,9 @@ final class ManagedMCPRuntimeConfigurationStore: ManagedMCPRuntimeConfigurationS
         }
 
         let endpointIdentity = try loadOrCreateEndpointIdentity()
+        if let capabilityPolicyV2 {
+            try capabilityPolicyV2.validate(now: now)
+        }
         var mappings: [ManagedDeviceRepoMapping] = []
         var approvals: [ManagedLocalRootApproval] = []
         var canonicalPaths = Set<String>()
@@ -366,6 +377,7 @@ final class ManagedMCPRuntimeConfigurationStore: ManagedMCPRuntimeConfigurationS
             pluginPublicOrigin: pluginAuth.publicOrigin,
             pluginOAuthIssuer: pluginAuth.oauthIssuer,
             pluginOAuthScopes: pluginAuth.oauthScopes,
+            capabilityPolicyV2: capabilityPolicyV2,
             controlPlaneURL: canonicalControlPlaneURL.absoluteString,
             endpointIdentityFile: endpointIdentityURL.path,
             mappingsFile: mappingsURL.path,
@@ -380,6 +392,7 @@ final class ManagedMCPRuntimeConfigurationStore: ManagedMCPRuntimeConfigurationS
             endpointIdentityURL: endpointIdentityURL,
             mappingsURL: mappingsURL,
             approvalsURL: approvalsURL,
+            googleAccountBindingURL: googleAccountBindingURL,
             descriptorURL: descriptorURL,
             rootAlias: selected?.root.alias ?? (bindings.count == 1 ? bindings[0].root.alias : ""),
             rootPath: selected.map { URL(fileURLWithPath: $0.root.path).standardizedFileURL.resolvingSymlinksInPath().path } ?? (bindings.count == 1 ? URL(fileURLWithPath: bindings[0].root.path).standardizedFileURL.resolvingSymlinksInPath().path : ""),
@@ -389,6 +402,7 @@ final class ManagedMCPRuntimeConfigurationStore: ManagedMCPRuntimeConfigurationS
             pluginPublicOrigin: pluginAuth.publicOrigin,
             pluginOAuthIssuer: pluginAuth.oauthIssuer,
             pluginOAuthScopes: pluginAuth.oauthScopes,
+            capabilityPolicyV2: capabilityPolicyV2,
         )
     }
 
@@ -422,6 +436,7 @@ final class ManagedMCPRuntimeConfigurationStore: ManagedMCPRuntimeConfigurationS
     private var endpointIdentityURL: URL { runtimeDirectory.appendingPathComponent("endpoint-identity") }
     private var mappingsURL: URL { runtimeDirectory.appendingPathComponent("device-repo-mappings.json") }
     private var approvalsURL: URL { runtimeDirectory.appendingPathComponent("local-root-approvals.json") }
+    private var googleAccountBindingURL: URL { runtimeDirectory.appendingPathComponent("google-account-binding.json") }
     private var descriptorURL: URL { runtimeDirectory.appendingPathComponent("managed-mcp-runtime.json") }
 
     private func prepareDirectory() throws {
@@ -578,6 +593,7 @@ private struct ManagedMCPRuntimeDescriptor: Codable {
     let pluginPublicOrigin: String?
     let pluginOAuthIssuer: String?
     let pluginOAuthScopes: [String]?
+    let capabilityPolicyV2: CapabilityPolicyV2Snapshot?
     let controlPlaneURL: String
     let endpointIdentityFile: String
     let mappingsFile: String

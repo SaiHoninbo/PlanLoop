@@ -1,6 +1,6 @@
 import { createHash, createPublicKey, randomUUID, verify as verifySignature } from "node:crypto";
 import type { PrismaClient } from "@prisma/client";
-import { canonicalGoalVersionBytes, parseGoalContractPayload } from "@planloop/shared-contracts";
+import { canonicalGoalVersionBytes, parseGoalContractPayload, predecessorAnchorFromVerificationPolicy } from "@planloop/shared-contracts";
 import { CloudDomainError } from "./errors.js";
 
 type Db = PrismaClient & Record<string, any>;
@@ -152,7 +152,18 @@ function assertInput(input: GenesisAdmissionRequest): void {
   if (zeroToOne) {
     assertText(input.goalRef as string, "goalRef", 256);
     if (!input.goalContractPayload || input.goalContractSchemaVersion === undefined) fail("GENESIS_REQUEST_INVALID", "zero-to-one Genesis requires a Goal contract payload and schema version", 400);
-    try { parseGoalContractPayload(input.goalContractPayload); } catch { fail("GENESIS_REQUEST_INVALID", "goalContractPayload is invalid", 400); }
+    try {
+      const goalContractPayload = parseGoalContractPayload(input.goalContractPayload);
+      // Zero-to-one Genesis creates the first GoalVersion; an explicit
+      // predecessor anchor is therefore outside this admission's chain and
+      // must not be persisted as an unvalidated historical reference.
+      if (predecessorAnchorFromVerificationPolicy(goalContractPayload.verificationPolicy)) {
+        fail("GENESIS_PREDECESSOR_NOT_ALLOWED", "zero-to-one Genesis cannot declare a predecessor GoalVersion", 409);
+      }
+    } catch (error) {
+      if (error instanceof CloudDomainError) throw error;
+      fail("GENESIS_REQUEST_INVALID", "goalContractPayload is invalid", 400);
+    }
     if (!Number.isInteger(input.goalContractSchemaVersion) || input.goalContractSchemaVersion < 1) fail("GENESIS_REQUEST_INVALID", "goalContractSchemaVersion must be positive", 400);
     if (input.goalContractDigest !== undefined) assertDigest(input.goalContractDigest, "goalContractDigest");
     if (typeof input.deviceKeySignature !== "string" || !/^[A-Za-z0-9_-]{80,128}$/.test(input.deviceKeySignature)) fail("GENESIS_REQUEST_INVALID", "zero-to-one Genesis requires a device signature", 400);

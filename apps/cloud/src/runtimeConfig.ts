@@ -3,7 +3,9 @@ import type { PlatformBootstrapConfig } from "./platformBootstrapService.js";
 import type { BootstrapOauthConfig } from "./bootstrapOauthService.js";
 import type { ProviderBindingReconciliationConfig } from "./providerBindingReconciliationService.js";
 import type { FirstPartyHumanAuthConfig } from "./firstPartyHumanAuthService.js";
-import type { EmailOtpConfig } from "./emailOtpHumanAuthService.js";
+import type { NativeHumanAuthConfig } from "./nativeHumanAuthService.js";
+import type { PasswordAuthConfig } from "./passwordAuthService.js";
+import type { CloudflareEmailVerificationDeliveryConfig } from "./cloudflareEmailVerificationDelivery.js";
 import { canonicalProviderReconciliationMetadata, CANONICAL_PROVIDER_ORGANIZATION_SLUG } from "./providerBindingReconciliationService.js";
 import { isManagedTransportBootstrapHostname, MANAGED_TRANSPORT_BOOTSTRAP_DEFAULT_TTL_SECONDS, MANAGED_TRANSPORT_BOOTSTRAP_MAX_TTL_SECONDS } from "./managedTransportBootstrapService.js";
 import { canonicalAudience, normalizeIssuer } from "@planloop/shared-contracts";
@@ -26,6 +28,12 @@ export interface CloudRuntimeConfig {
   platformBootstrap: PlatformBootstrapConfig | null;
   providerBindingReconciliation: ProviderBindingReconciliationConfig | null;
   firstPartyHumanAuth: FirstPartyHumanAuthConfig | null;
+  nativeHumanAuth: NativeHumanAuthConfig | null;
+  passwordAuth: PasswordAuthConfig | null;
+  /** Non-secret delivery configuration; the API token is read only by the production wiring. */
+  nativeHumanAuthDelivery: Omit<CloudflareEmailVerificationDeliveryConfig, "apiToken"> | null;
+  /** Normal-user auth policy; production defaults to native PlanLoop auth. */
+  humanAuthMode: "NATIVE_ONLY" | "LEGACY_COMPAT";
   bootstrapOauth: BootstrapOauthConfig | null;
   managedTransportBootstrap: ManagedTransportBootstrapConfig | null;
 }
@@ -223,9 +231,6 @@ function loadFirstPartyHumanAuthConfig(
   if (Buffer.byteLength(signingSecret, "utf8") < 32) throw new Error("PLANLOOP_FIRST_PARTY_HUMAN_AUTH_SIGNING_SECRET_V1 must contain at least 256 bits");
   const ttlSeconds = boundedInteger(env.PLANLOOP_FIRST_PARTY_HUMAN_AUTH_TTL_SECONDS, 900, "PLANLOOP_FIRST_PARTY_HUMAN_AUTH_TTL_SECONDS");
   if (ttlSeconds > 3_600) throw new Error("PLANLOOP_FIRST_PARTY_HUMAN_AUTH_TTL_SECONDS must be at most 3600");
-  const emailOtp = env.PLANLOOP_FIRST_PARTY_HUMAN_AUTH_EMAIL_OTP_ENABLED === "true"
-    ? loadEmailOtpConfig(env)
-    : undefined;
   return {
     enabled: true,
     issuer,
@@ -235,34 +240,69 @@ function loadFirstPartyHumanAuthConfig(
     signingSecret,
     ttlSeconds,
     upstream: providerBindingReconciliation.production,
-    emailOtp,
   };
 }
 
-function loadEmailOtpConfig(env: NodeJS.ProcessEnv): EmailOtpConfig {
-  const gate = "PLANLOOP_FIRST_PARTY_HUMAN_AUTH_EMAIL_OTP_ENABLED";
-  const fromAddress = requiredEnv(env, "PLANLOOP_FIRST_PARTY_HUMAN_AUTH_EMAIL_FROM", gate).trim().toLowerCase();
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/u.test(fromAddress)) throw new Error("PLANLOOP_FIRST_PARTY_HUMAN_AUTH_EMAIL_FROM must be a valid email address");
-  const endpoint = requiredEnv(env, "PLANLOOP_FIRST_PARTY_HUMAN_AUTH_EMAIL_PROVIDER_ENDPOINT", gate);
-  let providerEndpoint: string;
-  try {
-    const url = new URL(endpoint);
-    if (url.protocol !== "https:" || url.username || url.password || url.hash) throw new Error("unsafe endpoint");
-    providerEndpoint = url.toString();
-  } catch {
-    throw new Error("PLANLOOP_FIRST_PARTY_HUMAN_AUTH_EMAIL_PROVIDER_ENDPOINT must be a safe HTTPS URL");
+function loadHumanAuthMode(env: NodeJS.ProcessEnv, nodeEnv: string): "NATIVE_ONLY" | "LEGACY_COMPAT" {
+  const configured = env.PLANLOOP_HUMAN_AUTH_MODE?.trim().toUpperCase();
+  if (!configured) return nodeEnv === "production" ? "NATIVE_ONLY" : "LEGACY_COMPAT";
+  if (configured !== "NATIVE_ONLY" && configured !== "LEGACY_COMPAT") {
+    throw new Error("PLANLOOP_HUMAN_AUTH_MODE must be NATIVE_ONLY or LEGACY_COMPAT");
   }
-  const providerToken = requiredEnv(env, "PLANLOOP_FIRST_PARTY_HUMAN_AUTH_EMAIL_PROVIDER_TOKEN", gate);
-  if (Buffer.byteLength(providerToken, "utf8") < 32) throw new Error("PLANLOOP_FIRST_PARTY_HUMAN_AUTH_EMAIL_PROVIDER_TOKEN must contain at least 256 bits");
-  const challengeTtlSeconds = boundedInteger(env.PLANLOOP_FIRST_PARTY_HUMAN_AUTH_EMAIL_CHALLENGE_TTL_SECONDS, 600, "PLANLOOP_FIRST_PARTY_HUMAN_AUTH_EMAIL_CHALLENGE_TTL_SECONDS");
-  if (challengeTtlSeconds > 900) throw new Error("PLANLOOP_FIRST_PARTY_HUMAN_AUTH_EMAIL_CHALLENGE_TTL_SECONDS exceeds 15 minutes");
-  const authorizationCodeTtlSeconds = boundedInteger(env.PLANLOOP_FIRST_PARTY_HUMAN_AUTH_EMAIL_AUTHORIZATION_CODE_TTL_SECONDS, 120, "PLANLOOP_FIRST_PARTY_HUMAN_AUTH_EMAIL_AUTHORIZATION_CODE_TTL_SECONDS");
-  if (authorizationCodeTtlSeconds > 300) throw new Error("PLANLOOP_FIRST_PARTY_HUMAN_AUTH_EMAIL_AUTHORIZATION_CODE_TTL_SECONDS exceeds 5 minutes");
-  const maxAttempts = boundedInteger(env.PLANLOOP_FIRST_PARTY_HUMAN_AUTH_EMAIL_MAX_ATTEMPTS, 5, "PLANLOOP_FIRST_PARTY_HUMAN_AUTH_EMAIL_MAX_ATTEMPTS");
-  if (maxAttempts > 10) throw new Error("PLANLOOP_FIRST_PARTY_HUMAN_AUTH_EMAIL_MAX_ATTEMPTS exceeds 10");
-  const resendCooldownSeconds = boundedInteger(env.PLANLOOP_FIRST_PARTY_HUMAN_AUTH_EMAIL_RESEND_COOLDOWN_SECONDS, 30, "PLANLOOP_FIRST_PARTY_HUMAN_AUTH_EMAIL_RESEND_COOLDOWN_SECONDS");
-  if (resendCooldownSeconds > 300) throw new Error("PLANLOOP_FIRST_PARTY_HUMAN_AUTH_EMAIL_RESEND_COOLDOWN_SECONDS exceeds 5 minutes");
-  return { enabled: true, fromAddress, providerEndpoint, providerToken, challengeTtlSeconds, authorizationCodeTtlSeconds, maxAttempts, resendCooldownSeconds };
+  return configured;
+}
+
+function loadNativeHumanAuthConfig(
+  env: NodeJS.ProcessEnv,
+  subjectHashSecret: string | null,
+): { config: NativeHumanAuthConfig; delivery: Omit<CloudflareEmailVerificationDeliveryConfig, "apiToken"> } | null {
+  if (env.PLANLOOP_NATIVE_HUMAN_AUTH_ENABLED !== "true") return null;
+  const gate = "PLANLOOP_NATIVE_HUMAN_AUTH_ENABLED";
+  const issuerValue = requiredEnv(env, "PLANLOOP_NATIVE_HUMAN_AUTH_ISSUER", gate);
+  let issuer: string;
+  try {
+    const url = new URL(issuerValue);
+    if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash) throw new Error("unsafe issuer");
+    issuer = url.toString().replace(/\/$/u, "");
+  } catch {
+    throw new Error("PLANLOOP_NATIVE_HUMAN_AUTH_ISSUER must be a safe HTTPS issuer");
+  }
+  const audience = requiredEnv(env, "PLANLOOP_NATIVE_HUMAN_AUTH_AUDIENCE", gate);
+  const organizationId = assertUuid(requiredEnv(env, "PLANLOOP_NATIVE_HUMAN_AUTH_ORGANIZATION_ID", gate), "PLANLOOP_NATIVE_HUMAN_AUTH_ORGANIZATION_ID");
+  const signingSecret = requiredEnv(env, "PLANLOOP_NATIVE_HUMAN_AUTH_SIGNING_SECRET_V1", gate);
+  if (Buffer.byteLength(signingSecret, "utf8") < 32) throw new Error("PLANLOOP_NATIVE_HUMAN_AUTH_SIGNING_SECRET_V1 must contain at least 256 bits");
+  if (!subjectHashSecret) throw new Error(`${gate} requires SUBJECT_HASH_SECRET_V1`);
+  const deliveryKind = (env.PLANLOOP_NATIVE_HUMAN_AUTH_DELIVERY ?? "CLOUDFLARE_EMAIL_SERVICE_REST_V1").trim().toUpperCase();
+  if (deliveryKind !== "CLOUDFLARE_EMAIL_SERVICE_REST_V1") throw new Error("PLANLOOP_NATIVE_HUMAN_AUTH_DELIVERY must be CLOUDFLARE_EMAIL_SERVICE_REST_V1");
+  const accountId = requiredEnv(env, "PLANLOOP_CLOUDFLARE_EMAIL_ACCOUNT_ID", gate).trim();
+  const fromAddress = requiredEnv(env, "PLANLOOP_NATIVE_HUMAN_AUTH_FROM_ADDRESS", gate).trim();
+  const apiBaseUrl = env.PLANLOOP_CLOUDFLARE_EMAIL_API_BASE_URL?.trim() || undefined;
+  const timeoutMs = boundedInteger(env.PLANLOOP_NATIVE_HUMAN_AUTH_DELIVERY_TIMEOUT_MS, 5_000, "PLANLOOP_NATIVE_HUMAN_AUTH_DELIVERY_TIMEOUT_MS");
+  if (timeoutMs > 10_000) throw new Error("PLANLOOP_NATIVE_HUMAN_AUTH_DELIVERY_TIMEOUT_MS exceeds the 10 second bound");
+  const maxResponseBytes = boundedInteger(env.PLANLOOP_NATIVE_HUMAN_AUTH_DELIVERY_MAX_RESPONSE_BYTES, 65_536, "PLANLOOP_NATIVE_HUMAN_AUTH_DELIVERY_MAX_RESPONSE_BYTES");
+  if (maxResponseBytes > 1_000_000) throw new Error("PLANLOOP_NATIVE_HUMAN_AUTH_DELIVERY_MAX_RESPONSE_BYTES exceeds its bound");
+  return {
+    config: {
+      enabled: true,
+      issuer,
+      audience,
+      organizationId,
+      subjectHashSecret,
+      signingSecret,
+    },
+    delivery: { accountId, fromAddress, ...(apiBaseUrl ? { apiBaseUrl } : {}), timeoutMs, maxResponseBytes },
+  };
+}
+
+function loadPasswordAuthConfig(env: NodeJS.ProcessEnv): PasswordAuthConfig | null {
+  if (env.PLANLOOP_PASSWORD_AUTH_ENABLED !== "true") return null;
+  const gate = "PLANLOOP_PASSWORD_AUTH_ENABLED";
+  if (env.PLANLOOP_NATIVE_HUMAN_AUTH_ENABLED !== "true") throw new Error(`${gate} requires PLANLOOP_NATIVE_HUMAN_AUTH_ENABLED=true`);
+  return {
+    enabled: true,
+    maxAttempts: boundedInteger(env.PLANLOOP_PASSWORD_AUTH_MAX_ATTEMPTS, 5, "PLANLOOP_PASSWORD_AUTH_MAX_ATTEMPTS"),
+    lockSeconds: boundedInteger(env.PLANLOOP_PASSWORD_AUTH_LOCK_SECONDS, 900, "PLANLOOP_PASSWORD_AUTH_LOCK_SECONDS"),
+  };
 }
 
 function loadBootstrapOauthConfig(env: NodeJS.ProcessEnv, platformBootstrap: PlatformBootstrapConfig | null): BootstrapOauthConfig | null {
@@ -351,6 +391,8 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): CloudRu
   const platformBootstrap = loadPlatformBootstrapConfig(env);
   const providerBindingReconciliation = loadProviderBindingReconciliationConfig(env);
   const firstPartyHumanAuth = loadFirstPartyHumanAuthConfig(env, providerBindingReconciliation);
+  const nativeHumanAuth = loadNativeHumanAuthConfig(env, subjectHashSecret);
+  const passwordAuth = loadPasswordAuthConfig(env);
   return {
     nodeEnv,
     databaseUrl,
@@ -366,6 +408,10 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): CloudRu
     platformBootstrap,
     providerBindingReconciliation,
     firstPartyHumanAuth,
+    nativeHumanAuth: nativeHumanAuth?.config ?? null,
+    passwordAuth,
+    nativeHumanAuthDelivery: nativeHumanAuth?.delivery ?? null,
+    humanAuthMode: loadHumanAuthMode(env, nodeEnv),
     bootstrapOauth: loadBootstrapOauthConfig(env, platformBootstrap),
     managedTransportBootstrap: loadManagedTransportBootstrapConfig(env),
   };

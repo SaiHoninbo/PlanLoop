@@ -37,12 +37,46 @@ export interface FileReadRecord {
   content: string;
   byte_length: number;
   returned_byte_length: number;
+  /** SHA-256 of the complete bytes read from the source file. */
+  full_source_content_digest?: string | null;
+  digest_basis?: "COMPLETE_SOURCE_BYTES" | "UNAVAILABLE";
+  /** SHA-256 of the exact returned projection, never the full source digest. */
+  returned_projection_digest?: string | null;
+  observed_at?: string;
+  observation_id?: string | null;
+  head_anchor?: string | null;
+  status_digest?: string | null;
+  worktree_identity?: {
+    status: "PROVEN" | "PARTIAL" | "NOT_PROVEN";
+    path_digest: string | null;
+    device: string | null;
+    inode: string | null;
+  };
   range: {
     requested_start_line: number | null;
     requested_max_lines: number | null;
     returned_start_line: number | null;
     returned_end_line: number | null;
   } | null;
+  returned_range?: {
+    requested_start_line: number | null;
+    requested_max_lines: number | null;
+    returned_start_line: number | null;
+    returned_end_line: number | null;
+  } | null;
+  read_observation?: {
+    observed_at: string;
+    observation_id: string | null;
+    observation_coherence: "COHERENT" | "PARTIAL" | "NOT_PROVEN";
+    head_anchor: string | null;
+    status_digest: string | null;
+    worktree_identity: {
+      status: "PROVEN" | "PARTIAL" | "NOT_PROVEN";
+      path_digest: string | null;
+      device: string | null;
+      inode: string | null;
+    };
+  };
 }
 
 export interface SearchMatchRecord {
@@ -50,10 +84,19 @@ export interface SearchMatchRecord {
   line: number;
   column: number;
   preview: string;
+  /** Content-sensitive identity captured at search time. */
+  content_digest?: string | null;
+  digest_basis?: "COMPLETE_SOURCE_BYTES" | "UNAVAILABLE";
+  observed_at?: string;
 }
 
 export interface SearchResultRecord {
   query: string;
   matches: SearchMatchRecord[];
   total_matches: number;
+  scope_complete?: boolean;
+  scope_content_identity?: "PROVEN" | "PARTIAL" | "NOT_PROVEN";
+  /** Complete source digest when the searched scope is one file. */
+  scope_content_digest?: string | null;
+  observed_at?: string | null;
 }

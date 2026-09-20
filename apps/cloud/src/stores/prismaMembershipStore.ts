@@ -64,6 +64,7 @@ export interface SubjectHashRehashTargetBinding extends SubjectHashRehashTargetP
 }
 
 const AUTHORITY_ROLES = ["workspace_owner", "workspace_admin"] as const;
+const PLANLOOP_NATIVE_HUMAN_PROVIDER_ID = "planloop-native-human";
 
 class RecoveryNotAppliedError extends Error {}
 
@@ -85,6 +86,30 @@ function isDigest(value: string): boolean {
   return /^[0-9a-f]{64}$/i.test(value);
 }
 
+function isUuid(value: unknown): value is string {
+  return typeof value === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu.test(value);
+}
+
+/**
+ * Native bearers are already signature-validated by nativeHumanAuthService,
+ * but this resolver repeats the structural checks before bypassing the
+ * legacy subject-hash compatibility path. This makes User + Membership the
+ * exact durable authority for native identity.
+ */
+function nativePrincipalClaims(identity: ValidatedCloudIdentity): { userId: string; membershipId: string } | null {
+  const userId = identity.claims.pl_user;
+  const membershipId = identity.claims.pl_membership;
+  if (
+    identity.providerBindingId !== PLANLOOP_NATIVE_HUMAN_PROVIDER_ID
+    || identity.claims.pl_identity_authority !== "PLANLOOP_NATIVE"
+    || identity.claims.pl_org !== identity.organizationId
+    || !isUuid(userId)
+    || !isUuid(membershipId)
+    || identity.subject !== `planloop-native-user:${userId}`
+  ) return null;
+  return { userId, membershipId };
+}
+
 export class PrismaMembershipStore implements OwnerSubjectRebindPersistence, OwnerSubjectReadbackPersistence {
   constructor(
     private readonly prisma: PrismaClient,
@@ -94,6 +119,22 @@ export class PrismaMembershipStore implements OwnerSubjectRebindPersistence, Own
   ) {}
 
   async resolveMembership(identity: ValidatedCloudIdentity, workspaceId: string): Promise<MembershipResolution> {
+    const native = nativePrincipalClaims(identity);
+    if (native) {
+      const membership = await (this.prisma as any).membership.findFirst({
+        where: {
+          id: native.membershipId,
+          userId: native.userId,
+          workspaceId,
+          status: MembershipStatus.ACTIVE,
+          user: { active: true },
+          workspace: { active: true, organizationId: identity.organizationId, organization: { active: true } },
+        },
+        select: { id: true, role: true, userId: true },
+      });
+      if (!membership) return { membershipActive: false, role: "", membershipId: null, userId: native.userId };
+      return { membershipActive: true, role: membership.role, membershipId: membership.id, userId: membership.userId };
+    }
     const subjectHashIssuer = identity.subjectHashIssuer ?? identity.normalizedIssuer;
     const subjectHashSubject = identity.subjectHashSubject ?? identity.subject;
     const currentHash = deriveSubjectHash(subjectHashIssuer, subjectHashSubject, this.subjectHashSecret);
