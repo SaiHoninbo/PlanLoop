@@ -9,6 +9,7 @@ import {
   type IsolatedWorkspaceProvider,
   type JsonRpcMessage,
 } from "../src/index.js";
+import { createAuthoritySatisfactionRecord, type ContinuationLane } from "../src/continuationEngine.js";
 
 function ownerInput() {
   const context = {
@@ -91,4 +92,69 @@ test("construction requires explicit trusted runtime and owner channels", () => 
       && error.name === "ManagedCompanionRuntimeEntrypointError"
       && (error as Error & { code?: string }).code === "OWNER_CHANNELS_REQUIRED",
   );
+});
+
+test("the production Companion owner drives multiple READY turns through runUntilStop", async () => {
+  const { input } = ownerInput();
+  const executed: string[] = [];
+  const authority = createAuthoritySatisfactionRecord({
+    recordId: "continuation-authority-1",
+    goalId: "goal-companion-entrypoint-v1",
+    workspaceId: "workspace-companion-entrypoint-v1",
+    repositoryId: "repository-companion-entrypoint-v1",
+    approvedScope: ["runtimes/codex-companion"],
+    allowedCapabilities: ["LOCAL_REPO_READONLY", "TEST_BUILD"],
+    authorityRevision: 5,
+    approvedBy: "human-1",
+    approvalEvidenceRef: "approval-1",
+    approvedAt: "2098-01-01T00:00:00.000Z",
+    validUntil: "2099-01-02T00:00:00.000Z",
+    executionContextId: "context-companion-entrypoint-v1",
+  });
+  const first: ContinuationLane = {
+    laneId: "continuation-first",
+    mode: "READONLY",
+    status: "READY",
+    dependencies: [],
+    scope: ["runtimes/codex-companion"],
+    requiredCapabilities: ["LOCAL_REPO_READONLY"],
+  };
+  const second: ContinuationLane = {
+    laneId: "continuation-second",
+    mode: "READONLY",
+    status: "READY",
+    dependencies: [first.laneId],
+    scope: ["runtimes/codex-companion"],
+    requiredCapabilities: ["LOCAL_REPO_READONLY"],
+  };
+  const companion = createManagedCompanionRuntime({
+    ...input,
+    continuation: {
+      input: {
+        authority,
+        request: {
+          goalId: authority.goalId,
+          workspaceId: authority.workspaceId,
+          repositoryId: authority.repositoryId,
+          scope: authority.approvedScope,
+          capabilities: authority.allowedCapabilities,
+          authorityRevision: authority.authorityRevision,
+        },
+        lanes: [first, second],
+        criteria: [{ criterionId: "continuation-criterion", status: "PENDING", required: true }],
+        operation: "TEST",
+      },
+      runner: async lane => {
+        executed.push(lane.laneId);
+        return { laneId: lane.laneId, status: "PASS" };
+      },
+      now: () => new Date("2099-01-01T00:01:00.000Z"),
+    },
+  });
+
+  assert.equal(typeof companion.continueUntilStop, "function");
+  const result = await companion.continueUntilStop!();
+  assert.equal(result.turns, 2);
+  assert.deepEqual(executed, [first.laneId, second.laneId]);
+  assert.equal(result.after.outcome, "WAIT_FOR_DEPENDENCY");
 });

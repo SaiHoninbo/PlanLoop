@@ -39,6 +39,7 @@ export async function runCompanionProcess(input: CompanionProcessOwnerInput): Pr
     output: input.output,
     localCapabilities: input.localCapabilities,
     executeDirective: input.executeDirective,
+    continueUntilStop: runtime.continueUntilStop,
     now: input.now,
     onProtocolError: input.onProtocolError,
   });

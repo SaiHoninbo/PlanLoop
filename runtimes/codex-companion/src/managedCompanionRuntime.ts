@@ -7,6 +7,30 @@ import type { ManagedCodexExecutionIngress } from "./managedExecutionIngress.js"
 import type {
   AuthenticatedTrustedOperatorRuntimeComposition,
 } from "./authenticatedTrustedOperatorRuntimeComposition.js";
+import {
+  ContinuationCoordinator,
+  type ContinuationCoordinatorInput,
+  type ContinuationRunResult,
+  type FileContinuationCheckpointStore,
+  type FileMaterialAuthorizationStore,
+  type LaneRunResult,
+  type ContinuationLane,
+} from "./continuationEngine.js";
+
+/**
+ * Owner-supplied continuation wiring for the real Companion execution path.
+ * The owner remains responsible for authoritative Goal/authority readback and
+ * for the lane runner; Companion only drives the existing coordinator until a
+ * terminal outcome or a genuine material boundary is reached.
+ */
+export interface ManagedCompanionContinuationInput {
+  readonly input: ContinuationCoordinatorInput;
+  readonly runner: (lane: ContinuationLane) => Promise<LaneRunResult>;
+  readonly checkpointStore?: FileContinuationCheckpointStore;
+  readonly materialAuthorizationStore?: FileMaterialAuthorizationStore;
+  readonly now?: () => Date;
+  readonly maxTurns?: number;
+}
 
 /**
  * Owner-supplied construction input for the Desktop-managed Companion.
@@ -20,6 +44,8 @@ import type {
 export interface ManagedCompanionRuntimeInput extends LiveManagedCodexExecutionIngressOptions {
   /** Trusted execution must be explicitly enabled by the lifecycle owner. */
   readonly trustedOperatorRuntimeEnabled: true;
+  /** Optional owner-bound continuation path; omitted means no closeout execution is exposed. */
+  readonly continuation?: ManagedCompanionContinuationInput;
 }
 
 export interface ManagedCompanionRuntime {
@@ -29,6 +55,8 @@ export interface ManagedCompanionRuntime {
   readonly execute: AuthenticatedTrustedOperatorRuntimeComposition["execute"];
   /** Existing crash-recovery path; no redispatch occurs before journal reconciliation. */
   readonly recoverPending: AuthenticatedTrustedOperatorRuntimeComposition["recoverPending"];
+  /** Existing continuation engine driven through the product execution owner. */
+  readonly continueUntilStop?: () => Promise<ContinuationRunResult>;
 }
 
 export class ManagedCompanionRuntimeEntrypointError extends Error {
@@ -72,9 +100,22 @@ export function createManagedCompanionRuntime(
     );
   }
 
+  const continuation = input.continuation
+    ? new ContinuationCoordinator(input.continuation.checkpointStore, input.continuation.materialAuthorizationStore)
+    : null;
+  const continueUntilStop = input.continuation && continuation
+    ? async (): Promise<ContinuationRunResult> => continuation.runUntilStop(
+      input.continuation!.input,
+      input.continuation!.runner,
+      input.continuation!.now?.() ?? new Date(),
+      input.continuation!.maxTurns ?? 32,
+    )
+    : undefined;
+
   return Object.freeze({
     ingress: live.ingress,
     execute: trustedOperatorRuntime.execute,
     recoverPending: trustedOperatorRuntime.recoverPending,
+    ...(continueUntilStop ? { continueUntilStop } : {}),
   });
 }

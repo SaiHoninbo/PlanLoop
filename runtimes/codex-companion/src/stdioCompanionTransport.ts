@@ -18,6 +18,7 @@ import {
   type WriterLease,
 } from "@planloop/shared-contracts";
 import type { ManagedCompanionRuntime } from "./managedCompanionRuntime.js";
+import type { ContinuationOutcome, ContinuationRunResult } from "./continuationEngine.js";
 
 /**
  * The transport-side identity is a readback supplied by the Desktop/Cloud
@@ -64,6 +65,8 @@ export interface CompanionStdioSessionOptions {
   readonly output: Writable;
   /** Optional owner callback. Without it, directives fail closed and do not execute. */
   readonly executeDirective?: CompanionDirectiveExecutor;
+  /** Existing owner-bound continuation coordinator; no PM round trip is used for READY work. */
+  readonly continueUntilStop?: () => Promise<ContinuationRunResult>;
   readonly localCapabilities?: CapabilityHello;
   readonly now?: () => number;
   readonly onProtocolError?: (error: Error) => void;
@@ -184,6 +187,55 @@ function eventFor(
   };
 }
 
+function continuationOutcome(result: ContinuationRunResult): CompanionDirectiveExecutionOutcome {
+  const outcome: ContinuationOutcome = result.after.outcome;
+  const summary = `Continuation ${outcome} after ${result.turns} turn${result.turns === 1 ? "" : "s"}.`;
+  switch (outcome) {
+    case "CLOSE_GOAL":
+      return { eventType: "COMPLETED", status: "SUCCEEDED", summary };
+    case "HUMAN_MATERIAL_GATE":
+      return {
+        eventType: "FAILED",
+        status: "PAUSED",
+        summary,
+        safeError: safeError("MATERIAL_GATE_REQUIRED", "A material approval is required to continue.", false),
+      };
+    case "WAIT_FOR_DEPENDENCY":
+    case "BLOCK_LANE_ONLY":
+      return {
+        eventType: "PROGRESS",
+        status: "PAUSED",
+        summary,
+        safeError: safeError("EXTERNAL_DEPENDENCY", "Continuation is waiting for an external dependency.", true),
+      };
+    case "FAIL_CLOSED":
+      return {
+        eventType: "FAILED",
+        status: "FAILED",
+        summary,
+        safeError: safeError("INTERNAL_RETRYABLE", "Continuation failed closed and requires reconciliation.", false),
+      };
+    case "CONTINUE_READY_LANES":
+    case "AUTO_REPAIR":
+    case "RUN_VERIFIER":
+      return {
+        eventType: "PROGRESS",
+        status: "PAUSED",
+        summary,
+        safeError: safeError("INTERNAL_RETRYABLE", "Continuation reached its bounded turn limit.", true),
+      };
+    case "CLOSE_LANE":
+    case "DISCOVER_SUCCESSOR":
+    case "ADMIT_SUCCESSOR":
+      return {
+        eventType: "PROGRESS",
+        status: "PAUSED",
+        summary,
+        safeError: safeError("EXTERNAL_DEPENDENCY", "Continuation requires the next owner-controlled phase.", true),
+      };
+  }
+}
+
 /**
  * Strict newline-delimited transport for the existing bridge envelopes.
  * There is intentionally no request/response protocol here: authority and
@@ -196,6 +248,7 @@ export function createCompanionStdioSession(options: CompanionStdioSessionOption
   }
   const authority = validateAuthority(options.authority);
   const now = options.now ?? (() => Date.now());
+  const continueUntilStop = options.continueUntilStop ?? options.runtime.continueUntilStop;
   const peerFeatures = { value: null as CapabilityHello | null };
   const leaseState = { value: null as WriterLease | null };
   const bindingState = { value: null as ThreadBinding | null };
@@ -267,6 +320,15 @@ export function createCompanionStdioSession(options: CompanionStdioSessionOption
       if (!peerFeatures.value || !negotiation) throw new Error("COMPANION_BRIDGE_CAPABILITY_NEGOTIATION_REQUIRED: capability hello must precede execution");
       const missing = request.requiredCapabilities.filter(feature => !negotiation?.acceptedFeatures.includes(feature));
       if (missing.length > 0) throw new Error(`COMPANION_BRIDGE_CAPABILITY_UNSUPPORTED: ${missing.join(",")}`);
+      if (request.directive === "CONTINUE_CLOSEOUT") {
+        if (!continueUntilStop) {
+          emitFailure(request, lease, safeError("INTERNAL_RETRYABLE", "Continuation owner is not bound.", true));
+          return;
+        }
+        const result = await continueUntilStop();
+        write(eventFor(request, lease, continuationOutcome(result), sequence++, now()));
+        return;
+      }
       const executor = options.executeDirective;
       if (!executor) {
         emitFailure(request, lease, safeError("UNAUTHORIZED_SCOPE", "Companion execution handler is not authorized", false));

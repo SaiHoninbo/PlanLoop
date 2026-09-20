@@ -7,6 +7,7 @@ import {
   runCompanionProcess,
   type ManagedCompanionRuntime,
 } from "../src/index.js";
+import type { ContinuationRunResult } from "../src/continuationEngine.js";
 import { parseCapabilityHello } from "@planloop/shared-contracts";
 
 const issuedAt = "2099-01-01T00:00:00.000Z";
@@ -76,11 +77,12 @@ const directive = {
   parameters: { testName: "stdio" },
 } as const;
 
-function runtime(): ManagedCompanionRuntime {
+function runtime(overrides: Partial<ManagedCompanionRuntime> = {}): ManagedCompanionRuntime {
   return {
     ingress: {} as ManagedCompanionRuntime["ingress"],
     execute: async () => { throw new Error("must not execute during transport construction"); },
     recoverPending: async () => null,
+    ...overrides,
   };
 }
 
@@ -151,6 +153,31 @@ test("owner executor receives the already-constructed runtime only after all bri
   await value.handleLine(JSON.stringify(directive));
   assert.equal(calls, 1);
   assert.equal(errors.length, 0);
+});
+
+test("CONTINUE_CLOSEOUT invokes the owner-bound runUntilStop path without an intermediate PM return", async () => {
+  const output = new PassThrough();
+  const chunks: Buffer[] = [];
+  output.on("data", chunk => chunks.push(Buffer.from(chunk)));
+  let calls = 0;
+  const result = {
+    turns: 2,
+    after: { outcome: "HUMAN_MATERIAL_GATE" },
+  } as unknown as ContinuationRunResult;
+  const { value, errors } = session(output, {
+    runtime: runtime({ continueUntilStop: async () => { calls += 1; return result; } }),
+  });
+  const closeout = { ...directive, directive: "CONTINUE_CLOSEOUT" as const };
+  await value.handleLine(JSON.stringify(capabilities));
+  await value.handleLine(JSON.stringify(lease));
+  await value.handleLine(JSON.stringify(closeout));
+  assert.equal(errors.length, 0);
+  assert.equal(calls, 1);
+  const event = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  assert.equal(event.eventType, "FAILED");
+  assert.equal(event.status, "PAUSED");
+  assert.equal(event.safeError.code, "MATERIAL_GATE_REQUIRED");
+  assert.match(event.summary, /2 turns/);
 });
 
 test("Desktop-owned process entrypoint constructs once and does not execute on startup", async () => {
