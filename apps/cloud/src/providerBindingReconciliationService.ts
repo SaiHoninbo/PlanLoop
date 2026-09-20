@@ -410,6 +410,22 @@ export async function executeProviderBindingReconciliation(
   });
 }
 
+/**
+ * Reuse the configured reconciliation trust root for a second bounded
+ * control-plane operation without touching provider rows.  The native
+ * principal activation lane still supplies its own fixed target and audit
+ * contract; this helper only checks the already-approved operator-key factor.
+ */
+export function assertProviderReconciliationOperatorKey(
+  config: ProviderBindingReconciliationConfig,
+  operatorKey: string,
+): void {
+  assertProviderBindingReconciliationConfig(config);
+  if (!operatorKey || !matchesDigest(operatorKey, config.operatorKeySha256)) {
+    throw new CloudDomainError("OPERATOR_KEY_INVALID", "provider reconciliation operator key is not authorized", 403);
+  }
+}
+
 export class PrismaProviderBindingReconciliationStore implements ProviderBindingReconciliationPersistence {
   constructor(private readonly prisma: PrismaClient) {}
 

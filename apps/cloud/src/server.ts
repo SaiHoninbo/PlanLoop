@@ -33,7 +33,9 @@ import { PrismaSubjectHashRehashActorAuthority, PrismaSubjectHashRehashClaimAuth
 import { PrismaWriterLeaseCustodyStore } from "./writerLeaseRecoveryService.js";
 import type { FirstPartyHumanAuthRuntime } from "./firstPartyHumanAuthService.js";
 import type { NativeHumanAuthRuntime } from "./nativeHumanAuthService.js";
+import type { NativeAccountActivationRuntime } from "./nativeAccountActivationService.js";
 import { PrismaNativeHumanAuthIdentityStore, PrismaNativeHumanAuthStore } from "./stores/prismaNativeHumanAuthStore.js";
+import { PrismaNativeAccountActivationStore } from "./stores/prismaNativeAccountActivationStore.js";
 import { PrismaPasswordCredentialStore } from "./stores/prismaPasswordCredentialStore.js";
 import { CloudflareEmailVerificationDelivery } from "./cloudflareEmailVerificationDelivery.js";
 import { createFreshSessionDiscoveryResolvers } from "./freshSessionWorkContextDiscoveryService.js";
@@ -71,12 +73,20 @@ export interface ProductionServerOptions {
   onDeviceRevokedTransport?: (input: DeviceRevokedTransportInput) => Promise<void>;
   /** Optional native human-auth runtime supplied by an authorized deployment owner. */
   nativeHumanAuth?: NativeHumanAuthRuntime;
+  /** Optional bounded Gate-1 activation runtime supplied by a controlled staging owner. */
+  nativeAccountActivation?: NativeAccountActivationRuntime;
 }
 
 export interface ManagedTransportProductionWiring {
   provider: ManagedTransportBootstrapProvider;
   replayStore: ManagedTransportBootstrapReplayStore;
   onDeviceRevokedTransport: (input: DeviceRevokedTransportInput) => Promise<void>;
+}
+
+function nativeActivationStagingEnabled(env: NodeJS.ProcessEnv): boolean {
+  return env.NODE_ENV?.trim().toLowerCase() !== "production"
+    && env.PLANLOOP_ENVIRONMENT?.trim().toLowerCase() === "staging"
+    && env.PLANLOOP_NATIVE_ACTIVATION_STAGING_ONLY === "true";
 }
 
 export function createNativeHumanAuthProductionWiring(
@@ -206,6 +216,16 @@ export async function createProductionServer(
     ?? (config.nativeHumanAuth && config.nativeHumanAuthDelivery
       ? createNativeHumanAuthProductionWiring(config.nativeHumanAuth, config.nativeHumanAuthDelivery, env, prisma, config.passwordAuth)
       : undefined);
+  const activationStagingEnabled = nativeActivationStagingEnabled(env);
+  if (options.nativeAccountActivation && !activationStagingEnabled) {
+    throw new Error("native account activation is restricted to an explicitly marked staging environment");
+  }
+  const nativeAccountActivation: NativeAccountActivationRuntime | undefined = activationStagingEnabled
+    ? options.nativeAccountActivation
+      ?? (config.providerBindingReconciliation
+        ? { config: config.providerBindingReconciliation, persistence: new PrismaNativeAccountActivationStore(prisma) }
+        : undefined)
+    : undefined;
   const bootstrapOauth: BootstrapOauthRuntime | undefined = config.bootstrapOauth && platformBootstrap ? { config: config.bootstrapOauth, prisma, platformBootstrap } : undefined;
   // Runtime configuration describes the public transport contract while the
   // executable entrypoint owns construction of the provider and durable
@@ -304,7 +324,15 @@ export async function createProductionServer(
   app.addHook("onClose", async () => {
     await prisma.$disconnect();
   });
-  return { app, prisma, subjectHashProduction, managedTransportBootstrap };
+  return {
+    app,
+    prisma,
+    subjectHashProduction,
+    managedTransportBootstrap,
+    nativeAccountActivation,
+    providerBindingReconciliation,
+    providerBindingReconciliationOperator,
+  };
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
