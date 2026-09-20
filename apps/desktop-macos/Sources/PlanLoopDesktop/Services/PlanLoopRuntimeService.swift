@@ -234,22 +234,57 @@ final class PlanLoopRuntimeService: ObservableObject {
     ) -> Bool {
         guard companionProcess.isRunning == false,
               locator.missingCompanionResources().isEmpty,
-              let executableURL = locator.companionEntrypointURL else {
+              let nodeURL = locator.nodeURL,
+              let entrypointURL = locator.companionEntrypointURL,
+              let runtimeDirectory = locator.runtimeDirectory else {
             return false
         }
         do {
             try companionProcess.start(
-                executableURL: executableURL,
-                currentDirectoryURL: currentDirectoryURL,
+                // Companion is an ES-module JavaScript artifact. Launch it
+                // through the bundled Node runtime; executing the .js file as
+                // a native binary would fail before the bridge can remain
+                // construction-only and fail closed.
+                executableURL: nodeURL,
+                arguments: [entrypointURL.path],
+                currentDirectoryURL: currentDirectoryURL ?? runtimeDirectory,
                 onMessage: onMessage,
                 onErrorOutput: onErrorOutput,
                 onExit: onExit,
             )
+            // Complete the existing bridge-family capability handshake. This
+            // is only a versioned, secret-free hello; no authority, lease,
+            // grant, or execution is created by startup.
+            try companionProcess.writeEnvelope(Self.companionControlPlaneHello())
             return true
         } catch {
+            companionProcess.stop()
             fail("Companion 啟動失敗：\(error.localizedDescription)")
             return false
         }
+    }
+
+    private static func companionControlPlaneHello(now: Date = Date()) -> [String: Any] {
+        let formatter = ISO8601DateFormatter()
+        let issuedAt = formatter.string(from: now)
+        let expiresAt = formatter.string(from: now.addingTimeInterval(300))
+        return [
+            "contractVersion": 1,
+            "messageType": "capability.hello",
+            "nodeId": "planloop-desktop-control-plane",
+            "role": "PLANLOOP_CONTROL_PLANE",
+            "supportedVersions": [1],
+            "features": [
+                "directive.execute",
+                "event.sequence",
+                "evidence.collection",
+                "lease.fencing",
+                "thread.resume",
+            ],
+            "requiredFeatures": [],
+            "issuedAt": issuedAt,
+            "expiresAt": expiresAt,
+        ]
     }
 
     private func beginReadinessChecks(port: Int) {

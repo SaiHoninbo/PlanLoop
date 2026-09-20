@@ -2,10 +2,12 @@ import assert from "node:assert/strict";
 import { PassThrough } from "node:stream";
 import test from "node:test";
 import {
+  companionProcessCapabilityHello,
   createCompanionStdioSession,
   runCompanionProcess,
   type ManagedCompanionRuntime,
 } from "../src/index.js";
+import { parseCapabilityHello } from "@planloop/shared-contracts";
 
 const issuedAt = "2099-01-01T00:00:00.000Z";
 const expiresAt = "2099-01-01T00:10:00.000Z";
@@ -177,4 +179,12 @@ test("Desktop-owned process entrypoint constructs once and does not execute on s
   assert.equal(constructions, 1);
   assert.equal(executions, 0);
   assert.equal(chunks.length, 0);
+});
+
+test("construction-only child advertises the strict bridge capability without authority", () => {
+  const hello = parseCapabilityHello(companionProcessCapabilityHello(Date.parse("2099-01-01T00:00:00.000Z")));
+  assert.equal(hello.role, "EXECUTION_COMPANION");
+  assert.deepEqual(hello.supportedVersions, [1]);
+  assert.ok(hello.features.includes("lease.fencing"));
+  assert.equal(hello.requiredFeatures.length, 0);
 });

@@ -872,6 +872,28 @@ final class DesktopStore: ObservableObject {
                 readbackTraceURL: chatGPTReadbackIngress.evidenceStore.fileURL,
                 onReady: { [weak self] in
                     guard let self else { return }
+                    // The Companion is a sibling execution child, not part of
+                    // the 8888 authority surface. Starting it here proves the
+                    // real Desktop lifecycle callsite while the child remains
+                    // construction-only until a complete Cloud owner binding
+                    // and explicit directive arrive.
+                    guard self.runtimeService.startCompanion(
+                        onMessage: { [weak self] data in
+                            guard let self,
+                                  let value = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                                  value["messageType"] as? String == "capability.hello" else { return }
+                            self.notice = "Companion bridge 已啟動，等待 Cloud execution authority。"
+                        },
+                        onErrorOutput: { [weak self] _ in
+                            // Do not project child stderr into UI or persisted
+                            // state; the bridge owns bounded, secret-free
+                            // diagnostics and the lifecycle remains closed.
+                            self?.notice = "Companion bridge 保持 fail closed；等待有效 Cloud authority。"
+                        },
+                    ) else {
+                        self.notice = "Companion artifact 尚未可用；8888 維持獨立，execution 保持 fail closed。"
+                        return
+                    }
                     self.tunnelService.start(configuration: self.configuration)
                 },
                 onExit: { [weak self] in
