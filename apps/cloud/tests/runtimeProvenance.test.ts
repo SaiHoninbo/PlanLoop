@@ -3,6 +3,7 @@ import {
   canonicalDatabaseConnectionIdentity,
   computeDatabaseBindingFingerprint,
   computeDatabaseObservationFingerprint,
+  computeDeploymentIdentityDigest,
   createRuntimeProvenanceReader,
   normalizeSourceRevision,
   resolvePlatformSourceRevision,
@@ -49,6 +50,16 @@ describe("runtime provenance projection", () => {
     expect(computeDatabaseObservationFingerprint(1.5, identity)).toBeNull();
     expect(computeDatabaseObservationFingerprint("18446744073709551616", identity)).toBeNull();
     expect(computeDatabaseObservationFingerprint("123456789", null)).toBeNull();
+  });
+
+  it("computes a deterministic deployment identity only from valid immutable inputs", () => {
+    const first = computeDeploymentIdentityDigest(revision, "production");
+    expect(first).toMatch(/^sha256:[a-f0-9]{64}$/);
+    expect(computeDeploymentIdentityDigest(revision, "production")).toBe(first);
+    expect(computeDeploymentIdentityDigest(revision, "staging")).not.toBe(first);
+    expect(computeDeploymentIdentityDigest(null, "production")).toBeNull();
+    expect(computeDeploymentIdentityDigest(revision, null)).toBeNull();
+    expect(computeDeploymentIdentityDigest("not-a-commit", "production")).toBeNull();
   });
 
   it("projects a proven source/database composition without exposing credentials", async () => {
