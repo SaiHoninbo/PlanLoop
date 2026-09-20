@@ -23,6 +23,33 @@ const authority = {
   epoch: 2,
   fencingToken: 3,
 };
+const ownerBinding = {
+  contractVersion: 1,
+  messageType: "owner.binding",
+  bindingId: "owner-binding-1",
+  ownerRole: "DESKTOP_AUTHENTICATED_CLOUD_OWNER",
+  organizationId: "organization-1",
+  workspaceId: "workspace-1",
+  sessionId: "session-1",
+  deviceId: "device-1",
+  repositoryId: "repository-1",
+  goalId: "goal-1",
+  goalVersionId: authority.goalVersionId,
+  goalRepoBindingId: authority.repositoryBindingId,
+  expectedHead: head,
+  authorityRevision: authority.authorityRevision,
+  writerLeaseId: authority.leaseId,
+  writerEpoch: authority.epoch,
+  writerFencingToken: authority.fencingToken,
+  capabilityReferences: {
+    workContextReader: "cloud.work-context.reader",
+    writerAdmission: "cloud.writer.admission",
+    runtimeChannels: "cloud.trusted-runtime.channels",
+    materialAuthorization: "cloud.material-authorization",
+  },
+  issuedAt,
+  expiresAt,
+} as const;
 const capabilities = {
   contractVersion: 1,
   messageType: "capability.hello",
@@ -192,6 +219,7 @@ test("Desktop-owned process entrypoint constructs once and does not execute on s
       constructions += 1;
       return runtime();
     },
+    ownerBinding,
     authority,
     input,
     output,
@@ -206,6 +234,23 @@ test("Desktop-owned process entrypoint constructs once and does not execute on s
   assert.equal(constructions, 1);
   assert.equal(executions, 0);
   assert.equal(chunks.length, 0);
+});
+
+test("Desktop-owned process rejects an owner binding that drifts from the exact Cloud authority", async () => {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  await assert.rejects(
+    () => runCompanionProcess({
+      createRuntime: () => runtime(),
+      ownerBinding: { ...ownerBinding, goalVersionId: "other-goal-version" },
+      authority,
+      input,
+      output,
+      now: () => Date.parse("2099-01-01T00:01:00.000Z"),
+    }),
+    /OWNER_BINDING_MISMATCH/,
+  );
+  input.end();
 });
 
 test("construction-only child advertises the strict bridge capability without authority", () => {

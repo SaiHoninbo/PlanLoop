@@ -4,6 +4,7 @@ import {
   computePayloadDigest,
   negotiateCapabilities,
   parseCapabilityHello,
+  parseCompanionOwnerBinding,
   parseDirectiveRequest,
   parseEvidenceEnvelope,
   parseExecutionEvent,
@@ -73,6 +74,41 @@ function lease() {
 }
 
 describe("execution companion bridge contracts", () => {
+  it("parses a token-free Desktop owner binding and rejects drift or unknown capability references", () => {
+    const binding = {
+      contractVersion: 1,
+      messageType: "owner.binding",
+      bindingId: "owner-binding-1",
+      ownerRole: "DESKTOP_AUTHENTICATED_CLOUD_OWNER",
+      organizationId: "organization-1",
+      workspaceId: "workspace-1",
+      sessionId: "session-1",
+      deviceId: "device-1",
+      repositoryId: "repository-1",
+      goalId: "goal-1",
+      goalVersionId: "goal-version-1",
+      goalRepoBindingId: "repo-binding-1",
+      expectedHead: head,
+      authorityRevision: 1,
+      writerLeaseId: "lease-1",
+      writerEpoch: 1,
+      writerFencingToken: 1,
+      capabilityReferences: {
+        workContextReader: "cloud.work-context.reader",
+        writerAdmission: "cloud.writer.admission",
+        runtimeChannels: "cloud.trusted-runtime.channels",
+        materialAuthorization: "cloud.material-authorization",
+      },
+      issuedAt: now,
+      expiresAt: later,
+    };
+    expect(parseCompanionOwnerBinding(binding, Date.parse("2099-01-01T00:01:00.000Z")).goalRepoBindingId).toBe("repo-binding-1");
+    expect(() => parseCompanionOwnerBinding({ ...binding, authorization: "Bearer secret" })).toThrow(/unknown field/);
+    expect(() => parseCompanionOwnerBinding({ ...binding, expectedHead: "not-a-head" })).toThrow(/HEAD/);
+    expect(() => parseCompanionOwnerBinding({ ...binding, capabilityReferences: { ...binding.capabilityReferences, writerAdmission: "authority.sock" } })).toThrow(/capability reference/);
+    expect(() => parseCompanionOwnerBinding(binding, Date.parse("2100-01-01T00:00:00.000Z"))).toThrow(/expired/);
+  });
+
   it("parses a strict typed directive and rejects arbitrary shell fields", () => {
     expect(parseDirectiveRequest(directive()).operationClass).toBe("TEST");
     expect(parseDirectiveRequest({ ...directive(), expectedHead: "a".repeat(40) }).expectedHead).toHaveLength(40);

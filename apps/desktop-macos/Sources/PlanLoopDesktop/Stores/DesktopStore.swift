@@ -97,6 +97,7 @@ final class DesktopStore: ObservableObject {
     private var readinessCancellables = Set<AnyCancellable>()
     private let genesisDeepLinkReceiver = GenesisAdmissionDeepLinkReceiver()
     private var managedEndpointIdentity: String?
+    private var pendingCompanionOwnerBinding: DesktopCompanionOwnerBinding?
 
     init(
         runtimeService: PlanLoopRuntimeService? = nil,
@@ -793,10 +794,24 @@ final class DesktopStore: ObservableObject {
                     authoritative: authoritative,
                     localObservation: localObservation,
                 )
+                if let authority = self.identityLifecycleService.currentAuthority,
+                   let binding = DesktopCompanionOwnerBinding(authority: authority, readback: authoritative) {
+                    self.pendingCompanionOwnerBinding = binding
+                    self.bindCompanionOwnerIfAvailable()
+                }
             } catch {
                 // Cloud unavailable or not yet active: retain the bounded
                 // local readback and keep all unknown authority fields closed.
             }
+        }
+    }
+
+    /// Binds Companion only after a fresh Cloud work-status readback proves the
+    /// exact Goal/repository/HEAD and active writer fencing identity.
+    private func bindCompanionOwnerIfAvailable() {
+        guard let binding = pendingCompanionOwnerBinding else { return }
+        if runtimeService.bindCompanionOwner(binding) {
+            pendingCompanionOwnerBinding = nil
         }
     }
 
@@ -881,8 +896,15 @@ final class DesktopStore: ObservableObject {
                         onMessage: { [weak self] data in
                             guard let self,
                                   let value = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                                  value["messageType"] as? String == "capability.hello" else { return }
-                            self.notice = "Companion bridge 已啟動，等待 Cloud execution authority。"
+                                  let messageType = value["messageType"] as? String else { return }
+                            switch messageType {
+                            case "capability.hello":
+                                self.notice = "Companion bridge 已啟動，等待 Cloud execution authority。"
+                            case "owner.binding.accepted":
+                                self.notice = "Companion 已接受 Cloud owner binding；execution 仍受 Cloud lease / material gate 約束。"
+                            default:
+                                break
+                            }
                         },
                         onErrorOutput: { [weak self] _ in
                             // Do not project child stderr into UI or persisted
@@ -894,6 +916,7 @@ final class DesktopStore: ObservableObject {
                         self.notice = "Companion artifact 尚未可用；8888 維持獨立，execution 保持 fail closed。"
                         return
                     }
+                    self.bindCompanionOwnerIfAvailable()
                     self.tunnelService.start(configuration: self.configuration)
                 },
                 onExit: { [weak self] in

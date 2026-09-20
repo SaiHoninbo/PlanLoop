@@ -3,8 +3,10 @@ import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
 import {
   BRIDGE_FEATURES,
+  parseCompanionOwnerBinding,
   parseCapabilityHello,
   type CapabilityHello,
+  type CompanionOwnerBinding,
 } from "@planloop/shared-contracts";
 import type { CompanionBridgeAuthorityIdentity, CompanionDirectiveExecutor } from "./stdioCompanionTransport.js";
 import { createCompanionStdioSession } from "./stdioCompanionTransport.js";
@@ -17,6 +19,8 @@ import type { ManagedCompanionRuntime } from "./managedCompanionRuntime.js";
  */
 export interface CompanionProcessOwnerInput {
   readonly createRuntime: () => ManagedCompanionRuntime | Promise<ManagedCompanionRuntime>;
+  /** Exact Cloud-backed owner binding; no credentials or callback bodies cross the child boundary. */
+  readonly ownerBinding: CompanionOwnerBinding;
   readonly authority: CompanionBridgeAuthorityIdentity;
   readonly input: Readable;
   readonly output: Writable;
@@ -29,6 +33,16 @@ export interface CompanionProcessOwnerInput {
 export async function runCompanionProcess(input: CompanionProcessOwnerInput): Promise<void> {
   if (!input || typeof input.createRuntime !== "function") {
     throw new Error("COMPANION_PROCESS_OWNER_REQUIRED: Desktop must provide the authenticated runtime factory");
+  }
+  const ownerBinding = parseCompanionOwnerBinding(input.ownerBinding, input.now?.() ?? Date.now());
+  if (ownerBinding.goalVersionId !== input.authority.goalVersionId
+    || ownerBinding.goalRepoBindingId !== input.authority.repositoryBindingId
+    || ownerBinding.expectedHead !== input.authority.expectedHead
+    || ownerBinding.authorityRevision !== input.authority.authorityRevision
+    || ownerBinding.writerLeaseId !== input.authority.leaseId
+    || ownerBinding.writerEpoch !== input.authority.epoch
+    || ownerBinding.writerFencingToken !== input.authority.fencingToken) {
+    throw new Error("COMPANION_PROCESS_OWNER_BINDING_MISMATCH: owner binding does not match Cloud authority");
   }
   // Construction is the only startup action.  Provisioning, grant consume,
   // execution, and retirement are all deferred to an owner callback.
@@ -80,12 +94,28 @@ async function runConstructionOnlyEntrypoint(): Promise<void> {
     if (!line.trim()) continue;
     try {
       const value: unknown = JSON.parse(line);
-      const parsed = parseCapabilityHello(value);
-      if (parsed.role !== "PLANLOOP_CONTROL_PLANE") {
-        throw new Error("COMPANION_BOOTSTRAP_PEER_ROLE_MISMATCH");
+      if (value && typeof value === "object" && !Array.isArray(value) && (value as Record<string, unknown>).messageType === "capability.hello") {
+        const parsed = parseCapabilityHello(value);
+        if (parsed.role !== "PLANLOOP_CONTROL_PLANE") {
+          throw new Error("COMPANION_BOOTSTRAP_PEER_ROLE_MISMATCH");
+        }
+        // Capability negotiation is intentionally the only startup action.
+        // Runtime construction waits for a future owner-bound composition.
+      } else if (value && typeof value === "object" && !Array.isArray(value) && (value as Record<string, unknown>).messageType === "owner.binding") {
+        const binding = parseCompanionOwnerBinding(value);
+        // The bundled child acknowledges only the validated identity envelope.
+        // A real owner still constructs the runtime through runCompanionProcess;
+        // no lease, grant, runtime, or execution is created here.
+        process.stdout.write(`${JSON.stringify({
+          contractVersion: 1,
+          messageType: "owner.binding.accepted",
+          bindingId: binding.bindingId,
+          authorityRevision: binding.authorityRevision,
+          expiresAt: binding.expiresAt,
+        })}\n`);
+      } else {
+        throw new Error("COMPANION_BOOTSTRAP_MESSAGE_REJECTED");
       }
-      // Capability negotiation is intentionally the only startup action.
-      // Runtime construction waits for a future owner-bound composition.
     } catch (error) {
       // Keep diagnostics bounded and secret-free; never turn malformed input
       // into a runtime, lease, grant, or execution attempt.

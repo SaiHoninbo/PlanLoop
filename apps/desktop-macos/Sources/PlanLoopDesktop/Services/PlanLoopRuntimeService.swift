@@ -264,6 +264,21 @@ final class PlanLoopRuntimeService: ObservableObject {
         }
     }
 
+    /// Sends one validated Cloud owner binding over the existing strict child
+    /// bridge.  The binding is identity/fencing metadata only; it does not
+    /// provision a runtime, consume a grant, or execute a directive.
+    @discardableResult
+    func bindCompanionOwner(_ binding: DesktopCompanionOwnerBinding) -> Bool {
+        guard companionProcess.isRunning else { return false }
+        do {
+            try companionProcess.writeEnvelope(binding.bridgeEnvelope)
+            return true
+        } catch {
+            fail("Companion Cloud owner binding 失敗：\(error.localizedDescription)")
+            return false
+        }
+    }
+
     private static func companionControlPlaneHello(now: Date = Date()) -> [String: Any] {
         let formatter = ISO8601DateFormatter()
         let issuedAt = formatter.string(from: now)
