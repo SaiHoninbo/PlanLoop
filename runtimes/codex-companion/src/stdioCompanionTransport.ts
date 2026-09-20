@@ -210,6 +210,13 @@ function continuationOutcome(result: ContinuationRunResult): CompanionDirectiveE
         summary,
         safeError: safeError("MATERIAL_GATE_REQUIRED", "A material approval is required to continue.", false),
       };
+    case "BLOCKED_BY_AUTHORITY":
+      return {
+        eventType: "PROGRESS",
+        status: "PAUSED",
+        summary,
+        safeError: safeError("MATERIAL_GATE_REQUIRED", "A lane is blocked by its active authority boundary.", false),
+      };
     case "WAIT_FOR_DEPENDENCY":
     case "BLOCK_LANE_ONLY":
       return {
