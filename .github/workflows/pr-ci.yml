@@ -133,6 +133,9 @@ jobs:
       - name: Install Cloud dependencies
         run: npm ci --ignore-scripts --no-audit --no-fund --prefix apps/cloud
 
+      - name: Generate Prisma client
+        run: npm --prefix apps/cloud run prisma:generate
+
       - name: Type-check and build Cloud
         run: |
           npm --prefix apps/cloud run check
@@ -186,7 +189,7 @@ jobs:
 
   desktop:
     name: Desktop Swift contracts
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 20
     steps:
       - name: Check out pull request
