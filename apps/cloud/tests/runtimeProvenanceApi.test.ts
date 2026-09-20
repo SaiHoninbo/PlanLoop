@@ -20,6 +20,7 @@ describe("runtime provenance HTTP projection", () => {
       runtimeProvenance: createRuntimeProvenanceReader({
         sourceRevision: "a7c101df3ba9c2ddb749fb732c3e757df2abd528",
         runtimeEnvironment: "staging",
+        deploymentIdentityDigest: "sha256:abcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcd",
         databaseUrl: "postgresql://user:password@db.example:5432/planloop",
         readDatabaseIdentity: async () => ({ databaseName: "planloop", schemaName: "public" }),
         readDatabaseSystemIdentifier: async () => "123456789",

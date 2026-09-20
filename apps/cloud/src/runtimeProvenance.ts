@@ -7,6 +7,7 @@ const SAFE_SCHEMA_NAME_PATTERN = /^[A-Za-z0-9_.$-]{1,256}$/u;
 export const RUNTIME_PROVENANCE_SCHEMA_VERSION = 1 as const;
 export const DATABASE_OBSERVATION_METHOD = "POSTGRES_SYSTEM_IDENTIFIER_V1" as const;
 const DATABASE_OBSERVATION_VERSION = "planloop-db-observation-v1" as const;
+const DEPLOYMENT_IDENTITY_VERSION = "planloop-deployment-identity-v1" as const;
 const MAX_POSTGRES_SYSTEM_IDENTIFIER = 18_446_744_073_709_551_615n;
 
 export type RuntimeProvenanceStatus = "PROVEN" | "NOT_PROVEN";
@@ -158,8 +159,28 @@ export function computeDatabaseObservationFingerprint(
 }
 
 function normalizeDigest(value: string | null | undefined): string | null {
-  const candidate = value?.trim() ?? "";
+  const candidate = (value?.trim() ?? "").replace(/^sha256:/iu, "");
   return /^[a-f0-9]{64}$/iu.test(candidate) ? `sha256:${candidate.toLowerCase()}` : null;
+}
+
+/**
+ * Produces a credential-free deployment identity from immutable platform
+ * metadata and the normalized runtime environment. Missing or invalid
+ * inputs remain NOT_PROVEN instead of being replaced with a guessed value.
+ */
+export function computeDeploymentIdentityDigest(
+  sourceRevision: string | null | undefined,
+  runtimeEnvironment: string | null | undefined,
+): string | null {
+  const normalizedRevision = normalizeSourceRevision(sourceRevision);
+  const normalizedEnvironment = normalizeRuntimeEnvironment(runtimeEnvironment);
+  if (!normalizedRevision || !normalizedEnvironment) return null;
+  const canonicalTuple = JSON.stringify({
+    version: DEPLOYMENT_IDENTITY_VERSION,
+    sourceRevision: normalizedRevision,
+    runtimeEnvironment: normalizedEnvironment,
+  });
+  return `sha256:${createHash("sha256").update(canonicalTuple, "utf8").digest("hex")}`;
 }
 
 function baseSnapshot(options: RuntimeProvenanceReaderOptions): RuntimeProvenanceSnapshot {

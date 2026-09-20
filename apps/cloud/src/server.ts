@@ -17,7 +17,7 @@ import { PrismaSubjectHashRehashActorAuthority, PrismaSubjectHashRehashClaimAuth
 import { PrismaWriterLeaseCustodyStore } from "./writerLeaseRecoveryService.js";
 import { PrismaProviderBindingCutoverStore } from "./providerBindingCutoverService.js";
 import { GenericOidcCredentialProvider, PlanLoopAccountAuthService, PrismaPlanLoopAccountAuthStore, resolvePlanLoopAccountAuthConfig } from "./accountAuthService.js";
-import { createRuntimeProvenanceReader, resolvePlatformSourceRevision, type RuntimeDatabaseIdentity } from "./runtimeProvenance.js";
+import { computeDeploymentIdentityDigest, createRuntimeProvenanceReader, resolvePlatformSourceRevision, type RuntimeDatabaseIdentity } from "./runtimeProvenance.js";
 
 export async function createProductionServer(env: NodeJS.ProcessEnv = process.env) {
   const config = loadRuntimeConfig(env);
@@ -93,9 +93,12 @@ export async function createProductionServer(env: NodeJS.ProcessEnv = process.en
     );
   };
   const accountAuthService = await accountAuth;
+  const sourceRevision = resolvePlatformSourceRevision(env);
+  const runtimeEnvironment = config.nodeEnv;
   const runtimeProvenance = createRuntimeProvenanceReader({
-    sourceRevision: resolvePlatformSourceRevision(env),
-    runtimeEnvironment: config.nodeEnv,
+    sourceRevision,
+    runtimeEnvironment,
+    deploymentIdentityDigest: computeDeploymentIdentityDigest(sourceRevision, runtimeEnvironment),
     databaseUrl: config.databaseUrl,
     readDatabaseIdentity: async (): Promise<RuntimeDatabaseIdentity> => {
       const rows = await prisma.$queryRaw<Array<{ databaseName: string; schemaName: string }>>`
