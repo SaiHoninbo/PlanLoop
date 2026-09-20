@@ -384,7 +384,7 @@ final class DesktopStore: ObservableObject {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
         process.arguments = [
-            "--no-pager", "--no-optional-locks", "--no-lazy-fetch",
+            "--no-pager", "--no-optional-locks",
             "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false",
             "-C", path, "status", "--porcelain=v1", "-z", "--untracked-files=all",
         ]
