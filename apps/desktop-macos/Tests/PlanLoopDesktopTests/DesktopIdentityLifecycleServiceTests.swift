@@ -2160,8 +2160,9 @@ private final class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseClo
         discoveryCount += 1
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let issuedAt = formatter.string(from: Date())
-        let expiresAt = formatter.string(from: Date().addingTimeInterval(300))
+        let issuedAtDate = Date()
+        let issuedAt = formatter.string(from: issuedAtDate)
+        let expiresAt = formatter.string(from: issuedAtDate.addingTimeInterval(299))
         let unsignedProjection = DeviceRepositoryDiscoveryProjection(
             projectionVersion: 1,
             workspaceId: workspaceId,

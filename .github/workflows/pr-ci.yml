@@ -154,6 +154,8 @@ jobs:
           npm --prefix apps/cloud run build
 
       - name: Validate Prisma schema
+        env:
+          DATABASE_URL: postgresql://planloop:planloop@localhost:5432/planloop
         run: npm --prefix apps/cloud run prisma:validate
 
       - name: Run Cloud regression and capability-policy tests
