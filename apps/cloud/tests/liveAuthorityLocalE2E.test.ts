@@ -370,7 +370,7 @@ describe("live authority local E2E runtime", () => {
       released = false;
       async releaseAfterTerminal() { this.released = true; }
     })();
-    const workspaceProvider = new GitIsolatedWorkspaceProvider(fixture.path, "/private/tmp");
+    const workspaceProvider = new GitIsolatedWorkspaceProvider(fixture.path, tmpdir());
     const live = createLiveManagedCodexExecutionIngress({
       provider: workspaceProvider,
       reader,
@@ -429,7 +429,7 @@ describe("live authority local E2E runtime", () => {
         writer: { status: "ACTIVE", writerAuthority: "ACTIVE", leaseId: lease.leaseId, epoch: 3, fencingToken: 7 },
       });
 
-      const workspaceEvidence: IsolatedWorkspace & { branchRef: string } = { path: "/private/tmp/live-authority-e2e-proof", canonicalPath: fixture.path, baselineHead: fixture.head, branchRef: branch };
+      const workspaceEvidence: IsolatedWorkspace & { branchRef: string } = { path: join(tmpdir(), "live-authority-e2e-proof"), canonicalPath: fixture.path, baselineHead: fixture.head, branchRef: branch };
       const executionBinding = live.authority;
       const bound = runBinding.execution;
       const makeBinding = (overrides: Partial<typeof bound> = {}): CodexExecutionBinding => createExecutionBinding({ ...bound, ...overrides });
