@@ -138,6 +138,14 @@ export interface ValidatedCloudIdentity {
   organizationId: string;
   providerBindingId: string;
   tenantClaimValue: string | null;
+  /**
+   * First-party PlanLoop credentials carry the original upstream identity
+   * while presenting a Cloud-owned issuer to downstream authority APIs. These
+   * optional values keep subject-hash lookup bound to the verified upstream
+   * identity without making the upstream issuer the product auth boundary.
+   */
+  subjectHashIssuer?: string;
+  subjectHashSubject?: string;
   claims: JWTPayload;
 }
 

@@ -13,7 +13,6 @@ import {
   verifyNativeHumanChallenge,
   type NativeHumanAuthRuntime,
 } from "../src/nativeHumanAuthService.js";
-import { deriveSubjectHash } from "../src/subjectIdentity.js";
 
 const issuer = "https://planloop.foodiebro.tech";
 const audience = "planloop-desktop";
@@ -22,11 +21,12 @@ const signingSecret = "native-human-signing-secret-with-at-least-256-bits";
 const subjectHashSecret = "native-human-subject-hash-secret-with-at-least-256-bits";
 const email = "Admin@Example.Test";
 const canonicalEmail = "admin@example.test";
+const userId = "00000000-0000-4000-8000-000000000101";
+const membershipId = "00000000-0000-4000-8000-000000000102";
 const verifier = "A".repeat(43);
 const challenge = createHash("sha256").update(verifier, "ascii").digest("base64url");
 
 function runtime(overrides: Partial<NativeHumanAuthRuntime> = {}, nowRef: { value: number } = { value: 1_700_000_000_000 }): NativeHumanAuthRuntime {
-  const subject = deriveSubjectHash(issuer, canonicalEmail, subjectHashSecret);
   return {
     config: {
       enabled: true,
@@ -44,7 +44,7 @@ function runtime(overrides: Partial<NativeHumanAuthRuntime> = {}, nowRef: { valu
       maxChallengesPerSource: 20,
     },
     store: new InMemoryNativeHumanAuthStore(),
-    identityStore: new InMemoryNativeHumanAuthIdentityStore({ [subject]: "user-native-human-1" }),
+    identityStore: new InMemoryNativeHumanAuthIdentityStore([{ userId, membershipId, organizationId, emailNormalized: canonicalEmail }]),
     delivery: { sendVerificationCode: async () => undefined },
     now: () => nowRef.value,
     generateVerificationCode: () => "123456",
@@ -81,20 +81,21 @@ describe("PlanLoop-native human auth state machine", () => {
     const verified = await verifyNativeHumanChallenge(service, { transactionId: started.transactionId, state: started.state, email, code: messages[0].code });
     const token = await completeNativeHumanToken(service, { grantType: "authorization_code", clientId: "planloop-desktop", code: verified.code, redirectUri: verified.redirectUri, codeVerifier: verifier, state: verified.state });
     const identity = await validateNativePlanLoopHumanBearer(token.access_token, service);
-    expect(identity).toMatchObject({ subject: canonicalEmail, normalizedIssuer: issuer, organizationId, providerBindingId: PLANLOOP_NATIVE_HUMAN_AUTH_PROVIDER_ID, subjectHashIssuer: issuer, subjectHashSubject: canonicalEmail });
-    await expect(resolveNativeHumanOperatorPrincipal({ token: token.access_token, runtime: service, workspaceId: "workspace-native-human", resolveMembership: async () => ({ membershipActive: true, role: "workspace_owner", userId: "user-native-human-1" }) })).resolves.toMatchObject({ authenticated: true, source: "VALIDATED_HUMAN_BEARER", organizationId, userId: "user-native-human-1", role: "workspace_owner" });
+    expect(identity).toMatchObject({ subject: `planloop-native-user:${userId}`, normalizedIssuer: issuer, organizationId, providerBindingId: PLANLOOP_NATIVE_HUMAN_AUTH_PROVIDER_ID });
+    expect(identity.claims).toMatchObject({ pl_identity_authority: "PLANLOOP_NATIVE", pl_user: userId, pl_membership: membershipId });
+    await expect(resolveNativeHumanOperatorPrincipal({ token: token.access_token, runtime: service, workspaceId: "workspace-native-human", resolveMembership: async () => ({ membershipActive: true, role: "workspace_owner", userId }) })).resolves.toMatchObject({ authenticated: true, source: "VALIDATED_HUMAN_BEARER", organizationId, userId, role: "workspace_owner" });
     expect(token.refresh_token).toBeUndefined();
 
     await expect(completeNativeHumanToken(service, { grantType: "authorization_code", clientId: "planloop-desktop", code: verified.code, redirectUri: verified.redirectUri, codeVerifier: verifier, state: verified.state })).rejects.toMatchObject({ code: "HUMAN_AUTH_CODE_REPLAY" });
     await expect(verifyNativeHumanChallenge(service, { transactionId: started.transactionId, state: started.state, email, code: messages[0].code })).rejects.toMatchObject({ code: "HUMAN_AUTH_CHALLENGE_REPLAY" });
   });
 
-  it("keeps the signer identity keyed by User.subjectHash and does not disclose an unknown account", async () => {
+  it("uses existing native email principals and does not disclose an unknown account", async () => {
     const service = runtime({ identityStore: new InMemoryNativeHumanAuthIdentityStore() });
     const started = await begin(service);
     await requestNativeHumanVerificationCode(service, { transactionId: started.transactionId, state: started.state, email });
     await expect(verifyNativeHumanChallenge(service, { transactionId: started.transactionId, state: started.state, email, code: "123456" })).rejects.toMatchObject({ code: "HUMAN_AUTH_VERIFICATION_INVALID" });
-    await expect(verifyNativeHumanChallenge(service, { transactionId: started.transactionId, state: started.state, email, code: "123456" })).rejects.toMatchObject({ code: "HUMAN_AUTH_CHALLENGE_REPLAY" });
+    await expect(verifyNativeHumanChallenge(service, { transactionId: started.transactionId, state: started.state, email, code: "123456" })).rejects.toMatchObject({ code: "HUMAN_AUTH_VERIFICATION_INVALID" });
   });
 
   it("rejects a mismatched email without changing the challenge into another identity", async () => {
@@ -128,11 +129,10 @@ describe("PlanLoop-native human auth state machine", () => {
     await expect(completeNativeHumanToken(pkceService, { grantType: "authorization_code", clientId: "planloop-desktop", code: verified.code, redirectUri: verified.redirectUri, codeVerifier: "B".repeat(43), state: verified.state })).rejects.toMatchObject({ code: "HUMAN_AUTH_PKCE_INVALID" });
   });
 
-  it("fails closed when delivery transport is absent and preserves the pending transaction", async () => {
+  it("fails closed when delivery transport is absent before creating a durable challenge", async () => {
     const service = runtime({ delivery: undefined });
     const started = await begin(service);
     await expect(requestNativeHumanVerificationCode(service, { transactionId: started.transactionId, state: started.state, email })).rejects.toMatchObject({ code: "HUMAN_AUTH_DELIVERY_UNAVAILABLE" });
-    await expect(service.store.readTransaction(started.transactionId)).resolves.toMatchObject({ status: "EMAIL_PENDING", challengeHash: null, subjectHash: null });
   });
 
   it("does not mint a second OTP after an uncertain delivery result", async () => {
@@ -162,6 +162,6 @@ describe("PlanLoop-native human auth state machine", () => {
     await requestNativeHumanVerificationCode(service, { transactionId: started.transactionId, state: started.state, email });
     const verified = await verifyNativeHumanChallenge(service, { transactionId: started.transactionId, state: started.state, email, code: "123456" });
     const token = await completeNativeHumanToken(service, { grantType: "authorization_code", clientId: "planloop-desktop", code: verified.code, redirectUri: verified.redirectUri, codeVerifier: verifier, state: verified.state });
-    await expect(resolveNativeHumanOperatorPrincipal({ token: token.access_token, runtime: service, workspaceId: "workspace-native-human", resolveMembership: async () => ({ membershipActive: true, role: "workspace_member", userId: "user-native-human-1" }) })).rejects.toMatchObject({ code: "AUTHENTICATED_CLOUD_OPERATOR_CHANNEL_MISSING" });
+    await expect(resolveNativeHumanOperatorPrincipal({ token: token.access_token, runtime: service, workspaceId: "workspace-native-human", resolveMembership: async () => ({ membershipActive: true, role: "workspace_member", userId }) })).rejects.toMatchObject({ code: "AUTHENTICATED_CLOUD_OPERATOR_CHANNEL_MISSING" });
   });
 });

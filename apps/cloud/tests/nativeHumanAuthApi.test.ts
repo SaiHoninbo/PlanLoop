@@ -8,14 +8,14 @@ import {
   InMemoryNativeHumanAuthStore,
   type NativeHumanAuthRuntime,
 } from "../src/nativeHumanAuthService.js";
-import { deriveSubjectHash } from "../src/subjectIdentity.js";
 
 const issuer = "https://planloop.foodiebro.tech";
 const email = "operator@example.test";
 const subjectHashSecret = "native-api-subject-hash-secret-with-at-least-256-bits";
+const userId = "00000000-0000-4000-8000-000000000301";
+const membershipId = "00000000-0000-4000-8000-000000000302";
 
 function runtime(nowRef: { value: number } = { value: 1_700_000_000_000 }): NativeHumanAuthRuntime {
-  const subjectHash = deriveSubjectHash(issuer, email, subjectHashSecret);
   return {
     config: {
       enabled: true,
@@ -33,7 +33,7 @@ function runtime(nowRef: { value: number } = { value: 1_700_000_000_000 }): Nati
       maxChallengesPerSource: 20,
     },
     store: new InMemoryNativeHumanAuthStore(),
-    identityStore: new InMemoryNativeHumanAuthIdentityStore({ [subjectHash]: "user-native-api-1" }),
+    identityStore: new InMemoryNativeHumanAuthIdentityStore([{ userId, membershipId, organizationId: "org-native-api-1", emailNormalized: email }]),
     delivery: { sendVerificationCode: async () => undefined },
     now: () => nowRef.value,
     generateVerificationCode: () => "123456",
@@ -48,7 +48,7 @@ describe("native human auth HTTP seam", () => {
       deviceStore: new InMemoryDeviceStore(),
       nativeHumanAuth: native,
       humanAuthMode: "NATIVE_ONLY",
-      resolveMembership: async () => ({ membershipActive: true, role: "workspace_owner", userId: "user-native-api-1" }),
+      resolveMembership: async () => ({ membershipActive: true, role: "workspace_owner", userId }),
     });
     const verifier = "A".repeat(43);
     const codeChallenge = createHash("sha256").update(verifier, "ascii").digest("base64url");
@@ -89,7 +89,7 @@ describe("native human auth HTTP seam", () => {
 
       const identity = await app.inject({ method: "POST", url: "/v1/identity/validate", headers: { authorization: `Bearer ${token.json().access_token}` } });
       expect(identity.statusCode).toBe(200);
-      expect(identity.json().identity).toMatchObject({ subject: email, normalizedIssuer: issuer, providerBindingId: "planloop-native-human" });
+      expect(identity.json().identity).toMatchObject({ subject: `planloop-native-user:${userId}`, normalizedIssuer: issuer, providerBindingId: "planloop-native-human" });
     } finally {
       await app.close();
     }
@@ -114,7 +114,7 @@ describe("native human auth HTTP seam", () => {
       deviceStore: new InMemoryDeviceStore(),
       nativeHumanAuth: native,
       humanAuthMode: "NATIVE_ONLY",
-      resolveMembership: async () => ({ membershipActive: true, role: "workspace_owner", userId: "user-native-api-1" }),
+      resolveMembership: async () => ({ membershipActive: true, role: "workspace_owner", userId }),
     });
     const verifier = "B".repeat(43);
     const codeChallenge = createHash("sha256").update(verifier, "ascii").digest("base64url");
@@ -263,7 +263,7 @@ describe("native human auth HTTP seam", () => {
       providerStore: new InMemoryProviderCandidateStore([]),
       deviceStore: new InMemoryDeviceStore(),
       nativeHumanAuth: native,
-      resolveMembership: async () => ({ membershipActive: true, role: "workspace_owner", userId: "user-native-api-1" }),
+      resolveMembership: async () => ({ membershipActive: true, role: "workspace_owner", userId }),
     });
     try {
       const verifier = "C".repeat(43);

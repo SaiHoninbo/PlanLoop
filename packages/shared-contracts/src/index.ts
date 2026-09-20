@@ -26,3 +26,4 @@ export * from "./productContractPrecedence.js";
 export * from "./engineeringContextReconciliation.js";
 export * from "./engineeringWorkStatusObservation.js";
 export * from "./freshSessionWorkContext.js";
+export * from "./freshSessionWorkContextDiscovery.js";

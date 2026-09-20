@@ -2,7 +2,6 @@ import Fastify, { type FastifyInstance } from "fastify";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { CloudDomainError } from "./errors.js";
-import { deriveSubjectHash } from "./subjectIdentity.js";
 import { admitGenesis } from "./genesisService.js";
 import type { PrismaClient } from "@prisma/client";
 import { bindGoalRepository, createGoalVersion, getAuthoritativeGoalRepoBindingReadback, getCurrentGoalRepositoryBinding, transitionGoalVersion } from "./goalBindingService.js";
@@ -46,7 +45,21 @@ import { consumeMaterialAuthorization, readMaterialAuthorization } from "./mater
 import { issueManagedTransportBootstrap, type ManagedTransportBootstrapRuntime } from "./managedTransportBootstrapService.js";
 import { assertApprovedPluginIssuer } from "./pluginHumanBearerExchangeService.js";
 import { completeFirstPartyHumanToken, startFirstPartyHumanAuthorization, validatePlanLoopHumanBearer, PLANLOOP_HUMAN_AUTH_CLIENT_ID, PLANLOOP_HUMAN_AUTH_REDIRECT_URI, type FirstPartyHumanAuthRuntime, type HumanAuthorizationRequest, type HumanTokenRequest } from "./firstPartyHumanAuthService.js";
-import { changeNativeHumanPassword, completeNativeHumanToken, normalizeCanonicalHumanEmail, requestNativeHumanVerificationCode, startNativeHumanAuthorization, validateNativePlanLoopHumanBearer, verifyNativeHumanChallenge, verifyNativeHumanPassword, type NativeHumanAuthRuntime, type NativeHumanAuthorizationRequest, type NativeHumanTokenRequest } from "./nativeHumanAuthService.js";
+import {
+  changeNativeHumanPassword,
+  completeNativeHumanToken,
+  normalizeCanonicalHumanEmail,
+  requestNativeHumanVerificationCode,
+  resolveNativeHumanPrincipalByEmail,
+  resolveNativeHumanPrincipalFromValidatedBearer,
+  startNativeHumanAuthorization,
+  validateNativePlanLoopHumanBearer,
+  verifyNativeHumanChallenge,
+  verifyNativeHumanPassword,
+  type NativeHumanAuthRuntime,
+  type NativeHumanAuthorizationRequest,
+  type NativeHumanTokenRequest,
+} from "./nativeHumanAuthService.js";
 import { createOrReplacePlanLoopPasswordCredential } from "./passwordAuthService.js";
 
 const uuid = z.string().uuid();
@@ -104,25 +117,25 @@ const humanTokenSchema = z.object({
 }).strict();
 
 const nativeHumanVerificationQuerySchema = z.object({
-  transaction_id: z.string().trim().min(1).max(256),
+  transaction_id: z.string().trim().min(1).max(1024),
   state: z.string().min(1).max(2_048),
 }).strict();
 
 const nativeHumanVerificationSchema = z.object({
-  transaction_id: z.string().trim().min(1).max(256),
+  transaction_id: z.string().trim().min(1).max(1024),
   state: z.string().min(1).max(2_048),
   email: z.string().trim().min(1).max(320),
 }).strict();
 
 const nativeHumanChallengeVerificationSchema = z.object({
-  transaction_id: z.string().trim().min(1).max(256),
+  transaction_id: z.string().trim().min(1).max(1024),
   state: z.string().min(1).max(2_048),
   email: z.string().trim().min(1).max(320),
   code: z.string().min(1).max(64),
 }).strict();
 
 const nativeHumanPasswordVerificationSchema = z.object({
-  transaction_id: z.string().trim().min(1).max(256),
+  transaction_id: z.string().trim().min(1).max(1024),
   state: z.string().min(1).max(2_048),
   email: z.string().trim().min(1).max(320),
   password: z.string().min(1).max(512),
@@ -716,12 +729,9 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       if (!dependencies.nativeHumanAuth) throw new CloudDomainError("HUMAN_AUTH_DISABLED", "native human authentication is not configured", 404);
       const body = nativeHumanPasswordChangeSchema.parse(parseOAuthForm(request.body));
       const identity = await validateNativePlanLoopHumanBearer(bearer(request), dependencies.nativeHumanAuth);
-      const subject = normalizeCanonicalHumanEmail(identity.subject);
-      const subjectHash = deriveSubjectHash(dependencies.nativeHumanAuth.config.issuer, subject, dependencies.nativeHumanAuth.config.subjectHashSecret);
-      const user = await dependencies.nativeHumanAuth.identityStore.resolveUserBySubjectHash({ organizationId: dependencies.nativeHumanAuth.config.organizationId, subjectHash });
-      if (!user) throw new CloudDomainError("PASSWORD_AUTH_INVALID", "password credential was not accepted", 401);
+      const principal = await resolveNativeHumanPrincipalFromValidatedBearer(dependencies.nativeHumanAuth, identity);
       const result = await changeNativeHumanPassword(dependencies.nativeHumanAuth, {
-        userId: user.userId,
+        userId: principal.userId,
         currentPassword: body.current_password,
         newPassword: body.new_password,
       });
@@ -787,16 +797,15 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       const body = nativeHumanPasswordResetSchema.parse(parseOAuthForm(request.body));
       if (!dependencies.nativeHumanAuth.passwordCredentialLifecycle) throw new CloudDomainError("PASSWORD_AUTH_DISABLED", "password lifecycle is not configured", 404);
       const email = normalizeCanonicalHumanEmail(body.email);
-      const subjectHash = deriveSubjectHash(dependencies.nativeHumanAuth.config.issuer, email, dependencies.nativeHumanAuth.config.subjectHashSecret);
-      const user = await dependencies.nativeHumanAuth.identityStore.resolveUserBySubjectHash({ organizationId: dependencies.nativeHumanAuth.config.organizationId, subjectHash });
-      if (!user) throw new CloudDomainError("PASSWORD_AUTH_INVALID", "password credential was not accepted", 401);
       const result = await verifyNativeHumanChallenge(dependencies.nativeHumanAuth, {
         transactionId: body.transaction_id,
         state: body.state,
         email: body.email,
         code: body.code,
       });
-      await createOrReplacePlanLoopPasswordCredential(dependencies.nativeHumanAuth.passwordCredentialLifecycle, { userId: user.userId, password: body.new_password });
+      const principal = await resolveNativeHumanPrincipalByEmail(dependencies.nativeHumanAuth, email);
+      if (!principal) throw new CloudDomainError("PASSWORD_AUTH_INVALID", "password credential was not accepted", 401);
+      await createOrReplacePlanLoopPasswordCredential(dependencies.nativeHumanAuth.passwordCredentialLifecycle, { userId: principal.userId, password: body.new_password });
       if (wantsJson(request)) return reply.send(result);
       return reply.redirect(desktopCallbackUrl(result.redirectUri, result.code, result.state));
     } catch (error) {

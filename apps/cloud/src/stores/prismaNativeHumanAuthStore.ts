@@ -1,5 +1,4 @@
-import { timingSafeEqual } from "node:crypto";
-import { PrismaClient, Prisma } from "@prisma/client";
+import type { PrismaClient } from "@prisma/client";
 import { CloudDomainError } from "../errors.js";
 import {
   PLANLOOP_NATIVE_HUMAN_AUTH_CLIENT_ID,
@@ -7,68 +6,69 @@ import {
   type NativeHumanAuthIdentityStore,
   type NativeHumanAuthStore,
   type NativeHumanAuthTransactionRecord,
-  type NativeHumanAuthTransactionStatus,
+  type NativeHumanPrincipal,
 } from "../nativeHumanAuthService.js";
 
-type PrismaDb = PrismaClient & Record<string, any>;
-type PrismaTx = Record<string, any>;
+/**
+ * The checked-in generated client reflects the pre-0024 candidate schema in
+ * this branch. The runtime client is generated from schema.prisma at deploy
+ * time, so this adapter keeps the live-schema boundary explicit rather than
+ * pretending the stale generated types describe production.
+ */
+type PrismaDb = any;
 
-const SERIALIZATION_RETRIES = 3;
-
-function equalDigest(left: string, right: string): boolean {
-  const leftBytes = Buffer.from(left, "utf8");
-  const rightBytes = Buffer.from(right, "utf8");
-  return leftBytes.length === rightBytes.length && timingSafeEqual(leftBytes, rightBytes);
-}
-
-function dateToMs(value: Date | null): number | null {
-  return value === null ? null : value.getTime();
+function asMillis(value: Date | number): number {
+  return typeof value === "number" ? value : value.getTime();
 }
 
 function toRecord(row: any): NativeHumanAuthTransactionRecord {
   return {
     id: row.id,
     organizationId: row.organizationId,
-    stateHash: row.stateHash,
-    clientId: row.clientId as typeof PLANLOOP_NATIVE_HUMAN_AUTH_CLIENT_ID,
-    redirectUri: row.redirectUri as typeof PLANLOOP_NATIVE_HUMAN_AUTH_REDIRECT_URI,
-    audience: row.audience,
+    authorityKind: "PLANLOOP_NATIVE",
+    purpose: "LOGIN",
+    identityBindingId: null,
+    nativeUserId: row.nativeUserId,
+    nativeMembershipId: row.nativeMembershipId,
+    emailNormalized: row.emailNormalized,
+    transactionHash: row.transactionHash,
+    otpHash: row.otpHash,
     codeChallenge: row.codeChallenge,
-    codeChallengeMethod: row.codeChallengeMethod as "S256",
-    subjectHash: row.subjectHash,
-    rateSourceKeyHash: row.rateSourceKeyHash,
-    challengeHash: row.challengeHash,
+    redirectUri: row.redirectUri,
+    clientId: row.clientId,
+    stateHash: row.stateHash,
+    expiresAt: asMillis(row.expiresAt),
     attemptCount: row.attemptCount,
     maxAttempts: row.maxAttempts,
-    createdAt: row.createdAt.getTime(),
-    expiresAt: row.expiresAt.getTime(),
-    challengeExpiresAt: dateToMs(row.challengeExpiresAt),
-    authorizationCodeHash: row.authorizationCodeHash,
-    authorizationCodeExpiresAt: dateToMs(row.authorizationCodeExpiresAt),
-    consumedAt: dateToMs(row.consumedAt),
-    lockedAt: dateToMs(row.lockedAt),
-    authorizationCodeConsumedAt: dateToMs(row.authorizationCodeConsumedAt),
-    status: row.status as NativeHumanAuthTransactionStatus,
+    consumedAt: row.consumedAt ? asMillis(row.consumedAt) : null,
+    authorizationCodeHash: row.authorizationCodeHash ?? null,
+    authorizationCodeExpiresAt: row.authorizationCodeExpiresAt ? asMillis(row.authorizationCodeExpiresAt) : null,
+    authorizationCodeConsumedAt: row.authorizationCodeConsumedAt ? asMillis(row.authorizationCodeConsumedAt) : null,
+    createdAt: asMillis(row.createdAt),
   };
 }
 
-function knownCode(error: unknown): string | undefined {
-  return error instanceof Prisma.PrismaClientKnownRequestError ? error.code : undefined;
+function compoundTransactionHash(sourceDigest: string, transactionDigest: string): string {
+  return `${sourceDigest}.${transactionDigest}`;
 }
 
-function transactionExistsError(): CloudDomainError {
-  return new CloudDomainError("HUMAN_AUTH_TRANSACTION_EXISTS", "human auth transaction already exists", 409);
+function transactionSuffix(transactionDigest: string): string {
+  return `.${transactionDigest}`;
+}
+
+function knownCode(error: unknown): string | null {
+  return typeof error === "object" && error !== null && typeof (error as { code?: unknown }).code === "string"
+    ? (error as { code: string }).code
+    : null;
 }
 
 function persistenceUnavailableError(): CloudDomainError {
-  return new CloudDomainError("HUMAN_AUTH_PERSISTENCE_UNAVAILABLE", "native human auth durable schema is unavailable", 503);
+  return new CloudDomainError("HUMAN_AUTH_PERSISTENCE_UNAVAILABLE", "native human auth persistence is unavailable", 503);
 }
 
 /**
- * Prisma-backed native Human Auth persistence. Every state transition is
- * serialized so a process restart or a second Cloud instance cannot bypass
- * one-time challenge/code semantics. Rate-limit admission and challenge
- * attachment deliberately share the same SERIALIZABLE transaction.
+ * Prisma adapter over the existing HumanAuthChallenge table. It intentionally
+ * writes only the native XOR shape installed by migrations 0024–0026.
  */
 export class PrismaNativeHumanAuthStore implements NativeHumanAuthStore {
   private readonly prisma: PrismaDb;
@@ -77,67 +77,85 @@ export class PrismaNativeHumanAuthStore implements NativeHumanAuthStore {
     this.prisma = prisma as PrismaDb;
   }
 
-  private async serializable<T>(operation: (tx: PrismaTx) => Promise<T>): Promise<T> {
-    if (typeof this.prisma.$transaction !== "function") {
-      throw new CloudDomainError("HUMAN_AUTH_PERSISTENCE_UNAVAILABLE", "native human auth durable transaction is unavailable", 503);
-    }
+  private async serializable<T>(operation: (tx: PrismaDb) => Promise<T>): Promise<T> {
     let lastError: unknown;
-    for (let attempt = 0; attempt < SERIALIZATION_RETRIES; attempt += 1) {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
       try {
-        return await this.prisma.$transaction(
-          (tx: PrismaTx) => operation(tx),
-          { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
-        );
+        return await (this.prisma as any).$transaction((tx: PrismaDb) => operation(tx), { isolationLevel: "Serializable" });
       } catch (error) {
         lastError = error;
-        if (knownCode(error) === "P2021" || knownCode(error) === "P2022") throw persistenceUnavailableError();
-        // PostgreSQL serialization/deadlock failures are safe to retry because
-        // the callback transaction was rolled back before Prisma rejects it.
-        if (knownCode(error) !== "P2034" || attempt === SERIALIZATION_RETRIES - 1) throw error;
+        if (knownCode(error) !== "P2034" || attempt === 2) throw error;
       }
     }
     throw lastError;
   }
 
-  async createTransaction(input: Parameters<NativeHumanAuthStore["createTransaction"]>[0]): Promise<NativeHumanAuthTransactionRecord> {
+  async createChallengeWithRateLimit(input: Parameters<NativeHumanAuthStore["createChallengeWithRateLimit"]>[0]): Promise<NativeHumanAuthTransactionRecord> {
     try {
-      const row = await this.prisma.humanAuthChallenge.create({
-        data: {
-          id: input.id,
+      return await this.serializable(async (tx) => {
+        const existing = await tx.humanAuthChallenge.findFirst({
+          where: {
+            organizationId: input.organizationId,
+            authorityKind: "PLANLOOP_NATIVE",
+            transactionHash: { endsWith: transactionSuffix(input.transactionDigest) },
+          },
+        });
+        if (existing) throw new CloudDomainError("HUMAN_AUTH_CHALLENGE_REPLAY", "human auth challenge is already pending delivery", 409);
+        const window = {
           organizationId: input.organizationId,
-          stateHash: input.stateHash,
-          clientId: PLANLOOP_NATIVE_HUMAN_AUTH_CLIENT_ID,
-          redirectUri: PLANLOOP_NATIVE_HUMAN_AUTH_REDIRECT_URI,
-          audience: input.audience,
-          codeChallenge: input.codeChallenge,
-          codeChallengeMethod: "S256",
-          subjectHash: null,
-          rateSourceKeyHash: null,
-          challengeHash: null,
-          attemptCount: 0,
-          maxAttempts: input.maxAttempts,
-          createdAt: new Date(input.createdAt),
-          expiresAt: new Date(input.expiresAt),
-          challengeExpiresAt: null,
-          authorizationCodeHash: null,
-          authorizationCodeExpiresAt: null,
-          consumedAt: null,
-          lockedAt: null,
-          authorizationCodeConsumedAt: null,
-          status: "EMAIL_PENDING",
-        },
+          authorityKind: "PLANLOOP_NATIVE",
+          createdAt: { gte: new Date(input.now - input.windowMs), lte: new Date(input.now) },
+        };
+        const [subjectCount, sourceCount] = await Promise.all([
+          tx.humanAuthChallenge.count({ where: { ...window, emailNormalized: input.emailNormalized } }),
+          tx.humanAuthChallenge.count({ where: { ...window, transactionHash: { startsWith: `${input.sourceDigest}.` } } }),
+        ]);
+        if (subjectCount >= input.subjectLimit || sourceCount >= input.sourceLimit) {
+          throw new CloudDomainError("HUMAN_AUTH_RATE_LIMITED", "human verification rate limit exceeded", 429);
+        }
+        const row = await tx.humanAuthChallenge.create({
+          data: {
+            id: input.id,
+            organizationId: input.organizationId,
+            authorityKind: "PLANLOOP_NATIVE",
+            purpose: "LOGIN",
+            identityBindingId: null,
+            nativeUserId: input.nativeUserId,
+            nativeMembershipId: input.nativeMembershipId,
+            emailNormalized: input.emailNormalized,
+            transactionHash: compoundTransactionHash(input.sourceDigest, input.transactionDigest),
+            otpHash: input.otpHash,
+            codeChallenge: input.codeChallenge,
+            redirectUri: PLANLOOP_NATIVE_HUMAN_AUTH_REDIRECT_URI,
+            clientId: PLANLOOP_NATIVE_HUMAN_AUTH_CLIENT_ID,
+            stateHash: input.stateHash,
+            expiresAt: new Date(input.expiresAt),
+            maxAttempts: input.maxAttempts,
+            createdAt: new Date(input.createdAt),
+          },
+        });
+        return toRecord(row);
       });
-      return toRecord(row);
     } catch (error) {
-      if (knownCode(error) === "P2002") throw transactionExistsError();
       if (knownCode(error) === "P2021" || knownCode(error) === "P2022") throw persistenceUnavailableError();
       throw error;
     }
   }
 
-  async readTransaction(id: string): Promise<NativeHumanAuthTransactionRecord | null> {
+  async findChallengeByTransaction(input: Parameters<NativeHumanAuthStore["findChallengeByTransaction"]>[0]): Promise<NativeHumanAuthTransactionRecord | null> {
     try {
-      const row = await this.prisma.humanAuthChallenge.findUnique({ where: { id } });
+      const row = await this.prisma.humanAuthChallenge.findFirst({
+        where: {
+          organizationId: input.organizationId,
+          authorityKind: "PLANLOOP_NATIVE",
+          purpose: "LOGIN",
+          identityBindingId: null,
+          nativeUserId: input.nativeUserId,
+          nativeMembershipId: input.nativeMembershipId,
+          emailNormalized: input.emailNormalized,
+          transactionHash: { endsWith: transactionSuffix(input.transactionDigest) },
+        },
+      });
       return row ? toRecord(row) : null;
     } catch (error) {
       if (knownCode(error) === "P2021" || knownCode(error) === "P2022") throw persistenceUnavailableError();
@@ -145,129 +163,149 @@ export class PrismaNativeHumanAuthStore implements NativeHumanAuthStore {
     }
   }
 
-  async attachChallengeWithRateLimit(input: Parameters<NativeHumanAuthStore["attachChallengeWithRateLimit"]>[0]): Promise<NativeHumanAuthTransactionRecord> {
-    return this.serializable(async (tx) => {
-      const row = await tx.humanAuthChallenge.findUnique({ where: { id: input.id } });
-      if (!row || !equalDigest(row.stateHash, input.stateHash)) {
-        throw new CloudDomainError("HUMAN_AUTH_STATE_INVALID", "human auth state is invalid", 401);
-      }
-      if (row.expiresAt.getTime() <= input.now) {
-        throw new CloudDomainError("HUMAN_AUTH_TRANSACTION_EXPIRED", "human auth transaction has expired", 401);
-      }
-      if (row.status === "AUTHORIZED" || row.status === "CONSUMED") {
-        throw new CloudDomainError("HUMAN_AUTH_CHALLENGE_REPLAY", "human auth challenge was already consumed", 409);
-      }
-      if (row.status === "LOCKED") {
-        throw new CloudDomainError("HUMAN_AUTH_CHALLENGE_LOCKED", "human auth challenge is locked", 429);
-      }
-      // The row is attached before the outbound call. A retry must not mint a
-      // second OTP after an uncertain provider response.
-      if (row.status === "CHALLENGE_PENDING" && row.challengeHash !== null) {
-        throw new CloudDomainError("HUMAN_AUTH_CHALLENGE_REPLAY", "human auth challenge is already pending delivery", 409);
-      }
-      if (input.challengeExpiresAt <= input.now || input.challengeExpiresAt > row.expiresAt.getTime()) {
-        throw new CloudDomainError("HUMAN_AUTH_CONFIGURATION_INVALID", "human auth challenge expiry is outside the transaction bound", 500);
-      }
-      const window = { gte: new Date(input.now - input.windowMs), lte: new Date(input.now) };
-      const [subjectCount, sourceCount] = await Promise.all([
-        tx.humanAuthChallenge.count({ where: { organizationId: row.organizationId, subjectHash: input.subjectHash, createdAt: window } }),
-        tx.humanAuthChallenge.count({ where: { organizationId: row.organizationId, rateSourceKeyHash: input.rateSourceKeyHash, createdAt: window } }),
-      ]);
-      if (subjectCount >= input.subjectLimit || sourceCount >= input.sourceLimit) {
-        throw new CloudDomainError("HUMAN_AUTH_RATE_LIMITED", "human verification rate limit exceeded", 429);
-      }
-      const updated = await tx.humanAuthChallenge.update({
-        where: { id: input.id },
-        data: {
-          subjectHash: input.subjectHash,
-          rateSourceKeyHash: input.rateSourceKeyHash,
-          challengeHash: input.challengeHash,
-          attemptCount: 0,
-          challengeExpiresAt: new Date(input.challengeExpiresAt),
-          authorizationCodeHash: null,
-          authorizationCodeExpiresAt: null,
-          status: "CHALLENGE_PENDING",
-        },
-      });
-      return toRecord(updated);
-    });
-  }
-
   async consumeChallenge(input: Parameters<NativeHumanAuthStore["consumeChallenge"]>[0]): Promise<NativeHumanAuthTransactionRecord> {
-    const outcome = await this.serializable(async (tx) => {
-      const row = await tx.humanAuthChallenge.findUnique({ where: { id: input.id } });
-      if (!row || !equalDigest(row.stateHash, input.stateHash)) return { error: new CloudDomainError("HUMAN_AUTH_STATE_INVALID", "human auth state is invalid", 401) } as const;
-      if (row.status === "AUTHORIZED" || row.status === "CONSUMED") return { error: new CloudDomainError("HUMAN_AUTH_CHALLENGE_REPLAY", "human auth challenge was already consumed", 409) } as const;
-      if (row.status === "LOCKED") return { error: new CloudDomainError("HUMAN_AUTH_CHALLENGE_LOCKED", "human auth challenge is locked", 429) } as const;
-      if (row.status !== "CHALLENGE_PENDING" || !row.challengeHash) return { error: new CloudDomainError("HUMAN_AUTH_CHALLENGE_MISSING", "human auth challenge is not available", 401) } as const;
-      if (row.expiresAt.getTime() <= input.now || (row.challengeExpiresAt && row.challengeExpiresAt.getTime() <= input.now)) {
-        const updated = await tx.humanAuthChallenge.update({ where: { id: input.id }, data: { status: "EXPIRED" } });
-        return { error: new CloudDomainError("HUMAN_AUTH_CHALLENGE_EXPIRED", "human auth challenge has expired", 401), record: toRecord(updated) } as const;
-      }
-      if (!equalDigest(row.challengeHash, input.challengeHash)) {
-        const nextAttemptCount = row.attemptCount + 1;
-        const locked = nextAttemptCount >= row.maxAttempts;
-        const updated = await tx.humanAuthChallenge.update({
-          where: { id: input.id },
-          data: { attemptCount: nextAttemptCount, ...(locked ? { status: "LOCKED", lockedAt: new Date(input.now) } : {}) },
+    type Outcome = { record: NativeHumanAuthTransactionRecord } | { error: CloudDomainError };
+    try {
+      const outcome = await this.serializable<Outcome>(async (tx) => {
+        const row = await tx.humanAuthChallenge.findUnique({ where: { id: input.id } });
+        const now = new Date(input.now);
+        if (
+          !row
+          || row.organizationId !== input.organizationId
+          || row.authorityKind !== "PLANLOOP_NATIVE"
+          || row.purpose !== "LOGIN"
+          || row.identityBindingId !== null
+          || !row.nativeUserId
+          || !row.nativeMembershipId
+          || typeof row.transactionHash !== "string"
+          || !row.transactionHash.endsWith(transactionSuffix(input.transactionDigest))
+        ) return { error: new CloudDomainError("HUMAN_AUTH_VERIFICATION_INVALID", "human verification could not be completed", 401) };
+        if (row.consumedAt) {
+          return { error: new CloudDomainError(row.attemptCount >= row.maxAttempts ? "HUMAN_AUTH_CHALLENGE_LOCKED" : "HUMAN_AUTH_CHALLENGE_REPLAY", "human auth challenge was already consumed", row.attemptCount >= row.maxAttempts ? 429 : 409) };
+        }
+        if (row.expiresAt.getTime() <= input.now) {
+          await tx.humanAuthChallenge.updateMany({ where: { id: row.id, consumedAt: null }, data: { consumedAt: now } });
+          return { error: new CloudDomainError("HUMAN_AUTH_CHALLENGE_EXPIRED", "human auth challenge has expired", 401) };
+        }
+        if (row.otpHash !== input.otpHash) {
+          const nextAttemptCount = row.attemptCount + 1;
+          const update = await tx.humanAuthChallenge.updateMany({
+            where: { id: row.id, consumedAt: null, attemptCount: row.attemptCount },
+            data: { attemptCount: nextAttemptCount, ...(nextAttemptCount >= row.maxAttempts ? { consumedAt: now } : {}) },
+          });
+          if (update.count !== 1) return { error: new CloudDomainError("HUMAN_AUTH_CHALLENGE_REPLAY", "human auth challenge was already consumed", 409) };
+          return {
+            error: new CloudDomainError(
+              nextAttemptCount >= row.maxAttempts ? "HUMAN_AUTH_CHALLENGE_LOCKED" : "HUMAN_AUTH_CODE_INVALID",
+              nextAttemptCount >= row.maxAttempts ? "human auth challenge is locked" : "verification code is invalid",
+              nextAttemptCount >= row.maxAttempts ? 429 : 401,
+            ),
+          };
+        }
+        const data = {
+          consumedAt: now,
+          ...(input.authorizationCodeHash !== undefined && input.authorizationCodeExpiresAt !== undefined
+            ? { authorizationCodeHash: input.authorizationCodeHash, authorizationCodeExpiresAt: new Date(input.authorizationCodeExpiresAt) }
+            : {}),
+        };
+        const update = await tx.humanAuthChallenge.updateMany({
+          where: { id: row.id, otpHash: input.otpHash, consumedAt: null, attemptCount: row.attemptCount },
+          data,
         });
+        if (update.count !== 1) return { error: new CloudDomainError("HUMAN_AUTH_CHALLENGE_REPLAY", "human auth challenge was already consumed", 409) };
         return {
-          error: locked
-            ? new CloudDomainError("HUMAN_AUTH_CHALLENGE_LOCKED", "human auth challenge is locked", 429)
-            : new CloudDomainError("HUMAN_AUTH_CODE_INVALID", "verification code is invalid", 401),
-          record: toRecord(updated),
-        } as const;
-      }
-      const data = input.authorizationCodeHash !== undefined && input.authorizationCodeExpiresAt !== undefined
-        ? { authorizationCodeHash: input.authorizationCodeHash, authorizationCodeExpiresAt: new Date(input.authorizationCodeExpiresAt), status: "AUTHORIZED" }
-        : { status: "CONSUMED", consumedAt: new Date(input.now) };
-      return { record: toRecord(await tx.humanAuthChallenge.update({ where: { id: input.id }, data })) } as const;
-    });
-    if (outcome.error) throw outcome.error;
-    return outcome.record!;
+          record: toRecord({
+            ...row,
+            ...data,
+            authorizationCodeHash: input.authorizationCodeHash ?? row.authorizationCodeHash,
+            authorizationCodeExpiresAt: input.authorizationCodeExpiresAt === undefined ? row.authorizationCodeExpiresAt : new Date(input.authorizationCodeExpiresAt),
+          }),
+        };
+      });
+      if ("error" in outcome) throw outcome.error;
+      return outcome.record;
+    } catch (error) {
+      if (knownCode(error) === "P2021" || knownCode(error) === "P2022") throw persistenceUnavailableError();
+      throw error;
+    }
   }
 
   async authorizeWithPassword(input: Parameters<NativeHumanAuthStore["authorizeWithPassword"]>[0]): Promise<NativeHumanAuthTransactionRecord> {
-    const outcome = await this.serializable(async (tx) => {
-      const row = await tx.humanAuthChallenge.findUnique({ where: { id: input.id } });
-      if (!row || !equalDigest(row.stateHash, input.stateHash)) return { error: new CloudDomainError("HUMAN_AUTH_STATE_INVALID", "human auth state is invalid", 401) } as const;
-      if (row.expiresAt.getTime() <= input.now) {
-        const updated = await tx.humanAuthChallenge.update({ where: { id: row.id }, data: { status: "EXPIRED" } });
-        return { error: new CloudDomainError("HUMAN_AUTH_TRANSACTION_EXPIRED", "human auth transaction has expired", 401), record: toRecord(updated) } as const;
-      }
-      if (row.status === "AUTHORIZED" || row.status === "CONSUMED") return { error: new CloudDomainError("HUMAN_AUTH_PASSWORD_REPLAY", "password authorization was already consumed", 409) } as const;
-      if (row.status === "LOCKED") return { error: new CloudDomainError("HUMAN_AUTH_CHALLENGE_LOCKED", "human auth transaction is locked", 429) } as const;
-      const updated = await tx.humanAuthChallenge.update({
-        where: { id: row.id },
-        data: { subjectHash: input.subjectHash, authorizationCodeHash: input.authorizationCodeHash, authorizationCodeExpiresAt: new Date(input.authorizationCodeExpiresAt), status: "AUTHORIZED" },
+    try {
+      return await this.serializable(async (tx) => {
+        const existing = await tx.humanAuthChallenge.findFirst({
+          where: {
+            organizationId: input.organizationId,
+            authorityKind: "PLANLOOP_NATIVE",
+            transactionHash: { endsWith: transactionSuffix(input.transactionDigest) },
+          },
+        });
+        if (existing) throw new CloudDomainError("HUMAN_AUTH_PASSWORD_REPLAY", "password authorization was already consumed", 409);
+        const row = await tx.humanAuthChallenge.create({
+          data: {
+            id: input.id,
+            organizationId: input.organizationId,
+            authorityKind: "PLANLOOP_NATIVE",
+            purpose: "LOGIN",
+            identityBindingId: null,
+            nativeUserId: input.nativeUserId,
+            nativeMembershipId: input.nativeMembershipId,
+            emailNormalized: input.emailNormalized,
+            transactionHash: compoundTransactionHash(input.sourceDigest, input.transactionDigest),
+            otpHash: input.otpHash,
+            codeChallenge: input.codeChallenge,
+            redirectUri: PLANLOOP_NATIVE_HUMAN_AUTH_REDIRECT_URI,
+            clientId: PLANLOOP_NATIVE_HUMAN_AUTH_CLIENT_ID,
+            stateHash: input.stateHash,
+            expiresAt: new Date(input.authorizationCodeExpiresAt),
+            maxAttempts: 1,
+            consumedAt: new Date(input.now),
+            authorizationCodeHash: input.authorizationCodeHash,
+            authorizationCodeExpiresAt: new Date(input.authorizationCodeExpiresAt),
+            createdAt: new Date(input.now),
+          },
+        });
+        return toRecord(row);
       });
-      return { record: toRecord(updated) } as const;
-    });
-    if (outcome.error) throw outcome.error;
-    return outcome.record!;
+    } catch (error) {
+      if (knownCode(error) === "P2021" || knownCode(error) === "P2022") throw persistenceUnavailableError();
+      throw error;
+    }
   }
 
   async consumeAuthorizationCode(input: Parameters<NativeHumanAuthStore["consumeAuthorizationCode"]>[0]): Promise<NativeHumanAuthTransactionRecord> {
-    const outcome = await this.serializable(async (tx) => {
-      const row = await tx.humanAuthChallenge.findUnique({ where: { authorizationCodeHash: input.authorizationCodeHash } });
-      if (!row) return { error: new CloudDomainError("HUMAN_AUTH_CODE_INVALID", "authorization code is invalid", 401) } as const;
-      if (row.status === "CONSUMED" || row.authorizationCodeConsumedAt) return { error: new CloudDomainError("HUMAN_AUTH_CODE_REPLAY", "authorization code was already consumed", 409) } as const;
-      if (row.status !== "AUTHORIZED" || !row.authorizationCodeExpiresAt || row.authorizationCodeExpiresAt.getTime() <= input.now) {
-        const updated = await tx.humanAuthChallenge.update({ where: { id: row.id }, data: { status: "EXPIRED" } });
-        return { error: new CloudDomainError("HUMAN_AUTH_CODE_EXPIRED", "authorization code has expired", 401), record: toRecord(updated) } as const;
-      }
-      if (!equalDigest(row.stateHash, input.stateHash) || row.clientId !== input.clientId || row.redirectUri !== input.redirectUri || !equalDigest(row.codeChallenge, input.codeChallenge)) {
-        return { error: new CloudDomainError("HUMAN_AUTH_CODE_INVALID", "authorization code binding is invalid", 401) } as const;
-      }
-      const updated = await tx.humanAuthChallenge.update({ where: { id: row.id }, data: { status: "CONSUMED", authorizationCodeConsumedAt: new Date(input.now), consumedAt: new Date(input.now) } });
-      return { record: toRecord(updated) } as const;
-    });
-    if (outcome.error) throw outcome.error;
-    return outcome.record!;
+    type Outcome = { record: NativeHumanAuthTransactionRecord } | { error: CloudDomainError };
+    try {
+      const outcome = await this.serializable<Outcome>(async (tx) => {
+        const row = await tx.humanAuthChallenge.findUnique({ where: { authorizationCodeHash: input.authorizationCodeHash } });
+        const now = new Date(input.now);
+        if (!row || row.authorityKind !== "PLANLOOP_NATIVE" || row.identityBindingId !== null || !row.nativeUserId || !row.nativeMembershipId) {
+          return { error: new CloudDomainError("HUMAN_AUTH_CODE_INVALID", "authorization code is invalid", 401) };
+        }
+        if (row.authorizationCodeConsumedAt) return { error: new CloudDomainError("HUMAN_AUTH_CODE_REPLAY", "authorization code was already consumed", 409) };
+        if (!row.authorizationCodeExpiresAt || row.authorizationCodeExpiresAt.getTime() <= input.now) {
+          return { error: new CloudDomainError("HUMAN_AUTH_CODE_EXPIRED", "authorization code has expired", 401) };
+        }
+        const update = await tx.humanAuthChallenge.updateMany({
+          where: { id: row.id, authorizationCodeConsumedAt: null, authorizationCodeExpiresAt: { gt: now } },
+          data: { authorizationCodeConsumedAt: now },
+        });
+        if (update.count !== 1) return { error: new CloudDomainError("HUMAN_AUTH_CODE_REPLAY", "authorization code was already consumed", 409) };
+        return { record: toRecord({ ...row, authorizationCodeConsumedAt: now }) };
+      });
+      if ("error" in outcome) throw outcome.error;
+      return outcome.record;
+    } catch (error) {
+      if (knownCode(error) === "P2021" || knownCode(error) === "P2022") throw persistenceUnavailableError();
+      throw error;
+    }
   }
 }
 
-/** Production identity adapter over the existing canonical User.subjectHash. */
+/**
+ * Native principal adapter over current User.emailNormalized and active
+ * Membership. It never reads or rewrites User.subjectHash.
+ */
 export class PrismaNativeHumanAuthIdentityStore implements NativeHumanAuthIdentityStore {
   private readonly prisma: PrismaDb;
 
@@ -275,14 +313,69 @@ export class PrismaNativeHumanAuthIdentityStore implements NativeHumanAuthIdenti
     this.prisma = prisma as PrismaDb;
   }
 
-  async resolveUserBySubjectHash(input: { organizationId: string; subjectHash: string }): Promise<{ userId: string } | null> {
-    // Organization membership remains the existing authority boundary; this
-    // lookup only proves that the canonical User identity exists. Workspace
-    // membership and role are resolved by the existing membership resolver.
-    void input.organizationId;
+  async findNativePrincipalsByEmail(input: { organizationId: string; emailNormalized: string }): Promise<readonly NativeHumanPrincipal[]> {
     try {
-      const user = await this.prisma.user.findUnique({ where: { subjectHash: input.subjectHash }, select: { id: true } });
-      return user ? { userId: user.id } : null;
+      const rows = await this.prisma.user.findMany({
+        where: {
+          emailNormalized: input.emailNormalized,
+          active: true,
+          memberships: {
+            some: {
+              status: "ACTIVE",
+              workspace: { active: true, organizationId: input.organizationId, organization: { active: true } },
+            },
+          },
+        },
+        select: {
+          id: true,
+          emailNormalized: true,
+          active: true,
+          memberships: {
+            where: { status: "ACTIVE", workspace: { active: true, organizationId: input.organizationId, organization: { active: true } } },
+            select: { id: true, workspace: { select: { organizationId: true } } },
+            orderBy: { id: "asc" },
+          },
+        },
+        orderBy: { id: "asc" },
+      });
+      return rows.flatMap((user: any) => user.memberships.map((membership: any) => ({
+        userId: user.id,
+        membershipId: membership.id,
+        organizationId: input.organizationId,
+        emailNormalized: user.emailNormalized,
+      } satisfies NativeHumanPrincipal)));
+    } catch (error) {
+      if (knownCode(error) === "P2021" || knownCode(error) === "P2022") throw persistenceUnavailableError();
+      throw error;
+    }
+  }
+
+  async findNativePrincipal(input: { organizationId: string; userId: string; membershipId: string }): Promise<NativeHumanPrincipal | null> {
+    try {
+      const user = await this.prisma.user.findUnique({
+        where: { id: input.userId },
+        select: {
+          id: true,
+          emailNormalized: true,
+          active: true,
+          memberships: {
+            where: {
+              id: input.membershipId,
+              status: "ACTIVE",
+              workspace: { active: true, organizationId: input.organizationId, organization: { active: true } },
+            },
+            select: { id: true },
+          },
+        },
+      });
+      const membership = user?.memberships?.[0];
+      if (!user || user.active !== true || typeof user.emailNormalized !== "string" || !membership) return null;
+      return {
+        userId: user.id,
+        membershipId: membership.id,
+        organizationId: input.organizationId,
+        emailNormalized: user.emailNormalized,
+      };
     } catch (error) {
       if (knownCode(error) === "P2021" || knownCode(error) === "P2022") throw persistenceUnavailableError();
       throw error;

@@ -12,15 +12,18 @@ const schemaPath = join(cloudDir, "prisma", "schema.prisma");
 describe("0018 GoalRepoBinding append-only successor migration", () => {
   it("is the ordered forward migration after 0017", () => {
     const migrations = readdirSync(migrationsDir).filter((entry) => /^\d{4}_/.test(entry)).sort();
-    expect(migrations.at(-9)).toBe("0017_goal_lifecycle_closeout_escrow");
-    expect(migrations.at(-8)).toBe("0018_goal_repo_binding_append_only");
-    expect(migrations.at(-7)).toBe("0019_projects_card_persistence");
-    expect(migrations.at(-6)).toBe("0020_goal_git_custody_durable");
-    expect(migrations.at(-5)).toBe("0021_engineering_intent_persistence");
-    expect(migrations.at(-4)).toBe("0022_capability_policy_foundation");
-    expect(migrations.at(-3)).toBe("0023_proposal_decision_persistence");
-    expect(migrations.at(-2)).toBe("0024_native_human_auth_challenge");
-    expect(migrations.at(-1)).toBe("0025_password_credential");
+    expect(migrations.slice(migrations.indexOf("0017_goal_lifecycle_closeout_escrow"))).toEqual([
+      "0017_goal_lifecycle_closeout_escrow",
+      "0018_goal_repo_binding_append_only",
+      "0019_projects_card_persistence",
+      "0020_goal_git_custody_durable",
+      "0021_engineering_intent_persistence",
+      "0022_capability_policy_foundation",
+      "0023_proposal_decision_persistence",
+      "0024_cloud_native_human_auth_email_otp",
+      "0025_password_credential",
+      "0026_native_human_auth_principal",
+    ]);
   });
 
   it("drops only the legacy one-binding-per-version fence", () => {
