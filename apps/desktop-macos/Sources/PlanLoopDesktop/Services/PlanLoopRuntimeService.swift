@@ -140,7 +140,6 @@ final class PlanLoopRuntimeService: ObservableObject {
                     controlPlaneURL: managedRuntime.controlPlaneURL,
                     mappingsURL: managedRuntime.mappingsURL,
                     approvalsURL: managedRuntime.approvalsURL,
-                    googleAccountBindingURL: managedRuntime.googleAccountBindingURL,
                 ),
                 environment: environmentBuilder.environment(
                     runtimeDirectory: runtimeDirectory,

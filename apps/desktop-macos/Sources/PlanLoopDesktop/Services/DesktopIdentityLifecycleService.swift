@@ -477,6 +477,10 @@ final class DesktopIdentityLifecycleService: ObservableObject {
     private var activeLifecycleConfiguration: DesktopIdentityLifecycleConfiguration?
     private var pendingEnrollmentContext: PendingEnrollmentApprovalContext?
     private var activeDesktopLease: ActiveDesktopLeaseContext?
+    /// Cleanup is intentionally asynchronous so stopping authority never
+    /// blocks the UI. A later acquire must nevertheless wait for this task;
+    /// otherwise a quick stop/start can race the Cloud concurrency lease.
+    private var pendingDesktopLeaseReleaseTask: Task<Void, Never>?
 
     init(
         identity: any DesktopDeviceIdentity = DeviceIdentityStore(),
@@ -1321,6 +1325,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         deviceId: String,
         configuration: DesktopIdentityLifecycleConfiguration,
     ) async throws {
+        try await awaitPendingDesktopLeaseRelease()
         guard let leaseCloud = cloud as? any DesktopLeaseCloudAPI else {
             if managedRuntimeStore != nil { throw DesktopIdentityLifecycleError.desktopLeaseUnavailable }
             return
@@ -1741,7 +1746,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
     private func releaseDesktopLeaseIfHeld() {
         guard let lease = activeDesktopLease else { return }
         activeDesktopLease = nil
-        Task {
+        pendingDesktopLeaseReleaseTask = Task { [lease] in
             try? await lease.cloud.releaseDesktopLease(
                 accessToken: lease.accessToken,
                 deviceId: lease.deviceId,
@@ -1750,6 +1755,19 @@ final class DesktopIdentityLifecycleService: ObservableObject {
                 membershipId: lease.membershipId,
             )
         }
+    }
+
+    /// The local lifecycle may become stopped/failed as soon as it has revoked
+    /// its own authority. Before it asks Cloud for another desktop lease,
+    /// however, it must wait until the previous release request has completed.
+    /// This preserves fail-closed restart behavior without making `stop()` a
+    /// blocking UI operation.
+    private func awaitPendingDesktopLeaseRelease() async throws {
+        if let releaseTask = pendingDesktopLeaseReleaseTask {
+            await releaseTask.value
+            pendingDesktopLeaseReleaseTask = nil
+        }
+        try Task.checkCancellation()
     }
 
     private func trace(_ stage: String, detail: String = "", persistToFile: Bool = true) {
@@ -1774,6 +1792,13 @@ struct DesktopIdentityAuthority: Equatable {
     let sessionStatus: String
     let repositoryId: String?
     let activeGoalRef: String?
+    /// Goal-chain identifiers are populated only from a validated Genesis or
+    /// other Cloud-authoritative binding response. They remain nil on a
+    /// legacy/session-only authority, which deliberately keeps work-status
+    /// observations on V1.
+    let goalId: String?
+    let goalVersionId: String?
+    let goalRepoBindingId: String?
     let authorityRevision: Int
     let endpointIdentity: String?
     let managedRuntime: ManagedMCPRuntimeConfiguration?
@@ -1790,6 +1815,9 @@ struct DesktopIdentityAuthority: Equatable {
         sessionStatus: String,
         repositoryId: String?,
         activeGoalRef: String?,
+        goalId: String? = nil,
+        goalVersionId: String? = nil,
+        goalRepoBindingId: String? = nil,
         authorityRevision: Int,
         endpointIdentity: String?,
         managedRuntime: ManagedMCPRuntimeConfiguration?,
@@ -1805,6 +1833,9 @@ struct DesktopIdentityAuthority: Equatable {
         self.sessionStatus = sessionStatus
         self.repositoryId = repositoryId
         self.activeGoalRef = activeGoalRef
+        self.goalId = goalId
+        self.goalVersionId = goalVersionId
+        self.goalRepoBindingId = goalRepoBindingId
         self.authorityRevision = authorityRevision
         self.endpointIdentity = endpointIdentity
         self.managedRuntime = managedRuntime

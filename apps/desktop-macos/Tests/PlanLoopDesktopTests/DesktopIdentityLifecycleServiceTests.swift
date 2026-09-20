@@ -36,7 +36,7 @@ struct DesktopIdentityLifecycleServiceTests {
         #expect(authorities.compactMap { $0 }.last?.sessionId == MockLifecycleCloud.session)
 
         service.signOut()
-        try await Task.sleep(nanoseconds: 5_000_000)
+        try await waitUntil { cloud.leaseReleaseCount == 1 }
         #expect(service.snapshot.state == .stopped)
         #expect(cloud.leaseReleaseCount == 1)
         #expect((authorities.last ?? nil) == nil)
@@ -637,6 +637,7 @@ struct DesktopIdentityLifecycleServiceTests {
         #expect(cloud.heartbeatCount > 0)
         #expect(cloud.declarationCalls.isEmpty)
         #expect(cloud.bindingCount == 0)
+        try await waitUntil { cloud.leaseReleaseCount == 1 }
         #expect(cloud.leaseReleaseCount == 1)
     }
 
@@ -971,6 +972,7 @@ struct DesktopIdentityLifecycleServiceTests {
         #expect(cloud.endpointRegistrationCount == 0)
         #expect(cloud.heartbeatCount == 0)
         #expect(service.snapshot.message.contains("獨立授權"))
+        try await waitUntil { cloud.leaseReleaseCount == 1 }
         #expect(cloud.leaseReleaseCount == 1)
     }
 
@@ -1010,6 +1012,7 @@ struct DesktopIdentityLifecycleServiceTests {
         #expect(cloud.endpointRegistrationCount == 0)
         #expect(cloud.heartbeatCount == 0)
         #expect(service.snapshot.message.contains("獨立授權"))
+        try await waitUntil { cloud.leaseReleaseCount == 1 }
         #expect(cloud.leaseReleaseCount == 1)
     }
 
@@ -1036,6 +1039,7 @@ struct DesktopIdentityLifecycleServiceTests {
         try await waitUntil { service.snapshot.state == .failed }
 
         #expect(cloud.leaseAcquireCount == 1)
+        try await waitUntil { cloud.leaseReleaseCount == 1 }
         #expect(cloud.leaseReleaseCount == 1)
         #expect(cloud.endpointRegistrationCount == 0)
         #expect(cloud.declarationCallCount == 0)
@@ -1148,6 +1152,7 @@ struct DesktopIdentityLifecycleServiceTests {
 
         #expect(cloud.declarationCalls.isEmpty)
         #expect(cloud.bindingCount == 0)
+        try await waitUntil { cloud.leaseReleaseCount == 1 }
         #expect(cloud.leaseReleaseCount == 1)
     }
 

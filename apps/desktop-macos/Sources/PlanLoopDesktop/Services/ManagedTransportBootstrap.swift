@@ -52,11 +52,31 @@ struct ManagedTransportBootstrapResponse: Decodable, Equatable, Sendable {
              token, issuedAt, expiresAt, oneShot
     }
 
+    /// A keyed container restricted to `CodingKeys` cannot report unknown JSON
+    /// members: `allKeys` only contains keys representable by that key type.
+    /// Decode the envelope once with a dynamic key so shape validation covers
+    /// the complete raw object before reading the typed fields.
+    private struct AnyCodingKey: CodingKey {
+        let stringValue: String
+        let intValue: Int?
+
+        init?(stringValue: String) {
+            self.stringValue = stringValue
+            self.intValue = nil
+        }
+
+        init?(intValue: Int) {
+            self.stringValue = String(intValue)
+            self.intValue = intValue
+        }
+    }
+
     init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        let allKeys = Set(container.allKeys.map(\.stringValue))
+        let rawContainer = try decoder.container(keyedBy: AnyCodingKey.self)
+        let allKeys = Set(rawContainer.allKeys.map(\.stringValue))
         let allowedKeys = Set(CodingKeys.allCases.map(\.stringValue))
         guard allKeys == allowedKeys else { throw ManagedTransportBootstrapError.invalidResponse }
+        let container = try decoder.container(keyedBy: CodingKeys.self)
         kind = try container.decode(String.self, forKey: .kind)
         version = try container.decode(Int.self, forKey: .version)
         transport = try container.decode(String.self, forKey: .transport)
