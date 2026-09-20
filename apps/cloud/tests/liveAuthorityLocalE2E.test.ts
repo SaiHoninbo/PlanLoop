@@ -1,5 +1,6 @@
 import { createHash, createSecretKey, generateKeyPairSync, randomUUID, sign as signBytes } from "node:crypto";
 import { execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -53,6 +54,8 @@ const goalVersionId = "77777777-7777-4777-8777-777777777777";
 const bindingId = "88888888-8888-4888-8888-888888888888";
 const intentId = "intent-live-authority-e2e-1";
 const goalRef = "goal-live-authority-e2e-1";
+const defaultCodexBinary = "/Applications/ChatGPT.app/Contents/Resources/codex";
+const codexBinary = process.env.CODEX_BINARY ?? (existsSync(defaultCodexBinary) ? defaultCodexBinary : undefined);
 
 const provider: ProviderCandidate = {
   id: "provider-live-authority-e2e",
@@ -276,7 +279,7 @@ class ToggleableWriterLeaseStore implements WriterLeaseCustodyStore {
 }
 
 describe("live authority local E2E runtime", () => {
-  it("proves HTTP capability → Cloud readback → MCP reader → managed ingress → real app-server and fails closed", { timeout: 120_000 }, async () => {
+  it("proves HTTP capability → Cloud readback → MCP reader → managed ingress → real app-server and fails closed", { timeout: 120_000, skip: !codexBinary }, async () => {
     const fixture = await gitFixture();
     const codexHome = await mkdtemp(join(tmpdir(), "planloop-codex-home-e2e-"));
     const statusDigest = fixedStatusDigest();
@@ -375,7 +378,7 @@ describe("live authority local E2E runtime", () => {
       provider: workspaceProvider,
       reader,
       delegate,
-      createTransport: context => new CodexAppServerProcess({ binaryPath: process.env.CODEX_BINARY ?? "/Applications/ChatGPT.app/Contents/Resources/codex", cwd: context.repositoryPath, timeoutMs: 30_000, env: { ...process.env, CODEX_HOME: codexHome } }),
+      createTransport: context => new CodexAppServerProcess({ binaryPath: codexBinary!, cwd: context.repositoryPath, timeoutMs: 30_000, env: { ...process.env, CODEX_HOME: codexHome } }),
     });
     const runBinding: ManagedExecutionRunBinding & { branchRef: string } = {
       goalVersionId,
