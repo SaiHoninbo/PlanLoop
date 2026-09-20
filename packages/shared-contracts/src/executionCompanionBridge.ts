@@ -41,6 +41,8 @@ export const SAFE_ERROR_CODES = [
   "IDENTITY_MISMATCH",
   "EVIDENCE_HASH_MISMATCH",
   "INTERNAL_RETRYABLE",
+  "EXTERNAL_DEPENDENCY",
+  "MATERIAL_GATE_REQUIRED",
 ] as const;
 export type SafeErrorCode = typeof SAFE_ERROR_CODES[number];
 
