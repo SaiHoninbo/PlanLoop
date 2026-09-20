@@ -100,7 +100,131 @@ jobs:
 
       - name: Run MCP semantic projection tests
         working-directory: components/planloop-mcp
-        run: npm exec -- tsx --test tests/planloopSemantic.test.ts
+        run: npm exec -- tsx --test tests/planloopSemantic.test.ts tests/appsPmInteractiveSurface.test.ts
+
+  cloud:
+    name: Cloud check, test, and build
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Check out pull request
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            packages/shared-contracts/package-lock.json
+            apps/cloud/package-lock.json
+
+      - name: Install shared-contracts dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund --prefix packages/shared-contracts
+
+      - name: Build shared contracts for the Cloud file dependency
+        run: npm --prefix packages/shared-contracts run build
+
+      - name: Install Cloud dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund --prefix apps/cloud
+
+      - name: Type-check Cloud
+        run: npm --prefix apps/cloud run check
+
+      - name: Run Cloud regression tests
+        run: npm --prefix apps/cloud run test
+
+      - name: Build Cloud
+        run: npm --prefix apps/cloud run build
+
+  prisma-lineage:
+    name: Prisma validation and canonical lineage
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out pull request history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            packages/shared-contracts/package-lock.json
+            apps/cloud/package-lock.json
+
+      - name: Install shared-contracts dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund --prefix packages/shared-contracts
+
+      - name: Build shared contracts for the Cloud file dependency
+        run: npm --prefix packages/shared-contracts run build
+
+      - name: Install Cloud dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund --prefix apps/cloud
+
+      - name: Validate and generate Prisma client
+        run: |
+          npm --prefix apps/cloud run prisma:validate
+          npm --prefix apps/cloud run prisma:generate
+
+      - name: Guard canonical migration lineage
+        shell: bash
+        run: |
+          set -euo pipefail
+          migration_root="apps/cloud/prisma/migrations"
+          canonical_0024="$migration_root/0024_cloud_native_human_auth_email_otp/migration.sql"
+          canonical_0025="$migration_root/0025_password_credential/migration.sql"
+          canonical_0026="$migration_root/0026_native_human_auth_principal/migration.sql"
+          test -f "$canonical_0024"
+          test -f "$canonical_0025"
+          test -f "$canonical_0026"
+          test ! -e "$migration_root/0024_native_human_auth_challenge"
+          test ! -e "$migration_root/0027_native_human_auth_principal"
+          test "$(git hash-object "$canonical_0024")" = "1026bd2e0bb271c833820b5a5048c37cfb2beac7"
+          test "$(git hash-object "$canonical_0025")" = "b92f40c86bb8e5afd777eeadcac880448a074f76"
+          test "$(git hash-object "$canonical_0026")" = "8481b625632006e2058255cf336cb3af4064e19e"
+          test "$(wc -c < "$canonical_0026" | tr -d '[:space:]')" != "5917"
+          actual="$(find "$migration_root" -mindepth 1 -maxdepth 1 -type d -exec basename {} \; | sed -E 's/^([0-9]{4})_.*/\1/' | sort -n)"
+          expected="$(for number in $(seq 1 26); do printf '%04d\n' "$number"; done)"
+          diff -u <(printf '%s\n' "$expected") <(printf '%s\n' "$actual")
+
+  companion:
+    name: Companion check and test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out pull request
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: apps/browser-extension/package-lock.json
+
+      - name: Install Companion dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund --prefix apps/browser-extension
+
+      - name: Type-check Companion
+        run: npm --prefix apps/browser-extension run check
+
+      - name: Run Companion regression tests
+        run: npm --prefix apps/browser-extension run test
+
+  desktop:
+    name: Desktop Swift tests
+    runs-on: macos-14
+    timeout-minutes: 20
+    steps:
+      - name: Check out pull request
+        uses: actions/checkout@v4
+
+      - name: Run Desktop Swift tests
+        run: swift test --package-path apps/desktop-macos
 
   repository-integrity:
     name: Repository integrity
