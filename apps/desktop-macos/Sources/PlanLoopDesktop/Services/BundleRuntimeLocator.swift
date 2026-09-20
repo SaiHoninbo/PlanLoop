@@ -34,7 +34,7 @@ struct BundleRuntimeLocator {
     }
 
     var companionEntrypointURL: URL? {
-        companionRuntimeDirectory?.appendingPathComponent("dist/companionProcess.js", isDirectory: false)
+        companionRuntimeDirectory?.appendingPathComponent("dist/src/companionProcess.js", isDirectory: false)
     }
 
     func missingMCPResources() -> [String] {
