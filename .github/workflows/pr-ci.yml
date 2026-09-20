@@ -117,6 +117,9 @@ jobs:
           cache: npm
           cache-dependency-path: |
             packages/shared-contracts/package-lock.json
+            packages/planloop-review-skills/package-lock.json
+            components/planloop-mcp/package-lock.json
+            runtimes/codex-companion/package-lock.json
             apps/cloud/package-lock.json
 
       - name: Install shared-contracts dependencies
@@ -124,6 +127,18 @@ jobs:
 
       - name: Build shared contracts for the Cloud file dependency
         run: npm --prefix packages/shared-contracts run build
+
+      - name: Install review-skills dependencies for Cloud-imported MCP tests
+        run: npm ci --ignore-scripts --no-audit --no-fund --prefix packages/planloop-review-skills
+
+      - name: Build review skills for Cloud-imported MCP tests
+        run: npm --prefix packages/planloop-review-skills run build
+
+      - name: Install MCP dependencies for Cloud cross-lane tests
+        run: npm ci --ignore-scripts --no-audit --no-fund --prefix components/planloop-mcp
+
+      - name: Install Companion runtime dependencies for Cloud cross-lane tests
+        run: npm ci --ignore-scripts --no-audit --no-fund --prefix runtimes/codex-companion
 
       - name: Install Cloud dependencies
         run: npm ci --ignore-scripts --no-audit --no-fund --prefix apps/cloud
@@ -204,7 +219,28 @@ jobs:
         with:
           node-version: 24
           cache: npm
-          cache-dependency-path: apps/browser-extension/package-lock.json
+          cache-dependency-path: |
+            packages/shared-contracts/package-lock.json
+            runtimes/codex-companion/package-lock.json
+            apps/browser-extension/package-lock.json
+
+      - name: Install shared-contracts dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund --prefix packages/shared-contracts
+
+      - name: Build shared contracts for the Companion runtime file dependency
+        run: npm --prefix packages/shared-contracts run build
+
+      - name: Install Companion runtime dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund --prefix runtimes/codex-companion
+
+      - name: Build Companion runtime
+        run: npm --prefix runtimes/codex-companion run build
+
+      - name: Type-check Companion runtime
+        run: npm --prefix runtimes/codex-companion run check
+
+      - name: Run Companion runtime regression tests
+        run: npm --prefix runtimes/codex-companion run test
 
       - name: Install Companion dependencies
         run: npm ci --ignore-scripts --no-audit --no-fund --prefix apps/browser-extension
