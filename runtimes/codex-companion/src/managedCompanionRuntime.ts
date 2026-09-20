@@ -16,6 +16,10 @@ import {
   type LaneRunResult,
   type ContinuationLane,
 } from "./continuationEngine.js";
+import { isAbsolute } from "node:path";
+import { CodexAppServerProcess, type CodexAppServerTransport } from "./codexAppServerProcess.js";
+import { GitIsolatedWorkspaceProvider, type GitCommandRunner } from "./isolatedWorkspace.js";
+import type { ManagedExecutionWorkspaceContext } from "./managedExecutionWorkspace.js";
 
 /**
  * Owner-supplied continuation wiring for the real Companion execution path.
@@ -46,6 +50,64 @@ export interface ManagedCompanionRuntimeInput extends LiveManagedCodexExecutionI
   readonly trustedOperatorRuntimeEnabled: true;
   /** Optional owner-bound continuation path; omitted means no closeout execution is exposed. */
   readonly continuation?: ManagedCompanionContinuationInput;
+}
+
+/**
+ * Desktop-owned construction input for the real Companion product surface.
+ * The authenticated reader, admission delegate, and Cloud runtime/material
+ * channels remain owner-supplied callbacks; only the local execution
+ * providers are materialized here. Construction does not touch Git, spawn
+ * Codex, provision a trusted runtime, consume a grant, or execute a turn.
+ */
+export interface ProductionManagedCompanionRuntimeInput extends Omit<ManagedCompanionRuntimeInput, "provider" | "createTransport"> {
+  /** Canonical repository whose exact HEAD is checked only when a run is admitted. */
+  readonly canonicalRepositoryPath: string;
+  /** Disposable worktree parent. It must be absolute and is never persisted as authority. */
+  readonly isolatedWorkspaceRoot: string;
+  /** Bundled Codex executable; the app-server process is created lazily per admitted workspace. */
+  readonly codexBinaryPath: string;
+  readonly codexAppServerTimeoutMs?: number;
+  /** Injectable only for deterministic tests; production uses the existing Git runner. */
+  readonly gitCommandRunner?: GitCommandRunner;
+}
+
+export class ProductionManagedCompanionRuntimeConstructionError extends Error {
+  constructor(readonly code: "CANONICAL_REPOSITORY_PATH_REQUIRED" | "WORKSPACE_ROOT_REQUIRED" | "CODEX_BINARY_PATH_REQUIRED", message: string) {
+    super(message);
+    this.name = "ProductionManagedCompanionRuntimeConstructionError";
+  }
+}
+
+function requireAbsolutePath(value: unknown, field: ProductionManagedCompanionRuntimeConstructionError["code"]): string {
+  if (typeof value !== "string" || value.trim() !== value || value.length === 0 || !isAbsolute(value) || value.includes("\u0000")) {
+    throw new ProductionManagedCompanionRuntimeConstructionError(field, `${field} requires an absolute path`);
+  }
+  return value;
+}
+
+/**
+ * Compose the Desktop-owned production Companion runtime from the existing
+ * providers. This is a construction-only seam: the Git provider performs no
+ * command until an admitted ingress run, and the Codex app-server transport
+ * is created only after workspace/authority admission.
+ */
+export function createProductionManagedCompanionRuntime(
+  input: ProductionManagedCompanionRuntimeInput,
+): ManagedCompanionRuntime {
+  const canonicalRepositoryPath = requireAbsolutePath(input?.canonicalRepositoryPath, "CANONICAL_REPOSITORY_PATH_REQUIRED");
+  const isolatedWorkspaceRoot = requireAbsolutePath(input?.isolatedWorkspaceRoot, "WORKSPACE_ROOT_REQUIRED");
+  const codexBinaryPath = requireAbsolutePath(input?.codexBinaryPath, "CODEX_BINARY_PATH_REQUIRED");
+  const provider = new GitIsolatedWorkspaceProvider(canonicalRepositoryPath, isolatedWorkspaceRoot, input.gitCommandRunner);
+  const createTransport = (context: ManagedExecutionWorkspaceContext): CodexAppServerTransport => new CodexAppServerProcess({
+    binaryPath: codexBinaryPath,
+    cwd: context.path,
+    ...(input.codexAppServerTimeoutMs === undefined ? {} : { timeoutMs: input.codexAppServerTimeoutMs }),
+  });
+  return createManagedCompanionRuntime({
+    ...input,
+    provider,
+    createTransport,
+  });
 }
 
 export interface ManagedCompanionRuntime {

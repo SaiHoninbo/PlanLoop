@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   createManagedCompanionRuntime,
+  createProductionManagedCompanionRuntime,
   type AuthenticatedCloudMaterialAuthorizationTransport,
   type AuthoritativeWorkContextReader,
   type CodexAppServerTransport,
@@ -91,6 +92,43 @@ test("construction requires explicit trusted runtime and owner channels", () => 
     error => error instanceof Error
       && error.name === "ManagedCompanionRuntimeEntrypointError"
       && (error as Error & { code?: string }).code === "OWNER_CHANNELS_REQUIRED",
+  );
+});
+
+test("production construction wires the real providers without starting them", () => {
+  const { input, counters } = ownerInput();
+  const { provider: _fixtureProvider, createTransport: _fixtureTransport, ...owner } = input;
+  void _fixtureProvider;
+  void _fixtureTransport;
+  const companion = createProductionManagedCompanionRuntime({
+    ...owner,
+    canonicalRepositoryPath: "/private/tmp/planloop-companion-canonical",
+    isolatedWorkspaceRoot: "/private/tmp",
+    codexBinaryPath: "/usr/bin/true",
+    gitCommandRunner: async () => {
+      throw new Error("Git must remain lazy until an admitted execution run");
+    },
+  });
+
+  assert.deepEqual(Object.keys(companion).sort(), ["execute", "ingress", "recoverPending"]);
+  assert.deepEqual(counters(), { provisioningCalls: 0, executionCalls: 0 });
+});
+
+test("production construction rejects non-absolute provider paths", () => {
+  const { input } = ownerInput();
+  const { provider: _fixtureProvider, createTransport: _fixtureTransport, ...owner } = input;
+  void _fixtureProvider;
+  void _fixtureTransport;
+  assert.throws(
+    () => createProductionManagedCompanionRuntime({
+      ...owner,
+      canonicalRepositoryPath: "relative/repository",
+      isolatedWorkspaceRoot: "/private/tmp",
+      codexBinaryPath: "/usr/bin/true",
+    }),
+    error => error instanceof Error
+      && error.name === "ProductionManagedCompanionRuntimeConstructionError"
+      && (error as Error & { code?: string }).code === "CANONICAL_REPOSITORY_PATH_REQUIRED",
   );
 });
 
