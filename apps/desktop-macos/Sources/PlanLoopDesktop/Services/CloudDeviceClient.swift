@@ -79,7 +79,7 @@ struct ControlSessionResponse: Decodable {
     let sessionId: String
     let workspaceId: String
     let deviceId: String
-    let projectRef: String
+    let projectRef: String?
     let repositoryId: String?
     let activeGoalRef: String?
     let authorityRevision: Int
@@ -829,7 +829,7 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, @unchecked Se
         accessToken: String,
         deviceId: String,
         workspaceId: String,
-        projectRef: String,
+        projectRef: String?,
     ) async throws -> ControlSessionResponse {
         var request = bearerRequest(path: "v1/control-sessions", accessToken: accessToken)
         request.httpMethod = "POST"
@@ -2054,7 +2054,7 @@ private struct DesktopLeaseReleaseResponse: Decodable {
 private struct ControlSessionBody: Encodable {
     let deviceId: String
     let workspaceId: String
-    let projectRef: String
+    let projectRef: String?
 }
 
 private struct EndpointRegistrationBody: Encodable {

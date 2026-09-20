@@ -78,6 +78,19 @@ async function issueCapabilityFixture(
 }
 
 describe("control-session authority", () => {
+  it("allows a fresh zero-to-one session without a projectRef until explicit Genesis", async () => {
+    const devices = new InMemoryDeviceStore();
+    const store = new InMemoryControlPlaneStore();
+    await devices.saveDevice({ id: "device-1", organizationId: "org-1", workspaceId: "workspace-1", membershipId: "membership-1", publicKeyPem: "pem", status: "ACTIVE", lastHeartbeatAt: null });
+    store.addMembership("membership-1");
+
+    const session = await createControlSession(human, { workspaceId: "workspace-1", deviceId: "device-1", membershipId: "membership-1", projectRef: null }, store, devices, authorityNow);
+
+    expect(session.projectRef).toBeNull();
+    expect(session.activeGoalRef).toBeNull();
+    expect(session.authorityRevision).toBe(1);
+  });
+
   it("reuses one exact active session without creating a duplicate", async () => {
     const devices = new InMemoryDeviceStore();
     const store = new InMemoryControlPlaneStore();

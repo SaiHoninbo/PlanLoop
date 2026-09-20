@@ -87,7 +87,8 @@ export interface ControlPlaneStore {
 export interface CreateControlSessionInput {
   workspaceId: string;
   deviceId: string;
-  projectRef: string;
+  /** Null on a fresh zero-to-one session until the user explicitly admits Genesis. */
+  projectRef: string | null;
   membershipId: string;
 }
 
@@ -195,7 +196,7 @@ export async function createControlSession(
     throw new CloudDomainError("MEMBERSHIP_DEVICE_BINDING_INVALID", "device is not actively bound to the requesting membership", 403);
   }
 
-  const projectRef = assertProjectRef(input.projectRef);
+  const projectRef = input.projectRef === null ? null : assertProjectRef(input.projectRef);
 
   const activeSessions = await store.findActiveSessionsByDeviceAndWorkspace(input.deviceId, input.workspaceId);
   if (activeSessions.length > 1) {

@@ -52,6 +52,9 @@ import {
   requestNativeHumanVerificationCode,
   resolveNativeHumanPrincipalByEmail,
   resolveNativeHumanPrincipalFromValidatedBearer,
+  PLANLOOP_NATIVE_HUMAN_AUTH_CLIENT_ID,
+  PLANLOOP_NATIVE_HUMAN_AUTH_PROVIDER_ID,
+  PLANLOOP_NATIVE_HUMAN_AUTH_REDIRECT_URI,
   startNativeHumanAuthorization,
   validateNativePlanLoopHumanBearer,
   verifyNativeHumanChallenge,
@@ -186,7 +189,7 @@ const materialAuthorizationConsumeSchema = z.object({
   consumptionRef: z.string().trim().min(1).max(256),
 }).strict();
 const capabilityPathSchema = z.object({ capabilityId: uuid }).strict();
-const controlSessionCreateSchema = z.object({ deviceId: uuid, workspaceId: uuid, projectRef: z.string().trim().min(1).max(256) }).strict();
+const controlSessionCreateSchema = z.object({ deviceId: uuid, workspaceId: uuid, projectRef: z.string().trim().min(1).max(256).nullable().optional() }).strict();
 const projectRefSchema = z.object({ projectRef: z.string().trim().min(1).max(256) }).strict();
 const repositoryBindSchema = z.object({ repositoryId: uuid }).strict();
 const activeGoalSchema = z.object({ activeGoalRef: z.string().trim().min(1).max(256) }).strict();
@@ -823,8 +826,37 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
         throw new CloudDomainError("PROVIDER_DISCOVERY_UNAVAILABLE", "provider discovery is not configured", 503);
       }
       const result = await store.findPublicProviders(body.organizationSlug);
-      if (!result || result.providers.length === 0) {
+      if (!result) {
         throw new CloudDomainError("ORGANIZATION_NOT_FOUND", "organization was not found", 404);
+      }
+      const humanAuthMode = dependencies.humanAuthMode ?? "LEGACY_COMPAT";
+      if (humanAuthMode === "NATIVE_ONLY") {
+        const native = dependencies.nativeHumanAuth;
+        if (!native) {
+          throw new CloudDomainError("HUMAN_AUTH_NATIVE_REQUIRED", "PlanLoop native human authentication is required", 503);
+        }
+        if (native.config.organizationId !== result.organizationId) {
+          throw new CloudDomainError("ORGANIZATION_MISMATCH", "native human authentication is bound to another organization", 503);
+        }
+        const issuer = native.config.issuer.replace(/\/$/u, "");
+        return reply.send({
+          organizationId: result.organizationId,
+          organizationSlug: result.organizationSlug,
+          providers: [{
+            providerBindingId: PLANLOOP_NATIVE_HUMAN_AUTH_PROVIDER_ID,
+            authorizationIssuer: native.config.issuer,
+            canonicalAudience: native.config.audience,
+            authorizationEndpoint: `${issuer}/v1/auth/human/authorize`,
+            tokenEndpoint: `${issuer}/v1/auth/human/token`,
+            clientId: PLANLOOP_NATIVE_HUMAN_AUTH_CLIENT_ID,
+            scopes: ["openid"],
+            pkceMethod: "S256" as const,
+            redirectUri: PLANLOOP_NATIVE_HUMAN_AUTH_REDIRECT_URI,
+          }],
+        });
+      }
+      if (result.providers.length === 0) {
+        throw new CloudDomainError("ORGANIZATION_NOT_FOUND", "organization has no enabled provider", 404);
       }
       return reply.send(result);
     } catch (error) {
@@ -1404,7 +1436,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
         membershipId: membership.membershipId,
         deviceId: body.deviceId,
       });
-      const session = await createControlSession({ ...identity, userId: membership.userId, membershipId: membership.membershipId, membershipActive: membership.membershipActive }, { ...body, membershipId: membership.membershipId }, dependencies.controlPlaneStore, dependencies.deviceStore);
+      const session = await createControlSession({ ...identity, userId: membership.userId, membershipId: membership.membershipId, membershipActive: membership.membershipActive }, { ...body, projectRef: body.projectRef ?? null, membershipId: membership.membershipId }, dependencies.controlPlaneStore, dependencies.deviceStore);
       return reply.code(201).send({ sessionId: session.id, workspaceId: session.workspaceId, deviceId: session.deviceId, projectRef: session.projectRef, repositoryId: session.repositoryId, activeGoalRef: session.activeGoalRef, authorityRevision: session.authorityRevision, status: session.status });
     } catch (error) {
       const domain = asCloudError(error, "CONTROL_SESSION_CREATE_REJECTED", 400);

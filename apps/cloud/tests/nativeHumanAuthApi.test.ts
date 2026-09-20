@@ -41,6 +41,75 @@ function runtime(nowRef: { value: number } = { value: 1_700_000_000_000 }): Nati
 }
 
 describe("native human auth HTTP seam", () => {
+  it("projects exactly one Cloud-owned Native provider in NATIVE_ONLY mode", async () => {
+    const native = runtime();
+    const providerStore = {
+      findCandidates: async () => [],
+      findPublicProviders: async (organizationSlug: string) => ({
+        organizationId: native.config.organizationId,
+        organizationSlug,
+        providers: [],
+      }),
+    } as any;
+    const app = buildCloudApp({
+      providerStore,
+      deviceStore: new InMemoryDeviceStore(),
+      nativeHumanAuth: native,
+      humanAuthMode: "NATIVE_ONLY",
+      resolveMembership: async () => ({ membershipActive: false, role: "none" }),
+    });
+
+    try {
+      const response = await app.inject({
+        method: "POST",
+        url: "/v1/identity/providers/discovery",
+        payload: { organizationSlug: "foodiebro" },
+      });
+      expect(response.statusCode).toBe(200);
+      expect(response.json()).toEqual({
+        organizationId: native.config.organizationId,
+        organizationSlug: "foodiebro",
+        providers: [{
+          providerBindingId: "planloop-native-human",
+          authorizationIssuer: issuer,
+          canonicalAudience: "planloop-desktop",
+          authorizationEndpoint: `${issuer}/v1/auth/human/authorize`,
+          tokenEndpoint: `${issuer}/v1/auth/human/token`,
+          clientId: "planloop-desktop",
+          scopes: ["openid"],
+          pkceMethod: "S256",
+          redirectUri: "com.planloop.desktop://oauth/callback",
+        }],
+      });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("fails closed when NATIVE_ONLY discovery has no native runtime", async () => {
+    const providerStore = {
+      findCandidates: async () => [],
+      findPublicProviders: async (organizationSlug: string) => ({
+        organizationId: "org-native-api-1",
+        organizationSlug,
+        providers: [],
+      }),
+    } as any;
+    const app = buildCloudApp({
+      providerStore,
+      deviceStore: new InMemoryDeviceStore(),
+      humanAuthMode: "NATIVE_ONLY",
+      resolveMembership: async () => ({ membershipActive: false, role: "none" }),
+    });
+    try {
+      const response = await app.inject({ method: "POST", url: "/v1/identity/providers/discovery", payload: { organizationSlug: "foodiebro" } });
+      expect(response.statusCode).toBe(503);
+      expect(response.json()).toEqual({ error: "HUMAN_AUTH_NATIVE_REQUIRED" });
+    } finally {
+      await app.close();
+    }
+  });
+
   it("routes the Desktop PKCE contract through PlanLoop verification and native bearer validation", async () => {
     const native = runtime();
     const app = buildCloudApp({

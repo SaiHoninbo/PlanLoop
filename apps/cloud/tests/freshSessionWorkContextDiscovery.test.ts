@@ -50,6 +50,82 @@ describe("pre-ControlSession fresh-session discovery", () => {
     expect(repositories.repositories).toEqual([repository]);
   });
 
+  it("resolves a Native identity through real Prisma-shaped rows and preserves explicit zero-to-one Genesis", async () => {
+    const nativeUserId = "77777777-7777-4777-8777-777777777777";
+    const nativeMembershipId = "44444444-4444-4444-8444-444444444444";
+    const db = {
+      user: {
+        findUnique: async () => ({ id: nativeUserId, active: true }),
+        findMany: async () => [],
+      },
+      membership: {
+        findMany: async () => [{ id: nativeMembershipId, role: "workspace_owner", workspaceId, workspace: { organizationId, displayName: "PlanLoop", active: true } }],
+        findFirst: async () => ({ id: nativeMembershipId }),
+      },
+      membershipRepositoryAssignment: {
+        findMany: async () => [],
+      },
+      engineeringIntent: {
+        findMany: async () => [],
+      },
+    } as any;
+    const resolvers = createFreshSessionDiscoveryResolvers({ prisma: db, subjectHashSecret: "unused-native-subject-hash-secret-32" });
+    const identity = {
+      subject: `planloop-native-user:${nativeUserId}`,
+      normalizedIssuer: "https://planloop.example",
+      organizationId,
+      providerBindingId: "planloop-native-human",
+      tenantClaimValue: null,
+      claims: {
+        pl_identity_authority: "PLANLOOP_NATIVE",
+        pl_org: organizationId,
+        pl_user: nativeUserId,
+        pl_membership: nativeMembershipId,
+      },
+    } as any;
+    const workspaces = await resolvers.resolveFreshSessionWorkspaces(identity);
+    expect(workspaces.identityResolution).toBe("NEW_ONLY");
+    expect(workspaces.workspaces).toEqual([{ ...workspace, membershipId: nativeMembershipId, role: "workspace_owner" }]);
+    const repositories = await resolvers.resolveFreshSessionRepositories(identity, workspaceId);
+    expect(repositories.repositories).toEqual([]);
+    const readback = await resolveFreshSessionWorkContextDiscovery(db, {
+      organizationId,
+      identityResolution: workspaces.identityResolution,
+      workspaceCandidates: workspaces.workspaces,
+      repositoryCandidates: repositories.repositories,
+    });
+    expect(readback.intentResolution).toBe("FIRST_USE_ZERO_INTENT");
+    expect(readback.selectedIntentId).toBeNull();
+    expect(readback.executionAuthorized).toBe(false);
+  });
+
+  it("fails closed on malformed Native claims instead of falling back to subject-hash identity", async () => {
+    let legacyLookupCount = 0;
+    const db = {
+      user: {
+        findUnique: async () => ({ id: "77777777-7777-4777-8777-777777777777", active: true }),
+        findMany: async () => { legacyLookupCount += 1; return []; },
+      },
+      membership: { findMany: async () => [] },
+    } as any;
+    const resolvers = createFreshSessionDiscoveryResolvers({ prisma: db, subjectHashSecret: "unused-native-subject-hash-secret-32" });
+    const identity = {
+      subject: "planloop-native-user:77777777-7777-4777-8777-777777777777",
+      normalizedIssuer: "https://planloop.example",
+      organizationId,
+      providerBindingId: "planloop-native-human",
+      tenantClaimValue: null,
+      claims: {
+        pl_identity_authority: "PLANLOOP_NATIVE",
+        pl_org: "wrong-organization",
+        pl_user: "77777777-7777-4777-8777-777777777777",
+        pl_membership: "44444444-4444-4444-8444-444444444444",
+      },
+    } as any;
+    await expect(resolvers.resolveFreshSessionWorkspaces(identity)).resolves.toEqual({ identityResolution: "NONE", userId: null, workspaces: [], truncated: false });
+    expect(legacyLookupCount).toBe(0);
+  });
+
   it("projects one existing workspace/repository/Intent without authorizing execution", async () => {
     const result = await resolveFreshSessionWorkContextDiscovery(prisma([{ id: "intent-1", currentRevision: 2, currentState: "INTENT_READY", goalId: null, updatedAt: new Date("2026-09-20T00:00:00.000Z") }]), {
       organizationId,

@@ -224,7 +224,7 @@ struct DesktopIdentityLifecycleServiceTests {
     }
 
     @Test
-    func cleanInstallBootstrapFailsClosedOnFirstUseWithoutIntent() async throws {
+    func cleanInstallBootstrapKeepsFirstUseAtExplicitGenesisBoundaryWithoutIntent() async throws {
         let cloud = MockLifecycleCloud()
         var readback = try Self.bootstrapFreshSessionReadback()
         let object: [String: Any] = [
@@ -273,13 +273,17 @@ struct DesktopIdentityLifecycleServiceTests {
         )
 
         service.start(configuration: DesktopConfiguration.cleanInstallBootstrap())
-        try await waitUntil { service.snapshot.state == .failed }
+        try await waitUntil { service.snapshot.state == .active }
 
         #expect(oauth.authorizeCount == 1)
-        #expect(cloud.challengeRequestCount == 0)
-        #expect(cloud.createdSessionCount == 0)
-        #expect(tokenStore.boundValue == nil)
-        #expect(service.snapshot.message.contains("Intent"))
+        #expect(cloud.challengeRequestCount == 1)
+        #expect(cloud.createdSessionCount == 1)
+        #expect(tokenStore.boundValue != nil)
+        #expect(service.currentAuthority?.projectRef == nil)
+        #expect(service.currentAuthority?.activeGoalRef == nil)
+        #expect(cloud.lastCreatedProjectRef == nil)
+        #expect(service.snapshot.state == .active)
+        service.stop()
     }
 
     @Test
@@ -1906,6 +1910,7 @@ private final class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseClo
     var requestedMembershipId = ""
     var requestedIdempotencyKey = ""
     var createdSessionDeviceId: String?
+    var lastCreatedProjectRef: String?
     var createdSessionCount = 0
     var challengeRequestCount = 0
     var enrollmentRequestCount = 0
@@ -2038,9 +2043,10 @@ private final class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseClo
         )
     }
 
-    func createControlSession(accessToken: String, deviceId: String, workspaceId: String, projectRef: String) async throws -> ControlSessionResponse {
+    func createControlSession(accessToken: String, deviceId: String, workspaceId: String, projectRef: String?) async throws -> ControlSessionResponse {
         createdSessionCount += 1
         createdSessionDeviceId = deviceId
+        lastCreatedProjectRef = projectRef
         return ControlSessionResponse(sessionId: Self.session, workspaceId: workspaceId, deviceId: deviceId, projectRef: projectRef, repositoryId: sessionRepositoryId, activeGoalRef: sessionActiveGoalRef, authorityRevision: 1, status: "ACTIVE")
     }
 
@@ -2289,7 +2295,7 @@ private final class MockLifecycleCloudWithoutRepositoryDiscovery: DesktopIdentit
         accessToken: String,
         deviceId: String,
         workspaceId: String,
-        projectRef: String,
+        projectRef: String?,
     ) async throws -> ControlSessionResponse {
         try await base.createControlSession(
             accessToken: accessToken,

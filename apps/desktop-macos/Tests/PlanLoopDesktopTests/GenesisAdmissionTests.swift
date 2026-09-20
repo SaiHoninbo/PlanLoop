@@ -303,7 +303,7 @@ private final class ExplicitGenesisSpy: DesktopIdentityCloudAPI, DesktopGenesisA
     func enroll(accessToken: String, deviceId: String, organizationId: String, workspaceId: String, membershipId: String, idempotencyKey: String, challengeId: String, nonce: String, issuedAt: String) async throws -> EnrollmentResponse { fatalError() }
     func enrollmentStatus(accessToken: String, requestId: String) async throws -> EnrollmentStatusResponse { fatalError() }
     func approveEnrollment(accessToken: String, requestId: String) async throws -> EnrollmentApprovalResponse { fatalError() }
-    func createControlSession(accessToken: String, deviceId: String, workspaceId: String, projectRef: String) async throws -> ControlSessionResponse { fatalError() }
+    func createControlSession(accessToken: String, deviceId: String, workspaceId: String, projectRef: String?) async throws -> ControlSessionResponse { fatalError() }
     func registerEndpoint(accessToken: String, deviceId: String, endpointIdentity: String) async throws -> EndpointRegistrationResponse { fatalError() }
     func sendHeartbeat(deviceId: String, organizationId: String, issuedAt: String, nonce: String, status: String, runtimeVersion: String) async throws -> HeartbeatResponse { fatalError() }
     func closeControlSession(accessToken: String, sessionId: String) async throws {}

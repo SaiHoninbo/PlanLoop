@@ -38,7 +38,7 @@ protocol DesktopIdentityCloudAPI: Sendable {
         accessToken: String,
         deviceId: String,
         workspaceId: String,
-        projectRef: String,
+        projectRef: String?,
     ) async throws -> ControlSessionResponse
     func registerEndpoint(
         accessToken: String,
@@ -189,7 +189,7 @@ struct DesktopIdentityLifecycleConfiguration {
     let organizationId: String
     let workspaceId: String
     let membershipId: String
-    let projectRef: String
+    let projectRef: String?
 
     init(configuration: DesktopConfiguration) throws {
         guard let cloudBaseURL = URL(string: configuration.cloudBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)),
@@ -199,7 +199,7 @@ struct DesktopIdentityLifecycleConfiguration {
               UUID(uuidString: configuration.organizationId) != nil,
               UUID(uuidString: configuration.workspaceId) != nil,
               UUID(uuidString: configuration.membershipId) != nil,
-              !configuration.projectRef.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+              configuration.projectRef.trimmingCharacters(in: .whitespacesAndNewlines).count <= 256 else {
             throw DesktopIdentityLifecycleError.invalidConfiguration
         }
         self.configuration = configuration
@@ -208,7 +208,8 @@ struct DesktopIdentityLifecycleConfiguration {
         self.organizationId = configuration.organizationId.lowercased()
         self.workspaceId = configuration.workspaceId.lowercased()
         self.membershipId = configuration.membershipId.lowercased()
-        self.projectRef = configuration.projectRef.trimmingCharacters(in: .whitespacesAndNewlines)
+        let projectRef = configuration.projectRef.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.projectRef = projectRef.isEmpty ? nil : projectRef
     }
 }
 
@@ -517,7 +518,8 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         guard let cloud = activeCloud as? any DesktopAuthoritativeEngineeringWorkStatusCloudAPI,
               let credential = activeCredential,
               let configuration = activeLifecycleConfiguration,
-              let authority = activeAuthority else {
+              let authority = activeAuthority,
+              let intentId = configuration.projectRef else {
             throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
         }
         let readback = try await cloud.fetchEngineeringWorkStatus(
@@ -525,7 +527,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
             organizationId: authority.organizationId,
             workspaceId: configuration.workspaceId,
             sessionId: authority.sessionId,
-            intentId: configuration.projectRef,
+            intentId: intentId,
             deviceId: authority.deviceId,
             currentBranch: currentBranch,
             currentHead: currentHead,
@@ -1012,13 +1014,9 @@ final class DesktopIdentityLifecycleService: ObservableObject {
               let membershipId = workspace.membershipId,
               UUID(uuidString: membershipId) != nil,
               membershipId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false,
-              readback.intentResolution == "AUTO_BOUND_SINGLE_INTENT",
-              readback.candidates.count == 1,
-              let selectedIntentId = readback.selectedIntentId,
-              let intent = readback.candidates.first,
-              intent.intentId == selectedIntentId,
               readback.intentScopeCompleteness == "COMPLETE",
-              !selectedIntentId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+              (readback.intentResolution == "FIRST_USE_ZERO_INTENT" && readback.candidates.isEmpty && readback.selectedIntentId == nil)
+                || (readback.intentResolution == "AUTO_BOUND_SINGLE_INTENT" && readback.candidates.count == 1 && readback.selectedIntentId == readback.candidates.first?.intentId && !(readback.selectedIntentId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)) else {
             throw DesktopIdentityLifecycleError.freshSessionWorkContextSelectionRequired
         }
 
@@ -1051,7 +1049,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         resolved.organizationId = organizationId
         resolved.workspaceId = workspaceId
         resolved.membershipId = normalizedMembershipId
-        resolved.projectRef = selectedIntentId
+        resolved.projectRef = readback.selectedIntentId ?? ""
         // The provider metadata is intentionally observed, not used as an
         // organization authority. It is referenced here to make that boundary
         // explicit and prevent future code from treating an issuer as account
@@ -1460,7 +1458,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
                 detail: "repositoryCount=\(managedRepositoryBindings.count); operation=\(operationDetail)",
             )
         }
-        if let managedRuntimeStore {
+        if let managedRuntimeStore, configuration.projectRef != nil {
             guard session.authorityRevision >= 1 else {
                 throw DesktopIdentityLifecycleError.responseBindingMismatch
             }
@@ -1513,7 +1511,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         // authority has been materialized (ACTIVE device, lease, session and
         // endpoint). The secret stays in this lifecycle owner and is handed
         // to the existing tunnel adapter through a one-shot callback.
-        if let managedRuntime, let endpointIdentity {
+        if managedRuntime != nil, let endpointIdentity {
             if let transportCloud = cloud as? any DesktopManagedTransportBootstrapCloudAPI {
                 let binding = ManagedTransportBootstrapBinding(
                     organizationId: configuration.organizationId,

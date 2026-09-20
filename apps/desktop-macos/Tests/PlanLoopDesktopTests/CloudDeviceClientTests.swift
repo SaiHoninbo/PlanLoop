@@ -206,6 +206,29 @@ struct CloudDeviceClientTests {
     }
 
     @Test
+    func providerDiscoveryAcceptsCloudOwnedNativeProviderProjection() async throws {
+        let native = Self.providerRecord(
+            bindingId: "planloop-native-human",
+            issuer: "https://planloop-staging.example",
+            audience: "planloop-desktop",
+            clientId: "planloop-desktop",
+            redirectUri: "com.planloop.desktop://oauth/callback",
+        )
+        ProviderDiscoveryURLProtocol.reset(
+            payload: Data(Self.providerPayload(providers: [native]).utf8),
+        )
+        let client = providerDiscoveryClient(collector: LockedTraceCollector())
+
+        let provider = try await client.discoverProvider(organizationSlug: "foodiebro")
+
+        #expect(provider.providerBindingId == "planloop-native-human")
+        #expect(provider.authorizationIssuer == "https://planloop-staging.example")
+        #expect(provider.canonicalAudience == "planloop-desktop")
+        #expect(provider.clientId == "planloop-desktop")
+        #expect(provider.scopes == ["openid"])
+    }
+
+    @Test
     func providerDiscoveryRejectsNon2xxWithoutRetry() async throws {
         ProviderDiscoveryURLProtocol.reset(
             statusCode: 403,

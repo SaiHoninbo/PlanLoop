@@ -109,11 +109,12 @@ function discoveryResolvers(options: { prisma: PrismaClient; subjectHashSecret: 
   resolveFreshSessionRepositories: (identity: ValidatedCloudIdentity, workspaceId: string) => Promise<FreshSessionRepositoryResolution>;
 } {
   const db = options.prisma as Db;
-  const resolveUser = async (identity: ValidatedCloudIdentity): Promise<{ status: FreshSessionDiscoveryIdentityStatus; userId: string | null }> => {
-    const native = nativeIdentityUser(identity);
-    if (native) {
+  const resolveUser = async (identity: ValidatedCloudIdentity): Promise<{ status: FreshSessionDiscoveryIdentityStatus; userId: string | null; nativeMembershipId?: string }> => {
+    const native = identity.providerBindingId === NATIVE_PROVIDER_ID ? nativeIdentityUser(identity) : null;
+    if (identity.providerBindingId === NATIVE_PROVIDER_ID) {
+      if (!native) return { status: "NONE", userId: null };
       const user = await db.user.findUnique({ where: { id: native.userId }, select: { id: true, active: true } });
-      return user?.active === true ? { status: "NEW_ONLY", userId: user.id } : { status: "NONE", userId: null };
+      return user?.active === true ? { status: "NEW_ONLY", userId: user.id, nativeMembershipId: native.membershipId } : { status: "NONE", userId: null };
     }
     const issuer = identity.subjectHashIssuer ?? identity.normalizedIssuer;
     const subject = identity.subjectHashSubject ?? identity.subject;
@@ -128,7 +129,7 @@ function discoveryResolvers(options: { prisma: PrismaClient; subjectHashSecret: 
   const resolveFreshSessionWorkspaces = async (identity: ValidatedCloudIdentity): Promise<FreshSessionWorkspaceResolution> => {
     const resolved = await resolveUser(identity);
     if (resolved.status === "NONE" || resolved.status === "AMBIGUOUS" || resolved.status === "SAME_USER_DUAL_MATCH" || !resolved.userId) return { identityResolution: resolved.status, userId: null, workspaces: [], truncated: false };
-    const rows = await db.membership.findMany({ where: { userId: resolved.userId, status: MembershipStatus.ACTIVE, workspace: { active: true, organizationId: identity.organizationId, organization: { active: true } } }, orderBy: [{ workspaceId: "asc" }, { id: "asc" }], take: MAX_CANDIDATES + 1, select: { id: true, role: true, workspaceId: true, workspace: { select: { organizationId: true, displayName: true, active: true } } } });
+    const rows = await db.membership.findMany({ where: { ...(resolved.nativeMembershipId ? { id: resolved.nativeMembershipId } : {}), userId: resolved.userId, status: MembershipStatus.ACTIVE, workspace: { active: true, organizationId: identity.organizationId, organization: { active: true } } }, orderBy: [{ workspaceId: "asc" }, { id: "asc" }], take: MAX_CANDIDATES + 1, select: { id: true, role: true, workspaceId: true, workspace: { select: { organizationId: true, displayName: true, active: true } } } });
     const seen = new Set<string>();
     const workspaces = rows.slice(0, MAX_CANDIDATES).map((row: any, index: number) => {
       if (!row || typeof row.id !== "string" || typeof row.workspaceId !== "string" || seen.has(row.workspaceId) || typeof row.role !== "string" || !/^.{1,64}$/u.test(row.role) || !row.workspace || row.workspace.organizationId !== identity.organizationId || row.workspace.active !== true || typeof row.workspace.displayName !== "string" || !/^.{1,256}$/u.test(row.workspace.displayName)) fail("FRESH_SESSION_WORKSPACE_CANDIDATE_INVALID", `fresh-session workspace candidate ${index + 1} is invalid`);
@@ -141,7 +142,7 @@ function discoveryResolvers(options: { prisma: PrismaClient; subjectHashSecret: 
   const resolveFreshSessionRepositories = async (identity: ValidatedCloudIdentity, workspaceId: string): Promise<FreshSessionRepositoryResolution> => {
     const resolved = await resolveUser(identity);
     if (resolved.status === "NONE" || resolved.status === "AMBIGUOUS" || resolved.status === "SAME_USER_DUAL_MATCH" || !resolved.userId) return { repositories: [], truncated: false };
-    const membership = await db.membership.findFirst({ where: { userId: resolved.userId, workspaceId, status: MembershipStatus.ACTIVE, workspace: { active: true, organizationId: identity.organizationId, organization: { active: true } } }, select: { id: true } });
+    const membership = await db.membership.findFirst({ where: { ...(resolved.nativeMembershipId ? { id: resolved.nativeMembershipId } : {}), userId: resolved.userId, workspaceId, status: MembershipStatus.ACTIVE, workspace: { active: true, organizationId: identity.organizationId, organization: { active: true } } }, select: { id: true } });
     if (!membership) return { repositories: [], truncated: false };
     if (!db.membershipRepositoryAssignment?.findMany) fail("FRESH_SESSION_REPOSITORY_RESOLUTION_UNAVAILABLE", "fresh-session repository candidate readback is not configured");
     let rows: any[];
