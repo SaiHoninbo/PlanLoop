@@ -27,20 +27,20 @@
   },
   "planloop_mcp": {
     "source_identity_type": "GIT_EXACT_HEAD",
-    "source_head_context": "5ff31e19bc0e89fd99d6d07ee33c62bd5eafa901",
+    "source_head_context": "9c690ad02324b725fd3e6e70003cd54cc2be3e11",
     "runtime_closure_paths": [
       "components/planloop-mcp",
       "packages/planloop-review-skills",
       "packages/shared-contracts"
     ],
-    "source_commit": "5ff31e19bc0e89fd99d6d07ee33c62bd5eafa901",
-    "source_tree": "47c141108dbad8072288e9dd9a7ad03090ab47f4",
+    "source_commit": "245fa95c79cd8c413a4473929ec2431331caf4cb",
+    "source_tree": "156255229c2645d1fd70d83fd1b303581bf8f0f5",
     "package_lock_sha256": "093cd8a5dfbc9063f58512afb4beae9ca34acfd3c294bc2c2a68d7b9c4e1c3fd",
     "artifact_sha256": "4fb14db1de8e0c7565e53600faa2c2f587db7be3c88b70dcada3ab516606a819"
   },
   "shared_contracts": {
-    "source_commit": "74dcec07c6533456109fd9941cd64bf3ca5918ab",
-    "source_tree": "8315f9fb65f27d6c534672894662ad9f8e080d0e",
+    "source_commit": "9c690ad02324b725fd3e6e70003cd54cc2be3e11",
+    "source_tree": "0f99519011daeb0ecf0152c2ea2fab1bcedccad1",
     "package_lock_sha256": "16365537365ead32cb72f0b9889cfeab5127a6ee9ffc1512f1fc1813399f93ed"
   },
   "review_skills": {
