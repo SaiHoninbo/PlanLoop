@@ -22,3 +22,5 @@ export * from "./authenticatedCloudRuntimeChannels.js";
 export * from "./executionResilience.js";
 export * from "./worktreeCustodyInventory.js";
 export * from "./managedCompanionRuntime.js";
+export * from "./stdioCompanionTransport.js";
+export * from "./companionProcess.js";

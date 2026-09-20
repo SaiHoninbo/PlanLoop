@@ -157,6 +157,8 @@ struct BundleRuntimeLocatorTests {
         let locator = BundleRuntimeLocator(bundle: bundle)
         #expect(locator.ripgrepURL?.path.hasSuffix("Contents/Resources/Runtime/rg") == true)
         #expect(locator.missingResources().contains("bundled ripgrep runtime") == false)
+        #expect(locator.companionEntrypointURL?.path.hasSuffix("Runtime/codex-companion/dist/companionProcess.js") == true)
+        #expect(locator.missingCompanionResources() == ["bundled PlanLoop Companion build"])
     }
 }
 
