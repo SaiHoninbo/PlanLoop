@@ -15,7 +15,14 @@ import {
   type FileMaterialAuthorizationStore,
   type LaneRunResult,
   type ContinuationLane,
+  type MaterialGateRequirement,
+  type MaterialReadyEvent,
 } from "./continuationEngine.js";
+import {
+  MaterialGateContinuationRuntime,
+  type MaterialGateReadinessVerifier,
+  type MaterialGateResumeResult,
+} from "./materialGateContinuation.js";
 import { isAbsolute } from "node:path";
 import { CodexAppServerProcess, type CodexAppServerTransport } from "./codexAppServerProcess.js";
 import { GitIsolatedWorkspaceProvider, type GitCommandRunner } from "./isolatedWorkspace.js";
@@ -34,6 +41,12 @@ export interface ManagedCompanionContinuationInput {
   readonly materialAuthorizationStore?: FileMaterialAuthorizationStore;
   readonly now?: () => Date;
   readonly maxTurns?: number;
+  /** Optional durable material-boundary adapter owned by the authenticated lifecycle. */
+  readonly materialGate?: {
+    readonly runtime: MaterialGateContinuationRuntime;
+    readonly requirement: MaterialGateRequirement;
+    readonly readinessVerifier: MaterialGateReadinessVerifier;
+  };
 }
 
 /**
@@ -119,6 +132,8 @@ export interface ManagedCompanionRuntime {
   readonly recoverPending: AuthenticatedTrustedOperatorRuntimeComposition["recoverPending"];
   /** Existing continuation engine driven through the product execution owner. */
   readonly continueUntilStop?: () => Promise<ContinuationRunResult>;
+  /** Reconciles one owner-verified material-ready event into the same execution. */
+  readonly resumeMaterialGate?: (event: MaterialReadyEvent) => Promise<MaterialGateResumeResult>;
 }
 
 export class ManagedCompanionRuntimeEntrypointError extends Error {
@@ -166,12 +181,39 @@ export function createManagedCompanionRuntime(
     ? new ContinuationCoordinator(input.continuation.checkpointStore, input.continuation.materialAuthorizationStore)
     : null;
   const continueUntilStop = input.continuation && continuation
-    ? async (): Promise<ContinuationRunResult> => continuation.runUntilStop(
-      input.continuation!.input,
-      input.continuation!.runner,
-      input.continuation!.now?.() ?? new Date(),
-      input.continuation!.maxTurns ?? 32,
-    )
+    ? async (): Promise<ContinuationRunResult> => {
+      const current = input.continuation!;
+      if (current.materialGate) {
+        const result = await current.materialGate.runtime.runUntilMaterialBoundary(
+          current.input,
+          current.runner,
+          current.materialGate.requirement,
+          current.now?.() ?? new Date(),
+        );
+        return result.result;
+      }
+      return continuation.runUntilStop(
+        current.input,
+        current.runner,
+        current.now?.() ?? new Date(),
+        current.maxTurns ?? 32,
+      );
+    }
+    : undefined;
+  const resumeMaterialGate = input.continuation?.materialGate
+    ? async (event: MaterialReadyEvent): Promise<MaterialGateResumeResult> => {
+      const current = input.continuation!;
+      const materialGate = current.materialGate!;
+      return materialGate.runtime.resumeFromMaterialReady({
+        event,
+        authority: current.input.authority,
+        request: current.input.request,
+        runner: current.runner,
+        executionAction: materialGate.requirement.action,
+        readinessVerifier: materialGate.readinessVerifier,
+        now: current.now?.() ?? new Date(),
+      });
+    }
     : undefined;
 
   return Object.freeze({
@@ -179,5 +221,6 @@ export function createManagedCompanionRuntime(
     execute: trustedOperatorRuntime.execute,
     recoverPending: trustedOperatorRuntime.recoverPending,
     ...(continueUntilStop ? { continueUntilStop } : {}),
+    ...(resumeMaterialGate ? { resumeMaterialGate } : {}),
   });
 }

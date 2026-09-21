@@ -1,4 +1,8 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 import {
   createManagedCompanionRuntime,
@@ -10,7 +14,16 @@ import {
   type IsolatedWorkspaceProvider,
   type JsonRpcMessage,
 } from "../src/index.js";
-import { createAuthoritySatisfactionRecord, type ContinuationLane } from "../src/continuationEngine.js";
+import {
+  createAuthoritySatisfactionRecord,
+  createMaterialGateRequirement,
+  FileContinuationCheckpointStore,
+  type ContinuationLane,
+  type MaterialReadyEvent,
+} from "../src/continuationEngine.js";
+import { MaterialGateContinuationRuntime } from "../src/materialGateContinuation.js";
+
+const digest = (value: string): string => createHash("sha256").update(value).digest("hex");
 
 function ownerInput() {
   const context = {
@@ -195,4 +208,99 @@ test("the production Companion owner drives multiple READY turns through runUnti
   assert.equal(result.turns, 2);
   assert.deepEqual(executed, [first.laneId, second.laneId]);
   assert.equal(result.after.outcome, "WAIT_FOR_DEPENDENCY");
+});
+
+test("the owner-bound Companion bridge resumes the same durable material wait", async () => {
+  const { input } = ownerInput();
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-companion-material-bridge-"));
+  try {
+    const authority = createAuthoritySatisfactionRecord({
+      recordId: "material-bridge-authority-1",
+      goalId: "goal-companion-entrypoint-v1",
+      workspaceId: "workspace-companion-entrypoint-v1",
+      repositoryId: "repository-companion-entrypoint-v1",
+      approvedScope: ["runtimes/codex-companion"],
+      allowedCapabilities: ["LOCAL_REPO_READONLY", "TEST_BUILD"],
+      authorityRevision: 5,
+      approvedBy: "human-1",
+      approvalEvidenceRef: "approval-material-bridge-1",
+      approvedAt: "2098-01-01T00:00:00.000Z",
+      validUntil: "2099-01-02T00:00:00.000Z",
+      executionContextId: "context-material-bridge-1",
+    });
+    const scopeDigest = digest("material-bridge-scope");
+    const targetDigest = digest("material-bridge-target");
+    const planDigest = digest("material-bridge-plan");
+    const requirement = createMaterialGateRequirement({
+      requirementId: "material-bridge-requirement-1",
+      goalId: authority.goalId,
+      repositoryId: authority.repositoryId,
+      action: "RUN_PRODUCT_CLOSURE_END_TO_END",
+      authorityRevision: authority.authorityRevision,
+      scopeDigest,
+      targetDigest,
+      planDigest,
+      requiredMaterial: ["PLANLOOP_PLATFORM_BOOTSTRAP_ISSUER"],
+      createdAt: "2099-01-01T00:00:00.000Z",
+    });
+    const checkpointStore = new FileContinuationCheckpointStore(path.join(tempDir, "checkpoint.json"));
+    const materialRuntime = new MaterialGateContinuationRuntime(checkpointStore);
+    let runnerCalls = 0;
+    const companion = createManagedCompanionRuntime({
+      ...input,
+      continuation: {
+        input: {
+          authority,
+          request: {
+            goalId: authority.goalId,
+            workspaceId: authority.workspaceId,
+            repositoryId: authority.repositoryId,
+            scope: authority.approvedScope,
+            capabilities: authority.allowedCapabilities,
+            authorityRevision: authority.authorityRevision,
+            scopeDigest,
+            targetDigest,
+            planDigest,
+          },
+          lanes: [{ laneId: "material-bridge-lane", mode: "READONLY", status: "READY", dependencies: [], scope: ["runtimes/codex-companion"] }],
+          operation: "DEPLOY",
+        },
+        runner: async lane => {
+          runnerCalls += 1;
+          return { laneId: lane.laneId, status: "PASS" };
+        },
+        checkpointStore,
+        now: () => new Date("2099-01-01T00:01:00.000Z"),
+        materialGate: {
+          runtime: materialRuntime,
+          requirement,
+          readinessVerifier: async () => ({ valid: true }),
+        },
+      },
+    });
+
+    const waiting = await companion.continueUntilStop!();
+    assert.equal(waiting.after.outcome, "WAITING_FOR_MATERIAL");
+    assert.equal(runnerCalls, 0);
+    const readyEvent: MaterialReadyEvent = {
+      contractVersion: 1,
+      requirementId: requirement.requirementId,
+      goalId: requirement.goalId,
+      repositoryId: requirement.repositoryId,
+      action: requirement.action,
+      authorityRevision: requirement.authorityRevision,
+      scopeDigest,
+      targetDigest,
+      planDigest,
+      materialRevision: "material-bridge-revision-1",
+      provenanceRef: "material-bridge-event-1",
+      observedAt: "2099-01-01T00:02:00.000Z",
+    };
+    const resumed = await companion.resumeMaterialGate!(readyEvent);
+    assert.equal(resumed.state, "RESUMED");
+    assert.equal(runnerCalls, 1);
+    assert.equal((await checkpointStore.read())?.materialRequirement?.status, "SATISFIED");
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true });
+  }
 });

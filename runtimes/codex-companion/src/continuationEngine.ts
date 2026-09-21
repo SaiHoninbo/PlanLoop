@@ -12,6 +12,11 @@ import path from "node:path";
 
 export const CONTINUATION_ENGINE_CONTRACT_VERSION = 1 as const;
 
+/** Durable material-gate wait metadata is intentionally separate from
+ * material authorization.  It records what must arrive, never the secret
+ * itself, so a suspended execution can be resumed without a new Goal turn. */
+export const MATERIAL_GATE_CONTINUATION_CONTRACT_VERSION = 1 as const;
+
 export const EXECUTION_RESILIENCE_CONTRACT_VERSION = 1 as const;
 
 export const EXECUTION_RESILIENCE_STATUSES = [
@@ -51,7 +56,7 @@ export interface ExecutionResilienceState {
 export const CONTINUATION_OUTCOMES = [
   "CONTINUE_READY_LANES", "WAIT_FOR_DEPENDENCY", "BLOCK_LANE_ONLY", "AUTO_REPAIR",
   "RUN_VERIFIER", "CLOSE_LANE", "CLOSE_GOAL", "DISCOVER_SUCCESSOR", "ADMIT_SUCCESSOR",
-  "HUMAN_MATERIAL_GATE", "FAIL_CLOSED",
+  "HUMAN_MATERIAL_GATE", "WAITING_FOR_MATERIAL", "FAIL_CLOSED",
 ] as const;
 export type ContinuationOutcome = (typeof CONTINUATION_OUTCOMES)[number];
 
@@ -280,6 +285,67 @@ export interface ContinuationCheckpoint {
   updatedAt: string;
   materialAuthorization?: MaterialAuthorizationGrant | null;
   executionResilience?: ExecutionResilienceState | null;
+  materialRequirement?: MaterialGateRequirement | null;
+}
+
+export type MaterialGateRequirementStatus = "WAITING" | "SATISFIED" | "INVALIDATED";
+
+/** Non-secret, exact identity of the material that may resume one execution. */
+export interface MaterialGateRequirement {
+  readonly contractVersion: typeof MATERIAL_GATE_CONTINUATION_CONTRACT_VERSION;
+  readonly requirementId: string;
+  readonly goalId: string;
+  readonly repositoryId: string;
+  readonly action: string;
+  readonly authorityRevision: number;
+  readonly scopeDigest: string;
+  readonly targetDigest: string | null;
+  readonly planDigest: string | null;
+  readonly requiredMaterial: readonly string[];
+  readonly createdAt: string;
+  readonly status: MaterialGateRequirementStatus;
+  readonly satisfiedAt: string | null;
+}
+
+export interface CreateMaterialGateRequirementInput {
+  readonly requirementId: string;
+  readonly goalId: string;
+  readonly repositoryId: string;
+  readonly action: string;
+  readonly authorityRevision: number;
+  readonly scopeDigest: string;
+  readonly targetDigest?: string | null;
+  readonly planDigest?: string | null;
+  readonly requiredMaterial: readonly string[];
+  readonly createdAt?: string;
+}
+
+/** An event contains only redacted provenance/freshness metadata. */
+export interface MaterialReadyEvent {
+  readonly contractVersion: typeof MATERIAL_GATE_CONTINUATION_CONTRACT_VERSION;
+  readonly requirementId: string;
+  readonly goalId: string;
+  readonly repositoryId: string;
+  readonly action: string;
+  readonly authorityRevision: number;
+  readonly scopeDigest: string;
+  readonly targetDigest: string | null;
+  readonly planDigest: string | null;
+  readonly materialRevision: string;
+  readonly provenanceRef: string;
+  readonly observedAt: string;
+}
+
+export interface MaterialReadyValidation {
+  readonly valid: boolean;
+  readonly reason:
+    | "PASS"
+    | "INVALID_RECORD"
+    | "REQUIREMENT_MISMATCH"
+    | "AUTHORITY_REVISION_MISMATCH"
+    | "SCOPE_DIGEST_MISMATCH"
+    | "TARGET_DIGEST_MISMATCH"
+    | "PLAN_DIGEST_MISMATCH";
 }
 
 export interface LaneRunResult {
@@ -292,6 +358,7 @@ export interface ContinuationCoordinatorInput {
   authority: AuthoritySatisfactionRecord | null;
   request: AuthorityEnvelopeRequest;
   materialAuthorization?: MaterialAuthorizationGrant | null;
+  materialRequirement?: MaterialGateRequirement | null;
   lanes: readonly ContinuationLane[];
   criteria?: readonly CriterionState[];
   operation?: ContinuationOperation;
@@ -354,6 +421,135 @@ const REQUEST_KEYS = ["goalId", "workspaceId", "repositoryId", "scope", "capabil
 const LANE_KEYS = ["laneId", "mode", "status", "dependencies", "scope", "requiredCapabilities", "repairable", "materialGate"] as const;
 const CRITERION_KEYS = ["criterionId", "status", "required", "materialGate"] as const;
 const MATERIAL_AUTHORIZATION_KEYS = ["contractVersion", "approvalRef", "goalId", "operation", "scopeDigest", "targetDigest", "planDigest", "authorityRevision", "approvedAt", "expiresAt", "status", "replayPolicy", "replayCount", "lastReplayedAt", "consumedAt", "consumedBy", "consumptionRef"] as const;
+const MATERIAL_GATE_REQUIREMENT_KEYS = ["contractVersion", "requirementId", "goalId", "repositoryId", "action", "authorityRevision", "scopeDigest", "targetDigest", "planDigest", "requiredMaterial", "createdAt", "status", "satisfiedAt"] as const;
+
+const MATERIAL_TEXT = /^[A-Za-z0-9][A-Za-z0-9_.:_-]{0,255}$/u;
+
+function materialText(value: unknown, field: string): string {
+  if (typeof value !== "string" || !MATERIAL_TEXT.test(value)) throw new Error(`${field} must be a safe material identifier`);
+  return value;
+}
+
+function materialList(values: readonly string[], field: string): readonly string[] {
+  if (!Array.isArray(values) || values.length === 0) throw new Error(`${field} must not be empty`);
+  const result = values.map((value, index) => materialText(value, `${field}[${index}]`));
+  if (new Set(result).size !== result.length) throw new Error(`${field} contains duplicates`);
+  return result;
+}
+
+function materialGateAction(value: unknown, field = "action"): string {
+  return materialText(value, field);
+}
+
+function materialGateTimestamp(value: unknown, field: string): string {
+  return timestamp(value as string, field);
+}
+
+export function createMaterialGateRequirement(input: CreateMaterialGateRequirementInput): MaterialGateRequirement {
+  if (!Number.isSafeInteger(input.authorityRevision) || input.authorityRevision < 1) {
+    throw new Error("material requirement authorityRevision must be positive");
+  }
+  return {
+    contractVersion: MATERIAL_GATE_CONTINUATION_CONTRACT_VERSION,
+    requirementId: materialText(input.requirementId, "requirementId"),
+    goalId: identifier(input.goalId, "goalId"),
+    repositoryId: identifier(input.repositoryId, "repositoryId"),
+    action: materialGateAction(input.action),
+    authorityRevision: input.authorityRevision,
+    scopeDigest: digest(input.scopeDigest, "scopeDigest"),
+    targetDigest: optionalDigest(input.targetDigest, "targetDigest"),
+    planDigest: optionalDigest(input.planDigest, "planDigest"),
+    requiredMaterial: materialList(input.requiredMaterial, "requiredMaterial"),
+    createdAt: materialGateTimestamp(input.createdAt ?? new Date().toISOString(), "createdAt"),
+    status: "WAITING",
+    satisfiedAt: null,
+  };
+}
+
+function normalizeMaterialGateRequirement(value: unknown): MaterialGateRequirement | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const raw = value as Record<string, unknown>;
+  try {
+    exactKeys(raw, MATERIAL_GATE_REQUIREMENT_KEYS, "material gate requirement");
+    requiredKeys(raw, MATERIAL_GATE_REQUIREMENT_KEYS, "material gate requirement");
+    if (raw.contractVersion !== MATERIAL_GATE_CONTINUATION_CONTRACT_VERSION) throw new Error("material gate requirement version is unsupported");
+    if (raw.status !== "WAITING" && raw.status !== "SATISFIED" && raw.status !== "INVALIDATED") throw new Error("material gate requirement status is invalid");
+    const base = createMaterialGateRequirement({
+      requirementId: raw.requirementId as string,
+      goalId: raw.goalId as string,
+      repositoryId: raw.repositoryId as string,
+      action: raw.action as string,
+      authorityRevision: raw.authorityRevision as number,
+      scopeDigest: raw.scopeDigest as string,
+      targetDigest: raw.targetDigest as string | null,
+      planDigest: raw.planDigest as string | null,
+      requiredMaterial: raw.requiredMaterial as string[],
+      createdAt: raw.createdAt as string,
+    });
+    const satisfiedAt = raw.satisfiedAt === null ? null : materialGateTimestamp(raw.satisfiedAt, "satisfiedAt");
+    if (raw.status === "WAITING" && satisfiedAt !== null) throw new Error("waiting material requirement cannot be satisfied");
+    if (raw.status === "SATISFIED" && satisfiedAt === null) throw new Error("satisfied material requirement needs satisfiedAt");
+    if (raw.status === "INVALIDATED" && satisfiedAt !== null) throw new Error("invalidated material requirement cannot be satisfied");
+    return { ...base, status: raw.status as MaterialGateRequirementStatus, satisfiedAt };
+  } catch {
+    return null;
+  }
+}
+
+export function validateMaterialReadyEvent(
+  event: MaterialReadyEvent | unknown,
+  requirement: MaterialGateRequirement,
+): MaterialReadyValidation {
+  const normalizedRequirement = normalizeMaterialGateRequirement(requirement);
+  if (!normalizedRequirement) return { valid: false, reason: "INVALID_RECORD" };
+  if (!event || typeof event !== "object" || Array.isArray(event)) return { valid: false, reason: "INVALID_RECORD" };
+  const raw = event as Record<string, unknown>;
+  try {
+    exactKeys(raw, [
+      "contractVersion", "requirementId", "goalId", "repositoryId", "action", "authorityRevision",
+      "scopeDigest", "targetDigest", "planDigest", "materialRevision", "provenanceRef", "observedAt",
+    ], "material ready event");
+    requiredKeys(raw, [
+      "contractVersion", "requirementId", "goalId", "repositoryId", "action", "authorityRevision",
+      "scopeDigest", "targetDigest", "planDigest", "materialRevision", "provenanceRef", "observedAt",
+    ], "material ready event");
+    if (raw.contractVersion !== MATERIAL_GATE_CONTINUATION_CONTRACT_VERSION) return { valid: false, reason: "INVALID_RECORD" };
+    const normalizedEvent = {
+      contractVersion: MATERIAL_GATE_CONTINUATION_CONTRACT_VERSION,
+      requirementId: materialText(raw.requirementId, "requirementId"),
+      goalId: identifier(raw.goalId as string, "goalId"),
+      repositoryId: identifier(raw.repositoryId as string, "repositoryId"),
+      action: materialGateAction(raw.action),
+      authorityRevision: raw.authorityRevision as number,
+      scopeDigest: digest(raw.scopeDigest, "scopeDigest"),
+      targetDigest: optionalDigest(raw.targetDigest, "targetDigest"),
+      planDigest: optionalDigest(raw.planDigest, "planDigest"),
+      materialRevision: materialText(raw.materialRevision, "materialRevision"),
+      provenanceRef: materialText(raw.provenanceRef, "provenanceRef"),
+      observedAt: materialGateTimestamp(raw.observedAt, "observedAt"),
+    } satisfies MaterialReadyEvent;
+    if (!Number.isSafeInteger(normalizedEvent.authorityRevision) || normalizedEvent.authorityRevision < 1) return { valid: false, reason: "INVALID_RECORD" };
+    if (normalizedEvent.requirementId !== normalizedRequirement.requirementId || normalizedEvent.goalId !== normalizedRequirement.goalId || normalizedEvent.repositoryId !== normalizedRequirement.repositoryId || normalizedEvent.action !== normalizedRequirement.action) return { valid: false, reason: "REQUIREMENT_MISMATCH" };
+    if (normalizedEvent.authorityRevision !== normalizedRequirement.authorityRevision) return { valid: false, reason: "AUTHORITY_REVISION_MISMATCH" };
+    if (normalizedEvent.scopeDigest !== normalizedRequirement.scopeDigest) return { valid: false, reason: "SCOPE_DIGEST_MISMATCH" };
+    if (normalizedEvent.targetDigest !== normalizedRequirement.targetDigest) return { valid: false, reason: "TARGET_DIGEST_MISMATCH" };
+    if (normalizedEvent.planDigest !== normalizedRequirement.planDigest) return { valid: false, reason: "PLAN_DIGEST_MISMATCH" };
+    return { valid: true, reason: "PASS" };
+  } catch {
+    return { valid: false, reason: "INVALID_RECORD" };
+  }
+}
+
+export function markMaterialGateRequirementSatisfied(
+  requirement: MaterialGateRequirement,
+  satisfiedAt = new Date().toISOString(),
+): MaterialGateRequirement {
+  const normalized = normalizeMaterialGateRequirement(requirement);
+  if (!normalized) throw new Error("MATERIAL_GATE_REQUIREMENT_INVALID");
+  if (normalized.status === "SATISFIED") return normalized;
+  if (normalized.status !== "WAITING") throw new Error("MATERIAL_GATE_REQUIREMENT_NOT_WAITING");
+  return { ...normalized, status: "SATISFIED", satisfiedAt: materialGateTimestamp(satisfiedAt, "satisfiedAt") };
+}
 
 function normalizeAuthorityRecord(value: unknown): AuthoritySatisfactionRecord | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
@@ -950,7 +1146,7 @@ export class FileContinuationCheckpointStore {
   constructor(private readonly filePath: string) {}
 
   async write(checkpoint: ContinuationCheckpoint): Promise<void> {
-    exactKeys(checkpoint as unknown as Record<string, unknown>, ["checkpointVersion", "goalId", "repositoryId", "authorityRecordId", "lanes", "criteria", "lastOutcome", "updatedAt", "materialAuthorization", "executionResilience"], "continuation checkpoint");
+    exactKeys(checkpoint as unknown as Record<string, unknown>, ["checkpointVersion", "goalId", "repositoryId", "authorityRecordId", "lanes", "criteria", "lastOutcome", "updatedAt", "materialAuthorization", "executionResilience", "materialRequirement"], "continuation checkpoint");
     if (checkpoint.checkpointVersion !== CONTINUATION_ENGINE_CONTRACT_VERSION) throw new Error("CONTINUATION_CHECKPOINT_VERSION_UNSUPPORTED");
     validateCheckpointState(checkpoint);
     const normalized = {
@@ -961,6 +1157,7 @@ export class FileContinuationCheckpointStore {
       updatedAt: timestamp(checkpoint.updatedAt, "updatedAt"),
       ...(checkpoint.materialAuthorization === undefined ? {} : { materialAuthorization: checkpoint.materialAuthorization }),
       ...(checkpoint.executionResilience === undefined ? {} : { executionResilience: checkpoint.executionResilience }),
+      ...(checkpoint.materialRequirement === undefined ? {} : { materialRequirement: checkpoint.materialRequirement === null ? null : normalizeMaterialGateRequirement(checkpoint.materialRequirement) }),
     };
     await fs.mkdir(path.dirname(this.filePath), { recursive: true, mode: 0o700 });
     const temporaryPath = `${this.filePath}.${process.pid}.${Date.now()}.tmp`;
@@ -980,7 +1177,7 @@ export class FileContinuationCheckpointStore {
     try {
       const value = JSON.parse(await fs.readFile(this.filePath, "utf8")) as ContinuationCheckpoint;
       if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("INVALID_CONTINUATION_CHECKPOINT");
-      exactKeys(value as unknown as Record<string, unknown>, ["checkpointVersion", "goalId", "repositoryId", "authorityRecordId", "lanes", "criteria", "lastOutcome", "updatedAt", "materialAuthorization", "executionResilience"], "continuation checkpoint");
+      exactKeys(value as unknown as Record<string, unknown>, ["checkpointVersion", "goalId", "repositoryId", "authorityRecordId", "lanes", "criteria", "lastOutcome", "updatedAt", "materialAuthorization", "executionResilience", "materialRequirement"], "continuation checkpoint");
       if (value.checkpointVersion !== CONTINUATION_ENGINE_CONTRACT_VERSION) throw new Error("CONTINUATION_CHECKPOINT_VERSION_UNSUPPORTED");
       validateCheckpointState(value);
       return {
@@ -991,6 +1188,7 @@ export class FileContinuationCheckpointStore {
         updatedAt: timestamp(value.updatedAt, "updatedAt"),
         ...(value.materialAuthorization === undefined ? {} : { materialAuthorization: value.materialAuthorization === null ? null : normalizeMaterialAuthorizationGrant(value.materialAuthorization) }),
         ...(value.executionResilience === undefined ? {} : { executionResilience: value.executionResilience }),
+        ...(value.materialRequirement === undefined ? {} : { materialRequirement: value.materialRequirement === null ? null : normalizeMaterialGateRequirement(value.materialRequirement) }),
       };
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
@@ -1018,6 +1216,13 @@ function validateCheckpointState(checkpoint: ContinuationCheckpoint): void {
   }
   if (checkpoint.materialAuthorization !== undefined && checkpoint.materialAuthorization !== null && !normalizeMaterialAuthorizationGrant(checkpoint.materialAuthorization)) throw new Error("INVALID_CONTINUATION_CHECKPOINT: material authorization");
   if (checkpoint.executionResilience !== undefined && checkpoint.executionResilience !== null) validateExecutionResilienceState(checkpoint.executionResilience);
+  if (checkpoint.materialRequirement !== undefined && checkpoint.materialRequirement !== null) {
+    const requirement = normalizeMaterialGateRequirement(checkpoint.materialRequirement);
+    if (!requirement) throw new Error("INVALID_CONTINUATION_CHECKPOINT: material requirement");
+    if (requirement.goalId !== checkpoint.goalId || requirement.repositoryId !== checkpoint.repositoryId) throw new Error("INVALID_CONTINUATION_CHECKPOINT: material requirement identity");
+    if (requirement.status === "WAITING" && checkpoint.lastOutcome !== "WAITING_FOR_MATERIAL") throw new Error("INVALID_CONTINUATION_CHECKPOINT: waiting requirement outcome mismatch");
+    if (requirement.status !== "WAITING" && checkpoint.lastOutcome === "WAITING_FOR_MATERIAL") throw new Error("INVALID_CONTINUATION_CHECKPOINT: terminal requirement outcome mismatch");
+  }
   if (!(CONTINUATION_OUTCOMES as readonly string[]).includes(checkpoint.lastOutcome)) throw new Error("INVALID_CONTINUATION_CHECKPOINT: last outcome");
 }
 
@@ -1134,6 +1339,7 @@ export class ContinuationCoordinator {
       updatedAt: updatedAt.toISOString(),
       ...(input.materialAuthorization === undefined ? {} : { materialAuthorization: input.materialAuthorization }),
       ...(input.executionResilience === undefined ? {} : { executionResilience: input.executionResilience }),
+      ...(input.materialRequirement === undefined ? {} : { materialRequirement: input.materialRequirement }),
     };
   }
 
@@ -1181,6 +1387,6 @@ export class ContinuationCoordinator {
     if (checkpoint.goalId !== request.goalId || checkpoint.repositoryId !== request.repositoryId || !authority || checkpoint.authorityRecordId !== authority.recordId) {
       throw new Error("CONTINUATION_REBIND_MISMATCH");
     }
-    return this.runUntilStop({ authority, request, materialAuthorization: checkpoint.materialAuthorization, executionResilience: checkpoint.executionResilience, lanes: checkpoint.lanes, criteria: checkpoint.criteria }, runner, now);
+    return this.runUntilStop({ authority, request, materialAuthorization: checkpoint.materialAuthorization, executionResilience: checkpoint.executionResilience, materialRequirement: checkpoint.materialRequirement, lanes: checkpoint.lanes, criteria: checkpoint.criteria }, runner, now);
   }
 }

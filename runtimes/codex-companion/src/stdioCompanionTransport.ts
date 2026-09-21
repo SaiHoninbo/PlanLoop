@@ -200,6 +200,13 @@ function continuationOutcome(result: ContinuationRunResult): CompanionDirectiveE
         summary,
         safeError: safeError("MATERIAL_GATE_REQUIRED", "A material approval is required to continue.", false),
       };
+    case "WAITING_FOR_MATERIAL":
+      return {
+        eventType: "PROGRESS",
+        status: "PAUSED",
+        summary,
+        safeError: safeError("MATERIAL_GATE_REQUIRED", "Required material is unavailable; the same execution is durably waiting.", true),
+      };
     case "WAIT_FOR_DEPENDENCY":
     case "BLOCK_LANE_ONLY":
       return {
