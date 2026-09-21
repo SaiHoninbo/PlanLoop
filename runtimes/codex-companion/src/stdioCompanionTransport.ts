@@ -187,8 +187,9 @@ function eventFor(
   };
 }
 
-function continuationOutcome(result: ContinuationRunResult): CompanionDirectiveExecutionOutcome {
+function continuationOutcome(result: ContinuationRunResult): CompanionDirectiveExecutionOutcome | null {
   const outcome: ContinuationOutcome = result.after.outcome;
+  if (outcome === "WAITING_FOR_MATERIAL" && result.materialWaitNotification === "SUPPRESS") return null;
   const summary = `Continuation ${outcome} after ${result.turns} turn${result.turns === 1 ? "" : "s"}.`;
   switch (outcome) {
     case "CLOSE_GOAL":
@@ -333,7 +334,8 @@ export function createCompanionStdioSession(options: CompanionStdioSessionOption
           return;
         }
         const result = await continueUntilStop();
-        write(eventFor(request, lease, continuationOutcome(result), sequence++, now()));
+        const outcome = continuationOutcome(result);
+        if (outcome) write(eventFor(request, lease, outcome, sequence++, now()));
         return;
       }
       const executor = options.executeDirective;

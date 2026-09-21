@@ -65,6 +65,7 @@ function event(overrides: Partial<MaterialReadyEvent> = {}): MaterialReadyEvent 
     scopeDigest: digest("scope"),
     targetDigest: digest("target"),
     planDigest: digest("plan"),
+    environment: "UNKNOWN",
     materialRevision: "staging-material-revision-1",
     provenanceRef: "staging-authority-event-1",
     observedAt: "2026-09-18T12:01:00.000Z",
@@ -113,7 +114,62 @@ test("material boundary persists a non-secret WAITING_FOR_MATERIAL checkpoint", 
     const checkpoint = await store.read();
     assert.equal(checkpoint?.lastOutcome, "WAITING_FOR_MATERIAL");
     assert.equal(checkpoint?.materialRequirement?.status, "WAITING");
+    assert.equal(checkpoint?.materialRequirement?.notificationState, "EMITTED");
+    assert.equal(checkpoint?.materialRequirement?.handoffState, "UNRESOLVED");
     assert.doesNotMatch(JSON.stringify(checkpoint), /raw-secret-sentinel/);
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("unchanged waiting checkpoints emit once, suppress repeats, and survive restart", async () => {
+  const { directory, store } = await tempStore();
+  try {
+    let coordinatorCalls = 0;
+    let releases = 0;
+    const runtime = new MaterialGateContinuationRuntime(store, new ContinuationCoordinator(store), () => new Date("2026-09-18T12:00:00.000Z"), {
+      releaseForWait: async () => { releases += 1; },
+    });
+    const first = await runtime.runUntilMaterialBoundary(input(), async () => {
+      coordinatorCalls += 1;
+      return { laneId: "lane-1", status: "PASS" };
+    }, requirement(), new Date("2026-09-18T12:00:00.000Z"));
+    const second = await runtime.runUntilMaterialBoundary(input(), async () => {
+      coordinatorCalls += 1;
+      return { laneId: "lane-1", status: "PASS" };
+    }, requirement(), new Date("2026-09-18T12:01:00.000Z"));
+    const restarted = new MaterialGateContinuationRuntime(store);
+    const third = await restarted.runUntilMaterialBoundary(input(), async () => {
+      coordinatorCalls += 1;
+      return { laneId: "lane-1", status: "PASS" };
+    }, requirement(), new Date("2026-09-18T12:02:00.000Z"));
+    assert.equal(first.state, "WAITING_FOR_MATERIAL");
+    assert.equal(first.result.materialWaitNotification, "EMIT");
+    assert.equal(second.result.materialWaitNotification, "SUPPRESS");
+    assert.equal(third.result.materialWaitNotification, "SUPPRESS");
+    assert.equal(coordinatorCalls, 0);
+    assert.equal(releases, 1);
+    assert.equal((await store.read())?.materialRequirement?.notificationState, "EMITTED");
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("known material owner records a durable handoff without persisting secret material", async () => {
+  const { directory, store } = await tempStore();
+  try {
+    const knownRequirement = createMaterialGateRequirement({
+      ...requirement(),
+      acquisitionChannel: "APPROVED_STAGING_SECRET_CHANNEL",
+      materialOwner: "STAGING_OPERATOR",
+      requiredMaterial: ["PLANLOOP_PLATFORM_BOOTSTRAP_ISSUER"],
+    });
+    const runtime = new MaterialGateContinuationRuntime(store);
+    await runtime.runUntilMaterialBoundary(input(), async () => ({ laneId: "lane-1", status: "PASS" }), knownRequirement, new Date("2026-09-18T12:00:00.000Z"));
+    const checkpoint = await store.read();
+    assert.equal(checkpoint?.materialRequirement?.handoffState, "SENT");
+    assert.doesNotMatch(JSON.stringify(checkpoint), /raw-secret-sentinel/);
+    assert.doesNotMatch(JSON.stringify(checkpoint), /token|bearer|password/i);
   } finally {
     await fs.rm(directory, { recursive: true, force: true });
   }
@@ -184,6 +240,7 @@ test("material-ready identity mismatches fail closed without crossing the waitin
     { label: "authority revision", event: { authorityRevision: 2 }, reason: "AUTHORITY_REVISION_MISMATCH" },
     { label: "target", event: { targetDigest: digest("other-target") }, reason: "TARGET_DIGEST_MISMATCH" },
     { label: "plan", event: { planDigest: digest("other-plan") }, reason: "PLAN_DIGEST_MISMATCH" },
+    { label: "environment", event: { environment: "staging" }, reason: "REQUIREMENT_MISMATCH" },
   ];
   for (const current of cases) {
     const { directory, store } = await tempStore();
@@ -208,6 +265,26 @@ test("material-ready identity mismatches fail closed without crossing the waitin
     } finally {
       await fs.rm(directory, { recursive: true, force: true });
     }
+  }
+});
+
+test("stale material events do not wake a waiting execution", async () => {
+  const { directory, store } = await tempStore();
+  try {
+    const runtime = new MaterialGateContinuationRuntime(store);
+    await runtime.runUntilMaterialBoundary(input(), async () => ({ laneId: "lane-1", status: "PASS" }), requirement(), new Date("2026-09-18T12:00:00.000Z"));
+    const result = await runtime.resumeFromMaterialReady({
+      event: event({ observedAt: "2026-09-18T11:59:00.000Z" }),
+      authority: authority(),
+      request: input().request,
+      runner: async () => ({ laneId: "lane-1", status: "PASS" }),
+      executionAction: "RUN_PRODUCT_CLOSURE_END_TO_END",
+      readinessVerifier: async () => ({ valid: true }),
+    });
+    assert.equal(result.state, "WAITING_FOR_MATERIAL");
+    assert.equal(result.state === "WAITING_FOR_MATERIAL" ? result.reason : "", "STALE_EVENT");
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true });
   }
 });
 

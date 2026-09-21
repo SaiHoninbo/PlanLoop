@@ -302,6 +302,13 @@ export interface MaterialGateRequirement {
   readonly targetDigest: string | null;
   readonly planDigest: string | null;
   readonly requiredMaterial: readonly string[];
+  readonly environment: string;
+  readonly freshnessRequirement: "FRESH_REQUIRED";
+  readonly acquisitionChannel: string | null;
+  readonly materialOwner: string | null;
+  readonly notificationState: "PENDING" | "EMITTED";
+  readonly handoffState: "NOT_SENT" | "SENT" | "UNRESOLVED";
+  readonly lastMeaningfulStateTransitionAt: string;
   readonly createdAt: string;
   readonly status: MaterialGateRequirementStatus;
   readonly satisfiedAt: string | null;
@@ -317,6 +324,9 @@ export interface CreateMaterialGateRequirementInput {
   readonly targetDigest?: string | null;
   readonly planDigest?: string | null;
   readonly requiredMaterial: readonly string[];
+  readonly environment?: string;
+  readonly acquisitionChannel?: string | null;
+  readonly materialOwner?: string | null;
   readonly createdAt?: string;
 }
 
@@ -331,6 +341,7 @@ export interface MaterialReadyEvent {
   readonly scopeDigest: string;
   readonly targetDigest: string | null;
   readonly planDigest: string | null;
+  readonly environment: string;
   readonly materialRevision: string;
   readonly provenanceRef: string;
   readonly observedAt: string;
@@ -345,7 +356,8 @@ export interface MaterialReadyValidation {
     | "AUTHORITY_REVISION_MISMATCH"
     | "SCOPE_DIGEST_MISMATCH"
     | "TARGET_DIGEST_MISMATCH"
-    | "PLAN_DIGEST_MISMATCH";
+    | "PLAN_DIGEST_MISMATCH"
+    | "STALE_EVENT";
 }
 
 export interface LaneRunResult {
@@ -376,6 +388,8 @@ export interface ContinuationCoordinatorResult {
 
 export interface ContinuationRunResult extends ContinuationCoordinatorResult {
   turns: number;
+  /** The owner-facing wait notification is emitted once per unchanged requirement. */
+  materialWaitNotification?: "EMIT" | "SUPPRESS";
 }
 
 const IDENTIFIER = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u;
@@ -421,7 +435,7 @@ const REQUEST_KEYS = ["goalId", "workspaceId", "repositoryId", "scope", "capabil
 const LANE_KEYS = ["laneId", "mode", "status", "dependencies", "scope", "requiredCapabilities", "repairable", "materialGate"] as const;
 const CRITERION_KEYS = ["criterionId", "status", "required", "materialGate"] as const;
 const MATERIAL_AUTHORIZATION_KEYS = ["contractVersion", "approvalRef", "goalId", "operation", "scopeDigest", "targetDigest", "planDigest", "authorityRevision", "approvedAt", "expiresAt", "status", "replayPolicy", "replayCount", "lastReplayedAt", "consumedAt", "consumedBy", "consumptionRef"] as const;
-const MATERIAL_GATE_REQUIREMENT_KEYS = ["contractVersion", "requirementId", "goalId", "repositoryId", "action", "authorityRevision", "scopeDigest", "targetDigest", "planDigest", "requiredMaterial", "createdAt", "status", "satisfiedAt"] as const;
+const MATERIAL_GATE_REQUIREMENT_KEYS = ["contractVersion", "requirementId", "goalId", "repositoryId", "action", "authorityRevision", "scopeDigest", "targetDigest", "planDigest", "requiredMaterial", "environment", "freshnessRequirement", "acquisitionChannel", "materialOwner", "notificationState", "handoffState", "lastMeaningfulStateTransitionAt", "createdAt", "status", "satisfiedAt"] as const;
 
 const MATERIAL_TEXT = /^[A-Za-z0-9][A-Za-z0-9_.:_-]{0,255}$/u;
 
@@ -449,6 +463,7 @@ export function createMaterialGateRequirement(input: CreateMaterialGateRequireme
   if (!Number.isSafeInteger(input.authorityRevision) || input.authorityRevision < 1) {
     throw new Error("material requirement authorityRevision must be positive");
   }
+  const createdAt = materialGateTimestamp(input.createdAt ?? new Date().toISOString(), "createdAt");
   return {
     contractVersion: MATERIAL_GATE_CONTINUATION_CONTRACT_VERSION,
     requirementId: materialText(input.requirementId, "requirementId"),
@@ -460,7 +475,14 @@ export function createMaterialGateRequirement(input: CreateMaterialGateRequireme
     targetDigest: optionalDigest(input.targetDigest, "targetDigest"),
     planDigest: optionalDigest(input.planDigest, "planDigest"),
     requiredMaterial: materialList(input.requiredMaterial, "requiredMaterial"),
-    createdAt: materialGateTimestamp(input.createdAt ?? new Date().toISOString(), "createdAt"),
+    environment: materialText(input.environment ?? "UNKNOWN", "environment"),
+    freshnessRequirement: "FRESH_REQUIRED",
+    acquisitionChannel: input.acquisitionChannel === undefined || input.acquisitionChannel === null ? null : materialText(input.acquisitionChannel, "acquisitionChannel"),
+    materialOwner: input.materialOwner === undefined || input.materialOwner === null ? null : materialText(input.materialOwner, "materialOwner"),
+    notificationState: "PENDING",
+    handoffState: "NOT_SENT",
+    lastMeaningfulStateTransitionAt: createdAt,
+    createdAt,
     status: "WAITING",
     satisfiedAt: null,
   };
@@ -471,7 +493,7 @@ function normalizeMaterialGateRequirement(value: unknown): MaterialGateRequireme
   const raw = value as Record<string, unknown>;
   try {
     exactKeys(raw, MATERIAL_GATE_REQUIREMENT_KEYS, "material gate requirement");
-    requiredKeys(raw, MATERIAL_GATE_REQUIREMENT_KEYS, "material gate requirement");
+    requiredKeys(raw, ["contractVersion", "requirementId", "goalId", "repositoryId", "action", "authorityRevision", "scopeDigest", "targetDigest", "planDigest", "requiredMaterial", "createdAt", "status", "satisfiedAt"], "material gate requirement");
     if (raw.contractVersion !== MATERIAL_GATE_CONTINUATION_CONTRACT_VERSION) throw new Error("material gate requirement version is unsupported");
     if (raw.status !== "WAITING" && raw.status !== "SATISFIED" && raw.status !== "INVALIDATED") throw new Error("material gate requirement status is invalid");
     const base = createMaterialGateRequirement({
@@ -484,13 +506,33 @@ function normalizeMaterialGateRequirement(value: unknown): MaterialGateRequireme
       targetDigest: raw.targetDigest as string | null,
       planDigest: raw.planDigest as string | null,
       requiredMaterial: raw.requiredMaterial as string[],
+      environment: (raw.environment ?? "UNKNOWN") as string,
+      acquisitionChannel: (raw.acquisitionChannel ?? null) as string | null,
+      materialOwner: (raw.materialOwner ?? null) as string | null,
       createdAt: raw.createdAt as string,
     });
+    const freshnessRequirement = raw.freshnessRequirement === undefined ? "FRESH_REQUIRED" : raw.freshnessRequirement;
+    const notificationState = raw.notificationState === undefined ? "PENDING" : raw.notificationState;
+    const handoffState = raw.handoffState === undefined ? "NOT_SENT" : raw.handoffState;
+    const lastMeaningfulStateTransitionAt = raw.lastMeaningfulStateTransitionAt === undefined
+      ? base.createdAt
+      : materialGateTimestamp(raw.lastMeaningfulStateTransitionAt, "lastMeaningfulStateTransitionAt");
+    if (freshnessRequirement !== "FRESH_REQUIRED") throw new Error("material gate freshness requirement is invalid");
+    if (notificationState !== "PENDING" && notificationState !== "EMITTED") throw new Error("material gate notification state is invalid");
+    if (handoffState !== "NOT_SENT" && handoffState !== "SENT" && handoffState !== "UNRESOLVED") throw new Error("material gate handoff state is invalid");
     const satisfiedAt = raw.satisfiedAt === null ? null : materialGateTimestamp(raw.satisfiedAt, "satisfiedAt");
     if (raw.status === "WAITING" && satisfiedAt !== null) throw new Error("waiting material requirement cannot be satisfied");
     if (raw.status === "SATISFIED" && satisfiedAt === null) throw new Error("satisfied material requirement needs satisfiedAt");
     if (raw.status === "INVALIDATED" && satisfiedAt !== null) throw new Error("invalidated material requirement cannot be satisfied");
-    return { ...base, status: raw.status as MaterialGateRequirementStatus, satisfiedAt };
+    return {
+      ...base,
+      freshnessRequirement,
+      notificationState,
+      handoffState,
+      lastMeaningfulStateTransitionAt,
+      status: raw.status as MaterialGateRequirementStatus,
+      satisfiedAt,
+    };
   } catch {
     return null;
   }
@@ -507,11 +549,11 @@ export function validateMaterialReadyEvent(
   try {
     exactKeys(raw, [
       "contractVersion", "requirementId", "goalId", "repositoryId", "action", "authorityRevision",
-      "scopeDigest", "targetDigest", "planDigest", "materialRevision", "provenanceRef", "observedAt",
+      "scopeDigest", "targetDigest", "planDigest", "environment", "materialRevision", "provenanceRef", "observedAt",
     ], "material ready event");
     requiredKeys(raw, [
       "contractVersion", "requirementId", "goalId", "repositoryId", "action", "authorityRevision",
-      "scopeDigest", "targetDigest", "planDigest", "materialRevision", "provenanceRef", "observedAt",
+      "scopeDigest", "targetDigest", "planDigest", "environment", "materialRevision", "provenanceRef", "observedAt",
     ], "material ready event");
     if (raw.contractVersion !== MATERIAL_GATE_CONTINUATION_CONTRACT_VERSION) return { valid: false, reason: "INVALID_RECORD" };
     const normalizedEvent = {
@@ -524,6 +566,7 @@ export function validateMaterialReadyEvent(
       scopeDigest: digest(raw.scopeDigest, "scopeDigest"),
       targetDigest: optionalDigest(raw.targetDigest, "targetDigest"),
       planDigest: optionalDigest(raw.planDigest, "planDigest"),
+      environment: materialText(raw.environment, "environment"),
       materialRevision: materialText(raw.materialRevision, "materialRevision"),
       provenanceRef: materialText(raw.provenanceRef, "provenanceRef"),
       observedAt: materialGateTimestamp(raw.observedAt, "observedAt"),
@@ -534,6 +577,8 @@ export function validateMaterialReadyEvent(
     if (normalizedEvent.scopeDigest !== normalizedRequirement.scopeDigest) return { valid: false, reason: "SCOPE_DIGEST_MISMATCH" };
     if (normalizedEvent.targetDigest !== normalizedRequirement.targetDigest) return { valid: false, reason: "TARGET_DIGEST_MISMATCH" };
     if (normalizedEvent.planDigest !== normalizedRequirement.planDigest) return { valid: false, reason: "PLAN_DIGEST_MISMATCH" };
+    if (normalizedEvent.environment !== normalizedRequirement.environment) return { valid: false, reason: "REQUIREMENT_MISMATCH" };
+    if (normalizedRequirement.freshnessRequirement === "FRESH_REQUIRED" && Date.parse(normalizedEvent.observedAt) < Date.parse(normalizedRequirement.createdAt)) return { valid: false, reason: "STALE_EVENT" };
     return { valid: true, reason: "PASS" };
   } catch {
     return { valid: false, reason: "INVALID_RECORD" };
@@ -548,7 +593,8 @@ export function markMaterialGateRequirementSatisfied(
   if (!normalized) throw new Error("MATERIAL_GATE_REQUIREMENT_INVALID");
   if (normalized.status === "SATISFIED") return normalized;
   if (normalized.status !== "WAITING") throw new Error("MATERIAL_GATE_REQUIREMENT_NOT_WAITING");
-  return { ...normalized, status: "SATISFIED", satisfiedAt: materialGateTimestamp(satisfiedAt, "satisfiedAt") };
+  const completedAt = materialGateTimestamp(satisfiedAt, "satisfiedAt");
+  return { ...normalized, status: "SATISFIED", satisfiedAt: completedAt, lastMeaningfulStateTransitionAt: completedAt };
 }
 
 function normalizeAuthorityRecord(value: unknown): AuthoritySatisfactionRecord | null {

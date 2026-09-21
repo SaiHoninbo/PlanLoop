@@ -207,6 +207,40 @@ test("CONTINUE_CLOSEOUT invokes the owner-bound runUntilStop path without an int
   assert.match(event.summary, /2 turns/);
 });
 
+test("CONTINUE_CLOSEOUT suppresses repeated unchanged material-wait notifications", async () => {
+  const output = new PassThrough();
+  const chunks: Buffer[] = [];
+  output.on("data", chunk => chunks.push(Buffer.from(chunk)));
+  let calls = 0;
+  const waiting = {
+    turns: 0,
+    after: { outcome: "WAITING_FOR_MATERIAL" },
+    materialWaitNotification: "EMIT",
+  } as unknown as ContinuationRunResult;
+  const suppressed = {
+    turns: 0,
+    after: { outcome: "WAITING_FOR_MATERIAL" },
+    materialWaitNotification: "SUPPRESS",
+  } as unknown as ContinuationRunResult;
+  const { value, errors } = session(output, {
+    runtime: runtime({ continueUntilStop: async () => {
+      calls += 1;
+      return calls === 1 ? waiting : suppressed;
+    } }),
+  });
+  const closeout = { ...directive, directive: "CONTINUE_CLOSEOUT" as const };
+  await value.handleLine(JSON.stringify(capabilities));
+  await value.handleLine(JSON.stringify(lease));
+  await value.handleLine(JSON.stringify(closeout));
+  await value.handleLine(JSON.stringify({ ...closeout, messageId: "message-2", correlationId: "correlation-2", idempotencyKey: "request-2" }));
+  assert.equal(errors.length, 0);
+  assert.equal(calls, 2);
+  assert.equal(chunks.length, 1);
+  const event = JSON.parse(chunks[0].toString("utf8"));
+  assert.equal(event.status, "PAUSED");
+  assert.equal(event.safeError.code, "MATERIAL_GATE_REQUIRED");
+});
+
 test("Desktop-owned process entrypoint constructs once and does not execute on startup", async () => {
   const input = new PassThrough();
   const output = new PassThrough();

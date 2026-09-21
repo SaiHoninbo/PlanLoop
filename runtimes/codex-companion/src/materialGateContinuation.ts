@@ -10,6 +10,7 @@ import {
   type LaneRunResult,
   type MaterialGateRequirement,
   type MaterialReadyEvent,
+  evaluateContinuation,
   markMaterialGateRequirementSatisfied,
   validateMaterialReadyEvent,
 } from "./continuationEngine.js";
@@ -64,6 +65,64 @@ function requirementIdentityMatches(
   return checkpoint.goalId === requirement.goalId && checkpoint.repositoryId === requirement.repositoryId;
 }
 
+function sameRequirementIdentity(left: MaterialGateRequirement, right: MaterialGateRequirement): boolean {
+  return left.requirementId === right.requirementId
+    && left.goalId === right.goalId
+    && left.repositoryId === right.repositoryId
+    && left.action === right.action
+    && left.authorityRevision === right.authorityRevision
+    && left.scopeDigest === right.scopeDigest
+    && left.targetDigest === right.targetDigest
+    && left.planDigest === right.planDigest
+    && left.environment === right.environment
+    && left.freshnessRequirement === right.freshnessRequirement
+    && left.acquisitionChannel === right.acquisitionChannel
+    && left.materialOwner === right.materialOwner
+    && left.createdAt === right.createdAt
+    && left.requiredMaterial.length === right.requiredMaterial.length
+    && left.requiredMaterial.every((value, index) => value === right.requiredMaterial[index]);
+}
+
+function markWaitNotification(requirement: MaterialGateRequirement, now: Date): MaterialGateRequirement {
+  if (requirement.notificationState === "EMITTED") return requirement;
+  return {
+    ...requirement,
+    notificationState: "EMITTED",
+    handoffState: requirement.materialOwner || requirement.acquisitionChannel ? "SENT" : "UNRESOLVED",
+    lastMeaningfulStateTransitionAt: now.toISOString(),
+  };
+}
+
+function syntheticWaitingResult(
+  input: ContinuationCoordinatorInput,
+  checkpoint: ContinuationCheckpoint,
+  notification: "EMIT" | "SUPPRESS",
+  now: Date,
+): ContinuationRunResult {
+  const evaluation = evaluateContinuation({
+    authority: input.authority,
+    request: input.request,
+    materialAuthorization: input.materialAuthorization,
+    operation: input.operation,
+    lanes: checkpoint.lanes,
+    criteria: checkpoint.criteria,
+    successor: input.successor,
+  }, now);
+  return {
+    before: evaluation,
+    after: {
+      ...evaluation,
+      outcome: "WAITING_FOR_MATERIAL",
+      reason: "Required material is unavailable; the same execution is durably waiting.",
+    },
+    lanes: checkpoint.lanes,
+    results: [],
+    checkpoint,
+    turns: 0,
+    materialWaitNotification: notification,
+  };
+}
+
 /**
  * Durable same-Goal wait/resume primitive for a material boundary.  It is a
  * thin owner-side adapter around the existing continuation coordinator, not a
@@ -89,6 +148,26 @@ export class MaterialGateContinuationRuntime {
     if (input.request.scopeDigest !== requirement.scopeDigest || (input.request.targetDigest ?? null) !== requirement.targetDigest || (input.request.planDigest ?? null) !== requirement.planDigest) {
       throw new Error("MATERIAL_GATE_REQUIREMENT_SCOPE_MISMATCH");
     }
+    const existing = await this.checkpointStore.read();
+    if (existing?.lastOutcome === "WAITING_FOR_MATERIAL") {
+      const existingRequirement = existing.materialRequirement;
+      if (!existingRequirement || existingRequirement.status !== "WAITING") throw new Error("MATERIAL_GATE_CHECKPOINT_INCONSISTENT");
+      if (!sameRequirementIdentity(existingRequirement, requirement)) throw new Error("MATERIAL_GATE_REQUIREMENT_CHANGED");
+      const notification = existingRequirement.notificationState === "PENDING" ? "EMIT" : "SUPPRESS";
+      let checkpoint = existing;
+      let persistedRequirement = existingRequirement;
+      if (notification === "EMIT") {
+        persistedRequirement = markWaitNotification(existingRequirement, now);
+        checkpoint = { ...existing, materialRequirement: persistedRequirement, updatedAt: now.toISOString() };
+        await this.checkpointStore.write(checkpoint);
+      }
+      return {
+        state: "WAITING_FOR_MATERIAL",
+        result: syntheticWaitingResult(input, checkpoint, notification, now),
+        checkpoint,
+        requirement: persistedRequirement,
+      };
+    }
     const result = await this.coordinator.runUntilStop(
       { ...input, materialRequirement: null },
       runner,
@@ -105,8 +184,9 @@ export class MaterialGateContinuationRuntime {
         reason: "Required material is unavailable; the same execution is durably waiting.",
       },
       checkpoint,
+      materialWaitNotification: "EMIT",
     };
-    return { state: "WAITING_FOR_MATERIAL", result: waitingResult, checkpoint, requirement };
+    return { state: "WAITING_FOR_MATERIAL", result: waitingResult, checkpoint, requirement: checkpoint.materialRequirement ?? requirement };
   }
 
   async suspend(
@@ -116,14 +196,15 @@ export class MaterialGateContinuationRuntime {
   ): Promise<ContinuationCheckpoint> {
     if (!requirementIdentityMatches(checkpoint, requirement)) throw new Error("MATERIAL_GATE_REQUIREMENT_REBIND_MISMATCH");
     if (requirement.status !== "WAITING" || requirement.satisfiedAt !== null) throw new Error("MATERIAL_GATE_REQUIREMENT_NOT_WAITING");
+    const persistedRequirement = markWaitNotification(requirement, now);
     const waiting: ContinuationCheckpoint = {
       ...checkpoint,
       lastOutcome: "WAITING_FOR_MATERIAL",
       updatedAt: now.toISOString(),
-      materialRequirement: requirement,
+      materialRequirement: persistedRequirement,
     };
     await this.checkpointStore.write(waiting);
-    await this.hooks.releaseForWait?.({ checkpoint: waiting, requirement });
+    if (requirement.notificationState === "PENDING") await this.hooks.releaseForWait?.({ checkpoint: waiting, requirement: persistedRequirement });
     return waiting;
   }
 
