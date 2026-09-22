@@ -2,12 +2,14 @@
 
 Language: English · [繁體中文](README.zh-TW.md)
 
-PlanLoopMCP is a read-only filesystem connector. The Desktop-managed formal
-runtime uses local port 8888 (the `planloop-tunnel` upstream) with
-Cloud-validated repository discovery and request-scoped
-repository authority. It does not expose an ambient collection of local roots.
+PlanLoopMCP contains the existing read-only filesystem connector and the
+Cloud-authoritative Projects MCP surface. The filesystem connector's local
+8787/8888 processes are retained for migration and compatibility verification;
+they are not required by the cloud-native remote profile. The cloud-native
+profile exposes a remote `/mcp` endpoint that validates a PlanLoop human bearer
+against Cloud and does not expose an ambient collection of local roots.
 
-## Canonical public flow
+## Legacy filesystem flow (migration compatibility)
 
 ```text
 Desktop repository declaration
@@ -17,6 +19,27 @@ Desktop repository declaration
   → short-lived single-repository capability
   → list_dir / read_file / read_files / search_text
 ```
+
+## Cloud-native remote MCP profile
+
+The existing Cloud-authoritative Projects MCP implementation can run as a
+remote HTTP upstream without the Desktop-managed local runtime. Build and start
+the deployable profile with:
+
+```bash
+npm run build
+npm run start:cloud-native
+```
+
+The profile consumes the deployment platform's `PORT` (and `HOST`, when
+provided), requires `PLANLOOP_PROJECTS_PUBLIC_ORIGIN` plus
+`PLANLOOP_PROJECTS_CLOUD_URL` (or `PLANLOOP_CLOUD_URL`), and accepts only a
+PlanLoop human bearer validated by Cloud. It exposes `/mcp` and its protected
+resource metadata; it never selects the temporary `8787` lane, the managed
+`8888` lane, a local filesystem root, or Cloudflare Access as a normal-user
+authority. The existing `start` / `start:projects` commands remain available
+for local and compatibility verification until the remote deployment is
+separately qualified.
 
 The process may retain one non-authoritative `planloop` bootstrap root so its
 runtime identity and `/status` remain stable (`root_count=1`). Every public
@@ -54,7 +77,7 @@ alias before starting the runtime.
 Option `1` explicitly enables the MCP 2026 modern protocol on the public local
 8787 lane while retaining 2025 legacy compatibility. Direct generic runtime
 starts keep the modern gate closed, and the formal managed `8888` lane never
-inherits this opt-in. Both protocol lanes expose the same frozen set of 19
+inherits this opt-in. Both protocol lanes expose the same frozen set of 20
 readonly tools and annotations; enabling discovery does not add write access.
 
 To put a local bearer guard in front of 8787, explicitly set

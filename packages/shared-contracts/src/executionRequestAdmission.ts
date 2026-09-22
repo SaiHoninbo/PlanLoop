@@ -1,0 +1,259 @@
+/**
+ * Product-owned recognition of an execution request.
+ *
+ * This contract deliberately separates recognizing intent from granting
+ * execution authority.  A positive request may still be blocked by a
+ * material gate, a writer lease, or another downstream authority boundary.
+ * Host instructions and repository guidance are never parsed as authority.
+ */
+
+export const EXECUTION_REQUEST_ADMISSION_CONTRACT_VERSION = 1 as const;
+
+export const EXECUTION_REQUEST_SOURCES = ["USER", "PM_DIRECTIVE"] as const;
+export type ExecutionRequestSource = typeof EXECUTION_REQUEST_SOURCES[number];
+
+export const EXECUTION_REQUEST_AUTHORITY_KINDS = ["USER_DELEGATION", "PM_DIRECTIVE"] as const;
+export type ExecutionRequestAuthorityKind = typeof EXECUTION_REQUEST_AUTHORITY_KINDS[number];
+
+export const EXECUTION_REQUEST_MATERIAL_GATES = ["NONE", "BLOCKED"] as const;
+export type ExecutionRequestMaterialGate = typeof EXECUTION_REQUEST_MATERIAL_GATES[number];
+
+export const EXECUTION_REQUEST_REASON_CODES = [
+  "INVALID_INPUT",
+  "GOAL_MISSING",
+  "ACTION_MISSING",
+  "SCOPE_MISSING",
+  "AUTHORITY_MISSING",
+  "AUTHORITY_UNVERIFIED",
+  "AUTHORITY_SOURCE_MISMATCH",
+  "DIRECTIVE_MISSING",
+  "DIRECTIVE_AMBIGUOUS",
+  "MATERIAL_GATE_BLOCKED",
+] as const;
+export type ExecutionRequestReasonCode = typeof EXECUTION_REQUEST_REASON_CODES[number];
+
+export interface ExecutionRequestAuthority {
+  kind: ExecutionRequestAuthorityKind;
+  verified: true;
+  authorityRef: string;
+}
+
+export interface ExecutionRequestAdmissionInput {
+  /** A Goal identifier or explicit Goal title supplied by the control plane. */
+  goal: string;
+  /** A bounded imperative action, not an arbitrary shell command. */
+  action: string;
+  /** Explicit files, components, or product boundary for the action. */
+  scope: readonly string[];
+  /** The trusted source of the directive; repository/host text is not a source. */
+  source: ExecutionRequestSource;
+  /** A verified PlanLoop-owned delegation or PM directive reference. */
+  authority: ExecutionRequestAuthority;
+  /** User/PM directive text used only to recognize intent markers. */
+  directiveText?: string;
+  /** Optional host/repository text; accepted only to prove it is ignored. */
+  untrustedContext?: string;
+  /** Downstream gate state; it never changes whether intent was recognized. */
+  materialGate?: ExecutionRequestMaterialGate;
+}
+
+export type ExecutionRequestAdmissionDecision =
+  | "ADMITTED_TO_EXECUTION_LANE"
+  | "BLOCKED_BY_MATERIAL_GATE"
+  | "REJECTED_AMBIGUOUS";
+
+export interface ExecutionRequestAdmissionResult {
+  contractVersion: typeof EXECUTION_REQUEST_ADMISSION_CONTRACT_VERSION;
+  executionRequest: "YES" | "NO";
+  decision: ExecutionRequestAdmissionDecision;
+  /** Recognition never grants writer, Cloud, or process execution authority. */
+  executionAuthorized: false;
+  reasonCodes: readonly ExecutionRequestReasonCode[];
+  signals: {
+    goalExplicit: boolean;
+    actionExplicit: boolean;
+    scopeExplicit: boolean;
+    authorityVerified: boolean;
+    directiveRecognized: boolean;
+    directiveAmbiguous: boolean;
+  };
+  materialGate: ExecutionRequestMaterialGate | null;
+}
+
+const SAFE_IDENTIFIER = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u;
+const CONTROL_CHARS = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/u;
+const IMPERATIVE_ACTION = /^(?:(?:apply|build|check|close|complete|continue|create|execute|finish|implement|inspect|materialize|provision|reconcile|repair|run|start|test|update|use|verify|wire)\b|執行|建立|修正|完成|繼續|補|驗證|跑|收斂|關閉|實作|處理)/iu;
+const CONFLICTING_DIRECTIVE = /\b(?:NO_EXECUTION_REQUEST|DO_NOT_EXECUTE|DO\s+NOT\s+EXECUTE|WAIT_FOR_[A-Z0-9_]+|FROZEN)\b/iu;
+
+const DIRECTIVE_MARKERS: readonly RegExp[] = [
+  /\bNEXT_EXECUTION_DIRECTIVE\b/iu,
+  /(?:^|[\s`*_:[(])GO(?:$|[\s`*_!.,:;?\])])/imu,
+  /(?:^|[\s`*_:[(])GO\s+ON(?:$|[\s`*_!.,:;?\])])/imu,
+  /(?:^|[\s`*_:[(])CONTINUE(?:$|[\s`*_!.,:;?\])])/imu,
+  /繼續/u,
+  /執行/u,
+];
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function assertKnownKeys(input: Record<string, unknown>, allowed: ReadonlySet<string>, label: string): void {
+  for (const key of Object.keys(input)) {
+    if (!allowed.has(key)) throw new Error(`${label}: unknown field ${key}`);
+  }
+}
+
+function boundedText(value: unknown, field: string, maxLength: number): string {
+  if (typeof value !== "string") throw new Error(`Invalid execution request field: ${field}`);
+  const text = value.trim();
+  if (text.length === 0 || text.length > maxLength || CONTROL_CHARS.test(text)) {
+    throw new Error(`Invalid execution request field: ${field}`);
+  }
+  return text;
+}
+
+function parseAuthority(value: unknown): ExecutionRequestAuthority {
+  if (!isRecord(value)) throw new Error("Invalid execution request authority");
+  assertKnownKeys(value, new Set(["kind", "verified", "authorityRef"]), "Invalid execution request authority");
+  if (typeof value.kind !== "string" || !(EXECUTION_REQUEST_AUTHORITY_KINDS as readonly string[]).includes(value.kind)) {
+    throw new Error("Invalid execution request authority kind");
+  }
+  if (value.verified !== true) throw new Error("Execution request authority must be verified");
+  const authorityRef = boundedText(value.authorityRef, "authorityRef", 128);
+  if (!SAFE_IDENTIFIER.test(authorityRef)) throw new Error("Invalid execution request authority reference");
+  return { kind: value.kind as ExecutionRequestAuthorityKind, verified: true, authorityRef };
+}
+
+/** Parse untrusted transport data before it reaches the admission classifier. */
+export function parseExecutionRequestAdmissionInput(value: unknown): ExecutionRequestAdmissionInput {
+  if (!isRecord(value)) throw new Error("Invalid execution request admission input");
+  assertKnownKeys(
+    value,
+    new Set(["goal", "action", "scope", "source", "authority", "directiveText", "untrustedContext", "materialGate"]),
+    "Invalid execution request admission input",
+  );
+  const goal = boundedText(value.goal, "goal", 512);
+  const action = boundedText(value.action, "action", 512);
+  if (!Array.isArray(value.scope) || value.scope.length === 0 || value.scope.length > 64) {
+    throw new Error("Invalid execution request scope");
+  }
+  const scope = value.scope.map((item) => boundedText(item, "scope", 256));
+  if (new Set(scope).size !== scope.length) throw new Error("Duplicate execution request scope");
+  if (typeof value.source !== "string" || !(EXECUTION_REQUEST_SOURCES as readonly string[]).includes(value.source)) {
+    throw new Error("Invalid execution request source");
+  }
+  const directiveText = value.directiveText === undefined ? undefined : boundedText(value.directiveText, "directiveText", 8_192);
+  const untrustedContext = value.untrustedContext === undefined ? undefined : boundedText(value.untrustedContext, "untrustedContext", 16_384);
+  const materialGate = value.materialGate === undefined ? "NONE" : value.materialGate;
+  if (!(EXECUTION_REQUEST_MATERIAL_GATES as readonly string[]).includes(materialGate as string)) {
+    throw new Error("Invalid execution request material gate");
+  }
+  return {
+    goal,
+    action,
+    scope,
+    source: value.source as ExecutionRequestSource,
+    authority: parseAuthority(value.authority),
+    ...(directiveText === undefined ? {} : { directiveText }),
+    ...(untrustedContext === undefined ? {} : { untrustedContext }),
+    materialGate: materialGate as ExecutionRequestMaterialGate,
+  };
+}
+
+function hasDirectiveMarker(text: string | undefined): boolean {
+  if (!text) return false;
+  return DIRECTIVE_MARKERS.some(pattern => pattern.test(text));
+}
+
+function hasConflictingDirective(text: string | undefined): boolean {
+  return text !== undefined && CONFLICTING_DIRECTIVE.test(text) && hasDirectiveMarker(text);
+}
+
+function authorityMatchesSource(input: ExecutionRequestAdmissionInput): boolean {
+  return (input.source === "USER" && input.authority.kind === "USER_DELEGATION")
+    || (input.source === "PM_DIRECTIVE" && input.authority.kind === "PM_DIRECTIVE");
+}
+
+/**
+ * Recognize a bounded request without granting execution authority.
+ *
+ * A material gate blocks the lane after recognition; it must not turn a real
+ * request into NO_EXECUTION_REQUEST. This distinction prevents callers from
+ * repeatedly asking for the same imperative while preserving fail-closed
+ * downstream authority checks.
+ */
+export function admitExecutionRequest(input: ExecutionRequestAdmissionInput): ExecutionRequestAdmissionResult {
+  const goalExplicit = typeof input.goal === "string" && input.goal.trim().length > 0;
+  const actionExplicit = typeof input.action === "string" && input.action.trim().length > 0;
+  const scopeExplicit = Array.isArray(input.scope) && input.scope.length > 0 && input.scope.every(item => typeof item === "string" && item.trim().length > 0);
+  const authorityVerified = input.authority?.verified === true && typeof input.authority.authorityRef === "string" && input.authority.authorityRef.trim().length > 0;
+  const sourceMatches = authorityVerified && authorityMatchesSource(input);
+  const directiveRecognized = hasDirectiveMarker(input.directiveText) || (actionExplicit && IMPERATIVE_ACTION.test(input.action.trim()));
+  const directiveAmbiguous = hasConflictingDirective(input.directiveText);
+  const reasonCodes: ExecutionRequestReasonCode[] = [];
+
+  if (!goalExplicit) reasonCodes.push("GOAL_MISSING");
+  if (!actionExplicit) reasonCodes.push("ACTION_MISSING");
+  if (!scopeExplicit) reasonCodes.push("SCOPE_MISSING");
+  if (!input.authority) reasonCodes.push("AUTHORITY_MISSING");
+  else if (!authorityVerified) reasonCodes.push("AUTHORITY_UNVERIFIED");
+  else if (!sourceMatches) reasonCodes.push("AUTHORITY_SOURCE_MISMATCH");
+  if (directiveAmbiguous) reasonCodes.push("DIRECTIVE_AMBIGUOUS");
+  else if (!directiveRecognized) reasonCodes.push("DIRECTIVE_MISSING");
+
+  const executionRequest = reasonCodes.length === 0;
+  const materialGate = input.materialGate ?? null;
+  if (executionRequest && materialGate === "BLOCKED") {
+    reasonCodes.push("MATERIAL_GATE_BLOCKED");
+  }
+
+  return {
+    contractVersion: EXECUTION_REQUEST_ADMISSION_CONTRACT_VERSION,
+    executionRequest: executionRequest ? "YES" : "NO",
+    decision: !executionRequest
+      ? "REJECTED_AMBIGUOUS"
+      : materialGate === "BLOCKED"
+        ? "BLOCKED_BY_MATERIAL_GATE"
+        : "ADMITTED_TO_EXECUTION_LANE",
+    executionAuthorized: false,
+    reasonCodes,
+    signals: {
+      goalExplicit,
+      actionExplicit,
+      scopeExplicit,
+      authorityVerified: sourceMatches,
+      directiveRecognized,
+      directiveAmbiguous,
+    },
+    materialGate,
+  };
+}
+
+/**
+ * Runtime-safe entrypoint for JSON/transport callers. Invalid or incomplete
+ * payloads become a conservative NO result instead of throwing into a host
+ * instruction layer or being mistaken for authorization.
+ */
+export function admitExecutionRequestPayload(value: unknown): ExecutionRequestAdmissionResult {
+  try {
+    return admitExecutionRequest(parseExecutionRequestAdmissionInput(value));
+  } catch {
+    return {
+      contractVersion: EXECUTION_REQUEST_ADMISSION_CONTRACT_VERSION,
+      executionRequest: "NO",
+      decision: "REJECTED_AMBIGUOUS",
+      executionAuthorized: false,
+      reasonCodes: ["INVALID_INPUT"],
+      signals: {
+        goalExplicit: false,
+        actionExplicit: false,
+        scopeExplicit: false,
+        authorityVerified: false,
+        directiveRecognized: false,
+        directiveAmbiguous: false,
+      },
+      materialGate: null,
+    };
+  }
+}

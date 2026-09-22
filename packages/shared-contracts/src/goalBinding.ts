@@ -1,6 +1,3 @@
-import { createHash } from "node:crypto";
-import { parseArchitectureInvariants, type ArchitectureInvariant } from "./architectureConformance.js";
-
 export const GOAL_VERSION_STATUSES = ["DRAFT", "ACTIVE", "SUPERSEDED", "ARCHIVED"] as const;
 export type GoalVersionStatus = typeof GOAL_VERSION_STATUSES[number];
 
@@ -27,12 +24,27 @@ export interface GoalContractPayload {
   nonGoals: string[];
   stopConditions: string[];
   verificationPolicy: Record<string, unknown>;
-  /** Required only for contract schema version 2. V1 remains byte-compatible. */
-  architectureInvariants?: readonly ArchitectureInvariant[];
 }
 
-export interface GoalContractPayloadV2 extends GoalContractPayload {
-  readonly architectureInvariants: readonly ArchitectureInvariant[];
+/**
+ * A typed, bounded anchor for same-Goal continuation.  The anchor is carried
+ * inside GoalVersion.contractPayload.verificationPolicy so it remains part of
+ * the existing immutable GoalVersion contract and therefore of contractDigest.
+ *
+ * Every identity component is explicit.  Consumers must not derive a
+ * predecessor from version ordering, timestamps, or any other current fact.
+ */
+export const GOAL_PREDECESSOR_ANCHOR_KIND = "SAME_GOAL_PREDECESSOR_ANCHOR" as const;
+export const GOAL_PREDECESSOR_ANCHOR_VERSION = 1 as const;
+
+export interface GoalVersionPredecessorAnchor {
+  kind: typeof GOAL_PREDECESSOR_ANCHOR_KIND;
+  version: typeof GOAL_PREDECESSOR_ANCHOR_VERSION;
+  predecessorGoalVersionId: string;
+  predecessorGoalRepoBindingId: string;
+  custodyId: string;
+  revision: number;
+  identityDigest: string;
 }
 
 export interface GoalVersionBindingRequest {
@@ -82,32 +94,11 @@ export interface AuthoritativeGoalRepoBindingReadback {
     goalVersion: number;
     contractDigest: string;
     contractSchemaVersion: number;
-    architectureInvariants?: readonly ArchitectureInvariant[];
   };
-  providerThread?: {
-    providerGoalId: string;
-    providerThreadId: string;
-    reusable: boolean;
-    executionState: "ACTIVE_ATTESTED" | "TERMINAL" | "BOUND_NOT_PROVEN";
-    objective: string | null;
-    observedAt: string | null;
-    expiresAt: string | null;
-    terminalDisposition: string | null;
-    terminalAt: string | null;
-  } | null;
-  /** Existing device-repository location authority, projected only for comparison. */
-  repositoryLocation?: {
-    pathDigest: string;
-    locationRevision: number;
-  } | null;
   binding: Omit<GoalRepoBindingReadback, "boundByUserId">;
 }
 
-/**
- * Request-scoped worktree identity.  This is deliberately not persisted:
- * repository aliases, remote names, branches, and HEADs cannot substitute for
- * the physical worktree identity observed by the local reader.
- */
+/** Read-only projection of a Goal's physical worktree binding. */
 export const GOAL_WORKTREE_BINDING_STATUSES = ["PROVEN", "PARTIAL", "NOT_PROVEN", "STALE", "MISMATCH"] as const;
 export type GoalWorktreeBindingStatus = typeof GOAL_WORKTREE_BINDING_STATUSES[number];
 export const GOAL_WORKTREE_BINDING_FRESHNESS = ["FRESH", "STALE", "NOT_PROVEN"] as const;
@@ -153,8 +144,6 @@ export interface GoalWorktreeBindingProjectionInput {
 
 function worktreeIdentityEqual(left: WorktreeIdentityProjection, right: WorktreeIdentityProjection): boolean {
   const validDigest = (value: string | null): value is string => /^[a-f0-9]{64}$/iu.test(value ?? "");
-  const validDevice = (value: string | null): value is string => value !== null && value.length > 0;
-  const validInode = (value: string | null): value is string => value !== null && value.length > 0;
   const revisionsMatch = left.locationRevision === undefined || left.locationRevision === null
     ? right.locationRevision === undefined || right.locationRevision === null
     : right.locationRevision === left.locationRevision;
@@ -163,8 +152,8 @@ function worktreeIdentityEqual(left: WorktreeIdentityProjection, right: Worktree
     && validDigest(left.pathDigest)
     && validDigest(right.pathDigest)
     && left.pathDigest.toLowerCase() === right.pathDigest.toLowerCase()
-    && (left.device === null || right.device === null || (validDevice(left.device) && validDevice(right.device) && left.device === right.device))
-    && (left.inode === null || right.inode === null || (validInode(left.inode) && validInode(right.inode) && left.inode === right.inode))
+    && (left.device === null || right.device === null || left.device === right.device)
+    && (left.inode === null || right.inode === null || left.inode === right.inode)
     && revisionsMatch;
 }
 
@@ -175,11 +164,7 @@ function worktreeIdentityComplete(value: WorktreeIdentityProjection | null | und
     && (value.locationRevision === undefined || value.locationRevision === null || (Number.isSafeInteger(value.locationRevision) && value.locationRevision >= 1));
 }
 
-/**
- * Resolve Goal → Repository → Worktree without inferring from display names,
- * remotes, branches, or HEADs.  Only exact identity matches with fresh
- * observations produce PROVEN.
- */
+/** Resolve Goal → repository → worktree without inferring identity from path or branch text. */
 export function projectGoalWorktreeBinding(input: GoalWorktreeBindingProjectionInput): GoalWorktreeBindingProjection {
   const goalId = input.goalId ?? null;
   const repositoryId = input.repositoryId ?? null;
@@ -189,15 +174,11 @@ export function projectGoalWorktreeBinding(input: GoalWorktreeBindingProjectionI
   const observed = input.observedWorktreeIdentity ?? { status: "NOT_PROVEN" as const, pathDigest: null, device: null, inode: null };
   const base = { goalId, repositoryId, bindingId, freshness, provenance, worktreeIdentity: observed };
   if (!goalId || !repositoryId) return { ...base, status: "NOT_PROVEN", reason: "Goal or repository identity is unavailable." };
-  if (!bindingId || !input.boundGoalId || !input.boundRepositoryId) return { ...base, status: "NOT_PROVEN", reason: "Authoritative Goal/Repository binding is unavailable." };
-  if (input.boundGoalId !== goalId) return { ...base, status: "MISMATCH", reason: "Goal/Repository binding points at a different Goal." };
-  if (input.boundRepositoryId !== repositoryId) return { ...base, status: "MISMATCH", reason: "Goal/Repository binding points at a different repository." };
+  if (!bindingId || !input.boundGoalId || !input.boundRepositoryId) return { ...base, status: "NOT_PROVEN", reason: "Authoritative Goal/repository binding is unavailable." };
+  if (input.boundGoalId !== goalId) return { ...base, status: "MISMATCH", reason: "Goal/repository binding points at a different Goal." };
+  if (input.boundRepositoryId !== repositoryId) return { ...base, status: "MISMATCH", reason: "Goal/repository binding points at a different repository." };
   if (freshness === "STALE") return { ...base, status: "STALE", reason: "The binding or worktree observation is stale." };
   if (freshness !== "FRESH") return { ...base, status: "NOT_PROVEN", reason: "Fresh binding observation is not proven." };
-  // Cloud's existing DeviceRepositoryLocation authority carries the stable
-  // path digest/revision, while the local observer additionally has the
-  // filesystem device/inode tuple.  Accept the authoritative subset only when
-  // the local side still proves its complete tuple.
   if (!worktreeIdentityComplete(input.boundWorktreeIdentity, false)) return { ...base, status: "PARTIAL", reason: "The authoritative binding has no complete proven worktree identity." };
   if (observed.status === "PARTIAL") return { ...base, status: "PARTIAL", reason: "The current worktree identity is only partially observed." };
   if (observed.status !== "PROVEN") return { ...base, status: "NOT_PROVEN", reason: "The current worktree identity is not proven." };
@@ -236,13 +217,33 @@ const timestampField = (value: unknown, name: string): string => {
   return new Date(result).toISOString();
 };
 
-export function parseGoalContractPayload(input: unknown, contractSchemaVersion = 1): GoalContractPayload {
+/** Parse the explicit same-Goal predecessor anchor carried by verificationPolicy. */
+export function parseGoalVersionPredecessorAnchor(input: unknown): GoalVersionPredecessorAnchor {
+  const root = object(input, "verificationPolicy.predecessorAnchor");
+  exact(root, ["kind", "version", "predecessorGoalVersionId", "predecessorGoalRepoBindingId", "custodyId", "revision", "identityDigest"], "verificationPolicy.predecessorAnchor");
+  if (root.kind !== GOAL_PREDECESSOR_ANCHOR_KIND) throw new Error("unsupported predecessor anchor kind");
+  if (root.version !== GOAL_PREDECESSOR_ANCHOR_VERSION) throw new Error("unsupported predecessor anchor version");
+  if (!Number.isSafeInteger(root.revision) || (root.revision as number) < 1) throw new Error("predecessor anchor revision must be a positive safe integer");
+  return {
+    kind: GOAL_PREDECESSOR_ANCHOR_KIND,
+    version: GOAL_PREDECESSOR_ANCHOR_VERSION,
+    predecessorGoalVersionId: uuidField(root.predecessorGoalVersionId, "predecessorGoalVersionId"),
+    predecessorGoalRepoBindingId: uuidField(root.predecessorGoalRepoBindingId, "predecessorGoalRepoBindingId"),
+    custodyId: uuidField(root.custodyId, "custodyId"),
+    revision: root.revision as number,
+    identityDigest: sha256Field(root.identityDigest, "identityDigest"),
+  };
+}
+
+/** Return the explicit predecessor anchor, if one was supplied in a policy. */
+export function predecessorAnchorFromVerificationPolicy(policy: Record<string, unknown>): GoalVersionPredecessorAnchor | null {
+  if (!Object.prototype.hasOwnProperty.call(policy, "predecessorAnchor")) return null;
+  return parseGoalVersionPredecessorAnchor(policy.predecessorAnchor);
+}
+
+export function parseGoalContractPayload(input: unknown): GoalContractPayload {
   const root = object(input, "contractPayload");
-  if (contractSchemaVersion !== 1 && contractSchemaVersion !== 2) throw new Error("UNSUPPORTED_GOAL_CONTRACT_SCHEMA");
-  const keys = contractSchemaVersion === 2
-    ? ["objective", "acceptanceCriteria", "constraints", "nonGoals", "stopConditions", "verificationPolicy", "architectureInvariants"] as const
-    : ["objective", "acceptanceCriteria", "constraints", "nonGoals", "stopConditions", "verificationPolicy"] as const;
-  exact(root, keys, "contractPayload");
+  exact(root, ["objective", "acceptanceCriteria", "constraints", "nonGoals", "stopConditions", "verificationPolicy"], "contractPayload");
   const acceptance = root.acceptanceCriteria;
   if (!Array.isArray(acceptance)) throw new Error("acceptanceCriteria must be an array");
   const criteria = acceptance.map((raw, index) => {
@@ -270,16 +271,21 @@ export function parseGoalContractPayload(input: unknown, contractSchemaVersion =
     if (!Array.isArray(value)) throw new Error(`${name} must be an array`);
     return value.map((entry, index) => stringField(entry, `${name}[${index}]`));
   };
-  const payload: GoalContractPayload = {
+  const verificationPolicy = object(root.verificationPolicy, "verificationPolicy");
+  // Parse and canonicalize the optional anchor at the contract boundary.  A
+  // malformed, unknown, or unsupported typed anchor must never be persisted as
+  // an untyped policy value.
+  const predecessorAnchor = predecessorAnchorFromVerificationPolicy(verificationPolicy);
+  return {
     objective: stringField(root.objective, "objective"),
     acceptanceCriteria: criteria,
     constraints: list(root.constraints, "constraints"),
     nonGoals: list(root.nonGoals, "nonGoals"),
     stopConditions: list(root.stopConditions, "stopConditions"),
-    verificationPolicy: object(root.verificationPolicy, "verificationPolicy"),
+    verificationPolicy: predecessorAnchor
+      ? { ...verificationPolicy, predecessorAnchor }
+      : verificationPolicy,
   };
-  if (contractSchemaVersion === 2) payload.architectureInvariants = parseArchitectureInvariants(root.architectureInvariants);
-  return payload;
 }
 
 export function canonicalGoalContractBytes(payload: GoalContractPayload): Uint8Array {
@@ -318,8 +324,7 @@ export function canonicalJson(value: unknown): string {
 
 export function canonicalGoalVersionBytes(payload: GoalContractPayload, contractSchemaVersion: number): Uint8Array {
   if (!Number.isInteger(contractSchemaVersion) || contractSchemaVersion < 1) throw new Error("contractSchemaVersion must be a positive integer");
-  const parsed = parseGoalContractPayload(payload, contractSchemaVersion);
-  return new TextEncoder().encode(canonicalJson({ contractPayload: parsed, contractSchemaVersion }));
+  return new TextEncoder().encode(canonicalJson({ contractPayload: payload, contractSchemaVersion }));
 }
 
 export function parseGoalVersionStatus(value: unknown): GoalVersionStatus {
@@ -350,29 +355,17 @@ export function parseGoalRepoBindingReadback(input: unknown): GoalRepoBindingRea
 
 export function parseAuthoritativeGoalRepoBindingReadback(input: unknown): AuthoritativeGoalRepoBindingReadback {
   const value = object(input, "authoritativeGoalRepoBindingReadback");
-  exact(value, ["authority", "source", "goal", "goalVersion", "providerThread", "repositoryLocation", "binding"], "authoritativeGoalRepoBindingReadback");
+  exact(value, ["authority", "source", "goal", "goalVersion", "binding"], "authoritativeGoalRepoBindingReadback");
   if (value.authority !== "CLOUD_AUTHORITATIVE" || value.source !== "cloud_control_plane") throw new Error("invalid authoritative readback authority");
   const goal = object(value.goal, "goal");
   exact(goal, ["goalId", "workspaceId", "organizationId", "codexGoalId", "planloopDisposition", "providerState"], "goal");
   if (goal.planloopDisposition !== null && goal.planloopDisposition !== "BLOCKED_MATERIAL") throw new Error("goal.planloopDisposition is invalid");
   if (goal.providerState !== null && !["ACTIVE", "BLOCKED", "COMPLETE"].includes(goal.providerState as string)) throw new Error("goal.providerState is invalid");
   const goalVersion = object(value.goalVersion, "goalVersion");
-  exact(goalVersion, ["goalVersionId", "goalVersion", "contractDigest", "contractSchemaVersion", "contractPayload", "architectureInvariants"], "goalVersion");
+  exact(goalVersion, ["goalVersionId", "goalVersion", "contractDigest", "contractSchemaVersion"], "goalVersion");
   if (!Number.isInteger(goalVersion.goalVersion) || (goalVersion.goalVersion as number) < 1) throw new Error("goalVersion.goalVersion must be positive");
   const contractDigest = sha256Field(goalVersion.contractDigest, "goalVersion.contractDigest");
   if (!Number.isInteger(goalVersion.contractSchemaVersion) || (goalVersion.contractSchemaVersion as number) < 1) throw new Error("goalVersion.contractSchemaVersion must be positive");
-  let architectureInvariants: readonly ArchitectureInvariant[] | undefined;
-  if (goalVersion.architectureInvariants !== undefined && goalVersion.architectureInvariants !== null) {
-    architectureInvariants = parseArchitectureInvariants(goalVersion.architectureInvariants);
-    if (goalVersion.contractSchemaVersion === 1) throw new Error("V1 GoalVersion cannot carry architecture invariants");
-  }
-  if (goalVersion.contractPayload !== undefined && goalVersion.contractPayload !== null) {
-    const contractPayload = parseGoalContractPayload(goalVersion.contractPayload, goalVersion.contractSchemaVersion as number);
-    const computedDigest = createHash("sha256").update(canonicalGoalVersionBytes(contractPayload, goalVersion.contractSchemaVersion as number)).digest("hex");
-    if (computedDigest !== contractDigest) throw new Error("goalVersion.contractPayload digest mismatch");
-    if (architectureInvariants !== undefined && canonicalJson(architectureInvariants) !== canonicalJson(contractPayload.architectureInvariants ?? null)) throw new Error("goalVersion architecture invariant projection mismatch");
-    architectureInvariants = contractPayload.architectureInvariants;
-  }
   const rawBinding = object(value.binding, "binding");
   exact(rawBinding, AUTHORITATIVE_BINDING_READBACK_KEYS, "binding");
   const binding = { bindingId: uuidField(rawBinding.bindingId, "binding.bindingId"), workspaceId: uuidField(rawBinding.workspaceId, "binding.workspaceId"), sessionId: uuidField(rawBinding.sessionId, "binding.sessionId"), goalId: uuidField(rawBinding.goalId, "binding.goalId"), goalVersionId: uuidField(rawBinding.goalVersionId, "binding.goalVersionId"), goalVersion: rawBinding.goalVersion, legacyActiveGoalRef: stringField(rawBinding.legacyActiveGoalRef, "binding.legacyActiveGoalRef"), repositoryId: uuidField(rawBinding.repositoryId, "binding.repositoryId"), canonicalRemoteIdentity: stringField(rawBinding.canonicalRemoteIdentity, "binding.canonicalRemoteIdentity"), branch: stringField(rawBinding.branch, "binding.branch"), inheritedHead: stringField(rawBinding.inheritedHead, "binding.inheritedHead"), inheritedStatusDigest: sha256Field(rawBinding.inheritedStatusDigest, "binding.inheritedStatusDigest"), authorityRevision: rawBinding.authorityRevision, boundAt: timestampField(rawBinding.boundAt, "binding.boundAt") };
@@ -382,38 +375,5 @@ export function parseAuthoritativeGoalRepoBindingReadback(input: unknown): Autho
   const organizationId = uuidField(goal.organizationId, "goal.organizationId");
   const goalVersionId = uuidField(goalVersion.goalVersionId, "goalVersion.goalVersionId");
   if (binding.goalId !== goalId || binding.workspaceId !== workspaceId || binding.goalVersionId !== goalVersionId || binding.goalVersion !== goalVersion.goalVersion || binding.legacyActiveGoalRef !== goal.codexGoalId) throw new Error("authoritative Goal and binding identities do not match");
-  let providerThread: AuthoritativeGoalRepoBindingReadback["providerThread"] = null;
-  if (value.providerThread !== null && value.providerThread !== undefined) {
-    const rawProviderThread = object(value.providerThread, "providerThread");
-    exact(rawProviderThread, ["providerGoalId", "providerThreadId", "reusable", "executionState", "objective", "observedAt", "expiresAt", "terminalDisposition", "terminalAt"], "providerThread");
-    const providerGoalId = stringField(rawProviderThread.providerGoalId, "providerThread.providerGoalId");
-    const providerThreadId = stringField(rawProviderThread.providerThreadId, "providerThread.providerThreadId");
-    if (providerGoalId !== goal.codexGoalId || providerGoalId !== binding.legacyActiveGoalRef) throw new Error("providerThread.providerGoalId does not match the current Goal");
-    if (typeof rawProviderThread.reusable !== "boolean") throw new Error("providerThread.reusable must be boolean");
-    const executionState = rawProviderThread.executionState === undefined ? undefined : stringField(rawProviderThread.executionState, "providerThread.executionState");
-    if (executionState !== undefined && !["ACTIVE_ATTESTED", "TERMINAL", "BOUND_NOT_PROVEN"].includes(executionState)) throw new Error("providerThread.executionState is invalid");
-    const objective = rawProviderThread.objective === undefined || rawProviderThread.objective === null ? null : stringField(rawProviderThread.objective, "providerThread.objective");
-    const observedAt = rawProviderThread.observedAt === undefined || rawProviderThread.observedAt === null ? null : timestampField(rawProviderThread.observedAt, "providerThread.observedAt");
-    const expiresAt = rawProviderThread.expiresAt === undefined || rawProviderThread.expiresAt === null ? null : timestampField(rawProviderThread.expiresAt, "providerThread.expiresAt");
-    if ((observedAt === null) !== (expiresAt === null)) throw new Error("providerThread observation timestamps must be paired");
-    const terminalDisposition = rawProviderThread.terminalDisposition === null ? null : stringField(rawProviderThread.terminalDisposition, "providerThread.terminalDisposition");
-    const terminalAt = rawProviderThread.terminalAt === null ? null : timestampField(rawProviderThread.terminalAt, "providerThread.terminalAt");
-    if ((terminalDisposition === null) !== (terminalAt === null)) throw new Error("providerThread terminal fields must be paired");
-    const normalizedState = (executionState ?? "BOUND_NOT_PROVEN") as "ACTIVE_ATTESTED" | "TERMINAL" | "BOUND_NOT_PROVEN";
-    if (normalizedState === "ACTIVE_ATTESTED" && (observedAt === null || expiresAt === null || terminalDisposition !== null || terminalAt !== null)) throw new Error("ACTIVE_ATTESTED providerThread requires observation timestamps and no terminal claims");
-    if (normalizedState === "TERMINAL" && (terminalDisposition === null || terminalAt === null)) throw new Error("TERMINAL providerThread requires terminal proof");
-    if (normalizedState === "BOUND_NOT_PROVEN" && (observedAt !== null || expiresAt !== null || terminalDisposition !== null || terminalAt !== null)) throw new Error("BOUND_NOT_PROVEN providerThread cannot carry active or terminal proof");
-    providerThread = { providerGoalId, providerThreadId, reusable: rawProviderThread.reusable, executionState: normalizedState, objective, observedAt, expiresAt, terminalDisposition, terminalAt };
-  }
-  let repositoryLocation: AuthoritativeGoalRepoBindingReadback["repositoryLocation"] = null;
-  if (value.repositoryLocation !== undefined && value.repositoryLocation !== null) {
-    const rawLocation = object(value.repositoryLocation, "repositoryLocation");
-    exact(rawLocation, ["pathDigest", "locationRevision"], "repositoryLocation");
-    repositoryLocation = {
-      pathDigest: sha256Field(rawLocation.pathDigest, "repositoryLocation.pathDigest"),
-      locationRevision: rawLocation.locationRevision as number,
-    };
-    if (!Number.isInteger(repositoryLocation.locationRevision) || repositoryLocation.locationRevision < 1) throw new Error("repositoryLocation.locationRevision must be positive");
-  }
-  return { authority: "CLOUD_AUTHORITATIVE", source: "cloud_control_plane", goal: { goalId, workspaceId, organizationId, codexGoalId: stringField(goal.codexGoalId, "goal.codexGoalId"), planloopDisposition: goal.planloopDisposition as "BLOCKED_MATERIAL" | null, providerState: goal.providerState as "ACTIVE" | "BLOCKED" | "COMPLETE" | null }, goalVersion: { goalVersionId, goalVersion: goalVersion.goalVersion as number, contractDigest, contractSchemaVersion: goalVersion.contractSchemaVersion as number, ...(architectureInvariants ? { architectureInvariants } : {}) }, providerThread, repositoryLocation, binding: binding as Omit<GoalRepoBindingReadback, "boundByUserId"> };
+  return { authority: "CLOUD_AUTHORITATIVE", source: "cloud_control_plane", goal: { goalId, workspaceId, organizationId, codexGoalId: stringField(goal.codexGoalId, "goal.codexGoalId"), planloopDisposition: goal.planloopDisposition as "BLOCKED_MATERIAL" | null, providerState: goal.providerState as "ACTIVE" | "BLOCKED" | "COMPLETE" | null }, goalVersion: { goalVersionId, goalVersion: goalVersion.goalVersion as number, contractDigest, contractSchemaVersion: goalVersion.contractSchemaVersion as number }, binding: binding as Omit<GoalRepoBindingReadback, "boundByUserId"> };
 }

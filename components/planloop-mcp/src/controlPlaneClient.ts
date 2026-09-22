@@ -26,13 +26,51 @@ export type McpTraceContext = {
   toolName?: string;
 };
 
+/**
+ * Request-scoped facts accepted by the Cloud engineering-work-status
+ * capability route.  Repository facts and the optional device attestation
+ * are forwarded unchanged so Cloud can distinguish a fresh readback from a
+ * partial or stale observation; credentials never enter this value.
+ */
+export interface EngineeringWorkStatusClientQuery {
+  workspaceId: string;
+  sessionId: string;
+  intentId: string;
+  deviceId?: string;
+  /** Explicit signed-observation discriminator; omitted preserves V1. */
+  proofVersion?: "V1" | "V2";
+  /** V2 exact Goal/repository binding identities. */
+  repositoryId?: string;
+  goalId?: string;
+  goalVersionId?: string;
+  goalRepoBindingId?: string;
+  currentBranch?: string;
+  currentHead?: string;
+  currentStatusDigest?: string;
+  /** V2 signed worktree identity projection. */
+  worktreePathDigest?: string;
+  worktreeDevice?: string;
+  worktreeInode?: string;
+  worktreeLocationRevision?: number;
+  currentWorktreePathDigest?: string;
+  currentWorktreeDevice?: string;
+  currentWorktreeInode?: string;
+  currentWorktreeLocationRevision?: number;
+  observationRequestId?: string;
+  observationNonce?: string;
+  observationIssuedAt?: string;
+  observationDeviceKeySignature?: string;
+}
+
 export interface ControlPlaneClient {
   exchangeAccessAssertion(assertion: string, endpointIdentity: string, repositoryAlias?: string, traceContext?: McpTraceContext): Promise<ControlAccessExchangeResponse>;
+  /** Exchange an approved external OIDC bearer for a short-lived capability. */
+  exchangePluginHumanBearer?(bearer: string, endpointIdentity: string, repositoryAlias?: string, traceContext?: McpTraceContext): Promise<ControlAccessExchangeResponse>;
   exchangeDiscoveryAssertion(assertion: string, endpointIdentity: string, traceContext?: McpTraceContext): Promise<WorkspaceRepoDiscoveryExchange>;
   introspectCapability(token: string, traceContext?: McpTraceContext): Promise<ControlAuthoritySnapshot>;
   getAuthoritativeGoalRepoBindingReadback(token: string, sessionId: string, traceContext?: McpTraceContext): Promise<AuthoritativeGoalRepoBindingReadback>;
   resolveFreshSessionWorkContext?(token: string, query: { workspaceId: string; sessionId: string; deviceId?: string }, traceContext?: McpTraceContext): Promise<FreshSessionWorkContextReadback>;
-  getEngineeringWorkStatus?(token: string, query: { workspaceId: string; sessionId: string; intentId: string; deviceId?: string }, traceContext?: McpTraceContext): Promise<Record<string, unknown>>;
+  getEngineeringWorkStatus?(token: string, query: EngineeringWorkStatusClientQuery, traceContext?: McpTraceContext): Promise<Record<string, unknown>>;
   getPmBootstrap?(token: string, intentId: string, workspaceId: string, traceContext?: McpTraceContext): Promise<EngineeringIntentBootstrapContext>;
   getPmBootstrapFromAccessAssertion?(assertion: string, intentId: string, workspaceId: string, traceContext?: McpTraceContext): Promise<EngineeringIntentBootstrapContext>;
 }
@@ -135,6 +173,94 @@ export class HttpControlPlaneClient implements ControlPlaneClient {
       const unavailableError = new ControlledAuthorityError("CONTROL_PLANE_UNAVAILABLE", "Control authority is unavailable.", 503);
       traceContext?.channel.write({ request_id: traceContext.requestId, stage: "authority.exchange.result", http_status: null, error_code: unavailableError.code, elapsed_ms: Date.now() - startedAt });
       throw unavailableError;
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  async exchangePluginHumanBearer(bearer: string, endpointIdentity: string, repositoryAlias?: string, traceContext?: McpTraceContext): Promise<ControlAccessExchangeResponse> {
+    // Keep the adapter strict even when called without parsePluginHumanBearer;
+    // an arbitrary value must never be forwarded as an Authorization header.
+    if (
+      typeof bearer !== "string" || Buffer.byteLength(bearer, "utf8") > 8 * 1024 ||
+      !/^Bearer\s+[^\s]+$/u.test(bearer)
+    ) {
+      throw new ControlledAuthorityError("PLUGIN_HUMAN_BEARER_REQUIRED", "An approved external OIDC bearer is required.", 401);
+    }
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), this.timeoutMs);
+    const startedAt = Date.now();
+    let resultTraced = false;
+    traceContext?.channel.write({
+      request_id: traceContext.requestId,
+      stage: "authority.exchange.attempted",
+      attempted: true,
+    });
+    try {
+      const response = await this.fetchImpl(`${this.baseUrl}/v1/plugin-access/exchange`, {
+        method: "POST",
+        // The value is request-scoped and intentionally not copied to any
+        // trace payload. Cloud performs all identity, membership, device,
+        // session, repository, and Goal authorization checks.
+        headers: { authorization: bearer, "content-type": "application/json" },
+        body: JSON.stringify({ exchangeVersion: 1, endpointIdentity, ...(repositoryAlias ? { repositoryAlias } : {}) }),
+        signal: controller.signal,
+        redirect: "error",
+      });
+      if (!response.ok) {
+        const code = await readSafeResponseErrorCode(response, "PLUGIN_AUTH_EXCHANGE_REJECTED");
+        traceContext?.channel.write({
+          request_id: traceContext.requestId,
+          stage: "authority.exchange.result",
+          http_status: response.status,
+          error_code: code,
+          elapsed_ms: Date.now() - startedAt,
+        });
+        resultTraced = true;
+        const status = response.status >= 500 ? 503 : response.status === 401 ? 401 : response.status === 403 ? 403 : 400;
+        throw new ControlledAuthorityError(code, "Plugin human-bearer exchange was rejected by PlanLoop Cloud.", status);
+      }
+      let payload: unknown;
+      try { payload = await response.json(); }
+      catch { throw new ControlledAuthorityError("AUTHORITY_RESPONSE_INVALID", "Plugin human-bearer exchange response is invalid.", 503); }
+      try {
+        const parsed = parseControlAccessExchangeResponse(payload);
+        traceContext?.channel.write({
+          request_id: traceContext.requestId,
+          stage: "authority.exchange.result",
+          http_status: response.status,
+          error_code: null,
+          elapsed_ms: Date.now() - startedAt,
+        });
+        resultTraced = true;
+        return parsed;
+      } catch {
+        throw new ControlledAuthorityError("AUTHORITY_RESPONSE_INVALID", "Plugin human-bearer exchange response is invalid.", 503);
+      }
+    } catch (error) {
+      if (error instanceof ControlledAuthorityError) {
+        if (!resultTraced) {
+          traceContext?.channel.write({
+            request_id: traceContext.requestId,
+            stage: "authority.exchange.result",
+            http_status: null,
+            error_code: error.code,
+            elapsed_ms: Date.now() - startedAt,
+          });
+        }
+        throw error;
+      }
+      const unavailable = controller.signal.aborted
+        ? new ControlledAuthorityError("CONTROL_PLANE_TIMEOUT", "Plugin human-bearer exchange timed out.", 503)
+        : new ControlledAuthorityError("CONTROL_PLANE_UNAVAILABLE", "Control authority is unavailable.", 503);
+      traceContext?.channel.write({
+        request_id: traceContext.requestId,
+        stage: "authority.exchange.result",
+        http_status: null,
+        error_code: unavailable.code,
+        elapsed_ms: Date.now() - startedAt,
+      });
+      throw unavailable;
     } finally {
       clearTimeout(timeout);
     }
@@ -346,20 +472,39 @@ export class HttpControlPlaneClient implements ControlPlaneClient {
     }
   }
 
-  async getEngineeringWorkStatus(token: string, query: { workspaceId: string; sessionId: string; intentId: string; deviceId?: string }, traceContext?: McpTraceContext): Promise<Record<string, unknown>> {
+  async getEngineeringWorkStatus(token: string, query: EngineeringWorkStatusClientQuery, traceContext?: McpTraceContext): Promise<Record<string, unknown>> {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), this.timeoutMs);
     const startedAt = Date.now();
     let resultTraced = false;
-    traceContext?.channel.write({
-      request_id: traceContext.requestId,
-      stage: "engineering.work-status.attempted",
-      attempted: true,
-      workspace_id_present: Boolean(query.workspaceId),
-      repository_id_present: false,
-    });
+    traceContext?.channel.write({ request_id: traceContext.requestId, stage: "engineering.work-status.attempted", attempted: true, workspace_id_present: Boolean(query.workspaceId), repository_id_present: false });
     try {
-      const params = new URLSearchParams({ workspaceId: query.workspaceId, sessionId: query.sessionId, intentId: query.intentId, ...(query.deviceId ? { deviceId: query.deviceId } : {}) });
+      const params = new URLSearchParams({
+        workspaceId: query.workspaceId,
+        sessionId: query.sessionId,
+        intentId: query.intentId,
+        ...(query.deviceId ? { deviceId: query.deviceId } : {}),
+        ...(query.proofVersion ? { proofVersion: query.proofVersion } : {}),
+        ...(query.repositoryId ? { repositoryId: query.repositoryId } : {}),
+        ...(query.goalId ? { goalId: query.goalId } : {}),
+        ...(query.goalVersionId ? { goalVersionId: query.goalVersionId } : {}),
+        ...(query.goalRepoBindingId ? { goalRepoBindingId: query.goalRepoBindingId } : {}),
+        ...(query.currentBranch ? { currentBranch: query.currentBranch } : {}),
+        ...(query.currentHead ? { currentHead: query.currentHead } : {}),
+        ...(query.currentStatusDigest ? { currentStatusDigest: query.currentStatusDigest } : {}),
+        ...(query.worktreePathDigest ? { worktreePathDigest: query.worktreePathDigest } : {}),
+        ...(query.worktreeDevice ? { worktreeDevice: query.worktreeDevice } : {}),
+        ...(query.worktreeInode ? { worktreeInode: query.worktreeInode } : {}),
+        ...(query.worktreeLocationRevision !== undefined ? { worktreeLocationRevision: String(query.worktreeLocationRevision) } : {}),
+        ...(query.currentWorktreePathDigest ? { currentWorktreePathDigest: query.currentWorktreePathDigest } : {}),
+        ...(query.currentWorktreeDevice ? { currentWorktreeDevice: query.currentWorktreeDevice } : {}),
+        ...(query.currentWorktreeInode ? { currentWorktreeInode: query.currentWorktreeInode } : {}),
+        ...(query.currentWorktreeLocationRevision !== undefined ? { currentWorktreeLocationRevision: String(query.currentWorktreeLocationRevision) } : {}),
+        ...(query.observationRequestId ? { observationRequestId: query.observationRequestId } : {}),
+        ...(query.observationNonce ? { observationNonce: query.observationNonce } : {}),
+        ...(query.observationIssuedAt ? { observationIssuedAt: query.observationIssuedAt } : {}),
+        ...(query.observationDeviceKeySignature ? { observationDeviceKeySignature: query.observationDeviceKeySignature } : {}),
+      });
       const response = await this.fetchImpl(`${this.baseUrl}/v1/control-capabilities/engineering-work-status?${params.toString()}`, { method: "GET", headers: { authorization: `Bearer ${token}` }, signal: controller.signal, redirect: "error" });
       if (!response.ok) {
         const code = await readSafeResponseErrorCode(response, "ENGINEERING_WORK_STATUS_REJECTED");
@@ -371,11 +516,12 @@ export class HttpControlPlaneClient implements ControlPlaneClient {
       try { payload = await response.json(); } catch { throw new ControlledAuthorityError("ENGINEERING_WORK_STATUS_RESPONSE_INVALID", "Engineering work status readback is invalid.", 503); }
       try {
         const parsed = parseEngineeringWorkStatusReadback(payload);
-        const repository = parsed.repository && typeof parsed.repository === "object" ? parsed.repository as { repositoryId?: unknown } : undefined;
-        traceContext?.channel.write({ request_id: traceContext.requestId, stage: "engineering.work-status.result", http_status: response.status, error_code: null, elapsed_ms: Date.now() - startedAt, readback_valid: true, workspace_id_present: true, repository_id_present: typeof repository?.repositoryId === "string" });
+        traceContext?.channel.write({ request_id: traceContext.requestId, stage: "engineering.work-status.result", http_status: response.status, error_code: null, elapsed_ms: Date.now() - startedAt, readback_valid: true });
         resultTraced = true;
         return parsed;
-      } catch { throw new ControlledAuthorityError("ENGINEERING_WORK_STATUS_RESPONSE_INVALID", "Engineering work status readback is invalid.", 503); }
+      } catch {
+        throw new ControlledAuthorityError("ENGINEERING_WORK_STATUS_RESPONSE_INVALID", "Engineering work status readback is invalid.", 503);
+      }
     } catch (error) {
       if (error instanceof ControlledAuthorityError) {
         if (!resultTraced) traceContext?.channel.write({ request_id: traceContext.requestId, stage: "engineering.work-status.result", http_status: null, error_code: error.code, elapsed_ms: Date.now() - startedAt, readback_valid: false });
@@ -394,13 +540,7 @@ export class HttpControlPlaneClient implements ControlPlaneClient {
     const timeout = setTimeout(() => controller.abort(), this.timeoutMs);
     const startedAt = Date.now();
     let resultTraced = false;
-    traceContext?.channel.write({
-      request_id: traceContext.requestId,
-      stage: "work-context.resolution.attempted",
-      attempted: true,
-      workspace_id_present: Boolean(query.workspaceId),
-      repository_id_present: false,
-    });
+    traceContext?.channel.write({ request_id: traceContext.requestId, stage: "work-context.resolution.attempted", attempted: true, workspace_id_present: Boolean(query.workspaceId), repository_id_present: false });
     try {
       const params = new URLSearchParams({ workspaceId: query.workspaceId, sessionId: query.sessionId, ...(query.deviceId ? { deviceId: query.deviceId } : {}) });
       const response = await this.fetchImpl(`${this.baseUrl}/v1/control-capabilities/fresh-session-work-context?${params.toString()}`, { method: "GET", headers: { authorization: `Bearer ${token}` }, signal: controller.signal, redirect: "error" });
@@ -414,10 +554,12 @@ export class HttpControlPlaneClient implements ControlPlaneClient {
       try { payload = await response.json(); } catch { throw new ControlledAuthorityError("FRESH_SESSION_WORK_CONTEXT_RESPONSE_INVALID", "Fresh-session work-context response is invalid.", 503); }
       try {
         const parsed = parseFreshSessionWorkContextReadback(payload);
-        traceContext?.channel.write({ request_id: traceContext.requestId, stage: "work-context.resolution.result", http_status: response.status, error_code: null, elapsed_ms: Date.now() - startedAt, workspace_id_present: Boolean(parsed.workspaceId), repository_id_present: parsed.repositoryId !== null, candidate_count: parsed.workspaces.reduce((count, workspace) => count + workspace.candidates.length, 0), scope_completeness: parsed.workspaceScope.completeness, resolution: parsed.resolution });
+        traceContext?.channel.write({ request_id: traceContext.requestId, stage: "work-context.resolution.result", http_status: response.status, error_code: null, elapsed_ms: Date.now() - startedAt, readback_valid: true, candidate_count: parsed.workspaces.reduce((count, workspace) => count + workspace.candidates.length, 0), resolution: parsed.resolution });
         resultTraced = true;
         return parsed;
-      } catch { throw new ControlledAuthorityError("FRESH_SESSION_WORK_CONTEXT_RESPONSE_INVALID", "Fresh-session work-context response is invalid.", 503); }
+      } catch {
+        throw new ControlledAuthorityError("FRESH_SESSION_WORK_CONTEXT_RESPONSE_INVALID", "Fresh-session work-context response is invalid.", 503);
+      }
     } catch (error) {
       if (error instanceof ControlledAuthorityError) {
         if (!resultTraced) traceContext?.channel.write({ request_id: traceContext.requestId, stage: "work-context.resolution.result", http_status: null, error_code: error.code, elapsed_ms: Date.now() - startedAt, readback_valid: false });

@@ -2,7 +2,7 @@ import * as z from "zod";
 import { createHash } from "node:crypto";
 import path from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { engineeringEvidenceApplicabilityDigest, type AuthoritativeGoalRepoBindingReadback, type EngineeringEvidenceApplicabilityResult, type EngineeringIntentBootstrapContext } from "@planloop/shared-contracts";
+import { engineeringEvidenceApplicabilityDigest, reconcileEngineeringRealityGovernance, type AuthoritativeGoalRepoBindingReadback, type EngineeringEvidenceApplicabilityResult, type EngineeringIntentBootstrapContext, type EngineeringRealityGovernanceRuntimeInput, type FormalRuntimeObservation } from "@planloop/shared-contracts";
 import type { ControlPlaneClient, McpTraceContext } from "../controlPlaneClient.js";
 import type { PolicyContext, RootPolicyContext } from "../policy.js";
 import { PolicyError, requireRepositoryAlias } from "../policy.js";
@@ -13,6 +13,7 @@ import {
 import { projectEngineeringContextMatrix, type EngineeringContextContinuationObservation, type EngineeringContextEvidenceApplicabilityObservation } from "../semantic/engineeringContextMatrixProjection.js";
 import { projectEngineeringGoalStateDelivery } from "../semantic/engineeringGoalStateDeliveryProjection.js";
 import { PM_INTERACTIVE_SURFACE_URI } from "../apps/pmInteractiveSurface.js";
+import { readGoogleAccountBinding, type GoogleAccountAuthorizationProjection } from "../googleAccountBinding.js";
 
 function materialGateObservation(
   readback: AuthoritativeGoalRepoBindingReadback | null | undefined,
@@ -344,6 +345,46 @@ export interface PlanloopSemanticRuntimeDependencies {
   readonly controlPlaneClient?: ControlPlaneClient;
   readonly capabilityToken?: string;
   readonly traceContext?: McpTraceContext;
+  /** Optional bounded claim/lifecycle readbacks; absent inputs remain NOT_PROVEN. */
+  readonly engineeringRealityGovernance?: EngineeringRealityGovernanceRuntimeInput;
+  /** Optional authoritative runtime observations; omitted facts stay fail-closed. */
+  readonly mcpRuntime?: {
+    readonly formal?: FormalRuntimeObservation;
+    readonly legacyDiagnostic?: FormalRuntimeObservation;
+  };
+}
+
+function defaultMcpRuntimeObservation(context: PolicyContext): {
+  formal: FormalRuntimeObservation;
+  legacyDiagnostic: FormalRuntimeObservation;
+} {
+  const isManaged = context.config.port === 8888;
+  return {
+    formal: isManaged
+      ? {
+          port: 8888,
+          present: true,
+          health: "PASS",
+          managedRuntime: context.config.controlledMode,
+          pluginAuthMode: context.config.pluginMcpOAuth ? "human_bearer" : undefined,
+          oauthIssuer: context.config.pluginMcpOAuth?.oauthIssuer,
+        }
+      : { port: 8888, present: false, health: "NOT_PROVEN" },
+    legacyDiagnostic: context.config.port === 8787
+      ? {
+          port: 8787,
+          present: true,
+          health: "PASS",
+          pluginAuthMode: context.config.localAuthMode ?? "NONE",
+        }
+      : { port: 8787, present: false, health: "NOT_PROVEN" },
+  };
+}
+
+function engineeringRealityGovernanceProjection(
+  input: EngineeringRealityGovernanceRuntimeInput | undefined,
+) {
+  return reconcileEngineeringRealityGovernance(input ?? {});
 }
 
 export function registerPlanloopSemanticTools(server: McpServer, context: PolicyContext, dependencies: PlanloopSemanticRuntimeDependencies = {}): void {
@@ -426,6 +467,8 @@ export function registerPlanloopSemanticTools(server: McpServer, context: Policy
           });
           const delivery = projectEngineeringGoalStateDelivery(matrix, {
             materialGate: materialGateObservation(correlatedReadback, context.authoritativePmBootstrap),
+            engineeringRealityGovernance: engineeringRealityGovernanceProjection(dependencies.engineeringRealityGovernance),
+            mcpRuntime: dependencies.mcpRuntime ?? defaultMcpRuntimeObservation(context),
           });
           const bounded = boundedData(provider, { engineering_context_matrix: matrix, engineering_goal_state_delivery: delivery });
           const boundedProjection = bounded.data as { engineering_context_matrix?: unknown; engineering_goal_state_delivery?: unknown } | null;
@@ -468,12 +511,19 @@ export function registerPlanloopSemanticTools(server: McpServer, context: Policy
         const matrix = await projectEngineeringContextMatrix(provider, {
           runtime: { mcpReachable: true, localEngineeringServiceAvailable: true },
         });
+        const googleAccountAuthorization: GoogleAccountAuthorizationProjection = await readGoogleAccountBinding(
+          context.config.googleAccountBindingFile,
+          context.authority?.workspaceId,
+        );
         return {
           ...(await provider.context()),
           engineering_context_matrix: matrix,
           engineering_goal_state_delivery: projectEngineeringGoalStateDelivery(matrix, {
             materialGate: materialGateObservation(context.authoritativeGoalReadback),
+            engineeringRealityGovernance: engineeringRealityGovernanceProjection(dependencies.engineeringRealityGovernance),
+            mcpRuntime: dependencies.mcpRuntime ?? defaultMcpRuntimeObservation(context),
           }),
+          google_account_authorization: googleAccountAuthorization,
         };
       });
     },

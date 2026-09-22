@@ -5,6 +5,13 @@ import Testing
 @Suite
 struct PlanLoopRuntimeServiceTests {
     @Test
+    func managedReadinessRequiresTheFormal8888Port() {
+        #expect(PlanLoopRuntimeService.isFormalManagedPort(DesktopConfiguration.managedMCPPort))
+        #expect(!PlanLoopRuntimeService.isFormalManagedPort(8787))
+        #expect(!PlanLoopRuntimeService.isFormalManagedPort(18787))
+    }
+
+    @Test
     func selectsPlanLoopBootstrapRootFromMultiRootConfiguration() throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("PlanLoopDesktopBootstrapFixture-\(UUID().uuidString)", isDirectory: true)

@@ -78,8 +78,8 @@ function timestamp(value: unknown, name: string): string {
   return new Date(result).toISOString();
 }
 
-function validateContractShape(value: unknown, contractSchemaVersion: number): GoalContractPayload {
-  return parseGoalContractPayload(value, contractSchemaVersion);
+function validateContractShape(value: unknown): GoalContractPayload {
+  return parseGoalContractPayload(value);
 }
 
 export function parseGenesisAdmissionIntent(
@@ -115,7 +115,7 @@ export function parseGenesisAdmissionIntent(
     inheritedStatusDigest: text(claim.inheritedStatusDigest, "repositoryClaim.inheritedStatusDigest", 64).toLowerCase(),
   };
   if (!alias.test(repositoryClaim.repositoryAlias) || !sha256.test(repositoryClaim.inheritedStatusDigest)) throw new Error("repository claim is invalid");
-  const goalContractPayload = validateContractShape(root.goalContractPayload, root.contractSchemaVersion as number);
+  const goalContractPayload = validateContractShape(root.goalContractPayload);
 
   const result: GenesisAdmissionIntent = {
     version: GENESIS_ADMISSION_INTENT_VERSION,

@@ -2,10 +2,13 @@ import assert from "node:assert/strict";
 import { PassThrough } from "node:stream";
 import test from "node:test";
 import {
+  companionProcessCapabilityHello,
   createCompanionStdioSession,
+  runCompanionProcess,
   type ManagedCompanionRuntime,
 } from "../src/index.js";
 import type { ContinuationRunResult } from "../src/continuationEngine.js";
+import { parseCapabilityHello } from "@planloop/shared-contracts";
 
 const issuedAt = "2099-01-01T00:00:00.000Z";
 const expiresAt = "2099-01-01T00:10:00.000Z";
@@ -20,6 +23,33 @@ const authority = {
   epoch: 2,
   fencingToken: 3,
 };
+const ownerBinding = {
+  contractVersion: 1,
+  messageType: "owner.binding",
+  bindingId: "owner-binding-1",
+  ownerRole: "DESKTOP_AUTHENTICATED_CLOUD_OWNER",
+  organizationId: "organization-1",
+  workspaceId: "workspace-1",
+  sessionId: "session-1",
+  deviceId: "device-1",
+  repositoryId: "repository-1",
+  goalId: "goal-1",
+  goalVersionId: authority.goalVersionId,
+  goalRepoBindingId: authority.repositoryBindingId,
+  expectedHead: head,
+  authorityRevision: authority.authorityRevision,
+  writerLeaseId: authority.leaseId,
+  writerEpoch: authority.epoch,
+  writerFencingToken: authority.fencingToken,
+  capabilityReferences: {
+    workContextReader: "cloud.work-context.reader",
+    writerAdmission: "cloud.writer.admission",
+    runtimeChannels: "cloud.trusted-runtime.channels",
+    materialAuthorization: "cloud.material-authorization",
+  },
+  issuedAt,
+  expiresAt,
+} as const;
 const capabilities = {
   contractVersion: 1,
   messageType: "capability.hello",
@@ -77,6 +107,8 @@ const directive = {
 function runtime(overrides: Partial<ManagedCompanionRuntime> = {}): ManagedCompanionRuntime {
   return {
     ingress: {} as ManagedCompanionRuntime["ingress"],
+    execute: async () => { throw new Error("must not execute during transport construction"); },
+    recoverPending: async () => null,
     ...overrides,
   };
 }
@@ -173,4 +205,58 @@ test("CONTINUE_CLOSEOUT invokes the owner-bound runUntilStop path without an int
   assert.equal(event.status, "PAUSED");
   assert.equal(event.safeError.code, "MATERIAL_GATE_REQUIRED");
   assert.match(event.summary, /2 turns/);
+});
+
+test("Desktop-owned process entrypoint constructs once and does not execute on startup", async () => {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const chunks: Buffer[] = [];
+  output.on("data", chunk => chunks.push(Buffer.from(chunk)));
+  let constructions = 0;
+  let executions = 0;
+  const promise = runCompanionProcess({
+    createRuntime: () => {
+      constructions += 1;
+      return runtime();
+    },
+    ownerBinding,
+    authority,
+    input,
+    output,
+    now: () => Date.parse("2099-01-01T00:01:00.000Z"),
+    executeDirective: async () => {
+      executions += 1;
+      return { eventType: "COMPLETED", status: "SUCCEEDED", summary: "must not execute at startup" };
+    },
+  });
+  input.end();
+  await promise;
+  assert.equal(constructions, 1);
+  assert.equal(executions, 0);
+  assert.equal(chunks.length, 0);
+});
+
+test("Desktop-owned process rejects an owner binding that drifts from the exact Cloud authority", async () => {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  await assert.rejects(
+    () => runCompanionProcess({
+      createRuntime: () => runtime(),
+      ownerBinding: { ...ownerBinding, goalVersionId: "other-goal-version" },
+      authority,
+      input,
+      output,
+      now: () => Date.parse("2099-01-01T00:01:00.000Z"),
+    }),
+    /OWNER_BINDING_MISMATCH/,
+  );
+  input.end();
+});
+
+test("construction-only child advertises the strict bridge capability without authority", () => {
+  const hello = parseCapabilityHello(companionProcessCapabilityHello(Date.parse("2099-01-01T00:00:00.000Z")));
+  assert.equal(hello.role, "EXECUTION_COMPANION");
+  assert.deepEqual(hello.supportedVersions, [1]);
+  assert.ok(hello.features.includes("lease.fencing"));
+  assert.equal(hello.requiredFeatures.length, 0);
 });

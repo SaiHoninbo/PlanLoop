@@ -3,7 +3,6 @@ import { appendFile, chmod, mkdir, open } from "node:fs/promises";
 import path from "node:path";
 
 const TRACE_ERROR_CODES = new Set([
-  "ACTIVE_GOAL_REQUIRED",
   "ACCESS_ASSERTION_INVALID",
   "ACCESS_ASSERTION_ISSUER_INVALID",
   "ACCESS_ASSERTION_REQUIRED",
@@ -26,25 +25,12 @@ const TRACE_ERROR_CODES = new Set([
   "CONTROL_ACCESS_EXCHANGE_REJECTED",
   "CONTROL_PLANE_TIMEOUT",
   "CONTROL_PLANE_UNAVAILABLE",
-  "ENGINEERING_WORK_STATUS_REJECTED",
-  "ENGINEERING_WORK_STATUS_CAPABILITY_READ_REJECTED",
-  "ENGINEERING_WORK_STATUS_READ_REJECTED",
-  "ENGINEERING_WORK_STATUS_RESPONSE_INVALID",
-  "ENGINEERING_WORK_STATUS_UNAVAILABLE",
-  "FRESH_SESSION_WORK_CONTEXT_REJECTED",
-  "FRESH_SESSION_WORK_CONTEXT_READ_REJECTED",
-  "FRESH_SESSION_WORK_CONTEXT_RESPONSE_INVALID",
-  "FRESH_SESSION_WORK_CONTEXT_UNAVAILABLE",
-  "INTENT_CANDIDATE_INVALID",
-  "INTENT_NOT_FOUND",
-  "INTENT_RESOLUTION_UNAVAILABLE",
   "CONTROL_SESSION_AMBIGUOUS",
   "CONTROL_SESSION_BINDING_INVALID",
   "CONTROL_SESSION_NOT_FOUND",
   "DEVICE_BINDING_MISMATCH",
   "DEVICE_NOT_ACTIVE",
   "DEVICE_NOT_FOUND",
-  "DEVICE_SESSION_BINDING_MISMATCH",
   "DESKTOP_LEASE_REQUIRED",
   "ENDPOINT_IDENTITY_CONFLICT",
   "ENDPOINT_NOT_FOUND",
@@ -54,10 +40,7 @@ const TRACE_ERROR_CODES = new Set([
   "INVALID_CAPABILITY_HEADER",
   "INVALID_CONTROL_ACCESS_EXCHANGE_REQUEST",
   "INVALID_ENDPOINT_IDENTITY",
-  "INVALID_REQUEST",
-  "INVALID_DEVICE_PROOF",
   "MEMBERSHIP_NOT_AUTHORIZED",
-  "MEMBERSHIP_DEVICE_BINDING_INVALID",
   "ORGANIZATION_MISMATCH",
   "GOAL_REPO_BINDING_NOT_FOUND",
   "GOAL_REPO_BINDING_READ_REJECTED",
@@ -80,16 +63,17 @@ const TRACE_ERROR_CODES = new Set([
   "REPOSITORY_DISCOVERY_EXPIRED",
   "REPOSITORY_SELECTION_REQUIRED",
   "REPOSITORY_SELECTION_UNAVAILABLE",
-  "SESSION_BINDING_MISMATCH",
-  "INTENT_SESSION_BINDING_MISMATCH",
-  "GOAL_INTENT_BINDING_MISMATCH",
-  "RUNTIME_NOT_READY",
-  "STALE_DEVICE_PROOF",
   "SESSION_CLOSED",
   "SESSION_NOT_ACTIVE",
   "SESSION_NOT_FOUND",
   "STALE_AUTHORITY_REVISION",
   "WORKSPACE_ORGANIZATION_MISMATCH",
+  "ENGINEERING_WORK_STATUS_REJECTED",
+  "ENGINEERING_WORK_STATUS_RESPONSE_INVALID",
+  "ENGINEERING_WORK_STATUS_UNAVAILABLE",
+  "FRESH_SESSION_WORK_CONTEXT_REJECTED",
+  "FRESH_SESSION_WORK_CONTEXT_RESPONSE_INVALID",
+  "FRESH_SESSION_WORK_CONTEXT_UNAVAILABLE",
 ]);
 
 const TRACE_STAGES = new Set([
@@ -98,10 +82,6 @@ const TRACE_STAGES = new Set([
   "authority.exchange.result",
   "authority.introspection.attempted",
   "authority.introspection.result",
-  "work-context.resolution.attempted",
-  "work-context.resolution.result",
-  "engineering.work-status.attempted",
-  "engineering.work-status.result",
   "discovery.exchange.result",
   "discovery.policy.created",
   "controlled.policy.created",
@@ -110,6 +90,10 @@ const TRACE_STAGES = new Set([
   "goal.readback.attempted",
   "goal.readback.result",
   "pm.bootstrap.readback",
+  "engineering.work-status.attempted",
+  "engineering.work-status.result",
+  "work-context.resolution.attempted",
+  "work-context.resolution.result",
   "tool.call.result",
 ]);
 
@@ -133,13 +117,12 @@ export type McpTraceEvent = {
   mapping_count?: number;
   unique_mapping?: boolean;
   authority_fields_complete?: boolean;
+  pm_bootstrap_available?: boolean;
   workspace_id_present?: boolean;
   repository_id_present?: boolean;
-  candidate_count?: number;
-  scope_completeness?: "COMPLETE" | "PARTIAL" | "NOT_PROVEN";
-  resolution?: "FIRST_USE_ZERO_WORKSPACE" | "FIRST_USE_ZERO_INTENT" | "AUTO_BOUND" | "AMBIGUOUS" | "SESSION_PROJECT_REF_UNRESOLVED" | "CONFLICT" | "NOT_PROVEN";
   readback_valid?: boolean;
-  pm_bootstrap_available?: boolean;
+  candidate_count?: number;
+  resolution?: string;
   response_status?: number;
   response_completed?: boolean;
   tool_name?: string;
@@ -184,19 +167,12 @@ function sanitizeTraceEvent(event: McpTraceEvent): McpTraceEvent | undefined {
   }
   if (typeof event.unique_mapping === "boolean") safe.unique_mapping = event.unique_mapping;
   if (typeof event.authority_fields_complete === "boolean") safe.authority_fields_complete = event.authority_fields_complete;
+  if (typeof event.pm_bootstrap_available === "boolean") safe.pm_bootstrap_available = event.pm_bootstrap_available;
   if (typeof event.workspace_id_present === "boolean") safe.workspace_id_present = event.workspace_id_present;
   if (typeof event.repository_id_present === "boolean") safe.repository_id_present = event.repository_id_present;
-  if (typeof event.candidate_count === "number" && Number.isInteger(event.candidate_count) && event.candidate_count >= 0 && event.candidate_count <= 32) {
-    safe.candidate_count = event.candidate_count;
-  }
-  if (event.scope_completeness === "COMPLETE" || event.scope_completeness === "PARTIAL" || event.scope_completeness === "NOT_PROVEN") {
-    safe.scope_completeness = event.scope_completeness;
-  }
-  if (event.resolution === "FIRST_USE_ZERO_WORKSPACE" || event.resolution === "FIRST_USE_ZERO_INTENT" || event.resolution === "AUTO_BOUND" || event.resolution === "AMBIGUOUS" || event.resolution === "SESSION_PROJECT_REF_UNRESOLVED" || event.resolution === "CONFLICT" || event.resolution === "NOT_PROVEN") {
-    safe.resolution = event.resolution;
-  }
   if (typeof event.readback_valid === "boolean") safe.readback_valid = event.readback_valid;
-  if (typeof event.pm_bootstrap_available === "boolean") safe.pm_bootstrap_available = event.pm_bootstrap_available;
+  if (typeof event.candidate_count === "number" && Number.isSafeInteger(event.candidate_count) && event.candidate_count >= 0) safe.candidate_count = event.candidate_count;
+  if (typeof event.resolution === "string" && /^[A-Z_]{1,64}$/u.test(event.resolution)) safe.resolution = event.resolution;
   if (typeof event.response_status === "number" && Number.isInteger(event.response_status)) safe.response_status = event.response_status;
   if (typeof event.response_completed === "boolean") safe.response_completed = event.response_completed;
   if (typeof event.tool_name === "string" && /^[a-z][a-z0-9_]{0,63}$/u.test(event.tool_name)) safe.tool_name = event.tool_name;

@@ -1,10 +1,13 @@
 import type { OwnerSubjectReadbackConfig, OwnerSubjectRebindConfig } from "./ownerSubjectRebindService.js";
 import type { PlatformBootstrapConfig } from "./platformBootstrapService.js";
 import type { BootstrapOauthConfig } from "./bootstrapOauthService.js";
-import type { ProviderBindingCutoverConfig } from "./providerBindingCutoverService.js";
-import type { ProspectiveProviderIdentityPreflightConfig } from "./prospectiveProviderIdentityPreflightService.js";
-import type { PlanLoopAccountAuthRuntimeConfig } from "./accountAuthService.js";
-import { PLANLOOP_AUTH_REDIRECT_URI, PLANLOOP_AUTH_TOKEN_ISSUER } from "./accountAuthService.js";
+import type { ProviderBindingReconciliationConfig } from "./providerBindingReconciliationService.js";
+import type { FirstPartyHumanAuthConfig } from "./firstPartyHumanAuthService.js";
+import type { NativeHumanAuthConfig } from "./nativeHumanAuthService.js";
+import type { PasswordAuthConfig } from "./passwordAuthService.js";
+import type { CloudflareEmailVerificationDeliveryConfig } from "./cloudflareEmailVerificationDelivery.js";
+import { canonicalProviderReconciliationMetadata, CANONICAL_PROVIDER_ORGANIZATION_SLUG } from "./providerBindingReconciliationService.js";
+import { isManagedTransportBootstrapHostname, MANAGED_TRANSPORT_BOOTSTRAP_DEFAULT_TTL_SECONDS, MANAGED_TRANSPORT_BOOTSTRAP_MAX_TTL_SECONDS } from "./managedTransportBootstrapService.js";
 import { canonicalAudience, normalizeIssuer } from "@planloop/shared-contracts";
 
 const PLATFORM_BOOTSTRAP_ALLOWED_ALGORITHMS = new Set(["RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512", "EdDSA"]);
@@ -22,11 +25,29 @@ export interface CloudRuntimeConfig {
   jwksMaxResponseBytes: number;
   ownerSubjectRebind: OwnerSubjectRebindConfig | null;
   ownerSubjectReadback: OwnerSubjectReadbackConfig | null;
-  providerBindingCutover: ProviderBindingCutoverConfig | null;
-  prospectiveProviderIdentityPreflight: ProspectiveProviderIdentityPreflightConfig | null;
   platformBootstrap: PlatformBootstrapConfig | null;
+  providerBindingReconciliation: ProviderBindingReconciliationConfig | null;
+  firstPartyHumanAuth: FirstPartyHumanAuthConfig | null;
+  nativeHumanAuth: NativeHumanAuthConfig | null;
+  passwordAuth: PasswordAuthConfig | null;
+  /** Non-secret delivery configuration; the API token is read only by the production wiring. */
+  nativeHumanAuthDelivery: Omit<CloudflareEmailVerificationDeliveryConfig, "apiToken"> | null;
+  /** Normal-user auth policy; production defaults to native PlanLoop auth. */
+  humanAuthMode: "NATIVE_ONLY" | "LEGACY_COMPAT";
   bootstrapOauth: BootstrapOauthConfig | null;
-  accountAuth: PlanLoopAccountAuthRuntimeConfig | null;
+  managedTransportBootstrap: ManagedTransportBootstrapConfig | null;
+}
+
+export interface ManagedTransportBootstrapConfig {
+  enabled: true;
+  tunnelHostname: string;
+  ttlSeconds: number;
+  /** Non-secret deployment identity used to construct the provider adapter. */
+  cloudflare: {
+    accountId: string;
+    zoneId: string;
+    managedBaseDomain: string;
+  };
 }
 
 const DEFAULT_JWKS_CACHE_TTL_SECONDS = 300;
@@ -86,81 +107,6 @@ function requiredCsv(env: NodeJS.ProcessEnv, name: string, gate: string): string
   return value;
 }
 
-function loadProviderBindingCutoverConfig(env: NodeJS.ProcessEnv): ProviderBindingCutoverConfig | null {
-  if (env.PLANLOOP_PROVIDER_BINDING_CUTOVER_ENABLED !== "true") return null;
-  const gate = "PLANLOOP_PROVIDER_BINDING_CUTOVER_ENABLED";
-  const safeHttpsUrl = (name: string): string => {
-    const value = requiredEnv(env, name, gate);
-    try {
-      const url = new URL(value);
-      if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash) throw new Error("unsafe URL");
-      return url.toString().replace(/\/$/u, "");
-    } catch {
-      throw new Error(`${name} must be a credential-free HTTPS URL`);
-    }
-  };
-  let normalizedIssuer: string;
-  try {
-    normalizedIssuer = normalizeIssuer(safeHttpsUrl("PLANLOOP_PROVIDER_BINDING_CUTOVER_PRODUCTION_ISSUER"));
-  } catch {
-    throw new Error("PLANLOOP_PROVIDER_BINDING_CUTOVER_PRODUCTION_ISSUER must be a canonical HTTPS issuer");
-  }
-  const issuerURL = new URL(normalizedIssuer);
-  if (!issuerURL.hostname.endsWith(".cloudflareaccess.com")) throw new Error("PLANLOOP_PROVIDER_BINDING_CUTOVER_PRODUCTION_ISSUER must be a Cloudflare Access issuer");
-  const canonicalAudienceValue = canonicalAudience(requiredEnv(env, "PLANLOOP_PROVIDER_BINDING_CUTOVER_PRODUCTION_AUDIENCE", gate));
-  const jwksUri = safeHttpsUrl("PLANLOOP_PROVIDER_BINDING_CUTOVER_PRODUCTION_JWKS_URI");
-  const authorizationEndpoint = safeHttpsUrl("PLANLOOP_PROVIDER_BINDING_CUTOVER_PRODUCTION_AUTHORIZATION_ENDPOINT");
-  const tokenEndpoint = safeHttpsUrl("PLANLOOP_PROVIDER_BINDING_CUTOVER_PRODUCTION_TOKEN_ENDPOINT");
-  for (const [name, value] of [["JWKS_URI", jwksUri], ["AUTHORIZATION_ENDPOINT", authorizationEndpoint], ["TOKEN_ENDPOINT", tokenEndpoint]] as const) {
-    if (new URL(value).origin !== issuerURL.origin) throw new Error(`PLANLOOP_PROVIDER_BINDING_CUTOVER_PRODUCTION_${name} must share the issuer origin`);
-  }
-  const organizationSlug = requiredEnv(env, "PLANLOOP_PROVIDER_BINDING_CUTOVER_ORGANIZATION_SLUG", gate).trim().toLowerCase();
-  if (!/^[a-z0-9][a-z0-9-]{0,62}[a-z0-9]$/u.test(organizationSlug)) throw new Error("PLANLOOP_PROVIDER_BINDING_CUTOVER_ORGANIZATION_SLUG is invalid");
-  const redirectUri = "com.planloop.desktop://oauth/callback" as const;
-  const oauthScopes = requiredCsv(env, "PLANLOOP_PROVIDER_BINDING_CUTOVER_PRODUCTION_OAUTH_SCOPES", gate);
-  if (!oauthScopes.includes("openid")) throw new Error("PLANLOOP_PROVIDER_BINDING_CUTOVER_PRODUCTION_OAUTH_SCOPES must include openid");
-  return {
-    enabled: true,
-    operationId: assertUuid(requiredEnv(env, "PLANLOOP_PROVIDER_BINDING_CUTOVER_OPERATION_ID", gate), "PLANLOOP_PROVIDER_BINDING_CUTOVER_OPERATION_ID"),
-    operatorKeySha256: assertSha256Hex(requiredEnv(env, "PLANLOOP_PROVIDER_BINDING_CUTOVER_OPERATOR_KEY_SHA256", gate), "PLANLOOP_PROVIDER_BINDING_CUTOVER_OPERATOR_KEY_SHA256"),
-    organizationId: assertUuid(requiredEnv(env, "PLANLOOP_PROVIDER_BINDING_CUTOVER_ORGANIZATION_ID", gate), "PLANLOOP_PROVIDER_BINDING_CUTOVER_ORGANIZATION_ID"),
-    organizationSlug,
-    expectedBetaProviderBindingId: assertUuid(requiredEnv(env, "PLANLOOP_PROVIDER_BINDING_CUTOVER_EXPECTED_BETA_PROVIDER_BINDING_ID", gate), "PLANLOOP_PROVIDER_BINDING_CUTOVER_EXPECTED_BETA_PROVIDER_BINDING_ID"),
-    production: {
-      id: assertUuid(requiredEnv(env, "PLANLOOP_PROVIDER_BINDING_CUTOVER_PRODUCTION_PROVIDER_BINDING_ID", gate), "PLANLOOP_PROVIDER_BINDING_CUTOVER_PRODUCTION_PROVIDER_BINDING_ID"),
-      normalizedIssuer,
-      canonicalAudience: canonicalAudienceValue,
-      jwksUri,
-      authorizationEndpoint,
-      tokenEndpoint,
-      oauthClientId: requiredEnv(env, "PLANLOOP_PROVIDER_BINDING_CUTOVER_PRODUCTION_OAUTH_CLIENT_ID", gate),
-      oauthScopes,
-      redirectUri,
-    },
-  };
-}
-
-function loadProspectiveProviderIdentityPreflightConfig(
-  env: NodeJS.ProcessEnv,
-  providerBindingCutover: ProviderBindingCutoverConfig | null,
-): ProspectiveProviderIdentityPreflightConfig | null {
-  if (env.PLANLOOP_PROSPECTIVE_PROVIDER_IDENTITY_PREFLIGHT_ENABLED !== "true") return null;
-  const gate = "PLANLOOP_PROSPECTIVE_PROVIDER_IDENTITY_PREFLIGHT_ENABLED";
-  if (!providerBindingCutover) {
-    throw new Error(`${gate} requires PLANLOOP_PROVIDER_BINDING_CUTOVER_ENABLED=true so approved Production metadata has one source`);
-  }
-  return {
-    enabled: true,
-    operationId: assertUuid(requiredEnv(env, "PLANLOOP_PROSPECTIVE_PROVIDER_IDENTITY_PREFLIGHT_OPERATION_ID", gate), "PLANLOOP_PROSPECTIVE_PROVIDER_IDENTITY_PREFLIGHT_OPERATION_ID"),
-    operatorKeySha256: assertSha256Hex(requiredEnv(env, "PLANLOOP_PROSPECTIVE_PROVIDER_IDENTITY_PREFLIGHT_OPERATOR_KEY_SHA256", gate), "PLANLOOP_PROSPECTIVE_PROVIDER_IDENTITY_PREFLIGHT_OPERATOR_KEY_SHA256"),
-    organizationId: providerBindingCutover.organizationId,
-    organizationSlug: providerBindingCutover.organizationSlug,
-    targetUserId: assertUuid(requiredEnv(env, "PLANLOOP_PROSPECTIVE_PROVIDER_IDENTITY_PREFLIGHT_TARGET_USER_ID", gate), "PLANLOOP_PROSPECTIVE_PROVIDER_IDENTITY_PREFLIGHT_TARGET_USER_ID"),
-    targetWorkspaceId: assertUuid(requiredEnv(env, "PLANLOOP_PROSPECTIVE_PROVIDER_IDENTITY_PREFLIGHT_TARGET_WORKSPACE_ID", gate), "PLANLOOP_PROSPECTIVE_PROVIDER_IDENTITY_PREFLIGHT_TARGET_WORKSPACE_ID"),
-    production: providerBindingCutover.production,
-  };
-}
-
 function loadPlatformBootstrapConfig(env: NodeJS.ProcessEnv): PlatformBootstrapConfig | null {
   if (env.PLANLOOP_PLATFORM_BOOTSTRAP_ENABLED !== "true") return null;
   const gate = "PLANLOOP_PLATFORM_BOOTSTRAP_ENABLED";
@@ -217,6 +163,148 @@ function loadPlatformBootstrapConfig(env: NodeJS.ProcessEnv): PlatformBootstrapC
   };
 }
 
+function loadProviderBindingReconciliationConfig(env: NodeJS.ProcessEnv): ProviderBindingReconciliationConfig | null {
+  if (env.PLANLOOP_PROVIDER_BINDING_RECONCILIATION_ENABLED !== "true") return null;
+  const gate = "PLANLOOP_PROVIDER_BINDING_RECONCILIATION_ENABLED";
+  const httpsUrl = (name: string): string => {
+    const value = requiredEnv(env, name, gate);
+    try {
+      const url = new URL(value);
+      if (url.protocol !== "https:" || url.username || url.password || url.hash || url.search) throw new Error("not a safe https URL");
+      return url.toString().replace(/\/$/u, "");
+    } catch {
+      throw new Error(`${name} must be a safe HTTPS URL`);
+    }
+  };
+  let normalizedIssuer: string;
+  try {
+    normalizedIssuer = normalizeIssuer(requiredEnv(env, "PLANLOOP_PROVIDER_BINDING_RECONCILIATION_ISSUER", gate));
+  } catch {
+    throw new Error("PLANLOOP_PROVIDER_BINDING_RECONCILIATION_ISSUER must be a canonical HTTPS issuer");
+  }
+  let audience: string;
+  try {
+    audience = canonicalAudience(requiredEnv(env, "PLANLOOP_PROVIDER_BINDING_RECONCILIATION_AUDIENCE", gate));
+  } catch {
+    throw new Error("PLANLOOP_PROVIDER_BINDING_RECONCILIATION_AUDIENCE must be canonical");
+  }
+  const metadata = canonicalProviderReconciliationMetadata({
+    id: assertUuid(requiredEnv(env, "PLANLOOP_PROVIDER_BINDING_RECONCILIATION_PROVIDER_ID", gate), "PLANLOOP_PROVIDER_BINDING_RECONCILIATION_PROVIDER_ID"),
+    normalizedIssuer,
+    canonicalAudience: audience,
+    jwksUri: httpsUrl("PLANLOOP_PROVIDER_BINDING_RECONCILIATION_JWKS_URI"),
+    authorizationEndpoint: httpsUrl("PLANLOOP_PROVIDER_BINDING_RECONCILIATION_AUTHORIZATION_ENDPOINT"),
+    tokenEndpoint: httpsUrl("PLANLOOP_PROVIDER_BINDING_RECONCILIATION_TOKEN_ENDPOINT"),
+    oauthClientId: requiredEnv(env, "PLANLOOP_PROVIDER_BINDING_RECONCILIATION_OAUTH_CLIENT_ID", gate),
+    oauthScopes: requiredCsv(env, "PLANLOOP_PROVIDER_BINDING_RECONCILIATION_OAUTH_SCOPES", gate),
+  });
+  return {
+    enabled: true,
+    operationId: assertUuid(requiredEnv(env, "PLANLOOP_PROVIDER_BINDING_RECONCILIATION_OPERATION_ID", gate), "PLANLOOP_PROVIDER_BINDING_RECONCILIATION_OPERATION_ID"),
+    operatorKeySha256: assertSha256Hex(requiredEnv(env, "PLANLOOP_PROVIDER_BINDING_RECONCILIATION_OPERATOR_KEY_SHA256", gate), "PLANLOOP_PROVIDER_BINDING_RECONCILIATION_OPERATOR_KEY_SHA256"),
+    organizationId: assertUuid(requiredEnv(env, "PLANLOOP_PROVIDER_BINDING_RECONCILIATION_ORGANIZATION_ID", gate), "PLANLOOP_PROVIDER_BINDING_RECONCILIATION_ORGANIZATION_ID"),
+    organizationSlug: CANONICAL_PROVIDER_ORGANIZATION_SLUG,
+    production: metadata,
+  };
+}
+
+function loadFirstPartyHumanAuthConfig(
+  env: NodeJS.ProcessEnv,
+  providerBindingReconciliation: ProviderBindingReconciliationConfig | null,
+): FirstPartyHumanAuthConfig | null {
+  if (env.PLANLOOP_FIRST_PARTY_HUMAN_AUTH_ENABLED !== "true") return null;
+  if (!providerBindingReconciliation) {
+    throw new Error("PLANLOOP_FIRST_PARTY_HUMAN_AUTH_ENABLED requires the existing server-side upstream provider configuration");
+  }
+  const gate = "PLANLOOP_FIRST_PARTY_HUMAN_AUTH_ENABLED";
+  const issuerValue = requiredEnv(env, "PLANLOOP_FIRST_PARTY_HUMAN_AUTH_ISSUER", gate);
+  let issuer: string;
+  try {
+    const url = new URL(issuerValue);
+    if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash) throw new Error("unsafe issuer");
+    issuer = url.toString().replace(/\/$/u, "");
+  } catch {
+    throw new Error("PLANLOOP_FIRST_PARTY_HUMAN_AUTH_ISSUER must be a safe HTTPS issuer");
+  }
+  const audience = requiredEnv(env, "PLANLOOP_FIRST_PARTY_HUMAN_AUTH_AUDIENCE", gate);
+  const signingSecret = requiredEnv(env, "PLANLOOP_FIRST_PARTY_HUMAN_AUTH_SIGNING_SECRET_V1", gate);
+  if (Buffer.byteLength(signingSecret, "utf8") < 32) throw new Error("PLANLOOP_FIRST_PARTY_HUMAN_AUTH_SIGNING_SECRET_V1 must contain at least 256 bits");
+  const ttlSeconds = boundedInteger(env.PLANLOOP_FIRST_PARTY_HUMAN_AUTH_TTL_SECONDS, 900, "PLANLOOP_FIRST_PARTY_HUMAN_AUTH_TTL_SECONDS");
+  if (ttlSeconds > 3_600) throw new Error("PLANLOOP_FIRST_PARTY_HUMAN_AUTH_TTL_SECONDS must be at most 3600");
+  return {
+    enabled: true,
+    issuer,
+    audience,
+    organizationId: providerBindingReconciliation.organizationId,
+    organizationSlug: providerBindingReconciliation.organizationSlug,
+    signingSecret,
+    ttlSeconds,
+    upstream: providerBindingReconciliation.production,
+  };
+}
+
+function loadHumanAuthMode(env: NodeJS.ProcessEnv, nodeEnv: string): "NATIVE_ONLY" | "LEGACY_COMPAT" {
+  const configured = env.PLANLOOP_HUMAN_AUTH_MODE?.trim().toUpperCase();
+  if (!configured) return nodeEnv === "production" ? "NATIVE_ONLY" : "LEGACY_COMPAT";
+  if (configured !== "NATIVE_ONLY" && configured !== "LEGACY_COMPAT") {
+    throw new Error("PLANLOOP_HUMAN_AUTH_MODE must be NATIVE_ONLY or LEGACY_COMPAT");
+  }
+  return configured;
+}
+
+function loadNativeHumanAuthConfig(
+  env: NodeJS.ProcessEnv,
+  subjectHashSecret: string | null,
+): { config: NativeHumanAuthConfig; delivery: Omit<CloudflareEmailVerificationDeliveryConfig, "apiToken"> } | null {
+  if (env.PLANLOOP_NATIVE_HUMAN_AUTH_ENABLED !== "true") return null;
+  const gate = "PLANLOOP_NATIVE_HUMAN_AUTH_ENABLED";
+  const issuerValue = requiredEnv(env, "PLANLOOP_NATIVE_HUMAN_AUTH_ISSUER", gate);
+  let issuer: string;
+  try {
+    const url = new URL(issuerValue);
+    if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash) throw new Error("unsafe issuer");
+    issuer = url.toString().replace(/\/$/u, "");
+  } catch {
+    throw new Error("PLANLOOP_NATIVE_HUMAN_AUTH_ISSUER must be a safe HTTPS issuer");
+  }
+  const audience = requiredEnv(env, "PLANLOOP_NATIVE_HUMAN_AUTH_AUDIENCE", gate);
+  const organizationId = assertUuid(requiredEnv(env, "PLANLOOP_NATIVE_HUMAN_AUTH_ORGANIZATION_ID", gate), "PLANLOOP_NATIVE_HUMAN_AUTH_ORGANIZATION_ID");
+  const signingSecret = requiredEnv(env, "PLANLOOP_NATIVE_HUMAN_AUTH_SIGNING_SECRET_V1", gate);
+  if (Buffer.byteLength(signingSecret, "utf8") < 32) throw new Error("PLANLOOP_NATIVE_HUMAN_AUTH_SIGNING_SECRET_V1 must contain at least 256 bits");
+  if (!subjectHashSecret) throw new Error(`${gate} requires SUBJECT_HASH_SECRET_V1`);
+  const deliveryKind = (env.PLANLOOP_NATIVE_HUMAN_AUTH_DELIVERY ?? "CLOUDFLARE_EMAIL_SERVICE_REST_V1").trim().toUpperCase();
+  if (deliveryKind !== "CLOUDFLARE_EMAIL_SERVICE_REST_V1") throw new Error("PLANLOOP_NATIVE_HUMAN_AUTH_DELIVERY must be CLOUDFLARE_EMAIL_SERVICE_REST_V1");
+  const accountId = requiredEnv(env, "PLANLOOP_CLOUDFLARE_EMAIL_ACCOUNT_ID", gate).trim();
+  const fromAddress = requiredEnv(env, "PLANLOOP_NATIVE_HUMAN_AUTH_FROM_ADDRESS", gate).trim();
+  const apiBaseUrl = env.PLANLOOP_CLOUDFLARE_EMAIL_API_BASE_URL?.trim() || undefined;
+  const timeoutMs = boundedInteger(env.PLANLOOP_NATIVE_HUMAN_AUTH_DELIVERY_TIMEOUT_MS, 5_000, "PLANLOOP_NATIVE_HUMAN_AUTH_DELIVERY_TIMEOUT_MS");
+  if (timeoutMs > 10_000) throw new Error("PLANLOOP_NATIVE_HUMAN_AUTH_DELIVERY_TIMEOUT_MS exceeds the 10 second bound");
+  const maxResponseBytes = boundedInteger(env.PLANLOOP_NATIVE_HUMAN_AUTH_DELIVERY_MAX_RESPONSE_BYTES, 65_536, "PLANLOOP_NATIVE_HUMAN_AUTH_DELIVERY_MAX_RESPONSE_BYTES");
+  if (maxResponseBytes > 1_000_000) throw new Error("PLANLOOP_NATIVE_HUMAN_AUTH_DELIVERY_MAX_RESPONSE_BYTES exceeds its bound");
+  return {
+    config: {
+      enabled: true,
+      issuer,
+      audience,
+      organizationId,
+      subjectHashSecret,
+      signingSecret,
+    },
+    delivery: { accountId, fromAddress, ...(apiBaseUrl ? { apiBaseUrl } : {}), timeoutMs, maxResponseBytes },
+  };
+}
+
+function loadPasswordAuthConfig(env: NodeJS.ProcessEnv): PasswordAuthConfig | null {
+  if (env.PLANLOOP_PASSWORD_AUTH_ENABLED !== "true") return null;
+  const gate = "PLANLOOP_PASSWORD_AUTH_ENABLED";
+  if (env.PLANLOOP_NATIVE_HUMAN_AUTH_ENABLED !== "true") throw new Error(`${gate} requires PLANLOOP_NATIVE_HUMAN_AUTH_ENABLED=true`);
+  return {
+    enabled: true,
+    maxAttempts: boundedInteger(env.PLANLOOP_PASSWORD_AUTH_MAX_ATTEMPTS, 5, "PLANLOOP_PASSWORD_AUTH_MAX_ATTEMPTS"),
+    lockSeconds: boundedInteger(env.PLANLOOP_PASSWORD_AUTH_LOCK_SECONDS, 900, "PLANLOOP_PASSWORD_AUTH_LOCK_SECONDS"),
+  };
+}
+
 function loadBootstrapOauthConfig(env: NodeJS.ProcessEnv, platformBootstrap: PlatformBootstrapConfig | null): BootstrapOauthConfig | null {
   if (env.PLANLOOP_BOOTSTRAP_OIDC_TRANSPORT_ENABLED !== "true") return null;
   const gate = "PLANLOOP_BOOTSTRAP_OIDC_TRANSPORT_ENABLED";
@@ -229,41 +317,41 @@ function loadBootstrapOauthConfig(env: NodeJS.ProcessEnv, platformBootstrap: Pla
   return { enabled: true, cookieKey: Buffer.from(keyHex, "hex"), ttlSeconds };
 }
 
-function loadAccountAuthConfig(env: NodeJS.ProcessEnv, subjectHashSecret: string | null): PlanLoopAccountAuthRuntimeConfig | null {
-  if (env.PLANLOOP_ACCOUNT_AUTH_ENABLED !== "true") return null;
-  const gate = "PLANLOOP_ACCOUNT_AUTH_ENABLED";
-  const required = (name: string): string => requiredEnv(env, name, gate).trim();
-  const httpsUrl = (name: string): string => {
-    const value = required(name);
-    try {
-      const url = new URL(value);
-      if (url.protocol !== "https:" || url.username || url.password || url.hash || url.search) throw new Error("unsafe URL");
-      return url.toString().replace(/\/$/u, "");
-    } catch {
-      throw new Error(`${name} must be a credential-free HTTPS URL`);
-    }
-  };
-  const organizationSlug = required("PLANLOOP_ACCOUNT_AUTH_ORGANIZATION_SLUG").toLowerCase();
-  if (!/^[a-z0-9][a-z0-9-]{0,62}[a-z0-9]$/u.test(organizationSlug)) throw new Error("PLANLOOP_ACCOUNT_AUTH_ORGANIZATION_SLUG is invalid");
-  const tokenEndpoint = httpsUrl("PLANLOOP_ACCOUNT_AUTH_TOKEN_ENDPOINT");
-  if (!subjectHashSecret) throw new Error(`${gate} requires SUBJECT_HASH_SECRET_V1`);
-  const signingSecretValue = required("PLANLOOP_AUTH_SIGNING_SECRET");
-  if (Buffer.byteLength(signingSecretValue, "utf8") < 32) throw new Error("PLANLOOP_AUTH_SIGNING_SECRET must contain at least 256 bits");
-  const tokenIssuer = env.PLANLOOP_AUTH_TOKEN_ISSUER?.trim() || PLANLOOP_AUTH_TOKEN_ISSUER;
-  const tokenAudience = env.PLANLOOP_AUTH_TOKEN_AUDIENCE?.trim() || "planloop-desktop";
+function loadManagedTransportBootstrapConfig(env: NodeJS.ProcessEnv): ManagedTransportBootstrapConfig | null {
+  // The short alias is accepted for local development; deployments should use
+  // the fully-qualified bootstrap gate so issuer availability is explicit.
+  const enabledName = env.PLANLOOP_MANAGED_TRANSPORT_BOOTSTRAP_ENABLED !== undefined
+    ? "PLANLOOP_MANAGED_TRANSPORT_BOOTSTRAP_ENABLED"
+    : "PLANLOOP_MANAGED_TRANSPORT_ENABLED";
+  if (env[enabledName] !== "true") return null;
+  const gate = enabledName;
+  const hostname = (env.PLANLOOP_MANAGED_TRANSPORT_BOOTSTRAP_HOSTNAME ?? env.PLANLOOP_MANAGED_TRANSPORT_HOSTNAME)?.trim();
+  if (!hostname || !isManagedTransportBootstrapHostname(hostname)) {
+    throw new Error(`${gate} requires a valid managed transport hostname`);
+  }
+  const ttlSeconds = boundedInteger(
+    env.PLANLOOP_MANAGED_TRANSPORT_BOOTSTRAP_TTL_SECONDS ?? env.PLANLOOP_MANAGED_TRANSPORT_TTL_SECONDS,
+    MANAGED_TRANSPORT_BOOTSTRAP_DEFAULT_TTL_SECONDS,
+    "PLANLOOP_MANAGED_TRANSPORT_BOOTSTRAP_TTL_SECONDS",
+  );
+  if (ttlSeconds > MANAGED_TRANSPORT_BOOTSTRAP_MAX_TTL_SECONDS) {
+    throw new Error(`PLANLOOP_MANAGED_TRANSPORT_BOOTSTRAP_TTL_SECONDS exceeds the ${MANAGED_TRANSPORT_BOOTSTRAP_MAX_TTL_SECONDS} second bound`);
+  }
+  const accountId = requiredEnv(env, "PLANLOOP_CLOUDFLARE_ACCOUNT_ID", gate).trim();
+  const zoneId = requiredEnv(env, "PLANLOOP_CLOUDFLARE_ZONE_ID", gate).trim();
+  const apiToken = requiredEnv(env, "PLANLOOP_CLOUDFLARE_API_TOKEN", gate).trim();
+  const managedBaseDomain = requiredEnv(env, "PLANLOOP_MANAGED_TRANSPORT_BASE_DOMAIN", gate).trim();
+  if (!accountId) throw new Error("PLANLOOP_CLOUDFLARE_ACCOUNT_ID must not be empty");
+  if (!zoneId) throw new Error("PLANLOOP_CLOUDFLARE_ZONE_ID must not be empty");
+  if (!apiToken) throw new Error("PLANLOOP_CLOUDFLARE_API_TOKEN must not be empty");
+  if (!managedBaseDomain || !isManagedTransportBootstrapHostname(managedBaseDomain)) {
+    throw new Error("PLANLOOP_MANAGED_TRANSPORT_BASE_DOMAIN must be a valid managed transport hostname");
+  }
   return {
     enabled: true,
-    organizationSlug,
-    tokenEndpoint,
-    providerBindingId: env.PLANLOOP_ACCOUNT_AUTH_PROVIDER_BINDING_ID?.trim() || undefined,
-    redirectUri: PLANLOOP_AUTH_REDIRECT_URI,
-    tokenIssuer,
-    tokenAudience,
-    signingSecret: Buffer.from(signingSecretValue, "utf8"),
-    subjectHashSecret,
-    accessTokenTtlSeconds: boundedInteger(env.PLANLOOP_AUTH_ACCESS_TOKEN_TTL_SECONDS, 600, "PLANLOOP_AUTH_ACCESS_TOKEN_TTL_SECONDS"),
-    sessionTtlSeconds: boundedInteger(env.PLANLOOP_AUTH_SESSION_TTL_SECONDS, 2_592_000, "PLANLOOP_AUTH_SESSION_TTL_SECONDS"),
-    grantTtlSeconds: boundedInteger(env.PLANLOOP_AUTH_GRANT_TTL_SECONDS, 300, "PLANLOOP_AUTH_GRANT_TTL_SECONDS"),
+    tunnelHostname: hostname,
+    ttlSeconds,
+    cloudflare: { accountId, zoneId, managedBaseDomain },
   };
 }
 
@@ -301,8 +389,10 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): CloudRu
   }
 
   const platformBootstrap = loadPlatformBootstrapConfig(env);
-  const accountAuth = loadAccountAuthConfig(env, subjectHashSecret);
-  const providerBindingCutover = loadProviderBindingCutoverConfig(env);
+  const providerBindingReconciliation = loadProviderBindingReconciliationConfig(env);
+  const firstPartyHumanAuth = loadFirstPartyHumanAuthConfig(env, providerBindingReconciliation);
+  const nativeHumanAuth = loadNativeHumanAuthConfig(env, subjectHashSecret);
+  const passwordAuth = loadPasswordAuthConfig(env);
   return {
     nodeEnv,
     databaseUrl,
@@ -315,10 +405,14 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): CloudRu
     jwksMaxResponseBytes: boundedInteger(env.JWKS_MAX_RESPONSE_BYTES, DEFAULT_JWKS_MAX_RESPONSE_BYTES, "JWKS_MAX_RESPONSE_BYTES"),
     ownerSubjectRebind: loadOwnerSubjectRebindConfig(env),
     ownerSubjectReadback: loadOwnerSubjectReadbackConfig(env),
-    providerBindingCutover,
-    prospectiveProviderIdentityPreflight: loadProspectiveProviderIdentityPreflightConfig(env, providerBindingCutover),
     platformBootstrap,
+    providerBindingReconciliation,
+    firstPartyHumanAuth,
+    nativeHumanAuth: nativeHumanAuth?.config ?? null,
+    passwordAuth,
+    nativeHumanAuthDelivery: nativeHumanAuth?.delivery ?? null,
+    humanAuthMode: loadHumanAuthMode(env, nodeEnv),
     bootstrapOauth: loadBootstrapOauthConfig(env, platformBootstrap),
-    accountAuth,
+    managedTransportBootstrap: loadManagedTransportBootstrapConfig(env),
   };
 }

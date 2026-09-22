@@ -13,6 +13,7 @@ import {
   parseCloudflareAccessAssertion,
 } from "../src/controlledAuthority.js";
 import { HttpControlPlaneClient } from "../src/controlPlaneClient.js";
+import { resolvePluginMcpOAuth } from "../src/pluginAuth.js";
 import {
   createControlledPolicyContext,
   createPolicyContext,
@@ -819,12 +820,112 @@ test("managed access exchange mode routes pre-Goal PM bootstrap through the Clou
         headers: { "cf-access-jwt-assertion": "header.payload.signature", accept: "application/json, text/event-stream", "content-type": "application/json" },
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "planloop_context_get", arguments: { intent_id: "intent-mcp-pre-goal", workspace_id: "22222222-2222-4222-8222-222222222222" } } }),
       });
-      assert.equal(response.status, 200);
-      const dataLine = (await response.text()).split(/\r?\n/).find(line => line.startsWith("data:"));
+      const responseBody = await response.text();
+      assert.equal(response.status, 200, responseBody);
+      const dataLine = responseBody.split(/\r?\n/).find(line => line.startsWith("data:"));
       assert.ok(dataLine);
       const payload = JSON.parse(dataLine.slice("data:".length).trim()) as { result?: { structuredContent?: { data?: { cloud_pm_context?: { intent?: { id?: string } } } } } };
       assert.equal(payload.result?.structuredContent?.data?.cloud_pm_context?.intent?.id, "intent-mcp-pre-goal");
       assert.equal(bootstrapped, 1);
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  });
+});
+
+test("formal planloop_context_get consumes only validated Cloud runtime binding facts", async () => {
+  await withTempDir(async tempDir => {
+    const root = path.join(tempDir, "repo");
+    const mappings = path.join(tempDir, "mappings.json");
+    await fs.mkdir(root);
+    await fs.writeFile(path.join(root, "README.md"), "bound\n", "utf8");
+    const workspaceId = "22222222-2222-4222-8222-222222222222";
+    const repositoryId = "66666666-6666-4666-8666-666666666666";
+    const sessionId = "77777777-7777-4777-8777-777777777777";
+    await writeMappings(mappings, [mapping(root, { workspaceId, logicalRepoId: repositoryId })]);
+    const authority = makeAuthority({
+      canonicalRepoPathHash: pathDigest(root),
+      workspaceId,
+      repositoryId,
+      sessionId,
+      activeGoalRef: "codex-goal-1",
+      authorityRevision: 7,
+    });
+    const config = parseConfig([
+      "--root", root,
+      "--port", "8888",
+      "--controlled",
+      "--device-repo-mappings-file", mappings,
+      ...approvalArgs(mappings),
+      "--control-plane-url", "https://cloud.example",
+      "--endpoint-identity", "endpoint_identity_123456",
+    ]);
+    const pluginMcpOAuth = resolvePluginMcpOAuth(
+      { host: config.host, port: config.port },
+      {
+        MCP_PLUGIN_AUTH_MODE: "human_bearer",
+        MCP_PUBLIC_ORIGIN: "https://mcp.example.test",
+        MCP_PLUGIN_OAUTH_ISSUER: "https://login.example.test",
+        MCP_PLUGIN_OAUTH_SCOPES: "openid profile",
+      },
+    );
+    assert.ok(pluginMcpOAuth);
+    const capabilityPolicyV2 = {
+      snapshotVersion: 2 as const,
+      sessionId,
+      workspaceId,
+      deviceId: authority.deviceId,
+      repositoryId,
+      canonicalAlias: "planloop",
+      canonicalRepoPathHash: pathDigest(root),
+      locationRevision: 1,
+      registryRevision: 1,
+      activeGoalRef: authority.activeGoalRef,
+      authorityRevision: authority.authorityRevision,
+      defaultEffect: "DENY" as const,
+      capabilities: [{
+        capabilityId: "LOCAL_REPO_READONLY" as const,
+        effect: "ALLOW" as const,
+        binding: { workspaceId, sessionId, deviceId: authority.deviceId, repositoryId, goalRef: authority.activeGoalRef },
+        authorityRevision: authority.authorityRevision,
+        issuedAt: "2026-09-18T00:00:00.000Z",
+        expiresAt: "2099-01-01T00:00:00.000Z",
+      }],
+      issuedAt: "2026-09-18T00:00:00.000Z",
+      expiresAt: "2099-01-01T00:00:00.000Z",
+    };
+    const app = createReadonlyApp(await createPolicyContext({ ...config, pluginMcpOAuth, capabilityPolicyV2 }), {
+      controlPlaneClient: {
+        exchangePluginHumanBearer: async () => ({ exchangeVersion: 1, capabilityToken: VALID_TOKEN, expiresAt: "2099-01-01T00:00:00.000Z" }),
+        introspectCapability: async () => authority,
+        getAuthoritativeGoalRepoBindingReadback: async () => authoritativeGoalReadback(),
+      } as never,
+    });
+    const server = await new Promise<import("node:http").Server>(resolve => {
+      const listener = app.listen(0, "127.0.0.1", () => resolve(listener));
+    });
+    try {
+      const address = server.address();
+      assert.ok(address && typeof address !== "string");
+      const response = await fetch(`http://127.0.0.1:${address.port}/mcp`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${VALID_TOKEN}`, accept: "application/json, text/event-stream", "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "formal-context",
+          method: "tools/call",
+          params: { name: "planloop_context_get", arguments: { repository_alias: "planloop" } },
+        }),
+      });
+      const responseBody = await response.text();
+      assert.equal(response.status, 200, responseBody);
+      const dataLine = responseBody.split(/\r?\n/).find(line => line.startsWith("data:"));
+      assert.ok(dataLine);
+      const payload = JSON.parse(dataLine.slice("data:".length).trim()) as {
+        result?: { structuredContent?: { data?: { engineering_goal_state_delivery?: { runtimeSelection?: { formal?: { classification?: string; formalEligible?: boolean } } } } } };
+      };
+      assert.equal(payload.result?.structuredContent?.data?.engineering_goal_state_delivery?.runtimeSelection?.formal?.classification, "FORMAL_DESKTOP_PLUGIN");
+      assert.equal(payload.result?.structuredContent?.data?.engineering_goal_state_delivery?.runtimeSelection?.formal?.formalEligible, true);
     } finally {
       await new Promise<void>(resolve => server.close(() => resolve()));
     }

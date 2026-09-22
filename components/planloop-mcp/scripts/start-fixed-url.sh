@@ -49,8 +49,8 @@ fi
 echo "Building PlanLoop Shared Contracts runtime..."
 npm --prefix "$SHARED_CONTRACTS_ROOT" run build
 
-echo "Building PlanLoop MCP runtime..."
-(cd "$ROOT_DIR" && npm run build)
+echo "Ensuring fresh PlanLoop MCP runtime..."
+ensure_fresh_build
 
 echo "Starting local MCP server with Cloud-validated request-scoped repository binding..."
 (

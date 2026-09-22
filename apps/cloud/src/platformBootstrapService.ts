@@ -71,6 +71,18 @@ interface BootstrapIdentity {
   tenantClaimValue: string | null;
 }
 
+/**
+ * Narrow identity returned by the existing bootstrap trust root.  This is
+ * intentionally separate from a persisted provider identity: it is only used
+ * by the one-time operator reconciliation path before the first provider row
+ * exists.  The caller must still enforce its operation id and operator key.
+ */
+export interface PlatformBootstrapOperatorIdentity {
+  subject: string;
+  normalizedIssuer: string;
+  tenantClaimValue: string | null;
+}
+
 function sha256(value: string): string {
   return createHash("sha256").update(value, "utf8").digest("hex");
 }
@@ -208,6 +220,24 @@ async function validateBootstrapProviderToken(token: string, root: PlatformBoots
   }
   if (validated.length !== 1) throw new CloudDomainError("ACCESS_TOKEN_NOT_AUTHORIZED", "bootstrap token did not validate against exactly one trusted key", 401);
   return validated[0];
+}
+
+/**
+ * Validate an operator bearer against the already configured platform
+ * bootstrap trust root without consulting OrganizationIdentityProvider rows.
+ * This is deliberately a verifier only; no bootstrap or provider mutation is
+ * performed here, and operation/operator-key authorization remains with the
+ * reconciliation service.
+ */
+export async function validatePlatformBootstrapOperatorToken(
+  runtime: PlatformBootstrapRuntime,
+  token: string,
+): Promise<PlatformBootstrapOperatorIdentity> {
+  if (!runtime.config.enabled) {
+    throw new CloudDomainError("PLATFORM_BOOTSTRAP_DISABLED", "platform bootstrap is disabled", 404);
+  }
+  assertTrustRoot(runtime.config.trustRoot);
+  return validateBootstrapProviderToken(token, runtime.config.trustRoot, runtime.jwks, Date.now());
 }
 
 function mapAudit(row: any, created: boolean): PlatformBootstrapReadback {

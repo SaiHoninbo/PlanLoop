@@ -31,6 +31,16 @@ MCP_SOURCE_TREE=""
 MCP_SOURCE_SNAPSHOT_DIGEST=""
 MCP_REVIEW_SOURCE_COMMIT=""
 MCP_REVIEW_SOURCE_TREE=""
+MCP_SHARED_SOURCE_COMMIT=""
+MCP_SHARED_SOURCE_TREE=""
+MCP_SHARED_PACKAGE_LOCK_SHA256=""
+MCP_RUNTIME_MODULE_GRAPH_DIGEST=""
+COMPANION_BUILD_SOURCE_DIR=""
+COMPANION_SOURCE_COMMIT=""
+COMPANION_SOURCE_TREE=""
+COMPANION_PACKAGE_LOCK_SHA256=""
+COMPANION_ARTIFACT_SHA256=""
+COMPANION_ENTRYPOINT="dist/src/companionProcess.js"
 REVIEW_SKILLS_INPUT_DIR=""
 REVIEW_SKILLS_SOURCE_DIR=""
 REVIEW_SKILLS_BUILD_DIR=""
@@ -80,6 +90,16 @@ fi
 
 sha256_file() {
   shasum -a 256 "$1" | awk '{print $1}'
+}
+
+compute_runtime_module_graph_digest() {
+  local root_dir="$1" entrypoint="$2" digest
+  digest="$($NODE_RUNTIME_BIN "$ROOT_DIR/script/compute_runtime_module_graph_digest.mjs" "$root_dir" "$entrypoint")"
+  [[ "$digest" =~ ^[0-9a-f]{64}$ ]] || {
+    echo "Runtime module graph digest is not an exact SHA-256 value." >&2
+    exit 1
+  }
+  printf '%s\n' "$digest"
 }
 
 runtime_data_sha256() {
@@ -427,8 +447,15 @@ verify_runtime_inputs() {
   MCP_SOURCE_TREE="$(git -C "$MCP_SOURCE_REPO" rev-parse HEAD:components/planloop-mcp)"
   MCP_REVIEW_SOURCE_COMMIT="$(git -C "$MCP_SOURCE_REPO" log -1 --format=%H -- packages/planloop-review-skills)"
   MCP_REVIEW_SOURCE_TREE="$(git -C "$MCP_SOURCE_REPO" rev-parse HEAD:packages/planloop-review-skills)"
+  MCP_SHARED_SOURCE_COMMIT="$(git -C "$MCP_SOURCE_REPO" log -1 --format=%H -- packages/shared-contracts)"
+  MCP_SHARED_SOURCE_TREE="$(git -C "$MCP_SOURCE_REPO" rev-parse HEAD:packages/shared-contracts)"
+  MCP_SHARED_PACKAGE_LOCK_SHA256="$(sha256_file "$MCP_SOURCE_REPO/packages/shared-contracts/package-lock.json")"
   [[ "$MCP_SOURCE_HEAD_CONTEXT" =~ ^[0-9a-f]{40}$ && "$MCP_SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ && "$MCP_SOURCE_TREE" =~ ^[0-9a-f]{40}$ ]] || {
     echo "MCP source provenance is not exact-HEAD content addressed." >&2
+    exit 1
+  }
+  [[ "$MCP_SHARED_SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ && "$MCP_SHARED_SOURCE_TREE" =~ ^[0-9a-f]{40}$ && "$MCP_SHARED_PACKAGE_LOCK_SHA256" =~ ^[0-9a-f]{64}$ ]] || {
+    echo "Shared Contracts source provenance is not exact-HEAD content addressed." >&2
     exit 1
   }
 
@@ -472,6 +499,7 @@ compile_with_swiftc_fallback() {
 
   swiftc \
     -sdk "$sdk_path" \
+    -target arm64-apple-macosx14.0 \
     -module-cache-path "$module_cache" \
     -o "$APP_BINARY" \
     "${swift_sources[@]}" \
@@ -525,7 +553,12 @@ prepare_shared_contracts_runtime() {
   # this dependency inside the same disposable source fixture so the MCP
   # package's file:../../packages/shared-contracts link never escapes the
   # content-addressed build root.
-  if [[ "$MCP_SOURCE_SNAPSHOT_ACTIVE" == "true" || "$MCP_SOURCE_OVERRIDE_ACTIVE" != "true" ]]; then
+  # Every MCP build input is disposable by the time this function runs:
+  # either a content-addressed snapshot, a private override, or the archive
+  # created for the canonical repository. Rebuild the generated output for
+  # all of those inputs so a prebuilt dist directory can never bypass the
+  # pinned source/lockfile checks.
+  if [[ "$MCP_SOURCE_SNAPSHOT_ACTIVE" == "true" || "$MCP_SOURCE_OVERRIDE_ACTIVE" == "true" || -n "$MCP_BUILD_DIR" ]]; then
     # Generated output is never trusted from an inherited or prebuilt source
     # tree. Recreate it from the pinned lockfile and the source-only closure.
     rm -rf "$SHARED_CONTRACTS_SOURCE_DIR/dist"
@@ -540,6 +573,43 @@ prepare_shared_contracts_runtime() {
     echo "Temporary MCP source is missing built Shared Contracts." >&2
     exit 1
   }
+}
+
+materialize_mcp_local_dependencies() {
+  # npm represents the workspace `file:` entries in package-lock.json as
+  # symlinks. That is correct for the source workspace but is not reliable in
+  # the artifact-local test boundary: npm ci may leave a link absent/broken
+  # before the package is copied into the bundle. Materialize the already
+  # built packages as regular directories in the disposable MCP fixture.
+  # Never run this against the canonical worktree.
+  [[ "$MCP_SOURCE_SNAPSHOT_ACTIVE" == "true" || "$MCP_SOURCE_OVERRIDE_ACTIVE" == "true" || -n "$MCP_BUILD_DIR" ]] || return 0
+
+  local destination source
+
+  source="${SHARED_CONTRACTS_SOURCE_DIR:-$MCP_SOURCE_REPO/packages/shared-contracts}"
+  destination="$MCP_BUILD_SOURCE_DIR/node_modules/@planloop/shared-contracts"
+  [[ -f "$source/package.json" && -d "$source/dist" ]] || {
+    echo "Temporary MCP source is missing built Shared Contracts for local dependency materialization." >&2
+    exit 1
+  }
+  rm -rf "$destination"
+  mkdir -p "$destination"
+  cp "$source/package.json" "$destination/"
+  cp -R "$source/dist" "$destination/dist"
+
+  source="${REVIEW_SKILLS_SOURCE_DIR:-$MCP_SOURCE_REPO/packages/planloop-review-skills}"
+  destination="$MCP_BUILD_SOURCE_DIR/node_modules/@planloop/review-skills"
+  [[ -f "$source/package.json" && -f "$source/package-lock.json" && -d "$source/dist" ]] || {
+    echo "Temporary MCP source is missing built Review Skills for local dependency materialization." >&2
+    exit 1
+  }
+  rm -rf "$destination"
+  mkdir -p "$destination"
+  cp "$source/package.json" "$source/package-lock.json" "$destination/"
+  cp -R "$source/dist" "$destination/dist"
+  for directory in compatibility skills profiles schemas; do
+    cp -R "$source/$directory" "$destination/$directory"
+  done
 }
 
 prepare_mcp_runtime() {
@@ -567,6 +637,7 @@ prepare_mcp_runtime() {
   prepare_review_skills_runtime
   echo "Installing PlanLoopMCP dependencies in isolated snapshot..."
   (cd "$MCP_BUILD_SOURCE_DIR" && run_npm ci --ignore-scripts --offline)
+  materialize_mcp_local_dependencies
   echo "Checking PlanLoopMCP package..."
   (cd "$MCP_BUILD_SOURCE_DIR" && run_npm run check)
   echo "Building PlanLoopMCP in isolated snapshot..."
@@ -575,11 +646,55 @@ prepare_mcp_runtime() {
   (cd "$MCP_BUILD_SOURCE_DIR" && run_npm run test:artifact-local)
   assert_mcp_snapshot_unchanged
 
+  MCP_RUNTIME_MODULE_GRAPH_DIGEST="$(compute_runtime_module_graph_digest "$MCP_BUILD_SOURCE_DIR" "dist/index.js")"
+  [[ "$MCP_RUNTIME_MODULE_GRAPH_DIGEST" =~ ^[0-9a-f]{64}$ ]] || {
+    echo "Runtime module graph digest is missing after the emitted build." >&2
+    exit 1
+  }
+
   local lock_sha artifact_sha
   lock_sha="$(sha256_file "$MCP_BUILD_SOURCE_DIR/package-lock.json")"
   artifact_sha="$(sha256_file "$MCP_BUILD_SOURCE_DIR/dist/index.js")"
   [[ "$lock_sha" == "$(manifest_value '.planloop_mcp.package_lock_sha256')" ]] || { echo "PlanLoopMCP package-lock SHA-256 mismatch." >&2; exit 1; }
   [[ "$artifact_sha" == "$(manifest_value '.planloop_mcp.artifact_sha256')" ]] || { echo "PlanLoopMCP artifact SHA-256 mismatch." >&2; exit 1; }
+}
+
+prepare_companion_runtime() {
+  if [[ "$MCP_SOURCE_SNAPSHOT_ACTIVE" == "true" || "$MCP_SOURCE_OVERRIDE_ACTIVE" == "true" ]]; then
+    COMPANION_BUILD_SOURCE_DIR="$MCP_SOURCE_REPO/runtimes/codex-companion"
+  else
+    COMPANION_BUILD_SOURCE_DIR="$MCP_BUILD_DIR/runtimes/codex-companion"
+  fi
+  [[ -f "$COMPANION_BUILD_SOURCE_DIR/package.json" && -f "$COMPANION_BUILD_SOURCE_DIR/package-lock.json" ]] || {
+    echo "PlanLoop Companion committed snapshot is incomplete." >&2
+    exit 1
+  }
+  echo "Installing PlanLoop Companion dependencies in isolated snapshot..."
+  (cd "$COMPANION_BUILD_SOURCE_DIR" && run_npm ci --ignore-scripts --offline)
+  echo "Checking PlanLoop Companion package..."
+  (cd "$COMPANION_BUILD_SOURCE_DIR" && run_npm run check)
+  echo "Building PlanLoop Companion package..."
+  (cd "$COMPANION_BUILD_SOURCE_DIR" && run_npm run build)
+  echo "Testing PlanLoop Companion package..."
+  (cd "$COMPANION_BUILD_SOURCE_DIR" && run_npm test)
+  [[ -f "$COMPANION_BUILD_SOURCE_DIR/$COMPANION_ENTRYPOINT" ]] || {
+    echo "PlanLoop Companion entrypoint is missing after build." >&2
+    exit 1
+  }
+  COMPANION_SOURCE_COMMIT="$(git -C "$MCP_SOURCE_REPO" log -1 --format=%H -- runtimes/codex-companion)"
+  COMPANION_SOURCE_TREE="$(git -C "$MCP_SOURCE_REPO" rev-parse HEAD:runtimes/codex-companion)"
+  COMPANION_PACKAGE_LOCK_SHA256="$(sha256_file "$COMPANION_BUILD_SOURCE_DIR/package-lock.json")"
+  local expected_companion_lock_sha
+  expected_companion_lock_sha="$(git -C "$MCP_SOURCE_REPO" show HEAD:runtimes/codex-companion/package-lock.json | shasum -a 256 | awk '{print $1}')"
+  [[ "$COMPANION_PACKAGE_LOCK_SHA256" == "$expected_companion_lock_sha" ]] || {
+    echo "PlanLoop Companion package-lock changed from the exact source snapshot." >&2
+    exit 1
+  }
+  COMPANION_ARTIFACT_SHA256="$(sha256_file "$COMPANION_BUILD_SOURCE_DIR/$COMPANION_ENTRYPOINT")"
+  [[ "$COMPANION_SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ && "$COMPANION_SOURCE_TREE" =~ ^[0-9a-f]{40}$ && "$COMPANION_PACKAGE_LOCK_SHA256" =~ ^[0-9a-f]{64}$ && "$COMPANION_ARTIFACT_SHA256" =~ ^[0-9a-f]{64}$ ]] || {
+    echo "PlanLoop Companion provenance digest is invalid." >&2
+    exit 1
+  }
 }
 
 write_staged_mcp_manifest() {
@@ -596,9 +711,18 @@ write_staged_mcp_manifest() {
       --arg snapshot "$MCP_SOURCE_SNAPSHOT_DIGEST" \
       --arg review_commit "$MCP_REVIEW_SOURCE_COMMIT" \
       --arg review_tree "$MCP_REVIEW_SOURCE_TREE" \
+      --arg shared_commit "$MCP_SHARED_SOURCE_COMMIT" \
+      --arg shared_tree "$MCP_SHARED_SOURCE_TREE" \
+      --arg shared_lock "$MCP_SHARED_PACKAGE_LOCK_SHA256" \
+      --arg module_graph_digest "$MCP_RUNTIME_MODULE_GRAPH_DIGEST" \
+      --arg companion_commit "$COMPANION_SOURCE_COMMIT" \
+      --arg companion_tree "$COMPANION_SOURCE_TREE" \
+      --arg companion_lock "$COMPANION_PACKAGE_LOCK_SHA256" \
+      --arg companion_entrypoint "$COMPANION_ENTRYPOINT" \
+      --arg companion_artifact "$COMPANION_ARTIFACT_SHA256" \
       --arg artifact "$artifact_sha" \
       --arg lock "$lock_sha" \
-      '.planloop_mcp.source_head_context = $head | .planloop_mcp.source_commit = $commit | .planloop_mcp.source_tree = $tree | .planloop_mcp.source_snapshot_digest = $snapshot | .planloop_mcp.package_lock_sha256 = $lock | .planloop_mcp.artifact_sha256 = $artifact | .review_skills.source_commit = $review_commit | .review_skills.source_tree = $review_tree' \
+      '.planloop_mcp.source_head_context = $head | .planloop_mcp.source_commit = $commit | .planloop_mcp.source_tree = $tree | .planloop_mcp.source_snapshot_digest = $snapshot | .planloop_mcp.package_lock_sha256 = $lock | .planloop_mcp.artifact_sha256 = $artifact | .planloop_mcp.runtime_module_graph_digest = $module_graph_digest | .companion = {source_commit: $companion_commit, source_tree: $companion_tree, package_lock_sha256: $companion_lock, closure_paths: ["runtimes/codex-companion"], entrypoint: ("codex-companion/" + $companion_entrypoint), artifact_sha256: $companion_artifact} | .shared_contracts.source_commit = $shared_commit | .shared_contracts.source_tree = $shared_tree | .shared_contracts.package_lock_sha256 = $shared_lock | .review_skills.source_commit = $review_commit | .review_skills.source_tree = $review_tree' \
       "$destination" > "$temporary"
   else
     jq \
@@ -607,9 +731,18 @@ write_staged_mcp_manifest() {
       --arg tree "$MCP_SOURCE_TREE" \
       --arg review_commit "$MCP_REVIEW_SOURCE_COMMIT" \
       --arg review_tree "$MCP_REVIEW_SOURCE_TREE" \
+      --arg shared_commit "$MCP_SHARED_SOURCE_COMMIT" \
+      --arg shared_tree "$MCP_SHARED_SOURCE_TREE" \
+      --arg shared_lock "$MCP_SHARED_PACKAGE_LOCK_SHA256" \
+      --arg module_graph_digest "$MCP_RUNTIME_MODULE_GRAPH_DIGEST" \
+      --arg companion_commit "$COMPANION_SOURCE_COMMIT" \
+      --arg companion_tree "$COMPANION_SOURCE_TREE" \
+      --arg companion_lock "$COMPANION_PACKAGE_LOCK_SHA256" \
+      --arg companion_entrypoint "$COMPANION_ENTRYPOINT" \
+      --arg companion_artifact "$COMPANION_ARTIFACT_SHA256" \
       --arg artifact "$artifact_sha" \
       --arg lock "$lock_sha" \
-      'del(.planloop_mcp.source_snapshot_digest) | .planloop_mcp.source_identity_type = "GIT_EXACT_HEAD" | .planloop_mcp.source_head_context = $head | .planloop_mcp.source_commit = $commit | .planloop_mcp.source_tree = $tree | .planloop_mcp.package_lock_sha256 = $lock | .planloop_mcp.artifact_sha256 = $artifact | .review_skills.source_commit = $review_commit | .review_skills.source_tree = $review_tree' \
+      'del(.planloop_mcp.source_snapshot_digest) | .planloop_mcp.source_identity_type = "GIT_EXACT_HEAD" | .planloop_mcp.source_head_context = $head | .planloop_mcp.source_commit = $commit | .planloop_mcp.source_tree = $tree | .planloop_mcp.package_lock_sha256 = $lock | .planloop_mcp.artifact_sha256 = $artifact | .planloop_mcp.runtime_module_graph_digest = $module_graph_digest | .companion = {source_commit: $companion_commit, source_tree: $companion_tree, package_lock_sha256: $companion_lock, closure_paths: ["runtimes/codex-companion"], entrypoint: ("codex-companion/" + $companion_entrypoint), artifact_sha256: $companion_artifact} | .shared_contracts.source_commit = $shared_commit | .shared_contracts.source_tree = $shared_tree | .shared_contracts.package_lock_sha256 = $shared_lock | .review_skills.source_commit = $review_commit | .review_skills.source_tree = $review_tree' \
       "$destination" > "$temporary"
   fi
   mv "$temporary" "$destination"
@@ -617,6 +750,7 @@ write_staged_mcp_manifest() {
 
 stage_runtime() {
   prepare_mcp_runtime
+  prepare_companion_runtime
   # BSD mktemp only substitutes a template when the X run is the final
   # component; keep the generated descriptor path collision-free across
   # repeated package runs.
@@ -629,7 +763,7 @@ stage_runtime() {
     "$NODE_RUNTIME_BIN" "$ROOT_DIR/script/generate_mcp_tool_surface.mjs" --source "$MCP_BUILD_SOURCE_DIR" --output "$MCP_TOOL_SURFACE_OUTPUT"
   rm -rf "$APP_RESOURCES"
   rm -rf "$APP_LIB"
-  mkdir -p "$APP_RESOURCES/planloop-mcp" "$APP_LIB"
+  mkdir -p "$APP_RESOURCES/planloop-mcp" "$APP_RESOURCES/codex-companion" "$APP_LIB"
   cp "$NODE_RUNTIME_BIN" "$APP_RESOURCES/node"
   cp "$CLOUDFLARED_BIN" "$APP_RESOURCES/cloudflared"
   cp "$RIPGREP_BIN" "$APP_RESOURCES/rg"
@@ -639,14 +773,49 @@ stage_runtime() {
   sign_staged_node_dependency_closure
   verify_staged_node_dependency_closure
   cp -R "$MCP_BUILD_SOURCE_DIR/dist" "$APP_RESOURCES/planloop-mcp/dist"
+  cp -R "$COMPANION_BUILD_SOURCE_DIR/dist" "$APP_RESOURCES/codex-companion/dist"
+  cp "$COMPANION_BUILD_SOURCE_DIR/package.json" "$COMPANION_BUILD_SOURCE_DIR/package-lock.json" "$APP_RESOURCES/codex-companion/"
   cp "$MCP_TOOL_SURFACE_OUTPUT" "$APP_RESOURCES/mcp-tool-surface.json"
   cp -R "$MCP_BUILD_SOURCE_DIR/node_modules" "$APP_RESOURCES/planloop-mcp/node_modules"
   materialize_review_skills_dependency
   materialize_shared_contracts_dependency
+  materialize_companion_shared_contracts_dependency
   cp "$MCP_BUILD_SOURCE_DIR/package.json" "$MCP_BUILD_SOURCE_DIR/package-lock.json" "$APP_RESOURCES/planloop-mcp/"
   assert_no_broken_bundle_symlinks
   cp "$MCP_MANIFEST" "$APP_RESOURCES/runtime-manifest.json"
   write_staged_mcp_manifest
+  [[ "$(jq -er '.shared_contracts.source_commit' "$APP_RESOURCES/runtime-manifest.json")" == "$MCP_SHARED_SOURCE_COMMIT" ]] || {
+    echo "Staged Shared Contracts source commit mismatch." >&2
+    exit 1
+  }
+  [[ "$(jq -er '.shared_contracts.source_tree' "$APP_RESOURCES/runtime-manifest.json")" == "$MCP_SHARED_SOURCE_TREE" ]] || {
+    echo "Staged Shared Contracts source tree mismatch." >&2
+    exit 1
+  }
+  [[ "$(jq -er '.shared_contracts.package_lock_sha256' "$APP_RESOURCES/runtime-manifest.json")" == "$MCP_SHARED_PACKAGE_LOCK_SHA256" ]] || {
+    echo "Staged Shared Contracts package-lock SHA-256 mismatch." >&2
+    exit 1
+  }
+  [[ "$(jq -er '.planloop_mcp.runtime_module_graph_digest' "$APP_RESOURCES/runtime-manifest.json")" == "$MCP_RUNTIME_MODULE_GRAPH_DIGEST" ]] || {
+    echo "Staged runtime manifest module graph digest mismatch." >&2
+    exit 1
+  }
+  [[ "$(jq -er '.companion.source_commit' "$APP_RESOURCES/runtime-manifest.json")" == "$COMPANION_SOURCE_COMMIT" ]] || {
+    echo "Staged Companion source commit mismatch." >&2
+    exit 1
+  }
+  [[ "$(jq -er '.companion.source_tree' "$APP_RESOURCES/runtime-manifest.json")" == "$COMPANION_SOURCE_TREE" ]] || {
+    echo "Staged Companion source tree mismatch." >&2
+    exit 1
+  }
+  [[ "$(jq -er '.companion.package_lock_sha256' "$APP_RESOURCES/runtime-manifest.json")" == "$COMPANION_PACKAGE_LOCK_SHA256" ]] || {
+    echo "Staged Companion package-lock SHA-256 mismatch." >&2
+    exit 1
+  }
+  [[ "$(jq -er '.companion.artifact_sha256' "$APP_RESOURCES/runtime-manifest.json")" == "$COMPANION_ARTIFACT_SHA256" ]] || {
+    echo "Staged Companion artifact SHA-256 mismatch." >&2
+    exit 1
+  }
 }
 
 materialize_review_skills_dependency() {
@@ -675,6 +844,19 @@ materialize_shared_contracts_dependency() {
     exit 1
   }
   rm -f "$destination"
+  mkdir -p "$destination"
+  cp "$source/package.json" "$destination/"
+  cp -R "$source/dist" "$destination/dist"
+}
+
+materialize_companion_shared_contracts_dependency() {
+  local destination="$APP_RESOURCES/codex-companion/node_modules/@planloop/shared-contracts"
+  local source="${SHARED_CONTRACTS_SOURCE_DIR:-$MCP_SOURCE_REPO/packages/shared-contracts}"
+  [[ -f "$source/package.json" && -d "$source/dist" ]] || {
+    echo "Temporary source is missing built Shared Contracts for Companion." >&2
+    exit 1
+  }
+  rm -rf "$destination"
   mkdir -p "$destination"
   cp "$source/package.json" "$destination/"
   cp -R "$source/dist" "$destination/dist"
@@ -886,10 +1068,11 @@ sign_local_bundle() {
     [[ -f "$library" ]] || continue
     codesign --force --sign - --timestamp=none "$library" >/dev/null
   done
-  local node_sha cloudflared_sha artifact_sha
+  local node_sha cloudflared_sha artifact_sha companion_artifact_sha
   node_sha="$(sha256_file "$APP_RESOURCES/node")"
   cloudflared_sha="$(sha256_file "$APP_RESOURCES/cloudflared")"
   artifact_sha="$(sha256_file "$APP_RESOURCES/planloop-mcp/dist/index.js")"
+  companion_artifact_sha="$(sha256_file "$APP_RESOURCES/codex-companion/$COMPANION_ENTRYPOINT")"
   local ripgrep_sha
   ripgrep_sha="$(sha256_file "$APP_RESOURCES/rg")"
   jq \
@@ -897,7 +1080,8 @@ sign_local_bundle() {
     --arg cloudflared "$cloudflared_sha" \
     --arg ripgrep "$ripgrep_sha" \
     --arg artifact "$artifact_sha" \
-    '.packaged_sha256 = {node: $node, cloudflared: $cloudflared, ripgrep: $ripgrep, planloop_mcp_artifact: $artifact}' \
+    --arg companion_artifact "$companion_artifact_sha" \
+    '.packaged_sha256 = {node: $node, cloudflared: $cloudflared, ripgrep: $ripgrep, planloop_mcp_artifact: $artifact, companion_artifact: $companion_artifact}' \
     "$APP_RESOURCES/runtime-manifest.json" > "$APP_RESOURCES/runtime-manifest.json.tmp"
   mv "$APP_RESOURCES/runtime-manifest.json.tmp" "$APP_RESOURCES/runtime-manifest.json"
   codesign --force --deep --sign - --timestamp=none "$APP_BUNDLE" >/dev/null

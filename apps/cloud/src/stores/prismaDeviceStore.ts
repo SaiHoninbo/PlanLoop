@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { MembershipStatus as PrismaMembershipStatus, Prisma, PrismaClient, DeviceStatus as PrismaDeviceStatus } from "@prisma/client";
+import { ControlSessionStatus as PrismaControlSessionStatus, MembershipStatus as PrismaMembershipStatus, Prisma, PrismaClient, DeviceStatus as PrismaDeviceStatus } from "@prisma/client";
 import { CloudDomainError } from "../errors.js";
 import type {
   AtomicEnrollmentRequest,
@@ -393,6 +393,10 @@ export class PrismaDeviceStore implements AtomicDeviceStore {
 
   async revokeDeviceAtomically(request: DeviceRevocationRequest): Promise<DeviceRevocationResult> {
     return this.prisma.$transaction(async (tx) => {
+      // Revoke, session creation, and endpoint registration all serialize on
+      // the same Device row. This prevents an active session/endpoint from
+      // being created after the revoke has passed its authorization check.
+      await tx.$queryRaw`SELECT "id" FROM "Device" WHERE "id" = ${request.deviceId}::uuid FOR UPDATE`;
       const device = await tx.device.findUnique({ where: { id: request.deviceId } });
       if (!device) throw new CloudDomainError("DEVICE_NOT_FOUND", "device was not found", 404);
       if (device.organizationId !== request.organizationId || device.workspaceId !== request.workspaceId) throw new CloudDomainError("ORGANIZATION_MISMATCH", "device does not belong to this organization", 403);
@@ -400,6 +404,7 @@ export class PrismaDeviceStore implements AtomicDeviceStore {
         where: {
           userId: request.actorUserId,
           status: PrismaMembershipStatus.ACTIVE,
+          workspaceId: request.workspaceId,
           workspace: {
             organizationId: request.organizationId,
             active: true,
@@ -409,12 +414,94 @@ export class PrismaDeviceStore implements AtomicDeviceStore {
         select: { id: true },
       });
       if (!actorMembership) throw new CloudDomainError("ACTOR_ORGANIZATION_MISMATCH", "revoke actor is not an active member of the organization", 403);
-      if (device.status === PrismaDeviceStatus.REVOKED) return { deviceId: device.id, status: "REVOKED" as const, revokedAt: device.revokedAt?.getTime() ?? null, stateChanged: false };
-      const revokedAt = request.now ?? Date.now();
-      const updated = await tx.device.update({ where: { id: device.id }, data: { status: PrismaDeviceStatus.REVOKED, revokedAt: new Date(revokedAt), revokedByUserId: request.actorUserId, desktopLeaseExpiresAt: null } });
-      await tx.deviceEndpointRegistration.updateMany({ where: { deviceId: updated.id, status: "ACTIVE" }, data: { status: "REVOKED", revokedAt: new Date(revokedAt) } });
-      await tx.auditEvent.create({ data: { organizationId: updated.organizationId, actorUserId: request.actorUserId, action: "DEVICE_REVOKED", resourceType: "DEVICE", resourceId: updated.id, metadata: { reason: request.reason } } });
-      return { deviceId: updated.id, status: "REVOKED" as const, revokedAt, stateChanged: true };
+      const endpoint = await tx.deviceEndpointRegistration.findUnique({ where: { deviceId: device.id } });
+      const endpointIdentity = endpoint?.endpointIdentity ?? null;
+      const firstTransition = device.status !== PrismaDeviceStatus.REVOKED;
+      const activeTransition = device.status === PrismaDeviceStatus.ACTIVE;
+      const requestedRevocationAt = request.now ?? Date.now();
+      // Preserve the original device history on retries. A missing legacy
+      // timestamp is repaired only in the convergence timestamp used for
+      // dependent rows; the device's original fields are not rewritten.
+      const convergenceAt = device.revokedAt?.getTime() ?? requestedRevocationAt;
+      const updated = firstTransition
+        ? await tx.device.update({
+          where: { id: device.id },
+          data: {
+            status: PrismaDeviceStatus.REVOKED,
+            revokedAt: new Date(requestedRevocationAt),
+            revokedByUserId: request.actorUserId,
+            desktopLeaseExpiresAt: null,
+          },
+        })
+        : (device.desktopLeaseExpiresAt === null
+          ? device
+          : await tx.device.update({ where: { id: device.id }, data: { desktopLeaseExpiresAt: null } }));
+
+      if (endpoint?.status === "ACTIVE") {
+        await tx.deviceEndpointRegistration.update({
+          where: { deviceId: device.id },
+          data: { status: "REVOKED", revokedAt: endpoint.revokedAt ?? new Date(convergenceAt) },
+        });
+      }
+
+      // Lock candidate sessions after the Device row, matching createSession's
+      // lock ordering. All cleanup remains in this single transaction.
+      await tx.$queryRaw`
+        SELECT "id"
+        FROM "ControlSession"
+        WHERE "organizationId" = ${device.organizationId}::uuid
+          AND "workspaceId" = ${device.workspaceId}::uuid
+          AND "deviceId" = ${device.id}::uuid
+          AND "status" = 'ACTIVE'
+        ORDER BY "id"
+        FOR UPDATE
+      `;
+      const activeSessions = await tx.controlSession.findMany({
+        where: {
+          organizationId: device.organizationId,
+          workspaceId: device.workspaceId,
+          deviceId: device.id,
+          status: PrismaControlSessionStatus.ACTIVE,
+        },
+        orderBy: { id: "asc" },
+      });
+      for (const session of activeSessions) {
+        await tx.readonlyCapability.updateMany({
+          where: { sessionId: session.id, deviceId: device.id, workspaceId: device.workspaceId, revokedAt: null },
+          data: { revokedAt: new Date(convergenceAt) },
+        });
+        const closed = await tx.controlSession.update({
+          where: { id: session.id },
+          data: {
+            status: PrismaControlSessionStatus.CLOSED,
+            closedAt: new Date(convergenceAt),
+            authorityRevision: { increment: 1 },
+          },
+        });
+        await tx.auditEvent.create({
+          data: {
+            organizationId: closed.organizationId,
+            actorUserId: request.actorUserId,
+            action: "CONTROL_SESSION_CLOSED",
+            resourceType: "CONTROL_SESSION",
+            resourceId: closed.id,
+            metadata: {
+              authorityRevisionBefore: session.authorityRevision,
+              authorityRevisionAfter: closed.authorityRevision,
+            },
+          },
+        });
+      }
+      if (activeTransition) {
+        await tx.auditEvent.create({ data: { organizationId: updated.organizationId, actorUserId: request.actorUserId, action: "DEVICE_REVOKED", resourceType: "DEVICE", resourceId: updated.id, metadata: { reason: request.reason } } });
+      }
+      return {
+        deviceId: updated.id,
+        status: PrismaDeviceStatus.REVOKED,
+        revokedAt: updated.revokedAt?.getTime() ?? null,
+        stateChanged: firstTransition,
+        endpointIdentity,
+      };
     });
   }
 

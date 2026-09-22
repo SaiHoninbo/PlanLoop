@@ -17,18 +17,8 @@ import {
   type ThreadBinding,
   type WriterLease,
 } from "@planloop/shared-contracts";
+import type { ManagedCompanionRuntime } from "./managedCompanionRuntime.js";
 import type { ContinuationOutcome, ContinuationRunResult } from "./continuationEngine.js";
-
-/**
- * Minimal owner-bound runtime contract required by this transport. The full
- * managed runtime composition is intentionally not adopted with the bridge;
- * this surface only needs proof of an ingress object and the optional
- * already-bound continuation callback.
- */
-export interface ManagedCompanionRuntime {
-  readonly ingress: object;
-  readonly continueUntilStop?: () => Promise<ContinuationRunResult>;
-}
 
 /**
  * The transport-side identity is a readback supplied by the Desktop/Cloud
@@ -209,13 +199,6 @@ function continuationOutcome(result: ContinuationRunResult): CompanionDirectiveE
         status: "PAUSED",
         summary,
         safeError: safeError("MATERIAL_GATE_REQUIRED", "A material approval is required to continue.", false),
-      };
-    case "BLOCKED_BY_AUTHORITY":
-      return {
-        eventType: "PROGRESS",
-        status: "PAUSED",
-        summary,
-        safeError: safeError("MATERIAL_GATE_REQUIRED", "A lane is blocked by its active authority boundary.", false),
       };
     case "WAIT_FOR_DEPENDENCY":
     case "BLOCK_LANE_ONLY":

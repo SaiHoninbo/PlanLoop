@@ -24,6 +24,7 @@ export const PHASE2_TOOL_ROUTING_GUIDANCE: Readonly<Record<string, string>> = Ob
   list_dir: "Use for bounded directory names and safe root metadata after selecting repository_alias. Next best tool: search_text for a scoped name/content lookup.",
   list_repositories: "Use to discover repository metadata; omit source_scope for Cloud-validated discovery or use LOCAL_ONLY for explicitly classified local repositories. Next best tool: resolve_repository once an alias or display name is known.",
   planloop_context_get: "Use for bounded local PlanLoop context, or provide intent_id and workspace_id for an explicitly nested Cloud PM bootstrap; neither path grants execution authority.",
+  planloop_engineering_work_status_get: "Use to read authoritative engineering work status for the bound session and repository. It never grants execution or approval authority.",
   planloop_genesis_admission_intent_prepare: "Use only after the caller supplies an explicit Goal contract; it prepares a non-authoritative Desktop handoff and never calls Cloud or creates a Goal.",
   planloop_goal_state_get: "Use to inspect a locally projected Goal state; do not treat it as an execution or acceptance decision.",
   planloop_implementation_gap_get: "Use for evidence-backed implementation gaps in local artifacts; it does not infer failure or authorize repair.",
@@ -40,7 +41,6 @@ export const PHASE2_TOOL_ROUTING_GUIDANCE: Readonly<Record<string, string>> = Ob
   review_skills_validate: "Use to validate a Review Skills request or registry projection without making an acceptance decision.",
   search_text: "Use for bounded literal text search under an explicitly selected allowlisted root after repository resolution. Next best tool: read_file for a hit, then read_files for known related files; broaden a zero-hit search at most once.",
   repo_git_snapshot_get: "Use to read current local Git branch, HEAD, comparison ref, cleanliness, and bounded changed-path metadata for an explicit repository alias. It never writes, refreshes remotes, or exposes absolute paths.",
-  planloop_engineering_work_status_get: "Use to read the authoritative engineering work-status composition for the bound session and repository, including repo-wide execution coverage. It never grants execution or approval authority.",
 });
 
 export type FrozenToolName = typeof FROZEN_TOOL_NAMES[number];
@@ -54,6 +54,7 @@ export const HUMAN_TOOL_TITLES: Readonly<Record<FrozenToolName, string>> = Objec
   list_dir: "List Directory",
   list_repositories: "List Repositories",
   planloop_context_get: "Get PlanLoop Context",
+  planloop_engineering_work_status_get: "Get Engineering Work Status",
   planloop_genesis_admission_intent_prepare: "Prepare Genesis Intent",
   planloop_goal_state_get: "Get PlanLoop Goal State",
   planloop_implementation_gap_get: "Get Implementation Gaps",
@@ -70,13 +71,13 @@ export const HUMAN_TOOL_TITLES: Readonly<Record<FrozenToolName, string>> = Objec
   review_skills_validate: "Validate Review Skill",
   repo_git_snapshot_get: "Get Repository Git Snapshot",
   search_text: "Search Text",
-  planloop_engineering_work_status_get: "Get Engineering Work Status",
 });
 
 const HUMAN_TOOL_DESCRIPTIONS: Readonly<Record<FrozenToolName, string>> = Object.freeze({
   list_dir: "List safe names and metadata within an allowlisted repository root.",
   list_repositories: "List safe metadata for repositories available to this readonly session.",
   planloop_context_get: "Read bounded local context or an explicitly nested Cloud PM bootstrap without execution authority.",
+  planloop_engineering_work_status_get: "Read authoritative engineering work status for the bound session and repository.",
   planloop_genesis_admission_intent_prepare: "Prepare a readonly Genesis intent for explicit Desktop confirmation.",
   planloop_goal_state_get: "Read a locally projected PlanLoop Goal state.",
   planloop_implementation_gap_get: "Read evidence-backed implementation gaps from local artifacts.",
@@ -93,7 +94,6 @@ const HUMAN_TOOL_DESCRIPTIONS: Readonly<Record<FrozenToolName, string>> = Object
   review_skills_validate: "Validate a Review Skills request or registry projection.",
   search_text: "Search bounded literal text beneath an allowlisted repository root.",
   repo_git_snapshot_get: "Read a bounded local Git snapshot for an explicit repository and local comparison ref.",
-  planloop_engineering_work_status_get: "Read authoritative engineering work status for the bound session and repository.",
 });
 
 type ToolRegistryEntry = {

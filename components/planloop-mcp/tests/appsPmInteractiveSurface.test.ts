@@ -175,6 +175,9 @@ test("PM surface HTML is self-contained and uses safe text rendering", () => {
   assert.match(PM_INTERACTIVE_SURFACE_HTML, /Goal Selector/);
   assert.match(PM_INTERACTIVE_SURFACE_HTML, /Current State Card/);
   assert.match(PM_INTERACTIVE_SURFACE_HTML, /Goal Progress Dashboard/);
+  assert.match(PM_INTERACTIVE_SURFACE_HTML, /Formal MCP lane \(8888\)/);
+  assert.match(PM_INTERACTIVE_SURFACE_HTML, /Legacy diagnostic lane \(8787\)/);
+  assert.match(PM_INTERACTIVE_SURFACE_HTML, /Runtime fallback/);
   assert.match(PM_INTERACTIVE_SURFACE_HTML, /criteriaProgress/);
   assert.match(PM_INTERACTIVE_SURFACE_HTML, /Verified Capability Lead Time/);
   assert.match(PM_INTERACTIVE_SURFACE_HTML, /Evidence Drawer/);
@@ -227,7 +230,7 @@ test("inline UI projection renders bounded runs and evidence while redacting pat
     replaceChildren(...children: FakeNode[]): void { this.children = children; }
     append(...children: FakeNode[]): void { this.children.push(...children); }
   }
-  const ids = ["notice", "repo-choice", "repo-status", "goal-state", "goal-status", "state-list", "progress-status-badge", "progress-percent", "progress-count", "progress-meter-fill", "progress-local", "progress-live", "progress-delivery", "progress-checkpoint", "progress-next-path", "progress-material-gate", "progress-git-custody", "progress-verifier", "progress-runtime", "progress-verified-gates", "progress-status", "vclt-list", "evidence-list", "review-list", "run-choice"];
+  const ids = ["notice", "repo-choice", "repo-status", "goal-state", "goal-status", "state-list", "progress-status-badge", "progress-percent", "progress-count", "progress-meter-fill", "progress-local", "progress-live", "progress-delivery", "progress-checkpoint", "progress-next-path", "progress-material-gate", "progress-git-custody", "progress-verifier", "progress-runtime", "progress-formal-classification", "progress-legacy-classification", "progress-runtime-fallback", "progress-verified-gates", "progress-reality-state", "progress-reality-next-action", "progress-reality-blockers", "progress-reality-can-grant-execution", "progress-status", "vclt-list", "evidence-list", "review-list", "run-choice"];
   const nodes = Object.fromEntries(ids.map(id => [id, new FakeNode()])) as Record<string, FakeNode>;
   const buttons = ["repositories", "context", "goal", "state", "runs", "evidence", "run", "review"].map(action => new FakeNode({ "data-action": action }));
   const messages: Array<Record<string, unknown>> = [];
@@ -246,11 +249,18 @@ test("inline UI projection renders bounded runs and evidence while redacting pat
   assert.ok(inlineScript);
   vm.runInNewContext(inlineScript, { window, document });
   const send = (data: unknown): void => listeners.message?.({ source: parent, data });
+  // Tool-input and an unbound result cannot admit repository state.
   send({ jsonrpc: "2.0", method: "ui/notifications/tool-input", params: { name: "list_repositories" } });
-  send({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { repositories: [{ repository_alias: "planloop", display_name: "PlanLoop", status: "ACTIVE" }] } } });
+  send({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { tool: "list_repositories", repositories: [{ repository_alias: "planloop", display_name: "PlanLoop", status: "ACTIVE" }] } } });
+  assert.equal(nodes["repo-choice"].children.length, 0);
+  buttons.find(button => button.getAttribute("data-action") === "repositories")?.dispatch("click");
+  const repositoryCall = messages.at(-1);
+  send({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { _meta: { requestId: repositoryCall?.id }, result: { structuredContent: { tool: "list_repositories", repositories: [{ repository_alias: "planloop", display_name: "PlanLoop", status: "ACTIVE" }] } } } });
   assert.match(nodes["repo-choice"].children[0]?.textContent ?? "", /PlanLoop — planloop — ACTIVE/);
   assert.equal(nodes["repo-choice"].value, "planloop");
-  send({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { name: "planloop_context_get", structuredContent: { data: { engineering_goal_state_delivery: {
+  buttons.find(button => button.getAttribute("data-action") === "context")?.dispatch("click");
+  const contextCall = messages.at(-1);
+  send({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { _meta: { requestId: contextCall?.id }, result: { structuredContent: { tool: "planloop_context_get", data: { engineering_goal_state_delivery: {
     kind: "planloop.engineering-goal-state-delivery",
     criteriaProgress: {
       status: "IN_PROGRESS", completed: 1, total: 2, percent: 50,
@@ -266,20 +276,40 @@ test("inline UI projection renders bounded runs and evidence while redacting pat
     gitCustody: "NOT_PROVEN",
     verifierState: "PROVEN",
     runtimeReadiness: "NOT_PROVEN",
+    runtimeSelection: {
+      formal: { classification: "NOT_PROVEN", formalEligible: false, fallbackAllowed: false },
+      legacyDiagnostic: { classification: "LEGACY_DIAGNOSTIC", formalEligible: false, fallbackAllowed: false },
+      fallbackAllowed: false,
+    },
     verifiedGateCount: null,
-  } } } } });
+    engineeringRealityGovernance: {
+      state: "PARTIAL",
+      nextAction: "PM_DECISION_REQUIRED",
+      blockers: ["CLAIM_EVIDENCE_NOT_PROVEN"],
+      projectionAuthority: { canGrantExecution: false },
+    },
+  } } } } } });
   assert.equal(nodes["progress-status-badge"].textContent, "IN_PROGRESS");
   assert.equal(nodes["progress-percent"].textContent, "50%");
   assert.equal(nodes["progress-count"].textContent, "1/2 applicable criteria");
   assert.match(nodes["progress-local"].textContent, /PASS · 100% · 1\/1/);
   assert.match(nodes["progress-live"].textContent, /IN_PROGRESS · 0% · 0\/1/);
   assert.match(nodes["progress-delivery"].textContent, /N\/A · percent withheld/);
+  assert.equal(nodes["progress-formal-classification"].textContent, "NOT_PROVEN");
+  assert.equal(nodes["progress-legacy-classification"].textContent, "LEGACY_DIAGNOSTIC");
+  assert.equal(nodes["progress-runtime-fallback"].textContent, "FORBIDDEN");
   assert.equal(nodes["progress-material-gate"].textContent, "NOT_PROVEN");
   assert.equal(nodes["progress-checkpoint"].textContent, "EXECUTION");
+  assert.equal(nodes["progress-reality-state"].textContent, "PARTIAL");
+  assert.equal(nodes["progress-reality-next-action"].textContent, "PM_DECISION_REQUIRED");
+  assert.equal(nodes["progress-reality-blockers"].textContent, "CLAIM_EVIDENCE_NOT_PROVEN");
+  assert.equal(nodes["progress-reality-can-grant-execution"].textContent, "false");
   buttons.find(button => button.getAttribute("data-action") === "goal")?.dispatch("click");
   assert.equal(JSON.stringify(messages.at(-1)?.params), JSON.stringify({ name: "planloop_goal_state_get", arguments: { repository_alias: "planloop" } }));
-  send({ jsonrpc: "2.0", method: "ui/notifications/tool-input", params: { name: "planloop_goal_state_get" } });
-  send({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { data: { state: "NOT_MATERIALIZED", authority: "NOT_PROVEN", goal_id: null, vclt: { contractVersion: "VCLT_V1", totalMs: null, totalClassification: "UNAVAILABLE", totalProvenance: "UNAVAILABLE", largestBottleneck: { stage: "CLOSEOUT_TRANSITION", durationMs: 2000, sharePercent: 66.67 }, avoidableLatencyMs: 60000, avoidableLatencyClassification: "DERIVED", evidenceFreshness: { status: "FRESH" }, stages: [{ stage: "EXECUTION", durationMs: 2000, classification: "DERIVED" }] } } } } });
+  const goalCall = messages.at(-1);
+  send({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { name: "vclt_readback", structuredContent: { data: { vclt: { contractVersion: "VCLT_V1", totalMs: 1 } } } } });
+  assert.equal(nodes["vclt-list"].children.length, 0);
+  send({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { _meta: { requestId: goalCall?.id }, result: { structuredContent: { tool: "planloop_goal_state_get", data: { state: "NOT_MATERIALIZED", authority: "NOT_PROVEN", goal_id: null, vclt: { contractVersion: "VCLT_V1", totalMs: null, totalClassification: "UNAVAILABLE", totalProvenance: "UNAVAILABLE", largestBottleneck: { stage: "CLOSEOUT_TRANSITION", durationMs: 2000, sharePercent: 66.67 }, avoidableLatencyMs: 60000, avoidableLatencyClassification: "DERIVED", evidenceFreshness: { status: "FRESH" }, stages: [{ stage: "EXECUTION", durationMs: 2000, classification: "DERIVED" }] } } } } } });
   const vcltText = nodes["vclt-list"].children.map(child => child.children[1]?.textContent ?? "").join(" ");
   assert.match(vcltText, /UNAVAILABLE|2s|FRESH/);
   assert.doesNotMatch(vcltText, /66\.67%|1m/);
@@ -289,17 +319,22 @@ test("inline UI projection renders bounded runs and evidence while redacting pat
   assert.match(correctedVcltText, /lifecycle coverage incomplete|UNAVAILABLE/);
   assert.doesNotMatch(correctedVcltText, /85\.71%/);
   assert.match(nodes["state-list"].children[0]?.children[1]?.textContent ?? "", /NOT_MATERIALIZED/);
-  send({ jsonrpc: "2.0", method: "ui/notifications/tool-input", params: { name: "planloop_project_state_get" } });
-  send({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { data: { state: "PROVEN", run_count: 1, latest_run_id: "run-1", authority: "NOT_PROVEN" } } } });
+  buttons.find(button => button.getAttribute("data-action") === "state")?.dispatch("click");
+  const stateCall = messages.at(-1);
+  send({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { _meta: { requestId: stateCall?.id }, result: { structuredContent: { tool: "planloop_project_state_get", data: { state: "PROVEN", run_count: 1, latest_run_id: "run-1", authority: "NOT_PROVEN" } } } } });
   assert.match(nodes["state-list"].children.map(child => child.children[1]?.textContent ?? "").join(" "), /PROVEN/);
-  send({ jsonrpc: "2.0", method: "ui/notifications/tool-input", params: { name: "planloop_runs_list" } });
-  send({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { data: { runs: [{ run_id: "run-1", status: "PROVEN" }] } } } });
+  buttons.find(button => button.getAttribute("data-action") === "runs")?.dispatch("click");
+  const runsCall = messages.at(-1);
+  send({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { _meta: { requestId: runsCall?.id }, result: { structuredContent: { tool: "planloop_runs_list", data: { runs: [{ run_id: "run-1", status: "PROVEN" }] } } } } });
   assert.ok(nodes["evidence-list"].children.length > 0);
   assert.match(nodes["evidence-list"].children[0]?.children[1]?.textContent ?? "", /run-1/);
-  send({ jsonrpc: "2.0", id: "pm-ui-2", result: { structuredContent: { data: { runs: [{ run_id: "run-2", status: "PROVEN" }] } } } });
+  buttons.find(button => button.getAttribute("data-action") === "runs")?.dispatch("click");
+  const secondRunsCall = messages.at(-1);
+  send({ jsonrpc: "2.0", id: secondRunsCall?.id, result: { structuredContent: { tool: "planloop_runs_list", data: { runs: [{ run_id: "run-2", status: "PROVEN" }] } } } });
   assert.match(nodes["evidence-list"].children[0]?.children[1]?.textContent ?? "", /run-2/);
-  send({ jsonrpc: "2.0", method: "ui/notifications/tool-input", params: { name: "planloop_implementation_gap_get" } });
-  send({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { data: { chain: [{ stage: "tests", state: "PROVEN", message: "prefix \/Users\/boss\/secret" }] } } } });
+  buttons.find(button => button.getAttribute("data-action") === "evidence")?.dispatch("click");
+  const evidenceCall = messages.at(-1);
+  send({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { _meta: { requestId: evidenceCall?.id }, result: { structuredContent: { tool: "planloop_implementation_gap_get", data: { chain: [{ stage: "tests", state: "PROVEN", message: "prefix \/Users\/boss\/secret" }] } } } } });
   assert.ok(nodes["evidence-list"].children.length > 0);
   assert.match(nodes["evidence-list"].children[0]?.children[1]?.textContent ?? "", /\[redacted\]/);
   assert.doesNotMatch(nodes["evidence-list"].children[0]?.children[1]?.textContent ?? "", /\/Users\/boss\/secret/);
@@ -344,10 +379,12 @@ test("PM surface defaults to the exact PlanLoop alias and blocks semantic calls 
   assert.ok(inlineScript);
   vm.runInNewContext(inlineScript, { window, document });
   const send = (data: unknown): void => listeners.message?.({ source: parent, data });
-  send({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { name: "list_repositories", result: { repositories: [
+  buttons.find(button => button.getAttribute("data-action") === "repositories")?.dispatch("click");
+  const repositoryCall = messages.at(-1);
+  send({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { _meta: { requestId: repositoryCall?.id }, result: { structuredContent: { tool: "list_repositories", repositories: [
     { repository_alias: "foreign", display_name: "Foreign", status: "ACTIVE" },
     { repository_alias: "planloop", display_name: "PlanLoop", status: "ACTIVE" },
-  ] } } });
+  ] } } } });
   assert.equal(nodes["repo-choice"].value, "planloop");
   buttons.find(button => button.getAttribute("data-action") === "runs")?.dispatch("click");
   assert.equal(JSON.stringify(messages.at(-1)?.params), JSON.stringify({ name: "planloop_runs_list", arguments: { repository_alias: "planloop", limit: 10 } }));
@@ -477,4 +514,90 @@ test("Projects prototype restores widget state and supports safe add, selection,
   buttons.find(button => button.getAttribute("data-action") === "projects-fullscreen")?.dispatch("click");
   await Promise.resolve();
   assert.equal(JSON.stringify(displayModes), JSON.stringify([{ mode: "fullscreen" }]));
+});
+
+test("PM exact binding hostile matrix remains fail-closed", async () => {
+  class FakeNode {
+    textContent = "";
+    className = "";
+    value = "";
+    children: FakeNode[] = [];
+    disabled = false;
+    checked = false;
+    indeterminate = false;
+    private listeners: Record<string, (event: { target: FakeNode; key?: string }) => void> = {};
+    constructor(private readonly attrs: Record<string, string> = {}) {}
+    addEventListener(type: string, callback: (event: { target: FakeNode; key?: string }) => void): void { this.listeners[type] = callback; }
+    getAttribute(name: string): string | null { return this.attrs[name] ?? null; }
+    setAttribute(name: string, value: string): void { this.attrs[name] = value; }
+    dispatch(type: string, extra: { key?: string } = {}): void { this.listeners[type]?.({ target: this, ...extra }); }
+    replaceChildren(...children: FakeNode[]): void { this.children = children; }
+    append(...children: FakeNode[]): void { this.children.push(...children); }
+  }
+  const ids = ["notice", "repo-choice", "repo-status", "goal-state", "goal-status", "state-list", "vclt-list", "evidence-list", "review-list", "run-choice", "projects-list", "projects-selected-count", "projects-delete", "projects-select-all", "project-card-title", "projects-status"];
+  const actions = ["repositories", "context", "goal", "state", "runs", "evidence", "run", "review", "projects-add", "projects-delete", "projects-fullscreen"];
+  const boot = (callTool?: (name: string, args: Record<string, unknown>) => Promise<Record<string, unknown>>) => {
+    const nodes = Object.fromEntries(ids.map(id => [id, new FakeNode()])) as Record<string, FakeNode>;
+    const buttons = actions.map(action => new FakeNode({ "data-action": action }));
+    const messages: Array<Record<string, unknown>> = [];
+    const parent = { postMessage(message: Record<string, unknown>): void { messages.push(message); } };
+    const listeners: Record<string, (event: { source: unknown; data: unknown }) => void> = {};
+    const timers: Array<() => void> = [];
+    const window = { parent, ...(callTool ? { openai: { callTool } } : {}), addEventListener(type: string, callback: (event: { source: unknown; data: unknown }) => void): void { listeners[type] = callback; } };
+    const document = { getElementById(id: string): FakeNode | undefined { return nodes[id]; }, createElement(): FakeNode { return new FakeNode(); }, querySelectorAll(selector: string): FakeNode[] { return selector === "button[data-action]" ? buttons : []; } };
+    const inlineScript = PM_INTERACTIVE_SURFACE_HTML.split("<script>")[1]?.split("</script>")[0];
+    assert.ok(inlineScript);
+    vm.runInNewContext(inlineScript, { window, document, Promise, setTimeout(callback: () => void): (() => void) { timers.push(callback); return callback; }, clearTimeout(): void {} });
+    const send = (data: unknown): void => listeners.message?.({ source: parent, data });
+    const button = (action: string): FakeNode => buttons.find(item => item.getAttribute("data-action") === action)!;
+    const id = (): string => String(messages.at(-1)?.id ?? "");
+    const result = (tool: string, data: Record<string, unknown> = {}): Record<string, unknown> => ({ structuredContent: { tool, data } });
+    const notify = (requestId: string, payload: Record<string, unknown>): void => send({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { _meta: { requestId }, result: payload } });
+    return { nodes, messages, send, button, id, result, notify, timers };
+  };
+  const surface = boot();
+  const start = (action: string): string => { surface.button(action).dispatch("click"); return surface.id(); };
+  // 1–2: same-tool run/review requests bind correctly under reverse order.
+  const runs = start("runs");
+  surface.notify(runs, surface.result("planloop_runs_list", { runs: [{ run_id: "run-A" }, { run_id: "run-B" }] }));
+  const runA = start("run");
+  surface.nodes["run-choice"].value = "run-B"; surface.nodes["run-choice"].dispatch("change");
+  const runB = start("run");
+  surface.notify(runB, surface.result("planloop_run_get", { run_id: "run-B" }));
+  assert.match(surface.nodes["evidence-list"].children[0]?.children[1]?.textContent ?? "", /run-B/);
+  surface.notify(runA, surface.result("planloop_run_get", { run_id: "run-A" }));
+  assert.match(surface.nodes["evidence-list"].children[0]?.children[1]?.textContent ?? "", /run-A/);
+  const reviewB = start("review");
+  surface.nodes["run-choice"].value = "run-A"; surface.nodes["run-choice"].dispatch("change");
+  const reviewA = start("review");
+  surface.notify(reviewA, surface.result("planloop_review_packet_get", { run_id: "run-A" }));
+  surface.notify(reviewB, surface.result("planloop_review_packet_get", { run_id: "run-B" }));
+  assert.match(surface.nodes["review-list"].children[0]?.children[1]?.textContent ?? "", /run-B/);
+  // 3–5: run/review self-identity and tool self-identity mismatches fail closed.
+  surface.nodes["run-choice"].value = "run-A"; surface.nodes["run-choice"].dispatch("change");
+  const badRun = start("run"); surface.notify(badRun, surface.result("planloop_run_get", { run_id: "run-B" })); assert.match(surface.nodes.notice.textContent, /MISMATCHED/);
+  const badReview = start("review"); surface.notify(badReview, surface.result("planloop_review_packet_get", { run_id: "run-B" })); assert.match(surface.nodes.notice.textContent, /MISMATCHED/);
+  const badTool = start("runs"); surface.notify(badTool, surface.result("planloop_project_state_get", { state: "PROVEN" })); assert.match(surface.nodes.notice.textContent, /MISMATCHED/);
+  // 6–8: unknown, missing, and tool-input-only results are unbound.
+  surface.send({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { _meta: { requestId: "unknown" }, result: surface.result("planloop_runs_list") } }); assert.match(surface.nodes.notice.textContent, /UNBOUND/);
+  surface.send({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { result: surface.result("planloop_runs_list") } }); assert.match(surface.nodes.notice.textContent, /UNBOUND/);
+  surface.send({ jsonrpc: "2.0", method: "ui/notifications/tool-input", params: { name: "planloop_runs_list" } }); surface.send({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { name: "planloop_runs_list", result: surface.result("planloop_runs_list") } }); assert.match(surface.nodes.notice.textContent, /UNBOUND/);
+  // 9–11: valid, duplicate, and conflicting duplicate results.
+  const valid = start("runs"); surface.notify(valid, surface.result("planloop_runs_list", { runs: [{ run_id: "valid" }] })); const evidence = surface.nodes["evidence-list"].children[0]?.children[1]?.textContent;
+  surface.notify(valid, surface.result("planloop_runs_list", { runs: [{ run_id: "valid" }] })); assert.match(surface.nodes.notice.textContent, /STALE/);
+  surface.notify(valid, surface.result("planloop_runs_list", { runs: [{ run_id: "conflict" }] })); assert.match(surface.nodes.notice.textContent, /STALE/); assert.equal(surface.nodes["evidence-list"].children[0]?.children[1]?.textContent, evidence);
+  // 12–13: timeout and late timeout result.
+  const timeout = start("runs"); surface.timers.at(-1)?.(); assert.match(surface.nodes.notice.textContent, /TIMEOUT/); surface.notify(timeout, surface.result("planloop_runs_list")); assert.match(surface.nodes.notice.textContent, /STALE/);
+  // 14–15: teardown cancellation and late cancellation result.
+  const cancelled = start("runs"); surface.send({ jsonrpc: "2.0", id: "teardown", method: "ui/resource-teardown" }); surface.notify(cancelled, surface.result("planloop_runs_list")); assert.match(surface.nodes.notice.textContent, /STALE/);
+  // 16–17: direct JSON-RPC success/error use message.id.
+  const directSuccess = start("runs"); surface.send({ jsonrpc: "2.0", id: directSuccess, result: surface.result("planloop_runs_list", { runs: [{ run_id: "direct" }] }) }); assert.match(surface.nodes["evidence-list"].children[0]?.children[1]?.textContent ?? "", /direct/);
+  const directError = start("runs"); surface.send({ jsonrpc: "2.0", id: directError, error: { code: "HOST_ERROR", message: "failed" } }); assert.match(surface.nodes.notice.textContent, /ERROR/);
+  // 18–19: window.openai success/rejection retain synthetic IDs.
+  const openai = boot(() => Promise.resolve({ structuredContent: { tool: "planloop_runs_list", data: { runs: [{ run_id: "openai" }] } } })); openai.button("runs").dispatch("click"); await Promise.resolve(); await Promise.resolve(); assert.match(openai.nodes["evidence-list"].children[0]?.children[1]?.textContent ?? "", /openai/);
+  const rejected = boot(() => Promise.reject(new Error("rejected"))); rejected.button("runs").dispatch("click"); await Promise.resolve(); await Promise.resolve(); assert.match(rejected.nodes.notice.textContent, /ERROR/);
+  // 20: cross-tool concurrency remains owned by each request.
+  const goal = start("goal"); const state = start("state"); surface.notify(state, surface.result("planloop_project_state_get", { state: "STATE" })); surface.notify(goal, surface.result("planloop_goal_state_get", { state: "GOAL" })); assert.match(surface.nodes["goal-state"].textContent, /GOAL/); assert.match(surface.nodes["state-list"].children[0]?.children[1]?.textContent ?? "", /STATE/);
+  // 21–22: unbound VCLT and Delivery-shaped payloads cannot mutate evidence.
+  const vclt = surface.nodes["vclt-list"].children.map(item => item.textContent).join(" "); surface.send({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { name: "vclt_readback", structuredContent: { data: { vclt: { contractVersion: "VCLT_V1", totalMs: 1 } } } } }); surface.send({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { name: "delivery_readback", structuredContent: { data: { delivery: { state: "COMPLETE" } } } } }); assert.equal(surface.nodes["vclt-list"].children.map(item => item.textContent).join(" "), vclt);
 });

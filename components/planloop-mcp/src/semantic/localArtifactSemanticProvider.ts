@@ -6,18 +6,11 @@ import {
   ENGINEERING_INTENT_STATES,
   ENGINEERING_READONLY_CONSULT_KIND,
   ENGINEERING_READONLY_CONSULT_TOOLS,
-  buildEngineeringContextMatrix,
-  projectGoalWorktreeBinding,
-  resolveExistingDesignGuard,
   getPmOperatingContract,
   pmOperatingContractDigest,
-  type ExistingDesignGuardReadback,
-  type EngineeringContextMatrix,
   type PmOperatingContract,
-  resolveProductReality,
-  type ProductRealityReadback,
 } from "@planloop/shared-contracts";
-import { observeReadonlyGit, type ReadonlyGitSnapshot } from "../orchestrator/readonlyGitObservation.js";
+import { observeReadonlyGit } from "../orchestrator/readonlyGitObservation.js";
 import { projectReadonlyGitSnapshot } from "../orchestrator/readonlyGitMarkdownProjection.js";
 
 export type EvidenceState = "PROVEN" | "UNPROVEN" | "NOT_FOUND" | "NOT_MATERIALIZED";
@@ -60,16 +53,6 @@ export interface SemanticProviderContext {
     readonly_consult_tools: typeof ENGINEERING_READONLY_CONSULT_TOOLS;
     execution_allowed_before_ready: false;
   };
-  /** Read-only product/source reality; never an authority or Goal decision. */
-  product_reality: ProductRealityReadback;
-  /** Evidence-backed design reality; unknown visual/runtime claims stay unknown. */
-  existing_design_guard: ExistingDesignGuardReadback;
-  /**
-   * Bounded composition of existing local observations and optional,
-   * request-scoped Cloud Goal readback.  This is a projection only: it never
-   * grants execution, approval, continuation, or writer authority.
-   */
-  engineering_context_matrix: EngineeringContextMatrix;
 }
 
 export interface RunSummaryProjection {
@@ -80,38 +63,8 @@ export interface RunSummaryProjection {
   route_type: string;
   recommended_next_gate: string;
   artifact_availability: string;
-  handoff_footer: HandoffFooterProjection;
   source: "local_artifact_only";
   authority: "NOT_PROVEN";
-}
-
-/**
- * Existing run-artifact truth projected for Desktop / Plugin consumers. This
- * deliberately reports Chat/Turn fields as unavailable until a real provider
- * supplies them; it is not a second execution lifecycle.
- */
-export interface HandoffFooterProjection {
-  schema_version: 1;
-  authority: "OBSERVATION_ONLY";
-  role: "READONLY_OBSERVER";
-  state: string;
-  next_actor: string;
-  goal_identity: { run_id: string };
-  summary: string;
-  temporal_provenance: {
-    observed_at: string;
-    timezone: "UTC";
-    freshness_basis: "RUN_ID_CREATED_AT";
-    freshness: "NOT_OBSERVABLE";
-  };
-  execution_surface: {
-    repository: string;
-    chats: readonly unknown[];
-    active_chat: null;
-    progress: "NOT_PROVEN";
-    terminal_state: "NOT_PROVEN";
-    termination_notification: "NOT_PROVEN";
-  };
 }
 
 export interface RunDetailProjection extends RunSummaryProjection {
@@ -157,17 +110,6 @@ export interface AuthoritativeGoalReadbackProjection {
   bound_at: string;
   contract_digest: string;
   contract_schema_version: number;
-  provider_thread: {
-    provider_goal_id: string;
-    provider_thread_id: string;
-    reusable: boolean;
-    execution_state: "ACTIVE_ATTESTED" | "TERMINAL" | "BOUND_NOT_PROVEN";
-    objective: string | null;
-    observed_at: string | null;
-    expires_at: string | null;
-    terminal_disposition: string | null;
-    terminal_at: string | null;
-  } | null;
 }
 
 export interface ProjectStateProjection {
@@ -249,43 +191,9 @@ function safeRunId(value: string): boolean {
 }
 
 function runTimestamp(runId: string): string {
-  const iso = runObservedAt(runId);
-  return iso === "unavailable" ? iso : iso.replace("T", " ").replace("Z", " UTC");
-}
-
-function runObservedAt(runId: string): string {
   if (!RUN_ID_PATTERN.test(runId)) return "unavailable";
-  return `${runId.slice(0, 4)}-${runId.slice(4, 6)}-${runId.slice(6, 8)}T${runId.slice(9, 11)}:${runId.slice(11, 13)}:${runId.slice(13, 15)}Z`;
-}
-
-function handoffFooter(
-  runId: string,
-  reviewResult: string,
-  recommendedNextGate: string,
-): HandoffFooterProjection {
-  return {
-    schema_version: 1,
-    authority: "OBSERVATION_ONLY",
-    role: "READONLY_OBSERVER",
-    state: reviewResult,
-    next_actor: recommendedNextGate,
-    goal_identity: { run_id: runId },
-    summary: safeEvidenceText(`${reviewResult} / ${recommendedNextGate}`),
-    temporal_provenance: {
-      observed_at: runObservedAt(runId),
-      timezone: "UTC",
-      freshness_basis: "RUN_ID_CREATED_AT",
-      freshness: "NOT_OBSERVABLE",
-    },
-    execution_surface: {
-      repository: "local_artifact_only",
-      chats: [],
-      active_chat: null,
-      progress: "NOT_PROVEN",
-      terminal_state: "NOT_PROVEN",
-      termination_notification: "NOT_PROVEN",
-    },
-  };
+  const iso = `${runId.slice(0, 4)}-${runId.slice(4, 6)}-${runId.slice(6, 8)}T${runId.slice(9, 11)}:${runId.slice(11, 13)}:${runId.slice(13, 15)}Z`;
+  return iso.replace("T", " ").replace("Z", " UTC");
 }
 
 async function readText(filePath: string, maxBytes: number): Promise<string | null> {
@@ -338,40 +246,6 @@ async function isDirectory(filePath: string): Promise<boolean> {
   }
 }
 
-const SOURCE_MANIFEST_MARKERS = new Set([
-  "package.json", "pyproject.toml", "Cargo.toml", "go.mod", "composer.json",
-  "pom.xml", "build.gradle", "Package.swift", "pubspec.yaml", "mix.exs",
-]);
-const SOURCE_DIRECTORY_MARKERS = new Set([
-  "src", "app", "apps", "packages", "lib", "cmd", "server", "client",
-  "backend", "frontend", "web", "ios", "android", "components",
-]);
-const DESIGN_MARKERS = new Set(["docs", "design", "product", "spec", "specs", "README.md"]);
-
-/**
- * Inspect only bounded root-level names.  This deliberately avoids reading
- * source contents, recursively walking the tree, or treating an empty root
- * as greenfield proof.
- */
-async function boundedRootReality(root: string): Promise<{ sourceMarkers: string[]; designMarkers: string[] }> {
-  let handle: Awaited<ReturnType<typeof fs.opendir>> | undefined;
-  try {
-    handle = await fs.opendir(root);
-    const entries: string[] = [];
-    for await (const entry of handle) {
-      if (entries.length >= 128) break;
-      if (/^[^\u0000-\u001f\u007f]{1,256}$/u.test(entry.name)) entries.push(entry.name);
-    }
-    const sourceMarkers = entries.filter(name => SOURCE_MANIFEST_MARKERS.has(name) || SOURCE_DIRECTORY_MARKERS.has(name)).sort();
-    const designMarkers = entries.filter(name => DESIGN_MARKERS.has(name)).sort();
-    return { sourceMarkers, designMarkers };
-  } catch {
-    return { sourceMarkers: [], designMarkers: [] };
-  } finally {
-    await handle?.close().catch(() => undefined);
-  }
-}
-
 async function directoryNames(directory: string | null, maxItems: number): Promise<string[]> {
   if (!directory) return [];
   let handle: Awaited<ReturnType<typeof fs.opendir>> | undefined;
@@ -419,36 +293,6 @@ function boundedBullets(text: string | null, heading: string, maxItems: number):
     if (line.startsWith("- ")) result.push(safeText(line.slice(2)));
   }
   return result;
-}
-
-function commandOutput(command: { semanticOutputUsable: boolean; stdout: Buffer }): string | null {
-  if (!command.semanticOutputUsable) return null;
-  const value = command.stdout.toString("utf8").trim();
-  return value.length > 0 && !value.includes("\0") && !value.includes("�") ? value : null;
-}
-
-function localObservationProvenance(snapshot: ReadonlyGitSnapshot | null) {
-  if (!snapshot) return null;
-  return {
-    sourceReference: "local.readonly.git.observation",
-    sourceRevision: commandOutput(snapshot.headBefore),
-    // The observation itself carries a wall-clock timestamp, but including it
-    // in the matrix would make an otherwise identical projection change its
-    // digest on every read.  Stable revision/status evidence is sufficient for
-    // this deterministic projection; callers can use the surrounding tool
-    // observation metadata when they need the exact observation time.
-    observedAt: null,
-    payloadDigest: snapshot.statusDigest ?? null,
-  };
-}
-
-function cloudReadbackProvenance(readback: AuthoritativeGoalRepoBindingReadback) {
-  return {
-    sourceReference: "cloud.control_plane.goal-repository-binding-readback",
-    sourceRevision: readback.binding.authorityRevision,
-    observedAt: readback.binding.boundAt,
-    payloadDigest: readback.goalVersion.contractDigest,
-  };
 }
 
 export class LocalArtifactSemanticProvider {
@@ -535,161 +379,7 @@ export class LocalArtifactSemanticProvider {
     return file ? readJson(file, this.maxOutputBytes) : null;
   }
 
-  /**
-   * Compose the existing readonly Git observation and (when supplied through
-   * the controlled transport) the validated Cloud Goal readback into the
-   * shared EngineeringContextMatrix contract.  No local artifact, branch
-   * name, or worktree path is allowed to stand in for authoritative identity.
-   */
-  private async engineeringContextMatrix(): Promise<EngineeringContextMatrix> {
-    let gitObservation: ReadonlyGitSnapshot | null = null;
-    try {
-      gitObservation = await observeReadonlyGit({ rootPath: this.repositoryRoot, comparisonRef: "HEAD" });
-    } catch {
-      gitObservation = null;
-    }
-
-    const readback = this.authoritativeGoalReadback;
-    const localProvenance = localObservationProvenance(gitObservation);
-    const cloudProvenance = readback
-      ? cloudReadbackProvenance(readback)
-      : null;
-    const coherent = gitObservation?.observationCoherence === "COHERENT";
-    const complete = gitObservation?.completeness === "COMPLETE";
-    const visibility = gitObservation === null
-      ? readback
-        ? { status: "PARTIAL" as const, value: "IDENTIFIED_ONLY" as const, provenance: cloudProvenance }
-        : { status: "UNAVAILABLE" as const, value: "UNAVAILABLE" as const, provenance: null }
-      : coherent
-        ? { status: "PROVEN" as const, value: "FRESH_READ" as const, provenance: localProvenance }
-        : { status: "PARTIAL" as const, value: "PARTIAL_READ" as const, provenance: localProvenance };
-    const freshness = coherent
-      ? "FRESH" as const
-      : gitObservation?.headStability === "CHANGED" || gitObservation?.comparisonRefStability === "CHANGED"
-        ? "STALE" as const
-        : "NOT_PROVEN" as const;
-    const evidenceSummary = gitObservation === null
-      ? { status: "NOT_PROVEN" as const, value: { provenance: "NOT_PROVEN" as const, freshness: "NOT_PROVEN" as const, coverage: "NOT_PROVEN" as const, applicability: "NOT_PROVEN" as const, verification: "NOT_PROVEN" as const, runtimeExecution: "NOT_PROVEN" as const }, provenance: null }
-      : {
-        status: coherent ? "PROVEN" as const : complete ? "PARTIAL" as const : "NOT_PROVEN" as const,
-        value: {
-          provenance: coherent ? "PROVEN" as const : complete ? "PARTIAL" as const : "NOT_PROVEN" as const,
-          freshness,
-          coverage: complete ? "COMPLETE" as const : "PARTIAL" as const,
-          applicability: "NOT_PROVEN" as const,
-          verification: "NOT_PROVEN" as const,
-          runtimeExecution: "NOT_PROVEN" as const,
-        },
-        provenance: localProvenance,
-      };
-
-    const workIdentity = readback
-      ? {
-        status: "PROVEN" as const,
-        value: {
-          goalId: readback.goal.goalId,
-          goalVersionId: readback.goalVersion.goalVersionId,
-          sessionId: readback.binding.sessionId,
-          repositoryBindingId: readback.binding.bindingId,
-        },
-        provenance: cloudProvenance,
-      }
-      : { status: "NOT_PROVEN" as const, value: null, provenance: null };
-
-    const authoritySummary = readback
-      ? {
-        status: "PROVEN" as const,
-        value: {
-          pm: "NOT_PROVEN" as const,
-          goal: "AUTHORIZED" as const,
-          writer: "NOT_PROVEN" as const,
-          reviewer: "NOT_PROVEN" as const,
-          runtime: "NOT_PROVEN" as const,
-          observedExecutionAuthorization: "NOT_PROVEN" as const,
-        },
-        provenance: cloudProvenance,
-      }
-      : {
-        status: "NOT_PROVEN" as const,
-        value: {
-          pm: "NOT_PROVEN" as const,
-          goal: "NOT_PROVEN" as const,
-          writer: "NOT_PROVEN" as const,
-          reviewer: "NOT_PROVEN" as const,
-          runtime: "NOT_PROVEN" as const,
-          observedExecutionAuthorization: "NOT_PROVEN" as const,
-        },
-        provenance: null,
-      };
-
-    const branch = gitObservation ? commandOutput(gitObservation.branch) : null;
-    const head = gitObservation ? commandOutput(gitObservation.headBefore) : null;
-    const environmentValue: { repositoryId?: string; branch?: string; head?: string } = {};
-    if (readback) environmentValue.repositoryId = readback.binding.repositoryId;
-    if (branch) environmentValue.branch = branch;
-    if (head) environmentValue.head = head;
-    const environmentBinding = Object.keys(environmentValue).length === 0
-      ? { status: "NOT_PROVEN" as const, value: null, provenance: null }
-      : {
-        status: coherent ? "PROVEN" as const : "PARTIAL" as const,
-        value: environmentValue,
-        provenance: coherent ? localProvenance : localProvenance,
-      };
-
-    const observedWorktreeIdentity = gitObservation?.worktreeIdentity
-      ? {
-        status: gitObservation.worktreeIdentity.status,
-        pathDigest: gitObservation.worktreeIdentity.pathDigest,
-        device: gitObservation.worktreeIdentity.device,
-        inode: gitObservation.worktreeIdentity.inode,
-      }
-      : { status: "NOT_PROVEN" as const, pathDigest: null, device: null, inode: null };
-    const goalWorktreeBinding = readback
-      ? projectGoalWorktreeBinding({
-        goalId: readback.goal.goalId,
-        repositoryId: readback.binding.repositoryId,
-        bindingId: readback.binding.bindingId,
-        boundGoalId: readback.binding.goalId,
-        boundRepositoryId: readback.binding.repositoryId,
-        boundWorktreeIdentity: readback.repositoryLocation
-          ? {
-            status: "PROVEN" as const,
-            pathDigest: readback.repositoryLocation.pathDigest,
-            device: null,
-            inode: null,
-            locationRevision: readback.repositoryLocation.locationRevision,
-          }
-          : null,
-        observedWorktreeIdentity,
-        freshness: coherent ? "FRESH" : "NOT_PROVEN",
-        provenance: "COMPOSED",
-      }).status
-      : "NOT_PROVEN" as const;
-
-    return buildEngineeringContextMatrix({
-      workIdentity,
-      engineeringVisibility: visibility,
-      evidenceSummary,
-      authoritySummary,
-      environmentBinding,
-      correlation: readback ? {
-        currentGoalVersionId: readback.goalVersion.goalVersionId,
-        authorityGoalVersionId: readback.goalVersion.goalVersionId,
-        currentRepositoryBindingId: readback.binding.bindingId,
-        authorityRepositoryBindingId: readback.binding.bindingId,
-      } : undefined,
-      repositoryReality: {
-        observationCoherence: gitObservation?.observationCoherence ?? "NOT_PROVEN",
-        worktreeIdentity: gitObservation?.worktreeIdentity?.status ?? "NOT_PROVEN",
-        goalWorktreeBinding,
-      },
-    });
-  }
-
   async context(): Promise<SemanticProviderContext> {
-    const productReality = await this.productReality();
-    const existingDesignGuard = await this.existingDesignGuard(productReality);
-    const engineeringContextMatrix = await this.engineeringContextMatrix();
     return {
       provider: "LocalArtifactSemanticProvider",
       source: "local_artifact_only",
@@ -708,308 +398,7 @@ export class LocalArtifactSemanticProvider {
         readonly_consult_tools: ENGINEERING_READONLY_CONSULT_TOOLS,
         execution_allowed_before_ready: false,
       },
-      product_reality: productReality,
-      existing_design_guard: existingDesignGuard,
-      engineering_context_matrix: engineeringContextMatrix,
     };
-  }
-
-  /**
-   * Resolve product reality from the existing readonly Git observation and a
-   * bounded root-level source/design shape.  Missing PlanLoop artifacts are
-   * intentionally represented as NOT_PROVEN; they can never prove greenfield.
-   */
-  async productReality(): Promise<ProductRealityReadback> {
-    const observedAt = new Date().toISOString();
-    const root = await this.canonicalRoots();
-    if (!root) {
-      return resolveProductReality({
-        source: "LOCAL_READONLY_GIT",
-        observedAt,
-        repositoryIdentity: {
-          status: "NOT_PROVEN",
-          repositoryId: null,
-          remoteIdentity: null,
-          branch: null,
-          head: null,
-          cleanliness: "UNKNOWN",
-          provenance: null,
-        },
-        planloopContinuity: "NOT_PROVEN",
-        evidence: [{
-          kind: "REPOSITORY_IDENTITY",
-          status: "NOT_PROVEN",
-          sourceReference: "local.readonly.repository",
-          sourceRevision: null,
-          observedAt,
-          payloadDigest: null,
-          detail: "repository root is unavailable",
-        }],
-      });
-    }
-
-    let gitObservation: Awaited<ReturnType<typeof observeReadonlyGit>> | null = null;
-    try {
-      gitObservation = await observeReadonlyGit({ rootPath: root.repositoryRoot, comparisonRef: "HEAD" });
-    } catch {
-      gitObservation = null;
-    }
-    const shape = await boundedRootReality(root.repositoryRoot);
-    const sourceDirectoryCount = shape.sourceMarkers.filter(marker => SOURCE_DIRECTORY_MARKERS.has(marker)).length;
-    const sourceManifestCount = shape.sourceMarkers.filter(marker => SOURCE_MANIFEST_MARKERS.has(marker)).length;
-    const meaningfulSource = sourceDirectoryCount >= 2 || (sourceDirectoryCount >= 1 && sourceManifestCount >= 1);
-    const meaningfulDesign = shape.designMarkers.includes("docs") || shape.designMarkers.includes("design") || shape.designMarkers.includes("product") || (shape.designMarkers.includes("README.md") && meaningfulSource);
-    const branch = gitObservation?.branch.semanticOutputUsable ? gitObservation.branch.stdout.toString("utf8").trim() || null : null;
-    const head = gitObservation?.headBefore.semanticOutputUsable ? gitObservation.headBefore.stdout.toString("utf8").trim() || null : null;
-    const identityStatus = gitObservation?.observationCoherence === "COHERENT" ? "PROVEN" as const : gitObservation ? "PARTIAL" as const : "NOT_PROVEN" as const;
-    const evidenceObservedAt = gitObservation?.observedAt ?? observedAt;
-    const evidence = [
-      {
-        kind: "REPOSITORY_IDENTITY" as const,
-        status: identityStatus,
-        sourceReference: "local.readonly.git.observation",
-        sourceRevision: head,
-        observedAt: evidenceObservedAt,
-        payloadDigest: gitObservation?.statusDigest ?? null,
-        detail: gitObservation ? `Git repository observed with ${gitObservation.cleanliness.toLowerCase()} working tree` : "Git repository observation unavailable",
-      },
-      {
-        kind: "SOURCE_STRUCTURE" as const,
-        status: meaningfulSource ? "PROVEN" as const : "NOT_PROVEN" as const,
-        sourceReference: "local.readonly.root.shape",
-        sourceRevision: head,
-        observedAt,
-        payloadDigest: null,
-        detail: meaningfulSource ? `bounded markers: ${shape.sourceMarkers.slice(0, 16).join(", ")}` : "no bounded meaningful source structure was observed",
-      },
-      {
-        kind: "DESIGN_ARTIFACT" as const,
-        status: meaningfulDesign ? "PROVEN" as const : "NOT_PROVEN" as const,
-        sourceReference: "local.readonly.root.shape",
-        sourceRevision: head,
-        observedAt,
-        payloadDigest: null,
-        detail: meaningfulDesign ? `bounded design markers: ${shape.designMarkers.slice(0, 16).join(", ")}` : "no bounded design artifact signal was observed",
-      },
-      {
-        kind: "PLANLOOP_CONTINUITY" as const,
-        status: "NOT_PROVEN" as const,
-        sourceReference: "local.planloop.continuity",
-        sourceRevision: null,
-        observedAt,
-        payloadDigest: null,
-        detail: "local semantic artifacts do not establish Cloud-authoritative continuity",
-      },
-    ];
-    return resolveProductReality({
-      source: "LOCAL_READONLY_GIT",
-      observedAt,
-      repositoryIdentity: {
-        status: identityStatus,
-        repositoryId: null,
-        remoteIdentity: null,
-        branch,
-        head,
-        cleanliness: gitObservation?.cleanliness ?? "UNKNOWN",
-        provenance: gitObservation ? {
-          sourceReference: "local.readonly.git.observation",
-          sourceRevision: head,
-          observedAt: evidenceObservedAt,
-          payloadDigest: gitObservation.statusDigest ?? null,
-        } : null,
-      },
-      planloopContinuity: "NOT_PROVEN",
-      evidence,
-    });
-  }
-
-  /**
-   * Project only bounded, local design signals.  Root markers can establish
-   * that a mature product has source or design artifacts, but they do not
-   * establish rendered UX, interaction behavior, responsive behavior, or
-   * navigation semantics.  Those claims therefore remain PARTIAL or
-   * NOT_PROVEN until an independent runtime/design observation is supplied.
-   */
-  async existingDesignGuard(productReality?: ProductRealityReadback): Promise<ExistingDesignGuardReadback> {
-    const reality = productReality ?? await this.productReality();
-    const observedAt = reality.observedAt;
-    const root = await this.canonicalRoots();
-    if (!root) {
-      return resolveExistingDesignGuard({
-        product_reality: reality,
-        observed_at: observedAt,
-        evidence: [],
-        invariants: [{
-          id: "design.reality.available",
-          status: "NOT_PROVEN",
-          claim: "Existing design reality is available for this repository.",
-          evidence_domains: ["DESIGN_ARTIFACT"],
-          evidence_refs: [],
-          known_constraints: ["Repository root is unavailable to the readonly provider."],
-          runtime_verification_required: true,
-        }],
-        surfaces: [],
-      });
-    }
-
-    const shape = await boundedRootReality(root.repositoryRoot);
-    const head = reality.repositoryIdentity.head;
-    const sourceObservedAt = reality.repositoryIdentity.provenance?.observedAt ?? observedAt;
-    const sourceRevision = head;
-    const sourceMarkers = shape.sourceMarkers.slice(0, 16);
-    const designMarkers = shape.designMarkers.slice(0, 16);
-    const sourcePresent = sourceMarkers.length > 0;
-    const designArtifactPresent = designMarkers.length > 0;
-    const configurationPresent = shape.sourceMarkers.some(marker => SOURCE_MANIFEST_MARKERS.has(marker));
-
-    const evidence = [
-      {
-        domain: "DESIGN_ARTIFACT" as const,
-        status: designArtifactPresent ? "PARTIAL" as const : "NOT_PROVEN" as const,
-        source_reference: "local.design.artifact-markers",
-        source_revision: sourceRevision,
-        observed_at: observedAt,
-        payload_digest: null,
-        detail: designArtifactPresent
-          ? `bounded root markers observed: ${designMarkers.join(", ")}`
-          : "no bounded design artifact marker was observed",
-      },
-      {
-        domain: "SOURCE_IMPLEMENTATION" as const,
-        status: sourcePresent ? "PARTIAL" as const : "NOT_PROVEN" as const,
-        source_reference: "local.design.source-markers",
-        source_revision: sourceRevision,
-        observed_at: sourceObservedAt,
-        payload_digest: reality.repositoryIdentity.provenance?.payloadDigest ?? null,
-        detail: sourcePresent
-          ? `bounded source markers observed: ${sourceMarkers.join(", ")}; source shape does not prove rendered UX`
-          : "no bounded source marker was observed",
-      },
-      {
-        domain: "RUNTIME_SURFACE" as const,
-        status: "NOT_PROVEN" as const,
-        source_reference: "local.design.runtime-surface",
-        source_revision: sourceRevision,
-        observed_at: observedAt,
-        payload_digest: null,
-        detail: "No rendered runtime surface was inspected by the readonly MCP provider",
-      },
-      {
-        domain: "PRODUCT_CONFIGURATION" as const,
-        status: configurationPresent ? "PARTIAL" as const : "NOT_PROVEN" as const,
-        source_reference: "local.design.product-configuration",
-        source_revision: sourceRevision,
-        observed_at: observedAt,
-        payload_digest: null,
-        detail: configurationPresent
-          ? "A bounded source manifest marker was observed; visual configuration remains unverified"
-          : "no bounded product configuration marker was observed",
-      },
-      {
-        domain: "RESPONSIVE_BEHAVIOR" as const,
-        status: "NOT_PROVEN" as const,
-        source_reference: "local.design.responsive-behavior",
-        source_revision: sourceRevision,
-        observed_at: observedAt,
-        payload_digest: null,
-        detail: "Responsive behavior requires runtime or design artifact verification",
-      },
-      {
-        domain: "INTERACTION_PATTERN" as const,
-        status: "NOT_PROVEN" as const,
-        source_reference: "local.design.interaction-pattern",
-        source_revision: sourceRevision,
-        observed_at: observedAt,
-        payload_digest: null,
-        detail: "Interaction patterns were not inferred from names or source markers",
-      },
-      {
-        domain: "NAVIGATION_INFORMATION_ARCHITECTURE" as const,
-        status: "NOT_PROVEN" as const,
-        source_reference: "local.design.navigation-ia",
-        source_revision: sourceRevision,
-        observed_at: observedAt,
-        payload_digest: null,
-        detail: "Navigation and information architecture require explicit evidence",
-      },
-      {
-        domain: "DESIGN_SYSTEM_OR_COMPONENT_PATTERN" as const,
-        status: "NOT_PROVEN" as const,
-        source_reference: "local.design.component-pattern",
-        source_revision: sourceRevision,
-        observed_at: observedAt,
-        payload_digest: null,
-        detail: "Component naming alone does not prove a design-system pattern",
-      },
-    ];
-
-    const invariants = [
-      {
-        id: "design.source_surface.present",
-        status: sourcePresent ? "PARTIAL" as const : "NOT_PROVEN" as const,
-        claim: "A bounded source surface exists for an existing product.",
-        evidence_domains: ["SOURCE_IMPLEMENTATION"] as const,
-        evidence_refs: ["local.design.source-markers"],
-        known_constraints: ["Source structure does not prove the current rendered design or interaction behavior."],
-        runtime_verification_required: false,
-      },
-      {
-        id: "design.artifact.signal.present",
-        status: designArtifactPresent ? "PARTIAL" as const : "NOT_PROVEN" as const,
-        claim: "A bounded design-artifact signal exists for an existing product.",
-        evidence_domains: ["DESIGN_ARTIFACT"] as const,
-        evidence_refs: ["local.design.artifact-markers"],
-        known_constraints: ["Marker presence does not prove that the artifact is current or complete."],
-        runtime_verification_required: true,
-      },
-      {
-        id: "design.runtime_visual_behavior.verified",
-        status: "NOT_PROVEN" as const,
-        claim: "Rendered visual, responsive, and interaction behavior is verified.",
-        evidence_domains: ["RUNTIME_SURFACE", "RESPONSIVE_BEHAVIOR", "INTERACTION_PATTERN"] as const,
-        evidence_refs: [
-          "local.design.runtime-surface",
-          "local.design.responsive-behavior",
-          "local.design.interaction-pattern",
-        ],
-        known_constraints: ["No runtime surface was available to this readonly projection."],
-        runtime_verification_required: true,
-      },
-    ];
-
-    const surfaces: Array<{
-      surface_identity: string;
-      evidence_status: "PARTIAL";
-      evidence_sources: string[];
-      known_constraints: string[];
-      runtime_verification_required: boolean;
-    }> = [];
-    if (await isDirectory(path.join(root.repositoryRoot, "components", "planloop-mcp"))) {
-      surfaces.push({
-        surface_identity: "PlanLoopMCP",
-        evidence_status: "PARTIAL",
-        evidence_sources: ["local.design.source-markers", "local.design.runtime-surface"],
-        known_constraints: ["MCP source/console surface is observed; rendered UX and interaction behavior are not verified."],
-        runtime_verification_required: true,
-      });
-    }
-    if (await isDirectory(path.join(root.repositoryRoot, "apps", "desktop-macos", "Sources", "PlanLoopDesktop"))) {
-      surfaces.push({
-        surface_identity: "PlanLoopDesktop",
-        evidence_status: "PARTIAL",
-        evidence_sources: ["local.design.source-markers", "local.design.runtime-surface"],
-        known_constraints: ["Desktop source surface is observed; runtime rendering and responsive behavior are not verified."],
-        runtime_verification_required: true,
-      });
-    }
-
-    return resolveExistingDesignGuard({
-      product_reality: reality,
-      observed_at: observedAt,
-      evidence,
-      invariants,
-      surfaces,
-    });
   }
 
   async runsList(limit = this.maxItems): Promise<{ runs: RunSummaryProjection[]; truncated: boolean }> {
@@ -1040,19 +429,16 @@ export class LocalArtifactSemanticProvider {
       handoff !== null,
       await this.safeExists(path.join(".orchestrator", "runs", runId, "execution-prep-handoff.md")),
     ].filter(Boolean).length;
-    const reviewResult = safeEvidenceText(scalar(review, "review_result"));
-    const recommendedNextGate = safeEvidenceText(
-      decision?.recommended_next_gate ?? review?.recommended_next_gate,
-    );
     return {
       run_id: runId,
       created_at: runTimestamp(runId),
-      review_result: reviewResult,
+      review_result: safeEvidenceText(scalar(review, "review_result")),
       decision_outcome: safeEvidenceText(scalar(decision, "decision_outcome")),
       route_type: safeEvidenceText(scalar(handoff, "route_type")),
-      recommended_next_gate: recommendedNextGate,
+      recommended_next_gate: safeEvidenceText(
+        decision?.recommended_next_gate ?? review?.recommended_next_gate,
+      ),
       artifact_availability: `${artifactCount}/5 artifacts available`,
-      handoff_footer: handoffFooter(runId, reviewResult, recommendedNextGate),
       source: "local_artifact_only",
       authority: "NOT_PROVEN",
       request_summary: firstHeading(request),
@@ -1124,17 +510,6 @@ export class LocalArtifactSemanticProvider {
           bound_at: readback.binding.boundAt,
           contract_digest: readback.goalVersion.contractDigest,
           contract_schema_version: readback.goalVersion.contractSchemaVersion,
-          provider_thread: readback.providerThread ? {
-            provider_goal_id: readback.providerThread.providerGoalId,
-            provider_thread_id: readback.providerThread.providerThreadId,
-            reusable: readback.providerThread.reusable,
-            execution_state: readback.providerThread.executionState,
-            objective: readback.providerThread.objective,
-            observed_at: readback.providerThread.observedAt,
-            expires_at: readback.providerThread.expiresAt,
-            terminal_disposition: readback.providerThread.terminalDisposition,
-            terminal_at: readback.providerThread.terminalAt,
-          } : null,
         },
       };
     }

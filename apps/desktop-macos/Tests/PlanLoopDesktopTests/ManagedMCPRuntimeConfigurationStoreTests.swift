@@ -3,6 +3,23 @@ import CryptoKit
 import Testing
 @testable import PlanLoopDesktop
 
+private func testPluginProvider(
+    issuer: String = "https://accounts.example.com",
+    scopes: [String] = ["openid", "profile"],
+) -> OAuthProviderMetadata {
+    OAuthProviderMetadata(
+        providerBindingId: "provider-1",
+        authorizationIssuer: issuer,
+        canonicalAudience: "planloop-cloud",
+        authorizationEndpoint: URL(string: "https://accounts.example.com/authorize")!,
+        tokenEndpoint: URL(string: "https://accounts.example.com/token")!,
+        clientId: "desktop-client",
+        scopes: scopes,
+        pkceMethod: "S256",
+        redirectUri: "planloop://oauth/callback",
+    )
+}
+
 @Suite
 struct ManagedMCPRuntimeConfigurationStoreTests {
     @Test
@@ -18,7 +35,7 @@ struct ManagedMCPRuntimeConfigurationStoreTests {
 
         let configuration = DesktopConfiguration(
             roots: [RepoRoot(alias: "planloop", path: root.path)],
-            cloudBaseURL: "https://planloop-cloud-beta.foodiebro.tech",
+            cloudBaseURL: "https://planloop.foodiebro.tech",
             organizationSlug: "foodiebro",
             organizationId: "00000000-0000-0000-0000-000000000001",
             workspaceId: "00000000-0000-0000-0000-000000000002",
@@ -46,6 +63,7 @@ struct ManagedMCPRuntimeConfigurationStoreTests {
             activeGoalRef: "goal-1",
             authorityRevision: 1,
             repositoryBindings: bindings,
+            provider: testPluginProvider(),
             now: Date(timeIntervalSince1970: 1_700_000_000),
         )
         let second = try store.materialize(
@@ -56,6 +74,7 @@ struct ManagedMCPRuntimeConfigurationStoreTests {
             activeGoalRef: "goal-1",
             authorityRevision: 1,
             repositoryBindings: bindings,
+            provider: testPluginProvider(),
             now: Date(timeIntervalSince1970: 1_800_000_000),
         )
 
@@ -84,7 +103,11 @@ struct ManagedMCPRuntimeConfigurationStoreTests {
 
         let descriptor = try JSONSerialization.jsonObject(with: Data(contentsOf: first.descriptorURL)) as? [String: Any]
         #expect(descriptor?["schemaVersion"] as? Int == 1)
-        #expect(descriptor?["accessExchangeMode"] as? Bool == true)
+        #expect(descriptor?["accessExchangeMode"] as? Bool == false)
+        #expect(descriptor?["pluginAuthMode"] as? String == "human_bearer")
+        #expect(descriptor?["pluginPublicOrigin"] as? String == "https://mcp.foodiebro.tech")
+        #expect(descriptor?["pluginOAuthIssuer"] as? String == "https://accounts.example.com")
+        #expect(descriptor?["pluginOAuthScopes"] as? [String] == ["openid", "profile"])
         #expect(descriptor?["requireRepoProvenance"] as? Bool == true)
         #expect(descriptor?["controlPlaneURL"] as? String == configuration.cloudBaseURL)
         #expect(descriptor?["endpointIdentityFile"] as? String == first.endpointIdentityURL.path)
@@ -123,8 +146,100 @@ struct ManagedMCPRuntimeConfigurationStoreTests {
                 activeGoalRef: "goal",
                 authorityRevision: 1,
                 repositoryBindings: [],
+                provider: testPluginProvider(),
             )
         }
+    }
+
+    @Test
+    @MainActor
+    func rejectsCloudflareIssuerForPluginAuthority() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("PlanLoopManagedCloudflareRoot-\(UUID().uuidString)", isDirectory: true)
+        let runtime = FileManager.default.temporaryDirectory.appendingPathComponent("PlanLoopManagedCloudflareRuntime-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: runtime)
+        }
+        let configuration = DesktopConfiguration(
+            roots: [RepoRoot(alias: "planloop", path: root.path)],
+            cloudBaseURL: "https://cloud.example",
+            organizationSlug: "org",
+            organizationId: "00000000-0000-0000-0000-000000000001",
+            workspaceId: "00000000-0000-0000-0000-000000000002",
+            membershipId: "00000000-0000-0000-0000-000000000003",
+            projectRef: "project",
+        )
+        let rootHash = SHA256.hash(data: Data(root.standardizedFileURL.resolvingSymlinksInPath().path.utf8)).map { String(format: "%02x", $0) }.joined()
+        let binding = ManagedMCPRepositoryBinding(
+            root: configuration.roots[0],
+            repositoryId: "repository-1",
+            deviceRepositoryLocationId: "00000000-0000-4000-8000-000000000005",
+            deviceRepositoryObservedAt: "2026-08-09T00:00:00.000Z",
+            canonicalRepoPathHash: rootHash,
+            locationRevision: 1,
+            registryRevision: 1,
+        )
+        let store = ManagedMCPRuntimeConfigurationStore(runtimeDirectory: runtime)
+
+        #expect(throws: ManagedMCPRuntimeError.invalidManagedBinding) {
+            try store.materialize(
+                configuration: configuration,
+                deviceId: "device",
+                workspaceId: configuration.workspaceId,
+                repositoryId: "repository-1",
+                activeGoalRef: "goal",
+                authorityRevision: 1,
+                repositoryBindings: [binding],
+                provider: testPluginProvider(issuer: "https://team.cloudflareaccess.com"),
+            )
+        }
+    }
+
+    @Test
+    @MainActor
+    func rejectsInvalidPluginScopeAndNeverWritesDescriptor() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("PlanLoopManagedScopeRoot-\(UUID().uuidString)", isDirectory: true)
+        let runtime = FileManager.default.temporaryDirectory.appendingPathComponent("PlanLoopManagedScopeRuntime-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: runtime)
+        }
+        let configuration = DesktopConfiguration(
+            roots: [RepoRoot(alias: "planloop", path: root.path)],
+            cloudBaseURL: "https://cloud.example",
+            organizationSlug: "org",
+            organizationId: "00000000-0000-0000-0000-000000000001",
+            workspaceId: "00000000-0000-0000-0000-000000000002",
+            membershipId: "00000000-0000-0000-0000-000000000003",
+            projectRef: "project",
+        )
+        let rootHash = SHA256.hash(data: Data(root.standardizedFileURL.resolvingSymlinksInPath().path.utf8)).map { String(format: "%02x", $0) }.joined()
+        let binding = ManagedMCPRepositoryBinding(
+            root: configuration.roots[0],
+            repositoryId: "repository-1",
+            deviceRepositoryLocationId: "00000000-0000-4000-8000-000000000005",
+            deviceRepositoryObservedAt: "2026-08-09T00:00:00.000Z",
+            canonicalRepoPathHash: rootHash,
+            locationRevision: 1,
+            registryRevision: 1,
+        )
+        let store = ManagedMCPRuntimeConfigurationStore(runtimeDirectory: runtime)
+
+        #expect(throws: ManagedMCPRuntimeError.invalidManagedBinding) {
+            try store.materialize(
+                configuration: configuration,
+                deviceId: "device",
+                workspaceId: configuration.workspaceId,
+                repositoryId: "repository-1",
+                activeGoalRef: "goal",
+                authorityRevision: 1,
+                repositoryBindings: [binding],
+                provider: testPluginProvider(scopes: ["openid", "scope with spaces"]),
+            )
+        }
+        #expect(FileManager.default.fileExists(atPath: runtime.appendingPathComponent("managed-mcp-runtime.json").path) == false)
     }
 
     @Test
@@ -168,6 +283,7 @@ struct ManagedMCPRuntimeConfigurationStoreTests {
                 ManagedMCPRepositoryBinding(root: configuration.roots[0], repositoryId: "repository-1", deviceRepositoryLocationId: "00000000-0000-4000-8000-000000000005", deviceRepositoryObservedAt: "2026-08-09T00:00:00.000Z", canonicalRepoPathHash: firstRootHash, locationRevision: 2, registryRevision: 3),
                 ManagedMCPRepositoryBinding(root: configuration.roots[1], repositoryId: "repository-2", deviceRepositoryLocationId: "00000000-0000-4000-8000-000000000006", deviceRepositoryObservedAt: "2026-08-09T00:00:00.000Z", canonicalRepoPathHash: secondRootHash, locationRevision: 4, registryRevision: 3),
             ],
+            provider: testPluginProvider(),
         )
         let mappings = try JSONSerialization.jsonObject(with: Data(contentsOf: result.mappingsURL)) as? [String: Any]
         let rows = mappings?["mappings"] as? [[String: Any]]
@@ -222,6 +338,7 @@ struct ManagedMCPRuntimeConfigurationStoreTests {
                     ManagedMCPRepositoryBinding(root: first, repositoryId: "repo-1", deviceRepositoryLocationId: "00000000-0000-4000-8000-000000000005", deviceRepositoryObservedAt: "2026-08-09T00:00:00.000Z", canonicalRepoPathHash: hash, locationRevision: 1, registryRevision: 1),
                     ManagedMCPRepositoryBinding(root: second, repositoryId: "repo-2", deviceRepositoryLocationId: "00000000-0000-4000-8000-000000000006", deviceRepositoryObservedAt: "2026-08-09T00:00:00.000Z", canonicalRepoPathHash: hash, locationRevision: 2, registryRevision: 1),
                 ],
+                provider: testPluginProvider(),
             )
         }
     }
@@ -257,6 +374,7 @@ struct ManagedMCPRuntimeConfigurationStoreTests {
                     ManagedMCPRepositoryBinding(root: planloop, repositoryId: "repo-1", deviceRepositoryLocationId: "00000000-0000-4000-8000-000000000005", deviceRepositoryObservedAt: "2026-08-09T00:00:00.000Z", canonicalRepoPathHash: hash, locationRevision: 1, registryRevision: 1),
                     ManagedMCPRepositoryBinding(root: linked, repositoryId: "repo-2", deviceRepositoryLocationId: "00000000-0000-4000-8000-000000000006", deviceRepositoryObservedAt: "2026-08-09T00:00:00.000Z", canonicalRepoPathHash: hash, locationRevision: 2, registryRevision: 1),
                 ],
+                provider: testPluginProvider(),
             )
         }
     }

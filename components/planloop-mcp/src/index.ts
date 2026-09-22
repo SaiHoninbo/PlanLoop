@@ -8,7 +8,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
-import type { ControlAuthoritySnapshot } from "@planloop/shared-contracts";
+import { evaluateCapabilityPolicyV2, requiredCapabilitiesForOperation, type ControlAuthoritySnapshot, type FormalRuntimeObservation } from "@planloop/shared-contracts";
 import { LEGACY_LOCAL_PORT, MANAGED_RUNTIME_PORT, parseConfig, type AppConfig } from "./config.js";
 import {
   buildSafeDeviceRepoMappingsOverview,
@@ -83,6 +83,11 @@ import {
   buildCloudflareWwwAuthenticate,
   cloudflareAccessAssertionMatches,
 } from "./cloudflareAccessAuth.js";
+import {
+  buildPluginResourceMetadata,
+  buildPluginWwwAuthenticate,
+  parsePluginHumanBearer,
+} from "./pluginAuth.js";
 
 const LOCALHOST_CONSOLE_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
 const REPOSITORY_ALIAS_HEADER = "x-planloop-repository-alias";
@@ -122,7 +127,7 @@ function extractToolCallTraceContext(body: unknown): { callId?: string; toolName
       ? String(request.id)
       : undefined;
   const rawName = (request.params as { name?: unknown }).name;
-  const toolName = typeof rawName === "string" && FROZEN_TOOL_NAMES.includes(rawName as typeof FROZEN_TOOL_NAMES[number])
+  const toolName = typeof rawName === "string" && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u.test(rawName)
     ? rawName
     : undefined;
   return { callId, toolName };
@@ -140,7 +145,66 @@ function extractPmBootstrapRequest(body: unknown): { intentId: string; workspace
   return { intentId: args.intent_id, workspaceId: args.workspace_id };
 }
 
-type RequestPolicyContext = Awaited<ReturnType<typeof createPolicyContext>>;
+export type RequestPolicyContext = Awaited<ReturnType<typeof createPolicyContext>>;
+
+/**
+ * Enforce the Cloud-issued V2 policy at the formal managed request boundary.
+ * The policy is deliberately checked only for tools/call on the formal 8888
+ * plugin lane; legacy 8787 and discovery/bootstrap requests retain their
+ * existing compatibility semantics and can never satisfy this gate.
+ */
+export function enforceFormalCapabilityPolicy(
+  body: unknown,
+  context: RequestPolicyContext,
+  toolName: string | undefined,
+): void {
+  if (
+    context.config.port !== MANAGED_RUNTIME_PORT ||
+    !context.config.pluginMcpOAuth ||
+    !body ||
+    typeof body !== "object" ||
+    Array.isArray(body) ||
+    (body as { method?: unknown }).method !== "tools/call"
+  ) {
+    return;
+  }
+  if (!toolName) throw new PolicyError("CAPABILITY_OPERATION_UNMAPPED", "Formal managed MCP requests require a valid mapped operation.");
+  const requiredCapabilities = requiredCapabilitiesForOperation(`mcp.${toolName}`);
+  if (!requiredCapabilities) {
+    throw new PolicyError("CAPABILITY_OPERATION_UNMAPPED", `Formal managed MCP operation is not mapped: ${toolName}.`);
+  }
+  const policy = context.capabilityPolicyV2;
+  if (!policy) {
+    throw new PolicyError(
+      "CAPABILITY_POLICY_REQUIRED",
+      "Formal managed MCP requests require an authoritative V2 capability policy.",
+    );
+  }
+  const authority = context.authority;
+  if (!authority) {
+    throw new PolicyError(
+      "CAPABILITY_AUTHORITY_REQUIRED",
+      "Formal managed MCP requests require a request-scoped Cloud authority.",
+    );
+  }
+  const requestIdentity = {
+    workspaceId: authority.workspaceId,
+    sessionId: authority.sessionId,
+    deviceId: authority.deviceId,
+    repositoryId: authority.repositoryId,
+    goalRef: authority.activeGoalRef,
+    authorityRevision: authority.authorityRevision,
+  };
+  const denied = requiredCapabilities
+    .map(capabilityId => evaluateCapabilityPolicyV2(policy, { capabilityId, ...requestIdentity }))
+    .find(decision => !decision.allowed);
+  if (denied) {
+    throw new PolicyError(
+      "CAPABILITY_POLICY_DENIED",
+      `Formal managed MCP request denied by authoritative capability policy (${denied.reason}).`,
+    );
+  }
+}
 
 /**
  * Attach a verified Cloud Goal/repository binding only to the current semantic
@@ -156,7 +220,15 @@ async function attachAuthoritativeGoalReadback(
   toolName: string | undefined,
   traceContext: McpTraceContext,
 ): Promise<RequestPolicyContext> {
-  if (toolName !== "planloop_goal_state_get") return context;
+  // The semantic Goal readback and the PM delivery readback both need the
+  // same request-scoped Cloud binding proof.  Do not infer it from local
+  // process state; only the validated control-plane readback can make the
+  // formal runtime projection coherent.
+  if (toolName !== "planloop_goal_state_get" && toolName !== "planloop_context_get") return context;
+  // Older embedded clients may not expose the optional readback route yet.
+  // Preserve their existing fail-closed behavior instead of turning a
+  // missing adapter method into a transport error.
+  if (typeof controlPlaneClient.getAuthoritativeGoalRepoBindingReadback !== "function") return context;
   try {
     const readback = await controlPlaneClient.getAuthoritativeGoalRepoBindingReadback(
       capabilityToken,
@@ -521,7 +593,36 @@ async function sendRenderedViewerPage(
   res.status(rendered.statusCode).type("html").send(rendered.html);
 }
 
-function buildMcpServer(policyContext: Awaited<ReturnType<typeof createPolicyContext>>, controlPlaneClient?: ControlPlaneClient, traceContext?: McpTraceContext): McpServer {
+function runtimeObservationForContext(policyContext: RequestPolicyContext): {
+  formal: FormalRuntimeObservation;
+  legacyDiagnostic: FormalRuntimeObservation;
+} {
+  const isManaged = policyContext.config.port === MANAGED_RUNTIME_PORT;
+  return {
+    formal: isManaged
+      ? {
+          port: MANAGED_RUNTIME_PORT,
+          present: true,
+          health: "PASS",
+          managedRuntime: policyContext.config.controlledMode,
+          pluginAuthMode: policyContext.config.pluginMcpOAuth ? "human_bearer" : undefined,
+          oauthIssuer: policyContext.config.pluginMcpOAuth?.oauthIssuer,
+          managedAuthority: policyContext.authority ? "PROVEN" : undefined,
+          bindingCoherent: policyContext.authoritativeGoalReadback ? true : undefined,
+        }
+      : { port: MANAGED_RUNTIME_PORT, present: false, health: "NOT_PROVEN" },
+    legacyDiagnostic: policyContext.config.port === LEGACY_LOCAL_PORT
+      ? {
+          port: LEGACY_LOCAL_PORT,
+          present: true,
+          health: "PASS",
+          pluginAuthMode: policyContext.config.localAuthMode ?? "NONE",
+        }
+      : { port: LEGACY_LOCAL_PORT, present: false, health: "NOT_PROVEN" },
+  };
+}
+
+function buildMcpServer(policyContext: RequestPolicyContext, controlPlaneClient?: ControlPlaneClient, traceContext?: McpTraceContext): McpServer {
   const server = new McpServer(
     {
       name: SERVER_NAME,
@@ -545,6 +646,7 @@ function buildMcpServer(policyContext: Awaited<ReturnType<typeof createPolicyCon
     controlPlaneClient,
     capabilityToken: (policyContext as typeof policyContext & { capabilityToken?: string }).capabilityToken,
     traceContext,
+    mcpRuntime: runtimeObservationForContext(policyContext),
   });
   registerGenesisAdmissionIntentTool(server, policyContext);
   registerEngineeringWorkStatusTool(server, policyContext, controlPlaneClient, traceContext);
@@ -554,7 +656,7 @@ function buildMcpServer(policyContext: Awaited<ReturnType<typeof createPolicyCon
   return server;
 }
 
-function buildModernMcpServer(policyContext: Awaited<ReturnType<typeof createPolicyContext>>, controlPlaneClient?: ControlPlaneClient, traceContext?: McpTraceContext): ModernMcpServer {
+function buildModernMcpServer(policyContext: RequestPolicyContext, controlPlaneClient?: ControlPlaneClient, traceContext?: McpTraceContext): ModernMcpServer {
   const server = new ModernMcpServer(
     {
       name: SERVER_NAME,
@@ -582,6 +684,7 @@ function buildModernMcpServer(policyContext: Awaited<ReturnType<typeof createPol
     controlPlaneClient,
     capabilityToken: (policyContext as typeof policyContext & { capabilityToken?: string }).capabilityToken,
     traceContext,
+    mcpRuntime: runtimeObservationForContext(policyContext),
   });
   registerGenesisAdmissionIntentTool(compatibleServer, policyContext);
   registerEngineeringWorkStatusTool(compatibleServer, policyContext, controlPlaneClient, traceContext);
@@ -667,6 +770,8 @@ export interface ReadonlyAppDependencies {
   projectsCloudClient?: ProjectsCloudClient;
   engineeringIntentCloudClient?: EngineeringIntentCloudClient;
   engineeringIntentMcpOAuth?: EngineeringIntentMcpOAuthConfig;
+  /** Optional request-scoped admission for the independent Cloud/PM lanes. */
+  authorizeOperation?: (operation: string) => Promise<boolean> | boolean;
   modernRuntimeEnabled?: boolean;
   traceChannel?: McpTraceChannel;
 }
@@ -697,6 +802,29 @@ export function createReadonlyApp(
   const engineeringIntentMcpOAuth = dependencies.engineeringIntentMcpOAuth ?? resolveEngineeringIntentMcpOAuth(config);
   const pmResourceMetadataUri = engineeringIntentMcpOAuth ? buildPmIntentResourceMetadataUri(engineeringIntentMcpOAuth) : undefined;
   const modernRuntimeEnabled = dependencies.modernRuntimeEnabled ?? isModernRuntimeEnabled();
+  // The independent Projects/PM routes do not share the formal /mcp
+  // transport's request-scoped authority exchange.  On the formal managed
+  // port they therefore fail closed unless a caller supplies an explicit
+  // request-scoped admission callback.  Legacy/non-formal lanes preserve
+  // their existing bearer-only compatibility behavior.
+  const authorizeIndependentOperation = dependencies.authorizeOperation ?? (
+    config.port === MANAGED_RUNTIME_PORT
+      ? (operation: string): boolean => {
+        const requiredCapabilities = requiredCapabilitiesForOperation(operation);
+        if (!requiredCapabilities || !policyContext.capabilityPolicyV2 || !policyContext.authority) return false;
+        const authority = policyContext.authority;
+        const requestIdentity = {
+          workspaceId: authority.workspaceId,
+          sessionId: authority.sessionId,
+          deviceId: authority.deviceId,
+          repositoryId: authority.repositoryId,
+          goalRef: authority.activeGoalRef,
+          authorityRevision: authority.authorityRevision,
+        };
+        return requiredCapabilities.every(capabilityId => evaluateCapabilityPolicyV2(policyContext.capabilityPolicyV2, { capabilityId, ...requestIdentity }).allowed);
+      }
+      : undefined
+  );
   const localhostHosts = ["127.0.0.1", "localhost", "[::1]"];
   const allowedHosts = [...new Set([...localhostHosts, ...config.allowedHosts])];
   const app = createMcpExpressApp({ host: config.host, allowedHosts });
@@ -782,7 +910,15 @@ export function createReadonlyApp(
     res.json(buildHealthPayload(policyContext, statusToolSurface));
   });
 
-  if (config.cloudflareAccessAuth) {
+  if (config.pluginMcpOAuth) {
+    const metadata = buildPluginResourceMetadata(config.pluginMcpOAuth, config.mcpPath);
+    app.get("/.well-known/oauth-protected-resource", (_req: Request, res: Response) => {
+      res.json(metadata);
+    });
+    app.get("/.well-known/oauth-protected-resource/mcp", (_req: Request, res: Response) => {
+      res.json(metadata);
+    });
+  } else if (config.cloudflareAccessAuth) {
     const metadata = buildCloudflareResourceMetadata(config.cloudflareAccessAuth, config.mcpPath);
     app.get("/.well-known/oauth-protected-resource", (_req: Request, res: Response) => {
       res.json(metadata);
@@ -803,7 +939,7 @@ export function createReadonlyApp(
   app.post(PROJECTS_MCP_PATH, async (req: Request, res: Response) => {
     try {
       const bearer = parseProjectsBearer(req.headers.authorization);
-      const server = buildProjectsMcpServer({ cloudClient: projectsCloudClient, bearer });
+      const server = buildProjectsMcpServer({ cloudClient: projectsCloudClient, bearer, authorizeOperation: authorizeIndependentOperation });
       const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
       res.on("close", () => { void transport.close(); void server.close(); });
       await server.connect(transport);
@@ -838,12 +974,12 @@ export function createReadonlyApp(
 
   // Engineering Intent writes are an independent, human-bearer-authenticated
   // PM lane. The canonical /mcp filesystem connector remains readonly and
-  // keeps its frozen twenty-tool surface; this route only exposes the two
+  // keeps its frozen nineteen-tool surface; this route only exposes the two
   // typed Cloud Intent operations.
   app.post(PM_INTENT_MCP_PATH, async (req: Request, res: Response) => {
     try {
       const bearer = parseEngineeringIntentBearer(req.headers.authorization);
-      const server = buildEngineeringIntentMcpServer({ cloudClient: engineeringIntentCloudClient, bearer, resourceMetadataUri: pmResourceMetadataUri, oauthScopes: engineeringIntentMcpOAuth?.oauthScopes });
+      const server = buildEngineeringIntentMcpServer({ cloudClient: engineeringIntentCloudClient, bearer, resourceMetadataUri: pmResourceMetadataUri, oauthScopes: engineeringIntentMcpOAuth?.oauthScopes, authorizeOperation: authorizeIndependentOperation });
       const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
       res.on("close", () => { void transport.close(); void server.close(); });
       await server.connect(transport);
@@ -952,7 +1088,68 @@ export function createReadonlyApp(
     });
 
     try {
-      if (config.accessExchangeMode) {
+      if (config.pluginMcpOAuth) {
+        if (!controlPlaneClient) {
+          throw new ControlledAuthorityError("CONTROL_PLANE_UNAVAILABLE", "Control authority is unavailable.", 503);
+        }
+        if (pmBootstrapRequest) {
+          throw new ControlledAuthorityError("PM_BOOTSTRAP_UNAVAILABLE", "Plugin human-bearer mode does not grant PM bootstrap authority.", 503);
+        }
+        if (!config.endpointIdentity) {
+          throw new ControlledAuthorityError("CONTROL_PLANE_UNAVAILABLE", "Control authority is unavailable.", 503);
+        }
+        const exchangePluginHumanBearer = controlPlaneClient.exchangePluginHumanBearer;
+        if (typeof exchangePluginHumanBearer !== "function") {
+          throw new ControlledAuthorityError("PLUGIN_AUTH_EXCHANGE_UNAVAILABLE", "Plugin human-bearer exchange is unavailable.", 503);
+        }
+        const bearer = parsePluginHumanBearer(req.headers);
+        const repositoryAlias = resolveTransportRepositoryAlias(req.body, req.headers[REPOSITORY_ALIAS_HEADER]);
+        if (repositoryAlias === undefined) {
+          throw new ControlledAuthorityError("REPOSITORY_SELECTION_REQUIRED", "An explicit repository_alias is required for Plugin filesystem calls.", 403);
+        }
+        const exchange = await exchangePluginHumanBearer.call(
+          controlPlaneClient,
+          bearer,
+          config.endpointIdentity,
+          repositoryAlias,
+          traceContext,
+        );
+        const authority = await controlPlaneClient.introspectCapability(exchange.capabilityToken, traceContext);
+        try {
+          requestPolicyContext = await createControlledPolicyContext(config, authority, policyContext.searchEngine);
+          requestPolicyContext = { ...requestPolicyContext, capabilityToken: exchange.capabilityToken };
+          requestPolicyContext = await attachAuthoritativeGoalReadback(
+            requestPolicyContext,
+            controlPlaneClient,
+            exchange.capabilityToken,
+            authority,
+            toolCallTrace.toolName,
+            traceContext,
+          );
+          traceChannel.write({
+            request_id: requestId,
+            stage: "controlled.policy.created",
+            policy_created: true,
+            mapping_count: requestPolicyContext.roots.length,
+            unique_mapping: requestPolicyContext.roots.length === 1,
+            authority_fields_complete: Boolean(
+              authority.sessionId && authority.workspaceId && authority.deviceId && authority.repositoryId &&
+              authority.canonicalAlias && authority.canonicalRepoPathHash && authority.locationRevision > 0 &&
+              authority.registryRevision > 0 && authority.activeGoalRef && authority.expiresAt,
+            ),
+          });
+        } catch (error) {
+          traceChannel.write({
+            request_id: requestId,
+            stage: "controlled.policy.created",
+            policy_created: false,
+            mapping_count: 0,
+            unique_mapping: false,
+            authority_fields_complete: false,
+          });
+          throw error;
+        }
+      } else if (config.accessExchangeMode) {
         if (!controlPlaneClient) {
           throw new ControlledAuthorityError("CONTROL_PLANE_UNAVAILABLE", "Control authority is unavailable.", 503);
         }
@@ -1132,6 +1329,8 @@ export function createReadonlyApp(
           return;
         }
 
+        enforceFormalCapabilityPolicy(req.body, requestPolicyContext, toolCallTrace.toolName);
+
         const modernHandler = createModernProtocolHandler(
           requestPolicyContext,
           context => buildModernMcpServer(context, controlPlaneClient, traceContext),
@@ -1140,6 +1339,7 @@ export function createReadonlyApp(
         return;
       }
 
+      enforceFormalCapabilityPolicy(req.body, requestPolicyContext, toolCallTrace.toolName);
       const server = buildMcpServer(requestPolicyContext, controlPlaneClient, traceContext);
       const protocolAdapter = createLegacyProtocolAdapter();
       const protocolHeader = req.headers["mcp-protocol-version"];
@@ -1154,6 +1354,9 @@ export function createReadonlyApp(
     } catch (error) {
       if (!res.headersSent) {
         if (error instanceof ControlledAuthorityError) {
+          if (config.pluginMcpOAuth && error.httpStatus === 401) {
+            res.setHeader("www-authenticate", buildPluginWwwAuthenticate(config.pluginMcpOAuth, config.mcpPath));
+          }
           res.status(error.httpStatus).json({ error: error.code });
         } else if (error instanceof PolicyError) {
           const status = error.code === "CAPABILITY_EXPIRED" ? 401
@@ -1238,7 +1441,7 @@ export function assertPublicRuntimeAdmission(config: AppConfig): void {
     config.roots[0]?.alias === "planloop" &&
     config.rootLabel === "PLANLOOP" &&
     bootstrapIsCanonical;
-  const admitted = config.accessExchangeMode &&
+  const admitted = (config.accessExchangeMode || Boolean(config.pluginMcpOAuth)) &&
     config.controlledMode &&
     Boolean(config.deviceRepoMappingsFile) &&
     Boolean(config.localRootApprovalsFile) &&

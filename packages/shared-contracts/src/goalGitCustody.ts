@@ -1,6 +1,5 @@
 import { createHash } from "node:crypto";
 import { canonicalContractBytes } from "./canonical.js";
-import { parseGoalGitLifecycleReconciliation, type GoalGitLifecycleReconciliation } from "./goalGitLifecycle.js";
 
 export const GOAL_GIT_CUSTODY_CONTRACT_VERSION = "GOAL_GIT_CUSTODY_V1" as const;
 
@@ -66,7 +65,6 @@ export const GOAL_GIT_CUSTODY_REASON_CODES = [
   "REMOTE_CONTAINMENT_NOT_PROVEN",
   "RETIRED_WITHOUT_CLOSED_CUSTODY",
   "RETIREMENT_OBSERVATION_INCOMPLETE",
-  "GOAL_GIT_LIFECYCLE_RECONCILIATION_BLOCKED",
 ] as const;
 export type GoalGitCustodyReasonCode = typeof GOAL_GIT_CUSTODY_REASON_CODES[number];
 
@@ -171,7 +169,6 @@ export type GoalGitCustodyEvaluationInput =
       currentWriterAuthority: GoalGitCustodyWriterAuthority;
       observation: GoalGitCustodyObservation;
       proofs: GoalGitCustodyProofs;
-      lifecycleReconciliation?: GoalGitLifecycleReconciliation;
     }
   | {
       mode: "NO_SOURCE_CHANGE";
@@ -189,8 +186,6 @@ export interface GoalGitCustodyDecision {
   retirementEligible: boolean;
   successorAdmission: GoalGitCustodySuccessorAdmission;
   reasons: readonly GoalGitCustodyReasonCode[];
-  /** Present only when strict lifecycle evidence was supplied with the evaluation. */
-  lifecycleReconciliation?: GoalGitLifecycleReconciliation;
 }
 
 function fail(message: string): never {
@@ -394,10 +389,7 @@ export function parseGoalGitCustodyEvaluationInput(value: unknown): GoalGitCusto
       explicitTerminalProof: true,
     };
   }
-  exact(root, ["mode", "acceptedIdentity", "currentAuthorityReadback", "currentWriterAuthority", "observation", "proofs", "lifecycleReconciliation"], "goalGitCustodyEvaluationInput");
-  const lifecycleReconciliation = root.lifecycleReconciliation === undefined
-    ? undefined
-    : parseGoalGitLifecycleReconciliation(root.lifecycleReconciliation);
+  exact(root, ["mode", "acceptedIdentity", "currentAuthorityReadback", "currentWriterAuthority", "observation", "proofs"], "goalGitCustodyEvaluationInput");
   return {
     mode,
     acceptedIdentity: parseGoalGitCustodyIdentity(root.acceptedIdentity),
@@ -405,7 +397,6 @@ export function parseGoalGitCustodyEvaluationInput(value: unknown): GoalGitCusto
     currentWriterAuthority: parseGoalGitCustodyWriterAuthority(root.currentWriterAuthority),
     observation: parseGoalGitCustodyObservation(root.observation),
     proofs: parseProofs(root.proofs),
-    ...(lifecycleReconciliation === undefined ? {} : { lifecycleReconciliation }),
   };
 }
 
@@ -494,19 +485,9 @@ function decision(
   retirementEligible: boolean,
   successorAdmission: GoalGitCustodySuccessorAdmission,
   flags: Partial<Record<GoalGitCustodyReasonCode, boolean>>,
-  lifecycleReconciliation?: GoalGitLifecycleReconciliation,
 ): GoalGitCustodyDecision {
   const reasons = GOAL_GIT_CUSTODY_REASON_CODES.filter(reason => flags[reason] === true);
-  return {
-    state,
-    commitEligible,
-    pushEligible,
-    sourceCustodyClosed,
-    retirementEligible,
-    successorAdmission,
-    reasons,
-    ...(lifecycleReconciliation === undefined ? {} : { lifecycleReconciliation }),
-  };
+  return { state, commitEligible, pushEligible, sourceCustodyClosed, retirementEligible, successorAdmission, reasons };
 }
 
 export function evaluateGoalGitCustody(input: GoalGitCustodyEvaluationInput): GoalGitCustodyDecision {
@@ -515,7 +496,7 @@ export function evaluateGoalGitCustody(input: GoalGitCustodyEvaluationInput): Go
     return decision("WORKING", false, false, false, false, "ALLOWED", { NO_SOURCE_CHANGE_TERMINAL: true });
   }
 
-  const { acceptedIdentity: accepted, currentAuthorityReadback: current, currentWriterAuthority: authority, observation, proofs, lifecycleReconciliation } = parsed;
+  const { acceptedIdentity: accepted, currentAuthorityReadback: current, currentWriterAuthority: authority, observation, proofs } = parsed;
   const identityMatches = referenceIdentityMatches(accepted, current);
   const writer = analyzeWriterAuthority(
     accepted,
@@ -621,22 +602,16 @@ export function evaluateGoalGitCustody(input: GoalGitCustodyEvaluationInput): Go
 
   const sourceCustodyClosed = writer.terminalValid
     && proofs.durableEscrowVerified
-    && !proofs.ambiguousUniqueSourceBytes
-    && (lifecycleReconciliation === undefined || lifecycleReconciliation.status === "PASS");
-  const lifecycleBlocked = lifecycleReconciliation !== undefined && lifecycleReconciliation.status !== "PASS";
+    && !proofs.ambiguousUniqueSourceBytes;
   if (proofs.retirementObserved && !sourceCustodyClosed) {
-    return decision("CUSTODY_STALE", false, false, false, false, "BLOCKED", {
-      RETIRED_WITHOUT_CLOSED_CUSTODY: true,
-      GOAL_GIT_LIFECYCLE_RECONCILIATION_BLOCKED: lifecycleBlocked,
-    }, lifecycleReconciliation);
+    return decision("CUSTODY_STALE", false, false, false, false, "BLOCKED", { RETIRED_WITHOUT_CLOSED_CUSTODY: true });
   }
   if (!sourceCustodyClosed) {
     return decision("INTEGRATION_PROVEN", false, false, false, false, "BLOCKED", {
       WRITER_CUSTODY_NOT_TERMINAL: !writer.terminalValid,
       ESCROW_NOT_DURABLE: !proofs.durableEscrowVerified,
       AMBIGUOUS_SOURCE_BYTES: proofs.ambiguousUniqueSourceBytes,
-      GOAL_GIT_LIFECYCLE_RECONCILIATION_BLOCKED: lifecycleBlocked,
-    }, lifecycleReconciliation);
+    });
   }
 
   const retirementEligible = proofs.remoteContainmentProven
@@ -651,13 +626,13 @@ export function evaluateGoalGitCustody(input: GoalGitCustodyEvaluationInput): Go
     return decision("SOURCE_CUSTODY_CLOSED", false, false, true, false, "ALLOWED", {
       RETIREMENT_OBSERVATION_INCOMPLETE: true,
       DURABLE_ESCROW_NOT_EXTERNAL: !proofs.durableEscrowOutsideDisposableWorkspace,
-    }, lifecycleReconciliation);
+    });
   }
   if (proofs.retirementObserved) {
-    return decision("RETIRED", false, false, true, true, "ALLOWED", {}, lifecycleReconciliation);
+    return decision("RETIRED", false, false, true, true, "ALLOWED", {});
   }
   if (retirementEligible) {
-    return decision("RETIREMENT_ELIGIBLE", false, false, true, true, "ALLOWED", {}, lifecycleReconciliation);
+    return decision("RETIREMENT_ELIGIBLE", false, false, true, true, "ALLOWED", {});
   }
   return decision("SOURCE_CUSTODY_CLOSED", false, false, true, false, "ALLOWED", {
     REMOTE_CONTAINMENT_NOT_PROVEN: !proofs.remoteContainmentProven,
@@ -668,5 +643,5 @@ export function evaluateGoalGitCustody(input: GoalGitCustodyEvaluationInput): Go
     UNIQUE_COMMITS_PRESENT: observation.uniqueCommits.length > 0,
     CHILD_GOAL_REFERENCES_CUSTODY: proofs.childGoalReferencesCustody,
     DURABLE_ESCROW_NOT_EXTERNAL: !proofs.durableEscrowOutsideDisposableWorkspace,
-  }, lifecycleReconciliation);
+  });
 }

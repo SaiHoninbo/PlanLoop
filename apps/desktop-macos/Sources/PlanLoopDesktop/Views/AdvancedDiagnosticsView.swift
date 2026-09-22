@@ -22,7 +22,6 @@ struct AdvancedDiagnosticsView: View {
                     RuntimeCard(snapshot: store.runtimeService.snapshot)
                     TunnelCard(
                         snapshot: store.tunnelService.snapshot,
-                        tokenConfigured: store.tunnelService.tokenConfigured,
                     ) {
                         store.tunnelService.openEndpoint()
                     }
@@ -146,14 +145,12 @@ struct RuntimeCard: View {
 
 struct TunnelCard: View {
     let snapshot: TunnelSnapshot
-    let tokenConfigured: Bool
     let openEndpoint: () -> Void
 
     var body: some View {
-        StatusCard(title: "Cloudflare Tunnel", systemImage: "network") {
+        StatusCard(title: "Managed transport", systemImage: "network") {
             StatusLine(label: "process", value: snapshot.state.title, tint: tint(snapshot.state))
-            StatusLine(label: "edge", value: snapshot.accessState.title, tint: tint(snapshot.accessState))
-            StatusLine(label: "managed credential", value: tokenConfigured ? "Keychain 已設定" : "未設定", tint: tokenConfigured ? .green : .orange)
+            StatusLine(label: "reachability", value: snapshot.state.title, tint: tint(snapshot.state))
             if !snapshot.endpoint.isEmpty {
                 Button(snapshot.endpoint, action: openEndpoint)
                     .buttonStyle(.link)
@@ -174,14 +171,6 @@ struct TunnelCard: View {
         }
     }
 
-    private func tint(_ state: AccessState) -> Color {
-        switch state {
-        case .authorized: return .green
-        case .authenticationRequired: return .orange
-        case .failed: return .red
-        default: return .secondary
-        }
-    }
 }
 
 struct RepoMetadataCard: View {

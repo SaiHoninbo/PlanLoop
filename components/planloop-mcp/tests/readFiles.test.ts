@@ -1,13 +1,17 @@
 import test from "node:test";
+import { execFile as execFileCallback } from "node:child_process";
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
 import { projectBoundedText } from "../src/boundedTextRead.js";
 import { parseConfig } from "../src/config.js";
 import { createPolicyContext } from "../src/policy.js";
 import { registerReadFileTool } from "../src/tools/readFile.js";
 import { registerReadFilesTool } from "../src/tools/readFiles.js";
+
+const execFile = promisify(execFileCallback);
 
 type Handler = (input: Record<string, unknown>) => Promise<{ isError?: boolean; structuredContent: any }>;
 
@@ -54,6 +58,68 @@ test("read_file supports additive range, preview, and byte metadata", async () =
     assert.equal(result.structuredContent.data.byte_length, Buffer.byteLength("one\ntwo\nthree\n"));
     assert.equal(result.structuredContent.data.returned_byte_length, 4);
     assert.deepEqual(result.structuredContent.data.range, { requested_start_line: 2, requested_max_lines: 1, returned_start_line: 2, returned_end_line: 2 });
+  });
+});
+
+test("read_file exposes complete-source and returned-projection identities without conflating them", async () => {
+  await withRoot(async root => {
+    const source = "第一行\n第二行\n第三行\n";
+    await fs.writeFile(path.join(root, "identity.txt"), source, "utf8");
+    const context = await createPolicyContext(parseConfig(["--root", root]));
+    const readFile = capture(registerReadFileTool, context);
+    const result = await readFile({ relative_path: "identity.txt", start_line: 2, max_lines: 1 });
+    const data = result.structuredContent.data;
+    const crypto = await import("node:crypto");
+    assert.equal(data.full_source_content_digest, crypto.createHash("sha256").update(Buffer.from(source, "utf8")).digest("hex"));
+    assert.equal(data.digest_basis, "COMPLETE_SOURCE_BYTES");
+    assert.equal(data.returned_projection_digest, crypto.createHash("sha256").update(Buffer.from(data.content, "utf8")).digest("hex"));
+    assert.notEqual(data.full_source_content_digest, data.returned_projection_digest);
+    assert.equal(data.read_observation.observation_coherence, "NOT_PROVEN");
+  });
+});
+
+test("read_file rejects a changed search identity before evidence can be consumed", async () => {
+  await withRoot(async root => {
+    const file = path.join(root, "drift.txt");
+    await fs.writeFile(file, "before\n", "utf8");
+    const context = await createPolicyContext(parseConfig(["--root", root]));
+    const readFile = capture(registerReadFileTool, context);
+    const first = await readFile({ relative_path: "drift.txt" });
+    const digest = first.structuredContent.data.full_source_content_digest;
+    await fs.writeFile(file, "after\n", "utf8");
+    const drifted = await readFile({ relative_path: "drift.txt", expected_content_digest: digest });
+    assert.equal(drifted.isError, true);
+    assert.equal(drifted.structuredContent.errors[0]?.code, "OBSERVATION_DRIFT");
+    assert.equal(drifted.structuredContent.data.content, "");
+  });
+});
+
+test("dirty worktree content drift is rejected even when HEAD and status classification stay unchanged", async () => {
+  await withRoot(async root => {
+    const file = path.join(root, "dirty.txt");
+    await execFile("git", ["init", "-q"], { cwd: root });
+    await execFile("git", ["config", "user.name", "PlanLoop Test"], { cwd: root });
+    await execFile("git", ["config", "user.email", "planloop-test@example.invalid"], { cwd: root });
+    await fs.writeFile(file, "base\n", "utf8");
+    await execFile("git", ["add", "dirty.txt"], { cwd: root });
+    await execFile("git", ["commit", "-qm", "fixture"], { cwd: root });
+    await fs.writeFile(file, "dirty-A\n", "utf8");
+
+    const context = await createPolicyContext(parseConfig(["--root", root]));
+    const readFile = capture(registerReadFileTool, context);
+    const first = await readFile({ relative_path: "dirty.txt" });
+    const before = first.structuredContent.data;
+    await fs.writeFile(file, "dirty-B\n", "utf8");
+    const second = await readFile({ relative_path: "dirty.txt" });
+    const after = second.structuredContent.data;
+
+    assert.notEqual(before.full_source_content_digest, after.full_source_content_digest);
+    assert.equal(before.head_anchor, after.head_anchor);
+    assert.equal(before.status_digest, after.status_digest);
+    const rejected = await readFile({ relative_path: "dirty.txt", expected_content_digest: before.full_source_content_digest });
+    assert.equal(rejected.isError, true);
+    assert.equal(rejected.structuredContent.errors[0]?.code, "OBSERVATION_DRIFT");
+    assert.equal(rejected.structuredContent.data.content, "");
   });
 });
 
@@ -111,6 +177,33 @@ test("read_files returns ordered partial item results and enforces batch size", 
     assert.equal(result.structuredContent.data.items[3].content, "ok\n");
     const tooMany = await readFiles({ requests: Array.from({ length: 9 }, () => ({ relative_path: "ok.txt" })) });
     assert.equal(tooMany.isError, true);
+  });
+});
+
+test("read_files reuses one exact read identity for duplicate paths within one chain", async () => {
+  await withRoot(async root => {
+    await fs.writeFile(path.join(root, "duplicate.txt"), "same bytes\n", "utf8");
+    const context = await createPolicyContext(parseConfig(["--root", root]));
+    const readFiles = capture(registerReadFilesTool, context);
+    const originalOpen = fs.open;
+    const fsMock = fs as typeof fs & { open: (...args: any[]) => Promise<any> };
+    let openCount = 0;
+    fsMock.open = async (...args: any[]) => {
+      openCount += 1;
+      return originalOpen(...args);
+    };
+    try {
+      const result = await readFiles({ requests: [
+        { relative_path: "duplicate.txt", max_bytes: 8_192 },
+        { relative_path: "duplicate.txt", max_bytes: 8_192 },
+      ] });
+      assert.equal(result.structuredContent.data.items.length, 2);
+      assert.equal(result.structuredContent.data.items[0].full_source_content_digest, result.structuredContent.data.items[1].full_source_content_digest);
+      assert.equal(result.structuredContent.data.items[0].content, result.structuredContent.data.items[1].content);
+      assert.equal(openCount, 1);
+    } finally {
+      fsMock.open = originalOpen;
+    }
   });
 });
 

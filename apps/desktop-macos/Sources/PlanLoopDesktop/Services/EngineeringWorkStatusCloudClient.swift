@@ -35,40 +35,6 @@ struct EngineeringWorkStatusCloudRepository: Decodable, Equatable, Sendable {
     let currentStatusDigest: String?
 }
 
-struct EngineeringWorkStatusCloudProviderThread: Decodable, Equatable, Sendable {
-    let providerGoalId: String
-    let providerThreadId: String
-    let reusable: Bool
-    let executionState: String
-    let objective: String?
-    let observedAt: String?
-    let expiresAt: String?
-    let terminalDisposition: String?
-    let terminalAt: String?
-}
-
-struct EngineeringWorkStatusCloudRepositoryExecution: Decodable, Equatable, Sendable {
-    let goalId: String
-    let goalRef: String
-    let goalRepoBindingId: String
-    let providerGoalId: String
-    let providerThreadBindingId: String
-    let providerThreadId: String
-    let reusable: Bool
-    let objective: String?
-    let executionState: String
-    let observedAt: String?
-    let expiresAt: String?
-    let terminalDisposition: String?
-    let terminalAt: String?
-}
-
-struct EngineeringWorkStatusCloudRepositoryExecutionCoverage: Decodable, Equatable, Sendable {
-    let completeness: String
-    let returnedCount: Int
-    let truncated: Bool
-}
-
 struct EngineeringWorkStatusCloudWriter: Decodable, Equatable, Sendable {
     let status: String
     let writerAuthority: String
@@ -95,21 +61,6 @@ struct EngineeringWorkStatusCloudObservationAttestation: Decodable, Equatable, S
     let requestId: String?
     let issuedAt: String?
     let reason: String
-}
-
-/// Projection-level repository reality facts. These are deliberately separate
-/// from the Cloud-authoritative binding and remain NOT_PROVEN until the local
-/// observation carries worktree identity and coherence evidence.
-struct EngineeringWorkStatusCloudLocalObservation: Decodable, Equatable, Sendable {
-    let observationId: String?
-    let observedAt: String?
-    let source: String
-    let coherence: String
-    let worktreeIdentity: String
-    let goalWorktreeBinding: String
-    let statusDigest: String?
-    let filesystemDeviceId: String?
-    let filesystemInode: String?
 }
 
 struct EngineeringWorkStatusCloudEvidence: Decodable, Equatable, Sendable {
@@ -143,15 +94,11 @@ struct EngineeringWorkStatusCloudReadback: Decodable, Equatable, Sendable {
     let freshness: String
     let identity: EngineeringWorkStatusCloudIdentity
     let goal: EngineeringWorkStatusCloudGoal
-    let providerThread: EngineeringWorkStatusCloudProviderThread?
-    let repositoryExecutions: [EngineeringWorkStatusCloudRepositoryExecution]
-    let repositoryExecutionCoverage: EngineeringWorkStatusCloudRepositoryExecutionCoverage?
     let repository: EngineeringWorkStatusCloudRepository
     let writer: EngineeringWorkStatusCloudWriter
     let authorityRevision: EngineeringWorkStatusCloudAuthorityRevision
     let runtime: EngineeringWorkStatusCloudRuntime
     let localObservationAttestation: EngineeringWorkStatusCloudObservationAttestation
-    let localObservation: EngineeringWorkStatusCloudLocalObservation?
     let evidence: EngineeringWorkStatusCloudEvidence
     let evidenceCeiling: EngineeringWorkStatusCloudEvidenceCeiling
     let reconciliation: EngineeringWorkStatusCloudReconciliation
@@ -161,34 +108,57 @@ struct EngineeringWorkStatusCloudReadback: Decodable, Equatable, Sendable {
     let contentDigest: String
 }
 
-// Backward-compatible fixture/adapter initializer for callers compiled
-// against the pre-V1 projection (where localObservation did not exist).
-extension EngineeringWorkStatusCloudReadback {
-    init(
-        contractVersion: Int,
-        authority: String,
-        source: String,
-        observedAt: String,
-        freshness: String,
-        identity: EngineeringWorkStatusCloudIdentity,
-        goal: EngineeringWorkStatusCloudGoal,
-        providerThread: EngineeringWorkStatusCloudProviderThread?,
-        repositoryExecutions: [EngineeringWorkStatusCloudRepositoryExecution],
-        repositoryExecutionCoverage: EngineeringWorkStatusCloudRepositoryExecutionCoverage?,
-        repository: EngineeringWorkStatusCloudRepository,
-        writer: EngineeringWorkStatusCloudWriter,
-        authorityRevision: EngineeringWorkStatusCloudAuthorityRevision,
-        runtime: EngineeringWorkStatusCloudRuntime,
-        localObservationAttestation: EngineeringWorkStatusCloudObservationAttestation,
-        evidence: EngineeringWorkStatusCloudEvidence,
-        evidenceCeiling: EngineeringWorkStatusCloudEvidenceCeiling,
-        reconciliation: EngineeringWorkStatusCloudReconciliation,
-        provenance: [EngineeringWorkStatusCloudProvenance],
-        executionAuthority: Bool,
-        automaticContinuation: Bool,
-        contentDigest: String,
+/// The complete, already-authorized context needed to emit a CURRENT
+/// worktree observation.  This is intentionally optional at the caller
+/// boundary: a missing or incomplete projection must keep the request on the
+/// byte-compatible V1 repository-only path rather than inventing Goal or
+/// filesystem identity.
+struct EngineeringWorkStatusV2Context: Equatable, Sendable {
+    struct WorktreeIdentityProjection: Equatable, Sendable {
+        let pathDigest: String
+        let device: String
+        let inode: String
+        let locationRevision: Int
+
+        init?(pathDigest: String?, device: String?, inode: String?, locationRevision: Int?) {
+            guard let pathDigest, pathDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
+                  let device, !device.isEmpty,
+                  let inode, !inode.isEmpty,
+                  let locationRevision, locationRevision > 0 else {
+                return nil
+            }
+            self.pathDigest = pathDigest
+            self.device = device
+            self.inode = inode
+            self.locationRevision = locationRevision
+        }
+    }
+
+    let repositoryId: String
+    let goalId: String
+    let goalVersionId: String
+    let goalRepoBindingId: String
+    let worktreeIdentity: WorktreeIdentityProjection
+
+    init?(
+        repositoryId: String?,
+        goalId: String?,
+        goalVersionId: String?,
+        goalRepoBindingId: String?,
+        worktreeIdentity: WorktreeIdentityProjection?,
     ) {
-        self.init(contractVersion: contractVersion, authority: authority, source: source, observedAt: observedAt, freshness: freshness, identity: identity, goal: goal, providerThread: providerThread, repositoryExecutions: repositoryExecutions, repositoryExecutionCoverage: repositoryExecutionCoverage, repository: repository, writer: writer, authorityRevision: authorityRevision, runtime: runtime, localObservationAttestation: localObservationAttestation, localObservation: nil, evidence: evidence, evidenceCeiling: evidenceCeiling, reconciliation: reconciliation, provenance: provenance, executionAuthority: executionAuthority, automaticContinuation: automaticContinuation, contentDigest: contentDigest)
+        guard let repositoryId, !repositoryId.isEmpty,
+              let goalId, !goalId.isEmpty,
+              let goalVersionId, !goalVersionId.isEmpty,
+              let goalRepoBindingId, !goalRepoBindingId.isEmpty,
+              let worktreeIdentity else {
+            return nil
+        }
+        self.repositoryId = repositoryId
+        self.goalId = goalId
+        self.goalVersionId = goalVersionId
+        self.goalRepoBindingId = goalRepoBindingId
+        self.worktreeIdentity = worktreeIdentity
     }
 }
 
@@ -203,8 +173,6 @@ protocol DesktopAuthoritativeEngineeringWorkStatusCloudAPI: Sendable {
         currentBranch: String?,
         currentHead: String?,
         currentStatusDigest: String?,
-        filesystemDeviceId: String?,
-        filesystemInode: String?,
-        worktreeIdentityDigest: String?,
+        v2Context: EngineeringWorkStatusV2Context?,
     ) async throws -> EngineeringWorkStatusCloudReadback
 }

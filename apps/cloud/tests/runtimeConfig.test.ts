@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { loadRuntimeConfig } from "../src/runtimeConfig.js";
+import { createNativeHumanAuthProductionWiring } from "../src/server.js";
 
 describe("cloud runtime configuration", () => {
   it("requires database and subject hash secrets outside test", () => {
@@ -20,6 +21,159 @@ describe("cloud runtime configuration", () => {
     expect(config.internalBetaRecoveryHeaderFile).toBeNull();
     expect(config.subjectHashPreviousSecret).toBeNull();
     expect(config.subjectHashRuntimeEnabled).toBe(false);
+    expect(config.managedTransportBootstrap).toBeNull();
+    expect(config.humanAuthMode).toBe("LEGACY_COMPAT");
+  });
+
+  it("defaults production normal-user auth to native-only and accepts explicit legacy compatibility", () => {
+    const production = loadRuntimeConfig({
+      NODE_ENV: "production",
+      DATABASE_URL: "postgresql://production",
+      SUBJECT_HASH_SECRET_V1: "12345678901234567890123456789012",
+    });
+    expect(production.humanAuthMode).toBe("NATIVE_ONLY");
+    expect(loadRuntimeConfig({ NODE_ENV: "test", PLANLOOP_HUMAN_AUTH_MODE: "LEGACY_COMPAT" }).humanAuthMode).toBe("LEGACY_COMPAT");
+    expect(loadRuntimeConfig({ NODE_ENV: "test", PLANLOOP_HUMAN_AUTH_MODE: "NATIVE_ONLY" }).humanAuthMode).toBe("NATIVE_ONLY");
+    expect(() => loadRuntimeConfig({ NODE_ENV: "test", PLANLOOP_HUMAN_AUTH_MODE: "upstream" })).toThrowError("PLANLOOP_HUMAN_AUTH_MODE");
+  });
+
+  it("loads native Human Auth without placing the delivery secret in runtime config and wires durable dependencies", () => {
+    const env = {
+      NODE_ENV: "staging",
+      DATABASE_URL: "postgresql://staging",
+      SUBJECT_HASH_SECRET_V1: "12345678901234567890123456789012",
+      PLANLOOP_NATIVE_HUMAN_AUTH_ENABLED: "true",
+      PLANLOOP_NATIVE_HUMAN_AUTH_ISSUER: "https://auth.planloop.example",
+      PLANLOOP_NATIVE_HUMAN_AUTH_AUDIENCE: "planloop-desktop",
+      PLANLOOP_NATIVE_HUMAN_AUTH_ORGANIZATION_ID: "00000000-0000-4000-8000-000000000001",
+      PLANLOOP_NATIVE_HUMAN_AUTH_SIGNING_SECRET_V1: "native-signing-secret-32-bytes-long!",
+      PLANLOOP_CLOUDFLARE_EMAIL_ACCOUNT_ID: "account-1",
+      PLANLOOP_NATIVE_HUMAN_AUTH_FROM_ADDRESS: "no-reply@example.test",
+    };
+    const config = loadRuntimeConfig(env);
+    expect(config.nativeHumanAuth).toMatchObject({ enabled: true, audience: "planloop-desktop" });
+    expect(config.nativeHumanAuthDelivery).toMatchObject({ accountId: "account-1", fromAddress: "no-reply@example.test" });
+    expect(config.nativeHumanAuthDelivery).not.toHaveProperty("apiToken");
+
+    const runtime = createNativeHumanAuthProductionWiring(config.nativeHumanAuth!, config.nativeHumanAuthDelivery!, { ...env, PLANLOOP_CLOUDFLARE_EMAIL_API_TOKEN: "delivery-secret" }, {} as never);
+    expect(runtime.store.constructor.name).toBe("PrismaNativeHumanAuthStore");
+    expect(runtime.identityStore.constructor.name).toBe("PrismaNativeHumanAuthIdentityStore");
+    expect(runtime.delivery?.constructor.name).toBe("CloudflareEmailVerificationDelivery");
+  });
+
+  it("loads password authentication only as an explicit native-auth factor", () => {
+    const config = loadRuntimeConfig({
+      NODE_ENV: "test",
+      SUBJECT_HASH_SECRET_V1: "12345678901234567890123456789012",
+      PLANLOOP_NATIVE_HUMAN_AUTH_ENABLED: "true",
+      PLANLOOP_NATIVE_HUMAN_AUTH_ISSUER: "https://auth.example.test",
+      PLANLOOP_NATIVE_HUMAN_AUTH_AUDIENCE: "planloop-desktop",
+      PLANLOOP_NATIVE_HUMAN_AUTH_ORGANIZATION_ID: "00000000-0000-4000-8000-000000000001",
+      PLANLOOP_NATIVE_HUMAN_AUTH_SIGNING_SECRET_V1: "native-signing-secret-32-bytes-long!",
+      PLANLOOP_CLOUDFLARE_EMAIL_ACCOUNT_ID: "account-1",
+      PLANLOOP_NATIVE_HUMAN_AUTH_FROM_ADDRESS: "no-reply@example.test",
+      PLANLOOP_PASSWORD_AUTH_ENABLED: "true",
+      PLANLOOP_PASSWORD_AUTH_MAX_ATTEMPTS: "7",
+      PLANLOOP_PASSWORD_AUTH_LOCK_SECONDS: "600",
+    });
+    expect(config.passwordAuth).toEqual({ enabled: true, maxAttempts: 7, lockSeconds: 600 });
+    expect(() => loadRuntimeConfig({ NODE_ENV: "test", PLANLOOP_PASSWORD_AUTH_ENABLED: "true" })).toThrowError("requires PLANLOOP_NATIVE_HUMAN_AUTH_ENABLED=true");
+  });
+
+  it("loads the managed transport contract without accepting provider secrets", () => {
+    const config = loadRuntimeConfig({
+      NODE_ENV: "staging",
+      DATABASE_URL: "postgresql://staging",
+      SUBJECT_HASH_SECRET_V1: "12345678901234567890123456789012",
+      PLANLOOP_MANAGED_TRANSPORT_BOOTSTRAP_ENABLED: "true",
+      PLANLOOP_MANAGED_TRANSPORT_BOOTSTRAP_HOSTNAME: "mcp.staging.example",
+      PLANLOOP_MANAGED_TRANSPORT_BOOTSTRAP_TTL_SECONDS: "120",
+      PLANLOOP_CLOUDFLARE_ACCOUNT_ID: "account-1",
+      PLANLOOP_CLOUDFLARE_ZONE_ID: "zone-1",
+      PLANLOOP_CLOUDFLARE_API_TOKEN: "must-not-be-read-by-config",
+      PLANLOOP_MANAGED_TRANSPORT_BASE_DOMAIN: "mcp.staging.example",
+      PLANLOOP_MANAGED_TRANSPORT_PROVIDER_SECRET: "must-not-be-read-by-config",
+    });
+
+    expect(config.managedTransportBootstrap).toEqual({
+      enabled: true,
+      tunnelHostname: "mcp.staging.example",
+      ttlSeconds: 120,
+      cloudflare: {
+        accountId: "account-1",
+        zoneId: "zone-1",
+        managedBaseDomain: "mcp.staging.example",
+      },
+    });
+    expect(config).not.toHaveProperty("managedTransportProviderSecret");
+    expect(config.managedTransportBootstrap).not.toHaveProperty("cloudflare.apiToken");
+  });
+
+  it("keeps provider reconciliation disabled by default and validates its bounded target config", () => {
+    expect(loadRuntimeConfig({ NODE_ENV: "test" }).providerBindingReconciliation).toBeNull();
+    const config = loadRuntimeConfig({
+      NODE_ENV: "test",
+      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_ENABLED: "true",
+      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_OPERATION_ID: "00000000-0000-4000-8000-000000000001",
+      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_OPERATOR_KEY_SHA256: "a".repeat(64),
+      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_ORGANIZATION_ID: "00000000-0000-4000-8000-000000000002",
+      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_PROVIDER_ID: "00000000-0000-4000-8000-000000000003",
+      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_ISSUER: "https://tenant.cloudflareaccess.com/cdn-cgi/access/sso/oidc/client",
+      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_AUDIENCE: "planloop-desktop",
+      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_JWKS_URI: "https://tenant.cloudflareaccess.com/cdn-cgi/access/sso/oidc/client/keys",
+      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_AUTHORIZATION_ENDPOINT: "https://tenant.cloudflareaccess.com/cdn-cgi/access/sso/oidc/client/authorize",
+      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_TOKEN_ENDPOINT: "https://tenant.cloudflareaccess.com/cdn-cgi/access/sso/oidc/client/token",
+      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_OAUTH_CLIENT_ID: "client",
+      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_OAUTH_SCOPES: "openid,profile,email",
+    });
+    expect(config.providerBindingReconciliation).toMatchObject({
+      enabled: true,
+      organizationSlug: "foodiebro",
+      organizationId: "00000000-0000-4000-8000-000000000002",
+      production: { id: "00000000-0000-4000-8000-000000000003", canonicalAudience: "planloop-desktop" },
+    });
+    expect(() => loadRuntimeConfig({
+      NODE_ENV: "test",
+      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_ENABLED: "true",
+      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_OPERATION_ID: "00000000-0000-4000-8000-000000000001",
+      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_OPERATOR_KEY_SHA256: "a".repeat(64),
+      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_ORGANIZATION_ID: "00000000-0000-4000-8000-000000000002",
+      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_PROVIDER_ID: "00000000-0000-4000-8000-000000000003",
+      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_ISSUER: "https://idp.example/client",
+      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_AUDIENCE: "planloop-desktop",
+      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_JWKS_URI: "https://idp.example/client/keys",
+      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_AUTHORIZATION_ENDPOINT: "https://idp.example/client/authorize",
+      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_TOKEN_ENDPOINT: "https://idp.example/client/token",
+      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_OAUTH_CLIENT_ID: "client",
+      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_OAUTH_SCOPES: "openid",
+    })).toThrowError("Cloudflare Access issuer");
+  });
+
+  it("fails closed when managed transport is enabled without Cloudflare deployment configuration", () => {
+    const base = {
+      NODE_ENV: "test",
+      PLANLOOP_MANAGED_TRANSPORT_BOOTSTRAP_ENABLED: "true",
+      PLANLOOP_MANAGED_TRANSPORT_BOOTSTRAP_HOSTNAME: "mcp.example.test",
+    };
+    expect(() => loadRuntimeConfig(base)).toThrowError("PLANLOOP_CLOUDFLARE_ACCOUNT_ID");
+    expect(() => loadRuntimeConfig({ ...base, PLANLOOP_CLOUDFLARE_ACCOUNT_ID: "account-1" })).toThrowError("PLANLOOP_CLOUDFLARE_ZONE_ID");
+    expect(() => loadRuntimeConfig({ ...base, PLANLOOP_CLOUDFLARE_ACCOUNT_ID: "account-1", PLANLOOP_CLOUDFLARE_ZONE_ID: "zone-1" })).toThrowError("PLANLOOP_CLOUDFLARE_API_TOKEN");
+    expect(() => loadRuntimeConfig({ ...base, PLANLOOP_CLOUDFLARE_ACCOUNT_ID: "account-1", PLANLOOP_CLOUDFLARE_ZONE_ID: "zone-1", PLANLOOP_CLOUDFLARE_API_TOKEN: "token" })).toThrowError("PLANLOOP_MANAGED_TRANSPORT_BASE_DOMAIN");
+  });
+
+  it("fails closed for an invalid managed transport hostname or lifetime", () => {
+    const base = {
+      NODE_ENV: "test",
+      PLANLOOP_MANAGED_TRANSPORT_BOOTSTRAP_ENABLED: "true",
+      PLANLOOP_MANAGED_TRANSPORT_BOOTSTRAP_HOSTNAME: "https://mcp.example",
+    };
+    expect(() => loadRuntimeConfig(base)).toThrowError("valid managed transport hostname");
+    expect(() => loadRuntimeConfig({
+      NODE_ENV: "test",
+      PLANLOOP_MANAGED_TRANSPORT_BOOTSTRAP_ENABLED: "true",
+      PLANLOOP_MANAGED_TRANSPORT_BOOTSTRAP_HOSTNAME: "mcp.example",
+      PLANLOOP_MANAGED_TRANSPORT_BOOTSTRAP_TTL_SECONDS: "301",
+    })).toThrowError("exceeds the 300 second bound");
   });
 
   it("loads and validates an optional previous subject hash secret", () => {
@@ -125,132 +279,5 @@ describe("cloud runtime configuration", () => {
       targetUserId: "00000000-0000-4000-8000-000000000002",
       targetWorkspaceId: "00000000-0000-4000-8000-000000000003",
     });
-  });
-
-  it("keeps provider binding cutover disabled unless explicitly configured", () => {
-    expect(loadRuntimeConfig({ NODE_ENV: "test" }).providerBindingCutover).toBeNull();
-  });
-
-  it("keeps prospective provider identity preflight disabled unless explicitly configured", () => {
-    expect(loadRuntimeConfig({ NODE_ENV: "test" }).prospectiveProviderIdentityPreflight).toBeNull();
-    expect(() => loadRuntimeConfig({
-      NODE_ENV: "test",
-      PLANLOOP_PROSPECTIVE_PROVIDER_IDENTITY_PREFLIGHT_ENABLED: "true",
-    })).toThrowError("requires PLANLOOP_PROVIDER_BINDING_CUTOVER_ENABLED=true");
-  });
-
-  it("keeps PlanLoop-owned account auth disabled by default", () => {
-    expect(loadRuntimeConfig({ NODE_ENV: "test" }).accountAuth).toBeNull();
-  });
-
-  it("loads a credential-free generic OIDC runtime configuration for PlanLoop-owned sessions", () => {
-    const config = loadRuntimeConfig({
-      NODE_ENV: "test",
-      SUBJECT_HASH_SECRET_V1: "12345678901234567890123456789012",
-      PLANLOOP_ACCOUNT_AUTH_ENABLED: "true",
-      PLANLOOP_ACCOUNT_AUTH_ORGANIZATION_SLUG: "PlanLoop",
-      PLANLOOP_ACCOUNT_AUTH_TOKEN_ENDPOINT: "https://planloop-cloud.example/v1/auth/token",
-      PLANLOOP_ACCOUNT_AUTH_PROVIDER_BINDING_ID: "provider-binding-a",
-      PLANLOOP_AUTH_SIGNING_SECRET: "planloop-auth-signing-secret-32-bytes!",
-    }).accountAuth;
-
-    expect(config).toMatchObject({
-      enabled: true,
-      organizationSlug: "planloop",
-      tokenEndpoint: "https://planloop-cloud.example/v1/auth/token",
-      providerBindingId: "provider-binding-a",
-      tokenIssuer: "PLANLOOP_CLOUD",
-      tokenAudience: "planloop-desktop",
-      redirectUri: "com.planloop.desktop://oauth/callback",
-    });
-    expect(config?.signingSecret.byteLength).toBeGreaterThanOrEqual(32);
-  });
-
-  it("rejects incomplete or unsafe generic OIDC account auth configuration", () => {
-    const base = {
-      NODE_ENV: "test",
-      SUBJECT_HASH_SECRET_V1: "12345678901234567890123456789012",
-      PLANLOOP_ACCOUNT_AUTH_ENABLED: "true",
-      PLANLOOP_ACCOUNT_AUTH_ORGANIZATION_SLUG: "planloop",
-      PLANLOOP_ACCOUNT_AUTH_TOKEN_ENDPOINT: "https://planloop-cloud.example/v1/auth/token",
-      PLANLOOP_AUTH_SIGNING_SECRET: "planloop-auth-signing-secret-32-bytes!",
-    };
-    expect(() => loadRuntimeConfig({ ...base, PLANLOOP_ACCOUNT_AUTH_TOKEN_ENDPOINT: "http://attacker.example/v1/auth/token" })).toThrowError("credential-free HTTPS URL");
-    expect(() => loadRuntimeConfig({ ...base, PLANLOOP_AUTH_SIGNING_SECRET: "short" })).toThrowError("at least 256 bits");
-    expect(() => loadRuntimeConfig({ ...base, SUBJECT_HASH_SECRET_V1: undefined })).toThrowError("requires SUBJECT_HASH_SECRET_V1");
-  });
-
-  it("does not treat legacy Auth0 variables as the generic provider metadata owner", () => {
-    const config = loadRuntimeConfig({
-      NODE_ENV: "test",
-      SUBJECT_HASH_SECRET_V1: "12345678901234567890123456789012",
-      PLANLOOP_ACCOUNT_AUTH_ENABLED: "true",
-      PLANLOOP_ACCOUNT_AUTH_ORGANIZATION_SLUG: "planloop",
-      PLANLOOP_ACCOUNT_AUTH_TOKEN_ENDPOINT: "https://planloop-cloud.example/v1/auth/token",
-      PLANLOOP_AUTH_SIGNING_SECRET: "planloop-auth-signing-secret-32-bytes!",
-      PLANLOOP_AUTH0_ISSUER: "https://legacy.example/issuer",
-      PLANLOOP_AUTH0_CLIENT_ID: "legacy-client",
-    }).accountAuth;
-    expect(config).toMatchObject({ organizationSlug: "planloop", tokenEndpoint: "https://planloop-cloud.example/v1/auth/token" });
-    expect(config).not.toHaveProperty("issuer");
-    expect(config).not.toHaveProperty("upstream");
-  });
-
-  it("loads a credential-free, canonical provider binding cutover configuration", () => {
-    const config = loadRuntimeConfig({
-      NODE_ENV: "test",
-      PLANLOOP_PROVIDER_BINDING_CUTOVER_ENABLED: "true",
-      PLANLOOP_PROVIDER_BINDING_CUTOVER_OPERATION_ID: "00000000-0000-4000-8000-000000000011",
-      PLANLOOP_PROVIDER_BINDING_CUTOVER_OPERATOR_KEY_SHA256: "a".repeat(64),
-      PLANLOOP_PROVIDER_BINDING_CUTOVER_ORGANIZATION_ID: "00000000-0000-4000-8000-000000000012",
-      PLANLOOP_PROVIDER_BINDING_CUTOVER_ORGANIZATION_SLUG: "PlanLoop",
-      PLANLOOP_PROVIDER_BINDING_CUTOVER_EXPECTED_BETA_PROVIDER_BINDING_ID: "00000000-0000-4000-8000-000000000013",
-      PLANLOOP_PROVIDER_BINDING_CUTOVER_PRODUCTION_PROVIDER_BINDING_ID: "00000000-0000-4000-8000-000000000014",
-      PLANLOOP_PROVIDER_BINDING_CUTOVER_PRODUCTION_ISSUER: "https://team.cloudflareaccess.com/cdn-cgi/access/sso/oidc/production-client/",
-      PLANLOOP_PROVIDER_BINDING_CUTOVER_PRODUCTION_AUDIENCE: "planloop-cloud",
-      PLANLOOP_PROVIDER_BINDING_CUTOVER_PRODUCTION_JWKS_URI: "https://team.cloudflareaccess.com/cdn-cgi/access/sso/oidc/production-client/jwks",
-      PLANLOOP_PROVIDER_BINDING_CUTOVER_PRODUCTION_AUTHORIZATION_ENDPOINT: "https://team.cloudflareaccess.com/cdn-cgi/access/sso/oidc/production-client/authorize",
-      PLANLOOP_PROVIDER_BINDING_CUTOVER_PRODUCTION_TOKEN_ENDPOINT: "https://team.cloudflareaccess.com/cdn-cgi/access/sso/oidc/production-client/token",
-      PLANLOOP_PROVIDER_BINDING_CUTOVER_PRODUCTION_OAUTH_CLIENT_ID: "production-client",
-      PLANLOOP_PROVIDER_BINDING_CUTOVER_PRODUCTION_OAUTH_SCOPES: "openid, profile",
-    }).providerBindingCutover;
-
-    expect(config).toMatchObject({
-      enabled: true,
-      operationId: "00000000-0000-4000-8000-000000000011",
-      organizationId: "00000000-0000-4000-8000-000000000012",
-      organizationSlug: "planloop",
-      expectedBetaProviderBindingId: "00000000-0000-4000-8000-000000000013",
-      production: {
-        id: "00000000-0000-4000-8000-000000000014",
-        normalizedIssuer: "https://team.cloudflareaccess.com/cdn-cgi/access/sso/oidc/production-client",
-        canonicalAudience: "planloop-cloud",
-        oauthScopes: ["openid", "profile"],
-        redirectUri: "com.planloop.desktop://oauth/callback",
-      },
-    });
-  });
-
-  it("rejects unsafe or cross-origin provider cutover metadata", () => {
-    const base = {
-      NODE_ENV: "test",
-      PLANLOOP_PROVIDER_BINDING_CUTOVER_ENABLED: "true",
-      PLANLOOP_PROVIDER_BINDING_CUTOVER_OPERATION_ID: "00000000-0000-4000-8000-000000000011",
-      PLANLOOP_PROVIDER_BINDING_CUTOVER_OPERATOR_KEY_SHA256: "a".repeat(64),
-      PLANLOOP_PROVIDER_BINDING_CUTOVER_ORGANIZATION_ID: "00000000-0000-4000-8000-000000000012",
-      PLANLOOP_PROVIDER_BINDING_CUTOVER_ORGANIZATION_SLUG: "planloop",
-      PLANLOOP_PROVIDER_BINDING_CUTOVER_EXPECTED_BETA_PROVIDER_BINDING_ID: "00000000-0000-4000-8000-000000000013",
-      PLANLOOP_PROVIDER_BINDING_CUTOVER_PRODUCTION_PROVIDER_BINDING_ID: "00000000-0000-4000-8000-000000000014",
-      PLANLOOP_PROVIDER_BINDING_CUTOVER_PRODUCTION_ISSUER: "https://team.cloudflareaccess.com/cdn-cgi/access/sso/oidc/production-client",
-      PLANLOOP_PROVIDER_BINDING_CUTOVER_PRODUCTION_AUDIENCE: "planloop-cloud",
-      PLANLOOP_PROVIDER_BINDING_CUTOVER_PRODUCTION_JWKS_URI: "https://team.cloudflareaccess.com/cdn-cgi/access/sso/oidc/production-client/jwks",
-      PLANLOOP_PROVIDER_BINDING_CUTOVER_PRODUCTION_AUTHORIZATION_ENDPOINT: "https://team.cloudflareaccess.com/cdn-cgi/access/sso/oidc/production-client/authorize",
-      PLANLOOP_PROVIDER_BINDING_CUTOVER_PRODUCTION_TOKEN_ENDPOINT: "https://team.cloudflareaccess.com/cdn-cgi/access/sso/oidc/production-client/token",
-      PLANLOOP_PROVIDER_BINDING_CUTOVER_PRODUCTION_OAUTH_CLIENT_ID: "production-client",
-      PLANLOOP_PROVIDER_BINDING_CUTOVER_PRODUCTION_OAUTH_SCOPES: "openid,profile",
-    };
-    expect(() => loadRuntimeConfig({ ...base, PLANLOOP_PROVIDER_BINDING_CUTOVER_PRODUCTION_JWKS_URI: "http://attacker.example/jwks" })).toThrowError("credential-free HTTPS URL");
-    expect(() => loadRuntimeConfig({ ...base, PLANLOOP_PROVIDER_BINDING_CUTOVER_PRODUCTION_TOKEN_ENDPOINT: "https://attacker.example/token" })).toThrowError("share the issuer origin");
-    expect(() => loadRuntimeConfig({ ...base, PLANLOOP_PROVIDER_BINDING_CUTOVER_PRODUCTION_ISSUER: "https://attacker.example/issuer" })).toThrowError("Cloudflare Access issuer");
   });
 });

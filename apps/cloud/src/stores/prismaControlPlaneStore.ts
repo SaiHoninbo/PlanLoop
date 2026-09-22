@@ -5,8 +5,12 @@ import type {
   ControlSessionRecord,
   LogicalRepositoryRecord,
   ReadonlyCapabilityRecord,
+  WorkspaceCapabilityPolicyProjection,
+  WorkspaceCapabilityPolicyRecord,
+  WorkspaceCapabilityPolicyUpdateInput,
 } from "../controlPlaneService.js";
-import { READONLY_CAPABILITY_SCOPE } from "@planloop/shared-contracts";
+import { READONLY_CAPABILITY_SCOPE, type ControlAuthoritySnapshot } from "@planloop/shared-contracts";
+import { normalizeWorkspaceCapabilityOverrides, projectCapabilityPolicyV2, workspaceCapabilityPolicyDigest } from "../controlPlaneService.js";
 
 function toRepository(row: {
   id: string;
@@ -429,6 +433,98 @@ export class PrismaControlPlaneStore implements ControlPlaneStore {
         scope: [READONLY_CAPABILITY_SCOPE] as const,
         expiresAt: capability.expiresAt.toISOString(),
       };
+    });
+  }
+
+  async readCapabilityPolicyV2ForSession(sessionId: string, now: number) {
+    const session = await this.prisma.controlSession.findUnique({ where: { id: sessionId } });
+    if (!session || session.status !== PrismaControlSessionStatus.ACTIVE || !session.repositoryId || !session.activeGoalRef) {
+      throw new CloudDomainError("SESSION_NOT_ACTIVE", "control session is not active", 401);
+    }
+    const repository = await this.prisma.logicalRepository.findUnique({ where: { id: session.repositoryId } });
+    if (!repository || repository.status !== PrismaLogicalRepositoryStatus.ACTIVE) {
+      throw new CloudDomainError("REPOSITORY_NOT_ACTIVE", "repository is not active", 401);
+    }
+    const device = await this.prisma.device.findUnique({ where: { id: session.deviceId }, select: { status: true, membershipId: true, workspaceId: true, organizationId: true, desktopLeaseExpiresAt: true } });
+    const membership = session.membershipId ? await this.prisma.membership.findUnique({ where: { id_workspaceId: { id: session.membershipId, workspaceId: session.workspaceId } }, select: { status: true, workspaceId: true, workspace: { select: { registryRevision: true, organizationId: true, active: true, organization: { select: { active: true } } } } } }) : null;
+    if (!device || device.status !== "ACTIVE" || device.membershipId !== session.membershipId || device.workspaceId !== session.workspaceId || device.organizationId !== session.organizationId || !device.desktopLeaseExpiresAt || device.desktopLeaseExpiresAt.getTime() <= now || !membership || membership.status !== "ACTIVE" || !membership.workspace.active || !membership.workspace.organization.active) {
+      throw new CloudDomainError("MEMBERSHIP_AUTHORITY_INVALID", "session authority is invalid", 401);
+    }
+    const location = await this.prisma.deviceRepositoryLocation.findUnique({ where: { deviceId_repositoryId: { deviceId: session.deviceId, repositoryId: repository.id } }, select: { membershipId: true, workspaceId: true, canonicalRepoPathHash: true, locationRevision: true } });
+    if (!location || location.membershipId !== session.membershipId || location.workspaceId !== session.workspaceId) throw new CloudDomainError("REPOSITORY_DECLARATION_REQUIRED", "repository must be explicitly declared on this device", 401);
+    const aliases = await this.prisma.repositoryAlias.findMany({ where: { workspaceId: session.workspaceId, repositoryId: repository.id, kind: "CANONICAL" }, select: { alias: true, normalizedAlias: true } });
+    if (aliases.length !== 1 || !/^[a-z0-9][a-z0-9._-]{0,63}$/.test(aliases[0]!.normalizedAlias) || aliases[0]!.alias.trim().toLowerCase() !== aliases[0]!.normalizedAlias) throw new CloudDomainError("REPOSITORY_ALIAS_AMBIGUOUS", "repository canonical alias is not uniquely valid", 401);
+    const base: ControlAuthoritySnapshot = {
+      snapshotVersion: 1,
+      sessionId: session.id,
+      workspaceId: session.workspaceId,
+      deviceId: session.deviceId,
+      repositoryId: repository.id,
+      canonicalAlias: aliases[0]!.normalizedAlias,
+      canonicalRepoPathHash: location.canonicalRepoPathHash,
+      locationRevision: location.locationRevision,
+      registryRevision: membership.workspace.registryRevision,
+      activeGoalRef: session.activeGoalRef,
+      authorityRevision: session.authorityRevision,
+      scope: [READONLY_CAPABILITY_SCOPE],
+      expiresAt: new Date(now + 60_000).toISOString(),
+    };
+    const policy = await this.prisma.workspaceCapabilityPolicy.findUnique({
+      where: { workspaceId_organizationId: { workspaceId: session.workspaceId, organizationId: session.organizationId } },
+      include: { overrides: { select: { capabilityId: true, effect: true } } },
+    });
+    const projection: WorkspaceCapabilityPolicyProjection = policy
+      ? { revision: policy.revision, overrides: policy.overrides.map(override => ({ capabilityId: override.capabilityId, effect: override.effect })) }
+      : { revision: 1, overrides: [] };
+    return projectCapabilityPolicyV2(base, projection, now);
+  }
+
+  async readWorkspaceCapabilityPolicy(organizationId: string, workspaceId: string): Promise<WorkspaceCapabilityPolicyRecord> {
+    const policy = await this.prisma.workspaceCapabilityPolicy.findUnique({
+      where: { workspaceId_organizationId: { workspaceId, organizationId } },
+      include: { overrides: { select: { capabilityId: true, effect: true } } },
+    });
+    return {
+      organizationId,
+      workspaceId,
+      revision: policy?.revision ?? 0,
+      overrides: policy?.overrides.map(override => ({ capabilityId: override.capabilityId, effect: override.effect })) ?? [],
+    };
+  }
+
+  async replaceWorkspaceCapabilityPolicy(input: WorkspaceCapabilityPolicyUpdateInput): Promise<WorkspaceCapabilityPolicyRecord> {
+    const overrides = normalizeWorkspaceCapabilityOverrides(input.overrides);
+    if (!Number.isInteger(input.expectedRevision) || input.expectedRevision < 0) {
+      throw new CloudDomainError("CAPABILITY_POLICY_REVISION_INVALID", "expected capability policy revision is invalid", 400);
+    }
+    return this.prisma.$transaction(async tx => {
+      await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${`workspace-capability-policy:${input.organizationId}:${input.workspaceId}`}))`;
+      const workspace = await tx.workspace.findUnique({ where: { id_organizationId: { id: input.workspaceId, organizationId: input.organizationId } }, select: { id: true, organizationId: true, active: true, organization: { select: { active: true } } } });
+      if (!workspace || !workspace.active || !workspace.organization.active) throw new CloudDomainError("WORKSPACE_AUTHORITY_INVALID", "workspace authority is invalid", 403);
+      const current = await tx.workspaceCapabilityPolicy.findUnique({ where: { workspaceId_organizationId: { workspaceId: input.workspaceId, organizationId: input.organizationId } } });
+      const currentRevision = current?.revision ?? 0;
+      if (input.expectedRevision !== currentRevision) throw new CloudDomainError("CAPABILITY_POLICY_REVISION_CONFLICT", "capability policy revision is stale", 409);
+      const nextRevision = currentRevision + 1;
+      const policy = current
+        ? await tx.workspaceCapabilityPolicy.update({ where: { id: current.id }, data: { revision: nextRevision, policyVersion: 1 } })
+        : await tx.workspaceCapabilityPolicy.create({ data: { organizationId: input.organizationId, workspaceId: input.workspaceId, revision: nextRevision, policyVersion: 1 } });
+      await tx.workspaceCapabilityPolicyOverride.deleteMany({ where: { policyId: policy.id, organizationId: input.organizationId, workspaceId: input.workspaceId } });
+      if (overrides.length > 0) {
+        await tx.workspaceCapabilityPolicyOverride.createMany({
+          data: overrides.map(override => ({ policyId: policy.id, organizationId: input.organizationId, workspaceId: input.workspaceId, capabilityId: override.capabilityId, effect: override.effect })),
+        });
+      }
+      await tx.auditEvent.create({
+        data: {
+          organizationId: input.organizationId,
+          actorUserId: input.actorUserId,
+          action: "WORKSPACE_CAPABILITY_POLICY_UPDATED",
+          resourceType: "WORKSPACE_CAPABILITY_POLICY",
+          resourceId: policy.id,
+          metadata: { previousRevision: currentRevision, nextRevision, overrideCount: overrides.length, policyDigest: workspaceCapabilityPolicyDigest(overrides) },
+        },
+      });
+      return { organizationId: input.organizationId, workspaceId: input.workspaceId, revision: nextRevision, overrides };
     });
   }
 

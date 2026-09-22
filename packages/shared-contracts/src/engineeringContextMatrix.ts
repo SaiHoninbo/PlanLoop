@@ -114,11 +114,7 @@ export interface EngineeringContextCorrelationFacts {
   readonly environmentWorktree?: string | null;
 }
 
-/**
- * Facts required before a local checkout may be described as the current
- * Goal's development reality.  These are read-only projection facts and do
- * not grant execution or writer authority.
- */
+/** Repository/worktree facts used by readonly projections; never authority. */
 export interface EngineeringContextRepositoryReality {
   readonly observationCoherence: "COHERENT" | "PARTIAL" | "NOT_PROVEN";
   readonly worktreeIdentity: "PROVEN" | "PARTIAL" | "NOT_PROVEN";
@@ -224,6 +220,8 @@ export function deriveEngineeringContextClaimCeiling(input: {
   if (visibility !== "FRESH_READ" || consistency !== "CONSISTENT" || evidence.coverage !== "COMPLETE" || evidence.freshness !== "FRESH") {
     return "PARTIAL_REPO_EVIDENCE";
   }
+  // Missing repository/worktree facts are not evidence.  Keep the claim
+  // ceiling fail-closed until every required correlation is proven.
   const repositoryReality = input.repositoryReality ?? {
     observationCoherence: "NOT_PROVEN" as const,
     worktreeIdentity: "NOT_PROVEN" as const,
@@ -343,6 +341,12 @@ export function parseEngineeringContextMatrix(input: unknown): EngineeringContex
   if (deliberation.value !== null) assertEnum(deliberation.value, ENGINEERING_CONTEXT_DELIBERATION_MATURITIES, "deliberationMaturity.value");
   const visibility = input.engineeringVisibility as unknown as EngineeringContextDimension<EngineeringContextVisibility>;
   if (visibility.value !== null) assertEnum(visibility.value, ENGINEERING_CONTEXT_VISIBILITY_STATES, "engineeringVisibility.value");
+  const repositoryReality = input.repositoryReality;
+  if (!isRecord(repositoryReality)) throw new Error("repositoryReality is invalid");
+  assertExactKeys(repositoryReality, ["observationCoherence", "worktreeIdentity", "goalWorktreeBinding"], "repositoryReality");
+  assertEnum(repositoryReality.observationCoherence, ["COHERENT", "PARTIAL", "NOT_PROVEN"], "repositoryReality.observationCoherence");
+  assertEnum(repositoryReality.worktreeIdentity, ["PROVEN", "PARTIAL", "NOT_PROVEN"], "repositoryReality.worktreeIdentity");
+  assertEnum(repositoryReality.goalWorktreeBinding, ["PROVEN", "PARTIAL", "NOT_PROVEN", "STALE", "MISMATCH"], "repositoryReality.goalWorktreeBinding");
   const evidenceDimension = input.evidenceSummary as unknown as EngineeringContextDimension<EngineeringContextEvidenceSummary>;
   if (evidenceDimension.value !== null) {
     if (!isRecord(evidenceDimension.value)) throw new Error("evidenceSummary.value is invalid");
@@ -371,12 +375,6 @@ export function parseEngineeringContextMatrix(input: unknown): EngineeringContex
   const environmentDimension = input.environmentBinding as unknown as EngineeringContextDimension<EngineeringContextEnvironmentBinding>;
   if (workIdentityDimension.value !== null && !isRecord(workIdentityDimension.value)) throw new Error("workIdentity.value is invalid");
   if (environmentDimension.value !== null && !isRecord(environmentDimension.value)) throw new Error("environmentBinding.value is invalid");
-  const repositoryReality = input.repositoryReality;
-  if (!isRecord(repositoryReality)) throw new Error("repositoryReality is invalid");
-  assertExactKeys(repositoryReality, ["observationCoherence", "worktreeIdentity", "goalWorktreeBinding"], "repositoryReality");
-  assertEnum(repositoryReality.observationCoherence, ["COHERENT", "PARTIAL", "NOT_PROVEN"], "repositoryReality.observationCoherence");
-  assertEnum(repositoryReality.worktreeIdentity, ["PROVEN", "PARTIAL", "NOT_PROVEN"], "repositoryReality.worktreeIdentity");
-  assertEnum(repositoryReality.goalWorktreeBinding, ["PROVEN", "PARTIAL", "NOT_PROVEN", "STALE", "MISMATCH"], "repositoryReality.goalWorktreeBinding");
   if (!isRecord(input.projectionAuthority)) throw new Error("EngineeringContextMatrix projection authority is invalid");
   assertExactKeys(input.projectionAuthority, ["canGrantExecution"], "projectionAuthority");
   if (input.projectionAuthority.canGrantExecution !== false) throw new Error("EngineeringContextMatrix projection authority is invalid");

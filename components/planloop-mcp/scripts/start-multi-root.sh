@@ -86,6 +86,7 @@ for index in "${!ROOT_MAPPINGS[@]}"; do
 done
 
 if [[ "$PORT" == "$LEGACY_LOCAL_PORT" ]]; then
+  ensure_shared_contracts_build
   ensure_persistent_shared_contracts_dependency
 fi
 

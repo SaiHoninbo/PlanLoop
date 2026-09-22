@@ -51,7 +51,7 @@ export interface ExecutionResilienceState {
 export const CONTINUATION_OUTCOMES = [
   "CONTINUE_READY_LANES", "WAIT_FOR_DEPENDENCY", "BLOCK_LANE_ONLY", "AUTO_REPAIR",
   "RUN_VERIFIER", "CLOSE_LANE", "CLOSE_GOAL", "DISCOVER_SUCCESSOR", "ADMIT_SUCCESSOR",
-  "BLOCKED_BY_AUTHORITY", "HUMAN_MATERIAL_GATE", "FAIL_CLOSED",
+  "HUMAN_MATERIAL_GATE", "FAIL_CLOSED",
 ] as const;
 export type ContinuationOutcome = (typeof CONTINUATION_OUTCOMES)[number];
 
@@ -188,59 +188,6 @@ export interface AuthorityEnvelopeRequest {
   planDigest?: string | null;
 }
 
-/**
- * The dimensions that make an authority envelope safe to reuse.  These are
- * deliberately independent from operation names: changing an operation
- * label is not authority expansion when the bound Goal, target, capabilities
- * and risk boundaries remain unchanged.
- */
-export interface AuthorityExpansionInput {
-  readonly approvedGoalId: string | null | undefined;
-  readonly requestedGoalId: string | null | undefined;
-  readonly approvedRepositoryId: string | null | undefined;
-  readonly requestedRepositoryId: string | null | undefined;
-  readonly approvedWorkspaceId: string | null | undefined;
-  readonly requestedWorkspaceId: string | null | undefined;
-  readonly approvedScope: readonly string[] | null | undefined;
-  readonly requestedScope: readonly string[] | null | undefined;
-  readonly approvedCapabilities: readonly ContinuationCapability[] | null | undefined;
-  readonly requestedCapabilities: readonly ContinuationCapability[] | null | undefined;
-  readonly approvedMaterialMutationClasses: readonly string[] | null | undefined;
-  readonly requestedMaterialMutationClasses: readonly string[] | null | undefined;
-  readonly approvedStableTargetDomains: readonly string[] | null | undefined;
-  readonly requestedStableTargetDomains: readonly string[] | null | undefined;
-  readonly approvedProductionBoundary: string | null | undefined;
-  readonly requestedProductionBoundary: string | null | undefined;
-  readonly approvedSecretBoundary: string | null | undefined;
-  readonly requestedSecretBoundary: string | null | undefined;
-  readonly approvedDestructiveBoundary: string | null | undefined;
-  readonly requestedDestructiveBoundary: string | null | undefined;
-}
-
-export type AuthorityExpansionClassification =
-  | "WITHIN_EXISTING_AUTHORITY"
-  | "AUTHORITY_EXPANSION_REQUIRED"
-  | "FAIL_CLOSED";
-
-export interface AuthorityExpansionResult {
-  readonly classification: AuthorityExpansionClassification;
-  readonly expandedDimensions: readonly string[];
-  readonly reason: string;
-}
-
-/** Plan revision is intentionally not an authority revision. */
-export interface ExecutionPlanRevisionBinding {
-  readonly executionPlanRevision: number;
-  readonly authorityRevision: number;
-  readonly authority: AuthorityExpansionInput;
-}
-
-export interface PlanRefinementResult {
-  readonly classification: "AUTHORITY_UNCHANGED" | "AUTHORITY_EXPANSION_REQUIRED" | "FAIL_CLOSED";
-  readonly reauthorizationRequired: boolean;
-  readonly reason: string;
-}
-
 export type AuthorityValidationReason =
   | "PASS" | "MISSING_APPROVAL" | "EXPIRED_APPROVAL" | "SUPERSEDED_APPROVAL"
   | "INVALIDATED_APPROVAL" | "GOAL_MISMATCH" | "REPOSITORY_MISMATCH"
@@ -320,13 +267,6 @@ export interface ContinuationEvaluation {
   authority: AuthorityValidation;
   schedule: ReadyDagSchedule;
   materialAuthorization?: MaterialAuthorizationValidation;
-  readonly laneDecisions?: readonly LaneGateDecision[];
-}
-
-export interface LaneGateDecision {
-  readonly laneId: string;
-  readonly outcome: "READY" | "BLOCKED_BY_AUTHORITY" | "HUMAN_MATERIAL_GATE";
-  readonly reason: string | null;
 }
 
 export interface ContinuationCheckpoint {
@@ -663,72 +603,6 @@ const subset = <T>(requested: readonly T[], approved: readonly T[]): boolean => 
   return requested.every(value => allowed.has(value));
 };
 
-function validDimensionArray(value: unknown): value is readonly string[] {
-  return Array.isArray(value) && value.length > 0 && value.every(item => typeof item === "string" && item.length > 0) && new Set(value).size === value.length;
-}
-
-function dimensionSubset(requested: unknown, approved: unknown): boolean {
-  if (!validDimensionArray(requested) || !validDimensionArray(approved)) return false;
-  return subset(requested, approved);
-}
-
-/**
- * Classify the full authority envelope, not just the requested operation.
- * Undefined is unknown and therefore fail-closed; null is an explicit
- * boundary value (for example, a workspace-less Goal or no secret boundary).
- */
-export function classifyAuthorityExpansion(input: AuthorityExpansionInput): AuthorityExpansionResult {
-  const scalarPairs = [
-    ["goalIdentity", input.approvedGoalId, input.requestedGoalId],
-    ["repositoryWorkspace", input.approvedRepositoryId, input.requestedRepositoryId],
-    ["workspace", input.approvedWorkspaceId, input.requestedWorkspaceId],
-    ["productionBoundary", input.approvedProductionBoundary, input.requestedProductionBoundary],
-    ["secretBoundary", input.approvedSecretBoundary, input.requestedSecretBoundary],
-    ["destructiveBoundary", input.approvedDestructiveBoundary, input.requestedDestructiveBoundary],
-  ] as const;
-  if (scalarPairs.some(([, approved, requested]) => approved === undefined || requested === undefined)) {
-    return { classification: "FAIL_CLOSED", expandedDimensions: [], reason: "An authority dimension is unknown." };
-  }
-  const expandedDimensions: string[] = [];
-  for (const [name, approved, requested] of scalarPairs) {
-    if (approved !== requested) expandedDimensions.push(name);
-  }
-  const arrayPairs = [
-    ["approvedScope", input.approvedScope, input.requestedScope],
-    ["capabilities", input.approvedCapabilities, input.requestedCapabilities],
-    ["materialMutationClass", input.approvedMaterialMutationClasses, input.requestedMaterialMutationClasses],
-    ["stableTargetDomain", input.approvedStableTargetDomains, input.requestedStableTargetDomains],
-  ] as const;
-  if (arrayPairs.some(([, approved, requested]) => !validDimensionArray(requested) || !validDimensionArray(approved))) {
-    return { classification: "FAIL_CLOSED", expandedDimensions: [], reason: "An authority dimension is missing, malformed, or unknown." };
-  }
-  for (const [name, approved, requested] of arrayPairs) {
-    if (!dimensionSubset(requested, approved)) expandedDimensions.push(name);
-  }
-  if (expandedDimensions.length > 0) {
-    return { classification: "AUTHORITY_EXPANSION_REQUIRED", expandedDimensions, reason: `Authority expansion required for: ${expandedDimensions.join(", ")}.` };
-  }
-  return { classification: "WITHIN_EXISTING_AUTHORITY", expandedDimensions: [], reason: "All authority dimensions remain within the approved envelope." };
-}
-
-/**
- * Plan refinement is an execution concern. A new plan revision may refresh
- * exact material bindings and continue without a Human prompt when the
- * authority revision and all authority dimensions are unchanged.
- */
-export function classifyPlanRefinement(input: { readonly previous: ExecutionPlanRevisionBinding; readonly next: ExecutionPlanRevisionBinding }): PlanRefinementResult {
-  if (!Number.isSafeInteger(input.previous.executionPlanRevision) || input.previous.executionPlanRevision < 1 || !Number.isSafeInteger(input.next.executionPlanRevision) || input.next.executionPlanRevision < 1) {
-    return { classification: "FAIL_CLOSED", reauthorizationRequired: true, reason: "Execution plan revision is invalid." };
-  }
-  if (input.next.authorityRevision !== input.previous.authorityRevision) {
-    return { classification: "AUTHORITY_EXPANSION_REQUIRED", reauthorizationRequired: true, reason: "Authority revision changed during plan refinement." };
-  }
-  const authority = classifyAuthorityExpansion(input.next.authority);
-  if (authority.classification === "FAIL_CLOSED") return { classification: "FAIL_CLOSED", reauthorizationRequired: true, reason: authority.reason };
-  if (authority.classification === "AUTHORITY_EXPANSION_REQUIRED") return { classification: authority.classification, reauthorizationRequired: true, reason: authority.reason };
-  return { classification: "AUTHORITY_UNCHANGED", reauthorizationRequired: false, reason: input.previous.executionPlanRevision === input.next.executionPlanRevision ? "Execution plan is unchanged." : "Execution plan revision changed without an authority-boundary change." };
-}
-
 export function validateAuthorityEnvelope(authority: AuthoritySatisfactionRecord | null, request: AuthorityEnvelopeRequest, now = new Date()): AuthorityValidation {
   if (!authority) return { valid: false, reason: "MISSING_APPROVAL" };
   const normalizedAuthority = normalizeAuthorityRecord(authority);
@@ -914,7 +788,7 @@ export function admitSuccessor(authority: AuthoritySatisfactionRecord | null, ca
 }
 
 export function evaluateContinuation(input: ContinuationEvaluationInput, now = new Date()): ContinuationEvaluation {
-  let schedule = scheduleReadyLanes(input.lanes);
+  const schedule = scheduleReadyLanes(input.lanes);
   const authority = validateAuthorityEnvelope(input.authority, input.request, now);
   if (input.unknownState) return { outcome: "FAIL_CLOSED", reason: "Unknown continuation state denies execution.", authority, schedule };
   if (!authority.valid) return { outcome: authority.reason === "MISSING_APPROVAL" ? "HUMAN_MATERIAL_GATE" : "FAIL_CLOSED", reason: `Continuation authority is not valid: ${authority.reason}.`, authority, schedule };
@@ -931,37 +805,16 @@ export function evaluateContinuation(input: ContinuationEvaluationInput, now = n
       }, now)
       : { valid: false, reason: "MISSING_APPROVAL" as const }
     : undefined;
-  if (materialAuthorization && !materialAuthorization.valid && materialAuthorization.reason === "INVALID_RECORD" && input.materialAuthorization) {
-    return { outcome: "FAIL_CLOSED", reason: "Material authorization request is malformed.", authority, schedule, materialAuthorization };
-  }
-
-  const laneDecisions: LaneGateDecision[] = input.lanes.filter(lane => lane.status === "READY").map(lane => {
-    const laneReason = laneAuthorityReason(lane, input.request);
-    if (laneReason) return { laneId: lane.laneId, outcome: "BLOCKED_BY_AUTHORITY", reason: laneReason };
-    // Material authority is lane-local only when the DAG explicitly marks the
-    // mutating lane. An operation-level gate remains global for legacy plans
-    // that do not provide lane material metadata.
-    const laneRequiresMaterialGate = lane.materialGate === true;
-    if (laneRequiresMaterialGate && !materialAuthorization?.valid) {
-      return { laneId: lane.laneId, outcome: "BLOCKED_BY_AUTHORITY", reason: `Lane ${lane.laneId} requires exact material authority: ${materialAuthorization?.reason ?? "MISSING_APPROVAL"}.` };
-    }
-    return { laneId: lane.laneId, outcome: "READY", reason: null };
-  });
-  const blockedLaneIds = new Set(laneDecisions.filter(decision => decision.outcome === "BLOCKED_BY_AUTHORITY").map(decision => decision.laneId));
-  if (blockedLaneIds.size > 0) {
-    const schedulableLanes = input.lanes.map(lane => blockedLaneIds.has(lane.laneId) ? { ...lane, status: "BLOCKED" as const } : lane);
-    schedule = scheduleReadyLanes(schedulableLanes);
-    if (schedule.readyLaneIds.length > 0) {
-      return { outcome: "CONTINUE_READY_LANES", reason: "Independent READY work continues while an authority-blocked lane remains isolated.", authority, schedule, materialAuthorization, laneDecisions };
-    }
-    const materialBlocked = laneDecisions.some(decision => decision.reason?.includes("material authority"));
-    return materialBlocked
-      ? { outcome: "HUMAN_MATERIAL_GATE", reason: "Required Goal progress is authority-blocked and no unrelated safe READY work remains.", authority, schedule, materialAuthorization, laneDecisions }
-      : { outcome: "FAIL_CLOSED", reason: "Required lane progress is outside the active authority envelope.", authority, schedule, laneDecisions };
-  }
-
   if (materialAuthorization && !materialAuthorization.valid) {
+    if (materialAuthorization.reason === "INVALID_RECORD" && input.materialAuthorization) {
+      return { outcome: "FAIL_CLOSED", reason: "Material authorization request is malformed.", authority, schedule, materialAuthorization };
+    }
     return { outcome: "HUMAN_MATERIAL_GATE", reason: `Material operation requires exact approval: ${materialAuthorization.reason}.`, authority, schedule, materialAuthorization };
+  }
+  for (const lane of input.lanes.filter(lane => lane.status === "READY")) {
+    const laneReason = laneAuthorityReason(lane, input.request);
+    if (laneReason) return { outcome: "FAIL_CLOSED", reason: laneReason, authority, schedule };
+    if (lane.materialGate && !materialAuthorization?.valid) return { outcome: "HUMAN_MATERIAL_GATE", reason: `Lane ${lane.laneId} is marked as a material gate.`, authority, schedule, materialAuthorization };
   }
   if (operationClass === "UNKNOWN") return { outcome: "FAIL_CLOSED", reason: "Unknown protected operation denies continuation.", authority, schedule };
   const operationCapability = requiredCapability(input.operation);
@@ -1240,15 +1093,9 @@ export class ContinuationCoordinator {
       return { before, after: before, lanes: effectiveInput.lanes, results: [], checkpoint };
     }
 
-    const authorityBlockedLaneIds = new Set((before.laneDecisions ?? [])
-      .filter(decision => decision.outcome === "BLOCKED_BY_AUTHORITY")
-      .map(decision => decision.laneId));
-    const runnableLanes = effectiveInput.lanes.map(lane => authorityBlockedLaneIds.has(lane.laneId) ? { ...lane, status: "BLOCKED" as const } : lane);
-    const runnableSchedule = authorityBlockedLaneIds.size > 0 ? scheduleReadyLanes(runnableLanes) : before.schedule;
-    const results = await runReadySchedule(runnableSchedule, runnableLanes, runner);
+    const results = await runReadySchedule(before.schedule, effectiveInput.lanes, runner);
     const resultById = new Map(results.map(result => [result.laneId, result]));
     const lanes = effectiveInput.lanes.map(lane => {
-      if (authorityBlockedLaneIds.has(lane.laneId)) return { ...lane, status: "BLOCKED" as const };
       const result = resultById.get(lane.laneId);
       return result ? { ...lane, status: result.status } : lane;
     });

@@ -272,7 +272,7 @@ describe.skipIf(!databaseUrl)("Prisma store disposable PostgreSQL integration", 
       )).rejects.toMatchObject({ code: "ENDPOINT_NOT_FOUND" });
       expect(await db().readonlyCapability.count({ where: { sessionId: session.id } })).toBe(1);
 
-      await devices.revokeDeviceAtomically({
+      const revoked = await devices.revokeDeviceAtomically({
         deviceId: enrolled.device.id,
         organizationId: fixture.organizationId,
         workspaceId: fixture.workspaceId,
@@ -280,6 +280,29 @@ describe.skipIf(!databaseUrl)("Prisma store disposable PostgreSQL integration", 
         reason: "DIRECT_PRISMA_EXCHANGE_NEGATIVE",
         now: now + 2,
       });
+      expect(revoked).toMatchObject({
+        deviceId: enrolled.device.id,
+        status: "REVOKED",
+        stateChanged: true,
+        endpointIdentity,
+      });
+      expect(await db().device.findUnique({ where: { id: enrolled.device.id }, select: { status: true, desktopLeaseExpiresAt: true, revokedAt: true, revokedByUserId: true } })).toMatchObject({ status: "REVOKED", desktopLeaseExpiresAt: null, revokedByUserId: fixture.userId });
+      expect(await db().deviceEndpointRegistration.findUnique({ where: { deviceId: enrolled.device.id } })).toMatchObject({ endpointIdentity, status: "REVOKED" });
+      expect(await db().controlSession.findUnique({ where: { id: session.id }, select: { status: true, closedAt: true, authorityRevision: true } })).toMatchObject({ status: "CLOSED", authorityRevision: session.authorityRevision + 1 });
+      expect((await db().readonlyCapability.findFirst({ where: { sessionId: session.id } }))?.revokedAt).not.toBeNull();
+      expect(await db().auditEvent.count({ where: { resourceId: session.id, action: "CONTROL_SESSION_CLOSED" } })).toBe(1);
+
+      const repeated = await devices.revokeDeviceAtomically({
+        deviceId: enrolled.device.id,
+        organizationId: fixture.organizationId,
+        workspaceId: fixture.workspaceId,
+        actorUserId: fixture.userId,
+        reason: "DIRECT_PRISMA_EXCHANGE_NEGATIVE",
+        now: now + 3,
+      });
+      expect(repeated).toMatchObject({ stateChanged: false, endpointIdentity, revokedAt: revoked.revokedAt });
+      expect(await db().auditEvent.count({ where: { resourceId: enrolled.device.id, action: "DEVICE_REVOKED" } })).toBe(1);
+      expect(await db().auditEvent.count({ where: { resourceId: session.id, action: "CONTROL_SESSION_CLOSED" } })).toBe(1);
       await expect(exchangeCloudflareAccessAssertion(
         fixture.identity,
         endpointIdentity,
@@ -521,6 +544,63 @@ describe.skipIf(!databaseUrl)("Prisma store disposable PostgreSQL integration", 
 
       expect(repeated.stateChanged).toBe(false);
       expect(await db().auditEvent.count({ where: { resourceId: enrolled.device.id, action: "DEVICE_REVOKED" } })).toBe(1);
+    });
+  });
+
+  it("serializes endpoint registration behind device revocation", async () => {
+    await withFixture(async (fixture, store) => {
+      const enrolled = await enrollOne(fixture, store);
+      const endpointIdentity = `endpoint_${randomUUID().replaceAll("-", "")}`;
+      const [revocation, registration] = await Promise.allSettled([
+        store.revokeDeviceAtomically({
+          deviceId: enrolled.device.id,
+          organizationId: fixture.organizationId,
+          workspaceId: fixture.workspaceId,
+          actorUserId: fixture.userId,
+          reason: "DEVICE_REPLACED",
+        }),
+        store.registerEndpointAtomically({
+          deviceId: enrolled.device.id,
+          organizationId: fixture.organizationId,
+          workspaceId: fixture.workspaceId,
+          endpointIdentity,
+        }),
+      ]);
+      expect(revocation.status).toBe("fulfilled");
+      expect((await db().device.findUnique({ where: { id: enrolled.device.id } }))?.status).toBe("REVOKED");
+      const endpoint = await db().deviceEndpointRegistration.findUnique({ where: { deviceId: enrolled.device.id } });
+      if (endpoint) expect(endpoint.status).toBe("REVOKED");
+      if (registration.status === "fulfilled") expect(registration.value.endpointIdentity).toBe(endpointIdentity);
+      else expect(registration.reason).toMatchObject({ code: "DEVICE_NOT_ACTIVE" });
+    });
+  });
+
+  it("serializes control-session creation behind device revocation", async () => {
+    await withFixture(async (fixture, store) => {
+      const enrolled = await enrollOne(fixture, store);
+      const controlPlane = new PrismaControlPlaneStore(db());
+      const human = { ...fixture.identity, userId: fixture.userId, membershipId: fixture.membershipId, membershipActive: true };
+      const [revocation, sessionCreation] = await Promise.allSettled([
+        store.revokeDeviceAtomically({
+          deviceId: enrolled.device.id,
+          organizationId: fixture.organizationId,
+          workspaceId: fixture.workspaceId,
+          actorUserId: fixture.userId,
+          reason: "DEVICE_LOST",
+        }),
+        createControlSession(human, {
+          workspaceId: fixture.workspaceId,
+          deviceId: enrolled.device.id,
+          membershipId: fixture.membershipId,
+          projectRef: "project_ref-race",
+        }, controlPlane, store),
+      ]);
+      expect(revocation.status).toBe("fulfilled");
+      expect((await db().device.findUnique({ where: { id: enrolled.device.id } }))?.status).toBe("REVOKED");
+      expect(await db().controlSession.count({ where: { deviceId: enrolled.device.id, status: "ACTIVE" } })).toBe(0);
+      if (sessionCreation.status === "fulfilled") {
+        expect(await db().controlSession.findUnique({ where: { id: sessionCreation.value.id } })).toMatchObject({ status: "CLOSED" });
+      }
     });
   });
 

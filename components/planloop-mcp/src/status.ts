@@ -2,6 +2,7 @@ import type { PolicyContext } from "./policy.js";
 import { canonicalPathDigest, type ProjectTargetsState } from "./projectDiscovery.js";
 import { FROZEN_TOOL_NAMES, READONLY_TOOL_ANNOTATIONS, TOOL_SURFACE_ALGORITHM, type ToolSurfaceStatusReadback } from "./toolSurface.js";
 import { D11_DIAGNOSTIC_ALGORITHM, d11Digest } from "./d11Diagnostics.js";
+import { classifyFormalRuntime } from "@planloop/shared-contracts";
 
 export const SERVER_NAME = "readonly-filesystem-mcp";
 export const SERVER_VERSION = "0.1.0";
@@ -31,6 +32,7 @@ export interface StatusPayload {
   };
   runtime: {
     search_engine: "ripgrep" | "filesystem_fallback";
+    formal_runtime: ReturnType<typeof classifyFormalRuntime>;
   };
   limits: {
     max_file_bytes: number;
@@ -111,6 +113,16 @@ export function buildStatusPayload(context: PolicyContext, toolSurface: ToolSurf
     .sort((left, right) => String(left.alias).localeCompare(String(right.alias)));
   const configDigest = d11Digest(config.roots.map(root => ({ alias: root.alias, root_label: root.rootLabel, path_digest: canonicalPathDigest(root.path) })));
   const sidecarDigest = context.projectTargets ? d11Digest(context.projectTargets) : undefined;
+  const formalRuntime = classifyFormalRuntime({
+    port: config.port,
+    present: true,
+    health: "PASS",
+    managedRuntime: config.port === 8888 ? config.controlledMode : false,
+    pluginAuthMode: config.pluginMcpOAuth ? "human_bearer" : config.localAuthMode,
+    oauthIssuer: config.pluginMcpOAuth?.oauthIssuer,
+    // Authority and binding are Cloud-owned and are intentionally not
+    // inferred from local process configuration.
+  });
 
   return {
     status: "ok",
@@ -131,6 +143,7 @@ export function buildStatusPayload(context: PolicyContext, toolSurface: ToolSurf
     },
     runtime: {
       search_engine: context.searchEngine.kind,
+      formal_runtime: formalRuntime,
     },
     limits: {
       max_file_bytes: config.maxFileBytes,

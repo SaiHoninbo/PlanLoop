@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
-import { deriveVerifiedCapabilityLeadTime, parseVerifiedCapabilityLeadTime, type VcltDerivationInput, type VerifiedCapabilityLeadTime } from "@planloop/shared-contracts";
+import { projectFormalRuntimeSelection, deriveVerifiedCapabilityLeadTime, parseVerifiedCapabilityLeadTime, type FormalRuntimeObservation, type FormalRuntimeSelectionProjection, type VcltDerivationInput, type VerifiedCapabilityLeadTime } from "@planloop/shared-contracts";
 
 export const PM_READBACK_ALGORITHM = "PLANLOOP_PM_READBACK_PACK_V1" as const;
 export const PM_READBACK_SCHEMA_VERSION = 1 as const;
@@ -36,6 +36,9 @@ export interface PmReadbackMcpInput {
   readonly classifiedTargetSetDigest?: unknown;
   readonly activeAliases?: readonly unknown[];
   readonly diagnosisCodes?: readonly unknown[];
+  /** Optional structured lane facts; raw issuer values are never emitted. */
+  readonly formalRuntime?: FormalRuntimeObservation;
+  readonly legacyDiagnosticRuntime?: FormalRuntimeObservation;
 }
 
 export interface PmReadbackSourceEvidenceInput {
@@ -100,6 +103,7 @@ export interface PmReadbackPack {
     readonly classified_target_set_digest?: string;
     readonly active_aliases: readonly string[];
     readonly diagnosis_codes: readonly string[];
+    readonly runtime_selection: FormalRuntimeSelectionProjection;
   };
   readonly verification: Record<string, unknown>;
   readonly source_readback: readonly {
@@ -265,6 +269,16 @@ function repositoryProjection(input: PmReadbackRepositoryInput | undefined): PmR
 
 function mcpProjection(input: PmReadbackMcpInput | undefined): PmReadbackPack["mcp"] {
   const source = input ?? {};
+  const runtimeIdentity = typeof source.runtimeIdentity === "string" ? source.runtimeIdentity : "";
+  const identityPort = /:(\d{1,5})(?:\/|$)/u.exec(runtimeIdentity)?.[1];
+  const observedPort = identityPort ? Number(identityPort) : null;
+  const formalObservation = source.formalRuntime ?? (observedPort === 8888
+    ? { port: 8888, present: true, health: "PASS" as const }
+    : { port: 8888, present: false, health: "NOT_PROVEN" as const });
+  const legacyObservation = source.legacyDiagnosticRuntime ?? (observedPort === 8787
+    ? { port: 8787, present: true, health: "PASS" as const }
+    : { port: 8787, present: false, health: "NOT_PROVEN" as const });
+  const runtimeSelection = projectFormalRuntimeSelection(formalObservation, legacyObservation);
   const aliases = Array.isArray(source.activeAliases) ? source.activeAliases.map(value => safeMetadataString(value, 64)).filter((value): value is string => value !== undefined && /^[a-z0-9][a-z0-9._-]{0,63}$/iu.test(value)) : [];
   const codes = Array.isArray(source.diagnosisCodes) ? source.diagnosisCodes.map(value => safeString(value, 96)).filter((value): value is string => value !== undefined && /^[A-Z0-9_:-]+$/u.test(value)) : [];
   return {
@@ -276,6 +290,7 @@ function mcpProjection(input: PmReadbackMcpInput | undefined): PmReadbackPack["m
     ...(safeDigest(source.classifiedTargetSetDigest) ? { classified_target_set_digest: safeDigest(source.classifiedTargetSetDigest) } : {}),
     active_aliases: [...new Set(aliases)].sort(compareUtf8).slice(0, 128),
     diagnosis_codes: [...new Set(codes)].sort(compareUtf8).slice(0, 64),
+    runtime_selection: runtimeSelection,
   };
 }
 
@@ -339,6 +354,8 @@ export function buildPmReadbackPack(input: PmReadbackPackInput, now = new Date()
   const vclt = input.vclt === undefined ? undefined : deriveVerifiedCapabilityLeadTime(input.vclt);
   const limitations = [
     ...(mode === "DEGRADED_EVIDENCE_READBACK" ? ["DIRECT_REPOSITORY_TRANSPORT_NOT_PROVEN"] : []),
+    ...(mcp.runtime_selection.legacyDiagnostic.classification === "LEGACY_DIAGNOSTIC" ? ["MCP_LEGACY_DIAGNOSTIC_NOT_FORMAL"] : []),
+    ...(mcp.runtime_selection.formal.classification !== "FORMAL_DESKTOP_PLUGIN" ? ["MCP_FORMAL_RUNTIME_NOT_PROVEN"] : []),
     ...(freshnessValue.state !== "FRESH" ? ["EVIDENCE_FRESHNESS_NOT_CURRENT"] : []),
     ...(source.truncated ? ["SOURCE_EVIDENCE_BOUNDED_OR_REDACTED"] : []),
     ...(vclt && vclt.totalMs === null ? ["VCLT_TOTAL_UNAVAILABLE"] : []),

@@ -1,12 +1,19 @@
 import { createHash, createSecretKey, generateKeyPairSync, randomUUID, sign as signBytes } from "node:crypto";
 import { SignJWT } from "jose";
 import { describe, expect, it } from "vitest";
-import { canonicalEngineeringWorkStatusObservationBytes, canonicalEngineeringWorkStatusObservationBytesWithLegacyRealitySlots, canonicalGoalVersionBytes, engineeringIntentDigest, type GoalContractPayload } from "@planloop/shared-contracts";
+import { canonicalEngineeringWorkStatusObservationBytes, canonicalEngineeringWorkStatusObservationV2Bytes, canonicalGoalVersionBytes, engineeringIntentDigest, type GoalContractPayload, type EngineeringWorkStatusObservationV2ProofPayload } from "@planloop/shared-contracts";
 import { buildCloudApp } from "../src/app.js";
 import { InMemoryDeviceStore } from "../src/deviceService.js";
 import { InMemoryAuthoritySnapshotStore } from "../src/authoritySnapshotService.js";
 import { InMemoryProviderCandidateStore, type ProviderCandidate } from "../src/providerBinding.js";
 import { createEngineeringIntent } from "../src/engineeringIntentService.js";
+import {
+  InMemoryControlPlaneStore,
+  bindRepository,
+  createControlSession,
+  issueReadonlyCapability,
+  setActiveGoal,
+} from "../src/controlPlaneService.js";
 
 const organizationId = "11111111-1111-4111-8111-111111111111";
 const workspaceId = "22222222-2222-4222-8222-222222222222";
@@ -83,23 +90,13 @@ function observationProof(input: {
   currentHead: string;
   currentStatusDigest: string;
   issuedAt?: string;
-  observationId?: string;
-  observationObservedAt?: string;
-  observationCoherence?: "COHERENT" | "PARTIAL" | "NOT_PROVEN";
-  worktreeIdentityDigest?: string;
-  filesystemDeviceId?: string;
-  filesystemInode?: string;
-  legacyRealitySlots?: boolean;
 }) {
   const { privateKey, publicKey } = generateKeyPairSync("ed25519");
   const requestId = `observation-${randomUUID()}`;
   const nonce = `nonce-${randomUUID()}`;
   const issuedAt = input.issuedAt ?? new Date().toISOString();
   const payload = { ...input, requestId, nonce, issuedAt };
-  const signatureBytes = input.legacyRealitySlots
-    ? canonicalEngineeringWorkStatusObservationBytesWithLegacyRealitySlots(payload)
-    : canonicalEngineeringWorkStatusObservationBytes(payload);
-  const signature = signBytes(null, Buffer.from(signatureBytes), privateKey).toString("base64url");
+  const signature = signBytes(null, Buffer.from(canonicalEngineeringWorkStatusObservationBytes(payload)), privateKey).toString("base64url");
   return {
     device: {
       id: input.deviceId,
@@ -114,7 +111,87 @@ function observationProof(input: {
   };
 }
 
+function observationProofV2(input: Omit<EngineeringWorkStatusObservationV2ProofPayload, "requestId" | "nonce" | "issuedAt" | "proofVersion"> & { issuedAt?: string }) {
+  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+  const requestId = `observation-${randomUUID()}`;
+  const nonce = `nonce-${randomUUID()}`;
+  const issuedAt = input.issuedAt ?? new Date().toISOString();
+  const payload: EngineeringWorkStatusObservationV2ProofPayload = { ...input, proofVersion: "V2", requestId, nonce, issuedAt };
+  const signature = signBytes(null, Buffer.from(canonicalEngineeringWorkStatusObservationV2Bytes(payload)), privateKey).toString("base64url");
+  return {
+    device: {
+      id: input.deviceId,
+      organizationId: input.organizationId,
+      workspaceId: input.workspaceId,
+      publicKeyPem: publicKey.export({ type: "spki", format: "pem" }).toString(),
+      status: "ACTIVE" as const,
+      membershipId: null,
+      lastHeartbeatAt: null,
+    },
+    query: {
+      ...payload,
+      proofVersion: "V2" as const,
+      observationRequestId: requestId,
+      observationNonce: nonce,
+      observationIssuedAt: issuedAt,
+      observationDeviceKeySignature: signature,
+      worktreePathDigest: payload.worktreeIdentity.pathDigest as string,
+      worktreeDevice: payload.worktreeIdentity.device as string,
+      worktreeInode: payload.worktreeIdentity.inode as string,
+      worktreeLocationRevision: payload.worktreeIdentity.locationRevision as number,
+    },
+  };
+}
+
 describe("Engineering Work Status read-only API", () => {
+  it("serves the same readback through the readonly capability route used by MCP", async () => {
+    const persistenceStore = persistence();
+    const payload = draftPayload();
+    await createEngineeringIntent(persistenceStore, actorUserId, {
+      organizationId,
+      workspaceId,
+      payload,
+      payloadDigest: engineeringIntentDigest(payload as any),
+    });
+    const membershipId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const repositoryId = "99999999-9999-4999-8999-999999999999";
+    const devices = new InMemoryDeviceStore();
+    await devices.saveDevice({ id: deviceId, organizationId, workspaceId, membershipId, publicKeyPem: "pem", status: "ACTIVE", lastHeartbeatAt: null });
+    const controlPlane = new InMemoryControlPlaneStore();
+    controlPlane.addMembership(membershipId);
+    controlPlane.addRepository({ id: repositoryId, organizationId, workspaceId, logicalKey: "planloop", displayName: "PlanLoop", normalizedRemoteIdentity: null, status: "ACTIVE" });
+    controlPlane.addMembershipRepositoryAssignment(membershipId, repositoryId);
+    controlPlane.addDeviceRepositoryDeclaration(membershipId, repositoryId, workspaceId, deviceId);
+    const human = { subject: actorUserId, normalizedIssuer: provider.normalizedIssuer, organizationId, membershipId, membershipActive: true, providerBindingId: provider.id, tenantClaimValue: null, claims: {} };
+    const session = await createControlSession(human, { workspaceId, deviceId, membershipId, projectRef: "intent-work-status-1" }, controlPlane, devices);
+    await bindRepository(session.id, repositoryId, controlPlane);
+    await setActiveGoal(session.id, "intent-work-status-1", controlPlane);
+    const issued = await issueReadonlyCapability(session.id, {}, controlPlane);
+    const app = buildCloudApp({
+      providerStore: new InMemoryProviderCandidateStore([provider]),
+      deviceStore: devices,
+      engineeringIntentPrisma: persistenceStore,
+      controlPlaneStore: controlPlane,
+      resolveMembership: async () => ({ membershipActive: true, role: "workspace_member", membershipId, userId: actorUserId }),
+    });
+    const response = await app.inject({
+      method: "GET",
+      url: `/v1/control-capabilities/engineering-work-status?workspaceId=${workspaceId}&sessionId=${session.id}&intentId=intent-work-status-1&deviceId=${deviceId}`,
+      headers: { authorization: `Bearer ${issued.token}` },
+    });
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toMatchObject({
+      authority: "CLOUD_AUTHORITATIVE",
+      source: "CLOUD_CONTROL_PLANE",
+      identity: { workspaceId, sessionId: session.id, deviceId, authorityRevision: expect.any(Number) },
+      goal: { intentId: "intent-work-status-1", goalRef: "intent-work-status-1" },
+      repository: { repositoryId },
+      executionAuthority: false,
+      automaticContinuation: false,
+    });
+    await app.close();
+  });
+
   it("composes authoritative Intent facts and fails closed when binding facts are absent", async () => {
     const persistenceStore = persistence();
     const payload = draftPayload();
@@ -198,7 +275,7 @@ describe("Engineering Work Status read-only API", () => {
     await app.close();
   });
 
-  it("keeps the claim ceiling partial until the Goal-bound worktree identity is proven", async () => {
+  it("allows FRESH only when an exact active-device observation matches the Cloud repository binding", async () => {
     const persistenceStore = persistence();
     const payload = draftPayload();
     await createEngineeringIntent(persistenceStore, actorUserId, { organizationId, workspaceId, payload, payloadDigest: engineeringIntentDigest(payload as any) });
@@ -224,91 +301,67 @@ describe("Engineering Work Status read-only API", () => {
     const goalBindingPrisma = { $transaction: async (callback: (value: any) => unknown) => callback(tx) } as any;
     const devices = new InMemoryDeviceStore();
     const controlPlane = { getSession: async () => session } as any;
-    const proof = observationProof({ organizationId, workspaceId, sessionId, deviceId, intentId: "intent-work-status-1", currentBranch: "main", currentHead: binding.inheritedHead, currentStatusDigest: binding.inheritedStatusDigest, observationId: "c".repeat(64), observationObservedAt: new Date().toISOString(), observationCoherence: "COHERENT", worktreeIdentityDigest: "d".repeat(64) });
+    const proof = observationProof({ organizationId, workspaceId, sessionId, deviceId, intentId: "intent-work-status-1", currentBranch: "main", currentHead: binding.inheritedHead, currentStatusDigest: binding.inheritedStatusDigest });
     await devices.saveDevice({ ...proof.device, membershipId: session.membershipId });
     const app = buildCloudApp({ providerStore: new InMemoryProviderCandidateStore([provider]), deviceStore: devices, engineeringIntentPrisma: persistenceStore, goalBindingPrisma, controlPlaneStore: controlPlane, authoritySnapshotStore: new InMemoryAuthoritySnapshotStore(controlPlane, devices), resolveMembership: async () => ({ membershipActive: true, role: "workspace_owner", membershipId: session.membershipId, userId: actorUserId }) });
-    const query = new URLSearchParams({ workspaceId, sessionId, intentId: "intent-work-status-1", deviceId, currentBranch: proof.query.currentBranch, currentHead: proof.query.currentHead, currentStatusDigest: proof.query.currentStatusDigest, observationRequestId: proof.query.observationRequestId, observationNonce: proof.query.observationNonce, observationIssuedAt: proof.query.observationIssuedAt, observationDeviceKeySignature: proof.query.observationDeviceKeySignature, observationId: proof.query.observationId!, observationObservedAt: proof.query.observationObservedAt!, observationCoherence: proof.query.observationCoherence!, worktreeIdentityDigest: proof.query.worktreeIdentityDigest! }).toString();
+    const query = new URLSearchParams({ workspaceId, sessionId, intentId: "intent-work-status-1", deviceId, currentBranch: proof.query.currentBranch, currentHead: proof.query.currentHead, currentStatusDigest: proof.query.currentStatusDigest, observationRequestId: proof.query.observationRequestId, observationNonce: proof.query.observationNonce, observationIssuedAt: proof.query.observationIssuedAt, observationDeviceKeySignature: proof.query.observationDeviceKeySignature }).toString();
     const response = await app.inject({ method: "GET", url: `/v1/engineering-work-status?${query}`, headers: { authorization: `Bearer ${await token()}` } });
     expect(response.statusCode).toBe(200);
-    expect(response.json()).toMatchObject({ freshness: "FRESH", localObservationAttestation: { status: "ATTESTED" }, repositoryReality: { observationId: proof.query.observationId, observationSource: "DESKTOP_ATTESTED_OBSERVATION", observationCoherence: "PARTIAL", worktreeIdentity: "PROVEN", goalWorktreeBinding: "NOT_PROVEN", localVsTrackingRef: "NOT_PROVEN", localVsLiveRemote: "NOT_PROVEN" }, evidenceCeiling: { level: "PARTIAL_REPO_EVIDENCE" }, executionAuthority: false, automaticContinuation: false });
+    expect(response.json()).toMatchObject({ freshness: "FRESH", localObservationAttestation: { status: "ATTESTED" }, evidenceCeiling: { level: "FRESH_REPO_EVIDENCE" }, executionAuthority: false, automaticContinuation: false });
     expect(response.json().provenance).toEqual(expect.arrayContaining([expect.objectContaining({ field: "repository.binding", source: "CLOUD_CONTROL_PLANE" }), expect.objectContaining({ field: "repository.currentHead", source: "DESKTOP_ATTESTED_OBSERVATION" })]));
-    const tampered = new URLSearchParams(query);
-    tampered.set("observationId", "e".repeat(64));
-    const tamperedResponse = await app.inject({ method: "GET", url: `/v1/engineering-work-status?${tampered.toString()}`, headers: { authorization: `Bearer ${await token()}` } });
-    expect(tamperedResponse.statusCode).toBe(401);
-    expect(tamperedResponse.json()).toEqual({ error: "INVALID_DEVICE_PROOF" });
-    const tamperedDevice = new URLSearchParams(query);
-    tamperedDevice.set("filesystemDeviceId", "disk-2");
-    const tamperedDeviceResponse = await app.inject({ method: "GET", url: `/v1/engineering-work-status?${tamperedDevice.toString()}`, headers: { authorization: `Bearer ${await token()}` } });
-    expect(tamperedDeviceResponse.statusCode).toBe(401);
-    expect(tamperedDeviceResponse.json()).toEqual({ error: "INVALID_DEVICE_PROOF" });
     await app.close();
   });
 
-  it("proves the Goal worktree only for the current attested repository-location revision", async () => {
+  it("accepts a coherent explicitly discriminated V2 worktree observation", async () => {
     const persistenceStore = persistence();
     const payload = draftPayload();
     await createEngineeringIntent(persistenceStore, actorUserId, { organizationId, workspaceId, payload, payloadDigest: engineeringIntentDigest(payload as any) });
-    const goalId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
-    const goalVersionId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
-    const bindingId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
-    const repositoryId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
-    const providerThreadBindingId = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
-    const locationId = "ffffffff-ffff-4fff-8fff-ffffffffffff";
+    const goalId = "66666666-6666-4666-8666-666666666666";
+    const goalVersionId = "77777777-7777-4777-8777-777777777777";
+    const bindingId = "88888888-8888-4888-8888-888888888888";
+    const repositoryId = "99999999-9999-4999-8999-999999999999";
     const goalPayload: GoalContractPayload = { objective: "work-status", acceptanceCriteria: [], constraints: [], nonGoals: [], stopConditions: [], verificationPolicy: {} };
     const goalContractDigest = createHash("sha256").update(canonicalGoalVersionBytes(goalPayload, 1)).digest("hex");
-    const locationObservedAt = new Date(Date.now() - 1_000);
-    const pathDigest = "d".repeat(64);
-    const binding = { id: bindingId, organizationId, workspaceId, sessionId, goalId, goalVersionId, goalVersion: 1, legacyActiveGoalRef: "provider-goal-current", repositoryId, canonicalRemoteIdentity: "https://github.com/example/planloop.git", branch: "main", inheritedHead: "a".repeat(40), inheritedStatusDigest: "b".repeat(64), authorityRevision: 1, boundAt: new Date("2026-09-10T00:00:00.000Z") };
-    const session = { id: sessionId, organizationId, workspaceId, deviceId, membershipId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", repositoryId, activeGoalRef: "provider-goal-current", currentGoalRepoBindingId: bindingId, currentGoalRepoBindingOrganizationId: organizationId, currentGoalRepoBindingWorkspaceId: workspaceId, authorityRevision: 1, status: "ACTIVE", createdByUserId: actorUserId, closedAt: null, projectRef: "intent-work-status-1", currentGoalRepoBinding: binding };
-    const providerThread = { id: providerThreadBindingId, organizationId, workspaceId, goalId, providerGoalId: "provider-goal-current", providerThreadId: "provider-thread-current", reusable: true, terminalDisposition: null, terminalAt: null };
-    const attestation = { id: "11111111-1111-4111-8111-111111111111", providerThreadBindingId, organizationId, workspaceId, goalId, goalRepoBindingId: bindingId, repositoryId, sessionId, providerGoalId: providerThread.providerGoalId, providerThreadId: providerThread.providerThreadId, observedState: "ACTIVE", observedAt: locationObservedAt, expiresAt: new Date(Date.now() + 60_000), objective: "current work", deviceRepositoryLocationId: locationId, deviceRepositoryLocationRevision: 1, deviceRepositoryPathDigest: pathDigest, deviceRepositoryObservedAt: locationObservedAt };
-    const location: any = { id: locationId, organizationId, workspaceId, membershipId: session.membershipId, deviceId, repositoryId, canonicalRepoPathHash: pathDigest, locationRevision: 1, observedAt: locationObservedAt };
+    const binding = { id: bindingId, organizationId, workspaceId, sessionId, goalId, goalVersionId, goalVersion: 1, legacyActiveGoalRef: "provider-goal", repositoryId, canonicalRemoteIdentity: "https://github.com/example/planloop.git", branch: "main", inheritedHead: "a".repeat(40), inheritedStatusDigest: "b".repeat(64), authorityRevision: 1, boundAt: new Date("2026-09-10T00:00:00.000Z") };
+    const session = { id: sessionId, organizationId, workspaceId, deviceId, membershipId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", repositoryId, activeGoalRef: "provider-goal", currentGoalRepoBindingId: bindingId, currentGoalRepoBindingOrganizationId: organizationId, currentGoalRepoBindingWorkspaceId: workspaceId, authorityRevision: 1, status: "ACTIVE", createdByUserId: actorUserId, closedAt: null, projectRef: "intent-work-status-1", currentGoalRepoBinding: binding };
     const tx = {
       controlSession: { findUnique: async () => session },
       organization: { findUnique: async () => ({ id: organizationId, active: true }) },
       workspace: { findUnique: async () => ({ id: workspaceId, organizationId, active: true }) },
       logicalRepository: { findUnique: async () => ({ id: repositoryId, organizationId, workspaceId, status: "ACTIVE", normalizedRemoteIdentity: binding.canonicalRemoteIdentity, defaultBranch: "main" }) },
-      goal: { findUnique: async () => ({ id: goalId, organizationId, workspaceId, codexGoalId: binding.legacyActiveGoalRef, status: "ACTIVE", runtimeDisposition: null }) },
+      goal: { findUnique: async () => ({ id: goalId, organizationId, workspaceId, codexGoalId: "provider-goal", status: "ACTIVE", runtimeDisposition: null }) },
       goalVersion: { findUnique: async () => ({ id: goalVersionId, organizationId, workspaceId, goalId, version: 1, status: "ACTIVE", contractPayload: goalPayload, contractDigest: goalContractDigest, contractSchemaVersion: 1 }) },
       goalLifecycleDisposition: { findUnique: async () => null },
       membership: { findUnique: async () => ({ id: session.membershipId, workspaceId, status: "ACTIVE", role: "workspace_owner" }) },
       device: { findUnique: async () => ({ id: deviceId, organizationId, workspaceId, membershipId: session.membershipId, status: "ACTIVE" }) },
-      providerThreadBinding: { findFirst: async () => providerThread },
-      providerGoalBindingAttestation: { findFirst: async () => attestation },
-      deviceRepositoryLocation: { findUnique: async () => location },
     };
     const goalBindingPrisma = { $transaction: async (callback: (value: any) => unknown) => callback(tx) } as any;
     const devices = new InMemoryDeviceStore();
-    const controlPlane = { getSession: async () => session, getRepository: async () => ({ id: repositoryId, organizationId, workspaceId, status: "ACTIVE", normalizedRemoteIdentity: binding.canonicalRemoteIdentity, defaultBranch: "main" }) } as any;
-    const proof = observationProof({ organizationId, workspaceId, sessionId, deviceId, intentId: "intent-work-status-1", currentBranch: "main", currentHead: binding.inheritedHead, currentStatusDigest: binding.inheritedStatusDigest, observationId: "1".repeat(64), observationObservedAt: new Date().toISOString(), observationCoherence: "COHERENT", worktreeIdentityDigest: pathDigest, filesystemDeviceId: "disk-1", filesystemInode: "inode-1" });
+    const controlPlane = { getSession: async () => session } as any;
+    const worktreePathDigest = "c".repeat(64);
+    const proof = observationProofV2({ organizationId, workspaceId, sessionId, deviceId, intentId: "intent-work-status-1", repositoryId, goalId, goalVersionId, goalRepoBindingId: bindingId, currentBranch: "main", currentHead: binding.inheritedHead, currentStatusDigest: binding.inheritedStatusDigest, worktreeIdentity: { pathDigest: worktreePathDigest, device: "42", inode: "9001", locationRevision: 7 } });
     await devices.saveDevice({ ...proof.device, membershipId: session.membershipId });
     const app = buildCloudApp({ providerStore: new InMemoryProviderCandidateStore([provider]), deviceStore: devices, engineeringIntentPrisma: persistenceStore, goalBindingPrisma, controlPlaneStore: controlPlane, authoritySnapshotStore: new InMemoryAuthoritySnapshotStore(controlPlane, devices), resolveMembership: async () => ({ membershipActive: true, role: "workspace_owner", membershipId: session.membershipId, userId: actorUserId }) });
-    const query = new URLSearchParams({ workspaceId, sessionId, intentId: "intent-work-status-1", deviceId, currentBranch: proof.query.currentBranch, currentHead: proof.query.currentHead, currentStatusDigest: proof.query.currentStatusDigest, observationRequestId: proof.query.observationRequestId, observationNonce: proof.query.observationNonce, observationIssuedAt: proof.query.observationIssuedAt, observationDeviceKeySignature: proof.query.observationDeviceKeySignature, observationId: proof.query.observationId!, observationObservedAt: proof.query.observationObservedAt!, observationCoherence: proof.query.observationCoherence!, worktreeIdentityDigest: proof.query.worktreeIdentityDigest!, filesystemDeviceId: proof.query.filesystemDeviceId!, filesystemInode: proof.query.filesystemInode! }).toString();
-    const exact = await app.inject({ method: "GET", url: `/v1/engineering-work-status?${query}`, headers: { authorization: `Bearer ${await token()}` } });
-    expect(exact.statusCode).toBe(200);
-    expect(exact.json()).toMatchObject({ providerThread: { executionState: "ACTIVE_ATTESTED" }, repositoryReality: { observationCoherence: "COHERENT", worktreeIdentity: "PROVEN", goalWorktreeBinding: "PROVEN" }, evidenceCeiling: { level: "FRESH_REPO_EVIDENCE" }, executionAuthority: false, automaticContinuation: false });
+    const query = new URLSearchParams({ workspaceId, sessionId, intentId: "intent-work-status-1", deviceId, proofVersion: "V2", repositoryId, goalId, goalVersionId, goalRepoBindingId: bindingId, currentBranch: proof.query.currentBranch as string, currentHead: proof.query.currentHead as string, currentStatusDigest: proof.query.currentStatusDigest as string, worktreePathDigest, worktreeDevice: "42", worktreeInode: "9001", worktreeLocationRevision: "7", observationRequestId: proof.query.observationRequestId, observationNonce: proof.query.observationNonce, observationIssuedAt: proof.query.observationIssuedAt, observationDeviceKeySignature: proof.query.observationDeviceKeySignature }).toString();
+    const response = await app.inject({ method: "GET", url: `/v1/engineering-work-status?${query}`, headers: { authorization: `Bearer ${await token()}` } });
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toMatchObject({ freshness: "FRESH", localObservationAttestation: { status: "ATTESTED", proofVersion: "V2" }, localObservation: { worktreeIdentity: "PROVEN", goalWorktreeBinding: "PROVEN" }, executionAuthority: false, automaticContinuation: false });
+    await app.close();
+  });
 
-    // A path-only registry update invalidates the older provider attestation;
-    // the same signed local observation must not project the stale path.
-    location.canonicalRepoPathHash = "e".repeat(64);
-    const staleProof = observationProof({ organizationId, workspaceId, sessionId, deviceId, intentId: "intent-work-status-1", currentBranch: "main", currentHead: binding.inheritedHead, currentStatusDigest: binding.inheritedStatusDigest, observationId: "2".repeat(64), observationObservedAt: new Date().toISOString(), observationCoherence: "COHERENT", worktreeIdentityDigest: pathDigest, filesystemDeviceId: "disk-1", filesystemInode: "inode-1" });
-    await devices.saveDevice({ ...staleProof.device, membershipId: session.membershipId });
-    const staleQuery = new URLSearchParams({ workspaceId, sessionId, intentId: "intent-work-status-1", deviceId, currentBranch: staleProof.query.currentBranch, currentHead: staleProof.query.currentHead, currentStatusDigest: staleProof.query.currentStatusDigest, observationRequestId: staleProof.query.observationRequestId, observationNonce: staleProof.query.observationNonce, observationIssuedAt: staleProof.query.observationIssuedAt, observationDeviceKeySignature: staleProof.query.observationDeviceKeySignature, observationId: staleProof.query.observationId!, observationObservedAt: staleProof.query.observationObservedAt!, observationCoherence: staleProof.query.observationCoherence!, worktreeIdentityDigest: staleProof.query.worktreeIdentityDigest!, filesystemDeviceId: staleProof.query.filesystemDeviceId!, filesystemInode: staleProof.query.filesystemInode! }).toString();
-    const stale = await app.inject({ method: "GET", url: `/v1/engineering-work-status?${staleQuery}`, headers: { authorization: `Bearer ${await token()}` } });
-    expect(stale.statusCode).toBe(200);
-    expect(stale.json()).toMatchObject({ providerThread: { executionState: "BOUND_NOT_PROVEN" }, repositoryReality: { goalWorktreeBinding: "NOT_PROVEN" }, localObservation: { goalWorktreeBinding: "NOT_PROVEN" }, evidenceCeiling: { level: "PARTIAL_REPO_EVIDENCE" }, executionAuthority: false, automaticContinuation: false });
-
-    // A subsequent revision advance remains fail-closed even if the path
-    // digest is corrected back to the old value.
-    location.locationRevision = 2;
-    location.canonicalRepoPathHash = pathDigest;
-    const staleRevisionProof = observationProof({ organizationId, workspaceId, sessionId, deviceId, intentId: "intent-work-status-1", currentBranch: "main", currentHead: binding.inheritedHead, currentStatusDigest: binding.inheritedStatusDigest, observationId: "3".repeat(64), observationObservedAt: new Date().toISOString(), observationCoherence: "COHERENT", worktreeIdentityDigest: pathDigest, filesystemDeviceId: "disk-1", filesystemInode: "inode-1" });
-    await devices.saveDevice({ ...staleRevisionProof.device, membershipId: session.membershipId });
-    const staleRevisionQuery = new URLSearchParams({ workspaceId, sessionId, intentId: "intent-work-status-1", deviceId, currentBranch: staleRevisionProof.query.currentBranch, currentHead: staleRevisionProof.query.currentHead, currentStatusDigest: staleRevisionProof.query.currentStatusDigest, observationRequestId: staleRevisionProof.query.observationRequestId, observationNonce: staleRevisionProof.query.observationNonce, observationIssuedAt: staleRevisionProof.query.observationIssuedAt, observationDeviceKeySignature: staleRevisionProof.query.observationDeviceKeySignature, observationId: staleRevisionProof.query.observationId!, observationObservedAt: staleRevisionProof.query.observationObservedAt!, observationCoherence: staleRevisionProof.query.observationCoherence!, worktreeIdentityDigest: staleRevisionProof.query.worktreeIdentityDigest!, filesystemDeviceId: staleRevisionProof.query.filesystemDeviceId!, filesystemInode: staleRevisionProof.query.filesystemInode! }).toString();
-    const staleRevision = await app.inject({ method: "GET", url: `/v1/engineering-work-status?${staleRevisionQuery}`, headers: { authorization: `Bearer ${await token()}` } });
-    expect(staleRevision.statusCode).toBe(200);
-    expect(staleRevision.json()).toMatchObject({ providerThread: { executionState: "BOUND_NOT_PROVEN" }, repositoryReality: { goalWorktreeBinding: "NOT_PROVEN" }, executionAuthority: false, automaticContinuation: false });
+  it("does not let V1 or unsigned worktree metadata satisfy a worktree proof", async () => {
+    const persistenceStore = persistence();
+    const payload = draftPayload();
+    await createEngineeringIntent(persistenceStore, actorUserId, { organizationId, workspaceId, payload, payloadDigest: engineeringIntentDigest(payload as any) });
+    const devices = new InMemoryDeviceStore();
+    const controlPlane = { getSession: async () => ({ id: sessionId, organizationId, workspaceId, deviceId, membershipId: null, projectRef: "intent-work-status-1", repositoryId: null, activeGoalRef: null, authorityRevision: 1, status: "ACTIVE", createdByUserId: actorUserId, closedAt: null }), getRepository: async () => null } as any;
+    const proof = observationProof({ organizationId, workspaceId, sessionId, deviceId, intentId: "intent-work-status-1", currentBranch: "main", currentHead: "a".repeat(40), currentStatusDigest: "b".repeat(64) });
+    await devices.saveDevice(proof.device);
+    const app = buildCloudApp({ providerStore: new InMemoryProviderCandidateStore([provider]), deviceStore: devices, engineeringIntentPrisma: persistenceStore, controlPlaneStore: controlPlane, authoritySnapshotStore: new InMemoryAuthoritySnapshotStore(controlPlane, devices), resolveMembership: async () => ({ membershipActive: true, role: "workspace_member", membershipId: null, userId: actorUserId }) });
+    const query = new URLSearchParams({ workspaceId, sessionId, intentId: "intent-work-status-1", deviceId, currentBranch: proof.query.currentBranch, currentHead: proof.query.currentHead, currentStatusDigest: proof.query.currentStatusDigest, worktreePathDigest: "c".repeat(64), worktreeDevice: "42", worktreeInode: "9001", worktreeLocationRevision: "7", observationRequestId: proof.query.observationRequestId, observationNonce: proof.query.observationNonce, observationIssuedAt: proof.query.observationIssuedAt, observationDeviceKeySignature: proof.query.observationDeviceKeySignature }).toString();
+    const response = await app.inject({ method: "GET", url: `/v1/engineering-work-status?${query}`, headers: { authorization: `Bearer ${await token()}` } });
+    expect(response.statusCode).toBe(401);
+    expect(response.json()).toEqual({ error: "INVALID_DEVICE_PROOF" });
     await app.close();
   });
 
@@ -354,65 +407,6 @@ describe("Engineering Work Status read-only API", () => {
     const response = await app.inject({ method: "GET", url: `/v1/engineering-work-status?${query}`, headers: { authorization: `Bearer ${await token()}` } });
     expect(response.statusCode).toBe(401);
     expect(response.json()).toEqual({ error: "STALE_DEVICE_PROOF" });
-    await app.close();
-  });
-
-  it("requires the physical filesystem identity pair and ignores unsigned facts", async () => {
-    const persistenceStore = persistence();
-    const payload = draftPayload();
-    await createEngineeringIntent(persistenceStore, actorUserId, { organizationId, workspaceId, payload, payloadDigest: engineeringIntentDigest(payload as any) });
-    const controlPlane = { getSession: async () => ({ id: sessionId, organizationId, workspaceId, deviceId, membershipId: null, projectRef: "intent-work-status-1", repositoryId: null, activeGoalRef: null, authorityRevision: 1, status: "ACTIVE", createdByUserId: actorUserId, closedAt: null }) } as any;
-    const app = buildCloudApp({
-      providerStore: new InMemoryProviderCandidateStore([provider]),
-      deviceStore: new InMemoryDeviceStore(),
-      engineeringIntentPrisma: persistenceStore,
-      controlPlaneStore: controlPlane,
-      resolveMembership: async () => ({ membershipActive: true, role: "workspace_member", membershipId: null, userId: actorUserId }),
-    });
-    const unsigned = await app.inject({ method: "GET", url: `/v1/engineering-work-status?workspaceId=${workspaceId}&sessionId=${sessionId}&intentId=intent-work-status-1&deviceId=${deviceId}&filesystemDeviceId=disk-1&filesystemInode=inode-1`, headers: { authorization: `Bearer ${await token()}` } });
-    expect(unsigned.statusCode).toBe(200);
-    expect(unsigned.json()).toMatchObject({ localObservationAttestation: { status: "NOT_PROVEN" }, repositoryReality: { worktreeIdentity: "NOT_PROVEN", goalWorktreeBinding: "NOT_PROVEN" }, localObservation: { filesystemDeviceId: null, filesystemInode: null } });
-
-    const partial = await app.inject({ method: "GET", url: `/v1/engineering-work-status?workspaceId=${workspaceId}&sessionId=${sessionId}&intentId=intent-work-status-1&deviceId=${deviceId}&filesystemDeviceId=disk-1`, headers: { authorization: `Bearer ${await token()}` } });
-    expect(partial.statusCode).toBe(401);
-    expect(partial.json()).toEqual({ error: "INVALID_DEVICE_PROOF" });
-    await app.close();
-  });
-
-  it("accepts the deployed V1 four-null legacy signature layout", async () => {
-    const persistenceStore = persistence();
-    const payload = draftPayload();
-    await createEngineeringIntent(persistenceStore, actorUserId, { organizationId, workspaceId, payload, payloadDigest: engineeringIntentDigest(payload as any) });
-    const devices = new InMemoryDeviceStore();
-    const controlPlane = { getSession: async () => ({ id: sessionId, organizationId, workspaceId, deviceId, membershipId: null, projectRef: "intent-work-status-1", repositoryId: null, activeGoalRef: null, authorityRevision: 1, status: "ACTIVE", createdByUserId: actorUserId, closedAt: null }) } as any;
-    const proof = observationProof({ organizationId, workspaceId, sessionId, deviceId, intentId: "intent-work-status-1", currentBranch: "main", currentHead: "a".repeat(40), currentStatusDigest: "b".repeat(64), legacyRealitySlots: true });
-    await devices.saveDevice(proof.device);
-    const app = buildCloudApp({ providerStore: new InMemoryProviderCandidateStore([provider]), deviceStore: devices, engineeringIntentPrisma: persistenceStore, controlPlaneStore: controlPlane, authoritySnapshotStore: new InMemoryAuthoritySnapshotStore(controlPlane, devices), resolveMembership: async () => ({ membershipActive: true, role: "workspace_member", membershipId: null, userId: actorUserId }) });
-    const query = new URLSearchParams({ workspaceId, sessionId, intentId: "intent-work-status-1", deviceId, currentBranch: proof.query.currentBranch, currentHead: proof.query.currentHead, currentStatusDigest: proof.query.currentStatusDigest, observationRequestId: proof.query.observationRequestId, observationNonce: proof.query.observationNonce, observationIssuedAt: proof.query.observationIssuedAt, observationDeviceKeySignature: proof.query.observationDeviceKeySignature });
-    const response = await app.inject({ method: "GET", url: `/v1/engineering-work-status?${query.toString()}`, headers: { authorization: `Bearer ${await token()}` } });
-    expect(response.statusCode).toBe(200);
-    expect(response.json()).toMatchObject({ localObservationAttestation: { status: "ATTESTED" }, repositoryReality: { worktreeIdentity: "NOT_PROVEN" } });
-    await app.close();
-  });
-
-  it("attests both physical identity fields and rejects tampering", async () => {
-    const persistenceStore = persistence();
-    const payload = draftPayload();
-    await createEngineeringIntent(persistenceStore, actorUserId, { organizationId, workspaceId, payload, payloadDigest: engineeringIntentDigest(payload as any) });
-    const devices = new InMemoryDeviceStore();
-    const controlPlane = { getSession: async () => ({ id: sessionId, organizationId, workspaceId, deviceId, membershipId: null, projectRef: "intent-work-status-1", repositoryId: null, activeGoalRef: null, authorityRevision: 1, status: "ACTIVE", createdByUserId: actorUserId, closedAt: null }) } as any;
-    const proof = observationProof({ organizationId, workspaceId, sessionId, deviceId, intentId: "intent-work-status-1", currentBranch: "main", currentHead: "a".repeat(40), currentStatusDigest: "b".repeat(64), worktreeIdentityDigest: "c".repeat(64), filesystemDeviceId: "disk-1", filesystemInode: "inode-1" });
-    await devices.saveDevice(proof.device);
-    const app = buildCloudApp({ providerStore: new InMemoryProviderCandidateStore([provider]), deviceStore: devices, engineeringIntentPrisma: persistenceStore, controlPlaneStore: controlPlane, authoritySnapshotStore: new InMemoryAuthoritySnapshotStore(controlPlane, devices), resolveMembership: async () => ({ membershipActive: true, role: "workspace_member", membershipId: null, userId: actorUserId }) });
-    const query = new URLSearchParams({ workspaceId, sessionId, intentId: "intent-work-status-1", deviceId, currentBranch: proof.query.currentBranch, currentHead: proof.query.currentHead, currentStatusDigest: proof.query.currentStatusDigest, observationRequestId: proof.query.observationRequestId, observationNonce: proof.query.observationNonce, observationIssuedAt: proof.query.observationIssuedAt, observationDeviceKeySignature: proof.query.observationDeviceKeySignature, worktreeIdentityDigest: proof.query.worktreeIdentityDigest!, filesystemDeviceId: proof.query.filesystemDeviceId!, filesystemInode: proof.query.filesystemInode! });
-    const response = await app.inject({ method: "GET", url: `/v1/engineering-work-status?${query.toString()}`, headers: { authorization: `Bearer ${await token()}` } });
-    expect(response.statusCode).toBe(200);
-    expect(response.json()).toMatchObject({ localObservationAttestation: { status: "ATTESTED" }, repositoryReality: { worktreeIdentity: "PROVEN" }, localObservation: { filesystemDeviceId: "disk-1", filesystemInode: "inode-1" }, executionAuthority: false, automaticContinuation: false });
-    const tampered = new URLSearchParams(query);
-    tampered.set("filesystemInode", "inode-2");
-    const tamperedResponse = await app.inject({ method: "GET", url: `/v1/engineering-work-status?${tampered.toString()}`, headers: { authorization: `Bearer ${await token()}` } });
-    expect(tamperedResponse.statusCode).toBe(401);
-    expect(tamperedResponse.json()).toEqual({ error: "INVALID_DEVICE_PROOF" });
     await app.close();
   });
 

@@ -259,10 +259,14 @@ describe("membership/device enrollment authority", () => {
     addChallenge(store, request);
     const pending = await requestDeviceEnrollment(human, request, store, now);
     await approveEnrollmentRequest(human, { requestId: pending.request.id, organizationId: request.organizationId, workspaceId: request.workspaceId, now }, store, now);
+    await store.registerEndpointAtomically({ deviceId: request.deviceId, organizationId: request.organizationId, workspaceId: request.workspaceId, endpointIdentity: "endpoint_identity_heartbeat_test" });
     const heartbeat = { deviceId: request.deviceId, organizationId: request.organizationId, issuedAt, nonce: "heartbeat-1", status: "ONLINE" as const, runtimeVersion: "1.0.0", deviceKeySignature: sign(null, Buffer.from(canonicalHeartbeatBytes({ organizationId: request.organizationId, deviceId: request.deviceId, issuedAt, nonce: "heartbeat-1", status: "ONLINE", runtimeVersion: "1.0.0" })), privateKey).toString("base64url") };
     expect((await recordHeartbeat(heartbeat, store, now)).deviceId).toBe(request.deviceId);
     await expect(recordHeartbeat(heartbeat, store, now)).rejects.toMatchObject({ code: "HEARTBEAT_REPLAY" });
-    await store.revokeDeviceAtomically({ deviceId: request.deviceId, organizationId: request.organizationId, workspaceId: request.workspaceId, actorUserId: human.userId, reason: "DEVICE_LOST", now });
+    const revoked = await store.revokeDeviceAtomically({ deviceId: request.deviceId, organizationId: request.organizationId, workspaceId: request.workspaceId, actorUserId: human.userId, reason: "DEVICE_LOST", now });
+    expect(revoked).toMatchObject({ endpointIdentity: "endpoint_identity_heartbeat_test", stateChanged: true });
+    const repeated = await store.revokeDeviceAtomically({ deviceId: request.deviceId, organizationId: request.organizationId, workspaceId: request.workspaceId, actorUserId: human.userId, reason: "DEVICE_LOST", now: now + 1 });
+    expect(repeated).toMatchObject({ endpointIdentity: "endpoint_identity_heartbeat_test", stateChanged: false, revokedAt: now });
     await expect(recordHeartbeat({ ...heartbeat, nonce: "heartbeat-2" }, store, now)).rejects.toMatchObject({ code: "DEVICE_NOT_ACTIVE" });
   });
 

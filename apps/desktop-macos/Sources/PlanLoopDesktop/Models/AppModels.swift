@@ -38,23 +38,24 @@ struct RepoRoot: Codable, Hashable, Identifiable, Sendable {
 }
 
 struct DesktopConfiguration: Codable {
-    /// The public origin used by the formal Desktop-managed MCP runtime.
-    ///
-    /// This is deliberately owned by the Desktop configuration contract so
-    /// launch, tunnel reachability, and persisted-config migration cannot
-    /// drift to different hostnames.
-    static let managedMCPHostname = "mcp.foodiebro.tech"
     static let managedMCPPort = 8888
+    /// Public, non-secret bootstrap values used only when a Desktop
+    /// configuration has never been created. These values identify the Cloud
+    /// surface; they do not identify an organization membership, workspace,
+    /// project, device, or session.
+    static let defaultCloudBaseURL = "https://planloop.foodiebro.tech"
+    static let defaultOrganizationSlug = "foodiebro"
 
-    /// Values written by the retired temporary Desktop lane.  They are kept
-    /// only as migration markers; new configuration must never emit them.
-    static let legacyTemporaryMCPHostname = "planloop-tunnel.foodiebro.tech"
-    static let legacyTemporaryMCPPort = 8788
+    static func cleanInstallBootstrap() -> Self {
+        Self(
+            cloudBaseURL: defaultCloudBaseURL,
+            organizationSlug: defaultOrganizationSlug,
+        )
+    }
 
     var roots: [RepoRoot] = []
-    var tunnelHostname: String = DesktopConfiguration.managedMCPHostname
+    var tunnelHostname: String = "mcp.foodiebro.tech"
     var localPort: Int = DesktopConfiguration.managedMCPPort
-    var cloudflareAccessExpected: Bool = true
     var cloudBaseURL: String = ""
     var organizationSlug: String = ""
     var organizationId: String = ""
@@ -63,12 +64,14 @@ struct DesktopConfiguration: Codable {
     var projectRef: String = ""
     var enrolledDeviceId: String = ""
     var activeSessionId: String = ""
+    /// Public Google OAuth client id used only to start Desktop-side account
+    /// linking. Google access/refresh tokens never enter this configuration.
+    var googleOAuthClientId: String = ""
 
     init(
         roots: [RepoRoot] = [],
-        tunnelHostname: String = DesktopConfiguration.managedMCPHostname,
+        tunnelHostname: String = "mcp.foodiebro.tech",
         localPort: Int = DesktopConfiguration.managedMCPPort,
-        cloudflareAccessExpected: Bool = true,
         cloudBaseURL: String = "",
         organizationSlug: String = "",
         organizationId: String = "",
@@ -77,11 +80,11 @@ struct DesktopConfiguration: Codable {
         projectRef: String = "",
         enrolledDeviceId: String = "",
         activeSessionId: String = "",
+        googleOAuthClientId: String = "",
     ) {
         self.roots = roots
         self.tunnelHostname = tunnelHostname
         self.localPort = localPort
-        self.cloudflareAccessExpected = cloudflareAccessExpected
         self.cloudBaseURL = cloudBaseURL
         self.organizationSlug = organizationSlug
         self.organizationId = organizationId
@@ -90,13 +93,13 @@ struct DesktopConfiguration: Codable {
         self.projectRef = projectRef
         self.enrolledDeviceId = enrolledDeviceId
         self.activeSessionId = activeSessionId
+        self.googleOAuthClientId = googleOAuthClientId
     }
 
     private enum CodingKeys: String, CodingKey {
         case roots
         case tunnelHostname
         case localPort
-        case cloudflareAccessExpected
         case cloudBaseURL
         case organizationSlug
         case organizationId
@@ -105,14 +108,14 @@ struct DesktopConfiguration: Codable {
         case projectRef
         case enrolledDeviceId
         case activeSessionId
+        case googleOAuthClientId
     }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         roots = try container.decodeIfPresent([RepoRoot].self, forKey: .roots) ?? []
-        tunnelHostname = try container.decodeIfPresent(String.self, forKey: .tunnelHostname) ?? DesktopConfiguration.managedMCPHostname
+        tunnelHostname = try container.decodeIfPresent(String.self, forKey: .tunnelHostname) ?? "mcp.foodiebro.tech"
         localPort = try container.decodeIfPresent(Int.self, forKey: .localPort) ?? DesktopConfiguration.managedMCPPort
-        cloudflareAccessExpected = try container.decodeIfPresent(Bool.self, forKey: .cloudflareAccessExpected) ?? true
         cloudBaseURL = try container.decodeIfPresent(String.self, forKey: .cloudBaseURL) ?? ""
         organizationSlug = try container.decodeIfPresent(String.self, forKey: .organizationSlug) ?? ""
         organizationId = try container.decodeIfPresent(String.self, forKey: .organizationId) ?? ""
@@ -121,6 +124,7 @@ struct DesktopConfiguration: Codable {
         projectRef = try container.decodeIfPresent(String.self, forKey: .projectRef) ?? ""
         enrolledDeviceId = try container.decodeIfPresent(String.self, forKey: .enrolledDeviceId) ?? ""
         activeSessionId = try container.decodeIfPresent(String.self, forKey: .activeSessionId) ?? ""
+        googleOAuthClientId = try container.decodeIfPresent(String.self, forKey: .googleOAuthClientId) ?? ""
     }
 }
 
@@ -172,26 +176,6 @@ enum TunnelState: String {
     }
 }
 
-enum AccessState: String {
-    case notConfigured = "NOT_CONFIGURED"
-    case checking = "CHECKING"
-    case reachable = "REACHABLE_ACCESS_UNKNOWN"
-    case authenticationRequired = "AUTHENTICATION_REQUIRED"
-    case authorized = "AUTHORIZED_BY_EDGE"
-    case failed = "FAILED"
-
-    var title: String {
-        switch self {
-        case .notConfigured: return "未設定"
-        case .checking: return "檢查中"
-        case .reachable: return "已到達 Edge，授權未知"
-        case .authenticationRequired: return "需要 Cloudflare Access 授權"
-        case .authorized: return "Edge 已授權"
-        case .failed: return "檢查失敗"
-        }
-    }
-}
-
 struct RuntimeSnapshot {
     var state: RuntimeState = .notInstalled
     var liveness: Bool = false
@@ -203,9 +187,8 @@ struct RuntimeSnapshot {
 
 struct TunnelSnapshot {
     var state: TunnelState = .notConfigured
-    var accessState: AccessState = .notConfigured
     var endpoint: String = ""
-    var message: String = "尚未設定受管 Cloudflare Tunnel credential"
+    var message: String = "尚未設定 managed transport"
 }
 
 enum AuthorityBrokerState: String {

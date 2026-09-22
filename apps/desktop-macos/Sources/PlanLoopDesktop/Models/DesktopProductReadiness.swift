@@ -147,15 +147,8 @@ enum DesktopProductReadinessResolver {
         tunnel: TunnelSnapshot,
         compatibility: MCPCompatibilityState,
         onboardingReceipt: ChatGPTOnboardingReceipt?,
-        managedIngressProven: Bool = false,
     ) -> DesktopProductReadinessSnapshot {
         let state: DesktopProductReadiness
-        let localManagedRuntimeReady = runtime.state == .running &&
-            runtime.liveness &&
-            runtime.protocolReady &&
-            runtime.controlledMode &&
-            runtime.port == DesktopConfiguration.managedMCPPort
-        let tunnelStopped = tunnel.state == .notConfigured || tunnel.state == .disconnected
         if roots.isEmpty {
             state = .needsRepo
         } else if identity.state == .authenticating || identity.state == .enrolling || identity.state == .awaitingApproval ||
@@ -163,17 +156,6 @@ enum DesktopProductReadinessResolver {
             state = .starting
         } else if identity.state != .active {
             state = .needsAuthority
-        } else if localManagedRuntimeReady && !managedIngressProven && tunnelStopped {
-            // Local 8888 readiness is deliberately not public ingress
-            // readiness. Keep the user in the existing preparation state
-            // until Cloud authority proves the binding; do not send them to
-            // ChatGPT for an endpoint that cannot yet be reached.
-            state = .starting
-        } else if tunnel.accessState == .authenticationRequired {
-            // The edge is reachable. Access is asking for the connector's
-            // authorization, which is actionable product state rather than a
-            // local runtime failure.
-            state = .needsChatGPTConnection
         } else if runtime.state == .failed || runtime.state == .degraded || runtime.state == .incompatible ||
                     tunnel.state == .failed || tunnel.state == .degraded ||
                     compatibility.compatibilityStatus == .incompatible || compatibility.compatibilityStatus == .unknown {

@@ -25,17 +25,17 @@ struct MCPCompatibilityTests {
     }
 
     @Test
-    func frozenReadonlyToolSurfaceHasExactlyTheCanonicalTwentyNames() {
+    func frozenReadonlyToolSurfaceHasExactlyTheCanonicalNineteenNames() {
         let expected = [
-            "list_dir", "list_repositories", "planloop_context_get", "planloop_engineering_work_status_get", "planloop_genesis_admission_intent_prepare", "planloop_goal_state_get",
+            "list_dir", "list_repositories", "planloop_context_get", "planloop_genesis_admission_intent_prepare", "planloop_goal_state_get",
             "planloop_implementation_gap_get", "planloop_project_state_get", "planloop_review_packet_get",
             "planloop_run_get", "planloop_runs_list", "planloop_source_change_summary_get", "read_file",
             "read_files", "repo_git_snapshot_get", "resolve_repository", "review_skills_list", "review_skills_resolve",
             "review_skills_validate", "search_text",
         ]
-        #expect(MCPToolSurfaceFingerprint.frozenToolNames.count == 20)
+        #expect(MCPToolSurfaceFingerprint.frozenToolNames.count == 19)
         #expect(MCPToolSurfaceFingerprint.frozenToolNames == expected)
-        #expect(Set(MCPToolSurfaceFingerprint.frozenToolNames).count == 20)
+        #expect(Set(MCPToolSurfaceFingerprint.frozenToolNames).count == 19)
         #expect(MCPCompatibilityArtifact.frozenToolNames == expected)
     }
 

@@ -37,26 +37,6 @@ export interface PublicProviderDiscovery {
 }
 
 /**
- * The provider binding/store is the single owner of upstream OIDC metadata
- * consumed by PlanLoop Account Auth.  This is intentionally richer than the
- * public discovery projection while remaining free of credentials or tokens.
- */
-export interface AccountAuthProviderMetadata {
-  providerBindingId: string;
-  organizationId: string;
-  organizationSlug: string;
-  normalizedIssuer: string;
-  canonicalAudience: string;
-  jwksUri: string;
-  authorizationEndpoint: string;
-  tokenEndpoint: string;
-  clientId: string;
-  scopes: readonly string[];
-  pkceMethod: "S256";
-  redirectUri: string;
-}
-
-/**
  * A deliberately value-free view of the provider predicates used to bound
  * access-token validation.  This is suitable for a sanitized diagnostic sink:
  * it contains no token material, claim values, provider identifiers, or
@@ -88,14 +68,6 @@ export interface ProviderCandidateStore {
     normalizedIssuer: string;
   }): Promise<readonly HumanProviderBinding[]>;
   findPublicProviders?(organizationSlug: string): Promise<PublicProviderDiscovery | null>;
-  /**
-   * Resolves one enabled provider binding for the Cloud-owned Account Auth
-   * flow.  Implementations must fail closed when a selector is ambiguous.
-   */
-  findAccountAuthProvider?(input: {
-    organizationSlug: string;
-    providerBindingId?: string;
-  }): Promise<AccountAuthProviderMetadata | null>;
 }
 
 export type ProviderTokenPredicateDiagnosticSink = (
@@ -115,8 +87,6 @@ export interface ValidateCloudHumanAccessTokenOptions extends ValidateCloudAcces
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
   maxResponseBytes?: number;
-  /** Optional exact audience required by a caller that owns the binding view. */
-  expectedAudience?: string;
 }
 
 const MAX_DIAGNOSTIC_CANDIDATE_COUNT = 1_000;
@@ -168,6 +138,14 @@ export interface ValidatedCloudIdentity {
   organizationId: string;
   providerBindingId: string;
   tenantClaimValue: string | null;
+  /**
+   * First-party PlanLoop credentials carry the original upstream identity
+   * while presenting a Cloud-owned issuer to downstream authority APIs. These
+   * optional values keep subject-hash lookup bound to the verified upstream
+   * identity without making the upstream issuer the product auth boundary.
+   */
+  subjectHashIssuer?: string;
+  subjectHashSubject?: string;
   claims: JWTPayload;
 }
 
@@ -468,10 +446,6 @@ async function validateCloudflareGenericOidcUserInfo(
   binding: HumanProviderBinding,
   options: ValidateCloudHumanAccessTokenOptions,
 ): Promise<ValidatedCloudIdentity> {
-  if (options.expectedAudience !== undefined) {
-    const audiences = asAudiences(decodeJwt(token).aud);
-    if (!audiences.includes(options.expectedAudience)) throw new Error("access token audience mismatch");
-  }
   const issuer = new URL(binding.normalizedIssuer);
   const discoveryUrl = new URL(`${issuer.pathname}/.well-known/openid-configuration`, issuer.origin);
   const fetchImpl = options.fetchImpl ?? fetch;

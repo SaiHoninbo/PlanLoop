@@ -155,7 +155,6 @@ struct AuthorityBrokerServiceTests {
             roots: [],
             tunnelHostname: "mcp.example.com",
             localPort: DesktopConfiguration.managedMCPPort,
-            cloudflareAccessExpected: true,
             cloudBaseURL: "https://cloud.example",
             enrolledDeviceId: "device-1",
             activeSessionId: activeSessionId,
@@ -166,7 +165,10 @@ struct AuthorityBrokerServiceTests {
         let cacheDirectory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
             .resolvingSymlinksInPath()
         let parent = cacheDirectory
-            .appendingPathComponent("planloop-authority-parent-\(UUID().uuidString)", isDirectory: true)
+            // Keep the fixture well below Darwin's sockaddr_un.sun_path
+            // limit. The production socket keeps its invalidPath guard; this
+            // test must only avoid manufacturing an overlong path.
+            .appendingPathComponent("pl-\(UUID().uuidString.prefix(8))", isDirectory: true)
         try FileManager.default.createDirectory(
             at: parent,
             withIntermediateDirectories: false,

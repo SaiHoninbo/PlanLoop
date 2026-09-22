@@ -230,7 +230,7 @@ describe("Cloud HTTP contract", () => {
     await server.close();
   });
 
-  it("accepts a Cloudflare-shaped trailing-slash issuer for enrollment challenge", async () => {
+  it("accepts an Auth0-style trailing-slash issuer for enrollment challenge", async () => {
     const deviceStore = new InMemoryDeviceStore();
     const organizationId = "00000000-0000-4000-8000-000000000001";
     const workspaceId = "00000000-0000-4000-8000-000000000002";
@@ -346,6 +346,32 @@ describe("Cloud HTTP contract", () => {
     const missingAssertion = await server.inject({ method: "POST", url: "/v1/control-access/exchange", payload: { exchangeVersion: 1, endpointIdentity: "endpoint_identity_123456" } });
     expect(missingAssertion.statusCode).toBe(401);
     expect(missingAssertion.json()).toEqual({ error: "ACCESS_ASSERTION_REQUIRED" });
+    await server.close();
+  });
+
+  it("keeps the Plugin exchange on the external human-bearer boundary", async () => {
+    const server = buildCloudApp({
+      providerStore: new InMemoryProviderCandidateStore([]),
+      deviceStore: new InMemoryDeviceStore(),
+      controlPlaneStore: new InMemoryControlPlaneStore(),
+      resolveMembership: async () => ({ membershipActive: true, role: "workspace_owner" }),
+    });
+    const missingBearer = await server.inject({
+      method: "POST",
+      url: "/v1/plugin-access/exchange",
+      payload: { exchangeVersion: 1, endpointIdentity: "endpoint_identity_123456", repositoryAlias: "planloop" },
+    });
+    expect(missingBearer.statusCode).toBe(401);
+    expect(missingBearer.json()).toEqual({ error: "MISSING_BEARER_TOKEN" });
+
+    const cloudflareOnly = await server.inject({
+      method: "POST",
+      url: "/v1/plugin-access/exchange",
+      headers: { "cf-access-jwt-assertion": "header.payload.signature" },
+      payload: { exchangeVersion: 1, endpointIdentity: "endpoint_identity_123456", repositoryAlias: "planloop" },
+    });
+    expect(cloudflareOnly.statusCode).toBe(401);
+    expect(cloudflareOnly.json()).toEqual({ error: "MISSING_BEARER_TOKEN" });
     await server.close();
   });
 

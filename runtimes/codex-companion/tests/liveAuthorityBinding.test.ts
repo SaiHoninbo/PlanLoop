@@ -2,12 +2,18 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
 import {
+  AUTHENTICATED_CLOUD_MATERIAL_AUTHORIZATION_CHANNEL_KIND,
+  AUTHENTICATED_CLOUD_TRUSTED_OPERATOR_RUNTIME_CHANNEL_KIND,
   createExecutionBinding,
+  createLiveManagedCodexExecutionIngress,
   createLiveAuthorityBinding,
   FailClosedAdmission,
   ManagedCodexExecutionIngress,
   ManagedExecutionWorkspaceLifecycle,
   type AuthoritativeWorkContextReader,
+  type AuthenticatedCloudMaterialAuthorizationChannel,
+  type AuthenticatedCloudMaterialAuthorizationTransport,
+  type AuthenticatedCloudTrustedOperatorRuntimeChannel,
   type CodexAppServerTransport,
   type IsolatedWorkspace,
   type IsolatedWorkspaceProvider,
@@ -35,6 +41,16 @@ const bindingInput: ManagedExecutionRunBinding & { branchRef: string } = {
     fencingToken: 11,
   },
 };
+
+const executionRequest = {
+  goal: "PLANLOOP_LIVE_AUTHORITY_BINDING_V1",
+  action: "Run the admitted Codex turn",
+  scope: ["runtimes/codex-companion"],
+  source: "PM_DIRECTIVE",
+  authority: { kind: "PM_DIRECTIVE", verified: true, authorityRef: "pm-directive-live-v1" },
+  directiveText: "GO",
+  materialGate: "NONE",
+} as const;
 
 function authoritativeReadback(binding: ManagedExecutionRunBinding & { branchRef: string }, overrides: Record<string, unknown> = {}): Record<string, unknown> {
   const value: Record<string, unknown> = {
@@ -150,7 +166,8 @@ test("live authority binding feeds the same Cloud reader into lifecycle and mana
     createAdmission: () => live.admission,
   });
 
-  const result = await ingress.run(bindingInput, async ({ host, workspace }) => {
+  const result = await ingress.run(bindingInput, executionRequest, async ({ host, workspace, executionRequest: admitted }) => {
+    assert.equal(admitted.decision.executionRequest, "YES");
     callbackCalled = true;
     assert.equal(workspace.branchRef, branchRef);
     assert.equal(host.admission, live.admission);
@@ -184,7 +201,7 @@ test("unavailable authoritative context fails closed before transport or callbac
     createAdmission: () => live.admission,
   });
 
-  await assert.rejects(() => ingress.run(bindingInput, async () => { callbackCalled = true; return undefined; }), /LIVE_AUTHORITY_NOT_PROVEN/);
+  await assert.rejects(() => ingress.run(bindingInput, executionRequest, async () => { callbackCalled = true; return undefined; }), /LIVE_AUTHORITY_NOT_PROVEN/);
   assert.equal(transportCreated, false);
   assert.equal(callbackCalled, false);
   assert.equal(worktree.calls.at(-1), `dispose:${workspacePath}`);
@@ -206,7 +223,7 @@ test("stale lease, wrong Goal, and wrong named branch all fail closed", async ()
       createTransport: () => { throw new Error(`${label}: transport must not be created`); },
       createAdmission: () => live.admission,
     });
-    await assert.rejects(() => ingress.run(bindingInput, async () => { callbackCalled = true; return undefined; }), /LIVE_AUTHORITY_NOT_PROVEN/);
+    await assert.rejects(() => ingress.run(bindingInput, executionRequest, async () => { callbackCalled = true; return undefined; }), /LIVE_AUTHORITY_NOT_PROVEN/);
     assert.equal(callbackCalled, false);
     assert.equal(worktree.calls.at(-1), `dispose:${workspacePath}`);
   }
@@ -218,4 +235,104 @@ test("factory requires one authoritative reader and one execution delegate", () 
   assert.throws(() => createLiveAuthorityBinding({ reader, delegate: {} as never }), /LIVE_AUTHORITY_DELEGATE_REQUIRED/);
   const binding = createExecutionBinding(bindingInput.execution);
   assert.equal(binding.goalVersionId, bindingInput.goalVersionId);
+});
+
+test("the existing live runtime owner exposes only the bounded trusted-operator composition", () => {
+  const context = {
+    authenticated: true as const,
+    organizationId: "org-live-runtime-owner-v1",
+    workspaceId: "workspace-live-runtime-owner-v1",
+    sessionId: "session-live-runtime-owner-v1",
+    deviceId: "device-live-runtime-owner-v1",
+    repositoryId: "repository-live-runtime-owner-v1",
+    goalId: "goal-live-runtime-owner-v1",
+    authorityRevision: 4,
+    expiresAt: "2099-01-01T00:00:00.000Z",
+    capabilityReference: "capability://cloud/live-runtime-owner-v1",
+  };
+  const runtimeChannel: AuthenticatedCloudTrustedOperatorRuntimeChannel = {
+    kind: AUTHENTICATED_CLOUD_TRUSTED_OPERATOR_RUNTIME_CHANNEL_KIND,
+    async readContext() { return context; },
+    async provision() { throw new Error("not invoked in owner wiring test"); },
+    async readiness() { throw new Error("not invoked in owner wiring test"); },
+    async execute() { throw new Error("not invoked in owner wiring test"); },
+    async reconcileExecution() { throw new Error("not invoked in owner wiring test"); },
+    async retire() { throw new Error("not invoked in owner wiring test"); },
+  };
+  const materialAuthorizationChannel: AuthenticatedCloudMaterialAuthorizationChannel = {
+    kind: AUTHENTICATED_CLOUD_MATERIAL_AUTHORIZATION_CHANNEL_KIND,
+    async readContext() { return context; },
+    async read(input) { return { ...input.grant, organizationId: context.organizationId }; },
+    async consume() { throw new Error("not invoked in owner wiring test"); },
+  };
+  const live = createLiveManagedCodexExecutionIngress({
+    provider: provider(),
+    reader: readerFor(bindingInput),
+    delegate: new FailClosedAdmission(),
+    createTransport: () => new IngressTransport(),
+    trustedOperatorRuntime: {
+      runtimeChannel,
+      materialAuthorizationChannel,
+      materialAuthorizationContext: context,
+      executionJournalPath: "/private/tmp/planloop-live-runtime-owner-v1.json",
+    },
+  });
+  assert.ok(live.trustedOperatorRuntime);
+  assert.deepEqual(Object.keys(live.trustedOperatorRuntime).sort(), ["execute", "recoverPending"]);
+  assert.equal("provider" in live.trustedOperatorRuntime, false);
+  assert.equal("backend" in live.trustedOperatorRuntime, false);
+  assert.equal("executionJournal" in live.trustedOperatorRuntime, false);
+});
+
+test("the live owner builds concrete channels from callback-only transports and fails closed when enabled without them", () => {
+  const context = {
+    authenticated: true as const,
+    organizationId: "org-live-channel-owner-v1",
+    workspaceId: "workspace-live-channel-owner-v1",
+    sessionId: "session-live-channel-owner-v1",
+    deviceId: "device-live-channel-owner-v1",
+    repositoryId: "repository-live-channel-owner-v1",
+    goalId: "goal-live-channel-owner-v1",
+    authorityRevision: 4,
+    expiresAt: "2099-01-01T00:00:00.000Z",
+    capabilityReference: "capability://cloud/live-channel-owner-v1",
+  };
+  const runtime = {
+    readContext: async () => context,
+    provision: async () => { throw new Error("must not provision during bootstrap"); },
+    readiness: async () => { throw new Error("must not probe during bootstrap"); },
+    execute: async () => { throw new Error("must not execute during bootstrap"); },
+    reconcileExecution: async () => { throw new Error("must not reconcile during bootstrap"); },
+    retire: async () => { throw new Error("must not retire during bootstrap"); },
+  };
+  const materialAuthorization: AuthenticatedCloudMaterialAuthorizationTransport = {
+    readContext: async () => context,
+    read: async ({ grant }) => ({ ...grant, organizationId: context.organizationId }),
+    consume: async () => { throw new Error("must not consume during bootstrap"); },
+  };
+  const live = createLiveManagedCodexExecutionIngress({
+    provider: provider(),
+    reader: readerFor(bindingInput),
+    delegate: new FailClosedAdmission(),
+    createTransport: () => new IngressTransport(),
+    trustedOperatorRuntimeEnabled: true,
+    authenticatedCloudRuntimeChannels: {
+      runtime,
+      materialAuthorization,
+      materialAuthorizationContext: context,
+      executionJournalPath: "/private/tmp/planloop-live-channel-owner-v1.json",
+    },
+  });
+  assert.ok(live.trustedOperatorRuntime);
+  assert.deepEqual(Object.keys(live.trustedOperatorRuntime).sort(), ["execute", "recoverPending"]);
+  assert.throws(
+    () => createLiveManagedCodexExecutionIngress({
+      provider: provider(),
+      reader: readerFor(bindingInput),
+      delegate: new FailClosedAdmission(),
+      createTransport: () => new IngressTransport(),
+      trustedOperatorRuntimeEnabled: true,
+    }),
+    /TRUSTED_OPERATOR_RUNTIME_UNAVAILABLE/,
+  );
 });

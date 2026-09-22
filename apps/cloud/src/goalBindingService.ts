@@ -1,8 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
 import { PrismaClient } from "@prisma/client";
-import { canonicalGoalVersionBytes, normalizeRepositoryRemoteIdentity, parseGoalContractPayload, parseGoalVersionBindingRequest, parseGoalVersionStatus, parseGoalRuntimeDisposition, parseProviderGoalState, type AuthoritativeGoalRepoBindingReadback, type GoalContractPayload, type GoalRepoBindingReadback, type GoalVersionStatus } from "@planloop/shared-contracts";
+import { canonicalGoalVersionBytes, normalizeRepositoryRemoteIdentity, parseGoalContractPayload, predecessorAnchorFromVerificationPolicy, parseGoalVersionBindingRequest, parseGoalVersionStatus, parseGoalRuntimeDisposition, parseProviderGoalState, ENGINEERING_INTENT_KIND, parseEngineeringIntent, evaluateProductContractPrecedence, type AuthoritativeGoalRepoBindingReadback, type GoalContractPayload, type GoalRepoBindingReadback, type GoalVersionPredecessorAnchor, type GoalVersionStatus } from "@planloop/shared-contracts";
 import { CloudDomainError } from "./errors.js";
 import { assertGoalIsResumable } from "./goalService.js";
+import { assertAuthoritativePredecessorAnchor } from "./goalGitCustodyService.js";
 
 type Db = PrismaClient & Record<string, any>;
 const GOAL_AUTHORITY_ROLES = ["workspace_owner", "workspace_admin"] as const;
@@ -53,18 +54,87 @@ function assertActorMembership(membership: any | null, workspaceId: string): voi
   if (!membership || membership.workspaceId !== workspaceId || membership.status !== "ACTIVE" || !isGoalAuthorityRole(membership.role)) actorDenied();
 }
 
+function parseVersionContract(input: unknown): GoalContractPayload {
+  try {
+    return parseGoalContractPayload(input);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "";
+    if (/predecessorAnchor|predecessor anchor/i.test(message)) {
+      throw new CloudDomainError("GOAL_PREDECESSOR_ANCHOR_INVALID", "the same-Goal predecessor anchor is invalid", 409);
+    }
+    throw new CloudDomainError("GOAL_VERSION_CONTRACT_INVALID", "GoalVersion contractPayload is invalid", 400);
+  }
+}
+
+function predecessorAnchor(payload: GoalContractPayload): GoalVersionPredecessorAnchor | null {
+  try {
+    return predecessorAnchorFromVerificationPolicy(payload.verificationPolicy);
+  } catch {
+    // parseGoalContractPayload already validates this path. Keep this guard so
+    // callers that pass a typed payload object cannot bypass the contract
+    // boundary when extracting an anchor.
+    throw new CloudDomainError("GOAL_PREDECESSOR_ANCHOR_INVALID", "the same-Goal predecessor anchor is invalid", 409);
+  }
+}
+
+function productContractIntentReference(payload: GoalContractPayload): { intentId: string; intentRevisionId: string } | null {
+  const policy = payload.verificationPolicy;
+  if (policy.source !== ENGINEERING_INTENT_KIND) return null;
+  if (typeof policy.intentId !== "string" || typeof policy.intentRevisionId !== "string") {
+    throw new CloudDomainError("PRODUCT_CONTRACT_PROVENANCE_INVALID", "Product Contract provenance is incomplete", 409);
+  }
+  return { intentId: policy.intentId, intentRevisionId: policy.intentRevisionId };
+}
+
+async function assertIntentBackedProductContractPromotion(
+  tx: any,
+  goal: any,
+  version: any,
+  predecessor: any,
+  anchor: GoalVersionPredecessorAnchor,
+): Promise<void> {
+  if (!predecessor || predecessor.id !== anchor.predecessorGoalVersionId || typeof predecessor.contractDigest !== "string") {
+    throw new CloudDomainError("PRODUCT_CONTRACT_PREDECESSOR_NOT_PROVEN", "the accepted Product Contract predecessor is not authoritative", 409);
+  }
+  const reference = productContractIntentReference(parseVersionContract(version.contractPayload));
+  if (!reference) return;
+  if (!tx.engineeringIntentRevision?.findUnique || !tx.engineeringProposalDecision?.findUnique) {
+    throw new CloudDomainError("PRODUCT_CONTRACT_PROMOTION_AUTHORITY_UNAVAILABLE", "Product Contract promotion authority is not configured", 503);
+  }
+  const revision = await tx.engineeringIntentRevision.findUnique({ where: { id: reference.intentRevisionId } });
+  if (!revision || revision.intentId !== reference.intentId || revision.organizationId !== goal.organizationId || revision.workspaceId !== goal.workspaceId || revision.proposalDecisionId === null) {
+    throw new CloudDomainError("PRODUCT_CONTRACT_PROMOTION_DECISION_REQUIRED", "an authoritative proposal decision is required before Product Contract promotion", 409);
+  }
+  let intent;
+  try { intent = parseEngineeringIntent(revision.payload); } catch { throw new CloudDomainError("PRODUCT_CONTRACT_PROVENANCE_INVALID", "the Product Contract Intent revision is invalid", 409); }
+  if (intent.state !== "INTENT_READY" || intent.intentId !== reference.intentId || intent.revisionIdentity.revisionId !== reference.intentRevisionId) {
+    throw new CloudDomainError("PRODUCT_CONTRACT_PM_HUMAN_AUTHORITY_REQUIRED", "Product Contract promotion requires a PM/Human-resolved Intent revision", 409);
+  }
+  const decision = await tx.engineeringProposalDecision.findUnique({ where: { id: revision.proposalDecisionId } });
+  if (!decision || decision.intentId !== reference.intentId || decision.organizationId !== goal.organizationId || decision.workspaceId !== goal.workspaceId || decision.intentRevision !== revision.revisionNumber || decision.disposition !== "PROMOTE_REQUIRED_CHANGE" || !decision.promotionBasis) {
+    throw new CloudDomainError("PRODUCT_CONTRACT_PROMOTION_NOT_AUTHORIZED", "the proposal decision does not authorize Product Contract promotion", 409);
+  }
+  const evidenceReferences = Array.isArray(decision.evidenceReferences) ? decision.evidenceReferences.filter((value: unknown): value is string => typeof value === "string" && value.trim().length > 0) : [];
+  const result = evaluateProductContractPrecedence({
+    acceptedContractDigest: predecessor.contractDigest,
+    incomingContractDigest: version.contractDigest,
+    predecessorContractDigest: predecessor.contractDigest,
+    disposition: "PROMOTE_REQUIRED_CHANGE",
+    promotionBasis: decision.promotionBasis,
+    evidenceReferences,
+    authority: "PM_HUMAN",
+  });
+  if (!result.allowed) throw new CloudDomainError(`PRODUCT_CONTRACT_${result.reason}`, "Product Contract precedence rejected the proposed mutation", 409);
+}
+
 export async function createGoalVersion(
   prisma: PrismaClient,
   input: { goalId: string; workspaceId: string; actorUserId: string; version: number; contractPayload: unknown; contractSchemaVersion: number; status?: "DRAFT" | "ACTIVE" | "SUPERSEDED" | "ARCHIVED" },
 ) {
+  const payload = parseVersionContract(input.contractPayload);
+  const anchor = predecessorAnchor(payload);
   if (!Number.isInteger(input.version) || input.version < 1) throw new CloudDomainError("INVALID_GOAL_VERSION", "goal version must be a positive integer", 400);
   if (!Number.isInteger(input.contractSchemaVersion) || input.contractSchemaVersion < 1) throw new CloudDomainError("INVALID_GOAL_CONTRACT_SCHEMA", "contract schema version is invalid", 400);
-  let payload: GoalContractPayload;
-  try { payload = parseGoalContractPayload(input.contractPayload, input.contractSchemaVersion); }
-  catch (error) {
-    if (error instanceof Error && error.message === "UNSUPPORTED_GOAL_CONTRACT_SCHEMA") throw new CloudDomainError("INVALID_GOAL_CONTRACT_SCHEMA", "contract schema version is unsupported", 400);
-    throw new CloudDomainError("INVALID_GOAL_CONTRACT_PAYLOAD", "contract payload is invalid for its schema version", 400);
-  }
   return (prisma as Db).$transaction(async (tx: any) => {
     const goalProbe = await tx.goal.findUnique({ where: { id: input.goalId } });
     if (!goalProbe) throw new CloudDomainError("GOAL_NOT_FOUND", "goal was not found in workspace", 404);
@@ -79,6 +149,7 @@ export async function createGoalVersion(
     const status = input.status ?? "DRAFT";
     parseGoalVersionStatus(status);
     if (status !== "DRAFT") throw new CloudDomainError("GOAL_VERSION_TRANSITION_REQUIRED", "new GoalVersion rows must start in DRAFT", 409);
+    if (anchor) await assertAuthoritativePredecessorAnchor(tx, goal.id, anchor);
     const created = await tx.goalVersion.create({ data: { id: randomUUID(), organizationId: goal.organizationId, workspaceId: goal.workspaceId, goalId: goal.id, version: input.version, status, contractPayload: payload, contractDigest: digest(payload, input.contractSchemaVersion), contractSchemaVersion: input.contractSchemaVersion, createdByUserId: input.actorUserId } });
     await tx.auditEvent.create({ data: { organizationId: goal.organizationId, actorUserId: input.actorUserId, action: "GOAL_VERSION_CREATED", resourceType: "GOAL_VERSION", resourceId: created.id, metadata: { goalId: goal.id, version: created.version, contractDigest: created.contractDigest, contractSchemaVersion: created.contractSchemaVersion } } });
     return created;
@@ -113,6 +184,23 @@ export async function transitionGoalVersion(
     assertGoalIsResumable(versionGoal);
     parseGoalVersionStatus(input.toStatus);
     if (!allowedTransitions[version.status as GoalVersionStatus].includes(input.toStatus)) throw new CloudDomainError("GOAL_VERSION_TRANSITION_INVALID", "GoalVersion lifecycle transition is not permitted", 409);
+    if (input.toStatus === "ACTIVE") {
+      const payload = parseVersionContract(version.contractPayload);
+      if (typeof version.contractDigest !== "string" || !/^[a-f0-9]{64}$/i.test(version.contractDigest) || !Number.isInteger(version.contractSchemaVersion) || version.contractSchemaVersion < 1 || digest(payload, version.contractSchemaVersion) !== version.contractDigest.toLowerCase()) {
+        throw new CloudDomainError("GOAL_VERSION_CONTRACT_INVALID", "the persisted GoalVersion contract digest is invalid", 409);
+      }
+      const anchor = predecessorAnchor(payload);
+      const intentReference = productContractIntentReference(payload);
+      if (intentReference && version.version > 1 && !anchor) {
+        throw new CloudDomainError("PRODUCT_CONTRACT_PREDECESSOR_REQUIRED", "a changed Product Contract must name its accepted predecessor", 409);
+      }
+      if (anchor) {
+        if (anchor.predecessorGoalVersionId === version.id) throw new CloudDomainError("GOAL_PREDECESSOR_SELF_REFERENCE", "a GoalVersion cannot anchor itself as its predecessor", 409);
+        await assertAuthoritativePredecessorAnchor(tx, version.goalId, anchor);
+        const predecessor = await tx.goalVersion.findUnique({ where: { id: anchor.predecessorGoalVersionId } });
+        if (intentReference) await assertIntentBackedProductContractPromotion(tx, versionGoal, version, predecessor, anchor);
+      }
+    }
     if (input.toStatus === "ACTIVE") {
       const active = await tx.goalVersion.findFirst({ where: { goalId: version.goalId, status: "ACTIVE", id: { not: version.id } } });
       if (active) throw new CloudDomainError("ACTIVE_GOAL_VERSION_EXISTS", "a Goal may have only one ACTIVE GoalVersion", 409);
@@ -183,144 +271,6 @@ export async function getCurrentGoalRepositoryBinding(prisma: PrismaClient, sess
   return { bindingId: binding.id, workspaceId: binding.workspaceId, sessionId: binding.sessionId, goalId: binding.goalId, goalVersionId: binding.goalVersionId, goalVersion: binding.goalVersion, legacyActiveGoalRef: binding.legacyActiveGoalRef, repositoryId: binding.repositoryId, canonicalRemoteIdentity: binding.canonicalRemoteIdentity, branch: binding.branch, inheritedHead: binding.inheritedHead, inheritedStatusDigest: binding.inheritedStatusDigest, authorityRevision: binding.authorityRevision, boundAt: binding.boundAt.toISOString(), boundByUserId: binding.boundByUserId };
 }
 
-export interface RepositoryExecutionReadback {
-  goalId: string;
-  goalRef: string;
-  goalRepoBindingId: string;
-  providerGoalId: string;
-  providerThreadBindingId: string;
-  providerThreadId: string;
-  reusable: boolean;
-  objective: string | null;
-  executionState: "ACTIVE_ATTESTED" | "TERMINAL" | "BOUND_NOT_PROVEN";
-  observedAt: string | null;
-  expiresAt: string | null;
-  terminalDisposition: string | null;
-  terminalAt: string | null;
-}
-
-export interface RepositoryExecutionCoverage {
-  completeness: "COMPLETE" | "PARTIAL";
-  returnedCount: number;
-  truncated: boolean;
-}
-
-export interface RepositoryExecutionReadbackResult {
-  executions: RepositoryExecutionReadback[];
-  coverage: RepositoryExecutionCoverage;
-}
-
-/**
- * Compose a bounded Repo-wide execution surface from existing Goal bindings.
- * This deliberately lives outside AuthoritativeGoalRepoBindingReadback, which
- * remains scoped to the current Goal. No new persistence or lifecycle is
- * introduced here.
- */
-export async function getRepositoryExecutionReadback(
-  prisma: PrismaClient,
-  scope: { organizationId: string; workspaceId: string; repositoryId: string },
-): Promise<RepositoryExecutionReadbackResult> {
-  const db = prisma as Db;
-  // Compose the bounded relation set from one repeatable snapshot when the
-  // caller provides a Prisma client. Test doubles and transaction clients do
-  // not expose $transaction, so they use the same composition directly.
-  if (typeof db.$transaction === "function") {
-    return db.$transaction((tx: any) => getRepositoryExecutionReadback(tx as PrismaClient, scope), { isolationLevel: "Serializable" });
-  }
-  if (!db.goalRepoBinding?.findMany || !db.providerGoalBindingAttestation?.findMany) return { executions: [], coverage: { completeness: "COMPLETE", returnedCount: 0, truncated: false } };
-  const bindings = await db.goalRepoBinding.findMany({
-    where: { organizationId: scope.organizationId, workspaceId: scope.workspaceId, repositoryId: scope.repositoryId },
-    orderBy: [{ boundAt: "desc" }],
-    take: 17,
-    include: { goal: true },
-  });
-  if (!Array.isArray(bindings) || bindings.length === 0) return { executions: [], coverage: { completeness: "COMPLETE", returnedCount: 0, truncated: false } };
-  const scopedBindings = bindings.filter((binding: any) => binding.organizationId === scope.organizationId && binding.workspaceId === scope.workspaceId && binding.repositoryId === scope.repositoryId);
-  const bindingById = new Map<string, any>(scopedBindings.slice(0, 16).map((binding: any) => [binding.id, binding]));
-  let truncated = scopedBindings.length > 16;
-  const threadRows = db.providerThreadBinding?.findMany
-    ? await db.providerThreadBinding.findMany({
-      where: {
-        organizationId: scope.organizationId,
-        workspaceId: scope.workspaceId,
-        goalId: { in: scopedBindings.slice(0, 16).map((binding: any) => binding.goalId) },
-      },
-      orderBy: [{ updatedAt: "desc" }],
-      take: 65,
-    })
-    : [];
-  const threads = Array.isArray(threadRows) ? threadRows : [];
-  const threadById = new Map<string, any>(threads.map((thread: any) => [thread.id, thread]));
-  const attestations = await db.providerGoalBindingAttestation.findMany({
-    where: {
-      organizationId: scope.organizationId,
-      workspaceId: scope.workspaceId,
-      repositoryId: scope.repositoryId,
-      goalRepoBindingId: { in: scopedBindings.slice(0, 16).map((binding: any) => binding.id) },
-    },
-    orderBy: [{ observedAt: "desc" }, { expiresAt: "desc" }],
-    take: 65,
-    include: { providerThreadBinding: true },
-  });
-  const now = Date.now();
-  const result = new Map<string, RepositoryExecutionReadback>();
-  for (const attestation of Array.isArray(attestations) ? attestations : []) {
-    const binding = bindingById.get(attestation.goalRepoBindingId);
-    const thread = threadById.get(attestation.providerThreadBindingId) ?? attestation.providerThreadBinding;
-    if (!binding || !thread) continue;
-    if (
-      binding.organizationId !== scope.organizationId
-      || binding.workspaceId !== scope.workspaceId
-      || binding.repositoryId !== scope.repositoryId
-      || attestation.organizationId !== scope.organizationId
-      || attestation.workspaceId !== scope.workspaceId
-      || attestation.repositoryId !== scope.repositoryId
-      || attestation.sessionId !== binding.sessionId
-      || attestation.goalId !== binding.goalId
-      || attestation.goalVersionId !== binding.goalVersionId
-      || attestation.goalVersion !== binding.goalVersion
-      || attestation.providerThreadBindingId !== thread.id
-      || attestation.providerGoalId !== thread.providerGoalId
-      || attestation.providerThreadId !== thread.providerThreadId
-      || binding.legacyActiveGoalRef !== binding.goal?.codexGoalId
-      || thread.providerGoalId !== binding.legacyActiveGoalRef
-      || attestation.providerGoalId !== binding.legacyActiveGoalRef
-      || thread.organizationId !== scope.organizationId
-      || thread.workspaceId !== scope.workspaceId
-      || thread.goalId !== binding.goalId
-    ) continue;
-    if (result.has(thread.id)) continue;
-    const observed = new Date(attestation.observedAt);
-    const expires = new Date(attestation.expiresAt);
-    const freshActive = attestation.observedState === "ACTIVE" && Number.isFinite(observed.getTime()) && Number.isFinite(expires.getTime()) && observed.getTime() <= now && expires.getTime() > now;
-    const terminalAt = thread.terminalAt ? new Date(thread.terminalAt) : null;
-    const terminal = Boolean(thread.terminalDisposition && terminalAt && Number.isFinite(terminalAt.getTime()));
-    result.set(thread.id, {
-      goalId: binding.goalId,
-      goalRef: binding.goal?.codexGoalId ?? binding.legacyActiveGoalRef,
-      goalRepoBindingId: binding.id,
-      providerGoalId: thread.providerGoalId,
-      providerThreadBindingId: thread.id,
-      providerThreadId: thread.providerThreadId,
-      reusable: thread.reusable,
-      objective: freshActive ? attestation.objective : null,
-      executionState: terminal ? "TERMINAL" : freshActive ? "ACTIVE_ATTESTED" : "BOUND_NOT_PROVEN",
-      observedAt: Number.isFinite(observed.getTime()) ? observed.toISOString() : null,
-      expiresAt: Number.isFinite(expires.getTime()) ? expires.toISOString() : null,
-      terminalDisposition: terminal ? thread.terminalDisposition : null,
-      terminalAt: terminal ? terminalAt!.toISOString() : null,
-    });
-    if (result.size >= 17) { truncated = true; break; }
-  }
-  // ProviderThreadBinding has no repository binding identity. Without an
-  // attestation carrying the exact goalRepoBindingId/repositoryId, a
-  // historical thread cannot safely be attributed from goalId alone; exclude
-  // it from this Repo-wide surface rather than guessing.
-  const executions = [...result.values()];
-  if (executions.length > 16) truncated = true;
-  return { executions: executions.slice(0, 16), coverage: { completeness: truncated ? "PARTIAL" : "COMPLETE", returnedCount: Math.min(executions.length, 16), truncated } };
-}
-
 export async function getAuthoritativeGoalRepoBindingReadback(prisma: PrismaClient, sessionId: string): Promise<AuthoritativeGoalRepoBindingReadback> {
   return (prisma as Db).$transaction(async (tx: any) => {
     const session = await tx.controlSession.findUnique({ where: { id: sessionId }, include: { currentGoalRepoBinding: true } });
@@ -328,7 +278,7 @@ export async function getAuthoritativeGoalRepoBindingReadback(prisma: PrismaClie
     const binding = session.currentGoalRepoBinding;
     if (!binding || !session.currentGoalRepoBindingId || binding.id !== session.currentGoalRepoBindingId) throw new CloudDomainError("GOAL_REPO_BINDING_NOT_FOUND", "the current Goal repository binding was not found", 404);
     if (binding.organizationId !== session.organizationId || binding.workspaceId !== session.workspaceId || binding.sessionId !== session.id || binding.repositoryId !== session.repositoryId || binding.authorityRevision !== session.authorityRevision || binding.legacyActiveGoalRef !== session.activeGoalRef || session.currentGoalRepoBindingOrganizationId !== binding.organizationId || session.currentGoalRepoBindingWorkspaceId !== binding.workspaceId) throw new CloudDomainError("STALE_AUTHORITY_REVISION", "the current Goal repository binding is stale", 409);
-    const [organization, workspace, repository, goal, goalVersion, disposition, membership, device, assignment, providerThread, providerAttestation, repositoryLocation] = await Promise.all([
+    const [organization, workspace, repository, goal, goalVersion, disposition, membership, device, assignment] = await Promise.all([
       tx.organization.findUnique({ where: { id: session.organizationId } }),
       tx.workspace.findUnique({ where: { id: session.workspaceId } }),
       tx.logicalRepository.findUnique({ where: { id: binding.repositoryId } }),
@@ -338,23 +288,11 @@ export async function getAuthoritativeGoalRepoBindingReadback(prisma: PrismaClie
       session.membershipId ? tx.membership.findUnique({ where: { id_workspaceId: { id: session.membershipId, workspaceId: session.workspaceId } } }) : null,
       tx.device.findUnique({ where: { id: session.deviceId } }),
       session.membershipId && tx.membershipRepositoryAssignment?.findUnique ? tx.membershipRepositoryAssignment.findUnique({ where: { membershipId_repositoryId: { membershipId: session.membershipId, repositoryId: binding.repositoryId } } }) : null,
-      tx.providerThreadBinding?.findUnique
-        ? tx.providerThreadBinding.findUnique({ where: { providerGoalId: binding.legacyActiveGoalRef } })
-        : tx.providerThreadBinding?.findFirst
-          ? tx.providerThreadBinding.findFirst({ where: { organizationId: binding.organizationId, workspaceId: binding.workspaceId, goalId: binding.goalId, providerGoalId: binding.legacyActiveGoalRef } })
-          : null,
-      tx.providerGoalBindingAttestation?.findFirst
-        ? tx.providerGoalBindingAttestation.findFirst({ where: { organizationId: binding.organizationId, workspaceId: binding.workspaceId, goalId: binding.goalId, goalRepoBindingId: binding.id, providerGoalId: binding.legacyActiveGoalRef }, orderBy: [{ expiresAt: "desc" }, { observedAt: "desc" }] })
-        : null,
-      tx.deviceRepositoryLocation?.findUnique
-        ? tx.deviceRepositoryLocation.findUnique({ where: { deviceId_repositoryId: { deviceId: session.deviceId, repositoryId: binding.repositoryId } } })
-        : null,
     ]);
     if (!organization?.active || !workspace?.active || workspace.organizationId !== session.organizationId || !repository || repository.status !== "ACTIVE" || repository.organizationId !== session.organizationId || repository.workspaceId !== session.workspaceId || repository.normalizedRemoteIdentity !== binding.canonicalRemoteIdentity || repository.defaultBranch !== binding.branch || !membership || membership.status !== "ACTIVE" || !["workspace_owner", "workspace_admin"].includes(membership.role) || membership.workspaceId !== session.workspaceId || (tx.membershipRepositoryAssignment?.findUnique && (!assignment || assignment.workspaceId !== session.workspaceId || assignment.membershipId !== session.membershipId || assignment.repositoryId !== binding.repositoryId)) || !device || device.status !== "ACTIVE" || device.organizationId !== session.organizationId || device.workspaceId !== session.workspaceId || device.membershipId !== membership.id || !goal || goal.id !== binding.goalId || goal.organizationId !== session.organizationId || goal.workspaceId !== session.workspaceId || !goal.codexGoalId || goal.codexGoalId !== binding.legacyActiveGoalRef || !goalVersion || goalVersion.id !== binding.goalVersionId || goalVersion.goalId !== goal.id || goalVersion.organizationId !== session.organizationId || goalVersion.workspaceId !== session.workspaceId || goalVersion.version !== binding.goalVersion || goalVersion.status !== "ACTIVE" || typeof goalVersion.contractDigest !== "string" || !/^[a-f0-9]{64}$/i.test(goalVersion.contractDigest) || !Number.isInteger(goalVersion.contractSchemaVersion) || goalVersion.contractSchemaVersion < 1 || !(binding.boundAt instanceof Date ? Number.isFinite(binding.boundAt.getTime()) : Number.isFinite(Date.parse(binding.boundAt)))) throw new CloudDomainError("REPOSITORY_BINDING_MISMATCH", "the formal Goal repository authority is inconsistent", 409);
-    let validatedContractPayload: GoalContractPayload;
     try {
-      validatedContractPayload = parseGoalContractPayload(goalVersion.contractPayload, goalVersion.contractSchemaVersion);
-      if (digest(validatedContractPayload, goalVersion.contractSchemaVersion) !== goalVersion.contractDigest.toLowerCase()) throw new Error("contract digest mismatch");
+      const contractPayload = parseGoalContractPayload(goalVersion.contractPayload);
+      if (digest(contractPayload, goalVersion.contractSchemaVersion) !== goalVersion.contractDigest.toLowerCase()) throw new Error("contract digest mismatch");
     } catch { throw new CloudDomainError("REPOSITORY_BINDING_MISMATCH", "the GoalVersion contract authority is invalid", 409); }
     let planloopDisposition: AuthoritativeGoalRepoBindingReadback["goal"]["planloopDisposition"] = null;
     let providerState: AuthoritativeGoalRepoBindingReadback["goal"]["providerState"] = null;
@@ -363,47 +301,6 @@ export async function getAuthoritativeGoalRepoBindingReadback(prisma: PrismaClie
       catch { throw new CloudDomainError("REPOSITORY_BINDING_MISMATCH", "the Goal lifecycle authority is invalid", 409); }
     }
     if ((goal.runtimeDisposition ?? null) !== planloopDisposition || (planloopDisposition === null && goal.status === "BLOCKED") || (planloopDisposition !== null && goal.status !== "BLOCKED")) throw new CloudDomainError("REPOSITORY_BINDING_MISMATCH", "the Goal lifecycle authority is inconsistent", 409);
-    if (providerThread && (providerThread.organizationId !== binding.organizationId || providerThread.workspaceId !== binding.workspaceId || providerThread.goalId !== binding.goalId || providerThread.providerGoalId !== binding.legacyActiveGoalRef)) {
-      throw new CloudDomainError("REPOSITORY_BINDING_MISMATCH", "the provider thread binding is outside the current Goal scope", 409);
-    }
-    const now = Date.now();
-    const attestationInScope = providerAttestation && providerAttestation.providerThreadBindingId === providerThread?.id && providerAttestation.organizationId === binding.organizationId && providerAttestation.workspaceId === binding.workspaceId && providerAttestation.goalId === binding.goalId && providerAttestation.goalRepoBindingId === binding.id && providerAttestation.repositoryId === binding.repositoryId && providerAttestation.sessionId === binding.sessionId && providerAttestation.providerGoalId === providerThread?.providerGoalId && providerAttestation.providerThreadId === providerThread?.providerThreadId;
-    const observedAt = attestationInScope && Number.isFinite(new Date(providerAttestation.observedAt).getTime()) ? new Date(providerAttestation.observedAt) : null;
-    const expiresAt = attestationInScope && Number.isFinite(new Date(providerAttestation.expiresAt).getTime()) ? new Date(providerAttestation.expiresAt) : null;
-    const activeAttested = Boolean(attestationInScope && providerAttestation.observedState === "ACTIVE" && observedAt && expiresAt && observedAt.getTime() <= now && expiresAt.getTime() > now);
-    const currentLocationInScope = Boolean(
-      repositoryLocation
-      && repositoryLocation.id
-      && repositoryLocation.organizationId === session.organizationId
-      && repositoryLocation.workspaceId === session.workspaceId
-      && repositoryLocation.membershipId === session.membershipId
-      && repositoryLocation.deviceId === session.deviceId
-      && repositoryLocation.repositoryId === binding.repositoryId
-      && typeof repositoryLocation.canonicalRepoPathHash === "string"
-      && /^[a-f0-9]{64}$/i.test(repositoryLocation.canonicalRepoPathHash)
-      && Number.isInteger(repositoryLocation.locationRevision)
-      && repositoryLocation.locationRevision >= 1
-      && Number.isFinite(new Date(repositoryLocation.observedAt).getTime()),
-    );
-    // ProviderGoalBindingAttestation is only a usable location snapshot while
-    // it still names the current DeviceRepositoryLocation revision/path. A
-    // registry update therefore invalidates the attestation instead of
-    // allowing a stale path projection to survive its original expiry window.
-    const locationFresh = Boolean(
-      currentLocationInScope
-      && attestationInScope
-      && providerAttestation.deviceRepositoryLocationId === repositoryLocation.id
-      && providerAttestation.deviceRepositoryLocationRevision === repositoryLocation.locationRevision
-      && typeof providerAttestation.deviceRepositoryPathDigest === "string"
-      && providerAttestation.deviceRepositoryPathDigest.toLowerCase() === repositoryLocation.canonicalRepoPathHash.toLowerCase()
-      && new Date(providerAttestation.deviceRepositoryObservedAt).getTime() === new Date(repositoryLocation.observedAt).getTime(),
-    );
-    const activeLocationAttested = activeAttested && locationFresh;
-    const terminalAt = providerThread?.terminalAt ? new Date(providerThread.terminalAt) : null;
-    const terminalProven = Boolean(providerThread?.terminalDisposition && terminalAt && Number.isFinite(terminalAt.getTime()));
-    const executionState = terminalProven ? "TERMINAL" : activeLocationAttested ? "ACTIVE_ATTESTED" : "BOUND_NOT_PROVEN";
-    return { authority: "CLOUD_AUTHORITATIVE", source: "cloud_control_plane", goal: { goalId: goal.id, workspaceId: goal.workspaceId, organizationId: goal.organizationId, codexGoalId: goal.codexGoalId, planloopDisposition, providerState }, goalVersion: { goalVersionId: goalVersion.id, goalVersion: goalVersion.version, contractDigest: goalVersion.contractDigest.toLowerCase(), contractSchemaVersion: goalVersion.contractSchemaVersion, ...(validatedContractPayload.architectureInvariants ? { architectureInvariants: validatedContractPayload.architectureInvariants } : {}) }, providerThread: providerThread ? { providerGoalId: providerThread.providerGoalId, providerThreadId: providerThread.providerThreadId, reusable: providerThread.reusable, executionState, objective: activeLocationAttested ? (providerAttestation?.objective ?? null) : null, observedAt: observedAt?.toISOString() ?? null, expiresAt: expiresAt?.toISOString() ?? null, terminalDisposition: terminalProven ? providerThread.terminalDisposition : null, terminalAt: terminalProven ? terminalAt!.toISOString() : null } : null, repositoryLocation: activeLocationAttested && repositoryLocation
-      ? { pathDigest: repositoryLocation.canonicalRepoPathHash.toLowerCase(), locationRevision: repositoryLocation.locationRevision }
-      : null, binding: { bindingId: binding.id, workspaceId: binding.workspaceId, sessionId: binding.sessionId, goalId: binding.goalId, goalVersionId: binding.goalVersionId, goalVersion: binding.goalVersion, legacyActiveGoalRef: binding.legacyActiveGoalRef, repositoryId: binding.repositoryId, canonicalRemoteIdentity: binding.canonicalRemoteIdentity, branch: binding.branch, inheritedHead: binding.inheritedHead, inheritedStatusDigest: binding.inheritedStatusDigest, authorityRevision: binding.authorityRevision, boundAt: new Date(binding.boundAt).toISOString() } } satisfies AuthoritativeGoalRepoBindingReadback;
+    return { authority: "CLOUD_AUTHORITATIVE", source: "cloud_control_plane", goal: { goalId: goal.id, workspaceId: goal.workspaceId, organizationId: goal.organizationId, codexGoalId: goal.codexGoalId, planloopDisposition, providerState }, goalVersion: { goalVersionId: goalVersion.id, goalVersion: goalVersion.version, contractDigest: goalVersion.contractDigest.toLowerCase(), contractSchemaVersion: goalVersion.contractSchemaVersion }, binding: { bindingId: binding.id, workspaceId: binding.workspaceId, sessionId: binding.sessionId, goalId: binding.goalId, goalVersionId: binding.goalVersionId, goalVersion: binding.goalVersion, legacyActiveGoalRef: binding.legacyActiveGoalRef, repositoryId: binding.repositoryId, canonicalRemoteIdentity: binding.canonicalRemoteIdentity, branch: binding.branch, inheritedHead: binding.inheritedHead, inheritedStatusDigest: binding.inheritedStatusDigest, authorityRevision: binding.authorityRevision, boundAt: new Date(binding.boundAt).toISOString() } } satisfies AuthoritativeGoalRepoBindingReadback;
   }, { isolationLevel: "Serializable" });
 }

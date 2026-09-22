@@ -11,7 +11,6 @@ import {
 import { observeReadonlyGit, type CommandProjection } from "../orchestrator/readonlyGitObservation.js";
 import { projectReadonlyGitSnapshot, type ProjectedSection } from "../orchestrator/readonlyGitMarkdownProjection.js";
 import { localRepositories } from "./repositorySelection.js";
-import { projectGoalWorktreeBinding, type WorktreeIdentityProjection } from "@planloop/shared-contracts";
 
 const inputSchema = z.object({
   repository_alias: z.string().trim().min(1).max(64),
@@ -36,58 +35,6 @@ const outputSchema = z.object({
   head_stability: z.enum(["STABLE", "CHANGED", "UNKNOWN"]),
   comparison_ref_stability: z.enum(["STABLE", "CHANGED", "UNKNOWN"]),
   alignment: z.enum(["EQUAL", "DIFFERENT", "UNKNOWN"]),
-  repository_identity: z.object({
-    status: z.enum(["PROVEN", "PARTIAL", "NOT_PROVEN"]),
-    repository_id: z.string().nullable(),
-    canonical_remote_identity: z.null(),
-    provenance: z.enum(["CONTROLLED_BOUND_AUTHORITY", "LOCAL_REPOSITORY_METADATA", "NOT_PROVEN"]),
-  }),
-  observation_id: z.string().regex(/^[a-f0-9]{64}$/i).nullable(),
-  observed_at: z.string().datetime({ offset: true }).nullable(),
-  observation_source: z.literal("LOCAL_READONLY_GIT"),
-  observation_coherence: z.enum(["COHERENT", "PARTIAL", "NOT_PROVEN"]),
-  status_digest: z.string().regex(/^[a-f0-9]{64}$/i).nullable(),
-  comparison_ref_kind: z.enum(["LOCAL_TRACKING_REF", "LOCAL_REF"]),
-  tracking_ref: z.object({
-    kind: z.enum(["LOCAL_TRACKING_REF", "LOCAL_REF"]),
-    revision: z.string().nullable(),
-    observed_at: z.string().datetime({ offset: true }).nullable(),
-    freshness: z.literal("NOT_PROVEN"),
-    provenance: z.literal("LOCAL_GIT_REF"),
-  }),
-  local_vs_tracking_ref: z.enum(["ALIGNED", "AHEAD", "BEHIND", "DIVERGED", "NOT_PROVEN"]),
-  local_vs_live_remote: z.literal("NOT_PROVEN"),
-  worktree_identity: z.object({
-    status: z.enum(["PROVEN", "PARTIAL", "NOT_PROVEN"]),
-    path_digest: z.string().regex(/^[a-f0-9]{64}$/i).nullable(),
-    device: z.string().nullable(),
-    inode: z.string().nullable(),
-    location_revision: z.number().int().positive().nullable(),
-  }),
-  goal_worktree_binding: z.object({
-    status: z.enum(["PROVEN", "PARTIAL", "NOT_PROVEN", "STALE", "MISMATCH"]),
-    freshness: z.enum(["FRESH", "STALE", "NOT_PROVEN"]),
-    provenance: z.enum(["CLOUD_CONTROL_PLANE", "LOCAL_READONLY_GIT_OBSERVATION", "DESKTOP_ATTESTED_OBSERVATION", "COMPOSED"]),
-    goal_id: z.string().nullable(),
-    repository_id: z.string().nullable(),
-    binding_id: z.string().nullable(),
-    worktree_identity: z.object({
-      status: z.enum(["PROVEN", "PARTIAL", "NOT_PROVEN"]),
-      path_digest: z.string().regex(/^[a-f0-9]{64}$/i).nullable(),
-      device: z.string().nullable(),
-      inode: z.string().nullable(),
-      location_revision: z.number().int().positive().nullable(),
-    }),
-    reason: z.string(),
-  }),
-  live_remote: z.object({
-    status: z.literal("NOT_PROVEN"),
-    revision: z.null(),
-    observed_at: z.null(),
-    freshness: z.literal("NOT_PROVEN"),
-    provenance: z.literal("NO_LIVE_REMOTE_READBACK"),
-    reason: z.string(),
-  }),
   truncated: z.boolean(),
   status: sectionSchema,
   unstaged_diff: sectionSchema,
@@ -143,56 +90,6 @@ function safeComparisonRefForOutput(value: string): string {
   return comparisonRef;
 }
 
-function comparisonRefKind(value: string): "LOCAL_TRACKING_REF" | "LOCAL_REF" {
-  return /^(?:origin\/|refs\/remotes\/)/u.test(value) ? "LOCAL_TRACKING_REF" : "LOCAL_REF";
-}
-
-function goalWorktreeBindingOutput(
-  context: PolicyContext,
-  observedWorktreeIdentity: WorktreeIdentityProjection | null,
-): SnapshotOutput["goal_worktree_binding"] {
-  const projection = projectGoalWorktreeBinding({
-    // A local snapshot does not carry an authoritative Cloud Goal→worktree
-    // binding.  Keep this NOT_PROVEN until both sides are supplied by an
-    // existing trusted binding seam; repository aliases and HEADs are not
-    // sufficient evidence.
-    goalId: context.authority?.activeGoalRef ?? null,
-    repositoryId: context.authority?.repositoryId ?? null,
-    observedWorktreeIdentity,
-    freshness: "NOT_PROVEN",
-    provenance: context.serverMode === "controlled_readonly" ? "COMPOSED" : "LOCAL_READONLY_GIT_OBSERVATION",
-  });
-  return {
-    status: projection.status,
-    freshness: projection.freshness,
-    provenance: projection.provenance,
-    goal_id: projection.goalId,
-    repository_id: projection.repositoryId,
-    binding_id: projection.bindingId,
-    worktree_identity: {
-      status: projection.worktreeIdentity.status,
-      path_digest: projection.worktreeIdentity.pathDigest,
-      device: projection.worktreeIdentity.device,
-      inode: projection.worktreeIdentity.inode,
-      location_revision: projection.worktreeIdentity.locationRevision ?? null,
-    },
-    reason: projection.reason,
-  };
-}
-
-function repositoryIdentityOutput(
-  context: PolicyContext,
-  repositoryId: string | null,
-): SnapshotOutput["repository_identity"] {
-  if (context.serverMode === "controlled_readonly" && context.authority?.repositoryId) {
-    return { status: "PROVEN", repository_id: context.authority.repositoryId, canonical_remote_identity: null, provenance: "CONTROLLED_BOUND_AUTHORITY" };
-  }
-  if (repositoryId) {
-    return { status: "PROVEN", repository_id: repositoryId, canonical_remote_identity: null, provenance: "LOCAL_REPOSITORY_METADATA" };
-  }
-  return { status: "NOT_PROVEN", repository_id: null, canonical_remote_identity: null, provenance: "NOT_PROVEN" };
-}
-
 const STRUCTURED_CONTENT_WARNING = {
   code: "structured_content_budget",
   message: "Repository snapshot output was truncated to the configured structured-content byte budget.",
@@ -239,61 +136,6 @@ function fitStructuredOutput(output: SnapshotOutput, budget: number): SnapshotOu
     }
     break;
   }
-
-  // The provenance envelope is intentionally rich.  When a caller chooses a
-  // very small structured-content budget, preserve the schema and the
-  // fail-closed state but drop optional identity payloads before giving up on
-  // the byte bound.  A bounded response remains explicitly truncated, so
-  // consumers must not treat the redacted fields as unknown proof.
-  if (utf8Bytes(candidate) > budget) {
-    candidate.observation_id = null;
-    candidate.observed_at = null;
-    candidate.status_digest = null;
-    candidate.tracking_ref = { ...candidate.tracking_ref, revision: null, observed_at: null };
-    candidate.worktree_identity = { ...candidate.worktree_identity, path_digest: null, device: null, inode: null };
-    candidate.goal_worktree_binding = {
-      ...candidate.goal_worktree_binding,
-      goal_id: null,
-      repository_id: null,
-      binding_id: null,
-      worktree_identity: { ...candidate.goal_worktree_binding.worktree_identity, path_digest: null, device: null, inode: null },
-      reason: "NOT_PROVEN",
-    };
-    candidate.live_remote = { ...candidate.live_remote, reason: "NOT_PROVEN" };
-    candidate.warnings = candidate.warnings.map(warning => ({ ...warning, message: "Output bounded." }));
-  }
-  // At the configured lower bound the fixed contract envelope itself must
-  // still fit.  Remove non-essential human text and optional scalar facts in
-  // a deterministic final pass; enum/authority fields remain explicit.
-  if (utf8Bytes(candidate) > budget) {
-    candidate.branch = null;
-    candidate.head = null;
-    candidate.comparison_ref = "[bounded]";
-    candidate.comparison_commit = null;
-    candidate.repository_identity = { ...candidate.repository_identity, repository_id: null };
-    candidate.tracking_ref = { ...candidate.tracking_ref, revision: null, observed_at: null };
-    candidate.goal_worktree_binding = {
-      ...candidate.goal_worktree_binding,
-      goal_id: null,
-      repository_id: null,
-      binding_id: null,
-      reason: "NOT_PROVEN",
-    };
-    candidate.live_remote = { ...candidate.live_remote, reason: "NOT_PROVEN" };
-    candidate.source_authority = {
-      ...candidate.source_authority,
-      resolution: "PARTIAL",
-      authority_class: "NONE",
-      cloud_authoritative: false,
-      goal_binding_proven: false,
-      fallback_used: false,
-      cross_source_substitution: false,
-      requested_sources_satisfied: false,
-      available_sources: [],
-    };
-    candidate.warnings = [{ code: "structured_content_budget", message: "" }];
-    candidate.errors = candidate.errors.length > 0 ? [{ code: "BOUNDED", message: "Output bounded." }] : [];
-  }
   return candidate;
 }
 
@@ -324,12 +166,6 @@ export function registerRepositoryGitSnapshotTool(server: McpServer, context: Po
         const snapshot = await observeReadonlyGit({ rootPath: root.rootRealPath, comparisonRef: ref });
         const projection = projectReadonlyGitSnapshot(snapshot);
         const maxItems = Math.min(context.config.maxSearchResults, 100);
-        const observedAt = snapshot.observedAt ?? null;
-        const refKind = comparisonRefKind(ref);
-        const worktreeIdentity = snapshot.worktreeIdentity ?? { status: "NOT_PROVEN" as const, pathDigest: null, device: null, inode: null, locationRevision: null };
-        const observedWorktreeIdentity = context.authority?.locationRevision !== undefined
-          ? { ...worktreeIdentity, locationRevision: context.authority.locationRevision }
-          : worktreeIdentity;
         const output: SnapshotOutput = {
           tool: "repo_git_snapshot_get",
           repository_alias: alias,
@@ -342,19 +178,6 @@ export function registerRepositoryGitSnapshotTool(server: McpServer, context: Po
           head_stability: snapshot.headStability,
           comparison_ref_stability: snapshot.comparisonRefStability,
           alignment: snapshot.alignment,
-          repository_identity: repositoryIdentityOutput(context, eligible[0]?.logical_repository_id ?? context.authority?.repositoryId ?? null),
-          observation_id: snapshot.observationId ?? null,
-          observed_at: observedAt,
-          observation_source: "LOCAL_READONLY_GIT",
-          observation_coherence: snapshot.observationCoherence ?? "NOT_PROVEN",
-          status_digest: snapshot.statusDigest ?? null,
-          comparison_ref_kind: refKind,
-          tracking_ref: { kind: refKind, revision: scalar(snapshot.comparisonBefore), observed_at: observedAt, freshness: "NOT_PROVEN", provenance: "LOCAL_GIT_REF" },
-          local_vs_tracking_ref: refKind === "LOCAL_TRACKING_REF" ? (snapshot.localVsComparisonRef ?? "NOT_PROVEN") : "NOT_PROVEN",
-          local_vs_live_remote: "NOT_PROVEN",
-          worktree_identity: { status: observedWorktreeIdentity.status, path_digest: observedWorktreeIdentity.pathDigest, device: observedWorktreeIdentity.device, inode: observedWorktreeIdentity.inode, location_revision: observedWorktreeIdentity.locationRevision ?? null },
-          goal_worktree_binding: goalWorktreeBindingOutput(context, observedWorktreeIdentity),
-          live_remote: { status: "NOT_PROVEN", revision: null, observed_at: null, freshness: "NOT_PROVEN", provenance: "NO_LIVE_REMOTE_READBACK", reason: "No live remote readback or network refresh was performed." },
           truncated: false,
           status: section(projection.status, maxItems),
           unstaged_diff: section(projection.unstagedDiff, maxItems),
@@ -379,19 +202,6 @@ export function registerRepositoryGitSnapshotTool(server: McpServer, context: Po
           head_stability: "UNKNOWN",
           comparison_ref_stability: "UNKNOWN",
           alignment: "UNKNOWN",
-          repository_identity: repositoryIdentityOutput(context, null),
-          observation_id: null,
-          observed_at: null,
-          observation_source: "LOCAL_READONLY_GIT",
-          observation_coherence: "NOT_PROVEN",
-          status_digest: null,
-          comparison_ref_kind: comparisonRefKind(safeComparisonRefForOutput(comparison_ref)),
-          tracking_ref: { kind: comparisonRefKind(safeComparisonRefForOutput(comparison_ref)), revision: null, observed_at: null, freshness: "NOT_PROVEN", provenance: "LOCAL_GIT_REF" },
-          local_vs_tracking_ref: "NOT_PROVEN",
-          local_vs_live_remote: "NOT_PROVEN",
-          worktree_identity: { status: "NOT_PROVEN", path_digest: null, device: null, inode: null, location_revision: null },
-          goal_worktree_binding: goalWorktreeBindingOutput(context, null),
-          live_remote: { status: "NOT_PROVEN", revision: null, observed_at: null, freshness: "NOT_PROVEN", provenance: "NO_LIVE_REMOTE_READBACK", reason: "No live remote readback or network refresh was performed." },
           truncated: false,
           status: emptySection(),
           unstaged_diff: emptySection(),

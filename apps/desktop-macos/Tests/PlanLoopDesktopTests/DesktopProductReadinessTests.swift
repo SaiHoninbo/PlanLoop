@@ -23,74 +23,6 @@ struct DesktopProductReadinessTests {
     }
 
     @Test
-    func edgeAuthenticationRequirementIsNotInfrastructureDegraded() {
-        let snapshot = resolve(
-            tunnel: TunnelSnapshot(
-                state: .connected,
-                accessState: .authenticationRequired,
-                endpoint: "https://mcp.example.test/mcp",
-            ),
-        )
-
-        #expect(snapshot.state == .needsChatGPTConnection)
-        #expect(snapshot.state != .degraded)
-    }
-
-    @Test
-    func edgeAuthenticationRequirementWinsOverStaleOnboardingReceipt() throws {
-        let receipt = try ChatGPTOnboardingReceipt(endpoint: "https://mcp.example.test/mcp")
-        let snapshot = resolve(
-            tunnel: TunnelSnapshot(
-                state: .connected,
-                accessState: .authenticationRequired,
-                endpoint: "https://mcp.example.test/mcp",
-            ),
-            receipt: receipt,
-        )
-
-        #expect(snapshot.state == .needsChatGPTConnection)
-    }
-
-    @Test
-    func localManagedRuntimeWithoutProvenIngressWaitsBeforeChatGPTConnection() {
-        let snapshot = resolve(
-            runtime: RuntimeSnapshot(
-                state: .running,
-                liveness: true,
-                protocolReady: true,
-                controlledMode: true,
-                port: DesktopConfiguration.managedMCPPort,
-            ),
-            tunnel: TunnelSnapshot(state: .disconnected),
-            managedIngressProven: false,
-        )
-
-        #expect(snapshot.state == .starting)
-        #expect(snapshot.state != .degraded)
-        #expect(snapshot.state != .needsChatGPTConnection)
-        #expect(snapshot.primaryActionTitle == "準備中…")
-        #expect(DesktopProductReadinessPresentation.primaryActionDisabled(
-            for: snapshot,
-            hasPendingEnrollmentApproval: false,
-        ))
-    }
-
-    @Test
-    func provenIngressWithEdgeAuthenticationRequirementNeedsChatGPTConnection() {
-        let snapshot = resolve(
-            tunnel: TunnelSnapshot(
-                state: .connected,
-                accessState: .authenticationRequired,
-                endpoint: "https://mcp.example.test/mcp",
-            ),
-            managedIngressProven: true,
-        )
-
-        #expect(snapshot.state == .needsChatGPTConnection)
-        #expect(snapshot.state != .degraded)
-    }
-
-    @Test
     func configuredRepositoryWithInstalledRuntimeStillNeedsAuthority() {
         let snapshot = resolve(
             identity: DesktopIdentityLifecycleSnapshot(state: .notConfigured),
@@ -203,11 +135,10 @@ struct DesktopProductReadinessTests {
         roots: [RepoRoot] = [RepoRoot(alias: "planloop", path: "/tmp/planloop")],
         identity: DesktopIdentityLifecycleSnapshot = DesktopIdentityLifecycleSnapshot(state: .active),
         runtime: RuntimeSnapshot = RuntimeSnapshot(state: .running, liveness: true, protocolReady: true),
-        tunnel: TunnelSnapshot = TunnelSnapshot(state: .connected, accessState: .authorized, endpoint: "https://mcp.example.test/mcp"),
+        tunnel: TunnelSnapshot = TunnelSnapshot(state: .connected, endpoint: "https://mcp.example.test/mcp"),
         compatibilityStatus: MCPCompatibilityStatus = .compatible,
         connectorSync: MCPConnectorSyncStatus = .unknown,
         receipt: ChatGPTOnboardingReceipt? = nil,
-        managedIngressProven: Bool = false,
     ) -> DesktopProductReadinessSnapshot {
         let compatibility = MCPCompatibilityState(
             currentRuntime: nil,
@@ -225,7 +156,6 @@ struct DesktopProductReadinessTests {
             tunnel: tunnel,
             compatibility: compatibility,
             onboardingReceipt: receipt,
-            managedIngressProven: managedIngressProven,
         )
     }
 }

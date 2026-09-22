@@ -2,11 +2,15 @@ import { createHash, randomUUID } from "node:crypto";
 import { Prisma, type PrismaClient } from "@prisma/client";
 import {
   GOAL_GIT_CUSTODY_CONTRACT_VERSION,
+  canonicalGoalVersionBytes,
   computeWriterLeaseDigest,
   evaluateGoalGitCustody,
   goalGitCustodyIdentityDigest,
   parseWriterLease,
+  parseGoalContractPayload,
+  parseGoalVersionPredecessorAnchor,
   parseGoalGitCustodyEvaluationInput,
+  type GoalVersionPredecessorAnchor,
   type GoalGitCustodyDecision,
   type GoalGitCustodyEvaluationInput,
 } from "@planloop/shared-contracts";
@@ -485,6 +489,167 @@ async function assertionForGoal(tx: Tx, goalId: string, assertion: GoalGitCustod
   if (!aggregate || aggregate.goalId !== goalId || aggregate.identityDigest !== assertion.identityDigest) fail("GOAL_GIT_CUSTODY_ASSERTION_INVALID", "the custody assertion does not match the predecessor Goal");
   if (aggregate.currentRevision !== assertion.revision) fail("CUSTODY_STALE", "the predecessor custody revision is stale");
   return readbackForCustody(tx, aggregate);
+}
+
+/**
+ * Validate an explicit same-Goal predecessor anchor without applying the
+ * cross-Goal successor admission policy.  This is intentionally a separate
+ * path from assertAuthoritativePredecessorCustody: continuation needs the
+ * exact historical identity, while successor admission additionally requires
+ * terminal source-custody policy.
+ */
+export async function assertAuthoritativePredecessorAnchor(
+  prismaOrTx: PrismaClient | Tx,
+  goalId: string,
+  anchor: GoalVersionPredecessorAnchor,
+): Promise<void> {
+  const db = prismaOrTx as Db;
+  const work = async (tx: Tx) => {
+    if (!hasModel(tx)) fail("RUNTIME_NOT_READY", "Goal Git custody persistence is not configured", 503);
+    try {
+      // Keep the public validator fail-closed even when called directly from a
+      // JavaScript boundary rather than through parseGoalContractPayload.
+      anchor = parseGoalVersionPredecessorAnchor(anchor);
+    } catch {
+      fail("GOAL_PREDECESSOR_ANCHOR_INVALID", "the same-Goal predecessor anchor is invalid", 409);
+    }
+
+    const goal = tx.goal?.findUnique ? await tx.goal.findUnique({ where: { id: goalId } }) : null;
+    if (!goal || goal.id !== goalId) fail("GOAL_PREDECESSOR_NOT_FOUND", "the predecessor Goal was not found", 404);
+    if (typeof tx.$queryRaw === "function") {
+      // Lock every explicitly named historical row before validating the
+      // cross-table identity.  This prevents a concurrent append/rebind from
+      // producing a mixed predecessor state during admission.
+      await tx.$queryRaw`SELECT "id" FROM "GoalVersion" WHERE "id" = ${anchor.predecessorGoalVersionId}::uuid AND "organizationId" = ${goal.organizationId}::uuid AND "workspaceId" = ${goal.workspaceId}::uuid AND "goalId" = ${goalId}::uuid FOR UPDATE`;
+      await tx.$queryRaw`SELECT "id" FROM "GoalRepoBinding" WHERE "id" = ${anchor.predecessorGoalRepoBindingId}::uuid AND "organizationId" = ${goal.organizationId}::uuid AND "workspaceId" = ${goal.workspaceId}::uuid AND "goalId" = ${goalId}::uuid FOR UPDATE`;
+      await tx.$queryRaw`SELECT "id" FROM "GoalGitCustody" WHERE "id" = ${anchor.custodyId}::uuid AND "organizationId" = ${goal.organizationId}::uuid AND "workspaceId" = ${goal.workspaceId}::uuid AND "goalId" = ${goalId}::uuid FOR UPDATE`;
+      await tx.$queryRaw`SELECT "id" FROM "GoalGitCustodyRevision" WHERE "custodyId" = ${anchor.custodyId}::uuid AND "revision" = ${anchor.revision} FOR UPDATE`;
+    }
+
+    const findExactlyOne = async (
+      model: any,
+      where: Record<string, unknown>,
+      missingCode: string,
+      label: string,
+    ): Promise<any> => {
+      if (!model) fail("RUNTIME_NOT_READY", `${label} persistence is not configured`, 503);
+      if (typeof model.findMany === "function") {
+        const rows = await model.findMany({ where });
+        if (rows.length === 0) fail(missingCode, `the predecessor ${label} was not found`, 404);
+        if (rows.length !== 1) fail("GOAL_PREDECESSOR_ANCHOR_AMBIGUOUS", `the predecessor ${label} is ambiguous`);
+        return rows[0];
+      }
+      const row = typeof model.findUnique === "function" ? await model.findUnique({ where: { id: where.id } }) : null;
+      if (!row) fail(missingCode, `the predecessor ${label} was not found`, 404);
+      return row;
+    };
+
+    const version = await findExactlyOne(tx.goalVersion, {
+      id: anchor.predecessorGoalVersionId,
+      organizationId: goal.organizationId,
+      workspaceId: goal.workspaceId,
+      goalId,
+    }, "GOAL_PREDECESSOR_GOAL_VERSION_NOT_FOUND", "GoalVersion");
+    if (version.id !== anchor.predecessorGoalVersionId || version.goalId !== goalId || version.organizationId !== goal.organizationId || version.workspaceId !== goal.workspaceId) {
+      fail("GOAL_PREDECESSOR_HISTORICAL_STATE_MISMATCH", "the predecessor GoalVersion is outside the Goal scope");
+    }
+    if (!["ACTIVE", "SUPERSEDED", "ARCHIVED"].includes(version.status)) {
+      fail("GOAL_PREDECESSOR_HISTORICAL_STATE_MISMATCH", "the predecessor GoalVersion is not an accepted historical state");
+    }
+    if (typeof version.contractDigest !== "string" || !/^[a-f0-9]{64}$/i.test(version.contractDigest) || !Number.isInteger(version.contractSchemaVersion) || version.contractSchemaVersion < 1) {
+      fail("GOAL_PREDECESSOR_HISTORICAL_STATE_MISMATCH", "the predecessor GoalVersion contract authority is invalid");
+    }
+    try {
+      const contractPayload = parseGoalContractPayload(version.contractPayload);
+      const contractDigest = createHash("sha256").update(canonicalGoalVersionBytes(contractPayload, version.contractSchemaVersion)).digest("hex");
+      if (contractDigest !== version.contractDigest.toLowerCase()) {
+        fail("GOAL_PREDECESSOR_HISTORICAL_STATE_MISMATCH", "the predecessor GoalVersion contract digest is invalid");
+      }
+    } catch (error) {
+      if (error instanceof CloudDomainError) throw error;
+      fail("GOAL_PREDECESSOR_HISTORICAL_STATE_MISMATCH", "the predecessor GoalVersion contract is invalid");
+    }
+
+    const binding = await findExactlyOne(tx.goalRepoBinding, {
+      id: anchor.predecessorGoalRepoBindingId,
+      organizationId: goal.organizationId,
+      workspaceId: goal.workspaceId,
+      goalId,
+    }, "GOAL_PREDECESSOR_GOAL_REPO_BINDING_NOT_FOUND", "GoalRepoBinding");
+    if (binding.id !== anchor.predecessorGoalRepoBindingId || binding.organizationId !== goal.organizationId || binding.workspaceId !== goal.workspaceId || binding.goalId !== goalId || binding.goalVersionId !== version.id || binding.goalVersion !== version.version) {
+      fail("GOAL_PREDECESSOR_HISTORICAL_STATE_MISMATCH", "the predecessor GoalRepoBinding does not match the GoalVersion");
+    }
+
+    const custodyWhere = {
+      id: anchor.custodyId,
+      organizationId: goal.organizationId,
+      workspaceId: goal.workspaceId,
+      goalId,
+    };
+    let custody: any | null = null;
+    if (typeof tx.goalGitCustody.findMany === "function") {
+      const rows = await tx.goalGitCustody.findMany({ where: custodyWhere });
+      if (rows.length === 0) fail("GOAL_PREDECESSOR_CUSTODY_NOT_FOUND", "the predecessor custody identity was not found", 404);
+      if (rows.length !== 1) fail("GOAL_PREDECESSOR_ANCHOR_AMBIGUOUS", "the predecessor custody identity is ambiguous");
+      custody = rows[0];
+    } else if (typeof tx.goalGitCustody.findFirst === "function") {
+      custody = await tx.goalGitCustody.findFirst({ where: custodyWhere });
+      if (!custody) fail("GOAL_PREDECESSOR_CUSTODY_NOT_FOUND", "the predecessor custody identity was not found", 404);
+    }
+    custody = custody ? (await lockCustody(tx, custody.id) ?? custody) : null;
+    if (!custody || custody.id !== anchor.custodyId) fail("GOAL_PREDECESSOR_CUSTODY_NOT_FOUND", "the predecessor custody identity was not found", 404);
+    if (custody.organizationId !== goal.organizationId || custody.workspaceId !== goal.workspaceId || custody.goalId !== goalId || custody.repositoryId !== binding.repositoryId || custody.repositoryBindingId !== binding.id || custody.goalVersionId !== version.id) {
+      fail("GOAL_PREDECESSOR_HISTORICAL_STATE_MISMATCH", "the predecessor custody identity does not match the Goal, GoalVersion, and GoalRepoBinding");
+    }
+    if (custody.identityDigest !== anchor.identityDigest) fail("GOAL_PREDECESSOR_IDENTITY_MISMATCH", "the predecessor custody identity digest does not match the anchor");
+    if (!Number.isInteger(custody.currentRevision) || custody.currentRevision < 1 || custody.currentRevision !== anchor.revision) {
+      fail("GOAL_PREDECESSOR_CUSTODY_STALE", "the predecessor custody revision is stale");
+    }
+
+    let revision: any | null = null;
+    if (typeof tx.goalGitCustodyRevision.findMany === "function") {
+      const rows = await tx.goalGitCustodyRevision.findMany({ where: { custodyId: custody.id, revision: anchor.revision } });
+      if (rows.length === 0) fail("GOAL_PREDECESSOR_CUSTODY_REVISION_NOT_FOUND", "the predecessor custody revision was not found", 404);
+      if (rows.length !== 1) fail("GOAL_PREDECESSOR_ANCHOR_AMBIGUOUS", "the predecessor custody revision is ambiguous");
+      revision = rows[0];
+    } else {
+      revision = await findRevision(tx, custody.id, { revision: anchor.revision });
+      if (!revision) fail("GOAL_PREDECESSOR_CUSTODY_REVISION_NOT_FOUND", "the predecessor custody revision was not found", 404);
+    }
+    if (revision.custodyId !== custody.id || revision.revision !== anchor.revision || revision.identityDigest !== anchor.identityDigest || revision.goalId !== goalId || revision.organizationId !== goal.organizationId || revision.workspaceId !== goal.workspaceId || revision.mode !== custody.mode) {
+      fail("GOAL_PREDECESSOR_HISTORICAL_STATE_MISMATCH", "the predecessor custody revision is mixed with another historical state");
+    }
+
+    let read: GoalGitCustodyReadback;
+    try {
+      read = readback(custody, revision);
+    } catch (error) {
+      if (error instanceof CloudDomainError) throw error;
+      fail("GOAL_PREDECESSOR_HISTORICAL_STATE_MISMATCH", "the predecessor custody ledger is invalid", 500);
+    }
+    const evaluation = read.evaluation;
+    const evaluationScope = evaluation.mode === "SOURCE_CHANGE"
+      ? { goalId: evaluation.acceptedIdentity.goalId, goalVersionId: evaluation.acceptedIdentity.goalVersionId, repositoryBindingId: evaluation.acceptedIdentity.repositoryBindingId }
+      : { goalId: evaluation.goalId, goalVersionId: evaluation.goalVersionId, repositoryBindingId: evaluation.repositoryBindingId };
+    if (evaluationScope.goalId !== goalId || evaluationScope.goalVersionId !== version.id || evaluationScope.repositoryBindingId !== binding.id) {
+      fail("GOAL_PREDECESSOR_HISTORICAL_STATE_MISMATCH", "the predecessor custody evaluation references mixed historical revisions");
+    }
+    if (evaluationIdentityDigest(evaluation) !== anchor.identityDigest) {
+      fail("GOAL_PREDECESSOR_IDENTITY_MISMATCH", "the predecessor custody evaluation identity does not match the anchor");
+    }
+    const storedAcceptedIdentity = custody.acceptedIdentity === Prisma.DbNull ? null : custody.acceptedIdentity ?? null;
+    const expectedAcceptedIdentity = evaluation.mode === "SOURCE_CHANGE" ? evaluation.acceptedIdentity : null;
+    if (stableSerialize(storedAcceptedIdentity) !== stableSerialize(expectedAcceptedIdentity)) {
+      fail("GOAL_PREDECESSOR_HISTORICAL_STATE_MISMATCH", "the predecessor custody accepted identity is mixed with another historical state");
+    }
+    if (evaluation.mode === "SOURCE_CHANGE") {
+      if (custody.custodyRevision !== evaluation.acceptedIdentity.custodyRevision || goalGitCustodyIdentityDigest(evaluation.acceptedIdentity) !== anchor.identityDigest) {
+        fail("GOAL_PREDECESSOR_IDENTITY_MISMATCH", "the predecessor accepted custody identity does not match the anchor");
+      }
+    }
+  };
+  if (typeof db.$transaction === "function") await serializable(db, work);
+  else await work(db);
 }
 
 function successorAllowed(read: GoalGitCustodyReadback): void {

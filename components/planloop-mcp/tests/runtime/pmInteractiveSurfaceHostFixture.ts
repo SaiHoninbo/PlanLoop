@@ -264,9 +264,13 @@ export async function launchPmSurfaceHost(
       } else if (message.method === "tools/call") {
         try {
           const result = await window.__pmHostCallTool(message.params.name, message.params.arguments || {});
-          event.source.postMessage({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { name: message.params.name, result } }, "*");
+          const requestId = message.id;
+          const params = result && typeof result === "object" && !Array.isArray(result) && "error" in result
+            ? { _meta: { requestId }, name: message.params.name, error: (result as any).error }
+            : { _meta: { requestId }, name: message.params.name, result };
+          event.source.postMessage({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params }, "*");
         } catch (error) {
-          event.source.postMessage({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { name: message.params.name, result: { isError: true, error: String(error) } } }, "*");
+          event.source.postMessage({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { _meta: { requestId: message.id }, name: message.params.name, error: { code: "HOST_TOOL_CALL_FAILED", message: String(error) } } }, "*");
         }
       } else if (message.method === "ui/resource-teardown" && message.id !== undefined) {
         event.source.postMessage({ jsonrpc: "2.0", id: message.id, result: {} }, "*");

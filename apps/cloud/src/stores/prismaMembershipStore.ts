@@ -7,34 +7,12 @@ import {
   type OwnerSubjectReadbackPersistence,
   type OwnerSubjectRebindPersistence,
 } from "../ownerSubjectRebindService.js";
-import type {
-  FreshSessionDiscoveryIdentityStatus,
-  FreshSessionDiscoveryRepositoryCandidate,
-  FreshSessionDiscoveryWorkspaceCandidate,
-} from "@planloop/shared-contracts";
 
 export interface MembershipResolution {
   membershipActive: boolean;
   role: string;
   membershipId?: string | null;
   userId?: string | null;
-}
-
-export interface SubjectIdentityResolution {
-  status: import("../subjectIdentity.js").SubjectHashMatchStatus;
-  userId: string | null;
-}
-
-export interface FreshSessionWorkspaceResolution {
-  identityResolution: FreshSessionDiscoveryIdentityStatus;
-  userId: string | null;
-  workspaces: readonly FreshSessionDiscoveryWorkspaceCandidate[];
-  truncated: boolean;
-}
-
-export interface FreshSessionRepositoryResolution {
-  repositories: readonly FreshSessionDiscoveryRepositoryCandidate[];
-  truncated: boolean;
 }
 
 export interface MembershipClaimRequest {
@@ -86,6 +64,7 @@ export interface SubjectHashRehashTargetBinding extends SubjectHashRehashTargetP
 }
 
 const AUTHORITY_ROLES = ["workspace_owner", "workspace_admin"] as const;
+const PLANLOOP_NATIVE_HUMAN_PROVIDER_ID = "planloop-native-human";
 
 class RecoveryNotAppliedError extends Error {}
 
@@ -107,6 +86,30 @@ function isDigest(value: string): boolean {
   return /^[0-9a-f]{64}$/i.test(value);
 }
 
+function isUuid(value: unknown): value is string {
+  return typeof value === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu.test(value);
+}
+
+/**
+ * Native bearers are already signature-validated by nativeHumanAuthService,
+ * but this resolver repeats the structural checks before bypassing the
+ * legacy subject-hash compatibility path. This makes User + Membership the
+ * exact durable authority for native identity.
+ */
+function nativePrincipalClaims(identity: ValidatedCloudIdentity): { userId: string; membershipId: string } | null {
+  const userId = identity.claims.pl_user;
+  const membershipId = identity.claims.pl_membership;
+  if (
+    identity.providerBindingId !== PLANLOOP_NATIVE_HUMAN_PROVIDER_ID
+    || identity.claims.pl_identity_authority !== "PLANLOOP_NATIVE"
+    || identity.claims.pl_org !== identity.organizationId
+    || !isUuid(userId)
+    || !isUuid(membershipId)
+    || identity.subject !== `planloop-native-user:${userId}`
+  ) return null;
+  return { userId, membershipId };
+}
+
 export class PrismaMembershipStore implements OwnerSubjectRebindPersistence, OwnerSubjectReadbackPersistence {
   constructor(
     private readonly prisma: PrismaClient,
@@ -115,94 +118,28 @@ export class PrismaMembershipStore implements OwnerSubjectRebindPersistence, Own
     private readonly rehashAuthorizer: SubjectHashRehashAuthorizer | null = null,
   ) {}
 
-  /** Read-only identity classification used by fresh-session discovery. */
-  async resolveSubjectIdentity(identity: ValidatedCloudIdentity): Promise<SubjectIdentityResolution> {
-    const { currentHash, previousHash, users } = await this.resolveIdentityUsers(identity);
-    const match = classifySubjectHashMatches({ currentHash, previousHash, matches: users });
-    return { status: match.status, userId: match.userId ?? null };
-  }
-
-  /**
-   * Account-auth access tokens carry a Cloud-signed subject_hash for the
-   * already-resolved PlanLoop User.  External provider bearer tokens do not;
-   * those continue through the issuer/subject HMAC path.  Keeping this
-   * distinction here lets the modern fresh-session route consume the current
-   * upstream account-auth identity without trusting a caller-supplied user id.
-   */
-  private async resolveIdentityUsers(identity: ValidatedCloudIdentity): Promise<{
-    currentHash: string;
-    previousHash: string | undefined;
-    users: { id: string; subjectHash: string }[];
-  }> {
-    const tokenSubjectHash = typeof identity.claims?.subject_hash === "string" && identity.claims.subject_hash.length > 0
-      ? identity.claims.subject_hash
-      : null;
-    const currentHash = tokenSubjectHash ?? deriveSubjectHash(identity.normalizedIssuer, identity.subject, this.subjectHashSecret);
-    const previousHash = tokenSubjectHash ? undefined : this.previousSubjectHashSecret ? deriveSubjectHash(identity.normalizedIssuer, identity.subject, this.previousSubjectHashSecret) : undefined;
-    const users = (await this.prisma.user.findMany({ where: { subjectHash: { in: previousHash ? [currentHash, previousHash] : [currentHash] } }, select: { id: true, subjectHash: true } }))
-      .filter((user): user is { id: string; subjectHash: string } => typeof user.subjectHash === "string");
-    return { currentHash, previousHash, users };
-  }
-
-  /** Read-only fresh-session workspace discovery; it never creates authority. */
-  async resolveFreshSessionWorkspaces(identity: ValidatedCloudIdentity): Promise<FreshSessionWorkspaceResolution> {
-    const { currentHash, previousHash, users } = await this.resolveIdentityUsers(identity);
-    const match = classifySubjectHashMatches({ currentHash, previousHash, matches: users });
-    if (match.status === "NONE") return { identityResolution: "NONE", userId: null, workspaces: [], truncated: false };
-    if (match.status === "AMBIGUOUS" || match.status === "SAME_USER_DUAL_MATCH" || !match.userId) {
-      return { identityResolution: match.status, userId: null, workspaces: [], truncated: false };
-    }
-    const rows = await this.prisma.membership.findMany({
-      where: { userId: match.userId, status: MembershipStatus.ACTIVE, workspace: { active: true, organizationId: identity.organizationId, organization: { active: true } } },
-      orderBy: [{ workspaceId: "asc" }, { id: "asc" }],
-      take: 33,
-      select: { id: true, role: true, workspaceId: true, workspace: { select: { organizationId: true, displayName: true, active: true } } },
-    });
-    const workspaceIds = new Set<string>();
-    const workspaces = rows.slice(0, 32).map((row, index) => {
-      if (!row || typeof row.workspaceId !== "string" || workspaceIds.has(row.workspaceId) || typeof row.id !== "string" || typeof row.role !== "string" || row.role.length < 1 || row.role.length > 64 || !row.workspace || row.workspace.organizationId !== identity.organizationId || row.workspace.active !== true || typeof row.workspace.displayName !== "string" || row.workspace.displayName.length < 1 || row.workspace.displayName.length > 256) {
-        throw new CloudDomainError("FRESH_SESSION_WORKSPACE_CANDIDATE_INVALID", `fresh-session workspace candidate ${index + 1} is invalid`, 503);
-      }
-      workspaceIds.add(row.workspaceId);
-      return { organizationId: row.workspace.organizationId, workspaceId: row.workspaceId, membershipId: row.id, role: row.role, status: "ACTIVE" as const, displayName: row.workspace.displayName };
-    });
-    return { identityResolution: match.status, userId: match.userId, workspaces, truncated: rows.length > 32 };
-  }
-
-  /** Read-only repository discovery is scoped to active MembershipRepositoryAssignment rows. */
-  async resolveFreshSessionRepositories(identity: ValidatedCloudIdentity, workspaceId: string): Promise<FreshSessionRepositoryResolution> {
-    const { currentHash, previousHash, users } = await this.resolveIdentityUsers(identity);
-    const match = classifySubjectHashMatches({ currentHash, previousHash, matches: users });
-    if (match.status === "NONE" || match.status === "AMBIGUOUS" || match.status === "SAME_USER_DUAL_MATCH" || !match.userId) return { repositories: [], truncated: false };
-    const membership = await this.prisma.membership.findFirst({ where: { userId: match.userId, workspaceId, status: MembershipStatus.ACTIVE, workspace: { active: true, organizationId: identity.organizationId, organization: { active: true } } }, select: { id: true } });
-    if (!membership) return { repositories: [], truncated: false };
-    const db = this.prisma as any;
-    if (!db.membershipRepositoryAssignment?.findMany) throw new CloudDomainError("FRESH_SESSION_REPOSITORY_RESOLUTION_UNAVAILABLE", "fresh-session repository candidate readback is not configured", 503);
-    let rows: any[];
-    try {
-      rows = await db.membershipRepositoryAssignment.findMany({
-        where: { organizationId: identity.organizationId, workspaceId, membershipId: membership.id, repository: { status: "ACTIVE" } },
-        orderBy: [{ repositoryId: "asc" }], take: 33,
-        select: { repositoryId: true, repository: { select: { id: true, organizationId: true, workspaceId: true, displayName: true, status: true, repositoryAliases: { where: { kind: "CANONICAL" }, orderBy: [{ normalizedAlias: "asc" }], take: 2, select: { alias: true, normalizedAlias: true } } } } },
-      });
-    } catch {
-      throw new CloudDomainError("FRESH_SESSION_REPOSITORY_RESOLUTION_UNAVAILABLE", "fresh-session repository candidate readback is unavailable", 503);
-    }
-    if (!Array.isArray(rows)) throw new CloudDomainError("FRESH_SESSION_REPOSITORY_RESOLUTION_UNAVAILABLE", "fresh-session repository candidate readback is unavailable", 503);
-    const repositories = rows.slice(0, 32).map((row, index) => {
-      const repository = row?.repository;
-      const canonicals = Array.isArray(repository?.repositoryAliases) ? repository.repositoryAliases : [];
-      const canonical = canonicals.length === 1 ? canonicals[0] : null;
-      if (!row || typeof row.repositoryId !== "string" || !repository || repository.id !== row.repositoryId || repository.organizationId !== identity.organizationId || repository.workspaceId !== workspaceId || repository.status !== "ACTIVE" || !canonical || typeof canonical.alias !== "string" || typeof canonical.normalizedAlias !== "string" || canonical.alias !== canonical.normalizedAlias || !/^[a-z0-9][a-z0-9._-]{0,63}$/.test(canonical.normalizedAlias) || typeof repository.displayName !== "string" || repository.displayName.length < 1 || repository.displayName.length > 256) {
-        throw new CloudDomainError("FRESH_SESSION_REPOSITORY_CANDIDATE_INVALID", `fresh-session repository candidate ${index + 1} is invalid`, 503);
-      }
-      return { organizationId: identity.organizationId, workspaceId, repositoryId: row.repositoryId, canonicalAlias: canonical.normalizedAlias, displayName: repository.displayName, status: "ACTIVE" as const };
-    });
-    return { repositories, truncated: rows.length > 32 };
-  }
-
   async resolveMembership(identity: ValidatedCloudIdentity, workspaceId: string): Promise<MembershipResolution> {
-    const { currentHash, previousHash, users } = await this.resolveIdentityUsers(identity);
+    const native = nativePrincipalClaims(identity);
+    if (native) {
+      const membership = await (this.prisma as any).membership.findFirst({
+        where: {
+          id: native.membershipId,
+          userId: native.userId,
+          workspaceId,
+          status: MembershipStatus.ACTIVE,
+          user: { active: true },
+          workspace: { active: true, organizationId: identity.organizationId, organization: { active: true } },
+        },
+        select: { id: true, role: true, userId: true },
+      });
+      if (!membership) return { membershipActive: false, role: "", membershipId: null, userId: native.userId };
+      return { membershipActive: true, role: membership.role, membershipId: membership.id, userId: membership.userId };
+    }
+    const subjectHashIssuer = identity.subjectHashIssuer ?? identity.normalizedIssuer;
+    const subjectHashSubject = identity.subjectHashSubject ?? identity.subject;
+    const currentHash = deriveSubjectHash(subjectHashIssuer, subjectHashSubject, this.subjectHashSecret);
+    const previousHash = this.previousSubjectHashSecret ? deriveSubjectHash(subjectHashIssuer, subjectHashSubject, this.previousSubjectHashSecret) : undefined;
+    const users = await this.prisma.user.findMany({ where: { subjectHash: { in: previousHash ? [currentHash, previousHash] : [currentHash] } }, select: { id: true, subjectHash: true } });
     const match = classifySubjectHashMatches({ currentHash, previousHash, matches: users });
     if (match.status === "NONE" || match.status === "AMBIGUOUS" || match.status === "SAME_USER_DUAL_MATCH" || !match.userId) {
       return { membershipActive: false, role: "", membershipId: null, userId: null };
@@ -259,7 +196,7 @@ export class PrismaMembershipStore implements OwnerSubjectRebindPersistence, Own
     if (!sameDigest(subjectHashFingerprint(currentHash), targetFingerprint)) throw new CloudDomainError("SUBJECT_HASH_COMPATIBILITY_FINGERPRINT_MISMATCH", "subject hash target fingerprint does not match identity", 409);
     const previousHash = this.previousSubjectHashSecret ? deriveSubjectHash(identity.normalizedIssuer, identity.subject, this.previousSubjectHashSecret) : undefined;
     return this.prisma.$transaction(async (tx) => {
-      const users = (await tx.user.findMany({ where: { subjectHash: { in: previousHash ? [currentHash, previousHash] : [currentHash] } }, select: { id: true, subjectHash: true } })).filter((user): user is { id: string; subjectHash: string } => typeof user.subjectHash === "string");
+      const users = await tx.user.findMany({ where: { subjectHash: { in: previousHash ? [currentHash, previousHash] : [currentHash] } }, select: { id: true, subjectHash: true } });
       const plan = planSubjectHashRehash({ currentHash, previousHash, matches: users });
       if (plan.status === "AMBIGUOUS") return { status: "AMBIGUOUS", targetFingerprint };
       if (!plan.userId) return { status: "NO_MATCH", targetFingerprint };
@@ -294,7 +231,7 @@ export class PrismaMembershipStore implements OwnerSubjectRebindPersistence, Own
     const currentHash = deriveSubjectHash(identity.normalizedIssuer, identity.subject, this.subjectHashSecret);
     const previousHash = deriveSubjectHash(identity.normalizedIssuer, identity.subject, this.previousSubjectHashSecret);
     return this.prisma.$transaction(async (tx) => {
-      const users = (await tx.user.findMany({ where: { subjectHash: { in: [currentHash, previousHash] } }, select: { id: true, subjectHash: true } })).filter((user): user is { id: string; subjectHash: string } => typeof user.subjectHash === "string");
+      const users = await tx.user.findMany({ where: { subjectHash: { in: [currentHash, previousHash] } }, select: { id: true, subjectHash: true } });
       const plan = planSubjectHashRehash({ currentHash, previousHash, matches: users });
       if (plan.status === "AMBIGUOUS") throw new CloudDomainError("SUBJECT_HASH_COMPATIBILITY_AMBIGUOUS", "subject hash compatibility match is ambiguous", 409);
       if (plan.status === "NO_REHASH") return plan.userId ? { status: "NEW_ONLY", userId: plan.userId } : { status: "NO_MATCH" };
@@ -340,7 +277,7 @@ export class PrismaMembershipStore implements OwnerSubjectRebindPersistence, Own
     }
     return this.prisma.$transaction(async (tx) => {
       const user = await tx.user.findUnique({ where: { id: binding.targetUserId }, select: { id: true, subjectHash: true } });
-      if (!user || typeof user.subjectHash !== "string") throw new CloudDomainError("SUBJECT_HASH_COMPATIBILITY_AUTHORITY_UNRESOLVED", "subject hash target user is unresolved", 409);
+      if (!user) throw new CloudDomainError("SUBJECT_HASH_COMPATIBILITY_AUTHORITY_UNRESOLVED", "subject hash target user is unresolved", 409);
       const membership = await tx.membership.findFirst({
         where: { userId: user.id, workspaceId, status: MembershipStatus.ACTIVE, role: { in: [...AUTHORITY_ROLES] }, workspace: { active: true, organizationId: identity.organizationId, organization: { active: true } } },
         select: { id: true },
@@ -485,9 +422,6 @@ export class PrismaMembershipStore implements OwnerSubjectRebindPersistence, Own
       if (!membership || membership.user.id !== input.targetUserId || membership.userId !== input.targetUserId || membership.workspaceId !== input.targetWorkspaceId) {
         throw new CloudDomainError("OWNER_READBACK_SCOPE_MISMATCH", "owner readback scope does not match", 409);
       }
-      if (typeof membership.user.subjectHash !== "string") {
-        throw new CloudDomainError("OWNER_READBACK_PRECONDITION", "owner subject identity is unresolved", 409);
-      }
 
       const derivedCurrentHash = deriveSubjectHash(input.identity.normalizedIssuer, input.identity.subject, this.subjectHashSecret);
       const currentIdentityUser = await tx.user.findUnique({ where: { subjectHash: derivedCurrentHash }, select: { id: true } });
@@ -530,7 +464,7 @@ export class PrismaMembershipStore implements OwnerSubjectRebindPersistence, Own
       }
 
       const user = await tx.user.findUnique({ where: { id: input.targetUserId }, select: { id: true, subjectHash: true } });
-      if (!user || user.id !== membership.userId || typeof user.subjectHash !== "string") {
+      if (!user || user.id !== membership.userId) {
         throw new CloudDomainError("OWNER_TARGET_NOT_FOUND", "exact owner target was not found", 409);
       }
       if (!sameDigest(sha256Hex(user.subjectHash), input.expectedHashDigest)) {

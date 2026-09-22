@@ -87,6 +87,11 @@ fi
 mkdir -p "$TEMP_DIR/node_modules/.bin"
 printf '#!/usr/bin/env bash\nexit 0\n' > "$TEMP_DIR/node_modules/.bin/tsc"
 chmod +x "$TEMP_DIR/node_modules/.bin/tsc"
+mkdir -p "$TEMP_DIR/src" "$TEMP_DIR/dist"
+printf 'export const fixture = true;\n' > "$TEMP_DIR/src/index.ts"
+printf '{"name":"fixture","scripts":{"build":"true"}}\n' > "$TEMP_DIR/package.json"
+printf '{"lockfileVersion":3}\n' > "$TEMP_DIR/package-lock.json"
+printf '{"compilerOptions":{}}\n' > "$TEMP_DIR/tsconfig.json"
 cat > "$TEMP_DIR/scripts/start-multi-root-from-file.sh" <<'EOF'
 #!/usr/bin/env bash
 exit 0
@@ -95,7 +100,9 @@ chmod +x "$TEMP_DIR/scripts/start-multi-root-from-file.sh"
 BUILD_LOG="$TEMP_DIR/build-order.log"
 cat > "$TEMP_DIR/bin/npm" <<'EOF'
 #!/usr/bin/env bash
+set -euo pipefail
 printf '%s\n' "$*" >> "$START_FIXED_URL_BUILD_LOG"
+printf 'rebuilt fixture\n' > "$START_FIXED_URL_COMPONENT_ROOT/dist/index.js"
 exit 0
 EOF
 chmod +x "$TEMP_DIR/bin/npm"
@@ -108,6 +115,7 @@ PATH="$TEMP_DIR/bin:/usr/bin:/bin" \
   PLANLOOP_CANONICAL_ROOT="$TEMP_DIR/canonical" \
   PLANLOOP_SHARED_CONTRACTS_ROOT="$TEMP_DIR/shared" \
   START_FIXED_URL_BUILD_LOG="$BUILD_LOG" \
+  START_FIXED_URL_COMPONENT_ROOT="$TEMP_DIR" \
   bash "$TEMP_DIR/scripts/start-fixed-url.sh" >/dev/null
 sed -n '1p' "$BUILD_LOG" | grep -Fxq -- "--prefix $TEMP_DIR/shared run build"
 sed -n '2p' "$BUILD_LOG" | grep -Fxq -- "run build"

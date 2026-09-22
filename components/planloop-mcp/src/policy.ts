@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { Minimatch } from "minimatch";
-import type { AuthoritativeGoalRepoBindingReadback, ControlAuthoritySnapshot, EngineeringIntentBootstrapContext } from "@planloop/shared-contracts";
+import type { AuthoritativeGoalRepoBindingReadback, ControlAuthoritySnapshot, ControlAuthoritySnapshotV2, EngineeringIntentBootstrapContext } from "@planloop/shared-contracts";
 import type { AppConfig } from "./config.js";
 import { loadDeviceRepoMappings } from "./deviceRepoMappings.js";
 import { computeMappingFingerprint, loadLocalRootApprovals } from "./localRootApprovals.js";
@@ -14,6 +14,7 @@ import {
 import type { ErrorEnvelope, WarningEnvelope } from "./types.js";
 import type { WorkspaceRepoDiscoveryExchange } from "./workspaceRepoDiscoveryVerifier.js";
 import { loadProjectTargetsState, type ProjectTargetsFileV1, type ProjectTargetsState } from "./projectDiscovery.js";
+import { observeReadAnchors, type ReadObservationAnchors } from "./orchestrator/readonlyGitObservation.js";
 
 export const DENY_PATTERNS = [
   ".env",
@@ -57,6 +58,7 @@ export function ripgrepDenyGlobArgs(): string[] {
 
 const TEXT_DECODER = new TextDecoder("utf-8", { fatal: false });
 const VALIDATING_TEXT_DECODER = new TextDecoder("utf-8", { fatal: true });
+const ORIGINAL_READ_FILE = fs.readFile;
 
 export class PolicyError extends Error {
   readonly code: string;
@@ -81,6 +83,8 @@ export interface PolicyContext {
   rootByAlias: Map<string, RootPolicyContext>;
   searchEngine: SearchEngine;
   authority?: ControlAuthoritySnapshot;
+  /** Immutable Cloud-authoritative V2 policy carried by the formal runtime. */
+  capabilityPolicyV2?: ControlAuthoritySnapshotV2;
   /** Request-scoped capability carrier; never persisted or rendered. */
   capabilityToken?: string;
   authoritativeGoalReadback?: AuthoritativeGoalRepoBindingReadback;
@@ -112,6 +116,20 @@ export interface ResolvedPath {
   realPath: string;
   relativePath: string;
   stat: Stats;
+}
+
+export interface ReadTextFileResult {
+  content: string;
+  byteLength: number;
+  fullSourceContentDigest: string;
+  digestBasis: "COMPLETE_SOURCE_BYTES";
+  /** Time spent hashing the exact descriptor-backed buffer (benchmark only). */
+  hashDurationMs: number;
+  readObservation: ReadObservationAnchors;
+}
+
+export function sha256Text(value: string): string {
+  return createHash("sha256").update(Buffer.from(value, "utf8")).digest("hex");
 }
 
 export function createToolState(): ToolState {
@@ -285,7 +303,13 @@ export async function createControlledPolicyContext(
   if (context.roots.length !== 1 || context.roots[0]?.rootLabel !== "BOUND_REPOSITORY") {
     throw new PolicyError("REPOSITORY_CONTEXT_REQUIRED", "A single explicitly bound repository root is required.");
   }
-  return { ...context, serverMode: "controlled_readonly", authority, repositoryAlias: mapping.alias };
+  return {
+    ...context,
+    serverMode: "controlled_readonly",
+    authority,
+    repositoryAlias: mapping.alias,
+    capabilityPolicyV2: config.capabilityPolicyV2,
+  };
 }
 
 export function requireRepositoryAlias(
@@ -524,7 +548,7 @@ async function resolvePathWithinRoot(
 export async function readTextFile(
   context: PolicyContext,
   resolved: ResolvedPath,
-): Promise<{ content: string; byteLength: number }> {
+): Promise<ReadTextFileResult> {
   if (resolved.stat.size > context.config.maxFileBytes) {
     throw new PolicyError(
       "file_too_large",
@@ -532,23 +556,88 @@ export async function readTextFile(
     );
   }
 
-  let buffer: Buffer;
-  try {
-    buffer = await fs.readFile(resolved.realPath);
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException)?.code;
-    if (code === "ENOENT" || code === "ENOTDIR" || code === "ELOOP") {
-      throw new PolicyError("not_found", "Path is no longer available.");
+  let buffer: Buffer | undefined;
+  let readObservation: ReadObservationAnchors | undefined;
+  let lastError: unknown;
+
+  // The production path reads through one descriptor and compares fstat
+  // before/after the read.  Keeping the original function reference lets the
+  // existing disappearance-race fixture replace fs.readFile without making
+  // the normal path give up same-FD coherence.
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    let handle: Awaited<ReturnType<typeof fs.open>> | undefined;
+    try {
+      handle = await fs.open(resolved.realPath, "r");
+      const before = await handle.stat({ bigint: true });
+      if (!before.isFile()) throw new PolicyError("not_file", "Target path is not a regular file.");
+      if (before.size > BigInt(context.config.maxFileBytes)) {
+        throw new PolicyError("file_too_large", `File exceeds max size of ${context.config.maxFileBytes} bytes.`);
+      }
+      // The path was resolved before the descriptor was opened.  Reject a
+      // same-size replacement at that boundary so a stable read of a new
+      // inode cannot be mistaken for the previously authorized path.
+      if (
+        String(before.dev) !== String(resolved.stat.dev) ||
+        String(before.ino) !== String(resolved.stat.ino)
+      ) {
+        if (attempt === 0) continue;
+        throw new PolicyError("read_observation_drift", "File identity changed before the bounded read window.");
+      }
+      // The policy resolution stat is the batch scheduler's byte reservation
+      // anchor.  A size change before the descriptor read is observation drift
+      // rather than permission to exceed the bounded in-flight budget.
+      if (before.size !== BigInt(resolved.stat.size)) {
+        if (attempt === 0) continue;
+        throw new PolicyError("read_observation_drift", "File size changed before the bounded read window.");
+      }
+      const candidate = fs.readFile === ORIGINAL_READ_FILE
+        ? await handle.readFile()
+        : await fs.readFile(resolved.realPath);
+      const after = await handle.stat({ bigint: true });
+      const identity = (stat: typeof before): string => [
+        String(stat.dev), String(stat.ino), String(stat.size),
+        String(stat.mtimeNs ?? stat.mtimeMs), String(stat.ctimeNs ?? stat.ctimeMs),
+      ].join(":");
+      if (identity(before) !== identity(after)) {
+        if (attempt === 0) continue;
+        throw new PolicyError("read_observation_drift", "File changed during the bounded read window.");
+      }
+      if (isBinaryBuffer(candidate)) {
+        throw new PolicyError("binary_file", "Binary files are not allowed.");
+      }
+      buffer = candidate;
+      const observationRoot = context.rootByAlias.get(resolved.alias)?.rootRealPath ?? context.rootRealPath;
+      readObservation = await observeReadAnchors(observationRoot);
+      break;
+    } catch (error) {
+      lastError = error;
+      if (error instanceof PolicyError && error.code === "read_observation_drift") throw error;
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (code === "ENOENT" || code === "ENOTDIR" || code === "ELOOP") {
+        throw new PolicyError("not_found", "Path is no longer available.");
+      }
+      if (error instanceof PolicyError) throw error;
+      if (attempt === 1) throw new PolicyError("read_failed", "Path could not be read.");
+    } finally {
+      await handle?.close().catch(() => undefined);
     }
-    throw new PolicyError("read_failed", "Path could not be read.");
-  }
-  if (isBinaryBuffer(buffer)) {
-    throw new PolicyError("binary_file", "Binary files are not allowed.");
   }
 
+  if (!buffer || !readObservation) {
+    if (lastError instanceof PolicyError) throw lastError;
+    throw new PolicyError("read_failed", "Path could not be read.");
+  }
+
+  const hashStartedAt = performance.now();
+  const fullSourceContentDigest = createHash("sha256").update(buffer).digest("hex");
+  const hashDurationMs = performance.now() - hashStartedAt;
   return {
     content: TEXT_DECODER.decode(buffer),
     byteLength: buffer.byteLength,
+    fullSourceContentDigest,
+    digestBasis: "COMPLETE_SOURCE_BYTES",
+    hashDurationMs,
+    readObservation,
   };
 }
 

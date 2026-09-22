@@ -64,17 +64,8 @@ struct EngineeringReadbackField: Equatable, Sendable {
     let reason: String
 }
 
-struct EngineeringRepositoryExecutionCoverage: Equatable, Sendable {
-    let completeness: String
-    let returnedCount: Int
-    let truncated: Bool
-}
-
 struct EngineeringWorkStatusReadback: Equatable, Sendable {
     let goalIntent: EngineeringReadbackField
-    let providerThread: EngineeringProviderThreadReadback?
-    let repositoryExecutions: [EngineeringRepositoryExecutionReadback]
-    let repositoryExecutionCoverage: EngineeringRepositoryExecutionCoverage
     let repository: EngineeringReadbackField
     let branch: EngineeringReadbackField
     let worktree: EngineeringReadbackField
@@ -90,9 +81,6 @@ struct EngineeringWorkStatusReadback: Equatable, Sendable {
 
     static let empty = EngineeringWorkStatusReadback(
         goalIntent: EngineeringReadbackField(value: "未證明 Goal / Intent", status: .notProven, reason: "目前沒有 authoritative Goal / Intent readback。"),
-        providerThread: nil,
-        repositoryExecutions: [],
-        repositoryExecutionCoverage: EngineeringRepositoryExecutionCoverage(completeness: "COMPLETE", returnedCount: 0, truncated: false),
         repository: EngineeringReadbackField(value: "未加入 Repo", status: .unavailable, reason: "先加入本機 Repo 才能建立 readback。"),
         branch: EngineeringReadbackField(value: "未證明 branch", status: .notProven, reason: "目前沒有 branch readback。"),
         worktree: EngineeringReadbackField(value: "未證明 worktree", status: .notProven, reason: "目前沒有 worktree readback。"),
@@ -133,27 +121,18 @@ enum EngineeringWorkStatusReadbackResolver {
         // test-double Cloud response must not turn caller-supplied repository
         // facts into a fresh authoritative claim.
         let observationAttested = authoritative.localObservationAttestation.status == "ATTESTED"
-        let attestedReality = authoritative.localObservation.map {
-            $0.coherence == "COHERENT" && $0.worktreeIdentity == "PROVEN" && $0.goalWorktreeBinding == "PROVEN"
-        } ?? false
         let cloudFreshness = observationAttested
             ? status(from: authoritative.freshness)
             : statusWithoutObservationAttestation(from: authoritative.freshness)
-        let boundedCloudFreshness: EngineeringReadbackStatus = cloudFreshness == .fresh && !attestedReality ? .partial : cloudFreshness
         let localStatus = mergedStatus(
             localObservation?.status,
-            boundedCloudFreshness,
+            cloudFreshness,
         )
         let repository = EngineeringReadbackField(
             value: "\(localObservation?.root.alias ?? authoritative.repository.repositoryId ?? "Repo 未證明") · \(authoritative.repository.canonicalRemoteIdentity ?? "remote 未證明")",
             status: localStatus,
             reason: "Repo identity／binding 來自 Cloud authority；本機 path 仍只在 Desktop 顯示。",
         )
-        let providerThread = providerThread(from: authoritative.providerThread)
-        let repositoryExecutions = authoritative.repositoryExecutions.compactMap(repositoryExecution(from:))
-        let repositoryExecutionCoverage = authoritative.repositoryExecutionCoverage.map {
-            EngineeringRepositoryExecutionCoverage(completeness: $0.completeness, returnedCount: $0.returnedCount, truncated: $0.truncated)
-        } ?? EngineeringRepositoryExecutionCoverage(completeness: "COMPLETE", returnedCount: repositoryExecutions.count, truncated: false)
         let branchValue = authoritative.repository.currentBranch ?? authoritative.repository.branch ?? localObservation?.currentBranch ?? "branch 未證明"
         let branch = EngineeringReadbackField(
             value: branchValue,
@@ -169,7 +148,7 @@ enum EngineeringWorkStatusReadbackResolver {
             value: localStatus.title,
             status: localStatus,
             reason: localObservation.map { observation in
-                let cloudStatus = boundedCloudFreshness
+                let cloudStatus = cloudFreshness
                 return observation.status == cloudStatus
                     ? observation.reason
                     : "\(observation.reason) Cloud freshness=\(authoritative.freshness)；以較保守狀態呈現。"
@@ -202,9 +181,6 @@ enum EngineeringWorkStatusReadbackResolver {
         let continuation = continuation(from: authoritative.reconciliation.decision)
         return EngineeringWorkStatusReadback(
             goalIntent: goal,
-            providerThread: providerThread,
-            repositoryExecutions: repositoryExecutions,
-            repositoryExecutionCoverage: repositoryExecutionCoverage,
             repository: repository,
             branch: branch,
             worktree: worktree,
@@ -218,82 +194,6 @@ enum EngineeringWorkStatusReadbackResolver {
             contentIsReadonly: true,
             executionAuthority: false,
         )
-    }
-
-    private static func providerThread(
-        from cloud: EngineeringWorkStatusCloudProviderThread?,
-    ) -> EngineeringProviderThreadReadback? {
-        guard let cloud,
-              !cloud.providerThreadId.isEmpty,
-              !cloud.providerGoalId.isEmpty else {
-            return nil
-        }
-        let terminalAt = parseDate(cloud.terminalAt)
-        let observedAt = parseDate(cloud.observedAt)
-        let expiresAt = parseDate(cloud.expiresAt)
-        let status: EngineeringReadbackStatus
-        switch cloud.executionState {
-        case "ACTIVE_ATTESTED", "TERMINAL": status = .fresh
-        case "BOUND_NOT_PROVEN": status = .partial
-        default: status = .notProven
-        }
-        return EngineeringProviderThreadReadback(
-            providerGoalID: cloud.providerGoalId,
-            providerThreadID: cloud.providerThreadId,
-            lifecycleState: cloud.executionState,
-            reusable: cloud.reusable,
-            objective: cloud.objective,
-            observedAt: observedAt,
-            expiresAt: expiresAt,
-            terminalDisposition: cloud.terminalDisposition,
-            terminalAt: terminalAt,
-            status: status,
-        )
-    }
-
-    private static func repositoryExecution(
-        from cloud: EngineeringWorkStatusCloudRepositoryExecution,
-    ) -> EngineeringRepositoryExecutionReadback? {
-        guard !cloud.goalId.isEmpty,
-              !cloud.goalRepoBindingId.isEmpty,
-              !cloud.providerGoalId.isEmpty,
-              !cloud.providerThreadBindingId.isEmpty,
-              !cloud.providerThreadId.isEmpty else {
-            return nil
-        }
-        let terminalAt = parseDate(cloud.terminalAt)
-        let observedAt = parseDate(cloud.observedAt)
-        let expiresAt = parseDate(cloud.expiresAt)
-        let status: EngineeringReadbackStatus
-        switch cloud.executionState {
-        case "ACTIVE_ATTESTED", "TERMINAL": status = .fresh
-        case "BOUND_NOT_PROVEN": status = .partial
-        default: status = .notProven
-        }
-        return EngineeringRepositoryExecutionReadback(
-            id: cloud.providerThreadBindingId,
-            goalID: cloud.goalId,
-            goalRef: cloud.goalRef,
-            goalRepoBindingID: cloud.goalRepoBindingId,
-            providerGoalID: cloud.providerGoalId,
-            providerThreadBindingID: cloud.providerThreadBindingId,
-            providerThreadID: cloud.providerThreadId,
-            reusable: cloud.reusable,
-            objective: cloud.objective,
-            lifecycleState: cloud.executionState,
-            observedAt: observedAt,
-            expiresAt: expiresAt,
-            terminalDisposition: cloud.terminalDisposition,
-            terminalAt: terminalAt,
-            status: status,
-        )
-    }
-
-    private static func parseDate(_ raw: String?) -> Date? {
-        guard let raw else { return nil }
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return formatter.date(from: raw) ?? ISO8601DateFormatter().date(from: raw)
     }
 
     private static func status(from raw: String) -> EngineeringReadbackStatus {
@@ -457,9 +357,6 @@ enum EngineeringWorkStatusReadbackResolver {
         }
         return EngineeringWorkStatusReadback(
             goalIntent: goalIntent,
-            providerThread: nil,
-            repositoryExecutions: [],
-            repositoryExecutionCoverage: EngineeringRepositoryExecutionCoverage(completeness: "COMPLETE", returnedCount: 0, truncated: false),
             repository: repositoryField,
             branch: branchField,
             worktree: worktreeField,

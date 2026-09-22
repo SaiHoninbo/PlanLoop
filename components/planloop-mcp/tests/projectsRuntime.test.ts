@@ -126,6 +126,96 @@ test("standalone Projects runtime config requires explicit opt-in for public bin
   assert.equal(parseProjectsRuntimeConfig(["--host", "0.0.0.0", "--public-origin", "https://projects.example.test", "--unsafe-allow-public-bind"]).host, "0.0.0.0");
 });
 
+test("cloud-native profile is deployable on the platform PORT and never selects Cloudflare Access user auth", () => {
+  const names = [
+    "PLANLOOP_MCP_RUNTIME_PROFILE",
+    "PLANLOOP_PROJECTS_HOST",
+    "PLANLOOP_PROJECTS_PORT",
+    "PORT",
+    "PLANLOOP_PROJECTS_PUBLIC_ORIGIN",
+    "PLANLOOP_PROJECTS_CLOUD_URL",
+    "PLANLOOP_CLOUD_URL",
+    "PLANLOOP_PROJECTS_AUTH_MODE",
+  ] as const;
+  const previous = Object.fromEntries(names.map(name => [name, process.env[name]]));
+  try {
+    process.env.PLANLOOP_MCP_RUNTIME_PROFILE = "cloud_native";
+    process.env.PLANLOOP_PROJECTS_HOST = "0.0.0.0";
+    delete process.env.PLANLOOP_PROJECTS_PORT;
+    process.env.PORT = "8080";
+    process.env.PLANLOOP_PROJECTS_PUBLIC_ORIGIN = "https://mcp.example.test";
+    process.env.PLANLOOP_CLOUD_URL = "https://planloop.foodiebro.tech";
+    delete process.env.PLANLOOP_PROJECTS_CLOUD_URL;
+    delete process.env.PLANLOOP_PROJECTS_AUTH_MODE;
+
+    const config = parseProjectsRuntimeConfig([]);
+    assert.equal(config.profile, "cloud_native");
+    assert.equal(config.host, "0.0.0.0");
+    assert.equal(config.port, 8080);
+    assert.equal(config.publicOrigin, "https://mcp.example.test");
+    assert.equal(config.projectsCloudUrl, "https://planloop.foodiebro.tech");
+    assert.equal(config.authMode, "direct_bearer");
+
+    process.env.PLANLOOP_PROJECTS_AUTH_MODE = "cloudflare_access";
+    assert.throws(() => parseProjectsRuntimeConfig([]), /PlanLoop bearer auth only/);
+  } finally {
+    for (const name of names) {
+      const value = previous[name];
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  }
+});
+
+test("cloud-native health readback identifies the remote MCP profile", async () => {
+  await withConfiguredApp({
+    host: "127.0.0.1",
+    port: 0,
+    publicOrigin: "https://mcp.example.test",
+    profile: "cloud_native",
+    authMode: "direct_bearer",
+  }, fakeClient, async baseUrl => {
+    const response = await fetch(`${baseUrl}/health`);
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), {
+      status: "ok",
+      service: "planloop-cloud-native-mcp",
+      endpoint: "/mcp",
+      toolCount: 5,
+      profile: "cloud_native",
+    });
+  });
+});
+
+test("cloud-native MCP transport uses the PlanLoop bearer and never requires a Cloudflare assertion", async () => {
+  let seenBearer: string | undefined;
+  const client = {
+    ...fakeClient,
+    validateHumanIdentity: async (bearer: string) => { seenBearer = bearer; },
+  };
+  await withConfiguredApp({
+    host: "127.0.0.1",
+    port: 0,
+    publicOrigin: "https://mcp.example.test",
+    profile: "cloud_native",
+    authMode: "direct_bearer",
+  }, client, async baseUrl => {
+    const response = await postWithHeaders(baseUrl, {
+      jsonrpc: "2.0",
+      id: 41,
+      method: "tools/list",
+      params: {},
+    }, {
+      accept: "application/json, text/event-stream",
+      "content-type": "application/json",
+      authorization: "Bearer planloop-native-test",
+    });
+    assert.equal(response.status, 200);
+    assert.equal(seenBearer, "Bearer planloop-native-test");
+    assert.match(await response.text(), /projects_list/);
+  });
+});
+
 test("Projects runtime defaults to direct_bearer and forwards the incoming bearer", async () => {
   let seenBearer: string | undefined;
   const client = { ...fakeClient, validateHumanIdentity: async (bearer: string) => { seenBearer = bearer; } };

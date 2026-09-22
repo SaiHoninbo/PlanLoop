@@ -98,9 +98,121 @@ jobs:
       - name: Type-check MCP
         run: npm --prefix components/planloop-mcp run check
 
-      - name: Run MCP semantic projection tests
+      - name: Build MCP for CLI-backed verifiers
+        run: npm --prefix components/planloop-mcp run build
+
+      - name: Run MCP semantic, exact-binding, read-integrity, and D11 tests
         working-directory: components/planloop-mcp
-        run: npm exec -- tsx --test tests/planloopSemantic.test.ts
+        run: |
+          npm exec -- tsx --test tests/planloopSemantic.test.ts tests/appsPmInteractiveSurface.test.ts tests/readFiles.test.ts tests/searchEngine.test.ts tests/d11Diagnostics.test.ts tests/capabilityPolicyV2Runtime.test.ts tests/capability-confinement.test.ts tests/hostile-environment-engineering.test.ts
+          npm exec -- tsx scripts/benchmark-verified-read.ts
+
+  cloud:
+    name: Cloud contracts and canonical migrations
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out pull request
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            packages/shared-contracts/package-lock.json
+            apps/cloud/package-lock.json
+
+      - name: Install shared-contracts dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund --prefix packages/shared-contracts
+
+      - name: Build shared contracts for the Cloud file dependency
+        run: npm --prefix packages/shared-contracts run build
+
+      - name: Install review-skills dependencies for Cloud imports
+        run: npm ci --ignore-scripts --no-audit --no-fund --prefix packages/planloop-review-skills
+
+      - name: Build review skills for the Cloud file dependency
+        run: npm --prefix packages/planloop-review-skills run build
+
+      - name: Install MCP dependencies for Cloud integration imports
+        run: npm ci --ignore-scripts --no-audit --no-fund --prefix components/planloop-mcp
+
+      - name: Install Companion dependencies for Cloud integration imports
+        run: npm ci --ignore-scripts --no-audit --no-fund --prefix runtimes/codex-companion
+
+      - name: Install Cloud dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund --prefix apps/cloud
+
+      - name: Generate Prisma client
+        run: npm --prefix apps/cloud run prisma:generate
+
+      - name: Type-check and build Cloud
+        run: |
+          npm --prefix apps/cloud run check
+          npm --prefix apps/cloud run build
+
+      - name: Validate Prisma schema
+        env:
+          DATABASE_URL: postgresql://planloop:planloop@localhost:5432/planloop
+        run: npm --prefix apps/cloud run prisma:validate
+
+      - name: Run Cloud regression and capability-policy tests
+        run: npm --prefix apps/cloud test
+
+      - name: Guard canonical migration lineage
+        run: |
+          test -f apps/cloud/prisma/migrations/0024_cloud_native_human_auth_email_otp/migration.sql
+          test -f apps/cloud/prisma/migrations/0025_password_credential/migration.sql
+          test -f apps/cloud/prisma/migrations/0026_native_human_auth_principal/migration.sql
+
+  companion:
+    name: Codex Companion
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out pull request
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            packages/shared-contracts/package-lock.json
+            runtimes/codex-companion/package-lock.json
+
+      - name: Install shared-contracts dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund --prefix packages/shared-contracts
+
+      - name: Build shared contracts for the Companion file dependency
+        run: npm --prefix packages/shared-contracts run build
+
+      - name: Install Companion dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund --prefix runtimes/codex-companion
+
+      - name: Check and build Companion
+        run: |
+          npm --prefix runtimes/codex-companion run check
+          npm --prefix runtimes/codex-companion run build
+
+      - name: Run Companion regression tests
+        run: npm --prefix runtimes/codex-companion test
+
+  desktop:
+    name: Desktop Swift contracts
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - name: Check out pull request
+        uses: actions/checkout@v4
+
+      - name: Run Desktop Swift tests
+        run: swift test --package-path apps/desktop-macos
 
   repository-integrity:
     name: Repository integrity

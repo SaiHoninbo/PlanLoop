@@ -118,40 +118,8 @@ test("repo_git_snapshot_get reuses bounded readonly Git observation", async () =
     assert.equal(output.cleanliness, "CLEAN");
     assert.equal(output.alignment, "EQUAL");
     assert.equal(output.network_refresh_performed, false);
-    assert.equal(output.observation_source, "LOCAL_READONLY_GIT");
-    assert.equal(output.observation_coherence, "COHERENT");
-    assert.match(output.observation_id, /^[a-f0-9]{64}$/i);
-    assert.match(output.observed_at, /^\d{4}-\d{2}-\d{2}T/u);
-    assert.match(output.status_digest, /^[a-f0-9]{64}$/i);
-    assert.equal(output.comparison_ref_kind, "LOCAL_REF");
-    assert.equal(output.local_vs_tracking_ref, "NOT_PROVEN");
-    assert.equal(output.local_vs_live_remote, "NOT_PROVEN");
-    assert.equal(output.live_remote.status, "NOT_PROVEN");
-    assert.equal(output.repository_identity.status, "NOT_PROVEN");
-    assert.equal(output.worktree_identity.status, "PROVEN");
-    assert.match(output.worktree_identity.path_digest, /^[a-f0-9]{64}$/i);
-    assert.equal(output.goal_worktree_binding.status, "NOT_PROVEN");
-    assert.equal(output.goal_worktree_binding.freshness, "NOT_PROVEN");
     assert.deepEqual(output.status.paths, []);
     assert.equal(JSON.stringify(output).includes(root), false);
-  } finally {
-    await fs.rm(root, { recursive: true, force: true });
-  }
-});
-
-test("repo_git_snapshot_get distinguishes local tracking refs from live remote state", async () => {
-  const root = await makeRepository();
-  try {
-    const context = await createPolicyContext(parseConfig(["--root-map", `planloop=${root}`]));
-    const output = (await captureHandler(context)({ repository_alias: "planloop", comparison_ref: "origin/main" })).structuredContent;
-    assert.equal(output.comparison_ref_kind, "LOCAL_TRACKING_REF");
-    assert.equal(output.tracking_ref.kind, "LOCAL_TRACKING_REF");
-    assert.equal(output.tracking_ref.freshness, "NOT_PROVEN");
-    assert.equal(output.tracking_ref.provenance, "LOCAL_GIT_REF");
-    assert.equal(output.local_vs_tracking_ref, "ALIGNED");
-    assert.equal(output.local_vs_live_remote, "NOT_PROVEN");
-    assert.equal(output.live_remote.provenance, "NO_LIVE_REMOTE_READBACK");
-    assert.equal(output.network_refresh_performed, false);
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }
@@ -166,8 +134,6 @@ test("repo_git_snapshot_get validates the external controlled alias but reads th
     assert.equal(valid.isError, undefined);
     assert.equal(valid.structuredContent.repository_alias, "external-repo");
     assert.equal(valid.structuredContent.head !== null, true);
-    assert.equal(valid.structuredContent.repository_identity.status, "PROVEN");
-    assert.equal(valid.structuredContent.repository_identity.provenance, "CONTROLLED_BOUND_AUTHORITY");
 
     const mismatch = await handler({ repository_alias: "bound", comparison_ref: "HEAD" });
     assert.equal(mismatch.isError, true);

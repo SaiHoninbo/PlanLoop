@@ -8,6 +8,12 @@ import {
   type EngineeringContextLifecyclePhase,
   type EngineeringContextMatrix,
   type EngineeringContextSourceProvenance,
+  projectEngineeringRealityGovernance,
+  projectFormalRuntimeSelection,
+  type EngineeringRealityGovernanceProjection,
+  type EngineeringRealityGovernanceProjectionInput,
+  type FormalRuntimeObservation,
+  type FormalRuntimeSelectionProjection,
 } from "@planloop/shared-contracts";
 
 export const ENGINEERING_GOAL_STATE_DELIVERY_KIND = "planloop.engineering-goal-state-delivery" as const;
@@ -82,6 +88,13 @@ export interface EngineeringGoalStateDeliveryProjectionOptions {
   readonly authoritativeNotApplicableStages?: readonly GoalProgressStage[];
   readonly materialGate?: MaterialGateObservation;
   readonly verifiedGateCount?: number | null;
+  /** Optional already-reconciled governance readback; never inferred here. */
+  readonly engineeringRealityGovernance?: EngineeringRealityGovernanceProjectionInput;
+  /** Runtime lane facts are evidence-only; authority remains Cloud-owned. */
+  readonly mcpRuntime?: {
+    readonly formal?: FormalRuntimeObservation;
+    readonly legacyDiagnostic?: FormalRuntimeObservation;
+  };
 }
 
 export interface EngineeringGoalStateDeliveryProjection {
@@ -117,6 +130,9 @@ export interface EngineeringGoalStateDeliveryProjection {
   readonly gitCustody: EngineeringContextAuthoritySummary["writer"] | "NOT_PROVEN";
   readonly verifierState: EngineeringContextEvidenceSummary["verification"] | "NOT_PROVEN";
   readonly runtimeReadiness: EngineeringContextMatrix["runtimeCapability"]["value"];
+  readonly engineeringRealityGovernance: EngineeringRealityGovernanceProjection;
+  /** Formal 8888 and legacy 8787 are projected separately; no fallback. */
+  readonly runtimeSelection: FormalRuntimeSelectionProjection;
   readonly sourceMatrixDigest: string;
   readonly contentDigest: string;
 }
@@ -298,6 +314,11 @@ export function projectEngineeringGoalStateDelivery(
     options.criteria ?? [],
     options.authoritativeNotApplicableStages ?? [],
   );
+  const engineeringRealityGovernance = projectEngineeringRealityGovernance(options.engineeringRealityGovernance);
+  const runtimeSelection = projectFormalRuntimeSelection(
+    options.mcpRuntime?.formal,
+    options.mcpRuntime?.legacyDiagnostic,
+  );
   const core = {
     kind: ENGINEERING_GOAL_STATE_DELIVERY_KIND,
     version: ENGINEERING_GOAL_STATE_DELIVERY_VERSION,
@@ -324,6 +345,8 @@ export function projectEngineeringGoalStateDelivery(
       ? matrix.evidenceSummary.value.verification
       : "NOT_PROVEN",
     runtimeReadiness: matrix.runtimeCapability.value,
+    engineeringRealityGovernance,
+    runtimeSelection,
     sourceMatrixDigest: matrix.contentDigest,
   };
   return { ...core, contentDigest: digest(core) };

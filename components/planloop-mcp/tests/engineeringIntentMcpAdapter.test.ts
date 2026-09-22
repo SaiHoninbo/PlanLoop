@@ -9,7 +9,7 @@ import { createReadonlyApp } from "../src/index.js";
 import { createPolicyContext } from "../src/policy.js";
 import { FROZEN_TOOL_NAMES } from "../src/toolSurface.js";
 import { ENGINEERING_INTENT_TOOL_NAMES, PM_INTENT_MCP_PATH } from "../src/pm/engineeringIntentMcp.js";
-import { ENGINEERING_INTENT_KIND, ENGINEERING_INTENT_VERSION, PM_OPERATING_CONTRACT, createFreshSessionWorkContextReadback, engineeringIntentDigest, parseEngineeringIntent, pmOperatingContractDigest } from "@planloop/shared-contracts";
+import { ENGINEERING_INTENT_KIND, ENGINEERING_INTENT_VERSION, PM_OPERATING_CONTRACT, engineeringIntentDigest, parseEngineeringIntent, pmOperatingContractDigest } from "@planloop/shared-contracts";
 
 const organizationId = "00000000-0000-4000-8000-000000000001";
 const workspaceId = "00000000-0000-4000-8000-000000000002";
@@ -59,25 +59,6 @@ const bootstrap = {
   authority: { executionAuthorized: false as const },
 };
 
-const freshZeroWorkspace = createFreshSessionWorkContextReadback({
-  kind: "planloop.fresh-session-work-context-resolution",
-  version: 1,
-  authority: "CLOUD_AUTHORITATIVE",
-  source: "CLOUD_CONTROL_PLANE",
-  observedAt: "2026-09-11T00:00:00.000Z",
-  sessionId: null,
-  repositoryId: null,
-  projectRef: null,
-  identityClassification: "NONE",
-  workspaceScope: { completeness: "COMPLETE", returnedCount: 0, truncated: false },
-  workspaces: [],
-  resolution: "FIRST_USE_ZERO_WORKSPACE",
-  selected: null,
-  workspaceId: null,
-  selectedIntentId: null,
-  executionAuthorized: false,
-});
-
 function parseEvents(body: string): Array<Record<string, unknown>> {
   return body.split(/\r?\n/).flatMap(line => {
     if (!line.startsWith("data:")) return [];
@@ -85,9 +66,9 @@ function parseEvents(body: string): Array<Record<string, unknown>> {
   });
 }
 
-async function withApp(client: unknown, run: (baseUrl: string) => Promise<void>): Promise<void> {
+async function withApp(client: unknown, run: (baseUrl: string) => Promise<void>, authorizeOperation?: (operation: string) => Promise<boolean> | boolean): Promise<void> {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-intent-mcp-"));
-  const app = createReadonlyApp(await createPolicyContext(parseConfig(["--root", root])), { engineeringIntentCloudClient: client as never });
+  const app = createReadonlyApp(await createPolicyContext(parseConfig(["--root", root])), { engineeringIntentCloudClient: client as never, authorizeOperation });
   const server = await new Promise<http.Server>((resolve, reject) => { const candidate = app.listen(0, "127.0.0.1", () => resolve(candidate)); candidate.once("error", reject); });
   const address = server.address(); assert.ok(address && typeof address === "object");
   try { await run(`http://127.0.0.1:${address.port}`); } finally { await new Promise<void>(resolve => server.close(() => resolve())); await fs.rm(root, { recursive: true, force: true }); }
@@ -106,8 +87,6 @@ const fakeClient = {
   },
   createIntent: async (_bearer: string, input: unknown) => { assert.ok(input); return bootstrap; },
   appendRevision: async (_bearer: string, input: unknown) => { assert.ok(input); return bootstrap; },
-  resolveFreshSessionWorkContext: async (_bearer: string, input: unknown) => { assert.deepEqual(input, {}); return freshZeroWorkspace; },
-  readEngineeringWorkStatus: async () => ({ executionAuthority: false, status: "NOT_PROVEN" }),
 };
 
 test("PM Intent write lane is bearer-gated and remains separate from readonly /mcp", async () => {
@@ -120,15 +99,9 @@ test("PM Intent write lane is bearer-gated and remains separate from readonly /m
     assert.equal(listed.status, 200);
     const tools = (parseEvents(listed.body)[0]?.result as { tools?: Array<Record<string, unknown>> } | undefined)?.tools ?? [];
     assert.deepEqual(tools.map(tool => tool.name), ENGINEERING_INTENT_TOOL_NAMES);
-    assert.ok(tools.every(tool => !(FROZEN_TOOL_NAMES as readonly string[]).includes(String(tool.name)) || tool.name === "planloop_engineering_work_status_get"));
+    assert.ok(tools.every(tool => !(FROZEN_TOOL_NAMES as readonly string[]).includes(String(tool.name))));
     assert.deepEqual(tools[0]?.annotations, { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
-    for (const tool of tools.slice(1)) {
-      if (tool.name === "planloop_fresh_session_work_context_get" || tool.name === "planloop_engineering_work_status_get") {
-        assert.deepEqual(tool.annotations, { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
-      } else {
-        assert.deepEqual(tool.annotations, { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false });
-      }
-    }
+    for (const tool of tools.slice(1)) assert.deepEqual(tool.annotations, { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false });
 
     const read = await post(baseUrl, PM_INTENT_MCP_PATH, { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "planloop_pm_context_get", arguments: { intentId: intent.intentId, workspaceId } } });
     assert.equal(read.status, 200);
@@ -160,20 +133,19 @@ test("PM Intent write lane is bearer-gated and remains separate from readonly /m
   });
 });
 
-test("fresh-session work-status tool preserves zero-Workspace readback without intent selection", async () => {
-  await withApp(fakeClient, async baseUrl => {
-    const response = await post(baseUrl, PM_INTENT_MCP_PATH, {
-      jsonrpc: "2.0",
-      id: 7,
-      method: "tools/call",
-      params: { name: "planloop_engineering_work_status_get", arguments: {} },
-    });
-    assert.equal(response.status, 200);
-    const result = parseEvents(response.body)[0]?.result as { structuredContent?: { work_context?: typeof freshZeroWorkspace; engineering_work_status?: unknown; executionAuthorized?: boolean }; isError?: boolean } | undefined;
-    assert.equal(result?.isError, undefined);
-    assert.equal(result?.structuredContent?.work_context?.resolution, "FIRST_USE_ZERO_WORKSPACE");
-    assert.deepEqual(result?.structuredContent?.work_context?.workspaces, []);
-    assert.equal(result?.structuredContent?.engineering_work_status, null);
-    assert.equal(result?.structuredContent?.executionAuthorized, false);
-  });
+test("PM operations honor injected capability admission and deny before Cloud", async () => {
+  let createCalls = 0;
+  const guardedClient = {
+    ...fakeClient,
+    createIntent: async (...args: Parameters<typeof fakeClient.createIntent>) => { createCalls += 1; return fakeClient.createIntent(...args); },
+  };
+  await withApp(guardedClient, async baseUrl => {
+    const denied = await post(baseUrl, PM_INTENT_MCP_PATH, { jsonrpc: "2.0", id: 20, method: "tools/call", params: { name: "planloop_engineering_intent_create", arguments: { organizationId, workspaceId, payload: intent, payloadDigest: engineeringIntentDigest(intent) } } });
+    assert.equal(denied.status, 200);
+    assert.match(denied.body, /FORBIDDEN/);
+    assert.equal(createCalls, 0);
+    const allowed = await post(baseUrl, PM_INTENT_MCP_PATH, { jsonrpc: "2.0", id: 21, method: "tools/call", params: { name: "planloop_pm_context_get", arguments: { intentId: intent.intentId, workspaceId } } });
+    assert.equal(allowed.status, 200);
+    assert.doesNotMatch(allowed.body, /FORBIDDEN/);
+  }, operation => operation === "pm.planloop_pm_context_get");
 });

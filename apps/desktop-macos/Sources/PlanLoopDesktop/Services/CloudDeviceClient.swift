@@ -11,7 +11,7 @@ protocol CloudDeviceClientTraceConfigurable: AnyObject {
     func setTraceHandler(_ handler: (@Sendable (CloudDeviceClientTraceEvent) -> Void)?)
 }
 
-struct OAuthProviderMetadata {
+struct OAuthProviderMetadata: Equatable, Sendable {
     let providerBindingId: String
     let authorizationIssuer: String
     let canonicalAudience: String
@@ -84,6 +84,51 @@ struct ControlSessionResponse: Decodable {
     let activeGoalRef: String?
     let authorityRevision: Int
     let status: String
+    let capabilityPolicyV2: CapabilityPolicyV2Snapshot?
+
+    init(
+        sessionId: String,
+        workspaceId: String,
+        deviceId: String,
+        projectRef: String,
+        repositoryId: String?,
+        activeGoalRef: String?,
+        authorityRevision: Int,
+        status: String,
+        capabilityPolicyV2: CapabilityPolicyV2Snapshot? = nil,
+    ) {
+        self.sessionId = sessionId
+        self.workspaceId = workspaceId
+        self.deviceId = deviceId
+        self.projectRef = projectRef
+        self.repositoryId = repositoryId
+        self.activeGoalRef = activeGoalRef
+        self.authorityRevision = authorityRevision
+        self.status = status
+        self.capabilityPolicyV2 = capabilityPolicyV2
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case sessionId, workspaceId, deviceId, projectRef, repositoryId, activeGoalRef, authorityRevision, status, capabilityPolicyV2
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        sessionId = try container.decode(String.self, forKey: .sessionId)
+        workspaceId = try container.decode(String.self, forKey: .workspaceId)
+        deviceId = try container.decode(String.self, forKey: .deviceId)
+        projectRef = try container.decode(String.self, forKey: .projectRef)
+        repositoryId = try container.decodeIfPresent(String.self, forKey: .repositoryId)
+        activeGoalRef = try container.decodeIfPresent(String.self, forKey: .activeGoalRef)
+        authorityRevision = try container.decode(Int.self, forKey: .authorityRevision)
+        status = try container.decode(String.self, forKey: .status)
+        capabilityPolicyV2 = try container.decodeIfPresent(CapabilityPolicyV2Snapshot.self, forKey: .capabilityPolicyV2)
+    }
+}
+
+private struct ManagedTransportBootstrapRequestBody: Encodable {
+    let sessionId: String
+    let endpointIdentity: String
 }
 
 /// The exact, bounded input needed for the one-time Genesis-created placeholder
@@ -593,6 +638,7 @@ private enum CloudRequestOperation {
     case enrollmentApproval
     case controlSession
     case endpointRegistration
+    case managedTransportBootstrap
     case desktopLeaseAcquire
     case desktopLeaseRelease
     case repositoryDeclaration
@@ -611,6 +657,7 @@ private enum CloudRequestOperation {
         case .enrollmentApproval: return "enrollmentApproval"
         case .controlSession: return "controlSession"
         case .endpointRegistration: return "endpointRegistration"
+        case .managedTransportBootstrap: return "managedTransportBootstrap"
         case .desktopLeaseAcquire: return "desktopLeaseAcquire"
         case .desktopLeaseRelease: return "desktopLeaseRelease"
         case .repositoryDeclaration: return "repositoryDeclaration"
@@ -630,6 +677,7 @@ private enum CloudRequestOperation {
         case .enrollmentStatus, .enrollmentApproval: return "/v1/devices/enrollment-requests/:requestId"
         case .controlSession: return "/v1/control-sessions"
         case .endpointRegistration: return "/v1/devices/:deviceId/endpoint"
+        case .managedTransportBootstrap: return "/v1/devices/:deviceId/managed-transport/bootstrap"
         case .desktopLeaseAcquire: return "/v1/devices/:deviceId/desktop-lease"
         case .desktopLeaseRelease: return "/v1/devices/:deviceId/desktop-lease"
         case .repositoryDeclaration: return "/v1/repositories/declarations"
@@ -739,6 +787,27 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, @unchecked Se
         return provider
     }
 
+    /// Returns the Cloud-owned human-auth contract. This is deliberately a
+    /// local projection of fixed PlanLoop endpoints, not an upstream provider
+    /// discovery response; Desktop never receives issuer/client/JWKS metadata.
+    func discoverPlanLoopHumanAuth() async throws -> OAuthProviderMetadata {
+        guard let authorizationEndpoint = URL(string: "/v1/auth/human/authorize", relativeTo: baseURL)?.absoluteURL,
+              let tokenEndpoint = URL(string: "/v1/auth/human/token", relativeTo: baseURL)?.absoluteURL else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        return OAuthProviderMetadata(
+            providerBindingId: "planloop-first-party-human-auth",
+            authorizationIssuer: baseURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/")),
+            canonicalAudience: "planloop-desktop",
+            authorizationEndpoint: authorizationEndpoint,
+            tokenEndpoint: tokenEndpoint,
+            clientId: "planloop-desktop",
+            scopes: ["openid"],
+            pkceMethod: "S256",
+            redirectUri: Self.desktopOAuthRedirectURI,
+        )
+    }
+
     func requestEnrollmentChallenge(
         accessToken: String,
         deviceId: String,
@@ -844,6 +913,57 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, @unchecked Se
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONEncoder().encode(EndpointRegistrationBody(endpointIdentity: endpointIdentity))
         return try await execute(request, operation: .endpointRegistration)
+    }
+
+    func requestManagedTransportBootstrap(
+        accessToken: String,
+        deviceId: String,
+        organizationId: String,
+        workspaceId: String,
+        membershipId: String,
+        sessionId: String,
+        endpointIdentity: String,
+    ) async throws -> ManagedTransportBootstrapResponse {
+        let request = try makeManagedTransportBootstrapRequest(
+            accessToken: accessToken,
+            deviceId: deviceId,
+            sessionId: sessionId,
+            endpointIdentity: endpointIdentity,
+        )
+        let response: ManagedTransportBootstrapResponse = try await execute(request, operation: .managedTransportBootstrap)
+        do {
+            try response.validate(for: ManagedTransportBootstrapBinding(
+                organizationId: organizationId,
+                deviceId: deviceId,
+                workspaceId: workspaceId,
+                membershipId: membershipId,
+                sessionId: sessionId,
+                endpointIdentity: endpointIdentity,
+            ))
+        } catch {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        return response
+    }
+
+    func makeManagedTransportBootstrapRequest(
+        accessToken: String,
+        deviceId: String,
+        sessionId: String,
+        endpointIdentity: String,
+    ) throws -> URLRequest {
+        var request = bearerRequest(
+            path: "v1/devices/\(deviceId)/managed-transport/bootstrap",
+            accessToken: accessToken,
+        )
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        request.httpBody = try JSONEncoder().encode(ManagedTransportBootstrapRequestBody(
+            sessionId: sessionId,
+            endpointIdentity: endpointIdentity,
+        ))
+        return request
     }
 
     func acquireDesktopLease(
@@ -1286,9 +1406,7 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, @unchecked Se
         currentBranch: String?,
         currentHead: String?,
         currentStatusDigest: String?,
-        filesystemDeviceId: String?,
-        filesystemInode: String?,
-        worktreeIdentityDigest: String?,
+        v2Context: EngineeringWorkStatusV2Context? = nil,
     ) async throws -> EngineeringWorkStatusCloudReadback {
         guard var components = URLComponents(url: baseURL.appendingPathComponent("v1/engineering-work-status"), resolvingAgainstBaseURL: false) else {
             throw CloudDeviceClientError.invalidResponse
@@ -1302,29 +1420,63 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, @unchecked Se
         if let currentBranch { queryItems.append(URLQueryItem(name: "currentBranch", value: currentBranch)) }
         if let currentHead { queryItems.append(URLQueryItem(name: "currentHead", value: currentHead)) }
         if let currentStatusDigest { queryItems.append(URLQueryItem(name: "currentStatusDigest", value: currentStatusDigest)) }
-        if let filesystemDeviceId { queryItems.append(URLQueryItem(name: "filesystemDeviceId", value: filesystemDeviceId)) }
-        if let filesystemInode { queryItems.append(URLQueryItem(name: "filesystemInode", value: filesystemInode)) }
-        if let worktreeIdentityDigest { queryItems.append(URLQueryItem(name: "worktreeIdentityDigest", value: worktreeIdentityDigest)) }
         let observationRequestId = UUID().uuidString.lowercased()
         let observationNonce = UUID().uuidString.lowercased()
         let observationIssuedAt = ISO8601DateFormatter().string(from: Date())
         if let currentBranch, let currentHead, let currentStatusDigest {
-            let bytes = ProviderContractV11.engineeringWorkStatusObservationBytes(
-                organizationId: organizationId,
-                workspaceId: workspaceId,
-                sessionId: sessionId,
-                deviceId: deviceId,
-                intentId: intentId,
-                currentBranch: currentBranch,
-                currentHead: currentHead,
-                currentStatusDigest: currentStatusDigest,
-                requestId: observationRequestId,
-                nonce: observationNonce,
-                issuedAt: observationIssuedAt,
-                worktreeIdentityDigest: worktreeIdentityDigest,
-                filesystemDeviceId: filesystemDeviceId,
-                filesystemInode: filesystemInode,
-            )
+            let bytes: Data
+            if let v2Context {
+                // V2 is emitted only with the complete authoritative binding
+                // and filesystem projection.  The context type is failable,
+                // so callers cannot accidentally downgrade a partial tuple
+                // into a claimed CURRENT worktree proof.
+                queryItems.append(URLQueryItem(name: "proofVersion", value: "V2"))
+                queryItems.append(URLQueryItem(name: "repositoryId", value: v2Context.repositoryId))
+                queryItems.append(URLQueryItem(name: "goalId", value: v2Context.goalId))
+                queryItems.append(URLQueryItem(name: "goalVersionId", value: v2Context.goalVersionId))
+                queryItems.append(URLQueryItem(name: "goalRepoBindingId", value: v2Context.goalRepoBindingId))
+                queryItems.append(URLQueryItem(name: "worktreePathDigest", value: v2Context.worktreeIdentity.pathDigest))
+                queryItems.append(URLQueryItem(name: "worktreeDevice", value: v2Context.worktreeIdentity.device))
+                queryItems.append(URLQueryItem(name: "worktreeInode", value: v2Context.worktreeIdentity.inode))
+                queryItems.append(URLQueryItem(name: "worktreeLocationRevision", value: String(v2Context.worktreeIdentity.locationRevision)))
+                bytes = ProviderContractV11.engineeringWorkStatusObservationV2Bytes(
+                    organizationId: organizationId,
+                    workspaceId: workspaceId,
+                    sessionId: sessionId,
+                    deviceId: deviceId,
+                    intentId: intentId,
+                    repositoryId: v2Context.repositoryId,
+                    goalId: v2Context.goalId,
+                    goalVersionId: v2Context.goalVersionId,
+                    goalRepoBindingId: v2Context.goalRepoBindingId,
+                    currentBranch: currentBranch,
+                    currentHead: currentHead,
+                    currentStatusDigest: currentStatusDigest,
+                    worktreePathDigest: v2Context.worktreeIdentity.pathDigest,
+                    worktreeDevice: v2Context.worktreeIdentity.device,
+                    worktreeInode: v2Context.worktreeIdentity.inode,
+                    worktreeLocationRevision: v2Context.worktreeIdentity.locationRevision,
+                    requestId: observationRequestId,
+                    nonce: observationNonce,
+                    issuedAt: observationIssuedAt,
+                )
+            } else {
+                // Preserve the existing V1 bytes and repository-only query
+                // shape whenever no complete V2 context is available.
+                bytes = ProviderContractV11.engineeringWorkStatusObservationBytes(
+                    organizationId: organizationId,
+                    workspaceId: workspaceId,
+                    sessionId: sessionId,
+                    deviceId: deviceId,
+                    intentId: intentId,
+                    currentBranch: currentBranch,
+                    currentHead: currentHead,
+                    currentStatusDigest: currentStatusDigest,
+                    requestId: observationRequestId,
+                    nonce: observationNonce,
+                    issuedAt: observationIssuedAt,
+                )
+            }
             let signature: String
             if let asyncIdentity = identity as? any AsyncDeviceProofSigner {
                 signature = try await asyncIdentity.signAsync(bytes)
@@ -1361,10 +1513,9 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, @unchecked Se
         return response
     }
 
-    /// Reads bounded Workspace/Repo/Intent candidates for a newly opened session.
-    /// The endpoint is human-authenticated and intentionally carries no
-    /// ControlSession or Intent requirement. It is only exposed through the
-    /// explicit discovery protocol; normal lifecycle startup never calls it.
+    /// Reads bounded Workspace/Repo/Intent candidates for a newly opened
+    /// session. This is an explicit, read-only discovery operation; it never
+    /// creates a Goal, binds a session, or grants execution authority.
     func fetchFreshSessionWorkContext(
         accessToken: String,
         workspaceId: String?,
@@ -1374,19 +1525,20 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, @unchecked Se
         guard var components = URLComponents(url: baseURL.appendingPathComponent("v1/fresh-session-work-context"), resolvingAgainstBaseURL: false) else {
             throw CloudDeviceClientError.invalidResponse
         }
-        var queryItems: [URLQueryItem] = []
-        if let workspaceId { queryItems.append(URLQueryItem(name: "workspaceId", value: workspaceId)) }
-        if let repositoryId { queryItems.append(URLQueryItem(name: "repositoryId", value: repositoryId)) }
-        if let projectRef { queryItems.append(URLQueryItem(name: "projectRef", value: projectRef)) }
-        components.queryItems = queryItems.isEmpty ? nil : queryItems
-        guard let url = components.url else { throw CloudDeviceClientError.invalidResponse }
-        var request = URLRequest(url: url)
+        components.queryItems = [
+            workspaceId.map { URLQueryItem(name: "workspaceId", value: $0) },
+            repositoryId.map { URLQueryItem(name: "repositoryId", value: $0) },
+            projectRef.map { URLQueryItem(name: "projectRef", value: $0) },
+        ].compactMap { $0 }
+        var request = URLRequest(url: components.url!)
         request.httpMethod = "GET"
         request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
-        let response: FreshSessionWorkContextDiscoveryCloudReadback = try await execute(
-            request,
-            operation: .freshSessionWorkContextDiscovery,
-        )
+        let response: FreshSessionWorkContextDiscoveryCloudReadback = try await execute(request, operation: .freshSessionWorkContextDiscovery)
+        let validUUID = { (value: String) in UUID(uuidString: value) != nil }
+        let noControls = { (value: String) in value.rangeOfCharacter(from: .controlCharacters) == nil }
+        let validIntentId = { (value: String) in value.range(of: "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$", options: .regularExpression) != nil && noControls(value) }
+        let validAlias = { (value: String) in value.range(of: "^[a-z0-9][a-z0-9._-]{0,63}$", options: .regularExpression) != nil }
+        let validState = Set(["INTENT_DRAFT", "NEEDS_ENGINEERING_READBACK", "NEEDS_HUMAN_DECISION", "INTENT_READY"])
         guard response.kind == "planloop.fresh-session-work-context-discovery",
               response.version == 1,
               response.authority == "CLOUD_AUTHORITATIVE",
@@ -1396,67 +1548,33 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, @unchecked Se
               response.repositoryCandidates.count <= 32,
               response.candidates.count <= 32,
               response.contentDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
-              parseGenesisTimestamp(response.observedAt) != nil else {
-            throw CloudDeviceClientError.invalidResponse
-        }
-        let validUUID = { (value: String) in UUID(uuidString: value) != nil }
-        let hasNoControlCharacters = { (value: String) in value.rangeOfCharacter(from: .controlCharacters) == nil }
-        let validIntentId = { (value: String) in
-            value.range(of: "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$", options: .regularExpression) != nil && hasNoControlCharacters(value)
-        }
-        let validAlias = { (value: String) in
-            value.range(of: "^[a-z0-9][a-z0-9._-]{0,63}$", options: .regularExpression) != nil
-        }
-        let validState = Set(["INTENT_DRAFT", "NEEDS_ENGINEERING_READBACK", "NEEDS_HUMAN_DECISION", "INTENT_READY"])
-        guard response.workspaceCandidates.allSatisfy({ candidate in
-            validUUID(candidate.organizationId) && validUUID(candidate.workspaceId) &&
-            (candidate.membershipId.map(validUUID) ?? true) &&
-            candidate.status == "ACTIVE" && !candidate.role.isEmpty && candidate.role.count <= 64 && hasNoControlCharacters(candidate.role) &&
-            (candidate.displayName.map { !$0.isEmpty && $0.count <= 256 && hasNoControlCharacters($0) } ?? true)
-        }), response.repositoryCandidates.allSatisfy({ candidate in
-            validUUID(candidate.organizationId) && validUUID(candidate.workspaceId) && validUUID(candidate.repositoryId) &&
-            candidate.status == "ACTIVE" && validAlias(candidate.canonicalAlias) && !candidate.displayName.isEmpty && candidate.displayName.count <= 256 && hasNoControlCharacters(candidate.displayName)
-        }), response.candidates.allSatisfy({ candidate in
-            validIntentId(candidate.intentId) && candidate.revision >= 1 && validState.contains(candidate.state) &&
-            candidate.goalLinked == (candidate.goalId != nil) && (candidate.goalId.map(validUUID) ?? true) && parseGenesisTimestamp(candidate.updatedAt) != nil
-        }) else {
-            throw CloudDeviceClientError.invalidResponse
-        }
-        guard Set(response.workspaceCandidates.map(\.workspaceId)).count == response.workspaceCandidates.count,
+              parseGenesisTimestamp(response.observedAt) != nil,
+              response.workspaceCandidates.allSatisfy({ candidate in
+                  validUUID(candidate.organizationId) && validUUID(candidate.workspaceId) &&
+                  (candidate.membershipId.map(validUUID) ?? true) && candidate.status == "ACTIVE" &&
+                  !candidate.role.isEmpty && candidate.role.count <= 64 && noControls(candidate.role)
+              }),
+              response.repositoryCandidates.allSatisfy({ candidate in
+                  validUUID(candidate.organizationId) && validUUID(candidate.workspaceId) && validUUID(candidate.repositoryId) &&
+                  candidate.status == "ACTIVE" && validAlias(candidate.canonicalAlias) && !candidate.displayName.isEmpty &&
+                  candidate.displayName.count <= 256 && noControls(candidate.displayName)
+              }),
+              response.candidates.allSatisfy({ candidate in
+                  validIntentId(candidate.intentId) && candidate.revision >= 1 && validState.contains(candidate.state) &&
+                  candidate.goalLinked == (candidate.goalId != nil) && (candidate.goalId.map(validUUID) ?? true) &&
+                  parseGenesisTimestamp(candidate.updatedAt) != nil
+              }),
+              Set(response.workspaceCandidates.map(\.workspaceId)).count == response.workspaceCandidates.count,
               Set(response.repositoryCandidates.map(\.repositoryId)).count == response.repositoryCandidates.count,
               Set(response.candidates.map(\.intentId)).count == response.candidates.count else {
             throw CloudDeviceClientError.invalidResponse
         }
-        if let selectedWorkspaceId = response.selectedWorkspaceId {
-            guard response.workspaceCandidates.contains(where: { $0.workspaceId == selectedWorkspaceId }) else {
-                throw CloudDeviceClientError.invalidResponse
-            }
-        }
-        if let selectedRepositoryId = response.selectedRepositoryId {
-            guard response.repositoryCandidates.contains(where: { $0.repositoryId == selectedRepositoryId }) else {
-                throw CloudDeviceClientError.invalidResponse
-            }
-        }
-        if let repositoryId = response.repositoryId, let selectedRepositoryId = response.selectedRepositoryId {
-            guard repositoryId == selectedRepositoryId else { throw CloudDeviceClientError.invalidResponse }
-        }
-        if response.repositoryId != nil && response.selectedRepositoryId == nil {
-            throw CloudDeviceClientError.invalidResponse
-        }
-        if let selectedWorkspaceId = response.selectedWorkspaceId {
-            guard response.repositoryCandidates.allSatisfy({ $0.workspaceId == selectedWorkspaceId }) else {
-                throw CloudDeviceClientError.invalidResponse
-            }
-        } else {
-            guard response.repositoryCandidates.isEmpty || response.repositoryScopeCompleteness == "NOT_PROVEN" else {
-                throw CloudDeviceClientError.invalidResponse
-            }
-        }
-        if let selectedIntentId = response.selectedIntentId {
-            guard response.candidates.contains(where: { $0.intentId == selectedIntentId }) else {
-                throw CloudDeviceClientError.invalidResponse
-            }
-        }
+        if let selectedWorkspaceId = response.selectedWorkspaceId,
+           !response.workspaceCandidates.contains(where: { $0.workspaceId == selectedWorkspaceId }) { throw CloudDeviceClientError.invalidResponse }
+        if let selectedRepositoryId = response.selectedRepositoryId,
+           !response.repositoryCandidates.contains(where: { $0.repositoryId == selectedRepositoryId }) { throw CloudDeviceClientError.invalidResponse }
+        if let repositoryId = response.repositoryId, response.selectedRepositoryId != repositoryId { throw CloudDeviceClientError.invalidResponse }
+        if response.repositoryId != nil && response.selectedRepositoryId == nil { throw CloudDeviceClientError.invalidResponse }
         return response
     }
 

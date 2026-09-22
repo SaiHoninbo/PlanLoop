@@ -1,7 +1,7 @@
 import Foundation
 
 /// Cloud-authoritative, read-only facts used when a new Desktop/Host session
-/// has not yet established a ControlSession.  This model deliberately keeps
+/// has not yet established a ControlSession. This model deliberately keeps
 /// candidate resolution separate from Goal/session mutation and does not carry
 /// OAuth material or execution authority.
 struct FreshSessionWorkContextDiscoveryWorkspaceCandidate: Decodable, Equatable, Sendable {
@@ -12,9 +12,7 @@ struct FreshSessionWorkContextDiscoveryWorkspaceCandidate: Decodable, Equatable,
     let status: String
     let displayName: String?
 
-    private enum CodingKeys: String, CodingKey, CaseIterable {
-        case organizationId, workspaceId, membershipId, role, status, displayName
-    }
+    private enum CodingKeys: String, CodingKey, CaseIterable { case organizationId, workspaceId, membershipId, role, status, displayName }
 
     init(from decoder: Decoder) throws {
         try rejectUnknownDiscoveryKeys(decoder, allowed: Set(CodingKeys.allCases.map(\.rawValue)))
@@ -36,9 +34,7 @@ struct FreshSessionWorkContextDiscoveryIntentCandidate: Decodable, Equatable, Se
     let goalId: String?
     let updatedAt: String
 
-    private enum CodingKeys: String, CodingKey, CaseIterable {
-        case intentId, revision, state, goalLinked, goalId, updatedAt
-    }
+    private enum CodingKeys: String, CodingKey, CaseIterable { case intentId, revision, state, goalLinked, goalId, updatedAt }
 
     init(from decoder: Decoder) throws {
         try rejectUnknownDiscoveryKeys(decoder, allowed: Set(CodingKeys.allCases.map(\.rawValue)))
@@ -60,9 +56,7 @@ struct FreshSessionWorkContextDiscoveryRepositoryCandidate: Decodable, Equatable
     let displayName: String
     let status: String
 
-    private enum CodingKeys: String, CodingKey, CaseIterable {
-        case organizationId, workspaceId, repositoryId, canonicalAlias, displayName, status
-    }
+    private enum CodingKeys: String, CodingKey, CaseIterable { case organizationId, workspaceId, repositoryId, canonicalAlias, displayName, status }
 
     init(from decoder: Decoder) throws {
         try rejectUnknownDiscoveryKeys(decoder, allowed: Set(CodingKeys.allCases.map(\.rawValue)))
@@ -101,11 +95,10 @@ struct FreshSessionWorkContextDiscoveryCloudReadback: Decodable, Equatable, Send
     let contentDigest: String
 
     private enum CodingKeys: String, CodingKey, CaseIterable {
-        case kind, version, authority, source, observedAt, identityResolution,
-             workspaceResolution, workspaceCandidates, selectedWorkspaceId,
-             workspaceScopeCompleteness, repositoryResolution, repositoryCandidates,
-             selectedRepositoryId, repositoryScopeCompleteness, repositoryId, intentResolution,
-             candidates, selectedIntentId, intentScopeCompleteness, conflicts,
+        case kind, version, authority, source, observedAt, identityResolution, workspaceResolution,
+             workspaceCandidates, selectedWorkspaceId, workspaceScopeCompleteness, repositoryResolution,
+             repositoryCandidates, selectedRepositoryId, repositoryScopeCompleteness, repositoryId,
+             intentResolution, candidates, selectedIntentId, intentScopeCompleteness, conflicts,
              executionAuthorized, contentDigest
     }
 
@@ -137,8 +130,6 @@ struct FreshSessionWorkContextDiscoveryCloudReadback: Decodable, Equatable, Send
     }
 }
 
-/// Presentation-only state.  `.loaded` is still a candidate readback: the
-/// Desktop must not silently bind a session or create an Intent from it.
 enum FreshSessionWorkContextDiscoveryState: Equatable, Sendable {
     case idle
     case loading

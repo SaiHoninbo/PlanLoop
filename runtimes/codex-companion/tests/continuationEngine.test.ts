@@ -10,8 +10,6 @@ import {
   ContinuationCoordinator,
   admitSuccessor,
   classifyMaterialOperation,
-  classifyAuthorityExpansion,
-  classifyPlanRefinement,
   MATERIAL_OPERATIONS,
   createAuthoritySatisfactionRecord,
   createMaterialAuthorizationGrant,
@@ -164,48 +162,6 @@ test("exact material authorization validates the same Goal, operation, digests, 
       authorityRevision: 3,
     };
   }
-});
-
-test("NO_MICRO_GATE_ENGINEERING_TEST: authority dimensions, not operation labels, govern reuse", () => {
-  const base = {
-    approvedGoalId: "goal-1", requestedGoalId: "goal-1",
-    approvedRepositoryId: "repo-1", requestedRepositoryId: "repo-1",
-    approvedWorkspaceId: "workspace-1", requestedWorkspaceId: "workspace-1",
-    approvedScope: ["src/a.ts", "tests/a.test.ts"], requestedScope: ["src/a.ts"],
-    approvedCapabilities: ["LOCAL_REPO_READONLY", "TEST_BUILD"] as const, requestedCapabilities: ["TEST_BUILD"] as const,
-    approvedMaterialMutationClasses: ["LOCAL_COMMIT", "DEPLOY"], requestedMaterialMutationClasses: ["LOCAL_COMMIT"],
-    approvedStableTargetDomains: ["repo-1"], requestedStableTargetDomains: ["repo-1"],
-    approvedProductionBoundary: "existing-target", requestedProductionBoundary: "existing-target",
-    approvedSecretBoundary: "none", requestedSecretBoundary: "none",
-    approvedDestructiveBoundary: "none", requestedDestructiveBoundary: "none",
-  };
-  assert.equal(classifyAuthorityExpansion(base).classification, "WITHIN_EXISTING_AUTHORITY");
-  assert.equal(classifyAuthorityExpansion({ ...base, requestedMaterialMutationClasses: ["DEPLOY"] }).classification, "WITHIN_EXISTING_AUTHORITY");
-  assert.equal(classifyAuthorityExpansion({ ...base, requestedProductionBoundary: "new-production-target" }).classification, "AUTHORITY_EXPANSION_REQUIRED");
-  assert.equal(classifyAuthorityExpansion({ ...base, requestedCapabilities: undefined }).classification, "FAIL_CLOSED");
-});
-
-test("PLAN_REFINEMENT_WITHOUT_REAUTH_TEST: execution plan revision is not authority revision", () => {
-  const authorityDimensions = {
-    approvedGoalId: "goal-1", requestedGoalId: "goal-1",
-    approvedRepositoryId: "repo-1", requestedRepositoryId: "repo-1",
-    approvedWorkspaceId: "workspace-1", requestedWorkspaceId: "workspace-1",
-    approvedScope: ["src/a.ts"], requestedScope: ["src/a.ts"],
-    approvedCapabilities: ["LOCAL_REPO_READONLY"] as const, requestedCapabilities: ["LOCAL_REPO_READONLY"] as const,
-    approvedMaterialMutationClasses: ["LOCAL_COMMIT"], requestedMaterialMutationClasses: ["LOCAL_COMMIT"],
-    approvedStableTargetDomains: ["repo-1"], requestedStableTargetDomains: ["repo-1"],
-    approvedProductionBoundary: "existing-target", requestedProductionBoundary: "existing-target",
-    approvedSecretBoundary: "none", requestedSecretBoundary: "none",
-    approvedDestructiveBoundary: "none", requestedDestructiveBoundary: "none",
-  };
-  const previous = { executionPlanRevision: 1, authorityRevision: 3, authority: authorityDimensions };
-  const next = { ...previous, executionPlanRevision: 2 };
-  assert.deepEqual(classifyPlanRefinement({ previous, next }), {
-    classification: "AUTHORITY_UNCHANGED", reauthorizationRequired: false,
-    reason: "Execution plan revision changed without an authority-boundary change.",
-  });
-  assert.equal(classifyPlanRefinement({ previous, next: { ...next, authorityRevision: 4 } }).classification, "AUTHORITY_EXPANSION_REQUIRED");
-  assert.equal(classifyPlanRefinement({ previous, next: { ...next, authority: { ...authorityDimensions, requestedSecretBoundary: undefined } } }).classification, "FAIL_CLOSED");
 });
 
 test("material authorization store preserves replay and one-shot consumption state", async () => {
@@ -392,59 +348,6 @@ test("one blocked lane does not block an unrelated READY lane", () => {
   const result = evaluateContinuation({ authority: authority(), request: request(), lanes: [lane({ laneId: "blocked", status: "BLOCKED" }), lane({ laneId: "ready" })] });
   assert.equal(result.outcome, "CONTINUE_READY_LANES");
   assert.deepEqual(result.schedule.blockedLaneIds, ["blocked"]);
-});
-
-test("LANE_GATE_ISOLATION_TEST: authority-blocked material lane does not become a global gate", () => {
-  const result = evaluateContinuation({
-    authority: authority(),
-    request: request(),
-    operation: "DEPLOY",
-    lanes: [
-      lane({ laneId: "material-a", mode: "WRITER", materialGate: true, requiredCapabilities: ["LOCAL_REPO_READONLY"] }),
-      lane({ laneId: "readonly-b", mode: "READONLY", scope: ["tests/a.test.ts"] }),
-      lane({ laneId: "verifier-c", mode: "VERIFIER", scope: ["tests/a.test.ts"] }),
-    ],
-  });
-  assert.equal(result.outcome, "CONTINUE_READY_LANES");
-  assert.deepEqual(result.laneDecisions, [
-    { laneId: "material-a", outcome: "BLOCKED_BY_AUTHORITY", reason: "Lane material-a requires exact material authority: MISSING_APPROVAL." },
-    { laneId: "readonly-b", outcome: "READY", reason: null },
-    { laneId: "verifier-c", outcome: "READY", reason: null },
-  ]);
-  assert.deepEqual(result.schedule.blockedLaneIds, ["material-a"]);
-  assert.deepEqual(result.schedule.batches, [
-    { mode: "PARALLEL_READ_ONLY", laneIds: ["readonly-b"] },
-    { mode: "PARALLEL_VERIFIER", laneIds: ["verifier-c"] },
-  ]);
-});
-
-test("ContinuationCoordinator runs independent lanes while preserving the blocked lane state", async () => {
-  const invoked: string[] = [];
-  const result = await new ContinuationCoordinator().advance({
-    authority: authority(),
-    request: request(),
-    operation: "DEPLOY",
-    lanes: [
-      lane({ laneId: "material-a", mode: "WRITER", materialGate: true, requiredCapabilities: ["LOCAL_REPO_READONLY"] }),
-      lane({ laneId: "readonly-b", mode: "READONLY", scope: ["tests/a.test.ts"] }),
-    ],
-  }, async current => {
-    invoked.push(current.laneId);
-    return { laneId: current.laneId, status: "PASS" };
-  });
-  assert.deepEqual(invoked, ["readonly-b"]);
-  assert.equal(result.lanes.find(current => current.laneId === "material-a")?.status, "BLOCKED");
-  assert.equal(result.lanes.find(current => current.laneId === "readonly-b")?.status, "PASS");
-});
-
-test("AUTHORITY_EXPANSION_ONLY_GATE_TEST: actual boundary expansion remains fail-closed", () => {
-  const result = evaluateContinuation({
-    authority: authority(),
-    request: { ...request(), scope: ["src/a.ts", "tests/a.test.ts"] },
-    lanes: [lane({ laneId: "expanded", scope: ["src/other.ts"] })],
-  });
-  assert.equal(result.outcome, "FAIL_CLOSED");
-  assert.match(result.reason, /outside the active authority envelope|approved scope/);
 });
 
 test("writers are always serialized while readonly and verifiers may run in parallel", () => {

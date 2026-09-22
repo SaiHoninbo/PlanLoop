@@ -14,6 +14,8 @@ import {
   LOCAL_AUTH_TOKEN_FILE_ENV,
   validateLocalAuthToken,
 } from "./localAuth.js";
+import { resolvePluginMcpOAuth, type PluginMcpOAuthConfig } from "./pluginAuth.js";
+import { parseControlAuthoritySnapshotV2, type ControlAuthoritySnapshotV2 } from "@planloop/shared-contracts";
 
 export type LocalAuthMode = "bearer" | typeof CLOUDFLARE_ACCESS_MODE;
 
@@ -50,11 +52,17 @@ export interface AppConfig {
   localAuthMode?: LocalAuthMode;
   localAuthToken?: string;
   cloudflareAccessAuth?: CloudflareAccessAuthConfig;
+  /** Optional external-OIDC bearer mode for the Plugin-facing MCP route. */
+  pluginMcpOAuth?: PluginMcpOAuthConfig;
   endpointIdentity?: string;
   controlPlaneUrl?: string;
   controlPlaneTimeoutMs: number;
   projectsCloudUrl?: string;
   projectsCloudTimeoutMs: number;
+  /** Desktop-owned, token-free Google account binding readback. */
+  googleAccountBindingFile?: string;
+  /** Immutable Cloud-authoritative V2 policy carried by formal managed 8888. */
+  capabilityPolicyV2?: ControlAuthoritySnapshotV2;
 }
 
 export interface RootConfig {
@@ -314,11 +322,12 @@ function parseLocalAuthMode(raw: string | undefined, localAuthToken: string | un
 function parseCloudflareAccessAuth(
   mode: LocalAuthMode | undefined,
   localAuthToken: string | undefined,
+  pluginMcpOAuthConfigured = false,
 ): CloudflareAccessAuthConfig | undefined {
   const teamDomain = parseHttpsOrigin(process.env[CLOUDFLARE_ACCESS_TEAM_DOMAIN_ENV], CLOUDFLARE_ACCESS_TEAM_DOMAIN_ENV);
   const audience = parseCloudflareAccessAudience(process.env[CLOUDFLARE_ACCESS_AUDIENCE_ENV]);
   const publicOrigin = parseHttpsOrigin(process.env[MCP_PUBLIC_ORIGIN_ENV], MCP_PUBLIC_ORIGIN_ENV);
-  const hasAnyCloudflareSetting = Boolean(teamDomain || audience || publicOrigin || process.env[MCP_OAUTH_SCOPES_ENV]);
+  const hasAnyCloudflareSetting = Boolean(teamDomain || audience || (!pluginMcpOAuthConfigured && publicOrigin) || (!pluginMcpOAuthConfigured && process.env[MCP_OAUTH_SCOPES_ENV]));
 
   if (mode !== CLOUDFLARE_ACCESS_MODE) {
     if (hasAnyCloudflareSetting) {
@@ -399,6 +408,19 @@ export function parseConfig(argv: string[]): AppConfig {
   const controlPlaneTimeoutMs = parseControlPlaneTimeout(process.env.MCP_CONTROL_PLANE_TIMEOUT_MS);
   let projectsCloudUrl = parseProjectsCloudUrl(process.env.MCP_PROJECTS_CLOUD_URL);
   const projectsCloudTimeoutMs = parseProjectsCloudTimeout(process.env.MCP_PROJECTS_CLOUD_TIMEOUT_MS);
+  let googleAccountBindingFile = parseAbsoluteLocalJsonPath(
+    process.env.MCP_GOOGLE_ACCOUNT_BINDING_FILE,
+    "MCP_GOOGLE_ACCOUNT_BINDING_FILE",
+  );
+  let capabilityPolicyV2: ControlAuthoritySnapshotV2 | undefined;
+  const rawCapabilityPolicyV2 = process.env.MCP_CAPABILITY_POLICY_V2_JSON?.trim();
+  if (rawCapabilityPolicyV2) {
+    try {
+      capabilityPolicyV2 = parseControlAuthoritySnapshotV2(JSON.parse(rawCapabilityPolicyV2));
+    } catch {
+      throw new Error("MCP_CAPABILITY_POLICY_V2_JSON must be a valid authoritative V2 policy.");
+    }
+  }
 
   for (let index = 0; index < argv.length; index += 1) {
     const token = argv[index];
@@ -472,6 +494,13 @@ export function parseConfig(argv: string[]): AppConfig {
         projectsCloudUrl = parseProjectsCloudUrl(argv[index + 1] ?? "");
         index += 1;
         break;
+      case "--google-account-binding-file":
+        googleAccountBindingFile = parseAbsoluteLocalJsonPath(
+          argv[index + 1] ?? "",
+          "--google-account-binding-file",
+        );
+        index += 1;
+        break;
       default:
         throw new Error(`Unknown argument: ${token}`);
     }
@@ -507,7 +536,17 @@ export function parseConfig(argv: string[]): AppConfig {
 
   // Resolve this after CLI parsing so a token supplied by
   // `--local-auth-token-file` cannot be combined with Cloudflare Access mode.
-  const cloudflareAccessAuth = parseCloudflareAccessAuth(localAuthMode, localAuthToken);
+  const pluginMcpOAuth = resolvePluginMcpOAuth({ host, port });
+  if (pluginMcpOAuth) {
+    if (port !== MANAGED_RUNTIME_PORT) {
+      throw new Error(`Plugin human-bearer mode is only valid on the managed MCP port ${MANAGED_RUNTIME_PORT}.`);
+    }
+    if (accessExchangeMode) {
+      throw new Error("Plugin human-bearer mode cannot be combined with Cloudflare access-exchange mode.");
+    }
+    controlledMode = true;
+  }
+  const cloudflareAccessAuth = parseCloudflareAccessAuth(localAuthMode, localAuthToken, Boolean(pluginMcpOAuth));
 
   if ((localAuthToken || localAuthMode === CLOUDFLARE_ACCESS_MODE) && port !== LEGACY_LOCAL_PORT) {
     throw new Error(
@@ -578,10 +617,13 @@ export function parseConfig(argv: string[]): AppConfig {
     localAuthMode,
     localAuthToken,
     cloudflareAccessAuth,
+    pluginMcpOAuth,
     endpointIdentity,
     controlPlaneUrl,
     controlPlaneTimeoutMs,
     projectsCloudUrl,
     projectsCloudTimeoutMs,
+    googleAccountBindingFile,
+    capabilityPolicyV2,
   };
 }

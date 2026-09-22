@@ -78,4 +78,40 @@ describe("subject hash compatibility store", () => {
     await expect(store.rehashSubjectHashForMembership({ operationId: "authority", identity, workspaceId: "workspace-1" })).rejects.toMatchObject({ code: "SUBJECT_HASH_COMPATIBILITY_AUTHORITY_UNRESOLVED" });
     expect(unresolved.user.updateMany).not.toHaveBeenCalled();
   });
+
+  it("resolves a native bearer by exact User and Membership IDs without deriving subjectHash", async () => {
+    const userId = "00000000-0000-4000-8000-000000000601";
+    const membershipId = "00000000-0000-4000-8000-000000000602";
+    const prisma: any = {
+      user: { findMany: vi.fn(), findUnique: vi.fn() },
+      membership: {
+        findFirst: vi.fn(async ({ where }: any) =>
+          where.id === membershipId && where.userId === userId && where.workspaceId === "workspace-native"
+            ? { id: membershipId, userId, role: "workspace_owner" }
+            : null,
+        ),
+      },
+    };
+    const store = new PrismaMembershipStore(prisma, currentSecret);
+    const nativeIdentity = {
+      normalizedIssuer: "https://planloop.foodiebro.tech",
+      subject: "planloop-native-user:" + userId,
+      organizationId: "00000000-0000-4000-8000-000000000603",
+      providerBindingId: "planloop-native-human",
+      tenantClaimValue: null,
+      claims: {
+        pl_org: "00000000-0000-4000-8000-000000000603",
+        pl_identity_authority: "PLANLOOP_NATIVE",
+        pl_user: userId,
+        pl_membership: membershipId,
+      },
+    };
+    await expect(store.resolveMembership(nativeIdentity, "workspace-native")).resolves.toEqual({
+      membershipActive: true,
+      role: "workspace_owner",
+      membershipId,
+      userId,
+    });
+    expect(prisma.user.findMany).not.toHaveBeenCalled();
+  });
 });

@@ -1,50 +1,154 @@
 import CryptoKit
 import Foundation
 
+struct ManagedMCPPluginAuthConfiguration: Equatable, Sendable {
+    let mode: String
+    let publicOrigin: String
+    let oauthIssuer: String
+    let oauthScopes: [String]
+
+    init(
+        provider: OAuthProviderMetadata,
+        tunnelHostname: String,
+    ) throws {
+        let hostname = tunnelHostname.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !hostname.isEmpty,
+              hostname.rangeOfCharacter(from: .controlCharacters) == nil,
+              !hostname.contains("/"),
+              !hostname.contains("?"),
+              !hostname.contains("#"),
+              let origin = URL(string: "https://\(hostname)"),
+              origin.scheme?.lowercased() == "https",
+              origin.host?.isEmpty == false,
+              origin.user == nil,
+              origin.password == nil,
+              origin.query == nil,
+              origin.fragment == nil,
+              origin.path.isEmpty || origin.path == "/" else {
+            throw ManagedMCPRuntimeError.invalidManagedBinding
+        }
+        try self.init(
+            mode: "human_bearer",
+            publicOrigin: origin.originString,
+            oauthIssuer: provider.authorizationIssuer,
+            oauthScopes: provider.scopes,
+        )
+    }
+
+    init(
+        mode: String,
+        publicOrigin: String,
+        oauthIssuer: String,
+        oauthScopes: [String],
+    ) throws {
+        let normalizedMode = mode.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedOrigin = publicOrigin.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedIssuer = oauthIssuer.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard normalizedMode == "human_bearer",
+              let origin = URL(string: normalizedOrigin),
+              origin.scheme?.lowercased() == "https",
+              origin.host?.isEmpty == false,
+              origin.user == nil,
+              origin.password == nil,
+              origin.query == nil,
+              origin.fragment == nil,
+              origin.path.isEmpty || origin.path == "/",
+              let issuer = URL(string: normalizedIssuer),
+              issuer.scheme?.lowercased() == "https",
+              issuer.host?.isEmpty == false,
+              issuer.user == nil,
+              issuer.password == nil,
+              issuer.query == nil,
+              issuer.fragment == nil,
+              !Self.isCloudflareIssuer(issuer),
+              !oauthScopes.isEmpty,
+              oauthScopes.count <= 32 else {
+            throw ManagedMCPRuntimeError.invalidManagedBinding
+        }
+        let scopes = oauthScopes.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        guard scopes.allSatisfy({
+            !$0.isEmpty && $0.count <= 128 &&
+            $0.range(of: "^[A-Za-z0-9._:-]+$", options: .regularExpression) != nil
+        }) else {
+            throw ManagedMCPRuntimeError.invalidManagedBinding
+        }
+        self.mode = normalizedMode
+        self.publicOrigin = origin.originString
+        // Preserve the provider's exact issuer string; Cloud/plugin compare
+        // issuer identity exactly (including any path/trailing slash).
+        self.oauthIssuer = normalizedIssuer
+        var uniqueScopes: [String] = []
+        for scope in scopes where !uniqueScopes.contains(scope) {
+            uniqueScopes.append(scope)
+        }
+        self.oauthScopes = uniqueScopes
+    }
+
+    private static func isCloudflareIssuer(_ url: URL) -> Bool {
+        let host = (url.host ?? "").lowercased()
+        return host == "cloudflareaccess.com" || host.hasSuffix(".cloudflareaccess.com")
+    }
+}
+
+private extension URL {
+    var originString: String {
+        var components = URLComponents()
+        components.scheme = scheme?.lowercased()
+        components.host = host?.lowercased()
+        components.port = port
+        return components.url?.absoluteString ?? absoluteString
+    }
+}
+
 struct ManagedMCPRuntimeConfiguration: Equatable, Sendable {
     let endpointIdentity: String
     let endpointIdentityURL: URL
     let mappingsURL: URL
     let approvalsURL: URL
+    let googleAccountBindingURL: URL
     let descriptorURL: URL
     let rootAlias: String
     let rootPath: String
     let port: Int
     let controlPlaneURL: URL
-}
+    let pluginAuthMode: String
+    let pluginPublicOrigin: String
+    let pluginOAuthIssuer: String
+    let pluginOAuthScopes: [String]
+    let capabilityPolicyV2: CapabilityPolicyV2Snapshot?
 
-/// A public tunnel is a separate product boundary from the local managed MCP
-/// runtime. This proof is intentionally optional: Cloud authority currently
-/// materializes local 8888 only, so Desktop keeps the public tunnel stopped
-/// until an authority response explicitly binds this endpoint to this origin.
-enum ManagedIngressBindingProvenance: String, Equatable, Sendable {
-    case cloudAuthority
-}
-
-struct ManagedIngressBinding: Equatable, Sendable {
-    let provenance: ManagedIngressBindingProvenance
-    let deviceId: String
-    let endpointIdentity: String
-    let hostname: String
-    let originPort: Int
-}
-
-enum ManagedIngressPolicy {
-    /// A missing binding is fail-closed and is never inferred from a
-    /// hostname, tunnel token, or local runtime readiness.
-    static func isProven(
-        _ binding: ManagedIngressBinding?,
-        authority: DesktopIdentityAuthority,
-        configuration: DesktopConfiguration,
-        managedRuntime: ManagedMCPRuntimeConfiguration,
-    ) -> Bool {
-        guard let binding, binding.provenance == .cloudAuthority else { return false }
-        return binding.deviceId == authority.deviceId &&
-            authority.endpointIdentity == binding.endpointIdentity &&
-            binding.endpointIdentity == managedRuntime.endpointIdentity &&
-            binding.hostname == configuration.tunnelHostname &&
-            binding.originPort == DesktopConfiguration.managedMCPPort &&
-            managedRuntime.port == DesktopConfiguration.managedMCPPort
+    init(
+        endpointIdentity: String,
+        endpointIdentityURL: URL,
+        mappingsURL: URL,
+        approvalsURL: URL,
+        googleAccountBindingURL: URL = URL(fileURLWithPath: "/private/tmp/google-account-binding.json"),
+        descriptorURL: URL,
+        rootAlias: String,
+        rootPath: String,
+        port: Int,
+        controlPlaneURL: URL,
+        pluginAuthMode: String,
+        pluginPublicOrigin: String,
+        pluginOAuthIssuer: String,
+        pluginOAuthScopes: [String],
+        capabilityPolicyV2: CapabilityPolicyV2Snapshot? = nil,
+    ) {
+        self.endpointIdentity = endpointIdentity
+        self.endpointIdentityURL = endpointIdentityURL
+        self.mappingsURL = mappingsURL
+        self.approvalsURL = approvalsURL
+        self.googleAccountBindingURL = googleAccountBindingURL
+        self.descriptorURL = descriptorURL
+        self.rootAlias = rootAlias
+        self.rootPath = rootPath
+        self.port = port
+        self.controlPlaneURL = controlPlaneURL
+        self.pluginAuthMode = pluginAuthMode
+        self.pluginPublicOrigin = pluginPublicOrigin
+        self.pluginOAuthIssuer = pluginOAuthIssuer
+        self.pluginOAuthScopes = pluginOAuthScopes
+        self.capabilityPolicyV2 = capabilityPolicyV2
     }
 }
 
@@ -87,6 +191,8 @@ protocol ManagedMCPRuntimeConfigurationStoring: AnyObject {
         activeGoalRef: String?,
         authorityRevision: Int,
         repositoryBindings: [ManagedMCPRepositoryBinding],
+        provider: OAuthProviderMetadata?,
+        capabilityPolicyV2: CapabilityPolicyV2Snapshot?,
         now: Date,
     ) throws -> ManagedMCPRuntimeConfiguration
 }
@@ -139,6 +245,8 @@ final class ManagedMCPRuntimeConfigurationStore: ManagedMCPRuntimeConfigurationS
         activeGoalRef: String?,
         authorityRevision: Int,
         repositoryBindings: [ManagedMCPRepositoryBinding] = [],
+        provider: OAuthProviderMetadata? = nil,
+        capabilityPolicyV2: CapabilityPolicyV2Snapshot? = nil,
         now: Date = Date(),
     ) throws -> ManagedMCPRuntimeConfiguration {
         guard !configuration.roots.isEmpty,
@@ -164,6 +272,11 @@ final class ManagedMCPRuntimeConfigurationStore: ManagedMCPRuntimeConfigurationS
             throw ManagedMCPRuntimeError.invalidManagedBinding
         }
 
+        let pluginAuth = try resolvedPluginAuth(
+            configuration: configuration,
+            provider: provider,
+        )
+
         let bindings = repositoryBindings
         guard !bindings.isEmpty,
               Set(bindings.map(\.repositoryId)).count == bindings.count,
@@ -182,6 +295,9 @@ final class ManagedMCPRuntimeConfigurationStore: ManagedMCPRuntimeConfigurationS
         }
 
         let endpointIdentity = try loadOrCreateEndpointIdentity()
+        if let capabilityPolicyV2 {
+            try capabilityPolicyV2.validate(now: now)
+        }
         var mappings: [ManagedDeviceRepoMapping] = []
         var approvals: [ManagedLocalRootApproval] = []
         var canonicalPaths = Set<String>()
@@ -255,8 +371,13 @@ final class ManagedMCPRuntimeConfigurationStore: ManagedMCPRuntimeConfigurationS
         try writePrivate(try JSONEncoder().encode(ManagedLocalRootApprovals(schemaVersion: 1, approvals: approvals)), to: approvalsURL)
         try writePrivate(try JSONEncoder().encode(ManagedMCPRuntimeDescriptor(
             schemaVersion: 1,
-            accessExchangeMode: true,
+            accessExchangeMode: false,
             requireRepoProvenance: true,
+            pluginAuthMode: pluginAuth.mode,
+            pluginPublicOrigin: pluginAuth.publicOrigin,
+            pluginOAuthIssuer: pluginAuth.oauthIssuer,
+            pluginOAuthScopes: pluginAuth.oauthScopes,
+            capabilityPolicyV2: capabilityPolicyV2,
             controlPlaneURL: canonicalControlPlaneURL.absoluteString,
             endpointIdentityFile: endpointIdentityURL.path,
             mappingsFile: mappingsURL.path,
@@ -271,17 +392,51 @@ final class ManagedMCPRuntimeConfigurationStore: ManagedMCPRuntimeConfigurationS
             endpointIdentityURL: endpointIdentityURL,
             mappingsURL: mappingsURL,
             approvalsURL: approvalsURL,
+            googleAccountBindingURL: googleAccountBindingURL,
             descriptorURL: descriptorURL,
             rootAlias: selected?.root.alias ?? (bindings.count == 1 ? bindings[0].root.alias : ""),
             rootPath: selected.map { URL(fileURLWithPath: $0.root.path).standardizedFileURL.resolvingSymlinksInPath().path } ?? (bindings.count == 1 ? URL(fileURLWithPath: bindings[0].root.path).standardizedFileURL.resolvingSymlinksInPath().path : ""),
             port: DesktopConfiguration.managedMCPPort,
             controlPlaneURL: canonicalControlPlaneURL,
+            pluginAuthMode: pluginAuth.mode,
+            pluginPublicOrigin: pluginAuth.publicOrigin,
+            pluginOAuthIssuer: pluginAuth.oauthIssuer,
+            pluginOAuthScopes: pluginAuth.oauthScopes,
+            capabilityPolicyV2: capabilityPolicyV2,
+        )
+    }
+
+    private func resolvedPluginAuth(
+        configuration: DesktopConfiguration,
+        provider: OAuthProviderMetadata?,
+    ) throws -> ManagedMCPPluginAuthConfiguration {
+        if let provider {
+            return try ManagedMCPPluginAuthConfiguration(
+                provider: provider,
+                tunnelHostname: configuration.tunnelHostname,
+            )
+        }
+        guard fileManager.fileExists(atPath: descriptorURL.path),
+              let data = try? Data(contentsOf: descriptorURL),
+              let descriptor = try? JSONDecoder().decode(ManagedMCPRuntimeDescriptor.self, from: data),
+              let mode = descriptor.pluginAuthMode,
+              let publicOrigin = descriptor.pluginPublicOrigin,
+              let issuer = descriptor.pluginOAuthIssuer,
+              let scopes = descriptor.pluginOAuthScopes else {
+            throw ManagedMCPRuntimeError.invalidManagedBinding
+        }
+        return try ManagedMCPPluginAuthConfiguration(
+            mode: mode,
+            publicOrigin: publicOrigin,
+            oauthIssuer: issuer,
+            oauthScopes: scopes,
         )
     }
 
     private var endpointIdentityURL: URL { runtimeDirectory.appendingPathComponent("endpoint-identity") }
     private var mappingsURL: URL { runtimeDirectory.appendingPathComponent("device-repo-mappings.json") }
     private var approvalsURL: URL { runtimeDirectory.appendingPathComponent("local-root-approvals.json") }
+    private var googleAccountBindingURL: URL { runtimeDirectory.appendingPathComponent("google-account-binding.json") }
     private var descriptorURL: URL { runtimeDirectory.appendingPathComponent("managed-mcp-runtime.json") }
 
     private func prepareDirectory() throws {
@@ -434,6 +589,11 @@ private struct ManagedMCPRuntimeDescriptor: Codable {
     let schemaVersion: Int
     let accessExchangeMode: Bool
     let requireRepoProvenance: Bool
+    let pluginAuthMode: String?
+    let pluginPublicOrigin: String?
+    let pluginOAuthIssuer: String?
+    let pluginOAuthScopes: [String]?
+    let capabilityPolicyV2: CapabilityPolicyV2Snapshot?
     let controlPlaneURL: String
     let endpointIdentityFile: String
     let mappingsFile: String

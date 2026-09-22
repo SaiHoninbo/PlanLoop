@@ -1,7 +1,11 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import {
+  CAPABILITY_POLICY_DEFAULT_EFFECT,
   CONTROL_ACCESS_EXCHANGE_VERSION,
+  CONTROL_AUTHORITY_SNAPSHOT_V2,
+  REGISTERED_CAPABILITY_IDS,
   READONLY_CAPABILITY_SCOPE,
+  type ControlAuthoritySnapshotV2,
   parseProjectRef,
   type ControlAuthoritySnapshot,
   type ReadonlyCapabilityScope,
@@ -64,6 +68,24 @@ export interface ReadonlyCapabilityRecord {
   revokedAt: number | null;
 }
 
+export interface WorkspaceCapabilityPolicyProjection {
+  revision: number;
+  overrides: readonly { capabilityId: string; effect: string }[];
+}
+
+export interface WorkspaceCapabilityPolicyRecord extends WorkspaceCapabilityPolicyProjection {
+  organizationId: string;
+  workspaceId: string;
+}
+
+export interface WorkspaceCapabilityPolicyUpdateInput {
+  organizationId: string;
+  workspaceId: string;
+  expectedRevision: number;
+  overrides: readonly { capabilityId: string; effect: "ALLOW" | "RESTRICT" }[];
+  actorUserId: string;
+}
+
 export interface ControlPlaneStore {
   getRepository(id: string): Promise<LogicalRepositoryRecord | null>;
   isRepositoryAssignedToMembership(membershipId: string, repositoryId: string, workspaceId: string): Promise<boolean>;
@@ -79,6 +101,10 @@ export interface ControlPlaneStore {
   getCapabilityByTokenHash(tokenHash: string): Promise<ReadonlyCapabilityRecord | null>;
   getCapabilityById(id: string): Promise<ReadonlyCapabilityRecord | null>;
   introspectCapability(tokenHash: string, now: number): Promise<ControlAuthoritySnapshot>;
+  /** Additive V2 projection over the same Cloud-owned session authority. */
+  readCapabilityPolicyV2ForSession?(sessionId: string, now: number): Promise<ControlAuthoritySnapshotV2>;
+  readWorkspaceCapabilityPolicy?(organizationId: string, workspaceId: string): Promise<WorkspaceCapabilityPolicyRecord>;
+  replaceWorkspaceCapabilityPolicy?(input: WorkspaceCapabilityPolicyUpdateInput): Promise<WorkspaceCapabilityPolicyRecord>;
   isDeviceActive?(deviceId: string, workspaceId: string): Promise<boolean>;
   revokeCapability(capabilityId: string, now: number): Promise<void>;
   closeSession(sessionId: string, now: number, actorUserId?: string | null): Promise<ControlSessionRecord>;
@@ -324,7 +350,13 @@ export async function issueReadonlyCapability(
   };
 }
 
-export async function exchangeCloudflareAccessAssertion(
+/**
+ * Resolve an endpoint-bound human identity into the existing short-lived
+ * readonly capability. This accepts an already validated Cloud identity;
+ * callers own authentication while this helper owns endpoint/device/session,
+ * repository, Goal, and capability authority checks.
+ */
+export async function exchangeValidatedHumanIdentityForCapability(
   human: ValidatedCloudIdentity,
   endpointIdentity: string,
   devices: DeviceReadStore & { findEndpointRegistrationsByIdentity(endpointIdentity: string): Promise<readonly DeviceEndpointRegistrationRecord[]> },
@@ -436,6 +468,29 @@ export async function exchangeCloudflareAccessAssertion(
   };
 }
 
+/** Backwards-compatible Cloudflare assertion exchange entry point. */
+export async function exchangeCloudflareAccessAssertion(
+  human: ValidatedCloudIdentity,
+  endpointIdentity: string,
+  devices: DeviceReadStore & { findEndpointRegistrationsByIdentity(endpointIdentity: string): Promise<readonly DeviceEndpointRegistrationRecord[]> },
+  store: ControlPlaneStore,
+  resolveMembership: (workspaceId: string) => Promise<{ membershipActive: boolean; membershipId?: string | null }>,
+  now = Date.now(),
+  repositoryAlias?: string,
+  resolveRepositoryAlias?: ResolveDeclaredRepositoryAlias,
+): Promise<ControlAccessExchangeResult> {
+  return exchangeValidatedHumanIdentityForCapability(
+    human,
+    endpointIdentity,
+    devices,
+    store,
+    resolveMembership,
+    now,
+    repositoryAlias,
+    resolveRepositoryAlias,
+  );
+}
+
 export async function introspectReadonlyCapability(
   token: string,
   store: ControlPlaneStore,
@@ -445,6 +500,81 @@ export async function introspectReadonlyCapability(
     throw new CloudDomainError("CAPABILITY_INVALID", "capability is invalid", 401);
   }
   return store.introspectCapability(tokenHash(token), now);
+}
+
+export function projectCapabilityPolicyV2(
+  base: ControlAuthoritySnapshot,
+  policy: WorkspaceCapabilityPolicyProjection,
+  now: number,
+): ControlAuthoritySnapshotV2 {
+  if (!Number.isInteger(policy.revision) || policy.revision < 1) {
+    throw new CloudDomainError("CAPABILITY_POLICY_INVALID", "capability policy revision is invalid", 401);
+  }
+  const expiresAtMs = Date.parse(base.expiresAt);
+  const issuedAtMs = Math.min(now, expiresAtMs - 1);
+  if (!Number.isFinite(expiresAtMs) || expiresAtMs <= 0 || issuedAtMs <= 0) {
+    throw new CloudDomainError("CAPABILITY_POLICY_INVALID", "capability policy expiry is invalid", 401);
+  }
+  const issuedAt = new Date(issuedAtMs).toISOString();
+  const capabilities = normalizeWorkspaceCapabilityOverrides(policy.overrides).map(override => {
+    return {
+      capabilityId: override.capabilityId as typeof REGISTERED_CAPABILITY_IDS[number],
+      effect: override.effect === "ALLOW" ? "ALLOW" as const : "DENY" as const,
+      binding: {
+        workspaceId: base.workspaceId,
+        sessionId: base.sessionId,
+        deviceId: base.deviceId,
+        repositoryId: base.repositoryId,
+        goalRef: base.activeGoalRef,
+      },
+      authorityRevision: base.authorityRevision,
+      issuedAt,
+      expiresAt: base.expiresAt,
+    };
+  });
+  return {
+    snapshotVersion: CONTROL_AUTHORITY_SNAPSHOT_V2,
+    sessionId: base.sessionId,
+    workspaceId: base.workspaceId,
+    deviceId: base.deviceId,
+    repositoryId: base.repositoryId,
+    canonicalAlias: base.canonicalAlias,
+    canonicalRepoPathHash: base.canonicalRepoPathHash,
+    locationRevision: base.locationRevision,
+    registryRevision: base.registryRevision,
+    activeGoalRef: base.activeGoalRef,
+    authorityRevision: base.authorityRevision,
+    defaultEffect: CAPABILITY_POLICY_DEFAULT_EFFECT,
+    capabilities,
+    issuedAt,
+    expiresAt: base.expiresAt,
+  };
+}
+
+export function normalizeWorkspaceCapabilityOverrides(
+  overrides: readonly { capabilityId: string; effect: string }[],
+): readonly { capabilityId: string; effect: "ALLOW" | "RESTRICT" }[] {
+  const known = new Set<string>(REGISTERED_CAPABILITY_IDS);
+  const seen = new Set<string>();
+  return overrides.map(override => {
+    if (!known.has(override.capabilityId) || seen.has(override.capabilityId)) {
+      throw new CloudDomainError("CAPABILITY_POLICY_INVALID", "capability policy contains an unknown or duplicate capability", 400);
+    }
+    if (override.effect !== "ALLOW" && override.effect !== "RESTRICT") {
+      throw new CloudDomainError("CAPABILITY_POLICY_INVALID", "capability policy effect is invalid", 400);
+    }
+    seen.add(override.capabilityId);
+    return { capabilityId: override.capabilityId, effect: override.effect };
+  });
+}
+
+export function workspaceCapabilityPolicyDigest(
+  overrides: readonly { capabilityId: string; effect: string }[],
+): string {
+  const normalized = normalizeWorkspaceCapabilityOverrides(overrides)
+    .map(override => ({ ...override }))
+    .sort((left, right) => left.capabilityId.localeCompare(right.capabilityId));
+  return createHash("sha256").update(JSON.stringify(normalized), "utf8").digest("hex");
 }
 
 export async function revokeReadonlyCapability(
@@ -479,6 +609,7 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
   private readonly deviceStatuses = new Map<string, "ACTIVE" | "INACTIVE">();
   private readonly workspaceStatuses = new Map<string, boolean>();
   private readonly organizationStatuses = new Map<string, boolean>();
+  private readonly capabilityPolicies = new Map<string, WorkspaceCapabilityPolicyProjection>();
 
   private async hasRepositoryAuthority(session: ControlSessionRecord, repositoryId: string): Promise<boolean> {
     return this.isRepositoryDeclaredForDevice(session.membershipId!, repositoryId, session.workspaceId, session.deviceId);
@@ -491,6 +622,48 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
   setDeviceStatus(deviceId: string, status: "ACTIVE" | "INACTIVE"): void { this.deviceStatuses.set(deviceId, status); }
   setWorkspaceStatus(workspaceId: string, active: boolean): void { this.workspaceStatuses.set(workspaceId, active); }
   setOrganizationStatus(organizationId: string, active: boolean): void { this.organizationStatuses.set(organizationId, active); }
+
+  setWorkspaceCapabilityPolicy(workspaceId: string, policy: WorkspaceCapabilityPolicyProjection): void {
+    this.capabilityPolicies.set(workspaceId, {
+      revision: policy.revision,
+      overrides: policy.overrides.map(override => ({ ...override })),
+    });
+  }
+
+  async readWorkspaceCapabilityPolicy(organizationId: string, workspaceId: string): Promise<WorkspaceCapabilityPolicyRecord> {
+    const policy = this.capabilityPolicies.get(`${organizationId}\u0000${workspaceId}`) ?? this.capabilityPolicies.get(workspaceId);
+    return {
+      organizationId,
+      workspaceId,
+      revision: policy?.revision ?? 0,
+      overrides: policy?.overrides.map(override => ({ ...override })) ?? [],
+    };
+  }
+
+  async replaceWorkspaceCapabilityPolicy(input: WorkspaceCapabilityPolicyUpdateInput): Promise<WorkspaceCapabilityPolicyRecord> {
+    const overrides = normalizeWorkspaceCapabilityOverrides(input.overrides);
+    if (!Number.isInteger(input.expectedRevision) || input.expectedRevision < 0) {
+      throw new CloudDomainError("CAPABILITY_POLICY_REVISION_INVALID", "expected capability policy revision is invalid", 400);
+    }
+    const key = `${input.organizationId}\u0000${input.workspaceId}`;
+    const current = this.capabilityPolicies.get(key);
+    const currentRevision = current?.revision ?? 0;
+    if (input.expectedRevision !== currentRevision) {
+      throw new CloudDomainError("CAPABILITY_POLICY_REVISION_CONFLICT", "capability policy revision is stale", 409);
+    }
+    const next = { revision: currentRevision + 1, overrides };
+    this.capabilityPolicies.set(key, next);
+    this.auditEvents.push({
+      id: randomUUID(),
+      organizationId: input.organizationId,
+      actorUserId: input.actorUserId,
+      action: "WORKSPACE_CAPABILITY_POLICY_UPDATED",
+      resourceType: "WORKSPACE_CAPABILITY_POLICY",
+      resourceId: input.workspaceId,
+      metadata: { previousRevision: currentRevision, nextRevision: next.revision, overrideCount: overrides.length, policyDigest: workspaceCapabilityPolicyDigest(overrides) },
+    });
+    return { organizationId: input.organizationId, workspaceId: input.workspaceId, ...next, overrides: next.overrides.map(override => ({ ...override })) };
+  }
 
   setMembershipStatus(membershipId: string, status: "ACTIVE" | "SUSPENDED" | "REVOKED"): void { this.membershipStatuses.set(membershipId, status); }
 
@@ -723,6 +896,36 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
       scope: [READONLY_CAPABILITY_SCOPE],
       expiresAt: new Date(capability.expiresAt).toISOString(),
     };
+  }
+
+  async readCapabilityPolicyV2ForSession(sessionId: string, now: number): Promise<ControlAuthoritySnapshotV2> {
+    const session = this.sessions.get(sessionId);
+    if (!session || session.status !== "ACTIVE" || !session.repositoryId || !session.activeGoalRef) {
+      throw new CloudDomainError("SESSION_NOT_ACTIVE", "control session is not active", 401);
+    }
+    const repository = this.repositories.get(session.repositoryId);
+    if (!repository || repository.status !== "ACTIVE" || !(await this.hasRepositoryAuthority(session, repository.id))) {
+      throw new CloudDomainError("REPOSITORY_DECLARATION_REQUIRED", "repository authority is unavailable", 401);
+    }
+    const base: ControlAuthoritySnapshot = {
+      snapshotVersion: 1,
+      sessionId: session.id,
+      workspaceId: session.workspaceId,
+      deviceId: session.deviceId,
+      repositoryId: repository.id,
+      ...this.repositoryLocationAuthority(session, repository),
+      activeGoalRef: session.activeGoalRef,
+      authorityRevision: session.authorityRevision,
+      scope: [READONLY_CAPABILITY_SCOPE],
+      expiresAt: new Date(now + 60_000).toISOString(),
+    };
+    return projectCapabilityPolicyV2(
+      base,
+      this.capabilityPolicies.get(`${session.organizationId}\u0000${session.workspaceId}`)
+        ?? this.capabilityPolicies.get(session.workspaceId)
+        ?? { revision: 1, overrides: [] },
+      now,
+    );
   }
 
   async isDeviceActive(_deviceId: string, _workspaceId: string): Promise<boolean> {

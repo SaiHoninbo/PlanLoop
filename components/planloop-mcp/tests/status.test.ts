@@ -104,6 +104,24 @@ test("status payload includes the required single-profile audit keys", async () 
   });
 });
 
+test("status classifies legacy 8787 without treating it as formal", async () => {
+  await withPolicyContext([], async ({ policyContext }) => {
+    const payload = buildStatusPayload(policyContext);
+    assert.equal(payload.runtime.formal_runtime.classification, "LEGACY_DIAGNOSTIC");
+    assert.equal(payload.runtime.formal_runtime.formalEligible, false);
+    assert.equal(payload.runtime.formal_runtime.fallbackAllowed, false);
+  });
+});
+
+test("status keeps an incomplete managed 8888 lane fail-closed", async () => {
+  await withPolicyContext(["--port", "8888", "--controlled", "--control-plane-url", "https://cloud.example"], async ({ policyContext }) => {
+    const payload = buildStatusPayload(policyContext);
+    assert.equal(payload.runtime.formal_runtime.classification, "NOT_PROVEN");
+    assert.equal(payload.runtime.formal_runtime.formalEligible, false);
+    assert.equal(payload.runtime.formal_runtime.observedPort, 8888);
+  });
+});
+
 test("status diagnosis preserves fail-closed invalid project target state", async () => {
   const rootPath = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-status-invalid-targets-"));
   const metadataPath = path.join(rootPath, "targets.json");

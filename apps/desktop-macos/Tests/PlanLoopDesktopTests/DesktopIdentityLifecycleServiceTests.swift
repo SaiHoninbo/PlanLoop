@@ -36,7 +36,7 @@ struct DesktopIdentityLifecycleServiceTests {
         #expect(authorities.compactMap { $0 }.last?.sessionId == MockLifecycleCloud.session)
 
         service.signOut()
-        try await Task.sleep(nanoseconds: 5_000_000)
+        try await waitUntil { cloud.leaseReleaseCount == 1 }
         #expect(service.snapshot.state == .stopped)
         #expect(cloud.leaseReleaseCount == 1)
         #expect((authorities.last ?? nil) == nil)
@@ -132,6 +132,177 @@ struct DesktopIdentityLifecycleServiceTests {
     }
 
     @Test
+    func cleanInstallBootstrapStartsOAuthThenUsesCloudWorkContextBinding() async throws {
+        let cloud = MockLifecycleCloud()
+        cloud.freshSessionReadback = try Self.bootstrapFreshSessionReadback()
+        let oauth = MockLifecycleOAuth()
+        let tokenStore = BoundMemoryOAuthTokenStore()
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: tokenStore,
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in oauth },
+            heartbeatIntervalNanoseconds: 1_000_000,
+        )
+
+        service.start(configuration: DesktopConfiguration.cleanInstallBootstrap())
+        try await waitUntil { service.snapshot.state == .active }
+
+        #expect(oauth.authorizeCount == 1)
+        #expect(cloud.freshSessionRequestCount == 1)
+        #expect(cloud.requestedMembershipId == "00000000-0000-0000-0000-000000000003")
+        #expect(cloud.createdSessionCount == 1)
+        #expect(service.currentAuthority?.organizationId == "00000000-0000-0000-0000-000000000001")
+        #expect(service.currentAuthority?.workspaceId == "00000000-0000-0000-0000-000000000002")
+        #expect(service.currentAuthority?.membershipId == "00000000-0000-0000-0000-000000000003")
+        #expect(service.currentAuthority?.projectRef == "intent-1")
+        #expect(tokenStore.boundValue?.organizationId == "00000000-0000-0000-0000-000000000001")
+
+        service.stop()
+    }
+
+    @Test
+    func cleanInstallBootstrapFailsClosedOnAmbiguousCloudWorkspaceWithoutEnrollment() async throws {
+        let cloud = MockLifecycleCloud()
+        cloud.freshSessionReadback = try Self.bootstrapFreshSessionReadback(
+            workspaceResolution: "AMBIGUOUS_WORKSPACES",
+            workspaceCount: 2,
+        )
+        let oauth = MockLifecycleOAuth()
+        let tokenStore = BoundMemoryOAuthTokenStore()
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: tokenStore,
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in oauth },
+        )
+
+        service.start(configuration: DesktopConfiguration.cleanInstallBootstrap())
+        try await waitUntil { service.snapshot.state == .failed }
+
+        #expect(oauth.authorizeCount == 1)
+        #expect(cloud.freshSessionRequestCount == 1)
+        #expect(cloud.challengeRequestCount == 0)
+        #expect(cloud.createdSessionCount == 0)
+        #expect(tokenStore.boundValue == nil)
+        #expect(service.currentAuthority == nil)
+    }
+
+    @Test
+    func locallySuppliedBindingIdsCannotOverrideCloudFreshSessionIdentity() async throws {
+        let cloud = MockLifecycleCloud()
+        cloud.freshSessionReadback = try Self.bootstrapFreshSessionReadback()
+        let oauth = MockLifecycleOAuth()
+        let tokenStore = BoundMemoryOAuthTokenStore()
+        let forged = DesktopConfiguration(
+            cloudBaseURL: "https://cloud.example",
+            organizationSlug: "example-org",
+            organizationId: "00000000-0000-0000-0000-000000000099",
+            workspaceId: "00000000-0000-0000-0000-000000000098",
+            membershipId: "00000000-0000-0000-0000-000000000097",
+            projectRef: "forged-project",
+        )
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: tokenStore,
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in oauth },
+            heartbeatIntervalNanoseconds: 1_000_000,
+        )
+
+        service.start(configuration: forged)
+        try await waitUntil { service.snapshot.state == .active }
+
+        #expect(oauth.authorizeCount == 1)
+        #expect(cloud.freshSessionRequestCount == 1)
+        #expect(cloud.requestedMembershipId == "00000000-0000-0000-0000-000000000003")
+        #expect(service.currentAuthority?.organizationId == "00000000-0000-0000-0000-000000000001")
+        #expect(service.currentAuthority?.workspaceId == "00000000-0000-0000-0000-000000000002")
+        #expect(service.currentAuthority?.membershipId == "00000000-0000-0000-0000-000000000003")
+        #expect(service.currentAuthority?.projectRef == "intent-1")
+        service.stop()
+    }
+
+    @Test
+    func cleanInstallBootstrapFailsClosedOnFirstUseWithoutIntent() async throws {
+        let cloud = MockLifecycleCloud()
+        var readback = try Self.bootstrapFreshSessionReadback()
+        let object: [String: Any] = [
+            "kind": "planloop.fresh-session-work-context-discovery",
+            "version": 1,
+            "authority": "CLOUD_AUTHORITATIVE",
+            "source": "CLOUD_CONTROL_PLANE",
+            "observedAt": "2026-09-11T00:00:00.000Z",
+            "identityResolution": "NEW_ONLY",
+            "workspaceResolution": "AUTO_BOUND_SINGLE_WORKSPACE",
+            "workspaceCandidates": [[
+                "organizationId": "00000000-0000-0000-0000-000000000001",
+                "workspaceId": "00000000-0000-0000-0000-000000000002",
+                "membershipId": "00000000-0000-0000-0000-000000000003",
+                "role": "OWNER",
+                "status": "ACTIVE",
+                "displayName": "PlanLoop",
+            ]],
+            "selectedWorkspaceId": "00000000-0000-0000-0000-000000000002",
+            "workspaceScopeCompleteness": "COMPLETE",
+            "repositoryResolution": "FIRST_USE_ZERO_REPOSITORY",
+            "repositoryCandidates": [],
+            "selectedRepositoryId": NSNull(),
+            "repositoryScopeCompleteness": "COMPLETE",
+            "repositoryId": NSNull(),
+            "intentResolution": "FIRST_USE_ZERO_INTENT",
+            "candidates": [],
+            "selectedIntentId": NSNull(),
+            "intentScopeCompleteness": "COMPLETE",
+            "conflicts": [],
+            "executionAuthorized": false,
+            "contentDigest": String(repeating: "a", count: 64),
+        ]
+        readback = try JSONDecoder().decode(
+            FreshSessionWorkContextDiscoveryCloudReadback.self,
+            from: JSONSerialization.data(withJSONObject: object),
+        )
+        cloud.freshSessionReadback = readback
+        let oauth = MockLifecycleOAuth()
+        let tokenStore = BoundMemoryOAuthTokenStore()
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: tokenStore,
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in oauth },
+        )
+
+        service.start(configuration: DesktopConfiguration.cleanInstallBootstrap())
+        try await waitUntil { service.snapshot.state == .failed }
+
+        #expect(oauth.authorizeCount == 1)
+        #expect(cloud.challengeRequestCount == 0)
+        #expect(cloud.createdSessionCount == 0)
+        #expect(tokenStore.boundValue == nil)
+        #expect(service.snapshot.message.contains("Intent"))
+    }
+
+    @Test
+    func emptyBootstrapConfigurationFailsBeforeProviderDiscovery() async throws {
+        let cloud = MockLifecycleCloud()
+        let oauth = MockLifecycleOAuth()
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: BoundMemoryOAuthTokenStore(),
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in oauth },
+        )
+
+        service.start(configuration: DesktopConfiguration())
+        try await waitUntil { service.snapshot.state == .failed }
+
+        #expect(oauth.authorizeCount == 0)
+        #expect(cloud.discoveryCount == 0)
+        #expect(cloud.freshSessionRequestCount == 0)
+        #expect(cloud.challengeRequestCount == 0)
+    }
+
+    @Test
     func exactBoundCredentialResumesWithoutBrowserAuthorization() async throws {
         let cloud = MockLifecycleCloud()
         let oauth = MockLifecycleOAuth()
@@ -160,56 +331,6 @@ struct DesktopIdentityLifecycleServiceTests {
         #expect(oauth.authorizeCount == 0)
         #expect(oauth.refreshCount == 0)
         #expect(cloud.lastAccessToken == "stored-token")
-    }
-
-    @Test
-    func userInfoProbeIsSingleShotAndNeverBlocksEnrollment() async throws {
-        let cloud = MockLifecycleCloud()
-        let probe = RecordingUserInfoProbe(outcome: .failed(.httpUnauthorized))
-        let service = DesktopIdentityLifecycleService(
-            identity: FixedLifecycleIdentity(),
-            tokenStore: MemoryOAuthTokenStore(),
-            cloudFactory: { _, _ in cloud },
-            oauthFactory: { _ in MockLifecycleOAuth() },
-            userInfoProbe: probe,
-            heartbeatIntervalNanoseconds: 1_000_000,
-        )
-
-        service.start(configuration: Self.configuration())
-        try await waitUntil { service.snapshot.state == .active }
-
-        #expect(await probe.callCount() == 1)
-        #expect(cloud.challengeRequestCount == 1)
-        #expect(cloud.lastAccessToken == "access-token")
-        #expect(service.traceEvents.contains { $0.stage == "userinfoProbe.started" })
-        #expect(service.traceEvents.contains { $0.stage == "userinfoProbe.failed" && $0.detail == "failureClass=HTTP_UNAUTHORIZED" })
-        service.stop()
-    }
-
-    @Test
-    func stoppingDuringUserInfoProbeDoesNotStartEnrollment() async throws {
-        let cloud = MockLifecycleCloud()
-        let probe = BlockingUserInfoProbe()
-        let service = DesktopIdentityLifecycleService(
-            identity: FixedLifecycleIdentity(),
-            tokenStore: MemoryOAuthTokenStore(),
-            cloudFactory: { _, _ in cloud },
-            oauthFactory: { _ in MockLifecycleOAuth() },
-            userInfoProbe: probe,
-            heartbeatIntervalNanoseconds: 1_000_000,
-        )
-
-        service.start(configuration: Self.configuration())
-        for _ in 0..<200 {
-            if await probe.callCount() == 1 { break }
-            try await Task.sleep(nanoseconds: 1_000_000)
-        }
-        #expect(await probe.callCount() == 1)
-        service.stop()
-        try await Task.sleep(nanoseconds: 10_000_000)
-
-        #expect(cloud.challengeRequestCount == 0)
-        #expect(service.snapshot.state == .stopped)
     }
 
     @Test
@@ -516,6 +637,7 @@ struct DesktopIdentityLifecycleServiceTests {
         #expect(cloud.heartbeatCount > 0)
         #expect(cloud.declarationCalls.isEmpty)
         #expect(cloud.bindingCount == 0)
+        try await waitUntil { cloud.leaseReleaseCount == 1 }
         #expect(cloud.leaseReleaseCount == 1)
     }
 
@@ -775,6 +897,8 @@ struct DesktopIdentityLifecycleServiceTests {
         #expect(activeAuthority?.endpointIdentity == "endpoint_identity_123456")
         #expect(activeAuthority?.managedRuntime?.port == DesktopConfiguration.managedMCPPort)
         #expect(activeAuthority?.repositoryId == "repository-1")
+        #expect(managedStore.lastProvider?.authorizationIssuer == "https://idp.example")
+        #expect(managedStore.lastProvider?.scopes == ["openid", "profile"])
         service.stop()
     }
 
@@ -848,6 +972,7 @@ struct DesktopIdentityLifecycleServiceTests {
         #expect(cloud.endpointRegistrationCount == 0)
         #expect(cloud.heartbeatCount == 0)
         #expect(service.snapshot.message.contains("獨立授權"))
+        try await waitUntil { cloud.leaseReleaseCount == 1 }
         #expect(cloud.leaseReleaseCount == 1)
     }
 
@@ -887,6 +1012,7 @@ struct DesktopIdentityLifecycleServiceTests {
         #expect(cloud.endpointRegistrationCount == 0)
         #expect(cloud.heartbeatCount == 0)
         #expect(service.snapshot.message.contains("獨立授權"))
+        try await waitUntil { cloud.leaseReleaseCount == 1 }
         #expect(cloud.leaseReleaseCount == 1)
     }
 
@@ -913,6 +1039,7 @@ struct DesktopIdentityLifecycleServiceTests {
         try await waitUntil { service.snapshot.state == .failed }
 
         #expect(cloud.leaseAcquireCount == 1)
+        try await waitUntil { cloud.leaseReleaseCount == 1 }
         #expect(cloud.leaseReleaseCount == 1)
         #expect(cloud.endpointRegistrationCount == 0)
         #expect(cloud.declarationCallCount == 0)
@@ -1025,7 +1152,37 @@ struct DesktopIdentityLifecycleServiceTests {
 
         #expect(cloud.declarationCalls.isEmpty)
         #expect(cloud.bindingCount == 0)
+        try await waitUntil { cloud.leaseReleaseCount == 1 }
         #expect(cloud.leaseReleaseCount == 1)
+    }
+
+    @Test
+    func restartWaitsForPreviousDesktopLeaseReleaseBeforeAcquiringAgain() async throws {
+        let cloud = MockLifecycleCloud()
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: MemoryOAuthTokenStore(),
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+            managedRuntimeStore: MockManagedRuntimeStore(),
+        )
+
+        service.start(configuration: Self.configuration())
+        try await waitUntil { service.snapshot.state == .active }
+        cloud.leaseReleaseDelayNanoseconds = 50_000_000
+
+        service.stop()
+        service.start(configuration: Self.configuration())
+
+        try await Task.sleep(nanoseconds: 10_000_000)
+        #expect(cloud.leaseAcquireCount == 1)
+        #expect(cloud.leaseReleaseCount == 1)
+
+        try await waitUntil { service.snapshot.state == .active }
+        #expect(cloud.leaseAcquireCount == 2)
+
+        service.stop()
+        try await waitUntil { cloud.leaseReleaseCount == 2 }
     }
 
     @Test
@@ -1573,6 +1730,95 @@ struct DesktopIdentityLifecycleServiceTests {
         return store
     }
 
+    private static func freshSessionReadback() throws -> FreshSessionWorkContextDiscoveryCloudReadback {
+        let object: [String: Any] = [
+            "kind": "planloop.fresh-session-work-context-discovery",
+            "version": 1,
+            "authority": "CLOUD_AUTHORITATIVE",
+            "source": "CLOUD_CONTROL_PLANE",
+            "observedAt": "2026-09-11T00:00:00.000Z",
+            "identityResolution": "NEW_ONLY",
+            "workspaceResolution": "AUTO_BOUND_SINGLE_WORKSPACE",
+            "workspaceCandidates": [[
+                "organizationId": Self.configuration().organizationId,
+                "workspaceId": Self.configuration().workspaceId,
+                "membershipId": Self.configuration().membershipId,
+                "role": "OWNER",
+                "status": "ACTIVE",
+                "displayName": "PlanLoop",
+            ]],
+            "selectedWorkspaceId": Self.configuration().workspaceId,
+            "workspaceScopeCompleteness": "COMPLETE",
+            "repositoryResolution": "FIRST_USE_ZERO_REPOSITORY",
+            "repositoryCandidates": [],
+            "selectedRepositoryId": NSNull(),
+            "repositoryScopeCompleteness": "COMPLETE",
+            "repositoryId": NSNull(),
+            "intentResolution": "FIRST_USE_ZERO_INTENT",
+            "candidates": [],
+            "selectedIntentId": NSNull(),
+            "intentScopeCompleteness": "COMPLETE",
+            "conflicts": [],
+            "executionAuthorized": false,
+            "contentDigest": String(repeating: "a", count: 64),
+        ]
+        return try JSONDecoder().decode(
+            FreshSessionWorkContextDiscoveryCloudReadback.self,
+            from: JSONSerialization.data(withJSONObject: object),
+        )
+    }
+
+    private static func bootstrapFreshSessionReadback(
+        workspaceResolution: String = "AUTO_BOUND_SINGLE_WORKSPACE",
+        workspaceCount: Int = 1,
+    ) throws -> FreshSessionWorkContextDiscoveryCloudReadback {
+        let workspaceCandidates: [[String: Any]] = (0..<workspaceCount).map { index in
+            [
+                "organizationId": "00000000-0000-0000-0000-000000000001",
+                "workspaceId": index == 0 ? "00000000-0000-0000-0000-000000000002" : "00000000-0000-0000-0000-00000000000(index + 2)",
+                "membershipId": index == 0 ? "00000000-0000-0000-0000-000000000003" : "00000000-0000-0000-0000-00000000000(index + 3)",
+                "role": "OWNER",
+                "status": "ACTIVE",
+                "displayName": "PlanLoop \(index + 1)",
+            ]
+        }
+        let object: [String: Any] = [
+            "kind": "planloop.fresh-session-work-context-discovery",
+            "version": 1,
+            "authority": "CLOUD_AUTHORITATIVE",
+            "source": "CLOUD_CONTROL_PLANE",
+            "observedAt": "2026-09-11T00:00:00.000Z",
+            "identityResolution": "NEW_ONLY",
+            "workspaceResolution": workspaceResolution,
+            "workspaceCandidates": workspaceCandidates,
+            "selectedWorkspaceId": workspaceCount == 1 ? "00000000-0000-0000-0000-000000000002" : NSNull(),
+            "workspaceScopeCompleteness": "COMPLETE",
+            "repositoryResolution": "FIRST_USE_ZERO_REPOSITORY",
+            "repositoryCandidates": [],
+            "selectedRepositoryId": NSNull(),
+            "repositoryScopeCompleteness": "COMPLETE",
+            "repositoryId": NSNull(),
+            "intentResolution": "AUTO_BOUND_SINGLE_INTENT",
+            "candidates": [[
+                "intentId": "intent-1",
+                "revision": 1,
+                "state": "INTENT_READY",
+                "goalLinked": false,
+                "goalId": NSNull(),
+                "updatedAt": "2026-09-11T00:00:00.000Z",
+            ]],
+            "selectedIntentId": "intent-1",
+            "intentScopeCompleteness": "COMPLETE",
+            "conflicts": [],
+            "executionAuthorized": false,
+            "contentDigest": String(repeating: "a", count: 64),
+        ]
+        return try JSONDecoder().decode(
+            FreshSessionWorkContextDiscoveryCloudReadback.self,
+            from: JSONSerialization.data(withJSONObject: object),
+        )
+    }
+
     private static func genesisIntent(
         repositoryAlias: String,
         inheritedHead: String,
@@ -1646,6 +1892,8 @@ struct DesktopIdentityLifecycleServiceTests {
             workspaceId: "00000000-0000-0000-0000-000000000002",
             membershipId: "00000000-0000-0000-0000-000000000003",
             projectRef: "project_ref-01",
+            enrolledDeviceId: FixedLifecycleIdentity.device,
+            activeSessionId: MockLifecycleCloud.session,
         )
     }
 
@@ -1664,15 +1912,21 @@ struct DesktopIdentityLifecycleServiceTests {
     private func waitUntil(
         _ predicate: @escaping @MainActor () -> Bool,
     ) async throws {
-        for _ in 0..<200 {
+        // Lifecycle bootstrap crosses several bounded async authority seams
+        // (OAuth, lease, session, repository readback, and managed runtime).
+        // A 200ms ceiling made the full Swift Testing suite report cascading
+        // assertions under normal scheduler pressure even though the same
+        // lifecycle completed when isolated. Keep the wait bounded, but give
+        // the suite enough time to observe the already-authorized result.
+        for _ in 0..<1_000 {
             if predicate() { return }
-            try await Task.sleep(nanoseconds: 1_000_000)
+            try await Task.sleep(nanoseconds: 5_000_000)
         }
         Issue.record("Timed out waiting for lifecycle state")
     }
 }
 
-private final class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI, DesktopRepoDiscoveryCloudAPI, DesktopRepositoryBindingCloudAPI, DesktopGenesisAdmissionCloudAPI, @unchecked Sendable {
+private final class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI, DesktopRepoDiscoveryCloudAPI, DesktopRepositoryBindingCloudAPI, DesktopGenesisAdmissionCloudAPI, DesktopFreshSessionWorkContextDiscoveryCloudAPI, @unchecked Sendable {
     struct DeclarationCall: Equatable {
         let repositoryId: String?
         let canonicalAlias: String
@@ -1699,6 +1953,8 @@ private final class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseClo
     var providerIssuer = "https://idp.example"
     var providerAudience = "https://api.planloop.example"
     var lastAccessToken: String?
+    var freshSessionRequestCount = 0
+    var freshSessionReadback: FreshSessionWorkContextDiscoveryCloudReadback?
     var approvalCount = 0
     var approvedRequestId: String?
     var approvalError: Error?
@@ -1710,6 +1966,7 @@ private final class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseClo
     var sessionActiveGoalRef: String?
     var leaseAcquireCount = 0
     var leaseReleaseCount = 0
+    var leaseReleaseDelayNanoseconds: UInt64 = 0
     var leaseError: Error?
     var discoveryCount = 0
     var bindingCount = 0
@@ -1762,6 +2019,20 @@ private final class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseClo
             pkceMethod: "S256",
             redirectUri: "com.planloop.desktop://oauth/callback",
         )
+    }
+
+    func fetchFreshSessionWorkContext(
+        accessToken: String,
+        workspaceId: String?,
+        repositoryId: String?,
+        projectRef: String?,
+    ) async throws -> FreshSessionWorkContextDiscoveryCloudReadback {
+        freshSessionRequestCount += 1
+        lastAccessToken = accessToken
+        guard let freshSessionReadback else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        return freshSessionReadback
     }
 
     func requestEnrollmentChallenge(accessToken: String, deviceId: String, organizationId: String, workspaceId: String, membershipId: String) async throws -> EnrollmentChallengeResponse {
@@ -1825,6 +2096,9 @@ private final class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseClo
 
     func releaseDesktopLease(accessToken: String, deviceId: String, organizationId: String, workspaceId: String, membershipId: String) async throws {
         leaseReleaseCount += 1
+        if leaseReleaseDelayNanoseconds > 0 {
+            try await Task.sleep(nanoseconds: leaseReleaseDelayNanoseconds)
+        }
     }
 
     func declareRepository(
@@ -1886,8 +2160,9 @@ private final class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseClo
         discoveryCount += 1
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let issuedAt = formatter.string(from: Date())
-        let expiresAt = formatter.string(from: Date().addingTimeInterval(300))
+        let issuedAtDate = Date()
+        let issuedAt = formatter.string(from: issuedAtDate)
+        let expiresAt = formatter.string(from: issuedAtDate.addingTimeInterval(299))
         let unsignedProjection = DeviceRepositoryDiscoveryProjection(
             projectionVersion: 1,
             workspaceId: workspaceId,
@@ -2136,6 +2411,7 @@ private final class MockManagedRuntimeStore: ManagedMCPRuntimeConfigurationStori
     var materializationCount = 0
     var lastActiveGoalRef: String?
     var lastRepositoryBindingCount = 0
+    var lastProvider: OAuthProviderMetadata?
 
     func loadOrCreateEndpointIdentity() throws -> String { "endpoint_identity_123456" }
 
@@ -2147,11 +2423,14 @@ private final class MockManagedRuntimeStore: ManagedMCPRuntimeConfigurationStori
         activeGoalRef: String?,
         authorityRevision: Int,
         repositoryBindings: [ManagedMCPRepositoryBinding],
+        provider: OAuthProviderMetadata?,
+        capabilityPolicyV2: CapabilityPolicyV2Snapshot?,
         now: Date,
     ) throws -> ManagedMCPRuntimeConfiguration {
         materializationCount += 1
         lastActiveGoalRef = activeGoalRef
         lastRepositoryBindingCount = repositoryBindings.count
+        lastProvider = provider
         return ManagedMCPRuntimeConfiguration(
             endpointIdentity: "endpoint_identity_123456",
             endpointIdentityURL: URL(fileURLWithPath: "/tmp/endpoint-identity"),
@@ -2162,6 +2441,10 @@ private final class MockManagedRuntimeStore: ManagedMCPRuntimeConfigurationStori
             rootPath: "/tmp/PlanLoop",
             port: DesktopConfiguration.managedMCPPort,
             controlPlaneURL: URL(string: "https://cloud.example")!,
+            pluginAuthMode: "human_bearer",
+            pluginPublicOrigin: "https://mcp.example.com",
+            pluginOAuthIssuer: provider?.authorizationIssuer ?? "https://accounts.example.com",
+            pluginOAuthScopes: provider?.scopes ?? ["openid", "profile"],
         )
     }
 }
@@ -2202,49 +2485,6 @@ private final class MockLifecycleOAuth: DesktopOAuthAPI, @unchecked Sendable {
         if let refreshError { throw refreshError }
         return OAuthTokens(accessToken: "refreshed-access-token", tokenType: "Bearer", expiresIn: 3600, refreshToken: refreshToken)
     }
-}
-
-private actor RecordingUserInfoProbe: OidcUserInfoCompatibilityProbing {
-    private var calls = 0
-    private let outcome: OidcUserInfoCompatibilityProbeOutcome
-
-    init(outcome: OidcUserInfoCompatibilityProbeOutcome) {
-        self.outcome = outcome
-    }
-
-    func probe(
-        provider: OAuthProviderMetadata,
-        accessToken: String,
-    ) async -> OidcUserInfoCompatibilityProbeOutcome {
-        calls += 1
-        #expect(accessToken == "access-token")
-        return outcome
-    }
-
-    func callCount() -> Int { calls }
-}
-
-private actor BlockingUserInfoProbe: OidcUserInfoCompatibilityProbing {
-    private var calls = 0
-
-    func probe(
-        provider: OAuthProviderMetadata,
-        accessToken: String,
-    ) async -> OidcUserInfoCompatibilityProbeOutcome {
-        calls += 1
-        while !Task.isCancelled {
-            do {
-                try await Task.sleep(nanoseconds: 1_000_000_000)
-            } catch {
-                break
-            }
-        }
-        // Return a sanitized failure; the lifecycle cancellation check must
-        // still prevent any enrollment request from starting.
-        return .failed(.timeout)
-    }
-
-    func callCount() -> Int { calls }
 }
 
 private final class BoundMemoryOAuthTokenStore: DesktopOAuthTokenPersistence, AsyncDesktopOAuthTokenPersistence, DesktopBoundOAuthCredentialPersistence, AsyncDesktopBoundOAuthCredentialPersistence, @unchecked Sendable {

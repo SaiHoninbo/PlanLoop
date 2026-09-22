@@ -2,10 +2,6 @@ import {
   engineeringIntentDigest,
   parseEngineeringIntent,
   parseEngineeringIntentBootstrap,
-  parseFreshSessionWorkContextDiscoveryReadback,
-  parseFreshSessionWorkContextReadback,
-  type FreshSessionWorkContextReadback,
-  type FreshSessionWorkContextDiscoveryReadback,
   type EngineeringIntent,
   type EngineeringIntentBootstrapContext,
 } from "@planloop/shared-contracts";
@@ -16,8 +12,6 @@ const DEFAULT_MAX_RESPONSE_BYTES = 512 * 1024;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
 const INTENT_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u;
 const DIGEST = /^[a-f0-9]{64}$/iu;
-const BRANCH = /^[A-Za-z0-9._/-]{1,255}$/u;
-const HEAD = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/iu;
 
 export interface EngineeringIntentCreateRequest {
   organizationId: string;
@@ -32,28 +26,6 @@ export interface EngineeringIntentRevisionAppendRequest {
   expectedCurrentRevision: number;
   payload: unknown;
   payloadDigest: string;
-}
-
-export interface FreshSessionWorkContextRequest {
-  sessionId?: string;
-  repositoryId?: string;
-  projectRef?: string;
-}
-
-export interface FreshSessionWorkContextDiscoveryQuery {
-  workspaceId?: string;
-  repositoryId?: string;
-  projectRef?: string;
-}
-
-export interface EngineeringWorkStatusRequest {
-  workspaceId: string;
-  sessionId: string;
-  intentId: string;
-  deviceId?: string;
-  currentBranch?: string;
-  currentHead?: string;
-  currentStatusDigest?: string;
 }
 
 export type EngineeringIntentCloudErrorCode =
@@ -250,71 +222,5 @@ export class EngineeringIntentCloudClient {
     });
     assertObject(response);
     return this.readBootstrap(bearer, input.intentId, input.workspaceId);
-  }
-
-  /** Read-only bounded Workspace/Repo/Intent candidates for a new session. */
-  async readFreshSessionWorkContext(
-    bearer: string,
-    query: FreshSessionWorkContextDiscoveryQuery = {},
-  ): Promise<FreshSessionWorkContextDiscoveryReadback> {
-    if (query.workspaceId !== undefined) validateUuid(query.workspaceId, "workspaceId");
-    if (query.repositoryId !== undefined) validateUuid(query.repositoryId, "repositoryId");
-    if (query.projectRef !== undefined) validateIntentId(query.projectRef);
-    const params = new URLSearchParams();
-    if (query.workspaceId) params.set("workspaceId", query.workspaceId);
-    if (query.repositoryId) params.set("repositoryId", query.repositoryId);
-    if (query.projectRef) params.set("projectRef", query.projectRef);
-    const suffix = params.toString() ? `?${params.toString()}` : "";
-    const payload = await this.request(bearer, `/v1/fresh-session-work-context${suffix}`, { method: "GET" });
-    try {
-      return parseFreshSessionWorkContextDiscoveryReadback(payload);
-    } catch {
-      throw new EngineeringIntentCloudError("CLOUD_RESPONSE_INVALID", "Cloud fresh-session work-context response is malformed.", 502);
-    }
-  }
-
-  /** Read-only fresh-session WorkContext resolution; no Intent/Goal is created. */
-  async resolveFreshSessionWorkContext(bearer: string, input: FreshSessionWorkContextRequest = {}): Promise<FreshSessionWorkContextReadback> {
-    if (input.sessionId !== undefined) validateUuid(input.sessionId, "sessionId");
-    if (input.repositoryId !== undefined) validateUuid(input.repositoryId, "repositoryId");
-    if (input.projectRef !== undefined) validateIntentId(input.projectRef);
-    const query = new URLSearchParams();
-    if (input.sessionId) query.set("sessionId", input.sessionId);
-    if (input.repositoryId) query.set("repositoryId", input.repositoryId);
-    if (input.projectRef) query.set("projectRef", input.projectRef);
-    const suffix = query.toString() ? `?${query.toString()}` : "";
-    const payload = await this.request(bearer, `/v1/engineering-work-context/fresh-session${suffix}`, { method: "GET" });
-    try {
-      return parseFreshSessionWorkContextReadback(payload);
-    } catch {
-      throw new EngineeringIntentCloudError("CLOUD_RESPONSE_INVALID", "Fresh-session WorkContext response is malformed.", 502);
-    }
-  }
-
-  /** Existing engineering work-status projection, retained as a read-only follow-up. */
-  async readEngineeringWorkStatus(bearer: string, input: EngineeringWorkStatusRequest): Promise<Record<string, unknown>> {
-    validateUuid(input.workspaceId, "workspaceId");
-    validateUuid(input.sessionId, "sessionId");
-    validateIntentId(input.intentId);
-    if (input.deviceId !== undefined) validateUuid(input.deviceId, "deviceId");
-    if (input.currentBranch !== undefined && !BRANCH.test(input.currentBranch)) {
-      throw new EngineeringIntentCloudError("CLOUD_REQUEST_FAILED", "currentBranch is invalid.", 400);
-    }
-    if (input.currentHead !== undefined && !HEAD.test(input.currentHead)) {
-      throw new EngineeringIntentCloudError("CLOUD_REQUEST_FAILED", "currentHead is invalid.", 400);
-    }
-    if (input.currentStatusDigest !== undefined) validateDigest(input.currentStatusDigest, "currentStatusDigest");
-    const query = new URLSearchParams({ workspaceId: input.workspaceId, sessionId: input.sessionId, intentId: input.intentId });
-    if (input.deviceId) query.set("deviceId", input.deviceId);
-    if (input.currentBranch) query.set("currentBranch", input.currentBranch);
-    if (input.currentHead) query.set("currentHead", input.currentHead);
-    if (input.currentStatusDigest) query.set("currentStatusDigest", input.currentStatusDigest);
-    const payload = await this.request(bearer, `/v1/engineering-work-status?${query.toString()}`, { method: "GET" });
-    assertObject(payload);
-    const result = payload as Record<string, unknown>;
-    if (result.executionAuthority !== undefined && result.executionAuthority !== false) {
-      throw new EngineeringIntentCloudError("CLOUD_RESPONSE_INVALID", "Cloud work-status response attempted to grant execution authority.", 502);
-    }
-    return result;
   }
 }

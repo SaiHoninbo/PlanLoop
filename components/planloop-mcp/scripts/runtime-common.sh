@@ -336,6 +336,24 @@ ensure_fresh_build() {
   fi
 }
 
+# The persistent 8787 lane consumes the repo-local Shared Contracts package via
+# its built `dist` entrypoint.  Keep that artifact synchronized with source
+# before compiling the MCP runtime; otherwise TypeScript can resolve an older
+# package surface and fail with misleading "has no exported member" errors.
+ensure_shared_contracts_build() {
+  local shared_contracts_root="${PLANLOOP_SHARED_CONTRACTS_ROOT:-$ROOT_DIR/../../packages/shared-contracts}"
+  local shared_tsc_bin="$shared_contracts_root/node_modules/.bin/tsc"
+
+  if [[ ! -x "$shared_tsc_bin" ]]; then
+    echo "Missing local Shared Contracts TypeScript compiler: $shared_tsc_bin" >&2
+    echo "Install the existing workspace dependencies before starting; startup never installs or changes dependencies." >&2
+    return 1
+  fi
+
+  echo "Building PlanLoop Shared Contracts runtime..."
+  npm --prefix "$shared_contracts_root" run build
+}
+
 find_ripgrep_bin() {
   local candidate
   for candidate in "${MCP_RG_BIN:-}" "$(command -v rg 2>/dev/null || true)" /opt/homebrew/bin/rg /usr/local/bin/rg; do

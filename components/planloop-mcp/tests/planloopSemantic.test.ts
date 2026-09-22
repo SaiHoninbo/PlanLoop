@@ -5,7 +5,7 @@ import fs from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { parseEngineeringContextMatrix, type AuthoritativeGoalRepoBindingReadback } from "@planloop/shared-contracts";
+import type { AuthoritativeGoalRepoBindingReadback } from "@planloop/shared-contracts";
 import { LocalArtifactSemanticProvider } from "../src/semantic/localArtifactSemanticProvider.js";
 import { parseConfig } from "../src/config.js";
 import { createPolicyContext } from "../src/policy.js";
@@ -103,11 +103,6 @@ test("LocalArtifactSemanticProvider uses its explicit artifact root", async () =
     const runs = await provider.runsList();
     assert.equal(runs.runs.length, 1);
     assert.equal(runs.runs[0]?.run_id, runId);
-    assert.equal(runs.runs[0]?.handoff_footer.role, "READONLY_OBSERVER");
-    assert.equal(runs.runs[0]?.handoff_footer.authority, "OBSERVATION_ONLY");
-    assert.equal(runs.runs[0]?.handoff_footer.goal_identity.run_id, runId);
-    assert.equal(runs.runs[0]?.handoff_footer.execution_surface.progress, "NOT_PROVEN");
-    assert.deepEqual(runs.runs[0]?.handoff_footer.execution_surface.chats, []);
     const context = await provider.context();
     assert.equal(context.cloud_authoritative, false);
     assert.equal(context.pm_operating_contract.contractId, "ENGINEERING_INTENT_AND_PM_OPERATING_CONTRACT_V1");
@@ -115,173 +110,6 @@ test("LocalArtifactSemanticProvider uses its explicit artifact root", async () =
     assert.equal(context.engineering_intent_boundary.readonly_consult_kind, "planloop.engineering-readonly-consult");
     assert.deepEqual(context.engineering_intent_boundary.readonly_consult_tools, ["planloop_context_get", "planloop_source_change_summary_get", "search_text", "read_file", "read_files"]);
     assert.equal(context.engineering_intent_boundary.execution_allowed_before_ready, false);
-    assert.equal(context.engineering_context_matrix.engineeringVisibility.status, "UNAVAILABLE");
-    assert.equal(context.engineering_context_matrix.engineeringVisibility.value, "UNAVAILABLE");
-    assert.equal(context.engineering_context_matrix.workIdentity.status, "NOT_PROVEN");
-    assert.equal(context.engineering_context_matrix.claimCeiling, "NO_LOCAL_REPO_CLAIM");
-    assert.equal(context.engineering_context_matrix.projectionAuthority.canGrantExecution, false);
-  });
-});
-
-test("semantic context resolves existing product reality without PlanLoop continuity", async () => {
-  await withTempRoot(async repositoryRoot => {
-    const componentRoot = await createPlanloopComponentFixture(repositoryRoot);
-    await fs.writeFile(path.join(repositoryRoot, "README.md"), "# Mature product\n", "utf8");
-    await fs.mkdir(path.join(repositoryRoot, "src"), { recursive: true });
-    git(repositoryRoot, ["init", "-q"]);
-    git(repositoryRoot, ["add", "."]);
-    git(repositoryRoot, ["-c", "user.name=PlanLoop Test", "-c", "user.email=test@example.com", "commit", "-qm", "fixture"]);
-
-    const provider = new LocalArtifactSemanticProvider({ artifactRoot: componentRoot, repositoryRoot, rootLabel: "PLANLOOP" });
-    const reality = await provider.productReality();
-    assert.equal(reality.result, "EXISTING_PRODUCT");
-    assert.equal(reality.nextCapability, "EXISTING_DESIGN_GUARD");
-    assert.equal(reality.planloopContinuity, "NOT_PROVEN");
-    assert.equal(reality.authoritySummary.executionAuthorized, false);
-    const context = await provider.context();
-    assert.equal(context.product_reality.result, "EXISTING_PRODUCT");
-    assert.equal(context.existing_design_guard.product_reality, "EXISTING_PRODUCT");
-    assert.equal(context.existing_design_guard.evidence.completeness, "PARTIAL");
-    assert.equal(context.existing_design_guard.evidence.freshness, "NOT_PROVEN");
-    assert.equal(context.existing_design_guard.invariants.proven.length, 0);
-    assert.ok(context.existing_design_guard.invariants.not_proven.length >= 1);
-    assert.equal(context.existing_design_guard.downstream_guard.unknown_design_must_not_be_invented, true);
-    assert.equal(context.existing_design_guard.authority_summary.execution_authorized, false);
-    const matrix = context.engineering_context_matrix;
-    assert.equal(matrix.engineeringVisibility.value, "FRESH_READ");
-    assert.equal(matrix.engineeringVisibility.status, "PROVEN");
-    assert.equal(matrix.repositoryReality.observationCoherence, "COHERENT");
-    assert.equal(matrix.repositoryReality.worktreeIdentity, "PROVEN");
-    assert.equal(matrix.repositoryReality.goalWorktreeBinding, "NOT_PROVEN");
-    assert.equal(matrix.workIdentity.status, "NOT_PROVEN");
-    assert.equal(matrix.claimCeiling, "PARTIAL_REPO_EVIDENCE");
-    assert.equal(matrix.continuationDecision, "NOT_PROVEN");
-    assert.equal(matrix.projectionAuthority.canGrantExecution, false);
-    assert.deepEqual(parseEngineeringContextMatrix(matrix), matrix);
-  });
-});
-
-test("engineering context matrix composes validated Goal identity without inferring local binding or authority", async () => {
-  await withTempRoot(async repositoryRoot => {
-    const componentRoot = await createPlanloopComponentFixture(repositoryRoot);
-    await fs.writeFile(path.join(repositoryRoot, "README.md"), "# PlanLoop\n", "utf8");
-    git(repositoryRoot, ["init", "-q"]);
-    git(repositoryRoot, ["add", "."]);
-    git(repositoryRoot, ["-c", "user.name=PlanLoop Test", "-c", "user.email=test@example.com", "commit", "-qm", "fixture"]);
-
-    const provider = new LocalArtifactSemanticProvider({
-      artifactRoot: componentRoot,
-      repositoryRoot,
-      authoritativeGoalReadback: authoritativeReadback(),
-      rootLabel: "PLANLOOP",
-    });
-    const first = await provider.context();
-    const second = await provider.context();
-    const matrix = first.engineering_context_matrix;
-    assert.equal(matrix.workIdentity.status, "PROVEN");
-    assert.equal(matrix.workIdentity.value?.goalId, AUTHORITATIVE_GOAL_ID);
-    assert.equal(matrix.authoritySummary.status, "PROVEN");
-    assert.equal(matrix.authoritySummary.value?.goal, "AUTHORIZED");
-    assert.equal(matrix.authoritySummary.value?.writer, "NOT_PROVEN");
-    assert.equal(matrix.authoritySummary.value?.runtime, "NOT_PROVEN");
-    assert.equal(matrix.repositoryReality.goalWorktreeBinding, "PARTIAL");
-    assert.equal(matrix.projectionAuthority.canGrantExecution, false);
-    assert.equal(matrix.pmAcceptance.status, "NOT_PROVEN");
-    assert.equal(matrix.continuationDecision, "NOT_PROVEN");
-    assert.deepEqual(parseEngineeringContextMatrix(matrix), matrix);
-    assert.equal(matrix.contentDigest, second.engineering_context_matrix.contentDigest);
-  });
-});
-
-test("engineering context matrix preserves a dirty local repository as fresh observation without Goal binding", async () => {
-  await withTempRoot(async repositoryRoot => {
-    const componentRoot = await createPlanloopComponentFixture(repositoryRoot);
-    await fs.writeFile(path.join(repositoryRoot, "README.md"), "# PlanLoop\n", "utf8");
-    git(repositoryRoot, ["init", "-q"]);
-    git(repositoryRoot, ["add", "."]);
-    git(repositoryRoot, ["-c", "user.name=PlanLoop Test", "-c", "user.email=test@example.com", "commit", "-qm", "fixture"]);
-    await fs.writeFile(path.join(repositoryRoot, "README.md"), "# PlanLoop\n\nInherited dirty bytes.\n", "utf8");
-
-    const matrix = (await new LocalArtifactSemanticProvider({ artifactRoot: componentRoot, repositoryRoot }).context()).engineering_context_matrix;
-    assert.equal(matrix.engineeringVisibility.value, "FRESH_READ");
-    assert.equal(matrix.repositoryReality.observationCoherence, "COHERENT");
-    assert.equal(matrix.repositoryReality.worktreeIdentity, "PROVEN");
-    assert.equal(matrix.repositoryReality.goalWorktreeBinding, "NOT_PROVEN");
-    assert.equal(matrix.claimCeiling, "PARTIAL_REPO_EVIDENCE");
-  });
-});
-
-test("planloop_context_get exposes the Product Reality projection at the MCP HTTP surface", async () => {
-  await withTempRoot(async repositoryRoot => {
-    const componentRoot = await createPlanloopComponentFixture(repositoryRoot);
-    await fs.mkdir(path.join(repositoryRoot, "src"), { recursive: true });
-    await fs.writeFile(path.join(repositoryRoot, "README.md"), "# Mature product\n", "utf8");
-    git(repositoryRoot, ["init", "-q"]);
-    git(repositoryRoot, ["add", "."]);
-    git(repositoryRoot, ["-c", "user.name=PlanLoop Test", "-c", "user.email=test@example.com", "commit", "-qm", "fixture"]);
-
-    const config = parseConfig(["--root-map", `planloop=${repositoryRoot}`, "--port", "18887"]);
-    const context = await createPolicyContext(config);
-    const app = createReadonlyApp(context);
-    const server = await new Promise<http.Server>((resolve, reject) => {
-      const candidate = app.listen(0, "127.0.0.1", () => resolve(candidate));
-      candidate.once("error", reject);
-    });
-    try {
-      const address = server.address();
-      assert.ok(address && typeof address === "object");
-      const response = await fetch(`http://127.0.0.1:${address.port}/mcp`, {
-        method: "POST",
-        headers: { accept: "application/json, text/event-stream", "content-type": "application/json" },
-        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "planloop_context_get", arguments: {} } }),
-      });
-      assert.equal(response.status, 200);
-      const line = (await response.text()).split(/\r?\n/).find(value => value.startsWith("data:"));
-      assert.ok(line);
-      const payload = JSON.parse(line.slice("data:".length).trim()) as { result?: { structuredContent?: { data?: { product_reality?: Record<string, unknown>; existing_design_guard?: Record<string, unknown>; engineering_context_matrix?: Record<string, unknown> }; errors?: unknown[] } } };
-      const envelope = payload.result?.structuredContent;
-      assert.deepEqual(envelope?.errors, []);
-      const productReality = envelope?.data?.product_reality;
-      assert.ok(productReality);
-      assert.equal(productReality.kind, "planloop.product-reality-resolution");
-      assert.equal(productReality.authority, "READONLY_PROJECTION");
-      assert.equal(productReality.source, "LOCAL_READONLY_GIT");
-      assert.equal(productReality.result, "EXISTING_PRODUCT");
-      assert.equal(productReality.nextCapability, "EXISTING_DESIGN_GUARD");
-      assert.equal(productReality.planloopContinuity, "NOT_PROVEN");
-      assert.equal((productReality.authoritySummary as { executionAuthorized?: boolean }).executionAuthorized, false);
-      assert.equal((productReality.repositoryIdentity as { status?: string }).status, "PROVEN");
-      const designGuard = envelope?.data?.existing_design_guard;
-      assert.ok(designGuard);
-      assert.equal(designGuard.product_reality, "EXISTING_PRODUCT");
-      assert.equal((designGuard.evidence as { completeness?: string }).completeness, "PARTIAL");
-      assert.equal((designGuard.evidence as { freshness?: string }).freshness, "NOT_PROVEN");
-      assert.equal((designGuard.downstream_guard as { unknown_design_must_not_be_invented?: boolean }).unknown_design_must_not_be_invented, true);
-      assert.equal((designGuard.authority_summary as { execution_authorized?: boolean }).execution_authorized, false);
-      const matrix = envelope?.data?.engineering_context_matrix;
-      assert.ok(matrix);
-      assert.equal((matrix.projectionAuthority as { canGrantExecution?: boolean }).canGrantExecution, false);
-      assert.equal(matrix.claimCeiling, "PARTIAL_REPO_EVIDENCE");
-      assert.equal((matrix.repositoryReality as { goalWorktreeBinding?: string }).goalWorktreeBinding, "NOT_PROVEN");
-    } finally {
-      await new Promise<void>(resolve => server.close(() => resolve()));
-    }
-  });
-});
-
-test("semantic product reality fails closed for an empty repository", async () => {
-  await withTempRoot(async repositoryRoot => {
-    git(repositoryRoot, ["init", "-q"]);
-    const provider = new LocalArtifactSemanticProvider({ artifactRoot: repositoryRoot, repositoryRoot, rootLabel: "EMPTY" });
-    const reality = await provider.productReality();
-    assert.equal(reality.result, "PRODUCT_REALITY_NOT_PROVEN");
-    assert.equal(reality.nextCapability, "BOUNDED_PRODUCT_REALITY_DISCOVERY");
-    assert.equal(reality.authoritySummary.goalCreated, false);
-    const designGuard = await provider.existingDesignGuard(reality);
-    assert.equal(designGuard.product_reality, "PRODUCT_REALITY_NOT_PROVEN");
-    assert.equal(designGuard.invariants.proven.length, 0);
-    assert.ok(designGuard.invariants.not_proven.length >= 1);
-    assert.equal(designGuard.authority_summary.goal_created, false);
   });
 });
 
@@ -366,12 +194,6 @@ test("semantic provider projects only a verified request-scoped Cloud Goal bindi
   assert.equal(goal.authoritative_readback?.authority, "CLOUD_AUTHORITATIVE");
   assert.equal(goal.authoritative_readback?.source, "cloud_control_plane");
   assert.equal(goal.authoritative_readback?.authority_revision, 7);
-  const context = await provider.context();
-  assert.equal(context.engineering_context_matrix.workIdentity.status, "PROVEN");
-  assert.equal(context.engineering_context_matrix.engineeringVisibility.value, "IDENTIFIED_ONLY");
-  assert.equal(context.engineering_context_matrix.claimCeiling, "IDENTIFIED_ONLY");
-  assert.equal(context.engineering_context_matrix.repositoryReality.worktreeIdentity, "NOT_PROVEN");
-  assert.equal(context.engineering_context_matrix.projectionAuthority.canGrantExecution, false);
 });
 
 test("semantic provider does not consume local forged or legacy Goal files", async () => {
@@ -429,11 +251,8 @@ test("legacy tools/list exposes the frozen readonly tool surface", async () => {
       const body = await response.text();
       const dataLine = body.split(/\r?\n/).find(line => line.startsWith("data:"));
       assert.ok(dataLine);
-      const payload = JSON.parse(dataLine.slice("data:".length).trim()) as { result?: { tools?: Array<{ name?: string; inputSchema?: { required?: string[] } }> } };
-      const tools = payload.result?.tools ?? [];
-      const names = tools.map(tool => tool.name).filter((name): name is string => Boolean(name));
-      const workStatus = tools.find(tool => tool.name === "planloop_engineering_work_status_get");
-      assert.ok(workStatus?.inputSchema?.required?.includes("repository_alias"));
+      const payload = JSON.parse(dataLine.slice("data:".length).trim()) as { result?: { tools?: Array<{ name?: string }> } };
+      const names = payload.result?.tools?.map(tool => tool.name).filter((name): name is string => Boolean(name)) ?? [];
       assert.deepEqual(new Set(names), new Set([
         "list_dir",
         "read_file",

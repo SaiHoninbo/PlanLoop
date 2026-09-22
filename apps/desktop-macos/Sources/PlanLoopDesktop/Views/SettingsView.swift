@@ -44,6 +44,25 @@ struct SettingsView: View {
                 Button("開啟 ChatGPT", action: store.openGPTWebSettings)
             }
 
+            Section("Google 帳號") {
+                SettingsStatusRow(
+                    title: "planloop",
+                    value: store.googleAccountAuthorizationService.snapshot.status.title,
+                    tint: store.googleAccountAuthorizationService.snapshot.status == .authorized ? .green : .orange,
+                )
+                if !store.googleAccountAuthorizationService.snapshot.accountEmail.isEmpty {
+                    Text(store.googleAccountAuthorizationService.snapshot.accountEmail)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
+                Text("授權只在 Desktop 完成；Google token 會留在 Keychain，MCP 只收到 token-free capability readback。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Button("授權 Google 帳號") { store.authorizeGoogleAccount() }
+                    .disabled(store.identityLifecycleService.snapshot.state != .active || store.googleAccountAuthorizationService.snapshot.status == .authorizing)
+            }
+
             Section("專案") {
                 SettingsStatusRow(
                     title: "已加入",

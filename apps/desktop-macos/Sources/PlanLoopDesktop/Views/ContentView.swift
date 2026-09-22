@@ -53,8 +53,119 @@ struct ContentView: View {
         ) {
             if let pending = store.pendingGenesisAdmission {
                 GenesisAdmissionConfirmationView(store: store, pending: pending)
-                    .id(pending.intentDigest)
+                .id(pending.intentDigest)
             }
+        }
+        .sheet(
+            isPresented: Binding(
+                get: { store.pendingMaterialOperation != nil },
+                set: { presented in
+                    if !presented { store.cancelPendingMaterialOperation() }
+                }
+            )
+        ) {
+            if let pending = store.pendingMaterialOperation {
+                MaterialApprovalCardView(store: store, event: pending)
+                    .id(pending.eventId)
+            }
+        }
+    }
+}
+
+private struct MaterialApprovalCardView: View {
+    @ObservedObject var store: DesktopStore
+    let event: PendingMaterialOperationEvent
+    @State private var showTechnicalDetails = false
+
+    private var card: MaterialApprovalCard { event.card }
+    private var isApproving: Bool { store.materialApprovalState == .approving }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            Label("需要你的批准", systemImage: "checkmark.shield")
+                .font(.title2.bold())
+                .foregroundStyle(.tint)
+            Text(card.title)
+                .font(.title3.weight(.semibold))
+            Text(card.purpose)
+                .fixedSize(horizontal: false, vertical: true)
+
+            VStack(alignment: .leading, spacing: 10) {
+                ApprovalImpactRow(label: "影響", value: card.impact)
+                ApprovalImpactRow(label: "作用目標", value: card.target)
+                ApprovalImpactRow(label: "範圍", value: card.scope)
+                ApprovalImpactRow(label: "服務中斷", value: card.interruption)
+                ApprovalImpactRow(label: "復原方式", value: card.reversibility)
+                ApprovalImpactRow(label: "有效時間", value: card.duration)
+            }
+            .padding(14)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+
+            DisclosureGroup("查看技術細節", isExpanded: $showTechnicalDetails) {
+                VStack(alignment: .leading, spacing: 6) {
+                    TechnicalDetailRow(label: "Approval ref", value: card.technicalDetails.approvalRef ?? "核准後由 authoritative path 產生")
+                    TechnicalDetailRow(label: "Goal", value: card.technicalDetails.goalId)
+                    TechnicalDetailRow(label: "Operation", value: card.technicalDetails.operation)
+                    TechnicalDetailRow(label: "Scope digest", value: card.technicalDetails.scopeDigest)
+                    TechnicalDetailRow(label: "Target digest", value: card.technicalDetails.targetDigest ?? "無")
+                    TechnicalDetailRow(label: "Plan digest", value: card.technicalDetails.planDigest ?? "無")
+                    TechnicalDetailRow(label: "Authority revision", value: String(card.technicalDetails.authorityRevision))
+                    TechnicalDetailRow(label: "Event", value: card.technicalDetails.eventId)
+                }
+                .padding(.top, 8)
+            }
+
+            if case let .failed(reason) = store.materialApprovalState {
+                Text(reason)
+                    .font(.callout)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            HStack {
+                Button("取消") { store.cancelPendingMaterialOperation() }
+                    .disabled(isApproving)
+                Spacer()
+                Button("批准並繼續") {
+                    Task { await store.approvePendingMaterialOperation() }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(isApproving)
+            }
+        }
+        .padding(24)
+        .frame(minWidth: 560)
+    }
+}
+
+private struct ApprovalImpactRow: View {
+    let label: String
+    let value: String
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            Text(label)
+                .foregroundStyle(.secondary)
+                .frame(width: 76, alignment: .leading)
+            Text(value)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+private struct TechnicalDetailRow: View {
+    let label: String
+    let value: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(label)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(.caption.monospaced())
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 }
@@ -240,19 +351,6 @@ struct HomeView: View {
                     readback: store.engineeringWorkStatus,
                     refresh: store.refreshEngineeringWorkStatus,
                 )
-
-                FreshSessionWorkContextDiscoveryCard(
-                    state: store.freshSessionWorkContextDiscovery,
-                    resolve: { workspaceId, repositoryId, projectRef in
-                        store.resolveFreshSessionWorkContext(
-                            workspaceId: workspaceId,
-                            repositoryId: repositoryId,
-                            projectRef: projectRef,
-                        )
-                    },
-                )
-
-                EngineeringHandoffCard(snapshot: store.engineeringHandoff)
             }
             .padding(28)
         }
@@ -287,141 +385,6 @@ struct HomeView: View {
         case .degraded: return .red
         default: return .secondary
         }
-    }
-}
-
-private struct EngineeringHandoffCard: View {
-    let snapshot: EngineeringHandoffSnapshot
-
-    var body: some View {
-        StatusCard(title: "工程執行與交接（唯讀）", systemImage: "arrow.triangle.branch") {
-            Text("這是既有 Goal／Repo readback 的時間與交接投影；不會建立第二套生命週期，也不會授權執行。")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-
-            HStack(alignment: .top, spacing: 16) {
-                HandoffField(label: "目前狀態", value: snapshot.state)
-                HandoffField(label: "下一步", value: snapshot.nextActor)
-                HandoffField(label: "最後更新", value: snapshot.provenance.observedAtLabel)
-            }
-
-            HandoffField(label: "工作名稱", value: snapshot.goalIdentity)
-            HandoffField(label: "判斷摘要", value: snapshot.summary)
-
-            Divider()
-            Text("Repo 執行")
-                .font(.headline)
-            HandoffField(label: "Repo", value: snapshot.execution.repositoryAlias)
-            StatusLine(
-                label: "執行資料",
-                value: "\(snapshot.execution.repositoryExecutionState) · \(snapshot.execution.status.title)",
-                tint: freshnessTint(snapshot.execution.status),
-            )
-            StatusLine(
-                label: "涵蓋度",
-                value: readbackCoverageLabel,
-                tint: snapshot.execution.repositoryExecutionCoverage.truncated ? .orange : .secondary,
-            )
-            if let providerThread = snapshot.execution.providerThread {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(providerThread.objective ?? "目前 Goal 的 Provider Thread")
-                        .font(.callout.weight(.semibold))
-                    Text("Provider Thread · \(providerThread.providerThreadID)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    StatusLine(label: "狀態", value: providerThread.lifecycleState, tint: freshnessTint(providerThread.status))
-                }
-            }
-            ForEach(snapshot.execution.repositoryExecutions) { execution in
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Text(execution.objective ?? execution.goalRef)
-                            .font(.callout.weight(.semibold))
-                        Spacer()
-                        StatusLine(label: "狀態", value: execution.lifecycleState, tint: freshnessTint(execution.status))
-                    }
-                    Text("Goal \(execution.goalRef) · Provider Thread \(execution.providerThreadID)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Text("觀察 \(execution.observedAt.map(localTimestamp) ?? "未證明") · 到期 \(execution.expiresAt.map(localTimestamp) ?? "未證明")")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-                .padding(.vertical, 4)
-            }
-            if snapshot.execution.chats.isEmpty {
-                Text("Turn、進度與 elapsed time 未由既有 readback 證明")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-            } else {
-                ForEach(snapshot.execution.chats) { chat in
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Text(chat.name).font(.callout.weight(.semibold))
-                            Spacer()
-                            Text(chat.progress.label).font(.caption.monospaced())
-                        }
-                        Text(chat.activeTurnName ?? "Turn 未證明")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-            }
-            Text(snapshot.execution.notification)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
-            DisclosureGroup("詳細 provenance") {
-                HandoffField(label: "觀察者", value: snapshot.observationActor)
-                HandoffField(label: "工程執行者", value: snapshot.engineeringActor)
-                HandoffField(label: "Observed at", value: snapshot.provenance.observedAtLabel)
-                HandoffField(label: "時區", value: snapshot.provenance.timeZoneIdentifier)
-                HandoffField(label: "Freshness basis", value: snapshot.provenance.freshnessBasis)
-                StatusLine(label: "Freshness", value: snapshot.provenance.freshness.title, tint: freshnessTint(snapshot.provenance.freshness))
-            }
-        }
-    }
-
-    private func freshnessTint(_ status: EngineeringReadbackStatus) -> Color {
-        switch status {
-        case .fresh: return .green
-        case .partial, .stale: return .orange
-        case .unavailable, .ambiguous: return .red
-        case .notProven: return .secondary
-        }
-    }
-
-    private func localTimestamp(_ date: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.calendar = Calendar(identifier: .gregorian)
-        formatter.timeZone = TimeZone.current
-        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss ZZZZ"
-        return formatter.string(from: date)
-    }
-
-    private var readbackCoverageLabel: String {
-        let coverage = snapshot.execution.repositoryExecutionCoverage
-        return "\(coverage.returnedCount) 筆 · \(coverage.completeness)\(coverage.truncated ? "（已截斷）" : "")"
-    }
-}
-
-private struct HandoffField: View {
-    let label: String
-    let value: String
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(label)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            Text(value)
-                .font(.callout.weight(.semibold))
-                .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -507,124 +470,6 @@ private struct EngineeringReadbackLine: View {
         case .unavailable, .ambiguous: return .red
         case .notProven: return .secondary
         }
-    }
-}
-
-private struct FreshSessionWorkContextDiscoveryCard: View {
-    let state: FreshSessionWorkContextDiscoveryState
-    let resolve: (_ workspaceId: String?, _ repositoryId: String?, _ projectRef: String?) -> Void
-
-    var body: some View {
-        StatusCard(title: "新工作階段工作上下文（唯讀）", systemImage: "point.3.connected.trianglepath.dotted") {
-            Text("解析目前 Cloud workspace、Repo 與 Intent 候選；不會建立 Intent、重綁 session 或授權執行。")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-
-            HStack(alignment: .firstTextBaseline) {
-                Text(state.title)
-                    .font(.headline)
-                Spacer()
-                Button("重新解析") { resolve(nil, nil, nil) }
-                    .buttonStyle(.bordered)
-                    .disabled({
-                        if case .loading = state { return true }
-                        return false
-                    }())
-            }
-
-            switch state {
-            case .idle:
-                Text("尚未向 Cloud 讀取新工作階段候選。")
-                    .foregroundStyle(.secondary)
-            case .loading:
-                ProgressView("正在取得唯讀候選…")
-            case .unavailable(let message):
-                Text(message)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            case .loaded(let readback):
-                discoveryReadback(readback)
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func discoveryReadback(
-        _ readback: FreshSessionWorkContextDiscoveryCloudReadback,
-    ) -> some View {
-        StatusLine(
-            label: "身分解析",
-            value: readback.identityResolution,
-            tint: readback.identityResolution == "NEW_ONLY" || readback.identityResolution == "OLD_ONLY" ? .green : .orange,
-        )
-        StatusLine(
-            label: "Workspace",
-            value: "\(readback.workspaceResolution) · \(readback.workspaceCandidates.count) 個候選 · \(readback.workspaceScopeCompleteness)",
-            tint: readback.workspaceResolution == "AUTO_BOUND_SINGLE_WORKSPACE" || readback.workspaceResolution == "EXPLICIT_WORKSPACE_SELECTED" ? .green : .orange,
-        )
-        if (readback.workspaceResolution == "AMBIGUOUS_WORKSPACES" || readback.workspaceResolution == "WORKSPACE_SELECTION_UNRESOLVED") && !readback.workspaceCandidates.isEmpty {
-            Menu("選擇 Workspace") {
-                ForEach(readback.workspaceCandidates, id: \.workspaceId) { candidate in
-                    Button(candidate.displayName ?? candidate.workspaceId) {
-                        resolve(candidate.workspaceId, nil, nil)
-                    }
-                }
-            }
-            .buttonStyle(.bordered)
-        }
-        StatusLine(
-            label: "Repo",
-            value: "\(readback.repositoryResolution) · \(readback.repositoryCandidates.count) 個候選 · \(readback.repositoryScopeCompleteness)",
-            tint: readback.repositoryResolution == "AUTO_BOUND_SINGLE_REPOSITORY" || readback.repositoryResolution == "EXPLICIT_REPOSITORY_SELECTED" ? .green : .orange,
-        )
-        if (readback.repositoryResolution == "AMBIGUOUS_REPOSITORIES" || readback.repositoryResolution == "REPOSITORY_SELECTION_UNRESOLVED"), let selectedWorkspaceId = readback.selectedWorkspaceId, !readback.repositoryCandidates.isEmpty {
-            Menu("選擇 Repo") {
-                ForEach(readback.repositoryCandidates, id: \.repositoryId) { candidate in
-                    Button(candidate.displayName) {
-                        resolve(selectedWorkspaceId, candidate.repositoryId, nil)
-                    }
-                }
-            }
-            .buttonStyle(.bordered)
-        }
-        StatusLine(
-            label: "Intent",
-            value: "\(readback.intentResolution) · \(readback.candidates.count) 個候選 · \(readback.intentScopeCompleteness)",
-            tint: readback.intentResolution == "AUTO_BOUND_SINGLE_INTENT" ? .green : .orange,
-        )
-        if readback.intentResolution == "AMBIGUOUS_INTENTS" {
-            Menu("選擇 Intent") {
-                ForEach(readback.candidates, id: \.intentId) { candidate in
-                    Button(candidate.intentId) {
-                        resolve(readback.selectedWorkspaceId, readback.selectedRepositoryId, candidate.intentId)
-                    }
-                }
-            }
-            .buttonStyle(.bordered)
-        }
-        if let selectedWorkspaceId = readback.selectedWorkspaceId {
-            Text("已解析 Workspace：\(selectedWorkspaceId)")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        }
-        if let selectedIntentId = readback.selectedIntentId {
-            Text("已解析 Intent：\(selectedIntentId)")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        }
-        if let selectedRepositoryId = readback.selectedRepositoryId {
-            Text("已解析 Repo：\(selectedRepositoryId)")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        }
-        if !readback.conflicts.isEmpty {
-            Text("需要明確處理：\(readback.conflicts.joined(separator: "、"))")
-                .font(.caption)
-                .foregroundStyle(.orange)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        HandoffField(label: "Observed at", value: readback.observedAt)
-        HandoffField(label: "執行授權", value: readback.executionAuthorized ? "不安全：不應出現" : "未授權（正確）")
     }
 }
 

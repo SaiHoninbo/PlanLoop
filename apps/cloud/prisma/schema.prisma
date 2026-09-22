@@ -60,28 +60,14 @@ enum RepositoryAliasKind {
   SYNONYM
 }
 
-enum PlanLoopAccountStatus {
-  ACTIVE
-  SUSPENDED
-  REVOKED
-}
-
-enum PlanLoopAuthSessionStatus {
-  ACTIVE
-  REVOKED
-  EXPIRED
-}
-
-enum PlanLoopAuthGrantStatus {
-  ISSUED
-  CONSUMED
-  REVOKED
-  EXPIRED
-}
-
 model User {
   id          String       @id @default(uuid()) @db.Uuid
-  subjectHash String?      @unique
+  subjectHash String       @unique
+  /// Live `0026` native-principal lookup key. It is intentionally nullable
+  /// until the separately governed activation flow associates an existing
+  /// User with a native email identity.
+  emailNormalized String?  @unique
+  active      Boolean      @default(true)
   createdAt   DateTime     @default(now())
   updatedAt   DateTime     @updatedAt
   memberships Membership[]
@@ -108,87 +94,27 @@ model User {
   createdProjectCards ProjectCard[] @relation("ProjectCardCreators")
   engineeringIntents EngineeringIntent[] @relation("EngineeringIntentCreators")
   engineeringIntentRevisions EngineeringIntentRevision[] @relation("EngineeringIntentRevisionActors")
-  planLoopAccount PlanLoopAccount? @relation("PlanLoopAccountOwner")
+  humanIdentityBindings HumanIdentityBinding[]
+  nativeHumanAuthChallenges HumanAuthChallenge[] @relation("NativeHumanAuthChallengeUsers")
+  passwordCredential PasswordCredential?
 }
 
-/// Canonical PlanLoop-owned account aggregate. This is intentionally separate
-/// from the legacy external subject hash and from engineering ControlSession
-/// authority.
-model PlanLoopAccount {
-  id          String                @id @default(uuid()) @db.Uuid
-  userId      String                @unique @db.Uuid
-  status      PlanLoopAccountStatus  @default(ACTIVE)
-  createdAt   DateTime              @default(now())
-  updatedAt   DateTime              @updatedAt
-  user        User                  @relation("PlanLoopAccountOwner", fields: [userId], references: [id], onDelete: Restrict, onUpdate: Restrict)
-  identities  PlanLoopAccountIdentity[]
-  sessions    PlanLoopAuthSession[]
-  grants      PlanLoopAuthGrant[]
-  @@index([status, updatedAt], map: "PlanLoopAccount_status_updated_idx")
-}
-
-/// A verified external credential identity attached explicitly to one
-/// PlanLoop account. Only a one-way subject digest is persisted; email is not
-/// an account merge key.
-model PlanLoopAccountIdentity {
-  id                String          @id @default(uuid()) @db.Uuid
-  accountId         String          @db.Uuid
-  provider          String
-  normalizedIssuer  String
-  subjectHash       String
-  createdAt         DateTime        @default(now())
-  lastSeenAt        DateTime        @default(now())
-  account           PlanLoopAccount @relation(fields: [accountId], references: [id], onDelete: Restrict, onUpdate: Restrict)
-  grants            PlanLoopAuthGrant[]
-  @@unique([provider, normalizedIssuer, subjectHash], map: "PlanLoopAccountIdentity_provider_subject_key")
-  @@index([accountId, provider], map: "PlanLoopAccountIdentity_account_provider_idx")
-}
-
-/// PlanLoop access-session authority. Refresh secrets are never stored; only
-/// a digest is retained and rotated atomically. This is not ControlSession.
-model PlanLoopAuthSession {
-  id                    String                    @id @default(uuid()) @db.Uuid
-  accountId             String                    @db.Uuid
-  organizationId        String                    @db.Uuid
-  provider              String
-  normalizedIssuer      String
-  subjectHash           String
-  refreshTokenDigest    String                    @unique
-  refreshGeneration     Int                       @default(0)
-  status                PlanLoopAuthSessionStatus @default(ACTIVE)
-  createdAt             DateTime                  @default(now())
-  lastSeenAt            DateTime                  @default(now())
-  expiresAt             DateTime
-  revokedAt             DateTime?
-  account               PlanLoopAccount            @relation(fields: [accountId], references: [id], onDelete: Restrict, onUpdate: Restrict)
-  organization          Organization               @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: Restrict)
-  @@index([accountId, status, expiresAt], map: "PlanLoopAuthSession_account_status_expiry_idx")
-  @@index([organizationId, status, expiresAt], map: "PlanLoopAuthSession_org_status_expiry_idx")
-}
-
-/// Bounded authorization-code exchange record. Raw codes and raw refresh
-/// secrets never cross the persistence boundary.
-model PlanLoopAuthGrant {
-  id               String                 @id @default(uuid()) @db.Uuid
-  accountId        String                 @db.Uuid
-  identityId       String                 @db.Uuid
-  organizationId   String                 @db.Uuid
-  provider         String
-  clientId         String
-  redirectUri      String
-  codeDigest       String                 @unique
-  codeChallenge    String
-  stateHash        String
-  status           PlanLoopAuthGrantStatus @default(ISSUED)
-  createdAt        DateTime               @default(now())
-  issuedAt         DateTime               @default(now())
-  expiresAt        DateTime
-  consumedAt       DateTime?
-  account          PlanLoopAccount        @relation(fields: [accountId], references: [id], onDelete: Restrict, onUpdate: Restrict)
-  identity         PlanLoopAccountIdentity @relation(fields: [identityId], references: [id], onDelete: Restrict, onUpdate: Restrict)
-  organization     Organization           @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: Restrict)
-  @@index([accountId, createdAt], map: "PlanLoopAuthGrant_account_created_idx")
-  @@index([organizationId, createdAt], map: "PlanLoopAuthGrant_org_created_idx")
+/// Versioned, one-to-one PlanLoop password factor. Raw passwords are never
+/// persisted; the application stores only a bounded scrypt encoding and
+/// lockout state. Native email identity is bound only to an existing User.
+model PasswordCredential {
+  id                  String   @id @default(uuid()) @db.Uuid
+  userId              String   @unique @db.Uuid
+  passwordHash        String
+  failedAttempts      Int      @default(0)
+  lockedUntil         DateTime?
+  mustChangePassword  Boolean  @default(false)
+  active              Boolean  @default(true)
+  passwordChangedAt   DateTime?
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @default(now()) @updatedAt
+  user                User     @relation(fields: [userId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "PasswordCredential_user_fk")
+  @@index([active, lockedUntil])
 }
 
 model Organization {
@@ -229,10 +155,88 @@ model Organization {
   engineeringIntents EngineeringIntent[]
   engineeringIntentRevisions EngineeringIntentRevision[]
   engineeringProposalDecisions EngineeringProposalDecision[]
-  planLoopAuthSessions PlanLoopAuthSession[]
-  planLoopAuthGrants PlanLoopAuthGrant[]
+  humanAuthChallenges HumanAuthChallenge[]
   capabilityPolicies WorkspaceCapabilityPolicy[]
   capabilityPolicyOverrides WorkspaceCapabilityPolicyOverride[]
+  humanIdentityBindings HumanIdentityBinding[]
+}
+
+/// Provider-backed identity compatibility remains durable, but is not the
+/// canonical normal-user authority path. The live `0024` table is preserved
+/// here so source describes the already-applied production schema exactly.
+enum HumanIdentityBindingStatus {
+  ACTIVE
+  REVOKED
+}
+
+model HumanIdentityBinding {
+  id                String                    @id @default(uuid()) @db.Uuid
+  organizationId    String                    @db.Uuid
+  userId            String                    @db.Uuid
+  emailNormalized   String
+  subjectHashIssuer String
+  subjectHashSubject String
+  providerBindingId String                    @db.Uuid
+  status            HumanIdentityBindingStatus @default(ACTIVE)
+  verifiedAt        DateTime?
+  createdAt         DateTime                  @default(now())
+  updatedAt         DateTime                  @updatedAt
+  organization      Organization              @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  user              User                      @relation(fields: [userId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  providerBinding   OrganizationIdentityProvider @relation(fields: [providerBindingId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  challenges        HumanAuthChallenge[]
+  @@unique([emailNormalized])
+  @@index([organizationId, status])
+  @@index([subjectHashIssuer, subjectHashSubject])
+  @@index([providerBindingId])
+}
+
+/// The durable `0024` challenge is extended by live `0026` with an explicit
+/// native/external principal XOR. It is the one shared challenge table; do not
+/// create a second native-auth state table in source or production.
+model HumanAuthChallenge {
+  id                            String                 @id @default(uuid()) @db.Uuid
+  organizationId               String                 @db.Uuid
+  authorityKind                HumanAuthAuthorityKind @default(EXTERNAL_PROVIDER)
+  purpose                      HumanAuthChallengePurpose @default(LOGIN)
+  identityBindingId            String?                @db.Uuid
+  nativeUserId                 String?                @db.Uuid
+  nativeMembershipId           String?                @db.Uuid
+  emailNormalized              String
+  transactionHash              String
+  otpHash                      String
+  codeChallenge                String
+  redirectUri                  String
+  clientId                     String
+  stateHash                    String
+  expiresAt                    DateTime
+  attemptCount                 Int                    @default(0)
+  maxAttempts                  Int
+  consumedAt                   DateTime?
+  authorizationCodeHash        String?                @unique
+  authorizationCodeExpiresAt   DateTime?
+  authorizationCodeConsumedAt  DateTime?
+  createdAt                    DateTime               @default(now())
+  organization                 Organization           @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  identityBinding              HumanIdentityBinding?  @relation(fields: [identityBindingId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  nativeUser                   User?                 @relation("NativeHumanAuthChallengeUsers", fields: [nativeUserId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  nativeMembership             Membership?           @relation("NativeHumanAuthChallengeMemberships", fields: [nativeMembershipId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  @@index([emailNormalized, expiresAt, consumedAt])
+  @@index([transactionHash])
+  @@index([authorizationCodeExpiresAt, authorizationCodeConsumedAt], map: "HumanAuthChallenge_authorizationCodeExpiresAt_authorizationCode")
+  @@index([nativeUserId], map: "HumanAuthChallenge_nativeUserId_idx")
+  @@index([nativeMembershipId], map: "HumanAuthChallenge_nativeMembershipId_idx")
+}
+
+enum HumanAuthAuthorityKind {
+  PLANLOOP_NATIVE
+  EXTERNAL_PROVIDER
+}
+
+enum HumanAuthChallengePurpose {
+  LOGIN
+  ACTIVATION
+  RECOVERY
 }
 
 model Workspace {
@@ -337,6 +341,7 @@ model Membership {
   enrollmentRequests EnrollmentRequest[]
   repositoryAssignments MembershipRepositoryAssignment[]
   controlSessions ControlSession[]
+  nativeHumanAuthChallenges HumanAuthChallenge[] @relation("NativeHumanAuthChallengeMemberships")
   capabilities ReadonlyCapability[]
   deviceRepositoryLocations DeviceRepositoryLocation[]
   providerGoalBindingAttestations ProviderGoalBindingAttestation[]
@@ -420,6 +425,7 @@ model OrganizationIdentityProvider {
   createdAt                  DateTime               @default(now())
   updatedAt                  DateTime               @updatedAt
   organization               Organization           @relation(fields: [organizationId], references: [id])
+  humanIdentityBindings      HumanIdentityBinding[]
   platformBootstrapAudits    PlatformBootstrapAuditEvent[]
   @@index([normalizedIssuer, canonicalAudience, enabled])
   @@index([organizationId, enabled])

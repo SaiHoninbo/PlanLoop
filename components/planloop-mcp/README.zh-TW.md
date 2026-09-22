@@ -2,12 +2,13 @@
 
 語言：[English](README.md) · 繁體中文
 
-PlanLoopMCP 是唯讀 filesystem connector。Desktop 正式 managed runtime 使用
-8888 port（`planloop-tunnel` 的本機 upstream），並以 Cloud 驗證過的 repository discovery 與 request-scoped
-repository authority 運作；它不會把一組本機 roots 當成 ambient authority
-直接暴露給呼叫端。
+PlanLoopMCP 包含既有的唯讀 filesystem connector 與 Cloud-authoritative
+Projects MCP surface。filesystem connector 的 8787／8888 本機 process 僅保留作
+移轉與相容性驗證，並非 cloud-native remote profile 的必要條件。cloud-native
+profile 提供遠端 `/mcp` endpoint，以 PlanLoop human bearer 向 Cloud 驗證，且不會把
+本機 roots 當成 ambient authority 直接暴露給呼叫端。
 
-## Canonical public flow
+## Legacy filesystem flow（移轉相容）
 
 ```text
 Desktop repository declaration
@@ -17,6 +18,23 @@ Desktop repository declaration
   → short-lived single-repository capability
   → list_dir / read_file / read_files / search_text
 ```
+
+## Cloud-native remote MCP profile
+
+既有的 Cloud-authoritative Projects MCP implementation 可以脫離 Desktop managed
+runtime，直接作為遠端 HTTP upstream。建置與啟動：
+
+```bash
+npm run build
+npm run start:cloud-native
+```
+
+此 profile 使用部署平台提供的 `PORT`（若提供也會讀取 `HOST`），必須設定
+`PLANLOOP_PROJECTS_PUBLIC_ORIGIN` 與 `PLANLOOP_PROJECTS_CLOUD_URL`（或
+`PLANLOOP_CLOUD_URL`），只接受由 PlanLoop Cloud 驗證的 human bearer。它提供
+`/mcp` 與 protected-resource metadata，不選擇 8787、8888、本機 filesystem root，
+也不把 Cloudflare Access 當成一般使用者 authority。既有 `start`／`start:projects`
+指令仍保留給本機及移轉相容性驗證，直到遠端部署另外完成資格驗證。
 
 Process 可以保留一個非 authority 的 `planloop` bootstrap root，讓 runtime
 identity 與 `/status` 維持穩定（`root_count=1`）。每個 public filesystem
@@ -49,7 +67,7 @@ token 所屬 tunnel identity 仍由 Cloudflare 設定決定，`.command` 不會�
 舊的離開輸入，`13` 也會直接離開。
 選項 `1` 啟動的 8787 public local lane 會明確開啟 MCP 2026 modern protocol，
 同時保留 2025 legacy 相容；一般直接執行的 runtime 仍維持 modern gate 關閉，
-正式 managed `8888` 也不會繼承這個 opt-in。兩個協定 lane 共用同一組固定 19 個
+正式 managed `8888` 也不會繼承這個 opt-in。兩個協定 lane 共用同一組固定 20 個
 唯讀工具與 annotations，不會因為啟用 discovery 而增加寫入能力。
 首次使用若 legacy mapping 是空的，選項 `1` 會在互動式 Terminal 先提示輸入 repo
 path 與 alias，再啟動 runtime。

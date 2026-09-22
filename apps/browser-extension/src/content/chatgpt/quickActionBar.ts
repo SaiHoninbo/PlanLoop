@@ -255,10 +255,6 @@ function activeComposer(document: Document): HTMLElement | null {
   return candidates.length === 1 ? candidates[0] ?? null : null;
 }
 
-export function hasUsableComposer(document: Document): boolean {
-  return activeComposer(document) !== null;
-}
-
 function authoritativeClipboardComposer(document: Document): HTMLElement | null {
   const candidates = [...document.querySelectorAll<HTMLElement>(SELECTORS.composer)]
     .filter(composer => !composer.closest("[data-message-author-role]"))

@@ -124,7 +124,14 @@ export const PM_INTERACTIVE_SURFACE_HTML = `<!doctype html>
           <div class="card"><strong>Git custody</strong><div class="value" id="progress-git-custody">NOT_PROVEN</div></div>
           <div class="card"><strong>Verifier</strong><div class="value" id="progress-verifier">NOT_PROVEN</div></div>
           <div class="card"><strong>Runtime readiness</strong><div class="value" id="progress-runtime">NOT_PROVEN</div></div>
+          <div class="card"><strong>Formal MCP lane (8888)</strong><div class="value" id="progress-formal-classification">NOT_PROVEN</div></div>
+          <div class="card"><strong>Legacy diagnostic lane (8787)</strong><div class="value" id="progress-legacy-classification">NOT_PROVEN</div></div>
+          <div class="card"><strong>Runtime fallback</strong><div class="value" id="progress-runtime-fallback">FORBIDDEN</div></div>
           <div class="card"><strong>Verified gates</strong><div class="value" id="progress-verified-gates">NOT_PROVEN</div></div>
+          <div class="card"><strong>Engineering reality</strong><div class="value" id="progress-reality-state">NOT_PROVEN</div></div>
+          <div class="card"><strong>Reality next action</strong><div class="value" id="progress-reality-next-action">NOT_PROVEN</div></div>
+          <div class="card"><strong>Reality blockers</strong><div class="value" id="progress-reality-blockers">NOT_PROVEN</div></div>
+          <div class="card"><strong>Execution grant</strong><div class="value" id="progress-reality-can-grant-execution">false</div></div>
         </div>
         <div class="status" id="progress-status">No authoritative Goal progress projection has been received.</div>
       </section>
@@ -186,7 +193,14 @@ export const PM_INTERACTIVE_SURFACE_HTML = `<!doctype html>
         { id: "demo-mcp-ui", title: "MCP UI 驗證", createdAt: 1710000002000 },
       ];
       const projectState = { cards: [], selectedIds: new Set(), idCounter: 0 };
+      // Correlation is an admission boundary, not a rendering hint.  Keep
+      // terminal records as bounded tombstones so a duplicate or late
+      // notification cannot be rebound to a newer request.
       const pending = new Map();
+      const TERMINAL_RETENTION_MS = 5 * 60 * 1000;
+      const MAX_PENDING_RECORDS = 128;
+      const REQUEST_TIMEOUT_MS = 30 * 1000;
+      const TERMINAL_LIFECYCLES = new Set(["COMPLETE", "ERROR", "CANCELLED", "TIMEOUT", "UNBOUND", "MISMATCHED", "STALE"]);
       const byId = id => document.getElementById(id);
       const asRecord = value => value && typeof value === "object" && !Array.isArray(value) ? value : {};
       const safeText = value => {
@@ -195,7 +209,7 @@ export const PM_INTERACTIVE_SURFACE_HTML = `<!doctype html>
         if (/(?:[A-Za-z]:[\\/]|(?:^|[\\s"'=:(\\[])[\\/]|(?:file|https?):\\/\\/)/i.test(text)) return "[redacted]";
         return text.length > 240 ? text.slice(0, 237) + "…" : text;
       };
-      const safeKey = key => /^(alias|name|display_?name|repository_alias|repositories|logical_?repository_?id|target_kind|status|state|source|authority|goal|plan|slice|branch|head|revision|kind|code|message|summary|count|total|run_?count|review_?pack_?count|runs|updated_?at|created_?at|latest_?run_?id|run_?id|evidence|decision|review|result|project_?state|goal_?state|engineering_?goal_?state_?delivery|criteria_?progress|aggregate_?status|percent|completed|applicable|total_?applicable|local|live|delivery|checkpoint|current_?checkpoint|next_?execution_?path|material_?gate|git_?custody|verifier|verifier_?state|runtime|runtime_?readiness|verified_?gates|gate_?count|artifact_?availability|request_?summary|boundary_?summary|verification_?result|recommended_?next_?gate|decision_?outcome|route_?type|checks|final_?report|handoff|bounded_?summary|manifest_?available|chain|stage|stages|note|truncated|warnings|errors|cloud_?authoritative|execution_?authority|approval_?authority|pm_?acceptance_?authority|vclt|contract_?version|goal_?started_?at|verified_?capability_?at|total_?ms|total_?classification|total_?provenance|unavailable_?stages|largest_?bottleneck|share_?percent|avoidable_?latency_?ms|avoidable_?classification|avoidable_?latency_?classification|evidence_?freshness|readback_?digest|started_?at|completed_?at|duration_?ms|classification|provenance|source_?refs|intervals|reason|observed_?at|expires_?at|contradiction|contradiction_?reason)$/i.test(key);
+      const safeKey = key => /^(alias|name|display_?name|repository_alias|repositories|logical_?repository_?id|target_kind|status|state|source|authority|goal|plan|slice|branch|head|revision|kind|code|message|summary|count|total|run_?count|review_?pack_?count|runs|updated_?at|created_?at|latest_?run_?id|run_?id|evidence|decision|review|result|project_?state|goal_?state|engineering_?goal_?state_?delivery|criteria_?progress|aggregate_?status|percent|completed|applicable|total_?applicable|local|live|delivery|checkpoint|current_?checkpoint|next_?execution_?path|material_?gate|git_?custody|verifier|verifier_?state|runtime|runtime_?readiness|runtime_?selection|formal|legacy_?diagnostic|formal_?eligible|fallback_?allowed|formal_?port|observed_?port|managed_?runtime|managed_?context|plugin_?auth_?mode|managed_?authority|binding_?coherent|present|health|reasons|verified_?gates|gate_?count|artifact_?availability|request_?summary|boundary_?summary|verification_?result|recommended_?next_?gate|decision_?outcome|route_?type|checks|final_?report|handoff|bounded_?summary|manifest_?available|chain|stage|stages|note|truncated|warnings|errors|cloud_?authoritative|execution_?authority|approval_?authority|pm_?acceptance_?authority|vclt|contract_?version|goal_?started_?at|verified_?capability_?at|total_?ms|total_?classification|total_?provenance|unavailable_?stages|largest_?bottleneck|share_?percent|avoidable_?latency_?ms|avoidable_?classification|avoidable_?latency_?classification|evidence_?freshness|readback_?digest|started_?at|completed_?at|duration_?ms|classification|provenance|source_?refs|intervals|reason|observed_?at|expires_?at|contradiction|contradiction_?reason)$/i.test(key);
       const projection = (value, depth = 0, seen = new WeakSet()) => {
         if (depth > 6) return "[bounded]";
         if (Array.isArray(value)) return value.slice(0, 24).map(item => projection(item, depth + 1, seen));
@@ -445,7 +459,22 @@ export const PM_INTERACTIVE_SURFACE_HTML = `<!doctype html>
         setStatus("progress-git-custody", delivery.gitCustody || "NOT_PROVEN");
         setStatus("progress-verifier", delivery.verifierState || "NOT_PROVEN");
         setStatus("progress-runtime", delivery.runtimeReadiness || "NOT_PROVEN");
+        const runtimeSelection = asRecord(delivery.runtimeSelection);
+        const formalRuntime = asRecord(runtimeSelection.formal);
+        const legacyRuntime = asRecord(runtimeSelection.legacyDiagnostic);
+        setStatus("progress-formal-classification", formalRuntime.classification || "NOT_PROVEN");
+        setStatus("progress-legacy-classification", legacyRuntime.classification || "NOT_PROVEN");
+        setStatus("progress-runtime-fallback", runtimeSelection.fallbackAllowed === false ? "FORBIDDEN" : "NOT_PROVEN");
         setStatus("progress-verified-gates", typeof delivery.verifiedGateCount === "number" ? delivery.verifiedGateCount : "NOT_PROVEN");
+        const reality = asRecord(delivery.engineeringRealityGovernance);
+        setStatus("progress-reality-state", reality.state || "NOT_PROVEN");
+        setStatus("progress-reality-next-action", reality.nextAction || "NOT_PROVEN");
+        const realityBlockers = Array.isArray(reality.blockers)
+          ? (reality.blockers.length ? reality.blockers.map(safeText).filter(Boolean).join(", ") : "NONE")
+          : "NOT_PROVEN";
+        setStatus("progress-reality-blockers", realityBlockers || "NOT_PROVEN");
+        const realityAuthority = asRecord(reality.projectionAuthority);
+        setStatus("progress-reality-can-grant-execution", typeof realityAuthority.canGrantExecution === "boolean" ? String(realityAuthority.canGrantExecution) : "NOT_PROVEN");
         setStatus("progress-status", status === "NOT_PROVEN" ? "Authoritative Goal progress is incomplete; percentage is withheld." : "Readonly Goal progress projection received.");
       };
       const renderCurrentState = () => {
@@ -456,18 +485,186 @@ export const PM_INTERACTIVE_SURFACE_HTML = `<!doctype html>
         renderVclt(state.latestVclt);
         renderGoalProgress(state.latestDelivery);
       };
-      const handleToolResult = params => {
-        const payload = asRecord(params);
-        const correlationId = safeText(payload.toolCallId || payload.call_id || payload.id);
-        const correlatedName = correlationId ? pending.get(correlationId) : undefined;
-        const name = safeText(payload.name || payload.toolName || payload.tool_name || correlatedName || state.lastToolName);
-        if (correlationId) pending.delete(correlationId);
-        const rawResult = payload.result !== undefined ? payload.result : payload.structuredContent !== undefined ? payload.structuredContent : payload;
+      const hasOwn = (value, key) => Object.prototype.hasOwnProperty.call(value, key);
+      const normalizeCallId = value => {
+        if (value === undefined || value === null) return "";
+        if (typeof value !== "string" && typeof value !== "number") return "";
+        const result = String(value);
+        return result.length > 0 && result.length <= 256 ? result : "";
+      };
+      const normalizeIdentityValue = (value, depth = 0) => {
+        if (depth > 6) return "[bounded]";
+        if (value === null || value === undefined || typeof value === "boolean" || typeof value === "number") return value;
+        if (typeof value === "string") return value.slice(0, 512);
+        if (Array.isArray(value)) return value.slice(0, 32).map(item => normalizeIdentityValue(item, depth + 1));
+        if (typeof value !== "object") return String(value).slice(0, 128);
+        const result = {};
+        Object.keys(value).sort().slice(0, 32).forEach(key => { result[key] = normalizeIdentityValue(value[key], depth + 1); });
+        return result;
+      };
+      const stableIdentity = value => {
+        try { return JSON.stringify(normalizeIdentityValue(value)); }
+        catch { return "[unserializable]"; }
+      };
+      const identityDigest = value => {
+        // FNV-1a keeps this self-contained in hosts that do not expose
+        // SubtleCrypto. It is an audit/debug digest, while the exact pending
+        // record remains the source of correlation authority.
+        const text = stableIdentity(value);
+        let hash = 2166136261;
+        for (let index = 0; index < text.length; index += 1) {
+          hash ^= text.charCodeAt(index);
+          hash = Math.imul(hash, 16777619);
+        }
+        return (hash >>> 0).toString(16).padStart(8, "0");
+      };
+      const prunePending = () => {
+        const now = Date.now();
+        for (const [id, record] of pending) {
+          if (TERMINAL_LIFECYCLES.has(record.lifecycle) && typeof record.terminalAt === "number" && now - record.terminalAt >= TERMINAL_RETENTION_MS) pending.delete(id);
+        }
+        if (pending.size <= MAX_PENDING_RECORDS) return;
+        const terminal = Array.from(pending.entries()).filter(([, record]) => TERMINAL_LIFECYCLES.has(record.lifecycle)).sort((a, b) => (a[1].terminalAt || 0) - (b[1].terminalAt || 0));
+        while (pending.size > MAX_PENDING_RECORDS && terminal.length) pending.delete(terminal.shift()[0]);
+      };
+      const clearRecordTimer = record => {
+        if (record && record.timeoutHandle !== undefined && typeof clearTimeout === "function") {
+          clearTimeout(record.timeoutHandle);
+          record.timeoutHandle = undefined;
+        }
+      };
+      const transitionRecord = (record, lifecycle) => {
+        if (!record || !TERMINAL_LIFECYCLES.has(lifecycle)) return;
+        if (lifecycle === "STALE" && TERMINAL_LIFECYCLES.has(record.lifecycle)) {
+          record.lifecycle = "STALE";
+          record.terminalAt = Date.now();
+          clearRecordTimer(record);
+          prunePending();
+          return;
+        }
+        if (record.lifecycle !== "PENDING") return;
+        record.lifecycle = lifecycle;
+        record.terminalAt = Date.now();
+        clearRecordTimer(record);
+        prunePending();
+      };
+      const createPendingRecord = (callId, toolName, args) => {
+        prunePending();
+        if (pending.size >= MAX_PENDING_RECORDS) {
+          const oldestActive = Array.from(pending.values()).filter(record => record.lifecycle === "PENDING").sort((a, b) => a.createdAt - b.createdAt)[0];
+          if (oldestActive) transitionRecord(oldestActive, "TIMEOUT");
+        }
+        const normalizedRequestIdentity = {
+          toolName,
+          arguments: normalizeIdentityValue(args || {}),
+        };
+        const record = {
+          callId,
+          toolName,
+          normalizedRequestIdentity,
+          requestIdentityDigest: identityDigest(normalizedRequestIdentity),
+          lifecycle: "PENDING",
+          createdAt: Date.now(),
+          terminalAt: undefined,
+          timeoutHandle: undefined,
+        };
+        pending.set(callId, record);
+        prunePending();
+        if (typeof setTimeout === "function") {
+          record.timeoutHandle = setTimeout(() => {
+            if (record.lifecycle === "PENDING") {
+              transitionRecord(record, "TIMEOUT");
+              setStatus("notice", "Readonly tool request timed out: TIMEOUT.");
+            }
+          }, REQUEST_TIMEOUT_MS);
+        }
+        return record;
+      };
+      const diagnostic = (lifecycle, detail = "") => {
+        setStatus("notice", "Readonly tool result rejected: " + lifecycle + (detail ? " — " + detail : ""));
+      };
+      const correlationIdFrom = (payload, directId) => {
+        const record = asRecord(payload);
+        const meta = asRecord(record._meta);
+        const authoritative = normalizeCallId(meta.requestId);
+        if (authoritative) return authoritative;
+        const direct = normalizeCallId(directId);
+        if (direct) return direct;
+        for (const key of ["toolCallId", "call_id", "id"]) {
+          const candidate = normalizeCallId(record[key]);
+          if (candidate) return candidate;
+        }
+        return "";
+      };
+      const resultEnvelope = (payload, directError) => {
+        const record = asRecord(payload);
+        const rawResult = record.result !== undefined ? record.result : record.structuredContent !== undefined ? record.structuredContent : record;
         const rawResultRecord = asRecord(rawResult);
-        const result = rawResultRecord && Object.prototype.hasOwnProperty.call(rawResultRecord, "structuredContent")
-          ? rawResultRecord.structuredContent
-          : rawResult;
-        const data = envelopeData(result);
+        const result = rawResultRecord && hasOwn(rawResultRecord, "structuredContent") ? rawResultRecord.structuredContent : rawResult;
+        const resultRecord = asRecord(result);
+        const transportError = directError !== undefined || record.error !== undefined || rawResultRecord.isError === true || resultRecord.isError === true;
+        return { result, data: envelopeData(result), transportError };
+      };
+      const requestedArgument = (record, key) => asRecord(record?.normalizedRequestIdentity?.arguments)[key];
+      const admitToolResult = (params, directId, directError) => {
+        prunePending();
+        const payload = asRecord(params);
+        const correlationId = correlationIdFrom(payload, directId);
+        if (!correlationId) {
+          diagnostic("UNBOUND", "correlation id is missing");
+          return null;
+        }
+        const record = pending.get(correlationId);
+        if (!record) {
+          diagnostic("UNBOUND", "no pending request matches the correlation id");
+          return null;
+        }
+        if (record.lifecycle !== "PENDING") {
+          transitionRecord(record, "STALE");
+          diagnostic("STALE", "terminal request identity is no longer admissible");
+          return null;
+        }
+        const normalized = resultEnvelope(payload, directError);
+        const resultRecord = asRecord(normalized.result);
+        const resultTool = safeText(resultRecord.tool);
+        // A transport error may legitimately omit a result envelope. When a
+        // result envelope is present, its self-identity is still checked
+        // before error admission; successful results must always expose it.
+        if (resultTool && resultTool !== record.toolName) {
+          transitionRecord(record, "MISMATCHED");
+          diagnostic("MISMATCHED", "result.tool does not match the pending tool");
+          return null;
+        }
+        if (!normalized.transportError && resultTool !== record.toolName) {
+          transitionRecord(record, "MISMATCHED");
+          diagnostic("MISMATCHED", "result.tool is missing from the admitted result");
+          return null;
+        }
+        if ((record.toolName === "planloop_run_get" || record.toolName === "planloop_review_packet_get") && (!normalized.transportError || resultTool)) {
+          const requestedRunId = requestedArgument(record, "run_id");
+          const returnedRunId = asRecord(normalized.data).run_id;
+          if (!normalized.transportError && (typeof requestedRunId !== "string" || typeof returnedRunId !== "string" || requestedRunId !== returnedRunId)) {
+            transitionRecord(record, "MISMATCHED");
+            diagnostic("MISMATCHED", "result.data.run_id does not match the requested run");
+            return null;
+          }
+        }
+        if (normalized.transportError) {
+          transitionRecord(record, "ERROR");
+          diagnostic("ERROR", "host or tool reported an error");
+          return null;
+        }
+        transitionRecord(record, "COMPLETE");
+        return { record, result: normalized.result, data: normalized.data };
+      };
+      const handleToolResult = (params, directId, directError) => {
+        const admitted = admitToolResult(params, directId, directError);
+        if (!admitted) return;
+        const { record, result, data } = admitted;
+        const name = record.toolName;
+        // Delivery/VCLT projections are evidence-bearing state and therefore
+        // may only be extracted after exact correlation and self-identity
+        // admission has completed.
         const vclt = extractVclt(data) ?? extractVclt(result);
         if (vclt) { state.latestVclt = vclt; renderVclt(vclt); }
         const delivery = extractDelivery(data) ?? extractDelivery(result);
@@ -508,9 +705,18 @@ export const PM_INTERACTIVE_SURFACE_HTML = `<!doctype html>
         state.requests += 1;
         const id = "pm-ui-" + state.requests;
         state.lastToolName = name;
-        pending.set(id, name);
+        createPendingRecord(id, name, args || {});
         const message = { jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args || {} } };
-        if (window.openai && typeof window.openai.callTool === "function") { window.openai.callTool(name, args || {}).then(result => { pending.delete(id); handleToolResult({ name, result }); }).catch(() => { pending.delete(id); setStatus("notice", "Readonly tool request failed."); }); return; }
+        if (window.openai && typeof window.openai.callTool === "function") {
+          try {
+            Promise.resolve(window.openai.callTool(name, args || {}))
+              .then(result => handleToolResult({ _meta: { requestId: id }, result }))
+              .catch(error => handleToolResult({ _meta: { requestId: id }, error: { code: "TOOL_CALL_FAILED", message: String(error || "tool call failed") } }));
+          } catch (error) {
+            handleToolResult({ _meta: { requestId: id }, error: { code: "TOOL_CALL_FAILED", message: String(error || "tool call failed") } });
+          }
+          return;
+        }
         window.parent.postMessage(message, "*");
       };
       const semanticArgs = () => {
@@ -589,15 +795,19 @@ export const PM_INTERACTIVE_SURFACE_HTML = `<!doctype html>
         if (message.jsonrpc !== "2.0") return;
         const method = safeText(message.method);
         if (message.jsonrpc === "2.0" && message.id !== undefined && (message.result !== undefined || message.error !== undefined)) {
-          const id = safeText(message.id);
-          const name = pending.get(id);
-          pending.delete(id);
-          if (name === "__ui_initialize__") {
-            if (message.error === undefined) window.parent.postMessage({ jsonrpc: "2.0", method: "ui/notifications/initialized", params: {} }, "*");
+          const id = normalizeCallId(message.id);
+          const initialization = pending.get(id);
+          if (initialization && initialization.toolName === "__ui_initialize__") {
+            if (message.error === undefined) {
+              transitionRecord(initialization, "COMPLETE");
+              window.parent.postMessage({ jsonrpc: "2.0", method: "ui/notifications/initialized", params: {} }, "*");
+            } else {
+              transitionRecord(initialization, "ERROR");
+              setStatus("notice", "Readonly UI initialization failed.");
+            }
             return;
           }
-          if (message.error !== undefined) setStatus("notice", "Readonly tool request failed.");
-          else handleToolResult({ name, result: message.result });
+          handleToolResult(message.error !== undefined ? { _meta: { requestId: id }, error: message.error } : { _meta: { requestId: id }, result: message.result }, id, message.error);
           return;
         }
         if (method === "ui/notifications/tool-result") handleToolResult(message.params);
@@ -607,9 +817,12 @@ export const PM_INTERACTIVE_SURFACE_HTML = `<!doctype html>
           if (allowedTools.has(inputName)) state.lastToolName = inputName;
         }
         if (method === "ui/initialize") window.parent.postMessage({ jsonrpc: "2.0", id: message.id, result: { protocolVersion: "2026-01-26", capabilities: {} } }, "*");
-        if (method === "ui/resource-teardown" && message.id !== undefined) window.parent.postMessage({ jsonrpc: "2.0", id: message.id, result: {} }, "*");
+        if (method === "ui/resource-teardown") {
+          for (const record of pending.values()) if (record.lifecycle === "PENDING" && record.toolName !== "__ui_initialize__") transitionRecord(record, "CANCELLED");
+          if (message.id !== undefined) window.parent.postMessage({ jsonrpc: "2.0", id: message.id, result: {} }, "*");
+        }
       });
-      pending.set("pm-ui-init", "__ui_initialize__");
+      createPendingRecord("pm-ui-init", "__ui_initialize__", {});
       window.parent.postMessage({
         jsonrpc: "2.0",
         id: "pm-ui-init",
