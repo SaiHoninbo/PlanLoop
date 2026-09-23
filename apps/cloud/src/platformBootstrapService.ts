@@ -31,8 +31,14 @@ export interface PlatformBootstrapTrustRoot {
 export interface PlatformBootstrapConfig {
   enabled: true;
   operationId: string;
-  operatorKeySha256: string;
-  trustRoot: PlatformBootstrapTrustRoot;
+  /**
+   * Operator bootstrap authority is optional for the normal first-user core.
+   * When omitted, every operator bearer/OIDC entrypoint remains fail-closed;
+   * the first-user coordinator can still use the existing first-party provider
+   * metadata and the canonical graph writer.
+   */
+  operatorKeySha256?: string;
+  trustRoot?: PlatformBootstrapTrustRoot;
   /**
    * Optional normal-user first-run orchestration.  The graph writer remains
    * the same serializable platform bootstrap writer; this only supplies the
@@ -81,6 +87,18 @@ export interface PlatformBootstrapRuntime {
   prisma: PrismaClient;
   jwks: JwksResolver;
   subjectHashSecret: string;
+}
+
+export interface PlatformBootstrapOperatorConfig {
+  operatorKeySha256: string;
+  trustRoot: PlatformBootstrapTrustRoot;
+}
+
+export function requirePlatformBootstrapOperatorConfig(config: PlatformBootstrapConfig): PlatformBootstrapOperatorConfig {
+  if (!config.operatorKeySha256 || !config.trustRoot) {
+    throw new CloudDomainError("PLATFORM_BOOTSTRAP_OPERATOR_DISABLED", "platform bootstrap operator authority is disabled", 404);
+  }
+  return { operatorKeySha256: config.operatorKeySha256, trustRoot: config.trustRoot };
 }
 
 export interface BootstrapIdentity {
@@ -292,8 +310,9 @@ export async function validatePlatformBootstrapOperatorToken(
   if (!runtime.config.enabled) {
     throw new CloudDomainError("PLATFORM_BOOTSTRAP_DISABLED", "platform bootstrap is disabled", 404);
   }
-  assertTrustRoot(runtime.config.trustRoot);
-  return validateBootstrapProviderToken(token, runtime.config.trustRoot, runtime.jwks, Date.now());
+  const operator = requirePlatformBootstrapOperatorConfig(runtime.config);
+  assertTrustRoot(operator.trustRoot);
+  return validateBootstrapProviderToken(token, operator.trustRoot, runtime.jwks, Date.now());
 }
 
 function mapAudit(row: any, created: boolean): PlatformBootstrapReadback {
@@ -450,17 +469,18 @@ export async function admitPlatformBootstrap(
   expectedNonce?: string,
 ): Promise<PlatformBootstrapReadback> {
   if (!runtime.config.enabled) throw new CloudDomainError("PLATFORM_BOOTSTRAP_DISABLED", "platform bootstrap is disabled", 404);
-  assertTrustRoot(runtime.config.trustRoot);
+  const operator = requirePlatformBootstrapOperatorConfig(runtime.config);
+  assertTrustRoot(operator.trustRoot);
   assertBootstrapInput(input);
   if (input.operationId !== runtime.config.operationId) throw new CloudDomainError("OPERATOR_OPERATION_ID_INVALID", "bootstrap operation id is not authorized", 403);
-  if (!operatorKey || !operatorKeyMatches(operatorKey, runtime.config.operatorKeySha256)) throw new CloudDomainError("OPERATOR_KEY_INVALID", "bootstrap operator key is not authorized", 403);
-  const identity = await validateBootstrapProviderToken(providerToken, runtime.config.trustRoot, runtime.jwks, Date.now(), expectedNonce);
+  if (!operatorKey || !operatorKeyMatches(operatorKey, operator.operatorKeySha256)) throw new CloudDomainError("OPERATOR_KEY_INVALID", "bootstrap operator key is not authorized", 403);
+  const identity = await validateBootstrapProviderToken(providerToken, operator.trustRoot, runtime.jwks, Date.now(), expectedNonce);
   return persistPlatformBootstrap(runtime, {
     input,
     identity,
     providerId: randomUUID(),
     organizationId: randomUUID(),
-    provider: runtime.config.trustRoot,
+    provider: operator.trustRoot,
   });
 }
 

@@ -1,7 +1,7 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { Prisma, PrismaClient } from "@prisma/client";
 import { CloudDomainError } from "./errors.js";
-import { admitPlatformBootstrap, type PlatformBootstrapRequest, type PlatformBootstrapRuntime, type PlatformBootstrapReadback } from "./platformBootstrapService.js";
+import { admitPlatformBootstrap, requirePlatformBootstrapOperatorConfig, type PlatformBootstrapRequest, type PlatformBootstrapRuntime, type PlatformBootstrapReadback } from "./platformBootstrapService.js";
 
 export const BOOTSTRAP_OIDC_COOKIE_NAME = "planloop_bootstrap_oauth";
 const COOKIE_AAD = Buffer.from("planloop-bootstrap-oidc-v1", "utf8");
@@ -133,7 +133,7 @@ function assertRequest(input: PlatformBootstrapRequest, expectedOperationId: str
 }
 
 function assertS256(runtime: BootstrapOauthRuntime): void {
-  if (runtime.platformBootstrap.config.trustRoot.pkceMethod !== "S256") throw new CloudDomainError("BOOTSTRAP_PKCE_METHOD_INVALID", "bootstrap OAuth requires PKCE S256", 500);
+  if (requirePlatformBootstrapOperatorConfig(runtime.platformBootstrap.config).trustRoot.pkceMethod !== "S256") throw new CloudDomainError("BOOTSTRAP_PKCE_METHOD_INVALID", "bootstrap OAuth requires PKCE S256", 500);
 }
 
 function operatorKeyMatches(value: string, expectedHexDigest: string): boolean {
@@ -153,7 +153,7 @@ function randomPkceVerifier(): { verifier: string; challenge: string } {
 }
 
 function buildAuthorizationUrl(runtime: BootstrapOauthRuntime, redirectUri: string, state: string, challenge: string, nonce: string): string {
-  const root = runtime.platformBootstrap.config.trustRoot;
+  const root = requirePlatformBootstrapOperatorConfig(runtime.platformBootstrap.config).trustRoot;
   const url = new URL(root.authorizationEndpoint);
   url.searchParams.set("response_type", "code");
   url.searchParams.set("client_id", root.oauthClientId);
@@ -171,8 +171,9 @@ export async function startBootstrapOauth(runtime: BootstrapOauthRuntime, input:
   if (!runtime.config.enabled || !runtime.platformBootstrap.config.enabled) throw new CloudDomainError("PLATFORM_BOOTSTRAP_DISABLED", "platform bootstrap is disabled", 404);
   assertS256(runtime);
   assertRequest(input, runtime.platformBootstrap.config.operationId);
+  const operator = requirePlatformBootstrapOperatorConfig(runtime.platformBootstrap.config);
   if (!input.operatorKey) throw new CloudDomainError("OPERATOR_KEY_REQUIRED", "operator key is required", 403);
-  if (!operatorKeyMatches(input.operatorKey, runtime.platformBootstrap.config.operatorKeySha256)) throw new CloudDomainError("OPERATOR_KEY_INVALID", "bootstrap operator key is not authorized", 403);
+  if (!operatorKeyMatches(input.operatorKey, operator.operatorKeySha256)) throw new CloudDomainError("OPERATOR_KEY_INVALID", "bootstrap operator key is not authorized", 403);
   const ttlSeconds = Math.min(runtime.config.ttlSeconds, MAX_TRANSACTION_TTL_SECONDS);
   const now = runtime.config.now?.() ?? Date.now();
   const expiresAt = now + ttlSeconds * 1_000;
@@ -180,7 +181,7 @@ export async function startBootstrapOauth(runtime: BootstrapOauthRuntime, input:
   const state = base64url(randomBytes(32));
   const { verifier, challenge } = randomPkceVerifier();
   const nonce = base64url(randomBytes(32));
-  const root = runtime.platformBootstrap.config.trustRoot;
+  const root = operator.trustRoot;
   await runtime.prisma.bootstrapOidcTransaction.create({
     data: {
       id: randomUUID(),
@@ -206,7 +207,7 @@ export async function startBootstrapOauth(runtime: BootstrapOauthRuntime, input:
 }
 
 async function exchangeCode(runtime: BootstrapOauthRuntime, code: string, verifier: string): Promise<string> {
-  const root = runtime.platformBootstrap.config.trustRoot;
+  const root = requirePlatformBootstrapOperatorConfig(runtime.platformBootstrap.config).trustRoot;
   const fetchImpl = runtime.config.fetchImpl ?? fetch;
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 5_000);
@@ -270,6 +271,8 @@ export async function completeBootstrapOauth(runtime: BootstrapOauthRuntime, inp
     throw new CloudDomainError("BOOTSTRAP_AUTHORIZATION_DENIED", "bootstrap authorization was denied", 401);
   }
   if (!input.code || !input.state) throw new CloudDomainError("BOOTSTRAP_CALLBACK_INVALID", "bootstrap callback requires code and state", 400);
+  const operator = requirePlatformBootstrapOperatorConfig(runtime.platformBootstrap.config);
+  const root = operator.trustRoot;
   const cookie = decryptCookie(readCookie(input.cookieHeader), runtime.config.cookieKey);
   const now = runtime.config.now?.() ?? Date.now();
   if (cookie.expiresAt <= now || !timingSafeStringEqual(cookie.state, input.state)) throw new CloudDomainError("BOOTSTRAP_STATE_INVALID", "bootstrap OAuth state is invalid or expired", 401);
@@ -278,7 +281,7 @@ export async function completeBootstrapOauth(runtime: BootstrapOauthRuntime, inp
   try {
     consumed = await runtime.prisma.$transaction(async (tx) => {
       const row = await tx.bootstrapOidcTransaction.findUnique({ where: { attemptId: cookie.attemptId } });
-      if (!row || row.stateHash !== stateHash || row.nonceHash !== sha256(cookie.nonce) || row.operationId !== runtime.platformBootstrap.config.operationId || row.issuer !== runtime.platformBootstrap.config.trustRoot.normalizedIssuer || row.audience !== runtime.platformBootstrap.config.trustRoot.canonicalAudience || row.clientId !== runtime.platformBootstrap.config.trustRoot.oauthClientId || row.redirectUri !== runtime.platformBootstrap.config.trustRoot.redirectUri) throw new CloudDomainError("BOOTSTRAP_STATE_INVALID", "bootstrap OAuth state is invalid", 401);
+      if (!row || row.stateHash !== stateHash || row.nonceHash !== sha256(cookie.nonce) || row.operationId !== runtime.platformBootstrap.config.operationId || row.issuer !== root.normalizedIssuer || row.audience !== root.canonicalAudience || row.clientId !== root.oauthClientId || row.redirectUri !== root.redirectUri) throw new CloudDomainError("BOOTSTRAP_STATE_INVALID", "bootstrap OAuth state is invalid", 401);
       if (row.status !== "PENDING") throw new CloudDomainError("BOOTSTRAP_CALLBACK_REPLAY", "bootstrap OAuth callback was already consumed", 409);
       if (row.expiresAt.getTime() <= now) {
         // Commit the terminal EXPIRED transition before returning the

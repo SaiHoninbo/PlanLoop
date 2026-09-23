@@ -192,7 +192,7 @@ export async function createProductionServer(
       if (typeof raw !== "string" || !raw.startsWith("Bearer ") || raw.slice("Bearer ".length).length === 0) {
         throw new Error("operator bearer token is required");
       }
-      if (platformBootstrap) {
+      if (platformBootstrap?.config.trustRoot && platformBootstrap.config.operatorKeySha256) {
         const identity = await validatePlatformBootstrapOperatorToken(platformBootstrap, raw.slice("Bearer ".length));
         return {
           subject: identity.subject,

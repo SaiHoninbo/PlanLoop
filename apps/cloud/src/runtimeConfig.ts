@@ -124,6 +124,49 @@ function requiredCsv(env: NodeJS.ProcessEnv, name: string, gate: string): string
 function loadPlatformBootstrapConfig(env: NodeJS.ProcessEnv): PlatformBootstrapConfig | null {
   if (env.PLANLOOP_PLATFORM_BOOTSTRAP_ENABLED !== "true") return null;
   const gate = "PLANLOOP_PLATFORM_BOOTSTRAP_ENABLED";
+  const firstUser = env.PLANLOOP_FIRST_USER_BOOTSTRAP_ENABLED === "true"
+    ? {
+      enabled: true as const,
+      organizationId: assertUuid(requiredEnv(env, "PLANLOOP_FIRST_USER_BOOTSTRAP_ORGANIZATION_ID", "PLANLOOP_FIRST_USER_BOOTSTRAP_ENABLED"), "PLANLOOP_FIRST_USER_BOOTSTRAP_ORGANIZATION_ID"),
+      organizationSlug: boundedConfigSlug(requiredEnv(env, "PLANLOOP_FIRST_USER_BOOTSTRAP_ORGANIZATION_SLUG", "PLANLOOP_FIRST_USER_BOOTSTRAP_ENABLED"), "PLANLOOP_FIRST_USER_BOOTSTRAP_ORGANIZATION_SLUG"),
+      organizationDisplayName: boundedConfigText(requiredEnv(env, "PLANLOOP_FIRST_USER_BOOTSTRAP_ORGANIZATION_DISPLAY_NAME", "PLANLOOP_FIRST_USER_BOOTSTRAP_ENABLED"), "PLANLOOP_FIRST_USER_BOOTSTRAP_ORGANIZATION_DISPLAY_NAME", 256),
+      workspaceSlug: boundedConfigSlug(requiredEnv(env, "PLANLOOP_FIRST_USER_BOOTSTRAP_WORKSPACE_SLUG", "PLANLOOP_FIRST_USER_BOOTSTRAP_ENABLED"), "PLANLOOP_FIRST_USER_BOOTSTRAP_WORKSPACE_SLUG"),
+      workspaceDisplayName: boundedConfigText(requiredEnv(env, "PLANLOOP_FIRST_USER_BOOTSTRAP_WORKSPACE_DISPLAY_NAME", "PLANLOOP_FIRST_USER_BOOTSTRAP_ENABLED"), "PLANLOOP_FIRST_USER_BOOTSTRAP_WORKSPACE_DISPLAY_NAME", 256),
+    }
+    : undefined;
+
+  // The normal first-user coordinator consumes only the operation id and its
+  // explicitly configured target.  Operator trust-root fields are loaded when
+  // the operator surface is requested (legacy deployments with any of those
+  // fields remain fully supported), but they are not a prerequisite for the
+  // first-user core or for its first-party provider path.
+  const operatorFieldNames = [
+    "PLANLOOP_PLATFORM_BOOTSTRAP_OPERATOR_KEY_SHA256",
+    "PLANLOOP_PLATFORM_BOOTSTRAP_RESOLUTION_MODE",
+    "PLANLOOP_PLATFORM_BOOTSTRAP_ISSUER",
+    "PLANLOOP_PLATFORM_BOOTSTRAP_AUDIENCE",
+    "PLANLOOP_PLATFORM_BOOTSTRAP_JWKS_URI",
+    "PLANLOOP_PLATFORM_BOOTSTRAP_ALLOWED_ALGORITHMS",
+    "PLANLOOP_PLATFORM_BOOTSTRAP_AUTHORIZATION_ENDPOINT",
+    "PLANLOOP_PLATFORM_BOOTSTRAP_TOKEN_ENDPOINT",
+    "PLANLOOP_PLATFORM_BOOTSTRAP_OAUTH_CLIENT_ID",
+    "PLANLOOP_PLATFORM_BOOTSTRAP_OAUTH_SCOPES",
+    "PLANLOOP_PLATFORM_BOOTSTRAP_PKCE_METHOD",
+    "PLANLOOP_PLATFORM_BOOTSTRAP_REDIRECT_URI",
+    "PLANLOOP_PLATFORM_BOOTSTRAP_TENANT_CLAIM_NAME",
+    "PLANLOOP_PLATFORM_BOOTSTRAP_TENANT_CLAIM_VALUE",
+  ] as const;
+  const operatorRequested = firstUser === undefined
+    || env.PLANLOOP_PLATFORM_BOOTSTRAP_OPERATOR_ENABLED === "true"
+    || operatorFieldNames.some(name => env[name] !== undefined);
+
+  const config: PlatformBootstrapConfig = {
+    enabled: true,
+    operationId: assertUuid(requiredEnv(env, "PLANLOOP_PLATFORM_BOOTSTRAP_OPERATION_ID", gate), "PLANLOOP_PLATFORM_BOOTSTRAP_OPERATION_ID"),
+    ...(firstUser ? { firstUser } : {}),
+  };
+  if (!operatorRequested) return config;
+
   const resolutionMode = requiredEnv(env, "PLANLOOP_PLATFORM_BOOTSTRAP_RESOLUTION_MODE", gate);
   if (resolutionMode !== "ISSUER_AUDIENCE_UNIQUE" && resolutionMode !== "ISSUER_AUDIENCE_TENANT_CLAIM") {
     throw new Error("PLANLOOP_PLATFORM_BOOTSTRAP_RESOLUTION_MODE is invalid");
@@ -155,37 +198,23 @@ function loadPlatformBootstrapConfig(env: NodeJS.ProcessEnv): PlatformBootstrapC
   if (resolutionMode === "ISSUER_AUDIENCE_TENANT_CLAIM" && (!tenantClaimName || !canonicalTenantClaimValue)) {
     throw new Error("platform bootstrap tenant claim configuration is incomplete");
   }
-  const firstUser = env.PLANLOOP_FIRST_USER_BOOTSTRAP_ENABLED === "true"
-    ? {
-      enabled: true as const,
-      organizationId: assertUuid(requiredEnv(env, "PLANLOOP_FIRST_USER_BOOTSTRAP_ORGANIZATION_ID", "PLANLOOP_FIRST_USER_BOOTSTRAP_ENABLED"), "PLANLOOP_FIRST_USER_BOOTSTRAP_ORGANIZATION_ID"),
-      organizationSlug: boundedConfigSlug(requiredEnv(env, "PLANLOOP_FIRST_USER_BOOTSTRAP_ORGANIZATION_SLUG", "PLANLOOP_FIRST_USER_BOOTSTRAP_ENABLED"), "PLANLOOP_FIRST_USER_BOOTSTRAP_ORGANIZATION_SLUG"),
-      organizationDisplayName: boundedConfigText(requiredEnv(env, "PLANLOOP_FIRST_USER_BOOTSTRAP_ORGANIZATION_DISPLAY_NAME", "PLANLOOP_FIRST_USER_BOOTSTRAP_ENABLED"), "PLANLOOP_FIRST_USER_BOOTSTRAP_ORGANIZATION_DISPLAY_NAME", 256),
-      workspaceSlug: boundedConfigSlug(requiredEnv(env, "PLANLOOP_FIRST_USER_BOOTSTRAP_WORKSPACE_SLUG", "PLANLOOP_FIRST_USER_BOOTSTRAP_ENABLED"), "PLANLOOP_FIRST_USER_BOOTSTRAP_WORKSPACE_SLUG"),
-      workspaceDisplayName: boundedConfigText(requiredEnv(env, "PLANLOOP_FIRST_USER_BOOTSTRAP_WORKSPACE_DISPLAY_NAME", "PLANLOOP_FIRST_USER_BOOTSTRAP_ENABLED"), "PLANLOOP_FIRST_USER_BOOTSTRAP_WORKSPACE_DISPLAY_NAME", 256),
-    }
-    : undefined;
-  return {
-    enabled: true,
-    operationId: assertUuid(requiredEnv(env, "PLANLOOP_PLATFORM_BOOTSTRAP_OPERATION_ID", gate), "PLANLOOP_PLATFORM_BOOTSTRAP_OPERATION_ID"),
-    operatorKeySha256: assertSha256Hex(requiredEnv(env, "PLANLOOP_PLATFORM_BOOTSTRAP_OPERATOR_KEY_SHA256", gate), "PLANLOOP_PLATFORM_BOOTSTRAP_OPERATOR_KEY_SHA256"),
-    trustRoot: {
-      normalizedIssuer,
-      canonicalAudience: canonicalAudienceValue,
-      resolutionMode,
-      tenantClaimName,
-      canonicalTenantClaimValue,
-      jwksUri,
-      allowedAlgorithms,
-      authorizationEndpoint: httpsUrl("PLANLOOP_PLATFORM_BOOTSTRAP_AUTHORIZATION_ENDPOINT"),
-      tokenEndpoint: httpsUrl("PLANLOOP_PLATFORM_BOOTSTRAP_TOKEN_ENDPOINT"),
-      oauthClientId: requiredEnv(env, "PLANLOOP_PLATFORM_BOOTSTRAP_OAUTH_CLIENT_ID", gate),
-      oauthScopes: requiredCsv(env, "PLANLOOP_PLATFORM_BOOTSTRAP_OAUTH_SCOPES", gate),
-      pkceMethod: requiredEnv(env, "PLANLOOP_PLATFORM_BOOTSTRAP_PKCE_METHOD", gate),
-      redirectUri: httpsUrl("PLANLOOP_PLATFORM_BOOTSTRAP_REDIRECT_URI"),
-    },
-    ...(firstUser ? { firstUser } : {}),
+  config.operatorKeySha256 = assertSha256Hex(requiredEnv(env, "PLANLOOP_PLATFORM_BOOTSTRAP_OPERATOR_KEY_SHA256", gate), "PLANLOOP_PLATFORM_BOOTSTRAP_OPERATOR_KEY_SHA256");
+  config.trustRoot = {
+    normalizedIssuer,
+    canonicalAudience: canonicalAudienceValue,
+    resolutionMode,
+    tenantClaimName,
+    canonicalTenantClaimValue,
+    jwksUri,
+    allowedAlgorithms,
+    authorizationEndpoint: httpsUrl("PLANLOOP_PLATFORM_BOOTSTRAP_AUTHORIZATION_ENDPOINT"),
+    tokenEndpoint: httpsUrl("PLANLOOP_PLATFORM_BOOTSTRAP_TOKEN_ENDPOINT"),
+    oauthClientId: requiredEnv(env, "PLANLOOP_PLATFORM_BOOTSTRAP_OAUTH_CLIENT_ID", gate),
+    oauthScopes: requiredCsv(env, "PLANLOOP_PLATFORM_BOOTSTRAP_OAUTH_SCOPES", gate),
+    pkceMethod: requiredEnv(env, "PLANLOOP_PLATFORM_BOOTSTRAP_PKCE_METHOD", gate),
+    redirectUri: httpsUrl("PLANLOOP_PLATFORM_BOOTSTRAP_REDIRECT_URI"),
   };
+  return config;
 }
 
 function loadProviderBindingReconciliationConfig(env: NodeJS.ProcessEnv): ProviderBindingReconciliationConfig | null {
@@ -333,7 +362,7 @@ function loadPasswordAuthConfig(env: NodeJS.ProcessEnv): PasswordAuthConfig | nu
 function loadBootstrapOauthConfig(env: NodeJS.ProcessEnv, platformBootstrap: PlatformBootstrapConfig | null): BootstrapOauthConfig | null {
   if (env.PLANLOOP_BOOTSTRAP_OIDC_TRANSPORT_ENABLED !== "true") return null;
   const gate = "PLANLOOP_BOOTSTRAP_OIDC_TRANSPORT_ENABLED";
-  if (!platformBootstrap) throw new Error(`${gate} requires PLANLOOP_PLATFORM_BOOTSTRAP_ENABLED=true`);
+  if (!platformBootstrap?.trustRoot || !platformBootstrap.operatorKeySha256) throw new Error(`${gate} requires operator platform bootstrap trust-root configuration`);
   if (platformBootstrap.trustRoot.pkceMethod !== "S256") throw new Error(`${gate} requires PKCE_METHOD=S256`);
   const keyHex = requiredEnv(env, "PLANLOOP_BOOTSTRAP_OIDC_COOKIE_KEY_HEX", gate);
   if (!/^[0-9a-f]{64}$/i.test(keyHex)) throw new Error("PLANLOOP_BOOTSTRAP_OIDC_COOKIE_KEY_HEX must be a 256-bit hex key");
