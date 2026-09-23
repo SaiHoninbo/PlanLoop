@@ -63,11 +63,45 @@ function parseLedgerRow(row: unknown): { record: DeploymentCustodyRecord; idempo
     ? (row as Record<string, unknown>).organizationId
     : null;
   if (rowOrganizationId !== record.organizationId) throw domain("DEPLOYMENT_CUSTODY_CORRUPT", "deployment custody organization scope is invalid", 503);
-  return { record, idempotencyKey: metadata.idempotencyKey };
+  return { record: projectCanonicalRecord(record), idempotencyKey: metadata.idempotencyKey };
 }
 
 function sameOptional(left: string | null, right: string | null): boolean {
   return left === null || right === null || left === right;
+}
+
+/**
+ * A source commit/tree observed without an immutable deployment edge is not
+ * canonical custody. The existing shared record remains the source of truth;
+ * this projection only prevents an unbound platform observation from being
+ * surfaced as source provenance.
+ */
+function hasAuthoritativeSourceBinding(record: DeploymentCustodyRecord): boolean {
+  return Boolean(
+    record.sourceCommit
+      && record.sourceTree
+      && record.deploymentId
+      && record.environment
+      // PRE-DEPLOY custody may be intentionally partial. The immutable
+      // source/tree plus exact deployment scope is already a valid source
+      // binding; build/image/runtime edges are appended monotonically later.
+      && record.service,
+  );
+}
+
+function projectCanonicalRecord(record: DeploymentCustodyRecord): DeploymentCustodyRecord {
+  if (hasAuthoritativeSourceBinding(record)) return record;
+  return createDeploymentCustodyRecord(record.organizationId, {
+    deploymentId: record.deploymentId,
+    environment: record.environment,
+    service: record.service,
+    sourceCommit: null,
+    sourceTree: null,
+    sourceDiffDigest: null,
+    buildContextDigest: record.buildContextDigest,
+    imageDigest: record.imageDigest,
+    runtimeManifestDigest: record.runtimeManifestDigest,
+  }, record.recordedAt);
 }
 
 function mergeRecord(previous: DeploymentCustodyRecord | null, incoming: DeploymentCustodyRecord): DeploymentCustodyRecord {
@@ -134,7 +168,7 @@ export class PrismaDeploymentCustodyStore implements DeploymentCustodyStore {
 
   async record(input: RecordDeploymentCustodyInput): Promise<DeploymentCustodyRecord> {
     const idempotencyKey = bounded(input.idempotencyKey, "idempotencyKey", 256);
-    const incoming = createDeploymentCustodyRecord(input.organizationId, input, input.recordedAt);
+    const incoming = projectCanonicalRecord(createDeploymentCustodyRecord(input.organizationId, input, input.recordedAt));
     return serializable(this.prisma, async (tx) => {
       await lockDeployment(tx, incoming.organizationId, incoming.deploymentId);
       const rows = await tx.auditEvent.findMany({
@@ -148,7 +182,7 @@ export class PrismaDeploymentCustodyStore implements DeploymentCustodyStore {
         if (idempotent.record.recordDigest !== incoming.recordDigest) throw domain("DEPLOYMENT_CUSTODY_IDEMPOTENCY_CONFLICT", "deployment custody idempotency key was reused with different evidence", 409);
         return idempotent.record;
       }
-      const merged = mergeRecord(previous, incoming);
+      const merged = projectCanonicalRecord(mergeRecord(previous, incoming));
       if (previous && previous.recordDigest === merged.recordDigest) return previous;
       await tx.auditEvent.create({
         data: {
@@ -189,7 +223,7 @@ export class InMemoryDeploymentCustodyStore implements DeploymentCustodyStore {
 
   async record(input: RecordDeploymentCustodyInput): Promise<DeploymentCustodyRecord> {
     const idempotencyKey = bounded(input.idempotencyKey, "idempotencyKey", 256);
-    const incoming = createDeploymentCustodyRecord(input.organizationId, input, input.recordedAt);
+    const incoming = projectCanonicalRecord(createDeploymentCustodyRecord(input.organizationId, input, input.recordedAt));
     const history = this.records.filter(item => item.record.organizationId === incoming.organizationId && item.record.deploymentId === incoming.deploymentId);
     const previous = history.reduce<DeploymentCustodyRecord | null>((acc, item) => mergeRecord(acc, item.record), null);
     const idempotent = history.find(item => item.idempotencyKey === idempotencyKey);
@@ -197,7 +231,7 @@ export class InMemoryDeploymentCustodyStore implements DeploymentCustodyStore {
       if (idempotent.record.recordDigest !== incoming.recordDigest) throw domain("DEPLOYMENT_CUSTODY_IDEMPOTENCY_CONFLICT", "deployment custody idempotency key was reused with different evidence", 409);
       return idempotent.record;
     }
-    const merged = mergeRecord(previous, incoming);
+    const merged = projectCanonicalRecord(mergeRecord(previous, incoming));
     if (previous && previous.recordDigest === merged.recordDigest) return previous;
     this.records.push({ record: merged, idempotencyKey });
     return merged;

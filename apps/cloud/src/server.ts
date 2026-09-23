@@ -148,6 +148,10 @@ export async function createProductionServer(
 ) {
   const config = loadRuntimeConfig(env);
   const prisma = createPrismaClient();
+  // The deployment execution owner writes custody through this existing
+  // append-only AuditEvent adapter; the HTTP app receives it only for redacted
+  // readback and never exposes a custody write route.
+  const deploymentCustody = new PrismaDeploymentCustodyStore(prisma);
   const jwks = new JwksResolver({
     cacheTtlMs: config.jwksCacheTtlSeconds * 1_000,
     timeoutMs: config.jwksTimeoutMs,
@@ -288,7 +292,7 @@ export async function createProductionServer(
     engineeringIntentPrisma: prisma,
     materialAuthorizationPrisma: prisma,
     projectsPrisma: prisma,
-    deploymentCustody: new PrismaDeploymentCustodyStore(prisma),
+    deploymentCustody,
     repoLocalAuthorityPrisma: prisma,
     authoritySnapshotStore: new PrismaAuthoritySnapshotStore(prisma),
     desktopConcurrencyStore: new PrismaDesktopConcurrencyStore(prisma),
@@ -322,6 +326,7 @@ export async function createProductionServer(
     nativeAccountActivation,
     providerBindingReconciliation,
     providerBindingReconciliationOperator,
+    deploymentCustody,
   };
 }
 

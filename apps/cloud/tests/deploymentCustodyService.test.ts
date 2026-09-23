@@ -33,6 +33,8 @@ describe("deployment custody service", () => {
     const store = new InMemoryDeploymentCustodyStore();
     const partial = await recordDeploymentCustody(store, input());
     expect(partial.classification).toBe("PARTIAL");
+    expect(partial.sourceCommit).toBe(sourceCommit);
+    expect(partial.sourceTree).toBe("b".repeat(40));
     const duplicate = await recordDeploymentCustody(store, input());
     expect(duplicate).toEqual(partial);
     const complete = await recordDeploymentCustody(store, input({
@@ -48,9 +50,17 @@ describe("deployment custody service", () => {
     expect(complete.imageDigest).toBe(`sha256:${digest}`);
   });
 
+  it("does not promote an unbound source commit without a source tree", async () => {
+    const store = new InMemoryDeploymentCustodyStore();
+    const unbound = await recordDeploymentCustody(store, input({ sourceTree: null }));
+    expect(unbound.classification).toBe("NOT_PROVEN");
+    expect(unbound.sourceCommit).toBeNull();
+    expect(unbound.sourceTree).toBeNull();
+  });
+
   it("supports reverse lookup by source commit without guessing deployment identity", async () => {
     const store = new InMemoryDeploymentCustodyStore();
-    await recordDeploymentCustody(store, input());
+    await recordDeploymentCustody(store, input({ buildContextDigest: digest, imageDigest: `sha256:${digest}` }));
     const bySource = await readDeploymentCustody(store, { organizationId, sourceCommit });
     expect(bySource?.deploymentId).toBe("6ab2e0931402ed954d3fe55c");
     expect(await readDeploymentCustody(store, { organizationId, sourceCommit: "d".repeat(40) })).toBeNull();
@@ -58,7 +68,7 @@ describe("deployment custody service", () => {
 
   it("rejects conflicting immutable identity and idempotency reuse", async () => {
     const store = new InMemoryDeploymentCustodyStore();
-    await recordDeploymentCustody(store, input());
+    await recordDeploymentCustody(store, input({ buildContextDigest: digest, imageDigest: `sha256:${digest}` }));
     await expect(recordDeploymentCustody(store, input({ service: "other-service", idempotencyKey: "deployment-custody-2" }))).rejects.toMatchObject({ code: "DEPLOYMENT_CUSTODY_IDENTITY_CONFLICT" });
     await expect(recordDeploymentCustody(store, input({ sourceTree: "d".repeat(40) }))).rejects.toMatchObject({ code: "DEPLOYMENT_CUSTODY_IDEMPOTENCY_CONFLICT" });
   });

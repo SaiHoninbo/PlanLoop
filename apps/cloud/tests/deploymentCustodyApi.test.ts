@@ -53,7 +53,7 @@ describe("deployment custody read-only HTTP boundary", () => {
       environment: "production",
       service: "planloop-cloud",
       sourceCommit: "a".repeat(40),
-      sourceTree: "b".repeat(40),
+      sourceTree: null,
       sourceDiffDigest: null,
       buildContextDigest: null,
       imageDigest: null,
@@ -64,7 +64,7 @@ describe("deployment custody read-only HTTP boundary", () => {
     const response = await server.inject({ method: "GET", url: "/v1/runtime/deployment-custody?deploymentId=6ab2e0931402ed954d3fe55c", headers: { authorization: `Bearer ${await token()}` } });
     expect(response.statusCode).toBe(200);
     expect(response.headers["cache-control"]).toBe("no-store");
-    expect(response.json()).toMatchObject({ deploymentId: "6ab2e0931402ed954d3fe55c", classification: "PARTIAL", sourceCommit: "a".repeat(40), imageDigest: null });
+    expect(response.json()).toMatchObject({ deploymentId: "6ab2e0931402ed954d3fe55c", classification: "NOT_PROVEN", sourceCommit: null, sourceTree: null, imageDigest: null });
     const mutation = await server.inject({ method: "POST", url: "/v1/runtime/deployment-custody", headers: { authorization: `Bearer ${await token()}` }, payload: {} });
     expect(mutation.statusCode).toBe(404);
     await server.close();
