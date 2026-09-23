@@ -32,6 +32,7 @@ import { createSubjectHashProductionWiring, type SubjectHashProductionWiring } f
 import { PrismaSubjectHashRehashActorAuthority, PrismaSubjectHashRehashClaimAuthorizer, PrismaSubjectHashSecretRotationControl } from "./subjectHashProductionAuthority.js";
 import { PrismaWriterLeaseCustodyStore } from "./writerLeaseRecoveryService.js";
 import type { FirstPartyHumanAuthRuntime } from "./firstPartyHumanAuthService.js";
+import { createFirstUserBootstrapCoordinator } from "./firstUserBootstrapService.js";
 import type { NativeHumanAuthRuntime } from "./nativeHumanAuthService.js";
 import { PrismaNativeHumanAuthIdentityStore, PrismaNativeHumanAuthStore } from "./stores/prismaNativeHumanAuthStore.js";
 import { PrismaNativeAccountActivationStore } from "./stores/prismaNativeAccountActivationStore.js";
@@ -211,8 +212,16 @@ export async function createProductionServer(
       };
     }
     : undefined;
+  const firstUserBootstrap = config.firstPartyHumanAuth && platformBootstrap?.config.firstUser && providerBindingReconciliation
+    ? createFirstUserBootstrapCoordinator({ runtime: platformBootstrap, prisma, provider: config.firstPartyHumanAuth.upstream })
+    : undefined;
   const firstPartyHumanAuth: FirstPartyHumanAuthRuntime | undefined = config.firstPartyHumanAuth
-    ? { config: config.firstPartyHumanAuth, upstreamStore: configuredProviderReconciliationOperatorStore!, upstreamValidation: { fetchImpl: fetch } }
+    ? {
+      config: config.firstPartyHumanAuth,
+      upstreamStore: configuredProviderReconciliationOperatorStore!,
+      upstreamValidation: { fetchImpl: fetch },
+      ...(firstUserBootstrap ? { firstUserBootstrap } : {}),
+    }
     : undefined;
   const nativeHumanAuth: NativeHumanAuthRuntime | undefined = options.nativeHumanAuth
     ?? (config.nativeHumanAuth && config.nativeHumanAuthDelivery

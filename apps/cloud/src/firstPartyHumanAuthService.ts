@@ -9,6 +9,7 @@ import {
   type ValidateCloudHumanAccessTokenOptions,
 } from "./providerBinding.js";
 import { DESKTOP_PROVIDER_REDIRECT_URI, type ProviderBindingReconciliationProviderMetadata } from "./providerBindingReconciliationService.js";
+import type { FirstUserBootstrapCoordinator } from "./firstUserBootstrapService.js";
 
 /** Public OAuth client contract used by Desktop.  Upstream provider metadata
  * never crosses this boundary. */
@@ -33,6 +34,8 @@ export interface FirstPartyHumanAuthRuntime {
   config: FirstPartyHumanAuthConfig;
   upstreamStore: ProviderCandidateStore;
   upstreamValidation?: ValidateCloudHumanAccessTokenOptions;
+  /** Optional first-run graph materialization over the existing platform writer. */
+  firstUserBootstrap?: FirstUserBootstrapCoordinator;
   now?: () => number;
 }
 
@@ -301,6 +304,10 @@ export async function completeFirstPartyHumanToken(
     throw new CloudDomainError("HUMAN_AUTH_STATE_INVALID", "first-party OAuth state no longer matches server authority", 401);
   }
   const identity = await exchangeUpstreamCode(runtime, transaction, request);
+  // A validated first-party identity may enter the explicitly configured
+  // first-user path.  The coordinator is read-first and fail-closed; when it
+  // is absent the existing broker remains unchanged.
+  await runtime.firstUserBootstrap?.ensureCanonicalIdentity(identity);
   const now = nowMs(runtime);
   const expiresIn = runtime.config.ttlSeconds;
   const token = await new SignJWT({

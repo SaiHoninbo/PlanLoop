@@ -90,6 +90,20 @@ function assertUuid(value: string, name: string): string {
   return value;
 }
 
+function boundedConfigText(value: string, name: string, maxBytes: number): string {
+  const trimmed = value.trim();
+  if (!trimmed || Buffer.byteLength(trimmed, "utf8") > maxBytes || /[\u0000-\u001f\u007f]/u.test(trimmed)) {
+    throw new Error(`${name} is invalid`);
+  }
+  return trimmed;
+}
+
+function boundedConfigSlug(value: string, name: string): string {
+  const slug = boundedConfigText(value, name, 64).toLowerCase();
+  if (!/^[a-z0-9][a-z0-9-]{0,62}[a-z0-9]$/u.test(slug)) throw new Error(`${name} is invalid`);
+  return slug;
+}
+
 function loadOwnerSubjectRebindConfig(env: NodeJS.ProcessEnv): OwnerSubjectRebindConfig | null {
   if (env.OWNER_SUBJECT_REBIND_ENABLED !== "true") return null;
   return {
@@ -141,6 +155,16 @@ function loadPlatformBootstrapConfig(env: NodeJS.ProcessEnv): PlatformBootstrapC
   if (resolutionMode === "ISSUER_AUDIENCE_TENANT_CLAIM" && (!tenantClaimName || !canonicalTenantClaimValue)) {
     throw new Error("platform bootstrap tenant claim configuration is incomplete");
   }
+  const firstUser = env.PLANLOOP_FIRST_USER_BOOTSTRAP_ENABLED === "true"
+    ? {
+      enabled: true as const,
+      organizationId: assertUuid(requiredEnv(env, "PLANLOOP_FIRST_USER_BOOTSTRAP_ORGANIZATION_ID", "PLANLOOP_FIRST_USER_BOOTSTRAP_ENABLED"), "PLANLOOP_FIRST_USER_BOOTSTRAP_ORGANIZATION_ID"),
+      organizationSlug: boundedConfigSlug(requiredEnv(env, "PLANLOOP_FIRST_USER_BOOTSTRAP_ORGANIZATION_SLUG", "PLANLOOP_FIRST_USER_BOOTSTRAP_ENABLED"), "PLANLOOP_FIRST_USER_BOOTSTRAP_ORGANIZATION_SLUG"),
+      organizationDisplayName: boundedConfigText(requiredEnv(env, "PLANLOOP_FIRST_USER_BOOTSTRAP_ORGANIZATION_DISPLAY_NAME", "PLANLOOP_FIRST_USER_BOOTSTRAP_ENABLED"), "PLANLOOP_FIRST_USER_BOOTSTRAP_ORGANIZATION_DISPLAY_NAME", 256),
+      workspaceSlug: boundedConfigSlug(requiredEnv(env, "PLANLOOP_FIRST_USER_BOOTSTRAP_WORKSPACE_SLUG", "PLANLOOP_FIRST_USER_BOOTSTRAP_ENABLED"), "PLANLOOP_FIRST_USER_BOOTSTRAP_WORKSPACE_SLUG"),
+      workspaceDisplayName: boundedConfigText(requiredEnv(env, "PLANLOOP_FIRST_USER_BOOTSTRAP_WORKSPACE_DISPLAY_NAME", "PLANLOOP_FIRST_USER_BOOTSTRAP_ENABLED"), "PLANLOOP_FIRST_USER_BOOTSTRAP_WORKSPACE_DISPLAY_NAME", 256),
+    }
+    : undefined;
   return {
     enabled: true,
     operationId: assertUuid(requiredEnv(env, "PLANLOOP_PLATFORM_BOOTSTRAP_OPERATION_ID", gate), "PLANLOOP_PLATFORM_BOOTSTRAP_OPERATION_ID"),
@@ -160,6 +184,7 @@ function loadPlatformBootstrapConfig(env: NodeJS.ProcessEnv): PlatformBootstrapC
       pkceMethod: requiredEnv(env, "PLANLOOP_PLATFORM_BOOTSTRAP_PKCE_METHOD", gate),
       redirectUri: httpsUrl("PLANLOOP_PLATFORM_BOOTSTRAP_REDIRECT_URI"),
     },
+    ...(firstUser ? { firstUser } : {}),
   };
 }
 
@@ -391,6 +416,20 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): CloudRu
   const platformBootstrap = loadPlatformBootstrapConfig(env);
   const providerBindingReconciliation = loadProviderBindingReconciliationConfig(env);
   const firstPartyHumanAuth = loadFirstPartyHumanAuthConfig(env, providerBindingReconciliation);
+  if (platformBootstrap?.firstUser) {
+    if (!providerBindingReconciliation) {
+      throw new Error("PLANLOOP_FIRST_USER_BOOTSTRAP_ENABLED requires the existing provider reconciliation configuration");
+    }
+    if (!firstPartyHumanAuth) {
+      throw new Error("PLANLOOP_FIRST_USER_BOOTSTRAP_ENABLED requires PLANLOOP_FIRST_PARTY_HUMAN_AUTH_ENABLED=true");
+    }
+    if (platformBootstrap.firstUser.organizationId !== providerBindingReconciliation.organizationId) {
+      throw new Error("PLANLOOP_FIRST_USER_BOOTSTRAP_ORGANIZATION_ID must match the provider reconciliation organization");
+    }
+    if (platformBootstrap.firstUser.organizationSlug !== providerBindingReconciliation.organizationSlug) {
+      throw new Error("PLANLOOP_FIRST_USER_BOOTSTRAP_ORGANIZATION_SLUG must match the provider reconciliation organization");
+    }
+  }
   const nativeHumanAuth = loadNativeHumanAuthConfig(env, subjectHashSecret);
   const passwordAuth = loadPasswordAuthConfig(env);
   return {

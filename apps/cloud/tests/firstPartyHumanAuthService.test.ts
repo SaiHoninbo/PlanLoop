@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { SignJWT } from "jose";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   completeFirstPartyHumanToken,
   startFirstPartyHumanAuthorization,
@@ -64,6 +64,8 @@ describe("first-party human auth boundary", () => {
       return new Response(JSON.stringify({ access_token: externalToken, token_type: "Bearer" }), { status: 200, headers: { "content-type": "application/json" } });
     };
     const service = runtime(fetchImpl);
+    const ensureCanonicalIdentity = vi.fn().mockResolvedValue(null);
+    service.firstUserBootstrap = { ensureCanonicalIdentity };
     const verifier = "verifier-0123456789abcdefghijklmnopqrstuvwxyz";
     const challenge = createHash("sha256").update(verifier, "ascii").digest("base64url");
     const started = await startFirstPartyHumanAuthorization(service, {
@@ -102,6 +104,13 @@ describe("first-party human auth boundary", () => {
     expect(identity.subject).toBe("external-subject");
     expect(identity.subjectHashIssuer).toBe(upstream.normalizedIssuer);
     expect(identity.providerBindingId).toBe(upstream.id);
+    expect(ensureCanonicalIdentity).toHaveBeenCalledTimes(1);
+    expect(ensureCanonicalIdentity).toHaveBeenCalledWith(expect.objectContaining({
+      subject: "external-subject",
+      normalizedIssuer: upstream.normalizedIssuer,
+      organizationId: service.config.organizationId,
+      providerBindingId: upstream.id,
+    }));
   });
 
   it("fails closed when the PKCE transaction is altered", async () => {

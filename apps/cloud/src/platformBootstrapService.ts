@@ -5,10 +5,12 @@ import { assertProviderBindingShape, normalizeIssuer } from "@planloop/shared-co
 import { CloudDomainError } from "./errors.js";
 import { JwksResolver } from "./jwksResolver.js";
 import { deriveSubjectHash } from "./subjectIdentity.js";
+import { DESKTOP_PROVIDER_REDIRECT_URI, DESKTOP_PROVIDER_PKCE_METHOD } from "./providerBindingReconciliationService.js";
 
 export const PLATFORM_BOOTSTRAP_KEY = "PLANLOOP_PLATFORM_AUTHORITY_GENESIS_V1";
 const ASYMMETRIC_BOOTSTRAP_ALGORITHMS = new Set(["RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512", "EdDSA"]);
 const BOOTSTRAP_ID_TOKEN_IAT_SKEW_SECONDS = 300;
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
 
 export interface PlatformBootstrapTrustRoot {
   normalizedIssuer: string;
@@ -31,6 +33,22 @@ export interface PlatformBootstrapConfig {
   operationId: string;
   operatorKeySha256: string;
   trustRoot: PlatformBootstrapTrustRoot;
+  /**
+   * Optional normal-user first-run orchestration.  The graph writer remains
+   * the same serializable platform bootstrap writer; this only supplies the
+   * canonical, pre-authorized target for a validated first-party identity.
+   * It is disabled unless explicitly configured.
+   */
+  firstUser?: PlatformBootstrapFirstUserConfig;
+}
+
+export interface PlatformBootstrapFirstUserConfig {
+  enabled: true;
+  organizationId: string;
+  organizationSlug: string;
+  organizationDisplayName: string;
+  workspaceSlug: string;
+  workspaceDisplayName: string;
 }
 
 export interface PlatformBootstrapRequest {
@@ -65,7 +83,7 @@ export interface PlatformBootstrapRuntime {
   subjectHashSecret: string;
 }
 
-interface BootstrapIdentity {
+export interface BootstrapIdentity {
   subject: string;
   normalizedIssuer: string;
   tenantClaimValue: string | null;
@@ -126,6 +144,19 @@ function assertBootstrapInput(input: PlatformBootstrapRequest): void {
   }
 }
 
+function assertFirstUserConfig(config: PlatformBootstrapFirstUserConfig): void {
+  if (!config.enabled || !UUID_PATTERN.test(config.organizationId)) {
+    throw new CloudDomainError("FIRST_USER_BOOTSTRAP_CONFIG_INVALID", "first-user bootstrap target is invalid", 500);
+  }
+  assertBootstrapInput({
+    operationId: "00000000-0000-4000-8000-000000000000",
+    organizationSlug: config.organizationSlug,
+    organizationDisplayName: config.organizationDisplayName,
+    workspaceSlug: config.workspaceSlug,
+    workspaceDisplayName: config.workspaceDisplayName,
+  });
+}
+
 function assertTrustRoot(root: PlatformBootstrapTrustRoot): void {
   try {
     assertProviderBindingShape({
@@ -149,6 +180,31 @@ function assertTrustRoot(root: PlatformBootstrapTrustRoot): void {
     }
   } catch {
     throw new CloudDomainError("BOOTSTRAP_TRUST_ROOT_INVALID", "configured bootstrap provider trust root is invalid", 500);
+  }
+}
+
+function assertFirstUserProvider(root: PlatformBootstrapTrustRoot): void {
+  try {
+    assertProviderBindingShape({
+      id: randomUUID(),
+      organizationId: randomUUID(),
+      normalizedIssuer: root.normalizedIssuer,
+      canonicalAudience: root.canonicalAudience,
+      resolutionMode: root.resolutionMode,
+      tenantClaimName: root.tenantClaimName,
+      canonicalTenantClaimValue: root.canonicalTenantClaimValue,
+      jwksUri: root.jwksUri,
+      allowedAlgorithms: root.allowedAlgorithms,
+      enabled: true,
+    });
+    for (const endpoint of [root.jwksUri, root.authorizationEndpoint, root.tokenEndpoint]) {
+      const url = new URL(endpoint);
+      if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash) throw new Error("unsafe endpoint");
+    }
+    if (root.allowedAlgorithms.length === 0 || root.allowedAlgorithms.some(algorithm => !ASYMMETRIC_BOOTSTRAP_ALGORITHMS.has(algorithm))) throw new Error("invalid algorithms");
+    if (root.pkceMethod !== DESKTOP_PROVIDER_PKCE_METHOD || root.redirectUri !== DESKTOP_PROVIDER_REDIRECT_URI) throw new Error("first-user redirect contract is invalid");
+  } catch {
+    throw new CloudDomainError("FIRST_USER_BOOTSTRAP_PROVIDER_INVALID", "first-user provider contract is invalid", 500);
   }
 }
 
@@ -281,26 +337,31 @@ function assertExistingAuditIntegrity(guard: any, audit: any): void {
   if (audit.auditDigest !== expected) throw new CloudDomainError("PLATFORM_BOOTSTRAP_INTEGRITY_FAILURE", "platform bootstrap audit digest is invalid", 500);
 }
 
-export async function admitPlatformBootstrap(
+interface PersistPlatformBootstrapInput {
+  input: PlatformBootstrapRequest;
+  identity: BootstrapIdentity;
+  providerId: string;
+  organizationId: string;
+  provider: PlatformBootstrapTrustRoot;
+}
+
+/**
+ * The single canonical graph writer.  Operator bootstrap and the explicitly
+ * configured first-user path both enter here; neither path owns a second
+ * Organization/User/Membership persistence implementation.
+ */
+async function persistPlatformBootstrap(
   runtime: PlatformBootstrapRuntime,
-  input: PlatformBootstrapRequest,
-  operatorKey: string,
-  providerToken: string,
-  expectedNonce?: string,
+  admission: PersistPlatformBootstrapInput,
 ): Promise<PlatformBootstrapReadback> {
-  if (!runtime.config.enabled) throw new CloudDomainError("PLATFORM_BOOTSTRAP_DISABLED", "platform bootstrap is disabled", 404);
-  assertTrustRoot(runtime.config.trustRoot);
-  assertBootstrapInput(input);
-  if (input.operationId !== runtime.config.operationId) throw new CloudDomainError("OPERATOR_OPERATION_ID_INVALID", "bootstrap operation id is not authorized", 403);
-  if (!operatorKey || !operatorKeyMatches(operatorKey, runtime.config.operatorKeySha256)) throw new CloudDomainError("OPERATOR_KEY_INVALID", "bootstrap operator key is not authorized", 403);
-  const identity = await validateBootstrapProviderToken(providerToken, runtime.config.trustRoot, runtime.jwks, Date.now(), expectedNonce);
+  const { input, identity, providerId, organizationId, provider } = admission;
   const requestDigest = digest({
     operationId: input.operationId,
     organizationSlug: input.organizationSlug.trim().toLowerCase(),
     organizationDisplayName: input.organizationDisplayName.trim(),
     workspaceSlug: input.workspaceSlug.trim().toLowerCase(),
     workspaceDisplayName: input.workspaceDisplayName.trim(),
-    provider: runtime.config.trustRoot,
+    provider,
     subject: identity.subject,
     normalizedIssuer: identity.normalizedIssuer,
     tenantClaimValue: identity.tenantClaimValue,
@@ -328,9 +389,9 @@ export async function admitPlatformBootstrap(
       }
       const ids = {
         guardId: randomUUID(),
-        organizationId: randomUUID(),
+        organizationId,
         workspaceId: randomUUID(),
-        providerId: randomUUID(),
+        providerId,
         userId: randomUUID(),
         membershipId: randomUUID(),
         auditId: randomUUID(),
@@ -366,7 +427,7 @@ export async function admitPlatformBootstrap(
       await tx.platformBootstrapGuard.create({ data: { id: ids.guardId, platformKey: PLATFORM_BOOTSTRAP_KEY, operationId: input.operationId, requestDigest, resultDigest, status: "CONSUMED", createdAt, consumedAt: createdAt } });
       await tx.organization.create({ data: { id: ids.organizationId, slug: input.organizationSlug.trim().toLowerCase(), displayName: input.organizationDisplayName.trim() } });
       await tx.workspace.create({ data: { id: ids.workspaceId, organizationId: ids.organizationId, slug: input.workspaceSlug.trim().toLowerCase(), displayName: input.workspaceDisplayName.trim() } });
-      await tx.organizationIdentityProvider.create({ data: { id: ids.providerId, organizationId: ids.organizationId, normalizedIssuer: runtime.config.trustRoot.normalizedIssuer, canonicalAudience: runtime.config.trustRoot.canonicalAudience, resolutionMode: runtime.config.trustRoot.resolutionMode, tenantClaimName: runtime.config.trustRoot.tenantClaimName, canonicalTenantClaimValue: runtime.config.trustRoot.canonicalTenantClaimValue, jwksUri: runtime.config.trustRoot.jwksUri, allowedAlgorithms: [...runtime.config.trustRoot.allowedAlgorithms], authorizationEndpoint: runtime.config.trustRoot.authorizationEndpoint, tokenEndpoint: runtime.config.trustRoot.tokenEndpoint, oauthClientId: runtime.config.trustRoot.oauthClientId, oauthScopes: [...runtime.config.trustRoot.oauthScopes], pkceMethod: runtime.config.trustRoot.pkceMethod, redirectUri: runtime.config.trustRoot.redirectUri } });
+      await tx.organizationIdentityProvider.create({ data: { id: ids.providerId, organizationId: ids.organizationId, normalizedIssuer: provider.normalizedIssuer, canonicalAudience: provider.canonicalAudience, resolutionMode: provider.resolutionMode, tenantClaimName: provider.tenantClaimName, canonicalTenantClaimValue: provider.canonicalTenantClaimValue, jwksUri: provider.jwksUri, allowedAlgorithms: [...provider.allowedAlgorithms], authorizationEndpoint: provider.authorizationEndpoint, tokenEndpoint: provider.tokenEndpoint, oauthClientId: provider.oauthClientId, oauthScopes: [...provider.oauthScopes], pkceMethod: provider.pkceMethod, redirectUri: provider.redirectUri } });
       await tx.user.create({ data: { id: ids.userId, subjectHash: deriveSubjectHash(identity.normalizedIssuer, identity.subject, runtime.subjectHashSecret) } });
       await tx.membership.create({ data: { id: ids.membershipId, userId: ids.userId, workspaceId: ids.workspaceId, role: "workspace_owner", status: "ACTIVE" } });
       const audit = await tx.platformBootstrapAuditEvent.create({ data: { id: ids.auditId, guardId: ids.guardId, operationId: input.operationId, organizationId: ids.organizationId, workspaceId: ids.workspaceId, providerId: ids.providerId, userId: ids.userId, membershipId: ids.membershipId, actorUserId: ids.userId, action: "PLATFORM_AUTHORITY_BOOTSTRAPPED", requestDigest, resultDigest, auditDigest, metadata, createdAt } });
@@ -379,4 +440,65 @@ export async function admitPlatformBootstrap(
     }
     throw error;
   }
+}
+
+export async function admitPlatformBootstrap(
+  runtime: PlatformBootstrapRuntime,
+  input: PlatformBootstrapRequest,
+  operatorKey: string,
+  providerToken: string,
+  expectedNonce?: string,
+): Promise<PlatformBootstrapReadback> {
+  if (!runtime.config.enabled) throw new CloudDomainError("PLATFORM_BOOTSTRAP_DISABLED", "platform bootstrap is disabled", 404);
+  assertTrustRoot(runtime.config.trustRoot);
+  assertBootstrapInput(input);
+  if (input.operationId !== runtime.config.operationId) throw new CloudDomainError("OPERATOR_OPERATION_ID_INVALID", "bootstrap operation id is not authorized", 403);
+  if (!operatorKey || !operatorKeyMatches(operatorKey, runtime.config.operatorKeySha256)) throw new CloudDomainError("OPERATOR_KEY_INVALID", "bootstrap operator key is not authorized", 403);
+  const identity = await validateBootstrapProviderToken(providerToken, runtime.config.trustRoot, runtime.jwks, Date.now(), expectedNonce);
+  return persistPlatformBootstrap(runtime, {
+    input,
+    identity,
+    providerId: randomUUID(),
+    organizationId: randomUUID(),
+    provider: runtime.config.trustRoot,
+  });
+}
+
+/**
+ * Normal first-party OAuth may enter the same graph writer only when the
+ * explicitly configured first-user target is enabled and the validated
+ * identity belongs to that exact organization/trust root.  No operator key is
+ * accepted here; the upstream provider validation is the first-user factor.
+ */
+export async function admitFirstUserPlatformBootstrap(
+  runtime: PlatformBootstrapRuntime,
+  identity: { subject: string; normalizedIssuer: string; organizationId: string; providerBindingId: string; tenantClaimValue: string | null; subjectHashIssuer?: string; subjectHashSubject?: string },
+  provider: PlatformBootstrapTrustRoot,
+): Promise<PlatformBootstrapReadback> {
+  if (!runtime.config.enabled || !runtime.config.firstUser?.enabled) {
+    throw new CloudDomainError("FIRST_USER_BOOTSTRAP_DISABLED", "first-user bootstrap is not enabled", 404);
+  }
+  assertFirstUserProvider(provider);
+  assertFirstUserConfig(runtime.config.firstUser);
+  const target = runtime.config.firstUser;
+  if (identity.organizationId !== target.organizationId || identity.normalizedIssuer !== provider.normalizedIssuer || !UUID_PATTERN.test(identity.providerBindingId) || !identity.subject.trim()) {
+    throw new CloudDomainError("FIRST_USER_BOOTSTRAP_IDENTITY_INVALID", "validated first-user identity is outside the configured bootstrap target", 403);
+  }
+  const request: PlatformBootstrapRequest = {
+    operationId: runtime.config.operationId,
+    organizationSlug: target.organizationSlug,
+    organizationDisplayName: target.organizationDisplayName,
+    workspaceSlug: target.workspaceSlug,
+    workspaceDisplayName: target.workspaceDisplayName,
+  };
+  assertBootstrapInput(request);
+  const subjectHashIssuer = identity.subjectHashIssuer ?? identity.normalizedIssuer;
+  const subjectHashSubject = identity.subjectHashSubject ?? identity.subject;
+  return persistPlatformBootstrap(runtime, {
+    input: request,
+    identity: { subject: subjectHashSubject, normalizedIssuer: subjectHashIssuer, tenantClaimValue: identity.tenantClaimValue },
+    providerId: identity.providerBindingId,
+    organizationId: target.organizationId,
+    provider,
+  });
 }

@@ -211,6 +211,57 @@ describe("cloud runtime configuration", () => {
     expect(() => loadRuntimeConfig({ ...base, PLANLOOP_BOOTSTRAP_OIDC_TRANSPORT_ENABLED: "true", PLANLOOP_BOOTSTRAP_OIDC_COOKIE_KEY_HEX: "a".repeat(64), PLANLOOP_PLATFORM_BOOTSTRAP_PKCE_METHOD: "plain" })).toThrowError("PKCE_METHOD=S256");
   });
 
+  it("keeps first-user graph materialization opt-in and binds its target to the existing provider organization", () => {
+    const env = {
+      NODE_ENV: "test",
+      PLANLOOP_PLATFORM_BOOTSTRAP_ENABLED: "true",
+      PLANLOOP_PLATFORM_BOOTSTRAP_OPERATION_ID: "00000000-0000-4000-8000-000000000015",
+      PLANLOOP_PLATFORM_BOOTSTRAP_OPERATOR_KEY_SHA256: "a".repeat(64),
+      PLANLOOP_PLATFORM_BOOTSTRAP_RESOLUTION_MODE: "ISSUER_AUDIENCE_UNIQUE",
+      PLANLOOP_PLATFORM_BOOTSTRAP_ISSUER: "https://bootstrap-idp.example/",
+      PLANLOOP_PLATFORM_BOOTSTRAP_AUDIENCE: "planloop-bootstrap",
+      PLANLOOP_PLATFORM_BOOTSTRAP_JWKS_URI: "https://bootstrap-idp.example/.well-known/jwks.json",
+      PLANLOOP_PLATFORM_BOOTSTRAP_ALLOWED_ALGORITHMS: "RS256",
+      PLANLOOP_PLATFORM_BOOTSTRAP_AUTHORIZATION_ENDPOINT: "https://bootstrap-idp.example/authorize",
+      PLANLOOP_PLATFORM_BOOTSTRAP_TOKEN_ENDPOINT: "https://bootstrap-idp.example/token",
+      PLANLOOP_PLATFORM_BOOTSTRAP_OAUTH_CLIENT_ID: "planloop-bootstrap",
+      PLANLOOP_PLATFORM_BOOTSTRAP_OAUTH_SCOPES: "openid",
+      PLANLOOP_PLATFORM_BOOTSTRAP_PKCE_METHOD: "S256",
+      PLANLOOP_PLATFORM_BOOTSTRAP_REDIRECT_URI: "https://planloop.example/bootstrap/callback",
+      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_ENABLED: "true",
+      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_OPERATION_ID: "00000000-0000-4000-8000-000000000016",
+      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_OPERATOR_KEY_SHA256: "b".repeat(64),
+      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_ORGANIZATION_ID: "00000000-0000-4000-8000-000000000017",
+      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_PROVIDER_ID: "00000000-0000-4000-8000-000000000018",
+      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_ISSUER: "https://tenant.cloudflareaccess.com/cdn-cgi/access/sso/oidc/client",
+      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_AUDIENCE: "planloop-desktop",
+      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_JWKS_URI: "https://tenant.cloudflareaccess.com/cdn-cgi/access/sso/oidc/client/keys",
+      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_AUTHORIZATION_ENDPOINT: "https://tenant.cloudflareaccess.com/cdn-cgi/access/sso/oidc/client/authorize",
+      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_TOKEN_ENDPOINT: "https://tenant.cloudflareaccess.com/cdn-cgi/access/sso/oidc/client/token",
+      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_OAUTH_CLIENT_ID: "planloop-desktop",
+      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_OAUTH_SCOPES: "openid",
+      PLANLOOP_FIRST_PARTY_HUMAN_AUTH_ENABLED: "true",
+      PLANLOOP_FIRST_PARTY_HUMAN_AUTH_ISSUER: "https://planloop.foodiebro.tech",
+      PLANLOOP_FIRST_PARTY_HUMAN_AUTH_AUDIENCE: "planloop-desktop",
+      PLANLOOP_FIRST_PARTY_HUMAN_AUTH_SIGNING_SECRET_V1: "first-party-signing-secret-32-bytes-long!",
+      PLANLOOP_FIRST_USER_BOOTSTRAP_ENABLED: "true",
+      PLANLOOP_FIRST_USER_BOOTSTRAP_ORGANIZATION_ID: "00000000-0000-4000-8000-000000000017",
+      PLANLOOP_FIRST_USER_BOOTSTRAP_ORGANIZATION_SLUG: "foodiebro",
+      PLANLOOP_FIRST_USER_BOOTSTRAP_ORGANIZATION_DISPLAY_NAME: "Foodiebro",
+      PLANLOOP_FIRST_USER_BOOTSTRAP_WORKSPACE_SLUG: "main",
+      PLANLOOP_FIRST_USER_BOOTSTRAP_WORKSPACE_DISPLAY_NAME: "Main",
+    };
+    expect(loadRuntimeConfig(env).platformBootstrap?.firstUser).toEqual({
+      enabled: true,
+      organizationId: "00000000-0000-4000-8000-000000000017",
+      organizationSlug: "foodiebro",
+      organizationDisplayName: "Foodiebro",
+      workspaceSlug: "main",
+      workspaceDisplayName: "Main",
+    });
+    expect(() => loadRuntimeConfig({ ...env, PLANLOOP_FIRST_USER_BOOTSTRAP_ORGANIZATION_ID: "00000000-0000-4000-8000-000000000099" })).toThrowError("must match the provider reconciliation organization");
+  });
+
   it("loads the internal-beta recovery header path only outside production", () => {
     const config = loadRuntimeConfig({
       NODE_ENV: "development",

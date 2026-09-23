@@ -24,6 +24,7 @@ export * from "./freshSessionWorkContextDiscoveryService.js";
 export * from "./materialAuthorizationService.js";
 export * from "./pluginHumanBearerExchangeService.js";
 export * from "./firstPartyHumanAuthService.js";
+export * from "./firstUserBootstrapService.js";
 export * from "./nativeHumanAuthService.js";
 export * from "./nativeAccountActivationService.js";
 export * from "./nativeAccountActivationCommand.js";
