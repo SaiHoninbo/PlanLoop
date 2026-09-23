@@ -40,6 +40,7 @@ import { PrismaPasswordCredentialStore } from "./stores/prismaPasswordCredential
 import { CloudflareEmailVerificationDelivery } from "./cloudflareEmailVerificationDelivery.js";
 import { createFreshSessionDiscoveryResolvers } from "./freshSessionWorkContextDiscoveryService.js";
 import { PrismaDeploymentCustodyStore } from "./deploymentCustodyService.js";
+import { PrismaNativeIdentityStateReader, type NativeIdentityStateReader } from "./nativeIdentityStateService.js";
 
 /**
  * Resolve the port supplied by the deployment runtime.
@@ -76,6 +77,8 @@ export interface ProductionServerOptions {
   nativeHumanAuth?: NativeHumanAuthRuntime;
   /** Optional bounded Gate-1 activation runtime supplied by a controlled test/runtime owner. */
   nativeAccountActivation?: NativeAccountActivationRuntime;
+  /** Optional fixed-scope native identity readback for controlled runtimes. */
+  nativeIdentityState?: NativeIdentityStateReader;
 }
 
 export interface ManagedTransportProductionWiring {
@@ -219,6 +222,10 @@ export async function createProductionServer(
     ?? (config.providerBindingReconciliation
       ? { config: config.providerBindingReconciliation, persistence: new PrismaNativeAccountActivationStore(prisma) }
       : undefined);
+  const nativeIdentityState: NativeIdentityStateReader | undefined = options.nativeIdentityState
+    ?? (config.providerBindingReconciliation
+      ? new PrismaNativeIdentityStateReader(prisma, config.providerBindingReconciliation)
+      : undefined);
   const bootstrapOauth: BootstrapOauthRuntime | undefined = config.bootstrapOauth && platformBootstrap ? { config: config.bootstrapOauth, prisma, platformBootstrap } : undefined;
   // Runtime configuration describes the public transport contract while the
   // executable entrypoint owns construction of the provider and durable
@@ -293,6 +300,7 @@ export async function createProductionServer(
     materialAuthorizationPrisma: prisma,
     projectsPrisma: prisma,
     deploymentCustody,
+    nativeIdentityState,
     repoLocalAuthorityPrisma: prisma,
     authoritySnapshotStore: new PrismaAuthoritySnapshotStore(prisma),
     desktopConcurrencyStore: new PrismaDesktopConcurrencyStore(prisma),
@@ -324,6 +332,7 @@ export async function createProductionServer(
     subjectHashProduction,
     managedTransportBootstrap,
     nativeAccountActivation,
+    nativeIdentityState,
     providerBindingReconciliation,
     providerBindingReconciliationOperator,
     deploymentCustody,

@@ -62,6 +62,7 @@ import {
 } from "./nativeHumanAuthService.js";
 import { createOrReplacePlanLoopPasswordCredential } from "./passwordAuthService.js";
 import { readDeploymentCustody, type DeploymentCustodyStore } from "./deploymentCustodyService.js";
+import type { NativeIdentityStateReader } from "./nativeIdentityStateService.js";
 
 const uuid = z.string().uuid();
 const enrollmentSchema = z.object({
@@ -518,6 +519,8 @@ export interface CloudAppDependencies {
   projectsPrisma?: PrismaClient;
   /** Read-only deployment provenance projection; writes stay in deployment-owned integration code. */
   deploymentCustody?: DeploymentCustodyStore;
+  /** Fixed-scope, redacted native identity readback behind the existing operator trust root. */
+  nativeIdentityState?: NativeIdentityStateReader;
   authoritySnapshotStore?: AuthoritySnapshotStore;
   desktopConcurrencyStore?: DesktopConcurrencyStore;
   repoLocalAuthorityPrisma?: PrismaClient;
@@ -924,6 +927,21 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       } catch (error) {
         const domain = asCloudError(error, "PROVIDER_RECONCILIATION_REJECTED", 403);
         return reply.code(domain.httpStatus).send({ error: domain.code });
+      }
+    });
+  }
+
+  if (dependencies.nativeIdentityState && dependencies.providerBindingReconciliationOperator) {
+    app.get("/v1/operator/native-identity/state", async (request, reply) => {
+      try {
+        // Reuse the configured operator trust-root verifier. The route has no
+        // email/query selector and the reader returns only redacted state.
+        await dependencies.providerBindingReconciliationOperator!(request);
+        reply.header("cache-control", "no-store");
+        return reply.send(await dependencies.nativeIdentityState!.read());
+      } catch (error) {
+        const domain = asCloudError(error, "NATIVE_IDENTITY_STATE_READBACK_REJECTED", 403);
+        return reply.header("cache-control", "no-store").code(domain.httpStatus).send({ error: domain.code });
       }
     });
   }

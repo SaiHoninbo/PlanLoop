@@ -27,6 +27,7 @@ export * from "./firstPartyHumanAuthService.js";
 export * from "./nativeHumanAuthService.js";
 export * from "./nativeAccountActivationService.js";
 export * from "./nativeAccountActivationCommand.js";
+export * from "./nativeIdentityStateService.js";
 export * from "./passwordAuthService.js";
 export * from "./cloudflareEmailVerificationDelivery.js";
 export * from "./stores/prismaNativeHumanAuthStore.js";
