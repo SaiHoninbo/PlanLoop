@@ -39,6 +39,7 @@ import type { NativeAccountActivationRuntime } from "./nativeAccountActivationSe
 import { PrismaPasswordCredentialStore } from "./stores/prismaPasswordCredentialStore.js";
 import { CloudflareEmailVerificationDelivery } from "./cloudflareEmailVerificationDelivery.js";
 import { createFreshSessionDiscoveryResolvers } from "./freshSessionWorkContextDiscoveryService.js";
+import { PrismaDeploymentCustodyStore } from "./deploymentCustodyService.js";
 
 /**
  * Resolve the port supplied by the deployment runtime.
@@ -287,6 +288,7 @@ export async function createProductionServer(
     engineeringIntentPrisma: prisma,
     materialAuthorizationPrisma: prisma,
     projectsPrisma: prisma,
+    deploymentCustody: new PrismaDeploymentCustodyStore(prisma),
     repoLocalAuthorityPrisma: prisma,
     authoritySnapshotStore: new PrismaAuthoritySnapshotStore(prisma),
     desktopConcurrencyStore: new PrismaDesktopConcurrencyStore(prisma),

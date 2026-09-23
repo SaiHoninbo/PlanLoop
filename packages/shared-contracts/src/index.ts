@@ -33,3 +33,4 @@ export * from "./formalRuntimeClassification.js";
 export * from "./capabilityPolicy.js";
 export * from "./capabilityOperation.js";
 export * from "./planloopGovernanceBinding.js";
+export * from "./deploymentCustody.js";

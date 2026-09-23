@@ -61,6 +61,7 @@ import {
   type NativeHumanTokenRequest,
 } from "./nativeHumanAuthService.js";
 import { createOrReplacePlanLoopPasswordCredential } from "./passwordAuthService.js";
+import { readDeploymentCustody, type DeploymentCustodyStore } from "./deploymentCustodyService.js";
 
 const uuid = z.string().uuid();
 const enrollmentSchema = z.object({
@@ -248,6 +249,10 @@ const goalTerminalizationSchema = z.object({ workspaceId: uuid, sessionId: uuid,
 const goalSuccessorSchema = z.object({ workspaceId: uuid, predecessorProviderGoalId: z.string().trim().min(1), predecessorProviderThreadId: z.string().trim().min(1), successorProviderGoalId: z.string().trim().min(1), successorProviderThreadId: z.string().trim().min(1), successorProviderState: z.literal("ACTIVE"), goalGitCustodyId: uuid.optional(), goalGitCustodyRevision: z.number().int().positive().optional(), goalGitCustodyIdentityDigest: z.string().regex(/^[a-f0-9]{64}$/i).optional(), reason: z.string().trim().min(1), idempotencyKey: z.string().trim().min(1) }).strict();
 const goalGitCustodyRevisionSchema = z.object({ organizationId: uuid, workspaceId: uuid, idempotencyKey: z.string().trim().min(1).max(256), evaluation: z.unknown(), writerLeaseAuditEventId: uuid.nullable().optional(), expectedCurrentRevision: z.number().int().min(0).optional() }).strict();
 const goalGitCustodyReadbackQuerySchema = z.object({ workspaceId: uuid, custodyId: uuid.optional(), revision: z.number().int().positive().optional() }).strict();
+const deploymentCustodyReadbackQuerySchema = z.object({
+  deploymentId: z.string().trim().min(1).max(256).optional(),
+  sourceCommit: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i).optional(),
+}).strict();
 const engineeringIntentIdSchema = z.string().trim().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u);
 const engineeringIntentCreateSchema = z.object({ organizationId: uuid, workspaceId: uuid, payload: z.unknown(), payloadDigest: z.string().regex(/^[a-f0-9]{64}$/i) }).strict();
 const engineeringProposalDecisionSchema = z.object({
@@ -511,6 +516,8 @@ export interface CloudAppDependencies {
   engineeringIntentPrisma?: PrismaClient;
   materialAuthorizationPrisma?: PrismaClient;
   projectsPrisma?: PrismaClient;
+  /** Read-only deployment provenance projection; writes stay in deployment-owned integration code. */
+  deploymentCustody?: DeploymentCustodyStore;
   authoritySnapshotStore?: AuthoritySnapshotStore;
   desktopConcurrencyStore?: DesktopConcurrencyStore;
   repoLocalAuthorityPrisma?: PrismaClient;
@@ -2250,6 +2257,29 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       return reply.send(await readGoalGitCustody(dependencies.goalBindingPrisma, { organizationId: identity.organizationId, workspaceId: query.workspaceId, goalId: params.goalId, custodyId: query.custodyId, revision: query.revision }));
     } catch (error) {
       const domain = asCloudError(error, "GOAL_GIT_CUSTODY_READ_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  // Deployment custody is an evidence readback only.  The deployment/runtime
+  // owner records provenance through the durable service seam; this public
+  // boundary never accepts a custody write or infers missing build/runtime
+  // identities from a source commit.
+  app.get("/v1/runtime/deployment-custody", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.deploymentCustody) throw new CloudDomainError("RUNTIME_NOT_READY", "deployment custody persistence is not configured", 503);
+      const query = deploymentCustodyReadbackQuerySchema.parse(request.query);
+      const identity = await validateHumanBearer(request, dependencies);
+      const result = await readDeploymentCustody(dependencies.deploymentCustody, {
+        organizationId: identity.organizationId,
+        deploymentId: query.deploymentId,
+        sourceCommit: query.sourceCommit,
+      });
+      if (!result) throw new CloudDomainError("DEPLOYMENT_CUSTODY_NOT_FOUND", "deployment custody evidence was not found", 404);
+      return reply.send(result);
+    } catch (error) {
+      const domain = asCloudError(error, "DEPLOYMENT_CUSTODY_READ_REJECTED", 400);
       return reply.code(domain.httpStatus).send({ error: domain.code });
     }
   });
