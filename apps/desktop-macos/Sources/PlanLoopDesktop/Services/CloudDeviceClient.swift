@@ -29,6 +29,66 @@ struct OAuthProviderDiscoveryResponse {
     let providers: [OAuthProviderMetadata]
 }
 
+/// The existing operator-only platform bootstrap request contract.  The
+/// operator secret is intentionally not part of this value; it is injected
+/// only inside `CloudDeviceClient.admitPlatformBootstrap` from non-disclosing
+/// custody immediately before the request is sent.
+struct PlatformBootstrapRequest: Encodable, Equatable, Sendable {
+    let operationId: String
+    let organizationSlug: String
+    let organizationDisplayName: String
+    let workspaceSlug: String
+    let workspaceDisplayName: String
+}
+
+struct PlatformBootstrapReadback: Decodable, Equatable, Sendable {
+    let created: Bool
+    let guardId: String
+    let operationId: String
+    let organizationId: String
+    let workspaceId: String
+    let providerId: String
+    let userId: String
+    let membershipId: String
+    let requestDigest: String
+    let resultDigest: String
+    let auditDigest: String
+    let status: String
+    let createdAt: String
+    let consumedAt: String
+
+    private enum CodingKeys: String, CodingKey, CaseIterable {
+        case created, guardId, operationId, organizationId, workspaceId, providerId, userId,
+             membershipId, requestDigest, resultDigest, auditDigest, status, createdAt, consumedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        try rejectUnknownDiscoveryKeys(decoder, allowed: Set(CodingKeys.allCases.map(\.rawValue)))
+        let value = try decoder.container(keyedBy: CodingKeys.self)
+        created = try value.decode(Bool.self, forKey: .created)
+        guardId = try value.decode(String.self, forKey: .guardId)
+        operationId = try value.decode(String.self, forKey: .operationId)
+        organizationId = try value.decode(String.self, forKey: .organizationId)
+        workspaceId = try value.decode(String.self, forKey: .workspaceId)
+        providerId = try value.decode(String.self, forKey: .providerId)
+        userId = try value.decode(String.self, forKey: .userId)
+        membershipId = try value.decode(String.self, forKey: .membershipId)
+        requestDigest = try value.decode(String.self, forKey: .requestDigest)
+        resultDigest = try value.decode(String.self, forKey: .resultDigest)
+        auditDigest = try value.decode(String.self, forKey: .auditDigest)
+        status = try value.decode(String.self, forKey: .status)
+        createdAt = try value.decode(String.self, forKey: .createdAt)
+        consumedAt = try value.decode(String.self, forKey: .consumedAt)
+        guard status == "CONSUMED",
+              [guardId, operationId, organizationId, workspaceId, providerId, userId, membershipId].allSatisfy({ UUID(uuidString: $0) != nil }),
+              [requestDigest, resultDigest, auditDigest].allSatisfy({ $0.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil }),
+              !createdAt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !consumedAt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "invalid platform bootstrap readback"))
+        }
+    }
+}
+
 private struct OAuthProviderDiscoveryWireResponse: Decodable {
     let organizationId: String
     let organizationSlug: String
@@ -646,6 +706,7 @@ private enum CloudRequestOperation {
     case repositoryBinding
     case providerGoalAdoption
     case genesisAdmission
+    case platformBootstrap
     case engineeringWorkStatus
     case freshSessionWorkContextDiscovery
 
@@ -665,6 +726,7 @@ private enum CloudRequestOperation {
         case .repositoryBinding: return "repositoryBinding"
         case .providerGoalAdoption: return "providerGoalAdoption"
         case .genesisAdmission: return "genesisAdmission"
+        case .platformBootstrap: return "platformBootstrap"
         case .engineeringWorkStatus: return "engineeringWorkStatus"
         case .freshSessionWorkContextDiscovery: return "freshSessionWorkContextDiscovery"
         }
@@ -685,6 +747,7 @@ private enum CloudRequestOperation {
         case .repositoryBinding: return "/v1/repositories/bind"
         case .providerGoalAdoption: return "/v1/provider-goals/adoption"
         case .genesisAdmission: return "/v1/genesis"
+        case .platformBootstrap: return "/v1/operator/platform-authority-bootstrap"
         case .engineeringWorkStatus: return "/v1/engineering-work-status"
         case .freshSessionWorkContextDiscovery: return "/v1/fresh-session-work-context"
         }
@@ -806,6 +869,50 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, @unchecked Se
             pkceMethod: "S256",
             redirectUri: Self.desktopOAuthRedirectURI,
         )
+    }
+
+    /// Sends the existing operator-only bootstrap request while keeping the
+    /// operator key inside its custody closure.  The key is never persisted by
+    /// this client, included in a trace event, or returned to the caller.
+    func admitPlatformBootstrap<Custody: PlatformBootstrapOperatorSecretCustody>(
+        accessToken: String,
+        request input: PlatformBootstrapRequest,
+        custody: Custody,
+    ) async throws -> PlatformBootstrapReadback {
+        guard !accessToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        guard input.operationId == custody.scope.operationId else {
+            throw PlatformBootstrapOperatorSecretError.invalidScope
+        }
+        guard Self.isApprovedPlatformBootstrapOrigin(baseURL) else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        let body = try JSONEncoder().encode(input)
+        return try await custody.withSecret { [self] operatorKey in
+            var request = URLRequest(url: baseURL.appendingPathComponent("v1/operator/platform-authority-bootstrap"))
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+            request.setValue(operatorKey, forHTTPHeaderField: "x-planloop-operator-key")
+            request.httpBody = body
+            let readback: PlatformBootstrapReadback = try await execute(request, operation: .platformBootstrap)
+            guard readback.operationId == input.operationId else {
+                throw CloudDeviceClientError.invalidResponse
+            }
+            return readback
+        }
+    }
+
+    private static func isApprovedPlatformBootstrapOrigin(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https",
+              url.host?.lowercased() == PlatformBootstrapOperatorSecretScope.productionCloudHost,
+              url.user == nil,
+              url.password == nil,
+              url.port == nil || url.port == 443 else {
+            return false
+        }
+        return true
     }
 
     func requestEnrollmentChallenge(

@@ -103,6 +103,13 @@ final class SystemKeychainSecurityAPI: KeychainSecurityAPI, @unchecked Sendable 
     ) -> OSStatus {
         var query = keyQuery(service: service, account: account)
         query[kSecValueData as String] = data
+        if service == PlatformBootstrapOperatorSecretScope.keychainService {
+            // The operator key is only usable while this device is unlocked;
+            // it is not synchronizable and is never placed in a shared access
+            // group.  Existing OAuth/device/tunnel namespaces keep their
+            // established semantics.
+            query[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        }
         addAuthenticationContext(authenticationContext, to: &query)
         return SecItemAdd(query as CFDictionary, nil)
     }

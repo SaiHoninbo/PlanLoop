@@ -1,4 +1,5 @@
 import AppKit
+import Foundation
 import SwiftUI
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -21,7 +22,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
-@main
 struct PlanLoopDesktopApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var store: DesktopStore
@@ -51,6 +51,30 @@ struct PlanLoopDesktopApp: App {
 
         MenuBarExtra("PlanLoop", systemImage: "lock.shield") {
             MenuBarView(store: store)
+        }
+    }
+}
+
+/// Keeps the bounded operator command outside the normal SwiftUI lifecycle.
+/// The operator action therefore does not create a window, start the normal
+/// Desktop auth flow, or run any runtime side effects before status/create.
+@main
+struct PlanLoopDesktopLauncher {
+    static func main() {
+        do {
+            if let action = try PlatformBootstrapOperatorInvocation.action(arguments: CommandLine.arguments) {
+                let operation = try PlatformBootstrapOperatorOperation()
+                let custody = KeychainPlatformBootstrapOperatorSecretCustody(scope: operation.scope)
+                let evidence = try PlatformBootstrapOperatorInvocation.execute(action, custody: custody)
+                FileHandle.standardOutput.write(evidence)
+                FileHandle.standardOutput.write(Data([0x0A]))
+                return
+            }
+            PlanLoopDesktopApp.main()
+        } catch {
+            let message = "PlanLoop operator invocation rejected: \(error.localizedDescription)\n"
+            FileHandle.standardError.write(Data(message.utf8))
+            exit(1)
         }
     }
 }
