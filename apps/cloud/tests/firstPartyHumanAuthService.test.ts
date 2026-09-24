@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { SignJWT } from "jose";
 import { describe, expect, it, vi } from "vitest";
 import {
+  completeFirstPartyHumanClaimPreflight,
   completeFirstPartyHumanToken,
   startFirstPartyHumanAuthorization,
   validatePlanLoopHumanBearer,
@@ -111,6 +112,58 @@ describe("first-party human auth boundary", () => {
       organizationId: service.config.organizationId,
       providerBindingId: upstream.id,
     }));
+  });
+
+  it("supports a read-only claim preflight before a PlanLoop User exists", async () => {
+    const externalToken = await new SignJWT({ typ: "user" })
+      .setProtectedHeader({ alg: "HS256" })
+      .setIssuer(upstream.normalizedIssuer)
+      .setAudience(upstream.canonicalAudience)
+      .setSubject("fresh-provider-subject")
+      .setIssuedAt(1_699_999_900)
+      .setExpirationTime(1_700_000_600)
+      .sign(upstreamSecret);
+    const service = runtime(async () => new Response(JSON.stringify({ access_token: externalToken }), { status: 200 }));
+    const preflight = vi.fn().mockResolvedValue({
+      schemaVersion: 1,
+      scope: "FIRST_USER_MEMBERSHIP_CLAIM_PREFLIGHT",
+      target: { organizationId: service.config.organizationId, workspaceId: "workspace", membershipId: "membership", legacyUserId: "legacy", repositoryId: "repository" },
+      targetGraphPreconditions: "PASS",
+      providerBinding: "PASS",
+      membershipPrecondition: "PASS",
+      repositoryPrecondition: "PASS",
+      legacyUserPrecondition: "PASS",
+      currentIdentityConflict: "NO",
+      claimAlreadyCompleted: "NO",
+      claimPreflightResult: "ELIGIBLE",
+      reasonCodes: [],
+      writesPerformed: 0,
+    });
+    service.claimPreflight = { config: { enabled: true, operationId: "00000000-0000-4000-8000-000000000099", organizationId: service.config.organizationId, workspaceId: "00000000-0000-4000-8000-000000000098", membershipId: "00000000-0000-4000-8000-000000000097", legacyUserId: "00000000-0000-4000-8000-000000000096", repositoryId: "00000000-0000-4000-8000-000000000095" }, read: preflight };
+    const verifier = "verifier-0123456789abcdefghijklmnopqrstuvwxyz";
+    const challenge = createHash("sha256").update(verifier, "ascii").digest("base64url");
+    const started = await startFirstPartyHumanAuthorization(service, {
+      responseType: "code",
+      clientId: "planloop-desktop",
+      redirectUri: "com.planloop.desktop://oauth/callback",
+      scope: "openid",
+      state: "desktop-preflight-state",
+      codeChallenge: challenge,
+      codeChallengeMethod: "S256",
+    });
+
+    const result = await completeFirstPartyHumanClaimPreflight(service, {
+      grantType: "authorization_code",
+      clientId: "planloop-desktop",
+      code: "one-time-upstream-code",
+      redirectUri: "com.planloop.desktop://oauth/callback",
+      codeVerifier: verifier,
+      state: started.state,
+    });
+
+    expect(result.claimPreflightResult).toBe("ELIGIBLE");
+    expect(preflight).toHaveBeenCalledOnce();
+    expect(preflight).toHaveBeenCalledWith(expect.objectContaining({ subject: "fresh-provider-subject", organizationId: service.config.organizationId }));
   });
 
   it("fails closed when the PKCE transaction is altered", async () => {

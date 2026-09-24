@@ -33,6 +33,7 @@ import { PrismaSubjectHashRehashActorAuthority, PrismaSubjectHashRehashClaimAuth
 import { PrismaWriterLeaseCustodyStore } from "./writerLeaseRecoveryService.js";
 import type { FirstPartyHumanAuthRuntime } from "./firstPartyHumanAuthService.js";
 import { createFirstUserBootstrapCoordinator } from "./firstUserBootstrapService.js";
+import { createFirstUserClaimPreflightRuntime, type FirstUserClaimPreflightRuntime } from "./firstUserClaimPreflightService.js";
 import type { NativeHumanAuthRuntime } from "./nativeHumanAuthService.js";
 import { PrismaNativeHumanAuthIdentityStore, PrismaNativeHumanAuthStore } from "./stores/prismaNativeHumanAuthStore.js";
 import { PrismaNativeAccountActivationStore } from "./stores/prismaNativeAccountActivationStore.js";
@@ -221,6 +222,12 @@ export async function createProductionServer(
       claimExistingMembership: membershipStore.claimExistingMembershipForFirstUser.bind(membershipStore),
     })
     : undefined;
+  const firstUserClaimPreflight: FirstUserClaimPreflightRuntime | undefined = platformBootstrap?.config.firstUser?.claim
+    ? createFirstUserClaimPreflightRuntime({
+      config: platformBootstrap.config.firstUser.claim,
+      read: membershipStore.readFirstUserMembershipClaimPreflight.bind(membershipStore),
+    })
+    : undefined;
   const firstUserEligibility: FirstUserEligibilityReader | undefined = platformBootstrap?.config.firstUser
     ? createFirstUserEligibilityReader({
       prisma,
@@ -235,6 +242,7 @@ export async function createProductionServer(
       upstreamStore: configuredProviderReconciliationOperatorStore!,
       upstreamValidation: { fetchImpl: fetch },
       ...(firstUserBootstrap ? { firstUserBootstrap } : {}),
+      ...(firstUserClaimPreflight ? { claimPreflight: firstUserClaimPreflight } : {}),
     }
     : undefined;
   const nativeHumanAuth: NativeHumanAuthRuntime | undefined = options.nativeHumanAuth
@@ -325,6 +333,7 @@ export async function createProductionServer(
     deploymentCustody,
     nativeIdentityState,
     firstUserEligibility,
+    firstUserClaimPreflight,
     repoLocalAuthorityPrisma: prisma,
     authoritySnapshotStore: new PrismaAuthoritySnapshotStore(prisma),
     desktopConcurrencyStore: new PrismaDesktopConcurrencyStore(prisma),

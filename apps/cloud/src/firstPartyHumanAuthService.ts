@@ -10,6 +10,7 @@ import {
 } from "./providerBinding.js";
 import { DESKTOP_PROVIDER_REDIRECT_URI, type ProviderBindingReconciliationProviderMetadata } from "./providerBindingReconciliationService.js";
 import type { FirstUserBootstrapCoordinator } from "./firstUserBootstrapService.js";
+import type { FirstUserClaimPreflightRuntime } from "./firstUserClaimPreflightService.js";
 
 /** Public OAuth client contract used by Desktop.  Upstream provider metadata
  * never crosses this boundary. */
@@ -36,6 +37,8 @@ export interface FirstPartyHumanAuthRuntime {
   upstreamValidation?: ValidateCloudHumanAccessTokenOptions;
   /** Optional first-run graph materialization over the existing platform writer. */
   firstUserBootstrap?: FirstUserBootstrapCoordinator;
+  /** Read-only claim preflight over a freshly validated upstream identity. */
+  claimPreflight?: FirstUserClaimPreflightRuntime;
   now?: () => number;
 }
 
@@ -291,10 +294,10 @@ async function exchangeUpstreamCode(runtime: FirstPartyHumanAuthRuntime, transac
   }
 }
 
-export async function completeFirstPartyHumanToken(
+async function completeFirstPartyHumanIdentity(
   runtime: FirstPartyHumanAuthRuntime,
   request: HumanTokenRequest,
-): Promise<HumanTokenResponse> {
+): Promise<ValidatedCloudIdentity> {
   assertEnabled(runtime);
   assertConfiguredUpstream(runtime);
   assertTokenRequest(request);
@@ -304,6 +307,30 @@ export async function completeFirstPartyHumanToken(
     throw new CloudDomainError("HUMAN_AUTH_STATE_INVALID", "first-party OAuth state no longer matches server authority", 401);
   }
   const identity = await exchangeUpstreamCode(runtime, transaction, request);
+  return identity;
+}
+
+/**
+ * Read-only first-user claim preflight.  The upstream provider identity is
+ * freshly validated inside the existing first-party OAuth exchange; no
+ * PlanLoop User, Membership, or claim transaction is created here.
+ */
+export async function completeFirstPartyHumanClaimPreflight(
+  runtime: FirstPartyHumanAuthRuntime,
+  request: HumanTokenRequest,
+): Promise<Awaited<ReturnType<NonNullable<FirstPartyHumanAuthRuntime["claimPreflight"]>["read"]>>> {
+  const identity = await completeFirstPartyHumanIdentity(runtime, request);
+  if (!runtime.claimPreflight) {
+    throw new CloudDomainError("FIRST_USER_CLAIM_PREFLIGHT_UNAVAILABLE", "first-user claim preflight is not configured", 404);
+  }
+  return runtime.claimPreflight.read(identity);
+}
+
+export async function completeFirstPartyHumanToken(
+  runtime: FirstPartyHumanAuthRuntime,
+  request: HumanTokenRequest,
+): Promise<HumanTokenResponse> {
+  const identity = await completeFirstPartyHumanIdentity(runtime, request);
   // A validated first-party identity may enter the explicitly configured
   // first-user path.  The coordinator is read-first and fail-closed; when it
   // is absent the existing broker remains unchanged.

@@ -36,6 +36,37 @@ export interface FirstUserMembershipClaimRequest {
   repositoryId: string;
 }
 
+export type FirstUserClaimPreflightState = "PASS" | "FAIL" | "NOT_PROVEN";
+export type FirstUserClaimPreflightFlag = "YES" | "NO" | "NOT_PROVEN";
+
+/**
+ * Redacted, write-free projection of the exact preservation-first claim
+ * predicates.  The target ids are server-configured operation values; no
+ * provider subject, subject hash, email, token, or secret crosses this
+ * boundary.
+ */
+export interface FirstUserMembershipClaimPreflight {
+  schemaVersion: 1;
+  scope: "FIRST_USER_MEMBERSHIP_CLAIM_PREFLIGHT";
+  target: {
+    organizationId: string;
+    workspaceId: string;
+    membershipId: string;
+    legacyUserId: string;
+    repositoryId: string;
+  };
+  targetGraphPreconditions: FirstUserClaimPreflightState;
+  providerBinding: FirstUserClaimPreflightState;
+  membershipPrecondition: FirstUserClaimPreflightState;
+  repositoryPrecondition: FirstUserClaimPreflightState;
+  legacyUserPrecondition: FirstUserClaimPreflightState;
+  currentIdentityConflict: FirstUserClaimPreflightFlag;
+  claimAlreadyCompleted: FirstUserClaimPreflightFlag;
+  claimPreflightResult: "ELIGIBLE" | "CONFLICT" | "INELIGIBLE" | "NOT_PROVEN";
+  reasonCodes: readonly string[];
+  writesPerformed: 0;
+}
+
 export interface SubjectHashRehashResult {
   status: "NO_MATCH" | "NEW_ONLY" | "SAME_USER_DUAL_MATCH" | "OLD_ONLY_REHASHED";
   userId?: string;
@@ -103,6 +134,21 @@ function isDigest(value: string): boolean {
 
 function isUuid(value: unknown): value is string {
   return typeof value === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu.test(value);
+}
+
+interface FirstUserClaimPreconditionSnapshot {
+  inputValid: boolean;
+  subjectHash: string | null;
+  targetGraphPreconditions: FirstUserClaimPreflightState;
+  providerBinding: FirstUserClaimPreflightState;
+  membershipPrecondition: FirstUserClaimPreflightState;
+  repositoryPrecondition: FirstUserClaimPreflightState;
+  legacyUserPrecondition: FirstUserClaimPreflightState;
+  currentIdentityConflict: FirstUserClaimPreflightFlag;
+  claimAlreadyCompleted: FirstUserClaimPreflightFlag;
+  reasonCodes: string[];
+  targetMembership: { id: string; userId: string; workspaceId: string; role: string; status: string } | null;
+  existingUser: { id: string; active: boolean } | null;
 }
 
 /**
@@ -397,80 +443,209 @@ export class PrismaMembershipStore implements OwnerSubjectRebindPersistence, Own
    * checked in the same serializable transaction, and the repository
    * assignment is read as an invariant but never moved or rewritten.
    */
-  async claimExistingMembershipForFirstUser(
+  private async readFirstUserClaimPreconditions(
+    tx: any,
     identity: ValidatedCloudIdentity,
     request: FirstUserMembershipClaimRequest,
-  ): Promise<MembershipResolution | null> {
-    if (
-      identity.organizationId !== request.organizationId
-      || !identity.subject.trim()
-      || !isUuid(request.operationId)
-      || !isUuid(request.organizationId)
-      || !isUuid(request.workspaceId)
-      || !isUuid(request.membershipId)
-      || !isUuid(request.legacyUserId)
-      || !isUuid(request.repositoryId)
-    ) return null;
+  ): Promise<FirstUserClaimPreconditionSnapshot> {
+    const inputValid = identity.organizationId === request.organizationId
+      && Boolean(identity.subject?.trim())
+      && isUuid(identity.providerBindingId)
+      && isUuid(request.operationId)
+      && isUuid(request.organizationId)
+      && isUuid(request.workspaceId)
+      && isUuid(request.membershipId)
+      && isUuid(request.legacyUserId)
+      && isUuid(request.repositoryId);
+    if (!inputValid) {
+      return {
+        inputValid: false,
+        subjectHash: null,
+        targetGraphPreconditions: "FAIL",
+        providerBinding: "FAIL",
+        membershipPrecondition: "FAIL",
+        repositoryPrecondition: "FAIL",
+        legacyUserPrecondition: "FAIL",
+        currentIdentityConflict: "NOT_PROVEN",
+        claimAlreadyCompleted: "NOT_PROVEN",
+        reasonCodes: ["CLAIM_INPUT_INVALID"],
+        targetMembership: null,
+        existingUser: null,
+      };
+    }
 
     const subjectHash = deriveSubjectHash(
       identity.subjectHashIssuer ?? identity.normalizedIssuer,
       identity.subjectHashSubject ?? identity.subject,
       this.subjectHashSecret,
     );
+    const [workspace, provider, targetMembership, repository, assignment, existingUser, legacyUser] = await Promise.all([
+      tx.workspace.findUnique({
+        where: { id: request.workspaceId },
+        select: { id: true, organizationId: true, active: true, organization: { select: { active: true } } },
+      }),
+      tx.organizationIdentityProvider.findUnique({
+        where: { id: identity.providerBindingId },
+        select: { id: true, organizationId: true, normalizedIssuer: true, enabled: true },
+      }),
+      tx.membership.findUnique({
+        where: { id_workspaceId: { id: request.membershipId, workspaceId: request.workspaceId } },
+        select: { id: true, userId: true, workspaceId: true, role: true, status: true },
+      }),
+      tx.logicalRepository.findUnique({
+        where: { id: request.repositoryId },
+        select: { id: true, organizationId: true, workspaceId: true, status: true },
+      }),
+      tx.membershipRepositoryAssignment.findUnique({
+        where: { membershipId_repositoryId: { membershipId: request.membershipId, repositoryId: request.repositoryId } },
+        select: { organizationId: true, workspaceId: true, membershipId: true, repositoryId: true },
+      }),
+      tx.user.findUnique({ where: { subjectHash }, select: { id: true, active: true } }),
+      tx.user.findUnique({ where: { id: request.legacyUserId }, select: { id: true, active: true } }),
+    ]);
+    const otherActiveMemberships = legacyUser
+      ? await tx.membership.count({
+        where: { userId: request.legacyUserId, status: MembershipStatus.ACTIVE, id: { not: request.membershipId } },
+      })
+      : null;
 
+    const targetGraphPreconditions: FirstUserClaimPreflightState = workspace
+      && workspace.active
+      && workspace.organization.active
+      && workspace.organizationId === request.organizationId
+      ? "PASS"
+      : "FAIL";
+    const providerBinding: FirstUserClaimPreflightState = provider
+      && provider.enabled
+      && provider.organizationId === request.organizationId
+      && provider.normalizedIssuer === identity.normalizedIssuer
+      ? "PASS"
+      : "FAIL";
+    const membershipPrecondition: FirstUserClaimPreflightState = targetMembership
+      && targetMembership.id === request.membershipId
+      && targetMembership.workspaceId === request.workspaceId
+      && targetMembership.role === "workspace_owner"
+      && targetMembership.status === MembershipStatus.ACTIVE
+      && targetMembership.userId === request.legacyUserId
+      ? "PASS"
+      : "FAIL";
+    const repositoryPrecondition: FirstUserClaimPreflightState = repository
+      && repository.id === request.repositoryId
+      && repository.organizationId === request.organizationId
+      && repository.workspaceId === request.workspaceId
+      && repository.status === "ACTIVE"
+      && assignment
+      && assignment.organizationId === request.organizationId
+      && assignment.workspaceId === request.workspaceId
+      && assignment.membershipId === request.membershipId
+      && assignment.repositoryId === request.repositoryId
+      ? "PASS"
+      : "FAIL";
+    const legacyUserPrecondition: FirstUserClaimPreflightState = legacyUser
+      && legacyUser.id === request.legacyUserId
+      && legacyUser.active
+      && membershipPrecondition === "PASS"
+      && otherActiveMemberships === 0
+      ? "PASS"
+      : "FAIL";
+    const claimAlreadyCompleted: FirstUserClaimPreflightFlag = existingUser
+      && existingUser.active
+      && targetMembership?.userId === existingUser.id
+      && targetMembership.role === "workspace_owner"
+      && targetMembership.status === MembershipStatus.ACTIVE
+      ? "YES"
+      : existingUser ? "NO" : "NO";
+    const currentIdentityConflict: FirstUserClaimPreflightFlag = existingUser
+      ? claimAlreadyCompleted === "YES" ? "NO" : "YES"
+      : "NO";
+    const reasonCodes: string[] = [];
+    if (targetGraphPreconditions !== "PASS") reasonCodes.push("TARGET_GRAPH_PRECONDITION_FAILED");
+    if (providerBinding !== "PASS") reasonCodes.push("PROVIDER_BINDING_PRECONDITION_FAILED");
+    if (membershipPrecondition !== "PASS") reasonCodes.push("MEMBERSHIP_PRECONDITION_FAILED");
+    if (repositoryPrecondition !== "PASS") reasonCodes.push("REPOSITORY_PRECONDITION_FAILED");
+    if (legacyUserPrecondition !== "PASS") reasonCodes.push("LEGACY_USER_PRECONDITION_FAILED");
+    if (currentIdentityConflict === "YES") reasonCodes.push("CURRENT_IDENTITY_SUBJECT_HASH_CONFLICT");
+    if (claimAlreadyCompleted === "YES") reasonCodes.push("CLAIM_ALREADY_COMPLETED");
+    return {
+      inputValid: true,
+      subjectHash,
+      targetGraphPreconditions,
+      providerBinding,
+      membershipPrecondition,
+      repositoryPrecondition,
+      legacyUserPrecondition,
+      currentIdentityConflict,
+      claimAlreadyCompleted,
+      reasonCodes,
+      targetMembership,
+      existingUser,
+    };
+  }
+
+  /**
+   * Read-only preservation-first claim preflight.  It uses the same exact
+   * predicates as the writer, but never creates a User, updates Membership,
+   * moves a Repository, or appends an AuditEvent.
+   */
+  async readFirstUserMembershipClaimPreflight(
+    identity: ValidatedCloudIdentity,
+    request: FirstUserMembershipClaimRequest,
+  ): Promise<FirstUserMembershipClaimPreflight> {
+    const snapshot = await this.prisma.$transaction((tx) => this.readFirstUserClaimPreconditions(tx, identity, request));
+    const allTargetPredicatesPass = [
+      snapshot.targetGraphPreconditions,
+      snapshot.providerBinding,
+      snapshot.membershipPrecondition,
+      snapshot.repositoryPrecondition,
+      snapshot.legacyUserPrecondition,
+    ].every((state) => state === "PASS");
+    const claimPreflightResult: FirstUserMembershipClaimPreflight["claimPreflightResult"] = snapshot.currentIdentityConflict === "YES"
+      ? "CONFLICT"
+      : snapshot.claimAlreadyCompleted === "YES"
+        ? "INELIGIBLE"
+        : allTargetPredicatesPass
+          ? "ELIGIBLE"
+          : "INELIGIBLE";
+    return {
+      schemaVersion: 1,
+      scope: "FIRST_USER_MEMBERSHIP_CLAIM_PREFLIGHT",
+      target: {
+        organizationId: request.organizationId,
+        workspaceId: request.workspaceId,
+        membershipId: request.membershipId,
+        legacyUserId: request.legacyUserId,
+        repositoryId: request.repositoryId,
+      },
+      targetGraphPreconditions: snapshot.targetGraphPreconditions,
+      providerBinding: snapshot.providerBinding,
+      membershipPrecondition: snapshot.membershipPrecondition,
+      repositoryPrecondition: snapshot.repositoryPrecondition,
+      legacyUserPrecondition: snapshot.legacyUserPrecondition,
+      currentIdentityConflict: snapshot.currentIdentityConflict,
+      claimAlreadyCompleted: snapshot.claimAlreadyCompleted,
+      claimPreflightResult,
+      reasonCodes: [...new Set(snapshot.reasonCodes)],
+      writesPerformed: 0,
+    };
+  }
+
+  async claimExistingMembershipForFirstUser(
+    identity: ValidatedCloudIdentity,
+    request: FirstUserMembershipClaimRequest,
+  ): Promise<MembershipResolution | null> {
     try {
       return await this.prisma.$transaction(async (tx) => {
-        const workspace = await tx.workspace.findUnique({
-          where: { id: request.workspaceId },
-          select: { id: true, organizationId: true, active: true, organization: { select: { active: true } } },
-        });
-        if (!workspace || !workspace.active || !workspace.organization.active || workspace.organizationId !== request.organizationId) return null;
-
-        const provider = await tx.organizationIdentityProvider.findUnique({
-          where: { id: identity.providerBindingId },
-          select: { id: true, organizationId: true, normalizedIssuer: true, enabled: true },
-        });
-        if (!provider || !provider.enabled || provider.organizationId !== request.organizationId || provider.normalizedIssuer !== identity.normalizedIssuer) return null;
-
-        const targetMembership = await tx.membership.findUnique({
-          where: { id_workspaceId: { id: request.membershipId, workspaceId: request.workspaceId } },
-          select: { id: true, userId: true, workspaceId: true, role: true, status: true },
-        });
-        if (!targetMembership || targetMembership.role !== "workspace_owner" || targetMembership.status !== MembershipStatus.ACTIVE) return null;
-
-        const repository = await tx.logicalRepository.findUnique({
-          where: { id: request.repositoryId },
-          select: { id: true, organizationId: true, workspaceId: true, status: true },
-        });
-        if (
-          !repository
-          || repository.organizationId !== request.organizationId
-          || repository.workspaceId !== request.workspaceId
-          || repository.status !== "ACTIVE"
-        ) return null;
-
-        const assignment = await tx.membershipRepositoryAssignment.findUnique({
-          where: { membershipId_repositoryId: { membershipId: request.membershipId, repositoryId: request.repositoryId } },
-          select: { organizationId: true, workspaceId: true, membershipId: true, repositoryId: true },
-        });
-        if (
-          !assignment
-          || assignment.organizationId !== request.organizationId
-          || assignment.workspaceId !== request.workspaceId
-          || assignment.membershipId !== request.membershipId
-          || assignment.repositoryId !== request.repositoryId
-        ) return null;
-
-        const existingUser = await tx.user.findUnique({ where: { subjectHash }, select: { id: true, active: true } });
+        const snapshot = await this.readFirstUserClaimPreconditions(tx, identity, request);
+        if (!snapshot.inputValid || snapshot.targetGraphPreconditions !== "PASS" || snapshot.providerBinding !== "PASS" || snapshot.membershipPrecondition !== "PASS" || snapshot.repositoryPrecondition !== "PASS" || snapshot.legacyUserPrecondition !== "PASS") return null;
+        const targetMembership = snapshot.targetMembership;
+        const existingUser = snapshot.existingUser;
+        const subjectHash = snapshot.subjectHash;
+        if (!targetMembership || !subjectHash) return null;
         if (existingUser) {
           // A retry after a committed claim is a safe no-op only when the
           // exact Membership already points at the same canonical User.
-          const bound = await tx.membership.findUnique({
-            where: { id_workspaceId: { id: request.membershipId, workspaceId: request.workspaceId } },
-            select: { id: true, userId: true, role: true, status: true },
-          });
-          if (existingUser.active && bound?.userId === existingUser.id && bound.role === "workspace_owner" && bound.status === MembershipStatus.ACTIVE) {
-            return { membershipActive: true, role: bound.role, membershipId: bound.id, userId: bound.userId };
+          if (existingUser.active && targetMembership.userId === existingUser.id && targetMembership.role === "workspace_owner" && targetMembership.status === MembershipStatus.ACTIVE) {
+            return { membershipActive: true, role: targetMembership.role, membershipId: targetMembership.id, userId: targetMembership.userId };
           }
           return null;
         }

@@ -44,7 +44,7 @@ import { resolveFreshSessionWorkContextDiscovery, type FreshSessionRepositoryRes
 import { consumeMaterialAuthorization, readMaterialAuthorization } from "./materialAuthorizationService.js";
 import { issueManagedTransportBootstrap, type ManagedTransportBootstrapRuntime } from "./managedTransportBootstrapService.js";
 import { assertApprovedPluginIssuer } from "./pluginHumanBearerExchangeService.js";
-import { completeFirstPartyHumanToken, startFirstPartyHumanAuthorization, validatePlanLoopHumanBearer, PLANLOOP_HUMAN_AUTH_CLIENT_ID, PLANLOOP_HUMAN_AUTH_REDIRECT_URI, type FirstPartyHumanAuthRuntime, type HumanAuthorizationRequest, type HumanTokenRequest } from "./firstPartyHumanAuthService.js";
+import { completeFirstPartyHumanClaimPreflight, completeFirstPartyHumanToken, startFirstPartyHumanAuthorization, validatePlanLoopHumanBearer, PLANLOOP_HUMAN_AUTH_CLIENT_ID, PLANLOOP_HUMAN_AUTH_REDIRECT_URI, type FirstPartyHumanAuthRuntime, type HumanAuthorizationRequest, type HumanTokenRequest } from "./firstPartyHumanAuthService.js";
 import {
   changeNativeHumanPassword,
   completeNativeHumanToken,
@@ -546,6 +546,8 @@ export interface CloudAppDependencies {
     request: { headers: { authorization?: unknown } },
   ) => Promise<ProviderBindingReconciliationOperatorIdentity>;
   platformBootstrap?: PlatformBootstrapRuntime;
+  /** Read-only claim preflight fed by a freshly validated first-party identity. */
+  firstUserClaimPreflight?: FirstPartyHumanAuthRuntime["claimPreflight"];
   bootstrapOauth?: BootstrapOauthRuntime;
   resolveMembership(identity: ValidatedCloudIdentity, workspaceId: string): Promise<{ membershipActive: boolean; role: string; membershipId?: string | null; userId?: string | null }>;
   recoverMembership?: (
@@ -725,6 +727,34 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
     } catch (error) {
       const domain = asCloudError(error, "HUMAN_AUTH_TOKEN_REJECTED", 400);
       return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  /**
+   * First-user preservation preflight. The OAuth code is exchanged and
+   * validated through the existing first-party provider boundary, then only
+   * the bounded claim projection is returned. This route deliberately does
+   * not issue a PlanLoop bearer and never invokes the claim writer.
+   */
+  app.post("/v1/auth/human/claim-preflight", async (request, reply) => {
+    try {
+      reply.header("cache-control", "no-store");
+      if (!dependencies.firstPartyHumanAuth || !dependencies.firstUserClaimPreflight) {
+        throw new CloudDomainError("FIRST_USER_CLAIM_PREFLIGHT_UNAVAILABLE", "first-user claim preflight is not configured", 404);
+      }
+      const parsed = humanTokenSchema.parse(parseOAuthForm(request.body));
+      const result = await completeFirstPartyHumanClaimPreflight(dependencies.firstPartyHumanAuth, {
+        grantType: parsed.grant_type,
+        clientId: parsed.client_id,
+        code: parsed.code,
+        redirectUri: parsed.redirect_uri,
+        codeVerifier: parsed.code_verifier,
+        state: parsed.state,
+      } satisfies HumanTokenRequest);
+      return reply.send(result);
+    } catch (error) {
+      const domain = asCloudError(error, "FIRST_USER_CLAIM_PREFLIGHT_REJECTED", 403);
+      return reply.header("cache-control", "no-store").code(domain.httpStatus).send({ error: domain.code });
     }
   });
 
