@@ -256,6 +256,56 @@ describe("native human auth HTTP seam", () => {
     }
   });
 
+  it("exposes a scoped first-party claim-preflight entrypoint without changing native authorize", async () => {
+    const native = runtime();
+    const app = buildCloudApp({
+      providerStore: new InMemoryProviderCandidateStore([]),
+      deviceStore: new InMemoryDeviceStore(),
+      nativeHumanAuth: native,
+      firstPartyHumanAuth: {
+        config: {
+          enabled: true,
+          issuer: "https://planloop-legacy.example",
+          audience: "planloop-desktop",
+          organizationId: "org-legacy-1",
+          organizationSlug: "foodiebro",
+          signingSecret: "legacy-signing-secret-with-at-least-256-bits",
+          ttlSeconds: 900,
+          upstream: {
+            id: "provider-legacy-1",
+            normalizedIssuer: "https://upstream.example",
+            canonicalAudience: "planloop-desktop",
+            jwksUri: "https://upstream.example/.well-known/jwks.json",
+            authorizationEndpoint: "https://upstream.example/authorize",
+            tokenEndpoint: "https://upstream.example/token",
+            oauthClientId: "upstream-client",
+            oauthScopes: ["openid"],
+          },
+        },
+        upstreamStore: new InMemoryProviderCandidateStore([]),
+      },
+      humanAuthMode: "NATIVE_ONLY",
+      resolveMembership: async () => ({ membershipActive: false, role: "none" }),
+    });
+    const verifier = "F".repeat(43);
+    const codeChallenge = createHash("sha256").update(verifier, "ascii").digest("base64url");
+    const query = `response_type=code&client_id=planloop-desktop&redirect_uri=${encodeURIComponent("com.planloop.desktop://oauth/callback")}&scope=openid&state=claim-preflight-state&code_challenge=${codeChallenge}&code_challenge_method=S256`;
+
+    try {
+      const firstParty = await app.inject({ method: "GET", url: `/v1/auth/human/claim-preflight/authorize?${query}` });
+      expect(firstParty.statusCode).toBe(302);
+      expect(new URL(firstParty.headers.location!).origin).toBe("https://upstream.example");
+      expect(new URL(firstParty.headers.location!).pathname).toBe("/authorize");
+
+      const nativeAuthorize = await app.inject({ method: "GET", url: `/v1/auth/human/authorize?${query}` });
+      expect(nativeAuthorize.statusCode).toBe(302);
+      expect(new URL(nativeAuthorize.headers.location!).origin).toBe(issuer);
+      expect(new URL(nativeAuthorize.headers.location!).pathname).toBe("/v1/auth/human/verify");
+    } finally {
+      await app.close();
+    }
+  });
+
   it("does not redirect for a wrong or expired browser OTP", async () => {
     const nowRef = { value: 1_700_000_000_000 };
     const native = runtime(nowRef);

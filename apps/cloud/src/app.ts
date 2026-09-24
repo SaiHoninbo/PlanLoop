@@ -694,6 +694,37 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
     }
   });
 
+  /**
+   * Explicit first-party entrypoint for the preservation-first claim
+   * preflight.  Native `/authorize` remains the normal production login
+   * surface; this scoped route only exposes the already-configured upstream
+   * broker needed to validate a first-time claimant before any PlanLoop
+   * bearer or identity mutation exists.
+   */
+  app.get("/v1/auth/human/claim-preflight/authorize", async (request, reply) => {
+    try {
+      reply.header("cache-control", "no-store");
+      if (!dependencies.firstPartyHumanAuth) {
+        throw new CloudDomainError("FIRST_PARTY_HUMAN_AUTH_UNAVAILABLE", "first-party human authentication is not configured", 404);
+      }
+      const query = humanAuthorizationQuerySchema.parse(request.query);
+      const result = await startFirstPartyHumanAuthorization(dependencies.firstPartyHumanAuth, {
+        responseType: query.response_type,
+        clientId: query.client_id,
+        redirectUri: query.redirect_uri,
+        scope: query.scope,
+        audience: query.audience,
+        state: query.state,
+        codeChallenge: query.code_challenge,
+        codeChallengeMethod: query.code_challenge_method,
+      } satisfies HumanAuthorizationRequest);
+      return reply.redirect(result.authorizationUrl);
+    } catch (error) {
+      const domain = asCloudError(error, "FIRST_PARTY_HUMAN_AUTH_START_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
   app.post("/v1/auth/human/token", async (request, reply) => {
     try {
       reply.header("cache-control", "no-store");
