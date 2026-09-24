@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import LocalAuthentication
 import Security
 
@@ -80,6 +81,22 @@ protocol KeychainAsyncExecutor: AnyObject, Sendable {
 final class DetachedKeychainExecutor: KeychainAsyncExecutor, @unchecked Sendable {
     func execute<T: Sendable>(_ operation: @escaping @Sendable () throws -> T) async throws -> T {
         try await Task.detached(priority: nil, operation: operation).value
+    }
+}
+
+/// Executes an interactive Keychain operation on the foreground AppKit queue.
+/// The command-mode Desktop path performs its network work in a detached task,
+/// but Security/LocalAuthentication must execute on the same foreground queue
+/// that owns the running NSApplication event loop so macOS can present its
+/// prompt instead of failing closed in a background context.
+final class ForegroundKeychainExecutor: KeychainAsyncExecutor, @unchecked Sendable {
+    func execute<T: Sendable>(_ operation: @escaping @Sendable () throws -> T) async throws -> T {
+        if pthread_main_np() != 0 {
+            return try operation()
+        }
+        return try DispatchQueue.main.sync {
+            try operation()
+        }
     }
 }
 

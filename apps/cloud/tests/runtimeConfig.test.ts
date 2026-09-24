@@ -263,7 +263,7 @@ describe("cloud runtime configuration", () => {
   });
 
   it("loads first-user core without optional operator trust-root or cookie transport", () => {
-    const config = loadRuntimeConfig({
+    const env = {
       NODE_ENV: "test",
       PLANLOOP_PLATFORM_BOOTSTRAP_ENABLED: "true",
       PLANLOOP_PLATFORM_BOOTSTRAP_OPERATION_ID: "00000000-0000-4000-8000-000000000015",
@@ -289,7 +289,8 @@ describe("cloud runtime configuration", () => {
       PLANLOOP_FIRST_USER_BOOTSTRAP_ORGANIZATION_DISPLAY_NAME: "Foodiebro",
       PLANLOOP_FIRST_USER_BOOTSTRAP_WORKSPACE_SLUG: "main",
       PLANLOOP_FIRST_USER_BOOTSTRAP_WORKSPACE_DISPLAY_NAME: "Main",
-    });
+    };
+    const config = loadRuntimeConfig(env);
 
     expect(config.platformBootstrap).toMatchObject({
       enabled: true,
@@ -299,6 +300,19 @@ describe("cloud runtime configuration", () => {
     expect(config.platformBootstrap).not.toHaveProperty("operatorKeySha256");
     expect(config.platformBootstrap).not.toHaveProperty("trustRoot");
     expect(config.bootstrapOauth).toBeNull();
+
+    const purposeBoundOperatorConfig = loadRuntimeConfig({
+      ...env,
+      PLANLOOP_PLATFORM_BOOTSTRAP_OPERATOR_KEY_SHA256: "a".repeat(64),
+    });
+    expect(purposeBoundOperatorConfig.platformBootstrap).toMatchObject({
+      enabled: true,
+      operationId: "00000000-0000-4000-8000-000000000015",
+      operatorKeySha256: "a".repeat(64),
+      firstUser: { enabled: true, organizationId: "00000000-0000-4000-8000-000000000017" },
+    });
+    expect(purposeBoundOperatorConfig.platformBootstrap).not.toHaveProperty("trustRoot");
+    expect(purposeBoundOperatorConfig.bootstrapOauth).toBeNull();
   });
 
   it("keeps operator OIDC transport fail-closed when first-user core has no operator trust root", () => {

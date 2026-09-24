@@ -140,8 +140,7 @@ function loadPlatformBootstrapConfig(env: NodeJS.ProcessEnv): PlatformBootstrapC
   // the operator surface is requested (legacy deployments with any of those
   // fields remain fully supported), but they are not a prerequisite for the
   // first-user core or for its first-party provider path.
-  const operatorFieldNames = [
-    "PLANLOOP_PLATFORM_BOOTSTRAP_OPERATOR_KEY_SHA256",
+  const operatorTrustRootFieldNames = [
     "PLANLOOP_PLATFORM_BOOTSTRAP_RESOLUTION_MODE",
     "PLANLOOP_PLATFORM_BOOTSTRAP_ISSUER",
     "PLANLOOP_PLATFORM_BOOTSTRAP_AUDIENCE",
@@ -156,16 +155,20 @@ function loadPlatformBootstrapConfig(env: NodeJS.ProcessEnv): PlatformBootstrapC
     "PLANLOOP_PLATFORM_BOOTSTRAP_TENANT_CLAIM_NAME",
     "PLANLOOP_PLATFORM_BOOTSTRAP_TENANT_CLAIM_VALUE",
   ] as const;
-  const operatorRequested = firstUser === undefined
+  const operatorTrustRootRequested = firstUser === undefined
     || env.PLANLOOP_PLATFORM_BOOTSTRAP_OPERATOR_ENABLED === "true"
-    || operatorFieldNames.some(name => env[name] !== undefined);
+    || operatorTrustRootFieldNames.some(name => env[name] !== undefined);
 
   const config: PlatformBootstrapConfig = {
     enabled: true,
     operationId: assertUuid(requiredEnv(env, "PLANLOOP_PLATFORM_BOOTSTRAP_OPERATION_ID", gate), "PLANLOOP_PLATFORM_BOOTSTRAP_OPERATION_ID"),
     ...(firstUser ? { firstUser } : {}),
   };
-  if (!operatorRequested) return config;
+  const operatorKeySha256 = env.PLANLOOP_PLATFORM_BOOTSTRAP_OPERATOR_KEY_SHA256 === undefined
+    ? undefined
+    : assertSha256Hex(env.PLANLOOP_PLATFORM_BOOTSTRAP_OPERATOR_KEY_SHA256, "PLANLOOP_PLATFORM_BOOTSTRAP_OPERATOR_KEY_SHA256");
+  if (operatorKeySha256) config.operatorKeySha256 = operatorKeySha256;
+  if (!operatorTrustRootRequested) return config;
 
   const resolutionMode = requiredEnv(env, "PLANLOOP_PLATFORM_BOOTSTRAP_RESOLUTION_MODE", gate);
   if (resolutionMode !== "ISSUER_AUDIENCE_UNIQUE" && resolutionMode !== "ISSUER_AUDIENCE_TENANT_CLAIM") {
@@ -198,7 +201,7 @@ function loadPlatformBootstrapConfig(env: NodeJS.ProcessEnv): PlatformBootstrapC
   if (resolutionMode === "ISSUER_AUDIENCE_TENANT_CLAIM" && (!tenantClaimName || !canonicalTenantClaimValue)) {
     throw new Error("platform bootstrap tenant claim configuration is incomplete");
   }
-  config.operatorKeySha256 = assertSha256Hex(requiredEnv(env, "PLANLOOP_PLATFORM_BOOTSTRAP_OPERATOR_KEY_SHA256", gate), "PLANLOOP_PLATFORM_BOOTSTRAP_OPERATOR_KEY_SHA256");
+  config.operatorKeySha256 = operatorKeySha256 ?? assertSha256Hex(requiredEnv(env, "PLANLOOP_PLATFORM_BOOTSTRAP_OPERATOR_KEY_SHA256", gate), "PLANLOOP_PLATFORM_BOOTSTRAP_OPERATOR_KEY_SHA256");
   config.trustRoot = {
     normalizedIssuer,
     canonicalAudience: canonicalAudienceValue,

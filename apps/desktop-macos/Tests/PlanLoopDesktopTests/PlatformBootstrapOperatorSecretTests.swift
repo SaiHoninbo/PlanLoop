@@ -300,6 +300,13 @@ struct PlatformBootstrapOperatorSecretTests {
     }
 
     @Test
+    func interactiveKeychainExecutorRunsOnForegroundQueue() async throws {
+        let executor = ForegroundKeychainExecutor()
+        let isMainThread = try await executor.execute { Thread.isMainThread }
+        #expect(isMainThread)
+    }
+
+    @Test
     func pendingOperationIsExactAndPurposeBound() throws {
         let operation = try PlatformBootstrapOperatorOperation()
         #expect(operation.operationId == "3ae3d203-57d6-4d16-92dc-2b1fee8c814c")
