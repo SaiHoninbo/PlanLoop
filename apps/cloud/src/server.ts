@@ -42,6 +42,7 @@ import { CloudflareEmailVerificationDelivery } from "./cloudflareEmailVerificati
 import { createFreshSessionDiscoveryResolvers } from "./freshSessionWorkContextDiscoveryService.js";
 import { PrismaDeploymentCustodyStore } from "./deploymentCustodyService.js";
 import { PrismaNativeIdentityStateReader, type NativeIdentityStateReader } from "./nativeIdentityStateService.js";
+import { createFirstUserEligibilityReader, type FirstUserEligibilityReader } from "./firstUserEligibilityService.js";
 
 /**
  * Resolve the port supplied by the deployment runtime.
@@ -215,6 +216,14 @@ export async function createProductionServer(
   const firstUserBootstrap = config.firstPartyHumanAuth && platformBootstrap?.config.firstUser && providerBindingReconciliation
     ? createFirstUserBootstrapCoordinator({ runtime: platformBootstrap, prisma, provider: config.firstPartyHumanAuth.upstream })
     : undefined;
+  const firstUserEligibility: FirstUserEligibilityReader | undefined = platformBootstrap?.config.firstUser
+    ? createFirstUserEligibilityReader({
+      prisma,
+      target: platformBootstrap.config.firstUser,
+      operationId: platformBootstrap.config.operationId,
+      expectedProvider: providerBindingReconciliation?.config.production,
+    })
+    : undefined;
   const firstPartyHumanAuth: FirstPartyHumanAuthRuntime | undefined = config.firstPartyHumanAuth
     ? {
       config: config.firstPartyHumanAuth,
@@ -310,6 +319,7 @@ export async function createProductionServer(
     projectsPrisma: prisma,
     deploymentCustody,
     nativeIdentityState,
+    firstUserEligibility,
     repoLocalAuthorityPrisma: prisma,
     authoritySnapshotStore: new PrismaAuthoritySnapshotStore(prisma),
     desktopConcurrencyStore: new PrismaDesktopConcurrencyStore(prisma),
@@ -342,6 +352,7 @@ export async function createProductionServer(
     managedTransportBootstrap,
     nativeAccountActivation,
     nativeIdentityState,
+    firstUserEligibility,
     providerBindingReconciliation,
     providerBindingReconciliationOperator,
     deploymentCustody,

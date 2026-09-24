@@ -63,6 +63,7 @@ import {
 import { createOrReplacePlanLoopPasswordCredential } from "./passwordAuthService.js";
 import { readDeploymentCustody, type DeploymentCustodyStore } from "./deploymentCustodyService.js";
 import type { NativeIdentityStateReader } from "./nativeIdentityStateService.js";
+import type { FirstUserEligibilityReader } from "./firstUserEligibilityService.js";
 
 const uuid = z.string().uuid();
 const enrollmentSchema = z.object({
@@ -521,6 +522,8 @@ export interface CloudAppDependencies {
   deploymentCustody?: DeploymentCustodyStore;
   /** Fixed-scope, redacted native identity readback behind the existing operator trust root. */
   nativeIdentityState?: NativeIdentityStateReader;
+  /** Fixed-scope, redacted first-user graph eligibility readback. */
+  firstUserEligibility?: FirstUserEligibilityReader;
   authoritySnapshotStore?: AuthoritySnapshotStore;
   desktopConcurrencyStore?: DesktopConcurrencyStore;
   repoLocalAuthorityPrisma?: PrismaClient;
@@ -941,6 +944,22 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
         return reply.send(await dependencies.nativeIdentityState!.read());
       } catch (error) {
         const domain = asCloudError(error, "NATIVE_IDENTITY_STATE_READBACK_REJECTED", 403);
+        return reply.header("cache-control", "no-store").code(domain.httpStatus).send({ error: domain.code });
+      }
+    });
+  }
+
+  if (dependencies.firstUserEligibility && dependencies.providerBindingReconciliationOperator) {
+    app.get("/v1/operator/first-user/eligibility", async (request, reply) => {
+      try {
+        // Reuse the existing operator verifier. The eligibility reader is
+        // strictly read-only and returns only bounded cardinalities/status;
+        // it never accepts an identity selector or invokes the graph writer.
+        await dependencies.providerBindingReconciliationOperator!(request);
+        reply.header("cache-control", "no-store");
+        return reply.send(await dependencies.firstUserEligibility!.read());
+      } catch (error) {
+        const domain = asCloudError(error, "FIRST_USER_ELIGIBILITY_READBACK_REJECTED", 403);
         return reply.header("cache-control", "no-store").code(domain.httpStatus).send({ error: domain.code });
       }
     });
