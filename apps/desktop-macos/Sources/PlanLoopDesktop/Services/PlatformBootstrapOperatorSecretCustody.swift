@@ -331,16 +331,16 @@ final class PlatformBootstrapOperator: @unchecked Sendable {
     }
 }
 
-/// Exact local invocation surface for the pending operator-secret operation.
-/// The existing PlanLoopDesktop binary accepts only `status` and `create`.
+/// Exact local invocation surface for the bounded operator operations.
 /// Raw secrets, bearer tokens, and arbitrary values are not accepted as
-/// command-line arguments. Bootstrap use remains an in-process action through
-/// `PlatformBootstrapOperator.bootstrapUse`, where the existing authorized
-/// provider token stays in the lifecycle owner.
+/// command-line arguments. Eligibility remains an in-process custody action:
+/// the existing Keychain closure supplies the secret directly to the existing
+/// CloudDeviceClient and returns only its redacted projection.
 enum PlatformBootstrapOperatorInvocation {
     enum Action: String, Equatable, Sendable {
         case status
         case create
+        case eligibility
     }
 
     enum InvocationError: LocalizedError, Equatable, Sendable {
@@ -353,7 +353,7 @@ enum PlatformBootstrapOperatorInvocation {
             case .malformedArguments:
                 return "Platform bootstrap operator command 格式無效"
             case .unsupportedAction:
-                return "Platform bootstrap operator 只允許 status 或 create"
+                return "Platform bootstrap operator 只允許 status、create 或 eligibility"
             case .outputEncodingFailed:
                 return "Platform bootstrap operator evidence 無法編碼"
             }
@@ -376,17 +376,16 @@ enum PlatformBootstrapOperatorInvocation {
     static func execute<Custody: PlatformBootstrapOperatorSecretCustody>(
         _ action: Action,
         custody: Custody,
-    ) throws -> Data {
-        let operation = PlatformBootstrapOperatorInvocationEvidence(
-            action: action.rawValue,
-            operationId: custody.scope.operationId,
-            custodyReference: custody.scope.custodyReference,
-            secretPresent: try custody.status(),
-            sha256: nil,
-        )
+    ) async throws -> Data {
         switch action {
         case .status:
-            return try encode(operation)
+            return try encode(PlatformBootstrapOperatorInvocationEvidence(
+                action: action.rawValue,
+                operationId: custody.scope.operationId,
+                custodyReference: custody.scope.custodyReference,
+                secretPresent: try custody.status(),
+                sha256: nil,
+            ))
         case .create:
             let evidence = try custody.create()
             return try encode(PlatformBootstrapOperatorInvocationEvidence(
@@ -396,10 +395,24 @@ enum PlatformBootstrapOperatorInvocation {
                 secretPresent: evidence.secretPresent,
                 sha256: evidence.sha256,
             ))
+        case .eligibility:
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.timeoutIntervalForRequest = 20
+            configuration.timeoutIntervalForResource = 30
+            let cloud = CloudDeviceClient(
+                baseURL: URL(string: "https://planloop.foodiebro.tech")!,
+                session: URLSession(configuration: configuration),
+            )
+            let readback = try await PlatformBootstrapOperator(custody: custody, cloud: cloud).readFirstUserEligibility()
+            return try encode(FirstUserEligibilityInvocationEvidence(
+                operationId: custody.scope.operationId,
+                custodyReference: custody.scope.custodyReference,
+                readback: readback,
+            ))
         }
     }
 
-    private static func encode(_ evidence: PlatformBootstrapOperatorInvocationEvidence) throws -> Data {
+    private static func encode<E: Encodable>(_ evidence: E) throws -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         do {
@@ -416,4 +429,77 @@ private struct PlatformBootstrapOperatorInvocationEvidence: Encodable, Equatable
     let custodyReference: String
     let secretPresent: Bool
     let sha256: String?
+}
+
+private struct FirstUserEligibilityInvocationEvidence: Encodable, Equatable, Sendable {
+    struct Target: Encodable, Equatable, Sendable {
+        let organizationId: String
+        let organizationSlug: String
+        let workspaceSlug: String
+    }
+
+    struct Components: Encodable, Equatable, Sendable {
+        let organization: String
+        let workspace: String
+        let providerBinding: String
+        let platformGuard: String
+        let bootstrapAudit: String
+        let user: String
+        let membership: String
+    }
+
+    struct GlobalRowCardinality: Encodable, Equatable, Sendable {
+        let organizations: String
+        let workspaces: String
+        let providerBindings: String
+        let users: String
+        let memberships: String
+    }
+
+    let action = "eligibility"
+    let operationId: String
+    let custodyReference: String
+    let schemaVersion: Int
+    let scope: String
+    let classification: String
+    let target: Target
+    let components: Components
+    let globalRowCardinality: GlobalRowCardinality
+    let reasonCodes: [String]
+    let writesPerformed: Int
+
+    init(
+        operationId: String,
+        custodyReference: String,
+        readback: FirstUserEligibilityReadback,
+    ) {
+        self.operationId = operationId
+        self.custodyReference = custodyReference
+        self.schemaVersion = readback.schemaVersion
+        self.scope = readback.scope
+        self.classification = readback.classification
+        self.target = Target(
+            organizationId: readback.target.organizationId,
+            organizationSlug: readback.target.organizationSlug,
+            workspaceSlug: readback.target.workspaceSlug,
+        )
+        self.components = Components(
+            organization: readback.components.organization,
+            workspace: readback.components.workspace,
+            providerBinding: readback.components.providerBinding,
+            platformGuard: readback.components.platformGuard,
+            bootstrapAudit: readback.components.bootstrapAudit,
+            user: readback.components.user,
+            membership: readback.components.membership,
+        )
+        self.globalRowCardinality = GlobalRowCardinality(
+            organizations: readback.globalRowCardinality.organizations,
+            workspaces: readback.globalRowCardinality.workspaces,
+            providerBindings: readback.globalRowCardinality.providerBindings,
+            users: readback.globalRowCardinality.users,
+            memberships: readback.globalRowCardinality.memberships,
+        )
+        self.reasonCodes = readback.reasonCodes
+        self.writesPerformed = readback.writesPerformed
+    }
 }

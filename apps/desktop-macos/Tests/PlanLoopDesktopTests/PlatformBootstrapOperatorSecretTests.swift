@@ -262,6 +262,11 @@ struct PlatformBootstrapOperatorSecretTests {
             PlatformBootstrapOperatorInvocation.commandFlag,
             "create",
         ]) == .create)
+        #expect(try PlatformBootstrapOperatorInvocation.action(arguments: [
+            "PlanLoopDesktop",
+            PlatformBootstrapOperatorInvocation.commandFlag,
+            "eligibility",
+        ]) == .eligibility)
 
         do {
             _ = try PlatformBootstrapOperatorInvocation.action(arguments: [
@@ -276,13 +281,13 @@ struct PlatformBootstrapOperatorSecretTests {
     }
 
     @Test
-    func operatorInvocationReturnsOnlyNonSecretEvidence() throws {
+    func operatorInvocationReturnsOnlyNonSecretEvidence() async throws {
         let custody = FixedPlatformBootstrapSecretCustody(
             scope: try makeScope(operationId: PlatformBootstrapOperatorScopeFixture.operationId),
             secret: "operator-key-fixture",
         )
-        let status = try PlatformBootstrapOperatorInvocation.execute(.status, custody: custody)
-        let create = try PlatformBootstrapOperatorInvocation.execute(.create, custody: custody)
+        let status = try await PlatformBootstrapOperatorInvocation.execute(.status, custody: custody)
+        let create = try await PlatformBootstrapOperatorInvocation.execute(.create, custody: custody)
         let statusText = String(decoding: status, as: UTF8.self)
         let createText = String(decoding: create, as: UTF8.self)
 

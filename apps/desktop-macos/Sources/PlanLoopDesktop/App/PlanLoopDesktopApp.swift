@@ -57,15 +57,15 @@ struct PlanLoopDesktopApp: App {
 
 /// Keeps the bounded operator command outside the normal SwiftUI lifecycle.
 /// The operator action therefore does not create a window, start the normal
-/// Desktop auth flow, or run any runtime side effects before status/create.
+/// Desktop auth flow, or run any runtime side effects before status/create/eligibility.
 @main
 struct PlanLoopDesktopLauncher {
-    static func main() {
+    static func main() async {
         do {
             if let action = try PlatformBootstrapOperatorInvocation.action(arguments: CommandLine.arguments) {
                 let operation = try PlatformBootstrapOperatorOperation()
                 let custody = KeychainPlatformBootstrapOperatorSecretCustody(scope: operation.scope)
-                let evidence = try PlatformBootstrapOperatorInvocation.execute(action, custody: custody)
+                let evidence = try await PlatformBootstrapOperatorInvocation.execute(action, custody: custody)
                 FileHandle.standardOutput.write(evidence)
                 FileHandle.standardOutput.write(Data([0x0A]))
                 return
