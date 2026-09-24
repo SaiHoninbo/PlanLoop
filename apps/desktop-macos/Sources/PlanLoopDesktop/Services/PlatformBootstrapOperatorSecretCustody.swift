@@ -108,6 +108,12 @@ protocol PlatformBootstrapOperatorSecretCustody: AnyObject, Sendable {
     func withSecret(
         _ operation: @escaping @Sendable (String) async throws -> PlatformBootstrapReadback,
     ) async throws -> PlatformBootstrapReadback
+
+    /// Separate fixed-scope readback boundary for pre-graph eligibility. It
+    /// cannot be used to return the raw secret or an arbitrary response type.
+    func withSecretForEligibility(
+        _ operation: @escaping @Sendable (String) async throws -> FirstUserEligibilityReadback,
+    ) async throws -> FirstUserEligibilityReadback
 }
 
 /// macOS Keychain-backed operator custody.  This adapter is deliberately
@@ -190,6 +196,19 @@ final class KeychainPlatformBootstrapOperatorSecretCustody: PlatformBootstrapOpe
     func withSecret(
         _ operation: @escaping @Sendable (String) async throws -> PlatformBootstrapReadback,
     ) async throws -> PlatformBootstrapReadback {
+        var secretData = try await executor.execute { [self] in
+            try loadSecretData(authenticationContext: KeychainAuthenticationContext(localizedReason: Self.localizedReason))
+        }
+        defer { wipe(&secretData) }
+        guard let secret = String(data: secretData, encoding: .utf8), Self.isTransportSafe(secret) else {
+            throw PlatformBootstrapOperatorSecretError.malformedStoredSecret
+        }
+        return try await operation(secret)
+    }
+
+    func withSecretForEligibility(
+        _ operation: @escaping @Sendable (String) async throws -> FirstUserEligibilityReadback,
+    ) async throws -> FirstUserEligibilityReadback {
         var secretData = try await executor.execute { [self] in
             try loadSecretData(authenticationContext: KeychainAuthenticationContext(localizedReason: Self.localizedReason))
         }
@@ -305,6 +324,10 @@ final class PlatformBootstrapOperator: @unchecked Sendable {
         request: PlatformBootstrapRequest,
     ) async throws -> PlatformBootstrapReadback {
         try await cloud.admitPlatformBootstrap(accessToken: accessToken, request: request, custody: custody)
+    }
+
+    func readFirstUserEligibility() async throws -> FirstUserEligibilityReadback {
+        try await cloud.readFirstUserEligibility(custody: custody)
     }
 }
 

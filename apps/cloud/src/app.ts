@@ -19,7 +19,7 @@ import { issueDeviceRepoDiscoveryExchange } from "./workspaceRepoDiscoveryServic
 import { bindDeclaredRepository, declareRepositoryForDevice, listDeclaredRepositories, resolveDeclaredRepositoryAlias } from "./repoLocalAuthorityService.js";
 import { executeOwnerSubjectReadback, executeOwnerSubjectRebind, type OwnerSubjectReadbackRuntime, type OwnerSubjectRebindRuntime } from "./ownerSubjectRebindService.js";
 import { readWriterLeaseCustody, recoverOrphanedWriter, releaseWriterLease, type WriterLeaseCustodyStore } from "./writerLeaseRecoveryService.js";
-import { admitPlatformBootstrap, type PlatformBootstrapRuntime } from "./platformBootstrapService.js";
+import { admitPlatformBootstrap, type PlatformBootstrapRuntime, validatePlatformBootstrapOperatorKey } from "./platformBootstrapService.js";
 import { completeBootstrapOauth, startBootstrapOauth, type BootstrapOauthRuntime } from "./bootstrapOauthService.js";
 import { executeProviderBindingReconciliation, providerReconciliationIdentityFromValidated, type ProviderBindingReconciliationOperatorIdentity, type ProviderBindingReconciliationRuntime } from "./providerBindingReconciliationService.js";
 import {
@@ -428,6 +428,14 @@ function operatorKey(request: { headers: { [key: string]: string | string[] | un
   const raw = request.headers["x-planloop-operator-key"];
   if (typeof raw !== "string" || raw.length === 0) {
     throw new CloudDomainError("OPERATOR_KEY_REQUIRED", "operator key is required", 403);
+  }
+  return raw;
+}
+
+function operatorOperationId(request: { headers: { [key: string]: string | string[] | undefined } }): string {
+  const raw = request.headers["x-planloop-operator-operation-id"];
+  if (typeof raw !== "string" || raw.length === 0) {
+    throw new CloudDomainError("OPERATOR_OPERATION_ID_REQUIRED", "operator operation id is required", 403);
   }
   return raw;
 }
@@ -949,13 +957,21 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
     });
   }
 
-  if (dependencies.firstUserEligibility && dependencies.providerBindingReconciliationOperator) {
+  if (dependencies.firstUserEligibility && (dependencies.providerBindingReconciliationOperator || dependencies.platformBootstrap)) {
     app.get("/v1/operator/first-user/eligibility", async (request, reply) => {
       try {
         // Reuse the existing operator verifier. The eligibility reader is
         // strictly read-only and returns only bounded cardinalities/status;
         // it never accepts an identity selector or invokes the graph writer.
-        await dependencies.providerBindingReconciliationOperator!(request);
+        const hasPreGraphOperatorFactor = request.headers["x-planloop-operator-key"] !== undefined
+          || request.headers["x-planloop-operator-operation-id"] !== undefined;
+        if (hasPreGraphOperatorFactor) {
+          if (!dependencies.platformBootstrap) throw new CloudDomainError("PLATFORM_BOOTSTRAP_OPERATOR_DISABLED", "platform bootstrap operator authority is disabled", 404);
+          validatePlatformBootstrapOperatorKey(dependencies.platformBootstrap, operatorOperationId(request), operatorKey(request));
+        } else {
+          if (!dependencies.providerBindingReconciliationOperator) throw new CloudDomainError("OPERATOR_AUTHORITY_UNAVAILABLE", "operator authorization is unavailable", 403);
+          await dependencies.providerBindingReconciliationOperator(request);
+        }
         reply.header("cache-control", "no-store");
         return reply.send(await dependencies.firstUserEligibility!.read());
       } catch (error) {

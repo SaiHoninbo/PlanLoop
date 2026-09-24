@@ -122,6 +122,35 @@ struct PlatformBootstrapOperatorSecretTests {
     }
 
     @Test
+    func firstUserEligibilityUsesPurposeBoundCustodyWithoutHumanBearer() async throws {
+        PlatformBootstrapURLProtocol.reset(payload: Data("""
+        {"schemaVersion":1,"scope":"FIRST_USER_BOOTSTRAP_ELIGIBILITY","classification":"EMPTY_ELIGIBLE_GRAPH","target":{"organizationId":"44444444-4444-4444-8444-444444444444","organizationSlug":"foodiebro","workspaceSlug":"main"},"components":{"organization":"ABSENT","workspace":"ABSENT","providerBinding":"ABSENT","platformGuard":"ABSENT","bootstrapAudit":"ABSENT","user":"ABSENT","membership":"ABSENT"},"globalRowCardinality":{"organizations":"NONE","workspaces":"NONE","providerBindings":"NONE","users":"NONE","memberships":"NONE"},"reasonCodes":["CANONICAL_GRAPH_EMPTY"],"writesPerformed":0}
+        """.utf8))
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [PlatformBootstrapURLProtocol.self]
+        let client = CloudDeviceClient(
+            baseURL: URL(string: "https://planloop.foodiebro.tech")!,
+            session: URLSession(configuration: configuration),
+        )
+        let custody = FixedPlatformBootstrapSecretCustody(
+            scope: try makeScope(),
+            secret: "operator-key-fixture",
+        )
+        let operatorSurface = PlatformBootstrapOperator(custody: custody, cloud: client)
+
+        let readback = try await operatorSurface.readFirstUserEligibility()
+
+        #expect(readback.classification == "EMPTY_ELIGIBLE_GRAPH")
+        #expect(readback.writesPerformed == 0)
+        let captured = try #require(PlatformBootstrapURLProtocol.lastRequest)
+        #expect(captured.url?.path == "/v1/operator/first-user/eligibility")
+        #expect(captured.value(forHTTPHeaderField: "Authorization") == nil)
+        #expect(captured.value(forHTTPHeaderField: "x-planloop-operator-key") == "operator-key-fixture")
+        #expect(captured.value(forHTTPHeaderField: "x-planloop-operator-operation-id") == operationId)
+        #expect(custody.withSecretCallCount == 1)
+    }
+
+    @Test
     func rejectedBootstrapTraceDoesNotContainCredentials() async throws {
         PlatformBootstrapURLProtocol.reset(statusCode: 403, payload: Data("{\"error\":\"OPERATOR_KEY_INVALID\"}".utf8))
         let configuration = URLSessionConfiguration.ephemeral
@@ -308,6 +337,13 @@ private final class FixedPlatformBootstrapSecretCustody: PlatformBootstrapOperat
     func withSecret(
         _ operation: @escaping @Sendable (String) async throws -> PlatformBootstrapReadback,
     ) async throws -> PlatformBootstrapReadback {
+        withSecretCallCount += 1
+        return try await operation(secret)
+    }
+
+    func withSecretForEligibility(
+        _ operation: @escaping @Sendable (String) async throws -> FirstUserEligibilityReadback,
+    ) async throws -> FirstUserEligibilityReadback {
         withSecretCallCount += 1
         return try await operation(secret)
     }

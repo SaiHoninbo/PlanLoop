@@ -315,6 +315,32 @@ export async function validatePlatformBootstrapOperatorToken(
   return validateBootstrapProviderToken(token, operator.trustRoot, runtime.jwks, Date.now());
 }
 
+/**
+ * Validate the purpose-bound operator factor for a bounded pre-graph
+ * readback.  This intentionally does not require the OIDC trust root: the
+ * caller is asking only for a redacted eligibility projection, and the
+ * operation id binds the factor to the already approved bootstrap operation.
+ * No graph writer, provider row, or bearer token is consulted here.
+ */
+export function validatePlatformBootstrapOperatorKey(
+  runtime: PlatformBootstrapRuntime,
+  operationId: string,
+  operatorKey: string,
+): void {
+  if (!runtime.config.enabled) {
+    throw new CloudDomainError("PLATFORM_BOOTSTRAP_DISABLED", "platform bootstrap is disabled", 404);
+  }
+  if (operationId !== runtime.config.operationId || !UUID_PATTERN.test(operationId)) {
+    throw new CloudDomainError("OPERATOR_OPERATION_ID_INVALID", "bootstrap operation id is not authorized", 403);
+  }
+  if (!runtime.config.operatorKeySha256) {
+    throw new CloudDomainError("PLATFORM_BOOTSTRAP_OPERATOR_DISABLED", "platform bootstrap operator authority is disabled", 404);
+  }
+  if (!operatorKey || !operatorKeyMatches(operatorKey, runtime.config.operatorKeySha256)) {
+    throw new CloudDomainError("OPERATOR_KEY_INVALID", "bootstrap operator key is not authorized", 403);
+  }
+}
+
 function mapAudit(row: any, created: boolean): PlatformBootstrapReadback {
   const metadata = row.metadata as Record<string, unknown>;
   return {

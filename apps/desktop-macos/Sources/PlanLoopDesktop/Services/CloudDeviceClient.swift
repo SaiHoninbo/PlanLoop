@@ -89,6 +89,119 @@ struct PlatformBootstrapReadback: Decodable, Equatable, Sendable {
     }
 }
 
+struct FirstUserEligibilityReadback: Decodable, Equatable, Sendable {
+    struct Target: Decodable, Equatable, Sendable {
+        let organizationId: String
+        let organizationSlug: String
+        let workspaceSlug: String
+
+        private enum CodingKeys: String, CodingKey, CaseIterable { case organizationId, organizationSlug, workspaceSlug }
+
+        init(from decoder: Decoder) throws {
+            try rejectUnknownDiscoveryKeys(decoder, allowed: Set(CodingKeys.allCases.map(\.rawValue)))
+            let value = try decoder.container(keyedBy: CodingKeys.self)
+            organizationId = try value.decode(String.self, forKey: .organizationId)
+            organizationSlug = try value.decode(String.self, forKey: .organizationSlug)
+            workspaceSlug = try value.decode(String.self, forKey: .workspaceSlug)
+            guard UUID(uuidString: organizationId) != nil,
+                  !organizationSlug.isEmpty,
+                  !workspaceSlug.isEmpty else {
+                throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "invalid first-user eligibility target"))
+            }
+        }
+    }
+
+    struct Components: Decodable, Equatable, Sendable {
+        let organization: String
+        let workspace: String
+        let providerBinding: String
+        let platformGuard: String
+        let bootstrapAudit: String
+        let user: String
+        let membership: String
+
+        private enum CodingKeys: String, CodingKey, CaseIterable {
+            case organization, workspace, providerBinding, platformGuard, bootstrapAudit, user, membership
+        }
+
+        init(from decoder: Decoder) throws {
+            try rejectUnknownDiscoveryKeys(decoder, allowed: Set(CodingKeys.allCases.map(\.rawValue)))
+            let value = try decoder.container(keyedBy: CodingKeys.self)
+            organization = try value.decode(String.self, forKey: .organization)
+            workspace = try value.decode(String.self, forKey: .workspace)
+            providerBinding = try value.decode(String.self, forKey: .providerBinding)
+            platformGuard = try value.decode(String.self, forKey: .platformGuard)
+            bootstrapAudit = try value.decode(String.self, forKey: .bootstrapAudit)
+            user = try value.decode(String.self, forKey: .user)
+            membership = try value.decode(String.self, forKey: .membership)
+            let allowed = Set(["PRESENT", "ABSENT", "INCONSISTENT", "NOT_PROVEN"])
+            guard [organization, workspace, providerBinding, platformGuard, bootstrapAudit, user, membership].allSatisfy({ allowed.contains($0) }) else {
+                throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "invalid first-user eligibility component state"))
+            }
+        }
+    }
+
+    struct GlobalRowCardinality: Decodable, Equatable, Sendable {
+        let organizations: String
+        let workspaces: String
+        let providerBindings: String
+        let users: String
+        let memberships: String
+
+        private enum CodingKeys: String, CodingKey, CaseIterable {
+            case organizations, workspaces, providerBindings, users, memberships
+        }
+
+        init(from decoder: Decoder) throws {
+            try rejectUnknownDiscoveryKeys(decoder, allowed: Set(CodingKeys.allCases.map(\.rawValue)))
+            let value = try decoder.container(keyedBy: CodingKeys.self)
+            organizations = try value.decode(String.self, forKey: .organizations)
+            workspaces = try value.decode(String.self, forKey: .workspaces)
+            providerBindings = try value.decode(String.self, forKey: .providerBindings)
+            users = try value.decode(String.self, forKey: .users)
+            memberships = try value.decode(String.self, forKey: .memberships)
+            let allowed = Set(["NONE", "ONE", "MULTIPLE"])
+            guard [organizations, workspaces, providerBindings, users, memberships].allSatisfy({ allowed.contains($0) }) else {
+                throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "invalid first-user eligibility cardinality"))
+            }
+        }
+    }
+
+    let schemaVersion: Int
+    let scope: String
+    let classification: String
+    let target: Target
+    let components: Components
+    let globalRowCardinality: GlobalRowCardinality
+    let reasonCodes: [String]
+    let writesPerformed: Int
+
+    private enum CodingKeys: String, CodingKey, CaseIterable {
+        case schemaVersion, scope, classification, target, components, globalRowCardinality, reasonCodes, writesPerformed
+    }
+
+    init(from decoder: Decoder) throws {
+        try rejectUnknownDiscoveryKeys(decoder, allowed: Set(CodingKeys.allCases.map(\.rawValue)))
+        let value = try decoder.container(keyedBy: CodingKeys.self)
+        schemaVersion = try value.decode(Int.self, forKey: .schemaVersion)
+        scope = try value.decode(String.self, forKey: .scope)
+        classification = try value.decode(String.self, forKey: .classification)
+        target = try value.decode(Target.self, forKey: .target)
+        components = try value.decode(Components.self, forKey: .components)
+        globalRowCardinality = try value.decode(GlobalRowCardinality.self, forKey: .globalRowCardinality)
+        reasonCodes = try value.decode([String].self, forKey: .reasonCodes)
+        writesPerformed = try value.decode(Int.self, forKey: .writesPerformed)
+        let allowedClassifications = Set(["EMPTY_ELIGIBLE_GRAPH", "EXISTING_CANONICAL_GRAPH", "PLATFORM_PARTIAL_STATE", "AUTH_PROVIDER_MISMATCH", "CONFIGURATION_INCONSISTENT", "NOT_PROVEN"])
+        guard schemaVersion == 1,
+              scope == "FIRST_USER_BOOTSTRAP_ELIGIBILITY",
+              allowedClassifications.contains(classification),
+              writesPerformed == 0,
+              reasonCodes.allSatisfy({ !$0.isEmpty && $0.count <= 128 }) else {
+            throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "invalid first-user eligibility readback"))
+        }
+    }
+}
+
 private struct OAuthProviderDiscoveryWireResponse: Decodable {
     let organizationId: String
     let organizationSlug: String
@@ -707,6 +820,7 @@ private enum CloudRequestOperation {
     case providerGoalAdoption
     case genesisAdmission
     case platformBootstrap
+    case firstUserEligibility
     case engineeringWorkStatus
     case freshSessionWorkContextDiscovery
 
@@ -727,6 +841,7 @@ private enum CloudRequestOperation {
         case .providerGoalAdoption: return "providerGoalAdoption"
         case .genesisAdmission: return "genesisAdmission"
         case .platformBootstrap: return "platformBootstrap"
+        case .firstUserEligibility: return "firstUserEligibility"
         case .engineeringWorkStatus: return "engineeringWorkStatus"
         case .freshSessionWorkContextDiscovery: return "freshSessionWorkContextDiscovery"
         }
@@ -748,6 +863,7 @@ private enum CloudRequestOperation {
         case .providerGoalAdoption: return "/v1/provider-goals/adoption"
         case .genesisAdmission: return "/v1/genesis"
         case .platformBootstrap: return "/v1/operator/platform-authority-bootstrap"
+        case .firstUserEligibility: return "/v1/operator/first-user/eligibility"
         case .engineeringWorkStatus: return "/v1/engineering-work-status"
         case .freshSessionWorkContextDiscovery: return "/v1/fresh-session-work-context"
         }
@@ -898,6 +1014,28 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, @unchecked Se
             request.httpBody = body
             let readback: PlatformBootstrapReadback = try await execute(request, operation: .platformBootstrap)
             guard readback.operationId == input.operationId else {
+                throw CloudDeviceClientError.invalidResponse
+            }
+            return readback
+        }
+    }
+
+    /// Uses only the purpose-bound operator secret custody to request the
+    /// redacted, non-mutating first-user eligibility projection. No human
+    /// bearer, provider OAuth completion, or graph writer is involved.
+    func readFirstUserEligibility<Custody: PlatformBootstrapOperatorSecretCustody>(
+        custody: Custody,
+    ) async throws -> FirstUserEligibilityReadback {
+        guard Self.isApprovedPlatformBootstrapOrigin(baseURL) else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        return try await custody.withSecretForEligibility { [self] operatorKey in
+            var request = URLRequest(url: baseURL.appendingPathComponent("v1/operator/first-user/eligibility"))
+            request.httpMethod = "GET"
+            request.setValue(operatorKey, forHTTPHeaderField: "x-planloop-operator-key")
+            request.setValue(custody.scope.operationId, forHTTPHeaderField: "x-planloop-operator-operation-id")
+            let readback: FirstUserEligibilityReadback = try await execute(request, operation: .firstUserEligibility)
+            guard readback.writesPerformed == 0 else {
                 throw CloudDeviceClientError.invalidResponse
             }
             return readback
