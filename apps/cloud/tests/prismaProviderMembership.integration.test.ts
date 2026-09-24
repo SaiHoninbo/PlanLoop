@@ -142,6 +142,56 @@ describe.skipIf(!databaseUrl)("Prisma provider and membership integration", () =
     });
   });
 
+  it("preservation_first_claim_binds only the exact existing membership and is retry-safe", async () => {
+    await withFixture(async (fixture) => {
+      const repositoryId = randomUUID();
+      const operationId = randomUUID();
+      await db().logicalRepository.create({
+        data: {
+          id: repositoryId,
+          organizationId: fixture.organizationId,
+          workspaceId: fixture.workspaceId,
+          logicalKey: `repo-${repositoryId}`,
+          displayName: "Preservation-first repository",
+        },
+      });
+      await db().membershipRepositoryAssignment.create({
+        data: {
+          id: randomUUID(),
+          organizationId: fixture.organizationId,
+          workspaceId: fixture.workspaceId,
+          membershipId: fixture.membershipId,
+          repositoryId,
+        },
+      });
+
+      const store = new PrismaMembershipStore(db(), TEST_SUBJECT_HASH_SECRET);
+      const claimIdentity = { ...fixture.identity, subject: `${fixture.subject}-first-human` };
+      const request = {
+        operationId,
+        organizationId: fixture.organizationId,
+        workspaceId: fixture.workspaceId,
+        membershipId: fixture.membershipId,
+        legacyUserId: fixture.userId,
+        repositoryId,
+      };
+      const result = await store.claimExistingMembershipForFirstUser(claimIdentity, request);
+      expect(result).toMatchObject({ membershipActive: true, role: "workspace_owner", membershipId: fixture.membershipId });
+
+      const membership = await db().membership.findUnique({ where: { id_workspaceId: { id: fixture.membershipId, workspaceId: fixture.workspaceId } } });
+      expect(membership?.userId).not.toBe(fixture.userId);
+      await expect(db().user.findUnique({ where: { id: fixture.userId } })).resolves.not.toBeNull();
+      expect(await db().auditEvent.count({ where: { organizationId: fixture.organizationId, action: "FIRST_USER_MEMBERSHIP_CLAIMED", resourceId: fixture.membershipId } })).toBe(1);
+
+      await expect(store.claimExistingMembershipForFirstUser(claimIdentity, request)).resolves.toMatchObject({
+        membershipActive: true,
+        role: "workspace_owner",
+        membershipId: fixture.membershipId,
+        userId: membership?.userId,
+      });
+    });
+  });
+
   it("recovery_fails_closed_when_the_old_user_has_another_active_membership", async () => {
     await withFixture(async (fixture) => {
       const extraWorkspaceId = randomUUID();

@@ -55,6 +55,24 @@ export interface PlatformBootstrapFirstUserConfig {
   organizationDisplayName: string;
   workspaceSlug: string;
   workspaceDisplayName: string;
+  /**
+   * Optional, explicitly enabled preservation-first claim of one existing
+   * workspace_owner membership.  This is deliberately separate from the
+   * empty-platform writer above: enabling it requires an exact operation and
+   * immutable target IDs, and the claim coordinator still validates every
+   * target inside one transaction before it writes.
+   */
+  claim?: PlatformBootstrapFirstUserClaimConfig;
+}
+
+export interface PlatformBootstrapFirstUserClaimConfig {
+  enabled: true;
+  operationId: string;
+  organizationId: string;
+  workspaceId: string;
+  membershipId: string;
+  legacyUserId: string;
+  repositoryId: string;
 }
 
 export interface PlatformBootstrapRequest {
@@ -173,6 +191,22 @@ function assertFirstUserConfig(config: PlatformBootstrapFirstUserConfig): void {
     workspaceSlug: config.workspaceSlug,
     workspaceDisplayName: config.workspaceDisplayName,
   });
+  if (config.claim) {
+    const claimValues: Array<[string, string]> = [
+      ["claim.operationId", config.claim.operationId],
+      ["claim.organizationId", config.claim.organizationId],
+      ["claim.workspaceId", config.claim.workspaceId],
+      ["claim.membershipId", config.claim.membershipId],
+      ["claim.legacyUserId", config.claim.legacyUserId],
+      ["claim.repositoryId", config.claim.repositoryId],
+    ];
+    if (!claimValues.every(([, value]) => UUID_PATTERN.test(value))) {
+      throw new CloudDomainError("FIRST_USER_BOOTSTRAP_CONFIG_INVALID", "first-user claim target is invalid", 500);
+    }
+    if (config.claim.organizationId !== config.organizationId) {
+      throw new CloudDomainError("FIRST_USER_BOOTSTRAP_CONFIG_INVALID", "first-user claim organization does not match the bootstrap organization", 500);
+    }
+  }
 }
 
 function assertTrustRoot(root: PlatformBootstrapTrustRoot): void {

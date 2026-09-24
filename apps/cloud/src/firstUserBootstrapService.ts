@@ -9,6 +9,7 @@ import {
 import { DESKTOP_PROVIDER_PKCE_METHOD, DESKTOP_PROVIDER_REDIRECT_URI, type ProviderBindingReconciliationProviderMetadata } from "./providerBindingReconciliationService.js";
 import { deriveSubjectHash } from "./subjectIdentity.js";
 import { CloudDomainError } from "./errors.js";
+import type { FirstUserMembershipClaimRequest, MembershipResolution } from "./stores/prismaMembershipStore.js";
 
 export interface FirstUserBootstrapCoordinator {
   ensureCanonicalIdentity(identity: ValidatedCloudIdentity): Promise<PlatformBootstrapReadback | null>;
@@ -45,6 +46,11 @@ export function createFirstUserBootstrapCoordinator(options: {
   runtime: PlatformBootstrapRuntime;
   prisma: PrismaClient;
   provider: ProviderBindingReconciliationProviderMetadata;
+  /** Existing transactional store capability; never a generic signup writer. */
+  claimExistingMembership?: (
+    identity: ValidatedCloudIdentity,
+    request: FirstUserMembershipClaimRequest,
+  ) => Promise<MembershipResolution | null>;
 }): FirstUserBootstrapCoordinator {
   const db = options.prisma as PrismaDb;
   const { runtime } = options;
@@ -94,6 +100,18 @@ export function createFirstUserBootstrapCoordinator(options: {
           "PLATFORM_BOOTSTRAP_IDEMPOTENCY_CONFLICT",
           "PLATFORM_BOOTSTRAP_CONCURRENT_CONFLICT",
         ].includes(error.code)) {
+          const claim = target.claim;
+          if (claim && options.claimExistingMembership) {
+            const claimed = await options.claimExistingMembership(identity, {
+              operationId: claim.operationId,
+              organizationId: claim.organizationId,
+              workspaceId: claim.workspaceId,
+              membershipId: claim.membershipId,
+              legacyUserId: claim.legacyUserId,
+              repositoryId: claim.repositoryId,
+            });
+            if (claimed) return null;
+          }
           // Do not turn the first-user path into an account-enumeration API.
           // An unknown identity in an initialized/partial platform remains
           // fail-closed without revealing which durable rows exist.

@@ -132,6 +132,19 @@ function loadPlatformBootstrapConfig(env: NodeJS.ProcessEnv): PlatformBootstrapC
       organizationDisplayName: boundedConfigText(requiredEnv(env, "PLANLOOP_FIRST_USER_BOOTSTRAP_ORGANIZATION_DISPLAY_NAME", "PLANLOOP_FIRST_USER_BOOTSTRAP_ENABLED"), "PLANLOOP_FIRST_USER_BOOTSTRAP_ORGANIZATION_DISPLAY_NAME", 256),
       workspaceSlug: boundedConfigSlug(requiredEnv(env, "PLANLOOP_FIRST_USER_BOOTSTRAP_WORKSPACE_SLUG", "PLANLOOP_FIRST_USER_BOOTSTRAP_ENABLED"), "PLANLOOP_FIRST_USER_BOOTSTRAP_WORKSPACE_SLUG"),
       workspaceDisplayName: boundedConfigText(requiredEnv(env, "PLANLOOP_FIRST_USER_BOOTSTRAP_WORKSPACE_DISPLAY_NAME", "PLANLOOP_FIRST_USER_BOOTSTRAP_ENABLED"), "PLANLOOP_FIRST_USER_BOOTSTRAP_WORKSPACE_DISPLAY_NAME", 256),
+      ...(env.PLANLOOP_FIRST_USER_CLAIM_ENABLED === "true"
+        ? {
+          claim: {
+            enabled: true as const,
+            operationId: assertUuid(requiredEnv(env, "PLANLOOP_FIRST_USER_CLAIM_OPERATION_ID", "PLANLOOP_FIRST_USER_CLAIM_ENABLED"), "PLANLOOP_FIRST_USER_CLAIM_OPERATION_ID"),
+            organizationId: assertUuid(requiredEnv(env, "PLANLOOP_FIRST_USER_CLAIM_ORGANIZATION_ID", "PLANLOOP_FIRST_USER_CLAIM_ENABLED"), "PLANLOOP_FIRST_USER_CLAIM_ORGANIZATION_ID"),
+            workspaceId: assertUuid(requiredEnv(env, "PLANLOOP_FIRST_USER_CLAIM_WORKSPACE_ID", "PLANLOOP_FIRST_USER_CLAIM_ENABLED"), "PLANLOOP_FIRST_USER_CLAIM_WORKSPACE_ID"),
+            membershipId: assertUuid(requiredEnv(env, "PLANLOOP_FIRST_USER_CLAIM_MEMBERSHIP_ID", "PLANLOOP_FIRST_USER_CLAIM_ENABLED"), "PLANLOOP_FIRST_USER_CLAIM_MEMBERSHIP_ID"),
+            legacyUserId: assertUuid(requiredEnv(env, "PLANLOOP_FIRST_USER_CLAIM_LEGACY_USER_ID", "PLANLOOP_FIRST_USER_CLAIM_ENABLED"), "PLANLOOP_FIRST_USER_CLAIM_LEGACY_USER_ID"),
+            repositoryId: assertUuid(requiredEnv(env, "PLANLOOP_FIRST_USER_CLAIM_REPOSITORY_ID", "PLANLOOP_FIRST_USER_CLAIM_ENABLED"), "PLANLOOP_FIRST_USER_CLAIM_REPOSITORY_ID"),
+          },
+        }
+        : {}),
     }
     : undefined;
 
@@ -460,6 +473,9 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): CloudRu
     }
     if (platformBootstrap.firstUser.organizationSlug !== providerBindingReconciliation.organizationSlug) {
       throw new Error("PLANLOOP_FIRST_USER_BOOTSTRAP_ORGANIZATION_SLUG must match the provider reconciliation organization");
+    }
+    if (platformBootstrap.firstUser.claim && platformBootstrap.firstUser.claim.organizationId !== platformBootstrap.firstUser.organizationId) {
+      throw new Error("PLANLOOP_FIRST_USER_CLAIM_ORGANIZATION_ID must match the first-user bootstrap organization");
     }
   }
   const nativeHumanAuth = loadNativeHumanAuthConfig(env, subjectHashSecret);

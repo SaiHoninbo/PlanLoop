@@ -214,7 +214,12 @@ export async function createProductionServer(
     }
     : undefined;
   const firstUserBootstrap = config.firstPartyHumanAuth && platformBootstrap?.config.firstUser && providerBindingReconciliation
-    ? createFirstUserBootstrapCoordinator({ runtime: platformBootstrap, prisma, provider: config.firstPartyHumanAuth.upstream })
+    ? createFirstUserBootstrapCoordinator({
+      runtime: platformBootstrap,
+      prisma,
+      provider: config.firstPartyHumanAuth.upstream,
+      claimExistingMembership: membershipStore.claimExistingMembershipForFirstUser.bind(membershipStore),
+    })
     : undefined;
   const firstUserEligibility: FirstUserEligibilityReader | undefined = platformBootstrap?.config.firstUser
     ? createFirstUserEligibilityReader({

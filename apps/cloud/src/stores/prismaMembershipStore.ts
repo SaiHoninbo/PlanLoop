@@ -1,5 +1,5 @@
 import { createHash, timingSafeEqual } from "node:crypto";
-import { PrismaClient, MembershipStatus } from "@prisma/client";
+import { Prisma, PrismaClient, MembershipStatus } from "@prisma/client";
 import { classifySubjectHashMatches, deriveSubjectHash, planSubjectHashRehash } from "../subjectIdentity.js";
 import type { ValidatedCloudIdentity } from "../providerBinding.js";
 import { CloudDomainError } from "../errors.js";
@@ -19,6 +19,21 @@ export interface MembershipClaimRequest {
   organizationId: string;
   workspaceId: string;
   membershipId: string;
+}
+
+/**
+ * Exact preservation-first onboarding target.  Unlike the historical
+ * internal-beta request above, every durable edge is fixed by the operation;
+ * the transaction therefore cannot silently select a different User,
+ * Membership, Workspace, or repository.
+ */
+export interface FirstUserMembershipClaimRequest {
+  operationId: string;
+  organizationId: string;
+  workspaceId: string;
+  membershipId: string;
+  legacyUserId: string;
+  repositoryId: string;
 }
 
 export interface SubjectHashRehashResult {
@@ -372,6 +387,143 @@ export class PrismaMembershipStore implements OwnerSubjectRebindPersistence, Own
       });
     } catch (error) {
       if (error instanceof RecoveryNotAppliedError) return null;
+      throw error;
+    }
+  }
+
+  /**
+   * Preservation-first first-user claim.  This intentionally does not reuse
+   * the internal-beta header path: the exact operation and all target IDs are
+   * checked in the same serializable transaction, and the repository
+   * assignment is read as an invariant but never moved or rewritten.
+   */
+  async claimExistingMembershipForFirstUser(
+    identity: ValidatedCloudIdentity,
+    request: FirstUserMembershipClaimRequest,
+  ): Promise<MembershipResolution | null> {
+    if (
+      identity.organizationId !== request.organizationId
+      || !identity.subject.trim()
+      || !isUuid(request.operationId)
+      || !isUuid(request.organizationId)
+      || !isUuid(request.workspaceId)
+      || !isUuid(request.membershipId)
+      || !isUuid(request.legacyUserId)
+      || !isUuid(request.repositoryId)
+    ) return null;
+
+    const subjectHash = deriveSubjectHash(
+      identity.subjectHashIssuer ?? identity.normalizedIssuer,
+      identity.subjectHashSubject ?? identity.subject,
+      this.subjectHashSecret,
+    );
+
+    try {
+      return await this.prisma.$transaction(async (tx) => {
+        const workspace = await tx.workspace.findUnique({
+          where: { id: request.workspaceId },
+          select: { id: true, organizationId: true, active: true, organization: { select: { active: true } } },
+        });
+        if (!workspace || !workspace.active || !workspace.organization.active || workspace.organizationId !== request.organizationId) return null;
+
+        const provider = await tx.organizationIdentityProvider.findUnique({
+          where: { id: identity.providerBindingId },
+          select: { id: true, organizationId: true, normalizedIssuer: true, enabled: true },
+        });
+        if (!provider || !provider.enabled || provider.organizationId !== request.organizationId || provider.normalizedIssuer !== identity.normalizedIssuer) return null;
+
+        const targetMembership = await tx.membership.findUnique({
+          where: { id_workspaceId: { id: request.membershipId, workspaceId: request.workspaceId } },
+          select: { id: true, userId: true, workspaceId: true, role: true, status: true },
+        });
+        if (!targetMembership || targetMembership.role !== "workspace_owner" || targetMembership.status !== MembershipStatus.ACTIVE) return null;
+
+        const repository = await tx.logicalRepository.findUnique({
+          where: { id: request.repositoryId },
+          select: { id: true, organizationId: true, workspaceId: true, status: true },
+        });
+        if (
+          !repository
+          || repository.organizationId !== request.organizationId
+          || repository.workspaceId !== request.workspaceId
+          || repository.status !== "ACTIVE"
+        ) return null;
+
+        const assignment = await tx.membershipRepositoryAssignment.findUnique({
+          where: { membershipId_repositoryId: { membershipId: request.membershipId, repositoryId: request.repositoryId } },
+          select: { organizationId: true, workspaceId: true, membershipId: true, repositoryId: true },
+        });
+        if (
+          !assignment
+          || assignment.organizationId !== request.organizationId
+          || assignment.workspaceId !== request.workspaceId
+          || assignment.membershipId !== request.membershipId
+          || assignment.repositoryId !== request.repositoryId
+        ) return null;
+
+        const existingUser = await tx.user.findUnique({ where: { subjectHash }, select: { id: true, active: true } });
+        if (existingUser) {
+          // A retry after a committed claim is a safe no-op only when the
+          // exact Membership already points at the same canonical User.
+          const bound = await tx.membership.findUnique({
+            where: { id_workspaceId: { id: request.membershipId, workspaceId: request.workspaceId } },
+            select: { id: true, userId: true, role: true, status: true },
+          });
+          if (existingUser.active && bound?.userId === existingUser.id && bound.role === "workspace_owner" && bound.status === MembershipStatus.ACTIVE) {
+            return { membershipActive: true, role: bound.role, membershipId: bound.id, userId: bound.userId };
+          }
+          return null;
+        }
+
+        const legacyUser = await tx.user.findUnique({ where: { id: request.legacyUserId }, select: { id: true, active: true } });
+        if (!legacyUser?.active || targetMembership.userId !== request.legacyUserId) return null;
+
+        const otherActiveMemberships = await tx.membership.count({
+          where: { userId: request.legacyUserId, status: MembershipStatus.ACTIVE, id: { not: request.membershipId } },
+        });
+        if (otherActiveMemberships !== 0) return null;
+
+        const claimedUser = await tx.user.create({ data: { subjectHash }, select: { id: true } });
+        const updated = await tx.membership.updateMany({
+          where: {
+            id: request.membershipId,
+            workspaceId: request.workspaceId,
+            userId: request.legacyUserId,
+            role: "workspace_owner",
+            status: MembershipStatus.ACTIVE,
+          },
+          data: { userId: claimedUser.id },
+        });
+        if (updated.count !== 1) throw new RecoveryNotAppliedError("first-user claim target changed during transaction");
+
+        await tx.auditEvent.create({
+          data: {
+            organizationId: request.organizationId,
+            actorUserId: claimedUser.id,
+            action: "FIRST_USER_MEMBERSHIP_CLAIMED",
+            resourceType: "MEMBERSHIP",
+            resourceId: request.membershipId,
+            metadata: {
+              source: "preservation-first-human-claim",
+              operationId: request.operationId,
+              organizationId: request.organizationId,
+              workspaceId: request.workspaceId,
+              membershipId: request.membershipId,
+              legacyUserId: request.legacyUserId,
+              repositoryId: request.repositoryId,
+              legacyUserPreserved: true,
+              membershipFieldsPreserved: true,
+              repositoryPreserved: true,
+              rowsDeleted: 0,
+            },
+          },
+        });
+
+        return { membershipActive: true, role: targetMembership.role, membershipId: targetMembership.id, userId: claimedUser.id };
+      }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+    } catch (error) {
+      if (error instanceof RecoveryNotAppliedError) return null;
+      if (error instanceof Prisma.PrismaClientKnownRequestError && (error.code === "P2002" || error.code === "P2034")) return null;
       throw error;
     }
   }

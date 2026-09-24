@@ -55,6 +55,16 @@ function runtime(prisma: any): PlatformBootstrapRuntime {
   };
 }
 
+const claimTarget = {
+  enabled: true as const,
+  operationId: "00000000-0000-4000-8000-000000000013",
+  organizationId,
+  workspaceId: "00000000-0000-4000-8000-000000000014",
+  membershipId: "00000000-0000-4000-8000-000000000015",
+  legacyUserId: "00000000-0000-4000-8000-000000000016",
+  repositoryId: "00000000-0000-4000-8000-000000000017",
+};
+
 function identity(overrides: Record<string, unknown> = {}) {
   return {
     subject: "external-subject",
@@ -165,6 +175,58 @@ describe("first-user bootstrap coordinator", () => {
       $transaction: vi.fn(async (callback: (tx: any) => Promise<unknown>) => callback(transaction.tx)),
     };
     const coordinator = createFirstUserBootstrapCoordinator({ runtime: runtime(prisma), prisma: prisma as any, provider });
+    await expect(coordinator.ensureCanonicalIdentity(identity())).rejects.toMatchObject({ code: "HUMAN_AUTH_IDENTITY_NOT_PROVISIONED" });
+  });
+
+  it("bridges an initialized graph through the exact preservation-first claim capability", async () => {
+    const transaction = emptyTransaction();
+    transaction.state.organizations.push({ id: organizationId });
+    const prisma = {
+      user: { findUnique: vi.fn().mockResolvedValue(null) },
+      $transaction: vi.fn(async (callback: (tx: any) => Promise<unknown>) => callback(transaction.tx)),
+    };
+    const claimExistingMembership = vi.fn().mockResolvedValue({
+      membershipActive: true,
+      role: "workspace_owner",
+      membershipId: claimTarget.membershipId,
+      userId: "00000000-0000-4000-8000-000000000099",
+    });
+    const configuredRuntime = runtime(prisma);
+    configuredRuntime.config.firstUser!.claim = claimTarget;
+    const coordinator = createFirstUserBootstrapCoordinator({
+      runtime: configuredRuntime,
+      prisma: prisma as any,
+      provider,
+      claimExistingMembership,
+    });
+
+    await expect(coordinator.ensureCanonicalIdentity(identity())).resolves.toBeNull();
+    expect(claimExistingMembership).toHaveBeenCalledWith(identity(), {
+      operationId: claimTarget.operationId,
+      organizationId: claimTarget.organizationId,
+      workspaceId: claimTarget.workspaceId,
+      membershipId: claimTarget.membershipId,
+      legacyUserId: claimTarget.legacyUserId,
+      repositoryId: claimTarget.repositoryId,
+    });
+  });
+
+  it("keeps the initialized graph fail-closed when the exact claim does not apply", async () => {
+    const transaction = emptyTransaction();
+    transaction.state.organizations.push({ id: organizationId });
+    const prisma = {
+      user: { findUnique: vi.fn().mockResolvedValue(null) },
+      $transaction: vi.fn(async (callback: (tx: any) => Promise<unknown>) => callback(transaction.tx)),
+    };
+    const configuredRuntime = runtime(prisma);
+    configuredRuntime.config.firstUser!.claim = claimTarget;
+    const coordinator = createFirstUserBootstrapCoordinator({
+      runtime: configuredRuntime,
+      prisma: prisma as any,
+      provider,
+      claimExistingMembership: vi.fn().mockResolvedValue(null),
+    });
+
     await expect(coordinator.ensureCanonicalIdentity(identity())).rejects.toMatchObject({ code: "HUMAN_AUTH_IDENTITY_NOT_PROVISIONED" });
   });
 });
