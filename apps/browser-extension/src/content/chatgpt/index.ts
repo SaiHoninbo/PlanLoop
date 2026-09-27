@@ -29,6 +29,7 @@ import {
   persistQuickActionToolbarCollapse,
 } from "./settings.js";
 import {
+  activeComposerMount,
   createQuickActionUi,
   fillComposer,
   submitComposer,
@@ -1020,6 +1021,7 @@ function quickActionResultMessage(result: QuickActionCommandResult): { message: 
 }
 
 function renderQuickActionUi(root: HTMLElement, messages: readonly HTMLElement[], streaming: boolean): void {
+  const composerMount = activeComposerMount(document);
   const pinnedIds = currentPinnedMessageIds();
   for (const message of messages) {
     if (pinnedIds.has(message.dataset.messageId?.trim() ?? "")) message.dataset.planloopPinned = "true";
@@ -1040,9 +1042,13 @@ function renderQuickActionUi(root: HTMLElement, messages: readonly HTMLElement[]
     pinnedIds: pinnedIdList,
     streaming,
   });
-  if (quickActionUi && quickActionUiRoot === root && quickActionUiSignature === signature) return;
-  quickActionUi?.dispose();
-  quickActionUi = null;
+  if (
+    quickActionUi
+    && quickActionUiRoot === root
+    && quickActionUiSignature === signature
+    && quickActionUi.isMountedTo(composerMount)
+  ) return;
+  disposeQuickActionUi();
   quickActionUiRoot = root;
   quickActionUiSignature = signature;
   if (enabledActions.length === 0 && !document.querySelector(SELECTORS.composer)) return;
@@ -1064,10 +1070,18 @@ function renderQuickActionUi(root: HTMLElement, messages: readonly HTMLElement[]
     onToolbarCollapseChange: collapsed => {
       void persistQuickActionToolbarCollapse(collapsed).catch(() => undefined);
     },
+    onComposerMountChange: () => schedule(),
     canPin: canPinMessage,
     isPinned: isPinnedMessage,
     onTogglePin: message => { void togglePinnedMessage(message); },
   });
+}
+
+function disposeQuickActionUi(): void {
+  quickActionUi?.dispose();
+  quickActionUi = null;
+  quickActionUiRoot = null;
+  quickActionUiSignature = "";
 }
 
 const controlPhases: readonly BenchmarkPhase[] = [
@@ -1190,6 +1204,8 @@ function reconcile(): void {
   try {
     const health = inspectSelectorHealth(document);
     if (health.health !== "HEALTHY" || !health.root) {
+      disposeQuickActionUi();
+      disposeCollapseSession(true);
       markState("FAIL_OPEN_SELECTOR_UNHEALTHY");
       closeBootstrap();
       return;
@@ -1333,6 +1349,21 @@ function containsConversationBoundary(node: Node): boolean {
   );
 }
 
+function containsConversationRoot(node: Node): boolean {
+  if (!(node instanceof Element)) return false;
+  return node.matches(SELECTORS.conversationRoot) || Boolean(node.querySelector(SELECTORS.conversationRoot));
+}
+
+function removesActiveConversationRoot(node: Node): boolean {
+  return Boolean(activeConversationRoot
+    && (node === activeConversationRoot || (node instanceof Element && node.contains(activeConversationRoot))));
+}
+
+function containsComposerBoundary(node: Node): boolean {
+  if (!(node instanceof Element)) return false;
+  return node.matches(SELECTORS.composer) || Boolean(node.querySelector(SELECTORS.composer));
+}
+
 function containsReadableText(node: Node): boolean {
   const element = node instanceof Element ? node : node.parentElement;
   if (isExtensionOwnedNode(element)) return false;
@@ -1378,10 +1409,14 @@ function setConversationObserver(root: HTMLElement | null): void {
   observer = new MutationObserver(records => {
     const navigationRelevant = records.some(shouldRefreshNavigationForMutation);
     const conversationRelevant = records.some(mutationAffectsConversation);
-    if (!navigationRelevant && !conversationRelevant) return;
+    const composerRelevant = records.some(record =>
+      record.type === "childList"
+        && [...record.addedNodes, ...record.removedNodes].some(containsComposerBoundary),
+    );
+    if (!navigationRelevant && !conversationRelevant && !composerRelevant) return;
     observerCallbackCount += 1;
     if (navigationRelevant) scheduleNavigationRefresh();
-    if (conversationRelevant) schedule();
+    if (conversationRelevant || composerRelevant) schedule();
   });
   observer.observe(root, {
     subtree: true,
@@ -1396,10 +1431,14 @@ function connect(): void {
   if (observer || routeObserverCleanup || document.hidden || !runtimeEnabled()) return;
   ensureFloatingLogo();
   rootDiscoveryObserver = new MutationObserver(records => {
-    const relevant = records.some(record =>
-      [...record.addedNodes, ...record.removedNodes].some(containsConversationBoundary),
+    const activeRootRemoved = records.some(record =>
+      [...record.removedNodes].some(removesActiveConversationRoot),
     );
-    if (!relevant) return;
+    const rootMayHaveBeenReplaced = !activeConversationRoot || !activeConversationRoot.isConnected || activeRootRemoved;
+    const replacementRootAdded = rootMayHaveBeenReplaced && records.some(record =>
+      [...record.addedNodes].some(containsConversationRoot),
+    );
+    if (!activeRootRemoved && !replacementRootAdded) return;
     observerCallbackCount += 1;
 
     // Attach to the replacement root immediately. This lets the observer see
@@ -1415,7 +1454,7 @@ function connect(): void {
     schedule();
   });
   const discoveryTarget = document.body ?? document.documentElement;
-  rootDiscoveryObserver.observe(discoveryTarget, { childList: true });
+  rootDiscoveryObserver.observe(discoveryTarget, { childList: true, subtree: true });
   setConversationObserver(document.querySelector<HTMLElement>(SELECTORS.conversationRoot));
   routeObserverCleanup = createRouteObserver(window, () => {
     floatingLogo?.closeMenu();
@@ -1456,10 +1495,7 @@ function disconnect(): void {
     performanceSendTimer = null;
   }
   pendingPerformanceSnapshot = null;
-  quickActionUi?.dispose();
-  quickActionUi = null;
-  quickActionUiRoot = null;
-  quickActionUiSignature = "";
+  disposeQuickActionUi();
   navigationObserver?.disconnect();
   navigationObserver = null;
   if (navigationScrollListener) window.removeEventListener("scroll", navigationScrollListener, true);

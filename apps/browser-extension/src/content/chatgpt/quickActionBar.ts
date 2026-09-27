@@ -178,6 +178,7 @@ function deliverCommandFeedback(
 
 export interface QuickActionUiHandle {
   dispose(): void;
+  isMountedTo(mount: ComposerMount | null): boolean;
 }
 
 export interface QuickActionUiCallbacks {
@@ -195,6 +196,7 @@ export interface QuickActionUiCallbacks {
   ): QuickActionCommandOutcome;
   onCommandFeedback?(result: QuickActionCommandResult): void;
   onToolbarCollapseChange(collapsed: boolean): void;
+  onComposerMountChange?(): void;
   canPin(message: HTMLElement): boolean;
   isPinned(message: HTMLElement): boolean;
   onTogglePin(message: HTMLElement): void;
@@ -245,14 +247,64 @@ function isUsableComposer(composer: HTMLElement): boolean {
   return true;
 }
 
-function activeComposer(document: Document): HTMLElement | null {
-  const candidates = [...document.querySelectorAll<HTMLElement>(SELECTORS.composer)]
+interface VisibleComposerCandidate {
+  composer: HTMLElement;
+  rect: DOMRect;
+}
+
+export interface ComposerMount {
+  composer: HTMLElement;
+  anchor: HTMLElement;
+}
+
+function visibleComposerCandidates(document: Document): VisibleComposerCandidate[] {
+  return [...document.querySelectorAll<HTMLElement>(SELECTORS.composer)]
+    .filter(composer => composer.isConnected)
     .filter(composer => !composer.closest("[data-message-author-role]"))
-    .filter(isUsableComposer);
-  // Focus is not an ownership signal.  When multiple non-history editors are
-  // visible, an unscoped caller must fail closed instead of guessing which
-  // one is the new-message composer.
-  return candidates.length === 1 ? candidates[0] ?? null : null;
+    .filter(isUsableComposer)
+    .map(composer => ({ composer, rect: composer.getBoundingClientRect() }))
+    .filter(({ rect }) => rect.width > 0 && rect.height > 0);
+}
+
+function activeComposer(document: Document): HTMLElement | null {
+  const candidates = visibleComposerCandidates(document);
+  // Unscoped editing and send operations must not guess when the page exposes
+  // multiple usable editors. Toolbar placement has a separate active-mount
+  // resolver, while commands stay fail closed unless explicitly bound.
+  return candidates.length === 1 ? candidates[0]?.composer ?? null : null;
+}
+
+export function activeComposerMount(document: Document): ComposerMount | null {
+  const candidates = visibleComposerCandidates(document);
+  if (candidates.length === 0) return null;
+  if (candidates.length === 1) {
+    const composer = candidates[0]!.composer;
+    return { composer, anchor: composer.closest("form") ?? composer };
+  }
+  const focusedElement = document.activeElement;
+  const focused = candidates.filter(({ composer }) =>
+    composer === focusedElement
+      || (focusedElement instanceof Node && composer.contains(focusedElement)),
+  );
+  let selected: HTMLElement | null = focused.length === 1 ? focused[0]!.composer : null;
+  if (focused.length > 1) return null;
+
+  if (!selected) {
+    // ChatGPT can briefly keep more than one visible editor during a composer
+    // transition. The new-message composer is the lowest editor in the viewport;
+    // retain the fail-closed behavior when geometry cannot distinguish a tie.
+    const lowestBottom = Math.max(...candidates.map(candidate => candidate.rect.bottom));
+    const bottommost = candidates.filter(candidate => Math.abs(candidate.rect.bottom - lowestBottom) < 1);
+    if (bottommost.length !== 1) return null;
+    selected = bottommost[0]!.composer;
+  }
+  const composer = selected;
+  return { composer, anchor: composer.closest("form") ?? composer };
+}
+
+function containsComposerBoundary(node: Node): boolean {
+  if (!(node instanceof Element)) return false;
+  return node.matches(SELECTORS.composer) || Boolean(node.querySelector(SELECTORS.composer));
 }
 
 function authoritativeClipboardComposer(document: Document): HTMLElement | null {
@@ -1868,6 +1920,9 @@ function createToolbar(
 
   container.append(content, collapse);
   updateCollapse(collapsed);
+  for (const existing of document.querySelectorAll<HTMLElement>('[data-planloop-quick-actions="true"]')) {
+    existing.remove();
+  }
   anchor.before(container);
   return container;
 }
@@ -1933,8 +1988,9 @@ export function createQuickActionUi(
     onCollapseChange: callbacks.onToolbarCollapseChange,
   };
 
-  const composer = activeComposer(document);
-  const composerAnchor = composer?.closest("form") ?? composer;
+  const composerMount = activeComposerMount(document);
+  const composer = composerMount?.composer ?? null;
+  const composerAnchor = composerMount?.anchor ?? null;
   composerToolbar = composerAnchor
     ? createToolbar(
       document,
@@ -1950,6 +2006,7 @@ export function createQuickActionUi(
   let toolbarLayoutFrame: number | null = null;
   let toolbarLayoutFrameType: "raf" | "timeout" | null = null;
   let toolbarGeometryObserver: ResizeObserver | null = null;
+  let composerMountObserver: MutationObserver | null = null;
   let appliedToolbarTranslateX = 0;
   let toolbarLayoutDisposed = false;
 
@@ -2003,6 +2060,21 @@ export function createQuickActionUi(
     }
   };
 
+  const MutationObserverConstructor = document.defaultView?.MutationObserver;
+  if (composerAnchor && MutationObserverConstructor) {
+    composerMountObserver = new MutationObserverConstructor(records => {
+      const mountChanged = records.some(record =>
+        [...record.addedNodes, ...record.removedNodes].some(containsComposerBoundary),
+      );
+      if (mountChanged) callbacks.onComposerMountChange?.();
+    });
+    const observedTargets = new Set<Node>([composerAnchor]);
+    if (composerAnchor.parentElement) observedTargets.add(composerAnchor.parentElement);
+    for (const target of observedTargets) {
+      composerMountObserver.observe(target, { childList: true, subtree: target === composerAnchor });
+    }
+  }
+
   const pin = document.createElement("button");
   pin.type = "button";
   pin.dataset.planloopOwned = "quick-actions";
@@ -2047,6 +2119,16 @@ export function createQuickActionUi(
   };
 
   const handle: QuickActionUiHandle = {
+    isMountedTo: mount => {
+      const nextComposer = mount?.composer ?? null;
+      const nextAnchor = mount?.anchor ?? null;
+      if (composer !== nextComposer || composerAnchor !== nextAnchor) return false;
+      if (!composerAnchor) return composerToolbar === null;
+      return Boolean(composerToolbar?.isConnected
+        && composerAnchor.isConnected
+        && composerToolbar.parentElement === composerAnchor.parentElement
+        && composerToolbar.nextElementSibling === composerAnchor);
+    },
     dispose: () => {
       toolbarLayoutDisposed = true;
       composerToolbar?.remove();
@@ -2054,6 +2136,8 @@ export function createQuickActionUi(
       stopCompositionTracking();
       toolbarGeometryObserver?.disconnect();
       toolbarGeometryObserver = null;
+      composerMountObserver?.disconnect();
+      composerMountObserver = null;
       if (toolbarLayoutFrame !== null) {
         const view = document.defaultView;
         if (toolbarLayoutFrameType === "raf") view?.cancelAnimationFrame(toolbarLayoutFrame);

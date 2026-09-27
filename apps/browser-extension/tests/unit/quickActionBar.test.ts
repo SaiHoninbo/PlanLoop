@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { JSDOM } from "jsdom";
 import {
+  activeComposerMount,
   createQuickActionUi,
   fillComposer,
   isMessageOccluded,
@@ -43,12 +44,45 @@ function createDom(
     MutationObserver: dom.window.MutationObserver,
     window: dom.window,
   });
+  [...dom.window.document.querySelectorAll<HTMLElement>("textarea, [contenteditable='true']")]
+    .forEach((composer, index) => {
+      Object.defineProperty(composer, "getBoundingClientRect", {
+        configurable: true,
+        value: () => new dom.window.DOMRect(0, 100 + index * 80, 240, 32),
+      });
+    });
   return dom;
 }
 
 afterEach(() => {
   vi.useRealTimers();
   Object.assign(globalThis, originalGlobals);
+});
+
+describe("active composer resolution", () => {
+  it("does not treat a shared form's focused submit control as focus for every composer", () => {
+    const dom = createDom(`
+      <main>
+        <form id="shared-composer-form">
+          <textarea id="upper-composer" aria-label="Message"></textarea>
+          <textarea id="lower-composer" aria-label="Message"></textarea>
+          <button id="shared-submit" type="button">Send</button>
+        </form>
+      </main>
+    `);
+    const upper = dom.window.document.querySelector<HTMLTextAreaElement>("#upper-composer")!;
+    const lower = dom.window.document.querySelector<HTMLTextAreaElement>("#lower-composer")!;
+    Object.defineProperty(upper, "getBoundingClientRect", {
+      value: () => new dom.window.DOMRect(0, 100, 240, 32),
+    });
+    Object.defineProperty(lower, "getBoundingClientRect", {
+      value: () => new dom.window.DOMRect(0, 300, 240, 32),
+    });
+    dom.window.document.querySelector<HTMLButtonElement>("#shared-submit")!.focus();
+
+    expect(activeComposerMount(dom.window.document)?.composer).toBe(lower);
+    dom.window.close();
+  });
 });
 
 function markRendered(button: HTMLButtonElement): void {
