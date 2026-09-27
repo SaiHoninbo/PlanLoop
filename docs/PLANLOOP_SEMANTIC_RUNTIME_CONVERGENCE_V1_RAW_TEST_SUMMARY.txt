@@ -1,0 +1,93 @@
+PLANLOOP_SEMANTIC_RUNTIME_CONVERGENCE_V1
+RAW_TEST_SUMMARY
+generated_at=2026-09-25 Asia/Taipei
+
+[shared-contracts]
+cwd=packages/shared-contracts
+command=npm run check && npm run build && npm test -- --reporter=dot
+exit_code=0
+stdout_summary:
+Test Files  31 passed (31)
+Tests       242 passed (242)
+
+[cloud]
+cwd=apps/cloud
+command=npm run check && npm run build && npm test -- --reporter=dot
+exit_code=0
+stdout_summary:
+Test Files  107 passed | 17 skipped (124)
+Tests       625 passed | 106 skipped (731)
+
+[cloud-prisma-source]
+cwd=apps/cloud
+command=DATABASE_URL=postgresql://localhost/planloop npm run prisma:validate
+exit_code=0
+stdout_summary:
+The schema at prisma/schema.prisma is valid 🚀
+
+[cloud-integration]
+cwd=apps/cloud
+command=npm run test:integration
+exit_code=0
+stdout_summary:
+Test Files  1 passed | 3 skipped (4)
+Tests       2 passed | 63 skipped (65)
+note=The skipped files are the database-gated integration lanes; no live PostgreSQL migration or semantic closure runtime was exercised.
+
+[codex-companion]
+cwd=runtimes/codex-companion
+command=npm run check && npm run build && npm test
+exit_code=0
+stdout_summary:
+tests 183
+pass 181
+fail 0
+skipped 2
+
+[planloop-mcp]
+cwd=components/planloop-mcp
+command=npm run check && npm run build && npm test
+exit_code=0
+stdout_summary:
+tests 573
+pass 572
+fail 0
+skipped 1
+
+[repository-hygiene]
+cwd=.
+command=git diff --check
+exit_code=0
+
+[gpl-ma-validator-readback]
+cwd=.
+command=node --test tools/gpl-ma/tests/contract-validation.test.mjs
+exit_code=1
+stdout_summary:
+tests 13
+pass 10
+fail 3
+skipped 0
+failure=COMMAND_CWD_MISMATCH at $.sourceIdentity.commandRecords: Command cwd must be the target repo: REPO_IDENTITY
+classification=NOT_PROVEN_BASELINE_FIXTURE_PATH_MISMATCH
+note=The historical GPL-MA fixture records /Users/md/Antigravity MD/PlanLoop, while this fresh checkout is /Users/boss/MD Codex/PlanLoop. No GPL-MA historical bytes were rewritten to hide or absorb that mismatch.
+
+[document-parse]
+command=node JSON.parse checks for G2, GPL-MA contract, and PLANLOOP_SEMANTIC_RUNTIME_SUPERSESSION_V1
+exit_code=0
+stdout_summary=document JSON parse PASS
+
+[bounded-repair-evidence]
+goal_binding_readback=V1_FROZEN_V2_EXPLICIT_NEGOTIATION
+post_closure_fence=PASS
+terminal_statuses=CLOSED_PASS,CLOSED_PASS_WITH_DECLARED_LIMITS,CLOSED_NOT_ACHIEVED,CANCELLED
+semantic_revision=FULL_GOAL_CLOSURE_TRUTH_MONOTONIC_INTEGER_CAS
+closure_authority=TRANSACTION_LOCAL_RE_READ_AND_LOCK
+targeted_compatibility_and_race_regressions=15_PASS
+claim_requiredness=EXPLICIT_AND_SEPARATE_FROM_CRITICALITY
+resource_finalization=OPEN_RESERVATIONS_BLOCK_CLOSURE
+resource_invariant=NEGATIVE_AVAILABLE_AND_RESERVE_OVERCOMMIT_REJECTED
+verification_history=APPEND_ONLY_HISTORICAL_ROW_PRESERVED
+supersession_precedence=CHECKED_IN_MANIFEST_RESOLVER_TESTED
+live_postgres_migration=NOT_PROVEN
+live_postgres_concurrency=NOT_PROVEN

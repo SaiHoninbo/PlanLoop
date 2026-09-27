@@ -7,7 +7,7 @@ import {
   evaluateGoalGitCustody,
   goalGitCustodyIdentityDigest,
   parseWriterLease,
-  parseGoalContractPayload,
+  parseGoalContractPayloadByVersion,
   parseGoalVersionPredecessorAnchor,
   parseGoalGitCustodyEvaluationInput,
   type GoalVersionPredecessorAnchor,
@@ -560,7 +560,7 @@ export async function assertAuthoritativePredecessorAnchor(
       fail("GOAL_PREDECESSOR_HISTORICAL_STATE_MISMATCH", "the predecessor GoalVersion contract authority is invalid");
     }
     try {
-      const contractPayload = parseGoalContractPayload(version.contractPayload);
+      const contractPayload = parseGoalContractPayloadByVersion(version.contractPayload, version.contractSchemaVersion);
       const contractDigest = createHash("sha256").update(canonicalGoalVersionBytes(contractPayload, version.contractSchemaVersion)).digest("hex");
       if (contractDigest !== version.contractDigest.toLowerCase()) {
         fail("GOAL_PREDECESSOR_HISTORICAL_STATE_MISMATCH", "the predecessor GoalVersion contract digest is invalid");

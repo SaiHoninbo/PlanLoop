@@ -159,6 +159,11 @@ model Organization {
   capabilityPolicies WorkspaceCapabilityPolicy[]
   capabilityPolicyOverrides WorkspaceCapabilityPolicyOverride[]
   humanIdentityBindings HumanIdentityBinding[]
+  claims Claim[]
+  evidenceItems EvidenceItem[]
+  verifications Verification[]
+  claimEvidenceEdges ClaimEvidenceEdge[]
+  resourceLedgerEntries ResourceLedgerEntry[]
 }
 
 /// Provider-backed identity compatibility remains durable, but is not the
@@ -281,6 +286,11 @@ model Workspace {
   engineeringProposalDecisions EngineeringProposalDecision[]
   capabilityPolicy WorkspaceCapabilityPolicy?
   capabilityPolicyOverrides WorkspaceCapabilityPolicyOverride[]
+  claims Claim[]
+  evidenceItems EvidenceItem[]
+  verifications Verification[]
+  claimEvidenceEdges ClaimEvidenceEdge[]
+  resourceLedgerEntries ResourceLedgerEntry[]
   @@unique([organizationId, slug])
   @@unique([id, organizationId])
   @@index([organizationId, active])
@@ -598,6 +608,8 @@ model Goal {
   codexGoalId    String?  @unique
   planloopGoalRef String? @unique
   status         String   @default("ACTIVE")
+  /// Monotonic semantic graph head revision used by closure CAS.
+  semanticRevision Int @default(0)
   createdByUserId String  @db.Uuid
   createdAt      DateTime @default(now())
   updatedAt      DateTime @updatedAt
@@ -617,8 +629,140 @@ model Goal {
   providerGoalBindingAttestations ProviderGoalBindingAttestation[]
   genesisBootstraps GenesisBootstrap[]
   engineeringIntents EngineeringIntent[]
+  claims Claim[]
+  evidenceItems EvidenceItem[]
+  verifications Verification[]
+  claimEvidenceEdges ClaimEvidenceEdge[]
+  resourceLedgerEntries ResourceLedgerEntry[]
   @@unique([id, organizationId, workspaceId])
   @@index([workspaceId, status])
+}
+
+/// Canonical semantic claim projection. This is a small durable core, not a
+/// copy of provider logs or a second context store.
+model Claim {
+  id                   String   @id @default(uuid()) @db.Uuid
+  organizationId       String   @db.Uuid
+  workspaceId          String   @db.Uuid
+  goalId               String   @db.Uuid
+  claimKey             String
+  proposition          String
+  scope                Json
+  required             Boolean  @default(true)
+  criticality          String
+  applicability        String
+  epistemicState       String   @default("UNVERIFIED")
+  sourceV1State        String?
+  classificationReason String   @default("NONE")
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
+  organization         Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  workspace            Workspace @relation(fields: [workspaceId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  goal                 Goal @relation(fields: [goalId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict)
+  verifications        Verification[]
+  evidenceEdges        ClaimEvidenceEdge[]
+  @@unique([id, organizationId, workspaceId], map: "Claim_id_scope_key")
+  @@unique([goalId, claimKey], map: "Claim_goal_claim_key")
+  @@index([organizationId, workspaceId, goalId, applicability])
+  @@index([goalId, epistemicState])
+}
+
+/// Bounded semantic evidence metadata. Payload bytes stay at their existing
+/// artifact/provenance boundary; only digest and references are canonical.
+model EvidenceItem {
+  id                   String   @id @default(uuid()) @db.Uuid
+  organizationId       String   @db.Uuid
+  workspaceId          String   @db.Uuid
+  goalId               String   @db.Uuid
+  evidenceClass        String
+  payloadDigest        String
+  observedAt           DateTime
+  freshnessExpiresAt   DateTime?
+  provenance           Json
+  scope                Json
+  sourceRef            String?
+  artifactRefs         Json
+  createdAt            DateTime @default(now())
+  organization         Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  workspace            Workspace @relation(fields: [workspaceId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  goal                 Goal @relation(fields: [goalId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict)
+  verificationEdges    ClaimEvidenceEdge[]
+  @@unique([id, organizationId, workspaceId], map: "EvidenceItem_id_scope_key")
+  @@unique([goalId, payloadDigest, evidenceClass], map: "EvidenceItem_goal_digest_class_key")
+  @@index([goalId, observedAt])
+  @@index([goalId, freshnessExpiresAt])
+}
+
+/// Append-only proof result. Verifier identity is strategy metadata and may be
+/// null; it is never part of the semantic Claim identity.
+model Verification {
+  id                   String   @id @default(uuid()) @db.Uuid
+  organizationId       String   @db.Uuid
+  workspaceId          String   @db.Uuid
+  goalId               String   @db.Uuid
+  claimId              String   @db.Uuid
+  epistemicState       String
+  classificationReason String   @default("NONE")
+  sourceV1State        String?
+  evidenceItemIds      Json
+  evaluatedAt          DateTime
+  verifierId           String?
+  verifierVersion      String?
+  independent          Boolean  @default(false)
+  complete             Boolean  @default(false)
+  fresh                Boolean  @default(true)
+  obligationIds        Json
+  createdAt            DateTime @default(now())
+  organization         Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  workspace            Workspace @relation(fields: [workspaceId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  goal                 Goal @relation(fields: [goalId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict)
+  claim                Claim @relation(fields: [claimId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict)
+  @@unique([id, organizationId, workspaceId], map: "Verification_id_scope_key")
+  @@index([goalId, claimId, evaluatedAt])
+}
+
+/// Explicit graph edge; evidence does not become relevant to another Goal by
+/// sharing an actor, digest, or provider identity.
+model ClaimEvidenceEdge {
+  id             String   @id @default(uuid()) @db.Uuid
+  organizationId String   @db.Uuid
+  workspaceId    String   @db.Uuid
+  goalId         String   @db.Uuid
+  claimId        String   @db.Uuid
+  evidenceItemId String   @db.Uuid
+  relation       String
+  createdAt      DateTime @default(now())
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  workspace      Workspace @relation(fields: [workspaceId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  goal           Goal @relation(fields: [goalId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict)
+  claim          Claim @relation(fields: [claimId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict)
+  evidenceItem   EvidenceItem @relation(fields: [evidenceItemId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict)
+  @@unique([claimId, evidenceItemId, relation], map: "ClaimEvidenceEdge_identity_key")
+  @@index([goalId, claimId])
+  @@index([goalId, evidenceItemId])
+}
+
+/// Goal-level allocation/attribution ledger. It is deliberately not a billing
+/// model; entries are append-only and resources remain scoped to one Goal.
+model ResourceLedgerEntry {
+  id             String   @id @default(uuid()) @db.Uuid
+  organizationId String   @db.Uuid
+  workspaceId    String   @db.Uuid
+  goalId         String   @db.Uuid
+  operation      String
+  resourceType   String
+  quantity       Float
+  unit           String
+  attributionRef String
+  occurredAt     DateTime
+  idempotencyKey String
+  metadata       Json
+  createdAt      DateTime @default(now())
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  workspace      Workspace @relation(fields: [workspaceId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  goal           Goal @relation(fields: [goalId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict)
+  @@unique([goalId, idempotencyKey], map: "ResourceLedgerEntry_goal_idempotency_key")
+  @@index([organizationId, workspaceId, goalId, resourceType, occurredAt])
 }
 
 /// Authoritative mutable head for the pre-Goal Engineering Intent lifecycle.

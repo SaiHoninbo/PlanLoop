@@ -5,6 +5,7 @@ import {
   parseGoalSuccessorRequest,
   parseProviderGoalState,
   parseTerminalizeBlockedGoalRequest,
+  GOAL_CANONICAL_STATES,
   type GoalLifecycleReadback,
   type CloudGoalLifecycleCloseoutReadback,
   type GoalSuccessorRequest,
@@ -184,7 +185,7 @@ async function readback(tx: Tx, goalId: string): Promise<GoalLifecycleReadback> 
 }
 
 export function assertGoalIsResumable(goal: { status?: string | null; runtimeDisposition?: string | null }): void {
-  if (goal.runtimeDisposition || goal.status === "BLOCKED") {
+  if (goal.runtimeDisposition || goal.status === "BLOCKED" || (typeof goal.status === "string" && GOAL_CANONICAL_STATES.includes(goal.status as any) && goal.status !== "ACTIVE")) {
     deny("GOAL_TERMINAL", "a terminal Goal cannot be resumed or rebound");
   }
 }

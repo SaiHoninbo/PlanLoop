@@ -186,7 +186,11 @@ describe("Goal lifecycle HTTP boundary", () => {
     expect(response.statusCode).toBe(200);
     expect(response.headers["cache-control"]).toBe("no-store");
     expect(response.json()).toMatchObject({ authority: "CLOUD_AUTHORITATIVE", source: "cloud_control_plane", goal: { goalId, codexGoalId: providerGoalId }, goalVersion: { goalVersionId, contractDigest }, binding: { bindingId, authorityRevision: 7 } });
+    expect(response.json().goal).not.toHaveProperty("status");
     expect(response.json().binding).not.toHaveProperty("boundByUserId");
+    const v2Response = await server.inject({ method: "GET", url: `/v1/control-capabilities/goal-repo-bindings/current/${sessionId}?codexGoalId=${providerGoalId}&readbackVersion=2`, headers: { authorization: "Bearer capability-token-1234567890" } });
+    expect(v2Response.statusCode).toBe(200);
+    expect(v2Response.json().goal.status).toBe("ACTIVE");
     const goalMismatch = await server.inject({ method: "GET", url: `/v1/control-capabilities/goal-repo-bindings/current/${sessionId}?codexGoalId=wrong-goal`, headers: { authorization: "Bearer capability-token-1234567890" } });
     expect(goalMismatch.statusCode).toBe(409);
     expect(goalMismatch.json()).toEqual({ error: "CAPABILITY_STALE" });

@@ -4,6 +4,7 @@ import {
   type CodexExecutionBinding,
   type RepositoryReadback,
 } from "./executionBinding.js";
+import { evaluateCanonicalAdmission, type CanonicalAdmissionInput, type CanonicalAdmissionResult } from "@planloop/shared-contracts";
 
 export interface TurnAdmissionRequest {
   binding: CodexExecutionBinding;
@@ -37,6 +38,15 @@ export interface CodexExecutionAdmission {
  * governance binding callers to describe the request boundary explicitly.
  */
 export type ExecutionRequestAdmission = CodexExecutionAdmission;
+
+/**
+ * Companion projection of the shared canonical admission decision. The
+ * companion supplies fresh observations; it does not mint authority or keep a
+ * second policy database.
+ */
+export function evaluateCompanionAdmission(input: CanonicalAdmissionInput): CanonicalAdmissionResult {
+  return evaluateCanonicalAdmission(input);
+}
 
 function exactLease(binding: CodexExecutionBinding, lease: AuthorityLeaseSnapshot): void {
   if (lease.status !== "ACTIVE") throw new Error("WRITER_ADMISSION_DENIED: lease is not ACTIVE.");

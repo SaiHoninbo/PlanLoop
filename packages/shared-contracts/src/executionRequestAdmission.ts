@@ -257,3 +257,114 @@ export function admitExecutionRequestPayload(value: unknown): ExecutionRequestAd
     };
   }
 }
+
+/**
+ * Canonical admission projection shared by the existing request recognizer,
+ * managed execution authority, capability policy, fresh reality readback and
+ * writer lease.  This is a pure convergence seam, not a second authority
+ * store: every boolean is an observation supplied by an existing authority.
+ */
+export const CANONICAL_ADMISSION_DECISIONS = ["EXECUTABLE", "AUTO_WAIT", "HUMAN_REQUIRED", "DENIED"] as const;
+export type CanonicalAdmissionDecision = typeof CANONICAL_ADMISSION_DECISIONS[number];
+
+export interface CanonicalAdmissionInput {
+  /** Fresh Cloud Goal status; any explicit non-ACTIVE state fences mutation. */
+  goalState?: string | null;
+  capabilityAvailable: boolean;
+  authorityValid: boolean | "UNKNOWN";
+  policyAllows: boolean;
+  freshRealityMatches: boolean;
+  preconditionsHold: boolean;
+  writerCustodyValid?: boolean;
+  writerRequired?: boolean;
+  resourceEnvelopePermits: boolean;
+  /** A provider capability can be present while authority remains absent. */
+  providerCapabilityAvailable?: boolean;
+  executionOutcome?: "KNOWN" | "UNKNOWN";
+  /**
+   * Unknown outcomes are not retry permission.  They require an explicit
+   * authoritative reconciliation classification before the lane is chosen.
+   */
+  unknownOutcomeReconciliation?: "SAFE" | "UNAVAILABLE" | "UNKNOWN";
+  unknownOutcomeReconciliationSafe?: boolean;
+  unknownOutcomeCanReconcile?: boolean;
+  unknownOutcomeIrreversibleEffect?: boolean;
+  unknownOutcomeDuplicateRisk?: boolean;
+  unknownOutcomeEffect?: "REVERSIBLE" | "IRREVERSIBLE" | "UNKNOWN";
+  humanGateReason?: "AUTHORITY_REQUIRED" | "CUSTODY_MATERIAL_REQUIRED" | "NORMATIVE_DECISION_REQUIRED" | "IRREVERSIBLE_AMBIGUITY" | "EXTERNAL_OWNERSHIP_REQUIRED";
+  recoverableReason?: string | null;
+}
+
+export interface CanonicalAdmissionResult {
+  decision: CanonicalAdmissionDecision;
+  executionAuthorized: boolean;
+  reasonCodes: readonly string[];
+}
+
+/**
+ * Closure is a different action from repository mutation.  Its admission
+ * contract therefore names only closure authority and the evaluated evidence
+ * result; writer custody, capability leases, and resource envelopes do not
+ * become accidental liveness prerequisites for an already-complete closure.
+ */
+export interface GoalClosureAdmissionInput {
+  goalState: string | null | undefined;
+  closureAuthorityValid: boolean | "UNKNOWN";
+}
+
+export function evaluateGoalClosureAdmission(input: GoalClosureAdmissionInput, evidenceComplete: boolean): CanonicalAdmissionResult {
+  if (input.goalState !== "ACTIVE") return { decision: "DENIED", executionAuthorized: false, reasonCodes: [input.goalState ? "GOAL_TERMINAL" : "GOAL_STATE_UNVERIFIED"] };
+  if (input.closureAuthorityValid === "UNKNOWN") return { decision: "DENIED", executionAuthorized: false, reasonCodes: ["CLOSURE_AUTHORITY_UNVERIFIED"] };
+  if (!input.closureAuthorityValid) return { decision: "DENIED", executionAuthorized: false, reasonCodes: ["CLOSURE_AUTHORITY_INVALID"] };
+  if (!evidenceComplete) return { decision: "DENIED", executionAuthorized: false, reasonCodes: ["CLOSURE_EVIDENCE_INCOMPLETE"] };
+  return { decision: "EXECUTABLE", executionAuthorized: true, reasonCodes: [] };
+}
+
+export function resolveUnknownExecutionOutcome(input: CanonicalAdmissionInput): CanonicalAdmissionResult {
+  const safeReconciliation = input.unknownOutcomeReconciliation === "SAFE"
+    || input.unknownOutcomeReconciliationSafe === true
+    || input.unknownOutcomeCanReconcile === true;
+  const reconciliationUnavailable = input.unknownOutcomeReconciliation === "UNAVAILABLE"
+    || input.unknownOutcomeReconciliationSafe === false
+    || input.unknownOutcomeCanReconcile === false;
+  const irreversible = input.unknownOutcomeEffect === "IRREVERSIBLE"
+    || input.unknownOutcomeIrreversibleEffect === true
+    || input.unknownOutcomeDuplicateRisk === true;
+
+  if (safeReconciliation) {
+    return { decision: "AUTO_WAIT", executionAuthorized: false, reasonCodes: ["EXECUTION_OUTCOME_UNKNOWN", "REOBSERVE_REQUIRED"] };
+  }
+  if (irreversible) {
+    return { decision: "HUMAN_REQUIRED", executionAuthorized: false, reasonCodes: ["EXECUTION_OUTCOME_UNKNOWN", "IRREVERSIBLE_AMBIGUITY"] };
+  }
+  if (reconciliationUnavailable && input.recoverableReason) {
+    return { decision: "AUTO_WAIT", executionAuthorized: false, reasonCodes: ["EXECUTION_OUTCOME_UNKNOWN", input.recoverableReason] };
+  }
+  return {
+    decision: "DENIED",
+    executionAuthorized: false,
+    reasonCodes: ["EXECUTION_OUTCOME_UNKNOWN", reconciliationUnavailable ? "RECONCILIATION_UNAVAILABLE" : "RECONCILIATION_CLASSIFICATION_REQUIRED"],
+  };
+}
+
+export function evaluateCanonicalAdmission(input: CanonicalAdmissionInput): CanonicalAdmissionResult {
+  const reasons: string[] = [];
+  const humanGateReasons = ["AUTHORITY_REQUIRED", "CUSTODY_MATERIAL_REQUIRED", "NORMATIVE_DECISION_REQUIRED", "IRREVERSIBLE_AMBIGUITY", "EXTERNAL_OWNERSHIP_REQUIRED"] as const;
+  if (input.goalState !== undefined && input.goalState !== "ACTIVE") return { decision: "DENIED", executionAuthorized: false, reasonCodes: [input.goalState ? "GOAL_TERMINAL" : "GOAL_STATE_UNVERIFIED"] };
+  if (input.humanGateReason && (humanGateReasons as readonly string[]).includes(input.humanGateReason)) return { decision: "HUMAN_REQUIRED", executionAuthorized: false, reasonCodes: [input.humanGateReason] };
+  if (input.humanGateReason) return { decision: "DENIED", executionAuthorized: false, reasonCodes: ["HUMAN_GATE_REASON_INVALID"] };
+  if (input.authorityValid === "UNKNOWN") return { decision: "DENIED", executionAuthorized: false, reasonCodes: ["AUTHORITY_UNVERIFIED"] };
+  if (!input.authorityValid) return { decision: "DENIED", executionAuthorized: false, reasonCodes: ["AUTHORITY_INVALID"] };
+  if (input.executionOutcome === "UNKNOWN") return resolveUnknownExecutionOutcome(input);
+  if (!input.capabilityAvailable) reasons.push("CAPABILITY_UNAVAILABLE");
+  if (!input.policyAllows) reasons.push("POLICY_DENIED");
+  if (!input.freshRealityMatches) reasons.push("FRESH_REALITY_MISMATCH");
+  if (!input.preconditionsHold) reasons.push("PRECONDITION_UNPROVEN");
+  if (input.writerRequired === true && input.writerCustodyValid !== true) reasons.push("WRITER_CUSTODY_INVALID");
+  if (!input.resourceEnvelopePermits) reasons.push("RESOURCE_ENVELOPE_EXCEEDED");
+  if (reasons.length === 0) return { decision: "EXECUTABLE", executionAuthorized: true, reasonCodes: [] };
+  const recoverable = input.recoverableReason !== null && input.recoverableReason !== undefined;
+  return { decision: recoverable ? "AUTO_WAIT" : "DENIED", executionAuthorized: false, reasonCodes: reasons.concat(recoverable ? [input.recoverableReason as string] : []) };
+}
+
+export const resolveCanonicalAdmission = evaluateCanonicalAdmission;

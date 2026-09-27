@@ -5,7 +5,7 @@ import {
   canonicalGoalVersionBytes,
   engineeringIntentDigest,
   engineeringIntentToGoalContractPayload,
-  parseGoalContractPayload,
+  parseGoalContractPayloadByVersion,
   parseEngineeringIntent,
   parsePmOperatingContract,
   PM_OPERATING_CONTRACT,
@@ -299,8 +299,8 @@ async function assertLinkedGoalVersion(tx: Tx, head: any, revision: any, goal: a
     orderBy: { version: "desc" },
   });
   if (!currentVersion) domain("INTENT_GOAL_LINK_CORRUPT", "linked Goal has no active GoalVersion", 503);
-  let storedGoalContract: ReturnType<typeof parseGoalContractPayload>;
-  try { storedGoalContract = parseGoalContractPayload(currentVersion.contractPayload); } catch { domain("INTENT_GOAL_LINK_CORRUPT", "linked GoalVersion contract is invalid", 503); }
+  let storedGoalContract: ReturnType<typeof parseGoalContractPayloadByVersion>;
+  try { storedGoalContract = parseGoalContractPayloadByVersion(currentVersion.contractPayload, currentVersion.contractSchemaVersion); } catch { domain("INTENT_GOAL_LINK_CORRUPT", "linked GoalVersion contract is invalid", 503); }
   const storedGoalDigest = createHash("sha256").update(canonicalGoalVersionBytes(storedGoalContract, currentVersion.contractSchemaVersion)).digest("hex");
   if (storedGoalDigest !== currentVersion.contractDigest) domain("INTENT_GOAL_LINK_CORRUPT", "linked GoalVersion contract digest is invalid", 503);
   const policy = storedGoalContract.verificationPolicy;

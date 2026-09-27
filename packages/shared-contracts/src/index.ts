@@ -34,3 +34,8 @@ export * from "./capabilityPolicy.js";
 export * from "./capabilityOperation.js";
 export * from "./planloopGovernanceBinding.js";
 export * from "./deploymentCustody.js";
+export * from "./goalContractV2.js";
+export * from "./claimEvidence.js";
+export * from "./goalOperability.js";
+export * from "./semanticEvent.js";
+export * from "./resourceLedger.js";

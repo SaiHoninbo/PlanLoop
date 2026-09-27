@@ -1,6 +1,6 @@
 import { createHash, createPublicKey, randomUUID, verify as verifySignature } from "node:crypto";
 import type { PrismaClient } from "@prisma/client";
-import { canonicalGoalVersionBytes, parseGoalContractPayload, predecessorAnchorFromVerificationPolicy } from "@planloop/shared-contracts";
+import { canonicalGoalVersionBytes, parseGoalContractPayloadByVersion, predecessorAnchorFromVerificationPolicy } from "@planloop/shared-contracts";
 import { CloudDomainError } from "./errors.js";
 
 type Db = PrismaClient & Record<string, any>;
@@ -153,7 +153,7 @@ function assertInput(input: GenesisAdmissionRequest): void {
     assertText(input.goalRef as string, "goalRef", 256);
     if (!input.goalContractPayload || input.goalContractSchemaVersion === undefined) fail("GENESIS_REQUEST_INVALID", "zero-to-one Genesis requires a Goal contract payload and schema version", 400);
     try {
-      const goalContractPayload = parseGoalContractPayload(input.goalContractPayload);
+      const goalContractPayload = parseGoalContractPayloadByVersion(input.goalContractPayload, input.goalContractSchemaVersion as number);
       // Zero-to-one Genesis creates the first GoalVersion; an explicit
       // predecessor anchor is therefore outside this admission's chain and
       // must not be persisted as an unvalidated historical reference.
@@ -393,7 +393,7 @@ async function transact(prisma: Db, actorUserId: string, request: GenesisAdmissi
     let effectiveGoalRef = request.providerGoalId ?? request.goalRef as string;
     let effectiveAuthorityRevision = request.expectedAuthorityRevision;
     if (zeroToOne) {
-      const payload = parseGoalContractPayload(request.goalContractPayload);
+      const payload = parseGoalContractPayloadByVersion(request.goalContractPayload, request.goalContractSchemaVersion as number);
       const contractSchemaVersion = request.goalContractSchemaVersion as number;
       const computedContractDigest = createHash("sha256").update(canonicalGoalVersionBytes(payload, contractSchemaVersion)).digest("hex");
       if (request.goalContractDigest !== undefined && request.goalContractDigest !== computedContractDigest) fail("GENESIS_CONTRACT_DIGEST_MISMATCH", "goalContractDigest does not match the canonical Goal contract", 400);

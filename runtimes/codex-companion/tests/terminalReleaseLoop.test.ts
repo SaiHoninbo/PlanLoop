@@ -24,7 +24,7 @@ function workContextReadback(): Record<string, unknown> {
     observedAt: "2026-09-14T03:00:00.000Z",
     freshness: "FRESH",
     identity: { organizationId: "org-1", workspaceId: "workspace-1", sessionId: "session-1", deviceId: "device-1", authorityRevision: 1 },
-    goal: { goalId: "goal-1", goalRef: "goal-ref-1", goalVersionId: binding.goalVersionId, intentId: "intent-1" },
+    goal: { goalId: "goal-1", goalRef: "goal-ref-1", goalVersionId: binding.goalVersionId, intentId: "intent-1", terminal: false },
     repository: { repositoryId: "repository-1", repositoryBindingId: binding.repositoryBindingId, currentHead: binding.expectedHead },
     writer: { status: "ACTIVE", writerAuthority: "ACTIVE", leaseId: binding.leaseId, epoch: binding.epoch, fencingToken: binding.fencingToken },
     localObservation: { worktreeIdentity: "PROVEN", goalWorktreeBinding: "PROVEN", coherence: "COHERENT" },

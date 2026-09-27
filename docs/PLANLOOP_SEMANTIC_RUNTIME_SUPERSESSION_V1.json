@@ -1,0 +1,47 @@
+{
+  "artifactType": "PLANLOOP_SEMANTIC_RUNTIME_SUPERSESSION",
+  "artifactVersion": 1,
+  "currentBaseline": "PLANLOOP_SEMANTIC_RUNTIME_CONVERGENCE_V1",
+  "currentAuthority": true,
+  "historicalArtifactsImmutable": true,
+  "historicalCompatibility": [
+    {
+      "path": "docs/PL_GOAL_DRIVEN_EXECUTION_G2_CONTRACT_V1.json",
+      "artifactId": "PL_GOAL_DRIVEN_EXECUTION_G2_CONTRACT_V1",
+      "status": "HISTORICAL_COMPATIBILITY",
+      "currentAuthority": false,
+      "compatibilityMode": "EXPLICIT_CONTRACT_SCHEMA_VERSION_DISPATCH",
+      "supersededBy": "PLANLOOP_SEMANTIC_RUNTIME_CONVERGENCE_V1"
+    },
+    {
+      "path": "docs/gpl-ma/PL_GPL_MA_FOUNDATION_CONTRACT_V1.json",
+      "artifactId": "PL_GPL_MA_FOUNDATION_CONTRACT_V1",
+      "status": "HISTORICAL_COMPATIBILITY",
+      "currentAuthority": false,
+      "compatibilityMode": "FOUNDATION_GOVERNANCE_PROVENANCE_ONLY",
+      "supersededBy": "PLANLOOP_SEMANTIC_RUNTIME_CONVERGENCE_V1"
+    },
+    {
+      "path": "docs/gpl-ma/PL_GPL_MA_FOUNDATION_GOAL_V1.yaml",
+      "artifactId": "PL_GPL_MA_FOUNDATION_GOAL_V1",
+      "status": "HISTORICAL_COMPATIBILITY",
+      "currentAuthority": false,
+      "compatibilityMode": "FOUNDATION_GOAL_PROVENANCE_ONLY",
+      "supersededBy": "PLANLOOP_SEMANTIC_RUNTIME_CONVERGENCE_V1"
+    },
+    {
+      "path": "docs/gpl-ma/PL_GPL_MA_FOUNDATION_MASTER_PLAN_V1.yaml",
+      "artifactId": "PL_GPL_MA_FOUNDATION_MASTER_PLAN_V1",
+      "status": "HISTORICAL_COMPATIBILITY",
+      "currentAuthority": false,
+      "compatibilityMode": "FOUNDATION_PLAN_PROVENANCE_ONLY",
+      "supersededBy": "PLANLOOP_SEMANTIC_RUNTIME_CONVERGENCE_V1"
+    }
+  ],
+  "resolution": {
+    "legacyBytesMutated": false,
+    "v1ParserRemainsExact": true,
+    "v2RequiresExplicitDispatch": true,
+    "semanticRuntimeAuthority": "PLANLOOP_SEMANTIC_RUNTIME_CONVERGENCE_V1"
+  }
+}

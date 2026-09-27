@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { canonicalJson, parseGoalContractPayload, type GoalAcceptanceCriterion, type GoalContractPayload } from "./goalBinding.js";
+import { parseGoalContractV2Payload, type GoalContractPayloadV2 } from "./goalContractV2.js";
 
 /**
  * The PM/Codex boundary is deliberately a data contract, not an execution
@@ -532,6 +533,52 @@ export function engineeringIntentToGoalContractPayload(intent: EngineeringIntent
       engineeringDelta: intent.engineeringDelta,
       assumptions: intent.assumptions,
     },
+  });
+}
+
+/**
+ * Incremental V2 compilation projection.  The existing V1 compiler remains
+ * the compatibility path; callers opt into this function together with
+ * `contractSchemaVersion: 2` and the existing GoalVersion writer.
+ */
+export function engineeringIntentToGoalContractPayloadV2(intent: EngineeringIntent): GoalContractPayloadV2 {
+  if (!isEngineeringIntentReady(intent)) throw new Error("INTENT_READY is required before Goal conversion");
+  return parseGoalContractV2Payload({
+    objective: intent.desiredOutcome,
+    acceptanceClaims: intent.acceptance.map((criterion) => ({
+      claimId: criterion.criterionId,
+      proposition: criterion.description,
+      scope: { criterionId: criterion.criterionId },
+      required: criterion.required,
+      criticality: criterion.required ? "REQUIRED" : "OPTIONAL",
+      applicability: "APPLICABLE",
+    })),
+    proofObligations: intent.acceptance.map((criterion) => ({
+      obligationId: `${criterion.criterionId}:proof`,
+      claimId: criterion.criterionId,
+      acceptableEvidenceClasses: ["VERIFICATION", "TEST", "ARTIFACT"],
+      freshnessRequirement: "REQUIRED",
+      independenceRequirement: criterion.required ? "REQUIRED" : "OPTIONAL",
+      completenessRequirement: criterion.required ? "REQUIRED" : "OPTIONAL",
+    })),
+    constraints: [],
+    nonGoals: intent.nonGoals,
+    stopConditions: [],
+    verificationPolicy: {
+      source: ENGINEERING_INTENT_KIND,
+      intentId: intent.intentId,
+      intentRevisionId: intent.revisionIdentity.revisionId,
+    },
+    invariants: [],
+    forbiddenEffects: [],
+    realityRequirements: [intent.currentReality],
+    capabilityRequirements: [intent.targetCapability],
+    authorityRequirements: ["CLOUD_AUTHORITATIVE_GOAL_VERSION"],
+    assumptions: intent.assumptions,
+    uncertainties: [
+      ...intent.engineeringQuestions.map((question) => question.question),
+      ...intent.unresolvedMaterialDecisions.map((decision) => decision.question),
+    ],
   });
 }
 

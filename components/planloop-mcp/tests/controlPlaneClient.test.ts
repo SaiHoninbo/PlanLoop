@@ -73,6 +73,7 @@ const authoritativeGoalReadback = {
     workspaceId: "22222222-2222-4222-8222-222222222222",
     organizationId: "33333333-3333-4333-8333-333333333333",
     codexGoalId: "codex-goal-1",
+    status: "ACTIVE",
     planloopDisposition: null,
     providerState: "ACTIVE",
   },
@@ -127,7 +128,7 @@ test("HttpControlPlaneClient reads a request-scoped authoritative Goal binding",
   );
   assert.equal(result.authority, "CLOUD_AUTHORITATIVE");
   assert.equal(result.binding.sessionId, "77777777-7777-4777-8777-777777777777");
-  assert.equal(seenUrl, "https://cloud.example/v1/control-capabilities/goal-repo-bindings/current/77777777-7777-4777-8777-777777777777");
+  assert.equal(seenUrl, "https://cloud.example/v1/control-capabilities/goal-repo-bindings/current/77777777-7777-4777-8777-777777777777?readbackVersion=2");
   assert.deepEqual(seenInit?.headers, {
     authorization: "Bearer capability-token-1234567890",
     "content-type": "application/json",

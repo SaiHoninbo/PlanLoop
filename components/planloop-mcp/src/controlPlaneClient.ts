@@ -1,6 +1,6 @@
 import {
   parseControlAccessExchangeResponse,
-  parseAuthoritativeGoalRepoBindingReadback,
+  parseAuthoritativeGoalRepoBindingReadbackV2,
   parseEngineeringIntentBootstrap,
   type ControlAccessExchangeResponse,
   type ControlAuthoritySnapshot,
@@ -408,7 +408,7 @@ export class HttpControlPlaneClient implements ControlPlaneClient {
       attempted: true,
     });
     try {
-      const response = await this.fetchImpl(`${this.baseUrl}/v1/control-capabilities/goal-repo-bindings/current/${encodeURIComponent(sessionId)}`, {
+      const response = await this.fetchImpl(`${this.baseUrl}/v1/control-capabilities/goal-repo-bindings/current/${encodeURIComponent(sessionId)}?readbackVersion=2`, {
         method: "GET",
         headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
         signal: controller.signal,
@@ -439,7 +439,7 @@ export class HttpControlPlaneClient implements ControlPlaneClient {
         throw new ControlledAuthorityError("AUTHORITY_RESPONSE_INVALID", "Authoritative Goal readback is invalid.", 503);
       }
       try {
-        const parsed = parseAuthoritativeGoalRepoBindingReadback(payload);
+        const parsed = parseAuthoritativeGoalRepoBindingReadbackV2(payload);
         traceContext?.channel.write({
           request_id: traceContext.requestId,
           stage: "goal.readback.result",

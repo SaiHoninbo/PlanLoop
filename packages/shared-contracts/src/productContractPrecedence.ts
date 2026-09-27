@@ -17,6 +17,42 @@ export type ProductContractPromotionBasis = typeof PRODUCT_CONTRACT_PROMOTION_BA
 export const PRODUCT_CONTRACT_AUTHORITIES = ["PM_HUMAN", "NONE"] as const;
 export type ProductContractAuthority = typeof PRODUCT_CONTRACT_AUTHORITIES[number];
 
+export interface SemanticRuntimeSupersessionManifest {
+  readonly currentBaseline: string;
+  readonly currentAuthority: boolean;
+  readonly historicalCompatibility?: readonly {
+    readonly artifactId: string;
+    readonly currentAuthority: boolean;
+    readonly supersededBy: string;
+  }[];
+}
+
+export interface SemanticRuntimePrecedenceResult {
+  readonly artifactId: string;
+  readonly authority: "CURRENT" | "HISTORICAL_COMPATIBILITY";
+}
+
+/**
+ * Resolve the current semantic runtime from the supersession manifest rather
+ * than filename order or a stale historical contract. Historical artifacts
+ * remain discoverable only as compatibility/provenance inputs.
+ */
+export function resolveSemanticRuntimeContractPrecedence(
+  manifest: SemanticRuntimeSupersessionManifest,
+  candidates: readonly string[],
+): SemanticRuntimePrecedenceResult | null {
+  if (!manifest.currentAuthority || !manifest.currentBaseline.trim()) return null;
+  const current = manifest.currentBaseline.trim();
+  const historical = (manifest.historicalCompatibility ?? [])
+    .filter(item => item.currentAuthority === false && item.supersededBy === current && item.artifactId.trim())
+    .map(item => item.artifactId.trim());
+  const ordered = [current, ...historical];
+  const candidate = ordered.find(item => candidates.some(candidateId => candidateId.trim() === item));
+  if (!candidate) return null;
+  const artifactId = candidate.trim();
+  return { artifactId, authority: artifactId === current ? "CURRENT" : "HISTORICAL_COMPATIBILITY" };
+}
+
 export interface ProductContractPrecedenceInput {
   readonly acceptedContractDigest: string | null;
   readonly incomingContractDigest: string;

@@ -38,6 +38,8 @@ import { exchangeValidatedPluginHumanIdentity } from "./pluginHumanBearerExchang
 import { batchDeleteProjectCards, createProject, createProjectCard, listProjectCards, listProjects } from "./projectsService.js";
 import { getGoalVclt } from "./vcltService.js";
 import { appendEngineeringIntentRevision, createEngineeringIntent, linkEngineeringIntentGoal, projectPmBootstrap, readEngineeringIntent, recordEngineeringProposalDecision } from "./engineeringIntentService.js";
+import { createGoalClaim, evaluateAndPersistGoalClosure, linkGoalClaimEvidence, readGoalClaimGraph, recordGoalEvidence, recordGoalVerification } from "./claimEvidenceService.js";
+import { appendResourceLedgerEntry, readGoalResourceBalances } from "./resourceLedgerService.js";
 import { readAuthoritativeEngineeringWorkStatus } from "./engineeringWorkStatusService.js";
 import { readFreshSessionWorkContext } from "./freshSessionWorkContextService.js";
 import { resolveFreshSessionWorkContextDiscovery, type FreshSessionRepositoryResolution, type FreshSessionWorkspaceResolution } from "./freshSessionWorkContextDiscoveryService.js";
@@ -160,7 +162,7 @@ const revokeSchema = z.object({
 const devicePathSchema = z.object({ deviceId: uuid }).strict();
 const enrollmentRequestPathSchema = z.object({ requestId: uuid }).strict();
 const controlSessionPathSchema = z.object({ sessionId: uuid }).strict();
-const goalBindingReadbackQuerySchema = z.object({ codexGoalId: z.string().trim().min(1).max(256).optional() }).strict();
+const goalBindingReadbackQuerySchema = z.object({ codexGoalId: z.string().trim().min(1).max(256).optional(), readbackVersion: z.coerce.number().int().refine(value => value === 1 || value === 2, "readbackVersion must be 1 or 2").optional() }).strict();
 const freshSessionDiscoveryQuerySchema = z.object({ workspaceId: uuid.optional(), repositoryId: uuid.optional(), projectRef: z.string().trim().min(1).max(256).regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/u).optional() }).strict();
 const freshSessionWorkContextQuerySchema = z.object({ workspaceId: uuid, sessionId: uuid, deviceId: uuid.optional() }).strict();
 const materialAuthorizationPathSchema = z.object({ approvalRef: z.string().trim().min(1).max(256) }).strict();
@@ -214,6 +216,8 @@ const goalBindingRequestSchema = z.object({ workspaceId: uuid, sessionId: uuid, 
 const goalVersionTransitionSchema = z.object({ workspaceId: uuid, toStatus: z.enum(["DRAFT", "ACTIVE", "SUPERSEDED", "ARCHIVED"]), changeReason: z.string().trim().min(1), diffDigest: z.string().regex(/^[a-f0-9]{64}$/i), evidenceValidityImpact: z.string().trim().min(1), planInvalidationAssessment: z.string().trim().min(1) }).strict();
 const goalLifecyclePathSchema = z.object({ goalId: uuid }).strict();
 const goalLifecycleQuerySchema = z.object({ workspaceId: uuid }).strict();
+const semanticGoalWriteSchema = z.object({ workspaceId: uuid }).passthrough();
+const semanticGoalReadSchema = z.object({ workspaceId: uuid }).strict();
 const goalVcltQuerySchema = z.object({ workspaceId: uuid, evidenceMaxAgeMs: z.coerce.number().int().min(0).max(86_400_000).optional() }).strict();
 const orphanedGoalRecoveryQuerySchema = z.object({
   workspaceId: uuid,
@@ -2530,6 +2534,130 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
     }
   });
 
+  // Semantic convergence routes persist only the bounded Claim/Evidence graph
+  // and Goal-scoped resource ledger. They reuse the existing Goal authority
+  // Prisma seam; no second event or admission subsystem is introduced.
+  app.post<{ Params: { goalId: string } }>("/v1/goals/:goalId/claims", async (request, reply) => {
+    try {
+      if (!dependencies.goalBindingPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "semantic persistence is not configured", 503);
+      const params = goalLifecyclePathSchema.parse(request.params);
+      const body = semanticGoalWriteSchema.parse(request.body);
+      const identity = await validateHumanBearer(request, dependencies);
+      const membership = await dependencies.resolveMembership(identity, body.workspaceId);
+      if (!membership.membershipActive || !membership.userId) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active membership is required", 403);
+      return reply.code(201).send(await createGoalClaim(dependencies.goalBindingPrisma, { ...(body as any), goalId: params.goalId, organizationId: identity.organizationId, workspaceId: body.workspaceId }));
+    } catch (error) {
+      const domain = asCloudError(error, "CLAIM_CREATE_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post<{ Params: { goalId: string } }>("/v1/goals/:goalId/evidence", async (request, reply) => {
+    try {
+      if (!dependencies.goalBindingPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "semantic persistence is not configured", 503);
+      const params = goalLifecyclePathSchema.parse(request.params);
+      const body = semanticGoalWriteSchema.parse(request.body);
+      const identity = await validateHumanBearer(request, dependencies);
+      const membership = await dependencies.resolveMembership(identity, body.workspaceId);
+      if (!membership.membershipActive || !membership.userId) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active membership is required", 403);
+      return reply.code(201).send(await recordGoalEvidence(dependencies.goalBindingPrisma, { ...(body as any), goalId: params.goalId, organizationId: identity.organizationId, workspaceId: body.workspaceId }));
+    } catch (error) {
+      const domain = asCloudError(error, "EVIDENCE_CREATE_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post<{ Params: { goalId: string } }>("/v1/goals/:goalId/verifications", async (request, reply) => {
+    try {
+      if (!dependencies.goalBindingPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "semantic persistence is not configured", 503);
+      const params = goalLifecyclePathSchema.parse(request.params);
+      const body = semanticGoalWriteSchema.parse(request.body);
+      const identity = await validateHumanBearer(request, dependencies);
+      const membership = await dependencies.resolveMembership(identity, body.workspaceId);
+      if (!membership.membershipActive || !membership.userId) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active membership is required", 403);
+      return reply.code(201).send(await recordGoalVerification(dependencies.goalBindingPrisma, { ...(body as any), goalId: params.goalId, organizationId: identity.organizationId, workspaceId: body.workspaceId }));
+    } catch (error) {
+      const domain = asCloudError(error, "VERIFICATION_CREATE_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post<{ Params: { goalId: string } }>("/v1/goals/:goalId/claim-evidence", async (request, reply) => {
+    try {
+      if (!dependencies.goalBindingPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "semantic persistence is not configured", 503);
+      const params = goalLifecyclePathSchema.parse(request.params);
+      const body = semanticGoalWriteSchema.parse(request.body);
+      const identity = await validateHumanBearer(request, dependencies);
+      const membership = await dependencies.resolveMembership(identity, body.workspaceId);
+      if (!membership.membershipActive || !membership.userId) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active membership is required", 403);
+      return reply.code(201).send(await linkGoalClaimEvidence(dependencies.goalBindingPrisma, { ...(body as any), goalId: params.goalId, organizationId: identity.organizationId, workspaceId: body.workspaceId }));
+    } catch (error) {
+      const domain = asCloudError(error, "CLAIM_EVIDENCE_LINK_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.get<{ Params: { goalId: string } }>("/v1/goals/:goalId/claim-graph", async (request, reply) => {
+    try {
+      if (!dependencies.goalBindingPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "semantic persistence is not configured", 503);
+      const params = goalLifecyclePathSchema.parse(request.params);
+      const query = semanticGoalReadSchema.parse(request.query);
+      const identity = await validateHumanBearer(request, dependencies);
+      const membership = await dependencies.resolveMembership(identity, query.workspaceId);
+      if (!membership.membershipActive) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active membership is required", 403);
+      return reply.send(await readGoalClaimGraph(dependencies.goalBindingPrisma, { organizationId: identity.organizationId, workspaceId: query.workspaceId, goalId: params.goalId }));
+    } catch (error) {
+      const domain = asCloudError(error, "CLAIM_GRAPH_READ_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post<{ Params: { goalId: string } }>("/v1/goals/:goalId/closure/evaluate", async (request, reply) => {
+    try {
+      if (!dependencies.goalBindingPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "semantic persistence is not configured", 503);
+      const params = goalLifecyclePathSchema.parse(request.params);
+      const body = semanticGoalWriteSchema.parse(request.body);
+      const identity = await validateHumanBearer(request, dependencies);
+      const membership = await dependencies.resolveMembership(identity, body.workspaceId);
+      if (!membership.membershipActive || !membership.userId || !["workspace_owner", "workspace_admin"].includes(membership.role)) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "workspace authority is required", 403);
+      const { admission: _mutationAdmission, closureAdmission: _callerClosureAdmission, closureAuthority: _callerClosureAuthority, ...closureBody } = body as any;
+      return reply.send(await evaluateAndPersistGoalClosure(dependencies.goalBindingPrisma, { ...closureBody, goalId: params.goalId, organizationId: identity.organizationId, workspaceId: body.workspaceId, actorUserId: membership.userId, closureAuthority: { actorUserId: membership.userId, requiredCapability: "goal.close" } }));
+    } catch (error) {
+      const domain = asCloudError(error, "GOAL_CLOSURE_EVALUATION_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post("/v1/goals/:goalId/resources", async (request, reply) => {
+    try {
+      if (!dependencies.goalBindingPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "resource ledger persistence is not configured", 503);
+      const params = goalLifecyclePathSchema.parse(request.params);
+      const body = semanticGoalWriteSchema.parse(request.body);
+      const identity = await validateHumanBearer(request, dependencies);
+      const membership = await dependencies.resolveMembership(identity, body.workspaceId);
+      if (!membership.membershipActive || !membership.userId) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active membership is required", 403);
+      return reply.code(201).send(await appendResourceLedgerEntry(dependencies.goalBindingPrisma, { ...(body as any), goalId: params.goalId, organizationId: identity.organizationId, workspaceId: body.workspaceId }));
+    } catch (error) {
+      const domain = asCloudError(error, "RESOURCE_LEDGER_APPEND_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.get("/v1/goals/:goalId/resources", async (request, reply) => {
+    try {
+      if (!dependencies.goalBindingPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "resource ledger persistence is not configured", 503);
+      const params = goalLifecyclePathSchema.parse(request.params);
+      const query = semanticGoalReadSchema.parse(request.query);
+      const identity = await validateHumanBearer(request, dependencies);
+      const membership = await dependencies.resolveMembership(identity, query.workspaceId);
+      if (!membership.membershipActive) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active membership is required", 403);
+      return reply.send({ goalId: params.goalId, balances: await readGoalResourceBalances(dependencies.goalBindingPrisma, { organizationId: identity.organizationId, workspaceId: query.workspaceId, goalId: params.goalId }) });
+    } catch (error) {
+      const domain = asCloudError(error, "RESOURCE_LEDGER_READ_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
   // PM consumes the same Cloud-owned lifecycle/evidence facts through a
   // readonly VCLT projection. This route never accepts a caller-supplied
   // timestamp, verdict, or acceptance decision.
@@ -2565,7 +2693,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
     }
   });
 
-  app.get<{ Params: { sessionId: string }; Querystring: { codexGoalId?: string } }>("/v1/control-capabilities/goal-repo-bindings/current/:sessionId", async (request, reply) => {
+  app.get<{ Params: { sessionId: string }; Querystring: { codexGoalId?: string; readbackVersion?: number } }>("/v1/control-capabilities/goal-repo-bindings/current/:sessionId", async (request, reply) => {
     reply.header("cache-control", "no-store");
     try {
       if (!dependencies.goalBindingPrisma || !dependencies.controlPlaneStore) throw new CloudDomainError("RUNTIME_NOT_READY", "goal binding authority is not configured", 503);
@@ -2576,7 +2704,9 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       if (!capability.scope.includes("readonly_filesystem")) throw new CloudDomainError("CAPABILITY_SCOPE_INVALID", "readonly filesystem capability scope is required", 403);
       const authoritySession = typeof dependencies.controlPlaneStore.getSession === "function" ? await dependencies.controlPlaneStore.getSession(params.sessionId) : null;
       if (authoritySession && authoritySession.deviceId !== capability.deviceId) throw new CloudDomainError("CAPABILITY_STALE", "capability device does not match the requested readback", 401);
-      const readback = await getAuthoritativeGoalRepoBindingReadback(dependencies.goalBindingPrisma, params.sessionId);
+      // Preserve the frozen V1 response for clients that do not negotiate a
+      // lifecycle-aware readback. New consumers request V2 explicitly.
+      const readback = await getAuthoritativeGoalRepoBindingReadback(dependencies.goalBindingPrisma, params.sessionId, query.readbackVersion ?? 1);
       if (query.codexGoalId !== undefined && readback.goal.codexGoalId !== query.codexGoalId) throw new CloudDomainError("CAPABILITY_STALE", "Goal identity does not match the requested readback", 409);
       if (readback.binding.sessionId !== capability.sessionId || readback.binding.workspaceId !== capability.workspaceId || readback.binding.repositoryId !== capability.repositoryId || readback.binding.authorityRevision !== capability.authorityRevision || readback.binding.legacyActiveGoalRef !== capability.activeGoalRef) throw new CloudDomainError("CAPABILITY_STALE", "GoalRepoBinding authority does not match the capability", 401);
       return reply.send(readback);

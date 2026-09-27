@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { PrismaClient } from "@prisma/client";
-import { canonicalGoalVersionBytes, normalizeRepositoryRemoteIdentity, parseGoalContractPayload, predecessorAnchorFromVerificationPolicy, parseGoalVersionBindingRequest, parseGoalVersionStatus, parseGoalRuntimeDisposition, parseProviderGoalState, ENGINEERING_INTENT_KIND, parseEngineeringIntent, evaluateProductContractPrecedence, type AuthoritativeGoalRepoBindingReadback, type GoalContractPayload, type GoalRepoBindingReadback, type GoalVersionPredecessorAnchor, type GoalVersionStatus } from "@planloop/shared-contracts";
+import { canonicalGoalVersionBytes, normalizeRepositoryRemoteIdentity, parseGoalContractPayloadByVersion, predecessorAnchorFromVerificationPolicy, parseGoalVersionBindingRequest, parseGoalVersionStatus, parseGoalRuntimeDisposition, parseProviderGoalState, GOAL_CANONICAL_STATES, ENGINEERING_INTENT_KIND, parseEngineeringIntent, evaluateProductContractPrecedence, type AuthoritativeGoalRepoBindingReadback, type AuthoritativeGoalRepoBindingReadbackV1, type AuthoritativeGoalRepoBindingReadbackV2, type GoalContractPayload, type VersionedGoalContractPayload, type GoalRepoBindingReadback, type GoalVersionPredecessorAnchor, type GoalVersionStatus } from "@planloop/shared-contracts";
 import { CloudDomainError } from "./errors.js";
 import { assertGoalIsResumable } from "./goalService.js";
 import { assertAuthoritativePredecessorAnchor } from "./goalGitCustodyService.js";
@@ -12,7 +12,7 @@ export function isGoalAuthorityRole(role: string): boolean {
   return (GOAL_AUTHORITY_ROLES as readonly string[]).includes(role);
 }
 
-function digest(payload: GoalContractPayload, contractSchemaVersion: number): string {
+function digest(payload: VersionedGoalContractPayload, contractSchemaVersion: number): string {
   return createHash("sha256").update(canonicalGoalVersionBytes(payload, contractSchemaVersion)).digest("hex");
 }
 
@@ -54,9 +54,25 @@ function assertActorMembership(membership: any | null, workspaceId: string): voi
   if (!membership || membership.workspaceId !== workspaceId || membership.status !== "ACTIVE" || !isGoalAuthorityRole(membership.role)) actorDenied();
 }
 
-function parseVersionContract(input: unknown): GoalContractPayload {
+/**
+ * GoalVersion and GoalRepoBinding are closure-truth mutations. They already
+ * execute under a Goal row lock; bumping the same monotonic head makes those
+ * mutations visible to a later closure CAS as well.
+ */
+async function bumpGoalSemanticRevision(tx: any, goal: any, operation: string): Promise<void> {
+  if (!Number.isInteger(goal?.semanticRevision) || !tx.goal?.updateMany) {
+    throw new CloudDomainError("GOAL_SEMANTIC_REVISION_UNAVAILABLE", `${operation} requires the Goal semanticRevision mutation primitive`, 503);
+  }
+  const updated = await tx.goal.updateMany({
+    where: { id: goal.id, organizationId: goal.organizationId, workspaceId: goal.workspaceId, status: "ACTIVE", semanticRevision: goal.semanticRevision },
+    data: { semanticRevision: { increment: 1 }, updatedAt: new Date() },
+  });
+  if (updated?.count !== 1) throw new CloudDomainError("GOAL_SEMANTIC_REVISION_STALE", `${operation} observed a stale Goal semantic revision`, 409);
+}
+
+function parseVersionContract(input: unknown, contractSchemaVersion: number): VersionedGoalContractPayload {
   try {
-    return parseGoalContractPayload(input);
+    return parseGoalContractPayloadByVersion(input, contractSchemaVersion);
   } catch (error) {
     const message = error instanceof Error ? error.message : "";
     if (/predecessorAnchor|predecessor anchor/i.test(message)) {
@@ -66,7 +82,7 @@ function parseVersionContract(input: unknown): GoalContractPayload {
   }
 }
 
-function predecessorAnchor(payload: GoalContractPayload): GoalVersionPredecessorAnchor | null {
+function predecessorAnchor(payload: { verificationPolicy: Record<string, unknown> }): GoalVersionPredecessorAnchor | null {
   try {
     return predecessorAnchorFromVerificationPolicy(payload.verificationPolicy);
   } catch {
@@ -77,7 +93,7 @@ function predecessorAnchor(payload: GoalContractPayload): GoalVersionPredecessor
   }
 }
 
-function productContractIntentReference(payload: GoalContractPayload): { intentId: string; intentRevisionId: string } | null {
+function productContractIntentReference(payload: { verificationPolicy: Record<string, unknown> }): { intentId: string; intentRevisionId: string } | null {
   const policy = payload.verificationPolicy;
   if (policy.source !== ENGINEERING_INTENT_KIND) return null;
   if (typeof policy.intentId !== "string" || typeof policy.intentRevisionId !== "string") {
@@ -96,7 +112,7 @@ async function assertIntentBackedProductContractPromotion(
   if (!predecessor || predecessor.id !== anchor.predecessorGoalVersionId || typeof predecessor.contractDigest !== "string") {
     throw new CloudDomainError("PRODUCT_CONTRACT_PREDECESSOR_NOT_PROVEN", "the accepted Product Contract predecessor is not authoritative", 409);
   }
-  const reference = productContractIntentReference(parseVersionContract(version.contractPayload));
+  const reference = productContractIntentReference(parseVersionContract(version.contractPayload, version.contractSchemaVersion));
   if (!reference) return;
   if (!tx.engineeringIntentRevision?.findUnique || !tx.engineeringProposalDecision?.findUnique) {
     throw new CloudDomainError("PRODUCT_CONTRACT_PROMOTION_AUTHORITY_UNAVAILABLE", "Product Contract promotion authority is not configured", 503);
@@ -131,10 +147,10 @@ export async function createGoalVersion(
   prisma: PrismaClient,
   input: { goalId: string; workspaceId: string; actorUserId: string; version: number; contractPayload: unknown; contractSchemaVersion: number; status?: "DRAFT" | "ACTIVE" | "SUPERSEDED" | "ARCHIVED" },
 ) {
-  const payload = parseVersionContract(input.contractPayload);
+  if (!Number.isInteger(input.contractSchemaVersion) || input.contractSchemaVersion < 1) throw new CloudDomainError("INVALID_GOAL_CONTRACT_SCHEMA", "contract schema version is invalid", 400);
+  const payload = parseVersionContract(input.contractPayload, input.contractSchemaVersion);
   const anchor = predecessorAnchor(payload);
   if (!Number.isInteger(input.version) || input.version < 1) throw new CloudDomainError("INVALID_GOAL_VERSION", "goal version must be a positive integer", 400);
-  if (!Number.isInteger(input.contractSchemaVersion) || input.contractSchemaVersion < 1) throw new CloudDomainError("INVALID_GOAL_CONTRACT_SCHEMA", "contract schema version is invalid", 400);
   return (prisma as Db).$transaction(async (tx: any) => {
     const goalProbe = await tx.goal.findUnique({ where: { id: input.goalId } });
     if (!goalProbe) throw new CloudDomainError("GOAL_NOT_FOUND", "goal was not found in workspace", 404);
@@ -151,6 +167,7 @@ export async function createGoalVersion(
     if (status !== "DRAFT") throw new CloudDomainError("GOAL_VERSION_TRANSITION_REQUIRED", "new GoalVersion rows must start in DRAFT", 409);
     if (anchor) await assertAuthoritativePredecessorAnchor(tx, goal.id, anchor);
     const created = await tx.goalVersion.create({ data: { id: randomUUID(), organizationId: goal.organizationId, workspaceId: goal.workspaceId, goalId: goal.id, version: input.version, status, contractPayload: payload, contractDigest: digest(payload, input.contractSchemaVersion), contractSchemaVersion: input.contractSchemaVersion, createdByUserId: input.actorUserId } });
+    await bumpGoalSemanticRevision(tx, goal, "GoalVersion creation");
     await tx.auditEvent.create({ data: { organizationId: goal.organizationId, actorUserId: input.actorUserId, action: "GOAL_VERSION_CREATED", resourceType: "GOAL_VERSION", resourceId: created.id, metadata: { goalId: goal.id, version: created.version, contractDigest: created.contractDigest, contractSchemaVersion: created.contractSchemaVersion } } });
     return created;
   });
@@ -185,7 +202,7 @@ export async function transitionGoalVersion(
     parseGoalVersionStatus(input.toStatus);
     if (!allowedTransitions[version.status as GoalVersionStatus].includes(input.toStatus)) throw new CloudDomainError("GOAL_VERSION_TRANSITION_INVALID", "GoalVersion lifecycle transition is not permitted", 409);
     if (input.toStatus === "ACTIVE") {
-      const payload = parseVersionContract(version.contractPayload);
+      const payload = parseVersionContract(version.contractPayload, version.contractSchemaVersion);
       if (typeof version.contractDigest !== "string" || !/^[a-f0-9]{64}$/i.test(version.contractDigest) || !Number.isInteger(version.contractSchemaVersion) || version.contractSchemaVersion < 1 || digest(payload, version.contractSchemaVersion) !== version.contractDigest.toLowerCase()) {
         throw new CloudDomainError("GOAL_VERSION_CONTRACT_INVALID", "the persisted GoalVersion contract digest is invalid", 409);
       }
@@ -206,6 +223,7 @@ export async function transitionGoalVersion(
       if (active) throw new CloudDomainError("ACTIVE_GOAL_VERSION_EXISTS", "a Goal may have only one ACTIVE GoalVersion", 409);
     }
     const updated = await tx.goalVersion.update({ where: { id: version.id }, data: { status: input.toStatus } });
+    await bumpGoalSemanticRevision(tx, versionGoal, "GoalVersion transition");
     await tx.auditEvent.create({ data: { organizationId: version.organizationId, actorUserId: input.actorUserId, action: "GOAL_VERSION_TRANSITIONED", resourceType: "GOAL_VERSION", resourceId: version.id, metadata: { fromStatus: version.status, toStatus: input.toStatus, changeReason: input.changeReason, diffDigest: input.diffDigest, evidenceValidityImpact: input.evidenceValidityImpact, planInvalidationAssessment: input.planInvalidationAssessment } } });
     return updated;
   });
@@ -244,6 +262,7 @@ export async function bindGoalRepository(
     if (!lockedRepository || lockedRepository.status !== "ACTIVE" || lockedRepository.organizationId !== sessionProbe.organizationId || lockedRepository.workspaceId !== lockedSession.workspaceId) throw new CloudDomainError("REPOSITORY_ASSIGNMENT_REQUIRED", "repository is not active in the session workspace", 403);
     if (!lockedAssignment || lockedAssignment.workspaceId !== lockedSession.workspaceId) throw new CloudDomainError("REPOSITORY_ASSIGNMENT_REQUIRED", "repository is not assigned to the current session membership", 403);
     const session = lockedSession;
+    await tx.$queryRaw`SELECT "id" FROM "Goal" WHERE "id" = ${request.goalId}::uuid AND "organizationId" = ${session.organizationId}::uuid AND "workspaceId" = ${session.workspaceId}::uuid FOR UPDATE`;
     const goal = await tx.goal.findUnique({ where: { id: request.goalId } });
     await tx.$queryRaw`SELECT "id" FROM "GoalVersion" WHERE "id" = ${request.goalVersionId}::uuid FOR UPDATE`;
     const version = await tx.goalVersion.findUnique({ where: { id: request.goalVersionId } });
@@ -257,6 +276,7 @@ export async function bindGoalRepository(
     const current = lockedSession;
     const nextAuthorityRevision = current.authorityRevision + 1;
     const binding = await tx.goalRepoBinding.create({ data: { id: randomUUID(), organizationId: current.organizationId, workspaceId: current.workspaceId, sessionId: current.id, goalId: goal.id, goalVersionId: version.id, goalVersion: version.version, legacyActiveGoalRef: goal.codexGoalId, repositoryId: repository.id, canonicalRemoteIdentity, branch, inheritedHead: request.inheritedHead, inheritedStatusDigest: request.inheritedStatusDigest, authorityRevision: nextAuthorityRevision, boundByUserId: actorUserId } });
+    await bumpGoalSemanticRevision(tx, goal, "GoalRepoBinding creation");
     await tx.controlSession.update({ where: { id: current.id }, data: { currentGoalRepoBindingId: binding.id, currentGoalRepoBindingOrganizationId: binding.organizationId, currentGoalRepoBindingWorkspaceId: binding.workspaceId, repositoryId: repository.id, activeGoalRef: goal.codexGoalId, authorityRevision: { increment: 1 } } });
     await tx.readonlyCapability.updateMany({ where: { sessionId: current.id, revokedAt: null }, data: { revokedAt: new Date() } });
     await tx.auditEvent.create({ data: { organizationId: current.organizationId, actorUserId, action: "GOAL_REPO_BINDING_CREATED", resourceType: "GOAL_REPO_BINDING", resourceId: binding.id, metadata: { authorityRevisionBefore: current.authorityRevision, authorityRevisionAfter: nextAuthorityRevision, goalVersion: version.version } } });
@@ -271,7 +291,11 @@ export async function getCurrentGoalRepositoryBinding(prisma: PrismaClient, sess
   return { bindingId: binding.id, workspaceId: binding.workspaceId, sessionId: binding.sessionId, goalId: binding.goalId, goalVersionId: binding.goalVersionId, goalVersion: binding.goalVersion, legacyActiveGoalRef: binding.legacyActiveGoalRef, repositoryId: binding.repositoryId, canonicalRemoteIdentity: binding.canonicalRemoteIdentity, branch: binding.branch, inheritedHead: binding.inheritedHead, inheritedStatusDigest: binding.inheritedStatusDigest, authorityRevision: binding.authorityRevision, boundAt: binding.boundAt.toISOString(), boundByUserId: binding.boundByUserId };
 }
 
-export async function getAuthoritativeGoalRepoBindingReadback(prisma: PrismaClient, sessionId: string): Promise<AuthoritativeGoalRepoBindingReadback> {
+export function getAuthoritativeGoalRepoBindingReadback(prisma: PrismaClient, sessionId: string, readbackVersion: 1): Promise<AuthoritativeGoalRepoBindingReadbackV1>;
+export function getAuthoritativeGoalRepoBindingReadback(prisma: PrismaClient, sessionId: string, readbackVersion: 1 | 2): Promise<AuthoritativeGoalRepoBindingReadbackV1 | AuthoritativeGoalRepoBindingReadbackV2>;
+export function getAuthoritativeGoalRepoBindingReadback(prisma: PrismaClient, sessionId: string, readbackVersion?: 2): Promise<AuthoritativeGoalRepoBindingReadbackV2>;
+export async function getAuthoritativeGoalRepoBindingReadback(prisma: PrismaClient, sessionId: string, readbackVersion: 1 | 2 = 2): Promise<AuthoritativeGoalRepoBindingReadbackV1 | AuthoritativeGoalRepoBindingReadbackV2> {
+  if (readbackVersion !== 1 && readbackVersion !== 2) throw new CloudDomainError("GOAL_REPO_BINDING_READBACK_VERSION_INVALID", "the requested GoalRepoBinding readback version is invalid", 400);
   return (prisma as Db).$transaction(async (tx: any) => {
     const session = await tx.controlSession.findUnique({ where: { id: sessionId }, include: { currentGoalRepoBinding: true } });
     if (!session || session.status !== "ACTIVE") throw new CloudDomainError("SESSION_NOT_ACTIVE", "control session is not active", 409);
@@ -291,7 +315,7 @@ export async function getAuthoritativeGoalRepoBindingReadback(prisma: PrismaClie
     ]);
     if (!organization?.active || !workspace?.active || workspace.organizationId !== session.organizationId || !repository || repository.status !== "ACTIVE" || repository.organizationId !== session.organizationId || repository.workspaceId !== session.workspaceId || repository.normalizedRemoteIdentity !== binding.canonicalRemoteIdentity || repository.defaultBranch !== binding.branch || !membership || membership.status !== "ACTIVE" || !["workspace_owner", "workspace_admin"].includes(membership.role) || membership.workspaceId !== session.workspaceId || (tx.membershipRepositoryAssignment?.findUnique && (!assignment || assignment.workspaceId !== session.workspaceId || assignment.membershipId !== session.membershipId || assignment.repositoryId !== binding.repositoryId)) || !device || device.status !== "ACTIVE" || device.organizationId !== session.organizationId || device.workspaceId !== session.workspaceId || device.membershipId !== membership.id || !goal || goal.id !== binding.goalId || goal.organizationId !== session.organizationId || goal.workspaceId !== session.workspaceId || !goal.codexGoalId || goal.codexGoalId !== binding.legacyActiveGoalRef || !goalVersion || goalVersion.id !== binding.goalVersionId || goalVersion.goalId !== goal.id || goalVersion.organizationId !== session.organizationId || goalVersion.workspaceId !== session.workspaceId || goalVersion.version !== binding.goalVersion || goalVersion.status !== "ACTIVE" || typeof goalVersion.contractDigest !== "string" || !/^[a-f0-9]{64}$/i.test(goalVersion.contractDigest) || !Number.isInteger(goalVersion.contractSchemaVersion) || goalVersion.contractSchemaVersion < 1 || !(binding.boundAt instanceof Date ? Number.isFinite(binding.boundAt.getTime()) : Number.isFinite(Date.parse(binding.boundAt)))) throw new CloudDomainError("REPOSITORY_BINDING_MISMATCH", "the formal Goal repository authority is inconsistent", 409);
     try {
-      const contractPayload = parseGoalContractPayload(goalVersion.contractPayload);
+      const contractPayload = parseVersionContract(goalVersion.contractPayload, goalVersion.contractSchemaVersion);
       if (digest(contractPayload, goalVersion.contractSchemaVersion) !== goalVersion.contractDigest.toLowerCase()) throw new Error("contract digest mismatch");
     } catch { throw new CloudDomainError("REPOSITORY_BINDING_MISMATCH", "the GoalVersion contract authority is invalid", 409); }
     let planloopDisposition: AuthoritativeGoalRepoBindingReadback["goal"]["planloopDisposition"] = null;
@@ -300,7 +324,11 @@ export async function getAuthoritativeGoalRepoBindingReadback(prisma: PrismaClie
       try { planloopDisposition = parseGoalRuntimeDisposition(disposition.disposition) === "BLOCKED_MATERIAL" ? "BLOCKED_MATERIAL" : null; providerState = parseProviderGoalState(disposition.providerState); }
       catch { throw new CloudDomainError("REPOSITORY_BINDING_MISMATCH", "the Goal lifecycle authority is invalid", 409); }
     }
+    const goalStatus = typeof goal.status === "string" ? goal.status : "";
+    if (!(GOAL_CANONICAL_STATES as readonly string[]).includes(goalStatus) && !["BLOCKED", "COMPLETE"].includes(goalStatus)) throw new CloudDomainError("REPOSITORY_BINDING_MISMATCH", "the Goal lifecycle status is invalid", 409);
     if ((goal.runtimeDisposition ?? null) !== planloopDisposition || (planloopDisposition === null && goal.status === "BLOCKED") || (planloopDisposition !== null && goal.status !== "BLOCKED")) throw new CloudDomainError("REPOSITORY_BINDING_MISMATCH", "the Goal lifecycle authority is inconsistent", 409);
-    return { authority: "CLOUD_AUTHORITATIVE", source: "cloud_control_plane", goal: { goalId: goal.id, workspaceId: goal.workspaceId, organizationId: goal.organizationId, codexGoalId: goal.codexGoalId, planloopDisposition, providerState }, goalVersion: { goalVersionId: goalVersion.id, goalVersion: goalVersion.version, contractDigest: goalVersion.contractDigest.toLowerCase(), contractSchemaVersion: goalVersion.contractSchemaVersion }, binding: { bindingId: binding.id, workspaceId: binding.workspaceId, sessionId: binding.sessionId, goalId: binding.goalId, goalVersionId: binding.goalVersionId, goalVersion: binding.goalVersion, legacyActiveGoalRef: binding.legacyActiveGoalRef, repositoryId: binding.repositoryId, canonicalRemoteIdentity: binding.canonicalRemoteIdentity, branch: binding.branch, inheritedHead: binding.inheritedHead, inheritedStatusDigest: binding.inheritedStatusDigest, authorityRevision: binding.authorityRevision, boundAt: new Date(binding.boundAt).toISOString() } } satisfies AuthoritativeGoalRepoBindingReadback;
+    const common = { authority: "CLOUD_AUTHORITATIVE" as const, source: "cloud_control_plane" as const, goal: { goalId: goal.id, workspaceId: goal.workspaceId, organizationId: goal.organizationId, codexGoalId: goal.codexGoalId, planloopDisposition, providerState }, goalVersion: { goalVersionId: goalVersion.id, goalVersion: goalVersion.version, contractDigest: goalVersion.contractDigest.toLowerCase(), contractSchemaVersion: goalVersion.contractSchemaVersion }, binding: { bindingId: binding.id, workspaceId: binding.workspaceId, sessionId: binding.sessionId, goalId: binding.goalId, goalVersionId: binding.goalVersionId, goalVersion: binding.goalVersion, legacyActiveGoalRef: binding.legacyActiveGoalRef, repositoryId: binding.repositoryId, canonicalRemoteIdentity: binding.canonicalRemoteIdentity, branch: binding.branch, inheritedHead: binding.inheritedHead, inheritedStatusDigest: binding.inheritedStatusDigest, authorityRevision: binding.authorityRevision, boundAt: new Date(binding.boundAt).toISOString() } };
+    if (readbackVersion === 1) return common satisfies AuthoritativeGoalRepoBindingReadbackV1;
+    return { ...common, goal: { ...common.goal, status: goalStatus as AuthoritativeGoalRepoBindingReadbackV2["goal"]["status"] } } satisfies AuthoritativeGoalRepoBindingReadbackV2;
   }, { isolationLevel: "Serializable" });
 }

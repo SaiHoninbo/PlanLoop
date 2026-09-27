@@ -23,7 +23,7 @@ function digestContract(value: GoalContractPayload): string {
 function makePrisma() {
   const predecessor = { id: ids.predecessorVersionId, organizationId: ids.organizationId, workspaceId: ids.workspaceId, goalId: ids.goalId, version: 1, status: "SUPERSEDED", contractPayload: payload(), contractDigest: digestContract(payload()), contractSchemaVersion: 1 };
   const state: any = {
-    goal: { id: ids.goalId, organizationId: ids.organizationId, workspaceId: ids.workspaceId, status: "ACTIVE", runtimeDisposition: null },
+    goal: { id: ids.goalId, organizationId: ids.organizationId, workspaceId: ids.workspaceId, status: "ACTIVE", semanticRevision: 0, runtimeDisposition: null },
     versions: new Map([[predecessor.id, predecessor]]),
     bindings: new Map([[ids.bindingId, { id: ids.bindingId, organizationId: ids.organizationId, workspaceId: ids.workspaceId, goalId: ids.goalId, goalVersionId: ids.predecessorVersionId, goalVersion: 1, repositoryId: ids.repositoryId }]]),
     custodies: new Map(),
@@ -35,7 +35,15 @@ function makePrisma() {
     organization: { findUnique: async () => ({ id: ids.organizationId, active: true }) },
     workspace: { findUnique: async () => ({ id: ids.workspaceId, organizationId: ids.organizationId, active: true }) },
     membership: { findFirst: async () => ({ id: "88888888-8888-4888-8888-888888888888", userId: ids.actorUserId, workspaceId: ids.workspaceId, status: "ACTIVE", role: "workspace_admin" }) },
-    goal: { findUnique: async ({ where }: any) => where.id === ids.goalId ? state.goal : null },
+    goal: {
+      findUnique: async ({ where }: any) => where.id === ids.goalId ? state.goal : null,
+      updateMany: async ({ where, data }: any) => {
+        const matches = Object.entries(where ?? {}).every(([key, value]) => state.goal[key] === value);
+        if (!matches) return { count: 0 };
+        for (const [key, value] of Object.entries(data ?? {})) state.goal[key] = value && typeof value === "object" && "increment" in (value as any) ? state.goal[key] + Number((value as any).increment) : value;
+        return { count: 1 };
+      },
+    },
     goalVersion: {
       findUnique: async ({ where }: any) => state.versions.get(where.id) ?? null,
       findFirst: async ({ where }: any) => [...state.versions.values()].find((row: any) => row.goalId === where.goalId && row.status === where.status && (!where.id?.not || row.id !== where.id.not)) ?? null,

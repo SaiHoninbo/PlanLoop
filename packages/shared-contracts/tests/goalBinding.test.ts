@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { canonicalGoalVersionBytes, parseAuthoritativeGoalRepoBindingReadback, parseGoalContractPayload, parseGoalVersionBindingRequest, parseGoalVersionPredecessorAnchor, predecessorAnchorFromVerificationPolicy, GOAL_PREDECESSOR_ANCHOR_KIND, GOAL_PREDECESSOR_ANCHOR_VERSION, type GoalContractPayload } from "../src/goalBinding.js";
+import { canonicalGoalVersionBytes, parseAuthoritativeGoalRepoBindingReadback, parseAuthoritativeGoalRepoBindingReadbackV1, parseAuthoritativeGoalRepoBindingReadbackV2, parseGoalContractPayload, parseGoalVersionBindingRequest, parseGoalVersionPredecessorAnchor, predecessorAnchorFromVerificationPolicy, GOAL_PREDECESSOR_ANCHOR_KIND, GOAL_PREDECESSOR_ANCHOR_VERSION, type GoalContractPayload } from "../src/goalBinding.js";
 import { createHash } from "node:crypto";
 
 const payload: GoalContractPayload = { objective: "bind", acceptanceCriteria: [{ criterionId: "c1", description: "works", required: true, verification: { verifierId: "tests", verifierVersion: "1", verifierPolicyVersion: "1", typedParameters: {}, expectedResult: { passed: true }, freeFormCommand: false } }], constraints: [], nonGoals: [], stopConditions: [], verificationPolicy: {} };
@@ -50,9 +50,21 @@ describe("Goal binding contracts", () => {
   it("parses the redacted authoritative projection strictly and checks identity consistency", () => {
     const id = "11111111-1111-4111-8111-111111111111";
     const digest = "a".repeat(64);
-    const readback = { authority: "CLOUD_AUTHORITATIVE", source: "cloud_control_plane", goal: { goalId: id, workspaceId: id, organizationId: id, codexGoalId: "provider-goal", planloopDisposition: null, providerState: null }, goalVersion: { goalVersionId: id, goalVersion: 1, contractDigest: digest, contractSchemaVersion: 1 }, binding: { bindingId: id, workspaceId: id, sessionId: id, goalId: id, goalVersionId: id, goalVersion: 1, legacyActiveGoalRef: "provider-goal", repositoryId: id, canonicalRemoteIdentity: "https://github.com/example/planloop.git", branch: "main", inheritedHead: "f".repeat(40), inheritedStatusDigest: digest, authorityRevision: 2, boundAt: "2026-09-03T08:00:00.000Z" } };
+    const readback = { authority: "CLOUD_AUTHORITATIVE", source: "cloud_control_plane", goal: { goalId: id, workspaceId: id, organizationId: id, codexGoalId: "provider-goal", status: "ACTIVE", planloopDisposition: null, providerState: null }, goalVersion: { goalVersionId: id, goalVersion: 1, contractDigest: digest, contractSchemaVersion: 1 }, binding: { bindingId: id, workspaceId: id, sessionId: id, goalId: id, goalVersionId: id, goalVersion: 1, legacyActiveGoalRef: "provider-goal", repositoryId: id, canonicalRemoteIdentity: "https://github.com/example/planloop.git", branch: "main", inheritedHead: "f".repeat(40), inheritedStatusDigest: digest, authorityRevision: 2, boundAt: "2026-09-03T08:00:00.000Z" } };
     expect(parseAuthoritativeGoalRepoBindingReadback(readback).binding.boundAt).toBe("2026-09-03T08:00:00.000Z");
+    for (const status of ["CLOSED_PASS", "CLOSED_PASS_WITH_DECLARED_LIMITS", "CLOSED_NOT_ACHIEVED", "CANCELLED"] as const) {
+      expect(parseAuthoritativeGoalRepoBindingReadback({ ...readback, goal: { ...readback.goal, status } }).goal.status).toBe(status);
+    }
     expect(() => parseAuthoritativeGoalRepoBindingReadback({ ...readback, binding: { ...readback.binding, boundByUserId: id } })).toThrow();
     expect(() => parseAuthoritativeGoalRepoBindingReadback({ ...readback, goal: { ...readback.goal, codexGoalId: "different" } })).toThrow();
+  });
+  it("keeps V1 frozen while V2 is explicitly selected by the consumer", () => {
+    const id = "11111111-1111-4111-8111-111111111111";
+    const v1 = { authority: "CLOUD_AUTHORITATIVE", source: "cloud_control_plane", goal: { goalId: id, workspaceId: id, organizationId: id, codexGoalId: "provider-goal", planloopDisposition: null, providerState: null }, goalVersion: { goalVersionId: id, goalVersion: 1, contractDigest: "a".repeat(64), contractSchemaVersion: 1 }, binding: { bindingId: id, workspaceId: id, sessionId: id, goalId: id, goalVersionId: id, goalVersion: 1, legacyActiveGoalRef: "provider-goal", repositoryId: id, canonicalRemoteIdentity: "https://github.com/example/planloop.git", branch: "main", inheritedHead: "f".repeat(40), inheritedStatusDigest: "a".repeat(64), authorityRevision: 2, boundAt: "2026-09-03T08:00:00.000Z" } };
+    expect(parseAuthoritativeGoalRepoBindingReadbackV1(v1).goal).not.toHaveProperty("status");
+    expect(() => parseAuthoritativeGoalRepoBindingReadbackV2(v1)).toThrow();
+    const v2 = { ...v1, goal: { ...v1.goal, status: "ACTIVE" } };
+    expect(parseAuthoritativeGoalRepoBindingReadbackV2(v2).goal.status).toBe("ACTIVE");
+    expect(() => parseAuthoritativeGoalRepoBindingReadbackV1(v2)).toThrow();
   });
 });

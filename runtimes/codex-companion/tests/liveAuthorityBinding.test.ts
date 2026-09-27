@@ -71,6 +71,7 @@ function authoritativeReadback(binding: ManagedExecutionRunBinding & { branchRef
       goalRef: "PLANLOOP_MANAGED_EXECUTION_LIVE_AUTHORITY_BINDING_V1",
       goalVersionId: binding.goalVersionId,
       intentId: "intent-live-authority-v1",
+      status: "ACTIVE",
     },
     repository: {
       repositoryId: "repository-live-authority-v1",
@@ -227,6 +228,25 @@ test("stale lease, wrong Goal, and wrong named branch all fail closed", async ()
     assert.equal(callbackCalled, false);
     assert.equal(worktree.calls.at(-1), `dispose:${workspacePath}`);
   }
+});
+
+test("terminal authoritative Goal is fenced before a managed workspace callback", async () => {
+  const worktree = provider();
+  const reader = readerFor(bindingInput, value => ({
+    ...value,
+    goal: { ...(value.goal as Record<string, unknown>), status: "CLOSED_PASS" },
+  }));
+  const live = createLiveAuthorityBinding({ reader, delegate: new FailClosedAdmission() });
+  const lifecycle = new ManagedExecutionWorkspaceLifecycle({ provider: worktree, authority: live.authority });
+  let callbackCalled = false;
+  const ingress = new ManagedCodexExecutionIngress({
+    lifecycle,
+    createTransport: () => { throw new Error("terminal Goal must not create a transport"); },
+    createAdmission: () => live.admission,
+  });
+  await assert.rejects(() => ingress.run(bindingInput, executionRequest, async () => { callbackCalled = true; return undefined; }), /LIVE_AUTHORITY_NOT_PROVEN/);
+  assert.equal(callbackCalled, false);
+  assert.equal(worktree.calls.at(-1), `dispose:${workspacePath}`);
 });
 
 test("factory requires one authoritative reader and one execution delegate", () => {

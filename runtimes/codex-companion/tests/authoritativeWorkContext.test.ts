@@ -27,7 +27,7 @@ function readback(overrides: Record<string, unknown> = {}): Record<string, unkno
     observedAt: "2026-09-14T02:30:00.000Z",
     freshness: "FRESH",
     identity: { workspaceId: "workspace-1", sessionId: "session-1", deviceId: "device-1", authorityRevision: 4 },
-    goal: { goalId: "goal-1", goalRef: "goal-ref-1", goalVersionId: binding.goalVersionId, intentId: "intent-1" },
+    goal: { goalId: "goal-1", goalRef: "goal-ref-1", goalVersionId: binding.goalVersionId, intentId: "intent-1", terminal: false },
     repository: {
       repositoryId: "repository-1",
       repositoryBindingId: binding.repositoryBindingId,
@@ -67,6 +67,8 @@ test("projects a matching fresh authoritative context without granting execution
     goalRef: "goal-ref-1",
     goalVersionId: binding.goalVersionId,
     intentId: "intent-1",
+    goalState: null,
+    terminal: false,
   });
   assert.equal(projection.repository?.repositoryId, "repository-1");
   assert.equal(projection.repository?.currentHead, binding.expectedHead);
@@ -88,6 +90,21 @@ test("fails closed for unavailable, stale, mismatched, or unsafe context", () =>
   assert.equal(projectAuthoritativeWorkContext(readback({ goal: { goalVersionId: "other-goal" } }), base).status, "MISMATCH");
   assert.equal(projectAuthoritativeWorkContext(readback({ executionAuthority: true }), base).status, "MISMATCH");
   assert.equal(projectAuthoritativeWorkContext(readback({ writer: { status: "UNPROVEN", writerAuthority: "UNPROVEN", leaseId: null, epoch: null, fencingToken: null } }), base).status, "NOT_PROVEN");
+  assert.equal(projectAuthoritativeWorkContext(readback({ goal: { goalVersionId: binding.goalVersionId } }), base).status, "NOT_PROVEN");
+});
+
+test("fails closed when a fresh Cloud readback proves the Goal is terminal", () => {
+  const base = createExecutionBinding(binding);
+  for (const goal of [
+    { ...readback().goal as Record<string, unknown>, status: "CLOSED_PASS" },
+    { ...readback().goal as Record<string, unknown>, status: "CLOSED_PASS_WITH_DECLARED_LIMITS" },
+    { ...readback().goal as Record<string, unknown>, status: "CLOSED_NOT_ACHIEVED" },
+    { ...readback().goal as Record<string, unknown>, status: "CANCELLED" },
+    { ...readback().goal as Record<string, unknown>, terminal: true },
+  ]) {
+    assert.equal(projectAuthoritativeWorkContext(readback({ goal }), base).status, "MISMATCH");
+    assert.match(projectAuthoritativeWorkContext(readback({ goal }), base).reason, /terminal|non-ACTIVE/);
+  }
 });
 
 test("context admission guards every operation and delegates only after a matching readback", async () => {

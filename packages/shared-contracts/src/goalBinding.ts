@@ -1,3 +1,9 @@
+import { parseGoalContractV2Payload, canonicalGoalContractV2Bytes, GOAL_CONTRACT_SCHEMA_VERSION_V2, type GoalContractPayloadV2, type GoalContractV2, type GoalAcceptanceClaim, type AcceptanceClaim, type GoalProofObligation, type ProofObligation, type GoalClaimCriticality, type GoalClaimApplicability, type GoalClaimScope, type GoalProofRequirement } from "./goalContractV2.js";
+import { GOAL_CANONICAL_STATES, type GoalCanonicalState } from "./goalOperability.js";
+
+export { parseGoalContractV2Payload, parseGoalContractV2, canonicalGoalContractV2Bytes, GOAL_CONTRACT_SCHEMA_VERSION_V1, GOAL_CONTRACT_SCHEMA_VERSION_V2 } from "./goalContractV2.js";
+export type { GoalContractPayloadV2, GoalContractV2, GoalAcceptanceClaim, AcceptanceClaim, GoalProofObligation, ProofObligation, GoalClaimCriticality, GoalClaimApplicability, GoalClaimScope, GoalProofRequirement } from "./goalContractV2.js";
+
 export const GOAL_VERSION_STATUSES = ["DRAFT", "ACTIVE", "SUPERSEDED", "ARCHIVED"] as const;
 export type GoalVersionStatus = typeof GOAL_VERSION_STATUSES[number];
 
@@ -25,6 +31,25 @@ export interface GoalContractPayload {
   stopConditions: string[];
   verificationPolicy: Record<string, unknown>;
 }
+
+/** Additive union accepted by versioned GoalVersion boundaries. */
+export type VersionedGoalContractPayload = GoalContractPayload | GoalContractPayloadV2;
+
+export function isGoalContractV2Payload(value: VersionedGoalContractPayload): value is GoalContractPayloadV2 {
+  return Object.prototype.hasOwnProperty.call(value, "acceptanceClaims");
+}
+
+/**
+ * Explicit schema dispatch. The legacy parser remains exact and is never
+ * widened to accept V2 fields.
+ */
+export function parseGoalContractPayloadByVersion(input: unknown, contractSchemaVersion: number): VersionedGoalContractPayload {
+  if (contractSchemaVersion === 1) return parseGoalContractPayload(input);
+  if (contractSchemaVersion === GOAL_CONTRACT_SCHEMA_VERSION_V2) return parseGoalContractV2Payload(input);
+  throw new Error(`unsupported Goal contract schema version ${String(contractSchemaVersion)}`);
+}
+
+export const parseGoalContractByVersion = parseGoalContractPayloadByVersion;
 
 /**
  * A typed, bounded anchor for same-Goal continuation.  The anchor is carried
@@ -78,7 +103,12 @@ export interface GoalRepoBindingReadback {
   boundByUserId: string;
 }
 
-export interface AuthoritativeGoalRepoBindingReadback {
+/**
+ * Frozen V1 authoritative readback.  This shape intentionally has no Goal
+ * lifecycle status; old Desktop/Companion consumers must continue to receive
+ * exactly this object when they negotiate V1.
+ */
+export interface AuthoritativeGoalRepoBindingReadbackV1 {
   authority: "CLOUD_AUTHORITATIVE";
   source: "cloud_control_plane";
   goal: {
@@ -97,6 +127,17 @@ export interface AuthoritativeGoalRepoBindingReadback {
   };
   binding: Omit<GoalRepoBindingReadback, "boundByUserId">;
 }
+
+/** V2 is explicitly negotiated and adds the canonical lifecycle observation. */
+export interface AuthoritativeGoalRepoBindingReadbackV2 extends Omit<AuthoritativeGoalRepoBindingReadbackV1, "goal"> {
+  goal: AuthoritativeGoalRepoBindingReadbackV1["goal"] & {
+    /** Fresh Cloud lifecycle status. Only ACTIVE may receive mutation admission. */
+    status: GoalCanonicalState | "BLOCKED" | "COMPLETE";
+  };
+}
+
+/** Current consumer-facing readback. V1 remains available only by negotiation. */
+export type AuthoritativeGoalRepoBindingReadback = AuthoritativeGoalRepoBindingReadbackV2;
 
 /** Read-only projection of a Goal's physical worktree binding. */
 export const GOAL_WORKTREE_BINDING_STATUSES = ["PROVEN", "PARTIAL", "NOT_PROVEN", "STALE", "MISMATCH"] as const;
@@ -322,8 +363,19 @@ export function canonicalJson(value: unknown): string {
   return canonicalJsonValue(value);
 }
 
-export function canonicalGoalVersionBytes(payload: GoalContractPayload, contractSchemaVersion: number): Uint8Array {
+export function canonicalGoalVersionBytes(payload: VersionedGoalContractPayload, contractSchemaVersion: number): Uint8Array {
   if (!Number.isInteger(contractSchemaVersion) || contractSchemaVersion < 1) throw new Error("contractSchemaVersion must be a positive integer");
+  if (contractSchemaVersion === 2) {
+    // The byte helper historically accepted a typed payload plus an arbitrary
+    // schema number for digest vectors. Keep that utility compatible while the
+    // explicit parser dispatch remains strict for persistence boundaries.
+    if (isGoalContractV2Payload(payload)) return canonicalGoalContractV2Bytes(parseGoalContractV2Payload(payload));
+    return new TextEncoder().encode(canonicalJson({ contractPayload: payload, contractSchemaVersion }));
+  }
+  if (contractSchemaVersion === 1) {
+    const parsed = parseGoalContractPayload(payload);
+    return new TextEncoder().encode(canonicalJson({ contractPayload: parsed, contractSchemaVersion: 1 }));
+  }
   return new TextEncoder().encode(canonicalJson({ contractPayload: payload, contractSchemaVersion }));
 }
 
@@ -353,12 +405,15 @@ export function parseGoalRepoBindingReadback(input: unknown): GoalRepoBindingRea
   return { bindingId: stringField(value.bindingId, "bindingId"), workspaceId: stringField(value.workspaceId, "workspaceId"), sessionId: stringField(value.sessionId, "sessionId"), goalId: stringField(value.goalId, "goalId"), goalVersionId: stringField(value.goalVersionId, "goalVersionId"), goalVersion: value.goalVersion as number, legacyActiveGoalRef: stringField(value.legacyActiveGoalRef, "legacyActiveGoalRef"), repositoryId: stringField(value.repositoryId, "repositoryId"), canonicalRemoteIdentity: stringField(value.canonicalRemoteIdentity, "canonicalRemoteIdentity"), branch: stringField(value.branch, "branch"), inheritedHead: stringField(value.inheritedHead, "inheritedHead"), inheritedStatusDigest: stringField(value.inheritedStatusDigest, "inheritedStatusDigest"), authorityRevision: value.authorityRevision as number, boundAt, boundByUserId: stringField(value.boundByUserId, "boundByUserId") };
 }
 
-export function parseAuthoritativeGoalRepoBindingReadback(input: unknown): AuthoritativeGoalRepoBindingReadback {
+function parseAuthoritativeGoalRepoBindingReadbackCore(input: unknown, includeLifecycleStatus: boolean): AuthoritativeGoalRepoBindingReadbackV1 | AuthoritativeGoalRepoBindingReadbackV2 {
   const value = object(input, "authoritativeGoalRepoBindingReadback");
   exact(value, ["authority", "source", "goal", "goalVersion", "binding"], "authoritativeGoalRepoBindingReadback");
   if (value.authority !== "CLOUD_AUTHORITATIVE" || value.source !== "cloud_control_plane") throw new Error("invalid authoritative readback authority");
   const goal = object(value.goal, "goal");
-  exact(goal, ["goalId", "workspaceId", "organizationId", "codexGoalId", "planloopDisposition", "providerState"], "goal");
+  exact(goal, includeLifecycleStatus
+    ? ["goalId", "workspaceId", "organizationId", "codexGoalId", "status", "planloopDisposition", "providerState"]
+    : ["goalId", "workspaceId", "organizationId", "codexGoalId", "planloopDisposition", "providerState"], "goal");
+  if (includeLifecycleStatus && (typeof goal.status !== "string" || !(GOAL_CANONICAL_STATES as readonly string[]).includes(goal.status) && !["BLOCKED", "COMPLETE"].includes(goal.status))) throw new Error("goal.status is invalid");
   if (goal.planloopDisposition !== null && goal.planloopDisposition !== "BLOCKED_MATERIAL") throw new Error("goal.planloopDisposition is invalid");
   if (goal.providerState !== null && !["ACTIVE", "BLOCKED", "COMPLETE"].includes(goal.providerState as string)) throw new Error("goal.providerState is invalid");
   const goalVersion = object(value.goalVersion, "goalVersion");
@@ -375,5 +430,22 @@ export function parseAuthoritativeGoalRepoBindingReadback(input: unknown): Autho
   const organizationId = uuidField(goal.organizationId, "goal.organizationId");
   const goalVersionId = uuidField(goalVersion.goalVersionId, "goalVersion.goalVersionId");
   if (binding.goalId !== goalId || binding.workspaceId !== workspaceId || binding.goalVersionId !== goalVersionId || binding.goalVersion !== goalVersion.goalVersion || binding.legacyActiveGoalRef !== goal.codexGoalId) throw new Error("authoritative Goal and binding identities do not match");
-  return { authority: "CLOUD_AUTHORITATIVE", source: "cloud_control_plane", goal: { goalId, workspaceId, organizationId, codexGoalId: stringField(goal.codexGoalId, "goal.codexGoalId"), planloopDisposition: goal.planloopDisposition as "BLOCKED_MATERIAL" | null, providerState: goal.providerState as "ACTIVE" | "BLOCKED" | "COMPLETE" | null }, goalVersion: { goalVersionId, goalVersion: goalVersion.goalVersion as number, contractDigest, contractSchemaVersion: goalVersion.contractSchemaVersion as number }, binding: binding as Omit<GoalRepoBindingReadback, "boundByUserId"> };
+  const common = { authority: "CLOUD_AUTHORITATIVE" as const, source: "cloud_control_plane" as const, goal: { goalId, workspaceId, organizationId, codexGoalId: stringField(goal.codexGoalId, "goal.codexGoalId"), planloopDisposition: goal.planloopDisposition as "BLOCKED_MATERIAL" | null, providerState: goal.providerState as "ACTIVE" | "BLOCKED" | "COMPLETE" | null }, goalVersion: { goalVersionId, goalVersion: goalVersion.goalVersion as number, contractDigest, contractSchemaVersion: goalVersion.contractSchemaVersion as number }, binding: binding as Omit<GoalRepoBindingReadback, "boundByUserId"> };
+  if (!includeLifecycleStatus) return common;
+  return { ...common, goal: { ...common.goal, status: goal.status as AuthoritativeGoalRepoBindingReadbackV2["goal"]["status"] } };
+}
+
+/** Parse the immutable legacy V1 shape; an added `status` is rejected. */
+export function parseAuthoritativeGoalRepoBindingReadbackV1(input: unknown): AuthoritativeGoalRepoBindingReadbackV1 {
+  return parseAuthoritativeGoalRepoBindingReadbackCore(input, false) as AuthoritativeGoalRepoBindingReadbackV1;
+}
+
+/** Parse the explicitly negotiated V2 shape with lifecycle status. */
+export function parseAuthoritativeGoalRepoBindingReadbackV2(input: unknown): AuthoritativeGoalRepoBindingReadbackV2 {
+  return parseAuthoritativeGoalRepoBindingReadbackCore(input, true) as AuthoritativeGoalRepoBindingReadbackV2;
+}
+
+/** Current parser is V2; callers needing V1 must choose the V1 parser. */
+export function parseAuthoritativeGoalRepoBindingReadback(input: unknown): AuthoritativeGoalRepoBindingReadbackV2 {
+  return parseAuthoritativeGoalRepoBindingReadbackV2(input);
 }

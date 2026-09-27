@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { canonicalGoalVersionBytes, type GoalContractPayload } from "@planloop/shared-contracts";
+import { canonicalGoalVersionBytes, parseAuthoritativeGoalRepoBindingReadbackV1, parseAuthoritativeGoalRepoBindingReadbackV2, type GoalContractPayload } from "@planloop/shared-contracts";
 import { getAuthoritativeGoalRepoBindingReadback, isGoalAuthorityRole } from "../src/goalBindingService.js";
 
 describe("authoritative GoalRepoBinding readback", () => {
@@ -18,12 +18,25 @@ describe("authoritative GoalRepoBinding readback", () => {
     const digest = createHash("sha256").update(canonicalGoalVersionBytes(payload, 1)).digest("hex");
     const binding = { id: ids.bindingId, organizationId: ids.organizationId, workspaceId: ids.workspaceId, sessionId: ids.sessionId, goalId: ids.goalId, goalVersionId: ids.goalVersionId, goalVersion: 1, legacyActiveGoalRef: "provider-goal", repositoryId: ids.repositoryId, canonicalRemoteIdentity: "https://github.com/example/planloop.git", branch: "main", inheritedHead: "f".repeat(40), inheritedStatusDigest: "a".repeat(64), authorityRevision: 4, boundAt: new Date("2026-09-03T08:00:00.000Z") };
     const session = { id: ids.sessionId, organizationId: ids.organizationId, workspaceId: ids.workspaceId, deviceId: ids.deviceId, membershipId: ids.membershipId, repositoryId: ids.repositoryId, activeGoalRef: "provider-goal", currentGoalRepoBindingId: ids.bindingId, currentGoalRepoBindingOrganizationId: ids.organizationId, currentGoalRepoBindingWorkspaceId: ids.workspaceId, authorityRevision: 4, status: "ACTIVE", currentGoalRepoBinding: binding };
-    const tx = { controlSession: { findUnique: async () => session }, organization: { findUnique: async () => ({ id: ids.organizationId, active: true }) }, workspace: { findUnique: async () => ({ id: ids.workspaceId, organizationId: ids.organizationId, active: true }) }, logicalRepository: { findUnique: async () => ({ id: ids.repositoryId, organizationId: ids.organizationId, workspaceId: ids.workspaceId, status: "ACTIVE", normalizedRemoteIdentity: binding.canonicalRemoteIdentity, defaultBranch: "main" }) }, goal: { findUnique: async () => ({ id: ids.goalId, organizationId: ids.organizationId, workspaceId: ids.workspaceId, codexGoalId: "provider-goal", status: "ACTIVE", runtimeDisposition: null }) }, goalVersion: { findUnique: async () => ({ id: ids.goalVersionId, organizationId: ids.organizationId, workspaceId: ids.workspaceId, goalId: ids.goalId, version: 1, status: "ACTIVE", contractPayload: payload, contractDigest: digest, contractSchemaVersion: 1 }) }, goalLifecycleDisposition: { findUnique: async () => null }, membership: { findUnique: async () => ({ id: ids.membershipId, workspaceId: ids.workspaceId, status: "ACTIVE", role: "workspace_owner" }) }, device: { findUnique: async () => ({ id: ids.deviceId, organizationId: ids.organizationId, workspaceId: ids.workspaceId, membershipId: ids.membershipId, status: "ACTIVE" }) } };
+    const goalRow = { id: ids.goalId, organizationId: ids.organizationId, workspaceId: ids.workspaceId, codexGoalId: "provider-goal", status: "ACTIVE", runtimeDisposition: null };
+    const tx = { controlSession: { findUnique: async () => session }, organization: { findUnique: async () => ({ id: ids.organizationId, active: true }) }, workspace: { findUnique: async () => ({ id: ids.workspaceId, organizationId: ids.organizationId, active: true }) }, logicalRepository: { findUnique: async () => ({ id: ids.repositoryId, organizationId: ids.organizationId, workspaceId: ids.workspaceId, status: "ACTIVE", normalizedRemoteIdentity: binding.canonicalRemoteIdentity, defaultBranch: "main" }) }, goal: { findUnique: async () => goalRow }, goalVersion: { findUnique: async () => ({ id: ids.goalVersionId, organizationId: ids.organizationId, workspaceId: ids.workspaceId, goalId: ids.goalId, version: 1, status: "ACTIVE", contractPayload: payload, contractDigest: digest, contractSchemaVersion: 1 }) }, goalLifecycleDisposition: { findUnique: async () => null }, membership: { findUnique: async () => ({ id: ids.membershipId, workspaceId: ids.workspaceId, status: "ACTIVE", role: "workspace_owner" }) }, device: { findUnique: async () => ({ id: ids.deviceId, organizationId: ids.organizationId, workspaceId: ids.workspaceId, membershipId: ids.membershipId, status: "ACTIVE" }) } };
     const prisma = { $transaction: async (callback: (value: typeof tx) => unknown) => callback(tx) } as any;
-    const result = await getAuthoritativeGoalRepoBindingReadback(prisma, ids.sessionId);
+    // The unversioned service call is the new V2 shape for internal callers,
+    // while an explicit V1 request must remain byte-compatible with the
+    // frozen legacy consumer contract.
+    const v1 = await getAuthoritativeGoalRepoBindingReadback(prisma, ids.sessionId, 1);
+    expect(v1.goal).not.toHaveProperty("status");
+    expect(parseAuthoritativeGoalRepoBindingReadbackV1(v1).goal.codexGoalId).toBe("provider-goal");
+    const result = await getAuthoritativeGoalRepoBindingReadback(prisma, ids.sessionId, 2);
     expect(result.authority).toBe("CLOUD_AUTHORITATIVE");
     expect(result.binding).not.toHaveProperty("boundByUserId");
+    expect(result.goal.status).toBe("ACTIVE");
+    expect(parseAuthoritativeGoalRepoBindingReadbackV2(result).goal.status).toBe("ACTIVE");
     expect(result.goalVersion.contractDigest).toBe(digest);
+    for (const status of ["CLOSED_PASS", "CLOSED_PASS_WITH_DECLARED_LIMITS", "CLOSED_NOT_ACHIEVED", "CANCELLED"] as const) {
+      goalRow.status = status;
+      expect((await getAuthoritativeGoalRepoBindingReadback(prisma, ids.sessionId)).goal.status).toBe(status);
+    }
   });
 
   it("fails closed for inactive sessions and missing or stale current pointers", async () => {

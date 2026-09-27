@@ -28,6 +28,10 @@ export interface AuthoritativeWorkContextGoal {
   goalRef: string | null;
   goalVersionId: string | null;
   intentId: string | null;
+  /** Fresh lifecycle state when the Cloud readback exposes it. */
+  goalState: string | null;
+  /** Legacy readbacks expose terminality as a boolean instead of a state. */
+  terminal: boolean | null;
 }
 
 export interface AuthoritativeWorkContextRepository {
@@ -151,6 +155,8 @@ function projectionMetadata(root: Record<string, unknown>): Pick<AuthoritativeWo
       goalRef: stringOrNull(goal.goalRef),
       goalVersionId: stringOrNull(goal.goalVersionId),
       intentId: stringOrNull(goal.intentId),
+      goalState: stringOrNull(goal.status) ?? stringOrNull(goal.goalState),
+      terminal: typeof goal.terminal === "boolean" ? goal.terminal : null,
     } : null,
     repository: repository ? {
       repositoryId: stringOrNull(repository.repositoryId),
@@ -268,6 +274,16 @@ export function projectAuthoritativeWorkContext(
     common.binding = { coherence: common.status, reason: common.reason };
     return common;
   }
+  // A fresh writer lease cannot revive a terminal Goal.  The Cloud
+  // engineering-work-status path historically exposed `goal.terminal`, while
+  // the canonical binding readback exposes `goal.status`; accept both and
+  // fail closed whenever either explicitly proves the Goal is not ACTIVE.
+  if (common.goal?.terminal === true || (common.goal?.goalState !== null && common.goal?.goalState !== "ACTIVE")) {
+    common.status = "MISMATCH";
+    common.reason = `authoritative Goal is terminal or non-ACTIVE (${common.goal?.goalState ?? "TERMINAL"}).`;
+    common.binding = { coherence: common.status, reason: common.reason };
+    return common;
+  }
   if (freshness !== "FRESH") {
     common.status = freshness === "STALE" || freshness === "AMBIGUOUS" ? "MISMATCH" : "NOT_PROVEN";
     common.reason = `authoritative work-context freshness is ${freshness ?? "NOT_PROVEN"}.`;
@@ -289,6 +305,12 @@ export function projectAuthoritativeWorkContext(
   if (!common.currentHead || !HEAD.test(common.currentHead) || common.currentHead.toLowerCase() !== binding.expectedHead.toLowerCase()) {
     common.status = "MISMATCH";
     common.reason = "authoritative current repository HEAD does not match the execution binding.";
+    common.binding = { coherence: common.status, reason: common.reason };
+    return common;
+  }
+  if (!common.goal || (common.goal.goalState === null && common.goal.terminal === null)) {
+    common.status = "NOT_PROVEN";
+    common.reason = "authoritative Goal lifecycle state is missing from the work-context readback.";
     common.binding = { coherence: common.status, reason: common.reason };
     return common;
   }

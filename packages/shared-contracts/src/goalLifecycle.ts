@@ -1,8 +1,17 @@
 import { verifyAcceptedCandidateEscrowBundle, type AcceptedCandidateEscrowBundle } from "./candidateEscrow.js";
 import type { CloudGoalLifecycleCloseoutReadback } from "./goalLifecycleCloseout.js";
+import { GOAL_CANONICAL_STATES, type GoalCanonicalState } from "./goalOperability.js";
+
+export { GOAL_CANONICAL_STATES } from "./goalOperability.js";
+export type { GoalCanonicalState } from "./goalOperability.js";
 
 export const GOAL_RUNTIME_DISPOSITIONS = ["BLOCKED_MATERIAL"] as const;
 export type GoalRuntimeDisposition = typeof GOAL_RUNTIME_DISPOSITIONS[number];
+
+export function parseGoalCanonicalState(value: unknown): GoalCanonicalState {
+  if (typeof value !== "string" || !(GOAL_CANONICAL_STATES as readonly string[]).includes(value)) throw new Error("unsupported Goal canonical state");
+  return value as GoalCanonicalState;
+}
 
 /**
  * Terminalization remains one lifecycle operation with an explicit mode. The

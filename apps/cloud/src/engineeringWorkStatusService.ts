@@ -6,7 +6,7 @@ import {
   canonicalGoalVersionBytes,
   evaluateEngineeringEvidenceApplicability,
   evaluateEngineeringReconciliation,
-  parseGoalContractPayload,
+  parseGoalContractPayloadByVersion,
   predecessorAnchorFromVerificationPolicy,
   type EngineeringWorkStatusObservationV2ProofPayload,
   type EngineeringWorkStatusObservationWorktreeIdentityProjection as ObservationWorktreeIdentityProjection,
@@ -165,7 +165,10 @@ function digest(value: unknown): string {
 function terminalFrom(readback: AuthoritativeGoalRepoBindingReadback | null, session: ControlSessionRecord): boolean | null {
   if (session.status === "CLOSED") return true;
   if (!readback) return null;
-  return readback.goal.providerState === "BLOCKED" || readback.goal.providerState === "COMPLETE" || readback.goal.planloopDisposition === "BLOCKED_MATERIAL";
+  return readback.goal.status !== "ACTIVE"
+    || readback.goal.providerState === "BLOCKED"
+    || readback.goal.providerState === "COMPLETE"
+    || readback.goal.planloopDisposition === "BLOCKED_MATERIAL";
 }
 
 function localFreshness(input: EngineeringWorkStatusQuery, binding: AuthoritativeGoalRepoBindingReadback | null): EngineeringWorkStatusReadback["freshness"] {
@@ -401,7 +404,7 @@ async function resolveHistoricalContinuationState(
     if (!tx.goalVersion?.findUnique || !tx.goalRepoBinding?.findUnique) return null;
     const currentVersion = await tx.goalVersion.findUnique({ where: { id: binding.goalVersion.goalVersionId } });
     if (!currentVersion || currentVersion.id !== binding.goalVersion.goalVersionId || currentVersion.goalId !== binding.goal.goalId || currentVersion.organizationId !== organizationId || currentVersion.workspaceId !== workspaceId) return null;
-    const payload = parseGoalContractPayload(currentVersion.contractPayload);
+    const payload = parseGoalContractPayloadByVersion(currentVersion.contractPayload, currentVersion.contractSchemaVersion);
     if (typeof currentVersion.contractDigest !== "string" || !/^[a-f0-9]{64}$/i.test(currentVersion.contractDigest) || createHash("sha256").update(canonicalGoalVersionBytes(payload, currentVersion.contractSchemaVersion)).digest("hex") !== currentVersion.contractDigest.toLowerCase()) return null;
     const anchor = predecessorAnchorFromVerificationPolicy(payload.verificationPolicy);
     if (!anchor) return null;

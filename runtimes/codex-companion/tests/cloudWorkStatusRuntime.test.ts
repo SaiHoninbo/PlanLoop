@@ -26,7 +26,7 @@ function workStatus(binding: CodexExecutionBinding): Record<string, unknown> {
     source: "CLOUD_CONTROL_PLANE",
     observedAt: "2026-09-14T03:00:00.000Z",
     freshness: "FRESH",
-    goal: { goalId: "goal-1", goalVersionId: binding.goalVersionId },
+    goal: { goalId: "goal-1", goalVersionId: binding.goalVersionId, terminal: false },
     repository: { repositoryId: "repository-1", repositoryBindingId: binding.repositoryBindingId, currentHead: binding.expectedHead },
     writer: { status: "ACTIVE", writerAuthority: "ACTIVE", leaseId: binding.leaseId, epoch: binding.epoch, fencingToken: binding.fencingToken },
     executionAuthority: false,

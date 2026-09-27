@@ -67,14 +67,14 @@ function intentPrisma() {
   return { $transaction: async (work: (value: any) => unknown) => work(tx) } as any;
 }
 
-function goalBindingPrisma(goalPayload: GoalContractPayload, binding: any, session: any) {
+function goalBindingPrisma(goalPayload: GoalContractPayload, binding: any, session: any, goalStatus = "ACTIVE") {
   const digest = createHash("sha256").update(canonicalGoalVersionBytes(goalPayload, 1)).digest("hex");
   const tx: any = {
     controlSession: { findUnique: async () => ({ ...session, currentGoalRepoBinding: binding }) },
     organization: { findUnique: async () => ({ id: ids.organizationId, active: true }) },
     workspace: { findUnique: async () => ({ id: ids.workspaceId, organizationId: ids.organizationId, active: true }) },
     logicalRepository: { findUnique: async () => ({ id: ids.repositoryId, organizationId: ids.organizationId, workspaceId: ids.workspaceId, status: "ACTIVE", normalizedRemoteIdentity: binding.canonicalRemoteIdentity, defaultBranch: binding.branch }) },
-    goal: { findUnique: async () => ({ id: ids.goalId, organizationId: ids.organizationId, workspaceId: ids.workspaceId, codexGoalId: binding.legacyActiveGoalRef, status: "ACTIVE", runtimeDisposition: null }) },
+    goal: { findUnique: async () => ({ id: ids.goalId, organizationId: ids.organizationId, workspaceId: ids.workspaceId, codexGoalId: binding.legacyActiveGoalRef, status: goalStatus, runtimeDisposition: null }) },
     goalVersion: { findUnique: async () => ({ id: ids.goalVersionId, organizationId: ids.organizationId, workspaceId: ids.workspaceId, goalId: ids.goalId, version: 1, status: "ACTIVE", contractPayload: goalPayload, contractDigest: digest, contractSchemaVersion: 1 }) },
     goalLifecycleDisposition: { findUnique: async () => null },
     membership: { findUnique: async () => ({ id: ids.membershipId, workspaceId: ids.workspaceId, status: "ACTIVE", role: "workspace_owner" }) },
@@ -141,6 +141,13 @@ describe("signed CURRENT worktree observation V2", () => {
     expect(readback.reconciliation.decision).toBe("PM_DECISION_REQUIRED");
     expect(readback.executionAuthority).toBe(false);
     expect(readback.automaticContinuation).toBe(false);
+    for (const status of ["CLOSED_PASS", "CLOSED_PASS_WITH_DECLARED_LIMITS", "CLOSED_NOT_ACHIEVED", "CANCELLED"] as const) {
+      const terminalReadback = await readAuthoritativeEngineeringWorkStatus(
+        { organizationId: ids.organizationId, workspaceId: ids.workspaceId, sessionId: ids.sessionId, intentId: "intent-v2-worktree", deviceId: ids.deviceId },
+        { engineeringIntentPrisma: intent, goalBindingPrisma: goalBindingPrisma({ objective: "worktree", acceptanceCriteria: [], constraints: [], nonGoals: [], stopConditions: [], verificationPolicy: {} }, binding, session, status), controlPlaneStore: controlPlane, deviceStore: devices, authoritySnapshotStore: new InMemoryAuthoritySnapshotStore(controlPlane, devices) },
+      );
+      expect(terminalReadback.goal.terminal).toBe(true);
+    }
   });
 
   it("rejects a proof with an altered worktree field and does not downgrade it to V1", async () => {
