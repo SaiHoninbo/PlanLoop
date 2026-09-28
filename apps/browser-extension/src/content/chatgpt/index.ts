@@ -1031,6 +1031,7 @@ function quickActionResultMessage(result: QuickActionCommandResult): { message: 
     case "CLIPBOARD_LARGE_TEXT": return { message: "內容太長，請使用 ⌘V / Ctrl+V 讓 ChatGPT 以附件方式貼上。", tone: "error" };
     case "ATTACHMENT_UNAVAILABLE": return { message: "找不到可接收圖片附件的位置。", tone: "error" };
     case "ATTACHMENT_NOT_READY": return { message: "圖片已加入，但尚未完成上傳，因此未送出。", tone: "error" };
+    case "LONG_TEXT_SEND_NOT_READY": return { message: "長文字附件仍在處理，內容已保留；稍後再按 ↵ 只重試送出", tone: "info" };
     case "CLIPBOARD_PERMISSION_RETRY": return { message: "已允許剪貼簿讀取，請再按一次 ↵。", tone: "error" };
     case "CLIPBOARD_PERMISSION_DENIED": return { message: "未允許讀取剪貼簿；未貼入或送出。", tone: "error" };
     case "USER_GESTURE_REQUIRED": return { message: "請直接點擊按鈕；未讀取剪貼簿。", tone: "error" };

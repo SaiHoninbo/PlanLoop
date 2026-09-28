@@ -152,6 +152,7 @@ export type QuickActionCommandResult =
         | "CLIPBOARD_LARGE_TEXT"
         | "ATTACHMENT_UNAVAILABLE"
         | "ATTACHMENT_NOT_READY"
+        | "LONG_TEXT_SEND_NOT_READY"
         | "CLIPBOARD_PERMISSION_RETRY"
         | "CLIPBOARD_PERMISSION_DENIED"
         | "USER_GESTURE_REQUIRED";
