@@ -25,4 +25,5 @@ export * from "./worktreeCustodyInventory.js";
 export * from "./managedCompanionRuntime.js";
 export * from "./stdioCompanionTransport.js";
 export * from "./companionProcess.js";
+export * from "./ownerCapabilitySocketClient.js";
 export * from "./planloopGovernanceBinding.js";

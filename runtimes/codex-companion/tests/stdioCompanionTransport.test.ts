@@ -215,12 +215,15 @@ test("Desktop-owned process entrypoint constructs once and does not execute on s
   let constructions = 0;
   let executions = 0;
   const promise = runCompanionProcess({
-    createRuntime: () => {
+    createRuntime: owner => {
       constructions += 1;
+      assert.deepEqual(Object.keys(owner.materialAuthorization).sort(), ["consume", "read", "readContext"]);
+      assert.equal("kind" in owner.materialAuthorization, false);
       return runtime();
     },
     ownerBinding,
     authority,
+    ownerCapabilitySocketPath: "/tmp/planloop-owner-capability-not-started.sock",
     input,
     output,
     now: () => Date.parse("2099-01-01T00:01:00.000Z"),

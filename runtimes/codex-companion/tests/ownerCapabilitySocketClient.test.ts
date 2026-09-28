@@ -1,0 +1,309 @@
+import assert from "node:assert/strict";
+import { createServer, type Server, type Socket } from "node:net";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import {
+  OWNER_CAPABILITY_FALLBACK_OPERATION,
+  OWNER_CAPABILITY_FALLBACK_REQUEST_ID,
+  parseOwnerCapabilityRequest,
+  type CompanionOwnerBinding,
+  type OwnerCapabilityRequest,
+} from "@planloop/shared-contracts";
+import type { AuthenticatedCloudMaterialAuthorizationContext } from "../src/authenticatedCloudMaterialAuthorizationAdapter.js";
+import {
+  OwnerCapabilitySocketClient,
+  OwnerCapabilitySocketClientError,
+} from "../src/ownerCapabilitySocketClient.js";
+import type { CompanionBridgeAuthorityIdentity } from "../src/stdioCompanionTransport.js";
+
+const NOW = Date.parse("2026-09-28T00:00:00.000Z");
+const binding: CompanionOwnerBinding = {
+  contractVersion: 1,
+  messageType: "owner.binding",
+  bindingId: "binding-1",
+  ownerRole: "DESKTOP_AUTHENTICATED_CLOUD_OWNER",
+  organizationId: "organization-1",
+  workspaceId: "workspace-1",
+  sessionId: "session-1",
+  deviceId: "device-1",
+  repositoryId: "repository-1",
+  goalId: "goal-1",
+  goalVersionId: "goal-version-1",
+  goalRepoBindingId: "goal-repo-binding-1",
+  expectedHead: "a".repeat(64),
+  authorityRevision: 7,
+  writerLeaseId: "writer-lease-1",
+  writerEpoch: 3,
+  writerFencingToken: 5,
+  capabilityReferences: {
+    workContextReader: "cloud.work-context.reader",
+    writerAdmission: "cloud.writer.admission",
+    runtimeChannels: "cloud.trusted-runtime.channels",
+    materialAuthorization: "cloud.material-authorization",
+  },
+  issuedAt: "2026-09-27T23:00:00.000Z",
+  expiresAt: "2026-09-28T01:00:00.000Z",
+};
+
+const authority: CompanionBridgeAuthorityIdentity = {
+  goalVersionId: binding.goalVersionId,
+  repositoryBindingId: binding.goalRepoBindingId,
+  executionRunId: "execution-run-1",
+  expectedHead: binding.expectedHead,
+  authorityRevision: binding.authorityRevision,
+  leaseId: binding.writerLeaseId,
+  epoch: binding.writerEpoch,
+  fencingToken: binding.writerFencingToken,
+};
+
+const activeGrant = {
+  contractVersion: 1 as const,
+  approvalRef: "approval-1",
+  goalId: binding.goalId,
+  operation: "PRODUCTION_MUTATION" as const,
+  scopeDigest: "b".repeat(64),
+  targetDigest: null,
+  planDigest: null,
+  authorityRevision: binding.authorityRevision,
+  approvedAt: "2026-09-27T23:30:00.000Z",
+  expiresAt: "2026-09-28T00:30:00.000Z",
+  status: "ACTIVE" as const,
+  replayPolicy: "SINGLE_USE" as const,
+  replayCount: 0,
+  lastReplayedAt: null,
+  consumedAt: null,
+  consumedBy: null,
+  consumptionRef: null,
+};
+
+const contextResponse = {
+  authenticated: true as const,
+  organizationId: binding.organizationId,
+  workspaceId: binding.workspaceId,
+  sessionId: binding.sessionId,
+  deviceId: binding.deviceId,
+  repositoryId: binding.repositoryId,
+  goalId: binding.goalId,
+  authorityRevision: binding.authorityRevision,
+  contextExpiresAt: "2026-09-28T00:45:00.000Z",
+  capabilityReference: "cloud.material-authorization" as const,
+};
+
+async function listen(handler: (request: OwnerCapabilityRequest, socket: Socket) => void | Promise<void>): Promise<{
+  readonly socketPath: string;
+  readonly close: () => Promise<void>;
+}> {
+  const directory = await mkdtemp(join(tmpdir(), "planloop-owner-capability-"));
+  const socketPath = join(directory, "owner.sock");
+  const server: Server = createServer((socket) => {
+    let frame = Buffer.alloc(0);
+    let handled = false;
+    socket.on("data", (chunk) => {
+      frame = Buffer.concat([frame, chunk]);
+      const newline = frame.indexOf(0x0a);
+      if (newline < 0 || handled) return;
+      handled = true;
+      try {
+        const value: unknown = JSON.parse(frame.subarray(0, newline).toString("utf8"));
+        const request = parseOwnerCapabilityRequest(value, new Date(NOW));
+        void Promise.resolve(handler(request, socket)).catch(() => socket.destroy());
+      } catch {
+        socket.destroy();
+      }
+    });
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(socketPath, resolve);
+  });
+
+  return {
+    socketPath,
+    close: async () => {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await rm(directory, { recursive: true, force: true });
+    },
+  };
+}
+
+function client(socketPath: string, now: () => number = () => NOW): OwnerCapabilitySocketClient {
+  return new OwnerCapabilitySocketClient({ ownerBinding: binding, authority, socketPath, now });
+}
+
+function writeResponse(socket: Socket, response: unknown): void {
+  socket.end(`${JSON.stringify(response)}\n`);
+}
+
+function success(request: OwnerCapabilityRequest, payload: Record<string, unknown>): Record<string, unknown> {
+  return {
+    protocolVersion: 1,
+    requestId: request.requestId,
+    operation: request.operation,
+    result: "OK",
+    ...payload,
+  };
+}
+
+function context(): AuthenticatedCloudMaterialAuthorizationContext {
+  return {
+    authenticated: true,
+    organizationId: binding.organizationId,
+    workspaceId: binding.workspaceId,
+    sessionId: binding.sessionId,
+    deviceId: binding.deviceId,
+    repositoryId: binding.repositoryId,
+    goalId: binding.goalId,
+    authorityRevision: binding.authorityRevision,
+    expiresAt: contextResponse.contextExpiresAt,
+    capabilityReference: contextResponse.capabilityReference,
+  };
+}
+
+test("owner capability client maps context.read through the strict owner-bound V1 envelope", async () => {
+  const requests: OwnerCapabilityRequest[] = [];
+  const server = await listen((request, socket) => {
+    requests.push(request);
+    assert.equal(request.operation, "material.authorization.context.read");
+    writeResponse(socket, success(request, { context: contextResponse }));
+  });
+  try {
+    const result = await client(server.socketPath).readContext();
+    assert.deepEqual(result, context());
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0]?.runId, authority.executionRunId);
+    assert.equal(requests[0]?.bindingId, binding.bindingId);
+    assert.equal(requests[0]?.sessionId, binding.sessionId);
+    assert.equal(requests[0]?.repositoryId, binding.repositoryId);
+    assert.equal(requests[0]?.goalId, binding.goalId);
+    assert.equal(requests[0]?.authorityRevision, binding.authorityRevision);
+    assert.equal(requests[0]?.capabilityReference, "cloud.material-authorization");
+    assert.doesNotMatch(JSON.stringify(requests[0]), /bearer|token|secret/i);
+  } finally {
+    await server.close();
+  }
+});
+
+test("read and consume preserve the grant snapshot and stable consumptionRef across fresh IPC ids", async () => {
+  const requests: OwnerCapabilityRequest[] = [];
+  const server = await listen((request, socket) => {
+    requests.push(request);
+    if (request.operation === "material.authorization.context.read") {
+      writeResponse(socket, success(request, { context: contextResponse }));
+    } else if (request.operation === "material.authorization.read") {
+      assert.deepEqual(request.grant, activeGrant);
+      writeResponse(socket, success(request, { grant: activeGrant }));
+    } else {
+      assert.deepEqual(request.grant, activeGrant);
+      assert.equal(request.consumptionRef, "stable-cloud-consumption-1");
+      assert.equal(request.consumedBy, "companion-runtime-1");
+      assert.equal(request.consumedAt, "2026-09-28T00:01:00.000Z");
+      writeResponse(socket, success(request, {
+        grant: {
+          ...activeGrant,
+          status: "CONSUMED",
+          consumedAt: "2026-09-28T00:01:01.000Z",
+          consumedBy: request.consumedBy,
+          consumptionRef: request.consumptionRef,
+        },
+      }));
+    }
+  });
+
+  try {
+    const transport = client(server.socketPath);
+    const ownerContext = await transport.readContext();
+    const readback = await transport.read({ context: ownerContext, grant: activeGrant });
+    assert.deepEqual(readback, activeGrant);
+    const consumed = await transport.consume({
+      context: ownerContext,
+      grant: activeGrant,
+      consumptionRef: "stable-cloud-consumption-1",
+      consumedBy: "companion-runtime-1",
+      consumedAt: "2026-09-28T00:01:00.000Z",
+    });
+    assert.equal((consumed as { status?: unknown }).status, "CONSUMED");
+    assert.equal(requests.length, 3);
+    assert.equal(new Set(requests.map((request) => request.requestId)).size, 3);
+    const consumeRequest = requests[2];
+    assert.equal(consumeRequest?.operation, "material.authorization.consume");
+    assert.equal(consumeRequest?.operation === "material.authorization.consume" ? consumeRequest.consumptionRef : null, "stable-cloud-consumption-1");
+    assert.doesNotMatch(JSON.stringify(requests), /bearer|token|secret/i);
+  } finally {
+    await server.close();
+  }
+});
+
+test("expired owner binding fails locally before connecting to Desktop", async () => {
+  let now = NOW;
+  const value = client("/tmp/owner-capability-no-server.sock", () => now);
+  now = Date.parse(binding.expiresAt);
+  await assert.rejects(value.readContext(), (error: unknown) =>
+    error instanceof OwnerCapabilitySocketClientError && error.code === "OWNER_NOT_READY");
+});
+
+test("authority mismatch fails closed before making a socket request", () => {
+  assert.throws(
+    () => new OwnerCapabilitySocketClient({
+      ownerBinding: binding,
+      authority: { ...authority, executionRunId: "different-run", authorityRevision: authority.authorityRevision + 1 },
+      socketPath: "/tmp/owner-capability-no-server.sock",
+      now: () => NOW,
+    }),
+    (error: unknown) => error instanceof OwnerCapabilitySocketClientError && error.code === "BINDING_MISMATCH",
+  );
+});
+
+test("bounded transport rejection is surfaced by code without inventing request correlation", async () => {
+  const server = await listen((_request, socket) => writeResponse(socket, {
+    protocolVersion: 1,
+    requestId: OWNER_CAPABILITY_FALLBACK_REQUEST_ID,
+    operation: OWNER_CAPABILITY_FALLBACK_OPERATION,
+    result: "REJECTED",
+    errorCode: "OWNER_NOT_READY",
+  }));
+  try {
+    await assert.rejects(client(server.socketPath).readContext(), (error: unknown) =>
+      error instanceof OwnerCapabilitySocketClientError
+        && error.code === "OWNER_NOT_READY"
+        && !error.message.includes("token"));
+  } finally {
+    await server.close();
+  }
+});
+
+test("context readback must match the Companion's exact owner binding", async () => {
+  const server = await listen((request, socket) => writeResponse(socket, success(request, {
+    context: { ...contextResponse, goalId: "other-goal" },
+  })));
+  try {
+    await assert.rejects(client(server.socketPath).readContext(), (error: unknown) =>
+      error instanceof OwnerCapabilitySocketClientError && error.code === "BINDING_MISMATCH");
+  } finally {
+    await server.close();
+  }
+});
+
+test("ambiguous consume transport failure is not retried by the socket client", async () => {
+  let connections = 0;
+  const server = await listen((request, socket) => {
+    connections += 1;
+    assert.equal(request.operation, "material.authorization.consume");
+    socket.destroy();
+  });
+  try {
+    const value = client(server.socketPath);
+    await assert.rejects(value.consume({
+      context: context(),
+      grant: activeGrant,
+      consumptionRef: "stable-cloud-consumption-1",
+      consumedBy: "companion-runtime-1",
+      consumedAt: "2026-09-28T00:01:00.000Z",
+    }), (error: unknown) => error instanceof OwnerCapabilitySocketClientError
+      && ["TRANSPORT_UNAVAILABLE", "INVALID_RESPONSE"].includes(error.code));
+    assert.equal(connections, 1);
+  } finally {
+    await server.close();
+  }
+});

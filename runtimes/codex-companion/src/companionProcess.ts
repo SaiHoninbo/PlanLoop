@@ -11,6 +11,16 @@ import {
 import type { CompanionBridgeAuthorityIdentity, CompanionDirectiveExecutor } from "./stdioCompanionTransport.js";
 import { createCompanionStdioSession } from "./stdioCompanionTransport.js";
 import type { ManagedCompanionRuntime } from "./managedCompanionRuntime.js";
+import {
+  OwnerCapabilitySocketClient,
+  OWNER_CAPABILITY_SOCKET_DEFAULT_TIMEOUT_MS,
+} from "./ownerCapabilitySocketClient.js";
+import type { AuthenticatedCloudMaterialAuthorizationTransport } from "./authenticatedCloudRuntimeChannels.js";
+
+export interface CompanionProcessRuntimeOwnerInput {
+  /** Desktop callback channel; no bearer or Cloud credential crosses this seam. */
+  readonly materialAuthorization: AuthenticatedCloudMaterialAuthorizationTransport;
+}
 
 /**
  * Desktop-owned Companion process entrypoint.  The owner supplies the
@@ -18,10 +28,13 @@ import type { ManagedCompanionRuntime } from "./managedCompanionRuntime.js";
  * never discovers credentials or manufactures authority from argv/env.
  */
 export interface CompanionProcessOwnerInput {
-  readonly createRuntime: () => ManagedCompanionRuntime | Promise<ManagedCompanionRuntime>;
+  readonly createRuntime: (owner: CompanionProcessRuntimeOwnerInput) => ManagedCompanionRuntime | Promise<ManagedCompanionRuntime>;
   /** Exact Cloud-backed owner binding; no credentials or callback bodies cross the child boundary. */
   readonly ownerBinding: CompanionOwnerBinding;
   readonly authority: CompanionBridgeAuthorityIdentity;
+  /** Local endpoint location only; the Desktop service remains the authority owner. */
+  readonly ownerCapabilitySocketPath?: string;
+  readonly ownerCapabilityRequestTimeoutMs?: number;
   readonly input: Readable;
   readonly output: Writable;
   readonly localCapabilities?: CapabilityHello;
@@ -44,9 +57,17 @@ export async function runCompanionProcess(input: CompanionProcessOwnerInput): Pr
     || ownerBinding.writerFencingToken !== input.authority.fencingToken) {
     throw new Error("COMPANION_PROCESS_OWNER_BINDING_MISMATCH: owner binding does not match Cloud authority");
   }
-  // Construction is the only startup action.  Provisioning, grant consume,
-  // execution, and retirement are all deferred to an owner callback.
-  const runtime = await input.createRuntime();
+  // Construction is the only startup action. The callback client is lazy and
+  // opens no socket until material authorization is requested. Provisioning,
+  // grant consume, execution, and retirement remain deferred to owner calls.
+  const ownerCapabilityClient = new OwnerCapabilitySocketClient({
+    ownerBinding,
+    authority: input.authority,
+    socketPath: input.ownerCapabilitySocketPath,
+    requestTimeoutMs: input.ownerCapabilityRequestTimeoutMs ?? OWNER_CAPABILITY_SOCKET_DEFAULT_TIMEOUT_MS,
+    now: input.now,
+  });
+  const runtime = await input.createRuntime({ materialAuthorization: ownerCapabilityClient.asTransport() });
   const session = createCompanionStdioSession({
     runtime,
     authority: input.authority,
