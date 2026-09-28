@@ -280,6 +280,80 @@ struct DesktopOwnerCapabilityServiceTests {
     }
 
     @Test
+    func ownerBindingAndCapabilityRotationsDuringConsumeFailClosed() async throws {
+        // The backend may already have committed the consume. This only proves
+        // Desktop will not report success after its binding or capability rotates.
+        let requestData = try Self.sharedMaterialRequest(named: "consume-request-has-distinct-correlation-and-idempotency-ids")
+        guard case let .consume(_, requestedGrant, consumptionRef, consumedBy, _) =
+            try OwnerCapabilityProtocolV1.decodeRequest(requestData, now: Self.now)
+        else {
+            Issue.record("Expected shared consume request fixture")
+            return
+        }
+
+        let originalBinding = Self.makeBinding()
+        let originalCapability = Self.makeCapability()
+        let consumedGrant = Self.makeAuthorizationGrant(
+            status: .consumed,
+            planDigest: requestedGrant.planDigest,
+            consumedAt: Self.timestamp(Self.now.addingTimeInterval(2)),
+            consumedBy: consumedBy,
+            consumptionRef: consumptionRef,
+        )
+
+        let rotatedBindingState = OwnerCapabilityStateFake(binding: originalBinding, capability: originalCapability)
+        let rotatedBindingBackend = MaterialAuthorizationBackendFake(
+            consumeResult: consumedGrant,
+            onConsume: { await rotatedBindingState.rotateBinding(to: Self.makeBinding(authorityRevision: 9)) },
+        )
+        let rotatedBindingService = Self.makeService(
+            binding: originalBinding,
+            capability: originalCapability,
+            authority: AuthoritySnapshotVerifierFake(snapshot: Self.makeSnapshot()),
+            backend: rotatedBindingBackend,
+            state: rotatedBindingState,
+        )
+
+        let rotatedBindingResponse = try OwnerCapabilityProtocolV1.decodeResponse(
+            await rotatedBindingService.handle(requestData),
+        )
+        guard case let .rejected(_, _, bindingCode) = rotatedBindingResponse else {
+            Issue.record("Expected post-consume owner binding rejection, got \(rotatedBindingResponse)")
+            return
+        }
+        #expect(bindingCode == .bindingMismatch)
+        #expect(await rotatedBindingBackend.consumeCallCount == 1)
+        #expect(Self.sameCapabilityGrant(await rotatedBindingBackend.lastConsumeCall?.capability, originalCapability))
+        #expect(await rotatedBindingBackend.lastConsumeCall?.consumptionRef == consumptionRef)
+
+        let rotatedCapabilityState = OwnerCapabilityStateFake(binding: originalBinding, capability: originalCapability)
+        let rotatedCapability = Self.makeCapability(token: "rotated-desktop-memory-only-capability-secret")
+        let rotatedCapabilityBackend = MaterialAuthorizationBackendFake(
+            consumeResult: consumedGrant,
+            onConsume: { await rotatedCapabilityState.rotateCapability(to: rotatedCapability) },
+        )
+        let rotatedCapabilityService = Self.makeService(
+            binding: originalBinding,
+            capability: originalCapability,
+            authority: AuthoritySnapshotVerifierFake(snapshot: Self.makeSnapshot()),
+            backend: rotatedCapabilityBackend,
+            state: rotatedCapabilityState,
+        )
+
+        let rotatedCapabilityResponse = try OwnerCapabilityProtocolV1.decodeResponse(
+            await rotatedCapabilityService.handle(requestData),
+        )
+        guard case let .rejected(_, _, capabilityCode) = rotatedCapabilityResponse else {
+            Issue.record("Expected post-consume capability rejection, got \(rotatedCapabilityResponse)")
+            return
+        }
+        #expect(capabilityCode == .ownerNotReady)
+        #expect(await rotatedCapabilityBackend.consumeCallCount == 1)
+        #expect(Self.sameCapabilityGrant(await rotatedCapabilityBackend.lastConsumeCall?.capability, originalCapability))
+        #expect(await rotatedCapabilityBackend.lastConsumeCall?.consumptionRef == consumptionRef)
+    }
+
+    @Test
     func materialGrantGoalAndRevisionMustMatchOwnerBinding() async throws {
         for (grantGoalId, grantRevision, expectedCode) in [
             ("other-goal", 8, OwnerCapabilityProtocolV1.RejectionCode.goalMismatch),
