@@ -147,6 +147,61 @@ struct DesktopIdentityLifecycleServiceTests {
     }
 
     @Test
+    func delayedReadonlyCapabilityAcquisitionStartsOwnerSocketAfterBindingWasAccepted() async throws {
+        let cloud = MockLifecycleCloud()
+        cloud.readonlyCapabilityIssueFailures = [1, 2, 3]
+        let configuration = Self.configuration()
+        let identityService = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: try Self.boundTokenStore(),
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+            heartbeatIntervalNanoseconds: 10_000_000,
+        )
+        let authoritySocketPath = try temporaryOwnerCapabilitySocketPath(name: "renewed-authority")
+        let ownerSocketPath = try temporaryOwnerCapabilitySocketPath(name: "renewed-owner")
+        let authorityBroker = AuthorityBrokerService(
+            snapshotFetcher: UnusedOwnerCapabilityAuthorityFetcher(),
+            socketPath: authoritySocketPath,
+        )
+        let configurationURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PlanLoopDesktopOwnerRenewal-\(UUID().uuidString).json")
+        try JSONEncoder().encode(configuration).write(to: configurationURL)
+        let store = DesktopStore(
+            authorityBrokerService: authorityBroker,
+            identityLifecycleService: identityService,
+            configurationURL: configurationURL,
+            ownerCapabilitySocketPath: ownerSocketPath,
+        )
+        defer {
+            store.stopEverything()
+            try? FileManager.default.removeItem(at: configurationURL)
+            try? FileManager.default.removeItem(at: authoritySocketPath.deletingLastPathComponent())
+            try? FileManager.default.removeItem(at: ownerSocketPath.deletingLastPathComponent())
+        }
+
+        identityService.start(configuration: configuration)
+        try await waitUntil {
+            identityService.snapshot.state == .active
+                && cloud.readonlyCapabilityIssueCount >= 3
+                && identityService.currentReadonlyCapabilityGrant() == nil
+        }
+
+        let authority = try #require(identityService.currentAuthority)
+        let binding = try makeOwnerBinding(authority: authority)
+        store.recordCompanionOwnerBindingDelivery(binding, succeeded: true)
+        #expect(store.activeCompanionOwnerBinding == binding)
+        #expect(FileManager.default.fileExists(atPath: ownerSocketPath.path) == false)
+
+        cloud.readonlyCapabilityIssueFailures = []
+        try await waitUntil {
+            identityService.currentReadonlyCapabilityGrant() != nil
+                && FileManager.default.fileExists(atPath: ownerSocketPath.path)
+        }
+        #expect(cloud.readonlyCapabilityIssueCount >= 4)
+    }
+
+    @Test
     func activeCloudResponseCreatesSessionBindsAuthorityAndStartsHeartbeat() async throws {
         let cloud = MockLifecycleCloud()
         let oauth = MockLifecycleOAuth()

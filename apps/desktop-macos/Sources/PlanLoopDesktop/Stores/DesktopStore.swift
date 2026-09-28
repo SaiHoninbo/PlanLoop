@@ -149,6 +149,9 @@ final class DesktopStore: ObservableObject {
         self.identityLifecycleService.onManagedTransportBootstrapReady = { [weak self] bootstrap in
             self?.tunnelService.prepareManagedTransportBootstrap(bootstrap)
         }
+        self.identityLifecycleService.onReadonlyCapabilityGrantAvailable = { [weak self] in
+            self?.startOwnerCapabilitySocketIfReady()
+        }
         observeReadinessDependencies()
         refreshProductReadiness()
         refreshEngineeringWorkStatus()

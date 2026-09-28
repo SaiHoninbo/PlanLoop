@@ -460,6 +460,10 @@ final class DesktopIdentityLifecycleService: ObservableObject {
     var hasPendingEnrollmentApproval: Bool { pendingEnrollmentContext != nil }
 
     var onAuthorityChanged: ((DesktopIdentityAuthority?) -> Void)?
+    /// Notifies the Desktop product owner when a validated memory-only grant
+    /// becomes available. The credential and capability token stay in this
+    /// lifecycle service; consumers may only retry their existing startup seam.
+    var onReadonlyCapabilityGrantAvailable: (() -> Void)?
     /// Delivers a validated, one-shot transport credential to the existing
     /// tunnel adapter. The token never enters DesktopIdentityAuthority/UI.
     var onManagedTransportBootstrapReady: ((ManagedTransportBootstrapResponse?) -> Void)?
@@ -1940,6 +1944,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
                 return
             }
             activeReadonlyCapabilityGrant = grant
+            onReadonlyCapabilityGrantAvailable?()
             trace("readonlyCapability.ready", detail: "session-bound; memory-only")
         } catch {
             if (activeReadonlyCapabilityGrant?.expiresAt ?? Date.distantPast) <= Date() {
