@@ -75,9 +75,10 @@ struct DesktopOwnerCapabilityServiceTests {
     }
 
     @Test
-    func authoritySnapshotMustMatchSessionDeviceRepositoryAndRevision() async throws {
+    func authoritySnapshotMustMatchSessionWorkspaceDeviceRepositoryAndRevision() async throws {
         let mismatches: [(SessionAuthoritySnapshot, OwnerCapabilityProtocolV1.RejectionCode)] = [
             (Self.makeSnapshot(sessionId: "other-session"), .sessionMismatch),
+            (Self.makeSnapshot(workspaceId: "other-workspace"), .bindingMismatch),
             (Self.makeSnapshot(deviceId: "other-device"), .bindingMismatch),
             (Self.makeSnapshot(repositoryId: "other-repository"), .repositoryMismatch),
             (Self.makeSnapshot(authorityRevision: 9, expectedAuthorityRevision: 9), .authorityRevisionMismatch),
@@ -186,10 +187,11 @@ struct DesktopOwnerCapabilityServiceTests {
             return
         }
         let cloudReadback = Self.makeAuthorizationGrant(status: .expired, replayCount: 1)
+        let capability = Self.makeCapability()
         let backend = MaterialAuthorizationBackendFake(readResult: cloudReadback)
         let service = Self.makeService(
             binding: binding,
-            capability: Self.makeCapability(),
+            capability: capability,
             authority: AuthoritySnapshotVerifierFake(snapshot: Self.makeSnapshot()),
             backend: backend,
         )
@@ -211,7 +213,69 @@ struct DesktopOwnerCapabilityServiceTests {
             deviceId: binding.deviceId,
         ))
         #expect(readCall?.expectation == DesktopMaterialAuthorizationExpectation(grant: requestedGrant))
+        #expect(Self.sameCapabilityGrant(readCall?.capability, capability))
+        #expect(String(data: rawResponse, encoding: .utf8)?.contains(capability.token) == false)
         #expect(await backend.consumeCallCount == 0)
+    }
+
+    @Test
+    func ownerBindingAndCapabilityRotationsDuringBackendCallFailClosed() async throws {
+        let requestData = try Self.sharedMaterialRequest(named: "read-request-expired-grant-remains-shape-only")
+        guard case .read = try OwnerCapabilityProtocolV1.decodeRequest(requestData, now: Self.now) else {
+            Issue.record("Expected shared read request fixture")
+            return
+        }
+
+        let originalBinding = Self.makeBinding()
+        let originalCapability = Self.makeCapability()
+        let rotatedBindingState = OwnerCapabilityStateFake(binding: originalBinding, capability: originalCapability)
+        let rotatedBindingBackend = MaterialAuthorizationBackendFake(
+            readResult: Self.makeAuthorizationGrant(),
+            onRead: { await rotatedBindingState.rotateBinding(to: Self.makeBinding(authorityRevision: 9)) },
+        )
+        let rotatedBindingService = Self.makeService(
+            binding: originalBinding,
+            capability: originalCapability,
+            authority: AuthoritySnapshotVerifierFake(snapshot: Self.makeSnapshot()),
+            backend: rotatedBindingBackend,
+            state: rotatedBindingState,
+        )
+
+        let rotatedBindingResponse = try OwnerCapabilityProtocolV1.decodeResponse(
+            await rotatedBindingService.handle(requestData),
+        )
+        guard case let .rejected(_, _, bindingCode) = rotatedBindingResponse else {
+            Issue.record("Expected rotated owner binding rejection, got \(rotatedBindingResponse)")
+            return
+        }
+        #expect(bindingCode == .bindingMismatch)
+        #expect(await rotatedBindingBackend.readCallCount == 1)
+        #expect(Self.sameCapabilityGrant(await rotatedBindingBackend.lastReadCall?.capability, originalCapability))
+
+        let rotatedCapabilityState = OwnerCapabilityStateFake(binding: originalBinding, capability: originalCapability)
+        let rotatedCapability = Self.makeCapability(token: "rotated-desktop-memory-only-capability-secret")
+        let rotatedCapabilityBackend = MaterialAuthorizationBackendFake(
+            readResult: Self.makeAuthorizationGrant(),
+            onRead: { await rotatedCapabilityState.rotateCapability(to: rotatedCapability) },
+        )
+        let rotatedCapabilityService = Self.makeService(
+            binding: originalBinding,
+            capability: originalCapability,
+            authority: AuthoritySnapshotVerifierFake(snapshot: Self.makeSnapshot()),
+            backend: rotatedCapabilityBackend,
+            state: rotatedCapabilityState,
+        )
+
+        let rotatedCapabilityResponse = try OwnerCapabilityProtocolV1.decodeResponse(
+            await rotatedCapabilityService.handle(requestData),
+        )
+        guard case let .rejected(_, _, capabilityCode) = rotatedCapabilityResponse else {
+            Issue.record("Expected rotated capability rejection, got \(rotatedCapabilityResponse)")
+            return
+        }
+        #expect(capabilityCode == .ownerNotReady)
+        #expect(await rotatedCapabilityBackend.readCallCount == 1)
+        #expect(Self.sameCapabilityGrant(await rotatedCapabilityBackend.lastReadCall?.capability, originalCapability))
     }
 
     @Test
@@ -257,10 +321,11 @@ struct DesktopOwnerCapabilityServiceTests {
             consumedBy: "companion-1",
             consumptionRef: "cloud-consumption-1",
         )
+        let capability = Self.makeCapability()
         let backend = MaterialAuthorizationBackendFake(consumeResult: consumedGrant)
         let service = Self.makeService(
             binding: Self.makeBinding(),
-            capability: Self.makeCapability(),
+            capability: capability,
             authority: AuthoritySnapshotVerifierFake(snapshot: Self.makeSnapshot()),
             backend: backend,
         )
@@ -280,6 +345,7 @@ struct DesktopOwnerCapabilityServiceTests {
         #expect(consumeCall?.consumptionRef == "cloud-consumption-1")
         #expect(consumeCall?.consumedBy == "companion-1")
         #expect(consumeCall?.expectation == DesktopMaterialAuthorizationExpectation(grant: requestedGrant))
+        #expect(Self.sameCapabilityGrant(consumeCall?.capability, capability))
     }
 
     @Test
@@ -372,8 +438,9 @@ struct DesktopOwnerCapabilityServiceTests {
         capability: DesktopReadonlyCapabilityGrant,
         authority: AuthoritySnapshotVerifierFake,
         backend: MaterialAuthorizationBackendFake,
+        state suppliedState: OwnerCapabilityStateFake? = nil,
     ) -> DesktopOwnerCapabilityService {
-        let state = OwnerCapabilityStateFake(binding: binding, capability: capability)
+        let state = suppliedState ?? OwnerCapabilityStateFake(binding: binding, capability: capability)
         return DesktopOwnerCapabilityService(
             currentOwnerBinding: { await state.binding() },
             currentReadonlyCapabilityGrant: { await state.capability() },
@@ -383,7 +450,7 @@ struct DesktopOwnerCapabilityServiceTests {
         )
     }
 
-    private static func makeBinding() -> DesktopCompanionOwnerBinding {
+    private static func makeBinding(authorityRevision: Int = 8) -> DesktopCompanionOwnerBinding {
         let now = Self.now
         let digest = String(repeating: "a", count: 64)
         let head = String(repeating: "b", count: 40)
@@ -400,7 +467,7 @@ struct DesktopOwnerCapabilityServiceTests {
             goalId: "goal-1",
             goalVersionId: "goal-version-1",
             goalRepoBindingId: "goal-repo-binding-1",
-            authorityRevision: 8,
+            authorityRevision: authorityRevision,
             endpointIdentity: nil,
             managedRuntime: nil,
             repositoryBindings: [],
@@ -417,7 +484,7 @@ struct DesktopOwnerCapabilityServiceTests {
                 sessionId: "session-1",
                 deviceId: "device-1",
                 membershipId: "membership-1",
-                authorityRevision: 8,
+                authorityRevision: authorityRevision,
                 sessionStatus: "ACTIVE",
             ),
             goal: EngineeringWorkStatusCloudGoal(
@@ -452,7 +519,7 @@ struct DesktopOwnerCapabilityServiceTests {
                 expiresAt: Self.timestamp(now.addingTimeInterval(600)),
                 reason: "fixture",
             ),
-            authorityRevision: EngineeringWorkStatusCloudAuthorityRevision(value: 8, status: "MATCH", reason: "fixture"),
+            authorityRevision: EngineeringWorkStatusCloudAuthorityRevision(value: authorityRevision, status: "MATCH", reason: "fixture"),
             runtime: EngineeringWorkStatusCloudRuntime(status: "NOT_PROVEN", reason: "fixture"),
             localObservationAttestation: EngineeringWorkStatusCloudObservationAttestation(
                 status: "ATTESTED",
@@ -478,6 +545,7 @@ struct DesktopOwnerCapabilityServiceTests {
         repositoryId: String = "repo-1",
         authorityRevision: Int = 8,
         expectedAuthorityRevision: Int? = 8,
+        workspaceId: String = "workspace-1",
         expiresAt: Date = Self.now.addingTimeInterval(120),
         activeGoalRef: String = "different-cloud-goal-ref",
     ) -> SessionAuthoritySnapshot {
@@ -488,7 +556,7 @@ struct DesktopOwnerCapabilityServiceTests {
             runId: runId,
             purpose: .executionGate,
             sessionId: sessionId,
-            workspaceId: "snapshot-workspace-is-not-used-for-context",
+            workspaceId: workspaceId,
             deviceId: deviceId,
             projectId: "project-1",
             repositoryId: repositoryId,
@@ -505,15 +573,28 @@ struct DesktopOwnerCapabilityServiceTests {
 
     private static func makeCapability(
         sessionId: String = "session-1",
+        token: String = "desktop-memory-only-capability-secret",
         expiresAt: Date = Self.now.addingTimeInterval(60),
     ) -> DesktopReadonlyCapabilityGrant {
         DesktopReadonlyCapabilityGrant(
             capabilityId: "capability-1",
             sessionId: sessionId,
-            token: "desktop-memory-only-capability-secret",
+            token: token,
             scope: .readonlyFilesystem,
             expiresAt: expiresAt,
         )
+    }
+
+    private static func sameCapabilityGrant(
+        _ lhs: DesktopReadonlyCapabilityGrant?,
+        _ rhs: DesktopReadonlyCapabilityGrant,
+    ) -> Bool {
+        guard let lhs else { return false }
+        return lhs.capabilityId == rhs.capabilityId
+            && lhs.sessionId == rhs.sessionId
+            && lhs.token == rhs.token
+            && lhs.scope == rhs.scope
+            && lhs.expiresAt == rhs.expiresAt
     }
 
     private static func makeAuthorizationGrant(
@@ -642,8 +723,8 @@ struct DesktopOwnerCapabilityServiceTests {
 }
 
 private actor OwnerCapabilityStateFake {
-    private let currentBinding: DesktopCompanionOwnerBinding?
-    private let currentGrant: DesktopReadonlyCapabilityGrant?
+    private var currentBinding: DesktopCompanionOwnerBinding?
+    private var currentGrant: DesktopReadonlyCapabilityGrant?
 
     init(binding: DesktopCompanionOwnerBinding?, capability: DesktopReadonlyCapabilityGrant?) {
         currentBinding = binding
@@ -652,6 +733,8 @@ private actor OwnerCapabilityStateFake {
 
     func binding() -> DesktopCompanionOwnerBinding? { currentBinding }
     func capability() -> DesktopReadonlyCapabilityGrant? { currentGrant }
+    func rotateBinding(to binding: DesktopCompanionOwnerBinding?) { currentBinding = binding }
+    func rotateCapability(to capability: DesktopReadonlyCapabilityGrant?) { currentGrant = capability }
 }
 
 private actor AuthoritySnapshotVerifierFake: AuthoritySnapshotFetching {
@@ -672,11 +755,13 @@ private actor AuthoritySnapshotVerifierFake: AuthoritySnapshotFetching {
 
 private actor MaterialAuthorizationBackendFake: DesktopMaterialAuthorizationCloudAPI {
     struct ReadCall: Sendable {
+        let capability: DesktopReadonlyCapabilityGrant
         let owner: DesktopMaterialAuthorizationOwnerContext
         let expectation: DesktopMaterialAuthorizationExpectation
     }
 
     struct ConsumeCall: Sendable {
+        let capability: DesktopReadonlyCapabilityGrant
         let owner: DesktopMaterialAuthorizationOwnerContext
         let expectation: DesktopMaterialAuthorizationExpectation
         let consumptionRef: String
@@ -689,6 +774,8 @@ private actor MaterialAuthorizationBackendFake: DesktopMaterialAuthorizationClou
 
     private let readResult: OwnerCapabilityProtocolV1.MaterialAuthorizationGrant?
     private let consumeResult: OwnerCapabilityProtocolV1.MaterialAuthorizationGrant?
+    private let onRead: (@Sendable () async -> Void)?
+    private let onConsume: (@Sendable () async -> Void)?
     private(set) var lastReadCall: ReadCall?
     private(set) var lastConsumeCall: ConsumeCall?
     private(set) var readCallCount = 0
@@ -697,21 +784,28 @@ private actor MaterialAuthorizationBackendFake: DesktopMaterialAuthorizationClou
     init(
         readResult: OwnerCapabilityProtocolV1.MaterialAuthorizationGrant? = nil,
         consumeResult: OwnerCapabilityProtocolV1.MaterialAuthorizationGrant? = nil,
+        onRead: (@Sendable () async -> Void)? = nil,
+        onConsume: (@Sendable () async -> Void)? = nil,
     ) {
         self.readResult = readResult
         self.consumeResult = consumeResult
+        self.onRead = onRead
+        self.onConsume = onConsume
     }
 
     func read(
+        capability: DesktopReadonlyCapabilityGrant,
         owner: DesktopMaterialAuthorizationOwnerContext,
         expectation: DesktopMaterialAuthorizationExpectation,
     ) async throws -> OwnerCapabilityProtocolV1.MaterialAuthorizationGrant? {
         readCallCount += 1
-        lastReadCall = ReadCall(owner: owner, expectation: expectation)
+        lastReadCall = ReadCall(capability: capability, owner: owner, expectation: expectation)
+        await onRead?()
         return readResult
     }
 
     func consume(
+        capability: DesktopReadonlyCapabilityGrant,
         owner: DesktopMaterialAuthorizationOwnerContext,
         expectation: DesktopMaterialAuthorizationExpectation,
         consumptionRef: String,
@@ -719,11 +813,13 @@ private actor MaterialAuthorizationBackendFake: DesktopMaterialAuthorizationClou
     ) async throws -> OwnerCapabilityProtocolV1.MaterialAuthorizationGrant {
         consumeCallCount += 1
         lastConsumeCall = ConsumeCall(
+            capability: capability,
             owner: owner,
             expectation: expectation,
             consumptionRef: consumptionRef,
             consumedBy: consumedBy,
         )
+        await onConsume?()
         guard let consumeResult else { throw FakeError.missingConsumeResult }
         return consumeResult
     }

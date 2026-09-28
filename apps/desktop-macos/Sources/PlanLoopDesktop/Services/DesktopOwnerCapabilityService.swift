@@ -31,12 +31,17 @@ struct DesktopMaterialAuthorizationExpectation: Equatable, Sendable {
 /// Dependency seam for the existing Cloud material-authorization read and
 /// consume routes. This commit deliberately does not provide an HTTP adapter.
 protocol DesktopMaterialAuthorizationCloudAPI: Sendable {
+    /// The exact in-memory capability grant validated by the owner service.
+    /// Implementations may use its token for Cloud authorization but must not
+    /// persist it or expose it to the Companion wire protocol.
     func read(
+        capability: DesktopReadonlyCapabilityGrant,
         owner: DesktopMaterialAuthorizationOwnerContext,
         expectation: DesktopMaterialAuthorizationExpectation,
     ) async throws -> OwnerCapabilityProtocolV1.MaterialAuthorizationGrant?
 
     func consume(
+        capability: DesktopReadonlyCapabilityGrant,
         owner: DesktopMaterialAuthorizationOwnerContext,
         expectation: DesktopMaterialAuthorizationExpectation,
         consumptionRef: String,
@@ -208,6 +213,7 @@ final class DesktopOwnerCapabilityService: @unchecked Sendable {
             try Self.validateGrantBinding(grant, to: authorized.binding)
             let expectation = DesktopMaterialAuthorizationExpectation(grant: grant)
             let readback = try await materialAuthorizationBackend.read(
+                capability: authorized.capabilityGrant,
                 owner: authorized.owner,
                 expectation: expectation,
             )
@@ -221,6 +227,7 @@ final class DesktopOwnerCapabilityService: @unchecked Sendable {
             try Self.validateGrantBinding(grant, to: authorized.binding)
             let expectation = DesktopMaterialAuthorizationExpectation(grant: grant)
             let consumedGrant = try await materialAuthorizationBackend.consume(
+                capability: authorized.capabilityGrant,
                 owner: authorized.owner,
                 expectation: expectation,
                 consumptionRef: consumptionRef,
@@ -281,6 +288,7 @@ final class DesktopOwnerCapabilityService: @unchecked Sendable {
         guard active.runId == envelope.runId else { throw Rejection(.runMismatch) }
         guard active.purpose == .executionGate else { throw Rejection(.ownerNotReady) }
         guard active.sessionId == binding.sessionId else { throw Rejection(.sessionMismatch) }
+        guard active.workspaceId == binding.workspaceId else { throw Rejection(.bindingMismatch) }
         guard active.deviceId == binding.deviceId else { throw Rejection(.bindingMismatch) }
         guard active.repositoryId == binding.repositoryId else { throw Rejection(.repositoryMismatch) }
         guard active.authorityRevision == binding.authorityRevision,
