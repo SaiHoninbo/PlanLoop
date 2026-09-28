@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   createManagedCompanionRuntime,
   createProductionManagedCompanionRuntime,
+  managedCodexAppServerEnvironment,
   type AuthenticatedCloudMaterialAuthorizationTransport,
   type AuthoritativeWorkContextReader,
   type CodexAppServerTransport,
@@ -104,6 +105,7 @@ test("production construction wires the real providers without starting them", (
     ...owner,
     canonicalRepositoryPath: "/private/tmp/planloop-companion-canonical",
     isolatedWorkspaceRoot: "/private/tmp",
+    codexHomePath: "/private/tmp/PlanLoop Desktop/Managed Companion/codex-home",
     codexBinaryPath: "/usr/bin/true",
     gitCommandRunner: async () => {
       throw new Error("Git must remain lazy until an admitted execution run");
@@ -124,11 +126,30 @@ test("production construction rejects non-absolute provider paths", () => {
       ...owner,
       canonicalRepositoryPath: "relative/repository",
       isolatedWorkspaceRoot: "/private/tmp",
+      codexHomePath: "/private/tmp/PlanLoop Desktop/Managed Companion/codex-home",
       codexBinaryPath: "/usr/bin/true",
     }),
     error => error instanceof Error
       && error.name === "ProductionManagedCompanionRuntimeConstructionError"
       && (error as Error & { code?: string }).code === "CANONICAL_REPOSITORY_PATH_REQUIRED",
+  );
+});
+
+test("managed Codex app-server receives only its isolated home environment", () => {
+  assert.deepEqual(
+    managedCodexAppServerEnvironment("/private/tmp/PlanLoop Desktop/Managed Companion/codex-home"),
+    {
+      HOME: "/private/tmp/PlanLoop Desktop/Managed Companion/codex-home",
+      CODEX_HOME: "/private/tmp/PlanLoop Desktop/Managed Companion/codex-home",
+      LANG: "en_US.UTF-8",
+      PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
+    },
+  );
+  assert.throws(
+    () => managedCodexAppServerEnvironment("relative/.codex"),
+    error => error instanceof Error
+      && error.name === "ProductionManagedCompanionRuntimeConstructionError"
+      && (error as Error & { code?: string }).code === "CODEX_HOME_PATH_REQUIRED",
   );
 });
 

@@ -64,6 +64,8 @@ export interface ProductionManagedCompanionRuntimeInput extends Omit<ManagedComp
   readonly canonicalRepositoryPath: string;
   /** Disposable worktree parent. It must be absolute and is never persisted as authority. */
   readonly isolatedWorkspaceRoot: string;
+  /** Persistent Desktop-managed Codex home; never sourced from the user's personal home. */
+  readonly codexHomePath: string;
   /** Bundled Codex executable; the app-server process is created lazily per admitted workspace. */
   readonly codexBinaryPath: string;
   readonly codexAppServerTimeoutMs?: number;
@@ -72,7 +74,7 @@ export interface ProductionManagedCompanionRuntimeInput extends Omit<ManagedComp
 }
 
 export class ProductionManagedCompanionRuntimeConstructionError extends Error {
-  constructor(readonly code: "CANONICAL_REPOSITORY_PATH_REQUIRED" | "WORKSPACE_ROOT_REQUIRED" | "CODEX_BINARY_PATH_REQUIRED", message: string) {
+  constructor(readonly code: "CANONICAL_REPOSITORY_PATH_REQUIRED" | "WORKSPACE_ROOT_REQUIRED" | "CODEX_HOME_PATH_REQUIRED" | "CODEX_BINARY_PATH_REQUIRED", message: string) {
     super(message);
     this.name = "ProductionManagedCompanionRuntimeConstructionError";
   }
@@ -86,6 +88,21 @@ function requireAbsolutePath(value: unknown, field: ProductionManagedCompanionRu
 }
 
 /**
+ * A deliberately small environment for the managed Codex app-server.
+ * Passing a fresh allowlist prevents Node's ambient process environment from
+ * exposing Desktop credentials or falling back to a personal `~/.codex`.
+ */
+export function managedCodexAppServerEnvironment(codexHomePath: string): NodeJS.ProcessEnv {
+  const codexHome = requireAbsolutePath(codexHomePath, "CODEX_HOME_PATH_REQUIRED");
+  return {
+    HOME: codexHome,
+    CODEX_HOME: codexHome,
+    LANG: "en_US.UTF-8",
+    PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
+  };
+}
+
+/**
  * Compose the Desktop-owned production Companion runtime from the existing
  * providers. This is a construction-only seam: the Git provider performs no
  * command until an admitted ingress run, and the Codex app-server transport
@@ -96,11 +113,13 @@ export function createProductionManagedCompanionRuntime(
 ): ManagedCompanionRuntime {
   const canonicalRepositoryPath = requireAbsolutePath(input?.canonicalRepositoryPath, "CANONICAL_REPOSITORY_PATH_REQUIRED");
   const isolatedWorkspaceRoot = requireAbsolutePath(input?.isolatedWorkspaceRoot, "WORKSPACE_ROOT_REQUIRED");
+  const codexHomePath = requireAbsolutePath(input?.codexHomePath, "CODEX_HOME_PATH_REQUIRED");
   const codexBinaryPath = requireAbsolutePath(input?.codexBinaryPath, "CODEX_BINARY_PATH_REQUIRED");
   const provider = new GitIsolatedWorkspaceProvider(canonicalRepositoryPath, isolatedWorkspaceRoot, input.gitCommandRunner);
   const createTransport = (context: ManagedExecutionWorkspaceContext): CodexAppServerTransport => new CodexAppServerProcess({
     binaryPath: codexBinaryPath,
     cwd: context.path,
+    env: managedCodexAppServerEnvironment(codexHomePath),
     ...(input.codexAppServerTimeoutMs === undefined ? {} : { timeoutMs: input.codexAppServerTimeoutMs }),
   });
   return createManagedCompanionRuntime({

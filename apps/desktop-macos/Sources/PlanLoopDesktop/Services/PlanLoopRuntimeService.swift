@@ -243,10 +243,12 @@ final class PlanLoopRuntimeService: ObservableObject {
             return false
         }
         let workspaceRoot: URL
+        let codexHomeRoot: URL
         do {
             workspaceRoot = try companionWorkspaceRoot.prepare()
+            codexHomeRoot = try companionWorkspaceRoot.prepareCodexHome()
         } catch {
-            fail("Desktop 管理的 Companion workspace root 無法安全初始化：\(error.localizedDescription)")
+            fail("Desktop 管理的 Companion workspace／Codex home 無法安全初始化：\(error.localizedDescription)")
             return false
         }
         do {
@@ -257,7 +259,7 @@ final class PlanLoopRuntimeService: ObservableObject {
                 // construction-only and fail closed.
                 executableURL: nodeURL,
                 arguments: [entrypointURL.path],
-                environment: Self.companionChildEnvironment(),
+                environment: Self.companionChildEnvironment(codexHomeDirectory: codexHomeRoot.path),
                 currentDirectoryURL: workspaceRoot,
                 onMessage: onMessage,
                 onErrorOutput: onErrorOutput,
@@ -279,11 +281,12 @@ final class PlanLoopRuntimeService: ObservableObject {
     /// particular, Desktop auth tokens, provider credentials, and arbitrary
     /// parent-process secrets are never inherited by the bundled child.
     static func companionChildEnvironment(
-        homeDirectory: String = NSHomeDirectory(),
+        codexHomeDirectory: String,
         temporaryDirectory: String = NSTemporaryDirectory(),
     ) -> [String: String] {
         [
-            "HOME": homeDirectory,
+            "HOME": codexHomeDirectory,
+            "CODEX_HOME": codexHomeDirectory,
             "LANG": "en_US.UTF-8",
             "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
             "TMPDIR": temporaryDirectory,

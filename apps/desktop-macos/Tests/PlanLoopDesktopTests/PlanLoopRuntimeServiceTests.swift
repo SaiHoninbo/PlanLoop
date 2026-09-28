@@ -15,12 +15,13 @@ struct PlanLoopRuntimeServiceTests {
     @MainActor
     func companionEnvironmentIsAnExplicitNonCredentialAllowlist() {
         let environment = PlanLoopRuntimeService.companionChildEnvironment(
-            homeDirectory: "/Users/tester",
+            codexHomeDirectory: "/private/PlanLoop Desktop/Managed Companion/codex-home",
             temporaryDirectory: "/tmp/planloop",
         )
 
         #expect(environment == [
-            "HOME": "/Users/tester",
+            "HOME": "/private/PlanLoop Desktop/Managed Companion/codex-home",
+            "CODEX_HOME": "/private/PlanLoop Desktop/Managed Companion/codex-home",
             "LANG": "en_US.UTF-8",
             "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
             "TMPDIR": "/tmp/planloop",
@@ -40,12 +41,14 @@ struct PlanLoopRuntimeServiceTests {
             .appendingPathComponent("PlanLoopCompanionApplicationSupport-\(UUID().uuidString)", isDirectory: true)
         let workingDirectoryReadback = FileManager.default.temporaryDirectory
             .appendingPathComponent("PlanLoopCompanionWorkingDirectory-\(UUID().uuidString).txt")
+        let environmentReadback = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PlanLoopCompanionEnvironment-\(UUID().uuidString).txt")
 
         try FileManager.default.createDirectory(at: companion, withIntermediateDirectories: true)
         try Data("{}".utf8).write(to: fixture.appendingPathComponent("Contents/Info.plist"))
         try Data().write(to: companion.appendingPathComponent("companionProcess.js"))
         let node = runtime.appendingPathComponent("node")
-        let script = "#!/bin/sh\npwd > '\(workingDirectoryReadback.path)'\nprintf '%s\\n' '{\"contractVersion\":1,\"messageType\":\"capability.hello\"}'\ncat >/dev/null\n"
+        let script = "#!/bin/sh\npwd > '\(workingDirectoryReadback.path)'\nprintf '%s\\n' \"$HOME\" \"$CODEX_HOME\" \"${CLOUD_ACCESS_TOKEN-unset}\" > '\(environmentReadback.path)'\nprintf '%s\\n' '{\"contractVersion\":1,\"messageType\":\"capability.hello\"}'\ncat >/dev/null\n"
         try script.write(to: node, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: node.path)
 
@@ -54,11 +57,13 @@ struct PlanLoopRuntimeServiceTests {
             bundle: try #require(Bundle(url: fixture)),
             companionWorkspaceRoot: workspaceRoot,
         )
+        let codexHome = try #require(workspaceRoot.codexHomeURL).standardizedFileURL.path
         defer {
             service.stop()
             try? FileManager.default.removeItem(at: fixture)
             try? FileManager.default.removeItem(at: appSupport)
             try? FileManager.default.removeItem(at: workingDirectoryReadback)
+            try? FileManager.default.removeItem(at: environmentReadback)
         }
 
         #expect(service.startCompanion())
@@ -70,6 +75,14 @@ struct PlanLoopRuntimeServiceTests {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         #expect(actualWorkingDirectory.contains(appSupport.lastPathComponent))
         #expect(actualWorkingDirectory.hasSuffix("/PlanLoop Desktop/Managed Companion/workspaces"))
+
+        for _ in 0..<100 where !FileManager.default.fileExists(atPath: environmentReadback.path) {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+        }
+        let childEnvironment = try String(contentsOf: environmentReadback, encoding: .utf8)
+            .split(whereSeparator: \.isNewline)
+            .map(String.init)
+        #expect(childEnvironment == [codexHome, codexHome, "unset"])
     }
 
     @Test

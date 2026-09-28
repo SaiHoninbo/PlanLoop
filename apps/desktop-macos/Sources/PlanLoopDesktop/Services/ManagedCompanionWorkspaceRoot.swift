@@ -6,9 +6,9 @@ enum ManagedCompanionWorkspaceRootError: Error, Equatable {
     case insecurePath
 }
 
-/// Desktop-owned parent directory for disposable Companion worktrees.
-/// `GitIsolatedWorkspaceProvider` remains the owner of each worktree's create
-/// and retire operations; this store only prepares the private managed root.
+/// Desktop-owned private roots for disposable Companion worktrees and the
+/// persistent, isolated Codex home. `GitIsolatedWorkspaceProvider` remains the
+/// owner of each worktree's create and retire operations.
 final class ManagedCompanionWorkspaceRoot {
     private let fileManager: FileManager
     private let applicationSupportDirectory: URL?
@@ -23,33 +23,62 @@ final class ManagedCompanionWorkspaceRoot {
     }
 
     var rootURL: URL? {
+        managedCompanionDirectoryURL?
+            .appendingPathComponent("workspaces", isDirectory: true)
+    }
+
+    var codexHomeURL: URL? {
+        managedCompanionDirectoryURL?
+            .appendingPathComponent("codex-home", isDirectory: true)
+    }
+
+    private var managedCompanionDirectoryURL: URL? {
         applicationSupportDirectory?
             .appendingPathComponent("PlanLoop Desktop", isDirectory: true)
             .appendingPathComponent("Managed Companion", isDirectory: true)
-            .appendingPathComponent("workspaces", isDirectory: true)
     }
 
     /// Creates or validates the Desktop-owned root before a child is launched.
     /// The path is local configuration only; it carries no Cloud authority.
     @discardableResult
     func prepare() throws -> URL {
-        guard let rootURL,
-              rootURL.isFileURL,
-              rootURL.path.hasPrefix("/"),
-              rootURL.path != "/",
-              !rootURL.path.contains("\0") else {
+        guard let managedCompanionDirectoryURL else {
+            throw ManagedCompanionWorkspaceRootError.applicationSupportDirectoryUnavailable
+        }
+        _ = try preparePrivateDirectory(managedCompanionDirectoryURL)
+        return try preparePrivateDirectory(rootURL)
+    }
+
+    /// Prepares a persistent, app-owned home for Codex-native login state.
+    /// It is deliberately a sibling of disposable workspaces and never copies
+    /// credentials from the user's personal home.
+    @discardableResult
+    func prepareCodexHome() throws -> URL {
+        guard let managedCompanionDirectoryURL else {
+            throw ManagedCompanionWorkspaceRootError.applicationSupportDirectoryUnavailable
+        }
+        _ = try preparePrivateDirectory(managedCompanionDirectoryURL)
+        return try preparePrivateDirectory(codexHomeURL)
+    }
+
+    private func preparePrivateDirectory(_ directory: URL?) throws -> URL {
+        guard let directory,
+              directory.isFileURL,
+              directory.path.hasPrefix("/"),
+              directory.path != "/",
+              !directory.path.contains("\0") else {
             throw ManagedCompanionWorkspaceRootError.applicationSupportDirectoryUnavailable
         }
 
-        try createDirectoryRejectingSymlink(rootURL)
-        let attributes = try fileManager.attributesOfItem(atPath: rootURL.path)
+        try createDirectoryRejectingSymlink(directory)
+        let attributes = try fileManager.attributesOfItem(atPath: directory.path)
         guard (attributes[.type] as? FileAttributeType) == .typeDirectory,
-              !isSymlink(rootURL),
+              !isSymlink(directory),
               isOwnedByCurrentUser(attributes) else {
             throw ManagedCompanionWorkspaceRootError.insecurePath
         }
-        try fileManager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: rootURL.path)
-        return rootURL.standardizedFileURL
+        try fileManager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+        return directory.standardizedFileURL
     }
 
     private func createDirectoryRejectingSymlink(_ directory: URL) throws {
