@@ -247,6 +247,7 @@ final class PlanLoopRuntimeService: ObservableObject {
                 // construction-only and fail closed.
                 executableURL: nodeURL,
                 arguments: [entrypointURL.path],
+                environment: Self.companionChildEnvironment(),
                 currentDirectoryURL: currentDirectoryURL ?? runtimeDirectory,
                 onMessage: onMessage,
                 onErrorOutput: onErrorOutput,
@@ -262,6 +263,21 @@ final class PlanLoopRuntimeService: ObservableObject {
             fail("Companion 啟動失敗：\(error.localizedDescription)")
             return false
         }
+    }
+
+    /// Companion receives a deliberately small process environment. In
+    /// particular, Desktop auth tokens, provider credentials, and arbitrary
+    /// parent-process secrets are never inherited by the bundled child.
+    static func companionChildEnvironment(
+        homeDirectory: String = NSHomeDirectory(),
+        temporaryDirectory: String = NSTemporaryDirectory(),
+    ) -> [String: String] {
+        [
+            "HOME": homeDirectory,
+            "LANG": "en_US.UTF-8",
+            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+            "TMPDIR": temporaryDirectory,
+        ]
     }
 
     /// Sends one validated Cloud owner binding over the existing strict child

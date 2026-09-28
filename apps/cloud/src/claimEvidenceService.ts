@@ -15,6 +15,10 @@ import {
   type GoalProofObligation,
   parseGoalContractPayloadByVersion,
   type VersionedGoalContractPayload,
+  canonicalGoalVersionBytes,
+  projectGoalClaimCoverage,
+  type GoalClaimCoverageProjection,
+  type GoalContractPayloadV2,
   type CanonicalAdmissionResult,
   evaluateGoalClosureAdmission,
   projectResourceLedger,
@@ -215,9 +219,36 @@ export interface GoalClaimGraphReadback {
   evidenceItems: readonly EvidenceItem[];
   verifications: readonly Verification[];
   edges: readonly ClaimEvidenceEdge[];
+  goalClaimCoverage: GoalClaimCoverageReadback;
 }
 
-export async function readGoalClaimGraph(prisma: PrismaClient, input: { organizationId: string; workspaceId: string; goalId: string }): Promise<GoalClaimGraphReadback> {
+export type GoalClaimCoverageReadback =
+  | { state: "PROJECTED"; goalVersionId: string; goalVersionDigest: string; semanticRevision: number; projection: GoalClaimCoverageProjection }
+  | { state: "NOT_PROVEN"; reason: "ACTIVE_GOAL_VERSION_UNAVAILABLE" | "GOAL_CONTRACT_V2_REQUIRED" | "GOAL_VERSION_SCOPE_MISMATCH" | "GOAL_VERSION_CONTRACT_INVALID" | "GOAL_CLAIM_GRAPH_CONTRACT_MISMATCH" | "GOAL_SEMANTIC_REVISION_CHANGED" | "GOAL_CLAIM_COVERAGE_INVALID"; goalVersionId: string | null; goalVersionDigest: string | null; semanticRevision: number | null; projection: null };
+
+function goalVersionDigest(payload: VersionedGoalContractPayload, schemaVersion: number): string {
+  return createHash("sha256").update(canonicalGoalVersionBytes(payload, schemaVersion)).digest("hex");
+}
+
+function projectionClaimsFromContract(contract: GoalContractPayloadV2, graphClaims: readonly Claim[]): readonly Claim[] | null {
+  const claimIds = contract.acceptanceClaims.map(claim => claim.claimId);
+  if (new Set(claimIds).size !== claimIds.length) return null;
+  const projected: Claim[] = [];
+  for (const accepted of contract.acceptanceClaims) {
+    const matching = graphClaims.filter(claim => claim.claimKey === accepted.claimId);
+    if (matching.length !== 1) return null;
+    const claim = matching[0];
+    if (claim.proposition !== accepted.proposition
+      || canonicalJson(claim.scope) !== canonicalJson(accepted.scope)
+      || claim.required !== accepted.required
+      || claim.criticality !== accepted.criticality
+      || claim.applicability !== accepted.applicability) return null;
+    projected.push(claim);
+  }
+  return projected;
+}
+
+export async function readGoalClaimGraph(prisma: PrismaClient, input: { organizationId: string; workspaceId: string; goalId: string; goalVersionId?: string; now?: Date | string | number }): Promise<GoalClaimGraphReadback> {
   const db = prisma as Db;
   const goal = await db.goal?.findUnique?.({ where: { id: input.goalId } });
   if (!goal || goal.organizationId !== input.organizationId || goal.workspaceId !== input.workspaceId) throw domain("GOAL_NOT_FOUND", "goal is outside the requested scope", 404);
@@ -227,7 +258,60 @@ export async function readGoalClaimGraph(prisma: PrismaClient, input: { organiza
     db.verification.findMany({ where: { organizationId: input.organizationId, workspaceId: input.workspaceId, goalId: input.goalId }, orderBy: { evaluatedAt: "asc" } }),
     db.claimEvidenceEdge.findMany({ where: { organizationId: input.organizationId, workspaceId: input.workspaceId, goalId: input.goalId }, orderBy: { createdAt: "asc" } }),
   ]);
-  return { goalId: input.goalId, claims: claims.map(claimFromRow), evidenceItems: evidenceItems.map(evidenceFromRow), verifications: verifications.map(verificationFromRow), edges: edges.map(edgeFromRow) };
+  const semanticClaims = claims.map(claimFromRow);
+  const semanticEvidence = evidenceItems.map(evidenceFromRow);
+  const semanticVerifications = verifications.map(verificationFromRow);
+  const semanticEdges = edges.map(edgeFromRow);
+  let goalClaimCoverage: GoalClaimCoverageReadback;
+  try {
+    const version = input.goalVersionId
+      ? await db.goalVersion?.findUnique?.({ where: { id: input.goalVersionId } })
+      : await db.goalVersion?.findFirst?.({ where: { goalId: input.goalId, organizationId: input.organizationId, workspaceId: input.workspaceId, status: "ACTIVE" }, orderBy: { version: "desc" } });
+    if (!version) {
+      goalClaimCoverage = { state: "NOT_PROVEN", reason: "ACTIVE_GOAL_VERSION_UNAVAILABLE", goalVersionId: null, goalVersionDigest: null, semanticRevision: Number.isSafeInteger(goal.semanticRevision) ? goal.semanticRevision : null, projection: null };
+    } else if (version.goalId !== input.goalId || version.organizationId !== input.organizationId || version.workspaceId !== input.workspaceId) {
+      goalClaimCoverage = { state: "NOT_PROVEN", reason: "GOAL_VERSION_SCOPE_MISMATCH", goalVersionId: null, goalVersionDigest: null, semanticRevision: Number.isSafeInteger(goal.semanticRevision) ? goal.semanticRevision : null, projection: null };
+    } else if (version.contractSchemaVersion !== 2) {
+      goalClaimCoverage = { state: "NOT_PROVEN", reason: "GOAL_CONTRACT_V2_REQUIRED", goalVersionId: version.id, goalVersionDigest: typeof version.contractDigest === "string" ? version.contractDigest : null, semanticRevision: Number.isSafeInteger(goal.semanticRevision) ? goal.semanticRevision : null, projection: null };
+    } else {
+      const contract = parseGoalContractPayloadByVersion(version.contractPayload, version.contractSchemaVersion);
+      if (!("proofObligations" in contract)) {
+        goalClaimCoverage = { state: "NOT_PROVEN", reason: "GOAL_CONTRACT_V2_REQUIRED", goalVersionId: version.id, goalVersionDigest: typeof version.contractDigest === "string" ? version.contractDigest : null, semanticRevision: Number.isSafeInteger(goal.semanticRevision) ? goal.semanticRevision : null, projection: null };
+      } else if (!/^[a-f0-9]{64}$/i.test(version.contractDigest ?? "") || goalVersionDigest(contract, version.contractSchemaVersion) !== version.contractDigest.toLowerCase()) {
+        goalClaimCoverage = { state: "NOT_PROVEN", reason: "GOAL_VERSION_CONTRACT_INVALID", goalVersionId: version.id, goalVersionDigest: typeof version.contractDigest === "string" ? version.contractDigest : null, semanticRevision: Number.isSafeInteger(goal.semanticRevision) ? goal.semanticRevision : null, projection: null };
+      } else {
+        const goalContract = contract as GoalContractPayloadV2;
+        const projectionClaims = projectionClaimsFromContract(goalContract, semanticClaims);
+        if (!projectionClaims) {
+          goalClaimCoverage = { state: "NOT_PROVEN", reason: "GOAL_CLAIM_GRAPH_CONTRACT_MISMATCH", goalVersionId: version.id, goalVersionDigest: version.contractDigest.toLowerCase(), semanticRevision: Number.isSafeInteger(goal.semanticRevision) ? goal.semanticRevision : null, projection: null };
+          return { goalId: input.goalId, claims: semanticClaims, evidenceItems: semanticEvidence, verifications: semanticVerifications, edges: semanticEdges, goalClaimCoverage };
+        }
+        const latestGoal = await db.goal?.findUnique?.({ where: { id: input.goalId } });
+        if (!Number.isSafeInteger(goal.semanticRevision) || latestGoal?.semanticRevision !== goal.semanticRevision) {
+          goalClaimCoverage = { state: "NOT_PROVEN", reason: "GOAL_SEMANTIC_REVISION_CHANGED", goalVersionId: version.id, goalVersionDigest: version.contractDigest.toLowerCase(), semanticRevision: Number.isSafeInteger(goal.semanticRevision) ? goal.semanticRevision : null, projection: null };
+          return { goalId: input.goalId, claims: semanticClaims, evidenceItems: semanticEvidence, verifications: semanticVerifications, edges: semanticEdges, goalClaimCoverage };
+        }
+        const proofObligations = contract.proofObligations.map(obligation => ({
+          ...obligation,
+          claimId: semanticClaims.find(claim => claim.id === obligation.claimId)?.id
+            ?? semanticClaims.find(claim => claim.claimKey === obligation.claimId)?.id
+            ?? obligation.claimId,
+        }));
+        const projection = projectGoalClaimCoverage({
+          claims: projectionClaims,
+          evidenceItems: semanticEvidence,
+          verifications: semanticVerifications,
+          claimEvidenceEdges: semanticEdges,
+          proofObligations,
+          now: input.now ?? Date.now(),
+        });
+        goalClaimCoverage = { state: "PROJECTED", goalVersionId: version.id, goalVersionDigest: version.contractDigest.toLowerCase(), semanticRevision: Number.isSafeInteger(goal.semanticRevision) ? goal.semanticRevision : 0, projection };
+      }
+    }
+  } catch {
+    goalClaimCoverage = { state: "NOT_PROVEN", reason: "GOAL_CLAIM_COVERAGE_INVALID", goalVersionId: null, goalVersionDigest: null, semanticRevision: Number.isSafeInteger(goal.semanticRevision) ? goal.semanticRevision : null, projection: null };
+  }
+  return { goalId: input.goalId, claims: semanticClaims, evidenceItems: semanticEvidence, verifications: semanticVerifications, edges: semanticEdges, goalClaimCoverage };
 }
 
 function obligationsFromContract(contract: VersionedGoalContractPayload): readonly GoalProofObligation[] {

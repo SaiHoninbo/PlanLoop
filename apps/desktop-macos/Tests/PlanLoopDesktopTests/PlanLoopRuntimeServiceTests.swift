@@ -12,6 +12,24 @@ struct PlanLoopRuntimeServiceTests {
     }
 
     @Test
+    @MainActor
+    func companionEnvironmentIsAnExplicitNonCredentialAllowlist() {
+        let environment = PlanLoopRuntimeService.companionChildEnvironment(
+            homeDirectory: "/Users/tester",
+            temporaryDirectory: "/tmp/planloop",
+        )
+
+        #expect(environment == [
+            "HOME": "/Users/tester",
+            "LANG": "en_US.UTF-8",
+            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+            "TMPDIR": "/tmp/planloop",
+        ])
+        #expect(!environment.keys.contains("OPENAI_API_KEY"))
+        #expect(!environment.keys.contains("CLOUD_ACCESS_TOKEN"))
+    }
+
+    @Test
     func selectsPlanLoopBootstrapRootFromMultiRootConfiguration() throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("PlanLoopDesktopBootstrapFixture-\(UUID().uuidString)", isDirectory: true)

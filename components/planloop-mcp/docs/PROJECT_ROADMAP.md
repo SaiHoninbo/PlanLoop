@@ -1471,3 +1471,156 @@ Next cross-component work remains gated in this order:
 4. Minimal local integration adapter.
 5. End-to-end disposable repository proof.
 6. Clean-machine onboarding and release productization.
+
+## PLANLOOP_PRODUCT_CLOSURE_V1 working-tree checkpoint
+
+This checkpoint records the implementation source at its pre-commit snapshot
+and the resulting local commit/worktree state. It is a management progress
+record, not proof of runtime behavior, deployment, or live product closure.
+Remaining dirty source and test states must be revalidated when the baseline
+moves.
+
+```yaml
+goal: PLANLOOP_PRODUCT_CLOSURE_V1
+status: IN_PROGRESS_LOCAL_COMMITTED_WITH_REMAINING_DIRTY_PATHS
+updated_at: 2026-09-28
+source_snapshot_before_commit:
+  branch: main
+  head: 90cfd677300f91fbbfb3841cbfffc6c597e5af0a
+  origin_main: 90cfd677300f91fbbfb3841cbfffc6c597e5af0a
+  alignment_at_snapshot: EQUAL
+  dirty_paths_at_snapshot: 33
+  staged_paths_at_snapshot: 0
+  live_remote_revalidated: false
+  preexisting_protected_dirty_paths_preserved: 6
+  preexisting_c1_d1_d4_dirty_paths: 6
+  current_goal_candidate_paths_committed: 21
+
+local_commit_and_worktree_after_commit:
+  local_commit_status: CREATED_NOT_PUSHED
+  origin_main: 90cfd677300f91fbbfb3841cbfffc6c597e5af0a
+  local_branch_ahead_of_origin_by: 1
+  dirty_paths: 12
+  staged_paths: 0
+  protected_paths_remaining_unstaged: 6
+  c1_d1_d4_paths_remaining_unstaged: 6
+
+architecture:
+  top_level_goal_count: 1
+  canonical_workstream_count: 4
+  canonical_workstream_semantics: FIXED
+  runtime_execution_lane_count: DYNAMIC
+  target_execution_model: ONE_GOAL_DAG_PLUS_MAX_READY_PARALLELISM
+  working_tree_execution_model: ONE_DYNAMIC_DAG_PLUS_EVENT_DRIVEN_MAX_READY_PLUS_SINGLE_WRITER
+  scheduler_representation: BATCH_SHAPED
+  runtime_proven: false
+
+evidence_labels:
+  accepted_design: DESIGN_REFINEMENT_ACCEPTED_BY_HUMAN
+  source_and_tests: WORKING_TREE_ONLY_UNCOMMITTED
+  local_commit: CREATED_NOT_PUSHED
+  remote_canonical_alignment: NOT_ESTABLISHED
+  live_product_closure: NOT_PROVEN
+
+lane_a:
+  p0_desktop_owner_bound_active_runtime:
+    source: OPEN
+    test: BOOTSTRAP_AND_AUTHORITY_GUARDS_PASS
+    blocked_on:
+      - owner_capability_invocation_contract_and_product_consumer
+      - bundled_child_active_runtime_callsite
+      - authenticated_desktop_to_cloud_runtime_transport
+      - trusted_runtime_cloud_product_operations
+    notes:
+      - capability.hello_proves_protocol_support_only
+      - startup_remains_construction_only
+      - no_cloud_api_is_inferred_or_added_without_a_reusable_contract
+
+lane_b:
+  structural_graph_provider_v1:
+    design: DESIGN_REFINEMENT_ACCEPTED_BY_HUMAN
+    working_tree_source: PRESENT
+    targeted_contract_tests: PASS
+  codebase_memory_adapter: ABSENT
+  web_pm_graph_visibility:
+    status: BLOCKED
+    reason: NO_VERIFIED_READONLY_SECOND_PROVIDER_TRANSPORT
+
+lane_c:
+  goal_claim_coverage:
+    working_tree_source: PRESENT
+    cloud_readback_wiring: PRESENT
+    targeted_tests: PASS
+  contradiction_search_proof:
+    requirement_declaration_in_goal_contract_v2: PRESENT
+    bounded_proof_contract: PRESENT
+    evaluator: PRESENT
+    cloud_persistence_or_product_readback: ABSENT
+  governance_convergence:
+    working_tree_projection: PRESENT
+    cloud_claim_mapping_or_product_caller: ABSENT
+
+lane_d:
+  intent_to_goal_v2:
+    working_tree_production_wiring: PRESENT
+    targeted_tests: PASS
+  typed_execution_boundary:
+    working_tree_contract: PRESENT
+    production_caller: ABSENT
+  goal_to_continuation_dag:
+    working_tree_compiler: PRESENT
+    targeted_tests: PRESENT
+    production_caller: NO_PRODUCTION_CALLER_OBSERVED
+  max_ready_scheduling:
+    working_tree_event_driven_semantics: PRESENT
+    targeted_tests: PASS
+  evidence_reuse_to_work_elimination:
+    working_tree_compiler_rule: PRESENT
+    elimination_proof_requires_exact_obligation_and_claim_binding: PRESENT
+    verification_evidence_relationship_and_latest_for_claim_required: PRESENT
+    reusable_applicability_and_resolved_coverage_required: PRESENT
+    stale_or_unresolved_evidence_keeps_verifier_lane: PRESENT
+    production_compiler_caller: ABSENT
+    live_applicability_feed: NOT_PROVEN
+    real_work_elimination: NOT_PROVEN
+
+cross_lane:
+  certified_system_boundary:
+    design: DESIGN_REFINEMENT_ACCEPTED_BY_HUMAN
+    working_tree_derived_snapshot: PRESENT
+    authority_store_or_runtime_materialization: ABSENT
+    claim_upgrade_from_snapshot: FORBIDDEN
+
+verification:
+  evidence_kind: PRIOR_LOCAL_TARGETED_EXECUTION_RECORD
+  evidence_date: 2026-09-28
+  current_review_independent_test_rerun: false
+  shared_contracts_targeted_tests: PASS_42
+  execution_companion_bridge_tests: PASS_9
+  cloud_c1_d1_targeted_tests: PASS_25
+  companion_scheduler_and_compiler_tests: PASS_51
+  companion_stdio_tests: PASS_7
+  desktop_runtime_service_tests: PASS_5
+  desktop_companion_binding_tests: PASS_4
+  shared_contracts_typecheck_and_build: PASS
+  cloud_typecheck: PASS
+  companion_build: PASS
+  git_diff_check: PASS
+  full_suite: NOT_RUN
+```
+
+The dirty C1, D1, and D4 implementations were treated as existing local work
+and delta-verified; they were not reimplemented. Passing targeted tests prove
+only this local source/test state. No runtime or live product closure is
+claimed. Lane A remains open on the listed transport and active-runtime gaps;
+that lane gate does not block other ready work.
+
+The pre-commit dirty-path count above grouped six previously protected paths,
+six earlier C1/D1/D4 local paths, and 21 current Goal-candidate paths that are
+now in the local commit. The post-commit worktree retains the six protected
+paths and six C1/D1/D4 paths. The test values are an execution record from the
+preceding local implementation pass on 2026-09-28. The current review did not
+rerun them; this roadmap entry is not itself test evidence. D3's
+`NO_PRODUCTION_CALLER_OBSERVED` records the fresh source search result, while
+D5 separates the compiler's local elimination rule from the absent product
+caller, live applicability feed, and unproven runtime effect.

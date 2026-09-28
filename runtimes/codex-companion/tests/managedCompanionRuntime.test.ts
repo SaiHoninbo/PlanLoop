@@ -132,7 +132,7 @@ test("production construction rejects non-absolute provider paths", () => {
   );
 });
 
-test("the production Companion owner drives multiple READY turns through runUntilStop", async () => {
+test("the production Companion owner drains dependency-ready lanes in one runUntilStop turn", async () => {
   const { input } = ownerInput();
   const executed: string[] = [];
   const authority = createAuthoritySatisfactionRecord({
@@ -192,7 +192,7 @@ test("the production Companion owner drives multiple READY turns through runUnti
 
   assert.equal(typeof companion.continueUntilStop, "function");
   const result = await companion.continueUntilStop!();
-  assert.equal(result.turns, 2);
+  assert.equal(result.turns, 1);
   assert.deepEqual(executed, [first.laneId, second.laneId]);
   assert.equal(result.after.outcome, "WAIT_FOR_DEPENDENCY");
 });

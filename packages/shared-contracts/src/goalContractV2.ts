@@ -54,6 +54,13 @@ export interface GoalAcceptanceClaim {
  */
 export type GoalProofRequirement = string | Record<string, unknown>;
 
+/** Explicitly required, bounded contradiction-search obligation. */
+export interface GoalContradictionSearchRequirement {
+  requirementId: string;
+  surfaceId: string;
+  strategyId: string;
+}
+
 export interface GoalProofObligation {
   obligationId: string;
   claimId: string;
@@ -61,6 +68,8 @@ export interface GoalProofObligation {
   freshnessRequirement: GoalProofRequirement;
   independenceRequirement: GoalProofRequirement;
   completenessRequirement: GoalProofRequirement;
+  /** Presence declares a required search; absence makes no search-completion claim. */
+  requiredContradictionSearches?: readonly GoalContradictionSearchRequirement[];
 }
 
 export type AcceptanceClaim = GoalAcceptanceClaim;
@@ -89,7 +98,8 @@ const V2_KEYS = [
   "invariants", "forbiddenEffects", "realityRequirements", "capabilityRequirements", "authorityRequirements", "assumptions", "uncertainties",
 ] as const;
 const CLAIM_KEYS = ["claimId", "proposition", "scope", "required", "criticality", "applicability"] as const;
-const OBLIGATION_KEYS = ["obligationId", "claimId", "acceptableEvidenceClasses", "freshnessRequirement", "independenceRequirement", "completenessRequirement"] as const;
+const OBLIGATION_KEYS = ["obligationId", "claimId", "acceptableEvidenceClasses", "freshnessRequirement", "independenceRequirement", "completenessRequirement", "requiredContradictionSearches"] as const;
+const CONTRADICTION_SEARCH_REQUIREMENT_KEYS = ["requirementId", "surfaceId", "strategyId"] as const;
 
 function record(value: unknown, name: string): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`${name} must be an object`);
@@ -182,6 +192,7 @@ export function parseGoalContractV2Payload(input: unknown): GoalContractPayloadV
   const rawObligations = root.proofObligations;
   if (!Array.isArray(rawObligations) || rawObligations.length > 512) throw new Error("proofObligations must be a bounded array");
   const obligationIds = new Set<string>();
+  const contradictionRequirementIds = new Set<string>();
   const proofObligations = rawObligations.map((raw, index) => {
     const item = record(raw, `proofObligations[${index}]`);
     exact(item, OBLIGATION_KEYS, `proofObligations[${index}]`);
@@ -190,6 +201,24 @@ export function parseGoalContractV2Payload(input: unknown): GoalContractPayloadV
     obligationIds.add(obligationId);
     const claimId = text(item.claimId, `proofObligations[${index}].claimId`, 256);
     if (!ids.has(claimId)) throw new Error(`proof obligation references unknown claim ${claimId}`);
+    let requiredContradictionSearches: GoalContradictionSearchRequirement[] | undefined;
+    if (item.requiredContradictionSearches !== undefined) {
+      if (!Array.isArray(item.requiredContradictionSearches) || item.requiredContradictionSearches.length > 32) {
+        throw new Error(`proofObligations[${index}].requiredContradictionSearches must be a bounded array`);
+      }
+      requiredContradictionSearches = item.requiredContradictionSearches.map((rawRequirement, requirementIndex) => {
+        const requirement = record(rawRequirement, `proofObligations[${index}].requiredContradictionSearches[${requirementIndex}]`);
+        exact(requirement, CONTRADICTION_SEARCH_REQUIREMENT_KEYS, `proofObligations[${index}].requiredContradictionSearches[${requirementIndex}]`);
+        const requirementId = text(requirement.requirementId, `proofObligations[${index}].requiredContradictionSearches[${requirementIndex}].requirementId`, 256);
+        if (contradictionRequirementIds.has(requirementId)) throw new Error(`duplicate contradiction search requirement ${requirementId}`);
+        contradictionRequirementIds.add(requirementId);
+        return {
+          requirementId,
+          surfaceId: text(requirement.surfaceId, `proofObligations[${index}].requiredContradictionSearches[${requirementIndex}].surfaceId`, 256),
+          strategyId: text(requirement.strategyId, `proofObligations[${index}].requiredContradictionSearches[${requirementIndex}].strategyId`, 256),
+        };
+      });
+    }
     return {
       obligationId,
       claimId,
@@ -201,6 +230,7 @@ export function parseGoalContractV2Payload(input: unknown): GoalContractPayloadV
       freshnessRequirement: boundedRequirement(item.freshnessRequirement, `proofObligations[${index}].freshnessRequirement`),
       independenceRequirement: boundedRequirement(item.independenceRequirement, `proofObligations[${index}].independenceRequirement`),
       completenessRequirement: boundedRequirement(item.completenessRequirement, `proofObligations[${index}].completenessRequirement`),
+      ...(requiredContradictionSearches === undefined ? {} : { requiredContradictionSearches }),
     } satisfies GoalProofObligation;
   });
   const verificationPolicy = record(root.verificationPolicy, "verificationPolicy");
