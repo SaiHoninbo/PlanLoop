@@ -25,6 +25,49 @@ struct AuthorityBrokerSocketTests {
     }
 
     @Test
+    func oversizedFrameReturnsBoundedInvalidRequestEnvelope() throws {
+        let path = try makeSocketPath()
+        let socket = AuthorityBrokerSocket(path: path)
+        try socket.start { _ in Data("unexpected\n".utf8) }
+        defer {
+            socket.stop()
+            try? FileManager.default.removeItem(at: path.deletingLastPathComponent())
+        }
+
+        let oversizedFrame = Data(repeating: 0x61, count: AuthorityBrokerSocket.maximumFrameSize)
+        let response = try AuthorityBrokerUnixSocketTestClient.roundTrip(oversizedFrame, to: path)
+        #expect(response == Data(
+            "{\"brokerProtocolVersion\":1,\"requestId\":\"invalid-request\",\"result\":\"REJECTED\",\"errorCode\":\"INVALID_REQUEST\"}\n".utf8,
+        ))
+        #expect(response.count < 256)
+    }
+
+    @Test
+    func secureTransportUsesCallerOwnedFailureEnvelope() throws {
+        let path = try makeSocketPath()
+        let transport = SecureUnixRequestResponseTransport(path: path, maximumFrameSize: 8)
+        try transport.start(
+            handler: { _ in Data("unused-handler".utf8) },
+            failureResponse: { failure in
+                switch failure {
+                case .frameTooLarge: return Data("caller-frame-limit".utf8)
+                case .handlerUnavailable: return Data("caller-not-ready".utf8)
+                }
+            },
+        )
+        defer {
+            transport.stop()
+            try? FileManager.default.removeItem(at: path.deletingLastPathComponent())
+        }
+
+        let response = try AuthorityBrokerUnixSocketTestClient.roundTrip(
+            Data(repeating: 0x61, count: 8),
+            to: path,
+        )
+        #expect(response == Data("caller-frame-limit\n".utf8))
+    }
+
+    @Test
     func secondBrokerRefusesAnActiveSocket() throws {
         let path = try makeSocketPath()
         let first = AuthorityBrokerSocket(path: path)
@@ -78,19 +121,7 @@ struct AuthorityBrokerSocketTests {
     }
 
     private func send(_ value: String, to path: URL) throws -> Data {
-        let descriptor = try UnixSocketTestClient.connect(path: path)
-        defer { close(descriptor) }
-        let bytes = Array(value.utf8)
-        _ = bytes.withUnsafeBytes { write(descriptor, $0.baseAddress, $0.count) }
-        var result = Data()
-        var buffer = [UInt8](repeating: 0, count: 1024)
-        while true {
-            let count = read(descriptor, &buffer, buffer.count)
-            if count <= 0 { break }
-            result.append(contentsOf: buffer.prefix(count))
-            if result.last == 0x0A { break }
-        }
-        return result
+        try AuthorityBrokerUnixSocketTestClient.roundTrip(Data(value.utf8), to: path)
     }
 
     private func makeSocketPath() throws -> URL {
@@ -110,7 +141,7 @@ struct AuthorityBrokerSocketTests {
     }
 }
 
-private enum UnixSocketTestClient {
+enum AuthorityBrokerUnixSocketTestClient {
     static func connect(path: URL) throws -> Int32 {
         let descriptor = socket(AF_UNIX, SOCK_STREAM, 0)
         guard descriptor >= 0 else { throw POSIXError(.EIO) }
@@ -135,5 +166,31 @@ private enum UnixSocketTestClient {
             throw POSIXError(error)
         }
         return descriptor
+    }
+
+    static func roundTrip(_ payload: Data, to path: URL) throws -> Data {
+        let descriptor = try connect(path: path)
+        defer { close(descriptor) }
+        let bytes = Array(payload)
+        var offset = 0
+        while offset < bytes.count {
+            let count = bytes.withUnsafeBytes { buffer in
+                Darwin.write(descriptor, buffer.baseAddress!.advanced(by: offset), bytes.count - offset)
+            }
+            guard count > 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            offset += count
+        }
+
+        var result = Data()
+        var buffer = [UInt8](repeating: 0, count: 1_024)
+        while true {
+            let count = Darwin.read(descriptor, &buffer, buffer.count)
+            if count <= 0 { break }
+            result.append(contentsOf: buffer.prefix(count))
+            if result.last == 0x0A { break }
+        }
+        return result
     }
 }

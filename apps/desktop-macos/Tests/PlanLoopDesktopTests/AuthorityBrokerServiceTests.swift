@@ -6,6 +6,49 @@ import Testing
 @Suite
 struct AuthorityBrokerServiceTests {
     @Test
+    func malformedEncodedRequestReturnsBoundedInvalidRequestEnvelope() async throws {
+        let fetcher = RecordingAuthorityFetcher()
+        let socketPath = try temporarySocketPath()
+        let service = AuthorityBrokerService(snapshotFetcher: fetcher, socketPath: socketPath)
+        service.start(configuration: configuration(activeSessionId: "session-1"))
+        defer {
+            service.stop()
+            try? FileManager.default.removeItem(at: socketPath.deletingLastPathComponent())
+        }
+
+        let response = try await Task.detached {
+            try AuthorityBrokerUnixSocketTestClient.roundTrip(Data("not-json\n".utf8), to: socketPath)
+        }.value
+        let error = try JSONDecoder().decode(AuthorityBrokerErrorResponse.self, from: response)
+        #expect(error == AuthorityBrokerErrorResponse(requestId: "invalid-request", errorCode: .invalidRequest))
+        #expect(response.count < 256)
+        #expect(fetcher.inputs.isEmpty)
+    }
+
+    @Test
+    func stoppedAuthorityBrokerReturnsBoundedBrokerNotReady() async throws {
+        let fetcher = RecordingAuthorityFetcher()
+        let socketPath = try temporarySocketPath()
+        let service = AuthorityBrokerService(snapshotFetcher: fetcher, socketPath: socketPath)
+        service.start(configuration: configuration(activeSessionId: "session-1"))
+        service.stop()
+        defer { try? FileManager.default.removeItem(at: socketPath.deletingLastPathComponent()) }
+
+        let result = await service.handle(AuthorityBrokerRequest(
+            requestId: "request-after-stop",
+            runId: "run-1",
+            purpose: .planIdentityVerify,
+            expectedSessionId: "session-1",
+            expectedAuthorityRevision: nil,
+        ))
+        #expect(result == .rejected(AuthorityBrokerErrorResponse(
+            requestId: "request-after-stop",
+            errorCode: .brokerNotReady,
+        )))
+        #expect(fetcher.inputs.isEmpty)
+    }
+
+    @Test
     func expectedSessionIsAnAssertionAndCannotSelectAnotherSession() async throws {
         let fetcher = RecordingAuthorityFetcher()
         let socketPath = try temporarySocketPath()
