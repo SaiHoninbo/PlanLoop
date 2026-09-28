@@ -290,6 +290,46 @@ struct DesktopIdentityLifecycleServiceTests {
     }
 
     @Test
+    func readonlyCapabilityRenewalRetainsCurrentGrantWhileReplacementIsPending() async throws {
+        let cloud = MockLifecycleCloud()
+        cloud.readonlyCapabilityExpiryOffsets = [30, 300]
+        cloud.readonlyCapabilityTokenOverrides = ["initial-capability-token", "replacement-capability-token"]
+        cloud.readonlyCapabilityIssueDelaysNanoseconds = [2: 250_000_000]
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: try Self.boundTokenStore(),
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+            heartbeatIntervalNanoseconds: 10_000_000,
+        )
+        defer { service.stop() }
+
+        service.start(configuration: Self.configuration())
+        try await waitUntil {
+            service.snapshot.state == .active
+                && cloud.readonlyCapabilityIssueCount >= 1
+                && service.currentReadonlyCapabilityGrant()?.token == "initial-capability-token"
+        }
+        let initialGrant = try #require(service.currentReadonlyCapabilityGrant())
+
+        try await waitUntil {
+            cloud.readonlyCapabilityIssueCount >= 2
+                && cloud.readonlyCapabilityIssueCompletedCount == 1
+        }
+
+        let retainedWhilePending = try #require(service.currentReadonlyCapabilityGrant())
+        #expect(retainedWhilePending.capabilityId == initialGrant.capabilityId)
+        #expect(retainedWhilePending.token == initialGrant.token)
+        #expect(retainedWhilePending.expiresAt == initialGrant.expiresAt)
+        #expect(retainedWhilePending.expiresAt > Date())
+
+        try await waitUntil {
+            cloud.readonlyCapabilityIssueCompletedCount >= 2
+                && service.currentReadonlyCapabilityGrant()?.token == "replacement-capability-token"
+        }
+    }
+
+    @Test
     func delayedReadonlyCapabilityAcquisitionStartsOwnerSocketAfterBindingWasAccepted() async throws {
         let cloud = MockLifecycleCloud()
         cloud.readonlyCapabilityIssueFailures = [1, 2, 3]
@@ -2476,6 +2516,8 @@ private final class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseClo
     var readonlyCapabilityExpiryOffsets: [TimeInterval] = []
     var readonlyCapabilityTokenOverrides: [String] = []
     var readonlyCapabilityIssueFailures: Set<Int> = []
+    var readonlyCapabilityIssueDelaysNanoseconds: [Int: UInt64] = [:]
+    var readonlyCapabilityIssueCompletedCount = 0
     var engineeringWorkStatusReadback: EngineeringWorkStatusCloudReadback?
     var requireCompleteEngineeringWorkStatusObservation = false
     var lastEngineeringWorkStatusBranch: String?
@@ -2535,6 +2577,10 @@ private final class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseClo
         if readonlyCapabilityIssueFailures.contains(readonlyCapabilityIssueCount) {
             throw CloudDeviceClientError.invalidResponse
         }
+        if let delay = readonlyCapabilityIssueDelaysNanoseconds[readonlyCapabilityIssueCount] {
+            try await Task.sleep(nanoseconds: delay)
+        }
+        readonlyCapabilityIssueCompletedCount += 1
         lastReadonlyCapabilitySessionId = sessionId
         lastReadonlyCapabilityAccessToken = accessToken
         let issueIndex = readonlyCapabilityIssueCount - 1
