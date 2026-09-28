@@ -1993,8 +1993,22 @@ function createModeButton(
   return button;
 }
 
+const QUICK_ACTION_DISPLAY_LABEL_OVERRIDES: readonly [RegExp, string][] = [
+  [/^比對本地\s*repo/i, "比對 Repo"],
+  [/^以上面討論[，,]?\s*細/, "開發下一步"],
+  [/^簡易\s*客觀\s*收斂/, "客觀收斂"],
+  [/^深度\s*收斂/, "深度收斂"],
+];
+
+function displayLabelForQuickAction(label: string): string {
+  const normalized = label.normalize("NFKC").trim();
+  return QUICK_ACTION_DISPLAY_LABEL_OVERRIDES.find(([pattern]) => pattern.test(normalized))?.[1] ?? label;
+}
+
 function updateActionLabelElement(element: HTMLElement, action: QuickAction): void {
-  element.textContent = action.label;
+  const displayLabel = displayLabelForQuickAction(action.label);
+  element.textContent = displayLabel;
+  element.dataset.quickActionDisplayLabel = displayLabel;
   element.dataset.quickActionPrompt = action.prompt;
   element.title = action.label;
   element.setAttribute("aria-label", `${action.label}（插入到游標；沒有游標時加到內容最後）`);
@@ -2595,7 +2609,16 @@ export function createQuickActionUi(
       return;
     }
     const viewportWidth = document.documentElement.clientWidth;
-    const target = calculateResponsiveToolbarBounds(viewportWidth, root.getBoundingClientRect());
+    const composerRect = composerAnchor.getBoundingClientRect();
+    const composerFitsViewport = Number.isFinite(composerRect.left)
+      && Number.isFinite(composerRect.right)
+      && Number.isFinite(composerRect.width)
+      && composerRect.width > 0
+      && composerRect.left >= 0
+      && composerRect.right <= viewportWidth;
+    const target = composerFitsViewport
+      ? { left: composerRect.left, width: composerRect.width }
+      : calculateResponsiveToolbarBounds(viewportWidth, composerRect);
     if (!target) {
       resetToolbarGeometry();
       return;

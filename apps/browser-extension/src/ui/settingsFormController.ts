@@ -55,7 +55,13 @@ function createEditor(action: QuickAction, index: number, ownerDocument: Documen
   label.setAttribute("aria-label", "快速鈕名稱");
   const labelField = ownerDocument.createElement("label");
   labelField.className = "quick-action-editor-field";
-  labelField.append(Object.assign(ownerDocument.createElement("span"), { textContent: "快捷鈕名稱" }), label);
+  const labelHelp = ownerDocument.createElement("small");
+  labelHelp.textContent = "這是工具列上的短名稱，建議 8 個中文字內；完整指令請填在下方，名稱不會改變指令內容。";
+  labelField.append(
+    Object.assign(ownerDocument.createElement("span"), { textContent: "顯示名稱" }),
+    label,
+    labelHelp,
+  );
 
   const prompt = ownerDocument.createElement("textarea");
   prompt.rows = 3;
