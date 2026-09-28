@@ -90,6 +90,63 @@ struct DesktopIdentityLifecycleServiceTests {
     }
 
     @Test
+    func readonlyCapabilityRenewalAtomicallyReplacesNearExpiryGrant() async throws {
+        let cloud = MockLifecycleCloud()
+        cloud.readonlyCapabilityExpiryOffsets = [30, 300]
+        cloud.readonlyCapabilityTokenOverrides = ["initial-capability-token", "replacement-capability-token"]
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: try Self.boundTokenStore(),
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+            heartbeatIntervalNanoseconds: 10_000_000,
+        )
+        defer { service.stop() }
+
+        service.start(configuration: Self.configuration())
+        try await waitUntil {
+            service.snapshot.state == .active
+                && cloud.readonlyCapabilityIssueCount >= 2
+                && service.currentReadonlyCapabilityGrant()?.token == "replacement-capability-token"
+        }
+
+        let replacement = try #require(service.currentReadonlyCapabilityGrant())
+        #expect(replacement.sessionId == MockLifecycleCloud.session)
+        #expect(replacement.token == "replacement-capability-token")
+        #expect(replacement.expiresAt.timeIntervalSinceNow > 60)
+        let issueCountAfterReplacement = cloud.readonlyCapabilityIssueCount
+        try await Task.sleep(nanoseconds: 50_000_000)
+        #expect(cloud.readonlyCapabilityIssueCount == issueCountAfterReplacement)
+    }
+
+    @Test
+    func failedReadonlyCapabilityRenewalRetainsStillValidGrant() async throws {
+        let cloud = MockLifecycleCloud()
+        cloud.readonlyCapabilityExpiryOffsets = [30]
+        cloud.readonlyCapabilityTokenOverrides = ["still-valid-capability-token"]
+        cloud.readonlyCapabilityIssueFailures = [2]
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: try Self.boundTokenStore(),
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+            heartbeatIntervalNanoseconds: 10_000_000,
+        )
+        defer { service.stop() }
+
+        service.start(configuration: Self.configuration())
+        try await waitUntil {
+            service.snapshot.state == .active
+                && cloud.readonlyCapabilityIssueCount >= 2
+                && service.currentReadonlyCapabilityGrant()?.token == "still-valid-capability-token"
+        }
+
+        let retained = try #require(service.currentReadonlyCapabilityGrant())
+        #expect(retained.sessionId == MockLifecycleCloud.session)
+        #expect(retained.expiresAt > Date())
+    }
+
+    @Test
     func activeCloudResponseCreatesSessionBindsAuthorityAndStartsHeartbeat() async throws {
         let cloud = MockLifecycleCloud()
         let oauth = MockLifecycleOAuth()
@@ -2158,6 +2215,9 @@ private final class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseClo
     var readonlyCapabilityIssueCount = 0
     var lastReadonlyCapabilitySessionId: String?
     var lastReadonlyCapabilityAccessToken: String?
+    var readonlyCapabilityExpiryOffsets: [TimeInterval] = []
+    var readonlyCapabilityTokenOverrides: [String] = []
+    var readonlyCapabilityIssueFailures: Set<Int> = []
 
     static func discoveryEntry(
         repositoryId: String,
@@ -2204,14 +2264,24 @@ private final class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseClo
         ttlSeconds: Int?,
     ) async throws -> DesktopReadonlyCapabilityGrant {
         readonlyCapabilityIssueCount += 1
+        if readonlyCapabilityIssueFailures.contains(readonlyCapabilityIssueCount) {
+            throw CloudDeviceClientError.invalidResponse
+        }
         lastReadonlyCapabilitySessionId = sessionId
         lastReadonlyCapabilityAccessToken = accessToken
+        let issueIndex = readonlyCapabilityIssueCount - 1
+        let expiryOffset = readonlyCapabilityExpiryOffsets.indices.contains(issueIndex)
+            ? readonlyCapabilityExpiryOffsets[issueIndex]
+            : Double(ttlSeconds ?? 300)
+        let token = readonlyCapabilityTokenOverrides.indices.contains(issueIndex)
+            ? readonlyCapabilityTokenOverrides[issueIndex]
+            : "opaque.readonly-capability-token"
         return DesktopReadonlyCapabilityGrant(
-            capabilityId: "readonly-capability-1",
+            capabilityId: "readonly-capability-\(readonlyCapabilityIssueCount)",
             sessionId: sessionId,
-            token: "opaque.readonly-capability-token",
+            token: token,
             scope: .readonlyFilesystem,
-            expiresAt: Date().addingTimeInterval(Double(ttlSeconds ?? 300)),
+            expiresAt: Date().addingTimeInterval(expiryOffset),
         )
     }
 

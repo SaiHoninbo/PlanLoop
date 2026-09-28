@@ -452,6 +452,8 @@ enum DesktopRepositoryDiscoveryValidator {
 
 @MainActor
 final class DesktopIdentityLifecycleService: ObservableObject {
+    private static let readonlyCapabilityRenewalLeadTime: TimeInterval = 60
+
     @Published private(set) var snapshot = DesktopIdentityLifecycleSnapshot()
     @Published private(set) var isApprovingPendingEnrollment = false
 
@@ -1868,6 +1870,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
                     }
                     snapshot.lastHeartbeatAt = Date()
                     snapshot.message = "Cloud heartbeat 已確認 device binding"
+                    await refreshReadonlyCapabilityIfNeeded(authority: authority)
                     try await Task.sleep(nanoseconds: heartbeatIntervalNanoseconds)
                 } catch is CancellationError {
                     return
@@ -1905,11 +1908,16 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         accessToken: String,
         authority: DesktopIdentityAuthority,
     ) async {
-        activeReadonlyCapabilityGrant = nil
+        if activeReadonlyCapabilityGrant?.sessionId != authority.sessionId {
+            activeReadonlyCapabilityGrant = nil
+        }
         guard activeAuthority == authority,
               let issuer = activeCloud as? any DesktopReadonlyCapabilityIssuanceCloudAPI,
               let credential = activeCredential,
               credential.tokens.accessToken == accessToken else {
+            if (activeReadonlyCapabilityGrant?.expiresAt ?? Date.distantPast) <= Date() {
+                activeReadonlyCapabilityGrant = nil
+            }
             trace("readonlyCapability.unavailable", detail: "active authority, credential, or Cloud issuer missing")
             return
         }
@@ -1934,10 +1942,40 @@ final class DesktopIdentityLifecycleService: ObservableObject {
             activeReadonlyCapabilityGrant = grant
             trace("readonlyCapability.ready", detail: "session-bound; memory-only")
         } catch {
+            if (activeReadonlyCapabilityGrant?.expiresAt ?? Date.distantPast) <= Date() {
+                activeReadonlyCapabilityGrant = nil
+            }
             // Capability issuance is a sibling product plane. Cloud identity
             // remains active, while owner-capability callbacks stay closed.
             trace("readonlyCapability.unavailable", detail: "errorType=\(String(reflecting: type(of: error)))")
         }
+    }
+
+    /// Reacquires the existing short-lived readonly capability on the
+    /// established identity heartbeat. A still-valid grant remains in custody
+    /// until its fully validated replacement can be swapped in atomically.
+    private func refreshReadonlyCapabilityIfNeeded(authority: DesktopIdentityAuthority) async {
+        guard activeAuthority == authority else { return }
+        if let current = activeReadonlyCapabilityGrant,
+           current.sessionId != authority.sessionId {
+            activeReadonlyCapabilityGrant = nil
+        }
+        if let current = activeReadonlyCapabilityGrant,
+           current.expiresAt.timeIntervalSinceNow > Self.readonlyCapabilityRenewalLeadTime {
+            return
+        }
+        guard let credential = activeCredential,
+              credential.isReusable() else {
+            if (activeReadonlyCapabilityGrant?.expiresAt ?? Date.distantPast) <= Date() {
+                activeReadonlyCapabilityGrant = nil
+            }
+            trace("readonlyCapability.renewalUnavailable", detail: "active credential missing or expired")
+            return
+        }
+        await issueReadonlyCapabilityIfAvailable(
+            accessToken: credential.tokens.accessToken,
+            authority: authority,
+        )
     }
 
     private static func isBoundedOpaqueValue(_ value: String, maximumUTF8Length: Int) -> Bool {
