@@ -813,6 +813,7 @@ private enum CloudRequestOperation {
     case capabilityIssuance
     case materialAuthorizationRead
     case materialAuthorizationConsume
+    case writerLeaseAuthority
     case endpointRegistration
     case managedTransportBootstrap
     case desktopLeaseAcquire
@@ -837,6 +838,7 @@ private enum CloudRequestOperation {
         case .capabilityIssuance: return "capabilityIssuance"
         case .materialAuthorizationRead: return "materialAuthorizationRead"
         case .materialAuthorizationConsume: return "materialAuthorizationConsume"
+        case .writerLeaseAuthority: return "writerLeaseAuthority"
         case .endpointRegistration: return "endpointRegistration"
         case .managedTransportBootstrap: return "managedTransportBootstrap"
         case .desktopLeaseAcquire: return "desktopLeaseAcquire"
@@ -862,6 +864,7 @@ private enum CloudRequestOperation {
         case .capabilityIssuance: return "/v1/control-sessions/:sessionId/capabilities"
         case .materialAuthorizationRead: return "/v1/control-capabilities/material-authorizations/:approvalRef"
         case .materialAuthorizationConsume: return "/v1/control-capabilities/material-authorizations/:approvalRef/consume"
+        case .writerLeaseAuthority: return "/v1/writer-leases/authority"
         case .endpointRegistration: return "/v1/devices/:deviceId/endpoint"
         case .managedTransportBootstrap: return "/v1/devices/:deviceId/managed-transport/bootstrap"
         case .desktopLeaseAcquire: return "/v1/devices/:deviceId/desktop-lease"
@@ -895,7 +898,7 @@ private final class CloudNoRedirectSessionDelegate: NSObject, URLSessionTaskDele
     }
 }
 
-final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadonlyCapabilityIssuanceCloudAPI, DesktopMaterialAuthorizationCloudAPI, @unchecked Sendable {
+final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadonlyCapabilityIssuanceCloudAPI, DesktopMaterialAuthorizationCloudAPI, DesktopWriterLeaseAuthorityCloudAPI, @unchecked Sendable {
     private static let internalBetaRecoveryHeaderPath = "/private/tmp/planloop-g1-internal-beta-recovery/desktop-header"
     private static let desktopOAuthRedirectURI = "com.planloop.desktop://oauth/callback"
     private let baseURL: URL
@@ -1258,6 +1261,38 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
             redactingCredential: capability.token,
         )
         return try projectMaterialAuthorizationGrant(response, owner: owner, expectation: expectation)
+    }
+
+    func fetchWriterLeaseAuthority(
+        accessToken: String,
+        workspaceId: String,
+        repositoryBindingId: String,
+    ) async throws -> DesktopWriterLeaseCustodyReadback {
+        guard UUID(uuidString: workspaceId) != nil,
+              repositoryBindingId.range(of: "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$", options: .regularExpression) != nil,
+              isBoundedOpaqueValue(accessToken, maximumUTF8Length: 4_096) else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        guard var components = URLComponents(
+            url: baseURL.appendingPathComponent("v1/writer-leases/authority"),
+            resolvingAgainstBaseURL: false,
+        ) else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        components.queryItems = [
+            URLQueryItem(name: "workspaceId", value: workspaceId),
+            URLQueryItem(name: "repositoryBindingId", value: repositoryBindingId),
+        ]
+        guard let url = components.url else { throw CloudDeviceClientError.invalidResponse }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        return try await execute(
+            request,
+            operation: .writerLeaseAuthority,
+            redactingCredential: accessToken,
+        )
     }
 
     private func validateMaterialAuthorizationRequest(

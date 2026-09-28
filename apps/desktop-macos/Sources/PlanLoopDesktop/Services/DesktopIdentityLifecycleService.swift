@@ -589,6 +589,93 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         return readback
     }
 
+    /// Reads the existing Cloud custody projection through the OAuth credential
+    /// owner. The lease is returned only when it still matches a fresh Goal and
+    /// repository binding; this remains custody evidence and is not execution
+    /// admission or authority.
+    func fetchWriterLeaseCustodyReadback(
+        for ownerBinding: DesktopCompanionOwnerBinding,
+        now: Date? = nil,
+    ) async throws -> DesktopWriterLeaseCustodyReadback {
+        let initialValidationTime = now ?? Date()
+        guard let cloud = activeCloud as? any DesktopWriterLeaseAuthorityCloudAPI,
+              let credential = activeCredential,
+              let configuration = activeLifecycleConfiguration,
+              let authority = activeAuthority,
+              authority.organizationId == ownerBinding.organizationId,
+              authority.workspaceId == ownerBinding.workspaceId,
+              authority.sessionId == ownerBinding.sessionId,
+              authority.deviceId == ownerBinding.deviceId,
+              authority.authorityRevision == ownerBinding.authorityRevision,
+              configuration.workspaceId == ownerBinding.workspaceId,
+              initialValidationTime < ownerBinding.expiresAt else {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
+
+        let workStatus = try await fetchAuthoritativeEngineeringWorkStatus(
+            currentBranch: nil,
+            currentHead: nil,
+            currentStatusDigest: nil,
+        )
+        let statusValidationTime = now ?? Date()
+        let observationFormatter = ISO8601DateFormatter()
+        observationFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        guard workStatus.freshness == "FRESH",
+              let observedAt = observationFormatter.date(from: workStatus.observedAt),
+              observedAt <= statusValidationTime,
+              statusValidationTime.timeIntervalSince(observedAt) < 300,
+              workStatus.identity.organizationId == ownerBinding.organizationId,
+              workStatus.identity.workspaceId == ownerBinding.workspaceId,
+              workStatus.identity.sessionId == ownerBinding.sessionId,
+              workStatus.identity.deviceId == ownerBinding.deviceId,
+              workStatus.identity.authorityRevision == ownerBinding.authorityRevision,
+              workStatus.goal.goalId == ownerBinding.goalId,
+              workStatus.goal.goalVersionId == ownerBinding.goalVersionId,
+              workStatus.repository.repositoryId == ownerBinding.repositoryId,
+              workStatus.repository.repositoryBindingId == ownerBinding.goalRepoBindingId,
+              workStatus.repository.currentHead?.lowercased() == ownerBinding.expectedHead.lowercased(),
+              workStatus.writer.status == "ACTIVE",
+              workStatus.writer.writerAuthority == "ACTIVE",
+              workStatus.writer.leaseId == ownerBinding.writerLeaseId,
+              workStatus.writer.epoch == ownerBinding.writerEpoch,
+              workStatus.writer.fencingToken == ownerBinding.writerFencingToken else {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
+        guard activeAuthority == authority,
+              activeCredential?.tokens.accessToken == credential.tokens.accessToken,
+              activeLifecycleConfiguration?.workspaceId == ownerBinding.workspaceId else {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
+
+        let readback = try await cloud.fetchWriterLeaseAuthority(
+            accessToken: credential.tokens.accessToken,
+            workspaceId: ownerBinding.workspaceId,
+            repositoryBindingId: ownerBinding.goalRepoBindingId,
+        )
+        let readbackValidationTime = now ?? Date()
+        guard activeAuthority == authority,
+              activeCredential?.tokens.accessToken == credential.tokens.accessToken,
+              activeLifecycleConfiguration?.workspaceId == ownerBinding.workspaceId,
+              readbackValidationTime < ownerBinding.expiresAt,
+              readback.authorityScope == "CUSTODY_LEDGER_ONLY",
+              readback.repositoryBindingId == ownerBinding.goalRepoBindingId,
+              readback.resolutionStatus == .active,
+              readback.writerAuthority == .active,
+              let lease = readback.lease,
+              lease.repositoryBindingId == ownerBinding.goalRepoBindingId,
+              lease.leaseId == ownerBinding.writerLeaseId,
+              lease.epoch == ownerBinding.writerEpoch,
+              lease.fencingToken == ownerBinding.writerFencingToken,
+              lease.expectedHead.lowercased() == ownerBinding.expectedHead.lowercased(),
+              !lease.allowedRelativePaths.isEmpty,
+              lease.expiresAtDate > readbackValidationTime,
+              readback.currentEpoch == lease.epoch,
+              readback.currentFencingToken == lease.fencingToken else {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
+        return readback
+    }
+
     /// Builds V2 input only from a validated active Goal chain, its exact
     /// repository binding, and the freshly materialized local filesystem
     /// identity.  Any missing or mismatched component returns nil so the

@@ -105,6 +105,7 @@ final class DesktopStore: ObservableObject {
     private var managedEndpointIdentity: String?
     private var pendingCompanionOwnerBinding: DesktopCompanionOwnerBinding?
     private(set) var activeCompanionOwnerBinding: DesktopCompanionOwnerBinding?
+    private(set) var writerLeaseCustodyReadback: DesktopWriterLeaseCustodyReadback?
     private var ownerCapabilitySocketAdapter: OwnerCapabilitySocketAdapter?
 
     init(
@@ -929,6 +930,7 @@ final class DesktopStore: ObservableObject {
                     if self.activeCompanionOwnerBinding != binding {
                         self.stopOwnerCapabilitySocket()
                         self.activeCompanionOwnerBinding = nil
+                        self.writerLeaseCustodyReadback = nil
                     }
                     self.pendingCompanionOwnerBinding = binding
                     self.bindCompanionOwnerIfAvailable()
@@ -960,11 +962,13 @@ final class DesktopStore: ObservableObject {
         guard succeeded else {
             stopOwnerCapabilitySocket()
             activeCompanionOwnerBinding = nil
+            writerLeaseCustodyReadback = nil
             return
         }
         activeCompanionOwnerBinding = binding
         pendingCompanionOwnerBinding = nil
         startOwnerCapabilitySocketIfReady()
+        refreshWriterLeaseCustodyReadback(for: binding)
     }
 
     func companionProcessDidExit() {
@@ -974,7 +978,25 @@ final class DesktopStore: ObservableObject {
     private func clearOwnerCapabilityProductPath(clearPendingBinding: Bool) {
         stopOwnerCapabilitySocket()
         activeCompanionOwnerBinding = nil
+        writerLeaseCustodyReadback = nil
         if clearPendingBinding { pendingCompanionOwnerBinding = nil }
+    }
+
+    private func refreshWriterLeaseCustodyReadback(for binding: DesktopCompanionOwnerBinding) {
+        writerLeaseCustodyReadback = nil
+        Task { @MainActor [weak self] in
+            guard let self, self.activeCompanionOwnerBinding == binding else { return }
+            do {
+                let readback = try await self.identityLifecycleService.fetchWriterLeaseCustodyReadback(for: binding)
+                guard self.activeCompanionOwnerBinding == binding else { return }
+                self.writerLeaseCustodyReadback = readback
+            } catch {
+                // Custody readback is an independent sibling plane. A denied,
+                // stale, or missing lease never grants or blocks execution.
+                guard self.activeCompanionOwnerBinding == binding else { return }
+                self.writerLeaseCustodyReadback = nil
+            }
+        }
     }
 
     private func stopOwnerCapabilitySocket() {

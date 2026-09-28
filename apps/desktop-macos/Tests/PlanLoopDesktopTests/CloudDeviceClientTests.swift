@@ -517,6 +517,102 @@ struct CloudDeviceClientTests {
     }
 
     @Test
+    func writerLeaseAuthorityReadUsesExactRouteAndStrictCustodyProjection() async throws {
+        let accessToken = "DESKTOP_OWNER_BEARER_CANARY_0123456789"
+        TraceURLProtocol.reset(
+            statusCode: 200,
+            payload: try JSONSerialization.data(withJSONObject: Self.writerLeaseAuthorityObject()),
+        )
+        let collector = LockedTraceCollector()
+        let client = traceClient(collector: collector)
+        let workspaceId = "00000000-0000-0000-0000-000000000002"
+        let repositoryBindingId = "goal-repo-binding-1"
+
+        let readback = try await client.fetchWriterLeaseAuthority(
+            accessToken: accessToken,
+            workspaceId: workspaceId,
+            repositoryBindingId: repositoryBindingId,
+        )
+
+        #expect(readback.authorityScope == "CUSTODY_LEDGER_ONLY")
+        #expect(readback.resolutionStatus == .active)
+        #expect(readback.writerAuthority == .active)
+        #expect(readback.lease?.executionRunId == "execution-run-01")
+        #expect(readback.lease?.repositoryBindingId == repositoryBindingId)
+        #expect(readback.lease?.allowedRelativePaths == ["Sources/PlanLoopDesktop.swift"])
+
+        let request = try #require(TraceURLProtocol.lastRequest)
+        #expect(request.httpMethod == "GET")
+        #expect(request.url?.path == "/v1/writer-leases/authority")
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer \(accessToken)")
+        #expect(request.value(forHTTPHeaderField: "Cache-Control") == "no-store")
+        let url = try #require(request.url)
+        #expect(!url.absoluteString.contains(accessToken))
+        let queryItems = try #require(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems)
+        #expect(Set(queryItems.map(\.name)) == Set(["workspaceId", "repositoryBindingId"]))
+        let query = Dictionary(uniqueKeysWithValues: queryItems.map { ($0.name, $0.value ?? "") })
+        #expect(query["workspaceId"] == workspaceId)
+        #expect(query["repositoryBindingId"] == repositoryBindingId)
+        #expect(collector.events.map(\.detail).joined().contains(accessToken) == false)
+    }
+
+    @Test
+    func writerLeaseAuthorityRejectsUnknownFieldsAndRedactsBearerFromCloudErrors() async throws {
+        let token = String(repeating: "A", count: 40)
+        let client = traceClient(collector: LockedTraceCollector())
+
+        for includeUnknownLeaseField in [false, true] {
+            var payload = Self.writerLeaseAuthorityObject()
+            if includeUnknownLeaseField {
+                var lease = try #require(payload["lease"] as? [String: Any])
+                lease["bearerToken"] = token
+                payload["lease"] = lease
+            } else {
+                payload["unexpectedToken"] = token
+            }
+            TraceURLProtocol.reset(
+                statusCode: 200,
+                payload: try JSONSerialization.data(withJSONObject: payload),
+            )
+            do {
+                _ = try await client.fetchWriterLeaseAuthority(
+                    accessToken: token,
+                    workspaceId: "00000000-0000-0000-0000-000000000002",
+                    repositoryBindingId: "goal-repo-binding-1",
+                )
+                Issue.record("writer lease readback with an unknown field unexpectedly decoded")
+            } catch CloudDeviceClientError.invalidResponse {
+                #expect(TraceURLProtocol.requestCount == 1)
+            } catch {
+                Issue.record("writer lease unknown-field rejection returned an unexpected error")
+            }
+        }
+
+        let collector = LockedTraceCollector()
+        let tracedClient = traceClient(collector: collector)
+        TraceURLProtocol.reset(
+            statusCode: 403,
+            payload: try JSONSerialization.data(withJSONObject: ["error": token]),
+        )
+        do {
+            _ = try await tracedClient.fetchWriterLeaseAuthority(
+                accessToken: token,
+                workspaceId: "00000000-0000-0000-0000-000000000002",
+                repositoryBindingId: "goal-repo-binding-1",
+            )
+            Issue.record("forbidden writer lease readback unexpectedly succeeded")
+        } catch let error as CloudDeviceClientError {
+            guard case .rejectedWithCode(let status, let code) = error else {
+                Issue.record("writer lease HTTP rejection returned an unexpected Cloud error")
+                return
+            }
+            #expect(status == 403)
+            #expect(code == "CLOUD_REJECTED")
+        }
+        #expect(collector.events.map(\.detail).joined().contains(token) == false)
+    }
+
+    @Test
     func materialAuthorizationReadMapsExactRouteQueryAndCloudProjection() async throws {
         let token = "ReadonlyCapabilityToken_0123456789"
         let targetDigest = String(repeating: "b", count: 64)
@@ -1238,6 +1334,50 @@ struct CloudDeviceClientTests {
             "revokedBy": status == "REVOKED" ? (revokedBy ?? "security-operator") : NSNull() as Any,
             "revocationReason": status == "REVOKED" ? (revocationReason ?? "SECURITY_RESPONSE") : NSNull() as Any,
         ], options: [.sortedKeys])
+    }
+
+    private static func writerLeaseAuthorityObject(
+        leaseId: String = "writer-lease-01",
+    ) -> [String: Any] {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let now = Date()
+        let lease: [String: Any] = [
+            "contractVersion": 1,
+            "messageType": "writer.lease",
+            "leaseId": leaseId,
+            "ownerId": "owner-01",
+            "repositoryBindingId": "goal-repo-binding-1",
+            "executionRunId": "execution-run-01",
+            "scopeDigest": String(repeating: "a", count: 64),
+            "expectedHead": String(repeating: "b", count: 40),
+            "allowedRelativePaths": ["Sources/PlanLoopDesktop.swift"],
+            "issuedAt": formatter.string(from: now.addingTimeInterval(-60)),
+            "expiresAt": formatter.string(from: now.addingTimeInterval(600)),
+            "renewBy": formatter.string(from: now.addingTimeInterval(300)),
+            "epoch": 1,
+            "fencingToken": 1,
+        ]
+        return [
+            "contractVersion": 1,
+            "messageType": "writer.lease.custody.readback",
+            "repositoryBindingId": "goal-repo-binding-1",
+            "resolutionStatus": "ACTIVE",
+            "lease": lease,
+            "writerAuthority": "ACTIVE",
+            "authorityScope": "CUSTODY_LEDGER_ONLY",
+            "reason": "LEASE_ACTIVE",
+            "currentEpoch": 1,
+            "currentFencingToken": 1,
+            "renewalAfterRenewByObserved": false,
+            "predecessor": [
+                "completion": "NOT_CLAIMED",
+                "pmPass": "NOT_CLAIMED",
+                "disposition": "INTERRUPTED_ORPHANED",
+            ],
+            "nextGoalAdmission": "HOLD",
+            "recovery": NSNull(),
+        ]
     }
 
     private static func materialAuthorizationTimestamp(offset: TimeInterval) -> String {

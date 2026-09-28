@@ -90,6 +90,81 @@ struct DesktopIdentityLifecycleServiceTests {
     }
 
     @Test
+    func writerLeaseCustodyReadbackUsesDesktopCredentialAndFailsClosedOnDriftOrExpiry() async throws {
+        let cloud = MockLifecycleCloud()
+        let configuration = Self.configuration()
+        let tokenStore = BoundMemoryOAuthTokenStore()
+        let tokens = OAuthTokens(
+            accessToken: "stored-owner-access-token",
+            tokenType: "Bearer",
+            expiresIn: 3_600,
+            refreshToken: "stored-owner-refresh-token",
+        )
+        tokenStore.boundValue = try StoredOAuthCredential(
+            tokens: tokens,
+            savedAt: Date(),
+            providerBindingId: "provider-binding-01",
+            normalizedIssuer: "https://idp.example",
+            canonicalAudience: "https://api.planloop.example",
+            clientId: "desktop-client",
+            redirectURI: "com.planloop.desktop://oauth/callback",
+            organizationId: configuration.organizationId,
+        )
+
+        let identityService = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: tokenStore,
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+            heartbeatIntervalNanoseconds: 30_000_000_000,
+        )
+        identityService.start(configuration: configuration)
+        defer { identityService.stop() }
+        try await waitUntil { identityService.snapshot.state == .active }
+
+        let authority = try #require(identityService.currentAuthority)
+        let now = Date()
+        let workStatus = makeEngineeringWorkStatusReadback(authority: authority, now: now)
+        let ownerBinding = try #require(DesktopCompanionOwnerBinding(
+            authority: authority,
+            readback: workStatus,
+            now: now,
+        ))
+        cloud.engineeringWorkStatusReadback = workStatus
+        cloud.writerLeaseCustodyReadback = try makeWriterLeaseReadback(for: ownerBinding)
+
+        let readback = try await identityService.fetchWriterLeaseCustodyReadback(for: ownerBinding)
+        #expect(cloud.writerLeaseReadbackAccessToken == tokens.accessToken)
+        #expect(cloud.writerLeaseReadbackWorkspaceId == ownerBinding.workspaceId)
+        #expect(cloud.writerLeaseReadbackRepositoryBindingId == ownerBinding.goalRepoBindingId)
+        #expect(readback.authorityScope == "CUSTODY_LEDGER_ONLY")
+        #expect(readback.lease?.executionRunId == "execution-run-01")
+
+        cloud.writerLeaseCustodyReadback = try makeWriterLeaseReadback(
+            for: ownerBinding,
+            leaseId: "different-writer-lease",
+        )
+        do {
+            _ = try await identityService.fetchWriterLeaseCustodyReadback(for: ownerBinding)
+            Issue.record("a readback for a different lease unexpectedly passed owner binding checks")
+        } catch DesktopIdentityLifecycleError.authoritativeReadbackUnavailable {
+            #expect(cloud.writerLeaseReadbackRequestCount == 2)
+        } catch {
+            Issue.record("lease mismatch returned an unexpected error")
+        }
+
+        cloud.writerLeaseCustodyReadback = try makeWriterLeaseReadback(for: ownerBinding, expiresAfter: -5)
+        do {
+            _ = try await identityService.fetchWriterLeaseCustodyReadback(for: ownerBinding)
+            Issue.record("an expired active custody record unexpectedly passed owner binding checks")
+        } catch DesktopIdentityLifecycleError.authoritativeReadbackUnavailable {
+            #expect(cloud.writerLeaseReadbackRequestCount == 3)
+        } catch {
+            Issue.record("expired lease returned an unexpected error")
+        }
+    }
+
+    @Test
     func readonlyCapabilityRenewalAtomicallyReplacesNearExpiryGrant() async throws {
         let cloud = MockLifecycleCloud()
         cloud.readonlyCapabilityExpiryOffsets = [30, 300]
@@ -2103,11 +2178,22 @@ struct DesktopIdentityLifecycleServiceTests {
         authority: DesktopIdentityAuthority,
         now: Date = Date(),
     ) throws -> DesktopCompanionOwnerBinding {
+        try #require(DesktopCompanionOwnerBinding(
+            authority: authority,
+            readback: makeEngineeringWorkStatusReadback(authority: authority, now: now),
+            now: now,
+        ))
+    }
+
+    private func makeEngineeringWorkStatusReadback(
+        authority: DesktopIdentityAuthority,
+        now: Date,
+    ) -> EngineeringWorkStatusCloudReadback {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         let digest = String(repeating: "a", count: 64)
         let head = String(repeating: "b", count: 40)
-        let readback = EngineeringWorkStatusCloudReadback(
+        return EngineeringWorkStatusCloudReadback(
             contractVersion: 1,
             authority: "CLOUD_AUTHORITATIVE",
             source: "CLOUD_CONTROL_PLANE",
@@ -2174,7 +2260,56 @@ struct DesktopIdentityLifecycleServiceTests {
             automaticContinuation: false,
             contentDigest: digest,
         )
-        return try #require(DesktopCompanionOwnerBinding(authority: authority, readback: readback, now: now))
+    }
+
+    private func makeWriterLeaseReadback(
+        for ownerBinding: DesktopCompanionOwnerBinding,
+        leaseId: String? = nil,
+        expiresAfter: TimeInterval = 600,
+    ) throws -> DesktopWriterLeaseCustodyReadback {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let now = Date()
+        let lease: [String: Any] = [
+            "contractVersion": 1,
+            "messageType": "writer.lease",
+            "leaseId": leaseId ?? ownerBinding.writerLeaseId,
+            "ownerId": "owner-01",
+            "repositoryBindingId": ownerBinding.goalRepoBindingId,
+            "executionRunId": "execution-run-01",
+            "scopeDigest": String(repeating: "a", count: 64),
+            "expectedHead": ownerBinding.expectedHead,
+            "allowedRelativePaths": ["Sources/PlanLoopDesktop.swift"],
+            "issuedAt": formatter.string(from: now.addingTimeInterval(-60)),
+            "expiresAt": formatter.string(from: now.addingTimeInterval(expiresAfter)),
+            "renewBy": formatter.string(from: now.addingTimeInterval(min(300, expiresAfter - 1))),
+            "epoch": ownerBinding.writerEpoch,
+            "fencingToken": ownerBinding.writerFencingToken,
+        ]
+        let object: [String: Any] = [
+            "contractVersion": 1,
+            "messageType": "writer.lease.custody.readback",
+            "repositoryBindingId": ownerBinding.goalRepoBindingId,
+            "resolutionStatus": "ACTIVE",
+            "lease": lease,
+            "writerAuthority": "ACTIVE",
+            "authorityScope": "CUSTODY_LEDGER_ONLY",
+            "reason": "LEASE_ACTIVE",
+            "currentEpoch": ownerBinding.writerEpoch,
+            "currentFencingToken": ownerBinding.writerFencingToken,
+            "renewalAfterRenewByObserved": false,
+            "predecessor": [
+                "completion": "NOT_CLAIMED",
+                "pmPass": "NOT_CLAIMED",
+                "disposition": "INTERRUPTED_ORPHANED",
+            ],
+            "nextGoalAdmission": "HOLD",
+            "recovery": NSNull(),
+        ]
+        return try JSONDecoder().decode(
+            DesktopWriterLeaseCustodyReadback.self,
+            from: JSONSerialization.data(withJSONObject: object),
+        )
     }
 
     private func temporaryRepositoryDirectory() throws -> URL {
@@ -2212,7 +2347,7 @@ private final class UnusedOwnerCapabilityAuthorityFetcher: AuthoritySnapshotFetc
     }
 }
 
-private final class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI, DesktopRepoDiscoveryCloudAPI, DesktopRepositoryBindingCloudAPI, DesktopGenesisAdmissionCloudAPI, DesktopFreshSessionWorkContextDiscoveryCloudAPI, DesktopReadonlyCapabilityIssuanceCloudAPI, DesktopMaterialAuthorizationCloudAPI, @unchecked Sendable {
+private final class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI, DesktopRepoDiscoveryCloudAPI, DesktopRepositoryBindingCloudAPI, DesktopGenesisAdmissionCloudAPI, DesktopFreshSessionWorkContextDiscoveryCloudAPI, DesktopReadonlyCapabilityIssuanceCloudAPI, DesktopMaterialAuthorizationCloudAPI, DesktopAuthoritativeEngineeringWorkStatusCloudAPI, DesktopWriterLeaseAuthorityCloudAPI, @unchecked Sendable {
     struct DeclarationCall: Equatable {
         let repositoryId: String?
         let canonicalAlias: String
@@ -2273,6 +2408,12 @@ private final class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseClo
     var readonlyCapabilityExpiryOffsets: [TimeInterval] = []
     var readonlyCapabilityTokenOverrides: [String] = []
     var readonlyCapabilityIssueFailures: Set<Int> = []
+    var engineeringWorkStatusReadback: EngineeringWorkStatusCloudReadback?
+    var writerLeaseCustodyReadback: DesktopWriterLeaseCustodyReadback?
+    var writerLeaseReadbackRequestCount = 0
+    var writerLeaseReadbackAccessToken: String?
+    var writerLeaseReadbackWorkspaceId: String?
+    var writerLeaseReadbackRepositoryBindingId: String?
 
     static func discoveryEntry(
         repositoryId: String,
@@ -2338,6 +2479,39 @@ private final class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseClo
             scope: .readonlyFilesystem,
             expiresAt: Date().addingTimeInterval(expiryOffset),
         )
+    }
+
+    func fetchEngineeringWorkStatus(
+        accessToken: String,
+        organizationId: String,
+        workspaceId: String,
+        sessionId: String,
+        intentId: String,
+        deviceId: String,
+        currentBranch: String?,
+        currentHead: String?,
+        currentStatusDigest: String?,
+        v2Context: EngineeringWorkStatusV2Context?,
+    ) async throws -> EngineeringWorkStatusCloudReadback {
+        guard let engineeringWorkStatusReadback else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        return engineeringWorkStatusReadback
+    }
+
+    func fetchWriterLeaseAuthority(
+        accessToken: String,
+        workspaceId: String,
+        repositoryBindingId: String,
+    ) async throws -> DesktopWriterLeaseCustodyReadback {
+        writerLeaseReadbackRequestCount += 1
+        writerLeaseReadbackAccessToken = accessToken
+        writerLeaseReadbackWorkspaceId = workspaceId
+        writerLeaseReadbackRepositoryBindingId = repositoryBindingId
+        guard let writerLeaseCustodyReadback else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        return writerLeaseCustodyReadback
     }
 
     func read(
