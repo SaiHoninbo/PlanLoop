@@ -440,15 +440,23 @@ struct CloudDeviceClientTests {
                 projectRef: "project-ref",
             )
         }
+        await expectRejected {
+            _ = try await client.issueReadonlyCapability(
+                accessToken: "access-token",
+                sessionId: "00000000-0000-0000-0000-000000000007",
+                ttlSeconds: 300,
+            )
+        }
 
         let trace = collector.rejectionDetails.joined(separator: "\n")
-        #expect(collector.rejectionDetails.count == 5)
+        #expect(collector.rejectionDetails.count == 6)
         #expect(collector.rejectionDetails.allSatisfy { $0.contains("status=403") })
         #expect(trace.contains("operation=enrollmentChallenge"))
         #expect(trace.contains("operation=enrollmentSubmission"))
         #expect(trace.contains("operation=enrollmentStatus"))
         #expect(trace.contains("operation=enrollmentApproval"))
         #expect(trace.contains("operation=controlSession"))
+        #expect(trace.contains("operation=capabilityIssuance"))
         for forbidden in [
             "Authorization",
             "access-token",
@@ -458,11 +466,191 @@ struct CloudDeviceClientTests {
             "00000000-0000-0000-0000-000000000004",
             "00000000-0000-0000-0000-000000000005",
             "00000000-0000-0000-0000-000000000006",
+            "00000000-0000-0000-0000-000000000007",
             "nonce-12345678",
             "sync-public-key",
             "sync-signature",
         ] {
             #expect(!trace.contains(forbidden))
+        }
+    }
+
+    @Test
+    func issueReadonlyCapabilityUsesExistingSessionRouteAndValidatesCloudGrant() async throws {
+        let sessionId = "00000000-0000-0000-0000-000000000007"
+        let token = String(repeating: "opaque-token_", count: 5)
+        let formatter = ISO8601DateFormatter()
+        let expiresAt = formatter.string(from: Date(timeIntervalSinceNow: 120))
+        let payload = try JSONSerialization.data(withJSONObject: [
+            "capabilityId": "00000000-0000-0000-0000-000000000008",
+            "token": token,
+            "scope": ["readonly_filesystem"],
+            "expiresAt": expiresAt,
+        ])
+        TraceURLProtocol.reset(statusCode: 200, payload: payload)
+        let collector = LockedTraceCollector()
+        let client = traceClient(collector: collector)
+
+        let grant = try await client.issueReadonlyCapability(
+            accessToken: "human-access-token",
+            sessionId: sessionId,
+            ttlSeconds: 120,
+        )
+
+        #expect(grant.capabilityId == "00000000-0000-0000-0000-000000000008")
+        #expect(grant.sessionId == sessionId)
+        #expect(grant.token == token)
+        #expect(grant.scope == .readonlyFilesystem)
+        #expect(grant.expiresAt > Date())
+
+        let request = try #require(TraceURLProtocol.lastRequest)
+        #expect(request.url?.path == "/v1/control-sessions/\(sessionId)/capabilities")
+        #expect(request.httpMethod == "POST")
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer human-access-token")
+        #expect(request.value(forHTTPHeaderField: "Cache-Control") == "no-store")
+        let requestBody = try #require(TraceURLProtocol.lastRequestBody)
+        let body = try #require(JSONSerialization.jsonObject(with: requestBody) as? [String: Int])
+        #expect(body == ["ttlSeconds": 120])
+        let trace = collector.events.map(\.detail).joined(separator: "\n")
+        #expect(!trace.contains("human-access-token"))
+        #expect(!trace.contains(token))
+    }
+
+    @Test
+    func issueReadonlyCapabilityOmitsDefaultTtlAndRejectsInvalidLocalBindings() async throws {
+        let sessionId = "00000000-0000-0000-0000-000000000007"
+        let token = String(repeating: "opaque-token-", count: 5)
+        let formatter = ISO8601DateFormatter()
+        let expiresAt = formatter.string(from: Date(timeIntervalSinceNow: 300))
+        let payload = try JSONSerialization.data(withJSONObject: [
+            "capabilityId": "00000000-0000-0000-0000-000000000008",
+            "token": token,
+            "scope": ["readonly_filesystem"],
+            "expiresAt": expiresAt,
+        ])
+        TraceURLProtocol.reset(statusCode: 200, payload: payload)
+        let client = traceClient(collector: LockedTraceCollector())
+
+        _ = try await client.issueReadonlyCapability(
+            accessToken: "human-access-token",
+            sessionId: sessionId,
+            ttlSeconds: nil,
+        )
+        let requestBody = try #require(TraceURLProtocol.lastRequestBody)
+        let body = try #require(JSONSerialization.jsonObject(with: requestBody) as? [String: Int])
+        #expect(body.isEmpty)
+
+        TraceURLProtocol.reset(statusCode: 200, payload: payload)
+        await expectInvalidResponse {
+            _ = try await client.issueReadonlyCapability(
+                accessToken: "human-access-token",
+                sessionId: "../../not-a-session",
+                ttlSeconds: 300,
+            )
+        }
+        await expectInvalidResponse {
+            _ = try await client.issueReadonlyCapability(
+                accessToken: "human-access-token",
+                sessionId: sessionId,
+                ttlSeconds: 0,
+            )
+        }
+        await expectInvalidResponse {
+            _ = try await client.issueReadonlyCapability(
+                accessToken: "human-access-token",
+                sessionId: sessionId,
+                ttlSeconds: 901,
+            )
+        }
+        await expectInvalidResponse {
+            _ = try await client.issueReadonlyCapability(
+                accessToken: "   ",
+                sessionId: sessionId,
+                ttlSeconds: 300,
+            )
+        }
+        #expect(TraceURLProtocol.requestCount == 0)
+    }
+
+    @Test
+    func issueReadonlyCapabilityRejectsMalformedOrOutOfBoundsCloudGrants() async throws {
+        let sessionId = "00000000-0000-0000-0000-000000000007"
+        let token = String(repeating: "opaque-token-", count: 5)
+        let formatter = ISO8601DateFormatter()
+        let invalidResponses: [[String: Any]] = [
+            [
+                "capabilityId": "00000000-0000-0000-0000-000000000008",
+                "token": token,
+                "scope": ["readonly_filesystem"],
+                "expiresAt": formatter.string(from: Date(timeIntervalSinceNow: -1)),
+            ],
+            [
+                "capabilityId": "00000000-0000-0000-0000-000000000008",
+                "token": token,
+                "scope": ["readonly_filesystem", "writer"],
+                "expiresAt": formatter.string(from: Date(timeIntervalSinceNow: 120)),
+            ],
+            [
+                "capabilityId": "00000000-0000-0000-0000-000000000008",
+                "token": "",
+                "scope": ["readonly_filesystem"],
+                "expiresAt": formatter.string(from: Date(timeIntervalSinceNow: 120)),
+            ],
+            [
+                "capabilityId": "00000000-0000-0000-0000-000000000008",
+                "token": "token with whitespace",
+                "scope": ["readonly_filesystem"],
+                "expiresAt": formatter.string(from: Date(timeIntervalSinceNow: 120)),
+            ],
+            [
+                "capabilityId": "00000000-0000-0000-0000-000000000008",
+                "token": "token\nwith-control",
+                "scope": ["readonly_filesystem"],
+                "expiresAt": formatter.string(from: Date(timeIntervalSinceNow: 120)),
+            ],
+            [
+                "capabilityId": "00000000-0000-0000-0000-000000000008",
+                "token": String(repeating: "x", count: 4_097),
+                "scope": ["readonly_filesystem"],
+                "expiresAt": formatter.string(from: Date(timeIntervalSinceNow: 120)),
+            ],
+            [
+                "capabilityId": "",
+                "token": token,
+                "scope": ["readonly_filesystem"],
+                "expiresAt": formatter.string(from: Date(timeIntervalSinceNow: 120)),
+            ],
+            [
+                "capabilityId": "invalid\nidentifier",
+                "token": token,
+                "scope": ["readonly_filesystem"],
+                "expiresAt": formatter.string(from: Date(timeIntervalSinceNow: 120)),
+            ],
+            [
+                "capabilityId": String(repeating: "i", count: 257),
+                "token": token,
+                "scope": ["readonly_filesystem"],
+                "expiresAt": formatter.string(from: Date(timeIntervalSinceNow: 120)),
+            ],
+            [
+                "capabilityId": "00000000-0000-0000-0000-000000000008",
+                "token": token,
+                "scope": ["readonly_filesystem"],
+                "expiresAt": formatter.string(from: Date(timeIntervalSinceNow: 400)),
+            ],
+        ]
+        let client = traceClient(collector: LockedTraceCollector())
+
+        for response in invalidResponses {
+            TraceURLProtocol.reset(statusCode: 200, payload: try JSONSerialization.data(withJSONObject: response))
+            await expectInvalidResponse {
+                _ = try await client.issueReadonlyCapability(
+                    accessToken: "human-access-token",
+                    sessionId: sessionId,
+                    ttlSeconds: 300,
+                )
+            }
+            #expect(TraceURLProtocol.requestCount == 1)
         }
     }
 
@@ -1301,6 +1489,7 @@ private final class TraceURLProtocol: URLProtocol {
     nonisolated(unsafe) private static var storedPayload = Data("{\"error\":\"MEMBERSHIP_NOT_AUTHORIZED\"}".utf8)
     nonisolated(unsafe) private static var storedRequestCount = 0
     nonisolated(unsafe) private static var storedLastRequest: URLRequest?
+    nonisolated(unsafe) private static var storedLastRequestBody: Data?
 
     static var requestCount: Int {
         lock.lock()
@@ -1314,13 +1503,35 @@ private final class TraceURLProtocol: URLProtocol {
         return storedLastRequest
     }
 
+    static var lastRequestBody: Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        return storedLastRequestBody
+    }
+
     static func reset(statusCode: Int, payload: Data) {
         lock.lock()
         storedStatusCode = statusCode
         storedPayload = payload
         storedRequestCount = 0
         storedLastRequest = nil
+        storedLastRequestBody = nil
         lock.unlock()
+    }
+
+    private static func bodyData(for request: URLRequest) -> Data? {
+        if let body = request.httpBody { return body }
+        guard let stream = request.httpBodyStream else { return nil }
+        stream.open()
+        defer { stream.close() }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 1_024)
+        while true {
+            let count = stream.read(&buffer, maxLength: buffer.count)
+            if count < 0 { return nil }
+            if count == 0 { return data }
+            data.append(buffer, count: count)
+        }
     }
 
     override class func canInit(with request: URLRequest) -> Bool { true }
@@ -1330,6 +1541,7 @@ private final class TraceURLProtocol: URLProtocol {
         Self.lock.lock()
         Self.storedRequestCount += 1
         Self.storedLastRequest = request
+        Self.storedLastRequestBody = Self.bodyData(for: request)
         let statusCode = Self.storedStatusCode
         let payload = Self.storedPayload
         Self.lock.unlock()

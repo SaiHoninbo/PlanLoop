@@ -810,6 +810,7 @@ private enum CloudRequestOperation {
     case enrollmentStatus
     case enrollmentApproval
     case controlSession
+    case capabilityIssuance
     case endpointRegistration
     case managedTransportBootstrap
     case desktopLeaseAcquire
@@ -831,6 +832,7 @@ private enum CloudRequestOperation {
         case .enrollmentStatus: return "enrollmentStatus"
         case .enrollmentApproval: return "enrollmentApproval"
         case .controlSession: return "controlSession"
+        case .capabilityIssuance: return "capabilityIssuance"
         case .endpointRegistration: return "endpointRegistration"
         case .managedTransportBootstrap: return "managedTransportBootstrap"
         case .desktopLeaseAcquire: return "desktopLeaseAcquire"
@@ -853,6 +855,7 @@ private enum CloudRequestOperation {
         case .enrollmentSubmission: return "/v1/devices/enrollment"
         case .enrollmentStatus, .enrollmentApproval: return "/v1/devices/enrollment-requests/:requestId"
         case .controlSession: return "/v1/control-sessions"
+        case .capabilityIssuance: return "/v1/control-sessions/:sessionId/capabilities"
         case .endpointRegistration: return "/v1/devices/:deviceId/endpoint"
         case .managedTransportBootstrap: return "/v1/devices/:deviceId/managed-transport/bootstrap"
         case .desktopLeaseAcquire: return "/v1/devices/:deviceId/desktop-lease"
@@ -886,7 +889,7 @@ private final class CloudNoRedirectSessionDelegate: NSObject, URLSessionTaskDele
     }
 }
 
-final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, @unchecked Sendable {
+final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadonlyCapabilityIssuanceCloudAPI, @unchecked Sendable {
     private static let internalBetaRecoveryHeaderPath = "/private/tmp/planloop-g1-internal-beta-recovery/desktop-header"
     private static let desktopOAuthRedirectURI = "com.planloop.desktop://oauth/callback"
     private let baseURL: URL
@@ -1146,6 +1149,57 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, @unchecked Se
             projectRef: projectRef,
         ))
         return try await execute(request, operation: .controlSession)
+    }
+
+    /// Issues the existing Cloud-owned readonly capability for one validated
+    /// control-session ID. The returned token remains an in-memory Desktop
+    /// value and is never included in trace metadata.
+    func issueReadonlyCapability(
+        accessToken: String,
+        sessionId: String,
+        ttlSeconds: Int? = nil,
+    ) async throws -> DesktopReadonlyCapabilityGrant {
+        guard !accessToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              UUID(uuidString: sessionId) != nil,
+              ttlSeconds.map({ (1...900).contains($0) }) ?? true else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+
+        var request = bearerRequest(
+            path: "v1/control-sessions/\(sessionId)/capabilities",
+            accessToken: accessToken,
+        )
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        var body: [String: Int] = [:]
+        if let ttlSeconds {
+            body["ttlSeconds"] = ttlSeconds
+        }
+        request.httpBody = try JSONEncoder().encode(body)
+
+        let response: ReadonlyCapabilityIssueResponse = try await execute(
+            request,
+            operation: .capabilityIssuance,
+        )
+        let now = Date()
+        let expectedLifetime = Double(ttlSeconds ?? 300)
+        guard let expiresAt = parseISO8601(response.expiresAt),
+              expiresAt > now,
+              expiresAt.timeIntervalSince(now) <= expectedLifetime + 60,
+              isBoundedOpaqueValue(response.capabilityId, maximumUTF8Length: 256),
+              isBoundedOpaqueValue(response.token, maximumUTF8Length: 4_096),
+              response.scope == [DesktopCapabilityScope.readonlyFilesystem.rawValue] else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+
+        return DesktopReadonlyCapabilityGrant(
+            capabilityId: response.capabilityId,
+            sessionId: sessionId,
+            token: response.token,
+            scope: .readonlyFilesystem,
+            expiresAt: expiresAt,
+        )
     }
 
     func registerEndpoint(
@@ -2214,6 +2268,14 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, @unchecked Se
         return formatter.date(from: value)
     }
 
+    private func isBoundedOpaqueValue(_ value: String, maximumUTF8Length: Int) -> Bool {
+        guard !value.isEmpty, value.utf8.count <= maximumUTF8Length else { return false }
+        return value.unicodeScalars.allSatisfy { scalar in
+            !CharacterSet.whitespacesAndNewlines.contains(scalar) &&
+                !CharacterSet.controlCharacters.contains(scalar)
+        }
+    }
+
     private func providerGoalBindingAttestationCanonicalBytes(
         _ request: ProviderGoalBindingAttestationRequestBody,
     ) -> Data {
@@ -2402,6 +2464,13 @@ private struct ControlSessionBody: Encodable {
     let deviceId: String
     let workspaceId: String
     let projectRef: String
+}
+
+private struct ReadonlyCapabilityIssueResponse: Decodable {
+    let capabilityId: String
+    let token: String
+    let scope: [String]
+    let expiresAt: String
 }
 
 private struct EndpointRegistrationBody: Encodable {
