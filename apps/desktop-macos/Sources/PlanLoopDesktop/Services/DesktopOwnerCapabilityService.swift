@@ -1,6 +1,7 @@
 import Foundation
 
 struct DesktopMaterialAuthorizationOwnerContext: Equatable, Sendable {
+    let organizationId: String
     let workspaceId: String
     let sessionId: String
     let deviceId: String
@@ -29,7 +30,7 @@ struct DesktopMaterialAuthorizationExpectation: Equatable, Sendable {
 }
 
 /// Dependency seam for the existing Cloud material-authorization read and
-/// consume routes. This commit deliberately does not provide an HTTP adapter.
+/// consume routes.
 protocol DesktopMaterialAuthorizationCloudAPI: Sendable {
     /// The exact in-memory capability grant validated by the owner service.
     /// Implementations may use its token for Cloud authorization but must not
@@ -180,6 +181,7 @@ final class DesktopOwnerCapabilityService: @unchecked Sendable {
             capabilityGrant: freshGrant,
             snapshotExpiresAt: authority.expiresAt,
             owner: DesktopMaterialAuthorizationOwnerContext(
+                organizationId: freshBinding.organizationId,
                 workspaceId: freshBinding.workspaceId,
                 sessionId: freshBinding.sessionId,
                 deviceId: freshBinding.deviceId,

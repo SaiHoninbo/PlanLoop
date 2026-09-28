@@ -811,6 +811,8 @@ private enum CloudRequestOperation {
     case enrollmentApproval
     case controlSession
     case capabilityIssuance
+    case materialAuthorizationRead
+    case materialAuthorizationConsume
     case endpointRegistration
     case managedTransportBootstrap
     case desktopLeaseAcquire
@@ -833,6 +835,8 @@ private enum CloudRequestOperation {
         case .enrollmentApproval: return "enrollmentApproval"
         case .controlSession: return "controlSession"
         case .capabilityIssuance: return "capabilityIssuance"
+        case .materialAuthorizationRead: return "materialAuthorizationRead"
+        case .materialAuthorizationConsume: return "materialAuthorizationConsume"
         case .endpointRegistration: return "endpointRegistration"
         case .managedTransportBootstrap: return "managedTransportBootstrap"
         case .desktopLeaseAcquire: return "desktopLeaseAcquire"
@@ -856,6 +860,8 @@ private enum CloudRequestOperation {
         case .enrollmentStatus, .enrollmentApproval: return "/v1/devices/enrollment-requests/:requestId"
         case .controlSession: return "/v1/control-sessions"
         case .capabilityIssuance: return "/v1/control-sessions/:sessionId/capabilities"
+        case .materialAuthorizationRead: return "/v1/control-capabilities/material-authorizations/:approvalRef"
+        case .materialAuthorizationConsume: return "/v1/control-capabilities/material-authorizations/:approvalRef/consume"
         case .endpointRegistration: return "/v1/devices/:deviceId/endpoint"
         case .managedTransportBootstrap: return "/v1/devices/:deviceId/managed-transport/bootstrap"
         case .desktopLeaseAcquire: return "/v1/devices/:deviceId/desktop-lease"
@@ -889,7 +895,7 @@ private final class CloudNoRedirectSessionDelegate: NSObject, URLSessionTaskDele
     }
 }
 
-final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadonlyCapabilityIssuanceCloudAPI, @unchecked Sendable {
+final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadonlyCapabilityIssuanceCloudAPI, DesktopMaterialAuthorizationCloudAPI, @unchecked Sendable {
     private static let internalBetaRecoveryHeaderPath = "/private/tmp/planloop-g1-internal-beta-recovery/desktop-header"
     private static let desktopOAuthRedirectURI = "com.planloop.desktop://oauth/callback"
     private let baseURL: URL
@@ -1200,6 +1206,283 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
             scope: .readonlyFilesystem,
             expiresAt: expiresAt,
         )
+    }
+
+    func read(
+        capability: DesktopReadonlyCapabilityGrant,
+        owner: DesktopMaterialAuthorizationOwnerContext,
+        expectation: DesktopMaterialAuthorizationExpectation,
+    ) async throws -> OwnerCapabilityProtocolV1.MaterialAuthorizationGrant? {
+        try validateMaterialAuthorizationRequest(capability: capability, owner: owner, expectation: expectation)
+        let request = try materialAuthorizationReadRequest(
+            capability: capability,
+            owner: owner,
+            expectation: expectation,
+        )
+
+        let response: CloudMaterialAuthorizationGrantDTO
+        do {
+            response = try await execute(
+                request,
+                operation: .materialAuthorizationRead,
+                redactingCredential: capability.token,
+            )
+        } catch CloudDeviceClientError.rejectedWithCode(404, "MATERIAL_AUTHORIZATION_NOT_FOUND") {
+            return nil
+        }
+        return try projectMaterialAuthorizationGrant(response, owner: owner, expectation: expectation)
+    }
+
+    func consume(
+        capability: DesktopReadonlyCapabilityGrant,
+        owner: DesktopMaterialAuthorizationOwnerContext,
+        expectation: DesktopMaterialAuthorizationExpectation,
+        consumptionRef: String,
+        consumedBy: String,
+    ) async throws -> OwnerCapabilityProtocolV1.MaterialAuthorizationGrant {
+        try validateMaterialAuthorizationRequest(capability: capability, owner: owner, expectation: expectation)
+        guard Self.isMaterialAuthorizationIdentifier(consumptionRef),
+              Self.isMaterialAuthorizationIdentifier(consumedBy) else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        let request = try materialAuthorizationConsumeRequest(
+            capability: capability,
+            owner: owner,
+            expectation: expectation,
+            consumptionRef: consumptionRef,
+            consumedBy: consumedBy,
+        )
+        let response: CloudMaterialAuthorizationGrantDTO = try await execute(
+            request,
+            operation: .materialAuthorizationConsume,
+            redactingCredential: capability.token,
+        )
+        return try projectMaterialAuthorizationGrant(response, owner: owner, expectation: expectation)
+    }
+
+    private func validateMaterialAuthorizationRequest(
+        capability: DesktopReadonlyCapabilityGrant,
+        owner: DesktopMaterialAuthorizationOwnerContext,
+        expectation: DesktopMaterialAuthorizationExpectation,
+    ) throws {
+        let ownerUUIDs = [owner.organizationId, owner.workspaceId, owner.sessionId, owner.deviceId, expectation.goalId]
+        guard ownerUUIDs.allSatisfy({ UUID(uuidString: $0) != nil }),
+              Self.isMaterialAuthorizationIdentifier(expectation.approvalRef),
+              MaterialApprovalOperation(rawValue: expectation.operation) != nil,
+              Self.isMaterialAuthorizationDigest(expectation.scopeDigest),
+              expectation.targetDigest.map(Self.isMaterialAuthorizationDigest) ?? true,
+              expectation.planDigest.map(Self.isMaterialAuthorizationDigest) ?? true,
+              expectation.authorityRevision > 0,
+              expectation.authorityRevision <= Self.maximumSafeMaterialAuthorizationRevision,
+              capability.sessionId == owner.sessionId,
+              capability.scope == .readonlyFilesystem,
+              capability.expiresAt > Date(),
+              isBoundedOpaqueValue(capability.capabilityId, maximumUTF8Length: 256),
+              isBoundedOpaqueValue(capability.token, maximumUTF8Length: 4_096) else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+    }
+
+    private func materialAuthorizationReadRequest(
+        capability: DesktopReadonlyCapabilityGrant,
+        owner: DesktopMaterialAuthorizationOwnerContext,
+        expectation: DesktopMaterialAuthorizationExpectation,
+    ) throws -> URLRequest {
+        guard var components = URLComponents(
+            url: materialAuthorizationURL(approvalRef: expectation.approvalRef, consume: false),
+            resolvingAgainstBaseURL: false,
+        ) else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        var queryItems = [
+            URLQueryItem(name: "workspaceId", value: owner.workspaceId),
+            URLQueryItem(name: "sessionId", value: owner.sessionId),
+            URLQueryItem(name: "deviceId", value: owner.deviceId),
+            URLQueryItem(name: "goalId", value: expectation.goalId),
+            URLQueryItem(name: "operation", value: expectation.operation),
+            URLQueryItem(name: "scopeDigest", value: expectation.scopeDigest),
+        ]
+        if let targetDigest = expectation.targetDigest {
+            queryItems.append(URLQueryItem(name: "targetDigest", value: targetDigest))
+        }
+        if let planDigest = expectation.planDigest {
+            queryItems.append(URLQueryItem(name: "planDigest", value: planDigest))
+        }
+        queryItems.append(URLQueryItem(name: "authorityRevision", value: String(expectation.authorityRevision)))
+        components.queryItems = queryItems
+        guard let url = components.url,
+              !url.absoluteString.contains(capability.token) else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.setValue("Bearer \(capability.token)", forHTTPHeaderField: "Authorization")
+        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        return request
+    }
+
+    private func materialAuthorizationConsumeRequest(
+        capability: DesktopReadonlyCapabilityGrant,
+        owner: DesktopMaterialAuthorizationOwnerContext,
+        expectation: DesktopMaterialAuthorizationExpectation,
+        consumptionRef: String,
+        consumedBy: String,
+    ) throws -> URLRequest {
+        let url = materialAuthorizationURL(approvalRef: expectation.approvalRef, consume: true)
+        guard !url.absoluteString.contains(capability.token) else { throw CloudDeviceClientError.invalidResponse }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("Bearer \(capability.token)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        request.httpBody = try JSONEncoder().encode(CloudMaterialAuthorizationConsumeBody(
+            workspaceId: owner.workspaceId,
+            sessionId: owner.sessionId,
+            deviceId: owner.deviceId,
+            goalId: expectation.goalId,
+            operation: expectation.operation,
+            scopeDigest: expectation.scopeDigest,
+            targetDigest: expectation.targetDigest,
+            planDigest: expectation.planDigest,
+            authorityRevision: expectation.authorityRevision,
+            consumedBy: consumedBy,
+            consumptionRef: consumptionRef,
+        ))
+        return request
+    }
+
+    private func materialAuthorizationURL(approvalRef: String, consume: Bool) -> URL {
+        var url = baseURL
+            .appendingPathComponent("v1/control-capabilities/material-authorizations")
+            .appendingPathComponent(approvalRef)
+        if consume { url.appendPathComponent("consume") }
+        return url
+    }
+
+    private func projectMaterialAuthorizationGrant(
+        _ dto: CloudMaterialAuthorizationGrantDTO,
+        owner: DesktopMaterialAuthorizationOwnerContext,
+        expectation: DesktopMaterialAuthorizationExpectation,
+    ) throws -> OwnerCapabilityProtocolV1.MaterialAuthorizationGrant {
+        guard dto.contractVersion == 1,
+              UUID(uuidString: dto.organizationId) != nil,
+              dto.organizationId == owner.organizationId,
+              Self.isMaterialAuthorizationIdentifier(dto.approvalRef),
+              UUID(uuidString: dto.goalId) != nil,
+              dto.approvalRef == expectation.approvalRef,
+              dto.goalId == expectation.goalId,
+              dto.operation == expectation.operation,
+              MaterialApprovalOperation(rawValue: dto.operation) != nil,
+              Self.isMaterialAuthorizationDigest(dto.scopeDigest),
+              dto.scopeDigest == expectation.scopeDigest,
+              dto.targetDigest.map(Self.isMaterialAuthorizationDigest) ?? true,
+              dto.planDigest.map(Self.isMaterialAuthorizationDigest) ?? true,
+              dto.targetDigest == expectation.targetDigest,
+              dto.planDigest == expectation.planDigest,
+              dto.authorityRevision > 0,
+              dto.authorityRevision <= Self.maximumSafeMaterialAuthorizationRevision,
+              dto.authorityRevision == expectation.authorityRevision,
+              let status = OwnerCapabilityProtocolV1.MaterialAuthorizationGrant.Status(rawValue: dto.status),
+              let replayPolicy = OwnerCapabilityProtocolV1.MaterialAuthorizationGrant.ReplayPolicy(rawValue: dto.replayPolicy),
+              dto.replayCount >= 0,
+              dto.replayCount <= Self.maximumSafeMaterialAuthorizationRevision,
+              let approvedAt = Self.canonicalMaterialAuthorizationTimestamp(dto.approvedAt) else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+
+        let expiresAt = try Self.validateOptionalMaterialAuthorizationTimestamp(dto.expiresAt)
+        let lastReplayedAt = try Self.validateOptionalMaterialAuthorizationTimestamp(dto.lastReplayedAt)
+        let consumedAt = try Self.validateOptionalMaterialAuthorizationTimestamp(dto.consumedAt)
+        let revokedAt = try Self.validateOptionalMaterialAuthorizationTimestamp(dto.revokedAt)
+        if let expiresAt, expiresAt < approvedAt { throw CloudDeviceClientError.invalidResponse }
+        if let lastReplayedAt, lastReplayedAt < approvedAt { throw CloudDeviceClientError.invalidResponse }
+        if let consumedAt, consumedAt < approvedAt { throw CloudDeviceClientError.invalidResponse }
+        if let revokedAt, revokedAt < approvedAt { throw CloudDeviceClientError.invalidResponse }
+        let now = Date()
+        switch status {
+        case .active:
+            if let expiresAt, expiresAt <= now { throw CloudDeviceClientError.invalidResponse }
+        case .expired:
+            guard let expiresAt, expiresAt <= now else { throw CloudDeviceClientError.invalidResponse }
+        case .consumed:
+            guard let consumedAt,
+                  expiresAt.map({ consumedAt < $0 }) ?? true else {
+                throw CloudDeviceClientError.invalidResponse
+            }
+        case .revoked:
+            guard let revokedAt,
+                  expiresAt.map({ revokedAt < $0 }) ?? true else {
+                throw CloudDeviceClientError.invalidResponse
+            }
+        }
+
+        let consumedFields = [dto.consumedAt, dto.consumedBy, dto.consumptionRef]
+        let revokedFields = [dto.revokedAt, dto.revokedBy, dto.revocationReason]
+        guard (dto.status == "CONSUMED" ? consumedFields.allSatisfy({ $0 != nil }) : consumedFields.allSatisfy({ $0 == nil })),
+              (dto.status == "REVOKED" ? revokedFields.allSatisfy({ $0 != nil }) : revokedFields.allSatisfy({ $0 == nil })),
+              dto.consumedBy.map(Self.isMaterialAuthorizationIdentifier) ?? true,
+              dto.consumptionRef.map(Self.isMaterialAuthorizationIdentifier) ?? true,
+              dto.revokedBy.map(Self.isMaterialAuthorizationIdentifier) ?? true,
+              dto.revocationReason.map(Self.isBoundedMaterialAuthorizationText) ?? true else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+
+        return OwnerCapabilityProtocolV1.MaterialAuthorizationGrant(
+            contractVersion: dto.contractVersion,
+            approvalRef: dto.approvalRef,
+            goalId: dto.goalId,
+            operation: dto.operation,
+            scopeDigest: dto.scopeDigest,
+            targetDigest: dto.targetDigest,
+            planDigest: dto.planDigest,
+            authorityRevision: dto.authorityRevision,
+            approvedAt: dto.approvedAt,
+            expiresAt: dto.expiresAt,
+            status: status,
+            replayPolicy: replayPolicy,
+            replayCount: dto.replayCount,
+            lastReplayedAt: dto.lastReplayedAt,
+            consumedAt: dto.consumedAt,
+            consumedBy: dto.consumedBy,
+            consumptionRef: dto.consumptionRef,
+        )
+    }
+
+    private static func isMaterialAuthorizationIdentifier(_ value: String) -> Bool {
+        value.range(of: "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$", options: .regularExpression) != nil
+    }
+
+    private static let maximumSafeMaterialAuthorizationRevision = 9_007_199_254_740_991
+
+    private static func isMaterialAuthorizationDigest(_ value: String) -> Bool {
+        value.range(of: "^[A-Fa-f0-9]{64}$", options: .regularExpression) != nil
+    }
+
+    private static func isBoundedMaterialAuthorizationText(_ value: String) -> Bool {
+        !value.isEmpty && value.utf8.count <= 256 && value.unicodeScalars.allSatisfy {
+            !CharacterSet.controlCharacters.contains($0)
+        }
+    }
+
+    private static func canonicalMaterialAuthorizationTimestamp(_ value: String) -> Date? {
+        guard value.range(
+            of: "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$",
+            options: .regularExpression,
+        ) != nil,
+              let date = OwnerCapabilityProtocolV1DateFormatter.parse(value),
+              OwnerCapabilityProtocolV1DateFormatter.make().string(from: date) == value else {
+            return nil
+        }
+        return date
+    }
+
+    private static func validateOptionalMaterialAuthorizationTimestamp(_ value: String?) throws -> Date? {
+        guard let value else { return nil }
+        guard let date = canonicalMaterialAuthorizationTimestamp(value) else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        return date
     }
 
     func registerEndpoint(
@@ -2085,9 +2368,18 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
         return try JSONDecoder().decode(EnrollmentResponse.self, from: data)
     }
 
-    private func validate(_ response: URLResponse, data: Data = Data()) throws {
+    private func validate(
+        _ response: URLResponse,
+        data: Data = Data(),
+        redactingCredential: String? = nil,
+    ) throws {
         guard let http = response as? HTTPURLResponse else { throw CloudDeviceClientError.invalidResponse }
-        guard (200..<300).contains(http.statusCode) else { throw CloudDeviceClientError.rejectedWithCode(http.statusCode, cloudErrorCode(from: data)) }
+        guard (200..<300).contains(http.statusCode) else {
+            throw CloudDeviceClientError.rejectedWithCode(
+                http.statusCode,
+                cloudErrorCode(from: data, redactingCredential: redactingCredential),
+            )
+        }
     }
 
     private func execute<Response: Decodable>(
@@ -2096,6 +2388,7 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
         tracePrefix: String? = nil,
         requestID: String? = nil,
         startedAt: UInt64? = nil,
+        redactingCredential: String? = nil,
     ) async throws -> Response {
         if let tracePrefix {
             trace(
@@ -2121,9 +2414,18 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
                 )
             }
             if let operation, let httpResponse = response as? HTTPURLResponse, !(200..<300).contains(httpResponse.statusCode) {
+                let route = operation.routeTemplate
+                let method = request.httpMethod ?? "GET"
+                let errorCode = cloudErrorCode(from: data, redactingCredential: redactingCredential)
+                let rejectionDetail: String
+                if operation == .materialAuthorizationRead || operation == .materialAuthorizationConsume {
+                    rejectionDetail = "method=\(method) route=\(route) status=\(httpResponse.statusCode) error=\(errorCode)"
+                } else {
+                    rejectionDetail = "operation=\(operation.name) method=\(method) route=\(route) status=\(httpResponse.statusCode) error=\(errorCode)"
+                }
                 trace(
                     "cloud.request.rejected",
-                    detail: "operation=\(operation.name) method=\(request.httpMethod ?? "GET") route=\(operation.routeTemplate) status=\(httpResponse.statusCode) error=\(cloudErrorCode(from: data))",
+                    detail: rejectionDetail,
                 )
             }
             if tracePrefix == "providerDiscovery",
@@ -2140,7 +2442,7 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
                   response.url?.path == request.url?.path else {
                 throw CloudDeviceClientError.invalidResponse
             }
-            try validate(response, data: data)
+            try validate(response, data: data, redactingCredential: redactingCredential)
             do {
                 let decoded = try JSONDecoder().decode(Response.self, from: data)
                 if tracePrefix == "providerDiscovery" {
@@ -2361,10 +2663,17 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
         return true
     }
 
-    private func cloudErrorCode(from data: Data) -> String {
+    private func cloudErrorCode(from data: Data, redactingCredential: String? = nil) -> String {
         guard let response = try? JSONDecoder().decode(CloudErrorResponse.self, from: data),
               response.error.range(of: "^[A-Z0-9_]+$", options: .regularExpression) != nil else {
             return "UNPARSEABLE"
+        }
+        if let redactingCredential {
+            guard response.error.utf8.count <= 64 else { return "CLOUD_REJECTED" }
+            if !redactingCredential.isEmpty,
+               response.error.localizedCaseInsensitiveContains(redactingCredential) {
+                return "CLOUD_REJECTED"
+            }
         }
         return response.error
     }
@@ -2471,6 +2780,137 @@ private struct ReadonlyCapabilityIssueResponse: Decodable {
     let token: String
     let scope: [String]
     let expiresAt: String
+}
+
+private struct CloudMaterialAuthorizationGrantDTO: Decodable {
+    let contractVersion: Int
+    let organizationId: String
+    let approvalRef: String
+    let goalId: String
+    let operation: String
+    let scopeDigest: String
+    let targetDigest: String?
+    let planDigest: String?
+    let authorityRevision: Int
+    let status: String
+    let approvedAt: String
+    let expiresAt: String?
+    let replayPolicy: String
+    let replayCount: Int
+    let lastReplayedAt: String?
+    let consumedAt: String?
+    let consumedBy: String?
+    let consumptionRef: String?
+    let revokedAt: String?
+    let revokedBy: String?
+    let revocationReason: String?
+
+    private enum CodingKeys: String, CodingKey, CaseIterable {
+        case contractVersion
+        case organizationId
+        case approvalRef
+        case goalId
+        case operation
+        case scopeDigest
+        case targetDigest
+        case planDigest
+        case authorityRevision
+        case status
+        case approvedAt
+        case expiresAt
+        case replayPolicy
+        case replayCount
+        case lastReplayedAt
+        case consumedAt
+        case consumedBy
+        case consumptionRef
+        case revokedAt
+        case revokedBy
+        case revocationReason
+    }
+
+    init(from decoder: Decoder) throws {
+        try rejectUnknownDiscoveryKeys(decoder, allowed: Set(CodingKeys.allCases.map(\.rawValue)))
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        guard CodingKeys.allCases.allSatisfy(container.contains) else {
+            throw DecodingError.dataCorrupted(.init(
+                codingPath: decoder.codingPath,
+                debugDescription: "Cloud material authorization grant is missing a contract field",
+            ))
+        }
+        contractVersion = try container.decode(Int.self, forKey: .contractVersion)
+        organizationId = try container.decode(String.self, forKey: .organizationId)
+        approvalRef = try container.decode(String.self, forKey: .approvalRef)
+        goalId = try container.decode(String.self, forKey: .goalId)
+        operation = try container.decode(String.self, forKey: .operation)
+        scopeDigest = try container.decode(String.self, forKey: .scopeDigest)
+        targetDigest = try container.decodeIfPresent(String.self, forKey: .targetDigest)
+        planDigest = try container.decodeIfPresent(String.self, forKey: .planDigest)
+        authorityRevision = try container.decode(Int.self, forKey: .authorityRevision)
+        status = try container.decode(String.self, forKey: .status)
+        approvedAt = try container.decode(String.self, forKey: .approvedAt)
+        expiresAt = try container.decodeIfPresent(String.self, forKey: .expiresAt)
+        replayPolicy = try container.decode(String.self, forKey: .replayPolicy)
+        replayCount = try container.decode(Int.self, forKey: .replayCount)
+        lastReplayedAt = try container.decodeIfPresent(String.self, forKey: .lastReplayedAt)
+        consumedAt = try container.decodeIfPresent(String.self, forKey: .consumedAt)
+        consumedBy = try container.decodeIfPresent(String.self, forKey: .consumedBy)
+        consumptionRef = try container.decodeIfPresent(String.self, forKey: .consumptionRef)
+        revokedAt = try container.decodeIfPresent(String.self, forKey: .revokedAt)
+        revokedBy = try container.decodeIfPresent(String.self, forKey: .revokedBy)
+        revocationReason = try container.decodeIfPresent(String.self, forKey: .revocationReason)
+    }
+}
+
+private struct CloudMaterialAuthorizationConsumeBody: Encodable {
+    let workspaceId: String
+    let sessionId: String
+    let deviceId: String
+    let goalId: String
+    let operation: String
+    let scopeDigest: String
+    let targetDigest: String?
+    let planDigest: String?
+    let authorityRevision: Int
+    let consumedBy: String
+    let consumptionRef: String
+
+    private enum CodingKeys: String, CodingKey {
+        case workspaceId
+        case sessionId
+        case deviceId
+        case goalId
+        case operation
+        case scopeDigest
+        case targetDigest
+        case planDigest
+        case authorityRevision
+        case consumedBy
+        case consumptionRef
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(workspaceId, forKey: .workspaceId)
+        try container.encode(sessionId, forKey: .sessionId)
+        try container.encode(deviceId, forKey: .deviceId)
+        try container.encode(goalId, forKey: .goalId)
+        try container.encode(operation, forKey: .operation)
+        try container.encode(scopeDigest, forKey: .scopeDigest)
+        if let targetDigest {
+            try container.encode(targetDigest, forKey: .targetDigest)
+        } else {
+            try container.encodeNil(forKey: .targetDigest)
+        }
+        if let planDigest {
+            try container.encode(planDigest, forKey: .planDigest)
+        } else {
+            try container.encodeNil(forKey: .planDigest)
+        }
+        try container.encode(authorityRevision, forKey: .authorityRevision)
+        try container.encode(consumedBy, forKey: .consumedBy)
+        try container.encode(consumptionRef, forKey: .consumptionRef)
+    }
 }
 
 private struct EndpointRegistrationBody: Encodable {

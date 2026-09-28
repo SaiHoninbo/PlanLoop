@@ -517,6 +517,356 @@ struct CloudDeviceClientTests {
     }
 
     @Test
+    func materialAuthorizationReadMapsExactRouteQueryAndCloudProjection() async throws {
+        let token = "ReadonlyCapabilityToken_0123456789"
+        let targetDigest = String(repeating: "b", count: 64)
+        let owner = Self.materialAuthorizationOwner()
+        let expectation = Self.materialAuthorizationExpectation(targetDigest: targetDigest, planDigest: nil)
+        TraceURLProtocol.reset(
+            statusCode: 200,
+            payload: try Self.materialAuthorizationPayload(
+                owner: owner,
+                expectation: expectation,
+            ),
+        )
+        let collector = LockedTraceCollector()
+        let client = traceClient(collector: collector)
+
+        let grant = try #require(try await client.read(
+            capability: Self.materialAuthorizationCapability(token: token),
+            owner: owner,
+            expectation: expectation,
+        ))
+
+        #expect(grant.contractVersion == 1)
+        #expect(grant.approvalRef == expectation.approvalRef)
+        #expect(grant.goalId == expectation.goalId)
+        #expect(grant.targetDigest == targetDigest)
+        #expect(grant.planDigest == nil)
+        #expect(grant.status == .active)
+        let request = try #require(TraceURLProtocol.lastRequest)
+        #expect(request.httpMethod == "GET")
+        #expect(request.url?.path == "/v1/control-capabilities/material-authorizations/\(expectation.approvalRef)")
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer \(token)")
+        #expect(request.value(forHTTPHeaderField: "Cache-Control") == "no-store")
+        let url = try #require(request.url)
+        #expect(!url.absoluteString.contains(token))
+        let queryItems = try #require(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems)
+        #expect(Set(queryItems.map(\.name)) == Set([
+            "workspaceId", "sessionId", "deviceId", "goalId", "operation", "scopeDigest", "targetDigest", "authorityRevision",
+        ]))
+        let query = Dictionary(uniqueKeysWithValues: queryItems.map { ($0.name, $0.value ?? "") })
+        #expect(query["workspaceId"] == owner.workspaceId)
+        #expect(query["sessionId"] == owner.sessionId)
+        #expect(query["deviceId"] == owner.deviceId)
+        #expect(query["goalId"] == expectation.goalId)
+        #expect(query["operation"] == expectation.operation)
+        #expect(query["scopeDigest"] == expectation.scopeDigest)
+        #expect(query["targetDigest"] == targetDigest)
+        #expect(query["authorityRevision"] == String(expectation.authorityRevision))
+        let projected = try JSONSerialization.jsonObject(with: JSONEncoder().encode(grant)) as? [String: Any]
+        #expect(projected?["organizationId"] == nil)
+        #expect(projected?["revokedAt"] == nil)
+        #expect(projected?["revokedBy"] == nil)
+        #expect(projected?["revocationReason"] == nil)
+        #expect(collector.events.map(\.detail).joined().contains(token) == false)
+
+        let noOptionalDigests = Self.materialAuthorizationExpectation()
+        TraceURLProtocol.reset(
+            statusCode: 200,
+            payload: try Self.materialAuthorizationPayload(owner: owner, expectation: noOptionalDigests),
+        )
+        _ = try await client.read(
+            capability: Self.materialAuthorizationCapability(token: token),
+            owner: owner,
+            expectation: noOptionalDigests,
+        )
+        let noDigestURL = try #require(TraceURLProtocol.lastRequest?.url)
+        let noDigestComponents = try #require(URLComponents(url: noDigestURL, resolvingAgainstBaseURL: false))
+        let noDigestQuery = try #require(noDigestComponents.queryItems)
+        #expect(!noDigestQuery.contains(where: { $0.name == "targetDigest" || $0.name == "planDigest" }))
+    }
+
+    @Test
+    func materialAuthorizationConsumeMapsExactBodyAndKeepsCloudLedgerTime() async throws {
+        let token = "ReadonlyCapabilityToken_0123456789"
+        let planDigest = String(repeating: "c", count: 64)
+        let owner = Self.materialAuthorizationOwner()
+        let expectation = Self.materialAuthorizationExpectation(targetDigest: nil, planDigest: planDigest)
+        let consumedAt = Self.materialAuthorizationTimestamp(offset: -10)
+        TraceURLProtocol.reset(
+            statusCode: 200,
+            payload: try Self.materialAuthorizationPayload(
+                owner: owner,
+                expectation: expectation,
+                status: "CONSUMED",
+                consumedBy: "desktop-runtime",
+                consumptionRef: "consumption-ref-01",
+                consumedAt: consumedAt,
+            ),
+        )
+        let collector = LockedTraceCollector()
+        let client = traceClient(collector: collector)
+
+        let grant = try await client.consume(
+            capability: Self.materialAuthorizationCapability(token: token),
+            owner: owner,
+            expectation: expectation,
+            consumptionRef: "consumption-ref-01",
+            consumedBy: "desktop-runtime",
+        )
+
+        #expect(grant.status == .consumed)
+        #expect(grant.consumedAt == consumedAt)
+        #expect(grant.consumedBy == "desktop-runtime")
+        #expect(grant.consumptionRef == "consumption-ref-01")
+        let request = try #require(TraceURLProtocol.lastRequest)
+        #expect(request.httpMethod == "POST")
+        #expect(request.url?.path == "/v1/control-capabilities/material-authorizations/\(expectation.approvalRef)/consume")
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer \(token)")
+        #expect(request.value(forHTTPHeaderField: "Cache-Control") == "no-store")
+        #expect(request.value(forHTTPHeaderField: "Content-Type") == "application/json")
+        #expect(request.url?.absoluteString.contains(token) == false)
+        let bodyData = try #require(TraceURLProtocol.lastRequestBody)
+        let body = try #require(JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
+        #expect(Set(body.keys) == Set([
+            "workspaceId", "sessionId", "deviceId", "goalId", "operation", "scopeDigest", "targetDigest", "planDigest",
+            "authorityRevision", "consumedBy", "consumptionRef",
+        ]))
+        #expect(body["workspaceId"] as? String == owner.workspaceId)
+        #expect(body["sessionId"] as? String == owner.sessionId)
+        #expect(body["deviceId"] as? String == owner.deviceId)
+        #expect(body["goalId"] as? String == expectation.goalId)
+        #expect(body["operation"] as? String == expectation.operation)
+        #expect(body["scopeDigest"] as? String == expectation.scopeDigest)
+        #expect(body["targetDigest"] is NSNull)
+        #expect(body["planDigest"] as? String == planDigest)
+        #expect(body["authorityRevision"] as? Int == expectation.authorityRevision)
+        #expect(body["consumedBy"] as? String == "desktop-runtime")
+        #expect(body["consumptionRef"] as? String == "consumption-ref-01")
+        #expect(body["consumedAt"] == nil)
+        #expect(collector.events.map(\.detail).joined().contains(token) == false)
+    }
+
+    @Test
+    func materialAuthorizationRejectsOrganizationDriftAndCloudErrorsCannotLeakToken() async throws {
+        let token = "TOKEN0123456789ABCDEFGHIJKLMN"
+        let owner = Self.materialAuthorizationOwner()
+        let expectation = Self.materialAuthorizationExpectation()
+        TraceURLProtocol.reset(
+            statusCode: 200,
+            payload: try Self.materialAuthorizationPayload(
+                owner: owner,
+                expectation: expectation,
+                organizationId: "00000000-0000-0000-0000-000000000099",
+            ),
+        )
+        let client = traceClient(collector: LockedTraceCollector())
+        await expectInvalidResponse {
+            _ = try await client.read(
+                capability: Self.materialAuthorizationCapability(token: token),
+                owner: owner,
+                expectation: expectation,
+            )
+        }
+        #expect(TraceURLProtocol.requestCount == 1)
+
+        let collector = LockedTraceCollector()
+        TraceURLProtocol.reset(statusCode: 403, payload: try JSONSerialization.data(withJSONObject: ["error": token]))
+        let rejectionClient = traceClient(collector: collector)
+        do {
+            _ = try await rejectionClient.read(
+                capability: Self.materialAuthorizationCapability(token: token),
+                owner: owner,
+                expectation: expectation,
+            )
+            Issue.record("material authorization read unexpectedly succeeded")
+        } catch let error as CloudDeviceClientError {
+            #expect(error.cloudErrorCode == "CLOUD_REJECTED")
+            #expect(!error.localizedDescription.contains(token))
+        }
+        #expect(TraceURLProtocol.lastRequest?.url?.absoluteString.contains(token) == false)
+        #expect(collector.rejectionDetails == [
+            "method=GET route=/v1/control-capabilities/material-authorizations/:approvalRef status=403 error=CLOUD_REJECTED",
+        ])
+        #expect(!collector.rejectionDetails.joined().contains(token))
+    }
+
+    @Test
+    func materialAuthorizationValidatesInputsBeforeCloudRequest() async throws {
+        TraceURLProtocol.reset(statusCode: 200, payload: Data())
+        let client = traceClient(collector: LockedTraceCollector())
+        let owner = Self.materialAuthorizationOwner()
+        let expectation = Self.materialAuthorizationExpectation()
+        let capability = Self.materialAuthorizationCapability()
+
+        await expectInvalidResponse {
+            _ = try await client.read(
+                capability: DesktopReadonlyCapabilityGrant(
+                    capabilityId: capability.capabilityId,
+                    sessionId: capability.sessionId,
+                    token: "token with whitespace and too few chars",
+                    scope: capability.scope,
+                    expiresAt: capability.expiresAt,
+                ),
+                owner: owner,
+                expectation: expectation,
+            )
+        }
+        await expectInvalidResponse {
+            _ = try await client.read(
+                capability: DesktopReadonlyCapabilityGrant(
+                    capabilityId: capability.capabilityId,
+                    sessionId: "00000000-0000-0000-0000-000000000099",
+                    token: capability.token,
+                    scope: capability.scope,
+                    expiresAt: capability.expiresAt,
+                ),
+                owner: owner,
+                expectation: expectation,
+            )
+        }
+        await expectInvalidResponse {
+            _ = try await client.read(
+                capability: DesktopReadonlyCapabilityGrant(
+                    capabilityId: capability.capabilityId,
+                    sessionId: capability.sessionId,
+                    token: capability.token,
+                    scope: capability.scope,
+                    expiresAt: Date().addingTimeInterval(-1),
+                ),
+                owner: owner,
+                expectation: expectation,
+            )
+        }
+        await expectInvalidResponse {
+            _ = try await client.read(
+                capability: capability,
+                owner: owner,
+                expectation: Self.materialAuthorizationExpectation(scopeDigest: "not-a-sha256-digest"),
+            )
+        }
+        await expectInvalidResponse {
+            _ = try await client.read(
+                capability: capability,
+                owner: owner,
+                expectation: Self.materialAuthorizationExpectation(authorityRevision: 0),
+            )
+        }
+        await expectInvalidResponse {
+            _ = try await client.read(
+                capability: capability,
+                owner: DesktopMaterialAuthorizationOwnerContext(
+                    organizationId: owner.organizationId,
+                    workspaceId: owner.workspaceId,
+                    sessionId: owner.sessionId,
+                    deviceId: "not-a-uuid",
+                ),
+                expectation: expectation,
+            )
+        }
+        #expect(TraceURLProtocol.requestCount == 0)
+    }
+
+    @Test
+    func materialAuthorizationAcceptsOpaqueCapabilityValuesWithinIssuanceBounds() async throws {
+        let owner = Self.materialAuthorizationOwner()
+        let expectation = Self.materialAuthorizationExpectation()
+        let cases = [
+            (capabilityId: "capability-id-01", token: "opaque.capability+variant!"),
+            (capabilityId: "capability-id-02", token: String(repeating: "q", count: 65)),
+            (capabilityId: String(repeating: "c", count: 129), token: "ReadonlyCapabilityToken_0123456789"),
+        ]
+
+        for value in cases {
+            TraceURLProtocol.reset(
+                statusCode: 200,
+                payload: try Self.materialAuthorizationPayload(owner: owner, expectation: expectation),
+            )
+            let client = traceClient(collector: LockedTraceCollector())
+            let grant = try #require(try await client.read(
+                capability: Self.materialAuthorizationCapability(
+                    token: value.token,
+                    capabilityId: value.capabilityId,
+                ),
+                owner: owner,
+                expectation: expectation,
+            ))
+            #expect(grant.approvalRef == expectation.approvalRef)
+            #expect(TraceURLProtocol.lastRequest?.value(forHTTPHeaderField: "Authorization") == "Bearer \(value.token)")
+        }
+    }
+
+    @Test
+    func materialAuthorizationMapsNotFoundToNilAndRejectsUnknownCloudFields() async throws {
+        let owner = Self.materialAuthorizationOwner()
+        let expectation = Self.materialAuthorizationExpectation()
+        let capability = Self.materialAuthorizationCapability()
+        let client = traceClient(collector: LockedTraceCollector())
+
+        TraceURLProtocol.reset(statusCode: 404, payload: Data("{\"error\":\"MATERIAL_AUTHORIZATION_NOT_FOUND\"}".utf8))
+        let missing = try await client.read(capability: capability, owner: owner, expectation: expectation)
+        #expect(missing == nil)
+
+        var unknownFieldPayload = try #require(JSONSerialization.jsonObject(with: Self.materialAuthorizationPayload(
+            owner: owner,
+            expectation: expectation,
+        )) as? [String: Any])
+        unknownFieldPayload["unexpectedCloudGrantField"] = "ignored fields are not accepted"
+        TraceURLProtocol.reset(
+            statusCode: 200,
+            payload: try JSONSerialization.data(withJSONObject: unknownFieldPayload, options: [.sortedKeys]),
+        )
+        await expectInvalidResponse {
+            _ = try await client.read(capability: capability, owner: owner, expectation: expectation)
+        }
+        #expect(TraceURLProtocol.requestCount == 1)
+
+        var missingNullableFieldPayload = try #require(JSONSerialization.jsonObject(with: Self.materialAuthorizationPayload(
+            owner: owner,
+            expectation: expectation,
+        )) as? [String: Any])
+        missingNullableFieldPayload.removeValue(forKey: "revocationReason")
+        TraceURLProtocol.reset(
+            statusCode: 200,
+            payload: try JSONSerialization.data(withJSONObject: missingNullableFieldPayload, options: [.sortedKeys]),
+        )
+        await expectInvalidResponse {
+            _ = try await client.read(capability: capability, owner: owner, expectation: expectation)
+        }
+        #expect(TraceURLProtocol.requestCount == 1)
+    }
+
+    @Test
+    func materialAuthorizationValidatesCloudRevocationFieldsBeforeProjection() async throws {
+        let owner = Self.materialAuthorizationOwner()
+        let expectation = Self.materialAuthorizationExpectation()
+        TraceURLProtocol.reset(
+            statusCode: 200,
+            payload: try Self.materialAuthorizationPayload(
+                owner: owner,
+                expectation: expectation,
+                status: "REVOKED",
+                revokedBy: "security-operator",
+                revocationReason: "SECURITY_RESPONSE",
+                revokedAt: Self.materialAuthorizationTimestamp(offset: -10),
+            ),
+        )
+        let client = traceClient(collector: LockedTraceCollector())
+
+        let grant = try #require(try await client.read(
+            capability: Self.materialAuthorizationCapability(),
+            owner: owner,
+            expectation: expectation,
+        ))
+        #expect(grant.status == .revoked)
+        let projected = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(grant)) as? [String: Any])
+        #expect(projected["revokedAt"] == nil)
+        #expect(projected["revokedBy"] == nil)
+        #expect(projected["revocationReason"] == nil)
+    }
+
+    @Test
     func issueReadonlyCapabilityOmitsDefaultTtlAndRejectsInvalidLocalBindings() async throws {
         let sessionId = "00000000-0000-0000-0000-000000000007"
         let token = String(repeating: "opaque-token-", count: 5)
@@ -802,6 +1152,96 @@ struct CloudDeviceClientTests {
         } catch {
             Issue.record("unexpected error type")
         }
+    }
+
+    private static func materialAuthorizationOwner() -> DesktopMaterialAuthorizationOwnerContext {
+        DesktopMaterialAuthorizationOwnerContext(
+            organizationId: "00000000-0000-0000-0000-000000000004",
+            workspaceId: "00000000-0000-0000-0000-000000000001",
+            sessionId: "00000000-0000-0000-0000-000000000002",
+            deviceId: "00000000-0000-0000-0000-000000000003",
+        )
+    }
+
+    private static func materialAuthorizationCapability(
+        token: String = "ReadonlyCapabilityToken_0123456789",
+        capabilityId: String = "00000000-0000-0000-0000-000000000008",
+    ) -> DesktopReadonlyCapabilityGrant {
+        DesktopReadonlyCapabilityGrant(
+            capabilityId: capabilityId,
+            sessionId: "00000000-0000-0000-0000-000000000002",
+            token: token,
+            scope: .readonlyFilesystem,
+            expiresAt: Date().addingTimeInterval(300),
+        )
+    }
+
+    private static func materialAuthorizationExpectation(
+        targetDigest: String? = nil,
+        planDigest: String? = nil,
+        scopeDigest: String? = nil,
+        authorityRevision: Int = 9,
+    ) -> DesktopMaterialAuthorizationExpectation {
+        DesktopMaterialAuthorizationExpectation(grant: OwnerCapabilityProtocolV1.MaterialAuthorizationGrant(
+            contractVersion: 1,
+            approvalRef: "approval-reference-01",
+            goalId: "00000000-0000-0000-0000-000000000005",
+            operation: "PRODUCTION_MUTATION",
+            scopeDigest: scopeDigest ?? String(repeating: "a", count: 64),
+            targetDigest: targetDigest,
+            planDigest: planDigest,
+            authorityRevision: authorityRevision,
+            approvedAt: "2026-09-27T12:00:00.000Z",
+            expiresAt: "2026-09-29T00:00:00.000Z",
+            status: .active,
+            replayPolicy: .replayableUntilConsumed,
+            replayCount: 0,
+            lastReplayedAt: nil,
+            consumedAt: nil,
+            consumedBy: nil,
+            consumptionRef: nil,
+        ))
+    }
+
+    private static func materialAuthorizationPayload(
+        owner: DesktopMaterialAuthorizationOwnerContext,
+        expectation: DesktopMaterialAuthorizationExpectation,
+        status: String = "ACTIVE",
+        consumedBy: String? = nil,
+        consumptionRef: String? = nil,
+        revokedBy: String? = nil,
+        revocationReason: String? = nil,
+        consumedAt: String? = nil,
+        revokedAt: String? = nil,
+        organizationId: String? = nil,
+    ) throws -> Data {
+        try JSONSerialization.data(withJSONObject: [
+            "contractVersion": 1,
+            "organizationId": organizationId ?? owner.organizationId,
+            "approvalRef": expectation.approvalRef,
+            "goalId": expectation.goalId,
+            "operation": expectation.operation,
+            "scopeDigest": expectation.scopeDigest,
+            "targetDigest": expectation.targetDigest ?? NSNull() as Any,
+            "planDigest": expectation.planDigest ?? NSNull() as Any,
+            "authorityRevision": expectation.authorityRevision,
+            "status": status,
+            "approvedAt": materialAuthorizationTimestamp(offset: -120),
+            "expiresAt": materialAuthorizationTimestamp(offset: 3_600),
+            "replayPolicy": "REPLAYABLE_UNTIL_CONSUMED",
+            "replayCount": 0,
+            "lastReplayedAt": NSNull(),
+            "consumedAt": status == "CONSUMED" ? (consumedAt ?? materialAuthorizationTimestamp(offset: -10)) : NSNull() as Any,
+            "consumedBy": status == "CONSUMED" ? (consumedBy ?? "desktop-runtime") : NSNull() as Any,
+            "consumptionRef": status == "CONSUMED" ? (consumptionRef ?? "consumption-ref-01") : NSNull() as Any,
+            "revokedAt": status == "REVOKED" ? (revokedAt ?? materialAuthorizationTimestamp(offset: -10)) : NSNull() as Any,
+            "revokedBy": status == "REVOKED" ? (revokedBy ?? "security-operator") : NSNull() as Any,
+            "revocationReason": status == "REVOKED" ? (revocationReason ?? "SECURITY_RESPONSE") : NSNull() as Any,
+        ], options: [.sortedKeys])
+    }
+
+    private static func materialAuthorizationTimestamp(offset: TimeInterval) -> String {
+        OwnerCapabilityProtocolV1DateFormatter.make().string(from: Date().addingTimeInterval(offset))
     }
 
     @Test

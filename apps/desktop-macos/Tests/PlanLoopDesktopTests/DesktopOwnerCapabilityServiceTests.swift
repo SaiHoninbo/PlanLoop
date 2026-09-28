@@ -208,6 +208,7 @@ struct DesktopOwnerCapabilityServiceTests {
 
         let readCall = await backend.lastReadCall
         #expect(readCall?.owner == DesktopMaterialAuthorizationOwnerContext(
+            organizationId: binding.organizationId,
             workspaceId: binding.workspaceId,
             sessionId: binding.sessionId,
             deviceId: binding.deviceId,
