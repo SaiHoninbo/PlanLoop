@@ -7,6 +7,89 @@ import Testing
 @Suite
 struct DesktopIdentityLifecycleServiceTests {
     @Test
+    func desktopOwnerCapabilityActivationUsesMemoryCustodyAndBindingDelivery() async throws {
+        let cloud = MockLifecycleCloud()
+        let configuration = Self.configuration()
+        let tokenStore = BoundMemoryOAuthTokenStore()
+        let tokens = OAuthTokens(
+            accessToken: "stored-owner-access-token",
+            tokenType: "Bearer",
+            expiresIn: 3_600,
+            refreshToken: "stored-owner-refresh-token",
+        )
+        tokenStore.boundValue = try StoredOAuthCredential(
+            tokens: tokens,
+            savedAt: Date(),
+            providerBindingId: "provider-binding-01",
+            normalizedIssuer: "https://idp.example",
+            canonicalAudience: "https://api.planloop.example",
+            clientId: "desktop-client",
+            redirectURI: "com.planloop.desktop://oauth/callback",
+            organizationId: configuration.organizationId,
+        )
+
+        let identityService = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: tokenStore,
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+            heartbeatIntervalNanoseconds: 30_000_000_000,
+        )
+        let authoritySocketPath = try temporaryOwnerCapabilitySocketPath(name: "authority")
+        let ownerSocketPath = try temporaryOwnerCapabilitySocketPath(name: "owner")
+        let authorityBroker = AuthorityBrokerService(
+            snapshotFetcher: UnusedOwnerCapabilityAuthorityFetcher(),
+            socketPath: authoritySocketPath,
+        )
+        let configurationURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PlanLoopDesktopOwnerActivation-\(UUID().uuidString).json")
+        try JSONEncoder().encode(configuration).write(to: configurationURL)
+        let store = DesktopStore(
+            authorityBrokerService: authorityBroker,
+            identityLifecycleService: identityService,
+            configurationURL: configurationURL,
+            ownerCapabilitySocketPath: ownerSocketPath,
+        )
+        defer {
+            store.stopEverything()
+            try? FileManager.default.removeItem(at: configurationURL)
+            try? FileManager.default.removeItem(at: authoritySocketPath.deletingLastPathComponent())
+            try? FileManager.default.removeItem(at: ownerSocketPath.deletingLastPathComponent())
+        }
+
+        identityService.start(configuration: configuration)
+        try await waitUntil {
+            identityService.snapshot.state == .active
+                && identityService.currentReadonlyCapabilityGrant() != nil
+                && authorityBroker.snapshot.state == .ready
+        }
+
+        let grant = try #require(identityService.currentReadonlyCapabilityGrant())
+        #expect(cloud.readonlyCapabilityIssueCount == 1)
+        #expect(cloud.lastReadonlyCapabilitySessionId == MockLifecycleCloud.session)
+        #expect(cloud.lastReadonlyCapabilityAccessToken == tokens.accessToken)
+        #expect(grant.sessionId == MockLifecycleCloud.session)
+        #expect(grant.token == "opaque.readonly-capability-token")
+        #expect(FileManager.default.fileExists(atPath: ownerSocketPath.path) == false)
+
+        let authority = try #require(identityService.currentAuthority)
+        let binding = try makeOwnerBinding(authority: authority)
+        store.recordCompanionOwnerBindingDelivery(binding, succeeded: false)
+        #expect(store.activeCompanionOwnerBinding == nil)
+        #expect(FileManager.default.fileExists(atPath: ownerSocketPath.path) == false)
+
+        store.recordCompanionOwnerBindingDelivery(binding, succeeded: true)
+        #expect(store.activeCompanionOwnerBinding == binding)
+        #expect(FileManager.default.fileExists(atPath: ownerSocketPath.path))
+
+        store.companionProcessDidExit()
+        #expect(store.activeCompanionOwnerBinding == nil)
+        #expect(FileManager.default.fileExists(atPath: ownerSocketPath.path) == false)
+        identityService.stop()
+        #expect(identityService.currentReadonlyCapabilityGrant() == nil)
+    }
+
+    @Test
     func activeCloudResponseCreatesSessionBindsAuthorityAndStartsHeartbeat() async throws {
         let cloud = MockLifecycleCloud()
         let oauth = MockLifecycleOAuth()
@@ -1897,6 +1980,91 @@ struct DesktopIdentityLifecycleServiceTests {
         )
     }
 
+    private func temporaryOwnerCapabilitySocketPath(name: String) throws -> URL {
+        let cacheDirectory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .resolvingSymlinksInPath()
+        let parent = cacheDirectory.appendingPathComponent("pl-\(UUID().uuidString.prefix(8))-\(name)", isDirectory: true)
+        return parent.appendingPathComponent("owner.sock", isDirectory: false)
+    }
+
+    private func makeOwnerBinding(
+        authority: DesktopIdentityAuthority,
+        now: Date = Date(),
+    ) throws -> DesktopCompanionOwnerBinding {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let digest = String(repeating: "a", count: 64)
+        let head = String(repeating: "b", count: 40)
+        let readback = EngineeringWorkStatusCloudReadback(
+            contractVersion: 1,
+            authority: "CLOUD_AUTHORITATIVE",
+            source: "CLOUD_CONTROL_PLANE",
+            observedAt: formatter.string(from: now),
+            freshness: "FRESH",
+            identity: EngineeringWorkStatusCloudIdentity(
+                organizationId: authority.organizationId,
+                workspaceId: authority.workspaceId,
+                sessionId: authority.sessionId,
+                deviceId: authority.deviceId,
+                membershipId: authority.membershipId,
+                authorityRevision: authority.authorityRevision,
+                sessionStatus: "ACTIVE",
+            ),
+            goal: EngineeringWorkStatusCloudGoal(
+                goalId: "goal-1",
+                goalRef: "active-goal-ref",
+                goalVersionId: "goal-version-1",
+                goalVersion: 1,
+                intentId: "intent-1",
+                intentRevision: 1,
+                intentRevisionId: "intent-revision-1",
+                intentState: "INTENT_READY",
+                frozenScopeDigest: digest,
+                terminal: false,
+            ),
+            repository: EngineeringWorkStatusCloudRepository(
+                repositoryId: "repo-1",
+                repositoryBindingId: "goal-repo-binding-1",
+                canonicalRemoteIdentity: "https://example.test/repo",
+                branch: "main",
+                inheritedHead: head,
+                inheritedStatusDigest: digest,
+                currentBranch: "main",
+                currentHead: head,
+                currentStatusDigest: digest,
+            ),
+            writer: EngineeringWorkStatusCloudWriter(
+                status: "ACTIVE",
+                writerAuthority: "ACTIVE",
+                leaseId: "writer-lease-1",
+                epoch: 1,
+                fencingToken: 1,
+                expiresAt: formatter.string(from: now.addingTimeInterval(600)),
+                reason: "fixture",
+            ),
+            authorityRevision: EngineeringWorkStatusCloudAuthorityRevision(
+                value: authority.authorityRevision,
+                status: "MATCH",
+                reason: "fixture",
+            ),
+            runtime: EngineeringWorkStatusCloudRuntime(status: "NOT_PROVEN", reason: "fixture"),
+            localObservationAttestation: EngineeringWorkStatusCloudObservationAttestation(
+                status: "ATTESTED",
+                requestId: "observation-1",
+                issuedAt: formatter.string(from: now),
+                reason: "fixture",
+            ),
+            evidence: EngineeringWorkStatusCloudEvidence(applicability: "REUSABLE", reasons: ["fixture"], contentDigest: digest),
+            evidenceCeiling: EngineeringWorkStatusCloudEvidenceCeiling(level: "FRESH_REPO_EVIDENCE", reason: "fixture"),
+            reconciliation: EngineeringWorkStatusCloudReconciliation(decision: "CONTINUE_ALLOWED", reasons: ["fixture"], contentDigest: digest),
+            provenance: [],
+            executionAuthority: false,
+            automaticContinuation: false,
+            contentDigest: digest,
+        )
+        return try #require(DesktopCompanionOwnerBinding(authority: authority, readback: readback, now: now))
+    }
+
     private func temporaryRepositoryDirectory() throws -> URL {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("planloop-desktop-repository-\(UUID().uuidString)", isDirectory: true)
@@ -1926,7 +2094,13 @@ struct DesktopIdentityLifecycleServiceTests {
     }
 }
 
-private final class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI, DesktopRepoDiscoveryCloudAPI, DesktopRepositoryBindingCloudAPI, DesktopGenesisAdmissionCloudAPI, DesktopFreshSessionWorkContextDiscoveryCloudAPI, @unchecked Sendable {
+private final class UnusedOwnerCapabilityAuthorityFetcher: AuthoritySnapshotFetching, @unchecked Sendable {
+    func fetch(_ input: AuthoritySnapshotFetchInput) async throws -> SessionAuthoritySnapshot {
+        throw AuthoritySnapshotCloudClientError.responseInvalid
+    }
+}
+
+private final class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI, DesktopRepoDiscoveryCloudAPI, DesktopRepositoryBindingCloudAPI, DesktopGenesisAdmissionCloudAPI, DesktopFreshSessionWorkContextDiscoveryCloudAPI, DesktopReadonlyCapabilityIssuanceCloudAPI, DesktopMaterialAuthorizationCloudAPI, @unchecked Sendable {
     struct DeclarationCall: Equatable {
         let repositoryId: String?
         let canonicalAlias: String
@@ -1981,6 +2155,9 @@ private final class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseClo
     var bindingResponseLocationRevisionOverride: Int?
     var bindingResponseRegistryRevisionOverride: Int?
     var bindingResponseWorkspaceIdOverride: String?
+    var readonlyCapabilityIssueCount = 0
+    var lastReadonlyCapabilitySessionId: String?
+    var lastReadonlyCapabilityAccessToken: String?
 
     static func discoveryEntry(
         repositoryId: String,
@@ -2019,6 +2196,41 @@ private final class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseClo
             pkceMethod: "S256",
             redirectUri: "com.planloop.desktop://oauth/callback",
         )
+    }
+
+    func issueReadonlyCapability(
+        accessToken: String,
+        sessionId: String,
+        ttlSeconds: Int?,
+    ) async throws -> DesktopReadonlyCapabilityGrant {
+        readonlyCapabilityIssueCount += 1
+        lastReadonlyCapabilitySessionId = sessionId
+        lastReadonlyCapabilityAccessToken = accessToken
+        return DesktopReadonlyCapabilityGrant(
+            capabilityId: "readonly-capability-1",
+            sessionId: sessionId,
+            token: "opaque.readonly-capability-token",
+            scope: .readonlyFilesystem,
+            expiresAt: Date().addingTimeInterval(Double(ttlSeconds ?? 300)),
+        )
+    }
+
+    func read(
+        capability: DesktopReadonlyCapabilityGrant,
+        owner: DesktopMaterialAuthorizationOwnerContext,
+        expectation: DesktopMaterialAuthorizationExpectation,
+    ) async throws -> OwnerCapabilityProtocolV1.MaterialAuthorizationGrant? {
+        throw CloudDeviceClientError.invalidResponse
+    }
+
+    func consume(
+        capability: DesktopReadonlyCapabilityGrant,
+        owner: DesktopMaterialAuthorizationOwnerContext,
+        expectation: DesktopMaterialAuthorizationExpectation,
+        consumptionRef: String,
+        consumedBy: String,
+    ) async throws -> OwnerCapabilityProtocolV1.MaterialAuthorizationGrant {
+        throw CloudDeviceClientError.invalidResponse
     }
 
     func fetchFreshSessionWorkContext(

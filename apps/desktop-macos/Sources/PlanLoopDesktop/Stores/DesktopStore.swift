@@ -97,12 +97,15 @@ final class DesktopStore: ObservableObject {
     let materialApprovalAdapter: any MaterialApprovalAuthoritativeAdapter
 
     private let configurationURL: URL
+    private let ownerCapabilitySocketPath: URL
     let onboardingReceiptStore: ChatGPTOnboardingReceiptStore
     private(set) var onboardingReceipt: ChatGPTOnboardingReceipt?
     private var readinessCancellables = Set<AnyCancellable>()
     private let genesisDeepLinkReceiver = GenesisAdmissionDeepLinkReceiver()
     private var managedEndpointIdentity: String?
     private var pendingCompanionOwnerBinding: DesktopCompanionOwnerBinding?
+    private(set) var activeCompanionOwnerBinding: DesktopCompanionOwnerBinding?
+    private var ownerCapabilitySocketAdapter: OwnerCapabilitySocketAdapter?
 
     init(
         runtimeService: PlanLoopRuntimeService? = nil,
@@ -115,6 +118,7 @@ final class DesktopStore: ObservableObject {
         materialApprovalAdapter: (any MaterialApprovalAuthoritativeAdapter)? = nil,
         configurationURL: URL? = nil,
         onboardingReceiptStore: ChatGPTOnboardingReceiptStore? = nil,
+        ownerCapabilitySocketPath: URL? = nil,
     ) {
         self.runtimeService = runtimeService ?? PlanLoopRuntimeService()
         self.tunnelService = tunnelService ?? CloudflareTunnelService()
@@ -130,6 +134,7 @@ final class DesktopStore: ObservableObject {
             .appendingPathComponent("PlanLoop Desktop", isDirectory: true)
         let resolvedConfigurationURL = configurationURL ?? directory.appendingPathComponent("configuration.json")
         self.configurationURL = resolvedConfigurationURL
+        self.ownerCapabilitySocketPath = ownerCapabilitySocketPath ?? OwnerCapabilitySocketAdapter.defaultSocketPath()
         self.onboardingReceiptStore = onboardingReceiptStore ?? ChatGPTOnboardingReceiptStore()
         self.configuration = Self.loadConfiguration(from: resolvedConfigurationURL)
         self.selectedRootID = configuration.roots.first?.id
@@ -548,6 +553,7 @@ final class DesktopStore: ObservableObject {
 
     private func failMCPCompatibility(_ message: String) {
         mcpCompatibilityState = .unknown
+        clearOwnerCapabilityProductPath(clearPendingBinding: true)
         runtimeService.stop()
         tunnelService.stop()
         notice = message
@@ -578,6 +584,7 @@ final class DesktopStore: ObservableObject {
     }
 
     func stopEverything() {
+        clearOwnerCapabilityProductPath(clearPendingBinding: true)
         identityLifecycleService.stop()
         authorityBrokerService.stop()
         tunnelService.stop()
@@ -677,6 +684,7 @@ final class DesktopStore: ObservableObject {
     }
 
     func signOutIdentity() {
+        clearOwnerCapabilityProductPath(clearPendingBinding: true)
         identityLifecycleService.signOut()
         authorityBrokerService.stop()
         pendingMaterialOperation = nil
@@ -915,6 +923,10 @@ final class DesktopStore: ObservableObject {
                 )
                 if let authority = self.identityLifecycleService.currentAuthority,
                    let binding = DesktopCompanionOwnerBinding(authority: authority, readback: authoritative) {
+                    if self.activeCompanionOwnerBinding != binding {
+                        self.stopOwnerCapabilitySocket()
+                        self.activeCompanionOwnerBinding = nil
+                    }
                     self.pendingCompanionOwnerBinding = binding
                     self.bindCompanionOwnerIfAvailable()
                 }
@@ -929,8 +941,72 @@ final class DesktopStore: ObservableObject {
     /// exact Goal/repository/HEAD and active writer fencing identity.
     private func bindCompanionOwnerIfAvailable() {
         guard let binding = pendingCompanionOwnerBinding else { return }
-        if runtimeService.bindCompanionOwner(binding) {
-            pendingCompanionOwnerBinding = nil
+        recordCompanionOwnerBindingDelivery(
+            binding,
+            succeeded: runtimeService.bindCompanionOwner(binding),
+        )
+    }
+
+    /// Records the result of the existing Companion owner-binding write. A
+    /// successful delivery is the only source for the active binding used by
+    /// the sibling Owner Capability socket.
+    func recordCompanionOwnerBindingDelivery(
+        _ binding: DesktopCompanionOwnerBinding,
+        succeeded: Bool,
+    ) {
+        guard succeeded else {
+            stopOwnerCapabilitySocket()
+            activeCompanionOwnerBinding = nil
+            return
+        }
+        activeCompanionOwnerBinding = binding
+        pendingCompanionOwnerBinding = nil
+        startOwnerCapabilitySocketIfReady()
+    }
+
+    func companionProcessDidExit() {
+        clearOwnerCapabilityProductPath(clearPendingBinding: true)
+    }
+
+    private func clearOwnerCapabilityProductPath(clearPendingBinding: Bool) {
+        stopOwnerCapabilitySocket()
+        activeCompanionOwnerBinding = nil
+        if clearPendingBinding { pendingCompanionOwnerBinding = nil }
+    }
+
+    private func stopOwnerCapabilitySocket() {
+        ownerCapabilitySocketAdapter?.stop()
+        ownerCapabilitySocketAdapter = nil
+    }
+
+    private func startOwnerCapabilitySocketIfReady() {
+        guard ownerCapabilitySocketAdapter == nil,
+              activeCompanionOwnerBinding != nil,
+              identityLifecycleService.currentReadonlyCapabilityGrant() != nil,
+              let runAuthorityVerifier = authorityBrokerService.ownerCapabilitySnapshotFetcher(),
+              let materialAuthorizationBackend = identityLifecycleService.currentMaterialAuthorizationCloudAPI() else {
+            return
+        }
+
+        let lifecycleService = identityLifecycleService
+        let service = DesktopOwnerCapabilityService(
+            currentOwnerBinding: { [weak self] in
+                await MainActor.run { self?.activeCompanionOwnerBinding }
+            },
+            currentReadonlyCapabilityGrant: { [weak lifecycleService] in
+                guard let lifecycleService else { return nil }
+                return await lifecycleService.currentReadonlyCapabilityGrant()
+            },
+            runAuthorityVerifier: runAuthorityVerifier,
+            materialAuthorizationBackend: materialAuthorizationBackend,
+        )
+        let adapter = OwnerCapabilitySocketAdapter(path: ownerCapabilitySocketPath, service: service)
+        do {
+            try adapter.start()
+            ownerCapabilitySocketAdapter = adapter
+        } catch {
+            adapter.stop()
+            notice = "Owner Capability 本機通訊端無法安全啟動；重大授權回呼保持關閉。"
         }
     }
 
@@ -964,6 +1040,7 @@ final class DesktopStore: ObservableObject {
     }
 
     private func applyIdentityAuthority(_ authority: DesktopIdentityAuthority?) {
+        clearOwnerCapabilityProductPath(clearPendingBinding: true)
         authorityBrokerService.stop()
         if let authority {
             var updatedConfiguration = configuration
@@ -1031,6 +1108,9 @@ final class DesktopStore: ObservableObject {
                             // diagnostics and the lifecycle remains closed.
                             self?.notice = "Companion bridge 保持 fail closed；等待有效 Cloud authority。"
                         },
+                        onExit: { [weak self] _ in
+                            self?.companionProcessDidExit()
+                        },
                     ) else {
                         self.notice = "Companion artifact 尚未可用；8888 維持獨立，execution 保持 fail closed。"
                         return
@@ -1039,6 +1119,7 @@ final class DesktopStore: ObservableObject {
                     self.tunnelService.start(configuration: self.configuration)
                 },
                 onExit: { [weak self] in
+                    self?.clearOwnerCapabilityProductPath(clearPendingBinding: true)
                     self?.chatGPTReadbackIngress.stop()
                     self?.tunnelService.stop()
                 },
@@ -1050,6 +1131,7 @@ final class DesktopStore: ObservableObject {
             managedEndpointIdentity = nil
             chatGPTReadbackIngress.stop()
             tunnelService.stop()
+            clearOwnerCapabilityProductPath(clearPendingBinding: true)
             runtimeService.stop()
         }
         refreshProductReadiness()

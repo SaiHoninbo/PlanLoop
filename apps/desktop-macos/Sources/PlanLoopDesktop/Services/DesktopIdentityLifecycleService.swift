@@ -482,6 +482,9 @@ final class DesktopIdentityLifecycleService: ObservableObject {
     /// Genesis admission consumes it inside this lifecycle owner.
     private var activeCloud: (any DesktopIdentityCloudAPI)?
     private var activeCredential: StoredOAuthCredential?
+    /// Short-lived Cloud capability held only while its exact authenticated
+    /// authority session is active. It is never persisted or sent to a child.
+    private var activeReadonlyCapabilityGrant: DesktopReadonlyCapabilityGrant?
     private var activeLifecycleConfiguration: DesktopIdentityLifecycleConfiguration?
     private var pendingEnrollmentContext: PendingEnrollmentApprovalContext?
     private var activeDesktopLease: ActiveDesktopLeaseContext?
@@ -518,6 +521,26 @@ final class DesktopIdentityLifecycleService: ObservableObject {
     }
 
     var currentAuthority: DesktopIdentityAuthority? { activeAuthority }
+
+    /// Returns only an unexpired, session-bound capability from this lifecycle
+    /// owner. The OAuth credential remains private to this service.
+    func currentReadonlyCapabilityGrant(now: Date = Date()) -> DesktopReadonlyCapabilityGrant? {
+        guard let grant = activeReadonlyCapabilityGrant,
+              let authority = activeAuthority,
+              grant.sessionId == authority.sessionId,
+              grant.expiresAt > now else {
+            activeReadonlyCapabilityGrant = nil
+            return nil
+        }
+        return grant
+    }
+
+    /// Exposes the existing Cloud adapter through its narrow material
+    /// authorization interface, without exposing OAuth credential state.
+    func currentMaterialAuthorizationCloudAPI() -> (any DesktopMaterialAuthorizationCloudAPI)? {
+        guard activeAuthority != nil else { return nil }
+        return activeCloud as? any DesktopMaterialAuthorizationCloudAPI
+    }
 
     /// Reads the Cloud-owned engineering work status through an explicit
     /// read-only capability. OAuth credentials remain inside this lifecycle
@@ -777,6 +800,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         activeAuthority = nil
         activeCloud = nil
         activeCredential = nil
+        activeReadonlyCapabilityGrant = nil
         activeLifecycleConfiguration = nil
         onManagedTransportBootstrapReady?(nil)
         pendingEnrollmentContext = nil
@@ -1637,6 +1661,10 @@ final class DesktopIdentityLifecycleService: ObservableObject {
             repositoryBindings: managedRepositoryBindings,
         )
         activeAuthority = authority
+        await issueReadonlyCapabilityIfAvailable(
+            accessToken: accessToken,
+            authority: authority,
+        )
 
         // Transport bootstrap is requested only after the complete Desktop
         // authority has been materialized (ACTIVE device, lease, session and
@@ -1861,6 +1889,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         activeAuthority = nil
         activeCloud = nil
         activeCredential = nil
+        activeReadonlyCapabilityGrant = nil
         activeLifecycleConfiguration = nil
         onManagedTransportBootstrapReady?(nil)
         pendingEnrollmentContext = nil
@@ -1870,6 +1899,54 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         snapshot.deviceId = ""
         snapshot.sessionId = ""
         snapshot.message = message
+    }
+
+    private func issueReadonlyCapabilityIfAvailable(
+        accessToken: String,
+        authority: DesktopIdentityAuthority,
+    ) async {
+        activeReadonlyCapabilityGrant = nil
+        guard activeAuthority == authority,
+              let issuer = activeCloud as? any DesktopReadonlyCapabilityIssuanceCloudAPI,
+              let credential = activeCredential,
+              credential.tokens.accessToken == accessToken else {
+            trace("readonlyCapability.unavailable", detail: "active authority, credential, or Cloud issuer missing")
+            return
+        }
+
+        do {
+            let grant = try await issuer.issueReadonlyCapability(
+                accessToken: credential.tokens.accessToken,
+                sessionId: authority.sessionId,
+                ttlSeconds: nil,
+            )
+            let stillCurrentCredential = activeCredential?.tokens.accessToken == credential.tokens.accessToken
+            guard activeAuthority == authority,
+                  stillCurrentCredential,
+                  grant.sessionId == authority.sessionId,
+                  grant.scope == .readonlyFilesystem,
+                  grant.expiresAt > Date(),
+                  Self.isBoundedOpaqueValue(grant.capabilityId, maximumUTF8Length: 256),
+                  Self.isBoundedOpaqueValue(grant.token, maximumUTF8Length: 4_096) else {
+                trace("readonlyCapability.rejected", detail: "Cloud grant did not match active session custody")
+                return
+            }
+            activeReadonlyCapabilityGrant = grant
+            trace("readonlyCapability.ready", detail: "session-bound; memory-only")
+        } catch {
+            // Capability issuance is a sibling product plane. Cloud identity
+            // remains active, while owner-capability callbacks stay closed.
+            trace("readonlyCapability.unavailable", detail: "errorType=\(String(reflecting: type(of: error)))")
+        }
+    }
+
+    private static func isBoundedOpaqueValue(_ value: String, maximumUTF8Length: Int) -> Bool {
+        !value.isEmpty
+            && value.utf8.count <= maximumUTF8Length
+            && value.unicodeScalars.allSatisfy {
+                !CharacterSet.whitespacesAndNewlines.contains($0)
+                    && !CharacterSet.controlCharacters.contains($0)
+            }
     }
 
     private func releaseDesktopLeaseIfHeld() {

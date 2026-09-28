@@ -106,6 +106,47 @@ struct AuthorityBrokerServiceTests {
     }
 
     @Test
+    func ownerCapabilitySnapshotFetcherReusesBrokerPathAndRejectsOtherSession() async throws {
+        let recorder = RecordingAuthorityFetcher()
+        let socketPath = try temporarySocketPath()
+        let service = AuthorityBrokerService(snapshotFetcher: recorder, socketPath: socketPath)
+        service.start(configuration: configuration(activeSessionId: "session-1"))
+        defer {
+            service.stop()
+            try? FileManager.default.removeItem(at: socketPath.deletingLastPathComponent())
+        }
+
+        let fetcher = try #require(service.ownerCapabilitySnapshotFetcher())
+        let input = AuthoritySnapshotFetchInput(
+            deviceId: "device-1",
+            sessionId: "session-1",
+            requestId: "owner-request-1",
+            runId: "owner-run-1",
+            purpose: .executionGate,
+            expectedAuthorityRevision: 7,
+        )
+        let snapshot = try await fetcher.fetch(input)
+        #expect(snapshot.requestId == input.requestId)
+        #expect(snapshot.runId == input.runId)
+        #expect(recorder.inputs == [input])
+
+        do {
+            _ = try await fetcher.fetch(AuthoritySnapshotFetchInput(
+                deviceId: "device-1",
+                sessionId: "session-2",
+                requestId: "owner-request-2",
+                runId: "owner-run-2",
+                purpose: .executionGate,
+                expectedAuthorityRevision: 7,
+            ))
+            Issue.record("Broker-bound authority fetch must reject a non-current session")
+        } catch {
+            #expect(error is AuthoritySnapshotCloudClientError)
+        }
+        #expect(recorder.inputs == [input])
+    }
+
+    @Test
     func mismatchingReturnedAuthorityRevisionFailsClosed() async throws {
         let fetcher = RecordingAuthorityFetcher()
         fetcher.returnedAuthorityRevision = 8
@@ -227,6 +268,9 @@ private final class RecordingAuthorityFetcher: AuthoritySnapshotFetching, @unche
 
     func fetch(_ input: AuthoritySnapshotFetchInput) async throws -> SessionAuthoritySnapshot {
         inputs.append(input)
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let now = Date()
         return .active(ActiveAuthoritySnapshot(
             snapshotVersion: 1,
             snapshotKind: .activeAuthority,
@@ -243,8 +287,8 @@ private final class RecordingAuthorityFetcher: AuthoritySnapshotFetching, @unche
             expectedAuthorityRevision: input.expectedAuthorityRevision,
             sessionStatus: .active,
             deviceStatus: .active,
-            observedAt: "2026-07-20T00:00:00.000Z",
-            expiresAt: "2026-07-20T00:01:00.000Z",
+            observedAt: formatter.string(from: now),
+            expiresAt: formatter.string(from: now.addingTimeInterval(60)),
             classificationReasons: [],
         ))
     }

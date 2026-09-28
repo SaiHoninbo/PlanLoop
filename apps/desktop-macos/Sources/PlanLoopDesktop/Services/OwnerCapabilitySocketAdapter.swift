@@ -18,6 +18,13 @@ final class OwnerCapabilitySocketAdapter: @unchecked Sendable {
         self.transport = SecureUnixRequestResponseTransport(path: path, maximumFrameSize: maximumFrameSize)
     }
 
+    static func defaultSocketPath() -> URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("PlanLoop Desktop", isDirectory: true)
+            .appendingPathComponent("runtime", isDirectory: true)
+            .appendingPathComponent("owner-capability.sock", isDirectory: false)
+    }
+
     func start() throws {
         let service = self.service
         try transport.start(

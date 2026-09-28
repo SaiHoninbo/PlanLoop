@@ -75,6 +75,59 @@ final class AuthorityBrokerService: ObservableObject {
         start(configuration: configuration)
     }
 
+    /// Provides Owner Capability with the same configured snapshot path used
+    /// by this broker. The adapter stays bound to this service so a stop,
+    /// reconfiguration, or session rotation invalidates in-flight requests.
+    func ownerCapabilitySnapshotFetcher() -> (any AuthoritySnapshotFetching)? {
+        guard snapshot.state == .ready,
+              currentConfiguration != nil,
+              fetcher != nil else { return nil }
+        return AuthorityBrokerSnapshotFetcherAdapter { [weak self] input in
+            guard let self else { throw AuthoritySnapshotCloudClientError.responseInvalid }
+            return try await self.fetchOwnerCapabilitySnapshot(input)
+        }
+    }
+
+    private func fetchOwnerCapabilitySnapshot(
+        _ input: AuthoritySnapshotFetchInput,
+    ) async throws -> SessionAuthoritySnapshot {
+        guard snapshot.state == .ready,
+              let configuration = currentConfiguration,
+              let activeSessionId = configuration.activeSessionId.nilIfEmpty,
+              let fetcher,
+              input.purpose == .executionGate,
+              input.expectedAuthorityRevision.map({ $0 >= 1 }) == true,
+              input.deviceId == configuration.enrolledDeviceId,
+              input.sessionId == activeSessionId else {
+            throw AuthoritySnapshotCloudClientError.responseBindingMismatch
+        }
+
+        let generation = configurationGeneration
+        let fetched = try await fetcher.fetch(input)
+        guard generation == configurationGeneration,
+              snapshot.state == .ready,
+              currentConfiguration?.activeSessionId == activeSessionId,
+              currentConfiguration?.enrolledDeviceId == input.deviceId else {
+            throw AuthoritySnapshotCloudClientError.responseBindingMismatch
+        }
+
+        let encoded = try JSONEncoder().encode(fetched)
+        let validated = try SessionAuthoritySnapshot.decodeStrict(encoded)
+        guard validated.requestId == input.requestId,
+              validated.runId == input.runId,
+              validated.purpose == .executionGate,
+              validated.sessionId == activeSessionId,
+              validated.deviceId == input.deviceId,
+              validated.expectedAuthorityRevision == input.expectedAuthorityRevision,
+              case let .active(active) = validated,
+              active.authorityRevision == input.expectedAuthorityRevision,
+              let expiresAt = OwnerCapabilityProtocolV1DateFormatter.parse(active.expiresAt),
+              expiresAt > Date() else {
+            throw AuthoritySnapshotCloudClientError.responseBindingMismatch
+        }
+        return validated
+    }
+
     func handle(_ request: AuthorityBrokerRequest) async -> AuthorityBrokerResult {
         guard snapshot.state == .ready,
               let configuration = currentConfiguration,
@@ -190,6 +243,18 @@ final class AuthorityBrokerService: ObservableObject {
         if let code = error as? AuthorityBrokerSocketError { return code.errorDescription ?? "SOCKET_ERROR" }
         if let code = error as? AuthorityBrokerProtocolError { return code.errorDescription ?? "PROTOCOL_ERROR" }
         return "START_FAILED"
+    }
+}
+
+private final class AuthorityBrokerSnapshotFetcherAdapter: AuthoritySnapshotFetching, @unchecked Sendable {
+    private let operation: @Sendable (AuthoritySnapshotFetchInput) async throws -> SessionAuthoritySnapshot
+
+    init(operation: @escaping @Sendable (AuthoritySnapshotFetchInput) async throws -> SessionAuthoritySnapshot) {
+        self.operation = operation
+    }
+
+    func fetch(_ input: AuthoritySnapshotFetchInput) async throws -> SessionAuthoritySnapshot {
+        try await operation(input)
     }
 }
 
