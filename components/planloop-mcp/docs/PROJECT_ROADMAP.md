@@ -1677,3 +1677,298 @@ roadmap entry is not itself test evidence. D3's
 `NO_PRODUCTION_CALLER_OBSERVED` records the fresh source search result, while
 D5 separates the compiler's local elimination rule from the absent product
 caller, live applicability feed, and unproven runtime effect.
+
+## 2026-09-28 fresh P0 owner-capability reuse audit
+
+This source-only audit follows the C2/C3 local commit. It records source
+discovery only; no P0 source delta or P0 test execution was performed. Git
+readback was repeated immediately before this record was added.
+
+```yaml
+audit_readback_before_roadmap_edit:
+  branch: main
+  head: 3b21769b6113b3ae89ddafea64ad99c28c4aa175
+  origin_main_local_tracking_ref: 90cfd677300f91fbbfb3841cbfffc6c597e5af0a
+  origin_is_ancestor_of_head: true
+  ahead_by: 2
+  behind_by: 0
+  unstaged_paths: 14
+  staged_paths: 0
+audit_readback_after_roadmap_edit:
+  unstaged_paths: 15
+  staged_paths: 0
+  added_by_this_record: components/planloop-mcp/docs/PROJECT_ROADMAP.md
+  protected_donor_paths_preserved: 6
+  unknown_donor_paths_preserved: 2
+  preexisting_c1_d1_d4_paths_preserved: 6
+  live_remote_revalidated: false
+
+lane_a_p0_source_audit:
+  authority_broker_socket_primitive: PRESENT
+  authority_broker_protocol_scope: AUTHORITY_SNAPSHOT_ONLY
+  owner_capability_request_response_contract: ABSENT
+  bundled_child_active_runtime_activation: ABSENT
+  bundled_child_entrypoint: CONSTRUCTION_ONLY
+  production_run_companion_process_caller: NOT_OBSERVED
+  production_managed_companion_runtime_caller: NOT_OBSERVED
+  cloud_operation_reuse:
+    read_context:
+      existing_sources: [FRESH_SESSION_WORK_CONTEXT, ENGINEERING_WORK_STATUS]
+      exact_owner_callback_adapter: ABSENT
+    material_authorization_read_consume:
+      existing_cloud_service_and_routes: PRESENT
+      desktop_cloud_device_client_wrapper: NOT_OBSERVED
+      owner_callback_adapter: ABSENT
+    trusted_runtime_provision_readiness_execute_reconcile_retire:
+      exact_cloud_product_operations: NOT_OBSERVED
+      managed_execution_authority_equivalent: false
+      managed_execution_authority_actual_scope: WRITER_CUSTODY_READ_AND_RELEASE
+  production_runtime_inputs:
+    canonical_repository_path: POSSIBLE_LOCAL_BINDING_SOURCE_BUT_EXACT_ACTIVE_BINDING_USE_NOT_PROVEN
+    isolated_workspace_root: NO_EXISTING_DESKTOP_OWNER_OBSERVED
+    codex_binary_path: NO_EXISTING_DESKTOP_OR_BUNDLE_OWNER_OBSERVED
+    reader_delegate_journal_path: NOT_FULLY_AUDITED
+  status: BLOCKED_REQUIRED_PRODUCTION_INPUT_OWNER_NOT_FOUND
+  forbidden_shortcut: DO_NOT_SYNTHESIZE_RUNTIME_PATH_OR_CLOUD_OPERATION
+  p0_test_execution_this_audit: NONE
+  runtime_proven: false
+  live_product_proven: false
+
+secondary_readonly_audit:
+  c3:
+    cloud_goal_graph_caller: PRESENT
+    per_claim_engineering_reality_governance_producer: NOT_OBSERVED
+    goal_claim_bound_evidence_applicability_producer: NOT_OBSERVED
+    missing_feeds_remain_null_and_unproven: true
+  d2:
+    typed_execution_boundary_production_caller: NOT_OBSERVED
+  d3:
+    continuation_dag_production_caller: NOT_OBSERVED
+  d5:
+    compiler_rule: PRESENT
+    production_compiler_caller: NOT_OBSERVED
+    live_applicability_feed: NOT_PROVEN
+```
+
+The matching source supports reusing `AuthorityBrokerSocket` as a local
+transport primitive without changing `AuthorityBrokerProtocol`. Cloud has
+fresh-session/work-status read surfaces and Material Authorization
+read/consume surfaces, but the Desktop owner callback adapters are absent.
+The existing `managedExecutionAuthority` only reads repository/writer custody
+and releases a writer lease; it does not implement the Trusted Operator
+runtime lifecycle. The production Companion entrypoint still accepts only
+startup hello and owner binding, and the runtime constructor's required
+`codexBinaryPath` has no observed Desktop or bundle owner. Per the accepted
+fail-closed constraint, P0 remains blocked at production-input ownership;
+this audit does not authorize placeholder paths or inferred Cloud operations.
+
+The C3 Cloud projection caller receives coverage and contradiction-search
+evaluations, while per-claim governance and evidence applicability remain
+explicitly absent. The current shared evidence-applicability evaluator is
+used by engineering-context/work-status paths; no exact Goal/Claim-bound
+producer was observed. D2, D3, and D5 have contract/compiler source, but the
+current graph has no production caller for their respective execution
+boundary or continuation compiler. These findings are source search results,
+not runtime proof.
+
+## 2026-09-28 source maturity calibration
+
+This read-only review recalibrates implementation maturity against the
+committed local source at `3b21769b6113b3ae89ddafea64ad99c28c4aa175` and the
+existing C1/D1/D4 working-tree source. No tests were run for this calibration;
+test results above remain prior execution evidence.
+
+```yaml
+lane_a_p0:
+  runtime_contracts_and_composition: PRESENT
+  owner_socket_primitive_reuse: SUPPORTED
+  desktop_authenticated_product_callback_adapter: ABSENT
+  active_child_runtime_activation: ABSENT
+  trusted_runtime_product_callback_producer: NOT_PROVEN
+  material_authorization_desktop_adapter: NOT_PROVEN
+  codex_binary_path_owner: NOT_PROVEN
+  isolated_workspace_root_owner: NOT_PROVEN
+  status: BLOCKED_ON_REQUIRED_OWNER_INPUTS_AND_PRODUCT_WIRING
+  six_cloud_rest_routes_required: NOT_PROVEN
+
+lane_c:
+  goal_claim_coverage_projection: IMPLEMENTED
+  cloud_goal_claim_graph_readback: WIRED
+  contradiction_search_proof_contract_and_evaluator: IMPLEMENTED
+  cloud_contradiction_scan_route_and_graph_readback: WIRED
+  goal_scoped_governance_convergence: IMPLEMENTED
+  cloud_readback_convergence_caller: WIRED
+  per_claim_engineering_reality_governance_feed: MISSING
+  per_claim_evidence_applicability_feed: MISSING
+  projection_execution_authority: NONE
+
+lane_d:
+  typed_execution_boundary_v1:
+    source: IMPLEMENTED
+    production_caller: NOT_OBSERVED
+  goal_to_continuation_dag_compiler:
+    source: IMPLEMENTED
+    targeted_test_source: PRESENT
+    production_caller: NOT_OBSERVED
+  evidence_reuse:
+    exact_reuse_predicate: IMPLEMENTED
+    compile_time_verifier_lane_elimination: IMPLEMENTED
+    live_goal_bound_applicability_feed: NOT_PROVEN
+    production_compiler_caller: NOT_OBSERVED
+    runtime_work_elimination: NOT_PROVEN
+
+verification_for_this_calibration:
+  tests_run: NONE
+  runtime_proven: false
+  live_product_proven: false
+```
+
+The Cloud contradiction-search service is called from `buildCloudApp`, whose
+production server path is present; it persists bounded proof evidence and the
+claim-graph readback evaluates it. Goal-scoped convergence is likewise called
+from `readGoalClaimGraph`, but that caller still supplies `governance: null`
+and `evidenceApplicability: null` for each claim. The shared convergence
+compiler is implemented and rejects those missing feeds rather than
+upgrading them to `PROVEN`.
+
+`TypedExecutionBoundaryV1` and `compileGoalToContinuationDag()` are source
+implementations, but the current inbound call graph shows tests for D2 and
+tests plus an internal reference for D3, with no production execution-path
+caller. D5's compiler records an elimination proof and skips adding a
+verifier lane when the evidence, latest verification, exact claim/obligation
+binding, digests, and applicability are all reusable. That compile-time rule
+does not prove a live Goal-bound applicability producer or runtime work
+elimination.
+
+Trusted Runtime lifecycle contracts and composition exist in Companion
+source. The remaining P0 gap is their authenticated Desktop product producer
+and activation wiring, alongside the still-unowned production
+`codexBinaryPath` and `isolatedWorkspaceRoot` inputs. This distinction avoids
+describing existing Runtime contracts as absent while keeping product closure
+blocked and fail-closed.
+
+## 2026-09-28 same-goal readiness and feed audit
+
+This continuation re-read the local worktree and refreshed the Codebase Memory
+index before checking call sites. The index refresh used `persistence: false`;
+the audit and test run did not modify the existing source donors. The only
+Roadmap edit is this task-owned addendum.
+
+```yaml
+fresh_readback:
+  branch: main
+  head: 3b21769b6113b3ae89ddafea64ad99c28c4aa175
+  origin_main_local_tracking_ref: 90cfd677300f91fbbfb3841cbfffc6c597e5af0a
+  origin_is_ancestor_of_head: true
+  ahead_by: 2
+  behind_by: 0
+  unstaged_paths: 19
+  staged_paths: 0
+  live_remote_revalidated: false
+  protected_donor_paths_preserved: 6
+  c1_d1_d4_donor_paths_preserved: 6
+  unknown_browser_donor_paths_preserved: 6
+  newly_observed_unowned_paths:
+    - apps/browser-extension/src/content/chatgpt/settings.ts
+    - apps/browser-extension/src/shared/settingsDefaults.ts
+    - apps/browser-extension/src/shared/settingsNormalization.ts
+    - apps/browser-extension/src/shared/settingsSchema.ts
+  task_owned_roadmap_path: 1
+
+lane_a_p0:
+  configured_repo_root_and_cloud_binding_source: PRESENT
+  active_runtime_use_of_exact_bound_path: ABSENT
+  codex_binary_product_owner: NOT_FOUND
+  isolated_workspace_root_product_owner: NOT_FOUND
+  desktop_authenticated_owner_callback_transport: ABSENT
+  cloud_material_authorization_read_consume_routes: PRESENT
+  desktop_material_authorization_adapter: ABSENT
+  trusted_operator_runtime_cloud_lifecycle_producers: NOT_FOUND
+  status: BLOCKED_REQUIRED_PRODUCT_OWNER_AND_CALLBACK_PRODUCERS
+
+lane_b:
+  structural_graph_provider_contract: PRESENT
+  fake_provider_contract_tests: PRESENT
+  production_codebase_memory_adapter: ABSENT
+  product_second_mcp_client_transport_and_configuration: ABSENT
+  provider_transport_status: BLOCKED_NOT_PROVEN
+  reason: NO_CONNECTED_PROVIDER_IDENTITY_OR_DISCOVERED_TOOL_SCHEMAS
+  system_boundary_snapshot_projection_and_tests: PRESENT
+  system_boundary_product_caller: ABSENT
+  explicit_head_worktree_identity_observed_at_fields: ABSENT
+
+lane_c:
+  goal_claim_v2_to_persisted_claim_coverage_binding: PRESENT
+  cloud_goal_graph_readback: PRESENT
+  strict_per_claim_engineering_governance_feed: ABSENT
+  goal_bound_evidence_applicability_feed: ABSENT
+  cloud_convergence_inputs: [GOVERNANCE_NULL, EVIDENCE_APPLICABILITY_NULL]
+  reason: TYPED_AUTHORITY_SOURCE_AND_CURRENT_DEPENDENCY_FACTS_UNAVAILABLE
+  unsafe_inferences_rejected:
+    - GENERIC_SUPPORTS_TO_ENGINEERING_PROVEN
+    - VERIFIER_ID_TO_AUTHORITATIVE
+    - UNBOUND_EVIDENCE_TO_REUSABLE
+
+lane_d:
+  typed_execution_boundary_source: PRESENT
+  typed_execution_boundary_production_caller: ABSENT
+  goal_continuation_dag_compiler_source: PRESENT
+  goal_continuation_dag_production_caller: ABSENT
+  evidence_reuse_elimination_rule: PRESENT
+  live_goal_bound_applicability_feed: ABSENT
+  d4_event_driven_source: PRESENT_IN_DIRTY_DONOR
+  d4_runtime_product_proof: ABSENT
+
+verification_this_continuation:
+  codex_companion_build: PASS
+  codex_companion_tests: {total: 190, passed: 188, failed: 0, skipped: 2}
+  test_scope: PACKAGE_SUITE_AFTER_BUILD
+  full_repository_suite: NOT_RUN
+  runtime_proven: false
+  live_product_proven: false
+
+goal_readiness:
+  safe_source_writer_delta_ready: NONE
+  p0: BLOCKED_REQUIRED_PRODUCT_OWNER_DECISION
+  lane_b: BLOCKED_EXTERNAL_PROVIDER_TRANSPORT_NOT_PROVEN
+  lane_c: BLOCKED_TYPED_GOVERNANCE_AND_APPLICABILITY_FACTS_NOT_PERSISTED
+  lane_d: BLOCKED_PRODUCTION_INPUT_ASSEMBLY_AND_CALLER_ABSENT
+  system_boundary: PARTIAL_OR_NOT_PROVEN_NO_PRODUCTION_MATERIALIZATION
+  local_commit_created: false
+  push_executed: false
+```
+
+The P0 audit narrows the repository-binding status: Desktop has configured
+`RepoRoot` and a Cloud-bound repository identity, but no active runtime caller
+passes the exact bound path into `createProductionManagedCompanionRuntime()`.
+The production owners for `codexBinaryPath` and `isolatedWorkspaceRoot`, the
+Desktop callback adapter, and Trusted Operator lifecycle producers remain
+absent. Existing Cloud Material Authorization read/consume routes do not
+provide the missing Desktop adapter or runtime lifecycle callbacks.
+
+The C3 readback binds a GoalContractV2 claim key to exactly one persisted Goal
+Claim row for coverage. It does not establish Engineering Reality claim
+domain/kind/subject, typed evidence authority/source/revision/supersession, or
+the current repository/runtime dependency tuple required by the strict
+reconciler and applicability evaluator. The Cloud caller therefore continues
+to send null feeds. The stable contract claim key versus persisted Claim ID
+also needs an explicit identity decision before a producer can be wired.
+
+The Lane B audit found no product-owned second-MCP client, endpoint
+configuration, or connected provider metadata/tool schemas. The existing
+Codebase Memory developer MCP connection is not PlanLoop product transport;
+the browser-extension runtime-cache validator only checks artifact metadata
+and compressed-file presence. The accepted dual-MCP contract forbids inventing
+provider schemas or proxying the private graph database. SystemBoundary remains
+a derived shared-contract projection with no product caller, and cannot be
+materialized as proven without its required structural, governance, evidence,
+and active-runtime feeds.
+
+The Companion package build passed and its test suite passed 188 of 190 tests;
+two tests were skipped. The executed suite contains the D4 cases that start
+independent READY READONLY and VERIFIER lanes together, start newly ready work
+while unrelated work remains active, and keep writers serialized. This is
+local source/test evidence only. D4 donor files were not edited, and neither a
+runtime probe nor live product closure was established. With these feeds and
+product callers absent, there is no safe production-wiring source delta to
+write in this continuation; the remaining lanes stay independently blocked.
