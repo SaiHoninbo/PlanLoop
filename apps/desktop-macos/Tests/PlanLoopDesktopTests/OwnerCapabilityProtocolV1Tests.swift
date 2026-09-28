@@ -34,8 +34,12 @@ final class OwnerCapabilityProtocolV1Tests: XCTestCase {
             let json = try XCTUnwrap(fixture["json"])
             let data = try JSONSerialization.data(withJSONObject: json, options: [.sortedKeys])
             do {
-                _ = try OwnerCapabilityProtocolV1.decodeResponse(data)
+                let response = try OwnerCapabilityProtocolV1.decodeResponse(data)
                 XCTAssertEqual(expected, "ACCEPT", "response fixture: \(name)")
+                if expected == "ACCEPT" {
+                    let encoded = try OwnerCapabilityProtocolV1.encodeResponse(response)
+                    XCTAssertEqual(try OwnerCapabilityProtocolV1.decodeResponse(encoded), response, "response encoder round trip: \(name)")
+                }
             } catch let error as OwnerCapabilityProtocolV1.ParseError {
                 XCTAssertEqual(error.code.rawValue, expected, "response fixture: \(name)")
             } catch {

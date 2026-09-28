@@ -60,15 +60,15 @@ enum OwnerCapabilityProtocolV1 {
 
     /// Exact wire snapshot of the existing Companion MaterialAuthorizationGrant.
     /// organizationId remains in owner/Cloud context and is not a grant field.
-    struct MaterialAuthorizationGrant: Equatable {
-        enum Status: String {
+    struct MaterialAuthorizationGrant: Codable, Equatable, Sendable {
+        enum Status: String, Codable, Sendable {
             case active = "ACTIVE"
             case consumed = "CONSUMED"
             case expired = "EXPIRED"
             case revoked = "REVOKED"
         }
 
-        enum ReplayPolicy: String {
+        enum ReplayPolicy: String, Codable, Sendable {
             case replayableUntilConsumed = "REPLAYABLE_UNTIL_CONSUMED"
             case singleUse = "SINGLE_USE"
         }
@@ -91,9 +91,62 @@ enum OwnerCapabilityProtocolV1 {
         let consumedAt: String?
         let consumedBy: String?
         let consumptionRef: String?
+
+        private enum CodingKeys: String, CodingKey {
+            case contractVersion
+            case approvalRef
+            case goalId
+            case operation
+            case scopeDigest
+            case targetDigest
+            case planDigest
+            case authorityRevision
+            case approvedAt
+            case expiresAt
+            case status
+            case replayPolicy
+            case replayCount
+            case lastReplayedAt
+            case consumedAt
+            case consumedBy
+            case consumptionRef
+        }
+
+        func encode(to encoder: Encoder) throws {
+            var container = encoder.container(keyedBy: CodingKeys.self)
+            try container.encode(contractVersion, forKey: .contractVersion)
+            try container.encode(approvalRef, forKey: .approvalRef)
+            try container.encode(goalId, forKey: .goalId)
+            try container.encode(operation, forKey: .operation)
+            try container.encode(scopeDigest, forKey: .scopeDigest)
+            try Self.encodeNullable(targetDigest, forKey: .targetDigest, to: &container)
+            try Self.encodeNullable(planDigest, forKey: .planDigest, to: &container)
+            try container.encode(authorityRevision, forKey: .authorityRevision)
+            try container.encode(approvedAt, forKey: .approvedAt)
+            try Self.encodeNullable(expiresAt, forKey: .expiresAt, to: &container)
+            try container.encode(status, forKey: .status)
+            try container.encode(replayPolicy, forKey: .replayPolicy)
+            try container.encode(replayCount, forKey: .replayCount)
+            try Self.encodeNullable(lastReplayedAt, forKey: .lastReplayedAt, to: &container)
+            try Self.encodeNullable(consumedAt, forKey: .consumedAt, to: &container)
+            try Self.encodeNullable(consumedBy, forKey: .consumedBy, to: &container)
+            try Self.encodeNullable(consumptionRef, forKey: .consumptionRef, to: &container)
+        }
+
+        private static func encodeNullable<T: Encodable>(
+            _ value: T?,
+            forKey key: CodingKeys,
+            to container: inout KeyedEncodingContainer<CodingKeys>,
+        ) throws {
+            if let value {
+                try container.encode(value, forKey: key)
+            } else {
+                try container.encodeNil(forKey: key)
+            }
+        }
     }
 
-    struct MaterialAuthorizationContext: Equatable {
+    struct MaterialAuthorizationContext: Codable, Equatable, Sendable {
         let authenticated: Bool
         let organizationId: String
         let workspaceId: String
@@ -117,6 +170,58 @@ enum OwnerCapabilityProtocolV1 {
         case read(requestId: String, MaterialAuthorizationGrant)
         case consume(requestId: String, MaterialAuthorizationGrant)
         case rejected(requestId: String, operation: String, code: RejectionCode)
+    }
+
+    /// The protocol's only response serializer. Keep transport and service
+    /// failures on this path so they cannot drift into hand-built envelopes.
+    static func encodeResponse(_ response: Response) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let data = try encoder.encode(EncodedResponse(response: response))
+        _ = try decodeResponse(data)
+        return data
+    }
+
+    private struct EncodedResponse: Encodable {
+        private enum CodingKeys: String, CodingKey {
+            case protocolVersion
+            case requestId
+            case operation
+            case result
+            case context
+            case grant
+            case errorCode
+        }
+
+        let response: Response
+
+        func encode(to encoder: Encoder) throws {
+            var container = encoder.container(keyedBy: CodingKeys.self)
+            try container.encode(OwnerCapabilityProtocolV1.version, forKey: .protocolVersion)
+
+            switch response {
+            case let .contextRead(requestId, context):
+                try container.encode(requestId, forKey: .requestId)
+                try container.encode("material.authorization.context.read", forKey: .operation)
+                try container.encode("OK", forKey: .result)
+                try container.encode(context, forKey: .context)
+            case let .read(requestId, grant):
+                try container.encode(requestId, forKey: .requestId)
+                try container.encode("material.authorization.read", forKey: .operation)
+                try container.encode("OK", forKey: .result)
+                try container.encode(grant, forKey: .grant)
+            case let .consume(requestId, grant):
+                try container.encode(requestId, forKey: .requestId)
+                try container.encode("material.authorization.consume", forKey: .operation)
+                try container.encode("OK", forKey: .result)
+                try container.encode(grant, forKey: .grant)
+            case let .rejected(requestId, operation, code):
+                try container.encode(requestId, forKey: .requestId)
+                try container.encode(operation, forKey: .operation)
+                try container.encode("REJECTED", forKey: .result)
+                try container.encode(code.rawValue, forKey: .errorCode)
+            }
+        }
     }
 
     private static let envelopeKeys: Set<String> = [
