@@ -6,6 +6,7 @@ import {
 } from "./quickActions.js";
 import { createSettingsDefaults } from "./settingsDefaults.js";
 import type { ExtensionSettings, ExtensionSettingsInput } from "./settingsSchema.js";
+import { QUICK_ACTION_PIN_LIMIT } from "./settingsSchema.js";
 import {
   inferPerformanceProfile,
   matchesPerformanceProfile,
@@ -24,6 +25,48 @@ function booleanSetting(value: unknown, fallback: boolean): boolean {
 
 function stringSetting(value: unknown, fallback: string): string {
   return typeof value === "string" && value.trim() ? value.trim() : fallback;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function normalizeQuickActionPinnedIds(
+  value: unknown,
+  actions: readonly ExtensionSettings["quickActions"][number][],
+  fallback: readonly string[],
+): string[] {
+  const validIds = new Set(actions
+    .filter(action => action.enabled && action.label.trim() && action.prompt.trim())
+    .map(action => action.id));
+  const source = Array.isArray(value) ? value : fallback;
+  const result: string[] = [];
+  for (const candidate of source) {
+    if (typeof candidate !== "string" || !validIds.has(candidate) || result.includes(candidate)) continue;
+    result.push(candidate);
+    if (result.length === QUICK_ACTION_PIN_LIMIT) break;
+  }
+  return result;
+}
+
+function normalizeQuickActionUsage(
+  value: unknown,
+  actions: readonly ExtensionSettings["quickActions"][number][],
+  fallback: Readonly<Record<string, number>>,
+): Record<string, number> {
+  const source = isRecord(value) ? value : fallback;
+  const validIds = new Set(actions.map(action => action.id));
+  const result: Record<string, number> = {};
+  for (const [actionId, candidate] of Object.entries(source)) {
+    if (!validIds.has(actionId)) continue;
+    result[actionId] = typeof candidate === "number"
+      && Number.isFinite(candidate)
+      && Number.isInteger(candidate)
+      && candidate >= 0
+      ? candidate
+      : 0;
+  }
+  return result;
 }
 
 export function normalizeExtensionSettings(
@@ -46,6 +89,7 @@ export function normalizeExtensionSettings(
       : explicitProfile === "custom"
         ? "custom"
         : matchesPerformanceProfile(profileValues, explicitProfile) ? explicitProfile : "custom";
+  const quickActions = normalizeQuickActions(input.quickActions, defaults.quickActions, legacyClickMode);
   return {
     performanceProfile,
     safeCollapseEnabled: booleanSetting(input.safeCollapseEnabled, defaults.safeCollapseEnabled),
@@ -55,7 +99,17 @@ export function normalizeExtensionSettings(
     skipWhileStreaming: profileValues.skipWhileStreaming,
     diagnosticsEnabled: booleanSetting(input.diagnosticsEnabled, defaults.diagnosticsEnabled),
     buildId: stringSetting(input.buildId, defaults.buildId),
-    quickActions: normalizeQuickActions(input.quickActions, defaults.quickActions, legacyClickMode),
+    quickActions,
+    quickActionPinnedIds: normalizeQuickActionPinnedIds(
+      input.quickActionPinnedIds,
+      quickActions,
+      defaults.quickActionPinnedIds,
+    ),
+    quickActionUsage: normalizeQuickActionUsage(
+      input.quickActionUsage,
+      quickActions,
+      defaults.quickActionUsage,
+    ),
     quickActionClickMode: legacyClickMode,
     quickActionToolbarCollapse: normalizeQuickActionToolbarCollapse(input.quickActionToolbarCollapse),
     pinnedAssistantMessages: normalizePinnedAssistantMessages(input.pinnedAssistantMessages),

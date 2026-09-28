@@ -58,6 +58,32 @@ describe("settings storage", () => {
     await expect(loadSharedSettings(storage)).resolves.toMatchObject({ quickActions });
   });
 
+  it("persists quick-action pins and usage beside the original action definitions", async () => {
+    const storage = new MemorySettingsStorage();
+    const quickActions = [{
+      id: "custom-repo",
+      label: "Repo 狀態",
+      prompt: "請整理目前 repo 狀態",
+      enabled: true,
+      clickMode: "fill" as const,
+    }];
+
+    await saveSharedSettings(storage, {
+      quickActions,
+      quickActionPinnedIds: ["custom-repo"],
+      quickActionUsage: { "custom-repo": 7 },
+    });
+
+    expect(storage.values.quickActions).toEqual(quickActions);
+    expect(storage.values.quickActionPinnedIds).toEqual(["custom-repo"]);
+    expect(storage.values.quickActionUsage).toEqual({ "custom-repo": 7 });
+    await expect(loadSharedSettings(storage)).resolves.toMatchObject({
+      quickActions,
+      quickActionPinnedIds: ["custom-repo"],
+      quickActionUsage: { "custom-repo": 7 },
+    });
+  });
+
   it("uses the snapshot to recover a setting missing from legacy individual keys", async () => {
     const storage = new MemorySettingsStorage();
     await saveSharedSettings(storage, {

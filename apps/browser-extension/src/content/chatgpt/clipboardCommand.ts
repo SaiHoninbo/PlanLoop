@@ -28,10 +28,12 @@ import {
   attemptClipboardPasteEvent,
   attemptNativeClipboardPaste,
   captureComposerActivationBinding,
+  composerActivationFailureReason,
+  composerBindingFailureReason,
   isNativeClipboardPasteAvailable,
   isComposerActivationCurrent,
   isCompositionActive,
-  pasteComposerWithReceipt,
+  pasteComposerWithResult,
   submitNativeComposerTarget,
   waitForNativeComposerSendTarget,
   type ClipboardHostMutation,
@@ -677,7 +679,12 @@ export async function executeClipboardCommand(
   if (mode === "send" && isStreaming(document, signaledStreaming)) return finishResult(options.diagnostics, { status: "BLOCKED", reason: "STREAMING" });
   if (mode === "send" && isCompositionActive(document)) return finishResult(options.diagnostics, { status: "BLOCKED", reason: "SEND_UNAVAILABLE" });
   const binding = captureComposerActivationBinding(document, selection, options.expectedComposer);
-  if (!binding) return finishResult(options.diagnostics, { status: "BLOCKED", reason: "COMPOSER_UNAVAILABLE" });
+  if (!binding) {
+    return finishResult(options.diagnostics, {
+      status: "BLOCKED",
+      reason: composerBindingFailureReason(document, selection, options.expectedComposer),
+    });
+  }
 
   // A fill/new clipboard transaction must not inherit a send-only receipt
   // created by an earlier native text transaction. Only an explicit send
@@ -871,14 +878,20 @@ export async function executeClipboardCommand(
         });
       }
       if (!isComposerActivationCurrent(document, binding)) {
-        return finishResult(options.diagnostics, { status: "BLOCKED", reason: "SEND_UNAVAILABLE" });
+        return finishResult(options.diagnostics, {
+          status: "BLOCKED",
+          reason: composerActivationFailureReason(document, binding),
+        });
       }
     }
 
     const readResult = await readClipboardContent(document, clipboard, options.diagnostics, { includeHtml: true });
     if (readResult.status !== "OK") return finishResult(options.diagnostics, clipboardReadBlockReason(readResult));
     if (!isComposerActivationCurrent(document, binding)) {
-      return finishResult(options.diagnostics, { status: "BLOCKED", reason: "SEND_UNAVAILABLE" });
+      return finishResult(options.diagnostics, {
+        status: "BLOCKED",
+        reason: composerActivationFailureReason(document, binding),
+      });
     }
 
     const { text, html, images } = readResult.content;
@@ -1104,8 +1117,10 @@ export async function executeClipboardCommand(
         fallbackStarted: true,
         mimeCategory: html !== undefined ? "rich" : "plain",
       });
-      const pasteReceipt = pasteComposerWithReceipt(document, text, selection, html, binding.composer);
-      if (!pasteReceipt) return finishResult(options.diagnostics, { status: "BLOCKED", reason: "COMPOSER_UNAVAILABLE" });
+      const pasteResult = pasteComposerWithResult(document, text, selection, html, binding.composer);
+      if (pasteResult.status === "BLOCKED") {
+        return finishResult(options.diagnostics, { status: "BLOCKED", reason: pasteResult.reason });
+      }
       if (mode === "fill") return finishResult(options.diagnostics, { status: "FILLED" });
       const sendTarget = await waitForSendTargetWithDiagnostics(
         document,
@@ -1156,8 +1171,8 @@ export async function executeClipboardCommand(
     if (text.length > 0 && !hostTextMutation) {
       // Mixed image+text keeps the attachment path bounded while preserving
       // safe HTML when the host fallback can accept it.
-      const pasteReceipt = pasteComposerWithReceipt(document, text, selection, html, binding.composer);
-      if (!pasteReceipt) {
+      const pasteResult = pasteComposerWithResult(document, text, selection, html, binding.composer);
+      if (pasteResult.status === "BLOCKED") {
         return finishResult(options.diagnostics, { status: "PARTIAL", reason: "RICH_PASTE_PARTIAL" });
       }
     }

@@ -29,12 +29,12 @@
   display: flex;
   box-sizing: border-box;
   flex: 0 0 auto;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   min-width: 0;
   max-width: calc(100vw - 24px);
   column-gap: 7px;
-  row-gap: 7px;
+  row-gap: 0;
   margin: 12px 0 4px;
   padding: 8px 0;
   border-top: 1px solid color-mix(in srgb, CanvasText 16%, transparent);
@@ -47,6 +47,11 @@
   padding: 8px 0;
   border-top: 0;
   border-bottom: 0;
+}
+
+[data-planloop-quick-actions="true"][data-planloop-quick-action-more-open="true"] {
+  position: relative;
+  z-index: 1001;
 }
 
 .planloop-quick-action-header {
@@ -87,7 +92,12 @@
 }
 
 .planloop-quick-action-content {
-  display: contents;
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  overflow: visible;
 }
 
 .planloop-quick-action-content[hidden] {
@@ -111,6 +121,214 @@
   -webkit-backdrop-filter: blur(1px) saturate(1.08);
   backdrop-filter: blur(1px) saturate(1.08);
   transition: transform 160ms ease, box-shadow 160ms ease;
+}
+
+.planloop-quick-action-ordinary-scroll {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+}
+
+.planloop-quick-action-ordinary-scroll::-webkit-scrollbar {
+  display: none;
+}
+
+.planloop-quick-action-ordinary-scroll > .planloop-quick-action-group {
+  flex: 0 0 clamp(140px, calc(40px + 10vw), 180px);
+  width: clamp(140px, calc(40px + 10vw), 180px);
+  max-width: none;
+}
+
+.planloop-quick-action-content > [data-planloop-clipboard-action="true"] {
+  flex: 0 0 auto;
+}
+
+.planloop-quick-action-more-control {
+  position: relative;
+  flex: 0 0 auto;
+  z-index: 5;
+}
+
+.planloop-quick-action-more-button {
+  position: relative;
+  display: inline-flex;
+  box-sizing: border-box;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  width: 64px;
+  min-width: 64px;
+  min-height: 30px;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--planloop-glass-surface);
+  box-shadow: var(--planloop-glass-shadow);
+  white-space: nowrap;
+}
+
+.planloop-quick-action-more-chevron {
+  display: inline-block;
+  color: color-mix(in srgb, CanvasText 58%, transparent);
+  font-size: 12px;
+  line-height: 1;
+  transform: rotate(0deg);
+  transform-origin: center;
+  transition: transform 140ms ease;
+}
+
+.planloop-quick-action-more-button[aria-expanded="true"] .planloop-quick-action-more-chevron {
+  transform: rotate(180deg);
+}
+
+.planloop-quick-action-more-menu {
+  position: absolute;
+  z-index: 1000;
+  top: auto;
+  bottom: calc(100% + 8px);
+  right: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  box-sizing: border-box;
+  width: min(320px, calc(100vw - 32px));
+  max-height: min(58vh, 440px);
+  padding: 9px;
+  overflow: auto;
+  border: 1px solid color-mix(in srgb, CanvasText 12%, transparent);
+  border-radius: 14px;
+  background: color-mix(in srgb, Canvas 92%, transparent);
+  box-shadow: 0 14px 32px rgb(15 23 42 / 20%);
+  -webkit-backdrop-filter: blur(12px) saturate(1.12);
+  backdrop-filter: blur(12px) saturate(1.12);
+}
+
+.planloop-quick-action-more-menu[data-placement="bottom"] {
+  top: calc(100% + 8px);
+  bottom: auto;
+}
+
+.planloop-quick-action-more-menu[hidden] {
+  display: none;
+}
+
+.planloop-quick-action-menu-heading {
+  padding: 5px 6px 2px;
+  color: color-mix(in srgb, CanvasText 62%, transparent);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.planloop-quick-action-more-action {
+  display: flex;
+  flex: 0 0 auto;
+  width: 100%;
+  max-width: 100%;
+  overflow: visible;
+  border-radius: 10px;
+  background: transparent;
+  box-shadow: none;
+}
+
+.planloop-quick-action-more-action .planloop-quick-action-main {
+  flex: 1 1 auto;
+  max-width: none;
+  text-align: left;
+}
+
+.planloop-quick-action-more-action .planloop-quick-action-pin-inline,
+.planloop-quick-action-pinned-row .planloop-quick-action-pin-inline {
+  position: relative;
+  inset: auto;
+  display: inline-flex;
+  flex: 0 0 32px;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  min-height: 30px;
+  padding: 4px;
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.planloop-quick-action-pinned-row {
+  display: flex;
+  align-items: center;
+  min-height: 34px;
+  padding-left: 8px;
+  border-radius: 10px;
+  background: color-mix(in srgb, CanvasText 4%, transparent);
+}
+
+.planloop-quick-action-pinned-name {
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.planloop-quick-action-menu-empty {
+  padding: 9px 7px;
+  color: color-mix(in srgb, CanvasText 58%, transparent);
+}
+
+.planloop-quick-action-pin {
+  position: absolute;
+  z-index: 3;
+  top: 2px;
+  right: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  min-height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: Canvas;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 120ms ease;
+}
+
+.planloop-quick-action-group:hover > .planloop-quick-action-pin,
+.planloop-quick-action-group:focus-within > .planloop-quick-action-pin {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.planloop-quick-action-pin:disabled {
+  cursor: not-allowed;
+  opacity: .35;
+}
+
+.planloop-quick-action-main {
+  max-width: 128px;
+}
+
+.planloop-quick-action-ordinary-scroll > .planloop-quick-action-group > .planloop-quick-action-main {
+  max-width: none;
+  text-align: left;
+}
+
+.planloop-quick-action-ordinary-scroll > .planloop-quick-action-group > .planloop-quick-action-mode {
+  box-sizing: border-box;
+  flex: 0 0 34px;
+  width: 34px;
+  min-width: 34px;
+  padding: 5px 0;
+  color: color-mix(in srgb, CanvasText 52%, transparent) !important;
+  font-size: 13px;
+}
+
+.planloop-quick-action-ordinary-scroll > .planloop-quick-action-group > .planloop-quick-action-pin {
+  right: 32px;
 }
 
 .planloop-quick-action-group::before,
@@ -137,6 +355,11 @@
   -webkit-backdrop-filter: blur(3px) saturate(1.12);
   backdrop-filter: blur(3px) saturate(1.12);
   transform: translateY(-1px) scale(1.015);
+}
+
+.planloop-quick-action-ordinary-scroll > .planloop-quick-action-group:hover,
+.planloop-quick-action-ordinary-scroll > .planloop-quick-action-group:focus-within {
+  transform: translateY(-1px);
 }
 
 .planloop-quick-action-group:hover::before,

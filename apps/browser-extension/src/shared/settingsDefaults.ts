@@ -16,6 +16,8 @@ export const DEFAULT_SETTINGS: ExtensionSettings = {
   diagnosticsEnabled: false,
   buildId: "test",
   quickActions: normalizeQuickActions(DEFAULT_QUICK_ACTIONS),
+  quickActionPinnedIds: [],
+  quickActionUsage: {},
   quickActionClickMode: DEFAULT_QUICK_ACTION_CLICK_MODE,
   quickActionToolbarCollapse: { ...DEFAULT_QUICK_ACTION_TOOLBAR_COLLAPSE },
   pinnedAssistantMessages: [],
@@ -29,6 +31,12 @@ export function createSettingsDefaults(overrides: Partial<ExtensionSettings> = {
     quickActions: overrides.quickActions
       ? overrides.quickActions.map(action => ({ ...action }))
       : DEFAULT_SETTINGS.quickActions.map(action => ({ ...action })),
+    quickActionPinnedIds: overrides.quickActionPinnedIds
+      ? [...overrides.quickActionPinnedIds]
+      : [...DEFAULT_SETTINGS.quickActionPinnedIds],
+    quickActionUsage: overrides.quickActionUsage
+      ? { ...overrides.quickActionUsage }
+      : { ...DEFAULT_SETTINGS.quickActionUsage },
     quickActionToolbarCollapse: {
       ...DEFAULT_SETTINGS.quickActionToolbarCollapse,
       ...overrides.quickActionToolbarCollapse,

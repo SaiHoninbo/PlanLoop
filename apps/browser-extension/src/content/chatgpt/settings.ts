@@ -4,7 +4,7 @@ import {
   loadSharedSettings,
   saveSharedSettings,
 } from "../../shared/settingsStorage.js";
-import type { ExtensionSettings } from "../../shared/settingsSchema.js";
+import { QUICK_ACTION_PIN_LIMIT, type ExtensionSettings } from "../../shared/settingsSchema.js";
 import type { QuickAction } from "../../shared/quickActions.js";
 
 export type { ExtensionSettings } from "../../shared/settingsSchema.js";
@@ -27,12 +27,107 @@ export const EXTENSION_SETTING_KEYS = [
   "skipWhileStreaming",
   "diagnosticsEnabled",
   "quickActions",
+  "quickActionPinnedIds",
+  "quickActionUsage",
   "quickActionClickMode",
   "quickActionToolbarCollapse",
   "pinnedAssistantMessages",
 ] as const;
 
 export let extensionSettings: ExtensionSettings = compiledExtensionSettings;
+
+let quickActionPrioritySaveQueue: Promise<void> = Promise.resolve();
+
+function saveQuickActionPriorityValues(values: Record<string, unknown>): Promise<void> {
+  const pending = quickActionPrioritySaveQueue.then(() =>
+    saveSharedSettings(createChromeLocalSettingsStorage(), values),
+  );
+  quickActionPrioritySaveQueue = pending.catch(() => undefined);
+  return pending;
+}
+
+export function getQuickActionPriorityOrder(
+  actions: readonly QuickAction[],
+  pinnedIds: readonly string[],
+  usage: Readonly<Record<string, number>>,
+): QuickAction[] {
+  const pinOrder = new Map(pinnedIds.map((actionId, index) => [actionId, index] as const));
+  return actions
+    .map((action, index) => ({ action, index }))
+    .filter(({ action }) => action.enabled && action.label.trim() && action.prompt.trim())
+    .sort((left, right) => {
+      const leftPinOrder = pinOrder.get(left.action.id);
+      const rightPinOrder = pinOrder.get(right.action.id);
+      if (leftPinOrder !== undefined || rightPinOrder !== undefined) {
+        if (leftPinOrder === undefined) return 1;
+        if (rightPinOrder === undefined) return -1;
+        return leftPinOrder - rightPinOrder;
+      }
+      const leftUsage = Number.isFinite(usage[left.action.id])
+        && Number.isInteger(usage[left.action.id])
+        && usage[left.action.id]! >= 0
+        ? usage[left.action.id]!
+        : 0;
+      const rightUsage = Number.isFinite(usage[right.action.id])
+        && Number.isInteger(usage[right.action.id])
+        && usage[right.action.id]! >= 0
+        ? usage[right.action.id]!
+        : 0;
+      return rightUsage - leftUsage || left.index - right.index;
+    })
+    .map(({ action }) => action);
+}
+
+export type QuickActionPinToggleResult = "PINNED" | "UNPINNED" | "LIMIT_REACHED" | "UNKNOWN_ACTION" | "SAVE_FAILED";
+
+export async function toggleQuickActionPinned(actionId: string): Promise<QuickActionPinToggleResult> {
+  const action = extensionSettings.quickActions.find(candidate => candidate.id === actionId);
+  if (!action || !action.enabled || !action.label.trim() || !action.prompt.trim()) return "UNKNOWN_ACTION";
+
+  const previous = extensionSettings;
+  const nextPinnedIds = [...extensionSettings.quickActionPinnedIds];
+  const pinnedIndex = nextPinnedIds.indexOf(actionId);
+  const result: QuickActionPinToggleResult = pinnedIndex >= 0 ? "UNPINNED" : "PINNED";
+  if (pinnedIndex >= 0) nextPinnedIds.splice(pinnedIndex, 1);
+  else {
+    if (nextPinnedIds.length >= QUICK_ACTION_PIN_LIMIT) return "LIMIT_REACHED";
+    nextPinnedIds.push(actionId);
+  }
+  const next = Object.freeze({ ...extensionSettings, quickActionPinnedIds: nextPinnedIds });
+  extensionSettings = next;
+  try {
+    await saveQuickActionPriorityValues({ quickActionPinnedIds: nextPinnedIds });
+    return result;
+  } catch {
+    if (extensionSettings === next) extensionSettings = previous;
+    return "SAVE_FAILED";
+  }
+}
+
+export async function recordQuickActionSuccess(actionId: string): Promise<boolean> {
+  if (!extensionSettings.quickActions.some(action => action.id === actionId)) return false;
+  const currentCount = extensionSettings.quickActionUsage[actionId];
+  const safeCount = typeof currentCount === "number"
+    && Number.isFinite(currentCount)
+    && Number.isInteger(currentCount)
+    && currentCount >= 0
+    ? currentCount
+    : 0;
+  const nextUsage = {
+    ...extensionSettings.quickActionUsage,
+    [actionId]: safeCount >= Number.MAX_SAFE_INTEGER ? safeCount : safeCount + 1,
+  };
+  const previous = extensionSettings;
+  const next = Object.freeze({ ...extensionSettings, quickActionUsage: nextUsage });
+  extensionSettings = next;
+  try {
+    await saveQuickActionPriorityValues({ quickActionUsage: nextUsage });
+    return true;
+  } catch {
+    if (extensionSettings === next) extensionSettings = previous;
+    return false;
+  }
+}
 
 export function applyPinnedAssistantMessages(
   pinnedAssistantMessages: ExtensionSettings["pinnedAssistantMessages"],

@@ -17,11 +17,15 @@ export interface ExtensionSettings {
   diagnosticsEnabled: boolean;
   buildId: string;
   quickActions: QuickAction[];
+  quickActionPinnedIds: string[];
+  quickActionUsage: Record<string, number>;
   quickActionClickMode: QuickActionClickMode;
   quickActionToolbarCollapse: QuickActionToolbarCollapse;
   pinnedAssistantMessages: PinnedAssistantMessage[];
   pinnedPreviewLength: number;
 }
+
+export const QUICK_ACTION_PIN_LIMIT = 5;
 
 export const EXTENSION_SETTING_KEYS = [
   "performanceProfile",
@@ -32,6 +36,8 @@ export const EXTENSION_SETTING_KEYS = [
   "skipWhileStreaming",
   "diagnosticsEnabled",
   "quickActions",
+  "quickActionPinnedIds",
+  "quickActionUsage",
   "quickActionClickMode",
   "quickActionToolbarCollapse",
   "pinnedAssistantMessages",

@@ -1,4 +1,5 @@
 import type { QuickAction, QuickActionClickMode } from "../../shared/quickActions.js";
+import { QUICK_ACTION_PIN_LIMIT } from "../../shared/settingsSchema.js";
 import type { ClipboardContent, ClipboardDiagnosticsSink } from "./clipboardPayload.js";
 import { SELECTORS } from "./selectorContract.js";
 import {
@@ -113,6 +114,23 @@ export interface ClipboardActivation {
   userActivationActive: boolean;
 }
 
+export type ComposerCommandFailureReason =
+  | "COMPOSER_NOT_FOUND"
+  | "COMPOSER_REPLACED"
+  | "COMPOSER_UNAVAILABLE"
+  | "COMPOSER_UNSUPPORTED"
+  | "INSERT_REJECTED"
+  | "INSERT_FAILED"
+  | "PARTIAL_INSERT_ABORTED";
+
+export type QuickActionFillResult =
+  | { status: "FILLED" }
+  | { status: "BLOCKED"; reason: ComposerCommandFailureReason };
+
+export type ComposerPasteResult =
+  | { status: "PASTED"; receipt: ComposerPasteReceipt }
+  | { status: "BLOCKED"; reason: ComposerCommandFailureReason };
+
 export type QuickActionCommandResult =
   | { status: "FILLED" }
   | { status: "SENT" }
@@ -124,7 +142,7 @@ export type QuickActionCommandResult =
       status: "BLOCKED";
       reason:
         | "SELECTOR_UNHEALTHY"
-        | "COMPOSER_UNAVAILABLE"
+        | ComposerCommandFailureReason
         | "STREAMING"
         | "SEND_UNAVAILABLE"
         | "CLIPBOARD_UNAVAILABLE"
@@ -181,6 +199,12 @@ export interface QuickActionUiHandle {
   isMountedTo(mount: ComposerMount | null): boolean;
 }
 
+export interface QuickActionPriorityUiState {
+  pinnedIds: readonly string[];
+  usage: Readonly<Record<string, number>>;
+  orderedActionIds: readonly string[];
+}
+
 export interface QuickActionUiCallbacks {
   onCommand(
     action: QuickAction,
@@ -196,6 +220,9 @@ export interface QuickActionUiCallbacks {
   ): QuickActionCommandOutcome;
   onCommandFeedback?(result: QuickActionCommandResult): void;
   onToolbarCollapseChange(collapsed: boolean): void;
+  getQuickActionPriorityState?(): QuickActionPriorityUiState;
+  onQuickActionPinToggle?(actionId: string): Promise<boolean>;
+  onQuickActionCommandResult?(actionId: string, result: QuickActionCommandResult): void;
   onComposerMountChange?(): void;
   canPin(message: HTMLElement): boolean;
   isPinned(message: HTMLElement): boolean;
@@ -228,6 +255,9 @@ interface ToolbarCallbacks {
   onCommand(action: QuickAction, mode: QuickActionClickMode, selection: ComposerSelection | null, expectedComposer?: ExpectedComposer): QuickActionCommandOutcome;
   onClipboardCommand?(mode: QuickActionClickMode, selection: ComposerSelection | null, activation: ClipboardActivation, expectedComposer?: ExpectedComposer): QuickActionCommandOutcome;
   onCommandFeedback?(result: QuickActionCommandResult): void;
+  getQuickActionPriorityState?(): QuickActionPriorityUiState;
+  onQuickActionPinToggle?(actionId: string): Promise<boolean>;
+  onQuickActionCommandResult?(actionId: string, result: QuickActionCommandResult): void;
   onCollapseChange(collapsed: boolean): void;
 }
 
@@ -379,6 +409,65 @@ export function captureComposerActivationBinding(
       ? { allowMultipleCandidates: true }
       : {}),
   };
+}
+
+export function composerBindingFailureReason(
+  document: Document,
+  selection?: ComposerSelection | null,
+  expectedComposer?: ExpectedComposer,
+): ComposerCommandFailureReason {
+  if (expectedComposer) {
+    if (!expectedComposer.isConnected || expectedComposer.ownerDocument !== document) {
+      return "COMPOSER_REPLACED";
+    }
+    if (!isUsableComposer(expectedComposer) || expectedComposer.closest("[data-message-author-role]")) {
+      return "COMPOSER_UNAVAILABLE";
+    }
+    const visibleCandidates = visibleComposerCandidates(document);
+    if (visibleCandidates.length > 0
+      && !visibleCandidates.some(candidate => candidate.composer === expectedComposer)) {
+      return "COMPOSER_REPLACED";
+    }
+    return "COMPOSER_UNAVAILABLE";
+  }
+
+  const selectedComposer = selection?.composer;
+  if (selectedComposer) {
+    if (!selectedComposer.isConnected || selectedComposer.ownerDocument !== document) {
+      return "COMPOSER_REPLACED";
+    }
+    if (!isUsableComposer(selectedComposer) || selectedComposer.closest("[data-message-author-role]")) {
+      return "COMPOSER_UNAVAILABLE";
+    }
+    const currentComposer = composerForFocusedPlanLoopToolbar(document) ?? authoritativeClipboardComposer(document);
+    return currentComposer && currentComposer !== selectedComposer
+      ? "COMPOSER_REPLACED"
+      : "COMPOSER_UNAVAILABLE";
+  }
+
+  if (composerForFocusedPlanLoopToolbar(document)) return "COMPOSER_UNAVAILABLE";
+  const candidates = [...document.querySelectorAll<HTMLElement>(SELECTORS.composer)]
+    .filter(composer => !composer.closest("[data-message-author-role]"));
+  if (candidates.length === 0) return "COMPOSER_NOT_FOUND";
+  const usable = candidates.filter(isUsableComposer);
+  if (usable.length === 0) return "COMPOSER_UNAVAILABLE";
+  return "COMPOSER_UNAVAILABLE";
+}
+
+function composerNodeFailureReason(document: Document, composer: HTMLElement): ComposerCommandFailureReason | null {
+  if (!composer.isConnected || composer.ownerDocument !== document) return "COMPOSER_REPLACED";
+  if (!isUsableComposer(composer) || composer.closest("[data-message-author-role]")) {
+    return "COMPOSER_UNAVAILABLE";
+  }
+  return null;
+}
+
+export function composerActivationFailureReason(
+  document: Document,
+  binding: ComposerActivationBinding,
+): ComposerCommandFailureReason {
+  if (!isSameDocumentRoute(document, binding.routeIdentity)) return "COMPOSER_REPLACED";
+  return composerBindingFailureReason(document, null, binding.composer);
 }
 
 export function isComposerActivationCurrent(document: Document, binding: ComposerActivationBinding): boolean {
@@ -1044,6 +1133,66 @@ function insertFormattedText(document: Document, range: Range, text: string): Ra
 type NativeComposerInsertionResult = "SUCCESS" | "UNAVAILABLE" | "PARTIAL_FAILURE";
 type NativeComposerCommandResult = "ACCEPTED" | "REJECTED" | "INVALID";
 
+interface QuickActionFillMeasurement {
+  quick_action_chars: number;
+  quick_action_lines: number;
+  native_transaction_count: number;
+}
+
+const QUICK_ACTION_FILL_MEASURE_PREFIX = "planloop.quick-action-fill";
+const QUICK_ACTION_FILL_MEASURE_RETENTION = 32;
+let quickActionFillMeasureSequence = 0;
+const quickActionFillMeasureNames: string[] = [];
+
+function quickActionCharacterCount(text: string): number {
+  let count = 0;
+  for (const _character of text) count += 1;
+  return count;
+}
+
+function quickActionLineCount(text: string): number {
+  let count = 1;
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    if (code === 10) count += 1;
+    else if (code === 13) {
+      count += 1;
+      if (text.charCodeAt(index + 1) === 10) index += 1;
+    }
+  }
+  return count;
+}
+
+function recordQuickActionFillMeasurement(
+  document: Document,
+  startedAt: number,
+  measurement: QuickActionFillMeasurement,
+): void {
+  const performance = document.defaultView?.performance;
+  if (!performance || typeof performance.measure !== "function") return;
+  const endedAt = performance.now();
+  const duration = Math.max(0, endedAt - startedAt);
+  const name = `${QUICK_ACTION_FILL_MEASURE_PREFIX}.${++quickActionFillMeasureSequence}`;
+  try {
+    performance.measure(name, {
+      start: startedAt,
+      end: endedAt,
+      detail: { ...measurement, fill_duration_ms: duration },
+    });
+  } catch {
+    return;
+  }
+  quickActionFillMeasureNames.push(name);
+  if (quickActionFillMeasureNames.length > QUICK_ACTION_FILL_MEASURE_RETENTION) {
+    const expired = quickActionFillMeasureNames.shift();
+    if (expired && typeof performance.clearMeasures === "function") performance.clearMeasures(expired);
+  }
+}
+
+function escapeQuickActionHtmlText(text: string): string {
+  return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
 function composerSelectionIsInside(document: Document, composer: HTMLElement): boolean {
   const selection = document.getSelection();
   if (!selection || selection.rangeCount === 0) return false;
@@ -1069,14 +1218,15 @@ function nativeComposerStructureIsUsable(document: Document, composer: HTMLEleme
 
 /**
  * Inserts a quick-action prompt through host-native editing transactions.
- * Text is always passed to insertText as literal text; line boundaries are
- * represented by browser editing commands so React/contenteditable hosts can
- * preserve real paragraph/line-break structure instead of flattening `\n`.
+ * Multiline text first uses escaped literal HTML and fixed `<br>` separators
+ * in one transaction. A clean rejection falls back to per-line commands so
+ * React/contenteditable hosts never flatten `\n` into whitespace.
  */
 function insertNativeMultilineText(
   document: Document,
   composer: HTMLElement,
   text: string,
+  recordNativeTransaction: () => void,
 ): NativeComposerInsertionResult {
   const execCommand = (document as Document & {
     execCommand?: (command: string, showUi?: boolean, value?: string) => boolean;
@@ -1087,10 +1237,13 @@ function insertNativeMultilineText(
   const normalizedText = lines.join("\n");
   const normalizedTextContent = normalizedText.replace(/\n/g, "");
   const baselineTextContent = composer.textContent ?? "";
+  const baselineHtml = lines.length > 1 ? composer.innerHTML : null;
   const baselineRenderedText = typeof composer.innerText === "string"
     ? composer.innerText.replace(/\r\n?/g, "\n")
     : null;
   const initialSelection = document.getSelection();
+  const baselineAnchor = initialSelection?.anchorNode ?? null;
+  const baselineOffset = initialSelection?.anchorOffset ?? -1;
   const selectedRenderedText = initialSelection && !initialSelection.isCollapsed
     ? initialSelection.toString().replace(/\r\n?/g, "\n")
     : "";
@@ -1146,6 +1299,7 @@ function insertNativeMultilineText(
     };
     composer.addEventListener("input", onNativeInput, true);
     let accepted = false;
+    recordNativeTransaction();
     try {
       accepted = command === "insertText" || command === "insertHTML"
         ? execCommand.call(document, command, false, value)
@@ -1163,7 +1317,8 @@ function insertNativeMultilineText(
         || composer.ownerDocument !== document
         || !isUsableComposer(composer)
       ) {
-        return "INVALID";
+        const contentMutated = composer.innerHTML !== baselineHtml || composer.textContent !== baselineText;
+        return mutated || contentMutated ? "INVALID" : "REJECTED";
       }
       // Some controlled editors dispatch the matching native input event
       // synchronously but report false and reconcile their DOM/selection on a
@@ -1208,6 +1363,28 @@ function insertNativeMultilineText(
     // genuinely incomplete mutations still fail closed below.
     return nativeInsertionLooksComplete() ? "ACCEPTED" : "INVALID";
   };
+
+  if (lines.length > 1) {
+    // Escaped text plus fixed <br> separators lets the host process a whole
+    // multiline prompt in one native edit transaction. Reuse the initial
+    // insertion baseline and perform one complete post-insertion verification.
+    const safeHtml = lines.map(escapeQuickActionHtmlText).join("<br>");
+    attempted = true;
+    recordNativeTransaction();
+    try {
+      execCommand.call(document, "insertHTML", false, safeHtml);
+    } catch {
+      // A clean rejection falls through to the existing host-native path.
+    }
+    const currentSelection = document.getSelection();
+    const contentChanged = composer.innerHTML !== baselineHtml || composer.textContent !== baselineTextContent;
+    const selectionChanged = currentSelection?.anchorNode !== baselineAnchor
+      || currentSelection?.anchorOffset !== baselineOffset;
+    if (nativeInsertionLooksComplete()) return "SUCCESS";
+    if (contentChanged || selectionChanged) return "PARTIAL_FAILURE";
+    // No edit or selection change means the host rejected the HTML command;
+    // the existing per-line insertion path remains the compatibility fallback.
+  }
 
   for (let index = 0; index < lines.length; index += 1) {
     const line = lines[index] ?? "";
@@ -1313,14 +1490,34 @@ export function pasteComposerWithReceipt(
   html?: string,
   expectedComposer?: HTMLElement,
 ): ComposerPasteReceipt | null {
+  const result = pasteComposerWithResult(document, text, savedSelection, html, expectedComposer);
+  return result.status === "PASTED" ? result.receipt : null;
+}
+
+export function pasteComposerWithResult(
+  document: Document,
+  text: string,
+  savedSelection?: ComposerSelection | null,
+  html?: string,
+  expectedComposer?: HTMLElement,
+): ComposerPasteResult {
   const composer = expectedComposer ?? activeComposer(document);
-  if (!composer
-    || !composer.isConnected
-    || composer.ownerDocument !== document
-    || !isUsableComposer(composer)
-    || composer.closest("[data-message-author-role]")) return null;
-  if (expectedComposer && composer.closest("[data-message-author-role]")) return null;
-  if (!dispatchBeforePasteInput(composer, text)) return null;
+  if (!composer) {
+    return {
+      status: "BLOCKED",
+      reason: composerBindingFailureReason(document, savedSelection, expectedComposer),
+    };
+  }
+  const initialFailure = composerNodeFailureReason(document, composer);
+  if (initialFailure) return { status: "BLOCKED", reason: initialFailure };
+  if (!dispatchBeforePasteInput(composer, text)) {
+    return {
+      status: "BLOCKED",
+      reason: composerNodeFailureReason(document, composer) ?? "INSERT_REJECTED",
+    };
+  }
+  const postBeforeInputFailure = composerNodeFailureReason(document, composer);
+  if (postBeforeInputFailure) return { status: "BLOCKED", reason: postBeforeInputFailure };
 
   // When the toolbar supplied an expected composer, never fall back to the
   // document's active selection: it may belong to a historical edit editor.
@@ -1343,9 +1540,11 @@ export function pasteComposerWithReceipt(
     composer.focus();
     composer.setSelectionRange(start + text.length, start + text.length);
     dispatchPasteInput(composer, text);
-    return { composer };
+    return { status: "PASTED", receipt: { composer } };
   }
-  if (!composer.isContentEditable) return null;
+  if (!composer.isContentEditable) {
+    return { status: "BLOCKED", reason: "COMPOSER_UNSUPPORTED" };
+  }
 
   const savedRange = selection?.range && composer.contains(selection.range.commonAncestorContainer)
     ? selection.range.cloneRange()
@@ -1368,7 +1567,7 @@ export function pasteComposerWithReceipt(
       execCommand?: (command: string, showUi?: boolean, value?: string) => boolean;
     }).execCommand;
     if (typeof execCommand === "function" && execCommand.call(document, "insertText", false, text)) {
-      return { composer };
+      return { status: "PASTED", receipt: { composer } };
     }
   }
   const finalRange = html ? insertClipboardHtml(document, nextRange, html) ?? insertFormattedText(document, nextRange, text) : insertFormattedText(document, nextRange, text);
@@ -1377,7 +1576,7 @@ export function pasteComposerWithReceipt(
   currentSelection?.removeAllRanges();
   currentSelection?.addRange(finalRange);
   dispatchPasteInput(composer, text);
-  return { composer };
+  return { status: "PASTED", receipt: { composer } };
 }
 
 /** Inserts clipboard text using native newlines for textareas and visible breaks for contenteditables. */
@@ -1397,18 +1596,72 @@ export function fillComposer(
   savedSelection?: ComposerSelection | null,
   expectedComposer?: ExpectedComposer,
 ): boolean {
+  return fillComposerWithResult(document, prompt, savedSelection, expectedComposer).status === "FILLED";
+}
+
+export function fillComposerWithResult(
+  document: Document,
+  prompt: string,
+  savedSelection?: ComposerSelection | null,
+  expectedComposer?: ExpectedComposer,
+): QuickActionFillResult {
+  const performance = document.defaultView?.performance;
+  const startedAt = performance?.now() ?? Date.now();
+  let nativeTransactionCount = 0;
+  try {
+    return fillComposerInternal(
+      document,
+      prompt,
+      savedSelection,
+      expectedComposer,
+      () => { nativeTransactionCount += 1; },
+    );
+  } catch {
+    return { status: "BLOCKED", reason: "INSERT_FAILED" };
+  } finally {
+    recordQuickActionFillMeasurement(document, startedAt, {
+      quick_action_chars: quickActionCharacterCount(prompt),
+      quick_action_lines: quickActionLineCount(prompt),
+      native_transaction_count: nativeTransactionCount,
+    });
+  }
+}
+
+function fillComposerInternal(
+  document: Document,
+  prompt: string,
+  savedSelection: ComposerSelection | null | undefined,
+  expectedComposer: ExpectedComposer | undefined,
+  recordNativeTransaction: () => void,
+): QuickActionFillResult {
   const composer = expectedComposer ?? activeComposer(document);
-  if (expectedComposer && (!expectedComposer.isConnected
-    || expectedComposer.ownerDocument !== document
-    || !isUsableComposer(expectedComposer)
-    || expectedComposer.closest("[data-message-author-role]"))) return false;
-  if (!composer || ("disabled" in composer && Boolean((composer as HTMLInputElement).disabled))) return false;
+  if (!composer) {
+    return {
+      status: "BLOCKED",
+      reason: composerBindingFailureReason(document, savedSelection, expectedComposer),
+    };
+  }
+  const initialFailure = composerNodeFailureReason(document, composer);
+  if (initialFailure) return { status: "BLOCKED", reason: initialFailure };
+  if ("disabled" in composer && Boolean((composer as HTMLInputElement).disabled)) {
+    return { status: "BLOCKED", reason: "COMPOSER_UNAVAILABLE" };
+  }
+  if (!isTextComposer(composer) && !composer.isContentEditable) {
+    return { status: "BLOCKED", reason: "COMPOSER_UNSUPPORTED" };
+  }
 
   const boundSelection = savedSelection?.composer === composer
     ? savedSelection
     : null;
   if (isTextComposer(composer)) {
-    if (!dispatchBeforeInput(composer, prompt, "insertText")) return false;
+    if (!dispatchBeforeInput(composer, prompt, "insertText")) {
+      return {
+        status: "BLOCKED",
+        reason: composerNodeFailureReason(document, composer) ?? "INSERT_REJECTED",
+      };
+    }
+    const postBeforeInputFailure = composerNodeFailureReason(document, composer);
+    if (postBeforeInputFailure) return { status: "BLOCKED", reason: postBeforeInputFailure };
     const selection = boundSelection ?? (expectedComposer ? null : captureComposerSelection(document));
     const value = composer.value;
     const start = Math.max(0, Math.min(value.length, selection?.start ?? (
@@ -1418,6 +1671,7 @@ export function fillComposer(
       document.activeElement === composer ? composer.selectionEnd ?? start : start
     )));
     setNativeValue(composer, `${value.slice(0, start)}${prompt}${value.slice(end)}`);
+    recordNativeTransaction();
     composer.focus();
     composer.setSelectionRange(start + prompt.length, start + prompt.length);
   } else if (composer.isContentEditable) {
@@ -1437,21 +1691,32 @@ export function fillComposer(
     currentSelection?.addRange(nextRange);
     // ChatGPT owns a React/contenteditable editor. Prefer its browser-native
     // editing transactions so the host's internal editor state and the DOM
-    // stay synchronized through the same path as a real user edit. A newline
-    // must be a separate native line-break transaction; embedding `\n` in one
-    // insertText command is flattened by ChatGPT into whitespace. Native
-    // commands dispatch the host beforeinput/input lifecycle themselves, so do
-    // not emit a second synthetic transaction when every transaction succeeds.
-    const nativeResult = insertNativeMultilineText(document, composer, prompt);
-    if (nativeResult === "SUCCESS") return true;
+    // stay synchronized through the same path as a real user edit. ChatGPT can
+    // flatten `\n` in insertText, so multiline inserts use escaped HTML first
+    // and retain separate line-break commands as their compatibility path.
+    // Native commands dispatch input lifecycle themselves; avoid duplicate
+    // synthetic input when a native transaction succeeds.
+    const nativeResult = insertNativeMultilineText(document, composer, prompt, recordNativeTransaction);
+    if (nativeResult === "SUCCESS") return { status: "FILLED" };
     // If a native command already mutated the host before a later transaction
     // failed, do not replay the whole prompt through the deterministic fallback
     // (that would duplicate the prefix). Fail closed and let the caller report
     // the blocked quick action.
-    if (nativeResult === "PARTIAL_FAILURE") return false;
+    if (nativeResult === "PARTIAL_FAILURE") {
+      return { status: "BLOCKED", reason: "PARTIAL_INSERT_ABORTED" };
+    }
+    const postNativeFailure = composerNodeFailureReason(document, composer);
+    if (postNativeFailure) return { status: "BLOCKED", reason: postNativeFailure };
     // Older hosts/test DOMs may not expose execCommand. Only this deterministic
     // fallback emits synthetic events and materializes visible line breaks.
-    if (!dispatchBeforeInput(composer, prompt, "insertText")) return false;
+    if (!dispatchBeforeInput(composer, prompt, "insertText")) {
+      return {
+        status: "BLOCKED",
+        reason: composerNodeFailureReason(document, composer) ?? "INSERT_REJECTED",
+      };
+    }
+    const postFallbackInputFailure = composerNodeFailureReason(document, composer);
+    if (postFallbackInputFailure) return { status: "BLOCKED", reason: postFallbackInputFailure };
     // A beforeinput listener may synchronously re-render the editor. Re-probe
     // an unbound selection after that event so the fallback never inserts into
     // a detached range; toolbar-bound composers intentionally append at end.
@@ -1473,11 +1738,11 @@ export function fillComposer(
     finalSelection?.removeAllRanges();
     finalSelection?.addRange(finalRange);
   } else {
-    return false;
+    return { status: "BLOCKED", reason: "COMPOSER_UNSUPPORTED" };
   }
 
   dispatchComposerInput(composer, prompt);
-  return true;
+  return { status: "FILLED" };
 }
 
 type ComposerSubmitTarget = { kind: "button"; button: HTMLButtonElement } | { kind: "form"; form: HTMLFormElement } | null;
@@ -1731,8 +1996,128 @@ function createModeButton(
 function updateActionLabelElement(element: HTMLElement, action: QuickAction): void {
   element.textContent = action.label;
   element.dataset.quickActionPrompt = action.prompt;
-  element.title = "插入到游標；沒有游標時加到內容最後";
+  element.title = action.label;
   element.setAttribute("aria-label", `${action.label}（插入到游標；沒有游標時加到內容最後）`);
+}
+
+function reportQuickActionResult(
+  actionId: string,
+  result: QuickActionCommandResult,
+  callbacks: ToolbarCallbacks,
+): void {
+  callbacks.onQuickActionCommandResult?.(actionId, result);
+  callbacks.onCommandFeedback?.(result);
+}
+
+function createQuickActionPinButton(
+  document: Document,
+  action: QuickAction,
+  pinned: boolean,
+  pinLimitReached: boolean,
+  inline: boolean,
+  onToggle: (actionId: string) => void,
+): HTMLButtonElement {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = inline ? "planloop-quick-action-pin planloop-quick-action-pin-inline" : "planloop-quick-action-pin";
+  button.dataset.quickActionId = action.id;
+  button.dataset.quickActionPin = pinned ? "pinned" : "unpinned";
+  button.textContent = "📌";
+  button.disabled = !pinned && pinLimitReached;
+  const label = pinned ? `取消釘選「${action.label}」` : `釘選「${action.label}」`;
+  button.setAttribute("aria-label", button.disabled ? "最多只能釘選 5 個快捷操作" : label);
+  button.title = button.disabled ? "最多只能釘選 5 個快捷操作" : label;
+  button.setAttribute("aria-pressed", String(pinned));
+  button.addEventListener("click", event => {
+    event.preventDefault();
+    event.stopPropagation();
+    if (!button.disabled) onToggle(action.id);
+  });
+  return button;
+}
+
+function createQuickActionCommandGroup(
+  document: Document,
+  action: QuickAction,
+  streaming: boolean,
+  callbacks: ToolbarCallbacks,
+  expectedComposer: ExpectedComposer | undefined,
+  pinned: boolean,
+  pinLimitReached: boolean,
+  inlinePin: boolean,
+  onPinToggle: (actionId: string) => void,
+): HTMLElement {
+  const group = document.createElement("div");
+  group.className = inlinePin
+    ? "planloop-quick-action-group planloop-quick-action-more-action"
+    : "planloop-quick-action-group planloop-quick-action-priority-main";
+  group.dataset.quickActionId = action.id;
+  group.dataset.quickActionPinned = String(pinned);
+
+  const label = document.createElement("button");
+  label.type = "button";
+  label.className = "planloop-quick-action-main";
+  label.dataset.quickActionId = action.id;
+  label.dataset.quickActionMain = "true";
+  label.dataset.quickActionLabel = "true";
+  updateActionLabelElement(label, action);
+  label.addEventListener("pointerdown", callbacks.onBeforeInteraction);
+  label.addEventListener("click", event => {
+    event.stopPropagation();
+    callbacks.onBeforeInteraction();
+    const currentAction = callbacks.getAction(action.id) ?? action;
+    const result = callbacks.onCommand(currentAction, "fill", callbacks.consumeSelection(), expectedComposer);
+    deliverCommandFeedback(result, value => reportQuickActionResult(action.id, value, callbacks));
+  });
+
+  const report = (result: QuickActionCommandResult): void => reportQuickActionResult(action.id, result, callbacks);
+  const sendButton = createModeButton(
+    document,
+    action,
+    "send",
+    streaming,
+    callbacks.getAction,
+    callbacks.onBeforeInteraction,
+    callbacks.onCommand,
+    callbacks.consumeSelection,
+    report,
+    expectedComposer,
+  );
+  const pinButton = createQuickActionPinButton(
+    document,
+    action,
+    pinned,
+    pinLimitReached,
+    inlinePin,
+    onPinToggle,
+  );
+  group.append(label, sendButton, pinButton);
+  return group;
+}
+
+function createQuickActionMenuHeading(document: Document, label: string): HTMLElement {
+  const heading = document.createElement("div");
+  heading.className = "planloop-quick-action-menu-heading";
+  heading.textContent = label;
+  heading.setAttribute("role", "presentation");
+  return heading;
+}
+
+function createPinnedQuickActionMenuRow(
+  document: Document,
+  action: QuickAction,
+  pinLimitReached: boolean,
+  onPinToggle: (actionId: string) => void,
+): HTMLElement {
+  const row = document.createElement("div");
+  row.className = "planloop-quick-action-pinned-row";
+  row.dataset.quickActionId = action.id;
+  const label = document.createElement("span");
+  label.className = "planloop-quick-action-pinned-name";
+  label.textContent = action.label;
+  label.title = action.label;
+  row.append(label, createQuickActionPinButton(document, action, true, pinLimitReached, true, onPinToggle));
+  return row;
 }
 
 function createClipboardGroup(
@@ -1831,6 +2216,14 @@ function createClipboardGroup(
   return group;
 }
 
+const quickActionToolbarCleanupByElement = new WeakMap<HTMLElement, () => void>();
+
+function removeQuickActionToolbar(toolbar: HTMLElement): void {
+  quickActionToolbarCleanupByElement.get(toolbar)?.();
+  quickActionToolbarCleanupByElement.delete(toolbar);
+  toolbar.remove();
+}
+
 function createToolbar(
   document: Document,
   anchor: HTMLElement,
@@ -1863,6 +2256,218 @@ function createToolbar(
   content.setAttribute("role", "toolbar");
   content.setAttribute("aria-label", toolbarLabel);
 
+  const actionScroller = document.createElement("div");
+  actionScroller.className = "planloop-quick-action-ordinary-scroll";
+  actionScroller.dataset.planloopQuickActionOrdinaryScroll = "true";
+  actionScroller.setAttribute("role", "group");
+  actionScroller.setAttribute("aria-label", "主要快捷操作");
+
+  const moreControl = document.createElement("div");
+  moreControl.className = "planloop-quick-action-more-control";
+  const moreButton = document.createElement("button");
+  moreButton.type = "button";
+  moreButton.className = "planloop-quick-action-more-button";
+  const moreLabel = document.createElement("span");
+  moreLabel.className = "planloop-quick-action-more-label";
+  moreLabel.textContent = "更多";
+  const moreChevron = document.createElement("span");
+  moreChevron.className = "planloop-quick-action-more-chevron";
+  moreChevron.setAttribute("aria-hidden", "true");
+  moreChevron.textContent = "⌄";
+  moreButton.append(moreLabel, moreChevron);
+  moreButton.setAttribute("aria-label", "更多快捷操作與釘選管理");
+  moreButton.setAttribute("aria-expanded", "false");
+  moreButton.setAttribute("aria-controls", "planloop-quick-action-more-menu");
+  const moreMenu = document.createElement("div");
+  moreMenu.id = "planloop-quick-action-more-menu";
+  moreMenu.className = "planloop-quick-action-more-menu";
+  moreMenu.setAttribute("role", "region");
+  moreMenu.setAttribute("aria-label", "更多快捷操作");
+  moreMenu.hidden = true;
+  let moreOpen = false;
+  let dismissListenersAttached = false;
+  let toolbarRemovalObserver: MutationObserver | null = null;
+  const removeMoreMenuDismissListeners = (): void => {
+    if (dismissListenersAttached) {
+      document.removeEventListener("pointerdown", onDocumentPointerDown, true);
+      document.removeEventListener("keydown", onDocumentKeyDown, true);
+      dismissListenersAttached = false;
+    }
+    toolbarRemovalObserver?.disconnect();
+    toolbarRemovalObserver = null;
+  };
+  const onDocumentPointerDown = (event: PointerEvent): void => {
+    if (!moreOpen || event.composedPath().includes(moreControl)) return;
+    updateMoreMenuState(false);
+  };
+  const onDocumentKeyDown = (event: KeyboardEvent): void => {
+    if (event.key !== "Escape" || !moreOpen) return;
+    event.preventDefault();
+    updateMoreMenuState(false);
+    moreButton.focus();
+  };
+  const addMoreMenuDismissListeners = (): void => {
+    if (!dismissListenersAttached) {
+      document.addEventListener("pointerdown", onDocumentPointerDown, true);
+      document.addEventListener("keydown", onDocumentKeyDown, true);
+      dismissListenersAttached = true;
+    }
+    if (!toolbarRemovalObserver) {
+      const Observer = document.defaultView?.MutationObserver;
+      if (Observer && document.documentElement) {
+        toolbarRemovalObserver = new Observer(() => {
+          if (!container.isConnected) updateMoreMenuState(false);
+        });
+        toolbarRemovalObserver.observe(document.documentElement, { childList: true, subtree: true });
+      }
+    }
+  };
+  const positionMoreMenu = (): void => {
+    const viewportHeight = document.documentElement.clientHeight
+      || document.defaultView?.innerHeight
+      || 0;
+    const buttonRect = moreButton.getBoundingClientRect();
+    if (viewportHeight <= 0 || (buttonRect.height === 0 && buttonRect.top === 0 && buttonRect.bottom === 0)) {
+      return;
+    }
+
+    const menuHeight = moreMenu.getBoundingClientRect().height;
+    const availableAbove = Math.max(0, buttonRect.top - 8);
+    const availableBelow = Math.max(0, viewportHeight - buttonRect.bottom - 8);
+    const canFitAbove = availableAbove >= menuHeight;
+    const placeBelow = !canFitAbove && availableBelow > availableAbove;
+    const availableHeight = placeBelow ? availableBelow : availableAbove;
+    const maxMenuHeight = Math.min(viewportHeight * 0.58, 440);
+
+    moreMenu.dataset.placement = placeBelow ? "bottom" : "top";
+    moreMenu.style.maxHeight = `${Math.min(maxMenuHeight, availableHeight)}px`;
+  };
+  const updateMoreMenuState = (open: boolean): void => {
+    moreOpen = open;
+    moreMenu.hidden = !open;
+    container.dataset.planloopQuickActionMoreOpen = String(open);
+    moreButton.setAttribute("aria-expanded", String(open));
+    if (open) {
+      addMoreMenuDismissListeners();
+      positionMoreMenu();
+    }
+    else {
+      removeMoreMenuDismissListeners();
+      moreMenu.dataset.placement = "top";
+      moreMenu.style.removeProperty("max-height");
+    }
+  };
+  moreButton.addEventListener("click", () => {
+    updateMoreMenuState(!moreOpen);
+  });
+  moreControl.append(moreButton, moreMenu);
+  quickActionToolbarCleanupByElement.set(container, () => updateMoreMenuState(false));
+
+  let priorityState: QuickActionPriorityUiState = callbacks.getQuickActionPriorityState?.() ?? {
+    pinnedIds: [],
+    usage: {},
+    orderedActionIds: validActions.map(action => action.id),
+  };
+
+  const togglePin = (actionId: string): void => {
+    const toggle = callbacks.onQuickActionPinToggle;
+    if (!toggle) return;
+    void toggle(actionId).then(updated => {
+      if (!updated) return;
+      priorityState = callbacks.getQuickActionPriorityState?.() ?? priorityState;
+      renderPriorityActions();
+    });
+  };
+
+  const renderPriorityActions = (): void => {
+    const latestState = callbacks.getQuickActionPriorityState?.();
+    if (latestState) priorityState = latestState;
+    const byId = new Map(validActions.map(action => [action.id, action] as const));
+    const orderedIds = [...new Set(priorityState.orderedActionIds)];
+    const orderedActions = [
+      ...orderedIds.map(actionId => byId.get(actionId)).filter((action): action is QuickAction => Boolean(action)),
+      ...validActions.filter(action => !orderedIds.includes(action.id)),
+    ];
+    const pinnedIds = new Set(priorityState.pinnedIds);
+    const pinnedActions = priorityState.pinnedIds
+      .map(actionId => byId.get(actionId))
+      .filter((action): action is QuickAction => Boolean(action));
+    const mainActions = orderedActions.slice(0, 5);
+    const mainIds = new Set(mainActions.map(action => action.id));
+    const overflowActions = orderedActions.filter(action => !mainIds.has(action.id) && !pinnedIds.has(action.id));
+    const commonActions = overflowActions.filter(action => {
+      const count = priorityState.usage[action.id];
+      return typeof count === "number" && Number.isFinite(count) && Number.isInteger(count) && count > 0;
+    });
+    const otherActions = overflowActions.filter(action => !commonActions.includes(action));
+    const pinLimitReached = priorityState.pinnedIds.length >= QUICK_ACTION_PIN_LIMIT;
+
+    actionScroller.replaceChildren();
+    for (const action of mainActions) {
+      actionScroller.append(createQuickActionCommandGroup(
+        document,
+        action,
+        streaming,
+        callbacks,
+        expectedComposer,
+        pinnedIds.has(action.id),
+        pinLimitReached,
+        false,
+        togglePin,
+      ));
+    }
+
+    moreMenu.replaceChildren();
+    if (pinnedActions.length > 0) {
+      moreMenu.append(createQuickActionMenuHeading(document, "📌 已釘選"));
+      for (const action of pinnedActions) {
+        moreMenu.append(createPinnedQuickActionMenuRow(document, action, pinLimitReached, togglePin));
+      }
+    }
+    if (commonActions.length > 0) {
+      moreMenu.append(createQuickActionMenuHeading(document, "常用"));
+      for (const action of commonActions) {
+        moreMenu.append(createQuickActionCommandGroup(
+          document,
+          action,
+          streaming,
+          callbacks,
+          expectedComposer,
+          false,
+          pinLimitReached,
+          true,
+          togglePin,
+        ));
+      }
+    }
+    if (otherActions.length > 0) {
+      moreMenu.append(createQuickActionMenuHeading(document, "其他"));
+      for (const action of otherActions) {
+        moreMenu.append(createQuickActionCommandGroup(
+          document,
+          action,
+          streaming,
+          callbacks,
+          expectedComposer,
+          false,
+          pinLimitReached,
+          true,
+          togglePin,
+        ));
+      }
+    }
+    if (pinnedActions.length === 0 && overflowActions.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "planloop-quick-action-menu-empty";
+      empty.textContent = "沒有其他快捷操作";
+      moreMenu.append(empty);
+    }
+    updateMoreMenuState(moreOpen);
+  };
+
+  renderPriorityActions();
+  content.append(actionScroller, moreControl);
+
   const updateCollapse = (nextCollapsed: boolean): void => {
     content.hidden = nextCollapsed;
     collapse.setAttribute("aria-expanded", String(!nextCollapsed));
@@ -1878,50 +2483,12 @@ function createToolbar(
     callbacks.onCollapseChange(nextCollapsed);
   });
 
-  for (const action of validActions) {
-    const group = document.createElement("div");
-    group.className = "planloop-quick-action-group";
-    group.dataset.quickActionId = action.id;
-
-    const label = document.createElement("button");
-    label.type = "button";
-    label.className = "planloop-quick-action-main";
-    label.dataset.quickActionId = action.id;
-    label.dataset.quickActionMain = "true";
-    label.dataset.quickActionLabel = "true";
-    updateActionLabelElement(label, action);
-
-    label.addEventListener("pointerdown", callbacks.onBeforeInteraction);
-    label.addEventListener("click", event => {
-      event.stopPropagation();
-      callbacks.onBeforeInteraction();
-      const currentAction = callbacks.getAction(action.id) ?? action;
-      const result = callbacks.onCommand(currentAction, "fill", callbacks.consumeSelection(), expectedComposer);
-      deliverCommandFeedback(result, callbacks.onCommandFeedback);
-    });
-
-    const sendButton = createModeButton(
-      document,
-      action,
-      "send",
-      streaming,
-      callbacks.getAction,
-      callbacks.onBeforeInteraction,
-      callbacks.onCommand,
-      callbacks.consumeSelection,
-      callbacks.onCommandFeedback,
-      expectedComposer,
-    );
-    group.append(label, sendButton);
-    content.append(group);
-  }
-
   if (expectedComposer) content.append(createClipboardGroup(document, streaming, callbacks, expectedComposer));
 
   container.append(content, collapse);
   updateCollapse(collapsed);
   for (const existing of document.querySelectorAll<HTMLElement>('[data-planloop-quick-actions="true"]')) {
-    existing.remove();
+    removeQuickActionToolbar(existing);
   }
   anchor.before(container);
   return container;
@@ -1985,6 +2552,9 @@ export function createQuickActionUi(
     onCommand: callbacks.onCommand,
     onClipboardCommand: callbacks.onClipboardCommand,
     onCommandFeedback: callbacks.onCommandFeedback,
+    getQuickActionPriorityState: callbacks.getQuickActionPriorityState,
+    onQuickActionPinToggle: callbacks.onQuickActionPinToggle,
+    onQuickActionCommandResult: callbacks.onQuickActionCommandResult,
     onCollapseChange: callbacks.onToolbarCollapseChange,
   };
 
@@ -2131,7 +2701,7 @@ export function createQuickActionUi(
     },
     dispose: () => {
       toolbarLayoutDisposed = true;
-      composerToolbar?.remove();
+      if (composerToolbar) removeQuickActionToolbar(composerToolbar);
       pin.remove();
       stopCompositionTracking();
       toolbarGeometryObserver?.disconnect();

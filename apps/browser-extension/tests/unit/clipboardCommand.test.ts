@@ -1244,7 +1244,7 @@ describe("one-click clipboard image command", () => {
     fixture.dom.window.history.pushState({}, "", "/c/B");
     resolveRead([imageItem(fixture.dom)]);
 
-    expect(await pending).toEqual({ status: "BLOCKED", reason: "SEND_UNAVAILABLE" });
+    expect(await pending).toEqual({ status: "BLOCKED", reason: "COMPOSER_REPLACED" });
     expect(host.changeCount()).toBe(0);
     expect(fixture.assignedFiles).toHaveLength(0);
   });
@@ -1259,7 +1259,7 @@ describe("one-click clipboard image command", () => {
     replacement.focus();
     resolveRead([imageItem(fixture.dom)]);
 
-    expect(await pending).toEqual({ status: "BLOCKED", reason: "SEND_UNAVAILABLE" });
+    expect(await pending).toEqual({ status: "BLOCKED", reason: "COMPOSER_REPLACED" });
     expect(fixture.assignedFiles).toHaveLength(0);
     expect(replacement.value).toBe("");
   });
@@ -1281,7 +1281,7 @@ describe("one-click clipboard image command", () => {
     replacement.focus();
     resolveRead([textItem(fixture.dom, "不可重新導向")]);
 
-    expect(await pending).toEqual({ status: "BLOCKED", reason: "SEND_UNAVAILABLE" });
+    expect(await pending).toEqual({ status: "BLOCKED", reason: "COMPOSER_REPLACED" });
     expect(replacement.value).toBe("");
   });
 

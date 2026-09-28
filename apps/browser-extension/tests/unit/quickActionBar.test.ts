@@ -95,7 +95,7 @@ function markRendered(button: HTMLButtonElement): void {
 function installNativeContenteditableEditor(
   dom: JSDOM,
   composer: HTMLElement,
-  options: { lineBreak?: boolean } = {},
+  options: { lineBreak?: boolean; multilineHtml?: boolean } = {},
 ) {
   const insertBreak = (selection: Selection, range: Range): void => {
     const breakNode = dom.window.document.createElement("br");
@@ -127,8 +127,24 @@ function installNativeContenteditableEditor(
       insertBreak(selection, range);
       return true;
     }
-    if (command === "insertHTML" && value === "<br>") {
-      insertBreak(selection, range);
+    if (command === "insertHTML" && typeof value === "string") {
+      if (value === "<br>") {
+        insertBreak(selection, range);
+        return true;
+      }
+      if (options.multilineHtml === false) return false;
+      const template = dom.window.document.createElement("template");
+      template.innerHTML = value;
+      const fragment = template.content;
+      const lastNode = fragment.lastChild;
+      if (!lastNode) return false;
+      range.deleteContents();
+      range.insertNode(fragment);
+      const caret = dom.window.document.createRange();
+      caret.setStartAfter(lastNode);
+      caret.collapse(true);
+      selection.removeAllRanges();
+      selection.addRange(caret);
       return true;
     }
     return false;
@@ -183,7 +199,7 @@ describe("quick action composer insertion", () => {
     expect(selection?.anchorOffset).toBe(composer.childNodes.length);
   });
 
-  it("uses separate host-native text and line-break transactions for multiline quick-action prompts", () => {
+  it("inserts a multiline quick-action prompt in one safe native HTML transaction", () => {
     const dom = createDom(`<main><div id="prompt-textarea" contenteditable="true"></div></main>`);
     const composer = dom.window.document.querySelector<HTMLElement>("#prompt-textarea")!;
     Object.defineProperty(composer, "isContentEditable", { value: true });
@@ -196,16 +212,11 @@ describe("quick action composer insertion", () => {
 
     const prompt = "第一段\n\n**第二段**：\n1. 第一項\n2. 第二項";
     expect(fillComposer(dom.window.document, prompt)).toBe(true);
-    expect(execCommand.mock.calls).toEqual([
-      ["insertText", false, "第一段"],
-      ["insertLineBreak", false],
-      ["insertLineBreak", false],
-      ["insertText", false, "**第二段**："],
-      ["insertLineBreak", false],
-      ["insertText", false, "1. 第一項"],
-      ["insertLineBreak", false],
-      ["insertText", false, "2. 第二項"],
-    ]);
+    expect(execCommand.mock.calls).toEqual([[
+      "insertHTML",
+      false,
+      "第一段<br><br>**第二段**：<br>1. 第一項<br>2. 第二項",
+    ]]);
     expect(composer.innerHTML).toBe("第一段<br><br>**第二段**：<br>1. 第一項<br>2. 第二項");
     expect(composer.textContent).toBe("第一段**第二段**：1. 第一項2. 第二項");
     expect(composer.querySelectorAll("br")).toHaveLength(4);
@@ -219,7 +230,7 @@ describe("quick action composer insertion", () => {
     expect(selection?.anchorOffset).toBe(composer.childNodes.length);
   });
 
-  it("uses a fixed native HTML break only when insertLineBreak is unavailable", () => {
+  it("falls back to native line-break commands when the multiline HTML command is cleanly rejected", () => {
     const dom = createDom(`<main><div id="prompt-textarea" contenteditable="true"></div></main>`);
     const composer = dom.window.document.querySelector<HTMLElement>("#prompt-textarea")!;
     Object.defineProperty(composer, "isContentEditable", { value: true });
@@ -228,10 +239,14 @@ describe("quick action composer insertion", () => {
     const input = vi.fn();
     composer.addEventListener("beforeinput", beforeInput);
     composer.addEventListener("input", input);
-    const execCommand = installNativeContenteditableEditor(dom, composer, { lineBreak: false });
+    const execCommand = installNativeContenteditableEditor(dom, composer, {
+      lineBreak: false,
+      multilineHtml: false,
+    });
 
     expect(fillComposer(dom.window.document, "第一行\n第二行")).toBe(true);
     expect(execCommand.mock.calls).toEqual([
+      ["insertHTML", false, "第一行<br>第二行"],
       ["insertText", false, "第一行"],
       ["insertLineBreak", false],
       ["insertHTML", false, "<br>"],
@@ -242,7 +257,7 @@ describe("quick action composer insertion", () => {
     expect(input).not.toHaveBeenCalled();
   });
 
-  it("normalizes CRLF and keeps Markdown/HTML-like text literal in native transactions", () => {
+  it("normalizes CRLF and escapes HTML-like prompt text in the fast transaction", () => {
     const dom = createDom(`<main><div id="prompt-textarea" contenteditable="true"></div></main>`);
     const composer = dom.window.document.querySelector<HTMLElement>("#prompt-textarea")!;
     Object.defineProperty(composer, "isContentEditable", { value: true });
@@ -252,10 +267,7 @@ describe("quick action composer insertion", () => {
     const prompt = "<b>literal</b>\r\n\r\n**Markdown**";
     expect(fillComposer(dom.window.document, prompt)).toBe(true);
     expect(execCommand.mock.calls).toEqual([
-      ["insertText", false, "<b>literal</b>"],
-      ["insertLineBreak", false],
-      ["insertLineBreak", false],
-      ["insertText", false, "**Markdown**"],
+      ["insertHTML", false, "&lt;b&gt;literal&lt;/b&gt;<br><br>**Markdown**"],
     ]);
     expect(composer.innerHTML).toBe("&lt;b&gt;literal&lt;/b&gt;<br><br>**Markdown**");
     expect(composer.querySelector("b")).toBeNull();
@@ -273,7 +285,10 @@ describe("quick action composer insertion", () => {
     Object.defineProperty(dom.window.document, "execCommand", { configurable: true, value: execCommand });
 
     expect(fillComposer(dom.window.document, "第一行\n第二行")).toBe(true);
-    expect(execCommand).toHaveBeenCalledTimes(1);
+    expect(execCommand.mock.calls).toEqual([
+      ["insertHTML", false, "第一行<br>第二行"],
+      ["insertText", false, "第一行"],
+    ]);
     expect(beforeInput).toHaveBeenCalledTimes(1);
     expect(composer.innerHTML).toBe("第一行<br>第二行");
   });
@@ -289,6 +304,7 @@ describe("quick action composer insertion", () => {
     Object.defineProperty(dom.window.document, "execCommand", { configurable: true, value: execCommand });
 
     expect(fillComposer(dom.window.document, "第一行\n第二行")).toBe(true);
+    expect(execCommand).toHaveBeenCalledWith("insertHTML", false, "第一行<br>第二行");
     expect(execCommand).toHaveBeenCalledWith("insertText", false, "第一行");
     expect(beforeInput).toHaveBeenCalledTimes(1);
     expect(composer.innerHTML).toBe("第一行<br>第二行");
@@ -305,19 +321,26 @@ describe("quick action composer insertion", () => {
     Object.defineProperty(dom.window.document, "execCommand", { configurable: true, value: execCommand });
 
     expect(fillComposer(dom.window.document, "第一行\n第二行")).toBe(true);
+    expect(execCommand).toHaveBeenCalledWith("insertHTML", false, "第一行<br>第二行");
     expect(execCommand).toHaveBeenCalledWith("insertText", false, "第一行");
     expect(beforeInput).toHaveBeenCalledTimes(1);
     expect(composer.innerHTML).toBe("第一行<br>第二行");
   });
 
-  it("keeps HTML-like fallback prompt text literal and inert", () => {
+  it("keeps HTML-like multiline prompt text literal and inert on the fast path", () => {
     const dom = createDom(`<main><div id="prompt-textarea" contenteditable="true"></div></main>`);
     const composer = dom.window.document.querySelector<HTMLElement>("#prompt-textarea")!;
     Object.defineProperty(composer, "isContentEditable", { value: true });
     composer.focus();
 
     const prompt = "<script>alert(1)</script>\n<img src=x onerror=alert(2)>";
+    const execCommand = installNativeContenteditableEditor(dom, composer);
     expect(fillComposer(dom.window.document, prompt)).toBe(true);
+    expect(execCommand).toHaveBeenCalledWith(
+      "insertHTML",
+      false,
+      "&lt;script&gt;alert(1)&lt;/script&gt;<br>&lt;img src=x onerror=alert(2)&gt;",
+    );
     expect(composer.innerHTML).toBe("&lt;script&gt;alert(1)&lt;/script&gt;<br>&lt;img src=x onerror=alert(2)&gt;");
     expect(composer.querySelector("script, img")).toBeNull();
     expect(composer.textContent).toContain("<script>alert(1)</script>");
@@ -350,6 +373,7 @@ describe("quick action composer insertion", () => {
 
     expect(fillComposer(dom.window.document, "第一行\n第二行")).toBe(false);
     expect(execCommand.mock.calls).toEqual([
+      ["insertHTML", false, "第一行<br>第二行"],
       ["insertText", false, "第一行"],
       ["insertLineBreak", false],
       ["insertHTML", false, "<br>"],
@@ -373,6 +397,7 @@ describe("quick action composer insertion", () => {
     Object.defineProperty(dom.window.document, "execCommand", { configurable: true, value: execCommand });
 
     expect(fillComposer(dom.window.document, "第一行\n第二行")).toBe(false);
+    expect(execCommand).toHaveBeenCalledWith("insertHTML", false, "第一行<br>第二行");
     expect(execCommand).toHaveBeenCalledWith("insertText", false, "第一行");
     expect(execCommand).not.toHaveBeenCalledWith("insertHTML", false, "<br>");
     expect(composer.textContent).toBe("第一行");
@@ -421,6 +446,7 @@ describe("quick action composer insertion", () => {
 
     expect(fillComposer(dom.window.document, "第一行\n第二行")).toBe(true);
     expect(composer.innerHTML).toBe("第一行<br>第二行");
+    expect(execCommand).toHaveBeenCalledWith("insertHTML", false, "第一行<br>第二行");
     expect(execCommand).toHaveBeenCalledWith("insertText", false, "第二行");
   });
 
@@ -469,6 +495,33 @@ describe("quick action composer insertion", () => {
 
     expect(fillComposer(dom.window.document, "第一行\n第二行")).toBe(true);
     expect(composer.innerHTML).toBe("第一行<br>第二行");
+    expect(execCommand).toHaveBeenCalledWith("insertHTML", false, "第一行<br>第二行");
+  });
+
+  it("records numeric-only quick-action fill measurements", () => {
+    const dom = createDom(`<main><div id="prompt-textarea" contenteditable="true"></div></main>`);
+    const composer = dom.window.document.querySelector<HTMLElement>("#prompt-textarea")!;
+    Object.defineProperty(composer, "isContentEditable", { value: true });
+    composer.focus();
+    const records: Array<{ name: string; options: { detail?: unknown } }> = [];
+    Object.defineProperty(dom.window.performance, "measure", {
+      configurable: true,
+      value: (name: string, options: { detail?: unknown }) => records.push({ name, options }),
+    });
+    installNativeContenteditableEditor(dom, composer);
+    const prompt = "長文<&\n第二行";
+
+    expect(fillComposer(dom.window.document, prompt)).toBe(true);
+    expect(records).toHaveLength(1);
+    expect(records[0]?.name).toMatch(/^planloop\.quick-action-fill\.\d+$/);
+    expect(records[0]?.options.detail).toEqual(expect.objectContaining({
+      quick_action_chars: 8,
+      quick_action_lines: 2,
+      native_transaction_count: 1,
+    }));
+    expect(Object.values(records[0]?.options.detail as Record<string, unknown>)
+      .every(value => typeof value === "number")).toBe(true);
+    expect(JSON.stringify(records[0]?.options.detail)).not.toContain(prompt);
   });
 
   it("uses the host editing transaction when execCommand is available", () => {
@@ -1203,11 +1256,13 @@ describe("direct quick-action toolbar", () => {
       action("note", "記事", "請記錄"),
     ]);
     const group = root.querySelector<HTMLElement>("[data-planloop-quick-action-location='composer'] .planloop-quick-action-group")!;
-    expect([...group.children].map(child => child.getAttribute("data-quick-action-mode") ?? ((child as HTMLElement).dataset.quickActionMain === "true" ? "label" : ((child as HTMLElement).dataset.quickActionEdit === "true" ? "edit" : "unknown")))).toEqual([
+    expect([...group.children].filter(child => !(child as HTMLElement).dataset.quickActionPin).map(child => child.getAttribute("data-quick-action-mode") ?? ((child as HTMLElement).dataset.quickActionMain === "true" ? "label" : ((child as HTMLElement).dataset.quickActionEdit === "true" ? "edit" : "unknown")))).toEqual([
       "label",
       "send",
     ]);
-    expect([...group.querySelectorAll<HTMLButtonElement>("button")].map(button => button.textContent)).toEqual(["總結", "↵"]);
+    expect([...group.querySelectorAll<HTMLButtonElement>("button")]
+      .filter(button => !button.dataset.quickActionPin)
+      .map(button => button.textContent)).toEqual(["總結", "↵"]);
     expect(group.draggable).toBe(false);
     expect(group.querySelector("[data-quick-action-edit='true']")).toBeNull();
     expect(group.querySelector("[data-quick-action-mode='fill']")).toBeNull();
@@ -1218,6 +1273,119 @@ describe("direct quick-action toolbar", () => {
       { actionId: "summary", mode: "fill" },
       { actionId: "summary", mode: "send" },
     ]);
+    handle.dispose();
+    dom.window.close();
+  });
+
+  it("keeps a single prioritized main row, a pinned management section, and the fixed clipboard group", () => {
+    const dom = createDom(`
+      <main>
+        <article data-message-author-role="assistant" data-message-id="assistant-1">reply</article>
+        <form><textarea aria-label="Message"></textarea></form>
+      </main>
+    `);
+    const root = dom.window.document.querySelector("main") as HTMLElement;
+    const actions = ["a", "b", "c", "d", "e", "f", "g"].map(id => action(id, id, `prompt:${id}`));
+    let priority = {
+      pinnedIds: ["f", "b"],
+      usage: { g: 7, a: 6, c: 4 },
+      orderedActionIds: ["f", "b", "g", "a", "c", "d", "e"],
+    };
+    const handle = createQuickActionUi(
+      dom.window.document,
+      root,
+      root.querySelector("article"),
+      actions,
+      { composer: false },
+      false,
+      {
+        onCommand: () => ({ status: "FILLED" }),
+        onToolbarCollapseChange: vi.fn(),
+        getQuickActionPriorityState: () => priority,
+        onQuickActionPinToggle: async () => false,
+        canPin: () => false,
+        isPinned: () => false,
+        onTogglePin: vi.fn(),
+      },
+    );
+
+    const panel = root.querySelector<HTMLElement>("[data-planloop-quick-action-location='composer']")!;
+    const toolbar = panel.querySelector<HTMLElement>("[data-planloop-quick-actions-content='true']")!;
+    const ordinaryScroll = toolbar.querySelector<HTMLElement>("[data-planloop-quick-action-ordinary-scroll='true']")!;
+    expect([...ordinaryScroll.querySelectorAll<HTMLElement>(".planloop-quick-action-group")]
+      .map(group => group.dataset.quickActionId)).toEqual(["f", "b", "g", "a", "c"]);
+    expect(toolbar.children[0]).toBe(ordinaryScroll);
+    expect(toolbar.children[1]?.classList.contains("planloop-quick-action-more-control")).toBe(true);
+    const clipboard = toolbar.querySelector<HTMLElement>("[data-planloop-clipboard-action='true']")!;
+    expect(toolbar.children[2]).toBe(clipboard);
+    expect(clipboard.querySelector("[data-planloop-clipboard-main='true']")).not.toBeNull();
+    expect(clipboard.querySelector("[data-planloop-clipboard-mode='send']")).not.toBeNull();
+
+    panel.querySelector<HTMLButtonElement>(".planloop-quick-action-more-button")!.click();
+    const menu = panel.querySelector<HTMLElement>(".planloop-quick-action-more-menu")!;
+    expect(menu.hidden).toBe(false);
+    expect(menu.querySelector(".planloop-quick-action-menu-heading")?.textContent).toBe("📌 已釘選");
+    expect([...menu.querySelectorAll<HTMLElement>(".planloop-quick-action-pinned-row")]
+      .map(row => row.dataset.quickActionId)).toEqual(["f", "b"]);
+    expect([...menu.querySelectorAll<HTMLElement>(".planloop-quick-action-more-action")]
+      .map(group => group.dataset.quickActionId)).toEqual(["d", "e"]);
+
+    handle.dispose();
+    dom.window.close();
+  });
+
+  it("applies a user pin immediately and reports one result per ordinary action without counting clipboard actions", async () => {
+    const dom = createDom(`
+      <main>
+        <article data-message-author-role="assistant" data-message-id="assistant-1">reply</article>
+        <form><textarea aria-label="Message"></textarea></form>
+      </main>
+    `);
+    const root = dom.window.document.querySelector("main") as HTMLElement;
+    const actions = [action("a", "A", "prompt A"), action("b", "B", "prompt B")];
+    const results: Array<{ actionId: string; status: string }> = [];
+    let priority = { pinnedIds: [] as string[], usage: {}, orderedActionIds: ["a", "b"] };
+    const handle = createQuickActionUi(
+      dom.window.document,
+      root,
+      root.querySelector("article"),
+      actions,
+      { composer: false },
+      false,
+      {
+        onCommand: (_action, mode) => mode === "send" ? { status: "SENT" } : { status: "FILLED" },
+        onClipboardCommand: () => ({ status: "FILLED" }),
+        onCommandFeedback: vi.fn(),
+        onToolbarCollapseChange: vi.fn(),
+        getQuickActionPriorityState: () => priority,
+        onQuickActionPinToggle: async actionId => {
+          priority = { pinnedIds: [actionId], usage: {}, orderedActionIds: [actionId, ...actions.filter(item => item.id !== actionId).map(item => item.id)] };
+          return true;
+        },
+        onQuickActionCommandResult: (actionId, result) => results.push({ actionId, status: result.status }),
+        canPin: () => false,
+        isPinned: () => false,
+        onTogglePin: vi.fn(),
+      },
+    );
+
+    const panel = root.querySelector<HTMLElement>("[data-planloop-quick-action-location='composer']")!;
+    panel.querySelector<HTMLButtonElement>(".planloop-quick-action-group[data-quick-action-id='b'] [data-quick-action-pin]")!.click();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect([...panel.querySelectorAll<HTMLElement>("[data-planloop-quick-action-ordinary-scroll] .planloop-quick-action-group")]
+      .map(group => group.dataset.quickActionId)).toEqual(["b", "a"]);
+
+    panel.querySelector<HTMLButtonElement>("[data-quick-action-id='b'][data-quick-action-main='true']")!.click();
+    panel.querySelector<HTMLButtonElement>("[data-quick-action-id='b'][data-quick-action-mode='send']")!.click();
+    panel.querySelector<HTMLButtonElement>("[data-planloop-clipboard-main='true']")!.click();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(results).toEqual([
+      { actionId: "b", status: "FILLED" },
+      { actionId: "b", status: "SENT" },
+    ]);
+
     handle.dispose();
     dom.window.close();
   });
