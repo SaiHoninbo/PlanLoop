@@ -595,6 +595,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
     /// admission or authority.
     func fetchWriterLeaseCustodyReadback(
         for ownerBinding: DesktopCompanionOwnerBinding,
+        localObservation: EngineeringRepositoryObservation,
         now: Date? = nil,
     ) async throws -> DesktopWriterLeaseCustodyReadback {
         let initialValidationTime = now ?? Date()
@@ -612,10 +613,21 @@ final class DesktopIdentityLifecycleService: ObservableObject {
             throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
         }
 
+        guard localObservation.status == .fresh,
+              let currentBranch = localObservation.currentBranch,
+              !currentBranch.isEmpty,
+              let currentHead = localObservation.currentHead,
+              currentHead.lowercased() == ownerBinding.expectedHead.lowercased(),
+              let currentStatusDigest = localObservation.currentStatusDigest,
+              !currentStatusDigest.isEmpty else {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
+
         let workStatus = try await fetchAuthoritativeEngineeringWorkStatus(
-            currentBranch: nil,
-            currentHead: nil,
-            currentStatusDigest: nil,
+            currentBranch: currentBranch,
+            currentHead: currentHead,
+            currentStatusDigest: currentStatusDigest,
+            localObservation: localObservation,
         )
         let statusValidationTime = now ?? Date()
         let observationFormatter = ISO8601DateFormatter()

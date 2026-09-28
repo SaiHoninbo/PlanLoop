@@ -841,15 +841,19 @@ final class DesktopStore: ObservableObject {
     /// authority state. Missing local facts remain explicitly unavailable.
     func refreshEngineeringWorkStatus() {
         let authority = identityLifecycleService.currentAuthority
+        let localObservation = currentEngineeringRepositoryObservation()
+        engineeringWorkStatus = EngineeringWorkStatusReadbackResolver.resolve(
+            configuration: configuration,
+            identity: identityLifecycleService.snapshot,
+            authority: authority,
+            repositoryObservation: localObservation,
+        )
+        refreshAuthoritativeEngineeringWorkStatus(localObservation: localObservation)
+    }
+
+    private func currentEngineeringRepositoryObservation() -> EngineeringRepositoryObservation? {
         guard let configuredRoot = configuration.roots.first else {
-            engineeringWorkStatus = EngineeringWorkStatusReadbackResolver.resolve(
-                configuration: configuration,
-                identity: identityLifecycleService.snapshot,
-                authority: authority,
-                repositoryObservation: nil,
-            )
-            refreshAuthoritativeEngineeringWorkStatus(localObservation: nil)
-            return
+            return nil
         }
         do {
             let freshRoot = try Self.materializeRepositoryRoot(alias: configuredRoot.alias, path: configuredRoot.path)
@@ -881,28 +885,16 @@ final class DesktopStore: ObservableObject {
                 status: status,
                 reason: reason,
             )
-            engineeringWorkStatus = EngineeringWorkStatusReadbackResolver.resolve(
-                configuration: configuration,
-                identity: identityLifecycleService.snapshot,
-                authority: authority,
-                repositoryObservation: observation,
-            )
-            refreshAuthoritativeEngineeringWorkStatus(localObservation: observation)
+            return observation
         } catch {
-            engineeringWorkStatus = EngineeringWorkStatusReadbackResolver.resolve(
-                configuration: configuration,
-                identity: identityLifecycleService.snapshot,
-                authority: authority,
-                repositoryObservation: EngineeringRepositoryObservation(
-                    root: configuredRoot,
-                    currentBranch: nil,
-                    currentHead: nil,
-                    currentStatusDigest: nil,
-                    status: .unavailable,
-                    reason: "本次唯讀 Repo readback 失敗：\(error.localizedDescription)",
-                ),
+            return EngineeringRepositoryObservation(
+                root: configuredRoot,
+                currentBranch: nil,
+                currentHead: nil,
+                currentStatusDigest: nil,
+                status: .unavailable,
+                reason: "本次唯讀 Repo readback 失敗：\(error.localizedDescription)",
             )
-            refreshAuthoritativeEngineeringWorkStatus(localObservation: nil)
         }
     }
 
@@ -968,7 +960,10 @@ final class DesktopStore: ObservableObject {
         activeCompanionOwnerBinding = binding
         pendingCompanionOwnerBinding = nil
         startOwnerCapabilitySocketIfReady()
-        refreshWriterLeaseCustodyReadback(for: binding)
+        refreshWriterLeaseCustodyReadback(
+            for: binding,
+            localObservation: currentEngineeringRepositoryObservation(),
+        )
     }
 
     func companionProcessDidExit() {
@@ -982,12 +977,28 @@ final class DesktopStore: ObservableObject {
         if clearPendingBinding { pendingCompanionOwnerBinding = nil }
     }
 
-    private func refreshWriterLeaseCustodyReadback(for binding: DesktopCompanionOwnerBinding) {
+    private func refreshWriterLeaseCustodyReadback(
+        for binding: DesktopCompanionOwnerBinding,
+        localObservation: EngineeringRepositoryObservation?,
+    ) {
         writerLeaseCustodyReadback = nil
+        guard let localObservation,
+              localObservation.status == .fresh,
+              let currentBranch = localObservation.currentBranch,
+              !currentBranch.isEmpty,
+              let currentHead = localObservation.currentHead,
+              currentHead.lowercased() == binding.expectedHead.lowercased(),
+              let currentStatusDigest = localObservation.currentStatusDigest,
+              !currentStatusDigest.isEmpty else {
+            return
+        }
         Task { @MainActor [weak self] in
             guard let self, self.activeCompanionOwnerBinding == binding else { return }
             do {
-                let readback = try await self.identityLifecycleService.fetchWriterLeaseCustodyReadback(for: binding)
+                let readback = try await self.identityLifecycleService.fetchWriterLeaseCustodyReadback(
+                    for: binding,
+                    localObservation: localObservation,
+                )
                 guard self.activeCompanionOwnerBinding == binding else { return }
                 self.writerLeaseCustodyReadback = readback
             } catch {

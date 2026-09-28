@@ -92,6 +92,7 @@ struct DesktopIdentityLifecycleServiceTests {
     @Test
     func writerLeaseCustodyReadbackUsesDesktopCredentialAndFailsClosedOnDriftOrExpiry() async throws {
         let cloud = MockLifecycleCloud()
+        cloud.requireCompleteEngineeringWorkStatusObservation = true
         let configuration = Self.configuration()
         let tokenStore = BoundMemoryOAuthTokenStore()
         let tokens = OAuthTokens(
@@ -132,8 +133,69 @@ struct DesktopIdentityLifecycleServiceTests {
         ))
         cloud.engineeringWorkStatusReadback = workStatus
         cloud.writerLeaseCustodyReadback = try makeWriterLeaseReadback(for: ownerBinding)
+        let localObservation = EngineeringRepositoryObservation(
+            root: RepoRoot(
+                alias: "repo",
+                path: "/tmp/planloop-writer-lease-readback",
+                filesystemDeviceId: "device-1",
+                filesystemInode: "inode-1",
+            ),
+            currentBranch: "main",
+            currentHead: ownerBinding.expectedHead,
+            currentStatusDigest: String(repeating: "a", count: 64),
+            status: .fresh,
+            reason: "fresh local observation fixture",
+        )
+        let invalidObservations = [
+            EngineeringRepositoryObservation(
+                root: localObservation.root,
+                currentBranch: localObservation.currentBranch,
+                currentHead: localObservation.currentHead,
+                currentStatusDigest: localObservation.currentStatusDigest,
+                status: .stale,
+                reason: "stale local observation fixture",
+            ),
+            EngineeringRepositoryObservation(
+                root: localObservation.root,
+                currentBranch: localObservation.currentBranch,
+                currentHead: nil,
+                currentStatusDigest: localObservation.currentStatusDigest,
+                status: .fresh,
+                reason: "missing HEAD fixture",
+            ),
+            EngineeringRepositoryObservation(
+                root: localObservation.root,
+                currentBranch: localObservation.currentBranch,
+                currentHead: String(repeating: "c", count: 40),
+                currentStatusDigest: localObservation.currentStatusDigest,
+                status: .fresh,
+                reason: "mismatched HEAD fixture",
+            ),
+        ]
+        for invalidObservation in invalidObservations {
+            do {
+                _ = try await identityService.fetchWriterLeaseCustodyReadback(
+                    for: ownerBinding,
+                    localObservation: invalidObservation,
+                )
+                Issue.record("stale, incomplete, or mismatched local observation unexpectedly passed")
+            } catch DesktopIdentityLifecycleError.authoritativeReadbackUnavailable {
+                #expect(cloud.writerLeaseReadbackRequestCount == 0)
+            } catch {
+                Issue.record("invalid local observation returned an unexpected error")
+            }
+        }
+        #expect(cloud.lastEngineeringWorkStatusBranch == nil)
+        #expect(cloud.lastEngineeringWorkStatusHead == nil)
+        #expect(cloud.lastEngineeringWorkStatusDigest == nil)
 
-        let readback = try await identityService.fetchWriterLeaseCustodyReadback(for: ownerBinding)
+        let readback = try await identityService.fetchWriterLeaseCustodyReadback(
+            for: ownerBinding,
+            localObservation: localObservation,
+        )
+        #expect(cloud.lastEngineeringWorkStatusBranch == "main")
+        #expect(cloud.lastEngineeringWorkStatusHead == ownerBinding.expectedHead)
+        #expect(cloud.lastEngineeringWorkStatusDigest == String(repeating: "a", count: 64))
         #expect(cloud.writerLeaseReadbackAccessToken == tokens.accessToken)
         #expect(cloud.writerLeaseReadbackWorkspaceId == ownerBinding.workspaceId)
         #expect(cloud.writerLeaseReadbackRepositoryBindingId == ownerBinding.goalRepoBindingId)
@@ -145,7 +207,10 @@ struct DesktopIdentityLifecycleServiceTests {
             leaseId: "different-writer-lease",
         )
         do {
-            _ = try await identityService.fetchWriterLeaseCustodyReadback(for: ownerBinding)
+            _ = try await identityService.fetchWriterLeaseCustodyReadback(
+                for: ownerBinding,
+                localObservation: localObservation,
+            )
             Issue.record("a readback for a different lease unexpectedly passed owner binding checks")
         } catch DesktopIdentityLifecycleError.authoritativeReadbackUnavailable {
             #expect(cloud.writerLeaseReadbackRequestCount == 2)
@@ -155,7 +220,10 @@ struct DesktopIdentityLifecycleServiceTests {
 
         cloud.writerLeaseCustodyReadback = try makeWriterLeaseReadback(for: ownerBinding, expiresAfter: -5)
         do {
-            _ = try await identityService.fetchWriterLeaseCustodyReadback(for: ownerBinding)
+            _ = try await identityService.fetchWriterLeaseCustodyReadback(
+                for: ownerBinding,
+                localObservation: localObservation,
+            )
             Issue.record("an expired active custody record unexpectedly passed owner binding checks")
         } catch DesktopIdentityLifecycleError.authoritativeReadbackUnavailable {
             #expect(cloud.writerLeaseReadbackRequestCount == 3)
@@ -2409,6 +2477,10 @@ private final class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseClo
     var readonlyCapabilityTokenOverrides: [String] = []
     var readonlyCapabilityIssueFailures: Set<Int> = []
     var engineeringWorkStatusReadback: EngineeringWorkStatusCloudReadback?
+    var requireCompleteEngineeringWorkStatusObservation = false
+    var lastEngineeringWorkStatusBranch: String?
+    var lastEngineeringWorkStatusHead: String?
+    var lastEngineeringWorkStatusDigest: String?
     var writerLeaseCustodyReadback: DesktopWriterLeaseCustodyReadback?
     var writerLeaseReadbackRequestCount = 0
     var writerLeaseReadbackAccessToken: String?
@@ -2493,6 +2565,13 @@ private final class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseClo
         currentStatusDigest: String?,
         v2Context: EngineeringWorkStatusV2Context?,
     ) async throws -> EngineeringWorkStatusCloudReadback {
+        lastEngineeringWorkStatusBranch = currentBranch
+        lastEngineeringWorkStatusHead = currentHead
+        lastEngineeringWorkStatusDigest = currentStatusDigest
+        if requireCompleteEngineeringWorkStatusObservation,
+           currentBranch?.isEmpty != false || currentHead?.isEmpty != false || currentStatusDigest?.isEmpty != false {
+            throw CloudDeviceClientError.invalidResponse
+        }
         guard let engineeringWorkStatusReadback else {
             throw CloudDeviceClientError.invalidResponse
         }
