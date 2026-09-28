@@ -9,11 +9,16 @@ final class PlanLoopRuntimeService: ObservableObject {
     private let process = ManagedProcess()
     private let companionProcess = CompanionChildProcess()
     private let locator: BundleRuntimeLocator
+    private let companionWorkspaceRoot: ManagedCompanionWorkspaceRoot
     private let environmentBuilder = RuntimeEnvironmentBuilder()
     private var healthTask: Task<Void, Never>?
 
-    init(bundle: Bundle = .main) {
+    init(
+        bundle: Bundle = .main,
+        companionWorkspaceRoot: ManagedCompanionWorkspaceRoot = ManagedCompanionWorkspaceRoot(),
+    ) {
         locator = BundleRuntimeLocator(bundle: bundle)
+        self.companionWorkspaceRoot = companionWorkspaceRoot
         if locator.missingResources().isEmpty {
             snapshot.state = .installed
             snapshot.message = "bundled runtime 可用"
@@ -227,7 +232,6 @@ final class PlanLoopRuntimeService: ObservableObject {
     /// starts execution by itself.
     @discardableResult
     func startCompanion(
-        currentDirectoryURL: URL? = nil,
         onMessage: (@MainActor @Sendable (Data) -> Void)? = nil,
         onErrorOutput: (@MainActor @Sendable (String) -> Void)? = nil,
         onExit: (@MainActor @Sendable (Int32) -> Void)? = nil,
@@ -235,8 +239,14 @@ final class PlanLoopRuntimeService: ObservableObject {
         guard companionProcess.isRunning == false,
               locator.missingCompanionResources().isEmpty,
               let nodeURL = locator.nodeURL,
-              let entrypointURL = locator.companionEntrypointURL,
-              let runtimeDirectory = locator.runtimeDirectory else {
+              let entrypointURL = locator.companionEntrypointURL else {
+            return false
+        }
+        let workspaceRoot: URL
+        do {
+            workspaceRoot = try companionWorkspaceRoot.prepare()
+        } catch {
+            fail("Desktop 管理的 Companion workspace root 無法安全初始化：\(error.localizedDescription)")
             return false
         }
         do {
@@ -248,7 +258,7 @@ final class PlanLoopRuntimeService: ObservableObject {
                 executableURL: nodeURL,
                 arguments: [entrypointURL.path],
                 environment: Self.companionChildEnvironment(),
-                currentDirectoryURL: currentDirectoryURL ?? runtimeDirectory,
+                currentDirectoryURL: workspaceRoot,
                 onMessage: onMessage,
                 onErrorOutput: onErrorOutput,
                 onExit: onExit,

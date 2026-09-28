@@ -30,6 +30,49 @@ struct PlanLoopRuntimeServiceTests {
     }
 
     @Test
+    @MainActor
+    func launchesConstructionOnlyCompanionFromDesktopManagedWorkspaceRoot() throws {
+        let fixture = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PlanLoopCompanionLifecycleFixture-\(UUID().uuidString).bundle", isDirectory: true)
+        let runtime = fixture.appendingPathComponent("Contents/Resources/Runtime", isDirectory: true)
+        let companion = runtime.appendingPathComponent("codex-companion/dist/src", isDirectory: true)
+        let appSupport = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PlanLoopCompanionApplicationSupport-\(UUID().uuidString)", isDirectory: true)
+        let workingDirectoryReadback = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PlanLoopCompanionWorkingDirectory-\(UUID().uuidString).txt")
+
+        try FileManager.default.createDirectory(at: companion, withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: fixture.appendingPathComponent("Contents/Info.plist"))
+        try Data().write(to: companion.appendingPathComponent("companionProcess.js"))
+        let node = runtime.appendingPathComponent("node")
+        let script = "#!/bin/sh\npwd > '\(workingDirectoryReadback.path)'\nprintf '%s\\n' '{\"contractVersion\":1,\"messageType\":\"capability.hello\"}'\ncat >/dev/null\n"
+        try script.write(to: node, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: node.path)
+
+        let workspaceRoot = ManagedCompanionWorkspaceRoot(applicationSupportDirectory: appSupport)
+        let service = PlanLoopRuntimeService(
+            bundle: try #require(Bundle(url: fixture)),
+            companionWorkspaceRoot: workspaceRoot,
+        )
+        defer {
+            service.stop()
+            try? FileManager.default.removeItem(at: fixture)
+            try? FileManager.default.removeItem(at: appSupport)
+            try? FileManager.default.removeItem(at: workingDirectoryReadback)
+        }
+
+        #expect(service.startCompanion())
+        for _ in 0..<100 where !FileManager.default.fileExists(atPath: workingDirectoryReadback.path) {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+        }
+
+        let actualWorkingDirectory = try String(contentsOf: workingDirectoryReadback, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        #expect(actualWorkingDirectory.contains(appSupport.lastPathComponent))
+        #expect(actualWorkingDirectory.hasSuffix("/PlanLoop Desktop/Managed Companion/workspaces"))
+    }
+
+    @Test
     func selectsPlanLoopBootstrapRootFromMultiRootConfiguration() throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("PlanLoopDesktopBootstrapFixture-\(UUID().uuidString)", isDirectory: true)

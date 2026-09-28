@@ -1972,3 +1972,135 @@ local source/test evidence only. D4 donor files were not edited, and neither a
 runtime probe nor live product closure was established. With these feeds and
 product callers absent, there is no safe production-wiring source delta to
 write in this continuation; the remaining lanes stay independently blocked.
+
+## 2026-09-28 accepted Desktop runtime ownership decision
+
+The Human product owner has resolved the ownership decision that previously
+blocked Lane A P0. This entry supersedes only the ownership and P0 readiness
+fields in earlier checkpoints; it does not claim that the implementation,
+runtime, or live product path is complete. The Codex binary distribution
+mechanism remains deliberately unselected. This PlanLoop product decision does
+not alter the PlanLoopMCP v0.1 product boundary above, which remains a
+pre-execution governance layer.
+
+```yaml
+goal: PLANLOOP_PRODUCT_CLOSURE_V1
+status: IN_PROGRESS_LOCAL_UNCOMMITTED
+human_product_decision:
+  status: ACCEPTED
+  codex_runtime_owner: PLANLOOP_DESKTOP
+  codex_binary_source: PLANLOOP_MANAGED
+  codex_binary_distribution_mechanism: NOT_YET_SELECTED
+  isolated_workspace_owner: PLANLOOP_DESKTOP
+  user_supplied_codex_path: NOT_PRODUCT_REQUIREMENT
+  user_supplied_workspace_root: NOT_PRODUCT_REQUIREMENT
+  cloud_authority_owner: CLOUD
+  companion_secret_ownership: NONE
+  companion_capability_model: BOUNDED_REFERENCES
+  companion_receives_bearer_or_provider_credentials: false
+  startup_executes: false
+
+fresh_local_readback_before_decision_materialization:
+  branch: main
+  head: 8481b266d463cba02682b209a544fdbff2473f0f
+  origin_main_local_tracking_ref: 90cfd677300f91fbbfb3841cbfffc6c597e5af0a
+  live_remote_revalidated: false
+  staged_paths: 0
+  existing_dirty_or_untracked_paths: 22
+  existing_donor_paths_are_owned_by_this_entry: false
+
+lane_a_p0:
+  product_ownership_blocker: RESOLVED_BY_HUMAN
+  implementation_readiness: READY_FOR_DESKTOP_RUNTIME_OWNER_IMPLEMENTATION
+  desktop_owned_workspace_root_and_lifecycle: NOT_IMPLEMENTED
+  authenticated_owner_callback_transport: NOT_IMPLEMENTED
+  active_managed_companion_runtime_product_caller: NOT_IMPLEMENTED
+  cloud_material_authorization_desktop_adapter: NOT_IMPLEMENTED
+  trusted_runtime_cloud_product_operations: NOT_PROVEN
+  codex_binary_distribution_mechanism: NOT_YET_SELECTED
+  runtime_proven: false
+  live_product_closure: NOT_PROVEN
+
+authority_and_transport_constraints:
+  cloud_owns_goal_repo_binding_and_execution_authority: true
+  desktop_owns_local_runtime_and_workspace_lifecycle: true
+  companion_is_bounded_capability_consumer: true
+  generic_rpc_proxy: FORBIDDEN
+  new_cloud_trusted_runtime_routes: DO_NOT_INFER
+  existing_material_authorization_routes: REUSE_WHERE_COMPATIBLE
+  authority_broker_protocol_scope: AUTHORITY_SNAPSHOT_ONLY
+  companion_and_8888: SIBLING_PLANES
+  runtime_readiness_requires_active_runtime_readback: true
+  protocol_hello_is_readiness_or_execution_authority: false
+```
+
+This decision authorizes local source implementation of the Desktop-owned
+runtime and workspace lifecycle. It does not choose a Codex binary packaging
+or installation strategy, create Cloud API contracts, or grant execution
+authority. The existing dirty source paths are donor work and must remain
+outside any P0 change unless their ownership is separately established. P0
+remains open until a real authenticated product path reaches an active
+`ManagedCompanionRuntime`; runtime and live-product claims require fresh
+runtime evidence.
+
+### Desktop-owned workspace-root implementation delta
+
+After materializing the decision, a narrow P0 source delta added the
+Desktop-owned managed workspace parent. `PlanLoopRuntimeService.startCompanion`
+now prepares that directory and launches the construction-only Companion with
+it as the process working directory. The directory is under the user's
+Application Support area, created with owner-only permissions, and rejected if
+the managed path resolves through a symlink or is not owned by the current
+user. The existing `GitIsolatedWorkspaceProvider` remains responsible for
+each disposable Git worktree; preparing the parent does not create a worktree
+or start Codex.
+
+```yaml
+workspace_root_delta:
+  source: PRESENT
+  desktop_lifecycle_callsite: PRESENT
+  root_location: APPLICATION_SUPPORT_PLANLOOP_DESKTOP_MANAGED_COMPANION_WORKSPACES
+  owner_only_permissions: 0700
+  symlink_path_rejected: true
+  per_run_worktree_create_and_retire_owner: EXISTING_GIT_ISOLATED_WORKSPACE_PROVIDER
+  codex_binary_resolved_or_launched: false
+  run_companion_process_called: false
+  active_managed_companion_runtime: false
+
+post_delta_local_readback:
+  branch: main
+  head: 8481b266d463cba02682b209a544fdbff2473f0f
+  origin_main_local_tracking_ref: 90cfd677300f91fbbfb3841cbfffc6c597e5af0a
+  local_ahead_by: 3
+  live_remote_revalidated: false
+  preexisting_donor_paths_preserved: 22
+  goal_owned_paths: 5
+  total_dirty_or_untracked_paths: 27
+  staged_paths: 0
+
+verification_for_workspace_root_delta:
+  - command: swift_test_filter_ManagedCompanionWorkspaceRootTests
+    result: PASS_2
+  - command: swift_test_filter_PlanLoopRuntimeServiceTests
+    result: PASS_6
+  - command: git_diff_check
+    result: PASS
+  full_desktop_test_suite: NOT_RUN
+  runtime_proven: false
+  live_product_closure: NOT_PROVEN
+
+remaining_lane_a_p0_gaps:
+  - codex_binary_distribution_mechanism_and_managed_binary_resolution
+  - desktop_authenticated_owner_capability_request_response_transport
+  - cloud_material_authorization_owner_adapter
+  - trusted_runtime_cloud_product_operations_not_proven
+  - bundled_child_production_activation_through_runCompanionProcess
+  - active_managed_companion_runtime_and_directive_thread_evidence_flow
+```
+
+This delta establishes Desktop ownership of the local workspace parent only.
+It does not resolve the Codex distribution choice or provide the missing
+authenticated Cloud/runtime callback producers. The capability.hello and
+owner.binding bootstrap remains construction-only, so Lane A P0 is still
+`OPEN`; runtime readiness, execution authority, and live product closure
+remain unproven.
