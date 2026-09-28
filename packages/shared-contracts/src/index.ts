@@ -44,3 +44,4 @@ export * from "./systemBoundarySnapshot.js";
 export * from "./goalOperability.js";
 export * from "./semanticEvent.js";
 export * from "./resourceLedger.js";
+export * from "./ownerCapabilityProtocolV1.js";

@@ -1,0 +1,558 @@
+{
+  "now": "2026-09-28T12:00:00.000Z",
+  "requests": [
+    {
+      "name": "context-read-request",
+      "expected": "ACCEPT",
+      "json": {
+        "protocolVersion": 1,
+        "requestId": "ipc-1",
+        "runId": "run-1",
+        "bindingId": "binding-1",
+        "sessionId": "session-1",
+        "repositoryId": "repo-1",
+        "goalId": "goal-1",
+        "authorityRevision": 7,
+        "capabilityReference": "cloud.material-authorization",
+        "requestedAt": "2026-09-28T11:59:59.000Z",
+        "requestExpiresAt": "2026-09-28T12:00:05.000Z",
+        "operation": "material.authorization.context.read"
+      }
+    },
+    {
+      "name": "read-request-expired-grant-remains-shape-only",
+      "expected": "ACCEPT",
+      "json": {
+        "protocolVersion": 1,
+        "requestId": "ipc-read-1",
+        "runId": "run-1",
+        "bindingId": "binding-1",
+        "sessionId": "session-1",
+        "repositoryId": "repo-1",
+        "goalId": "goal-1",
+        "authorityRevision": 7,
+        "capabilityReference": "cloud.material-authorization",
+        "requestedAt": "2026-09-28T11:59:59.000Z",
+        "requestExpiresAt": "2026-09-28T12:00:05.000Z",
+        "operation": "material.authorization.read",
+        "grant": {
+          "contractVersion": 1,
+          "approvalRef": "approval-1",
+          "goalId": "goal-1",
+          "operation": "PRODUCTION_MUTATION",
+          "scopeDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "targetDigest": null,
+          "planDigest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "authorityRevision": 7,
+          "approvedAt": "2026-09-27T10:00:00.000Z",
+          "expiresAt": "2026-09-27T11:00:00.000Z",
+          "status": "ACTIVE",
+          "replayPolicy": "SINGLE_USE",
+          "replayCount": 0,
+          "lastReplayedAt": null,
+          "consumedAt": null,
+          "consumedBy": null,
+          "consumptionRef": null
+        }
+      }
+    },
+    {
+      "name": "consume-request-has-distinct-correlation-and-idempotency-ids",
+      "expected": "ACCEPT",
+      "json": {
+        "protocolVersion": 1,
+        "requestId": "ipc-consume-attempt-2",
+        "runId": "run-1",
+        "bindingId": "binding-1",
+        "sessionId": "session-1",
+        "repositoryId": "repo-1",
+        "goalId": "goal-1",
+        "authorityRevision": 7,
+        "capabilityReference": "cloud.material-authorization",
+        "requestedAt": "2026-09-28T11:59:59.000Z",
+        "requestExpiresAt": "2026-09-28T12:00:05.000Z",
+        "operation": "material.authorization.consume",
+        "grant": {
+          "contractVersion": 1,
+          "approvalRef": "approval-1",
+          "goalId": "goal-1",
+          "operation": "PRODUCTION_MUTATION",
+          "scopeDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "targetDigest": null,
+          "planDigest": null,
+          "authorityRevision": 7,
+          "approvedAt": "2026-09-27T10:00:00.000Z",
+          "expiresAt": "2026-09-27T11:00:00.000Z",
+          "status": "ACTIVE",
+          "replayPolicy": "SINGLE_USE",
+          "replayCount": 0,
+          "lastReplayedAt": null,
+          "consumedAt": null,
+          "consumedBy": null,
+          "consumptionRef": null
+        },
+        "consumptionRef": "cloud-consumption-1",
+        "consumedBy": "companion-1",
+        "consumedAt": "2026-09-28T11:59:59.250Z"
+      }
+    },
+    {
+      "name": "unknown-top-level-bearer-field",
+      "expected": "INVALID_REQUEST",
+      "json": {
+        "protocolVersion": 1,
+        "requestId": "ipc-1",
+        "runId": "run-1",
+        "bindingId": "binding-1",
+        "sessionId": "session-1",
+        "repositoryId": "repo-1",
+        "goalId": "goal-1",
+        "authorityRevision": 7,
+        "capabilityReference": "cloud.material-authorization",
+        "requestedAt": "2026-09-28T11:59:59.000Z",
+        "requestExpiresAt": "2026-09-28T12:00:05.000Z",
+        "operation": "material.authorization.context.read",
+        "bearer": "forbidden-fixture-value"
+      }
+    },
+    {
+      "name": "context-read-rejects-consume-only-field",
+      "expected": "INVALID_REQUEST",
+      "json": {
+        "protocolVersion": 1,
+        "requestId": "ipc-1",
+        "runId": "run-1",
+        "bindingId": "binding-1",
+        "sessionId": "session-1",
+        "repositoryId": "repo-1",
+        "goalId": "goal-1",
+        "authorityRevision": 7,
+        "capabilityReference": "cloud.material-authorization",
+        "requestedAt": "2026-09-28T11:59:59.000Z",
+        "requestExpiresAt": "2026-09-28T12:00:05.000Z",
+        "operation": "material.authorization.context.read",
+        "consumptionRef": "must-not-appear-on-context-read"
+      }
+    },
+    {
+      "name": "unknown-top-level-secret-field",
+      "expected": "INVALID_REQUEST",
+      "json": {
+        "protocolVersion": 1,
+        "requestId": "ipc-1",
+        "runId": "run-1",
+        "bindingId": "binding-1",
+        "sessionId": "session-1",
+        "repositoryId": "repo-1",
+        "goalId": "goal-1",
+        "authorityRevision": 7,
+        "capabilityReference": "cloud.material-authorization",
+        "requestedAt": "2026-09-28T11:59:59.000Z",
+        "requestExpiresAt": "2026-09-28T12:00:05.000Z",
+        "operation": "material.authorization.context.read",
+        "secret": "forbidden-fixture-value"
+      }
+    },
+    {
+      "name": "missing-binding-id",
+      "expected": "INVALID_REQUEST",
+      "json": {
+        "protocolVersion": 1,
+        "requestId": "ipc-1",
+        "runId": "run-1",
+        "sessionId": "session-1",
+        "repositoryId": "repo-1",
+        "goalId": "goal-1",
+        "authorityRevision": 7,
+        "capabilityReference": "cloud.material-authorization",
+        "requestedAt": "2026-09-28T11:59:59.000Z",
+        "requestExpiresAt": "2026-09-28T12:00:05.000Z",
+        "operation": "material.authorization.context.read"
+      }
+    },
+    {
+      "name": "unsupported-protocol-version",
+      "expected": "UNSUPPORTED_VERSION",
+      "json": {
+        "protocolVersion": 2,
+        "requestId": "ipc-1",
+        "runId": "run-1",
+        "bindingId": "binding-1",
+        "sessionId": "session-1",
+        "repositoryId": "repo-1",
+        "goalId": "goal-1",
+        "authorityRevision": 7,
+        "capabilityReference": "cloud.material-authorization",
+        "requestedAt": "2026-09-28T11:59:59.000Z",
+        "requestExpiresAt": "2026-09-28T12:00:05.000Z",
+        "operation": "material.authorization.context.read"
+      }
+    },
+    {
+      "name": "unsupported-version-is-classified-before-future-fields",
+      "expected": "UNSUPPORTED_VERSION",
+      "json": {
+        "protocolVersion": 2,
+        "requestId": "ipc-1",
+        "runId": "run-1",
+        "bindingId": "binding-1",
+        "sessionId": "session-1",
+        "repositoryId": "repo-1",
+        "goalId": "goal-1",
+        "authorityRevision": 7,
+        "capabilityReference": "cloud.material-authorization",
+        "requestedAt": "2026-09-28T11:59:59.000Z",
+        "requestExpiresAt": "2026-09-28T12:00:05.000Z",
+        "operation": "material.authorization.context.read",
+        "futureVersionField": "not-part-of-v1"
+      }
+    },
+    {
+      "name": "unknown-operation",
+      "expected": "UNSUPPORTED_OPERATION",
+      "json": {
+        "protocolVersion": 1,
+        "requestId": "ipc-1",
+        "runId": "run-1",
+        "bindingId": "binding-1",
+        "sessionId": "session-1",
+        "repositoryId": "repo-1",
+        "goalId": "goal-1",
+        "authorityRevision": 7,
+        "capabilityReference": "cloud.material-authorization",
+        "requestedAt": "2026-09-28T11:59:59.000Z",
+        "requestExpiresAt": "2026-09-28T12:00:05.000Z",
+        "operation": "material.authorization.retire"
+      }
+    },
+    {
+      "name": "wrong-capability-reference",
+      "expected": "CAPABILITY_REFERENCE_MISMATCH",
+      "json": {
+        "protocolVersion": 1,
+        "requestId": "ipc-1",
+        "runId": "run-1",
+        "bindingId": "binding-1",
+        "sessionId": "session-1",
+        "repositoryId": "repo-1",
+        "goalId": "goal-1",
+        "authorityRevision": 7,
+        "capabilityReference": "cloud.writer.admission",
+        "requestedAt": "2026-09-28T11:59:59.000Z",
+        "requestExpiresAt": "2026-09-28T12:00:05.000Z",
+        "operation": "material.authorization.context.read"
+      }
+    },
+    {
+      "name": "invalid-authority-revision",
+      "expected": "INVALID_REQUEST",
+      "json": {
+        "protocolVersion": 1,
+        "requestId": "ipc-1",
+        "runId": "run-1",
+        "bindingId": "binding-1",
+        "sessionId": "session-1",
+        "repositoryId": "repo-1",
+        "goalId": "goal-1",
+        "authorityRevision": 0,
+        "capabilityReference": "cloud.material-authorization",
+        "requestedAt": "2026-09-28T11:59:59.000Z",
+        "requestExpiresAt": "2026-09-28T12:00:05.000Z",
+        "operation": "material.authorization.context.read"
+      }
+    },
+    {
+      "name": "invalid-run-identifier",
+      "expected": "INVALID_REQUEST",
+      "json": {
+        "protocolVersion": 1,
+        "requestId": "ipc-1",
+        "runId": "run id with spaces",
+        "bindingId": "binding-1",
+        "sessionId": "session-1",
+        "repositoryId": "repo-1",
+        "goalId": "goal-1",
+        "authorityRevision": 7,
+        "capabilityReference": "cloud.material-authorization",
+        "requestedAt": "2026-09-28T11:59:59.000Z",
+        "requestExpiresAt": "2026-09-28T12:00:05.000Z",
+        "operation": "material.authorization.context.read"
+      }
+    },
+    {
+      "name": "expired-ipc-request",
+      "expected": "REQUEST_EXPIRED",
+      "json": {
+        "protocolVersion": 1,
+        "requestId": "ipc-1",
+        "runId": "run-1",
+        "bindingId": "binding-1",
+        "sessionId": "session-1",
+        "repositoryId": "repo-1",
+        "goalId": "goal-1",
+        "authorityRevision": 7,
+        "capabilityReference": "cloud.material-authorization",
+        "requestedAt": "2026-09-28T11:59:00.000Z",
+        "requestExpiresAt": "2026-09-28T11:59:59.999Z",
+        "operation": "material.authorization.context.read"
+      }
+    },
+    {
+      "name": "read-request-with-extra-grant-field",
+      "expected": "INVALID_REQUEST",
+      "json": {
+        "protocolVersion": 1,
+        "requestId": "ipc-read-1",
+        "runId": "run-1",
+        "bindingId": "binding-1",
+        "sessionId": "session-1",
+        "repositoryId": "repo-1",
+        "goalId": "goal-1",
+        "authorityRevision": 7,
+        "capabilityReference": "cloud.material-authorization",
+        "requestedAt": "2026-09-28T11:59:59.000Z",
+        "requestExpiresAt": "2026-09-28T12:00:05.000Z",
+        "operation": "material.authorization.read",
+        "grant": {
+          "contractVersion": 1,
+          "approvalRef": "approval-1",
+          "goalId": "goal-1",
+          "operation": "PRODUCTION_MUTATION",
+          "scopeDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "targetDigest": null,
+          "planDigest": null,
+          "authorityRevision": 7,
+          "approvedAt": "2026-09-27T10:00:00.000Z",
+          "expiresAt": null,
+          "status": "ACTIVE",
+          "replayPolicy": "SINGLE_USE",
+          "replayCount": 0,
+          "lastReplayedAt": null,
+          "consumedAt": null,
+          "consumedBy": null,
+          "consumptionRef": null,
+          "organizationId": "must-not-be-in-companion-grant"
+        }
+      }
+    },
+    {
+      "name": "consume-request-cannot-use-grant-operation-extra-fields",
+      "expected": "INVALID_REQUEST",
+      "json": {
+        "protocolVersion": 1,
+        "requestId": "ipc-consume-1",
+        "runId": "run-1",
+        "bindingId": "binding-1",
+        "sessionId": "session-1",
+        "repositoryId": "repo-1",
+        "goalId": "goal-1",
+        "authorityRevision": 7,
+        "capabilityReference": "cloud.material-authorization",
+        "requestedAt": "2026-09-28T11:59:59.000Z",
+        "requestExpiresAt": "2026-09-28T12:00:05.000Z",
+        "operation": "material.authorization.consume",
+        "grant": {
+          "contractVersion": 1,
+          "approvalRef": "approval-1",
+          "goalId": "goal-1",
+          "operation": "PRODUCTION_MUTATION",
+          "scopeDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "targetDigest": null,
+          "planDigest": null,
+          "authorityRevision": 7,
+          "approvedAt": "2026-09-27T10:00:00.000Z",
+          "expiresAt": null,
+          "status": "ACTIVE",
+          "replayPolicy": "SINGLE_USE",
+          "replayCount": 0,
+          "lastReplayedAt": null,
+          "consumedAt": null,
+          "consumedBy": null,
+          "consumptionRef": null,
+          "token": "forbidden-fixture-value"
+        },
+        "consumptionRef": "cloud-consumption-1",
+        "consumedBy": "companion-1",
+        "consumedAt": "2026-09-28T11:59:59.250Z"
+      }
+    },
+    {
+      "name": "invalid-canonical-timestamp",
+      "expected": "INVALID_REQUEST",
+      "json": {
+        "protocolVersion": 1,
+        "requestId": "ipc-1",
+        "runId": "run-1",
+        "bindingId": "binding-1",
+        "sessionId": "session-1",
+        "repositoryId": "repo-1",
+        "goalId": "goal-1",
+        "authorityRevision": 7,
+        "capabilityReference": "cloud.material-authorization",
+        "requestedAt": "2026-09-28 11:59:59",
+        "requestExpiresAt": "2026-09-28T12:00:05.000Z",
+        "operation": "material.authorization.context.read"
+      }
+    }
+  ],
+  "responses": [
+    {
+      "name": "context-expiry-shape-does-not-prove-readiness",
+      "expected": "ACCEPT",
+      "json": {
+        "protocolVersion": 1,
+        "requestId": "ipc-1",
+        "operation": "material.authorization.context.read",
+        "result": "OK",
+        "context": {
+          "authenticated": true,
+          "organizationId": "org-1",
+          "workspaceId": "workspace-1",
+          "sessionId": "session-1",
+          "deviceId": "device-1",
+          "repositoryId": "repo-1",
+          "goalId": "goal-1",
+          "authorityRevision": 7,
+          "contextExpiresAt": "2026-09-27T12:00:00.000Z",
+          "capabilityReference": "cloud.material-authorization"
+        }
+      }
+    },
+    {
+      "name": "read-response-grant-expiry-shape-does-not-prove-usability",
+      "expected": "ACCEPT",
+      "json": {
+        "protocolVersion": 1,
+        "requestId": "ipc-read-1",
+        "operation": "material.authorization.read",
+        "result": "OK",
+        "grant": {
+          "contractVersion": 1,
+          "approvalRef": "approval-1",
+          "goalId": "goal-1",
+          "operation": "PRODUCTION_MUTATION",
+          "scopeDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "targetDigest": null,
+          "planDigest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "authorityRevision": 7,
+          "approvedAt": "2026-09-27T10:00:00.000Z",
+          "expiresAt": "2026-09-27T11:00:00.000Z",
+          "status": "ACTIVE",
+          "replayPolicy": "SINGLE_USE",
+          "replayCount": 0,
+          "lastReplayedAt": null,
+          "consumedAt": null,
+          "consumedBy": null,
+          "consumptionRef": null
+        }
+      }
+    },
+    {
+      "name": "consume-success-cloud-ledger-time-may-differ-from-intent-time",
+      "expected": "ACCEPT",
+      "json": {
+        "protocolVersion": 1,
+        "requestId": "ipc-consume-attempt-2",
+        "operation": "material.authorization.consume",
+        "result": "OK",
+        "grant": {
+          "contractVersion": 1,
+          "approvalRef": "approval-1",
+          "goalId": "goal-1",
+          "operation": "PRODUCTION_MUTATION",
+          "scopeDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "targetDigest": null,
+          "planDigest": null,
+          "authorityRevision": 7,
+          "approvedAt": "2026-09-27T10:00:00.000Z",
+          "expiresAt": "2026-09-27T13:00:00.000Z",
+          "status": "CONSUMED",
+          "replayPolicy": "SINGLE_USE",
+          "replayCount": 0,
+          "lastReplayedAt": null,
+          "consumedAt": "2026-09-28T12:00:00.120Z",
+          "consumedBy": "companion-1",
+          "consumptionRef": "cloud-consumption-1"
+        }
+      }
+    },
+    {
+      "name": "runtime-binding-rejection-is-a-valid-bounded-envelope",
+      "expected": "ACCEPT",
+      "json": {
+        "protocolVersion": 1,
+        "requestId": "ipc-1",
+        "operation": "material.authorization.context.read",
+        "result": "REJECTED",
+        "errorCode": "BINDING_MISMATCH"
+      }
+    },
+    {
+      "name": "unknown-operation-rejection-may-echo-a-bounded-operation-id",
+      "expected": "ACCEPT",
+      "json": {
+        "protocolVersion": 1,
+        "requestId": "ipc-unknown-1",
+        "operation": "material.authorization.retire",
+        "result": "REJECTED",
+        "errorCode": "UNSUPPORTED_OPERATION"
+      }
+    },
+    {
+      "name": "response-rejects-extra-context-token-field",
+      "expected": "INVALID_REQUEST",
+      "json": {
+        "protocolVersion": 1,
+        "requestId": "ipc-1",
+        "operation": "material.authorization.context.read",
+        "result": "OK",
+        "context": {
+          "authenticated": true,
+          "organizationId": "org-1",
+          "workspaceId": "workspace-1",
+          "sessionId": "session-1",
+          "deviceId": "device-1",
+          "repositoryId": "repo-1",
+          "goalId": "goal-1",
+          "authorityRevision": 7,
+          "contextExpiresAt": "2026-09-28T12:10:00.000Z",
+          "capabilityReference": "cloud.material-authorization",
+          "accessToken": "forbidden-fixture-value"
+        }
+      }
+    },
+    {
+      "name": "response-rejects-unknown-error-code",
+      "expected": "INVALID_REQUEST",
+      "json": {
+        "protocolVersion": 1,
+        "requestId": "ipc-1",
+        "operation": "material.authorization.context.read",
+        "result": "REJECTED",
+        "errorCode": "RAW_CLOUD_ERROR_TEXT"
+      }
+    },
+    {
+      "name": "uncorrelated-frame-too-large-rejection",
+      "expected": "ACCEPT",
+      "json": {
+        "protocolVersion": 1,
+        "requestId": "invalid-request",
+        "operation": "unknown",
+        "result": "REJECTED",
+        "errorCode": "INVALID_REQUEST"
+      }
+    },
+    {
+      "name": "uncorrelated-handler-unavailable-rejection",
+      "expected": "ACCEPT",
+      "json": {
+        "protocolVersion": 1,
+        "requestId": "invalid-request",
+        "operation": "unknown",
+        "result": "REJECTED",
+        "errorCode": "OWNER_NOT_READY"
+      }
+    }
+  ]
+}
