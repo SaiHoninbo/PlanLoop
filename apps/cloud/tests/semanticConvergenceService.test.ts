@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { createGoalVersion } from "../src/goalBindingService.js";
-import { createGoalClaim, evaluateAndPersistGoalClosure, readGoalClaimGraph, recordGoalEvidence, recordGoalVerification } from "../src/claimEvidenceService.js";
+import { createGoalClaim, evaluateAndPersistGoalClosure, GOAL_CLAIM_GRAPH_CONTRADICTION_EVIDENCE_CLASS_V1, GOAL_CLAIM_GRAPH_CONTRADICTION_STRATEGY_V1, GOAL_CLAIM_GRAPH_CONTRADICTION_SURFACE_V1, linkGoalClaimEvidence, readGoalClaimGraph, recordGoalEvidence, recordGoalVerification, scanGoalClaimGraphContradictions } from "../src/claimEvidenceService.js";
 import { evaluateCanonicalAdmission } from "@planloop/shared-contracts";
 
 const ids = {
@@ -16,6 +16,18 @@ const contractPayload = {
   acceptanceClaims: [{ claimId: "claim-1", proposition: "The semantic chain is durably provable.", scope: { repository: "planloop" }, required: true, criticality: "CRITICAL", applicability: "APPLICABLE" }],
   proofObligations: [{ obligationId: "obligation-1", claimId: "claim-1", acceptableEvidenceClasses: ["TEST"], freshnessRequirement: { required: true }, independenceRequirement: { required: true }, completenessRequirement: { required: true } }],
   constraints: [], nonGoals: [], stopConditions: [], verificationPolicy: {},
+};
+
+const contradictionSearchContractPayload = {
+  ...contractPayload,
+  proofObligations: [{
+    ...contractPayload.proofObligations[0],
+    requiredContradictionSearches: [{
+      requirementId: "search-1",
+      surfaceId: GOAL_CLAIM_GRAPH_CONTRADICTION_SURFACE_V1,
+      strategyId: GOAL_CLAIM_GRAPH_CONTRADICTION_STRATEGY_V1,
+    }],
+  }],
 };
 
 function makePrisma() {
@@ -70,7 +82,10 @@ function makePrisma() {
       create: async ({ data }: any) => { const row = { ...data }; state.verifications.set(row.id, row); return row; },
       findMany: async () => [...state.verifications.values()],
     },
-    claimEvidenceEdge: { findMany: async () => [...state.edges.values()] },
+    claimEvidenceEdge: {
+      create: async ({ data }: any) => { const row = { ...data, createdAt: new Date("2026-09-25T00:00:00.000Z") }; state.edges.set(row.id, row); return row; },
+      findMany: async () => [...state.edges.values()],
+    },
     resourceLedgerEntry: { findMany: async () => [...state.resources.values()] },
     auditEvent: { create: async ({ data }: any) => { state.audits.push(data); return data; } },
   };
@@ -107,6 +122,14 @@ describe("semantic convergence Cloud persistence", () => {
       goalVersionId: version.id,
       projection: { coverageRatio: 1, obligationCoverageRatio: 1, coverageState: "COMPLETE", closureCoverageState: "COMPLETE" },
     });
+    expect(graphReadback.goalGovernanceConvergence).toMatchObject({
+      state: "PROJECTED",
+      projection: {
+        state: "PARTIAL",
+        blockers: expect.arrayContaining(["REQUIRED_CLAIM_GOVERNANCE_MISSING"]),
+        projectionAuthority: { canGrantExecution: false },
+      },
+    });
 
     const closure = await evaluateAndPersistGoalClosure(prisma, {
       organizationId: ids.organizationId,
@@ -137,6 +160,82 @@ describe("semantic convergence Cloud persistence", () => {
       reason: "GOAL_CLAIM_GRAPH_CONTRACT_MISMATCH",
       projection: null,
     });
+  });
+
+  it("executes and persists only a bounded Cloud claim-graph contradiction proof", async () => {
+    const prisma = makePrisma();
+    const version = await createGoalVersion(prisma, { goalId: ids.goalId, workspaceId: ids.workspaceId, actorUserId: ids.actorUserId, version: 1, contractSchemaVersion: 2, contractPayload: contradictionSearchContractPayload });
+    version.status = "ACTIVE";
+    await createGoalClaim(prisma, { organizationId: ids.organizationId, workspaceId: ids.workspaceId, goalId: ids.goalId, claimKey: "claim-1", proposition: "The semantic chain is durably provable.", scope: { repository: "planloop" }, criticality: "CRITICAL", applicability: "APPLICABLE" });
+
+    const first = await scanGoalClaimGraphContradictions(prisma, { ...ids, now: "2026-09-25T12:00:00.000Z" });
+    expect(first.contradictionSearch).toMatchObject({
+      state: "PROJECTED",
+      sourceSnapshot: { surfaceId: GOAL_CLAIM_GRAPH_CONTRADICTION_SURFACE_V1, strategyId: GOAL_CLAIM_GRAPH_CONTRADICTION_STRATEGY_V1 },
+      evaluations: [{ state: "NO_CONTRADICTION_FOUND_WITHIN_DECLARED_SURFACE", reason: "MATCHED_REQUIREMENT_AND_SOURCE" }],
+    });
+    expect(first.goalGovernanceConvergence).toMatchObject({
+      state: "PROJECTED",
+      projection: {
+        state: "NOT_PROVEN",
+        blockers: expect.arrayContaining(["REQUIRED_CLAIM_GOVERNANCE_MISSING"]),
+        unresolvedSearchRequirementIds: [],
+        projectionAuthority: { canGrantExecution: false },
+      },
+    });
+    const proofItems = first.evidenceItems.filter((item) => item.evidenceClass === GOAL_CLAIM_GRAPH_CONTRADICTION_EVIDENCE_CLASS_V1);
+    expect(proofItems).toHaveLength(1);
+    expect((proofItems[0].provenance.contradictionSearchProof as any).sourceDigest).toBe(first.contradictionSearch.sourceSnapshot?.digest);
+
+    const repeated = await scanGoalClaimGraphContradictions(prisma, { ...ids, now: "2026-09-25T12:01:00.000Z" });
+    expect(repeated.contradictionSearch.evaluations[0].state).toBe("NO_CONTRADICTION_FOUND_WITHIN_DECLARED_SURFACE");
+    expect(repeated.evidenceItems.filter((item) => item.evidenceClass === GOAL_CLAIM_GRAPH_CONTRADICTION_EVIDENCE_CLASS_V1)).toHaveLength(1);
+  });
+
+  it("finds only persisted CONTRADICTS edges and invalidates the proof after its source graph changes", async () => {
+    const prisma = makePrisma();
+    const version = await createGoalVersion(prisma, { goalId: ids.goalId, workspaceId: ids.workspaceId, actorUserId: ids.actorUserId, version: 1, contractSchemaVersion: 2, contractPayload: contradictionSearchContractPayload });
+    version.status = "ACTIVE";
+    const claim = await createGoalClaim(prisma, { organizationId: ids.organizationId, workspaceId: ids.workspaceId, goalId: ids.goalId, claimKey: "claim-1", proposition: "The semantic chain is durably provable.", scope: { repository: "planloop" }, criticality: "CRITICAL", applicability: "APPLICABLE" });
+    const contradiction = await recordGoalEvidence(prisma, { organizationId: ids.organizationId, workspaceId: ids.workspaceId, goalId: ids.goalId, evidenceClass: "TEST", payloadDigest: "c".repeat(64), observedAt: "2026-09-25T10:00:00.000Z", freshnessExpiresAt: null, provenance: { source: "test" }, scope: {}, sourceRef: null, artifactRefs: [] });
+    await linkGoalClaimEvidence(prisma, { organizationId: ids.organizationId, workspaceId: ids.workspaceId, goalId: ids.goalId, claimId: claim.id, evidenceItemId: contradiction.id, relation: "CONTRADICTS" });
+
+    const first = await scanGoalClaimGraphContradictions(prisma, { ...ids, now: "2026-09-25T12:00:00.000Z" });
+    expect(first.contradictionSearch.evaluations[0]).toMatchObject({ state: "FOUND_CONTRADICTION", proof: { contradictionEvidenceIds: [contradiction.id] } });
+    expect(first.goalGovernanceConvergence).toMatchObject({
+      state: "PROJECTED",
+      projection: {
+        state: "CONFLICTED",
+        blockers: expect.arrayContaining(["REQUIRED_CONTRADICTION_FOUND"]),
+        conflictedSearchRequirementIds: ["search-1"],
+        projectionAuthority: { canGrantExecution: false },
+      },
+    });
+
+    await recordGoalEvidence(prisma, { organizationId: ids.organizationId, workspaceId: ids.workspaceId, goalId: ids.goalId, evidenceClass: "NOTE", payloadDigest: "d".repeat(64), observedAt: "2026-09-25T12:02:00.000Z", freshnessExpiresAt: null, provenance: {}, scope: {}, sourceRef: null, artifactRefs: [] });
+    const stale = await readGoalClaimGraph(prisma, { ...ids, now: "2026-09-25T12:03:00.000Z" });
+    expect(stale.contradictionSearch.evaluations[0]).toMatchObject({ state: "NOT_PROVEN", reason: "SOURCE_MISMATCH" });
+
+    const refreshed = await scanGoalClaimGraphContradictions(prisma, { ...ids, now: "2026-09-25T12:04:00.000Z" });
+    expect(refreshed.contradictionSearch.evaluations[0].state).toBe("FOUND_CONTRADICTION");
+    expect(refreshed.contradictionSearch.evaluations[0].proof?.sourceDigest).toBe(refreshed.contradictionSearch.sourceSnapshot?.digest);
+  });
+
+  it("does not accept caller-authored Cloud contradiction proof evidence", async () => {
+    const prisma = makePrisma();
+    await expect(recordGoalEvidence(prisma, {
+      organizationId: ids.organizationId,
+      workspaceId: ids.workspaceId,
+      goalId: ids.goalId,
+      evidenceClass: GOAL_CLAIM_GRAPH_CONTRADICTION_EVIDENCE_CLASS_V1,
+      payloadDigest: "e".repeat(64),
+      observedAt: "2026-09-25T12:00:00.000Z",
+      freshnessExpiresAt: null,
+      provenance: { contradictionSearchProof: {} },
+      scope: {},
+      sourceRef: null,
+      artifactRefs: [],
+    })).rejects.toMatchObject({ code: "CONTRADICTION_SEARCH_PROOF_CLOUD_OWNED" });
   });
 
   it("fails closed when the Goal semantic revision changes during coverage readback", async () => {

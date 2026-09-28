@@ -38,7 +38,7 @@ import { exchangeValidatedPluginHumanIdentity } from "./pluginHumanBearerExchang
 import { batchDeleteProjectCards, createProject, createProjectCard, listProjectCards, listProjects } from "./projectsService.js";
 import { getGoalVclt } from "./vcltService.js";
 import { appendEngineeringIntentRevision, createEngineeringIntent, linkEngineeringIntentGoal, projectPmBootstrap, readEngineeringIntent, recordEngineeringProposalDecision } from "./engineeringIntentService.js";
-import { createGoalClaim, evaluateAndPersistGoalClosure, linkGoalClaimEvidence, readGoalClaimGraph, recordGoalEvidence, recordGoalVerification } from "./claimEvidenceService.js";
+import { createGoalClaim, evaluateAndPersistGoalClosure, linkGoalClaimEvidence, readGoalClaimGraph, recordGoalEvidence, recordGoalVerification, scanGoalClaimGraphContradictions } from "./claimEvidenceService.js";
 import { appendResourceLedgerEntry, readGoalResourceBalances } from "./resourceLedgerService.js";
 import { readAuthoritativeEngineeringWorkStatus } from "./engineeringWorkStatusService.js";
 import { readFreshSessionWorkContext } from "./freshSessionWorkContextService.js";
@@ -2593,6 +2593,25 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       return reply.code(201).send(await linkGoalClaimEvidence(dependencies.goalBindingPrisma, { ...(body as any), goalId: params.goalId, organizationId: identity.organizationId, workspaceId: body.workspaceId }));
     } catch (error) {
       const domain = asCloudError(error, "CLAIM_EVIDENCE_LINK_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post<{ Params: { goalId: string } }>("/v1/goals/:goalId/contradiction-searches/scan", async (request, reply) => {
+    try {
+      if (!dependencies.goalBindingPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "semantic persistence is not configured", 503);
+      const params = goalLifecyclePathSchema.parse(request.params);
+      const body = semanticGoalWriteSchema.parse(request.body);
+      const identity = await validateHumanBearer(request, dependencies);
+      const membership = await dependencies.resolveMembership(identity, body.workspaceId);
+      if (!membership.membershipActive || !membership.userId) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active membership is required", 403);
+      return reply.send(await scanGoalClaimGraphContradictions(dependencies.goalBindingPrisma, {
+        organizationId: identity.organizationId,
+        workspaceId: body.workspaceId,
+        goalId: params.goalId,
+      }));
+    } catch (error) {
+      const domain = asCloudError(error, "CONTRADICTION_SEARCH_SCAN_REJECTED", 400);
       return reply.code(domain.httpStatus).send({ error: domain.code });
     }
   });

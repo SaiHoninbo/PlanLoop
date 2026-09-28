@@ -24,10 +24,26 @@ import {
   projectResourceLedger,
   parseResourceLedgerEntry,
   type ResourceBalance,
+  CONTRADICTION_SEARCH_PROOF_VERSION,
+  evaluateRequiredContradictionSearches,
+  parseContradictionSearchProof,
+  requiredContradictionSearchRequirements,
+  type ContradictionSearchProof,
+  type ContradictionSearchRequirement,
+  type RequiredContradictionSearchEvaluation,
+  convergeGoalScopedGovernance,
+  type GoalScopedClaimGovernanceInput,
+  type GoalScopedGovernanceConvergenceProjection,
 } from "@planloop/shared-contracts";
 import { CloudDomainError } from "./errors.js";
 
 type Db = PrismaClient & Record<string, any>;
+
+export const GOAL_CLAIM_GRAPH_CONTRADICTION_SURFACE_V1 = "cloud.goal-claim-evidence-graph.v1" as const;
+export const GOAL_CLAIM_GRAPH_CONTRADICTION_STRATEGY_V1 = "explicit-contradicts-edge-scan.v1" as const;
+export const GOAL_CLAIM_GRAPH_CONTRADICTION_EVIDENCE_CLASS_V1 = "CONTRADICTION_SEARCH_PROOF_V1" as const;
+
+const GOAL_CLAIM_GRAPH_CONTRADICTION_VERIFIER_ID = "cloud.goal-claim-evidence.explicit-contradicts-scan.v1";
 
 function domain(code: string, message: string, status = 400): CloudDomainError {
   return new CloudDomainError(code, message, status);
@@ -159,6 +175,9 @@ export interface RecordEvidenceInput extends Omit<EvidenceItem, "id"> {
 export async function recordGoalEvidence(prisma: PrismaClient, input: RecordEvidenceInput): Promise<EvidenceItem> {
   const { organizationId, workspaceId, ...evidenceInput } = input;
   const parsed = parseEvidenceItem({ ...evidenceInput, id: input.id ?? randomUUID() });
+  if (parsed.evidenceClass === GOAL_CLAIM_GRAPH_CONTRADICTION_EVIDENCE_CLASS_V1) {
+    throw domain("CONTRADICTION_SEARCH_PROOF_CLOUD_OWNED", "this evidence class is produced only by the Cloud claim-graph scanner", 409);
+  }
   const db = prisma as Db;
   return db.$transaction(async (tx: any) => {
     await scopeGoal(tx, parsed.goalId, organizationId, workspaceId);
@@ -220,6 +239,24 @@ export interface GoalClaimGraphReadback {
   verifications: readonly Verification[];
   edges: readonly ClaimEvidenceEdge[];
   goalClaimCoverage: GoalClaimCoverageReadback;
+  contradictionSearch: GoalContradictionSearchReadback;
+  goalGovernanceConvergence: GoalGovernanceConvergenceReadback;
+}
+
+export type GoalGovernanceConvergenceReadback =
+  | { state: "PROJECTED"; projection: GoalScopedGovernanceConvergenceProjection }
+  | { state: "NOT_PROVEN"; reason: string; projection: null };
+
+export interface GoalContradictionSearchReadback {
+  state: "PROJECTED" | "NOT_REQUIRED" | "NOT_PROVEN";
+  reason?: string;
+  sourceSnapshot: {
+    surfaceId: typeof GOAL_CLAIM_GRAPH_CONTRADICTION_SURFACE_V1;
+    strategyId: typeof GOAL_CLAIM_GRAPH_CONTRADICTION_STRATEGY_V1;
+    revision: string;
+    digest: string;
+  } | null;
+  evaluations: readonly RequiredContradictionSearchEvaluation[];
 }
 
 export type GoalClaimCoverageReadback =
@@ -248,6 +285,125 @@ function projectionClaimsFromContract(contract: GoalContractPayloadV2, graphClai
   return projected;
 }
 
+function unprovenGoalGovernanceConvergence(reason: string): GoalGovernanceConvergenceReadback {
+  return { state: "NOT_PROVEN", reason, projection: null };
+}
+
+function goalClaimGraphContradictionSource(input: {
+  goalId: string;
+  goalVersionId: string;
+  goalVersionDigest: string;
+  claims: readonly Claim[];
+  evidenceItems: readonly EvidenceItem[];
+  verifications: readonly Verification[];
+  edges: readonly ClaimEvidenceEdge[];
+}): NonNullable<GoalContradictionSearchReadback["sourceSnapshot"]> {
+  const sourceDigest = digest({
+    surfaceId: GOAL_CLAIM_GRAPH_CONTRADICTION_SURFACE_V1,
+    strategyId: GOAL_CLAIM_GRAPH_CONTRADICTION_STRATEGY_V1,
+    goalId: input.goalId,
+    goalVersionId: input.goalVersionId,
+    goalVersionDigest: input.goalVersionDigest.toLowerCase(),
+    claims: [...input.claims].sort((left, right) => left.id.localeCompare(right.id)),
+    evidenceItems: input.evidenceItems
+      .filter((evidence) => evidence.evidenceClass !== GOAL_CLAIM_GRAPH_CONTRADICTION_EVIDENCE_CLASS_V1)
+      .sort((left, right) => left.id.localeCompare(right.id)),
+    verifications: [...input.verifications].sort((left, right) => left.id.localeCompare(right.id)),
+    edges: [...input.edges].sort((left, right) => left.id.localeCompare(right.id)),
+  });
+  return {
+    surfaceId: GOAL_CLAIM_GRAPH_CONTRADICTION_SURFACE_V1,
+    strategyId: GOAL_CLAIM_GRAPH_CONTRADICTION_STRATEGY_V1,
+    revision: `goal-claim-graph-v1-${sourceDigest}`,
+    digest: sourceDigest,
+  };
+}
+
+function normalizeContradictionSearchRequirements(
+  contract: GoalContractPayloadV2,
+  claims: readonly Claim[],
+): { requirements: ContradictionSearchRequirement[]; unresolvedRequirementIds: Set<string> } {
+  const unresolvedRequirementIds = new Set<string>();
+  const requirements = requiredContradictionSearchRequirements(contract).map((requirement) => {
+    const matches = claims.filter((claim) => claim.id === requirement.claimId || claim.claimKey === requirement.claimId);
+    if (matches.length !== 1) {
+      unresolvedRequirementIds.add(requirement.requirementId);
+      return requirement;
+    }
+    return { ...requirement, claimId: matches[0].id };
+  });
+  return { requirements, unresolvedRequirementIds };
+}
+
+function rawContradictionProof(evidence: EvidenceItem): unknown {
+  return evidence.provenance.contradictionSearchProof;
+}
+
+function contradictionProofsForCurrentGraph(input: {
+  evidenceItems: readonly EvidenceItem[];
+  requirements: readonly ContradictionSearchRequirement[];
+  sourceSnapshot: NonNullable<GoalContradictionSearchReadback["sourceSnapshot"]>;
+}): unknown[] {
+  const proofEvidence = input.evidenceItems.filter((evidence) => evidence.evidenceClass === GOAL_CLAIM_GRAPH_CONTRADICTION_EVIDENCE_CLASS_V1);
+  if (proofEvidence.some((evidence) => !parseContradictionSearchProof(rawContradictionProof(evidence)))) {
+    // A malformed reserved proof record makes the projection fail closed.
+    return [null];
+  }
+
+  const parsed = proofEvidence
+    .map((evidence) => parseContradictionSearchProof(rawContradictionProof(evidence)))
+    .filter((proof): proof is ContradictionSearchProof => Boolean(proof))
+    .filter((proof) => proof.surfaceId === GOAL_CLAIM_GRAPH_CONTRADICTION_SURFACE_V1
+      && proof.strategyId === GOAL_CLAIM_GRAPH_CONTRADICTION_STRATEGY_V1
+      && proof.verifierId === GOAL_CLAIM_GRAPH_CONTRADICTION_VERIFIER_ID);
+
+  return input.requirements.flatMap((requirement) => {
+    const matches = parsed.filter((proof) => proof.requirementId === requirement.requirementId);
+    const current = matches.filter((proof) => proof.sourceRevision === input.sourceSnapshot.revision
+      && proof.sourceDigest === input.sourceSnapshot.digest);
+    if (current.length > 0) return current;
+    const latestStale = matches.sort((left, right) => Date.parse(right.executedAt) - Date.parse(left.executedAt)).slice(0, 1);
+    return latestStale;
+  });
+}
+
+function projectGoalContradictionSearch(input: {
+  contract: GoalContractPayloadV2;
+  goalId: string;
+  goalVersionId: string;
+  goalVersionDigest: string;
+  claims: readonly Claim[];
+  evidenceItems: readonly EvidenceItem[];
+  verifications: readonly Verification[];
+  edges: readonly ClaimEvidenceEdge[];
+  now: number;
+}): GoalContradictionSearchReadback {
+  const { requirements, unresolvedRequirementIds } = normalizeContradictionSearchRequirements(input.contract, input.claims);
+  const sourceSnapshot = goalClaimGraphContradictionSource(input);
+  if (requirements.length === 0) return { state: "NOT_REQUIRED", sourceSnapshot, evaluations: [] };
+  const resolvableRequirements = requirements.filter((requirement) => !unresolvedRequirementIds.has(requirement.requirementId));
+  const contradictionEvidenceBindings = input.edges
+    .filter((edge) => edge.relation === "CONTRADICTS")
+    .map((edge) => ({ evidenceId: edge.evidenceItemId, claimId: edge.claimId, relation: "CONTRADICTS" as const }));
+  const evaluated = evaluateRequiredContradictionSearches({
+    requirements: resolvableRequirements,
+    proofs: contradictionProofsForCurrentGraph({ evidenceItems: input.evidenceItems, requirements: resolvableRequirements, sourceSnapshot }),
+    source: sourceSnapshot,
+    contradictionEvidenceBindings,
+    now: input.now,
+  });
+  const evaluatedByRequirement = new Map(evaluated.map((evaluation) => [evaluation.requirement.requirementId, evaluation]));
+  const evaluations = requirements.map((requirement) => unresolvedRequirementIds.has(requirement.requirementId)
+    ? { requirement, state: "NOT_PROVEN" as const, reason: "REQUIRED_PROOF_MISSING" as const, proof: null }
+    : evaluatedByRequirement.get(requirement.requirementId)!);
+  return {
+    state: unresolvedRequirementIds.size > 0 ? "NOT_PROVEN" : "PROJECTED",
+    ...(unresolvedRequirementIds.size > 0 ? { reason: "GOAL_CLAIM_GRAPH_CONTRACT_MISMATCH" } : {}),
+    sourceSnapshot,
+    evaluations,
+  };
+}
+
 export async function readGoalClaimGraph(prisma: PrismaClient, input: { organizationId: string; workspaceId: string; goalId: string; goalVersionId?: string; now?: Date | string | number }): Promise<GoalClaimGraphReadback> {
   const db = prisma as Db;
   const goal = await db.goal?.findUnique?.({ where: { id: input.goalId } });
@@ -263,33 +419,64 @@ export async function readGoalClaimGraph(prisma: PrismaClient, input: { organiza
   const semanticVerifications = verifications.map(verificationFromRow);
   const semanticEdges = edges.map(edgeFromRow);
   let goalClaimCoverage: GoalClaimCoverageReadback;
+  let contradictionSearch: GoalContradictionSearchReadback = {
+    state: "NOT_PROVEN",
+    reason: "ACTIVE_GOAL_VERSION_UNAVAILABLE",
+    sourceSnapshot: null,
+    evaluations: [],
+  };
+  let goalGovernanceConvergence: GoalGovernanceConvergenceReadback = unprovenGoalGovernanceConvergence("ACTIVE_GOAL_VERSION_UNAVAILABLE");
   try {
     const version = input.goalVersionId
       ? await db.goalVersion?.findUnique?.({ where: { id: input.goalVersionId } })
       : await db.goalVersion?.findFirst?.({ where: { goalId: input.goalId, organizationId: input.organizationId, workspaceId: input.workspaceId, status: "ACTIVE" }, orderBy: { version: "desc" } });
     if (!version) {
       goalClaimCoverage = { state: "NOT_PROVEN", reason: "ACTIVE_GOAL_VERSION_UNAVAILABLE", goalVersionId: null, goalVersionDigest: null, semanticRevision: Number.isSafeInteger(goal.semanticRevision) ? goal.semanticRevision : null, projection: null };
+      goalGovernanceConvergence = unprovenGoalGovernanceConvergence("ACTIVE_GOAL_VERSION_UNAVAILABLE");
     } else if (version.goalId !== input.goalId || version.organizationId !== input.organizationId || version.workspaceId !== input.workspaceId) {
       goalClaimCoverage = { state: "NOT_PROVEN", reason: "GOAL_VERSION_SCOPE_MISMATCH", goalVersionId: null, goalVersionDigest: null, semanticRevision: Number.isSafeInteger(goal.semanticRevision) ? goal.semanticRevision : null, projection: null };
+      goalGovernanceConvergence = unprovenGoalGovernanceConvergence("GOAL_VERSION_SCOPE_MISMATCH");
     } else if (version.contractSchemaVersion !== 2) {
       goalClaimCoverage = { state: "NOT_PROVEN", reason: "GOAL_CONTRACT_V2_REQUIRED", goalVersionId: version.id, goalVersionDigest: typeof version.contractDigest === "string" ? version.contractDigest : null, semanticRevision: Number.isSafeInteger(goal.semanticRevision) ? goal.semanticRevision : null, projection: null };
+      goalGovernanceConvergence = unprovenGoalGovernanceConvergence("GOAL_CONTRACT_V2_REQUIRED");
     } else {
       const contract = parseGoalContractPayloadByVersion(version.contractPayload, version.contractSchemaVersion);
       if (!("proofObligations" in contract)) {
         goalClaimCoverage = { state: "NOT_PROVEN", reason: "GOAL_CONTRACT_V2_REQUIRED", goalVersionId: version.id, goalVersionDigest: typeof version.contractDigest === "string" ? version.contractDigest : null, semanticRevision: Number.isSafeInteger(goal.semanticRevision) ? goal.semanticRevision : null, projection: null };
+        goalGovernanceConvergence = unprovenGoalGovernanceConvergence("GOAL_CONTRACT_V2_REQUIRED");
       } else if (!/^[a-f0-9]{64}$/i.test(version.contractDigest ?? "") || goalVersionDigest(contract, version.contractSchemaVersion) !== version.contractDigest.toLowerCase()) {
         goalClaimCoverage = { state: "NOT_PROVEN", reason: "GOAL_VERSION_CONTRACT_INVALID", goalVersionId: version.id, goalVersionDigest: typeof version.contractDigest === "string" ? version.contractDigest : null, semanticRevision: Number.isSafeInteger(goal.semanticRevision) ? goal.semanticRevision : null, projection: null };
+        goalGovernanceConvergence = unprovenGoalGovernanceConvergence("GOAL_VERSION_CONTRACT_INVALID");
       } else {
         const goalContract = contract as GoalContractPayloadV2;
         const projectionClaims = projectionClaimsFromContract(goalContract, semanticClaims);
         if (!projectionClaims) {
           goalClaimCoverage = { state: "NOT_PROVEN", reason: "GOAL_CLAIM_GRAPH_CONTRACT_MISMATCH", goalVersionId: version.id, goalVersionDigest: version.contractDigest.toLowerCase(), semanticRevision: Number.isSafeInteger(goal.semanticRevision) ? goal.semanticRevision : null, projection: null };
-          return { goalId: input.goalId, claims: semanticClaims, evidenceItems: semanticEvidence, verifications: semanticVerifications, edges: semanticEdges, goalClaimCoverage };
+          contradictionSearch = { state: "NOT_PROVEN", reason: "GOAL_CLAIM_GRAPH_CONTRACT_MISMATCH", sourceSnapshot: null, evaluations: [] };
+          goalGovernanceConvergence = unprovenGoalGovernanceConvergence("GOAL_CLAIM_GRAPH_CONTRACT_MISMATCH");
+          return { goalId: input.goalId, claims: semanticClaims, evidenceItems: semanticEvidence, verifications: semanticVerifications, edges: semanticEdges, goalClaimCoverage, contradictionSearch, goalGovernanceConvergence };
         }
         const latestGoal = await db.goal?.findUnique?.({ where: { id: input.goalId } });
         if (!Number.isSafeInteger(goal.semanticRevision) || latestGoal?.semanticRevision !== goal.semanticRevision) {
           goalClaimCoverage = { state: "NOT_PROVEN", reason: "GOAL_SEMANTIC_REVISION_CHANGED", goalVersionId: version.id, goalVersionDigest: version.contractDigest.toLowerCase(), semanticRevision: Number.isSafeInteger(goal.semanticRevision) ? goal.semanticRevision : null, projection: null };
-          return { goalId: input.goalId, claims: semanticClaims, evidenceItems: semanticEvidence, verifications: semanticVerifications, edges: semanticEdges, goalClaimCoverage };
+          contradictionSearch = { state: "NOT_PROVEN", reason: "GOAL_SEMANTIC_REVISION_CHANGED", sourceSnapshot: null, evaluations: [] };
+          goalGovernanceConvergence = unprovenGoalGovernanceConvergence("GOAL_SEMANTIC_REVISION_CHANGED");
+          return { goalId: input.goalId, claims: semanticClaims, evidenceItems: semanticEvidence, verifications: semanticVerifications, edges: semanticEdges, goalClaimCoverage, contradictionSearch, goalGovernanceConvergence };
+        }
+        try {
+          contradictionSearch = projectGoalContradictionSearch({
+            contract: goalContract,
+            goalId: input.goalId,
+            goalVersionId: version.id,
+            goalVersionDigest: version.contractDigest.toLowerCase(),
+            claims: semanticClaims,
+            evidenceItems: semanticEvidence,
+            verifications: semanticVerifications,
+            edges: semanticEdges,
+            now: typeof input.now === "number" ? input.now : input.now instanceof Date ? input.now.getTime() : input.now ? Date.parse(input.now) : Date.now(),
+          });
+        } catch {
+          contradictionSearch = { state: "NOT_PROVEN", reason: "CONTRADICTION_SEARCH_PROJECTION_INVALID", sourceSnapshot: null, evaluations: [] };
         }
         const proofObligations = contract.proofObligations.map(obligation => ({
           ...obligation,
@@ -306,12 +493,185 @@ export async function readGoalClaimGraph(prisma: PrismaClient, input: { organiza
           now: input.now ?? Date.now(),
         });
         goalClaimCoverage = { state: "PROJECTED", goalVersionId: version.id, goalVersionDigest: version.contractDigest.toLowerCase(), semanticRevision: Number.isSafeInteger(goal.semanticRevision) ? goal.semanticRevision : 0, projection };
+        const governanceClaims: GoalScopedClaimGovernanceInput[] = goalContract.acceptanceClaims.map((accepted) => {
+          const claim = projectionClaims.find((candidate) => candidate.claimKey === accepted.claimId)!;
+          return {
+            claimId: claim.id,
+            required: accepted.required,
+            criticality: accepted.criticality,
+            applicability: accepted.applicability,
+            // Cloud does not currently persist or read back strict per-claim
+            // EngineeringRealityGovernance evidence. Keep that absence explicit
+            // instead of deriving PROVEN from the generic Goal evidence graph.
+            governance: null,
+            // Evidence applicability is a separate dependency-aware feed and
+            // is not inferred from Goal claim coverage.
+            evidenceApplicability: null,
+          };
+        });
+        const requiredSearches = normalizeContradictionSearchRequirements(goalContract, semanticClaims).requirements;
+        const convergence = convergeGoalScopedGovernance({
+          goalId: input.goalId,
+          goalVersionId: version.id,
+          goalVersionDigest: version.contractDigest.toLowerCase(),
+          semanticRevision: goal.semanticRevision,
+          claims: governanceClaims,
+          coverage: projection,
+          requiredContradictionSearches: requiredSearches,
+          contradictionSearchEvaluations: contradictionSearch.evaluations,
+        });
+        goalGovernanceConvergence = { state: "PROJECTED", projection: convergence };
       }
     }
   } catch {
     goalClaimCoverage = { state: "NOT_PROVEN", reason: "GOAL_CLAIM_COVERAGE_INVALID", goalVersionId: null, goalVersionDigest: null, semanticRevision: Number.isSafeInteger(goal.semanticRevision) ? goal.semanticRevision : null, projection: null };
+    contradictionSearch = { state: "NOT_PROVEN", reason: "GOAL_CLAIM_GRAPH_READBACK_INVALID", sourceSnapshot: null, evaluations: [] };
+    goalGovernanceConvergence = unprovenGoalGovernanceConvergence("GOAL_CLAIM_GRAPH_READBACK_INVALID");
   }
-  return { goalId: input.goalId, claims: semanticClaims, evidenceItems: semanticEvidence, verifications: semanticVerifications, edges: semanticEdges, goalClaimCoverage };
+  return { goalId: input.goalId, claims: semanticClaims, evidenceItems: semanticEvidence, verifications: semanticVerifications, edges: semanticEdges, goalClaimCoverage, contradictionSearch, goalGovernanceConvergence };
+}
+
+export interface ExecuteGoalClaimGraphContradictionSearchesInput {
+  organizationId: string;
+  workspaceId: string;
+  goalId: string;
+  now?: Date | string | number;
+}
+
+/**
+ * Executes the bounded Cloud search surface: existing explicit CONTRADICTS
+ * edges in the exact active Goal claim/evidence graph. The returned negative
+ * result never asserts that contradictions do not exist outside this surface.
+ */
+export async function scanGoalClaimGraphContradictions(
+  prisma: PrismaClient,
+  input: ExecuteGoalClaimGraphContradictionSearchesInput,
+): Promise<GoalClaimGraphReadback> {
+  const db = prisma as Db;
+  const nowMs = input.now instanceof Date
+    ? input.now.getTime()
+    : typeof input.now === "number"
+      ? input.now
+      : input.now
+        ? Date.parse(input.now)
+        : Date.now();
+  if (!Number.isFinite(nowMs)) throw domain("CONTRADICTION_SEARCH_TIME_INVALID", "contradiction search time is invalid", 400);
+  const executedAt = new Date(nowMs).toISOString();
+
+  await db.$transaction(async (tx: any) => {
+    const goal = await tx.goal?.findUnique?.({ where: { id: input.goalId } });
+    if (!goal || goal.organizationId !== input.organizationId || goal.workspaceId !== input.workspaceId) {
+      throw domain("GOAL_NOT_FOUND", "goal is outside the requested scope", 404);
+    }
+    if (goal.status !== "ACTIVE") throw domain("GOAL_NOT_ACTIVE", "contradiction proofs can only be recorded for an ACTIVE Goal", 409);
+
+    const version = await tx.goalVersion?.findFirst?.({
+      where: { goalId: input.goalId, organizationId: input.organizationId, workspaceId: input.workspaceId, status: "ACTIVE" },
+      orderBy: { version: "desc" },
+    });
+    if (!version || version.contractSchemaVersion !== 2) {
+      throw domain("GOAL_CONTRACT_V2_REQUIRED", "an active GoalContractV2 is required for contradiction search", 409);
+    }
+    let contract: VersionedGoalContractPayload;
+    try {
+      contract = parseGoalContractPayloadByVersion(version.contractPayload, version.contractSchemaVersion);
+    } catch {
+      throw domain("GOAL_VERSION_CONTRACT_INVALID", "the active GoalContractV2 is invalid", 409);
+    }
+    if (!("proofObligations" in contract)
+      || !/^[a-f0-9]{64}$/i.test(version.contractDigest ?? "")
+      || goalVersionDigest(contract, version.contractSchemaVersion) !== version.contractDigest.toLowerCase()) {
+      throw domain("GOAL_VERSION_CONTRACT_INVALID", "the active GoalContractV2 digest is invalid", 409);
+    }
+    const goalContract = contract as GoalContractPayloadV2;
+    const [claimRows, evidenceRows, verificationRows, edgeRows] = await Promise.all([
+      tx.claim.findMany({ where: { organizationId: input.organizationId, workspaceId: input.workspaceId, goalId: input.goalId }, orderBy: { createdAt: "asc" } }),
+      tx.evidenceItem.findMany({ where: { organizationId: input.organizationId, workspaceId: input.workspaceId, goalId: input.goalId }, orderBy: { observedAt: "asc" } }),
+      tx.verification.findMany({ where: { organizationId: input.organizationId, workspaceId: input.workspaceId, goalId: input.goalId }, orderBy: { evaluatedAt: "asc" } }),
+      tx.claimEvidenceEdge.findMany({ where: { organizationId: input.organizationId, workspaceId: input.workspaceId, goalId: input.goalId }, orderBy: { createdAt: "asc" } }),
+    ]);
+    const claims: Claim[] = claimRows.map((row: any) => claimFromRow(row));
+    const evidenceItems: EvidenceItem[] = evidenceRows.map((row: any) => evidenceFromRow(row));
+    const verifications: Verification[] = verificationRows.map((row: any) => verificationFromRow(row));
+    const edges: ClaimEvidenceEdge[] = edgeRows.map((row: any) => edgeFromRow(row));
+    if (!projectionClaimsFromContract(goalContract, claims)) return;
+
+    const { requirements, unresolvedRequirementIds } = normalizeContradictionSearchRequirements(goalContract, claims);
+    if (requirements.length === 0 || evidenceItems.some((evidence) =>
+      evidence.evidenceClass === GOAL_CLAIM_GRAPH_CONTRADICTION_EVIDENCE_CLASS_V1
+      && !parseContradictionSearchProof(rawContradictionProof(evidence)),
+    )) return;
+
+    const sourceSnapshot = goalClaimGraphContradictionSource({
+      goalId: input.goalId,
+      goalVersionId: version.id,
+      goalVersionDigest: version.contractDigest.toLowerCase(),
+      claims,
+      evidenceItems,
+      verifications,
+      edges,
+    });
+    const evidenceIds = new Set(evidenceItems.map((evidence) => evidence.id));
+    let createdProof = false;
+    for (const requirement of requirements) {
+      if (unresolvedRequirementIds.has(requirement.requirementId)
+        || requirement.surfaceId !== GOAL_CLAIM_GRAPH_CONTRADICTION_SURFACE_V1
+        || requirement.strategyId !== GOAL_CLAIM_GRAPH_CONTRADICTION_STRATEGY_V1) continue;
+      const existingCurrent = evidenceItems
+        .filter((evidence) => evidence.evidenceClass === GOAL_CLAIM_GRAPH_CONTRADICTION_EVIDENCE_CLASS_V1)
+        .map((evidence) => parseContradictionSearchProof(rawContradictionProof(evidence)))
+        .filter((proof): proof is ContradictionSearchProof => Boolean(proof))
+        .filter((proof) => proof.requirementId === requirement.requirementId
+          && proof.surfaceId === GOAL_CLAIM_GRAPH_CONTRADICTION_SURFACE_V1
+          && proof.strategyId === GOAL_CLAIM_GRAPH_CONTRADICTION_STRATEGY_V1
+          && proof.verifierId === GOAL_CLAIM_GRAPH_CONTRADICTION_VERIFIER_ID
+          && proof.sourceRevision === sourceSnapshot.revision
+          && proof.sourceDigest === sourceSnapshot.digest);
+      if (existingCurrent.length > 0) continue;
+
+      const contradictionEvidenceIds = [...new Set(edges
+        .filter((edge) => edge.claimId === requirement.claimId
+          && edge.relation === "CONTRADICTS"
+          && evidenceIds.has(edge.evidenceItemId))
+        .map((edge) => edge.evidenceItemId))].sort();
+      const proof: ContradictionSearchProof = {
+        contractVersion: CONTRADICTION_SEARCH_PROOF_VERSION,
+        proofId: randomUUID(),
+        requirementId: requirement.requirementId,
+        claimId: requirement.claimId,
+        surfaceId: GOAL_CLAIM_GRAPH_CONTRADICTION_SURFACE_V1,
+        strategyId: GOAL_CLAIM_GRAPH_CONTRADICTION_STRATEGY_V1,
+        sourceRevision: sourceSnapshot.revision,
+        sourceDigest: sourceSnapshot.digest,
+        executedAt,
+        verifierId: GOAL_CLAIM_GRAPH_CONTRADICTION_VERIFIER_ID,
+        result: contradictionEvidenceIds.length > 0
+          ? "FOUND_CONTRADICTION"
+          : "NO_CONTRADICTION_FOUND_WITHIN_DECLARED_SURFACE",
+        contradictionEvidenceIds,
+      };
+      await tx.evidenceItem.create({
+        data: {
+          id: randomUUID(),
+          organizationId: input.organizationId,
+          workspaceId: input.workspaceId,
+          goalId: input.goalId,
+          evidenceClass: GOAL_CLAIM_GRAPH_CONTRADICTION_EVIDENCE_CLASS_V1,
+          payloadDigest: digest(proof),
+          observedAt: new Date(executedAt),
+          freshnessExpiresAt: null,
+          provenance: { kind: GOAL_CLAIM_GRAPH_CONTRADICTION_EVIDENCE_CLASS_V1, contradictionSearchProof: proof },
+          scope: { goalVersionId: version.id, claimId: requirement.claimId, requirementId: requirement.requirementId, sourceDigest: sourceSnapshot.digest },
+          sourceRef: null,
+          artifactRefs: [],
+        },
+      });
+      createdProof = true;
+    }
+    if (createdProof) await touchGoal(tx, input.goalId, input.organizationId, input.workspaceId);
+  }, { isolationLevel: "Serializable" });
+
+  return readGoalClaimGraph(db, { organizationId: input.organizationId, workspaceId: input.workspaceId, goalId: input.goalId, now: nowMs });
 }
 
 function obligationsFromContract(contract: VersionedGoalContractPayload): readonly GoalProofObligation[] {

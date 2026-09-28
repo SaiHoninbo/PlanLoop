@@ -1505,6 +1505,35 @@ local_commit_and_worktree_after_commit:
   protected_paths_remaining_unstaged: 6
   c1_d1_d4_paths_remaining_unstaged: 6
 
+latest_pre_c2_c3_commit_readback:
+  branch: main
+  head: e46a119fbc383972269390474fa772531062c1ab
+  origin_main: 90cfd677300f91fbbfb3841cbfffc6c597e5af0a
+  origin_is_ancestor_of_head: true
+  ahead_by: 1
+  behind_by: 0
+  dirty_paths: 18
+  staged_paths: 0
+  protected_preexisting_dirty_paths_preserved: 6
+  unknown_donor_paths_preserved: 2
+  preexisting_c1_d1_d4_paths_preserved_unstaged: 6
+  current_review_owned_paths_unstaged: 4
+
+c2_c3_custody_closeout:
+  status: LOCAL_COMMIT_CREATED_NOT_PUSHED
+  included_paths:
+    - apps/cloud/src/app.ts
+    - apps/cloud/src/claimEvidenceService.ts
+    - apps/cloud/tests/semanticConvergenceService.test.ts
+    - components/planloop-mcp/docs/PROJECT_ROADMAP.md
+  verification:
+    - apps/cloud/tests/semanticConvergenceService.test.ts: PASS_16
+    - apps/cloud/run_check: PASS
+    - git_diff_check: PASS
+  protected_and_unknown_donor_paths_included: false
+  preexisting_c1_d1_d4_paths_included: false
+  push: NOT_DONE
+
 architecture:
   top_level_goal_count: 1
   canonical_workstream_count: 4
@@ -1517,7 +1546,7 @@ architecture:
 
 evidence_labels:
   accepted_design: DESIGN_REFINEMENT_ACCEPTED_BY_HUMAN
-  source_and_tests: WORKING_TREE_ONLY_UNCOMMITTED
+  source_and_tests: LOCAL_COMMIT_PLUS_REMAINING_WORKTREE
   local_commit: CREATED_NOT_PUSHED
   remote_canonical_alignment: NOT_ESTABLISHED
   live_product_closure: NOT_PROVEN
@@ -1555,10 +1584,22 @@ lane_c:
     requirement_declaration_in_goal_contract_v2: PRESENT
     bounded_proof_contract: PRESENT
     evaluator: PRESENT
-    cloud_persistence_or_product_readback: ABSENT
+    cloud_persistence_and_product_readback: LOCAL_SOURCE_PRESENT
+    product_path: POST_/v1/goals/:goalId/contradiction-searches/scan_AND_GET_/v1/goals/:goalId/claim-graph
+    persistence_surface: EXISTING_EVIDENCE_ITEM_PROVENANCE_JSONB
+    searched_surface: EXPLICIT_CONTRADICTS_EDGES_IN_ACTIVE_GOAL_CLAIM_GRAPH
+    negative_result_ceiling: NO_CONTRADICTION_FOUND_WITHIN_DECLARED_SURFACE
+    targeted_tests: CURRENT_REVIEW_PASS_16
   governance_convergence:
     working_tree_projection: PRESENT
-    cloud_claim_mapping_or_product_caller: ABSENT
+    cloud_goal_graph_readback_caller: LOCAL_SOURCE_PRESENT
+    cloud_inputs:
+      goal_claim_coverage: PRESENT
+      contradiction_search_evaluations: PRESENT
+      per_claim_engineering_reality_governance: ABSENT
+      evidence_applicability: ABSENT
+    projection_authority_can_grant_execution: false
+    proven_until_per_claim_governance_and_applicability_feed: false
 
 lane_d:
   intent_to_goal_v2:
@@ -1592,20 +1633,30 @@ cross_lane:
     claim_upgrade_from_snapshot: FORBIDDEN
 
 verification:
-  evidence_kind: PRIOR_LOCAL_TARGETED_EXECUTION_RECORD
+  evidence_kind: MIXED_PRIOR_AND_CURRENT_REVIEW_TARGETED_EXECUTION_RECORDS
   evidence_date: 2026-09-28
-  current_review_independent_test_rerun: false
-  shared_contracts_targeted_tests: PASS_42
-  execution_companion_bridge_tests: PASS_9
-  cloud_c1_d1_targeted_tests: PASS_25
-  companion_scheduler_and_compiler_tests: PASS_51
-  companion_stdio_tests: PASS_7
-  desktop_runtime_service_tests: PASS_5
-  desktop_companion_binding_tests: PASS_4
-  shared_contracts_typecheck_and_build: PASS
-  cloud_typecheck: PASS
-  companion_build: PASS
-  git_diff_check: PASS
+  current_review_independent_test_rerun: true
+  current_review_rerun_scope:
+    - packages/shared-contracts/tests/semanticConvergence.test.ts: PASS_23
+    - apps/cloud/tests/engineeringIntentService.test.ts: PASS_12
+    - apps/cloud/tests/semanticConvergenceService.test.ts: PASS_16
+    - runtimes/codex-companion/tests/continuationEngine.test.ts: PASS_41
+    - packages/shared-contracts/build: PASS
+    - runtimes/codex-companion/build: PASS
+    - apps/cloud/typecheck: PASS
+    - git_diff_check: PASS
+  prior_local_targeted_execution_record:
+    shared_contracts_targeted_tests: PASS_42
+    execution_companion_bridge_tests: PASS_9
+    cloud_c1_d1_targeted_tests: PASS_25
+    companion_scheduler_and_compiler_tests: PASS_51
+    companion_stdio_tests: PASS_7
+    desktop_runtime_service_tests: PASS_5
+    desktop_companion_binding_tests: PASS_4
+    shared_contracts_typecheck_and_build: PASS
+    cloud_typecheck: PASS
+    companion_build: PASS
+    git_diff_check: PASS
   full_suite: NOT_RUN
 ```
 
@@ -1615,12 +1666,14 @@ only this local source/test state. No runtime or live product closure is
 claimed. Lane A remains open on the listed transport and active-runtime gaps;
 that lane gate does not block other ready work.
 
-The pre-commit dirty-path count above grouped six previously protected paths,
-six earlier C1/D1/D4 local paths, and 21 current Goal-candidate paths that are
-now in the local commit. The post-commit worktree retains the six protected
-paths and six C1/D1/D4 paths. The test values are an execution record from the
-preceding local implementation pass on 2026-09-28. The current review did not
-rerun them; this roadmap entry is not itself test evidence. D3's
+The first local commit grouped six previously protected paths, six earlier
+C1/D1/D4 local paths, and 21 current Goal-candidate paths. This pre-C2/C3
+readback records the six existing protected paths, two newly observed unknown
+donor paths, six C1/D1/D4 paths, and four C2/C3 review-owned paths. C2/C3 are
+committed separately after their targeted tests and Cloud check passed; the
+protected, unknown-donor, and C1/D1/D4 paths were excluded. The current-review
+tests are listed separately from the preceding local implementation pass; this
+roadmap entry is not itself test evidence. D3's
 `NO_PRODUCTION_CALLER_OBSERVED` records the fresh source search result, while
 D5 separates the compiler's local elimination rule from the absent product
 caller, live applicability feed, and unproven runtime effect.
