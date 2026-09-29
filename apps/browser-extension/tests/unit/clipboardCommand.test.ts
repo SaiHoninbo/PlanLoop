@@ -958,6 +958,54 @@ describe("one-click clipboard image command", () => {
     expect(sendClick).toHaveBeenCalledTimes(1);
   });
 
+  it("uses the host send control after a pasted-text card is replaced by React", async () => {
+    vi.useFakeTimers();
+    const fixture = commandFixture();
+    const read = vi.fn(async () => [textItem(fixture.dom, "fallback must not run")]);
+    const portalSend = fixture.dom.window.document.createElement("button");
+    portalSend.type = "button";
+    portalSend.dataset.testid = "send-button";
+    portalSend.textContent = "Send";
+    Object.defineProperty(portalSend, "getClientRects", {
+      configurable: true,
+      value: () => [{ width: 32, height: 32 }],
+    });
+    fixture.dom.window.document.body.append(portalSend);
+    const sendClick = vi.fn();
+    portalSend.addEventListener("click", sendClick);
+    const card = fixture.dom.window.document.createElement("div");
+    card.dataset.testid = "pasted-text-card";
+    card.setAttribute("aria-busy", "true");
+    card.textContent = "pasted report.md";
+    let pasteCalls = 0;
+    Object.defineProperty(fixture.dom.window.document, "execCommand", {
+      configurable: true,
+      value: vi.fn((command: string) => {
+        if (command !== "paste") return false;
+        pasteCalls += 1;
+        fixture.input.closest("form")!.append(card);
+        fixture.dom.window.setTimeout(() => {
+          const replacement = card.cloneNode(true) as HTMLDivElement;
+          card.replaceWith(replacement);
+        }, 20);
+        fixture.dom.window.setTimeout(() => { portalSend.disabled = false; }, 80);
+        return true;
+      }),
+    });
+
+    const pending = executeClipboardCommand(fixture.dom.window.document, "send", null, false, { read }, {
+      nativePastedTextSendTimeoutMs: 250,
+    });
+    await vi.advanceTimersByTimeAsync(180);
+
+    await expect(pending).resolves.toEqual({ status: "SENT" });
+    expect(pasteCalls).toBe(1);
+    expect(read).not.toHaveBeenCalled();
+    expect(sendClick).toHaveBeenCalledTimes(1);
+    expect(fixture.send.disabled).toBe(true);
+    expect(portalSend.disabled).toBe(false);
+  });
+
   it("retries a processing pasted-text card without replaying paste", async () => {
     vi.useFakeTimers();
     const fixture = commandFixture();
@@ -1036,6 +1084,46 @@ describe("one-click clipboard image command", () => {
     const retry = executeClipboardCommand(fixture.dom.window.document, "send", null, false, { read }, {
       nativePastedTextSendTimeoutMs: 120,
     });
+    await vi.advanceTimersByTimeAsync(100);
+
+    await expect(retry).resolves.toEqual({ status: "SENT" });
+    expect(pasteCalls).toBe(1);
+    expect(read).not.toHaveBeenCalled();
+    expect(sendClick).toHaveBeenCalledTimes(1);
+  });
+
+  it("retries the same pasted-text attachment after its DOM node is replaced", async () => {
+    vi.useFakeTimers();
+    const fixture = commandFixture();
+    const read = vi.fn(async () => [textItem(fixture.dom, "fallback must not run")]);
+    const sendClick = vi.fn();
+    fixture.send.addEventListener("click", sendClick);
+    const card = fixture.dom.window.document.createElement("div");
+    card.dataset.testid = "pasted-text-card";
+    card.setAttribute("aria-busy", "true");
+    card.textContent = "same report.md";
+    let pasteCalls = 0;
+    Object.defineProperty(fixture.dom.window.document, "execCommand", {
+      configurable: true,
+      value: vi.fn((command: string) => {
+        if (command !== "paste") return false;
+        pasteCalls += 1;
+        fixture.input.closest("form")!.append(card);
+        return true;
+      }),
+    });
+
+    const first = executeClipboardCommand(fixture.dom.window.document, "send", null, false, { read }, {
+      nativePastedTextSendTimeoutMs: 100,
+    });
+    await vi.advanceTimersByTimeAsync(100);
+    await expect(first).resolves.toEqual({ status: "BLOCKED", reason: "LONG_TEXT_SEND_NOT_READY" });
+
+    const replacement = card.cloneNode(true) as HTMLDivElement;
+    card.replaceWith(replacement);
+    replacement.removeAttribute("aria-busy");
+    fixture.send.disabled = false;
+    const retry = executeClipboardCommand(fixture.dom.window.document, "send", null, false, { read });
     await vi.advanceTimersByTimeAsync(100);
 
     await expect(retry).resolves.toEqual({ status: "SENT" });

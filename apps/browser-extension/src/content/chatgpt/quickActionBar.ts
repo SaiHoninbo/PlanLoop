@@ -1750,8 +1750,16 @@ type ComposerSubmitTarget = { kind: "button"; button: HTMLButtonElement } | { ki
 
 interface ComposerSubmitTargetOptions {
   allowFormFallback?: boolean;
+  allowUnscopedNativeFallback?: boolean;
   expectedComposer?: HTMLElement;
   requireRenderedButton?: boolean;
+}
+
+export interface NativeComposerSendTargetOptions {
+  /** Permit a unique visible host send control outside the composer shell/form. */
+  allowUnscopedNativeFallback?: boolean;
+  /** Permit React to replace the host button between readiness and the click. */
+  allowButtonReplacement?: boolean;
 }
 
 function resolveComposerSubmitTarget(
@@ -1794,13 +1802,18 @@ function resolveComposerSubmitTarget(
   };
   const allCandidates = [...document.querySelectorAll<HTMLButtonElement>(sendSelector)];
   const scopedCandidates = allCandidates.filter(isAssociatedWithComposer);
-  // Some ChatGPT builds expose the native send control at document level when
-  // the composer is a standalone textarea. Prefer a scoped control, but do not
-  // let hidden/disabled scoped lookalikes mask a unique visible host control.
-  const candidates = scopedCandidates.some(isVisibleAndEnabled) || form
+  // Some ChatGPT builds render the native send control through a portal or as
+  // a sibling of the composer shell. When explicitly allowed, use the global
+  // host candidate set only if no scoped host control is currently usable;
+  // visibility, enabled state, uniqueness, and the exact composer binding are
+  // still checked before the caller may click it.
+  const hasUsableScopedCandidate = scopedCandidates.some(isVisibleAndEnabled);
+  const usingUnscopedNativeFallback = !hasUsableScopedCandidate && Boolean(options.allowUnscopedNativeFallback);
+  const candidates = !usingUnscopedNativeFallback
     ? scopedCandidates
     : allCandidates;
   const validCandidates = candidates.filter(isVisibleAndEnabled);
+  if (usingUnscopedNativeFallback && validCandidates.length !== 1) return null;
   const exactTestIdCandidates = validCandidates.filter(candidate => candidate.getAttribute("data-testid") === "send-button");
   if (exactTestIdCandidates.length === 1) {
     const [button] = exactTestIdCandidates;
@@ -1820,9 +1833,11 @@ function resolveComposerSubmitTarget(
 function resolveNativeComposerSendTarget(
   document: Document,
   composer: HTMLElement,
+  options: NativeComposerSendTargetOptions = {},
 ): NativeComposerSendTarget | null {
   const target = resolveComposerSubmitTarget(document, {
     allowFormFallback: false,
+    allowUnscopedNativeFallback: options.allowUnscopedNativeFallback,
     expectedComposer: composer,
     requireRenderedButton: true,
   });
@@ -1843,6 +1858,7 @@ export async function waitForNativeComposerSendTarget(
   document: Document,
   composer: HTMLElement,
   timeoutMs = 3000,
+  options: NativeComposerSendTargetOptions = {},
 ): Promise<NativeComposerSendTarget | null> {
   const view = document.defaultView;
   // The caller supplies the ownership token.  Do not re-resolve the global
@@ -1877,7 +1893,7 @@ export async function waitForNativeComposerSendTarget(
     const check = (): void => {
       frame = null;
       if (settled) return;
-      const target = resolveNativeComposerSendTarget(document, composer);
+      const target = resolveNativeComposerSendTarget(document, composer, options);
       if (target && previousButton === target.button) {
         finish(target);
         return;
@@ -1906,9 +1922,10 @@ export async function waitForNativeComposerSendTarget(
 export function submitNativeComposerTarget(
   document: Document,
   target: NativeComposerSendTarget,
+  options: NativeComposerSendTargetOptions = {},
 ): boolean {
-  const current = resolveNativeComposerSendTarget(document, target.composer);
-  if (!current || current.button !== target.button) return false;
+  const current = resolveNativeComposerSendTarget(document, target.composer, options);
+  if (!current || (!options.allowButtonReplacement && current.button !== target.button)) return false;
   current.button.click();
   return true;
 }

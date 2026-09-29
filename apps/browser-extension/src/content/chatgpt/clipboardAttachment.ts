@@ -526,6 +526,27 @@ export function findNativeComposerPastedTextCardIndicator(
   return cards.length === 1 ? cards[0]! : null;
 }
 
+/**
+ * Resolves a current, unique pasted-text card for the captured paste
+ * transaction. Unlike the stability predicate, this does not reject a host
+ * card merely because its upload UI is still changing; the native Send control
+ * is the authority for whether ChatGPT is ready to submit it.
+ */
+export function isNativeComposerPastedTextCardCurrent(
+  document: Document,
+  observation: NativeAttachmentObservation,
+  indicator: Element,
+): boolean {
+  if (!isComposerActivationCurrent(document, observation.binding)
+    || !indicator.isConnected
+    || findNativeComposerPastedTextCardIndicator(document, observation) !== indicator
+    || hasNewNativeError(observation)
+    || indicator.matches(ATTACHMENT_ERROR_SELECTOR)
+    || Boolean(indicator.querySelector(ATTACHMENT_ERROR_SELECTOR))) return false;
+  const tile = indicator.closest(NATIVE_IMAGE_FILE_TILE_SELECTOR);
+  return !tile || !hasAttachmentError(tile);
+}
+
 function nativeImageAccepted(
   document: Document,
   observation: NativeAttachmentObservation,

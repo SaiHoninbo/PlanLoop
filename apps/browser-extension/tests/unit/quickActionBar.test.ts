@@ -903,6 +903,83 @@ describe("quick action composer insertion", () => {
     dom.window.close();
   });
 
+  it("uses one visible unscoped native send control when fallback is explicitly enabled", async () => {
+    vi.useFakeTimers();
+    const dom = createDom(`
+      <form id="composer-form">
+        <textarea aria-label="Message"></textarea>
+        <button type="button" data-testid="send-button" disabled>stale scoped button</button>
+      </form>
+      <button type="button" data-testid="send-button">portal send</button>
+    `);
+    const composer = dom.window.document.querySelector<HTMLTextAreaElement>("textarea")!;
+    composer.focus();
+    const portalSend = [...dom.window.document.querySelectorAll<HTMLButtonElement>("[data-testid='send-button']")][1]!;
+    markRendered(portalSend);
+    const clicked = vi.fn();
+    portalSend.addEventListener("click", clicked);
+    const options = { allowUnscopedNativeFallback: true, allowButtonReplacement: true };
+
+    expect(isNativeComposerSendReady(dom.window.document)).toBe(false);
+    const pending = waitForNativeComposerSendTarget(dom.window.document, composer, 200, options);
+    await vi.advanceTimersByTimeAsync(50);
+    const target = await pending;
+
+    expect(target?.button).toBe(portalSend);
+    expect(target && submitNativeComposerTarget(dom.window.document, target, options)).toBe(true);
+    expect(clicked).toHaveBeenCalledTimes(1);
+    dom.window.close();
+  });
+
+  it("still rejects ambiguous unscoped native send controls", async () => {
+    vi.useFakeTimers();
+    const dom = createDom(`
+      <form><textarea aria-label="Message"></textarea></form>
+      <button type="button" data-testid="send-button">portal one</button>
+      <button type="button" aria-label="Send message">portal two</button>
+    `);
+    const composer = dom.window.document.querySelector<HTMLTextAreaElement>("textarea")!;
+    composer.focus();
+    [...dom.window.document.querySelectorAll<HTMLButtonElement>("button")]
+      .filter(button => button.textContent?.startsWith("portal"))
+      .forEach(markRendered);
+
+    const pending = waitForNativeComposerSendTarget(dom.window.document, composer, 80, {
+      allowUnscopedNativeFallback: true,
+    });
+    await vi.advanceTimersByTimeAsync(81);
+
+    expect(await pending).toBeNull();
+    dom.window.close();
+  });
+
+  it("can invoke the current native send button after a host React replacement", async () => {
+    vi.useFakeTimers();
+    const dom = createDom(`
+      <form>
+        <textarea aria-label="Message"></textarea>
+        <button type="button" data-testid="send-button">original</button>
+      </form>
+    `);
+    const composer = dom.window.document.querySelector<HTMLTextAreaElement>("textarea")!;
+    const original = dom.window.document.querySelector<HTMLButtonElement>("[data-testid='send-button']")!;
+    markRendered(original);
+    const pending = waitForNativeComposerSendTarget(dom.window.document, composer, 200);
+    await vi.advanceTimersByTimeAsync(40);
+    const target = await pending;
+    expect(target).not.toBeNull();
+
+    const replacement = original.cloneNode(true) as HTMLButtonElement;
+    markRendered(replacement);
+    const clicked = vi.fn();
+    replacement.addEventListener("click", clicked);
+    original.replaceWith(replacement);
+
+    expect(target && submitNativeComposerTarget(dom.window.document, target, { allowButtonReplacement: true })).toBe(true);
+    expect(clicked).toHaveBeenCalledTimes(1);
+    dom.window.close();
+  });
+
   it("abandons a connected composer when a replacement becomes authoritative", async () => {
     vi.useFakeTimers();
     const dom = createDom(`

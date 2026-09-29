@@ -6,6 +6,7 @@ import {
   isComposerAttachmentReceiptCurrent,
   isComposerAttachmentSurfaceIdle,
   isNativeComposerImageAccepted,
+  isNativeComposerPastedTextCardCurrent,
   isNativeComposerPastedTextCardStable,
   waitForComposerImageAccepted,
   waitForNativeComposerImageAccepted,
@@ -42,6 +43,7 @@ import {
   type ClipboardActivation,
   type QuickActionCommandResult,
   type ExpectedComposer,
+  type NativeComposerSendTargetOptions,
 } from "./quickActionBar.js";
 
 const CLIPBOARD_TRANSACTION_DEDUPE_MS = 750;
@@ -96,6 +98,7 @@ interface PendingNativeTextSendReceipt {
   binding: ComposerActivationBinding;
   mutationKind: RetryableNativeTextMutationKind;
   indicator?: Element;
+  pastedTextCardIdentity?: string;
   nativeAttachmentObservation?: NativeAttachmentObservation;
   composerValueLength?: number;
   composerTextLength?: number;
@@ -113,6 +116,30 @@ function remainingNativePastedTextSendMs(startedAt: number, options: ClipboardCo
   return Math.max(0, startedAt + nativePastedTextSendTimeoutMs(options) - Date.now());
 }
 
+function nativePastedTextCardIdentity(indicator: Element): string | null {
+  for (const attribute of ["data-attachment-id", "data-file-id", "data-file-name", "data-filename"]) {
+    const value = indicator.getAttribute(attribute)?.trim();
+    if (value) return `${attribute}:${value}`;
+  }
+  const source = [indicator.getAttribute("aria-label"), indicator.getAttribute("title"), indicator.textContent]
+    .filter((value): value is string => Boolean(value))
+    .join(" ");
+  const filenameSource = source
+    .replace(/\b(?:uploading|uploaded|processing|preparing|reading|loading|pending|completed?)\b/giu, " ")
+    .replace(/(?:正在)?(?:上傳|處理|準備|讀取|載入)(?:中)?|貼上的文字|貼上文字|pasted text/giu, " ");
+  const filenames = filenameSource.match(/[\p{L}\p{N}_ ().-]+\.(?:txt|md|markdown)/giu);
+  if (filenames?.length) {
+    return `filename:${filenames.map(name => name.trim().replace(/\s+/g, " ")).sort().join("|")}`;
+  }
+  const text = source
+    .replace(/\b(?:uploading|uploaded|processing|preparing|reading|loading|pending|completed?)\b/giu, " ")
+    .replace(/\b\d{1,3}\s*%\b/gu, " ")
+    .replace(/(?:正在)?(?:上傳|處理|準備|讀取|載入)(?:中)?|已完成|完成|失敗/gu, " ")
+    .replace(/\s+/gu, " ")
+    .trim();
+  return text ? `text:${text}` : null;
+}
+
 function createNativeTextSendReceipt(
   binding: ComposerActivationBinding,
   mutationKind: RetryableNativeTextMutationKind,
@@ -124,6 +151,9 @@ function createNativeTextSendReceipt(
     binding,
     mutationKind,
     ...(indicator ? { indicator } : {}),
+    ...(mutationKind === "PASTED_TEXT_CARD" && indicator
+      ? { pastedTextCardIdentity: nativePastedTextCardIdentity(indicator) ?? undefined }
+      : {}),
     ...(nativeAttachmentObservation ? { nativeAttachmentObservation } : {}),
     ...("value" in binding.composer && typeof binding.composer.value === "string"
       ? { composerValueLength: binding.composer.value.length }
@@ -139,17 +169,22 @@ function retainPastedTextCardForSendRetry(
   binding: ComposerActivationBinding,
   observation: NativeAttachmentObservation,
   indicator: Element,
+  expectedIdentity?: string,
 ): boolean {
-  if (!indicator.isConnected
+  const currentIndicator = findNativeComposerPastedTextCardIndicator(document, observation);
+  const currentIdentity = currentIndicator ? nativePastedTextCardIdentity(currentIndicator) : null;
+  if (!currentIndicator
+    || !isNativeComposerPastedTextCardCurrent(document, observation, currentIndicator)
     || !isComposerActivationCurrent(document, binding)
-    || findNativeComposerPastedTextCardIndicator(document, observation) !== indicator) {
+    || (currentIndicator !== indicator
+      && (!expectedIdentity || currentIdentity !== expectedIdentity))) {
     clearPendingNativeTextSendReceipt();
     return false;
   }
   pendingNativeTextSendReceipt = createNativeTextSendReceipt(
     binding,
     "PASTED_TEXT_CARD",
-    indicator,
+    currentIndicator,
     observation,
     Date.now() + NATIVE_TEXT_RECEIPT_TTL_MS,
   );
@@ -241,23 +276,38 @@ function pendingNativeTextSendFor(
   const valueLength = "value" in composer && typeof composer.value === "string" ? composer.value.length : undefined;
   const textLength = composer.textContent?.length;
   const htmlLength = composer.isContentEditable ? composer.innerHTML.length : undefined;
+  const currentPastedTextCard = pending.mutationKind === "PASTED_TEXT_CARD"
+    && pending.nativeAttachmentObservation
+    ? findNativeComposerPastedTextCardIndicator(document, pending.nativeAttachmentObservation)
+    : null;
+  const pastedTextCardChanged = pending.mutationKind === "PASTED_TEXT_CARD"
+    && (!pending.nativeAttachmentObservation
+      || !pending.indicator
+      || !currentPastedTextCard
+      || !isNativeComposerPastedTextCardCurrent(document, pending.nativeAttachmentObservation, currentPastedTextCard)
+      || (currentPastedTextCard !== pending.indicator
+        && (!pending.pastedTextCardIdentity
+          || nativePastedTextCardIdentity(currentPastedTextCard) !== pending.pastedTextCardIdentity)));
   if (Date.now() >= pending.expiresAt) {
     clearPendingNativeTextSendReceipt();
     return null;
   }
   if (pending.binding.composer !== binding.composer
     || pending.binding.routeIdentity !== binding.routeIdentity
-    || (pending.indicator !== undefined && !pending.indicator.isConnected)
+    || (pending.mutationKind !== "PASTED_TEXT_CARD"
+      && pending.indicator !== undefined
+      && !pending.indicator.isConnected)
     || (pending.composerValueLength !== undefined && pending.composerValueLength !== valueLength)
     || (pending.composerTextLength !== undefined && pending.composerTextLength !== textLength)
     || (pending.composerHtmlLength !== undefined && pending.composerHtmlLength !== htmlLength)
-    || (pending.mutationKind === "PASTED_TEXT_CARD"
-      && (!pending.nativeAttachmentObservation
-        || !pending.indicator
-        || findNativeComposerPastedTextCardIndicator(document, pending.nativeAttachmentObservation) !== pending.indicator))
+    || pastedTextCardChanged
     || !isComposerActivationCurrent(document, pending.binding)) {
     clearPendingNativeTextSendReceipt();
     return { status: "INVALID" };
+  }
+  if (currentPastedTextCard && currentPastedTextCard !== pending.indicator) {
+    pendingNativeTextSendReceipt = { ...pending, indicator: currentPastedTextCard };
+    return { status: "VALID", value: pendingNativeTextSendReceipt };
   }
   return { status: "VALID", value: pending };
 }
@@ -391,10 +441,11 @@ async function waitForSendTargetWithDiagnostics(
   composer: HTMLElement,
   timeoutMs: number | undefined,
   diagnostics: ClipboardDiagnosticsSink | undefined,
+  targetOptions: NativeComposerSendTargetOptions = {},
 ): Promise<Awaited<ReturnType<typeof waitForNativeComposerSendTarget>>> {
   const startedAt = Date.now();
   recordCommandDiagnostic(diagnostics, "native_send_ready", { resultCode: "WAIT_START" });
-  const sendTarget = await waitForNativeComposerSendTarget(document, composer, timeoutMs);
+  const sendTarget = await waitForNativeComposerSendTarget(document, composer, timeoutMs, targetOptions);
   recordCommandDiagnostic(diagnostics, "native_send_ready", {
     resultCode: sendTarget ? "ENABLED" : "TIMEOUT",
     durationMs: Math.max(0, Date.now() - startedAt),
@@ -488,10 +539,13 @@ async function finishNativeMutation(
     transactionStartedAt ?? Date.now(),
     Boolean(nativeAttachmentObservation) && transactionStartedAt !== undefined,
   );
-  // React may replace a pasted-text tile while it transitions from
-  // processing to settled. Keep the latest activation-fenced indicator for
-  // the final stability/send checks instead of retaining a disconnected node.
+  // React may replace a pasted-text tile while it transitions from processing
+  // to settled. Track its transaction-scoped semantic identity and refresh the
+  // current node rather than treating DOM node identity as attachment identity.
   let effectivePastedTextCardIndicator = mutation.indicator;
+  let expectedPastedTextCardIdentity = mutation.kind === "PASTED_TEXT_CARD" && mutation.indicator
+    ? nativePastedTextCardIdentity(mutation.indicator) ?? undefined
+    : undefined;
   let effectiveImageIndicator = mutation.indicator;
   if (mutation.kind === "UNKNOWN_HOST_CARD") {
     // Acceptance alone is not a classified text receipt. Never infer image
@@ -599,52 +653,19 @@ async function finishNativeMutation(
     if (!mutation.indicator || !nativeAttachmentObservation) {
       return finishResult(options.diagnostics, { status: "BLOCKED", reason: "ATTACHMENT_NOT_READY" });
     }
-    const pastedTextStartedAt = transactionStartedAt ?? Date.now();
-    const cardWaitTimeoutMs = remainingNativePastedTextSendMs(pastedTextStartedAt, options);
-    pendingNativeTextSendReceipt = createNativeTextSendReceipt(
-      binding,
-      mutation.kind,
-      mutation.indicator,
-      nativeAttachmentObservation,
-      Date.now() + NATIVE_TEXT_RECEIPT_TTL_MS,
-    );
-    if (cardWaitTimeoutMs <= 0) {
-      const currentCard = findNativeComposerPastedTextCardIndicator(document, nativeAttachmentObservation);
-      if (currentCard && retainPastedTextCardForSendRetry(document, binding, nativeAttachmentObservation, currentCard)) {
-        return finishResult(options.diagnostics, { status: "BLOCKED", reason: "LONG_TEXT_SEND_NOT_READY" });
-      }
-      clearPendingNativeTextSendReceipt();
-      return finishResult(options.diagnostics, { status: "BLOCKED", reason: "SEND_UNAVAILABLE" });
-    }
-    const cardReady = await waitForPastedTextCardReadyWithDiagnostics(
-      document,
-      nativeAttachmentObservation,
-      mutation.indicator,
-      cardWaitTimeoutMs,
-      options.diagnostics,
-    );
-    if (cardReady.status === "TIMEOUT") {
-      const currentCard = findNativeComposerPastedTextCardIndicator(document, nativeAttachmentObservation);
-      if (currentCard && retainPastedTextCardForSendRetry(document, binding, nativeAttachmentObservation, currentCard)) {
-        return finishResult(options.diagnostics, { status: "BLOCKED", reason: "LONG_TEXT_SEND_NOT_READY" });
-      }
-      clearPendingNativeTextSendReceipt();
-      return finishResult(options.diagnostics, { status: "BLOCKED", reason: "SEND_UNAVAILABLE" });
-    }
-    if (cardReady.status !== "READY"
-      || !isNativeComposerPastedTextCardStable(
-        document,
-        nativeAttachmentObservation,
-        cardReady.indicator,
-      )) {
-      clearPendingNativeTextSendReceipt();
+    const currentCard = findNativeComposerPastedTextCardIndicator(document, nativeAttachmentObservation);
+    if (!currentCard
+      || !isNativeComposerPastedTextCardCurrent(document, nativeAttachmentObservation, currentCard)
+      || (currentCard !== mutation.indicator
+        && (!expectedPastedTextCardIdentity
+          || nativePastedTextCardIdentity(currentCard) !== expectedPastedTextCardIdentity))) {
       return finishResult(options.diagnostics, { status: "BLOCKED", reason: "ATTACHMENT_NOT_READY" });
     }
-    effectivePastedTextCardIndicator = cardReady.indicator;
+    effectivePastedTextCardIndicator = currentCard;
     pendingNativeTextSendReceipt = createNativeTextSendReceipt(
       binding,
       mutation.kind,
-      cardReady.indicator,
+      currentCard,
       nativeAttachmentObservation,
       Date.now() + NATIVE_TEXT_RECEIPT_TTL_MS,
     );
@@ -678,6 +699,9 @@ async function finishNativeMutation(
   const sendWaitTimeoutMs = longTextDeadlineApplies
     ? remainingNativePastedTextSendMs(transactionStartedAt ?? Date.now(), options)
     : options.sendTimeoutMs ?? NATIVE_TEXT_SEND_TIMEOUT_MS;
+  const sendTargetOptions: NativeComposerSendTargetOptions | undefined = longTextDeadlineApplies
+    ? { allowUnscopedNativeFallback: true, allowButtonReplacement: true }
+    : undefined;
   if (longTextDeadlineApplies && sendWaitTimeoutMs <= 0) {
     if (nativeAttachmentObservation
       && effectivePastedTextCardIndicator
@@ -686,6 +710,7 @@ async function finishNativeMutation(
         binding,
         nativeAttachmentObservation,
         effectivePastedTextCardIndicator,
+        expectedPastedTextCardIdentity,
       )) {
       return finishResult(options.diagnostics, { status: "BLOCKED", reason: "LONG_TEXT_SEND_NOT_READY" });
     }
@@ -697,6 +722,7 @@ async function finishNativeMutation(
     binding.composer,
     sendWaitTimeoutMs,
     options.diagnostics,
+    sendTargetOptions,
   );
   if (longTextDeadlineApplies
     && Date.now() >= (transactionStartedAt ?? Date.now()) + nativePastedTextSendTimeoutMs(options)) {
@@ -707,6 +733,7 @@ async function finishNativeMutation(
         binding,
         nativeAttachmentObservation,
         effectivePastedTextCardIndicator,
+        expectedPastedTextCardIdentity,
       )) {
       return finishResult(options.diagnostics, { status: "BLOCKED", reason: "LONG_TEXT_SEND_NOT_READY" });
     }
@@ -729,20 +756,20 @@ async function finishNativeMutation(
   }
   if (mutation.kind === "PASTED_TEXT_CARD"
     && nativeAttachmentObservation
-    && effectivePastedTextCardIndicator
-    && findNativeComposerPastedTextCardIndicator(document, nativeAttachmentObservation) !== effectivePastedTextCardIndicator) {
-    clearPendingNativeTextSendReceipt();
-    return finishResult(options.diagnostics, { status: "BLOCKED", reason: "SEND_UNAVAILABLE" });
-  }
-  if (mutation.kind === "PASTED_TEXT_CARD"
-    && nativeAttachmentObservation
-    && effectivePastedTextCardIndicator
-    && !isNativeComposerPastedTextCardStable(
-      document,
-      nativeAttachmentObservation,
-      effectivePastedTextCardIndicator,
-    )) {
-    return finishResult(options.diagnostics, { status: "BLOCKED", reason: "ATTACHMENT_NOT_READY" });
+    && effectivePastedTextCardIndicator) {
+    const currentCard = findNativeComposerPastedTextCardIndicator(document, nativeAttachmentObservation);
+    if (!currentCard
+      || !isNativeComposerPastedTextCardCurrent(document, nativeAttachmentObservation, currentCard)
+      || (currentCard !== effectivePastedTextCardIndicator
+        && (!expectedPastedTextCardIdentity
+          || nativePastedTextCardIdentity(currentCard) !== expectedPastedTextCardIdentity))) {
+      clearPendingNativeTextSendReceipt();
+      return finishResult(options.diagnostics, { status: "BLOCKED", reason: "SEND_UNAVAILABLE" });
+    }
+    effectivePastedTextCardIndicator = currentCard;
+    if (pendingNativeTextSendReceipt?.nativeAttachmentObservation === nativeAttachmentObservation) {
+      pendingNativeTextSendReceipt = { ...pendingNativeTextSendReceipt, indicator: currentCard };
+    }
   }
   if (pastedTextCard
     && !isComposerActivationCurrent(document, binding)) {
@@ -766,7 +793,9 @@ async function finishNativeMutation(
     && !isComposerImageAccepted(document, attachmentReceipt)) {
     return finishResult(options.diagnostics, { status: "BLOCKED", reason: "ATTACHMENT_NOT_READY" });
   }
-  if (!sendTarget || !isComposerActivationCurrent(document, binding) || !submitNativeComposerTarget(document, sendTarget)) {
+  if (!sendTarget
+    || !isComposerActivationCurrent(document, binding)
+    || !submitNativeComposerTarget(document, sendTarget, sendTargetOptions)) {
     return finishResult(options.diagnostics, { status: "BLOCKED", reason: "SEND_UNAVAILABLE" });
   }
   clearPendingNativeTextSendReceipt();

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "PlanLoop Extension",
-  "version": "1.1.16",
+  "version": "1.1.17",
   "minimum_chrome_version": "141",
   "description": "改善 ChatGPT 長對話效能，提供安全折疊、快速處理按鈕、收藏回覆與分頁對話導航 Side Panel。",
   "icons": {
