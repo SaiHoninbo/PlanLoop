@@ -1,0 +1,415 @@
+import { describe, expect, it } from "vitest";
+import type { PrismaClient } from "@prisma/client";
+import { engineeringIntentDigest, parseEngineeringIntent } from "@planloop/shared-contracts";
+import {
+  bindEngineeringExecutionJobToAdmission,
+  claimPendingEngineeringExecutionJob,
+  createEngineeringExecutionJobForLinkedIntent,
+  persistEngineeringExecutionTerminalResult,
+} from "../src/engineeringExecutionJobService.js";
+
+const organizationId = "11111111-1111-4111-8111-111111111111";
+const workspaceId = "22222222-2222-4222-8222-222222222222";
+const intentId = "intent-1";
+const intentRevisionId = "intent-revision-1";
+const goalId = "33333333-3333-4333-8333-333333333333";
+const goalVersionId = "44444444-4444-4444-8444-444444444444";
+const repositoryBindingId = "55555555-5555-4555-8555-555555555555";
+const repositoryId = "66666666-6666-4666-8666-666666666666";
+const deviceId = "77777777-7777-4777-8777-777777777777";
+const executionRunId = "88888888-8888-4888-8888-888888888888";
+const writerLeaseId = "writer-lease-1";
+const requestedPaths = ["src/Feature.swift", "tests/Feature.test.ts"];
+const head = "a".repeat(40);
+const observationDigest = "b".repeat(64);
+const changedPathsDigest = "c".repeat(64);
+const terminalProofDigest = "d".repeat(64);
+
+describe("EngineeringExecutionJob persistence", () => {
+  it("requires explicit bounded requested paths before Workify creates an execution Job", async () => {
+    await expect(createEngineeringExecutionJobForLinkedIntent({}, {
+      organizationId,
+      workspaceId,
+      intentId,
+      intentRevisionId,
+      requestedPaths: [],
+      goalId,
+    })).rejects.toMatchObject({ code: "EXECUTION_JOB_REQUESTED_PATHS_REQUIRED" });
+  });
+
+  it("creates one PENDING job only for an unambiguous active device binding", async () => {
+    let created: Record<string, unknown> | undefined;
+    const session = {
+      id: "99999999-9999-4999-8999-999999999999",
+      deviceId,
+      repositoryId,
+      authorityRevision: 3,
+      currentGoalRepoBindingId: repositoryBindingId,
+    };
+    const binding = {
+      id: repositoryBindingId,
+      organizationId,
+      workspaceId,
+      sessionId: session.id,
+      goalId,
+      goalVersionId,
+      repositoryId,
+      authorityRevision: 3,
+    };
+    const tx = {
+      controlSession: { findMany: async () => [session] },
+      goalVersion: { findFirst: async () => ({ id: goalVersionId }) },
+      goalRepoBinding: { findUnique: async () => binding },
+      engineeringExecutionJob: {
+        findUnique: async () => null,
+        create: async ({ data }: { data: Record<string, unknown> }) => {
+          created = data;
+          return data;
+        },
+      },
+    };
+
+    const result = await createEngineeringExecutionJobForLinkedIntent(tx, {
+      organizationId,
+      workspaceId,
+      intentId,
+      intentRevisionId,
+      requestedPaths,
+      goalId,
+    });
+
+    expect(result).toMatchObject({
+      organizationId,
+      workspaceId,
+      intentId,
+      intentRevisionId,
+      goalId,
+      goalVersionId,
+      repositoryBindingId,
+      repositoryId,
+      targetDeviceId: deviceId,
+      status: "PENDING",
+    });
+    expect(result).toHaveProperty("executionRunId", null);
+    expect(created).toBe(result);
+  });
+
+  it("returns the immutable intent revision requested paths on the exact Desktop claim", async () => {
+    const payload = parseEngineeringIntent({
+      kind: "planloop.engineering-intent",
+      version: 1,
+      intentId,
+      state: "INTENT_READY",
+      originalHumanIntentReference: "human-request-1",
+      problem: "A bounded execution request is ready.",
+      desiredOutcome: "Run this job on its bound repository.",
+      currentReality: "The work is pending Cloud dispatch.",
+      targetCapability: "A device-addressable local run.",
+      engineeringDelta: "Modify the named files only.",
+      requestedPaths: ["tests/Feature.test.ts", "src/Feature.ts"],
+      nonGoals: [],
+      acceptance: [{
+        criterionId: "criterion-1",
+        description: "The requested path set remains exact.",
+        required: true,
+        verification: {
+          verifierId: "planloop.verifier",
+          verifierVersion: "1",
+          verifierPolicyVersion: "1",
+          typedParameters: { mode: "bounded" },
+          expectedResult: { outcome: "PASS" },
+          freeFormCommand: false,
+        },
+      }],
+      assumptions: [],
+      unresolvedMaterialDecisions: [],
+      engineeringQuestions: [],
+      revisionIdentity: { revisionId: intentRevisionId, revisionNumber: 1, reason: "HUMAN_REQUIREMENT_CHANGED" },
+    });
+    const job: Record<string, unknown> = {
+      id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      organizationId,
+      workspaceId,
+      intentId,
+      intentRevisionId,
+      goalId,
+      goalVersionId,
+      repositoryBindingId,
+      repositoryId,
+      targetDeviceId: deviceId,
+      executionRunId: null,
+      status: "PENDING",
+      createdAt: new Date("2026-09-30T00:00:00.000Z"),
+      claimedAt: null,
+      intentRevision: {
+        id: intentRevisionId,
+        intentId,
+        payload,
+        payloadDigest: engineeringIntentDigest(payload),
+      },
+    };
+    let updated = false;
+    const result = await claimPendingEngineeringExecutionJob({
+      prisma: {
+        $transaction: async (callback: (tx: any) => unknown) => callback({
+          controlSession: { findUnique: async () => ({
+            id: "99999999-9999-4999-8999-999999999999",
+            organizationId,
+            workspaceId,
+            deviceId,
+            repositoryId,
+            authorityRevision: 3,
+            projectRef: intentId,
+            currentGoalRepoBindingId: repositoryBindingId,
+            status: "ACTIVE",
+          }) },
+          goalRepoBinding: { findUnique: async () => ({
+            id: repositoryBindingId,
+            organizationId,
+            workspaceId,
+            sessionId: "99999999-9999-4999-8999-999999999999",
+            goalId,
+            goalVersionId,
+            repositoryId,
+            authorityRevision: 3,
+          }) },
+          $queryRaw: async () => [],
+          engineeringExecutionJob: {
+            findFirst: async () => job,
+            updateMany: async () => { updated = true; job.status = "CLAIMED"; job.claimedAt = new Date("2026-09-30T00:00:01.000Z"); return { count: 1 }; },
+          },
+        }),
+      } as unknown as PrismaClient,
+      organizationId,
+      workspaceId,
+      sessionId: "99999999-9999-4999-8999-999999999999",
+      deviceId,
+    });
+
+    expect(updated).toBe(true);
+    expect(result).toMatchObject({
+      id: job.id,
+      intentRevisionId,
+      status: "CLAIMED",
+      requestedPaths: ["src/Feature.ts", "tests/Feature.test.ts"],
+    });
+  });
+
+  it("does not claim a job through a repository binding owned by another session", async () => {
+    let jobLookupCount = 0;
+    const sessionId = "99999999-9999-4999-8999-999999999999";
+    const result = await claimPendingEngineeringExecutionJob({
+      prisma: {
+        $transaction: async (callback: (tx: any) => unknown) => callback({
+          controlSession: { findUnique: async () => ({
+            id: sessionId,
+            organizationId,
+            workspaceId,
+            deviceId,
+            projectRef: intentId,
+            currentGoalRepoBindingId: repositoryBindingId,
+            repositoryId,
+            authorityRevision: 3,
+            status: "ACTIVE",
+          }) },
+          goalRepoBinding: { findUnique: async () => ({
+            id: repositoryBindingId,
+            organizationId,
+            workspaceId,
+            sessionId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+            goalId,
+            goalVersionId,
+            repositoryId,
+            authorityRevision: 3,
+          }) },
+          $queryRaw: async () => [],
+          engineeringExecutionJob: {
+            findFirst: async () => { jobLookupCount += 1; return null; },
+          },
+        }),
+      } as unknown as PrismaClient,
+      organizationId,
+      workspaceId,
+      sessionId,
+      deviceId,
+    });
+
+    expect(result).toBeNull();
+    expect(jobLookupCount).toBe(0);
+  });
+
+  it("does not report Workify success when there is no unique active device target", async () => {
+    const tx = {
+      controlSession: { findMany: async () => [] },
+      goalVersion: { findFirst: async () => ({ id: goalVersionId }) },
+      goalRepoBinding: { findUnique: async () => null },
+      engineeringExecutionJob: {
+        findUnique: async () => null,
+        create: async () => { throw new Error("unexpected job creation"); },
+      },
+    };
+    await expect(createEngineeringExecutionJobForLinkedIntent(tx, {
+      organizationId,
+      workspaceId,
+      intentId,
+      intentRevisionId,
+      requestedPaths,
+      goalId,
+    })).rejects.toMatchObject({ code: "EXECUTION_JOB_TARGET_AMBIGUOUS" });
+  });
+
+  it("binds the first Run and observation to a claimed job exactly once", async () => {
+    let currentJob: Record<string, unknown> = {
+      id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      organizationId,
+      workspaceId,
+      intentId,
+      intentRevisionId,
+      goalId,
+      repositoryBindingId,
+      targetDeviceId: deviceId,
+      status: "CLAIMED",
+      executionRunId: null,
+    };
+    let updated: Record<string, unknown> | undefined;
+    const tx = {
+      $queryRaw: async () => [],
+      engineeringExecutionJob: {
+        findUnique: async () => currentJob,
+        updateMany: async ({ data }: { data: Record<string, unknown> }) => {
+          updated = data;
+          currentJob = { ...currentJob, ...data };
+          return { count: 1 };
+        },
+      },
+    };
+    const now = new Date("2026-09-30T00:00:00.000Z");
+    const binding = {
+      organizationId,
+      workspaceId,
+      intentId,
+      goalId,
+      repositoryBindingId,
+      deviceId,
+      requestId: "observation-1",
+      requestDigest: observationDigest,
+      head,
+      branch: "main",
+      executionRunId,
+      writerLeaseId,
+      now,
+    };
+
+    await expect(bindEngineeringExecutionJobToAdmission(tx, binding)).resolves.toBe(currentJob.id);
+    expect(updated).toMatchObject({
+      executionRunId,
+      status: "RUNNING",
+      repositoryObservationId: "observation-1",
+      repositoryObservationDigest: observationDigest,
+      repositoryObservationHead: head,
+      repositoryObservationBranch: "main",
+      writerLeaseId,
+      startedAt: now,
+    });
+
+    await expect(bindEngineeringExecutionJobToAdmission(tx, { ...binding, executionRunId: "99999999-9999-4999-8999-999999999999" }))
+      .rejects.toMatchObject({ code: "EXECUTION_JOB_RUN_REBIND_REJECTED" });
+  });
+
+  it("persists terminal status only when the same released lease proof carries that status", async () => {
+    const startedAt = new Date("2026-09-30T00:00:00.000Z");
+    const terminalAt = "2026-09-30T00:01:00.000Z";
+    const testSummary = "Observed 1 test command completion(s): 1 exit 0, 0 non-zero or failed, 0 without an exit code.";
+    const buildSummary = "Observed 1 build command completion(s): 1 exit 0, 0 non-zero or failed, 0 without an exit code.";
+    const job = {
+      id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      organizationId,
+      workspaceId,
+      targetDeviceId: deviceId,
+      repositoryId,
+      repositoryBindingId,
+      executionRunId,
+      writerLeaseId,
+      status: "RUNNING",
+      startedAt,
+      terminalResult: null,
+    };
+    const event = {
+      action: "WRITER_LEASE_RELEASED",
+      lease: { leaseId: writerLeaseId, executionRunId },
+      terminal: {
+        terminalProofDigest,
+        canonicalHead: head,
+        changedPathsDigest,
+        executionStatus: "completed",
+        testSummary,
+        buildSummary,
+        terminalAt,
+      },
+    };
+    let persisted: Record<string, unknown> | undefined;
+    const tx = {
+      $queryRaw: async () => [],
+      engineeringExecutionJob: {
+        findUnique: async () => job,
+        updateMany: async ({ data }: { data: Record<string, unknown> }) => {
+          persisted = data;
+          return { count: 1 };
+        },
+      },
+    };
+    const prisma = { $transaction: async (work: (value: unknown) => Promise<unknown>) => work(tx) } as unknown as PrismaClient;
+    const writerLeaseCustody = { listEvents: async () => [event] };
+    const input = {
+      prisma,
+      writerLeaseCustody,
+      now: new Date("2026-09-30T00:02:00.000Z"),
+      result: {
+        jobId: job.id,
+        organizationId,
+        workspaceId,
+        deviceId,
+        repositoryBindingId,
+        executionRunId,
+        writerLeaseId,
+        status: "COMPLETED" as const,
+        finalHead: head,
+        changedPathsDigest,
+        terminalProofDigest,
+        testSummary,
+        buildSummary,
+        failureReason: null,
+      },
+    };
+
+    await expect(persistEngineeringExecutionTerminalResult({
+      ...input,
+      writerLeaseCustody: { listEvents: async () => [{ ...event, terminal: { ...event.terminal, executionStatus: "failed" } }] },
+    })).rejects.toMatchObject({ code: "EXECUTION_JOB_TERMINAL_PROOF_UNPROVEN" });
+    await expect(persistEngineeringExecutionTerminalResult({
+      ...input,
+      result: { ...input.result, testSummary: "Observed a different test result." },
+    })).rejects.toMatchObject({ code: "EXECUTION_JOB_TERMINAL_PROOF_UNPROVEN" });
+
+    await expect(persistEngineeringExecutionTerminalResult(input)).resolves.toMatchObject({
+      id: job.id,
+      executionRunId,
+      status: "COMPLETED",
+      terminalResult: {
+        jobId: job.id,
+        executionRunId,
+        deviceId,
+        repositoryId,
+        repositoryBindingId,
+        status: "COMPLETED",
+        finalHead: head,
+        changedPathsDigest,
+        terminalProofDigest,
+        testSummary,
+        buildSummary,
+        terminalAt,
+      },
+    });
+    expect(persisted).toMatchObject({ status: "COMPLETED", terminalAt: new Date(terminalAt) });
+  });
+});

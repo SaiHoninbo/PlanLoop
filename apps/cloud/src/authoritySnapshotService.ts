@@ -32,13 +32,21 @@ export interface AuthoritySnapshotNonceInput {
   retentionExpiresAt: number;
 }
 
-export interface EngineeringWorkStatusObservationNonceInput {
+export interface RepositoryObservationNonceInput {
   deviceId: string;
   sessionId: string;
   requestId: string;
   nonce: string;
+  purpose: string;
   issuedAt: number;
   retentionExpiresAt: number;
+}
+
+export type EngineeringWorkStatusObservationNonceInput = Omit<RepositoryObservationNonceInput, "purpose">;
+
+export interface RepositoryObservationNonceStore {
+  /** Reuses the append-only deviceId+nonce ledger for purpose-bound observations. */
+  consumeRepositoryObservationNonce?(input: RepositoryObservationNonceInput): Promise<void>;
 }
 
 export interface AuthoritySnapshotState {
@@ -48,10 +56,10 @@ export interface AuthoritySnapshotState {
   authorityBindingValid: boolean;
 }
 
-export interface AuthoritySnapshotStore {
+export interface AuthoritySnapshotStore extends RepositoryObservationNonceStore {
   readDevice(deviceId: string): Promise<DeviceRecord | null>;
   consumeNonceAndReadAuthority(input: AuthoritySnapshotNonceInput): Promise<AuthoritySnapshotState>;
-  /** Reuses the existing append-only nonce ledger for read-only observations. */
+  /** Compatibility seam for existing Work Status V1 proofs. */
   consumeEngineeringWorkStatusObservationNonce?(input: EngineeringWorkStatusObservationNonceInput): Promise<void>;
 }
 
@@ -100,12 +108,23 @@ export class InMemoryAuthoritySnapshotStore implements AuthoritySnapshotStore {
     }
   }
 
-  async consumeEngineeringWorkStatusObservationNonce(input: EngineeringWorkStatusObservationNonceInput): Promise<void> {
+  async consumeRepositoryObservationNonce(input: RepositoryObservationNonceInput): Promise<void> {
     const nonceKey = `${input.deviceId}\u0000${input.nonce}`;
     if (this.consumedNonces.has(nonceKey)) {
-      throw new CloudDomainError("ENGINEERING_WORK_STATUS_PROOF_REPLAY", "engineering work status observation proof nonce was already consumed", 409);
+      throw new CloudDomainError("REPOSITORY_OBSERVATION_PROOF_REPLAY", "repository observation proof nonce was already consumed", 409);
     }
     this.consumedNonces.add(nonceKey);
+  }
+
+  async consumeEngineeringWorkStatusObservationNonce(input: EngineeringWorkStatusObservationNonceInput): Promise<void> {
+    try {
+      await this.consumeRepositoryObservationNonce({ ...input, purpose: "ENGINEERING_WORK_STATUS_OBSERVATION" });
+    } catch (error) {
+      if (error instanceof CloudDomainError && error.code === "REPOSITORY_OBSERVATION_PROOF_REPLAY") {
+        throw new CloudDomainError("ENGINEERING_WORK_STATUS_PROOF_REPLAY", "engineering work status observation proof nonce was already consumed", 409);
+      }
+      throw error;
+    }
   }
 }
 

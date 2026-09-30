@@ -124,6 +124,29 @@ export interface GoalClosureEvaluation {
   limitations: readonly string[];
 }
 
+export type GoalClaimCoverageState = "COMPLETE" | "PARTIAL" | "CONFLICTED" | "NOT_APPLICABLE";
+
+/** Derived read-only projection. `coverageNumerator/Denominator` count
+ * applicable required Goal claims only; proof obligations are reported as a
+ * separate dimension so unlike units are never combined into one ratio.
+ * `closureCoverageState` also accounts for critical claims and every declared
+ * proof obligation, matching the closure evaluator's completeness boundary.
+ */
+export interface GoalClaimCoverageProjection {
+  coverageNumerator: number;
+  coverageDenominator: number;
+  coverageRatio: number | null;
+  coverageState: GoalClaimCoverageState;
+  unresolvedRequiredClaimIds: readonly string[];
+  conflictedRequiredClaimIds: readonly string[];
+  requiredObligationCount: number;
+  satisfiedObligationCount: number;
+  obligationCoverageRatio: number | null;
+  unresolvedObligationIds: readonly string[];
+  conflictedCriticalClaimIds: readonly string[];
+  closureCoverageState: GoalClaimCoverageState;
+}
+
 function record(value: unknown, name: string): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`${name} must be an object`);
   return value as Record<string, unknown>;
@@ -282,8 +305,23 @@ function evidenceFresh(item: EvidenceItem, now: number): boolean {
   return item.freshnessExpiresAt === null || Date.parse(item.freshnessExpiresAt) > now;
 }
 
+function claimSupported(claimId: string, verifications: readonly Verification[], evidenceItems: readonly EvidenceItem[], now: number): boolean {
+  const verification = latestVerification(claimId, verifications);
+  const evidence = verification ? evidenceFor(verification, evidenceItems) : [];
+  return verification?.epistemicState === "SUPPORTED" && verification.fresh && evidence.length > 0 && evidence.every((item) => evidenceFresh(item, now));
+}
+
+function contradictedClaimIds(input: GoalClosureInput): Set<string> {
+  const edgeContradictions = new Set((input.claimEvidenceEdges ?? []).filter((edge) => edge.relation === "CONTRADICTS").map((edge) => edge.claimId));
+  for (const claim of input.claims) {
+    if (latestVerification(claim.id, input.verifications)?.epistemicState === "CONTRADICTED") edgeContradictions.add(claim.id);
+  }
+  return edgeContradictions;
+}
+
 function obligationSatisfied(obligation: GoalProofObligation, verification: Verification, evidence: readonly EvidenceItem[], now: number): boolean {
   if (obligation.claimId !== verification.claimId || verification.epistemicState !== "SUPPORTED") return false;
+  if (!verification.obligationIds.includes(obligation.obligationId)) return false;
   if (evidence.length === 0) return false;
   const allowedClasses = new Set(obligation.acceptableEvidenceClasses);
   if (allowedClasses.size > 0 && !evidence.some((item) => allowedClasses.has(item.evidenceClass))) return false;
@@ -308,24 +346,16 @@ export function evaluateGoalClosure(input: GoalClosureInput): GoalClosureEvaluat
   const applicable = input.claims.filter((claim) => claim.applicability === "APPLICABLE");
   const requiredClaims = applicable.filter((claim) => claim.required === true);
   const criticalClaims = applicable.filter((claim) => claim.criticality === "CRITICAL");
-  const edgeContradictions = new Set((input.claimEvidenceEdges ?? []).filter((edge) => edge.relation === "CONTRADICTS").map((edge) => edge.claimId));
-  const criticalContradictions = criticalClaims.filter((claim) => edgeContradictions.has(claim.id) || latestVerification(claim.id, input.verifications)?.epistemicState === "CONTRADICTED").map((claim) => claim.id);
-  const requiredContradictions = requiredClaims.filter((claim) => edgeContradictions.has(claim.id) || latestVerification(claim.id, input.verifications)?.epistemicState === "CONTRADICTED").map((claim) => claim.id);
+  const contradictions = contradictedClaimIds(input);
+  const criticalContradictions = criticalClaims.filter((claim) => contradictions.has(claim.id)).map((claim) => claim.id);
+  const requiredContradictions = requiredClaims.filter((claim) => contradictions.has(claim.id)).map((claim) => claim.id);
   const staleClaims = applicable.filter((claim) => {
     const verification = latestVerification(claim.id, input.verifications);
     if (!verification || verification.epistemicState !== "SUPPORTED") return false;
     return !verification.fresh || !evidenceFor(verification, input.evidenceItems).every((item) => evidenceFresh(item, now));
   }).map((claim) => claim.id);
-  const criticalClaimsSupported = criticalClaims.every((claim) => {
-    const verification = latestVerification(claim.id, input.verifications);
-    const evidence = verification ? evidenceFor(verification, input.evidenceItems) : [];
-    return verification?.epistemicState === "SUPPORTED" && verification.fresh && evidence.length > 0 && evidence.every((item) => evidenceFresh(item, now));
-  });
-  const requiredClaimsSupported = requiredClaims.every((claim) => {
-    const verification = latestVerification(claim.id, input.verifications);
-    const evidence = verification ? evidenceFor(verification, input.evidenceItems) : [];
-    return verification?.epistemicState === "SUPPORTED" && verification.fresh && evidence.length > 0 && evidence.every((item) => evidenceFresh(item, now));
-  });
+  const criticalClaimsSupported = criticalClaims.every((claim) => claimSupported(claim.id, input.verifications, input.evidenceItems, now));
+  const requiredClaimsSupported = requiredClaims.every((claim) => claimSupported(claim.id, input.verifications, input.evidenceItems, now));
   const unresolvedObligations = (input.proofObligations ?? []).filter((obligation) => {
     const verification = latestVerification(obligation.claimId, input.verifications);
     return !verification || !obligationSatisfied(obligation, verification, evidenceFor(verification, input.evidenceItems), now);
@@ -349,6 +379,58 @@ export function evaluateGoalClosure(input: GoalClosureInput): GoalClosureEvaluat
   }
   if (accepted) return { disposition: "CLOSED_PASS", accepted: true, criticalClaimsSupported, requiredClaimsSupported, criticalContradictions, unresolvedObligations, reasonCodes: [], limitations: [] };
   return { disposition: "CLOSED_NOT_ACHIEVED", accepted: false, criticalClaimsSupported, requiredClaimsSupported, criticalContradictions, unresolvedObligations, reasonCodes: reasons, limitations };
+}
+
+/** Project bounded Goal-claim coverage from the same source facts used by
+ * `evaluateGoalClosure`; this is observational and grants no closure authority.
+ */
+export function projectGoalClaimCoverage(input: GoalClosureInput): GoalClaimCoverageProjection {
+  const now = asMillis(input.now);
+  const applicableClaims = input.claims.filter((claim) => claim.applicability === "APPLICABLE");
+  const requiredClaims = applicableClaims.filter((claim) => claim.required === true);
+  const criticalClaims = applicableClaims.filter((claim) => claim.criticality === "CRITICAL");
+  const contradictions = contradictedClaimIds(input);
+  const conflictedRequiredClaimIds = requiredClaims.filter((claim) => contradictions.has(claim.id)).map((claim) => claim.id);
+  const conflictedCriticalClaimIds = criticalClaims.filter((claim) => contradictions.has(claim.id)).map((claim) => claim.id);
+  const unresolvedRequiredClaimIds = requiredClaims.filter((claim) => !claimSupported(claim.id, input.verifications, input.evidenceItems, now) || contradictions.has(claim.id)).map((claim) => claim.id);
+  const coverageNumerator = requiredClaims.length - unresolvedRequiredClaimIds.length;
+  const coverageDenominator = requiredClaims.length;
+  const obligations = input.proofObligations ?? [];
+  const obligationIds = obligations.map((obligation) => obligation.obligationId);
+  if (new Set(obligationIds).size !== obligationIds.length) throw new Error("INVALID_GOAL_CLAIM_COVERAGE: duplicate proof obligation id");
+  const unresolvedObligationIds = obligations.filter((obligation) => {
+    const verification = latestVerification(obligation.claimId, input.verifications);
+    return !verification || !obligationSatisfied(obligation, verification, evidenceFor(verification, input.evidenceItems), now);
+  }).map((obligation) => obligation.obligationId);
+  const requiredObligationCount = obligations.length;
+  const satisfiedObligationCount = requiredObligationCount - unresolvedObligationIds.length;
+  const criticalClaimsSupported = criticalClaims.every((claim) => claimSupported(claim.id, input.verifications, input.evidenceItems, now));
+  const coverageState: GoalClaimCoverageState = conflictedRequiredClaimIds.length > 0
+    ? "CONFLICTED"
+    : coverageDenominator === 0
+      ? "NOT_APPLICABLE"
+      : coverageNumerator === coverageDenominator ? "COMPLETE" : "PARTIAL";
+  const closureCoverageState: GoalClaimCoverageState = conflictedRequiredClaimIds.length > 0 || conflictedCriticalClaimIds.length > 0
+    ? "CONFLICTED"
+    : coverageDenominator === 0 && criticalClaims.length === 0 && requiredObligationCount === 0
+      ? "NOT_APPLICABLE"
+      : unresolvedRequiredClaimIds.length > 0 || !criticalClaimsSupported || unresolvedObligationIds.length > 0
+        ? "PARTIAL"
+        : "COMPLETE";
+  return {
+    coverageNumerator,
+    coverageDenominator,
+    coverageRatio: coverageDenominator === 0 ? null : coverageNumerator / coverageDenominator,
+    coverageState,
+    unresolvedRequiredClaimIds,
+    conflictedRequiredClaimIds,
+    requiredObligationCount,
+    satisfiedObligationCount,
+    obligationCoverageRatio: requiredObligationCount === 0 ? null : satisfiedObligationCount / requiredObligationCount,
+    unresolvedObligationIds,
+    conflictedCriticalClaimIds,
+    closureCoverageState,
+  };
 }
 
 export const evaluateClaimGraphClosure = evaluateGoalClosure;

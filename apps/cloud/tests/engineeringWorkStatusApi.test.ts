@@ -1,12 +1,20 @@
 import { createHash, createSecretKey, generateKeyPairSync, randomUUID, sign as signBytes } from "node:crypto";
+import fs from "node:fs/promises";
+import { statSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { SignJWT } from "jose";
 import { describe, expect, it } from "vitest";
-import { canonicalEngineeringWorkStatusObservationBytes, canonicalEngineeringWorkStatusObservationV2Bytes, canonicalGoalVersionBytes, engineeringIntentDigest, type GoalContractPayload, type EngineeringWorkStatusObservationV2ProofPayload } from "@planloop/shared-contracts";
+import { canonicalEngineeringWorkStatusObservationBytes, canonicalEngineeringWorkStatusObservationV2Bytes, canonicalExecutionAdmissionObservationV1Bytes, canonicalGoalVersionBytes, computeWriterLeaseDigest, engineeringIntentDigest, engineeringIntentToGoalContractPayloadV2, GOAL_CONTRACT_SCHEMA_VERSION_V2, type ExecutionAdmissionObservationV1ProofPayload, type GoalContractPayload, type EngineeringWorkStatusObservationV2ProofPayload } from "@planloop/shared-contracts";
 import { buildCloudApp } from "../src/app.js";
 import { InMemoryDeviceStore } from "../src/deviceService.js";
 import { InMemoryAuthoritySnapshotStore } from "../src/authoritySnapshotService.js";
 import { InMemoryProviderCandidateStore, type ProviderCandidate } from "../src/providerBinding.js";
-import { createEngineeringIntent } from "../src/engineeringIntentService.js";
+import { createEngineeringIntent, linkEngineeringIntentGoal } from "../src/engineeringIntentService.js";
+import { admitExecutionAndIssueWriterLease } from "../src/executionAdmissionService.js";
+import { canonicalizeExecutionPlanPayload, executionPlanDigest, executionScopeDigest } from "../src/executionScopeApprovalService.js";
+import { claimPendingEngineeringExecutionJob, persistEngineeringExecutionTerminalResult } from "../src/engineeringExecutionJobService.js";
+import { PrismaWriterLeaseCustodyStore, releaseWriterLease } from "../src/writerLeaseRecoveryService.js";
 import {
   InMemoryControlPlaneStore,
   bindRepository,
@@ -14,6 +22,11 @@ import {
   issueReadonlyCapability,
   setActiveGoal,
 } from "../src/controlPlaneService.js";
+import { HttpControlPlaneClient } from "../../../components/planloop-mcp/src/controlPlaneClient.js";
+import { createReadonlyApp } from "../../../components/planloop-mcp/src/index.js";
+import { parseConfig } from "../../../components/planloop-mcp/src/config.js";
+import { computeMappingFingerprint } from "../../../components/planloop-mcp/src/localRootApprovals.js";
+import { createPolicyContext } from "../../../components/planloop-mcp/src/policy.js";
 
 const organizationId = "11111111-1111-4111-8111-111111111111";
 const workspaceId = "22222222-2222-4222-8222-222222222222";
@@ -35,6 +48,16 @@ const provider: ProviderCandidate = {
   verificationKey: secret,
 };
 
+async function parseMcpResponse(response: Response): Promise<{ result?: Record<string, any>; error?: unknown }> {
+  const raw = await response.text();
+  try { return JSON.parse(raw) as { result?: Record<string, any>; error?: unknown }; }
+  catch {
+    const line = raw.split(/\r?\n/).filter(candidate => candidate.startsWith("data:")).at(-1);
+    if (!line) throw new Error(`MCP response did not contain JSON: ${raw}`);
+    return JSON.parse(line.slice(5).trim()) as { result?: Record<string, any>; error?: unknown };
+  }
+}
+
 async function token(): Promise<string> {
   return new SignJWT({ sub: actorUserId })
     .setProtectedHeader({ alg: "HS256" })
@@ -46,17 +69,108 @@ async function token(): Promise<string> {
 }
 
 function persistence() {
-  const state: any = { heads: new Map<string, any>(), revisions: new Map<string, any>(), decisions: new Map<string, any>(), audits: [] as any[], goals: new Map<string, any>() };
+  const state: any = {
+    heads: new Map<string, any>(),
+    revisions: new Map<string, any>(),
+    decisions: new Map<string, any>(),
+    audits: [] as any[],
+    goals: new Map<string, any>(),
+    goalVersions: new Map<string, any>(),
+    controlSessions: [] as any[],
+    goalRepoBindings: new Map<string, any>(),
+    executionJobs: new Map<string, any>(),
+    executionScopeApprovalVersions: new Map<string, any>(),
+    authoritySnapshotNonces: [] as any[],
+  };
+  const findExecutionJob = (where: Record<string, unknown>) => {
+    if (typeof where.id === "string") return [...state.executionJobs.values()].find((row: any) => row.id === where.id) ?? null;
+    if (typeof where.intentId === "string") return state.executionJobs.get(where.intentId) ?? null;
+    return null;
+  };
   const tx: any = {
+    $queryRaw: async () => [],
     organization: { findUnique: async () => ({ id: organizationId, active: true }) },
     workspace: { findUnique: async () => ({ id: workspaceId, organizationId, active: true }) },
+    membership: { findUnique: async ({ where }: any) => where.userId_workspaceId?.userId === actorUserId && where.userId_workspaceId?.workspaceId === workspaceId ? { userId: actorUserId, workspaceId, status: "ACTIVE", role: "workspace_owner" } : null },
     engineeringIntent: { findUnique: async ({ where }: any) => state.heads.get(where.id) ?? null, create: async ({ data }: any) => { state.heads.set(data.id, { ...data }); return data; }, update: async ({ where, data }: any) => Object.assign(state.heads.get(where.id), data) },
     engineeringIntentRevision: { findUnique: async ({ where }: any) => state.revisions.get(`${where.intentId_revisionNumber.intentId}:${where.intentId_revisionNumber.revisionNumber}`) ?? null, create: async ({ data }: any) => { state.revisions.set(`${data.intentId}:${data.revisionNumber}`, { ...data }); return data; } },
     engineeringProposalDecision: { findFirst: async ({ where }: any) => [...state.decisions.values()].find((row: any) => row.intentId === where.intentId && row.intentRevision === where.intentRevision) ?? null },
     goal: { findUnique: async ({ where }: any) => state.goals.get(where.id) ?? null },
-    auditEvent: { findUnique: async ({ where }: any) => state.audits.find((row: any) => row.id === where.id) ?? null },
+    goalVersion: {
+      findUnique: async ({ where }: any) => state.goalVersions.get(where.id) ?? null,
+      findFirst: async ({ where }: any) => [...state.goalVersions.values()].find((row: any) =>
+        row.goalId === where.goalId && row.organizationId === where.organizationId && row.workspaceId === where.workspaceId && row.status === where.status,
+      ) ?? null,
+    },
+    controlSession: {
+      findUnique: async ({ where }: any) => state.controlSessions.find((row: any) => row.id === where.id) ?? null,
+      findMany: async ({ where }: any) => state.controlSessions.filter((row: any) =>
+        row.organizationId === where.organizationId && row.workspaceId === where.workspaceId && row.projectRef === where.projectRef
+          && row.status === where.status && row.currentGoalRepoBindingId !== null,
+      ),
+    },
+    goalRepoBinding: { findUnique: async ({ where }: any) => state.goalRepoBindings.get(where.id) ?? null },
+    device: { findUnique: async ({ where }: any) => state.devices?.get(where.id) ?? null },
+    executionScopeApprovalVersion: {
+      findUnique: async ({ where }: any) => state.executionScopeApprovalVersions.get(where.id) ?? null,
+      findFirst: async ({ where }: any) => [...state.executionScopeApprovalVersions.values()].find((row: any) =>
+        row.repositoryBindingId === where.repositoryBindingId && row.status === where.status,
+      ) ?? null,
+    },
+    authoritySnapshotNonce: {
+      create: async ({ data }: any) => { state.authoritySnapshotNonces.push(data); return data; },
+    },
+    engineeringExecutionJob: {
+      findUnique: async ({ where }: any) => findExecutionJob(where),
+      findFirst: async ({ where }: any) => {
+        const row = [...state.executionJobs.values()].find((job: any) => job.organizationId === where.organizationId
+          && job.workspaceId === where.workspaceId && job.intentId === where.intentId && job.targetDeviceId === where.targetDeviceId
+          && job.repositoryBindingId === where.repositoryBindingId && (where.status?.in?.includes(job.status) ?? job.status === where.status));
+        if (!row) return null;
+        const revision = state.revisions.get(`${row.intentId}:1`);
+        return { ...row, intentRevision: revision ? { id: revision.id, intentId: revision.intentId, payload: revision.payload, payloadDigest: revision.payloadDigest } : null };
+      },
+      create: async ({ data }: any) => {
+        const row = { ...data, createdAt: new Date(), claimedAt: null, startedAt: null, terminalAt: null, terminalResult: null, updatedAt: new Date() };
+        state.executionJobs.set(row.intentId, row);
+        return row;
+      },
+      updateMany: async ({ where, data }: any) => {
+        const row = findExecutionJob(where);
+        if (!row) return { count: 0 };
+        for (const [key, expected] of Object.entries(where)) {
+          if (key === "status" && typeof expected === "object" && expected !== null && "in" in expected) {
+            if (!(expected as any).in.includes(row.status)) return { count: 0 };
+          } else if (row[key] !== expected) return { count: 0 };
+        }
+        Object.assign(row, data);
+        return { count: 1 };
+      },
+    },
+    auditEvent: {
+      findUnique: async ({ where }: any) => state.audits.find((row: any) => row.id === where.id) ?? null,
+      findMany: async ({ where = {}, take }: any) => {
+        let rows = [...state.audits];
+        if (where.organizationId) rows = rows.filter(row => row.organizationId === where.organizationId);
+        if (where.resourceType) rows = rows.filter(row => row.resourceType === where.resourceType);
+        if (where.resourceId) rows = rows.filter(row => row.resourceId === where.resourceId);
+        if (typeof where.action === "string") rows = rows.filter(row => row.action === where.action);
+        if (where.action?.in) rows = rows.filter(row => where.action.in.includes(row.action));
+        if (where.metadata?.path) {
+          const key = where.metadata.path.join(".");
+          rows = rows.filter(row => key.split(".").reduce((value: any, part: string) => value?.[part], row.metadata) === where.metadata.equals);
+        }
+        return rows.slice(0, take ?? rows.length);
+      },
+      create: async ({ data }: any) => {
+        const row = { id: randomUUID(), ...data, createdAt: new Date(data.metadata?.occurredAt ?? Date.now()) };
+        state.audits.push(row);
+        return row;
+      },
+    },
   };
-  return { state, $transaction: async (callback: (value: any) => unknown) => callback(tx) } as any;
+  state.devices = new Map<string, any>();
+  return { ...tx, state, $transaction: async (callback: (value: any) => unknown) => callback(tx) } as any;
 }
 
 function draftPayload() {
@@ -144,6 +258,512 @@ function observationProofV2(input: Omit<EngineeringWorkStatusObservationV2ProofP
 }
 
 describe("Engineering Work Status read-only API", () => {
+  it("reads Cloud-authoritative work status through one bound MCP HTTP identity", async () => {
+    const persistenceStore = persistence();
+    const payload = {
+      ...draftPayload(),
+      state: "INTENT_READY" as const,
+      requestedPaths: ["src/fixture.ts"],
+      nonGoals: ["new execution runtime"],
+      acceptance: [{
+        criterionId: "criterion-work-status-e2e",
+        description: "The terminal result reads back through the same Cloud-authoritative identity.",
+        required: true,
+        verification: {
+          verifierId: "planloop.verifier",
+          verifierVersion: "1",
+          verifierPolicyVersion: "1",
+          typedParameters: { mode: "bounded" },
+          expectedResult: { outcome: "PASS" },
+          freeFormCommand: false as const,
+        },
+      }],
+    };
+    await createEngineeringIntent(persistenceStore, actorUserId, {
+      organizationId,
+      workspaceId,
+      payload,
+      payloadDigest: engineeringIntentDigest(payload as any),
+    });
+
+    const membershipId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const repositoryId = "99999999-9999-4999-8999-999999999999";
+    const endpointIdentity = "endpoint_identity_work_status_mcp_e2e";
+    const remoteIdentity = "https://example.invalid/planloop.git";
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-work-status-mcp-"));
+    const repositoryRoot = path.join(tempDir, "planloop");
+    await fs.mkdir(repositoryRoot);
+    await fs.writeFile(path.join(repositoryRoot, "IDENTITY.txt"), "planloop-work-status-mcp\n", "utf8");
+    const canonicalRoot = await fs.realpath(repositoryRoot);
+    const canonicalRepoPathHash = createHash("sha256").update(canonicalRoot).digest("hex");
+    const rootStats = statSync(canonicalRoot, { bigint: true });
+    const locationObservedAt = new Date();
+    const mapping = {
+      deviceId,
+      workspaceId,
+      logicalRepoId: repositoryId,
+      alias: "planloop",
+      absolutePath: canonicalRoot,
+      status: "ACTIVE" as const,
+      updatedAt: "2026-09-01T00:00:00.000Z",
+      canonicalRepoPathHash,
+      locationRevision: 1,
+      registryRevision: 1,
+      filesystemDeviceId: rootStats.dev.toString(),
+      filesystemInode: rootStats.ino.toString(),
+    };
+    const mappingsFile = path.join(tempDir, "device-repo-mappings.json");
+    const approvalsFile = path.join(tempDir, "local-root-approvals.json");
+    await fs.writeFile(mappingsFile, `${JSON.stringify({ schemaVersion: 1, mappings: [mapping] })}\n`, "utf8");
+    await fs.writeFile(approvalsFile, `${JSON.stringify({ schemaVersion: 1, approvals: [{
+      deviceId: mapping.deviceId,
+      workspaceId: mapping.workspaceId,
+      logicalRepoId: mapping.logicalRepoId,
+      alias: mapping.alias,
+      mappingFingerprint: computeMappingFingerprint(mapping),
+      mappingUpdatedAt: mapping.updatedAt,
+      approvedAt: "2026-09-01T00:00:01.000Z",
+      approvalSource: "DEVICE_LOCAL_STARTUP_DECLARATION",
+      approvalStatus: "APPROVED",
+    }] })}\n`, "utf8");
+
+    const accessSecret = createSecretKey(Buffer.from("planloop-work-status-mcp-e2e-secret-32"));
+    const accessProvider: ProviderCandidate = {
+      id: "provider-engineering-work-status-cloudflare",
+      organizationId,
+      normalizedIssuer: "https://team.cloudflareaccess.com",
+      canonicalAudience: "planloop-work-status-mcp-e2e",
+      resolutionMode: "ISSUER_AUDIENCE_UNIQUE",
+      tenantClaimName: null,
+      canonicalTenantClaimValue: null,
+      jwksUri: "https://team.cloudflareaccess.com/.well-known/jwks.json",
+      allowedAlgorithms: ["HS256"],
+      enabled: true,
+      verificationKey: accessSecret,
+    };
+    const assertion = await new SignJWT({ sub: actorUserId, type: "app" })
+      .setProtectedHeader({ alg: "HS256" })
+      .setIssuer(accessProvider.normalizedIssuer)
+      .setAudience(accessProvider.canonicalAudience)
+      .setIssuedAt()
+      .setExpirationTime("10m")
+      .sign(accessSecret);
+
+    const { privateKey: admissionPrivateKey, publicKey: admissionPublicKey } = generateKeyPairSync("ed25519");
+    const admissionPublicKeyPem = admissionPublicKey.export({ type: "spki", format: "pem" }).toString();
+    const devices = new InMemoryDeviceStore();
+    await devices.saveDevice({ id: deviceId, organizationId, workspaceId, membershipId, publicKeyPem: admissionPublicKeyPem, status: "ACTIVE", lastHeartbeatAt: null });
+    persistenceStore.state.devices.set(deviceId, {
+      id: deviceId,
+      organizationId,
+      workspaceId,
+      membershipId,
+      publicKeyPem: admissionPublicKeyPem,
+      status: "ACTIVE",
+      lastHeartbeatAt: null,
+      desktopLeaseExpiresAt: null,
+      revokedAt: null,
+      revokedByUserId: null,
+    });
+    await devices.registerEndpointAtomically({ deviceId, organizationId, workspaceId, endpointIdentity });
+
+    const controlPlane = new InMemoryControlPlaneStore();
+    controlPlane.addMembership(membershipId);
+    controlPlane.addRepository({
+      id: repositoryId,
+      organizationId,
+      workspaceId,
+      logicalKey: "planloop",
+      displayName: "PlanLoop",
+      normalizedRemoteIdentity: remoteIdentity,
+      status: "ACTIVE",
+    });
+    controlPlane.addMembershipRepositoryAssignment(membershipId, repositoryId);
+    controlPlane.addDeviceRepositoryDeclaration(membershipId, repositoryId, workspaceId, deviceId, {
+      canonicalAlias: "planloop",
+      canonicalRepoPathHash,
+      locationRevision: 1,
+      registryRevision: 1,
+    });
+    const human = {
+      subject: actorUserId,
+      normalizedIssuer: accessProvider.normalizedIssuer,
+      organizationId,
+      membershipId,
+      membershipActive: true,
+      providerBindingId: accessProvider.id,
+      tenantClaimValue: null,
+      claims: {},
+    };
+    const session = await createControlSession(
+      human,
+      { workspaceId, deviceId, membershipId, projectRef: "intent-work-status-1" },
+      controlPlane,
+      devices,
+    );
+    await bindRepository(session.id, repositoryId, controlPlane);
+    await setActiveGoal(session.id, "intent-work-status-1", controlPlane);
+
+    const goalId = "66666666-6666-4666-8666-666666666666";
+    const goalVersionId = "77777777-7777-4777-8777-777777777777";
+    const repositoryBindingId = "88888888-8888-4888-8888-888888888888";
+    const activeSession = await controlPlane.getSession(session.id);
+    expect(activeSession).toMatchObject({ workspaceId, deviceId, repositoryId, activeGoalRef: "intent-work-status-1", projectRef: "intent-work-status-1" });
+    const goalContract = engineeringIntentToGoalContractPayloadV2(payload as any);
+    const goalVersion = {
+      id: goalVersionId,
+      goalId,
+      organizationId,
+      workspaceId,
+      status: "ACTIVE",
+      version: 1,
+      contractPayload: goalContract,
+      contractDigest: createHash("sha256").update(canonicalGoalVersionBytes(goalContract, GOAL_CONTRACT_SCHEMA_VERSION_V2)).digest("hex"),
+      contractSchemaVersion: GOAL_CONTRACT_SCHEMA_VERSION_V2,
+    };
+    persistenceStore.state.goals.set(goalId, { id: goalId, organizationId, workspaceId, status: "ACTIVE" });
+    persistenceStore.state.goalVersions.set(goalVersionId, goalVersion);
+    const repositoryBinding = {
+      id: repositoryBindingId,
+      organizationId,
+      workspaceId,
+      sessionId: session.id,
+      repositoryId,
+      goalId,
+      goalVersionId,
+      goalVersion: 1,
+      branch: "main",
+      authorityRevision: activeSession!.authorityRevision,
+    };
+    persistenceStore.state.goalRepoBindings.set(repositoryBindingId, repositoryBinding);
+    persistenceStore.state.controlSessions.push({
+      ...activeSession,
+      currentGoalRepoBindingId: repositoryBindingId,
+      currentGoalRepoBindingOrganizationId: organizationId,
+      currentGoalRepoBindingWorkspaceId: workspaceId,
+    });
+
+    const linked = await linkEngineeringIntentGoal(persistenceStore, actorUserId, {
+      intentId: payload.intentId,
+      organizationId,
+      workspaceId,
+      expectedCurrentRevision: 1,
+      goalId,
+    });
+    expect(linked.goal).toMatchObject({ linkedGoalId: goalId, relationship: "LINKED_FROM_INTENT_REVISION" });
+    const pendingJob = persistenceStore.state.executionJobs.get(payload.intentId);
+    expect(pendingJob).toMatchObject({
+      organizationId,
+      workspaceId,
+      intentId: payload.intentId,
+      goalId,
+      repositoryBindingId,
+      repositoryId,
+      targetDeviceId: deviceId,
+      executionRunId: null,
+      status: "PENDING",
+    });
+
+    const claimed = await claimPendingEngineeringExecutionJob({
+      prisma: persistenceStore,
+      organizationId,
+      workspaceId,
+      sessionId: session.id,
+      deviceId,
+    });
+    expect(claimed).toMatchObject({ id: pendingJob.id, status: "CLAIMED", executionRunId: null, targetDeviceId: deviceId });
+
+    const canonicalPlan = canonicalizeExecutionPlanPayload({ executionClass: "WRITER", deliverable: "one controlled work-status terminal result" });
+    const planVersionId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const planDigest = executionPlanDigest(canonicalPlan.bytes);
+    const allowedRelativePaths = ["src/fixture.ts"];
+    const scopeVersion = {
+      id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+      organizationId,
+      workspaceId,
+      goalId,
+      goalVersionId,
+      repositoryBindingId,
+      planVersionId,
+      planPayload: canonicalPlan.payload,
+      planDigest,
+      scopeVersion: 1,
+      allowedRelativePaths,
+      scopeDigest: executionScopeDigest({ organizationId, workspaceId, goalId, goalVersionId, repositoryBindingId, planVersionId, planDigest, scopeVersion: 1, allowedRelativePaths }),
+      status: "ACTIVE",
+      approvedByUserId: actorUserId,
+    };
+    persistenceStore.state.executionScopeApprovalVersions.set(scopeVersion.id, scopeVersion);
+
+    const observationRequestId = "repo-observation-work-status-1";
+    const repositoryHead = "a".repeat(40);
+    const repositoryStatusDigest = "b".repeat(64);
+    const issuedAtMs = Date.now();
+    const admissionFacts: ExecutionAdmissionObservationV1ProofPayload = {
+      organizationId,
+      workspaceId,
+      sessionId: session.id,
+      deviceId,
+      intentId: payload.intentId,
+      repositoryId,
+      goalId,
+      goalVersionId,
+      repositoryBindingId,
+      branch: "main",
+      head: repositoryHead,
+      statusDigest: repositoryStatusDigest,
+      worktreeIdentity: { pathDigest: canonicalRepoPathHash, device: rootStats.dev.toString(), inode: rootStats.ino.toString(), locationRevision: 1 },
+      requestId: observationRequestId,
+      nonce: "repo-observation-nonce-1",
+      issuedAt: new Date(issuedAtMs).toISOString(),
+    };
+    const admissionRequest = {
+      requestVersion: 1,
+      purpose: "EXECUTION_ADMISSION" as const,
+      facts: admissionFacts,
+      signature: signBytes(null, Buffer.from(canonicalExecutionAdmissionObservationV1Bytes(admissionFacts)), admissionPrivateKey).toString("base64url"),
+    };
+    const writerLeaseCustody = new PrismaWriterLeaseCustodyStore(persistenceStore);
+    const admission = await admitExecutionAndIssueWriterLease({
+      prisma: persistenceStore,
+      writerLeaseCustody,
+      organizationId,
+      actorUserId,
+      request: admissionRequest,
+      now: issuedAtMs,
+    });
+    expect(admission).toMatchObject({ executionJobId: pendingJob.id, reused: false, writerLease: { repositoryBindingId, executionRunId: expect.any(String), expectedHead: repositoryHead, allowedRelativePaths } });
+    const runningJob = persistenceStore.state.executionJobs.get(payload.intentId);
+    expect(runningJob).toMatchObject({
+      id: pendingJob.id,
+      status: "RUNNING",
+      executionRunId: admission.executionRunId,
+      targetDeviceId: deviceId,
+      repositoryId,
+      repositoryBindingId,
+      repositoryObservationId: observationRequestId,
+      repositoryObservationDigest: expect.stringMatching(/^[a-f0-9]{64}$/u),
+      repositoryObservationHead: repositoryHead,
+      repositoryObservationBranch: "main",
+      writerLeaseId: admission.writerLease.leaseId,
+    });
+
+    const changedPaths = ["src/fixture.ts"];
+    const changedPathsDigest = createHash("sha256").update(JSON.stringify(changedPaths)).digest("hex");
+    const testSummary = "Controlled verifier: 1 passed, 0 failed.";
+    const buildSummary = "Controlled fixture build: passed.";
+    const terminalProofDigest = createHash("sha256").update(JSON.stringify({
+      jobId: pendingJob.id,
+      executionRunId: admission.executionRunId,
+      deviceId,
+      repositoryBindingId,
+      head: repositoryHead,
+      changedPaths,
+      testSummary,
+      buildSummary,
+    })).digest("hex");
+    const terminalAt = new Date(issuedAtMs + 1_000).toISOString();
+    const released = await releaseWriterLease(writerLeaseCustody, {
+      organizationId,
+      workspaceId,
+      repositoryBindingId,
+      leaseId: admission.writerLease.leaseId,
+      expectedEpoch: admission.writerLease.epoch,
+      expectedFencingToken: admission.writerLease.fencingToken,
+      expectedLeaseDigest: computeWriterLeaseDigest(admission.writerLease),
+      terminalProofDigest,
+      canonicalHead: repositoryHead,
+      changedPathsDigest,
+      terminalAt,
+      occurredAt: terminalAt,
+      executionStatus: "completed",
+      testSummary,
+      buildSummary,
+      now: Date.parse(terminalAt),
+    });
+    expect(released).toMatchObject({ writerAuthority: "RELEASED", lease: { leaseId: admission.writerLease.leaseId, executionRunId: admission.executionRunId } });
+    const persistedResult = await persistEngineeringExecutionTerminalResult({
+      prisma: persistenceStore,
+      writerLeaseCustody,
+      now: new Date(terminalAt),
+      result: {
+        jobId: pendingJob.id,
+        organizationId,
+        workspaceId,
+        deviceId,
+        repositoryBindingId,
+        executionRunId: admission.executionRunId,
+        writerLeaseId: admission.writerLease.leaseId,
+        status: "COMPLETED",
+        finalHead: repositoryHead,
+        changedPaths,
+        changedPathsDigest,
+        terminalProofDigest,
+        testSummary,
+        buildSummary,
+        failureReason: null,
+      },
+    });
+    expect(persistedResult).toMatchObject({ id: pendingJob.id, executionRunId: admission.executionRunId, status: "COMPLETED" });
+
+    const repoLocalAuthorityPrisma = {
+      $transaction: async (callback: (tx: any) => unknown) => callback({
+        device: {
+          findUnique: async () => ({
+            id: deviceId,
+            organizationId,
+            workspaceId,
+            membershipId,
+            status: "ACTIVE",
+            desktopLeaseExpiresAt: new Date(Date.now() + 300_000),
+            workspace: { active: true, registryRevision: 1, organization: { active: true } },
+          }),
+        },
+        membership: { findUnique: async () => ({ id: membershipId, status: "ACTIVE" }) },
+        deviceRepositoryLocation: {
+          findMany: async () => [{
+            id: "device-repository-location-1",
+            workspaceId,
+            membershipId,
+            deviceId,
+            repositoryId,
+            canonicalRepoPathHash,
+            locationRevision: 1,
+            observedAt: locationObservedAt,
+            repository: {
+              normalizedRemoteIdentity: remoteIdentity,
+              defaultBranch: "main",
+              displayName: "PlanLoop",
+              repositoryAliases: [{ kind: "CANONICAL", alias: "planloop", normalizedAlias: "planloop" }],
+            },
+          }],
+        },
+      }),
+    } as any;
+
+    const cloud = buildCloudApp({
+      providerStore: new InMemoryProviderCandidateStore([accessProvider]),
+      deviceStore: devices,
+      engineeringIntentPrisma: persistenceStore,
+      controlPlaneStore: controlPlane,
+      repoLocalAuthorityPrisma,
+      resolveMembership: async () => ({ membershipActive: true, role: "workspace_member", membershipId, userId: actorUserId }),
+    });
+    const cloudRequests: string[] = [];
+    cloud.addHook("onRequest", async request => {
+      cloudRequests.push(`${request.method} ${request.url.split("?")[0]}`);
+    });
+    let mcpServer: import("node:http").Server | undefined;
+    try {
+      const cloudUrl = await cloud.listen({ host: "127.0.0.1", port: 0 });
+      const config = parseConfig([
+        "--root", canonicalRoot,
+        "--cloudflare-access-exchange",
+        "--endpoint-identity", endpointIdentity,
+        "--device-repo-mappings-file", mappingsFile,
+        "--local-root-approvals-file", approvalsFile,
+        "--control-plane-url", "https://cloud.example",
+      ]);
+      const mcpApp = createReadonlyApp(await createPolicyContext(config), {
+        controlPlaneClient: new HttpControlPlaneClient(cloudUrl),
+      });
+      mcpServer = await new Promise<import("node:http").Server>((resolve, reject) => {
+        const server = mcpApp.listen(0, "127.0.0.1", () => resolve(server));
+        server.once("error", reject);
+      });
+      const address = mcpServer.address();
+      expect(address && typeof address !== "string").toBeTruthy();
+      const mcpUrl = `http://127.0.0.1:${(address as import("node:net").AddressInfo).port}/mcp`;
+      const response = await fetch(mcpUrl, {
+        method: "POST",
+        headers: {
+          "cf-access-jwt-assertion": assertion,
+          "x-planloop-repository-alias": "planloop",
+          accept: "application/json, text/event-stream",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "same-bound-work-status-identity",
+          method: "tools/call",
+          params: {
+            name: "planloop_engineering_work_status_get",
+            arguments: { repository_alias: "planloop", intent_id: "intent-work-status-1" },
+          },
+        }),
+      });
+      const rpc = await parseMcpResponse(response);
+      expect(response.status).toBe(200);
+      expect(rpc.error).toBeUndefined();
+      const readback = rpc.result?.structuredContent as Record<string, any> | undefined;
+      expect(readback).toMatchObject({
+        tool: "planloop_engineering_work_status_get",
+        authority: "CLOUD_AUTHORITATIVE",
+        source: "CLOUD_CONTROL_PLANE",
+        errors: [],
+        data: {
+          identity: {
+            workspaceId,
+            sessionId: session.id,
+            deviceId,
+            authorityRevision: expect.any(Number),
+          },
+          repository: { repositoryId },
+          goal: { intentId: "intent-work-status-1" },
+        },
+      });
+      const sessionAfterReadback = await controlPlane.getSession(session.id);
+      expect(readback?.data.identity.authorityRevision).toBe(sessionAfterReadback?.authorityRevision);
+      expect(readback?.data.executionJob).toMatchObject({
+        jobId: pendingJob.id,
+        status: "COMPLETED",
+        executionRunId: admission.executionRunId,
+        deviceId,
+        repositoryId,
+        repositoryBindingId,
+        repositoryObservation: {
+          observationId: observationRequestId,
+          digest: runningJob.repositoryObservationDigest,
+          head: repositoryHead,
+          branch: "main",
+        },
+        writerLeaseId: admission.writerLease.leaseId,
+        terminalResult: {
+          jobId: pendingJob.id,
+          executionRunId: admission.executionRunId,
+          deviceId,
+          repositoryId,
+          repositoryBindingId,
+          status: "COMPLETED",
+          finalHead: repositoryHead,
+          changedPaths,
+          changedPathsDigest,
+          testSummary,
+          buildSummary,
+          failureReason: null,
+          terminalProofDigest,
+          evidenceReference: `writer-lease-release:${admission.writerLease.leaseId}:${terminalProofDigest}`,
+          terminalAt,
+        },
+      });
+
+      const requiredCloudRequests = [
+        "POST /v1/control-access/exchange",
+        "POST /v1/control-capabilities/introspect",
+        "GET /v1/control-capabilities/engineering-work-status",
+      ];
+      const orderedIndexes = requiredCloudRequests.map(route => cloudRequests.indexOf(route));
+      expect(orderedIndexes.every(index => index >= 0)).toBe(true);
+      expect(orderedIndexes).toEqual([...orderedIndexes].sort((left, right) => left - right));
+    } finally {
+      if (mcpServer?.listening) {
+        await new Promise<void>(resolve => mcpServer!.close(() => resolve()));
+      }
+      await cloud.close();
+      await fs.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
   it("serves the same readback through the readonly capability route used by MCP", async () => {
     const persistenceStore = persistence();
     const payload = draftPayload();

@@ -1,0 +1,26 @@
+{
+  "payload": {
+    "organizationId": "org-1",
+    "workspaceId": "workspace-1",
+    "sessionId": "session-1",
+    "deviceId": "signing-device-1",
+    "intentId": "intent-1",
+    "repositoryId": "repository-1",
+    "goalId": "goal-1",
+    "goalVersionId": "goal-version-1",
+    "repositoryBindingId": "binding-1",
+    "branch": "main",
+    "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "statusDigest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "worktreeIdentity": {
+      "pathDigest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "device": "42",
+      "inode": "9001",
+      "locationRevision": 7
+    },
+    "requestId": "request-1",
+    "nonce": "nonce-12345678",
+    "issuedAt": "2026-09-16T00:00:00.000Z"
+  },
+  "canonicalBase64": "UExBTkxPT1BfRVhFQ1VUSU9OX0FETUlTU0lPTl9PQlNFUlZBVElPTl9WMQoxNTpyZXF1ZXN0X3ZlcnNpb24xOjE3OnB1cnBvc2UxOTpFWEVDVVRJT05fQURNSVNTSU9OMTU6b3JnYW5pemF0aW9uX2lkNTpvcmctMTEyOndvcmtzcGFjZV9pZDExOndvcmtzcGFjZS0xMTA6c2Vzc2lvbl9pZDk6c2Vzc2lvbi0xOTpkZXZpY2VfaWQxNjpzaWduaW5nLWRldmljZS0xOTppbnRlbnRfaWQ4OmludGVudC0xMTM6cmVwb3NpdG9yeV9pZDEyOnJlcG9zaXRvcnktMTc6Z29hbF9pZDY6Z29hbC0xMTU6Z29hbF92ZXJzaW9uX2lkMTQ6Z29hbC12ZXJzaW9uLTEyMTpyZXBvc2l0b3J5X2JpbmRpbmdfaWQ5OmJpbmRpbmctMTY6YnJhbmNoNDptYWluNDpoZWFkNDA6YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYTEzOnN0YXR1c19kaWdlc3Q2NDpiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiMjA6d29ya3RyZWVfcGF0aF9kaWdlc3Q2NDpjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjMTU6d29ya3RyZWVfZGV2aWNlMjo0MjE0Ondvcmt0cmVlX2lub2RlNDo5MDAxMjY6d29ya3RyZWVfbG9jYXRpb25fcmV2aXNpb24xOjcxMDpyZXF1ZXN0X2lkOTpyZXF1ZXN0LTE1Om5vbmNlMTQ6bm9uY2UtMTIzNDU2Nzg5Omlzc3VlZF9hdDI0OjIwMjYtMDktMTZUMDA6MDA6MDAuMDAwWjExOmh0dHBfbWV0aG9kNDpQT1NUMTI6cmVxdWVzdF9wYXRoMjQ6L3YxL2V4ZWN1dGlvbi1hZG1pc3Npb25z"
+}

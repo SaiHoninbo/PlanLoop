@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import Testing
 @testable import PlanLoopDesktop
 
@@ -121,7 +122,7 @@ struct RuntimeEnvironmentBuilderTests {
 struct BundleRuntimeLocatorTests {
     @Test
     func requiresBundledRipgrepAlongsideOtherRuntimeResources() throws {
-        let root = FileManager.default.temporaryDirectory
+        let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
             .appendingPathComponent("PlanLoopDesktopRuntimeFixture-\(UUID().uuidString).bundle", isDirectory: true)
         let runtime = root.appendingPathComponent("Contents/Resources/Runtime", isDirectory: true)
         let mcp = runtime.appendingPathComponent("planloop-mcp/dist", isDirectory: true)
@@ -159,6 +160,68 @@ struct BundleRuntimeLocatorTests {
         #expect(locator.missingResources().contains("bundled ripgrep runtime") == false)
         #expect(locator.companionEntrypointURL?.path.hasSuffix("Runtime/codex-companion/dist/src/companionProcess.js") == true)
         #expect(locator.missingCompanionResources() == ["bundled PlanLoop Companion build"])
+        #expect(locator.codexBinaryURL == nil)
+        #expect(locator.missingCodexRuntimeResources() == ["PlanLoop-managed Codex app-server with verified runtime manifest"])
+    }
+
+    @Test
+    func resolvesOnlyCanonicalCodexArtifactMatchingRuntimeManifestDigest() throws {
+        let root = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
+            .appendingPathComponent("PlanLoopCodexRuntimeFixture-\(UUID().uuidString).bundle", isDirectory: true)
+        let runtime = root.appendingPathComponent("Contents/Resources/Runtime", isDirectory: true)
+        let binary = runtime.appendingPathComponent(BundleRuntimeLocator.codexBinaryRelativePath, isDirectory: false)
+        try FileManager.default.createDirectory(at: binary.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: binary)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: binary.path)
+        try Data("{}".utf8).write(to: root.appendingPathComponent("Contents/Info.plist"))
+
+        let bytes = try Data(contentsOf: binary)
+        let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+        let manifest: [String: Any] = [
+            "manifest_version": 1,
+            "codex_runtime": [
+                "status": "INCLUDED",
+                "relative_path": BundleRuntimeLocator.codexBinaryRelativePath,
+                "version": BundleRuntimeLocator.codexRuntimeVersion,
+                "source_release_url": BundleRuntimeLocator.codexRuntimeSourceReleaseURL,
+                "artifact_sha256": digest,
+            ],
+        ]
+        let data = try JSONSerialization.data(withJSONObject: manifest, options: [.sortedKeys])
+        try data.write(to: runtime.appendingPathComponent("runtime-manifest.json"))
+
+        defer { try? FileManager.default.removeItem(at: root) }
+        guard let bundle = Bundle(url: root) else {
+            Issue.record("Could not load Codex runtime fixture bundle")
+            return
+        }
+        let locator = BundleRuntimeLocator(bundle: bundle)
+        #expect(locator.codexBinaryURL?.standardizedFileURL == binary.standardizedFileURL)
+        #expect(locator.missingCodexRuntimeResources().isEmpty)
+
+        var wrongVersionCodex = manifest["codex_runtime"] as! [String: Any]
+        wrongVersionCodex["version"] = "0.157.2"
+        let wrongVersionManifest = try JSONSerialization.data(
+            withJSONObject: ["manifest_version": 1, "codex_runtime": wrongVersionCodex],
+            options: [.sortedKeys],
+        )
+        try wrongVersionManifest.write(to: runtime.appendingPathComponent("runtime-manifest.json"))
+        #expect(locator.codexBinaryURL == nil)
+
+        var wrongSourceCodex = manifest["codex_runtime"] as! [String: Any]
+        wrongSourceCodex["source_release_url"] = "https://vendor.example/releases/codex-0.157.1"
+        let wrongSourceManifest = try JSONSerialization.data(
+            withJSONObject: ["manifest_version": 1, "codex_runtime": wrongSourceCodex],
+            options: [.sortedKeys],
+        )
+        try wrongSourceManifest.write(to: runtime.appendingPathComponent("runtime-manifest.json"))
+        #expect(locator.codexBinaryURL == nil)
+
+        try data.write(to: runtime.appendingPathComponent("runtime-manifest.json"))
+
+        try Data("modified".utf8).write(to: binary)
+        #expect(locator.codexBinaryURL == nil)
+        #expect(!locator.missingCodexRuntimeResources().isEmpty)
     }
 }
 

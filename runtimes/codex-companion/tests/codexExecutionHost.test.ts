@@ -115,6 +115,26 @@ test("a terminal notification racing the turn/start response is buffered and sti
   assert.equal(executionHost.currentState, "TERMINAL");
 });
 
+test("terminal proof carries bounded test/build outcomes from completed command items on the same turn", async () => {
+  const { host: executionHost, transport } = host();
+  await executionHost.start();
+  await executionHost.startTurn([{ type: "text", text: "verify" }]);
+  transport.emit({ method: "item/completed", params: { threadId: "thread-1", turnId: "turn-1", item: { type: "commandExecution", command: ["pnpm", "test"], status: "completed", exitCode: 0, aggregatedOutput: "do not retain this output" } } });
+  transport.emit({ method: "item/completed", params: { threadId: "thread-1", turnId: "turn-1", item: { type: "commandExecution", command: ["pnpm", "run", "build"], status: "completed", exitCode: 2 } } });
+  transport.emit({ method: "item/completed", params: { threadId: "thread-1", turnId: "other-turn", item: { type: "commandExecution", command: ["pnpm", "test"], status: "completed", exitCode: 0 } } });
+  transport.emit({ method: "turn/completed", params: { threadId: "thread-1", turn: { id: "turn-1", status: "completed" } } });
+
+  const proof = await executionHost.waitForTerminal(1000);
+  assert.deepEqual(proof, {
+    threadId: "thread-1",
+    turnId: "turn-1",
+    status: "completed",
+    testSummary: "Observed 1 test command completion(s): 1 exit 0, 0 non-zero or failed, 0 without an exit code.",
+    buildSummary: "Observed 1 build command completion(s): 0 exit 0, 1 non-zero or failed, 0 without an exit code.",
+  });
+  assert.equal(JSON.stringify(proof).includes("do not retain this output"), false);
+});
+
 test("process death during a nonterminal turn is NOT_PROVEN and blocks replacement", async () => {
   const { host: executionHost, transport } = host();
   await executionHost.start();

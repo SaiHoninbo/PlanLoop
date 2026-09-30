@@ -108,6 +108,14 @@ struct EngineeringWorkStatusCloudReadback: Decodable, Equatable, Sendable {
     let contentDigest: String
 }
 
+/// Exact Cloud response bytes are retained only for the Companion owner
+/// callback so its existing contentDigest verifier sees the original
+/// JSON.stringify body. The DTO remains the Desktop validation surface.
+struct DesktopRawEngineeringWorkStatusCloudReadback: Sendable {
+    let readback: EngineeringWorkStatusCloudReadback
+    let rawBody: Data
+}
+
 /// The complete, already-authorized context needed to emit a CURRENT
 /// worktree observation.  This is intentionally optional at the caller
 /// boundary: a missing or incomplete projection must keep the request on the
@@ -175,4 +183,22 @@ protocol DesktopAuthoritativeEngineeringWorkStatusCloudAPI: Sendable {
         currentStatusDigest: String?,
         v2Context: EngineeringWorkStatusV2Context?,
     ) async throws -> EngineeringWorkStatusCloudReadback
+}
+
+/// Optional byte-preserving view for the Companion owner callback. This is
+/// the same Work Status request and authority semantics; it does not turn
+/// Work Status into execution authority.
+protocol DesktopRawAuthoritativeEngineeringWorkStatusCloudAPI: DesktopAuthoritativeEngineeringWorkStatusCloudAPI {
+    func fetchEngineeringWorkStatusWithRawBody(
+        accessToken: String,
+        organizationId: String,
+        workspaceId: String,
+        sessionId: String,
+        intentId: String,
+        deviceId: String,
+        currentBranch: String?,
+        currentHead: String?,
+        currentStatusDigest: String?,
+        v2Context: EngineeringWorkStatusV2Context?,
+    ) async throws -> DesktopRawEngineeringWorkStatusCloudReadback
 }

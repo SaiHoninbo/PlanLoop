@@ -4,21 +4,30 @@ import type { Readable, Writable } from "node:stream";
 import {
   assertLeaseUsable,
   computePayloadDigest,
+  isRelativePathWithinAllowedPath,
   negotiateCapabilities,
   parseCapabilityHello,
   parseDirectiveRequest,
+  parseDirectiveRequestV2,
+  type ExecutionAdmissionBinding,
   parseThreadBinding,
   parseThreadResumeRequest,
   parseWriterLease,
   type CapabilityHello,
   type DirectiveRequestEnvelope,
+  type DirectiveRequestEnvelopeV2,
   type ExecutionEventEnvelope,
   type SafeError,
   type ThreadBinding,
   type WriterLease,
 } from "@planloop/shared-contracts";
-import type { ManagedCompanionRuntime } from "./managedCompanionRuntime.js";
+import type { ManagedCompanionRuntime, ManagedSourceMutationRuntime } from "./managedCompanionRuntime.js";
 import type { ContinuationOutcome, ContinuationRunResult } from "./continuationEngine.js";
+import {
+  executeTrustedDirectiveV2,
+  type TrustedDirectiveExecutionV2OwnerContext,
+} from "./trustedDirectiveExecutionV2.js";
+import type { TurnTerminalProof } from "./codexExecutionHost.js";
 
 /**
  * The transport-side identity is a readback supplied by the Desktop/Cloud
@@ -57,17 +66,29 @@ export type CompanionDirectiveExecutor = (
 ) => Promise<CompanionDirectiveExecutionOutcome>;
 
 export interface CompanionStdioSessionOptions {
-  /** Existing managed Companion construction result; never created from wire data. */
-  readonly runtime: ManagedCompanionRuntime;
+  /** Material/legacy runtime; never created from wire data. */
+  readonly runtime?: ManagedCompanionRuntime;
+  /** Lazy Material/legacy runtime factory for V1 flows. */
+  readonly createRuntime?: () => ManagedCompanionRuntime | Promise<ManagedCompanionRuntime>;
+  /** Narrow local source-mutation runtime; it has no material-operation channels. */
+  readonly sourceMutationRuntime?: ManagedSourceMutationRuntime;
+  /** Lazy source-mutation factory, invoked only after V2 owner context and request pass preflight. */
+  readonly createSourceMutationRuntime?: (ownerContext?: TrustedDirectiveExecutionV2OwnerContext) => ManagedSourceMutationRuntime | Promise<ManagedSourceMutationRuntime>;
   /** Exact Cloud-backed identity readback supplied by the lifecycle owner. */
   readonly authority: CompanionBridgeAuthorityIdentity;
+  /** Cloud admission result paired to the authenticated owner binding before the session starts. */
+  readonly initialWriterLease?: ExecutionAdmissionBinding["writerLease"];
   /** The Desktop-owned output stream. Only validated envelopes are written here. */
   readonly output: Writable;
   /** Optional owner callback. Without it, directives fail closed and do not execute. */
   readonly executeDirective?: CompanionDirectiveExecutor;
+  /** Fresh owner-held intent/admission/capability context; never reconstructed from V2 wire fields. */
+  readonly trustedDirectiveV2OwnerContext?: (request: DirectiveRequestEnvelopeV2) => Promise<TrustedDirectiveExecutionV2OwnerContext>;
   /** Existing owner-bound continuation coordinator; no PM round trip is used for READY work. */
   readonly continueUntilStop?: () => Promise<ContinuationRunResult>;
   readonly localCapabilities?: CapabilityHello;
+  /** A bootstrap frame already consumed by the sole process stdin reader. */
+  readonly initialPeerCapabilities?: CapabilityHello;
   readonly now?: () => number;
   readonly onProtocolError?: (error: Error) => void;
 }
@@ -75,6 +96,8 @@ export interface CompanionStdioSessionOptions {
 export interface CompanionStdioSession {
   readonly handleLine: (line: string) => Promise<void>;
   readonly consume: (input: Readable) => Promise<void>;
+  /** Continues an existing line iterator without installing a second stdin reader. */
+  readonly consumeLines: (lines: AsyncIterable<string>) => Promise<void>;
   readonly peerCapabilities: () => CapabilityHello | null;
   readonly writerLease: () => WriterLease | null;
   readonly threadBinding: () => ThreadBinding | null;
@@ -139,8 +162,22 @@ function assertDirectiveIdentity(request: DirectiveRequestEnvelope, lease: Write
     throw new Error("COMPANION_BRIDGE_IDENTITY_MISMATCH: directive does not match Cloud readback");
   }
   assertLeaseIdentity(lease, authority);
-  if (request.allowedRelativePaths.some(path => !lease.allowedRelativePaths.some(allowed => path === allowed || path.startsWith(`${allowed}/`)))) {
+  if (request.allowedRelativePaths.some(path => !lease.allowedRelativePaths.some(allowed => isRelativePathWithinAllowedPath(path, allowed)))) {
     throw new Error("COMPANION_BRIDGE_UNAUTHORIZED_SCOPE: directive exceeds the authoritative writer lease");
+  }
+}
+
+function assertDirectiveIdentityV2(request: DirectiveRequestEnvelopeV2, lease: WriterLease, authority: CompanionBridgeAuthorityIdentity): void {
+  if (request.identity.goalVersionId !== authority.goalVersionId
+    || request.identity.repositoryBindingId !== authority.repositoryBindingId
+    || request.identity.executionRunId !== authority.executionRunId
+    || request.identity.authorityRevision !== authority.authorityRevision
+    || request.expectedHead !== authority.expectedHead) {
+    throw new Error("COMPANION_BRIDGE_IDENTITY_MISMATCH: V2 directive does not match Cloud readback");
+  }
+  assertLeaseIdentity(lease, authority);
+  if (request.allowedRelativePaths.some(path => !lease.allowedRelativePaths.some(allowed => isRelativePathWithinAllowedPath(path, allowed)))) {
+    throw new Error("COMPANION_BRIDGE_UNAUTHORIZED_SCOPE: V2 directive exceeds the authoritative writer lease");
   }
 }
 
@@ -185,6 +222,104 @@ function eventFor(
     evidenceRefs: [...(outcome.evidenceRefs ?? [])],
     safeError: outcome.safeError ?? null,
   };
+}
+
+function eventForV2(
+  request: DirectiveRequestEnvelopeV2,
+  lease: WriterLease,
+  outcome: CompanionDirectiveExecutionOutcome,
+  sequence: number,
+  now: number,
+): ExecutionEventEnvelope {
+  const issuedAt = new Date(now).toISOString();
+  const eventId = `companion-event-${sequence}-${request.messageId}`;
+  const summary = outcome.summary;
+  if (!SAFE_SUMMARY.test(summary) || /(token|bearer|secret|password|private.?key|credential)/iu.test(summary)) {
+    throw new Error("COMPANION_BRIDGE_UNSAFE_EVENT: event summary is not transport-safe");
+  }
+  return {
+    contractVersion: 1,
+    messageType: "execution.event",
+    eventId,
+    parentRequestId: request.messageId,
+    correlationId: request.correlationId,
+    idempotencyKey: `companion-event-key-${sequence}-${request.idempotencyKey}`,
+    issuedAt,
+    expiresAt: request.expiresAt,
+    executionRunId: request.identity.executionRunId,
+    sequence,
+    eventType: outcome.eventType,
+    status: outcome.status,
+    leaseId: lease.leaseId,
+    fencingToken: lease.fencingToken,
+    payloadDigest: computePayloadDigest({ request: request.messageId, summary, sequence }),
+    summary,
+    evidenceRefs: [...(outcome.evidenceRefs ?? [])],
+    safeError: outcome.safeError ?? null,
+  };
+}
+
+function terminalProofOutcome(proof: TurnTerminalProof): CompanionDirectiveExecutionOutcome {
+  switch (proof.status) {
+    case "completed":
+      return { eventType: "COMPLETED", status: "SUCCEEDED", summary: "Codex turn reached a completed terminal state." };
+    case "failed":
+      return {
+        eventType: "FAILED",
+        status: "FAILED",
+        summary: "Codex turn failed and requires reconciliation.",
+        safeError: safeError("INTERNAL_RETRYABLE", "Codex turn failed and requires reconciliation.", false),
+      };
+    case "interrupted":
+    case "cancelled":
+      return {
+        eventType: "FAILED",
+        status: "PAUSED",
+        summary: "Codex turn ended without a successful terminal result.",
+        safeError: safeError("EXTERNAL_DEPENDENCY", "Codex turn ended before successful completion.", true),
+      };
+  }
+}
+
+function v2ExecutionFailureOutcome(error: unknown): CompanionDirectiveExecutionOutcome {
+  const code = error && typeof error === "object" && "code" in error && typeof error.code === "string"
+    ? error.code
+    : error instanceof Error ? error.message : "";
+  if (code === "CODEX_RUNTIME_NOT_INCLUDED" || code === "CODEX_BINARY_PROVENANCE_REQUIRED") {
+    const message = "The managed Codex runtime is not included in this build.";
+    return { eventType: "FAILED", status: "FAILED", summary: message, safeError: safeError("EXTERNAL_DEPENDENCY", message) };
+  }
+  if (code === "COMPANION_OWNER_RUNTIME_LOCATOR_NOT_READY"
+    || code === "CANONICAL_REPOSITORY_PATH_REQUIRED"
+    || code === "WORKSPACE_ROOT_REQUIRED"
+    || code === "CODEX_HOME_PATH_REQUIRED"
+    || code === "CODEX_RUNTIME_DIRECTORY_REQUIRED") {
+    const message = "The managed execution runtime configuration is not ready.";
+    return { eventType: "FAILED", status: "FAILED", summary: message, safeError: safeError("EXTERNAL_DEPENDENCY", message) };
+  }
+  if (code.includes("CAPABILITY") || code.includes("UNAUTHORIZED_SCOPE") || code.includes("INTENT_READBACK")) {
+    const message = "The requested source change was rejected by the local authority policy.";
+    return { eventType: "FAILED", status: "FAILED", summary: message, safeError: safeError("UNAUTHORIZED_SCOPE", message) };
+  }
+  if (code.includes("LEASE") || code.includes("AUTHORITY_STALE") || code.includes("BINDING_MISMATCH")) {
+    const message = "The execution authority is no longer current.";
+    return { eventType: "FAILED", status: "FAILED", summary: message, safeError: safeError("STALE_LEASE", message) };
+  }
+  if (code.includes("EXPIRED") || code.includes("REQUEST_WINDOW")) {
+    const message = "The trusted source change request has expired.";
+    return { eventType: "FAILED", status: "FAILED", summary: message, safeError: safeError("EXPIRED", message) };
+  }
+  const message = "The managed execution request failed closed.";
+  return { eventType: "FAILED", status: "FAILED", summary: message, safeError: safeError("INTERNAL_RETRYABLE", message) };
+}
+
+function v2DiagnosticCode(error: unknown): string {
+  const candidate = error && typeof error === "object" && "code" in error && typeof error.code === "string"
+    ? error.code
+    : error instanceof Error ? error.message.split(":", 1)[0] ?? "" : "";
+  return /^(?:CODEX|COMPANION|EXECUTION_OWNER_V2|TRUSTED_DIRECTIVE|SOURCE_MUTATION|OWNER|CAPABILITY|LEASE|MANAGED|AUTHORITY|INVALID|REQUEST|INTERNAL|UNAUTHORIZED|BINDING)_[A-Z0-9_]{1,96}$/u.test(candidate)
+    ? candidate
+    : "V2_EXECUTION_FAILED";
 }
 
 function continuationOutcome(result: ContinuationRunResult): CompanionDirectiveExecutionOutcome {
@@ -243,17 +378,56 @@ function continuationOutcome(result: ContinuationRunResult): CompanionDirectiveE
  * directive path emits a bounded failure rather than executing anything.
  */
 export function createCompanionStdioSession(options: CompanionStdioSessionOptions): CompanionStdioSession {
-  if (!options?.runtime || typeof options.runtime !== "object" || !options.runtime.ingress) {
-    throw new Error("COMPANION_BRIDGE_RUNTIME_REQUIRED: managed Companion runtime is required");
+  if (!options || (options.runtime === undefined && typeof options.createRuntime !== "function"
+      && options.sourceMutationRuntime === undefined && typeof options.createSourceMutationRuntime !== "function")
+    || (options.runtime !== undefined && typeof options.runtime !== "object")
+    || (options.runtime !== undefined && !options.runtime.ingress)
+    || (options.sourceMutationRuntime !== undefined && typeof options.sourceMutationRuntime.ingress?.run !== "function")
+    || (options.sourceMutationRuntime !== undefined && typeof options.createSourceMutationRuntime === "function")) {
+    throw new Error("COMPANION_BRIDGE_RUNTIME_REQUIRED: managed source-mutation ingress or owner runtime factory is required");
   }
   const authority = validateAuthority(options.authority);
   const now = options.now ?? (() => Date.now());
-  const continueUntilStop = options.continueUntilStop ?? options.runtime.continueUntilStop;
+  let runtimePromise: Promise<ManagedCompanionRuntime> | null = options.runtime ? Promise.resolve(options.runtime) : null;
+  const getRuntime = (): Promise<ManagedCompanionRuntime> => {
+    if (!runtimePromise) {
+      if (!options.createRuntime) throw new Error("COMPANION_MATERIAL_RUNTIME_UNAVAILABLE");
+      runtimePromise = Promise.resolve().then(() => options.createRuntime!());
+    }
+    return runtimePromise;
+  };
+  let sourceMutationRuntimePromise: Promise<ManagedSourceMutationRuntime> | null = options.sourceMutationRuntime
+    ? Promise.resolve(options.sourceMutationRuntime)
+    : null;
+  const getSourceMutationRuntime = (): Promise<ManagedSourceMutationRuntime> => {
+    if (!sourceMutationRuntimePromise) {
+      sourceMutationRuntimePromise = Promise.resolve().then(async () => {
+        if (options.createSourceMutationRuntime) return options.createSourceMutationRuntime();
+        if (options.runtime) return { ingress: options.runtime.ingress };
+        if (options.createRuntime) return { ingress: (await getRuntime()).ingress };
+        throw new Error("COMPANION_SOURCE_MUTATION_RUNTIME_UNAVAILABLE");
+      });
+    }
+    return sourceMutationRuntimePromise;
+  };
   const peerFeatures = { value: null as CapabilityHello | null };
-  const leaseState = { value: null as WriterLease | null };
+  const leaseState: { value: WriterLease | null } = { value: options.initialWriterLease ?? null };
+  if (leaseState.value) {
+    assertLeaseIdentity(leaseState.value, options.authority);
+    assertLeaseUsable(leaseState.value, now(), options.authority.fencingToken);
+  }
   const bindingState = { value: null as ThreadBinding | null };
   const localCapabilities = options.localCapabilities ? parseCapabilityHello(options.localCapabilities) : null;
-  let negotiation: ReturnType<typeof negotiateCapabilities> | null = null;
+  const initialPeerCapabilities = options.initialPeerCapabilities
+    ? parseCapabilityHello(options.initialPeerCapabilities)
+    : null;
+  if (initialPeerCapabilities && initialPeerCapabilities.role !== "PLANLOOP_CONTROL_PLANE") {
+    throw new Error("COMPANION_BRIDGE_PEER_ROLE_MISMATCH: expected PlanLoop control plane");
+  }
+  peerFeatures.value = initialPeerCapabilities;
+  let negotiation: ReturnType<typeof negotiateCapabilities> | null = localCapabilities && initialPeerCapabilities
+    ? negotiateCapabilities(localCapabilities, initialPeerCapabilities, now())
+    : null;
   let sequence = 0;
   let queue = Promise.resolve();
 
@@ -311,6 +485,50 @@ export function createCompanionStdioSession(options: CompanionStdioSessionOption
         }
         return;
       }
+      if (type === "directive.request" && raw.contractVersion === 2) {
+        const request = parseDirectiveRequestV2(raw);
+        if (!localCapabilities?.supportedVersions.includes(2) || !peerFeatures.value?.supportedVersions.includes(2)) {
+          throw new Error("COMPANION_BRIDGE_V2_NOT_NEGOTIATED: both peers must advertise directive contract V2");
+        }
+        const lease = leaseState.value;
+        if (!lease) throw new Error("COMPANION_BRIDGE_WRITER_LEASE_REQUIRED: V2 directive arrived before lease readback");
+        assertLeaseUsable(lease, now(), authority.fencingToken);
+        assertDirectiveIdentityV2(request, lease, authority);
+        if (!peerFeatures.value || !negotiation) throw new Error("COMPANION_BRIDGE_CAPABILITY_NEGOTIATION_REQUIRED: capability hello must precede execution");
+        const missing = request.requiredCapabilities.filter(feature => !negotiation?.acceptedFeatures.includes(feature));
+        if (missing.length > 0) throw new Error(`COMPANION_BRIDGE_CAPABILITY_UNSUPPORTED: ${missing.join(",")}`);
+
+        const ownerContextProvider = options.trustedDirectiveV2OwnerContext;
+        if (!ownerContextProvider) {
+          write(eventForV2(request, lease, {
+            eventType: "FAILED",
+            status: "FAILED",
+            summary: "Trusted execution owner context is not bound.",
+            safeError: safeError("UNAUTHORIZED_SCOPE", "Trusted execution owner context is not bound.", false),
+          }, sequence++, now()));
+          return;
+        }
+        try {
+          const ownerContext = await ownerContextProvider(request);
+          const runtimeSource = options.sourceMutationRuntime
+            ? { runtime: options.sourceMutationRuntime }
+            : { createRuntime: () => options.createSourceMutationRuntime
+              ? options.createSourceMutationRuntime(ownerContext)
+              : getSourceMutationRuntime() };
+          const proof = await executeTrustedDirectiveV2({
+            ...runtimeSource,
+            ...ownerContext,
+            request,
+            now: now(),
+          });
+          write(eventForV2(request, lease, terminalProofOutcome(proof), sequence++, now()));
+        } catch (error) {
+          const outcome = v2ExecutionFailureOutcome(error);
+          report(new Error(v2DiagnosticCode(error)));
+          write(eventForV2(request, lease, outcome, sequence++, now()));
+        }
+        return;
+      }
       if (type !== "directive.request") throw new Error("COMPANION_BRIDGE_MESSAGE_REJECTED: unsupported message type");
       const request = parseDirectiveRequest(raw);
       const lease = leaseState.value;
@@ -321,6 +539,8 @@ export function createCompanionStdioSession(options: CompanionStdioSessionOption
       const missing = request.requiredCapabilities.filter(feature => !negotiation?.acceptedFeatures.includes(feature));
       if (missing.length > 0) throw new Error(`COMPANION_BRIDGE_CAPABILITY_UNSUPPORTED: ${missing.join(",")}`);
       if (request.directive === "CONTINUE_CLOSEOUT") {
+        const runtime = await getRuntime();
+        const continueUntilStop = options.continueUntilStop ?? runtime.continueUntilStop;
         if (!continueUntilStop) {
           emitFailure(request, lease, safeError("INTERNAL_RETRYABLE", "Continuation owner is not bound.", true));
           return;
@@ -334,7 +554,8 @@ export function createCompanionStdioSession(options: CompanionStdioSessionOption
         emitFailure(request, lease, safeError("UNAUTHORIZED_SCOPE", "Companion execution handler is not authorized", false));
         return;
       }
-      const outcome = await executor({ runtime: options.runtime, request, lease, authority });
+      const runtime = await getRuntime();
+      const outcome = await executor({ runtime, request, lease, authority });
       write(eventFor(request, lease, outcome, sequence++, now()));
     } catch (error) {
       report(error);
@@ -350,12 +571,17 @@ export function createCompanionStdioSession(options: CompanionStdioSessionOption
     handleLine,
     consume: async (input: Readable): Promise<void> => {
       const reader = createInterface({ input, crlfDelay: Infinity });
-      for await (const line of reader) await handleLine(line);
+      await consumeLines(reader);
     },
+    consumeLines: async (lines: AsyncIterable<string>): Promise<void> => consumeLines(lines),
     peerCapabilities: () => peerFeatures.value,
     writerLease: () => leaseState.value,
     threadBinding: () => bindingState.value,
   };
+
+  async function consumeLines(lines: AsyncIterable<string>): Promise<void> {
+    for await (const line of lines) await handleLine(line);
+  }
 }
 
 /** Stable digest helper for Desktop packaging/provenance tests. */

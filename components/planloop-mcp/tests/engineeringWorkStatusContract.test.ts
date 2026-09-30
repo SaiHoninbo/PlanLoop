@@ -8,7 +8,7 @@ import {
 import { parseEngineeringWorkStatusReadback } from "../src/engineeringWorkStatusContract.js";
 import { fitEngineeringWorkStatusOutput } from "../src/tools/engineeringWorkStatus.js";
 
-function readback(repositoryExecutions: unknown[] = []): Record<string, unknown> {
+function readback(repositoryExecutions: unknown[] = [], executionJob?: unknown): Record<string, unknown> {
   const evidence = { applicability: "NOT_PROVEN" as const, reasons: ["DEPENDENCY_METADATA_MISSING"], contentDigest: "" };
   evidence.contentDigest = engineeringEvidenceApplicabilityDigest(evidence);
   const reconciliation = { decision: "PM_DECISION_REQUIRED" as const, reasons: ["REQUIRED_FACT_NOT_PROVEN"], contentDigest: "" };
@@ -30,6 +30,7 @@ function readback(repositoryExecutions: unknown[] = []): Record<string, unknown>
     runtime: { status: "NOT_PROVEN", reason: "not observed" },
     localObservationAttestation: { status: "NOT_PROVEN", requestId: null, issuedAt: null, reason: "not observed" },
     localObservation: { observationId: null, observedAt: null, source: "DESKTOP_READONLY_OBSERVATION", coherence: "NOT_PROVEN", worktreeIdentity: "NOT_PROVEN", goalWorktreeBinding: "NOT_PROVEN", statusDigest: null },
+    ...(executionJob === undefined ? {} : { executionJob }),
     evidence,
     evidenceCeiling: { level: "IDENTIFIED_ONLY", reason: "identified" },
     reconciliation,
@@ -47,6 +48,47 @@ test("engineering work status parser rejects malformed readbacks", () => {
   const invalidDigest = readback();
   invalidDigest.contentDigest = "d".repeat(64);
   assert.throws(() => parseEngineeringWorkStatusReadback(invalidDigest));
+});
+
+test("engineering work status accepts only a same-identity terminal Job and Run", () => {
+  const jobId = "11111111-1111-4111-8111-111111111111";
+  const executionRunId = "22222222-2222-4222-8222-222222222222";
+  const terminalAt = "2026-09-14T00:02:00.000Z";
+  const terminalResult = {
+    jobId,
+    executionRunId,
+    deviceId: "device",
+    repositoryId: "repo",
+    repositoryBindingId: "binding",
+    status: "COMPLETED",
+    finalHead: "a".repeat(40),
+    changedPaths: null,
+    changedPathsDigest: "b".repeat(64),
+    testSummary: null,
+    buildSummary: null,
+    failureReason: null,
+    terminalProofDigest: "c".repeat(64),
+    evidenceReference: "writer-lease-release:lease:digest",
+    terminalAt,
+  };
+  const executionJob = {
+    jobId,
+    status: "COMPLETED",
+    executionRunId,
+    deviceId: "device",
+    repositoryId: "repo",
+    repositoryBindingId: "binding",
+    repositoryObservation: { observationId: "observation", digest: "d".repeat(64), head: "e".repeat(40), branch: "main" },
+    writerLeaseId: "lease",
+    createdAt: "2026-09-14T00:00:00.000Z",
+    claimedAt: "2026-09-14T00:00:30.000Z",
+    startedAt: "2026-09-14T00:01:00.000Z",
+    terminalAt,
+    terminalResult,
+  };
+  assert.doesNotThrow(() => parseEngineeringWorkStatusReadback(readback([], executionJob)));
+  const mismatched = { ...executionJob, terminalResult: { ...terminalResult, executionRunId: "33333333-3333-4333-8333-333333333333" } };
+  assert.throws(() => parseEngineeringWorkStatusReadback(readback([], mismatched)));
 });
 
 test("engineering work status output preserves source digest while bounding executions", () => {

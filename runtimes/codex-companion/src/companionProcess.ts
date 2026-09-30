@@ -3,19 +3,38 @@ import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
 import {
   BRIDGE_FEATURES,
+  parseExecutionAdmissionBinding,
   parseCompanionOwnerBinding,
   parseCapabilityHello,
   type CapabilityHello,
+  type ExecutionAdmissionBinding,
+  type ExecutionOwnerV2TrustedIntentProjection,
   type CompanionOwnerBinding,
+  parseControlAuthoritySnapshotV2,
 } from "@planloop/shared-contracts";
 import type { CompanionBridgeAuthorityIdentity, CompanionDirectiveExecutor } from "./stdioCompanionTransport.js";
 import { createCompanionStdioSession } from "./stdioCompanionTransport.js";
-import type { ManagedCompanionRuntime } from "./managedCompanionRuntime.js";
+import { createProductionManagedSourceMutationRuntime, type ManagedCompanionRuntime, type ManagedSourceMutationRuntime } from "./managedCompanionRuntime.js";
 import {
+  ExecutionOwnerV2SocketClient,
   OwnerCapabilitySocketClient,
   OWNER_CAPABILITY_SOCKET_DEFAULT_TIMEOUT_MS,
 } from "./ownerCapabilitySocketClient.js";
+import { CloudWriterAuthorityAdapter, type CloudWriterLeaseReadback, type ManagedExecutionAuthority } from "./cloudAuthority.js";
+import type { AuthoritativeWorkContextReader } from "./authoritativeWorkContext.js";
+import type { CodexExecutionBinding } from "./executionBinding.js";
+import type { DirectiveRequestEnvelopeV2 } from "@planloop/shared-contracts";
 import type { AuthenticatedCloudMaterialAuthorizationTransport } from "./authenticatedCloudRuntimeChannels.js";
+import type { TrustedDirectiveExecutionV2OwnerContext } from "./trustedDirectiveExecutionV2.js";
+
+const MAX_CONSTRUCTION_BOOTSTRAP_FRAME_BYTES = 256 * 1024;
+
+function safeProtocolDiagnostic(error: Error): string {
+  const candidate = error.message.split(":", 1)[0] ?? "";
+  return /^(?:CODEX|COMPANION|EXECUTION_OWNER_V2|TRUSTED_DIRECTIVE|SOURCE_MUTATION|OWNER|CAPABILITY|LEASE|MANAGED|AUTHORITY|INVALID|REQUEST|INTERNAL|UNAUTHORIZED|BINDING)_[A-Z0-9_]{1,96}$/u.test(candidate)
+    ? candidate
+    : "COMPANION_PROTOCOL_REJECTED";
+}
 
 export interface CompanionProcessRuntimeOwnerInput {
   /** Desktop callback channel; no bearer or Cloud credential crosses this seam. */
@@ -28,66 +47,233 @@ export interface CompanionProcessRuntimeOwnerInput {
  * never discovers credentials or manufactures authority from argv/env.
  */
 export interface CompanionProcessOwnerInput {
-  readonly createRuntime: (owner: CompanionProcessRuntimeOwnerInput) => ManagedCompanionRuntime | Promise<ManagedCompanionRuntime>;
+  /** Material/legacy runtime factory. It is needed only by the V1/material surface. */
+  readonly createRuntime?: (owner: CompanionProcessRuntimeOwnerInput) => ManagedCompanionRuntime | Promise<ManagedCompanionRuntime>;
+  /** Source-mutation factory; it receives no credential or MaterialAuthorization capability. */
+  readonly createSourceMutationRuntime?: (ownerContext?: TrustedDirectiveExecutionV2OwnerContext) => ManagedSourceMutationRuntime | Promise<ManagedSourceMutationRuntime>;
   /** Exact Cloud-backed owner binding; no credentials or callback bodies cross the child boundary. */
   readonly ownerBinding: CompanionOwnerBinding;
-  readonly authority: CompanionBridgeAuthorityIdentity;
+  /** Per-run Cloud admission result. When present it is the source of execution identity and lease fields. */
+  readonly executionAdmissionBinding?: ExecutionAdmissionBinding;
+  /** Legacy construction seam; ignored when a per-run admission binding is supplied. */
+  readonly authority?: CompanionBridgeAuthorityIdentity;
   /** Local endpoint location only; the Desktop service remains the authority owner. */
   readonly ownerCapabilitySocketPath?: string;
   readonly ownerCapabilityRequestTimeoutMs?: number;
+  /** Exactly one of input or inputLines may be supplied. Bootstrap passes its existing iterator here. */
   readonly input: Readable;
+  readonly inputLines?: AsyncIterable<string>;
   readonly output: Writable;
   readonly localCapabilities?: CapabilityHello;
+  /** Validated capability.hello already consumed by the bootstrap reader. */
+  readonly initialPeerCapabilities?: CapabilityHello;
   readonly executeDirective?: CompanionDirectiveExecutor;
+  /** Owner-held Cloud/runtime context for V2. Missing context keeps V2 fail-closed. */
+  readonly trustedDirectiveV2OwnerContext?: (request: DirectiveRequestEnvelopeV2) => Promise<TrustedDirectiveExecutionV2OwnerContext>;
   readonly now?: () => number;
   readonly onProtocolError?: (error: Error) => void;
 }
 
 export async function runCompanionProcess(input: CompanionProcessOwnerInput): Promise<void> {
-  if (!input || typeof input.createRuntime !== "function") {
-    throw new Error("COMPANION_PROCESS_OWNER_REQUIRED: Desktop must provide the authenticated runtime factory");
+  if (!input || (typeof input.createRuntime !== "function"
+      && typeof input.createSourceMutationRuntime !== "function"
+      && input.executionAdmissionBinding === undefined)) {
+    throw new Error("COMPANION_PROCESS_OWNER_REQUIRED: Desktop must provide an owner runtime factory");
   }
-  const ownerBinding = parseCompanionOwnerBinding(input.ownerBinding, input.now?.() ?? Date.now());
-  if (ownerBinding.goalVersionId !== input.authority.goalVersionId
-    || ownerBinding.goalRepoBindingId !== input.authority.repositoryBindingId
-    || ownerBinding.expectedHead !== input.authority.expectedHead
-    || ownerBinding.authorityRevision !== input.authority.authorityRevision
-    || ownerBinding.writerLeaseId !== input.authority.leaseId
-    || ownerBinding.writerEpoch !== input.authority.epoch
-    || ownerBinding.writerFencingToken !== input.authority.fencingToken) {
-    throw new Error("COMPANION_PROCESS_OWNER_BINDING_MISMATCH: owner binding does not match Cloud authority");
+  const now = input.now?.() ?? Date.now();
+  const ownerBinding = parseCompanionOwnerBinding(input.ownerBinding, now);
+  const admissionBinding = input.executionAdmissionBinding
+    ? parseExecutionAdmissionBinding(input.executionAdmissionBinding, now)
+    : null;
+  let authority: CompanionBridgeAuthorityIdentity;
+  if (admissionBinding) {
+    if (admissionBinding.ownerBindingId !== ownerBinding.bindingId
+      || admissionBinding.organizationId !== ownerBinding.organizationId
+      || admissionBinding.workspaceId !== ownerBinding.workspaceId
+      || admissionBinding.sessionId !== ownerBinding.sessionId
+      || admissionBinding.deviceId !== ownerBinding.deviceId
+      || admissionBinding.repositoryId !== ownerBinding.repositoryId
+      || admissionBinding.goalId !== ownerBinding.goalId
+      || admissionBinding.goalVersionId !== ownerBinding.goalVersionId
+      || admissionBinding.repositoryBindingId !== ownerBinding.goalRepoBindingId
+      || admissionBinding.authorityRevision !== ownerBinding.authorityRevision) {
+      throw new Error("COMPANION_PROCESS_ADMISSION_BINDING_MISMATCH: execution admission does not match the active owner binding");
+    }
+    const lease = admissionBinding.writerLease;
+    authority = {
+      goalVersionId: admissionBinding.goalVersionId,
+      repositoryBindingId: admissionBinding.repositoryBindingId,
+      executionRunId: lease.executionRunId,
+      expectedHead: lease.expectedHead,
+      authorityRevision: admissionBinding.authorityRevision,
+      leaseId: lease.leaseId,
+      epoch: lease.epoch,
+      fencingToken: lease.fencingToken,
+    };
+  } else {
+    if (!input.authority) {
+      throw new Error("COMPANION_PROCESS_ADMISSION_BINDING_REQUIRED: execution identity must come from Cloud admission");
+    }
+    if (ownerBinding.goalVersionId !== input.authority.goalVersionId
+      || ownerBinding.goalRepoBindingId !== input.authority.repositoryBindingId
+      || ownerBinding.expectedHead !== input.authority.expectedHead
+      || ownerBinding.authorityRevision !== input.authority.authorityRevision
+      || ownerBinding.writerLeaseId !== input.authority.leaseId
+      || ownerBinding.writerEpoch !== input.authority.epoch
+      || ownerBinding.writerFencingToken !== input.authority.fencingToken) {
+      throw new Error("COMPANION_PROCESS_OWNER_BINDING_MISMATCH: owner binding does not match Cloud authority");
+    }
+    authority = input.authority;
   }
-  // Construction is the only startup action. The callback client is lazy and
-  // opens no socket until material authorization is requested. Provisioning,
-  // grant consume, execution, and retirement remain deferred to owner calls.
+  // This client only captures the Desktop-owned endpoint; it opens no socket
+  // until material authorization is requested. Runtime construction itself is
+  // deferred until a validated, explicit directive reaches the session.
   const ownerCapabilityClient = new OwnerCapabilitySocketClient({
     ownerBinding,
-    authority: input.authority,
+    authority,
     socketPath: input.ownerCapabilitySocketPath,
     requestTimeoutMs: input.ownerCapabilityRequestTimeoutMs ?? OWNER_CAPABILITY_SOCKET_DEFAULT_TIMEOUT_MS,
     now: input.now,
   });
-  const runtime = await input.createRuntime({ materialAuthorization: ownerCapabilityClient.asTransport() });
+  const executionOwnerClient = admissionBinding
+    ? new ExecutionOwnerV2SocketClient({
+      framing: ownerCapabilityClient,
+      ownerBinding,
+      executionAdmissionBinding: admissionBinding,
+      now: input.now,
+      requestTimeoutMs: input.ownerCapabilityRequestTimeoutMs ?? OWNER_CAPABILITY_SOCKET_DEFAULT_TIMEOUT_MS,
+    })
+    : null;
+  let runtimePromise: Promise<ManagedCompanionRuntime> | null = null;
+  const createRuntime = (): Promise<ManagedCompanionRuntime> => {
+    if (!input.createRuntime) throw new Error("COMPANION_MATERIAL_RUNTIME_UNAVAILABLE");
+    if (!runtimePromise) {
+      runtimePromise = Promise.resolve().then(() => input.createRuntime!({ materialAuthorization: ownerCapabilityClient.asTransport() }));
+    }
+    return runtimePromise;
+  };
+  const trustedDirectiveV2OwnerContext = input.trustedDirectiveV2OwnerContext ?? (executionOwnerClient && admissionBinding
+    ? async (request: DirectiveRequestEnvelopeV2): Promise<TrustedDirectiveExecutionV2OwnerContext> => {
+      const payload = await executionOwnerClient.readRuntimeContext({
+        planVersionId: request.identity.planVersionId,
+        requestedPaths: request.allowedRelativePaths,
+      });
+      const branchRef = payload.branchRef;
+      if (typeof branchRef !== "string") throw new Error("EXECUTION_OWNER_V2_BRANCH_READBACK_INVALID");
+      const trustedIntent = payload.trustedIntent as ExecutionOwnerV2TrustedIntentProjection;
+      const lease = admissionBinding.writerLease;
+      return {
+        // The V2 callback sends the verified intent projection without
+        // duplicating the potentially larger approved path list. Recover that
+        // immutable scope from the exact owner-accepted admission envelope.
+        intent: {
+          ...trustedIntent,
+          approvedRelativePaths: [...admissionBinding.writerLease.allowedRelativePaths],
+        } as TrustedDirectiveExecutionV2OwnerContext["intent"],
+        ownerBinding,
+        admissionBinding,
+        capabilitySnapshot: parseControlAuthoritySnapshotV2(payload.capabilityPolicyV2),
+        runBinding: {
+          goalVersionId: admissionBinding.goalVersionId,
+          repositoryBindingId: admissionBinding.repositoryBindingId,
+          expectedBranch: branchRef,
+          branchRef,
+          execution: {
+            goalVersionId: admissionBinding.goalVersionId,
+            repositoryBindingId: admissionBinding.repositoryBindingId,
+            executionRunId: lease.executionRunId,
+            expectedHead: lease.expectedHead,
+            leaseId: lease.leaseId,
+            epoch: lease.epoch,
+            fencingToken: lease.fencingToken,
+          },
+        },
+      };
+    }
+    : undefined);
+  const createSourceMutationRuntime = input.createSourceMutationRuntime ?? (executionOwnerClient && admissionBinding
+    ? async (_ownerContext?: TrustedDirectiveExecutionV2OwnerContext): Promise<ManagedSourceMutationRuntime> => {
+      const canonicalRepositoryPath = process.env.PLANLOOP_CANONICAL_REPOSITORY_PATH;
+      const isolatedWorkspaceRoot = process.env.PLANLOOP_ISOLATED_WORKSPACE_ROOT;
+      // Desktop already supplies this PlanLoop-managed, isolated location as
+      // CODEX_HOME for the child process. Do not add a second path authority.
+      const codexHomePath = process.env.CODEX_HOME;
+      const runtimeDirectory = process.env.PLANLOOP_RUNTIME_DIRECTORY;
+      if (!canonicalRepositoryPath || !isolatedWorkspaceRoot || !codexHomePath || !runtimeDirectory) {
+        throw new Error("COMPANION_OWNER_RUNTIME_LOCATOR_NOT_READY");
+      }
+      const reader: AuthoritativeWorkContextReader = {
+        read: async (_binding: CodexExecutionBinding): Promise<unknown> => {
+          const payload = await executionOwnerClient.readAuthority();
+          if (typeof payload.workContextBodyBase64 !== "string") throw new Error("EXECUTION_OWNER_V2_WORK_CONTEXT_INVALID");
+          const raw = Buffer.from(payload.workContextBodyBase64, "base64");
+          if (raw.length === 0 || raw.length > 512 * 1024 || raw.toString("base64") !== payload.workContextBodyBase64) {
+            throw new Error("EXECUTION_OWNER_V2_WORK_CONTEXT_INVALID");
+          }
+          return JSON.parse(raw.toString("utf8")) as unknown;
+        },
+      };
+      const authority: ManagedExecutionAuthority = {
+        read: async (_binding: CodexExecutionBinding) => {
+          const payload = await executionOwnerClient.readAuthority();
+          return {
+            repository: payload.repository as { head: string; changedPaths: readonly string[] },
+            custody: {
+              ...(payload.custody as Omit<CloudWriterLeaseReadback, "lease">),
+              // Desktop verified the complete current Cloud custody record
+              // against this immutable admission before returning its bounded
+              // current-status projection. Preserve the complete admitted
+              // lease scope locally without retransmitting it over the socket.
+              lease: { ...admissionBinding.writerLease, status: "ACTIVE" },
+            } as CloudWriterLeaseReadback,
+          };
+        },
+        release: async (_binding, proof) => {
+          const evidence = (proof as typeof proof & { terminalEvidence?: { canonicalHead: string; changedPaths: readonly string[] } }).terminalEvidence;
+          if (!evidence) throw new Error("EXECUTION_OWNER_V2_TERMINAL_SCOPE_EVIDENCE_REQUIRED");
+          await executionOwnerClient.releaseAfterTerminal({
+            threadId: proof.threadId,
+            turnId: proof.turnId,
+            status: proof.status as "completed" | "interrupted" | "failed" | "cancelled",
+            canonicalHead: evidence.canonicalHead,
+            changedPaths: evidence.changedPaths,
+            testSummary: proof.testSummary,
+            buildSummary: proof.buildSummary,
+          });
+        },
+      };
+      return createProductionManagedSourceMutationRuntime({
+        canonicalRepositoryPath,
+        isolatedWorkspaceRoot,
+        codexHomePath,
+        runtimeDirectory,
+        reader,
+        delegate: new CloudWriterAuthorityAdapter(authority),
+      });
+    }
+    : undefined);
   const session = createCompanionStdioSession({
-    runtime,
-    authority: input.authority,
+    ...(input.createRuntime ? { createRuntime } : {}),
+    ...(createSourceMutationRuntime ? { createSourceMutationRuntime } : {}),
+    authority,
+    ...(admissionBinding ? { initialWriterLease: admissionBinding.writerLease } : {}),
     output: input.output,
     localCapabilities: input.localCapabilities,
+    initialPeerCapabilities: input.initialPeerCapabilities,
     executeDirective: input.executeDirective,
-    continueUntilStop: runtime.continueUntilStop,
+    trustedDirectiveV2OwnerContext,
     now: input.now,
     onProtocolError: input.onProtocolError,
   });
-  await session.consume(input.input);
+  if (input.inputLines) await session.consumeLines(input.inputLines);
+  else await session.consume(input.input);
 }
 
 /**
- * The bundled Desktop artifact is also a construction-only child entrypoint.
- * It deliberately does not manufacture a runtime or an authority from
- * argv/environment.  Until Desktop sends an owner-bound runtime composition,
- * the process only advertises its strict bridge capabilities and remains
- * idle.  This gives the Desktop lifecycle a real, non-material child seam
- * without turning startup into execution.
+ * The bundled child bootstraps identity and per-run admission, then remains
+ * idle until an explicit directive arrives. The one stdin iterator is handed
+ * to the production process session after those bindings are accepted; runtime
+ * construction stays lazy and startup never becomes execution.
  */
 export function companionProcessCapabilityHello(now = Date.now()): CapabilityHello {
   const issuedAt = new Date(now).toISOString();
@@ -96,7 +282,7 @@ export function companionProcessCapabilityHello(now = Date.now()): CapabilityHel
     messageType: "capability.hello",
     nodeId: "planloop-companion",
     role: "EXECUTION_COMPANION",
-    supportedVersions: [1],
+    supportedVersions: [1, 2],
     features: [...BRIDGE_FEATURES],
     requiredFeatures: [],
     issuedAt,
@@ -108,22 +294,49 @@ function isDirectEntrypoint(): boolean {
   return process.argv[1] !== undefined && pathToFileURL(process.argv[1]).href === import.meta.url;
 }
 
-async function runConstructionOnlyEntrypoint(): Promise<void> {
+async function runBundledCompanionEntrypoint(): Promise<void> {
   process.stdout.write(`${JSON.stringify(companionProcessCapabilityHello())}\n`);
-  const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
-  for await (const line of input) {
-    if (!line.trim()) continue;
-    try {
+  // Keep exactly one readline/iterator for the lifetime of the child. Once
+  // owner and admission are retained, the same iterator is handed to the
+  // production stdio session so already-buffered frames remain ordered.
+  const input = createBufferedLineIterator(process.stdin);
+  const iterator = input.iterator;
+  let activeOwnerBinding: CompanionOwnerBinding | null = null;
+  let activeExecutionAdmissionBinding: ExecutionAdmissionBinding | null = null;
+  let peerCapabilities: CapabilityHello | null = null;
+  try {
+    while (true) {
+      const next = await iterator.next();
+      if (next.done) break;
+      const line = next.value;
+      if (!line.trim()) continue;
+      try {
+      if (Buffer.byteLength(line, "utf8") > MAX_CONSTRUCTION_BOOTSTRAP_FRAME_BYTES) {
+        throw new Error("COMPANION_BOOTSTRAP_FRAME_TOO_LARGE");
+      }
       const value: unknown = JSON.parse(line);
       if (value && typeof value === "object" && !Array.isArray(value) && (value as Record<string, unknown>).messageType === "capability.hello") {
         const parsed = parseCapabilityHello(value);
         if (parsed.role !== "PLANLOOP_CONTROL_PLANE") {
           throw new Error("COMPANION_BOOTSTRAP_PEER_ROLE_MISMATCH");
         }
-        // Capability negotiation is intentionally the only startup action.
-        // Runtime construction waits for a future owner-bound composition.
+        peerCapabilities = parsed;
       } else if (value && typeof value === "object" && !Array.isArray(value) && (value as Record<string, unknown>).messageType === "owner.binding") {
         const binding = parseCompanionOwnerBinding(value);
+        const previousOwnerBinding = activeOwnerBinding;
+        const sameExecutionOwner = previousOwnerBinding !== null
+          && previousOwnerBinding.bindingId === binding.bindingId
+          && previousOwnerBinding.organizationId === binding.organizationId
+          && previousOwnerBinding.workspaceId === binding.workspaceId
+          && previousOwnerBinding.sessionId === binding.sessionId
+          && previousOwnerBinding.deviceId === binding.deviceId
+          && previousOwnerBinding.repositoryId === binding.repositoryId
+          && previousOwnerBinding.goalId === binding.goalId
+          && previousOwnerBinding.goalVersionId === binding.goalVersionId
+          && previousOwnerBinding.goalRepoBindingId === binding.goalRepoBindingId
+          && previousOwnerBinding.authorityRevision === binding.authorityRevision;
+        activeOwnerBinding = binding;
+        if (!sameExecutionOwner) activeExecutionAdmissionBinding = null;
         // The bundled child acknowledges only the validated identity envelope.
         // A real owner still constructs the runtime through runCompanionProcess;
         // no lease, grant, runtime, or execution is created here.
@@ -134,20 +347,108 @@ async function runConstructionOnlyEntrypoint(): Promise<void> {
           authorityRevision: binding.authorityRevision,
           expiresAt: binding.expiresAt,
         })}\n`);
+        // Stay idle until the explicit Desktop admission arrives. Startup and
+        // admission acknowledgement never construct a runtime or execute.
+      } else if (value && typeof value === "object" && !Array.isArray(value) && (value as Record<string, unknown>).messageType === "execution.admission.binding") {
+        const admission = parseExecutionAdmissionBinding(value);
+        const owner = activeOwnerBinding ? parseCompanionOwnerBinding(activeOwnerBinding) : null;
+        if (!owner || admission.ownerBindingId !== owner.bindingId
+          || admission.organizationId !== owner.organizationId
+          || admission.workspaceId !== owner.workspaceId
+          || admission.sessionId !== owner.sessionId
+          || admission.deviceId !== owner.deviceId
+          || admission.repositoryId !== owner.repositoryId
+          || admission.goalId !== owner.goalId
+          || admission.goalVersionId !== owner.goalVersionId
+          || admission.repositoryBindingId !== owner.goalRepoBindingId
+          || admission.authorityRevision !== owner.authorityRevision) {
+          throw new Error("COMPANION_ADMISSION_BINDING_OWNER_MISMATCH");
+        }
+        activeExecutionAdmissionBinding = admission;
+        const retainedAdmission = activeExecutionAdmissionBinding;
+        if (!retainedAdmission) throw new Error("COMPANION_ADMISSION_BINDING_NOT_RETAINED");
+        process.stdout.write(`${JSON.stringify({
+          contractVersion: 1,
+          messageType: "execution.admission.binding.accepted",
+          requestId: retainedAdmission.requestId,
+          executionRunId: retainedAdmission.writerLease.executionRunId,
+          leaseId: retainedAdmission.writerLease.leaseId,
+          scopeDigest: retainedAdmission.writerLease.scopeDigest,
+          expectedHead: retainedAdmission.writerLease.expectedHead,
+          expiresAt: retainedAdmission.writerLease.expiresAt,
+        })}\n`);
+        if (peerCapabilities) {
+          await runCompanionProcess({
+            ownerBinding: owner,
+            executionAdmissionBinding: retainedAdmission,
+            ownerCapabilitySocketPath: process.env.PLANLOOP_OWNER_CAPABILITY_SOCKET,
+            input: process.stdin,
+            inputLines: remainingLines(iterator),
+            initialPeerCapabilities: peerCapabilities,
+            localCapabilities: companionProcessCapabilityHello(),
+            output: process.stdout,
+            onProtocolError: error => process.stderr.write(`${safeProtocolDiagnostic(error)}\n`),
+          });
+          return;
+        }
       } else {
         throw new Error("COMPANION_BOOTSTRAP_MESSAGE_REJECTED");
       }
-    } catch (error) {
-      // Keep diagnostics bounded and secret-free; never turn malformed input
-      // into a runtime, lease, grant, or execution attempt.
-      const message = error instanceof Error ? error.message : "invalid companion bootstrap frame";
-      process.stderr.write(`${message.slice(0, 512)}\n`);
+      } catch (error) {
+        // Keep diagnostics bounded and secret-free; never turn malformed input
+        // into a runtime, lease, grant, or execution attempt.
+        const message = error instanceof Error ? error.message : "invalid companion bootstrap frame";
+        process.stderr.write(`${message.slice(0, 512)}\n`);
+      }
     }
+  } finally {
+    input.close();
+  }
+  // The construction-only bootstrap records validated authority only in
+  // process memory. Runtime construction still requires the owner-supplied
+  // callback composition consumed by runCompanionProcess.
+}
+
+function createBufferedLineIterator(readable: Readable): { iterator: AsyncIterator<string>; close(): void } {
+  const reader = createInterface({ input: readable, crlfDelay: Infinity });
+  const queued: string[] = [];
+  const waiters: Array<(result: IteratorResult<string>) => void> = [];
+  let closed = false;
+  reader.on("line", line => {
+    const waiter = waiters.shift();
+    if (waiter) waiter({ done: false, value: line });
+    else queued.push(line);
+  });
+  reader.on("close", () => {
+    closed = true;
+    while (waiters.length > 0) waiters.shift()!({ done: true, value: undefined });
+  });
+  return {
+    iterator: {
+      next: async () => {
+        if (queued.length > 0) return { done: false, value: queued.shift()! };
+        if (closed) return { done: true, value: undefined };
+        return new Promise<IteratorResult<string>>(resolveNext => waiters.push(resolveNext));
+      },
+      return: async () => {
+        reader.close();
+        return { done: true, value: undefined };
+      },
+    },
+    close: () => reader.close(),
+  };
+}
+
+async function* remainingLines(iterator: AsyncIterator<string>): AsyncGenerator<string> {
+  while (true) {
+    const next = await iterator.next();
+    if (next.done) return;
+    yield next.value;
   }
 }
 
 if (isDirectEntrypoint()) {
-  runConstructionOnlyEntrypoint().catch(error => {
+  runBundledCompanionEntrypoint().catch(error => {
     const message = error instanceof Error ? error.message : "companion bootstrap failed";
     process.stderr.write(`${message.slice(0, 512)}\n`);
     process.exitCode = 1;

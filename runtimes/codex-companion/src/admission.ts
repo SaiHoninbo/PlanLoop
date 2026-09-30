@@ -25,11 +25,25 @@ export interface ReplacementAdmissionRequest {
   replacementLease: AuthorityLeaseSnapshot;
 }
 
+export interface TerminalReleaseEvidence {
+  readonly canonicalHead: string;
+  readonly changedPaths: readonly string[];
+}
+
+export interface TerminalReleaseProof {
+  readonly threadId: string;
+  readonly turnId: string;
+  readonly status: string;
+  readonly testSummary?: string;
+  readonly buildSummary?: string;
+  readonly terminalEvidence?: TerminalReleaseEvidence;
+}
+
 export interface CodexExecutionAdmission {
   admitTurnStart(request: TurnAdmissionRequest): Promise<void>;
   admitInterrupt(request: InterruptAdmissionRequest): Promise<void>;
   admitReplacement(request: ReplacementAdmissionRequest): Promise<void>;
-  releaseAfterTerminal?(binding: CodexExecutionBinding, proof: { threadId: string; turnId: string; status: string }): Promise<void>;
+  releaseAfterTerminal?(binding: CodexExecutionBinding, proof: TerminalReleaseProof): Promise<void>;
 }
 
 /**

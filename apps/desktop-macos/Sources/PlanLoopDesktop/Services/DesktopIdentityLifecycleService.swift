@@ -111,6 +111,41 @@ protocol DesktopRepositoryBindingCloudAPI: Sendable {
     ) async throws -> DeviceRepositoryBindingResponse
 }
 
+/// Execution admission is invoked only by an explicit Desktop execution
+/// request. OAuth credentials remain private to this lifecycle owner, while a
+/// prepared signed observation can be retained token-free for exact retry.
+protocol DesktopExecutionAdmissionCloudAPI: Sendable {
+    func prepareExecutionAdmission(
+        organizationId: String,
+        workspaceId: String,
+        sessionId: String,
+        intentId: String,
+        deviceId: String,
+        currentBranch: String,
+        currentHead: String,
+        currentStatusDigest: String,
+        v2Context: EngineeringWorkStatusV2Context,
+    ) async throws -> PreparedExecutionAdmissionRequest
+    func submitExecutionAdmission(
+        accessToken: String,
+        preparedRequest: PreparedExecutionAdmissionRequest,
+    ) async throws -> ExecutionAdmissionCloudReadback
+}
+
+extension CloudDeviceClient: DesktopExecutionAdmissionCloudAPI {}
+
+/// Cloud projection read used only after Desktop has accepted the exact
+/// admission binding. OAuth remains inside DesktopIdentityLifecycleService.
+protocol DesktopTrustedExecutionIntentCloudAPI: Sendable {
+    func fetchTrustedExecutionIntent(
+        accessToken: String,
+        requestId: String,
+        requestedPaths: [String],
+    ) async throws -> DesktopTrustedExecutionIntentReadback
+}
+
+extension CloudDeviceClient: DesktopTrustedExecutionIntentCloudAPI {}
+
 protocol DesktopLeaseCloudAPI: Sendable {
     func acquireDesktopLease(
         accessToken: String,
@@ -182,6 +217,7 @@ extension CloudDeviceClient: DesktopRepositoryBindingCloudAPI {}
 extension CloudDeviceClient: DesktopLeaseCloudAPI {}
 extension CloudDeviceClient: DesktopRepoDiscoveryCloudAPI {}
 extension CloudDeviceClient: DesktopAuthoritativeEngineeringWorkStatusCloudAPI {}
+extension CloudDeviceClient: DesktopRawAuthoritativeEngineeringWorkStatusCloudAPI {}
 extension OAuthPKCEClient: DesktopOAuthAPI {}
 extension DeviceIdentityStore: DesktopDeviceIdentity {}
 extension DeviceIdentityStore: AsyncDesktopDeviceIdentity {}
@@ -464,6 +500,10 @@ final class DesktopIdentityLifecycleService: ObservableObject {
     /// becomes available. The credential and capability token stay in this
     /// lifecycle service; consumers may only retry their existing startup seam.
     var onReadonlyCapabilityGrantAvailable: (() -> Void)?
+    /// Fires only after the active device's Cloud heartbeat is confirmed. The
+    /// product owner may use this existing lifecycle cadence for bounded work
+    /// discovery; this callback does not grant execution authority.
+    var onHeartbeat: (() -> Void)?
     /// Delivers a validated, one-shot transport credential to the existing
     /// tunnel adapter. The token never enters DesktopIdentityAuthority/UI.
     var onManagedTransportBootstrapReady: ((ManagedTransportBootstrapResponse?) -> Void)?
@@ -503,6 +543,11 @@ final class DesktopIdentityLifecycleService: ObservableObject {
     /// It is never treated as local reality and is accepted only when its
     /// session and identity still match the active authority.
     private var lastEngineeringWorkStatusReadback: EngineeringWorkStatusCloudReadback?
+    private struct PendingExecutionAdmission {
+        let ownerBindingId: String
+        let preparedRequest: PreparedExecutionAdmissionRequest
+    }
+    private var pendingExecutionAdmission: PendingExecutionAdmission?
 
     init(
         identity: any DesktopDeviceIdentity = DeviceIdentityStore(),
@@ -587,6 +632,308 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         }
         lastEngineeringWorkStatusReadback = readback
         return readback
+    }
+
+    /// Companion-only read that keeps the exact Cloud JSON bytes paired with
+    /// the already decoded Desktop DTO. The child verifies contentDigest over
+    /// those bytes; no credential or signature material crosses the socket.
+    func fetchAuthoritativeEngineeringWorkStatusWithRawBody(
+        currentBranch: String?,
+        currentHead: String?,
+        currentStatusDigest: String?,
+        localObservation: EngineeringRepositoryObservation?,
+    ) async throws -> DesktopRawEngineeringWorkStatusCloudReadback {
+        guard let cloud = activeCloud as? any DesktopRawAuthoritativeEngineeringWorkStatusCloudAPI,
+              let credential = activeCredential,
+              let configuration = activeLifecycleConfiguration,
+              let authority = activeAuthority else {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
+        let response = try await cloud.fetchEngineeringWorkStatusWithRawBody(
+            accessToken: credential.tokens.accessToken,
+            organizationId: authority.organizationId,
+            workspaceId: configuration.workspaceId,
+            sessionId: authority.sessionId,
+            intentId: configuration.projectRef,
+            deviceId: authority.deviceId,
+            currentBranch: currentBranch,
+            currentHead: currentHead,
+            currentStatusDigest: currentStatusDigest,
+            v2Context: engineeringWorkStatusV2Context(
+                authority: authority,
+                localObservation: localObservation,
+                previousReadback: lastEngineeringWorkStatusReadback,
+            ),
+        )
+        let readback = response.readback
+        guard activeAuthority == authority,
+              activeCredential?.tokens.accessToken == credential.tokens.accessToken,
+              activeLifecycleConfiguration?.workspaceId == configuration.workspaceId,
+              readback.identity.organizationId == authority.organizationId,
+              readback.identity.workspaceId == configuration.workspaceId,
+              readback.identity.sessionId == authority.sessionId,
+              readback.identity.deviceId == authority.deviceId,
+              readback.identity.membershipId == authority.membershipId || readback.identity.membershipId == nil else {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
+        lastEngineeringWorkStatusReadback = readback
+        return response
+    }
+
+    /// Pulls one Cloud Job only while this exact Desktop identity session is
+    /// active. The returned Job remains data; execution still enters through
+    /// the existing fresh-observation and Admission path.
+    func claimPendingEngineeringExecutionJob() async throws -> EngineeringExecutionJobClaim? {
+        guard let cloud = activeCloud as? any DesktopEngineeringExecutionJobCloudAPI else { return nil }
+        guard let credential = activeCredential,
+              let configuration = activeLifecycleConfiguration,
+              let authority = activeAuthority,
+              credential.isReusable() else {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
+        let job = try await cloud.claimPendingEngineeringExecutionJob(
+            accessToken: credential.tokens.accessToken,
+            workspaceId: configuration.workspaceId,
+            sessionId: authority.sessionId,
+            deviceId: authority.deviceId,
+        )
+        guard activeAuthority == authority,
+              activeCredential?.tokens.accessToken == credential.tokens.accessToken,
+              activeLifecycleConfiguration?.workspaceId == configuration.workspaceId else {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
+        if let job {
+            guard job.intentId == configuration.projectRef,
+                  job.deviceId == authority.deviceId,
+                  authority.repositoryId == nil || job.repositoryId == authority.repositoryId,
+                  authority.goalId == nil || job.goalId == authority.goalId,
+                  authority.goalVersionId == nil || job.goalVersionId == authority.goalVersionId,
+                  authority.goalRepoBindingId == nil || job.repositoryBindingId == authority.goalRepoBindingId else {
+                throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+            }
+        }
+        return job
+    }
+
+    private static func parseExecutionAdmissionTimestamp(_ value: String) -> Date? {
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return fractional.date(from: value) ?? ISO8601DateFormatter().date(from: value)
+    }
+
+    /// Signs a fresh Desktop-owned repository observation and asks Cloud to
+    /// issue the per-run WriterLease. Work Status is used only to validate the
+    /// current Goal/Repo observation; its `executionAuthority` field is never
+    /// treated as admission authority.
+    func admitCurrentExecution(
+        for ownerBinding: DesktopCompanionOwnerBinding,
+        localObservation: EngineeringRepositoryObservation,
+    ) async throws -> ExecutionAdmissionCloudReadback {
+        func ownerMatches(_ authority: DesktopIdentityAuthority) -> Bool {
+            authority.deviceId == ownerBinding.deviceId
+                && authority.sessionId == ownerBinding.sessionId
+                && authority.organizationId == ownerBinding.organizationId
+                && authority.workspaceId == ownerBinding.workspaceId
+                && authority.authorityRevision == ownerBinding.authorityRevision
+                && (authority.repositoryId == nil || authority.repositoryId == ownerBinding.repositoryId)
+                && (authority.goalId == nil || authority.goalId == ownerBinding.goalId)
+                && (authority.goalVersionId == nil || authority.goalVersionId == ownerBinding.goalVersionId)
+                && (authority.goalRepoBindingId == nil || authority.goalRepoBindingId == ownerBinding.goalRepoBindingId)
+        }
+
+        guard localObservation.status == .fresh,
+              let currentBranch = localObservation.currentBranch,
+              let currentHead = localObservation.currentHead,
+              let currentStatusDigest = localObservation.currentStatusDigest,
+              currentHead.range(of: "^(?:[a-f0-9]{40}|[a-f0-9]{64})$", options: .regularExpression) != nil,
+              currentStatusDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
+              let authority = activeAuthority,
+              ownerMatches(authority),
+              authority.deviceStatus == "ACTIVE",
+              authority.sessionStatus == "ACTIVE",
+              let credential = activeCredential,
+              credential.isReusable(),
+              let configuration = activeLifecycleConfiguration,
+              configuration.workspaceId == ownerBinding.workspaceId,
+              let cloud = activeCloud as? any DesktopExecutionAdmissionCloudAPI else {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
+
+        // Resolve an ambiguous previous HTTP outcome with the exact original
+        // request before creating a new requestId/nonce pair. Never regenerate
+        // the Cloud idempotency identity during reconciliation.
+        if let pending = pendingExecutionAdmission {
+            guard pending.ownerBindingId == ownerBinding.bindingId else {
+                pendingExecutionAdmission = nil
+                throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+            }
+            do {
+                let result = try await cloud.submitExecutionAdmission(
+                    accessToken: credential.tokens.accessToken,
+                    preparedRequest: pending.preparedRequest,
+                )
+                guard activeAuthority == authority,
+                      activeCredential?.tokens.accessToken == credential.tokens.accessToken,
+                      activeLifecycleConfiguration?.workspaceId == ownerBinding.workspaceId,
+                      result.requestId == pending.preparedRequest.requestId,
+                      result.writerLease.repositoryBindingId == ownerBinding.goalRepoBindingId,
+                      result.writerLease.expectedHead == pending.preparedRequest.expectedHead,
+                      result.writerLease.expectedHead == currentHead,
+                      let leaseExpiry = Self.parseExecutionAdmissionTimestamp(result.writerLease.expiresAt),
+                      leaseExpiry > Date() else {
+                    pendingExecutionAdmission = nil
+                    throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+                }
+                pendingExecutionAdmission = nil
+                return result
+            } catch {
+                if let cloudError = error as? CloudDeviceClientError, cloudError.statusCode != nil {
+                    pendingExecutionAdmission = nil
+                }
+                throw error
+            }
+        }
+
+        let workStatus = try await fetchAuthoritativeEngineeringWorkStatus(
+            currentBranch: currentBranch,
+            currentHead: currentHead,
+            currentStatusDigest: currentStatusDigest,
+            localObservation: localObservation,
+        )
+        guard activeAuthority == authority,
+              activeCredential?.tokens.accessToken == credential.tokens.accessToken,
+              activeLifecycleConfiguration?.workspaceId == ownerBinding.workspaceId,
+              workStatus.freshness == "FRESH",
+              workStatus.localObservationAttestation.status == "ATTESTED",
+              workStatus.identity.organizationId == ownerBinding.organizationId,
+              workStatus.identity.workspaceId == ownerBinding.workspaceId,
+              workStatus.identity.sessionId == ownerBinding.sessionId,
+              workStatus.identity.deviceId == ownerBinding.deviceId,
+              workStatus.identity.authorityRevision == ownerBinding.authorityRevision,
+              workStatus.goal.goalId == ownerBinding.goalId,
+              workStatus.goal.goalVersionId == ownerBinding.goalVersionId,
+              workStatus.goal.intentId == configuration.projectRef,
+              workStatus.repository.repositoryId == ownerBinding.repositoryId,
+              workStatus.repository.repositoryBindingId == ownerBinding.goalRepoBindingId,
+              workStatus.repository.currentBranch == currentBranch,
+              workStatus.repository.currentHead?.lowercased() == currentHead.lowercased(),
+              workStatus.repository.currentStatusDigest == currentStatusDigest,
+              let v2Context = engineeringWorkStatusV2Context(
+                authority: authority,
+                localObservation: localObservation,
+                previousReadback: workStatus,
+              ) else {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
+
+        let prepared = try await cloud.prepareExecutionAdmission(
+            organizationId: authority.organizationId,
+            workspaceId: ownerBinding.workspaceId,
+            sessionId: ownerBinding.sessionId,
+            intentId: workStatus.goal.intentId,
+            deviceId: ownerBinding.deviceId,
+            currentBranch: currentBranch,
+            currentHead: currentHead,
+            currentStatusDigest: currentStatusDigest,
+            v2Context: v2Context,
+        )
+        guard activeAuthority == authority,
+              activeCredential?.tokens.accessToken == credential.tokens.accessToken,
+              ownerMatches(activeAuthority ?? authority) else {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
+        pendingExecutionAdmission = PendingExecutionAdmission(
+            ownerBindingId: ownerBinding.bindingId,
+            preparedRequest: prepared,
+        )
+        do {
+            let result = try await cloud.submitExecutionAdmission(
+                accessToken: credential.tokens.accessToken,
+                preparedRequest: prepared,
+            )
+            guard activeAuthority == authority,
+                  activeCredential?.tokens.accessToken == credential.tokens.accessToken,
+                  activeLifecycleConfiguration?.workspaceId == ownerBinding.workspaceId,
+                  result.requestId == prepared.requestId,
+                  result.writerLease.repositoryBindingId == ownerBinding.goalRepoBindingId,
+                  result.writerLease.expectedHead == currentHead,
+                  let leaseExpiry = Self.parseExecutionAdmissionTimestamp(result.writerLease.expiresAt),
+                  leaseExpiry > Date() else {
+                pendingExecutionAdmission = nil
+                throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+            }
+            pendingExecutionAdmission = nil
+            return result
+        } catch {
+            if let cloudError = error as? CloudDeviceClientError, cloudError.statusCode != nil {
+                pendingExecutionAdmission = nil
+            }
+            throw error
+        }
+    }
+
+    /// Reads the V2 directive projection for an already accepted admission.
+    /// This is an explicit Desktop action: it does not run Codex and it never
+    /// exposes the human bearer to DesktopStore or the Companion process.
+    func fetchTrustedExecutionIntent(
+        for ownerBinding: DesktopCompanionOwnerBinding,
+        admission: DesktopExecutionAdmissionBinding,
+        localObservation: EngineeringRepositoryObservation,
+        requestedPaths: [String],
+        now: Date = Date(),
+    ) async throws -> DesktopTrustedExecutionIntentReadback {
+        guard admission.matches(ownerBinding: ownerBinding),
+              ownerBinding.expiresAt > now,
+              localObservation.status == .fresh,
+              let currentHead = localObservation.currentHead,
+              let currentStatusDigest = localObservation.currentStatusDigest,
+              currentHead.caseInsensitiveCompare(admission.writerLease.expectedHead) == .orderedSame,
+              currentHead.range(of: "^(?:[a-f0-9]{40}|[a-f0-9]{64})$", options: .regularExpression) != nil,
+              currentStatusDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
+              DesktopTrustedExecutionPathSelection.canonicalSubset(
+                requestedPaths,
+                of: admission.writerLease.allowedRelativePaths,
+              ) == requestedPaths,
+              let leaseExpiry = Self.parseExecutionAdmissionTimestamp(admission.writerLease.expiresAt),
+              leaseExpiry > now,
+              let authority = activeAuthority,
+              authority.deviceId == ownerBinding.deviceId,
+              authority.sessionId == ownerBinding.sessionId,
+              authority.organizationId == ownerBinding.organizationId,
+              authority.workspaceId == ownerBinding.workspaceId,
+              authority.authorityRevision == ownerBinding.authorityRevision,
+              authority.repositoryId == nil || authority.repositoryId == ownerBinding.repositoryId,
+              authority.goalId == nil || authority.goalId == ownerBinding.goalId,
+              authority.goalVersionId == nil || authority.goalVersionId == ownerBinding.goalVersionId,
+              authority.goalRepoBindingId == nil || authority.goalRepoBindingId == ownerBinding.goalRepoBindingId,
+              authority.deviceStatus == "ACTIVE",
+              authority.sessionStatus == "ACTIVE",
+              let credential = activeCredential,
+              credential.isReusable(),
+              let configuration = activeLifecycleConfiguration,
+              configuration.workspaceId == ownerBinding.workspaceId,
+              let cloud = activeCloud as? any DesktopTrustedExecutionIntentCloudAPI else {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
+
+        let requestPaths = requestedPaths
+        let result = try await cloud.fetchTrustedExecutionIntent(
+            accessToken: credential.tokens.accessToken,
+            requestId: admission.requestId,
+            requestedPaths: requestPaths,
+        )
+        guard activeAuthority == authority,
+              activeCredential?.tokens.accessToken == credential.tokens.accessToken,
+              activeLifecycleConfiguration?.workspaceId == ownerBinding.workspaceId,
+              result.validates(
+                ownerBinding: ownerBinding,
+                admission: admission,
+                requestedPaths: requestPaths,
+                now: Date(),
+              ) else {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
+        return result
     }
 
     /// Reads the existing Cloud custody projection through the OAuth credential
@@ -686,6 +1033,121 @@ final class DesktopIdentityLifecycleService: ObservableObject {
             throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
         }
         return readback
+    }
+
+    /// Releases only the exact active lease accepted for the current Desktop
+    /// owner/admission. The terminal path/head/scope digests are supplied by
+    /// the Companion after its post-turn lease check; Cloud validates the
+    /// lease digest again and appends the authoritative release transition.
+    func releaseWriterLeaseAfterVerifiedTerminal(
+        for ownerBinding: DesktopCompanionOwnerBinding,
+        admission: DesktopExecutionAdmissionBinding,
+        localObservation: EngineeringRepositoryObservation,
+        terminalProof: DesktopExecutionOwnerProtocolV2.TerminalProof,
+        now: Date = Date(),
+    ) async throws -> DesktopWriterLeaseCustodyReadback {
+        guard admission.matches(ownerBinding: ownerBinding),
+              terminalProof.canonicalHead.caseInsensitiveCompare(admission.writerLease.expectedHead) == .orderedSame,
+              let authority = activeAuthority,
+              authority.organizationId == ownerBinding.organizationId,
+              authority.workspaceId == ownerBinding.workspaceId,
+              authority.sessionId == ownerBinding.sessionId,
+              authority.deviceId == ownerBinding.deviceId,
+              authority.authorityRevision == ownerBinding.authorityRevision,
+              let credential = activeCredential,
+              credential.isReusable(),
+              let configuration = activeLifecycleConfiguration,
+              configuration.workspaceId == ownerBinding.workspaceId,
+              let cloud = activeCloud as? any DesktopWriterLeaseAuthorityCloudAPI else {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
+
+        let custody = try await fetchWriterLeaseCustodyReadback(
+            for: ownerBinding,
+            localObservation: localObservation,
+            now: now,
+        )
+        guard custody.resolutionStatus == .active,
+              custody.writerAuthority == .active,
+              let lease = custody.lease,
+              lease.leaseId == admission.writerLease.leaseId,
+              lease.ownerId == admission.writerLease.ownerId,
+              lease.executionRunId == admission.writerLease.executionRunId,
+              lease.repositoryBindingId == admission.writerLease.repositoryBindingId,
+              lease.scopeDigest == admission.writerLease.scopeDigest,
+              lease.expectedHead.caseInsensitiveCompare(admission.writerLease.expectedHead) == .orderedSame,
+              lease.allowedRelativePaths == admission.writerLease.allowedRelativePaths,
+              lease.epoch == admission.writerLease.epoch,
+              lease.fencingToken == admission.writerLease.fencingToken,
+              lease.expiresAtDate > now,
+              activeAuthority == authority,
+              activeCredential?.tokens.accessToken == credential.tokens.accessToken else {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
+
+        let released = try await cloud.releaseWriterLease(
+            accessToken: credential.tokens.accessToken,
+            workspaceId: ownerBinding.workspaceId,
+            repositoryBindingId: ownerBinding.goalRepoBindingId,
+            leaseId: lease.leaseId,
+            expectedEpoch: lease.epoch,
+            expectedFencingToken: lease.fencingToken,
+            expectedLeaseDigest: terminalProof.expectedLeaseDigest,
+            terminalProofDigest: terminalProof.terminalProofDigest,
+            canonicalHead: terminalProof.canonicalHead,
+            changedPathsDigest: terminalProof.changedPathsDigest,
+            executionStatus: terminalProof.status,
+            testSummary: terminalProof.testSummary,
+            buildSummary: terminalProof.buildSummary,
+        )
+        guard activeAuthority == authority,
+              activeCredential?.tokens.accessToken == credential.tokens.accessToken,
+              activeLifecycleConfiguration?.workspaceId == ownerBinding.workspaceId,
+              released.authorityScope == "CUSTODY_LEDGER_ONLY",
+              released.repositoryBindingId == ownerBinding.goalRepoBindingId,
+              released.resolutionStatus == .fenced,
+              released.writerAuthority == .released,
+              released.lease?.leaseId == lease.leaseId,
+              released.lease?.epoch == lease.epoch,
+              released.lease?.fencingToken == lease.fencingToken,
+              (released.currentEpoch ?? 0) > lease.epoch,
+              (released.currentFencingToken ?? 0) > lease.fencingToken else {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
+        if let jobId = admission.engineeringExecutionJobId {
+            guard let resultCloud = activeCloud as? any DesktopEngineeringExecutionJobCloudAPI else {
+                throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+            }
+            let terminalStatus = terminalProof.status.uppercased()
+            guard ["COMPLETED", "FAILED", "INTERRUPTED", "CANCELLED"].contains(terminalStatus) else {
+                throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+            }
+            let result = try await resultCloud.persistEngineeringExecutionJobResult(
+                accessToken: credential.tokens.accessToken,
+                jobId: jobId,
+                workspaceId: ownerBinding.workspaceId,
+                deviceId: ownerBinding.deviceId,
+                repositoryBindingId: ownerBinding.goalRepoBindingId,
+                executionRunId: admission.writerLease.executionRunId,
+                writerLeaseId: lease.leaseId,
+                status: terminalStatus,
+                finalHead: terminalProof.canonicalHead,
+                changedPathsDigest: terminalProof.changedPathsDigest,
+                terminalProofDigest: terminalProof.terminalProofDigest,
+                testSummary: terminalProof.testSummary,
+                buildSummary: terminalProof.buildSummary,
+                failureReason: terminalStatus == "COMPLETED" ? nil : terminalProof.status,
+            )
+            guard activeAuthority == authority,
+                  activeCredential?.tokens.accessToken == credential.tokens.accessToken,
+                  activeLifecycleConfiguration?.workspaceId == ownerBinding.workspaceId,
+                  result.jobId == jobId,
+                  result.executionRunId == admission.writerLease.executionRunId,
+                  result.status == terminalStatus else {
+                throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+            }
+        }
+        return released
     }
 
     /// Builds V2 input only from a validated active Goal chain, its exact
@@ -902,6 +1364,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         heartbeatTask?.cancel()
         heartbeatTask = nil
         releaseDesktopLeaseIfHeld()
+        pendingExecutionAdmission = nil
         activeAuthority = nil
         activeCloud = nil
         activeCredential = nil
@@ -1201,6 +1664,17 @@ final class DesktopIdentityLifecycleService: ObservableObject {
             managedRuntime: managedRuntime,
             repositoryBindings: authority.repositoryBindings,
         )
+        if activeAuthority?.deviceId != updated.deviceId
+            || activeAuthority?.sessionId != updated.sessionId
+            || activeAuthority?.organizationId != updated.organizationId
+            || activeAuthority?.workspaceId != updated.workspaceId
+            || activeAuthority?.repositoryId != updated.repositoryId
+            || activeAuthority?.goalId != updated.goalId
+            || activeAuthority?.goalVersionId != updated.goalVersionId
+            || activeAuthority?.goalRepoBindingId != updated.goalRepoBindingId
+            || activeAuthority?.authorityRevision != updated.authorityRevision {
+            pendingExecutionAdmission = nil
+        }
         activeAuthority = updated
         onAuthorityChanged?(updated)
         return updated
@@ -1765,6 +2239,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
             managedRuntime: managedRuntime,
             repositoryBindings: managedRepositoryBindings,
         )
+        pendingExecutionAdmission = nil
         activeAuthority = authority
         await issueReadonlyCapabilityIfAvailable(
             accessToken: accessToken,
@@ -1974,6 +2449,8 @@ final class DesktopIdentityLifecycleService: ObservableObject {
                     snapshot.lastHeartbeatAt = Date()
                     snapshot.message = "Cloud heartbeat 已確認 device binding"
                     await refreshReadonlyCapabilityIfNeeded(authority: authority)
+                    guard !Task.isCancelled, activeAuthority == authority else { return }
+                    onHeartbeat?()
                     try await Task.sleep(nanoseconds: heartbeatIntervalNanoseconds)
                 } catch is CancellationError {
                     return
@@ -1992,6 +2469,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         heartbeatTask?.cancel()
         heartbeatTask = nil
         releaseDesktopLeaseIfHeld()
+        pendingExecutionAdmission = nil
         activeAuthority = nil
         activeCloud = nil
         activeCredential = nil

@@ -1,9 +1,16 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import {
   createManagedCompanionRuntime,
+  createManagedSourceMutationRuntime,
   createProductionManagedCompanionRuntime,
+  createProductionManagedSourceMutationRuntime,
   managedCodexAppServerEnvironment,
+  resolveVerifiedBundledCodexRuntime,
   type AuthenticatedCloudMaterialAuthorizationTransport,
   type AuthoritativeWorkContextReader,
   type CodexAppServerTransport,
@@ -68,6 +75,26 @@ function ownerInput() {
   return { input, counters: () => ({ provisioningCalls, executionCalls }) };
 }
 
+function codexRuntimeFixture() {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "planloop-managed-codex-")));
+  const binaryPath = join(root, "codex", "bin", "codex");
+  mkdirSync(join(root, "codex", "bin"), { recursive: true });
+  const artifact = Buffer.from("#!/bin/sh\nexit 0\n", "utf8");
+  writeFileSync(binaryPath, artifact);
+  chmodSync(binaryPath, 0o755);
+  writeFileSync(join(root, "runtime-manifest.json"), JSON.stringify({
+    manifest_version: 1,
+    codex_runtime: {
+      status: "INCLUDED",
+      relative_path: "codex/bin/codex",
+      version: "0.157.1",
+      source_release_url: "https://github.com/openai/codex/releases/download/rust-v0.157.1/codex-aarch64-apple-darwin.tar.gz",
+      artifact_sha256: createHash("sha256").update(artifact).digest("hex"),
+    },
+  }));
+  return { root, binaryPath };
+}
+
 test("construction exposes only bounded ingress and trusted-runtime operations", () => {
   const { input, counters } = ownerInput();
   const companion = createManagedCompanionRuntime(input);
@@ -96,24 +123,81 @@ test("construction requires explicit trusted runtime and owner channels", () => 
   );
 });
 
+test("source-mutation runtime constructs from the existing ingress without TrustedOperatorRuntime", () => {
+  const { input } = ownerInput();
+  const sourceMutation = createManagedSourceMutationRuntime({
+    provider: input.provider,
+    reader: input.reader,
+    delegate: input.delegate,
+    createTransport: input.createTransport,
+  });
+
+  assert.deepEqual(Object.keys(sourceMutation), ["ingress"]);
+  assert.equal(typeof sourceMutation.ingress.run, "function");
+  assert.equal("execute" in sourceMutation, false);
+  assert.equal("recoverPending" in sourceMutation, false);
+});
+
 test("production construction wires the real providers without starting them", () => {
   const { input, counters } = ownerInput();
   const { provider: _fixtureProvider, createTransport: _fixtureTransport, ...owner } = input;
   void _fixtureProvider;
   void _fixtureTransport;
-  const companion = createProductionManagedCompanionRuntime({
-    ...owner,
-    canonicalRepositoryPath: "/private/tmp/planloop-companion-canonical",
-    isolatedWorkspaceRoot: "/private/tmp",
-    codexHomePath: "/private/tmp/PlanLoop Desktop/Managed Companion/codex-home",
-    codexBinaryPath: "/usr/bin/true",
-    gitCommandRunner: async () => {
-      throw new Error("Git must remain lazy until an admitted execution run");
-    },
-  });
+  const fixture = codexRuntimeFixture();
+  try {
+    const verified = resolveVerifiedBundledCodexRuntime(fixture.root);
+    assert.equal(verified.binaryPath, fixture.binaryPath);
+    assert.equal(verified.version, "0.157.1");
+    const companion = createProductionManagedCompanionRuntime({
+      ...owner,
+      canonicalRepositoryPath: "/private/tmp/planloop-companion-canonical",
+      isolatedWorkspaceRoot: "/private/tmp",
+      codexHomePath: "/private/tmp/PlanLoop Desktop/Managed Companion/codex-home",
+      runtimeDirectory: fixture.root,
+      gitCommandRunner: async () => {
+        throw new Error("Git must remain lazy until an admitted execution run");
+      },
+    });
 
-  assert.deepEqual(Object.keys(companion).sort(), ["execute", "ingress", "recoverPending"]);
-  assert.deepEqual(counters(), { provisioningCalls: 0, executionCalls: 0 });
+    assert.deepEqual(Object.keys(companion).sort(), ["execute", "ingress", "recoverPending"]);
+    assert.deepEqual(counters(), { provisioningCalls: 0, executionCalls: 0 });
+  } finally {
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test("production source-mutation runtime verifies bundled Codex and composes ingress without material channels", () => {
+  const { input, counters } = ownerInput();
+  const {
+    provider: _fixtureProvider,
+    createTransport: _fixtureTransport,
+    trustedOperatorRuntimeEnabled: _trustedOperatorRuntimeEnabled,
+    authenticatedCloudRuntimeChannels: _authenticatedCloudRuntimeChannels,
+    ...owner
+  } = input;
+  void _fixtureProvider;
+  void _fixtureTransport;
+  void _trustedOperatorRuntimeEnabled;
+  void _authenticatedCloudRuntimeChannels;
+  const fixture = codexRuntimeFixture();
+  try {
+    const sourceMutation = createProductionManagedSourceMutationRuntime({
+      ...owner,
+      canonicalRepositoryPath: "/private/tmp/planloop-companion-canonical",
+      isolatedWorkspaceRoot: "/private/tmp",
+      codexHomePath: "/private/tmp/PlanLoop Desktop/Managed Companion/codex-home",
+      runtimeDirectory: fixture.root,
+      gitCommandRunner: async () => {
+        throw new Error("Git must remain lazy until an admitted execution run");
+      },
+    });
+
+    assert.deepEqual(Object.keys(sourceMutation), ["ingress"]);
+    assert.equal(typeof sourceMutation.ingress.run, "function");
+    assert.deepEqual(counters(), { provisioningCalls: 0, executionCalls: 0 });
+  } finally {
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
 });
 
 test("production construction rejects non-absolute provider paths", () => {
@@ -127,12 +211,81 @@ test("production construction rejects non-absolute provider paths", () => {
       canonicalRepositoryPath: "relative/repository",
       isolatedWorkspaceRoot: "/private/tmp",
       codexHomePath: "/private/tmp/PlanLoop Desktop/Managed Companion/codex-home",
-      codexBinaryPath: "/usr/bin/true",
+      runtimeDirectory: "/private/tmp/missing-runtime",
     }),
     error => error instanceof Error
       && error.name === "ProductionManagedCompanionRuntimeConstructionError"
       && (error as Error & { code?: string }).code === "CANONICAL_REPOSITORY_PATH_REQUIRED",
   );
+});
+
+test("production Codex source fails closed when the bundle manifest has no packaged product binary", () => {
+  const { input } = ownerInput();
+  const { provider: _fixtureProvider, createTransport: _fixtureTransport, ...owner } = input;
+  void _fixtureProvider;
+  void _fixtureTransport;
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "planloop-no-codex-")));
+  writeFileSync(join(root, "runtime-manifest.json"), JSON.stringify({
+    manifest_version: 1,
+    codex_runtime: { status: "NOT_INCLUDED" },
+  }));
+  try {
+    assert.throws(
+      () => createProductionManagedCompanionRuntime({
+        ...owner,
+        canonicalRepositoryPath: "/private/tmp/planloop-companion-canonical",
+        isolatedWorkspaceRoot: "/private/tmp",
+        codexHomePath: "/private/tmp/PlanLoop Desktop/Managed Companion/codex-home",
+        runtimeDirectory: root,
+      }),
+      error => error instanceof Error
+        && error.name === "ProductionManagedCompanionRuntimeConstructionError"
+        && (error as Error & { code?: string }).code === "CODEX_BINARY_PROVENANCE_REQUIRED",
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Codex manifest digest mismatch and noncanonical executable path fail closed", () => {
+  const fixture = codexRuntimeFixture();
+  try {
+    writeFileSync(fixture.binaryPath, "changed");
+    assert.throws(() => resolveVerifiedBundledCodexRuntime(fixture.root), /CODEX_RUNTIME_BINARY_DIGEST_MISMATCH/);
+    writeFileSync(join(fixture.root, "runtime-manifest.json"), JSON.stringify({
+      manifest_version: 1,
+      codex_runtime: {
+        status: "INCLUDED",
+        relative_path: "other/codex",
+        version: "0.157.1",
+        source_release_url: "https://github.com/openai/codex/releases/download/rust-v0.157.1/codex-aarch64-apple-darwin.tar.gz",
+        artifact_sha256: createHash("sha256").update("changed").digest("hex"),
+      },
+    }));
+    assert.throws(() => resolveVerifiedBundledCodexRuntime(fixture.root), /CODEX_RUNTIME_PROVENANCE_INVALID/);
+  } finally {
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test("Codex resolver rejects non-pinned release version and source", () => {
+  const fixture = codexRuntimeFixture();
+  const manifestPath = join(fixture.root, "runtime-manifest.json");
+  try {
+    const validManifest = JSON.parse(readFileSync(manifestPath, "utf8")) as {
+      manifest_version: number;
+      codex_runtime: Record<string, unknown>;
+    };
+    for (const codexRuntime of [
+      { ...validManifest.codex_runtime, version: "0.157.2" },
+      { ...validManifest.codex_runtime, source_release_url: "https://vendor.example/codex" },
+    ]) {
+      writeFileSync(manifestPath, JSON.stringify({ ...validManifest, codex_runtime: codexRuntime }));
+      assert.throws(() => resolveVerifiedBundledCodexRuntime(fixture.root), /CODEX_RUNTIME_PROVENANCE_INVALID/);
+    }
+  } finally {
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
 });
 
 test("managed Codex app-server receives only its isolated home environment", () => {

@@ -6,6 +6,7 @@ import {
   parseCapabilityHello,
   parseCompanionOwnerBinding,
   parseDirectiveRequest,
+  parseExecutionAdmissionBinding,
   parseEvidenceEnvelope,
   parseExecutionEvent,
   parseThreadBinding,
@@ -73,6 +74,27 @@ function lease() {
   };
 }
 
+function executionAdmissionBinding(overrides: Record<string, unknown> = {}) {
+  return {
+    contractVersion: 1,
+    messageType: "execution.admission.binding",
+    requestId: "request-1",
+    ownerBindingId: "owner-binding-1",
+    organizationId: "organization-1",
+    workspaceId: "workspace-1",
+    sessionId: "session-1",
+    deviceId: "device-1",
+    repositoryId: "repository-1",
+    goalId: "goal-1",
+    goalVersionId: "goal-version-1",
+    repositoryBindingId: "repo-binding-1",
+    authorityRevision: 1,
+    scopeApprovalId: "scope-approval-1",
+    writerLease: { ...lease(), ownerId: "device-1" },
+    ...overrides,
+  };
+}
+
 describe("execution companion bridge contracts", () => {
   it("parses a token-free Desktop owner binding and rejects drift or unknown capability references", () => {
     const binding = {
@@ -129,6 +151,31 @@ describe("execution companion bridge contracts", () => {
     expect(() => assertLeaseUsable(parsed, Date.parse("2099-01-01T00:01:00.000Z"), 2)).toThrow(/fencing/);
   });
 
+  it("parses a separate per-run admission binding and rejects drift at both envelope levels", () => {
+    const parsed = parseExecutionAdmissionBinding(
+      executionAdmissionBinding(),
+      Date.parse("2099-01-01T00:01:00.000Z"),
+    );
+    expect(parsed.writerLease.executionRunId).toBe("run-1");
+    expect(parsed.writerLease.allowedRelativePaths).toEqual(["packages/shared-contracts"]);
+    expect(() => parseExecutionAdmissionBinding(
+      { ...executionAdmissionBinding(), bearerToken: "must-not-cross" },
+      Date.parse("2099-01-01T00:01:00.000Z"),
+    )).toThrow(/unknown field/);
+    expect(() => parseExecutionAdmissionBinding(
+      executionAdmissionBinding({ writerLease: { ...lease(), ownerId: "device-1", token: "must-not-cross" } }),
+      Date.parse("2099-01-01T00:01:00.000Z"),
+    )).toThrow(/unknown field/);
+    expect(() => parseExecutionAdmissionBinding(
+      executionAdmissionBinding({ repositoryBindingId: "other-repo-binding" }),
+      Date.parse("2099-01-01T00:01:00.000Z"),
+    )).toThrow(/active WriterLease/);
+    expect(() => parseExecutionAdmissionBinding(
+      executionAdmissionBinding(),
+      Date.parse("2099-01-01T00:10:00.000Z"),
+    )).toThrow(/expired/);
+  });
+
   it("negotiates capabilities fail-closed when a required feature is absent", () => {
     const hello = parseCapabilityHello({
       contractVersion: 1,
@@ -147,6 +194,26 @@ describe("execution companion bridge contracts", () => {
     expect(() => negotiateCapabilities({ ...hello, expiresAt: "2098-12-31T23:59:00.000Z" }, peer, Date.parse(now))).toThrow(/Local capability hello expired/);
     expect(() => negotiateCapabilities(hello, { ...peer, expiresAt: "2098-12-31T23:59:00.000Z" }, Date.parse(now))).toThrow(/Peer capability hello expired/);
     expect(negotiateCapabilities({ ...hello, expiresAt: "2099-01-01T00:05:00.000Z" }, peer, Date.parse(now)).expiresAt).toBe("2099-01-01T00:05:00.000Z");
+  });
+
+  it("preserves V1 capability hello while advertising the independently versioned directive V2", () => {
+    const hello = parseCapabilityHello({
+      contractVersion: 1,
+      messageType: "capability.hello",
+      nodeId: "companion-1",
+      role: "EXECUTION_COMPANION",
+      supportedVersions: [1, 2],
+      features: [...BRIDGE_FEATURES],
+      requiredFeatures: [],
+      issuedAt: now,
+      expiresAt: later,
+    });
+    const peer = parseCapabilityHello({ ...hello, nodeId: "adapter-1", role: "CODEX_APP_SERVER_ADAPTER" });
+    expect(hello.contractVersion).toBe(1);
+    expect(hello.supportedVersions).toEqual([1, 2]);
+    expect(negotiateCapabilities(hello, peer, Date.parse(now)).contractVersion).toBe(1);
+    expect(() => parseCapabilityHello({ ...hello, supportedVersions: [1, 2, 2] })).toThrow(/version/);
+    expect(() => parseCapabilityHello({ ...hello, supportedVersions: [1, 3] })).toThrow(/version/);
   });
 
   it("parses sequenced events with safe errors and no secret text", () => {

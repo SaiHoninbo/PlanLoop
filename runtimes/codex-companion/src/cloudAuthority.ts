@@ -9,6 +9,7 @@ import {
   type CodexExecutionAdmission,
   type InterruptAdmissionRequest,
   type ReplacementAdmissionRequest,
+  type TerminalReleaseProof,
   type TurnAdmissionRequest,
 } from "./admission.js";
 
@@ -34,7 +35,7 @@ export interface ManagedExecutionAuthority {
   /** Must perform a new Cloud custody readback and a new repository readback. */
   read(binding: CodexExecutionBinding): Promise<FreshCloudAuthorityReadback>;
   /** Must append the normal terminal/release transition in Cloud custody. */
-  release(binding: CodexExecutionBinding, proof: { threadId: string; turnId: string; status: string }): Promise<void>;
+  release(binding: CodexExecutionBinding, proof: TerminalReleaseProof): Promise<void>;
 }
 
 function fail(message: string): never {
@@ -103,7 +104,7 @@ export class CloudWriterAuthorityAdapter implements CodexExecutionAdmission {
     await this.local.admitReplacement({ ...request, freshRepository: fresh.repository, replacementLease: lease });
   }
 
-  async releaseAfterTerminal(binding: CodexExecutionBinding, proof: { threadId: string; turnId: string; status: string }): Promise<void> {
+  async releaseAfterTerminal(binding: CodexExecutionBinding, proof: TerminalReleaseProof): Promise<void> {
     assertBindingIntegrity(binding);
     assertTerminalProof(proof);
     if (!binding.threadId || binding.threadId !== proof.threadId) fail("terminal proof thread does not match the bound thread.");

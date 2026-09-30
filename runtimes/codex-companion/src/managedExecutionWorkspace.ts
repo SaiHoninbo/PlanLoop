@@ -1,6 +1,21 @@
 import { resolve } from "node:path";
+import { isRelativePathWithinAllowedPath } from "@planloop/shared-contracts";
 import { createExecutionBinding, type AuthorityLeaseSnapshot, type CodexExecutionBinding, type CodexExecutionBindingInput, type RepositoryReadback } from "./executionBinding.js";
 import type { ChangedPathSnapshot, IsolatedWorkspace, IsolatedWorkspaceProvider } from "./isolatedWorkspace.js";
+
+/**
+ * Owner-held lease scope passed only after the trusted directive executor has
+ * cross-checked it against the current Cloud admission binding. It is never
+ * reconstructed from a directive request.
+ */
+export interface ManagedExecutionWriterLeaseScope {
+  executionRunId: string;
+  leaseId: string;
+  repositoryBindingId: string;
+  expectedHead: string;
+  scopeDigest: string;
+  allowedRelativePaths: readonly string[];
+}
 
 /** The immutable Goal/repository identity admitted for one managed run. */
 export interface ManagedExecutionRunBinding {
@@ -10,6 +25,8 @@ export interface ManagedExecutionRunBinding {
   /** Required by write-capable ingress; names the Goal-owned branch. */
   branchRef?: string;
   execution: CodexExecutionBindingInput;
+  /** Internal post-run scope check input, populated by the trusted V2 executor. */
+  writerLeaseScope?: ManagedExecutionWriterLeaseScope;
 }
 
 export interface ManagedExecutionBindingReadback {
@@ -58,6 +75,11 @@ export interface ManagedExecutionWorkspaceContext extends IsolatedWorkspace {
   readonly authorityReadback: ManagedExecutionAuthorityReadback;
 }
 
+export interface VerifiedWriterLeaseTerminalEvidence {
+  readonly canonicalHead: string;
+  readonly changedPaths: readonly string[];
+}
+
 export interface ManagedExecutionWorkspaceLifecycleOptions {
   provider: IsolatedWorkspaceProvider;
   authority: ManagedExecutionAuthorityPort;
@@ -77,6 +99,20 @@ function assertRunBinding(input: ManagedExecutionRunBinding): void {
   if (!input.execution || typeof input.execution !== "object") throw new Error("MANAGED_BINDING_REQUIRED: execution binding is missing.");
   if (input.execution.goalVersionId !== input.goalVersionId) throw new Error("MANAGED_BINDING_MISMATCH: Goal identity does not match the execution binding.");
   if (input.execution.repositoryBindingId !== input.repositoryBindingId) throw new Error("MANAGED_BINDING_MISMATCH: repository identity does not match the execution binding.");
+  if (input.writerLeaseScope !== undefined) {
+    const scope = input.writerLeaseScope;
+    if (!scope || typeof scope !== "object"
+      || scope.executionRunId !== input.execution.executionRunId
+      || scope.leaseId !== input.execution.leaseId
+      || scope.repositoryBindingId !== input.repositoryBindingId
+      || scope.expectedHead !== input.execution.expectedHead
+      || typeof scope.scopeDigest !== "string" || scope.scopeDigest.length === 0
+      || !Array.isArray(scope.allowedRelativePaths) || scope.allowedRelativePaths.length === 0 || scope.allowedRelativePaths.length > 2_048
+      || scope.allowedRelativePaths.some(path => typeof path !== "string" || path.length === 0)
+      || new Set(scope.allowedRelativePaths).size !== scope.allowedRelativePaths.length) {
+      throw new Error("MANAGED_WRITER_SCOPE_INVALID: owner-held WriterLease scope does not match the execution binding.");
+    }
+  }
 }
 
 function assertWorkspaceIdentity(workspace: IsolatedWorkspace, expectedHead: string): void {
@@ -151,7 +187,11 @@ export class ManagedExecutionWorkspaceLifecycle {
     return this.workspace;
   }
 
-  async run<T>(bindingInput: ManagedExecutionRunBinding, callback: (workspace: ManagedExecutionWorkspaceContext) => Promise<T>): Promise<T> {
+  async run<T>(
+    bindingInput: ManagedExecutionRunBinding,
+    callback: (workspace: ManagedExecutionWorkspaceContext) => Promise<T>,
+    onWriterLeaseScopeVerified?: (evidence: VerifiedWriterLeaseTerminalEvidence) => void | Promise<void>,
+  ): Promise<T> {
     assertRunBinding(bindingInput);
     if (typeof callback !== "function") throw new Error("MANAGED_WORKSPACE_CALLBACK_REQUIRED: an execution callback is required.");
     if (this.busy) throw new Error("MANAGED_WORKSPACE_OVERLAP: another managed execution workspace is active.");
@@ -164,6 +204,9 @@ export class ManagedExecutionWorkspaceLifecycle {
     let result!: T;
     let runFailure: unknown;
     let disposalFailure: unknown;
+    let callbackStarted = false;
+    let verifiedTerminalEvidence: VerifiedWriterLeaseTerminalEvidence | undefined;
+    let terminalHead: string | undefined;
     try {
       const expectedHead = bindingInput.execution.expectedHead;
       if (bindingInput.branchRef !== undefined) {
@@ -197,6 +240,7 @@ export class ManagedExecutionWorkspaceLifecycle {
       const authorityReadback = await this.options.authority.read(binding, workspace, bindingInput.expectedBranch);
       assertAuthorityReadback(authorityReadback, binding, workspace, bindingInput.expectedBranch);
 
+      callbackStarted = true;
       result = await callback({
         ...workspace,
         repositoryPath: workspace.path,
@@ -209,6 +253,7 @@ export class ManagedExecutionWorkspaceLifecycle {
       });
 
       const finalHead = await this.options.provider.readHead(workspace.path);
+      terminalHead = finalHead;
       if (finalHead !== expectedHead) {
         safeToDispose = false;
         runFailure = new Error("MANAGED_WORKSPACE_HEAD_ADVANCED: managed execution changed the workspace HEAD; custody handoff is required before disposal.");
@@ -222,6 +267,49 @@ export class ManagedExecutionWorkspaceLifecycle {
       }
     } catch (error) {
       runFailure = runFailure ?? error;
+    }
+
+    // The trusted V2 source-mutation path carries a Cloud-verified, owner-held
+    // WriterLease ceiling. Inspect the isolated worktree after the Codex turn
+    // and before allowing terminal custody release or workspace disposal.
+    // This detects and rejects out-of-scope resulting changes; it is not an
+    // OS sandbox and cannot prevent a transient write that is later reverted.
+    const leaseScope = bindingInput.writerLeaseScope;
+    if (workspace && callbackStarted && leaseScope) {
+      try {
+        const changedPaths = await this.options.provider.readChangedPaths(workspace.path);
+        if (!Array.isArray(changedPaths) || changedPaths.some(path => typeof path !== "string" || path.length === 0)) {
+          throw new Error("MANAGED_WRITER_SCOPE_READBACK_INVALID: isolated worktree change readback is invalid.");
+        }
+        const outOfScope = changedPaths.filter(path => !leaseScope.allowedRelativePaths.some(allowed => isRelativePathWithinAllowedPath(path, allowed)));
+        if (outOfScope.length > 0) {
+          safeToDispose = false;
+          const violation = new Error(`MANAGED_WRITER_SCOPE_VIOLATION: ${outOfScope.length} observed changed path(s) are outside the verified WriterLease scope; worktree retained for reconciliation.`);
+          runFailure = runFailure ? aggregateFailures(runFailure, violation) : violation;
+        } else if (changedPaths.length > 0) {
+          // A dirty admitted Goal worktree is evidence for the existing
+          // custody/integration path and must not be discarded as a fixture.
+          safeToDispose = false;
+        }
+        if (runFailure === undefined && terminalHead) {
+          verifiedTerminalEvidence = { canonicalHead: terminalHead, changedPaths: [...changedPaths].sort() };
+        }
+      } catch (error) {
+        safeToDispose = false;
+        runFailure = runFailure ? aggregateFailures(runFailure, error) : error;
+      }
+    }
+
+    // Consumers such as terminal WriterLease release receive evidence only
+    // after HEAD stability, canonical-repository non-overlap, and exact
+    // post-run lease-scope checks have all succeeded.
+    if (verifiedTerminalEvidence && onWriterLeaseScopeVerified && runFailure === undefined) {
+      try {
+        await onWriterLeaseScopeVerified(verifiedTerminalEvidence);
+      } catch (error) {
+        safeToDispose = false;
+        runFailure = error;
+      }
     }
 
     if (workspace && safeToDispose) {

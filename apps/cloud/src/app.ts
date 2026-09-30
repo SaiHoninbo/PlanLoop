@@ -14,12 +14,12 @@ import { validateCloudHumanAccessToken, validateCloudflareAccessAssertion, type 
 import { approveEnrollmentRequest, requestDeviceEnrollment, recordHeartbeat, type DeviceStore } from "./deviceService.js";
 import { issueAuthoritySnapshot, type AuthoritySnapshotStore } from "./authoritySnapshotService.js";
 import type { DesktopConcurrencyStore } from "./desktopConcurrencyService.js";
-import { parseAuthoritySnapshotRequest, parseControlAccessExchangeRequest, parseProviderGoalBindingAttestationRequest, parseGoalLifecycleCloseoutAttestationRequest } from "@planloop/shared-contracts";
+import { parseAuthoritySnapshotRequest, parseControlAccessExchangeRequest, parseControlAuthoritySnapshotV2, parseExecutionAdmissionRequestV1, parseProviderGoalBindingAttestationRequest, parseGoalLifecycleCloseoutAttestationRequest } from "@planloop/shared-contracts";
 import { issueDeviceRepoDiscoveryExchange } from "./workspaceRepoDiscoveryService.js";
 import { bindDeclaredRepository, declareRepositoryForDevice, listDeclaredRepositories, resolveDeclaredRepositoryAlias } from "./repoLocalAuthorityService.js";
 import { executeOwnerSubjectReadback, executeOwnerSubjectRebind, type OwnerSubjectReadbackRuntime, type OwnerSubjectRebindRuntime } from "./ownerSubjectRebindService.js";
 import { readWriterLeaseCustody, recoverOrphanedWriter, releaseWriterLease, type WriterLeaseCustodyStore } from "./writerLeaseRecoveryService.js";
-import { admitPlatformBootstrap, type PlatformBootstrapRuntime, validatePlatformBootstrapOperatorKey } from "./platformBootstrapService.js";
+import { admitPlatformBootstrap, readPlatformMigrationHistory, type PlatformBootstrapRuntime, validatePlatformBootstrapOperatorKey } from "./platformBootstrapService.js";
 import { completeBootstrapOauth, startBootstrapOauth, type BootstrapOauthRuntime } from "./bootstrapOauthService.js";
 import { executeProviderBindingReconciliation, providerReconciliationIdentityFromValidated, type ProviderBindingReconciliationOperatorIdentity, type ProviderBindingReconciliationRuntime } from "./providerBindingReconciliationService.js";
 import {
@@ -42,6 +42,10 @@ import { createGoalClaim, evaluateAndPersistGoalClosure, linkGoalClaimEvidence, 
 import { appendResourceLedgerEntry, readGoalResourceBalances } from "./resourceLedgerService.js";
 import { readAuthoritativeEngineeringWorkStatus } from "./engineeringWorkStatusService.js";
 import { readFreshSessionWorkContext } from "./freshSessionWorkContextService.js";
+import { freezeExecutionScope } from "./executionScopeApprovalService.js";
+import { admitExecutionAndIssueWriterLease } from "./executionAdmissionService.js";
+import { claimPendingEngineeringExecutionJob, persistEngineeringExecutionTerminalResult } from "./engineeringExecutionJobService.js";
+import { MAX_REQUESTED_PATHS, projectTrustedExecutionIntent } from "./trustedExecutionIntentProjection.js";
 import { resolveFreshSessionWorkContextDiscovery, type FreshSessionRepositoryResolution, type FreshSessionWorkspaceResolution } from "./freshSessionWorkContextDiscoveryService.js";
 import { consumeMaterialAuthorization, readMaterialAuthorization } from "./materialAuthorizationService.js";
 import { issueManagedTransportBootstrap, type ManagedTransportBootstrapRuntime } from "./managedTransportBootstrapService.js";
@@ -213,6 +217,7 @@ const capabilityPolicyUpdateSchema = z.object({
 const capabilityPolicyQuerySchema = z.object({ organizationId: uuid }).strict();
 const goalVersionCreateSchema = z.object({ goalId: uuid, workspaceId: uuid, version: z.number().int().positive(), contractPayload: z.unknown(), contractSchemaVersion: z.number().int().positive(), status: z.enum(["DRAFT", "ACTIVE", "SUPERSEDED", "ARCHIVED"]).optional() }).strict();
 const goalBindingRequestSchema = z.object({ workspaceId: uuid, sessionId: uuid, goalId: uuid, goalVersionId: uuid, expectedAuthorityRevision: z.number().int().positive(), repositoryId: uuid, canonicalRemoteIdentity: z.string().min(1), branch: z.string().min(1), inheritedHead: z.string().min(1), inheritedStatusDigest: z.string().min(1) }).strict();
+const executionScopeApprovalCreateSchema = z.object({ workspaceId: uuid, goalVersionId: uuid, repositoryBindingId: uuid, planPayload: z.unknown(), allowedRelativePaths: z.array(z.string()).min(1).max(2_048) }).strict();
 const goalVersionTransitionSchema = z.object({ workspaceId: uuid, toStatus: z.enum(["DRAFT", "ACTIVE", "SUPERSEDED", "ARCHIVED"]), changeReason: z.string().trim().min(1), diffDigest: z.string().regex(/^[a-f0-9]{64}$/i), evidenceValidityImpact: z.string().trim().min(1), planInvalidationAssessment: z.string().trim().min(1) }).strict();
 const goalLifecyclePathSchema = z.object({ goalId: uuid }).strict();
 const goalLifecycleQuerySchema = z.object({ workspaceId: uuid }).strict();
@@ -249,6 +254,9 @@ const writerLeaseReleaseSchema = z.object({
   terminalProofDigest: z.string().regex(/^[a-f0-9]{64}$/),
   canonicalHead: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/),
   changedPathsDigest: z.string().regex(/^[a-f0-9]{64}$/),
+  executionStatus: z.enum(["completed", "interrupted", "failed", "cancelled"]).optional(),
+  testSummary: z.string().trim().min(1).max(512).nullable().optional(),
+  buildSummary: z.string().trim().min(1).max(512).nullable().optional(),
   terminalAt: z.string().datetime({ offset: true }).optional(),
 }).strict();
 const goalTerminalizationSchema = z.object({ workspaceId: uuid, sessionId: uuid, deviceId: uuid, membershipId: uuid, repositoryId: uuid, expectedAuthorityRevision: z.number().int().positive(), expectedHead: z.string().trim().min(1), providerGoalId: z.string().trim().min(1), providerThreadId: z.string().trim().min(1), providerState: z.literal("BLOCKED"), terminalizationMode: z.enum(["BOUND_GOAL", "ADMINISTRATIVE_PRE_BINDING_RECOVERY"]).optional(), reason: z.string().trim().min(1), idempotencyKey: z.string().trim().min(1) }).strict();
@@ -307,6 +315,22 @@ const engineeringWorkStatusQuerySchema = z.object({
 }).strict();
 const pmBootstrapQuerySchema = z.object({ intentId: engineeringIntentIdSchema, workspaceId: uuid }).strict();
 const genesisAdmissionSchema = z.object({ operationId: uuid, organizationId: uuid, workspaceId: uuid, repositoryId: uuid, sessionId: uuid, deviceId: uuid, membershipId: uuid, goalId: uuid.optional(), goalVersionId: uuid.optional(), goalVersion: z.number().int().positive().optional(), goalContractDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(), goalContractPayload: z.unknown().optional(), goalContractSchemaVersion: z.number().int().positive().optional(), goalRef: z.string().trim().min(1).max(256).optional(), goalRepoBindingId: uuid.optional(), expectedAuthorityRevision: z.number().int().positive(), canonicalRemoteIdentity: z.string().trim().min(1).max(2048), branch: z.string().trim().min(1).max(255), inheritedHead: z.string().trim().min(1).max(256), inheritedStatusDigest: z.string().regex(/^[a-f0-9]{64}$/), providerGoalId: z.string().trim().min(1).max(256).optional(), providerThreadId: z.string().trim().min(1).max(512).optional(), providerThreadBindingId: uuid.optional(), providerAttestationId: uuid.optional(), providerEvidenceDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(), deviceRepositoryLocationId: uuid, deviceRepositoryLocationRevision: z.number().int().positive(), deviceRepositoryPathDigest: z.string().regex(/^[a-f0-9]{64}$/), deviceRepositoryObservedAt: z.string().datetime({ offset: true }), proofRequestId: uuid, proofNonce: z.string().regex(/^[A-Za-z0-9_-]{8,256}$/), proofIssuedAt: z.string().datetime({ offset: true }), deviceProofDigest: z.string().regex(/^[a-f0-9]{64}$/), deviceKeySignature: z.string().regex(/^[A-Za-z0-9_-]{80,128}$/).optional(), requestDigest: z.string().regex(/^[a-f0-9]{64}$/).optional() }).strict();
+const engineeringExecutionJobClaimSchema = z.object({ workspaceId: uuid, sessionId: uuid, deviceId: uuid }).strict();
+const engineeringExecutionJobTerminalResultSchema = z.object({
+  workspaceId: uuid,
+  deviceId: uuid,
+  repositoryBindingId: uuid,
+  executionRunId: uuid,
+  writerLeaseId: z.string().trim().min(1).max(256),
+  status: z.enum(["COMPLETED", "FAILED", "INTERRUPTED", "CANCELLED"]),
+  finalHead: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i),
+  changedPaths: z.array(z.string().min(1).max(512)).max(10_000).optional(),
+  changedPathsDigest: z.string().regex(/^[a-f0-9]{64}$/i),
+  terminalProofDigest: z.string().regex(/^[a-f0-9]{64}$/i),
+  testSummary: z.string().trim().min(1).max(512).nullable().optional(),
+  buildSummary: z.string().trim().min(1).max(512).nullable().optional(),
+  failureReason: z.string().max(2_048).nullable().optional(),
+}).strict();
 const providerGoalAdoptionSchema = z.object({
   organizationId: uuid,
   workspaceId: uuid,
@@ -1055,6 +1079,21 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
     } catch (error) {
       const domain = asCloudError(error, "PLATFORM_BOOTSTRAP_REJECTED", 400);
       return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.get("/v1/operator/platform-migration-history", async (request, reply) => {
+    try {
+      if (!dependencies.platformBootstrap) throw new CloudDomainError("PLATFORM_BOOTSTRAP_DISABLED", "platform bootstrap is disabled", 404);
+      const result = await readPlatformMigrationHistory(
+        dependencies.platformBootstrap,
+        operatorOperationId(request),
+        operatorKey(request),
+      );
+      return reply.header("cache-control", "no-store").send(result);
+    } catch (error) {
+      const domain = asCloudError(error, "PLATFORM_MIGRATION_READBACK_REJECTED", 403);
+      return reply.header("cache-control", "no-store").code(domain.httpStatus).send({ error: domain.code });
     }
   });
 
@@ -2163,6 +2202,231 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       return reply.send(projectPmBootstrap(await readEngineeringIntent(dependencies.engineeringIntentPrisma, query.intentId, identity.organizationId, query.workspaceId)));
     } catch (error) {
       const domain = asCloudError(error, "PM_BOOTSTRAP_READ_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post<{ Params: { goalId: string } }>("/v1/goals/:goalId/execution-scope-approvals", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.goalBindingPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "Goal scope approval persistence is not configured", 503);
+      const params = goalLifecyclePathSchema.parse(request.params);
+      const body = executionScopeApprovalCreateSchema.parse(request.body);
+      const identity = await validateHumanBearer(request, dependencies);
+      const membership = await dependencies.resolveMembership(identity, body.workspaceId);
+      if (!membership.membershipActive || !membership.userId || !["workspace_owner", "workspace_admin"].includes(membership.role)) {
+        throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
+      }
+      const result = await freezeExecutionScope(dependencies.goalBindingPrisma, {
+        organizationId: identity.organizationId,
+        workspaceId: body.workspaceId,
+        goalId: params.goalId,
+        goalVersionId: body.goalVersionId,
+        repositoryBindingId: body.repositoryBindingId,
+        approvedByUserId: membership.userId,
+        planPayload: body.planPayload,
+        allowedRelativePaths: body.allowedRelativePaths,
+      });
+      return reply.code(201).send(result);
+    } catch (error) {
+      const domain = asCloudError(error, "EXECUTION_SCOPE_APPROVAL_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post("/v1/execution-admissions", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.goalBindingPrisma || !dependencies.writerLeaseCustody) {
+        throw new CloudDomainError("RUNTIME_NOT_READY", "execution admission persistence is not configured", 503);
+      }
+      let signedRequest;
+      try { signedRequest = parseExecutionAdmissionRequestV1(request.body); }
+      catch { throw new CloudDomainError("INVALID_EXECUTION_ADMISSION_REQUEST", "execution admission request is invalid", 400); }
+      const identity = await validateHumanBearer(request, dependencies);
+      const membership = await dependencies.resolveMembership(identity, signedRequest.facts.workspaceId);
+      if (!membership.membershipActive || !membership.userId) {
+        throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "an active workspace membership is required", 403);
+      }
+      const result = await admitExecutionAndIssueWriterLease({
+        prisma: dependencies.goalBindingPrisma,
+        writerLeaseCustody: dependencies.writerLeaseCustody,
+        organizationId: identity.organizationId,
+        actorUserId: membership.userId,
+        request: signedRequest,
+      });
+      return reply.code(result.reused ? 200 : 201).send({
+        contractVersion: 1,
+        messageType: "execution.admission.result",
+        requestId: result.requestId,
+        executionRunId: result.executionRunId,
+        ...(result.executionJobId ? { engineeringExecutionJobId: result.executionJobId } : {}),
+        writerLease: result.writerLease,
+        scopeApprovalId: result.scopeApprovalId,
+        scopeDigest: result.scopeDigest,
+        reused: result.reused,
+      });
+    } catch (error) {
+      const domain = asCloudError(error, "EXECUTION_ADMISSION_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  // Desktop outbound pull. A claim is returned only for the exact active
+  // session project and its current repository binding on the target device.
+  app.post("/v1/engineering-execution-jobs/claim", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.engineeringIntentPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "engineering job persistence is not configured", 503);
+      const body = engineeringExecutionJobClaimSchema.parse(request.body);
+      const identity = await validateHumanBearer(request, dependencies);
+      const membership = await dependencies.resolveMembership(identity, body.workspaceId);
+      if (!membership.membershipActive || !membership.membershipId) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "an active membership is required to pull execution work", 403);
+      const device = await dependencies.deviceStore.getDevice(body.deviceId);
+      if (!device || device.status !== "ACTIVE" || device.organizationId !== identity.organizationId || device.workspaceId !== body.workspaceId || device.membershipId !== membership.membershipId) {
+        throw new CloudDomainError("EXECUTION_JOB_DEVICE_BINDING_MISMATCH", "the target device is not active for this membership and workspace", 403);
+      }
+      await requireActiveDesktopLease(dependencies, { organizationId: identity.organizationId, workspaceId: body.workspaceId, membershipId: membership.membershipId, deviceId: body.deviceId });
+      const job = await claimPendingEngineeringExecutionJob({
+        prisma: dependencies.engineeringIntentPrisma,
+        organizationId: identity.organizationId,
+        workspaceId: body.workspaceId,
+        sessionId: body.sessionId,
+        deviceId: body.deviceId,
+      });
+      return reply.send({ job: job ? {
+        jobId: job.id,
+        intentId: job.intentId,
+        intentRevisionId: job.intentRevisionId,
+        goalId: job.goalId,
+        goalVersionId: job.goalVersionId,
+        repositoryId: job.repositoryId,
+        repositoryBindingId: job.repositoryBindingId,
+        deviceId: job.targetDeviceId,
+        executionRunId: job.executionRunId,
+        requestedPaths: job.requestedPaths,
+        status: job.status,
+        createdAt: new Date(job.createdAt as Date).toISOString(),
+        claimedAt: new Date(job.claimedAt as Date).toISOString(),
+      } : null });
+    } catch (error) {
+      const domain = asCloudError(error, "ENGINEERING_EXECUTION_JOB_CLAIM_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post<{ Params: { jobId: string } }>("/v1/engineering-execution-jobs/:jobId/result", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.engineeringIntentPrisma || !dependencies.writerLeaseCustody) {
+        throw new CloudDomainError("RUNTIME_NOT_READY", "engineering job result persistence is not configured", 503);
+      }
+      const params = z.object({ jobId: uuid }).parse(request.params);
+      const body = engineeringExecutionJobTerminalResultSchema.parse(request.body);
+      const identity = await validateHumanBearer(request, dependencies);
+      const membership = await dependencies.resolveMembership(identity, body.workspaceId);
+      if (!membership.membershipActive || !membership.membershipId) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "an active membership is required to persist an execution result", 403);
+      const device = await dependencies.deviceStore.getDevice(body.deviceId);
+      if (!device || device.status !== "ACTIVE" || device.organizationId !== identity.organizationId || device.workspaceId !== body.workspaceId || device.membershipId !== membership.membershipId) {
+        throw new CloudDomainError("EXECUTION_JOB_DEVICE_BINDING_MISMATCH", "the result device is not active for this membership and workspace", 403);
+      }
+      await requireActiveDesktopLease(dependencies, { organizationId: identity.organizationId, workspaceId: body.workspaceId, membershipId: membership.membershipId, deviceId: body.deviceId });
+      const persisted = await persistEngineeringExecutionTerminalResult({
+        prisma: dependencies.engineeringIntentPrisma,
+        writerLeaseCustody: dependencies.writerLeaseCustody,
+        result: { ...body, testSummary: body.testSummary ?? null, buildSummary: body.buildSummary ?? null, failureReason: body.failureReason ?? null, jobId: params.jobId, organizationId: identity.organizationId },
+      });
+      return reply.send({ jobId: persisted.id, executionRunId: persisted.executionRunId, status: persisted.status, terminalAt: persisted.terminalAt });
+    } catch (error) {
+      const domain = asCloudError(error, "ENGINEERING_EXECUTION_JOB_RESULT_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post("/v1/execution-admissions/:requestId/trusted-intent", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.goalBindingPrisma || !dependencies.writerLeaseCustody?.findAdmissionIssue) {
+        throw new CloudDomainError("RUNTIME_NOT_READY", "trusted execution intent readback is not configured", 503);
+      }
+      const { requestId } = z.object({
+        requestId: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u),
+      }).strict().parse(request.params);
+      const { requestedPaths } = z.object({
+        requestedPaths: z.array(z.string().min(1).max(512)).min(1).max(MAX_REQUESTED_PATHS),
+      }).strict().parse(request.body);
+      const identity = await validateHumanBearer(request, dependencies);
+      const issue = await dependencies.writerLeaseCustody.findAdmissionIssue({
+        organizationId: identity.organizationId,
+        requestId,
+      });
+      if (!issue || issue.action !== "WRITER_LEASE_ISSUED"
+        || issue.organizationId !== identity.organizationId
+        || issue.admission?.requestId !== requestId
+        || !issue.workspaceId
+        || !issue.actorUserId) {
+        throw new CloudDomainError("EXECUTION_ADMISSION_RECEIPT_NOT_FOUND", "a matching execution admission is required", 404);
+      }
+      const sessionId = issue.admission.sessionId;
+      if (!sessionId) {
+        throw new CloudDomainError("EXECUTION_ADMISSION_SESSION_UNBOUND", "this historical admission does not carry an authoritative session binding", 409);
+      }
+      const membership = await dependencies.resolveMembership(identity, issue.workspaceId);
+      if (!membership.membershipActive || !membership.userId) {
+        throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "an active workspace membership is required", 403);
+      }
+      if (membership.userId !== issue.actorUserId) {
+        throw new CloudDomainError("EXECUTION_ADMISSION_ACTOR_MISMATCH", "the authenticated user does not own this execution admission", 403);
+      }
+      const controlPlaneStore = dependencies.controlPlaneStore;
+      const policyReader = controlPlaneStore?.readCapabilityPolicyV2ForSession;
+      if (!policyReader) {
+        throw new CloudDomainError("RUNTIME_NOT_READY", "fresh execution capability policy readback is unavailable", 503);
+      }
+      const session = await controlPlaneStore.getSession(sessionId);
+      if (!session || session.status !== "ACTIVE"
+        || session.id !== sessionId
+        || session.organizationId !== identity.organizationId
+        || session.workspaceId !== issue.workspaceId
+        || session.deviceId !== issue.lease.ownerId
+        || session.currentGoalRepoBindingId !== issue.repositoryBindingId
+        || !session.repositoryId) {
+        throw new CloudDomainError("EXECUTION_ADMISSION_SESSION_MISMATCH", "the receipt session is no longer the active owner of this repository binding", 409);
+      }
+      const projection = await projectTrustedExecutionIntent({
+        prisma: dependencies.goalBindingPrisma,
+        writerLeaseCustody: dependencies.writerLeaseCustody,
+        organizationId: identity.organizationId,
+        actorUserId: membership.userId,
+        admissionRequestId: requestId,
+        requestedPaths,
+      });
+      if (!projection.directiveIntent) {
+        throw new CloudDomainError("EXECUTION_PLAN_V2_REQUIRED", "the approved plan has no executable V2 directive intent", 409);
+      }
+      const capabilityPolicyV2 = parseControlAuthoritySnapshotV2(await policyReader(sessionId, Date.now()));
+      const now = Date.now();
+      if (capabilityPolicyV2.sessionId !== sessionId
+        || capabilityPolicyV2.workspaceId !== session.workspaceId
+        || capabilityPolicyV2.deviceId !== session.deviceId
+        || capabilityPolicyV2.repositoryId !== session.repositoryId
+        || capabilityPolicyV2.authorityRevision !== session.authorityRevision
+        || Date.parse(capabilityPolicyV2.issuedAt) > now
+        || Date.parse(capabilityPolicyV2.expiresAt) <= now
+        || projection.directiveIntent.organizationId !== session.organizationId
+        || projection.directiveIntent.workspaceId !== session.workspaceId
+        || projection.directiveIntent.repositoryBindingId !== issue.repositoryBindingId) {
+        throw new CloudDomainError("EXECUTION_CAPABILITY_POLICY_BINDING_MISMATCH", "fresh capability policy does not match the execution admission owner context", 409);
+      }
+      return reply.send({
+        contractVersion: 1,
+        messageType: "trusted.execution.intent",
+        requestId,
+        directiveIntent: projection.directiveIntent,
+        capabilityPolicyV2,
+      });
+    } catch (error) {
+      const domain = asCloudError(error, "TRUSTED_EXECUTION_INTENT_REJECTED", 400);
       return reply.code(domain.httpStatus).send({ error: domain.code });
     }
   });

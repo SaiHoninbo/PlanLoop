@@ -79,6 +79,73 @@ struct ProviderContractV11Tests {
         #expect(v2Text.contains("worktree_inode4:9001"))
         #expect(v2Text.contains("worktree_location_revision1:7"))
     }
+
+    @Test
+    func executionAdmissionObservationMatchesSharedGoldenVector() throws {
+        let fixtureURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appending(path: "packages/shared-contracts/fixtures/executionAdmissionObservationV1.json")
+        let fixture = try JSONDecoder().decode(ExecutionAdmissionObservationFixture.self, from: Data(contentsOf: fixtureURL))
+        let payload = fixture.payload
+        let bytes = ProviderContractV11.executionAdmissionObservationV1Bytes(
+            organizationId: payload.organizationId,
+            workspaceId: payload.workspaceId,
+            sessionId: payload.sessionId,
+            deviceId: payload.deviceId,
+            intentId: payload.intentId,
+            repositoryId: payload.repositoryId,
+            goalId: payload.goalId,
+            goalVersionId: payload.goalVersionId,
+            repositoryBindingId: payload.repositoryBindingId,
+            branch: payload.branch,
+            head: payload.head,
+            statusDigest: payload.statusDigest,
+            worktreePathDigest: payload.worktreeIdentity.pathDigest,
+            worktreeDevice: payload.worktreeIdentity.device,
+            worktreeInode: payload.worktreeIdentity.inode,
+            worktreeLocationRevision: payload.worktreeIdentity.locationRevision,
+            requestId: payload.requestId,
+            nonce: payload.nonce,
+            issuedAt: payload.issuedAt,
+        )
+        #expect(bytes.base64EncodedString() == fixture.canonicalBase64)
+        #expect(String(decoding: bytes, as: UTF8.self).hasPrefix("PLANLOOP_EXECUTION_ADMISSION_OBSERVATION_V1\n"))
+    }
+}
+
+private struct ExecutionAdmissionObservationFixture: Decodable {
+    let payload: Payload
+    let canonicalBase64: String
+
+    struct Payload: Decodable {
+        let organizationId: String
+        let workspaceId: String
+        let sessionId: String
+        let deviceId: String
+        let intentId: String
+        let repositoryId: String?
+        let goalId: String?
+        let goalVersionId: String?
+        let repositoryBindingId: String?
+        let branch: String?
+        let head: String?
+        let statusDigest: String?
+        let worktreeIdentity: WorktreeIdentity
+        let requestId: String
+        let nonce: String
+        let issuedAt: String
+    }
+
+    struct WorktreeIdentity: Decodable {
+        let pathDigest: String?
+        let device: String?
+        let inode: String?
+        let locationRevision: Int?
+    }
 }
 
 private struct TestSigner: DeviceProofSigner {

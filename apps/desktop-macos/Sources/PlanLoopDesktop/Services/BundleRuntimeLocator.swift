@@ -1,6 +1,12 @@
 import Foundation
+import CryptoKit
+import Darwin
 
 struct BundleRuntimeLocator {
+    static let codexBinaryRelativePath = "codex/bin/codex"
+    static let codexRuntimeVersion = "0.157.1"
+    static let codexRuntimeSourceReleaseURL = "https://github.com/openai/codex/releases/download/rust-v0.157.1/codex-aarch64-apple-darwin.tar.gz"
+
     let bundle: Bundle
 
     var runtimeDirectory: URL? {
@@ -35,6 +41,134 @@ struct BundleRuntimeLocator {
 
     var companionEntrypointURL: URL? {
         companionRuntimeDirectory?.appendingPathComponent("dist/src/companionProcess.js", isDirectory: false)
+    }
+
+    /// Returns Codex only when the fixed PlanLoop-managed bundle location and
+    /// its artifact digest agree with the runtime manifest. There is no PATH,
+    /// shell lookup, or user-entered executable fallback.
+    var codexBinaryURL: URL? {
+        guard let runtimeDirectory,
+              let resourceURL = bundle.resourceURL,
+              let resolvedResourcePath = canonicalPath(resourceURL.path),
+              let resolvedRuntimePath = canonicalPath(runtimeDirectory.path),
+              resolvedRuntimePath == resolvedResourcePath + "/Runtime",
+              isDirectoryWithoutFollowingLinks(runtimeDirectory.path) else {
+            return nil
+        }
+        let manifestPath = resolvedRuntimePath + "/runtime-manifest.json"
+        guard let manifestData = readRegularResource(atPath: manifestPath, maximumBytes: 1_048_576) else {
+            return nil
+        }
+        guard let manifest = (try? JSONSerialization.jsonObject(with: manifestData)) as? [String: Any],
+              (manifest["manifest_version"] as? Int) == 1,
+              let codex = manifest["codex_runtime"] as? [String: Any],
+              codex["status"] as? String == "INCLUDED",
+              Set(codex.keys) == Set(["status", "relative_path", "version", "source_release_url", "artifact_sha256"]),
+              codex["relative_path"] as? String == Self.codexBinaryRelativePath,
+              codex["version"] as? String == Self.codexRuntimeVersion,
+              let sourceReleaseURL = codex["source_release_url"] as? String,
+              sourceReleaseURL == Self.codexRuntimeSourceReleaseURL,
+              let sourceComponents = URLComponents(string: sourceReleaseURL),
+              sourceComponents.scheme == "https",
+              sourceComponents.host?.isEmpty == false,
+              sourceComponents.user == nil,
+              sourceComponents.password == nil,
+              let expectedDigest = codex["artifact_sha256"] as? String,
+              expectedDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
+              isCanonicalDirectory(resolvedRuntimePath) else {
+            return nil
+        }
+
+        let binaryPath = resolvedRuntimePath + "/" + Self.codexBinaryRelativePath
+        let codexDirectoryIsCanonical = isCanonicalDirectory(resolvedRuntimePath + "/codex")
+        let binDirectoryIsCanonical = isCanonicalDirectory(resolvedRuntimePath + "/codex/bin")
+        let binaryIsCanonical = isCanonicalRegularFile(binaryPath, runtimeRoot: resolvedRuntimePath)
+        let binaryIsExecutable = FileManager.default.isExecutableFile(atPath: binaryPath)
+        let actualDigest = sha256File(atPath: binaryPath)
+        guard codexDirectoryIsCanonical,
+              binDirectoryIsCanonical,
+              binaryIsCanonical,
+              binaryIsExecutable,
+              actualDigest == expectedDigest else {
+            return nil
+        }
+        return URL(fileURLWithPath: binaryPath, isDirectory: false)
+    }
+
+    func missingCodexRuntimeResources() -> [String] {
+        codexBinaryURL == nil ? ["PlanLoop-managed Codex app-server with verified runtime manifest"] : []
+    }
+
+    private func readRegularResource(atPath path: String, maximumBytes: Int) -> Data? {
+        guard let info = fileInfoWithoutFollowingLinks(atPath: path),
+              info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
+              info.st_size > 0,
+              info.st_size <= maximumBytes,
+              canonicalPath(path) == path else {
+            return nil
+        }
+        return try? Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe)
+    }
+
+    private func isCanonicalDirectory(_ path: String) -> Bool {
+        guard let info = fileInfoWithoutFollowingLinks(atPath: path),
+              info.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR) else {
+            return false
+        }
+        return canonicalPath(path) == path
+    }
+
+    private func isCanonicalRegularFile(_ path: String, runtimeRoot: String) -> Bool {
+        guard let info = fileInfoWithoutFollowingLinks(atPath: path),
+              info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
+              info.st_size > 0,
+              canonicalPath(path) == path else {
+            return false
+        }
+        return path == runtimeRoot + "/" + Self.codexBinaryRelativePath
+    }
+
+    private func isDirectoryWithoutFollowingLinks(_ path: String) -> Bool {
+        guard let info = fileInfoWithoutFollowingLinks(atPath: path) else { return false }
+        return info.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR)
+    }
+
+    private func fileInfoWithoutFollowingLinks(atPath path: String) -> stat? {
+        var info = stat()
+        let result = path.withCString { pointer in
+            lstat(pointer, &info)
+        }
+        guard result == 0 else { return nil }
+        return info
+    }
+
+    private func canonicalPath(_ path: String) -> String? {
+        var resolved = [CChar](repeating: 0, count: Int(PATH_MAX))
+        let result = path.withCString { pathPointer in
+            resolved.withUnsafeMutableBufferPointer { buffer in
+                realpath(pathPointer, buffer.baseAddress)
+            }
+        }
+        guard result != nil else { return nil }
+        guard let terminator = resolved.firstIndex(of: 0) else { return nil }
+        return String(decoding: resolved[..<terminator].map { UInt8(bitPattern: $0) }, as: UTF8.self)
+    }
+
+    private func sha256File(atPath path: String) -> String? {
+        guard let handle = try? FileHandle(forReadingFrom: URL(fileURLWithPath: path)) else { return nil }
+        defer { try? handle.close() }
+        var digest = SHA256()
+        while true {
+            let chunk: Data
+            do {
+                chunk = try handle.read(upToCount: 1_048_576) ?? Data()
+            } catch {
+                return nil
+            }
+            if chunk.isEmpty { break }
+            digest.update(data: chunk)
+        }
+        return digest.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
     func missingMCPResources() -> [String] {

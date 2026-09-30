@@ -8,6 +8,71 @@ protocol DesktopWriterLeaseAuthorityCloudAPI: Sendable {
         workspaceId: String,
         repositoryBindingId: String,
     ) async throws -> DesktopWriterLeaseCustodyReadback
+
+    func releaseWriterLease(
+        accessToken: String,
+        workspaceId: String,
+        repositoryBindingId: String,
+        leaseId: String,
+        expectedEpoch: Int,
+        expectedFencingToken: Int,
+        expectedLeaseDigest: String,
+        terminalProofDigest: String,
+        canonicalHead: String,
+        changedPathsDigest: String,
+        executionStatus: String?,
+        testSummary: String?,
+        buildSummary: String?,
+    ) async throws -> DesktopWriterLeaseCustodyReadback
+}
+
+struct EngineeringExecutionJobClaim: Decodable, Equatable, Sendable {
+    let jobId: String
+    let intentId: String
+    let intentRevisionId: String
+    let goalId: String
+    let goalVersionId: String
+    let repositoryId: String
+    let repositoryBindingId: String
+    let deviceId: String
+    let executionRunId: String?
+    let requestedPaths: [String]
+    let status: String
+    let createdAt: String
+    let claimedAt: String
+}
+
+struct EngineeringExecutionJobResultReadback: Decodable, Equatable, Sendable {
+    let jobId: String
+    let executionRunId: String
+    let status: String
+    let terminalAt: String
+}
+
+protocol DesktopEngineeringExecutionJobCloudAPI: Sendable {
+    func claimPendingEngineeringExecutionJob(
+        accessToken: String,
+        workspaceId: String,
+        sessionId: String,
+        deviceId: String,
+    ) async throws -> EngineeringExecutionJobClaim?
+
+    func persistEngineeringExecutionJobResult(
+        accessToken: String,
+        jobId: String,
+        workspaceId: String,
+        deviceId: String,
+        repositoryBindingId: String,
+        executionRunId: String,
+        writerLeaseId: String,
+        status: String,
+        finalHead: String,
+        changedPathsDigest: String,
+        terminalProofDigest: String,
+        testSummary: String?,
+        buildSummary: String?,
+        failureReason: String?,
+    ) async throws -> EngineeringExecutionJobResultReadback
 }
 
 struct DesktopWriterLeaseCustodyReadback: Decodable, Equatable, Sendable {

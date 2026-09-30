@@ -1,0 +1,363 @@
+import {
+  parseExecutionRequestAdmissionInput,
+  type ExecutionRequestAdmissionInput,
+} from "./executionRequestAdmission.js";
+
+/**
+ * Secret-free local Desktop owner callback used by the Companion source
+ * mutation runtime. This protocol is separate from, and does not change,
+ * Owner Capability Protocol V1's material-authorization wire contract.
+ */
+export const EXECUTION_OWNER_PROTOCOL_V2 = 2 as const;
+
+export const EXECUTION_OWNER_V2_OPERATIONS = [
+  "execution.runtime-context.read",
+  "execution.authority.read",
+  "execution.authority.release",
+] as const;
+export type ExecutionOwnerV2Operation = typeof EXECUTION_OWNER_V2_OPERATIONS[number];
+
+export const EXECUTION_OWNER_V2_REJECTIONS = [
+  "INVALID_REQUEST",
+  "UNSUPPORTED_VERSION",
+  "UNSUPPORTED_OPERATION",
+  "BINDING_MISMATCH",
+  "ADMISSION_MISMATCH",
+  "REQUEST_EXPIRED",
+  "OWNER_NOT_READY",
+  "AUTHORITY_STALE",
+  "LEASE_NOT_ACTIVE",
+  "RELEASE_REJECTED",
+] as const;
+export type ExecutionOwnerV2Rejection = typeof EXECUTION_OWNER_V2_REJECTIONS[number];
+
+export interface ExecutionOwnerV2Identity {
+  readonly bindingId: string;
+  readonly admissionRequestId: string;
+  readonly workspaceId: string;
+  readonly sessionId: string;
+  readonly deviceId: string;
+  readonly repositoryId: string;
+  readonly goalId: string;
+  readonly authorityRevision: number;
+  readonly executionRunId: string;
+  readonly goalVersionId: string;
+  readonly planVersionId: string;
+  readonly repositoryBindingId: string;
+  readonly leaseId: string;
+  readonly scopeDigest: string;
+  readonly expectedHead: string;
+  readonly epoch: number;
+  readonly fencingToken: number;
+}
+
+export interface ExecutionOwnerV2RequestBase {
+  readonly protocolVersion: 2;
+  readonly requestId: string;
+  readonly operation: ExecutionOwnerV2Operation;
+  readonly requestedAt: string;
+  readonly requestExpiresAt: string;
+  readonly identity: ExecutionOwnerV2Identity;
+}
+
+export type ExecutionOwnerV2Request =
+  | (ExecutionOwnerV2RequestBase & { readonly operation: "execution.runtime-context.read"; readonly requestedPaths: readonly string[] })
+  | (ExecutionOwnerV2RequestBase & { readonly operation: "execution.authority.read" })
+  | (ExecutionOwnerV2RequestBase & {
+      readonly operation: "execution.authority.release";
+      readonly terminalProof: {
+        readonly threadId: string;
+        readonly turnId: string;
+        readonly status: "completed" | "interrupted" | "failed" | "cancelled";
+        readonly expectedLeaseDigest: string;
+        readonly terminalProofDigest: string;
+        readonly canonicalHead: string;
+        readonly changedPathsDigest: string;
+      };
+    });
+
+const IDENTIFIER = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u;
+const DIGEST = /^[a-f0-9]{64}$/u;
+const HEAD = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
+const REQUEST_KEYS = new Set(["protocolVersion", "requestId", "operation", "requestedAt", "requestExpiresAt", "identity", "requestedPaths", "terminalProof"]);
+const IDENTITY_KEYS = new Set([
+  "bindingId", "admissionRequestId", "workspaceId", "sessionId", "repositoryId", "goalId", "authorityRevision",
+  "deviceId", "executionRunId", "goalVersionId", "planVersionId", "repositoryBindingId", "leaseId", "scopeDigest", "expectedHead", "epoch", "fencingToken",
+]);
+const TERMINAL_KEYS = new Set(["threadId", "turnId", "status", "expectedLeaseDigest", "terminalProofDigest", "canonicalHead", "changedPathsDigest"]);
+
+function record(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST");
+  return value as Record<string, unknown>;
+}
+
+function exactKeys(value: Record<string, unknown>, expected: Set<string>): void {
+  if (Object.keys(value).length !== expected.size || Object.keys(value).some(key => !expected.has(key))) throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST");
+}
+
+function identifier(value: unknown): string {
+  if (typeof value !== "string" || !IDENTIFIER.test(value)) throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST");
+  return value;
+}
+
+function timestamp(value: unknown): string {
+  if (typeof value !== "string" || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/u.test(value) || !Number.isFinite(Date.parse(value)) || new Date(Date.parse(value)).toISOString() !== value) throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST");
+  return value;
+}
+
+function positive(value: unknown): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST");
+  return value;
+}
+
+function digest(value: unknown): string {
+  if (typeof value !== "string" || !DIGEST.test(value)) throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST");
+  return value;
+}
+
+export function parseExecutionOwnerV2Request(input: unknown, now = Date.now()): ExecutionOwnerV2Request {
+  const value = record(input);
+  if (Object.keys(value).some(key => !REQUEST_KEYS.has(key))) throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST");
+  if (value.protocolVersion !== 2) throw new Error("EXECUTION_OWNER_V2_UNSUPPORTED_VERSION");
+  if (typeof value.operation !== "string" || !(EXECUTION_OWNER_V2_OPERATIONS as readonly string[]).includes(value.operation)) throw new Error("EXECUTION_OWNER_V2_UNSUPPORTED_OPERATION");
+  if (typeof now !== "number" || !Number.isFinite(now)) throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST");
+  const requestId = typeof value.requestId === "string" && UUID.test(value.requestId) ? value.requestId.toLowerCase() : (() => { throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST"); })();
+  const requestedAt = timestamp(value.requestedAt);
+  const requestExpiresAt = timestamp(value.requestExpiresAt);
+  const issued = Date.parse(requestedAt);
+  const expires = Date.parse(requestExpiresAt);
+  if (issued > now + 30_000 || expires <= now || expires <= issued || expires - issued > 30_000) throw new Error("EXECUTION_OWNER_V2_REQUEST_EXPIRED");
+
+  const identityValue = record(value.identity);
+  exactKeys(identityValue, IDENTITY_KEYS);
+  const identity: ExecutionOwnerV2Identity = {
+    bindingId: identifier(identityValue.bindingId),
+    admissionRequestId: typeof identityValue.admissionRequestId === "string" && UUID.test(identityValue.admissionRequestId) ? identityValue.admissionRequestId.toLowerCase() : (() => { throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST"); })(),
+    workspaceId: typeof identityValue.workspaceId === "string" && UUID.test(identityValue.workspaceId) ? identityValue.workspaceId.toLowerCase() : (() => { throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST"); })(),
+    sessionId: typeof identityValue.sessionId === "string" && UUID.test(identityValue.sessionId) ? identityValue.sessionId.toLowerCase() : (() => { throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST"); })(),
+    deviceId: typeof identityValue.deviceId === "string" && UUID.test(identityValue.deviceId) ? identityValue.deviceId.toLowerCase() : (() => { throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST"); })(),
+    repositoryId: typeof identityValue.repositoryId === "string" && UUID.test(identityValue.repositoryId) ? identityValue.repositoryId.toLowerCase() : (() => { throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST"); })(),
+    goalId: typeof identityValue.goalId === "string" && UUID.test(identityValue.goalId) ? identityValue.goalId.toLowerCase() : (() => { throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST"); })(),
+    authorityRevision: positive(identityValue.authorityRevision),
+    executionRunId: identifier(identityValue.executionRunId),
+    goalVersionId: typeof identityValue.goalVersionId === "string" && UUID.test(identityValue.goalVersionId) ? identityValue.goalVersionId.toLowerCase() : (() => { throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST"); })(),
+    planVersionId: typeof identityValue.planVersionId === "string" && UUID.test(identityValue.planVersionId) ? identityValue.planVersionId.toLowerCase() : (() => { throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST"); })(),
+    repositoryBindingId: identifier(identityValue.repositoryBindingId),
+    leaseId: identifier(identityValue.leaseId),
+    scopeDigest: digest(identityValue.scopeDigest),
+    expectedHead: typeof identityValue.expectedHead === "string" && HEAD.test(identityValue.expectedHead) ? identityValue.expectedHead.toLowerCase() : (() => { throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST"); })(),
+    epoch: positive(identityValue.epoch),
+    fencingToken: positive(identityValue.fencingToken),
+  };
+
+  if (value.operation === "execution.runtime-context.read") {
+    if (Object.keys(value).length !== REQUEST_KEYS.size - 1 || !Array.isArray(value.requestedPaths) || value.requestedPaths.length < 1 || value.requestedPaths.length > 64 || value.requestedPaths.some(path => typeof path !== "string" || path.length === 0 || path.length > 512)) throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST");
+    return { protocolVersion: 2, requestId, operation: value.operation, requestedAt, requestExpiresAt, identity, requestedPaths: [...value.requestedPaths] as string[] };
+  }
+  if (value.operation === "execution.authority.read") {
+    if (Object.keys(value).length !== REQUEST_KEYS.size - 2 || "requestedPaths" in value || "terminalProof" in value) throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST");
+    return { protocolVersion: 2, requestId, operation: value.operation, requestedAt, requestExpiresAt, identity };
+  }
+  if (value.operation !== "execution.authority.release") throw new Error("EXECUTION_OWNER_V2_UNSUPPORTED_OPERATION");
+  if (Object.keys(value).length !== REQUEST_KEYS.size - 1 || "requestedPaths" in value) throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST");
+  const proof = record(value.terminalProof);
+  exactKeys(proof, TERMINAL_KEYS);
+  if (!(proof.status === "completed" || proof.status === "interrupted" || proof.status === "failed" || proof.status === "cancelled")) throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST");
+  const canonicalHead = typeof proof.canonicalHead === "string" && HEAD.test(proof.canonicalHead) ? proof.canonicalHead.toLowerCase() : (() => { throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST"); })();
+  const operation = value.operation;
+  return {
+    protocolVersion: 2, requestId, operation, requestedAt, requestExpiresAt, identity,
+    terminalProof: {
+      threadId: identifier(proof.threadId), turnId: identifier(proof.turnId), status: proof.status,
+      expectedLeaseDigest: digest(proof.expectedLeaseDigest), terminalProofDigest: digest(proof.terminalProofDigest),
+      canonicalHead, changedPathsDigest: digest(proof.changedPathsDigest),
+    },
+  };
+}
+
+export interface ExecutionOwnerV2SuccessResponse {
+  readonly protocolVersion: 2;
+  readonly requestId: string;
+  readonly operation: ExecutionOwnerV2Operation;
+  readonly result: "OK";
+  readonly payload: Record<string, unknown>;
+}
+
+/** Strict Desktop projection returned for an owner-bound runtime-context read. */
+export interface ExecutionOwnerV2TrustedIntentProjection {
+  readonly organizationId: string;
+  readonly workspaceId: string;
+  readonly goalId: string;
+  readonly goalVersionId: string;
+  readonly planVersionId: string;
+  readonly repositoryBindingId: string;
+  readonly executionRunId: string;
+  readonly writerLeaseId: string;
+  readonly scopeApprovalId: string;
+  readonly scopeDigest: string;
+  readonly expectedHead: string;
+  readonly requestedPaths: readonly string[];
+  readonly action: string;
+  readonly operationClass: "SOURCE_MUTATION";
+  readonly executionRequest: ExecutionRequestAdmissionInput;
+}
+
+function parseTrustedIntentProjection(
+  input: unknown,
+  identity: ExecutionOwnerV2Identity,
+  expectedPaths: readonly string[],
+): ExecutionOwnerV2TrustedIntentProjection {
+  const value = record(input);
+  exactKeys(value, new Set([
+    "organizationId", "workspaceId", "goalId", "goalVersionId", "planVersionId", "repositoryBindingId",
+    "executionRunId", "writerLeaseId", "scopeApprovalId", "scopeDigest", "expectedHead",
+    "requestedPaths", "action", "operationClass", "executionRequest",
+  ]));
+
+  const organizationId = identifier(value.organizationId);
+  const workspaceId = identifier(value.workspaceId);
+  const goalId = identifier(value.goalId);
+  const goalVersionId = identifier(value.goalVersionId);
+  const planVersionId = identifier(value.planVersionId);
+  const repositoryBindingId = identifier(value.repositoryBindingId);
+  const executionRunId = identifier(value.executionRunId);
+  const writerLeaseId = identifier(value.writerLeaseId);
+  const scopeApprovalId = identifier(value.scopeApprovalId);
+  const scopeDigest = digest(value.scopeDigest);
+  const expectedHead = typeof value.expectedHead === "string" && HEAD.test(value.expectedHead)
+    ? value.expectedHead.toLowerCase()
+    : (() => { throw new Error("EXECUTION_OWNER_V2_INVALID_RESPONSE"); })();
+  if (!Array.isArray(value.requestedPaths)
+    || value.requestedPaths.length < 1
+    || value.requestedPaths.length > 64
+    || value.requestedPaths.some(path => typeof path !== "string" || path.length === 0 || path.length > 512)
+    || new Set(value.requestedPaths).size !== value.requestedPaths.length) {
+    throw new Error("EXECUTION_OWNER_V2_INVALID_RESPONSE");
+  }
+  const requestedPaths = value.requestedPaths as string[];
+  if (requestedPaths.length !== expectedPaths.length
+    || requestedPaths.some((path, index) => path !== expectedPaths[index])) {
+    throw new Error("EXECUTION_OWNER_V2_INVALID_RESPONSE");
+  }
+  if (typeof value.action !== "string" || value.action.trim() !== value.action
+    || value.action.length === 0 || value.action.length > 512
+    || /[\u0000-\u001F\u007F]/u.test(value.action)
+    || value.operationClass !== "SOURCE_MUTATION") {
+    throw new Error("EXECUTION_OWNER_V2_INVALID_RESPONSE");
+  }
+  let executionRequest: ExecutionRequestAdmissionInput;
+  try {
+    executionRequest = parseExecutionRequestAdmissionInput(value.executionRequest);
+  } catch {
+    throw new Error("EXECUTION_OWNER_V2_INVALID_RESPONSE");
+  }
+
+  if (workspaceId !== identity.workspaceId
+    || goalId !== identity.goalId
+    || goalVersionId !== identity.goalVersionId
+    || planVersionId !== identity.planVersionId
+    || repositoryBindingId !== identity.repositoryBindingId
+    || executionRunId !== identity.executionRunId
+    || writerLeaseId !== identity.leaseId
+    || scopeDigest !== identity.scopeDigest
+    || expectedHead !== identity.expectedHead
+    || executionRequest.goal !== goalId
+    || executionRequest.action !== value.action
+    || executionRequest.authority.kind !== "USER_DELEGATION"
+    || executionRequest.authority.authorityRef !== scopeApprovalId
+    || executionRequest.scope.length !== requestedPaths.length
+    || executionRequest.scope.some((path, index) => path !== requestedPaths[index])) {
+    throw new Error("EXECUTION_OWNER_V2_INVALID_RESPONSE");
+  }
+
+  return {
+    organizationId,
+    workspaceId,
+    goalId,
+    goalVersionId,
+    planVersionId,
+    repositoryBindingId,
+    executionRunId,
+    writerLeaseId,
+    scopeApprovalId,
+    scopeDigest,
+    expectedHead,
+    requestedPaths,
+    action: value.action,
+    operationClass: "SOURCE_MUTATION",
+    executionRequest,
+  };
+}
+
+export interface ExecutionOwnerV2RejectedResponse {
+  readonly protocolVersion: 2;
+  readonly requestId: string;
+  readonly operation: ExecutionOwnerV2Operation | "unknown";
+  readonly result: "REJECTED";
+  readonly errorCode: ExecutionOwnerV2Rejection;
+}
+
+export type ExecutionOwnerV2Response = ExecutionOwnerV2SuccessResponse | ExecutionOwnerV2RejectedResponse;
+
+export function parseExecutionOwnerV2Response(input: unknown, expectedRequest: ExecutionOwnerV2Request): ExecutionOwnerV2Response {
+  const value = record(input);
+  if (value.protocolVersion !== 2) throw new Error("EXECUTION_OWNER_V2_INVALID_RESPONSE");
+  if (value.result === "REJECTED") {
+    exactKeys(value, new Set(["protocolVersion", "requestId", "operation", "result", "errorCode"]));
+    if ((value.operation !== expectedRequest.operation && value.operation !== "unknown")
+      || (value.operation === "unknown" ? value.requestId !== "invalid-request" : value.requestId !== expectedRequest.requestId)
+      || typeof value.errorCode !== "string"
+      || !(EXECUTION_OWNER_V2_REJECTIONS as readonly string[]).includes(value.errorCode)) throw new Error("EXECUTION_OWNER_V2_INVALID_RESPONSE");
+    return value as unknown as ExecutionOwnerV2RejectedResponse;
+  }
+  if (value.requestId !== expectedRequest.requestId) throw new Error("EXECUTION_OWNER_V2_INVALID_RESPONSE");
+  exactKeys(value, new Set(["protocolVersion", "requestId", "operation", "result", "payload"]));
+  if (value.result !== "OK" || value.operation !== expectedRequest.operation) throw new Error("EXECUTION_OWNER_V2_INVALID_RESPONSE");
+  const payload = record(value.payload);
+  if (value.operation === "execution.runtime-context.read") {
+    exactKeys(payload, new Set(["trustedIntent", "capabilityPolicyV2", "branchRef"]));
+    if (expectedRequest.operation !== "execution.runtime-context.read") throw new Error("EXECUTION_OWNER_V2_INVALID_RESPONSE");
+    const intent = parseTrustedIntentProjection(payload.trustedIntent, expectedRequest.identity, expectedRequest.requestedPaths);
+    if (typeof payload.branchRef !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/u.test(payload.branchRef)
+      || payload.branchRef.split("/").some(part => part === "." || part === "..")
+      || !record(payload.capabilityPolicyV2)) throw new Error("EXECUTION_OWNER_V2_INVALID_RESPONSE");
+    payload.trustedIntent = intent as unknown as Record<string, unknown>;
+  } else if (value.operation === "execution.authority.read") {
+    exactKeys(payload, new Set(["workContextBodyBase64", "repository", "custody"]));
+    if (typeof payload.workContextBodyBase64 !== "string" || payload.workContextBodyBase64.length === 0 || payload.workContextBodyBase64.length > 40 * 1024) throw new Error("EXECUTION_OWNER_V2_INVALID_RESPONSE");
+    const repository = record(payload.repository);
+    if (Object.keys(repository).some(key => key !== "head" && key !== "changedPaths")
+      || !("head" in repository)
+      || typeof repository.head !== "string" || !HEAD.test(repository.head)
+      || ("changedPaths" in repository && (!Array.isArray(repository.changedPaths) || repository.changedPaths.length > 32 || repository.changedPaths.some(path => typeof path !== "string" || path.length === 0 || path.length > 512)))) throw new Error("EXECUTION_OWNER_V2_INVALID_RESPONSE");
+    const custody = record(payload.custody);
+    exactKeys(custody, new Set(["repositoryBindingId", "resolutionStatus", "writerAuthority", "lease", "currentEpoch", "currentFencingToken"]));
+    if (typeof custody.repositoryBindingId !== "string"
+      || custody.resolutionStatus !== "ACTIVE"
+      || custody.writerAuthority !== "ACTIVE"
+      || custody.repositoryBindingId !== expectedRequest.identity.repositoryBindingId
+      || custody.currentEpoch !== expectedRequest.identity.epoch
+      || custody.currentFencingToken !== expectedRequest.identity.fencingToken) throw new Error("EXECUTION_OWNER_V2_INVALID_RESPONSE");
+    const lease = record(custody.lease);
+    exactKeys(lease, new Set([
+      "leaseId", "ownerId", "repositoryBindingId", "executionRunId", "scopeDigest", "expectedHead", "epoch", "fencingToken", "status",
+    ]));
+    const expectedIdentity = expectedRequest.identity;
+    if (lease.status !== "ACTIVE"
+      || lease.leaseId !== expectedIdentity.leaseId
+      || lease.ownerId !== expectedIdentity.deviceId
+      || lease.repositoryBindingId !== expectedIdentity.repositoryBindingId
+      || lease.executionRunId !== expectedIdentity.executionRunId
+      || lease.scopeDigest !== expectedIdentity.scopeDigest
+      || lease.expectedHead !== expectedIdentity.expectedHead
+      || lease.epoch !== expectedIdentity.epoch
+      || lease.fencingToken !== expectedIdentity.fencingToken) {
+      throw new Error("EXECUTION_OWNER_V2_INVALID_RESPONSE");
+    }
+  } else {
+    exactKeys(payload, new Set(["released", "leaseId", "epoch", "fencingToken"]));
+    if (payload.released !== true || typeof payload.leaseId !== "string" || !IDENTIFIER.test(payload.leaseId) || !Number.isSafeInteger(payload.epoch) || (payload.epoch as number) < 1 || !Number.isSafeInteger(payload.fencingToken) || (payload.fencingToken as number) < 1) throw new Error("EXECUTION_OWNER_V2_INVALID_RESPONSE");
+  }
+  return { protocolVersion: 2, requestId: expectedRequest.requestId, operation: expectedRequest.operation, result: "OK", payload };
+}

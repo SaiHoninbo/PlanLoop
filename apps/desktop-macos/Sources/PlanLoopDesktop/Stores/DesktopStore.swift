@@ -85,6 +85,20 @@ final class DesktopStore: ObservableObject {
     @Published private(set) var pendingMaterialOperation: PendingMaterialOperationEvent? = nil
     @Published private(set) var materialApprovalState: MaterialApprovalUIState = .idle
     @Published private(set) var materialAuthorizationReadback: MaterialAuthorizationReadback? = nil
+    @Published private(set) var isRequestingExecutionAdmission = false
+    @Published private(set) var executionAdmissionStatus = "等待目前 Companion owner binding。"
+    @Published private(set) var acceptedExecutionAdmission: DesktopExecutionAdmissionBinding? {
+        didSet {
+            guard oldValue != acceptedExecutionAdmission else { return }
+            trustedExecutionIntent = nil
+            selectedTrustedExecutionPaths = []
+            trustedExecutionIntentStatus = "Admission 已改變或清除；等待目前有效的 Cloud admission。"
+        }
+    }
+    @Published private(set) var isResolvingTrustedExecutionIntent = false
+    @Published private(set) var isExecutingTrustedDirective = false
+    @Published private(set) var selectedTrustedExecutionPaths: Set<String> = []
+    @Published private(set) var trustedExecutionIntentStatus = "等待有效且已確認的 execution admission。"
     @Published var notice: String = ""
 
     let runtimeService: PlanLoopRuntimeService
@@ -105,6 +119,15 @@ final class DesktopStore: ObservableObject {
     private var managedEndpointIdentity: String?
     private var pendingCompanionOwnerBinding: DesktopCompanionOwnerBinding?
     private(set) var activeCompanionOwnerBinding: DesktopCompanionOwnerBinding?
+    private var pendingCompanionExecutionAdmission: DesktopExecutionAdmissionBinding?
+    private var automaticExecutionDispatchInProgress = false
+    private var automaticExecutionJobId: String?
+    private var automaticExecutionRequestedPaths: [String]?
+    private var automaticallyDispatchedExecutionJobIds = Set<String>()
+    /// Cloud-authenticated projection is process-memory only. It is not yet
+    /// sent to the construction-only child or treated as an executed directive.
+    private var trustedExecutionIntent: DesktopTrustedExecutionIntentReadback?
+    private var executionAdmissionExpiryTask: Task<Void, Never>?
     private(set) var writerLeaseCustodyReadback: DesktopWriterLeaseCustodyReadback?
     private var ownerCapabilitySocketAdapter: OwnerCapabilitySocketAdapter?
 
@@ -152,6 +175,9 @@ final class DesktopStore: ObservableObject {
         }
         self.identityLifecycleService.onReadonlyCapabilityGrantAvailable = { [weak self] in
             self?.startOwnerCapabilitySocketIfReady()
+        }
+        self.identityLifecycleService.onHeartbeat = { [weak self] in
+            self?.scheduleAutomaticExecutionJobPoll()
         }
         observeReadinessDependencies()
         refreshProductReadiness()
@@ -898,6 +924,613 @@ final class DesktopStore: ObservableObject {
         }
     }
 
+    /// Takes a new readonly local observation for one explicit admission
+    /// request. Unlike the dashboard readback, this accepts a changed HEAD and
+    /// signs the current value; Cloud revalidates the frozen scope and binding.
+    private func currentFreshExecutionAdmissionObservation() throws -> EngineeringRepositoryObservation {
+        let selectedRoot = selectedRootID.flatMap { selectedID in
+            configuration.roots.first { $0.id == selectedID }
+        } ?? configuration.roots.first
+        guard let configuredRoot = selectedRoot else {
+            throw RepositoryIdentityError.gitCommandFailed("selected repository")
+        }
+        let root = try Self.materializeRepositoryRoot(alias: configuredRoot.alias, path: configuredRoot.path)
+        guard root.path == URL(fileURLWithPath: configuredRoot.path).standardizedFileURL.path,
+              configuredRoot.normalizedRemoteIdentity == nil
+                || root.normalizedRemoteIdentity == configuredRoot.normalizedRemoteIdentity,
+              configuredRoot.filesystemDeviceId == nil
+                || root.filesystemDeviceId == configuredRoot.filesystemDeviceId,
+              configuredRoot.filesystemInode == nil
+                || root.filesystemInode == configuredRoot.filesystemInode,
+              let branch = try Self.currentCheckoutBranch(for: root.path),
+              let head = root.observedHead,
+              head.range(of: "^[a-f0-9]{40}$", options: .regularExpression) != nil,
+              let statusDigest = root.observedStatusDigest,
+              statusDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil else {
+            throw RepositoryIdentityError.gitCommandFailed("fresh execution admission observation")
+        }
+        return EngineeringRepositoryObservation(
+            root: root,
+            currentBranch: branch,
+            currentHead: head,
+            currentStatusDigest: statusDigest,
+            status: .fresh,
+            reason: "明確執行請求即時讀取目前 checkout HEAD 與 worktree digest。",
+        )
+    }
+
+    var canRequestExecutionAdmission: Bool {
+        guard let owner = activeCompanionOwnerBinding,
+              owner.expiresAt > Date(),
+              runtimeService.isCompanionRunning,
+              !isRequestingExecutionAdmission,
+              !automaticExecutionDispatchInProgress,
+              !hasLiveAcceptedExecutionAdmission else { return false }
+        return true
+    }
+
+    var hasLiveAcceptedExecutionAdmission: Bool {
+        guard let admission = acceptedExecutionAdmission,
+              let expiry = Self.parseExecutionAdmissionExpiry(admission.writerLease.expiresAt) else { return false }
+        return expiry > Date()
+    }
+
+    var canResolveTrustedExecutionIntent: Bool {
+        !isResolvingTrustedExecutionIntent
+            && hasLiveAcceptedExecutionAdmission
+            && (activeCompanionOwnerBinding?.expiresAt ?? .distantPast) > Date()
+            && runtimeService.isCompanionRunning
+            && selectedTrustedExecutionPathsForRequest != nil
+    }
+
+    var canExecuteTrustedDirective: Bool {
+        !isExecutingTrustedDirective
+            && !isResolvingTrustedExecutionIntent
+            && !isRequestingExecutionAdmission
+            && !automaticExecutionDispatchInProgress
+            && hasLiveAcceptedExecutionAdmission
+            && (activeCompanionOwnerBinding?.expiresAt ?? .distantPast) > Date()
+            && runtimeService.isCompanionRunning
+            && selectedTrustedExecutionPathsForRequest != nil
+    }
+
+    var trustedExecutionPathCandidates: [String] {
+        guard let admission = acceptedExecutionAdmission else { return [] }
+        return Set(admission.writerLease.allowedRelativePaths + Array(selectedTrustedExecutionPaths)).sorted()
+    }
+
+    var isAutomaticExecutionScopeBound: Bool {
+        guard let jobId = automaticExecutionJobId else { return false }
+        return acceptedExecutionAdmission?.engineeringExecutionJobId == jobId
+    }
+
+    private var selectedTrustedExecutionPathsForRequest: [String]? {
+        guard let admission = acceptedExecutionAdmission else { return nil }
+        return DesktopTrustedExecutionPathSelection.canonicalSubset(
+            Array(selectedTrustedExecutionPaths),
+            of: admission.writerLease.allowedRelativePaths,
+        )
+    }
+
+    func setTrustedExecutionPath(_ path: String, selected: Bool) {
+        guard !isAutomaticExecutionScopeBound else {
+            trustedExecutionIntentStatus = "此 Job 的 immutable requested paths 已由 Web PM 綁定；Desktop 不會擴大或改寫路徑集合。"
+            return
+        }
+        guard let admission = acceptedExecutionAdmission,
+              DesktopTrustedExecutionPathSelection.isCanonicalRelativePath(path) else { return }
+        if selected {
+            guard let narrowed = DesktopTrustedExecutionPathSelection.adding(
+                path,
+                to: Array(selectedTrustedExecutionPaths),
+                within: admission.writerLease.allowedRelativePaths,
+            ) else {
+                trustedExecutionIntentStatus = "此路徑不在 WriterLease 範圍內，或會擴大目前選取；未送出 Cloud 請求。"
+                return
+            }
+            guard narrowed.count <= DesktopTrustedExecutionPathSelection.maximumRequestedPaths else {
+                trustedExecutionIntentStatus = "單次 intent 最多選 64 個已核准路徑；未送出 Cloud 請求。"
+                return
+            }
+            selectedTrustedExecutionPaths = Set(narrowed)
+        } else {
+            selectedTrustedExecutionPaths.remove(path)
+        }
+        trustedExecutionIntent = nil
+        trustedExecutionIntentStatus = selectedTrustedExecutionPaths.isEmpty
+            ? "請選取本次操作需要的最小已核准路徑集合；未選取時不會讀取 intent。"
+            : "已選取 \(selectedTrustedExecutionPaths.count) 個已核准路徑；讀取 intent 不會啟動 Codex。"
+    }
+
+    func addTrustedExecutionPath(_ path: String) -> Bool {
+        guard let admission = acceptedExecutionAdmission,
+              let narrowed = DesktopTrustedExecutionPathSelection.adding(
+                path,
+                to: Array(selectedTrustedExecutionPaths),
+                within: admission.writerLease.allowedRelativePaths,
+              ),
+              narrowed.count <= DesktopTrustedExecutionPathSelection.maximumRequestedPaths else {
+            trustedExecutionIntentStatus = "路徑無效、超出 WriterLease 範圍、擴大既有選取，或超過 64 項；未送出 Cloud 請求。"
+            return false
+        }
+        setTrustedExecutionPath(path, selected: true)
+        return selectedTrustedExecutionPaths.contains(path)
+    }
+
+    var trustedExecutionIntentAction: String? {
+        trustedExecutionIntent?.directiveIntent.action
+    }
+
+    /// Explicitly resolves the Cloud-approved V2 intent for the accepted
+    /// admission. The current bundled child has no production V2 executor or
+    /// runtime owner composition yet, so this action never dispatches Codex.
+    func resolveTrustedExecutionIntentForActiveCompanion() async {
+        guard canResolveTrustedExecutionIntent,
+              let ownerBinding = activeCompanionOwnerBinding,
+              let admission = acceptedExecutionAdmission,
+              let requestedPaths = selectedTrustedExecutionPathsForRequest else {
+            trustedExecutionIntentStatus = "需要有效 Owner binding、已確認 admission、執行中的 Companion 與本次明確路徑選取；沒有讀取或執行指令。"
+            return
+        }
+        isResolvingTrustedExecutionIntent = true
+        trustedExecutionIntentStatus = "正在以 Desktop OAuth owner 讀取 Cloud 已驗證的 V2 execution intent。"
+        defer { isResolvingTrustedExecutionIntent = false }
+
+        do {
+            let before = try currentFreshExecutionAdmissionObservation()
+            let readback = try await identityLifecycleService.fetchTrustedExecutionIntent(
+                for: ownerBinding,
+                admission: admission,
+                localObservation: before,
+                requestedPaths: requestedPaths,
+            )
+            let after = try currentFreshExecutionAdmissionObservation()
+            guard activeCompanionOwnerBinding == ownerBinding,
+                  acceptedExecutionAdmission == admission,
+                  selectedTrustedExecutionPathsForRequest == requestedPaths,
+                  runtimeService.isCompanionRunning,
+                  before.root.path == after.root.path,
+                  before.root.normalizedRemoteIdentity == after.root.normalizedRemoteIdentity,
+                  before.root.filesystemDeviceId == after.root.filesystemDeviceId,
+                  before.root.filesystemInode == after.root.filesystemInode,
+                  before.currentBranch == after.currentBranch,
+                  let beforeHead = before.currentHead,
+                  let afterHead = after.currentHead,
+                  beforeHead.caseInsensitiveCompare(afterHead) == .orderedSame,
+                  before.currentStatusDigest == after.currentStatusDigest,
+                  admission.writerLease.expectedHead.caseInsensitiveCompare(afterHead) == .orderedSame,
+                  readback.validates(
+                    ownerBinding: ownerBinding,
+                    admission: admission,
+                    requestedPaths: requestedPaths,
+                  ) else {
+                trustedExecutionIntent = nil
+                trustedExecutionIntentStatus = "Intent 回來時 Owner、lease 或 Repo 已改變；沒有傳送 directive，也沒有執行 Codex。"
+                return
+            }
+
+            trustedExecutionIntent = readback
+            trustedExecutionIntentStatus = "Cloud intent 已驗證並只保留在 Desktop 記憶體（本次路徑：\(requestedPaths.count)）；bundled child 尚無正式 V2 executor／Runtime owner composition，因此沒有送出 directive 或啟動 Codex。"
+        } catch {
+            trustedExecutionIntent = nil
+            trustedExecutionIntentStatus = "Cloud intent 讀取或綁定驗證失敗；未送出 directive，未執行 Codex。"
+        }
+    }
+
+    /// Manual compatibility entrypoint. Automatic Jobs use the same private
+    /// execution path, but only with their exact immutable requestedPaths.
+    func executeTrustedDirectiveForActiveCompanion() async {
+        if let jobId = acceptedExecutionAdmission?.engineeringExecutionJobId,
+           jobId == automaticExecutionJobId {
+            _ = await executeTrustedDirectiveForActiveCompanion(automaticJobId: jobId)
+        } else {
+            _ = await executeTrustedDirectiveForActiveCompanion(automaticJobId: nil)
+        }
+    }
+
+    private func executeTrustedDirectiveForActiveCompanion(automaticJobId: String?) async -> Bool {
+        let executionAllowed: Bool
+        if automaticJobId == nil {
+            executionAllowed = canExecuteTrustedDirective
+        } else {
+            executionAllowed = !isExecutingTrustedDirective
+                && !isResolvingTrustedExecutionIntent
+                && !isRequestingExecutionAdmission
+                && hasLiveAcceptedExecutionAdmission
+                && (activeCompanionOwnerBinding?.expiresAt ?? .distantPast) > Date()
+                && runtimeService.isCompanionRunning
+        }
+        guard executionAllowed,
+              let ownerBinding = activeCompanionOwnerBinding,
+              let admission = acceptedExecutionAdmission,
+              let requestedPaths = selectedTrustedExecutionPathsForRequest,
+              automaticJobId == nil || (
+                admission.engineeringExecutionJobId == automaticJobId
+                    && automaticExecutionJobId == automaticJobId
+                    && automaticExecutionRequestedPaths == requestedPaths
+                    && (automaticJobId.map { !automaticallyDispatchedExecutionJobIds.contains($0) } ?? false)
+              ) else {
+            trustedExecutionIntentStatus = "需要有效 Owner、未到期 admission、執行中的 Companion 與明確最小路徑；未送出 Execute。"
+            return false
+        }
+
+        isExecutingTrustedDirective = true
+        trustedExecutionIntentStatus = "正在重新驗證 Repo、WriterLease custody、Cloud intent 與 LOCAL_SOURCE_WRITE。"
+        defer { isExecutingTrustedDirective = false }
+
+        do {
+            let before = try currentFreshExecutionAdmissionObservation()
+            let custody = try await identityLifecycleService.fetchWriterLeaseCustodyReadback(
+                for: ownerBinding,
+                localObservation: before,
+            )
+            let readback = try await identityLifecycleService.fetchTrustedExecutionIntent(
+                for: ownerBinding,
+                admission: admission,
+                localObservation: before,
+                requestedPaths: requestedPaths,
+            )
+            let after = try currentFreshExecutionAdmissionObservation()
+            let lease = admission.writerLease
+            guard let leaseExpiry = Self.parseExecutionAdmissionExpiry(lease.expiresAt) else {
+                throw DesktopDirectiveRequestV2Error.requestWindowInvalid
+            }
+            guard activeCompanionOwnerBinding == ownerBinding,
+                  acceptedExecutionAdmission == admission,
+                  selectedTrustedExecutionPathsForRequest == requestedPaths,
+                  runtimeService.isCompanionRunning,
+                  before.root.path == after.root.path,
+                  before.root.normalizedRemoteIdentity == after.root.normalizedRemoteIdentity,
+                  before.root.filesystemDeviceId == after.root.filesystemDeviceId,
+                  before.root.filesystemInode == after.root.filesystemInode,
+                  before.currentBranch == after.currentBranch,
+                  let beforeHead = before.currentHead,
+                  let afterHead = after.currentHead,
+                  beforeHead.caseInsensitiveCompare(afterHead) == .orderedSame,
+                  before.currentStatusDigest == after.currentStatusDigest,
+                  leaseExpiry > Date(),
+                  custody.resolutionStatus == .active,
+                  custody.writerAuthority == .active,
+                  let custodyLease = custody.lease,
+                  custodyLease.leaseId == lease.leaseId,
+                  custodyLease.ownerId == ownerBinding.deviceId,
+                  custodyLease.executionRunId == lease.executionRunId,
+                  custodyLease.repositoryBindingId == lease.repositoryBindingId,
+                  custodyLease.scopeDigest == lease.scopeDigest,
+                  custodyLease.expectedHead.caseInsensitiveCompare(lease.expectedHead) == .orderedSame,
+                  custodyLease.allowedRelativePaths == lease.allowedRelativePaths,
+                  custodyLease.epoch == lease.epoch,
+                  custodyLease.fencingToken == lease.fencingToken,
+                  custodyLease.expiresAtDate > Date(),
+                  lease.expectedHead.caseInsensitiveCompare(afterHead) == .orderedSame,
+                  readback.validates(
+                    ownerBinding: ownerBinding,
+                    admission: admission,
+                    requestedPaths: requestedPaths,
+                ),
+                  readback.allowsSourceMutation(now: Date()) else {
+                trustedExecutionIntent = nil
+                trustedExecutionIntentStatus = "Execute 前 Owner、admission、lease custody、能力政策或 Repo 已改變；fail closed，未送出。"
+                return false
+            }
+
+            let directive = try DesktopDirectiveRequestV2.compile(
+                readback: readback,
+                ownerBinding: ownerBinding,
+                admission: admission,
+                requestedPaths: requestedPaths,
+            )
+            // The owner callback validates this exact Cloud-projected intent
+            // as soon as the child receives the directive. Retain it before
+            // writing to stdin so the callback cannot race a later UI update.
+            trustedExecutionIntent = readback
+            // Close the local TOCTOU window as far as this product boundary
+            // permits: recheck all in-memory identities and the selected scope
+            // immediately before writing the single request frame.
+            guard activeCompanionOwnerBinding == ownerBinding,
+                  acceptedExecutionAdmission == admission,
+                  selectedTrustedExecutionPathsForRequest == requestedPaths,
+                  runtimeService.isCompanionRunning,
+                  leaseExpiry > Date(),
+                  readback.allowsSourceMutation(now: Date()),
+                  automaticJobId == nil || (
+                    automaticExecutionJobId == automaticJobId
+                        && automaticExecutionRequestedPaths == requestedPaths
+                        && (automaticJobId.map { !automaticallyDispatchedExecutionJobIds.contains($0) } ?? false)
+                  ) else {
+                trustedExecutionIntent = nil
+                trustedExecutionIntentStatus = "V2 Execute 傳送前狀態已改變或 child 不可用；未建立替代權限。"
+                return false
+            }
+
+            // Record the exact Job before writing. If the transport result is
+            // ambiguous, do not risk sending the same Job twice on retry.
+            if let automaticJobId {
+                automaticallyDispatchedExecutionJobIds.insert(automaticJobId)
+            }
+            guard runtimeService.sendCompanionDirectiveRequestV2(directive.bridgeEnvelope) else {
+                trustedExecutionIntent = nil
+                trustedExecutionIntentStatus = "V2 Execute transport 未確認寫入；同一 Job 不會重送以免重複執行。"
+                return false
+            }
+
+            trustedExecutionIntent = readback
+            trustedExecutionIntentStatus = "已送出一筆明確 V2 Execute；等待 Companion execution.event。Codex 執行結果尚未獨立驗證。"
+            return true
+        } catch {
+            trustedExecutionIntent = nil
+            trustedExecutionIntentStatus = "Execute 前權限讀回或投影驗證失敗；未送出 directive。"
+            return false
+        }
+    }
+
+    var isExecutionAdmissionAwaitingCompanion: Bool {
+        pendingCompanionExecutionAdmission != nil
+    }
+
+    /// Explicit product action: obtain one Cloud lease for the current local
+    /// observation, then send its token-free projection to the already-started
+    /// Companion. This never runs a directive or Codex command.
+    func requestExecutionAdmissionForActiveCompanion() async {
+        guard !automaticExecutionDispatchInProgress else { return }
+        _ = await requestExecutionAdmission(claimedJob: nil, automatic: false)
+    }
+
+    private func requestExecutionAdmission(
+        claimedJob suppliedJob: EngineeringExecutionJobClaim?,
+        automatic: Bool,
+    ) async -> Bool {
+        if acceptedExecutionAdmission != nil, !hasLiveAcceptedExecutionAdmission {
+            executionAdmissionExpiryTask?.cancel()
+            executionAdmissionExpiryTask = nil
+            acceptedExecutionAdmission = nil
+            executionAdmissionStatus = "上一份 Cloud WriterLease 已到期；可以為下一次執行重新取得准入。"
+        }
+        if let pending = pendingCompanionExecutionAdmission {
+            guard let expiry = Self.parseExecutionAdmissionExpiry(pending.writerLease.expiresAt),
+                  expiry > Date() else {
+                pendingCompanionExecutionAdmission = nil
+                executionAdmissionStatus = "待確認的 Cloud lease 已到期；舊權限不會重送。"
+                return false
+            }
+            guard activeCompanionOwnerBinding?.bindingId == pending.ownerBindingId,
+                  runtimeService.isCompanionRunning else {
+                pendingCompanionExecutionAdmission = nil
+                executionAdmissionStatus = "Owner binding 或 Companion 已改變；待確認 lease 已清除。"
+                return false
+            }
+            guard runtimeService.bindCompanionExecutionAdmission(pending) else {
+                executionAdmissionStatus = "Companion 無法重收同一份 Cloud lease；未建立新准入請求。"
+                return false
+            }
+            executionAdmissionStatus = "已重送同一份 Cloud lease，等待 Companion 確認；沒有建立新執行 Run。"
+            return true
+        }
+        guard !isRequestingExecutionAdmission,
+              let ownerBinding = activeCompanionOwnerBinding,
+              ownerBinding.expiresAt > Date(),
+              runtimeService.isCompanionRunning,
+              acceptedExecutionAdmission == nil else {
+            executionAdmissionStatus = "需要有效的 Cloud owner binding 與執行中的 Companion；未送出准入請求。"
+            return false
+        }
+
+        isRequestingExecutionAdmission = true
+        executionAdmissionStatus = "正在讀取目前 Repo，並向 Cloud 重新驗證凍結範圍。"
+        defer { isRequestingExecutionAdmission = false }
+
+        do {
+            let claimedJob: EngineeringExecutionJobClaim?
+            if let suppliedJob {
+                claimedJob = suppliedJob
+            } else {
+                claimedJob = try await identityLifecycleService.claimPendingEngineeringExecutionJob()
+            }
+            if automatic {
+                guard let claimedJob,
+                      claimedJob.jobId == automaticExecutionJobId,
+                      claimedJob.requestedPaths == automaticExecutionRequestedPaths,
+                      let authority = identityLifecycleService.currentAuthority,
+                      DesktopAutomaticExecutionDispatchPolicy.matches(
+                        job: claimedJob,
+                        ownerBinding: ownerBinding,
+                        authority: authority,
+                        intentId: configuration.projectRef,
+                      ) else {
+                    executionAdmissionStatus = "自動派工的 Job 未與目前 session、device、intent、repository、requested paths 精確相符；fail closed。"
+                    return false
+                }
+            }
+            let before = try currentFreshExecutionAdmissionObservation()
+            let readback = try await identityLifecycleService.admitCurrentExecution(
+                for: ownerBinding,
+                localObservation: before,
+            )
+            let after = try currentFreshExecutionAdmissionObservation()
+            guard activeCompanionOwnerBinding == ownerBinding,
+                  runtimeService.isCompanionRunning,
+                  claimedJob == nil || readback.engineeringExecutionJobId == claimedJob?.jobId,
+                  before.root.path == after.root.path,
+                  before.root.normalizedRemoteIdentity == after.root.normalizedRemoteIdentity,
+                  before.root.filesystemDeviceId == after.root.filesystemDeviceId,
+                  before.root.filesystemInode == after.root.filesystemInode,
+                  before.currentBranch == after.currentBranch,
+                  let beforeHead = before.currentHead,
+                  let afterHead = after.currentHead,
+                  beforeHead.caseInsensitiveCompare(afterHead) == .orderedSame,
+                  before.currentStatusDigest == after.currentStatusDigest,
+                  readback.writerLease.expectedHead.caseInsensitiveCompare(afterHead) == .orderedSame,
+                  let binding = DesktopExecutionAdmissionBinding(
+                    ownerBinding: ownerBinding,
+                    readback: readback,
+                ) else {
+                executionAdmissionStatus = "准入結果回來時 Repo、Owner binding 或 Companion 已改變；權限沒有送入子程序。"
+                return false
+            }
+
+            guard activeCompanionOwnerBinding == ownerBinding,
+                  !automatic || binding.engineeringExecutionJobId == claimedJob?.jobId else {
+                executionAdmissionStatus = "Cloud admission 未沿用同一個 Execution Job identity；fail closed。"
+                return false
+            }
+            pendingCompanionExecutionAdmission = binding
+            guard runtimeService.bindCompanionExecutionAdmission(binding) else {
+                pendingCompanionExecutionAdmission = nil
+                executionAdmissionStatus = "Companion 無法接收本次 Cloud lease；未確認執行准入交接。"
+                return false
+            }
+            executionAdmissionStatus = "Cloud 已簽發本次 lease；等待 construction-only Companion 嚴格解析獨立 execution.admission.binding。"
+            return true
+        } catch {
+            executionAdmissionStatus = "執行准入 fail closed；沒有把權限送給 Companion。"
+            return false
+        }
+    }
+
+    private func scheduleAutomaticExecutionJobPoll() {
+        Task { @MainActor [weak self] in
+            await self?.pollAutomaticExecutionJob()
+        }
+    }
+
+    /// Uses the existing confirmed-device heartbeat as a bounded outbound
+    /// pull. Each Job supplies its own immutable per-run requested path set;
+    /// the existing Cloud scope, lease, trusted-intent and Companion checks
+    /// remain authoritative before Codex can start.
+    private func pollAutomaticExecutionJob() async {
+        guard !automaticExecutionDispatchInProgress else { return }
+        automaticExecutionDispatchInProgress = true
+        defer { automaticExecutionDispatchInProgress = false }
+
+        if let pending = pendingCompanionExecutionAdmission {
+            guard pending.engineeringExecutionJobId == automaticExecutionJobId,
+                  automaticExecutionJobId != nil,
+                  let expiry = Self.parseExecutionAdmissionExpiry(pending.writerLease.expiresAt),
+                  expiry > Date(),
+                  activeCompanionOwnerBinding?.bindingId == pending.ownerBindingId,
+                  runtimeService.isCompanionRunning else { return }
+            // Re-send the same token-free binding. Never claim another Job or
+            // create another admission while this handoff awaits Companion.
+            _ = runtimeService.bindCompanionExecutionAdmission(pending)
+            return
+        }
+
+        if let admission = acceptedExecutionAdmission {
+            guard let jobId = admission.engineeringExecutionJobId,
+                  jobId == automaticExecutionJobId,
+                  !automaticallyDispatchedExecutionJobIds.contains(jobId),
+                  let requestedPaths = automaticExecutionRequestedPaths,
+                  DesktopTrustedExecutionPathSelection.canonicalSubset(
+                    requestedPaths,
+                    of: admission.writerLease.allowedRelativePaths,
+                  ) == requestedPaths else {
+                if admission.engineeringExecutionJobId == automaticExecutionJobId {
+                    trustedExecutionIntentStatus = "此 Job 的 immutable requested paths 不在目前 Cloud WriterLease 範圍內；未送出 Execute。"
+                }
+                return
+            }
+            selectedTrustedExecutionPaths = Set(requestedPaths)
+            _ = await executeTrustedDirectiveForActiveCompanion(automaticJobId: jobId)
+            return
+        }
+
+        guard let ownerBinding = activeCompanionOwnerBinding,
+              ownerBinding.expiresAt > Date(),
+              runtimeService.isCompanionRunning,
+              !isRequestingExecutionAdmission,
+              !isResolvingTrustedExecutionIntent,
+              !isExecutingTrustedDirective,
+              pendingCompanionExecutionAdmission == nil,
+              acceptedExecutionAdmission == nil,
+              trustedExecutionIntent == nil,
+              !(writerLeaseCustodyReadback?.resolutionStatus == .active
+                    && writerLeaseCustodyReadback?.writerAuthority == .active),
+              let authority = identityLifecycleService.currentAuthority,
+              DesktopAutomaticExecutionDispatchPolicy.matchesAuthority(
+                authority,
+                ownerBinding: ownerBinding,
+                intentId: configuration.projectRef,
+              ) else { return }
+
+        do {
+            guard let job = try await identityLifecycleService.claimPendingEngineeringExecutionJob(),
+                  DesktopAutomaticExecutionDispatchPolicy.matches(
+                    job: job,
+                    ownerBinding: ownerBinding,
+                    authority: authority,
+                    intentId: configuration.projectRef,
+                  ),
+                  !automaticallyDispatchedExecutionJobIds.contains(job.jobId),
+                  activeCompanionOwnerBinding == ownerBinding,
+                  runtimeService.isCompanionRunning else { return }
+
+            automaticExecutionJobId = job.jobId
+            automaticExecutionRequestedPaths = job.requestedPaths
+            let admissionWasSent = await requestExecutionAdmission(claimedJob: job, automatic: true)
+            if !admissionWasSent, pendingCompanionExecutionAdmission == nil {
+                automaticExecutionJobId = nil
+                automaticExecutionRequestedPaths = nil
+            }
+        } catch {
+            automaticExecutionJobId = nil
+            automaticExecutionRequestedPaths = nil
+        }
+    }
+
+    private func receiveCompanionExecutionAdmissionAccepted(_ data: Data) {
+        let expectedKeys: Set<String> = [
+            "contractVersion", "messageType", "requestId", "executionRunId", "leaseId",
+            "scopeDigest", "expectedHead", "expiresAt",
+        ]
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              Set(object.keys) == expectedKeys,
+              (object["contractVersion"] as? Int) == 1,
+              object["messageType"] as? String == "execution.admission.binding.accepted",
+              let binding = pendingCompanionExecutionAdmission,
+              activeCompanionOwnerBinding?.bindingId == binding.ownerBindingId,
+              object["requestId"] as? String == binding.requestId,
+              object["executionRunId"] as? String == binding.writerLease.executionRunId,
+              object["leaseId"] as? String == binding.writerLease.leaseId,
+              object["scopeDigest"] as? String == binding.writerLease.scopeDigest,
+              object["expectedHead"] as? String == binding.writerLease.expectedHead,
+              let expiryText = object["expiresAt"] as? String,
+              expiryText == binding.writerLease.expiresAt else {
+            return
+        }
+        guard let expiry = Self.parseExecutionAdmissionExpiry(expiryText),
+              expiry > Date() else { return }
+        pendingCompanionExecutionAdmission = nil
+        acceptedExecutionAdmission = binding
+        scheduleExecutionAdmissionExpiry(for: binding, at: expiry)
+        executionAdmissionStatus = "Bundled Companion 已嚴格解析並保留本次 Cloud lease；child 仍是 construction-only，Codex／directive 尚未啟動。"
+        scheduleAutomaticExecutionJobPoll()
+    }
+
+    private static func parseExecutionAdmissionExpiry(_ value: String) -> Date? {
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return fractional.date(from: value) ?? ISO8601DateFormatter().date(from: value)
+    }
+
+    private func scheduleExecutionAdmissionExpiry(for binding: DesktopExecutionAdmissionBinding, at expiry: Date) {
+        executionAdmissionExpiryTask?.cancel()
+        let delay = max(0, expiry.timeIntervalSinceNow)
+        let nanoseconds = UInt64(min(delay, 86_400) * 1_000_000_000)
+        executionAdmissionExpiryTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: nanoseconds)
+            } catch {
+                return
+            }
+            guard let self,
+                  self.acceptedExecutionAdmission?.requestId == binding.requestId,
+                  self.acceptedExecutionAdmission?.writerLease.expiresAt == binding.writerLease.expiresAt else { return }
+            self.acceptedExecutionAdmission = nil
+            self.executionAdmissionExpiryTask = nil
+            self.executionAdmissionStatus = "Cloud WriterLease 已到期；下一次執行需要新的明確 admission。"
+        }
+    }
+
     /// Enriches the local readback only when the lifecycle owner can obtain a
     /// validated Cloud-authoritative projection. Failure deliberately leaves
     /// the local projection visible and never changes continuation authority.
@@ -920,6 +1553,7 @@ final class DesktopStore: ObservableObject {
                 if let authority = self.identityLifecycleService.currentAuthority,
                    let binding = DesktopCompanionOwnerBinding(authority: authority, readback: authoritative) {
                     if self.activeCompanionOwnerBinding != binding {
+                        self.clearExecutionAdmissionIfOwnerChanged(to: binding)
                         self.stopOwnerCapabilitySocket()
                         self.activeCompanionOwnerBinding = nil
                         self.writerLeaseCustodyReadback = nil
@@ -954,8 +1588,19 @@ final class DesktopStore: ObservableObject {
         guard succeeded else {
             stopOwnerCapabilitySocket()
             activeCompanionOwnerBinding = nil
+            executionAdmissionExpiryTask?.cancel()
+            executionAdmissionExpiryTask = nil
+            pendingCompanionExecutionAdmission = nil
+            acceptedExecutionAdmission = nil
+            executionAdmissionStatus = "Owner binding 未送達；執行准入保持關閉。"
             writerLeaseCustodyReadback = nil
             return
+        }
+        if activeCompanionOwnerBinding != binding {
+            clearExecutionAdmissionIfOwnerChanged(to: binding)
+            if acceptedExecutionAdmission == nil, pendingCompanionExecutionAdmission == nil {
+                executionAdmissionStatus = "Owner binding 已更新；需對目前執行重新取得 Cloud admission。"
+            }
         }
         activeCompanionOwnerBinding = binding
         pendingCompanionOwnerBinding = nil
@@ -966,6 +1611,17 @@ final class DesktopStore: ObservableObject {
         )
     }
 
+    private func clearExecutionAdmissionIfOwnerChanged(to binding: DesktopCompanionOwnerBinding) {
+        if let pending = pendingCompanionExecutionAdmission, !pending.matches(ownerBinding: binding) {
+            pendingCompanionExecutionAdmission = nil
+        }
+        if let accepted = acceptedExecutionAdmission, !accepted.matches(ownerBinding: binding) {
+            acceptedExecutionAdmission = nil
+            executionAdmissionExpiryTask?.cancel()
+            executionAdmissionExpiryTask = nil
+        }
+    }
+
     func companionProcessDidExit() {
         clearOwnerCapabilityProductPath(clearPendingBinding: true)
     }
@@ -973,6 +1629,15 @@ final class DesktopStore: ObservableObject {
     private func clearOwnerCapabilityProductPath(clearPendingBinding: Bool) {
         stopOwnerCapabilitySocket()
         activeCompanionOwnerBinding = nil
+        trustedExecutionIntent = nil
+        selectedTrustedExecutionPaths = []
+        executionAdmissionExpiryTask?.cancel()
+        executionAdmissionExpiryTask = nil
+        pendingCompanionExecutionAdmission = nil
+        acceptedExecutionAdmission = nil
+        automaticExecutionJobId = nil
+        automaticExecutionRequestedPaths = nil
+        executionAdmissionStatus = "Owner binding 或 Companion 已停止；執行准入已清除。"
         writerLeaseCustodyReadback = nil
         if clearPendingBinding { pendingCompanionOwnerBinding = nil }
     }
@@ -1036,7 +1701,15 @@ final class DesktopStore: ObservableObject {
             runAuthorityVerifier: runAuthorityVerifier,
             materialAuthorizationBackend: materialAuthorizationBackend,
         )
-        let adapter = OwnerCapabilitySocketAdapter(path: ownerCapabilitySocketPath, service: service)
+        let executionOwnerService = DesktopExecutionOwnerCallbackService { [weak self] request in
+            guard let self else { throw DesktopExecutionOwnerCallbackError("OWNER_NOT_READY") }
+            return try await self.handleExecutionOwnerV2Request(request)
+        }
+        let adapter = OwnerCapabilitySocketAdapter(
+            path: ownerCapabilitySocketPath,
+            service: service,
+            executionOwnerService: executionOwnerService,
+        )
         do {
             try adapter.start()
             ownerCapabilitySocketAdapter = adapter
@@ -1044,6 +1717,276 @@ final class DesktopStore: ObservableObject {
             adapter.stop()
             notice = "Owner Capability 本機通訊端無法安全啟動；重大授權回呼保持關閉。"
         }
+    }
+
+    @MainActor
+    private func handleExecutionOwnerV2Request(
+        _ request: DesktopExecutionOwnerProtocolV2.Request,
+    ) async throws -> Data {
+        guard let owner = activeCompanionOwnerBinding,
+              let admission = acceptedExecutionAdmission,
+              admission.matches(ownerBinding: owner),
+              let admissionExpiry = Self.parseExecutionAdmissionExpiry(admission.writerLease.expiresAt),
+              admissionExpiry > Date(),
+              request.identity.bindingId == owner.bindingId,
+              request.identity.admissionRequestId == admission.requestId,
+              request.identity.workspaceId == owner.workspaceId,
+              request.identity.sessionId == owner.sessionId,
+              request.identity.deviceId == owner.deviceId,
+              request.identity.repositoryId == owner.repositoryId,
+              request.identity.goalId == owner.goalId,
+              request.identity.authorityRevision == owner.authorityRevision,
+              request.identity.executionRunId == admission.writerLease.executionRunId,
+              request.identity.goalVersionId == admission.goalVersionId,
+              request.identity.repositoryBindingId == admission.repositoryBindingId,
+              request.identity.leaseId == admission.writerLease.leaseId,
+              request.identity.scopeDigest == admission.writerLease.scopeDigest,
+              request.identity.expectedHead.caseInsensitiveCompare(admission.writerLease.expectedHead) == .orderedSame,
+              request.identity.epoch == admission.writerLease.epoch,
+              request.identity.fencingToken == admission.writerLease.fencingToken,
+              runtimeService.isCompanionRunning else {
+            throw DesktopExecutionOwnerCallbackError("ADMISSION_MISMATCH")
+        }
+
+        let expectedPlanVersionId = trustedExecutionIntent?.directiveIntent.planVersionId
+        if request.operation != "execution.runtime-context.read",
+           expectedPlanVersionId != request.identity.planVersionId {
+            throw DesktopExecutionOwnerCallbackError("BINDING_MISMATCH")
+        }
+
+        switch request.operation {
+        case "execution.runtime-context.read":
+            guard let requestedPaths = request.requestedPaths,
+                  selectedTrustedExecutionPathsForRequest == requestedPaths,
+                  expectedPlanVersionId == request.identity.planVersionId else {
+                throw DesktopExecutionOwnerCallbackError("BINDING_MISMATCH")
+            }
+            let before = try currentFreshExecutionAdmissionObservation()
+            guard before.currentHead?.caseInsensitiveCompare(owner.expectedHead) == .orderedSame,
+                  before.currentBranch?.isEmpty == false else {
+                throw DesktopExecutionOwnerCallbackError("AUTHORITY_STALE")
+            }
+            let custody = try await identityLifecycleService.fetchWriterLeaseCustodyReadback(
+                for: owner,
+                localObservation: before,
+            )
+            guard isCurrentActiveCustody(custody, owner: owner, admission: admission) else {
+                throw DesktopExecutionOwnerCallbackError("LEASE_NOT_ACTIVE")
+            }
+            let intent = try await identityLifecycleService.fetchTrustedExecutionIntent(
+                for: owner,
+                admission: admission,
+                localObservation: before,
+                requestedPaths: requestedPaths,
+            )
+            let after = try currentFreshExecutionAdmissionObservation()
+            guard activeCompanionOwnerBinding == owner,
+                  acceptedExecutionAdmission == admission,
+                  selectedTrustedExecutionPathsForRequest == requestedPaths,
+                  before.root.path == after.root.path,
+                  before.root.normalizedRemoteIdentity == after.root.normalizedRemoteIdentity,
+                  before.root.filesystemDeviceId == after.root.filesystemDeviceId,
+                  before.root.filesystemInode == after.root.filesystemInode,
+                  before.currentBranch == after.currentBranch,
+                  before.currentHead?.caseInsensitiveCompare(after.currentHead ?? "") == .orderedSame,
+                  before.currentStatusDigest == after.currentStatusDigest,
+                  intent.validates(ownerBinding: owner, admission: admission, requestedPaths: requestedPaths),
+                  intent.directiveIntent.planVersionId == request.identity.planVersionId,
+                  intent.allowsSourceMutation(now: Date()) else {
+                throw DesktopExecutionOwnerCallbackError("AUTHORITY_STALE")
+            }
+            trustedExecutionIntent = intent
+            guard let branchRef = after.currentBranch else { throw DesktopExecutionOwnerCallbackError("AUTHORITY_STALE") }
+            return try Self.callbackPayloadData([
+                "trustedIntent": Self.trustedIntentWireObject(intent.directiveIntent),
+                "capabilityPolicyV2": try Self.jsonObject(intent.capabilityPolicyV2),
+                "branchRef": branchRef,
+            ])
+
+        case "execution.authority.read":
+            let observation = try currentFreshExecutionAdmissionObservation()
+            guard observation.currentHead?.caseInsensitiveCompare(owner.expectedHead) == .orderedSame,
+                  observation.currentBranch?.isEmpty == false else {
+                throw DesktopExecutionOwnerCallbackError("AUTHORITY_STALE")
+            }
+            let raw = try await identityLifecycleService.fetchAuthoritativeEngineeringWorkStatusWithRawBody(
+                currentBranch: observation.currentBranch,
+                currentHead: observation.currentHead,
+                currentStatusDigest: observation.currentStatusDigest,
+                localObservation: observation,
+            )
+            guard Self.workStatusMatches(raw.readback, owner: owner),
+                  raw.rawBody.count <= 30 * 1024,
+                  activeCompanionOwnerBinding == owner,
+                  acceptedExecutionAdmission == admission,
+                  trustedExecutionIntent?.directiveIntent.planVersionId == request.identity.planVersionId else {
+                throw DesktopExecutionOwnerCallbackError("AUTHORITY_STALE")
+            }
+            let custody = try await identityLifecycleService.fetchWriterLeaseCustodyReadback(
+                for: owner,
+                localObservation: observation,
+            )
+            guard isCurrentActiveCustody(custody, owner: owner, admission: admission) else {
+                throw DesktopExecutionOwnerCallbackError("LEASE_NOT_ACTIVE")
+            }
+            let decodedBody = try JSONSerialization.jsonObject(with: raw.rawBody) as? [String: Any]
+            let rawRepository = decodedBody?["repository"] as? [String: Any]
+            let changedPaths = rawRepository?["changedPaths"] as? [String]
+            if let changedPaths,
+               changedPaths.count > 32 || !changedPaths.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 512 }) {
+                throw DesktopExecutionOwnerCallbackError("AUTHORITY_STALE")
+            }
+            var repository: [String: Any] = ["head": raw.readback.repository.currentHead ?? ""]
+            if let changedPaths { repository["changedPaths"] = changedPaths }
+            return try Self.callbackPayloadData([
+                "workContextBodyBase64": raw.rawBody.base64EncodedString(),
+                "repository": repository,
+                "custody": Self.custodyWireObject(custody),
+            ])
+
+        case "execution.authority.release":
+            guard let terminalProof = request.terminalProof,
+                  trustedExecutionIntent?.directiveIntent.planVersionId == request.identity.planVersionId else {
+                throw DesktopExecutionOwnerCallbackError("BINDING_MISMATCH")
+            }
+            let observation = try currentFreshExecutionAdmissionObservation()
+            let released = try await identityLifecycleService.releaseWriterLeaseAfterVerifiedTerminal(
+                for: owner,
+                admission: admission,
+                localObservation: observation,
+                terminalProof: terminalProof,
+            )
+            guard activeCompanionOwnerBinding == owner,
+                  acceptedExecutionAdmission == admission,
+                  released.resolutionStatus == .fenced,
+                  released.writerAuthority == .released,
+                  let lease = released.lease else {
+                throw DesktopExecutionOwnerCallbackError("RELEASE_REJECTED")
+            }
+            writerLeaseCustodyReadback = released
+            acceptedExecutionAdmission = nil
+            return try Self.callbackPayloadData([
+                "released": true,
+                "leaseId": lease.leaseId,
+                "epoch": lease.epoch,
+                "fencingToken": lease.fencingToken,
+            ])
+
+        default:
+            throw DesktopExecutionOwnerCallbackError("UNSUPPORTED_OPERATION")
+        }
+    }
+
+    private func isCurrentActiveCustody(
+        _ custody: DesktopWriterLeaseCustodyReadback,
+        owner: DesktopCompanionOwnerBinding,
+        admission: DesktopExecutionAdmissionBinding,
+    ) -> Bool {
+        guard custody.resolutionStatus == .active,
+              custody.writerAuthority == .active,
+              custody.repositoryBindingId == admission.repositoryBindingId,
+              let lease = custody.lease else { return false }
+        return lease.leaseId == admission.writerLease.leaseId
+            && lease.ownerId == owner.deviceId
+            && lease.executionRunId == admission.writerLease.executionRunId
+            && lease.repositoryBindingId == admission.repositoryBindingId
+            && lease.scopeDigest == admission.writerLease.scopeDigest
+            && lease.expectedHead.caseInsensitiveCompare(admission.writerLease.expectedHead) == .orderedSame
+            && lease.allowedRelativePaths == admission.writerLease.allowedRelativePaths
+            && lease.epoch == admission.writerLease.epoch
+            && lease.fencingToken == admission.writerLease.fencingToken
+            && lease.expiresAtDate > Date()
+            && custody.currentEpoch == lease.epoch
+            && custody.currentFencingToken == lease.fencingToken
+    }
+
+    private static func workStatusMatches(
+        _ readback: EngineeringWorkStatusCloudReadback,
+        owner: DesktopCompanionOwnerBinding,
+    ) -> Bool {
+        readback.freshness == "FRESH"
+            && readback.identity.organizationId == owner.organizationId
+            && readback.identity.workspaceId == owner.workspaceId
+            && readback.identity.sessionId == owner.sessionId
+            && readback.identity.deviceId == owner.deviceId
+            && readback.identity.authorityRevision == owner.authorityRevision
+            && readback.goal.goalId == owner.goalId
+            && readback.goal.goalVersionId == owner.goalVersionId
+            && readback.repository.repositoryId == owner.repositoryId
+            && readback.repository.repositoryBindingId == owner.goalRepoBindingId
+            && readback.repository.currentHead?.caseInsensitiveCompare(owner.expectedHead) == .orderedSame
+            && readback.writer.status == "ACTIVE"
+            && readback.writer.writerAuthority == "ACTIVE"
+            && readback.writer.leaseId == owner.writerLeaseId
+            && readback.writer.epoch == owner.writerEpoch
+            && readback.writer.fencingToken == owner.writerFencingToken
+    }
+
+    private static func custodyWireObject(_ custody: DesktopWriterLeaseCustodyReadback) -> [String: Any] {
+        guard let lease = custody.lease else { return [:] }
+        return [
+            "repositoryBindingId": custody.repositoryBindingId,
+            "resolutionStatus": custody.resolutionStatus.rawValue,
+            "writerAuthority": custody.writerAuthority.rawValue,
+            "currentEpoch": custody.currentEpoch.map { $0 as Any } ?? NSNull(),
+            "currentFencingToken": custody.currentFencingToken.map { $0 as Any } ?? NSNull(),
+            "lease": [
+                "leaseId": lease.leaseId,
+                "ownerId": lease.ownerId,
+                "repositoryBindingId": lease.repositoryBindingId,
+                "executionRunId": lease.executionRunId,
+                "scopeDigest": lease.scopeDigest,
+                "expectedHead": lease.expectedHead,
+                "epoch": lease.epoch,
+                "fencingToken": lease.fencingToken,
+                "status": "ACTIVE",
+            ],
+        ]
+    }
+
+    private static func trustedIntentWireObject(_ intent: DesktopTrustedDirectiveIntentV2) -> [String: Any] {
+        [
+            "organizationId": intent.organizationId,
+            "workspaceId": intent.workspaceId,
+            "goalId": intent.goalId,
+            "goalVersionId": intent.goalVersionId,
+            "planVersionId": intent.planVersionId,
+            "repositoryBindingId": intent.repositoryBindingId,
+            "executionRunId": intent.executionRunId,
+            "writerLeaseId": intent.writerLeaseId,
+            "scopeApprovalId": intent.scopeApprovalId,
+            "scopeDigest": intent.scopeDigest,
+            "expectedHead": intent.expectedHead,
+            "requestedPaths": intent.requestedPaths,
+            "action": intent.action,
+            "operationClass": intent.operationClass,
+            "executionRequest": [
+                "goal": intent.executionRequest.goal,
+                "action": intent.executionRequest.action,
+                "scope": intent.executionRequest.scope,
+                "source": intent.executionRequest.source,
+                "authority": [
+                    "kind": intent.executionRequest.authority.kind,
+                    "authorityRef": intent.executionRequest.authority.authorityRef,
+                    "verified": intent.executionRequest.authority.verified,
+                ],
+            ],
+        ]
+    }
+
+    private static func jsonObject<Value: Encodable>(_ value: Value) throws -> [String: Any] {
+        let data = try JSONEncoder().encode(value)
+        guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw DesktopExecutionOwnerCallbackError("OWNER_NOT_READY")
+        }
+        return object
+    }
+
+    private static func callbackPayloadData(_ value: [String: Any]) throws -> Data {
+        guard JSONSerialization.isValidJSONObject(value) else {
+            throw DesktopExecutionOwnerCallbackError("OWNER_NOT_READY")
+        }
+        return try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys])
     }
 
     nonisolated static func isCanonicalRepositoryAlias(_ alias: String) -> Bool {
@@ -1125,6 +2068,8 @@ final class DesktopStore: ObservableObject {
                     // construction-only until a complete Cloud owner binding
                     // and explicit directive arrive.
                     guard self.runtimeService.startCompanion(
+                        canonicalRepositoryPath: self.configuration.roots.first?.path,
+                        ownerCapabilitySocketPath: self.ownerCapabilitySocketPath,
                         onMessage: { [weak self] data in
                             guard let self,
                                   let value = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -1134,6 +2079,20 @@ final class DesktopStore: ObservableObject {
                                 self.notice = "Companion bridge 已啟動，等待 Cloud execution authority。"
                             case "owner.binding.accepted":
                                 self.notice = "Companion 已接受 Cloud owner binding；execution 仍受 Cloud lease / material gate 約束。"
+                                self.scheduleAutomaticExecutionJobPoll()
+                            case "execution.admission.binding.accepted":
+                                self.receiveCompanionExecutionAdmissionAccepted(data)
+                            case "execution.event":
+                                switch value["status"] as? String {
+                                case "SUCCEEDED":
+                                    self.trustedExecutionIntentStatus = "Companion 回報 V2 Execute 終止成功；Repo containment／Evidence 尚須獨立驗證。"
+                                case "FAILED":
+                                    self.trustedExecutionIntentStatus = "Companion 回報 V2 Execute 失敗；未將失敗回報升格為 Goal 證據。"
+                                case "PAUSED":
+                                    self.trustedExecutionIntentStatus = "Companion 回報 V2 Execute 暫停；需要重新檢視目前權限與工作狀態。"
+                                default:
+                                    self.trustedExecutionIntentStatus = "收到 Companion execution event；等待終止結果。"
+                                }
                             default:
                                 break
                             }

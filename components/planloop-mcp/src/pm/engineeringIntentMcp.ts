@@ -139,7 +139,7 @@ export function registerEngineeringIntentTools(server: McpServer, context: Engin
   });
 
   server.registerTool("planloop_engineering_intent_create", {
-    description: "Create a typed Engineering Intent revision 1 in PlanLoop Cloud. Cloud validates tenant membership, canonical payload digest, lifecycle state, and returns authoritative PM context; this does not authorize Goal execution.",
+    description: "Create a typed Engineering Intent revision 1 in PlanLoop Cloud. Cloud validates tenant membership, canonical payload digest, lifecycle state, and returns authoritative PM context; this does not authorize Goal execution. To make a later Goal link eligible for automatic Desktop dispatch, include payload.requestedPaths as a non-empty list of at most 64 canonical repository-relative paths; Cloud binds the list to this immutable revision and Desktop checks it against the issued WriterLease.",
     inputSchema: createInput,
     outputSchema: output,
     ...metadata(false, false, context.oauthScopes),

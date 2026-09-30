@@ -1,4 +1,11 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { spawn } from "node:child_process";
+import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { createServer } from "node:net";
+import { fileURLToPath } from "node:url";
 import { PassThrough } from "node:stream";
 import test from "node:test";
 import {
@@ -7,14 +14,29 @@ import {
   runCompanionProcess,
   type ManagedCompanionRuntime,
 } from "../src/index.js";
+import type { TrustedDirectiveExecutionV2OwnerContext } from "../src/trustedDirectiveExecutionV2.js";
 import type { ContinuationRunResult } from "../src/continuationEngine.js";
-import { parseCapabilityHello } from "@planloop/shared-contracts";
+import {
+  parseCapabilityHello,
+  parseControlAuthoritySnapshotV2,
+  parseExecutionOwnerV2Request,
+  parseExecutionOwnerV2Response,
+} from "@planloop/shared-contracts";
 
 const issuedAt = "2099-01-01T00:00:00.000Z";
 const expiresAt = "2099-01-01T00:10:00.000Z";
 const head = "a".repeat(40);
+const organizationId = "00000000-0000-4000-8000-000000000001";
+const workspaceId = "00000000-0000-4000-8000-000000000002";
+const sessionId = "00000000-0000-4000-8000-000000000003";
+const deviceId = "00000000-0000-4000-8000-000000000004";
+const repositoryId = "00000000-0000-4000-8000-000000000005";
+const goalId = "00000000-0000-4000-8000-000000000006";
+const goalVersionId = "00000000-0000-4000-8000-000000000007";
+const planVersionId = "00000000-0000-4000-8000-000000000008";
+const admissionRequestId = "00000000-0000-4000-8000-000000000009";
 const authority = {
-  goalVersionId: "goal-version-1",
+  goalVersionId,
   repositoryBindingId: "goal-repo-binding-1",
   executionRunId: "run-1",
   expectedHead: head,
@@ -28,12 +50,12 @@ const ownerBinding = {
   messageType: "owner.binding",
   bindingId: "owner-binding-1",
   ownerRole: "DESKTOP_AUTHENTICATED_CLOUD_OWNER",
-  organizationId: "organization-1",
-  workspaceId: "workspace-1",
-  sessionId: "session-1",
-  deviceId: "device-1",
-  repositoryId: "repository-1",
-  goalId: "goal-1",
+  organizationId,
+  workspaceId,
+  sessionId,
+  deviceId,
+  repositoryId,
+  goalId,
   goalVersionId: authority.goalVersionId,
   goalRepoBindingId: authority.repositoryBindingId,
   expectedHead: head,
@@ -87,11 +109,11 @@ const directive = {
   expiresAt,
   timeoutMs: 30_000,
   identity: {
-    workspaceId: "workspace-1",
-    sessionId: "session-1",
+    workspaceId,
+    sessionId,
     executionRunId: authority.executionRunId,
     goalVersionId: authority.goalVersionId,
-    planVersionId: "plan-version-1",
+    planVersionId,
     sliceVersionId: "slice-version-1",
     repositoryBindingId: authority.repositoryBindingId,
     authorityRevision: authority.authorityRevision,
@@ -103,6 +125,139 @@ const directive = {
   requiredCapabilities: ["event.sequence"],
   parameters: { testName: "stdio" },
 } as const;
+const directiveV2 = {
+  contractVersion: 2,
+  messageType: "directive.request",
+  messageId: "message-v2-1",
+  correlationId: "correlation-v2-1",
+  idempotencyKey: "request-v2-1",
+  issuedAt,
+  expiresAt,
+  timeoutMs: 30_000,
+  identity: {
+    workspaceId: ownerBinding.workspaceId,
+    sessionId: ownerBinding.sessionId,
+    executionRunId: authority.executionRunId,
+    goalVersionId: authority.goalVersionId,
+    planVersionId,
+    repositoryBindingId: authority.repositoryBindingId,
+    authorityRevision: authority.authorityRevision,
+  },
+  directive: "EXECUTE",
+  operationClass: "SOURCE_MUTATION",
+  allowedRelativePaths: ["runtimes/codex-companion"],
+  expectedHead: head,
+  requiredCapabilities: ["directive.execute", "lease.fencing"],
+  parameters: { action: "Implement the approved source change" },
+} as const;
+
+function admissionBinding() {
+  return {
+    contractVersion: 1,
+    messageType: "execution.admission.binding",
+    requestId: admissionRequestId,
+    ownerBindingId: ownerBinding.bindingId,
+    organizationId: ownerBinding.organizationId,
+    workspaceId: ownerBinding.workspaceId,
+    sessionId: ownerBinding.sessionId,
+    deviceId: ownerBinding.deviceId,
+    repositoryId: ownerBinding.repositoryId,
+    goalId: ownerBinding.goalId,
+    goalVersionId: ownerBinding.goalVersionId,
+    repositoryBindingId: ownerBinding.goalRepoBindingId,
+    authorityRevision: ownerBinding.authorityRevision,
+    scopeApprovalId: "scope-approval-1",
+    writerLease: { ...lease, ownerId: ownerBinding.deviceId },
+  } as const;
+}
+
+function trustedDirectiveV2OwnerContext(
+  options: { allowSourceMutation?: boolean } = {},
+): TrustedDirectiveExecutionV2OwnerContext {
+  const activeGoalRef = "active-goal-ref-1";
+  const trustedRequest = {
+    goal: ownerBinding.goalId,
+    action: directiveV2.parameters.action,
+    scope: [...directiveV2.allowedRelativePaths],
+    source: "USER",
+    authority: {
+      kind: "USER_DELEGATION",
+      authorityRef: "scope-approval-1",
+      verified: true,
+    },
+    directiveText: "NEXT_EXECUTION_DIRECTIVE: GO",
+    materialGate: "NONE",
+  } as const;
+  const admission = admissionBinding();
+  const capabilitySnapshot = parseControlAuthoritySnapshotV2({
+    snapshotVersion: 2,
+    sessionId: ownerBinding.sessionId,
+    workspaceId: ownerBinding.workspaceId,
+    deviceId: ownerBinding.deviceId,
+    repositoryId: ownerBinding.repositoryId,
+    canonicalAlias: "planloop",
+    canonicalRepoPathHash: "c".repeat(64),
+    locationRevision: 1,
+    registryRevision: 1,
+    activeGoalRef,
+    authorityRevision: ownerBinding.authorityRevision,
+    defaultEffect: "DENY",
+    issuedAt: "2099-01-01T00:00:00.000Z",
+    expiresAt: "2099-01-01T00:09:00.000Z",
+    capabilities: options.allowSourceMutation === false ? [] : [{
+      capabilityId: "LOCAL_SOURCE_WRITE",
+      effect: "ALLOW",
+      binding: {
+        workspaceId: ownerBinding.workspaceId,
+        sessionId: ownerBinding.sessionId,
+        deviceId: ownerBinding.deviceId,
+        repositoryId: ownerBinding.repositoryId,
+        goalRef: activeGoalRef,
+      },
+      authorityRevision: ownerBinding.authorityRevision,
+      issuedAt: "2099-01-01T00:00:00.000Z",
+      expiresAt: "2099-01-01T00:08:00.000Z",
+    }],
+  });
+  return {
+    intent: {
+      organizationId: ownerBinding.organizationId,
+      workspaceId: ownerBinding.workspaceId,
+      goalId: ownerBinding.goalId,
+      goalVersionId: ownerBinding.goalVersionId,
+      planVersionId,
+      repositoryBindingId: ownerBinding.goalRepoBindingId,
+      executionRunId: authority.executionRunId,
+      writerLeaseId: lease.leaseId,
+      scopeApprovalId: admission.scopeApprovalId,
+      scopeDigest: lease.scopeDigest,
+      expectedHead: lease.expectedHead,
+      approvedRelativePaths: [...lease.allowedRelativePaths],
+      requestedPaths: [...directiveV2.allowedRelativePaths],
+      action: directiveV2.parameters.action,
+      operationClass: "SOURCE_MUTATION",
+      executionRequest: trustedRequest,
+    },
+    ownerBinding,
+    admissionBinding: admission,
+    capabilitySnapshot,
+    runBinding: {
+      goalVersionId: ownerBinding.goalVersionId,
+      repositoryBindingId: ownerBinding.goalRepoBindingId,
+      expectedBranch: "planloop/approved-execution",
+      branchRef: "planloop/approved-execution",
+      execution: {
+        goalVersionId: ownerBinding.goalVersionId,
+        repositoryBindingId: ownerBinding.goalRepoBindingId,
+        executionRunId: authority.executionRunId,
+        expectedHead: lease.expectedHead,
+        leaseId: lease.leaseId,
+        epoch: lease.epoch,
+        fencingToken: lease.fencingToken,
+      },
+    },
+  };
+}
 
 function runtime(overrides: Partial<ManagedCompanionRuntime> = {}): ManagedCompanionRuntime {
   return {
@@ -111,6 +266,48 @@ function runtime(overrides: Partial<ManagedCompanionRuntime> = {}): ManagedCompa
     recoverPending: async () => null,
     ...overrides,
   };
+}
+
+function v2LocalCapabilities() {
+  return {
+    ...capabilities,
+    nodeId: "companion-v2-1",
+    role: "EXECUTION_COMPANION" as const,
+    supportedVersions: [1, 2],
+  };
+}
+
+function v2PeerCapabilities() {
+  return { ...capabilities, supportedVersions: [1, 2] };
+}
+
+function successfulDirectiveRuntime(observed: {
+  binding?: unknown;
+  request?: unknown;
+  releaseCount: number;
+}): ManagedCompanionRuntime {
+  const proof = { threadId: "thread-1", turnId: "turn-1", status: "completed" as const };
+  const host = {
+    start: async () => undefined,
+    startTurn: async () => undefined,
+    waitForTerminal: async () => proof,
+    releaseAfterTerminal: async () => { observed.releaseCount += 1; },
+  };
+  const ingress = {
+    run: async (
+      binding: unknown,
+      request: unknown,
+      callback: (context: { host: typeof host }) => Promise<{ host: typeof host; proof: typeof proof }>,
+      onWriterLeaseScopeVerified?: (evidence: { canonicalHead: string; changedPaths: readonly string[] }) => void | Promise<void>,
+    ) => {
+      observed.binding = binding;
+      observed.request = request;
+      const result = await callback({ host });
+      await onWriterLeaseScopeVerified?.({ canonicalHead: head, changedPaths: [] });
+      return result;
+    },
+  } as unknown as ManagedCompanionRuntime["ingress"];
+  return runtime({ ingress });
 }
 
 function session(output: PassThrough, overrides: Partial<Parameters<typeof createCompanionStdioSession>[0]> = {}) {
@@ -207,7 +404,7 @@ test("CONTINUE_CLOSEOUT invokes the owner-bound runUntilStop path without an int
   assert.match(event.summary, /2 turns/);
 });
 
-test("Desktop-owned process entrypoint constructs once and does not execute on startup", async () => {
+test("Desktop-owned process entrypoint defers runtime construction and does not execute on startup", async () => {
   const input = new PassThrough();
   const output = new PassThrough();
   const chunks: Buffer[] = [];
@@ -234,9 +431,282 @@ test("Desktop-owned process entrypoint constructs once and does not execute on s
   });
   input.end();
   await promise;
-  assert.equal(constructions, 1);
+  assert.equal(constructions, 0);
   assert.equal(executions, 0);
   assert.equal(chunks.length, 0);
+});
+
+test("V2 dispatch validates owner-held authority before lazy runtime construction and releases only after terminal proof", async () => {
+  const output = new PassThrough();
+  const chunks: Buffer[] = [];
+  output.on("data", chunk => chunks.push(Buffer.from(chunk)));
+  const observed: { binding?: unknown; request?: unknown; releaseCount: number } = { releaseCount: 0 };
+  let constructions = 0;
+  const errors: Error[] = [];
+  const value = createCompanionStdioSession({
+    createSourceMutationRuntime: async () => {
+      constructions += 1;
+      const runtime = successfulDirectiveRuntime(observed);
+      return { ingress: runtime.ingress };
+    },
+    authority,
+    initialWriterLease: { ...lease, ownerId: ownerBinding.deviceId },
+    output,
+    localCapabilities: v2LocalCapabilities(),
+    trustedDirectiveV2OwnerContext: async () => trustedDirectiveV2OwnerContext(),
+    now: () => Date.parse("2099-01-01T00:01:00.000Z"),
+    onProtocolError: error => errors.push(error),
+  });
+
+  await value.handleLine(JSON.stringify(v2PeerCapabilities()));
+  await value.handleLine(JSON.stringify(directiveV2));
+
+  assert.equal(errors.length, 0);
+  assert.equal(constructions, 1);
+  assert.equal(observed.releaseCount, 1);
+  assert.deepEqual((observed.binding as { writerLeaseScope: { allowedRelativePaths: string[] } }).writerLeaseScope.allowedRelativePaths, lease.allowedRelativePaths);
+  assert.equal((observed.request as { authority: { authorityRef: string } }).authority.authorityRef, "scope-approval-1");
+  const event = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  assert.equal(event.messageType, "execution.event");
+  assert.equal(event.parentRequestId, directiveV2.messageId);
+  assert.equal(event.eventType, "COMPLETED");
+  assert.equal(event.status, "SUCCEEDED");
+});
+
+test("Desktop-owned Companion process executes V2 through a source-only runtime factory", async () => {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const chunks: Buffer[] = [];
+  output.on("data", chunk => chunks.push(Buffer.from(chunk)));
+  const observed: { binding?: unknown; request?: unknown; releaseCount: number } = { releaseCount: 0 };
+  let constructions = 0;
+  let materialFactoryCalls = 0;
+  const executionAdmissionBinding = admissionBinding();
+  const process = runCompanionProcess({
+    createSourceMutationRuntime: async () => {
+      constructions += 1;
+      const runtime = successfulDirectiveRuntime(observed);
+      return { ingress: runtime.ingress };
+    },
+    createRuntime: async () => {
+      materialFactoryCalls += 1;
+      throw new Error("source mutation must not construct the MaterialOperation runtime");
+    },
+    ownerBinding,
+    executionAdmissionBinding,
+    input,
+    output,
+    localCapabilities: v2LocalCapabilities(),
+    trustedDirectiveV2OwnerContext: async () => trustedDirectiveV2OwnerContext(),
+    now: () => Date.parse("2099-01-01T00:01:00.000Z"),
+  });
+
+  await new Promise<void>(resolve => setImmediate(resolve));
+  input.write(`${JSON.stringify(v2PeerCapabilities())}\n`);
+  input.write(`${JSON.stringify(directiveV2)}\n`);
+  input.end();
+  await process;
+
+  assert.equal(constructions, 1);
+  assert.equal(materialFactoryCalls, 0);
+  assert.equal(observed.releaseCount, 1);
+  assert.deepEqual((observed.binding as { writerLeaseScope: { allowedRelativePaths: string[] } }).writerLeaseScope.allowedRelativePaths, lease.allowedRelativePaths);
+  const event = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  assert.equal(event.messageType, "execution.event");
+  assert.equal(event.parentRequestId, directiveV2.messageId);
+  assert.equal(event.status, "SUCCEEDED");
+});
+
+test("V2 request without owner context fails closed without constructing a runtime", async () => {
+  const output = new PassThrough();
+  const chunks: Buffer[] = [];
+  output.on("data", chunk => chunks.push(Buffer.from(chunk)));
+  let constructions = 0;
+  const errors: Error[] = [];
+  const value = createCompanionStdioSession({
+    createRuntime: () => { constructions += 1; return runtime(); },
+    authority,
+    initialWriterLease: { ...lease, ownerId: ownerBinding.deviceId },
+    output,
+    localCapabilities: v2LocalCapabilities(),
+    now: () => Date.parse("2099-01-01T00:01:00.000Z"),
+    onProtocolError: error => errors.push(error),
+  });
+
+  await value.handleLine(JSON.stringify(v2PeerCapabilities()));
+  await value.handleLine(JSON.stringify(directiveV2));
+
+  assert.equal(errors.length, 0);
+  assert.equal(constructions, 0);
+  const event = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  assert.equal(event.eventType, "FAILED");
+  assert.equal(event.safeError.code, "UNAUTHORIZED_SCOPE");
+});
+
+test("V2 capability denial and unnegotiated V2 both fail before runtime construction", async () => {
+  let constructions = 0;
+  const errors: Error[] = [];
+  const deniedOutput = new PassThrough();
+  const deniedChunks: Buffer[] = [];
+  deniedOutput.on("data", chunk => deniedChunks.push(Buffer.from(chunk)));
+  const denied = createCompanionStdioSession({
+    createRuntime: () => { constructions += 1; return runtime(); },
+    authority,
+    initialWriterLease: { ...lease, ownerId: ownerBinding.deviceId },
+    output: deniedOutput,
+    localCapabilities: v2LocalCapabilities(),
+    trustedDirectiveV2OwnerContext: async () => trustedDirectiveV2OwnerContext({ allowSourceMutation: false }),
+    now: () => Date.parse("2099-01-01T00:01:00.000Z"),
+    onProtocolError: error => errors.push(error),
+  });
+  await denied.handleLine(JSON.stringify(v2PeerCapabilities()));
+  await denied.handleLine(JSON.stringify(directiveV2));
+  assert.equal(constructions, 0);
+  assert.equal(errors.length, 1);
+  assert.equal(errors[0]!.message, "SOURCE_MUTATION_CAPABILITY_DENIED");
+  const deniedEvent = JSON.parse(Buffer.concat(deniedChunks).toString("utf8"));
+  assert.equal(deniedEvent.safeError.code, "UNAUTHORIZED_SCOPE");
+  assert.equal(Buffer.concat(deniedChunks).toString("utf8").includes("CAPABILITY_DENIED"), false);
+
+  errors.length = 0;
+  const missingLease = createCompanionStdioSession({
+    createSourceMutationRuntime: () => { constructions += 1; return { ingress: runtime().ingress }; },
+    authority,
+    output: new PassThrough(),
+    localCapabilities: v2LocalCapabilities(),
+    trustedDirectiveV2OwnerContext: async () => trustedDirectiveV2OwnerContext(),
+    now: () => Date.parse("2099-01-01T00:01:00.000Z"),
+    onProtocolError: error => errors.push(error),
+  });
+  await missingLease.handleLine(JSON.stringify(v2PeerCapabilities()));
+  await missingLease.handleLine(JSON.stringify(directiveV2));
+  assert.equal(constructions, 0);
+  assert.equal(errors.length, 1);
+  assert.match(errors[0]!.message, /WRITER_LEASE_REQUIRED/);
+
+  errors.length = 0;
+  const notNegotiated = createCompanionStdioSession({
+    createRuntime: () => { constructions += 1; return runtime(); },
+    authority,
+    initialWriterLease: { ...lease, ownerId: ownerBinding.deviceId },
+    output: new PassThrough(),
+    localCapabilities: {
+      ...v2LocalCapabilities(),
+      supportedVersions: [1],
+    },
+    trustedDirectiveV2OwnerContext: async () => trustedDirectiveV2OwnerContext(),
+    now: () => Date.parse("2099-01-01T00:01:00.000Z"),
+    onProtocolError: error => errors.push(error),
+  });
+  await notNegotiated.handleLine(JSON.stringify(capabilities));
+  await notNegotiated.handleLine(JSON.stringify(directiveV2));
+  assert.equal(constructions, 0);
+  assert.equal(errors.length, 1);
+  assert.match(errors[0]!.message, /V2_NOT_NEGOTIATED/);
+});
+
+test("Cloud execution admission supplies the initial fenced lease to the active Companion session", async () => {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const chunks: Buffer[] = [];
+  output.on("data", chunk => chunks.push(Buffer.from(chunk)));
+  let constructions = 0;
+  let executions = 0;
+  const executionAdmissionBinding = {
+    contractVersion: 1,
+    messageType: "execution.admission.binding",
+    requestId: admissionRequestId,
+    ownerBindingId: ownerBinding.bindingId,
+    organizationId: ownerBinding.organizationId,
+    workspaceId: ownerBinding.workspaceId,
+    sessionId: ownerBinding.sessionId,
+    deviceId: ownerBinding.deviceId,
+    repositoryId: ownerBinding.repositoryId,
+    goalId: ownerBinding.goalId,
+    goalVersionId: ownerBinding.goalVersionId,
+    repositoryBindingId: ownerBinding.goalRepoBindingId,
+    authorityRevision: ownerBinding.authorityRevision,
+    scopeApprovalId: "scope-approval-1",
+    writerLease: { ...lease, ownerId: ownerBinding.deviceId },
+  } as const;
+  const process = runCompanionProcess({
+    createRuntime: owner => {
+      constructions += 1;
+      assert.deepEqual(Object.keys(owner.materialAuthorization).sort(), ["consume", "read", "readContext"]);
+      return runtime();
+    },
+    ownerBinding,
+    executionAdmissionBinding,
+    ownerCapabilitySocketPath: "/tmp/planloop-owner-capability-not-started.sock",
+    input,
+    output,
+    localCapabilities: {
+      contractVersion: 1,
+      messageType: "capability.hello",
+      nodeId: "companion-1",
+      role: "EXECUTION_COMPANION",
+      supportedVersions: [1],
+      features: ["directive.execute", "event.sequence", "lease.fencing", "thread.resume"],
+      requiredFeatures: [],
+      issuedAt,
+      expiresAt,
+    },
+    now: () => Date.parse("2099-01-01T00:01:00.000Z"),
+    executeDirective: async context => {
+      executions += 1;
+      assert.equal(context.request.identity.executionRunId, executionAdmissionBinding.writerLease.executionRunId);
+      assert.equal(context.request.expectedHead, executionAdmissionBinding.writerLease.expectedHead);
+      return { eventType: "COMPLETED", status: "SUCCEEDED", summary: "lease-gated execution completed" };
+    },
+  });
+
+  await new Promise<void>(resolve => setImmediate(resolve));
+  input.write(`${JSON.stringify(capabilities)}\n`);
+  input.write(`${JSON.stringify({ ...directive, allowedRelativePaths: ["runtimes/codex-companion"] })}\n`);
+  input.end();
+  await process;
+
+  assert.equal(constructions, 1);
+  assert.equal(executions, 1);
+  const event = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  assert.equal(event.messageType, "execution.event");
+  assert.equal(event.executionRunId, executionAdmissionBinding.writerLease.executionRunId);
+  assert.equal(event.leaseId, executionAdmissionBinding.writerLease.leaseId);
+});
+
+test("Companion rejects an admission binding for a different active owner before runtime construction", async () => {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  let constructions = 0;
+  await assert.rejects(
+    () => runCompanionProcess({
+      createRuntime: () => { constructions += 1; return runtime(); },
+      ownerBinding,
+      executionAdmissionBinding: {
+        contractVersion: 1,
+        messageType: "execution.admission.binding",
+        requestId: admissionRequestId,
+        ownerBindingId: ownerBinding.bindingId,
+        organizationId: ownerBinding.organizationId,
+        workspaceId: ownerBinding.workspaceId,
+        sessionId: ownerBinding.sessionId,
+        deviceId: ownerBinding.deviceId,
+        repositoryId: "different-repository",
+        goalId: ownerBinding.goalId,
+        goalVersionId: ownerBinding.goalVersionId,
+        repositoryBindingId: ownerBinding.goalRepoBindingId,
+        authorityRevision: ownerBinding.authorityRevision,
+        scopeApprovalId: "scope-approval-1",
+        writerLease: { ...lease, ownerId: ownerBinding.deviceId },
+      },
+      input,
+      output,
+      now: () => Date.parse("2099-01-01T00:01:00.000Z"),
+    }),
+    /ADMISSION_BINDING_MISMATCH/,
+  );
+  input.end();
+  assert.equal(constructions, 0);
 });
 
 test("Desktop-owned process rejects an owner binding that drifts from the exact Cloud authority", async () => {
@@ -256,10 +726,132 @@ test("Desktop-owned process rejects an owner binding that drifts from the exact 
   input.end();
 });
 
-test("construction-only child advertises the strict bridge capability without authority", () => {
+test("bundled child advertises the strict bridge capability before owner binding", () => {
   const hello = parseCapabilityHello(companionProcessCapabilityHello(Date.parse("2099-01-01T00:00:00.000Z")));
   assert.equal(hello.role, "EXECUTION_COMPANION");
-  assert.deepEqual(hello.supportedVersions, [1]);
+  assert.deepEqual(hello.supportedVersions, [1, 2]);
   assert.ok(hello.features.includes("lease.fencing"));
   assert.equal(hello.requiredFeatures.length, 0);
+});
+
+test("bundled child hands buffered frames to V2 owner dispatch and lazy managed runtime factory", async () => {
+  const tempRoot = mkdtempSync(join(tmpdir(), "planloop-companion-runtime-e2e-"));
+  const socketPath = join("/tmp", `pl-owner-${randomUUID().slice(0, 8)}.sock`);
+  const isolatedWorkspaceRoot = join(tempRoot, "workspace");
+  const codexHomePath = join(tempRoot, "codex-home");
+  mkdirSync(isolatedWorkspaceRoot);
+  mkdirSync(codexHomePath);
+  const requests: Record<string, unknown>[] = [];
+  const runtimeContext = trustedDirectiveV2OwnerContext();
+  const socketServer = createServer(socket => {
+    let buffer = "";
+    socket.on("data", chunk => {
+      buffer += chunk.toString("utf8");
+      const separator = buffer.indexOf("\n");
+      if (separator < 0) return;
+      const request = JSON.parse(buffer.slice(0, separator)) as Record<string, unknown>;
+      requests.push(request);
+      const parsedRequest = parseExecutionOwnerV2Request(request);
+      const trustedIntent = { ...runtimeContext.intent } as Record<string, unknown>;
+      delete trustedIntent.approvedRelativePaths;
+      const payload = {
+        trustedIntent,
+        capabilityPolicyV2: runtimeContext.capabilitySnapshot,
+        branchRef: runtimeContext.runBinding.branchRef,
+      };
+      const response = {
+        protocolVersion: 2,
+        requestId: request.requestId,
+        operation: request.operation,
+        result: "OK",
+        payload,
+      };
+      assert.doesNotThrow(() => parseExecutionOwnerV2Response(response, parsedRequest));
+      socket.end(`${JSON.stringify(response)}\n`);
+    });
+  });
+  await new Promise<void>((resolveListen, reject) => {
+    socketServer.once("error", reject);
+    socketServer.listen(socketPath, resolveListen);
+  });
+
+  const repoRoot = resolve(process.cwd(), "../..");
+  const child = spawn(process.execPath, [fileURLToPath(new URL("../src/companionProcess.js", import.meta.url))], {
+    stdio: ["pipe", "pipe", "pipe"],
+    env: {
+      ...process.env,
+      CODEX_HOME: codexHomePath,
+      PLANLOOP_CANONICAL_REPOSITORY_PATH: repoRoot,
+      PLANLOOP_ISOLATED_WORKSPACE_ROOT: isolatedWorkspaceRoot,
+      PLANLOOP_OWNER_CAPABILITY_SOCKET: socketPath,
+      PLANLOOP_RUNTIME_DIRECTORY: resolve(repoRoot, "apps/desktop-macos/Runtime"),
+    },
+  });
+  const stdout: Buffer[] = [];
+  const stderr: Buffer[] = [];
+  child.stdout.on("data", chunk => stdout.push(Buffer.from(chunk)));
+  child.stderr.on("data", chunk => stderr.push(Buffer.from(chunk)));
+
+  const observedNow = Date.now();
+  const runtimeDirective = {
+    ...directiveV2,
+    issuedAt: new Date(observedNow - 1_000).toISOString(),
+    expiresAt: new Date(observedNow + 300_000).toISOString(),
+  } as const;
+  const executionAdmissionBinding = {
+    contractVersion: 1,
+    messageType: "execution.admission.binding",
+    requestId: admissionRequestId,
+    ownerBindingId: ownerBinding.bindingId,
+    organizationId: ownerBinding.organizationId,
+    workspaceId: ownerBinding.workspaceId,
+    sessionId: ownerBinding.sessionId,
+    deviceId: ownerBinding.deviceId,
+    repositoryId: ownerBinding.repositoryId,
+    goalId: ownerBinding.goalId,
+    goalVersionId: ownerBinding.goalVersionId,
+    repositoryBindingId: ownerBinding.goalRepoBindingId,
+    authorityRevision: ownerBinding.authorityRevision,
+    scopeApprovalId: "scope-approval-1",
+    writerLease: {
+      ...lease,
+      ownerId: ownerBinding.deviceId,
+      issuedAt: new Date(observedNow - 1_000).toISOString(),
+      renewBy: new Date(observedNow + 300_000).toISOString(),
+      expiresAt: new Date(observedNow + 600_000).toISOString(),
+    },
+  } as const;
+  const processExit = new Promise<number | null>((resolve, reject) => {
+    child.once("error", reject);
+    child.once("close", code => resolve(code));
+  });
+  child.stdin.write(`${JSON.stringify(v2PeerCapabilities())}\n`);
+  child.stdin.write(`${JSON.stringify(ownerBinding)}\n`);
+  child.stdin.write(`${JSON.stringify(executionAdmissionBinding)}\n`);
+  // Queue Execute in the same stdin burst as bootstrap to exercise buffered
+  // frame handoff without installing a second readline consumer.
+  child.stdin.write(`${JSON.stringify(runtimeDirective)}\n`);
+  child.stdin.end();
+
+  try {
+    assert.equal(await processExit, 0);
+    const messages = Buffer.concat(stdout).toString("utf8").trim().split("\n").map(line => JSON.parse(line));
+    assert.deepEqual(messages.map(message => message.messageType), [
+      "capability.hello",
+      "owner.binding.accepted",
+      "execution.admission.binding.accepted",
+      "execution.event",
+    ], `stderr=${Buffer.concat(stderr).toString("utf8")} ownerRequests=${JSON.stringify(requests)}`);
+    assert.equal(messages[2].executionRunId, lease.executionRunId);
+    assert.equal(messages[3].parentRequestId, runtimeDirective.messageId);
+    assert.equal(messages[3].status, "FAILED");
+    assert.equal(messages[3].safeError.code, "EXTERNAL_DEPENDENCY", Buffer.concat(stderr).toString("utf8"));
+    assert.equal(messages[3].safeError.message, "The managed Codex runtime is not included in this build.");
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0]?.operation, "execution.runtime-context.read");
+    assert.equal(Buffer.concat(stderr).toString("utf8").includes("COMPANION_BOOTSTRAP_MESSAGE_REJECTED"), false);
+  } finally {
+    await new Promise<void>(resolveClose => socketServer.close(() => resolveClose()));
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
 });

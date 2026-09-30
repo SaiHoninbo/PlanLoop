@@ -325,6 +325,8 @@ struct HomeView: View {
                     },
                 )
 
+                ExecutionAdmissionCard(store: store)
+
                 HStack(alignment: .top, spacing: 16) {
                     ProductSummaryCard(
                         title: "此 Mac",
@@ -505,6 +507,128 @@ private struct OnboardingProgressCard: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+}
+
+private struct ExecutionAdmissionCard: View {
+    @ObservedObject var store: DesktopStore
+    @State private var trustedExecutionPathDraft = ""
+
+    var body: some View {
+        StatusCard(title: "本次執行權限", systemImage: "lock.shield") {
+            Text(store.executionAdmissionStatus)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if let admission = store.acceptedExecutionAdmission {
+                Text("Run \(admission.writerLease.executionRunId)")
+                    .font(.caption.monospaced())
+                    .textSelection(.enabled)
+                Text("Scope \(admission.writerLease.scopeDigest)")
+                    .font(.caption.monospaced())
+                    .textSelection(.enabled)
+
+                DisclosureGroup("選取本次最小路徑範圍（\(store.selectedTrustedExecutionPaths.count)）") {
+                    if store.trustedExecutionPathCandidates.isEmpty {
+                        Text("目前 WriterLease 沒有可選路徑。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: 6) {
+                                ForEach(store.trustedExecutionPathCandidates, id: \.self) { path in
+                                    Toggle(isOn: Binding(
+                                        get: { store.selectedTrustedExecutionPaths.contains(path) },
+                                        set: { store.setTrustedExecutionPath(path, selected: $0) },
+                                    )) {
+                                        Text(path)
+                                            .font(.caption.monospaced())
+                                            .textSelection(.enabled)
+                                    }
+                                    .toggleStyle(.checkbox)
+                                    .disabled(store.isAutomaticExecutionScopeBound)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .frame(maxHeight: 180)
+
+                        HStack(spacing: 8) {
+                            TextField("新增本次檔案路徑（例如 src/login.ts）", text: $trustedExecutionPathDraft)
+                                .textFieldStyle(.roundedBorder)
+                            Button("加入最小範圍") {
+                                if store.addTrustedExecutionPath(trustedExecutionPathDraft) {
+                                    trustedExecutionPathDraft = ""
+                                }
+                            }
+                            .disabled(trustedExecutionPathDraft.isEmpty)
+                        }
+                    }
+                    Text("選取只會縮小本次 Cloud intent 的 requested paths，不會修改 WriterLease 核准範圍。")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                    Text("若 lease 核准的是目錄，可輸入其中本次真正需要的檔案。加入子路徑會移除已選的父目錄；用父目錄取代子路徑前，先取消原選取。")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            if let action = store.trustedExecutionIntentAction {
+                Text("Cloud 核准動作：\(action)")
+                    .font(.caption)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Button {
+                Task { await store.requestExecutionAdmissionForActiveCompanion() }
+            } label: {
+                if store.isRequestingExecutionAdmission {
+                    Label("正在向 Cloud 取得 lease…", systemImage: "arrow.triangle.2.circlepath")
+                } else if store.hasLiveAcceptedExecutionAdmission {
+                    Label("准入已確認（未啟動 Codex）", systemImage: "checkmark.shield")
+                } else if store.isExecutionAdmissionAwaitingCompanion {
+                    Label("重送本次執行 lease", systemImage: "arrow.clockwise")
+                } else {
+                    Label("為目前 Repo 取得本次執行 lease", systemImage: "lock.open")
+                }
+            }
+            .buttonStyle(.bordered)
+            .disabled(!store.canRequestExecutionAdmission)
+
+            Button {
+                Task { await store.resolveTrustedExecutionIntentForActiveCompanion() }
+            } label: {
+                if store.isResolvingTrustedExecutionIntent {
+                    Label("正在讀取已核准 intent…", systemImage: "arrow.triangle.2.circlepath")
+                } else {
+                    Label("讀取已核准 V2 intent（不執行）", systemImage: "doc.text.magnifyingglass")
+                }
+            }
+            .buttonStyle(.bordered)
+            .disabled(!store.canResolveTrustedExecutionIntent)
+
+            Button {
+                Task { await store.executeTrustedDirectiveForActiveCompanion() }
+            } label: {
+                if store.isExecutingTrustedDirective {
+                    Label("正在重新驗證並送出 Execute…", systemImage: "arrow.triangle.2.circlepath")
+                } else {
+                    Label("明確執行已核准的原始碼修改", systemImage: "play.fill")
+                }
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(!store.canExecuteTrustedDirective)
+
+            Text(store.trustedExecutionIntentStatus)
+                .font(.caption)
+                .foregroundStyle(.tertiary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Text("Admission、intent 讀取與 Execute 是三個分開的明確操作；啟動 Companion 不會執行 Codex。")
+                .font(.caption)
+                .foregroundStyle(.tertiary)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 }

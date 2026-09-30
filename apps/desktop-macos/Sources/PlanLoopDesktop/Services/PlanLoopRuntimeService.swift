@@ -232,6 +232,8 @@ final class PlanLoopRuntimeService: ObservableObject {
     /// starts execution by itself.
     @discardableResult
     func startCompanion(
+        canonicalRepositoryPath: String? = nil,
+        ownerCapabilitySocketPath: URL? = nil,
         onMessage: (@MainActor @Sendable (Data) -> Void)? = nil,
         onErrorOutput: (@MainActor @Sendable (String) -> Void)? = nil,
         onExit: (@MainActor @Sendable (Int32) -> Void)? = nil,
@@ -239,7 +241,8 @@ final class PlanLoopRuntimeService: ObservableObject {
         guard companionProcess.isRunning == false,
               locator.missingCompanionResources().isEmpty,
               let nodeURL = locator.nodeURL,
-              let entrypointURL = locator.companionEntrypointURL else {
+              let entrypointURL = locator.companionEntrypointURL,
+              let runtimeDirectory = locator.mcpRuntimeDirectory else {
             return false
         }
         let workspaceRoot: URL
@@ -259,7 +262,13 @@ final class PlanLoopRuntimeService: ObservableObject {
                 // construction-only and fail closed.
                 executableURL: nodeURL,
                 arguments: [entrypointURL.path],
-                environment: Self.companionChildEnvironment(codexHomeDirectory: codexHomeRoot.path),
+                environment: Self.companionChildEnvironment(
+                    codexHomeDirectory: codexHomeRoot.path,
+                    canonicalRepositoryPath: canonicalRepositoryPath,
+                    isolatedWorkspaceRoot: workspaceRoot.path,
+                    runtimeDirectory: runtimeDirectory.path,
+                    ownerCapabilitySocketPath: (ownerCapabilitySocketPath ?? OwnerCapabilitySocketAdapter.defaultSocketPath()).path,
+                ),
                 currentDirectoryURL: workspaceRoot,
                 onMessage: onMessage,
                 onErrorOutput: onErrorOutput,
@@ -283,14 +292,23 @@ final class PlanLoopRuntimeService: ObservableObject {
     static func companionChildEnvironment(
         codexHomeDirectory: String,
         temporaryDirectory: String = NSTemporaryDirectory(),
+        canonicalRepositoryPath: String? = nil,
+        isolatedWorkspaceRoot: String? = nil,
+        runtimeDirectory: String? = nil,
+        ownerCapabilitySocketPath: String? = nil,
     ) -> [String: String] {
-        [
+        var environment = [
             "HOME": codexHomeDirectory,
             "CODEX_HOME": codexHomeDirectory,
             "LANG": "en_US.UTF-8",
             "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
             "TMPDIR": temporaryDirectory,
         ]
+        if let canonicalRepositoryPath { environment["PLANLOOP_CANONICAL_REPOSITORY_PATH"] = canonicalRepositoryPath }
+        if let isolatedWorkspaceRoot { environment["PLANLOOP_ISOLATED_WORKSPACE_ROOT"] = isolatedWorkspaceRoot }
+        if let runtimeDirectory { environment["PLANLOOP_RUNTIME_DIRECTORY"] = runtimeDirectory }
+        if let ownerCapabilitySocketPath { environment["PLANLOOP_OWNER_CAPABILITY_SOCKET"] = ownerCapabilitySocketPath }
+        return environment
     }
 
     /// Sends one validated Cloud owner binding over the existing strict child
@@ -308,6 +326,40 @@ final class PlanLoopRuntimeService: ObservableObject {
         }
     }
 
+    /// Sends a fresh per-run Cloud admission result separately from the
+    /// long-lived owner identity binding. Startup never calls this method.
+    @discardableResult
+    func bindCompanionExecutionAdmission(_ binding: DesktopExecutionAdmissionBinding) -> Bool {
+        guard companionProcess.isRunning else { return false }
+        do {
+            try companionProcess.writeEnvelope(binding.bridgeEnvelope)
+            return true
+        } catch {
+            fail("Companion execution admission binding 失敗：\(error.localizedDescription)")
+            return false
+        }
+    }
+
+    /// Sends one explicit, already-compiled V2 Execute request. Starting the
+    /// child and binding authority never call this method.
+    @discardableResult
+    func sendCompanionDirectiveRequestV2(_ envelope: [String: Any]) -> Bool {
+        guard companionProcess.isRunning,
+              envelope["contractVersion"] as? Int == 2,
+              envelope["messageType"] as? String == "directive.request",
+              envelope["directive"] as? String == "EXECUTE",
+              envelope["operationClass"] as? String == "SOURCE_MUTATION" else { return false }
+        do {
+            try companionProcess.writeEnvelope(envelope)
+            return true
+        } catch {
+            fail("Companion V2 execution request 傳送失敗；沒有重建權限：\(error.localizedDescription)")
+            return false
+        }
+    }
+
+    var isCompanionRunning: Bool { companionProcess.isRunning }
+
     private static func companionControlPlaneHello(now: Date = Date()) -> [String: Any] {
         let formatter = ISO8601DateFormatter()
         let issuedAt = formatter.string(from: now)
@@ -317,7 +369,7 @@ final class PlanLoopRuntimeService: ObservableObject {
             "messageType": "capability.hello",
             "nodeId": "planloop-desktop-control-plane",
             "role": "PLANLOOP_CONTROL_PLANE",
-            "supportedVersions": [1],
+            "supportedVersions": [1, 2],
             "features": [
                 "directive.execute",
                 "event.sequence",

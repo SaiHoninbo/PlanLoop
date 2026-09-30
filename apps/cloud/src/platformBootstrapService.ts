@@ -375,6 +375,116 @@ export function validatePlatformBootstrapOperatorKey(
   }
 }
 
+export type PlatformMigrationClassification = "APPLIED" | "PENDING" | "FAILED_OR_ROLLED_BACK";
+
+export interface PlatformMigrationRecordReadback {
+  migrationName: string;
+  finishedAt: string | null;
+  rolledBackAt: string | null;
+  appliedStepsCount: number;
+  classification: PlatformMigrationClassification;
+}
+
+export interface PlatformMigrationHistoryReadback {
+  schemaVersion: 1;
+  scope: "PRISMA_MIGRATION_HISTORY";
+  complete: true;
+  migrationCount: number;
+  appliedCount: number;
+  pendingCount: number;
+  failedOrRolledBackCount: number;
+  migrations: PlatformMigrationRecordReadback[];
+  writesPerformed: 0;
+}
+
+interface PlatformMigrationHistoryRow {
+  migration_name: string;
+  finished_at: Date | string | null;
+  rolled_back_at: Date | string | null;
+  applied_steps_count: number;
+}
+
+const PLATFORM_MIGRATION_HISTORY_LIMIT = 500;
+const PLATFORM_MIGRATION_HISTORY_QUERY = [
+  "SELECT migration_name, finished_at, rolled_back_at, applied_steps_count",
+  "FROM \"_prisma_migrations\"",
+  "ORDER BY migration_name ASC, finished_at ASC NULLS FIRST, rolled_back_at ASC NULLS FIRST",
+  "LIMIT 501",
+].join("\n");
+
+function migrationReadbackTimestamp(value: Date | string | null): string | null {
+  if (value === null) return null;
+  const date = value instanceof Date ? value : new Date(value);
+  if (!Number.isFinite(date.getTime())) {
+    throw new CloudDomainError("PLATFORM_MIGRATION_READBACK_NOT_PROVEN", "migration timestamp is unavailable", 409);
+  }
+  return date.toISOString();
+}
+
+function projectPlatformMigrationHistoryRow(row: PlatformMigrationHistoryRow): PlatformMigrationRecordReadback {
+  if (
+    typeof row.migration_name !== "string"
+    || !/^[A-Za-z0-9_-]{1,200}$/u.test(row.migration_name)
+    || !Number.isSafeInteger(row.applied_steps_count)
+    || row.applied_steps_count < 0
+  ) {
+    throw new CloudDomainError("PLATFORM_MIGRATION_READBACK_NOT_PROVEN", "migration history projection is invalid", 409);
+  }
+  const finishedAt = migrationReadbackTimestamp(row.finished_at);
+  const rolledBackAt = migrationReadbackTimestamp(row.rolled_back_at);
+  const classification: PlatformMigrationClassification = rolledBackAt !== null
+    ? "FAILED_OR_ROLLED_BACK"
+    : finishedAt !== null
+      ? "APPLIED"
+      : "PENDING";
+  return {
+    migrationName: row.migration_name,
+    finishedAt,
+    rolledBackAt,
+    appliedStepsCount: row.applied_steps_count,
+    classification,
+  };
+}
+
+/**
+ * Read only the fixed Prisma migration-history projection through the existing
+ * purpose-bound operator key. PENDING describes an unfinished history row;
+ * absent migration files cannot be inferred from this database-only readback.
+ */
+export async function readPlatformMigrationHistory(
+  runtime: PlatformBootstrapRuntime,
+  operationId: string,
+  operatorKey: string,
+): Promise<PlatformMigrationHistoryReadback> {
+  validatePlatformBootstrapOperatorKey(runtime, operationId, operatorKey);
+  let rows: PlatformMigrationHistoryRow[];
+  try {
+    rows = await runtime.prisma.$queryRaw<PlatformMigrationHistoryRow[]>(
+      Prisma.raw(PLATFORM_MIGRATION_HISTORY_QUERY),
+    );
+  } catch {
+    throw new CloudDomainError("PLATFORM_MIGRATION_READBACK_UNAVAILABLE", "migration history is unavailable", 503);
+  }
+  if (!Array.isArray(rows) || rows.length > PLATFORM_MIGRATION_HISTORY_LIMIT) {
+    throw new CloudDomainError("PLATFORM_MIGRATION_READBACK_LIMIT_EXCEEDED", "migration history exceeds the bounded readback limit", 409);
+  }
+  const migrations = rows.map(projectPlatformMigrationHistoryRow);
+  const appliedCount = migrations.filter(row => row.classification === "APPLIED").length;
+  const pendingCount = migrations.filter(row => row.classification === "PENDING").length;
+  const failedOrRolledBackCount = migrations.filter(row => row.classification === "FAILED_OR_ROLLED_BACK").length;
+  return {
+    schemaVersion: 1,
+    scope: "PRISMA_MIGRATION_HISTORY",
+    complete: true,
+    migrationCount: migrations.length,
+    appliedCount,
+    pendingCount,
+    failedOrRolledBackCount,
+    migrations,
+    writesPerformed: 0,
+  };
+}
+
 function mapAudit(row: any, created: boolean): PlatformBootstrapReadback {
   const metadata = row.metadata as Record<string, unknown>;
   return {

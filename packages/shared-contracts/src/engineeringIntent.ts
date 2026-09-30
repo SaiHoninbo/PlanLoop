@@ -150,6 +150,8 @@ export interface EngineeringIntent {
   readonly currentReality: string;
   readonly targetCapability: string;
   readonly engineeringDelta: string;
+  /** User/PM-specified per-run file scope for a device-addressable execution Job. */
+  readonly requestedPaths?: readonly string[];
   readonly nonGoals: readonly string[];
   readonly acceptance: readonly GoalAcceptanceCriterion[];
   readonly assumptions: readonly string[];
@@ -246,6 +248,7 @@ const INTENT_KEYS = [
   "currentReality", "targetCapability", "engineeringDelta", "nonGoals", "acceptance", "assumptions",
   "unresolvedMaterialDecisions", "engineeringQuestions", "revisionIdentity",
 ] as const;
+const INTENT_OPTIONAL_KEYS = ["requestedPaths"] as const;
 const REVISION_KEYS = ["revisionId", "revisionNumber", "reason"] as const;
 const DECISION_KEYS = ["decisionId", "question", "impact"] as const;
 const QUESTION_KEYS = ["questionId", "question"] as const;
@@ -269,6 +272,35 @@ function exact(value: Record<string, unknown>, keys: readonly string[], name: st
   const allowed = new Set(keys);
   for (const key of Object.keys(value)) if (!allowed.has(key)) throw new Error(`${name} contains unknown field ${key}`);
   for (const key of keys) if (!Object.prototype.hasOwnProperty.call(value, key)) throw new Error(`${name}.${key} is required`);
+}
+
+function exactWithOptional(
+  value: Record<string, unknown>,
+  requiredKeys: readonly string[],
+  optionalKeys: readonly string[],
+  name: string,
+): void {
+  const allowed = new Set([...requiredKeys, ...optionalKeys]);
+  for (const key of Object.keys(value)) if (!allowed.has(key)) throw new Error(`${name} contains unknown field ${key}`);
+  for (const key of requiredKeys) if (!Object.prototype.hasOwnProperty.call(value, key)) throw new Error(`${name}.${key} is required`);
+}
+
+function parseRequestedPaths(value: unknown): string[] {
+  const paths = list(value, "requestedPaths", 64).map((item, index) => {
+    if (typeof item !== "string" || item.length === 0 || item !== item.trim()
+      || item !== item.normalize("NFC") || item.includes("\\") || item.startsWith("/")
+      || /[\u0000-\u001f\u007f]/u.test(item) || Buffer.byteLength(item, "utf8") > 4_096) {
+      throw new Error(`requestedPaths[${index}] is invalid`);
+    }
+    const segments = item.split("/");
+    if (segments.some(segment => segment.length === 0 || segment === "." || segment === "..")) {
+      throw new Error(`requestedPaths[${index}] is not a canonical repository-relative path`);
+    }
+    return item;
+  });
+  if (paths.length === 0) throw new Error("requestedPaths must be a non-empty list");
+  assertUnique(paths, "requestedPaths");
+  return paths.sort((left, right) => left < right ? -1 : left > right ? 1 : 0);
 }
 
 function text(value: unknown, name: string, max = 8_192): string {
@@ -336,7 +368,7 @@ function parseAcceptance(value: unknown): GoalAcceptanceCriterion[] {
 
 export function parseEngineeringIntent(input: unknown): EngineeringIntent {
   const root = record(input, "EngineeringIntent");
-  exact(root, INTENT_KEYS, "EngineeringIntent");
+  exactWithOptional(root, INTENT_KEYS, INTENT_OPTIONAL_KEYS, "EngineeringIntent");
   if (root.kind !== ENGINEERING_INTENT_KIND || root.version !== ENGINEERING_INTENT_VERSION) throw new Error("unsupported EngineeringIntent version or kind");
   const state = root.state;
   if (!ENGINEERING_INTENT_STATES.includes(state as EngineeringIntentState)) throw new Error("EngineeringIntent.state is invalid");
@@ -359,6 +391,9 @@ export function parseEngineeringIntent(input: unknown): EngineeringIntent {
     currentReality: text(root.currentReality, "currentReality"),
     targetCapability: text(root.targetCapability, "targetCapability"),
     engineeringDelta: text(root.engineeringDelta, "engineeringDelta"),
+    ...(Object.prototype.hasOwnProperty.call(root, "requestedPaths")
+      ? { requestedPaths: parseRequestedPaths(root.requestedPaths) }
+      : {}),
     nonGoals,
     acceptance,
     assumptions,

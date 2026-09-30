@@ -2,6 +2,8 @@ import { createHash } from "node:crypto";
 import { canonicalContractBytes } from "./canonical.js";
 
 export const EXECUTION_COMPANION_BRIDGE_CONTRACT_VERSION = 1 as const;
+/** Capability hello V1 can advertise the independently versioned directive V2 envelope. */
+export const SUPPORTED_EXECUTION_COMPANION_BRIDGE_VERSIONS = [1, 2] as const;
 export const EXECUTION_COMPANION_BRIDGE_PROTOCOL = "execution-companion-bridge" as const;
 export const BRIDGE_TIMEOUT_MIN_MS = 100 as const;
 export const BRIDGE_TIMEOUT_MAX_MS = 300_000 as const;
@@ -258,6 +260,41 @@ export interface CompanionOwnerBinding {
     materialAuthorization: "cloud.material-authorization";
   };
   issuedAt: string;
+  expiresAt: string;
+}
+
+/**
+ * A distinct, per-run Cloud admission readback.  The owner binding establishes
+ * the Desktop identity/callback relationship; this envelope carries the
+ * execution-scoped WriterLease that the Companion must enforce.  It contains
+ * no bearer, credential, command, or runtime callback implementation.
+ */
+export interface ExecutionAdmissionBinding {
+  contractVersion: typeof EXECUTION_COMPANION_BRIDGE_CONTRACT_VERSION;
+  messageType: "execution.admission.binding";
+  requestId: string;
+  ownerBindingId: string;
+  organizationId: string;
+  workspaceId: string;
+  sessionId: string;
+  deviceId: string;
+  repositoryId: string;
+  goalId: string;
+  goalVersionId: string;
+  repositoryBindingId: string;
+  authorityRevision: number;
+  scopeApprovalId: string;
+  writerLease: WriterLease;
+}
+
+export interface ExecutionAdmissionBindingAccepted {
+  contractVersion: typeof EXECUTION_COMPANION_BRIDGE_CONTRACT_VERSION;
+  messageType: "execution.admission.binding.accepted";
+  requestId: string;
+  executionRunId: string;
+  leaseId: string;
+  scopeDigest: string;
+  expectedHead: string;
   expiresAt: string;
 }
 
@@ -612,6 +649,46 @@ export function parseWriterLease(input: unknown): WriterLease {
   };
 }
 
+const EXECUTION_ADMISSION_BINDING_KEYS = new Set([
+  "contractVersion", "messageType", "requestId", "ownerBindingId", "organizationId", "workspaceId",
+  "sessionId", "deviceId", "repositoryId", "goalId", "goalVersionId", "repositoryBindingId",
+  "authorityRevision", "scopeApprovalId", "writerLease",
+]);
+
+/** Strictly parses the separate execution authority handoff from Desktop. */
+export function parseExecutionAdmissionBinding(input: unknown, now = Date.now()): ExecutionAdmissionBinding {
+  if (!isRecord(input)) throw new Error("Invalid execution admission binding");
+  assertKnownKeys(input, EXECUTION_ADMISSION_BINDING_KEYS, "Invalid execution admission binding");
+  if (input.contractVersion !== EXECUTION_COMPANION_BRIDGE_CONTRACT_VERSION || input.messageType !== "execution.admission.binding") {
+    throw new Error("Unsupported execution admission binding version or type");
+  }
+  const writerLease = parseWriterLease(input.writerLease);
+  const binding: ExecutionAdmissionBinding = {
+    contractVersion: EXECUTION_COMPANION_BRIDGE_CONTRACT_VERSION,
+    messageType: "execution.admission.binding",
+    requestId: requiredIdentifier(input.requestId, "requestId"),
+    ownerBindingId: requiredOpaque(input.ownerBindingId, "ownerBindingId"),
+    organizationId: requiredIdentifier(input.organizationId, "organizationId"),
+    workspaceId: requiredIdentifier(input.workspaceId, "workspaceId"),
+    sessionId: requiredIdentifier(input.sessionId, "sessionId"),
+    deviceId: requiredIdentifier(input.deviceId, "deviceId"),
+    repositoryId: requiredIdentifier(input.repositoryId, "repositoryId"),
+    goalId: requiredIdentifier(input.goalId, "goalId"),
+    goalVersionId: requiredIdentifier(input.goalVersionId, "goalVersionId"),
+    repositoryBindingId: requiredIdentifier(input.repositoryBindingId, "repositoryBindingId"),
+    authorityRevision: requiredRevision(input.authorityRevision, "authorityRevision"),
+    scopeApprovalId: requiredIdentifier(input.scopeApprovalId, "scopeApprovalId"),
+    writerLease,
+  };
+  if (writerLease.ownerId !== binding.deviceId
+    || writerLease.repositoryBindingId !== binding.repositoryBindingId) {
+    throw new Error("Execution admission binding does not match its active WriterLease");
+  }
+  if (Date.parse(writerLease.expiresAt) <= now) throw new Error("Execution admission binding WriterLease expired");
+  assertLeaseUsable(writerLease, now);
+  return binding;
+}
+
 export function assertLeaseUsable(lease: WriterLease, now = Date.now(), fencingToken = lease.fencingToken): void {
   if (now < Date.parse(lease.issuedAt) - BRIDGE_CLOCK_SKEW_MS) throw new Error("Writer lease is not active yet");
   if (now >= Date.parse(lease.expiresAt)) throw new Error("Writer lease expired");
@@ -685,7 +762,11 @@ export function parseCapabilityHello(input: unknown): CapabilityHello {
   assertKnownKeys(input, HELLO_KEYS, "Invalid bridge capability hello");
   if (input.contractVersion !== EXECUTION_COMPANION_BRIDGE_CONTRACT_VERSION || input.messageType !== "capability.hello") throw new Error("Unsupported bridge capability version or type");
   if (typeof input.role !== "string" || !ROLES.has(input.role)) throw new Error("Invalid bridge capability role");
-  if (!Array.isArray(input.supportedVersions) || input.supportedVersions.length === 0 || input.supportedVersions.some((version) => version !== 1)) throw new Error("Unsupported bridge capability version");
+  if (!Array.isArray(input.supportedVersions) || input.supportedVersions.length === 0
+    || input.supportedVersions.some((version) => !SUPPORTED_EXECUTION_COMPANION_BRIDGE_VERSIONS.includes(version as 1 | 2))
+    || new Set(input.supportedVersions).size !== input.supportedVersions.length) {
+    throw new Error("Unsupported bridge capability version");
+  }
   const issuedAt = requiredTimestamp(input.issuedAt, "issuedAt");
   const expiresAt = requiredTimestamp(input.expiresAt, "expiresAt");
   if (Date.parse(expiresAt) < Date.parse(issuedAt)) throw new Error("Invalid bridge capability expiry");
@@ -694,7 +775,7 @@ export function parseCapabilityHello(input: unknown): CapabilityHello {
     messageType: "capability.hello",
     nodeId: requiredOpaque(input.nodeId, "nodeId"),
     role: input.role as CapabilityHello["role"],
-    supportedVersions: [1],
+    supportedVersions: [...input.supportedVersions] as number[],
     features: parseFeatures(input.features, "features"),
     requiredFeatures: parseFeatures(input.requiredFeatures, "requiredFeatures"),
     issuedAt,

@@ -4,7 +4,8 @@ import {
   ENGINEERING_INTENT_KIND,
   canonicalGoalVersionBytes,
   engineeringIntentDigest,
-  engineeringIntentToGoalContractPayload,
+  engineeringIntentToGoalContractPayloadV2,
+  GOAL_CONTRACT_SCHEMA_VERSION_V2,
   parseGoalContractPayloadByVersion,
   parseEngineeringIntent,
   parsePmOperatingContract,
@@ -16,6 +17,7 @@ import {
   type EngineeringProposalPromotionBasis,
   type EngineeringProposalRequestedDisposition,
   type EngineeringIntent,
+  type GoalContractPayloadV2,
 } from "@planloop/shared-contracts";
 import {
   pmBootstrapBatonForState,
@@ -23,6 +25,7 @@ import {
   type EngineeringIntentBootstrapContext,
 } from "@planloop/shared-contracts";
 import { CloudDomainError } from "./errors.js";
+import { createEngineeringExecutionJobForLinkedIntent } from "./engineeringExecutionJobService.js";
 
 type Db = PrismaClient & Record<string, any>;
 type Tx = Db;
@@ -293,7 +296,14 @@ function parsedPayload(input: unknown, expectedDigest: unknown): { payload: Engi
   return { payload, digest };
 }
 
-async function assertLinkedGoalVersion(tx: Tx, head: any, revision: any, goal: any): Promise<void> {
+async function assertLinkedGoalVersion(
+  tx: Tx,
+  head: any,
+  revision: any,
+  goal: any,
+  expectedContractV2: GoalContractPayloadV2,
+  allowExistingLegacyV1: boolean,
+): Promise<void> {
   const currentVersion = await tx.goalVersion?.findFirst?.({
     where: { goalId: goal.id, organizationId: head.organizationId, workspaceId: head.workspaceId, status: "ACTIVE" },
     orderBy: { version: "desc" },
@@ -303,6 +313,12 @@ async function assertLinkedGoalVersion(tx: Tx, head: any, revision: any, goal: a
   try { storedGoalContract = parseGoalContractPayloadByVersion(currentVersion.contractPayload, currentVersion.contractSchemaVersion); } catch { domain("INTENT_GOAL_LINK_CORRUPT", "linked GoalVersion contract is invalid", 503); }
   const storedGoalDigest = createHash("sha256").update(canonicalGoalVersionBytes(storedGoalContract, currentVersion.contractSchemaVersion)).digest("hex");
   if (storedGoalDigest !== currentVersion.contractDigest) domain("INTENT_GOAL_LINK_CORRUPT", "linked GoalVersion contract digest is invalid", 503);
+  if (currentVersion.contractSchemaVersion === GOAL_CONTRACT_SCHEMA_VERSION_V2) {
+    const expectedDigest = createHash("sha256").update(canonicalGoalVersionBytes(expectedContractV2, GOAL_CONTRACT_SCHEMA_VERSION_V2)).digest("hex");
+    if (expectedDigest !== currentVersion.contractDigest) domain("INTENT_GOAL_CONTRACT_MISMATCH", "active GoalVersion V2 does not match the current ready Intent revision", 409);
+  } else if (currentVersion.contractSchemaVersion !== 1 || !allowExistingLegacyV1) {
+    domain("INTENT_GOAL_V2_REQUIRED", "a new Intent-to-Goal linkage requires an active GoalVersion V2", 409);
+  }
   const policy = storedGoalContract.verificationPolicy;
   if (policy.source !== ENGINEERING_INTENT_KIND || policy.intentId !== head.id || policy.intentRevisionId !== revision.id) domain("INTENT_GOAL_PROVENANCE_INVALID", "linked GoalVersion provenance does not reference the current Intent revision", 503);
 }
@@ -326,7 +342,9 @@ async function readbackInTransaction(tx: Tx, intentId: string, scope?: { organiz
   if (head.goalId !== null) {
     goal = await tx.goal.findUnique({ where: { id: head.goalId } });
     if (!goal || goal.organizationId !== head.organizationId || goal.workspaceId !== head.workspaceId) domain("INTENT_GOAL_LINK_CORRUPT", "linked Goal does not match the authoritative Intent scope", 503);
-    await assertLinkedGoalVersion(tx, head, revision, goal);
+    let expectedContractV2: GoalContractPayloadV2;
+    try { expectedContractV2 = engineeringIntentToGoalContractPayloadV2(parsed); } catch { domain("INTENT_GOAL_PROVENANCE_INVALID", "linked Intent cannot be converted to its Goal contract", 503); }
+    await assertLinkedGoalVersion(tx, head, revision, goal, expectedContractV2, true);
   }
   let proposalDecision: EngineeringProposalDecisionReadback | null = null;
   if (tx.engineeringProposalDecision?.findFirst) {
@@ -485,9 +503,9 @@ export async function linkEngineeringIntentGoal(prisma: PrismaClient, actorUserI
     if (!goal) domain("GOAL_NOT_FOUND", "linked Goal was not found", 404);
     const linkedGoal = goal as any;
     assertScope(linkedGoal, input.organizationId, input.workspaceId, "GOAL_SCOPE_MISMATCH");
-    await assertLinkedGoalVersion(tx, head, revision, linkedGoal);
-    let contract: ReturnType<typeof engineeringIntentToGoalContractPayload>;
-    try { contract = engineeringIntentToGoalContractPayload(parsed); } catch { domain("INTENT_GOAL_PROVENANCE_INVALID", "Intent cannot be linked because its Goal contract is invalid", 409); }
+    let contract: GoalContractPayloadV2;
+    try { contract = engineeringIntentToGoalContractPayloadV2(parsed); } catch { domain("INTENT_GOAL_PROVENANCE_INVALID", "Intent cannot be linked because its Goal contract is invalid", 409); }
+    await assertLinkedGoalVersion(tx, head, revision, linkedGoal, contract, head.goalId === linkedGoal.id);
     const policy = contract.verificationPolicy;
     if (policy.source !== ENGINEERING_INTENT_KIND || policy.intentId !== head.id || policy.intentRevisionId !== revision.id) domain("INTENT_GOAL_PROVENANCE_INVALID", "GoalVersion provenance does not reference this Intent revision", 409);
     // Re-linking the same Goal is a validated no-op.  This keeps the linkage
@@ -497,6 +515,14 @@ export async function linkEngineeringIntentGoal(prisma: PrismaClient, actorUserI
       await tx.engineeringIntent.update({ where: { id: head.id }, data: { goalId: linkedGoal.id, updatedAt: new Date() } });
       await appendAudit(tx, actorUserId, head.organizationId, head.id, "ENGINEERING_INTENT_GOAL_LINKED", { revision: head.currentRevision, revisionId: revision.id, goalId: linkedGoal.id });
     }
+    await createEngineeringExecutionJobForLinkedIntent(tx, {
+      organizationId: head.organizationId,
+      workspaceId: head.workspaceId,
+      intentId: head.id,
+      intentRevisionId: revision.id,
+      goalId: linkedGoal.id,
+      requestedPaths: parsed.requestedPaths ?? [],
+    });
     return readbackInTransaction(tx, head.id, input);
   });
 }

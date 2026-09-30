@@ -613,6 +613,232 @@ struct CloudDeviceClientTests {
     }
 
     @Test
+    func claimsTheExactDeviceSessionAndPreservesImmutableRequestedPaths() async throws {
+        let accessToken = "ENGINEERING_JOB_HUMAN_BEARER_CANARY_0123456789"
+        let paths = ["Sources/Feature.swift", "tests/FeatureTests.swift"]
+        let payload: [String: Any] = [
+            "job": [
+                "jobId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                "intentId": "intent-1",
+                "intentRevisionId": "intent-revision-1",
+                "goalId": "33333333-3333-4333-8333-333333333333",
+                "goalVersionId": "44444444-4444-4444-8444-444444444444",
+                "repositoryId": "66666666-6666-4666-8666-666666666666",
+                "repositoryBindingId": "55555555-5555-4555-8555-555555555555",
+                "deviceId": "77777777-7777-4777-8777-777777777777",
+                "executionRunId": NSNull(),
+                "requestedPaths": paths,
+                "status": "CLAIMED",
+                "createdAt": "2026-09-30T00:00:00.000Z",
+                "claimedAt": "2026-09-30T00:00:01.000Z",
+            ],
+        ]
+        TraceURLProtocol.reset(statusCode: 200, payload: try JSONSerialization.data(withJSONObject: payload))
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [TraceURLProtocol.self]
+        let client = CloudDeviceClient(
+            baseURL: URL(string: "https://cloud.example")!,
+            session: URLSession(configuration: configuration),
+            identity: AsyncCloudIdentity(),
+        )
+
+        let job = try await client.claimPendingEngineeringExecutionJob(
+            accessToken: accessToken,
+            workspaceId: "22222222-2222-4222-8222-222222222222",
+            sessionId: "99999999-9999-4999-8999-999999999999",
+            deviceId: "77777777-7777-4777-8777-777777777777",
+        )
+
+        #expect(job?.jobId == "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+        #expect(job?.requestedPaths == paths)
+        #expect(TraceURLProtocol.requestCount == 1)
+        let request = try #require(TraceURLProtocol.lastRequest)
+        #expect(request.httpMethod == "POST")
+        #expect(request.url?.path == "/v1/engineering-execution-jobs/claim")
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer \(accessToken)")
+        #expect(request.value(forHTTPHeaderField: "Cache-Control") == "no-store")
+        let body = try #require(TraceURLProtocol.lastRequestBody)
+        let bodyObject = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        #expect(Set(bodyObject.keys) == Set(["workspaceId", "sessionId", "deviceId"]))
+        #expect(bodyObject["workspaceId"] as? String == "22222222-2222-4222-8222-222222222222")
+        #expect(bodyObject["sessionId"] as? String == "99999999-9999-4999-8999-999999999999")
+        #expect(bodyObject["deviceId"] as? String == "77777777-7777-4777-8777-777777777777")
+        #expect(String(decoding: body, as: UTF8.self).contains(accessToken) == false)
+    }
+
+    @Test
+    func executionAdmissionReusesTheExactSignedRequestAfterAmbiguousResponse() async throws {
+        let accessToken = "EXECUTION_ADMISSION_HUMAN_BEARER_CANARY_0123456789"
+        ExecutionAdmissionURLProtocol.reset()
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [ExecutionAdmissionURLProtocol.self]
+        let signer = AdmissionRecordingIdentity()
+        let collector = LockedTraceCollector()
+        let client = CloudDeviceClient(
+            baseURL: URL(string: "https://cloud.example")!,
+            session: URLSession(configuration: configuration),
+            identity: signer,
+        )
+        client.setTraceHandler { event in collector.append(event) }
+        let worktree = try #require(EngineeringWorkStatusV2Context.WorktreeIdentityProjection(
+            pathDigest: String(repeating: "c", count: 64), device: "42", inode: "9001", locationRevision: 7,
+        ))
+        let context = try #require(EngineeringWorkStatusV2Context(
+            repositoryId: "77777777-7777-4777-8777-777777777777",
+            goalId: "33333333-3333-4333-8333-333333333333",
+            goalVersionId: "44444444-4444-4444-8444-444444444444",
+            goalRepoBindingId: "55555555-5555-4555-8555-555555555555",
+            worktreeIdentity: worktree,
+        ))
+
+        let prepared = try await client.prepareExecutionAdmission(
+            organizationId: "11111111-1111-4111-8111-111111111111",
+            workspaceId: "22222222-2222-4222-8222-222222222222",
+            sessionId: "66666666-6666-4666-8666-666666666666",
+            intentId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            deviceId: "99999999-9999-4999-8999-999999999999",
+            currentBranch: "main",
+            currentHead: String(repeating: "a", count: 40),
+            currentStatusDigest: String(repeating: "b", count: 64),
+            v2Context: context,
+        )
+        #expect(ExecutionAdmissionURLProtocol.requestCount == 0)
+
+        let first = try await client.submitExecutionAdmission(accessToken: accessToken, preparedRequest: prepared)
+        let retry = try await client.submitExecutionAdmission(accessToken: accessToken, preparedRequest: prepared)
+
+        #expect(first.requestId == prepared.requestId)
+        #expect(first.reused == false)
+        #expect(retry.requestId == first.requestId)
+        #expect(retry.executionRunId == first.executionRunId)
+        #expect(retry.writerLease == first.writerLease)
+        #expect(retry.reused == true)
+        #expect(ExecutionAdmissionURLProtocol.requestCount == 2)
+
+        let request = try #require(ExecutionAdmissionURLProtocol.lastRequest)
+        let bodyData = try #require(ExecutionAdmissionURLProtocol.lastRequestBody)
+        #expect(bodyData == ExecutionAdmissionURLProtocol.firstRequestBody)
+        #expect(request.httpMethod == "POST")
+        #expect(request.url?.path == "/v1/execution-admissions")
+        #expect(request.url?.query == nil)
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer \(accessToken)")
+        #expect(request.value(forHTTPHeaderField: "Cache-Control") == "no-store")
+        #expect(!request.url!.absoluteString.contains(accessToken))
+
+        let object = try #require(JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
+        #expect(Set(object.keys) == Set(["requestVersion", "purpose", "facts", "signature"]))
+        #expect(object["requestVersion"] as? Int == 1)
+        #expect(object["purpose"] as? String == "EXECUTION_ADMISSION")
+        let facts = try #require(object["facts"] as? [String: Any])
+        #expect(Set(facts.keys) == Set([
+            "organizationId", "workspaceId", "sessionId", "deviceId", "intentId", "repositoryId", "goalId",
+            "goalVersionId", "repositoryBindingId", "branch", "head", "statusDigest", "worktreeIdentity",
+            "requestId", "nonce", "issuedAt",
+        ]))
+        #expect(facts["requestId"] as? String == prepared.requestId)
+        #expect(facts["allowedRelativePaths"] == nil)
+        #expect(facts["scopeDigest"] == nil)
+        #expect(facts["epoch"] == nil)
+        #expect(facts["fencingToken"] == nil)
+        #expect(String(decoding: bodyData, as: UTF8.self).contains(accessToken) == false)
+        #expect(signer.signedBytes.count == 1)
+
+        let worktreeFacts = try #require(facts["worktreeIdentity"] as? [String: Any])
+        let organizationId = try #require(facts["organizationId"] as? String)
+        let workspaceId = try #require(facts["workspaceId"] as? String)
+        let sessionId = try #require(facts["sessionId"] as? String)
+        let deviceId = try #require(facts["deviceId"] as? String)
+        let intentId = try #require(facts["intentId"] as? String)
+        let repositoryId = try #require(facts["repositoryId"] as? String)
+        let goalId = try #require(facts["goalId"] as? String)
+        let goalVersionId = try #require(facts["goalVersionId"] as? String)
+        let repositoryBindingId = try #require(facts["repositoryBindingId"] as? String)
+        let branch = try #require(facts["branch"] as? String)
+        let head = try #require(facts["head"] as? String)
+        let digest = try #require(facts["statusDigest"] as? String)
+        let pathDigest = try #require(worktreeFacts["pathDigest"] as? String)
+        let worktreeDevice = try #require(worktreeFacts["device"] as? String)
+        let inode = try #require(worktreeFacts["inode"] as? String)
+        let locationRevision = try #require(worktreeFacts["locationRevision"] as? Int)
+        let requestId = try #require(facts["requestId"] as? String)
+        let nonce = try #require(facts["nonce"] as? String)
+        let issuedAt = try #require(facts["issuedAt"] as? String)
+        let proofBytes = ProviderContractV11.executionAdmissionObservationV1Bytes(
+            organizationId: organizationId,
+            workspaceId: workspaceId,
+            sessionId: sessionId,
+            deviceId: deviceId,
+            intentId: intentId,
+            repositoryId: repositoryId,
+            goalId: goalId,
+            goalVersionId: goalVersionId,
+            repositoryBindingId: repositoryBindingId,
+            branch: branch,
+            head: head,
+            statusDigest: digest,
+            worktreePathDigest: pathDigest,
+            worktreeDevice: worktreeDevice,
+            worktreeInode: inode,
+            worktreeLocationRevision: locationRevision,
+            requestId: requestId,
+            nonce: nonce,
+            issuedAt: issuedAt,
+        )
+        #expect(signer.signedBytes == [proofBytes])
+        #expect(collector.events.map(\.detail).joined(separator: "\n").contains(accessToken) == false)
+    }
+
+    @Test
+    func executionAdmissionRedactsBearerWhenCloudErrorBodyEchoesIt() async throws {
+        let accessToken = "EXECUTION_ADMISSION_ERROR_BEARER_CANARY_0123456789"
+        ExecutionAdmissionURLProtocol.reset(statusCode: 409, errorPayload: ["error": accessToken])
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [ExecutionAdmissionURLProtocol.self]
+        let collector = LockedTraceCollector()
+        let client = CloudDeviceClient(
+            baseURL: URL(string: "https://cloud.example")!,
+            session: URLSession(configuration: configuration),
+            identity: AdmissionRecordingIdentity(),
+        )
+        client.setTraceHandler { event in collector.append(event) }
+        let worktree = try #require(EngineeringWorkStatusV2Context.WorktreeIdentityProjection(
+            pathDigest: String(repeating: "c", count: 64), device: "42", inode: "9001", locationRevision: 7,
+        ))
+        let context = try #require(EngineeringWorkStatusV2Context(
+            repositoryId: "77777777-7777-4777-8777-777777777777",
+            goalId: "33333333-3333-4333-8333-333333333333",
+            goalVersionId: "44444444-4444-4444-8444-444444444444",
+            goalRepoBindingId: "55555555-5555-4555-8555-555555555555",
+            worktreeIdentity: worktree,
+        ))
+        let prepared = try await client.prepareExecutionAdmission(
+            organizationId: "11111111-1111-4111-8111-111111111111",
+            workspaceId: "22222222-2222-4222-8222-222222222222",
+            sessionId: "66666666-6666-4666-8666-666666666666",
+            intentId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            deviceId: "99999999-9999-4999-8999-999999999999",
+            currentBranch: "main",
+            currentHead: String(repeating: "a", count: 40),
+            currentStatusDigest: String(repeating: "b", count: 64),
+            v2Context: context,
+        )
+
+        do {
+            _ = try await client.submitExecutionAdmission(accessToken: accessToken, preparedRequest: prepared)
+            Issue.record("Cloud execution admission rejection unexpectedly succeeded")
+        } catch let error as CloudDeviceClientError {
+            guard case .rejectedWithCode(let status, let code) = error else {
+                Issue.record("Cloud execution admission rejection returned an unexpected error")
+                return
+            }
+            #expect(status == 409)
+            #expect(code == "CLOUD_REJECTED")
+        }
+        #expect(ExecutionAdmissionURLProtocol.requestCount == 1)
+        #expect(collector.events.map(\.detail).joined(separator: "\n").contains(accessToken) == false)
+    }
+
+    @Test
     func materialAuthorizationReadMapsExactRouteQueryAndCloudProjection() async throws {
         let token = "ReadonlyCapabilityToken_0123456789"
         let targetDigest = String(repeating: "b", count: 64)
@@ -2142,6 +2368,172 @@ private final class TraceURLProtocol: URLProtocol {
     }
 
     override func stopLoading() {}
+}
+
+private final class ExecutionAdmissionURLProtocol: URLProtocol {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var storedStatusCode = 200
+    nonisolated(unsafe) private static var storedErrorPayload: [String: String]?
+    nonisolated(unsafe) private static var storedRequestCount = 0
+    nonisolated(unsafe) private static var storedLastRequest: URLRequest?
+    nonisolated(unsafe) private static var storedLastRequestBody: Data?
+    nonisolated(unsafe) private static var storedFirstRequestBody: Data?
+    nonisolated(unsafe) private static var storedSuccessPayload: [String: Any]?
+
+    static var requestCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return storedRequestCount
+    }
+
+    static var lastRequest: URLRequest? {
+        lock.lock()
+        defer { lock.unlock() }
+        return storedLastRequest
+    }
+
+    static var lastRequestBody: Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        return storedLastRequestBody
+    }
+
+    static var firstRequestBody: Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        return storedFirstRequestBody
+    }
+
+    static func reset(statusCode: Int = 200, errorPayload: [String: String]? = nil) {
+        lock.lock()
+        storedStatusCode = statusCode
+        storedErrorPayload = errorPayload
+        storedRequestCount = 0
+        storedLastRequest = nil
+        storedLastRequestBody = nil
+        storedFirstRequestBody = nil
+        storedSuccessPayload = nil
+        lock.unlock()
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let bodyData: Data? = {
+            if let body = request.httpBody { return body }
+            guard let stream = request.httpBodyStream else { return nil }
+            stream.open()
+            defer { stream.close() }
+            var data = Data()
+            var buffer = [UInt8](repeating: 0, count: 1_024)
+            while true {
+                let count = stream.read(&buffer, maxLength: buffer.count)
+                if count < 0 { return nil }
+                if count == 0 { return data }
+                data.append(buffer, count: count)
+            }
+        }()
+
+        Self.lock.lock()
+        Self.storedRequestCount += 1
+        let requestCount = Self.storedRequestCount
+        Self.storedLastRequest = request
+        Self.storedLastRequestBody = bodyData
+        if requestCount == 1 { Self.storedFirstRequestBody = bodyData }
+        let statusCode = Self.storedStatusCode
+        let errorPayload = Self.storedErrorPayload
+        var successPayload = Self.storedSuccessPayload
+        if successPayload == nil, let bodyData,
+           let envelope = try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any],
+           let facts = envelope["facts"] as? [String: Any],
+           let requestId = facts["requestId"] as? String,
+           let deviceId = facts["deviceId"] as? String,
+           let repositoryBindingId = facts["repositoryBindingId"] as? String,
+           let expectedHead = facts["head"] as? String {
+            let formatter = ISO8601DateFormatter()
+            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            let now = Date()
+            let executionRunId = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
+            successPayload = [
+                "contractVersion": 1,
+                "messageType": "execution.admission.result",
+                "requestId": requestId,
+                "executionRunId": executionRunId,
+                "writerLease": [
+                    "contractVersion": 1,
+                    "messageType": "writer.lease",
+                    "leaseId": "ffffffff-ffff-4fff-8fff-ffffffffffff",
+                    "ownerId": deviceId,
+                    "repositoryBindingId": repositoryBindingId,
+                    "executionRunId": executionRunId,
+                    "scopeDigest": String(repeating: "d", count: 64),
+                    "expectedHead": expectedHead,
+                    "allowedRelativePaths": ["src/example.ts"],
+                    "issuedAt": formatter.string(from: now.addingTimeInterval(-1)),
+                    "expiresAt": formatter.string(from: now.addingTimeInterval(900)),
+                    "renewBy": formatter.string(from: now.addingTimeInterval(720)),
+                    "epoch": 1,
+                    "fencingToken": 1,
+                ],
+                "scopeApprovalId": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+                "scopeDigest": String(repeating: "d", count: 64),
+                "reused": false,
+            ]
+            Self.storedSuccessPayload = successPayload
+        }
+        Self.lock.unlock()
+
+        guard let url = request.url,
+              let response = HTTPURLResponse(
+                  url: url,
+                  statusCode: statusCode,
+                  httpVersion: nil,
+                  headerFields: ["Content-Type": "application/json"],
+              ) else {
+            client?.urlProtocol(self, didFailWithError: CloudDeviceClientError.invalidResponse)
+            return
+        }
+        var responsePayload: [String: Any]
+        if let errorPayload {
+            responsePayload = errorPayload
+        } else if var successPayload {
+            successPayload["reused"] = requestCount > 1
+            responsePayload = successPayload
+        } else {
+            client?.urlProtocol(self, didFailWithError: CloudDeviceClientError.invalidResponse)
+            return
+        }
+        guard let payload = try? JSONSerialization.data(withJSONObject: responsePayload) else {
+            client?.urlProtocol(self, didFailWithError: CloudDeviceClientError.invalidResponse)
+            return
+        }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: payload)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
+private final class AdmissionRecordingIdentity: DeviceProofSigner, @unchecked Sendable {
+    private let lock = NSLock()
+    private var storedSignedBytes: [Data] = []
+
+    var signedBytes: [Data] {
+        lock.lock()
+        defer { lock.unlock() }
+        return storedSignedBytes
+    }
+
+    func publicKeyPEM() throws -> String { "admission-test-public-key" }
+
+    func sign(_ data: Data) throws -> String {
+        lock.lock()
+        storedSignedBytes.append(data)
+        lock.unlock()
+        return String(repeating: "A", count: 86)
+    }
 }
 
 private final class ProviderDiscoveryURLProtocol: URLProtocol {

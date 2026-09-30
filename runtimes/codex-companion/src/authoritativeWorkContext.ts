@@ -3,6 +3,7 @@ import {
   type CodexExecutionAdmission,
   type InterruptAdmissionRequest,
   type ReplacementAdmissionRequest,
+  type TerminalReleaseProof,
   type TurnAdmissionRequest,
 } from "./admission.js";
 import { assertBindingIntegrity, type CodexExecutionBinding } from "./executionBinding.js";
@@ -375,7 +376,7 @@ export class AuthoritativeWorkContextAdmission implements CodexExecutionAdmissio
     await this.delegate.admitReplacement(request);
   }
 
-  async releaseAfterTerminal(binding: CodexExecutionBinding, proof: { threadId: string; turnId: string; status: string }): Promise<void> {
+  async releaseAfterTerminal(binding: CodexExecutionBinding, proof: TerminalReleaseProof): Promise<void> {
     await this.require(binding, "RELEASE");
     await this.delegate.releaseAfterTerminal?.(binding, proof);
   }

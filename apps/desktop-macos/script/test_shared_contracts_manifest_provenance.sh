@@ -37,6 +37,16 @@ MCP_REVIEW_SOURCE_TREE="5555555555555555555555555555555555555555"
 MCP_SHARED_SOURCE_COMMIT="6666666666666666666666666666666666666666"
 MCP_SHARED_SOURCE_TREE="7777777777777777777777777777777777777777"
 MCP_SHARED_PACKAGE_LOCK_SHA256="$(sha256_file "$MCP_BUILD_SOURCE_DIR/package-lock.json")"
+COMPANION_BUILD_SOURCE_DIR="$TEMP_ROOT/companion"
+COMPANION_ENTRYPOINT="dist/src/companionProcess.js"
+COMPANION_SOURCE_COMMIT="8888888888888888888888888888888888888888"
+COMPANION_SOURCE_TREE="9999999999999999999999999999999999999999"
+COMPANION_SOURCE_SNAPSHOT_DIGEST=""
+COMPANION_PACKAGE_LOCK_SHA256="$(sha256_file "$MCP_BUILD_SOURCE_DIR/package-lock.json")"
+mkdir -p "$COMPANION_BUILD_SOURCE_DIR/dist/src"
+printf '%s\n' '{"name":"companion-fixture"}' > "$COMPANION_BUILD_SOURCE_DIR/package-lock.json"
+printf '%s\n' 'emitted Companion artifact' > "$COMPANION_BUILD_SOURCE_DIR/$COMPANION_ENTRYPOINT"
+COMPANION_ARTIFACT_SHA256="$(sha256_file "$COMPANION_BUILD_SOURCE_DIR/$COMPANION_ENTRYPOINT")"
 
 cat > "$APP_RESOURCES/runtime-manifest.json" <<'JSON'
 {
@@ -71,15 +81,21 @@ assert_eq "$MCP_SOURCE_TREE" "$(jq -r '.planloop_mcp.source_tree' "$manifest")" 
 assert_eq "$MCP_REVIEW_SOURCE_COMMIT" "$(jq -r '.review_skills.source_commit' "$manifest")" "Review Skills provenance must remain unchanged"
 assert_eq "$MCP_REVIEW_SOURCE_TREE" "$(jq -r '.review_skills.source_tree' "$manifest")" "Review Skills tree must remain unchanged"
 assert_eq "$(sha256_file "$MCP_BUILD_SOURCE_DIR/dist/index.js")" "$(jq -r '.planloop_mcp.artifact_sha256' "$manifest")" "MCP artifact digest must match emitted bytes"
+assert_eq "GIT_EXACT_HEAD" "$(jq -r '.companion.source_identity_type' "$manifest")" "exact-HEAD Companion source identity must be explicit"
+assert_eq "" "$(jq -r '.companion.source_snapshot_digest // empty' "$manifest")" "exact-HEAD Companion provenance must omit snapshot digest"
 
 # Exercise the snapshot writer branch as well. The source identity values are
 # still derived from the same build input; only the snapshot marker changes.
 cp "$TEMP_ROOT/template.json" "$manifest"
 MCP_SOURCE_SNAPSHOT_DIGEST="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+COMPANION_SOURCE_SNAPSHOT_DIGEST="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 write_staged_mcp_manifest
 assert_eq "$MCP_SOURCE_SNAPSHOT_DIGEST" "$(jq -r '.planloop_mcp.source_snapshot_digest' "$manifest")" "snapshot identity must be preserved"
 assert_eq "$MCP_SHARED_SOURCE_COMMIT" "$(jq -r '.shared_contracts.source_commit' "$manifest")" "snapshot branch must emit Shared Contracts source commit"
 assert_eq "$MCP_SHARED_SOURCE_TREE" "$(jq -r '.shared_contracts.source_tree' "$manifest")" "snapshot branch must emit Shared Contracts source tree"
 assert_eq "$MCP_SHARED_PACKAGE_LOCK_SHA256" "$(jq -r '.shared_contracts.package_lock_sha256' "$manifest")" "snapshot branch must emit Shared Contracts package-lock digest"
+assert_eq "CONTENT_ADDRESSED_SOURCE_SNAPSHOT" "$(jq -r '.companion.source_identity_type' "$manifest")" "dirty Companion source identity must be explicit"
+assert_eq "$MCP_SOURCE_HEAD_CONTEXT" "$(jq -r '.companion.source_head_context' "$manifest")" "Companion snapshot must retain candidate HEAD context"
+assert_eq "$COMPANION_SOURCE_SNAPSHOT_DIGEST" "$(jq -r '.companion.source_snapshot_digest' "$manifest")" "Companion candidate bytes must be content-addressed"
 
 echo "Shared Contracts manifest provenance regression: PASS"

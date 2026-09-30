@@ -8,6 +8,7 @@ import {
 } from "@prisma/client";
 import { CloudDomainError } from "../errors.js";
 import type {
+  RepositoryObservationNonceInput,
   EngineeringWorkStatusObservationNonceInput,
   AuthoritySnapshotNonceInput,
   AuthoritySnapshotState,
@@ -104,7 +105,7 @@ export class PrismaAuthoritySnapshotStore implements AuthoritySnapshotStore {
     return row ? toDevice(row) : null;
   }
 
-  async consumeEngineeringWorkStatusObservationNonce(input: EngineeringWorkStatusObservationNonceInput): Promise<void> {
+  async consumeRepositoryObservationNonce(input: RepositoryObservationNonceInput): Promise<void> {
     try {
       await this.prisma.authoritySnapshotNonce.create({
         data: {
@@ -114,7 +115,7 @@ export class PrismaAuthoritySnapshotStore implements AuthoritySnapshotStore {
           nonce: input.nonce,
           requestId: input.requestId,
           runId: input.requestId,
-          purpose: "ENGINEERING_WORK_STATUS_OBSERVATION",
+          purpose: input.purpose,
           expectedAuthorityRevision: null,
           issuedAt: new Date(input.issuedAt),
           retentionExpiresAt: new Date(input.retentionExpiresAt),
@@ -122,7 +123,18 @@ export class PrismaAuthoritySnapshotStore implements AuthoritySnapshotStore {
         },
       });
     } catch (error) {
-      if (isUniqueViolation(error)) throw new CloudDomainError("ENGINEERING_WORK_STATUS_PROOF_REPLAY", "engineering work status observation proof nonce was already consumed", 409);
+      if (isUniqueViolation(error)) throw new CloudDomainError("REPOSITORY_OBSERVATION_PROOF_REPLAY", "repository observation proof nonce was already consumed", 409);
+      throw error;
+    }
+  }
+
+  async consumeEngineeringWorkStatusObservationNonce(input: EngineeringWorkStatusObservationNonceInput): Promise<void> {
+    try {
+      await this.consumeRepositoryObservationNonce({ ...input, purpose: "ENGINEERING_WORK_STATUS_OBSERVATION" });
+    } catch (error) {
+      if (error instanceof CloudDomainError && error.code === "REPOSITORY_OBSERVATION_PROOF_REPLAY") {
+        throw new CloudDomainError("ENGINEERING_WORK_STATUS_PROOF_REPLAY", "engineering work status observation proof nonce was already consumed", 409);
+      }
       throw error;
     }
   }

@@ -9,7 +9,8 @@ NODE_ARCHIVE="$TOOLCHAIN_DIR/node-v26.5.0.tar.gz"
 CLOUDFLARED_BIN="$TOOLCHAIN_DIR/cloudflared/cloudflared"
 RIPGREP_BIN="$TOOLCHAIN_DIR/ripgrep-official/ripgrep-15.1.0-aarch64-apple-darwin/rg"
 TEMP_ROOT="$(mktemp -d /private/tmp/planloop-runtime-repro.XXXXXX)"
-APP_BUNDLE="$ROOT_DIR/dist/PlanLoop Desktop.app"
+APP_DIST_DIR="${PLANLOOP_APP_DIST_DIR:-$ROOT_DIR/dist}"
+APP_BUNDLE="$APP_DIST_DIR/PlanLoop Desktop.app"
 
 cleanup() {
   rm -rf "$TEMP_ROOT"
@@ -51,6 +52,46 @@ printf '%s\n' 'closure mutation fixture' >> "$fixture/components/planloop-mcp/sr
 }
 echo "Runtime closure digest isolation: PASS ($base_digest)"
 
+base_companion_digest="$(companion_source_digest "$MCP_SNAPSHOT")"
+companion_fixture="$TEMP_ROOT/companion-closure-fixture"
+mkdir -p "$companion_fixture"
+rsync -a "$MCP_SNAPSHOT/" "$companion_fixture/"
+mkdir -p "$companion_fixture/apps/cloud/src"
+printf '%s\n' 'unrelated fixture bytes do not belong to the Companion closure' > "$companion_fixture/apps/cloud/src/ignored.txt"
+[[ "$(companion_source_digest "$companion_fixture")" == "$base_companion_digest" ]] || {
+  echo "Companion source digest changed when unrelated paths were added." >&2
+  exit 1
+}
+printf '%s\n' 'Companion closure mutation fixture' >> "$companion_fixture/runtimes/codex-companion/src/companionProcess.ts"
+[[ "$(companion_source_digest "$companion_fixture")" != "$base_companion_digest" ]] || {
+  echo "Companion source digest did not change when a Companion source file was modified." >&2
+  exit 1
+}
+echo "Companion source digest isolation: PASS ($base_companion_digest)"
+
+mkdir -p "$fixture/apps/desktop-macos/.build"
+ln -s "$fixture/components/planloop-mcp/src/config.ts" "$fixture/apps/desktop-macos/.build/runtime-input"
+assert_runtime_source_snapshot_has_no_symlinks "$fixture" || {
+  echo "Desktop SwiftPM build symlink must not invalidate runtime source closure." >&2
+  exit 1
+}
+ln -s "$fixture/components/planloop-mcp/src/config.ts" "$fixture/runtimes/codex-companion/src/runtime-input"
+if assert_runtime_source_snapshot_has_no_symlinks "$fixture" >/dev/null 2>&1; then
+  echo "Runtime source symlink guard did not fail closed." >&2
+  exit 1
+fi
+echo "Runtime source symlink boundary: PASS"
+
+generated_output_fixture="$TEMP_ROOT/generated-output-fixture"
+mkdir -p "$generated_output_fixture"
+rsync -a "$MCP_SNAPSHOT/" "$generated_output_fixture/"
+mkdir -p "$generated_output_fixture/components/planloop-mcp/dist"
+if assert_runtime_source_snapshot_has_no_generated_outputs "$generated_output_fixture" >/dev/null 2>&1; then
+  echo "Runtime source cleanup guard did not reject a pre-existing generated output." >&2
+  exit 1
+fi
+echo "Runtime generated-output cleanup boundary: PASS"
+
 ordered_one="$TEMP_ROOT/order-one"
 ordered_two="$TEMP_ROOT/order-two"
 mkdir -p "$ordered_one" "$ordered_two"
@@ -78,6 +119,16 @@ if snapshot_content_digest "$missing" >/dev/null 2>&1; then
   exit 1
 fi
 echo "Runtime closure digest missing-input guard: PASS"
+
+missing_companion="$TEMP_ROOT/missing-companion-closure"
+mkdir -p "$missing_companion"
+rsync -a "$MCP_SNAPSHOT/" "$missing_companion/"
+rm -rf "$missing_companion/runtimes/codex-companion"
+if companion_source_digest "$missing_companion" >/dev/null 2>&1; then
+  echo "Companion source digest did not fail closed for a missing subtree." >&2
+  exit 1
+fi
+echo "Companion source digest missing-input guard: PASS"
 
 artifact_digest() {
   local bundle="$1"

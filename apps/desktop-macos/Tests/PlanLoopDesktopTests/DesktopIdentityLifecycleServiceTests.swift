@@ -397,10 +397,12 @@ struct DesktopIdentityLifecycleServiceTests {
             heartbeatIntervalNanoseconds: 1_000_000,
         )
         var authorities: [DesktopIdentityAuthority?] = []
+        var heartbeatCallbacks = 0
         service.onAuthorityChanged = { authorities.append($0) }
+        service.onHeartbeat = { heartbeatCallbacks += 1 }
 
         service.start(configuration: Self.configuration())
-        try await waitUntil { service.snapshot.state == .active && cloud.heartbeatCount > 0 }
+        try await waitUntil { service.snapshot.state == .active && cloud.heartbeatCount > 0 && heartbeatCallbacks > 0 }
 
         #expect(oauth.authorizeCount == 1)
         #expect(cloud.requestedMembershipId == Self.configuration().membershipId)
@@ -412,6 +414,7 @@ struct DesktopIdentityLifecycleServiceTests {
         #expect(service.snapshot.deviceId == FixedLifecycleIdentity.device)
         #expect(service.snapshot.sessionId == MockLifecycleCloud.session)
         #expect(authorities.compactMap { $0 }.last?.sessionId == MockLifecycleCloud.session)
+        #expect(heartbeatCallbacks > 0)
 
         service.signOut()
         try await waitUntil { cloud.leaseReleaseCount == 1 }
@@ -2637,6 +2640,24 @@ private final class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseClo
             throw CloudDeviceClientError.invalidResponse
         }
         return writerLeaseCustodyReadback
+    }
+
+    func releaseWriterLease(
+        accessToken: String,
+        workspaceId: String,
+        repositoryBindingId: String,
+        leaseId: String,
+        expectedEpoch: Int,
+        expectedFencingToken: Int,
+        expectedLeaseDigest: String,
+        terminalProofDigest: String,
+        canonicalHead: String,
+        changedPathsDigest: String,
+        executionStatus: String?,
+        testSummary: String?,
+        buildSummary: String?,
+    ) async throws -> DesktopWriterLeaseCustodyReadback {
+        throw CloudDeviceClientError.invalidResponse
     }
 
     func read(

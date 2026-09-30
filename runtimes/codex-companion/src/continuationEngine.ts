@@ -698,7 +698,11 @@ export function scheduleReadyLanes(lanes: readonly ContinuationLane[]): ReadyDag
   return { batches, readyLaneIds: ready.map(lane => lane.laneId), blockedLaneIds: blocked };
 }
 
-/** Execute one already-authorized schedule; readonly/verifier batches fan out, writers stay serial. */
+/** Execute one already-authorized schedule with dependency-driven admission.
+ * Non-writer lanes are not held behind category batches; writer/repair lanes
+ * share one serial slot. The supplied schedule is still validated as the
+ * current authority-scoped starting snapshot before any runner is invoked.
+ */
 export async function runReadySchedule(
   schedule: ReadyDagSchedule,
   lanes: readonly ContinuationLane[],
@@ -706,22 +710,54 @@ export async function runReadySchedule(
 ): Promise<readonly LaneRunResult[]> {
   const expected = scheduleReadyLanes(lanes);
   validateReadySchedule(schedule, expected);
-  const byId = new Map(lanes.map(lane => [lane.laneId, lane]));
+  const current = lanes.map(lane => ({ ...lane, dependencies: [...lane.dependencies], scope: [...lane.scope] }));
   const results: LaneRunResult[] = [];
-  for (const batch of schedule.batches) {
-    const batchLanes = batch.laneIds.map(laneId => byId.get(laneId));
-    if (batchLanes.some(lane => !lane)) throw new Error("INVALID_SCHEDULER_STATE: batch references unknown lane");
-    const resolved = batchLanes as ContinuationLane[];
-    const runOne = async (lane: ContinuationLane): Promise<LaneRunResult> => {
-      const result = await runner(lane);
-      if (!result || result.laneId !== lane.laneId || (result.status !== "PASS" && result.status !== "FAIL")) throw new Error("CONTINUATION_RUNNER_RESULT_INVALID");
-      return result;
-    };
-    const batchResults = batch.mode === "SINGLE_SERIAL_WRITER"
-      ? [await runOne(resolved[0])]
-      : await Promise.all(resolved.map(lane => runOne(lane)));
-    results.push(...batchResults);
+  const active = new Map<string, Promise<{ laneId: string; ok: true; result: LaneRunResult } | { laneId: string; ok: false; error: unknown }>>();
+  let writerActive = false;
+  let firstError: unknown;
+  let hasError = false;
+
+  const startReady = (): void => {
+    if (hasError) return;
+    const byId = new Map(current.map(lane => [lane.laneId, lane]));
+    for (const lane of current) {
+      if (lane.status !== "READY" || !depsPass(lane, byId)) continue;
+      const isWriter = lane.mode === "WRITER" || lane.mode === "REPAIR";
+      if (isWriter && writerActive) continue;
+      lane.status = "RUNNING";
+      if (isWriter) writerActive = true;
+      const task = (async (): Promise<{ laneId: string; ok: true; result: LaneRunResult } | { laneId: string; ok: false; error: unknown }> => {
+        try {
+          const result = await runner(lane);
+          if (!result || result.laneId !== lane.laneId || (result.status !== "PASS" && result.status !== "FAIL")) throw new Error("CONTINUATION_RUNNER_RESULT_INVALID");
+          return { laneId: lane.laneId, ok: true, result };
+        } catch (error) {
+          return { laneId: lane.laneId, ok: false, error };
+        }
+      })();
+      active.set(lane.laneId, task);
+    }
+  };
+
+  startReady();
+  while (active.size > 0) {
+    const settled = await Promise.race(active.values());
+    active.delete(settled.laneId);
+    const lane = current.find(candidate => candidate.laneId === settled.laneId);
+    if (!lane) throw new Error("INVALID_SCHEDULER_STATE: completed lane is unknown");
+    if (lane.mode === "WRITER" || lane.mode === "REPAIR") writerActive = false;
+    if (!settled.ok) {
+      if (!hasError) {
+        hasError = true;
+        firstError = settled.error;
+      }
+      continue;
+    }
+    lane.status = settled.result.status;
+    results.push(settled.result);
+    startReady();
   }
+  if (hasError) throw firstError;
   return results;
 }
 

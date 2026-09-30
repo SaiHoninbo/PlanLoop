@@ -123,6 +123,17 @@ describe("PM operating contract and Engineering Intent", () => {
     expect(() => engineeringIntentToGoalContractPayload({ ...ready, acceptance: [] })).toThrow();
   });
 
+  it("binds a bounded canonical requested path set to the immutable Engineering Intent revision", () => {
+    const scoped = intent({ requestedPaths: ["tests/FeatureTests.swift", "Sources/Feature.swift"] });
+    expect(scoped.requestedPaths).toEqual(["Sources/Feature.swift", "tests/FeatureTests.swift"]);
+    expect(engineeringIntentDigest(scoped)).not.toBe(engineeringIntentDigest(intent()));
+    expect(() => intent({ requestedPaths: [] })).toThrow(/requestedPaths/i);
+    expect(() => intent({ requestedPaths: ["src/a.swift", "src/a.swift"] })).toThrow(/duplicate/i);
+    expect(() => intent({ requestedPaths: ["../outside.swift"] })).toThrow(/canonical|invalid/i);
+    expect(() => intent({ requestedPaths: ["src\\outside.swift"] })).toThrow(/invalid/i);
+    expect(() => intent({ requestedPaths: Array.from({ length: 65 }, (_, index) => `src/${index}.swift`) })).toThrow(/bounded/i);
+  });
+
   it("converts only INTENT_READY into the existing Goal contract shape", () => {
     const payload = engineeringIntentToGoalContractPayload(intent());
     expect(payload.objective).toBe(intent().desiredOutcome);

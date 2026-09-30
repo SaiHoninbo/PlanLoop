@@ -8,7 +8,19 @@ MIN_SYSTEM_VERSION="14.0"
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 REPO_DIR="$(cd "$ROOT_DIR/../.." && pwd)"
-DIST_DIR="$ROOT_DIR/dist"
+DIST_DIR="${PLANLOOP_APP_DIST_DIR:-$ROOT_DIR/dist}"
+if [[ -n "${PLANLOOP_APP_DIST_DIR:-}" ]]; then
+  [[ "$DIST_DIR" == /private/tmp/* ]] || {
+    echo "PLANLOOP_APP_DIST_DIR must be under /private/tmp." >&2
+    exit 1
+  }
+  mkdir -p "$DIST_DIR"
+  DIST_DIR="$(cd "$DIST_DIR" && pwd -P)"
+  [[ "$DIST_DIR" == /private/tmp/* ]] || {
+    echo "PLANLOOP_APP_DIST_DIR resolves outside /private/tmp." >&2
+    exit 1
+  }
+fi
 APP_BUNDLE="$DIST_DIR/PlanLoop Desktop.app"
 APP_CONTENTS="$APP_BUNDLE/Contents"
 APP_MACOS="$APP_CONTENTS/MacOS"
@@ -22,6 +34,7 @@ MCP_SOURCE_REPO="$REPO_DIR"
 MCP_SOURCE_OVERRIDE_ACTIVE="false"
 MCP_SOURCE_SNAPSHOT_ACTIVE="false"
 MCP_SOURCE_SNAPSHOT_DIGEST_BEFORE=""
+COMPANION_SOURCE_SNAPSHOT_DIGEST_BEFORE=""
 MCP_BUILD_DIR=""
 MCP_BUILD_SOURCE_DIR=""
 MCP_TOOL_SURFACE_OUTPUT=""
@@ -38,6 +51,7 @@ MCP_RUNTIME_MODULE_GRAPH_DIGEST=""
 COMPANION_BUILD_SOURCE_DIR=""
 COMPANION_SOURCE_COMMIT=""
 COMPANION_SOURCE_TREE=""
+COMPANION_SOURCE_SNAPSHOT_DIGEST=""
 COMPANION_PACKAGE_LOCK_SHA256=""
 COMPANION_ARTIFACT_SHA256=""
 COMPANION_ENTRYPOINT="dist/src/companionProcess.js"
@@ -51,6 +65,18 @@ FORBIDDEN_STATUS_BEFORE=""
 NODE_RUNTIME_BIN="${PLANLOOP_NODE_RUNTIME:-}"
 NODE_RUNTIME_ARCHIVE="${PLANLOOP_NODE_RUNTIME_ARCHIVE:-}"
 NODE_RUNTIME_EXTRACT_DIR=""
+CODEX_RELEASE_TAG="rust-v0.157.1"
+CODEX_VERSION="0.157.1"
+CODEX_ARCHIVE_NAME="codex-aarch64-apple-darwin.tar.gz"
+CODEX_ARCHIVE_URL="https://github.com/openai/codex/releases/download/$CODEX_RELEASE_TAG/$CODEX_ARCHIVE_NAME"
+CODEX_ARCHIVE_SHA256="3c45b162b7a76f51325015b1d0a8112c73219b7a9b59cd5762c37c9ba55894fa"
+CODEX_ARCHIVE_MEMBER="codex-aarch64-apple-darwin"
+CODEX_RUNTIME_RELATIVE_PATH="codex/bin/codex"
+CODEX_RUNTIME_ARCHIVE_INPUT="${PLANLOOP_CODEX_RUNTIME_ARCHIVE:-}"
+CODEX_RUNTIME_TEMP_DIR=""
+CODEX_RUNTIME_ARCHIVE_PATH=""
+CODEX_RUNTIME_BIN=""
+CODEX_RUNTIME_BINARY_SHA256=""
 CLOUDFLARED_BIN="${PLANLOOP_CLOUDFLARED_BIN:-$(command -v cloudflared 2>/dev/null || true)}"
 RIPGREP_BIN="${PLANLOOP_RIPGREP_BIN:-$(command -v rg 2>/dev/null || true)}"
 NODE_DEPENDENCY_ROOTS_RAW="${PLANLOOP_NODE_DEPENDENCY_ROOTS:-}"
@@ -70,21 +96,28 @@ cleanup_mcp_snapshot() {
   if [[ -n "$MCP_TOOL_SURFACE_OUTPUT" && -f "$MCP_TOOL_SURFACE_OUTPUT" ]]; then
     rm -f "$MCP_TOOL_SURFACE_OUTPUT"
   fi
+  if [[ -n "$CODEX_RUNTIME_TEMP_DIR" && -d "$CODEX_RUNTIME_TEMP_DIR" ]]; then
+    rm -rf "$CODEX_RUNTIME_TEMP_DIR"
+  fi
 }
 
 cleanup_content_addressed_snapshot_dependencies() {
   [[ "$MCP_SOURCE_SNAPSHOT_ACTIVE" == "true" && "$MCP_SOURCE_REPO" == /private/tmp/* ]] || return 0
   rm -rf \
     "$MCP_SOURCE_REPO/components/planloop-mcp/node_modules" \
+    "$MCP_SOURCE_REPO/components/planloop-mcp/dist" \
     "$MCP_SOURCE_REPO/packages/planloop-review-skills/node_modules" \
+    "$MCP_SOURCE_REPO/packages/planloop-review-skills/dist" \
     "$MCP_SOURCE_REPO/packages/shared-contracts/node_modules" \
-    "$MCP_SOURCE_REPO/packages/shared-contracts/dist"
+    "$MCP_SOURCE_REPO/packages/shared-contracts/dist" \
+    "$MCP_SOURCE_REPO/runtimes/codex-companion/node_modules" \
+    "$MCP_SOURCE_REPO/runtimes/codex-companion/dist"
   rm -f "$MCP_SOURCE_REPO/packages/shared-contracts/shared-contracts"
 }
 
 trap cleanup_mcp_snapshot EXIT
 
-if [[ "${PLANLOOP_BUILD_AND_RUN_SOURCE_ONLY:-false}" != "true" ]]; then
+if [[ "${PLANLOOP_BUILD_AND_RUN_SOURCE_ONLY:-false}" != "true" && "$MODE" != package && "$MODE" != --package ]]; then
   pkill -x "$APP_NAME" >/dev/null 2>&1 || true
 fi
 
@@ -227,22 +260,94 @@ prepare_node_runtime_input() {
   }
 }
 
+verify_codex_runtime_binary() {
+  local binary="$1" signature_details version_output actual_sha
+  [[ -f "$binary" && ! -L "$binary" && -x "$binary" ]] || {
+    echo "Pinned Codex runtime is not an executable regular file." >&2
+    exit 1
+  }
+  lipo -verify_arch arm64 "$binary" >/dev/null || {
+    echo "Pinned Codex runtime is not arm64." >&2
+    exit 1
+  }
+  codesign --verify --strict --verbose=2 "$binary" >/dev/null 2>&1 || {
+    echo "Pinned Codex runtime signature verification failed." >&2
+    exit 1
+  }
+  signature_details="$(codesign -dv --verbose=4 "$binary" 2>&1)"
+  [[ "$signature_details" == *"Authority=Developer ID Application: OpenAI OpCo, LLC (2DC432GLL2)"* && "$signature_details" == *"TeamIdentifier=2DC432GLL2"* ]] || {
+    echo "Pinned Codex runtime is not signed by the expected OpenAI Developer ID." >&2
+    exit 1
+  }
+  mkdir -p "$CODEX_RUNTIME_TEMP_DIR/home" "$CODEX_RUNTIME_TEMP_DIR/codex-home"
+  chmod 700 "$CODEX_RUNTIME_TEMP_DIR/home" "$CODEX_RUNTIME_TEMP_DIR/codex-home"
+  version_output="$(env -i PATH=/usr/bin:/bin HOME="$CODEX_RUNTIME_TEMP_DIR/home" CODEX_HOME="$CODEX_RUNTIME_TEMP_DIR/codex-home" "$binary" --version 2>/dev/null)"
+  [[ "$version_output" == "codex-cli $CODEX_VERSION" ]] || {
+    echo "Pinned Codex runtime version mismatch." >&2
+    exit 1
+  }
+  actual_sha="$(sha256_file "$binary")"
+  [[ "$actual_sha" =~ ^[a-f0-9]{64}$ ]] || {
+    echo "Pinned Codex runtime binary SHA-256 is invalid." >&2
+    exit 1
+  }
+  CODEX_RUNTIME_BINARY_SHA256="$actual_sha"
+}
+
+prepare_codex_runtime_input() {
+  local archive_path archive_listing verbose_listing archive_sha
+  CODEX_RUNTIME_TEMP_DIR="$(mktemp -d /private/tmp/planloop-codex-runtime.XXXXXX)"
+  chmod 700 "$CODEX_RUNTIME_TEMP_DIR"
+
+  if [[ -n "$CODEX_RUNTIME_ARCHIVE_INPUT" ]]; then
+    [[ "$CODEX_RUNTIME_ARCHIVE_INPUT" == /private/tmp/* && -f "$CODEX_RUNTIME_ARCHIVE_INPUT" && ! -L "$CODEX_RUNTIME_ARCHIVE_INPUT" ]] || {
+      echo "PLANLOOP_CODEX_RUNTIME_ARCHIVE must be a regular file under /private/tmp." >&2
+      exit 1
+    }
+    CODEX_RUNTIME_ARCHIVE_PATH="$(realpath "$CODEX_RUNTIME_ARCHIVE_INPUT")"
+    [[ "$CODEX_RUNTIME_ARCHIVE_PATH" == /private/tmp/* ]] || {
+      echo "PLANLOOP_CODEX_RUNTIME_ARCHIVE resolves outside /private/tmp." >&2
+      exit 1
+    }
+  else
+    CODEX_RUNTIME_ARCHIVE_PATH="$CODEX_RUNTIME_TEMP_DIR/$CODEX_ARCHIVE_NAME"
+    curl --fail --location --proto '=https' --tlsv1.2 --retry 2 --connect-timeout 20 --max-time 600 \
+      "$CODEX_ARCHIVE_URL" --output "$CODEX_RUNTIME_ARCHIVE_PATH"
+  fi
+
+  archive_sha="$(sha256_file "$CODEX_RUNTIME_ARCHIVE_PATH")"
+  [[ "$archive_sha" == "$CODEX_ARCHIVE_SHA256" ]] || {
+    echo "Pinned Codex release archive SHA-256 mismatch." >&2
+    exit 1
+  }
+  archive_listing="$(tar -tzf "$CODEX_RUNTIME_ARCHIVE_PATH")"
+  verbose_listing="$(tar -tvzf "$CODEX_RUNTIME_ARCHIVE_PATH")"
+  [[ "$archive_listing" == "$CODEX_ARCHIVE_MEMBER" && "$verbose_listing" == -* && "$verbose_listing" != *$'\n'* ]] || {
+    echo "Pinned Codex release archive has an unexpected payload." >&2
+    exit 1
+  }
+
+  CODEX_RUNTIME_BIN="$CODEX_RUNTIME_TEMP_DIR/$CODEX_ARCHIVE_MEMBER"
+  tar -xOzf "$CODEX_RUNTIME_ARCHIVE_PATH" "$CODEX_ARCHIVE_MEMBER" > "$CODEX_RUNTIME_BIN"
+  chmod 755 "$CODEX_RUNTIME_BIN"
+  verify_codex_runtime_binary "$CODEX_RUNTIME_BIN"
+}
+
 run_npm() {
   local node_bin_dir
   node_bin_dir="$(cd "$(dirname "$NODE_RUNTIME_BIN")" && pwd)"
   env PATH="$node_bin_dir:${PATH:-/usr/bin:/bin}" "$node_bin_dir/npm" "$@"
 }
 
-snapshot_content_digest() {
+runtime_source_content_digest() {
   local source="$1"
-  # This identity is the Desktop MCP runtime build-input closure. Broader
-  # Cloud/authority evidence snapshots are a separate provenance concept.
+  shift
   local closure_path
-  local closure_paths=(
-    components/planloop-mcp
-    packages/planloop-review-skills
-    packages/shared-contracts
-  )
+  local closure_paths=("$@")
+  [[ ${#closure_paths[@]} -gt 0 ]] || {
+    echo "Runtime source closure paths are empty." >&2
+    return 1
+  }
   [[ -d "$source" ]] || {
     echo "Snapshot source directory is missing: $source" >&2
     return 1
@@ -265,9 +370,9 @@ snapshot_content_digest() {
       git ls-files --others --exclude-standard -z -- "${closure_paths[@]}"
     } | LC_ALL=C sort -zu | while IFS= read -r -d '' path; do
       case "$path" in
-        */node_modules/*|components/planloop-mcp/dist/*|packages/planloop-review-skills/dist/*|packages/shared-contracts/dist/*|*/.mcp-runtime/*|*/.codebase-memory/*|*/mcp-roots.conf|*/cloudflared/config.yml|*/cloudflared/tunnel-token.txt|*.log|*.pid|*/.DS_Store|*.zip)
-          continue
-          ;;
+        */node_modules/*|*/dist/*|*/.mcp-runtime/*|*/.codebase-memory/*|*/mcp-roots.conf|*/cloudflared/config.yml|*/cloudflared/tunnel-token.txt|*.log|*.pid|*/.DS_Store|*.zip)
+      continue
+      ;;
       esac
       [[ -f "$path" ]] || {
         echo "Runtime closure source file is missing: $path" >&2
@@ -280,12 +385,65 @@ snapshot_content_digest() {
   ) | shasum -a 256 | awk '{print $1}'
 }
 
+snapshot_content_digest() {
+  # This identity covers the MCP runtime and its shared/review build inputs.
+  runtime_source_content_digest "$1" \
+    components/planloop-mcp \
+    packages/planloop-review-skills \
+    packages/shared-contracts
+}
+
+companion_source_digest() {
+  runtime_source_content_digest "$1" runtimes/codex-companion
+}
+
+assert_runtime_source_snapshot_has_no_symlinks() {
+  local source="$1" symlink
+  symlink="$(find \
+    "$source/components/planloop-mcp" \
+    "$source/packages/planloop-review-skills" \
+    "$source/packages/shared-contracts" \
+    "$source/runtimes/codex-companion" \
+    -type d \( -name node_modules -o -name dist -o -name .mcp-runtime -o -name .codebase-memory \) -prune \
+    -o -type l -print -quit)"
+  [[ -z "$symlink" ]] || {
+    echo "Content-addressed runtime source contains a symlink: $symlink" >&2
+    return 1
+  }
+}
+
+assert_runtime_source_snapshot_has_no_generated_outputs() {
+  local source="$1" generated_path
+  local generated_paths=(
+    components/planloop-mcp/node_modules
+    components/planloop-mcp/dist
+    packages/planloop-review-skills/node_modules
+    packages/planloop-review-skills/dist
+    packages/shared-contracts/node_modules
+    packages/shared-contracts/dist
+    packages/shared-contracts/shared-contracts
+    runtimes/codex-companion/node_modules
+    runtimes/codex-companion/dist
+  )
+  for generated_path in "${generated_paths[@]}"; do
+    if [[ -e "$source/$generated_path" || -L "$source/$generated_path" ]]; then
+      echo "Content-addressed runtime source already contains a generated build output: $generated_path" >&2
+      return 1
+    fi
+  done
+}
+
 assert_mcp_snapshot_unchanged() {
   [[ "$MCP_SOURCE_SNAPSHOT_ACTIVE" == "true" ]] || return 0
-  local after
+  local after companion_after
   after="$(snapshot_content_digest "$MCP_SOURCE_REPO")"
   [[ "$after" == "$MCP_SOURCE_SNAPSHOT_DIGEST_BEFORE" ]] || {
     echo "Content-addressed MCP snapshot changed during packaging." >&2
+    exit 1
+  }
+  companion_after="$(companion_source_digest "$MCP_SOURCE_REPO")"
+  [[ "$companion_after" == "$COMPANION_SOURCE_SNAPSHOT_DIGEST_BEFORE" ]] || {
+    echo "Content-addressed Companion snapshot changed during packaging." >&2
     exit 1
   }
 }
@@ -315,10 +473,12 @@ resolve_mcp_source_repo() {
       echo "Content-addressed MCP snapshot is missing packages/shared-contracts." >&2
       exit 1
     }
-    [[ -z "$(find "$snapshot_resolved" -path '*/node_modules' -prune -o -type l -print -quit)" ]] || {
-      echo "Content-addressed MCP snapshot contains symlinks." >&2
+    [[ -d "$snapshot_resolved/runtimes/codex-companion" ]] || {
+      echo "Content-addressed runtime snapshot is missing runtimes/codex-companion." >&2
       exit 1
     }
+    assert_runtime_source_snapshot_has_no_generated_outputs "$snapshot_resolved" || exit 1
+    assert_runtime_source_snapshot_has_no_symlinks "$snapshot_resolved" || exit 1
     MCP_SOURCE_REPO="$snapshot_resolved"
     MCP_SOURCE_OVERRIDE_ACTIVE="false"
     MCP_SOURCE_SNAPSHOT_ACTIVE="true"
@@ -380,6 +540,7 @@ verify_runtime_inputs() {
   [[ -x "$NODE_RUNTIME_BIN" ]] || { echo "Missing Node runtime input. Set PLANLOOP_NODE_RUNTIME." >&2; exit 1; }
   [[ -x "$CLOUDFLARED_BIN" ]] || { echo "Missing cloudflared input. Set PLANLOOP_CLOUDFLARED_BIN." >&2; exit 1; }
   [[ -x "$RIPGREP_BIN" ]] || { echo "Missing ripgrep input. Set PLANLOOP_RIPGREP_BIN." >&2; exit 1; }
+  prepare_codex_runtime_input
 
   local expected_node_version expected_node_arch expected_node_sha
   local expected_cloudflared_version expected_cloudflared_arch expected_cloudflared_sha
@@ -437,9 +598,17 @@ verify_runtime_inputs() {
       echo "Content-addressed MCP snapshot digest mismatch." >&2
       exit 1
     }
+    COMPANION_SOURCE_SNAPSHOT_DIGEST_BEFORE="$(companion_source_digest "$MCP_SOURCE_REPO")"
+    COMPANION_SOURCE_SNAPSHOT_DIGEST="$COMPANION_SOURCE_SNAPSHOT_DIGEST_BEFORE"
+    [[ "$COMPANION_SOURCE_SNAPSHOT_DIGEST_BEFORE" == "$(manifest_value '.companion.source_snapshot_digest')" ]] || {
+      echo "Content-addressed Companion snapshot digest mismatch." >&2
+      exit 1
+    }
   else
     actual_repo_head="$(git -C "$MCP_SOURCE_REPO" rev-parse HEAD)"
     [[ "$actual_repo_head" == "$expected_repo_head" ]] || { echo "MCP source repository HEAD mismatch." >&2; exit 1; }
+    COMPANION_SOURCE_SNAPSHOT_DIGEST_BEFORE=""
+    COMPANION_SOURCE_SNAPSHOT_DIGEST=""
   fi
 
   MCP_SOURCE_HEAD_CONTEXT="$expected_repo_head"
@@ -695,6 +864,7 @@ prepare_companion_runtime() {
     echo "PlanLoop Companion provenance digest is invalid." >&2
     exit 1
   }
+  assert_mcp_snapshot_unchanged
 }
 
 write_staged_mcp_manifest() {
@@ -717,12 +887,13 @@ write_staged_mcp_manifest() {
       --arg module_graph_digest "$MCP_RUNTIME_MODULE_GRAPH_DIGEST" \
       --arg companion_commit "$COMPANION_SOURCE_COMMIT" \
       --arg companion_tree "$COMPANION_SOURCE_TREE" \
+      --arg companion_snapshot "$COMPANION_SOURCE_SNAPSHOT_DIGEST" \
       --arg companion_lock "$COMPANION_PACKAGE_LOCK_SHA256" \
       --arg companion_entrypoint "$COMPANION_ENTRYPOINT" \
       --arg companion_artifact "$COMPANION_ARTIFACT_SHA256" \
       --arg artifact "$artifact_sha" \
       --arg lock "$lock_sha" \
-      '.planloop_mcp.source_head_context = $head | .planloop_mcp.source_commit = $commit | .planloop_mcp.source_tree = $tree | .planloop_mcp.source_snapshot_digest = $snapshot | .planloop_mcp.package_lock_sha256 = $lock | .planloop_mcp.artifact_sha256 = $artifact | .planloop_mcp.runtime_module_graph_digest = $module_graph_digest | .companion = {source_commit: $companion_commit, source_tree: $companion_tree, package_lock_sha256: $companion_lock, closure_paths: ["runtimes/codex-companion"], entrypoint: ("codex-companion/" + $companion_entrypoint), artifact_sha256: $companion_artifact} | .shared_contracts.source_commit = $shared_commit | .shared_contracts.source_tree = $shared_tree | .shared_contracts.package_lock_sha256 = $shared_lock | .review_skills.source_commit = $review_commit | .review_skills.source_tree = $review_tree' \
+      '.planloop_mcp.source_head_context = $head | .planloop_mcp.source_commit = $commit | .planloop_mcp.source_tree = $tree | .planloop_mcp.source_snapshot_digest = $snapshot | .planloop_mcp.package_lock_sha256 = $lock | .planloop_mcp.artifact_sha256 = $artifact | .planloop_mcp.runtime_module_graph_digest = $module_graph_digest | .companion = {source_identity_type: "CONTENT_ADDRESSED_SOURCE_SNAPSHOT", source_head_context: $head, source_commit: $companion_commit, source_tree: $companion_tree, source_snapshot_digest: $companion_snapshot, package_lock_sha256: $companion_lock, closure_paths: ["runtimes/codex-companion"], entrypoint: ("codex-companion/" + $companion_entrypoint), artifact_sha256: $companion_artifact} | .shared_contracts.source_commit = $shared_commit | .shared_contracts.source_tree = $shared_tree | .shared_contracts.package_lock_sha256 = $shared_lock | .review_skills.source_commit = $review_commit | .review_skills.source_tree = $review_tree' \
       "$destination" > "$temporary"
   else
     jq \
@@ -742,9 +913,28 @@ write_staged_mcp_manifest() {
       --arg companion_artifact "$COMPANION_ARTIFACT_SHA256" \
       --arg artifact "$artifact_sha" \
       --arg lock "$lock_sha" \
-      'del(.planloop_mcp.source_snapshot_digest) | .planloop_mcp.source_identity_type = "GIT_EXACT_HEAD" | .planloop_mcp.source_head_context = $head | .planloop_mcp.source_commit = $commit | .planloop_mcp.source_tree = $tree | .planloop_mcp.package_lock_sha256 = $lock | .planloop_mcp.artifact_sha256 = $artifact | .planloop_mcp.runtime_module_graph_digest = $module_graph_digest | .companion = {source_commit: $companion_commit, source_tree: $companion_tree, package_lock_sha256: $companion_lock, closure_paths: ["runtimes/codex-companion"], entrypoint: ("codex-companion/" + $companion_entrypoint), artifact_sha256: $companion_artifact} | .shared_contracts.source_commit = $shared_commit | .shared_contracts.source_tree = $shared_tree | .shared_contracts.package_lock_sha256 = $shared_lock | .review_skills.source_commit = $review_commit | .review_skills.source_tree = $review_tree' \
+      'del(.planloop_mcp.source_snapshot_digest) | .planloop_mcp.source_identity_type = "GIT_EXACT_HEAD" | .planloop_mcp.source_head_context = $head | .planloop_mcp.source_commit = $commit | .planloop_mcp.source_tree = $tree | .planloop_mcp.package_lock_sha256 = $lock | .planloop_mcp.artifact_sha256 = $artifact | .planloop_mcp.runtime_module_graph_digest = $module_graph_digest | .companion = {source_identity_type: "GIT_EXACT_HEAD", source_head_context: $head, source_commit: $companion_commit, source_tree: $companion_tree, package_lock_sha256: $companion_lock, closure_paths: ["runtimes/codex-companion"], entrypoint: ("codex-companion/" + $companion_entrypoint), artifact_sha256: $companion_artifact} | .shared_contracts.source_commit = $shared_commit | .shared_contracts.source_tree = $shared_tree | .shared_contracts.package_lock_sha256 = $shared_lock | .review_skills.source_commit = $review_commit | .review_skills.source_tree = $review_tree' \
       "$destination" > "$temporary"
   fi
+  mv "$temporary" "$destination"
+}
+
+write_staged_codex_runtime_manifest() {
+  local destination="$APP_RESOURCES/runtime-manifest.json"
+  local temporary="$destination.tmp"
+  local staged_sha
+  staged_sha="$(sha256_file "$APP_RESOURCES/$CODEX_RUNTIME_RELATIVE_PATH")"
+  [[ "$staged_sha" == "$CODEX_RUNTIME_BINARY_SHA256" ]] || {
+    echo "Staged Codex bytes differ from the verified release executable." >&2
+    exit 1
+  }
+  jq \
+    --arg version "$CODEX_VERSION" \
+    --arg source "$CODEX_ARCHIVE_URL" \
+    --arg relative_path "$CODEX_RUNTIME_RELATIVE_PATH" \
+    --arg artifact "$staged_sha" \
+    '.codex_runtime = {status: "INCLUDED", relative_path: $relative_path, version: $version, source_release_url: $source, artifact_sha256: $artifact}' \
+    "$destination" > "$temporary"
   mv "$temporary" "$destination"
 }
 
@@ -763,10 +953,11 @@ stage_runtime() {
     "$NODE_RUNTIME_BIN" "$ROOT_DIR/script/generate_mcp_tool_surface.mjs" --source "$MCP_BUILD_SOURCE_DIR" --output "$MCP_TOOL_SURFACE_OUTPUT"
   rm -rf "$APP_RESOURCES"
   rm -rf "$APP_LIB"
-  mkdir -p "$APP_RESOURCES/planloop-mcp" "$APP_RESOURCES/codex-companion" "$APP_LIB"
+  mkdir -p "$APP_RESOURCES/planloop-mcp" "$APP_RESOURCES/codex-companion" "$APP_RESOURCES/codex/bin" "$APP_LIB"
   cp "$NODE_RUNTIME_BIN" "$APP_RESOURCES/node"
   cp "$CLOUDFLARED_BIN" "$APP_RESOURCES/cloudflared"
   cp "$RIPGREP_BIN" "$APP_RESOURCES/rg"
+  cp "$CODEX_RUNTIME_BIN" "$APP_RESOURCES/$CODEX_RUNTIME_RELATIVE_PATH"
   chmod +x "$APP_RESOURCES/node" "$APP_RESOURCES/cloudflared" "$APP_RESOURCES/rg"
   bundle_node_dependencies
   relocate_staged_node_dependencies
@@ -784,6 +975,7 @@ stage_runtime() {
   assert_no_broken_bundle_symlinks
   cp "$MCP_MANIFEST" "$APP_RESOURCES/runtime-manifest.json"
   write_staged_mcp_manifest
+  write_staged_codex_runtime_manifest
   [[ "$(jq -er '.shared_contracts.source_commit' "$APP_RESOURCES/runtime-manifest.json")" == "$MCP_SHARED_SOURCE_COMMIT" ]] || {
     echo "Staged Shared Contracts source commit mismatch." >&2
     exit 1
@@ -814,6 +1006,10 @@ stage_runtime() {
   }
   [[ "$(jq -er '.companion.artifact_sha256' "$APP_RESOURCES/runtime-manifest.json")" == "$COMPANION_ARTIFACT_SHA256" ]] || {
     echo "Staged Companion artifact SHA-256 mismatch." >&2
+    exit 1
+  }
+  [[ "$(jq -er '.companion.source_snapshot_digest // empty' "$APP_RESOURCES/runtime-manifest.json")" == "$COMPANION_SOURCE_SNAPSHOT_DIGEST" ]] || {
+    echo "Staged Companion source snapshot digest mismatch." >&2
     exit 1
   }
 }
@@ -1068,13 +1264,22 @@ sign_local_bundle() {
     [[ -f "$library" ]] || continue
     codesign --force --sign - --timestamp=none "$library" >/dev/null
   done
-  local node_sha cloudflared_sha artifact_sha companion_artifact_sha
+  local node_sha cloudflared_sha artifact_sha companion_artifact_sha codex_artifact_sha
   node_sha="$(sha256_file "$APP_RESOURCES/node")"
   cloudflared_sha="$(sha256_file "$APP_RESOURCES/cloudflared")"
   artifact_sha="$(sha256_file "$APP_RESOURCES/planloop-mcp/dist/index.js")"
   companion_artifact_sha="$(sha256_file "$APP_RESOURCES/codex-companion/$COMPANION_ENTRYPOINT")"
+  codex_artifact_sha="$(sha256_file "$APP_RESOURCES/$CODEX_RUNTIME_RELATIVE_PATH")"
   local ripgrep_sha
   ripgrep_sha="$(sha256_file "$APP_RESOURCES/rg")"
+  [[ "$codex_artifact_sha" == "$CODEX_RUNTIME_BINARY_SHA256" ]] || {
+    echo "Codex executable changed before app signing." >&2
+    exit 1
+  }
+  [[ "$(jq -er '.codex_runtime.artifact_sha256' "$APP_RESOURCES/runtime-manifest.json")" == "$codex_artifact_sha" ]] || {
+    echo "Codex runtime manifest does not describe the staged executable bytes." >&2
+    exit 1
+  }
   jq \
     --arg node "$node_sha" \
     --arg cloudflared "$cloudflared_sha" \
@@ -1084,7 +1289,22 @@ sign_local_bundle() {
     '.packaged_sha256 = {node: $node, cloudflared: $cloudflared, ripgrep: $ripgrep, planloop_mcp_artifact: $artifact, companion_artifact: $companion_artifact}' \
     "$APP_RESOURCES/runtime-manifest.json" > "$APP_RESOURCES/runtime-manifest.json.tmp"
   mv "$APP_RESOURCES/runtime-manifest.json.tmp" "$APP_RESOURCES/runtime-manifest.json"
-  codesign --force --deep --sign - --timestamp=none "$APP_BUNDLE" >/dev/null
+  # Nested executables are signed before the app. Do not use --deep here:
+  # re-signing upstream Codex would change its bytes and discard OpenAI's signature.
+  codesign --force --sign - --timestamp=none "$APP_BUNDLE" >/dev/null
+  codesign --verify --strict --verbose=2 "$APP_BUNDLE" >/dev/null 2>&1 || {
+    echo "Packaged Desktop app signature verification failed." >&2
+    exit 1
+  }
+  codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE" >/dev/null 2>&1 || {
+    echo "Packaged Desktop nested signature verification failed." >&2
+    exit 1
+  }
+  verify_codex_runtime_binary "$APP_RESOURCES/$CODEX_RUNTIME_RELATIVE_PATH"
+  [[ "$CODEX_RUNTIME_BINARY_SHA256" == "$(jq -er '.codex_runtime.artifact_sha256' "$APP_RESOURCES/runtime-manifest.json")" ]] || {
+    echo "Final Codex executable bytes differ from the runtime manifest after app signing." >&2
+    exit 1
+  }
 }
 
 build_bundle() {

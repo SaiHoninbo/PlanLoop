@@ -30,6 +30,7 @@ import type {
   ExecutionRequestAdmission,
   InterruptAdmissionRequest,
   ReplacementAdmissionRequest,
+  TerminalReleaseProof,
   TurnAdmissionRequest,
 } from "./admission.js";
 import type { CodexExecutionBinding } from "./executionBinding.js";
@@ -466,7 +467,7 @@ export class PlanLoopGovernanceBinding implements CodexExecutionAdmission {
     await this.delegate.admitReplacement(request);
   }
 
-  async releaseAfterTerminal(binding: CodexExecutionBinding, proof: { threadId: string; turnId: string; status: string }): Promise<void> {
+  async releaseAfterTerminal(binding: CodexExecutionBinding, proof: TerminalReleaseProof): Promise<void> {
     await this.require(binding, "RELEASE", null, undefined);
     await this.delegate.releaseAfterTerminal?.(binding, proof);
   }

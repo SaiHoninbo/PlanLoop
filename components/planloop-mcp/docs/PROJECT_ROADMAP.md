@@ -2104,3 +2104,31 @@ authenticated Cloud/runtime callback producers. The capability.hello and
 owner.binding bootstrap remains construction-only, so Lane A P0 is still
 `OPEN`; runtime readiness, execution authority, and live product closure
 remain unproven.
+
+### Post-commit workspace-owner readback
+
+This addendum records the fresh local Git state after the workspace-owner
+commit. It supersedes the pre-commit counts above without rewriting that
+historical implementation snapshot.
+
+```yaml
+readback_after_workspace_owner_commit:
+  branch: main
+  head: e5d7089b65dd66f339e0696a4687ebec8f47e687
+  origin_main_local_tracking_ref: 90cfd677300f91fbbfb3841cbfffc6c597e5af0a
+  ahead_by: 4
+  behind_by: 0
+  live_remote_revalidated: false
+  staged_paths: 0
+  unstaged_modified_paths: 21
+  untracked_paths: 1
+  existing_donor_paths_preserved: 22
+  workspace_owner_slice_commit: CREATED_NOT_PUSHED
+  workspace_owner_slice_runtime_proven: false
+  p0: OPEN
+  live_product_closure: NOT_PROVEN
+```
+
+The `PASS_2` and `PASS_6` targeted test results recorded above are prior local
+execution evidence. They were not rerun during this readback. The existing
+dirty donor paths remain separate from the committed workspace-owner slice.

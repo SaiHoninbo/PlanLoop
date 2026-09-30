@@ -15,6 +15,14 @@ import {
   type OwnerCapabilityRequest,
   type OwnerCapabilityResponse,
   type OwnerCapabilityRejectionCode,
+  type ExecutionOwnerV2Rejection,
+  computePayloadDigest,
+  computeWriterLeaseDigest,
+  parseExecutionAdmissionBinding,
+  parseExecutionOwnerV2Response,
+  type ExecutionAdmissionBinding,
+  type ExecutionOwnerV2Request,
+  type ExecutionOwnerV2Response,
 } from "@planloop/shared-contracts";
 import type {
   AuthenticatedCloudMaterialAuthorizationContext,
@@ -28,7 +36,11 @@ export const OWNER_CAPABILITY_SOCKET_DEFAULT_TIMEOUT_MS = 10_000;
 const MAX_REQUEST_TIMEOUT_MS = 30_000;
 const MAX_UNIX_SOCKET_PATH_BYTES = 103;
 
-export type OwnerCapabilitySocketClientErrorCode = OwnerCapabilityRejectionCode
+export type OwnerCapabilitySocketClientErrorCode = OwnerCapabilityRejectionCode | ExecutionOwnerV2Rejection
+  | "ADMISSION_MISMATCH"
+  | "AUTHORITY_STALE"
+  | "LEASE_NOT_ACTIVE"
+  | "RELEASE_REJECTED"
   | "TRANSPORT_UNAVAILABLE"
   | "REQUEST_TIMEOUT"
   | "INVALID_RESPONSE"
@@ -252,7 +264,7 @@ export class OwnerCapabilitySocketClient implements AuthenticatedCloudMaterialAu
       throw new OwnerCapabilitySocketClientError("INVALID_REQUEST");
     }
 
-    const response = await this.exchangeFrame(frame);
+    const response = await this.exchangeFrame(frame, parseOwnerCapabilityResponse);
     const isUncorrelatedTransportRejection = response.result === "REJECTED"
       && response.requestId === OWNER_CAPABILITY_FALLBACK_REQUEST_ID
       && response.operation === OWNER_CAPABILITY_FALLBACK_OPERATION;
@@ -266,7 +278,18 @@ export class OwnerCapabilitySocketClient implements AuthenticatedCloudMaterialAu
     return response;
   }
 
-  private exchangeFrame(frame: Buffer): Promise<OwnerCapabilityResponse> {
+  /** Shared bounded newline framing for the V1 material protocol and the
+   * separate V2 execution-owner callback protocol. The supplied parser owns
+   * protocol semantics; this helper owns only socket lifecycle and framing. */
+  exchangeProtocolRequest<T>(request: unknown, parseResponse: (value: unknown) => T): Promise<T> {
+    const frame = Buffer.from(`${JSON.stringify(request)}\n`, "utf8");
+    if (frame.byteLength - 1 >= OWNER_CAPABILITY_SOCKET_MAX_FRAME_BYTES) {
+      return Promise.reject(new OwnerCapabilitySocketClientError("INVALID_REQUEST"));
+    }
+    return this.exchangeFrame(frame, parseResponse);
+  }
+
+  private exchangeFrame<T>(frame: Buffer, parseResponse: (value: unknown) => T): Promise<T> {
     return new Promise((resolve, reject) => {
       const socket: Socket = connect(this.socketPath);
       let settled = false;
@@ -305,7 +328,7 @@ export class OwnerCapabilitySocketClient implements AuthenticatedCloudMaterialAu
 
         try {
           const decoded: unknown = JSON.parse(responseBytes.subarray(0, newline).toString("utf8"));
-          const response = parseOwnerCapabilityResponse(decoded);
+          const response = parseResponse(decoded);
           settled = true;
           socket.destroy();
           resolve(response);
@@ -318,5 +341,143 @@ export class OwnerCapabilitySocketClient implements AuthenticatedCloudMaterialAu
         }
       });
     });
+  }
+}
+
+export interface ExecutionOwnerV2SocketClientOptions {
+  readonly framing: OwnerCapabilitySocketClient;
+  readonly ownerBinding: CompanionOwnerBinding;
+  readonly executionAdmissionBinding: ExecutionAdmissionBinding;
+  readonly now?: () => number;
+  readonly requestTimeoutMs?: number;
+}
+
+/**
+ * V2 runtime-owner operations share the same secure socket framing as the
+ * material-only V1 client, but retain their own exact wire contract. All
+ * identity and proof material here is secret-free; HTTP credentials never
+ * enter the Companion.
+ */
+export class ExecutionOwnerV2SocketClient {
+  private readonly ownerBinding: CompanionOwnerBinding;
+  private readonly admission: ExecutionAdmissionBinding;
+  private readonly now: () => number;
+  private readonly timeoutMs: number;
+  private planVersionId: string | null = null;
+
+  constructor(private readonly options: ExecutionOwnerV2SocketClientOptions) {
+    this.now = options.now ?? Date.now;
+    this.timeoutMs = options.requestTimeoutMs ?? OWNER_CAPABILITY_SOCKET_DEFAULT_TIMEOUT_MS;
+    if (!Number.isSafeInteger(this.timeoutMs) || this.timeoutMs < 100 || this.timeoutMs > MAX_REQUEST_TIMEOUT_MS) {
+      throw new OwnerCapabilitySocketClientError("LOCAL_CONFIGURATION_INVALID");
+    }
+    try {
+      this.ownerBinding = parseCompanionOwnerBinding(options.ownerBinding, this.now());
+      this.admission = parseExecutionAdmissionBinding(options.executionAdmissionBinding, this.now());
+    } catch {
+      throw new OwnerCapabilitySocketClientError("BINDING_MISMATCH");
+    }
+    const a = this.admission;
+    const o = this.ownerBinding;
+    if (a.ownerBindingId !== o.bindingId || a.workspaceId !== o.workspaceId || a.sessionId !== o.sessionId
+      || a.organizationId !== o.organizationId || a.deviceId !== o.deviceId
+      || a.repositoryId !== o.repositoryId || a.goalId !== o.goalId || a.goalVersionId !== o.goalVersionId
+      || a.repositoryBindingId !== o.goalRepoBindingId || a.authorityRevision !== o.authorityRevision
+      || a.writerLease.leaseId !== o.writerLeaseId
+      || a.writerLease.epoch !== o.writerEpoch
+      || a.writerLease.fencingToken !== o.writerFencingToken
+      || a.writerLease.expectedHead.toLowerCase() !== o.expectedHead.toLowerCase()) {
+      throw new OwnerCapabilitySocketClientError("BINDING_MISMATCH");
+    }
+  }
+
+  async readRuntimeContext(input: { readonly planVersionId: string; readonly requestedPaths: readonly string[] }): Promise<Record<string, unknown>> {
+    if (typeof input.planVersionId !== "string" || input.planVersionId.length === 0) throw new OwnerCapabilitySocketClientError("BINDING_MISMATCH");
+    const request = this.request("execution.runtime-context.read", input.planVersionId, { requestedPaths: [...input.requestedPaths] });
+    const response = await this.exchange(request);
+    if (response.result !== "OK" || response.operation !== request.operation) throw new OwnerCapabilitySocketClientError("INVALID_RESPONSE");
+    return response.payload;
+  }
+
+  async readAuthority(): Promise<Record<string, unknown>> {
+    const planVersionId = this.requirePlanVersionId();
+    const request = this.request("execution.authority.read", planVersionId);
+    const response = await this.exchange(request);
+    if (response.result !== "OK" || response.operation !== request.operation) throw new OwnerCapabilitySocketClientError("INVALID_RESPONSE");
+    return response.payload;
+  }
+
+  async releaseAfterTerminal(proof: { readonly threadId: string; readonly turnId: string; readonly status: "completed" | "interrupted" | "failed" | "cancelled"; readonly canonicalHead: string; readonly changedPaths: readonly string[]; readonly testSummary?: string; readonly buildSummary?: string }): Promise<void> {
+    const planVersionId = this.requirePlanVersionId();
+    const testSummary = proof.testSummary ?? null;
+    const buildSummary = proof.buildSummary ?? null;
+    const terminalProof = {
+      threadId: proof.threadId,
+      turnId: proof.turnId,
+      status: proof.status,
+      expectedLeaseDigest: computeWriterLeaseDigest(this.admission.writerLease),
+      terminalProofDigest: computePayloadDigest({ threadId: proof.threadId, turnId: proof.turnId, status: proof.status, testSummary, buildSummary }),
+      canonicalHead: proof.canonicalHead,
+      changedPathsDigest: computePayloadDigest({ changedPaths: [...proof.changedPaths].sort() }),
+      testSummary,
+      buildSummary,
+    };
+    const request = this.request("execution.authority.release", planVersionId, { terminalProof });
+    const response = await this.exchange(request);
+    if (response.result !== "OK" || response.operation !== request.operation) throw new OwnerCapabilitySocketClientError("INVALID_RESPONSE");
+  }
+
+  private requirePlanVersionId(): string {
+    if (!this.planVersionId) throw new OwnerCapabilitySocketClientError("BINDING_MISMATCH");
+    return this.planVersionId;
+  }
+
+  private request(
+    operation: ExecutionOwnerV2Request["operation"],
+    planVersionId: string,
+    operationFields: Record<string, unknown> = {},
+  ): ExecutionOwnerV2Request {
+    const now = this.now();
+    if (!Number.isFinite(now)) throw new OwnerCapabilitySocketClientError("LOCAL_CONFIGURATION_INVALID");
+    const owner = this.ownerBinding;
+    const admission = this.admission;
+    const lease = admission.writerLease;
+    const value = {
+      protocolVersion: 2,
+      requestId: randomUUID(),
+      operation,
+      requestedAt: new Date(now).toISOString(),
+      requestExpiresAt: new Date(now + this.timeoutMs).toISOString(),
+      identity: {
+        bindingId: owner.bindingId,
+        admissionRequestId: admission.requestId,
+        workspaceId: owner.workspaceId,
+        sessionId: owner.sessionId,
+        deviceId: owner.deviceId,
+        repositoryId: owner.repositoryId,
+        goalId: owner.goalId,
+        authorityRevision: owner.authorityRevision,
+        executionRunId: lease.executionRunId,
+        goalVersionId: admission.goalVersionId,
+        planVersionId,
+        repositoryBindingId: admission.repositoryBindingId,
+        leaseId: lease.leaseId,
+        scopeDigest: lease.scopeDigest,
+        expectedHead: lease.expectedHead,
+        epoch: lease.epoch,
+        fencingToken: lease.fencingToken,
+      },
+      ...operationFields,
+    };
+    this.planVersionId = planVersionId;
+    return value as ExecutionOwnerV2Request;
+  }
+
+  private async exchange(request: ExecutionOwnerV2Request): Promise<ExecutionOwnerV2Response> {
+    const response = await this.options.framing.exchangeProtocolRequest(request, value => parseExecutionOwnerV2Response(value, request));
+    if (response.result === "REJECTED") {
+      throw new OwnerCapabilitySocketClientError(response.errorCode as OwnerCapabilitySocketClientErrorCode);
+    }
+    return response;
   }
 }

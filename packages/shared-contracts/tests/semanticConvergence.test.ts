@@ -5,6 +5,7 @@ import {
   evaluateCanonicalAdmission,
   evaluateGoalClosureAdmission,
   evaluateGoalClosure,
+  projectGoalClaimCoverage,
   parseGoalContractPayload,
   parseGoalContractPayloadByVersion,
   parseSemanticEventEnvelope,
@@ -117,6 +118,73 @@ describe("semantic runtime convergence", () => {
     const result = evaluateGoalClosure({ claims: [claim()], evidenceItems: [evidence({ freshnessExpiresAt: "2026-09-24T00:00:00.000Z" })], verifications: [verification()], proofObligations: [], now: "2026-09-25T00:00:00.000Z", authoritySensitiveState: "RECONCILED", freshRealityJoin: "MATCH" });
     expect(result.disposition).toBe("CLOSED_NOT_ACHIEVED");
     expect(result.reasonCodes).toContain("STALE_EVIDENCE");
+  });
+
+  it("projects Goal claim coverage separately from proof-obligation coverage", () => {
+    const input = {
+      claims: [claim()],
+      proofObligations: [{ obligationId: "p1", claimId: "c1", acceptableEvidenceClasses: ["TEST"], freshnessRequirement: "REQUIRED" as const, independenceRequirement: "OPTIONAL" as const, completenessRequirement: "REQUIRED" as const }],
+      verifications: [verification()],
+      evidenceItems: [evidence()],
+      authoritySensitiveState: "RECONCILED" as const,
+      freshRealityJoin: "MATCH" as const,
+      now: "2026-09-25T12:00:00.000Z",
+    };
+    expect(projectGoalClaimCoverage(input)).toMatchObject({
+      coverageNumerator: 1,
+      coverageDenominator: 1,
+      coverageRatio: 1,
+      coverageState: "COMPLETE",
+      requiredObligationCount: 1,
+      satisfiedObligationCount: 1,
+      obligationCoverageRatio: 1,
+      unresolvedObligationIds: [],
+      closureCoverageState: "COMPLETE",
+    });
+
+    const wrongObligationBinding = { ...input, verifications: [verification({ obligationIds: [] })] };
+    expect(evaluateGoalClosure(wrongObligationBinding).unresolvedObligations).toEqual(["p1"]);
+    expect(projectGoalClaimCoverage(wrongObligationBinding)).toMatchObject({
+      coverageNumerator: 1,
+      coverageDenominator: 1,
+      coverageState: "COMPLETE",
+      requiredObligationCount: 1,
+      satisfiedObligationCount: 0,
+      obligationCoverageRatio: 0,
+      unresolvedObligationIds: ["p1"],
+      closureCoverageState: "PARTIAL",
+    });
+  });
+
+  it("does not report complete coverage for an unsupported required claim without obligations", () => {
+    expect(projectGoalClaimCoverage({ claims: [claim()], proofObligations: [], verifications: [], evidenceItems: [] })).toMatchObject({
+      coverageNumerator: 0,
+      coverageDenominator: 1,
+      coverageRatio: 0,
+      coverageState: "PARTIAL",
+      requiredObligationCount: 0,
+      satisfiedObligationCount: 0,
+      obligationCoverageRatio: null,
+      closureCoverageState: "PARTIAL",
+    });
+  });
+
+  it("marks contradicted required claims as conflicted rather than covered", () => {
+    const projected = projectGoalClaimCoverage({
+      claims: [claim()],
+      proofObligations: [],
+      verifications: [verification()],
+      evidenceItems: [evidence()],
+      claimEvidenceEdges: [{ id: "edge-contradiction", goalId: "g1", claimId: "c1", evidenceItemId: "e1", relation: "CONTRADICTS" }],
+    });
+    expect(projected).toMatchObject({
+      coverageNumerator: 0,
+      coverageDenominator: 1,
+      coverageRatio: 0,
+      coverageState: "CONFLICTED",
+      conflictedRequiredClaimIds: ["c1"],
+      closureCoverageState: "CONFLICTED",
+    });
   });
 
   it("separates requiredness from criticality", () => {

@@ -36,6 +36,54 @@ export interface TurnTerminalProof {
   threadId: string;
   turnId: string;
   status: TurnTerminalStatus;
+  /** Bounded counts from completed commandExecution items only; no output is retained. */
+  testSummary?: string;
+  buildSummary?: string;
+  /** Present only after the managed lifecycle's post-run WriterLease check. */
+  terminalEvidence?: {
+    canonicalHead: string;
+    changedPaths: readonly string[];
+  };
+}
+
+interface CommandSummaryCounts {
+  total: number;
+  succeeded: number;
+  failed: number;
+  unknown: number;
+  truncated: boolean;
+}
+
+interface TurnVerificationSummaryCounts {
+  test: CommandSummaryCounts;
+  build: CommandSummaryCounts;
+}
+
+const MAX_VERIFICATION_COMMANDS_PER_TURN = 64;
+
+function emptyCommandSummaryCounts(): CommandSummaryCounts {
+  return { total: 0, succeeded: 0, failed: 0, unknown: 0, truncated: false };
+}
+
+function verificationCategories(itemValue: unknown): Array<"test" | "build"> {
+  if (!itemValue || typeof itemValue !== "object" || Array.isArray(itemValue)) return [];
+  const item = itemValue as Record<string, unknown>;
+  if (item.type !== "commandExecution") return [];
+  const command = Array.isArray(item.command)
+    ? item.command.filter((part): part is string => typeof part === "string").join(" ")
+    : typeof item.command === "string" ? item.command : "";
+  if (!command || command.length > 8_192) return [];
+  const normalized = command.toLowerCase();
+  const categories: Array<"test" | "build"> = [];
+  if (/(?:^|[\s;&|])(?:swift\s+test|cargo\s+test|go\s+test|pytest|vitest|jest|mocha|playwright\s+test|xcodebuild\b[^\n]*\btest\b|(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test(?::[\w-]+)?|make\s+(?:[^\n]*\s)?test)(?:\s|$|[;&|])/u.test(normalized)) categories.push("test");
+  if (/(?:^|[\s;&|])(?:swift\s+build|cargo\s+build|go\s+build|tsc|vite\s+build|next\s+build|cmake\s+--build|xcodebuild\b[^\n]*\bbuild\b|(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?build|make\s+(?:[^\n]*\s)?build)(?:\s|$|[;&|])/u.test(normalized)) categories.push("build");
+  return categories;
+}
+
+function formatCommandSummary(kind: "test" | "build", counts: CommandSummaryCounts): string | undefined {
+  if (counts.total === 0) return undefined;
+  const observed = counts.truncated ? `at least ${counts.total}` : `${counts.total}`;
+  return `Observed ${observed} ${kind} command completion(s): ${counts.succeeded} exit 0, ${counts.failed} non-zero or failed, ${counts.unknown} without an exit code.`;
 }
 
 export interface ReplacementProofInput {
@@ -83,6 +131,8 @@ export class CodexExecutionHost {
   private terminalBinding?: CodexExecutionBinding;
   private interruptIssued = false;
   private readonly earlyTerminalProofs = new Map<string, TurnTerminalProof>();
+  private readonly verificationByTurnId = new Map<string, TurnVerificationSummaryCounts>();
+  private startingTurn = false;
   private readonly removeNotification: () => void;
   private readonly removeExit: () => void;
 
@@ -123,7 +173,14 @@ export class CodexExecutionHost {
     if (!this.binding.threadId) throw new Error("TURN_START_DENIED: thread has not been admitted.");
     const admission: TurnAdmissionRequest = { binding: this.binding, repository: this.options.repository, lease: this.options.lease };
     await this.options.admission.admitTurnStart(admission);
-    const result = await this.options.transport.request("turn/start", { threadId: this.binding.threadId, input });
+    this.verificationByTurnId.clear();
+    this.startingTurn = true;
+    let result: JsonRpcMessage;
+    try {
+      result = await this.options.transport.request("turn/start", { threadId: this.binding.threadId, input });
+    } finally {
+      this.startingTurn = false;
+    }
     this.binding = bindTurn(this.binding, nestedTurnId(result));
     this.state = "RUNNING";
     this.interruptIssued = false;
@@ -195,13 +252,44 @@ export class CodexExecutionHost {
     if (!params || typeof params !== "object") return;
     const p = params as Record<string, unknown>;
     const threadId = typeof p.threadId === "string" ? p.threadId : undefined;
-    const turn = p.turn;
-    const turnRecord = turn && typeof turn === "object" ? turn as Record<string, unknown> : undefined;
-    const turnId = typeof turnRecord?.id === "string" ? turnRecord.id : undefined;
-    if (!threadId || !turnId) return;
+    if (!threadId) return;
     const expectedThreadId = this.binding.threadId;
     if (!expectedThreadId || threadId !== expectedThreadId) return;
     const activeTurnId = this.binding.activeTurnId;
+    if (message.method === "item/completed") {
+      const turnId = typeof p.turnId === "string" ? p.turnId : undefined;
+      if (!turnId || (activeTurnId ? turnId !== activeTurnId : !this.startingTurn)) return;
+      const categories = verificationCategories(p.item);
+      if (categories.length === 0) return;
+      let counts = this.verificationByTurnId.get(turnId);
+      if (!counts) {
+        if (this.verificationByTurnId.size >= 1) return;
+        counts = { test: emptyCommandSummaryCounts(), build: emptyCommandSummaryCounts() };
+        this.verificationByTurnId.set(turnId, counts);
+      }
+      const item = p.item as Record<string, unknown>;
+      for (const category of categories) {
+        const target = counts[category];
+        if (target.total >= MAX_VERIFICATION_COMMANDS_PER_TURN) {
+          target.truncated = true;
+          continue;
+        }
+        target.total += 1;
+        if (typeof item.exitCode === "number") {
+          if (item.exitCode === 0) target.succeeded += 1;
+          else target.failed += 1;
+        } else if (item.status === "failed" || item.status === "declined") {
+          target.failed += 1;
+        } else {
+          target.unknown += 1;
+        }
+      }
+      return;
+    }
+    const turn = p.turn;
+    const turnRecord = turn && typeof turn === "object" ? turn as Record<string, unknown> : undefined;
+    const turnId = typeof turnRecord?.id === "string" ? turnRecord.id : undefined;
+    if (!turnId) return;
     const proof = terminalFrom(message, threadId, activeTurnId ?? turnId);
     if (!proof) return;
     if (!activeTurnId) {
@@ -213,10 +301,17 @@ export class CodexExecutionHost {
   }
 
   private completeTurn(proof: TurnTerminalProof): void {
+    const summaries = this.verificationByTurnId.get(proof.turnId);
+    const terminalProof: TurnTerminalProof = summaries ? {
+      ...proof,
+      ...(formatCommandSummary("test", summaries.test) ? { testSummary: formatCommandSummary("test", summaries.test) } : {}),
+      ...(formatCommandSummary("build", summaries.build) ? { buildSummary: formatCommandSummary("build", summaries.build) } : {}),
+    } : proof;
+    this.verificationByTurnId.delete(proof.turnId);
     this.terminalBinding = this.binding;
     this.state = "TERMINAL";
     this.binding = clearTurn(this.binding);
-    this.resolveTerminal?.(proof);
+    this.resolveTerminal?.(terminalProof);
     this.resolveTerminal = undefined;
     this.rejectTerminal = undefined;
   }

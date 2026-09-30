@@ -55,6 +55,21 @@ enum GoalVersionStatus {
   ARCHIVED
 }
 
+enum ExecutionScopeApprovalStatus {
+  ACTIVE
+  SUPERSEDED
+}
+
+enum EngineeringExecutionJobStatus {
+  PENDING
+  CLAIMED
+  RUNNING
+  COMPLETED
+  FAILED
+  INTERRUPTED
+  CANCELLED
+}
+
 enum RepositoryAliasKind {
   CANONICAL
   SYNONYM
@@ -80,6 +95,7 @@ model User {
   createdGoals Goal[] @relation("GoalCreators")
   createdGoalVersions GoalVersion[] @relation("GoalVersionCreators")
   boundGoalRepoBindings GoalRepoBinding[] @relation("GoalBindingActors")
+  approvedExecutionScopes ExecutionScopeApprovalVersion[] @relation("ExecutionScopeApprovalActors")
   goalLifecycleDispositions GoalLifecycleDisposition[] @relation("GoalLifecycleDispositionActors")
   goalLifecycleCloseouts GoalLifecycleCloseout[] @relation("GoalLifecycleCloseoutActors")
   goalSuccessions GoalSuccession[] @relation("GoalSuccessionActors")
@@ -138,6 +154,8 @@ model Organization {
   goalGitCustodies GoalGitCustody[]
   goalGitCustodyRevisions GoalGitCustodyRevision[]
   goalRepoBindings GoalRepoBinding[]
+  executionScopeApprovals ExecutionScopeApprovalVersion[]
+  engineeringExecutionJobs EngineeringExecutionJob[]
   repositoryAliases RepositoryAlias[]
   deviceRepositoryLocations DeviceRepositoryLocation[]
   goalLifecycleDispositions GoalLifecycleDisposition[]
@@ -267,6 +285,7 @@ model Workspace {
   goalGitCustodies GoalGitCustody[]
   goalGitCustodyRevisions GoalGitCustodyRevision[]
   goalRepoBindings GoalRepoBinding[]
+  executionScopeApprovals ExecutionScopeApprovalVersion[]
   repositoryAliases RepositoryAlias[]
   deviceRepositoryLocations DeviceRepositoryLocation[]
   goalLifecycleDispositions GoalLifecycleDisposition[]
@@ -284,6 +303,7 @@ model Workspace {
   engineeringIntents EngineeringIntent[]
   engineeringIntentRevisions EngineeringIntentRevision[]
   engineeringProposalDecisions EngineeringProposalDecision[]
+  engineeringExecutionJobs EngineeringExecutionJob[]
   capabilityPolicy WorkspaceCapabilityPolicy?
   capabilityPolicyOverrides WorkspaceCapabilityPolicyOverride[]
   claims Claim[]
@@ -471,6 +491,7 @@ model Device {
   goalLifecycleCloseouts GoalLifecycleCloseout[]
   providerGoalBindingAttestationNonces ProviderGoalBindingAttestationNonce[]
   genesisBootstraps GenesisBootstrap[]
+  engineeringExecutionJobs EngineeringExecutionJob[]
   @@unique([id, organizationId, workspaceId])
   @@index([membershipId, status])
   @@index([membershipId, status, desktopLeaseExpiresAt])
@@ -634,6 +655,7 @@ model Goal {
   verifications Verification[]
   claimEvidenceEdges ClaimEvidenceEdge[]
   resourceLedgerEntries ResourceLedgerEntry[]
+  executionScopeApprovals ExecutionScopeApprovalVersion[]
   @@unique([id, organizationId, workspaceId])
   @@index([workspaceId, status])
 }
@@ -784,6 +806,7 @@ model EngineeringIntent {
   createdByUser     User @relation("EngineeringIntentCreators", fields: [createdByUserId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   revisions         EngineeringIntentRevision[]
   proposalDecisions EngineeringProposalDecision[]
+  executionJobs     EngineeringExecutionJob[]
   @@unique([id, organizationId, workspaceId], map: "EngineeringIntent_id_scope_key")
   @@index([workspaceId, currentState, updatedAt])
   @@index([goalId, organizationId, workspaceId])
@@ -807,9 +830,49 @@ model EngineeringIntentRevision {
   workspace         Workspace @relation(fields: [workspaceId, organizationId], references: [id, organizationId], onDelete: Restrict, onUpdate: Restrict)
   recordedByUser    User @relation("EngineeringIntentRevisionActors", fields: [recordedByUserId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   proposalDecision  EngineeringProposalDecision? @relation(fields: [proposalDecisionId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  executionJobs     EngineeringExecutionJob[]
   @@unique([id, organizationId, workspaceId], map: "EngineeringIntentRevision_id_scope_key")
+  @@unique([id, intentId, organizationId, workspaceId], map: "EngineeringIntentRevision_execution_job_identity_key")
   @@unique([intentId, revisionNumber], map: "EngineeringIntentRevision_version_key")
   @@index([organizationId, workspaceId, createdAt])
+}
+
+/// One device-addressable execution job for one frozen Engineering Intent.
+/// The nullable run identity is assigned once by existing Execution Admission.
+model EngineeringExecutionJob {
+  id                          String                        @id @default(uuid()) @db.Uuid
+  organizationId              String                        @db.Uuid
+  workspaceId                 String                        @db.Uuid
+  intentId                    String
+  intentRevisionId            String
+  goalId                      String                        @db.Uuid
+  goalVersionId               String                        @db.Uuid
+  repositoryBindingId         String                        @db.Uuid
+  repositoryId                String                        @db.Uuid
+  targetDeviceId              String                        @db.Uuid
+  executionRunId              String?                       @unique @db.Uuid
+  status                      EngineeringExecutionJobStatus @default(PENDING)
+  repositoryObservationId     String?
+  repositoryObservationDigest String?
+  repositoryObservationHead   String?
+  repositoryObservationBranch String?
+  writerLeaseId               String?
+  terminalResult              Json?
+  createdAt                   DateTime                      @default(now())
+  claimedAt                   DateTime?
+  startedAt                   DateTime?
+  terminalAt                  DateTime?
+  updatedAt                   DateTime                      @updatedAt
+  organization                Organization                  @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  workspace                   Workspace                     @relation(fields: [workspaceId, organizationId], references: [id, organizationId], onDelete: Restrict, onUpdate: Restrict)
+  intent                      EngineeringIntent             @relation(fields: [intentId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict, onUpdate: Restrict)
+  intentRevision              EngineeringIntentRevision     @relation(fields: [intentRevisionId, intentId, organizationId, workspaceId], references: [id, intentId, organizationId, workspaceId], onDelete: Restrict, onUpdate: Restrict)
+  targetDevice                Device                        @relation(fields: [targetDeviceId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict, onUpdate: Restrict)
+  repositoryBinding           GoalRepoBinding               @relation("EngineeringExecutionJobRepoBinding", fields: [repositoryBindingId, organizationId, workspaceId, goalId, goalVersionId, repositoryId], references: [id, organizationId, workspaceId, goalId, goalVersionId, repositoryId], onDelete: Restrict, onUpdate: Restrict)
+  @@unique([intentId], map: "EngineeringExecutionJob_intent_key")
+  @@unique([id, organizationId, workspaceId], map: "EngineeringExecutionJob_id_scope_key")
+  @@index([targetDeviceId, status, createdAt], map: "EngineeringExecutionJob_device_status_idx")
+  @@index([organizationId, workspaceId, repositoryBindingId, status], map: "EngineeringExecutionJob_repo_status_idx")
 }
 
 /// Immutable decision metadata for one proposal against an Engineering Intent
@@ -861,8 +924,10 @@ model GoalVersion {
   providerGoalBindingAttestations ProviderGoalBindingAttestation[]
   goalLifecycleCloseouts GoalLifecycleCloseout[]
   genesisBootstraps GenesisBootstrap[]
+  executionScopeApprovals ExecutionScopeApprovalVersion[] @relation("ExecutionScopeApprovalGoalVersion")
   @@unique([goalId, version])
   @@unique([id, organizationId, workspaceId])
+  @@unique([id, organizationId, workspaceId, goalId], map: "GoalVersion_scope_approval_identity_key")
   @@unique([id, organizationId, workspaceId, goalId, version, contractDigest], map: "GoalVersion_attestation_identity_key")
   @@index([workspaceId, status])
 }
@@ -980,10 +1045,45 @@ model GoalRepoBinding {
   goalLifecycleCloseouts GoalLifecycleCloseout[]
   goalGitCustodies      GoalGitCustody[]
   genesisBootstraps GenesisBootstrap[]
+  executionScopeApprovals ExecutionScopeApprovalVersion[] @relation("ExecutionScopeApprovalRepositoryBinding")
+  executionJobs EngineeringExecutionJob[] @relation("EngineeringExecutionJobRepoBinding")
   @@unique([id, organizationId, workspaceId])
+  @@unique([id, organizationId, workspaceId, goalId, goalVersionId], map: "GoalRepoBinding_scope_approval_identity_key")
+  @@unique([id, organizationId, workspaceId, goalId, goalVersionId, repositoryId], map: "GoalRepoBinding_execution_job_identity_key")
   @@unique([id, organizationId, workspaceId, goalId, goalVersionId, goalVersion, sessionId, repositoryId, canonicalRemoteIdentity, branch, inheritedHead, inheritedStatusDigest, authorityRevision], map: "GoalRepoBinding_attestation_identity_key")
   @@index([sessionId, boundAt])
   @@index([workspaceId, sessionId, boundAt])
+}
+
+/// Immutable human-approved filesystem mutation scope and the exact canonical
+/// execution-plan snapshot approved alongside it. This remains distinct from
+/// GoalVersion semantic scope and does not create a PlanVersion subsystem.
+model ExecutionScopeApprovalVersion {
+  id                  String                       @id @default(uuid()) @db.Uuid
+  organizationId      String                       @db.Uuid
+  workspaceId         String                       @db.Uuid
+  goalId              String                       @db.Uuid
+  goalVersionId       String                       @db.Uuid
+  repositoryBindingId String                       @db.Uuid
+  planVersionId       String                       @unique @db.Uuid
+  planPayload         Json
+  planDigest          String
+  scopeVersion        Int
+  allowedRelativePaths String[]
+  scopeDigest         String
+  status              ExecutionScopeApprovalStatus @default(ACTIVE)
+  approvedByUserId    String                       @db.Uuid
+  approvedAt          DateTime                     @default(now())
+  createdAt           DateTime                     @default(now())
+  organization        Organization                 @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  workspace           Workspace                    @relation(fields: [workspaceId, organizationId], references: [id, organizationId], onDelete: Restrict, onUpdate: Restrict)
+  goal                Goal                         @relation(fields: [goalId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict, onUpdate: Restrict)
+  goalVersion         GoalVersion                  @relation("ExecutionScopeApprovalGoalVersion", fields: [goalVersionId, organizationId, workspaceId, goalId], references: [id, organizationId, workspaceId, goalId], onDelete: Restrict, onUpdate: Restrict)
+  repositoryBinding   GoalRepoBinding              @relation("ExecutionScopeApprovalRepositoryBinding", fields: [repositoryBindingId, organizationId, workspaceId, goalId, goalVersionId], references: [id, organizationId, workspaceId, goalId, goalVersionId], onDelete: Restrict, onUpdate: Restrict)
+  approvedByUser      User                         @relation("ExecutionScopeApprovalActors", fields: [approvedByUserId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  @@unique([id, organizationId, workspaceId], map: "ExecutionScopeApprovalVersion_id_scope_key")
+  @@unique([repositoryBindingId, scopeVersion], map: "ExecutionScopeApprovalVersion_binding_version_key")
+  @@index([organizationId, workspaceId, goalId, repositoryBindingId, status], map: "ExecutionScopeApprovalVersion_scope_lookup_idx")
 }
 
 model GoalLifecycleDisposition {

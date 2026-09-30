@@ -17,6 +17,7 @@ import {
   type ContinuationLane,
 } from "./continuationEngine.js";
 import { isAbsolute } from "node:path";
+import { resolveVerifiedBundledCodexRuntime, type BundledCodexRuntimeErrorCode } from "./bundledCodexRuntime.js";
 import { CodexAppServerProcess, type CodexAppServerTransport } from "./codexAppServerProcess.js";
 import { GitIsolatedWorkspaceProvider, type GitCommandRunner } from "./isolatedWorkspace.js";
 import type { ManagedExecutionWorkspaceContext } from "./managedExecutionWorkspace.js";
@@ -53,6 +54,20 @@ export interface ManagedCompanionRuntimeInput extends LiveManagedCodexExecutionI
 }
 
 /**
+ * The local source-mutation product surface. It intentionally exposes only
+ * the managed ingress: MaterialOperation callbacks and their authenticated
+ * Cloud channels belong to a different runtime surface.
+ */
+export type ManagedSourceMutationRuntimeInput = Pick<
+  LiveManagedCodexExecutionIngressOptions,
+  "provider" | "reader" | "delegate" | "createTransport" | "now"
+>;
+
+export interface ManagedSourceMutationRuntime {
+  readonly ingress: ManagedCodexExecutionIngress;
+}
+
+/**
  * Desktop-owned construction input for the real Companion product surface.
  * The authenticated reader, admission delegate, and Cloud runtime/material
  * channels remain owner-supplied callbacks; only the local execution
@@ -66,15 +81,32 @@ export interface ProductionManagedCompanionRuntimeInput extends Omit<ManagedComp
   readonly isolatedWorkspaceRoot: string;
   /** Persistent Desktop-managed Codex home; never sourced from the user's personal home. */
   readonly codexHomePath: string;
-  /** Bundled Codex executable; the app-server process is created lazily per admitted workspace. */
-  readonly codexBinaryPath: string;
+  /** Bundle Runtime root. The Codex path is fixed and manifest/digest verified; no PATH override exists. */
+  readonly runtimeDirectory: string;
+  readonly codexAppServerTimeoutMs?: number;
+  /** Injectable only for deterministic tests; production uses the existing Git runner. */
+  readonly gitCommandRunner?: GitCommandRunner;
+}
+
+export interface ProductionManagedSourceMutationRuntimeInput extends Omit<
+  ManagedSourceMutationRuntimeInput,
+  "provider" | "createTransport"
+> {
+  /** Canonical repository whose exact HEAD is checked only when a run is admitted. */
+  readonly canonicalRepositoryPath: string;
+  /** Disposable worktree parent. It must be absolute and is never persisted as authority. */
+  readonly isolatedWorkspaceRoot: string;
+  /** Persistent Desktop-managed Codex home; never sourced from the user's personal home. */
+  readonly codexHomePath: string;
+  /** Bundle Runtime root. The Codex path is fixed and manifest/digest verified; no PATH override exists. */
+  readonly runtimeDirectory: string;
   readonly codexAppServerTimeoutMs?: number;
   /** Injectable only for deterministic tests; production uses the existing Git runner. */
   readonly gitCommandRunner?: GitCommandRunner;
 }
 
 export class ProductionManagedCompanionRuntimeConstructionError extends Error {
-  constructor(readonly code: "CANONICAL_REPOSITORY_PATH_REQUIRED" | "WORKSPACE_ROOT_REQUIRED" | "CODEX_HOME_PATH_REQUIRED" | "CODEX_BINARY_PATH_REQUIRED", message: string) {
+  constructor(readonly code: "CANONICAL_REPOSITORY_PATH_REQUIRED" | "WORKSPACE_ROOT_REQUIRED" | "CODEX_HOME_PATH_REQUIRED" | "CODEX_RUNTIME_DIRECTORY_REQUIRED" | "CODEX_BINARY_PROVENANCE_REQUIRED", message: string) {
     super(message);
     this.name = "ProductionManagedCompanionRuntimeConstructionError";
   }
@@ -114,7 +146,19 @@ export function createProductionManagedCompanionRuntime(
   const canonicalRepositoryPath = requireAbsolutePath(input?.canonicalRepositoryPath, "CANONICAL_REPOSITORY_PATH_REQUIRED");
   const isolatedWorkspaceRoot = requireAbsolutePath(input?.isolatedWorkspaceRoot, "WORKSPACE_ROOT_REQUIRED");
   const codexHomePath = requireAbsolutePath(input?.codexHomePath, "CODEX_HOME_PATH_REQUIRED");
-  const codexBinaryPath = requireAbsolutePath(input?.codexBinaryPath, "CODEX_BINARY_PATH_REQUIRED");
+  const runtimeDirectory = requireAbsolutePath(input?.runtimeDirectory, "CODEX_RUNTIME_DIRECTORY_REQUIRED");
+  let codexBinaryPath: string;
+  try {
+    codexBinaryPath = resolveVerifiedBundledCodexRuntime(runtimeDirectory).binaryPath;
+  } catch (error) {
+    const code = error && typeof error === "object" && "code" in error
+      ? String((error as { code: BundledCodexRuntimeErrorCode }).code)
+      : "CODEX_RUNTIME_PROVENANCE_INVALID";
+    throw new ProductionManagedCompanionRuntimeConstructionError(
+      "CODEX_BINARY_PROVENANCE_REQUIRED",
+      `PlanLoop-managed Codex runtime is not verified (${code}).`,
+    );
+  }
   const provider = new GitIsolatedWorkspaceProvider(canonicalRepositoryPath, isolatedWorkspaceRoot, input.gitCommandRunner);
   const createTransport = (context: ManagedExecutionWorkspaceContext): CodexAppServerTransport => new CodexAppServerProcess({
     binaryPath: codexBinaryPath,
@@ -129,6 +173,47 @@ export function createProductionManagedCompanionRuntime(
   });
 }
 
+/**
+ * Compose the production source-mutation runtime without constructing or
+ * requiring TrustedOperatorRuntime. The bundled Codex provenance, isolated
+ * workspace, authoritative work-context reader, and turn-admission delegate
+ * remain the same owner-supplied inputs as the existing ingress path.
+ */
+export function createProductionManagedSourceMutationRuntime(
+  input: ProductionManagedSourceMutationRuntimeInput,
+): ManagedSourceMutationRuntime {
+  const canonicalRepositoryPath = requireAbsolutePath(input?.canonicalRepositoryPath, "CANONICAL_REPOSITORY_PATH_REQUIRED");
+  const isolatedWorkspaceRoot = requireAbsolutePath(input?.isolatedWorkspaceRoot, "WORKSPACE_ROOT_REQUIRED");
+  const codexHomePath = requireAbsolutePath(input?.codexHomePath, "CODEX_HOME_PATH_REQUIRED");
+  const runtimeDirectory = requireAbsolutePath(input?.runtimeDirectory, "CODEX_RUNTIME_DIRECTORY_REQUIRED");
+  let codexBinaryPath: string;
+  try {
+    codexBinaryPath = resolveVerifiedBundledCodexRuntime(runtimeDirectory).binaryPath;
+  } catch (error) {
+    const code = error && typeof error === "object" && "code" in error
+      ? String((error as { code: BundledCodexRuntimeErrorCode }).code)
+      : "CODEX_RUNTIME_PROVENANCE_INVALID";
+    throw new ProductionManagedCompanionRuntimeConstructionError(
+      "CODEX_BINARY_PROVENANCE_REQUIRED",
+      `PlanLoop-managed Codex runtime is not verified (${code}).`,
+    );
+  }
+  const provider = new GitIsolatedWorkspaceProvider(canonicalRepositoryPath, isolatedWorkspaceRoot, input.gitCommandRunner);
+  const createTransport = (context: ManagedExecutionWorkspaceContext): CodexAppServerTransport => new CodexAppServerProcess({
+    binaryPath: codexBinaryPath,
+    cwd: context.path,
+    env: managedCodexAppServerEnvironment(codexHomePath),
+    ...(input.codexAppServerTimeoutMs === undefined ? {} : { timeoutMs: input.codexAppServerTimeoutMs }),
+  });
+  return createManagedSourceMutationRuntime({
+    provider,
+    reader: input.reader,
+    delegate: input.delegate,
+    createTransport,
+    ...(input.now ? { now: input.now } : {}),
+  });
+}
+
 export interface ManagedCompanionRuntime {
   /** Existing managed Codex ingress; lifecycle and authority internals stay private. */
   readonly ingress: ManagedCodexExecutionIngress;
@@ -138,6 +223,19 @@ export interface ManagedCompanionRuntime {
   readonly recoverPending: AuthenticatedTrustedOperatorRuntimeComposition["recoverPending"];
   /** Existing continuation engine driven through the product execution owner. */
   readonly continueUntilStop?: () => Promise<ContinuationRunResult>;
+}
+
+/** Construct only the local source-mutation ingress; no material channels are created. */
+export function createManagedSourceMutationRuntime(
+  input: ManagedSourceMutationRuntimeInput,
+): ManagedSourceMutationRuntime {
+  if (!input || typeof input !== "object"
+    || !input.provider || !input.reader || !input.delegate
+    || typeof input.createTransport !== "function") {
+    throw new Error("MANAGED_SOURCE_MUTATION_RUNTIME_INPUT_REQUIRED");
+  }
+  const live = createLiveManagedCodexExecutionIngress(input);
+  return Object.freeze({ ingress: live.ingress });
 }
 
 export class ManagedCompanionRuntimeEntrypointError extends Error {

@@ -11,6 +11,7 @@ import {
   ManagedExecutionWorkspaceLifecycle,
   type ManagedExecutionRunBinding,
   type ManagedExecutionWorkspaceContext,
+  type VerifiedWriterLeaseTerminalEvidence,
 } from "./managedExecutionWorkspace.js";
 
 export interface ManagedCodexExecutionIngressOptions {
@@ -47,6 +48,7 @@ export class ManagedCodexExecutionIngress {
     binding: ManagedExecutionRunBinding & { branchRef: string },
     executionRequest: unknown,
     callback: (context: ManagedCodexExecutionContext) => Promise<T>,
+    onWriterLeaseScopeVerified?: (evidence: VerifiedWriterLeaseTerminalEvidence) => void | Promise<void>,
   ): Promise<T> {
     if (typeof callback !== "function") throw new Error("MANAGED_INGRESS_CALLBACK_REQUIRED: a managed execution callback is required.");
 
@@ -85,6 +87,6 @@ export class ManagedCodexExecutionIngress {
       } finally {
         await host.close();
       }
-    });
+    }, onWriterLeaseScopeVerified);
   }
 }

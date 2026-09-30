@@ -213,6 +213,19 @@ describe.skipIf(!databaseUrl)("disposable public multi-repository MCP chain", ()
 
       const listed = await postMcp(mcpUrl, assertion, { id: "list", name: "list_repositories", arguments: {} });
       expect(listed.response.status).toBe(200);
+      const listedRepositories = (listed.payload.result?.structuredContent as {
+        repositories?: Array<Record<string, unknown>>;
+      } | undefined)?.repositories ?? [];
+      const planLoopRepository = listedRepositories.find(repository => repository.repository_alias === "planloop");
+      expect(planLoopRepository).toMatchObject({
+        repository_alias: "planloop",
+        logical_repository_id: declarations.find(declared => declared.alias === "planloop")?.repositoryId,
+        status: "ACTIVE",
+        workspace_id: fixture.workspaceId,
+        device_id: deviceId,
+        display_name: "planloop",
+        synonyms: [],
+      });
       expect(JSON.stringify(listed.payload)).toContain("desktop_control");
       expect(JSON.stringify(listed.payload)).not.toContain(tempDir);
 

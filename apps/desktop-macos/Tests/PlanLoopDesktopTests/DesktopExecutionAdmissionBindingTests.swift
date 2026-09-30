@@ -1,0 +1,276 @@
+import Foundation
+import Testing
+@testable import PlanLoopDesktop
+
+struct DesktopExecutionAdmissionBindingTests {
+    @Test
+    func automaticDispatchRequiresOneExactClaimedJobBeforeItsFirstRun() throws {
+        let now = Date()
+        let authority = Self.authorityForTrustedIntent()
+        let owner = try #require(DesktopCompanionOwnerBinding(
+            authority: authority,
+            readback: Self.ownerReadback(authority: authority, now: now),
+            now: now,
+        ))
+        let jobId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        let job = EngineeringExecutionJobClaim(
+            jobId: jobId,
+            intentId: "intent-1",
+            intentRevisionId: "intent-revision-1",
+            goalId: owner.goalId,
+            goalVersionId: owner.goalVersionId,
+            repositoryId: owner.repositoryId,
+            repositoryBindingId: owner.goalRepoBindingId,
+            deviceId: owner.deviceId,
+            executionRunId: nil,
+            requestedPaths: ["Sources/Feature.swift"],
+            status: "CLAIMED",
+            createdAt: "2026-09-30T00:00:00Z",
+            claimedAt: "2026-09-30T00:00:01Z",
+        )
+
+        #expect(DesktopAutomaticExecutionDispatchPolicy.matches(
+            job: job,
+            ownerBinding: owner,
+            authority: authority,
+            intentId: "intent-1",
+        ))
+        #expect(!DesktopAutomaticExecutionDispatchPolicy.matches(
+            job: EngineeringExecutionJobClaim(
+                jobId: jobId,
+                intentId: "intent-1",
+                intentRevisionId: "intent-revision-1",
+                goalId: owner.goalId,
+                goalVersionId: owner.goalVersionId,
+                repositoryId: owner.repositoryId,
+                repositoryBindingId: owner.goalRepoBindingId,
+                deviceId: owner.deviceId,
+                executionRunId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+                requestedPaths: ["Sources/Feature.swift"],
+                status: "CLAIMED",
+                createdAt: "2026-09-30T00:00:00Z",
+                claimedAt: "2026-09-30T00:00:01Z",
+            ),
+            ownerBinding: owner,
+            authority: authority,
+            intentId: "intent-1",
+        ))
+        #expect(!DesktopAutomaticExecutionDispatchPolicy.matches(
+            job: EngineeringExecutionJobClaim(
+                jobId: jobId,
+                intentId: "intent-1",
+                intentRevisionId: "intent-revision-1",
+                goalId: owner.goalId,
+                goalVersionId: owner.goalVersionId,
+                repositoryId: owner.repositoryId,
+                repositoryBindingId: "other-repository-binding",
+                deviceId: owner.deviceId,
+                executionRunId: nil,
+                requestedPaths: ["Sources/Feature.swift"],
+                status: "CLAIMED",
+                createdAt: "2026-09-30T00:00:00Z",
+                claimedAt: "2026-09-30T00:00:01Z",
+            ),
+            ownerBinding: owner,
+            authority: authority,
+            intentId: "intent-1",
+        ))
+    }
+
+    @Test
+    func projectsExactCloudLeaseIntoSeparateTokenFreeExecutionEnvelope() throws {
+        let now = Date()
+        let authority = Self.authority()
+        let ownerReadback = Self.ownerReadback(authority: authority, now: now)
+        let ownerBinding = try #require(DesktopCompanionOwnerBinding(
+            authority: authority,
+            readback: ownerReadback,
+            now: now,
+        ))
+        let cloudReadback = try Self.admissionReadback(now: now)
+
+        let binding = try #require(DesktopExecutionAdmissionBinding(
+            ownerBinding: ownerBinding,
+            readback: cloudReadback,
+            now: now,
+        ))
+        let envelope = binding.bridgeEnvelope
+        #expect(binding.matches(ownerBinding: ownerBinding))
+        #expect(envelope["messageType"] as? String == "execution.admission.binding")
+        #expect(Set(envelope.keys) == Set([
+            "contractVersion", "messageType", "requestId", "ownerBindingId", "organizationId",
+            "workspaceId", "sessionId", "deviceId", "repositoryId", "goalId", "goalVersionId",
+            "repositoryBindingId", "authorityRevision", "scopeApprovalId", "writerLease",
+        ]))
+        #expect(envelope["requestId"] as? String == cloudReadback.requestId)
+        #expect(envelope["ownerBindingId"] as? String == ownerBinding.bindingId)
+        #expect(envelope["accessToken"] == nil)
+        #expect(envelope["authorization"] == nil)
+        let lease = try #require(envelope["writerLease"] as? [String: Any])
+        #expect(lease["executionRunId"] as? String == cloudReadback.executionRunId)
+        #expect(lease["allowedRelativePaths"] as? [String] == ["Sources/Feature.swift", "Tests/FeatureTests.swift"])
+        #expect(lease["scopeDigest"] as? String == cloudReadback.scopeDigest)
+        let serialized = try JSONSerialization.data(withJSONObject: envelope)
+        let payload = String(decoding: serialized, as: UTF8.self).lowercased()
+        #expect(payload.contains("bearer") == false)
+        #expect(payload.contains("\"accesstoken\"") == false)
+        #expect(payload.contains("\"capabilitytoken\"") == false)
+        #expect(payload.contains("secret") == false)
+    }
+
+    @Test
+    func rejectsCloudReadbackWhenLeaseIdentityOrScopeDigestDrifts() throws {
+        let now = Date()
+        let authority = Self.authority()
+        let ownerBinding = try #require(DesktopCompanionOwnerBinding(
+            authority: authority,
+            readback: Self.ownerReadback(authority: authority, now: now),
+            now: now,
+        ))
+
+        let wrongScope = try Self.admissionReadback(now: now, scopeDigest: String(repeating: "e", count: 64))
+        #expect(DesktopExecutionAdmissionBinding(ownerBinding: ownerBinding, readback: wrongScope, now: now) == nil)
+
+        let wrongRepository = try Self.admissionReadback(
+            now: now,
+            leaseRepositoryBindingId: "other-binding",
+        )
+        #expect(DesktopExecutionAdmissionBinding(ownerBinding: ownerBinding, readback: wrongRepository, now: now) == nil)
+    }
+
+    static func authority() -> DesktopIdentityAuthority {
+        DesktopIdentityAuthority(
+            deviceId: "device-1",
+            sessionId: "session-1",
+            organizationId: "organization-1",
+            workspaceId: "workspace-1",
+            membershipId: "membership-1",
+            projectRef: "intent-1",
+            deviceStatus: "ACTIVE",
+            sessionStatus: "ACTIVE",
+            repositoryId: "repository-1",
+            activeGoalRef: "goal-ref-1",
+            goalId: "goal-1",
+            goalVersionId: "goal-version-1",
+            goalRepoBindingId: "repository-binding-1",
+            authorityRevision: 4,
+            endpointIdentity: nil,
+            managedRuntime: nil,
+            repositoryBindings: [],
+        )
+    }
+
+    static func authorityForTrustedIntent() -> DesktopIdentityAuthority {
+        DesktopIdentityAuthority(
+            deviceId: "66666666-6666-4666-8666-666666666666",
+            sessionId: "99999999-9999-4999-8999-999999999999",
+            organizationId: "11111111-1111-4111-8111-111111111111",
+            workspaceId: "22222222-2222-4222-8222-222222222222",
+            membershipId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            projectRef: "intent-1",
+            deviceStatus: "ACTIVE",
+            sessionStatus: "ACTIVE",
+            repositoryId: "77777777-7777-4777-8777-777777777777",
+            activeGoalRef: "88888888-8888-4888-8888-888888888888",
+            goalId: "33333333-3333-4333-8333-333333333333",
+            goalVersionId: "44444444-4444-4444-8444-444444444444",
+            goalRepoBindingId: "55555555-5555-4555-8555-555555555555",
+            authorityRevision: 7,
+            endpointIdentity: nil,
+            managedRuntime: nil,
+            repositoryBindings: [],
+        )
+    }
+
+    static func ownerReadback(
+        authority: DesktopIdentityAuthority,
+        now: Date,
+    ) -> EngineeringWorkStatusCloudReadback {
+        let timestamp = ISO8601DateFormatter()
+        timestamp.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let digest = String(repeating: "a", count: 64)
+        let head = String(repeating: "b", count: 40)
+        return EngineeringWorkStatusCloudReadback(
+            contractVersion: 1,
+            authority: "CLOUD_AUTHORITATIVE",
+            source: "CLOUD_CONTROL_PLANE",
+            observedAt: timestamp.string(from: now),
+            freshness: "FRESH",
+            identity: EngineeringWorkStatusCloudIdentity(
+                organizationId: authority.organizationId,
+                workspaceId: authority.workspaceId,
+                sessionId: authority.sessionId,
+                deviceId: authority.deviceId,
+                membershipId: authority.membershipId,
+                authorityRevision: authority.authorityRevision,
+                sessionStatus: "ACTIVE",
+            ),
+            goal: EngineeringWorkStatusCloudGoal(
+                goalId: authority.goalId ?? "goal-1", goalRef: authority.activeGoalRef ?? "goal-ref-1", goalVersionId: authority.goalVersionId ?? "goal-version-1", goalVersion: 1,
+                intentId: authority.projectRef ?? "intent-1", intentRevision: 1, intentRevisionId: "intent-revision-1",
+                intentState: "INTENT_READY", frozenScopeDigest: digest, terminal: false,
+            ),
+            repository: EngineeringWorkStatusCloudRepository(
+                repositoryId: authority.repositoryId ?? "repository-1", repositoryBindingId: authority.goalRepoBindingId ?? "repository-binding-1",
+                canonicalRemoteIdentity: "https://example.test/repository", branch: "main", inheritedHead: head,
+                inheritedStatusDigest: digest, currentBranch: "main", currentHead: head, currentStatusDigest: digest,
+            ),
+            writer: EngineeringWorkStatusCloudWriter(
+                status: "ACTIVE", writerAuthority: "ACTIVE", leaseId: "old-lease", epoch: 1, fencingToken: 1,
+                expiresAt: timestamp.string(from: now.addingTimeInterval(600)), reason: "fixture",
+            ),
+            authorityRevision: EngineeringWorkStatusCloudAuthorityRevision(value: authority.authorityRevision, status: "MATCH", reason: "fixture"),
+            runtime: EngineeringWorkStatusCloudRuntime(status: "NOT_PROVEN", reason: "fixture"),
+            localObservationAttestation: EngineeringWorkStatusCloudObservationAttestation(
+                status: "ATTESTED", requestId: "observation-1", issuedAt: timestamp.string(from: now), reason: "fixture",
+            ),
+            evidence: EngineeringWorkStatusCloudEvidence(applicability: "NOT_PROVEN", reasons: ["fixture"], contentDigest: digest),
+            evidenceCeiling: EngineeringWorkStatusCloudEvidenceCeiling(level: "FRESH_REPO_EVIDENCE", reason: "fixture"),
+            reconciliation: EngineeringWorkStatusCloudReconciliation(decision: "CONTINUE_ALLOWED", reasons: ["fixture"], contentDigest: digest),
+            provenance: [],
+            executionAuthority: false,
+            automaticContinuation: false,
+            contentDigest: digest,
+        )
+    }
+
+    static func admissionReadback(
+        now: Date,
+        scopeDigest: String = String(repeating: "d", count: 64),
+        leaseRepositoryBindingId: String = "repository-binding-1",
+        leaseOwnerId: String = "device-1",
+    ) throws -> ExecutionAdmissionCloudReadback {
+        let timestamp = ISO8601DateFormatter()
+        timestamp.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let runId = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
+        let object: [String: Any] = [
+            "contractVersion": 1,
+            "messageType": "execution.admission.result",
+            "requestId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            "executionRunId": runId,
+            "scopeApprovalId": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+            "scopeDigest": scopeDigest,
+            "reused": false,
+            "writerLease": [
+                "contractVersion": 1,
+                "messageType": "writer.lease",
+                "leaseId": "ffffffff-ffff-4fff-8fff-ffffffffffff",
+                "ownerId": leaseOwnerId,
+                "repositoryBindingId": leaseRepositoryBindingId,
+                "executionRunId": runId,
+                "scopeDigest": String(repeating: "d", count: 64),
+                "expectedHead": String(repeating: "c", count: 40),
+                "allowedRelativePaths": ["Sources/Feature.swift", "Tests/FeatureTests.swift"],
+                "issuedAt": timestamp.string(from: now.addingTimeInterval(-1)),
+                "expiresAt": timestamp.string(from: now.addingTimeInterval(600)),
+                "renewBy": timestamp.string(from: now.addingTimeInterval(300)),
+                "epoch": 2,
+                "fencingToken": 3,
+            ],
+        ]
+        return try JSONDecoder().decode(
+            ExecutionAdmissionCloudReadback.self,
+            from: JSONSerialization.data(withJSONObject: object),
+        )
+    }
+}

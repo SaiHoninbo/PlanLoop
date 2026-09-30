@@ -381,6 +381,68 @@ test("authorized schedule executes readonly lanes in parallel and writers serial
   assert.equal(maxActiveWriters, 1);
 });
 
+test("READY readonly and verifier lanes start together without a category barrier", async () => {
+  const lanes = [lane({ laneId: "read-a" }), lane({ laneId: "verify-a", mode: "VERIFIER" })];
+  const schedule = scheduleReadyLanes(lanes);
+  const started = new Set<string>();
+  let signalBothStarted: () => void = () => {};
+  const bothStarted = new Promise<void>(resolve => { signalBothStarted = resolve; });
+  let releaseRunners: () => void = () => {};
+  const runnerGate = new Promise<void>(resolve => { releaseRunners = resolve; });
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  const running = runReadySchedule(schedule, lanes, async current => {
+    started.add(current.laneId);
+    if (started.size === 2) signalBothStarted();
+    await runnerGate;
+    return { laneId: current.laneId, status: "PASS" as const };
+  });
+  try {
+    await Promise.race([
+      bothStarted,
+      new Promise<never>((_, reject) => { timeout = setTimeout(() => reject(new Error("READY lane waited behind a mode category")), 250); }),
+    ]);
+    assert.deepEqual([...started].sort(), ["read-a", "verify-a"]);
+  } finally {
+    if (timeout) clearTimeout(timeout);
+    releaseRunners();
+  }
+  assert.equal((await running).length, 2);
+});
+
+test("a newly dependency-ready lane starts while an unrelated lane is still running", async () => {
+  const lanes = [
+    lane({ laneId: "slow-read" }),
+    lane({ laneId: "verify-parent", mode: "VERIFIER" }),
+    lane({ laneId: "verify-child", mode: "VERIFIER", dependencies: ["verify-parent"] }),
+  ];
+  const schedule = scheduleReadyLanes(lanes);
+  let releaseSlow: () => void = () => {};
+  const slowGate = new Promise<void>(resolve => { releaseSlow = resolve; });
+  let signalChildStarted: () => void = () => {};
+  const childStarted = new Promise<void>(resolve => { signalChildStarted = resolve; });
+  let slowFinished = false;
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  const running = runReadySchedule(schedule, lanes, async current => {
+    if (current.laneId === "slow-read") {
+      await slowGate;
+      slowFinished = true;
+    }
+    if (current.laneId === "verify-child") signalChildStarted();
+    return { laneId: current.laneId, status: "PASS" as const };
+  });
+  try {
+    await Promise.race([
+      childStarted,
+      new Promise<never>((_, reject) => { timeout = setTimeout(() => reject(new Error("newly READY dependency lane was not admitted promptly")), 250); }),
+    ]);
+    assert.equal(slowFinished, false);
+  } finally {
+    if (timeout) clearTimeout(timeout);
+    releaseSlow();
+  }
+  assert.equal((await running).length, 3);
+});
+
 test("ContinuationCoordinator executes one authorized READY turn and writes its checkpoint", async () => {
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-continuation-coordinator-"));
   try {
@@ -424,7 +486,7 @@ test("authorized non-executable states are persisted as checkpoints", async () =
   }
 });
 
-test("runUntilStop resumes the same Goal across dependency-ready turns", async () => {
+test("runUntilStop completes dependency-ready work in one event-driven turn", async () => {
   const coordinator = new ContinuationCoordinator();
   const result = await coordinator.runUntilStop({
     authority: authority(),
@@ -436,7 +498,8 @@ test("runUntilStop resumes the same Goal across dependency-ready turns", async (
     criteria: [{ criterionId: "c1", status: "PENDING", required: true }],
     operation: "TEST",
   }, async current => ({ laneId: current.laneId, status: "PASS" }));
-  assert.equal(result.turns, 2);
+  assert.equal(result.turns, 1);
+  assert.equal(result.results.length, 2);
   assert.equal(result.results.at(-1)?.laneId, "second");
   assert.equal(result.after.outcome, "WAIT_FOR_DEPENDENCY");
 });
@@ -578,17 +641,21 @@ test("capability confinement does not infer source write or Git lifecycle", () =
   assert.equal(validateAuthorityEnvelope(record, { ...request(), capabilities: ["GIT_LIFECYCLE"] }).reason, "CAPABILITY_EXPANSION");
 });
 
-test("turn limit is durable and fail-closed", async () => {
+test("turn limit is durable and fail-closed after an unresolved repair turn", async () => {
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-continuation-turn-limit-"));
   try {
     const store = new FileContinuationCheckpointStore(path.join(tempDir, "checkpoint.json"));
     const result = await new ContinuationCoordinator(store).runUntilStop({
       authority: authority(),
       request: request(),
-      lanes: [lane({ laneId: "first" }), lane({ laneId: "second", dependencies: ["first"] })],
+      lanes: [
+        lane({ mode: "WRITER", status: "FAIL", repairable: true }),
+        lane({ laneId: "repair", mode: "REPAIR" }),
+      ],
       criteria: [{ criterionId: "c1", status: "PENDING", required: true }],
       operation: "TEST",
     }, async current => ({ laneId: current.laneId, status: "PASS" }), new Date("2026-09-18T12:00:00.000Z"), 1);
+    assert.equal(result.turns, 1);
     assert.equal(result.after.outcome, "FAIL_CLOSED");
     assert.equal((await store.read())?.lastOutcome, "FAIL_CLOSED");
   } finally {

@@ -134,6 +134,66 @@ enum ProviderContractV11 {
         ])
     }
 
+    /// Canonical bytes for the admission-specific signed repository proof.
+    /// This deliberately has its own domain, purpose, method, and route; a
+    /// Work Status V2 signature cannot be replayed as an execution admission.
+    static func executionAdmissionObservationV1Bytes(
+        organizationId: String,
+        workspaceId: String,
+        sessionId: String,
+        deviceId: String,
+        intentId: String,
+        repositoryId: String?,
+        goalId: String?,
+        goalVersionId: String?,
+        repositoryBindingId: String?,
+        branch: String?,
+        head: String?,
+        statusDigest: String?,
+        worktreePathDigest: String?,
+        worktreeDevice: String?,
+        worktreeInode: String?,
+        worktreeLocationRevision: Int?,
+        requestId: String,
+        nonce: String,
+        issuedAt: String,
+    ) -> Data {
+        canonicalBytes(header: "PLANLOOP_EXECUTION_ADMISSION_OBSERVATION_V1", fields: [
+            ("request_version", "1"),
+            ("purpose", "EXECUTION_ADMISSION"),
+            ("organization_id", organizationId),
+            ("workspace_id", workspaceId),
+            ("session_id", sessionId),
+            ("device_id", deviceId),
+            ("intent_id", intentId),
+            ("repository_id", repositoryId ?? "null"),
+            ("goal_id", goalId ?? "null"),
+            ("goal_version_id", goalVersionId ?? "null"),
+            ("repository_binding_id", repositoryBindingId ?? "null"),
+            ("branch", branch ?? "null"),
+            ("head", head ?? "null"),
+            ("status_digest", statusDigest ?? "null"),
+            ("worktree_path_digest", worktreePathDigest ?? "null"),
+            ("worktree_device", worktreeDevice ?? "null"),
+            ("worktree_inode", worktreeInode ?? "null"),
+            ("worktree_location_revision", worktreeLocationRevision.map(String.init) ?? "null"),
+            ("request_id", requestId),
+            ("nonce", nonce),
+            ("issued_at", issuedAt),
+            ("http_method", "POST"),
+            ("request_path", "/v1/execution-admissions"),
+        ])
+    }
+
+    private static func canonicalBytes(header: String, fields: [(String, String)]) -> Data {
+        var data = Data("\(header)\n".utf8)
+        for (name, value) in fields {
+            appendLengthPrefixed(name, to: &data)
+            appendLengthPrefixed(value, to: &data)
+        }
+        return data
+    }
+
     private static func appendLengthPrefixed(_ value: String, to data: inout Data) {
         let bytes = Data(value.utf8)
         data.append(Data("\(bytes.count):".utf8))

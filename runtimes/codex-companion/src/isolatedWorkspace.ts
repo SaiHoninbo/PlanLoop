@@ -48,8 +48,41 @@ function parseStatusPaths(status: string): readonly string[] {
   for (const line of status.split("\n")) {
     if (!line) continue;
     const payload = line.length >= 4 ? line.slice(3) : "";
-    const path = payload.includes(" -> ") ? payload.slice(payload.lastIndexOf(" -> ") + 4) : payload;
-    if (path) paths.push(path);
+    // Porcelain v1 renders a rename as `old -> new`. Include both names in a
+    // mutation inventory: a lease that allows only the destination must not
+    // silently authorize deleting an out-of-scope source path. Ignore arrow
+    // text inside Git's quoted path spelling; unusual quoted paths remain
+    // conservatively visible to downstream scope validation.
+    let quoted = false;
+    let escaped = false;
+    let renameSeparator = -1;
+    for (let index = 0; index <= payload.length - 4; index += 1) {
+      const character = payload[index];
+      if (quoted && escaped) {
+        escaped = false;
+        continue;
+      }
+      if (quoted && character === "\\") {
+        escaped = true;
+        continue;
+      }
+      if (character === '"') {
+        quoted = !quoted;
+        continue;
+      }
+      if (!quoted && payload.startsWith(" -> ", index)) {
+        renameSeparator = index;
+        break;
+      }
+    }
+    if (renameSeparator >= 0) {
+      const source = payload.slice(0, renameSeparator);
+      const destination = payload.slice(renameSeparator + 4);
+      if (source) paths.push(source);
+      if (destination) paths.push(destination);
+    } else if (payload) {
+      paths.push(payload);
+    }
   }
   return paths.sort();
 }
