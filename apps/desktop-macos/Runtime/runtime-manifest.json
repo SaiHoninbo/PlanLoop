@@ -30,22 +30,22 @@
   },
   "planloop_mcp": {
     "source_identity_type": "CLEAN_GIT_DERIVED_RUNTIME_CLOSURE",
-    "source_head_context": "f388c481bb3964e8abab562a162511bdc650ceed",
+    "source_head_context": "4f8d72436b439bfc7803a51dc8f42b7a134d7cef",
     "runtime_closure_paths": [
       "components/planloop-mcp",
       "packages/planloop-review-skills",
       "packages/shared-contracts"
     ],
-    "source_commit": "e5d7089b65dd66f339e0696a4687ebec8f47e687",
-    "source_tree": "df1ad9296a412f0c4f0b086ebaaf1d7f49d12786",
+    "source_commit": "4f8d72436b439bfc7803a51dc8f42b7a134d7cef",
+    "source_tree": "8dda6a833d49bdaa8b5a08e9af5a2d0fbc7ea941",
     "package_lock_sha256": "093cd8a5dfbc9063f58512afb4beae9ca34acfd3c294bc2c2a68d7b9c4e1c3fd",
     "artifact_sha256": "46d2700f964a8f1c61334711709bd9b756c2aa008d79a95fb7cc0b5c89e72b8b",
     "source_snapshot_digest": "a1874f0f5374be131ebbbb77fe8e0ee4de555e780a85b3aac9d77e18a0dcba45",
     "runtime_module_graph_digest": "9f0da3df59b918f170171938c0f6091e10d7b2b0918d5fb4cf84d00e888facd2"
   },
   "shared_contracts": {
-    "source_commit": "707472a749e04ea792fcc6e91c1e04495a053a38",
-    "source_tree": "41fcd478afdf3b394766a48717556711e58f7f51",
+    "source_commit": "4f8d72436b439bfc7803a51dc8f42b7a134d7cef",
+    "source_tree": "268729873ae5adc98d02bdd4e94f265f2740ba14",
     "package_lock_sha256": "16365537365ead32cb72f0b9889cfeab5127a6ee9ffc1512f1fc1813399f93ed"
   },
   "review_skills": {
@@ -57,9 +57,9 @@
   },
   "companion": {
     "source_identity_type": "CONTENT_ADDRESSED_SOURCE_SNAPSHOT",
-    "source_head_context": "f388c481bb3964e8abab562a162511bdc650ceed",
-    "source_commit": "5d4235fcbf012ce28d7c443d4e14191b48b98250",
-    "source_tree": "dc4e391761635c338093c9c65c0db886bf85aade",
+    "source_head_context": "4f8d72436b439bfc7803a51dc8f42b7a134d7cef",
+    "source_commit": "4f8d72436b439bfc7803a51dc8f42b7a134d7cef",
+    "source_tree": "d7fbc665220b4e5c3c5f1776c6348d4fdedd0777",
     "source_snapshot_digest": "094a4a0eeca00084a19c5d195946c361610af1c43f88434763a599817a9c4bc9",
     "package_lock_sha256": "fab9450a293ce4df9dee01084267cd96e616bf6f75438c7c04e3b53d714623a5",
     "closure_paths": [
