@@ -76,6 +76,7 @@ import { createOrReplacePlanLoopPasswordCredential } from "./passwordAuthService
 import { readDeploymentCustody, type DeploymentCustodyStore } from "./deploymentCustodyService.js";
 import type { NativeIdentityStateReader } from "./nativeIdentityStateService.js";
 import type { FirstUserEligibilityReader } from "./firstUserEligibilityService.js";
+import { parseRuntimeBuildIdentityArtifact } from "./runtimeBuildIdentity.js";
 
 const uuid = z.string().uuid();
 const enrollmentSchema = z.object({
@@ -573,6 +574,8 @@ export interface CloudAppDependencies {
   cloudAdministrationPrisma?: PrismaClient;
   /** Read-only deployment provenance projection; writes stay in deployment-owned integration code. */
   deploymentCustody?: DeploymentCustodyStore;
+  /** Read-only build identity loaded from the immutable runtime image artifact. */
+  runtimeBuildIdentity?: unknown;
   /** Fixed-scope, redacted native identity readback behind the existing operator trust root. */
   nativeIdentityState?: NativeIdentityStateReader;
   /** Fixed-scope, redacted first-user graph eligibility readback. */
@@ -663,6 +666,59 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       return reply.send({ status: "ready", service: "planloop-cloud", contractVersion: "1.1" });
     } catch {
       return reply.code(503).send({ error: "NOT_READY" });
+    }
+  });
+
+  app.get("/v1/admin/runtime/readback", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.cloudAdministrationPrisma || !dependencies.resolveFreshSessionWorkspaces) {
+        throw new CloudDomainError("RUNTIME_NOT_READY", "runtime identity readback is not configured", 503);
+      }
+      z.object({}).strict().parse(request.query);
+      const identity = await validateHumanBearer(request, dependencies);
+      const resolution = await dependencies.resolveFreshSessionWorkspaces(identity);
+      if (
+        !["NEW_ONLY", "OLD_ONLY"].includes(resolution.identityResolution)
+        || resolution.truncated
+        || !resolution.userId
+      ) {
+        throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "an exact active workspace administrator identity is required", 403);
+      }
+      const user = await (dependencies.cloudAdministrationPrisma as any).user.findUnique({
+        where: { id: resolution.userId },
+        select: { id: true, active: true },
+      });
+      if (!user?.active || user.id !== resolution.userId) {
+        throw new CloudDomainError("HUMAN_AUTH_IDENTITY_NOT_PROVISIONED", "the identity is not provisioned for PlanLoop Cloud", 403);
+      }
+      const candidate = resolution.workspaces.find((workspace) =>
+        workspace.organizationId === identity.organizationId
+        && workspace.status === "ACTIVE"
+        && ["workspace_owner", "workspace_admin"].includes(workspace.role),
+      );
+      if (!candidate) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
+      const membership = await dependencies.resolveMembership(identity, candidate.workspaceId);
+      if (
+        !membership.membershipActive
+        || !membership.membershipId
+        || !membership.userId
+        || membership.membershipId !== candidate.membershipId
+        || membership.userId !== user.id
+        || !["workspace_owner", "workspace_admin"].includes(membership.role)
+      ) {
+        throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
+      }
+      const buildIdentity = parseRuntimeBuildIdentityArtifact(dependencies.runtimeBuildIdentity);
+      return reply.send({
+        service: "planloop-cloud",
+        commitSha: buildIdentity.commitSha,
+        branch: buildIdentity.branch,
+        buildIdentityStatus: buildIdentity.status,
+      });
+    } catch (error) {
+      const domain = asCloudError(error, "RUNTIME_IDENTITY_READBACK_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
     }
   });
 

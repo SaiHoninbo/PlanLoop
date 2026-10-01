@@ -20,6 +20,9 @@ RUN npm ci --prefix packages/shared-contracts \
 
 FROM dependencies AS build
 
+ARG ZEABUR_GIT_COMMIT_SHA
+ARG ZEABUR_GIT_BRANCH
+
 WORKDIR /workspace
 
 COPY packages/shared-contracts/ packages/shared-contracts/
@@ -28,6 +31,7 @@ COPY apps/cloud/ apps/cloud/
 RUN npm --prefix packages/shared-contracts run build \
   && npm --prefix apps/cloud run prisma:generate \
   && npm --prefix apps/cloud run build \
+  && node /workspace/apps/cloud/dist/writeRuntimeBuildIdentity.js \
   && npm --prefix apps/cloud prune --omit=dev
 
 FROM base AS runtime

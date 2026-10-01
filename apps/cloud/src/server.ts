@@ -37,6 +37,7 @@ import { createFreshSessionDiscoveryResolvers } from "./freshSessionWorkContextD
 import { PrismaDeploymentCustodyStore } from "./deploymentCustodyService.js";
 import { PrismaNativeIdentityStateReader, type NativeIdentityStateReader } from "./nativeIdentityStateService.js";
 import { createFirstUserEligibilityReader, type FirstUserEligibilityReader } from "./firstUserEligibilityService.js";
+import { readRuntimeBuildIdentityArtifact } from "./runtimeBuildIdentity.js";
 
 /**
  * Resolve the port supplied by the deployment runtime.
@@ -267,6 +268,7 @@ export async function createProductionServer(
     projectsPrisma: prisma,
     cloudAdministrationPrisma: prisma,
     deploymentCustody,
+    runtimeBuildIdentity: await readRuntimeBuildIdentityArtifact(new URL("./runtime-build-identity.json", import.meta.url)),
     nativeIdentityState,
     firstUserEligibility,
     repoLocalAuthorityPrisma: prisma,

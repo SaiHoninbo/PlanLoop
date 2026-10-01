@@ -44,6 +44,14 @@ function runtime(nowRef: { value: number } = { value: 1_700_000_000_000 }): Nati
 describe("native human auth HTTP seam", () => {
   it("sets a native password through recovery and signs in to the Cloud administration callback", async () => {
     const native = runtime();
+    let workspaceRole = "workspace_owner";
+    const runtimeBuildIdentity: Record<string, unknown> = {
+      schema: "planloop.runtime-build-identity",
+      version: 1,
+      status: "PROVEN",
+      commitSha: "e90ca3d320ba25e851a30f370f54d99f7cb803b3",
+      branch: "main",
+    };
     const credentials = new InMemoryPasswordCredentialLifecycleStore();
     native.passwordAuth = { config: { enabled: true }, store: credentials };
     native.passwordCredentialLifecycle = { config: { enabled: true }, store: credentials };
@@ -53,11 +61,12 @@ describe("native human auth HTTP seam", () => {
       deviceStore: new InMemoryDeviceStore(),
       nativeHumanAuth: native,
       cloudAdministrationPrisma: administrationPrisma,
+      runtimeBuildIdentity,
       resolveFreshSessionWorkspaces: async () => ({
-        userId, identityResolution: "EXACT_BOUND_PRINCIPAL", truncated: false,
-        workspaces: [{ organizationId: "org-native-api-1", workspaceId: "00000000-0000-4000-8000-000000000401", membershipId, displayName: "Main", role: "workspace_owner", status: "ACTIVE" }],
+        userId, identityResolution: "NEW_ONLY", truncated: false,
+        workspaces: [{ organizationId: "org-native-api-1", workspaceId: "00000000-0000-4000-8000-000000000401", membershipId, displayName: "Main", role: workspaceRole, status: "ACTIVE" }],
       }),
-      resolveMembership: async () => ({ membershipActive: true, role: "workspace_owner", membershipId, userId }),
+      resolveMembership: async () => ({ membershipActive: true, role: workspaceRole, membershipId, userId }),
     } as any);
 
     try {
@@ -104,6 +113,36 @@ describe("native human auth HTTP seam", () => {
       const workspaces = await app.inject({ method: "GET", url: "/v1/admin/workspaces", headers: { authorization: `Bearer ${token.json().access_token}` } });
       expect(workspaces.statusCode).toBe(200);
       expect(workspaces.json()).toMatchObject({ account: { userId, email }, workspaces: [{ role: "workspace_owner", status: "ACTIVE" }] });
+
+      const readback = await app.inject({ method: "GET", url: "/v1/admin/runtime/readback", headers: { authorization: `Bearer ${token.json().access_token}` } });
+      expect(readback.statusCode).toBe(200);
+      expect(readback.headers["cache-control"]).toBe("no-store");
+      expect(readback.json()).toEqual({
+        service: "planloop-cloud",
+        commitSha: "e90ca3d320ba25e851a30f370f54d99f7cb803b3",
+        branch: "main",
+        buildIdentityStatus: "PROVEN",
+      });
+
+      const publicHealth = await app.inject({ method: "GET", url: "/healthz" });
+      expect(publicHealth.json()).toEqual({ status: "ok", service: "planloop-cloud", contractVersion: "1.1" });
+      expect(JSON.stringify(publicHealth.json())).not.toContain("e90ca3d320ba25e851a30f370f54d99f7cb803b3");
+
+      const unauthenticatedReadback = await app.inject({ method: "GET", url: "/v1/admin/runtime/readback" });
+      expect(unauthenticatedReadback.statusCode).toBe(401);
+
+      const unboundedReadback = await app.inject({ method: "GET", url: "/v1/admin/runtime/readback?extra=ignored", headers: { authorization: `Bearer ${token.json().access_token}` } });
+      expect(unboundedReadback.statusCode).toBe(400);
+
+      runtimeBuildIdentity.schema = "wrong";
+      runtimeBuildIdentity.commitSha = "forged";
+      const malformedIdentityReadback = await app.inject({ method: "GET", url: "/v1/admin/runtime/readback", headers: { authorization: `Bearer ${token.json().access_token}` } });
+      expect(malformedIdentityReadback.statusCode).toBe(200);
+      expect(malformedIdentityReadback.json()).toEqual({ service: "planloop-cloud", commitSha: null, branch: null, buildIdentityStatus: "UNPROVEN" });
+
+      workspaceRole = "workspace_member";
+      const nonAdminReadback = await app.inject({ method: "GET", url: "/v1/admin/runtime/readback", headers: { authorization: `Bearer ${token.json().access_token}` } });
+      expect(nonAdminReadback.statusCode).toBe(403);
     } finally {
       await app.close();
     }
