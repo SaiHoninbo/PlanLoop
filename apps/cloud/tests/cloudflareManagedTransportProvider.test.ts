@@ -26,10 +26,19 @@ const bindingB = { ...bindingA, deviceId: "00000000-0000-4000-8000-000000000412"
 function fakeCloudflareApi(): CloudflareTunnelApi & { calls: Array<{ method: string; path: string; body?: unknown }> } {
   const tunnels = new Map<string, { id: string; name: string; configSrc: "cloudflare" }>();
   const dns = new Map<string, { id: string; type: "CNAME"; name: string; content: string; proxied: boolean }>();
+  const configurations = new Map<string, unknown>();
   const calls: Array<{ method: string; path: string; body?: unknown }> = [];
   let sequence = 0;
   return {
     calls,
+    listTunnelsByName: vi.fn(async (name) => {
+      calls.push({ method: "GET", path: `/cfd_tunnel?name=${name}` });
+      return [...tunnels.values()].filter(tunnel => tunnel.name === name);
+    }),
+    getTunnelConfiguration: vi.fn(async (tunnelId) => {
+      calls.push({ method: "GET", path: `/cfd_tunnel/${tunnelId}/configurations` });
+      return configurations.get(tunnelId) ?? { ingress: [] };
+    }),
     createTunnel: vi.fn(async ({ name }) => {
       sequence += 1;
       const id = `00000000-0000-4000-8000-0000000004${20 + sequence}`;
@@ -45,13 +54,14 @@ function fakeCloudflareApi(): CloudflareTunnelApi & { calls: Array<{ method: str
       return tunnel;
     }),
     updateTunnelConfiguration: vi.fn(async (tunnelId, input) => {
+      configurations.set(tunnelId, { ingress: [...input.ingress, { service: "http_status:404" }] });
       calls.push({ method: "PUT", path: `/cfd_tunnel/${tunnelId}/configurations`, body: input });
     }),
     getTunnelToken: vi.fn(async (tunnelId) => {
       calls.push({ method: "GET", path: `/cfd_tunnel/${tunnelId}/token` });
       return `cloudflare-token-${tunnelId}`.padEnd(48, "x");
     }),
-    listDnsCnameRecords: vi.fn(async (hostname) => {
+    listDnsRecords: vi.fn(async (hostname) => {
       calls.push({ method: "GET", path: `/dns_records?name=${hostname}` });
       const record = dns.get(hostname);
       return record ? [record] : [];
@@ -104,6 +114,11 @@ describe("Cloudflare managed transport provider", () => {
     expect(api.updateTunnelConfiguration).toHaveBeenCalledTimes(2);
     expect(api.createDnsCnameRecord).toHaveBeenCalledTimes(2);
     expect(api.getTunnelToken).toHaveBeenCalledTimes(2);
+    const firstWrite = api.calls.findIndex(call => call.method !== "GET");
+    expect(api.calls.slice(0, firstWrite).map(call => call.path)).toEqual([
+      `/dns_records?name=${first.tunnelHostname}`,
+      `/cfd_tunnel?name=${deriveCloudflareManagedTransportRoute(bindingA, "mcp.example.test").tunnelName}`,
+    ]);
     expect(JSON.stringify(api.calls)).not.toContain("test-api-token");
   });
 
@@ -116,9 +131,75 @@ describe("Cloudflare managed transport provider", () => {
     await provider.issue(bindingA, context);
     expect(api.createTunnel).toHaveBeenCalledTimes(1);
 
-    const mismatched: CloudflareTunnelApi = { ...api, listDnsCnameRecords: vi.fn(async () => [{ id: "dns-1", type: "CNAME", name: deriveCloudflareManagedTransportRoute(bindingB, "mcp.example.test").publicHostname, content: "wrong.cfargotunnel.com", proxied: true }]) };
+    const mismatched: CloudflareTunnelApi = { ...api, listDnsRecords: vi.fn(async () => [{ id: "dns-1", type: "CNAME", name: deriveCloudflareManagedTransportRoute(bindingB, "mcp.example.test").publicHostname, content: "wrong.cfargotunnel.com", proxied: true }]) };
     const mismatchProvider = new CloudflareManagedTransportBootstrapProvider({ accountId: "account-1", zoneId: "zone-1", apiToken: "test-api-token", managedBaseDomain: "mcp.example.test", api: mismatched, bindingStore: new InMemoryCloudflareManagedTransportBindingStore() });
     await expect(mismatchProvider.issue(bindingB, context)).rejects.toMatchObject({ code: "CLOUDFLARE_DNS_MISMATCH", httpStatus: 503 });
+  });
+
+  it.each(["foreign CNAME", "non-CNAME", "ambiguous DNS"])("rejects %s before any provider or binding write", async (scenario) => {
+    const api = fakeCloudflareApi();
+    const store = new InMemoryCloudflareManagedTransportBindingStore();
+    const route = deriveCloudflareManagedTransportRoute(bindingA, "mcp.example.test");
+    const foreign = { id: "foreign-record", type: scenario === "non-CNAME" ? "A" : "CNAME", name: route.publicHostname, content: "foreign.example.test", proxied: true };
+    api.listDnsRecords = vi.fn(async () => scenario === "ambiguous DNS" ? [foreign, { ...foreign, id: "other-record" }] : [foreign]);
+    const provider = new CloudflareManagedTransportBootstrapProvider({ accountId: "account-1", zoneId: "zone-1", apiToken: "test-api-token", managedBaseDomain: "mcp.example.test", api, bindingStore: store });
+    await expect(provider.issue(bindingA, { tunnelHostname: "ignored.example.test", ttlSeconds: 90, now: 0 })).rejects.toMatchObject({ code: scenario === "ambiguous DNS" ? "CLOUDFLARE_DNS_AMBIGUOUS" : "CLOUDFLARE_DNS_MISMATCH" });
+    expect(api.calls.filter(call => call.method !== "GET")).toEqual([]);
+    expect(api.createTunnel).not.toHaveBeenCalled();
+    expect(api.updateTunnelConfiguration).not.toHaveBeenCalled();
+    expect(api.createDnsCnameRecord).not.toHaveBeenCalled();
+    expect(api.getTunnelToken).not.toHaveBeenCalled();
+    await expect(store.find(bindingA)).resolves.toBeNull();
+  });
+
+  it.each(["unbound", "ambiguous", "wrong name", "local mode"])("rejects %s named tunnels before any provider or binding write", async (scenario) => {
+    const api = fakeCloudflareApi();
+    const store = new InMemoryCloudflareManagedTransportBindingStore();
+    const route = deriveCloudflareManagedTransportRoute(bindingA, "mcp.example.test");
+    const tunnel = { id: "00000000-0000-4000-8000-000000000490", name: scenario === "wrong name" ? "unrelated-tunnel" : route.tunnelName, configSrc: scenario === "local mode" ? "local" : "cloudflare" };
+    api.listTunnelsByName = vi.fn(async () => scenario === "ambiguous" ? [tunnel, { ...tunnel, id: "00000000-0000-4000-8000-000000000491" }] : [tunnel]);
+    const provider = new CloudflareManagedTransportBootstrapProvider({ accountId: "account-1", zoneId: "zone-1", apiToken: "test-api-token", managedBaseDomain: "mcp.example.test", api, bindingStore: store });
+    const code = scenario === "ambiguous" ? "CLOUDFLARE_TUNNEL_AMBIGUOUS" : scenario === "unbound" ? "CLOUDFLARE_PROVIDER_BINDING_CONFLICT" : "CLOUDFLARE_TUNNEL_BINDING_MISMATCH";
+    await expect(provider.issue(bindingA, { tunnelHostname: "ignored.example.test", ttlSeconds: 90, now: 0 })).rejects.toMatchObject({ code });
+    expect(api.calls.filter(call => call.method !== "GET")).toEqual([]);
+    expect(api.createTunnel).not.toHaveBeenCalled();
+    expect(api.updateTunnelConfiguration).not.toHaveBeenCalled();
+    expect(api.getTunnelToken).not.toHaveBeenCalled();
+    await expect(store.find(bindingA)).resolves.toBeNull();
+  });
+
+  it.each(["other hostname", "other service", "other ingress", "origin policy", "tunnel policy"])("preserves an existing bound tunnel when its %s is outside scope", async (scenario) => {
+    const api = fakeCloudflareApi();
+    const store = new InMemoryCloudflareManagedTransportBindingStore();
+    const provider = new CloudflareManagedTransportBootstrapProvider({ accountId: "account-1", zoneId: "zone-1", apiToken: "test-api-token", managedBaseDomain: "mcp.example.test", api, bindingStore: store });
+    const context = { tunnelHostname: "ignored.example.test", ttlSeconds: 90, now: 0 };
+    await provider.issue(bindingA, context);
+    const before = await store.find(bindingA);
+    const route = deriveCloudflareManagedTransportRoute(bindingA, "mcp.example.test");
+    const rule = { hostname: scenario === "other hostname" ? "other.example.test" : route.publicHostname, service: scenario === "other service" ? "http://127.0.0.1:9000" : route.target };
+    const configuration = scenario === "tunnel policy"
+      ? { ingress: [rule, { service: "http_status:404" }], "warp-routing": { enabled: true } }
+      : { ingress: scenario === "other ingress" ? [rule, { hostname: "other.example.test", service: route.target }, { service: "http_status:404" }] : [{ ...rule, ...(scenario === "origin policy" ? { originRequest: { noTLSVerify: true } } : {}) }, { service: "http_status:404" }] };
+    api.getTunnelConfiguration = vi.fn(async () => configuration);
+    api.calls.length = 0;
+    vi.mocked(api.getTunnelToken).mockClear();
+    await expect(provider.issue(bindingA, context)).rejects.toMatchObject({ code: "CLOUDFLARE_TUNNEL_CONFIGURATION_MISMATCH" });
+    expect(api.calls.filter(call => call.method !== "GET")).toEqual([]);
+    expect(api.getTunnelToken).not.toHaveBeenCalled();
+    await expect(store.find(bindingA)).resolves.toEqual(before);
+  });
+
+  it("stops on a DNS race without overwriting the record or issuing a token", async () => {
+    const api = fakeCloudflareApi();
+    const store = new InMemoryCloudflareManagedTransportBindingStore();
+    const route = deriveCloudflareManagedTransportRoute(bindingA, "mcp.example.test");
+    api.listDnsRecords = vi.fn().mockResolvedValueOnce([]).mockResolvedValueOnce([{ id: "raced-record", type: "CNAME", name: route.publicHostname, content: "foreign.cfargotunnel.com", proxied: true }]);
+    const provider = new CloudflareManagedTransportBootstrapProvider({ accountId: "account-1", zoneId: "zone-1", apiToken: "test-api-token", managedBaseDomain: "mcp.example.test", api, bindingStore: store });
+    await expect(provider.issue(bindingA, { tunnelHostname: "ignored.example.test", ttlSeconds: 90, now: 0 })).rejects.toMatchObject({ code: "CLOUDFLARE_DNS_MISMATCH" });
+    expect(api.createDnsCnameRecord).not.toHaveBeenCalled();
+    expect(api.updateDnsCnameRecord).not.toHaveBeenCalled();
+    expect(api.getTunnelToken).not.toHaveBeenCalled();
+    await expect(store.find(bindingA)).resolves.toMatchObject({ state: "PROVISIONING" });
   });
 
   it("fails closed for invalid authority bindings, remote tunnel mismatch, and local tunnel mode", async () => {
@@ -196,6 +277,7 @@ describe("Cloudflare managed transport provider", () => {
   it("uses the documented native-fetch API paths for tunnel, configuration, DNS, token, and connector readback", async () => {
     const tunnelId = "00000000-0000-4000-8000-000000000477";
     const connectorId = "00000000-0000-4000-8000-000000000478";
+    const tunnelName = deriveCloudflareManagedTransportRoute(bindingA, "mcp.example.test").tunnelName;
     const requests: Array<{ url: string; method: string; body: string | undefined; authorization: string | null }> = [];
     const fetchImpl = vi.fn(async (input: string | URL, init?: RequestInit) => {
       const url = String(input);
@@ -203,10 +285,12 @@ describe("Cloudflare managed transport provider", () => {
       const body = typeof init?.body === "string" ? init.body : undefined;
       const headers = new Headers(init?.headers);
       requests.push({ url, method, body, authorization: headers.get("authorization") });
+      if (method === "GET" && url.includes("/cfd_tunnel?")) return apiResponse([{ id: tunnelId, name: tunnelName, config_src: "cloudflare" }]);
       if (method === "POST" && url.endsWith("/cfd_tunnel")) return apiResponse({ id: tunnelId, name: "planloop-test", config_src: "cloudflare" });
       if (method === "GET" && url.endsWith(`/cfd_tunnel/${tunnelId}`)) return apiResponse({ id: tunnelId, config_src: "cloudflare", status: "healthy" });
       if (method === "PATCH" && url.endsWith(`/cfd_tunnel/${tunnelId}`)) return apiResponse({ id: tunnelId, config_src: "cloudflare", status: "healthy" });
       if (method === "PUT" && url.endsWith(`/cfd_tunnel/${tunnelId}/configurations`)) return apiResponse({});
+      if (method === "GET" && url.endsWith(`/cfd_tunnel/${tunnelId}/configurations`)) return apiResponse({ tunnel_id: tunnelId, config: { ingress: [{ hostname: "pl-test.mcp.example.test", service: "http://127.0.0.1:8888" }, { service: "http_status:404" }] } });
       if (method === "GET" && url.endsWith(`/cfd_tunnel/${tunnelId}/token`)) return apiResponse("f".repeat(48));
       if (method === "GET" && url.includes("/dns_records?")) return apiResponse([]);
       if (method === "POST" && url.endsWith("/dns_records")) return apiResponse({ id: "dns-1", type: "CNAME", name: "pl-test.mcp.example.test", content: `${tunnelId}.cfargotunnel.com`, proxied: true });
@@ -217,11 +301,13 @@ describe("Cloudflare managed transport provider", () => {
       return apiResponse({ error: "unhandled" }, 500);
     });
     const client = new CloudflareApiClient({ accountId: "account-1", zoneId: "zone-1", apiToken: "secret-api-token", apiBaseUrl: "https://api.example.test", fetch: fetchImpl });
+    await expect(client.listTunnelsByName(tunnelName)).resolves.toMatchObject([{ id: tunnelId, name: tunnelName, configSrc: "cloudflare" }]);
     const tunnel = await client.createTunnel({ name: "planloop-test", configSrc: "cloudflare" });
     await client.getTunnel(tunnel.id);
+    await expect(client.getTunnelConfiguration(tunnel.id)).resolves.toMatchObject({ ingress: [{ hostname: "pl-test.mcp.example.test" }, { service: "http_status:404" }] });
     await client.updateTunnelConfiguration(tunnel.id, { ingress: [{ hostname: "pl-test.mcp.example.test", service: "http://127.0.0.1:8888" }] });
     await client.getTunnelToken(tunnel.id);
-    await client.listDnsCnameRecords("pl-test.mcp.example.test");
+    await client.listDnsRecords("pl-test.mcp.example.test");
     await client.createDnsCnameRecord({ hostname: "pl-test.mcp.example.test", target: `${tunnel.id}.cfargotunnel.com`, proxied: true });
     await client.updateDnsCnameRecord("dns-1", { hostname: "pl-test.mcp.example.test", target: `${tunnel.id}.cfargotunnel.com`, proxied: true });
     await client.listConnections(tunnel.id);
@@ -230,8 +316,10 @@ describe("Cloudflare managed transport provider", () => {
     const rotatedToken = await client.rotateTunnelToken(tunnel.id);
     expect(rotatedToken).toBe("f".repeat(48));
     expect(requests.map(request => `${request.method} ${new URL(request.url).pathname}`)).toEqual([
+      "GET /accounts/account-1/cfd_tunnel",
       "POST /accounts/account-1/cfd_tunnel",
       `GET /accounts/account-1/cfd_tunnel/${tunnelId}`,
+      `GET /accounts/account-1/cfd_tunnel/${tunnelId}/configurations`,
       `PUT /accounts/account-1/cfd_tunnel/${tunnelId}/configurations`,
       `GET /accounts/account-1/cfd_tunnel/${tunnelId}/token`,
       "GET /zones/zone-1/dns_records",
@@ -243,9 +331,31 @@ describe("Cloudflare managed transport provider", () => {
       `PATCH /accounts/account-1/cfd_tunnel/${tunnelId}`,
       `GET /accounts/account-1/cfd_tunnel/${tunnelId}/token`,
     ]);
+    const dnsQuery = new URL(requests.find(request => request.url.includes("/dns_records?"))!.url).searchParams;
+    expect(dnsQuery.get("name.exact")).toBe("pl-test.mcp.example.test");
+    expect(dnsQuery.has("type")).toBe(false);
+    const tunnelQuery = new URL(requests[0].url).searchParams;
+    expect(tunnelQuery.get("name")).toBe(tunnelName);
+    expect(tunnelQuery.get("is_deleted")).toBe("false");
+    expect(tunnelQuery.get("per_page")).toBe("2");
+    const ingressRequest = requests.find(request => request.method === "PUT" && request.url.endsWith("/configurations"))!;
+    expect(JSON.parse(ingressRequest.body!)).toEqual({ config: { ingress: [{ hostname: "pl-test.mcp.example.test", service: "http://127.0.0.1:8888" }, { service: "http_status:404" }] } });
     expect(requests.every(request => request.authorization === "Bearer secret-api-token")).toBe(true);
     expect(JSON.stringify(requests)).not.toContain("tunnel-token");
     expect(JSON.stringify(client)).not.toContain("secret-api-token");
+  });
+
+  it.each(["DNS", "tunnel"])("rejects an incomplete %s uniqueness readback", async (lookup) => {
+    const fetchImpl = vi.fn(async (_input: string | URL, _init?: RequestInit) => new Response(JSON.stringify({ success: true, result: [], result_info: { total_count: 3 } }), { status: 200, headers: { "content-type": "application/json" } }));
+    const client = new CloudflareApiClient({ accountId: "account-1", zoneId: "zone-1", apiToken: "secret-api-token", apiBaseUrl: "https://api.example.test", fetch: fetchImpl });
+    const route = deriveCloudflareManagedTransportRoute(bindingA, "mcp.example.test");
+    await expect(lookup === "DNS" ? client.listDnsRecords(route.publicHostname) : client.listTunnelsByName(route.tunnelName)).rejects.toMatchObject({ code: "CLOUDFLARE_RESPONSE_INVALID" });
+    expect(fetchImpl.mock.calls.every(([, init]) => init?.method === "GET")).toBe(true);
+  });
+
+  it("rejects a configuration readback for another tunnel", async () => {
+    const client = new CloudflareApiClient({ accountId: "account-1", zoneId: "zone-1", apiToken: "secret-api-token", apiBaseUrl: "https://api.example.test", fetch: vi.fn(async () => apiResponse({ tunnel_id: "00000000-0000-4000-8000-000000000499", config: { ingress: [] } })) });
+    await expect(client.getTunnelConfiguration("00000000-0000-4000-8000-000000000490")).rejects.toMatchObject({ code: "CLOUDFLARE_RESPONSE_INVALID" });
   });
 });
 

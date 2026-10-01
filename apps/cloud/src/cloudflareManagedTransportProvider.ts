@@ -65,11 +65,13 @@ export interface CloudflareConnector {
 }
 
 export interface CloudflareTunnelApi {
+  listTunnelsByName(name: string): Promise<readonly CloudflareTunnelSummary[]>;
   createTunnel(input: { name: string; configSrc: "cloudflare" }): Promise<CloudflareTunnelSummary>;
   getTunnel(tunnelId: string): Promise<CloudflareTunnelSummary>;
+  getTunnelConfiguration(tunnelId: string): Promise<unknown>;
   updateTunnelConfiguration(tunnelId: string, input: { ingress: readonly [{ hostname: string; service: "http://127.0.0.1:8888" }] }): Promise<void>;
   getTunnelToken(tunnelId: string): Promise<string>;
-  listDnsCnameRecords(hostname: string): Promise<readonly CloudflareDnsRecord[]>;
+  listDnsRecords(hostname: string): Promise<readonly CloudflareDnsRecord[]>;
   createDnsCnameRecord(input: { hostname: string; target: string; proxied: boolean }): Promise<CloudflareDnsRecord>;
   updateDnsCnameRecord(recordId: string, input: { hostname: string; target: string; proxied: boolean }): Promise<CloudflareDnsRecord>;
   listConnections(tunnelId: string): Promise<readonly CloudflareConnector[]>;
@@ -229,7 +231,7 @@ export class CloudflareApiClient implements CloudflareTunnelApi {
     return `/accounts/${encodeURIComponent(this.#accountId)}${path}`;
   }
 
-  private async request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  private async request<T>(method: string, path: string, body?: unknown, uniqueLookup = false): Promise<T> {
     let response: Response;
     try {
       response = await this.fetchImpl(`${this.baseUrl}${path}`, {
@@ -256,7 +258,21 @@ export class CloudflareApiClient implements CloudflareTunnelApi {
     if (!isRecord(payload) || payload.success !== true || !("result" in payload)) {
       throw providerError("CLOUDFLARE_RESPONSE_INVALID", "Cloudflare returned an unsuccessful response");
     }
+    if (uniqueLookup && isRecord(payload.result_info) && payload.result_info.total_count !== undefined) {
+      const count = payload.result_info.total_count;
+      if (!Number.isSafeInteger(count) || (count as number) < 0 || !Array.isArray(payload.result) || count !== payload.result.length) {
+        throw providerError("CLOUDFLARE_RESPONSE_INVALID", "Cloudflare lookup scope is incomplete");
+      }
+    }
     return payload.result as T;
+  }
+
+  async listTunnelsByName(name: string): Promise<readonly CloudflareTunnelSummary[]> {
+    if (!/^planloop-[0-9a-f]{32}$/.test(name)) throw providerError("CLOUDFLARE_PROVIDER_CONFIGURATION_INVALID", "tunnel name is invalid");
+    const query = new URLSearchParams({ name, is_deleted: "false", per_page: "2", page: "1" });
+    const result = await this.request<unknown>("GET", this.accountPath(`/cfd_tunnel?${query.toString()}`), undefined, true);
+    if (!Array.isArray(result)) throw providerError("CLOUDFLARE_RESPONSE_INVALID", "Cloudflare returned invalid tunnel candidates");
+    return result.map(parseTunnelSummary);
   }
 
   async createTunnel(input: { name: string; configSrc: "cloudflare" }): Promise<CloudflareTunnelSummary> {
@@ -271,9 +287,18 @@ export class CloudflareApiClient implements CloudflareTunnelApi {
     return parseTunnelSummary(await this.request<unknown>("GET", this.accountPath(`/cfd_tunnel/${encodeURIComponent(tunnelId)}`)));
   }
 
+  async getTunnelConfiguration(tunnelId: string): Promise<unknown> {
+    if (!UUID.test(tunnelId)) throw providerError("CLOUDFLARE_PROVIDER_BINDING_INVALID", "tunnel id is invalid");
+    const result = await this.request<unknown>("GET", this.accountPath(`/cfd_tunnel/${encodeURIComponent(tunnelId)}/configurations`));
+    if (!isRecord(result) || !isRecord(result.config) || (result.tunnel_id !== undefined && result.tunnel_id !== tunnelId)) {
+      throw providerError("CLOUDFLARE_RESPONSE_INVALID", "Cloudflare returned invalid tunnel configuration");
+    }
+    return result.config;
+  }
+
   async updateTunnelConfiguration(tunnelId: string, input: { ingress: readonly [{ hostname: string; service: "http://127.0.0.1:8888" }] }): Promise<void> {
     if (!UUID.test(tunnelId) || input.ingress.length !== 1 || !isManagedTransportBootstrapHostname(input.ingress[0].hostname)) throw providerError("CLOUDFLARE_PROVIDER_CONFIGURATION_INVALID", "tunnel ingress is invalid");
-    await this.request("PUT", this.accountPath(`/cfd_tunnel/${encodeURIComponent(tunnelId)}/configurations`), { config: { ingress: input.ingress } });
+    await this.request("PUT", this.accountPath(`/cfd_tunnel/${encodeURIComponent(tunnelId)}/configurations`), { config: { ingress: [...input.ingress, { service: "http_status:404" }] } });
   }
 
   async getTunnelToken(tunnelId: string): Promise<string> {
@@ -283,10 +308,11 @@ export class CloudflareApiClient implements CloudflareTunnelApi {
     return token;
   }
 
-  async listDnsCnameRecords(hostname: string): Promise<readonly CloudflareDnsRecord[]> {
+  async listDnsRecords(hostname: string): Promise<readonly CloudflareDnsRecord[]> {
     if (!isManagedTransportBootstrapHostname(hostname)) throw providerError("CLOUDFLARE_PROVIDER_CONFIGURATION_INVALID", "DNS hostname is invalid");
-    const query = new URLSearchParams({ type: "CNAME", name: hostname, per_page: "100" });
-    const result = await this.request<unknown>("GET", `/zones/${encodeURIComponent(this.#zoneId)}/dns_records?${query.toString()}`);
+    // Read every record type at the exact hostname, including conflicting A/AAAA records.
+    const query = new URLSearchParams({ "name.exact": hostname, per_page: "2", page: "1" });
+    const result = await this.request<unknown>("GET", `/zones/${encodeURIComponent(this.#zoneId)}/dns_records?${query.toString()}`, undefined, true);
     if (!Array.isArray(result)) throw providerError("CLOUDFLARE_RESPONSE_INVALID", "Cloudflare returned invalid DNS records");
     return result.map(parseDnsRecord);
   }
@@ -460,15 +486,40 @@ export class CloudflareManagedTransportBootstrapProvider implements ManagedTrans
     if (!isManagedTransportBootstrapHostname(this.managedBaseDomain)) throw providerError("CLOUDFLARE_PROVIDER_CONFIGURATION_INVALID", "managed base domain is invalid");
   }
 
-  private async ensureDns(route: CloudflareManagedTransportRoute, tunnelId: string): Promise<void> {
-    const target = `${tunnelId}.cfargotunnel.com`;
-    const records = await this.api.listDnsCnameRecords(route.publicHostname);
-    if (records.length > 1) throw providerError("CLOUDFLARE_DNS_AMBIGUOUS", "managed transport hostname has multiple CNAME records");
+  private assertDnsScope(records: readonly CloudflareDnsRecord[], route: CloudflareManagedTransportRoute, tunnelId?: string): void {
+    if (records.length > 1) throw providerError("CLOUDFLARE_DNS_AMBIGUOUS", "managed transport hostname has multiple DNS records");
     if (records.length === 1) {
       const record = records[0];
-      if (record.type !== "CNAME" || record.name !== route.publicHostname || record.content !== target || record.proxied !== true) throw providerError("CLOUDFLARE_DNS_MISMATCH", "managed transport hostname is bound to a different DNS target");
-      return;
+      if (!tunnelId || record.type !== "CNAME" || record.name !== route.publicHostname || record.content !== `${tunnelId}.cfargotunnel.com` || record.proxied !== true) {
+        throw providerError("CLOUDFLARE_DNS_MISMATCH", "managed transport hostname is bound to a different DNS target");
+      }
     }
+  }
+
+  private assertConfigurationScope(configuration: unknown, route: CloudflareManagedTransportRoute): void {
+    if (!isRecord(configuration) || Object.entries(configuration).some(([key, value]) => key !== "ingress" && (!isRecord(value) || Object.keys(value).length !== 0))) {
+      throw providerError("CLOUDFLARE_TUNNEL_CONFIGURATION_MISMATCH", "tunnel has configuration outside this endpoint scope");
+    }
+    const ingress = configuration.ingress ?? [];
+    if (!Array.isArray(ingress) || ingress.length > 2) throw providerError("CLOUDFLARE_TUNNEL_CONFIGURATION_MISMATCH", "tunnel has unrelated ingress rules");
+    let routed = false;
+    let catchAll = false;
+    for (const [index, rule] of ingress.entries()) {
+      if (!isRecord(rule) || Object.entries(rule).some(([key, value]) => !["hostname", "service"].includes(key) && (key !== "originRequest" || !isRecord(value) || Object.keys(value).length !== 0))) {
+        throw providerError("CLOUDFLARE_TUNNEL_CONFIGURATION_MISMATCH", "tunnel ingress has unrelated policy");
+      }
+      if (!routed && !catchAll && rule.hostname === route.publicHostname && rule.service === route.target) routed = true;
+      else if (!catchAll && index === ingress.length - 1 && rule.hostname === undefined && rule.service === "http_status:404") catchAll = true;
+      else throw providerError("CLOUDFLARE_TUNNEL_CONFIGURATION_MISMATCH", "tunnel ingress does not match this endpoint");
+    }
+  }
+
+  private async ensureDns(route: CloudflareManagedTransportRoute, tunnelId: string): Promise<void> {
+    const target = `${tunnelId}.cfargotunnel.com`;
+    const records = await this.api.listDnsRecords(route.publicHostname);
+    // Recheck immediately before DNS creation to reject a race; never overwrite.
+    this.assertDnsScope(records, route, tunnelId);
+    if (records.length === 1) return;
     const created = await this.api.createDnsCnameRecord({ hostname: route.publicHostname, target, proxied: true });
     if (created.type !== "CNAME" || created.name !== route.publicHostname || created.content !== target || created.proxied !== true) throw providerError("CLOUDFLARE_DNS_MISMATCH", "Cloudflare returned a mismatched DNS record");
   }
@@ -480,14 +531,26 @@ export class CloudflareManagedTransportBootstrapProvider implements ManagedTrans
     if (binding && (!bindingMatchesInput(binding, input) || binding.providerType !== CLOUDFLARE_PROVIDER_TYPE)) throw providerError("CLOUDFLARE_PROVIDER_BINDING_CORRUPT", "Cloudflare provider binding does not match the endpoint authority");
     if (binding?.state === "RETIRED") binding = null;
 
+    // Complete readonly conflict checks before the first provider or binding write.
+    this.assertDnsScope(await this.api.listDnsRecords(route.publicHostname), route, binding?.tunnelId);
+    const namedTunnels = await this.api.listTunnelsByName(route.tunnelName);
+    if (namedTunnels.length > 1) throw providerError("CLOUDFLARE_TUNNEL_AMBIGUOUS", "managed tunnel name has multiple identities");
+    if (namedTunnels.some(candidate => !UUID.test(candidate.id) || candidate.name !== route.tunnelName || candidate.configSrc !== "cloudflare")) {
+      throw providerError("CLOUDFLARE_TUNNEL_BINDING_MISMATCH", "named tunnel identity does not match the endpoint route");
+    }
     let tunnel: CloudflareTunnelSummary;
     if (binding) {
       if (binding.publicHostname !== route.publicHostname) throw providerError("CLOUDFLARE_PROVIDER_BINDING_CONFLICT", "endpoint route changed unexpectedly");
+      if (namedTunnels.length !== 1 || namedTunnels[0].id !== binding.tunnelId) throw providerError("CLOUDFLARE_TUNNEL_BINDING_MISMATCH", "bound tunnel is not the unique endpoint tunnel");
       tunnel = await this.api.getTunnel(binding.tunnelId);
       if (tunnel.id !== binding.tunnelId) throw providerError("CLOUDFLARE_TUNNEL_BINDING_MISMATCH", "Cloudflare returned a different tunnel identity");
       if (tunnel.configSrc !== "cloudflare") throw providerError("CLOUDFLARE_TUNNEL_MODE_MISMATCH", "endpoint route is attached to a tunnel without remote management");
+      if (tunnel.name !== route.tunnelName) throw providerError("CLOUDFLARE_TUNNEL_BINDING_MISMATCH", "bound tunnel name differs from the endpoint route");
+      this.assertConfigurationScope(await this.api.getTunnelConfiguration(tunnel.id), route);
     } else {
+      if (namedTunnels.length !== 0) throw providerError("CLOUDFLARE_PROVIDER_BINDING_CONFLICT", "an unbound tunnel already owns the endpoint name");
       tunnel = await this.api.createTunnel({ name: route.tunnelName, configSrc: "cloudflare" });
+      if (!UUID.test(tunnel.id) || tunnel.name !== route.tunnelName || tunnel.configSrc !== "cloudflare") throw providerError("CLOUDFLARE_TUNNEL_BINDING_MISMATCH", "created tunnel differs from the verified endpoint route");
       await this.bindingStore.save({ organizationId: input.organizationId, deviceId: input.deviceId, endpointIdentity: input.endpointIdentity, tunnelId: tunnel.id, publicHostname: route.publicHostname, providerType: CLOUDFLARE_PROVIDER_TYPE, state: "PROVISIONING", updatedAt: new Date(context.now).toISOString() });
     }
     await this.api.updateTunnelConfiguration(tunnel.id, { ingress: [{ hostname: route.publicHostname, service: route.target }] });
