@@ -11,7 +11,7 @@ import {
   validatePasswordInput,
   verifyPlanLoopPassword,
 } from "./passwordAuthService.js";
-import type { ValidatedCloudIdentity } from "./providerBinding.js";
+import type { PublicProviderMetadata, ValidatedCloudIdentity } from "./providerBinding.js";
 
 type OperatorRole = "platform_operator" | "workspace_owner" | "workspace_admin";
 
@@ -194,6 +194,22 @@ export interface NativeHumanAuthRuntime {
   generateVerificationCode?: () => string;
   passwordAuth?: PasswordAuthRuntime;
   passwordCredentialLifecycle?: PasswordCredentialLifecycleRuntime;
+}
+
+/** Public Desktop contract for the same Native runtime that owns authorize/token. */
+export function readNativeHumanProviderMetadata(runtime: NativeHumanAuthRuntime): PublicProviderMetadata {
+  assertConfigured(runtime);
+  return {
+    providerBindingId: PLANLOOP_NATIVE_HUMAN_AUTH_PROVIDER_ID,
+    authorizationIssuer: runtime.config.issuer,
+    canonicalAudience: runtime.config.audience,
+    authorizationEndpoint: new URL("/v1/auth/human/authorize", runtime.config.issuer).toString(),
+    tokenEndpoint: new URL("/v1/auth/human/token", runtime.config.issuer).toString(),
+    clientId: PLANLOOP_NATIVE_HUMAN_AUTH_CLIENT_ID,
+    scopes: ["openid"],
+    pkceMethod: "S256",
+    redirectUri: PLANLOOP_NATIVE_HUMAN_AUTH_REDIRECT_URI,
+  };
 }
 
 export interface NativeHumanAuthMembershipResolver {

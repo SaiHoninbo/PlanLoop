@@ -58,6 +58,7 @@ import {
   changeNativeHumanPassword,
   completeNativeHumanToken,
   normalizeCanonicalHumanEmail,
+  readNativeHumanProviderMetadata,
   requestNativeHumanVerificationCode,
   resolveNativeHumanPrincipalByEmail,
   resolveNativeHumanPrincipalFromValidatedBearer,
@@ -1090,16 +1091,25 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
 
   app.post("/v1/identity/providers/discovery", async (request, reply) => {
     try {
+      reply.header("cache-control", "no-store");
+      const native = dependencies.nativeHumanAuth;
+      if (!native) throw new CloudDomainError("HUMAN_AUTH_NATIVE_REQUIRED", "PlanLoop native human authentication is required", 503);
       const body = discoverySchema.parse(request.body);
       const store = dependencies.providerStore;
       if (!store.findPublicProviders) {
         throw new CloudDomainError("PROVIDER_DISCOVERY_UNAVAILABLE", "provider discovery is not configured", 503);
       }
       const result = await store.findPublicProviders(body.organizationSlug);
-      if (!result || result.providers.length === 0) {
+      if (!result || result.organizationId !== native.config.organizationId) {
         throw new CloudDomainError("ORGANIZATION_NOT_FOUND", "organization was not found", 404);
       }
-      return reply.send(result);
+      // The active Organization is resolved from persisted state. Login
+      // metadata comes from Native Auth, independent of retired provider rows.
+      return reply.send({
+        organizationId: result.organizationId,
+        organizationSlug: result.organizationSlug,
+        providers: [readNativeHumanProviderMetadata(native)],
+      });
     } catch (error) {
       const domain = asCloudError(error, "PROVIDER_DISCOVERY_UNAVAILABLE", 503);
       return reply.code(domain.httpStatus).send({ error: domain.code });
