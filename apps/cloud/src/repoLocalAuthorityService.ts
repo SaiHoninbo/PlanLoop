@@ -84,9 +84,12 @@ export async function declareRepositoryForDevice(prisma: PrismaClient, input: De
     if (repository && (repository.workspaceId !== input.workspaceId || repository.organizationId !== input.organizationId || repository.status !== "ACTIVE")) throw new CloudDomainError("REPOSITORY_BINDING_MISMATCH", "repository is outside the requested workspace", 403);
     if (!repository) {
       repository = await tx.logicalRepository.create({ data: { id: randomUUID(), organizationId: input.organizationId, workspaceId: input.workspaceId, logicalKey: input.logicalKey, displayName: input.displayName, normalizedRemoteIdentity: remote, defaultBranch, status: "ACTIVE" } });
-    } else if ((repository.normalizedRemoteIdentity && repository.normalizedRemoteIdentity !== remote) || (repository.defaultBranch && repository.defaultBranch !== defaultBranch)) {
+    } else if (
+      (repository.normalizedRemoteIdentity && normalizeRemote(repository.normalizedRemoteIdentity) !== remote) ||
+      (repository.defaultBranch && repository.defaultBranch !== defaultBranch)
+    ) {
       throw new CloudDomainError("REPOSITORY_IDENTITY_MISMATCH", "repository identity does not match the declaration", 409);
-    } else if (!repository.normalizedRemoteIdentity || !repository.defaultBranch) {
+    } else if (repository.normalizedRemoteIdentity !== remote || !repository.defaultBranch) {
       repository = await tx.logicalRepository.update({ where: { id: repository.id }, data: { normalizedRemoteIdentity: remote, defaultBranch } });
     }
     const existingAliases = await tx.repositoryAlias.findMany({ where: { workspaceId: input.workspaceId, normalizedAlias: { in: aliases } } });

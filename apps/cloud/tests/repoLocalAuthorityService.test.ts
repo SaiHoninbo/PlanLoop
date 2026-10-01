@@ -15,12 +15,117 @@ const base = {
   canonicalRepoPathHash: "a".repeat(64),
 };
 
+function declarationFixture(repositoryOverrides: Record<string, unknown> = {}) {
+  const repository: Record<string, any> = {
+    id: "00000000-0000-4000-8000-000000000007",
+    organizationId: base.organizationId,
+    workspaceId: base.workspaceId,
+    logicalKey: base.logicalKey,
+    displayName: base.displayName,
+    status: "ACTIVE",
+    normalizedRemoteIdentity: "https://github.com/example/planloop",
+    defaultBranch: null,
+    ...repositoryOverrides,
+  };
+  const repositoryUpdates: unknown[] = [];
+  const locations: Record<string, unknown>[] = [];
+  const aliases: Record<string, unknown>[] = [{
+    id: "00000000-0000-4000-8000-000000000008",
+    workspaceId: base.workspaceId,
+    organizationId: base.organizationId,
+    repositoryId: repository.id,
+    kind: "CANONICAL",
+    alias: "planloop",
+    normalizedAlias: "planloop",
+  }];
+  const now = new Date(Date.now() + 60_000);
+  const tx = {
+    $queryRaw: async () => [],
+    organization: { findUnique: async () => ({ id: base.organizationId, active: true }) },
+    workspace: {
+      findUnique: async () => ({ id: base.workspaceId, organizationId: base.organizationId, active: true, registryRevision: 4, organization: { active: true } }),
+      update: async () => ({ registryRevision: 5 }),
+    },
+    membership: { findUnique: async () => ({ id: base.membershipId, workspaceId: base.workspaceId, status: "ACTIVE" }) },
+    device: { findUnique: async () => ({ id: base.deviceId, organizationId: base.organizationId, workspaceId: base.workspaceId, membershipId: base.membershipId, status: "ACTIVE", desktopLeaseExpiresAt: now }) },
+    logicalRepository: {
+      findUnique: async () => repository,
+      update: async ({ data }: { data: Record<string, unknown> }) => {
+        repositoryUpdates.push(data);
+        Object.assign(repository, data);
+        return repository;
+      },
+    },
+    repositoryAlias: {
+      findMany: async () => aliases,
+      deleteMany: async () => ({ count: 0 }),
+      upsert: async ({ create, update }: { create: Record<string, unknown>; update: Record<string, unknown> }) => ({ ...create, ...update }),
+    },
+    deviceRepositoryLocation: {
+      findUnique: async () => null,
+      upsert: async ({ create }: { create: Record<string, unknown> }) => {
+        const location = { ...create, id: "00000000-0000-4000-8000-000000000009", locationRevision: 1, observedAt: new Date("2026-10-02T00:00:00.000Z") };
+        locations.push(location);
+        return location;
+      },
+    },
+    controlSession: { findMany: async () => [] },
+    auditEvent: { create: async () => ({ id: "00000000-0000-4000-8000-000000000010" }) },
+  };
+  const prisma = { $transaction: async (callback: (transaction: typeof tx) => Promise<unknown>) => callback(tx) };
+  return { prisma: prisma as never, repository, repositoryUpdates, locations };
+}
+
 describe("repo-local authority service", () => {
   it("rejects invalid local identity before opening a transaction", async () => {
     const prisma = { $transaction: async () => { throw new Error("transaction should not be opened"); } } as never;
     await expect(declareRepositoryForDevice(prisma, { ...base, canonicalAlias: "../escape" })).rejects.toMatchObject({ code: "INVALID_REPOSITORY_ALIAS" });
     await expect(declareRepositoryForDevice(prisma, { ...base, normalizedRemoteIdentity: "file:///secret" })).rejects.toMatchObject({ code: "INVALID_REPOSITORY_REMOTE" });
+    await expect(declareRepositoryForDevice(prisma, { ...base, normalizedRemoteIdentity: "https://user:secret@github.com/example/planloop.git" })).rejects.toMatchObject({ code: "INVALID_REPOSITORY_REMOTE" });
     await expect(declareRepositoryForDevice(prisma, { ...base, canonicalRepoPathHash: "not-a-digest" })).rejects.toMatchObject({ code: "INVALID_REPOSITORY_LOCATION" });
+  });
+
+  it("accepts a semantically matching mixed-case .git remote and canonicalizes the stored value", async () => {
+    const fixture = declarationFixture({ normalizedRemoteIdentity: "https://github.com/SaiHoninbo/PlanLoop.git" });
+    const result = await declareRepositoryForDevice(fixture.prisma, {
+      ...base,
+      normalizedRemoteIdentity: "https://github.com/saihoninbo/planloop",
+    });
+
+    expect(fixture.repository).toMatchObject({ normalizedRemoteIdentity: "https://github.com/saihoninbo/planloop", defaultBranch: "main" });
+    expect(fixture.repositoryUpdates).toEqual([{ normalizedRemoteIdentity: "https://github.com/saihoninbo/planloop", defaultBranch: "main" }]);
+    expect(result).toMatchObject({ normalizedRemoteIdentity: "https://github.com/saihoninbo/planloop", defaultBranch: "main" });
+    expect(fixture.locations).toHaveLength(1);
+  });
+
+  it("accepts an already canonical remote while filling the unset branch", async () => {
+    const fixture = declarationFixture({ normalizedRemoteIdentity: "https://github.com/example/planloop" });
+    await expect(declareRepositoryForDevice(fixture.prisma, base)).resolves.toMatchObject({
+      normalizedRemoteIdentity: "https://github.com/example/planloop",
+      defaultBranch: "main",
+    });
+    expect(fixture.repositoryUpdates).toEqual([{ normalizedRemoteIdentity: "https://github.com/example/planloop", defaultBranch: "main" }]);
+  });
+
+  it("rejects a different repository remote without writing", async () => {
+    const fixture = declarationFixture({ normalizedRemoteIdentity: "https://github.com/another-owner/other-repository.git" });
+    await expect(declareRepositoryForDevice(fixture.prisma, base)).rejects.toMatchObject({ code: "REPOSITORY_IDENTITY_MISMATCH" });
+    expect(fixture.repositoryUpdates).toEqual([]);
+    expect(fixture.locations).toEqual([]);
+  });
+
+  it("rejects an invalid credential-bearing stored remote without writing", async () => {
+    const fixture = declarationFixture({ normalizedRemoteIdentity: "https://user:secret@github.com/example/planloop.git" });
+    await expect(declareRepositoryForDevice(fixture.prisma, base)).rejects.toMatchObject({ code: "INVALID_REPOSITORY_REMOTE" });
+    expect(fixture.repositoryUpdates).toEqual([]);
+    expect(fixture.locations).toEqual([]);
+  });
+
+  it("rejects an existing default-branch conflict without writing", async () => {
+    const fixture = declarationFixture({ normalizedRemoteIdentity: "https://github.com/example/planloop", defaultBranch: "develop" });
+    await expect(declareRepositoryForDevice(fixture.prisma, base)).rejects.toMatchObject({ code: "REPOSITORY_IDENTITY_MISMATCH" });
+    expect(fixture.repositoryUpdates).toEqual([]);
+    expect(fixture.locations).toEqual([]);
   });
 
   it("projects persisted location identity and observation timestamp into discovery", () => {
