@@ -56,6 +56,9 @@ export async function readHiddenSecretBytes(terminal: Terminal, prompt: string, 
       try {
         for (const byte of chunk) {
           if (byte === 3 || byte === 4) { finish(false); return; }
+          // A CRLF can arrive in separate chunks across two prompts. Its trailing LF
+          // must not submit an empty next secret; LF still submits a nonempty line.
+          if (byte === 10 && length === 0) continue;
           if (byte === 13 || byte === 10) { finish(true); return; }
           if (byte === 127 || byte === 8) {
             if (length > 0) {

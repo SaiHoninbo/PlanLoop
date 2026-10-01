@@ -73,6 +73,41 @@ describe("human-only first password terminal input", () => {
     expect(term.input.isRaw).toBe(false);
   });
 
+  it("does not treat a split CRLF as an empty confirmation", async () => {
+    const term = terminal();
+    const firstChunk = Buffer.from("public synthetic fixture\r");
+    const firstReading = readHiddenSecretBytes(term.tty, "First: ");
+    term.input.emit("data", firstChunk);
+    const first = await firstReading;
+    const secondReading = readHiddenSecretBytes(term.tty, "Confirm: ");
+    const trailingLf = Buffer.from("\n");
+    term.input.emit("data", trailingLf);
+    expect(term.input.isRaw).toBe(true);
+    expect(term.input.listenerCount("data")).toBe(1);
+    const secondChunk = Buffer.from("public synthetic fixture\r");
+    term.input.emit("data", secondChunk);
+    const second = await secondReading;
+    expect(first.equals(second)).toBe(true);
+    for (const chunk of [firstChunk, trailingLf, secondChunk]) expect(chunk.every(byte => byte === 0)).toBe(true);
+    expect(term.text()).not.toContain("public synthetic fixture");
+    expect(term.input.isRaw).toBe(false);
+    expect(term.input.listenerCount("data")).toBe(0);
+    first.fill(0);
+    second.fill(0);
+  });
+
+  it.each(["\r", "\n", "\r\n"])("keeps matching confirmation with %j line endings", async (ending) => {
+    const first = Buffer.from(`public synthetic fixture${ending}`);
+    const second = Buffer.from(`public synthetic fixture${ending}`);
+    const term = terminal([first, second]);
+    const secret = await readFinalOwnerPassword(term.tty);
+    expect(secret.value).toBe("public synthetic fixture");
+    expect(first.every(byte => byte === 0)).toBe(true);
+    expect(second.every(byte => byte === 0)).toBe(true);
+    expect(term.text()).not.toContain(secret.value);
+    secret.value = "";
+  });
+
   it.each(["controlC", "controlD", "signal", "end", "oversized", "escape"])("cancels %s safely and restores raw mode", async (kind) => {
     const term = terminal();
     const reading = readHiddenSecretBytes(term.tty, "Hidden: ");
