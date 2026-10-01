@@ -1,10 +1,92 @@
 import Foundation
+import CryptoKit
 import Testing
 @testable import PlanLoopDesktop
 
 @Suite
 @MainActor
 struct MCPCompatibilityTests {
+    @Test
+    func packagingProducerAndDesktopConsumerUseSameFrozenNames() throws {
+        let producerNames = try packagingProducerToolNames()
+        #expect(producerNames.count == 20)
+        #expect(producerNames == MCPToolSurfaceFingerprint.frozenToolNames)
+        #expect(producerNames == MCPCompatibilityArtifact.frozenToolNames)
+    }
+
+    @Test
+    func acceptsCompletePackagingProducerArtifactWithoutClaimingConnectorVerification() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("PlanLoopMCPArtifact-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("compatibility.json")
+        let data = try packagingArtifact(toolNames: packagingProducerToolNames())
+        let service = MCPCompatibilityService(store: MCPCompatibilityStore(fileURL: file))
+        let state = try service.observeRuntimeToolsList(data, appVersion: "0.1.0")
+        #expect(state.compatibilityStatus == .compatible)
+        #expect(state.currentRuntime?.toolCount == 20)
+        #expect(state.currentRuntime?.toolNames.contains("planloop_engineering_work_status_get") == true)
+        #expect(state.connectorSync == .unknown)
+        #expect(MCPCompatibilityStore(fileURL: file).load().compatibilityStatus == .compatible)
+    }
+
+    @Test
+    func rejectsPackagingArtifactWithMissingOrSubstitutedWorkStatusTool() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("PlanLoopMCPArtifact-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let service = MCPCompatibilityService(store: MCPCompatibilityStore(fileURL: directory.appendingPathComponent("compatibility.json")))
+        let names = try packagingProducerToolNames()
+        let missing = names.filter { $0 != "planloop_engineering_work_status_get" }
+        let substituted = (missing + ["unapproved_tool"]).sorted()
+        for rejectedNames in [missing, substituted] {
+            let data = try packagingArtifact(toolNames: rejectedNames)
+            #expect(throws: MCPCompatibilityServiceError.invalidArtifact) {
+                try service.observeRuntimeToolsList(data, appVersion: "0.1.0")
+            }
+        }
+        #expect(service.state.compatibilityStatus == .unknown)
+    }
+
+    private func packagingProducerToolNames() throws -> [String] {
+        let packageRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let producer = try String(contentsOf: packageRoot.appendingPathComponent("script/generate_mcp_tool_surface.mjs"), encoding: .utf8)
+        let start = try #require(producer.range(of: "const NAMES = "))
+        let end = try #require(producer.range(of: ".sort();", range: start.upperBound..<producer.endIndex))
+        return try JSONDecoder().decode([String].self, from: Data(producer[start.upperBound..<end.lowerBound].utf8)).sorted()
+    }
+
+    private func packagingArtifact(toolNames: [String]) throws -> Data {
+        let tools = toolNames.map { ["name": $0, "inputSchema": ["type": "object"]] as [String: Any] }
+        let surfaceDigest = try artifactDigest(tools)
+        let perTool = try zip(toolNames, tools).map { name, descriptor in
+            ["name": name, "digest": try artifactDigest(descriptor)]
+        }
+        let sourceIdentity = String(repeating: "a", count: 64)
+        let binaryDigest = String(repeating: "b", count: 64)
+        let runtimeIdentity = "readonly-filesystem-mcp@0.1.0:\(binaryDigest)"
+        let releaseInput = "0.1.0|\(runtimeIdentity)|\(sourceIdentity)|\(MCPCompatibilityArtifact.canonicalizationVersion)|\(surfaceDigest)"
+        let releaseKey = SHA256.hash(data: Data(releaseInput.utf8)).map { String(format: "%02x", $0) }.joined()
+        return try JSONSerialization.data(withJSONObject: [
+            "schema_version": 1, "algorithm": "PLANLOOP_MCP_TOOL_SURFACE_V1",
+            "canonicalization": MCPCompatibilityArtifact.canonicalizationVersion,
+            "app_version": "0.1.0", "server_name": "readonly-filesystem-mcp", "server_version": "0.1.0",
+            "minimum_supported_runtime": "0.1.0", "maximum_tested_runtime": "0.1.0",
+            "source_identity": sourceIdentity, "source_head_context": String(repeating: "1", count: 40),
+            "source_commit": String(repeating: "2", count: 40), "source_tree": String(repeating: "3", count: 40),
+            "built_artifact_sha256": binaryDigest, "package_lock_sha256": String(repeating: "c", count: 64),
+            "runtime_identity": runtimeIdentity, "release_key": releaseKey,
+            "protocol_parity": ["legacy_modern_exact": true], "tool_count": toolNames.count,
+            "tool_names": toolNames, "per_tool_digests": perTool,
+            "tool_surface_digest": surfaceDigest, "tools": tools,
+        ], options: [.sortedKeys])
+    }
+
+    private func artifactDigest(_ value: Any) throws -> String {
+        let bytes = try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys, .withoutEscapingSlashes])
+        return SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+    }
+
     @Test
     func fingerprintIsRecursiveAndOrderIndependent() throws {
         let first = #"{"result":{"tools":[{"name":"z","inputSchema":{"properties":{"b":1,"a":2}}},{"name":"a","description":"A"}]}}"#.data(using: .utf8)!
@@ -25,17 +107,17 @@ struct MCPCompatibilityTests {
     }
 
     @Test
-    func frozenReadonlyToolSurfaceHasExactlyTheCanonicalNineteenNames() {
+    func frozenReadonlyToolSurfaceHasExactlyTheCanonicalTwentyNames() {
         let expected = [
-            "list_dir", "list_repositories", "planloop_context_get", "planloop_genesis_admission_intent_prepare", "planloop_goal_state_get",
+            "list_dir", "list_repositories", "planloop_context_get", "planloop_engineering_work_status_get", "planloop_genesis_admission_intent_prepare", "planloop_goal_state_get",
             "planloop_implementation_gap_get", "planloop_project_state_get", "planloop_review_packet_get",
             "planloop_run_get", "planloop_runs_list", "planloop_source_change_summary_get", "read_file",
             "read_files", "repo_git_snapshot_get", "resolve_repository", "review_skills_list", "review_skills_resolve",
             "review_skills_validate", "search_text",
         ]
-        #expect(MCPToolSurfaceFingerprint.frozenToolNames.count == 19)
+        #expect(MCPToolSurfaceFingerprint.frozenToolNames.count == 20)
         #expect(MCPToolSurfaceFingerprint.frozenToolNames == expected)
-        #expect(Set(MCPToolSurfaceFingerprint.frozenToolNames).count == 19)
+        #expect(Set(MCPToolSurfaceFingerprint.frozenToolNames).count == 20)
         #expect(MCPCompatibilityArtifact.frozenToolNames == expected)
     }
 
