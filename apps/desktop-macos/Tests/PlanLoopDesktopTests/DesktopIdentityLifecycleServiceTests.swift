@@ -660,7 +660,8 @@ struct DesktopIdentityLifecycleServiceTests {
         #expect(cloud.challengeRequestCount == 0)
         #expect(cloud.createdSessionCount == 0)
         #expect(tokenStore.boundValue == nil)
-        #expect(service.snapshot.message.contains("Intent"))
+        #expect(service.currentAuthority == nil)
+        #expect(service.snapshot.message == DesktopIdentityLifecycleError.freshSessionIntentMissing.errorDescription)
     }
 
     @Test

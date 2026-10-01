@@ -33,6 +33,29 @@ struct BundleRuntimeLocator {
         runtimeDirectory?.appendingPathComponent("mcp-tool-surface.json", isDirectory: false)
     }
 
+    /// Anchor reads to the physical bundle Runtime directory. Foundation
+    /// rewrites macOS system aliases such as /private/tmp to /tmp, so comparing
+    /// URL path strings would reject a valid Bundle.main resource. POSIX
+    /// canonical paths still reject links within Runtime and path escapes.
+    func readRuntimeResource(relativePath: String, maximumBytes: Int) -> Data? {
+        let components = relativePath.split(separator: "/", omittingEmptySubsequences: false)
+        guard maximumBytes > 0,
+              !components.isEmpty,
+              components.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }),
+              let resourceURL = bundle.resourceURL,
+              let runtimeDirectory,
+              let resolvedResourcePath = canonicalPath(resourceURL.path),
+              let resolvedRuntimePath = canonicalPath(runtimeDirectory.path),
+              resolvedRuntimePath == resolvedResourcePath + "/Runtime",
+              isDirectoryWithoutFollowingLinks(runtimeDirectory.path) else {
+            return nil
+        }
+        return readRegularResource(
+            atPath: resolvedRuntimePath + "/" + relativePath,
+            maximumBytes: maximumBytes,
+        )
+    }
+
     /// Source-materialized Companion artifact.  It is intentionally separate
     /// from MCP readiness; 8888 being healthy does not authorize execution.
     var companionRuntimeDirectory: URL? {

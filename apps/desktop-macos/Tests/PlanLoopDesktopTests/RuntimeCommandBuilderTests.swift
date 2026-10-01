@@ -121,6 +121,91 @@ struct RuntimeEnvironmentBuilderTests {
 @Suite
 struct BundleRuntimeLocatorTests {
     @Test
+    func readsCompatibilityResourcesAcrossMacOSSystemPathAliases() throws {
+        let fixture = try runtimeReadFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let expected = Data("bundled runtime resource".utf8)
+        let resources = [
+            "mcp-tool-surface.json", "runtime-manifest.json",
+            "planloop-mcp/dist/index.js", "planloop-mcp/package-lock.json", "planloop-mcp/package.json",
+        ]
+        for relativePath in resources {
+            let file = fixture.runtime.appendingPathComponent(relativePath)
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try expected.write(to: file)
+        }
+        // Bundle.main retains the executable's /private/tmp spelling, while
+        // Bundle(url:) and Foundation URL normalization may use /tmp.
+        for path in [fixture.root.path, fixture.root.path.replacingOccurrences(of: "/private/tmp/", with: "/tmp/")] {
+            let bundle = try #require(Bundle(path: path))
+            let locator = BundleRuntimeLocator(bundle: bundle)
+            for relativePath in resources {
+                #expect(locator.readRuntimeResource(relativePath: relativePath, maximumBytes: 1024) == expected)
+            }
+        }
+    }
+
+    @Test
+    func rejectsRuntimeResourceLinksAndPathEscapes() throws {
+        let fixture = try runtimeReadFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let data = Data("bundled".utf8)
+        let target = fixture.runtime.appendingPathComponent("target.json")
+        try data.write(to: target)
+        try FileManager.default.createSymbolicLink(
+            atPath: fixture.runtime.appendingPathComponent("linked.json").path,
+            withDestinationPath: target.path,
+        )
+        let outside = fixture.root.appendingPathComponent("outside", isDirectory: true)
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+        try data.write(to: outside.appendingPathComponent("resource.json"))
+        try FileManager.default.createSymbolicLink(
+            atPath: fixture.runtime.appendingPathComponent("linked-parent").path,
+            withDestinationPath: outside.path,
+        )
+        #expect(fixture.locator.readRuntimeResource(relativePath: "linked.json", maximumBytes: 1024) == nil)
+        #expect(fixture.locator.readRuntimeResource(relativePath: "linked-parent/resource.json", maximumBytes: 1024) == nil)
+        for path in ["", "/target.json", "../outside/resource.json", "./target.json", "x/../target.json", "x//target.json"] {
+            #expect(fixture.locator.readRuntimeResource(relativePath: path, maximumBytes: 1024) == nil)
+        }
+    }
+
+    @Test
+    func rejectsLinkedRuntimeRoot() throws {
+        let fixture = try runtimeReadFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let moved = fixture.root.appendingPathComponent("moved-runtime", isDirectory: true)
+        try Data("bundled".utf8).write(to: fixture.runtime.appendingPathComponent("resource.json"))
+        try FileManager.default.moveItem(at: fixture.runtime, to: moved)
+        try FileManager.default.createSymbolicLink(atPath: fixture.runtime.path, withDestinationPath: moved.path)
+        #expect(fixture.locator.readRuntimeResource(relativePath: "resource.json", maximumBytes: 1024) == nil)
+    }
+
+    @Test
+    func rejectsMissingEmptyOversizeAndNonRegularRuntimeResources() throws {
+        let fixture = try runtimeReadFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        try Data().write(to: fixture.runtime.appendingPathComponent("empty.json"))
+        try Data("oversize".utf8).write(to: fixture.runtime.appendingPathComponent("large.json"))
+        try FileManager.default.createDirectory(at: fixture.runtime.appendingPathComponent("directory.json"), withIntermediateDirectories: true)
+        #expect(fixture.locator.readRuntimeResource(relativePath: "missing.json", maximumBytes: 1024) == nil)
+        #expect(fixture.locator.readRuntimeResource(relativePath: "empty.json", maximumBytes: 1024) == nil)
+        #expect(fixture.locator.readRuntimeResource(relativePath: "large.json", maximumBytes: 1) == nil)
+        #expect(fixture.locator.readRuntimeResource(relativePath: "large.json", maximumBytes: 0) == nil)
+        #expect(fixture.locator.readRuntimeResource(relativePath: "directory.json", maximumBytes: 1024) == nil)
+    }
+
+    private func runtimeReadFixture() throws -> (root: URL, runtime: URL, locator: BundleRuntimeLocator) {
+        let root = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
+            .appendingPathComponent("PlanLoopRuntimeReadFixture-\(UUID().uuidString).bundle", isDirectory: true)
+        let runtime = root.appendingPathComponent("Contents/Resources/Runtime", isDirectory: true)
+        try FileManager.default.createDirectory(at: runtime, withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: root.appendingPathComponent("Contents/Info.plist"))
+        let bundle = try #require(Bundle(url: root))
+        return (root, runtime, BundleRuntimeLocator(bundle: bundle))
+    }
+
+    @Test
     func requiresBundledRipgrepAlongsideOtherRuntimeResources() throws {
         let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
             .appendingPathComponent("PlanLoopDesktopRuntimeFixture-\(UUID().uuidString).bundle", isDirectory: true)

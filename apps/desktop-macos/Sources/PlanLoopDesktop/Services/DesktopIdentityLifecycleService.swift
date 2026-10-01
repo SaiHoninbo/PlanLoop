@@ -320,6 +320,7 @@ enum DesktopIdentityLifecycleError: LocalizedError, Equatable {
     case freshSessionDiscoveryUnavailable
     case preAuthorityCredentialUnavailable
     case freshSessionWorkContextSelectionRequired
+    case freshSessionIntentMissing
 
     var errorDescription: String? {
         switch self {
@@ -340,6 +341,7 @@ enum DesktopIdentityLifecycleError: LocalizedError, Equatable {
         case .freshSessionDiscoveryUnavailable: return "目前沒有可用的 OAuth credential／Cloud client 供 fresh-session discovery readback"
         case .preAuthorityCredentialUnavailable: return "目前沒有可安全重用的 bound OAuth credential；未開啟瀏覽器登入"
         case .freshSessionWorkContextSelectionRequired: return "Cloud 尚未提供唯一可用的 Workspace／membership／Intent 工作上下文；未建立 Desktop authority"
+        case .freshSessionIntentMissing: return "Cloud 已確認 Workspace 與 membership，但尚無 Engineering Intent；請先在 Web PM 建立工作，再連接此 Mac。"
         }
     }
 }
@@ -1728,8 +1730,17 @@ final class DesktopIdentityLifecycleService: ObservableObject {
               UUID(uuidString: workspace.workspaceId) != nil,
               let membershipId = workspace.membershipId,
               UUID(uuidString: membershipId) != nil,
-              membershipId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false,
-              readback.intentResolution == "AUTO_BOUND_SINGLE_INTENT",
+              membershipId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false else {
+            throw DesktopIdentityLifecycleError.freshSessionWorkContextSelectionRequired
+        }
+
+        if readback.intentResolution == "FIRST_USE_ZERO_INTENT",
+           readback.candidates.isEmpty,
+           readback.selectedIntentId == nil,
+           readback.intentScopeCompleteness == "COMPLETE" {
+            throw DesktopIdentityLifecycleError.freshSessionIntentMissing
+        }
+        guard readback.intentResolution == "AUTO_BOUND_SINGLE_INTENT",
               readback.candidates.count == 1,
               let selectedIntentId = readback.selectedIntentId,
               let intent = readback.candidates.first,

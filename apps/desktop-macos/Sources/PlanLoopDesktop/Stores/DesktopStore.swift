@@ -529,19 +529,11 @@ final class DesktopStore: ObservableObject {
 
     func refreshMCPCompatibility() {
         let locator = BundleRuntimeLocator(bundle: .main)
-        guard let artifactURL = locator.mcpToolSurfaceURL,
-              let runtimeDirectory = locator.runtimeDirectory,
-              artifactURL.path.hasPrefix(runtimeDirectory.path + "/"),
-              let stagedRuntimeDirectory = locator.mcpRuntimeDirectory,
-              let stagedArtifact = readBundledRuntimeFile(stagedRuntimeDirectory.appendingPathComponent("dist/index.js"), maxBytes: 128 * 1024 * 1024),
-              let stagedLock = readBundledRuntimeFile(stagedRuntimeDirectory.appendingPathComponent("package-lock.json"), maxBytes: 8 * 1024 * 1024),
-              let stagedPackage = readBundledRuntimeFile(stagedRuntimeDirectory.appendingPathComponent("package.json"), maxBytes: 1_048_576),
-              let manifestData = readBundledRuntimeFile(runtimeDirectory.appendingPathComponent("runtime-manifest.json"), maxBytes: 1_048_576),
-              FileManager.default.fileExists(atPath: artifactURL.path),
-              (try? FileManager.default.attributesOfItem(atPath: artifactURL.path)[.size] as? NSNumber)?.intValue ?? 0 <= 1_048_576,
-              (try? FileManager.default.attributesOfItem(atPath: artifactURL.path)[.type] as? FileAttributeType) == .typeRegular,
-              (try? FileManager.default.destinationOfSymbolicLink(atPath: artifactURL.path)) == nil,
-              let data = try? Data(contentsOf: artifactURL) else {
+        guard let stagedArtifact = locator.readRuntimeResource(relativePath: "planloop-mcp/dist/index.js", maximumBytes: 128 * 1024 * 1024),
+              let stagedLock = locator.readRuntimeResource(relativePath: "planloop-mcp/package-lock.json", maximumBytes: 8 * 1024 * 1024),
+              let stagedPackage = locator.readRuntimeResource(relativePath: "planloop-mcp/package.json", maximumBytes: 1_048_576),
+              let manifestData = locator.readRuntimeResource(relativePath: "runtime-manifest.json", maximumBytes: 1_048_576),
+              let data = locator.readRuntimeResource(relativePath: "mcp-tool-surface.json", maximumBytes: 1_048_576) else {
             failMCPCompatibility("MCP bundled compatibility artifact 缺失或無法安全讀取，已 fail closed。")
             return
         }
@@ -588,15 +580,6 @@ final class DesktopStore: ObservableObject {
         tunnelService.stop()
         notice = message
         refreshProductReadiness()
-    }
-
-    private func readBundledRuntimeFile(_ url: URL, maxBytes: Int) -> Data? {
-        guard url.path == url.resolvingSymlinksInPath().path,
-              FileManager.default.fileExists(atPath: url.path),
-              let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
-              (attributes[.type] as? FileAttributeType) == .typeRegular,
-              ((attributes[.size] as? NSNumber)?.intValue ?? 0) <= maxBytes else { return nil }
-        return try? Data(contentsOf: url)
     }
 
     private static func sha256(_ data: Data) -> String {
