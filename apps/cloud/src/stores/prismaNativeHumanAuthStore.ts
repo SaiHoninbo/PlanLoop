@@ -26,7 +26,7 @@ function toRecord(row: any): NativeHumanAuthTransactionRecord {
     id: row.id,
     organizationId: row.organizationId,
     authorityKind: "PLANLOOP_NATIVE",
-    purpose: "LOGIN",
+    purpose: row.purpose === "RECOVERY" ? "RECOVERY" : "LOGIN",
     identityBindingId: null,
     nativeUserId: row.nativeUserId,
     nativeMembershipId: row.nativeMembershipId,
@@ -118,7 +118,7 @@ export class PrismaNativeHumanAuthStore implements NativeHumanAuthStore {
             id: input.id,
             organizationId: input.organizationId,
             authorityKind: "PLANLOOP_NATIVE",
-            purpose: "LOGIN",
+            purpose: input.purpose ?? "LOGIN",
             identityBindingId: null,
             nativeUserId: input.nativeUserId,
             nativeMembershipId: input.nativeMembershipId,
@@ -126,8 +126,8 @@ export class PrismaNativeHumanAuthStore implements NativeHumanAuthStore {
             transactionHash: compoundTransactionHash(input.sourceDigest, input.transactionDigest),
             otpHash: input.otpHash,
             codeChallenge: input.codeChallenge,
-            redirectUri: PLANLOOP_NATIVE_HUMAN_AUTH_REDIRECT_URI,
-            clientId: PLANLOOP_NATIVE_HUMAN_AUTH_CLIENT_ID,
+            redirectUri: input.redirectUri ?? PLANLOOP_NATIVE_HUMAN_AUTH_REDIRECT_URI,
+            clientId: input.clientId ?? PLANLOOP_NATIVE_HUMAN_AUTH_CLIENT_ID,
             stateHash: input.stateHash,
             expiresAt: new Date(input.expiresAt),
             maxAttempts: input.maxAttempts,
@@ -148,7 +148,7 @@ export class PrismaNativeHumanAuthStore implements NativeHumanAuthStore {
         where: {
           organizationId: input.organizationId,
           authorityKind: "PLANLOOP_NATIVE",
-          purpose: "LOGIN",
+          purpose: input.purpose ?? "LOGIN",
           identityBindingId: null,
           nativeUserId: input.nativeUserId,
           nativeMembershipId: input.nativeMembershipId,
@@ -173,7 +173,7 @@ export class PrismaNativeHumanAuthStore implements NativeHumanAuthStore {
           !row
           || row.organizationId !== input.organizationId
           || row.authorityKind !== "PLANLOOP_NATIVE"
-          || row.purpose !== "LOGIN"
+          || row.purpose !== (input.purpose ?? "LOGIN")
           || row.identityBindingId !== null
           || !row.nativeUserId
           || !row.nativeMembershipId
@@ -254,8 +254,8 @@ export class PrismaNativeHumanAuthStore implements NativeHumanAuthStore {
             transactionHash: compoundTransactionHash(input.sourceDigest, input.transactionDigest),
             otpHash: input.otpHash,
             codeChallenge: input.codeChallenge,
-            redirectUri: PLANLOOP_NATIVE_HUMAN_AUTH_REDIRECT_URI,
-            clientId: PLANLOOP_NATIVE_HUMAN_AUTH_CLIENT_ID,
+            redirectUri: input.redirectUri ?? PLANLOOP_NATIVE_HUMAN_AUTH_REDIRECT_URI,
+            clientId: input.clientId ?? PLANLOOP_NATIVE_HUMAN_AUTH_CLIENT_ID,
             stateHash: input.stateHash,
             expiresAt: new Date(input.authorizationCodeExpiresAt),
             maxAttempts: 1,

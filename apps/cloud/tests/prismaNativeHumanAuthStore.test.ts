@@ -98,6 +98,30 @@ describe("Prisma native Human Auth live-schema adapter", () => {
     }));
   });
 
+  it("persists password recovery using the existing recovery challenge purpose", async () => {
+    const { prisma } = fakePrisma();
+    const store = new PrismaNativeHumanAuthStore(prisma);
+    const created = await store.createChallengeWithRateLimit({
+      ...base,
+      purpose: "RECOVERY",
+      clientId: "planloop-cloud-admin",
+      redirectUri: "https://planloop.example/admin/callback",
+    });
+
+    expect(created).toMatchObject({
+      purpose: "RECOVERY",
+      clientId: "planloop-cloud-admin",
+      redirectUri: "https://planloop.example/admin/callback",
+    });
+    expect(prisma.humanAuthChallenge.create).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({
+        purpose: "RECOVERY",
+        clientId: "planloop-cloud-admin",
+        redirectUri: "https://planloop.example/admin/callback",
+      }),
+    }));
+  });
+
   it("records failed OTP attempts before returning the invalid-code error", async () => {
     const { prisma } = fakePrisma();
     const store = new PrismaNativeHumanAuthStore(prisma);

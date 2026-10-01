@@ -1,4 +1,4 @@
-import { createHash, createHmac, randomInt, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomInt, randomUUID, timingSafeEqual } from "node:crypto";
 import { EncryptJWT, jwtDecrypt, jwtVerify, SignJWT, type JWTPayload } from "jose";
 import { CloudDomainError } from "./errors.js";
 import {
@@ -31,6 +31,8 @@ export const PLANLOOP_NATIVE_HUMAN_AUTH_TRANSACTION_KIND = "planloop-native-huma
 export const PLANLOOP_NATIVE_HUMAN_AUTH_TOKEN_KIND = "planloop-native-human-bearer" as const;
 export const PLANLOOP_NATIVE_HUMAN_AUTH_CLIENT_ID = "planloop-desktop" as const;
 export const PLANLOOP_NATIVE_HUMAN_AUTH_REDIRECT_URI = "com.planloop.desktop://oauth/callback" as const;
+export const PLANLOOP_NATIVE_HUMAN_AUTH_WEB_CLIENT_ID = "planloop-cloud-admin" as const;
+export const PLANLOOP_NATIVE_HUMAN_AUTH_WEB_REDIRECT_PATH = "/admin/callback" as const;
 export const PLANLOOP_NATIVE_HUMAN_AUTH_TOKEN_TYPE = "Bearer" as const;
 export const PLANLOOP_NATIVE_HUMAN_AUTH_VERIFICATION_PATH = "/v1/auth/human/verify" as const;
 
@@ -62,7 +64,7 @@ export interface NativeHumanAuthTransactionRecord {
   id: string;
   organizationId: string;
   authorityKind: typeof NATIVE_IDENTITY_AUTHORITY;
-  purpose: "LOGIN";
+  purpose: "LOGIN" | "RECOVERY";
   identityBindingId: null;
   nativeUserId: string;
   nativeMembershipId: string;
@@ -71,8 +73,8 @@ export interface NativeHumanAuthTransactionRecord {
   transactionHash: string;
   otpHash: string;
   codeChallenge: string;
-  redirectUri: typeof PLANLOOP_NATIVE_HUMAN_AUTH_REDIRECT_URI;
-  clientId: typeof PLANLOOP_NATIVE_HUMAN_AUTH_CLIENT_ID;
+  redirectUri: string;
+  clientId: string;
   stateHash: string;
   expiresAt: number;
   attemptCount: number;
@@ -93,9 +95,12 @@ export interface NativeHumanAuthStore {
     nativeUserId: string;
     nativeMembershipId: string;
     emailNormalized: string;
+    purpose?: "LOGIN" | "RECOVERY";
     otpHash: string;
     codeChallenge: string;
     stateHash: string;
+    redirectUri?: string;
+    clientId?: string;
     expiresAt: number;
     maxAttempts: number;
     createdAt: number;
@@ -110,6 +115,7 @@ export interface NativeHumanAuthStore {
     nativeUserId: string;
     nativeMembershipId: string;
     emailNormalized: string;
+    purpose?: "LOGIN" | "RECOVERY";
   }): Promise<NativeHumanAuthTransactionRecord | null>;
   /** Also durably records a failed attempt before returning an error. */
   consumeChallenge(input: {
@@ -117,6 +123,7 @@ export interface NativeHumanAuthStore {
     organizationId: string;
     transactionDigest: string;
     otpHash: string;
+    purpose?: "LOGIN" | "RECOVERY";
     authorizationCodeHash?: string;
     authorizationCodeExpiresAt?: number;
     now: number;
@@ -130,6 +137,8 @@ export interface NativeHumanAuthStore {
     nativeUserId: string;
     nativeMembershipId: string;
     emailNormalized: string;
+    redirectUri?: string;
+    clientId?: string;
     otpHash: string;
     codeChallenge: string;
     stateHash: string;
@@ -216,6 +225,7 @@ export interface NativeHumanVerificationRequest {
   state: string;
   email: string;
   sourceKey?: string;
+  purpose?: "LOGIN" | "RECOVERY";
 }
 export interface NativeHumanVerificationResult {
   transactionId: string;
@@ -231,7 +241,7 @@ export interface NativeHumanChallengeVerificationRequest {
 export interface NativeHumanChallengeVerificationResult {
   code: string;
   state: string;
-  redirectUri: typeof PLANLOOP_NATIVE_HUMAN_AUTH_REDIRECT_URI;
+  redirectUri: string;
   expiresAt: string;
 }
 export interface NativeHumanPasswordVerificationRequest {
@@ -270,8 +280,8 @@ interface NativeHumanAuthorizationTransactionClaims extends JWTPayload {
   typ: typeof NATIVE_AUTHORIZATION_TRANSACTION_KIND;
   pl_org: string;
   state_hash: string;
-  client_id: typeof PLANLOOP_NATIVE_HUMAN_AUTH_CLIENT_ID;
-  redirect_uri: typeof PLANLOOP_NATIVE_HUMAN_AUTH_REDIRECT_URI;
+  client_id: string;
+  redirect_uri: string;
   code_challenge: string;
 }
 interface NativeHumanAuthorizationCodeClaims extends JWTPayload {
@@ -281,8 +291,8 @@ interface NativeHumanAuthorizationCodeClaims extends JWTPayload {
   native_user_id: string;
   native_membership_id: string;
   state_hash: string;
-  client_id: typeof PLANLOOP_NATIVE_HUMAN_AUTH_CLIENT_ID;
-  redirect_uri: typeof PLANLOOP_NATIVE_HUMAN_AUTH_REDIRECT_URI;
+  client_id: string;
+  redirect_uri: string;
   code_challenge: string;
 }
 interface NativeHumanBearerClaims extends JWTPayload {
@@ -361,16 +371,23 @@ function assertSafeText(value: unknown, label: string, maxBytes: number): string
   if (typeof value !== "string" || value.length === 0 || Buffer.byteLength(value, "utf8") > maxBytes || /[\u0000-\u001f\u007f]/u.test(value)) throw new CloudDomainError("HUMAN_AUTH_REQUEST_INVALID", `${label} is invalid`, 400);
   return value;
 }
-function assertAuthorizationRequest(request: NativeHumanAuthorizationRequest, audience: string): void {
-  if (request.responseType !== "code" || request.clientId !== PLANLOOP_NATIVE_HUMAN_AUTH_CLIENT_ID || request.redirectUri !== PLANLOOP_NATIVE_HUMAN_AUTH_REDIRECT_URI || request.codeChallengeMethod !== "S256" || (request.audience !== undefined && request.audience !== audience)) {
+function nativeWebRedirectUri(runtime: NativeHumanAuthRuntime): string {
+  return new URL(PLANLOOP_NATIVE_HUMAN_AUTH_WEB_REDIRECT_PATH, new URL(runtime.config.issuer).origin).toString();
+}
+function isNativeClientRedirect(runtime: NativeHumanAuthRuntime, clientId: string, redirectUri: string): boolean {
+  return (clientId === PLANLOOP_NATIVE_HUMAN_AUTH_CLIENT_ID && redirectUri === PLANLOOP_NATIVE_HUMAN_AUTH_REDIRECT_URI)
+    || (clientId === PLANLOOP_NATIVE_HUMAN_AUTH_WEB_CLIENT_ID && redirectUri === nativeWebRedirectUri(runtime));
+}
+function assertAuthorizationRequest(request: NativeHumanAuthorizationRequest, runtime: NativeHumanAuthRuntime): void {
+  if (request.responseType !== "code" || !isNativeClientRedirect(runtime, request.clientId, request.redirectUri) || request.codeChallengeMethod !== "S256" || (request.audience !== undefined && request.audience !== runtime.config.audience)) {
     throw new CloudDomainError("HUMAN_AUTH_REQUEST_INVALID", "the native OAuth contract is invalid", 400);
   }
   assertSafeText(request.state, "state", STATE_MAX_BYTES);
   assertSafeText(request.codeChallenge, "code_challenge", 128);
   if (!/^[A-Za-z0-9_-]{43,128}$/u.test(request.codeChallenge) || !request.scope.split(/\s+/u).includes("openid")) throw new CloudDomainError("HUMAN_AUTH_REQUEST_INVALID", "the native OAuth contract is invalid", 400);
 }
-function assertTokenRequest(request: NativeHumanTokenRequest): void {
-  if (request.grantType !== "authorization_code" || request.clientId !== PLANLOOP_NATIVE_HUMAN_AUTH_CLIENT_ID || request.redirectUri !== PLANLOOP_NATIVE_HUMAN_AUTH_REDIRECT_URI) throw new CloudDomainError("HUMAN_AUTH_TOKEN_REQUEST_INVALID", "the native token contract is invalid", 400);
+function assertTokenRequest(request: NativeHumanTokenRequest, runtime: NativeHumanAuthRuntime): void {
+  if (request.grantType !== "authorization_code" || !isNativeClientRedirect(runtime, request.clientId, request.redirectUri)) throw new CloudDomainError("HUMAN_AUTH_TOKEN_REQUEST_INVALID", "the native token contract is invalid", 400);
   assertSafeText(request.code, "code", 4_096);
   assertSafeText(request.codeVerifier, "code_verifier", CODE_VERIFIER_MAX_BYTES);
   assertSafeText(request.state, "state", STATE_MAX_BYTES);
@@ -430,8 +447,8 @@ async function createAuthorizationTransaction(runtime: NativeHumanAuthRuntime, r
     typ: NATIVE_AUTHORIZATION_TRANSACTION_KIND,
     pl_org: runtime.config.organizationId,
     state_hash: stateHash(runtime, request.state),
-    client_id: PLANLOOP_NATIVE_HUMAN_AUTH_CLIENT_ID,
-    redirect_uri: PLANLOOP_NATIVE_HUMAN_AUTH_REDIRECT_URI,
+    client_id: request.clientId,
+    redirect_uri: request.redirectUri,
     code_challenge: request.codeChallenge,
   } satisfies NativeHumanAuthorizationTransactionClaims)
     .setProtectedHeader({ alg: "dir", enc: "A256GCM", typ: "JWT" })
@@ -446,7 +463,7 @@ async function decodeAuthorizationTransaction(runtime: NativeHumanAuthRuntime, t
       issuer: runtime.config.issuer, audience: runtime.config.audience, currentDate: new Date(nowMs(runtime)),
     });
     const payload = result.payload as Partial<NativeHumanAuthorizationTransactionClaims>;
-    if (payload.typ !== NATIVE_AUTHORIZATION_TRANSACTION_KIND || payload.pl_org !== runtime.config.organizationId || typeof payload.state_hash !== "string" || payload.client_id !== PLANLOOP_NATIVE_HUMAN_AUTH_CLIENT_ID || payload.redirect_uri !== PLANLOOP_NATIVE_HUMAN_AUTH_REDIRECT_URI || typeof payload.code_challenge !== "string") throw new Error("invalid transaction");
+    if (payload.typ !== NATIVE_AUTHORIZATION_TRANSACTION_KIND || payload.pl_org !== runtime.config.organizationId || typeof payload.state_hash !== "string" || typeof payload.client_id !== "string" || typeof payload.redirect_uri !== "string" || !isNativeClientRedirect(runtime, payload.client_id, payload.redirect_uri) || typeof payload.code_challenge !== "string") throw new Error("invalid transaction");
     return payload as NativeHumanAuthorizationTransactionClaims;
   } catch {
     throw new CloudDomainError("HUMAN_AUTH_TRANSACTION_INVALID", "human auth transaction is invalid or expired", 401);
@@ -475,7 +492,7 @@ export async function resolveNativeHumanPrincipalByEmail(runtime: NativeHumanAut
 export async function startNativeHumanAuthorization(runtime: NativeHumanAuthRuntime, request: NativeHumanAuthorizationRequest): Promise<NativeHumanAuthorizationResult> {
   assertEnabled(runtime);
   assertConfigured(runtime);
-  assertAuthorizationRequest(request, runtime.config.audience);
+  assertAuthorizationRequest(request, runtime);
   const now = nowMs(runtime);
   const expiresAt = now + configValue(runtime, "challengeTtlSeconds") * 1_000;
   const transactionId = await createAuthorizationTransaction(runtime, request, now, expiresAt);
@@ -505,6 +522,7 @@ export async function requestNativeHumanVerificationCode(runtime: NativeHumanAut
     id: randomUUID(), organizationId: runtime.config.organizationId,
     transactionDigest: transactionDigest(runtime, transactionId), sourceDigest: sourceDigest(runtime, source),
     nativeUserId: principal.userId, nativeMembershipId: principal.membershipId, emailNormalized: email,
+    purpose: request.purpose ?? "LOGIN", clientId: transaction.client_id, redirectUri: transaction.redirect_uri,
     otpHash: challengeHash(runtime, code), codeChallenge: transaction.code_challenge, stateHash: transaction.state_hash,
     expiresAt, maxAttempts: configValue(runtime, "maxAttempts"), createdAt: now, now,
     windowMs: configValue(runtime, "rateLimitWindowSeconds") * 1_000,
@@ -517,6 +535,39 @@ export async function requestNativeHumanVerificationCode(runtime: NativeHumanAut
     throw new CloudDomainError("HUMAN_AUTH_DELIVERY_FAILED", "human verification delivery failed", 503);
   }
   return { transactionId, status: "CODE_SENT", expiresAt: new Date(expiresAt).toISOString() };
+}
+
+export interface NativeHumanPasswordRecoveryStartResult {
+  transactionId: string;
+  state: string;
+  status: "CODE_SENT";
+  expiresAt: string;
+}
+
+/** Starts the existing rate-limited native email challenge for set/reset. */
+export async function startNativeHumanPasswordRecovery(
+  runtime: NativeHumanAuthRuntime,
+  input: { email: string; sourceKey?: string },
+): Promise<NativeHumanPasswordRecoveryStartResult> {
+  const state = randomBytes(32).toString("base64url");
+  const codeChallenge = randomBytes(32).toString("base64url");
+  const transaction = await startNativeHumanAuthorization(runtime, {
+    responseType: "code",
+    clientId: PLANLOOP_NATIVE_HUMAN_AUTH_WEB_CLIENT_ID,
+    redirectUri: nativeWebRedirectUri(runtime),
+    scope: "openid",
+    state,
+    codeChallenge,
+    codeChallengeMethod: "S256",
+  });
+  const result = await requestNativeHumanVerificationCode(runtime, {
+    transactionId: transaction.transactionId,
+    state,
+    email: input.email,
+    sourceKey: input.sourceKey,
+    purpose: "RECOVERY",
+  });
+  return { transactionId: transaction.transactionId, state, status: result.status, expiresAt: result.expiresAt };
 }
 
 async function createNativeAuthorizationCode(runtime: NativeHumanAuthRuntime, transaction: NativeHumanAuthorizationTransactionClaims, challengeId: string, principal: NativeHumanPrincipal, now: number, expiresAt: number): Promise<string> {
@@ -533,7 +584,11 @@ async function createNativeAuthorizationCode(runtime: NativeHumanAuthRuntime, tr
     .encrypt(keyFor(runtime, "code"));
 }
 
-export async function verifyNativeHumanChallenge(runtime: NativeHumanAuthRuntime, request: NativeHumanChallengeVerificationRequest): Promise<NativeHumanChallengeVerificationResult> {
+async function verifyNativeHumanChallengeForPurpose(
+  runtime: NativeHumanAuthRuntime,
+  request: NativeHumanChallengeVerificationRequest,
+  purpose: "LOGIN" | "RECOVERY",
+): Promise<NativeHumanChallengeVerificationResult> {
   assertEnabled(runtime);
   assertConfigured(runtime);
   const transactionId = assertSafeText(request.transactionId, "transaction_id", TRANSACTION_MAX_BYTES);
@@ -549,6 +604,7 @@ export async function verifyNativeHumanChallenge(runtime: NativeHumanAuthRuntime
   const challenge = await runtime.store.findChallengeByTransaction({
     organizationId: runtime.config.organizationId, transactionDigest: digest,
     nativeUserId: principal.userId, nativeMembershipId: principal.membershipId, emailNormalized: email,
+    purpose,
   });
   if (!challenge) throw new CloudDomainError("HUMAN_AUTH_VERIFICATION_INVALID", "human verification could not be completed", 401);
   const now = nowMs(runtime);
@@ -556,16 +612,48 @@ export async function verifyNativeHumanChallenge(runtime: NativeHumanAuthRuntime
     organizationId: runtime.config.organizationId, userId: challenge.nativeUserId, membershipId: challenge.nativeMembershipId,
   });
   if (!currentPrincipal || !principalIsCanonical(currentPrincipal, runtime.config.organizationId, email)) {
-    await runtime.store.consumeChallenge({ id: challenge.id, organizationId: runtime.config.organizationId, transactionDigest: digest, otpHash: challengeHash(runtime, request.code), now });
+    await runtime.store.consumeChallenge({ id: challenge.id, organizationId: runtime.config.organizationId, transactionDigest: digest, otpHash: challengeHash(runtime, request.code), purpose, now });
     throw new CloudDomainError("HUMAN_AUTH_VERIFICATION_INVALID", "human verification could not be completed", 401);
+  }
+  if (purpose === "RECOVERY") {
+    await runtime.store.consumeChallenge({
+      id: challenge.id,
+      organizationId: runtime.config.organizationId,
+      transactionDigest: digest,
+      otpHash: challengeHash(runtime, request.code),
+      purpose,
+      now,
+    });
+    return { code: "", state, redirectUri: transaction.redirect_uri, expiresAt: new Date(Math.min(challenge.expiresAt, now + configValue(runtime, "authorizationCodeTtlSeconds") * 1_000)).toISOString() };
   }
   const authorizationCodeExpiresAt = Math.min(challenge.expiresAt, now + configValue(runtime, "authorizationCodeTtlSeconds") * 1_000);
   const code = await createNativeAuthorizationCode(runtime, transaction, challenge.id, currentPrincipal, now, authorizationCodeExpiresAt);
   await runtime.store.consumeChallenge({
     id: challenge.id, organizationId: runtime.config.organizationId, transactionDigest: digest, otpHash: challengeHash(runtime, request.code),
-    authorizationCodeHash: authorizationCodeHash(runtime, code), authorizationCodeExpiresAt, now,
+    purpose, authorizationCodeHash: authorizationCodeHash(runtime, code), authorizationCodeExpiresAt, now,
   });
-  return { code, state, redirectUri: PLANLOOP_NATIVE_HUMAN_AUTH_REDIRECT_URI, expiresAt: new Date(authorizationCodeExpiresAt).toISOString() };
+  return { code, state, redirectUri: transaction.redirect_uri, expiresAt: new Date(authorizationCodeExpiresAt).toISOString() };
+}
+
+export async function verifyNativeHumanChallenge(runtime: NativeHumanAuthRuntime, request: NativeHumanChallengeVerificationRequest): Promise<NativeHumanChallengeVerificationResult> {
+  return verifyNativeHumanChallengeForPurpose(runtime, request, "LOGIN");
+}
+
+export async function completeNativeHumanPasswordRecovery(
+  runtime: NativeHumanAuthRuntime,
+  input: NativeHumanChallengeVerificationRequest & { newPassword: string },
+): Promise<{ status: "PASSWORD_READY" }> {
+  assertEnabled(runtime);
+  assertConfigured(runtime);
+  if (!runtime.passwordCredentialLifecycle) throw new CloudDomainError("PASSWORD_AUTH_DISABLED", "password lifecycle is not configured", 404);
+  await verifyNativeHumanChallengeForPurpose(runtime, input, "RECOVERY");
+  const principal = await resolveUniqueNativePrincipal(runtime, normalizeCanonicalHumanEmail(input.email));
+  if (!principal) throw new CloudDomainError("HUMAN_AUTH_VERIFICATION_INVALID", "human verification could not be completed", 401);
+  await createOrReplacePlanLoopPasswordCredential(runtime.passwordCredentialLifecycle, {
+    userId: principal.userId,
+    password: input.newPassword,
+  });
+  return { status: "PASSWORD_READY" };
 }
 
 /** Password uses the same native durable challenge and PKCE code flow as OTP. */
@@ -607,10 +695,11 @@ export async function verifyNativeHumanPassword(runtime: NativeHumanAuthRuntime,
     id: challengeId, organizationId: runtime.config.organizationId,
     transactionDigest: transactionDigest(runtime, transactionId), sourceDigest: sourceDigest(runtime, `password:${principal.userId}`),
     nativeUserId: principal.userId, nativeMembershipId: principal.membershipId, emailNormalized: email,
+    clientId: transaction.client_id, redirectUri: transaction.redirect_uri,
     otpHash: passwordPlaceholderHash(runtime, challengeId), codeChallenge: transaction.code_challenge, stateHash: transaction.state_hash,
     authorizationCodeHash: authorizationCodeHash(runtime, code), authorizationCodeExpiresAt, now,
   });
-  return { code, state, redirectUri: PLANLOOP_NATIVE_HUMAN_AUTH_REDIRECT_URI, expiresAt: new Date(authorizationCodeExpiresAt).toISOString() };
+  return { code, state, redirectUri: transaction.redirect_uri, expiresAt: new Date(authorizationCodeExpiresAt).toISOString() };
 }
 
 export async function changeNativeHumanPassword(runtime: NativeHumanAuthRuntime, request: NativeHumanPasswordChangeRequest): Promise<{ status: "PASSWORD_CHANGED" }> {
@@ -642,7 +731,7 @@ async function decodeNativeAuthorizationCode(runtime: NativeHumanAuthRuntime, co
     if (
       payload.typ !== PLANLOOP_NATIVE_HUMAN_AUTH_TRANSACTION_KIND || !isUuid(payload.challenge_id) || payload.pl_org !== runtime.config.organizationId
       || !isUuid(payload.native_user_id) || !isUuid(payload.native_membership_id) || typeof payload.state_hash !== "string"
-      || payload.client_id !== PLANLOOP_NATIVE_HUMAN_AUTH_CLIENT_ID || payload.redirect_uri !== PLANLOOP_NATIVE_HUMAN_AUTH_REDIRECT_URI
+      || typeof payload.client_id !== "string" || typeof payload.redirect_uri !== "string" || !isNativeClientRedirect(runtime, payload.client_id, payload.redirect_uri)
       || typeof payload.code_challenge !== "string" || payload.sub !== nativeSubject(payload.native_user_id)
     ) throw new Error("invalid code");
     return payload as NativeHumanAuthorizationCodeClaims;
@@ -661,7 +750,7 @@ function assertChallengeMatchesCode(challenge: NativeHumanAuthTransactionRecord,
 export async function completeNativeHumanToken(runtime: NativeHumanAuthRuntime, request: NativeHumanTokenRequest): Promise<NativeHumanTokenResponse> {
   assertEnabled(runtime);
   assertConfigured(runtime);
-  assertTokenRequest(request);
+  assertTokenRequest(request, runtime);
   const claims = await decodeNativeAuthorizationCode(runtime, request.code);
   if (!timingSafeStringEqual(claims.state_hash, stateHash(runtime, request.state))) throw new CloudDomainError("HUMAN_AUTH_STATE_INVALID", "human auth state is invalid", 401);
   assertPkce(request.codeVerifier, claims.code_challenge);
@@ -784,11 +873,11 @@ export class InMemoryNativeHumanAuthStore implements NativeHumanAuthStore {
       const subjectCount = recent.filter(record => record.emailNormalized === input.emailNormalized).length;
       const sourceCount = recent.filter(record => record.transactionHash.startsWith(`${input.sourceDigest}.`)).length;
       if (subjectCount >= input.subjectLimit || sourceCount >= input.sourceLimit) throw new CloudDomainError("HUMAN_AUTH_RATE_LIMITED", "human verification rate limit exceeded", 429);
-      const record: NativeHumanAuthTransactionRecord = {
-        id: input.id, organizationId: input.organizationId, authorityKind: NATIVE_IDENTITY_AUTHORITY, purpose: "LOGIN", identityBindingId: null,
+  const record: NativeHumanAuthTransactionRecord = {
+        id: input.id, organizationId: input.organizationId, authorityKind: NATIVE_IDENTITY_AUTHORITY, purpose: input.purpose ?? "LOGIN", identityBindingId: null,
         nativeUserId: input.nativeUserId, nativeMembershipId: input.nativeMembershipId, emailNormalized: input.emailNormalized,
         transactionHash: compoundTransactionHash(input.sourceDigest, input.transactionDigest), otpHash: input.otpHash,
-        codeChallenge: input.codeChallenge, redirectUri: PLANLOOP_NATIVE_HUMAN_AUTH_REDIRECT_URI, clientId: PLANLOOP_NATIVE_HUMAN_AUTH_CLIENT_ID,
+        codeChallenge: input.codeChallenge, redirectUri: input.redirectUri ?? PLANLOOP_NATIVE_HUMAN_AUTH_REDIRECT_URI, clientId: input.clientId ?? PLANLOOP_NATIVE_HUMAN_AUTH_CLIENT_ID,
         stateHash: input.stateHash, expiresAt: input.expiresAt, attemptCount: 0, maxAttempts: input.maxAttempts, consumedAt: null,
         authorizationCodeHash: null, authorizationCodeExpiresAt: null, authorizationCodeConsumedAt: null, createdAt: input.createdAt,
       };
@@ -800,6 +889,7 @@ export class InMemoryNativeHumanAuthStore implements NativeHumanAuthStore {
     const record = [...this.state.records.values()].find(candidate =>
       candidate.organizationId === input.organizationId && candidate.nativeUserId === input.nativeUserId
       && candidate.nativeMembershipId === input.nativeMembershipId && candidate.emailNormalized === input.emailNormalized
+      && candidate.purpose === (input.purpose ?? "LOGIN")
       && transactionMatches(candidate, input.transactionDigest),
     );
     return record ? cloneRecord(record) : null;
@@ -807,7 +897,7 @@ export class InMemoryNativeHumanAuthStore implements NativeHumanAuthStore {
   async consumeChallenge(input: Parameters<NativeHumanAuthStore["consumeChallenge"]>[0]): Promise<NativeHumanAuthTransactionRecord> {
     return this.mutate(() => {
       const record = this.state.records.get(input.id);
-      if (!record || record.organizationId !== input.organizationId || !transactionMatches(record, input.transactionDigest)) throw new CloudDomainError("HUMAN_AUTH_VERIFICATION_INVALID", "human verification could not be completed", 401);
+      if (!record || record.organizationId !== input.organizationId || record.purpose !== (input.purpose ?? "LOGIN") || !transactionMatches(record, input.transactionDigest)) throw new CloudDomainError("HUMAN_AUTH_VERIFICATION_INVALID", "human verification could not be completed", 401);
       if (record.consumedAt !== null) throw new CloudDomainError(record.attemptCount >= record.maxAttempts ? "HUMAN_AUTH_CHALLENGE_LOCKED" : "HUMAN_AUTH_CHALLENGE_REPLAY", "human auth challenge was already consumed", record.attemptCount >= record.maxAttempts ? 429 : 409);
       if (record.expiresAt <= input.now) { record.consumedAt = input.now; throw new CloudDomainError("HUMAN_AUTH_CHALLENGE_EXPIRED", "human auth challenge has expired", 401); }
       if (!timingSafeStringEqual(record.otpHash, input.otpHash)) {
@@ -830,7 +920,7 @@ export class InMemoryNativeHumanAuthStore implements NativeHumanAuthStore {
         id: input.id, organizationId: input.organizationId, authorityKind: NATIVE_IDENTITY_AUTHORITY, purpose: "LOGIN", identityBindingId: null,
         nativeUserId: input.nativeUserId, nativeMembershipId: input.nativeMembershipId, emailNormalized: input.emailNormalized,
         transactionHash: compoundTransactionHash(input.sourceDigest, input.transactionDigest), otpHash: input.otpHash,
-        codeChallenge: input.codeChallenge, redirectUri: PLANLOOP_NATIVE_HUMAN_AUTH_REDIRECT_URI, clientId: PLANLOOP_NATIVE_HUMAN_AUTH_CLIENT_ID,
+        codeChallenge: input.codeChallenge, redirectUri: input.redirectUri ?? PLANLOOP_NATIVE_HUMAN_AUTH_REDIRECT_URI, clientId: input.clientId ?? PLANLOOP_NATIVE_HUMAN_AUTH_CLIENT_ID,
         stateHash: input.stateHash, expiresAt: input.authorizationCodeExpiresAt, attemptCount: 0, maxAttempts: 1, consumedAt: input.now,
         authorizationCodeHash: input.authorizationCodeHash, authorizationCodeExpiresAt: input.authorizationCodeExpiresAt, authorizationCodeConsumedAt: null, createdAt: input.now,
       };

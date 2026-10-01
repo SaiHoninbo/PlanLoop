@@ -8,6 +8,7 @@ import {
   InMemoryNativeHumanAuthStore,
   type NativeHumanAuthRuntime,
 } from "../src/nativeHumanAuthService.js";
+import { InMemoryPasswordCredentialLifecycleStore, verifyPlanLoopPassword } from "../src/passwordAuthService.js";
 
 const issuer = "https://planloop.foodiebro.tech";
 const email = "operator@example.test";
@@ -41,6 +42,74 @@ function runtime(nowRef: { value: number } = { value: 1_700_000_000_000 }): Nati
 }
 
 describe("native human auth HTTP seam", () => {
+  it("sets a native password through recovery and signs in to the Cloud administration callback", async () => {
+    const native = runtime();
+    const credentials = new InMemoryPasswordCredentialLifecycleStore();
+    native.passwordAuth = { config: { enabled: true }, store: credentials };
+    native.passwordCredentialLifecycle = { config: { enabled: true }, store: credentials };
+    const administrationPrisma = { user: { findUnique: async () => ({ id: userId, emailNormalized: email, active: true }) } } as any;
+    const app = buildCloudApp({
+      providerStore: new InMemoryProviderCandidateStore([]),
+      deviceStore: new InMemoryDeviceStore(),
+      nativeHumanAuth: native,
+      humanAuthMode: "NATIVE_ONLY",
+      cloudAdministrationPrisma: administrationPrisma,
+      resolveFreshSessionWorkspaces: async () => ({
+        userId, identityResolution: "EXACT_BOUND_PRINCIPAL", truncated: false,
+        workspaces: [{ organizationId: "org-native-api-1", workspaceId: "00000000-0000-4000-8000-000000000401", membershipId, displayName: "Main", role: "workspace_owner", status: "ACTIVE" }],
+      }),
+      resolveMembership: async () => ({ membershipActive: true, role: "workspace_owner", membershipId, userId }),
+    } as any);
+
+    try {
+      const recovery = await app.inject({ method: "POST", url: "/v1/account/password/recovery/start", payload: { email } });
+      expect(recovery.statusCode).toBe(200);
+      const recoveryRequest = recovery.json() as { transactionId: string; state: string; status: string };
+      expect(recoveryRequest.status).toBe("CODE_SENT");
+      expect(recoveryRequest).not.toHaveProperty("code");
+
+      const completed = await app.inject({
+        method: "POST", url: "/v1/account/password/recovery/complete",
+        payload: { transaction_id: recoveryRequest.transactionId, state: recoveryRequest.state, email, code: "123456", new_password: "new-account-password-2026" },
+      });
+      expect(completed.statusCode).toBe(200);
+      expect(completed.json()).toEqual({ status: "PASSWORD_READY" });
+      const credential = await credentials.findByUserId(userId);
+      expect(credential?.passwordHash).not.toContain("new-account-password-2026");
+      expect(await verifyPlanLoopPassword("new-account-password-2026", credential!.passwordHash)).toBe(true);
+
+      const verifier = "C".repeat(43);
+      const challenge = createHash("sha256").update(verifier, "ascii").digest("base64url");
+      const redirectUri = `${issuer}/admin/callback`;
+      const authorize = await app.inject({
+        method: "GET",
+        url: `/v1/auth/human/authorize?response_type=code&client_id=planloop-cloud-admin&redirect_uri=${encodeURIComponent(redirectUri)}&scope=openid&state=admin-state&code_challenge=${challenge}&code_challenge_method=S256`,
+      });
+      expect(authorize.statusCode).toBe(302);
+      const verificationUrl = new URL(authorize.headers.location!);
+      const transactionId = verificationUrl.searchParams.get("transaction_id")!;
+      const state = verificationUrl.searchParams.get("state")!;
+      const passwordLogin = await app.inject({
+        method: "POST", url: "/v1/auth/human/password", headers: { accept: "application/json" },
+        payload: { transaction_id: transactionId, state, email, password: "new-account-password-2026" },
+      });
+      expect(passwordLogin.statusCode).toBe(200);
+      const authorization = passwordLogin.json() as { code: string; state: string; redirectUri: string };
+      expect(authorization.redirectUri).toBe(redirectUri);
+
+      const token = await app.inject({
+        method: "POST", url: "/v1/auth/human/token", headers: { "content-type": "application/x-www-form-urlencoded" },
+        payload: new URLSearchParams({ grant_type: "authorization_code", client_id: "planloop-cloud-admin", code: authorization.code, redirect_uri: redirectUri, code_verifier: verifier, state: authorization.state }).toString(),
+      });
+      expect(token.statusCode).toBe(200);
+      const workspaces = await app.inject({ method: "GET", url: "/v1/admin/workspaces", headers: { authorization: `Bearer ${token.json().access_token}` } });
+      expect(workspaces.statusCode).toBe(200);
+      expect(workspaces.json()).toMatchObject({ account: { userId, email }, workspaces: [{ role: "workspace_owner", status: "ACTIVE" }] });
+    } finally {
+      await app.close();
+    }
+  });
+
   it("routes the Desktop PKCE contract through PlanLoop verification and native bearer validation", async () => {
     const native = runtime();
     const app = buildCloudApp({

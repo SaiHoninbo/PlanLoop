@@ -330,6 +330,7 @@ export async function createProductionServer(
     engineeringIntentPrisma: prisma,
     materialAuthorizationPrisma: prisma,
     projectsPrisma: prisma,
+    cloudAdministrationPrisma: prisma,
     deploymentCustody,
     nativeIdentityState,
     firstUserEligibility,

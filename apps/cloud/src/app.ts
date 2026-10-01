@@ -20,6 +20,7 @@ import { bindDeclaredRepository, declareRepositoryForDevice, listDeclaredReposit
 import { executeOwnerSubjectReadback, executeOwnerSubjectRebind, type OwnerSubjectReadbackRuntime, type OwnerSubjectRebindRuntime } from "./ownerSubjectRebindService.js";
 import { readWriterLeaseCustody, recoverOrphanedWriter, releaseWriterLease, type WriterLeaseCustodyStore } from "./writerLeaseRecoveryService.js";
 import { admitPlatformBootstrap, readPlatformMigrationHistory, type PlatformBootstrapRuntime, validatePlatformBootstrapOperatorKey } from "./platformBootstrapService.js";
+import { provisionNativeInitialAdmin } from "./nativeInitialAdminService.js";
 import { completeBootstrapOauth, startBootstrapOauth, type BootstrapOauthRuntime } from "./bootstrapOauthService.js";
 import { executeProviderBindingReconciliation, providerReconciliationIdentityFromValidated, type ProviderBindingReconciliationOperatorIdentity, type ProviderBindingReconciliationRuntime } from "./providerBindingReconciliationService.js";
 import {
@@ -42,6 +43,9 @@ import { createGoalClaim, evaluateAndPersistGoalClosure, linkGoalClaimEvidence, 
 import { appendResourceLedgerEntry, readGoalResourceBalances } from "./resourceLedgerService.js";
 import { readAuthoritativeEngineeringWorkStatus } from "./engineeringWorkStatusService.js";
 import { readFreshSessionWorkContext } from "./freshSessionWorkContextService.js";
+import { readCloudAdministrationOverview, setCloudRepositoryMembershipAuthority, updateCloudWorkspaceMembership } from "./cloudAdministrationService.js";
+import { createCloudAdministrationPage } from "./cloudAdministrationConsole.js";
+import { createCloudAccountPage } from "./cloudAccountConsole.js";
 import { freezeExecutionScope } from "./executionScopeApprovalService.js";
 import { admitExecutionAndIssueWriterLease } from "./executionAdmissionService.js";
 import { claimPendingEngineeringExecutionJob, persistEngineeringExecutionTerminalResult } from "./engineeringExecutionJobService.js";
@@ -61,6 +65,8 @@ import {
   startNativeHumanAuthorization,
   validateNativePlanLoopHumanBearer,
   verifyNativeHumanChallenge,
+  startNativeHumanPasswordRecovery,
+  completeNativeHumanPasswordRecovery,
   verifyNativeHumanPassword,
   type NativeHumanAuthRuntime,
   type NativeHumanAuthorizationRequest,
@@ -156,6 +162,21 @@ const nativeHumanPasswordChangeSchema = z.object({
 }).strict();
 
 const nativeHumanPasswordResetSchema = nativeHumanChallengeVerificationSchema.extend({
+  new_password: z.string().min(1).max(512),
+}).strict();
+
+const nativeInitialAdminSchema = z.object({
+  email: z.string().trim().min(3).max(320),
+  repository: z.object({
+    logicalKey: z.string().trim().min(1).max(64),
+    displayName: z.string().trim().min(1).max(256),
+    normalizedRemoteIdentity: z.string().trim().min(1).max(1024),
+    defaultBranch: z.string().trim().min(1).max(255),
+  }).strict(),
+}).strict();
+
+const nativePasswordRecoveryStartSchema = z.object({ email: z.string().trim().min(3).max(320) }).strict();
+const nativePasswordRecoveryCompleteSchema = nativeHumanChallengeVerificationSchema.extend({
   new_password: z.string().min(1).max(512),
 }).strict();
 
@@ -554,6 +575,8 @@ export interface CloudAppDependencies {
   engineeringIntentPrisma?: PrismaClient;
   materialAuthorizationPrisma?: PrismaClient;
   projectsPrisma?: PrismaClient;
+  /** Existing identity/authority models used by the Cloud administration product surface. */
+  cloudAdministrationPrisma?: PrismaClient;
   /** Read-only deployment provenance projection; writes stay in deployment-owned integration code. */
   deploymentCustody?: DeploymentCustodyStore;
   /** Fixed-scope, redacted native identity readback behind the existing operator trust root. */
@@ -655,6 +678,29 @@ async function validatePmBootstrapIdentity(
   return validateHumanBearer(request, dependencies);
 }
 
+function assertCloudAdministrationMutationOrigin(request: { headers: Record<string, unknown>; protocol?: string }): void {
+  if (typeof request.headers["cf-access-jwt-assertion"] !== "string") return;
+  const origin = request.headers.origin;
+  const host = request.headers.host;
+  const forwardedProto = request.headers["x-forwarded-proto"];
+  if (typeof origin !== "string" || typeof host !== "string") {
+    throw new CloudDomainError("ADMIN_SAME_ORIGIN_REQUIRED", "same-origin request context is required", 403);
+  }
+  let parsed: URL;
+  try { parsed = new URL(origin); } catch { throw new CloudDomainError("ADMIN_SAME_ORIGIN_REQUIRED", "same-origin request context is required", 403); }
+  const expectedProtocol = typeof forwardedProto === "string" && (forwardedProto === "http" || forwardedProto === "https")
+    ? `${forwardedProto}:`
+    : `${request.protocol ?? "https"}:`;
+  if ((parsed.protocol !== "https:" && parsed.protocol !== "http:") || parsed.host.toLowerCase() !== host.toLowerCase() || parsed.protocol !== expectedProtocol) {
+    throw new CloudDomainError("ADMIN_SAME_ORIGIN_REQUIRED", "same-origin request context is required", 403);
+  }
+}
+
+function validatedIdentityEmail(identity: ValidatedCloudIdentity): string | null {
+  const email = identity.claims.email;
+  return typeof email === "string" && email.length <= 320 && email.includes("@") ? email : null;
+}
+
 export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstance {
   const app = Fastify({ logger: false });
   // OAuth token requests use the standards-defined URL-encoded form body. The
@@ -673,6 +719,208 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       return reply.send({ status: "ready", service: "planloop-cloud", contractVersion: "1.1" });
     } catch {
       return reply.code(503).send({ error: "NOT_READY" });
+    }
+  });
+
+  app.get("/admin", async (_request, reply) => {
+    const page = createCloudAdministrationPage();
+    reply
+      .header("cache-control", "no-store")
+      .header("content-security-policy", `default-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; connect-src 'self'; style-src 'nonce-${page.nonce}'; script-src 'nonce-${page.nonce}'`)
+      .header("referrer-policy", "no-referrer")
+      .header("x-content-type-options", "nosniff")
+      .header("x-frame-options", "DENY")
+      .type("text/html; charset=utf-8");
+    return reply.send(page.html);
+  });
+
+  app.get("/admin/callback", async (_request, reply) => {
+    const page = createCloudAdministrationPage();
+    reply
+      .header("cache-control", "no-store")
+      .header("content-security-policy", `default-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; connect-src 'self'; style-src 'nonce-${page.nonce}'; script-src 'nonce-${page.nonce}'`)
+      .header("referrer-policy", "no-referrer")
+      .header("x-content-type-options", "nosniff")
+      .header("x-frame-options", "DENY")
+      .type("text/html; charset=utf-8");
+    return reply.send(page.html);
+  });
+
+  app.get("/account", async (_request, reply) => {
+    const page = createCloudAccountPage();
+    reply
+      .header("cache-control", "no-store")
+      .header("content-security-policy", `default-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; connect-src 'self'; style-src 'nonce-${page.nonce}'; script-src 'nonce-${page.nonce}'`)
+      .header("referrer-policy", "no-referrer")
+      .header("x-content-type-options", "nosniff")
+      .header("x-frame-options", "DENY")
+      .type("text/html; charset=utf-8");
+    return reply.send(page.html);
+  });
+
+  app.get("/v1/admin/workspaces", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.cloudAdministrationPrisma || !dependencies.resolveFreshSessionWorkspaces) {
+        throw new CloudDomainError("RUNTIME_NOT_READY", "Cloud administration readback is not configured", 503);
+      }
+      const identity = await validatePmBootstrapIdentity(request, dependencies);
+      const resolution = await dependencies.resolveFreshSessionWorkspaces(identity);
+      const user = resolution.userId
+        ? await (dependencies.cloudAdministrationPrisma as any).user.findUnique({ where: { id: resolution.userId }, select: { id: true, emailNormalized: true, active: true } })
+        : null;
+      if (!user?.active) throw new CloudDomainError("HUMAN_AUTH_IDENTITY_NOT_PROVISIONED", "the identity is not provisioned for PlanLoop Cloud", 403);
+      return reply.send({
+        account: { userId: user.id, email: user.emailNormalized ?? validatedIdentityEmail(identity) },
+        workspaces: resolution.workspaces.map((workspace) => ({
+          organizationId: workspace.organizationId,
+          workspaceId: workspace.workspaceId,
+          membershipId: workspace.membershipId,
+          displayName: workspace.displayName,
+          role: workspace.role,
+          status: workspace.status,
+        })),
+        identityResolution: resolution.identityResolution,
+        truncated: resolution.truncated,
+      });
+    } catch (error) {
+      const domain = asCloudError(error, "CLOUD_ADMIN_WORKSPACE_LIST_REJECTED", 500);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.get<{ Params: { workspaceId: string } }>("/v1/admin/workspaces/:workspaceId", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.cloudAdministrationPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "Cloud administration persistence is not configured", 503);
+      const params = z.object({ workspaceId: uuid }).strict().parse(request.params);
+      const identity = await validatePmBootstrapIdentity(request, dependencies);
+      const actor = await dependencies.resolveMembership(identity, params.workspaceId);
+      if (!actor.membershipActive || !actor.membershipId || !actor.userId || !["workspace_owner", "workspace_admin"].includes(actor.role)) {
+        throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
+      }
+      return reply.send(await readCloudAdministrationOverview(dependencies.cloudAdministrationPrisma, {
+        actor: { organizationId: identity.organizationId, userId: actor.userId, membershipId: actor.membershipId, role: actor.role },
+        workspaceId: params.workspaceId,
+        identityEmail: validatedIdentityEmail(identity),
+      }));
+    } catch (error) {
+      const domain = asCloudError(error, "CLOUD_ADMIN_WORKSPACE_READ_REJECTED", 500);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.patch<{ Params: { workspaceId: string; membershipId: string } }>("/v1/admin/workspaces/:workspaceId/members/:membershipId", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.cloudAdministrationPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "Cloud administration persistence is not configured", 503);
+      assertCloudAdministrationMutationOrigin(request);
+      const params = z.object({ workspaceId: uuid, membershipId: uuid }).strict().parse(request.params);
+      const body = z.object({ role: z.enum(["workspace_owner", "workspace_admin", "workspace_member"]), status: z.enum(["ACTIVE", "SUSPENDED", "REVOKED"]) }).strict().parse(request.body);
+      const identity = await validatePmBootstrapIdentity(request, dependencies);
+      const actor = await dependencies.resolveMembership(identity, params.workspaceId);
+      if (!actor.membershipActive || !actor.membershipId || !actor.userId || !["workspace_owner", "workspace_admin"].includes(actor.role)) {
+        throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
+      }
+      return reply.send(await updateCloudWorkspaceMembership(dependencies.cloudAdministrationPrisma, {
+        organizationId: identity.organizationId,
+        workspaceId: params.workspaceId,
+        membershipId: actor.membershipId,
+        userId: actor.userId,
+        role: actor.role,
+        targetMembershipId: params.membershipId,
+        requestedRole: body.role,
+        status: body.status,
+      }));
+    } catch (error) {
+      const domain = asCloudError(error, "CLOUD_ADMIN_MEMBERSHIP_UPDATE_REJECTED", 500);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.put<{ Params: { workspaceId: string; membershipId: string; repositoryId: string } }>("/v1/admin/workspaces/:workspaceId/members/:membershipId/repositories/:repositoryId", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.cloudAdministrationPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "Cloud administration persistence is not configured", 503);
+      assertCloudAdministrationMutationOrigin(request);
+      const params = z.object({ workspaceId: uuid, membershipId: uuid, repositoryId: uuid }).strict().parse(request.params);
+      const body = z.object({ assigned: z.boolean() }).strict().parse(request.body);
+      const identity = await validatePmBootstrapIdentity(request, dependencies);
+      const actor = await dependencies.resolveMembership(identity, params.workspaceId);
+      if (!actor.membershipActive || !actor.membershipId || !actor.userId || !["workspace_owner", "workspace_admin"].includes(actor.role)) {
+        throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
+      }
+      return reply.send(await setCloudRepositoryMembershipAuthority(dependencies.cloudAdministrationPrisma, {
+        organizationId: identity.organizationId,
+        workspaceId: params.workspaceId,
+        membershipId: actor.membershipId,
+        userId: actor.userId,
+        role: actor.role,
+        targetMembershipId: params.membershipId,
+        repositoryId: params.repositoryId,
+        assigned: body.assigned,
+      }));
+    } catch (error) {
+      const domain = asCloudError(error, "CLOUD_ADMIN_REPOSITORY_AUTHORITY_UPDATE_REJECTED", 500);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post<{ Params: { deviceId: string } }>("/v1/admin/devices/:deviceId/revoke", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      assertCloudAdministrationMutationOrigin(request);
+      const params = devicePathSchema.parse(request.params);
+      const body = revokeSchema.parse(request.body ?? {});
+      const identity = await validatePmBootstrapIdentity(request, dependencies);
+      const device = await dependencies.deviceStore.getDevice(params.deviceId);
+      if (!device || device.organizationId !== identity.organizationId) throw new CloudDomainError("DEVICE_NOT_FOUND", "device was not found", 404);
+      const actor = await dependencies.resolveMembership(identity, device.workspaceId);
+      if (!actor.membershipActive || !actor.userId || !["workspace_owner", "workspace_admin"].includes(actor.role)) {
+        throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
+      }
+      if (!dependencies.deviceStore.revokeDeviceAtomically) throw new CloudDomainError("RUNTIME_NOT_READY", "device revocation is not configured", 503);
+      const result = await dependencies.deviceStore.revokeDeviceAtomically({
+        deviceId: device.id,
+        organizationId: device.organizationId,
+        workspaceId: device.workspaceId,
+        actorUserId: actor.userId,
+        reason: body.reason ?? null,
+      });
+      if (result.endpointIdentity !== null && dependencies.onDeviceRevokedTransport) {
+        try { await dependencies.onDeviceRevokedTransport({ organizationId: device.organizationId, deviceId: result.deviceId, endpointIdentity: result.endpointIdentity }); }
+        catch { throw new CloudDomainError("DEVICE_REVOKED_TRANSPORT_CLEANUP_FAILED", "device authorization was revoked but transport cleanup failed", 503); }
+      }
+      return reply.send({ deviceId: result.deviceId, status: result.status, revokedAt: result.revokedAt === null ? null : new Date(result.revokedAt).toISOString() });
+    } catch (error) {
+      const domain = asCloudError(error, "CLOUD_ADMIN_DEVICE_REVOKE_REJECTED", 500);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post<{ Params: { sessionId: string } }>("/v1/admin/sessions/:sessionId/revoke", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      assertCloudAdministrationMutationOrigin(request);
+      if (!dependencies.controlPlaneStore) throw new CloudDomainError("RUNTIME_NOT_READY", "session persistence is not configured", 503);
+      const params = z.object({ sessionId: uuid }).strict().parse(request.params);
+      const identity = await validatePmBootstrapIdentity(request, dependencies);
+      const session = await dependencies.controlPlaneStore.getSession(params.sessionId);
+      if (!session || session.organizationId !== identity.organizationId) throw new CloudDomainError("SESSION_NOT_FOUND", "session was not found", 404);
+      const actor = await dependencies.resolveMembership(identity, session.workspaceId);
+      if (!actor.membershipActive || !actor.userId || !["workspace_owner", "workspace_admin"].includes(actor.role)) {
+        throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
+      }
+      const closed = await closeControlSession(session.id, dependencies.controlPlaneStore, Date.now(), actor.userId);
+      return reply.send({
+        sessionId: closed.id,
+        status: closed.status,
+        closedAt: closed.closedAt === null ? null : new Date(closed.closedAt).toISOString(),
+        authorityRevision: closed.authorityRevision,
+      });
+    } catch (error) {
+      const domain = asCloudError(error, "CLOUD_ADMIN_SESSION_REVOKE_REJECTED", 500);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
     }
   });
 
@@ -872,6 +1120,42 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
     } catch (error) {
       const domain = asCloudError(error, "PASSWORD_AUTH_CHANGE_REJECTED", 401);
       return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post("/v1/account/password/recovery/start", async (request, reply) => {
+    try {
+      reply.header("cache-control", "no-store");
+      assertCloudAdministrationMutationOrigin(request);
+      if (!dependencies.nativeHumanAuth) throw new CloudDomainError("HUMAN_AUTH_DISABLED", "native human authentication is not configured", 404);
+      const body = nativePasswordRecoveryStartSchema.parse(request.body);
+      const result = await startNativeHumanPasswordRecovery(dependencies.nativeHumanAuth, {
+        email: body.email,
+        sourceKey: request.ip,
+      });
+      return reply.send(result);
+    } catch (error) {
+      const domain = asCloudError(error, "PASSWORD_RECOVERY_START_REJECTED", 400);
+      return reply.header("cache-control", "no-store").code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post("/v1/account/password/recovery/complete", async (request, reply) => {
+    try {
+      reply.header("cache-control", "no-store");
+      assertCloudAdministrationMutationOrigin(request);
+      if (!dependencies.nativeHumanAuth) throw new CloudDomainError("HUMAN_AUTH_DISABLED", "native human authentication is not configured", 404);
+      const body = nativePasswordRecoveryCompleteSchema.parse(request.body);
+      return reply.send(await completeNativeHumanPasswordRecovery(dependencies.nativeHumanAuth, {
+        transactionId: body.transaction_id,
+        state: body.state,
+        email: body.email,
+        code: body.code,
+        newPassword: body.new_password,
+      }));
+    } catch (error) {
+      const domain = asCloudError(error, "PASSWORD_RECOVERY_REJECTED", 401);
+      return reply.header("cache-control", "no-store").code(domain.httpStatus).send({ error: domain.code });
     }
   });
 
@@ -1079,6 +1363,24 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
     } catch (error) {
       const domain = asCloudError(error, "PLATFORM_BOOTSTRAP_REJECTED", 400);
       return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post("/v1/operator/platform-native-initial-admin", async (request, reply) => {
+    try {
+      if (!dependencies.platformBootstrap) throw new CloudDomainError("PLATFORM_BOOTSTRAP_DISABLED", "platform bootstrap is disabled", 404);
+      if (!dependencies.nativeHumanAuth) throw new CloudDomainError("HUMAN_AUTH_DISABLED", "native human authentication is not configured", 503);
+      const body = nativeInitialAdminSchema.parse(request.body);
+      const result = await provisionNativeInitialAdmin(
+        dependencies.platformBootstrap,
+        { ...body, operationId: operatorOperationId(request) },
+        operatorKey(request),
+        { organizationId: dependencies.nativeHumanAuth.config.organizationId, issuer: dependencies.nativeHumanAuth.config.issuer },
+      );
+      return reply.header("cache-control", "no-store").code(result.created ? 201 : 200).send(result);
+    } catch (error) {
+      const domain = asCloudError(error, "INITIAL_ADMIN_PROVISIONING_REJECTED", 400);
+      return reply.header("cache-control", "no-store").code(domain.httpStatus).send({ error: domain.code });
     }
   });
 
