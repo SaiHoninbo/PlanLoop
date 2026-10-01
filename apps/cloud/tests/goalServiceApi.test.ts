@@ -1,5 +1,5 @@
+import { createNativeApiTestRuntime, issueNativeApiTestBearer } from "./helpers/nativeApiAuthFixture.js";
 import { createHash, createSecretKey } from "node:crypto";
-import { SignJWT } from "jose";
 import { describe, expect, it } from "vitest";
 import { canonicalGoalVersionBytes, type GoalContractPayload } from "@planloop/shared-contracts";
 import { buildCloudApp } from "../src/app.js";
@@ -34,13 +34,7 @@ const recoveryProvider: ProviderCandidate = {
 };
 
 async function recoveryToken(): Promise<string> {
-  return new SignJWT({ sub: actorUserId })
-    .setProtectedHeader({ alg: "HS256" })
-    .setIssuer("https://idp.example")
-    .setAudience("planloop-cloud")
-    .setIssuedAt()
-    .setExpirationTime("10m")
-    .sign(recoverySecret);
+  return issueNativeApiTestBearer(recoveryProvider.organizationId, actorUserId);
 }
 
 function recoveryPrisma(options: { goalIds?: string[]; reusable?: boolean; terminalDisposition?: string | null; terminalAt?: Date | null; goalStatus?: string; runtimeDisposition?: string | null } = {}) {
@@ -118,6 +112,7 @@ describe("Goal lifecycle HTTP boundary", () => {
   it("allows an authenticated administrator to use explicit pre-binding recovery", async () => {
     const persistence = preBindingTerminalizationPrisma();
     const server = buildCloudApp({
+      nativeHumanAuth: createNativeApiTestRuntime(recoveryProvider.organizationId),
       providerStore: new InMemoryProviderCandidateStore([recoveryProvider]),
       deviceStore: new InMemoryDeviceStore(),
       goalBindingPrisma: persistence as any,
@@ -244,6 +239,7 @@ describe("Orphaned Goal provider-identity recovery", () => {
 
   it("returns the exact redacted authority readback for an authenticated administrator", async () => {
     const server = buildCloudApp({
+      nativeHumanAuth: createNativeApiTestRuntime(recoveryProvider.organizationId),
       providerStore: new InMemoryProviderCandidateStore([recoveryProvider]),
       deviceStore: new InMemoryDeviceStore(),
       goalBindingPrisma: recoveryPrisma() as any,
@@ -263,6 +259,7 @@ describe("Orphaned Goal provider-identity recovery", () => {
 
   it("requires active owner/admin membership", async () => {
     const server = buildCloudApp({
+      nativeHumanAuth: createNativeApiTestRuntime(recoveryProvider.organizationId),
       providerStore: new InMemoryProviderCandidateStore([recoveryProvider]),
       deviceStore: new InMemoryDeviceStore(),
       goalBindingPrisma: recoveryPrisma() as any,

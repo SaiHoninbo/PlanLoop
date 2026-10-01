@@ -18,7 +18,8 @@ Security invariants:
 - unverified JWT `iss` and `aud` claims are candidate lookup hints only;
 - organization authority is established only after algorithm, signature,
   issuer, audience, time claims, and required tenant claims validate;
-- provider resolution must produce exactly one validated binding;
+- explicitly configured provider/operator verification must produce exactly
+  one validated binding;
 - issuer/audience-unique and issuer/audience/tenant modes use separate partial
   PostgreSQL unique indexes;
 - enrollment combines a validated human access token with a device-key proof;
@@ -27,6 +28,33 @@ Security invariants:
 
 No production database, provider registration, OAuth provider configuration, or
 Zeabur deployment is performed by the local test suite.
+
+## Native-only account authentication
+
+Normal product sign-in, Account/Admin, PM readback, Desktop enrollment and
+Plugin bearer exchange use PlanLoop Native Auth. The Native bearer validator
+checks PlanLoop's signature, issuer, audience and canonical User/Membership
+claims. Neither an upstream OIDC bearer nor a Cloudflare Access header can
+substitute for this account identity.
+
+Legacy first-party broker login, browser first-user claim/preflight and
+internal-beta membership recovery are retired. Login cannot create a User or
+rebind a Membership. The Access-based `nativeAccountActivation` command is
+also removed. Native password setup, change and recovery, Account/Admin,
+Native Initial Admin and the bounded Native owner provisioning commands remain.
+
+`platformBootstrap.firstUser` still carries the fixed organization/workspace
+scope consumed by Native Initial Admin. It has no dependency on the retired
+first-party broker, provider reconciliation or claim configuration. Historical
+eligibility/audit readback and explicitly configured operator/transport
+verification keep their separate authority contracts.
+
+Before a separately authorized rollout, remove/disable active
+`PLANLOOP_FIRST_PARTY_HUMAN_AUTH_ENABLED`, `PLANLOOP_FIRST_USER_CLAIM_ENABLED`
+and `PLANLOOP_INTERNAL_BETA_RECOVERY_HEADER_FILE` settings.
+`PLANLOOP_HUMAN_AUTH_MODE` may be omitted or set to `NATIVE_ONLY`; `LEGACY_COMPAT`
+is rejected. Startup fails closed on enabled retired login configuration.
+No production settings are changed by the local retirement work.
 
 ## B1a runtime wiring
 

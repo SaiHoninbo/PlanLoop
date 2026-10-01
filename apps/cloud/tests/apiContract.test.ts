@@ -1,3 +1,4 @@
+import { createNativeApiTestRuntime, issueNativeApiTestBearer, nativeApiTestUserId } from "./helpers/nativeApiAuthFixture.js";
 import { createHash, createSecretKey } from "node:crypto";
 import { SignJWT } from "jose";
 import { describe, expect, it, vi } from "vitest";
@@ -29,7 +30,11 @@ const enrollmentProvider: ProviderCandidate = {
   verificationKey: enrollmentSecret,
 };
 
-async function enrollmentToken(subject: string, issuer = "https://idp.example"): Promise<string> {
+async function enrollmentToken(subject: string, organizationId = enrollmentProvider.organizationId): Promise<string> {
+  return issueNativeApiTestBearer(organizationId, subject);
+}
+
+async function legacyEnrollmentToken(subject: string, issuer = "https://idp.example"): Promise<string> {
   return new SignJWT({ sub: subject })
     .setProtectedHeader({ alg: "HS256" })
     .setIssuer(issuer)
@@ -49,7 +54,8 @@ function diagnosticChallengeServer(
   diagnostics: MembershipResolutionDiagnostic[],
 ) {
   return buildCloudApp({
-    providerStore: new InMemoryProviderCandidateStore([{ ...enrollmentProvider, organizationId: challengeOrganizationId }]),
+    nativeHumanAuth: createNativeApiTestRuntime(challengeOrganizationId),
+      providerStore: new InMemoryProviderCandidateStore([{ ...enrollmentProvider, organizationId: challengeOrganizationId }]),
     deviceStore: new InMemoryDeviceStore(),
     resolveMembership,
     onMembershipResolutionRejected: (diagnostic) => diagnostics.push(diagnostic),
@@ -60,7 +66,7 @@ async function diagnosticChallengeRequest(server: Awaited<ReturnType<typeof buil
   return server.inject({
     method: "POST",
     url: "/v1/devices/enrollment-challenges",
-    headers: { authorization: `Bearer ${await enrollmentToken("diagnostic-user")}` },
+    headers: { authorization: `Bearer ${await enrollmentToken("diagnostic-user", challengeOrganizationId)}` },
     payload: {
       deviceId: challengeDeviceId,
       organizationId,
@@ -142,62 +148,27 @@ describe("Cloud HTTP contract", () => {
     await server.close();
   });
 
-  it("uses the one-time recovery callback only for an absent principal mapping", async () => {
-    let recoveryCalls = 0;
-    const recoveryHeader = "test-internal-beta-recovery-header";
+  it("does not let a stale recovery hook or header create a missing Native principal mapping", async () => {
+    const recoverMembership = vi.fn(async () => ({ membershipActive: true, role: "workspace_owner", membershipId: challengeMembershipId, userId: "new-user" }));
     const server = buildCloudApp({
-      providerStore: new InMemoryProviderCandidateStore([{ ...enrollmentProvider, organizationId: challengeOrganizationId }]),
+      nativeHumanAuth: createNativeApiTestRuntime(challengeOrganizationId),
+      providerStore: new InMemoryProviderCandidateStore([]),
       deviceStore: new InMemoryDeviceStore(),
       resolveMembership: async () => ({ membershipActive: false, role: "", membershipId: null, userId: null }),
-      recoverMembership: async (_identity, request, providedHeader) => {
-        recoveryCalls += 1;
-        expect(request).toEqual({
-          deviceId: challengeDeviceId,
-          organizationId: challengeOrganizationId,
-          workspaceId: challengeWorkspaceId,
-          membershipId: challengeMembershipId,
-        });
-        expect(providedHeader).toBe(recoveryHeader);
-        return { membershipActive: true, role: "workspace_owner", membershipId: challengeMembershipId, userId: "recovered-user" };
-      },
-    });
-
+      recoverMembership,
+    } as any);
     const response = await server.inject({
       method: "POST",
       url: "/v1/devices/enrollment-challenges",
       headers: {
-        authorization: `Bearer ${await enrollmentToken("diagnostic-user")}`,
-        "x-planloop-internal-beta-recovery": recoveryHeader,
+        authorization: `Bearer ${await enrollmentToken("diagnostic-user", challengeOrganizationId)}`,
+        "x-planloop-internal-beta-recovery": "stale-recovery-header",
       },
-      payload: {
-        deviceId: challengeDeviceId,
-        organizationId: challengeOrganizationId,
-        workspaceId: challengeWorkspaceId,
-        membershipId: challengeMembershipId,
-      },
+      payload: { deviceId: challengeDeviceId, organizationId: challengeOrganizationId, workspaceId: challengeWorkspaceId, membershipId: challengeMembershipId },
     });
-
-    expect(response.statusCode).toBe(201);
-    expect(recoveryCalls).toBe(1);
-    await server.close();
-  });
-
-  it("does not invoke recovery when the normal resolver already has a user", async () => {
-    let recoveryCalls = 0;
-    const server = buildCloudApp({
-      providerStore: new InMemoryProviderCandidateStore([{ ...enrollmentProvider, organizationId: challengeOrganizationId }]),
-      deviceStore: new InMemoryDeviceStore(),
-      resolveMembership: async () => ({ membershipActive: false, role: "", membershipId: null, userId: "existing-user" }),
-      recoverMembership: async () => {
-        recoveryCalls += 1;
-        return null;
-      },
-    });
-
-    const response = await diagnosticChallengeRequest(server);
-
     expect(response.statusCode).toBe(403);
-    expect(recoveryCalls).toBe(0);
+    expect(response.json()).toEqual({ error: "MEMBERSHIP_NOT_AUTHORIZED" });
+    expect(recoverMembership).not.toHaveBeenCalled();
     await server.close();
   });
 
@@ -230,7 +201,7 @@ describe("Cloud HTTP contract", () => {
     await server.close();
   });
 
-  it("accepts an Auth0-style trailing-slash issuer for enrollment challenge", async () => {
+  it("rejects a legacy Auth0 bearer on the Native-only enrollment boundary", async () => {
     const deviceStore = new InMemoryDeviceStore();
     const organizationId = "00000000-0000-4000-8000-000000000001";
     const workspaceId = "00000000-0000-4000-8000-000000000002";
@@ -238,6 +209,7 @@ describe("Cloud HTTP contract", () => {
     const deviceId = "00000000-0000-4000-8000-000000000011";
     const enrollmentChallengeProvider: ProviderCandidate = { ...enrollmentProvider, organizationId };
     const server = buildCloudApp({
+      nativeHumanAuth: createNativeApiTestRuntime(enrollmentChallengeProvider.organizationId),
       providerStore: new InMemoryProviderCandidateStore([enrollmentChallengeProvider]),
       deviceStore,
       resolveMembership: async () => ({ membershipActive: true, role: "workspace_owner", membershipId, userId: "user-1" }),
@@ -246,16 +218,16 @@ describe("Cloud HTTP contract", () => {
     const response = await server.inject({
       method: "POST",
       url: "/v1/devices/enrollment-challenges",
-      headers: { authorization: `Bearer ${await enrollmentToken("auth0|auth0-style", "https://idp.example/")}` },
+      headers: { authorization: `Bearer ${await legacyEnrollmentToken("auth0|auth0-style", "https://idp.example/")}` },
       payload: { deviceId, organizationId, workspaceId, membershipId },
     });
 
-    expect(response.statusCode).toBe(201);
-    expect(response.json()).toMatchObject({ deviceId, organizationId, workspaceId });
+    expect(response.statusCode).toBe(401);
+    expect(response.json()).toEqual({ error: "ACCESS_TOKEN_NOT_AUTHORIZED" });
     await server.close();
   });
 
-  it("routes a Cloudflare Generic OIDC human bearer through trusted UserInfo", async () => {
+  it("rejects legacy Generic OIDC without resolving membership or UserInfo", async () => {
     const clientId = "client-oidc-api";
     const issuer = `https://team.cloudflareaccess.com/cdn-cgi/access/sso/oidc/${clientId}`;
     const provider: ProviderCandidate = {
@@ -273,19 +245,14 @@ describe("Cloud HTTP contract", () => {
       .setIssuedAt()
       .setExpirationTime("10m")
       .sign(enrollmentSecret);
-    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
-      const url = String(input);
-      if (url.endsWith("/.well-known/openid-configuration")) {
-        return new Response(JSON.stringify({ issuer, userinfo_endpoint: `${issuer}/userinfo` }), { status: 200, headers: { "content-type": "application/json" } });
-      }
-      expect(url).toBe(`${issuer}/userinfo`);
-      return new Response(JSON.stringify({ sub: "userinfo-api-user" }), { status: 200, headers: { "content-type": "application/json" } });
-    });
+    const providerStore = new InMemoryProviderCandidateStore([provider]);
+    const lookup = vi.spyOn(providerStore, "findCandidates");
+    const resolveMembership = vi.fn(async () => ({ membershipActive: true, role: "workspace_owner", membershipId: challengeMembershipId, userId: "userinfo-api-user" }));
     const server = buildCloudApp({
-      providerStore: new InMemoryProviderCandidateStore([provider]),
+      nativeHumanAuth: createNativeApiTestRuntime(challengeOrganizationId),
+      providerStore,
       deviceStore: new InMemoryDeviceStore(),
-      resolveMembership: async () => ({ membershipActive: true, role: "workspace_owner", membershipId: challengeMembershipId, userId: "userinfo-api-user" }),
-      humanAccessTokenValidation: { fetchImpl },
+      resolveMembership,
     });
     const response = await server.inject({
       method: "POST",
@@ -293,8 +260,10 @@ describe("Cloud HTTP contract", () => {
       headers: { authorization: `Bearer ${token}` },
       payload: { deviceId: challengeDeviceId, organizationId: challengeOrganizationId, workspaceId: challengeWorkspaceId, membershipId: challengeMembershipId },
     });
-    expect(response.statusCode).toBe(201);
-    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(response.statusCode).toBe(401);
+    expect(response.json()).toEqual({ error: "ACCESS_TOKEN_NOT_AUTHORIZED" });
+    expect(resolveMembership).not.toHaveBeenCalled();
+    expect(lookup).not.toHaveBeenCalled();
     await server.close();
   });
 
@@ -326,6 +295,7 @@ describe("Cloud HTTP contract", () => {
       .setExpirationTime("10m")
       .sign(enrollmentSecret);
     const server = buildCloudApp({
+      nativeHumanAuth: createNativeApiTestRuntime(cloudflareProvider.organizationId),
       providerStore: new InMemoryProviderCandidateStore([cloudflareProvider]),
       deviceStore: devices,
       controlPlaneStore: controlPlane,
@@ -408,6 +378,7 @@ describe("Cloud HTTP contract", () => {
       rebindOwnerSubjectHash: async () => ({ updated: 1 as const }),
     };
     const server = buildCloudApp({
+      nativeHumanAuth: createNativeApiTestRuntime(enrollmentProvider.organizationId),
       providerStore: new InMemoryProviderCandidateStore([enrollmentProvider]),
       deviceStore: new InMemoryDeviceStore(),
       ownerSubjectRebind: {
@@ -452,6 +423,7 @@ describe("Cloud HTTP contract", () => {
       currentIdentityHashAssignedToDifferentUser: false,
     };
     const server = buildCloudApp({
+      nativeHumanAuth: createNativeApiTestRuntime(enrollmentProvider.organizationId),
       providerStore: new InMemoryProviderCandidateStore([enrollmentProvider]),
       deviceStore: new InMemoryDeviceStore(),
       ownerSubjectReadback: {
@@ -570,9 +542,10 @@ describe("Cloud HTTP contract", () => {
       now: Date.now(),
     });
     const server = buildCloudApp({
+      nativeHumanAuth: createNativeApiTestRuntime(enrollmentProvider.organizationId),
       providerStore: new InMemoryProviderCandidateStore([enrollmentProvider]),
       deviceStore: store,
-      resolveMembership: async (identity) => identity.subject === "admin"
+      resolveMembership: async (identity) => identity.subject === `planloop-native-user:${nativeApiTestUserId("admin")}`
         ? { membershipActive: true, role: "workspace_admin", membershipId: "membership-admin", userId: "admin" }
         : { membershipActive: true, role: "member", membershipId: "membership-employee", userId: "employee" },
     });

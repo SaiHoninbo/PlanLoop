@@ -2,7 +2,7 @@ import type { PrismaClient } from "@prisma/client";
 import {
   CANONICAL_NATIVE_ACCOUNT_EMAIL,
   CANONICAL_NATIVE_ACCOUNT_ORGANIZATION_SLUG,
-} from "./nativeAccountActivationService.js";
+} from "./nativeIdentityConstants.js";
 import type { ProviderBindingReconciliationConfig } from "./providerBindingReconciliationService.js";
 
 export type NativeIdentityTruth = "PRESENT" | "ABSENT" | "NOT_PROVEN";

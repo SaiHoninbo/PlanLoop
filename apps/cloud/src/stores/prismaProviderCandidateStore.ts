@@ -6,7 +6,6 @@ import type {
   PublicProviderDiscovery,
   ProviderCandidate,
   ProviderCandidateStore,
-  HumanProviderBinding,
   ProviderTokenPredicateDiagnostic,
 } from "../providerBinding.js";
 
@@ -22,45 +21,6 @@ export class PrismaProviderCandidateStore implements ProviderCandidateStore {
     private readonly prisma: PrismaClient,
     private readonly jwks: JwksResolver,
   ) {}
-
-  async findEnabledHumanProviderBindings(input: { normalizedIssuer: string }): Promise<readonly HumanProviderBinding[]> {
-    let normalizedIssuer: string;
-    try {
-      normalizedIssuer = normalizeIssuer(input.normalizedIssuer);
-    } catch {
-      return [];
-    }
-    const rows = await this.prisma.organizationIdentityProvider.findMany({
-      where: { enabled: true, normalizedIssuer },
-      select: {
-        id: true,
-        organizationId: true,
-        normalizedIssuer: true,
-        canonicalAudience: true,
-        resolutionMode: true,
-        tenantClaimName: true,
-        canonicalTenantClaimValue: true,
-        jwksUri: true,
-        allowedAlgorithms: true,
-        enabled: true,
-        oauthClientId: true,
-      },
-      orderBy: { id: "asc" },
-    });
-    return rows.map((row) => ({
-      id: row.id,
-      organizationId: row.organizationId,
-      normalizedIssuer: row.normalizedIssuer,
-      canonicalAudience: row.canonicalAudience,
-      resolutionMode: resolutionMode(row.resolutionMode),
-      tenantClaimName: row.tenantClaimName,
-      canonicalTenantClaimValue: row.canonicalTenantClaimValue,
-      jwksUri: row.jwksUri,
-      allowedAlgorithms: row.allowedAlgorithms,
-      enabled: row.enabled,
-      oauthClientId: row.oauthClientId,
-    }));
-  }
 
   async findEnabledPredicateMatches(input: {
     normalizedIssuer: string;

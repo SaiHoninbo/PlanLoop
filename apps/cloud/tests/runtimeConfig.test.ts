@@ -18,21 +18,20 @@ describe("cloud runtime configuration", () => {
     expect(config.jwksCacheTtlSeconds).toBe(300);
     expect(config.jwksTimeoutMs).toBe(5000);
     expect(config.jwksMaxResponseBytes).toBeGreaterThan(0);
-    expect(config.internalBetaRecoveryHeaderFile).toBeNull();
     expect(config.subjectHashPreviousSecret).toBeNull();
     expect(config.subjectHashRuntimeEnabled).toBe(false);
     expect(config.managedTransportBootstrap).toBeNull();
-    expect(config.humanAuthMode).toBe("LEGACY_COMPAT");
+    expect(config.humanAuthMode).toBe("NATIVE_ONLY");
   });
 
-  it("defaults production normal-user auth to native-only and accepts explicit legacy compatibility", () => {
+  it("requires native-only human authentication in every environment", () => {
     const production = loadRuntimeConfig({
       NODE_ENV: "production",
       DATABASE_URL: "postgresql://production",
       SUBJECT_HASH_SECRET_V1: "12345678901234567890123456789012",
     });
     expect(production.humanAuthMode).toBe("NATIVE_ONLY");
-    expect(loadRuntimeConfig({ NODE_ENV: "test", PLANLOOP_HUMAN_AUTH_MODE: "LEGACY_COMPAT" }).humanAuthMode).toBe("LEGACY_COMPAT");
+    expect(() => loadRuntimeConfig({ NODE_ENV: "test", PLANLOOP_HUMAN_AUTH_MODE: "LEGACY_COMPAT" })).toThrowError("must be NATIVE_ONLY");
     expect(loadRuntimeConfig({ NODE_ENV: "test", PLANLOOP_HUMAN_AUTH_MODE: "NATIVE_ONLY" }).humanAuthMode).toBe("NATIVE_ONLY");
     expect(() => loadRuntimeConfig({ NODE_ENV: "test", PLANLOOP_HUMAN_AUTH_MODE: "upstream" })).toThrowError("PLANLOOP_HUMAN_AUTH_MODE");
   });
@@ -211,47 +210,29 @@ describe("cloud runtime configuration", () => {
     expect(() => loadRuntimeConfig({ ...base, PLANLOOP_BOOTSTRAP_OIDC_TRANSPORT_ENABLED: "true", PLANLOOP_BOOTSTRAP_OIDC_COOKIE_KEY_HEX: "a".repeat(64), PLANLOOP_PLATFORM_BOOTSTRAP_PKCE_METHOD: "plain" })).toThrowError("PKCE_METHOD=S256");
   });
 
-  it("keeps first-user graph materialization opt-in and binds its target to the existing provider organization", () => {
+  it("preserves Native Initial Admin fixed scope without an upstream provider or browser claim", () => {
     const env = {
       NODE_ENV: "test",
+      SUBJECT_HASH_SECRET_V1: "12345678901234567890123456789012",
       PLANLOOP_PLATFORM_BOOTSTRAP_ENABLED: "true",
       PLANLOOP_PLATFORM_BOOTSTRAP_OPERATION_ID: "00000000-0000-4000-8000-000000000015",
       PLANLOOP_PLATFORM_BOOTSTRAP_OPERATOR_KEY_SHA256: "a".repeat(64),
-      PLANLOOP_PLATFORM_BOOTSTRAP_RESOLUTION_MODE: "ISSUER_AUDIENCE_UNIQUE",
-      PLANLOOP_PLATFORM_BOOTSTRAP_ISSUER: "https://bootstrap-idp.example/",
-      PLANLOOP_PLATFORM_BOOTSTRAP_AUDIENCE: "planloop-bootstrap",
-      PLANLOOP_PLATFORM_BOOTSTRAP_JWKS_URI: "https://bootstrap-idp.example/.well-known/jwks.json",
-      PLANLOOP_PLATFORM_BOOTSTRAP_ALLOWED_ALGORITHMS: "RS256",
-      PLANLOOP_PLATFORM_BOOTSTRAP_AUTHORIZATION_ENDPOINT: "https://bootstrap-idp.example/authorize",
-      PLANLOOP_PLATFORM_BOOTSTRAP_TOKEN_ENDPOINT: "https://bootstrap-idp.example/token",
-      PLANLOOP_PLATFORM_BOOTSTRAP_OAUTH_CLIENT_ID: "planloop-bootstrap",
-      PLANLOOP_PLATFORM_BOOTSTRAP_OAUTH_SCOPES: "openid",
-      PLANLOOP_PLATFORM_BOOTSTRAP_PKCE_METHOD: "S256",
-      PLANLOOP_PLATFORM_BOOTSTRAP_REDIRECT_URI: "https://planloop.example/bootstrap/callback",
-      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_ENABLED: "true",
-      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_OPERATION_ID: "00000000-0000-4000-8000-000000000016",
-      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_OPERATOR_KEY_SHA256: "b".repeat(64),
-      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_ORGANIZATION_ID: "00000000-0000-4000-8000-000000000017",
-      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_PROVIDER_ID: "00000000-0000-4000-8000-000000000018",
-      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_ISSUER: "https://tenant.cloudflareaccess.com/cdn-cgi/access/sso/oidc/client",
-      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_AUDIENCE: "planloop-desktop",
-      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_JWKS_URI: "https://tenant.cloudflareaccess.com/cdn-cgi/access/sso/oidc/client/keys",
-      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_AUTHORIZATION_ENDPOINT: "https://tenant.cloudflareaccess.com/cdn-cgi/access/sso/oidc/client/authorize",
-      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_TOKEN_ENDPOINT: "https://tenant.cloudflareaccess.com/cdn-cgi/access/sso/oidc/client/token",
-      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_OAUTH_CLIENT_ID: "planloop-desktop",
-      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_OAUTH_SCOPES: "openid",
-      PLANLOOP_FIRST_PARTY_HUMAN_AUTH_ENABLED: "true",
-      PLANLOOP_FIRST_PARTY_HUMAN_AUTH_ISSUER: "https://planloop.foodiebro.tech",
-      PLANLOOP_FIRST_PARTY_HUMAN_AUTH_AUDIENCE: "planloop-desktop",
-      PLANLOOP_FIRST_PARTY_HUMAN_AUTH_SIGNING_SECRET_V1: "first-party-signing-secret-32-bytes-long!",
       PLANLOOP_FIRST_USER_BOOTSTRAP_ENABLED: "true",
       PLANLOOP_FIRST_USER_BOOTSTRAP_ORGANIZATION_ID: "00000000-0000-4000-8000-000000000017",
       PLANLOOP_FIRST_USER_BOOTSTRAP_ORGANIZATION_SLUG: "foodiebro",
       PLANLOOP_FIRST_USER_BOOTSTRAP_ORGANIZATION_DISPLAY_NAME: "Foodiebro",
       PLANLOOP_FIRST_USER_BOOTSTRAP_WORKSPACE_SLUG: "main",
       PLANLOOP_FIRST_USER_BOOTSTRAP_WORKSPACE_DISPLAY_NAME: "Main",
+      PLANLOOP_NATIVE_HUMAN_AUTH_ENABLED: "true",
+      PLANLOOP_NATIVE_HUMAN_AUTH_ISSUER: "https://planloop.foodiebro.tech",
+      PLANLOOP_NATIVE_HUMAN_AUTH_AUDIENCE: "planloop-desktop",
+      PLANLOOP_NATIVE_HUMAN_AUTH_ORGANIZATION_ID: "00000000-0000-4000-8000-000000000017",
+      PLANLOOP_NATIVE_HUMAN_AUTH_SIGNING_SECRET_V1: "native-signing-secret-32-bytes-long!",
+      PLANLOOP_CLOUDFLARE_EMAIL_ACCOUNT_ID: "account-1",
+      PLANLOOP_NATIVE_HUMAN_AUTH_FROM_ADDRESS: "no-reply@example.test",
     };
-    expect(loadRuntimeConfig(env).platformBootstrap?.firstUser).toEqual({
+    const config = loadRuntimeConfig(env);
+    expect(config.platformBootstrap?.firstUser).toEqual({
       enabled: true,
       organizationId: "00000000-0000-4000-8000-000000000017",
       organizationSlug: "foodiebro",
@@ -259,107 +240,18 @@ describe("cloud runtime configuration", () => {
       workspaceSlug: "main",
       workspaceDisplayName: "Main",
     });
-    expect(() => loadRuntimeConfig({ ...env, PLANLOOP_FIRST_USER_BOOTSTRAP_ORGANIZATION_ID: "00000000-0000-4000-8000-000000000099" })).toThrowError("must match the provider reconciliation organization");
-  });
-
-  it("loads a preservation-first claim only with an exact immutable target", () => {
-    const env = {
-      NODE_ENV: "test",
-      PLANLOOP_PLATFORM_BOOTSTRAP_ENABLED: "true",
-      PLANLOOP_PLATFORM_BOOTSTRAP_OPERATION_ID: "00000000-0000-4000-8000-000000000015",
-      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_ENABLED: "true",
-      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_OPERATION_ID: "00000000-0000-4000-8000-000000000016",
-      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_OPERATOR_KEY_SHA256: "b".repeat(64),
-      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_ORGANIZATION_ID: "00000000-0000-4000-8000-000000000017",
-      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_PROVIDER_ID: "00000000-0000-4000-8000-000000000018",
-      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_ISSUER: "https://tenant.cloudflareaccess.com/cdn-cgi/access/sso/oidc/client",
-      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_AUDIENCE: "planloop-desktop",
-      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_JWKS_URI: "https://tenant.cloudflareaccess.com/cdn-cgi/access/sso/oidc/client/keys",
-      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_AUTHORIZATION_ENDPOINT: "https://tenant.cloudflareaccess.com/cdn-cgi/access/sso/oidc/client/authorize",
-      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_TOKEN_ENDPOINT: "https://tenant.cloudflareaccess.com/cdn-cgi/access/sso/oidc/client/token",
-      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_OAUTH_CLIENT_ID: "planloop-desktop",
-      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_OAUTH_SCOPES: "openid",
-      PLANLOOP_FIRST_PARTY_HUMAN_AUTH_ENABLED: "true",
-      PLANLOOP_FIRST_PARTY_HUMAN_AUTH_ISSUER: "https://planloop.foodiebro.tech",
-      PLANLOOP_FIRST_PARTY_HUMAN_AUTH_AUDIENCE: "planloop-desktop",
-      PLANLOOP_FIRST_PARTY_HUMAN_AUTH_SIGNING_SECRET_V1: "first-party-signing-secret-32-bytes-long!",
-      PLANLOOP_FIRST_USER_BOOTSTRAP_ENABLED: "true",
-      PLANLOOP_FIRST_USER_BOOTSTRAP_ORGANIZATION_ID: "00000000-0000-4000-8000-000000000017",
-      PLANLOOP_FIRST_USER_BOOTSTRAP_ORGANIZATION_SLUG: "foodiebro",
-      PLANLOOP_FIRST_USER_BOOTSTRAP_ORGANIZATION_DISPLAY_NAME: "Foodiebro",
-      PLANLOOP_FIRST_USER_BOOTSTRAP_WORKSPACE_SLUG: "main",
-      PLANLOOP_FIRST_USER_BOOTSTRAP_WORKSPACE_DISPLAY_NAME: "Main",
-      PLANLOOP_FIRST_USER_CLAIM_ENABLED: "true",
-      PLANLOOP_FIRST_USER_CLAIM_OPERATION_ID: "00000000-0000-4000-8000-000000000019",
-      PLANLOOP_FIRST_USER_CLAIM_ORGANIZATION_ID: "00000000-0000-4000-8000-000000000017",
-      PLANLOOP_FIRST_USER_CLAIM_WORKSPACE_ID: "00000000-0000-4000-8000-000000000020",
-      PLANLOOP_FIRST_USER_CLAIM_MEMBERSHIP_ID: "00000000-0000-4000-8000-000000000021",
-      PLANLOOP_FIRST_USER_CLAIM_LEGACY_USER_ID: "00000000-0000-4000-8000-000000000022",
-      PLANLOOP_FIRST_USER_CLAIM_REPOSITORY_ID: "00000000-0000-4000-8000-000000000023",
-    };
-    expect(loadRuntimeConfig(env).platformBootstrap?.firstUser?.claim).toEqual({
-      enabled: true,
-      operationId: "00000000-0000-4000-8000-000000000019",
-      organizationId: "00000000-0000-4000-8000-000000000017",
-      workspaceId: "00000000-0000-4000-8000-000000000020",
-      membershipId: "00000000-0000-4000-8000-000000000021",
-      legacyUserId: "00000000-0000-4000-8000-000000000022",
-      repositoryId: "00000000-0000-4000-8000-000000000023",
-    });
-    expect(() => loadRuntimeConfig({ ...env, PLANLOOP_FIRST_USER_CLAIM_ORGANIZATION_ID: "00000000-0000-4000-8000-000000000099" })).toThrowError("must match the first-user bootstrap organization");
-  });
-
-  it("loads first-user core without optional operator trust-root or cookie transport", () => {
-    const env = {
-      NODE_ENV: "test",
-      PLANLOOP_PLATFORM_BOOTSTRAP_ENABLED: "true",
-      PLANLOOP_PLATFORM_BOOTSTRAP_OPERATION_ID: "00000000-0000-4000-8000-000000000015",
-      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_ENABLED: "true",
-      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_OPERATION_ID: "00000000-0000-4000-8000-000000000016",
-      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_OPERATOR_KEY_SHA256: "b".repeat(64),
-      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_ORGANIZATION_ID: "00000000-0000-4000-8000-000000000017",
-      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_PROVIDER_ID: "00000000-0000-4000-8000-000000000018",
-      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_ISSUER: "https://tenant.cloudflareaccess.com/cdn-cgi/access/sso/oidc/client",
-      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_AUDIENCE: "planloop-desktop",
-      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_JWKS_URI: "https://tenant.cloudflareaccess.com/cdn-cgi/access/sso/oidc/client/keys",
-      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_AUTHORIZATION_ENDPOINT: "https://tenant.cloudflareaccess.com/cdn-cgi/access/sso/oidc/client/authorize",
-      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_TOKEN_ENDPOINT: "https://tenant.cloudflareaccess.com/cdn-cgi/access/sso/oidc/client/token",
-      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_OAUTH_CLIENT_ID: "planloop-desktop",
-      PLANLOOP_PROVIDER_BINDING_RECONCILIATION_OAUTH_SCOPES: "openid",
-      PLANLOOP_FIRST_PARTY_HUMAN_AUTH_ENABLED: "true",
-      PLANLOOP_FIRST_PARTY_HUMAN_AUTH_ISSUER: "https://planloop.foodiebro.tech",
-      PLANLOOP_FIRST_PARTY_HUMAN_AUTH_AUDIENCE: "planloop-desktop",
-      PLANLOOP_FIRST_PARTY_HUMAN_AUTH_SIGNING_SECRET_V1: "first-party-signing-secret-32-bytes-long!",
-      PLANLOOP_FIRST_USER_BOOTSTRAP_ENABLED: "true",
-      PLANLOOP_FIRST_USER_BOOTSTRAP_ORGANIZATION_ID: "00000000-0000-4000-8000-000000000017",
-      PLANLOOP_FIRST_USER_BOOTSTRAP_ORGANIZATION_SLUG: "foodiebro",
-      PLANLOOP_FIRST_USER_BOOTSTRAP_ORGANIZATION_DISPLAY_NAME: "Foodiebro",
-      PLANLOOP_FIRST_USER_BOOTSTRAP_WORKSPACE_SLUG: "main",
-      PLANLOOP_FIRST_USER_BOOTSTRAP_WORKSPACE_DISPLAY_NAME: "Main",
-    };
-    const config = loadRuntimeConfig(env);
-
-    expect(config.platformBootstrap).toMatchObject({
-      enabled: true,
-      operationId: "00000000-0000-4000-8000-000000000015",
-      firstUser: { enabled: true, organizationId: "00000000-0000-4000-8000-000000000017" },
-    });
-    expect(config.platformBootstrap).not.toHaveProperty("operatorKeySha256");
     expect(config.platformBootstrap).not.toHaveProperty("trustRoot");
+    expect(config.providerBindingReconciliation).toBeNull();
     expect(config.bootstrapOauth).toBeNull();
+    expect(config).not.toHaveProperty("firstPartyHumanAuth");
+    expect(() => loadRuntimeConfig({ ...env, PLANLOOP_FIRST_USER_BOOTSTRAP_ORGANIZATION_ID: "00000000-0000-4000-8000-000000000099" })).toThrowError("must match the native human auth organization");
+    const withoutOperatorKey = { ...env, PLANLOOP_PLATFORM_BOOTSTRAP_OPERATOR_KEY_SHA256: undefined };
+    expect(loadRuntimeConfig(withoutOperatorKey).platformBootstrap).not.toHaveProperty("operatorKeySha256");
+  });
 
-    const purposeBoundOperatorConfig = loadRuntimeConfig({
-      ...env,
-      PLANLOOP_PLATFORM_BOOTSTRAP_OPERATOR_KEY_SHA256: "a".repeat(64),
-    });
-    expect(purposeBoundOperatorConfig.platformBootstrap).toMatchObject({
-      enabled: true,
-      operationId: "00000000-0000-4000-8000-000000000015",
-      operatorKeySha256: "a".repeat(64),
-      firstUser: { enabled: true, organizationId: "00000000-0000-4000-8000-000000000017" },
-    });
-    expect(purposeBoundOperatorConfig.platformBootstrap).not.toHaveProperty("trustRoot");
-    expect(purposeBoundOperatorConfig.bootstrapOauth).toBeNull();
+  it("rejects enabled first-party login and browser first-user claim configuration", () => {
+    expect(() => loadRuntimeConfig({ NODE_ENV: "test", PLANLOOP_FIRST_PARTY_HUMAN_AUTH_ENABLED: "true" })).toThrowError("retired");
+    expect(() => loadRuntimeConfig({ NODE_ENV: "test", PLANLOOP_FIRST_USER_CLAIM_ENABLED: "true" })).toThrowError("retired");
   });
 
   it("keeps operator OIDC transport fail-closed when first-user core has no operator trust root", () => {
@@ -386,30 +278,18 @@ describe("cloud runtime configuration", () => {
       PLANLOOP_PROVIDER_BINDING_RECONCILIATION_TOKEN_ENDPOINT: "https://tenant.cloudflareaccess.com/cdn-cgi/access/sso/oidc/client/token",
       PLANLOOP_PROVIDER_BINDING_RECONCILIATION_OAUTH_CLIENT_ID: "planloop-desktop",
       PLANLOOP_PROVIDER_BINDING_RECONCILIATION_OAUTH_SCOPES: "openid",
-      PLANLOOP_FIRST_PARTY_HUMAN_AUTH_ENABLED: "true",
-      PLANLOOP_FIRST_PARTY_HUMAN_AUTH_ISSUER: "https://planloop.foodiebro.tech",
-      PLANLOOP_FIRST_PARTY_HUMAN_AUTH_AUDIENCE: "planloop-desktop",
-      PLANLOOP_FIRST_PARTY_HUMAN_AUTH_SIGNING_SECRET_V1: "first-party-signing-secret-32-bytes-long!",
     })).toThrowError("operator platform bootstrap trust-root configuration");
   });
 
-  it("loads the internal-beta recovery header path only outside production", () => {
-    const config = loadRuntimeConfig({
-      NODE_ENV: "development",
-      DATABASE_URL: "postgresql://internal-beta",
-      SUBJECT_HASH_SECRET_V1: "12345678901234567890123456789012",
-      PLANLOOP_INTERNAL_BETA_RECOVERY_HEADER_FILE: "/private/tmp/recovery-header",
-    });
-
-    expect(config.internalBetaRecoveryHeaderFile).toBe("/private/tmp/recovery-header");
-    expect(() => loadRuntimeConfig({
-      NODE_ENV: "production",
-      DATABASE_URL: "postgresql://production",
-      SUBJECT_HASH_SECRET_V1: "12345678901234567890123456789012",
-      PLANLOOP_INTERNAL_BETA_RECOVERY_HEADER_FILE: "/private/tmp/recovery-header",
-    })).toThrowError("forbidden in production");
-    expect(config.ownerSubjectRebind).toBeNull();
-    expect(config.ownerSubjectReadback).toBeNull();
+  it("rejects the retired internal-beta login recovery configuration in every environment", () => {
+    for (const NODE_ENV of ["development", "production"]) {
+      expect(() => loadRuntimeConfig({
+        NODE_ENV,
+        DATABASE_URL: "postgresql://fixture",
+        SUBJECT_HASH_SECRET_V1: "12345678901234567890123456789012",
+        PLANLOOP_INTERNAL_BETA_RECOVERY_HEADER_FILE: "/private/tmp/recovery-header",
+      })).toThrowError("retired");
+    }
   });
 
   it("keeps the owner rebind route disabled unless the complete gate is present", () => {

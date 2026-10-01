@@ -1,5 +1,3 @@
-import { readFile } from "node:fs/promises";
-import { timingSafeEqual } from "node:crypto";
 import { buildCloudApp, type DeviceRevokedTransportInput, type MembershipResolutionDiagnostic } from "./app.js";
 import { JwksResolver } from "./jwksResolver.js";
 import { createPrismaClient, assertDatabaseReady } from "./prismaClient.js";
@@ -31,13 +29,8 @@ import type { ManagedTransportBootstrapConfig } from "./runtimeConfig.js";
 import { createSubjectHashProductionWiring, type SubjectHashProductionWiring } from "./subjectHashProductionWiring.js";
 import { PrismaSubjectHashRehashActorAuthority, PrismaSubjectHashRehashClaimAuthorizer, PrismaSubjectHashSecretRotationControl } from "./subjectHashProductionAuthority.js";
 import { PrismaWriterLeaseCustodyStore } from "./writerLeaseRecoveryService.js";
-import type { FirstPartyHumanAuthRuntime } from "./firstPartyHumanAuthService.js";
-import { createFirstUserBootstrapCoordinator } from "./firstUserBootstrapService.js";
-import { createFirstUserClaimPreflightRuntime, type FirstUserClaimPreflightRuntime } from "./firstUserClaimPreflightService.js";
 import type { NativeHumanAuthRuntime } from "./nativeHumanAuthService.js";
 import { PrismaNativeHumanAuthIdentityStore, PrismaNativeHumanAuthStore } from "./stores/prismaNativeHumanAuthStore.js";
-import { PrismaNativeAccountActivationStore } from "./stores/prismaNativeAccountActivationStore.js";
-import type { NativeAccountActivationRuntime } from "./nativeAccountActivationService.js";
 import { PrismaPasswordCredentialStore } from "./stores/prismaPasswordCredentialStore.js";
 import { CloudflareEmailVerificationDelivery } from "./cloudflareEmailVerificationDelivery.js";
 import { createFreshSessionDiscoveryResolvers } from "./freshSessionWorkContextDiscoveryService.js";
@@ -78,8 +71,6 @@ export interface ProductionServerOptions {
   onDeviceRevokedTransport?: (input: DeviceRevokedTransportInput) => Promise<void>;
   /** Optional native human-auth runtime supplied by an authorized deployment owner. */
   nativeHumanAuth?: NativeHumanAuthRuntime;
-  /** Optional bounded Gate-1 activation runtime supplied by a controlled test/runtime owner. */
-  nativeAccountActivation?: NativeAccountActivationRuntime;
   /** Optional fixed-scope native identity readback for controlled runtimes. */
   nativeIdentityState?: NativeIdentityStateReader;
 }
@@ -214,20 +205,6 @@ export async function createProductionServer(
       };
     }
     : undefined;
-  const firstUserBootstrap = config.firstPartyHumanAuth && platformBootstrap?.config.firstUser && providerBindingReconciliation
-    ? createFirstUserBootstrapCoordinator({
-      runtime: platformBootstrap,
-      prisma,
-      provider: config.firstPartyHumanAuth.upstream,
-      claimExistingMembership: membershipStore.claimExistingMembershipForFirstUser.bind(membershipStore),
-    })
-    : undefined;
-  const firstUserClaimPreflight: FirstUserClaimPreflightRuntime | undefined = platformBootstrap?.config.firstUser?.claim
-    ? createFirstUserClaimPreflightRuntime({
-      config: platformBootstrap.config.firstUser.claim,
-      read: membershipStore.readFirstUserMembershipClaimPreflight.bind(membershipStore),
-    })
-    : undefined;
   const firstUserEligibility: FirstUserEligibilityReader | undefined = platformBootstrap?.config.firstUser
     ? createFirstUserEligibilityReader({
       prisma,
@@ -236,22 +213,9 @@ export async function createProductionServer(
       expectedProvider: providerBindingReconciliation?.config.production,
     })
     : undefined;
-  const firstPartyHumanAuth: FirstPartyHumanAuthRuntime | undefined = config.firstPartyHumanAuth
-    ? {
-      config: config.firstPartyHumanAuth,
-      upstreamStore: configuredProviderReconciliationOperatorStore!,
-      upstreamValidation: { fetchImpl: fetch },
-      ...(firstUserBootstrap ? { firstUserBootstrap } : {}),
-      ...(firstUserClaimPreflight ? { claimPreflight: firstUserClaimPreflight } : {}),
-    }
-    : undefined;
   const nativeHumanAuth: NativeHumanAuthRuntime | undefined = options.nativeHumanAuth
     ?? (config.nativeHumanAuth && config.nativeHumanAuthDelivery
       ? createNativeHumanAuthProductionWiring(config.nativeHumanAuth, config.nativeHumanAuthDelivery, env, prisma, config.passwordAuth)
-      : undefined);
-  const nativeAccountActivation: NativeAccountActivationRuntime | undefined = options.nativeAccountActivation
-    ?? (config.providerBindingReconciliation
-      ? { config: config.providerBindingReconciliation, persistence: new PrismaNativeAccountActivationStore(prisma) }
       : undefined);
   const nativeIdentityState: NativeIdentityStateReader | undefined = options.nativeIdentityState
     ?? (config.providerBindingReconciliation
@@ -281,35 +245,6 @@ export async function createProductionServer(
   const managedTransportBootstrap: ManagedTransportBootstrapRuntime | undefined = config.managedTransportBootstrap && managedTransportProvider && (config.nodeEnv !== "production" || managedTransportReplayStore)
     ? createManagedTransportBootstrapRuntime(config.managedTransportBootstrap, managedTransportProvider, managedTransportReplayStore)
     : undefined;
-  let recoveryState: "available" | "in-flight" | "consumed" = config.internalBetaRecoveryHeaderFile ? "available" : "consumed";
-  const recoveryHeaderMatches = async (provided: string): Promise<boolean> => {
-    if (!config.internalBetaRecoveryHeaderFile || recoveryState !== "available") return false;
-    let expected: string;
-    try {
-      expected = (await readFile(config.internalBetaRecoveryHeaderFile, "utf8")).trim();
-    } catch {
-      return false;
-    }
-    const expectedBytes = Buffer.from(expected, "utf8");
-    const providedBytes = Buffer.from(provided, "utf8");
-    return expectedBytes.length > 0 && expectedBytes.length === providedBytes.length && timingSafeEqual(expectedBytes, providedBytes);
-  };
-  const recoverMembership = async (
-    identity: Parameters<NonNullable<Parameters<typeof buildCloudApp>[0]["recoverMembership"]>>[0],
-    request: Parameters<NonNullable<Parameters<typeof buildCloudApp>[0]["recoverMembership"]>>[1],
-    providedHeader: string,
-  ) => {
-    if (recoveryState !== "available" || !(await recoveryHeaderMatches(providedHeader))) return null;
-    recoveryState = "in-flight";
-    try {
-      const result = await membershipStore.claimExistingMembershipForPrincipal(identity, request);
-      recoveryState = result ? "consumed" : "available";
-      return result;
-    } catch (error) {
-      recoveryState = "available";
-      throw error;
-    }
-  };
   const logMembershipResolutionRejected = (diagnostic: MembershipResolutionDiagnostic): void => {
     console.info(
       [
@@ -334,7 +269,6 @@ export async function createProductionServer(
     deploymentCustody,
     nativeIdentityState,
     firstUserEligibility,
-    firstUserClaimPreflight,
     repoLocalAuthorityPrisma: prisma,
     authoritySnapshotStore: new PrismaAuthoritySnapshotStore(prisma),
     desktopConcurrencyStore: new PrismaDesktopConcurrencyStore(prisma),
@@ -344,16 +278,13 @@ export async function createProductionServer(
     platformBootstrap,
     providerBindingReconciliation,
     providerBindingReconciliationOperator,
-    firstPartyHumanAuth,
     nativeHumanAuth,
-    humanAuthMode: config.humanAuthMode,
     bootstrapOauth,
     managedTransportBootstrap,
     onDeviceRevokedTransport,
     resolveMembership: (identity, workspaceId) => membershipStore.resolveMembership(identity, workspaceId),
     resolveFreshSessionWorkspaces: freshSessionDiscovery?.resolveFreshSessionWorkspaces,
     resolveFreshSessionRepositories: freshSessionDiscovery?.resolveFreshSessionRepositories,
-    recoverMembership,
     onMembershipResolutionRejected: logMembershipResolutionRejected,
     readiness: () => assertDatabaseReady(prisma),
   });
@@ -365,7 +296,6 @@ export async function createProductionServer(
     prisma,
     subjectHashProduction,
     managedTransportBootstrap,
-    nativeAccountActivation,
     nativeIdentityState,
     firstUserEligibility,
     providerBindingReconciliation,

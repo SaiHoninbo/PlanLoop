@@ -1,5 +1,5 @@
+import { createNativeApiTestRuntime, issueNativeApiTestBearer } from "./helpers/nativeApiAuthFixture.js";
 import { createSecretKey } from "node:crypto";
-import { SignJWT } from "jose";
 import { describe, expect, it } from "vitest";
 import { buildCloudApp } from "../src/app.js";
 import { InMemoryDeviceStore } from "../src/deviceService.js";
@@ -24,13 +24,7 @@ const provider: ProviderCandidate = {
 };
 
 async function token(): Promise<string> {
-  return new SignJWT({ sub: "human-subject" })
-    .setProtectedHeader({ alg: "HS256" })
-    .setIssuer(provider.normalizedIssuer)
-    .setAudience(provider.canonicalAudience)
-    .setIssuedAt()
-    .setExpirationTime("10m")
-    .sign(enrollmentSecret);
+  return issueNativeApiTestBearer(provider.organizationId, "human-subject");
 }
 
 function makeDb() {
@@ -80,7 +74,8 @@ function makeDb() {
 
 function makeApp(db: any) {
   return buildCloudApp({
-    providerStore: new InMemoryProviderCandidateStore([provider]),
+    nativeHumanAuth: createNativeApiTestRuntime(provider.organizationId),
+      providerStore: new InMemoryProviderCandidateStore([provider]),
     deviceStore: new InMemoryDeviceStore(),
     projectsPrisma: db,
     resolveMembership: async () => ({ membershipActive: true, role: "workspace_owner", userId: ownerUserId }),

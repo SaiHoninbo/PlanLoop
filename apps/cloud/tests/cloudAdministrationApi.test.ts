@@ -1,5 +1,5 @@
+import { createNativeApiTestRuntime, issueNativeApiTestBearer } from "./helpers/nativeApiAuthFixture.js";
 import { createSecretKey } from "node:crypto";
-import { SignJWT } from "jose";
 import { describe, expect, it, vi } from "vitest";
 import { buildCloudApp } from "../src/app.js";
 import { InMemoryDeviceStore } from "../src/deviceService.js";
@@ -26,14 +26,8 @@ const provider: ProviderCandidate = {
   verificationKey: secret,
 };
 
-async function assertion(): Promise<string> {
-  return new SignJWT({ sub: actorUserId, type: "app", email: "owner@example.test" })
-    .setProtectedHeader({ alg: "HS256" })
-    .setIssuer(provider.normalizedIssuer)
-    .setAudience(provider.canonicalAudience)
-    .setIssuedAt()
-    .setExpirationTime("10m")
-    .sign(secret);
+async function nativeBearer(): Promise<string> {
+  return issueNativeApiTestBearer(organizationId, actorUserId, { membershipId: actorMembershipId, email: "owner@example.test" });
 }
 
 function persistence() {
@@ -53,6 +47,7 @@ function persistence() {
 describe("Cloud administration API", () => {
   it("serves a no-store, nonce-protected console without exposing data before auth", async () => {
     const app = buildCloudApp({
+      nativeHumanAuth: createNativeApiTestRuntime(provider.organizationId, { userId: actorUserId, membershipId: actorMembershipId, email: "owner@example.test" }),
       providerStore: new InMemoryProviderCandidateStore([provider]),
       deviceStore: new InMemoryDeviceStore(),
       resolveMembership: vi.fn(async () => ({ membershipActive: false, role: "workspace_member", userId: null })),
@@ -83,13 +78,14 @@ describe("Cloud administration API", () => {
       workspaces: [{ organizationId, workspaceId, membershipId: actorMembershipId, displayName: "Main", role: "workspace_owner", status: "ACTIVE" }],
     }));
     const app = buildCloudApp({
+      nativeHumanAuth: createNativeApiTestRuntime(provider.organizationId, { userId: actorUserId, membershipId: actorMembershipId, email: "owner@example.test" }),
       providerStore: new InMemoryProviderCandidateStore([provider]),
       deviceStore: new InMemoryDeviceStore(),
       cloudAdministrationPrisma,
       resolveMembership,
       resolveFreshSessionWorkspaces,
     } as any);
-    const headers = { "cf-access-jwt-assertion": await assertion() };
+    const headers = { authorization: `Bearer ${await nativeBearer()}` };
     try {
       const workspaces = await app.inject({ method: "GET", url: "/v1/admin/workspaces", headers });
       expect(workspaces.statusCode).toBe(200);
@@ -110,9 +106,10 @@ describe("Cloud administration API", () => {
     }
   });
 
-  it("fails closed on cross-origin Access-authenticated authority changes", async () => {
+  it("fails closed on cross-origin Native-authenticated authority changes", async () => {
     const cloudAdministrationPrisma = persistence();
     const app = buildCloudApp({
+      nativeHumanAuth: createNativeApiTestRuntime(provider.organizationId, { userId: actorUserId, membershipId: actorMembershipId, email: "owner@example.test" }),
       providerStore: new InMemoryProviderCandidateStore([provider]),
       deviceStore: new InMemoryDeviceStore(),
       cloudAdministrationPrisma,
@@ -123,7 +120,7 @@ describe("Cloud administration API", () => {
         method: "PATCH",
         url: `/v1/admin/workspaces/${workspaceId}/members/${actorMembershipId}`,
         headers: {
-          "cf-access-jwt-assertion": await assertion(),
+          authorization: `Bearer ${await nativeBearer()}`,
           origin: "https://attacker.example",
           host: "planloop.example",
           "x-forwarded-proto": "https",
@@ -151,6 +148,7 @@ describe("Cloud administration API", () => {
     };
     const cloudAdministrationPrisma: any = { $transaction: vi.fn(async (callback: (value: any) => unknown) => callback(tx)) };
     const app = buildCloudApp({
+      nativeHumanAuth: createNativeApiTestRuntime(provider.organizationId, { userId: actorUserId, membershipId: actorMembershipId, email: "owner@example.test" }),
       providerStore: new InMemoryProviderCandidateStore([provider]),
       deviceStore: new InMemoryDeviceStore(),
       cloudAdministrationPrisma,
@@ -161,7 +159,7 @@ describe("Cloud administration API", () => {
         method: "PATCH",
         url: `/v1/admin/workspaces/${workspaceId}/members/${targetMembershipId}`,
         headers: {
-          "cf-access-jwt-assertion": await assertion(),
+          authorization: `Bearer ${await nativeBearer()}`,
           origin: "https://planloop.example",
           host: "planloop.example",
           "x-forwarded-proto": "https",

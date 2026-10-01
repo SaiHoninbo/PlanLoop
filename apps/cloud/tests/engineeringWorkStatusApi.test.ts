@@ -1,3 +1,4 @@
+import { createNativeApiTestRuntime, issueNativeApiTestBearer } from "./helpers/nativeApiAuthFixture.js";
 import { createHash, createSecretKey, generateKeyPairSync, randomUUID, sign as signBytes } from "node:crypto";
 import fs from "node:fs/promises";
 import { statSync } from "node:fs";
@@ -59,13 +60,7 @@ async function parseMcpResponse(response: Response): Promise<{ result?: Record<s
 }
 
 async function token(): Promise<string> {
-  return new SignJWT({ sub: actorUserId })
-    .setProtectedHeader({ alg: "HS256" })
-    .setIssuer(provider.normalizedIssuer)
-    .setAudience(provider.canonicalAudience)
-    .setIssuedAt()
-    .setExpirationTime("10m")
-    .sign(secret);
+  return issueNativeApiTestBearer(provider.organizationId, actorUserId);
 }
 
 function persistence() {
@@ -642,6 +637,7 @@ describe("Engineering Work Status read-only API", () => {
     } as any;
 
     const cloud = buildCloudApp({
+      nativeHumanAuth: createNativeApiTestRuntime(accessProvider.organizationId),
       providerStore: new InMemoryProviderCandidateStore([accessProvider]),
       deviceStore: devices,
       engineeringIntentPrisma: persistenceStore,
@@ -788,6 +784,7 @@ describe("Engineering Work Status read-only API", () => {
     await setActiveGoal(session.id, "intent-work-status-1", controlPlane);
     const issued = await issueReadonlyCapability(session.id, {}, controlPlane);
     const app = buildCloudApp({
+      nativeHumanAuth: createNativeApiTestRuntime(provider.organizationId),
       providerStore: new InMemoryProviderCandidateStore([provider]),
       deviceStore: devices,
       engineeringIntentPrisma: persistenceStore,
@@ -817,6 +814,7 @@ describe("Engineering Work Status read-only API", () => {
     const payload = draftPayload();
     await createEngineeringIntent(persistenceStore, actorUserId, { organizationId, workspaceId, payload, payloadDigest: engineeringIntentDigest(payload as any) });
     const app = buildCloudApp({
+      nativeHumanAuth: createNativeApiTestRuntime(provider.organizationId),
       providerStore: new InMemoryProviderCandidateStore([provider]),
       deviceStore: new InMemoryDeviceStore(),
       engineeringIntentPrisma: persistenceStore,
@@ -856,6 +854,7 @@ describe("Engineering Work Status read-only API", () => {
     const payload = draftPayload();
     await createEngineeringIntent(persistenceStore, actorUserId, { organizationId, workspaceId, payload, payloadDigest: engineeringIntentDigest(payload as any) });
     const app = buildCloudApp({
+      nativeHumanAuth: createNativeApiTestRuntime(provider.organizationId),
       providerStore: new InMemoryProviderCandidateStore([provider]),
       deviceStore: new InMemoryDeviceStore(),
       engineeringIntentPrisma: persistenceStore,
@@ -880,6 +879,7 @@ describe("Engineering Work Status read-only API", () => {
     const proof = observationProof({ organizationId, workspaceId, sessionId, deviceId, intentId: "intent-work-status-1", currentBranch: "main", currentHead: "a".repeat(40), currentStatusDigest: "b".repeat(64) });
     await devices.saveDevice(proof.device);
     const app = buildCloudApp({
+      nativeHumanAuth: createNativeApiTestRuntime(provider.organizationId),
       providerStore: new InMemoryProviderCandidateStore([provider]),
       deviceStore: devices,
       engineeringIntentPrisma: persistenceStore,
@@ -923,7 +923,8 @@ describe("Engineering Work Status read-only API", () => {
     const controlPlane = { getSession: async () => session } as any;
     const proof = observationProof({ organizationId, workspaceId, sessionId, deviceId, intentId: "intent-work-status-1", currentBranch: "main", currentHead: binding.inheritedHead, currentStatusDigest: binding.inheritedStatusDigest });
     await devices.saveDevice({ ...proof.device, membershipId: session.membershipId });
-    const app = buildCloudApp({ providerStore: new InMemoryProviderCandidateStore([provider]), deviceStore: devices, engineeringIntentPrisma: persistenceStore, goalBindingPrisma, controlPlaneStore: controlPlane, authoritySnapshotStore: new InMemoryAuthoritySnapshotStore(controlPlane, devices), resolveMembership: async () => ({ membershipActive: true, role: "workspace_owner", membershipId: session.membershipId, userId: actorUserId }) });
+    const app = buildCloudApp({ nativeHumanAuth: createNativeApiTestRuntime(provider.organizationId),
+      providerStore: new InMemoryProviderCandidateStore([provider]), deviceStore: devices, engineeringIntentPrisma: persistenceStore, goalBindingPrisma, controlPlaneStore: controlPlane, authoritySnapshotStore: new InMemoryAuthoritySnapshotStore(controlPlane, devices), resolveMembership: async () => ({ membershipActive: true, role: "workspace_owner", membershipId: session.membershipId, userId: actorUserId }) });
     const query = new URLSearchParams({ workspaceId, sessionId, intentId: "intent-work-status-1", deviceId, currentBranch: proof.query.currentBranch, currentHead: proof.query.currentHead, currentStatusDigest: proof.query.currentStatusDigest, observationRequestId: proof.query.observationRequestId, observationNonce: proof.query.observationNonce, observationIssuedAt: proof.query.observationIssuedAt, observationDeviceKeySignature: proof.query.observationDeviceKeySignature }).toString();
     const response = await app.inject({ method: "GET", url: `/v1/engineering-work-status?${query}`, headers: { authorization: `Bearer ${await token()}` } });
     expect(response.statusCode).toBe(200);
@@ -961,7 +962,8 @@ describe("Engineering Work Status read-only API", () => {
     const worktreePathDigest = "c".repeat(64);
     const proof = observationProofV2({ organizationId, workspaceId, sessionId, deviceId, intentId: "intent-work-status-1", repositoryId, goalId, goalVersionId, goalRepoBindingId: bindingId, currentBranch: "main", currentHead: binding.inheritedHead, currentStatusDigest: binding.inheritedStatusDigest, worktreeIdentity: { pathDigest: worktreePathDigest, device: "42", inode: "9001", locationRevision: 7 } });
     await devices.saveDevice({ ...proof.device, membershipId: session.membershipId });
-    const app = buildCloudApp({ providerStore: new InMemoryProviderCandidateStore([provider]), deviceStore: devices, engineeringIntentPrisma: persistenceStore, goalBindingPrisma, controlPlaneStore: controlPlane, authoritySnapshotStore: new InMemoryAuthoritySnapshotStore(controlPlane, devices), resolveMembership: async () => ({ membershipActive: true, role: "workspace_owner", membershipId: session.membershipId, userId: actorUserId }) });
+    const app = buildCloudApp({ nativeHumanAuth: createNativeApiTestRuntime(provider.organizationId),
+      providerStore: new InMemoryProviderCandidateStore([provider]), deviceStore: devices, engineeringIntentPrisma: persistenceStore, goalBindingPrisma, controlPlaneStore: controlPlane, authoritySnapshotStore: new InMemoryAuthoritySnapshotStore(controlPlane, devices), resolveMembership: async () => ({ membershipActive: true, role: "workspace_owner", membershipId: session.membershipId, userId: actorUserId }) });
     const query = new URLSearchParams({ workspaceId, sessionId, intentId: "intent-work-status-1", deviceId, proofVersion: "V2", repositoryId, goalId, goalVersionId, goalRepoBindingId: bindingId, currentBranch: proof.query.currentBranch as string, currentHead: proof.query.currentHead as string, currentStatusDigest: proof.query.currentStatusDigest as string, worktreePathDigest, worktreeDevice: "42", worktreeInode: "9001", worktreeLocationRevision: "7", observationRequestId: proof.query.observationRequestId, observationNonce: proof.query.observationNonce, observationIssuedAt: proof.query.observationIssuedAt, observationDeviceKeySignature: proof.query.observationDeviceKeySignature }).toString();
     const response = await app.inject({ method: "GET", url: `/v1/engineering-work-status?${query}`, headers: { authorization: `Bearer ${await token()}` } });
     expect(response.statusCode).toBe(200);
@@ -977,7 +979,8 @@ describe("Engineering Work Status read-only API", () => {
     const controlPlane = { getSession: async () => ({ id: sessionId, organizationId, workspaceId, deviceId, membershipId: null, projectRef: "intent-work-status-1", repositoryId: null, activeGoalRef: null, authorityRevision: 1, status: "ACTIVE", createdByUserId: actorUserId, closedAt: null }), getRepository: async () => null } as any;
     const proof = observationProof({ organizationId, workspaceId, sessionId, deviceId, intentId: "intent-work-status-1", currentBranch: "main", currentHead: "a".repeat(40), currentStatusDigest: "b".repeat(64) });
     await devices.saveDevice(proof.device);
-    const app = buildCloudApp({ providerStore: new InMemoryProviderCandidateStore([provider]), deviceStore: devices, engineeringIntentPrisma: persistenceStore, controlPlaneStore: controlPlane, authoritySnapshotStore: new InMemoryAuthoritySnapshotStore(controlPlane, devices), resolveMembership: async () => ({ membershipActive: true, role: "workspace_member", membershipId: null, userId: actorUserId }) });
+    const app = buildCloudApp({ nativeHumanAuth: createNativeApiTestRuntime(provider.organizationId),
+      providerStore: new InMemoryProviderCandidateStore([provider]), deviceStore: devices, engineeringIntentPrisma: persistenceStore, controlPlaneStore: controlPlane, authoritySnapshotStore: new InMemoryAuthoritySnapshotStore(controlPlane, devices), resolveMembership: async () => ({ membershipActive: true, role: "workspace_member", membershipId: null, userId: actorUserId }) });
     const query = new URLSearchParams({ workspaceId, sessionId, intentId: "intent-work-status-1", deviceId, currentBranch: proof.query.currentBranch, currentHead: proof.query.currentHead, currentStatusDigest: proof.query.currentStatusDigest, worktreePathDigest: "c".repeat(64), worktreeDevice: "42", worktreeInode: "9001", worktreeLocationRevision: "7", observationRequestId: proof.query.observationRequestId, observationNonce: proof.query.observationNonce, observationIssuedAt: proof.query.observationIssuedAt, observationDeviceKeySignature: proof.query.observationDeviceKeySignature }).toString();
     const response = await app.inject({ method: "GET", url: `/v1/engineering-work-status?${query}`, headers: { authorization: `Bearer ${await token()}` } });
     expect(response.statusCode).toBe(401);
@@ -993,7 +996,8 @@ describe("Engineering Work Status read-only API", () => {
     const controlPlane = { getSession: async () => ({ id: sessionId, organizationId, workspaceId, deviceId, membershipId: null, projectRef: "intent-work-status-1", repositoryId: null, activeGoalRef: null, authorityRevision: 1, status: "ACTIVE", createdByUserId: actorUserId, closedAt: null }), getRepository: async () => null } as any;
     const proof = observationProof({ organizationId, workspaceId, sessionId, deviceId, intentId: "intent-work-status-1", currentBranch: "main", currentHead: "a".repeat(40), currentStatusDigest: "b".repeat(64) });
     await devices.saveDevice(proof.device);
-    const app = buildCloudApp({ providerStore: new InMemoryProviderCandidateStore([provider]), deviceStore: devices, engineeringIntentPrisma: persistenceStore, controlPlaneStore: controlPlane, authoritySnapshotStore: new InMemoryAuthoritySnapshotStore(controlPlane, devices), resolveMembership: async () => ({ membershipActive: true, role: "workspace_member", membershipId: null, userId: actorUserId }) });
+    const app = buildCloudApp({ nativeHumanAuth: createNativeApiTestRuntime(provider.organizationId),
+      providerStore: new InMemoryProviderCandidateStore([provider]), deviceStore: devices, engineeringIntentPrisma: persistenceStore, controlPlaneStore: controlPlane, authoritySnapshotStore: new InMemoryAuthoritySnapshotStore(controlPlane, devices), resolveMembership: async () => ({ membershipActive: true, role: "workspace_member", membershipId: null, userId: actorUserId }) });
     const base = new URLSearchParams({ workspaceId, sessionId, intentId: "intent-work-status-1", deviceId, currentBranch: proof.query.currentBranch, currentHead: proof.query.currentHead, currentStatusDigest: proof.query.currentStatusDigest, observationRequestId: proof.query.observationRequestId, observationNonce: proof.query.observationNonce, observationIssuedAt: proof.query.observationIssuedAt, observationDeviceKeySignature: proof.query.observationDeviceKeySignature }).toString();
     const wrongKeyProof = observationProof({ organizationId, workspaceId, sessionId, deviceId, intentId: "intent-work-status-1", currentBranch: "main", currentHead: proof.query.currentHead, currentStatusDigest: proof.query.currentStatusDigest });
     const wrongKeyQuery = new URLSearchParams({ workspaceId, sessionId, intentId: "intent-work-status-1", deviceId, currentBranch: wrongKeyProof.query.currentBranch, currentHead: wrongKeyProof.query.currentHead, currentStatusDigest: wrongKeyProof.query.currentStatusDigest, observationRequestId: wrongKeyProof.query.observationRequestId, observationNonce: wrongKeyProof.query.observationNonce, observationIssuedAt: wrongKeyProof.query.observationIssuedAt, observationDeviceKeySignature: wrongKeyProof.query.observationDeviceKeySignature }).toString();
@@ -1022,7 +1026,8 @@ describe("Engineering Work Status read-only API", () => {
     const controlPlane = { getSession: async () => ({ id: sessionId, organizationId, workspaceId, deviceId, membershipId: null, projectRef: "intent-work-status-1", repositoryId: null, activeGoalRef: null, authorityRevision: 1, status: "ACTIVE", createdByUserId: actorUserId, closedAt: null }), getRepository: async () => null } as any;
     const proof = observationProof({ organizationId, workspaceId, sessionId, deviceId, intentId: "intent-work-status-1", currentBranch: "main", currentHead: "a".repeat(40), currentStatusDigest: "b".repeat(64), issuedAt: new Date(Date.now() - 6 * 60_000).toISOString() });
     await devices.saveDevice(proof.device);
-    const app = buildCloudApp({ providerStore: new InMemoryProviderCandidateStore([provider]), deviceStore: devices, engineeringIntentPrisma: persistenceStore, controlPlaneStore: controlPlane, authoritySnapshotStore: new InMemoryAuthoritySnapshotStore(controlPlane, devices), resolveMembership: async () => ({ membershipActive: true, role: "workspace_member", membershipId: null, userId: actorUserId }) });
+    const app = buildCloudApp({ nativeHumanAuth: createNativeApiTestRuntime(provider.organizationId),
+      providerStore: new InMemoryProviderCandidateStore([provider]), deviceStore: devices, engineeringIntentPrisma: persistenceStore, controlPlaneStore: controlPlane, authoritySnapshotStore: new InMemoryAuthoritySnapshotStore(controlPlane, devices), resolveMembership: async () => ({ membershipActive: true, role: "workspace_member", membershipId: null, userId: actorUserId }) });
     const query = new URLSearchParams({ workspaceId, sessionId, intentId: "intent-work-status-1", deviceId, currentBranch: proof.query.currentBranch, currentHead: proof.query.currentHead, currentStatusDigest: proof.query.currentStatusDigest, observationRequestId: proof.query.observationRequestId, observationNonce: proof.query.observationNonce, observationIssuedAt: proof.query.observationIssuedAt, observationDeviceKeySignature: proof.query.observationDeviceKeySignature }).toString();
     const response = await app.inject({ method: "GET", url: `/v1/engineering-work-status?${query}`, headers: { authorization: `Bearer ${await token()}` } });
     expect(response.statusCode).toBe(401);
@@ -1035,6 +1040,7 @@ describe("Engineering Work Status read-only API", () => {
     const payload = draftPayload();
     await createEngineeringIntent(persistenceStore, actorUserId, { organizationId, workspaceId, payload, payloadDigest: engineeringIntentDigest(payload as any) });
     const app = buildCloudApp({
+      nativeHumanAuth: createNativeApiTestRuntime(provider.organizationId),
       providerStore: new InMemoryProviderCandidateStore([provider]),
       deviceStore: new InMemoryDeviceStore(),
       engineeringIntentPrisma: persistenceStore,
@@ -1052,6 +1058,7 @@ describe("Engineering Work Status read-only API", () => {
     const payload = draftPayload();
     await createEngineeringIntent(persistenceStore, actorUserId, { organizationId, workspaceId, payload, payloadDigest: engineeringIntentDigest(payload as any) });
     const app = buildCloudApp({
+      nativeHumanAuth: createNativeApiTestRuntime(provider.organizationId),
       providerStore: new InMemoryProviderCandidateStore([provider]),
       deviceStore: new InMemoryDeviceStore(),
       engineeringIntentPrisma: persistenceStore,

@@ -10,7 +10,7 @@ import { createGoalLifecycleCloseout } from "./goalLifecycleCloseoutService.js";
 import { readGoalGitCustody, recordGoalGitCustodyRevision } from "./goalGitCustodyService.js";
 import { attestProviderGoalBinding } from "./providerGoalBindingAttestationService.js";
 import { adoptGenericProviderGoal, adoptProviderGoal } from "./lifecycleResolverService.js";
-import { validateCloudHumanAccessToken, validateCloudflareAccessAssertion, type ProviderCandidateStore, type ValidatedCloudIdentity, type ValidateCloudHumanAccessTokenOptions } from "./providerBinding.js";
+import { validateCloudflareAccessAssertion, type ProviderCandidateStore, type ValidatedCloudIdentity } from "./providerBinding.js";
 import { approveEnrollmentRequest, requestDeviceEnrollment, recordHeartbeat, type DeviceStore } from "./deviceService.js";
 import { issueAuthoritySnapshot, type AuthoritySnapshotStore } from "./authoritySnapshotService.js";
 import type { DesktopConcurrencyStore } from "./desktopConcurrencyService.js";
@@ -53,8 +53,7 @@ import { MAX_REQUESTED_PATHS, projectTrustedExecutionIntent } from "./trustedExe
 import { resolveFreshSessionWorkContextDiscovery, type FreshSessionRepositoryResolution, type FreshSessionWorkspaceResolution } from "./freshSessionWorkContextDiscoveryService.js";
 import { consumeMaterialAuthorization, readMaterialAuthorization } from "./materialAuthorizationService.js";
 import { issueManagedTransportBootstrap, type ManagedTransportBootstrapRuntime } from "./managedTransportBootstrapService.js";
-import { assertApprovedPluginIssuer } from "./pluginHumanBearerExchangeService.js";
-import { completeFirstPartyHumanClaimPreflight, completeFirstPartyHumanToken, startFirstPartyHumanAuthorization, validatePlanLoopHumanBearer, PLANLOOP_HUMAN_AUTH_CLIENT_ID, PLANLOOP_HUMAN_AUTH_REDIRECT_URI, type FirstPartyHumanAuthRuntime, type HumanAuthorizationRequest, type HumanTokenRequest } from "./firstPartyHumanAuthService.js";
+import { assertNativePluginIdentity } from "./pluginHumanBearerExchangeService.js";
 import {
   changeNativeHumanPassword,
   completeNativeHumanToken,
@@ -428,12 +427,6 @@ export interface MembershipResolutionDiagnostic {
   membershipIdPresent: boolean;
   requestedMembershipMatches: boolean;
 }
-
-export interface MembershipRecoveryRequest {
-  organizationId: string;
-  workspaceId: string;
-  membershipId: string;
-}
 const ownerSubjectRebindSchema = z.object({ operationId: uuid }).strict();
 const providerBindingReconciliationSchema = z.object({ operationId: uuid }).strict();
 const platformBootstrapSchema = z.object({ operationId: uuid, organizationSlug: z.string().trim().regex(/^[a-z0-9][a-z0-9-]{0,62}[a-z0-9]$/), organizationDisplayName: z.string().trim().min(1).max(256), workspaceSlug: z.string().trim().regex(/^[a-z0-9][a-z0-9-]{0,62}[a-z0-9]$/), workspaceDisplayName: z.string().trim().min(1).max(256) }).strict();
@@ -597,26 +590,14 @@ export interface CloudAppDependencies {
     request: { headers: { authorization?: unknown } },
   ) => Promise<ProviderBindingReconciliationOperatorIdentity>;
   platformBootstrap?: PlatformBootstrapRuntime;
-  /** Read-only claim preflight fed by a freshly validated first-party identity. */
-  firstUserClaimPreflight?: FirstPartyHumanAuthRuntime["claimPreflight"];
   bootstrapOauth?: BootstrapOauthRuntime;
   resolveMembership(identity: ValidatedCloudIdentity, workspaceId: string): Promise<{ membershipActive: boolean; role: string; membershipId?: string | null; userId?: string | null }>;
-  recoverMembership?: (
-    identity: ValidatedCloudIdentity,
-    request: MembershipRecoveryRequest,
-    recoveryHeader: string,
-  ) => Promise<{ membershipActive: boolean; role: string; membershipId?: string | null; userId?: string | null } | null>;
   onMembershipResolutionRejected?: (diagnostic: MembershipResolutionDiagnostic) => void;
   readiness?: () => Promise<void>;
   writerLeaseCustody?: WriterLeaseCustodyStore;
-  humanAccessTokenValidation?: ValidateCloudHumanAccessTokenOptions;
   managedTransportBootstrap?: ManagedTransportBootstrapRuntime;
-  /** Legacy upstream broker compatibility. Native PlanLoop auth takes precedence when configured. */
-  firstPartyHumanAuth?: FirstPartyHumanAuthRuntime;
   /** PlanLoop-owned native human auth seam; durable store and delivery remain deployment-owned. */
   nativeHumanAuth?: NativeHumanAuthRuntime;
-  /** Normal-user auth policy. Production wiring defaults to native-only. */
-  humanAuthMode?: "NATIVE_ONLY" | "LEGACY_COMPAT";
   /** Generic post-commit hook for retiring an endpoint-bound transport. */
   onDeviceRevokedTransport?: (input: DeviceRevokedTransportInput) => Promise<void>;
 }
@@ -629,58 +610,20 @@ export interface DeviceRevokedTransportInput {
 
 async function validateHumanBearer(
   request: { headers: { authorization?: unknown } },
-  dependencies: Pick<CloudAppDependencies, "providerStore" | "humanAccessTokenValidation" | "firstPartyHumanAuth" | "nativeHumanAuth" | "humanAuthMode">,
+  dependencies: Pick<CloudAppDependencies, "nativeHumanAuth">,
 ): Promise<ValidatedCloudIdentity> {
   const token = bearer(request);
-  const humanAuthMode = dependencies.humanAuthMode ?? "LEGACY_COMPAT";
-  if (humanAuthMode === "NATIVE_ONLY") {
-    if (!dependencies.nativeHumanAuth) {
-      throw new CloudDomainError("HUMAN_AUTH_NATIVE_REQUIRED", "PlanLoop native human authentication is required", 503);
-    }
-    // Native-only mode deliberately does not inspect or forward upstream
-    // credentials. A Cloudflare Access or legacy provider bearer is rejected
-    // by the native issuer/signature validator below.
-    return validateNativePlanLoopHumanBearer(token, dependencies.nativeHumanAuth);
+  if (!dependencies.nativeHumanAuth) {
+    throw new CloudDomainError("HUMAN_AUTH_NATIVE_REQUIRED", "PlanLoop native human authentication is required", 503);
   }
-  if (dependencies.nativeHumanAuth) {
-    let decodedIssuer: unknown;
-    try {
-      decodedIssuer = JSON.parse(Buffer.from(token.split(".")[1] ?? "", "base64url").toString("utf8")).iss;
-    } catch {
-      decodedIssuer = undefined;
-    }
-    if (decodedIssuer === dependencies.nativeHumanAuth.config.issuer) {
-      return validateNativePlanLoopHumanBearer(token, dependencies.nativeHumanAuth);
-    }
-  }
-  if (dependencies.firstPartyHumanAuth) {
-    try {
-      const decoded = JSON.parse(Buffer.from(token.split(".")[1] ?? "", "base64url").toString("utf8")) as { iss?: unknown };
-      if (decoded.iss === dependencies.firstPartyHumanAuth.config.issuer) {
-        return await validatePlanLoopHumanBearer(token, dependencies.firstPartyHumanAuth);
-      }
-    } catch {
-      // Fall through to the existing external-provider validator. A malformed
-      // external token must never be treated as a first-party credential.
-    }
-  }
-  return validateCloudHumanAccessToken(token, dependencies.providerStore, Date.now(), dependencies.humanAccessTokenValidation);
-}
-
-async function validatePmBootstrapIdentity(
-  request: { headers: { authorization?: unknown; [key: string]: unknown } },
-  dependencies: Pick<CloudAppDependencies, "providerStore" | "humanAccessTokenValidation">,
-): Promise<ValidatedCloudIdentity> {
-  const assertion = request.headers["cf-access-jwt-assertion"];
-  if (typeof assertion === "string" && assertion.length > 0) {
-    return validateCloudflareAccessAssertion(assertion, dependencies.providerStore);
-  }
-  return validateHumanBearer(request, dependencies);
+  return validateNativePlanLoopHumanBearer(token, dependencies.nativeHumanAuth);
 }
 
 function assertCloudAdministrationMutationOrigin(request: { headers: Record<string, unknown>; protocol?: string }): void {
-  if (typeof request.headers["cf-access-jwt-assertion"] !== "string") return;
   const origin = request.headers.origin;
+  // Bearer-only API clients have no ambient browser credentials. Browser
+  // mutations must remain same-origin regardless of the authentication factor.
+  if (origin === undefined) return;
   const host = request.headers.host;
   const forwardedProto = request.headers["x-forwarded-proto"];
   if (typeof origin !== "string" || typeof host !== "string") {
@@ -777,7 +720,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       if (!dependencies.cloudAdministrationPrisma || !dependencies.resolveFreshSessionWorkspaces) {
         throw new CloudDomainError("RUNTIME_NOT_READY", "Cloud administration readback is not configured", 503);
       }
-      const identity = await validatePmBootstrapIdentity(request, dependencies);
+      const identity = await validateHumanBearer(request, dependencies);
       const resolution = await dependencies.resolveFreshSessionWorkspaces(identity);
       const user = resolution.userId
         ? await (dependencies.cloudAdministrationPrisma as any).user.findUnique({ where: { id: resolution.userId }, select: { id: true, emailNormalized: true, active: true } })
@@ -807,7 +750,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
     try {
       if (!dependencies.cloudAdministrationPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "Cloud administration persistence is not configured", 503);
       const params = z.object({ workspaceId: uuid }).strict().parse(request.params);
-      const identity = await validatePmBootstrapIdentity(request, dependencies);
+      const identity = await validateHumanBearer(request, dependencies);
       const actor = await dependencies.resolveMembership(identity, params.workspaceId);
       if (!actor.membershipActive || !actor.membershipId || !actor.userId || !["workspace_owner", "workspace_admin"].includes(actor.role)) {
         throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
@@ -830,7 +773,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       assertCloudAdministrationMutationOrigin(request);
       const params = z.object({ workspaceId: uuid, membershipId: uuid }).strict().parse(request.params);
       const body = z.object({ role: z.enum(["workspace_owner", "workspace_admin", "workspace_member"]), status: z.enum(["ACTIVE", "SUSPENDED", "REVOKED"]) }).strict().parse(request.body);
-      const identity = await validatePmBootstrapIdentity(request, dependencies);
+      const identity = await validateHumanBearer(request, dependencies);
       const actor = await dependencies.resolveMembership(identity, params.workspaceId);
       if (!actor.membershipActive || !actor.membershipId || !actor.userId || !["workspace_owner", "workspace_admin"].includes(actor.role)) {
         throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
@@ -858,7 +801,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       assertCloudAdministrationMutationOrigin(request);
       const params = z.object({ workspaceId: uuid, membershipId: uuid, repositoryId: uuid }).strict().parse(request.params);
       const body = z.object({ assigned: z.boolean() }).strict().parse(request.body);
-      const identity = await validatePmBootstrapIdentity(request, dependencies);
+      const identity = await validateHumanBearer(request, dependencies);
       const actor = await dependencies.resolveMembership(identity, params.workspaceId);
       if (!actor.membershipActive || !actor.membershipId || !actor.userId || !["workspace_owner", "workspace_admin"].includes(actor.role)) {
         throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
@@ -885,7 +828,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       assertCloudAdministrationMutationOrigin(request);
       const params = devicePathSchema.parse(request.params);
       const body = revokeSchema.parse(request.body ?? {});
-      const identity = await validatePmBootstrapIdentity(request, dependencies);
+      const identity = await validateHumanBearer(request, dependencies);
       const device = await dependencies.deviceStore.getDevice(params.deviceId);
       if (!device || device.organizationId !== identity.organizationId) throw new CloudDomainError("DEVICE_NOT_FOUND", "device was not found", 404);
       const actor = await dependencies.resolveMembership(identity, device.workspaceId);
@@ -917,7 +860,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       assertCloudAdministrationMutationOrigin(request);
       if (!dependencies.controlPlaneStore) throw new CloudDomainError("RUNTIME_NOT_READY", "session persistence is not configured", 503);
       const params = z.object({ sessionId: uuid }).strict().parse(request.params);
-      const identity = await validatePmBootstrapIdentity(request, dependencies);
+      const identity = await validateHumanBearer(request, dependencies);
       const session = await dependencies.controlPlaneStore.getSession(params.sessionId);
       if (!session || session.organizationId !== identity.organizationId) throw new CloudDomainError("SESSION_NOT_FOUND", "session was not found", 404);
       const actor = await dependencies.resolveMembership(identity, session.workspaceId);
@@ -937,36 +880,13 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
     }
   });
 
-  /**
-   * Product-owned OAuth boundary. Native deployments redirect to the
-   * PlanLoop-owned verification seam. The legacy upstream broker is reachable
-   * only when the explicit LEGACY_COMPAT mode is selected and never changes
-   * the Desktop contract.
-   */
+  /** Product OAuth always uses PlanLoop native identity and the existing PKCE contract. */
   app.get("/v1/auth/human/authorize", async (request, reply) => {
     try {
       reply.header("cache-control", "no-store");
-      const humanAuthMode = dependencies.humanAuthMode ?? "LEGACY_COMPAT";
-      if (humanAuthMode === "NATIVE_ONLY" && !dependencies.nativeHumanAuth) {
-        throw new CloudDomainError("HUMAN_AUTH_NATIVE_REQUIRED", "PlanLoop native human authentication is required", 503);
-      }
-      if (!dependencies.nativeHumanAuth && !dependencies.firstPartyHumanAuth) throw new CloudDomainError("HUMAN_AUTH_DISABLED", "human authentication is not configured", 404);
+      if (!dependencies.nativeHumanAuth) throw new CloudDomainError("HUMAN_AUTH_NATIVE_REQUIRED", "PlanLoop native human authentication is required", 503);
       const query = humanAuthorizationQuerySchema.parse(request.query);
-      if (dependencies.nativeHumanAuth) {
-        const result = await startNativeHumanAuthorization(dependencies.nativeHumanAuth, {
-          responseType: query.response_type,
-          clientId: query.client_id,
-          redirectUri: query.redirect_uri,
-          scope: query.scope,
-          audience: query.audience,
-          state: query.state,
-          codeChallenge: query.code_challenge,
-          codeChallengeMethod: query.code_challenge_method,
-        } satisfies NativeHumanAuthorizationRequest);
-        return reply.redirect(result.authorizationUrl);
-      }
-      if (!dependencies.firstPartyHumanAuth) throw new CloudDomainError("HUMAN_AUTH_DISABLED", "human authentication is not configured", 404);
-      const result = await startFirstPartyHumanAuthorization(dependencies.firstPartyHumanAuth, {
+      const result = await startNativeHumanAuthorization(dependencies.nativeHumanAuth, {
         responseType: query.response_type,
         clientId: query.client_id,
         redirectUri: query.redirect_uri,
@@ -975,7 +895,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
         state: query.state,
         codeChallenge: query.code_challenge,
         codeChallengeMethod: query.code_challenge_method,
-      } satisfies HumanAuthorizationRequest);
+      } satisfies NativeHumanAuthorizationRequest);
       return reply.redirect(result.authorizationUrl);
     } catch (error) {
       const domain = asCloudError(error, "HUMAN_AUTH_START_REJECTED", 400);
@@ -983,98 +903,22 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
     }
   });
 
-  /**
-   * Explicit first-party entrypoint for the preservation-first claim
-   * preflight.  Native `/authorize` remains the normal production login
-   * surface; this scoped route only exposes the already-configured upstream
-   * broker needed to validate a first-time claimant before any PlanLoop
-   * bearer or identity mutation exists.
-   */
-  app.get("/v1/auth/human/claim-preflight/authorize", async (request, reply) => {
-    try {
-      reply.header("cache-control", "no-store");
-      if (!dependencies.firstPartyHumanAuth) {
-        throw new CloudDomainError("FIRST_PARTY_HUMAN_AUTH_UNAVAILABLE", "first-party human authentication is not configured", 404);
-      }
-      const query = humanAuthorizationQuerySchema.parse(request.query);
-      const result = await startFirstPartyHumanAuthorization(dependencies.firstPartyHumanAuth, {
-        responseType: query.response_type,
-        clientId: query.client_id,
-        redirectUri: query.redirect_uri,
-        scope: query.scope,
-        audience: query.audience,
-        state: query.state,
-        codeChallenge: query.code_challenge,
-        codeChallengeMethod: query.code_challenge_method,
-      } satisfies HumanAuthorizationRequest);
-      return reply.redirect(result.authorizationUrl);
-    } catch (error) {
-      const domain = asCloudError(error, "FIRST_PARTY_HUMAN_AUTH_START_REJECTED", 400);
-      return reply.code(domain.httpStatus).send({ error: domain.code });
-    }
-  });
-
   app.post("/v1/auth/human/token", async (request, reply) => {
     try {
       reply.header("cache-control", "no-store");
-      const humanAuthMode = dependencies.humanAuthMode ?? "LEGACY_COMPAT";
-      if (humanAuthMode === "NATIVE_ONLY" && !dependencies.nativeHumanAuth) {
-        throw new CloudDomainError("HUMAN_AUTH_NATIVE_REQUIRED", "PlanLoop native human authentication is required", 503);
-      }
-      if (!dependencies.nativeHumanAuth && !dependencies.firstPartyHumanAuth) throw new CloudDomainError("HUMAN_AUTH_DISABLED", "human authentication is not configured", 404);
+      if (!dependencies.nativeHumanAuth) throw new CloudDomainError("HUMAN_AUTH_NATIVE_REQUIRED", "PlanLoop native human authentication is required", 503);
       const parsed = humanTokenSchema.parse(parseOAuthForm(request.body));
-      if (dependencies.nativeHumanAuth) {
-        const result = await completeNativeHumanToken(dependencies.nativeHumanAuth, {
-          grantType: parsed.grant_type,
-          clientId: parsed.client_id,
-          code: parsed.code,
-          redirectUri: parsed.redirect_uri,
-          codeVerifier: parsed.code_verifier,
-          state: parsed.state,
-        } satisfies NativeHumanTokenRequest);
-        return reply.send(result);
-      }
-      if (!dependencies.firstPartyHumanAuth) throw new CloudDomainError("HUMAN_AUTH_DISABLED", "human authentication is not configured", 404);
-      const result = await completeFirstPartyHumanToken(dependencies.firstPartyHumanAuth, {
+      return reply.send(await completeNativeHumanToken(dependencies.nativeHumanAuth, {
         grantType: parsed.grant_type,
         clientId: parsed.client_id,
         code: parsed.code,
         redirectUri: parsed.redirect_uri,
         codeVerifier: parsed.code_verifier,
         state: parsed.state,
-      } satisfies HumanTokenRequest);
-      return reply.send(result);
+      } satisfies NativeHumanTokenRequest));
     } catch (error) {
       const domain = asCloudError(error, "HUMAN_AUTH_TOKEN_REJECTED", 400);
       return reply.code(domain.httpStatus).send({ error: domain.code });
-    }
-  });
-
-  /**
-   * First-user preservation preflight. The OAuth code is exchanged and
-   * validated through the existing first-party provider boundary, then only
-   * the bounded claim projection is returned. This route deliberately does
-   * not issue a PlanLoop bearer and never invokes the claim writer.
-   */
-  app.post("/v1/auth/human/claim-preflight", async (request, reply) => {
-    try {
-      reply.header("cache-control", "no-store");
-      if (!dependencies.firstPartyHumanAuth || !dependencies.firstUserClaimPreflight) {
-        throw new CloudDomainError("FIRST_USER_CLAIM_PREFLIGHT_UNAVAILABLE", "first-user claim preflight is not configured", 404);
-      }
-      const parsed = humanTokenSchema.parse(parseOAuthForm(request.body));
-      const result = await completeFirstPartyHumanClaimPreflight(dependencies.firstPartyHumanAuth, {
-        grantType: parsed.grant_type,
-        clientId: parsed.client_id,
-        code: parsed.code,
-        redirectUri: parsed.redirect_uri,
-        codeVerifier: parsed.code_verifier,
-        state: parsed.state,
-      } satisfies HumanTokenRequest);
-      return reply.send(result);
-    } catch (error) {
-      const domain = asCloudError(error, "FIRST_USER_CLAIM_PREFLIGHT_REJECTED", 403);
-      return reply.header("cache-control", "no-store").code(domain.httpStatus).send({ error: domain.code });
     }
   });
 
@@ -1441,20 +1285,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       const body = challengeSchema.parse(request.body);
       const identity = await validateHumanBearer(request, dependencies);
       const identityOrganizationMatchesRequest = identity.organizationId === body.organizationId;
-      let membership = await dependencies.resolveMembership(identity, body.workspaceId);
-      if (
-        identityOrganizationMatchesRequest &&
-        !membership.membershipActive &&
-        !membership.membershipId &&
-        !membership.userId &&
-        dependencies.recoverMembership
-      ) {
-        const recoveryHeader = request.headers["x-planloop-internal-beta-recovery"];
-        if (typeof recoveryHeader === "string" && recoveryHeader.length > 0) {
-          const recovered = await dependencies.recoverMembership(identity, body, recoveryHeader);
-          if (recovered) membership = recovered;
-        }
-      }
+      const membership = await dependencies.resolveMembership(identity, body.workspaceId);
       const membershipDiagnostic: MembershipResolutionDiagnostic = {
         identityOrganizationMatchesRequest,
         userResolved: Boolean(membership.userId),
@@ -1783,7 +1614,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       const params = devicePathSchema.parse(request.params);
       const body = managedTransportBootstrapSchema.parse(request.body);
       const identity = await validateHumanBearer(request, dependencies);
-      assertApprovedPluginIssuer(identity);
+      assertNativePluginIdentity(identity);
       const response = await issueManagedTransportBootstrap(
         identity,
         { deviceId: params.deviceId, sessionId: body.sessionId, endpointIdentity: body.endpointIdentity },
@@ -1996,7 +1827,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
   });
 
   /**
-   * Plugin-facing exchange: an approved external OIDC human bearer is
+   * Plugin-facing exchange: a PlanLoop Native human bearer is
    * authenticated by Cloud, then enters the same endpoint/device/lease,
    * membership, session, repository, Goal, and short-lived capability path as
    * the legacy Cloudflare transport. Cloudflare assertions are intentionally
@@ -2511,7 +2342,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
     try {
       if (!dependencies.engineeringIntentPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "Engineering Intent persistence is not configured", 503);
       const query = pmBootstrapQuerySchema.parse(request.query);
-      const identity = await validatePmBootstrapIdentity(request, dependencies);
+      const identity = await validateHumanBearer(request, dependencies);
       const membership = await dependencies.resolveMembership(identity, query.workspaceId);
       if (!membership.membershipActive) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "an active workspace membership is required", 403);
       return reply.send(projectPmBootstrap(await readEngineeringIntent(dependencies.engineeringIntentPrisma, query.intentId, identity.organizationId, query.workspaceId)));

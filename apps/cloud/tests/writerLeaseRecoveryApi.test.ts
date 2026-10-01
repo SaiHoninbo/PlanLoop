@@ -1,5 +1,5 @@
+import { createNativeApiTestRuntime, issueNativeApiTestBearer } from "./helpers/nativeApiAuthFixture.js";
 import { createSecretKey } from "node:crypto";
-import { SignJWT } from "jose";
 import { describe, expect, it } from "vitest";
 import { buildCloudApp } from "../src/app.js";
 import { InMemoryDeviceStore } from "../src/deviceService.js";
@@ -42,18 +42,13 @@ const provider: ProviderCandidate = {
 };
 
 async function token(): Promise<string> {
-  return new SignJWT({ sub: "55555555-5555-4555-8555-555555555555" })
-    .setProtectedHeader({ alg: "HS256" })
-    .setIssuer("https://idp.example")
-    .setAudience("planloop-cloud")
-    .setIssuedAt()
-    .setExpirationTime("10m")
-    .sign(secret);
+  return issueNativeApiTestBearer(provider.organizationId, "55555555-5555-4555-8555-555555555555");
 }
 
 function app(store?: InMemoryWriterLeaseCustodyStore) {
   return buildCloudApp({
-    providerStore: new InMemoryProviderCandidateStore([provider]),
+    nativeHumanAuth: createNativeApiTestRuntime(provider.organizationId),
+      providerStore: new InMemoryProviderCandidateStore([provider]),
     deviceStore: new InMemoryDeviceStore(),
     ...(store ? { writerLeaseCustody: store } : {}),
     resolveMembership: async () => ({ membershipActive: true, role: "workspace_admin", membershipId: "88888888-8888-4888-8888-888888888888", userId: "55555555-5555-4555-8555-555555555555" }),

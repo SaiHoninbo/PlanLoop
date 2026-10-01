@@ -154,7 +154,7 @@ describe("native canonical owner first-password bootstrap", () => {
       const native = db.nativeAuth();
       const discovery = createFreshSessionDiscoveryResolvers({ prisma: db.asPrisma(), subjectHashSecret });
       const memberships = new PrismaMembershipStore(db.asPrisma(), subjectHashSecret);
-      const app = buildCloudApp({ providerStore: new InMemoryProviderCandidateStore([]), deviceStore: new InMemoryDeviceStore(), nativeHumanAuth: native, humanAuthMode: "NATIVE_ONLY", cloudAdministrationPrisma: db.asPrisma(), ...discovery, resolveMembership: (identity, id) => memberships.resolveMembership(identity, id) });
+      const app = buildCloudApp({ providerStore: new InMemoryProviderCandidateStore([]), deviceStore: new InMemoryDeviceStore(), nativeHumanAuth: native, cloudAdministrationPrisma: db.asPrisma(), ...discovery, resolveMembership: (identity, id) => memberships.resolveMembership(identity, id) });
       try {
         expect((await app.inject({ method: "GET", url: "/v1/account" })).statusCode).toBe(401);
         expect((await app.inject({ method: "GET", url: "/v1/account", headers: { authorization: "Bearer invalid-token" } })).statusCode).toBe(401);

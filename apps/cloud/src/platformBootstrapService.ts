@@ -5,7 +5,6 @@ import { assertProviderBindingShape, normalizeIssuer } from "@planloop/shared-co
 import { CloudDomainError } from "./errors.js";
 import { JwksResolver } from "./jwksResolver.js";
 import { deriveSubjectHash } from "./subjectIdentity.js";
-import { DESKTOP_PROVIDER_REDIRECT_URI, DESKTOP_PROVIDER_PKCE_METHOD } from "./providerBindingReconciliationService.js";
 
 export const PLATFORM_BOOTSTRAP_KEY = "PLANLOOP_PLATFORM_AUTHORITY_GENESIS_V1";
 const ASYMMETRIC_BOOTSTRAP_ALGORITHMS = new Set(["RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512", "EdDSA"]);
@@ -32,18 +31,16 @@ export interface PlatformBootstrapConfig {
   enabled: true;
   operationId: string;
   /**
-   * Operator bootstrap authority is optional for the normal first-user core.
-   * When omitted, every operator bearer/OIDC entrypoint remains fail-closed;
-   * the first-user coordinator can still use the existing first-party provider
-   * metadata and the canonical graph writer.
+   * Operator trust-root authority remains independent of Native Initial Admin.
+   * Without the trust root, operator bearer/OIDC entrypoints stay fail-closed;
+   * a purpose-bound Native producer may still use the fixed scope below.
    */
   operatorKeySha256?: string;
   trustRoot?: PlatformBootstrapTrustRoot;
   /**
-   * Optional normal-user first-run orchestration.  The graph writer remains
-   * the same serializable platform bootstrap writer; this only supplies the
-   * canonical, pre-authorized target for a validated first-party identity.
-   * It is disabled unless explicitly configured.
+   * Fixed, opt-in organization/workspace scope used by Native Initial Admin
+   * and historical eligibility readback. This is metadata for bounded Native
+   * provisioning; ordinary login never materializes the authority graph.
    */
   firstUser?: PlatformBootstrapFirstUserConfig;
 }
@@ -55,24 +52,6 @@ export interface PlatformBootstrapFirstUserConfig {
   organizationDisplayName: string;
   workspaceSlug: string;
   workspaceDisplayName: string;
-  /**
-   * Optional, explicitly enabled preservation-first claim of one existing
-   * workspace_owner membership.  This is deliberately separate from the
-   * empty-platform writer above: enabling it requires an exact operation and
-   * immutable target IDs, and the claim coordinator still validates every
-   * target inside one transaction before it writes.
-   */
-  claim?: PlatformBootstrapFirstUserClaimConfig;
-}
-
-export interface PlatformBootstrapFirstUserClaimConfig {
-  enabled: true;
-  operationId: string;
-  organizationId: string;
-  workspaceId: string;
-  membershipId: string;
-  legacyUserId: string;
-  repositoryId: string;
 }
 
 export interface PlatformBootstrapRequest {
@@ -180,35 +159,6 @@ function assertBootstrapInput(input: PlatformBootstrapRequest): void {
   }
 }
 
-function assertFirstUserConfig(config: PlatformBootstrapFirstUserConfig): void {
-  if (!config.enabled || !UUID_PATTERN.test(config.organizationId)) {
-    throw new CloudDomainError("FIRST_USER_BOOTSTRAP_CONFIG_INVALID", "first-user bootstrap target is invalid", 500);
-  }
-  assertBootstrapInput({
-    operationId: "00000000-0000-4000-8000-000000000000",
-    organizationSlug: config.organizationSlug,
-    organizationDisplayName: config.organizationDisplayName,
-    workspaceSlug: config.workspaceSlug,
-    workspaceDisplayName: config.workspaceDisplayName,
-  });
-  if (config.claim) {
-    const claimValues: Array<[string, string]> = [
-      ["claim.operationId", config.claim.operationId],
-      ["claim.organizationId", config.claim.organizationId],
-      ["claim.workspaceId", config.claim.workspaceId],
-      ["claim.membershipId", config.claim.membershipId],
-      ["claim.legacyUserId", config.claim.legacyUserId],
-      ["claim.repositoryId", config.claim.repositoryId],
-    ];
-    if (!claimValues.every(([, value]) => UUID_PATTERN.test(value))) {
-      throw new CloudDomainError("FIRST_USER_BOOTSTRAP_CONFIG_INVALID", "first-user claim target is invalid", 500);
-    }
-    if (config.claim.organizationId !== config.organizationId) {
-      throw new CloudDomainError("FIRST_USER_BOOTSTRAP_CONFIG_INVALID", "first-user claim organization does not match the bootstrap organization", 500);
-    }
-  }
-}
-
 function assertTrustRoot(root: PlatformBootstrapTrustRoot): void {
   try {
     assertProviderBindingShape({
@@ -232,31 +182,6 @@ function assertTrustRoot(root: PlatformBootstrapTrustRoot): void {
     }
   } catch {
     throw new CloudDomainError("BOOTSTRAP_TRUST_ROOT_INVALID", "configured bootstrap provider trust root is invalid", 500);
-  }
-}
-
-function assertFirstUserProvider(root: PlatformBootstrapTrustRoot): void {
-  try {
-    assertProviderBindingShape({
-      id: randomUUID(),
-      organizationId: randomUUID(),
-      normalizedIssuer: root.normalizedIssuer,
-      canonicalAudience: root.canonicalAudience,
-      resolutionMode: root.resolutionMode,
-      tenantClaimName: root.tenantClaimName,
-      canonicalTenantClaimValue: root.canonicalTenantClaimValue,
-      jwksUri: root.jwksUri,
-      allowedAlgorithms: root.allowedAlgorithms,
-      enabled: true,
-    });
-    for (const endpoint of [root.jwksUri, root.authorizationEndpoint, root.tokenEndpoint]) {
-      const url = new URL(endpoint);
-      if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash) throw new Error("unsafe endpoint");
-    }
-    if (root.allowedAlgorithms.length === 0 || root.allowedAlgorithms.some(algorithm => !ASYMMETRIC_BOOTSTRAP_ALGORITHMS.has(algorithm))) throw new Error("invalid algorithms");
-    if (root.pkceMethod !== DESKTOP_PROVIDER_PKCE_METHOD || root.redirectUri !== DESKTOP_PROVIDER_REDIRECT_URI) throw new Error("first-user redirect contract is invalid");
-  } catch {
-    throw new CloudDomainError("FIRST_USER_BOOTSTRAP_PROVIDER_INVALID", "first-user provider contract is invalid", 500);
   }
 }
 
@@ -651,44 +576,5 @@ export async function admitPlatformBootstrap(
     providerId: randomUUID(),
     organizationId: randomUUID(),
     provider: operator.trustRoot,
-  });
-}
-
-/**
- * Normal first-party OAuth may enter the same graph writer only when the
- * explicitly configured first-user target is enabled and the validated
- * identity belongs to that exact organization/trust root.  No operator key is
- * accepted here; the upstream provider validation is the first-user factor.
- */
-export async function admitFirstUserPlatformBootstrap(
-  runtime: PlatformBootstrapRuntime,
-  identity: { subject: string; normalizedIssuer: string; organizationId: string; providerBindingId: string; tenantClaimValue: string | null; subjectHashIssuer?: string; subjectHashSubject?: string },
-  provider: PlatformBootstrapTrustRoot,
-): Promise<PlatformBootstrapReadback> {
-  if (!runtime.config.enabled || !runtime.config.firstUser?.enabled) {
-    throw new CloudDomainError("FIRST_USER_BOOTSTRAP_DISABLED", "first-user bootstrap is not enabled", 404);
-  }
-  assertFirstUserProvider(provider);
-  assertFirstUserConfig(runtime.config.firstUser);
-  const target = runtime.config.firstUser;
-  if (identity.organizationId !== target.organizationId || identity.normalizedIssuer !== provider.normalizedIssuer || !UUID_PATTERN.test(identity.providerBindingId) || !identity.subject.trim()) {
-    throw new CloudDomainError("FIRST_USER_BOOTSTRAP_IDENTITY_INVALID", "validated first-user identity is outside the configured bootstrap target", 403);
-  }
-  const request: PlatformBootstrapRequest = {
-    operationId: runtime.config.operationId,
-    organizationSlug: target.organizationSlug,
-    organizationDisplayName: target.organizationDisplayName,
-    workspaceSlug: target.workspaceSlug,
-    workspaceDisplayName: target.workspaceDisplayName,
-  };
-  assertBootstrapInput(request);
-  const subjectHashIssuer = identity.subjectHashIssuer ?? identity.normalizedIssuer;
-  const subjectHashSubject = identity.subjectHashSubject ?? identity.subject;
-  return persistPlatformBootstrap(runtime, {
-    input: request,
-    identity: { subject: subjectHashSubject, normalizedIssuer: subjectHashIssuer, tenantClaimValue: identity.tenantClaimValue },
-    providerId: identity.providerBindingId,
-    organizationId: target.organizationId,
-    provider,
   });
 }

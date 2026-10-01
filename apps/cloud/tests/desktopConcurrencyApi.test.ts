@@ -1,5 +1,5 @@
+import { createNativeApiTestRuntime, issueNativeApiTestBearer } from "./helpers/nativeApiAuthFixture.js";
 import { createSecretKey } from "node:crypto";
-import { SignJWT } from "jose";
 import { describe, expect, it } from "vitest";
 import { buildCloudApp } from "../src/app.js";
 import { InMemoryDeviceStore } from "../src/deviceService.js";
@@ -28,7 +28,7 @@ const provider: ProviderCandidate = {
 };
 
 async function token(): Promise<string> {
-  return new SignJWT({ sub: "v2-user" }).setProtectedHeader({ alg: "HS256" }).setIssuer(provider.normalizedIssuer).setAudience(provider.canonicalAudience).setIssuedAt().setExpirationTime("10m").sign(secret);
+  return issueNativeApiTestBearer(provider.organizationId, "v2-user");
 }
 
 describe("desktop concurrency HTTP boundary", () => {
@@ -42,6 +42,7 @@ describe("desktop concurrency HTTP boundary", () => {
     await devices.saveDevice({ id: deviceId, organizationId, workspaceId, membershipId, publicKeyPem: "pem", status: "ACTIVE", lastHeartbeatAt: null });
     if (lease) await leases.acquireLease({ organizationId, workspaceId, membershipId, deviceId });
     const app = buildCloudApp({
+      nativeHumanAuth: createNativeApiTestRuntime(provider.organizationId),
       providerStore: new InMemoryProviderCandidateStore([provider]),
       deviceStore: devices,
       controlPlaneStore: controlPlane,
@@ -90,6 +91,7 @@ describe("desktop concurrency HTTP boundary", () => {
     await devices.registerEndpointAtomically({ deviceId: deviceA, organizationId, workspaceId, endpointIdentity: "endpoint_identity_123456" });
     const callbacks: unknown[] = [];
     const app = buildCloudApp({
+      nativeHumanAuth: createNativeApiTestRuntime(provider.organizationId),
       providerStore: new InMemoryProviderCandidateStore([provider]),
       deviceStore: devices,
       resolveMembership: async () => ({ membershipActive: true, role: "workspace_owner", membershipId, userId: "v2-user" }),
@@ -112,6 +114,7 @@ describe("desktop concurrency HTTP boundary", () => {
     await devices.registerEndpointAtomically({ deviceId: deviceA, organizationId, workspaceId, endpointIdentity: "endpoint_identity_123456" });
     let calls = 0;
     const app = buildCloudApp({
+      nativeHumanAuth: createNativeApiTestRuntime(provider.organizationId),
       providerStore: new InMemoryProviderCandidateStore([provider]),
       deviceStore: devices,
       resolveMembership: async () => ({ membershipActive: true, role: "workspace_owner", membershipId, userId: "v2-user" }),
@@ -140,6 +143,7 @@ describe("desktop concurrency HTTP boundary", () => {
     await devices.saveDevice({ id: deviceA, organizationId, workspaceId, membershipId, publicKeyPem: "pem", status: "ACTIVE", lastHeartbeatAt: null });
     let calls = 0;
     const app = buildCloudApp({
+      nativeHumanAuth: createNativeApiTestRuntime(provider.organizationId),
       providerStore: new InMemoryProviderCandidateStore([provider]),
       deviceStore: devices,
       resolveMembership: async () => ({ membershipActive: true, role: "workspace_owner", membershipId, userId: "v2-user" }),
@@ -167,6 +171,7 @@ describe("desktop concurrency HTTP boundary", () => {
     leases.seedDevice({ deviceId: deviceA, organizationId, workspaceId, membershipId: "00000000-0000-4000-8000-000000000199", status: "ACTIVE", desktopLeaseExpiresAt: null });
     await devices.saveDevice({ id: deviceA, organizationId, workspaceId, membershipId: "00000000-0000-4000-8000-000000000199", publicKeyPem: "pem", status: "ACTIVE", lastHeartbeatAt: null });
     const app = buildCloudApp({
+      nativeHumanAuth: createNativeApiTestRuntime(provider.organizationId),
       providerStore: new InMemoryProviderCandidateStore([provider]),
       deviceStore: devices,
       controlPlaneStore: controlPlane,
@@ -187,6 +192,7 @@ describe("desktop concurrency HTTP boundary", () => {
     leases.seedDevice({ deviceId: deviceA, organizationId, workspaceId, membershipId, status: "ACTIVE", desktopLeaseExpiresAt: null });
     leases.seedDevice({ deviceId: deviceB, organizationId, workspaceId, membershipId, status: "ACTIVE", desktopLeaseExpiresAt: null });
     const app = buildCloudApp({
+      nativeHumanAuth: createNativeApiTestRuntime(provider.organizationId),
       providerStore: new InMemoryProviderCandidateStore([provider]),
       deviceStore: new InMemoryDeviceStore(),
       desktopConcurrencyStore: leases,
@@ -206,6 +212,7 @@ describe("desktop concurrency HTTP boundary", () => {
     const leases = new InMemoryDesktopConcurrencyStore();
     leases.seedMembership({ organizationId, workspaceId, membershipId, roles: { "v2-user": "workspace_owner" } });
     const app = buildCloudApp({
+      nativeHumanAuth: createNativeApiTestRuntime(provider.organizationId),
       providerStore: new InMemoryProviderCandidateStore([provider]),
       deviceStore: new InMemoryDeviceStore(),
       desktopConcurrencyStore: leases,

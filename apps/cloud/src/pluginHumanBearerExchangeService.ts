@@ -5,12 +5,8 @@ import {
   type ResolveDeclaredRepositoryAlias,
 } from "./controlPlaneService.js";
 import type { DeviceEndpointRegistrationRecord, DeviceReadStore } from "./deviceService.js";
-import {
-  validateCloudHumanAccessToken,
-  type ProviderCandidateStore,
-  type ValidatedCloudIdentity,
-  type ValidateCloudHumanAccessTokenOptions,
-} from "./providerBinding.js";
+import type { ValidatedCloudIdentity } from "./providerBinding.js";
+import { validateNativePlanLoopHumanBearer, type NativeHumanAuthRuntime } from "./nativeHumanAuthService.js";
 import { CloudDomainError } from "./errors.js";
 
 const MAX_HUMAN_BEARER_BYTES = 8_192;
@@ -21,7 +17,7 @@ export interface PluginHumanBearerExchangeRequest {
 }
 
 export interface PluginHumanBearerExchangeRuntime {
-  providerStore: ProviderCandidateStore;
+  nativeHumanAuth: NativeHumanAuthRuntime;
   deviceStore: DeviceReadStore & {
     findEndpointRegistrationsByIdentity(endpointIdentity: string): Promise<readonly DeviceEndpointRegistrationRecord[]>;
   };
@@ -31,7 +27,6 @@ export interface PluginHumanBearerExchangeRuntime {
     membershipId?: string | null;
   }>;
   resolveRepositoryAlias: ResolveDeclaredRepositoryAlias;
-  humanAccessTokenValidation?: ValidateCloudHumanAccessTokenOptions;
 }
 
 function assertHumanBearerToken(token: string): string {
@@ -46,22 +41,16 @@ function assertHumanBearerToken(token: string): string {
   return token;
 }
 
-export function assertApprovedPluginIssuer(identity: ValidatedCloudIdentity): void {
-  let hostname: string;
-  try {
-    hostname = new URL(identity.normalizedIssuer).hostname.toLowerCase();
-  } catch {
-    throw new CloudDomainError("PLUGIN_EXTERNAL_IDP_FORBIDDEN", "the Plugin bearer issuer is not an approved external OIDC provider", 403);
-  }
-  if (hostname === "cloudflareaccess.com" || hostname.endsWith(".cloudflareaccess.com")) {
-    throw new CloudDomainError("PLUGIN_EXTERNAL_IDP_FORBIDDEN", "Cloudflare Access is transport infrastructure, not the Plugin login authority", 403);
+export function assertNativePluginIdentity(identity: ValidatedCloudIdentity): void {
+  if (identity.providerBindingId !== "planloop-native-human" || identity.claims.pl_identity_authority !== "PLANLOOP_NATIVE") {
+    throw new CloudDomainError("PLUGIN_NATIVE_AUTH_REQUIRED", "Plugin authentication requires a validated PlanLoop native identity", 403);
   }
 }
 
 /**
- * Exchange an approved external OIDC human bearer for the existing bounded
- * PlanLoop readonly capability. Authentication is delegated to the normal
- * Cloud provider binding validator; authorization remains in the shared
+ * Exchange a PlanLoop native human bearer for the existing bounded readonly
+ * capability. Authentication uses the same Native validator as the HTTP
+ * product routes; authorization remains in the shared
  * endpoint/session/repository/Goal authority path.
  */
 export async function exchangePluginHumanBearer(
@@ -80,13 +69,8 @@ export async function exchangePluginHumanBearer(
     throw new CloudDomainError("INVALID_CONTROL_ACCESS_EXCHANGE_REQUEST", "plugin access exchange request is invalid", 400);
   }
 
-  const identity = await validateCloudHumanAccessToken(
-    bearer,
-    runtime.providerStore,
-    now,
-    runtime.humanAccessTokenValidation,
-  );
-  assertApprovedPluginIssuer(identity);
+  const identity = await validateNativePlanLoopHumanBearer(bearer, runtime.nativeHumanAuth);
+  assertNativePluginIdentity(identity);
   return exchangeValidatedHumanIdentityForCapability(
     identity,
     request.endpointIdentity,
@@ -103,10 +87,10 @@ export async function exchangePluginHumanBearer(
 export function exchangeValidatedPluginHumanIdentity(
   identity: ValidatedCloudIdentity,
   request: PluginHumanBearerExchangeRequest,
-  runtime: Omit<PluginHumanBearerExchangeRuntime, "providerStore" | "humanAccessTokenValidation">,
+  runtime: Omit<PluginHumanBearerExchangeRuntime, "nativeHumanAuth">,
   now = Date.now(),
 ): Promise<ControlAccessExchangeResult> {
-  assertApprovedPluginIssuer(identity);
+  assertNativePluginIdentity(identity);
   if (
     !request ||
     typeof request.endpointIdentity !== "string" ||

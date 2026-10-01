@@ -1,5 +1,5 @@
+import { createNativeApiTestRuntime, issueNativeApiTestBearer } from "./helpers/nativeApiAuthFixture.js";
 import { createSecretKey, generateKeyPairSync, sign } from "node:crypto";
-import { SignJWT } from "jose";
 import { describe, expect, it } from "vitest";
 import { PROVIDER_GOAL_BINDING_ATTESTATION_PATH, PROVIDER_GOAL_BINDING_ATTESTATION_PROVENANCE, canonicalProviderGoalBindingAttestationRequestBytes, digestProviderGoalReadback } from "@planloop/shared-contracts";
 import { buildCloudApp } from "../src/app.js";
@@ -49,18 +49,13 @@ const payload = {
 };
 
 async function token(): Promise<string> {
-  return new SignJWT({ sub: "attestation-admin" })
-    .setProtectedHeader({ alg: "HS256" })
-    .setIssuer(provider.normalizedIssuer)
-    .setAudience(provider.canonicalAudience)
-    .setIssuedAt()
-    .setExpirationTime("10m")
-    .sign(secret);
+  return issueNativeApiTestBearer(provider.organizationId, "attestation-admin");
 }
 
 function app(options: { persistence?: boolean; membershipActive?: boolean; role?: string; prisma?: any } = {}) {
   return buildCloudApp({
-    providerStore: new InMemoryProviderCandidateStore([provider]),
+    nativeHumanAuth: createNativeApiTestRuntime(provider.organizationId),
+      providerStore: new InMemoryProviderCandidateStore([provider]),
     deviceStore: new InMemoryDeviceStore(),
     ...(options.prisma ? { goalBindingPrisma: options.prisma } : options.persistence ? { goalBindingPrisma: {} as any } : {}),
     resolveMembership: async () => ({

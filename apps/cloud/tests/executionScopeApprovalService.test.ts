@@ -1,5 +1,5 @@
+import { createNativeApiTestRuntime, issueNativeApiTestBearer } from "./helpers/nativeApiAuthFixture.js";
 import { createSecretKey } from "node:crypto";
-import { SignJWT } from "jose";
 import { describe, expect, it } from "vitest";
 import { buildCloudApp } from "../src/app.js";
 import { InMemoryDeviceStore } from "../src/deviceService.js";
@@ -31,13 +31,7 @@ const provider: ProviderCandidate = {
 };
 
 async function bearer(): Promise<string> {
-  return new SignJWT({ sub: "authenticated-subject" })
-    .setProtectedHeader({ alg: "HS256" })
-    .setIssuer("https://identity.example")
-    .setAudience("planloop-cloud")
-    .setIssuedAt()
-    .setExpirationTime("10m")
-    .sign(providerSecret);
+  return issueNativeApiTestBearer(provider.organizationId, "authenticated-subject");
 }
 
 function makePersistence(change: (state: any) => void = () => {}) {
@@ -187,6 +181,7 @@ describe("execution scope approval product route", () => {
   it("takes the approver only from Cloud-authenticated membership identity", async () => {
     const persistence = makePersistence();
     const server = buildCloudApp({
+      nativeHumanAuth: createNativeApiTestRuntime(provider.organizationId),
       providerStore: new InMemoryProviderCandidateStore([provider]),
       deviceStore: new InMemoryDeviceStore(),
       goalBindingPrisma: persistence.prisma,

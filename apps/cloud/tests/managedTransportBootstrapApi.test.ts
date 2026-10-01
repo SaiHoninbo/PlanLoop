@@ -1,5 +1,5 @@
+import { createNativeApiTestRuntime, issueNativeApiTestBearer } from "./helpers/nativeApiAuthFixture.js";
 import { createSecretKey } from "node:crypto";
-import { SignJWT } from "jose";
 import { describe, expect, it } from "vitest";
 import { buildCloudApp } from "../src/app.js";
 import { InMemoryControlPlaneStore, createControlSession } from "../src/controlPlaneService.js";
@@ -29,13 +29,7 @@ const provider: ProviderCandidate = {
 };
 
 async function bearer(): Promise<string> {
-  return new SignJWT({ sub: "managed-transport-user" })
-    .setProtectedHeader({ alg: "HS256" })
-    .setIssuer(provider.normalizedIssuer)
-    .setAudience(provider.canonicalAudience)
-    .setIssuedAt()
-    .setExpirationTime("10m")
-    .sign(secret);
+  return issueNativeApiTestBearer(provider.organizationId, "managed-transport-user");
 }
 
 async function readyFixture(withRuntime = true) {
@@ -69,7 +63,8 @@ async function readyFixture(withRuntime = true) {
   const session = await createControlSession(identity, { workspaceId, deviceId, membershipId, projectRef: "project_ref-01" }, controlPlane, devices);
   await devices.registerEndpointAtomically({ deviceId, organizationId, workspaceId, endpointIdentity });
   const app = buildCloudApp({
-    providerStore: new InMemoryProviderCandidateStore([provider]),
+    nativeHumanAuth: createNativeApiTestRuntime(provider.organizationId),
+      providerStore: new InMemoryProviderCandidateStore([provider]),
     deviceStore: devices,
     controlPlaneStore: controlPlane,
     desktopConcurrencyStore: leases,

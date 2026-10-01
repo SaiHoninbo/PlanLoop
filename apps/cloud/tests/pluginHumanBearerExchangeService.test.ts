@@ -1,3 +1,5 @@
+import { createNativeApiTestRuntime, issueNativeApiTestBearer, nativeApiTestUserId, NATIVE_API_TEST_ISSUER } from "./helpers/nativeApiAuthFixture.js";
+import { validateNativePlanLoopHumanBearer } from "../src/nativeHumanAuthService.js";
 import { createSecretKey } from "node:crypto";
 import { SignJWT } from "jose";
 import { describe, expect, it, vi } from "vitest";
@@ -12,7 +14,6 @@ import {
   setActiveGoal,
 } from "../src/controlPlaneService.js";
 import { InMemoryDeviceStore } from "../src/deviceService.js";
-import { InMemoryProviderCandidateStore, type ProviderCandidate } from "../src/providerBinding.js";
 import {
   exchangePluginHumanBearer,
   exchangeValidatedPluginHumanIdentity,
@@ -21,28 +22,8 @@ import {
 
 const now = Date.parse("2026-07-19T00:00:00.000Z");
 const secret = createSecretKey(new TextEncoder().encode("planloop-plugin-bearer-test-secret-32-bytes"));
-const provider: ProviderCandidate = {
-  id: "binding-1",
-  organizationId: "org-1",
-  normalizedIssuer: "https://idp.example",
-  canonicalAudience: "planloop-cloud",
-  resolutionMode: "ISSUER_AUDIENCE_UNIQUE",
-  tenantClaimName: null,
-  canonicalTenantClaimValue: null,
-  jwksUri: "https://idp.example/.well-known/jwks.json",
-  allowedAlgorithms: ["HS256"],
-  enabled: true,
-  verificationKey: secret,
-};
-
-async function humanBearer(overrides: Record<string, unknown> = {}, issuer = "https://idp.example"): Promise<string> {
-  return new SignJWT({ sub: "human-1", ...overrides })
-    .setProtectedHeader({ alg: "HS256" })
-    .setIssuer(issuer)
-    .setAudience("planloop-cloud")
-    .setIssuedAt(Math.floor(now / 1_000))
-    .setExpirationTime(Math.floor(now / 1_000) + 300)
-    .sign(secret);
+async function humanBearer(): Promise<string> {
+  return issueNativeApiTestBearer("org-1", "human-1");
 }
 
 async function authorityFixture(withRepository = true) {
@@ -77,13 +58,13 @@ async function authorityFixture(withRepository = true) {
     controlPlane.addDeviceRepositoryDeclaration("membership-1", "repo-1", "workspace-1", "device-1");
   }
   const human = {
-    subject: "human-1",
-    normalizedIssuer: "https://idp.example",
+    subject: `planloop-native-user:${nativeApiTestUserId("human-1")}`,
+    normalizedIssuer: NATIVE_API_TEST_ISSUER,
     organizationId: "org-1",
-    providerBindingId: "binding-1",
+    providerBindingId: "planloop-native-human",
     tenantClaimValue: null,
     claims: {},
-    userId: "human-1",
+    userId: nativeApiTestUserId("human-1"),
     membershipId: "membership-1",
     membershipActive: true,
   } as const;
@@ -100,11 +81,11 @@ async function authorityFixture(withRepository = true) {
   await setActiveGoal(session.id, "goal-1", controlPlane, now);
 
   const runtime: PluginHumanBearerExchangeRuntime = {
-    providerStore: new InMemoryProviderCandidateStore([provider]),
+    nativeHumanAuth: createNativeApiTestRuntime("org-1", { userId: "human-1" }),
     deviceStore: devices,
     controlPlaneStore: controlPlane,
     resolveMembership: vi.fn(async (identity, workspaceId) => {
-      expect(identity.subject).toBe("human-1");
+      expect(identity.subject).toBe(`planloop-native-user:${nativeApiTestUserId("human-1")}`);
       expect(workspaceId).toBe("workspace-1");
       return { membershipActive: true, membershipId: "membership-1" };
     }),
@@ -119,7 +100,7 @@ async function authorityFixture(withRepository = true) {
 }
 
 describe("Plugin human bearer Cloud capability exchange", () => {
-  it("validates the external bearer and reuses endpoint/session/repository authority", async () => {
+  it("validates the Native bearer and reuses endpoint/session/repository authority", async () => {
     const fixture = await authorityFixture();
     const result = await exchangePluginHumanBearer(
       await humanBearer(),
@@ -172,13 +153,18 @@ describe("Plugin human bearer Cloud capability exchange", () => {
 
   it("rejects Cloudflare Access as the Plugin authentication broker", async () => {
     const fixture = await authorityFixture();
-    fixture.runtime.providerStore = new InMemoryProviderCandidateStore([{ ...provider, normalizedIssuer: "https://tenant.cloudflareaccess.com" }]);
+    const token = await new SignJWT({ sub: "human-1", type: "app" })
+      .setProtectedHeader({ alg: "HS256" })
+      .setIssuer("https://tenant.cloudflareaccess.com")
+      .setAudience("planloop-cloud")
+      .setIssuedAt().setExpirationTime("10m").sign(secret);
     await expect(exchangePluginHumanBearer(
-      await humanBearer({}, "https://tenant.cloudflareaccess.com"),
+      token,
       { endpointIdentity: "endpoint_identity_123456", repositoryAlias: "planloop" },
       fixture.runtime,
       now,
-    )).rejects.toMatchObject({ code: "PLUGIN_EXTERNAL_IDP_FORBIDDEN", httpStatus: 403 });
+    )).rejects.toMatchObject({ code: "ACCESS_TOKEN_NOT_AUTHORIZED", httpStatus: 401 });
+    expect(fixture.runtime.resolveMembership).not.toHaveBeenCalled();
   });
 
   it("does not let a valid bearer alone grant repository authority", async () => {
@@ -259,14 +245,7 @@ describe("Plugin human bearer Cloud capability exchange", () => {
 
   it("allows a route to reuse an already validated identity without revalidating bearer material", async () => {
     const fixture = await authorityFixture();
-    const identity = {
-      subject: "human-1",
-      normalizedIssuer: "https://idp.example",
-      organizationId: "org-1",
-      providerBindingId: "binding-1",
-      tenantClaimValue: null,
-      claims: {},
-    };
+    const identity = await validateNativePlanLoopHumanBearer(await humanBearer(), fixture.runtime.nativeHumanAuth);
     const result = await exchangeValidatedPluginHumanIdentity(
       identity,
       { endpointIdentity: "endpoint_identity_123456", repositoryAlias: "planloop" },

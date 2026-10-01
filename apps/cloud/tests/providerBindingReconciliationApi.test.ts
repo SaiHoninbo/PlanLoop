@@ -3,10 +3,11 @@ import { SignJWT } from "jose";
 import { describe, expect, it } from "vitest";
 import { buildCloudApp } from "../src/app.js";
 import { InMemoryDeviceStore } from "../src/deviceService.js";
-import { InMemoryProviderCandidateStore, type ProviderCandidate } from "../src/providerBinding.js";
-import type {
-  ProviderBindingReconciliationRuntime,
-  ProviderBindingReconciliationReadback,
+import { InMemoryProviderCandidateStore, validateCloudAccessToken, type ProviderCandidate } from "../src/providerBinding.js";
+import {
+  providerReconciliationIdentityFromValidated,
+  type ProviderBindingReconciliationRuntime,
+  type ProviderBindingReconciliationReadback,
 } from "../src/providerBindingReconciliationService.js";
 
 const organizationId = "00000000-0000-4000-8000-000000000001";
@@ -75,8 +76,10 @@ async function token(): Promise<string> {
 }
 
 function app() {
+  const providerStore = new InMemoryProviderCandidateStore([actorProvider]);
   return buildCloudApp({
-    providerStore: new InMemoryProviderCandidateStore([actorProvider]),
+    providerStore,
+    providerBindingReconciliationOperator: async request => providerReconciliationIdentityFromValidated(await validateCloudAccessToken(String(request.headers.authorization).slice(7), providerStore)),
     deviceStore: new InMemoryDeviceStore(),
     providerBindingReconciliation: runtime,
     resolveMembership: async () => ({ membershipActive: false, role: "" }),
@@ -84,7 +87,7 @@ function app() {
 }
 
 describe("provider binding reconciliation HTTP boundary", () => {
-  it("uses the existing human provider validation plus operator key and exposes no arbitrary target fields", async () => {
+  it("uses a dedicated operator verifier plus operator key and exposes no arbitrary target fields", async () => {
     const server = app();
     const response = await server.inject({
       method: "POST",

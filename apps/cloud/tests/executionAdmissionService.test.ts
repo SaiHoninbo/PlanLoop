@@ -1,5 +1,5 @@
+import { createNativeApiTestRuntime, issueNativeApiTestBearer } from "./helpers/nativeApiAuthFixture.js";
 import { createSecretKey, generateKeyPairSync, randomUUID, sign as signEd25519 } from "node:crypto";
-import { SignJWT } from "jose";
 import { Prisma } from "@prisma/client";
 import { describe, expect, it } from "vitest";
 import {
@@ -50,13 +50,7 @@ const provider: ProviderCandidate = {
 };
 
 async function humanBearer(): Promise<string> {
-  return new SignJWT({ sub: actorUserId })
-    .setProtectedHeader({ alg: "HS256" })
-    .setIssuer("https://idp.example")
-    .setAudience("planloop-cloud")
-    .setIssuedAt()
-    .setExpirationTime("10m")
-    .sign(humanAuthSecret);
+  return issueNativeApiTestBearer(provider.organizationId, actorUserId);
 }
 
 function makeScope(scopeDigestOverride?: string) {
@@ -321,6 +315,7 @@ describe("Cloud execution admission service", () => {
   it("exposes the production POST route with no-store response and exact retry recovery", async () => {
     const database = createAdmissionDatabase();
     const server = buildCloudApp({
+      nativeHumanAuth: createNativeApiTestRuntime(provider.organizationId),
       providerStore: new InMemoryProviderCandidateStore([provider]),
       deviceStore: new InMemoryDeviceStore(),
       writerLeaseCustody: {} as any,
@@ -434,6 +429,7 @@ describe("Cloud execution admission service", () => {
       },
     } as any;
     const server = buildCloudApp({
+      nativeHumanAuth: createNativeApiTestRuntime(provider.organizationId),
       providerStore: new InMemoryProviderCandidateStore([provider]),
       deviceStore: new InMemoryDeviceStore(),
       writerLeaseCustody: custody,
@@ -517,6 +513,7 @@ describe("Cloud execution admission service", () => {
       now: Date.now(),
     });
     const server = buildCloudApp({
+      nativeHumanAuth: createNativeApiTestRuntime(provider.organizationId),
       providerStore: new InMemoryProviderCandidateStore([provider]),
       deviceStore: new InMemoryDeviceStore(),
       writerLeaseCustody: custody,

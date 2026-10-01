@@ -1,3 +1,4 @@
+import { createNativeApiTestRuntime, issueNativeApiTestBearer } from "./helpers/nativeApiAuthFixture.js";
 import { createSecretKey } from "node:crypto";
 import { SignJWT } from "jose";
 import { describe, expect, it } from "vitest";
@@ -31,13 +32,7 @@ const cloudflareProvider: ProviderCandidate = {
 };
 
 async function token(): Promise<string> {
-  return new SignJWT({ sub: actorUserId })
-    .setProtectedHeader({ alg: "HS256" })
-    .setIssuer(provider.normalizedIssuer)
-    .setAudience(provider.canonicalAudience)
-    .setIssuedAt()
-    .setExpirationTime("10m")
-    .sign(secret);
+  return issueNativeApiTestBearer(provider.organizationId, actorUserId);
 }
 
 async function cloudflareAssertion(): Promise<string> {
@@ -90,6 +85,7 @@ describe("Engineering Intent Cloud API", () => {
     const persistenceStore = persistence();
     let role: "workspace_member" | "workspace_owner" = "workspace_member";
     const app = buildCloudApp({
+      nativeHumanAuth: createNativeApiTestRuntime(provider.organizationId),
       providerStore: new InMemoryProviderCandidateStore([provider, cloudflareProvider]),
       deviceStore: new InMemoryDeviceStore(),
       engineeringIntentPrisma: persistenceStore,
@@ -118,8 +114,8 @@ describe("Engineering Intent Cloud API", () => {
     expect(bootstrap.statusCode).toBe(200);
     expect(bootstrap.json()).toMatchObject({ identity: { role: "WEB_GPT_PM" }, intent: { id: "intent-api-1", state: "INTENT_DRAFT" }, authority: { executionAuthorized: false }, nextAction: "CONTINUE_DRAFT" });
     const cloudflareReadback = await app.inject({ method: "GET", url: "/v1/pm/bootstrap?intentId=intent-api-1&workspaceId=" + workspaceId, headers: { "cf-access-jwt-assertion": await cloudflareAssertion() } });
-    expect(cloudflareReadback.statusCode).toBe(200);
-    expect(cloudflareReadback.json()).toMatchObject({ identity: { role: "WEB_GPT_PM" }, provenance: { intent: "CLOUD_AUTHORITATIVE" }, authority: { executionAuthorized: false } });
+    expect(cloudflareReadback.statusCode).toBe(401);
+    expect(cloudflareReadback.json()).toEqual({ error: "MISSING_BEARER_TOKEN" });
     await app.close();
   });
 });

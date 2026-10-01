@@ -1,5 +1,5 @@
+import { createNativeApiTestRuntime, issueNativeApiTestBearer } from "./helpers/nativeApiAuthFixture.js";
 import { createSecretKey } from "node:crypto";
-import { SignJWT } from "jose";
 import { describe, expect, it } from "vitest";
 import { buildCloudApp } from "../src/app.js";
 import { InMemoryControlPlaneStore } from "../src/controlPlaneService.js";
@@ -25,19 +25,14 @@ const provider: ProviderCandidate = {
 };
 
 async function bearer(): Promise<string> {
-  return `Bearer ${await new SignJWT({ sub: "capability-policy-user" })
-    .setProtectedHeader({ alg: "HS256" })
-    .setIssuer(provider.normalizedIssuer)
-    .setAudience(provider.canonicalAudience)
-    .setIssuedAt()
-    .setExpirationTime("10m")
-    .sign(signingKey)}`;
+  return `Bearer ${await issueNativeApiTestBearer(provider.organizationId, "capability-policy-user")}`;
 }
 
 describe("Cloud capability policy authoring API", () => {
   it("uses workspace-owner auth, registered IDs, CAS revision, and audit-backed replacement", async () => {
     const store = new InMemoryControlPlaneStore();
     const app = buildCloudApp({
+      nativeHumanAuth: createNativeApiTestRuntime(provider.organizationId),
       providerStore: new InMemoryProviderCandidateStore([provider]),
       deviceStore: new InMemoryDeviceStore(),
       controlPlaneStore: store,

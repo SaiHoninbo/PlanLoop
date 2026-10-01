@@ -1,5 +1,5 @@
+import { createNativeApiTestRuntime, issueNativeApiTestBearer } from "./helpers/nativeApiAuthFixture.js";
 import { createSecretKey } from "node:crypto";
-import { SignJWT } from "jose";
 import { describe, expect, it } from "vitest";
 import { buildCloudApp } from "../src/app.js";
 import { InMemoryDeviceStore } from "../src/deviceService.js";
@@ -12,12 +12,13 @@ const secret = createSecretKey(Buffer.from("fresh-session-discovery-test-secret-
 const provider: ProviderCandidate = { id: "provider-fresh-session", organizationId, normalizedIssuer: "https://fresh-session.idp.example", canonicalAudience: "planloop-cloud", resolutionMode: "ISSUER_AUDIENCE_UNIQUE", tenantClaimName: null, canonicalTenantClaimValue: null, jwksUri: "https://fresh-session.idp.example/.well-known/jwks.json", allowedAlgorithms: ["HS256"], enabled: true, verificationKey: secret };
 
 async function bearer(): Promise<string> {
-  return new SignJWT({ sub: "fresh-session-user" }).setProtectedHeader({ alg: "HS256" }).setIssuer(provider.normalizedIssuer).setAudience(provider.canonicalAudience).setIssuedAt().setExpirationTime("10m").sign(secret);
+  return issueNativeApiTestBearer(provider.organizationId, "fresh-session-user");
 }
 
 describe("fresh-session discovery Cloud ingress", () => {
   it("works before ControlSession creation and remains read-only", async () => {
     const app = buildCloudApp({
+      nativeHumanAuth: createNativeApiTestRuntime(provider.organizationId),
       providerStore: new InMemoryProviderCandidateStore([provider]),
       deviceStore: new InMemoryDeviceStore(),
       engineeringIntentPrisma: { engineeringIntent: { findMany: async () => [{ id: "intent-1", currentRevision: 1, currentState: "INTENT_READY", goalId: null, updatedAt: new Date("2026-09-20T00:00:00.000Z") }] } } as any,
@@ -34,6 +35,7 @@ describe("fresh-session discovery Cloud ingress", () => {
   it("does not guess when the authenticated user has several workspaces", async () => {
     let intentQueries = 0;
     const app = buildCloudApp({
+      nativeHumanAuth: createNativeApiTestRuntime(provider.organizationId),
       providerStore: new InMemoryProviderCandidateStore([provider]),
       deviceStore: new InMemoryDeviceStore(),
       engineeringIntentPrisma: { engineeringIntent: { findMany: async () => { intentQueries += 1; return []; } } } as any,

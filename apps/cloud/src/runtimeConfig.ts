@@ -2,7 +2,6 @@ import type { OwnerSubjectReadbackConfig, OwnerSubjectRebindConfig } from "./own
 import type { PlatformBootstrapConfig } from "./platformBootstrapService.js";
 import type { BootstrapOauthConfig } from "./bootstrapOauthService.js";
 import type { ProviderBindingReconciliationConfig } from "./providerBindingReconciliationService.js";
-import type { FirstPartyHumanAuthConfig } from "./firstPartyHumanAuthService.js";
 import type { NativeHumanAuthConfig } from "./nativeHumanAuthService.js";
 import type { PasswordAuthConfig } from "./passwordAuthService.js";
 import type { CloudflareEmailVerificationDeliveryConfig } from "./cloudflareEmailVerificationDelivery.js";
@@ -19,7 +18,6 @@ export interface CloudRuntimeConfig {
   subjectHashPreviousSecret: string | null;
   /** Explicit opt-in for the transport-only subject-hash execution plane. */
   subjectHashRuntimeEnabled: boolean;
-  internalBetaRecoveryHeaderFile: string | null;
   jwksCacheTtlSeconds: number;
   jwksTimeoutMs: number;
   jwksMaxResponseBytes: number;
@@ -27,13 +25,12 @@ export interface CloudRuntimeConfig {
   ownerSubjectReadback: OwnerSubjectReadbackConfig | null;
   platformBootstrap: PlatformBootstrapConfig | null;
   providerBindingReconciliation: ProviderBindingReconciliationConfig | null;
-  firstPartyHumanAuth: FirstPartyHumanAuthConfig | null;
   nativeHumanAuth: NativeHumanAuthConfig | null;
   passwordAuth: PasswordAuthConfig | null;
   /** Non-secret delivery configuration; the API token is read only by the production wiring. */
   nativeHumanAuthDelivery: Omit<CloudflareEmailVerificationDeliveryConfig, "apiToken"> | null;
-  /** Normal-user auth policy; production defaults to native PlanLoop auth. */
-  humanAuthMode: "NATIVE_ONLY" | "LEGACY_COMPAT";
+  /** Product human authentication is always PlanLoop native. */
+  humanAuthMode: "NATIVE_ONLY";
   bootstrapOauth: BootstrapOauthConfig | null;
   managedTransportBootstrap: ManagedTransportBootstrapConfig | null;
 }
@@ -132,27 +129,12 @@ function loadPlatformBootstrapConfig(env: NodeJS.ProcessEnv): PlatformBootstrapC
       organizationDisplayName: boundedConfigText(requiredEnv(env, "PLANLOOP_FIRST_USER_BOOTSTRAP_ORGANIZATION_DISPLAY_NAME", "PLANLOOP_FIRST_USER_BOOTSTRAP_ENABLED"), "PLANLOOP_FIRST_USER_BOOTSTRAP_ORGANIZATION_DISPLAY_NAME", 256),
       workspaceSlug: boundedConfigSlug(requiredEnv(env, "PLANLOOP_FIRST_USER_BOOTSTRAP_WORKSPACE_SLUG", "PLANLOOP_FIRST_USER_BOOTSTRAP_ENABLED"), "PLANLOOP_FIRST_USER_BOOTSTRAP_WORKSPACE_SLUG"),
       workspaceDisplayName: boundedConfigText(requiredEnv(env, "PLANLOOP_FIRST_USER_BOOTSTRAP_WORKSPACE_DISPLAY_NAME", "PLANLOOP_FIRST_USER_BOOTSTRAP_ENABLED"), "PLANLOOP_FIRST_USER_BOOTSTRAP_WORKSPACE_DISPLAY_NAME", 256),
-      ...(env.PLANLOOP_FIRST_USER_CLAIM_ENABLED === "true"
-        ? {
-          claim: {
-            enabled: true as const,
-            operationId: assertUuid(requiredEnv(env, "PLANLOOP_FIRST_USER_CLAIM_OPERATION_ID", "PLANLOOP_FIRST_USER_CLAIM_ENABLED"), "PLANLOOP_FIRST_USER_CLAIM_OPERATION_ID"),
-            organizationId: assertUuid(requiredEnv(env, "PLANLOOP_FIRST_USER_CLAIM_ORGANIZATION_ID", "PLANLOOP_FIRST_USER_CLAIM_ENABLED"), "PLANLOOP_FIRST_USER_CLAIM_ORGANIZATION_ID"),
-            workspaceId: assertUuid(requiredEnv(env, "PLANLOOP_FIRST_USER_CLAIM_WORKSPACE_ID", "PLANLOOP_FIRST_USER_CLAIM_ENABLED"), "PLANLOOP_FIRST_USER_CLAIM_WORKSPACE_ID"),
-            membershipId: assertUuid(requiredEnv(env, "PLANLOOP_FIRST_USER_CLAIM_MEMBERSHIP_ID", "PLANLOOP_FIRST_USER_CLAIM_ENABLED"), "PLANLOOP_FIRST_USER_CLAIM_MEMBERSHIP_ID"),
-            legacyUserId: assertUuid(requiredEnv(env, "PLANLOOP_FIRST_USER_CLAIM_LEGACY_USER_ID", "PLANLOOP_FIRST_USER_CLAIM_ENABLED"), "PLANLOOP_FIRST_USER_CLAIM_LEGACY_USER_ID"),
-            repositoryId: assertUuid(requiredEnv(env, "PLANLOOP_FIRST_USER_CLAIM_REPOSITORY_ID", "PLANLOOP_FIRST_USER_CLAIM_ENABLED"), "PLANLOOP_FIRST_USER_CLAIM_REPOSITORY_ID"),
-          },
-        }
-        : {}),
     }
     : undefined;
 
-  // The normal first-user coordinator consumes only the operation id and its
-  // explicitly configured target.  Operator trust-root fields are loaded when
-  // the operator surface is requested (legacy deployments with any of those
-  // fields remain fully supported), but they are not a prerequisite for the
-  // first-user core or for its first-party provider path.
+  // Native Initial Admin consumes the fixed firstUser target and the operator
+  // key. Its scope has no upstream identity-provider or browser dependency.
+  // The separate operator OIDC transport still requires an explicit trust root.
   const operatorTrustRootFieldNames = [
     "PLANLOOP_PLATFORM_BOOTSTRAP_RESOLUTION_MODE",
     "PLANLOOP_PLATFORM_BOOTSTRAP_ISSUER",
@@ -278,48 +260,15 @@ function loadProviderBindingReconciliationConfig(env: NodeJS.ProcessEnv): Provid
   };
 }
 
-function loadFirstPartyHumanAuthConfig(
-  env: NodeJS.ProcessEnv,
-  providerBindingReconciliation: ProviderBindingReconciliationConfig | null,
-): FirstPartyHumanAuthConfig | null {
-  if (env.PLANLOOP_FIRST_PARTY_HUMAN_AUTH_ENABLED !== "true") return null;
-  if (!providerBindingReconciliation) {
-    throw new Error("PLANLOOP_FIRST_PARTY_HUMAN_AUTH_ENABLED requires the existing server-side upstream provider configuration");
-  }
-  const gate = "PLANLOOP_FIRST_PARTY_HUMAN_AUTH_ENABLED";
-  const issuerValue = requiredEnv(env, "PLANLOOP_FIRST_PARTY_HUMAN_AUTH_ISSUER", gate);
-  let issuer: string;
-  try {
-    const url = new URL(issuerValue);
-    if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash) throw new Error("unsafe issuer");
-    issuer = url.toString().replace(/\/$/u, "");
-  } catch {
-    throw new Error("PLANLOOP_FIRST_PARTY_HUMAN_AUTH_ISSUER must be a safe HTTPS issuer");
-  }
-  const audience = requiredEnv(env, "PLANLOOP_FIRST_PARTY_HUMAN_AUTH_AUDIENCE", gate);
-  const signingSecret = requiredEnv(env, "PLANLOOP_FIRST_PARTY_HUMAN_AUTH_SIGNING_SECRET_V1", gate);
-  if (Buffer.byteLength(signingSecret, "utf8") < 32) throw new Error("PLANLOOP_FIRST_PARTY_HUMAN_AUTH_SIGNING_SECRET_V1 must contain at least 256 bits");
-  const ttlSeconds = boundedInteger(env.PLANLOOP_FIRST_PARTY_HUMAN_AUTH_TTL_SECONDS, 900, "PLANLOOP_FIRST_PARTY_HUMAN_AUTH_TTL_SECONDS");
-  if (ttlSeconds > 3_600) throw new Error("PLANLOOP_FIRST_PARTY_HUMAN_AUTH_TTL_SECONDS must be at most 3600");
-  return {
-    enabled: true,
-    issuer,
-    audience,
-    organizationId: providerBindingReconciliation.organizationId,
-    organizationSlug: providerBindingReconciliation.organizationSlug,
-    signingSecret,
-    ttlSeconds,
-    upstream: providerBindingReconciliation.production,
-  };
-}
-
-function loadHumanAuthMode(env: NodeJS.ProcessEnv, nodeEnv: string): "NATIVE_ONLY" | "LEGACY_COMPAT" {
+function loadHumanAuthMode(env: NodeJS.ProcessEnv): "NATIVE_ONLY" {
   const configured = env.PLANLOOP_HUMAN_AUTH_MODE?.trim().toUpperCase();
-  if (!configured) return nodeEnv === "production" ? "NATIVE_ONLY" : "LEGACY_COMPAT";
-  if (configured !== "NATIVE_ONLY" && configured !== "LEGACY_COMPAT") {
-    throw new Error("PLANLOOP_HUMAN_AUTH_MODE must be NATIVE_ONLY or LEGACY_COMPAT");
+  if (configured && configured !== "NATIVE_ONLY") {
+    throw new Error("PLANLOOP_HUMAN_AUTH_MODE must be NATIVE_ONLY; upstream human login is retired");
   }
-  return configured;
+  if (env.PLANLOOP_FIRST_PARTY_HUMAN_AUTH_ENABLED === "true" || env.PLANLOOP_FIRST_USER_CLAIM_ENABLED === "true") {
+    throw new Error("legacy first-party human login and first-user claim configuration are retired");
+  }
+  return "NATIVE_ONLY";
 }
 
 function loadNativeHumanAuthConfig(
@@ -431,7 +380,6 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): CloudRu
   const subjectHashSecret = env.SUBJECT_HASH_SECRET_V1 ?? null;
   const subjectHashPreviousSecret = env.SUBJECT_HASH_SECRET_PREVIOUS_V1 ?? null;
   const subjectHashRuntimeEnabled = env.PLANLOOP_SUBJECT_HASH_RUNTIME_ENABLED === "true";
-  const internalBetaRecoveryHeaderFile = env.PLANLOOP_INTERNAL_BETA_RECOVERY_HEADER_FILE?.trim() || null;
 
   if (nodeEnv !== "test" && !databaseUrl) {
     throw new Error("DATABASE_URL is required outside test");
@@ -454,31 +402,17 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): CloudRu
   if (subjectHashRuntimeEnabled && !subjectHashPreviousSecret) {
     throw new Error("PLANLOOP_SUBJECT_HASH_RUNTIME_ENABLED requires SUBJECT_HASH_SECRET_PREVIOUS_V1");
   }
-  if (nodeEnv === "production" && internalBetaRecoveryHeaderFile) {
-    throw new Error("internal beta recovery header is forbidden in production");
+  if (env.PLANLOOP_INTERNAL_BETA_RECOVERY_HEADER_FILE) {
+    throw new Error("internal beta membership recovery is retired");
   }
 
   const platformBootstrap = loadPlatformBootstrapConfig(env);
   const providerBindingReconciliation = loadProviderBindingReconciliationConfig(env);
-  const firstPartyHumanAuth = loadFirstPartyHumanAuthConfig(env, providerBindingReconciliation);
-  if (platformBootstrap?.firstUser) {
-    if (!providerBindingReconciliation) {
-      throw new Error("PLANLOOP_FIRST_USER_BOOTSTRAP_ENABLED requires the existing provider reconciliation configuration");
-    }
-    if (!firstPartyHumanAuth) {
-      throw new Error("PLANLOOP_FIRST_USER_BOOTSTRAP_ENABLED requires PLANLOOP_FIRST_PARTY_HUMAN_AUTH_ENABLED=true");
-    }
-    if (platformBootstrap.firstUser.organizationId !== providerBindingReconciliation.organizationId) {
-      throw new Error("PLANLOOP_FIRST_USER_BOOTSTRAP_ORGANIZATION_ID must match the provider reconciliation organization");
-    }
-    if (platformBootstrap.firstUser.organizationSlug !== providerBindingReconciliation.organizationSlug) {
-      throw new Error("PLANLOOP_FIRST_USER_BOOTSTRAP_ORGANIZATION_SLUG must match the provider reconciliation organization");
-    }
-    if (platformBootstrap.firstUser.claim && platformBootstrap.firstUser.claim.organizationId !== platformBootstrap.firstUser.organizationId) {
-      throw new Error("PLANLOOP_FIRST_USER_CLAIM_ORGANIZATION_ID must match the first-user bootstrap organization");
-    }
-  }
+  const humanAuthMode = loadHumanAuthMode(env);
   const nativeHumanAuth = loadNativeHumanAuthConfig(env, subjectHashSecret);
+  if (platformBootstrap?.firstUser && nativeHumanAuth && platformBootstrap.firstUser.organizationId !== nativeHumanAuth.config.organizationId) {
+    throw new Error("PLANLOOP_FIRST_USER_BOOTSTRAP_ORGANIZATION_ID must match the native human auth organization");
+  }
   const passwordAuth = loadPasswordAuthConfig(env);
   return {
     nodeEnv,
@@ -486,7 +420,6 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): CloudRu
     subjectHashSecret,
     subjectHashPreviousSecret,
     subjectHashRuntimeEnabled,
-    internalBetaRecoveryHeaderFile,
     jwksCacheTtlSeconds: boundedInteger(env.JWKS_CACHE_TTL_SECONDS, DEFAULT_JWKS_CACHE_TTL_SECONDS, "JWKS_CACHE_TTL_SECONDS"),
     jwksTimeoutMs: boundedInteger(env.JWKS_TIMEOUT_MS, DEFAULT_JWKS_TIMEOUT_MS, "JWKS_TIMEOUT_MS"),
     jwksMaxResponseBytes: boundedInteger(env.JWKS_MAX_RESPONSE_BYTES, DEFAULT_JWKS_MAX_RESPONSE_BYTES, "JWKS_MAX_RESPONSE_BYTES"),
@@ -494,11 +427,10 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): CloudRu
     ownerSubjectReadback: loadOwnerSubjectReadbackConfig(env),
     platformBootstrap,
     providerBindingReconciliation,
-    firstPartyHumanAuth,
     nativeHumanAuth: nativeHumanAuth?.config ?? null,
     passwordAuth,
     nativeHumanAuthDelivery: nativeHumanAuth?.delivery ?? null,
-    humanAuthMode: loadHumanAuthMode(env, nodeEnv),
+    humanAuthMode,
     bootstrapOauth: loadBootstrapOauthConfig(env, platformBootstrap),
     managedTransportBootstrap: loadManagedTransportBootstrapConfig(env),
   };

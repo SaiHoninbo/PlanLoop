@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { CANONICAL_NATIVE_ACCOUNT_EMAIL } from "../src/nativeAccountActivationService.js";
+import { CANONICAL_NATIVE_ACCOUNT_EMAIL } from "../src/nativeIdentityConstants.js";
 import { PrismaNativeIdentityStateReader } from "../src/nativeIdentityStateService.js";
 
 const organizationId = "00000000-0000-4000-8000-000000000601";
