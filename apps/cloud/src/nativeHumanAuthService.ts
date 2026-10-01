@@ -315,7 +315,7 @@ function isUuid(value: unknown): value is string {
 function nativeSubject(userId: string): string {
   return `planloop-native-user:${userId}`;
 }
-function assertEnabled(runtime: NativeHumanAuthRuntime): void {
+function assertEnabled(runtime: { config: Pick<NativeHumanAuthConfig, "enabled"> }): void {
   if (!runtime.config.enabled) throw new CloudDomainError("HUMAN_AUTH_DISABLED", "native human authentication is disabled", 404);
 }
 function boundedPositive(value: number | undefined, fallback: number, name: string, maximum: number): number {
@@ -709,11 +709,19 @@ export async function changeNativeHumanPassword(runtime: NativeHumanAuthRuntime,
   await changePlanLoopPassword(runtime.passwordCredentialLifecycle, request);
   return { status: "PASSWORD_CHANGED" };
 }
-/** Bounded operator/admin wiring seam; never a public signup API. */
-export async function provisionNativeHumanPassword(runtime: NativeHumanAuthRuntime, request: NativeHumanPasswordProvisionRequest): Promise<{ status: "PASSWORD_PROVISIONED" }> {
+/** Provisioning uses only the existing password lifecycle, not OAuth or email delivery. */
+export interface NativeHumanPasswordProvisionRuntime {
+  config: Pick<NativeHumanAuthConfig, "enabled">;
+  passwordCredentialLifecycle?: PasswordCredentialLifecycleRuntime;
+}
+
+/** Bounded operator/admin wiring seam; caller must establish authority. Never a public signup API. */
+export async function provisionNativeHumanPassword(runtime: NativeHumanPasswordProvisionRuntime, request: NativeHumanPasswordProvisionRequest): Promise<{ status: "PASSWORD_PROVISIONED" }> {
   assertEnabled(runtime);
-  assertConfigured(runtime);
   if (!runtime.passwordCredentialLifecycle) throw new CloudDomainError("PASSWORD_AUTH_DISABLED", "password lifecycle is not configured", 404);
+  if (!runtime.passwordCredentialLifecycle.config.enabled || typeof runtime.passwordCredentialLifecycle.store?.createOrReplace !== "function") {
+    throw new CloudDomainError("PASSWORD_AUTH_PERSISTENCE_UNAVAILABLE", "password lifecycle is not configured with a credential store", 503);
+  }
   await createOrReplacePlanLoopPasswordCredential(runtime.passwordCredentialLifecycle, request);
   return { status: "PASSWORD_PROVISIONED" };
 }

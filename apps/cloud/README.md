@@ -83,3 +83,59 @@ S2A does not implement the Desktop broker, orchestrator identity verifier,
 workspace construction, Codex launch, or write sandbox. The migration is
 validated locally only and is not applied to production by this repository
 change.
+
+## Native owner first-password command
+
+`nativeOwnerPasswordBootstrapCommand` is a one-time trusted server command for
+the already-reconciled canonical `it@foodiebro.tech` owner. It has no public
+HTTP provisioning route and does not need email delivery, Cloudflare Access,
+or an external identity provider. It reuses `provisionNativeHumanPassword`,
+the existing scrypt lifecycle, and `PrismaPasswordCredentialStore` with an
+insert-only policy inside a serializable transaction.
+
+The separately authorized operator execution context must supply:
+
+- `PLANLOOP_NATIVE_OWNER_PASSWORD_BOOTSTRAP_ENABLED=true`
+- `PLANLOOP_NATIVE_OWNER_PASSWORD_BOOTSTRAP_OPERATION_ID` (one operation UUID)
+- `PLANLOOP_NATIVE_OWNER_PASSWORD_BOOTSTRAP_ORGANIZATION_ID` (the exact organization UUID)
+- `PLANLOOP_NATIVE_OWNER_PASSWORD_BOOTSTRAP_OPERATOR_KEY_SHA256` (the dedicated key digest)
+- `PLANLOOP_NATIVE_OWNER_PASSWORD_BOOTSTRAP_OPERATOR_KEY` (the matching raw key, ephemeral only)
+- the existing `DATABASE_URL` through server secret custody
+
+After the normal Cloud build, run in a human-controlled terminal on the
+trusted server:
+
+```sh
+node apps/cloud/dist/nativeOwnerPasswordBootstrapCommand.js bootstrap
+```
+
+The command validates the dedicated operator factor, checks the unique active
+organization/workspace/owner, canonical email, `planloop` alias and repository
+assignment, and refuses any existing password credential, prior bootstrap
+audit or conflicting identity/challenge. It then displays only the verified
+target IDs and asks the human to type and confirm their final password with
+terminal echo disabled. Input must be a TTY; passwords in arguments, redirected
+stdin, environment variables, URLs, agent tool input, or chat are unsupported.
+There is no temporary password or first-login password-change requirement.
+
+The target is checked again inside the writer transaction after human input.
+Only one `PasswordCredential` and one `NATIVE_OWNER_PASSWORD_BOOTSTRAP`
+`AuditEvent` can be created. A second run is safely rejected without soliciting
+another password; a concurrent credential insert is never replaced. Audit
+failure or a target/readback conflict rolls back the transaction. Cancellation,
+EOF, signals and input errors restore the terminal; they do not start a write.
+
+Command JSON is allowlisted to IDs, credential existence, active/lockout state,
+password-change timestamp and audit reference. Post-write readback selects no
+hash or salt. Input buffers are zeroed, and reachable plaintext references are
+released after hashing; JavaScript does not guarantee physical erasure of
+immutable strings. The raw operator key is removed from process environment.
+After execution the operator must disable/remove the temporary bootstrap
+configuration and discard the one-time key. No automatic retry or credential
+replacement is provided.
+
+`GET /v1/account` validates a native bearer and rechecks the active User and
+Membership before returning their non-secret IDs and email with `no-store`.
+The existing admin readbacks then project that same owner's workspace,
+membership and repository authority. Normal login and password recovery keep
+their existing native authentication contracts.

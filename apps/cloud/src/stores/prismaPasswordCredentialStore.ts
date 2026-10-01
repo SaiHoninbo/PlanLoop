@@ -27,9 +27,11 @@ function toRecord(row: any): PasswordCredentialRecord {
 /** Production adapter; lockout updates are serialized by the database. */
 export class PrismaPasswordCredentialStore implements PasswordCredentialLifecycleStore {
   private readonly prisma: PrismaDb;
+  private readonly createOnly: boolean;
 
-  constructor(prisma: PrismaClient) {
+  constructor(prisma: PrismaClient | Prisma.TransactionClient, options: { createOnly?: boolean } = {}) {
     this.prisma = prisma as PrismaDb;
+    this.createOnly = options.createOnly === true;
   }
 
   async findByUserId(userId: string): Promise<PasswordCredentialRecord | null> {
@@ -76,6 +78,12 @@ export class PrismaPasswordCredentialStore implements PasswordCredentialLifecycl
 
   async createOrReplace(input: Parameters<PasswordCredentialLifecycleStore["createOrReplace"]>[0]): Promise<PasswordCredentialRecord> {
     try {
+      // A first-password command must never turn a concurrent insert into a replacement.
+      if (this.createOnly) {
+        return toRecord(await this.prisma.passwordCredential.create({
+          data: { userId: input.userId, passwordHash: input.passwordHash, mustChangePassword: false, active: true, failedAttempts: 0, lockedUntil: null, passwordChangedAt: new Date(input.now) },
+        }));
+      }
       const row = await this.prisma.passwordCredential.upsert({
         where: { userId: input.userId },
         create: {
@@ -96,6 +104,7 @@ export class PrismaPasswordCredentialStore implements PasswordCredentialLifecycl
       return toRecord(row);
     } catch (error) {
       if (knownCode(error) === "P2021" || knownCode(error) === "P2022") throw unavailable();
+      if (this.createOnly && knownCode(error) === "P2002") throw new CloudDomainError("PASSWORD_CREDENTIAL_ALREADY_EXISTS", "an existing password credential cannot be replaced by initial provisioning", 409);
       throw error;
     }
   }

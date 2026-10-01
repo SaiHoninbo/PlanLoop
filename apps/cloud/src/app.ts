@@ -758,6 +758,19 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
     return reply.send(page.html);
   });
 
+  app.get("/v1/account", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.nativeHumanAuth) throw new CloudDomainError("HUMAN_AUTH_DISABLED", "native human authentication is not configured", 404);
+      const identity = await validateNativePlanLoopHumanBearer(bearer(request), dependencies.nativeHumanAuth);
+      const principal = await resolveNativeHumanPrincipalFromValidatedBearer(dependencies.nativeHumanAuth, identity);
+      return reply.send({ account: { userId: principal.userId, membershipId: principal.membershipId, organizationId: principal.organizationId, email: principal.emailNormalized } });
+    } catch (error) {
+      const domain = asCloudError(error, "ACCOUNT_READ_REJECTED", 401);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
   app.get("/v1/admin/workspaces", async (request, reply) => {
     reply.header("cache-control", "no-store");
     try {
