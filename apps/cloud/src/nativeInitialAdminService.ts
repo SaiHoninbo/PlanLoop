@@ -4,6 +4,7 @@ import { normalizeRepositoryRemoteIdentity } from "@planloop/shared-contracts";
 import { CloudDomainError } from "./errors.js";
 import { deriveSubjectHash } from "./subjectIdentity.js";
 import { normalizeCanonicalHumanEmail } from "./nativeHumanAuthService.js";
+import { CANONICAL_NATIVE_REPOSITORY_ALIAS } from "./nativeIdentityConstants.js";
 import {
   PLATFORM_BOOTSTRAP_KEY,
   validatePlatformBootstrapOperatorKey,
@@ -234,7 +235,7 @@ export async function provisionNativeInitialAdmin(
       } });
       await tx.repositoryAlias.create({ data: {
         id: ids.repositoryAliasId, organizationId: target.organizationId, workspaceId: ids.workspaceId,
-        repositoryId: ids.repositoryId, kind: "CANONICAL", alias: "planloop", normalizedAlias: "planloop",
+        repositoryId: ids.repositoryId, kind: "CANONICAL", alias: CANONICAL_NATIVE_REPOSITORY_ALIAS, normalizedAlias: CANONICAL_NATIVE_REPOSITORY_ALIAS,
       } });
       await tx.membershipRepositoryAssignment.create({ data: {
         id: ids.assignmentId, organizationId: target.organizationId, workspaceId: ids.workspaceId,

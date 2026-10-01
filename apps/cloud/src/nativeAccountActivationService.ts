@@ -5,9 +5,10 @@ import {
   type ProviderBindingReconciliationConfig,
   type ProviderBindingReconciliationOperatorIdentity,
 } from "./providerBindingReconciliationService.js";
+import { CANONICAL_NATIVE_ACCOUNT_EMAIL, CANONICAL_NATIVE_ACCOUNT_ORGANIZATION_SLUG } from "./nativeIdentityConstants.js";
 
-export const CANONICAL_NATIVE_ACCOUNT_EMAIL = "it@foodiebro.tech" as const;
-export const CANONICAL_NATIVE_ACCOUNT_ORGANIZATION_SLUG = "foodiebro" as const;
+export { CANONICAL_NATIVE_ACCOUNT_EMAIL, CANONICAL_NATIVE_ACCOUNT_ORGANIZATION_SLUG } from "./nativeIdentityConstants.js";
+
 export const NATIVE_ACCOUNT_ACTIVATION_ACTION = "HUMAN_AUTH_NATIVE_IDENTITY_BOUND" as const;
 export const NATIVE_ACCOUNT_ACTIVATION_RESOURCE_TYPE = "NATIVE_ACCOUNT_ACTIVATION" as const;
 

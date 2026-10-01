@@ -15,6 +15,7 @@
     "build": "tsc -p tsconfig.build.json",
     "start": "node dist/server.js",
     "operator:fixture": "tsx src/operatorDisposableFixtureCli.ts",
+    "operator:native-owner-authority-reconcile": "node dist/nativeOwnerAuthorityReconciliationCommand.js reconcile",
     "prisma:generate": "prisma generate",
     "prisma:validate": "prisma validate",
     "prisma:migrate:status": "prisma migrate status",
