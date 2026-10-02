@@ -51,12 +51,19 @@ struct LifecycleTraceFileChannelTests {
     }
 
     @Test
-    func persistsOnlyBoundedFreshSessionStagesAndStageOnlyRecords() throws {
+    func persistsOnlyBoundedOAuthAndFreshSessionStagesAndStageOnlyRecords() throws {
         let directory = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
 
         let channel = try LifecycleTraceFileChannel(directoryURL: directory)
         let allowedStages = [
+            "oauth.authenticationSession.created",
+            "oauth.authenticationSession.start.called",
+            "oauth.authenticationSession.start.returned_true",
+            "oauth.authenticationSession.start.returned_false",
+            "oauth.callback.received",
+            "oauth.callback.failed",
+            "oauth.session.cancelled",
             "freshSessionWorkContext.request.started",
             "freshSessionWorkContext.response.received",
             "freshSessionWorkContext.decode.failed",
