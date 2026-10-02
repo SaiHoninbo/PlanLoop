@@ -171,6 +171,7 @@ protocol DesktopRepoDiscoveryCloudAPI: Sendable {
 /// It stays separate from readonly discovery so ordinary login can never gain
 /// declaration authority merely by implementing the baseline Cloud API.
 protocol DesktopRepositoryDeclarationCloudAPI: Sendable {
+    func fetchProductionRuntimeBuildIdentity(accessToken: String) async throws -> CloudRuntimeBuildIdentityReadback
     func declareRepository(
         accessToken: String,
         organizationId: String,
@@ -336,6 +337,7 @@ enum DesktopIdentityLifecycleError: LocalizedError, Equatable {
     case deviceNotActive
     case desktopConcurrencyLimitReached
     case desktopLeaseUnavailable
+    case productionRuntimeIdentityUnverified
     case localRepositoryDeclarationRebindRequired
     case repositoryDeclarationUnavailable
     case repositoryDeclarationIdentityMismatch
@@ -361,6 +363,7 @@ enum DesktopIdentityLifecycleError: LocalizedError, Equatable {
         case .deviceNotActive: return "Cloud 尚未將 Desktop device 狀態設為 ACTIVE"
         case .desktopConcurrencyLimitReached: return "此帳號目前已達 Desktop 同時使用上限"
         case .desktopLeaseUnavailable: return "Desktop lease authority 尚未可用，為安全起見不啟動 runtime"
+        case .productionRuntimeIdentityUnverified: return "無法確認 Cloud production build identity；未執行 Repository rebind"
         case .localRepositoryDeclarationRebindRequired: return "本機 Repo 與既有 Cloud declaration 不一致；需由獨立授權的 declaration／rebind operation 處理"
         case .repositoryDeclarationUnavailable: return "Cloud client 未提供明確的 repository declaration／rebind operation"
         case .repositoryDeclarationIdentityMismatch: return "既有 planloop declaration 的 remote 或 default branch 與本機不符；為避免重新指派錯誤 Repository，未執行 rebind"
@@ -2152,6 +2155,33 @@ final class DesktopIdentityLifecycleService: ObservableObject {
             throw DesktopIdentityLifecycleError.responseBindingMismatch
         }
 
+        let declarationCloud: (any DesktopRepositoryDeclarationCloudAPI)?
+        switch operation {
+        case .establishExistingAuthority:
+            declarationCloud = nil
+        case .declareOrRebindConfiguredRepositories:
+            guard let mutationCloud = cloud as? any DesktopRepositoryDeclarationCloudAPI else {
+                throw DesktopIdentityLifecycleError.repositoryDeclarationUnavailable
+            }
+            do {
+                let identity = try await mutationCloud.fetchProductionRuntimeBuildIdentity(accessToken: accessToken)
+                guard identity.service == "planloop-cloud",
+                      identity.commitSha == "89fe69ca5db0fb6d03cebfbe1546f51ca9cbb4b0",
+                      identity.branch == "main",
+                      identity.buildIdentityStatus == "PROVEN" else {
+                    throw DesktopIdentityLifecycleError.productionRuntimeIdentityUnverified
+                }
+                trace("repositoryAuthority.productionIdentity.proven", detail: "branch=main; commitMatch=true")
+            } catch {
+                trace(
+                    "repositoryAuthority.productionIdentity.unverified",
+                    detail: "errorType=\(String(reflecting: type(of: error)))",
+                )
+                throw DesktopIdentityLifecycleError.productionRuntimeIdentityUnverified
+            }
+            declarationCloud = mutationCloud
+        }
+
         var discovery = try DesktopRepositoryDiscoveryValidator.validate(
             try await repoCloud.discoverDeclaredRepositories(
                 accessToken: accessToken,
@@ -2221,7 +2251,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
                   lease.accessToken == accessToken else {
                 throw DesktopIdentityLifecycleError.desktopLeaseUnavailable
             }
-            guard let declarationCloud = cloud as? any DesktopRepositoryDeclarationCloudAPI else {
+            guard let declarationCloud else {
                 throw DesktopIdentityLifecycleError.repositoryDeclarationUnavailable
             }
             let declaration: DeviceRepositoryDeclarationResponse

@@ -629,6 +629,52 @@ struct DeviceRepositoryDeclarationResponse: Decodable {
     let registryRevision: Int
 }
 
+struct CloudRuntimeBuildIdentityReadback: Decodable, Equatable, Sendable {
+    let service: String
+    let commitSha: String
+    let branch: String
+    let buildIdentityStatus: String
+
+    private enum CodingKeys: String, CodingKey, CaseIterable {
+        case service
+        case commitSha
+        case branch
+        case buildIdentityStatus
+    }
+
+    init(service: String, commitSha: String, branch: String, buildIdentityStatus: String) {
+        self.service = service
+        self.commitSha = commitSha
+        self.branch = branch
+        self.buildIdentityStatus = buildIdentityStatus
+    }
+
+    init(from decoder: Decoder) throws {
+        try rejectUnknownCloudResponseKeys(decoder, allowed: Set(CodingKeys.allCases.map(\.rawValue)))
+        let value = try decoder.container(keyedBy: CodingKeys.self)
+        service = try value.decode(String.self, forKey: .service)
+        commitSha = try value.decode(String.self, forKey: .commitSha)
+        branch = try value.decode(String.self, forKey: .branch)
+        buildIdentityStatus = try value.decode(String.self, forKey: .buildIdentityStatus)
+
+        let shaBytes = Array(commitSha.utf8)
+        let branchBytes = Array(branch.utf8)
+        guard service == "planloop-cloud",
+              shaBytes.count == 40,
+              shaBytes.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+              !branchBytes.isEmpty,
+              branchBytes.count <= 255,
+              branch == branch.trimmingCharacters(in: .whitespacesAndNewlines),
+              !branch.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }),
+              buildIdentityStatus == "PROVEN" else {
+            throw DecodingError.dataCorrupted(.init(
+                codingPath: decoder.codingPath,
+                debugDescription: "invalid Cloud runtime build identity",
+            ))
+        }
+    }
+}
+
 fileprivate struct DiscoveryDynamicCodingKey: CodingKey {
     let stringValue: String
     let intValue: Int? = nil
@@ -640,6 +686,23 @@ func rejectUnknownDiscoveryKeys(_ decoder: Decoder, allowed: Set<String>) throws
     let container = try decoder.container(keyedBy: DiscoveryDynamicCodingKey.self)
     guard container.allKeys.allSatisfy({ allowed.contains($0.stringValue) }) else {
         throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "unknown repository discovery field"))
+    }
+}
+
+private struct CloudResponseDynamicCodingKey: CodingKey {
+    let stringValue: String
+    let intValue: Int? = nil
+    init?(stringValue: String) { self.stringValue = stringValue }
+    init?(intValue: Int) { return nil }
+}
+
+private func rejectUnknownCloudResponseKeys(_ decoder: Decoder, allowed: Set<String>) throws {
+    let container = try decoder.container(keyedBy: CloudResponseDynamicCodingKey.self)
+    guard container.allKeys.allSatisfy({ allowed.contains($0.stringValue) }) else {
+        throw DecodingError.dataCorrupted(.init(
+            codingPath: decoder.codingPath,
+            debugDescription: "unknown Cloud response field",
+        ))
     }
 }
 
@@ -938,6 +1001,7 @@ private enum CloudRequestOperation {
     case managedTransportBootstrap
     case desktopLeaseAcquire
     case desktopLeaseRelease
+    case runtimeBuildIdentityReadback
     case repositoryDeclaration
     case repositoryDiscovery
     case repositoryBinding
@@ -968,6 +1032,7 @@ private enum CloudRequestOperation {
         case .managedTransportBootstrap: return "managedTransportBootstrap"
         case .desktopLeaseAcquire: return "desktopLeaseAcquire"
         case .desktopLeaseRelease: return "desktopLeaseRelease"
+        case .runtimeBuildIdentityReadback: return "runtimeBuildIdentityReadback"
         case .repositoryDeclaration: return "repositoryDeclaration"
         case .repositoryDiscovery: return "repositoryDiscovery"
         case .repositoryBinding: return "repositoryBinding"
@@ -999,6 +1064,7 @@ private enum CloudRequestOperation {
         case .managedTransportBootstrap: return "/v1/devices/:deviceId/managed-transport/bootstrap"
         case .desktopLeaseAcquire: return "/v1/devices/:deviceId/desktop-lease"
         case .desktopLeaseRelease: return "/v1/devices/:deviceId/desktop-lease"
+        case .runtimeBuildIdentityReadback: return "/v1/admin/runtime/readback"
         case .repositoryDeclaration: return "/v1/repositories/declarations"
         case .repositoryDiscovery: return "/v1/repositories/discovery"
         case .repositoryBinding: return "/v1/repositories/bind"
@@ -2159,6 +2225,12 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
             membershipId: membershipId,
         ))
         let _: DesktopLeaseReleaseResponse = try await execute(request, operation: .desktopLeaseRelease)
+    }
+
+    func fetchProductionRuntimeBuildIdentity(accessToken: String) async throws -> CloudRuntimeBuildIdentityReadback {
+        var request = bearerRequest(path: "v1/admin/runtime/readback", accessToken: accessToken)
+        request.httpMethod = "GET"
+        return try await execute(request, operation: .runtimeBuildIdentityReadback)
     }
 
     func declareRepository(

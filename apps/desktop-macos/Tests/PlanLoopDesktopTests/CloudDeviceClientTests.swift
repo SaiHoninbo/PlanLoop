@@ -1693,6 +1693,96 @@ struct CloudDeviceClientTests {
     }
 
     @Test
+    func productionRuntimeBuildIdentityReadbackUsesExactBearerAndRoute() async throws {
+        let payload = try JSONSerialization.data(withJSONObject: [
+            "service": "planloop-cloud",
+            "commitSha": "89fe69ca5db0fb6d03cebfbe1546f51ca9cbb4b0",
+            "branch": "main",
+            "buildIdentityStatus": "PROVEN",
+        ], options: [.sortedKeys])
+        ProductionRuntimeBuildIdentityURLProtocol.reset(statusCode: 200, payload: payload)
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [ProductionRuntimeBuildIdentityURLProtocol.self]
+        let client = CloudDeviceClient(
+            baseURL: URL(string: "https://cloud.example")!,
+            session: URLSession(configuration: configuration),
+            identity: AsyncCloudIdentity(),
+        )
+
+        let readback = try await client.fetchProductionRuntimeBuildIdentity(accessToken: "access-token")
+
+        #expect(readback.service == "planloop-cloud")
+        #expect(readback.commitSha == "89fe69ca5db0fb6d03cebfbe1546f51ca9cbb4b0")
+        #expect(readback.branch == "main")
+        #expect(readback.buildIdentityStatus == "PROVEN")
+        let request = ProductionRuntimeBuildIdentityURLProtocol.lastRequest
+        #expect(ProductionRuntimeBuildIdentityURLProtocol.requestCount == 1)
+        #expect(request?.httpMethod == "GET")
+        #expect(request?.url?.path == "/v1/admin/runtime/readback")
+        #expect(request?.value(forHTTPHeaderField: "Authorization") == "Bearer access-token")
+        #expect(request?.httpBody == nil)
+    }
+
+    @Test
+    func productionRuntimeBuildIdentityReadbackRejectsMalformedAndUnprovenPayloads() async throws {
+        let validSHA = "89fe69ca5db0fb6d03cebfbe1546f51ca9cbb4b0"
+        let invalidPayloads: [[String: Any]] = [
+            ["service": "planloop-cloud", "commitSha": "not-a-sha", "branch": "main", "buildIdentityStatus": "PROVEN"],
+            ["service": "unexpected-cloud", "commitSha": validSHA, "branch": "main", "buildIdentityStatus": "PROVEN"],
+            ["service": "planloop-cloud", "commitSha": validSHA, "branch": "main", "buildIdentityStatus": "UNPROVEN"],
+            ["service": "planloop-cloud", "commitSha": validSHA, "branch": "main", "buildIdentityStatus": "PROVEN", "extra": true],
+            ["service": "planloop-cloud", "commitSha": validSHA, "branch": "", "buildIdentityStatus": "PROVEN"],
+            ["service": "planloop-cloud", "commitSha": validSHA, "branch": String(repeating: "b", count: 256), "buildIdentityStatus": "PROVEN"],
+            ["service": "planloop-cloud", "commitSha": validSHA, "branch": "main"],
+        ]
+        for payloadObject in invalidPayloads {
+            let payload = try JSONSerialization.data(withJSONObject: payloadObject, options: [.sortedKeys])
+            ProductionRuntimeBuildIdentityURLProtocol.reset(statusCode: 200, payload: payload)
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [ProductionRuntimeBuildIdentityURLProtocol.self]
+            let client = CloudDeviceClient(
+                baseURL: URL(string: "https://cloud.example")!,
+                session: URLSession(configuration: configuration),
+                identity: AsyncCloudIdentity(),
+            )
+
+            do {
+                _ = try await client.fetchProductionRuntimeBuildIdentity(accessToken: "access-token")
+                Issue.record("invalid production runtime identity unexpectedly succeeded")
+            } catch let error as CloudDeviceClientError {
+                guard case .invalidResponse = error else {
+                    Issue.record("unexpected Cloud runtime identity error: \(error.localizedDescription)")
+                    continue
+                }
+            }
+            #expect(ProductionRuntimeBuildIdentityURLProtocol.requestCount == 1)
+        }
+    }
+
+    @Test
+    func productionRuntimeBuildIdentityReadbackRejectsUnauthorizedWithoutRetry() async throws {
+        ProductionRuntimeBuildIdentityURLProtocol.reset(
+            statusCode: 401,
+            payload: Data("{\"error\":\"MISSING_BEARER_TOKEN\"}".utf8),
+        )
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [ProductionRuntimeBuildIdentityURLProtocol.self]
+        let client = CloudDeviceClient(
+            baseURL: URL(string: "https://cloud.example")!,
+            session: URLSession(configuration: configuration),
+            identity: AsyncCloudIdentity(),
+        )
+
+        do {
+            _ = try await client.fetchProductionRuntimeBuildIdentity(accessToken: "access-token")
+            Issue.record("unauthorized runtime readback unexpectedly succeeded")
+        } catch let error as CloudDeviceClientError {
+            #expect(error.statusCode == 401)
+        }
+        #expect(ProductionRuntimeBuildIdentityURLProtocol.requestCount == 1)
+    }
+
+    @Test
     func repositoryDiscoveryUsesExactBearerAndDeviceScopedQuery() async throws {
         RepositoryDiscoveryURLProtocol.reset(statusCode: 200)
         let configuration = URLSessionConfiguration.ephemeral
@@ -2085,6 +2175,53 @@ private final class EngineeringWorkStatusURLProtocol: URLProtocol {
         ]
         return try? JSONSerialization.data(withJSONObject: body)
     }
+}
+
+private final class ProductionRuntimeBuildIdentityURLProtocol: URLProtocol {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var storedStatusCode = 200
+    nonisolated(unsafe) private static var storedPayload = Data("{}".utf8)
+    nonisolated(unsafe) private static var storedRequestCount = 0
+    nonisolated(unsafe) private static var storedLastRequest: URLRequest?
+
+    static var requestCount: Int { lock.lock(); defer { lock.unlock() }; return storedRequestCount }
+    static var lastRequest: URLRequest? { lock.lock(); defer { lock.unlock() }; return storedLastRequest }
+
+    static func reset(statusCode: Int, payload: Data) {
+        lock.lock()
+        storedStatusCode = statusCode
+        storedPayload = payload
+        storedRequestCount = 0
+        storedLastRequest = nil
+        lock.unlock()
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        Self.lock.lock()
+        Self.storedRequestCount += 1
+        Self.storedLastRequest = request
+        let statusCode = Self.storedStatusCode
+        let payload = Self.storedPayload
+        Self.lock.unlock()
+        guard let url = request.url,
+              let response = HTTPURLResponse(
+                url: url,
+                statusCode: statusCode,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "application/json"],
+              ) else {
+            client?.urlProtocol(self, didFailWithError: CloudDeviceClientError.invalidResponse)
+            return
+        }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: payload)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }
 
 private final class RepositoryDiscoveryURLProtocol: URLProtocol {

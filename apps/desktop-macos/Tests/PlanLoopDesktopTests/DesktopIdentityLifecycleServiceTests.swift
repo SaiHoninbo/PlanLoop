@@ -1317,6 +1317,7 @@ struct DesktopIdentityLifecycleServiceTests {
 
         #expect(cloud.discoveryCount == 1)
         #expect(cloud.declarationCalls.isEmpty)
+        #expect(cloud.productionRuntimeBuildIdentityRequestCount == 0)
         #expect(cloud.bindingCount == 0)
         #expect(cloud.endpointRegistrationCount == 1)
         #expect(managedStore.materializationCount == 1)
@@ -1437,6 +1438,8 @@ struct DesktopIdentityLifecycleServiceTests {
         #expect(cloud.declarationCalls[0].canonicalRepoPathHash == repositoryPathHash(root))
         #expect(cloud.declarationCalls[0].expectedRegistryRevision == 7)
         #expect(cloud.declarationCalls[0].expectedLocationRevision == 4)
+        #expect(cloud.productionRuntimeBuildIdentityRequestCount == 1)
+        #expect(cloud.productionRuntimeBuildIdentityAccessToken == "access-token")
         #expect(cloud.discoveryCount == 2)
         #expect(cloud.declarationCallCountAtSessionCreation == 1)
         #expect(service.currentAuthority?.repositoryBindings.first?.locationRevision == 5)
@@ -1480,6 +1483,101 @@ struct DesktopIdentityLifecycleServiceTests {
         #expect(cloud.createdSessionCount == 0)
         try await waitUntil { cloud.leaseReleaseCount == 1 }
         #expect(cloud.leaseReleaseCount == 1)
+        service.stop()
+    }
+
+    @Test
+    func explicitRepositoryRebindRejectsUnapprovedProductionBuildIdentity() async throws {
+        let invalidIdentities = [
+            CloudRuntimeBuildIdentityReadback(
+                service: "planloop-cloud",
+                commitSha: String(repeating: "0", count: 40),
+                branch: "main",
+                buildIdentityStatus: "PROVEN",
+            ),
+            CloudRuntimeBuildIdentityReadback(
+                service: "planloop-cloud",
+                commitSha: "89fe69ca5db0fb6d03cebfbe1546f51ca9cbb4b0",
+                branch: "release",
+                buildIdentityStatus: "PROVEN",
+            ),
+            CloudRuntimeBuildIdentityReadback(
+                service: "planloop-cloud",
+                commitSha: "89fe69ca5db0fb6d03cebfbe1546f51ca9cbb4b0",
+                branch: "main",
+                buildIdentityStatus: "UNPROVEN",
+            ),
+            CloudRuntimeBuildIdentityReadback(
+                service: "unexpected-cloud",
+                commitSha: "89fe69ca5db0fb6d03cebfbe1546f51ca9cbb4b0",
+                branch: "main",
+                buildIdentityStatus: "PROVEN",
+            ),
+        ]
+
+        for identityReadback in invalidIdentities {
+            let root = try temporaryRepositoryDirectory()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let cloud = MockLifecycleCloud()
+            cloud.productionRuntimeBuildIdentity = identityReadback
+            let service = DesktopIdentityLifecycleService(
+                identity: FixedLifecycleIdentity(),
+                tokenStore: MemoryOAuthTokenStore(),
+                cloudFactory: { _, _ in cloud },
+                oauthFactory: { _ in MockLifecycleOAuth() },
+                managedRuntimeStore: MockManagedRuntimeStore(),
+            )
+            service.start(
+                configuration: Self.configuration(roots: [RepoRoot(
+                    alias: "planloop",
+                    path: root.path,
+                    normalizedRemoteIdentity: "https://github.com/example/planloop",
+                    defaultBranch: "main",
+                )]),
+                repositoryOperation: .declareOrRebindConfiguredRepositories,
+            )
+
+            try await waitUntil { service.snapshot.state == .failed }
+            #expect(cloud.productionRuntimeBuildIdentityRequestCount == 1)
+            #expect(cloud.discoveryCount == 0)
+            #expect(cloud.declarationCalls.isEmpty)
+            #expect(cloud.createdSessionCount == 0)
+            #expect(service.snapshot.message.contains("build identity"))
+            try await waitUntil { cloud.leaseReleaseCount == 1 }
+            service.stop()
+        }
+    }
+
+    @Test
+    func explicitRepositoryRebindFailsClosedWhenProductionBuildIdentityReadbackFails() async throws {
+        let root = try temporaryRepositoryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cloud = MockLifecycleCloud()
+        cloud.productionRuntimeBuildIdentityError = CloudDeviceClientError.invalidResponse
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: MemoryOAuthTokenStore(),
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+            managedRuntimeStore: MockManagedRuntimeStore(),
+        )
+
+        service.start(
+            configuration: Self.configuration(roots: [RepoRoot(
+                alias: "planloop",
+                path: root.path,
+                normalizedRemoteIdentity: "https://github.com/example/planloop",
+                defaultBranch: "main",
+            )]),
+            repositoryOperation: .declareOrRebindConfiguredRepositories,
+        )
+
+        try await waitUntil { service.snapshot.state == .failed }
+        #expect(cloud.productionRuntimeBuildIdentityRequestCount == 1)
+        #expect(cloud.discoveryCount == 0)
+        #expect(cloud.declarationCalls.isEmpty)
+        #expect(cloud.createdSessionCount == 0)
+        try await waitUntil { cloud.leaseReleaseCount == 1 }
         service.stop()
     }
 
@@ -2627,6 +2725,15 @@ private final class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseClo
     var leaseReleaseCount = 0
     var leaseReleaseDelayNanoseconds: UInt64 = 0
     var leaseError: Error?
+    var productionRuntimeBuildIdentityRequestCount = 0
+    var productionRuntimeBuildIdentityAccessToken: String?
+    var productionRuntimeBuildIdentityError: Error?
+    var productionRuntimeBuildIdentity: CloudRuntimeBuildIdentityReadback? = CloudRuntimeBuildIdentityReadback(
+        service: "planloop-cloud",
+        commitSha: "89fe69ca5db0fb6d03cebfbe1546f51ca9cbb4b0",
+        branch: "main",
+        buildIdentityStatus: "PROVEN",
+    )
     var discoveryCount = 0
     var bindingCount = 0
     var declarationCalls: [DeclarationCall] = []
@@ -2885,6 +2992,18 @@ private final class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseClo
         if leaseReleaseDelayNanoseconds > 0 {
             try await Task.sleep(nanoseconds: leaseReleaseDelayNanoseconds)
         }
+    }
+
+    func fetchProductionRuntimeBuildIdentity(accessToken: String) async throws -> CloudRuntimeBuildIdentityReadback {
+        productionRuntimeBuildIdentityRequestCount += 1
+        productionRuntimeBuildIdentityAccessToken = accessToken
+        if let productionRuntimeBuildIdentityError {
+            throw productionRuntimeBuildIdentityError
+        }
+        guard let productionRuntimeBuildIdentity else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        return productionRuntimeBuildIdentity
     }
 
     func declareRepository(
