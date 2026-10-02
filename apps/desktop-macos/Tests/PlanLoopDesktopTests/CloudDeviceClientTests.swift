@@ -43,242 +43,20 @@ struct CloudDeviceClientTests {
     }
 
     @Test
-    func providerDiscoveryTraceContainsOnlyRequestMetadata() async throws {
-        ProviderDiscoveryURLProtocol.reset()
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.protocolClasses = [ProviderDiscoveryURLProtocol.self]
-        let collector = LockedTraceCollector()
-        let client = CloudDeviceClient(
-            baseURL: URL(string: "https://cloud.example")!,
-            session: URLSession(configuration: configuration),
-            identity: AsyncCloudIdentity(),
-        )
-        client.setTraceHandler { event in collector.append(event) }
+    func firstPartyHumanAuthUsesOnlyCloudOwnedEndpoints() async throws {
+        let client = CloudDeviceClient(baseURL: URL(string: "https://cloud.example")!)
 
-        let provider = try await client.discoverProvider(organizationSlug: "example-org")
+        let provider = try await client.discoverPlanLoopHumanAuth()
 
-        #expect(provider.providerBindingId == "provider-binding-01")
+        #expect(provider.providerBindingId == "planloop-first-party-human-auth")
+        #expect(provider.authorizationIssuer == "https://cloud.example")
+        #expect(provider.canonicalAudience == "planloop-desktop")
+        #expect(provider.authorizationEndpoint.absoluteString == "https://cloud.example/v1/auth/human/authorize")
+        #expect(provider.tokenEndpoint.absoluteString == "https://cloud.example/v1/auth/human/token")
+        #expect(provider.clientId == "planloop-desktop")
+        #expect(provider.scopes == ["openid"])
         #expect(provider.pkceMethod == "S256")
-        let events = collector.events
-        #expect(events.map(\.stage) == [
-            "providerDiscovery.request.created",
-            "providerDiscovery.request.started",
-            "providerDiscovery.response.received",
-            "providerDiscovery.response.status.accepted",
-            "providerDiscovery.response.body.decoded",
-            "providerDiscovery.response.contract.validated",
-            "providerDiscovery.decoded",
-        ])
-        #expect(events.allSatisfy { $0.detail.contains("requestId=") })
-        #expect(events.allSatisfy { $0.detail.contains("elapsedMs=") })
-        let requestIDs = Set(events.compactMap { traceField($0.detail, key: "requestId") })
-        #expect(requestIDs.count == 1)
-        #expect(events.allSatisfy { !$0.detail.contains("access-token") })
-        #expect(events.first?.detail.hasPrefix("POST cloud.example/v1/identity/providers/discovery") == true)
-    }
-
-    @Test
-    func providerDiscoverySelectsDesktopProviderWhenBootstrapAppearsFirst() async throws {
-        let bootstrap = Self.providerRecord(
-            bindingId: "bootstrap-provider",
-            issuer: "https://bootstrap.example",
-            audience: "https://bootstrap-api.example",
-            clientId: "bootstrap-client",
-            redirectUri: "https://operator.example/oauth/callback",
-        )
-        let desktop = Self.providerRecord(
-            bindingId: "desktop-provider",
-            issuer: "https://desktop.example",
-            audience: "https://desktop-api.example",
-            clientId: "desktop-client",
-            redirectUri: "com.planloop.desktop://oauth/callback",
-        )
-        ProviderDiscoveryURLProtocol.reset(
-            payload: Data(Self.providerPayload(providers: [bootstrap, desktop]).utf8),
-        )
-        let client = providerDiscoveryClient(collector: LockedTraceCollector())
-
-        let provider = try await client.discoverProvider(organizationSlug: "example-org")
-
-        #expect(provider.providerBindingId == "desktop-provider")
-        #expect(provider.authorizationIssuer == "https://desktop.example")
-        #expect(provider.canonicalAudience == "https://desktop-api.example")
-        #expect(provider.clientId == "desktop-client")
         #expect(provider.redirectUri == "com.planloop.desktop://oauth/callback")
-    }
-
-    @Test
-    func providerDiscoverySelectsDesktopProviderWhenBootstrapAppearsSecond() async throws {
-        let bootstrap = Self.providerRecord(
-            bindingId: "bootstrap-provider",
-            issuer: "https://bootstrap.example",
-            audience: "https://bootstrap-api.example",
-            clientId: "bootstrap-client",
-            redirectUri: "https://operator.example/oauth/callback",
-        )
-        let desktop = Self.providerRecord(
-            bindingId: "desktop-provider",
-            issuer: "https://desktop.example",
-            audience: "https://desktop-api.example",
-            clientId: "desktop-client",
-            redirectUri: "com.planloop.desktop://oauth/callback",
-        )
-        ProviderDiscoveryURLProtocol.reset(
-            payload: Data(Self.providerPayload(providers: [desktop, bootstrap]).utf8),
-        )
-        let client = providerDiscoveryClient(collector: LockedTraceCollector())
-
-        let provider = try await client.discoverProvider(organizationSlug: "example-org")
-
-        #expect(provider.providerBindingId == "desktop-provider")
-        #expect(provider.authorizationIssuer == "https://desktop.example")
-        #expect(provider.canonicalAudience == "https://desktop-api.example")
-        #expect(provider.clientId == "desktop-client")
-        #expect(provider.redirectUri == "com.planloop.desktop://oauth/callback")
-    }
-
-    @Test
-    func providerDiscoveryRejectsBootstrapOnlyResponse() async throws {
-        let bootstrap = Self.providerRecord(
-            bindingId: "bootstrap-provider",
-            issuer: "https://bootstrap.example",
-            audience: "https://bootstrap-api.example",
-            clientId: "bootstrap-client",
-            redirectUri: "https://operator.example/oauth/callback",
-        )
-        ProviderDiscoveryURLProtocol.reset(
-            payload: Data(Self.providerPayload(providers: [bootstrap]).utf8),
-        )
-        let client = providerDiscoveryClient(collector: LockedTraceCollector())
-
-        await expectInvalidResponse {
-            _ = try await client.discoverProvider(organizationSlug: "example-org")
-        }
-    }
-
-    @Test
-    func providerDiscoveryRejectsDuplicateDesktopProviders() async throws {
-        let desktopA = Self.providerRecord(
-            bindingId: "desktop-provider-a",
-            issuer: "https://desktop-a.example",
-            audience: "https://desktop-a-api.example",
-            clientId: "desktop-client-a",
-            redirectUri: "com.planloop.desktop://oauth/callback",
-        )
-        let desktopB = Self.providerRecord(
-            bindingId: "desktop-provider-b",
-            issuer: "https://desktop-b.example",
-            audience: "https://desktop-b-api.example",
-            clientId: "desktop-client-b",
-            redirectUri: "com.planloop.desktop://oauth/callback",
-        )
-        ProviderDiscoveryURLProtocol.reset(
-            payload: Data(Self.providerPayload(providers: [desktopA, desktopB]).utf8),
-        )
-        let client = providerDiscoveryClient(collector: LockedTraceCollector())
-
-        await expectInvalidResponse {
-            _ = try await client.discoverProvider(organizationSlug: "example-org")
-        }
-    }
-
-    @Test
-    func providerDiscoveryAcceptsSingleDesktopProvider() async throws {
-        let desktop = Self.providerRecord(
-            bindingId: "desktop-provider",
-            issuer: "https://desktop.example",
-            audience: "https://desktop-api.example",
-            clientId: "desktop-client",
-            redirectUri: "com.planloop.desktop://oauth/callback",
-        )
-        ProviderDiscoveryURLProtocol.reset(
-            payload: Data(Self.providerPayload(providers: [desktop]).utf8),
-        )
-        let client = providerDiscoveryClient(collector: LockedTraceCollector())
-
-        let provider = try await client.discoverProvider(organizationSlug: "example-org")
-
-        #expect(provider.providerBindingId == "desktop-provider")
-        #expect(provider.authorizationIssuer == "https://desktop.example")
-        #expect(provider.canonicalAudience == "https://desktop-api.example")
-        #expect(provider.clientId == "desktop-client")
-        #expect(provider.redirectUri == "com.planloop.desktop://oauth/callback")
-    }
-
-    @Test
-    func providerDiscoveryRejectsNon2xxWithoutRetry() async throws {
-        ProviderDiscoveryURLProtocol.reset(
-            statusCode: 403,
-            payload: Data("{\"error\":\"MEMBERSHIP_NOT_AUTHORIZED\"}".utf8),
-        )
-        let collector = LockedTraceCollector()
-        let client = providerDiscoveryClient(collector: collector)
-
-        await expectInvalidResponse {
-            _ = try await client.discoverProvider(organizationSlug: "example-org")
-        }
-
-        #expect(ProviderDiscoveryURLProtocol.requestCount == 1)
-        #expect(collector.events.map(\.stage).suffix(2) == [
-            "providerDiscovery.response.received",
-            "providerDiscovery.response.status.rejected",
-        ])
-        #expect(!collector.events.map(\.stage).contains("providerDiscovery.response.body.decoded"))
-    }
-
-    @Test
-    func providerDiscoveryRejectsNonJSON200AsDecodeFailureWithoutRetry() async throws {
-        ProviderDiscoveryURLProtocol.reset(statusCode: 200, payload: Data("not-json".utf8))
-        let collector = LockedTraceCollector()
-        let client = providerDiscoveryClient(collector: collector)
-
-        await expectInvalidResponse {
-            _ = try await client.discoverProvider(organizationSlug: "example-org")
-        }
-
-        #expect(ProviderDiscoveryURLProtocol.requestCount == 1)
-        #expect(collector.events.map(\.stage).suffix(3) == [
-            "providerDiscovery.response.received",
-            "providerDiscovery.response.status.accepted",
-            "providerDiscovery.response.decode.failed",
-        ])
-    }
-
-    @Test
-    func providerDiscoveryRejectsMalformedEndpointAsContractFailure() async throws {
-        ProviderDiscoveryURLProtocol.reset(
-            statusCode: 200,
-            payload: Data(Self.providerPayload(authorizationEndpoint: "http://idp.example/authorize").utf8),
-        )
-        let collector = LockedTraceCollector()
-        let client = providerDiscoveryClient(collector: collector)
-
-        await expectInvalidResponse {
-            _ = try await client.discoverProvider(organizationSlug: "example-org")
-        }
-
-        #expect(ProviderDiscoveryURLProtocol.requestCount == 1)
-        #expect(collector.events.map(\.stage).suffix(2) == [
-            "providerDiscovery.response.body.decoded",
-            "providerDiscovery.response.contract.failed",
-        ])
-    }
-
-    @Test
-    func providerDiscoveryRejectsMissingRequiredBindingAsDecodeFailure() async throws {
-        ProviderDiscoveryURLProtocol.reset(
-            statusCode: 200,
-            payload: Data(Self.providerPayload(includeBinding: false).utf8),
-        )
-        let collector = LockedTraceCollector()
-        let client = providerDiscoveryClient(collector: collector)
-
-        await expectInvalidResponse {
-            _ = try await client.discoverProvider(organizationSlug: "example-org")
-        }
-
-        #expect(ProviderDiscoveryURLProtocol.requestCount == 1)
-        #expect(collector.events.map(\.stage).contains("providerDiscovery.response.decode.failed"))
     }
 
     @Test
@@ -324,11 +102,10 @@ struct CloudDeviceClientTests {
     }
 
     @Test
-    func internalBetaRecoveryHeaderIsSentOnlyOnEnrollmentChallenge() throws {
+    func enrollmentRequestsNeverSendInternalBetaRecoveryHeader() throws {
         let client = CloudDeviceClient(
             baseURL: URL(string: "https://cloud.example")!,
             identity: AsyncCloudIdentity(),
-            recoveryHeader: "test-internal-beta-recovery-header",
         )
 
         let challenge = try client.makeEnrollmentChallengeRequest(
@@ -350,7 +127,7 @@ struct CloudDeviceClientTests {
             issuedAt: "2026-07-28T00:00:00Z",
         )
 
-        #expect(challenge.value(forHTTPHeaderField: "X-PlanLoop-Internal-Beta-Recovery") == "test-internal-beta-recovery-header")
+        #expect(challenge.value(forHTTPHeaderField: "X-PlanLoop-Internal-Beta-Recovery") == nil)
         #expect(enrollment.value(forHTTPHeaderField: "X-PlanLoop-Internal-Beta-Recovery") == nil)
     }
 
@@ -1382,22 +1159,10 @@ struct CloudDeviceClientTests {
         return client
     }
 
-    private func providerDiscoveryClient(collector: LockedTraceCollector) -> CloudDeviceClient {
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.protocolClasses = [ProviderDiscoveryURLProtocol.self]
-        let client = CloudDeviceClient(
-            baseURL: URL(string: "https://cloud.example")!,
-            session: URLSession(configuration: configuration),
-            identity: AsyncCloudIdentity(),
-        )
-        client.setTraceHandler { event in collector.append(event) }
-        return client
-    }
-
     private func expectInvalidResponse(operation: () async throws -> Void) async {
         do {
             try await operation()
-            Issue.record("provider discovery unexpectedly succeeded")
+            Issue.record("request unexpectedly succeeded")
         } catch let error as CloudDeviceClientError {
             switch error {
             case .invalidResponse, .rejected(403), .rejectedWithCode(403, _):
@@ -1408,55 +1173,6 @@ struct CloudDeviceClientTests {
         } catch {
             Issue.record("unexpected error type")
         }
-    }
-
-    private static func providerPayload(
-        authorizationEndpoint: String = "https://idp.example/authorize",
-        includeBinding: Bool = true,
-    ) -> String {
-        var provider = providerRecord(
-            bindingId: "provider-binding-01",
-            issuer: "https://idp.example",
-            audience: "https://api.planloop.example",
-            authorizationEndpoint: authorizationEndpoint,
-            clientId: "desktop-client",
-            redirectUri: "com.planloop.desktop://oauth/callback",
-        )
-        if !includeBinding {
-            provider.removeValue(forKey: "providerBindingId")
-        }
-        return providerPayload(providers: [provider])
-    }
-
-    private static func providerRecord(
-        bindingId: String,
-        issuer: String,
-        audience: String,
-        authorizationEndpoint: String = "https://idp.example/authorize",
-        clientId: String,
-        redirectUri: String,
-    ) -> [String: Any] {
-        [
-            "providerBindingId": bindingId,
-            "authorizationIssuer": issuer,
-            "canonicalAudience": audience,
-            "authorizationEndpoint": authorizationEndpoint,
-            "tokenEndpoint": "https://idp.example/token",
-            "clientId": clientId,
-            "scopes": ["openid"],
-            "pkceMethod": "S256",
-            "redirectUri": redirectUri,
-        ]
-    }
-
-    private static func providerPayload(providers: [[String: Any]]) -> String {
-        let response: [String: Any] = [
-            "organizationId": "00000000-0000-0000-0000-000000000001",
-            "organizationSlug": "example-org",
-            "providers": providers,
-        ]
-        let data = try! JSONSerialization.data(withJSONObject: response, options: [.sortedKeys])
-        return String(data: data, encoding: .utf8)!
     }
 
     private func expectRejected(operation: () async throws -> Void) async {
@@ -2671,58 +2387,6 @@ private final class AdmissionRecordingIdentity: DeviceProofSigner, @unchecked Se
         lock.unlock()
         return String(repeating: "A", count: 86)
     }
-}
-
-private final class ProviderDiscoveryURLProtocol: URLProtocol {
-    private static let defaultPayload = Data(
-        """
-        {"organizationId":"00000000-0000-0000-0000-000000000001","organizationSlug":"example-org","providers":[{"providerBindingId":"provider-binding-01","authorizationIssuer":"https://idp.example","canonicalAudience":"https://api.planloop.example","authorizationEndpoint":"https://idp.example/authorize","tokenEndpoint":"https://idp.example/token","clientId":"desktop-client","scopes":["openid"],"pkceMethod":"S256","redirectUri":"com.planloop.desktop://oauth/callback"}]}
-        """.utf8,
-    )
-    private static let lock = NSLock()
-    nonisolated(unsafe) private static var storedStatusCode = 200
-    nonisolated(unsafe) private static var storedPayload = defaultPayload
-    nonisolated(unsafe) private static var storedRequestCount = 0
-
-    static var requestCount: Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return storedRequestCount
-    }
-
-    static func reset(statusCode: Int = 200, payload: Data? = nil) {
-        lock.lock()
-        storedStatusCode = statusCode
-        storedPayload = payload ?? defaultPayload
-        storedRequestCount = 0
-        lock.unlock()
-    }
-
-    override class func canInit(with request: URLRequest) -> Bool { true }
-    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
-
-    override func startLoading() {
-        Self.lock.lock()
-        Self.storedRequestCount += 1
-        let statusCode = Self.storedStatusCode
-        let payload = Self.storedPayload
-        Self.lock.unlock()
-        guard let url = request.url,
-              let response = HTTPURLResponse(
-                  url: url,
-                  statusCode: statusCode,
-                  httpVersion: nil,
-                  headerFields: ["Content-Type": "application/json"],
-              ) else {
-            client?.urlProtocol(self, didFailWithError: CloudDeviceClientError.invalidResponse)
-            return
-        }
-        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: payload)
-        client?.urlProtocolDidFinishLoading(self)
-    }
-
-    override func stopLoading() {}
 }
 
 private final class AsyncCloudIdentity: DeviceProofSigner, AsyncDeviceProofSigner, @unchecked Sendable {

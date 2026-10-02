@@ -23,72 +23,6 @@ struct OAuthProviderMetadata: Equatable, Sendable {
     let redirectUri: String
 }
 
-struct OAuthProviderDiscoveryResponse {
-    let organizationId: String
-    let organizationSlug: String
-    let providers: [OAuthProviderMetadata]
-}
-
-/// The existing operator-only platform bootstrap request contract.  The
-/// operator secret is intentionally not part of this value; it is injected
-/// only inside `CloudDeviceClient.admitPlatformBootstrap` from non-disclosing
-/// custody immediately before the request is sent.
-struct PlatformBootstrapRequest: Encodable, Equatable, Sendable {
-    let operationId: String
-    let organizationSlug: String
-    let organizationDisplayName: String
-    let workspaceSlug: String
-    let workspaceDisplayName: String
-}
-
-struct PlatformBootstrapReadback: Decodable, Equatable, Sendable {
-    let created: Bool
-    let guardId: String
-    let operationId: String
-    let organizationId: String
-    let workspaceId: String
-    let providerId: String
-    let userId: String
-    let membershipId: String
-    let requestDigest: String
-    let resultDigest: String
-    let auditDigest: String
-    let status: String
-    let createdAt: String
-    let consumedAt: String
-
-    private enum CodingKeys: String, CodingKey, CaseIterable {
-        case created, guardId, operationId, organizationId, workspaceId, providerId, userId,
-             membershipId, requestDigest, resultDigest, auditDigest, status, createdAt, consumedAt
-    }
-
-    init(from decoder: Decoder) throws {
-        try rejectUnknownDiscoveryKeys(decoder, allowed: Set(CodingKeys.allCases.map(\.rawValue)))
-        let value = try decoder.container(keyedBy: CodingKeys.self)
-        created = try value.decode(Bool.self, forKey: .created)
-        guardId = try value.decode(String.self, forKey: .guardId)
-        operationId = try value.decode(String.self, forKey: .operationId)
-        organizationId = try value.decode(String.self, forKey: .organizationId)
-        workspaceId = try value.decode(String.self, forKey: .workspaceId)
-        providerId = try value.decode(String.self, forKey: .providerId)
-        userId = try value.decode(String.self, forKey: .userId)
-        membershipId = try value.decode(String.self, forKey: .membershipId)
-        requestDigest = try value.decode(String.self, forKey: .requestDigest)
-        resultDigest = try value.decode(String.self, forKey: .resultDigest)
-        auditDigest = try value.decode(String.self, forKey: .auditDigest)
-        status = try value.decode(String.self, forKey: .status)
-        createdAt = try value.decode(String.self, forKey: .createdAt)
-        consumedAt = try value.decode(String.self, forKey: .consumedAt)
-        guard status == "CONSUMED",
-              [guardId, operationId, organizationId, workspaceId, providerId, userId, membershipId].allSatisfy({ UUID(uuidString: $0) != nil }),
-              [requestDigest, resultDigest, auditDigest].allSatisfy({ $0.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil }),
-              !createdAt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              !consumedAt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "invalid platform bootstrap readback"))
-        }
-    }
-}
-
 struct ExecutionAdmissionObservationV1WorktreeIdentity: Encodable, Equatable, Sendable {
     let pathDigest: String
     let device: String
@@ -202,137 +136,6 @@ struct ExecutionAdmissionCloudReadback: Decodable, Equatable, Sendable {
         scopeDigest = try value.decode(String.self, forKey: .scopeDigest)
         reused = try value.decode(Bool.self, forKey: .reused)
     }
-}
-
-struct FirstUserEligibilityReadback: Decodable, Equatable, Sendable {
-    struct Target: Decodable, Equatable, Sendable {
-        let organizationId: String
-        let organizationSlug: String
-        let workspaceSlug: String
-
-        private enum CodingKeys: String, CodingKey, CaseIterable { case organizationId, organizationSlug, workspaceSlug }
-
-        init(from decoder: Decoder) throws {
-            try rejectUnknownDiscoveryKeys(decoder, allowed: Set(CodingKeys.allCases.map(\.rawValue)))
-            let value = try decoder.container(keyedBy: CodingKeys.self)
-            organizationId = try value.decode(String.self, forKey: .organizationId)
-            organizationSlug = try value.decode(String.self, forKey: .organizationSlug)
-            workspaceSlug = try value.decode(String.self, forKey: .workspaceSlug)
-            guard UUID(uuidString: organizationId) != nil,
-                  !organizationSlug.isEmpty,
-                  !workspaceSlug.isEmpty else {
-                throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "invalid first-user eligibility target"))
-            }
-        }
-    }
-
-    struct Components: Decodable, Equatable, Sendable {
-        let organization: String
-        let workspace: String
-        let providerBinding: String
-        let platformGuard: String
-        let bootstrapAudit: String
-        let user: String
-        let membership: String
-
-        private enum CodingKeys: String, CodingKey, CaseIterable {
-            case organization, workspace, providerBinding, platformGuard, bootstrapAudit, user, membership
-        }
-
-        init(from decoder: Decoder) throws {
-            try rejectUnknownDiscoveryKeys(decoder, allowed: Set(CodingKeys.allCases.map(\.rawValue)))
-            let value = try decoder.container(keyedBy: CodingKeys.self)
-            organization = try value.decode(String.self, forKey: .organization)
-            workspace = try value.decode(String.self, forKey: .workspace)
-            providerBinding = try value.decode(String.self, forKey: .providerBinding)
-            platformGuard = try value.decode(String.self, forKey: .platformGuard)
-            bootstrapAudit = try value.decode(String.self, forKey: .bootstrapAudit)
-            user = try value.decode(String.self, forKey: .user)
-            membership = try value.decode(String.self, forKey: .membership)
-            let allowed = Set(["PRESENT", "ABSENT", "INCONSISTENT", "NOT_PROVEN"])
-            guard [organization, workspace, providerBinding, platformGuard, bootstrapAudit, user, membership].allSatisfy({ allowed.contains($0) }) else {
-                throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "invalid first-user eligibility component state"))
-            }
-        }
-    }
-
-    struct GlobalRowCardinality: Decodable, Equatable, Sendable {
-        let organizations: String
-        let workspaces: String
-        let providerBindings: String
-        let users: String
-        let memberships: String
-
-        private enum CodingKeys: String, CodingKey, CaseIterable {
-            case organizations, workspaces, providerBindings, users, memberships
-        }
-
-        init(from decoder: Decoder) throws {
-            try rejectUnknownDiscoveryKeys(decoder, allowed: Set(CodingKeys.allCases.map(\.rawValue)))
-            let value = try decoder.container(keyedBy: CodingKeys.self)
-            organizations = try value.decode(String.self, forKey: .organizations)
-            workspaces = try value.decode(String.self, forKey: .workspaces)
-            providerBindings = try value.decode(String.self, forKey: .providerBindings)
-            users = try value.decode(String.self, forKey: .users)
-            memberships = try value.decode(String.self, forKey: .memberships)
-            let allowed = Set(["NONE", "ONE", "MULTIPLE"])
-            guard [organizations, workspaces, providerBindings, users, memberships].allSatisfy({ allowed.contains($0) }) else {
-                throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "invalid first-user eligibility cardinality"))
-            }
-        }
-    }
-
-    let schemaVersion: Int
-    let scope: String
-    let classification: String
-    let target: Target
-    let components: Components
-    let globalRowCardinality: GlobalRowCardinality
-    let reasonCodes: [String]
-    let writesPerformed: Int
-
-    private enum CodingKeys: String, CodingKey, CaseIterable {
-        case schemaVersion, scope, classification, target, components, globalRowCardinality, reasonCodes, writesPerformed
-    }
-
-    init(from decoder: Decoder) throws {
-        try rejectUnknownDiscoveryKeys(decoder, allowed: Set(CodingKeys.allCases.map(\.rawValue)))
-        let value = try decoder.container(keyedBy: CodingKeys.self)
-        schemaVersion = try value.decode(Int.self, forKey: .schemaVersion)
-        scope = try value.decode(String.self, forKey: .scope)
-        classification = try value.decode(String.self, forKey: .classification)
-        target = try value.decode(Target.self, forKey: .target)
-        components = try value.decode(Components.self, forKey: .components)
-        globalRowCardinality = try value.decode(GlobalRowCardinality.self, forKey: .globalRowCardinality)
-        reasonCodes = try value.decode([String].self, forKey: .reasonCodes)
-        writesPerformed = try value.decode(Int.self, forKey: .writesPerformed)
-        let allowedClassifications = Set(["EMPTY_ELIGIBLE_GRAPH", "EXISTING_CANONICAL_GRAPH", "PLATFORM_PARTIAL_STATE", "AUTH_PROVIDER_MISMATCH", "CONFIGURATION_INCONSISTENT", "NOT_PROVEN"])
-        guard schemaVersion == 1,
-              scope == "FIRST_USER_BOOTSTRAP_ELIGIBILITY",
-              allowedClassifications.contains(classification),
-              writesPerformed == 0,
-              reasonCodes.allSatisfy({ !$0.isEmpty && $0.count <= 128 }) else {
-            throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "invalid first-user eligibility readback"))
-        }
-    }
-}
-
-private struct OAuthProviderDiscoveryWireResponse: Decodable {
-    let organizationId: String
-    let organizationSlug: String
-    let providers: [OAuthProviderWireMetadata]
-}
-
-private struct OAuthProviderWireMetadata: Decodable {
-    let providerBindingId: String
-    let authorizationIssuer: String
-    let canonicalAudience: String
-    let authorizationEndpoint: String
-    let tokenEndpoint: String
-    let clientId: String
-    let scopes: [String]
-    let pkceMethod: String
-    let redirectUri: String
 }
 
 struct EnrollmentChallengeResponse: Decodable {
@@ -1007,8 +810,6 @@ private enum CloudRequestOperation {
     case repositoryBinding
     case providerGoalAdoption
     case genesisAdmission
-    case platformBootstrap
-    case firstUserEligibility
     case engineeringWorkStatus
     case freshSessionWorkContextDiscovery
 
@@ -1038,8 +839,6 @@ private enum CloudRequestOperation {
         case .repositoryBinding: return "repositoryBinding"
         case .providerGoalAdoption: return "providerGoalAdoption"
         case .genesisAdmission: return "genesisAdmission"
-        case .platformBootstrap: return "platformBootstrap"
-        case .firstUserEligibility: return "firstUserEligibility"
         case .engineeringWorkStatus: return "engineeringWorkStatus"
         case .freshSessionWorkContextDiscovery: return "freshSessionWorkContextDiscovery"
         }
@@ -1070,8 +869,6 @@ private enum CloudRequestOperation {
         case .repositoryBinding: return "/v1/repositories/bind"
         case .providerGoalAdoption: return "/v1/provider-goals/adoption"
         case .genesisAdmission: return "/v1/genesis"
-        case .platformBootstrap: return "/v1/operator/platform-authority-bootstrap"
-        case .firstUserEligibility: return "/v1/operator/first-user/eligibility"
         case .engineeringWorkStatus: return "/v1/engineering-work-status"
         case .freshSessionWorkContextDiscovery: return "/v1/fresh-session-work-context"
         }
@@ -1135,13 +932,11 @@ private struct EngineeringExecutionJobTerminalResultBody: Encodable {
 }
 
 final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadonlyCapabilityIssuanceCloudAPI, DesktopMaterialAuthorizationCloudAPI, DesktopWriterLeaseAuthorityCloudAPI, DesktopEngineeringExecutionJobCloudAPI, @unchecked Sendable {
-    private static let internalBetaRecoveryHeaderPath = "/private/tmp/planloop-g1-internal-beta-recovery/desktop-header"
     private static let desktopOAuthRedirectURI = "com.planloop.desktop://oauth/callback"
     private let baseURL: URL
     private let session: URLSession
     private let noRedirectDelegate: CloudNoRedirectSessionDelegate?
     private let identity: any DeviceProofSigner
-    private let recoveryHeader: String?
     private let logger = Logger(subsystem: "com.planloop.desktop", category: "cloud-device")
     private var traceHandler: (@Sendable (CloudDeviceClientTraceEvent) -> Void)?
 
@@ -1149,7 +944,6 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
         baseURL: URL,
         session: URLSession? = nil,
         identity: any DeviceProofSigner = DeviceIdentityStore(),
-        recoveryHeader: String? = nil,
     ) {
         self.baseURL = baseURL
         if let session {
@@ -1161,57 +955,10 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
             self.session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
         }
         self.identity = identity
-        self.recoveryHeader = recoveryHeader ?? Self.readInternalBetaRecoveryHeader()
     }
 
     func setTraceHandler(_ handler: (@Sendable (CloudDeviceClientTraceEvent) -> Void)?) {
         traceHandler = handler
-    }
-
-    func discoverProvider(organizationSlug: String) async throws -> OAuthProviderMetadata {
-        var request = URLRequest(url: baseURL.appendingPathComponent("v1/identity/providers/discovery"))
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try JSONEncoder().encode(ProviderDiscoveryBody(organizationSlug: organizationSlug))
-        let requestID = UUID().uuidString
-        let startedAt = DispatchTime.now().uptimeNanoseconds
-        trace(
-            "providerDiscovery.request.created",
-            detail: traceDetail(requestLocation(request), requestID: requestID, startedAt: startedAt),
-        )
-        let response: OAuthProviderDiscoveryWireResponse = try await execute(
-            request,
-            tracePrefix: "providerDiscovery",
-            requestID: requestID,
-            startedAt: startedAt,
-        )
-        let matchingProviders = response.providers
-            .compactMap(validatedProvider)
-            .filter {
-                $0.pkceMethod == "S256" &&
-                $0.redirectUri == Self.desktopOAuthRedirectURI
-            }
-        guard matchingProviders.count == 1,
-              let provider = matchingProviders.first else {
-            trace(
-                "providerDiscovery.response.contract.failed",
-                detail: traceDetail("providers=\(response.providers.count)", requestID: requestID, startedAt: startedAt),
-            )
-            throw CloudDeviceClientError.invalidResponse
-        }
-        trace(
-            "providerDiscovery.response.contract.validated",
-            detail: traceDetail("providers=\(response.providers.count)", requestID: requestID, startedAt: startedAt),
-        )
-        trace(
-            "providerDiscovery.decoded",
-            detail: traceDetail(
-                "providers=\(response.providers.count) pkceS256=\(provider.pkceMethod == "S256")",
-                requestID: requestID,
-                startedAt: startedAt,
-            ),
-        )
-        return provider
     }
 
     /// Returns the Cloud-owned human-auth contract. This is deliberately a
@@ -1233,72 +980,6 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
             pkceMethod: "S256",
             redirectUri: Self.desktopOAuthRedirectURI,
         )
-    }
-
-    /// Sends the existing operator-only bootstrap request while keeping the
-    /// operator key inside its custody closure.  The key is never persisted by
-    /// this client, included in a trace event, or returned to the caller.
-    func admitPlatformBootstrap<Custody: PlatformBootstrapOperatorSecretCustody>(
-        accessToken: String,
-        request input: PlatformBootstrapRequest,
-        custody: Custody,
-    ) async throws -> PlatformBootstrapReadback {
-        guard !accessToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            throw CloudDeviceClientError.invalidResponse
-        }
-        guard input.operationId == custody.scope.operationId else {
-            throw PlatformBootstrapOperatorSecretError.invalidScope
-        }
-        guard Self.isApprovedPlatformBootstrapOrigin(baseURL) else {
-            throw CloudDeviceClientError.invalidResponse
-        }
-        let body = try JSONEncoder().encode(input)
-        return try await custody.withSecret { [self] operatorKey in
-            var request = URLRequest(url: baseURL.appendingPathComponent("v1/operator/platform-authority-bootstrap"))
-            request.httpMethod = "POST"
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
-            request.setValue(operatorKey, forHTTPHeaderField: "x-planloop-operator-key")
-            request.httpBody = body
-            let readback: PlatformBootstrapReadback = try await execute(request, operation: .platformBootstrap)
-            guard readback.operationId == input.operationId else {
-                throw CloudDeviceClientError.invalidResponse
-            }
-            return readback
-        }
-    }
-
-    /// Uses only the purpose-bound operator secret custody to request the
-    /// redacted, non-mutating first-user eligibility projection. No human
-    /// bearer, provider OAuth completion, or graph writer is involved.
-    func readFirstUserEligibility<Custody: PlatformBootstrapOperatorSecretCustody>(
-        custody: Custody,
-    ) async throws -> FirstUserEligibilityReadback {
-        guard Self.isApprovedPlatformBootstrapOrigin(baseURL) else {
-            throw CloudDeviceClientError.invalidResponse
-        }
-        return try await custody.withSecretForEligibility { [self] operatorKey in
-            var request = URLRequest(url: baseURL.appendingPathComponent("v1/operator/first-user/eligibility"))
-            request.httpMethod = "GET"
-            request.setValue(operatorKey, forHTTPHeaderField: "x-planloop-operator-key")
-            request.setValue(custody.scope.operationId, forHTTPHeaderField: "x-planloop-operator-operation-id")
-            let readback: FirstUserEligibilityReadback = try await execute(request, operation: .firstUserEligibility)
-            guard readback.writesPerformed == 0 else {
-                throw CloudDeviceClientError.invalidResponse
-            }
-            return readback
-        }
-    }
-
-    private static func isApprovedPlatformBootstrapOrigin(_ url: URL) -> Bool {
-        guard url.scheme?.lowercased() == "https",
-              url.host?.lowercased() == PlatformBootstrapOperatorSecretScope.productionCloudHost,
-              url.user == nil,
-              url.password == nil,
-              url.port == nil || url.port == 443 else {
-            return false
-        }
-        return true
     }
 
     func requestEnrollmentChallenge(
@@ -2940,9 +2621,6 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
         var request = bearerRequest(path: "v1/devices/enrollment-challenges", accessToken: accessToken)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        if let recoveryHeader {
-            request.setValue(recoveryHeader, forHTTPHeaderField: "X-PlanLoop-Internal-Beta-Recovery")
-        }
         request.httpBody = try JSONEncoder().encode(EnrollmentChallengeBody(
             deviceId: deviceId,
             organizationId: organizationId,
@@ -3102,14 +2780,6 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
                     detail: traceDetail("status=\(status)", requestID: requestID, startedAt: startedAt),
                 )
             }
-            if tracePrefix == "providerDiscovery",
-               let httpResponse = response as? HTTPURLResponse,
-               !(200..<300).contains(httpResponse.statusCode) {
-                trace(
-                    "providerDiscovery.response.status.rejected",
-                    detail: traceDetail("status=\(httpResponse.statusCode)", requestID: requestID, startedAt: startedAt),
-                )
-            }
             if let operation, let httpResponse = response as? HTTPURLResponse, !(200..<300).contains(httpResponse.statusCode) {
                 let route = operation.routeTemplate
                 let method = request.httpMethod ?? "GET"
@@ -3125,14 +2795,6 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
                     detail: rejectionDetail,
                 )
             }
-            if tracePrefix == "providerDiscovery",
-               let httpResponse = response as? HTTPURLResponse,
-               (200..<300).contains(httpResponse.statusCode) {
-                trace(
-                    "providerDiscovery.response.status.accepted",
-                    detail: traceDetail("status=\(httpResponse.statusCode)", requestID: requestID, startedAt: startedAt),
-                )
-            }
             guard response.url?.scheme?.lowercased() == request.url?.scheme?.lowercased(),
                   response.url?.host?.lowercased() == request.url?.host?.lowercased(),
                   response.url?.port == request.url?.port,
@@ -3142,17 +2804,11 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
             try validate(response, data: data, redactingCredential: redactingCredential)
             do {
                 let decoded = try JSONDecoder().decode(Response.self, from: data)
-                if tracePrefix == "providerDiscovery" {
-                    trace(
-                        "providerDiscovery.response.body.decoded",
-                        detail: traceDetail("bytes=\(data.count)", requestID: requestID, startedAt: startedAt),
-                    )
-                }
                 return (decoded, data)
             } catch {
                 if let tracePrefix {
                     trace(
-                        "\(tracePrefix == "providerDiscovery" ? "providerDiscovery.response.decode.failed" : "\(tracePrefix).decode.failed")",
+                        "\(tracePrefix).decode.failed",
                         detail: traceDetail(
                             "errorType=\(String(reflecting: type(of: error)))",
                             requestID: requestID,
@@ -3304,62 +2960,6 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
         return ProviderContractV11.canonicalBytes(domain: "PROVIDER_GOAL_BINDING_ATTESTATION_REQUEST", fields: fields)
     }
 
-    private func validatedProvider(_ wire: OAuthProviderWireMetadata) -> OAuthProviderMetadata? {
-        let providerBindingId = wire.providerBindingId.trimmingCharacters(in: .whitespacesAndNewlines)
-        let authorizationIssuer = wire.authorizationIssuer.trimmingCharacters(in: .whitespacesAndNewlines)
-        let canonicalAudience = wire.canonicalAudience.trimmingCharacters(in: .whitespacesAndNewlines)
-        let clientId = wire.clientId.trimmingCharacters(in: .whitespacesAndNewlines)
-        let scopes = wire.scopes.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-
-        guard !providerBindingId.isEmpty,
-              !authorizationIssuer.isEmpty,
-              !canonicalAudience.isEmpty,
-              !clientId.isEmpty,
-              !scopes.isEmpty,
-              scopes.allSatisfy({ !$0.isEmpty }),
-              wire.pkceMethod == "S256",
-              let authorizationEndpoint = validatedHTTPSURL(wire.authorizationEndpoint),
-              let tokenEndpoint = validatedHTTPSURL(wire.tokenEndpoint),
-              validCallbackURI(wire.redirectUri) else {
-            return nil
-        }
-
-        return OAuthProviderMetadata(
-            providerBindingId: providerBindingId,
-            authorizationIssuer: authorizationIssuer,
-            canonicalAudience: canonicalAudience,
-            authorizationEndpoint: authorizationEndpoint,
-            tokenEndpoint: tokenEndpoint,
-            clientId: clientId,
-            scopes: scopes,
-            pkceMethod: wire.pkceMethod,
-            redirectUri: wire.redirectUri,
-        )
-    }
-
-    private func validatedHTTPSURL(_ value: String) -> URL? {
-        guard let url = URL(string: value.trimmingCharacters(in: .whitespacesAndNewlines)),
-              url.scheme?.lowercased() == "https",
-              url.host != nil,
-              url.user == nil,
-              url.password == nil else {
-            return nil
-        }
-        return url
-    }
-
-    private func validCallbackURI(_ value: String) -> Bool {
-        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty,
-              !trimmed.contains(where: { $0.isWhitespace }),
-              let url = URL(string: trimmed),
-              let scheme = url.scheme,
-              !scheme.isEmpty else {
-            return false
-        }
-        return true
-    }
-
     private func cloudErrorCode(from data: Data, redactingCredential: String? = nil) -> String {
         guard let response = try? JSONDecoder().decode(CloudErrorResponse.self, from: data),
               response.error.range(of: "^[A-Z0-9_]+$", options: .regularExpression) != nil else {
@@ -3394,17 +2994,7 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
         return request
     }
 
-    private static func readInternalBetaRecoveryHeader() -> String? {
-        guard let data = try? Data(contentsOf: URL(fileURLWithPath: internalBetaRecoveryHeaderPath)),
-              let value = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !value.isEmpty else {
-            return nil
-        }
-        return value
-    }
 }
-
-private struct ProviderDiscoveryBody: Encodable { let organizationSlug: String }
 
 private struct EnrollmentChallengeBody: Encodable {
     let deviceId: String

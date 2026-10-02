@@ -96,12 +96,6 @@ enum MCPConnectorSyncStatus: String, Codable, Equatable, Sendable {
     }
 }
 
-// Frozen plan terminology aliases.  The implementation keeps the original
-// internal names for source compatibility with the first G1 candidate while
-// exposing the contract's precise model names to new callers.
-typealias MCPReleaseCompatibilityClassification = MCPReleaseChange
-typealias MCPConnectorSyncState = MCPConnectorSyncStatus
-
 enum MCPCompatibilityStatus: String, Codable, Equatable, Sendable {
     case compatible = "COMPATIBLE"
     case upgradeRequired = "UPGRADE_REQUIRED"

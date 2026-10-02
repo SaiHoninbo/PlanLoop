@@ -388,7 +388,7 @@ struct DesktopIdentityLifecycleServiceTests {
     func activeCloudResponseCreatesSessionBindsAuthorityAndStartsHeartbeat() async throws {
         let cloud = MockLifecycleCloud()
         let oauth = MockLifecycleOAuth()
-        let tokenStore = MemoryOAuthTokenStore()
+        let tokenStore = BoundMemoryOAuthTokenStore()
         let service = DesktopIdentityLifecycleService(
             identity: FixedLifecycleIdentity(),
             tokenStore: tokenStore,
@@ -421,7 +421,7 @@ struct DesktopIdentityLifecycleServiceTests {
         #expect(service.snapshot.state == .stopped)
         #expect(cloud.leaseReleaseCount == 1)
         #expect((authorities.last ?? nil) == nil)
-        #expect(tokenStore.value == nil)
+        #expect(tokenStore.boundValue == nil)
     }
 
     @Test
@@ -430,7 +430,7 @@ struct DesktopIdentityLifecycleServiceTests {
         cloud.challengeError = CloudDeviceClientError.rejectedWithCode(409, "ACTIVE_DEVICE_REENROLLMENT_FORBIDDEN")
         let service = DesktopIdentityLifecycleService(
             identity: FixedLifecycleIdentity(),
-            tokenStore: MemoryOAuthTokenStore(),
+            tokenStore: BoundMemoryOAuthTokenStore(),
             cloudFactory: { _, _ in cloud },
             oauthFactory: { _ in MockLifecycleOAuth() },
             heartbeatIntervalNanoseconds: 1_000_000,
@@ -455,7 +455,7 @@ struct DesktopIdentityLifecycleServiceTests {
         cloud.leaseError = CloudDeviceClientError.rejectedWithCode(409, "DESKTOP_CONCURRENCY_LIMIT_REACHED")
         let service = DesktopIdentityLifecycleService(
             identity: FixedLifecycleIdentity(),
-            tokenStore: MemoryOAuthTokenStore(),
+            tokenStore: BoundMemoryOAuthTokenStore(),
             cloudFactory: { _, _ in cloud },
             oauthFactory: { _ in MockLifecycleOAuth() },
         )
@@ -474,7 +474,7 @@ struct DesktopIdentityLifecycleServiceTests {
         cloud.challengeError = CloudDeviceClientError.rejectedWithCode(409, "ENROLLMENT_CHALLENGE_INVALID")
         let service = DesktopIdentityLifecycleService(
             identity: FixedLifecycleIdentity(),
-            tokenStore: MemoryOAuthTokenStore(),
+            tokenStore: BoundMemoryOAuthTokenStore(),
             cloudFactory: { _, _ in cloud },
             oauthFactory: { _ in MockLifecycleOAuth() },
         )
@@ -486,30 +486,6 @@ struct DesktopIdentityLifecycleServiceTests {
         #expect(cloud.statusRequestCount == 0)
         #expect(cloud.createdSessionCount == 0)
         #expect(service.snapshot.sessionId.isEmpty)
-    }
-
-    @Test
-    func browserAuthorizationTakesPrecedenceOverStoredToken() async throws {
-        let cloud = MockLifecycleCloud()
-        let oauth = MockLifecycleOAuth()
-        let tokenStore = MemoryOAuthTokenStore()
-        try tokenStore.save(
-            OAuthTokens(accessToken: "stored-token", tokenType: "Bearer", expiresIn: 3600, refreshToken: "stored-refresh-token"),
-            savedAt: Date(),
-        )
-        let service = DesktopIdentityLifecycleService(
-            identity: FixedLifecycleIdentity(),
-            tokenStore: tokenStore,
-            cloudFactory: { _, _ in cloud },
-            oauthFactory: { _ in oauth },
-            heartbeatIntervalNanoseconds: 1_000_000,
-        )
-
-        service.start(configuration: Self.configuration())
-        try await waitUntil { service.snapshot.state == .active }
-
-        #expect(oauth.authorizeCount == 1)
-        #expect(cloud.lastAccessToken == "access-token")
     }
 
     @Test
@@ -665,7 +641,7 @@ struct DesktopIdentityLifecycleServiceTests {
     }
 
     @Test
-    func emptyBootstrapConfigurationFailsBeforeProviderDiscovery() async throws {
+    func emptyBootstrapConfigurationFailsBeforeHumanAuthDiscovery() async throws {
         let cloud = MockLifecycleCloud()
         let oauth = MockLifecycleOAuth()
         let service = DesktopIdentityLifecycleService(
@@ -917,11 +893,7 @@ struct DesktopIdentityLifecycleServiceTests {
 
     @Test
     func malformedAndLegacyCredentialRecordsAreNotTrusted() throws {
-        let legacy = StoredOAuthTokens(
-            tokens: OAuthTokens(accessToken: "legacy-token", tokenType: "Bearer", expiresIn: 3600, refreshToken: "legacy-refresh"),
-            savedAt: Date(),
-        )
-        let legacyData = try JSONEncoder().encode(legacy)
+        let legacyData = Data(#"{"tokens":{"accessToken":"legacy-token","tokenType":"Bearer","expiresIn":3600,"refreshToken":"legacy-refresh"},"savedAt":0}"#.utf8)
         #expect(throws: Error.self) {
             _ = try JSONDecoder().decode(StoredOAuthCredential.self, from: legacyData)
         }
@@ -1002,7 +974,7 @@ struct DesktopIdentityLifecycleServiceTests {
         let cloud = MockLifecycleCloud()
         let service = DesktopIdentityLifecycleService(
             identity: FixedLifecycleIdentity(),
-            tokenStore: MemoryOAuthTokenStore(),
+            tokenStore: BoundMemoryOAuthTokenStore(),
             cloudFactory: { _, _ in cloud },
             oauthFactory: { _ in MockLifecycleOAuth() },
             lifecycleTraceFileChannel: nil,
@@ -1030,7 +1002,7 @@ struct DesktopIdentityLifecycleServiceTests {
         cloud.deviceStatus = "PENDING"
         let service = DesktopIdentityLifecycleService(
             identity: FixedLifecycleIdentity(),
-            tokenStore: MemoryOAuthTokenStore(),
+            tokenStore: BoundMemoryOAuthTokenStore(),
             cloudFactory: { _, _ in cloud },
             oauthFactory: { _ in MockLifecycleOAuth() },
             heartbeatIntervalNanoseconds: 1_000_000,
@@ -1054,7 +1026,7 @@ struct DesktopIdentityLifecycleServiceTests {
         let oauth = MockLifecycleOAuth()
         let service = DesktopIdentityLifecycleService(
             identity: FixedLifecycleIdentity(),
-            tokenStore: MemoryOAuthTokenStore(),
+            tokenStore: BoundMemoryOAuthTokenStore(),
             cloudFactory: { _, _ in cloud },
             oauthFactory: { _ in oauth },
             heartbeatIntervalNanoseconds: 1_000_000,
@@ -1088,7 +1060,7 @@ struct DesktopIdentityLifecycleServiceTests {
         cloud.approvalError = CloudDeviceClientError.rejected(403)
         let service = DesktopIdentityLifecycleService(
             identity: FixedLifecycleIdentity(),
-            tokenStore: MemoryOAuthTokenStore(),
+            tokenStore: BoundMemoryOAuthTokenStore(),
             cloudFactory: { _, _ in cloud },
             oauthFactory: { _ in MockLifecycleOAuth() },
         )
@@ -1111,7 +1083,7 @@ struct DesktopIdentityLifecycleServiceTests {
         cloud.approvalResponseDeviceId = "00000000-0000-0000-0000-000000000099"
         let service = DesktopIdentityLifecycleService(
             identity: FixedLifecycleIdentity(),
-            tokenStore: MemoryOAuthTokenStore(),
+            tokenStore: BoundMemoryOAuthTokenStore(),
             cloudFactory: { _, _ in cloud },
             oauthFactory: { _ in MockLifecycleOAuth() },
         )
@@ -1133,7 +1105,7 @@ struct DesktopIdentityLifecycleServiceTests {
         firstCloud.deviceStatus = "PENDING"
         let firstService = DesktopIdentityLifecycleService(
             identity: FixedLifecycleIdentity(),
-            tokenStore: MemoryOAuthTokenStore(),
+            tokenStore: BoundMemoryOAuthTokenStore(),
             cloudFactory: { _, _ in firstCloud },
             oauthFactory: { _ in MockLifecycleOAuth() },
         )
@@ -1148,7 +1120,7 @@ struct DesktopIdentityLifecycleServiceTests {
         secondCloud.deviceStatus = "PENDING"
         let secondService = DesktopIdentityLifecycleService(
             identity: FixedLifecycleIdentity(),
-            tokenStore: MemoryOAuthTokenStore(),
+            tokenStore: BoundMemoryOAuthTokenStore(),
             cloudFactory: { _, _ in secondCloud },
             oauthFactory: { _ in MockLifecycleOAuth() },
         )
@@ -1163,7 +1135,7 @@ struct DesktopIdentityLifecycleServiceTests {
         let cloud = MockLifecycleCloud()
         cloud.providerAudience = ""
         let oauth = MockLifecycleOAuth()
-        let tokenStore = MemoryOAuthTokenStore()
+        let tokenStore = BoundMemoryOAuthTokenStore()
         let service = DesktopIdentityLifecycleService(
             identity: FixedLifecycleIdentity(),
             tokenStore: tokenStore,
@@ -1175,18 +1147,18 @@ struct DesktopIdentityLifecycleServiceTests {
         try await waitUntil { service.snapshot.state == .failed }
 
         #expect(oauth.authorizeCount == 0)
-        #expect(tokenStore.value == nil)
+        #expect(tokenStore.boundValue == nil)
         #expect(cloud.requestedMembershipId.isEmpty)
         #expect(cloud.createdSessionDeviceId == nil)
         #expect(cloud.heartbeatCount == 0)
     }
 
     @Test
-    func lifecyclePrefersAsyncIdentityAndOAuthPersistenceBoundaries() async throws {
+    func lifecycleUsesAsyncIdentityAndBoundOAuthPersistenceBoundaries() async throws {
         let cloud = MockLifecycleCloud()
         let oauth = MockLifecycleOAuth()
         let identity = AsyncLifecycleIdentity()
-        let tokenStore = AsyncMemoryOAuthTokenStore()
+        let tokenStore = BoundMemoryOAuthTokenStore()
         let service = DesktopIdentityLifecycleService(
             identity: identity,
             tokenStore: tokenStore,
@@ -1202,14 +1174,14 @@ struct DesktopIdentityLifecycleServiceTests {
         #expect(identity.asyncIdempotencyCount == 1)
         #expect(identity.syncDeviceIdCount == 0)
         #expect(identity.syncIdempotencyCount == 0)
-        #expect(tokenStore.asyncSaveCount == 1)
-        #expect(tokenStore.syncSaveCount == 0)
+        #expect(tokenStore.asyncBoundSaveCount == 1)
+        #expect(tokenStore.syncBoundSaveCount == 0)
 
         service.stop()
     }
 
     @Test
-    func lifecycleTraceProvesTaskAndProviderDiscoveryProgression() async throws {
+    func lifecycleTraceProvesTaskAndFirstPartyHumanAuthProgression() async throws {
         let cloud = MockLifecycleCloud()
         let traceDirectory = FileManager.default.temporaryDirectory
             .appendingPathComponent("planloop-lifecycle-service-trace-\(UUID().uuidString)", isDirectory: true)
@@ -1217,7 +1189,7 @@ struct DesktopIdentityLifecycleServiceTests {
         let traceChannel = try LifecycleTraceFileChannel(directoryURL: traceDirectory)
         let service = DesktopIdentityLifecycleService(
             identity: FixedLifecycleIdentity(),
-            tokenStore: MemoryOAuthTokenStore(),
+            tokenStore: BoundMemoryOAuthTokenStore(),
             cloudFactory: { _, _ in cloud },
             oauthFactory: { _ in MockLifecycleOAuth() },
             lifecycleTraceFileChannel: traceChannel,
@@ -1235,7 +1207,7 @@ struct DesktopIdentityLifecycleServiceTests {
         #expect(stages.contains("lifecycleTask.enter"))
         #expect(stages.contains("run.enter"))
         #expect(stages.contains("cloudClient.created"))
-        #expect(stages.contains("providerDiscovery.completed"))
+        #expect(stages.contains("planLoopHumanAuth.ready"))
         #expect(stages.contains("oauthClient.created"))
         #expect(stages.contains("oauthAuthorization.started"))
         #expect(stages.contains("oauthAuthorization.completed"))
@@ -1248,7 +1220,7 @@ struct DesktopIdentityLifecycleServiceTests {
             }
         #expect(persistedStages.contains("lifecycleTask.enter"))
         #expect(persistedStages.contains("run.enter"))
-        #expect(persistedStages.contains("providerDiscovery.completed"))
+        #expect(persistedStages.contains("planLoopHumanAuth.ready"))
 
         service.stop()
     }
@@ -1262,7 +1234,7 @@ struct DesktopIdentityLifecycleServiceTests {
         let authorities = LockedAuthorityCollector()
         let service = DesktopIdentityLifecycleService(
             identity: FixedLifecycleIdentity(),
-            tokenStore: MemoryOAuthTokenStore(),
+            tokenStore: BoundMemoryOAuthTokenStore(),
             cloudFactory: { _, _ in cloud },
             oauthFactory: { _ in MockLifecycleOAuth() },
             managedRuntimeStore: managedStore,
@@ -1300,7 +1272,7 @@ struct DesktopIdentityLifecycleServiceTests {
         let managedStore = MockManagedRuntimeStore()
         let service = DesktopIdentityLifecycleService(
             identity: FixedLifecycleIdentity(),
-            tokenStore: MemoryOAuthTokenStore(),
+            tokenStore: BoundMemoryOAuthTokenStore(),
             cloudFactory: { _, _ in cloud },
             oauthFactory: { _ in MockLifecycleOAuth() },
             managedRuntimeStore: managedStore,
@@ -1333,7 +1305,7 @@ struct DesktopIdentityLifecycleServiceTests {
         let cloud = MockLifecycleCloud()
         let service = DesktopIdentityLifecycleService(
             identity: FixedLifecycleIdentity(),
-            tokenStore: MemoryOAuthTokenStore(),
+            tokenStore: BoundMemoryOAuthTokenStore(),
             cloudFactory: { _, _ in cloud },
             oauthFactory: { _ in MockLifecycleOAuth() },
             managedRuntimeStore: MockManagedRuntimeStore(),
@@ -1374,7 +1346,7 @@ struct DesktopIdentityLifecycleServiceTests {
         )]
         let service = DesktopIdentityLifecycleService(
             identity: FixedLifecycleIdentity(),
-            tokenStore: MemoryOAuthTokenStore(),
+            tokenStore: BoundMemoryOAuthTokenStore(),
             cloudFactory: { _, _ in cloud },
             oauthFactory: { _ in MockLifecycleOAuth() },
             managedRuntimeStore: MockManagedRuntimeStore(),
@@ -1414,7 +1386,7 @@ struct DesktopIdentityLifecycleServiceTests {
         )]
         let service = DesktopIdentityLifecycleService(
             identity: FixedLifecycleIdentity(),
-            tokenStore: MemoryOAuthTokenStore(),
+            tokenStore: BoundMemoryOAuthTokenStore(),
             cloudFactory: { _, _ in cloud },
             oauthFactory: { _ in MockLifecycleOAuth() },
             managedRuntimeStore: MockManagedRuntimeStore(),
@@ -1461,7 +1433,7 @@ struct DesktopIdentityLifecycleServiceTests {
         )]
         let service = DesktopIdentityLifecycleService(
             identity: FixedLifecycleIdentity(),
-            tokenStore: MemoryOAuthTokenStore(),
+            tokenStore: BoundMemoryOAuthTokenStore(),
             cloudFactory: { _, _ in cloud },
             oauthFactory: { _ in MockLifecycleOAuth() },
             managedRuntimeStore: MockManagedRuntimeStore(),
@@ -1522,7 +1494,7 @@ struct DesktopIdentityLifecycleServiceTests {
             cloud.productionRuntimeBuildIdentity = identityReadback
             let service = DesktopIdentityLifecycleService(
                 identity: FixedLifecycleIdentity(),
-                tokenStore: MemoryOAuthTokenStore(),
+                tokenStore: BoundMemoryOAuthTokenStore(),
                 cloudFactory: { _, _ in cloud },
                 oauthFactory: { _ in MockLifecycleOAuth() },
                 managedRuntimeStore: MockManagedRuntimeStore(),
@@ -1556,7 +1528,7 @@ struct DesktopIdentityLifecycleServiceTests {
         cloud.productionRuntimeBuildIdentityError = CloudDeviceClientError.invalidResponse
         let service = DesktopIdentityLifecycleService(
             identity: FixedLifecycleIdentity(),
-            tokenStore: MemoryOAuthTokenStore(),
+            tokenStore: BoundMemoryOAuthTokenStore(),
             cloudFactory: { _, _ in cloud },
             oauthFactory: { _ in MockLifecycleOAuth() },
             managedRuntimeStore: MockManagedRuntimeStore(),
@@ -1596,7 +1568,7 @@ struct DesktopIdentityLifecycleServiceTests {
         cloud.repositoryDiscoveryFailureCallNumbers = [2]
         let service = DesktopIdentityLifecycleService(
             identity: FixedLifecycleIdentity(),
-            tokenStore: MemoryOAuthTokenStore(),
+            tokenStore: BoundMemoryOAuthTokenStore(),
             cloudFactory: { _, _ in cloud },
             oauthFactory: { _ in MockLifecycleOAuth() },
             managedRuntimeStore: MockManagedRuntimeStore(),
@@ -1629,7 +1601,7 @@ struct DesktopIdentityLifecycleServiceTests {
         let managedStore = MockManagedRuntimeStore()
         let service = DesktopIdentityLifecycleService(
             identity: FixedLifecycleIdentity(),
-            tokenStore: MemoryOAuthTokenStore(),
+            tokenStore: BoundMemoryOAuthTokenStore(),
             cloudFactory: { _, _ in cloud },
             oauthFactory: { _ in MockLifecycleOAuth() },
             managedRuntimeStore: managedStore,
@@ -1668,7 +1640,7 @@ struct DesktopIdentityLifecycleServiceTests {
         let managedStore = MockManagedRuntimeStore()
         let service = DesktopIdentityLifecycleService(
             identity: FixedLifecycleIdentity(),
-            tokenStore: MemoryOAuthTokenStore(),
+            tokenStore: BoundMemoryOAuthTokenStore(),
             cloudFactory: { _, _ in cloud },
             oauthFactory: { _ in MockLifecycleOAuth() },
             managedRuntimeStore: managedStore,
@@ -1705,7 +1677,7 @@ struct DesktopIdentityLifecycleServiceTests {
         let managedStore = MockManagedRuntimeStore()
         let service = DesktopIdentityLifecycleService(
             identity: FixedLifecycleIdentity(),
-            tokenStore: MemoryOAuthTokenStore(),
+            tokenStore: BoundMemoryOAuthTokenStore(),
             cloudFactory: { _, _ in cloud },
             oauthFactory: { _ in MockLifecycleOAuth() },
             managedRuntimeStore: managedStore,
@@ -1741,7 +1713,7 @@ struct DesktopIdentityLifecycleServiceTests {
         )]
         let service = DesktopIdentityLifecycleService(
             identity: FixedLifecycleIdentity(),
-            tokenStore: MemoryOAuthTokenStore(),
+            tokenStore: BoundMemoryOAuthTokenStore(),
             cloudFactory: { _, _ in cloud },
             oauthFactory: { _ in MockLifecycleOAuth() },
             managedRuntimeStore: MockManagedRuntimeStore(),
@@ -1766,7 +1738,7 @@ struct DesktopIdentityLifecycleServiceTests {
         let cloud = MockLifecycleCloud()
         let service = DesktopIdentityLifecycleService(
             identity: FixedLifecycleIdentity(),
-            tokenStore: MemoryOAuthTokenStore(),
+            tokenStore: BoundMemoryOAuthTokenStore(),
             cloudFactory: { _, _ in cloud },
             oauthFactory: { _ in MockLifecycleOAuth() },
             managedRuntimeStore: MockManagedRuntimeStore(),
@@ -1801,7 +1773,7 @@ struct DesktopIdentityLifecycleServiceTests {
         let managedStore = MockManagedRuntimeStore()
         let service = DesktopIdentityLifecycleService(
             identity: FixedLifecycleIdentity(),
-            tokenStore: MemoryOAuthTokenStore(),
+            tokenStore: BoundMemoryOAuthTokenStore(),
             cloudFactory: { _, _ in cloud },
             oauthFactory: { _ in MockLifecycleOAuth() },
             managedRuntimeStore: managedStore,
@@ -1855,7 +1827,7 @@ struct DesktopIdentityLifecycleServiceTests {
         let managedStore = MockManagedRuntimeStore()
         let service = DesktopIdentityLifecycleService(
             identity: FixedLifecycleIdentity(),
-            tokenStore: MemoryOAuthTokenStore(),
+            tokenStore: BoundMemoryOAuthTokenStore(),
             cloudFactory: { _, _ in cloud },
             oauthFactory: { _ in MockLifecycleOAuth() },
             managedRuntimeStore: managedStore,
@@ -2061,7 +2033,7 @@ struct DesktopIdentityLifecycleServiceTests {
         let cloud = MockLifecycleCloud()
         let service = DesktopIdentityLifecycleService(
             identity: FixedLifecycleIdentity(),
-            tokenStore: MemoryOAuthTokenStore(),
+            tokenStore: BoundMemoryOAuthTokenStore(),
             cloudFactory: { _, _ in cloud },
             oauthFactory: { _ in MockLifecycleOAuth() },
         )
@@ -2792,7 +2764,7 @@ private final class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseClo
         )
     }
 
-    func discoverProvider(organizationSlug: String) async throws -> OAuthProviderMetadata {
+    func discoverPlanLoopHumanAuth() async throws -> OAuthProviderMetadata {
         OAuthProviderMetadata(
             providerBindingId: "provider-binding-01",
             authorizationIssuer: providerIssuer,
@@ -3181,8 +3153,8 @@ private final class MockLifecycleCloudWithoutRepositoryDiscovery: DesktopIdentit
     var declarationCallCount: Int { base.declarationCalls.count }
     var bindingCount: Int { base.bindingCount }
 
-    func discoverProvider(organizationSlug: String) async throws -> OAuthProviderMetadata {
-        try await base.discoverProvider(organizationSlug: organizationSlug)
+    func discoverPlanLoopHumanAuth() async throws -> OAuthProviderMetadata {
+        try await base.discoverPlanLoopHumanAuth()
     }
 
     func requestEnrollmentChallenge(
@@ -3395,55 +3367,25 @@ private final class MockLifecycleOAuth: DesktopOAuthAPI, @unchecked Sendable {
     }
 }
 
-private final class BoundMemoryOAuthTokenStore: DesktopOAuthTokenPersistence, AsyncDesktopOAuthTokenPersistence, DesktopBoundOAuthCredentialPersistence, AsyncDesktopBoundOAuthCredentialPersistence, @unchecked Sendable {
-    var legacyValue: StoredOAuthTokens?
+private final class BoundMemoryOAuthTokenStore: AsyncDesktopBoundOAuthCredentialPersistence, @unchecked Sendable {
     var boundValue: StoredOAuthCredential?
+    var syncBoundSaveCount = 0
+    var asyncBoundSaveCount = 0
 
-    func save(_ tokens: OAuthTokens, savedAt: Date) throws {
-        legacyValue = StoredOAuthTokens(tokens: tokens, savedAt: savedAt)
+    func saveBound(_ credential: StoredOAuthCredential) throws {
+        syncBoundSaveCount += 1
+        boundValue = credential
     }
 
-    func read() throws -> StoredOAuthTokens? { legacyValue }
-    func delete() throws { legacyValue = nil; boundValue = nil }
-    func saveAsync(_ tokens: OAuthTokens, savedAt: Date) async throws { try save(tokens, savedAt: savedAt) }
-    func readAsync() async throws -> StoredOAuthTokens? { legacyValue }
-    func deleteAsync() async throws { try delete() }
-    func saveBound(_ credential: StoredOAuthCredential) throws { boundValue = credential }
     func readBound() throws -> StoredOAuthCredential? { boundValue }
-    func saveBoundAsync(_ credential: StoredOAuthCredential) async throws { boundValue = credential }
+    func deleteBound() throws { boundValue = nil }
+
+    func saveBoundAsync(_ credential: StoredOAuthCredential) async throws {
+        asyncBoundSaveCount += 1
+        boundValue = credential
+    }
+
     func readBoundAsync() async throws -> StoredOAuthCredential? { boundValue }
-}
-
-private final class MemoryOAuthTokenStore: DesktopOAuthTokenPersistence, @unchecked Sendable {
-    var value: StoredOAuthTokens?
-
-    func save(_ tokens: OAuthTokens, savedAt: Date) throws {
-        value = StoredOAuthTokens(tokens: tokens, savedAt: savedAt)
-    }
-
-    func read() throws -> StoredOAuthTokens? { value }
-    func delete() throws { value = nil }
-}
-
-private final class AsyncMemoryOAuthTokenStore: DesktopOAuthTokenPersistence, AsyncDesktopOAuthTokenPersistence, @unchecked Sendable {
-    var value: StoredOAuthTokens?
-    var syncSaveCount = 0
-    var asyncSaveCount = 0
-
-    func save(_ tokens: OAuthTokens, savedAt: Date) throws {
-        syncSaveCount += 1
-        value = StoredOAuthTokens(tokens: tokens, savedAt: savedAt)
-    }
-
-    func saveAsync(_ tokens: OAuthTokens, savedAt: Date) async throws {
-        asyncSaveCount += 1
-        value = StoredOAuthTokens(tokens: tokens, savedAt: savedAt)
-    }
-
-    func read() throws -> StoredOAuthTokens? { value }
-    func readAsync() async throws -> StoredOAuthTokens? { value }
-    func delete() throws { value = nil }
-    func deleteAsync() async throws { value = nil }
 }
 
 private struct FixedLifecycleIdentity: DesktopDeviceIdentity {

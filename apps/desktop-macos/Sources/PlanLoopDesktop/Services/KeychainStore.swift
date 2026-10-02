@@ -84,22 +84,6 @@ final class DetachedKeychainExecutor: KeychainAsyncExecutor, @unchecked Sendable
     }
 }
 
-/// Executes an interactive Keychain operation on the foreground AppKit queue.
-/// The command-mode Desktop path performs its network work in a detached task,
-/// but Security/LocalAuthentication must execute on the same foreground queue
-/// that owns the running NSApplication event loop so macOS can present its
-/// prompt instead of failing closed in a background context.
-final class ForegroundKeychainExecutor: KeychainAsyncExecutor, @unchecked Sendable {
-    func execute<T: Sendable>(_ operation: @escaping @Sendable () throws -> T) async throws -> T {
-        if pthread_main_np() != 0 {
-            return try operation()
-        }
-        return try DispatchQueue.main.sync {
-            try operation()
-        }
-    }
-}
-
 final class SystemKeychainSecurityAPI: KeychainSecurityAPI, @unchecked Sendable {
     func update(
         data: Data,
@@ -120,13 +104,6 @@ final class SystemKeychainSecurityAPI: KeychainSecurityAPI, @unchecked Sendable 
     ) -> OSStatus {
         var query = keyQuery(service: service, account: account)
         query[kSecValueData as String] = data
-        if service == PlatformBootstrapOperatorSecretScope.keychainService {
-            // The operator key is only usable while this device is unlocked;
-            // it is not synchronizable and is never placed in a shared access
-            // group.  Existing OAuth/device/tunnel namespaces keep their
-            // established semantics.
-            query[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-        }
         addAuthenticationContext(authenticationContext, to: &query)
         return SecItemAdd(query as CFDictionary, nil)
     }
@@ -343,21 +320,11 @@ final class KeychainStore: @unchecked Sendable {
     }
 }
 
-struct StoredOAuthTokens: Codable {
-    let tokens: OAuthTokens
-    let savedAt: Date
-
-    var isExpired: Bool {
-        guard let expiresIn = tokens.expiresIn else { return false }
-        return savedAt.addingTimeInterval(TimeInterval(expiresIn)) <= Date()
-    }
-}
-
 /// A persisted OAuth credential is only reusable when it is bound to the
 /// exact provider contract and organization for which it was obtained.
 ///
-/// This is deliberately separate from `StoredOAuthTokens`: records written by
-/// older builds contain no binding metadata and must remain untrusted.
+/// Records written by older builds contain no binding metadata, fail this
+/// strict decoder, and remain untouched in Keychain.
 struct StoredOAuthCredential: Codable, Sendable {
     static let currentSchemaVersion = 1
     static let desktopIdentityTokenPurpose = "desktop_identity"
@@ -530,34 +497,6 @@ final class OAuthTokenStore: @unchecked Sendable {
         self.account = account
     }
 
-    func save(_ tokens: OAuthTokens, savedAt: Date = Date()) throws {
-        let data = try JSONEncoder().encode(StoredOAuthTokens(tokens: tokens, savedAt: savedAt))
-        try keychain.saveData(data, service: service, account: account)
-    }
-
-    func saveAsync(_ tokens: OAuthTokens, savedAt: Date = Date()) async throws {
-        let data = try JSONEncoder().encode(StoredOAuthTokens(tokens: tokens, savedAt: savedAt))
-        try await keychain.saveDataAsync(data, service: service, account: account)
-    }
-
-    func read() throws -> StoredOAuthTokens? {
-        guard let data = try keychain.readData(service: service, account: account) else { return nil }
-        return try JSONDecoder().decode(StoredOAuthTokens.self, from: data)
-    }
-
-    func readAsync() async throws -> StoredOAuthTokens? {
-        guard let data = try await keychain.readDataAsync(service: service, account: account) else { return nil }
-        return try JSONDecoder().decode(StoredOAuthTokens.self, from: data)
-    }
-
-    func delete() throws {
-        try keychain.deleteData(service: service, account: account)
-    }
-
-    func deleteAsync() async throws {
-        try await keychain.deleteDataAsync(service: service, account: account)
-    }
-
     func saveBound(_ credential: StoredOAuthCredential) throws {
         let data = try JSONEncoder().encode(credential)
         try keychain.saveData(data, service: service, account: account)
@@ -576,5 +515,9 @@ final class OAuthTokenStore: @unchecked Sendable {
     func readBoundAsync() async throws -> StoredOAuthCredential? {
         guard let data = try await keychain.readDataAsync(service: service, account: account) else { return nil }
         return try JSONDecoder().decode(StoredOAuthCredential.self, from: data)
+    }
+
+    func deleteBound() throws {
+        try keychain.deleteData(service: service, account: account)
     }
 }

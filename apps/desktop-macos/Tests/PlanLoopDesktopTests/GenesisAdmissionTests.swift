@@ -298,7 +298,7 @@ private final class ExplicitGenesisSpy: DesktopIdentityCloudAPI, DesktopGenesisA
         return GenesisAdmissionResponseFixture.make(input: input, created: true)
     }
 
-    func discoverProvider(organizationSlug: String) async throws -> OAuthProviderMetadata { fatalError() }
+    func discoverPlanLoopHumanAuth() async throws -> OAuthProviderMetadata { fatalError() }
     func requestEnrollmentChallenge(accessToken: String, deviceId: String, organizationId: String, workspaceId: String, membershipId: String) async throws -> EnrollmentChallengeResponse { fatalError() }
     func enroll(accessToken: String, deviceId: String, organizationId: String, workspaceId: String, membershipId: String, idempotencyKey: String, challengeId: String, nonce: String, issuedAt: String) async throws -> EnrollmentResponse { fatalError() }
     func enrollmentStatus(accessToken: String, requestId: String) async throws -> EnrollmentStatusResponse { fatalError() }

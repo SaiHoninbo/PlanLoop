@@ -13,7 +13,7 @@ enum DesktopRepositoryAuthorityOperation: Sendable {
 }
 
 protocol DesktopIdentityCloudAPI: Sendable {
-    func discoverProvider(organizationSlug: String) async throws -> OAuthProviderMetadata
+    func discoverPlanLoopHumanAuth() async throws -> OAuthProviderMetadata
     func requestEnrollmentChallenge(
         accessToken: String,
         deviceId: String,
@@ -54,13 +54,6 @@ protocol DesktopIdentityCloudAPI: Sendable {
         runtimeVersion: String,
     ) async throws -> HeartbeatResponse
     func closeControlSession(accessToken: String, sessionId: String) async throws
-}
-
-/// Product-owned authentication contract. The returned metadata points only
-/// at PlanLoop Cloud's broker endpoints; upstream issuer/client/JWKS details
-/// remain server-side.
-protocol DesktopPlanLoopHumanAuthCloudAPI: Sendable {
-    func discoverPlanLoopHumanAuth() async throws -> OAuthProviderMetadata
 }
 
 /// Optional transport bootstrap capability. Keeping this separate from the
@@ -207,33 +200,21 @@ protocol AsyncDesktopDeviceIdentity: DesktopDeviceIdentity, AsyncDeviceProofSign
     func enrollmentIdempotencyKeyAsync(membershipId: String) async throws -> String
 }
 
-protocol DesktopOAuthTokenPersistence: Sendable {
-    func save(_ tokens: OAuthTokens, savedAt: Date) throws
-    func read() throws -> StoredOAuthTokens?
-    func delete() throws
-}
-
-protocol AsyncDesktopOAuthTokenPersistence: DesktopOAuthTokenPersistence {
-    func saveAsync(_ tokens: OAuthTokens, savedAt: Date) async throws
-    func readAsync() async throws -> StoredOAuthTokens?
-    func deleteAsync() async throws
-}
-
-/// Marker contract for token stores that can persist and retrieve credentials
-/// bound to an exact OAuth provider and organization. Legacy token stores only
-/// expose `StoredOAuthTokens` and are intentionally never trusted for resume.
-protocol DesktopBoundOAuthCredentialPersistence: DesktopOAuthTokenPersistence {
+/// Credentials are stored only when bound to the exact provider contract and
+/// organization. Lifecycle callers use the async Keychain path for reads and
+/// writes, while explicit sign-out uses the synchronous delete operation.
+protocol DesktopBoundOAuthCredentialPersistence: Sendable {
     func saveBound(_ credential: StoredOAuthCredential) throws
     func readBound() throws -> StoredOAuthCredential?
+    func deleteBound() throws
 }
 
-protocol AsyncDesktopBoundOAuthCredentialPersistence: DesktopBoundOAuthCredentialPersistence, AsyncDesktopOAuthTokenPersistence {
+protocol AsyncDesktopBoundOAuthCredentialPersistence: DesktopBoundOAuthCredentialPersistence {
     func saveBoundAsync(_ credential: StoredOAuthCredential) async throws
     func readBoundAsync() async throws -> StoredOAuthCredential?
 }
 
 extension CloudDeviceClient: DesktopIdentityCloudAPI {}
-extension CloudDeviceClient: DesktopPlanLoopHumanAuthCloudAPI {}
 extension CloudDeviceClient: DesktopManagedTransportBootstrapCloudAPI {}
 extension CloudDeviceClient: DesktopProviderGoalAdoptionCloudAPI {}
 extension CloudDeviceClient: DesktopGenesisAdmissionCloudAPI {}
@@ -246,8 +227,6 @@ extension CloudDeviceClient: DesktopRawAuthoritativeEngineeringWorkStatusCloudAP
 extension OAuthPKCEClient: DesktopOAuthAPI {}
 extension DeviceIdentityStore: DesktopDeviceIdentity {}
 extension DeviceIdentityStore: AsyncDesktopDeviceIdentity {}
-extension OAuthTokenStore: DesktopOAuthTokenPersistence {}
-extension OAuthTokenStore: AsyncDesktopOAuthTokenPersistence {}
 extension OAuthTokenStore: DesktopBoundOAuthCredentialPersistence {}
 extension OAuthTokenStore: AsyncDesktopBoundOAuthCredentialPersistence {}
 
@@ -330,7 +309,7 @@ private struct ActiveDesktopLeaseContext: Sendable {
 enum DesktopIdentityLifecycleError: LocalizedError, Equatable {
     case invalidConfiguration
     case invalidBootstrapConfiguration
-    case providerDiscoveryFailed
+    case humanAuthDiscoveryFailed
     case providerContractInvalid
     case oauthCredentialInvalid
     case responseBindingMismatch
@@ -356,7 +335,7 @@ enum DesktopIdentityLifecycleError: LocalizedError, Equatable {
         switch self {
         case .invalidConfiguration: return "Desktop identity 設定不完整或不是合法 Cloud binding"
         case .invalidBootstrapConfiguration: return "Desktop 尚未設定合法的 Cloud bootstrap（需 HTTPS Cloud URL 與 organization slug）"
-        case .providerDiscoveryFailed: return "Cloud OAuth provider discovery 失敗"
+        case .humanAuthDiscoveryFailed: return "PlanLoop Cloud 人員登入設定讀取失敗；尚未開始 OAuth 授權"
         case .providerContractInvalid: return "Cloud OAuth provider 未提供 PKCE S256 contract"
         case .oauthCredentialInvalid: return "OAuth credential contract 無法安全驗證"
         case .responseBindingMismatch: return "Cloud 回應與 Desktop identity binding 不一致"
@@ -550,7 +529,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
     private(set) var stopInvocationCount = 0
 
     private let identity: any DesktopDeviceIdentity
-    private let tokenStore: any DesktopOAuthTokenPersistence
+    private let tokenStore: any AsyncDesktopBoundOAuthCredentialPersistence
     private let cloudFactory: (URL, any DeviceProofSigner) -> any DesktopIdentityCloudAPI
     private let oauthFactory: @MainActor (OAuthConfiguration) -> any DesktopOAuthAPI
     private let managedRuntimeStore: ManagedMCPRuntimeConfigurationStoring?
@@ -588,7 +567,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
 
     init(
         identity: any DesktopDeviceIdentity = DeviceIdentityStore(),
-        tokenStore: any DesktopOAuthTokenPersistence = OAuthTokenStore(),
+        tokenStore: any AsyncDesktopBoundOAuthCredentialPersistence = OAuthTokenStore(),
         cloudFactory: @escaping (URL, any DeviceProofSigner) -> any DesktopIdentityCloudAPI = { url, identity in
             CloudDeviceClient(baseURL: url, identity: identity)
         },
@@ -1339,13 +1318,9 @@ final class DesktopIdentityLifecycleService: ObservableObject {
 
         let provider: OAuthProviderMetadata
         do {
-            if let firstPartyCloud = cloud as? any DesktopPlanLoopHumanAuthCloudAPI {
-                provider = try await firstPartyCloud.discoverPlanLoopHumanAuth()
-            } else {
-                provider = try await cloud.discoverProvider(organizationSlug: configuration.organizationSlug)
-            }
+            provider = try await cloud.discoverPlanLoopHumanAuth()
         } catch {
-            throw DesktopIdentityLifecycleError.providerDiscoveryFailed
+            throw DesktopIdentityLifecycleError.humanAuthDiscoveryFailed
         }
         guard provider.pkceMethod == "S256", !provider.canonicalAudience.isEmpty else {
             throw DesktopIdentityLifecycleError.providerContractInvalid
@@ -1420,7 +1395,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
     func signOut() {
         stop()
         do {
-            try tokenStore.delete()
+            try tokenStore.deleteBound()
         } catch {
             snapshot.state = .failed
             snapshot.message = "OAuth credentials 清除失敗：\(error.localizedDescription)"
@@ -1840,27 +1815,13 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         }
         trace("cloudClient.created", detail: "host=\(bootstrapConfiguration.cloudBaseURL.host ?? "-")")
         let provider: OAuthProviderMetadata
-        if let firstPartyCloud = cloud as? any DesktopPlanLoopHumanAuthCloudAPI {
-            do {
-                provider = try await firstPartyCloud.discoverPlanLoopHumanAuth()
-            } catch {
-                trace("planLoopHumanAuth.failed", detail: "errorType=\(String(reflecting: type(of: error)))")
-                throw DesktopIdentityLifecycleError.providerDiscoveryFailed
-            }
-            trace("planLoopHumanAuth.ready", detail: "providerMetadata=cloud-owned")
-        } else {
-            // Compatibility seam for test doubles and explicitly legacy
-            // callers. The production CloudDeviceClient always implements the
-            // Cloud-owned contract above, so normal Desktop login never needs
-            // provider discovery to reach an external IdP.
-            do {
-                provider = try await cloud.discoverProvider(organizationSlug: bootstrapConfiguration.organizationSlug)
-            } catch {
-                trace("providerDiscovery.failed", detail: "errorType=\(String(reflecting: type(of: error)))")
-                throw DesktopIdentityLifecycleError.providerDiscoveryFailed
-            }
-            trace("providerDiscovery.completed", detail: "legacy-compatibility")
+        do {
+            provider = try await cloud.discoverPlanLoopHumanAuth()
+        } catch {
+            trace("planLoopHumanAuth.failed", detail: "errorType=\(String(reflecting: type(of: error)))")
+            throw DesktopIdentityLifecycleError.humanAuthDiscoveryFailed
         }
+        trace("planLoopHumanAuth.ready", detail: "providerMetadata=cloud-owned")
         guard provider.pkceMethod == "S256", !provider.canonicalAudience.isEmpty else {
             throw DesktopIdentityLifecycleError.providerContractInvalid
         }
@@ -1914,23 +1875,15 @@ final class DesktopIdentityLifecycleService: ObservableObject {
                 provider: provider,
                 accessToken: accessToken,
             )
-            let credential = try makeStoredCredential(
+            guard let credential = try? makeStoredCredential(
                 tokens: tokens,
                 provider: provider,
                 configuration: configuration,
                 savedAt: Date(),
-            )
-            // Production uses the bound credential store. Test and recovery
-            // clients may expose only an in-memory token store; keeping this
-            // credential in the lifecycle owner is still safe and lets the
-            // rest of the authority flow proceed without weakening its shape.
-            if tokenStore is any DesktopBoundOAuthCredentialPersistence {
-                try await saveBoundCredential(credential)
-            } else if let asyncTokenStore = tokenStore as? any AsyncDesktopOAuthTokenPersistence {
-                try await asyncTokenStore.saveAsync(tokens, savedAt: Date())
-            } else {
-                try tokenStore.save(tokens, savedAt: Date())
+            ) else {
+                throw DesktopIdentityLifecycleError.oauthCredentialInvalid
             }
+            try await saveBoundCredential(credential)
             activeCredential = credential
             trace("freshSessionWorkContext.resolved", detail: "workspace=\(configuration.workspaceId)")
         }
@@ -2578,37 +2531,26 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         let authorization = try await oauth.authorize(state: UUID().uuidString)
         let tokens = try await oauth.exchangeCode(authorization.code, verifier: authorization.verifier)
         if let configuration {
-            if tokenStore is any DesktopBoundOAuthCredentialPersistence {
-                guard let credential = try? makeStoredCredential(
-                    tokens: tokens,
-                    provider: provider,
-                    configuration: configuration,
-                    savedAt: Date(),
-                ) else {
-                    throw DesktopIdentityLifecycleError.oauthCredentialInvalid
-                }
-                try await saveBoundCredential(credential)
-            } else if let asyncTokenStore = tokenStore as? any AsyncDesktopOAuthTokenPersistence {
-                try await asyncTokenStore.saveAsync(tokens, savedAt: Date())
-            } else {
-                try tokenStore.save(tokens, savedAt: Date())
+            guard let credential = try? makeStoredCredential(
+                tokens: tokens,
+                provider: provider,
+                configuration: configuration,
+                savedAt: Date(),
+            ) else {
+                throw DesktopIdentityLifecycleError.oauthCredentialInvalid
             }
+            try await saveBoundCredential(credential)
         } else {
-            // Do not persist even a generic token before the Cloud
-            // organization/workspace binding is resolved. The caller will
-            // persist the appropriate token shape after that readback.
+            // Do not persist credentials before the Cloud
+            // organization/workspace binding is resolved.
             trace("oauthCredential.deferred", detail: "awaiting_authoritative_work_context")
         }
         return tokens
     }
 
     private func readBoundCredential() async -> StoredOAuthCredential? {
-        guard let boundStore = tokenStore as? any DesktopBoundOAuthCredentialPersistence else { return nil }
         do {
-            if let asyncStore = boundStore as? any AsyncDesktopBoundOAuthCredentialPersistence {
-                return try await asyncStore.readBoundAsync()
-            }
-            return try boundStore.readBound()
+            return try await tokenStore.readBoundAsync()
         } catch {
             trace("oauthCredential.read.failed", detail: "errorType=\(String(reflecting: type(of: error)))")
             return nil
@@ -2616,14 +2558,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
     }
 
     private func saveBoundCredential(_ credential: StoredOAuthCredential) async throws {
-        guard let boundStore = tokenStore as? any DesktopBoundOAuthCredentialPersistence else {
-            throw StoredOAuthCredentialError.invalid
-        }
-        if let asyncStore = boundStore as? any AsyncDesktopBoundOAuthCredentialPersistence {
-            try await asyncStore.saveBoundAsync(credential)
-        } else {
-            try boundStore.saveBound(credential)
-        }
+        try await tokenStore.saveBoundAsync(credential)
     }
 
     private func makeStoredCredential(

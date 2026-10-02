@@ -18,12 +18,12 @@ struct LifecycleTraceFileChannelTests {
 
         let channel = try LifecycleTraceFileChannel(directoryURL: directory)
         channel.append(stage: "lifecycleTask.enter")
-        channel.append(stage: "providerDiscovery.request.created")
+        channel.append(stage: "planLoopHumanAuth.ready")
         // The removed vendor-specific userinfo probe is intentionally no
         // longer part of the lifecycle allowlist.
         channel.append(stage: "legacyUserInfoProbe.started")
         channel.append(stage: "legacyUserInfoProbe.completed")
-        channel.append(stage: "providerDiscovery.request.created requestId=forbidden")
+        channel.append(stage: "planLoopHumanAuth.ready requestId=forbidden")
 
         let directoryAttributes = try FileManager.default.attributesOfItem(atPath: channel.directoryURL.path)
         let fileAttributes = try FileManager.default.attributesOfItem(atPath: channel.fileURL.path)
@@ -32,7 +32,7 @@ struct LifecycleTraceFileChannelTests {
         let lines = try String(contentsOf: channel.fileURL, encoding: .utf8)
             .split(separator: "\n")
             .map { try JSONDecoder().decode(StageRecord.self, from: Data($0.utf8)) }
-        #expect(lines.map(\.stage) == ["lifecycleTask.enter", "providerDiscovery.request.created"])
+        #expect(lines.map(\.stage) == ["lifecycleTask.enter", "planLoopHumanAuth.ready"])
         #expect(lines.map(\.sequence) == [1, 2])
         #expect(lines.allSatisfy { $0.schemaVersion == 1 && !$0.timestamp.isEmpty })
         #expect(lines.allSatisfy { $0.keys == ["schemaVersion", "sequence", "timestamp", "stage"] })
