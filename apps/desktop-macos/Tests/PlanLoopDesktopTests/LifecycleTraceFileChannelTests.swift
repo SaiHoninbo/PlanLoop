@@ -91,6 +91,47 @@ struct LifecycleTraceFileChannelTests {
         #expect(records.allSatisfy { $0.schemaVersion == 1 && !$0.timestamp.isEmpty })
     }
 
+    @Test
+    func persistsOnlyBoundedPostFreshSessionOperationStagesAndStageOnlyRecords() throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let channel = try LifecycleTraceFileChannel(directoryURL: directory)
+        let allowedStages = [
+            "deviceEnrollment.challenge.started",
+            "deviceEnrollment.challenge.rejected",
+            "deviceEnrollment.challenge.accepted",
+            "deviceEnrollment.activeDeviceRecovery.started",
+            "deviceEnrollment.submission.started",
+            "deviceEnrollment.submission.rejected",
+            "deviceEnrollment.submission.accepted",
+            "deviceEnrollment.status.started",
+            "deviceEnrollment.status.rejected",
+            "deviceEnrollment.status.accepted",
+            "desktopLease.acquire.started",
+            "desktopLease.acquire.rejected",
+            "desktopLease.acquire.accepted",
+            "desktopLease.acquire.skipped",
+            "desktopLease.acquire.unavailable",
+            "controlAuthority.establish.started",
+            "controlAuthority.establish.rejected",
+            "controlAuthority.establish.accepted",
+        ]
+        for stage in allowedStages {
+            channel.append(stage: stage)
+        }
+        channel.append(stage: "deviceEnrollment.challenge.started detail=private")
+        channel.append(stage: "deviceEnrollment.arbitrary")
+
+        let records = try String(contentsOf: channel.fileURL, encoding: .utf8)
+            .split(separator: "\n")
+            .map { try JSONDecoder().decode(StageRecord.self, from: Data($0.utf8)) }
+        #expect(records.map(\.stage) == allowedStages)
+        #expect(records.map(\.sequence) == Array(1...allowedStages.count))
+        #expect(records.allSatisfy { $0.keys == ["schemaVersion", "sequence", "timestamp", "stage"] })
+        #expect(records.allSatisfy { $0.schemaVersion == 1 && !$0.timestamp.isEmpty })
+    }
+
     private struct StageRecord: Decodable {
         let schemaVersion: Int
         let sequence: Int

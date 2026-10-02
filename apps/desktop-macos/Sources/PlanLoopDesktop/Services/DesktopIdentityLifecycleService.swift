@@ -1911,6 +1911,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         snapshot.deviceId = deviceId
         snapshot.message = "正在建立 Cloud enrollment challenge…"
         let challenge: EnrollmentChallengeResponse
+        trace("deviceEnrollment.challenge.started")
         do {
             challenge = try await cloud.requestEnrollmentChallenge(
                 accessToken: accessToken,
@@ -1919,52 +1920,80 @@ final class DesktopIdentityLifecycleService: ObservableObject {
                 workspaceId: configuration.workspaceId,
                 membershipId: configuration.membershipId,
             )
-        } catch let error as CloudDeviceClientError where error.isActiveDeviceReenrollmentForbidden {
-            snapshot.message = "Cloud 已確認此 installation 的 ACTIVE device，正在恢復既有 authority session…"
-            try await acquireDesktopLeaseIfAvailable(
-                cloud: cloud,
-                accessToken: accessToken,
-                deviceId: deviceId,
-                configuration: configuration,
-            )
-            try await establishActiveAuthority(
-                cloud: cloud,
-                accessToken: accessToken,
-                deviceId: deviceId,
-                deviceStatus: "ACTIVE",
-                configuration: configuration,
-                provider: provider,
-                repositoryOperation: repositoryOperation,
-            )
-            return
+        } catch {
+            if let cloudError = error as? CloudDeviceClientError, cloudError.statusCode != nil {
+                trace("deviceEnrollment.challenge.rejected")
+                if cloudError.isActiveDeviceReenrollmentForbidden {
+                    trace("deviceEnrollment.activeDeviceRecovery.started")
+                    snapshot.message = "Cloud 已確認此 installation 的 ACTIVE device，正在恢復既有 authority session…"
+                    try await acquireDesktopLeaseIfAvailable(
+                        cloud: cloud,
+                        accessToken: accessToken,
+                        deviceId: deviceId,
+                        configuration: configuration,
+                    )
+                    try await establishActiveAuthorityWithStageTrace(
+                        cloud: cloud,
+                        accessToken: accessToken,
+                        deviceId: deviceId,
+                        deviceStatus: "ACTIVE",
+                        configuration: configuration,
+                        provider: provider,
+                        repositoryOperation: repositoryOperation,
+                    )
+                    return
+                }
+            }
+            throw error
         }
         guard challenge.deviceId == deviceId,
               challenge.organizationId == configuration.organizationId,
               challenge.workspaceId == configuration.workspaceId else {
             throw DesktopIdentityLifecycleError.responseBindingMismatch
         }
+        trace("deviceEnrollment.challenge.accepted")
 
         let issuedAt = ISO8601DateFormatter().string(from: Date())
-        let enrollment = try await cloud.enroll(
-            accessToken: accessToken,
-            deviceId: deviceId,
-            organizationId: configuration.organizationId,
-            workspaceId: configuration.workspaceId,
-            membershipId: configuration.membershipId,
-            idempotencyKey: idempotencyKey,
-            challengeId: challenge.challengeId,
-            nonce: challenge.nonce,
-            issuedAt: issuedAt,
-        )
+        trace("deviceEnrollment.submission.started")
+        let enrollment: EnrollmentResponse
+        do {
+            enrollment = try await cloud.enroll(
+                accessToken: accessToken,
+                deviceId: deviceId,
+                organizationId: configuration.organizationId,
+                workspaceId: configuration.workspaceId,
+                membershipId: configuration.membershipId,
+                idempotencyKey: idempotencyKey,
+                challengeId: challenge.challengeId,
+                nonce: challenge.nonce,
+                issuedAt: issuedAt,
+            )
+        } catch {
+            if let cloudError = error as? CloudDeviceClientError, cloudError.statusCode != nil {
+                trace("deviceEnrollment.submission.rejected")
+            }
+            throw error
+        }
         guard enrollment.deviceId == deviceId else { throw DesktopIdentityLifecycleError.responseBindingMismatch }
+        trace("deviceEnrollment.submission.accepted")
 
-        let status = try await cloud.enrollmentStatus(accessToken: accessToken, requestId: enrollment.requestId)
+        trace("deviceEnrollment.status.started")
+        let status: EnrollmentStatusResponse
+        do {
+            status = try await cloud.enrollmentStatus(accessToken: accessToken, requestId: enrollment.requestId)
+        } catch {
+            if let cloudError = error as? CloudDeviceClientError, cloudError.statusCode != nil {
+                trace("deviceEnrollment.status.rejected")
+            }
+            throw error
+        }
         guard status.requestId == enrollment.requestId,
               status.deviceId == deviceId else {
             throw DesktopIdentityLifecycleError.responseBindingMismatch
         }
         switch status.requestStatus {
         case "PENDING":
+            trace("deviceEnrollment.status.accepted")
             snapshot.state = .awaitingApproval
             pendingEnrollmentContext = PendingEnrollmentApprovalContext(
                 accessToken: accessToken,
@@ -1977,12 +2006,16 @@ final class DesktopIdentityLifecycleService: ObservableObject {
             snapshot.message = "等待 workspace owner／admin 核准；請按「核准此裝置 enrollment」；heartbeat 與 session 均保持停止"
             return
         case "REJECTED", "EXPIRED", "CANCELLED":
+            trace("deviceEnrollment.status.rejected")
             throw DesktopIdentityLifecycleError.deviceNotActive
         case "APPROVED":
             guard status.deviceStatus == "ACTIVE" else {
+                trace("deviceEnrollment.status.rejected")
                 throw DesktopIdentityLifecycleError.deviceNotActive
             }
+            trace("deviceEnrollment.status.accepted")
         default:
+            trace("deviceEnrollment.status.rejected")
             throw DesktopIdentityLifecycleError.responseBindingMismatch
         }
 
@@ -1992,7 +2025,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
             deviceId: deviceId,
             configuration: configuration,
         )
-        try await establishActiveAuthority(
+        try await establishActiveAuthorityWithStageTrace(
             cloud: cloud,
             accessToken: accessToken,
             deviceId: deviceId,
@@ -2039,7 +2072,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
                 deviceId: context.deviceId,
                 configuration: context.configuration,
             )
-            try await establishActiveAuthority(
+            try await establishActiveAuthorityWithStageTrace(
                 cloud: cloud,
                 accessToken: context.accessToken,
                 deviceId: context.deviceId,
@@ -2062,9 +2095,14 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         deviceId: String,
         configuration: DesktopIdentityLifecycleConfiguration,
     ) async throws {
+        trace("desktopLease.acquire.started")
         try await awaitPendingDesktopLeaseRelease()
         guard let leaseCloud = cloud as? any DesktopLeaseCloudAPI else {
-            if managedRuntimeStore != nil { throw DesktopIdentityLifecycleError.desktopLeaseUnavailable }
+            if managedRuntimeStore != nil {
+                trace("desktopLease.acquire.unavailable")
+                throw DesktopIdentityLifecycleError.desktopLeaseUnavailable
+            }
+            trace("desktopLease.acquire.skipped")
             return
         }
         do {
@@ -2091,9 +2129,16 @@ final class DesktopIdentityLifecycleService: ObservableObject {
                 workspaceId: configuration.workspaceId,
                 membershipId: configuration.membershipId,
             )
+            trace("desktopLease.acquire.accepted")
             trace("desktopLease.acquired", detail: "device=\(deviceId)")
-        } catch let error as CloudDeviceClientError where error.isDesktopConcurrencyLimitReached {
-            throw DesktopIdentityLifecycleError.desktopConcurrencyLimitReached
+        } catch {
+            if let cloudError = error as? CloudDeviceClientError, cloudError.statusCode != nil {
+                trace("desktopLease.acquire.rejected")
+                if cloudError.isDesktopConcurrencyLimitReached {
+                    throw DesktopIdentityLifecycleError.desktopConcurrencyLimitReached
+                }
+            }
+            throw error
         }
     }
 
@@ -2340,6 +2385,35 @@ final class DesktopIdentityLifecycleService: ObservableObject {
             detail: "repositoryCount=\(bindings.count); operation=\(operationDetail)",
         )
         return bindings
+    }
+
+    private func establishActiveAuthorityWithStageTrace(
+        cloud: any DesktopIdentityCloudAPI,
+        accessToken: String,
+        deviceId: String,
+        deviceStatus: String,
+        configuration: DesktopIdentityLifecycleConfiguration,
+        provider: OAuthProviderMetadata,
+        repositoryOperation: DesktopRepositoryAuthorityOperation,
+    ) async throws {
+        trace("controlAuthority.establish.started")
+        do {
+            try await establishActiveAuthority(
+                cloud: cloud,
+                accessToken: accessToken,
+                deviceId: deviceId,
+                deviceStatus: deviceStatus,
+                configuration: configuration,
+                provider: provider,
+                repositoryOperation: repositoryOperation,
+            )
+            trace("controlAuthority.establish.accepted")
+        } catch {
+            if let cloudError = error as? CloudDeviceClientError, cloudError.statusCode != nil {
+                trace("controlAuthority.establish.rejected")
+            }
+            throw error
+        }
     }
 
     private func establishActiveAuthority(

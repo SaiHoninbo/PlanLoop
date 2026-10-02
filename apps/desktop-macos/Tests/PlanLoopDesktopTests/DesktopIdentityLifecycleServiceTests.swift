@@ -404,11 +404,14 @@ struct DesktopIdentityLifecycleServiceTests {
         let cloud = MockLifecycleCloud()
         let oauth = MockLifecycleOAuth()
         let tokenStore = BoundMemoryOAuthTokenStore()
+        let trace = try makeFreshSessionTraceChannel()
+        defer { try? FileManager.default.removeItem(at: trace.directory) }
         let service = DesktopIdentityLifecycleService(
             identity: FixedLifecycleIdentity(),
             tokenStore: tokenStore,
             cloudFactory: { _, _ in cloud },
             oauthFactory: { _ in oauth },
+            lifecycleTraceFileChannel: trace.channel,
             heartbeatIntervalNanoseconds: 1_000_000,
         )
         var authorities: [DesktopIdentityAuthority?] = []
@@ -430,6 +433,23 @@ struct DesktopIdentityLifecycleServiceTests {
         #expect(service.snapshot.sessionId == MockLifecycleCloud.session)
         #expect(authorities.compactMap { $0 }.last?.sessionId == MockLifecycleCloud.session)
         #expect(heartbeatCallbacks > 0)
+        let operationStages = try persistedStages(from: trace.channel).filter {
+            $0.hasPrefix("deviceEnrollment.")
+                || $0.hasPrefix("desktopLease.acquire.")
+                || $0.hasPrefix("controlAuthority.establish.")
+        }
+        #expect(operationStages == [
+            "deviceEnrollment.challenge.started",
+            "deviceEnrollment.challenge.accepted",
+            "deviceEnrollment.submission.started",
+            "deviceEnrollment.submission.accepted",
+            "deviceEnrollment.status.started",
+            "deviceEnrollment.status.accepted",
+            "desktopLease.acquire.started",
+            "desktopLease.acquire.accepted",
+            "controlAuthority.establish.started",
+            "controlAuthority.establish.accepted",
+        ])
 
         service.signOut()
         try await waitUntil { cloud.leaseReleaseCount == 1 }
@@ -443,11 +463,14 @@ struct DesktopIdentityLifecycleServiceTests {
     func activeDeviceReenrollmentResumesExistingAuthorityWithoutEnrollmentRetry() async throws {
         let cloud = MockLifecycleCloud()
         cloud.challengeError = CloudDeviceClientError.rejectedWithCode(409, "ACTIVE_DEVICE_REENROLLMENT_FORBIDDEN")
+        let trace = try makeFreshSessionTraceChannel()
+        defer { try? FileManager.default.removeItem(at: trace.directory) }
         let service = DesktopIdentityLifecycleService(
             identity: FixedLifecycleIdentity(),
             tokenStore: BoundMemoryOAuthTokenStore(),
             cloudFactory: { _, _ in cloud },
             oauthFactory: { _ in MockLifecycleOAuth() },
+            lifecycleTraceFileChannel: trace.channel,
             heartbeatIntervalNanoseconds: 1_000_000,
         )
 
@@ -461,6 +484,20 @@ struct DesktopIdentityLifecycleServiceTests {
         #expect(cloud.declarationCalls.isEmpty)
         #expect(cloud.bindingCount == 0)
         #expect(service.snapshot.sessionId == MockLifecycleCloud.session)
+        let operationStages = try persistedStages(from: trace.channel).filter {
+            $0.hasPrefix("deviceEnrollment.")
+                || $0.hasPrefix("desktopLease.acquire.")
+                || $0.hasPrefix("controlAuthority.establish.")
+        }
+        #expect(operationStages == [
+            "deviceEnrollment.challenge.started",
+            "deviceEnrollment.challenge.rejected",
+            "deviceEnrollment.activeDeviceRecovery.started",
+            "desktopLease.acquire.started",
+            "desktopLease.acquire.accepted",
+            "controlAuthority.establish.started",
+            "controlAuthority.establish.accepted",
+        ])
         service.stop()
     }
 
@@ -468,11 +505,14 @@ struct DesktopIdentityLifecycleServiceTests {
     func concurrencyLimitRejectionStopsBeforeSessionCreation() async throws {
         let cloud = MockLifecycleCloud()
         cloud.leaseError = CloudDeviceClientError.rejectedWithCode(409, "DESKTOP_CONCURRENCY_LIMIT_REACHED")
+        let trace = try makeFreshSessionTraceChannel()
+        defer { try? FileManager.default.removeItem(at: trace.directory) }
         let service = DesktopIdentityLifecycleService(
             identity: FixedLifecycleIdentity(),
             tokenStore: BoundMemoryOAuthTokenStore(),
             cloudFactory: { _, _ in cloud },
             oauthFactory: { _ in MockLifecycleOAuth() },
+            lifecycleTraceFileChannel: trace.channel,
         )
 
         service.start(configuration: Self.configuration())
@@ -481,17 +521,24 @@ struct DesktopIdentityLifecycleServiceTests {
         #expect(cloud.leaseAcquireCount == 1)
         #expect(cloud.createdSessionCount == 0)
         #expect(cloud.heartbeatCount == 0)
+        #expect(try persistedStages(from: trace.channel).filter { $0.hasPrefix("desktopLease.acquire.") } == [
+            "desktopLease.acquire.started",
+            "desktopLease.acquire.rejected",
+        ])
     }
 
     @Test
     func nonResume409FailsClosedWithoutEnrollmentRetry() async throws {
         let cloud = MockLifecycleCloud()
         cloud.challengeError = CloudDeviceClientError.rejectedWithCode(409, "ENROLLMENT_CHALLENGE_INVALID")
+        let trace = try makeFreshSessionTraceChannel()
+        defer { try? FileManager.default.removeItem(at: trace.directory) }
         let service = DesktopIdentityLifecycleService(
             identity: FixedLifecycleIdentity(),
             tokenStore: BoundMemoryOAuthTokenStore(),
             cloudFactory: { _, _ in cloud },
             oauthFactory: { _ in MockLifecycleOAuth() },
+            lifecycleTraceFileChannel: trace.channel,
         )
 
         service.start(configuration: Self.configuration())
@@ -501,6 +548,82 @@ struct DesktopIdentityLifecycleServiceTests {
         #expect(cloud.statusRequestCount == 0)
         #expect(cloud.createdSessionCount == 0)
         #expect(service.snapshot.sessionId.isEmpty)
+        #expect(try persistedStages(from: trace.channel).filter { $0.hasPrefix("deviceEnrollment.") } == [
+            "deviceEnrollment.challenge.started",
+            "deviceEnrollment.challenge.rejected",
+        ])
+    }
+
+    @Test
+    func controlAuthorityCloudRejectionIsStageTracedAndFailsClosed() async throws {
+        let cloud = MockLifecycleCloud()
+        cloud.controlSessionError = CloudDeviceClientError.rejectedWithCode(403, "CONTROL_SESSION_REJECTED")
+        let trace = try makeFreshSessionTraceChannel()
+        defer { try? FileManager.default.removeItem(at: trace.directory) }
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: BoundMemoryOAuthTokenStore(),
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+            lifecycleTraceFileChannel: trace.channel,
+        )
+
+        service.start(configuration: Self.configuration())
+        try await waitUntil { service.snapshot.state == .failed }
+
+        #expect(try persistedStages(from: trace.channel).filter { $0.hasPrefix("controlAuthority.establish.") } == [
+            "controlAuthority.establish.started",
+            "controlAuthority.establish.rejected",
+        ])
+        #expect(service.currentAuthority == nil)
+    }
+
+    @Test
+    func optionalDesktopLeaseIsStageTracedAsSkipped() async throws {
+        let cloud = MockLifecycleCloudWithoutDesktopLease()
+        let trace = try makeFreshSessionTraceChannel()
+        defer { try? FileManager.default.removeItem(at: trace.directory) }
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: BoundMemoryOAuthTokenStore(),
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+            lifecycleTraceFileChannel: trace.channel,
+            heartbeatIntervalNanoseconds: 1_000_000,
+        )
+
+        service.start(configuration: Self.configuration())
+        try await waitUntil { service.snapshot.state == .active }
+
+        #expect(try persistedStages(from: trace.channel).filter { $0.hasPrefix("desktopLease.acquire.") } == [
+            "desktopLease.acquire.started",
+            "desktopLease.acquire.skipped",
+        ])
+        service.stop()
+    }
+
+    @Test
+    func requiredDesktopLeaseWithoutCloudCapabilityIsStageTracedAsUnavailable() async throws {
+        let cloud = MockLifecycleCloudWithoutDesktopLease()
+        let trace = try makeFreshSessionTraceChannel()
+        defer { try? FileManager.default.removeItem(at: trace.directory) }
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: BoundMemoryOAuthTokenStore(),
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+            managedRuntimeStore: MockManagedRuntimeStore(),
+            lifecycleTraceFileChannel: trace.channel,
+        )
+
+        service.start(configuration: Self.configuration())
+        try await waitUntil { service.snapshot.state == .failed }
+
+        #expect(try persistedStages(from: trace.channel).filter { $0.hasPrefix("desktopLease.acquire.") } == [
+            "desktopLease.acquire.started",
+            "desktopLease.acquire.unavailable",
+        ])
+        #expect(try persistedStages(from: trace.channel).contains("controlAuthority.establish.started") == false)
     }
 
     @Test
@@ -2755,6 +2878,7 @@ private final class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseClo
     var heartbeatCount = 0
     var heartbeatError: Error?
     var challengeError: Error?
+    var controlSessionError: Error?
     var statusRequestCount = 0
     var requestStatus = "APPROVED"
     var deviceStatus = "ACTIVE"
@@ -3030,6 +3154,7 @@ private final class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseClo
         createdSessionCount += 1
         declarationCallCountAtSessionCreation = declarationCalls.count
         createdSessionDeviceId = deviceId
+        if let controlSessionError { throw controlSessionError }
         return ControlSessionResponse(sessionId: Self.session, workspaceId: workspaceId, deviceId: deviceId, projectRef: projectRef, repositoryId: sessionRepositoryId, activeGoalRef: sessionActiveGoalRef, authorityRevision: 1, status: "ACTIVE")
     }
 
@@ -3230,6 +3355,110 @@ private final class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseClo
     }
 
     func closeControlSession(accessToken: String, sessionId: String) async throws {}
+}
+
+private final class MockLifecycleCloudWithoutDesktopLease: DesktopIdentityCloudAPI, @unchecked Sendable {
+    private let base = MockLifecycleCloud()
+
+    func discoverPlanLoopHumanAuth() async throws -> OAuthProviderMetadata {
+        try await base.discoverPlanLoopHumanAuth()
+    }
+
+    func requestEnrollmentChallenge(
+        accessToken: String,
+        deviceId: String,
+        organizationId: String,
+        workspaceId: String,
+        membershipId: String,
+    ) async throws -> EnrollmentChallengeResponse {
+        try await base.requestEnrollmentChallenge(
+            accessToken: accessToken,
+            deviceId: deviceId,
+            organizationId: organizationId,
+            workspaceId: workspaceId,
+            membershipId: membershipId,
+        )
+    }
+
+    func enroll(
+        accessToken: String,
+        deviceId: String,
+        organizationId: String,
+        workspaceId: String,
+        membershipId: String,
+        idempotencyKey: String,
+        challengeId: String,
+        nonce: String,
+        issuedAt: String,
+    ) async throws -> EnrollmentResponse {
+        try await base.enroll(
+            accessToken: accessToken,
+            deviceId: deviceId,
+            organizationId: organizationId,
+            workspaceId: workspaceId,
+            membershipId: membershipId,
+            idempotencyKey: idempotencyKey,
+            challengeId: challengeId,
+            nonce: nonce,
+            issuedAt: issuedAt,
+        )
+    }
+
+    func enrollmentStatus(accessToken: String, requestId: String) async throws -> EnrollmentStatusResponse {
+        try await base.enrollmentStatus(accessToken: accessToken, requestId: requestId)
+    }
+
+    func approveEnrollment(accessToken: String, requestId: String) async throws -> EnrollmentApprovalResponse {
+        try await base.approveEnrollment(accessToken: accessToken, requestId: requestId)
+    }
+
+    func createControlSession(
+        accessToken: String,
+        deviceId: String,
+        workspaceId: String,
+        projectRef: String,
+    ) async throws -> ControlSessionResponse {
+        try await base.createControlSession(
+            accessToken: accessToken,
+            deviceId: deviceId,
+            workspaceId: workspaceId,
+            projectRef: projectRef,
+        )
+    }
+
+    func registerEndpoint(
+        accessToken: String,
+        deviceId: String,
+        endpointIdentity: String,
+    ) async throws -> EndpointRegistrationResponse {
+        try await base.registerEndpoint(
+            accessToken: accessToken,
+            deviceId: deviceId,
+            endpointIdentity: endpointIdentity,
+        )
+    }
+
+    func sendHeartbeat(
+        deviceId: String,
+        organizationId: String,
+        issuedAt: String,
+        nonce: String,
+        status: String,
+        runtimeVersion: String,
+    ) async throws -> HeartbeatResponse {
+        try await base.sendHeartbeat(
+            deviceId: deviceId,
+            organizationId: organizationId,
+            issuedAt: issuedAt,
+            nonce: nonce,
+            status: status,
+            runtimeVersion: runtimeVersion,
+        )
+    }
+
+    func closeControlSession(accessToken: String, sessionId: String) async throws {
+        try await base.closeControlSession(accessToken: accessToken, sessionId: sessionId)
+    }
 }
 
 private final class MockLifecycleCloudWithoutRepositoryDiscovery: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI, @unchecked Sendable {
