@@ -65,6 +65,7 @@ struct AdvancedDiagnosticsView: View {
 private struct IdentityDiagnosticsCard: View {
     @ObservedObject var store: DesktopStore
     @ObservedObject var identityLifecycleService: DesktopIdentityLifecycleService
+    @State private var isConfirmingRepositoryRebind = false
 
     var body: some View {
         StatusCard(title: "Desktop Identity Lifecycle", systemImage: "person.badge.key") {
@@ -85,6 +86,37 @@ private struct IdentityDiagnosticsCard: View {
             Text(identityLifecycleService.snapshot.message)
                 .font(.caption)
                 .foregroundStyle(.secondary)
+            if store.configuration.roots.contains(where: { $0.alias == "planloop" }) {
+                Divider()
+                Button("重新綁定本機 planloop Repository…") {
+                    isConfirmingRepositoryRebind = true
+                }
+                .disabled(isIdentityLifecycleBusy)
+                .confirmationDialog(
+                    "更新 Cloud 上此 Mac 的 planloop Repository 位置？",
+                    isPresented: $isConfirmingRepositoryRebind,
+                    titleVisibility: .visible,
+                ) {
+                    Button("確認重新綁定") {
+                        store.explicitlyRebindConfiguredRepositories()
+                    }
+                    Button("取消", role: .cancel) {}
+                } message: {
+                    Text("這是明確的 Cloud declaration 操作。只有 fresh discovery 找到唯一既有 planloop、Desktop lease 與 revisions 有效、remote 和 default branch 完全相符時，才會更新本機路徑位置。一般登入不會執行，也不會建立新 Repository。")
+                }
+                Text("只更新既有 Repository 在此 Mac 的位置；remote、default branch 與 Repository identity 必須保持一致。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var isIdentityLifecycleBusy: Bool {
+        switch identityLifecycleService.snapshot.state {
+        case .authenticating, .enrolling, .awaitingApproval:
+            return true
+        case .notConfigured, .active, .stopped, .failed, .revoked:
+            return false
         }
     }
 }

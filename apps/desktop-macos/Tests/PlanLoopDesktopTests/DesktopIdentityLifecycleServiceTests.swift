@@ -1399,6 +1399,131 @@ struct DesktopIdentityLifecycleServiceTests {
     }
 
     @Test
+    func explicitRepositoryRebindUsesFreshRevisionsAndValidatesReadbackBeforeSession() async throws {
+        let root = try temporaryRepositoryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cloud = MockLifecycleCloud()
+        cloud.repositoryRegistryRevision = 7
+        cloud.repositoryDiscoveryEntries = [MockLifecycleCloud.discoveryEntry(
+            repositoryId: "repository-1",
+            alias: "planloop",
+            remote: "https://github.com/example/planloop",
+            pathHash: String(repeating: "a", count: 64),
+            locationRevision: 4,
+        )]
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: MemoryOAuthTokenStore(),
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+            managedRuntimeStore: MockManagedRuntimeStore(),
+            heartbeatIntervalNanoseconds: 1_000_000,
+        )
+
+        service.start(
+            configuration: Self.configuration(roots: [RepoRoot(
+                alias: "planloop",
+                path: root.path,
+                normalizedRemoteIdentity: "https://github.com/example/planloop",
+                defaultBranch: "main",
+            )]),
+            repositoryOperation: .declareOrRebindConfiguredRepositories,
+        )
+        try await waitUntil { service.snapshot.state == .active }
+
+        #expect(cloud.declarationCalls.count == 1)
+        #expect(cloud.declarationCalls[0].repositoryId == "repository-1")
+        #expect(cloud.declarationCalls[0].canonicalAlias == "planloop")
+        #expect(cloud.declarationCalls[0].canonicalRepoPathHash == repositoryPathHash(root))
+        #expect(cloud.declarationCalls[0].expectedRegistryRevision == 7)
+        #expect(cloud.declarationCalls[0].expectedLocationRevision == 4)
+        #expect(cloud.discoveryCount == 2)
+        #expect(cloud.declarationCallCountAtSessionCreation == 1)
+        #expect(service.currentAuthority?.repositoryBindings.first?.locationRevision == 5)
+        #expect(service.currentAuthority?.repositoryBindings.first?.registryRevision == 8)
+        service.stop()
+    }
+
+    @Test
+    func explicitRepositoryRebindRejectsDifferentRemoteBeforeCloudMutation() async throws {
+        let root = try temporaryRepositoryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cloud = MockLifecycleCloud()
+        cloud.repositoryDiscoveryEntries = [MockLifecycleCloud.discoveryEntry(
+            repositoryId: "repository-1",
+            alias: "planloop",
+            remote: "https://github.com/other/planloop",
+            pathHash: String(repeating: "a", count: 64),
+            locationRevision: 4,
+        )]
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: MemoryOAuthTokenStore(),
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+            managedRuntimeStore: MockManagedRuntimeStore(),
+        )
+
+        service.start(
+            configuration: Self.configuration(roots: [RepoRoot(
+                alias: "planloop",
+                path: root.path,
+                normalizedRemoteIdentity: "https://github.com/example/planloop",
+                defaultBranch: "main",
+            )]),
+            repositoryOperation: .declareOrRebindConfiguredRepositories,
+        )
+        try await waitUntil { service.snapshot.state == .failed }
+
+        #expect(cloud.discoveryCount == 1)
+        #expect(cloud.declarationCalls.isEmpty)
+        #expect(cloud.createdSessionCount == 0)
+        try await waitUntil { cloud.leaseReleaseCount == 1 }
+        #expect(cloud.leaseReleaseCount == 1)
+        service.stop()
+    }
+
+    @Test
+    func explicitRepositoryRebindDoesNotCreateSessionWhenFreshReadbackIsUnavailable() async throws {
+        let root = try temporaryRepositoryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cloud = MockLifecycleCloud()
+        cloud.repositoryDiscoveryEntries = [MockLifecycleCloud.discoveryEntry(
+            repositoryId: "repository-1",
+            alias: "planloop",
+            remote: "https://github.com/example/planloop",
+            pathHash: String(repeating: "a", count: 64),
+            locationRevision: 4,
+        )]
+        cloud.repositoryDiscoveryFailureCallNumbers = [2]
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: MemoryOAuthTokenStore(),
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+            managedRuntimeStore: MockManagedRuntimeStore(),
+        )
+
+        service.start(
+            configuration: Self.configuration(roots: [RepoRoot(
+                alias: "planloop",
+                path: root.path,
+                normalizedRemoteIdentity: "https://github.com/example/planloop",
+                defaultBranch: "main",
+            )]),
+            repositoryOperation: .declareOrRebindConfiguredRepositories,
+        )
+        try await waitUntil { service.snapshot.state == .failed }
+
+        #expect(cloud.declarationCalls.count == 1)
+        #expect(cloud.discoveryCount == 2)
+        #expect(cloud.createdSessionCount == 0)
+        #expect(cloud.leaseReleaseCount == 1)
+        #expect(service.snapshot.message.contains("結果尚未確認"))
+        service.stop()
+    }
+
+    @Test
     func configuredRootsWithoutDiscoveryCapabilityFailClosedBeforeEndpointOrMaterialization() async throws {
         let root = try temporaryRepositoryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -2459,7 +2584,7 @@ private final class UnusedOwnerCapabilityAuthorityFetcher: AuthoritySnapshotFetc
     }
 }
 
-private final class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI, DesktopRepoDiscoveryCloudAPI, DesktopRepositoryBindingCloudAPI, DesktopGenesisAdmissionCloudAPI, DesktopFreshSessionWorkContextDiscoveryCloudAPI, DesktopReadonlyCapabilityIssuanceCloudAPI, DesktopMaterialAuthorizationCloudAPI, DesktopAuthoritativeEngineeringWorkStatusCloudAPI, DesktopWriterLeaseAuthorityCloudAPI, @unchecked Sendable {
+private final class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI, DesktopRepoDiscoveryCloudAPI, DesktopRepositoryDeclarationCloudAPI, DesktopRepositoryBindingCloudAPI, DesktopGenesisAdmissionCloudAPI, DesktopFreshSessionWorkContextDiscoveryCloudAPI, DesktopReadonlyCapabilityIssuanceCloudAPI, DesktopMaterialAuthorizationCloudAPI, DesktopAuthoritativeEngineeringWorkStatusCloudAPI, DesktopWriterLeaseAuthorityCloudAPI, @unchecked Sendable {
     struct DeclarationCall: Equatable {
         let repositoryId: String?
         let canonicalAlias: String
@@ -2475,6 +2600,7 @@ private final class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseClo
     var requestedIdempotencyKey = ""
     var createdSessionDeviceId: String?
     var createdSessionCount = 0
+    var declarationCallCountAtSessionCreation = -1
     var challengeRequestCount = 0
     var enrollmentRequestCount = 0
     var heartbeatCount = 0
@@ -2505,6 +2631,7 @@ private final class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseClo
     var bindingCount = 0
     var declarationCalls: [DeclarationCall] = []
     var declarationError: Error?
+    var repositoryDiscoveryFailureCallNumbers: Set<Int> = []
     var repositoryRegistryRevision = 1
     var repositoryDiscoveryEntries: [DeviceRepositoryDiscoveryEntry] = []
     var genesisCallCount = 0
@@ -2734,6 +2861,7 @@ private final class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseClo
 
     func createControlSession(accessToken: String, deviceId: String, workspaceId: String, projectRef: String) async throws -> ControlSessionResponse {
         createdSessionCount += 1
+        declarationCallCountAtSessionCreation = declarationCalls.count
         createdSessionDeviceId = deviceId
         return ControlSessionResponse(sessionId: Self.session, workspaceId: workspaceId, deviceId: deviceId, projectRef: projectRef, repositoryId: sessionRepositoryId, activeGoalRef: sessionActiveGoalRef, authorityRevision: 1, status: "ACTIVE")
     }
@@ -2816,6 +2944,9 @@ private final class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseClo
 
     func discoverDeclaredRepositories(accessToken: String, workspaceId: String, deviceId: String) async throws -> DeviceRepositoryDiscoveryResponse {
         discoveryCount += 1
+        if repositoryDiscoveryFailureCallNumbers.contains(discoveryCount) {
+            throw CloudDeviceClientError.invalidResponse
+        }
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         let issuedAtDate = Date()

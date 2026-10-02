@@ -167,6 +167,29 @@ protocol DesktopRepoDiscoveryCloudAPI: Sendable {
     func discoverDeclaredRepositories(accessToken: String, workspaceId: String, deviceId: String) async throws -> DeviceRepositoryDiscoveryResponse
 }
 
+/// Explicit Cloud mutation capability for rebinding a repository location.
+/// It stays separate from readonly discovery so ordinary login can never gain
+/// declaration authority merely by implementing the baseline Cloud API.
+protocol DesktopRepositoryDeclarationCloudAPI: Sendable {
+    func declareRepository(
+        accessToken: String,
+        organizationId: String,
+        workspaceId: String,
+        membershipId: String,
+        deviceId: String,
+        logicalKey: String,
+        displayName: String,
+        canonicalAlias: String,
+        synonyms: [String],
+        normalizedRemoteIdentity: String,
+        defaultBranch: String,
+        canonicalRepoPathHash: String,
+        repositoryId: String?,
+        expectedRegistryRevision: Int?,
+        expectedLocationRevision: Int?,
+    ) async throws -> DeviceRepositoryDeclarationResponse
+}
+
 @MainActor protocol DesktopOAuthAPI: Sendable {
     func authorize(state: String) async throws -> (code: String, verifier: String)
     func exchangeCode(_ code: String, verifier: String) async throws -> OAuthTokens
@@ -216,6 +239,7 @@ extension CloudDeviceClient: DesktopGenesisAdmissionCloudAPI {}
 extension CloudDeviceClient: DesktopRepositoryBindingCloudAPI {}
 extension CloudDeviceClient: DesktopLeaseCloudAPI {}
 extension CloudDeviceClient: DesktopRepoDiscoveryCloudAPI {}
+extension CloudDeviceClient: DesktopRepositoryDeclarationCloudAPI {}
 extension CloudDeviceClient: DesktopAuthoritativeEngineeringWorkStatusCloudAPI {}
 extension CloudDeviceClient: DesktopRawAuthoritativeEngineeringWorkStatusCloudAPI {}
 extension OAuthPKCEClient: DesktopOAuthAPI {}
@@ -313,6 +337,10 @@ enum DesktopIdentityLifecycleError: LocalizedError, Equatable {
     case desktopConcurrencyLimitReached
     case desktopLeaseUnavailable
     case localRepositoryDeclarationRebindRequired
+    case repositoryDeclarationUnavailable
+    case repositoryDeclarationIdentityMismatch
+    case repositoryDeclarationResultUnverified
+    case repositoryDeclarationReadbackMismatch
     case providerGoalAdoptionUnavailable
     case genesisAdmissionUnavailable
     case repositoryBindingUnavailable
@@ -334,6 +362,10 @@ enum DesktopIdentityLifecycleError: LocalizedError, Equatable {
         case .desktopConcurrencyLimitReached: return "此帳號目前已達 Desktop 同時使用上限"
         case .desktopLeaseUnavailable: return "Desktop lease authority 尚未可用，為安全起見不啟動 runtime"
         case .localRepositoryDeclarationRebindRequired: return "本機 Repo 與既有 Cloud declaration 不一致；需由獨立授權的 declaration／rebind operation 處理"
+        case .repositoryDeclarationUnavailable: return "Cloud client 未提供明確的 repository declaration／rebind operation"
+        case .repositoryDeclarationIdentityMismatch: return "既有 planloop declaration 的 remote 或 default branch 與本機不符；為避免重新指派錯誤 Repository，未執行 rebind"
+        case .repositoryDeclarationResultUnverified: return "Cloud rebind 結果尚未確認；Cloud 可能已更新位置。請先重新讀取 Repository discovery，再決定是否重試"
+        case .repositoryDeclarationReadbackMismatch: return "Cloud repository declaration 已回應，但 fresh discovery 未精確讀回相同 Repository 與本機位置"
         case .providerGoalAdoptionUnavailable: return "目前 Cloud client 未提供明確的 Genesis provider Goal adoption operation"
         case .genesisAdmissionUnavailable: return "目前 Cloud client 未提供明確的 zero-to-one Genesis admission operation"
         case .repositoryBindingUnavailable: return "目前 Cloud client 未提供明確的 repository binding operation"
@@ -2102,6 +2134,224 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         }
     }
 
+    private func resolveConfiguredRepositoryBindings(
+        cloud: any DesktopIdentityCloudAPI,
+        accessToken: String,
+        deviceId: String,
+        configuration: DesktopIdentityLifecycleConfiguration,
+        operation: DesktopRepositoryAuthorityOperation,
+    ) async throws -> [ManagedMCPRepositoryBinding] {
+        let roots = configuration.configuration.roots
+        guard !roots.isEmpty else { return [] }
+        guard let repoCloud = cloud as? any DesktopRepoDiscoveryCloudAPI else {
+            throw DesktopIdentityLifecycleError.responseBindingMismatch
+        }
+        let configuredAliases = roots.map(\.alias)
+        guard Set(configuredAliases).count == configuredAliases.count,
+              configuredAliases.filter({ $0 == "planloop" }).count == 1 else {
+            throw DesktopIdentityLifecycleError.responseBindingMismatch
+        }
+
+        var discovery = try DesktopRepositoryDiscoveryValidator.validate(
+            try await repoCloud.discoverDeclaredRepositories(
+                accessToken: accessToken,
+                workspaceId: configuration.workspaceId,
+                deviceId: deviceId,
+            ),
+            workspaceId: configuration.workspaceId,
+            deviceId: deviceId,
+            membershipId: configuration.membershipId,
+        )
+
+        // Complete every local/Cloud identity check before issuing the one
+        // permitted location mutation. This prevents a bad secondary root
+        // from being discovered only after planloop has already been rebound.
+        var selectedRoots: [(root: RepoRoot, entry: DeviceRepositoryDiscoveryEntry, remote: String, branch: String, pathHash: String)] = []
+        var planLoopRebind: (root: RepoRoot, entry: DeviceRepositoryDiscoveryEntry, remote: String, branch: String, pathHash: String)?
+        for root in roots {
+            do {
+                guard let remote = root.normalizedRemoteIdentity,
+                      let branch = root.defaultBranch,
+                      !remote.isEmpty,
+                      !branch.isEmpty,
+                      DesktopStore.isCanonicalRepositoryAlias(root.alias) else {
+                    throw DesktopIdentityLifecycleError.responseBindingMismatch
+                }
+                let pathHash = Self.repositoryPathDigest(path: root.path)
+                let matches = discovery.projection.repositories.filter {
+                    $0.canonicalAlias == root.alias || $0.synonyms.contains(root.alias)
+                }
+                guard !matches.isEmpty else {
+                    throw DesktopIdentityLifecycleError.localRepositoryDeclarationRebindRequired
+                }
+                guard matches.count == 1, let selected = matches.first else {
+                    throw DesktopIdentityLifecycleError.responseBindingMismatch
+                }
+                guard selected.normalizedRemoteIdentity == remote,
+                      selected.defaultBranch == branch else {
+                    if root.alias == "planloop", case .declareOrRebindConfiguredRepositories = operation {
+                        throw DesktopIdentityLifecycleError.repositoryDeclarationIdentityMismatch
+                    }
+                    throw DesktopIdentityLifecycleError.localRepositoryDeclarationRebindRequired
+                }
+                selectedRoots.append((root, selected, remote, branch, pathHash))
+                if selected.location.canonicalRepoPathHash != pathHash {
+                    guard root.alias == "planloop",
+                          case .declareOrRebindConfiguredRepositories = operation,
+                          selected.canonicalAlias == "planloop" else {
+                        throw DesktopIdentityLifecycleError.localRepositoryDeclarationRebindRequired
+                    }
+                    guard planLoopRebind == nil else {
+                        throw DesktopIdentityLifecycleError.responseBindingMismatch
+                    }
+                    planLoopRebind = (root, selected, remote, branch, pathHash)
+                }
+            } catch {
+                if root.alias == "planloop" { throw error }
+                trace("repositoryAuthority.aliasRejected", detail: "alias=\(root.alias)")
+            }
+        }
+
+        if let rebind = planLoopRebind {
+            guard let lease = activeDesktopLease,
+                  lease.deviceId == deviceId,
+                  lease.organizationId == configuration.organizationId,
+                  lease.workspaceId == configuration.workspaceId,
+                  lease.membershipId == configuration.membershipId,
+                  lease.accessToken == accessToken else {
+                throw DesktopIdentityLifecycleError.desktopLeaseUnavailable
+            }
+            guard let declarationCloud = cloud as? any DesktopRepositoryDeclarationCloudAPI else {
+                throw DesktopIdentityLifecycleError.repositoryDeclarationUnavailable
+            }
+            let declaration: DeviceRepositoryDeclarationResponse
+            do {
+                declaration = try await declarationCloud.declareRepository(
+                    accessToken: accessToken,
+                    organizationId: configuration.organizationId,
+                    workspaceId: configuration.workspaceId,
+                    membershipId: configuration.membershipId,
+                    deviceId: deviceId,
+                    logicalKey: rebind.entry.canonicalAlias,
+                    displayName: rebind.entry.displayName,
+                    canonicalAlias: rebind.entry.canonicalAlias,
+                    synonyms: rebind.entry.synonyms,
+                    normalizedRemoteIdentity: rebind.remote,
+                    defaultBranch: rebind.branch,
+                    canonicalRepoPathHash: rebind.pathHash,
+                    repositoryId: rebind.entry.logicalRepositoryId,
+                    expectedRegistryRevision: discovery.projection.registryRevision,
+                    expectedLocationRevision: rebind.entry.location.locationRevision,
+                )
+            } catch {
+                trace("repositoryAuthority.declarationResultUnverified", detail: "errorType=\(String(reflecting: type(of: error)))")
+                throw DesktopIdentityLifecycleError.repositoryDeclarationResultUnverified
+            }
+            guard declaration.workspaceId == configuration.workspaceId,
+                  declaration.membershipId == configuration.membershipId,
+                  declaration.deviceId == deviceId,
+                  declaration.logicalRepositoryId == rebind.entry.logicalRepositoryId,
+                  declaration.canonicalAlias == rebind.entry.canonicalAlias,
+                  declaration.normalizedRemoteIdentity == rebind.remote,
+                  declaration.defaultBranch == rebind.branch,
+                  declaration.canonicalRepoPathHash == rebind.pathHash,
+                  declaration.locationRevision > rebind.entry.location.locationRevision,
+                  declaration.registryRevision > discovery.projection.registryRevision else {
+                throw DesktopIdentityLifecycleError.repositoryDeclarationReadbackMismatch
+            }
+
+            // A write response is not the final authority. Obtain a new,
+            // validated Cloud projection and require it to match the exact
+            // declaration response before creating a Control Session.
+            do {
+                discovery = try DesktopRepositoryDiscoveryValidator.validate(
+                    try await repoCloud.discoverDeclaredRepositories(
+                        accessToken: accessToken,
+                        workspaceId: configuration.workspaceId,
+                        deviceId: deviceId,
+                    ),
+                    workspaceId: configuration.workspaceId,
+                    deviceId: deviceId,
+                    membershipId: configuration.membershipId,
+                )
+            } catch {
+                trace("repositoryAuthority.readbackUnavailable", detail: "errorType=\(String(reflecting: type(of: error)))")
+                throw DesktopIdentityLifecycleError.repositoryDeclarationResultUnverified
+            }
+            let readbackMatches = discovery.projection.repositories.filter {
+                $0.canonicalAlias == "planloop"
+            }
+            guard readbackMatches.count == 1,
+                  let readback = readbackMatches.first,
+                  discovery.projection.registryRevision == declaration.registryRevision,
+                  readback.logicalRepositoryId == declaration.logicalRepositoryId,
+                  readback.canonicalAlias == declaration.canonicalAlias,
+                  readback.synonyms == declaration.synonyms,
+                  readback.displayName == declaration.displayName,
+                  readback.normalizedRemoteIdentity == declaration.normalizedRemoteIdentity,
+                  readback.defaultBranch == declaration.defaultBranch,
+                  readback.location.workspaceId == declaration.workspaceId,
+                  readback.location.deviceId == declaration.deviceId,
+                  readback.location.deviceRepositoryLocationId == declaration.deviceRepositoryLocationId,
+                  readback.location.deviceRepositoryObservedAt == declaration.deviceRepositoryObservedAt,
+                  readback.location.canonicalRepoPathHash == declaration.canonicalRepoPathHash,
+                  readback.location.locationRevision == declaration.locationRevision else {
+                throw DesktopIdentityLifecycleError.repositoryDeclarationReadbackMismatch
+            }
+            trace(
+                "repositoryAuthority.rebound",
+                detail: "alias=planloop; registryRevision=\(declaration.registryRevision); locationRevision=\(declaration.locationRevision)",
+            )
+        }
+
+        var bindings: [ManagedMCPRepositoryBinding] = []
+        for root in roots {
+            do {
+                guard let expected = selectedRoots.first(where: { $0.root.alias == root.alias }) else {
+                    throw DesktopIdentityLifecycleError.responseBindingMismatch
+                }
+                let matches = discovery.projection.repositories.filter {
+                    $0.canonicalAlias == root.alias || $0.synonyms.contains(root.alias)
+                }
+                guard matches.count == 1,
+                      let selected = matches.first,
+                      selected.logicalRepositoryId == expected.entry.logicalRepositoryId,
+                      selected.normalizedRemoteIdentity == expected.remote,
+                      selected.defaultBranch == expected.branch,
+                      selected.location.canonicalRepoPathHash == expected.pathHash else {
+                    throw DesktopIdentityLifecycleError.repositoryDeclarationReadbackMismatch
+                }
+                bindings.append(ManagedMCPRepositoryBinding(
+                    root: root,
+                    repositoryId: selected.logicalRepositoryId,
+                    deviceRepositoryLocationId: selected.location.deviceRepositoryLocationId,
+                    deviceRepositoryObservedAt: selected.location.deviceRepositoryObservedAt,
+                    canonicalRepoPathHash: selected.location.canonicalRepoPathHash,
+                    locationRevision: selected.location.locationRevision,
+                    registryRevision: discovery.projection.registryRevision,
+                ))
+            } catch {
+                if root.alias == "planloop" { throw error }
+                trace("repositoryAuthority.aliasRejected", detail: "alias=\(root.alias)")
+            }
+        }
+        guard bindings.contains(where: { $0.root.alias == "planloop" }) else {
+            throw DesktopIdentityLifecycleError.responseBindingMismatch
+        }
+        let operationDetail: String
+        switch operation {
+        case .establishExistingAuthority:
+            operationDetail = "existing-authority"
+        case .declareOrRebindConfiguredRepositories:
+            operationDetail = planLoopRebind == nil ? "explicit-rebind-noop" : "explicit-rebind-readback-validated"
+        }
+        trace(
+            "repositoryAuthority.discovered",
+            detail: "repositoryCount=\(bindings.count); operation=\(operationDetail)",
+        )
+        return bindings
+    }
+
     private func establishActiveAuthority(
         cloud: any DesktopIdentityCloudAPI,
         accessToken: String,
@@ -2111,6 +2361,18 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         provider: OAuthProviderMetadata,
         repositoryOperation: DesktopRepositoryAuthorityOperation,
     ) async throws {
+        // Resolve or explicitly rebind the configured repository before
+        // creating the Control Session. The rebind operation is invoked only
+        // by the separately confirmed Desktop action; ordinary login uses
+        // `.establishExistingAuthority` and remains read-only here.
+        let managedRepositoryBindings = try await resolveConfiguredRepositoryBindings(
+            cloud: cloud,
+            accessToken: accessToken,
+            deviceId: deviceId,
+            configuration: configuration,
+            operation: repositoryOperation,
+        )
+
         let session = try await cloud.createControlSession(
             accessToken: accessToken,
             deviceId: deviceId,
@@ -2123,85 +2385,16 @@ final class DesktopIdentityLifecycleService: ObservableObject {
             throw DesktopIdentityLifecycleError.responseBindingMismatch
         }
 
-        var endpointIdentity: String?
-        var managedRuntime: ManagedMCPRuntimeConfiguration?
         let boundRepositoryId = session.repositoryId
         let boundAuthorityRevision = session.authorityRevision
-        var managedRepositoryBindings: [ManagedMCPRepositoryBinding] = []
-        if !configuration.configuration.roots.isEmpty {
-            guard let repoCloud = cloud as? any DesktopRepoDiscoveryCloudAPI else {
+        if !configuration.configuration.roots.isEmpty, let boundRepositoryId {
+            guard managedRepositoryBindings.filter({ $0.repositoryId == boundRepositoryId }).count == 1 else {
                 throw DesktopIdentityLifecycleError.responseBindingMismatch
             }
-            let configuredAliases = configuration.configuration.roots.map(\.alias)
-            guard Set(configuredAliases).count == configuredAliases.count,
-                  configuredAliases.filter({ $0 == "planloop" }).count == 1 else {
-                throw DesktopIdentityLifecycleError.responseBindingMismatch
-            }
-            let discovery = try DesktopRepositoryDiscoveryValidator.validate(try await repoCloud.discoverDeclaredRepositories(
-                accessToken: accessToken,
-                workspaceId: configuration.workspaceId,
-                deviceId: deviceId,
-            ), workspaceId: configuration.workspaceId, deviceId: deviceId, membershipId: configuration.membershipId)
-            for root in configuration.configuration.roots {
-                do {
-                    guard let remote = root.normalizedRemoteIdentity,
-                          let branch = root.defaultBranch,
-                          !remote.isEmpty,
-                          !branch.isEmpty,
-                          DesktopStore.isCanonicalRepositoryAlias(root.alias) else {
-                        throw DesktopIdentityLifecycleError.responseBindingMismatch
-                    }
-                    let canonicalPath = URL(fileURLWithPath: root.path).standardizedFileURL.resolvingSymlinksInPath().path
-                    let pathDigest = SHA256.hash(data: Data(canonicalPath.utf8)).map { String(format: "%02x", $0) }.joined()
-                    let existingMatches = discovery.projection.repositories.filter {
-                        $0.canonicalAlias == root.alias || $0.synonyms.contains(root.alias)
-                    }
-                    guard existingMatches.count == 1 else {
-                        if existingMatches.isEmpty {
-                            throw DesktopIdentityLifecycleError.localRepositoryDeclarationRebindRequired
-                        }
-                        throw DesktopIdentityLifecycleError.responseBindingMismatch
-                    }
-                    guard let selected = existingMatches.first,
-                          selected.normalizedRemoteIdentity == remote,
-                          selected.defaultBranch == branch,
-                          selected.location.canonicalRepoPathHash == pathDigest else {
-                        throw DesktopIdentityLifecycleError.localRepositoryDeclarationRebindRequired
-                    }
-                    managedRepositoryBindings.append(ManagedMCPRepositoryBinding(
-                        root: root,
-                        repositoryId: selected.logicalRepositoryId,
-                        deviceRepositoryLocationId: selected.location.deviceRepositoryLocationId,
-                        deviceRepositoryObservedAt: selected.location.deviceRepositoryObservedAt,
-                        canonicalRepoPathHash: selected.location.canonicalRepoPathHash,
-                        locationRevision: selected.location.locationRevision,
-                        registryRevision: discovery.projection.registryRevision,
-                    ))
-                } catch {
-                    if root.alias == "planloop" { throw error }
-                    trace("repositoryAuthority.aliasRejected", detail: "alias=\(root.alias)")
-                }
-            }
-            guard managedRepositoryBindings.contains(where: { $0.root.alias == "planloop" }) else {
-                throw DesktopIdentityLifecycleError.responseBindingMismatch
-            }
-            if let boundRepositoryId {
-                guard managedRepositoryBindings.filter({ $0.repositoryId == boundRepositoryId }).count == 1 else {
-                    throw DesktopIdentityLifecycleError.responseBindingMismatch
-                }
-            }
-            let operationDetail: String
-            switch repositoryOperation {
-            case .establishExistingAuthority:
-                operationDetail = "existing-authority"
-            case .declareOrRebindConfiguredRepositories:
-                operationDetail = "declare-or-rebind-requested; declaration/rebind remains deferred to its explicit Cloud authority operation"
-            }
-            trace(
-                "repositoryAuthority.discovered",
-                detail: "repositoryCount=\(managedRepositoryBindings.count); operation=\(operationDetail)",
-            )
         }
+
+        var endpointIdentity: String?
+        var managedRuntime: ManagedMCPRuntimeConfiguration?
         if let managedRuntimeStore {
             guard session.authorityRevision >= 1 else {
                 throw DesktopIdentityLifecycleError.responseBindingMismatch

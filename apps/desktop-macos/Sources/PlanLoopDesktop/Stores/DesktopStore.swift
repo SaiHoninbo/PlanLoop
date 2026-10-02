@@ -506,6 +506,9 @@ final class DesktopStore: ObservableObject {
         refreshProductReadiness()
     }
 
+    /// Re-establishes existing authority after a normal connect/retry action.
+    /// Repository declaration changes require the separate confirmed action
+    /// below and are never a side effect of this login path.
     func startEverything() {
         do {
             let refreshedRoots = try configuration.roots.map {
@@ -514,10 +517,32 @@ final class DesktopStore: ObservableObject {
             configuration.roots = refreshedRoots
             identityLifecycleService.start(
                 configuration: configuration,
-                repositoryOperation: .declareOrRebindConfiguredRepositories
+                repositoryOperation: .establishExistingAuthority
             )
         } catch {
             notice = "登入前的本機 identity revalidation 失敗：\(error.localizedDescription)"
+        }
+        refreshProductReadiness()
+    }
+
+    /// Runs the separate, user-confirmed repository location rebind action.
+    /// Ordinary readiness/login actions always use `establishExistingAuthority`.
+    func explicitlyRebindConfiguredRepositories() {
+        guard configuration.roots.filter({ $0.alias == "planloop" }).count == 1 else {
+            notice = "需要唯一的本機 planloop Repo 設定；未呼叫 Cloud declaration。"
+            return
+        }
+        do {
+            configuration.roots = try configuration.roots.map {
+                try Self.materializeRepositoryRoot(alias: $0.alias, path: $0.path)
+            }
+            identityLifecycleService.start(
+                configuration: configuration,
+                repositoryOperation: .declareOrRebindConfiguredRepositories
+            )
+            notice = "已開始明確的 Repository rebind；Cloud discovery、lease 與 revision preflight 通過後才會更新位置。"
+        } catch {
+            notice = "重新驗證本機 Repository 失敗；未呼叫 Cloud declaration：\(error.localizedDescription)"
         }
         refreshProductReadiness()
     }
