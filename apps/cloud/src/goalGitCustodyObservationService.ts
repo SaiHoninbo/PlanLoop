@@ -1,0 +1,463 @@
+import { createHash } from "node:crypto";
+import type { PrismaClient } from "@prisma/client";
+import {
+  canonicalGoalGitCustodyObservationV1Bytes,
+  canonicalContractBytes,
+  computeWriterLeaseDigest,
+  evaluateGoalGitCustody,
+  isRelativePathWithinAllowedPath,
+  parseGoalGitCustodyObservationV1,
+  type GoalGitCustodyEvaluationInput,
+  type GoalGitCustodyWriterAuthority,
+  type GoalGitCustodyObservationV1Envelope,
+  type GoalGitCustodyObservationV1Facts,
+} from "@planloop/shared-contracts";
+import { CloudDomainError } from "./errors.js";
+import { recordGoalGitCustodyRevision } from "./goalGitCustodyService.js";
+import { readWriterLeaseCustody, type WriterLeaseCustodyScope, type WriterLeaseCustodyStore } from "./writerLeaseRecoveryService.js";
+
+type Db = PrismaClient & Record<string, any>;
+type JsonRecord = Record<string, any>;
+
+const SHA256 = /^[a-f0-9]{64}$/i;
+const MAX_EVIDENCE_AGE_MS = 24 * 60 * 60 * 1_000;
+const MAX_REMOTE_READBACK_AGE_MS = 5 * 60 * 1_000;
+
+function reject(code: string, message: string, status = 409): never {
+  throw new CloudDomainError(code, message, status);
+}
+
+function isRecord(value: unknown): value is JsonRecord {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function digestText(value: unknown): value is string {
+  return typeof value === "string" && SHA256.test(value);
+}
+
+function sortedUnique(values: readonly string[]): string[] {
+  return [...new Set(values)].sort((left, right) => left.localeCompare(right));
+}
+
+function stableSerialize(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(stableSerialize).join(",")}]`;
+  if (isRecord(value)) return `{${Object.entries(value)
+    .sort(([left], [right]) => left.localeCompare(right))
+    .map(([key, item]) => `${JSON.stringify(key)}:${stableSerialize(item)}`)
+    .join(",")}}`;
+  return JSON.stringify(value) ?? "null";
+}
+
+function jsonDigest(value: unknown): string {
+  return createHash("sha256").update(stableSerialize(value)).digest("hex");
+}
+
+function acceptanceEvidenceDigest(rows: readonly JsonRecord[]): string {
+  const entries = rows.slice().sort((left, right) => String(left.id).localeCompare(String(right.id)))
+    .map((evidence) => [
+      String(evidence.id),
+      `${String(evidence.evidenceClass)}:${String(evidence.payloadDigest).toLowerCase()}:${new Date(evidence.observedAt).toISOString()}:${new Date(evidence.freshnessExpiresAt).toISOString()}`,
+    ] as const);
+  return createHash("sha256").update(canonicalContractBytes("ENGINEERING_EXECUTION_PM_ACCEPTANCE_EVIDENCE_V1", entries)).digest("hex");
+}
+
+export function goalGitCustodyPmAcceptanceProof(decision: unknown): "VALID" | "INVALID" {
+  return decision === "ACCEPTED" || decision === "ACCEPTED_WITH_DECLARED_LIMITS" ? "VALID" : "INVALID";
+}
+
+export function deriveGoalGitCustodyEscrowProofs(input: {
+  currentCandidateBytesDigest: string;
+  escrowBytesDigest: string;
+  escrowManifestDigest: string | null;
+  escrowStorageClass: string;
+  acceptedEscrowDigest: string;
+}): { currentCandidateBytesMatchEscrow: boolean; durableEscrowVerified: boolean } {
+  const currentCandidateBytesMatchEscrow = input.currentCandidateBytesDigest.toLowerCase() === input.escrowBytesDigest.toLowerCase();
+  const acceptedManifestMatches = input.escrowManifestDigest !== null
+    && input.escrowManifestDigest.toLowerCase() === input.acceptedEscrowDigest.toLowerCase();
+  return {
+    currentCandidateBytesMatchEscrow,
+    durableEscrowVerified: input.escrowStorageClass === "EXTERNAL_DURABLE"
+      && acceptedManifestMatches
+      && currentCandidateBytesMatchEscrow,
+  };
+}
+
+function sameStrings(left: readonly string[], right: readonly string[]): boolean {
+  return JSON.stringify(sortedUnique(left)) === JSON.stringify(sortedUnique(right));
+}
+
+export interface GoalGitCustodyObservationReceipt {
+  custodyId: string;
+  revisionId: string;
+  revision: number;
+  state: string;
+  decisionDigest: string;
+}
+
+/**
+ * Find an already persisted exact device request before consuming its nonce.
+ * This permits recovery from a lost HTTP response while keeping requestId
+ * reuse with different signed facts fail-closed.
+ */
+export async function readGoalGitCustodyObservationReceipt(
+  prisma: PrismaClient,
+  envelope: GoalGitCustodyObservationV1Envelope,
+): Promise<GoalGitCustodyObservationReceipt | null> {
+  const facts = envelope.facts;
+  const rows = await (prisma as Db).goalGitCustodyRevision.findMany({
+    where: {
+      organizationId: facts.organizationId,
+      workspaceId: facts.workspaceId,
+      goalId: facts.goalId,
+      idempotencyKey: facts.requestId,
+    },
+    include: { custody: true },
+    orderBy: { revision: "desc" },
+    take: 2,
+  });
+  if (!Array.isArray(rows) || rows.length === 0) return null;
+  if (rows.length !== 1) reject("GOAL_GIT_CUSTODY_IDEMPOTENCY_AMBIGUOUS", "the request identity matches more than one custody aggregate", 409);
+
+  const row = rows[0] as JsonRecord;
+  const custody = isRecord(row.custody) ? row.custody : await (prisma as Db).goalGitCustody.findUnique({ where: { id: row.custodyId } });
+  if (!custody || custody.organizationId !== facts.organizationId || custody.workspaceId !== facts.workspaceId
+    || custody.goalId !== facts.goalId || custody.repositoryBindingId !== facts.repositoryBindingId
+    || custody.goalVersionId !== facts.goalVersionId || custody.repositoryId !== facts.repositoryId) {
+    reject("GOAL_GIT_CUSTODY_IDEMPOTENCY_CONFLICT", "the request identity was already used for a different custody identity", 409);
+  }
+
+  const evaluation = row.evaluation as JsonRecord;
+  if (!isRecord(evaluation) || !digestText(row.evaluationDigest) || jsonDigest(evaluation) !== row.evaluationDigest
+    || !digestText(row.decisionDigest) || jsonDigest(row.decision) !== row.decisionDigest
+    || !isRecord(row.decision) || row.decision.state !== row.state) {
+    reject("GOAL_GIT_CUSTODY_LEDGER_INTEGRITY_FAILURE", "the prior custody receipt failed its persisted digest checks", 500);
+  }
+  let priorEnvelope: GoalGitCustodyObservationV1Envelope;
+  try {
+    priorEnvelope = parseGoalGitCustodyObservationV1(evaluation.deviceAttestation);
+  } catch {
+    reject("GOAL_GIT_CUSTODY_IDEMPOTENCY_CONFLICT", "the prior request does not contain matching signed custody facts", 409);
+  }
+  const priorCanonical = Buffer.from(canonicalGoalGitCustodyObservationV1Bytes(priorEnvelope.facts));
+  const incomingCanonical = Buffer.from(canonicalGoalGitCustodyObservationV1Bytes(facts));
+  if (priorEnvelope.signature !== envelope.signature || !priorCanonical.equals(incomingCanonical)) {
+    reject("GOAL_GIT_CUSTODY_IDEMPOTENCY_CONFLICT", "requestId was reused with different signed custody facts", 409);
+  }
+
+  return {
+    custodyId: String(row.custodyId),
+    revisionId: String(row.id),
+    revision: Number(row.revision),
+    state: String(row.state),
+    decisionDigest: String(row.decisionDigest),
+  };
+}
+
+function evidenceBindsAcceptance(scope: unknown, acceptance: JsonRecord, job: JsonRecord, terminalProofDigest: string): boolean {
+  if (!isRecord(scope)) return false;
+  return scope.goalId === job.goalId
+    && scope.goalVersionId === job.goalVersionId
+    && scope.repositoryBindingId === job.repositoryBindingId
+    && scope.executionRunId === job.executionRunId
+    && scope.engineeringExecutionJobId === job.id
+    && scope.terminalProofDigest === terminalProofDigest
+    && scope.custodyRevision === acceptance.reviewedCustodyRevision
+    && scope.baselineCommit === acceptance.reviewedBaselineCommit
+    && scope.escrowDigest === acceptance.reviewedEscrowDigest
+    && scope.diffSha256 === acceptance.reviewedDiffSha256
+    && scope.changedPathsDigest === acceptance.reviewedChangedPathsDigest;
+}
+
+function currentWriterAuthority(input: {
+  acceptedLease: JsonRecord;
+  custody: Awaited<ReturnType<typeof readWriterLeaseCustody>>;
+  events: readonly JsonRecord[];
+  terminalProofDigest: string;
+  integrationObservedAt: string | null;
+}): GoalGitCustodyWriterAuthority {
+  const { acceptedLease, custody, events, terminalProofDigest, integrationObservedAt } = input;
+  const released = events.find(event => event.action === "WRITER_LEASE_RELEASED"
+    && event.lease?.leaseId === acceptedLease.leaseId
+    && event.lease?.executionRunId === acceptedLease.executionRunId
+    && event.terminal?.terminalProofDigest === terminalProofDigest);
+  if (!released) reject("GOAL_GIT_CUSTODY_WRITER_RELEASE_UNPROVEN", "the exact accepted WriterLease has no matching terminal release event");
+
+  const latest = custody.lease;
+  const acceptedLeaseIsCurrent = latest?.leaseId === acceptedLease.leaseId;
+  const activeSuccessor = custody.resolutionStatus === "ACTIVE" && !acceptedLeaseIsCurrent;
+  const status: GoalGitCustodyWriterAuthority["status"] = activeSuccessor
+    ? "SUPERSEDED"
+    : acceptedLeaseIsCurrent && custody.resolutionStatus === "FENCED" && custody.reason === "LEASE_RELEASED"
+      ? "RELEASED"
+      : "FENCED";
+  const transition = activeSuccessor ? "SUPERSEDE" : status === "RELEASED" ? "RELEASE" : "FENCE";
+  const successorIssue = activeSuccessor && latest
+    ? events.find(event => event.action === "WRITER_LEASE_ISSUED" && event.lease?.leaseId === latest.leaseId)
+    : null;
+  const transitionAt = successorIssue?.occurredAt ?? released.occurredAt;
+  const integrationAt = integrationObservedAt === null ? Number.POSITIVE_INFINITY : Date.parse(integrationObservedAt);
+  const occurredAfterIntegration = Number.isFinite(integrationAt) && Date.parse(transitionAt) > integrationAt;
+
+  return {
+    status,
+    referencedLeaseId: latest?.leaseId ?? acceptedLease.leaseId,
+    referencedLeaseDigest: latest ? computeWriterLeaseDigest(latest as any) : computeWriterLeaseDigest(acceptedLease as any),
+    currentEpoch: custody.currentEpoch,
+    currentFencingToken: custody.currentFencingToken,
+    transitionProof: {
+      valid: true,
+      transition,
+      referencesAcceptedLease: Boolean(released),
+      occurredAfterIntegration,
+    },
+    supersedingWriterActive: activeSuccessor,
+  };
+}
+
+/**
+ * Builds the custody evaluation exclusively from a device-signed observation
+ * plus Cloud-owned Job, PM acceptance, Verification, Evidence and WriterLease
+ * readbacks. Caller-supplied proof booleans are never accepted by this seam.
+ */
+export async function recordGoalGitCustodyObservation(input: {
+  prisma: PrismaClient;
+  writerLeaseCustody: WriterLeaseCustodyStore;
+  envelope: GoalGitCustodyObservationV1Envelope;
+  session: { id: string; organizationId: string; workspaceId: string; deviceId: string; repositoryId: string | null; currentGoalRepoBindingId?: string | null };
+  now?: number;
+}): Promise<{ custodyId: string; revisionId: string; revision: number; state: string; decisionDigest: string }> {
+  const prisma = input.prisma as Db;
+  const facts = input.envelope.facts;
+  const now = input.now ?? Date.now();
+  if (facts.sessionId !== input.session.id || facts.organizationId !== input.session.organizationId || facts.workspaceId !== input.session.workspaceId || facts.deviceId !== input.session.deviceId) {
+    reject("GOAL_GIT_CUSTODY_SESSION_BINDING_MISMATCH", "the signed custody observation does not match its active Control Session", 403);
+  }
+  if (input.session.repositoryId !== facts.repositoryId || input.session.currentGoalRepoBindingId !== facts.repositoryBindingId) {
+    reject("GOAL_GIT_CUSTODY_SESSION_BINDING_MISMATCH", "the signed custody observation does not match the session repository authority", 409);
+  }
+
+  const job = await prisma.engineeringExecutionJob.findUnique({ where: { id: facts.engineeringExecutionJobId } });
+  if (!job || job.organizationId !== facts.organizationId || job.workspaceId !== facts.workspaceId || job.goalId !== facts.goalId
+    || job.goalVersionId !== facts.goalVersionId || job.repositoryBindingId !== facts.repositoryBindingId || job.repositoryId !== facts.repositoryId
+    || job.targetDeviceId !== facts.deviceId || job.intentId !== facts.intentId || job.executionRunId !== facts.executionRunId
+    || job.writerLeaseId !== facts.writerLeaseId || job.status !== "COMPLETED"
+    || job.repositoryObservationHead?.toLowerCase() !== facts.head
+    || job.repositoryObservationBranch !== facts.branch
+    || job.repositoryObservationDigest?.toLowerCase() !== facts.statusDigest) {
+    reject("GOAL_GIT_CUSTODY_JOB_BINDING_MISMATCH", "the signed observation does not match one completed authoritative execution Job", 409);
+  }
+  const terminal = (isRecord(job.terminalResult) ? job.terminalResult : null) as JsonRecord | null;
+  if (!terminal || terminal.executionRunId !== facts.executionRunId || terminal.jobId !== job.id || terminal.deviceId !== facts.deviceId
+    || terminal.repositoryBindingId !== facts.repositoryBindingId || terminal.terminalProofDigest !== facts.terminalProofDigest
+    || !digestText(terminal.changedPathsDigest) || terminal.changedPathsDigest.toLowerCase() !== facts.changedPathsDigest
+    || typeof terminal.finalHead !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(terminal.finalHead)
+    || terminal.finalHead.toLowerCase() !== facts.observation.currentHead) {
+    reject("GOAL_GIT_CUSTODY_TERMINAL_BINDING_MISMATCH", "the signed observation does not match the persisted terminal proof", 409);
+  }
+
+  const [version, binding, acceptance] = await Promise.all([
+    prisma.goalVersion.findUnique({ where: { id: job.goalVersionId } }),
+    prisma.goalRepoBinding.findUnique({ where: { id: job.repositoryBindingId } }),
+    prisma.engineeringExecutionPmAcceptance.findFirst({ where: {
+      jobId: job.id,
+      organizationId: facts.organizationId,
+      workspaceId: facts.workspaceId,
+      executionRunId: facts.executionRunId,
+      terminalProofDigest: facts.terminalProofDigest,
+    } }),
+  ]);
+  const pmAcceptanceProof = goalGitCustodyPmAcceptanceProof(acceptance?.decision);
+  if (!version || version.goalId !== job.goalId || version.organizationId !== facts.organizationId || version.workspaceId !== facts.workspaceId
+    || !binding || binding.goalId !== job.goalId || binding.goalVersionId !== job.goalVersionId || binding.repositoryId !== job.repositoryId
+    || binding.organizationId !== facts.organizationId || binding.workspaceId !== facts.workspaceId || binding.sessionId !== facts.sessionId) {
+    reject("GOAL_GIT_CUSTODY_AUTHORITY_BINDING_MISMATCH", "the persisted GoalVersion or RepoBinding no longer matches the execution identity", 409);
+  }
+  if (!acceptance
+    || acceptance.jobId !== job.id
+    || acceptance.organizationId !== facts.organizationId
+    || acceptance.workspaceId !== facts.workspaceId
+    || acceptance.goalId !== facts.goalId
+    || acceptance.goalVersionId !== facts.goalVersionId
+    || acceptance.repositoryBindingId !== facts.repositoryBindingId
+    || acceptance.repositoryId !== facts.repositoryId
+    || acceptance.deviceId !== facts.deviceId
+    || acceptance.executionRunId !== facts.executionRunId
+    || acceptance.terminalProofDigest !== facts.terminalProofDigest
+    || pmAcceptanceProof !== "VALID"
+    || acceptance.actorUserId === null || acceptance.reviewedCustodyRevision !== facts.custodyRevision
+    || !digestText(acceptance.evidenceDigest) || !digestText(acceptance.requestDigest) || !digestText(acceptance.decisionDigest)
+    || acceptance.reviewedBaselineCommit.toLowerCase() !== facts.baselineCommit
+    || acceptance.reviewedEscrowDigest.toLowerCase() !== facts.escrowDigest
+    || acceptance.reviewedDiffSha256.toLowerCase() !== facts.diffSha256
+    || acceptance.reviewedChangedPathsDigest.toLowerCase() !== facts.changedPathsDigest) {
+    reject("GOAL_GIT_CUSTODY_PM_ACCEPTANCE_REQUIRED", "a durable PM acceptance for this exact candidate and terminal proof is required", 409);
+  }
+
+  const verification = await prisma.verification.findUnique({ where: { id: acceptance.verificationId }, include: { claim: true } });
+  const verificationAt = verification?.evaluatedAt instanceof Date ? verification.evaluatedAt.getTime() : Number.NaN;
+  const verifierPass = Boolean(verification && verification.organizationId === facts.organizationId && verification.workspaceId === facts.workspaceId
+    && verification.goalId === facts.goalId && verification.epistemicState === "SUPPORTED" && verification.classificationReason === "NONE"
+    && verification.independent && verification.complete && verification.fresh && verification.verifierId === acceptance.verifierId
+    && verification.verifierVersion === acceptance.verifierVersion && Number.isFinite(verificationAt) && verificationAt <= now
+    && now - verificationAt <= MAX_EVIDENCE_AGE_MS && verification.claim?.id === verification.claimId
+    && verification.claim?.organizationId === facts.organizationId && verification.claim?.workspaceId === facts.workspaceId
+    && verification.claim?.goalId === facts.goalId && verification.claim?.epistemicState === "SUPPORTED"
+    && verification.claim?.classificationReason === "NONE" && verification.claim?.applicability === "APPLICABLE");
+  const evidenceIds: string[] = Array.isArray(acceptance.evidenceItemIds) && acceptance.evidenceItemIds.every((value: unknown): value is string => typeof value === "string")
+    ? acceptance.evidenceItemIds
+    : [];
+  const evidenceIdsValid = evidenceIds.length > 0 && evidenceIds.length <= 64
+    && new Set(evidenceIds).size === evidenceIds.length
+    && JSON.stringify(evidenceIds) === JSON.stringify(evidenceIds.slice().sort());
+  const evidenceRows = await prisma.evidenceItem.findMany({ where: { id: { in: evidenceIds }, organizationId: facts.organizationId, workspaceId: facts.workspaceId, goalId: facts.goalId } });
+  const evidencePass = evidenceIdsValid && evidenceRows.length === evidenceIds.length && evidenceRows.length > 0 && evidenceRows.every((evidence: JsonRecord) => {
+    const observedAt = evidence.observedAt instanceof Date ? evidence.observedAt.getTime() : Number.NaN;
+    const expiresAt = evidence.freshnessExpiresAt instanceof Date ? evidence.freshnessExpiresAt.getTime() : Number.NaN;
+    return evidenceBindsAcceptance(evidence.scope, acceptance, job, facts.terminalProofDigest)
+      && digestText(evidence.payloadDigest) && Number.isFinite(observedAt) && observedAt <= now
+      && now - observedAt <= MAX_EVIDENCE_AGE_MS
+      && Number.isFinite(expiresAt) && expiresAt > now;
+  });
+  const evidenceDigestPass = evidencePass && acceptanceEvidenceDigest(evidenceRows as JsonRecord[]) === acceptance.evidenceDigest.toLowerCase();
+  if (!verifierPass || !evidenceDigestPass) reject("GOAL_GIT_CUSTODY_PM_EVIDENCE_STALE", "the persisted independent verification or accepted evidence is no longer current or fails its PM acceptance digest", 409);
+
+  const scope: WriterLeaseCustodyScope = {
+    organizationId: facts.organizationId,
+    workspaceId: facts.workspaceId,
+    repositoryBindingId: facts.repositoryBindingId,
+  };
+  const [writerReadback, events] = await Promise.all([
+    readWriterLeaseCustody(input.writerLeaseCustody, scope, now),
+    input.writerLeaseCustody.listEvents(scope),
+  ]);
+  const issued = events.find(event => event.action === "WRITER_LEASE_ISSUED" && event.lease.leaseId === facts.writerLeaseId && event.lease.executionRunId === facts.executionRunId);
+  const released = events.find(event => event.action === "WRITER_LEASE_RELEASED" && event.lease.leaseId === facts.writerLeaseId && event.lease.executionRunId === facts.executionRunId
+    && event.terminal?.terminalProofDigest === facts.terminalProofDigest && event.terminal?.changedPathsDigest === facts.changedPathsDigest);
+  if (!issued || !released || !issued.admission?.scopeDigest || issued.lease.expectedHead.toLowerCase() !== acceptance.reviewedBaselineCommit.toLowerCase()) {
+    reject("GOAL_GIT_CUSTODY_WRITER_LEDGER_MISMATCH", "the exact admission and terminal release facts are not present in Cloud WriterLease custody", 409);
+  }
+  const acceptedLease = released.lease as unknown as JsonRecord;
+  const leaseDigest = computeWriterLeaseDigest(released.lease);
+  const auditCandidates = await prisma.auditEvent.findMany({
+    where: { organizationId: facts.organizationId, resourceType: "WRITER_LEASE", resourceId: facts.repositoryBindingId, action: "WRITER_LEASE_RELEASED" },
+    orderBy: { createdAt: "desc" },
+    take: 64,
+  });
+  const writerLeaseAuditEvent = auditCandidates.find((event: JsonRecord) => isRecord(event.metadata)
+    && isRecord(event.metadata.lease) && event.metadata.lease.leaseId === facts.writerLeaseId
+    && event.metadata.terminal?.terminalProofDigest === facts.terminalProofDigest);
+  if (!writerLeaseAuditEvent) reject("GOAL_GIT_CUSTODY_WRITER_AUDIT_MISSING", "the exact WriterLease release audit event is unavailable", 409);
+
+  const activeSuccessor = writerReadback.resolutionStatus === "ACTIVE" && writerReadback.lease?.leaseId !== facts.writerLeaseId;
+  const pathSubset = facts.observation.changedPaths.every(path => released.lease.allowedRelativePaths.some(allowed => isRelativePathWithinAllowedPath(path, allowed)));
+  const terminalPaths = Array.isArray(terminal.changedPaths) ? terminal.changedPaths.filter((value: unknown): value is string => typeof value === "string") : null;
+  const observedDeltaMatches = terminalPaths !== null && sameStrings(terminalPaths, facts.observation.changedPaths)
+    && terminal.changedPathsDigest === facts.changedPathsDigest && facts.diffSha256 === acceptance.reviewedDiffSha256.toLowerCase();
+  const escrowProofs = deriveGoalGitCustodyEscrowProofs({
+    currentCandidateBytesDigest: facts.observation.currentCandidateBytesDigest,
+    escrowBytesDigest: facts.observation.escrowBytesDigest,
+    escrowManifestDigest: facts.observation.escrowManifestDigest,
+    escrowStorageClass: facts.observation.escrowStorageClass,
+    acceptedEscrowDigest: acceptance.reviewedEscrowDigest,
+  });
+  const candidateBytesMatchEscrow = escrowProofs.currentCandidateBytesMatchEscrow;
+  const externalEscrowVerified = escrowProofs.durableEscrowVerified;
+  const matchingCommitObserved = facts.observation.committedSha !== null
+    && (facts.observation.committedSha === facts.observation.canonicalHead || facts.observation.canonicalAncestors.includes(facts.observation.committedSha));
+  const remoteFresh = facts.observation.remoteObservedAt !== null
+    && Date.parse(facts.observation.remoteObservedAt) <= now
+    && now - Date.parse(facts.observation.remoteObservedAt) <= MAX_REMOTE_READBACK_AGE_MS
+    && facts.observation.remoteHead !== null;
+  const remoteContainsCommit = matchingCommitObserved && facts.observation.remoteAncestors.includes(facts.observation.committedSha as string);
+  const canonicalContainsCommit = matchingCommitObserved && (facts.observation.canonicalHead === facts.observation.committedSha
+    || facts.observation.canonicalAncestors.includes(facts.observation.committedSha as string));
+  const integrationContainment = facts.observation.integrationContainment === "PROVEN" && remoteContainsCommit && canonicalContainsCommit;
+  const remoteContainment = facts.observation.remoteContainment === "PROVEN" && remoteContainsCommit;
+  const identity = {
+    repositoryBindingId: facts.repositoryBindingId,
+    goalId: facts.goalId,
+    goalVersionId: facts.goalVersionId,
+    custodyRevision: facts.custodyRevision,
+    writerLease: { leaseId: facts.writerLeaseId, epoch: released.lease.epoch, fencingToken: released.lease.fencingToken, leaseDigest },
+    acceptedCandidate: {
+      baselineCommit: acceptance.reviewedBaselineCommit.toLowerCase(),
+      escrowDigest: acceptance.reviewedEscrowDigest.toLowerCase(),
+      diffSha256: acceptance.reviewedDiffSha256.toLowerCase(),
+      changedPathsDigest: acceptance.reviewedChangedPathsDigest.toLowerCase(),
+    },
+  };
+  const writerAuthority = currentWriterAuthority({
+    acceptedLease,
+    custody: writerReadback,
+    events: events as unknown as readonly JsonRecord[],
+    terminalProofDigest: facts.terminalProofDigest,
+    integrationObservedAt: remoteContainsCommit ? facts.observation.remoteObservedAt : null,
+  });
+  const evaluation: GoalGitCustodyEvaluationInput = {
+    mode: "SOURCE_CHANGE",
+    acceptedIdentity: identity,
+    currentAuthorityReadback: {
+      repositoryBindingId: facts.repositoryBindingId,
+      goalId: facts.goalId,
+      goalVersionId: facts.goalVersionId,
+      custodyRevision: facts.custodyRevision,
+      acceptedCandidate: identity.acceptedCandidate,
+    },
+    currentWriterAuthority: writerAuthority,
+    observation: {
+      branchRef: facts.observation.branchRef,
+      worktreeRealpath: null,
+      worktreeStatusDigest: facts.observation.worktreeStatusDigest,
+      worktreeState: facts.observation.worktreeState,
+      indexState: facts.observation.indexState,
+      currentHead: facts.observation.currentHead,
+      canonicalHead: facts.observation.canonicalHead,
+      remoteHead: facts.observation.remoteHead,
+      committedSha: facts.observation.committedSha,
+      containment: integrationContainment ? "PROVEN" : facts.observation.integrationContainment === "NOT_PROVEN" ? "NOT_PROVEN" : "UNKNOWN",
+      uniqueCommits: facts.observation.uniqueCommits,
+      untrackedState: facts.observation.worktreeState === "UNKNOWN" ? "UNKNOWN" : facts.observation.worktreeState === "CLEAN" && facts.observation.indexState === "EMPTY" ? "NONE" : "PRESENT",
+    },
+    proofs: {
+      pmAcceptance: pmAcceptanceProof,
+      verifier: "PASS",
+      durableEscrowVerified: externalEscrowVerified,
+      currentCandidateBytesMatchEscrow: candidateBytesMatchEscrow,
+      observedGoalOwnedDeltaMatches: observedDeltaMatches,
+      outOfScopeBytes: !pathSubset,
+      overlappingWriter: activeSuccessor,
+      canonicalAncestryAdmissible: facts.observation.canonicalAncestors.includes(facts.baselineCommit)
+        || facts.observation.canonicalHead === facts.baselineCommit,
+      matchingCommitObserved,
+      commitTreeMatchesAcceptedRevision: false,
+      expectedParentMatches: facts.observation.expectedParent === facts.baselineCommit,
+      extraLocalCommits: facts.observation.uniqueCommits.length > 1,
+      freshRemoteReadback: remoteFresh,
+      remoteContainsMatchingCommit: remoteContainsCommit,
+      forcePushRequired: facts.observation.remoteHead !== null && facts.observation.remoteHead !== facts.baselineCommit
+        && !facts.observation.canonicalAncestors.includes(facts.observation.remoteHead),
+      explicitPushAuthority: false,
+      canonicalLineageAdvanced: facts.observation.canonicalHead !== null && facts.observation.canonicalHead !== facts.baselineCommit,
+      remoteLineageAdvanced: facts.observation.remoteHead !== null && facts.observation.remoteHead !== facts.baselineCommit,
+      integrationContainmentProven: integrationContainment,
+      remoteContainmentProven: remoteContainment,
+      ambiguousUniqueSourceBytes: !candidateBytesMatchEscrow || facts.observation.uniqueCommits.length > 1,
+      // V1 has no bounded successor-anchor readback here. Treat an unknown
+      // child reference as present so this observation can never infer retirement.
+      childGoalReferencesCustody: true,
+      durableEscrowOutsideDisposableWorkspace: externalEscrowVerified,
+      retirementObserved: facts.observation.retirementObservedAt !== null && facts.observation.retirementReferenceDigest !== null,
+    },
+    deviceAttestation: input.envelope,
+  };
+  const decision = evaluateGoalGitCustody(evaluation);
+  const readback = await recordGoalGitCustodyRevision(input.prisma, {
+    organizationId: facts.organizationId,
+    workspaceId: facts.workspaceId,
+    idempotencyKey: facts.requestId,
+    evaluation,
+    writerLeaseAuditEventId: writerLeaseAuditEvent.id,
+  });
+  return { custodyId: readback.custodyId, revisionId: readback.revisionId, revision: readback.revision, state: decision.state, decisionDigest: readback.currentDecisionDigest };
+}

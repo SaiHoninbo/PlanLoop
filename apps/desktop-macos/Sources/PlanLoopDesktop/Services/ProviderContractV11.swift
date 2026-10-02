@@ -185,6 +185,77 @@ enum ProviderContractV11 {
         ])
     }
 
+    /// Canonical bytes for the independently purpose-bound Goal Git custody
+    /// observation. The shared fixture locks this field order against the
+    /// Cloud/TypeScript verifier contract.
+    static func goalGitCustodyObservationV1Bytes(facts: GoalGitCustodyObservationV1Facts) -> Data {
+        let observation = facts.observation
+        return canonicalBytes(header: "PLANLOOP_GOAL_GIT_CUSTODY_OBSERVATION_V1", fields: [
+            ("request_version", "1"),
+            ("purpose", "GOAL_GIT_CUSTODY_OBSERVATION"),
+            ("organization_id", facts.organizationId.lowercased()),
+            ("workspace_id", facts.workspaceId.lowercased()),
+            ("session_id", facts.sessionId.lowercased()),
+            ("device_id", facts.deviceId.lowercased()),
+            ("intent_id", facts.intentId),
+            ("repository_id", facts.repositoryId.lowercased()),
+            ("goal_id", facts.goalId.lowercased()),
+            ("goal_version_id", facts.goalVersionId.lowercased()),
+            ("repository_binding_id", facts.repositoryBindingId.lowercased()),
+            ("branch", facts.branch),
+            ("head", facts.head.lowercased()),
+            ("status_digest", facts.statusDigest.lowercased()),
+            ("worktree_path_digest", facts.worktreeIdentity.pathDigest.lowercased()),
+            ("worktree_device", facts.worktreeIdentity.device),
+            ("worktree_inode", facts.worktreeIdentity.inode),
+            ("worktree_location_revision", String(facts.worktreeIdentity.locationRevision)),
+            ("request_id", facts.requestId),
+            ("nonce", facts.nonce),
+            ("issued_at", facts.issuedAt),
+            ("engineering_execution_job_id", facts.engineeringExecutionJobId.lowercased()),
+            ("execution_run_id", facts.executionRunId.lowercased()),
+            ("writer_lease_id", facts.writerLeaseId),
+            ("terminal_proof_digest", facts.terminalProofDigest.lowercased()),
+            ("custody_revision", String(facts.custodyRevision)),
+            ("baseline_commit", facts.baselineCommit.lowercased()),
+            ("escrow_digest", facts.escrowDigest.lowercased()),
+            ("diff_sha256", facts.diffSha256.lowercased()),
+            ("changed_paths_digest", facts.changedPathsDigest.lowercased()),
+            ("branch_ref", observation.branchRef ?? "null"),
+            ("worktree_status_digest", observation.worktreeStatusDigest?.lowercased() ?? "null"),
+            ("worktree_state", observation.worktreeState),
+            ("index_state", observation.indexState),
+            ("current_head", observation.currentHead?.lowercased() ?? "null"),
+            ("canonical_head", observation.canonicalHead?.lowercased() ?? "null"),
+            ("remote_head", observation.remoteHead?.lowercased() ?? "null"),
+            ("committed_sha", observation.committedSha?.lowercased() ?? "null"),
+            ("commit_tree", observation.commitTree?.lowercased() ?? "null"),
+            ("expected_parent", observation.expectedParent?.lowercased() ?? "null"),
+            ("canonical_ancestors", compactJSONStringArray(observation.canonicalAncestors.map { $0.lowercased() })),
+            ("remote_ancestors", compactJSONStringArray(observation.remoteAncestors.map { $0.lowercased() })),
+            ("unique_commits", compactJSONStringArray(observation.uniqueCommits.map { $0.lowercased() })),
+            ("changed_paths", compactJSONStringArray(observation.changedPaths)),
+            ("current_candidate_bytes_digest", observation.currentCandidateBytesDigest.lowercased()),
+            ("escrow_bytes_digest", observation.escrowBytesDigest.lowercased()),
+            ("escrow_storage_class", observation.escrowStorageClass),
+            ("escrow_manifest_digest", observation.escrowManifestDigest?.lowercased() ?? "null"),
+            ("remote_observed_at", observation.remoteObservedAt ?? "null"),
+            ("integration_containment", observation.integrationContainment),
+            ("remote_containment", observation.remoteContainment),
+            ("retirement_observed_at", observation.retirementObservedAt ?? "null"),
+            ("retirement_reference_digest", observation.retirementReferenceDigest?.lowercased() ?? "null"),
+            ("http_method", "POST"),
+            ("request_path", "/v1/goals/\(facts.goalId.lowercased())/git-custody/observations"),
+        ])
+    }
+
+    private static func compactJSONStringArray(_ values: [String]) -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+        guard let data = try? encoder.encode(values), let value = String(data: data, encoding: .utf8) else { return "[]" }
+        return value
+    }
+
     private static func canonicalBytes(header: String, fields: [(String, String)]) -> Data {
         var data = Data("\(header)\n".utf8)
         for (name, value) in fields {

@@ -113,6 +113,7 @@ model User {
   humanIdentityBindings HumanIdentityBinding[]
   nativeHumanAuthChallenges HumanAuthChallenge[] @relation("NativeHumanAuthChallengeUsers")
   passwordCredential PasswordCredential?
+  engineeringExecutionPmAcceptances EngineeringExecutionPmAcceptance[] @relation("EngineeringExecutionPmAcceptanceActors")
 }
 
 /// Versioned, one-to-one PlanLoop password factor. Raw passwords are never
@@ -156,6 +157,7 @@ model Organization {
   goalRepoBindings GoalRepoBinding[]
   executionScopeApprovals ExecutionScopeApprovalVersion[]
   engineeringExecutionJobs EngineeringExecutionJob[]
+  engineeringExecutionPmAcceptances EngineeringExecutionPmAcceptance[]
   repositoryAliases RepositoryAlias[]
   deviceRepositoryLocations DeviceRepositoryLocation[]
   goalLifecycleDispositions GoalLifecycleDisposition[]
@@ -304,6 +306,7 @@ model Workspace {
   engineeringIntentRevisions EngineeringIntentRevision[]
   engineeringProposalDecisions EngineeringProposalDecision[]
   engineeringExecutionJobs EngineeringExecutionJob[]
+  engineeringExecutionPmAcceptances EngineeringExecutionPmAcceptance[]
   capabilityPolicy WorkspaceCapabilityPolicy?
   capabilityPolicyOverrides WorkspaceCapabilityPolicyOverride[]
   claims Claim[]
@@ -492,6 +495,7 @@ model Device {
   providerGoalBindingAttestationNonces ProviderGoalBindingAttestationNonce[]
   genesisBootstraps GenesisBootstrap[]
   engineeringExecutionJobs EngineeringExecutionJob[]
+  engineeringExecutionPmAcceptances EngineeringExecutionPmAcceptance[]
   @@unique([id, organizationId, workspaceId])
   @@index([membershipId, status])
   @@index([membershipId, status, desktopLeaseExpiresAt])
@@ -643,6 +647,7 @@ model Goal {
   lifecycleDisposition GoalLifecycleDisposition?
   lifecycleCloseout GoalLifecycleCloseout?
   gitCustodies GoalGitCustody[]
+  engineeringExecutionPmAcceptances EngineeringExecutionPmAcceptance[]
   gitCustodyRevisions GoalGitCustodyRevision[]
   predecessorSuccessions GoalSuccession[] @relation("GoalSuccessionPredecessor")
   successorSuccessions GoalSuccession[] @relation("GoalSuccessionSuccessor")
@@ -741,6 +746,7 @@ model Verification {
   claim                Claim @relation(fields: [claimId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict)
   @@unique([id, organizationId, workspaceId], map: "Verification_id_scope_key")
   @@index([goalId, claimId, evaluatedAt])
+  pmAcceptances EngineeringExecutionPmAcceptance[]
 }
 
 /// Explicit graph edge; evidence does not become relevant to another Goal by
@@ -873,6 +879,58 @@ model EngineeringExecutionJob {
   @@unique([id, organizationId, workspaceId], map: "EngineeringExecutionJob_id_scope_key")
   @@index([targetDeviceId, status, createdAt], map: "EngineeringExecutionJob_device_status_idx")
   @@index([organizationId, workspaceId, repositoryBindingId, status], map: "EngineeringExecutionJob_repo_status_idx")
+  pmAcceptances EngineeringExecutionPmAcceptance[]
+}
+
+/// Immutable human PM decision for one exact terminal execution, persisted
+/// independent Verification, and its evidence set. A NOT_ACCEPTED decision
+/// preserves the reviewed candidate but has no accepted claim ceiling. This
+/// record is not Git mutation authority.
+model EngineeringExecutionPmAcceptance {
+  id                   String   @id @default(uuid()) @db.Uuid
+  jobId                String   @db.Uuid
+  organizationId       String   @db.Uuid
+  workspaceId          String   @db.Uuid
+  goalId               String   @db.Uuid
+  goalVersionId        String   @db.Uuid
+  repositoryBindingId  String   @db.Uuid
+  repositoryId         String   @db.Uuid
+  deviceId             String   @db.Uuid
+  executionRunId       String   @db.Uuid
+  terminalProofDigest  String
+  reviewedCustodyRevision Int
+  reviewedBaselineCommit String
+  reviewedEscrowDigest String
+  reviewedDiffSha256 String
+  reviewedChangedPathsDigest String
+  decision             String
+  acceptedClaimCeiling String?
+  verificationId       String   @db.Uuid
+  verifierId           String
+  verifierVersion      String
+  evidenceItemIds      Json
+  evidenceDigest       String
+  actorUserId          String   @db.Uuid
+  idempotencyKey       String
+  requestDigest        String
+  decisionDigest       String
+  auditEventId         String   @unique @db.Uuid
+  decidedAt            DateTime
+  createdAt            DateTime @default(now())
+  job                  EngineeringExecutionJob @relation(fields: [jobId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict, onUpdate: Restrict)
+  organization         Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  workspace            Workspace @relation(fields: [workspaceId, organizationId], references: [id, organizationId], onDelete: Restrict, onUpdate: Restrict)
+  goal                 Goal @relation(fields: [goalId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict, onUpdate: Restrict)
+  goalVersion          GoalVersion @relation(fields: [goalVersionId, organizationId, workspaceId, goalId], references: [id, organizationId, workspaceId, goalId], onDelete: Restrict, onUpdate: Restrict)
+  repositoryBinding    GoalRepoBinding @relation(fields: [repositoryBindingId, organizationId, workspaceId, goalId, goalVersionId, repositoryId], references: [id, organizationId, workspaceId, goalId, goalVersionId, repositoryId], onDelete: Restrict, onUpdate: Restrict)
+  device               Device @relation(fields: [deviceId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict, onUpdate: Restrict)
+  verification         Verification @relation(fields: [verificationId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict, onUpdate: Restrict)
+  actorUser            User @relation("EngineeringExecutionPmAcceptanceActors", fields: [actorUserId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  auditEvent           AuditEvent @relation("EngineeringExecutionPmAcceptanceAudit", fields: [auditEventId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  @@unique([id, organizationId, workspaceId], map: "EngineeringExecutionPmAcceptance_id_scope_key")
+  @@unique([jobId, executionRunId], map: "EngineeringExecutionPmAcceptance_job_run_key")
+  @@unique([jobId, idempotencyKey], map: "EngineeringExecutionPmAcceptance_idempotency_key")
+  @@index([goalId, goalVersionId, decidedAt], map: "EngineeringExecutionPmAcceptance_goal_time_idx")
 }
 
 /// Immutable decision metadata for one proposal against an Engineering Intent
@@ -921,6 +979,7 @@ model GoalVersion {
   createdByUser        User              @relation("GoalVersionCreators", fields: [createdByUserId], references: [id], onDelete: Restrict)
   bindings             GoalRepoBinding[] @relation("GoalRepoBindingVersion")
   goalGitCustodies     GoalGitCustody[]
+  engineeringExecutionPmAcceptances EngineeringExecutionPmAcceptance[]
   providerGoalBindingAttestations ProviderGoalBindingAttestation[]
   goalLifecycleCloseouts GoalLifecycleCloseout[]
   genesisBootstraps GenesisBootstrap[]
@@ -1047,6 +1106,7 @@ model GoalRepoBinding {
   genesisBootstraps GenesisBootstrap[]
   executionScopeApprovals ExecutionScopeApprovalVersion[] @relation("ExecutionScopeApprovalRepositoryBinding")
   executionJobs EngineeringExecutionJob[] @relation("EngineeringExecutionJobRepoBinding")
+  engineeringExecutionPmAcceptances EngineeringExecutionPmAcceptance[]
   @@unique([id, organizationId, workspaceId])
   @@unique([id, organizationId, workspaceId, goalId, goalVersionId], map: "GoalRepoBinding_scope_approval_identity_key")
   @@unique([id, organizationId, workspaceId, goalId, goalVersionId, repositoryId], map: "GoalRepoBinding_execution_job_identity_key")
@@ -1482,6 +1542,7 @@ model AuditEvent {
   actorUser      User?        @relation(fields: [actorUserId], references: [id])
   goalGitCustodyRevisionAudit GoalGitCustodyRevision? @relation("GoalGitCustodyRevisionAudit")
   goalGitCustodyRevisionWriterLease GoalGitCustodyRevision[] @relation("GoalGitCustodyRevisionWriterLease")
+  engineeringExecutionPmAcceptance EngineeringExecutionPmAcceptance? @relation("EngineeringExecutionPmAcceptanceAudit")
   @@index([organizationId, createdAt])
 }
 

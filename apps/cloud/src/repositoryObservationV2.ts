@@ -2,8 +2,11 @@ import { createPublicKey, verify as verifySignature } from "node:crypto";
 import {
   canonicalEngineeringWorkStatusObservationV2Bytes,
   canonicalExecutionAdmissionObservationV1Bytes,
+  canonicalGoalGitCustodyObservationV1Bytes,
   EXECUTION_ADMISSION_OBSERVATION_V1_PURPOSE,
+  GOAL_GIT_CUSTODY_OBSERVATION_V1_PURPOSE,
   type EngineeringWorkStatusObservationV2ProofPayload,
+  type GoalGitCustodyObservationV1Facts,
 } from "@planloop/shared-contracts";
 import { CloudDomainError } from "./errors.js";
 import type { DeviceStore } from "./deviceService.js";
@@ -11,6 +14,7 @@ import type { RepositoryObservationNonceStore } from "./authoritySnapshotService
 
 export const ENGINEERING_WORK_STATUS_OBSERVATION_PURPOSE = "ENGINEERING_WORK_STATUS_OBSERVATION" as const;
 export const EXECUTION_ADMISSION_OBSERVATION_PURPOSE = EXECUTION_ADMISSION_OBSERVATION_V1_PURPOSE;
+export const GOAL_GIT_CUSTODY_OBSERVATION_PURPOSE = GOAL_GIT_CUSTODY_OBSERVATION_V1_PURPOSE;
 
 const DEVICE_PROOF_CLOCK_WINDOW_MS = 5 * 60_000;
 const OBSERVATION_PROOF_NONCE_RETENTION_MS = 15 * 60_000;
@@ -51,21 +55,27 @@ export interface RepositoryObservationWorktreeIdentity {
 }
 
 /** Purpose-bound, server-owned canonicalization profile. */
-export interface RepositoryObservationV2PurposeProfile<Purpose extends string = string> {
+export interface RepositoryObservationV2PurposeProfile<
+  Purpose extends string = string,
+  Facts extends RepositoryObservationV2Facts = RepositoryObservationV2Facts,
+> {
   /** Never populate this profile from request data. */
   purpose: Purpose;
-  canonicalBytes(facts: RepositoryObservationV2Facts): Uint8Array;
+  canonicalBytes(facts: Facts): Uint8Array;
 }
 
-export interface SignedRepositoryObservationV2 {
+export interface SignedRepositoryObservationV2<Facts extends RepositoryObservationV2Facts = RepositoryObservationV2Facts> {
   purpose: string;
-  facts: RepositoryObservationV2Facts;
+  facts: Facts;
   signature: string;
 }
 
-export interface VerifiedRepositoryObservationV2<Purpose extends string = string> {
+export interface VerifiedRepositoryObservationV2<
+  Purpose extends string = string,
+  Facts extends RepositoryObservationV2Facts = RepositoryObservationV2Facts,
+> {
   purpose: Purpose;
-  facts: RepositoryObservationV2Facts;
+  facts: Facts;
   observedAt: string;
 }
 
@@ -103,6 +113,15 @@ export const EXECUTION_ADMISSION_OBSERVATION_V1_PROFILE: RepositoryObservationV2
     nonce: facts.nonce,
     issuedAt: facts.issuedAt,
   }),
+};
+
+/** Goal custody uses the same device/session verification core but an independent purpose/domain/path contract. */
+export const GOAL_GIT_CUSTODY_OBSERVATION_V1_PROFILE: RepositoryObservationV2PurposeProfile<
+  typeof GOAL_GIT_CUSTODY_OBSERVATION_PURPOSE,
+  GoalGitCustodyObservationV1Facts
+> = {
+  purpose: GOAL_GIT_CUSTODY_OBSERVATION_PURPOSE,
+  canonicalBytes: facts => canonicalGoalGitCustodyObservationV1Bytes(facts),
 };
 
 export interface RepositoryObservationSessionBinding {
@@ -144,9 +163,12 @@ function workStatusPayload(facts: RepositoryObservationV2Facts): EngineeringWork
  * method, and path. The returned facts are still only device-attested
  * observations; callers must apply their own purpose-specific authority policy.
  */
-export async function verifySignedRepositoryObservationV2<Purpose extends string>(input: {
-  profile: RepositoryObservationV2PurposeProfile<Purpose>;
-  envelope: SignedRepositoryObservationV2 & { purpose: Purpose };
+export async function verifySignedRepositoryObservationV2<
+  Purpose extends string,
+  Facts extends RepositoryObservationV2Facts,
+>(input: {
+  profile: RepositoryObservationV2PurposeProfile<Purpose, Facts>;
+  envelope: SignedRepositoryObservationV2<Facts> & { purpose: Purpose };
   session: RepositoryObservationSessionBinding;
   deviceStore: DeviceStore;
   nonceStore?: RepositoryObservationNonceStore;
@@ -155,7 +177,7 @@ export async function verifySignedRepositoryObservationV2<Purpose extends string
   /** Defaults to true. Idempotent receipt recovery may verify an older signed request. */
   enforceFreshness?: boolean;
   now?: number;
-}): Promise<VerifiedRepositoryObservationV2<Purpose>> {
+}): Promise<VerifiedRepositoryObservationV2<Purpose, Facts>> {
   const { envelope, session } = input;
   if (envelope.purpose !== input.profile.purpose) {
     invalidObservationProof("repository observation V2 proof purpose is unsupported");

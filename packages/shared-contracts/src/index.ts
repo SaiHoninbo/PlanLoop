@@ -19,6 +19,7 @@ export * from "./candidateEscrow.js";
 export * from "./goalLifecycleCloseout.js";
 export * from "./genesisAdmissionIntent.js";
 export * from "./goalGitCustody.js";
+export * from "./goalGitCustodyObservation.js";
 export * from "./verifiedCapabilityLeadTime.js";
 export * from "./engineeringIntent.js";
 export * from "./engineeringIntentBootstrap.js";

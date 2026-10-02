@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { canonicalContractBytes } from "./canonical.js";
+import { parseGoalGitCustodyObservationV1, type GoalGitCustodyObservationV1Envelope } from "./goalGitCustodyObservation.js";
 
 export const GOAL_GIT_CUSTODY_CONTRACT_VERSION = "GOAL_GIT_CUSTODY_V1" as const;
 
@@ -169,6 +170,7 @@ export type GoalGitCustodyEvaluationInput =
       currentWriterAuthority: GoalGitCustodyWriterAuthority;
       observation: GoalGitCustodyObservation;
       proofs: GoalGitCustodyProofs;
+      deviceAttestation?: GoalGitCustodyObservationV1Envelope;
     }
   | {
       mode: "NO_SOURCE_CHANGE";
@@ -389,7 +391,9 @@ export function parseGoalGitCustodyEvaluationInput(value: unknown): GoalGitCusto
       explicitTerminalProof: true,
     };
   }
-  exact(root, ["mode", "acceptedIdentity", "currentAuthorityReadback", "currentWriterAuthority", "observation", "proofs"], "goalGitCustodyEvaluationInput");
+  const evaluationKeys = ["mode", "acceptedIdentity", "currentAuthorityReadback", "currentWriterAuthority", "observation", "proofs"];
+  if (Object.prototype.hasOwnProperty.call(root, "deviceAttestation")) evaluationKeys.push("deviceAttestation");
+  exact(root, evaluationKeys, "goalGitCustodyEvaluationInput");
   return {
     mode,
     acceptedIdentity: parseGoalGitCustodyIdentity(root.acceptedIdentity),
@@ -397,6 +401,9 @@ export function parseGoalGitCustodyEvaluationInput(value: unknown): GoalGitCusto
     currentWriterAuthority: parseGoalGitCustodyWriterAuthority(root.currentWriterAuthority),
     observation: parseGoalGitCustodyObservation(root.observation),
     proofs: parseProofs(root.proofs),
+    ...(Object.prototype.hasOwnProperty.call(root, "deviceAttestation")
+      ? { deviceAttestation: parseGoalGitCustodyObservationV1(root.deviceAttestation) }
+      : {}),
   };
 }
 

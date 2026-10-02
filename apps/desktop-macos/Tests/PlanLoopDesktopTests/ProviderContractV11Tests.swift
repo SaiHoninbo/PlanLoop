@@ -115,6 +115,81 @@ struct ProviderContractV11Tests {
         #expect(bytes.base64EncodedString() == fixture.canonicalBase64)
         #expect(String(decoding: bytes, as: UTF8.self).hasPrefix("PLANLOOP_EXECUTION_ADMISSION_OBSERVATION_V1\n"))
     }
+
+    @Test
+    func goalGitCustodyObservationMatchesSharedGoldenVector() throws {
+        let fixtureURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appending(path: "packages/shared-contracts/fixtures/goalGitCustodyObservationV1.json")
+        let fixture = try JSONDecoder().decode(GoalGitCustodyObservationFixture.self, from: Data(contentsOf: fixtureURL))
+        let value = fixture.payload
+        let facts = GoalGitCustodyObservationV1Facts(
+            organizationId: value.organizationId,
+            workspaceId: value.workspaceId,
+            sessionId: value.sessionId,
+            deviceId: value.deviceId,
+            intentId: value.intentId,
+            repositoryId: value.repositoryId,
+            goalId: value.goalId,
+            goalVersionId: value.goalVersionId,
+            repositoryBindingId: value.repositoryBindingId,
+            branch: value.branch,
+            head: value.head,
+            statusDigest: value.statusDigest,
+            worktreeIdentity: .init(
+                pathDigest: value.worktreeIdentity.pathDigest,
+                device: value.worktreeIdentity.device,
+                inode: value.worktreeIdentity.inode,
+                locationRevision: value.worktreeIdentity.locationRevision,
+            ),
+            requestId: value.requestId,
+            nonce: value.nonce,
+            issuedAt: value.issuedAt,
+            engineeringExecutionJobId: value.engineeringExecutionJobId,
+            executionRunId: value.executionRunId,
+            writerLeaseId: value.writerLeaseId,
+            terminalProofDigest: value.terminalProofDigest,
+            custodyRevision: value.custodyRevision,
+            baselineCommit: value.baselineCommit,
+            escrowDigest: value.escrowDigest,
+            diffSha256: value.diffSha256,
+            changedPathsDigest: value.changedPathsDigest,
+            observation: .init(
+                branchRef: value.observation.branchRef,
+                worktreeStatusDigest: value.observation.worktreeStatusDigest,
+                worktreeState: value.observation.worktreeState,
+                indexState: value.observation.indexState,
+                currentHead: value.observation.currentHead,
+                canonicalHead: value.observation.canonicalHead,
+                remoteHead: value.observation.remoteHead,
+                committedSha: value.observation.committedSha,
+                commitTree: value.observation.commitTree,
+                expectedParent: value.observation.expectedParent,
+                canonicalAncestors: value.observation.canonicalAncestors,
+                remoteAncestors: value.observation.remoteAncestors,
+                uniqueCommits: value.observation.uniqueCommits,
+                changedPaths: value.observation.changedPaths,
+                changedPathsDigest: value.observation.changedPathsDigest,
+                currentCandidateBytesDigest: value.observation.currentCandidateBytesDigest,
+                escrowBytesDigest: value.observation.escrowBytesDigest,
+                escrowStorageClass: value.observation.escrowStorageClass,
+                escrowManifestDigest: value.observation.escrowManifestDigest,
+                remoteObservedAt: value.observation.remoteObservedAt,
+                integrationContainment: value.observation.integrationContainment,
+                remoteContainment: value.observation.remoteContainment,
+                retirementObservedAt: value.observation.retirementObservedAt,
+                retirementReferenceDigest: value.observation.retirementReferenceDigest,
+            ),
+        )
+
+        let bytes = ProviderContractV11.goalGitCustodyObservationV1Bytes(facts: facts)
+        #expect(bytes.base64EncodedString() == fixture.canonicalBase64)
+        #expect(String(decoding: bytes, as: UTF8.self).hasPrefix("PLANLOOP_GOAL_GIT_CUSTODY_OBSERVATION_V1\n"))
+    }
 }
 
 private struct ExecutionAdmissionObservationFixture: Decodable {
@@ -145,6 +220,74 @@ private struct ExecutionAdmissionObservationFixture: Decodable {
         let device: String?
         let inode: String?
         let locationRevision: Int?
+    }
+}
+
+private struct GoalGitCustodyObservationFixture: Decodable {
+    let payload: Payload
+    let canonicalBase64: String
+
+    struct Payload: Decodable {
+        let organizationId: String
+        let workspaceId: String
+        let sessionId: String
+        let deviceId: String
+        let intentId: String
+        let repositoryId: String
+        let goalId: String
+        let goalVersionId: String
+        let repositoryBindingId: String
+        let branch: String
+        let head: String
+        let statusDigest: String
+        let worktreeIdentity: WorktreeIdentity
+        let requestId: String
+        let nonce: String
+        let issuedAt: String
+        let engineeringExecutionJobId: String
+        let executionRunId: String
+        let writerLeaseId: String
+        let terminalProofDigest: String
+        let custodyRevision: Int
+        let baselineCommit: String
+        let escrowDigest: String
+        let diffSha256: String
+        let changedPathsDigest: String
+        let observation: Observation
+    }
+
+    struct WorktreeIdentity: Decodable {
+        let pathDigest: String
+        let device: String
+        let inode: String
+        let locationRevision: Int
+    }
+
+    struct Observation: Decodable {
+        let branchRef: String?
+        let worktreeStatusDigest: String?
+        let worktreeState: String
+        let indexState: String
+        let currentHead: String?
+        let canonicalHead: String?
+        let remoteHead: String?
+        let committedSha: String?
+        let commitTree: String?
+        let expectedParent: String?
+        let canonicalAncestors: [String]
+        let remoteAncestors: [String]
+        let uniqueCommits: [String]
+        let changedPaths: [String]
+        let changedPathsDigest: String
+        let currentCandidateBytesDigest: String
+        let escrowBytesDigest: String
+        let escrowStorageClass: String
+        let escrowManifestDigest: String?
+        let remoteObservedAt: String?
+        let integrationContainment: String
+        let remoteContainment: String
+        let retirementObservedAt: String?
+        let retirementReferenceDigest: String?
     }
 }
 

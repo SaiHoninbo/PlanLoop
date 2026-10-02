@@ -56,6 +56,142 @@ struct ExecutionAdmissionObservationV1Request: Encodable, Equatable, Sendable {
     let signature: String
 }
 
+struct GoalGitCustodyObservationV1Observation: Encodable, Equatable, Sendable {
+    let branchRef: String?
+    let worktreeStatusDigest: String?
+    let worktreeState: String
+    let indexState: String
+    let currentHead: String?
+    let canonicalHead: String?
+    let remoteHead: String?
+    let committedSha: String?
+    let commitTree: String?
+    let expectedParent: String?
+    let canonicalAncestors: [String]
+    let remoteAncestors: [String]
+    let uniqueCommits: [String]
+    let changedPaths: [String]
+    let changedPathsDigest: String
+    let currentCandidateBytesDigest: String
+    let escrowBytesDigest: String
+    let escrowStorageClass: String
+    let escrowManifestDigest: String?
+    let remoteObservedAt: String?
+    let integrationContainment: String
+    let remoteContainment: String
+    let retirementObservedAt: String?
+    let retirementReferenceDigest: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case branchRef, worktreeStatusDigest, worktreeState, indexState, currentHead, canonicalHead, remoteHead,
+             committedSha, commitTree, expectedParent, canonicalAncestors, remoteAncestors, uniqueCommits,
+             changedPaths, changedPathsDigest, currentCandidateBytesDigest, escrowBytesDigest, escrowStorageClass,
+             escrowManifestDigest, remoteObservedAt, integrationContainment, remoteContainment,
+             retirementObservedAt, retirementReferenceDigest
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var value = encoder.container(keyedBy: CodingKeys.self)
+        try value.encodeOptional(branchRef, forKey: .branchRef)
+        try value.encodeOptional(worktreeStatusDigest, forKey: .worktreeStatusDigest)
+        try value.encode(worktreeState, forKey: .worktreeState)
+        try value.encode(indexState, forKey: .indexState)
+        try value.encodeOptional(currentHead, forKey: .currentHead)
+        try value.encodeOptional(canonicalHead, forKey: .canonicalHead)
+        try value.encodeOptional(remoteHead, forKey: .remoteHead)
+        try value.encodeOptional(committedSha, forKey: .committedSha)
+        try value.encodeOptional(commitTree, forKey: .commitTree)
+        try value.encodeOptional(expectedParent, forKey: .expectedParent)
+        try value.encode(canonicalAncestors, forKey: .canonicalAncestors)
+        try value.encode(remoteAncestors, forKey: .remoteAncestors)
+        try value.encode(uniqueCommits, forKey: .uniqueCommits)
+        try value.encode(changedPaths, forKey: .changedPaths)
+        try value.encode(changedPathsDigest, forKey: .changedPathsDigest)
+        try value.encode(currentCandidateBytesDigest, forKey: .currentCandidateBytesDigest)
+        try value.encode(escrowBytesDigest, forKey: .escrowBytesDigest)
+        try value.encode(escrowStorageClass, forKey: .escrowStorageClass)
+        try value.encodeOptional(escrowManifestDigest, forKey: .escrowManifestDigest)
+        try value.encodeOptional(remoteObservedAt, forKey: .remoteObservedAt)
+        try value.encode(integrationContainment, forKey: .integrationContainment)
+        try value.encode(remoteContainment, forKey: .remoteContainment)
+        try value.encodeOptional(retirementObservedAt, forKey: .retirementObservedAt)
+        try value.encodeOptional(retirementReferenceDigest, forKey: .retirementReferenceDigest)
+    }
+}
+
+private extension KeyedEncodingContainer {
+    mutating func encodeOptional<T: Encodable>(_ value: T?, forKey key: Key) throws {
+        if let value { try encode(value, forKey: key) }
+        else { try encodeNil(forKey: key) }
+    }
+}
+
+struct GoalGitCustodyObservationV1Facts: Encodable, Equatable, Sendable {
+    let organizationId: String
+    let workspaceId: String
+    let sessionId: String
+    let deviceId: String
+    let intentId: String
+    let repositoryId: String
+    let goalId: String
+    let goalVersionId: String
+    let repositoryBindingId: String
+    let branch: String
+    let head: String
+    let statusDigest: String
+    let worktreeIdentity: ExecutionAdmissionObservationV1WorktreeIdentity
+    let requestId: String
+    let nonce: String
+    let issuedAt: String
+    let engineeringExecutionJobId: String
+    let executionRunId: String
+    let writerLeaseId: String
+    let terminalProofDigest: String
+    let custodyRevision: Int
+    let baselineCommit: String
+    let escrowDigest: String
+    let diffSha256: String
+    let changedPathsDigest: String
+    let observation: GoalGitCustodyObservationV1Observation
+}
+
+struct GoalGitCustodyObservationV1Request: Encodable, Equatable, Sendable {
+    let requestVersion: Int
+    let purpose: String
+    let facts: GoalGitCustodyObservationV1Facts
+    let signature: String
+}
+
+/// Keeps the exact device-signed bytes available for a safe retry after an
+/// ambiguous response. No human bearer or credential is included.
+struct PreparedGoalGitCustodyObservationRequest: Sendable {
+    let goalId: String
+    let requestId: String
+    let encodedBody: Data
+}
+
+struct GoalGitCustodyObservationCloudReadback: Decodable, Equatable, Sendable {
+    let custodyId: String
+    let revisionId: String
+    let revision: Int
+    let state: String
+    let decisionDigest: String
+
+    private enum CodingKeys: String, CodingKey, CaseIterable {
+        case custodyId, revisionId, revision, state, decisionDigest
+    }
+
+    init(from decoder: Decoder) throws {
+        try rejectUnknownDiscoveryKeys(decoder, allowed: Set(CodingKeys.allCases.map(\.rawValue)))
+        let value = try decoder.container(keyedBy: CodingKeys.self)
+        custodyId = try value.decode(String.self, forKey: .custodyId)
+        revisionId = try value.decode(String.self, forKey: .revisionId)
+        revision = try value.decode(Int.self, forKey: .revision)
+        state = try value.decode(String.self, forKey: .state)
+        decisionDigest = try value.decode(String.self, forKey: .decisionDigest)
+    }
+}
+
 /// A signed, token-free admission request retained by Desktop for exact
 /// recovery after an ambiguous HTTP outcome. Reusing it preserves requestId,
 /// nonce, timestamp, facts, and signature; it contains no human bearer.
@@ -795,6 +931,7 @@ private enum CloudRequestOperation {
     case materialAuthorizationRead
     case materialAuthorizationConsume
     case executionAdmission
+    case goalGitCustodyObservation
     case trustedExecutionIntent
     case writerLeaseAuthority
     case writerLeaseRelease
@@ -824,6 +961,7 @@ private enum CloudRequestOperation {
         case .materialAuthorizationRead: return "materialAuthorizationRead"
         case .materialAuthorizationConsume: return "materialAuthorizationConsume"
         case .executionAdmission: return "executionAdmission"
+        case .goalGitCustodyObservation: return "goalGitCustodyObservation"
         case .trustedExecutionIntent: return "trustedExecutionIntent"
         case .writerLeaseAuthority: return "writerLeaseAuthority"
         case .writerLeaseRelease: return "writerLeaseRelease"
@@ -854,6 +992,7 @@ private enum CloudRequestOperation {
         case .materialAuthorizationRead: return "/v1/control-capabilities/material-authorizations/:approvalRef"
         case .materialAuthorizationConsume: return "/v1/control-capabilities/material-authorizations/:approvalRef/consume"
         case .executionAdmission: return "/v1/execution-admissions"
+        case .goalGitCustodyObservation: return "/v1/goals/:goalId/git-custody/observations"
         case .trustedExecutionIntent: return "/v1/execution-admissions/:requestId/trusted-intent"
         case .writerLeaseAuthority: return "/v1/writer-leases/authority"
         case .writerLeaseRelease: return "/v1/writer-leases/release"
@@ -1551,6 +1690,122 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
             throw CloudDeviceClientError.invalidResponse
         }
         return result
+    }
+
+    /// Signs raw local custody facts for the dedicated custody purpose. This
+    /// proves only that the enrolled device signed these facts; Cloud remains
+    /// responsible for joining them to Job, PM, Evidence and WriterLease state.
+    func prepareGoalGitCustodyObservation(
+        facts: GoalGitCustodyObservationV1Facts,
+    ) async throws -> PreparedGoalGitCustodyObservationRequest {
+        guard Self.isValidGoalGitCustodyObservation(facts) else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        let bytes = ProviderContractV11.goalGitCustodyObservationV1Bytes(facts: facts)
+        let signature: String
+        if let asyncIdentity = identity as? any AsyncDeviceProofSigner {
+            signature = try await asyncIdentity.signAsync(bytes)
+        } else {
+            signature = try identity.sign(bytes)
+        }
+        guard signature.range(of: "^[A-Za-z0-9_-]{86}$", options: .regularExpression) != nil else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        let request = GoalGitCustodyObservationV1Request(
+            requestVersion: 1,
+            purpose: "GOAL_GIT_CUSTODY_OBSERVATION",
+            facts: facts,
+            signature: signature,
+        )
+        return PreparedGoalGitCustodyObservationRequest(
+            goalId: facts.goalId.lowercased(),
+            requestId: facts.requestId,
+            encodedBody: try JSONEncoder().encode(request),
+        )
+    }
+
+    /// Submits the exact signed request without a human bearer. The route is
+    /// authorized by the purpose-bound device signature, active session, and
+    /// Desktop lease, so no credential is copied into the Companion channel.
+    func submitGoalGitCustodyObservation(
+        _ preparedRequest: PreparedGoalGitCustodyObservationRequest,
+    ) async throws -> GoalGitCustodyObservationCloudReadback {
+        guard UUID(uuidString: preparedRequest.goalId) != nil,
+              !preparedRequest.requestId.isEmpty,
+              preparedRequest.encodedBody.count <= 2_000_000 else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        let requestURL = baseURL
+            .appendingPathComponent("v1")
+            .appendingPathComponent("goals")
+            .appendingPathComponent(preparedRequest.goalId.lowercased())
+            .appendingPathComponent("git-custody")
+            .appendingPathComponent("observations")
+        var request = URLRequest(url: requestURL)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        request.httpBody = preparedRequest.encodedBody
+        let result: GoalGitCustodyObservationCloudReadback = try await execute(
+            request,
+            operation: .goalGitCustodyObservation,
+            requestID: preparedRequest.requestId,
+        )
+        guard UUID(uuidString: result.custodyId) != nil,
+              UUID(uuidString: result.revisionId) != nil,
+              result.revision > 0,
+              !result.state.isEmpty,
+              result.decisionDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        return result
+    }
+
+    private static func isValidGoalGitCustodyObservation(_ facts: GoalGitCustodyObservationV1Facts) -> Bool {
+        let uuidFields = [facts.organizationId, facts.workspaceId, facts.sessionId, facts.deviceId, facts.repositoryId,
+                          facts.goalId, facts.goalVersionId, facts.repositoryBindingId, facts.engineeringExecutionJobId, facts.executionRunId]
+        let digestPattern = "^[a-f0-9]{64}$"
+        let commitPattern = "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
+        let observation = facts.observation
+        let requiredDigests = [facts.statusDigest, facts.worktreeIdentity.pathDigest, facts.terminalProofDigest,
+                               facts.escrowDigest, facts.diffSha256, facts.changedPathsDigest,
+                               observation.changedPathsDigest, observation.currentCandidateBytesDigest, observation.escrowBytesDigest]
+        let optionalDigests = [observation.worktreeStatusDigest, observation.escrowManifestDigest, observation.retirementReferenceDigest]
+        let commits = [facts.head, facts.baselineCommit, observation.currentHead, observation.canonicalHead, observation.remoteHead,
+                       observation.committedSha, observation.commitTree, observation.expectedParent]
+        let arrays = [observation.canonicalAncestors, observation.remoteAncestors, observation.uniqueCommits]
+        let pathsValid = observation.changedPaths.count <= 2_048
+            && Set(observation.changedPaths).count == observation.changedPaths.count
+            && observation.changedPaths.allSatisfy { path in
+                !path.isEmpty && path.utf8.count <= 512 && !path.hasPrefix("/") && !path.contains("//")
+                    && !path.contains("\\") && path == path.precomposedStringWithCanonicalMapping
+                    && path.split(separator: "/", omittingEmptySubsequences: false).allSatisfy { $0 != "." && $0 != ".." }
+                    && path.unicodeScalars.allSatisfy { !CharacterSet.controlCharacters.contains($0) }
+            }
+        let timestamp = ISO8601DateFormatter().date(from: facts.issuedAt) != nil
+        return uuidFields.allSatisfy { UUID(uuidString: $0) != nil }
+            && facts.intentId.range(of: "^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$", options: .regularExpression) != nil
+            && facts.writerLeaseId.range(of: "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$", options: .regularExpression) != nil
+            && facts.requestId.range(of: "^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$", options: .regularExpression) != nil
+            && facts.nonce.range(of: "^[A-Za-z0-9_-]{8,256}$", options: .regularExpression) != nil
+            && timestamp
+            && facts.branch.range(of: "^[A-Za-z0-9._/-]{1,255}$", options: .regularExpression) != nil
+            && facts.custodyRevision > 0
+            && facts.worktreeIdentity.locationRevision > 0
+            && facts.worktreeIdentity.device.range(of: "^[0-9]{1,32}$", options: .regularExpression) != nil
+            && facts.worktreeIdentity.inode.range(of: "^[0-9]{1,32}$", options: .regularExpression) != nil
+            && requiredDigests.allSatisfy { $0.range(of: digestPattern, options: .regularExpression) != nil }
+            && optionalDigests.allSatisfy { $0.map { $0.range(of: digestPattern, options: .regularExpression) != nil } ?? true }
+            && commits.allSatisfy { $0.map { $0.range(of: commitPattern, options: .regularExpression) != nil } ?? true }
+            && arrays.allSatisfy { values in values.count <= 256 && Set(values).count == values.count && values.allSatisfy { $0.range(of: commitPattern, options: .regularExpression) != nil } }
+            && pathsValid
+            && observation.changedPathsDigest.lowercased() == facts.changedPathsDigest.lowercased()
+            && ["CLEAN", "DIRTY", "UNKNOWN"].contains(observation.worktreeState)
+            && ["EMPTY", "CONTAMINATED", "UNKNOWN"].contains(observation.indexState)
+            && ["EXTERNAL_DURABLE", "DISPOSABLE_WORKSPACE", "UNKNOWN"].contains(observation.escrowStorageClass)
+            && ["PROVEN", "NOT_PROVEN", "UNKNOWN"].contains(observation.integrationContainment)
+            && ["PROVEN", "NOT_PROVEN", "UNKNOWN"].contains(observation.remoteContainment)
+            && [observation.remoteObservedAt, observation.retirementObservedAt].allSatisfy { $0.map { ISO8601DateFormatter().date(from: $0) != nil } ?? true }
     }
 
     func fetchTrustedExecutionIntent(

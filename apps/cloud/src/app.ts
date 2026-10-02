@@ -7,14 +7,17 @@ import type { PrismaClient } from "@prisma/client";
 import { bindGoalRepository, createGoalVersion, getAuthoritativeGoalRepoBindingReadback, getCurrentGoalRepositoryBinding, transitionGoalVersion } from "./goalBindingService.js";
 import { createGoalSuccessor, getGoalLifecycle, readGoalLifecycleByProviderIdentity, terminalizeBlockedGoal } from "./goalService.js";
 import { createGoalLifecycleCloseout } from "./goalLifecycleCloseoutService.js";
-import { readGoalGitCustody, recordGoalGitCustodyRevision } from "./goalGitCustodyService.js";
+import { readGoalGitCustody } from "./goalGitCustodyService.js";
+import { recordEngineeringExecutionPmAcceptance, readEngineeringExecutionPmAcceptance } from "./engineeringExecutionPmAcceptanceService.js";
+import { readGoalGitCustodyObservationReceipt, recordGoalGitCustodyObservation } from "./goalGitCustodyObservationService.js";
 import { attestProviderGoalBinding } from "./providerGoalBindingAttestationService.js";
 import { adoptGenericProviderGoal, adoptProviderGoal } from "./lifecycleResolverService.js";
 import { validateCloudflareAccessAssertion, type ProviderCandidateStore, type ValidatedCloudIdentity } from "./providerBinding.js";
 import { approveEnrollmentRequest, requestDeviceEnrollment, recordHeartbeat, type DeviceStore } from "./deviceService.js";
 import { issueAuthoritySnapshot, type AuthoritySnapshotStore } from "./authoritySnapshotService.js";
 import type { DesktopConcurrencyStore } from "./desktopConcurrencyService.js";
-import { parseAuthoritySnapshotRequest, parseControlAccessExchangeRequest, parseControlAuthoritySnapshotV2, parseExecutionAdmissionRequestV1, parseProviderGoalBindingAttestationRequest, parseGoalLifecycleCloseoutAttestationRequest } from "@planloop/shared-contracts";
+import { parseAuthoritySnapshotRequest, parseControlAccessExchangeRequest, parseControlAuthoritySnapshotV2, parseExecutionAdmissionRequestV1, parseProviderGoalBindingAttestationRequest, parseGoalLifecycleCloseoutAttestationRequest, parseGoalGitCustodyObservationV1 } from "@planloop/shared-contracts";
+import { verifySignedRepositoryObservationV2, GOAL_GIT_CUSTODY_OBSERVATION_V1_PROFILE } from "./repositoryObservationV2.js";
 import { issueDeviceRepoDiscoveryExchange } from "./workspaceRepoDiscoveryService.js";
 import { bindDeclaredRepository, declareRepositoryForDevice, listDeclaredRepositories, resolveDeclaredRepositoryAlias } from "./repoLocalAuthorityService.js";
 import { executeOwnerSubjectReadback, executeOwnerSubjectRebind, type OwnerSubjectReadbackRuntime, type OwnerSubjectRebindRuntime } from "./ownerSubjectRebindService.js";
@@ -283,8 +286,34 @@ const writerLeaseReleaseSchema = z.object({
 }).strict();
 const goalTerminalizationSchema = z.object({ workspaceId: uuid, sessionId: uuid, deviceId: uuid, membershipId: uuid, repositoryId: uuid, expectedAuthorityRevision: z.number().int().positive(), expectedHead: z.string().trim().min(1), providerGoalId: z.string().trim().min(1), providerThreadId: z.string().trim().min(1), providerState: z.literal("BLOCKED"), terminalizationMode: z.enum(["BOUND_GOAL", "ADMINISTRATIVE_PRE_BINDING_RECOVERY"]).optional(), reason: z.string().trim().min(1), idempotencyKey: z.string().trim().min(1) }).strict();
 const goalSuccessorSchema = z.object({ workspaceId: uuid, predecessorProviderGoalId: z.string().trim().min(1), predecessorProviderThreadId: z.string().trim().min(1), successorProviderGoalId: z.string().trim().min(1), successorProviderThreadId: z.string().trim().min(1), successorProviderState: z.literal("ACTIVE"), goalGitCustodyId: uuid.optional(), goalGitCustodyRevision: z.number().int().positive().optional(), goalGitCustodyIdentityDigest: z.string().regex(/^[a-f0-9]{64}$/i).optional(), reason: z.string().trim().min(1), idempotencyKey: z.string().trim().min(1) }).strict();
-const goalGitCustodyRevisionSchema = z.object({ organizationId: uuid, workspaceId: uuid, idempotencyKey: z.string().trim().min(1).max(256), evaluation: z.unknown(), writerLeaseAuditEventId: uuid.nullable().optional(), expectedCurrentRevision: z.number().int().min(0).optional() }).strict();
 const goalGitCustodyReadbackQuerySchema = z.object({ workspaceId: uuid, custodyId: uuid.optional(), revision: z.number().int().positive().optional() }).strict();
+const engineeringExecutionPmAcceptanceSchema = z.object({
+  workspaceId: uuid,
+  goalId: uuid,
+  executionRunId: uuid,
+  terminalProofDigest: z.string().regex(/^[a-f0-9]{64}$/i),
+  reviewedCandidate: z.object({
+    custodyRevision: z.number().int().positive(),
+    baselineCommit: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i),
+    escrowDigest: z.string().regex(/^[a-f0-9]{64}$/i),
+    diffSha256: z.string().regex(/^[a-f0-9]{64}$/i),
+    changedPathsDigest: z.string().regex(/^[a-f0-9]{64}$/i),
+  }).strict(),
+  decision: z.enum(["ACCEPTED", "ACCEPTED_WITH_DECLARED_LIMITS", "NOT_ACCEPTED"]),
+  acceptedClaimCeiling: z.enum(["NO_LOCAL_REPO_CLAIM", "IDENTIFIED_ONLY", "PARTIAL_REPO_EVIDENCE", "FRESH_REPO_EVIDENCE", "VERIFIED_EVIDENCE", "EXECUTION_EVIDENCE"]).nullable(),
+  verificationId: uuid,
+  evidenceItemIds: z.array(uuid).min(1).max(64),
+  idempotencyKey: z.string().trim().min(1).max(256),
+}).strict().superRefine((value, context) => {
+  const accepting = value.decision === "ACCEPTED" || value.decision === "ACCEPTED_WITH_DECLARED_LIMITS";
+  if (accepting && value.acceptedClaimCeiling === null) {
+    context.addIssue({ code: "custom", path: ["acceptedClaimCeiling"], message: "accepting decisions require an accepted claim ceiling" });
+  }
+  if (!accepting && value.acceptedClaimCeiling !== null) {
+    context.addIssue({ code: "custom", path: ["acceptedClaimCeiling"], message: "NOT_ACCEPTED cannot carry an accepted claim ceiling" });
+  }
+});
+const engineeringExecutionPmAcceptanceReadbackSchema = z.object({ workspaceId: uuid, executionRunId: uuid }).strict();
 const deploymentCustodyReadbackQuerySchema = z.object({
   deploymentId: z.string().trim().min(1).max(256).optional(),
   sourceCommit: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i).optional(),
@@ -2555,6 +2584,62 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
     }
   });
 
+  app.post<{ Params: { jobId: string } }>("/v1/engineering-execution-jobs/:jobId/pm-acceptance", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.goalBindingPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "PM acceptance persistence is not configured", 503);
+      const params = z.object({ jobId: uuid }).strict().parse(request.params);
+      const body = engineeringExecutionPmAcceptanceSchema.parse(request.body);
+      const identity = await validateHumanBearer(request, dependencies);
+      const membership = await dependencies.resolveMembership(identity, body.workspaceId);
+      if (!membership.membershipActive || !membership.userId || !["workspace_owner", "workspace_admin"].includes(membership.role)) {
+        throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required for PM acceptance", 403);
+      }
+      const result = await recordEngineeringExecutionPmAcceptance(dependencies.goalBindingPrisma, {
+        organizationId: identity.organizationId,
+        workspaceId: body.workspaceId,
+        goalId: body.goalId,
+        jobId: params.jobId,
+        executionRunId: body.executionRunId,
+        terminalProofDigest: body.terminalProofDigest,
+        reviewedCandidate: body.reviewedCandidate,
+        decision: body.decision,
+        acceptedClaimCeiling: body.acceptedClaimCeiling,
+        verificationId: body.verificationId,
+        evidenceItemIds: body.evidenceItemIds,
+        actorUserId: membership.userId,
+        idempotencyKey: body.idempotencyKey,
+      });
+      return reply.code(201).send(result);
+    } catch (error) {
+      const domain = asCloudError(error, "ENGINEERING_EXECUTION_PM_ACCEPTANCE_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.get<{ Params: { jobId: string } }>("/v1/engineering-execution-jobs/:jobId/pm-acceptance", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.goalBindingPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "PM acceptance readback is not configured", 503);
+      const params = z.object({ jobId: uuid }).strict().parse(request.params);
+      const query = engineeringExecutionPmAcceptanceReadbackSchema.parse(request.query);
+      const identity = await validateHumanBearer(request, dependencies);
+      const membership = await dependencies.resolveMembership(identity, query.workspaceId);
+      if (!membership.membershipActive || !["workspace_owner", "workspace_admin"].includes(membership.role)) {
+        throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required for PM acceptance readback", 403);
+      }
+      return reply.send(await readEngineeringExecutionPmAcceptance(dependencies.goalBindingPrisma, {
+        organizationId: identity.organizationId,
+        workspaceId: query.workspaceId,
+        jobId: params.jobId,
+        executionRunId: query.executionRunId,
+      }));
+    } catch (error) {
+      const domain = asCloudError(error, "ENGINEERING_EXECUTION_PM_ACCEPTANCE_READ_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
   app.post("/v1/execution-admissions/:requestId/trusted-intent", async (request, reply) => {
     reply.header("cache-control", "no-store");
     try {
@@ -2811,32 +2896,84 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
     }
   });
 
-  app.post<{ Params: { goalId: string } }>("/v1/goals/:goalId/git-custody/revisions", async (request, reply) => {
+  app.post<{ Params: { goalId: string } }>("/v1/goals/:goalId/git-custody/observations", async (request, reply) => {
+    reply.header("cache-control", "no-store");
     try {
-      if (!dependencies.goalBindingPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "Goal Git custody persistence is not configured", 503);
+      if (!dependencies.goalBindingPrisma || !dependencies.controlPlaneStore || !dependencies.authoritySnapshotStore || !dependencies.writerLeaseCustody) {
+        throw new CloudDomainError("RUNTIME_NOT_READY", "signed Goal Git custody observation is not configured", 503);
+      }
       const params = goalLifecyclePathSchema.parse(request.params);
-      const body = goalGitCustodyRevisionSchema.parse(request.body);
-      const identity = await validateHumanBearer(request, dependencies);
-      if (identity.organizationId !== body.organizationId) throw new CloudDomainError("ORGANIZATION_MISMATCH", "custody is outside the identity organization", 403);
-      const membership = await dependencies.resolveMembership(identity, body.workspaceId);
-      if (!membership.membershipActive || !membership.userId || !["workspace_owner", "workspace_admin"].includes(membership.role)) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
-      const evaluation = body.evaluation as Record<string, any>;
-      const evaluationGoalId = evaluation?.mode === "NO_SOURCE_CHANGE" ? evaluation.goalId : evaluation?.acceptedIdentity?.goalId;
-      if (!evaluation || evaluationGoalId !== params.goalId) throw new CloudDomainError("GOAL_PATH_BINDING_MISMATCH", "the custody identity does not match the request path", 400);
-      const result = await recordGoalGitCustodyRevision(dependencies.goalBindingPrisma, {
-        organizationId: body.organizationId,
-        workspaceId: body.workspaceId,
-        idempotencyKey: body.idempotencyKey,
-        evaluation: body.evaluation as any,
-        writerLeaseAuditEventId: body.writerLeaseAuditEventId,
-        expectedCurrentRevision: body.expectedCurrentRevision,
-        recordedByUserId: membership.userId,
+      const envelope = parseGoalGitCustodyObservationV1(request.body);
+      const facts = envelope.facts;
+      if (facts.goalId !== params.goalId.toLowerCase()) throw new CloudDomainError("GOAL_PATH_BINDING_MISMATCH", "the signed custody observation does not match the request Goal", 400);
+      const session = await dependencies.controlPlaneStore.getSession(facts.sessionId);
+      if (!session || session.status !== "ACTIVE") throw new CloudDomainError("CONTROL_SESSION_NOT_ACTIVE", "an active signed custody Control Session is required", 401);
+      if (
+        session.organizationId !== facts.organizationId
+        || session.workspaceId !== facts.workspaceId
+        || session.deviceId !== facts.deviceId
+        || session.repositoryId !== facts.repositoryId
+        || session.currentGoalRepoBindingId !== facts.repositoryBindingId
+      ) {
+        throw new CloudDomainError("CONTROL_SESSION_BINDING_MISMATCH", "the signed custody observation does not match the active Control Session", 401);
+      }
+      const device = await dependencies.deviceStore.getDevice(facts.deviceId);
+      if (
+        !device
+        || device.status !== "ACTIVE"
+        || !device.membershipId
+        || device.organizationId !== facts.organizationId
+        || device.workspaceId !== facts.workspaceId
+        || device.membershipId !== session.membershipId
+      ) {
+        throw new CloudDomainError("DEVICE_NOT_ACTIVE", "the signed custody device does not have the active session membership binding", 403);
+      }
+      // Authenticate the exact signed request before looking up an idempotency
+      // receipt. This preflight does not consume the nonce; a new write consumes
+      // it only after the current Desktop lease has been revalidated.
+      const preflight = await verifySignedRepositoryObservationV2({
+        profile: GOAL_GIT_CUSTODY_OBSERVATION_V1_PROFILE,
+        envelope,
+        session,
+        deviceStore: dependencies.deviceStore,
+        nonceStore: dependencies.authoritySnapshotStore,
+        consumeNonce: false,
+        enforceFreshness: false,
+      });
+      const priorReceipt = await readGoalGitCustodyObservationReceipt(dependencies.goalBindingPrisma, envelope);
+      if (priorReceipt) return reply.code(200).send(priorReceipt);
+      await requireActiveDesktopLease(dependencies, {
+        organizationId: facts.organizationId,
+        workspaceId: facts.workspaceId,
+        membershipId: device.membershipId,
+        deviceId: facts.deviceId,
+      });
+      const verified = await verifySignedRepositoryObservationV2({
+        profile: GOAL_GIT_CUSTODY_OBSERVATION_V1_PROFILE,
+        envelope: { ...envelope, facts: preflight.facts },
+        session,
+        deviceStore: dependencies.deviceStore,
+        nonceStore: dependencies.authoritySnapshotStore,
+      });
+      const result = await recordGoalGitCustodyObservation({
+        prisma: dependencies.goalBindingPrisma,
+        writerLeaseCustody: dependencies.writerLeaseCustody,
+        envelope: { ...envelope, facts: verified.facts },
+        session,
       });
       return reply.code(201).send(result);
     } catch (error) {
-      const domain = asCloudError(error, "GOAL_GIT_CUSTODY_REVISION_REJECTED", 400);
+      const domain = asCloudError(error, "GOAL_GIT_CUSTODY_OBSERVATION_REJECTED", 400);
       return reply.code(domain.httpStatus).send({ error: domain.code });
     }
+  });
+
+  // The historical direct revision route accepted caller-supplied proof booleans.
+  // Keep the route as an explicit fail-closed compatibility response; all writes
+  // must pass through the purpose-bound device observation composition above.
+  app.post<{ Params: { goalId: string } }>("/v1/goals/:goalId/git-custody/revisions", async (_request, reply) => {
+    reply.header("cache-control", "no-store");
+    return reply.code(409).send({ error: "GOAL_GIT_CUSTODY_SIGNED_OBSERVATION_REQUIRED" });
   });
 
   app.get<{ Params: { goalId: string } }>("/v1/goals/:goalId/git-custody", async (request, reply) => {
