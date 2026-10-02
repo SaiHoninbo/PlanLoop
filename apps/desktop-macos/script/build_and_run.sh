@@ -938,6 +938,33 @@ write_staged_codex_runtime_manifest() {
   mv "$temporary" "$destination"
 }
 
+write_desktop_build_identity_manifest() {
+  local destination="$APP_RESOURCES/runtime-manifest.json"
+  local temporary="$destination.tmp"
+  local desktop_status source_commit source_tree
+  desktop_status="$(git -C "$REPO_DIR" status --short --untracked-files=all -- apps/desktop-macos)"
+  [[ -z "$desktop_status" ]] || {
+    echo "Desktop source is dirty; refusing to claim an exact committed build identity." >&2
+    exit 1
+  }
+  source_commit="$(git -C "$REPO_DIR" rev-parse --verify 'HEAD^{commit}')"
+  source_tree="$(git -C "$REPO_DIR" rev-parse --verify 'HEAD^{tree}')"
+  [[ "$source_commit" =~ ^[a-f0-9]{40}$ && "$source_tree" =~ ^[a-f0-9]{40}$ ]] || {
+    echo "Desktop source provenance is not exact-HEAD content addressed." >&2
+    exit 1
+  }
+  jq \
+    --arg source_commit "$source_commit" \
+    --arg source_tree "$source_tree" \
+    '.desktop = {source_commit: $source_commit, source_tree: $source_tree}' \
+    "$destination" > "$temporary"
+  mv "$temporary" "$destination"
+  [[ "$(jq -er '.desktop.source_commit' "$destination")" == "$source_commit" && "$(jq -er '.desktop.source_tree' "$destination")" == "$source_tree" ]] || {
+    echo "Desktop source identity manifest readback mismatch." >&2
+    exit 1
+  }
+}
+
 stage_runtime() {
   prepare_mcp_runtime
   prepare_companion_runtime
@@ -976,6 +1003,7 @@ stage_runtime() {
   cp "$MCP_MANIFEST" "$APP_RESOURCES/runtime-manifest.json"
   write_staged_mcp_manifest
   write_staged_codex_runtime_manifest
+  write_desktop_build_identity_manifest
   [[ "$(jq -er '.shared_contracts.source_commit' "$APP_RESOURCES/runtime-manifest.json")" == "$MCP_SHARED_SOURCE_COMMIT" ]] || {
     echo "Staged Shared Contracts source commit mismatch." >&2
     exit 1

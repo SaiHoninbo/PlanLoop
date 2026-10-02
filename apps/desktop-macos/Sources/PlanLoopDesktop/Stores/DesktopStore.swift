@@ -3,6 +3,31 @@ import Combine
 import CryptoKit
 import Foundation
 
+struct DesktopBuildIdentity: Equatable, Sendable {
+    let sourceCommit: String
+    let sourceTree: String
+
+    init?(runtimeManifestData: Data) {
+        guard let manifest = (try? JSONSerialization.jsonObject(with: runtimeManifestData)) as? [String: Any],
+              manifest["manifest_version"] as? Int == 1,
+              let desktop = manifest["desktop"] as? [String: Any],
+              Set(desktop.keys) == Set(["source_commit", "source_tree"]),
+              let sourceCommit = desktop["source_commit"] as? String,
+              let sourceTree = desktop["source_tree"] as? String,
+              Self.isGitObjectID(sourceCommit),
+              Self.isGitObjectID(sourceTree) else {
+            return nil
+        }
+
+        self.sourceCommit = sourceCommit
+        self.sourceTree = sourceTree
+    }
+
+    private static func isGitObjectID(_ value: String) -> Bool {
+        value.range(of: "^[a-f0-9]{40}$", options: .regularExpression) != nil
+    }
+}
+
 @MainActor
 final class DesktopStore: ObservableObject {
     struct PendingRepositorySelection: Identifiable, Equatable {
@@ -79,6 +104,7 @@ final class DesktopStore: ObservableObject {
     @Published var selectedRootID: UUID?
     @Published private(set) var pendingRepositorySelections: [PendingRepositorySelection] = []
     @Published private(set) var mcpCompatibilityState: MCPCompatibilityState = .unknown
+    @Published private(set) var desktopBuildIdentity: DesktopBuildIdentity?
     @Published private(set) var productReadiness: DesktopProductReadinessSnapshot = .empty
     @Published private(set) var engineeringWorkStatus: EngineeringWorkStatusReadback = .empty
     @Published private(set) var pendingGenesisAdmission: PendingGenesisAdmission? = nil
@@ -553,6 +579,7 @@ final class DesktopStore: ObservableObject {
     }
 
     func refreshMCPCompatibility() {
+        desktopBuildIdentity = nil
         let locator = BundleRuntimeLocator(bundle: .main)
         guard let stagedArtifact = locator.readRuntimeResource(relativePath: "planloop-mcp/dist/index.js", maximumBytes: 128 * 1024 * 1024),
               let stagedLock = locator.readRuntimeResource(relativePath: "planloop-mcp/package-lock.json", maximumBytes: 8 * 1024 * 1024),
@@ -562,6 +589,7 @@ final class DesktopStore: ObservableObject {
             failMCPCompatibility("MCP bundled compatibility artifact 缺失或無法安全讀取，已 fail closed。")
             return
         }
+        desktopBuildIdentity = DesktopBuildIdentity(runtimeManifestData: manifestData)
         guard let payload = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let manifest = (try? JSONSerialization.jsonObject(with: manifestData)) as? [String: Any],
               let manifestMCP = manifest["planloop_mcp"] as? [String: Any],

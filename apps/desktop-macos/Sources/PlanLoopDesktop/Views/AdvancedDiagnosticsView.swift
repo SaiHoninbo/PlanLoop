@@ -79,6 +79,16 @@ private struct IdentityDiagnosticsCard: View {
             StatusLine(label: "Membership ID", value: store.configuration.membershipId.isEmpty ? "未設定" : store.configuration.membershipId, tint: .secondary)
             StatusLine(label: "Project ref", value: store.configuration.projectRef.isEmpty ? "未設定" : store.configuration.projectRef, tint: .secondary)
             StatusLine(
+                label: "Desktop source commit",
+                value: store.desktopBuildIdentity?.sourceCommit ?? "NOT_PROVEN",
+                tint: store.desktopBuildIdentity == nil ? .orange : .green,
+            )
+            StatusLine(
+                label: "Desktop source tree",
+                value: store.desktopBuildIdentity?.sourceTree ?? "NOT_PROVEN",
+                tint: store.desktopBuildIdentity == nil ? .orange : .green,
+            )
+            StatusLine(
                 label: "identity",
                 value: identityLifecycleService.snapshot.state.title,
                 tint: identityLifecycleService.snapshot.state == .active ? .green : .orange,

@@ -26,6 +26,33 @@ struct DesktopStoreTests {
     }
 
     @Test
+    func desktopBuildIdentityRequiresExactCommitAndTree() throws {
+        let sourceCommit = String(repeating: "a", count: 40)
+        let sourceTree = String(repeating: "b", count: 40)
+        let validManifest = try JSONSerialization.data(withJSONObject: [
+            "manifest_version": 1,
+            "desktop": [
+                "source_commit": sourceCommit,
+                "source_tree": sourceTree,
+            ],
+        ])
+
+        let identity = try #require(DesktopBuildIdentity(runtimeManifestData: validManifest))
+        #expect(identity.sourceCommit == sourceCommit)
+        #expect(identity.sourceTree == sourceTree)
+
+        let malformedManifests: [[String: Any]] = [
+            ["manifest_version": 1, "desktop": ["source_commit": sourceCommit]],
+            ["manifest_version": 1, "desktop": ["source_commit": sourceCommit.uppercased(), "source_tree": sourceTree]],
+            ["manifest_version": 2, "desktop": ["source_commit": sourceCommit, "source_tree": sourceTree]],
+            ["manifest_version": 1, "desktop": ["source_commit": sourceCommit, "source_tree": sourceTree, "unexpected": true]],
+        ]
+        for manifest in malformedManifests {
+            #expect(DesktopBuildIdentity(runtimeManifestData: try JSONSerialization.data(withJSONObject: manifest)) == nil)
+        }
+    }
+
+    @Test
     func materializesRemoteIdentityAndDefaultBranchBeforeSavingRoot() throws {
         let repository = try makeRepository(remote: "https://github.com/SaiHoninbo/PlanLoop.git")
         defer { try? FileManager.default.removeItem(at: repository) }
