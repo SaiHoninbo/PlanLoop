@@ -25,6 +25,16 @@ final class LifecycleTraceFileChannel: @unchecked Sendable {
         "oauthClient.created",
         "oauthAuthorization.started",
         "oauthAuthorization.completed",
+        "freshSessionWorkContext.request.started",
+        "freshSessionWorkContext.response.received",
+        "freshSessionWorkContext.decode.failed",
+        "freshSessionWorkContext.request.failed",
+        "cloud.request.rejected",
+        "freshSessionWorkContext.failed",
+        "freshSessionWorkContext.readback.received",
+        "freshSessionWorkContext.selection.failed",
+        "freshSessionWorkContext.intent.missing",
+        "freshSessionWorkContext.configuration.ready",
         "lifecycle.failClosed",
     ]
 

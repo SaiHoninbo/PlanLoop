@@ -1707,6 +1707,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         accessToken: String,
     ) async throws -> DesktopIdentityLifecycleConfiguration {
         guard let discoveryCloud = cloud as? any DesktopFreshSessionWorkContextDiscoveryCloudAPI else {
+            trace("freshSessionWorkContext.failed")
             throw DesktopIdentityLifecycleError.freshSessionDiscoveryUnavailable
         }
 
@@ -1718,8 +1719,9 @@ final class DesktopIdentityLifecycleService: ObservableObject {
                 repositoryId: nil,
                 projectRef: nil,
             )
+            trace("freshSessionWorkContext.readback.received")
         } catch {
-            trace("freshSessionWorkContext.failed", detail: "errorType=\(String(reflecting: type(of: error)))")
+            trace("freshSessionWorkContext.failed")
             throw DesktopIdentityLifecycleError.freshSessionDiscoveryUnavailable
         }
 
@@ -1741,6 +1743,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
               let membershipId = workspace.membershipId,
               UUID(uuidString: membershipId) != nil,
               membershipId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false else {
+            trace("freshSessionWorkContext.selection.failed")
             throw DesktopIdentityLifecycleError.freshSessionWorkContextSelectionRequired
         }
 
@@ -1748,6 +1751,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
            readback.candidates.isEmpty,
            readback.selectedIntentId == nil,
            readback.intentScopeCompleteness == "COMPLETE" {
+            trace("freshSessionWorkContext.intent.missing")
             throw DesktopIdentityLifecycleError.freshSessionIntentMissing
         }
         guard readback.intentResolution == "AUTO_BOUND_SINGLE_INTENT",
@@ -1757,6 +1761,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
               intent.intentId == selectedIntentId,
               readback.intentScopeCompleteness == "COMPLETE",
               !selectedIntentId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            trace("freshSessionWorkContext.selection.failed")
             throw DesktopIdentityLifecycleError.freshSessionWorkContextSelectionRequired
         }
 
@@ -1768,6 +1773,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         }), readback.repositoryCandidates.allSatisfy({
             $0.organizationId.lowercased() == organizationId && $0.workspaceId.lowercased() == workspaceId
         }) else {
+            trace("freshSessionWorkContext.selection.failed")
             throw DesktopIdentityLifecycleError.responseBindingMismatch
         }
 
@@ -1779,6 +1785,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
                   readback.repositoryCandidates.count == 1,
                   let selectedRepositoryId = readback.selectedRepositoryId,
                   readback.repositoryId == selectedRepositoryId else {
+                trace("freshSessionWorkContext.selection.failed")
                 throw DesktopIdentityLifecycleError.freshSessionWorkContextSelectionRequired
             }
         }
@@ -1885,7 +1892,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
             }
             try await saveBoundCredential(credential)
             activeCredential = credential
-            trace("freshSessionWorkContext.resolved", detail: "workspace=\(configuration.workspaceId)")
+            trace("freshSessionWorkContext.configuration.ready")
         }
         activeLifecycleConfiguration = configuration
         let deviceId: String

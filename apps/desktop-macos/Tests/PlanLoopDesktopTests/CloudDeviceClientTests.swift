@@ -5,6 +5,88 @@ import Testing
 @Suite(.serialized)
 struct CloudDeviceClientTests {
     @Test
+    func freshSessionNon2xxEmitsOrderedBoundedCloudStages() async throws {
+        let accessToken = "FRESH_SESSION_ACCESS_TOKEN_CANARY"
+        let workspaceId = "00000000-0000-0000-0000-000000000002"
+        TraceURLProtocol.reset(
+            statusCode: 403,
+            payload: Data("{\"error\":\"MEMBERSHIP_NOT_AUTHORIZED\"}".utf8),
+        )
+        let collector = LockedTraceCollector()
+        let client = traceClient(collector: collector)
+
+        await expectRejected {
+            _ = try await client.fetchFreshSessionWorkContext(
+                accessToken: accessToken,
+                workspaceId: workspaceId,
+                repositoryId: nil,
+                projectRef: nil,
+            )
+        }
+
+        #expect(collector.events.map(\.stage) == [
+            "freshSessionWorkContext.request.started",
+            "freshSessionWorkContext.response.received",
+            "cloud.request.rejected",
+        ])
+        let details = collector.events.map(\.detail).joined(separator: "\n")
+        #expect(details.contains("status=403"))
+        #expect(details.contains("MEMBERSHIP_NOT_AUTHORIZED"))
+        #expect(!details.contains(accessToken))
+        #expect(!details.contains(workspaceId))
+    }
+
+    @Test
+    func freshSessionInvalidJsonAndInvalidDtoEmitDecodeFailure() async throws {
+        for payload in [Data("not-json".utf8), Data("{}".utf8)] {
+            TraceURLProtocol.reset(statusCode: 200, payload: payload)
+            let collector = LockedTraceCollector()
+            let client = traceClient(collector: collector)
+
+            await expectInvalidResponse {
+                _ = try await client.fetchFreshSessionWorkContext(
+                    accessToken: "access-token",
+                    workspaceId: nil,
+                    repositoryId: nil,
+                    projectRef: nil,
+                )
+            }
+
+            #expect(collector.events.map(\.stage) == [
+                "freshSessionWorkContext.request.started",
+                "freshSessionWorkContext.response.received",
+                "freshSessionWorkContext.decode.failed",
+            ])
+        }
+    }
+
+    @Test
+    func freshSessionValidReadbackEmitsResponseStagesWithoutPersistingRequestDetails() async throws {
+        TraceURLProtocol.reset(
+            statusCode: 200,
+            payload: try JSONSerialization.data(withJSONObject: Self.freshSessionWorkContextObject()),
+        )
+        let collector = LockedTraceCollector()
+        let client = traceClient(collector: collector)
+
+        let readback = try await client.fetchFreshSessionWorkContext(
+            accessToken: "FRESH_SESSION_ACCESS_TOKEN_CANARY",
+            workspaceId: nil,
+            repositoryId: nil,
+            projectRef: nil,
+        )
+
+        #expect(readback.kind == "planloop.fresh-session-work-context-discovery")
+        #expect(collector.events.map(\.stage) == [
+            "freshSessionWorkContext.request.started",
+            "freshSessionWorkContext.response.received",
+        ])
+        let details = collector.events.map(\.detail).joined(separator: "\n")
+        #expect(!details.contains("FRESH_SESSION_ACCESS_TOKEN_CANARY"))
+        #expect(!details.contains("00000000-0000-0000-0000-000000000002"))
+    }
+
+    @Test
     func asyncEnrollmentAndHeartbeatBuildersUseAsyncSigner() async throws {
         let identity = AsyncCloudIdentity()
         let client = CloudDeviceClient(
@@ -1157,6 +1239,47 @@ struct CloudDeviceClientTests {
         )
         client.setTraceHandler { event in collector.append(event) }
         return client
+    }
+
+    private static func freshSessionWorkContextObject() -> [String: Any] {
+        [
+            "kind": "planloop.fresh-session-work-context-discovery",
+            "version": 1,
+            "authority": "CLOUD_AUTHORITATIVE",
+            "source": "CLOUD_CONTROL_PLANE",
+            "observedAt": "2026-09-11T00:00:00.000Z",
+            "identityResolution": "NEW_ONLY",
+            "workspaceResolution": "AUTO_BOUND_SINGLE_WORKSPACE",
+            "workspaceCandidates": [[
+                "organizationId": "00000000-0000-0000-0000-000000000001",
+                "workspaceId": "00000000-0000-0000-0000-000000000002",
+                "membershipId": "00000000-0000-0000-0000-000000000003",
+                "role": "OWNER",
+                "status": "ACTIVE",
+                "displayName": "PlanLoop",
+            ]],
+            "selectedWorkspaceId": "00000000-0000-0000-0000-000000000002",
+            "workspaceScopeCompleteness": "COMPLETE",
+            "repositoryResolution": "FIRST_USE_ZERO_REPOSITORY",
+            "repositoryCandidates": [],
+            "selectedRepositoryId": NSNull(),
+            "repositoryScopeCompleteness": "COMPLETE",
+            "repositoryId": NSNull(),
+            "intentResolution": "AUTO_BOUND_SINGLE_INTENT",
+            "candidates": [[
+                "intentId": "intent-1",
+                "revision": 1,
+                "state": "INTENT_READY",
+                "goalLinked": false,
+                "goalId": NSNull(),
+                "updatedAt": "2026-09-11T00:00:00.000Z",
+            ]],
+            "selectedIntentId": "intent-1",
+            "intentScopeCompleteness": "COMPLETE",
+            "conflicts": [],
+            "executionAuthorized": false,
+            "contentDigest": String(repeating: "a", count: 64),
+        ]
     }
 
     private func expectInvalidResponse(operation: () async throws -> Void) async {

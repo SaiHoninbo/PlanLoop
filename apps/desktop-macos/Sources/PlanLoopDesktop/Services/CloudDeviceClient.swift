@@ -2471,7 +2471,11 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
         var request = URLRequest(url: components.url!)
         request.httpMethod = "GET"
         request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
-        let response: FreshSessionWorkContextDiscoveryCloudReadback = try await execute(request, operation: .freshSessionWorkContextDiscovery)
+        let response: FreshSessionWorkContextDiscoveryCloudReadback = try await execute(
+            request,
+            operation: .freshSessionWorkContextDiscovery,
+            tracePrefix: "freshSessionWorkContext",
+        )
         let validUUID = { (value: String) in UUID(uuidString: value) != nil }
         let noControls = { (value: String) in value.rangeOfCharacter(from: .controlCharacters) == nil }
         let validIntentId = { (value: String) in value.range(of: "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$", options: .regularExpression) != nil && noControls(value) }
@@ -2505,15 +2509,28 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
               Set(response.workspaceCandidates.map(\.workspaceId)).count == response.workspaceCandidates.count,
               Set(response.repositoryCandidates.map(\.repositoryId)).count == response.repositoryCandidates.count,
               Set(response.candidates.map(\.intentId)).count == response.candidates.count else {
-            throw CloudDeviceClientError.invalidResponse
+            throw freshSessionWorkContextContractFailure()
         }
         if let selectedWorkspaceId = response.selectedWorkspaceId,
-           !response.workspaceCandidates.contains(where: { $0.workspaceId == selectedWorkspaceId }) { throw CloudDeviceClientError.invalidResponse }
+           !response.workspaceCandidates.contains(where: { $0.workspaceId == selectedWorkspaceId }) {
+            throw freshSessionWorkContextContractFailure()
+        }
         if let selectedRepositoryId = response.selectedRepositoryId,
-           !response.repositoryCandidates.contains(where: { $0.repositoryId == selectedRepositoryId }) { throw CloudDeviceClientError.invalidResponse }
-        if let repositoryId = response.repositoryId, response.selectedRepositoryId != repositoryId { throw CloudDeviceClientError.invalidResponse }
-        if response.repositoryId != nil && response.selectedRepositoryId == nil { throw CloudDeviceClientError.invalidResponse }
+           !response.repositoryCandidates.contains(where: { $0.repositoryId == selectedRepositoryId }) {
+            throw freshSessionWorkContextContractFailure()
+        }
+        if let repositoryId = response.repositoryId, response.selectedRepositoryId != repositoryId {
+            throw freshSessionWorkContextContractFailure()
+        }
+        if response.repositoryId != nil && response.selectedRepositoryId == nil {
+            throw freshSessionWorkContextContractFailure()
+        }
         return response
+    }
+
+    private func freshSessionWorkContextContractFailure() -> CloudDeviceClientError {
+        trace("freshSessionWorkContext.decode.failed", detail: "responseContract=invalid")
+        return .invalidResponse
     }
 
     func makeHeartbeatRequest(

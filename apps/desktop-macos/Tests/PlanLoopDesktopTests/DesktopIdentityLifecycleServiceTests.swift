@@ -6,6 +6,21 @@ import Testing
 @MainActor
 @Suite
 struct DesktopIdentityLifecycleServiceTests {
+    private func makeFreshSessionTraceChannel() throws -> (directory: URL, channel: LifecycleTraceFileChannel) {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("planloop-fresh-session-trace-\(UUID().uuidString)", isDirectory: true)
+        return (directory, try LifecycleTraceFileChannel(directoryURL: directory))
+    }
+
+    private func persistedStages(from channel: LifecycleTraceFileChannel) throws -> [String] {
+        try String(contentsOf: channel.fileURL, encoding: .utf8)
+            .split(separator: "\n")
+            .compactMap { line in
+                let record = try JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any]
+                return record?["stage"] as? String
+            }
+    }
+
     @Test
     func desktopOwnerCapabilityActivationUsesMemoryCustodyAndBindingDelivery() async throws {
         let cloud = MockLifecycleCloud()
@@ -494,11 +509,14 @@ struct DesktopIdentityLifecycleServiceTests {
         cloud.freshSessionReadback = try Self.bootstrapFreshSessionReadback()
         let oauth = MockLifecycleOAuth()
         let tokenStore = BoundMemoryOAuthTokenStore()
+        let trace = try makeFreshSessionTraceChannel()
+        defer { try? FileManager.default.removeItem(at: trace.directory) }
         let service = DesktopIdentityLifecycleService(
             identity: FixedLifecycleIdentity(),
             tokenStore: tokenStore,
             cloudFactory: { _, _ in cloud },
             oauthFactory: { _ in oauth },
+            lifecycleTraceFileChannel: trace.channel,
             heartbeatIntervalNanoseconds: 1_000_000,
         )
 
@@ -514,6 +532,9 @@ struct DesktopIdentityLifecycleServiceTests {
         #expect(service.currentAuthority?.membershipId == "00000000-0000-0000-0000-000000000003")
         #expect(service.currentAuthority?.projectRef == "intent-1")
         #expect(tokenStore.boundValue?.organizationId == "00000000-0000-0000-0000-000000000001")
+        let persisted = try persistedStages(from: trace.channel)
+        let readbackIndex = try #require(persisted.firstIndex(of: "freshSessionWorkContext.readback.received"))
+        #expect(persisted.dropFirst(readbackIndex + 1).first == "freshSessionWorkContext.configuration.ready")
 
         service.stop()
     }
@@ -527,11 +548,14 @@ struct DesktopIdentityLifecycleServiceTests {
         )
         let oauth = MockLifecycleOAuth()
         let tokenStore = BoundMemoryOAuthTokenStore()
+        let trace = try makeFreshSessionTraceChannel()
+        defer { try? FileManager.default.removeItem(at: trace.directory) }
         let service = DesktopIdentityLifecycleService(
             identity: FixedLifecycleIdentity(),
             tokenStore: tokenStore,
             cloudFactory: { _, _ in cloud },
             oauthFactory: { _ in oauth },
+            lifecycleTraceFileChannel: trace.channel,
         )
 
         service.start(configuration: DesktopConfiguration.cleanInstallBootstrap())
@@ -543,6 +567,9 @@ struct DesktopIdentityLifecycleServiceTests {
         #expect(cloud.createdSessionCount == 0)
         #expect(tokenStore.boundValue == nil)
         #expect(service.currentAuthority == nil)
+        let persisted = try persistedStages(from: trace.channel)
+        let readbackIndex = try #require(persisted.firstIndex(of: "freshSessionWorkContext.readback.received"))
+        #expect(persisted.dropFirst(readbackIndex + 1).first == "freshSessionWorkContext.selection.failed")
     }
 
     @Test
@@ -622,11 +649,14 @@ struct DesktopIdentityLifecycleServiceTests {
         cloud.freshSessionReadback = readback
         let oauth = MockLifecycleOAuth()
         let tokenStore = BoundMemoryOAuthTokenStore()
+        let trace = try makeFreshSessionTraceChannel()
+        defer { try? FileManager.default.removeItem(at: trace.directory) }
         let service = DesktopIdentityLifecycleService(
             identity: FixedLifecycleIdentity(),
             tokenStore: tokenStore,
             cloudFactory: { _, _ in cloud },
             oauthFactory: { _ in oauth },
+            lifecycleTraceFileChannel: trace.channel,
         )
 
         service.start(configuration: DesktopConfiguration.cleanInstallBootstrap())
@@ -638,6 +668,55 @@ struct DesktopIdentityLifecycleServiceTests {
         #expect(tokenStore.boundValue == nil)
         #expect(service.currentAuthority == nil)
         #expect(service.snapshot.message == DesktopIdentityLifecycleError.freshSessionIntentMissing.errorDescription)
+        let persisted = try persistedStages(from: trace.channel)
+        let readbackIndex = try #require(persisted.firstIndex(of: "freshSessionWorkContext.readback.received"))
+        #expect(persisted.dropFirst(readbackIndex + 1).first == "freshSessionWorkContext.intent.missing")
+    }
+
+    @Test
+    func cleanInstallBootstrapPersistsBoundedFreshSessionFailureStage() async throws {
+        let cloudStagePrefixes = [
+            [
+                "freshSessionWorkContext.request.started",
+                "freshSessionWorkContext.response.received",
+                "cloud.request.rejected",
+            ],
+            [
+                "freshSessionWorkContext.request.started",
+                "freshSessionWorkContext.response.received",
+                "freshSessionWorkContext.decode.failed",
+            ],
+        ]
+
+        for cloudStages in cloudStagePrefixes {
+            let cloud = MockLifecycleCloud()
+            cloud.freshSessionTraceStagesToEmit = cloudStages
+            let trace = try makeFreshSessionTraceChannel()
+            defer { try? FileManager.default.removeItem(at: trace.directory) }
+            let service = DesktopIdentityLifecycleService(
+                identity: FixedLifecycleIdentity(),
+                tokenStore: BoundMemoryOAuthTokenStore(),
+                cloudFactory: { _, _ in cloud },
+                oauthFactory: { _ in MockLifecycleOAuth() },
+                lifecycleTraceFileChannel: trace.channel,
+            )
+
+            service.start(configuration: DesktopConfiguration.cleanInstallBootstrap())
+            try await waitUntil { service.snapshot.state == .failed }
+
+            let persisted = try persistedStages(from: trace.channel)
+            let requestIndex = try #require(persisted.firstIndex(of: "freshSessionWorkContext.request.started"))
+            let expected = cloudStages + ["freshSessionWorkContext.failed"]
+            #expect(Array(persisted[requestIndex...].prefix(expected.count)) == expected)
+            #expect(!persisted.contains("freshSessionWorkContext.readback.received"))
+            let traceText = try String(contentsOf: trace.channel.fileURL, encoding: .utf8)
+            #expect(!traceText.contains("access-token"))
+            #expect(!traceText.contains("workspaceId"))
+            #expect(!traceText.contains("errorType"))
+            #expect(!traceText.contains("TRACE_DETAIL_MUST_NOT_PERSIST"))
+
+            service.stop()
+        }
     }
 
     @Test
@@ -2654,7 +2733,7 @@ private final class UnusedOwnerCapabilityAuthorityFetcher: AuthoritySnapshotFetc
     }
 }
 
-private final class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI, DesktopRepoDiscoveryCloudAPI, DesktopRepositoryDeclarationCloudAPI, DesktopRepositoryBindingCloudAPI, DesktopGenesisAdmissionCloudAPI, DesktopFreshSessionWorkContextDiscoveryCloudAPI, DesktopReadonlyCapabilityIssuanceCloudAPI, DesktopMaterialAuthorizationCloudAPI, DesktopAuthoritativeEngineeringWorkStatusCloudAPI, DesktopWriterLeaseAuthorityCloudAPI, @unchecked Sendable {
+private final class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI, DesktopRepoDiscoveryCloudAPI, DesktopRepositoryDeclarationCloudAPI, DesktopRepositoryBindingCloudAPI, DesktopGenesisAdmissionCloudAPI, DesktopFreshSessionWorkContextDiscoveryCloudAPI, DesktopReadonlyCapabilityIssuanceCloudAPI, DesktopMaterialAuthorizationCloudAPI, DesktopAuthoritativeEngineeringWorkStatusCloudAPI, DesktopWriterLeaseAuthorityCloudAPI, CloudDeviceClientTraceConfigurable, @unchecked Sendable {
     struct DeclarationCall: Equatable {
         let repositoryId: String?
         let canonicalAlias: String
@@ -2684,6 +2763,8 @@ private final class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseClo
     var lastAccessToken: String?
     var freshSessionRequestCount = 0
     var freshSessionReadback: FreshSessionWorkContextDiscoveryCloudReadback?
+    var freshSessionTraceStagesToEmit: [String] = []
+    private var traceHandler: (@Sendable (CloudDeviceClientTraceEvent) -> Void)?
     var approvalCount = 0
     var approvedRequestId: String?
     var approvalError: Error?
@@ -2893,10 +2974,17 @@ private final class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseClo
     ) async throws -> FreshSessionWorkContextDiscoveryCloudReadback {
         freshSessionRequestCount += 1
         lastAccessToken = accessToken
+        for stage in freshSessionTraceStagesToEmit {
+            traceHandler?(CloudDeviceClientTraceEvent(stage: stage, detail: "TRACE_DETAIL_MUST_NOT_PERSIST"))
+        }
         guard let freshSessionReadback else {
             throw CloudDeviceClientError.invalidResponse
         }
         return freshSessionReadback
+    }
+
+    func setTraceHandler(_ handler: (@Sendable (CloudDeviceClientTraceEvent) -> Void)?) {
+        traceHandler = handler
     }
 
     func requestEnrollmentChallenge(accessToken: String, deviceId: String, organizationId: String, workspaceId: String, membershipId: String) async throws -> EnrollmentChallengeResponse {

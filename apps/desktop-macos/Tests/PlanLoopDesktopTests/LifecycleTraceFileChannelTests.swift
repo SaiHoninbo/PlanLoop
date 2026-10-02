@@ -50,6 +50,40 @@ struct LifecycleTraceFileChannelTests {
         #expect(try String(contentsOf: second.fileURL, encoding: .utf8) == "")
     }
 
+    @Test
+    func persistsOnlyBoundedFreshSessionStagesAndStageOnlyRecords() throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let channel = try LifecycleTraceFileChannel(directoryURL: directory)
+        let allowedStages = [
+            "freshSessionWorkContext.request.started",
+            "freshSessionWorkContext.response.received",
+            "freshSessionWorkContext.decode.failed",
+            "freshSessionWorkContext.request.failed",
+            "cloud.request.rejected",
+            "freshSessionWorkContext.failed",
+            "freshSessionWorkContext.readback.received",
+            "freshSessionWorkContext.selection.failed",
+            "freshSessionWorkContext.intent.missing",
+            "freshSessionWorkContext.configuration.ready",
+        ]
+        for stage in allowedStages {
+            channel.append(stage: stage)
+        }
+        channel.append(stage: "freshSessionWorkContext.request.started token=forbidden")
+        channel.append(stage: "freshSessionWorkContext.selection.failed workspaceId=forbidden")
+        channel.append(stage: "freshSessionWorkContext.arbitrary")
+
+        let records = try String(contentsOf: channel.fileURL, encoding: .utf8)
+            .split(separator: "\n")
+            .map { try JSONDecoder().decode(StageRecord.self, from: Data($0.utf8)) }
+        #expect(records.map(\.stage) == allowedStages)
+        #expect(records.map(\.sequence) == Array(1...allowedStages.count))
+        #expect(records.allSatisfy { $0.keys == ["schemaVersion", "sequence", "timestamp", "stage"] })
+        #expect(records.allSatisfy { $0.schemaVersion == 1 && !$0.timestamp.isEmpty })
+    }
+
     private struct StageRecord: Decodable {
         let schemaVersion: Int
         let sequence: Int
