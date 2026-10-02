@@ -519,6 +519,27 @@ function asCloudError(error: unknown, fallbackCode: string, fallbackStatus = 400
   return new CloudDomainError(fallbackCode, "cloud operation failed", fallbackStatus);
 }
 
+const nativeHumanPasswordDiagnosticCodes = new Set([
+  "INVALID_REQUEST",
+  "HUMAN_AUTH_DISABLED",
+  "HUMAN_AUTH_CONFIGURATION_INVALID",
+  "HUMAN_AUTH_PERSISTENCE_UNAVAILABLE",
+  "PASSWORD_AUTH_PERSISTENCE_UNAVAILABLE",
+  "HUMAN_AUTH_REQUEST_INVALID",
+  "HUMAN_AUTH_EMAIL_INVALID",
+  "HUMAN_AUTH_TRANSACTION_INVALID",
+  "HUMAN_AUTH_STATE_INVALID",
+  "HUMAN_AUTH_PASSWORD_REPLAY",
+  "PASSWORD_AUTH_DISABLED",
+  "PASSWORD_AUTH_INVALID",
+  "PASSWORD_AUTH_LOCKED",
+  "PASSWORD_AUTH_REJECTED",
+]);
+
+function nativeHumanPasswordDiagnosticCode(code: string): string {
+  return nativeHumanPasswordDiagnosticCodes.has(code) ? code : "PASSWORD_AUTH_REJECTED";
+}
+
 function parseOAuthForm(body: unknown): unknown {
   if (typeof body === "string") {
     const values = Object.fromEntries(new URLSearchParams(body).entries());
@@ -1041,6 +1062,12 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       return reply.redirect(desktopCallbackUrl(result.redirectUri, result.code, result.state));
     } catch (error) {
       const domain = asCloudError(error, "PASSWORD_AUTH_REJECTED", 401);
+      console.warn(JSON.stringify({
+        event: "native_human_password_auth_rejected",
+        route: "/v1/auth/human/password",
+        httpStatus: domain.httpStatus,
+        errorCode: nativeHumanPasswordDiagnosticCode(domain.code),
+      }));
       if (!wantsJson(request)) return reply.code(domain.httpStatus).type("text/html; charset=utf-8").send(renderVerificationErrorPage());
       return reply.code(domain.httpStatus).send({ error: domain.code });
     }

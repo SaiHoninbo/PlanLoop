@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { buildCloudApp } from "../src/app.js";
 import { InMemoryDeviceStore } from "../src/deviceService.js";
 import { InMemoryProviderCandidateStore } from "../src/providerBinding.js";
@@ -42,6 +42,51 @@ function runtime(nowRef: { value: number } = { value: 1_700_000_000_000 }): Nati
 }
 
 describe("native human auth HTTP seam", () => {
+  it("writes only bounded password-auth rejection diagnostics", async () => {
+    const native = runtime();
+    native.passwordAuth = { config: { enabled: true }, store: new InMemoryPasswordCredentialLifecycleStore() };
+    const app = buildCloudApp({
+      providerStore: new InMemoryProviderCandidateStore([]),
+      deviceStore: new InMemoryDeviceStore(),
+      nativeHumanAuth: native,
+      resolveMembership: async () => ({ membershipActive: true, role: "workspace_owner", userId }),
+    });
+    const diagnostic = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+
+    try {
+      const response = await app.inject({
+        method: "POST",
+        url: "/v1/auth/human/password",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        payload: new URLSearchParams({
+          transaction_id: "private-transaction-value",
+          state: "private-state-value",
+          email: "private-user@example.test",
+          password: "private-password-value",
+        }).toString(),
+      });
+
+      expect(response.statusCode).toBe(401);
+      expect(response.body).toContain("Verification could not be completed");
+      expect(diagnostic).toHaveBeenCalledTimes(1);
+      const serialized = diagnostic.mock.calls[0]?.[0];
+      expect(typeof serialized).toBe("string");
+      expect(JSON.parse(serialized as string)).toEqual({
+        event: "native_human_password_auth_rejected",
+        route: "/v1/auth/human/password",
+        httpStatus: 401,
+        errorCode: "HUMAN_AUTH_TRANSACTION_INVALID",
+      });
+      expect(serialized).not.toContain("private-transaction-value");
+      expect(serialized).not.toContain("private-state-value");
+      expect(serialized).not.toContain("private-user@example.test");
+      expect(serialized).not.toContain("private-password-value");
+    } finally {
+      diagnostic.mockRestore();
+      await app.close();
+    }
+  });
+
   it("sets a native password through recovery and signs in to the Cloud administration callback", async () => {
     const native = runtime();
     let workspaceRole = "workspace_owner";
