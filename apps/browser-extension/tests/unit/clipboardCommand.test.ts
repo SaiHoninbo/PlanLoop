@@ -164,6 +164,56 @@ describe("one-click clipboard image command", () => {
     expect(submitCount).toBe(1);
   });
 
+  it("keeps classifying an accepted native paste until its delayed text attachment appears", async () => {
+    vi.useFakeTimers();
+    const fixture = commandFixture();
+    const read = vi.fn(async () => [textItem(fixture.dom, "fallback must not run")]);
+    let pasteCalls = 0;
+    const sendClick = vi.fn();
+    fixture.send.addEventListener("click", sendClick);
+    Object.defineProperty(fixture.dom.window.document, "execCommand", {
+      configurable: true,
+      value: vi.fn((command: string) => {
+        if (command !== "paste") return false;
+        pasteCalls += 1;
+        const form = fixture.input.closest("form")!;
+        fixture.dom.window.setTimeout(() => {
+          const tile = fixture.dom.window.document.createElement("span");
+          tile.className = "group/composer-attachment relative block";
+          tile.setAttribute("aria-busy", "true");
+          form.append(tile);
+          fixture.dom.window.setTimeout(() => {
+            const icon = fixture.dom.window.document.createElement("svg");
+            icon.setAttribute("class", "text-file-document");
+            tile.append(icon);
+            const label = fixture.dom.window.document.createElement("span");
+            label.textContent = "貼上的文字 (1).txt";
+            tile.append(label);
+            const openButton = fixture.dom.window.document.createElement("button");
+            openButton.setAttribute("aria-label", "貼上的文字 (1).txt");
+            tile.append(openButton);
+          }, 2_400);
+          fixture.dom.window.setTimeout(() => {
+            tile.removeAttribute("aria-busy");
+            fixture.send.disabled = false;
+          }, 3_100);
+        }, 100);
+        return true;
+      }),
+    });
+
+    const pending = executeClipboardCommand(fixture.dom.window.document, "send", null, false, { read }, {
+      nativePastedTextSendTimeoutMs: 5_000,
+    });
+    await vi.advanceTimersByTimeAsync(3_400);
+
+    await expect(pending).resolves.toEqual({ status: "SENT" });
+    expect(read).not.toHaveBeenCalled();
+    expect(pasteCalls).toBe(1);
+    expect(sendClick).toHaveBeenCalledTimes(1);
+    expect(fixture.dom.window.document.querySelectorAll("[class*='group/composer-attachment']")).toHaveLength(1);
+  });
+
   it("classifies ChatGPT's native document file tile as a pasted-text card", async () => {
     vi.useFakeTimers();
     const fixture = commandFixture();
@@ -177,16 +227,17 @@ describe("one-click clipboard image command", () => {
         if (command !== "paste") return false;
         pasteCalls += 1;
         fixture.dom.window.setTimeout(() => {
-          const tile = fixture.dom.window.document.createElement("div");
-          tile.setAttribute("role", "group");
-          tile.className = "group/file-tile";
-          tile.setAttribute("aria-label", "line 0001 — pasted document");
-          const icon = fixture.dom.window.document.createElement("div");
-          icon.dataset.libraryFileIconKind = "text";
+          const tile = fixture.dom.window.document.createElement("span");
+          tile.className = "group/composer-attachment relative block";
+          const icon = fixture.dom.window.document.createElement("svg");
+          icon.setAttribute("class", "text-file-document");
           tile.append(icon);
           const label = fixture.dom.window.document.createElement("span");
-          label.textContent = "顯示於文字欄位";
+          label.textContent = "貼上的文字 (1).txt";
           tile.append(label);
+          const openButton = fixture.dom.window.document.createElement("button");
+          openButton.setAttribute("aria-label", "貼上的文字 (1).txt");
+          tile.append(openButton);
           fixture.input.closest("form")?.append(tile);
           fixture.dom.window.setTimeout(() => {
             const replacement = tile.cloneNode(true);
@@ -207,7 +258,7 @@ describe("one-click clipboard image command", () => {
     await expect(pending).resolves.toEqual({ status: "SENT" });
     expect(read).not.toHaveBeenCalled();
     expect(pasteCalls).toBe(1);
-    expect(fixture.dom.window.document.querySelectorAll("[role='group'].group\\/file-tile")).toHaveLength(1);
+    expect(fixture.dom.window.document.querySelectorAll("[class*='group/composer-attachment']")).toHaveLength(1);
     expect(submitCount).toBe(1);
   });
 
@@ -382,6 +433,7 @@ describe("one-click clipboard image command", () => {
 
     const pending = executeClipboardCommand(fixture.dom.window.document, "send", null, false, { read }, {
       sendTimeoutMs: 100,
+      nativePastedTextSendTimeoutMs: 2_500,
       diagnostics: { record: event => events.push(event as unknown as Record<string, unknown>) },
     });
     await vi.advanceTimersByTimeAsync(8_000);
@@ -1819,6 +1871,61 @@ describe("one-click clipboard image command", () => {
       status: "BLOCKED",
       reason: "CLIPBOARD_LARGE_TEXT",
     });
+    expect(fixture.composer.value).toBe("");
+  });
+
+  it("attaches and sends rejected long clipboard text once through ChatGPT’s text-file input", async () => {
+    vi.useFakeTimers();
+    const fixture = commandFixture();
+    const payload = `# Regression\n\n${"long markdown line\n".repeat(2_000)}`;
+    const read = vi.fn(async () => [textItem(fixture.dom, payload)]);
+    const form = fixture.composer.closest("form")!;
+    const textInput = fixture.dom.window.document.createElement("input");
+    textInput.type = "file";
+    textInput.hidden = true;
+    form.append(textInput);
+    const assignedTextFiles: File[] = [];
+    Object.defineProperty(textInput, "files", {
+      configurable: true,
+      get: () => Object.assign([...assignedTextFiles], { item: (index: number) => assignedTextFiles[index] ?? null }) as unknown as FileList,
+      set: (files: FileList) => assignedTextFiles.splice(0, assignedTextFiles.length, ...Array.from(files)),
+    });
+    let cardCount = 0;
+    textInput.addEventListener("change", () => {
+      cardCount += 1;
+      const card = fixture.dom.window.document.createElement("span");
+      card.className = "group/composer-attachment relative block";
+      card.setAttribute("aria-busy", "true");
+      const icon = fixture.dom.window.document.createElement("svg");
+      icon.setAttribute("class", "text-file-document");
+      const name = fixture.dom.window.document.createElement("button");
+      name.setAttribute("aria-label", "貼上的文字.txt");
+      card.append(icon, name);
+      form.append(card);
+      fixture.dom.window.setTimeout(() => {
+        card.removeAttribute("aria-busy");
+        fixture.send.disabled = false;
+      }, 200);
+    });
+    Object.defineProperty(fixture.dom.window.document, "execCommand", {
+      configurable: true,
+      value: vi.fn(() => false),
+    });
+    const sendClick = vi.fn();
+    fixture.send.addEventListener("click", sendClick);
+
+    const pending = executeClipboardCommand(fixture.dom.window.document, "send", null, false, { read }, {
+      nativePastedTextSendTimeoutMs: 5_000,
+    });
+    await vi.advanceTimersByTimeAsync(6_000);
+
+    await expect(pending).resolves.toEqual({ status: "SENT" });
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(assignedTextFiles).toHaveLength(1);
+    expect(assignedTextFiles[0]?.name).toBe("貼上的文字.txt");
+    expect(assignedTextFiles[0]?.size).toBe(new TextEncoder().encode(payload).length);
+    expect(cardCount).toBe(1);
+    expect(sendClick).toHaveBeenCalledTimes(1);
     expect(fixture.composer.value).toBe("");
   });
 });

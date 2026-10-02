@@ -496,6 +496,8 @@ const HOST_ATTACHMENT_INDICATOR_SELECTOR = [
   "[data-testid*='upload-preview' i]",
   "[data-testid*='pasted-text' i]",
   "[data-testid*='text-attachment' i]",
+  "[role='group'][class*='group/file-tile']",
+  "[class*='group/composer-attachment']",
   "img[src^='blob:']",
   "button[aria-label*='remove attachment' i]",
   "button[aria-label*='remove file' i]",
@@ -508,6 +510,7 @@ const HOST_ATTACHMENT_INDICATOR_SELECTOR = [
 // enter the image upload readiness path.
 const HOST_IMAGE_EVIDENCE_SELECTOR = [
   "img[src^='blob:']",
+  "img[src*='/backend-api/estuary/content' i]",
   "img[data-testid*='image' i]",
   "[data-mime-type^='image/' i]",
   "[data-content-type^='image/' i]",
@@ -524,6 +527,13 @@ const HOST_TEXT_CARD_EVIDENCE_SELECTOR = [
   "[data-file-type='text/plain' i]",
   "[aria-label*='pasted text' i]",
   "[aria-label*='貼上文字']",
+  "[data-library-file-icon-kind='text']",
+  "button[name='expand-file-tile']",
+  "button[aria-label='顯示於文字欄位']",
+  "[class*='group/composer-attachment'] svg[class*='text-file-document']",
+  "[class*='group/composer-attachment'] button[aria-label$='.txt' i]",
+  "[class*='group/composer-attachment'] button[aria-label$='.md' i]",
+  "[class*='group/composer-attachment'] button[aria-label$='.markdown' i]",
 ].join(",");
 
 function hostAttachmentIndicators(document: Document): ReadonlySet<Element> {
@@ -533,7 +543,7 @@ function hostAttachmentIndicators(document: Document): ReadonlySet<Element> {
 
 function hostAttachmentRoot(element: Element): Element {
   return element.closest(
-    "[data-attachment-id], [data-file-id], [data-testid*='attachment' i], [data-testid*='file-preview' i], [data-testid*='upload-preview' i], [data-testid*='pasted-text' i], [data-testid*='text-attachment' i]",
+    "[data-attachment-id], [data-file-id], [data-testid*='attachment' i], [data-testid*='file-preview' i], [data-testid*='upload-preview' i], [data-testid*='pasted-text' i], [data-testid*='text-attachment' i], [role='group'][class*='group/file-tile']",
   ) ?? element;
 }
 
@@ -736,6 +746,7 @@ function observeNativeClipboardPaste(
   timeoutMs: number,
   commandAccepted: () => boolean | undefined,
   onMutationObserved?: (mutation: ClipboardHostMutation, observedAt: number) => void,
+  lateCommitTimeoutMs?: number,
 ): Promise<NativeClipboardPasteObservation> {
   const view = document.defaultView;
   if (!view) return Promise.resolve({ acceptance: "REJECTED", mutation: null });
@@ -746,7 +757,12 @@ function observeNativeClipboardPaste(
     let eventReceipt = false;
     let candidate: ClipboardHostMutation | null = null;
     const Observer = view.MutationObserver;
-    const deadline = Date.now() + Math.max(1, timeoutMs, NATIVE_PASTE_CLASSIFICATION_TIMEOUT_MS);
+    const startedAt = Date.now();
+    let deadline = startedAt + Math.max(1, timeoutMs, NATIVE_PASTE_CLASSIFICATION_TIMEOUT_MS);
+    const lateCommitDeadline = lateCommitTimeoutMs === undefined
+      ? deadline
+      : startedAt + Math.max(1, lateCommitTimeoutMs);
+    let lateCommitWaitStarted = false;
     let observer: MutationObserver | null = null;
 
     const isPasteEvent = (event: Event): boolean => {
@@ -807,6 +823,23 @@ function observeNativeClipboardPaste(
         return;
       }
       if (Date.now() >= deadline) {
+        // A generic host shell proves that ChatGPT started materializing a
+        // paste, but it does not yet tell us whether the attachment is text or
+        // an image. For send commands, keep this same observation alive until
+        // the click's shared deadline so a later React pass can classify it.
+        // No shell means no extended wait; accepted-but-empty pastes still
+        // fail closed on the normal short classification fence.
+        if (candidate
+          && lateCommitTimeoutMs !== undefined
+          && !lateCommitWaitStarted
+          && Date.now() < lateCommitDeadline) {
+          lateCommitWaitStarted = true;
+          deadline = lateCommitDeadline;
+          if (timeout !== null) view.clearTimeout(timeout);
+          timeout = view.setTimeout(check, Math.max(1, deadline - Date.now()));
+          schedule();
+          return;
+        }
         const observedAt = Date.now();
         if (candidate) {
           const hostCommitReceipt = candidate.kind === "TEXT"
@@ -851,6 +884,7 @@ export function attemptNativeClipboardPaste(
   selection: ComposerSelection | null,
   diagnostics?: ClipboardDiagnosticsSink,
   timeoutMs = NATIVE_PASTE_COMMIT_FENCE_MS,
+  lateCommitTimeoutMs?: number,
 ): Promise<ClipboardNativePasteAttempt> {
   const startedAt = Date.now();
   const execCommand = (document as Document & {
@@ -888,6 +922,7 @@ export function attemptNativeClipboardPaste(
         });
       }
     },
+    lateCommitTimeoutMs,
   );
   try {
     commandAccepted = execCommand.call(document, "paste", false);

@@ -25,6 +25,7 @@ const ATTACHMENT_ROOT_SELECTOR = [
   "[data-type^='image/' i]",
   "[data-testid*='image-attachment' i]",
   "[role='group'][class*='group/file-tile']",
+  "[class*='group/composer-attachment']",
 ].join(",");
 const ATTACHMENT_INDICATOR_SELECTOR = [
   ATTACHMENT_ROOT_SELECTOR,
@@ -54,6 +55,10 @@ const PASTED_TEXT_CARD_SELECTOR = [
   "[aria-label*='pasted text' i]",
   "[aria-label*='貼上文字']",
   "[role='group'][class*='group/file-tile']",
+  "[class*='group/composer-attachment'] svg[class*='text-file-document']",
+  "[class*='group/composer-attachment'] button[aria-label$='.txt' i]",
+  "[class*='group/composer-attachment'] button[aria-label$='.md' i]",
+  "[class*='group/composer-attachment'] button[aria-label$='.markdown' i]",
 ].join(",");
 const ATTACHMENT_READY_SELECTOR = [
   "[data-state='ready']",
@@ -88,17 +93,25 @@ const ATTACHMENT_ERROR_SELECTOR = [
   "[aria-label*='upload failed' i]",
   "[aria-label*='上傳失敗']",
 ].join(",");
-// ChatGPT's native image tile keeps a stable role/class shell while its
-// preview URL changes from blob: to the uploaded backend URL. This selector
-// is used only by the native recheck path and never by generic attachment
-// readiness classification.
-const NATIVE_IMAGE_FILE_TILE_SELECTOR = "[role='group'][class*='group/file-tile']";
+// ChatGPT uses a role/group file tile for images and a composer-attachment
+// span for pasted text documents. Both are scoped to the current composer
+// observation by the native recheck path.
+const NATIVE_IMAGE_FILE_TILE_SELECTOR = [
+  "[role='group'][class*='group/file-tile']",
+  "[class*='group/composer-attachment']",
+].join(",");
 
 export interface ComposerAttachmentTarget {
   composer: HTMLElement;
   shell: HTMLElement;
   input: HTMLInputElement;
   mimeType: ClipboardImageMime;
+}
+
+export interface ComposerTextAttachmentTarget {
+  composer: HTMLElement;
+  shell: HTMLElement;
+  input: HTMLInputElement;
 }
 
 export interface ComposerAttachmentReceipt extends ComposerAttachmentTarget {
@@ -114,6 +127,11 @@ export type AttachmentReadyResult =
 
 export type AttachmentAttemptResult =
   | { status: "ATTACHED"; receipt: ComposerAttachmentReceipt; mutationAttempted: true }
+  | { status: "UNAVAILABLE"; mutationAttempted: false }
+  | { status: "STALE" | "FAILED"; mutationAttempted: true };
+
+export type TextAttachmentAttemptResult =
+  | { status: "ATTACHED"; observation: NativeAttachmentObservation; mutationAttempted: true }
   | { status: "UNAVAILABLE"; mutationAttempted: false }
   | { status: "STALE" | "FAILED"; mutationAttempted: true };
 
@@ -167,6 +185,31 @@ function associatedFileInputs(document: Document, composer: HTMLElement, shell: 
     if (form) return input.form === form;
     return shell.contains(input);
   });
+}
+
+function acceptsTextFile(input: HTMLInputElement): boolean {
+  const accept = input.accept.trim().toLowerCase();
+  if (!accept) return true;
+  return accept.split(",").map(value => value.trim()).some(value =>
+    value === "text/*"
+      || value === "text/plain"
+      || value === "text/markdown"
+      || value === ".txt"
+      || value === ".md"
+      || value === ".markdown",
+  );
+}
+
+function resolveComposerTextAttachmentTarget(
+  document: Document,
+  binding: ComposerActivationBinding,
+): ComposerTextAttachmentTarget | null {
+  if (!isComposerActivationCurrent(document, binding)) return null;
+  const shell = composerShell(binding.composer);
+  if (!shell || !shell.isConnected || shell.ownerDocument !== document || !hostOwned(shell)) return null;
+  const compatibleInputs = associatedFileInputs(document, binding.composer, shell).filter(acceptsTextFile);
+  if (compatibleInputs.length !== 1) return null;
+  return { composer: binding.composer, shell, input: compatibleInputs[0]! };
 }
 
 export function isComposerAttachmentSurfaceIdle(
@@ -394,6 +437,61 @@ export function attachClipboardImages(
     : { status: "STALE", mutationAttempted: true };
 }
 
+/**
+ * Hands oversized plain clipboard text to ChatGPT as a small text document.
+ * This path is used only after the browser rejected native paste without any
+ * host-side attachment evidence; the native paste path remains authoritative
+ * whenever it was accepted.
+ */
+export function attachClipboardTextFile(
+  document: Document,
+  binding: ComposerActivationBinding,
+  text: string,
+): TextAttachmentAttemptResult {
+  if (!text || !isComposerAttachmentSurfaceIdle(document, binding)) {
+    return { status: "UNAVAILABLE", mutationAttempted: false };
+  }
+  const target = resolveComposerTextAttachmentTarget(document, binding);
+  if (!target) return { status: "UNAVAILABLE", mutationAttempted: false };
+  const observation = captureNativeAttachmentObservation(document, binding);
+  const FileConstructor = document.defaultView?.File ?? globalThis.File;
+  if (!observation || typeof FileConstructor !== "function") {
+    return { status: "UNAVAILABLE", mutationAttempted: false };
+  }
+  const file = new FileConstructor([text], "貼上的文字.txt", {
+    type: "text/plain;charset=utf-8",
+    lastModified: 0,
+  });
+  const transfer = createTransfer(document);
+  if (!transfer) return { status: "UNAVAILABLE", mutationAttempted: false };
+  try {
+    transfer.items.add(file);
+    if (transfer.files.length !== 1) return { status: "UNAVAILABLE", mutationAttempted: false };
+  } catch {
+    return { status: "UNAVAILABLE", mutationAttempted: false };
+  }
+
+  try {
+    const EventConstructor = document.defaultView?.Event ?? globalThis.Event;
+    target.input.files = transfer.files;
+    target.input.dispatchEvent(new EventConstructor("input", { bubbles: true, composed: true }));
+    target.input.dispatchEvent(new EventConstructor("change", { bubbles: true, composed: true }));
+  } catch {
+    return { status: "FAILED", mutationAttempted: true };
+  }
+  if (!isComposerActivationCurrent(document, binding)
+    || !target.shell.isConnected
+    || target.shell.ownerDocument !== document
+    || composerShell(target.composer) !== target.shell
+    || !target.input.isConnected
+    || target.input.ownerDocument !== document
+    || target.input.disabled
+    || !associatedFileInputs(document, target.composer, target.shell).includes(target.input)) {
+    return { status: "STALE", mutationAttempted: true };
+  }
+  return { status: "ATTACHED", observation, mutationAttempted: true };
+}
+
 export function isComposerAttachmentReceiptCurrent(
   document: Document,
   receipt: ComposerAttachmentReceipt,
@@ -492,12 +590,11 @@ function nativePastedTextCardTiles(
       && !observation.baselineIndicators.has(tile)
       && (observation.shell.contains(tile) || !tile.closest("[data-message-author-role]"))
       && !tile.querySelector("img")
-      // The file tile shell and its "display in text field" action can render
-      // one React pass before the document icon is attached.  Either signal
-      // is positive text-card evidence; requiring the text-field action keeps
-      // an image tile with a delayed preview from being misclassified.
+      // ChatGPT may first render a generic composer-attachment shell. Wait for
+      // a document icon or text filename before classifying it; an image tile
+      // must remain on the image path.
       && Boolean(tile.querySelector(
-        "[data-library-file-icon-kind='text'], [data-library-file-icon-kind='document'], button[name='expand-file-tile'], button[aria-label='顯示於文字欄位']",
+        "[data-library-file-icon-kind='text'], [data-library-file-icon-kind='document'], button[name='expand-file-tile'], button[aria-label='顯示於文字欄位'], svg[class*='text-file-document'], button[aria-label$='.txt' i], button[aria-label$='.md' i], button[aria-label$='.markdown' i]",
       )));
 }
 

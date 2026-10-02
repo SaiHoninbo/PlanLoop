@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { JSDOM } from "jsdom";
 import {
+  attachClipboardTextFile,
   attachClipboardImages,
   captureNativeAttachmentObservation,
   findNativeComposerImageIndicator,
@@ -84,6 +85,52 @@ afterEach(() => {
 });
 
 describe("clipboard attachment host seam", () => {
+  it("hands plain text off through the current composer’s general file input", () => {
+    const current = fixture(`<input type="file" hidden>`);
+    const input = current.dom.window.document.querySelectorAll<HTMLInputElement>("input[type=file]")[1]!;
+    const assignedTextFiles: File[] = [];
+    Object.defineProperty(input, "files", {
+      configurable: true,
+      get: () => Object.assign([...assignedTextFiles], { item: (index: number) => assignedTextFiles[index] ?? null }) as unknown as FileList,
+      set: (files: FileList) => assignedTextFiles.splice(0, assignedTextFiles.length, ...Array.from(files)),
+    });
+    const binding = captureComposerActivationBinding(current.dom.window.document)!;
+    const attempt = attachClipboardTextFile(current.dom.window.document, binding, "x".repeat(32 * 1024 + 1));
+
+    expect(attempt.status).toBe("ATTACHED");
+    expect(assignedTextFiles).toHaveLength(1);
+    expect(assignedTextFiles[0]?.name).toBe("貼上的文字.txt");
+    expect(assignedTextFiles[0]?.type).toBe("text/plain;charset=utf-8");
+    expect(assignedTextFiles[0]?.size).toBe(32 * 1024 + 1);
+  });
+
+  it("does not route a text document through an image-only input", () => {
+    const current = fixture();
+    const binding = captureComposerActivationBinding(current.dom.window.document)!;
+
+    expect(attachClipboardTextFile(current.dom.window.document, binding, "large text")).toEqual({
+      status: "UNAVAILABLE",
+      mutationAttempted: false,
+    });
+    expect(current.assignedFiles).toHaveLength(0);
+  });
+
+  it("stops if the composer route changes during a text-file handoff", () => {
+    const current = fixture(`<input type="file" hidden>`);
+    const input = current.dom.window.document.querySelectorAll<HTMLInputElement>("input[type=file]")[1]!;
+    const assignedTextFiles: File[] = [];
+    Object.defineProperty(input, "files", {
+      configurable: true,
+      get: () => Object.assign([...assignedTextFiles], { item: (index: number) => assignedTextFiles[index] ?? null }) as unknown as FileList,
+      set: (files: FileList) => assignedTextFiles.splice(0, assignedTextFiles.length, ...Array.from(files)),
+    });
+    input.addEventListener("change", () => current.dom.window.history.pushState({}, "", "/c/B"));
+    const binding = captureComposerActivationBinding(current.dom.window.document)!;
+
+    expect(attachClipboardTextFile(current.dom.window.document, binding, "large text").status).toBe("STALE");
+    expect(assignedTextFiles).toHaveLength(1);
+  });
+
   it("rechecks a generic native shell for a settled image before fallback", () => {
     const { dom } = fixture();
     const binding = captureComposerActivationBinding(dom.window.document)!;

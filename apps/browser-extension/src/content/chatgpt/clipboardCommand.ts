@@ -1,5 +1,6 @@
 import { inspectSelectorHealth } from "./selectorContract.js";
 import {
+  attachClipboardTextFile,
   attachClipboardImages,
   captureNativeAttachmentObservation,
   isComposerImageAccepted,
@@ -74,6 +75,11 @@ const NATIVE_IMAGE_UNCERTAIN_GRACE_MS = 2_500;
 // classification fence. Send commands use the shared 60-second click budget
 // instead; ordinary short text remains on the fast path.
 const NATIVE_PASTED_TEXT_CARD_RECHECK_GRACE_MS = 20_000;
+// A rejected execCommand with no paste event or host mutation is a strong
+// signal that ChatGPT never received the paste. Give React one short render
+// window to expose a late card, then use the host's ordinary text-file input
+// instead of leaving a large clipboard payload stranded.
+const REJECTED_NATIVE_TEXT_CARD_RECHECK_MS = 1_200;
 // Custom insertion is intentionally bounded. Large payloads must be handled
 // by the host paste/card pipeline; silently inserting the full string would
 // recreate the 1.0.2 renderer freeze when the native route is unavailable.
@@ -282,12 +288,14 @@ function pendingNativeTextSendFor(
     : null;
   const pastedTextCardChanged = pending.mutationKind === "PASTED_TEXT_CARD"
     && (!pending.nativeAttachmentObservation
-      || !pending.indicator
-      || !currentPastedTextCard
-      || !isNativeComposerPastedTextCardCurrent(document, pending.nativeAttachmentObservation, currentPastedTextCard)
-      || (currentPastedTextCard !== pending.indicator
-        && (!pending.pastedTextCardIdentity
-          || nativePastedTextCardIdentity(currentPastedTextCard) !== pending.pastedTextCardIdentity)));
+      || (pending.indicator
+        ? !currentPastedTextCard
+          || !isNativeComposerPastedTextCardCurrent(document, pending.nativeAttachmentObservation, currentPastedTextCard)
+          || (currentPastedTextCard !== pending.indicator
+            && (!pending.pastedTextCardIdentity
+              || nativePastedTextCardIdentity(currentPastedTextCard) !== pending.pastedTextCardIdentity))
+        : Boolean(currentPastedTextCard
+          && !isNativeComposerPastedTextCardCurrent(document, pending.nativeAttachmentObservation, currentPastedTextCard))));
   if (Date.now() >= pending.expiresAt) {
     clearPendingNativeTextSendReceipt();
     return null;
@@ -306,7 +314,11 @@ function pendingNativeTextSendFor(
     return { status: "INVALID" };
   }
   if (currentPastedTextCard && currentPastedTextCard !== pending.indicator) {
-    pendingNativeTextSendReceipt = { ...pending, indicator: currentPastedTextCard };
+    pendingNativeTextSendReceipt = {
+      ...pending,
+      indicator: currentPastedTextCard,
+      pastedTextCardIdentity: nativePastedTextCardIdentity(currentPastedTextCard) ?? undefined,
+    };
     return { status: "VALID", value: pendingNativeTextSendReceipt };
   }
   return { status: "VALID", value: pending };
@@ -875,7 +887,27 @@ export async function executeClipboardCommand(
   if (pendingNativeTextSend?.status === "VALID" && !clipboardTransactionInFlight) {
     clipboardTransactionInFlight = true;
     try {
-      const pending = pendingNativeTextSend.value;
+      let pending = pendingNativeTextSend.value;
+      if (pending.mutationKind === "PASTED_TEXT_CARD"
+        && !pending.indicator
+        && pending.nativeAttachmentObservation) {
+        const lateCard = await waitForNativePastedTextCardIndicatorWithDiagnostics(
+          document,
+          pending.nativeAttachmentObservation,
+          nativePastedTextSendTimeoutMs(options),
+          options.diagnostics,
+          "CARD_RECHECK",
+        );
+        if (!lateCard) {
+          return finishResult(options.diagnostics, { status: "BLOCKED", reason: "ATTACHMENT_NOT_READY" });
+        }
+        pending = {
+          ...pending,
+          indicator: lateCard,
+          pastedTextCardIdentity: nativePastedTextCardIdentity(lateCard) ?? undefined,
+        };
+        pendingNativeTextSendReceipt = pending;
+      }
       return finishNativeMutation(
         document,
         mode,
@@ -907,6 +939,7 @@ export async function executeClipboardCommand(
     // image payload.
     let nativeImageRecheckPending = false;
     let nativeImageRecheckObservation: ReturnType<typeof captureNativeAttachmentObservation> = null;
+    let nativeClipboardPasteRejected = true;
     // Native paste is attempted synchronously while the trusted click's
     // transient activation is still live. No clipboard API read happens on a
     // host-accepted path, which lets ChatGPT preserve rich formatting,
@@ -915,8 +948,18 @@ export async function executeClipboardCommand(
       recordCommandDiagnostic(options.diagnostics, "native_probe", { resultCode: "START" });
       const nativeAttachmentObservation = captureNativeAttachmentObservation(document, binding);
       nativeImageRecheckObservation = nativeAttachmentObservation;
-      const nativeAttempt = attemptNativeClipboardPaste(document, binding, selection, options.diagnostics);
+      const nativeAttempt = attemptNativeClipboardPaste(
+        document,
+        binding,
+        selection,
+        options.diagnostics,
+        undefined,
+        mode === "send"
+          ? remainingNativePastedTextSendMs(transactionStartedAt, options)
+          : undefined,
+      );
       const nativeResult = await nativeAttempt;
+      nativeClipboardPasteRejected = nativeResult.acceptance === "REJECTED";
       if (nativeResult.mutation
         && nativeResult.mutation.kind !== "UNKNOWN_HOST_CARD"
         && nativeResult.mutation.kind !== "UNKNOWN_ATTACHMENT") {
@@ -1053,15 +1096,29 @@ export async function executeClipboardCommand(
     // before invoking the host paste-event adapter or the large-text block;
     // otherwise the card is left in the composer while the command reports a
     // misleading "use Cmd/Ctrl+V" failure.
-    if (images.length === 0
-      && text.length > MAX_CUSTOM_TEXT_FALLBACK_LENGTH
-      && nativeImageRecheckObservation) {
+    if (images.length === 0 && text.length > MAX_CUSTOM_TEXT_FALLBACK_LENGTH) {
+      const textCardObservation = nativeImageRecheckObservation
+        ?? captureNativeAttachmentObservation(document, binding);
+      if (!textCardObservation) {
+        return finishResult(options.diagnostics, {
+          status: "BLOCKED",
+          reason: composerActivationFailureReason(document, binding),
+        });
+      }
+      const textCardRecheckTimeoutMs = nativeClipboardPasteRejected
+        ? Math.min(
+          REJECTED_NATIVE_TEXT_CARD_RECHECK_MS,
+          mode === "send"
+            ? remainingNativePastedTextSendMs(transactionStartedAt, options)
+            : REJECTED_NATIVE_TEXT_CARD_RECHECK_MS,
+        )
+        : mode === "send"
+          ? remainingNativePastedTextSendMs(transactionStartedAt, options)
+          : NATIVE_PASTED_TEXT_CARD_RECHECK_GRACE_MS;
       const delayedNativePastedTextCard = await waitForNativePastedTextCardIndicatorWithDiagnostics(
         document,
-        nativeImageRecheckObservation,
-        mode === "send"
-          ? remainingNativePastedTextSendMs(transactionStartedAt, options)
-          : NATIVE_PASTED_TEXT_CARD_RECHECK_GRACE_MS,
+        textCardObservation,
+        textCardRecheckTimeoutMs,
         options.diagnostics,
         "CARD_RECHECK",
       );
@@ -1072,15 +1129,70 @@ export async function executeClipboardCommand(
           signaledStreaming,
           binding,
           { kind: "PASTED_TEXT_CARD", indicator: delayedNativePastedTextCard },
-          nativeImageRecheckObservation,
+          textCardObservation,
           options,
           null,
           null,
           transactionStartedAt,
         );
       }
+      if (nativeClipboardPasteRejected && textCardObservation) {
+        const textAttachment = attachClipboardTextFile(document, binding, text);
+        if (textAttachment.status === "ATTACHED") {
+          recordCommandDiagnostic(options.diagnostics, "host_paste_event", {
+            resultCode: "TEXT_FILE_HANDOFF_START",
+            fallbackStarted: true,
+            mimeCategory: "plain",
+            byteSize: text.length,
+          });
+          if (mode === "send") {
+            pendingNativeTextSendReceipt = createNativeTextSendReceipt(
+              binding,
+              "PASTED_TEXT_CARD",
+              undefined,
+              textAttachment.observation,
+              Date.now() + nativePastedTextSendTimeoutMs(options) + NATIVE_TEXT_RECEIPT_TTL_MS,
+            );
+          }
+          const attachedTextCard = await waitForNativePastedTextCardIndicatorWithDiagnostics(
+            document,
+            textAttachment.observation,
+            mode === "send"
+              ? remainingNativePastedTextSendMs(transactionStartedAt, options)
+              : NATIVE_PASTED_TEXT_CARD_RECHECK_GRACE_MS,
+            options.diagnostics,
+            "EVENT_CARD_RECHECK",
+          );
+          if (!attachedTextCard) {
+            return finishResult(options.diagnostics, { status: "BLOCKED", reason: "ATTACHMENT_NOT_READY" });
+          }
+          return finishNativeMutation(
+            document,
+            mode,
+            signaledStreaming,
+            binding,
+            { kind: "PASTED_TEXT_CARD", indicator: attachedTextCard },
+            textAttachment.observation,
+            options,
+            null,
+            null,
+            transactionStartedAt,
+          );
+        }
+        if (textAttachment.status === "STALE") {
+          return finishResult(options.diagnostics, {
+            status: "BLOCKED",
+            reason: composerActivationFailureReason(document, binding),
+          });
+        }
+        if (textAttachment.status === "FAILED") {
+          return finishResult(options.diagnostics, { status: "BLOCKED", reason: "ATTACHMENT_NOT_READY" });
+        }
+      }
       if (mode === "send" && remainingNativePastedTextSendMs(transactionStartedAt, options) <= 0) {
-        const lateCard = findNativeComposerPastedTextCardIndicator(document, nativeImageRecheckObservation);
+        const lateCard = textCardObservation
+          ? findNativeComposerPastedTextCardIndicator(document, textCardObservation)
+          : null;
         if (lateCard) {
           return finishNativeMutation(
             document,
@@ -1088,7 +1200,7 @@ export async function executeClipboardCommand(
             signaledStreaming,
             binding,
             { kind: "PASTED_TEXT_CARD", indicator: lateCard },
-            nativeImageRecheckObservation,
+            textCardObservation,
             options,
             null,
             null,
