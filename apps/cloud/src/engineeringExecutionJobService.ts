@@ -43,6 +43,7 @@ export async function createEngineeringExecutionJobForLinkedIntent(
   input: {
     organizationId: string;
     workspaceId: string;
+    actorMembershipId: string;
     intentId: string;
     intentRevisionId: string;
     requestedPaths: readonly string[];
@@ -51,8 +52,11 @@ export async function createEngineeringExecutionJobForLinkedIntent(
 ): Promise<Record<string, unknown> | null> {
   const tx = txValue as any;
   const requestedPaths = canonicalRequestedPaths(input.requestedPaths);
-  if (!tx.controlSession?.findMany || !tx.goalRepoBinding?.findUnique || !tx.goalVersion?.findFirst || !tx.engineeringExecutionJob?.findUnique || !tx.engineeringExecutionJob?.create) {
+  if (!tx.controlSession?.findMany || !tx.device?.findUnique || !tx.goalRepoBinding?.findUnique || !tx.goalVersion?.findFirst || !tx.engineeringExecutionJob?.findUnique || !tx.engineeringExecutionJob?.create) {
     fail("EXECUTION_JOB_PERSISTENCE_UNAVAILABLE", "authoritative EngineeringExecutionJob persistence is not available", 503);
+  }
+  if (typeof input.actorMembershipId !== "string" || input.actorMembershipId.trim().length === 0) {
+    fail("EXECUTION_JOB_ACTOR_MEMBERSHIP_REQUIRED", "an authenticated workspace membership is required to select an execution target", 403);
   }
 
   const existing = await tx.engineeringExecutionJob.findUnique({ where: { intentId: input.intentId } });
@@ -74,22 +78,43 @@ export async function createEngineeringExecutionJobForLinkedIntent(
     where: {
       organizationId: input.organizationId,
       workspaceId: input.workspaceId,
+      membershipId: input.actorMembershipId,
       projectRef: input.intentId,
       status: "ACTIVE",
       currentGoalRepoBindingId: { not: null },
     },
-    select: { id: true, deviceId: true, repositoryId: true, authorityRevision: true, currentGoalRepoBindingId: true },
+    select: { id: true, organizationId: true, workspaceId: true, membershipId: true, projectRef: true, status: true, deviceId: true, repositoryId: true, authorityRevision: true, currentGoalRepoBindingId: true },
   });
   const targets: Array<{ session: any; binding: any }> = [];
   for (const session of sessions) {
-    if (!session.currentGoalRepoBindingId) continue;
+    if (
+      session.organizationId !== input.organizationId ||
+      session.workspaceId !== input.workspaceId ||
+      session.membershipId !== input.actorMembershipId ||
+      session.projectRef !== input.intentId ||
+      session.status !== "ACTIVE" ||
+      !session.currentGoalRepoBindingId
+    ) continue;
+    const device = await tx.device.findUnique({
+      where: { id: session.deviceId },
+      select: { id: true, organizationId: true, workspaceId: true, membershipId: true, status: true },
+    });
+    if (
+      !device ||
+      device.id !== session.deviceId ||
+      device.organizationId !== input.organizationId ||
+      device.workspaceId !== input.workspaceId ||
+      device.membershipId !== input.actorMembershipId ||
+      device.status !== "ACTIVE"
+    ) continue;
     const binding = await tx.goalRepoBinding.findUnique({ where: { id: session.currentGoalRepoBindingId } });
     if (binding && binding.organizationId === input.organizationId && binding.workspaceId === input.workspaceId && binding.sessionId === session.id && binding.goalId === input.goalId && binding.goalVersionId === activeVersion.id && binding.repositoryId === session.repositoryId && binding.authorityRevision === session.authorityRevision) {
       targets.push({ session, binding });
     }
   }
-  // Do not acknowledge Workify without exactly one active device target.
-  if (targets.length !== 1) fail("EXECUTION_JOB_TARGET_AMBIGUOUS", "Workify requires exactly one active Desktop session with the current repository binding", 409);
+  // Do not acknowledge Workify without exactly one active, actor-owned device target.
+  if (targets.length === 0) fail("EXECUTION_JOB_TARGET_UNAVAILABLE", "no active Desktop session with the current actor membership and repository binding is available", 409);
+  if (targets.length > 1) fail("EXECUTION_JOB_TARGET_AMBIGUOUS", "Workify requires exactly one active Desktop session with the current actor membership and repository binding", 409);
 
   const { session, binding } = targets[0];
   return tx.engineeringExecutionJob.create({

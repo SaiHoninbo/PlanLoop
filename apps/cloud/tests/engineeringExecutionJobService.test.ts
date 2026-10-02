@@ -10,6 +10,7 @@ import {
 
 const organizationId = "11111111-1111-4111-8111-111111111111";
 const workspaceId = "22222222-2222-4222-8222-222222222222";
+const actorMembershipId = "abababab-abab-4bab-8bab-abababababab";
 const intentId = "intent-1";
 const intentRevisionId = "intent-revision-1";
 const goalId = "33333333-3333-4333-8333-333333333333";
@@ -30,6 +31,7 @@ describe("EngineeringExecutionJob persistence", () => {
     await expect(createEngineeringExecutionJobForLinkedIntent({}, {
       organizationId,
       workspaceId,
+      actorMembershipId,
       intentId,
       intentRevisionId,
       requestedPaths: [],
@@ -41,6 +43,11 @@ describe("EngineeringExecutionJob persistence", () => {
     let created: Record<string, unknown> | undefined;
     const session = {
       id: "99999999-9999-4999-8999-999999999999",
+      organizationId,
+      workspaceId,
+      membershipId: actorMembershipId,
+      projectRef: intentId,
+      status: "ACTIVE",
       deviceId,
       repositoryId,
       authorityRevision: 3,
@@ -58,6 +65,11 @@ describe("EngineeringExecutionJob persistence", () => {
     };
     const tx = {
       controlSession: { findMany: async () => [session] },
+      device: {
+        findUnique: async ({ where }: { where: { id: string } }) => where.id === deviceId
+          ? { id: deviceId, organizationId, workspaceId, membershipId: actorMembershipId, status: "ACTIVE" }
+          : null,
+      },
       goalVersion: { findFirst: async () => ({ id: goalVersionId }) },
       goalRepoBinding: { findUnique: async () => binding },
       engineeringExecutionJob: {
@@ -72,6 +84,7 @@ describe("EngineeringExecutionJob persistence", () => {
     const result = await createEngineeringExecutionJobForLinkedIntent(tx, {
       organizationId,
       workspaceId,
+      actorMembershipId,
       intentId,
       intentRevisionId,
       requestedPaths,
@@ -92,6 +105,210 @@ describe("EngineeringExecutionJob persistence", () => {
     });
     expect(result).toHaveProperty("executionRunId", null);
     expect(created).toBe(result);
+  });
+
+  it("selects the authenticated membership Desktop when another membership also has an eligible session", async () => {
+    const otherMembershipId = "cdcdcdcd-cdcd-4dcd-8dcd-cdcdcdcdcdcd";
+    const otherDeviceId = "dededede-dede-4ede-8ede-dededededede";
+    const otherBindingId = "efefefef-efef-4fef-8fef-efefefefefef";
+    const actorSession = {
+      id: "99999999-9999-4999-8999-999999999999",
+      organizationId,
+      workspaceId,
+      membershipId: actorMembershipId,
+      projectRef: intentId,
+      status: "ACTIVE",
+      deviceId,
+      repositoryId,
+      authorityRevision: 3,
+      currentGoalRepoBindingId: repositoryBindingId,
+    };
+    const otherSession = {
+      ...actorSession,
+      id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      membershipId: otherMembershipId,
+      deviceId: otherDeviceId,
+      currentGoalRepoBindingId: otherBindingId,
+    };
+    const bindings = new Map([
+      [repositoryBindingId, { id: repositoryBindingId, organizationId, workspaceId, sessionId: actorSession.id, goalId, goalVersionId, repositoryId, authorityRevision: 3 }],
+      [otherBindingId, { id: otherBindingId, organizationId, workspaceId, sessionId: otherSession.id, goalId, goalVersionId, repositoryId, authorityRevision: 3 }],
+    ]);
+    const devices = new Map([
+      [deviceId, { id: deviceId, organizationId, workspaceId, membershipId: actorMembershipId, status: "ACTIVE" }],
+      [otherDeviceId, { id: otherDeviceId, organizationId, workspaceId, membershipId: otherMembershipId, status: "ACTIVE" }],
+    ]);
+    let queriedMembershipId: string | undefined;
+    let created: Record<string, unknown> | undefined;
+    const tx = {
+      controlSession: {
+        findMany: async ({ where }: { where: { membershipId: string } }) => {
+          queriedMembershipId = where.membershipId;
+          return [actorSession, otherSession].filter((session) => session.membershipId === where.membershipId);
+        },
+      },
+      device: { findUnique: async ({ where }: { where: { id: string } }) => devices.get(where.id) ?? null },
+      goalVersion: { findFirst: async () => ({ id: goalVersionId }) },
+      goalRepoBinding: { findUnique: async ({ where }: { where: { id: string } }) => bindings.get(where.id) ?? null },
+      engineeringExecutionJob: {
+        findUnique: async () => null,
+        create: async ({ data }: { data: Record<string, unknown> }) => { created = data; return data; },
+      },
+    };
+
+    const result = await createEngineeringExecutionJobForLinkedIntent(tx, {
+      organizationId,
+      workspaceId,
+      actorMembershipId,
+      intentId,
+      intentRevisionId,
+      requestedPaths,
+      goalId,
+    });
+
+    expect(queriedMembershipId).toBe(actorMembershipId);
+    expect(result).toMatchObject({ targetDeviceId: deviceId });
+    expect(created).toBe(result);
+  });
+
+  it("does not route to another membership's Desktop when the actor has no target", async () => {
+    const otherMembershipId = "cdcdcdcd-cdcd-4dcd-8dcd-cdcdcdcdcdcd";
+    const otherSession = {
+      id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      organizationId,
+      workspaceId,
+      membershipId: otherMembershipId,
+      projectRef: intentId,
+      status: "ACTIVE",
+      deviceId,
+      repositoryId,
+      authorityRevision: 3,
+      currentGoalRepoBindingId: repositoryBindingId,
+    };
+    let created = false;
+    const tx = {
+      controlSession: {
+        findMany: async ({ where }: { where: { membershipId: string } }) => [otherSession].filter((session) => session.membershipId === where.membershipId),
+      },
+      device: { findUnique: async () => ({ id: deviceId, organizationId, workspaceId, membershipId: otherMembershipId, status: "ACTIVE" }) },
+      goalVersion: { findFirst: async () => ({ id: goalVersionId }) },
+      goalRepoBinding: { findUnique: async () => ({ id: repositoryBindingId, organizationId, workspaceId, sessionId: otherSession.id, goalId, goalVersionId, repositoryId, authorityRevision: 3 }) },
+      engineeringExecutionJob: {
+        findUnique: async () => null,
+        create: async () => { created = true; throw new Error("unexpected job creation"); },
+      },
+    };
+
+    await expect(createEngineeringExecutionJobForLinkedIntent(tx, {
+      organizationId,
+      workspaceId,
+      actorMembershipId,
+      intentId,
+      intentRevisionId,
+      requestedPaths,
+      goalId,
+    })).rejects.toMatchObject({ code: "EXECUTION_JOB_TARGET_UNAVAILABLE" });
+    expect(created).toBe(false);
+  });
+
+  it("requires exactly one eligible Desktop for the actor membership", async () => {
+    const secondDeviceId = "dededede-dede-4ede-8ede-dededededede";
+    const secondSessionId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const secondBindingId = "efefefef-efef-4fef-8fef-efefefefefef";
+    const sessions = [
+      {
+        id: "99999999-9999-4999-8999-999999999999",
+        organizationId,
+        workspaceId,
+        membershipId: actorMembershipId,
+        projectRef: intentId,
+        status: "ACTIVE",
+        deviceId,
+        repositoryId,
+        authorityRevision: 3,
+        currentGoalRepoBindingId: repositoryBindingId,
+      },
+      {
+        id: secondSessionId,
+        organizationId,
+        workspaceId,
+        membershipId: actorMembershipId,
+        projectRef: intentId,
+        status: "ACTIVE",
+        deviceId: secondDeviceId,
+        repositoryId,
+        authorityRevision: 3,
+        currentGoalRepoBindingId: secondBindingId,
+      },
+    ];
+    const bindings = new Map([
+      [repositoryBindingId, { id: repositoryBindingId, organizationId, workspaceId, sessionId: sessions[0]!.id, goalId, goalVersionId, repositoryId, authorityRevision: 3 }],
+      [secondBindingId, { id: secondBindingId, organizationId, workspaceId, sessionId: secondSessionId, goalId, goalVersionId, repositoryId, authorityRevision: 3 }],
+    ]);
+    const devices = new Map([
+      [deviceId, { id: deviceId, organizationId, workspaceId, membershipId: actorMembershipId, status: "ACTIVE" }],
+      [secondDeviceId, { id: secondDeviceId, organizationId, workspaceId, membershipId: actorMembershipId, status: "ACTIVE" }],
+    ]);
+    let created = false;
+    const tx = {
+      controlSession: { findMany: async () => sessions },
+      device: { findUnique: async ({ where }: { where: { id: string } }) => devices.get(where.id) ?? null },
+      goalVersion: { findFirst: async () => ({ id: goalVersionId }) },
+      goalRepoBinding: { findUnique: async ({ where }: { where: { id: string } }) => bindings.get(where.id) ?? null },
+      engineeringExecutionJob: {
+        findUnique: async () => null,
+        create: async () => { created = true; throw new Error("unexpected job creation"); },
+      },
+    };
+
+    await expect(createEngineeringExecutionJobForLinkedIntent(tx, {
+      organizationId,
+      workspaceId,
+      actorMembershipId,
+      intentId,
+      intentRevisionId,
+      requestedPaths,
+      goalId,
+    })).rejects.toMatchObject({ code: "EXECUTION_JOB_TARGET_AMBIGUOUS" });
+    expect(created).toBe(false);
+  });
+
+  it("rejects an active session whose Device belongs to a different membership", async () => {
+    const otherMembershipId = "cdcdcdcd-cdcd-4dcd-8dcd-cdcdcdcdcdcd";
+    const session = {
+      id: "99999999-9999-4999-8999-999999999999",
+      organizationId,
+      workspaceId,
+      membershipId: actorMembershipId,
+      projectRef: intentId,
+      status: "ACTIVE",
+      deviceId,
+      repositoryId,
+      authorityRevision: 3,
+      currentGoalRepoBindingId: repositoryBindingId,
+    };
+    let created = false;
+    const tx = {
+      controlSession: { findMany: async () => [session] },
+      device: { findUnique: async () => ({ id: deviceId, organizationId, workspaceId, membershipId: otherMembershipId, status: "ACTIVE" }) },
+      goalVersion: { findFirst: async () => ({ id: goalVersionId }) },
+      goalRepoBinding: { findUnique: async () => ({ id: repositoryBindingId, organizationId, workspaceId, sessionId: session.id, goalId, goalVersionId, repositoryId, authorityRevision: 3 }) },
+      engineeringExecutionJob: {
+        findUnique: async () => null,
+        create: async () => { created = true; throw new Error("unexpected job creation"); },
+      },
+    };
+
+    await expect(createEngineeringExecutionJobForLinkedIntent(tx, {
+      organizationId,
+      workspaceId,
+      actorMembershipId,
+      intentId,
+      intentRevisionId,
+      requestedPaths,
+      goalId,
+    })).rejects.toMatchObject({ code: "EXECUTION_JOB_TARGET_UNAVAILABLE" });
+    expect(created).toBe(false);
   });
 
   it("returns the immutable intent revision requested paths on the exact Desktop claim", async () => {
@@ -241,6 +458,7 @@ describe("EngineeringExecutionJob persistence", () => {
   it("does not report Workify success when there is no unique active device target", async () => {
     const tx = {
       controlSession: { findMany: async () => [] },
+      device: { findUnique: async () => null },
       goalVersion: { findFirst: async () => ({ id: goalVersionId }) },
       goalRepoBinding: { findUnique: async () => null },
       engineeringExecutionJob: {
@@ -251,11 +469,12 @@ describe("EngineeringExecutionJob persistence", () => {
     await expect(createEngineeringExecutionJobForLinkedIntent(tx, {
       organizationId,
       workspaceId,
+      actorMembershipId,
       intentId,
       intentRevisionId,
       requestedPaths,
       goalId,
-    })).rejects.toMatchObject({ code: "EXECUTION_JOB_TARGET_AMBIGUOUS" });
+    })).rejects.toMatchObject({ code: "EXECUTION_JOB_TARGET_UNAVAILABLE" });
   });
 
   it("binds the first Run and observation to a claimed job exactly once", async () => {

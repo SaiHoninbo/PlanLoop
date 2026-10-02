@@ -13,6 +13,7 @@ import {
 const organizationId = randomUUID();
 const workspaceId = randomUUID();
 const actorUserId = randomUUID();
+const actorMembershipId = randomUUID();
 
 const criterion = {
   criterionId: "criterion-1",
@@ -52,7 +53,7 @@ function payload(overrides: Partial<EngineeringIntent> = {}): EngineeringIntent 
 }
 
 function store() {
-  const state: any = { heads: new Map<string, any>(), revisions: new Map<string, any>(), decisions: new Map<string, any>(), audits: [] as any[], goals: new Map<string, any>(), goalVersions: new Map<string, any>(), controlSessions: [] as any[], goalRepoBindings: new Map<string, any>(), executionJobs: new Map<string, any>() };
+  const state: any = { heads: new Map<string, any>(), revisions: new Map<string, any>(), decisions: new Map<string, any>(), audits: [] as any[], goals: new Map<string, any>(), goalVersions: new Map<string, any>(), controlSessions: [] as any[], goalRepoBindings: new Map<string, any>(), devices: new Map<string, any>(), executionJobs: new Map<string, any>() };
   const tx: any = {
     organization: { findUnique: async () => ({ id: organizationId, active: true }) },
     workspace: { findUnique: async () => ({ id: workspaceId, organizationId, active: true }) },
@@ -71,7 +72,8 @@ function store() {
     },
     goal: { findUnique: async ({ where }: any) => state.goals.get(where.id) ?? null },
     goalVersion: { findFirst: async ({ where }: any) => [...state.goalVersions.values()].find((version: any) => version.goalId === where.goalId && version.organizationId === where.organizationId && version.workspaceId === where.workspaceId && version.status === where.status) ?? null },
-    controlSession: { findMany: async ({ where }: any) => state.controlSessions.filter((session: any) => session.organizationId === where.organizationId && session.workspaceId === where.workspaceId && session.projectRef === where.projectRef && session.status === where.status && session.currentGoalRepoBindingId !== null) },
+    controlSession: { findMany: async ({ where }: any) => state.controlSessions.filter((session: any) => session.organizationId === where.organizationId && session.workspaceId === where.workspaceId && session.membershipId === where.membershipId && session.projectRef === where.projectRef && session.status === where.status && session.currentGoalRepoBindingId !== null) },
+    device: { findUnique: async ({ where }: any) => state.devices.get(where.id) ?? null },
     goalRepoBinding: { findUnique: async ({ where }: any) => state.goalRepoBindings.get(where.id) ?? null },
     engineeringExecutionJob: {
       findUnique: async ({ where }: any) => state.executionJobs.get(where.intentId) ?? null,
@@ -89,6 +91,7 @@ function seedExecutionTarget(prisma: any, intentId: string, goalId: string, goal
     id: sessionId,
     organizationId,
     workspaceId,
+    membershipId: actorMembershipId,
     projectRef: intentId,
     status: "ACTIVE",
     deviceId: randomUUID(),
@@ -97,6 +100,13 @@ function seedExecutionTarget(prisma: any, intentId: string, goalId: string, goal
     currentGoalRepoBindingId: repositoryBindingId,
   };
   prisma.state.controlSessions.push(session);
+  prisma.state.devices.set(session.deviceId, {
+    id: session.deviceId,
+    organizationId,
+    workspaceId,
+    membershipId: actorMembershipId,
+    status: "ACTIVE",
+  });
   prisma.state.goalRepoBindings.set(repositoryBindingId, {
     id: repositoryBindingId,
     organizationId,
@@ -154,16 +164,16 @@ describe("Engineering Intent Cloud persistence", () => {
       contractSchemaVersion: GOAL_CONTRACT_SCHEMA_VERSION_V2,
     });
     seedExecutionTarget(prisma, ready.intentId, goalId, "goal-version-1");
-    const linked = await linkEngineeringIntentGoal(prisma, actorUserId, { intentId: ready.intentId, organizationId, workspaceId, expectedCurrentRevision: 1, goalId });
+    const linked = await linkEngineeringIntentGoal(prisma, actorUserId, { intentId: ready.intentId, organizationId, workspaceId, actorMembershipId, expectedCurrentRevision: 1, goalId });
     expect(linked.goal).toMatchObject({ linkedGoalId: goalId, relationship: "LINKED_FROM_INTENT_REVISION" });
     expect(prisma.state.executionJobs.get(ready.intentId)).toMatchObject({ intentId: ready.intentId, targetDeviceId: expect.any(String), executionRunId: null, status: "PENDING" });
     const auditCount = prisma.state.audits.length;
-    const relinked = await linkEngineeringIntentGoal(prisma, actorUserId, { intentId: ready.intentId, organizationId, workspaceId, expectedCurrentRevision: 1, goalId });
+    const relinked = await linkEngineeringIntentGoal(prisma, actorUserId, { intentId: ready.intentId, organizationId, workspaceId, actorMembershipId, expectedCurrentRevision: 1, goalId });
     expect(relinked.goal.linkedGoalId).toBe(goalId);
     expect(prisma.state.audits.length).toBe(auditCount);
     const contradictoryGoalId = randomUUID();
     prisma.state.goals.set(contradictoryGoalId, { id: contradictoryGoalId, organizationId, workspaceId });
-    await expect(linkEngineeringIntentGoal(prisma, actorUserId, { intentId: ready.intentId, organizationId, workspaceId, expectedCurrentRevision: 1, goalId: contradictoryGoalId })).rejects.toThrow(/different Goal/i);
+    await expect(linkEngineeringIntentGoal(prisma, actorUserId, { intentId: ready.intentId, organizationId, workspaceId, actorMembershipId, expectedCurrentRevision: 1, goalId: contradictoryGoalId })).rejects.toThrow(/different Goal/i);
   });
 
   it("requires an exact active GoalVersion V2 for a new Intent-to-Goal linkage", async () => {
@@ -179,7 +189,7 @@ describe("Engineering Intent Cloud persistence", () => {
       contractDigest: createHash("sha256").update(canonicalGoalVersionBytes(legacyContract, 1)).digest("hex"),
       contractSchemaVersion: 1,
     });
-    await expect(linkEngineeringIntentGoal(prisma, actorUserId, { intentId: ready.intentId, organizationId, workspaceId, expectedCurrentRevision: 1, goalId })).rejects.toThrow(/GoalVersion V2/i);
+    await expect(linkEngineeringIntentGoal(prisma, actorUserId, { intentId: ready.intentId, organizationId, workspaceId, actorMembershipId, expectedCurrentRevision: 1, goalId })).rejects.toThrow(/GoalVersion V2/i);
   });
 
   it("preserves an already-linked legacy V1 Goal as an idempotent readback", async () => {
@@ -197,7 +207,7 @@ describe("Engineering Intent Cloud persistence", () => {
       contractSchemaVersion: 1,
     });
     seedExecutionTarget(prisma, ready.intentId, goalId, "legacy-linked-goal-version");
-    const linked = await linkEngineeringIntentGoal(prisma, actorUserId, { intentId: ready.intentId, organizationId, workspaceId, expectedCurrentRevision: 1, goalId });
+    const linked = await linkEngineeringIntentGoal(prisma, actorUserId, { intentId: ready.intentId, organizationId, workspaceId, actorMembershipId, expectedCurrentRevision: 1, goalId });
     expect(linked.goal).toMatchObject({ linkedGoalId: goalId, relationship: "LINKED_FROM_INTENT_REVISION" });
     expect(prisma.state.audits.filter((event: any) => event.action === "ENGINEERING_INTENT_GOAL_LINKED")).toHaveLength(0);
   });
@@ -215,7 +225,7 @@ describe("Engineering Intent Cloud persistence", () => {
       contractDigest: createHash("sha256").update(canonicalGoalVersionBytes(mismatchedContract, GOAL_CONTRACT_SCHEMA_VERSION_V2)).digest("hex"),
       contractSchemaVersion: GOAL_CONTRACT_SCHEMA_VERSION_V2,
     });
-    await expect(linkEngineeringIntentGoal(prisma, actorUserId, { intentId: ready.intentId, organizationId, workspaceId, expectedCurrentRevision: 1, goalId })).rejects.toThrow(/does not match/i);
+    await expect(linkEngineeringIntentGoal(prisma, actorUserId, { intentId: ready.intentId, organizationId, workspaceId, actorMembershipId, expectedCurrentRevision: 1, goalId })).rejects.toThrow(/does not match/i);
   });
 
   it("requires and persists a qualifying decision before a ready Intent can change", async () => {

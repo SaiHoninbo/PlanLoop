@@ -1,8 +1,8 @@
 import { createNativeApiTestRuntime, issueNativeApiTestBearer } from "./helpers/nativeApiAuthFixture.js";
-import { createSecretKey } from "node:crypto";
+import { createHash, createSecretKey } from "node:crypto";
 import { SignJWT } from "jose";
 import { describe, expect, it } from "vitest";
-import { engineeringIntentDigest } from "@planloop/shared-contracts";
+import { canonicalGoalVersionBytes, engineeringIntentDigest, engineeringIntentToGoalContractPayloadV2, GOAL_CONTRACT_SCHEMA_VERSION_V2 } from "@planloop/shared-contracts";
 import { buildCloudApp } from "../src/app.js";
 import { InMemoryDeviceStore } from "../src/deviceService.js";
 import { InMemoryProviderCandidateStore, type ProviderCandidate } from "../src/providerBinding.js";
@@ -11,6 +11,8 @@ import { createEngineeringIntent } from "../src/engineeringIntentService.js";
 const organizationId = "11111111-1111-4111-8111-111111111111";
 const workspaceId = "22222222-2222-4222-8222-222222222222";
 const actorUserId = "33333333-3333-4333-8333-333333333333";
+const actorMembershipId = "44444444-4444-4444-8444-444444444444";
+const otherMembershipId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const secret = createSecretKey(Buffer.from("engineering-intent-api-test-secret-32"));
 const provider: ProviderCandidate = {
   id: "provider-engineering-intent",
@@ -46,7 +48,10 @@ async function cloudflareAssertion(): Promise<string> {
 }
 
 function persistence() {
-  const state: any = { heads: new Map<string, any>(), revisions: new Map<string, any>(), decisions: new Map<string, any>(), audits: [] as any[], goals: new Map<string, any>() };
+  const state: any = {
+    heads: new Map<string, any>(), revisions: new Map<string, any>(), decisions: new Map<string, any>(), audits: [] as any[], goals: new Map<string, any>(),
+    goalVersions: new Map<string, any>(), controlSessions: [] as any[], goalRepoBindings: new Map<string, any>(), devices: new Map<string, any>(), executionJobs: new Map<string, any>(),
+  };
   const tx: any = {
     organization: { findUnique: async () => ({ id: organizationId, active: true }) },
     workspace: { findUnique: async () => ({ id: workspaceId, organizationId, active: true }) },
@@ -54,6 +59,14 @@ function persistence() {
     engineeringIntentRevision: { findUnique: async ({ where }: any) => state.revisions.get(`${where.intentId_revisionNumber.intentId}:${where.intentId_revisionNumber.revisionNumber}`) ?? null, create: async ({ data }: any) => { state.revisions.set(`${data.intentId}:${data.revisionNumber}`, { ...data }); return data; } },
     engineeringProposalDecision: { findFirst: async ({ where }: any) => [...state.decisions.values()].find((row: any) => row.intentId === where.intentId && row.intentRevision === where.intentRevision) ?? null, create: async ({ data }: any) => { state.decisions.set(data.id, { ...data }); return data; } },
     goal: { findUnique: async ({ where }: any) => state.goals.get(where.id) ?? null },
+    goalVersion: { findFirst: async ({ where }: any) => [...state.goalVersions.values()].find((row: any) => row.goalId === where.goalId && row.organizationId === where.organizationId && row.workspaceId === where.workspaceId && row.status === where.status) ?? null },
+    controlSession: { findMany: async ({ where }: any) => state.controlSessions.filter((row: any) => row.organizationId === where.organizationId && row.workspaceId === where.workspaceId && row.membershipId === where.membershipId && row.projectRef === where.projectRef && row.status === where.status && row.currentGoalRepoBindingId !== null) },
+    device: { findUnique: async ({ where }: any) => state.devices.get(where.id) ?? null },
+    goalRepoBinding: { findUnique: async ({ where }: any) => state.goalRepoBindings.get(where.id) ?? null },
+    engineeringExecutionJob: {
+      findUnique: async ({ where }: any) => state.executionJobs.get(where.intentId) ?? null,
+      create: async ({ data }: any) => { const row = { ...data }; state.executionJobs.set(data.intentId, row); return row; },
+    },
     auditEvent: { findUnique: async ({ where }: any) => state.audits.find((row: any) => row.id === where.id) ?? null, create: async ({ data }: any) => { state.audits.push(data); return data; } },
   };
   return { state, $transaction: async (callback: (value: any) => unknown) => callback(tx) } as any;
@@ -116,6 +129,95 @@ describe("Engineering Intent Cloud API", () => {
     const cloudflareReadback = await app.inject({ method: "GET", url: "/v1/pm/bootstrap?intentId=intent-api-1&workspaceId=" + workspaceId, headers: { "cf-access-jwt-assertion": await cloudflareAssertion() } });
     expect(cloudflareReadback.statusCode).toBe(401);
     expect(cloudflareReadback.json()).toEqual({ error: "MISSING_BEARER_TOKEN" });
+    await app.close();
+  });
+
+  it("routes goal-link to the authenticated membership Desktop and ignores caller-supplied membership authority", async () => {
+    const persistenceStore = persistence();
+    const readyIntent = {
+      ...draftPayload(),
+      state: "INTENT_READY",
+      requestedPaths: ["src/owned-change.ts"],
+      acceptance: [{
+        criterionId: "criterion-api-route",
+        description: "The authenticated membership owns the target Desktop.",
+        required: true,
+        verification: {
+          verifierId: "planloop.verifier",
+          verifierVersion: "1",
+          verifierPolicyVersion: "1",
+          typedParameters: { mode: "bounded" },
+          expectedResult: { outcome: "PASS" },
+          freeFormCommand: false,
+        },
+      }],
+      revisionIdentity: { revisionId: "revision-api-ready-1", revisionNumber: 1, reason: "HUMAN_REQUIREMENT_CHANGED" },
+    };
+    await createEngineeringIntent(persistenceStore, actorUserId, {
+      organizationId,
+      workspaceId,
+      payload: readyIntent as any,
+      payloadDigest: engineeringIntentDigest(readyIntent as any),
+    });
+
+    const goalId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    const goalVersionId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+    const actorDeviceId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+    const otherDeviceId = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+    const actorSessionId = "ffffffff-ffff-4fff-8fff-ffffffffffff";
+    const otherSessionId = "99999999-9999-4999-8999-999999999999";
+    const actorBindingId = "12121212-1212-4212-8212-121212121212";
+    const otherBindingId = "13131313-1313-4313-8313-131313131313";
+    const repositoryId = "14141414-1414-4414-8414-141414141414";
+    persistenceStore.state.goals.set(goalId, { id: goalId, organizationId, workspaceId });
+    const contract = engineeringIntentToGoalContractPayloadV2(readyIntent as any);
+    persistenceStore.state.goalVersions.set(goalVersionId, {
+      id: goalVersionId,
+      goalId,
+      organizationId,
+      workspaceId,
+      status: "ACTIVE",
+      version: 1,
+      contractPayload: contract,
+      contractDigest: createHash("sha256").update(canonicalGoalVersionBytes(contract, GOAL_CONTRACT_SCHEMA_VERSION_V2)).digest("hex"),
+      contractSchemaVersion: GOAL_CONTRACT_SCHEMA_VERSION_V2,
+    });
+    persistenceStore.state.controlSessions.push(
+      { id: actorSessionId, organizationId, workspaceId, membershipId: actorMembershipId, projectRef: readyIntent.intentId, status: "ACTIVE", deviceId: actorDeviceId, repositoryId, authorityRevision: 7, currentGoalRepoBindingId: actorBindingId },
+      { id: otherSessionId, organizationId, workspaceId, membershipId: otherMembershipId, projectRef: readyIntent.intentId, status: "ACTIVE", deviceId: otherDeviceId, repositoryId, authorityRevision: 8, currentGoalRepoBindingId: otherBindingId },
+    );
+    persistenceStore.state.devices.set(actorDeviceId, { id: actorDeviceId, organizationId, workspaceId, membershipId: actorMembershipId, status: "ACTIVE" });
+    persistenceStore.state.devices.set(otherDeviceId, { id: otherDeviceId, organizationId, workspaceId, membershipId: otherMembershipId, status: "ACTIVE" });
+    persistenceStore.state.goalRepoBindings.set(actorBindingId, { id: actorBindingId, organizationId, workspaceId, sessionId: actorSessionId, goalId, goalVersionId, repositoryId, authorityRevision: 7 });
+    persistenceStore.state.goalRepoBindings.set(otherBindingId, { id: otherBindingId, organizationId, workspaceId, sessionId: otherSessionId, goalId, goalVersionId, repositoryId, authorityRevision: 8 });
+
+    const app = buildCloudApp({
+      nativeHumanAuth: createNativeApiTestRuntime(provider.organizationId),
+      providerStore: new InMemoryProviderCandidateStore([provider]),
+      deviceStore: new InMemoryDeviceStore(),
+      engineeringIntentPrisma: persistenceStore,
+      goalBindingPrisma: {} as any,
+      resolveMembership: async () => ({ membershipActive: true, role: "workspace_owner", membershipId: actorMembershipId, userId: actorUserId }),
+    });
+    const authorization = `Bearer ${await token()}`;
+    const path = `/v1/engineering-intents/${readyIntent.intentId}/goal-link`;
+    const hostile = await app.inject({
+      method: "POST",
+      url: path,
+      headers: { authorization },
+      payload: { organizationId, workspaceId, expectedCurrentRevision: 1, goalId, actorMembershipId: otherMembershipId },
+    });
+    expect(hostile.statusCode).toBe(400);
+    expect(persistenceStore.state.executionJobs.size).toBe(0);
+
+    const linked = await app.inject({
+      method: "POST",
+      url: path,
+      headers: { authorization },
+      payload: { organizationId, workspaceId, expectedCurrentRevision: 1, goalId },
+    });
+    expect(linked.statusCode).toBe(200);
+    expect(persistenceStore.state.executionJobs.get(readyIntent.intentId)).toMatchObject({ targetDeviceId: actorDeviceId, repositoryBindingId: actorBindingId });
     await app.close();
   });
 });

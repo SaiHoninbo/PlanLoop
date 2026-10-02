@@ -101,7 +101,7 @@ function persistence() {
       findUnique: async ({ where }: any) => state.controlSessions.find((row: any) => row.id === where.id) ?? null,
       findMany: async ({ where }: any) => state.controlSessions.filter((row: any) =>
         row.organizationId === where.organizationId && row.workspaceId === where.workspaceId && row.projectRef === where.projectRef
-          && row.status === where.status && row.currentGoalRepoBindingId !== null,
+          && row.membershipId === where.membershipId && row.status === where.status && row.currentGoalRepoBindingId !== null,
       ),
     },
     goalRepoBinding: { findUnique: async ({ where }: any) => state.goalRepoBindings.get(where.id) ?? null },
@@ -442,6 +442,7 @@ describe("Engineering Work Status read-only API", () => {
       intentId: payload.intentId,
       organizationId,
       workspaceId,
+      actorMembershipId: membershipId,
       expectedCurrentRevision: 1,
       goalId,
     });

@@ -77,6 +77,7 @@ export interface EngineeringIntentGoalLinkInput {
   intentId: string;
   organizationId: string;
   workspaceId: string;
+  actorMembershipId: string;
   expectedCurrentRevision: number;
   goalId: string;
 }
@@ -518,6 +519,7 @@ export async function linkEngineeringIntentGoal(prisma: PrismaClient, actorUserI
     await createEngineeringExecutionJobForLinkedIntent(tx, {
       organizationId: head.organizationId,
       workspaceId: head.workspaceId,
+      actorMembershipId: input.actorMembershipId,
       intentId: head.id,
       intentRevisionId: revision.id,
       goalId: linkedGoal.id,
