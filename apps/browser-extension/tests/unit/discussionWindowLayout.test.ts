@@ -144,4 +144,29 @@ describe("discussion window layout", () => {
       { id: 5, windowId: 13, url: "https://chatgpt.com/c/b", pinned: true },
     ], "/c/b", 1)).toEqual({ kind: "UNSAFE" });
   });
+
+  it("resolves Gemini only on its verified host and creates its provider-specific URL", async () => {
+    expect(resolveOpenDiscussionRouteTabs([
+      { id: 5, windowId: 13, url: "https://chatgpt.com/app/conversation_123" },
+      { id: 6, windowId: 14, url: "https://gemini.google.com/app/conversation_123", pinned: false, groupId: -1 },
+    ], "/app/conversation_123", 1)).toEqual({ kind: "ONE", tabId: 6, windowId: 14, pinned: false, grouped: false, url: "https://gemini.google.com/app/conversation_123" });
+
+    const browser = api();
+    browser.windows.create = vi.fn(async options => ({
+      id: 21,
+      type: "normal" as const,
+      left: options.left,
+      top: options.top,
+      width: options.width,
+      height: options.height,
+      tabs: [{ id: 22, index: 0, pinned: false, groupId: -1, url: options.url }],
+    }));
+    const result = await createDiscussionLayout(browser, A, {
+      providerId: "gemini",
+      conversationIdentity: "gemini:conversation_123",
+      route: "/app/conversation_123",
+    }, 10, undefined, { availLeft: 0, availTop: 0, availWidth: 1600, availHeight: 900 });
+    expect(result.ok).toBe(true);
+    expect(browser.windows.create).toHaveBeenCalledWith(expect.objectContaining({ url: "https://gemini.google.com/app/conversation_123" }));
+  });
 });

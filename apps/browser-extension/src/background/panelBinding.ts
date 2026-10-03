@@ -1,4 +1,5 @@
 import type { ToggleSidePanelResponse } from "../shared/panelProtocol.js";
+import { discussionProviderForUrl } from "../shared/discussionProtocol.js";
 
 export const SIDE_PANEL_PATH = "sidepanel.html";
 
@@ -118,8 +119,12 @@ export function isSupportedChatGptUrl(url: string | undefined): boolean {
   }
 }
 
+export function isSupportedDiscussionProviderUrl(url: string | undefined): boolean {
+  return discussionProviderForUrl(url) !== null;
+}
+
 export function actionRoute(url: string | undefined): "side_panel" | "unsupported" {
-  return isSupportedChatGptUrl(url) ? "side_panel" : "unsupported";
+  return isSupportedDiscussionProviderUrl(url) ? "side_panel" : "unsupported";
 }
 
 export function tabSpecificSidePanelOptions(tabId: number, enabled = true) {

@@ -1,7 +1,7 @@
 {
   "permissions": ["storage", "sidePanel", "activeTab", "offscreen"],
   "optional_permissions": ["clipboardRead"],
-  "host_permissions": ["https://chatgpt.com/*"],
+  "host_permissions": ["https://chatgpt.com/*", "https://gemini.google.com/*"],
   "action": {
     "default_title": "開啟 PlanLoop 對話面板",
     "default_icon": {
@@ -17,10 +17,18 @@
   "side_panel": {
     "default_path": "sidepanel.html"
   },
-  "content_scripts": [{
-    "matches": ["https://chatgpt.com/*"],
-    "js": ["content.js"],
-    "run_at": "document_idle",
-    "all_frames": false
-  }]
+  "content_scripts": [
+    {
+      "matches": ["https://chatgpt.com/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle",
+      "all_frames": false
+    },
+    {
+      "matches": ["https://gemini.google.com/*"],
+      "js": ["gemini.js"],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ]
 }

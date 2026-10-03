@@ -11,6 +11,9 @@ describe("build output contract", () => {
       expect(contentSource).toContain('input: "src/content/chatgpt/index.ts"');
       expect(contentSource).toContain('format: "iife"');
       expect(contentSource).toContain('entryFileNames: "content.js"');
+      const geminiSource = fs.readFileSync("vite.gemini.config.ts", "utf8");
+      expect(geminiSource).toContain('input: "src/content/gemini/index.ts"');
+      expect(geminiSource).toContain('entryFileNames: "gemini.js"');
       expect(fs.existsSync("vite.options.config.ts")).toBe(false);
     });
 

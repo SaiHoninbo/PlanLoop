@@ -24,7 +24,13 @@ describe("discussion catalog", () => {
     const store = storage();
     await rememberDiscussionTemplate(store, template);
     await rememberDiscussionTemplate(store, { ...template, title: "Updated", updatedAt: 20 });
-    expect(await listRecentDiscussionTemplates(store)).toEqual([{ ...template, title: "Updated", updatedAt: 20 }]);
+    expect(await listRecentDiscussionTemplates(store)).toEqual([{
+      ...template,
+      providerId: "chatgpt",
+      conversationIdentity: "chatgpt:demo",
+      title: "Updated",
+      updatedAt: 20,
+    }]);
   });
 
   it("never treats recent templates as an automatic active session", async () => {
@@ -38,5 +44,19 @@ describe("discussion catalog", () => {
     const store = storage([template, { ...template, id: "template-0002", updatedAt: 9 }]);
     await removeDiscussionTemplate(store, template.id);
     expect((await listRecentDiscussionTemplates(store)).map(item => item.id)).toEqual(["template-0002"]);
+  });
+
+  it("stores provider and namespaced identity for Gemini without mixing ChatGPT routes", async () => {
+    const store = storage();
+    const geminiTemplate: RecentDiscussionTemplate = {
+      id: "gemini-template-1",
+      providerId: "gemini",
+      conversationIdentity: "gemini:conversation_123",
+      route: "/app/conversation_123",
+      updatedAt: 30,
+    };
+    await rememberDiscussionTemplate(store, geminiTemplate);
+    expect(await listRecentDiscussionTemplates(store)).toEqual([geminiTemplate]);
+    expect(await listRecentDiscussionTemplates(storage([{ ...geminiTemplate, providerId: undefined, conversationIdentity: undefined }]))).toEqual([]);
   });
 });

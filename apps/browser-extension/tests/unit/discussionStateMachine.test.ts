@@ -135,6 +135,102 @@ describe("discussion state machine", () => {
     expect(isSameConversation(A, { ...B, route: A.route })).toBe(true);
   });
 
+  it("runs one ChatGPT to Gemini to ChatGPT receipt cycle with provider-scoped identity", () => {
+    const chatGpt: DiscussionBinding = {
+      tabId: 31,
+      providerId: "chatgpt",
+      conversationIdentity: "chatgpt:shared_123",
+      route: "/c/shared_123",
+      contentRuntimeId: "runtime-chatgpt-31",
+      bindingGeneration: 0,
+    };
+    const gemini: DiscussionBinding = {
+      tabId: 32,
+      providerId: "gemini",
+      conversationIdentity: "gemini:shared_123",
+      route: "/app/shared_123",
+      contentRuntimeId: "runtime-gemini-32",
+      bindingGeneration: 0,
+    };
+    expect(isSameConversation(chatGpt, gemini)).toBe(false);
+
+    let state = newDiscussionSession(createIdleDiscussionState("discussion-cross-provider-root"), "discussion-cross-provider-session", 2);
+    state = transitionDiscussionState(state, { type: "SELECT_A", binding: chatGpt, operationId: "op-cross-select-a" }).state;
+    state = transitionDiscussionState(state, { type: "SELECT_B", binding: gemini, operationId: "op-cross-select-b" }).state;
+    state = transitionDiscussionState(state, { type: "LAYOUT_STARTED", operationId: "op-cross-layout" }).state;
+    state = transitionDiscussionState(state, { type: "LAYOUT_COMPLETED", operationId: "op-cross-layout", snapshot: { ...SNAPSHOT, originalBTabId: gemini.tabId } }).state;
+    state = transitionDiscussionState(state, { type: "REPROBE_COMPLETED", operationId: "op-cross-reprobe", binding: chatGpt }).state;
+    state = transitionDiscussionState(state, { type: "REPROBE_COMPLETED", operationId: "op-cross-reprobe", binding: gemini }).state;
+    state = transitionDiscussionState(state, { type: "FINAL_FREEZE", operationId: "op-cross-reprobe", a: chatGpt, b: gemini }).state;
+
+    let result = transitionDiscussionState(state, {
+      type: "START", operationId: "op-cross-round-one", sourceMessageId: "message-chatgpt-source",
+      sourceSignature: "a".repeat(64), responseDeadlineAt: Date.now() + 300_000,
+      destinationBaseline: {
+        tabId: gemini.tabId, providerId: "gemini", conversationIdentity: "gemini:shared_123", route: gemini.route,
+        runtimeId: gemini.contentRuntimeId, destinationSide: "B", lastUserMessageOrdinal: 0, lastAssistantMessageOrdinal: 0,
+      },
+    });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    const firstRelayIntent = transitionDiscussionState(result.state, {
+      type: "SUBMIT_INTENT", operationId: "op-cross-round-one", relayId: "relay-cross-round-one",
+      direction: "A_TO_B", sourceBindingGeneration: 0, destinationBindingGenerationAtSubmit: 0,
+      finalPayloadHash: "b".repeat(64), responseDeadlineAt: Date.now() + 300_000,
+    });
+    expect(firstRelayIntent.ok).toBe(true);
+    if (!firstRelayIntent.ok) return;
+    state = firstRelayIntent.state;
+    const wakeRetry = transitionDiscussionState(state, {
+      type: "SUBMIT_INTENT", operationId: "op-cross-round-one", relayId: "relay-cross-round-one-after-wake",
+      direction: "A_TO_B", sourceBindingGeneration: 0, destinationBindingGenerationAtSubmit: 0,
+      finalPayloadHash: "b".repeat(64), responseDeadlineAt: state.responseDeadlineAt ?? Date.now() + 300_000,
+    });
+    expect(wakeRetry.ok).toBe(false);
+    expect(wakeRetry.state).toEqual(state);
+    state = transitionDiscussionState(state, { type: "SUBMIT_ACK", operationId: "op-cross-round-one", relayId: "relay-cross-round-one", destinationBindingGeneration: 0 }).state;
+    state = transitionDiscussionState(state, {
+      type: "USER_RECEIPT", operationId: "op-cross-round-one", relayId: "relay-cross-round-one", destinationSide: "B",
+      route: gemini.route, contentRuntimeId: gemini.contentRuntimeId, bindingGeneration: 0,
+      messageId: "message-gemini-user-1", ordinal: 1, markerPresent: true, payloadSignatureCompatible: true,
+    }).state;
+    result = transitionDiscussionState(state, {
+      type: "ASSISTANT_RECEIPT", operationId: "op-cross-round-one", relayId: "relay-cross-round-one", destinationSide: "B",
+      route: gemini.route, contentRuntimeId: gemini.contentRuntimeId, bindingGeneration: 0,
+      messageId: "message-gemini-assistant-1", ordinal: 2, streaming: false, quietWindowMs: 600, interveningUserMessage: false,
+    });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    state = transitionDiscussionState(result.state, { type: "NEXT_ROUND", operationId: "op-cross-round-two" }).state;
+    state.destinationBaseline = {
+      tabId: chatGpt.tabId, providerId: "chatgpt", conversationIdentity: "chatgpt:shared_123", route: chatGpt.route,
+      runtimeId: chatGpt.contentRuntimeId, destinationSide: "A", lastUserMessageOrdinal: 2, lastAssistantMessageOrdinal: 2,
+    };
+    state.relayDirection = "B_TO_A";
+    state.nextRoundPending = false;
+    state = transitionDiscussionState(state, {
+      type: "SUBMIT_INTENT", operationId: "op-cross-round-two", relayId: "relay-cross-round-two",
+      direction: "B_TO_A", sourceBindingGeneration: 0, destinationBindingGenerationAtSubmit: 0,
+      finalPayloadHash: "c".repeat(64), responseDeadlineAt: Date.now() + 300_000,
+    }).state;
+    state = transitionDiscussionState(state, { type: "SUBMIT_ACK", operationId: "op-cross-round-two", relayId: "relay-cross-round-two", destinationBindingGeneration: 0 }).state;
+    state = transitionDiscussionState(state, {
+      type: "USER_RECEIPT", operationId: "op-cross-round-two", relayId: "relay-cross-round-two", destinationSide: "A",
+      route: chatGpt.route, contentRuntimeId: chatGpt.contentRuntimeId, bindingGeneration: 0,
+      messageId: "message-chatgpt-user-1", ordinal: 3, markerPresent: true, payloadSignatureCompatible: true,
+    }).state;
+    const completed = transitionDiscussionState(state, {
+      type: "ASSISTANT_RECEIPT", operationId: "op-cross-round-two", relayId: "relay-cross-round-two", destinationSide: "A",
+      route: chatGpt.route, contentRuntimeId: chatGpt.contentRuntimeId, bindingGeneration: 0,
+      messageId: "message-chatgpt-assistant-2", ordinal: 4, streaming: false, quietWindowMs: 600, interveningUserMessage: false,
+    });
+    expect(completed.ok).toBe(true);
+    if (!completed.ok) return;
+    expect(completed.state.phase).toBe("RUNNING");
+    expect(completed.state.round).toBe(1);
+    expect(completed.state.assistantReceipt?.destinationSide).toBe("A");
+  });
+
   it("admits a verified catalog route without fabricating a tab/runtime binding", () => {
     let state = newDiscussionSession(createIdleDiscussionState("discussion-root-route"), "discussion-session-route");
     state = transitionDiscussionState(state, { type: "SELECT_A", binding: A, operationId: "op-select-a-route" }).state;

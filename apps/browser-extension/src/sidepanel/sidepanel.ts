@@ -1,7 +1,14 @@
 import "./sidepanel.css";
 import { applySnapshotEvent, createEmptySnapshotState, type SnapshotState } from "../shared/snapshotProtocol.js";
 import type { PanelContext, PanelSnapshot, PanelPortMessage, PerformanceSnapshot, RuntimeMessage } from "../shared/panelProtocol.js";
-import { createDiscussionId, isDiscussionState, isVerifiedDiscussionRoute } from "../shared/discussionProtocol.js";
+import {
+  createDiscussionId,
+  discussionConversationIdentity,
+  discussionProviderForRoute,
+  isDiscussionState,
+  isVerifiedDiscussionRoute,
+  type DiscussionProviderId,
+} from "../shared/discussionProtocol.js";
 import type { DiscussionState } from "../shared/discussionProtocol.js";
 import { createChromeLocalSettingsStorage, loadSharedSettings, saveSharedSettings } from "../shared/settingsStorage.js";
 import { createSettingsDefaults } from "../shared/settingsDefaults.js";
@@ -359,16 +366,18 @@ function clearPerformanceState(): void {
 function setContext(next: PanelContext): boolean {
   const changed = context?.tabId !== next.tabId
     || context?.conversationKey !== next.conversationKey
+    || context?.providerId !== next.providerId
+    || context?.conversationIdentity !== next.conversationIdentity
     || context?.supportedChatGptPage !== next.supportedChatGptPage
     || context?.syncState !== next.syncState
     || context?.contentRuntimeId !== next.contentRuntimeId;
   context = next;
   if (changed) contextEpoch += 1;
   contextLabel.textContent = !next.supportedChatGptPage
-    ? "目前分頁不是 ChatGPT"
+    ? "目前分頁不是支援的討論頁面"
     : next.syncState === "loading"
-      ? "正在同步目前 ChatGPT 對話…"
-      : "目前對話";
+      ? `正在同步目前 ${next.providerId === "gemini" ? "Gemini" : "ChatGPT"} 對話…`
+      : `${next.providerId === "gemini" ? "Gemini" : "ChatGPT"} 對話`;
   renderDiscussionControls();
   if (changed) {
     clearConversationState();
@@ -1166,6 +1175,8 @@ function handlePanelRuntimeMessage(message: RuntimeMessage): void {
       };
       void rememberDiscussionTemplate(storage, {
         id: `template-${message.state.b.contentRuntimeId}`,
+        providerId: message.state.b.providerId ?? "chatgpt",
+        ...(message.state.b.conversationIdentity ? { conversationIdentity: message.state.b.conversationIdentity } : {}),
         route: message.state.b.route,
         tabHint: message.state.b.tabId,
         updatedAt: Date.now(),
@@ -1266,7 +1277,7 @@ function initializeDiscussionControls(): void {
       <label>A <input data-discussion-a-route readonly placeholder="目前對話"></label>
       <label>最近討論 <select data-discussion-recent><option value="">選擇已驗證對話…</option></select></label>
       <label>B tab ID <input data-discussion-b-tab type="number" min="0" inputmode="numeric"></label>
-      <label>B route <input data-discussion-b-route placeholder="/c/..."></label>
+      <label>B route <input data-discussion-b-route placeholder="ChatGPT /c/... 或 Gemini /app/..."></label>
       <label>B runtime ID <input data-discussion-b-runtime placeholder="content runtime"></label>
       <label>max rounds <input data-discussion-rounds type="number" min="1" max="20" value="6"></label>
     </div>
@@ -1293,6 +1304,8 @@ function initializeDiscussionControls(): void {
       option.value = template.id;
       option.textContent = template.title ? `${template.title} · ${template.route}` : template.route;
       option.dataset.route = template.route;
+      if (template.providerId) option.dataset.providerId = template.providerId;
+      if (template.conversationIdentity) option.dataset.conversationIdentity = template.conversationIdentity;
       if (template.tabHint !== undefined) option.dataset.tabHint = String(template.tabHint);
       recentSelect.append(option);
     }
@@ -1319,16 +1332,32 @@ function initializeDiscussionControls(): void {
     const common = { sessionId: state.sessionId, sessionGeneration: state.sessionGeneration } as const;
     if (command === "select-a" && context && context.tabId >= 0 && context.conversationKey) {
       if (!context.contentRuntimeId) return;
-      void send({ ...common, type: "DISCUSSION_SELECT_A", operationId: createDiscussionId("operation"), binding: { tabId: context.tabId, route: context.conversationKey, contentRuntimeId: context.contentRuntimeId, bindingGeneration: 0 } });
+      void send({ ...common, type: "DISCUSSION_SELECT_A", operationId: createDiscussionId("operation"), binding: {
+        tabId: context.tabId,
+        ...(context.providerId ? { providerId: context.providerId } : {}),
+        ...(context.conversationIdentity ? { conversationIdentity: context.conversationIdentity } : {}),
+        route: context.conversationKey,
+        contentRuntimeId: context.contentRuntimeId,
+        bindingGeneration: 0,
+      } });
     } else if (command === "select-b") {
       const tabId = Number(section.querySelector<HTMLInputElement>("[data-discussion-b-tab]")?.value);
       const route = section.querySelector<HTMLInputElement>("[data-discussion-b-route]")?.value.trim() ?? "";
       const runtimeId = section.querySelector<HTMLInputElement>("[data-discussion-b-runtime]")?.value.trim() ?? "";
+      const selectedRecentOption = recentSelect?.selectedOptions[0];
+      const providerId = (selectedRecentOption?.dataset.providerId as DiscussionProviderId | undefined) ?? discussionProviderForRoute(route) ?? undefined;
+      const conversationIdentity = selectedRecentOption?.dataset.conversationIdentity ?? (isVerifiedDiscussionRoute(route) ? discussionConversationIdentity(route) : undefined);
       const operationId = createDiscussionId("operation");
       if (Number.isSafeInteger(tabId) && tabId >= 0 && runtimeId.length > 0) {
-        void send({ ...common, type: "DISCUSSION_SELECT_B", operationId, binding: { tabId, route, contentRuntimeId: runtimeId, bindingGeneration: 0 } });
+        void send({ ...common, type: "DISCUSSION_SELECT_B", operationId, binding: {
+          tabId,
+          ...(providerId ? { providerId } : {}),
+          ...(conversationIdentity ? { conversationIdentity } : {}),
+          route,
+          contentRuntimeId: runtimeId,
+          bindingGeneration: 0,
+        } });
       } else if (isVerifiedDiscussionRoute(route)) {
-        const selectedRecentOption = recentSelect?.selectedOptions[0];
         const tabHint = selectedRecentOption?.dataset.tabHint;
         const parsedTabHint = tabHint === undefined ? undefined : Number(tabHint);
         void send({
@@ -1336,6 +1365,8 @@ function initializeDiscussionControls(): void {
           type: "DISCUSSION_SELECT_B_ROUTE",
           operationId,
           route,
+          ...(providerId ? { providerId } : {}),
+          ...(conversationIdentity ? { conversationIdentity } : {}),
           ...(selectedRecentOption?.value ? { catalogId: selectedRecentOption.value } : {}),
           ...(typeof parsedTabHint === "number" && Number.isSafeInteger(parsedTabHint) && parsedTabHint >= 0 ? { tabHint: parsedTabHint } : {}),
         });

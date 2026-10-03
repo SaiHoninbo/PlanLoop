@@ -12,6 +12,8 @@ import {
   isDiscussionDestinationBaseline,
   isDiscussionId,
   isDiscussionRouteCandidate,
+  discussionConversationIdentity,
+  discussionProviderForRoute,
   isVerifiedDiscussionRoute,
   operationMatchesState,
 } from "./discussionProtocol.js";
@@ -74,11 +76,7 @@ function pausedFailure(state: DiscussionState, code: string, message: string): D
 }
 
 function isSameConversation(a: DiscussionBinding, b: DiscussionBinding): boolean {
-  const identity = (route: string): string => {
-    const match = /\/c\/([A-Za-z0-9_-]+)\/?$/u.exec(route);
-    return match?.[1] ?? route.replace(/\/+$/u, "");
-  };
-  return identity(a.route) === identity(b.route);
+  return discussionConversationIdentity(a.route) === discussionConversationIdentity(b.route);
 }
 
 function operationIsCurrent(state: DiscussionState, operationId: string): boolean {
@@ -343,10 +341,16 @@ export function transitionDiscussionState(current: DiscussionState, event: Discu
       if (invalid) return invalid;
     }
     if (!isDiscussionId(event.sourceMessageId) || !validHash(event.sourceSignature) || !Number.isSafeInteger(event.responseDeadlineAt) || event.responseDeadlineAt <= Date.now()) return failure(state, "INVALID_SOURCE", "Source or deadline is invalid.");
+    const destinationProvider = destination.providerId ?? (destination.route === "/" ? "chatgpt" : discussionProviderForRoute(destination.route));
+    const destinationIdentity = destination.conversationIdentity
+      ?? (destination.route === "/" ? undefined : discussionConversationIdentity(destination.route));
     if (!isDiscussionDestinationBaseline(event.destinationBaseline)
       || event.destinationBaseline.tabId !== destination.tabId
       || event.destinationBaseline.route !== destination.route
       || event.destinationBaseline.runtimeId !== destination.contentRuntimeId
+      || (event.destinationBaseline.providerId !== undefined && event.destinationBaseline.providerId !== destinationProvider)
+      || (event.destinationBaseline.conversationIdentity !== undefined && event.destinationBaseline.conversationIdentity !== destinationIdentity)
+      || (destinationProvider === "gemini" && (event.destinationBaseline.providerId !== "gemini" || event.destinationBaseline.conversationIdentity !== destinationIdentity))
       || (event.destinationBaseline.destinationSide !== undefined && event.destinationBaseline.destinationSide !== "B")
       || (event.destinationBaseline.route === "/" && (state.promotionRouteTransitions !== 0 || state.round !== 0 || state.relayId !== undefined))) {
       return failure(state, "DESTINATION_MISMATCH", "Destination baseline does not match the frozen B binding.");

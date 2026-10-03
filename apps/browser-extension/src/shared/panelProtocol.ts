@@ -1,5 +1,6 @@
 import type { ConversationNode } from "./navigationTypes.js";
 import type { PinnedAssistantMessage } from "./quickActions.js";
+import type { DiscussionProviderId } from "./discussionProtocol.js";
 import type { PerformanceProfile } from "./performanceProfiles.js";
 import type {
   WorkflowHandoffDraft,
@@ -11,6 +12,8 @@ import type { DiscussionRuntimeMessage } from "./discussionProtocol.js";
 
 export interface PanelContext {
   tabId: number;
+  providerId?: DiscussionProviderId;
+  conversationIdentity?: string;
   conversationKey?: string;
   supportedChatGptPage: boolean;
   syncState?: "loading" | "ready";
@@ -20,6 +23,8 @@ export interface PanelContext {
 
 export interface PanelSnapshot {
   tabId: number;
+  providerId?: DiscussionProviderId;
+  conversationIdentity?: string;
   conversationKey: string;
   supportedChatGptPage: boolean;
   contentRuntimeId: string;

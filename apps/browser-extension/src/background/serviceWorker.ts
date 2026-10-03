@@ -1,7 +1,7 @@
 import { createPinAuthority } from "./pinAuthority.js";
 import { createWorkflowStatusAuthority } from "./workflowStatusAuthority.js";
 import { createPendingNavigationStore, targetPathForConversation } from "./pendingNavigation.js";
-import { actionRoute, createPanelToggleController, createPanelToggleState, isSupportedChatGptUrl, tabSpecificSidePanelOptions } from "./panelBinding.js";
+import { actionRoute, createPanelToggleController, createPanelToggleState, isSupportedChatGptUrl, isSupportedDiscussionProviderUrl, tabSpecificSidePanelOptions } from "./panelBinding.js";
 import type {
   PanelContext,
   PinRequest,
@@ -33,6 +33,11 @@ import {
   isDiscussionId,
   isDiscussionState,
   isVerifiedDiscussionRoute,
+  discussionConversationId,
+  discussionConversationIdentity,
+  discussionProviderForRoute,
+  discussionProviderForUrl,
+  discussionRouteMatchesUrl,
   buildRelayEnvelope,
   normalizeRelayBody,
   sha256Hex,
@@ -298,18 +303,18 @@ function panelConnectionFor(
 async function tabForWindow(windowId: number, preferredTabId?: number): Promise<chrome.tabs.Tab | undefined> {
   if (typeof preferredTabId === "number") {
     const preferred = await chrome.tabs.get(preferredTabId).catch(() => undefined);
-    if (preferred?.windowId === windowId && isSupportedChatGptUrl(preferred.url)) return preferred;
+    if (preferred?.windowId === windowId && isSupportedDiscussionProviderUrl(preferred.url)) return preferred;
     return undefined;
   }
   const mappedTabId = panelTabsByWindow.get(windowId);
   if (typeof mappedTabId === "number") {
     const mapped = await chrome.tabs.get(mappedTabId).catch(() => undefined);
-    if (mapped?.windowId === windowId && isSupportedChatGptUrl(mapped.url)) return mapped;
+    if (mapped?.windowId === windowId && isSupportedDiscussionProviderUrl(mapped.url)) return mapped;
     panelTabsByWindow.delete(windowId);
   }
   const windowTabs = await chrome.tabs.query({ windowId });
-  const supportedTab = windowTabs.find(tab => tab.active && isSupportedChatGptUrl(tab.url))
-    ?? windowTabs.find(tab => isSupportedChatGptUrl(tab.url));
+  const supportedTab = windowTabs.find(tab => tab.active && isSupportedDiscussionProviderUrl(tab.url))
+    ?? windowTabs.find(tab => isSupportedDiscussionProviderUrl(tab.url));
   if (typeof supportedTab?.id === "number") {
     panelTabsByWindow.set(windowId, supportedTab.id);
     return supportedTab;
@@ -344,7 +349,7 @@ const workflowStatusAuthority = createWorkflowStatusAuthority({
 function rememberPanelTab(tab: chrome.tabs.Tab | undefined): void {
   if (typeof tab?.windowId !== "number" || typeof tab.id !== "number") return;
   panelTabsByWindow.set(tab.windowId, tab.id);
-  if (isSupportedChatGptUrl(tab.url)) {
+  if (isSupportedDiscussionProviderUrl(tab.url)) {
     // Pre-enable supported tabs outside the click handler so the eventual
     // user-gesture-bound sidePanel.open call does not race setOptions.
     void setTabPanel(tab.id, true).catch(() => undefined);
@@ -450,13 +455,20 @@ function isDiscussionPanelSender(sender: chrome.runtime.MessageSender): boolean 
 function isDiscussionContentSender(sender: chrome.runtime.MessageSender): sender is chrome.runtime.MessageSender & { tab: chrome.tabs.Tab & { id: number }; frameId: number } {
   return sender.id === chrome.runtime.id
     && typeof sender.tab?.id === "number"
-    && isSupportedChatGptUrl(sender.tab.url)
+    && isSupportedDiscussionProviderUrl(sender.tab.url)
     && (sender.frameId === undefined || sender.frameId === 0);
+}
+
+function senderMatchesDiscussionBinding(sender: chrome.runtime.MessageSender, binding: DiscussionBinding | undefined): boolean {
+  if (!binding || !isDiscussionContentSender(sender)) return false;
+  const url = typeof sender.url === "string" ? sender.url : sender.tab.url;
+  const expectedProvider = binding.providerId ?? "chatgpt";
+  return discussionProviderForUrl(url) === expectedProvider && discussionRouteMatchesUrl(binding.route, url);
 }
 
 function discussionSenderPath(sender: chrome.runtime.MessageSender): string | undefined {
   const url = typeof sender.url === "string" ? sender.url : sender.tab?.url;
-  if (typeof url !== "string" || !isSupportedChatGptUrl(url)) return undefined;
+  if (typeof url !== "string" || !isSupportedDiscussionProviderUrl(url)) return undefined;
   try {
     const pathname = new URL(url).pathname;
     return pathname.length > 1 ? pathname.replace(/\/+$/u, "") : pathname;
@@ -478,13 +490,17 @@ function authorizedDiscussionContentPause(
   if (!state?.a || !state.b || !isDiscussionContentSender(sender)
     || state.activeOperationId === undefined || message.operationId !== state.activeOperationId
     || !["WAITING_RESPONSE", "PROMOTION_REPROBE_PENDING"].includes(state.phase)) return false;
+  const senderUrl = typeof sender.url === "string" ? sender.url : sender.tab.url;
   const senderPath = discussionSenderPath(sender);
-  if (senderPath === undefined) return false;
+  const senderProvider = discussionProviderForUrl(senderUrl);
+  if (senderPath === undefined || senderProvider === null) return false;
   const destinationSide = state.submitCommit?.destinationSide;
   if (destinationSide !== "A" && destinationSide !== "B") return false;
   const binding = destinationSide === "A" ? state.a : state.b;
-  const routeMatches = senderPath === binding.route
-    || (destinationSide === "B" && binding.route === "/" && state.promotionCandidateRoute === senderPath);
+  const bindingProvider = binding.providerId ?? "chatgpt";
+  const routeMatches = senderProvider === bindingProvider && discussionRouteMatchesUrl(binding.route, senderUrl)
+    || (destinationSide === "B" && bindingProvider === "chatgpt" && binding.route === "/"
+      && state.promotionCandidateRoute === senderPath && discussionRouteMatchesUrl(senderPath, senderUrl));
   return sender.tab.id === binding.tabId && routeMatches;
 }
 
@@ -622,8 +638,14 @@ async function reconcileDiscussionSourceAfterWake(): Promise<void> {
       }
       const destinationData = destinationProbe?.probe;
       const destinationBaseline = destinationProbe?.baseline;
+      const freshDestinationBinding = destinationData
+        ? discussionBindingFromProbe(destination!.tabId, destinationData, destination!.bindingGeneration)
+        : undefined;
       if (!isDiscussionResponseFor(destinationProbe, state.sessionId, state.sessionGeneration, operationId, destination!.bindingGeneration)
         || !destinationData || destinationData.route !== destination!.route || destinationData.contentRuntimeId !== destination!.contentRuntimeId
+        || !freshDestinationBinding
+        || freshDestinationBinding.providerId !== (destination!.providerId ?? (destination!.route === "/" ? "chatgpt" : discussionProviderForRoute(destination!.route)))
+        || (destination!.conversationIdentity !== undefined && freshDestinationBinding.conversationIdentity !== destination!.conversationIdentity)
         || !isDiscussionDestinationReady(destinationProbe)
         || typeof destinationBaseline?.lastUserMessageOrdinal !== "number"
         || typeof destinationBaseline.lastAssistantMessageOrdinal !== "number") {
@@ -638,7 +660,11 @@ async function reconcileDiscussionSourceAfterWake(): Promise<void> {
       }
       const preparedState = structuredClone(state) as DiscussionState;
       preparedState.destinationBaseline = {
-        tabId: destination!.tabId, route: destination!.route, runtimeId: destination!.contentRuntimeId,
+        tabId: destination!.tabId,
+        providerId: freshDestinationBinding.providerId,
+        ...(freshDestinationBinding.conversationIdentity ? { conversationIdentity: freshDestinationBinding.conversationIdentity } : {}),
+        route: destination!.route,
+        runtimeId: destination!.contentRuntimeId,
         lastUserMessageOrdinal: destinationBaseline.lastUserMessageOrdinal,
         lastAssistantMessageOrdinal: destinationBaseline.lastAssistantMessageOrdinal,
         destinationSide,
@@ -717,10 +743,10 @@ async function reconcileDiscussionTabLifecycle(tabId: number, nextUrl?: string, 
   // promotion probe.  All other route/document changes fence the session.
   const pathname = nextUrl ? (() => { try { return new URL(nextUrl).pathname; } catch { return null; } })() : null;
   if (!removed && matchesB && state.promotionRouteTransitions === 1 && nextUrl !== undefined
-    && isSupportedChatGptUrl(nextUrl) && pathname === state.b.route) return;
+    && discussionRouteMatchesUrl(state.b.route, nextUrl)) return;
   if (!removed && matchesB && state.phase === "PROMOTION_REPROBE_PENDING"
-    && nextUrl !== undefined && isSupportedChatGptUrl(nextUrl)
-    && pathname !== null && pathname === state.promotionCandidateRoute) return;
+    && nextUrl !== undefined && state.promotionCandidateRoute !== undefined
+    && discussionRouteMatchesUrl(state.promotionCandidateRoute, nextUrl)) return;
   const legalPromotion = state.phase === "WAITING_RESPONSE" && matchesB && state.b.route === "/" && pathname !== null
     && nextUrl !== undefined && isSupportedChatGptUrl(nextUrl)
     && isVerifiedDiscussionRoute(pathname) && state.relayId !== undefined && (state.promotionRouteTransitions ?? 0) === 0
@@ -745,8 +771,8 @@ function fenceDiscussionForTabLifecycle(tabId: number, nextUrl?: string): void {
   if (state.a.tabId !== tabId && state.b.tabId !== tabId) return;
   const pathname = nextUrl ? (() => { try { return new URL(nextUrl).pathname; } catch { return null; } })() : null;
   if (state.phase === "PROMOTION_REPROBE_PENDING" && state.b.tabId === tabId
-    && nextUrl !== undefined && isSupportedChatGptUrl(nextUrl)
-    && pathname !== null && pathname === state.promotionCandidateRoute) return;
+    && nextUrl !== undefined && state.promotionCandidateRoute !== undefined
+    && discussionRouteMatchesUrl(state.promotionCandidateRoute, nextUrl)) return;
   const legalPromotion = state.phase === "WAITING_RESPONSE"
     && state.b.tabId === tabId && state.b.route === "/"
     && nextUrl !== undefined && isSupportedChatGptUrl(nextUrl)
@@ -813,7 +839,7 @@ type DiscussionProbeResponse = {
   sessionGeneration?: unknown;
   operationId?: unknown;
   bindingGeneration?: unknown;
-  probe?: { route?: unknown; contentRuntimeId?: unknown; verifiedRoute?: unknown; displayGeometry?: unknown; destinationReadiness?: unknown };
+  probe?: { providerId?: unknown; conversationIdentity?: unknown; route?: unknown; contentRuntimeId?: unknown; verifiedRoute?: unknown; displayGeometry?: unknown; destinationReadiness?: unknown };
   assistant?: { messageId?: unknown; ordinal?: unknown; signature?: unknown; text?: unknown; streaming?: unknown; tooLarge?: unknown; unsupportedContent?: unknown } | null;
   baseline?: { lastUserMessageOrdinal?: unknown; lastAssistantMessageOrdinal?: unknown };
   receipt?: { messageId?: unknown; ordinal?: unknown; markerPresent?: unknown; payloadSignatureCompatible?: unknown } | null;
@@ -831,17 +857,25 @@ function isDiscussionResponseFor(response: unknown, sessionId: string, sessionGe
   if (expectedBindingGeneration !== undefined && candidate.bindingGeneration !== expectedBindingGeneration) return false;
   if (candidate.probe !== undefined) {
     if (!candidate.probe || typeof candidate.probe !== "object" || Array.isArray(candidate.probe)
-      || Object.keys(candidate.probe as object).some(key => !["tabId", "route", "verifiedRoute", "contentRuntimeId", "displayGeometry", "destinationReadiness"].includes(key))) return false;
+      || Object.keys(candidate.probe as object).some(key => !["tabId", "providerId", "conversationIdentity", "route", "verifiedRoute", "contentRuntimeId", "displayGeometry", "destinationReadiness"].includes(key))) return false;
     const probe = candidate.probe as Record<string, unknown>;
     if (probe.tabId !== undefined && (typeof probe.tabId !== "number" || !Number.isSafeInteger(probe.tabId) || probe.tabId < 0)) return false;
-    if (probe.route !== undefined && typeof probe.route !== "string") return false;
+    if (probe.route !== undefined && (typeof probe.route !== "string" || (probe.route !== "/" && !isVerifiedDiscussionRoute(probe.route)))) return false;
+    if (probe.providerId !== undefined && probe.providerId !== "chatgpt" && probe.providerId !== "gemini") return false;
+    if (probe.conversationIdentity !== undefined && (typeof probe.conversationIdentity !== "string" || !isDiscussionId(probe.conversationIdentity))) return false;
     if (probe.verifiedRoute !== undefined
       && probe.verifiedRoute !== null
       && (typeof probe.verifiedRoute !== "string" || !/^[A-Za-z0-9_-]+$/u.test(probe.verifiedRoute))) return false;
     if (typeof probe.route === "string" && probe.verifiedRoute !== undefined) {
-      const routeMatch = /^(?:\/g\/[A-Za-z0-9_-]+)?\/c\/([A-Za-z0-9_-]+)\/?$/u.exec(probe.route);
-      const expectedVerifiedRoute = routeMatch?.[1] ?? null;
+      const expectedVerifiedRoute = discussionConversationId(probe.route);
       if (probe.verifiedRoute !== expectedVerifiedRoute) return false;
+    }
+    if (typeof probe.route === "string" && isVerifiedDiscussionRoute(probe.route)) {
+      const expectedProvider = discussionProviderForRoute(probe.route);
+      const expectedIdentity = discussionConversationIdentity(probe.route);
+      if (probe.providerId !== undefined && probe.providerId !== expectedProvider) return false;
+      if (expectedProvider === "gemini" && (probe.providerId !== "gemini" || probe.conversationIdentity !== expectedIdentity)) return false;
+      if (probe.conversationIdentity !== undefined && probe.conversationIdentity !== expectedIdentity) return false;
     }
     if (probe.contentRuntimeId !== undefined && typeof probe.contentRuntimeId !== "string") return false;
     if (probe.displayGeometry !== undefined) {
@@ -896,12 +930,18 @@ function isDiscussionRelaySubmitResponse(response: unknown, sessionId: string, s
     && value.relayId === relayId && typeof value.accepted === "boolean";
 }
 
-function isDiscussionAssistantProbeResponse(response: unknown, sessionId: string, sessionGeneration: number, operationId: string, relayId: string, expectedBindingGeneration?: number, expectedRoute?: string, expectedRuntimeId?: string): response is { sessionId: string; sessionGeneration: number; operationId: string; relayId: string; route: string; contentRuntimeId: string; bindingGeneration: number; messageId: string; ordinal: number; streaming: boolean; quietWindowMs: number; interveningUserMessage: boolean; tooLarge?: boolean; unsupportedContent?: boolean } {
+function isDiscussionAssistantProbeResponse(response: unknown, sessionId: string, sessionGeneration: number, operationId: string, relayId: string, expectedBindingGeneration?: number, expectedRoute?: string, expectedRuntimeId?: string): response is { sessionId: string; sessionGeneration: number; operationId: string; relayId: string; providerId?: "chatgpt" | "gemini"; conversationIdentity?: string; route: string; contentRuntimeId: string; bindingGeneration: number; messageId: string; ordinal: number; streaming: boolean; quietWindowMs: number; interveningUserMessage: boolean; tooLarge?: boolean; unsupportedContent?: boolean } {
   if (!response || typeof response !== "object") return false;
   const value = response as Record<string, unknown>;
-  if (Object.keys(value).some(key => !["sessionId", "sessionGeneration", "operationId", "relayId", "route", "contentRuntimeId", "bindingGeneration", "messageId", "ordinal", "streaming", "quietWindowMs", "interveningUserMessage", "tooLarge", "unsupportedContent"].includes(key))) return false;
+  if (Object.keys(value).some(key => !["sessionId", "sessionGeneration", "operationId", "relayId", "providerId", "conversationIdentity", "route", "contentRuntimeId", "bindingGeneration", "messageId", "ordinal", "streaming", "quietWindowMs", "interveningUserMessage", "tooLarge", "unsupportedContent"].includes(key))) return false;
+  const expectedProvider = expectedRoute === undefined ? undefined : expectedRoute === "/" ? "chatgpt" : discussionProviderForRoute(expectedRoute);
+  const expectedIdentity = expectedRoute === undefined || expectedRoute === "/" ? undefined : discussionConversationIdentity(expectedRoute);
   return value.sessionId === sessionId && value.sessionGeneration === sessionGeneration && value.operationId === operationId
     && value.relayId === relayId && typeof value.route === "string" && (isVerifiedDiscussionRoute(value.route) || value.route === "/")
+    && (value.providerId === undefined || value.providerId === "chatgpt" || value.providerId === "gemini")
+    && (expectedProvider === undefined || value.providerId === expectedProvider || (expectedProvider === "chatgpt" && value.providerId === undefined))
+    && (value.conversationIdentity === undefined || (typeof value.conversationIdentity === "string" && isDiscussionId(value.conversationIdentity)))
+    && (expectedIdentity === undefined || value.conversationIdentity === expectedIdentity || (expectedProvider === "chatgpt" && value.conversationIdentity === undefined))
     && typeof value.contentRuntimeId === "string" && isDiscussionId(value.contentRuntimeId)
     && typeof value.bindingGeneration === "number" && Number.isSafeInteger(value.bindingGeneration) && value.bindingGeneration >= 0
     && (expectedBindingGeneration === undefined || value.bindingGeneration === expectedBindingGeneration)
@@ -929,6 +969,44 @@ function isDiscussionDestinationReady(probe: DiscussionProbeResponse | undefined
 
 function discussionSideBinding(side: "A" | "B"): DiscussionState["a"] {
   return side === "A" ? discussionState?.a : discussionState?.b;
+}
+
+function discussionBindingFromProbe(
+  tabId: number,
+  probe: NonNullable<DiscussionProbeResponse["probe"]>,
+  bindingGeneration: number,
+): DiscussionBinding | undefined {
+  if (typeof probe.route !== "string" || typeof probe.contentRuntimeId !== "string") return undefined;
+  const routeProvider = probe.route === "/" ? "chatgpt" : discussionProviderForRoute(probe.route);
+  if (!routeProvider || (probe.providerId !== undefined && probe.providerId !== routeProvider)) return undefined;
+  const identity = probe.route === "/" ? undefined : discussionConversationIdentity(probe.route);
+  if (identity && probe.conversationIdentity !== undefined && probe.conversationIdentity !== identity) return undefined;
+  if (routeProvider === "gemini" && probe.conversationIdentity !== identity) return undefined;
+  return {
+    tabId,
+    providerId: routeProvider,
+    ...(identity ? { conversationIdentity: identity } : {}),
+    route: probe.route,
+    contentRuntimeId: probe.contentRuntimeId,
+    bindingGeneration,
+  };
+}
+
+async function canonicalDiscussionBindingForTab(binding: DiscussionBinding): Promise<DiscussionBinding | undefined> {
+  const tab = await chrome.tabs.get(binding.tabId).catch(() => undefined);
+  const actualProvider = discussionProviderForUrl(tab?.url);
+  const routeProvider = binding.route === "/" ? "chatgpt" : discussionProviderForRoute(binding.route);
+  if (!tab?.url || !actualProvider || !routeProvider || actualProvider !== routeProvider
+    || (binding.providerId !== undefined && binding.providerId !== actualProvider)
+    || !discussionRouteMatchesUrl(binding.route, tab.url)) return undefined;
+  const identity = binding.route === "/" ? undefined : discussionConversationIdentity(binding.route);
+  if ((binding.conversationIdentity !== undefined && binding.conversationIdentity !== identity)
+    || (actualProvider === "gemini" && !identity)) return undefined;
+  return {
+    ...binding,
+    providerId: actualProvider,
+    ...(identity ? { conversationIdentity: identity } : {}),
+  };
 }
 
 function discussionDestinationSide(): "A" | "B" {
@@ -1335,10 +1413,23 @@ async function startNextDiscussionRelay(operationId: string): Promise<Extract<Di
     || destinationProbeData.route !== destinationBinding.route || destinationProbeData.contentRuntimeId !== destinationBinding.contentRuntimeId) {
     return commitDiscussionEvent({ type: "PAUSE", reason: "PAUSED_REBIND_REQUIRED", operationId });
   }
+  const freshSourceBinding = discussionBindingFromProbe(sourceBinding.tabId, sourceProbeData, sourceBinding.bindingGeneration);
+  const freshDestinationBinding = discussionBindingFromProbe(destinationBinding.tabId, destinationProbeData, destinationBinding.bindingGeneration);
+  if (!freshSourceBinding || !freshDestinationBinding
+    || freshSourceBinding.providerId !== (sourceBinding.providerId ?? (sourceBinding.route === "/" ? "chatgpt" : discussionProviderForRoute(sourceBinding.route)))
+    || (sourceBinding.conversationIdentity !== undefined && freshSourceBinding.conversationIdentity !== sourceBinding.conversationIdentity)
+    || freshDestinationBinding.providerId !== (destinationBinding.providerId ?? (destinationBinding.route === "/" ? "chatgpt" : discussionProviderForRoute(destinationBinding.route)))
+    || (destinationBinding.conversationIdentity !== undefined && freshDestinationBinding.conversationIdentity !== destinationBinding.conversationIdentity)) {
+    return commitDiscussionEvent({ type: "PAUSE", reason: "PAUSED_REBIND_REQUIRED", operationId });
+  }
   if (!isCurrent()) return discussionOperationFailure("PAUSED_SESSION_CANCELLED", "discussion operation 已被取消。");
   const preparedState = structuredClone(discussionState) as DiscussionState;
   preparedState.destinationBaseline = {
-    tabId: destinationBinding.tabId, route: destinationProbeData.route, runtimeId: destinationProbeData.contentRuntimeId,
+    tabId: destinationBinding.tabId,
+    providerId: freshDestinationBinding.providerId,
+    ...(freshDestinationBinding.conversationIdentity ? { conversationIdentity: freshDestinationBinding.conversationIdentity } : {}),
+    route: destinationProbeData.route,
+    runtimeId: destinationProbeData.contentRuntimeId,
     lastUserMessageOrdinal: destinationBaseline.lastUserMessageOrdinal, lastAssistantMessageOrdinal: destinationBaseline.lastAssistantMessageOrdinal,
     destinationSide,
   };
@@ -1416,6 +1507,7 @@ async function reconcileDiscussionPromotion(relayId: string, userOrdinal: number
       && candidateProbe.receipt.markerPresent === true);
     if (isDiscussionResponseFor(candidateProbe, state.sessionId, state.sessionGeneration, promotionOperationId, state.b.bindingGeneration)
       && candidate && typeof candidate.route === "string" && typeof candidate.contentRuntimeId === "string"
+      && candidate.providerId === "chatgpt"
       && isVerifiedDiscussionRoute(candidate.route) && candidate.route === state.promotionCandidateRoute && exactReceipt) {
       promotionProbe = candidateProbe;
       break;
@@ -1435,23 +1527,29 @@ async function reconcileDiscussionPromotion(relayId: string, userOrdinal: number
     && promotionProbe.receipt.markerPresent === true);
   if (!isDiscussionResponseFor(promotionProbe, state.sessionId, state.sessionGeneration, promotionOperationId, state.b.bindingGeneration)
     || !candidate || typeof candidate.route !== "string" || typeof candidate.contentRuntimeId !== "string"
+    || candidate.providerId !== "chatgpt"
     || !isVerifiedDiscussionRoute(candidate.route) || candidate.route !== state.promotionCandidateRoute || !exactReceipt) {
     return (await commitDiscussionEvent({ type: "PAUSE", reason: "PAUSED_USER_RECEIPT_UNPROVEN", operationId: promotionOperationId }));
   }
   if (!isCurrent()) return discussionOperationFailure("PAUSED_SESSION_CANCELLED", "discussion operation 已被取消。");
   const candidateBaseline = promotionProbe.baseline;
+  const promotedBinding = discussionBindingFromProbe(state.b.tabId, candidate, state.b.bindingGeneration);
+  if (!promotedBinding || promotedBinding.providerId !== "chatgpt") {
+    return commitDiscussionEvent({ type: "PAUSE", reason: "PAUSED_USER_RECEIPT_UNPROVEN", operationId: promotionOperationId });
+  }
   const promotedBaseline = candidateBaseline
     && typeof candidateBaseline.lastUserMessageOrdinal === "number"
     && typeof candidateBaseline.lastAssistantMessageOrdinal === "number"
     ? {
-      tabId: state.b.tabId, route: candidate.route, runtimeId: candidate.contentRuntimeId, destinationSide: "B" as const,
+      tabId: state.b.tabId, providerId: promotedBinding.providerId, conversationIdentity: promotedBinding.conversationIdentity,
+      route: candidate.route, runtimeId: candidate.contentRuntimeId, destinationSide: "B" as const,
       lastUserMessageOrdinal: candidateBaseline.lastUserMessageOrdinal,
       lastAssistantMessageOrdinal: candidateBaseline.lastAssistantMessageOrdinal,
     }
     : undefined;
   let result = await commitDiscussionEvent({
     type: "PROMOTION_REPROBE_COMPLETED", operationId: promotionOperationId, relayId,
-    binding: { tabId: state.b.tabId, route: candidate.route, contentRuntimeId: candidate.contentRuntimeId, bindingGeneration: state.b.bindingGeneration },
+    binding: promotedBinding,
     exactReceipt: true, destinationBaseline: promotedBaseline,
   });
   if (!result.ok) return result;
@@ -1515,10 +1613,19 @@ async function resumeDiscussionBindings(operationId: string): Promise<Extract<Di
     || typeof bData.route !== "string" || typeof bData.contentRuntimeId !== "string") {
     return commitDiscussionEvent({ type: "PAUSE", reason: "PAUSED_REBIND_REQUIRED", operationId });
   }
-  const aChanged = aData.route !== state.a.route || aData.contentRuntimeId !== state.a.contentRuntimeId;
-  const bChanged = bData.route !== state.b.route || bData.contentRuntimeId !== state.b.contentRuntimeId;
-  const aBinding = { tabId: state.a.tabId, route: aData.route, contentRuntimeId: aData.contentRuntimeId, bindingGeneration: state.a.bindingGeneration + (aChanged ? 1 : 0) };
-  const bBinding = { tabId: state.b.tabId, route: bData.route, contentRuntimeId: bData.contentRuntimeId, bindingGeneration: state.b.bindingGeneration + (bChanged ? 1 : 0) };
+  const aProbeBinding = discussionBindingFromProbe(state.a.tabId, aData, state.a.bindingGeneration);
+  const bProbeBinding = discussionBindingFromProbe(state.b.tabId, bData, state.b.bindingGeneration);
+  if (!aProbeBinding || !bProbeBinding
+    || aProbeBinding.providerId !== (state.a.providerId ?? "chatgpt")
+    || bProbeBinding.providerId !== (state.b.providerId ?? "chatgpt")) {
+    return commitDiscussionEvent({ type: "PAUSE", reason: "PAUSED_REBIND_REQUIRED", operationId });
+  }
+  const aChanged = aProbeBinding.route !== state.a.route || aProbeBinding.contentRuntimeId !== state.a.contentRuntimeId
+    || aProbeBinding.conversationIdentity !== state.a.conversationIdentity;
+  const bChanged = bProbeBinding.route !== state.b.route || bProbeBinding.contentRuntimeId !== state.b.contentRuntimeId
+    || bProbeBinding.conversationIdentity !== state.b.conversationIdentity;
+  const aBinding = { ...aProbeBinding, bindingGeneration: state.a.bindingGeneration + (aChanged ? 1 : 0) };
+  const bBinding = { ...bProbeBinding, bindingGeneration: state.b.bindingGeneration + (bChanged ? 1 : 0) };
   const aDone = await commitDiscussionEvent({ type: "REPROBE_COMPLETED", operationId, binding: aBinding });
   if (!aDone.ok) return commitDiscussionEvent({ type: "PAUSE", reason: "PAUSED_REBIND_REQUIRED", operationId });
   if (!isResumeSessionCurrent()) return discussionOperationFailure("PAUSED_SESSION_CANCELLED", "discussion operation 已被取消。");
@@ -1576,7 +1683,8 @@ async function resumeDiscussionBindings(operationId: string): Promise<Extract<Di
     type: "START", operationId, sourceMessageId: sourceAssistant.messageId,
     sourceSignature: sourceAssistant.signature as string,
     destinationBaseline: {
-      tabId: destinationBinding.tabId, route: destinationBinding.route, runtimeId: destinationBinding.contentRuntimeId,
+      tabId: destinationBinding.tabId, providerId: destinationBinding.providerId, conversationIdentity: destinationBinding.conversationIdentity,
+      route: destinationBinding.route, runtimeId: destinationBinding.contentRuntimeId,
       lastUserMessageOrdinal: baseline.lastUserMessageOrdinal, lastAssistantMessageOrdinal: baseline.lastAssistantMessageOrdinal,
       destinationSide,
     },
@@ -1693,10 +1801,15 @@ async function handleDiscussionMessage(message: DiscussionRuntimeMessage, sender
   const operationId = "operationId" in message && typeof message.operationId === "string" ? message.operationId : undefined;
   let result: Extract<DiscussionRuntimeResponse, { type: "DISCUSSION_OPERATION_RESULT" }>;
   if (message.type === "DISCUSSION_SELECT_A" || message.type === "DISCUSSION_SELECT_B") {
-    result = await commitDiscussionEvent({ type: message.type === "DISCUSSION_SELECT_A" ? "SELECT_A" : "SELECT_B", binding: message.binding, operationId: message.operationId });
+    const binding = await canonicalDiscussionBindingForTab(message.binding);
+    result = binding
+      ? await commitDiscussionEvent({ type: message.type === "DISCUSSION_SELECT_A" ? "SELECT_A" : "SELECT_B", binding, operationId: message.operationId })
+      : { type: "DISCUSSION_OPERATION_RESULT", ok: false, code: "BINDING_PROVIDER_MISMATCH", message: "conversation route 與目前 tab provider 不一致，已拒絕綁定。" };
   } else if (message.type === "DISCUSSION_SELECT_B_ROUTE") {
     result = await commitDiscussionEvent({ type: "SELECT_B_ROUTE", candidate: {
       route: message.route,
+      ...(message.providerId === undefined ? {} : { providerId: message.providerId }),
+      ...(message.conversationIdentity === undefined ? {} : { conversationIdentity: message.conversationIdentity }),
       ...(message.catalogId === undefined ? {} : { catalogId: message.catalogId }),
       ...(message.tabHint === undefined ? {} : { tabHint: message.tabHint }),
     }, operationId: message.operationId });
@@ -1723,6 +1836,8 @@ async function handleDiscussionMessage(message: DiscussionRuntimeMessage, sender
       const bProbeData = bProbe?.probe;
       const source = aProbe?.assistant;
       const bBaseline = bProbe?.baseline;
+      const freshABinding = aProbeData ? discussionBindingFromProbe(discussionState.a.tabId, aProbeData, discussionState.a.bindingGeneration) : undefined;
+      const freshBBinding = bProbeData ? discussionBindingFromProbe(discussionState.b.tabId, bProbeData, discussionState.b.bindingGeneration) : undefined;
       if (source?.tooLarge === true) {
         result = await commitDiscussionEvent({ type: "PAUSE", reason: "PAUSED_RESPONSE_TOO_LARGE" });
       } else if (source?.unsupportedContent === true) {
@@ -1733,20 +1848,25 @@ async function handleDiscussionMessage(message: DiscussionRuntimeMessage, sender
         || !source || typeof source.messageId !== "string" || !isDiscussionId(source.messageId) || !isDiscussionHash(source.signature) || source.streaming !== false || typeof source.text !== "string"
         || typeof bBaseline?.lastUserMessageOrdinal !== "number" || typeof bBaseline.lastAssistantMessageOrdinal !== "number") {
         result = { type: "DISCUSSION_OPERATION_RESULT", ok: false, code: "REPROBE_FAILED", message: "A/B content probe 或 source assistant 不完整。" };
-      } else if (aProbeData.route !== discussionState.a.route || aProbeData.contentRuntimeId !== discussionState.a.contentRuntimeId
-        || bProbeData.route !== discussionState.b.route || bProbeData.contentRuntimeId !== discussionState.b.contentRuntimeId) {
+      } else if (!freshABinding || !freshBBinding
+        || freshABinding.providerId !== (discussionState.a.providerId ?? "chatgpt")
+        || freshBBinding.providerId !== (discussionState.b.providerId ?? "chatgpt")
+        || aProbeData.route !== discussionState.a.route || aProbeData.contentRuntimeId !== discussionState.a.contentRuntimeId
+        || bProbeData.route !== discussionState.b.route || bProbeData.contentRuntimeId !== discussionState.b.contentRuntimeId
+        || freshABinding.conversationIdentity !== discussionState.a.conversationIdentity
+        || freshBBinding.conversationIdentity !== discussionState.b.conversationIdentity) {
         result = { type: "DISCUSSION_OPERATION_RESULT", ok: false, code: "PAUSED_REBIND_REQUIRED", message: "START 前 A/B runtime 或 route 已變更，必須重新 freeze。" };
       } else {
           const frozen = await commitDiscussionEvent({
-          type: "FINAL_FREEZE", operationId, a: { tabId: discussionState.a.tabId, route: aProbeData.route, contentRuntimeId: aProbeData.contentRuntimeId, bindingGeneration: discussionState.a.bindingGeneration },
-          b: { tabId: discussionState.b.tabId, route: bProbeData.route, contentRuntimeId: bProbeData.contentRuntimeId, bindingGeneration: discussionState.b.bindingGeneration },
+          type: "FINAL_FREEZE", operationId, a: freshABinding,
+          b: freshBBinding,
         });
         if (!frozen.ok) result = frozen;
         else {
           if (operationEpoch !== discussionCancellationEpoch) result = { type: "DISCUSSION_OPERATION_RESULT", ok: false, code: "PAUSED_SESSION_CANCELLED", message: "discussion operation 已被取消。" };
           else result = await commitDiscussionEvent({
             type: "START", operationId, sourceMessageId: source.messageId, sourceSignature: source.signature,
-            destinationBaseline: { tabId: discussionState.b.tabId, route: bProbeData.route, runtimeId: bProbeData.contentRuntimeId, lastUserMessageOrdinal: bBaseline.lastUserMessageOrdinal, lastAssistantMessageOrdinal: bBaseline.lastAssistantMessageOrdinal, destinationSide: "B" },
+            destinationBaseline: { tabId: discussionState.b.tabId, providerId: freshBBinding.providerId, conversationIdentity: freshBBinding.conversationIdentity, route: bProbeData.route, runtimeId: bProbeData.contentRuntimeId, lastUserMessageOrdinal: bBaseline.lastUserMessageOrdinal, lastAssistantMessageOrdinal: bBaseline.lastAssistantMessageOrdinal, destinationSide: "B" },
             responseDeadlineAt: Date.now() + 5 * 60 * 1000,
           });
           if (result.ok) {
@@ -1852,17 +1972,17 @@ async function handleDiscussionMessage(message: DiscussionRuntimeMessage, sender
                     routeResolutionResult = await pauseDiscussionOperation(operationIdForLayout, "PAUSED_SESSION_CANCELLED", "layout operation 已被取消。");
                   } else {
                     const existingProbeData = existingProbe?.probe;
+                    const existingBinding = existingProbeData
+                      ? discussionBindingFromProbe(resolution.tabId, existingProbeData, 0)
+                      : undefined;
                     if (!isDiscussionResponseFor(existingProbe, discussionState.sessionId, discussionState.sessionGeneration, operationIdForLayout, 0)
                       || !existingProbeData || existingProbeData.route !== bRouteCandidate.route
-                      || typeof existingProbeData.contentRuntimeId !== "string") {
+                      || !existingBinding
+                      || existingBinding.providerId !== (bRouteCandidate.providerId ?? discussionProviderForRoute(bRouteCandidate.route))
+                      || existingBinding.conversationIdentity !== (bRouteCandidate.conversationIdentity ?? discussionConversationIdentity(bRouteCandidate.route))) {
                       routeResolutionResult = await pauseDiscussionOperation(operationIdForLayout, "LAYOUT_MANUAL_ASSIST_REQUIRED", "已開啟的 B tab content handshake 失敗。");
                     } else {
-                      resolvedRouteBinding = {
-                        tabId: resolution.tabId,
-                        route: existingProbeData.route,
-                        contentRuntimeId: existingProbeData.contentRuntimeId,
-                        bindingGeneration: 0,
-                      };
+                      resolvedRouteBinding = existingBinding;
                       resolvedRouteWindowId = resolution.windowId;
                     }
                   }
@@ -1905,8 +2025,13 @@ async function handleDiscussionMessage(message: DiscussionRuntimeMessage, sender
                   operationId: operationIdForLayout, bindingGeneration: 0,
                 }, Date.now() + 10_000);
                 const createdBData = createdBProbe?.probe;
+                const createdBinding = createdBData
+                  ? discussionBindingFromProbe(layout.snapshot.createdBTabId, createdBData, 0)
+                  : undefined;
                 if (!isDiscussionResponseFor(createdBProbe, discussionState.sessionId, discussionState.sessionGeneration, operationIdForLayout, 0)
-                  || !createdBData || createdBData.route !== bRouteCandidate.route || typeof createdBData.contentRuntimeId !== "string") {
+                  || !createdBData || createdBData.route !== bRouteCandidate.route || !createdBinding
+                  || createdBinding.providerId !== (bRouteCandidate.providerId ?? discussionProviderForRoute(bRouteCandidate.route))
+                  || createdBinding.conversationIdentity !== (bRouteCandidate.conversationIdentity ?? discussionConversationIdentity(bRouteCandidate.route))) {
                   await restoreDiscussionLayout({
                     windows: {
                       get: async id => chrome.windows.get(id, { populate: true }) as Promise<import("./discussionWindowLayout.js").DiscussionWindowRecord>,
@@ -1920,9 +2045,7 @@ async function handleDiscussionMessage(message: DiscussionRuntimeMessage, sender
                 } else if (operationEpoch !== discussionCancellationEpoch) {
                   reassigned = await pauseDiscussionOperation(operationIdForLayout, "PAUSED_SESSION_CANCELLED", "layout operation 已被取消。");
                 } else {
-                  reassigned = await commitDiscussionEvent({ type: "ASSIGN_B_BINDING", operationId: operationIdForLayout, binding: {
-                    tabId: layout.snapshot.createdBTabId, route: createdBData.route, contentRuntimeId: createdBData.contentRuntimeId, bindingGeneration: 0,
-                  } });
+                  reassigned = await commitDiscussionEvent({ type: "ASSIGN_B_BINDING", operationId: operationIdForLayout, binding: createdBinding });
                 }
               } else {
                 reassigned = await pauseDiscussionOperation(operationIdForLayout, "LAYOUT_MANUAL_ASSIST_REQUIRED", "新建 B window 的 tab identity 無法確認。");
@@ -1955,12 +2078,20 @@ async function handleDiscussionMessage(message: DiscussionRuntimeMessage, sender
                     || typeof aReprobe.probe?.route !== "string" || typeof aReprobe.probe.contentRuntimeId !== "string"
                     || typeof bReprobe.probe?.route !== "string" || typeof bReprobe.probe.contentRuntimeId !== "string") result = await pauseDiscussionOperation(reprobeOperationId, "REPROBE_FAILED", "A/B fresh content reprobe 失敗。");
                   else {
-                    const aChanged = aReprobe.probe.route !== layoutState.a.route || aReprobe.probe.contentRuntimeId !== layoutState.a.contentRuntimeId;
-                    const bChanged = bReprobe.probe.route !== layoutState.b.route || bReprobe.probe.contentRuntimeId !== layoutState.b.contentRuntimeId;
-                    const aBinding = { tabId: layoutState.a.tabId, route: aReprobe.probe.route, contentRuntimeId: aReprobe.probe.contentRuntimeId, bindingGeneration: layoutState.a.bindingGeneration + (aChanged ? 1 : 0) };
-                    const bBinding = { tabId: layoutState.b.tabId, route: bReprobe.probe.route, contentRuntimeId: bReprobe.probe.contentRuntimeId, bindingGeneration: layoutState.b.bindingGeneration + (bChanged ? 1 : 0) };
+                    const aFreshBinding = discussionBindingFromProbe(layoutState.a.tabId, aReprobe.probe, layoutState.a.bindingGeneration);
+                    const bFreshBinding = discussionBindingFromProbe(layoutState.b.tabId, bReprobe.probe, layoutState.b.bindingGeneration);
+                    const aChanged = !aFreshBinding || aFreshBinding.route !== layoutState.a.route || aFreshBinding.contentRuntimeId !== layoutState.a.contentRuntimeId || aFreshBinding.conversationIdentity !== layoutState.a.conversationIdentity;
+                    const bChanged = !bFreshBinding || bFreshBinding.route !== layoutState.b.route || bFreshBinding.contentRuntimeId !== layoutState.b.contentRuntimeId || bFreshBinding.conversationIdentity !== layoutState.b.conversationIdentity;
+                    const aBinding = aFreshBinding && aFreshBinding.providerId === (layoutState.a.providerId ?? "chatgpt")
+                      ? { ...aFreshBinding, bindingGeneration: layoutState.a.bindingGeneration + (aChanged ? 1 : 0) }
+                      : undefined;
+                    const bBinding = bFreshBinding && bFreshBinding.providerId === (layoutState.b.providerId ?? "chatgpt")
+                      ? { ...bFreshBinding, bindingGeneration: layoutState.b.bindingGeneration + (bChanged ? 1 : 0) }
+                      : undefined;
                     if (operationEpoch !== discussionCancellationEpoch) {
                       result = await pauseDiscussionOperation(reprobeOperationId, "PAUSED_SESSION_CANCELLED", "layout operation 已被取消。");
+                    } else if (!aBinding || !bBinding) {
+                      result = await pauseDiscussionOperation(reprobeOperationId, "PAUSED_REBIND_REQUIRED", "A/B provider identity changed during layout.");
                     } else {
                       const aDone = await commitDiscussionEvent({ type: "REPROBE_COMPLETED", operationId: reprobeOperationId, binding: aBinding });
                       if (!aDone.ok) result = await pauseDiscussionOperation(reprobeOperationId, aDone.code, aDone.message);
@@ -2073,9 +2204,13 @@ async function handleDiscussionMessage(message: DiscussionRuntimeMessage, sender
     const boundRouteMatches = !provisionalPromotion
       && message.route === expectedDestinationBinding?.route
       && message.contentRuntimeId === expectedDestinationBinding?.contentRuntimeId;
+    const promotionSenderMatches = provisionalPromotion && isDiscussionContentSender(sender)
+      && discussionProviderForUrl(sender.tab.url) === "chatgpt"
+      && discussionRouteMatchesUrl(message.route, sender.tab.url);
+    const boundSenderMatches = !provisionalPromotion && senderMatchesDiscussionBinding(sender, expectedDestinationBinding);
     result = !isDiscussionContentSender(sender) || sender.tab.id !== expectedDestinationBinding?.tabId
       || message.destinationSide !== expectedDestinationSide
-      || (!promotionRouteMatches && !boundRouteMatches)
+      || (!(promotionRouteMatches && promotionSenderMatches) && !(boundRouteMatches && boundSenderMatches))
       ? { type: "DISCUSSION_OPERATION_RESULT", ok: false, code: "DESTINATION_MISMATCH", message: "user receipt 來源不符合目前 destination。" }
       : await commitDiscussionEvent({ type: "USER_RECEIPT", operationId: message.operationId, relayId: message.relayId, destinationSide: message.destinationSide, route: message.route, contentRuntimeId: message.contentRuntimeId, bindingGeneration: message.bindingGeneration, messageId: message.messageId, ordinal: message.ordinal, markerPresent: message.markerPresent, payloadSignatureCompatible: message.payloadSignatureCompatible });
     if (result.ok && discussionState?.b?.route === "/" && (discussionState.promotionRouteTransitions ?? 0) === 0) {
@@ -2093,6 +2228,7 @@ async function handleDiscussionMessage(message: DiscussionRuntimeMessage, sender
       || message.destinationSide !== expectedAssistantSide
       || message.route !== expectedAssistantBinding?.route
       || message.contentRuntimeId !== expectedAssistantBinding?.contentRuntimeId
+      || !senderMatchesDiscussionBinding(sender, expectedAssistantBinding)
       ? { type: "DISCUSSION_OPERATION_RESULT", ok: false, code: "DESTINATION_MISMATCH", message: "assistant receipt 來源不符合目前 destination。" }
       : await commitDiscussionEvent({ type: "ASSISTANT_RECEIPT", operationId: message.operationId, relayId: message.relayId, destinationSide: message.destinationSide, route: message.route, contentRuntimeId: message.contentRuntimeId, bindingGeneration: message.bindingGeneration, messageId: message.messageId, ordinal: message.ordinal, streaming: message.streaming, quietWindowMs: message.quietWindowMs, interveningUserMessage: message.interveningUserMessage });
     if (result.ok && result.state.phase === "RUNNING") result = await startNextDiscussionRelay(createDiscussionId("operation"));
@@ -2210,10 +2346,18 @@ async function activeTab(
 
 function contextFor(tab: chrome.tabs.Tab | undefined): PanelContext | undefined {
   if (!tab || typeof tab.id !== "number") return undefined;
-  const supportedChatGptPage = isSupportedChatGptUrl(tab.url);
-  const snapshot = snapshots.get(tab.id);
+  const providerId = discussionProviderForUrl(tab.url) ?? undefined;
+  const rawSnapshot = snapshots.get(tab.id);
+  const snapshotProviderId = rawSnapshot?.providerId ?? "chatgpt";
+  const snapshot = rawSnapshot && snapshotProviderId === providerId
+    && discussionRouteMatchesUrl(rawSnapshot.conversationKey, tab.url)
+    ? rawSnapshot
+    : undefined;
+  const supportedChatGptPage = providerId !== undefined;
   return {
     tabId: tab.id,
+    ...(providerId ? { providerId } : {}),
+    ...(snapshot?.conversationIdentity ? { conversationIdentity: snapshot.conversationIdentity } : {}),
     supportedChatGptPage,
     conversationKey: snapshot?.conversationKey,
     syncState: supportedChatGptPage ? (snapshot ? "ready" : "loading") : undefined,
@@ -2690,7 +2834,7 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, sender, sendRespo
       const snapshot = context.tabId >= 0 && context.supportedChatGptPage
         ? await requestSnapshot(context.tabId)
         : undefined;
-      const performanceSnapshot = context.tabId >= 0 && context.supportedChatGptPage && panelToggleState.isOpen(context.tabId)
+      const performanceSnapshot = context.tabId >= 0 && context.providerId === "chatgpt" && panelToggleState.isOpen(context.tabId)
         ? await requestPerformanceSnapshot(context.tabId)
         : undefined;
       const panelAction = typeof context.tabId === "number" && context.tabId >= 0
@@ -2705,7 +2849,7 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, sender, sendRespo
       const tab = await activeTab(sender, message.windowId, message.tabId);
       rememberPanelTab(tab);
       const tabId = tab?.id;
-      const performanceSnapshot = typeof tabId === "number" && panelToggleState.isOpen(tabId)
+      const performanceSnapshot = typeof tabId === "number" && isSupportedChatGptUrl(tab?.url) && panelToggleState.isOpen(tabId)
         ? await requestPerformanceSnapshot(tabId)
         : undefined;
       sendResponse({ type: "PERFORMANCE_SNAPSHOT_RESPONSE", performanceSnapshot: performanceSnapshot ?? null });
@@ -2741,6 +2885,8 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, sender, sendRespo
           type: "PANEL_CONTEXT_CHANGED",
           context: {
             tabId,
+            ...(snapshot.providerId ? { providerId: snapshot.providerId } : {}),
+            ...(snapshot.conversationIdentity ? { conversationIdentity: snapshot.conversationIdentity } : {}),
             conversationKey: snapshot.conversationKey,
             supportedChatGptPage: true,
             syncState: "ready",
@@ -2755,7 +2901,7 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, sender, sendRespo
         if (panelToggleState.isOpen(tabId) || pendingTarget === true) {
           void publishPanelVisibility(tabId, true);
         }
-        await attemptPendingNavigation(tabId, snapshot.conversationKey);
+        if ((snapshot.providerId ?? "chatgpt") === "chatgpt") await attemptPendingNavigation(tabId, snapshot.conversationKey);
       }
       sendResponse({ ok: true });
       return;
@@ -2922,14 +3068,14 @@ chrome.runtime.onInstalled.addListener(() => {
   void chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: false }).catch(() => undefined);
   void pendingNavigation.purgeExpired();
   void chrome.tabs.query({}).then(tabs => {
-    for (const tab of tabs) if (typeof tab.id === "number" && isSupportedChatGptUrl(tab.url)) void setTabPanel(tab.id, true).catch(() => undefined);
+    for (const tab of tabs) if (typeof tab.id === "number" && isSupportedDiscussionProviderUrl(tab.url)) void setTabPanel(tab.id, true).catch(() => undefined);
   }).catch(() => undefined);
 });
 
 chrome.runtime.onStartup.addListener(() => {
   void pendingNavigation.purgeExpired();
   void chrome.tabs.query({}).then(tabs => {
-    for (const tab of tabs) if (typeof tab.id === "number" && isSupportedChatGptUrl(tab.url)) void setTabPanel(tab.id, true).catch(() => undefined);
+    for (const tab of tabs) if (typeof tab.id === "number" && isSupportedDiscussionProviderUrl(tab.url)) void setTabPanel(tab.id, true).catch(() => undefined);
   }).catch(() => undefined);
 });
 
@@ -2949,7 +3095,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   void enqueueDiscussionWork(evaluateDiscussionDeadline);
   if (changeInfo.url) void enqueueDiscussionWork(() => reconcileDiscussionTabLifecycle(tabId, changeInfo.url));
   else if (changeInfo.status === "loading" && !promotionLoadingOnly) void enqueueDiscussionWork(() => reconcileDiscussionTabLifecycle(tabId));
-  if (changeInfo.status === "loading" && isSupportedChatGptUrl(tab.url)) {
+  if (changeInfo.status === "loading" && isSupportedDiscussionProviderUrl(tab.url)) {
     // A navigation creates a new content lifecycle. Do not let an open state
     // from the previous document make the first toggle of the new document
     // behave like a close.
@@ -2968,7 +3114,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   snapshots.delete(tabId);
   pendingActiveMessages.delete(tabId);
   performanceSnapshots.delete(tabId);
-  void setTabPanel(tabId, isSupportedChatGptUrl(changeInfo.url)).catch(() => undefined);
+  void setTabPanel(tabId, isSupportedDiscussionProviderUrl(changeInfo.url)).catch(() => undefined);
   const next = contextFor(tab);
   if (next) sendToPanelConnections({ type: "PANEL_CONTEXT_CHANGED", context: next }, tabId);
 });

@@ -6,19 +6,30 @@ import {
   normalizeRelayBody,
   parseRelayMarker,
   sha256Hex,
+  discussionConversationId,
+  discussionConversationIdentity,
+  type CanonicalConversationSnapshot,
+  type DiscussionProviderId,
   type DiscussionBinding,
 } from "../../shared/discussionProtocol.js";
 import { verifiedConversationRoute } from "./selectorContract.js";
 import { captureComposerActivationBinding, fillComposer, submitNativeComposerTarget, waitForNativeComposerSendTarget, type ExpectedComposer } from "./quickActionBar.js";
-
-export interface DiscussionContentProbe {
-  tabId?: number;
-  route: string;
-  verifiedRoute: string | null;
-  contentRuntimeId: string;
-  displayGeometry?: { availLeft: number; availTop: number; availWidth: number; availHeight: number };
-  destinationReadiness?: DiscussionDestinationReadiness;
-}
+import type {
+  DiscussionAssistantObservation,
+  DiscussionAssistantSnapshot,
+  DiscussionContentBridge,
+  DiscussionContentProbe,
+  DiscussionMessageBaseline,
+  DiscussionReceiptObservation,
+} from "../discussion/providerAdapter.js";
+export type {
+  DiscussionAssistantObservation,
+  DiscussionAssistantSnapshot,
+  DiscussionContentBridge,
+  DiscussionContentProbe,
+  DiscussionMessageBaseline,
+  DiscussionReceiptObservation,
+} from "../discussion/providerAdapter.js";
 
 export interface DiscussionDestinationReadiness {
   composerReady: boolean;
@@ -27,38 +38,6 @@ export interface DiscussionDestinationReadiness {
   uploadInProgress: boolean;
   historicalEdit: boolean;
   assistantStreaming: boolean;
-}
-
-export interface DiscussionAssistantSnapshot {
-  messageId: string;
-  ordinal: number;
-  text: string;
-  signature: string;
-  streaming: boolean;
-  tooLarge?: boolean;
-  unsupportedContent?: boolean;
-}
-
-export interface DiscussionReceiptObservation {
-  messageId: string;
-  ordinal: number;
-  markerPresent: boolean;
-  payloadSignatureCompatible: boolean;
-}
-
-export interface DiscussionAssistantObservation {
-  messageId: string;
-  ordinal: number;
-  streaming: boolean;
-  quietWindowMs: number;
-  interveningUserMessage: boolean;
-  tooLarge?: boolean;
-  unsupportedContent?: boolean;
-}
-
-export interface DiscussionMessageBaseline {
-  lastUserMessageOrdinal: number;
-  lastAssistantMessageOrdinal: number;
 }
 
 const MESSAGE_SELECTOR = "[data-message-author-role]";
@@ -134,9 +113,38 @@ export function createDiscussionContentProbe(document: Document, contentRuntimeI
     ? { availLeft: screen.availLeft, availTop: screen.availTop, availWidth: screen.availWidth, availHeight: screen.availHeight }
     : undefined;
   return {
+    providerId: "chatgpt",
+    conversationIdentity: discussionConversationId(route) ? discussionConversationIdentity(route) : null,
     ...(tabId === undefined ? {} : { tabId }), route, verifiedRoute: verifiedConversationRoute(route), contentRuntimeId,
     ...(displayGeometry ? { displayGeometry } : {}), destinationReadiness: readDestinationReadiness(document),
   };
+}
+
+export function captureCanonicalConversationSnapshot(document: Document): CanonicalConversationSnapshot | null {
+  const route = document.location?.pathname || "/";
+  const routeId = discussionConversationId(route);
+  if (!routeId) return null;
+  const conversationIdentity = discussionConversationIdentity(route);
+  const messages = stableMessageRows(document).slice(-200).flatMap(({ element, id, ordinal }) => {
+    const role = element.dataset.messageAuthorRole;
+    if (role !== "user" && role !== "assistant") return [];
+    const attachmentMetadata = [...element.querySelectorAll<HTMLElement>(NON_TEXT_ASSISTANT_SELECTOR)].slice(0, 16).map(node => ({
+      kind: node.tagName === "IMG" ? "image" as const : node.matches("[data-testid*='file' i]") ? "file" as const : "unknown" as const,
+      ...((node.getAttribute("aria-label") ?? node.getAttribute("alt") ?? node.textContent ?? "").trim().slice(0, 160)
+        ? { label: (node.getAttribute("aria-label") ?? node.getAttribute("alt") ?? node.textContent ?? "").trim().slice(0, 160) }
+        : {}),
+    }));
+    return [{
+      id,
+      role: role as "user" | "assistant",
+      ordinal,
+      identityQuality: "stable" as const,
+      text: visibleText(element),
+      streaming: element.dataset.messageStreaming === "true" || Boolean(element.querySelector("[data-message-streaming='true']")),
+      attachmentMetadata,
+    }];
+  });
+  return { providerId: "chatgpt", conversationIdentity, capturedAt: Date.now(), messages };
 }
 
 export async function extractLatestCompletedAssistant(document: Document, sourceMessageId?: string): Promise<DiscussionAssistantSnapshot | null> {
@@ -215,16 +223,6 @@ export async function observeCausalAssistant(document: Document, relayId: string
   return { messageId: candidate.id, ordinal: candidate.ordinal, streaming: false, quietWindowMs, interveningUserMessage };
 }
 
-export interface DiscussionContentBridge {
-  probe(): DiscussionContentProbe;
-  reprobe(restricted?: boolean): DiscussionContentProbe;
-  latestAssistant(sourceMessageId?: string): Promise<DiscussionAssistantSnapshot | null>;
-  baseline(): DiscussionMessageBaseline;
-  submit(envelope: string, expectedComposer?: ExpectedComposer, deadlineAt?: number): Promise<boolean>;
-  observeUserReceipt(relayId: string, baselineOrdinal: number, finalPayloadHash?: string, inclusiveOrdinal?: boolean): Promise<DiscussionReceiptObservation | null>;
-  observeAssistantReceipt(relayId: string, userOrdinal: number, startedAt?: number): Promise<DiscussionAssistantObservation | null>;
-}
-
 /** Content bridge keeps restricted promotion probes read-only; mutation is only exposed by submit(). */
 export function createDiscussionBridge(document: Document, contentRuntimeId: string, tabId?: number): DiscussionContentBridge {
   let boundComposer: ExpectedComposer | null = null;
@@ -239,8 +237,10 @@ export function createDiscussionBridge(document: Document, contentRuntimeId: str
     return result;
   };
   return {
+    providerId: "chatgpt" satisfies DiscussionProviderId,
     probe,
     reprobe: () => probe(),
+    snapshot: () => captureCanonicalConversationSnapshot(document),
     latestAssistant: (sourceMessageId?: string) => extractLatestCompletedAssistant(document, sourceMessageId),
     baseline: () => readDiscussionMessageBaseline(document),
     submit: async (envelope, expectedComposer, deadlineAt) => {

@@ -17,6 +17,7 @@ const productionInputs = [
   "apps/browser-extension/offscreen.html",
   "apps/browser-extension/vite.config.ts",
   "apps/browser-extension/vite.content.config.ts",
+  "apps/browser-extension/vite.gemini.config.ts",
   "apps/browser-extension/scripts/build-manifest.mts",
   "apps/browser-extension/scripts/package-extension.mts",
   "apps/browser-extension/package.json",

@@ -1,4 +1,9 @@
-import { isVerifiedDiscussionRoute } from "../shared/discussionProtocol.js";
+import {
+  discussionConversationIdentity,
+  discussionRouteMatchesUrl,
+  discussionUrlForRoute,
+  isVerifiedDiscussionRoute,
+} from "../shared/discussionProtocol.js";
 import type { DiscussionBinding, DiscussionLayoutSnapshot, DiscussionRouteCandidate } from "../shared/discussionProtocol.js";
 
 export interface WindowBounds {
@@ -83,10 +88,6 @@ export type OpenDiscussionRouteResolution =
   | { kind: "AMBIGUOUS" }
   | { kind: "UNSAFE" };
 
-function normalizeChatGptPath(path: string): string {
-  return path.length > 1 ? path.replace(/\/+$/u, "") : path;
-}
-
 /**
  * Resolve an already-open catalog route without treating a stale tab hint as
  * authority.  Multiple matching conversations are intentionally ambiguous:
@@ -100,11 +101,7 @@ export function resolveOpenDiscussionRouteTabs(
 ): OpenDiscussionRouteResolution {
   const matches = tabs.filter(tab => {
     if (typeof tab.id !== "number" || tab.id === aTabId || typeof tab.windowId !== "number" || typeof tab.url !== "string") return false;
-    try {
-      const parsed = new URL(tab.url);
-      return parsed.protocol === "https:" && parsed.hostname === "chatgpt.com"
-        && normalizeChatGptPath(parsed.pathname) === normalizeChatGptPath(route);
-    } catch { return false; }
+    return discussionRouteMatchesUrl(route, tab.url);
   });
   if (matches.length === 0) return { kind: "NONE" };
   if (matches.length > 1) return { kind: "AMBIGUOUS" };
@@ -116,25 +113,14 @@ export function resolveOpenDiscussionRouteTabs(
 
 function unsafeExistingBTab(record: DiscussionWindowRecord, b: DiscussionBinding): boolean {
   const tab = record.tabs?.find(item => item.id === b.tabId);
-  const path = chatGptConversationPath(tab?.url);
   return record.type !== "normal"
     || record.incognito === true
     || !tab || tab.pinned === true || (typeof tab.groupId === "number" && tab.groupId >= 0)
-    || path !== normalizeChatGptPath(b.route);
-}
-
-function chatGptConversationPath(url: string | undefined): string | undefined {
-  if (!url) return undefined;
-  try {
-    const parsed = new URL(url);
-    if (parsed.protocol !== "https:" || parsed.hostname !== "chatgpt.com") return undefined;
-    return normalizeChatGptPath(parsed.pathname);
-  } catch { return undefined; }
+    || !discussionRouteMatchesUrl(b.route, tab?.url);
 }
 
 function conversationIdentity(route: string): string {
-  const match = /\/c\/([A-Za-z0-9_-]+)\/?$/u.exec(route);
-  return match?.[1] ?? route.replace(/\/+$/u, "");
+  return discussionConversationIdentity(route);
 }
 
 /** Moves only the selected B tab into a dedicated normal window; failures are manual-assist, never destructive. */
@@ -184,7 +170,9 @@ export async function createDiscussionLayout(
       // A catalog-selected conversation that is not open gets its own tab
       // directly in the new normal window; never create an empty window and
       // pretend it is bound to B.
-      targetB = await api.windows.create({ url: `https://chatgpt.com${b.route}`, ...layout.b, focused: false });
+      const targetUrl = discussionUrlForRoute(b.route);
+      if (!targetUrl) return { ok: false, code: "LAYOUT_UNSAFE", message: "B route does not identify a supported provider conversation." };
+      targetB = await api.windows.create({ url: targetUrl, ...layout.b, focused: false });
       // windows.create does not guarantee an inline `tabs` array unless the
       // provider requested population. Re-read the new window so the exact
       // B tab identity is never silently lost.
@@ -233,8 +221,7 @@ export async function restoreDiscussionLayout(api: DiscussionLayoutApi, snapshot
     if (snapshot.originalARoute !== undefined && snapshot.originalATabId !== undefined) {
       const currentATab = currentA.tabs?.find(tab => tab.id === snapshot.originalATabId);
       if (!currentATab?.url) return { ok: false, code: "LAYOUT_MANUAL_ASSIST_REQUIRED", message: "A tab route is unavailable; manual restore required." };
-      const currentAPath = chatGptConversationPath(currentATab.url);
-      if (currentAPath !== normalizeChatGptPath(snapshot.originalARoute)) return { ok: false, code: "LAYOUT_MANUAL_ASSIST_REQUIRED", message: "A tab route changed; manual restore required." };
+      if (!discussionRouteMatchesUrl(snapshot.originalARoute, currentATab.url)) return { ok: false, code: "LAYOUT_MANUAL_ASSIST_REQUIRED", message: "A tab route changed; manual restore required." };
     }
     if (snapshot.laidOutABounds) {
       const currentABounds = boundsForWindow(currentA);
@@ -264,11 +251,10 @@ export async function restoreDiscussionLayout(api: DiscussionLayoutApi, snapshot
         return { ok: false, code: "LAYOUT_MANUAL_ASSIST_REQUIRED", message: "B window topology is no longer safe." };
       }
       if (snapshot.originalBRoute !== undefined && currentTab.url !== undefined) {
-        const currentPath = chatGptConversationPath(currentTab.url);
         const promotedRoute = snapshot.originalBRoute === "/" && expectedBRoute !== undefined
           && expectedBRoute !== "/" && isVerifiedDiscussionRoute(expectedBRoute);
         const expectedRoute = promotedRoute ? expectedBRoute : snapshot.originalBRoute;
-        if (currentPath !== normalizeChatGptPath(expectedRoute)) {
+        if (!discussionRouteMatchesUrl(expectedRoute, currentTab.url)) {
           return { ok: false, code: "LAYOUT_MANUAL_ASSIST_REQUIRED", message: "B tab route changed; original layout requires manual assist." };
         }
       }
@@ -292,8 +278,7 @@ export async function restoreDiscussionLayout(api: DiscussionLayoutApi, snapshot
       }
       const createdTabUrl = currentCreated.tabs[0]?.url;
       if (!createdTabUrl || snapshot.createdBRoute === undefined) return { ok: false, code: "LAYOUT_MANUAL_ASSIST_REQUIRED", message: "Created B tab route is unavailable; manual restore required." };
-      const createdPath = chatGptConversationPath(createdTabUrl);
-      if (createdPath !== normalizeChatGptPath(snapshot.createdBRoute) || currentCreated.tabs[0]?.pinned === true
+      if (!discussionRouteMatchesUrl(snapshot.createdBRoute, createdTabUrl) || currentCreated.tabs[0]?.pinned === true
         || (typeof currentCreated.tabs[0]?.groupId === "number" && (currentCreated.tabs[0]?.groupId as number) >= 0)) {
         return { ok: false, code: "LAYOUT_MANUAL_ASSIST_REQUIRED", message: "Created B tab route or topology changed; manual restore required." };
       }

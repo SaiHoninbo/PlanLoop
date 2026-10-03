@@ -2,7 +2,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { createHash } from "node:crypto";
 
-const allowed = new Set(["content.js", "background.js", "offscreen.js", "offscreen.html", "sidepanel.js", "sidepanel.css", "sidepanel.html", "shared-discussionProtocol.js", "manifest.json", "icon16.png", "icon48.png", "icon128.png"]);
+const allowed = new Set(["content.js", "gemini.js", "background.js", "offscreen.js", "offscreen.html", "sidepanel.js", "sidepanel.css", "sidepanel.html", "shared-discussionProtocol.js", "manifest.json", "icon16.png", "icon48.png", "icon128.png"]);
 const files = (await fs.readdir("dist")).sort();
 for (const file of files) if (!allowed.has(file)) throw new Error(`Unexpected build output: ${file}`);
 for (const expected of allowed) if (!files.includes(expected)) throw new Error(`Missing build output: ${expected}`);
@@ -24,7 +24,11 @@ if (Object.values(versionSources).some((version) => version !== releaseVersion))
 if (!manifest.background || !manifest.action || !manifest.side_panel) throw new Error("Missing runtime manifest capability");
 if (JSON.stringify(manifest.permissions) !== JSON.stringify(["storage", "sidePanel", "activeTab", "offscreen"])) throw new Error("Unexpected permissions");
 if (JSON.stringify(manifest.optional_permissions) !== JSON.stringify(["clipboardRead"])) throw new Error("Unexpected optional permissions");
-if (JSON.stringify(manifest.host_permissions) !== JSON.stringify(["https://chatgpt.com/*"])) throw new Error("Unexpected host permissions");
+if (JSON.stringify(manifest.host_permissions) !== JSON.stringify(["https://chatgpt.com/*", "https://gemini.google.com/*"])) throw new Error("Unexpected host permissions");
+if (JSON.stringify(manifest.content_scripts) !== JSON.stringify([
+  { matches: ["https://chatgpt.com/*"], js: ["content.js"], run_at: "document_idle", all_frames: false },
+  { matches: ["https://gemini.google.com/*"], js: ["gemini.js"], run_at: "document_idle", all_frames: false },
+])) throw new Error("Unexpected content script provider routing");
 if (manifest.side_panel.default_path !== "sidepanel.html") throw new Error("Unexpected side panel path");
 if (Object.hasOwn(manifest, "options_ui")) throw new Error("Options page must not be shipped; settings are Side Panel only");
 if (manifest.name !== "PlanLoop Extension") throw new Error("Unexpected extension name");
@@ -40,12 +44,15 @@ if (Object.values(nativeRailLiteMarkers).some((present) => !present)) {
   throw new Error(`Native Rail Lite markers missing: ${JSON.stringify(nativeRailLiteMarkers)}`);
 }
 if (/^\s*(?:import|export)\b/mu.test(js)) throw new Error("Content script must be a self-contained classic bundle");
-if (/\b(?:eval|Function)\s*\(|import\s*\(\s*["']https?:|https?:\/\/(?!chatgpt\.com)/u.test(js)) throw new Error("Remote code or unexpected endpoint detected");
+if (/\b(?:eval|Function)\s*\(|import\s*\(\s*["']https?:|https?:\/\/(?!chatgpt\.com|gemini\.google\.com)/u.test(js)) throw new Error("Remote code or unexpected endpoint detected");
 if (js.includes("data-planloop-companion-restore-control-v1") || js.includes("檢視後恢復")) {
   throw new Error("Removed restore card surface leaked into production bundle");
 }
 const benchmarkMarkNames = ["planloop:g2m:v1", "planloop:observer", "planloop:collapse", "planloop:restore"];
 if (benchmarkMarkNames.some(markName => js.includes(markName))) throw new Error("Benchmark instrumentation leaked into production bundle");
+const geminiJs = await fs.readFile("dist/gemini.js", "utf8");
+if (/^\s*(?:import|export)\b/mu.test(geminiJs)) throw new Error("Gemini content script must be a self-contained classic bundle");
+if (/\b(?:eval|Function)\s*\(|import\s*\(\s*["']https?:|https?:\/\/(?!chatgpt\.com|gemini\.google\.com)/u.test(geminiJs)) throw new Error("Remote code or unexpected endpoint detected in Gemini content script");
 console.log(JSON.stringify({
   releaseVersion,
   versionAlignment: true,

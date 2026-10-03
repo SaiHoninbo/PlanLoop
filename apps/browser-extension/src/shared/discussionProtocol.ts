@@ -24,19 +24,46 @@ export type DiscussionPhase =
 
 export interface DiscussionBinding {
   tabId: number;
+  /** Provider identity is explicit for new bindings. Omitted only by legacy ChatGPT state. */
+  providerId?: DiscussionProviderId;
+  /** Canonical provider-local identity, independent of the navigation locator. */
+  conversationIdentity?: string;
+  /** Provider-specific navigation locator retained for host navigation and lifecycle checks. */
   route: string;
   contentRuntimeId: string;
   bindingGeneration: number;
 }
 
+export type DiscussionProviderId = "chatgpt" | "gemini";
+
 /** A verified conversation route selected from the recent catalog before a
  * browser tab exists. This is a route hint only, never an authoritative
  * content binding. */
 export interface DiscussionRouteCandidate {
+  providerId?: DiscussionProviderId;
+  conversationIdentity?: string;
   route: string;
   catalogId?: string;
   /** Non-authoritative hint for resolving an already-open catalog tab. */
   tabHint?: number;
+}
+
+export interface CanonicalConversationMessage {
+  id: string;
+  role: "user" | "assistant";
+  ordinal: number;
+  identityQuality: "stable" | "ephemeral";
+  text: string;
+  streaming: boolean;
+  attachmentMetadata: Array<{ kind: "image" | "file" | "unknown"; label?: string }>;
+}
+
+/** Minimal provider-neutral transcript view used by discussion adapters. */
+export interface CanonicalConversationSnapshot {
+  providerId: DiscussionProviderId;
+  conversationIdentity: string;
+  capturedAt: number;
+  messages: CanonicalConversationMessage[];
 }
 
 export type DiscussionSide = "A" | "B";
@@ -101,6 +128,8 @@ export interface DiscussionState {
 
 export interface DiscussionDestinationBaseline {
   tabId: number;
+  providerId?: DiscussionProviderId;
+  conversationIdentity?: string;
   route: string;
   runtimeId: string;
   lastUserMessageOrdinal: number;
@@ -178,7 +207,8 @@ export const DISCUSSION_RELAY_MARKER_PREFIX = "[PlanLoop Relay: ";
 export const DISCUSSION_RELAY_MARKER_SUFFIX = "]";
 
 const ID_PATTERN = /^[A-Za-z0-9._:-]{8,128}$/u;
-const ROUTE_PATTERN = /^(?:\/g\/[A-Za-z0-9_-]+)?\/c\/[A-Za-z0-9_-]+\/?$/u;
+const CHATGPT_ROUTE_PATTERN = /^(?:\/g\/[A-Za-z0-9_-]+)?\/c\/[A-Za-z0-9_-]+\/?$/u;
+const GEMINI_ROUTE_PATTERN = /^\/app\/[A-Za-z0-9_-]+\/?$/u;
 const TOKEN_PATTERN = /^[A-Za-z0-9._:-]{8,128}$/u;
 const HASH_PATTERN = /^[A-Fa-f0-9]{8,128}$/u;
 
@@ -254,16 +284,78 @@ function isDiscussionAssistantReceipt(value: unknown): value is DiscussionAssist
 }
 
 export function isDiscussionRouteCandidate(value: unknown): value is DiscussionRouteCandidate {
-  return isRecord(value)
-    && hasOnlyKeys(value, ["route", "catalogId", "tabHint"])
-    && isVerifiedDiscussionRoute(value.route)
+  if (!isRecord(value)
+    || !hasOnlyKeys(value, ["route", "providerId", "conversationIdentity", "catalogId", "tabHint"])
+    || !isVerifiedDiscussionRoute(value.route)) return false;
+  const routeProvider = discussionProviderForRoute(value.route);
+  const routeIdentity = discussionConversationIdentity(value.route);
+  return routeProvider !== null && routeIdentity !== null
+    && (value.providerId === undefined || value.providerId === routeProvider)
+    && (value.conversationIdentity === undefined || value.conversationIdentity === routeIdentity)
+    && (routeProvider !== "gemini" || (value.providerId === "gemini" && value.conversationIdentity === routeIdentity))
     && (value.catalogId === undefined || isDiscussionId(value.catalogId))
     && (value.tabHint === undefined || boundedInteger(value.tabHint, 0));
 }
 
-function discussionConversationIdentity(route: string): string {
-  const match = /\/c\/([A-Za-z0-9_-]+)\/?$/u.exec(route);
-  return match?.[1] ?? route.replace(/\/+$/u, "");
+export function discussionProviderForRoute(route: string): DiscussionProviderId | null {
+  if (CHATGPT_ROUTE_PATTERN.test(route)) return "chatgpt";
+  if (GEMINI_ROUTE_PATTERN.test(route)) return "gemini";
+  return null;
+}
+
+export function discussionConversationId(route: string): string | null {
+  if (CHATGPT_ROUTE_PATTERN.test(route)) {
+    const match = /\/c\/([A-Za-z0-9_-]+)\/?$/u.exec(route);
+    return match?.[1] ?? null;
+  }
+  if (GEMINI_ROUTE_PATTERN.test(route)) {
+    const match = /^\/app\/([A-Za-z0-9_-]+)\/?$/u.exec(route);
+    return match?.[1] ?? null;
+  }
+  return null;
+}
+
+/** Namespaces equal provider-local IDs so cross-provider conversations never collide. */
+export function discussionConversationIdentity(route: string): string {
+  const provider = discussionProviderForRoute(route);
+  const identity = discussionConversationId(route);
+  return provider && identity ? `${provider}:${identity}` : route.replace(/\/+$/u, "");
+}
+
+export function discussionProviderForUrl(url: string | undefined): DiscussionProviderId | null {
+  if (!url) return null;
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "https:") return null;
+    if (parsed.hostname === "chatgpt.com") return "chatgpt";
+    if (parsed.hostname === "gemini.google.com") return "gemini";
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function discussionUrlForRoute(route: string): string | null {
+  const provider = discussionProviderForRoute(route);
+  if (!provider) return null;
+  const host = provider === "chatgpt" ? "chatgpt.com" : "gemini.google.com";
+  return `https://${host}${route}`;
+}
+
+export function discussionRouteMatchesUrl(route: string, url: string | undefined): boolean {
+  if (route === "/") return discussionProviderForUrl(url) === "chatgpt" && (() => {
+    try { return new URL(url as string).pathname === "/"; } catch { return false; }
+  })();
+  if (!isVerifiedDiscussionRoute(route)) return false;
+  if (discussionProviderForUrl(url) !== discussionProviderForRoute(route)) return false;
+  try {
+    const actual = new URL(url as string);
+    const normalizedActual = actual.pathname.length > 1 ? actual.pathname.replace(/\/+$/u, "") : actual.pathname;
+    const normalizedExpected = route.length > 1 ? route.replace(/\/+$/u, "") : route;
+    return normalizedActual === normalizedExpected;
+  } catch {
+    return false;
+  }
 }
 
 export function isDiscussionId(value: unknown): value is string {
@@ -271,18 +363,61 @@ export function isDiscussionId(value: unknown): value is string {
 }
 
 export function isVerifiedDiscussionRoute(value: unknown): value is string {
-  return typeof value === "string" && ROUTE_PATTERN.test(value);
+  return typeof value === "string" && (CHATGPT_ROUTE_PATTERN.test(value) || GEMINI_ROUTE_PATTERN.test(value));
 }
 
 export function isDiscussionHash(value: unknown): value is string {
   return typeof value === "string" && HASH_PATTERN.test(value);
 }
 
+export function isCanonicalConversationSnapshot(value: unknown): value is CanonicalConversationSnapshot {
+  if (!isRecord(value)
+    || !hasOnlyKeys(value, ["providerId", "conversationIdentity", "capturedAt", "messages"])
+    || (value.providerId !== "chatgpt" && value.providerId !== "gemini")
+    || !isDiscussionId(value.conversationIdentity)
+    || !value.conversationIdentity.startsWith(`${value.providerId}:`)
+    || !boundedInteger(value.capturedAt, 0)
+    || !Array.isArray(value.messages)
+    || value.messages.length > 200) return false;
+  let totalBytes = 0;
+  for (const message of value.messages) {
+    if (!isRecord(message)
+      || !hasOnlyKeys(message, ["id", "role", "ordinal", "identityQuality", "text", "streaming", "attachmentMetadata"])
+      || !isDiscussionId(message.id)
+      || (message.role !== "user" && message.role !== "assistant")
+      || !boundedInteger(message.ordinal, 0)
+      || (message.identityQuality !== "stable" && message.identityQuality !== "ephemeral")
+      || typeof message.text !== "string"
+      || utf8ByteLength(message.text) > DISCUSSION_MAX_PAYLOAD_BYTES
+      || typeof message.streaming !== "boolean"
+      || !Array.isArray(message.attachmentMetadata)
+      || message.attachmentMetadata.length > 16) return false;
+    totalBytes += utf8ByteLength(message.text);
+    if (totalBytes > 512 * 1024) return false;
+    for (const attachment of message.attachmentMetadata) {
+      if (!isRecord(attachment)
+        || !hasOnlyKeys(attachment, ["kind", "label"])
+        || (attachment.kind !== "image" && attachment.kind !== "file" && attachment.kind !== "unknown")
+        || (attachment.label !== undefined && (typeof attachment.label !== "string" || attachment.label.length > 160))) return false;
+    }
+  }
+  return true;
+}
+
 export function isDiscussionBinding(value: unknown): value is DiscussionBinding {
   if (!isRecord(value)
-    || !hasOnlyKeys(value, ["tabId", "route", "contentRuntimeId", "bindingGeneration"])) return false;
+    || !hasOnlyKeys(value, ["tabId", "providerId", "conversationIdentity", "route", "contentRuntimeId", "bindingGeneration"])) return false;
+  const routeProvider = typeof value.route === "string" ? discussionProviderForRoute(value.route) : null;
+  const routeIdentity = typeof value.route === "string" ? discussionConversationIdentity(value.route) : null;
   return boundedInteger(value.tabId, 0)
-    && (isVerifiedDiscussionRoute(value.route) || value.route === "/")
+    && (value.route === "/"
+      ? value.providerId === undefined || value.providerId === "chatgpt"
+      : (routeProvider !== null && routeIdentity !== null
+      && (value.providerId === undefined || value.providerId === routeProvider)
+      && (value.conversationIdentity === undefined || value.conversationIdentity === routeIdentity)
+      && (routeProvider !== "gemini" || (value.providerId === "gemini" && value.conversationIdentity === routeIdentity))))
+    && (value.providerId === undefined || value.providerId === "chatgpt" || value.providerId === "gemini")
+    && (value.conversationIdentity === undefined || (value.route !== "/" && isDiscussionId(value.conversationIdentity)))
     && typeof value.contentRuntimeId === "string"
     && TOKEN_PATTERN.test(value.contentRuntimeId)
     && boundedInteger(value.bindingGeneration, 0);
@@ -290,11 +425,20 @@ export function isDiscussionBinding(value: unknown): value is DiscussionBinding 
 
 export function isDiscussionDestinationBaseline(value: unknown): value is DiscussionDestinationBaseline {
   if (!isRecord(value)
-    || !hasOnlyKeys(value, ["tabId", "route", "runtimeId", "lastUserMessageOrdinal", "lastAssistantMessageOrdinal", "destinationSide"])) return false;
+    || !hasOnlyKeys(value, ["tabId", "providerId", "conversationIdentity", "route", "runtimeId", "lastUserMessageOrdinal", "lastAssistantMessageOrdinal", "destinationSide"])) return false;
+  const routeProvider = typeof value.route === "string" ? discussionProviderForRoute(value.route) : null;
+  const routeIdentity = typeof value.route === "string" ? discussionConversationIdentity(value.route) : null;
   return boundedInteger(value.tabId, 0)
     // Root is allowed only for the single provisional new-chat promotion;
     // the reducer enforces that it cannot be used after final freeze.
-    && (isVerifiedDiscussionRoute(value.route) || value.route === "/")
+    && (value.route === "/"
+      ? value.providerId === undefined || value.providerId === "chatgpt"
+      : (routeProvider !== null && routeIdentity !== null
+      && (value.providerId === undefined || value.providerId === routeProvider)
+      && (value.conversationIdentity === undefined || value.conversationIdentity === routeIdentity)
+      && (routeProvider !== "gemini" || (value.providerId === "gemini" && value.conversationIdentity === routeIdentity))))
+    && (value.providerId === undefined || value.providerId === "chatgpt" || value.providerId === "gemini")
+    && (value.conversationIdentity === undefined || (value.route !== "/" && isDiscussionId(value.conversationIdentity)))
     && typeof value.runtimeId === "string"
     && TOKEN_PATTERN.test(value.runtimeId)
     && boundedInteger(value.lastUserMessageOrdinal, -1)
@@ -367,11 +511,17 @@ export function isDiscussionState(value: unknown): value is DiscussionState {
     const expectedSide = value.destinationBaseline.destinationSide
       ?? (value.relayDirection === "B_TO_A" ? "A" : "B");
     const destination = expectedSide === "A" ? value.a : value.b;
+    const destinationProvider = destination?.providerId ?? (destination?.route === "/" ? "chatgpt" : destination ? discussionProviderForRoute(destination.route) : undefined);
+    const destinationIdentity = destination?.conversationIdentity
+      ?? (destination && destination.route !== "/" ? discussionConversationIdentity(destination.route) : undefined);
     if (!destination
       || (value.destinationBaseline.destinationSide !== undefined && value.destinationBaseline.destinationSide !== expectedSide)
       || value.destinationBaseline.tabId !== destination.tabId
       || value.destinationBaseline.route !== destination.route
-      || value.destinationBaseline.runtimeId !== destination.contentRuntimeId) return false;
+      || value.destinationBaseline.runtimeId !== destination.contentRuntimeId
+      || (value.destinationBaseline.providerId !== undefined && value.destinationBaseline.providerId !== destinationProvider)
+      || (value.destinationBaseline.conversationIdentity !== undefined && value.destinationBaseline.conversationIdentity !== destinationIdentity)
+      || (destinationProvider === "gemini" && (value.destinationBaseline.providerId !== "gemini" || value.destinationBaseline.conversationIdentity !== destinationIdentity))) return false;
   }
   if (value.promotionRouteTransitions !== undefined && !boundedInteger(value.promotionRouteTransitions, 0, 1)) return false;
   if (value.promotionRouteTransitionCount !== undefined && !boundedInteger(value.promotionRouteTransitionCount, 0, 1)) return false;
@@ -500,7 +650,7 @@ export type DiscussionRuntimeMessage =
   | { type: "DISCUSSION_NEW_SESSION"; sessionId?: string; maxRounds?: number }
   | { type: "DISCUSSION_SELECT_A"; sessionId: string; sessionGeneration: number; operationId: string; binding: DiscussionBinding }
   | { type: "DISCUSSION_SELECT_B"; sessionId: string; sessionGeneration: number; operationId: string; binding: DiscussionBinding }
-  | { type: "DISCUSSION_SELECT_B_ROUTE"; sessionId: string; sessionGeneration: number; operationId: string; route: string; catalogId?: string; tabHint?: number }
+  | { type: "DISCUSSION_SELECT_B_ROUTE"; sessionId: string; sessionGeneration: number; operationId: string; route: string; providerId?: DiscussionProviderId; conversationIdentity?: string; catalogId?: string; tabHint?: number }
   | { type: "DISCUSSION_START"; sessionId: string; sessionGeneration: number; maxRounds?: number }
   | { type: "DISCUSSION_PAUSE"; sessionId: string; sessionGeneration: number; reason: string; operationId?: string }
   | { type: "DISCUSSION_RESUME"; sessionId: string; sessionGeneration: number; operationId: string }
@@ -535,9 +685,12 @@ export function isDiscussionRuntimeMessage(value: unknown): value is DiscussionR
   if (["DISCUSSION_STATE_UPDATE"].includes(type)) return hasOnlyKeys(value, ["type", "state"]) && isDiscussionState(value.state);
   if (["DISCUSSION_SELECT_B"].includes(type)) return hasOnlyKeys(value, [...common, "operationId", "binding"])
     && isDiscussionId(value.sessionId) && boundedInteger(value.sessionGeneration, 0) && isDiscussionId(value.operationId) && isDiscussionBinding(value.binding);
-  if (type === "DISCUSSION_SELECT_B_ROUTE") return hasOnlyKeys(value, [...common, "operationId", "route", "catalogId", "tabHint"])
+  if (type === "DISCUSSION_SELECT_B_ROUTE") return hasOnlyKeys(value, [...common, "operationId", "route", "providerId", "conversationIdentity", "catalogId", "tabHint"])
     && isDiscussionId(value.sessionId) && boundedInteger(value.sessionGeneration, 0) && isDiscussionId(value.operationId)
     && isVerifiedDiscussionRoute(value.route) && (value.catalogId === undefined || isDiscussionId(value.catalogId))
+    && (value.providerId === undefined || value.providerId === "chatgpt" || value.providerId === "gemini")
+    && (value.conversationIdentity === undefined || isDiscussionId(value.conversationIdentity))
+    && isDiscussionRouteCandidate({ route: value.route, ...(value.providerId === undefined ? {} : { providerId: value.providerId }), ...(value.conversationIdentity === undefined ? {} : { conversationIdentity: value.conversationIdentity }), ...(value.catalogId === undefined ? {} : { catalogId: value.catalogId }), ...(value.tabHint === undefined ? {} : { tabHint: value.tabHint }) })
     && (value.tabHint === undefined || boundedInteger(value.tabHint, 0));
   if (["DISCUSSION_SELECT_A"].includes(type)) return hasOnlyKeys(value, [...common, "operationId", "binding"])
     && isDiscussionId(value.sessionId) && boundedInteger(value.sessionGeneration, 0) && isDiscussionId(value.operationId) && isDiscussionBinding(value.binding);
