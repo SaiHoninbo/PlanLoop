@@ -9,6 +9,8 @@ import { createGoalSuccessor, getGoalLifecycle, readGoalLifecycleByProviderIdent
 import { createGoalLifecycleCloseout } from "./goalLifecycleCloseoutService.js";
 import { readGoalGitCustody } from "./goalGitCustodyService.js";
 import { recordEngineeringExecutionPmAcceptance, readEngineeringExecutionPmAcceptance } from "./engineeringExecutionPmAcceptanceService.js";
+import { composeAcceptedCandidateEscrowAuthority, readAcceptedCandidateEscrowAuthority } from "./acceptedCandidateEscrowAuthorityService.js";
+import { composeExternalDurableEscrowAdmission, readExternalDurableEscrowAdmission, type ExternalDurableEscrowProviderVerifier } from "./externalDurableEscrowAdmissionService.js";
 import { readGoalGitCustodyObservationReceipt, recordGoalGitCustodyObservation } from "./goalGitCustodyObservationService.js";
 import { attestProviderGoalBinding } from "./providerGoalBindingAttestationService.js";
 import { adoptGenericProviderGoal, adoptProviderGoal } from "./lifecycleResolverService.js";
@@ -21,7 +23,7 @@ import { verifySignedRepositoryObservationV2, GOAL_GIT_CUSTODY_OBSERVATION_V1_PR
 import { issueDeviceRepoDiscoveryExchange } from "./workspaceRepoDiscoveryService.js";
 import { bindDeclaredRepository, declareRepositoryForDevice, listDeclaredRepositories, resolveDeclaredRepositoryAlias } from "./repoLocalAuthorityService.js";
 import { executeOwnerSubjectReadback, executeOwnerSubjectRebind, type OwnerSubjectReadbackRuntime, type OwnerSubjectRebindRuntime } from "./ownerSubjectRebindService.js";
-import { readWriterLeaseCustody, recoverOrphanedWriter, releaseWriterLease, type WriterLeaseCustodyStore } from "./writerLeaseRecoveryService.js";
+import { readWriterLeaseCustody, recoverOrphanedWriter, recordWriterLeaseTerminal, releaseWriterLease, type WriterLeaseCustodyStore } from "./writerLeaseRecoveryService.js";
 import { admitPlatformBootstrap, readPlatformMigrationHistory, type PlatformBootstrapRuntime, validatePlatformBootstrapOperatorKey } from "./platformBootstrapService.js";
 import { provisionNativeInitialAdmin } from "./nativeInitialAdminService.js";
 import { completeBootstrapOauth, startBootstrapOauth, type BootstrapOauthRuntime } from "./bootstrapOauthService.js";
@@ -282,7 +284,15 @@ const writerLeaseReleaseSchema = z.object({
   executionStatus: z.enum(["completed", "interrupted", "failed", "cancelled"]).optional(),
   testSummary: z.string().trim().min(1).max(512).nullable().optional(),
   buildSummary: z.string().trim().min(1).max(512).nullable().optional(),
+  candidateContentDigest: z.string().regex(/^[a-f0-9]{64}$/i).optional(),
   terminalAt: z.string().datetime({ offset: true }).optional(),
+}).strict();
+const writerLeaseIntegrationReleaseSchema = writerLeaseReleaseSchema.extend({
+  goalId: uuid,
+  jobId: uuid,
+  executionRunId: uuid,
+  integrationCustodyRevision: z.number().int().positive(),
+  candidateContentDigest: z.string().regex(/^[a-f0-9]{64}$/i),
 }).strict();
 const goalTerminalizationSchema = z.object({ workspaceId: uuid, sessionId: uuid, deviceId: uuid, membershipId: uuid, repositoryId: uuid, expectedAuthorityRevision: z.number().int().positive(), expectedHead: z.string().trim().min(1), providerGoalId: z.string().trim().min(1), providerThreadId: z.string().trim().min(1), providerState: z.literal("BLOCKED"), terminalizationMode: z.enum(["BOUND_GOAL", "ADMINISTRATIVE_PRE_BINDING_RECOVERY"]).optional(), reason: z.string().trim().min(1), idempotencyKey: z.string().trim().min(1) }).strict();
 const goalSuccessorSchema = z.object({ workspaceId: uuid, predecessorProviderGoalId: z.string().trim().min(1), predecessorProviderThreadId: z.string().trim().min(1), successorProviderGoalId: z.string().trim().min(1), successorProviderThreadId: z.string().trim().min(1), successorProviderState: z.literal("ACTIVE"), goalGitCustodyId: uuid.optional(), goalGitCustodyRevision: z.number().int().positive().optional(), goalGitCustodyIdentityDigest: z.string().regex(/^[a-f0-9]{64}$/i).optional(), reason: z.string().trim().min(1), idempotencyKey: z.string().trim().min(1) }).strict();
@@ -295,10 +305,15 @@ const engineeringExecutionPmAcceptanceSchema = z.object({
   reviewedCandidate: z.object({
     custodyRevision: z.number().int().positive(),
     baselineCommit: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i),
-    escrowDigest: z.string().regex(/^[a-f0-9]{64}$/i),
+    escrowDigest: z.string().regex(/^[a-f0-9]{64}$/i).optional(),
+    candidateContentDigest: z.string().regex(/^[a-f0-9]{64}$/i).optional(),
     diffSha256: z.string().regex(/^[a-f0-9]{64}$/i),
     changedPathsDigest: z.string().regex(/^[a-f0-9]{64}$/i),
-  }).strict(),
+  }).strict().superRefine((candidate, context) => {
+    if ((candidate.escrowDigest === undefined) === (candidate.candidateContentDigest === undefined)) {
+      context.addIssue({ code: "custom", path: [], message: "exactly one V1 escrow or V2 candidate content identity is required" });
+    }
+  }),
   decision: z.enum(["ACCEPTED", "ACCEPTED_WITH_DECLARED_LIMITS", "NOT_ACCEPTED"]),
   acceptedClaimCeiling: z.enum(["NO_LOCAL_REPO_CLAIM", "IDENTIFIED_ONLY", "PARTIAL_REPO_EVIDENCE", "FRESH_REPO_EVIDENCE", "VERIFIED_EVIDENCE", "EXECUTION_EVIDENCE"]).nullable(),
   verificationId: uuid,
@@ -314,6 +329,36 @@ const engineeringExecutionPmAcceptanceSchema = z.object({
   }
 });
 const engineeringExecutionPmAcceptanceReadbackSchema = z.object({ workspaceId: uuid, executionRunId: uuid }).strict();
+const acceptedCandidateEscrowCompositionSchema = z.object({
+  workspaceId: uuid,
+  executionRunId: uuid,
+  terminalProofDigest: z.string().regex(/^[a-f0-9]{64}$/i),
+  changedPaths: z.array(z.string().trim().min(1).max(512)).min(1).max(2_048),
+  files: z.array(z.object({
+    path: z.string().min(1).max(512),
+    byteLength: z.number().int().min(0).max(32 * 1024 * 1024),
+    sha256: z.string().regex(/^[a-f0-9]{64}$/i),
+  }).strict()).min(1).max(2_048),
+  idempotencyKey: z.string().trim().min(1).max(256),
+}).strict().superRefine((value, context) => {
+  if (value.changedPaths.length !== value.files.length
+    || new Set(value.changedPaths).size !== value.changedPaths.length
+    || new Set(value.files.map(file => file.path)).size !== value.files.length
+    || JSON.stringify([...value.changedPaths].sort()) !== JSON.stringify(value.files.map(file => file.path).sort())) {
+    context.addIssue({ code: "custom", path: ["files"], message: "file identity projection must exactly match changedPaths" });
+  }
+  if (value.files.reduce((total, file) => total + file.byteLength, 0) > 32 * 1024 * 1024) {
+    context.addIssue({ code: "custom", path: ["files"], message: "candidate file identity bytes exceed the bounded total" });
+  }
+});
+const acceptedCandidateEscrowReadbackSchema = z.object({ workspaceId: uuid, executionRunId: uuid }).strict();
+const externalDurableEscrowAdmissionCompositionSchema = z.object({
+  workspaceId: uuid,
+  executionRunId: uuid,
+  idempotencyKey: z.string().trim().min(1).max(256),
+  evidence: z.unknown(),
+}).strict();
+const externalDurableEscrowAdmissionReadbackSchema = z.object({ workspaceId: uuid, executionRunId: uuid }).strict();
 const deploymentCustodyReadbackQuerySchema = z.object({
   deploymentId: z.string().trim().min(1).max(256).optional(),
   sourceCommit: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i).optional(),
@@ -378,6 +423,7 @@ const engineeringExecutionJobTerminalResultSchema = z.object({
   changedPaths: z.array(z.string().min(1).max(512)).max(10_000).optional(),
   changedPathsDigest: z.string().regex(/^[a-f0-9]{64}$/i),
   terminalProofDigest: z.string().regex(/^[a-f0-9]{64}$/i),
+  candidateContentDigest: z.string().regex(/^[a-f0-9]{64}$/i).optional(),
   testSummary: z.string().trim().min(1).max(512).nullable().optional(),
   buildSummary: z.string().trim().min(1).max(512).nullable().optional(),
   failureReason: z.string().max(2_048).nullable().optional(),
@@ -649,6 +695,8 @@ export interface CloudAppDependencies {
   onMembershipResolutionRejected?: (diagnostic: MembershipResolutionDiagnostic) => void;
   readiness?: () => Promise<void>;
   writerLeaseCustody?: WriterLeaseCustodyStore;
+  /** Server-owned provider verifier. Absence fails closed; no provider credentials are accepted by this API. */
+  externalDurableEscrowProviderVerifier?: ExternalDurableEscrowProviderVerifier;
   managedTransportBootstrap?: ManagedTransportBootstrapRuntime;
   /** PlanLoop-owned native human auth seam; durable store and delivery remain deployment-owned. */
   nativeHumanAuth?: NativeHumanAuthRuntime;
@@ -2671,6 +2719,121 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
     }
   });
 
+  app.post<{ Params: { jobId: string } }>("/v1/engineering-execution-jobs/:jobId/accepted-candidate-escrow", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.goalBindingPrisma || !dependencies.writerLeaseCustody) {
+        throw new CloudDomainError("RUNTIME_NOT_READY", "accepted escrow authority composition is not configured", 503);
+      }
+      const params = z.object({ jobId: uuid }).strict().parse(request.params);
+      const body = acceptedCandidateEscrowCompositionSchema.parse(request.body);
+      const identity = await validateHumanBearer(request, dependencies);
+      const membership = await dependencies.resolveMembership(identity, body.workspaceId);
+      if (!membership.membershipActive || !membership.userId || !["workspace_owner", "workspace_admin"].includes(membership.role)) {
+        throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required for accepted escrow composition", 403);
+      }
+      const result = await composeAcceptedCandidateEscrowAuthority(dependencies.goalBindingPrisma, dependencies.writerLeaseCustody, {
+        organizationId: identity.organizationId,
+        workspaceId: body.workspaceId,
+        jobId: params.jobId,
+        executionRunId: body.executionRunId,
+        terminalProofDigest: body.terminalProofDigest,
+        changedPaths: body.changedPaths,
+        files: body.files,
+        idempotencyKey: body.idempotencyKey,
+        actorUserId: membership.userId,
+      });
+      return reply.code(201).send(result);
+    } catch (error) {
+      const domain = asCloudError(error, "ACCEPTED_CANDIDATE_ESCROW_AUTHORITY_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.get<{ Params: { jobId: string } }>("/v1/engineering-execution-jobs/:jobId/accepted-candidate-escrow", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.goalBindingPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "accepted escrow authority readback is not configured", 503);
+      const params = z.object({ jobId: uuid }).strict().parse(request.params);
+      const query = acceptedCandidateEscrowReadbackSchema.parse(request.query);
+      const identity = await validateHumanBearer(request, dependencies);
+      const membership = await dependencies.resolveMembership(identity, query.workspaceId);
+      if (!membership.membershipActive || !["workspace_owner", "workspace_admin"].includes(membership.role)) {
+        throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required for accepted escrow readback", 403);
+      }
+      const result = await readAcceptedCandidateEscrowAuthority(dependencies.goalBindingPrisma, {
+        organizationId: identity.organizationId,
+        workspaceId: query.workspaceId,
+        jobId: params.jobId,
+        executionRunId: query.executionRunId,
+      });
+      if (!result) throw new CloudDomainError("ACCEPTED_ESCROW_AUTHORITY_NOT_FOUND", "accepted escrow authority was not found", 404);
+      return reply.send(result);
+    } catch (error) {
+      const domain = asCloudError(error, "ACCEPTED_CANDIDATE_ESCROW_AUTHORITY_READ_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post<{ Params: { jobId: string } }>("/v1/engineering-execution-jobs/:jobId/external-durable-escrow-admission", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      const params = z.object({ jobId: uuid }).strict().parse(request.params);
+      const body = externalDurableEscrowAdmissionCompositionSchema.parse(request.body);
+      const identity = await validateHumanBearer(request, dependencies);
+      const membership = await dependencies.resolveMembership(identity, body.workspaceId);
+      if (!membership.membershipActive || !membership.userId || !["workspace_owner", "workspace_admin"].includes(membership.role)) {
+        throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required for external escrow admission", 403);
+      }
+      if (!dependencies.goalBindingPrisma || !dependencies.writerLeaseCustody || !dependencies.externalDurableEscrowProviderVerifier) {
+        throw new CloudDomainError("EXTERNAL_DURABLE_ESCROW_PROVIDER_NOT_CONFIGURED", "Cloud external durability verification is not configured", 503);
+      }
+      const result = await composeExternalDurableEscrowAdmission(
+        dependencies.goalBindingPrisma,
+        dependencies.writerLeaseCustody,
+        dependencies.externalDurableEscrowProviderVerifier,
+        {
+          organizationId: identity.organizationId,
+          workspaceId: body.workspaceId,
+          jobId: params.jobId,
+          executionRunId: body.executionRunId,
+          evidence: body.evidence,
+          idempotencyKey: body.idempotencyKey,
+          actorUserId: membership.userId,
+        },
+      );
+      return reply.code(201).send(result);
+    } catch (error) {
+      const domain = asCloudError(error, "EXTERNAL_DURABLE_ESCROW_ADMISSION_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.get<{ Params: { jobId: string } }>("/v1/engineering-execution-jobs/:jobId/external-durable-escrow-admission", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      const params = z.object({ jobId: uuid }).strict().parse(request.params);
+      const query = externalDurableEscrowAdmissionReadbackSchema.parse(request.query);
+      const identity = await validateHumanBearer(request, dependencies);
+      const membership = await dependencies.resolveMembership(identity, query.workspaceId);
+      if (!membership.membershipActive || !["workspace_owner", "workspace_admin"].includes(membership.role)) {
+        throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required for external escrow admission readback", 403);
+      }
+      if (!dependencies.goalBindingPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "external escrow admission readback is not configured", 503);
+      const result = await readExternalDurableEscrowAdmission(dependencies.goalBindingPrisma, {
+        organizationId: identity.organizationId,
+        workspaceId: query.workspaceId,
+        jobId: params.jobId,
+        executionRunId: query.executionRunId,
+      });
+      if (!result) throw new CloudDomainError("EXTERNAL_DURABLE_ESCROW_ADMISSION_NOT_FOUND", "external escrow admission was not found", 404);
+      return reply.send(result);
+    } catch (error) {
+      const domain = asCloudError(error, "EXTERNAL_DURABLE_ESCROW_ADMISSION_READ_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
   app.post("/v1/execution-admissions/:requestId/trusted-intent", async (request, reply) => {
     reply.header("cache-control", "no-store");
     try {
@@ -3102,7 +3265,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
     }
   });
 
-  app.post("/v1/writer-leases/release", async (request, reply) => {
+  app.post("/v1/writer-leases/terminal", async (request, reply) => {
     reply.header("cache-control", "no-store");
     try {
       if (!dependencies.writerLeaseCustody) throw new CloudDomainError("RUNTIME_NOT_READY", "writer lease custody is not configured", 503);
@@ -3112,7 +3275,48 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       if (!membership.membershipActive || !membership.userId || !["workspace_owner", "workspace_admin"].includes(membership.role)) {
         throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
       }
-      return reply.send(await releaseWriterLease(dependencies.writerLeaseCustody, { ...body, organizationId: identity.organizationId, actorUserId: membership.userId }));
+      return reply.send(await recordWriterLeaseTerminal(dependencies.writerLeaseCustody, {
+        ...body,
+        organizationId: identity.organizationId,
+        actorUserId: membership.userId,
+      }));
+    } catch (error) {
+      const domain = asCloudError(error, "WRITER_LEASE_TERMINAL_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post("/v1/writer-leases/release", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.writerLeaseCustody) throw new CloudDomainError("RUNTIME_NOT_READY", "writer lease custody is not configured", 503);
+      const body = writerLeaseIntegrationReleaseSchema.parse(request.body);
+      const identity = await validateHumanBearer(request, dependencies);
+      const membership = await dependencies.resolveMembership(identity, body.workspaceId);
+      if (!membership.membershipActive || !membership.userId || !["workspace_owner", "workspace_admin"].includes(membership.role)) {
+        throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
+      }
+      const { goalId, jobId, executionRunId, integrationCustodyRevision, ...terminalFacts } = body;
+      return reply.send(await releaseWriterLease(dependencies.writerLeaseCustody, {
+        ...terminalFacts,
+        organizationId: identity.organizationId,
+        actorUserId: membership.userId,
+        integrationProofRequest: {
+          organizationId: identity.organizationId,
+          workspaceId: body.workspaceId,
+          repositoryBindingId: body.repositoryBindingId,
+          goalId,
+          jobId,
+          executionRunId,
+          leaseId: body.leaseId,
+          expectedEpoch: body.expectedEpoch,
+          expectedFencingToken: body.expectedFencingToken,
+          expectedLeaseDigest: body.expectedLeaseDigest,
+          terminalProofDigest: body.terminalProofDigest,
+          candidateContentDigest: body.candidateContentDigest.toLowerCase(),
+          integrationCustodyRevision,
+        },
+      }));
     } catch (error) {
       const domain = asCloudError(error, "WRITER_LEASE_RELEASE_REJECTED", 400);
       return reply.code(domain.httpStatus).send({ error: domain.code });

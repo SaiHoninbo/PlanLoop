@@ -121,7 +121,8 @@ export type ComposerCommandFailureReason =
   | "COMPOSER_UNSUPPORTED"
   | "INSERT_REJECTED"
   | "INSERT_FAILED"
-  | "PARTIAL_INSERT_ABORTED";
+  | "PARTIAL_INSERT_ABORTED"
+  | "HOST_COMMIT_NOT_PERSISTED";
 
 export type QuickActionFillResult =
   | { status: "FILLED" }
@@ -212,7 +213,7 @@ export interface QuickActionUiCallbacks {
     mode: QuickActionClickMode,
     selection: ComposerSelection | null,
     expectedComposer?: ExpectedComposer,
-  ): QuickActionCommandResult;
+  ): QuickActionCommandOutcome;
   onClipboardCommand?(
     mode: QuickActionClickMode,
     selection: ComposerSelection | null,
@@ -1096,11 +1097,15 @@ function setNativeValue(composer: HTMLTextAreaElement | HTMLInputElement, value:
   else composer.value = value;
 }
 
-function dispatchComposerInput(composer: HTMLElement, prompt: string): void {
+function dispatchComposerInput(
+  composer: HTMLElement,
+  data: string | null,
+  inputType = "insertText",
+): void {
   const view = composer.ownerDocument.defaultView;
   const InputEventCtor = view?.InputEvent ?? globalThis.InputEvent;
   if (typeof InputEventCtor === "function") {
-    composer.dispatchEvent(new InputEventCtor("input", { bubbles: true, inputType: "insertText", data: prompt }));
+    composer.dispatchEvent(new InputEventCtor("input", { bubbles: true, inputType, data }));
   } else {
     composer.dispatchEvent(new Event("input", { bubbles: true }));
   }
@@ -1273,7 +1278,6 @@ function insertNativeMultilineText(
   const normalizedText = lines.join("\n");
   const normalizedTextContent = normalizedText.replace(/\n/g, "");
   const baselineTextContent = composer.textContent ?? "";
-  const baselineHtml = lines.length > 1 ? composer.innerHTML : null;
   const baselineRenderedText = typeof composer.innerText === "string"
     ? composer.innerText.replace(/\r\n?/g, "\n")
     : null;
@@ -1309,13 +1313,14 @@ function insertNativeMultilineText(
     const observedBreakCount = composer.querySelectorAll("br").length - baselineBreakCount;
     return observedBreakCount >= expectedBreakCount;
   };
-  const invoke = (command: string, value?: string): NativeComposerCommandResult => {
+    const invoke = (command: string, value?: string): NativeComposerCommandResult => {
     attempted = true;
     const baselineHtml = composer.innerHTML;
     const baselineText = composer.textContent;
     const baselineSelection = document.getSelection();
     const baselineAnchor = baselineSelection?.anchorNode ?? null;
     const baselineOffset = baselineSelection?.anchorOffset ?? -1;
+    const baselineRange = baselineSelection?.rangeCount ? baselineSelection.getRangeAt(0).cloneRange() : null;
     let matchingInputObserved = false;
     const onNativeInput = (event: Event): void => {
       if (event.target !== composer) return;
@@ -1369,15 +1374,25 @@ function insertNativeMultilineText(
       if (composer.innerHTML !== baselineHtml || composer.textContent !== baselineText) {
         mutated = true;
         // Chromium/ChatGPT can synchronously commit a complete native
-        // multiline edit while still reporting a false command result.  If
-        // the whole literal prompt and its expected break structure are
-        // already present, accept that completed transaction; otherwise keep
-        // the fail-closed partial-mutation behavior.
-        return nativeInsertionLooksComplete() ? "ACCEPTED" : "INVALID";
+        // multiline edit while still reporting a false command result. If
+        // the whole literal prompt and expected break structure are present,
+        // accept that completed transaction; otherwise fail closed.
+        if (!nativeInsertionLooksComplete()) return "INVALID";
+        if (lines.length === 1) dispatchInputForAcceptedNativeMutation(command, value, matchingInputObserved);
+        return "ACCEPTED";
       }
-      if (!composerSelectionIsInside(document, composer)) return "INVALID";
-      if (selection?.anchorNode !== baselineAnchor || selection.anchorOffset !== baselineOffset) {
-        return "INVALID";
+      if (
+        !composerSelectionIsInside(document, composer)
+        || selection?.anchorNode !== baselineAnchor
+        || selection.anchorOffset !== baselineOffset
+      ) {
+        // A cleanly rejected native command can clear the browser selection
+        // without editing content. Restore only the still-connected range
+        // captured for this composer, then continue through the bounded native
+        // compatibility commands.
+        if (!baselineRange || !composer.contains(baselineRange.commonAncestorContainer)) return "INVALID";
+        selection?.removeAllRanges();
+        selection?.addRange(baselineRange);
       }
       return "REJECTED";
     }
@@ -1392,12 +1407,39 @@ function insertNativeMultilineText(
     }
     if (!observedChange) return "REJECTED";
     mutated = true;
-    if (nativeComposerIsUsable(document, composer)) return "ACCEPTED";
+    if (nativeComposerIsUsable(document, composer)) {
+      if (lines.length === 1) dispatchInputForAcceptedNativeMutation(command, value, matchingInputObserved);
+      return "ACCEPTED";
+    }
     // A host may transiently expose a stale selection immediately after a
     // successful native transaction.  Only treat it as success when the
     // complete prompt and every expected line-break structure are present;
     // genuinely incomplete mutations still fail closed below.
-    return nativeInsertionLooksComplete() ? "ACCEPTED" : "INVALID";
+    if (!nativeInsertionLooksComplete()) return "INVALID";
+    if (lines.length === 1) dispatchInputForAcceptedNativeMutation(command, value, matchingInputObserved);
+    return "ACCEPTED";
+  };
+
+  const dispatchInputForAcceptedNativeMutation = (
+    command: string,
+    value: string | undefined,
+    matchingInputObserved: boolean,
+  ): void => {
+    // Some contenteditable hosts mutate the DOM for execCommand without
+    // emitting an input event into the host's editor state. Notify the host
+    // once when that happens so its controlled model can accept the mutation;
+    // never duplicate an input lifecycle that the browser already delivered.
+    if (matchingInputObserved) return;
+    const inputType = command === "insertLineBreak"
+      ? "insertLineBreak"
+      : command === "insertHTML"
+        ? "insertHTML"
+        : "insertText";
+    dispatchComposerInput(
+      composer,
+      command === "insertLineBreak" ? null : value ?? null,
+      inputType,
+    );
   };
 
   if (lines.length > 1) {
@@ -1405,19 +1447,12 @@ function insertNativeMultilineText(
     // multiline prompt in one native edit transaction. Reuse the initial
     // insertion baseline and perform one complete post-insertion verification.
     const safeHtml = lines.map(escapeQuickActionHtmlText).join("<br>");
-    attempted = true;
-    recordNativeTransaction();
-    try {
-      execCommand.call(document, "insertHTML", false, safeHtml);
-    } catch {
-      // A clean rejection falls through to the existing host-native path.
+    const htmlResult = invoke("insertHTML", safeHtml);
+    if (htmlResult === "INVALID") return "PARTIAL_FAILURE";
+    if (htmlResult === "ACCEPTED") {
+      if (nativeInsertionLooksComplete()) return "SUCCESS";
+      return "PARTIAL_FAILURE";
     }
-    const currentSelection = document.getSelection();
-    const contentChanged = composer.innerHTML !== baselineHtml || composer.textContent !== baselineTextContent;
-    const selectionChanged = currentSelection?.anchorNode !== baselineAnchor
-      || currentSelection?.anchorOffset !== baselineOffset;
-    if (nativeInsertionLooksComplete()) return "SUCCESS";
-    if (contentChanged || selectionChanged) return "PARTIAL_FAILURE";
     // No edit or selection change means the host rejected the HTML command;
     // the existing per-line insertion path remains the compatibility fallback.
   }
@@ -1641,6 +1676,18 @@ export function fillComposerWithResult(
   savedSelection?: ComposerSelection | null,
   expectedComposer?: ExpectedComposer,
 ): QuickActionFillResult {
+  return fillComposerWithResultUsingMode(document, prompt, savedSelection, expectedComposer, "HOST_NATIVE_FIRST");
+}
+
+type ComposerFillMode = "HOST_NATIVE_FIRST" | "DETERMINISTIC_FALLBACK";
+
+function fillComposerWithResultUsingMode(
+  document: Document,
+  prompt: string,
+  savedSelection: ComposerSelection | null | undefined,
+  expectedComposer: ExpectedComposer | undefined,
+  mode: ComposerFillMode,
+): QuickActionFillResult {
   const performance = document.defaultView?.performance;
   const startedAt = performance?.now() ?? Date.now();
   let nativeTransactionCount = 0;
@@ -1651,6 +1698,7 @@ export function fillComposerWithResult(
       savedSelection,
       expectedComposer,
       () => { nativeTransactionCount += 1; },
+      mode,
     );
   } catch {
     return { status: "BLOCKED", reason: "INSERT_FAILED" };
@@ -1668,30 +1716,151 @@ export function fillComposerWithResult(
  * caret on the next line. A line-break failure must never turn a complete
  * prompt insertion into a partial Quick Action failure.
  */
-export function fillQuickActionComposerWithResult(
+export async function fillQuickActionComposerWithResult(
   document: Document,
   prompt: string,
   savedSelection?: ComposerSelection | null,
   expectedComposer?: ExpectedComposer,
-): QuickActionFillResult {
+): Promise<QuickActionFillResult> {
   const originalComposer = expectedComposer ?? activeComposer(document);
   const originalAnchor = originalComposer ? composerMountAnchor(originalComposer) : null;
   const routeIdentity = documentRouteIdentity(document);
+  const baselineText = originalComposer ? composerTextSnapshot(originalComposer) : "";
   const result = fillComposerWithResult(document, prompt, savedSelection, expectedComposer);
-  if (
-    result.status === "FILLED"
-    && originalComposer
-    && !/(?:\r\n|\n)$/.test(prompt)
-  ) {
-    const expectedText = composerTextSnapshot(originalComposer);
-    scheduleQuickActionCaretLineBreak(document, {
+  if (result.status === "BLOCKED") return result;
+  if (!originalComposer || !originalAnchor) {
+    return { status: "BLOCKED", reason: "COMPOSER_REPLACED" };
+  }
+
+  let committedComposer = await waitForQuickActionHostCommit(
+    document,
+    originalComposer,
+    originalAnchor,
+    routeIdentity,
+    composerTextSnapshot(originalComposer),
+  );
+
+  // A native edit can synchronously mutate the DOM and then be rolled back by
+  // the host's next render. Only retry when the composer is still in the same
+  // route/mount and the whole editor has returned to its exact empty baseline.
+  // Non-empty content, partial edits, selection replacement, and remounted
+  // composers with prior content are never replayed.
+  if (!committedComposer && originalComposer.isContentEditable) {
+    const retryComposer = resolveQuickActionCommitComposer(
+      document,
       originalComposer,
       originalAnchor,
       routeIdentity,
-      expectedText,
+    );
+    if (
+      retryComposer
+      && baselineText === ""
+      && composerTextSnapshot(retryComposer) === baselineText
+      && !composerNodeFailureReason(document, retryComposer)
+    ) {
+      const retrySelection = retryComposer === originalComposer ? savedSelection : null;
+      const retryResult = fillComposerWithResultUsingMode(
+        document,
+        prompt,
+        retrySelection,
+        retryComposer,
+        "DETERMINISTIC_FALLBACK",
+      );
+      if (retryResult.status === "BLOCKED") return retryResult;
+      const retryExpectedText = composerTextSnapshot(retryComposer);
+      committedComposer = await waitForQuickActionHostCommit(
+        document,
+        originalComposer,
+        originalAnchor,
+        routeIdentity,
+        retryExpectedText,
+      );
+    }
+  }
+
+  if (!committedComposer) {
+    const stillBoundComposer = resolveQuickActionCommitComposer(
+      document,
+      originalComposer,
+      originalAnchor,
+      routeIdentity,
+    );
+    return {
+      status: "BLOCKED",
+      reason: stillBoundComposer ? "HOST_COMMIT_NOT_PERSISTED" : "COMPOSER_REPLACED",
+    };
+  }
+
+  if (!/(?:\r\n|\n)$/.test(prompt)) {
+    scheduleQuickActionCaretLineBreak(document, {
+      originalComposer: committedComposer,
+      originalAnchor: composerMountAnchor(committedComposer),
+      routeIdentity,
+      expectedText: composerTextSnapshot(committedComposer),
     });
   }
-  return result;
+  return { status: "FILLED" };
+}
+
+async function waitForQuickActionHostCommit(
+  document: Document,
+  originalComposer: HTMLElement,
+  originalAnchor: HTMLElement,
+  routeIdentity: string,
+  expectedText: string,
+): Promise<HTMLElement | null> {
+  let matchingFrames = 0;
+  const startedAt = document.defaultView?.performance.now() ?? Date.now();
+  // ChatGPT can reconcile its controlled composer after a delayed render,
+  // well beyond the first couple of animation frames. Wait through the
+  // observed host-update window before declaring a native edit committed.
+  for (let frame = 0; frame < 100; frame += 1) {
+    await waitForQuickActionFrame(document);
+    const currentComposer = resolveQuickActionCommitComposer(
+      document,
+      originalComposer,
+      originalAnchor,
+      routeIdentity,
+    );
+    if (!currentComposer) return null;
+    if (composerTextSnapshot(currentComposer) === expectedText) {
+      matchingFrames += 1;
+      const now = document.defaultView?.performance.now() ?? Date.now();
+      if (matchingFrames >= 2 && now - startedAt >= 1_250) return currentComposer;
+    } else {
+      matchingFrames = 0;
+    }
+  }
+  return null;
+}
+
+function waitForQuickActionFrame(document: Document): Promise<void> {
+  const view = document.defaultView;
+  if (typeof view?.requestAnimationFrame === "function") {
+    return new Promise(resolve => view.requestAnimationFrame(() => resolve()));
+  }
+  if (view) return new Promise(resolve => view.setTimeout(resolve, 16));
+  return new Promise(resolve => queueMicrotask(resolve));
+}
+
+function resolveQuickActionCommitComposer(
+  document: Document,
+  originalComposer: HTMLElement,
+  originalAnchor: HTMLElement,
+  routeIdentity: string,
+): HTMLElement | null {
+  if (originalComposer.isConnected) {
+    if (composerMountAnchor(originalComposer) !== originalAnchor) return null;
+    return composerNodeFailureReason(document, originalComposer) ? null : originalComposer;
+  }
+  if (documentRouteIdentity(document) !== routeIdentity) return null;
+
+  const sameMountCandidates = visibleComposerCandidates(document)
+    .filter(({ composer }) => originalAnchor === composer || originalAnchor.contains(composer));
+  if (sameMountCandidates.length !== 1) return null;
+  const currentComposer = sameMountCandidates[0]?.composer;
+  if (!currentComposer || composerMountAnchor(currentComposer) !== originalAnchor) return null;
+  return composerNodeFailureReason(document, currentComposer) ? null : currentComposer;
 }
 
 interface QuickActionCaretLineBreakContext {
@@ -1871,6 +2040,7 @@ function fillComposerInternal(
   savedSelection: ComposerSelection | null | undefined,
   expectedComposer: ExpectedComposer | undefined,
   recordNativeTransaction: () => void,
+  mode: ComposerFillMode,
 ): QuickActionFillResult {
   const composer = expectedComposer ?? activeComposer(document);
   if (!composer) {
@@ -1913,6 +2083,19 @@ function fillComposerInternal(
     composer.focus();
     composer.setSelectionRange(start + prompt.length, start + prompt.length);
   } else if (composer.isContentEditable) {
+    if (mode === "DETERMINISTIC_FALLBACK") {
+      const emptyParagraph = composer.firstElementChild;
+      if (
+        composer.textContent === ""
+        && composer.children.length === 1
+        && emptyParagraph?.tagName === "P"
+        && emptyParagraph.hasAttribute("data-empty-paragraph")
+        && emptyParagraph.childNodes.length === 1
+        && emptyParagraph.firstChild?.nodeName === "BR"
+      ) {
+        emptyParagraph.remove();
+      }
+    }
     const selection = boundSelection ?? (expectedComposer ? null : captureComposerSelection(document));
     const savedRange = selection?.range && composer.contains(selection.range.commonAncestorContainer)
       ? selection.range.cloneRange()
@@ -1934,17 +2117,19 @@ function fillComposerInternal(
     // and retain separate line-break commands as their compatibility path.
     // Native commands dispatch input lifecycle themselves; avoid duplicate
     // synthetic input when a native transaction succeeds.
-    const nativeResult = insertNativeMultilineText(document, composer, prompt, recordNativeTransaction);
-    if (nativeResult === "SUCCESS") return { status: "FILLED" };
-    // If a native command already mutated the host before a later transaction
-    // failed, do not replay the whole prompt through the deterministic fallback
-    // (that would duplicate the prefix). Fail closed and let the caller report
-    // the blocked quick action.
-    if (nativeResult === "PARTIAL_FAILURE") {
-      return { status: "BLOCKED", reason: "PARTIAL_INSERT_ABORTED" };
+    if (mode === "HOST_NATIVE_FIRST") {
+      const nativeResult = insertNativeMultilineText(document, composer, prompt, recordNativeTransaction);
+      if (nativeResult === "SUCCESS") return { status: "FILLED" };
+      // If a native command already mutated the host before a later transaction
+      // failed, do not replay the whole prompt through the deterministic fallback
+      // (that would duplicate the prefix). Fail closed and let the caller report
+      // the blocked quick action.
+      if (nativeResult === "PARTIAL_FAILURE") {
+        return { status: "BLOCKED", reason: "PARTIAL_INSERT_ABORTED" };
+      }
+      const postNativeFailure = composerNodeFailureReason(document, composer);
+      if (postNativeFailure) return { status: "BLOCKED", reason: postNativeFailure };
     }
-    const postNativeFailure = composerNodeFailureReason(document, composer);
-    if (postNativeFailure) return { status: "BLOCKED", reason: postNativeFailure };
     // Older hosts/test DOMs may not expose execCommand. Only this deterministic
     // fallback emits synthetic events and materializes visible line breaks.
     if (!dispatchBeforeInput(composer, prompt, "insertText")) {

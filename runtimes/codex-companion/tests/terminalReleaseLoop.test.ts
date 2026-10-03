@@ -57,24 +57,25 @@ class LoopTransport implements CodexAppServerTransport {
   private emit(message: JsonRpcMessage): void { for (const handler of this.notifications) handler(message); }
 }
 
-test("terminal release loop carries one turn through terminal proof and release", async () => {
+test("terminal loop records one turn while retaining active writer custody", async () => {
   const transport = new LoopTransport();
-  const releaseProofs: Array<{ threadId: string; turnId: string; status: string }> = [];
+  const recordedProofs: Array<{ threadId: string; turnId: string; status: string }> = [];
   const delegate: CodexExecutionAdmission = new FailClosedAdmission();
-  delegate.releaseAfterTerminal = async (_binding, proof) => { releaseProofs.push(proof); };
+  delegate.recordTerminalAfterTurn = async (_binding, proof) => { recordedProofs.push(proof); };
   const operations: string[] = [];
   const admission = new AuthoritativeWorkContextAdmission({ read: async () => { operations.push("read"); return workContextReadback(); } }, delegate);
   const host = new CodexExecutionHost({ binding, repository, lease, transport, admission, repositoryPath: "/private/tmp/disposable" });
   const result = await runTerminalReleaseLoop({ host, authoritativeContext: admission, input: [{ type: "text", text: "bounded" }], timeoutMs: 1_000 });
   assert.equal(result.turnId, "turn-loop");
   assert.deepEqual(result.terminalProof, { threadId: "thread-loop", turnId: "turn-loop", status: "completed" });
-  assert.equal(result.released, true);
-  assert.equal(result.releaseContext.status, "PROVEN");
-  assert.equal(result.releaseContext.operation, "RELEASE");
+  assert.equal(result.terminalRecorded, true);
+  assert.equal(result.released, false);
+  assert.equal(result.terminalContext.status, "PROVEN");
+  assert.equal(result.terminalContext.operation, "TERMINAL_RESULT");
   assert.equal(result.successorExecutionAuthorized, false);
   assert.equal(result.successorAdmission, "BLOCKED_UNTIL_SOURCE_CUSTODY_CLOSED");
   assert.equal(result.custodyDecision, null);
-  assert.deepEqual(releaseProofs, [result.terminalProof]);
+  assert.deepEqual(recordedProofs, [result.terminalProof]);
   assert.deepEqual(transport.requests, ["thread/start", "turn/start"]);
   assert.deepEqual(operations, ["read", "read", "read", "read"]);
 });

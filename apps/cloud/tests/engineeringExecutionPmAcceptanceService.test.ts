@@ -1,5 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
-import { recordEngineeringExecutionPmAcceptance } from "../src/engineeringExecutionPmAcceptanceService.js";
+import { createHash } from "node:crypto";
+import {
+  materializeEngineeringExecutionPmAcceptanceV2Evidence,
+  recordEngineeringExecutionPmAcceptance,
+} from "../src/engineeringExecutionPmAcceptanceService.js";
 
 const organizationId = "11111111-1111-4111-8111-111111111111";
 const workspaceId = "22222222-2222-4222-8222-222222222222";
@@ -28,7 +32,17 @@ function makeFixture(options: {
   claimClassificationReason?: string;
   evidenceAgeMs?: number;
   existingAcceptance?: Record<string, unknown> | null;
+  candidateContentDigest?: string;
 } = {}) {
+  const reviewedCandidate = options.candidateContentDigest
+    ? {
+        custodyRevision: candidate.custodyRevision,
+        baselineCommit: candidate.baselineCommit,
+        candidateContentDigest: options.candidateContentDigest,
+        diffSha256: candidate.diffSha256,
+        changedPathsDigest: candidate.changedPathsDigest,
+      }
+    : candidate;
   const job = {
     id: jobId,
     organizationId,
@@ -40,7 +54,11 @@ function makeFixture(options: {
     targetDeviceId: deviceId,
     executionRunId,
     status: "COMPLETED",
-    terminalResult: { executionRunId, terminalProofDigest },
+    terminalResult: {
+      executionRunId,
+      terminalProofDigest,
+      ...(options.candidateContentDigest ? { candidateContentDigest: options.candidateContentDigest } : {}),
+    },
   };
   const verification = {
     id: verificationId,
@@ -82,7 +100,9 @@ function makeFixture(options: {
       terminalProofDigest,
       custodyRevision: candidate.custodyRevision,
       baselineCommit: candidate.baselineCommit,
-      escrowDigest: candidate.escrowDigest,
+      ...(options.candidateContentDigest
+        ? { candidateContentDigest: options.candidateContentDigest }
+        : { escrowDigest: candidate.escrowDigest }),
       diffSha256: candidate.diffSha256,
       changedPathsDigest: candidate.changedPathsDigest,
     },
@@ -105,7 +125,7 @@ function makeFixture(options: {
     auditEvent: { create: vi.fn(async ({ data }: { data: Record<string, unknown> }) => data) },
   };
   const prisma = { $transaction: async (callback: (value: typeof tx) => unknown) => callback(tx) };
-  return { prisma, tx };
+  return { prisma, tx, reviewedCandidate };
 }
 
 function request(overrides: Record<string, unknown> = {}) {
@@ -226,5 +246,36 @@ describe("EngineeringExecution PM acceptance persistence", () => {
     const stale = makeFixture({ evidenceAgeMs: 25 * 60 * 60 * 1_000 });
     await expect(recordEngineeringExecutionPmAcceptance(stale.prisma as any, request()))
       .rejects.toMatchObject({ code: "EXECUTION_PM_ACCEPTANCE_EVIDENCE_STALE" });
+  });
+
+  it("records V2 PM acceptance against candidate content identity without requiring a final escrow digest", async () => {
+    const candidateContentDigest = "4".repeat(64);
+    const { prisma, tx, reviewedCandidate } = makeFixture({ candidateContentDigest });
+    const result = await recordEngineeringExecutionPmAcceptance(prisma as any, request({ reviewedCandidate }));
+
+    expect(result.reviewedCandidate).toEqual(reviewedCandidate);
+    const persisted = await tx.engineeringExecutionPmAcceptance.create.mock.results[0]?.value as Record<string, any>;
+    expect(persisted.reviewedCandidateSchemaVersion).toBe(2);
+    expect(persisted.reviewedEscrowDigest).toBeNull();
+    expect(persisted.reviewedCandidateContentDigest).toBe(candidateContentDigest);
+
+    const bytes = materializeEngineeringExecutionPmAcceptanceV2Evidence(persisted);
+    expect(createHash("sha256").update(bytes).digest("hex")).toBe(persisted.decisionDigest);
+    expect(() => materializeEngineeringExecutionPmAcceptanceV2Evidence({
+      ...persisted,
+      reviewedCandidateContentDigest: "5".repeat(64),
+    })).toThrow(/does not match its canonical V2 evidence/);
+  });
+
+  it("rejects V2 acceptance when terminal candidate identity is absent or different", async () => {
+    const candidateContentDigest = "4".repeat(64);
+    const wrong = makeFixture({ candidateContentDigest: "5".repeat(64) });
+    await expect(recordEngineeringExecutionPmAcceptance(wrong.prisma as any, request({ reviewedCandidate: {
+      custodyRevision: candidate.custodyRevision,
+      baselineCommit: candidate.baselineCommit,
+      candidateContentDigest,
+      diffSha256: candidate.diffSha256,
+      changedPathsDigest: candidate.changedPathsDigest,
+    } }))).rejects.toMatchObject({ code: "EXECUTION_PM_ACCEPTANCE_TERMINAL_MISMATCH" });
   });
 });

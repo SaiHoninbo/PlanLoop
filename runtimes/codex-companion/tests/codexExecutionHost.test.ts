@@ -154,12 +154,12 @@ test("replacement requires terminal proof, fresh HEAD, exact active lease, and a
   await assert.doesNotReject(() => executionHost.assertReplacementAllowed({ previousTerminal: true, freshRepository: { head: "head-2" }, previousFencingToken: 7, replacement: { ...binding, expectedHead: "head-2", fencingToken: 8 }, replacementLease: { ...lease, fencingToken: 8 } }));
 });
 
-test("release requires exact terminal proof", async () => {
+test("terminal recording requires exact terminal proof", async () => {
   const { host: executionHost } = host();
   await executionHost.start();
   await executionHost.startTurn([{ type: "text", text: "bounded" }]);
   await executionHost.fenceAndInterrupt();
-  await assert.rejects(() => executionHost.releaseAfterTerminal({ threadId: "thread-1", turnId: "other-turn", status: "interrupted" }), /terminal proof does not exactly match/);
-  await assert.rejects(() => executionHost.releaseAfterTerminal({ threadId: "thread-1", turnId: "turn-1", status: "running" as never }), /terminal proof does not exactly match/);
-  await assert.doesNotReject(() => executionHost.releaseAfterTerminal({ threadId: "thread-1", turnId: "turn-1", status: "interrupted" }));
+  await assert.rejects(() => executionHost.recordTerminalAfterTurn({ threadId: "thread-1", turnId: "other-turn", status: "interrupted" }), /terminal proof does not exactly match/);
+  await assert.rejects(() => executionHost.recordTerminalAfterTurn({ threadId: "thread-1", turnId: "turn-1", status: "running" as never }), /terminal proof does not exactly match/);
+  await assert.doesNotReject(() => executionHost.recordTerminalAfterTurn({ threadId: "thread-1", turnId: "turn-1", status: "interrupted" }));
 });

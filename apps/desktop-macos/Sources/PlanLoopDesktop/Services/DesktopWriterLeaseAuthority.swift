@@ -9,7 +9,7 @@ protocol DesktopWriterLeaseAuthorityCloudAPI: Sendable {
         repositoryBindingId: String,
     ) async throws -> DesktopWriterLeaseCustodyReadback
 
-    func releaseWriterLease(
+    func recordWriterLeaseTerminal(
         accessToken: String,
         workspaceId: String,
         repositoryBindingId: String,
@@ -18,11 +18,33 @@ protocol DesktopWriterLeaseAuthorityCloudAPI: Sendable {
         expectedFencingToken: Int,
         expectedLeaseDigest: String,
         terminalProofDigest: String,
+        candidateContentDigest: String?,
         canonicalHead: String,
         changedPathsDigest: String,
         executionStatus: String?,
         testSummary: String?,
         buildSummary: String?,
+    ) async throws -> DesktopWriterLeaseCustodyReadback
+
+    func releaseWriterLease(
+        accessToken: String,
+        workspaceId: String,
+        goalId: String,
+        jobId: String,
+        executionRunId: String,
+        repositoryBindingId: String,
+        leaseId: String,
+        expectedEpoch: Int,
+        expectedFencingToken: Int,
+        expectedLeaseDigest: String,
+        terminalProofDigest: String,
+        candidateContentDigest: String?,
+        canonicalHead: String,
+        changedPathsDigest: String,
+        executionStatus: String?,
+        testSummary: String?,
+        buildSummary: String?,
+        integrationCustodyRevision: Int,
     ) async throws -> DesktopWriterLeaseCustodyReadback
 }
 
@@ -49,6 +71,186 @@ struct EngineeringExecutionJobResultReadback: Decodable, Equatable, Sendable {
     let terminalAt: String
 }
 
+struct EngineeringExecutionPmAcceptanceCandidateReadback: Decodable, Equatable, Sendable {
+    let custodyRevision: Int
+    let baselineCommit: String
+    /// Exactly one is present: legacy V1 escrow identity or V2 candidate identity.
+    let escrowDigest: String?
+    let candidateContentDigest: String?
+    let diffSha256: String
+    let changedPathsDigest: String
+}
+
+/// Bounded projection of the existing owner/admin-only PM acceptance
+/// readback. It contains no evidence payloads, bearer material, or free-form
+/// decision detail.
+struct EngineeringExecutionPmAcceptanceReadback: Decodable, Equatable, Sendable {
+    let id: String
+    let organizationId: String
+    let workspaceId: String
+    let goalId: String
+    let jobId: String
+    let goalVersionId: String
+    let repositoryBindingId: String
+    let repositoryId: String
+    let deviceId: String
+    let executionRunId: String
+    let terminalProofDigest: String
+    let reviewedCandidate: EngineeringExecutionPmAcceptanceCandidateReadback
+    let decision: String
+    let decisionDigest: String
+    let auditEventId: String
+    let decidedAt: String
+}
+
+struct AcceptedCandidateEscrowFileIdentityV1: Codable, Equatable, Sendable {
+    let path: String
+    let byteLength: Int
+    let sha256: String
+}
+
+struct AcceptedCandidateEscrowAuthorityManifestReadback: Decodable, Equatable, Sendable {
+    let schemaVersion: Int
+    let status: String
+    let organizationId: String
+    let workspaceId: String
+    let goalId: String
+    let goalVersionId: String
+    let repositoryBindingId: String
+    let repositoryId: String
+    let deviceId: String
+    let jobId: String
+    let executionRunId: String
+    let terminalProofDigest: String
+    let candidateContentDigest: String
+    let custodyRevision: Int
+    let baselineCommit: String
+    let acceptedDiffSha256: String
+    let changedPathsDigest: String
+    let changedPaths: [String]
+    let files: [AcceptedCandidateEscrowFileIdentityV1]
+    let reviewEvidenceSetDigest: String
+    let verifierEvidenceDigest: String
+    let pmAcceptanceDigest: String
+    let candidateIdentityPreserved: Bool
+    let exactBytesRecovered: Bool
+    let durableEscrowProven: Bool
+    let escrowDigest: String
+}
+
+struct AcceptedCandidateEscrowAuthorityReadback: Decodable, Equatable, Sendable {
+    let id: String
+    let organizationId: String
+    let workspaceId: String
+    let goalId: String
+    let goalVersionId: String
+    let repositoryBindingId: String
+    let repositoryId: String
+    let deviceId: String
+    let jobId: String
+    let executionRunId: String
+    let pmAcceptanceId: String
+    let terminalProofDigest: String
+    let candidateContentDigest: String
+    let custodyRevision: Int
+    let baselineCommit: String
+    let acceptedDiffSha256: String
+    let changedPathsDigest: String
+    let reviewEvidenceSetDigest: String
+    let verifierEvidenceDigest: String
+    let pmAcceptanceDigest: String
+    let acceptedEscrowDigest: String
+    let durableEscrowProven: Bool
+    let manifest: AcceptedCandidateEscrowAuthorityManifestReadback
+    let requestDigest: String
+    let auditEventId: String
+    let createdAt: String
+}
+
+/// Minimal immutable execution facts retained after the exact terminal proof,
+/// WriterLease release, and Cloud Job result have all been accepted. This does
+/// not contain candidate bytes, escrow facts, bearer material, or free-form
+/// summaries.
+struct DesktopVerifiedTerminalExecutionContext: Codable, Equatable, Sendable {
+    let organizationId: String
+    let workspaceId: String
+    let sessionId: String
+    let membershipId: String
+    let deviceId: String
+    let intentId: String
+    let repositoryId: String
+    let goalId: String
+    let goalVersionId: String
+    let repositoryBindingId: String
+    let authorityRevision: Int
+    let engineeringExecutionJobId: String
+    let executionRunId: String
+    let writerLeaseId: String
+    let writerEpoch: Int
+    let writerFencingToken: Int
+    let expectedHead: String
+    let terminalProofDigest: String
+    let terminalStatus: String
+    let canonicalHead: String
+    let changedPathsDigest: String
+    var candidateContentDigest: String? = nil
+    var repositoryObservation: DesktopExecutionAdmissionRepositoryObservation? = nil
+    var workspaceObservation: DesktopExecutionOwnerProtocolV2.WorkspaceObservation? = nil
+    let retainedAt: String
+
+    var key: String { "\(engineeringExecutionJobId.lowercased()):\(executionRunId.lowercased())" }
+
+    var isValid: Bool {
+        let uuids = [organizationId, workspaceId, sessionId, membershipId, deviceId, repositoryId, goalId,
+                     goalVersionId, repositoryBindingId, engineeringExecutionJobId, executionRunId]
+        let digest = "^[a-f0-9]{64}$"
+        let commit = "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
+        let repositoryObservationValid = repositoryObservation.map { observation in
+            observation.isValid && observation.head.caseInsensitiveCompare(expectedHead) == .orderedSame
+        } ?? true
+        let workspaceObservationValid = workspaceObservation.map { observation in
+            let branchValid = observation.branchRef.map {
+                $0.range(of: "^[A-Za-z0-9._/-]{1,255}$", options: .regularExpression) != nil && !$0.contains("..")
+            } ?? true
+            let statusDigestValid = observation.worktreeStatusDigest.map {
+                $0.range(of: digest, options: .regularExpression) != nil
+            } ?? true
+            let identityValid = observation.workspaceIdentity.map { identity in
+                identity.pathDigest.range(of: digest, options: .regularExpression) != nil
+                    && identity.device.range(of: "^[0-9]{1,32}$", options: .regularExpression) != nil
+                    && identity.inode.range(of: "^[0-9]{1,32}$", options: .regularExpression) != nil
+                    && (UInt64(identity.inode) ?? 0) > 0
+            } ?? true
+            return branchValid && statusDigestValid && identityValid
+                && ["CLEAN", "DIRTY"].contains(observation.worktreeState)
+                && ["EMPTY", "CONTAMINATED", "UNKNOWN"].contains(observation.indexState)
+                && observation.currentHead.range(of: commit, options: .regularExpression) != nil
+                && observation.currentHead.caseInsensitiveCompare(canonicalHead) == .orderedSame
+        } ?? true
+        let timestampFormatter = ISO8601DateFormatter()
+        timestampFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return uuids.allSatisfy { UUID(uuidString: $0) != nil }
+            && intentId.range(of: "^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$", options: .regularExpression) != nil
+            && writerLeaseId.range(of: "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$", options: .regularExpression) != nil
+            && authorityRevision > 0 && writerEpoch > 0 && writerFencingToken > 0
+            && expectedHead.range(of: commit, options: .regularExpression) != nil
+            && canonicalHead.range(of: commit, options: .regularExpression) != nil
+            && terminalProofDigest.range(of: digest, options: .regularExpression) != nil
+            && changedPathsDigest.range(of: digest, options: .regularExpression) != nil
+            && (candidateContentDigest == nil || candidateContentDigest?.range(of: digest, options: .regularExpression) != nil)
+            && repositoryObservationValid
+            && workspaceObservationValid
+            && terminalStatus == "COMPLETED"
+            && timestampFormatter.date(from: retainedAt) != nil
+    }
+}
+
+struct DesktopPendingGoalGitCustodyReadback: Codable, Equatable, Sendable {
+    let terminalContext: DesktopVerifiedTerminalExecutionContext
+    var preparedCustodyObservationRequest: PreparedGoalGitCustodyObservationRequest? = nil
+    var custodyObservationReceipt: GoalGitCustodyObservationCloudReadback? = nil
+}
+
 protocol DesktopEngineeringExecutionJobCloudAPI: Sendable {
     func claimPendingEngineeringExecutionJob(
         accessToken: String,
@@ -69,10 +271,106 @@ protocol DesktopEngineeringExecutionJobCloudAPI: Sendable {
         finalHead: String,
         changedPathsDigest: String,
         terminalProofDigest: String,
+        candidateContentDigest: String?,
         testSummary: String?,
         buildSummary: String?,
         failureReason: String?,
     ) async throws -> EngineeringExecutionJobResultReadback
+
+    func fetchEngineeringExecutionPmAcceptance(
+        accessToken: String,
+        workspaceId: String,
+        jobId: String,
+        executionRunId: String,
+    ) async throws -> EngineeringExecutionPmAcceptanceReadback?
+
+    func composeAcceptedCandidateEscrowAuthority(
+        accessToken: String,
+        workspaceId: String,
+        jobId: String,
+        executionRunId: String,
+        terminalProofDigest: String,
+        changedPaths: [String],
+        files: [AcceptedCandidateEscrowFileIdentityV1],
+        idempotencyKey: String,
+    ) async throws -> AcceptedCandidateEscrowAuthorityReadback
+
+    func fetchAcceptedCandidateEscrowAuthority(
+        accessToken: String,
+        workspaceId: String,
+        jobId: String,
+        executionRunId: String,
+    ) async throws -> AcceptedCandidateEscrowAuthorityReadback?
+
+    func fetchExternalDurableEscrowAdmission(
+        accessToken: String,
+        workspaceId: String,
+        jobId: String,
+        executionRunId: String,
+        acceptedAuthority: AcceptedCandidateEscrowAuthorityReadback,
+        terminalContext: DesktopVerifiedTerminalExecutionContext,
+    ) async throws -> CloudVerifiedExternalDurableEscrowAdmissionV1?
+
+    func prepareGoalGitCustodyObservation(
+        facts: GoalGitCustodyObservationV1Facts,
+        acceptedAuthority: AcceptedCandidateEscrowAuthorityReadback?,
+        externalDurableAdmission: CloudVerifiedExternalDurableEscrowAdmissionV1?,
+        terminalContext: DesktopVerifiedTerminalExecutionContext?,
+    ) async throws -> PreparedGoalGitCustodyObservationRequest
+
+    func submitGoalGitCustodyObservation(
+        _ preparedRequest: PreparedGoalGitCustodyObservationRequest,
+    ) async throws -> GoalGitCustodyObservationCloudReadback
+}
+
+extension DesktopEngineeringExecutionJobCloudAPI {
+    func composeAcceptedCandidateEscrowAuthority(
+        accessToken: String,
+        workspaceId: String,
+        jobId: String,
+        executionRunId: String,
+        terminalProofDigest: String,
+        changedPaths: [String],
+        files: [AcceptedCandidateEscrowFileIdentityV1],
+        idempotencyKey: String,
+    ) async throws -> AcceptedCandidateEscrowAuthorityReadback {
+        throw CloudDeviceClientError.invalidResponse
+    }
+
+    func fetchAcceptedCandidateEscrowAuthority(
+        accessToken: String,
+        workspaceId: String,
+        jobId: String,
+        executionRunId: String,
+    ) async throws -> AcceptedCandidateEscrowAuthorityReadback? {
+        throw CloudDeviceClientError.invalidResponse
+    }
+
+    func fetchExternalDurableEscrowAdmission(
+        accessToken: String,
+        workspaceId: String,
+        jobId: String,
+        executionRunId: String,
+        acceptedAuthority: AcceptedCandidateEscrowAuthorityReadback,
+        terminalContext: DesktopVerifiedTerminalExecutionContext,
+    ) async throws -> CloudVerifiedExternalDurableEscrowAdmissionV1? {
+        throw CloudDeviceClientError.invalidResponse
+    }
+
+    func prepareGoalGitCustodyObservation(
+        facts: GoalGitCustodyObservationV1Facts,
+        acceptedAuthority: AcceptedCandidateEscrowAuthorityReadback?,
+        externalDurableAdmission: CloudVerifiedExternalDurableEscrowAdmissionV1?,
+        terminalContext: DesktopVerifiedTerminalExecutionContext?,
+    ) async throws -> PreparedGoalGitCustodyObservationRequest {
+        throw CloudDeviceClientError.invalidResponse
+    }
+
+    func submitGoalGitCustodyObservation(
+        _ preparedRequest: PreparedGoalGitCustodyObservationRequest,
+    ) async throws -> GoalGitCustodyObservationCloudReadback {
+        throw CloudDeviceClientError.invalidResponse
+    }
 }
 
 struct DesktopWriterLeaseCustodyReadback: Decodable, Equatable, Sendable {

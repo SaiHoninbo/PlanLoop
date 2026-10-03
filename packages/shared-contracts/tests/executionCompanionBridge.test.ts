@@ -158,6 +158,15 @@ describe("execution companion bridge contracts", () => {
     );
     expect(parsed.writerLease.executionRunId).toBe("run-1");
     expect(parsed.writerLease.allowedRelativePaths).toEqual(["packages/shared-contracts"]);
+    const exactJobId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    expect(parseExecutionAdmissionBinding(
+      executionAdmissionBinding({ engineeringExecutionJobId: exactJobId }),
+      Date.parse("2099-01-01T00:01:00.000Z"),
+    ).engineeringExecutionJobId).toBe(exactJobId);
+    expect(() => parseExecutionAdmissionBinding(
+      executionAdmissionBinding({ engineeringExecutionJobId: "" }),
+      Date.parse("2099-01-01T00:01:00.000Z"),
+    )).toThrow(/engineeringExecutionJobId/);
     expect(() => parseExecutionAdmissionBinding(
       { ...executionAdmissionBinding(), bearerToken: "must-not-cross" },
       Date.parse("2099-01-01T00:01:00.000Z"),

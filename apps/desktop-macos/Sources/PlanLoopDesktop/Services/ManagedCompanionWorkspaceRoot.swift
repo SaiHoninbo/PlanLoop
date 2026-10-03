@@ -32,6 +32,11 @@ final class ManagedCompanionWorkspaceRoot {
             .appendingPathComponent("codex-home", isDirectory: true)
     }
 
+    var candidateBytesURL: URL? {
+        managedCompanionDirectoryURL?
+            .appendingPathComponent("candidate-bytes-v1", isDirectory: true)
+    }
+
     private var managedCompanionDirectoryURL: URL? {
         applicationSupportDirectory?
             .appendingPathComponent("PlanLoop Desktop", isDirectory: true)
@@ -59,6 +64,17 @@ final class ManagedCompanionWorkspaceRoot {
         }
         _ = try preparePrivateDirectory(managedCompanionDirectoryURL)
         return try preparePrivateDirectory(codexHomeURL)
+    }
+
+    /// Persistent private local storage for content-addressed candidate bytes.
+    /// This is local persistence only and is not an external-durability claim.
+    @discardableResult
+    func prepareCandidateBytesRoot() throws -> URL {
+        guard let managedCompanionDirectoryURL else {
+            throw ManagedCompanionWorkspaceRootError.applicationSupportDirectoryUnavailable
+        }
+        _ = try preparePrivateDirectory(managedCompanionDirectoryURL)
+        return try preparePrivateDirectory(candidateBytesURL)
     }
 
     private func preparePrivateDirectory(_ directory: URL?) throws -> URL {

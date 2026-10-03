@@ -33,6 +33,11 @@ export interface IsolatedWorkspaceProvider {
   /** Write-capable managed ingress must use a Goal-owned named branch. */
   createNamed?(expectedHead: string, branchRef: string): Promise<IsolatedWorkspace & { branchRef: string }>;
   readHead(workspacePath: string): Promise<string>;
+  /** Read-only terminal metadata from the exact isolated workspace. */
+  readBranch?(workspacePath: string): Promise<string | null>;
+  readWorktreeStatusDigest?(workspacePath: string): Promise<string>;
+  readIndexState?(workspacePath: string): Promise<"EMPTY" | "CONTAMINATED">;
+  readWorkspaceIdentity?(workspacePath: string): Promise<{ pathDigest: string; device: string; inode: string }>;
   readChangedPaths(workspacePath: string): Promise<readonly string[]>;
   /** Read changed paths together with content/type digests for drift detection. */
   readChangedPathSnapshots(workspacePath: string): Promise<readonly ChangedPathSnapshot[]>;
@@ -181,6 +186,29 @@ export class GitIsolatedWorkspaceProvider implements IsolatedWorkspaceProvider {
   async readBranch(workspacePath: string): Promise<string | null> {
     const value = (await this.run(["symbolic-ref", "--quiet", "--short", "HEAD"], resolve(workspacePath))).stdout.trim();
     return value || null;
+  }
+
+  async readWorktreeStatusDigest(workspacePath: string): Promise<string> {
+    const value = (await this.run(["status", "--porcelain=v1", "--untracked-files=all", "-z"], resolve(workspacePath))).stdout;
+    return createHash("sha256").update(value, "utf8").digest("hex");
+  }
+
+  async readIndexState(workspacePath: string): Promise<"EMPTY" | "CONTAMINATED"> {
+    const value = (await this.run(["diff", "--cached", "--name-only", "-z", "--"], resolve(workspacePath))).stdout;
+    return value.length === 0 ? "EMPTY" : "CONTAMINATED";
+  }
+
+  async readWorkspaceIdentity(workspacePath: string): Promise<{ pathDigest: string; device: string; inode: string }> {
+    const path = resolve(workspacePath);
+    const stat = await lstat(path);
+    if (!stat.isDirectory() || stat.isSymbolicLink() || stat.dev < 0 || stat.ino < 1) {
+      throw new Error("ISOLATED_WORKSPACE_IDENTITY_INVALID");
+    }
+    return {
+      pathDigest: createHash("sha256").update(path, "utf8").digest("hex"),
+      device: String(stat.dev),
+      inode: String(stat.ino),
+    };
   }
 
   async readChangedPaths(workspacePath: string): Promise<readonly string[]> {

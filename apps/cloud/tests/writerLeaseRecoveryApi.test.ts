@@ -9,6 +9,8 @@ import { computeWriterLeaseDigest } from "@planloop/shared-contracts";
 
 const organizationId = "11111111-1111-4111-8111-111111111111";
 const workspaceId = "22222222-2222-4222-8222-222222222222";
+const goalId = "33333333-3333-4333-8333-333333333333";
+const jobId = "44444444-4444-4444-8444-444444444444";
 const repositoryBindingId = "binding-0809";
 const lease = {
   contractVersion: 1 as const,
@@ -16,7 +18,7 @@ const lease = {
   leaseId: "lease-0809",
   ownerId: "writer-0809",
   repositoryBindingId,
-  executionRunId: "run-0809",
+  executionRunId: "99999999-9999-4999-8999-999999999999",
   scopeDigest: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
   expectedHead: "596d4c567197159cf66e525292a3c659f05e0871",
   allowedRelativePaths: ["apps/browser-extension/src", "apps/cloud/src", "packages/shared-contracts"],
@@ -88,11 +90,16 @@ describe("Writer lease custody recovery HTTP boundary", () => {
     const activeLease = { ...lease, expiresAt: "2099-08-27T01:00:00.000Z", renewBy: "2099-08-27T00:50:00.000Z" };
     const store = new InMemoryWriterLeaseCustodyStore();
     store.seedLease({ organizationId, workspaceId, lease: activeLease });
+    const terminalProofDigest = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+    const changedPathsDigest = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    const candidateContentDigest = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+    const terminalResponseAt = new Date(Date.now() - 3_000).toISOString();
     const server = app(store);
-    const response = await server.inject({
+    const headers = { authorization: `Bearer ${await token()}` };
+    const terminal = await server.inject({
       method: "POST",
-      url: "/v1/writer-leases/release",
-      headers: { authorization: `Bearer ${await token()}` },
+      url: "/v1/writer-leases/terminal",
+      headers,
       payload: {
         workspaceId,
         repositoryBindingId,
@@ -100,10 +107,64 @@ describe("Writer lease custody recovery HTTP boundary", () => {
         expectedEpoch: activeLease.epoch,
         expectedFencingToken: activeLease.fencingToken,
         expectedLeaseDigest: computeWriterLeaseDigest(activeLease),
-        terminalProofDigest: "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        terminalProofDigest,
         canonicalHead: activeLease.expectedHead,
-        changedPathsDigest: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        changedPathsDigest,
+        candidateContentDigest,
+        executionStatus: "completed",
       },
+    });
+    expect(terminal.statusCode).toBe(200);
+    expect(terminal.json()).toMatchObject({ resolutionStatus: "ACTIVE", writerAuthority: "ACTIVE" });
+    const releasePayload = {
+      workspaceId,
+      goalId,
+      jobId,
+      executionRunId: activeLease.executionRunId,
+      integrationCustodyRevision: 1,
+      repositoryBindingId,
+      leaseId: activeLease.leaseId,
+      expectedEpoch: activeLease.epoch,
+      expectedFencingToken: activeLease.fencingToken,
+      expectedLeaseDigest: computeWriterLeaseDigest(activeLease),
+      terminalProofDigest,
+      canonicalHead: activeLease.expectedHead,
+      changedPathsDigest,
+      candidateContentDigest,
+      executionStatus: "completed",
+      testSummary: null,
+      buildSummary: null,
+    };
+    const prematureRelease = await server.inject({
+      method: "POST",
+      url: "/v1/writer-leases/release",
+      headers,
+      payload: releasePayload,
+    });
+    expect(prematureRelease.statusCode).toBe(409);
+
+    store.setIntegrationProofForTests({
+      organizationId,
+      workspaceId,
+      repositoryBindingId,
+      goalId,
+      jobId,
+      executionRunId: activeLease.executionRunId,
+      writerLeaseId: activeLease.leaseId,
+      writerEpoch: activeLease.epoch,
+      writerFencingToken: activeLease.fencingToken,
+      terminalProofDigest,
+      candidateContentDigest,
+      custodyId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      revision: 1,
+      decisionDigest: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      observedAt: terminalResponseAt,
+    });
+    const response = await server.inject({
+      method: "POST",
+      url: "/v1/writer-leases/release",
+      headers,
+      payload: releasePayload,
     });
     expect(response.statusCode).toBe(200);
     expect(response.json()).toMatchObject({ resolutionStatus: "FENCED", writerAuthority: "RELEASED", reason: "LEASE_RELEASED" });

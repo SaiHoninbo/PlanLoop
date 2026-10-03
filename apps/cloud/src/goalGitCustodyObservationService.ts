@@ -7,12 +7,16 @@ import {
   evaluateGoalGitCustody,
   isRelativePathWithinAllowedPath,
   parseGoalGitCustodyObservationV1,
+  verifyAcceptedCandidateEscrowManifestV2,
   type GoalGitCustodyEvaluationInput,
   type GoalGitCustodyWriterAuthority,
   type GoalGitCustodyObservationV1Envelope,
   type GoalGitCustodyObservationV1Facts,
 } from "@planloop/shared-contracts";
 import { CloudDomainError } from "./errors.js";
+import { readAcceptedCandidateEscrowAuthority } from "./acceptedCandidateEscrowAuthorityService.js";
+import { readExternalDurableEscrowAdmission, type ExternalDurableEscrowAdmissionReadback } from "./externalDurableEscrowAdmissionService.js";
+import { materializeEngineeringExecutionPmAcceptanceV2Evidence } from "./engineeringExecutionPmAcceptanceService.js";
 import { recordGoalGitCustodyRevision } from "./goalGitCustodyService.js";
 import { readWriterLeaseCustody, type WriterLeaseCustodyScope, type WriterLeaseCustodyStore } from "./writerLeaseRecoveryService.js";
 
@@ -83,8 +87,93 @@ export function deriveGoalGitCustodyEscrowProofs(input: {
   };
 }
 
+export function deriveGoalGitCustodyDurableEscrowProof(input: {
+  signedObservationProof: boolean;
+  acceptedAuthorityDurableEscrowProven: unknown;
+}): boolean {
+  return input.signedObservationProof && input.acceptedAuthorityDurableEscrowProven === true;
+}
+
+export function deriveGoalGitCustodyExternalDurableAdmissionProof(input: {
+  signedObservationProof: boolean;
+  externalAdmissionDurableEscrowProven: unknown;
+}): boolean {
+  return input.signedObservationProof && input.externalAdmissionDurableEscrowProven === true;
+}
+
 function sameStrings(left: readonly string[], right: readonly string[]): boolean {
   return JSON.stringify(sortedUnique(left)) === JSON.stringify(sortedUnique(right));
+}
+
+function sameEscrowFiles(
+  left: readonly { path: string; sha256: string; byteLength: number }[],
+  right: readonly { path: string; sha256: string; byteLength: number }[],
+): boolean {
+  const normalize = (files: readonly { path: string; sha256: string; byteLength: number }[]) => files
+    .map(file => ({ path: file.path, sha256: file.sha256.toLowerCase(), byteLength: file.byteLength }))
+    .sort((a, b) => a.path.localeCompare(b.path));
+  return JSON.stringify(normalize(left)) === JSON.stringify(normalize(right));
+}
+
+export function externalDurableAdmissionMatchesCustody(input: {
+  admission: ExternalDurableEscrowAdmissionReadback | null;
+  facts: GoalGitCustodyObservationV1Facts;
+  acceptedAuthority: JsonRecord;
+  writerLease: { leaseId: string; epoch: number; fencingToken: number };
+}): boolean {
+  const admission = input.admission;
+  const { facts, acceptedAuthority, writerLease } = input;
+  return Boolean(admission
+    && admission.schemaVersion === 1
+    && admission.purpose === "EXTERNAL_DURABLE_ESCROW_ADMISSION"
+    && admission.durableEscrowProven === true
+    && admission.organizationId === facts.organizationId
+    && admission.workspaceId === facts.workspaceId
+    && admission.goalId === facts.goalId
+    && admission.goalVersionId === facts.goalVersionId
+    && admission.repositoryBindingId === facts.repositoryBindingId
+    && admission.repositoryId === facts.repositoryId
+    && admission.deviceId === facts.deviceId
+    && admission.jobId === facts.engineeringExecutionJobId
+    && admission.executionRunId === facts.executionRunId
+    && admission.writerLeaseId === writerLease.leaseId
+    && admission.writerLeaseId === facts.writerLeaseId
+    && admission.writerEpoch === writerLease.epoch
+    && admission.writerFencingToken === writerLease.fencingToken
+    && admission.terminalProofDigest === facts.terminalProofDigest
+    && admission.custodyRevision === facts.custodyRevision
+    && admission.baselineCommit.toLowerCase() === facts.baselineCommit.toLowerCase()
+    && admission.candidateContentDigest.toLowerCase() === facts.observation.currentCandidateBytesDigest.toLowerCase()
+    && admission.candidateContentDigest.toLowerCase() === facts.observation.escrowBytesDigest.toLowerCase()
+    && admission.acceptedDiffSha256.toLowerCase() === facts.diffSha256.toLowerCase()
+    && admission.changedPathsDigest.toLowerCase() === facts.changedPathsDigest.toLowerCase()
+    && admission.acceptedEscrowDigest.toLowerCase() === facts.escrowDigest.toLowerCase()
+    && admission.manifestDigest.toLowerCase() === admission.acceptedEscrowDigest.toLowerCase()
+    && facts.observation.escrowStorageClass === "EXTERNAL_DURABLE"
+    && facts.observation.escrowManifestDigest?.toLowerCase() === admission.manifestDigest.toLowerCase()
+    && admission.writeObjectBytesDigest.toLowerCase() === admission.readbackObjectBytesDigest.toLowerCase()
+    && acceptedAuthority.durableEscrowProven === false
+    && acceptedAuthority.organizationId === admission.organizationId
+    && acceptedAuthority.workspaceId === admission.workspaceId
+    && acceptedAuthority.goalId === admission.goalId
+    && acceptedAuthority.goalVersionId === admission.goalVersionId
+    && acceptedAuthority.repositoryBindingId === admission.repositoryBindingId
+    && acceptedAuthority.repositoryId === admission.repositoryId
+    && acceptedAuthority.deviceId === admission.deviceId
+    && acceptedAuthority.jobId === admission.jobId
+    && acceptedAuthority.executionRunId === admission.executionRunId
+    && acceptedAuthority.terminalProofDigest === admission.terminalProofDigest
+    && acceptedAuthority.candidateContentDigest === admission.candidateContentDigest.toLowerCase()
+    && acceptedAuthority.custodyRevision === admission.custodyRevision
+    && acceptedAuthority.baselineCommit === admission.baselineCommit.toLowerCase()
+    && acceptedAuthority.acceptedDiffSha256 === admission.acceptedDiffSha256.toLowerCase()
+    && acceptedAuthority.changedPathsDigest === admission.changedPathsDigest.toLowerCase()
+    && acceptedAuthority.acceptedEscrowDigest === admission.acceptedEscrowDigest.toLowerCase()
+    && isRecord(acceptedAuthority.manifest)
+    && acceptedAuthority.manifest.durableEscrowProven === false
+    && acceptedAuthority.manifest.escrowDigest === admission.manifestDigest.toLowerCase()
+    && acceptedAuthority.manifest.candidateContentDigest === admission.candidateContentDigest.toLowerCase()
+    && sameEscrowFiles(admission.files, acceptedAuthority.manifest.files));
 }
 
 export interface GoalGitCustodyObservationReceipt {
@@ -164,7 +253,9 @@ function evidenceBindsAcceptance(scope: unknown, acceptance: JsonRecord, job: Js
     && scope.terminalProofDigest === terminalProofDigest
     && scope.custodyRevision === acceptance.reviewedCustodyRevision
     && scope.baselineCommit === acceptance.reviewedBaselineCommit
-    && scope.escrowDigest === acceptance.reviewedEscrowDigest
+    && (acceptance.reviewedCandidateSchemaVersion === 2
+      ? scope.candidateContentDigest === acceptance.reviewedCandidateContentDigest
+      : scope.escrowDigest === acceptance.reviewedEscrowDigest)
     && scope.diffSha256 === acceptance.reviewedDiffSha256
     && scope.changedPathsDigest === acceptance.reviewedChangedPathsDigest;
 }
@@ -177,15 +268,38 @@ function currentWriterAuthority(input: {
   integrationObservedAt: string | null;
 }): GoalGitCustodyWriterAuthority {
   const { acceptedLease, custody, events, terminalProofDigest, integrationObservedAt } = input;
+  const terminalRecorded = events.find(event => event.action === "WRITER_LEASE_TERMINAL_RECORDED"
+    && event.lease?.leaseId === acceptedLease.leaseId
+    && event.lease?.executionRunId === acceptedLease.executionRunId
+    && event.terminal?.terminalProofDigest === terminalProofDigest);
   const released = events.find(event => event.action === "WRITER_LEASE_RELEASED"
     && event.lease?.leaseId === acceptedLease.leaseId
     && event.lease?.executionRunId === acceptedLease.executionRunId
     && event.terminal?.terminalProofDigest === terminalProofDigest);
-  if (!released) reject("GOAL_GIT_CUSTODY_WRITER_RELEASE_UNPROVEN", "the exact accepted WriterLease has no matching terminal release event");
+  if (!terminalRecorded && !released) reject("GOAL_GIT_CUSTODY_WRITER_TERMINAL_UNPROVEN", "the exact accepted WriterLease has no matching immutable terminal record");
 
   const latest = custody.lease;
   const acceptedLeaseIsCurrent = latest?.leaseId === acceptedLease.leaseId;
   const activeSuccessor = custody.resolutionStatus === "ACTIVE" && !acceptedLeaseIsCurrent;
+  if (!activeSuccessor && acceptedLeaseIsCurrent && custody.resolutionStatus === "ACTIVE"
+    && custody.writerAuthority === "ACTIVE"
+    && custody.currentEpoch === acceptedLease.epoch
+    && custody.currentFencingToken === acceptedLease.fencingToken) {
+    return {
+      status: "ACTIVE",
+      referencedLeaseId: acceptedLease.leaseId,
+      referencedLeaseDigest: computeWriterLeaseDigest(acceptedLease as any),
+      currentEpoch: custody.currentEpoch,
+      currentFencingToken: custody.currentFencingToken,
+      transitionProof: {
+        valid: true,
+        transition: "NONE",
+        referencesAcceptedLease: Boolean(terminalRecorded),
+        occurredAfterIntegration: false,
+      },
+      supersedingWriterActive: false,
+    };
+  }
   const status: GoalGitCustodyWriterAuthority["status"] = activeSuccessor
     ? "SUPERSEDED"
     : acceptedLeaseIsCurrent && custody.resolutionStatus === "FENCED" && custody.reason === "LEASE_RELEASED"
@@ -195,7 +309,7 @@ function currentWriterAuthority(input: {
   const successorIssue = activeSuccessor && latest
     ? events.find(event => event.action === "WRITER_LEASE_ISSUED" && event.lease?.leaseId === latest.leaseId)
     : null;
-  const transitionAt = successorIssue?.occurredAt ?? released.occurredAt;
+  const transitionAt = successorIssue?.occurredAt ?? released?.occurredAt ?? terminalRecorded?.occurredAt ?? "";
   const integrationAt = integrationObservedAt === null ? Number.POSITIVE_INFINITY : Date.parse(integrationObservedAt);
   const occurredAfterIntegration = Number.isFinite(integrationAt) && Date.parse(transitionAt) > integrationAt;
 
@@ -208,7 +322,7 @@ function currentWriterAuthority(input: {
     transitionProof: {
       valid: true,
       transition,
-      referencesAcceptedLease: Boolean(released),
+      referencesAcceptedLease: Boolean(terminalRecorded || released),
       occurredAfterIntegration,
     },
     supersedingWriterActive: activeSuccessor,
@@ -256,7 +370,7 @@ export async function recordGoalGitCustodyObservation(input: {
     reject("GOAL_GIT_CUSTODY_TERMINAL_BINDING_MISMATCH", "the signed observation does not match the persisted terminal proof", 409);
   }
 
-  const [version, binding, acceptance] = await Promise.all([
+  const [version, binding, acceptanceRow, escrowAuthority, externalDurableAdmission] = await Promise.all([
     prisma.goalVersion.findUnique({ where: { id: job.goalVersionId } }),
     prisma.goalRepoBinding.findUnique({ where: { id: job.repositoryBindingId } }),
     prisma.engineeringExecutionPmAcceptance.findFirst({ where: {
@@ -266,7 +380,20 @@ export async function recordGoalGitCustodyObservation(input: {
       executionRunId: facts.executionRunId,
       terminalProofDigest: facts.terminalProofDigest,
     } }),
+    readAcceptedCandidateEscrowAuthority(prisma, {
+      organizationId: facts.organizationId,
+      workspaceId: facts.workspaceId,
+      jobId: job.id,
+      executionRunId: facts.executionRunId,
+    }),
+    readExternalDurableEscrowAdmission(prisma, {
+      organizationId: facts.organizationId,
+      workspaceId: facts.workspaceId,
+      jobId: job.id,
+      executionRunId: facts.executionRunId,
+    }),
   ]);
+  const acceptance = acceptanceRow as unknown as JsonRecord | null;
   const pmAcceptanceProof = goalGitCustodyPmAcceptanceProof(acceptance?.decision);
   if (!version || version.goalId !== job.goalId || version.organizationId !== facts.organizationId || version.workspaceId !== facts.workspaceId
     || !binding || binding.goalId !== job.goalId || binding.goalVersionId !== job.goalVersionId || binding.repositoryId !== job.repositoryId
@@ -287,11 +414,55 @@ export async function recordGoalGitCustodyObservation(input: {
     || pmAcceptanceProof !== "VALID"
     || acceptance.actorUserId === null || acceptance.reviewedCustodyRevision !== facts.custodyRevision
     || !digestText(acceptance.evidenceDigest) || !digestText(acceptance.requestDigest) || !digestText(acceptance.decisionDigest)
+    || acceptance.reviewedCandidateSchemaVersion !== 2 || acceptance.reviewedEscrowDigest !== null
+    || !digestText(acceptance.reviewedCandidateContentDigest)
+    || !isRecord(terminal) || !digestText(terminal.candidateContentDigest)
+    || terminal.candidateContentDigest.toLowerCase() !== acceptance.reviewedCandidateContentDigest.toLowerCase()
+    || facts.observation.currentCandidateBytesDigest !== acceptance.reviewedCandidateContentDigest.toLowerCase()
     || acceptance.reviewedBaselineCommit.toLowerCase() !== facts.baselineCommit
-    || acceptance.reviewedEscrowDigest.toLowerCase() !== facts.escrowDigest
     || acceptance.reviewedDiffSha256.toLowerCase() !== facts.diffSha256
     || acceptance.reviewedChangedPathsDigest.toLowerCase() !== facts.changedPathsDigest) {
-    reject("GOAL_GIT_CUSTODY_PM_ACCEPTANCE_REQUIRED", "a durable PM acceptance for this exact candidate and terminal proof is required", 409);
+    reject("GOAL_GIT_CUSTODY_PM_ACCEPTANCE_REQUIRED", "a durable PM V2 acceptance for this exact candidate identity and terminal proof is required", 409);
+  }
+  let pmAcceptanceEvidence: Uint8Array;
+  try {
+    pmAcceptanceEvidence = materializeEngineeringExecutionPmAcceptanceV2Evidence(acceptance);
+  } catch {
+    reject("GOAL_GIT_CUSTODY_PM_ACCEPTANCE_REQUIRED", "the persisted PM V2 decision bytes do not reproduce their authority digest", 409);
+  }
+  if (createHash("sha256").update(pmAcceptanceEvidence).digest("hex") !== acceptance.decisionDigest.toLowerCase()) {
+    reject("GOAL_GIT_CUSTODY_PM_ACCEPTANCE_REQUIRED", "the persisted PM V2 decision digest is invalid", 409);
+  }
+  if (!escrowAuthority || escrowAuthority.pmAcceptanceId !== acceptance.id
+    || escrowAuthority.organizationId !== facts.organizationId || escrowAuthority.workspaceId !== facts.workspaceId
+    || escrowAuthority.goalId !== facts.goalId || escrowAuthority.goalVersionId !== facts.goalVersionId
+    || escrowAuthority.repositoryBindingId !== facts.repositoryBindingId || escrowAuthority.repositoryId !== facts.repositoryId
+    || escrowAuthority.deviceId !== facts.deviceId || escrowAuthority.jobId !== job.id
+    || escrowAuthority.executionRunId !== facts.executionRunId || escrowAuthority.terminalProofDigest !== facts.terminalProofDigest
+    || escrowAuthority.candidateContentDigest !== acceptance.reviewedCandidateContentDigest.toLowerCase()
+    || escrowAuthority.custodyRevision !== facts.custodyRevision
+    || escrowAuthority.baselineCommit !== acceptance.reviewedBaselineCommit.toLowerCase()
+    || escrowAuthority.acceptedDiffSha256 !== acceptance.reviewedDiffSha256.toLowerCase()
+    || escrowAuthority.changedPathsDigest !== acceptance.reviewedChangedPathsDigest.toLowerCase()
+    || escrowAuthority.pmAcceptanceDigest !== acceptance.decisionDigest.toLowerCase()
+    || escrowAuthority.acceptedEscrowDigest !== facts.escrowDigest
+    || escrowAuthority.manifest.escrowDigest !== escrowAuthority.acceptedEscrowDigest
+    || escrowAuthority.manifest.candidateContentDigest !== escrowAuthority.candidateContentDigest
+    || escrowAuthority.manifest.terminalProofDigest !== escrowAuthority.terminalProofDigest
+    || escrowAuthority.manifest.pmAcceptanceDigest !== escrowAuthority.pmAcceptanceDigest
+    || escrowAuthority.manifest.reviewEvidenceSetDigest !== escrowAuthority.reviewEvidenceSetDigest
+    || escrowAuthority.manifest.verifierEvidenceDigest !== escrowAuthority.verifierEvidenceDigest
+    || !sameStrings(escrowAuthority.manifest.changedPaths, facts.observation.changedPaths)
+    || escrowAuthority.durableEscrowProven !== false) {
+    reject("GOAL_GIT_CUSTODY_ACCEPTED_ESCROW_AUTHORITY_REQUIRED", "the Cloud accepted escrow authority does not bind the exact PM V2 candidate and final manifest identity", 409);
+  }
+  try {
+    verifyAcceptedCandidateEscrowManifestV2(escrowAuthority.manifest);
+  } catch {
+    reject("GOAL_GIT_CUSTODY_ACCEPTED_ESCROW_AUTHORITY_INVALID", "the Cloud accepted escrow authority manifest is invalid", 409);
+  }
+  if (facts.observation.escrowManifestDigest !== escrowAuthority.acceptedEscrowDigest) {
+    reject("GOAL_GIT_CUSTODY_ACCEPTED_ESCROW_AUTHORITY_MISMATCH", "the signed manifest identity does not match the Cloud accepted escrow authority", 409);
   }
 
   const verification = await prisma.verification.findUnique({ where: { id: acceptance.verificationId }, include: { claim: true } });
@@ -332,25 +503,29 @@ export async function recordGoalGitCustodyObservation(input: {
     input.writerLeaseCustody.listEvents(scope),
   ]);
   const issued = events.find(event => event.action === "WRITER_LEASE_ISSUED" && event.lease.leaseId === facts.writerLeaseId && event.lease.executionRunId === facts.executionRunId);
+  const terminalRecorded = events.find(event => event.action === "WRITER_LEASE_TERMINAL_RECORDED" && event.lease.leaseId === facts.writerLeaseId && event.lease.executionRunId === facts.executionRunId
+    && event.terminal?.terminalProofDigest === facts.terminalProofDigest && event.terminal?.changedPathsDigest === facts.changedPathsDigest);
   const released = events.find(event => event.action === "WRITER_LEASE_RELEASED" && event.lease.leaseId === facts.writerLeaseId && event.lease.executionRunId === facts.executionRunId
     && event.terminal?.terminalProofDigest === facts.terminalProofDigest && event.terminal?.changedPathsDigest === facts.changedPathsDigest);
-  if (!issued || !released || !issued.admission?.scopeDigest || issued.lease.expectedHead.toLowerCase() !== acceptance.reviewedBaselineCommit.toLowerCase()) {
-    reject("GOAL_GIT_CUSTODY_WRITER_LEDGER_MISMATCH", "the exact admission and terminal release facts are not present in Cloud WriterLease custody", 409);
+  const terminalEvent = released ?? terminalRecorded;
+  if (!issued || !terminalEvent || !issued.admission?.scopeDigest || issued.lease.expectedHead.toLowerCase() !== acceptance.reviewedBaselineCommit.toLowerCase()) {
+    reject("GOAL_GIT_CUSTODY_WRITER_LEDGER_MISMATCH", "the exact admission and immutable terminal facts are not present in Cloud WriterLease custody", 409);
   }
-  const acceptedLease = released.lease as unknown as JsonRecord;
-  const leaseDigest = computeWriterLeaseDigest(released.lease);
+  const acceptedLease = terminalEvent.lease as unknown as JsonRecord;
+  const leaseDigest = computeWriterLeaseDigest(terminalEvent.lease);
   const auditCandidates = await prisma.auditEvent.findMany({
-    where: { organizationId: facts.organizationId, resourceType: "WRITER_LEASE", resourceId: facts.repositoryBindingId, action: "WRITER_LEASE_RELEASED" },
+    where: { organizationId: facts.organizationId, resourceType: "WRITER_LEASE", resourceId: facts.repositoryBindingId, action: { in: ["WRITER_LEASE_TERMINAL_RECORDED", "WRITER_LEASE_RELEASED"] } },
     orderBy: { createdAt: "desc" },
     take: 64,
   });
   const writerLeaseAuditEvent = auditCandidates.find((event: JsonRecord) => isRecord(event.metadata)
     && isRecord(event.metadata.lease) && event.metadata.lease.leaseId === facts.writerLeaseId
-    && event.metadata.terminal?.terminalProofDigest === facts.terminalProofDigest);
-  if (!writerLeaseAuditEvent) reject("GOAL_GIT_CUSTODY_WRITER_AUDIT_MISSING", "the exact WriterLease release audit event is unavailable", 409);
+    && event.metadata.terminal?.terminalProofDigest === facts.terminalProofDigest
+    && event.action === terminalEvent.action);
+  if (!writerLeaseAuditEvent) reject("GOAL_GIT_CUSTODY_WRITER_AUDIT_MISSING", "the exact WriterLease terminal audit event is unavailable", 409);
 
   const activeSuccessor = writerReadback.resolutionStatus === "ACTIVE" && writerReadback.lease?.leaseId !== facts.writerLeaseId;
-  const pathSubset = facts.observation.changedPaths.every(path => released.lease.allowedRelativePaths.some(allowed => isRelativePathWithinAllowedPath(path, allowed)));
+  const pathSubset = facts.observation.changedPaths.every(path => terminalEvent.lease.allowedRelativePaths.some(allowed => isRelativePathWithinAllowedPath(path, allowed)));
   const terminalPaths = Array.isArray(terminal.changedPaths) ? terminal.changedPaths.filter((value: unknown): value is string => typeof value === "string") : null;
   const observedDeltaMatches = terminalPaths !== null && sameStrings(terminalPaths, facts.observation.changedPaths)
     && terminal.changedPathsDigest === facts.changedPathsDigest && facts.diffSha256 === acceptance.reviewedDiffSha256.toLowerCase();
@@ -359,10 +534,26 @@ export async function recordGoalGitCustodyObservation(input: {
     escrowBytesDigest: facts.observation.escrowBytesDigest,
     escrowManifestDigest: facts.observation.escrowManifestDigest,
     escrowStorageClass: facts.observation.escrowStorageClass,
-    acceptedEscrowDigest: acceptance.reviewedEscrowDigest,
+    acceptedEscrowDigest: externalDurableAdmission?.acceptedEscrowDigest ?? "",
   });
   const candidateBytesMatchEscrow = escrowProofs.currentCandidateBytesMatchEscrow;
-  const externalEscrowVerified = escrowProofs.durableEscrowVerified;
+  // 0031 remains a non-durable accepted-candidate authority. Only the exact
+  // immutable 0032 Cloud admission, joined to the signed observation and the
+  // exact active-or-post-integration WriterLease identity, can prove external durability.
+  const externalAdmissionMatches = externalDurableAdmissionMatchesCustody({
+    admission: externalDurableAdmission,
+    facts,
+    acceptedAuthority: escrowAuthority as unknown as JsonRecord,
+    writerLease: {
+      leaseId: terminalEvent.lease.leaseId,
+      epoch: terminalEvent.lease.epoch,
+      fencingToken: terminalEvent.lease.fencingToken,
+    },
+  });
+  const externalEscrowVerified = deriveGoalGitCustodyExternalDurableAdmissionProof({
+    signedObservationProof: escrowProofs.durableEscrowVerified,
+    externalAdmissionDurableEscrowProven: externalAdmissionMatches && externalDurableAdmission?.durableEscrowProven === true,
+  });
   const matchingCommitObserved = facts.observation.committedSha !== null
     && (facts.observation.committedSha === facts.observation.canonicalHead || facts.observation.canonicalAncestors.includes(facts.observation.committedSha));
   const remoteFresh = facts.observation.remoteObservedAt !== null
@@ -379,10 +570,10 @@ export async function recordGoalGitCustodyObservation(input: {
     goalId: facts.goalId,
     goalVersionId: facts.goalVersionId,
     custodyRevision: facts.custodyRevision,
-    writerLease: { leaseId: facts.writerLeaseId, epoch: released.lease.epoch, fencingToken: released.lease.fencingToken, leaseDigest },
+    writerLease: { leaseId: facts.writerLeaseId, epoch: terminalEvent.lease.epoch, fencingToken: terminalEvent.lease.fencingToken, leaseDigest },
     acceptedCandidate: {
       baselineCommit: acceptance.reviewedBaselineCommit.toLowerCase(),
-      escrowDigest: acceptance.reviewedEscrowDigest.toLowerCase(),
+      escrowDigest: escrowAuthority.acceptedEscrowDigest,
       diffSha256: acceptance.reviewedDiffSha256.toLowerCase(),
       changedPathsDigest: acceptance.reviewedChangedPathsDigest.toLowerCase(),
     },

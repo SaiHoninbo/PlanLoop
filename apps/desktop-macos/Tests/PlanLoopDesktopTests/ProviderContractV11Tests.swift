@@ -190,6 +190,97 @@ struct ProviderContractV11Tests {
         #expect(bytes.base64EncodedString() == fixture.canonicalBase64)
         #expect(String(decoding: bytes, as: UTF8.self).hasPrefix("PLANLOOP_GOAL_GIT_CUSTODY_OBSERVATION_V1\n"))
     }
+
+    @Test
+    func candidateContentIdentityV1MatchesSharedGoldenVectorAndRejectsNoncanonicalPaths() throws {
+        let fixtureURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appending(path: "packages/shared-contracts/fixtures/candidateContentIdentityV1.json")
+        let fixture = try JSONDecoder().decode(CandidateContentIdentityV1Fixture.self, from: Data(contentsOf: fixtureURL))
+        let input = fixture.input
+        let patch = Data(base64Encoded: input.patchBase64)!
+        let files = input.files.map { file in
+            (path: file.path, bytes: Data(base64Encoded: file.bytesBase64)!)
+        }
+        let canonicalBytes = try ProviderContractV11.candidateContentIdentityV1Bytes(
+            baselineCommit: input.baselineCommit,
+            binaryPatch: patch,
+            files: files,
+        )
+        let digest = try ProviderContractV11.candidateContentIdentityV1Digest(
+            baselineCommit: input.baselineCommit,
+            binaryPatch: patch,
+            files: files,
+        )
+
+        #expect(canonicalBytes.base64EncodedString() == fixture.expected.canonicalBytesBase64)
+        #expect(digest == fixture.expected.digest)
+
+        let reversedFiles = Array(files.reversed())
+        let reversedBytes = try ProviderContractV11.candidateContentIdentityV1Bytes(
+            baselineCommit: input.baselineCommit,
+            binaryPatch: patch,
+            files: reversedFiles,
+        )
+        let reversedDigest = try ProviderContractV11.candidateContentIdentityV1Digest(
+            baselineCommit: input.baselineCommit,
+            binaryPatch: patch,
+            files: reversedFiles,
+        )
+        #expect(reversedBytes == canonicalBytes)
+        #expect(reversedDigest == digest)
+
+        let lowercaseBaseline = input.baselineCommit.lowercased()
+        let lowercaseBytes = try ProviderContractV11.candidateContentIdentityV1Bytes(
+            baselineCommit: lowercaseBaseline,
+            binaryPatch: patch,
+            files: files,
+        )
+        let lowercaseDigest = try ProviderContractV11.candidateContentIdentityV1Digest(
+            baselineCommit: lowercaseBaseline,
+            binaryPatch: patch,
+            files: files,
+        )
+        #expect(lowercaseBytes == canonicalBytes)
+        #expect(lowercaseDigest == digest)
+
+        let canonicalText = String(decoding: canonicalBytes, as: UTF8.self)
+        let unicodePath = input.files.first { $0.path.hasPrefix("資料/") }!.path
+        let emptyFileLengthField = "file_000002_byte_length"
+        #expect(unicodePath == unicodePath.precomposedStringWithCanonicalMapping)
+        #expect(canonicalText.contains("\(unicodePath.utf8.count):\(unicodePath)"))
+        #expect(canonicalText.contains("\(emptyFileLengthField.utf8.count):\(emptyFileLengthField)1:0"))
+        #expect(canonicalText.contains("file_000003_byte_length2:23"))
+
+        let nfcPath = "café/é.txt"
+        let nfcIndex = files.firstIndex { $0.path == nfcPath }!
+        var nfdFiles = files
+        nfdFiles[nfcIndex] = (path: nfcPath.decomposedStringWithCanonicalMapping, bytes: files[nfcIndex].bytes)
+        #expect(throws: CandidateContentIdentityV1Error.self) {
+            try ProviderContractV11.candidateContentIdentityV1Bytes(
+                baselineCommit: input.baselineCommit,
+                binaryPatch: patch,
+                files: nfdFiles,
+            )
+        }
+
+        let asciiIndex = files.firstIndex { $0.path == "README.md" }!
+        for invalidPath in [" README.md", "README.md ", "\u{FEFF}README.md"] {
+            var invalidFiles = files
+            invalidFiles[asciiIndex] = (path: invalidPath, bytes: files[asciiIndex].bytes)
+            #expect(throws: CandidateContentIdentityV1Error.self) {
+                try ProviderContractV11.candidateContentIdentityV1Bytes(
+                    baselineCommit: input.baselineCommit,
+                    binaryPatch: patch,
+                    files: invalidFiles,
+                )
+            }
+        }
+    }
 }
 
 private struct ExecutionAdmissionObservationFixture: Decodable {
@@ -288,6 +379,27 @@ private struct GoalGitCustodyObservationFixture: Decodable {
         let remoteContainment: String
         let retirementObservedAt: String?
         let retirementReferenceDigest: String?
+    }
+}
+
+private struct CandidateContentIdentityV1Fixture: Decodable {
+    let input: Input
+    let expected: Expected
+
+    struct Input: Decodable {
+        let baselineCommit: String
+        let patchBase64: String
+        let files: [File]
+    }
+
+    struct File: Decodable {
+        let path: String
+        let bytesBase64: String
+    }
+
+    struct Expected: Decodable {
+        let canonicalBytesBase64: String
+        let digest: String
     }
 }
 

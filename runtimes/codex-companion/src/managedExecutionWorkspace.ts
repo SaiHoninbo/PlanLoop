@@ -1,5 +1,11 @@
 import { resolve } from "node:path";
 import { isRelativePathWithinAllowedPath } from "@planloop/shared-contracts";
+import {
+  assertCandidateBytesSnapshotV1Integrity,
+  captureCandidateBytesSnapshotV1,
+  clearCandidateBytesSnapshotV1,
+  type CandidateBytesSnapshotV1,
+} from "./candidateBytesSnapshotV1.js";
 import { createExecutionBinding, type AuthorityLeaseSnapshot, type CodexExecutionBinding, type CodexExecutionBindingInput, type RepositoryReadback } from "./executionBinding.js";
 import type { ChangedPathSnapshot, IsolatedWorkspace, IsolatedWorkspaceProvider } from "./isolatedWorkspace.js";
 
@@ -19,6 +25,8 @@ export interface ManagedExecutionWriterLeaseScope {
 
 /** The immutable Goal/repository identity admitted for one managed run. */
 export interface ManagedExecutionRunBinding {
+  /** Present only when the exact Cloud admission is bound to an EngineeringExecutionJob. */
+  engineeringExecutionJobId?: string;
   goalVersionId: string;
   repositoryBindingId: string;
   expectedBranch: string;
@@ -78,6 +86,14 @@ export interface ManagedExecutionWorkspaceContext extends IsolatedWorkspace {
 export interface VerifiedWriterLeaseTerminalEvidence {
   readonly canonicalHead: string;
   readonly changedPaths: readonly string[];
+  readonly workspaceObservation: {
+    readonly branchRef: string | null;
+    readonly worktreeStatusDigest: string | null;
+    readonly worktreeState: "CLEAN" | "DIRTY";
+    readonly indexState: "EMPTY" | "CONTAMINATED" | "UNKNOWN";
+    readonly currentHead: string;
+    readonly workspaceIdentity: { readonly pathDigest: string; readonly device: string; readonly inode: string } | null;
+  };
 }
 
 export interface ManagedExecutionWorkspaceLifecycleOptions {
@@ -94,6 +110,7 @@ function assertRunBinding(input: ManagedExecutionRunBinding): void {
   nonEmpty(input.goalVersionId, "goalVersionId");
   nonEmpty(input.repositoryBindingId, "repositoryBindingId");
   nonEmpty(input.expectedBranch, "expectedBranch");
+  if (input.engineeringExecutionJobId !== undefined) nonEmpty(input.engineeringExecutionJobId, "engineeringExecutionJobId");
   if (input.branchRef !== undefined) nonEmpty(input.branchRef, "branchRef");
   if (input.branchRef !== undefined && input.branchRef !== input.expectedBranch) throw new Error("MANAGED_BINDING_MISMATCH: Goal branchRef must match the admitted worktree branch.");
   if (!input.execution || typeof input.execution !== "object") throw new Error("MANAGED_BINDING_REQUIRED: execution binding is missing.");
@@ -191,9 +208,13 @@ export class ManagedExecutionWorkspaceLifecycle {
     bindingInput: ManagedExecutionRunBinding,
     callback: (workspace: ManagedExecutionWorkspaceContext) => Promise<T>,
     onWriterLeaseScopeVerified?: (evidence: VerifiedWriterLeaseTerminalEvidence) => void | Promise<void>,
+    onCandidateBytesSnapshot?: (snapshot: CandidateBytesSnapshotV1) => unknown | Promise<unknown>,
   ): Promise<T> {
     assertRunBinding(bindingInput);
     if (typeof callback !== "function") throw new Error("MANAGED_WORKSPACE_CALLBACK_REQUIRED: an execution callback is required.");
+    if (onCandidateBytesSnapshot !== undefined && typeof onCandidateBytesSnapshot !== "function") {
+      throw new Error("CANDIDATE_BYTES_SNAPSHOT_CALLBACK_INVALID");
+    }
     if (this.busy) throw new Error("MANAGED_WORKSPACE_OVERLAP: another managed execution workspace is active.");
 
     this.busy = true;
@@ -292,11 +313,72 @@ export class ManagedExecutionWorkspaceLifecycle {
           safeToDispose = false;
         }
         if (runFailure === undefined && terminalHead) {
-          verifiedTerminalEvidence = { canonicalHead: terminalHead, changedPaths: [...changedPaths].sort() };
+          const branchRef = this.options.provider.readBranch
+            ? await this.options.provider.readBranch(workspace.path)
+            : null;
+          if (bindingInput.branchRef !== undefined && branchRef !== null && branchRef !== bindingInput.branchRef) {
+            throw new Error("MANAGED_WORKSPACE_TERMINAL_BRANCH_MISMATCH");
+          }
+          const worktreeStatusDigest = this.options.provider.readWorktreeStatusDigest
+            ? await this.options.provider.readWorktreeStatusDigest(workspace.path)
+            : null;
+          const indexState = this.options.provider.readIndexState
+            ? await this.options.provider.readIndexState(workspace.path)
+            : "UNKNOWN";
+          const workspaceIdentity = this.options.provider.readWorkspaceIdentity
+            ? await this.options.provider.readWorkspaceIdentity(workspace.path)
+            : null;
+          verifiedTerminalEvidence = {
+            canonicalHead: terminalHead,
+            changedPaths: [...changedPaths].sort(),
+            workspaceObservation: {
+              branchRef,
+              worktreeStatusDigest,
+              worktreeState: changedPaths.length > 0 ? "DIRTY" : "CLEAN",
+              indexState,
+              currentHead: terminalHead,
+              workspaceIdentity,
+            },
+          };
         }
       } catch (error) {
         safeToDispose = false;
         runFailure = runFailure ? aggregateFailures(runFailure, error) : error;
+      }
+    }
+
+    // Capture candidate bytes only after the exact terminal changed-path set
+    // has passed HEAD, canonical overlap, and WriterLease scope validation.
+    // This callback runs before terminal release or workspace disposal. Raw
+    // bytes are never added to terminal evidence or a persisted terminal record.
+    if (verifiedTerminalEvidence && verifiedTerminalEvidence.changedPaths.length > 0
+      && onCandidateBytesSnapshot && runFailure === undefined) {
+      let snapshot: CandidateBytesSnapshotV1 | undefined;
+      try {
+        if (!workspace || !bindingInput.writerLeaseScope) throw new Error("CANDIDATE_BYTES_SNAPSHOT_VERIFIED_SCOPE_REQUIRED");
+        snapshot = await captureCandidateBytesSnapshotV1({
+          repositoryPath: workspace.path,
+          canonicalRepositoryPath: workspace.canonicalPath,
+          binding: bindingInput as ManagedExecutionRunBinding & { writerLeaseScope: ManagedExecutionWriterLeaseScope },
+          changedPaths: verifiedTerminalEvidence.changedPaths,
+        });
+        await onCandidateBytesSnapshot(snapshot);
+        assertCandidateBytesSnapshotV1Integrity(snapshot);
+        if (snapshot.jobId !== bindingInput.engineeringExecutionJobId
+          || snapshot.executionRunId !== bindingInput.execution.executionRunId
+          || snapshot.writerLeaseId !== bindingInput.execution.leaseId
+          || snapshot.writerEpoch !== bindingInput.execution.epoch
+          || snapshot.writerFencingToken !== bindingInput.execution.fencingToken
+          || snapshot.baselineCommit !== bindingInput.execution.expectedHead
+          || snapshot.changedPaths.length !== verifiedTerminalEvidence.changedPaths.length
+          || snapshot.changedPaths.some((path, index) => path !== verifiedTerminalEvidence!.changedPaths[index])) {
+          throw new Error("CANDIDATE_BYTES_SNAPSHOT_BINDING_MISMATCH");
+        }
+      } catch (error) {
+        safeToDispose = false;
+        runFailure = runFailure ? aggregateFailures(runFailure, error) : error;
+      } finally {
+        if (snapshot) clearCandidateBytesSnapshotV1(snapshot);
       }
     }
 

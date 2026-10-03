@@ -34,9 +34,10 @@ export interface TerminalReleaseLoopInput {
 export interface TerminalReleaseLoopResult {
   turnId: string;
   terminalProof: TurnTerminalProof;
-  released: true;
-  releaseContext: AuthoritativeWorkContextProjection;
-  /** Terminal release never grants successor execution authority. */
+  terminalRecorded: true;
+  released: false;
+  terminalContext: AuthoritativeWorkContextProjection;
+  /** Terminal recording never grants successor execution authority. */
   successorExecutionAuthorized: false;
   successorAdmission: "SUCCESSOR_ADMISSION_ELIGIBLE" | "BLOCKED_UNTIL_SOURCE_CUSTODY_CLOSED";
   custodyDecision: SourceCustodyAdmissionDecision | null;
@@ -49,7 +50,7 @@ function contextFor(options: TerminalReleaseLoopInput): AuthoritativeWorkContext
   return context;
 }
 
-function requireCoherentProjection(projection: AuthoritativeWorkContextProjection, operation: "TURN_START" | "RELEASE"): void {
+function requireCoherentProjection(projection: AuthoritativeWorkContextProjection, operation: "TURN_START" | "TERMINAL_RESULT"): void {
   if (projection.status !== "PROVEN" || projection.operation !== operation) {
     throw new Error(`TERMINAL_RELEASE_CONTEXT_NOT_PROVEN: ${projection.reason}`);
   }
@@ -61,9 +62,7 @@ function requireCoherentProjection(projection: AuthoritativeWorkContextProjectio
     throw new Error("TERMINAL_RELEASE_WORKTREE_NOT_PROVEN: Goal/worktree coherence is not authoritative.");
   }
   const writer = projection.writer;
-  const writerStatusValid = operation === "RELEASE"
-    ? writer?.status === "ACTIVE" || writer?.status === "FENCED" || writer?.status === "RELEASED"
-    : writer?.status === "ACTIVE";
+  const writerStatusValid = writer?.status === "ACTIVE";
   if (!writer || !writerStatusValid || writer.writerAuthority !== "ACTIVE") {
     throw new Error("TERMINAL_RELEASE_WRITER_NOT_PROVEN: active writer custody is required before release.");
   }
@@ -76,7 +75,7 @@ function successorAdmissionFor(decision: SourceCustodyAdmissionDecision | undefi
   return "SUCCESSOR_ADMISSION_ELIGIBLE";
 }
 
-/** Run one authoritative-context-admitted turn through terminal proof and writer release. */
+/** Run one admitted turn through terminal proof persistence while retaining its active WriterLease. */
 export async function runTerminalReleaseLoop(options: TerminalReleaseLoopInput): Promise<TerminalReleaseLoopResult> {
   const context = contextFor(options);
   const preflight = await context.read(options.host.currentBinding, "TURN_START");
@@ -84,16 +83,17 @@ export async function runTerminalReleaseLoop(options: TerminalReleaseLoopInput):
   await options.host.start();
   const turnId = await options.host.startTurn(options.input);
   const terminalProof = await options.host.waitForTerminal(options.timeoutMs);
-  await options.host.releaseAfterTerminal(terminalProof);
-  const releaseContext = context.currentProjection;
-  if (!releaseContext) throw new Error("TERMINAL_RELEASE_CONTEXT_NOT_PROVEN: release admission produced no projection.");
-  requireCoherentProjection(releaseContext, "RELEASE");
+  await options.host.recordTerminalAfterTurn(terminalProof);
+  const terminalContext = context.currentProjection;
+  if (!terminalContext) throw new Error("TERMINAL_RESULT_CONTEXT_NOT_PROVEN: terminal recording produced no projection.");
+  requireCoherentProjection(terminalContext, "TERMINAL_RESULT");
   const successorAdmission = successorAdmissionFor(options.custodyDecision);
   return {
     turnId,
     terminalProof,
-    released: true,
-    releaseContext,
+    terminalRecorded: true,
+    released: false,
+    terminalContext,
     successorExecutionAuthorized: false,
     successorAdmission,
     custodyDecision: options.custodyDecision ?? null,

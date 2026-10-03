@@ -248,6 +248,555 @@ struct DesktopIdentityLifecycleServiceTests {
     }
 
     @Test
+    func terminalContextBuilderRequiresCompletedProofAndExactExpectedHead() async throws {
+        let cloud = MockLifecycleCloud()
+        let (service, rootURL) = try await startGenesisAuthorizedLifecycle(cloud: cloud)
+        defer {
+            service.stop()
+            try? FileManager.default.removeItem(at: rootURL)
+        }
+        let configuration = Self.configuration()
+
+        let now = Date()
+        let authority = try #require(service.currentAuthority)
+        let owner = try makeOwnerBinding(authority: authority, now: now)
+        let runId = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
+        let jobId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        let readback = try makeTerminalContextAdmission(
+            ownerBinding: owner,
+            jobId: jobId,
+            runId: runId,
+            leaseId: owner.writerLeaseId,
+            scopeDigest: String(repeating: "a", count: 64),
+            now: now,
+        )
+        let admission = try #require(DesktopExecutionAdmissionBinding(
+            ownerBinding: owner,
+            readback: readback,
+            intentId: configuration.projectRef,
+            now: now,
+        ))
+        let configURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PlanLoopCustodyBuilder-\(UUID().uuidString).json")
+        let store = DesktopStore(identityLifecycleService: service, configurationURL: configURL)
+        defer {
+            store.stopEverything()
+            try? FileManager.default.removeItem(at: configURL.deletingLastPathComponent())
+        }
+
+        let proof = DesktopExecutionOwnerProtocolV2.TerminalProof(
+            threadId: "thread-01",
+            turnId: "turn-01",
+            status: "COMPLETED",
+            expectedLeaseDigest: String(repeating: "c", count: 64),
+            terminalProofDigest: String(repeating: "d", count: 64),
+            canonicalHead: admission.writerLease.expectedHead,
+            changedPathsDigest: String(repeating: "e", count: 64),
+            testSummary: nil,
+            buildSummary: nil,
+            candidateContentDigest: String(repeating: "f", count: 64),
+        )
+        let context = store.makeVerifiedTerminalExecutionContext(
+            ownerBinding: owner,
+            admission: admission,
+            terminalProof: proof,
+            now: now,
+        )
+        #expect(context?.terminalStatus == "COMPLETED")
+        #expect(context?.engineeringExecutionJobId == jobId)
+        #expect(context?.executionRunId == runId)
+        #expect(context?.candidateContentDigest == String(repeating: "f", count: 64))
+
+        let incompleteProof = DesktopExecutionOwnerProtocolV2.TerminalProof(
+            threadId: proof.threadId,
+            turnId: proof.turnId,
+            status: "FAILED",
+            expectedLeaseDigest: proof.expectedLeaseDigest,
+            terminalProofDigest: proof.terminalProofDigest,
+            canonicalHead: proof.canonicalHead,
+            changedPathsDigest: proof.changedPathsDigest,
+            testSummary: nil,
+            buildSummary: nil,
+        )
+        #expect(store.makeVerifiedTerminalExecutionContext(
+            ownerBinding: owner,
+            admission: admission,
+            terminalProof: incompleteProof,
+            now: now,
+        ) == nil)
+
+        let wrongHeadProof = DesktopExecutionOwnerProtocolV2.TerminalProof(
+            threadId: proof.threadId,
+            turnId: proof.turnId,
+            status: proof.status,
+            expectedLeaseDigest: proof.expectedLeaseDigest,
+            terminalProofDigest: proof.terminalProofDigest,
+            canonicalHead: String(repeating: "f", count: 40),
+            changedPathsDigest: proof.changedPathsDigest,
+            testSummary: nil,
+            buildSummary: nil,
+        )
+        #expect(store.makeVerifiedTerminalExecutionContext(
+            ownerBinding: owner,
+            admission: admission,
+            terminalProof: wrongHeadProof,
+            now: now,
+        ) == nil)
+    }
+
+    @Test
+    func terminalResultPersistsWhileExactWriterLeaseRemainsActive() async throws {
+        let cloud = MockLifecycleCloudWithExecutionJobs()
+        let configuration = Self.configuration()
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: try Self.boundTokenStore(),
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+            heartbeatIntervalNanoseconds: 30_000_000_000,
+        )
+        service.start(configuration: configuration)
+        defer { service.stop() }
+        try await waitUntil { service.snapshot.state == .active }
+
+        let now = Date()
+        let authority = try #require(service.currentAuthority)
+        let owner = try makeOwnerBinding(authority: authority, now: now)
+        let workStatus = makeEngineeringWorkStatusReadback(
+            authority: authority,
+            now: now,
+            writerLeaseId: owner.writerLeaseId,
+            writerEpoch: owner.writerEpoch,
+            writerFencingToken: owner.writerFencingToken,
+        )
+        cloud.engineeringWorkStatusReadback = workStatus
+        let jobId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        let runId = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
+        let scopeDigest = String(repeating: "a", count: 64)
+        let leaseId = owner.writerLeaseId
+        let admissionReadback = try makeTerminalContextAdmission(
+            ownerBinding: owner,
+            jobId: jobId,
+            runId: runId,
+            leaseId: leaseId,
+            scopeDigest: scopeDigest,
+            now: now,
+        )
+        let admission = try #require(DesktopExecutionAdmissionBinding(
+            ownerBinding: owner,
+            readback: admissionReadback,
+            intentId: configuration.projectRef,
+            now: now,
+        ))
+        cloud.writerLeaseCustodyReadback = try makeWriterLeaseReadback(
+            for: owner,
+            leaseId: leaseId,
+            ownerId: owner.deviceId,
+            executionRunId: runId,
+            scopeDigest: scopeDigest,
+        )
+        let terminalAt = ISO8601DateFormatter().string(from: now)
+        cloud.terminalJobResultReadback = EngineeringExecutionJobResultReadback(
+            jobId: jobId,
+            executionRunId: runId,
+            status: "COMPLETED",
+            terminalAt: terminalAt,
+        )
+        let localObservation = EngineeringRepositoryObservation(
+            root: RepoRoot(
+                alias: "planloop",
+                path: "/tmp/planloop-terminal-release-test",
+                filesystemDeviceId: "device-1",
+                filesystemInode: "inode-1",
+            ),
+            currentBranch: "main",
+            currentHead: owner.expectedHead,
+            currentStatusDigest: String(repeating: "a", count: 64),
+            status: .fresh,
+            reason: "terminal release test fixture",
+        )
+        let proof = DesktopExecutionOwnerProtocolV2.TerminalProof(
+            threadId: "thread-01",
+            turnId: "turn-01",
+            status: "COMPLETED",
+            expectedLeaseDigest: String(repeating: "c", count: 64),
+            terminalProofDigest: String(repeating: "d", count: 64),
+            canonicalHead: owner.expectedHead,
+            changedPathsDigest: String(repeating: "e", count: 64),
+            testSummary: nil,
+            buildSummary: nil,
+            candidateContentDigest: String(repeating: "f", count: 64),
+        )
+
+        let activeReadback = try await service.fetchWriterLeaseCustodyReadback(
+            for: owner,
+            localObservation: localObservation,
+            now: now,
+        )
+        #expect(activeReadback.resolutionStatus == .active)
+        #expect(activeReadback.writerAuthority == .active)
+
+        let recorded = try await service.recordVerifiedTerminalResultWhileLeaseActive(
+            for: owner,
+            admission: admission,
+            localObservation: localObservation,
+            terminalProof: proof,
+            now: now,
+        )
+
+        #expect(recorded.resolutionStatus == .active)
+        #expect(recorded.writerAuthority == .active)
+        #expect(recorded.lease?.leaseId == leaseId)
+        #expect(cloud.terminalOperationOrder == ["writerLease.recordTerminal", "engineeringExecutionJob.persistResult"])
+        #expect(cloud.writerLeaseTerminalRecordCount == 1)
+        #expect(cloud.writerLeaseTerminalCandidateContentDigest == String(repeating: "f", count: 64))
+        #expect(cloud.terminalReleaseCallCount == 0)
+        #expect(cloud.terminalJobResultRequestCount == 1)
+        #expect(cloud.terminalJobResultJobId == jobId)
+        #expect(cloud.terminalJobResultRunId == runId)
+        #expect(cloud.terminalJobResultStatus == "COMPLETED")
+    }
+
+    @Test
+    func terminalContextQueueFailsClosedOnConflictingFactsAndCapacity() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PlanLoopCustodyQueue-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let configURL = directory.appendingPathComponent("configuration.json")
+        let queueURL = directory.appendingPathComponent("pending-goal-git-custody-readbacks-v1.json")
+        let store = DesktopStore(configurationURL: configURL)
+        defer {
+            store.stopEverything()
+            try? FileManager.default.removeItem(at: directory)
+        }
+
+        let jobId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        let runId = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
+        let firstCandidateDigest = String(repeating: "a", count: 64)
+        let conflictingCandidateDigest = String(repeating: "b", count: 64)
+        let first = makeTerminalContext(
+            jobId: jobId,
+            runId: runId,
+            candidateContentDigest: firstCandidateDigest,
+        )
+        store.retainVerifiedTerminalExecutionContext(first)
+        let original = try Data(contentsOf: queueURL)
+        let conflict = makeTerminalContext(
+            jobId: jobId,
+            runId: runId,
+            candidateContentDigest: conflictingCandidateDigest,
+        )
+        store.retainVerifiedTerminalExecutionContext(conflict)
+        #expect(try Data(contentsOf: queueURL) == original)
+        #expect(store.custodyObservationStatus.contains("衝突"))
+        let retained = try JSONDecoder().decode([DesktopPendingGoalGitCustodyReadback].self, from: original)
+        #expect(retained.count == 1)
+        #expect(retained.first?.terminalContext == first)
+        let persistedJSON = String(decoding: original, as: UTF8.self)
+        #expect(persistedJSON.contains(firstCandidateDigest))
+        #expect(persistedJSON.contains("candidateContentDigest"))
+        #expect(!persistedJSON.contains("binaryPatch"))
+        let reloaded = DesktopStore.loadPendingGoalGitCustodyReadbacks(from: queueURL)
+        #expect(reloaded.first?.terminalContext.candidateContentDigest == firstCandidateDigest)
+
+        for _ in 1..<32 {
+            store.retainVerifiedTerminalExecutionContext(makeTerminalContext())
+        }
+        let fullQueue = try Data(contentsOf: queueURL)
+        store.retainVerifiedTerminalExecutionContext(makeTerminalContext())
+        #expect(try Data(contentsOf: queueURL) == fullQueue)
+        #expect(store.custodyObservationStatus.contains("上限"))
+        #expect(try JSONDecoder().decode([DesktopPendingGoalGitCustodyReadback].self, from: fullQueue).count == 32)
+    }
+
+    @Test
+    func expiredAndOversizedTerminalContextQueuesAreRejected() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PlanLoopCustodyQueueLoad-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let fileURL = directory.appendingPathComponent("pending.json")
+        let now = Date()
+        let expired = makeTerminalContext(retainedAt: now.addingTimeInterval(-31 * 24 * 60 * 60))
+        try JSONEncoder().encode([DesktopPendingGoalGitCustodyReadback(terminalContext: expired)]).write(to: fileURL)
+        #expect(DesktopStore.loadPendingGoalGitCustodyReadbacks(from: fileURL, now: now).isEmpty)
+
+        let overCount = (0..<33).map { _ in DesktopPendingGoalGitCustodyReadback(terminalContext: makeTerminalContext()) }
+        try JSONEncoder().encode(overCount).write(to: fileURL)
+        #expect(DesktopStore.loadPendingGoalGitCustodyReadbacks(from: fileURL, now: now).isEmpty)
+
+        try Data(repeating: 0x41, count: 1_000_001).write(to: fileURL)
+        #expect(DesktopStore.loadPendingGoalGitCustodyReadbacks(from: fileURL, now: now).isEmpty)
+    }
+
+    @Test
+    func wrongAuthorityRevisionSkipsPmReadbackAndUnavailablePmReadbackRetriesSameContext() async throws {
+        let cloud = MockLifecycleCloudWithExecutionJobs()
+        let (service, rootURL) = try await startGenesisAuthorizedLifecycle(cloud: cloud)
+        defer {
+            service.stop()
+            try? FileManager.default.removeItem(at: rootURL)
+        }
+
+        let authority = try #require(service.currentAuthority)
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PlanLoopCustodyPmReadback-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let configURL = directory.appendingPathComponent("configuration.json")
+        let queueURL = directory.appendingPathComponent("pending-goal-git-custody-readbacks-v1.json")
+        let store = DesktopStore(identityLifecycleService: service, configurationURL: configURL)
+        defer {
+            store.stopEverything()
+            try? FileManager.default.removeItem(at: directory)
+        }
+
+        let staleRevisionContext = makeTerminalContext(
+            authority: authority,
+            authorityRevision: authority.authorityRevision + 1,
+        )
+        store.retainVerifiedTerminalExecutionContext(staleRevisionContext)
+        await store.refreshPendingGoalGitCustodyPmReadbacks()
+        #expect(cloud.pmAcceptanceReadbackRequestCount == 0)
+        #expect(try JSONDecoder().decode([DesktopPendingGoalGitCustodyReadback].self, from: Data(contentsOf: queueURL)).first?.terminalContext == staleRevisionContext)
+
+        let exactContext = makeTerminalContext(authority: authority)
+        store.retainVerifiedTerminalExecutionContext(exactContext)
+        let retainedBytes = try Data(contentsOf: queueURL)
+        cloud.pmAcceptanceReadbackError = CloudDeviceClientError.invalidResponse
+        await store.refreshPendingGoalGitCustodyPmReadbacks()
+        #expect(cloud.pmAcceptanceReadbackRequestCount == 1)
+        #expect(try Data(contentsOf: queueURL) == retainedBytes)
+        #expect(store.custodyObservationStatus.contains("保留"))
+
+        cloud.pmAcceptanceReadbackError = nil
+        cloud.pmAcceptanceReadback = makePmAcceptanceReadback(for: exactContext)
+        await store.refreshPendingGoalGitCustodyPmReadbacks()
+        #expect(cloud.pmAcceptanceReadbackRequestCount == 2)
+        #expect(cloud.pmAcceptanceJobId == exactContext.engineeringExecutionJobId)
+        #expect(cloud.pmAcceptanceRunId == exactContext.executionRunId)
+        #expect(try Data(contentsOf: queueURL) == retainedBytes)
+        #expect(store.custodyObservationStatus.contains("已讀回"))
+    }
+
+    @Test
+    func pmAcceptanceRejectsTerminalProofAndChangedPathsDigestMismatches() async throws {
+        let cloud = MockLifecycleCloudWithExecutionJobs()
+        let (service, rootURL) = try await startGenesisAuthorizedLifecycle(cloud: cloud)
+        defer {
+            service.stop()
+            try? FileManager.default.removeItem(at: rootURL)
+        }
+        let authority = try #require(service.currentAuthority)
+        let context = makeTerminalContext(authority: authority)
+
+        cloud.pmAcceptanceReadback = makePmAcceptanceReadback(
+            for: context,
+            terminalProofDigest: String(repeating: "f", count: 64),
+        )
+        await #expect(throws: DesktopIdentityLifecycleError.authoritativeReadbackUnavailable) {
+            try await service.fetchEngineeringExecutionPmAcceptance(for: context)
+        }
+
+        cloud.pmAcceptanceReadback = makePmAcceptanceReadback(
+            for: context,
+            changedPathsDigest: String(repeating: "f", count: 64),
+        )
+        await #expect(throws: DesktopIdentityLifecycleError.authoritativeReadbackUnavailable) {
+            try await service.fetchEngineeringExecutionPmAcceptance(for: context)
+        }
+        #expect(cloud.pmAcceptanceReadbackRequestCount == 2)
+    }
+
+    @Test
+    func acceptedEscrowCompositionRechecksExactPmCandidateAndRequiresCloudReadback() async throws {
+        let cloud = MockLifecycleCloudWithExecutionJobs()
+        let (service, rootURL) = try await startGenesisAuthorizedLifecycle(cloud: cloud)
+        defer {
+            service.stop()
+            try? FileManager.default.removeItem(at: rootURL)
+        }
+        let authority = try #require(service.currentAuthority)
+        let candidateDigest = String(repeating: "c", count: 64)
+        let diffDigest = String(repeating: "d", count: 64)
+        let changedPathsDigest = String(repeating: "e", count: 64)
+        let context = makeTerminalContext(
+            authority: authority,
+            changedPathsDigest: changedPathsDigest,
+            candidateContentDigest: candidateDigest,
+        )
+        let acceptance = makePmAcceptanceReadbackV2(
+            for: context,
+            candidateDigest: candidateDigest,
+            diffDigest: diffDigest,
+            changedPathsDigest: changedPathsDigest,
+        )
+        let localCandidate = AcceptedCandidateEscrowLocalCandidateV1(
+            candidateContentDigest: candidateDigest,
+            acceptedDiffSha256: diffDigest,
+            changedPathsDigest: changedPathsDigest,
+            changedPaths: ["Sources/Example.swift"],
+            files: [AcceptedCandidateEscrowFileIdentityV1(
+                path: "Sources/Example.swift",
+                byteLength: 12,
+                sha256: String(repeating: "f", count: 64),
+            )],
+        )
+        let escrow = makeAcceptedEscrowAuthorityReadback(
+            for: context,
+            acceptance: acceptance,
+            localCandidate: localCandidate,
+        )
+        cloud.pmAcceptanceReadback = acceptance
+        cloud.acceptedEscrowAuthorityReadback = escrow
+
+        let result = try await service.composeAcceptedCandidateEscrowAuthority(
+            for: context,
+            localCandidate: localCandidate,
+        )
+
+        #expect(result == escrow)
+        #expect(cloud.pmAcceptanceReadbackRequestCount == 1)
+        #expect(cloud.acceptedEscrowComposeRequestCount == 1)
+        #expect(cloud.acceptedEscrowReadbackRequestCount == 1)
+        #expect(cloud.acceptedEscrowChangedPaths == ["Sources/Example.swift"])
+        #expect(cloud.acceptedEscrowFiles == localCandidate.files)
+        #expect(cloud.acceptedEscrowIdempotencyKey == "accepted-escrow-v1:\(context.engineeringExecutionJobId):\(context.executionRunId)")
+        #expect(result.durableEscrowProven == false)
+    }
+
+    @Test
+    func acceptedEscrowProductCallerBuildsFromRetainedE1AndNeverPersistsCandidateBytes() async throws {
+        let cloud = MockLifecycleCloudWithExecutionJobs()
+        let (service, repositoryURL) = try await startGenesisAuthorizedLifecycle(cloud: cloud)
+        defer {
+            service.stop()
+            try? FileManager.default.removeItem(at: repositoryURL)
+        }
+        let authority = try #require(service.currentAuthority)
+        let supportURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PlanLoopAcceptedEscrowProductCaller-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: supportURL, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: supportURL) }
+
+        let companionRoot = ManagedCompanionWorkspaceRoot(applicationSupportDirectory: supportURL)
+        let candidateRoot = try companionRoot.prepareCandidateBytesRoot()
+        let patch = Data("bounded candidate patch bytes".utf8)
+        let filePath = "Sources/ProductCaller.swift"
+        let fileBytes = Data("let escrowCandidate = true\n".utf8)
+        let baseline = String(repeating: "b", count: 40)
+        let candidateDigest = try ProviderContractV11.candidateContentIdentityV1Digest(
+            baselineCommit: baseline,
+            binaryPatch: patch,
+            files: [(path: filePath, bytes: fileBytes)],
+        )
+        let changedPathsDigest = try AcceptedCandidateEscrowLocalReadbackV1.changedPathsPayloadDigest([filePath])
+        let context = makeTerminalContext(
+            authority: authority,
+            changedPathsDigest: changedPathsDigest,
+            candidateContentDigest: candidateDigest,
+        )
+        let localCandidate = try writeAcceptedCandidateE1Fixture(
+            rootURL: candidateRoot,
+            context: context,
+            patch: patch,
+            filePath: filePath,
+            fileBytes: fileBytes,
+        )
+        let acceptance = makePmAcceptanceReadbackV2(
+            for: context,
+            candidateDigest: candidateDigest,
+            diffDigest: Self.sha256(patch),
+            changedPathsDigest: changedPathsDigest,
+        )
+        cloud.pmAcceptanceReadback = acceptance
+        let acceptedAuthority = makeAcceptedEscrowAuthorityReadback(
+            for: context,
+            acceptance: acceptance,
+            localCandidate: localCandidate,
+        )
+        cloud.acceptedEscrowAuthorityReadback = acceptedAuthority
+
+        let unsigned = try GoalGitCustodyObservationV1FactsProducer.produce(
+            terminalContext: context,
+            pmAcceptance: acceptance,
+            localCandidate: localCandidate,
+            acceptedAuthority: acceptedAuthority,
+        )
+        #expect(unsigned.facts.observation.currentCandidateBytesDigest == candidateDigest)
+        #expect(unsigned.facts.observation.escrowBytesDigest == candidateDigest)
+        #expect(unsigned.facts.observation.escrowManifestDigest == acceptedAuthority.acceptedEscrowDigest)
+        #expect(unsigned.facts.observation.escrowStorageClass == "UNKNOWN")
+        #expect(acceptedAuthority.durableEscrowProven == false)
+
+        var missingWorkspaceObservation = context
+        missingWorkspaceObservation.workspaceObservation = nil
+        #expect(throws: GoalGitCustodyObservationV1FactsProducerError.self) {
+            try GoalGitCustodyObservationV1FactsProducer.produce(
+                terminalContext: missingWorkspaceObservation,
+                pmAcceptance: acceptance,
+                localCandidate: localCandidate,
+                acceptedAuthority: acceptedAuthority,
+            )
+        }
+
+        var mismatchedCandidateContext = context
+        mismatchedCandidateContext.candidateContentDigest = String(repeating: "f", count: 64)
+        #expect(throws: GoalGitCustodyObservationV1FactsProducerError.self) {
+            try GoalGitCustodyObservationV1FactsProducer.produce(
+                terminalContext: mismatchedCandidateContext,
+                pmAcceptance: acceptance,
+                localCandidate: localCandidate,
+                acceptedAuthority: acceptedAuthority,
+            )
+        }
+
+        let wrongJobAcceptance = makePmAcceptanceReadbackV2(
+            for: context,
+            candidateDigest: candidateDigest,
+            diffDigest: Self.sha256(patch),
+            changedPathsDigest: changedPathsDigest,
+            jobId: "ffffffff-ffff-4fff-8fff-ffffffffffff",
+        )
+        #expect(throws: GoalGitCustodyObservationV1FactsProducerError.self) {
+            try GoalGitCustodyObservationV1FactsProducer.produce(
+                terminalContext: context,
+                pmAcceptance: wrongJobAcceptance,
+                localCandidate: localCandidate,
+                acceptedAuthority: acceptedAuthority,
+            )
+        }
+
+        let configurationURL = supportURL.appendingPathComponent("configuration.json")
+        let queueURL = supportURL.appendingPathComponent("pending-goal-git-custody-readbacks-v1.json")
+        let store = DesktopStore(
+            identityLifecycleService: service,
+            configurationURL: configurationURL,
+            managedCompanionWorkspaceRoot: companionRoot,
+        )
+        defer { store.stopEverything() }
+        store.retainVerifiedTerminalExecutionContext(context)
+        let retainedBeforeReadback = try Data(contentsOf: queueURL)
+        let retainedRecords = try JSONDecoder().decode([DesktopPendingGoalGitCustodyReadback].self, from: retainedBeforeReadback)
+        #expect(retainedRecords.first?.terminalContext.repositoryObservation == context.repositoryObservation)
+        #expect(retainedRecords.first?.terminalContext.workspaceObservation == context.workspaceObservation)
+
+        await store.refreshPendingGoalGitCustodyPmReadbacks()
+
+        #expect(cloud.pmAcceptanceReadbackRequestCount == 2)
+        #expect(cloud.pmAcceptanceJobId == context.engineeringExecutionJobId)
+        #expect(cloud.pmAcceptanceRunId == context.executionRunId)
+        #expect(cloud.acceptedEscrowComposeRequestCount == 1)
+        #expect(cloud.acceptedEscrowReadbackRequestCount == 1)
+        #expect(cloud.acceptedEscrowFiles == localCandidate.files)
+        #expect(try Data(contentsOf: queueURL) == retainedBeforeReadback)
+        #expect(retainedBeforeReadback.range(of: patch) == nil)
+        #expect(retainedBeforeReadback.range(of: fileBytes) == nil)
+        #expect(store.custodyObservationStatus.contains("VALIDATED_UNSIGNED_CUSTODY_FACTS"))
+        #expect(store.custodyObservationStatus.contains("durable escrow 仍未證明"))
+        #expect(store.custodyObservationStatus.contains("未簽署或提交 custody"))
+    }
+
+    @Test
     func readonlyCapabilityRenewalAtomicallyReplacesNearExpiryGrant() async throws {
         let cloud = MockLifecycleCloud()
         cloud.readonlyCapabilityExpiryOffsets = [30, 300]
@@ -2694,9 +3243,371 @@ struct DesktopIdentityLifecycleServiceTests {
         ))
     }
 
+    private func startGenesisAuthorizedLifecycle(
+        cloud: MockLifecycleCloud,
+    ) async throws -> (DesktopIdentityLifecycleService, URL) {
+        let rootURL = try temporaryRepositoryDirectory()
+        let repositoryId = "00000000-0000-4000-8000-000000000021"
+        let root = RepoRoot(
+            alias: "planloop",
+            path: rootURL.path,
+            normalizedRemoteIdentity: "https://github.com/example/planloop",
+            defaultBranch: "main",
+        )
+        cloud.sessionRepositoryId = repositoryId
+        cloud.repositoryDiscoveryEntries = [MockLifecycleCloud.discoveryEntry(
+            repositoryId: repositoryId,
+            alias: root.alias,
+            remote: root.normalizedRemoteIdentity!,
+            pathHash: repositoryPathHash(rootURL),
+            locationRevision: 1,
+        )]
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: try Self.boundTokenStore(),
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+            heartbeatIntervalNanoseconds: 30_000_000_000,
+        )
+        service.start(configuration: Self.configuration(roots: [root]))
+        do {
+            try await waitUntil { service.snapshot.state == .active }
+            let freshRoot = RepoRoot(
+                id: root.id,
+                alias: root.alias,
+                path: root.path,
+                normalizedRemoteIdentity: root.normalizedRemoteIdentity,
+                defaultBranch: root.defaultBranch,
+                observedHead: String(repeating: "a", count: 40),
+                observedStatusDigest: String(repeating: "b", count: 64),
+            )
+            _ = try await service.admitInitialGenesis(
+                intent: Self.genesisIntent(
+                    repositoryAlias: root.alias,
+                    inheritedHead: freshRoot.observedHead!,
+                    inheritedStatusDigest: freshRoot.observedStatusDigest!,
+                ),
+                repositoryRoot: freshRoot,
+            )
+            guard let authority = service.currentAuthority,
+                  authority.goalId != nil,
+                  authority.goalVersionId != nil,
+                  authority.goalRepoBindingId != nil else {
+                throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+            }
+            return (service, rootURL)
+        } catch {
+            service.stop()
+            try? FileManager.default.removeItem(at: rootURL)
+            throw error
+        }
+    }
+
+    private func makeTerminalContext(
+        authority: DesktopIdentityAuthority? = nil,
+        jobId: String = UUID().uuidString.lowercased(),
+        runId: String = UUID().uuidString.lowercased(),
+        authorityRevision: Int? = nil,
+        terminalProofDigest: String = String(repeating: "d", count: 64),
+        changedPathsDigest: String = String(repeating: "e", count: 64),
+        candidateContentDigest: String? = nil,
+        retainedAt: Date = Date(),
+    ) -> DesktopVerifiedTerminalExecutionContext {
+        let formatter = ISO8601DateFormatter()
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let head = String(repeating: "b", count: 40)
+        var context = DesktopVerifiedTerminalExecutionContext(
+            organizationId: authority?.organizationId ?? "00000000-0000-0000-0000-000000000001",
+            workspaceId: authority?.workspaceId ?? "00000000-0000-0000-0000-000000000002",
+            sessionId: authority?.sessionId ?? MockLifecycleCloud.session,
+            membershipId: authority?.membershipId ?? "00000000-0000-0000-0000-000000000003",
+            deviceId: authority?.deviceId ?? MockLifecycleCloud.device,
+            intentId: authority?.projectRef ?? "intent-1",
+            repositoryId: authority?.repositoryId ?? "00000000-0000-0000-0000-000000000005",
+            goalId: authority?.goalId ?? "00000000-0000-0000-0000-000000000006",
+            goalVersionId: authority?.goalVersionId ?? "00000000-0000-0000-0000-000000000007",
+            repositoryBindingId: authority?.goalRepoBindingId ?? "00000000-0000-0000-0000-000000000008",
+            authorityRevision: authorityRevision ?? authority?.authorityRevision ?? 1,
+            engineeringExecutionJobId: jobId,
+            executionRunId: runId,
+            writerLeaseId: "writer-lease-01",
+            writerEpoch: 2,
+            writerFencingToken: 3,
+            expectedHead: head,
+            terminalProofDigest: terminalProofDigest,
+            terminalStatus: "COMPLETED",
+            canonicalHead: head,
+            changedPathsDigest: changedPathsDigest,
+            candidateContentDigest: candidateContentDigest,
+            retainedAt: formatter.string(from: retainedAt),
+        )
+        context.repositoryObservation = DesktopExecutionAdmissionRepositoryObservation(
+            branch: "main",
+            head: head,
+            statusDigest: String(repeating: "1", count: 64),
+            worktreeIdentity: ExecutionAdmissionObservationV1WorktreeIdentity(
+                pathDigest: String(repeating: "2", count: 64),
+                device: "1",
+                inode: "2",
+                locationRevision: 1,
+            ),
+        )
+        context.workspaceObservation = DesktopExecutionOwnerProtocolV2.WorkspaceObservation(
+            branchRef: "planloop/goal-v1",
+            worktreeStatusDigest: String(repeating: "3", count: 64),
+            worktreeState: "DIRTY",
+            indexState: "EMPTY",
+            currentHead: head,
+            workspaceIdentity: DesktopExecutionOwnerProtocolV2.WorkspaceIdentity(
+                pathDigest: String(repeating: "4", count: 64),
+                device: "1",
+                inode: "3",
+            ),
+        )
+        return context
+    }
+
+    private func makePmAcceptanceReadback(
+        for context: DesktopVerifiedTerminalExecutionContext,
+        terminalProofDigest: String? = nil,
+        changedPathsDigest: String? = nil,
+    ) -> EngineeringExecutionPmAcceptanceReadback {
+        let formatter = ISO8601DateFormatter()
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let digest = String(repeating: "a", count: 64)
+        return EngineeringExecutionPmAcceptanceReadback(
+            id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+            organizationId: context.organizationId,
+            workspaceId: context.workspaceId,
+            goalId: context.goalId,
+            jobId: context.engineeringExecutionJobId,
+            goalVersionId: context.goalVersionId,
+            repositoryBindingId: context.repositoryBindingId,
+            repositoryId: context.repositoryId,
+            deviceId: context.deviceId,
+            executionRunId: context.executionRunId,
+            terminalProofDigest: terminalProofDigest ?? context.terminalProofDigest,
+            reviewedCandidate: EngineeringExecutionPmAcceptanceCandidateReadback(
+                custodyRevision: 1,
+                baselineCommit: context.expectedHead,
+                escrowDigest: digest,
+                candidateContentDigest: nil,
+                diffSha256: digest,
+                changedPathsDigest: changedPathsDigest ?? context.changedPathsDigest,
+            ),
+            decision: "ACCEPTED",
+            decisionDigest: digest,
+            auditEventId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+            decidedAt: formatter.string(from: Date()),
+        )
+    }
+
+    private func makePmAcceptanceReadbackV2(
+        for context: DesktopVerifiedTerminalExecutionContext,
+        candidateDigest: String,
+        diffDigest: String,
+        changedPathsDigest: String,
+        jobId: String? = nil,
+    ) -> EngineeringExecutionPmAcceptanceReadback {
+        let formatter = ISO8601DateFormatter()
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return EngineeringExecutionPmAcceptanceReadback(
+            id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+            organizationId: context.organizationId,
+            workspaceId: context.workspaceId,
+            goalId: context.goalId,
+            jobId: jobId ?? context.engineeringExecutionJobId,
+            goalVersionId: context.goalVersionId,
+            repositoryBindingId: context.repositoryBindingId,
+            repositoryId: context.repositoryId,
+            deviceId: context.deviceId,
+            executionRunId: context.executionRunId,
+            terminalProofDigest: context.terminalProofDigest,
+            reviewedCandidate: EngineeringExecutionPmAcceptanceCandidateReadback(
+                custodyRevision: 7,
+                baselineCommit: context.expectedHead,
+                escrowDigest: nil,
+                candidateContentDigest: candidateDigest,
+                diffSha256: diffDigest,
+                changedPathsDigest: changedPathsDigest,
+            ),
+            decision: "ACCEPTED",
+            decisionDigest: String(repeating: "9", count: 64),
+            auditEventId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+            decidedAt: formatter.string(from: Date()),
+        )
+    }
+
+    private func makeAcceptedEscrowAuthorityReadback(
+        for context: DesktopVerifiedTerminalExecutionContext,
+        acceptance: EngineeringExecutionPmAcceptanceReadback,
+        localCandidate: AcceptedCandidateEscrowLocalCandidateV1,
+    ) -> AcceptedCandidateEscrowAuthorityReadback {
+        let digest = String(repeating: "4", count: 64)
+        let manifest = AcceptedCandidateEscrowAuthorityManifestReadback(
+            schemaVersion: 2,
+            status: "ACCEPTED",
+            organizationId: context.organizationId,
+            workspaceId: context.workspaceId,
+            goalId: context.goalId,
+            goalVersionId: context.goalVersionId,
+            repositoryBindingId: context.repositoryBindingId,
+            repositoryId: context.repositoryId,
+            deviceId: context.deviceId,
+            jobId: context.engineeringExecutionJobId,
+            executionRunId: context.executionRunId,
+            terminalProofDigest: context.terminalProofDigest,
+            candidateContentDigest: localCandidate.candidateContentDigest,
+            custodyRevision: acceptance.reviewedCandidate.custodyRevision,
+            baselineCommit: context.expectedHead,
+            acceptedDiffSha256: acceptance.reviewedCandidate.diffSha256,
+            changedPathsDigest: context.changedPathsDigest,
+            changedPaths: localCandidate.changedPaths,
+            files: localCandidate.files,
+            reviewEvidenceSetDigest: String(repeating: "1", count: 64),
+            verifierEvidenceDigest: String(repeating: "2", count: 64),
+            pmAcceptanceDigest: acceptance.decisionDigest,
+            candidateIdentityPreserved: true,
+            exactBytesRecovered: true,
+            durableEscrowProven: false,
+            escrowDigest: digest,
+        )
+        return AcceptedCandidateEscrowAuthorityReadback(
+            id: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+            organizationId: context.organizationId,
+            workspaceId: context.workspaceId,
+            goalId: context.goalId,
+            goalVersionId: context.goalVersionId,
+            repositoryBindingId: context.repositoryBindingId,
+            repositoryId: context.repositoryId,
+            deviceId: context.deviceId,
+            jobId: context.engineeringExecutionJobId,
+            executionRunId: context.executionRunId,
+            pmAcceptanceId: acceptance.id,
+            terminalProofDigest: context.terminalProofDigest,
+            candidateContentDigest: localCandidate.candidateContentDigest,
+            custodyRevision: acceptance.reviewedCandidate.custodyRevision,
+            baselineCommit: context.expectedHead,
+            acceptedDiffSha256: acceptance.reviewedCandidate.diffSha256,
+            changedPathsDigest: context.changedPathsDigest,
+            reviewEvidenceSetDigest: manifest.reviewEvidenceSetDigest,
+            verifierEvidenceDigest: manifest.verifierEvidenceDigest,
+            pmAcceptanceDigest: acceptance.decisionDigest,
+            acceptedEscrowDigest: digest,
+            durableEscrowProven: false,
+            manifest: manifest,
+            requestDigest: String(repeating: "5", count: 64),
+            auditEventId: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+            createdAt: "2026-10-03T00:00:00.000Z",
+        )
+    }
+
+    private func writeAcceptedCandidateE1Fixture(
+        rootURL: URL,
+        context: DesktopVerifiedTerminalExecutionContext,
+        patch: Data,
+        filePath: String,
+        fileBytes: Data,
+    ) throws -> AcceptedCandidateEscrowLocalCandidateV1 {
+        let candidateDigest = try #require(context.candidateContentDigest)
+        let digestURL = rootURL.appendingPathComponent(candidateDigest, isDirectory: true)
+        try FileManager.default.createDirectory(at: digestURL, withIntermediateDirectories: false)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: digestURL.path)
+        let bindingMaterial = "[\"\(context.engineeringExecutionJobId.lowercased())\",\"\(context.executionRunId.lowercased())\",\"\(context.writerLeaseId)\",\(context.writerEpoch),\(context.writerFencingToken)]"
+        let bindingKey = Self.sha256(Data(bindingMaterial.utf8))
+        let bindingURL = digestURL.appendingPathComponent(bindingKey, isDirectory: true)
+        try FileManager.default.createDirectory(at: bindingURL, withIntermediateDirectories: false)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: bindingURL.path)
+
+        let patchURL = bindingURL.appendingPathComponent("binary-patch.bin")
+        let manifestURL = bindingURL.appendingPathComponent("manifest.json")
+        let fileURL = bindingURL.appendingPathComponent("file-0000.bin")
+        try patch.write(to: patchURL)
+        try fileBytes.write(to: fileURL)
+        let manifest: [String: Any] = [
+            "schemaVersion": 1,
+            "jobId": context.engineeringExecutionJobId,
+            "executionRunId": context.executionRunId,
+            "writerLeaseId": context.writerLeaseId,
+            "writerEpoch": context.writerEpoch,
+            "writerFencingToken": context.writerFencingToken,
+            "baselineCommit": context.expectedHead,
+            "candidateContentDigest": candidateDigest,
+            "binaryPatchByteLength": patch.count,
+            "files": [[
+                "path": filePath,
+                "byteLength": fileBytes.count,
+                "storageName": "file-0000.bin",
+            ]],
+        ]
+        try JSONSerialization.data(withJSONObject: manifest).write(to: manifestURL)
+        for fileURL in [patchURL, manifestURL, fileURL] {
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+        }
+        return try AcceptedCandidateEscrowLocalReadbackV1.read(
+            rootURL: rootURL,
+            terminalContext: context,
+            expectedCandidateContentDigest: candidateDigest,
+            expectedChangedPathsDigest: context.changedPathsDigest,
+        )
+    }
+
+    private static func sha256(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func makeTerminalContextAdmission(
+        ownerBinding: DesktopCompanionOwnerBinding,
+        jobId: String,
+        runId: String,
+        leaseId: String,
+        scopeDigest: String,
+        now: Date,
+    ) throws -> ExecutionAdmissionCloudReadback {
+        let formatter = ISO8601DateFormatter()
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let object: [String: Any] = [
+            "contractVersion": 1,
+            "messageType": "execution.admission.result",
+            "requestId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            "executionRunId": runId,
+            "engineeringExecutionJobId": jobId,
+            "scopeApprovalId": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+            "scopeDigest": scopeDigest,
+            "reused": false,
+            "writerLease": [
+                "contractVersion": 1,
+                "messageType": "writer.lease",
+                "leaseId": leaseId,
+                "ownerId": ownerBinding.deviceId,
+                "repositoryBindingId": ownerBinding.goalRepoBindingId,
+                "executionRunId": runId,
+                "scopeDigest": scopeDigest,
+                "expectedHead": ownerBinding.expectedHead,
+                "allowedRelativePaths": ["Sources/PlanLoopDesktop.swift"],
+                "issuedAt": formatter.string(from: now.addingTimeInterval(-1)),
+                "expiresAt": formatter.string(from: now.addingTimeInterval(600)),
+                "renewBy": formatter.string(from: now.addingTimeInterval(300)),
+                "epoch": ownerBinding.writerEpoch,
+                "fencingToken": ownerBinding.writerFencingToken,
+            ],
+        ]
+        return try JSONDecoder().decode(
+            ExecutionAdmissionCloudReadback.self,
+            from: JSONSerialization.data(withJSONObject: object),
+        )
+    }
+
     private func makeEngineeringWorkStatusReadback(
         authority: DesktopIdentityAuthority,
         now: Date,
+        writerLeaseId: String = "writer-lease-1",
+        writerEpoch: Int = 1,
+        writerFencingToken: Int = 1,
     ) -> EngineeringWorkStatusCloudReadback {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -2718,11 +3629,11 @@ struct DesktopIdentityLifecycleServiceTests {
                 sessionStatus: "ACTIVE",
             ),
             goal: EngineeringWorkStatusCloudGoal(
-                goalId: "goal-1",
-                goalRef: "active-goal-ref",
-                goalVersionId: "goal-version-1",
+                goalId: authority.goalId ?? "goal-1",
+                goalRef: authority.activeGoalRef ?? "active-goal-ref",
+                goalVersionId: authority.goalVersionId ?? "goal-version-1",
                 goalVersion: 1,
-                intentId: "intent-1",
+                intentId: authority.projectRef ?? "intent-1",
                 intentRevision: 1,
                 intentRevisionId: "intent-revision-1",
                 intentState: "INTENT_READY",
@@ -2730,8 +3641,8 @@ struct DesktopIdentityLifecycleServiceTests {
                 terminal: false,
             ),
             repository: EngineeringWorkStatusCloudRepository(
-                repositoryId: "repo-1",
-                repositoryBindingId: "goal-repo-binding-1",
+                repositoryId: authority.repositoryId ?? "repo-1",
+                repositoryBindingId: authority.goalRepoBindingId ?? "goal-repo-binding-1",
                 canonicalRemoteIdentity: "https://example.test/repo",
                 branch: "main",
                 inheritedHead: head,
@@ -2743,9 +3654,9 @@ struct DesktopIdentityLifecycleServiceTests {
             writer: EngineeringWorkStatusCloudWriter(
                 status: "ACTIVE",
                 writerAuthority: "ACTIVE",
-                leaseId: "writer-lease-1",
-                epoch: 1,
-                fencingToken: 1,
+                leaseId: writerLeaseId,
+                epoch: writerEpoch,
+                fencingToken: writerFencingToken,
                 expiresAt: formatter.string(from: now.addingTimeInterval(600)),
                 reason: "fixture",
             ),
@@ -2775,6 +3686,13 @@ struct DesktopIdentityLifecycleServiceTests {
         for ownerBinding: DesktopCompanionOwnerBinding,
         leaseId: String? = nil,
         expiresAfter: TimeInterval = 600,
+        ownerId: String = "owner-01",
+        executionRunId: String = "execution-run-01",
+        scopeDigest: String = String(repeating: "a", count: 64),
+        resolutionStatus: String = "ACTIVE",
+        writerAuthority: String = "ACTIVE",
+        currentEpoch: Int? = nil,
+        currentFencingToken: Int? = nil,
     ) throws -> DesktopWriterLeaseCustodyReadback {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -2783,10 +3701,10 @@ struct DesktopIdentityLifecycleServiceTests {
             "contractVersion": 1,
             "messageType": "writer.lease",
             "leaseId": leaseId ?? ownerBinding.writerLeaseId,
-            "ownerId": "owner-01",
+            "ownerId": ownerId,
             "repositoryBindingId": ownerBinding.goalRepoBindingId,
-            "executionRunId": "execution-run-01",
-            "scopeDigest": String(repeating: "a", count: 64),
+            "executionRunId": executionRunId,
+            "scopeDigest": scopeDigest,
             "expectedHead": ownerBinding.expectedHead,
             "allowedRelativePaths": ["Sources/PlanLoopDesktop.swift"],
             "issuedAt": formatter.string(from: now.addingTimeInterval(-60)),
@@ -2799,20 +3717,20 @@ struct DesktopIdentityLifecycleServiceTests {
             "contractVersion": 1,
             "messageType": "writer.lease.custody.readback",
             "repositoryBindingId": ownerBinding.goalRepoBindingId,
-            "resolutionStatus": "ACTIVE",
+            "resolutionStatus": resolutionStatus,
             "lease": lease,
-            "writerAuthority": "ACTIVE",
+            "writerAuthority": writerAuthority,
             "authorityScope": "CUSTODY_LEDGER_ONLY",
-            "reason": "LEASE_ACTIVE",
-            "currentEpoch": ownerBinding.writerEpoch,
-            "currentFencingToken": ownerBinding.writerFencingToken,
+            "reason": resolutionStatus == "FENCED" ? "LEASE_RELEASED" : "LEASE_ACTIVE",
+            "currentEpoch": currentEpoch ?? ownerBinding.writerEpoch,
+            "currentFencingToken": currentFencingToken ?? ownerBinding.writerFencingToken,
             "renewalAfterRenewByObserved": false,
             "predecessor": [
                 "completion": "NOT_CLAIMED",
                 "pmPass": "NOT_CLAIMED",
                 "disposition": "INTERRUPTED_ORPHANED",
             ],
-            "nextGoalAdmission": "HOLD",
+            "nextGoalAdmission": resolutionStatus == "FENCED" ? "ALLOWED_AFTER_FRESH_BASELINE" : "HOLD",
             "recovery": NSNull(),
         ]
         return try JSONDecoder().decode(
@@ -2856,7 +3774,7 @@ private final class UnusedOwnerCapabilityAuthorityFetcher: AuthoritySnapshotFetc
     }
 }
 
-private final class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI, DesktopRepoDiscoveryCloudAPI, DesktopRepositoryDeclarationCloudAPI, DesktopRepositoryBindingCloudAPI, DesktopGenesisAdmissionCloudAPI, DesktopFreshSessionWorkContextDiscoveryCloudAPI, DesktopReadonlyCapabilityIssuanceCloudAPI, DesktopMaterialAuthorizationCloudAPI, DesktopAuthoritativeEngineeringWorkStatusCloudAPI, DesktopWriterLeaseAuthorityCloudAPI, CloudDeviceClientTraceConfigurable, @unchecked Sendable {
+private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI, DesktopRepoDiscoveryCloudAPI, DesktopRepositoryDeclarationCloudAPI, DesktopRepositoryBindingCloudAPI, DesktopGenesisAdmissionCloudAPI, DesktopFreshSessionWorkContextDiscoveryCloudAPI, DesktopReadonlyCapabilityIssuanceCloudAPI, DesktopMaterialAuthorizationCloudAPI, DesktopAuthoritativeEngineeringWorkStatusCloudAPI, DesktopWriterLeaseAuthorityCloudAPI, CloudDeviceClientTraceConfigurable, @unchecked Sendable {
     struct DeclarationCall: Equatable {
         let repositoryId: String?
         let canonicalAlias: String
@@ -2943,6 +3861,9 @@ private final class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseClo
     var writerLeaseReadbackAccessToken: String?
     var writerLeaseReadbackWorkspaceId: String?
     var writerLeaseReadbackRepositoryBindingId: String?
+    var writerLeaseTerminalRecordCount = 0
+    var writerLeaseTerminalCandidateContentDigest: String?
+    var terminalOperationOrder: [String] = []
 
     static func discoveryEntry(
         repositoryId: String,
@@ -3054,7 +3975,7 @@ private final class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseClo
         return writerLeaseCustodyReadback
     }
 
-    func releaseWriterLease(
+    func recordWriterLeaseTerminal(
         accessToken: String,
         workspaceId: String,
         repositoryBindingId: String,
@@ -3063,11 +3984,39 @@ private final class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseClo
         expectedFencingToken: Int,
         expectedLeaseDigest: String,
         terminalProofDigest: String,
+        candidateContentDigest: String?,
         canonicalHead: String,
         changedPathsDigest: String,
         executionStatus: String?,
         testSummary: String?,
         buildSummary: String?,
+    ) async throws -> DesktopWriterLeaseCustodyReadback {
+        writerLeaseTerminalRecordCount += 1
+        terminalOperationOrder.append("writerLease.recordTerminal")
+        writerLeaseTerminalCandidateContentDigest = candidateContentDigest
+        guard let writerLeaseCustodyReadback else { throw CloudDeviceClientError.invalidResponse }
+        return writerLeaseCustodyReadback
+    }
+
+    func releaseWriterLease(
+        accessToken: String,
+        workspaceId: String,
+        goalId: String,
+        jobId: String,
+        executionRunId: String,
+        repositoryBindingId: String,
+        leaseId: String,
+        expectedEpoch: Int,
+        expectedFencingToken: Int,
+        expectedLeaseDigest: String,
+        terminalProofDigest: String,
+        candidateContentDigest: String?,
+        canonicalHead: String,
+        changedPathsDigest: String,
+        executionStatus: String?,
+        testSummary: String?,
+        buildSummary: String?,
+        integrationCustodyRevision: Int,
     ) async throws -> DesktopWriterLeaseCustodyReadback {
         throw CloudDeviceClientError.invalidResponse
     }
@@ -3355,6 +4304,164 @@ private final class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseClo
     }
 
     func closeControlSession(accessToken: String, sessionId: String) async throws {}
+}
+
+private final class MockLifecycleCloudWithExecutionJobs: MockLifecycleCloud, DesktopEngineeringExecutionJobCloudAPI, @unchecked Sendable {
+    var writerLeaseReleaseReadback: DesktopWriterLeaseCustodyReadback?
+    var writerLeaseReleaseError: Error?
+    var writerLeaseReleaseGoalId: String?
+    var writerLeaseReleaseJobId: String?
+    var writerLeaseReleaseExecutionRunId: String?
+    var terminalJobResultReadback: EngineeringExecutionJobResultReadback?
+    var terminalJobResultError: Error?
+    var terminalJobResultRequestCount = 0
+    var terminalReleaseCallCount = 0
+    var terminalJobResultAccessToken: String?
+    var terminalJobResultWorkspaceId: String?
+    var terminalJobResultDeviceId: String?
+    var terminalJobResultJobId: String?
+    var terminalJobResultRunId: String?
+    var terminalJobResultStatus: String?
+    var pmAcceptanceReadback: EngineeringExecutionPmAcceptanceReadback?
+    var pmAcceptanceReadbackError: Error?
+    var pmAcceptanceReadbackRequestCount = 0
+    var pmAcceptanceWorkspaceId: String?
+    var pmAcceptanceJobId: String?
+    var pmAcceptanceRunId: String?
+    var acceptedEscrowAuthorityReadback: AcceptedCandidateEscrowAuthorityReadback?
+    var acceptedEscrowComposeError: Error?
+    var acceptedEscrowReadbackError: Error?
+    var acceptedEscrowComposeRequestCount = 0
+    var acceptedEscrowReadbackRequestCount = 0
+    var acceptedEscrowWorkspaceId: String?
+    var acceptedEscrowJobId: String?
+    var acceptedEscrowRunId: String?
+    var acceptedEscrowTerminalProofDigest: String?
+    var acceptedEscrowChangedPaths: [String]?
+    var acceptedEscrowFiles: [AcceptedCandidateEscrowFileIdentityV1]?
+    var acceptedEscrowIdempotencyKey: String?
+
+    override func releaseWriterLease(
+        accessToken: String,
+        workspaceId: String,
+        goalId: String,
+        jobId: String,
+        executionRunId: String,
+        repositoryBindingId: String,
+        leaseId: String,
+        expectedEpoch: Int,
+        expectedFencingToken: Int,
+        expectedLeaseDigest: String,
+        terminalProofDigest: String,
+        candidateContentDigest: String?,
+        canonicalHead: String,
+        changedPathsDigest: String,
+        executionStatus: String?,
+        testSummary: String?,
+        buildSummary: String?,
+        integrationCustodyRevision: Int,
+    ) async throws -> DesktopWriterLeaseCustodyReadback {
+        terminalReleaseCallCount += 1
+        terminalOperationOrder.append("writerLease.release")
+        writerLeaseReleaseGoalId = goalId
+        writerLeaseReleaseJobId = jobId
+        writerLeaseReleaseExecutionRunId = executionRunId
+        if let writerLeaseReleaseError { throw writerLeaseReleaseError }
+        guard let writerLeaseReleaseReadback else { throw CloudDeviceClientError.invalidResponse }
+        return writerLeaseReleaseReadback
+    }
+
+    func claimPendingEngineeringExecutionJob(
+        accessToken: String,
+        workspaceId: String,
+        sessionId: String,
+        deviceId: String,
+    ) async throws -> EngineeringExecutionJobClaim? {
+        nil
+    }
+
+    func persistEngineeringExecutionJobResult(
+        accessToken: String,
+        jobId: String,
+        workspaceId: String,
+        deviceId: String,
+        repositoryBindingId: String,
+        executionRunId: String,
+        writerLeaseId: String,
+        status: String,
+        finalHead: String,
+        changedPathsDigest: String,
+        terminalProofDigest: String,
+        candidateContentDigest: String?,
+        testSummary: String?,
+        buildSummary: String?,
+        failureReason: String?,
+    ) async throws -> EngineeringExecutionJobResultReadback {
+        terminalJobResultRequestCount += 1
+        terminalOperationOrder.append("engineeringExecutionJob.persistResult")
+        terminalJobResultAccessToken = accessToken
+        terminalJobResultWorkspaceId = workspaceId
+        terminalJobResultDeviceId = deviceId
+        terminalJobResultJobId = jobId
+        terminalJobResultRunId = executionRunId
+        terminalJobResultStatus = status
+        if let terminalJobResultError { throw terminalJobResultError }
+        guard let terminalJobResultReadback else { throw CloudDeviceClientError.invalidResponse }
+        return terminalJobResultReadback
+    }
+
+    func fetchEngineeringExecutionPmAcceptance(
+        accessToken: String,
+        workspaceId: String,
+        jobId: String,
+        executionRunId: String,
+    ) async throws -> EngineeringExecutionPmAcceptanceReadback? {
+        pmAcceptanceReadbackRequestCount += 1
+        pmAcceptanceWorkspaceId = workspaceId
+        pmAcceptanceJobId = jobId
+        pmAcceptanceRunId = executionRunId
+        if let pmAcceptanceReadbackError { throw pmAcceptanceReadbackError }
+        return pmAcceptanceReadback
+    }
+
+    func composeAcceptedCandidateEscrowAuthority(
+        accessToken: String,
+        workspaceId: String,
+        jobId: String,
+        executionRunId: String,
+        terminalProofDigest: String,
+        changedPaths: [String],
+        files: [AcceptedCandidateEscrowFileIdentityV1],
+        idempotencyKey: String,
+    ) async throws -> AcceptedCandidateEscrowAuthorityReadback {
+        acceptedEscrowComposeRequestCount += 1
+        acceptedEscrowWorkspaceId = workspaceId
+        acceptedEscrowJobId = jobId
+        acceptedEscrowRunId = executionRunId
+        acceptedEscrowTerminalProofDigest = terminalProofDigest
+        acceptedEscrowChangedPaths = changedPaths
+        acceptedEscrowFiles = files
+        acceptedEscrowIdempotencyKey = idempotencyKey
+        if let acceptedEscrowComposeError { throw acceptedEscrowComposeError }
+        guard let acceptedEscrowAuthorityReadback else { throw CloudDeviceClientError.invalidResponse }
+        return acceptedEscrowAuthorityReadback
+    }
+
+    func fetchAcceptedCandidateEscrowAuthority(
+        accessToken: String,
+        workspaceId: String,
+        jobId: String,
+        executionRunId: String,
+    ) async throws -> AcceptedCandidateEscrowAuthorityReadback? {
+        acceptedEscrowReadbackRequestCount += 1
+        if let acceptedEscrowReadbackError { throw acceptedEscrowReadbackError }
+        guard acceptedEscrowWorkspaceId == workspaceId,
+              acceptedEscrowJobId == jobId,
+              acceptedEscrowRunId == executionRunId else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        return acceptedEscrowAuthorityReadback
+    }
 }
 
 private final class MockLifecycleCloudWithoutDesktopLease: DesktopIdentityCloudAPI, @unchecked Sendable {

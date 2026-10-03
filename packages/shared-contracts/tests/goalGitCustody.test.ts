@@ -220,6 +220,70 @@ describe("Goal-bound Git custody contract", () => {
     expect(evaluateGoalGitCustody(committed).pushEligible).toBe(true);
   });
 
+  it("keeps the exact writer active through commit, push, and integration before terminal release", () => {
+    const accepted = sourceInput({
+      observation: {
+        worktreeState: "DIRTY",
+        currentHead: COMMIT,
+        canonicalHead: COMMIT,
+        committedSha: null,
+        containment: "NOT_PROVEN",
+      },
+    });
+    expect(evaluateGoalGitCustody(accepted).state).toBe("COMMIT_ELIGIBLE");
+    expect(accepted.currentWriterAuthority.status).toBe("ACTIVE");
+    expect(accepted.currentWriterAuthority.currentEpoch).toBe(accepted.acceptedIdentity.writerLease.epoch);
+    expect(accepted.currentWriterAuthority.currentFencingToken).toBe(accepted.acceptedIdentity.writerLease.fencingToken);
+
+    const committed = {
+      ...accepted,
+      observation: {
+        ...accepted.observation,
+        worktreeState: "CLEAN" as const,
+        currentHead: COMMIT_B,
+        canonicalHead: COMMIT_B,
+        committedSha: COMMIT_B,
+      },
+      proofs: { ...accepted.proofs, matchingCommitObserved: true },
+    };
+    expect(evaluateGoalGitCustody(committed).state).toBe("PUSH_ELIGIBLE");
+    expect(committed.currentWriterAuthority.status).toBe("ACTIVE");
+
+    const pushed = {
+      ...committed,
+      observation: { ...committed.observation, remoteHead: COMMIT_B },
+      proofs: { ...committed.proofs, remoteContainsMatchingCommit: true },
+    };
+    expect(evaluateGoalGitCustody(pushed).state).toBe("PUSH_OBSERVED");
+    expect(pushed.currentWriterAuthority.status).toBe("ACTIVE");
+
+    const integrated = {
+      ...pushed,
+      observation: { ...pushed.observation, containment: "PROVEN" as const },
+      proofs: { ...pushed.proofs, integrationContainmentProven: true },
+    };
+    expect(evaluateGoalGitCustody(integrated).state).toBe("INTEGRATION_PROVEN");
+    expect(integrated.currentWriterAuthority.status).toBe("ACTIVE");
+
+    const released = {
+      ...integrated,
+      currentWriterAuthority: writerAuthority({
+        status: "RELEASED",
+        currentEpoch: accepted.acceptedIdentity.writerLease.epoch + 1,
+        currentFencingToken: accepted.acceptedIdentity.writerLease.fencingToken + 1,
+        transitionProof: {
+          valid: true,
+          transition: "RELEASE",
+          referencesAcceptedLease: true,
+          occurredAfterIntegration: true,
+        },
+      }),
+    };
+    const closed = evaluateGoalGitCustody(released);
+    expect(closed.state).toBe("SOURCE_CUSTODY_CLOSED");
+    expect(closed.sourceCustodyClosed).toBe(true);
+  });
+
   it("requires the accepted/current identity comparison and classifies lineage drift", () => {
     expect(evaluateGoalGitCustody(sourceInput({
       currentAuthorityReadback: { custodyRevision: 4 },

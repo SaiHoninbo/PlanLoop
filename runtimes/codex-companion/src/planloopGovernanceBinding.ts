@@ -229,7 +229,7 @@ export function projectPlanLoopGovernanceBinding(input: unknown): PlanLoopGovern
 }
 
 function operationName(operation: PlanLoopGovernanceOperation): AuthoritativeWorkContextOperation | null {
-  return operation === "TURN_START" || operation === "INTERRUPT" || operation === "REPLACEMENT" || operation === "RELEASE" ? operation : null;
+  return operation === "TURN_START" || operation === "INTERRUPT" || operation === "REPLACEMENT" || operation === "TERMINAL_RESULT" || operation === "RELEASE" ? operation : null;
 }
 
 function baseReadback(operation: PlanLoopGovernanceOperation, status: PlanLoopGovernanceOutcome, reason: string, binding: PlanLoopGovernanceContract | null = null, comparison: PlanLoopGovernanceComparison | null = null, workContext: AuthoritativeWorkContextProjection | null = null): PlanLoopGovernanceReadback {
@@ -467,9 +467,9 @@ export class PlanLoopGovernanceBinding implements CodexExecutionAdmission {
     await this.delegate.admitReplacement(request);
   }
 
-  async releaseAfterTerminal(binding: CodexExecutionBinding, proof: TerminalReleaseProof): Promise<void> {
-    await this.require(binding, "RELEASE", null, undefined);
-    await this.delegate.releaseAfterTerminal?.(binding, proof);
+  async recordTerminalAfterTurn(binding: CodexExecutionBinding, proof: TerminalReleaseProof): Promise<void> {
+    await this.require(binding, "TERMINAL_RESULT", null, undefined);
+    await this.delegate.recordTerminalAfterTurn?.(binding, proof);
   }
 
   fence(): void { (this.delegate as unknown as { fence?: () => void }).fence?.(); }

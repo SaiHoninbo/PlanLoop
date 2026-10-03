@@ -1,0 +1,28 @@
+{
+  "input": {
+    "baselineCommit": "ABCDEF0123456789ABCDEF0123456789ABCDEF01",
+    "patchBase64": "AP9QbGFuTG9vcCBkaWZmCg==",
+    "files": [
+      {
+        "path": "資料/rocket-🚀.txt",
+        "bytesBase64": "5aSa5L2N5YWD57WE5YWn5a658J+UkAo="
+      },
+      {
+        "path": "empty.bin",
+        "bytesBase64": ""
+      },
+      {
+        "path": "README.md",
+        "bytesBase64": "UGxhbkxvb3AgY2FuZGlkYXRlCg=="
+      },
+      {
+        "path": "café/é.txt",
+        "bytesBase64": "TkZDIGNhZsOpCg=="
+      }
+    ]
+  },
+  "expected": {
+    "canonicalBytesBase64": "UExBTkxPT1BfQ0FORElEQVRFX0NPTlRFTlRfSURFTlRJVFlfVjEKMTU6YmFzZWxpbmVfY29tbWl0NDA6YWJjZGVmMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWYwMTE5OmJpbmFyeV9wYXRjaF9zaGEyNTY2NDo2MWZlYzlkNjRjNDg0MTQyNjlhZjA2YTgxMTJiOTVhZDIyMWE4YTljYmU2ZDllMTM4NjVmOTBjM2U2MTE5Y2FhMTA6ZmlsZV9jb3VudDE6NDE2OmZpbGVfMDAwMDAwX3BhdGg5OlJFQURNRS5tZDIzOmZpbGVfMDAwMDAwX2J5dGVfbGVuZ3RoMjoxOTE4OmZpbGVfMDAwMDAwX3NoYTI1NjY0OjA4NTFmYTNkOTQxNTY0YjI5YzhiM2E2ZTJmMGNlNzFlNWIyYTM2ZWFmMzE0NmE4ODIxMDBjMjUxZThkOTJjZWUxNjpmaWxlXzAwMDAwMV9wYXRoMTI6Y2Fmw6kvw6kudHh0MjM6ZmlsZV8wMDAwMDFfYnl0ZV9sZW5ndGgyOjEwMTg6ZmlsZV8wMDAwMDFfc2hhMjU2NjQ6MTZmYjQxMmFmYTVlZjJiYjFlNjc1NTEwOThlOWZiZTlhMjc3NDk0MTQyMmExY2U0ODNmMTNhM2I2YjZhNjZlYzE2OmZpbGVfMDAwMDAyX3BhdGg5OmVtcHR5LmJpbjIzOmZpbGVfMDAwMDAyX2J5dGVfbGVuZ3RoMTowMTg6ZmlsZV8wMDAwMDJfc2hhMjU2NjQ6ZTNiMGM0NDI5OGZjMWMxNDlhZmJmNGM4OTk2ZmI5MjQyN2FlNDFlNDY0OWI5MzRjYTQ5NTk5MWI3ODUyYjg1NTE2OmZpbGVfMDAwMDAzX3BhdGgyMjros4fmlpkvcm9ja2V0LfCfmoAudHh0MjM6ZmlsZV8wMDAwMDNfYnl0ZV9sZW5ndGgyOjIzMTg6ZmlsZV8wMDAwMDNfc2hhMjU2NjQ6NTk3NTRlNmZmMmI4YjNkZjRiYmQwOWJjNTYwMDAxNTllZTI3ZTVlOTZjNjQxZGMzNTllYzI5YTllNDI5ODFjZg==",
+    "digest": "b90889cda1a66c8148e2cb6a3d00c47234923403a282c825de984bf5b400278b"
+  }
+}

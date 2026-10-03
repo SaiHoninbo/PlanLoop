@@ -1,6 +1,14 @@
 import CryptoKit
 import Foundation
 
+enum CandidateContentIdentityV1Error: Error {
+    case invalidBaselineCommit
+    case emptyBinaryPatch
+    case candidateFileCountOutOfRange
+    case invalidCandidatePath
+    case duplicateCandidatePath
+}
+
 enum ProviderContractV11 {
     static func canonicalBytes(domain: String, fields: [(String, String)]) -> Data {
         var data = Data("PLANLOOP_\(domain)_V1.1\n".utf8)
@@ -185,6 +193,66 @@ enum ProviderContractV11 {
         ])
     }
 
+    /// Canonical content identity for a candidate. Inputs must already be an
+    /// eligible candidate file set; this binds exact content but does not
+    /// establish PM acceptance, escrow durability, or storage authority.
+    static func candidateContentIdentityV1Bytes(
+        baselineCommit: String,
+        binaryPatch: Data,
+        files: [(path: String, bytes: Data)],
+    ) throws -> Data {
+        guard !hasECMAScriptTrimWhitespaceAtEdges(baselineCommit) else {
+            throw CandidateContentIdentityV1Error.invalidBaselineCommit
+        }
+        let baseline = baselineCommit.lowercased()
+        guard (baseline.utf8.count == 40 || baseline.utf8.count == 64),
+              baseline.utf8.allSatisfy(isASCIIHexDigit) else {
+            throw CandidateContentIdentityV1Error.invalidBaselineCommit
+        }
+        guard !binaryPatch.isEmpty else {
+            throw CandidateContentIdentityV1Error.emptyBinaryPatch
+        }
+        guard !files.isEmpty, files.count <= 2_048 else {
+            throw CandidateContentIdentityV1Error.candidateFileCountOutOfRange
+        }
+
+        let normalizedFiles = try files.map { file -> (path: String, bytes: Data) in
+            let path = try candidateContentIdentityV1Path(file.path)
+            return (path, file.bytes)
+        }.sorted { left, right in
+            left.path.utf8.lexicographicallyPrecedes(right.path.utf8)
+        }
+        guard Set(normalizedFiles.map { $0.path }).count == normalizedFiles.count else {
+            throw CandidateContentIdentityV1Error.duplicateCandidatePath
+        }
+
+        var fields: [(String, String)] = [
+            ("baseline_commit", baseline),
+            ("binary_patch_sha256", sha256Hex(binaryPatch)),
+            ("file_count", String(normalizedFiles.count)),
+        ]
+        for (index, file) in normalizedFiles.enumerated() {
+            let prefix = String(format: "file_%06d", index)
+            fields.append(("\(prefix)_path", file.path))
+            fields.append(("\(prefix)_byte_length", String(file.bytes.count)))
+            fields.append(("\(prefix)_sha256", sha256Hex(file.bytes)))
+        }
+        return canonicalBytes(header: "PLANLOOP_CANDIDATE_CONTENT_IDENTITY_V1", fields: fields)
+    }
+
+    /// SHA-256 of Candidate Content Identity V1 canonical bytes.
+    static func candidateContentIdentityV1Digest(
+        baselineCommit: String,
+        binaryPatch: Data,
+        files: [(path: String, bytes: Data)],
+    ) throws -> String {
+        sha256Hex(try candidateContentIdentityV1Bytes(
+            baselineCommit: baselineCommit,
+            binaryPatch: binaryPatch,
+            files: files,
+        ))
+    }
+
     /// Canonical bytes for the independently purpose-bound Goal Git custody
     /// observation. The shared fixture locks this field order against the
     /// Cloud/TypeScript verifier contract.
@@ -263,6 +331,47 @@ enum ProviderContractV11 {
             appendLengthPrefixed(value, to: &data)
         }
         return data
+    }
+
+    private static func candidateContentIdentityV1Path(_ value: String) throws -> String {
+        guard !value.isEmpty,
+              value.utf8.elementsEqual(value.precomposedStringWithCanonicalMapping.utf8),
+              !hasECMAScriptTrimWhitespaceAtEdges(value),
+              value.utf8.count <= 512,
+              !value.hasPrefix("/"),
+              !value.contains("\\"),
+              !value.contains("\0"),
+              !value.split(separator: "/", omittingEmptySubsequences: false)
+                .contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }),
+              value != ".git",
+              !value.hasPrefix(".git/") else {
+            throw CandidateContentIdentityV1Error.invalidCandidatePath
+        }
+        return value
+    }
+
+    private static func isASCIIHexDigit(_ byte: UInt8) -> Bool {
+        (48...57).contains(byte) || (97...102).contains(byte)
+    }
+
+    private static func hasECMAScriptTrimWhitespaceAtEdges(_ value: String) -> Bool {
+        guard let first = value.unicodeScalars.first?.value,
+              let last = value.unicodeScalars.last?.value else {
+            return true
+        }
+        return isECMAScriptTrimWhitespace(first) || isECMAScriptTrimWhitespace(last)
+    }
+
+    private static func isECMAScriptTrimWhitespace(_ scalar: UInt32) -> Bool {
+        (0x0009...0x000D).contains(scalar) ||
+            scalar == 0x0020 || scalar == 0x00A0 || scalar == 0x1680 ||
+            (0x2000...0x200A).contains(scalar) ||
+            scalar == 0x2028 || scalar == 0x2029 || scalar == 0x202F ||
+            scalar == 0x205F || scalar == 0x3000 || scalar == 0xFEFF
+    }
+
+    private static func sha256Hex(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", Int($0)) }.joined()
     }
 
     private static func appendLengthPrefixed(_ value: String, to data: inout Data) {

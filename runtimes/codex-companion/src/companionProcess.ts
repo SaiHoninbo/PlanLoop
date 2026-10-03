@@ -26,6 +26,7 @@ import type { CodexExecutionBinding } from "./executionBinding.js";
 import type { DirectiveRequestEnvelopeV2 } from "@planloop/shared-contracts";
 import type { AuthenticatedCloudMaterialAuthorizationTransport } from "./authenticatedCloudRuntimeChannels.js";
 import type { TrustedDirectiveExecutionV2OwnerContext } from "./trustedDirectiveExecutionV2.js";
+import { CandidateBytesEscrowSinkV1 } from "./candidateBytesEscrowSinkV1.js";
 
 const MAX_CONSTRUCTION_BOOTSTRAP_FRAME_BYTES = 256 * 1024;
 
@@ -162,6 +163,9 @@ export async function runCompanionProcess(input: CompanionProcessOwnerInput): Pr
       if (typeof branchRef !== "string") throw new Error("EXECUTION_OWNER_V2_BRANCH_READBACK_INVALID");
       const trustedIntent = payload.trustedIntent as ExecutionOwnerV2TrustedIntentProjection;
       const lease = admissionBinding.writerLease;
+      const candidateBytesRoot = process.env.PLANLOOP_CANDIDATE_BYTES_ROOT;
+      if (!candidateBytesRoot) throw new Error("COMPANION_CANDIDATE_BYTES_ROOT_REQUIRED");
+      const candidateBytesSink = new CandidateBytesEscrowSinkV1(candidateBytesRoot);
       return {
         // The V2 callback sends the verified intent projection without
         // duplicating the potentially larger approved path list. Recover that
@@ -174,6 +178,9 @@ export async function runCompanionProcess(input: CompanionProcessOwnerInput): Pr
         admissionBinding,
         capabilitySnapshot: parseControlAuthoritySnapshotV2(payload.capabilityPolicyV2),
         runBinding: {
+          ...(admissionBinding.engineeringExecutionJobId
+            ? { engineeringExecutionJobId: admissionBinding.engineeringExecutionJobId }
+            : {}),
           goalVersionId: admissionBinding.goalVersionId,
           repositoryBindingId: admissionBinding.repositoryBindingId,
           expectedBranch: branchRef,
@@ -188,6 +195,7 @@ export async function runCompanionProcess(input: CompanionProcessOwnerInput): Pr
             fencingToken: lease.fencingToken,
           },
         },
+        onCandidateBytesSnapshot: snapshot => candidateBytesSink.persist(snapshot),
       };
     }
     : undefined);
@@ -228,17 +236,19 @@ export async function runCompanionProcess(input: CompanionProcessOwnerInput): Pr
             } as CloudWriterLeaseReadback,
           };
         },
-        release: async (_binding, proof) => {
-          const evidence = (proof as typeof proof & { terminalEvidence?: { canonicalHead: string; changedPaths: readonly string[] } }).terminalEvidence;
+        recordTerminal: async (_binding, proof) => {
+          const evidence = proof.terminalEvidence;
           if (!evidence) throw new Error("EXECUTION_OWNER_V2_TERMINAL_SCOPE_EVIDENCE_REQUIRED");
-          await executionOwnerClient.releaseAfterTerminal({
+          await executionOwnerClient.recordTerminalAfterTurn({
             threadId: proof.threadId,
             turnId: proof.turnId,
             status: proof.status as "completed" | "interrupted" | "failed" | "cancelled",
             canonicalHead: evidence.canonicalHead,
             changedPaths: evidence.changedPaths,
+            workspaceObservation: evidence.workspaceObservation,
             testSummary: proof.testSummary,
             buildSummary: proof.buildSummary,
+            candidateContentDigest: proof.candidateContentDigest,
           });
         },
       };

@@ -45,10 +45,10 @@ function readback(binding: CodexExecutionBinding, overrides: Partial<FreshCloudA
 
 class AuthorityStub implements ManagedExecutionAuthority {
   reads = 0;
-  releases = 0;
+  terminals = 0;
   constructor(private current: (binding: CodexExecutionBinding) => FreshCloudAuthorityReadback) {}
   read(binding: CodexExecutionBinding): Promise<FreshCloudAuthorityReadback> { this.reads += 1; return Promise.resolve(this.current(binding)); }
-  release(): Promise<void> { this.releases += 1; return Promise.resolve(); }
+  recordTerminal(): Promise<void> { this.terminals += 1; return Promise.resolve(); }
 }
 
 test("Cloud authority admission performs a fresh read for every turn and rejects stale HEAD", async () => {
@@ -69,16 +69,16 @@ test("Cloud authority requires exact executionRunId and rejects missing custody"
   await assert.rejects(() => new CloudWriterAuthorityAdapter(missing).admitTurnStart({ binding, repository: { head: binding.expectedHead }, lease: { status: "ACTIVE", leaseId: binding.leaseId, epoch: binding.epoch, fencingToken: binding.fencingToken } }), /no lease/);
 });
 
-test("terminal release requires the exact bound thread and turn", async () => {
+test("terminal recording requires the exact bound thread and turn and keeps lease active", async () => {
   const authority = new AuthorityStub((current) => readback(current));
   const adapter = new CloudWriterAuthorityAdapter(authority);
   let binding = bindThread(createExecutionBinding(bindingInput), "thread-1");
   binding = bindTurn(binding, "turn-1");
-  await adapter.releaseAfterTerminal(binding, { threadId: "thread-1", turnId: "turn-1", status: "interrupted" });
+  await adapter.recordTerminalAfterTurn(binding, { threadId: "thread-1", turnId: "turn-1", status: "interrupted" });
   assert.equal(authority.reads, 1);
-  assert.equal(authority.releases, 1);
-  await assert.rejects(() => adapter.releaseAfterTerminal(binding, { threadId: "thread-2", turnId: "turn-1", status: "interrupted" }), /terminal proof thread/);
-  await assert.rejects(() => adapter.releaseAfterTerminal(binding, { threadId: "thread-1", turnId: "turn-1", status: "running" }), /invalid terminal status/);
+  assert.equal(authority.terminals, 1);
+  await assert.rejects(() => adapter.recordTerminalAfterTurn(binding, { threadId: "thread-2", turnId: "turn-1", status: "interrupted" }), /terminal proof thread/);
+  await assert.rejects(() => adapter.recordTerminalAfterTurn(binding, { threadId: "thread-1", turnId: "turn-1", status: "running" }), /invalid terminal status/);
 });
 
 test("replacement admission requires a fresh repository HEAD matching the replacement baseline", async () => {

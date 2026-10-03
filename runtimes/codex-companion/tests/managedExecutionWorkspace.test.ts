@@ -98,6 +98,54 @@ test("managed lifecycle proves binding and active custody before invoking the ca
   ]);
 });
 
+test("terminal release carries bounded metadata from the exact isolated workspace", async () => {
+  let changedPathReadCount = 0;
+  let captured: import("../src/managedExecutionWorkspace.js").VerifiedWriterLeaseTerminalEvidence | undefined;
+  const statusDigest = "a".repeat(64);
+  const isolatedPathDigest = "b".repeat(64);
+  const worktree = provider({
+    async createNamed(head, branchRef) { return { ...admitted, baselineHead: head, branchRef }; },
+    async readChangedPaths(path) {
+      if (path !== admitted.path) return [];
+      changedPathReadCount += 1;
+      return changedPathReadCount === 1 ? [] : ["src/file.ts"];
+    },
+    async readBranch() { return "planloop/goal-v1"; },
+    async readWorktreeStatusDigest() { return statusDigest; },
+    async readIndexState() { return "EMPTY"; },
+    async readWorkspaceIdentity() { return { pathDigest: isolatedPathDigest, device: "1", inode: "42" }; },
+  });
+  const binding: ManagedExecutionRunBinding = {
+    ...runBinding,
+    expectedBranch: "planloop/goal-v1",
+    branchRef: "planloop/goal-v1",
+    writerLeaseScope: {
+      executionRunId: runBinding.execution.executionRunId,
+      leaseId: runBinding.execution.leaseId,
+      repositoryBindingId: runBinding.repositoryBindingId,
+      expectedHead,
+      scopeDigest: "c".repeat(64),
+      allowedRelativePaths: ["src/file.ts"],
+    },
+  };
+
+  await new ManagedExecutionWorkspaceLifecycle({ provider: worktree, authority: authority() }).run(
+    binding,
+    async () => undefined,
+    evidence => { captured = evidence; },
+  );
+
+  assert.deepEqual(captured?.workspaceObservation, {
+    branchRef: "planloop/goal-v1",
+    worktreeStatusDigest: statusDigest,
+    worktreeState: "DIRTY",
+    indexState: "EMPTY",
+    currentHead: expectedHead,
+    workspaceIdentity: { pathDigest: isolatedPathDigest, device: "1", inode: "42" },
+  });
+  assert.equal(JSON.stringify(captured).includes(admitted.path), false);
+});
+
 test("missing authoritative binding/custody fails closed before callback", async () => {
   const worktree = provider();
   let callbackCalled = false;

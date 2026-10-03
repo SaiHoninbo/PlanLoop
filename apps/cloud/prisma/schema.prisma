@@ -158,6 +158,7 @@ model Organization {
   executionScopeApprovals ExecutionScopeApprovalVersion[]
   engineeringExecutionJobs EngineeringExecutionJob[]
   engineeringExecutionPmAcceptances EngineeringExecutionPmAcceptance[]
+  acceptedCandidateEscrowAuthorities AcceptedCandidateEscrowAuthority[]
   repositoryAliases RepositoryAlias[]
   deviceRepositoryLocations DeviceRepositoryLocation[]
   goalLifecycleDispositions GoalLifecycleDisposition[]
@@ -307,6 +308,7 @@ model Workspace {
   engineeringProposalDecisions EngineeringProposalDecision[]
   engineeringExecutionJobs EngineeringExecutionJob[]
   engineeringExecutionPmAcceptances EngineeringExecutionPmAcceptance[]
+  acceptedCandidateEscrowAuthorities AcceptedCandidateEscrowAuthority[]
   capabilityPolicy WorkspaceCapabilityPolicy?
   capabilityPolicyOverrides WorkspaceCapabilityPolicyOverride[]
   claims Claim[]
@@ -496,6 +498,7 @@ model Device {
   genesisBootstraps GenesisBootstrap[]
   engineeringExecutionJobs EngineeringExecutionJob[]
   engineeringExecutionPmAcceptances EngineeringExecutionPmAcceptance[]
+  acceptedCandidateEscrowAuthorities AcceptedCandidateEscrowAuthority[]
   @@unique([id, organizationId, workspaceId])
   @@index([membershipId, status])
   @@index([membershipId, status, desktopLeaseExpiresAt])
@@ -648,6 +651,7 @@ model Goal {
   lifecycleCloseout GoalLifecycleCloseout?
   gitCustodies GoalGitCustody[]
   engineeringExecutionPmAcceptances EngineeringExecutionPmAcceptance[]
+  acceptedCandidateEscrowAuthorities AcceptedCandidateEscrowAuthority[]
   gitCustodyRevisions GoalGitCustodyRevision[]
   predecessorSuccessions GoalSuccession[] @relation("GoalSuccessionPredecessor")
   successorSuccessions GoalSuccession[] @relation("GoalSuccessionSuccessor")
@@ -880,6 +884,7 @@ model EngineeringExecutionJob {
   @@index([targetDeviceId, status, createdAt], map: "EngineeringExecutionJob_device_status_idx")
   @@index([organizationId, workspaceId, repositoryBindingId, status], map: "EngineeringExecutionJob_repo_status_idx")
   pmAcceptances EngineeringExecutionPmAcceptance[]
+  acceptedCandidateEscrowAuthorities AcceptedCandidateEscrowAuthority[]
 }
 
 /// Immutable human PM decision for one exact terminal execution, persisted
@@ -898,9 +903,12 @@ model EngineeringExecutionPmAcceptance {
   deviceId             String   @db.Uuid
   executionRunId       String   @db.Uuid
   terminalProofDigest  String
+  reviewedCandidateSchemaVersion Int @default(1)
   reviewedCustodyRevision Int
   reviewedBaselineCommit String
-  reviewedEscrowDigest String
+  /// V1 legacy identity. New V2 decisions bind candidate bytes before escrow.
+  reviewedEscrowDigest String?
+  reviewedCandidateContentDigest String?
   reviewedDiffSha256 String
   reviewedChangedPathsDigest String
   decision             String
@@ -927,10 +935,112 @@ model EngineeringExecutionPmAcceptance {
   verification         Verification @relation(fields: [verificationId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict, onUpdate: Restrict)
   actorUser            User @relation("EngineeringExecutionPmAcceptanceActors", fields: [actorUserId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   auditEvent           AuditEvent @relation("EngineeringExecutionPmAcceptanceAudit", fields: [auditEventId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  acceptedEscrowAuthority AcceptedCandidateEscrowAuthority?
   @@unique([id, organizationId, workspaceId], map: "EngineeringExecutionPmAcceptance_id_scope_key")
   @@unique([jobId, executionRunId], map: "EngineeringExecutionPmAcceptance_job_run_key")
   @@unique([jobId, idempotencyKey], map: "EngineeringExecutionPmAcceptance_idempotency_key")
   @@index([goalId, goalVersionId, decidedAt], map: "EngineeringExecutionPmAcceptance_goal_time_idx")
+}
+
+/// Immutable Cloud-composed accepted candidate escrow identity. This row
+/// stores authority metadata and evidence digests only; it is not proof that
+/// candidate bytes reside in external durable storage.
+model AcceptedCandidateEscrowAuthority {
+  id                       String   @id @default(uuid()) @db.Uuid
+  organizationId           String   @db.Uuid
+  workspaceId              String   @db.Uuid
+  goalId                   String   @db.Uuid
+  goalVersionId            String   @db.Uuid
+  repositoryBindingId      String   @db.Uuid
+  repositoryId             String   @db.Uuid
+  deviceId                 String   @db.Uuid
+  jobId                    String   @db.Uuid
+  executionRunId           String   @db.Uuid
+  pmAcceptanceId           String   @db.Uuid
+  terminalProofDigest      String
+  candidateContentDigest   String
+  custodyRevision          Int
+  baselineCommit           String
+  acceptedDiffSha256       String
+  changedPathsDigest       String
+  reviewEvidenceSetDigest  String
+  verifierEvidenceDigest   String
+  pmAcceptanceDigest       String
+  acceptedEscrowDigest     String
+  manifest                 Json
+  durableEscrowProven      Boolean  @default(false)
+  idempotencyKey           String
+  requestDigest            String
+  auditEventId             String   @unique @db.Uuid
+  createdAt                DateTime @default(now())
+  auditEvent               AuditEvent @relation("AcceptedCandidateEscrowAuthorityAudit", fields: [auditEventId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  organization              Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  workspace                 Workspace @relation(fields: [workspaceId, organizationId], references: [id, organizationId], onDelete: Restrict, onUpdate: Restrict)
+  goal                      Goal @relation(fields: [goalId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict, onUpdate: Restrict)
+  goalVersionRecord         GoalVersion @relation(fields: [goalVersionId, organizationId, workspaceId, goalId], references: [id, organizationId, workspaceId, goalId], onDelete: Restrict, onUpdate: Restrict)
+  repositoryBinding         GoalRepoBinding @relation(fields: [repositoryBindingId, organizationId, workspaceId, goalId, goalVersionId, repositoryId], references: [id, organizationId, workspaceId, goalId, goalVersionId, repositoryId], onDelete: Restrict, onUpdate: Restrict)
+  device                    Device @relation(fields: [deviceId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict, onUpdate: Restrict)
+  job                       EngineeringExecutionJob @relation(fields: [jobId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict, onUpdate: Restrict)
+  pmAcceptance              EngineeringExecutionPmAcceptance @relation(fields: [pmAcceptanceId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict, onUpdate: Restrict)
+  externalDurableAdmission ExternalDurableEscrowAdmission?
+  @@unique([id, organizationId, workspaceId], map: "AcceptedCandidateEscrowAuthority_id_scope_key")
+  @@unique([jobId, executionRunId], map: "AcceptedCandidateEscrowAuthority_job_run_key")
+  @@unique([pmAcceptanceId, organizationId, workspaceId], map: "AcceptedCandidateEscrowAuthority_pm_acceptance_scope_key")
+  @@unique([jobId, idempotencyKey], map: "AcceptedCandidateEscrowAuthority_idempotency_key")
+  @@index([goalId, goalVersionId, createdAt], map: "AcceptedCandidateEscrowAuthority_goal_time_idx")
+}
+
+/// Cloud-owned result of provider authentication and independent object readback.
+/// It stores identities and digests only; candidate bytes and provider credentials
+/// remain outside the database. Rows are immutable and exist only after the
+/// configured Cloud verifier has re-read and rehashed the exact external object.
+model ExternalDurableEscrowAdmission {
+  id                                String   @id @default(uuid()) @db.Uuid
+  organizationId                    String   @db.Uuid
+  workspaceId                       String   @db.Uuid
+  goalId                            String   @db.Uuid
+  goalVersionId                     String   @db.Uuid
+  repositoryBindingId               String   @db.Uuid
+  repositoryId                      String   @db.Uuid
+  deviceId                          String   @db.Uuid
+  jobId                             String   @db.Uuid
+  executionRunId                    String   @db.Uuid
+  acceptedCandidateEscrowAuthorityId String   @unique @db.Uuid
+  writerLeaseId                     String
+  writerEpoch                       Int
+  writerFencingToken                Int
+  terminalProofDigest               String
+  candidateContentDigest            String
+  custodyRevision                   Int
+  baselineCommit                    String
+  acceptedEscrowDigest              String
+  acceptedDiffSha256                String
+  changedPathsDigest                String
+  providerKind                      String
+  providerAuthorityDigest           String
+  objectIdentityDigest              String
+  objectVersion                     String
+  objectByteLength                  BigInt
+  objectContentDigest               String
+  writeAcknowledgementDigest        String
+  writeAcknowledgedAt               DateTime
+  readbackContentDigest             String
+  independentReadbackDigest         String
+  readbackObservedAt                DateTime
+  durabilityProvenanceDigest        String
+  retentionPolicyDigest             String
+  durableEscrowProven               Boolean  @default(true)
+  requestDigest                     String
+  idempotencyKey                    String
+  auditEventId                      String   @unique @db.Uuid
+  verifiedAt                        DateTime
+  createdAt                         DateTime @default(now())
+  acceptedAuthority                 AcceptedCandidateEscrowAuthority @relation(fields: [acceptedCandidateEscrowAuthorityId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict, onUpdate: Restrict)
+  auditEvent                        AuditEvent @relation("ExternalDurableEscrowAdmissionAudit", fields: [auditEventId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  @@unique([acceptedCandidateEscrowAuthorityId, organizationId, workspaceId], map: "ExternalDurableEscrowAdmission_authority_scope_key")
+  @@unique([jobId, executionRunId], map: "ExternalDurableEscrowAdmission_job_run_key")
+  @@unique([jobId, idempotencyKey], map: "ExternalDurableEscrowAdmission_idempotency_key")
+  @@index([goalId, goalVersionId, createdAt], map: "ExternalDurableEscrowAdmission_goal_time_idx")
 }
 
 /// Immutable decision metadata for one proposal against an Engineering Intent
@@ -980,6 +1090,7 @@ model GoalVersion {
   bindings             GoalRepoBinding[] @relation("GoalRepoBindingVersion")
   goalGitCustodies     GoalGitCustody[]
   engineeringExecutionPmAcceptances EngineeringExecutionPmAcceptance[]
+  acceptedCandidateEscrowAuthorities AcceptedCandidateEscrowAuthority[]
   providerGoalBindingAttestations ProviderGoalBindingAttestation[]
   goalLifecycleCloseouts GoalLifecycleCloseout[]
   genesisBootstraps GenesisBootstrap[]
@@ -1107,6 +1218,7 @@ model GoalRepoBinding {
   executionScopeApprovals ExecutionScopeApprovalVersion[] @relation("ExecutionScopeApprovalRepositoryBinding")
   executionJobs EngineeringExecutionJob[] @relation("EngineeringExecutionJobRepoBinding")
   engineeringExecutionPmAcceptances EngineeringExecutionPmAcceptance[]
+  acceptedCandidateEscrowAuthorities AcceptedCandidateEscrowAuthority[]
   @@unique([id, organizationId, workspaceId])
   @@unique([id, organizationId, workspaceId, goalId, goalVersionId], map: "GoalRepoBinding_scope_approval_identity_key")
   @@unique([id, organizationId, workspaceId, goalId, goalVersionId, repositoryId], map: "GoalRepoBinding_execution_job_identity_key")
@@ -1543,6 +1655,8 @@ model AuditEvent {
   goalGitCustodyRevisionAudit GoalGitCustodyRevision? @relation("GoalGitCustodyRevisionAudit")
   goalGitCustodyRevisionWriterLease GoalGitCustodyRevision[] @relation("GoalGitCustodyRevisionWriterLease")
   engineeringExecutionPmAcceptance EngineeringExecutionPmAcceptance? @relation("EngineeringExecutionPmAcceptanceAudit")
+  acceptedCandidateEscrowAuthority AcceptedCandidateEscrowAuthority? @relation("AcceptedCandidateEscrowAuthorityAudit")
+  externalDurableEscrowAdmission ExternalDurableEscrowAdmission? @relation("ExternalDurableEscrowAdmissionAudit")
   @@index([organizationId, createdAt])
 }
 

@@ -1,8 +1,10 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { Prisma, type PrismaClient } from "@prisma/client";
 import {
   computePayloadDigest,
   isRelativePathWithinAllowedPath,
+  parseGoalGitCustodyEvaluationInput,
+  parseGoalGitCustodyObservationV1,
   parseWriterLease,
   type WriterLease,
 } from "@planloop/shared-contracts";
@@ -20,6 +22,7 @@ import { CloudDomainError } from "./errors.js";
 export const WRITER_LEASE_LEDGER_ACTIONS = [
   "WRITER_LEASE_ISSUED",
   "WRITER_LEASE_RENEWED",
+  "WRITER_LEASE_TERMINAL_RECORDED",
   "WRITER_LEASE_FENCED",
   "WRITER_LEASE_RELEASED",
 ] as const;
@@ -29,10 +32,18 @@ const WRITER_LEASE_LEDGER_V2_KEYS = new Set([...WRITER_LEASE_LEDGER_KEYS, "admis
 const WRITER_LEASE_LEDGER_V3_KEYS = WRITER_LEASE_LEDGER_V2_KEYS;
 const WRITER_LEASE_LEDGER_V4_KEYS = WRITER_LEASE_LEDGER_V2_KEYS;
 const WRITER_LEASE_LEDGER_V5_KEYS = WRITER_LEASE_LEDGER_V2_KEYS;
+const WRITER_LEASE_LEDGER_V6_KEYS = WRITER_LEASE_LEDGER_V2_KEYS;
+const WRITER_LEASE_LEDGER_V7_KEYS = new Set([...WRITER_LEASE_LEDGER_KEYS, "integrationProof"]);
 const WRITER_LEASE_RECOVERY_KEYS = new Set(["recoveryId", "idempotencyKey", "requestDigest", "reason", "canonicalHead", "canonicalStatusDigest", "fencedWorktreeDigests", "overlappingPaths"]);
 const WRITER_LEASE_TERMINAL_KEYS = new Set(["terminalProofDigest", "canonicalHead", "changedPathsDigest", "terminalAt"]);
 const WRITER_LEASE_TERMINAL_V4_KEYS = new Set([...WRITER_LEASE_TERMINAL_KEYS, "executionStatus"]);
 const WRITER_LEASE_TERMINAL_V5_KEYS = new Set([...WRITER_LEASE_TERMINAL_V4_KEYS, "testSummary", "buildSummary"]);
+const WRITER_LEASE_TERMINAL_V6_KEYS = new Set([...WRITER_LEASE_TERMINAL_V5_KEYS, "candidateContentDigest"]);
+const WRITER_LEASE_INTEGRATION_PROOF_KEYS = new Set([
+  "organizationId", "workspaceId", "repositoryBindingId", "goalId", "jobId", "executionRunId",
+  "writerLeaseId", "writerEpoch", "writerFencingToken", "terminalProofDigest", "candidateContentDigest", "custodyId",
+  "revision", "decisionDigest", "observedAt",
+]);
 const RFC3339_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 const PATH = /^[^\u0000\u0001-\u001f\u007f\\]+$/;
 
@@ -64,9 +75,46 @@ export interface WriterLeaseLedgerEvent {
     executionStatus?: "completed" | "interrupted" | "failed" | "cancelled";
     testSummary?: string | null;
     buildSummary?: string | null;
+    candidateContentDigest?: string;
   } | null;
   /** Present only on a versioned WRITER_LEASE_ISSUED admission event. */
   admission?: WriterLeaseAdmissionReceipt;
+  /** Present on new releases after Cloud has read the exact latest integration custody revision. */
+  integrationProof?: WriterLeaseIntegrationProof;
+}
+
+export interface WriterLeaseIntegrationProofRequest {
+  organizationId: string;
+  workspaceId: string;
+  repositoryBindingId: string;
+  goalId: string;
+  jobId: string;
+  executionRunId: string;
+  leaseId: string;
+  expectedEpoch: number;
+  expectedFencingToken: number;
+  expectedLeaseDigest: string;
+  terminalProofDigest: string;
+  candidateContentDigest: string;
+  integrationCustodyRevision: number;
+}
+
+export interface WriterLeaseIntegrationProof {
+  organizationId: string;
+  workspaceId: string;
+  repositoryBindingId: string;
+  goalId: string;
+  jobId: string;
+  executionRunId: string;
+  writerLeaseId: string;
+  writerEpoch: number;
+  writerFencingToken: number;
+  terminalProofDigest: string;
+  candidateContentDigest: string;
+  custodyId: string;
+  revision: number;
+  decisionDigest: string;
+  observedAt: string;
 }
 
 export interface WriterLeaseAdmissionReceipt {
@@ -99,6 +147,7 @@ export interface WriterLeaseLedgerStore {
   appendEvent(event: WriterLeaseLedgerEvent): Promise<void>;
   findAdmissionIssue?(input: { organizationId: string; requestId: string }): Promise<WriterLeaseLedgerEvent | null>;
   withScopeLock?<T>(scope: WriterLeaseCustodyScope, work: (store: WriterLeaseLedgerStore) => Promise<T>): Promise<T>;
+  readIntegrationProof?(input: WriterLeaseIntegrationProofRequest): Promise<WriterLeaseIntegrationProof | null>;
 }
 export type WriterLeaseCustodyStore = WriterLeaseLedgerStore;
 
@@ -115,7 +164,9 @@ function scopeKey(scope: WriterLeaseCustodyScope): string {
   return `${scope.organizationId}:${scope.workspaceId}:${scope.repositoryBindingId}`;
 }
 
-function eventSchemaVersion(event: WriterLeaseLedgerEvent): 1 | 2 | 3 | 4 | 5 {
+function eventSchemaVersion(event: WriterLeaseLedgerEvent): 1 | 2 | 3 | 4 | 5 | 6 | 7 {
+  if (event.integrationProof !== undefined) return 7;
+  if (event.terminal?.candidateContentDigest !== undefined) return 6;
   if (event.terminal?.testSummary !== undefined || event.terminal?.buildSummary !== undefined) return 5;
   if (event.terminal?.executionStatus) return 4;
   return event.admission?.sessionId ? 3 : event.admission ? 2 : 1;
@@ -135,6 +186,7 @@ function eventMetadata(event: WriterLeaseLedgerEvent): Record<string, unknown> {
     recovery: event.recovery,
     terminal: event.terminal,
     ...(event.admission ? { admission: event.admission } : {}),
+    ...(event.integrationProof ? { integrationProof: event.integrationProof } : {}),
   };
 }
 
@@ -144,6 +196,19 @@ function parseLedgerEventForWrite(event: WriterLeaseLedgerEvent): WriterLeaseLed
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function stableSerialize(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(stableSerialize).join(",")}]`;
+  if (isRecord(value)) return `{${Object.entries(value)
+    .sort(([left], [right]) => left.localeCompare(right))
+    .map(([key, item]) => `${JSON.stringify(key)}:${stableSerialize(item)}`)
+    .join(",")}}`;
+  return JSON.stringify(value) ?? "null";
+}
+
+function jsonDigest(value: unknown): string {
+  return createHash("sha256").update(stableSerialize(value)).digest("hex");
 }
 
 function hasExactKeys(value: Record<string, unknown>, keys: Set<string>): boolean {
@@ -167,7 +232,11 @@ function strictTimestamp(value: unknown, field: string): string {
 function parseLedgerEvent(value: unknown): WriterLeaseLedgerEvent {
   if (!isRecord(value)) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease ledger event is invalid", 500);
   const schemaVersion = value.schemaVersion;
-  const allowedKeys = schemaVersion === 5
+  const allowedKeys = schemaVersion === 7
+    ? WRITER_LEASE_LEDGER_V7_KEYS
+    : schemaVersion === 6
+    ? WRITER_LEASE_LEDGER_V6_KEYS
+    : schemaVersion === 5
     ? WRITER_LEASE_LEDGER_V5_KEYS
     : schemaVersion === 4
     ? WRITER_LEASE_LEDGER_V4_KEYS
@@ -183,7 +252,9 @@ function parseLedgerEvent(value: unknown): WriterLeaseLedgerEvent {
   } else if (schemaVersion === 2 || schemaVersion === 3) {
     const v2RequiredKeys = new Set([...WRITER_LEASE_LEDGER_KEYS, "admission"]);
     if (!hasExactKeys(value, v2RequiredKeys)) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease ledger V2 event has missing field", 500);
-  } else if (schemaVersion === 4 || schemaVersion === 5) {
+  } else if (schemaVersion === 7) {
+    if (!hasExactKeys(value, WRITER_LEASE_LEDGER_V7_KEYS)) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease ledger V7 release event has missing field", 500);
+  } else if (schemaVersion === 4 || schemaVersion === 5 || schemaVersion === 6) {
     const keysWithAdmission = new Set([...WRITER_LEASE_LEDGER_KEYS, "admission"]);
     if (!hasExactKeys(value, WRITER_LEASE_LEDGER_KEYS) && !hasExactKeys(value, keysWithAdmission)) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease ledger V4 event has missing field", 500);
   } else {
@@ -231,25 +302,29 @@ function parseLedgerEvent(value: unknown): WriterLeaseLedgerEvent {
   const rawTerminal = value.terminal;
   let terminal: WriterLeaseLedgerEvent["terminal"] = null;
   if (rawTerminal !== undefined && rawTerminal !== null) {
-    if (!isRecord(rawTerminal) || (!hasExactKeys(rawTerminal, WRITER_LEASE_TERMINAL_KEYS) && !hasExactKeys(rawTerminal, WRITER_LEASE_TERMINAL_V4_KEYS) && !hasExactKeys(rawTerminal, WRITER_LEASE_TERMINAL_V5_KEYS)) || typeof rawTerminal.terminalProofDigest !== "string" || !/^[a-f0-9]{64}$/.test(rawTerminal.terminalProofDigest) || typeof rawTerminal.canonicalHead !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(rawTerminal.canonicalHead) || typeof rawTerminal.changedPathsDigest !== "string" || !/^[a-f0-9]{64}$/.test(rawTerminal.changedPathsDigest)) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease terminal metadata is invalid", 500);
+    if (!isRecord(rawTerminal) || (!hasExactKeys(rawTerminal, WRITER_LEASE_TERMINAL_KEYS) && !hasExactKeys(rawTerminal, WRITER_LEASE_TERMINAL_V4_KEYS) && !hasExactKeys(rawTerminal, WRITER_LEASE_TERMINAL_V5_KEYS) && !hasExactKeys(rawTerminal, WRITER_LEASE_TERMINAL_V6_KEYS)) || typeof rawTerminal.terminalProofDigest !== "string" || !/^[a-f0-9]{64}$/.test(rawTerminal.terminalProofDigest) || typeof rawTerminal.canonicalHead !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(rawTerminal.canonicalHead) || typeof rawTerminal.changedPathsDigest !== "string" || !/^[a-f0-9]{64}$/.test(rawTerminal.changedPathsDigest)) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease terminal metadata is invalid", 500);
     if (schemaVersion === 4 && action === "WRITER_LEASE_RELEASED" && !Object.prototype.hasOwnProperty.call(rawTerminal, "executionStatus")) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "V4 writer lease release requires the Companion execution status", 500);
-    if (schemaVersion === 5 && action === "WRITER_LEASE_RELEASED" && (!Object.prototype.hasOwnProperty.call(rawTerminal, "executionStatus") || !Object.prototype.hasOwnProperty.call(rawTerminal, "testSummary") || !Object.prototype.hasOwnProperty.call(rawTerminal, "buildSummary"))) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "V5 writer lease release requires execution status and bounded verification summaries", 500);
+    if ((schemaVersion === 5 || schemaVersion === 6 || schemaVersion === 7) && (action === "WRITER_LEASE_RELEASED" || action === "WRITER_LEASE_TERMINAL_RECORDED") && (!Object.prototype.hasOwnProperty.call(rawTerminal, "executionStatus") || !Object.prototype.hasOwnProperty.call(rawTerminal, "testSummary") || !Object.prototype.hasOwnProperty.call(rawTerminal, "buildSummary"))) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "V5+ terminal writer lease evidence requires execution status and bounded verification summaries", 500);
     if (schemaVersion < 4 && Object.prototype.hasOwnProperty.call(rawTerminal, "executionStatus")) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease execution status requires ledger V4", 500);
     if (schemaVersion < 5 && (Object.prototype.hasOwnProperty.call(rawTerminal, "testSummary") || Object.prototype.hasOwnProperty.call(rawTerminal, "buildSummary"))) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease verification summaries require ledger V5", 500);
     if (rawTerminal.executionStatus !== undefined && !["completed", "interrupted", "failed", "cancelled"].includes(String(rawTerminal.executionStatus))) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease execution status is invalid", 500);
-    if (schemaVersion === 5 && [rawTerminal.testSummary, rawTerminal.buildSummary].some((summary) => summary !== null && (typeof summary !== "string" || summary.length === 0 || summary.length > 512))) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease verification summary is invalid", 500);
+    if (schemaVersion === 5 || schemaVersion === 6) {
+      if ([rawTerminal.testSummary, rawTerminal.buildSummary].some((summary) => summary !== null && (typeof summary !== "string" || summary.length === 0 || summary.length > 512))) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease verification summary is invalid", 500);
+    }
+    if (schemaVersion >= 6 && (typeof rawTerminal.candidateContentDigest !== "string" || !/^[a-f0-9]{64}$/.test(rawTerminal.candidateContentDigest))) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease candidate content identity is invalid", 500);
+    if (schemaVersion < 6 && Object.prototype.hasOwnProperty.call(rawTerminal, "candidateContentDigest")) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "candidate content identity requires writer lease ledger V6", 500);
     const terminalAt = strictTimestamp(rawTerminal.terminalAt, "terminalAt");
     if (Date.parse(terminalAt) < Date.parse(lease.issuedAt) || Date.parse(terminalAt) > Date.parse(occurredAt)) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease terminal timestamp is outside the transition window", 500);
-    terminal = { terminalProofDigest: rawTerminal.terminalProofDigest, canonicalHead: rawTerminal.canonicalHead, changedPathsDigest: rawTerminal.changedPathsDigest, terminalAt, ...(rawTerminal.executionStatus !== undefined ? { executionStatus: rawTerminal.executionStatus as NonNullable<WriterLeaseLedgerEvent["terminal"]>["executionStatus"] } : {}), ...(schemaVersion === 5 ? { testSummary: rawTerminal.testSummary as string | null, buildSummary: rawTerminal.buildSummary as string | null } : {}) };
+    terminal = { terminalProofDigest: rawTerminal.terminalProofDigest, canonicalHead: rawTerminal.canonicalHead, changedPathsDigest: rawTerminal.changedPathsDigest, terminalAt, ...(rawTerminal.executionStatus !== undefined ? { executionStatus: rawTerminal.executionStatus as NonNullable<WriterLeaseLedgerEvent["terminal"]>["executionStatus"] } : {}), ...(schemaVersion >= 5 ? { testSummary: rawTerminal.testSummary as string | null, buildSummary: rawTerminal.buildSummary as string | null } : {}), ...(schemaVersion >= 6 ? { candidateContentDigest: rawTerminal.candidateContentDigest as string } : {}) };
   }
   if (action === "WRITER_LEASE_FENCED" && recovery === null) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "a fenced writer lease event requires recovery metadata", 500);
   if (action !== "WRITER_LEASE_FENCED" && recovery !== null) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "only a fenced writer lease event may carry recovery metadata", 500);
-  if (action === "WRITER_LEASE_RELEASED" && terminal === null) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "a released writer lease event requires terminal metadata", 500);
-  if (action !== "WRITER_LEASE_RELEASED" && terminal !== null) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "only a released writer lease event may carry terminal metadata", 500);
+  if ((action === "WRITER_LEASE_RELEASED" || action === "WRITER_LEASE_TERMINAL_RECORDED") && terminal === null) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "a terminal writer lease event requires terminal metadata", 500);
+  if (action !== "WRITER_LEASE_RELEASED" && action !== "WRITER_LEASE_TERMINAL_RECORDED" && terminal !== null) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "only a terminal writer lease event may carry terminal metadata", 500);
   let admission: WriterLeaseAdmissionReceipt | undefined;
-  if (schemaVersion === 2 || schemaVersion === 3 || ((schemaVersion === 4 || schemaVersion === 5) && Object.prototype.hasOwnProperty.call(value, "admission"))) {
+  if (schemaVersion === 2 || schemaVersion === 3 || ((schemaVersion === 4 || schemaVersion === 5 || schemaVersion === 6 || schemaVersion === 7) && Object.prototype.hasOwnProperty.call(value, "admission"))) {
     const valueAdmission = value.admission;
-    const admissionHasSession = schemaVersion === 3 || schemaVersion === 4 || schemaVersion === 5;
+    const admissionHasSession = schemaVersion === 3 || schemaVersion === 4 || schemaVersion === 5 || schemaVersion === 6 || schemaVersion === 7;
     const admissionKeys = admissionHasSession
       ? new Set(["requestId", "requestDigest", "scopeApprovalId", "scopeDigest", "sessionId"])
       : new Set(["requestId", "requestDigest", "scopeApprovalId", "scopeDigest"]);
@@ -273,6 +348,51 @@ function parseLedgerEvent(value: unknown): WriterLeaseLedgerEvent {
     };
   }
   if (value.actorUserId !== null && value.actorUserId !== undefined && typeof value.actorUserId !== "string") throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease actor is invalid", 500);
+  let integrationProof: WriterLeaseIntegrationProof | undefined;
+  if (schemaVersion === 7) {
+    const rawProof = value.integrationProof;
+    if (action !== "WRITER_LEASE_RELEASED" || !isRecord(rawProof) || !hasExactKeys(rawProof, WRITER_LEASE_INTEGRATION_PROOF_KEYS)) {
+      throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "V7 release requires exact integration custody proof", 500);
+    }
+    const proofObservedAt = strictTimestamp(rawProof.observedAt, "integration observedAt");
+    const uuid = (candidate: unknown) => typeof candidate === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu.test(candidate);
+    if (!uuid(rawProof.organizationId) || !uuid(rawProof.workspaceId) || !uuid(rawProof.goalId) || !uuid(rawProof.jobId)
+      || !uuid(rawProof.executionRunId) || !uuid(rawProof.custodyId)
+      || rawProof.organizationId !== organizationId || rawProof.workspaceId !== workspaceId
+      || rawProof.repositoryBindingId !== repositoryBindingId
+      || rawProof.executionRunId !== lease.executionRunId
+      || rawProof.writerLeaseId !== lease.leaseId
+      || rawProof.writerEpoch !== lease.epoch || rawProof.writerFencingToken !== lease.fencingToken
+      || typeof rawProof.terminalProofDigest !== "string" || !/^[a-f0-9]{64}$/u.test(rawProof.terminalProofDigest)
+      || rawProof.terminalProofDigest !== terminal?.terminalProofDigest
+      || typeof rawProof.candidateContentDigest !== "string" || !/^[a-f0-9]{64}$/u.test(rawProof.candidateContentDigest)
+      || rawProof.candidateContentDigest !== terminal?.candidateContentDigest
+      || typeof rawProof.revision !== "number" || !Number.isSafeInteger(rawProof.revision) || rawProof.revision < 1
+      || typeof rawProof.decisionDigest !== "string" || !/^[a-f0-9]{64}$/u.test(rawProof.decisionDigest)
+      || Date.parse(proofObservedAt) > Date.parse(occurredAt)) {
+      throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "V7 integration custody proof identity is invalid", 500);
+    }
+    integrationProof = {
+      organizationId: rawProof.organizationId as string,
+      workspaceId: rawProof.workspaceId as string,
+      repositoryBindingId: rawProof.repositoryBindingId as string,
+      goalId: rawProof.goalId as string,
+      jobId: rawProof.jobId as string,
+      executionRunId: rawProof.executionRunId as string,
+      writerLeaseId: rawProof.writerLeaseId as string,
+      writerEpoch: rawProof.writerEpoch as number,
+      writerFencingToken: rawProof.writerFencingToken as number,
+      terminalProofDigest: rawProof.terminalProofDigest as string,
+      candidateContentDigest: rawProof.candidateContentDigest as string,
+      custodyId: rawProof.custodyId as string,
+      revision: rawProof.revision as number,
+      decisionDigest: rawProof.decisionDigest as string,
+      observedAt: proofObservedAt,
+    };
+  } else if (Object.prototype.hasOwnProperty.call(value, "integrationProof")) {
+    throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "integration custody proof requires writer lease ledger V7", 500);
+  }
+  if (action === "WRITER_LEASE_RELEASED" && schemaVersion === 7 && !integrationProof) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "V7 release has no integration custody proof", 500);
   return {
     action: action as WriterLeaseLedgerAction,
     organizationId,
@@ -286,6 +406,7 @@ function parseLedgerEvent(value: unknown): WriterLeaseLedgerEvent {
     recovery,
     terminal,
     ...(admission ? { admission } : {}),
+    ...(integrationProof ? { integrationProof } : {}),
   };
 }
 
@@ -395,6 +516,10 @@ function replay(events: readonly WriterLeaseLedgerEvent[], now: number): ReplayS
       } else if (computeWriterLeaseDigest(existing.lease) !== computeWriterLeaseDigest(event.lease)) {
         throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease identity changed in the append-only ledger", 500);
       }
+      if (event.action === "WRITER_LEASE_TERMINAL_RECORDED"
+        && (event.currentEpoch !== previousEpoch || event.currentFencingToken !== previousFencingToken)) {
+        throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "terminal recording cannot advance WriterLease fencing counters", 500);
+      }
     }
     const state: LeaseState = existing ?? { lease: event.lease, fenced: false, lastAction: event.action, terminalReason: null, terminal: null, recovery: null, recoveryOccurredAt: null, issuedOccurredAt: event.occurredAt, issuedActorUserId: event.actorUserId };
     if (event.action === "WRITER_LEASE_RENEWED") state.lease = event.lease;
@@ -408,8 +533,18 @@ function replay(events: readonly WriterLeaseLedgerEvent[], now: number): ReplayS
       state.terminalReason = null;
       if (event.recovery) recoveryEvents.push(event);
     } else if (event.action === "WRITER_LEASE_RELEASED") {
+      if (!state.terminal) {
+        throw domain("WRITER_LEASE_TERMINAL_NOT_RECORDED", "WriterLease release requires a prior immutable terminal record while the lease was active", 409);
+      }
+      if (!sameTerminalFacts(state.terminal, event.terminal)) {
+        throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "release terminal facts conflict with the immutable terminal recording", 500);
+      }
       state.fenced = true;
       state.terminalReason = "LEASE_RELEASED";
+    } else if (event.action === "WRITER_LEASE_TERMINAL_RECORDED") {
+      if (state.terminal && !sameTerminalFacts(state.terminal, event.terminal)) {
+        throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "WriterLease terminal facts are immutable", 500);
+      }
       state.terminal = event.terminal;
     } else if (event.action === "WRITER_LEASE_RENEWED" && previousRenewBy !== undefined && Date.parse(event.occurredAt) > Date.parse(previousRenewBy)) {
       renewalAfterRenewByObserved = true;
@@ -417,6 +552,53 @@ function replay(events: readonly WriterLeaseLedgerEvent[], now: number): ReplayS
     leases.set(event.lease.leaseId, state);
   }
   return { leases, currentEpoch, currentFencingToken, renewalAfterRenewByObserved, recoveryEvents };
+}
+
+function sameTerminalFacts(
+  left: WriterLeaseLedgerEvent["terminal"],
+  right: WriterLeaseLedgerEvent["terminal"],
+): boolean {
+  return Boolean(left && right
+    && left.terminalProofDigest === right.terminalProofDigest
+    && left.canonicalHead.toLowerCase() === right.canonicalHead.toLowerCase()
+    && left.changedPathsDigest === right.changedPathsDigest
+    && left.terminalAt === right.terminalAt
+    && (left.executionStatus ?? null) === (right.executionStatus ?? null)
+    && (left.testSummary ?? null) === (right.testSummary ?? null)
+    && (left.buildSummary ?? null) === (right.buildSummary ?? null)
+    && (left.candidateContentDigest ?? null) === (right.candidateContentDigest ?? null));
+}
+
+function releaseRequestMatchesTerminal(
+  terminal: WriterLeaseLedgerEvent["terminal"],
+  input: WriterLeaseReleaseInput,
+): boolean {
+  return Boolean(terminal
+    && terminal.terminalProofDigest === input.terminalProofDigest
+    && terminal.canonicalHead.toLowerCase() === input.canonicalHead.toLowerCase()
+    && terminal.changedPathsDigest === input.changedPathsDigest
+    && terminal.executionStatus === input.executionStatus
+    && (terminal.testSummary ?? null) === (input.testSummary ?? null)
+    && (terminal.buildSummary ?? null) === (input.buildSummary ?? null)
+    && (terminal.candidateContentDigest ?? null) === (input.candidateContentDigest?.toLowerCase() ?? null));
+}
+
+function integrationProofMatchesRequest(
+  proof: WriterLeaseIntegrationProof,
+  request: WriterLeaseIntegrationProofRequest,
+): boolean {
+  return proof.organizationId === request.organizationId
+    && proof.workspaceId === request.workspaceId
+    && proof.repositoryBindingId === request.repositoryBindingId
+    && proof.goalId === request.goalId
+    && proof.jobId === request.jobId
+    && proof.executionRunId === request.executionRunId
+    && proof.writerLeaseId === request.leaseId
+    && proof.writerEpoch === request.expectedEpoch
+    && proof.writerFencingToken === request.expectedFencingToken
+    && proof.terminalProofDigest === request.terminalProofDigest
+    && proof.candidateContentDigest === request.candidateContentDigest
+    && proof.revision === request.integrationCustodyRevision;
 }
 
 function predecessor() {
@@ -777,7 +959,107 @@ export interface WriterLeaseReleaseInput {
   executionStatus?: "completed" | "interrupted" | "failed" | "cancelled";
   testSummary?: string | null;
   buildSummary?: string | null;
+  candidateContentDigest?: string;
+  integrationProofRequest?: WriterLeaseIntegrationProofRequest;
   now?: number;
+}
+
+/** Records verified terminal facts without changing the active WriterLease.
+ * Commit, push and integration custody must complete under this exact lease;
+ * the separate release transition happens only after integration. */
+export async function recordWriterLeaseTerminal(
+  store: WriterLeaseLedgerStore,
+  input: WriterLeaseReleaseInput,
+): Promise<WriterLeaseCustodyReadback> {
+  const withScopeLock = requireScopeLock(store);
+  const now = input.now ?? Date.now();
+  const occurredAt = input.occurredAt ?? new Date(now).toISOString();
+  const terminalAt = input.terminalAt ? new Date(input.terminalAt).toISOString() : occurredAt;
+  const scope: WriterLeaseCustodyScope = {
+    organizationId: input.organizationId,
+    workspaceId: input.workspaceId,
+    repositoryBindingId: input.repositoryBindingId,
+  };
+  const run = async (lockedStore: WriterLeaseLedgerStore): Promise<WriterLeaseCustodyReadback> => {
+    const scopedEvents = scopeEvents(await lockedStore.listEvents(scope), scope);
+    const state = replay(scopedEvents, now);
+    const target = state.leases.get(input.leaseId);
+    if (!target) throw domain("WRITER_LEASE_NOT_FOUND", "writer lease was not found", 404);
+
+    if (!/^[a-f0-9]{64}$/.test(input.terminalProofDigest)
+      || !/^[a-f0-9]{64}$/.test(input.changedPathsDigest)
+      || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(input.canonicalHead)) {
+      throw domain("WRITER_LEASE_TERMINAL_PROOF_INVALID", "terminal evidence is invalid", 400);
+    }
+    if (!input.executionStatus || !["completed", "interrupted", "failed", "cancelled"].includes(input.executionStatus)) {
+      throw domain("WRITER_LEASE_TERMINAL_PROOF_INVALID", "terminal execution status is required", 400);
+    }
+    if ([input.testSummary, input.buildSummary].some(summary => summary !== undefined && summary !== null
+      && (typeof summary !== "string" || summary.length === 0 || summary.length > 512))) {
+      throw domain("WRITER_LEASE_TERMINAL_PROOF_INVALID", "terminal verification summary is invalid", 400);
+    }
+    if (input.candidateContentDigest !== undefined && !/^[a-f0-9]{64}$/.test(input.candidateContentDigest)) {
+      throw domain("WRITER_LEASE_TERMINAL_PROOF_INVALID", "candidate content identity is invalid", 400);
+    }
+    if (input.candidateContentDigest !== undefined && input.executionStatus !== "completed") {
+      throw domain("WRITER_LEASE_TERMINAL_PROOF_INVALID", "candidate content identity is only valid for a completed execution", 400);
+    }
+    if (Date.parse(occurredAt) > now || Date.parse(terminalAt) < Date.parse(target.lease.issuedAt)
+      || Date.parse(terminalAt) > Date.parse(occurredAt)) {
+      throw domain("WRITER_LEASE_TERMINAL_PROOF_INVALID", "terminal timestamp is outside the active lease interval", 400);
+    }
+
+    const terminal = {
+      terminalProofDigest: input.terminalProofDigest,
+      canonicalHead: input.canonicalHead.toLowerCase(),
+      changedPathsDigest: input.changedPathsDigest,
+      terminalAt,
+      executionStatus: input.executionStatus,
+      testSummary: input.testSummary ?? null,
+      buildSummary: input.buildSummary ?? null,
+      ...(input.candidateContentDigest !== undefined ? { candidateContentDigest: input.candidateContentDigest.toLowerCase() } : {}),
+    } satisfies NonNullable<WriterLeaseLedgerEvent["terminal"]>;
+    const priorTerminal = scopedEvents.find(event => event.lease.leaseId === input.leaseId
+      && (event.action === "WRITER_LEASE_TERMINAL_RECORDED" || event.action === "WRITER_LEASE_RELEASED")
+      && event.terminal !== null && event.terminal !== undefined);
+    if (priorTerminal) {
+      if (!sameTerminalFacts(priorTerminal.terminal, terminal)
+        || priorTerminal.terminal?.terminalProofDigest !== input.terminalProofDigest) {
+        throw domain("WRITER_LEASE_TERMINAL_CONFLICT", "WriterLease terminal facts are immutable", 409);
+      }
+      if (priorTerminal.action === "WRITER_LEASE_RELEASED") {
+        throw domain("WRITER_LEASE_NOT_ACTIVE", "terminal facts were already released; no active terminal record can be added", 409);
+      }
+      return readbackFromState(scope, state, now);
+    }
+
+    if (target.fenced) throw domain("WRITER_LEASE_ALREADY_FENCED", "terminal facts must be recorded before WriterLease release", 409);
+    if (Date.parse(target.lease.expiresAt) <= now) throw domain("WRITER_LEASE_EXPIRED", "expired WriterLease cannot accept terminal facts", 409);
+    if (target.lease.epoch !== input.expectedEpoch || target.lease.fencingToken !== input.expectedFencingToken
+      || computeWriterLeaseDigest(target.lease) !== input.expectedLeaseDigest) {
+      throw domain("WRITER_LEASE_TARGET_CHANGED", "terminal evidence does not match the exact active WriterLease", 409);
+    }
+    if (input.canonicalHead.toLowerCase() !== target.lease.expectedHead.toLowerCase()) {
+      throw domain("WRITER_LEASE_TERMINAL_HEAD_MISMATCH", "terminal HEAD must retain the admitted lease baseline until custody integration", 409);
+    }
+    const event: WriterLeaseLedgerEvent = {
+      action: "WRITER_LEASE_TERMINAL_RECORDED",
+      organizationId: scope.organizationId,
+      workspaceId: scope.workspaceId,
+      repositoryBindingId: scope.repositoryBindingId,
+      lease: target.lease,
+      occurredAt,
+      actorUserId: input.actorUserId ?? null,
+      currentEpoch: state.currentEpoch,
+      currentFencingToken: state.currentFencingToken,
+      recovery: null,
+      terminal,
+    };
+    const next = replay([...scopedEvents, event], now);
+    await lockedStore.appendEvent(event);
+    return readbackFromState(scope, next, now);
+  };
+  return withScopeLock(scope, run);
 }
 
 /**
@@ -789,7 +1071,6 @@ export async function releaseWriterLease(store: WriterLeaseLedgerStore, input: W
   const withScopeLock = requireScopeLock(store);
   const now = input.now ?? Date.now();
   const occurredAt = input.occurredAt ?? new Date(now).toISOString();
-  const terminalAt = input.terminalAt ? new Date(input.terminalAt).toISOString() : occurredAt;
   const scope: WriterLeaseCustodyScope = { organizationId: input.organizationId, workspaceId: input.workspaceId, repositoryBindingId: input.repositoryBindingId };
   const run = async (lockedStore: WriterLeaseLedgerStore): Promise<WriterLeaseCustodyReadback> => {
     const scopedEvents = scopeEvents(await lockedStore.listEvents(scope), scope);
@@ -799,15 +1080,44 @@ export async function releaseWriterLease(store: WriterLeaseLedgerStore, input: W
     if (target.lease.epoch !== input.expectedEpoch || target.lease.fencingToken !== input.expectedFencingToken || computeWriterLeaseDigest(target.lease) !== input.expectedLeaseDigest) throw domain("WRITER_LEASE_TARGET_CHANGED", "writer lease target no longer matches the release request", 409);
     if (target.fenced) throw domain("WRITER_LEASE_ALREADY_FENCED", "writer lease is already terminal", 409);
     if (Date.parse(target.lease.expiresAt) <= now) throw domain("WRITER_LEASE_EXPIRED", "expired writer lease requires orphan recovery", 409);
-    if (!/^[a-f0-9]{64}$/.test(input.terminalProofDigest) || !/^[a-f0-9]{64}$/.test(input.changedPathsDigest) || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(input.canonicalHead)) throw domain("WRITER_LEASE_TERMINAL_PROOF_INVALID", "terminal release evidence is invalid", 400);
-    if (input.executionStatus !== undefined && !["completed", "interrupted", "failed", "cancelled"].includes(input.executionStatus)) throw domain("WRITER_LEASE_TERMINAL_PROOF_INVALID", "terminal execution status is invalid", 400);
-    if ([input.testSummary, input.buildSummary].some((summary) => summary !== undefined && summary !== null && (typeof summary !== "string" || summary.length === 0 || summary.length > 512))) throw domain("WRITER_LEASE_TERMINAL_PROOF_INVALID", "terminal verification summary is invalid", 400);
-    if (input.executionStatus === undefined && (input.testSummary !== undefined || input.buildSummary !== undefined)) throw domain("WRITER_LEASE_TERMINAL_PROOF_INVALID", "terminal verification summaries require execution status", 400);
-    if (Date.parse(terminalAt) < Date.parse(target.lease.issuedAt) || Date.parse(terminalAt) > Date.parse(occurredAt)) throw domain("WRITER_LEASE_TERMINAL_PROOF_INVALID", "terminal release timestamp is outside the lease transition window", 400);
+    if (Date.parse(occurredAt) > now) throw domain("WRITER_LEASE_TERMINAL_PROOF_INVALID", "WriterLease release timestamp is in the future", 400);
+    if (input.executionStatus !== "completed" || !input.candidateContentDigest
+      || !/^[a-f0-9]{64}$/u.test(input.candidateContentDigest)) {
+      throw domain("WRITER_LEASE_INTEGRATION_CANDIDATE_REQUIRED", "integrated source custody release requires the exact completed candidate identity", 409);
+    }
+    if (!input.integrationProofRequest) throw domain("WRITER_LEASE_INTEGRATION_CUSTODY_REQUIRED", "WriterLease release requires an exact Cloud integration custody readback", 409);
+    if (!lockedStore.readIntegrationProof) throw domain("WRITER_LEASE_INTEGRATION_READBACK_UNAVAILABLE", "authoritative integration custody readback is unavailable", 503);
+    const request = input.integrationProofRequest;
+    if (request.organizationId !== scope.organizationId || request.workspaceId !== scope.workspaceId
+      || request.repositoryBindingId !== scope.repositoryBindingId || request.leaseId !== target.lease.leaseId
+      || request.executionRunId !== target.lease.executionRunId || request.expectedEpoch !== target.lease.epoch
+      || request.expectedFencingToken !== target.lease.fencingToken || request.expectedLeaseDigest !== computeWriterLeaseDigest(target.lease)
+      || request.terminalProofDigest !== input.terminalProofDigest
+      || request.candidateContentDigest !== input.candidateContentDigest.toLowerCase()
+      || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu.test(request.goalId)
+      || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu.test(request.jobId)
+      || !Number.isSafeInteger(request.integrationCustodyRevision) || request.integrationCustodyRevision < 1) {
+      throw domain("WRITER_LEASE_INTEGRATION_CUSTODY_MISMATCH", "integration custody request does not bind the exact active terminal WriterLease", 409);
+    }
+    const priorTerminalEvent = scopedEvents.find(event => event.action === "WRITER_LEASE_TERMINAL_RECORDED"
+      && event.lease.leaseId === target.lease.leaseId && event.lease.executionRunId === target.lease.executionRunId);
+    if (!priorTerminalEvent?.terminal || !target.terminal) {
+      throw domain("WRITER_LEASE_TERMINAL_NOT_RECORDED", "WriterLease release requires terminal result persistence before integration", 409);
+    }
+    if (!releaseRequestMatchesTerminal(priorTerminalEvent.terminal, input)) {
+      throw domain("WRITER_LEASE_TERMINAL_CONFLICT", "release request differs from the immutable active-lease terminal record", 409);
+    }
+    const integrationProof = await lockedStore.readIntegrationProof(request);
+    if (!integrationProof || !integrationProofMatchesRequest(integrationProof, request)) {
+      throw domain("WRITER_LEASE_INTEGRATION_CUSTODY_NOT_PROVEN", "Cloud has no exact current INTEGRATION_PROVEN custody revision for this terminal WriterLease", 409);
+    }
+    const integrationObservedAt = Date.parse(strictTimestamp(integrationProof.observedAt, "integration observedAt"));
+    if (integrationObservedAt > Date.parse(occurredAt) || integrationObservedAt > now) {
+      throw domain("WRITER_LEASE_INTEGRATION_CUSTODY_NOT_PROVEN", "integration custody readback was observed after the requested release", 409);
+    }
     const nextEpoch = Math.max(state.currentEpoch, target.lease.epoch) + 1;
     const nextFencingToken = Math.max(state.currentFencingToken, target.lease.fencingToken) + 1;
-    const terminal = { terminalProofDigest: input.terminalProofDigest, canonicalHead: input.canonicalHead, changedPathsDigest: input.changedPathsDigest, terminalAt, ...(input.executionStatus ? { executionStatus: input.executionStatus, ...((input.testSummary !== undefined || input.buildSummary !== undefined) ? { testSummary: input.testSummary ?? null, buildSummary: input.buildSummary ?? null } : {}) } : {}) } satisfies NonNullable<WriterLeaseLedgerEvent["terminal"]>;
-    const releaseEvent: WriterLeaseLedgerEvent = { action: "WRITER_LEASE_RELEASED", organizationId: scope.organizationId, workspaceId: scope.workspaceId, repositoryBindingId: scope.repositoryBindingId, lease: target.lease, occurredAt, actorUserId: input.actorUserId ?? null, currentEpoch: nextEpoch, currentFencingToken: nextFencingToken, recovery: null, terminal };
+    const releaseEvent: WriterLeaseLedgerEvent = { action: "WRITER_LEASE_RELEASED", organizationId: scope.organizationId, workspaceId: scope.workspaceId, repositoryBindingId: scope.repositoryBindingId, lease: target.lease, occurredAt, actorUserId: input.actorUserId ?? null, currentEpoch: nextEpoch, currentFencingToken: nextFencingToken, recovery: null, terminal: priorTerminalEvent.terminal, integrationProof };
     replay([...scopedEvents, releaseEvent], now);
     await lockedStore.appendEvent(releaseEvent);
     return readbackFromState(scope, replay([...scopedEvents, releaseEvent], now), now);
@@ -818,6 +1128,16 @@ export async function releaseWriterLease(store: WriterLeaseLedgerStore, input: W
 export class InMemoryWriterLeaseCustodyStore implements WriterLeaseLedgerStore {
   private readonly events: WriterLeaseLedgerEvent[] = [];
   private readonly locks = new Map<string, Promise<void>>();
+  private integrationProofForTests: WriterLeaseIntegrationProof | null = null;
+
+  setIntegrationProofForTests(proof: WriterLeaseIntegrationProof): void {
+    this.integrationProofForTests = { ...proof };
+  }
+
+  async readIntegrationProof(input: WriterLeaseIntegrationProofRequest): Promise<WriterLeaseIntegrationProof | null> {
+    const proof = this.integrationProofForTests;
+    return proof && integrationProofMatchesRequest(proof, input) ? { ...proof } : null;
+  }
 
   seedLease(input: { organizationId: string; workspaceId: string; lease: WriterLease; occurredAt?: string }): void {
     const event = { action: "WRITER_LEASE_ISSUED" as const, organizationId: input.organizationId, workspaceId: input.workspaceId, repositoryBindingId: input.lease.repositoryBindingId, lease: parseWriterLease(input.lease), occurredAt: input.occurredAt ?? input.lease.issuedAt, actorUserId: null, currentEpoch: input.lease.epoch, currentFencingToken: input.lease.fencingToken, recovery: null, terminal: null };
@@ -826,7 +1146,7 @@ export class InMemoryWriterLeaseCustodyStore implements WriterLeaseLedgerStore {
   }
 
   async listEvents(scope: WriterLeaseCustodyScope): Promise<readonly WriterLeaseLedgerEvent[]> {
-  return this.events.filter((event) => event.organizationId === scope.organizationId && event.workspaceId === scope.workspaceId && event.repositoryBindingId === scope.repositoryBindingId).map((event) => ({ ...event, lease: { ...event.lease, allowedRelativePaths: [...event.lease.allowedRelativePaths] }, recovery: event.recovery ? { ...event.recovery, fencedWorktreeDigests: [...event.recovery.fencedWorktreeDigests], overlappingPaths: [...event.recovery.overlappingPaths] } : null, terminal: event.terminal ? { ...event.terminal } : null }));
+  return this.events.filter((event) => event.organizationId === scope.organizationId && event.workspaceId === scope.workspaceId && event.repositoryBindingId === scope.repositoryBindingId).map((event) => ({ ...event, lease: { ...event.lease, allowedRelativePaths: [...event.lease.allowedRelativePaths] }, recovery: event.recovery ? { ...event.recovery, fencedWorktreeDigests: [...event.recovery.fencedWorktreeDigests], overlappingPaths: [...event.recovery.overlappingPaths] } : null, terminal: event.terminal ? { ...event.terminal } : null, ...(event.integrationProof ? { integrationProof: { ...event.integrationProof } } : {}) }));
   }
 
   async appendEvent(event: WriterLeaseLedgerEvent): Promise<void> {
@@ -838,6 +1158,7 @@ export class InMemoryWriterLeaseCustodyStore implements WriterLeaseLedgerStore {
       lease: { ...parsed.lease, allowedRelativePaths: [...parsed.lease.allowedRelativePaths] },
       recovery: parsed.recovery ? { ...parsed.recovery, fencedWorktreeDigests: [...parsed.recovery.fencedWorktreeDigests], overlappingPaths: [...parsed.recovery.overlappingPaths] } : null,
       terminal: parsed.terminal ? { ...parsed.terminal } : null,
+      ...(parsed.integrationProof ? { integrationProof: { ...parsed.integrationProof } } : {}),
     });
   }
 
@@ -862,6 +1183,123 @@ export class InMemoryWriterLeaseCustodyStore implements WriterLeaseLedgerStore {
 
 class PrismaWriterLeaseLedgerStore implements WriterLeaseLedgerStore {
   constructor(private readonly db: any) {}
+
+  async readIntegrationProof(input: WriterLeaseIntegrationProofRequest): Promise<WriterLeaseIntegrationProof | null> {
+    if (!this.db.$queryRaw || !this.db.engineeringExecutionJob?.findUnique
+      || !this.db.goalGitCustody?.findMany || !this.db.goalGitCustodyRevision?.findUnique) return null;
+
+    // Goal custody writers acquire this same Goal row lock before appending a
+    // revision. Holding it inside the existing WriterLease scope transaction
+    // makes the revision check exact through the release append.
+    await this.db.$queryRaw`SELECT "id" FROM "Goal" WHERE "id" = ${input.goalId}::uuid FOR UPDATE`;
+    const job = await this.db.engineeringExecutionJob.findUnique({ where: { id: input.jobId } });
+    if (!job || job.id !== input.jobId || job.organizationId !== input.organizationId || job.workspaceId !== input.workspaceId
+      || job.goalId !== input.goalId || job.repositoryBindingId !== input.repositoryBindingId
+      || job.executionRunId !== input.executionRunId || job.writerLeaseId !== input.leaseId
+      || job.status !== "COMPLETED") return null;
+
+    const terminal = isRecord(job.terminalResult) ? job.terminalResult : null;
+    if (!terminal || terminal.jobId !== input.jobId || terminal.executionRunId !== input.executionRunId
+      || terminal.writerLeaseId !== input.leaseId || terminal.terminalProofDigest !== input.terminalProofDigest
+      || terminal.repositoryBindingId !== input.repositoryBindingId || terminal.deviceId !== job.targetDeviceId
+      || terminal.status !== "COMPLETED" || typeof terminal.finalHead !== "string"
+      || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/iu.test(terminal.finalHead)
+      || typeof terminal.changedPathsDigest !== "string" || !/^[a-f0-9]{64}$/u.test(terminal.changedPathsDigest)
+      || terminal.candidateContentDigest !== input.candidateContentDigest) return null;
+
+    const aggregates = await this.db.goalGitCustody.findMany({
+      where: { organizationId: input.organizationId, workspaceId: input.workspaceId, goalId: input.goalId },
+      orderBy: { createdAt: "asc" },
+      take: 2,
+    });
+    if (!Array.isArray(aggregates) || aggregates.length !== 1) return null;
+    const aggregate = aggregates[0];
+    if (!aggregate || aggregate.repositoryBindingId !== input.repositoryBindingId
+      || aggregate.repositoryId !== job.repositoryId || aggregate.goalVersionId !== job.goalVersionId
+      || aggregate.mode !== "SOURCE_CHANGE" || aggregate.currentRevision !== input.integrationCustodyRevision) return null;
+
+    const revision = await this.db.goalGitCustodyRevision.findUnique({
+      where: { custodyId_revision: { custodyId: aggregate.id, revision: input.integrationCustodyRevision } },
+    });
+    if (!revision || revision.custodyId !== aggregate.id || revision.goalId !== input.goalId
+      || revision.organizationId !== input.organizationId || revision.workspaceId !== input.workspaceId
+      || revision.revision !== input.integrationCustodyRevision || revision.state !== "INTEGRATION_PROVEN"
+      || aggregate.currentState !== revision.state || aggregate.currentDecisionDigest !== revision.decisionDigest
+      || aggregate.identityDigest !== revision.identityDigest
+      || typeof revision.decisionDigest !== "string" || !/^[a-f0-9]{64}$/u.test(revision.decisionDigest)
+      || jsonDigest(revision.evaluation) !== revision.evaluationDigest || jsonDigest(revision.decision) !== revision.decisionDigest
+      || !isRecord(revision.decision) || revision.decision.state !== "INTEGRATION_PROVEN") return null;
+
+    let evaluation: ReturnType<typeof parseGoalGitCustodyEvaluationInput>;
+    try { evaluation = parseGoalGitCustodyEvaluationInput(revision.evaluation); } catch { return null; }
+    if (evaluation.mode !== "SOURCE_CHANGE") return null;
+    const accepted = evaluation.acceptedIdentity as unknown as Record<string, any>;
+    const currentAuthority = evaluation.currentAuthorityReadback as unknown as Record<string, any>;
+    const writerAuthority = evaluation.currentWriterAuthority as unknown as Record<string, any>;
+    const proofs = evaluation.proofs as unknown as Record<string, any>;
+    if (accepted.goalId !== input.goalId || accepted.goalVersionId !== job.goalVersionId
+      || accepted.repositoryBindingId !== input.repositoryBindingId
+      || accepted.custodyRevision <= 0
+      || accepted.writerLease?.leaseId !== input.leaseId
+      || accepted.writerLease?.epoch !== input.expectedEpoch
+      || accepted.writerLease?.fencingToken !== input.expectedFencingToken
+      || accepted.writerLease?.leaseDigest !== input.expectedLeaseDigest
+      || currentAuthority.goalId !== input.goalId || currentAuthority.goalVersionId !== job.goalVersionId
+      || currentAuthority.repositoryBindingId !== input.repositoryBindingId
+      || currentAuthority.custodyRevision !== accepted.custodyRevision
+      || writerAuthority.status !== "ACTIVE" || writerAuthority.referencedLeaseId !== input.leaseId
+      || writerAuthority.referencedLeaseDigest !== input.expectedLeaseDigest
+      || writerAuthority.currentEpoch !== input.expectedEpoch || writerAuthority.currentFencingToken !== input.expectedFencingToken
+      || writerAuthority.transitionProof?.valid !== true || writerAuthority.transitionProof?.transition !== "NONE"
+      || writerAuthority.transitionProof?.referencesAcceptedLease !== true
+      || writerAuthority.transitionProof?.occurredAfterIntegration !== false || writerAuthority.supersedingWriterActive !== false
+      || proofs.pmAcceptance !== "VALID" || proofs.verifier !== "PASS"
+      || proofs.durableEscrowVerified !== true || proofs.integrationContainmentProven !== true
+      || proofs.remoteContainmentProven !== true || proofs.remoteContainsMatchingCommit !== true
+      || proofs.freshRemoteReadback !== true || proofs.matchingCommitObserved !== true
+      || proofs.commitTreeMatchesAcceptedRevision !== true || proofs.expectedParentMatches !== true
+      || proofs.canonicalAncestryAdmissible !== true || proofs.explicitPushAuthority !== true
+      || proofs.canonicalLineageAdvanced !== true || proofs.remoteLineageAdvanced !== true
+      || proofs.durableEscrowOutsideDisposableWorkspace !== true || proofs.overlappingWriter !== false
+      || proofs.outOfScopeBytes !== false || proofs.extraLocalCommits !== false || proofs.forcePushRequired !== false) return null;
+
+    let attestation: ReturnType<typeof parseGoalGitCustodyObservationV1>;
+    try {
+      if (!evaluation.deviceAttestation) return null;
+      attestation = parseGoalGitCustodyObservationV1(evaluation.deviceAttestation);
+    } catch { return null; }
+    const facts = attestation.facts;
+    if (facts.organizationId !== input.organizationId || facts.workspaceId !== input.workspaceId
+      || facts.goalId !== input.goalId || facts.goalVersionId !== job.goalVersionId
+      || facts.repositoryBindingId !== input.repositoryBindingId || facts.repositoryId !== job.repositoryId
+      || facts.deviceId !== job.targetDeviceId || facts.engineeringExecutionJobId !== input.jobId
+      || facts.executionRunId !== input.executionRunId || facts.writerLeaseId !== input.leaseId
+      || facts.terminalProofDigest !== input.terminalProofDigest || facts.custodyRevision !== accepted.custodyRevision
+      || facts.observation.currentHead?.toLowerCase() !== terminal.finalHead.toLowerCase()
+      || facts.observation.changedPathsDigest !== terminal.changedPathsDigest
+      || facts.observation.currentCandidateBytesDigest !== input.candidateContentDigest
+      || facts.observation.escrowBytesDigest !== input.candidateContentDigest) return null;
+
+    const observedAt = revision.observedAt instanceof Date ? revision.observedAt.toISOString() : String(revision.observedAt);
+    if (!Number.isFinite(Date.parse(observedAt))) return null;
+    return {
+      organizationId: input.organizationId,
+      workspaceId: input.workspaceId,
+      repositoryBindingId: input.repositoryBindingId,
+      goalId: input.goalId,
+      jobId: input.jobId,
+      executionRunId: input.executionRunId,
+      writerLeaseId: input.leaseId,
+      writerEpoch: input.expectedEpoch,
+      writerFencingToken: input.expectedFencingToken,
+      terminalProofDigest: input.terminalProofDigest,
+      candidateContentDigest: input.candidateContentDigest,
+      custodyId: aggregate.id,
+      revision: revision.revision,
+      decisionDigest: revision.decisionDigest,
+      observedAt,
+    };
+  }
 
   async listEvents(scope: WriterLeaseCustodyScope): Promise<readonly WriterLeaseLedgerEvent[]> {
     const rows = await this.db.auditEvent.findMany({ where: { organizationId: scope.organizationId, resourceType: "WRITER_LEASE", resourceId: scope.repositoryBindingId, action: { in: [...WRITER_LEASE_LEDGER_ACTIONS] } }, orderBy: [{ createdAt: "asc" }, { id: "asc" }] });

@@ -13,6 +13,7 @@ import {
   type ManagedExecutionWorkspaceContext,
   type VerifiedWriterLeaseTerminalEvidence,
 } from "./managedExecutionWorkspace.js";
+import type { CandidateBytesSnapshotV1 } from "./candidateBytesSnapshotV1.js";
 
 export interface ManagedCodexExecutionIngressOptions {
   lifecycle: ManagedExecutionWorkspaceLifecycle;
@@ -49,6 +50,7 @@ export class ManagedCodexExecutionIngress {
     executionRequest: unknown,
     callback: (context: ManagedCodexExecutionContext) => Promise<T>,
     onWriterLeaseScopeVerified?: (evidence: VerifiedWriterLeaseTerminalEvidence) => void | Promise<void>,
+    onCandidateBytesSnapshot?: (snapshot: CandidateBytesSnapshotV1) => unknown | Promise<unknown>,
   ): Promise<T> {
     if (typeof callback !== "function") throw new Error("MANAGED_INGRESS_CALLBACK_REQUIRED: a managed execution callback is required.");
 
@@ -87,6 +89,6 @@ export class ManagedCodexExecutionIngress {
       } finally {
         await host.close();
       }
-    }, onWriterLeaseScopeVerified);
+    }, onWriterLeaseScopeVerified, onCandidateBytesSnapshot);
   }
 }

@@ -26,6 +26,8 @@ export * from "./managedCompanionRuntime.js";
 export * from "./bundledCodexRuntime.js";
 export * from "./stdioCompanionTransport.js";
 export * from "./trustedDirectiveExecutionV2.js";
+export * from "./candidateBytesSnapshotV1.js";
+export * from "./candidateBytesEscrowSinkV1.js";
 export * from "./companionProcess.js";
 export * from "./ownerCapabilitySocketClient.js";
 export * from "./planloopGovernanceBinding.js";

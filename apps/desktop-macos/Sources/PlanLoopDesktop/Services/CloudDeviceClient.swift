@@ -23,7 +23,7 @@ struct OAuthProviderMetadata: Equatable, Sendable {
     let redirectUri: String
 }
 
-struct ExecutionAdmissionObservationV1WorktreeIdentity: Encodable, Equatable, Sendable {
+struct ExecutionAdmissionObservationV1WorktreeIdentity: Codable, Equatable, Sendable {
     let pathDigest: String
     let device: String
     let inode: String
@@ -56,7 +56,7 @@ struct ExecutionAdmissionObservationV1Request: Encodable, Equatable, Sendable {
     let signature: String
 }
 
-struct GoalGitCustodyObservationV1Observation: Encodable, Equatable, Sendable {
+struct GoalGitCustodyObservationV1Observation: Codable, Equatable, Sendable {
     let branchRef: String?
     let worktreeStatusDigest: String?
     let worktreeState: String
@@ -126,7 +126,7 @@ private extension KeyedEncodingContainer {
     }
 }
 
-struct GoalGitCustodyObservationV1Facts: Encodable, Equatable, Sendable {
+struct GoalGitCustodyObservationV1Facts: Codable, Equatable, Sendable {
     let organizationId: String
     let workspaceId: String
     let sessionId: String
@@ -155,22 +155,111 @@ struct GoalGitCustodyObservationV1Facts: Encodable, Equatable, Sendable {
     let observation: GoalGitCustodyObservationV1Observation
 }
 
-struct GoalGitCustodyObservationV1Request: Encodable, Equatable, Sendable {
+struct GoalGitCustodyObservationV1Request: Codable, Equatable, Sendable {
     let requestVersion: Int
     let purpose: String
     let facts: GoalGitCustodyObservationV1Facts
     let signature: String
+
+    private enum CodingKeys: String, CodingKey, CaseIterable {
+        case requestVersion, purpose, facts, signature
+    }
+
+    init(requestVersion: Int, purpose: String, facts: GoalGitCustodyObservationV1Facts, signature: String) {
+        self.requestVersion = requestVersion
+        self.purpose = purpose
+        self.facts = facts
+        self.signature = signature
+    }
+
+    init(from decoder: Decoder) throws {
+        try rejectUnknownDiscoveryKeys(decoder, allowed: Set(CodingKeys.allCases.map(\.rawValue)))
+        let value = try decoder.container(keyedBy: CodingKeys.self)
+        requestVersion = try value.decode(Int.self, forKey: .requestVersion)
+        purpose = try value.decode(String.self, forKey: .purpose)
+        facts = try value.decode(GoalGitCustodyObservationV1Facts.self, forKey: .facts)
+        signature = try value.decode(String.self, forKey: .signature)
+    }
 }
 
 /// Keeps the exact device-signed bytes available for a safe retry after an
 /// ambiguous response. No human bearer or credential is included.
-struct PreparedGoalGitCustodyObservationRequest: Sendable {
+struct PreparedGoalGitCustodyObservationRequest: Codable, Equatable, Sendable {
     let goalId: String
     let requestId: String
     let encodedBody: Data
+    let externalDurableAdmissionDigest: String
+
+    fileprivate init(goalId: String, requestId: String, encodedBody: Data, externalDurableAdmissionDigest: String) {
+        self.goalId = goalId
+        self.requestId = requestId
+        self.encodedBody = encodedBody
+        self.externalDurableAdmissionDigest = externalDurableAdmissionDigest
+    }
+
+    func matches(
+        facts: GoalGitCustodyObservationV1Facts,
+        acceptedAuthority: AcceptedCandidateEscrowAuthorityReadback,
+        externalDurableAdmission: CloudVerifiedExternalDurableEscrowAdmissionV1,
+        terminalContext: DesktopVerifiedTerminalExecutionContext,
+    ) -> Bool {
+        guard goalId.caseInsensitiveCompare(facts.goalId) == .orderedSame,
+              requestId == facts.requestId,
+              encodedBody.count <= 512_000,
+              externalDurableAdmissionDigest == externalDurableAdmission.durabilityProvenanceDigest,
+              externalDurableAdmission.authorizes(
+                facts: facts,
+                acceptedAuthority: acceptedAuthority,
+                terminalContext: terminalContext,
+              ),
+              let request = try? JSONDecoder().decode(GoalGitCustodyObservationV1Request.self, from: encodedBody),
+              request.requestVersion == 1,
+              request.purpose == "GOAL_GIT_CUSTODY_OBSERVATION",
+              request.facts == facts,
+              request.signature.range(of: "^[A-Za-z0-9_-]{86}$", options: .regularExpression) != nil,
+              let exactBody = try? JSONEncoder().encode(request) else {
+            return false
+        }
+        // Round-tripping rejects unknown fields and altered serialization while
+        // keeping the original signed bytes for every retry.
+        return exactBody == encodedBody
+    }
 }
 
-struct GoalGitCustodyObservationCloudReadback: Decodable, Equatable, Sendable {
+/// An opaque Cloud transport result. Only this file may create the wrapper
+/// after decoding and validating an authenticated Cloud readback; local
+/// evidence alone cannot construct Cloud authority.
+struct CloudVerifiedExternalDurableEscrowAdmissionV1: Sendable {
+    fileprivate let projection: ExternalDurableEscrowAdmissionV1Readback
+
+    fileprivate var durabilityProvenanceDigest: String { projection.durabilityProvenanceDigest }
+
+    fileprivate init(projection: ExternalDurableEscrowAdmissionV1Readback) {
+        self.projection = projection
+    }
+
+    func matches(
+        acceptedAuthority: AcceptedCandidateEscrowAuthorityReadback,
+        terminalContext: DesktopVerifiedTerminalExecutionContext,
+    ) -> Bool {
+        projection.matches(acceptedAuthority: acceptedAuthority, terminalContext: terminalContext)
+    }
+
+    func authorizes(
+        facts: GoalGitCustodyObservationV1Facts,
+        acceptedAuthority: AcceptedCandidateEscrowAuthorityReadback,
+        terminalContext: DesktopVerifiedTerminalExecutionContext,
+    ) -> Bool {
+        ExternalDurableEscrowAdmissionV1.authorizes(
+            projection,
+            facts: facts,
+            acceptedAuthority: acceptedAuthority,
+            terminalContext: terminalContext,
+        )
+    }
+}
+
+struct GoalGitCustodyObservationCloudReadback: Codable, Equatable, Sendable {
     let custodyId: String
     let revisionId: String
     let revision: Int
@@ -201,6 +290,7 @@ struct PreparedExecutionAdmissionRequest: Sendable {
     let deviceId: String
     let repositoryBindingId: String
     let expectedHead: String
+    let repositoryObservation: DesktopExecutionAdmissionRepositoryObservation
 }
 
 struct ExecutionAdmissionWriterLease: Decodable, Equatable, Sendable {
@@ -934,9 +1024,14 @@ private enum CloudRequestOperation {
     case goalGitCustodyObservation
     case trustedExecutionIntent
     case writerLeaseAuthority
+    case writerLeaseTerminal
     case writerLeaseRelease
     case engineeringExecutionJobClaim
     case engineeringExecutionJobResult
+    case engineeringExecutionPmAcceptanceReadback
+    case acceptedCandidateEscrowAuthorityCompose
+    case acceptedCandidateEscrowAuthorityReadback
+    case externalDurableEscrowAdmissionReadback
     case endpointRegistration
     case managedTransportBootstrap
     case desktopLeaseAcquire
@@ -964,9 +1059,14 @@ private enum CloudRequestOperation {
         case .goalGitCustodyObservation: return "goalGitCustodyObservation"
         case .trustedExecutionIntent: return "trustedExecutionIntent"
         case .writerLeaseAuthority: return "writerLeaseAuthority"
+        case .writerLeaseTerminal: return "writerLeaseTerminal"
         case .writerLeaseRelease: return "writerLeaseRelease"
         case .engineeringExecutionJobClaim: return "engineeringExecutionJobClaim"
         case .engineeringExecutionJobResult: return "engineeringExecutionJobResult"
+        case .engineeringExecutionPmAcceptanceReadback: return "engineeringExecutionPmAcceptanceReadback"
+        case .acceptedCandidateEscrowAuthorityCompose: return "acceptedCandidateEscrowAuthorityCompose"
+        case .acceptedCandidateEscrowAuthorityReadback: return "acceptedCandidateEscrowAuthorityReadback"
+        case .externalDurableEscrowAdmissionReadback: return "externalDurableEscrowAdmissionReadback"
         case .endpointRegistration: return "endpointRegistration"
         case .managedTransportBootstrap: return "managedTransportBootstrap"
         case .desktopLeaseAcquire: return "desktopLeaseAcquire"
@@ -995,9 +1095,15 @@ private enum CloudRequestOperation {
         case .goalGitCustodyObservation: return "/v1/goals/:goalId/git-custody/observations"
         case .trustedExecutionIntent: return "/v1/execution-admissions/:requestId/trusted-intent"
         case .writerLeaseAuthority: return "/v1/writer-leases/authority"
+        case .writerLeaseTerminal: return "/v1/writer-leases/terminal"
         case .writerLeaseRelease: return "/v1/writer-leases/release"
         case .engineeringExecutionJobClaim: return "/v1/engineering-execution-jobs/claim"
         case .engineeringExecutionJobResult: return "/v1/engineering-execution-jobs/:jobId/result"
+        case .engineeringExecutionPmAcceptanceReadback: return "/v1/engineering-execution-jobs/:jobId/pm-acceptance"
+        case .acceptedCandidateEscrowAuthorityCompose, .acceptedCandidateEscrowAuthorityReadback:
+            return "/v1/engineering-execution-jobs/:jobId/accepted-candidate-escrow"
+        case .externalDurableEscrowAdmissionReadback:
+            return "/v1/engineering-execution-jobs/:jobId/external-durable-escrow-admission"
         case .endpointRegistration: return "/v1/devices/:deviceId/endpoint"
         case .managedTransportBootstrap: return "/v1/devices/:deviceId/managed-transport/bootstrap"
         case .desktopLeaseAcquire: return "/v1/devices/:deviceId/desktop-lease"
@@ -1032,17 +1138,22 @@ private final class CloudNoRedirectSessionDelegate: NSObject, URLSessionTaskDele
 
 private struct WriterLeaseTerminalReleaseBody: Encodable {
     let workspaceId: String
+    let goalId: String?
+    let jobId: String?
+    let executionRunId: String?
     let repositoryBindingId: String
     let leaseId: String
     let expectedEpoch: Int
     let expectedFencingToken: Int
     let expectedLeaseDigest: String
     let terminalProofDigest: String
+    let candidateContentDigest: String?
     let canonicalHead: String
     let changedPathsDigest: String
     let executionStatus: String?
     let testSummary: String?
     let buildSummary: String?
+    let integrationCustodyRevision: Int?
 }
 
 private struct EngineeringExecutionJobClaimBody: Encodable {
@@ -1065,9 +1176,19 @@ private struct EngineeringExecutionJobTerminalResultBody: Encodable {
     let finalHead: String
     let changedPathsDigest: String
     let terminalProofDigest: String
+    let candidateContentDigest: String?
     let testSummary: String?
     let buildSummary: String?
     let failureReason: String?
+}
+
+private struct AcceptedCandidateEscrowAuthorityComposeBody: Encodable {
+    let workspaceId: String
+    let executionRunId: String
+    let terminalProofDigest: String
+    let changedPaths: [String]
+    let files: [AcceptedCandidateEscrowFileIdentityV1]
+    let idempotencyKey: String
 }
 
 final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadonlyCapabilityIssuanceCloudAPI, DesktopMaterialAuthorizationCloudAPI, DesktopWriterLeaseAuthorityCloudAPI, DesktopEngineeringExecutionJobCloudAPI, @unchecked Sendable {
@@ -1351,7 +1472,7 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
         )
     }
 
-    func releaseWriterLease(
+    func recordWriterLeaseTerminal(
         accessToken: String,
         workspaceId: String,
         repositoryBindingId: String,
@@ -1360,19 +1481,21 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
         expectedFencingToken: Int,
         expectedLeaseDigest: String,
         terminalProofDigest: String,
+        candidateContentDigest: String?,
         canonicalHead: String,
         changedPathsDigest: String,
         executionStatus: String?,
         testSummary: String?,
         buildSummary: String?,
     ) async throws -> DesktopWriterLeaseCustodyReadback {
-        let validExecutionStatus = executionStatus.map { ["completed", "interrupted", "failed", "cancelled"].contains($0) } ?? true
+        let validExecutionStatus = executionStatus.map { ["completed", "interrupted", "failed", "cancelled"].contains($0) } ?? false
         guard UUID(uuidString: workspaceId) != nil,
               repositoryBindingId.range(of: "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$", options: .regularExpression) != nil,
               leaseId.range(of: "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$", options: .regularExpression) != nil,
               expectedEpoch > 0, expectedFencingToken > 0,
               expectedLeaseDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
               terminalProofDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
+              (candidateContentDigest == nil || candidateContentDigest?.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil),
               canonicalHead.range(of: "^(?:[a-f0-9]{40}|[a-f0-9]{64})$", options: .regularExpression) != nil,
               changedPathsDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
               validExecutionStatus,
@@ -1382,17 +1505,89 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
         }
         let body = WriterLeaseTerminalReleaseBody(
             workspaceId: workspaceId,
+            goalId: nil,
+            jobId: nil,
+            executionRunId: nil,
             repositoryBindingId: repositoryBindingId,
             leaseId: leaseId,
             expectedEpoch: expectedEpoch,
             expectedFencingToken: expectedFencingToken,
             expectedLeaseDigest: expectedLeaseDigest,
             terminalProofDigest: terminalProofDigest,
+            candidateContentDigest: candidateContentDigest,
             canonicalHead: canonicalHead,
             changedPathsDigest: changedPathsDigest,
             executionStatus: executionStatus,
             testSummary: testSummary,
             buildSummary: buildSummary,
+            integrationCustodyRevision: nil,
+        )
+        var request = URLRequest(url: baseURL.appendingPathComponent("v1/writer-leases/terminal"))
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        request.httpBody = try JSONEncoder().encode(body)
+        return try await execute(request, operation: .writerLeaseTerminal, redactingCredential: accessToken)
+    }
+
+    func releaseWriterLease(
+        accessToken: String,
+        workspaceId: String,
+        goalId: String,
+        jobId: String,
+        executionRunId: String,
+        repositoryBindingId: String,
+        leaseId: String,
+        expectedEpoch: Int,
+        expectedFencingToken: Int,
+        expectedLeaseDigest: String,
+        terminalProofDigest: String,
+        candidateContentDigest: String?,
+        canonicalHead: String,
+        changedPathsDigest: String,
+        executionStatus: String?,
+        testSummary: String?,
+        buildSummary: String?,
+        integrationCustodyRevision: Int,
+    ) async throws -> DesktopWriterLeaseCustodyReadback {
+        let validExecutionStatus = executionStatus.map { ["completed", "interrupted", "failed", "cancelled"].contains($0) } ?? true
+        guard UUID(uuidString: workspaceId) != nil,
+              UUID(uuidString: goalId) != nil,
+              UUID(uuidString: jobId) != nil,
+              UUID(uuidString: executionRunId) != nil,
+              repositoryBindingId.range(of: "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$", options: .regularExpression) != nil,
+              leaseId.range(of: "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$", options: .regularExpression) != nil,
+              expectedEpoch > 0, expectedFencingToken > 0,
+              integrationCustodyRevision > 0,
+              expectedLeaseDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
+              terminalProofDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
+              (candidateContentDigest == nil || candidateContentDigest?.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil),
+              canonicalHead.range(of: "^(?:[a-f0-9]{40}|[a-f0-9]{64})$", options: .regularExpression) != nil,
+              changedPathsDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
+              validExecutionStatus,
+              [testSummary, buildSummary].allSatisfy({ $0 == nil || (!$0!.isEmpty && $0!.utf8.count <= 512) }),
+              isBoundedOpaqueValue(accessToken, maximumUTF8Length: 4_096) else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        let body = WriterLeaseTerminalReleaseBody(
+            workspaceId: workspaceId,
+            goalId: goalId,
+            jobId: jobId,
+            executionRunId: executionRunId,
+            repositoryBindingId: repositoryBindingId,
+            leaseId: leaseId,
+            expectedEpoch: expectedEpoch,
+            expectedFencingToken: expectedFencingToken,
+            expectedLeaseDigest: expectedLeaseDigest,
+            terminalProofDigest: terminalProofDigest,
+            candidateContentDigest: candidateContentDigest,
+            canonicalHead: canonicalHead,
+            changedPathsDigest: changedPathsDigest,
+            executionStatus: executionStatus,
+            testSummary: testSummary,
+            buildSummary: buildSummary,
+            integrationCustodyRevision: integrationCustodyRevision,
         )
         var request = URLRequest(url: baseURL.appendingPathComponent("v1/writer-leases/release"))
         request.httpMethod = "POST"
@@ -1469,6 +1664,7 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
         finalHead: String,
         changedPathsDigest: String,
         terminalProofDigest: String,
+        candidateContentDigest: String?,
         testSummary: String?,
         buildSummary: String?,
         failureReason: String?,
@@ -1483,6 +1679,7 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
               finalHead.range(of: "^(?:[a-f0-9]{40}|[a-f0-9]{64})$", options: .regularExpression) != nil,
               changedPathsDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
               terminalProofDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
+              (candidateContentDigest == nil || candidateContentDigest?.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil),
               [testSummary, buildSummary].allSatisfy({ $0 == nil || (!$0!.isEmpty && $0!.utf8.count <= 512) }),
               isBoundedOpaqueValue(accessToken, maximumUTF8Length: 4_096) else {
             throw CloudDeviceClientError.invalidResponse
@@ -1497,6 +1694,7 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
             finalHead: finalHead,
             changedPathsDigest: changedPathsDigest,
             terminalProofDigest: terminalProofDigest,
+            candidateContentDigest: candidateContentDigest,
             testSummary: testSummary,
             buildSummary: buildSummary,
             failureReason: failureReason,
@@ -1519,6 +1717,326 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
             throw CloudDeviceClientError.invalidResponse
         }
         return response
+    }
+
+    func fetchEngineeringExecutionPmAcceptance(
+        accessToken: String,
+        workspaceId: String,
+        jobId: String,
+        executionRunId: String,
+    ) async throws -> EngineeringExecutionPmAcceptanceReadback? {
+        guard UUID(uuidString: workspaceId) != nil,
+              UUID(uuidString: jobId) != nil,
+              UUID(uuidString: executionRunId) != nil,
+              isBoundedOpaqueValue(accessToken, maximumUTF8Length: 4_096),
+              var components = URLComponents(
+                  url: baseURL.appendingPathComponent("v1/engineering-execution-jobs/\(jobId)/pm-acceptance"),
+                  resolvingAgainstBaseURL: false,
+              ) else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        components.queryItems = [
+            URLQueryItem(name: "workspaceId", value: workspaceId),
+            URLQueryItem(name: "executionRunId", value: executionRunId),
+        ]
+        guard let url = components.url else { throw CloudDeviceClientError.invalidResponse }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        let response: EngineeringExecutionPmAcceptanceReadback? = try await execute(
+            request,
+            operation: .engineeringExecutionPmAcceptanceReadback,
+            redactingCredential: accessToken,
+        )
+        guard let response else { return nil }
+        let candidateIdentityIsValid: Bool
+        switch (response.reviewedCandidate.escrowDigest, response.reviewedCandidate.candidateContentDigest) {
+        case let (.some(escrow), .none):
+            candidateIdentityIsValid = escrow.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil
+        case let (.none, .some(candidate)):
+            candidateIdentityIsValid = candidate.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil
+        default:
+            candidateIdentityIsValid = false
+        }
+        let digests = [response.terminalProofDigest, response.decisionDigest,
+                       response.reviewedCandidate.diffSha256, response.reviewedCandidate.changedPathsDigest]
+        let commitPattern = "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
+        let timestampFormatter = ISO8601DateFormatter()
+        timestampFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        guard UUID(uuidString: response.id) != nil,
+              UUID(uuidString: response.organizationId) != nil,
+              response.workspaceId == workspaceId,
+              response.jobId == jobId,
+              response.executionRunId == executionRunId,
+              UUID(uuidString: response.goalId) != nil,
+              UUID(uuidString: response.goalVersionId) != nil,
+              UUID(uuidString: response.repositoryBindingId) != nil,
+              UUID(uuidString: response.repositoryId) != nil,
+              UUID(uuidString: response.deviceId) != nil,
+              UUID(uuidString: response.auditEventId) != nil,
+              ["ACCEPTED", "ACCEPTED_WITH_DECLARED_LIMITS", "NOT_ACCEPTED"].contains(response.decision),
+              candidateIdentityIsValid,
+              digests.allSatisfy({ $0.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil }),
+              response.reviewedCandidate.custodyRevision > 0,
+              response.reviewedCandidate.baselineCommit.range(of: commitPattern, options: .regularExpression) != nil,
+              timestampFormatter.date(from: response.decidedAt) != nil else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        return response
+    }
+
+    func composeAcceptedCandidateEscrowAuthority(
+        accessToken: String,
+        workspaceId: String,
+        jobId: String,
+        executionRunId: String,
+        terminalProofDigest: String,
+        changedPaths: [String],
+        files: [AcceptedCandidateEscrowFileIdentityV1],
+        idempotencyKey: String,
+    ) async throws -> AcceptedCandidateEscrowAuthorityReadback {
+        guard UUID(uuidString: workspaceId) != nil,
+              UUID(uuidString: jobId) != nil,
+              UUID(uuidString: executionRunId) != nil,
+              terminalProofDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
+              !changedPaths.isEmpty,
+              changedPaths.count <= 2_048,
+              changedPaths.count == files.count,
+              Set(changedPaths).count == changedPaths.count,
+              !idempotencyKey.isEmpty,
+              idempotencyKey.utf8.count <= 256,
+              idempotencyKey == idempotencyKey.trimmingCharacters(in: .whitespacesAndNewlines),
+              isBoundedOpaqueValue(accessToken, maximumUTF8Length: 4_096),
+              changedPaths.enumerated().allSatisfy({ index, path in
+                  path == files[index].path
+                      && Self.isSafeEscrowRelativePath(path)
+                      && files[index].byteLength >= 0
+                      && files[index].sha256.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil
+              }),
+              var components = URLComponents(
+                  url: baseURL.appendingPathComponent("v1/engineering-execution-jobs/\(jobId)/accepted-candidate-escrow"),
+                  resolvingAgainstBaseURL: false,
+              ) else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        var totalFileBytes = 0
+        for file in files {
+            guard file.byteLength <= 32 * 1024 * 1024 - totalFileBytes else {
+                throw CloudDeviceClientError.invalidResponse
+            }
+            totalFileBytes += file.byteLength
+        }
+        components.queryItems = nil
+        guard let url = components.url else { throw CloudDeviceClientError.invalidResponse }
+        let body = AcceptedCandidateEscrowAuthorityComposeBody(
+            workspaceId: workspaceId,
+            executionRunId: executionRunId,
+            terminalProofDigest: terminalProofDigest.lowercased(),
+            changedPaths: changedPaths,
+            files: files,
+            idempotencyKey: idempotencyKey,
+        )
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        request.httpBody = try JSONEncoder().encode(body)
+        let response: AcceptedCandidateEscrowAuthorityReadback = try await execute(
+            request,
+            operation: .acceptedCandidateEscrowAuthorityCompose,
+            redactingCredential: accessToken,
+        )
+        guard Self.isValidAcceptedCandidateEscrowAuthorityReadback(
+            response,
+            workspaceId: workspaceId,
+            jobId: jobId,
+            executionRunId: executionRunId,
+            terminalProofDigest: terminalProofDigest,
+        ) else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        return response
+    }
+
+    func fetchAcceptedCandidateEscrowAuthority(
+        accessToken: String,
+        workspaceId: String,
+        jobId: String,
+        executionRunId: String,
+    ) async throws -> AcceptedCandidateEscrowAuthorityReadback? {
+        guard UUID(uuidString: workspaceId) != nil,
+              UUID(uuidString: jobId) != nil,
+              UUID(uuidString: executionRunId) != nil,
+              isBoundedOpaqueValue(accessToken, maximumUTF8Length: 4_096),
+              var components = URLComponents(
+                  url: baseURL.appendingPathComponent("v1/engineering-execution-jobs/\(jobId)/accepted-candidate-escrow"),
+                  resolvingAgainstBaseURL: false,
+              ) else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        components.queryItems = [
+            URLQueryItem(name: "workspaceId", value: workspaceId),
+            URLQueryItem(name: "executionRunId", value: executionRunId),
+        ]
+        guard let url = components.url else { throw CloudDeviceClientError.invalidResponse }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        let response: AcceptedCandidateEscrowAuthorityReadback = try await execute(
+            request,
+            operation: .acceptedCandidateEscrowAuthorityReadback,
+            redactingCredential: accessToken,
+        )
+        guard Self.isValidAcceptedCandidateEscrowAuthorityReadback(
+            response,
+            workspaceId: workspaceId,
+            jobId: jobId,
+            executionRunId: executionRunId,
+            terminalProofDigest: nil,
+        ) else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        return response
+    }
+
+    func fetchExternalDurableEscrowAdmission(
+        accessToken: String,
+        workspaceId: String,
+        jobId: String,
+        executionRunId: String,
+        acceptedAuthority: AcceptedCandidateEscrowAuthorityReadback,
+        terminalContext: DesktopVerifiedTerminalExecutionContext,
+    ) async throws -> CloudVerifiedExternalDurableEscrowAdmissionV1? {
+        guard UUID(uuidString: workspaceId) != nil,
+              UUID(uuidString: jobId) != nil,
+              UUID(uuidString: executionRunId) != nil,
+              isBoundedOpaqueValue(accessToken, maximumUTF8Length: 4_096),
+              terminalContext.isValid,
+              workspaceId == terminalContext.workspaceId,
+              jobId == terminalContext.engineeringExecutionJobId,
+              executionRunId == terminalContext.executionRunId,
+              acceptedAuthority.durableEscrowProven == false,
+              acceptedAuthority.manifest.durableEscrowProven == false,
+              var components = URLComponents(
+                  url: baseURL.appendingPathComponent("v1/engineering-execution-jobs/\(jobId)/external-durable-escrow-admission"),
+                  resolvingAgainstBaseURL: false,
+              ) else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        components.queryItems = [
+            URLQueryItem(name: "workspaceId", value: workspaceId),
+            URLQueryItem(name: "executionRunId", value: executionRunId),
+        ]
+        guard let url = components.url else { throw CloudDeviceClientError.invalidResponse }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+
+        let response: ExternalDurableEscrowAdmissionV1Readback
+        do {
+            response = try await execute(
+                request,
+                operation: .externalDurableEscrowAdmissionReadback,
+                redactingCredential: accessToken,
+            )
+        } catch CloudDeviceClientError.rejectedWithCode(404, "EXTERNAL_DURABLE_ESCROW_ADMISSION_NOT_FOUND") {
+            return nil
+        }
+        guard response.matches(acceptedAuthority: acceptedAuthority, terminalContext: terminalContext) else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        return CloudVerifiedExternalDurableEscrowAdmissionV1(projection: response)
+    }
+
+    private static func isValidAcceptedCandidateEscrowAuthorityReadback(
+        _ response: AcceptedCandidateEscrowAuthorityReadback,
+        workspaceId: String,
+        jobId: String,
+        executionRunId: String,
+        terminalProofDigest: String?,
+    ) -> Bool {
+        let digestPattern = "^[a-f0-9]{64}$"
+        let uuidFields = [response.id, response.organizationId, response.workspaceId, response.goalId,
+                          response.goalVersionId, response.repositoryBindingId, response.repositoryId,
+                          response.deviceId, response.jobId, response.executionRunId, response.pmAcceptanceId,
+                          response.auditEventId]
+        let digestFields = [response.terminalProofDigest, response.candidateContentDigest,
+                            response.acceptedDiffSha256, response.changedPathsDigest,
+                            response.reviewEvidenceSetDigest, response.verifierEvidenceDigest,
+                            response.pmAcceptanceDigest, response.acceptedEscrowDigest,
+                            response.requestDigest, response.manifest.escrowDigest,
+                            response.manifest.terminalProofDigest, response.manifest.candidateContentDigest,
+                            response.manifest.acceptedDiffSha256, response.manifest.changedPathsDigest,
+                            response.manifest.reviewEvidenceSetDigest, response.manifest.verifierEvidenceDigest,
+                            response.manifest.pmAcceptanceDigest]
+        let commitPattern = "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
+        guard uuidFields.allSatisfy({ UUID(uuidString: $0) != nil }),
+              response.workspaceId == workspaceId,
+              response.jobId == jobId,
+              response.executionRunId == executionRunId,
+              terminalProofDigest.map({ response.terminalProofDigest.caseInsensitiveCompare($0) == .orderedSame }) ?? true,
+              digestFields.allSatisfy({ $0.range(of: digestPattern, options: .regularExpression) != nil }),
+              response.custodyRevision > 0,
+              response.baselineCommit.range(of: commitPattern, options: .regularExpression) != nil,
+              response.manifest.schemaVersion == 2,
+              response.manifest.status == "ACCEPTED",
+              response.durableEscrowProven == false,
+              response.manifest.durableEscrowProven == false,
+              response.manifest.candidateIdentityPreserved,
+              response.manifest.exactBytesRecovered,
+              response.acceptedEscrowDigest == response.manifest.escrowDigest,
+              response.organizationId == response.manifest.organizationId,
+              response.workspaceId == response.manifest.workspaceId,
+              response.goalId == response.manifest.goalId,
+              response.goalVersionId == response.manifest.goalVersionId,
+              response.repositoryBindingId == response.manifest.repositoryBindingId,
+              response.repositoryId == response.manifest.repositoryId,
+              response.deviceId == response.manifest.deviceId,
+              response.jobId == response.manifest.jobId,
+              response.executionRunId == response.manifest.executionRunId,
+              response.terminalProofDigest == response.manifest.terminalProofDigest,
+              response.candidateContentDigest == response.manifest.candidateContentDigest,
+              response.custodyRevision == response.manifest.custodyRevision,
+              response.baselineCommit == response.manifest.baselineCommit,
+              response.acceptedDiffSha256 == response.manifest.acceptedDiffSha256,
+              response.changedPathsDigest == response.manifest.changedPathsDigest,
+              response.reviewEvidenceSetDigest == response.manifest.reviewEvidenceSetDigest,
+              response.verifierEvidenceDigest == response.manifest.verifierEvidenceDigest,
+              response.pmAcceptanceDigest == response.manifest.pmAcceptanceDigest,
+              response.manifest.changedPaths.count == response.manifest.files.count,
+              response.manifest.changedPaths.count <= 2_048,
+              Set(response.manifest.changedPaths).count == response.manifest.changedPaths.count,
+              response.manifest.files.enumerated().allSatisfy({ index, file in
+                  index < response.manifest.changedPaths.count
+                      && file.path == response.manifest.changedPaths[index]
+                      && file.byteLength >= 0
+                      && file.path == file.path.precomposedStringWithCanonicalMapping
+                      && file.path == file.path.trimmingCharacters(in: .whitespacesAndNewlines)
+                      && file.sha256.range(of: digestPattern, options: .regularExpression) != nil
+              }) else {
+            return false
+        }
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter.date(from: response.createdAt) != nil
+    }
+
+    private static func isSafeEscrowRelativePath(_ path: String) -> Bool {
+        guard !path.isEmpty,
+              path == path.precomposedStringWithCanonicalMapping,
+              path == path.trimmingCharacters(in: .whitespacesAndNewlines),
+              path.utf8.count <= 512,
+              !path.hasPrefix("/"),
+              !path.contains("\\"),
+              !path.contains("\0"),
+              path != ".git",
+              !path.hasPrefix(".git/") else { return false }
+        return path.split(separator: "/", omittingEmptySubsequences: false)
+            .allSatisfy { !$0.isEmpty && $0 != "." && $0 != ".." }
     }
 
     func admitExecution(
@@ -1601,6 +2119,9 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
             nonce: nonce,
             issuedAt: issuedAt,
         )
+        guard let repositoryObservation = DesktopExecutionAdmissionRepositoryObservation(facts: facts) else {
+            throw CloudDeviceClientError.invalidResponse
+        }
         let proofBytes = ProviderContractV11.executionAdmissionObservationV1Bytes(
             organizationId: organizationId,
             workspaceId: workspaceId,
@@ -1640,6 +2161,7 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
             deviceId: deviceId,
             repositoryBindingId: v2Context.goalRepoBindingId,
             expectedHead: currentHead,
+            repositoryObservation: repositoryObservation,
         )
     }
 
@@ -1697,8 +2219,22 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
     /// responsible for joining them to Job, PM, Evidence and WriterLease state.
     func prepareGoalGitCustodyObservation(
         facts: GoalGitCustodyObservationV1Facts,
+        acceptedAuthority: AcceptedCandidateEscrowAuthorityReadback?,
+        externalDurableAdmission: CloudVerifiedExternalDurableEscrowAdmissionV1?,
+        terminalContext: DesktopVerifiedTerminalExecutionContext?,
     ) async throws -> PreparedGoalGitCustodyObservationRequest {
-        guard Self.isValidGoalGitCustodyObservation(facts) else {
+        guard let acceptedAuthority, let externalDurableAdmission, let terminalContext else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        // Check Cloud's external durability readback and its exact E2 authority
+        // binding before touching the device signer. The 0031 readback currently
+        // has no such admission and therefore fails closed here.
+        guard Self.isValidGoalGitCustodyObservation(facts),
+              externalDurableAdmission.authorizes(
+                facts: facts,
+                acceptedAuthority: acceptedAuthority,
+                terminalContext: terminalContext,
+              ) else {
             throw CloudDeviceClientError.invalidResponse
         }
         let bytes = ProviderContractV11.goalGitCustodyObservationV1Bytes(facts: facts)
@@ -1721,6 +2257,7 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
             goalId: facts.goalId.lowercased(),
             requestId: facts.requestId,
             encodedBody: try JSONEncoder().encode(request),
+            externalDurableAdmissionDigest: externalDurableAdmission.durabilityProvenanceDigest,
         )
     }
 
@@ -1732,7 +2269,8 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
     ) async throws -> GoalGitCustodyObservationCloudReadback {
         guard UUID(uuidString: preparedRequest.goalId) != nil,
               !preparedRequest.requestId.isEmpty,
-              preparedRequest.encodedBody.count <= 2_000_000 else {
+              preparedRequest.encodedBody.count <= 2_000_000,
+              preparedRequest.externalDurableAdmissionDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil else {
             throw CloudDeviceClientError.invalidResponse
         }
         let requestURL = baseURL
@@ -1761,7 +2299,7 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
         return result
     }
 
-    private static func isValidGoalGitCustodyObservation(_ facts: GoalGitCustodyObservationV1Facts) -> Bool {
+    static func isValidGoalGitCustodyObservation(_ facts: GoalGitCustodyObservationV1Facts) -> Bool {
         let uuidFields = [facts.organizationId, facts.workspaceId, facts.sessionId, facts.deviceId, facts.repositoryId,
                           facts.goalId, facts.goalVersionId, facts.repositoryBindingId, facts.engineeringExecutionJobId, facts.executionRunId]
         let digestPattern = "^[a-f0-9]{64}$"
@@ -1782,7 +2320,13 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
                     && path.split(separator: "/", omittingEmptySubsequences: false).allSatisfy { $0 != "." && $0 != ".." }
                     && path.unicodeScalars.allSatisfy { !CharacterSet.controlCharacters.contains($0) }
             }
-        let timestamp = ISO8601DateFormatter().date(from: facts.issuedAt) != nil
+        let iso8601 = ISO8601DateFormatter()
+        let iso8601WithFractionalSeconds = ISO8601DateFormatter()
+        iso8601WithFractionalSeconds.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let isISO8601Timestamp: (String) -> Bool = { value in
+            iso8601.date(from: value) != nil || iso8601WithFractionalSeconds.date(from: value) != nil
+        }
+        let timestamp = isISO8601Timestamp(facts.issuedAt)
         return uuidFields.allSatisfy { UUID(uuidString: $0) != nil }
             && facts.intentId.range(of: "^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$", options: .regularExpression) != nil
             && facts.writerLeaseId.range(of: "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$", options: .regularExpression) != nil
@@ -1805,7 +2349,9 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
             && ["EXTERNAL_DURABLE", "DISPOSABLE_WORKSPACE", "UNKNOWN"].contains(observation.escrowStorageClass)
             && ["PROVEN", "NOT_PROVEN", "UNKNOWN"].contains(observation.integrationContainment)
             && ["PROVEN", "NOT_PROVEN", "UNKNOWN"].contains(observation.remoteContainment)
-            && [observation.remoteObservedAt, observation.retirementObservedAt].allSatisfy { $0.map { ISO8601DateFormatter().date(from: $0) != nil } ?? true }
+            && [observation.remoteObservedAt, observation.retirementObservedAt].allSatisfy {
+                $0.map(isISO8601Timestamp) ?? true
+            }
     }
 
     func fetchTrustedExecutionIntent(

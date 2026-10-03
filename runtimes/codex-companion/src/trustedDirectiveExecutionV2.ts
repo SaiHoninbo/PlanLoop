@@ -18,6 +18,8 @@ import {
 import type { ManagedSourceMutationRuntime } from "./managedCompanionRuntime.js";
 import type { ManagedExecutionRunBinding } from "./managedExecutionWorkspace.js";
 import type { TurnTerminalProof } from "./codexExecutionHost.js";
+import type { CandidateBytesSnapshotV1 } from "./candidateBytesSnapshotV1.js";
+import type { CandidateBytesSinkReceiptV1 } from "./candidateBytesEscrowSinkV1.js";
 
 /**
  * Cloud's verified V2 projection, held by the owner-side composition. This is
@@ -191,6 +193,8 @@ export interface ExecuteTrustedDirectiveV2Input {
   /** Fresh owner-held capability policy readback; never accepted from the request. */
   readonly capabilitySnapshot: ControlAuthoritySnapshotV2;
   readonly runBinding: ManagedExecutionRunBinding & { branchRef: string };
+  /** Optional in-memory consumer, invoked before terminal release or workspace disposal. */
+  readonly onCandidateBytesSnapshot?: (snapshot: CandidateBytesSnapshotV1) => unknown | Promise<unknown>;
   readonly now?: number;
 }
 
@@ -264,7 +268,8 @@ function prepareTrustedDirectiveV2(input: ExecuteTrustedDirectiveV2Input): Prepa
   if (!capabilityDecision.allowed) throw new Error(`SOURCE_MUTATION_CAPABILITY_DENIED:${capabilityDecision.reason}`);
 
   const binding = input.runBinding;
-  if (binding.goalVersionId !== admission.goalVersionId
+  if (binding.engineeringExecutionJobId !== admission.engineeringExecutionJobId
+    || binding.goalVersionId !== admission.goalVersionId
     || binding.repositoryBindingId !== admission.repositoryBindingId
     || binding.expectedBranch !== binding.branchRef
     || binding.execution.expectedHead !== lease.expectedHead
@@ -309,15 +314,42 @@ export async function executeTrustedDirectiveV2(input: ExecuteTrustedDirectiveV2
   // cannot be carried across construction into a new execution.
   const fresh = input.runtime ? prepared : prepareTrustedDirectiveV2({ ...input, now: input.now ?? Date.now() });
   let verifiedTerminalEvidence: TurnTerminalProof["terminalEvidence"];
+  let candidateBytesReceipt: CandidateBytesSinkReceiptV1 | undefined;
+  const consumeCandidateSnapshot = input.onCandidateBytesSnapshot
+    ? async (snapshot: CandidateBytesSnapshotV1): Promise<void> => {
+      const value = await input.onCandidateBytesSnapshot!(snapshot);
+      const receipt = value as Partial<CandidateBytesSinkReceiptV1> | undefined;
+      if (!receipt || receipt.schemaVersion !== 1
+        || receipt.candidateContentDigest !== snapshot.candidateContentDigest
+        || receipt.contentAddressedReference !== `candidate-content-v1:${snapshot.candidateContentDigest}`
+        || receipt.storageClass !== "LOCAL_PERSISTED") {
+        throw new Error("TRUSTED_DIRECTIVE_CANDIDATE_SINK_RECEIPT_INVALID");
+      }
+      candidateBytesReceipt = receipt as CandidateBytesSinkReceiptV1;
+    }
+    : undefined;
   const execution = await runtime.ingress.run(fresh.scopedBinding, fresh.executionRequest, async ({ host }) => {
     await host.start();
     await host.startTurn([{ type: "text", text: fresh.request.parameters.action }]);
     const proof = await host.waitForTerminal(fresh.request.timeoutMs);
     return { host, proof };
-  }, evidence => { verifiedTerminalEvidence = { canonicalHead: evidence.canonicalHead, changedPaths: [...evidence.changedPaths] }; });
+  }, evidence => {
+    verifiedTerminalEvidence = {
+      canonicalHead: evidence.canonicalHead,
+      changedPaths: [...evidence.changedPaths],
+      workspaceObservation: evidence.workspaceObservation,
+    };
+  }, consumeCandidateSnapshot);
   // The managed-workspace lifecycle has now checked resulting changed paths
-  // against the exact lease scope. Release only after that check succeeds.
+  // against the exact lease scope. Persist terminal facts without releasing
+  // the lease; candidate acceptance and custody integration still need this
+  // exact active writer authority.
   if (!verifiedTerminalEvidence) throw new Error("TRUSTED_DIRECTIVE_POST_RUN_SCOPE_PROOF_REQUIRED");
-  await execution.host.releaseAfterTerminal({ ...execution.proof, terminalEvidence: verifiedTerminalEvidence });
-  return execution.proof;
+  const terminalProof = {
+    ...execution.proof,
+    terminalEvidence: verifiedTerminalEvidence,
+    ...(candidateBytesReceipt ? { candidateContentDigest: candidateBytesReceipt.candidateContentDigest } : {}),
+  };
+  await execution.host.recordTerminalAfterTurn(terminalProof);
+  return terminalProof;
 }

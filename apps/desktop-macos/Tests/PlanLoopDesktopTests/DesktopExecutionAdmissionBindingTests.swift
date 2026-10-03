@@ -4,6 +4,102 @@ import Testing
 
 struct DesktopExecutionAdmissionBindingTests {
     @Test
+    func terminalReleaseProtocolPreservesCandidateDigestAndRejectsMalformedValues() throws {
+        let now = Date(timeIntervalSince1970: 1_791_000_000)
+        let formatter = ISO8601DateFormatter()
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let candidateDigest = String(repeating: "f", count: 64)
+        let identity: [String: Any] = [
+            "bindingId": "binding-1",
+            "admissionRequestId": "11111111-1111-4111-8111-111111111111",
+            "workspaceId": "22222222-2222-4222-8222-222222222222",
+            "sessionId": "33333333-3333-4333-8333-333333333333",
+            "deviceId": "44444444-4444-4444-8444-444444444444",
+            "repositoryId": "55555555-5555-4555-8555-555555555555",
+            "goalId": "66666666-6666-4666-8666-666666666666",
+            "authorityRevision": 3,
+            "executionRunId": "run-1",
+            "goalVersionId": "77777777-7777-4777-8777-777777777777",
+            "planVersionId": "88888888-8888-4888-8888-888888888888",
+            "repositoryBindingId": "repository-binding-1",
+            "leaseId": "lease-1",
+            "scopeDigest": String(repeating: "e", count: 64),
+            "expectedHead": String(repeating: "a", count: 40),
+            "epoch": 4,
+            "fencingToken": 5,
+        ]
+        let terminalProof: [String: Any] = [
+            "threadId": "thread-1",
+            "turnId": "turn-1",
+            "status": "completed",
+            "expectedLeaseDigest": String(repeating: "b", count: 64),
+            "terminalProofDigest": String(repeating: "c", count: 64),
+            "canonicalHead": String(repeating: "a", count: 40),
+            "changedPathsDigest": String(repeating: "d", count: 64),
+            "testSummary": NSNull(),
+            "buildSummary": NSNull(),
+            "candidateContentDigest": candidateDigest,
+        ]
+
+        func encodedRequest(terminalProof: [String: Any]) throws -> Data {
+            try JSONSerialization.data(withJSONObject: [
+                "protocolVersion": 2,
+                "requestId": "99999999-9999-4999-8999-999999999999",
+                "operation": "execution.authority.release",
+                "requestedAt": formatter.string(from: now.addingTimeInterval(-1)),
+                "requestExpiresAt": formatter.string(from: now.addingTimeInterval(10)),
+                "identity": identity,
+                "terminalProof": terminalProof,
+            ])
+        }
+
+        let decoded = try DesktopExecutionOwnerProtocolV2.decodeRequest(encodedRequest(terminalProof: terminalProof), now: now)
+        #expect(decoded.terminalProof?.candidateContentDigest == candidateDigest)
+
+        var workspaceProof = terminalProof
+        workspaceProof["workspaceObservation"] = [
+            "branchRef": "goal/run-1",
+            "worktreeStatusDigest": String(repeating: "1", count: 64),
+            "worktreeState": "DIRTY",
+            "indexState": "EMPTY",
+            "currentHead": String(repeating: "a", count: 40),
+            "workspaceIdentity": [
+                "pathDigest": String(repeating: "2", count: 64),
+                "device": "1",
+                "inode": "42",
+            ],
+        ]
+        let workspaceDecoded = try DesktopExecutionOwnerProtocolV2.decodeRequest(encodedRequest(terminalProof: workspaceProof), now: now)
+        #expect(workspaceDecoded.terminalProof?.workspaceObservation?.branchRef == "goal/run-1")
+        #expect(workspaceDecoded.terminalProof?.workspaceObservation?.workspaceIdentity?.inode == "42")
+
+        var mismatchedWorkspaceProof = workspaceProof
+        mismatchedWorkspaceProof["workspaceObservation"] = [
+            "branchRef": "goal/run-1",
+            "worktreeStatusDigest": String(repeating: "1", count: 64),
+            "worktreeState": "DIRTY",
+            "indexState": "EMPTY",
+            "currentHead": String(repeating: "9", count: 40),
+            "workspaceIdentity": NSNull(),
+        ]
+        #expect(throws: DesktopExecutionOwnerProtocolV2.ParseError.self) {
+            try DesktopExecutionOwnerProtocolV2.decodeRequest(encodedRequest(terminalProof: mismatchedWorkspaceProof), now: now)
+        }
+
+        var malformedProof = terminalProof
+        malformedProof["candidateContentDigest"] = "not-a-sha256"
+        #expect(throws: DesktopExecutionOwnerProtocolV2.ParseError.self) {
+            try DesktopExecutionOwnerProtocolV2.decodeRequest(encodedRequest(terminalProof: malformedProof), now: now)
+        }
+
+        var legacyProof = terminalProof
+        legacyProof.removeValue(forKey: "candidateContentDigest")
+        let legacy = try DesktopExecutionOwnerProtocolV2.decodeRequest(encodedRequest(terminalProof: legacyProof), now: now)
+        #expect(legacy.terminalProof?.candidateContentDigest == nil)
+    }
+
+    @Test
     func automaticDispatchRequiresOneExactClaimedJobBeforeItsFirstRun() throws {
         let now = Date()
         let authority = Self.authorityForTrustedIntent()
@@ -116,6 +212,29 @@ struct DesktopExecutionAdmissionBindingTests {
         #expect(payload.contains("\"accesstoken\"") == false)
         #expect(payload.contains("\"capabilitytoken\"") == false)
         #expect(payload.contains("secret") == false)
+    }
+
+    @Test
+    func forwardsExactCloudEngineeringExecutionJobIdentityWithoutCredentials() throws {
+        let now = Date()
+        let authority = Self.authority()
+        let ownerBinding = try #require(DesktopCompanionOwnerBinding(
+            authority: authority,
+            readback: Self.ownerReadback(authority: authority, now: now),
+            now: now,
+        ))
+        let jobId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        let cloudReadback = try Self.admissionReadback(now: now, engineeringExecutionJobId: jobId)
+        let binding = try #require(DesktopExecutionAdmissionBinding(
+            ownerBinding: ownerBinding,
+            readback: cloudReadback,
+            now: now,
+        ))
+
+        #expect(binding.engineeringExecutionJobId == jobId)
+        #expect(binding.bridgeEnvelope["engineeringExecutionJobId"] as? String == jobId)
+        #expect(binding.bridgeEnvelope["accessToken"] == nil)
+        #expect(binding.bridgeEnvelope["authorization"] == nil)
     }
 
     @Test
@@ -239,6 +358,7 @@ struct DesktopExecutionAdmissionBindingTests {
         scopeDigest: String = String(repeating: "d", count: 64),
         leaseRepositoryBindingId: String = "repository-binding-1",
         leaseOwnerId: String = "device-1",
+        engineeringExecutionJobId: String? = nil,
     ) throws -> ExecutionAdmissionCloudReadback {
         let timestamp = ISO8601DateFormatter()
         timestamp.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -248,6 +368,7 @@ struct DesktopExecutionAdmissionBindingTests {
             "messageType": "execution.admission.result",
             "requestId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
             "executionRunId": runId,
+            "engineeringExecutionJobId": engineeringExecutionJobId as Any? ?? NSNull(),
             "scopeApprovalId": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
             "scopeDigest": scopeDigest,
             "reused": false,

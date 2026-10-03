@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { Prisma, type PrismaClient } from "@prisma/client";
 import { engineeringIntentDigest, parseEngineeringIntent } from "@planloop/shared-contracts";
 import { CloudDomainError } from "./errors.js";
+import { readWriterLeaseCustody, type WriterLeaseCustodyStore } from "./writerLeaseRecoveryService.js";
 
 const DIGEST = /^[a-f0-9]{64}$/u;
 const HEAD = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/iu;
@@ -288,28 +289,54 @@ export interface EngineeringExecutionTerminalResultInput {
   changedPaths?: readonly string[];
   changedPathsDigest: string;
   terminalProofDigest: string;
+  candidateContentDigest?: string;
   testSummary: string | null;
   buildSummary: string | null;
   failureReason: string | null;
 }
 
-/** Persist the minimum terminal result only after matching the exact verified
- * WriterLease release event from the existing custody ledger. */
+/** Persist terminal Job facts only after matching the exact verified
+ * WriterLease terminal record. A terminal record preserves the active lease
+ * for candidate commit/push/integration; release is a later transition. */
 export async function persistEngineeringExecutionTerminalResult(input: {
   prisma: PrismaClient;
-  writerLeaseCustody: { listEvents(scope: { organizationId: string; workspaceId: string; repositoryBindingId: string }): Promise<readonly any[]> };
+  writerLeaseCustody: WriterLeaseCustodyStore;
   result: EngineeringExecutionTerminalResultInput;
   now?: Date;
 }): Promise<Record<string, unknown>> {
   const { result } = input;
-  if (!DIGEST.test(result.changedPathsDigest) || !DIGEST.test(result.terminalProofDigest) || !HEAD.test(result.finalHead)) fail("EXECUTION_JOB_TERMINAL_PROOF_INVALID", "the terminal result does not contain valid proof digests and final HEAD", 400);
+  if (!DIGEST.test(result.changedPathsDigest) || !DIGEST.test(result.terminalProofDigest) || !HEAD.test(result.finalHead)
+    || (result.candidateContentDigest !== undefined && !DIGEST.test(result.candidateContentDigest))) fail("EXECUTION_JOB_TERMINAL_PROOF_INVALID", "the terminal result does not contain valid proof digests and final HEAD", 400);
   if (result.changedPaths && result.changedPaths.some(path => typeof path !== "string" || path.length < 1 || path.length > 512 || path.startsWith("/") || path.split("/").some(part => part === ".." || part === "."))) fail("EXECUTION_JOB_TERMINAL_PROOF_INVALID", "changed paths are invalid", 400);
 
   const scope = { organizationId: result.organizationId, workspaceId: result.workspaceId, repositoryBindingId: result.repositoryBindingId };
   const events = await input.writerLeaseCustody.listEvents(scope);
-  const released = events.find(event => event.action === "WRITER_LEASE_RELEASED" && event.lease?.leaseId === result.writerLeaseId && event.lease?.executionRunId === result.executionRunId && event.terminal?.terminalProofDigest === result.terminalProofDigest && event.terminal?.canonicalHead?.toLowerCase() === result.finalHead.toLowerCase() && event.terminal?.changedPathsDigest === result.changedPathsDigest && event.terminal?.executionStatus?.toUpperCase() === result.status && (event.terminal?.testSummary ?? null) === result.testSummary && (event.terminal?.buildSummary ?? null) === result.buildSummary);
-  if (!released) fail("EXECUTION_JOB_TERMINAL_PROOF_UNPROVEN", "the requested result has no matching released WriterLease terminal proof", 409);
-  const terminalAt = new Date(released.terminal!.terminalAt);
+  const terminalEvent = events.find(event => (event.action === "WRITER_LEASE_TERMINAL_RECORDED" || event.action === "WRITER_LEASE_RELEASED")
+    && event.lease?.leaseId === result.writerLeaseId
+    && event.lease?.executionRunId === result.executionRunId
+    && event.terminal?.terminalProofDigest === result.terminalProofDigest
+    && event.terminal?.canonicalHead?.toLowerCase() === result.finalHead.toLowerCase()
+    && event.terminal?.changedPathsDigest === result.changedPathsDigest
+    && event.terminal?.executionStatus?.toUpperCase() === result.status
+    && (event.terminal?.testSummary ?? null) === result.testSummary
+    && (event.terminal?.buildSummary ?? null) === result.buildSummary
+    && (event.terminal?.candidateContentDigest ?? null) === (result.candidateContentDigest ?? null));
+  if (!terminalEvent) fail("EXECUTION_JOB_TERMINAL_PROOF_UNPROVEN", "the requested result has no matching immutable WriterLease terminal record", 409);
+  if (terminalEvent.action === "WRITER_LEASE_TERMINAL_RECORDED") {
+    const custody = await readWriterLeaseCustody(input.writerLeaseCustody, scope, (input.now ?? new Date()).getTime());
+    if (custody.resolutionStatus !== "ACTIVE" || custody.writerAuthority !== "ACTIVE"
+      || !custody.lease || custody.lease.leaseId !== result.writerLeaseId
+      || custody.lease.executionRunId !== result.executionRunId
+      || custody.lease.repositoryBindingId !== result.repositoryBindingId
+      || custody.lease.ownerId !== result.deviceId
+      || custody.lease.epoch !== terminalEvent.lease.epoch
+      || custody.lease.fencingToken !== terminalEvent.lease.fencingToken
+      || custody.currentEpoch !== terminalEvent.lease.epoch
+      || custody.currentFencingToken !== terminalEvent.lease.fencingToken) {
+      fail("EXECUTION_JOB_TERMINAL_WRITER_NOT_ACTIVE", "terminal result persistence requires the exact unexpired active WriterLease", 409);
+    }
+  }
+  const terminalAt = new Date(terminalEvent.terminal!.terminalAt);
 
   return input.prisma.$transaction(async rawTx => {
     const tx = rawTx as any;
@@ -332,7 +359,8 @@ export async function persistEngineeringExecutionTerminalResult(input: {
       buildSummary: result.buildSummary,
       failureReason: result.failureReason,
       terminalProofDigest: result.terminalProofDigest,
-      evidenceReference: `writer-lease-release:${result.writerLeaseId}:${result.terminalProofDigest}`,
+      ...(result.candidateContentDigest !== undefined ? { candidateContentDigest: result.candidateContentDigest.toLowerCase() } : {}),
+      evidenceReference: `writer-lease-terminal:${result.writerLeaseId}:${result.terminalProofDigest}`,
       terminalAt: terminalAt.toISOString(),
     };
     if (job.terminalResult !== null) {

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
-import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createServer } from "node:net";
@@ -17,11 +17,15 @@ import {
 import type { TrustedDirectiveExecutionV2OwnerContext } from "../src/trustedDirectiveExecutionV2.js";
 import type { ContinuationRunResult } from "../src/continuationEngine.js";
 import {
+  candidateContentIdentityV1Digest,
+  computePayloadDigest,
   parseCapabilityHello,
   parseControlAuthoritySnapshotV2,
   parseExecutionOwnerV2Request,
   parseExecutionOwnerV2Response,
 } from "@planloop/shared-contracts";
+import type { CandidateBytesSnapshotV1 } from "../src/candidateBytesSnapshotV1.js";
+import { CandidateBytesEscrowSinkV1 } from "../src/candidateBytesEscrowSinkV1.js";
 
 const issuedAt = "2099-01-01T00:00:00.000Z";
 const expiresAt = "2099-01-01T00:10:00.000Z";
@@ -281,17 +285,37 @@ function v2PeerCapabilities() {
   return { ...capabilities, supportedVersions: [1, 2] };
 }
 
+function candidateSnapshot(): CandidateBytesSnapshotV1 {
+  const binaryPatch = Uint8Array.of(0x50, 0x41, 0x54, 0x43, 0x48);
+  const files = [{ path: "runtimes/codex-companion/candidate.ts", bytes: Buffer.from("candidate\n") }];
+  return {
+    schemaVersion: 1,
+    jobId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    executionRunId: authority.executionRunId,
+    writerLeaseId: authority.leaseId,
+    writerEpoch: authority.epoch,
+    writerFencingToken: authority.fencingToken,
+    baselineCommit: head,
+    changedPaths: files.map(file => file.path),
+    binaryPatch,
+    files,
+    candidateContentDigest: candidateContentIdentityV1Digest({ baselineCommit: head, binaryPatch, files }),
+  };
+}
+
 function successfulDirectiveRuntime(observed: {
   binding?: unknown;
   request?: unknown;
   releaseCount: number;
-}): ManagedCompanionRuntime {
+  releaseProof?: unknown;
+  writerScopeVerifiedCount?: number;
+}, options: { candidateSnapshot?: CandidateBytesSnapshotV1 } = {}): ManagedCompanionRuntime {
   const proof = { threadId: "thread-1", turnId: "turn-1", status: "completed" as const };
   const host = {
     start: async () => undefined,
     startTurn: async () => undefined,
     waitForTerminal: async () => proof,
-    releaseAfterTerminal: async () => { observed.releaseCount += 1; },
+    recordTerminalAfterTurn: async (terminalProof: unknown) => { observed.releaseCount += 1; observed.releaseProof = terminalProof; },
   };
   const ingress = {
     run: async (
@@ -299,11 +323,17 @@ function successfulDirectiveRuntime(observed: {
       request: unknown,
       callback: (context: { host: typeof host }) => Promise<{ host: typeof host; proof: typeof proof }>,
       onWriterLeaseScopeVerified?: (evidence: { canonicalHead: string; changedPaths: readonly string[] }) => void | Promise<void>,
+      onCandidateBytesSnapshot?: (snapshot: CandidateBytesSnapshotV1) => unknown | Promise<unknown>,
     ) => {
       observed.binding = binding;
       observed.request = request;
       const result = await callback({ host });
+      if (options.candidateSnapshot) {
+        if (!onCandidateBytesSnapshot) throw new Error("CANDIDATE_SNAPSHOT_CONSUMER_MISSING");
+        await onCandidateBytesSnapshot(options.candidateSnapshot);
+      }
       await onWriterLeaseScopeVerified?.({ canonicalHead: head, changedPaths: [] });
+      observed.writerScopeVerifiedCount = (observed.writerScopeVerifiedCount ?? 0) + 1;
       return result;
     },
   } as unknown as ManagedCompanionRuntime["ingress"];
@@ -440,20 +470,29 @@ test("V2 dispatch validates owner-held authority before lazy runtime constructio
   const output = new PassThrough();
   const chunks: Buffer[] = [];
   output.on("data", chunk => chunks.push(Buffer.from(chunk)));
-  const observed: { binding?: unknown; request?: unknown; releaseCount: number } = { releaseCount: 0 };
+  const observed: { binding?: unknown; request?: unknown; releaseCount: number; releaseProof?: unknown; writerScopeVerifiedCount?: number } = { releaseCount: 0 };
   let constructions = 0;
   const errors: Error[] = [];
+  const bytes = candidateSnapshot();
+  const candidateTempRoot = mkdtempSync(join(tmpdir(), "planloop-candidate-handoff-"));
+  const candidateRoot = join(candidateTempRoot, "store");
+  mkdirSync(candidateRoot, { mode: 0o700 });
+  const canonicalCandidateRoot = realpathSync(candidateRoot);
+  const candidateSink = new CandidateBytesEscrowSinkV1(canonicalCandidateRoot);
   const value = createCompanionStdioSession({
     createSourceMutationRuntime: async () => {
       constructions += 1;
-      const runtime = successfulDirectiveRuntime(observed);
+      const runtime = successfulDirectiveRuntime(observed, { candidateSnapshot: bytes });
       return { ingress: runtime.ingress };
     },
     authority,
     initialWriterLease: { ...lease, ownerId: ownerBinding.deviceId },
     output,
     localCapabilities: v2LocalCapabilities(),
-    trustedDirectiveV2OwnerContext: async () => trustedDirectiveV2OwnerContext(),
+    trustedDirectiveV2OwnerContext: async () => ({
+      ...trustedDirectiveV2OwnerContext(),
+      onCandidateBytesSnapshot: snapshot => candidateSink.persist(snapshot),
+    }),
     now: () => Date.parse("2099-01-01T00:01:00.000Z"),
     onProtocolError: error => errors.push(error),
   });
@@ -464,6 +503,19 @@ test("V2 dispatch validates owner-held authority before lazy runtime constructio
   assert.equal(errors.length, 0);
   assert.equal(constructions, 1);
   assert.equal(observed.releaseCount, 1);
+  assert.equal(observed.writerScopeVerifiedCount, 1);
+  assert.equal((observed.releaseProof as { candidateContentDigest?: string }).candidateContentDigest, bytes.candidateContentDigest);
+  const restored = await new CandidateBytesEscrowSinkV1(canonicalCandidateRoot).read({
+    jobId: bytes.jobId,
+    executionRunId: bytes.executionRunId,
+    writerLeaseId: bytes.writerLeaseId,
+    writerEpoch: bytes.writerEpoch,
+    writerFencingToken: bytes.writerFencingToken,
+    baselineCommit: bytes.baselineCommit,
+    changedPathsDigest: computePayloadDigest({ changedPaths: [...bytes.changedPaths].sort() }),
+    candidateContentDigest: bytes.candidateContentDigest,
+  });
+  assert.equal(restored.candidateContentDigest, bytes.candidateContentDigest);
   assert.deepEqual((observed.binding as { writerLeaseScope: { allowedRelativePaths: string[] } }).writerLeaseScope.allowedRelativePaths, lease.allowedRelativePaths);
   assert.equal((observed.request as { authority: { authorityRef: string } }).authority.authorityRef, "scope-approval-1");
   const event = JSON.parse(Buffer.concat(chunks).toString("utf8"));
@@ -471,6 +523,49 @@ test("V2 dispatch validates owner-held authority before lazy runtime constructio
   assert.equal(event.parentRequestId, directiveV2.messageId);
   assert.equal(event.eventType, "COMPLETED");
   assert.equal(event.status, "SUCCEEDED");
+  rmSync(candidateTempRoot, { recursive: true, force: true });
+});
+
+test("V2 candidate persistence failure or mismatched receipt prevents WriterLease release", async () => {
+  const bytes = candidateSnapshot();
+  for (const failureKind of ["sink-failure", "receipt-mismatch"] as const) {
+    const output = new PassThrough();
+    const chunks: Buffer[] = [];
+    output.on("data", chunk => chunks.push(Buffer.from(chunk)));
+    const observed: { binding?: unknown; request?: unknown; releaseCount: number; releaseProof?: unknown; writerScopeVerifiedCount?: number } = { releaseCount: 0 };
+    const errors: Error[] = [];
+    const value = createCompanionStdioSession({
+      createSourceMutationRuntime: async () => ({ ingress: successfulDirectiveRuntime(observed, { candidateSnapshot: bytes }).ingress }),
+      authority,
+      initialWriterLease: { ...lease, ownerId: ownerBinding.deviceId },
+      output,
+      localCapabilities: v2LocalCapabilities(),
+      trustedDirectiveV2OwnerContext: async () => ({
+        ...trustedDirectiveV2OwnerContext(),
+        onCandidateBytesSnapshot: async snapshot => {
+          if (failureKind === "sink-failure") throw new Error("local sink unavailable");
+          return {
+            schemaVersion: 1,
+            candidateContentDigest: "f".repeat(64),
+            contentAddressedReference: `candidate-content-v1:${"f".repeat(64)}`,
+            storageClass: "LOCAL_PERSISTED" as const,
+          };
+        },
+      }),
+      now: () => Date.parse("2099-01-01T00:01:00.000Z"),
+      onProtocolError: error => errors.push(error),
+    });
+
+    await value.handleLine(JSON.stringify(v2PeerCapabilities()));
+    await value.handleLine(JSON.stringify(directiveV2));
+
+    assert.equal(observed.releaseCount, 0, `${failureKind} must stop before host.recordTerminalAfterTurn`);
+    assert.equal(observed.writerScopeVerifiedCount ?? 0, 0, `${failureKind} must stop before the verified-release callback`);
+    const event = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    assert.equal(event.messageType, "execution.event");
+    assert.equal(event.eventType, "FAILED");
+    assert.equal(event.status, "FAILED");
+  }
 });
 
 test("Desktop-owned Companion process executes V2 through a source-only runtime factory", async () => {

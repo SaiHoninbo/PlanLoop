@@ -28,6 +28,14 @@ export interface ReplacementAdmissionRequest {
 export interface TerminalReleaseEvidence {
   readonly canonicalHead: string;
   readonly changedPaths: readonly string[];
+  readonly workspaceObservation: {
+    readonly branchRef: string | null;
+    readonly worktreeStatusDigest: string | null;
+    readonly worktreeState: "CLEAN" | "DIRTY";
+    readonly indexState: "EMPTY" | "CONTAMINATED" | "UNKNOWN";
+    readonly currentHead: string;
+    readonly workspaceIdentity: { readonly pathDigest: string; readonly device: string; readonly inode: string } | null;
+  };
 }
 
 export interface TerminalReleaseProof {
@@ -37,13 +45,15 @@ export interface TerminalReleaseProof {
   readonly testSummary?: string;
   readonly buildSummary?: string;
   readonly terminalEvidence?: TerminalReleaseEvidence;
+  /** Present only after the exact candidate bytes were accepted by the local sink. */
+  readonly candidateContentDigest?: string;
 }
 
 export interface CodexExecutionAdmission {
   admitTurnStart(request: TurnAdmissionRequest): Promise<void>;
   admitInterrupt(request: InterruptAdmissionRequest): Promise<void>;
   admitReplacement(request: ReplacementAdmissionRequest): Promise<void>;
-  releaseAfterTerminal?(binding: CodexExecutionBinding, proof: TerminalReleaseProof): Promise<void>;
+  recordTerminalAfterTurn?(binding: CodexExecutionBinding, proof: TerminalReleaseProof): Promise<void>;
 }
 
 /**

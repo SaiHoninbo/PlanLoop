@@ -30,6 +30,21 @@ struct DesktopBuildIdentity: Equatable, Sendable {
 
 @MainActor
 final class DesktopStore: ObservableObject {
+    private struct ValidatedExternalDurableCustodyComposition: Sendable {
+        let terminalContext: DesktopVerifiedTerminalExecutionContext
+        let acceptedAuthority: AcceptedCandidateEscrowAuthorityReadback
+        let facts: ValidatedUnsignedGoalGitCustodyObservationV1
+        let admission: CloudVerifiedExternalDurableEscrowAdmissionV1
+
+        var isValid: Bool {
+            terminalContext.isValid && admission.authorizes(
+                facts: facts.facts,
+                acceptedAuthority: acceptedAuthority,
+                terminalContext: terminalContext,
+            )
+        }
+    }
+
     struct PendingRepositorySelection: Identifiable, Equatable {
         let id: UUID
         let path: String
@@ -125,6 +140,7 @@ final class DesktopStore: ObservableObject {
     @Published private(set) var isExecutingTrustedDirective = false
     @Published private(set) var selectedTrustedExecutionPaths: Set<String> = []
     @Published private(set) var trustedExecutionIntentStatus = "等待有效且已確認的 execution admission。"
+    @Published private(set) var custodyObservationStatus = "等待 completed Job 的 terminal facts。"
     @Published var notice: String = ""
 
     let runtimeService: PlanLoopRuntimeService
@@ -137,7 +153,9 @@ final class DesktopStore: ObservableObject {
     let materialApprovalAdapter: any MaterialApprovalAuthoritativeAdapter
 
     private let configurationURL: URL
+    private let custodyReadbackURL: URL
     private let ownerCapabilitySocketPath: URL
+    private let managedCompanionWorkspaceRoot: ManagedCompanionWorkspaceRoot
     let onboardingReceiptStore: ChatGPTOnboardingReceiptStore
     private(set) var onboardingReceipt: ChatGPTOnboardingReceipt?
     private var readinessCancellables = Set<AnyCancellable>()
@@ -154,6 +172,20 @@ final class DesktopStore: ObservableObject {
     /// sent to the construction-only child or treated as an executed directive.
     private var trustedExecutionIntent: DesktopTrustedExecutionIntentReadback?
     private var executionAdmissionExpiryTask: Task<Void, Never>?
+    private var pendingGoalGitCustodyReadbacks: [DesktopPendingGoalGitCustodyReadback] = []
+    private var pmAcceptanceReadbackDecisions: [String: String] = [:]
+    /// Process-memory projection of the exact Cloud escrow authority readback.
+    /// It contains metadata only and is deliberately not persisted as proof of
+    /// external durability or custody completion.
+    private var acceptedCandidateEscrowAuthorityReadbacks: [String: AcceptedCandidateEscrowAuthorityReadback] = [:]
+    /// Process-memory only. Unsigned custody facts are recomputed from the
+    /// bounded retained context and exact readbacks; they are never persisted.
+    private var validatedUnsignedGoalGitCustodyFacts: [String: ValidatedUnsignedGoalGitCustodyObservationV1] = [:]
+    /// Process-memory only exact join of the authenticated 0032 admission,
+    /// 0031 accepted candidate authority, unsigned facts and retained terminal
+    /// context. No signing or submission consumes this projection yet.
+    private var validatedExternalDurableCustodyCompositions: [String: ValidatedExternalDurableCustodyComposition] = [:]
+    private var isRefreshingCustodyPmAcceptance = false
     private(set) var writerLeaseCustodyReadback: DesktopWriterLeaseCustodyReadback?
     private var ownerCapabilitySocketAdapter: OwnerCapabilitySocketAdapter?
 
@@ -169,6 +201,7 @@ final class DesktopStore: ObservableObject {
         configurationURL: URL? = nil,
         onboardingReceiptStore: ChatGPTOnboardingReceiptStore? = nil,
         ownerCapabilitySocketPath: URL? = nil,
+        managedCompanionWorkspaceRoot: ManagedCompanionWorkspaceRoot? = nil,
     ) {
         self.runtimeService = runtimeService ?? PlanLoopRuntimeService()
         self.tunnelService = tunnelService ?? CloudflareTunnelService()
@@ -180,14 +213,21 @@ final class DesktopStore: ObservableObject {
         self.mcpCompatibilityService = mcpCompatibilityService ?? MCPCompatibilityService()
         self.chatGPTReadbackIngress = chatGPTReadbackIngress ?? ChatGPTReadbackIngress()
         self.materialApprovalAdapter = materialApprovalAdapter ?? UnavailableMaterialApprovalAuthoritativeAdapter()
+        self.managedCompanionWorkspaceRoot = managedCompanionWorkspaceRoot ?? ManagedCompanionWorkspaceRoot()
         let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("PlanLoop Desktop", isDirectory: true)
         let resolvedConfigurationURL = configurationURL ?? directory.appendingPathComponent("configuration.json")
         self.configurationURL = resolvedConfigurationURL
+        self.custodyReadbackURL = resolvedConfigurationURL.deletingLastPathComponent()
+            .appendingPathComponent("pending-goal-git-custody-readbacks-v1.json")
         self.ownerCapabilitySocketPath = ownerCapabilitySocketPath ?? OwnerCapabilitySocketAdapter.defaultSocketPath()
         self.onboardingReceiptStore = onboardingReceiptStore ?? ChatGPTOnboardingReceiptStore()
         self.configuration = Self.loadConfiguration(from: resolvedConfigurationURL)
         self.selectedRootID = configuration.roots.first?.id
+        self.pendingGoalGitCustodyReadbacks = Self.loadPendingGoalGitCustodyReadbacks(from: custodyReadbackURL)
+        if !pendingGoalGitCustodyReadbacks.isEmpty {
+            self.custodyObservationStatus = "已恢復受限 terminal context；等待同一 Workspace 的 PM acceptance 唯讀回讀。"
+        }
         self.onboardingReceipt = self.onboardingReceiptStore.load()
         self.chatGPTReadbackIngress.onObservation = { [weak self] observation in
             self?.consumeChatGPTReadback(observation)
@@ -1378,10 +1418,11 @@ final class DesktopStore: ObservableObject {
                 }
             }
             let before = try currentFreshExecutionAdmissionObservation()
-            let readback = try await identityLifecycleService.admitCurrentExecution(
+            let admissionReceipt = try await identityLifecycleService.admitCurrentExecution(
                 for: ownerBinding,
                 localObservation: before,
             )
+            let readback = admissionReceipt.cloudReadback
             let after = try currentFreshExecutionAdmissionObservation()
             guard activeCompanionOwnerBinding == ownerBinding,
                   runtimeService.isCompanionRunning,
@@ -1399,6 +1440,8 @@ final class DesktopStore: ObservableObject {
                   let binding = DesktopExecutionAdmissionBinding(
                     ownerBinding: ownerBinding,
                     readback: readback,
+                    repositoryObservation: admissionReceipt.repositoryObservation,
+                    intentId: claimedJob?.intentId,
                 ) else {
                 executionAdmissionStatus = "准入結果回來時 Repo、Owner binding 或 Companion 已改變；權限沒有送入子程序。"
                 return false
@@ -1423,8 +1466,371 @@ final class DesktopStore: ObservableObject {
         }
     }
 
+    func makeVerifiedTerminalExecutionContext(
+        ownerBinding: DesktopCompanionOwnerBinding,
+        admission: DesktopExecutionAdmissionBinding,
+        terminalProof: DesktopExecutionOwnerProtocolV2.TerminalProof,
+        now: Date = Date(),
+    ) -> DesktopVerifiedTerminalExecutionContext? {
+        guard let authority = identityLifecycleService.currentAuthority,
+              authority.organizationId == ownerBinding.organizationId,
+              authority.workspaceId == ownerBinding.workspaceId,
+              authority.sessionId == ownerBinding.sessionId,
+              authority.deviceId == ownerBinding.deviceId,
+              authority.repositoryId == ownerBinding.repositoryId,
+              authority.goalId == ownerBinding.goalId,
+              authority.goalVersionId == ownerBinding.goalVersionId,
+              authority.goalRepoBindingId == ownerBinding.goalRepoBindingId,
+              authority.authorityRevision == ownerBinding.authorityRevision else { return nil }
+        guard admission.matches(ownerBinding: ownerBinding),
+              let jobId = admission.engineeringExecutionJobId,
+              let intentId = admission.intentId,
+              terminalProof.status.uppercased() == "COMPLETED",
+              terminalProof.canonicalHead.caseInsensitiveCompare(admission.writerLease.expectedHead) == .orderedSame else {
+            return nil
+        }
+        let formatter = ISO8601DateFormatter()
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let context = DesktopVerifiedTerminalExecutionContext(
+            organizationId: ownerBinding.organizationId.lowercased(),
+            workspaceId: ownerBinding.workspaceId.lowercased(),
+            sessionId: ownerBinding.sessionId.lowercased(),
+            membershipId: authority.membershipId.lowercased(),
+            deviceId: ownerBinding.deviceId.lowercased(),
+            intentId: intentId,
+            repositoryId: ownerBinding.repositoryId.lowercased(),
+            goalId: ownerBinding.goalId.lowercased(),
+            goalVersionId: ownerBinding.goalVersionId.lowercased(),
+            repositoryBindingId: ownerBinding.goalRepoBindingId.lowercased(),
+            authorityRevision: ownerBinding.authorityRevision,
+            engineeringExecutionJobId: jobId.lowercased(),
+            executionRunId: admission.writerLease.executionRunId.lowercased(),
+            writerLeaseId: admission.writerLease.leaseId,
+            writerEpoch: admission.writerLease.epoch,
+            writerFencingToken: admission.writerLease.fencingToken,
+            expectedHead: admission.writerLease.expectedHead.lowercased(),
+            terminalProofDigest: terminalProof.terminalProofDigest.lowercased(),
+            terminalStatus: "COMPLETED",
+            canonicalHead: terminalProof.canonicalHead.lowercased(),
+            changedPathsDigest: terminalProof.changedPathsDigest.lowercased(),
+            candidateContentDigest: terminalProof.candidateContentDigest?.lowercased(),
+            repositoryObservation: admission.repositoryObservation,
+            workspaceObservation: terminalProof.workspaceObservation,
+            retainedAt: formatter.string(from: now),
+        )
+        return context.isValid ? context : nil
+    }
+
+    func retainVerifiedTerminalExecutionContext(_ context: DesktopVerifiedTerminalExecutionContext) {
+        guard context.isValid else { return }
+        let now = Date()
+        pendingGoalGitCustodyReadbacks.removeAll { record in
+            guard let retainedAt = Self.parseExecutionAdmissionExpiry(record.terminalContext.retainedAt) else { return true }
+            return now.timeIntervalSince(retainedAt) > 30 * 24 * 60 * 60
+        }
+        let retainedKeys = Set(pendingGoalGitCustodyReadbacks.map { $0.terminalContext.key })
+        pmAcceptanceReadbackDecisions = pmAcceptanceReadbackDecisions.filter { retainedKeys.contains($0.key) }
+        acceptedCandidateEscrowAuthorityReadbacks = acceptedCandidateEscrowAuthorityReadbacks.filter { retainedKeys.contains($0.key) }
+        validatedUnsignedGoalGitCustodyFacts = validatedUnsignedGoalGitCustodyFacts.filter { retainedKeys.contains($0.key) }
+        validatedExternalDurableCustodyCompositions = validatedExternalDurableCustodyCompositions.filter { retainedKeys.contains($0.key) }
+        if let existing = pendingGoalGitCustodyReadbacks.first(where: { $0.terminalContext.key == context.key }) {
+            guard existing.terminalContext == context else {
+                custodyObservationStatus = "同一 job/run 的 terminal facts 發生衝突；保留原記錄並 fail closed。"
+                return
+            }
+        } else {
+            guard pendingGoalGitCustodyReadbacks.count < 32 else {
+                custodyObservationStatus = "本機 custody readback queue 已達上限；未丟棄或覆寫既有 terminal facts。"
+                return
+            }
+            pendingGoalGitCustodyReadbacks.append(DesktopPendingGoalGitCustodyReadback(terminalContext: context))
+        }
+        guard persistPendingGoalGitCustodyReadbacks() else {
+            custodyObservationStatus = "本機 terminal context 未能持久保存；保留目前記憶體資料，未啟動後續 custody readback。"
+            return
+        }
+        custodyObservationStatus = "已保留 completed Job 的受限 terminal facts；等待精確 PM acceptance 唯讀回讀。"
+    }
+
+    private func schedulePendingGoalGitCustodyPmReadback() {
+        Task { @MainActor [weak self] in
+            await self?.refreshPendingGoalGitCustodyPmReadbacks()
+        }
+    }
+
+    func refreshPendingGoalGitCustodyPmReadbacks() async {
+        guard !isRefreshingCustodyPmAcceptance,
+              let authority = identityLifecycleService.currentAuthority else { return }
+        isRefreshingCustodyPmAcceptance = true
+        defer { isRefreshingCustodyPmAcceptance = false }
+
+        let pending = pendingGoalGitCustodyReadbacks
+            .filter { record in
+                let context = record.terminalContext
+                return pmAcceptanceReadbackDecisions[context.key] == nil
+                    && context.organizationId == authority.organizationId
+                    && context.workspaceId == authority.workspaceId
+                    && context.sessionId == authority.sessionId
+                    && context.membershipId == authority.membershipId
+                    && context.deviceId == authority.deviceId
+                    && context.repositoryId == authority.repositoryId
+                    && context.goalId == authority.goalId
+                    && context.goalVersionId == authority.goalVersionId
+                    && context.repositoryBindingId == authority.goalRepoBindingId
+                    && context.authorityRevision == authority.authorityRevision
+            }
+            .prefix(4)
+            .map(\.terminalContext)
+        for context in pending {
+            guard pendingGoalGitCustodyReadbacks.contains(where: {
+                $0.terminalContext.key == context.key && $0.terminalContext == context
+            }) else { continue }
+            do {
+                let readback = try await identityLifecycleService.fetchEngineeringExecutionPmAcceptance(for: context)
+                guard let readback else { continue }
+                guard pendingGoalGitCustodyReadbacks.contains(where: {
+                    $0.terminalContext.key == context.key && $0.terminalContext == context
+                }) else {
+                    continue
+                }
+                guard ["ACCEPTED", "ACCEPTED_WITH_DECLARED_LIMITS"].contains(readback.decision) else {
+                    pmAcceptanceReadbackDecisions[context.key] = readback.decision
+                    custodyObservationStatus = "精確 PM acceptance 回讀為 NOT_ACCEPTED；未建立 custody observation。"
+                    continue
+                }
+
+                // V1 acceptance remains readable for compatibility, but only
+                // a candidate-bound V2 decision may enter accepted escrow.
+                guard readback.reviewedCandidate.escrowDigest == nil,
+                      let candidateDigest = readback.reviewedCandidate.candidateContentDigest,
+                      let candidateBytesRoot = managedCompanionWorkspaceRoot.candidateBytesURL else {
+                    pmAcceptanceReadbackDecisions[context.key] = readback.decision
+                    custodyObservationStatus = "舊版 PM acceptance 已讀回；缺少 V2 candidate identity，未建立 accepted escrow。"
+                    continue
+                }
+                let localCandidate = try await Task.detached(priority: .utility) {
+                    try AcceptedCandidateEscrowLocalReadbackV1.read(
+                        rootURL: candidateBytesRoot,
+                        terminalContext: context,
+                        expectedCandidateContentDigest: candidateDigest,
+                        expectedChangedPathsDigest: readback.reviewedCandidate.changedPathsDigest,
+                    )
+                }.value
+                guard localCandidate.acceptedDiffSha256.caseInsensitiveCompare(readback.reviewedCandidate.diffSha256) == .orderedSame,
+                      localCandidate.changedPathsDigest.caseInsensitiveCompare(context.changedPathsDigest) == .orderedSame else {
+                    throw AcceptedCandidateEscrowLocalReadbackError.identityMismatch
+                }
+                let escrowReadback = try await identityLifecycleService.composeAcceptedCandidateEscrowAuthority(
+                    for: context,
+                    localCandidate: localCandidate,
+                )
+                guard pendingGoalGitCustodyReadbacks.contains(where: {
+                    $0.terminalContext.key == context.key && $0.terminalContext == context
+                }) else {
+                    continue
+                }
+                let validatedUnsignedFacts = try GoalGitCustodyObservationV1FactsProducer.produce(
+                    terminalContext: context,
+                    pmAcceptance: readback,
+                    localCandidate: localCandidate,
+                    acceptedAuthority: escrowReadback,
+                )
+                acceptedCandidateEscrowAuthorityReadbacks[context.key] = escrowReadback
+                validatedUnsignedGoalGitCustodyFacts[context.key] = validatedUnsignedFacts
+                pmAcceptanceReadbackDecisions[context.key] = readback.decision
+                custodyObservationStatus = "PM V2、E1 candidate bytes 與 Cloud accepted escrow authority 已精確對齊；VALIDATED_UNSIGNED_CUSTODY_FACTS 已在本機記憶體建立。等待獨立 0032 external durable admission readback；未簽署或提交 custody。"
+            } catch {
+                // Leave this exact job/run pending for the next confirmed
+                // Desktop heartbeat; error text, candidate bytes and credentials
+                // are not saved in Desktop context or status.
+                custodyObservationStatus = "PM acceptance／本機 candidate bytes／Cloud escrow readback 目前不可完整驗證；保留同一 job/run context 待下次重試。"
+            }
+        }
+
+        // PM and accepted-candidate state remain useful while the provider
+        // lane is unavailable. Retry only the exact 0032 GET for those retained
+        // unsigned facts; never infer durability from the 0031 authority.
+        var pendingExternalAdmission: [DesktopVerifiedTerminalExecutionContext] = []
+        for record in pendingGoalGitCustodyReadbacks {
+            let context = record.terminalContext
+            let decision = pmAcceptanceReadbackDecisions[context.key]
+            guard pendingExternalAdmission.count < 4,
+                  decision.map({ ["ACCEPTED", "ACCEPTED_WITH_DECLARED_LIMITS"].contains($0) }) == true,
+                  acceptedCandidateEscrowAuthorityReadbacks[context.key] != nil,
+                  validatedUnsignedGoalGitCustodyFacts[context.key] != nil,
+                  validatedExternalDurableCustodyCompositions[context.key] == nil,
+                  context.organizationId == authority.organizationId,
+                  context.workspaceId == authority.workspaceId,
+                  context.sessionId == authority.sessionId,
+                  context.membershipId == authority.membershipId,
+                  context.deviceId == authority.deviceId,
+                  context.repositoryId == authority.repositoryId,
+                  context.goalId == authority.goalId,
+                  context.goalVersionId == authority.goalVersionId,
+                  context.repositoryBindingId == authority.goalRepoBindingId,
+                  context.authorityRevision == authority.authorityRevision else { continue }
+            pendingExternalAdmission.append(context)
+        }
+        for context in pendingExternalAdmission {
+            guard pendingGoalGitCustodyReadbacks.contains(where: {
+                $0.terminalContext.key == context.key && $0.terminalContext == context
+            }),
+                  let acceptedAuthority = acceptedCandidateEscrowAuthorityReadbacks[context.key],
+                  let unsignedFacts = validatedUnsignedGoalGitCustodyFacts[context.key] else { continue }
+            do {
+                guard let admission = try await identityLifecycleService.fetchExternalDurableEscrowAdmission(
+                    for: context,
+                    acceptedAuthority: acceptedAuthority,
+                ) else {
+                    custodyObservationStatus = "此 exact job/run 尚無 Cloud 0032 external durable admission；unsigned custody facts 保持 UNKNOWN，未簽署或提交。"
+                    continue
+                }
+                let durableFacts = try GoalGitCustodyObservationV1FactsProducer.addingExternalDurableAdmission(
+                    admission,
+                    to: unsignedFacts,
+                    acceptedAuthority: acceptedAuthority,
+                    terminalContext: context,
+                )
+                guard identityLifecycleService.currentAuthority == authority,
+                      pendingGoalGitCustodyReadbacks.contains(where: {
+                          $0.terminalContext.key == context.key && $0.terminalContext == context
+                      }) else { continue }
+                let composition = ValidatedExternalDurableCustodyComposition(
+                    terminalContext: context,
+                    acceptedAuthority: acceptedAuthority,
+                    facts: durableFacts,
+                    admission: admission,
+                )
+                guard composition.isValid else {
+                    throw GoalGitCustodyObservationV1FactsProducerError.escrowAuthorityMismatch
+                }
+                validatedUnsignedGoalGitCustodyFacts[context.key] = durableFacts
+                validatedExternalDurableCustodyCompositions[context.key] = composition
+                custodyObservationStatus = "Cloud 0032 admission 已與精確 terminal context、0031 accepted authority 與 unsigned custody facts 對齊；仍未簽署或提交 custody。"
+            } catch {
+                custodyObservationStatus = "Cloud 0032 admission 目前不可完整驗證；保留同一 job/run 與 unsigned facts 待下次重試，未簽署或提交 custody。"
+            }
+        }
+
+        // The exact device-signed body must reach the private local queue before
+        // the first POST. If transport outcome is ambiguous, the next heartbeat
+        // submits this same requestId/nonce/signature/body rather than signing a
+        // second request. Receipt persistence is the only local advancement.
+        let pendingSubmissions = pendingGoalGitCustodyReadbacks.compactMap { record -> DesktopVerifiedTerminalExecutionContext? in
+            let context = record.terminalContext
+            guard record.custodyObservationReceipt == nil,
+                  validatedExternalDurableCustodyCompositions[context.key]?.isValid == true,
+                  context.organizationId == authority.organizationId,
+                  context.workspaceId == authority.workspaceId,
+                  context.sessionId == authority.sessionId,
+                  context.membershipId == authority.membershipId,
+                  context.deviceId == authority.deviceId,
+                  context.repositoryId == authority.repositoryId,
+                  context.goalId == authority.goalId,
+                  context.goalVersionId == authority.goalVersionId,
+                  context.repositoryBindingId == authority.goalRepoBindingId,
+                  context.authorityRevision == authority.authorityRevision else { return nil }
+            return context
+        }.prefix(4)
+
+        for context in pendingSubmissions {
+            guard identityLifecycleService.currentAuthority == authority,
+                  let composition = validatedExternalDurableCustodyCompositions[context.key],
+                  composition.isValid,
+                  let currentIndex = pendingGoalGitCustodyReadbacks.firstIndex(where: {
+                      $0.terminalContext.key == context.key && $0.terminalContext == context
+                  }),
+                  pendingGoalGitCustodyReadbacks[currentIndex].custodyObservationReceipt == nil else { continue }
+
+            let prepared: PreparedGoalGitCustodyObservationRequest
+            if let retained = pendingGoalGitCustodyReadbacks[currentIndex].preparedCustodyObservationRequest {
+                guard retained.matches(
+                    facts: composition.facts.facts,
+                    acceptedAuthority: composition.acceptedAuthority,
+                    externalDurableAdmission: composition.admission,
+                    terminalContext: context,
+                ) else {
+                    custodyObservationStatus = "保存的 signed custody request 與目前 Cloud admission／terminal facts 不一致；停止重送並 fail closed。"
+                    continue
+                }
+                prepared = retained
+            } else {
+                do {
+                    let newRequest = try await identityLifecycleService.prepareGoalGitCustodyObservation(
+                        facts: composition.facts.facts,
+                        acceptedAuthority: composition.acceptedAuthority,
+                        externalDurableAdmission: composition.admission,
+                        terminalContext: context,
+                    )
+                    guard identityLifecycleService.currentAuthority == authority,
+                          validatedExternalDurableCustodyCompositions[context.key]?.isValid == true,
+                          pendingGoalGitCustodyReadbacks.indices.contains(currentIndex),
+                          pendingGoalGitCustodyReadbacks[currentIndex].terminalContext == context,
+                          pendingGoalGitCustodyReadbacks[currentIndex].custodyObservationReceipt == nil else { continue }
+                    pendingGoalGitCustodyReadbacks[currentIndex].preparedCustodyObservationRequest = newRequest
+                    guard persistPendingGoalGitCustodyReadbacks() else {
+                        pendingGoalGitCustodyReadbacks[currentIndex].preparedCustodyObservationRequest = nil
+                        custodyObservationStatus = "Exact signed custody request 無法安全持久保存；沒有送出 POST。"
+                        continue
+                    }
+                    prepared = newRequest
+                } catch {
+                    custodyObservationStatus = "Cloud 0032 composition 無法通過裝置簽署前驗證；沒有提交 custody。"
+                    continue
+                }
+            }
+
+            do {
+                let receipt = try await identityLifecycleService.submitGoalGitCustodyObservation(
+                    prepared,
+                    facts: composition.facts.facts,
+                    acceptedAuthority: composition.acceptedAuthority,
+                    externalDurableAdmission: composition.admission,
+                    terminalContext: context,
+                )
+                guard identityLifecycleService.currentAuthority == authority,
+                      validatedExternalDurableCustodyCompositions[context.key]?.isValid == true,
+                      let receiptIndex = pendingGoalGitCustodyReadbacks.firstIndex(where: {
+                          $0.terminalContext.key == context.key && $0.terminalContext == context
+                      }),
+                      pendingGoalGitCustodyReadbacks[receiptIndex].preparedCustodyObservationRequest == prepared,
+                      pendingGoalGitCustodyReadbacks[receiptIndex].custodyObservationReceipt == nil else { continue }
+                pendingGoalGitCustodyReadbacks[receiptIndex].custodyObservationReceipt = receipt
+                guard persistPendingGoalGitCustodyReadbacks() else {
+                    pendingGoalGitCustodyReadbacks[receiptIndex].custodyObservationReceipt = nil
+                    custodyObservationStatus = "Cloud receipt 已回讀，但本機 receipt 無法持久保存；保留原 exact request 供冪等重試，未推進 closeout。"
+                    continue
+                }
+                custodyObservationStatus = "Cloud custody receipt 已驗證並持久保存；尚未推進 Goal closeout 或宣稱 source custody closed。"
+            } catch {
+                custodyObservationStatus = "custody POST 結果未能確認；保留同一 requestId／nonce／signature／body，下次只重送此 exact request。"
+            }
+        }
+    }
+
+    @discardableResult
+    private func persistPendingGoalGitCustodyReadbacks() -> Bool {
+        do {
+            let directory = custodyReadbackURL.deletingLastPathComponent()
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let data = try JSONEncoder().encode(pendingGoalGitCustodyReadbacks)
+            guard data.count <= 1_000_000 else {
+                custodyObservationStatus = "本機 custody readback 記錄超過大小上限；保留記憶體內容，未覆寫磁碟記錄。"
+                return false
+            }
+            try data.write(to: custodyReadbackURL, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: custodyReadbackURL.path)
+            return true
+        } catch {
+            custodyObservationStatus = "本機 custody context 無法持久保存；本次未以此結果推進 custody。"
+            return false
+        }
+    }
+
     private func scheduleAutomaticExecutionJobPoll() {
         Task { @MainActor [weak self] in
+            await self?.refreshPendingGoalGitCustodyPmReadbacks()
             await self?.pollAutomaticExecutionJob()
         }
     }
@@ -1880,8 +2286,45 @@ final class DesktopStore: ObservableObject {
                 "custody": Self.custodyWireObject(custody),
             ])
 
+        case "execution.authority.terminal":
+            guard let terminalProof = request.terminalProof,
+                  trustedExecutionIntent?.directiveIntent.planVersionId == request.identity.planVersionId else {
+                throw DesktopExecutionOwnerCallbackError("BINDING_MISMATCH")
+            }
+            let observation = try currentFreshExecutionAdmissionObservation()
+            let recorded = try await identityLifecycleService.recordVerifiedTerminalResultWhileLeaseActive(
+                for: owner,
+                admission: admission,
+                localObservation: observation,
+                terminalProof: terminalProof,
+            )
+            guard activeCompanionOwnerBinding == owner,
+                  acceptedExecutionAdmission == admission,
+                  recorded.resolutionStatus == .active,
+                  recorded.writerAuthority == .active,
+                  let lease = recorded.lease else {
+                throw DesktopExecutionOwnerCallbackError("TERMINAL_REJECTED")
+            }
+            writerLeaseCustodyReadback = recorded
+            if let terminalContext = makeVerifiedTerminalExecutionContext(
+                ownerBinding: owner,
+                admission: admission,
+                terminalProof: terminalProof,
+            ) {
+                retainVerifiedTerminalExecutionContext(terminalContext)
+                schedulePendingGoalGitCustodyPmReadback()
+            }
+            return try Self.callbackPayloadData([
+                "terminalRecorded": true,
+                "released": false,
+                "leaseId": lease.leaseId,
+                "epoch": lease.epoch,
+                "fencingToken": lease.fencingToken,
+            ])
+
         case "execution.authority.release":
             guard let terminalProof = request.terminalProof,
+                  let integrationRevision = terminalProof.integrationCustodyRevision,
                   trustedExecutionIntent?.directiveIntent.planVersionId == request.identity.planVersionId else {
                 throw DesktopExecutionOwnerCallbackError("BINDING_MISMATCH")
             }
@@ -1891,6 +2334,7 @@ final class DesktopStore: ObservableObject {
                 admission: admission,
                 localObservation: observation,
                 terminalProof: terminalProof,
+                integrationCustodyRevision: integrationRevision,
             )
             guard activeCompanionOwnerBinding == owner,
                   acceptedExecutionAdmission == admission,
@@ -2069,6 +2513,7 @@ final class DesktopStore: ObservableObject {
             updatedConfiguration.activeSessionId = authority.sessionId
             configuration = updatedConfiguration
             authorityBrokerService.start(configuration: configuration)
+            schedulePendingGoalGitCustodyPmReadback()
             guard let managedRuntime = authority.managedRuntime else {
                 managedEndpointIdentity = nil
                 notice = "Cloud authority 缺少 managed MCP binding，已 fail closed"
@@ -2221,6 +2666,27 @@ final class DesktopStore: ObservableObject {
         } catch {
             // Keep the migrated value in memory even if a local persistence
             // failure occurs; the next normal configuration save retries it.
+        }
+    }
+
+    static func loadPendingGoalGitCustodyReadbacks(
+        from url: URL,
+        now: Date = Date(),
+    ) -> [DesktopPendingGoalGitCustodyReadback] {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let size = attributes[.size] as? NSNumber,
+              size.intValue > 0, size.intValue <= 1_000_000,
+              let data = try? Data(contentsOf: url),
+              let decoded = try? JSONDecoder().decode([DesktopPendingGoalGitCustodyReadback].self, from: data),
+              decoded.count <= 32 else { return [] }
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let cutoff = now.addingTimeInterval(-30 * 24 * 60 * 60)
+        return decoded.filter { record in
+            guard record.terminalContext.isValid,
+                  let retainedAt = formatter.date(from: record.terminalContext.retainedAt),
+                  retainedAt >= cutoff else { return false }
+            return true
         }
     }
 }

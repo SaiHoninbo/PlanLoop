@@ -284,6 +284,8 @@ export interface ExecutionAdmissionBinding {
   repositoryBindingId: string;
   authorityRevision: number;
   scopeApprovalId: string;
+  /** Cloud-claimed EngineeringExecutionJob identity, when this admission is job-backed. */
+  engineeringExecutionJobId?: string;
   writerLease: WriterLease;
 }
 
@@ -652,7 +654,7 @@ export function parseWriterLease(input: unknown): WriterLease {
 const EXECUTION_ADMISSION_BINDING_KEYS = new Set([
   "contractVersion", "messageType", "requestId", "ownerBindingId", "organizationId", "workspaceId",
   "sessionId", "deviceId", "repositoryId", "goalId", "goalVersionId", "repositoryBindingId",
-  "authorityRevision", "scopeApprovalId", "writerLease",
+  "authorityRevision", "scopeApprovalId", "engineeringExecutionJobId", "writerLease",
 ]);
 
 /** Strictly parses the separate execution authority handoff from Desktop. */
@@ -678,6 +680,9 @@ export function parseExecutionAdmissionBinding(input: unknown, now = Date.now())
     repositoryBindingId: requiredIdentifier(input.repositoryBindingId, "repositoryBindingId"),
     authorityRevision: requiredRevision(input.authorityRevision, "authorityRevision"),
     scopeApprovalId: requiredIdentifier(input.scopeApprovalId, "scopeApprovalId"),
+    ...(input.engineeringExecutionJobId === undefined
+      ? {}
+      : { engineeringExecutionJobId: requiredIdentifier(input.engineeringExecutionJobId, "engineeringExecutionJobId") }),
     writerLease,
   };
   if (writerLease.ownerId !== binding.deviceId

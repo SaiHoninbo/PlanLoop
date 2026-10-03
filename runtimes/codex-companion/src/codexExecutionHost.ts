@@ -43,7 +43,17 @@ export interface TurnTerminalProof {
   terminalEvidence?: {
     canonicalHead: string;
     changedPaths: readonly string[];
+    workspaceObservation: {
+      branchRef: string | null;
+      worktreeStatusDigest: string | null;
+      worktreeState: "CLEAN" | "DIRTY";
+      indexState: "EMPTY" | "CONTAMINATED" | "UNKNOWN";
+      currentHead: string;
+      workspaceIdentity: { pathDigest: string; device: string; inode: string } | null;
+    };
   };
+  /** Binds a locally persisted candidate snapshot to the terminal release. */
+  candidateContentDigest?: string;
 }
 
 interface CommandSummaryCounts {
@@ -216,17 +226,17 @@ export class CodexExecutionHost {
     ]);
   }
 
-  async releaseAfterTerminal(proof?: TurnTerminalProof): Promise<void> {
-    if (this.state !== "TERMINAL" || !this.terminalBinding) throw new Error("WRITER_RELEASE_BLOCKED: terminal proof is not established.");
+  async recordTerminalAfterTurn(proof?: TurnTerminalProof): Promise<void> {
+    if (this.state !== "TERMINAL" || !this.terminalBinding) throw new Error("WRITER_TERMINAL_RECORD_BLOCKED: terminal proof is not established.");
     const terminalProof = proof;
     if (!terminalProof || terminalProof.threadId !== this.terminalBinding.threadId || terminalProof.turnId !== this.terminalBinding.activeTurnId || !["completed", "interrupted", "failed", "cancelled"].includes(terminalProof.status)) {
-      throw new Error("WRITER_RELEASE_BLOCKED: terminal proof does not exactly match the bound terminal turn.");
+      throw new Error("WRITER_TERMINAL_RECORD_BLOCKED: terminal proof does not exactly match the bound terminal turn.");
     }
-    if (!this.options.admission.releaseAfterTerminal) {
-      if (this.options.requireIsolatedWorkspace) throw new Error("WRITER_RELEASE_BLOCKED: authoritative release adapter is unavailable.");
+    if (!this.options.admission.recordTerminalAfterTurn) {
+      if (this.options.requireIsolatedWorkspace) throw new Error("WRITER_TERMINAL_RECORD_BLOCKED: authoritative terminal recording adapter is unavailable.");
       return;
     }
-    await this.options.admission.releaseAfterTerminal(this.terminalBinding, terminalProof);
+    await this.options.admission.recordTerminalAfterTurn(this.terminalBinding, terminalProof);
   }
 
   async close(): Promise<void> {

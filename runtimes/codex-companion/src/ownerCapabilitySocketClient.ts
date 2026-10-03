@@ -407,22 +407,49 @@ export class ExecutionOwnerV2SocketClient {
     return response.payload;
   }
 
-  async releaseAfterTerminal(proof: { readonly threadId: string; readonly turnId: string; readonly status: "completed" | "interrupted" | "failed" | "cancelled"; readonly canonicalHead: string; readonly changedPaths: readonly string[]; readonly testSummary?: string; readonly buildSummary?: string }): Promise<void> {
+  async recordTerminalAfterTurn(proof: { readonly threadId: string; readonly turnId: string; readonly status: "completed" | "interrupted" | "failed" | "cancelled"; readonly canonicalHead: string; readonly changedPaths: readonly string[]; readonly testSummary?: string; readonly buildSummary?: string; readonly candidateContentDigest?: string; readonly workspaceObservation?: { readonly branchRef: string | null; readonly worktreeStatusDigest: string | null; readonly worktreeState: "CLEAN" | "DIRTY"; readonly indexState: "EMPTY" | "CONTAMINATED" | "UNKNOWN"; readonly currentHead: string; readonly workspaceIdentity: { readonly pathDigest: string; readonly device: string; readonly inode: string } | null } }): Promise<void> {
     const planVersionId = this.requirePlanVersionId();
     const testSummary = proof.testSummary ?? null;
     const buildSummary = proof.buildSummary ?? null;
+    if (proof.candidateContentDigest !== undefined && !/^[a-f0-9]{64}$/u.test(proof.candidateContentDigest)) {
+      throw new OwnerCapabilitySocketClientError("BINDING_MISMATCH");
+    }
+    if (proof.workspaceObservation !== undefined) {
+      const observation = proof.workspaceObservation;
+      const workspaceIdentity = observation.workspaceIdentity;
+      if (observation.currentHead.toLowerCase() !== proof.canonicalHead.toLowerCase()
+        || (observation.branchRef !== null && !/^[A-Za-z0-9._/-]{1,255}$/u.test(observation.branchRef))
+        || (observation.worktreeStatusDigest !== null && !/^[a-f0-9]{64}$/u.test(observation.worktreeStatusDigest))
+        || !["CLEAN", "DIRTY"].includes(observation.worktreeState)
+        || !["EMPTY", "CONTAMINATED", "UNKNOWN"].includes(observation.indexState)
+        || (workspaceIdentity !== null && (!/^[a-f0-9]{64}$/u.test(workspaceIdentity.pathDigest)
+          || !/^\d{1,32}$/u.test(workspaceIdentity.device) || !/^\d{1,32}$/u.test(workspaceIdentity.inode)))) {
+        throw new OwnerCapabilitySocketClientError("BINDING_MISMATCH");
+      }
+    }
+    const terminalProofPayload = {
+      threadId: proof.threadId,
+      turnId: proof.turnId,
+      status: proof.status,
+      testSummary,
+      buildSummary,
+      ...(proof.candidateContentDigest !== undefined ? { candidateContentDigest: proof.candidateContentDigest } : {}),
+      ...(proof.workspaceObservation !== undefined ? { workspaceObservation: proof.workspaceObservation } : {}),
+    };
     const terminalProof = {
       threadId: proof.threadId,
       turnId: proof.turnId,
       status: proof.status,
       expectedLeaseDigest: computeWriterLeaseDigest(this.admission.writerLease),
-      terminalProofDigest: computePayloadDigest({ threadId: proof.threadId, turnId: proof.turnId, status: proof.status, testSummary, buildSummary }),
+      terminalProofDigest: computePayloadDigest(terminalProofPayload),
       canonicalHead: proof.canonicalHead,
       changedPathsDigest: computePayloadDigest({ changedPaths: [...proof.changedPaths].sort() }),
       testSummary,
       buildSummary,
+      ...(proof.candidateContentDigest !== undefined ? { candidateContentDigest: proof.candidateContentDigest } : {}),
+      ...(proof.workspaceObservation !== undefined ? { workspaceObservation: proof.workspaceObservation } : {}),
     };
-    const request = this.request("execution.authority.release", planVersionId, { terminalProof });
+    const request = this.request("execution.authority.terminal", planVersionId, { terminalProof });
     const response = await this.exchange(request);
     if (response.result !== "OK" || response.operation !== request.operation) throw new OwnerCapabilitySocketClientError("INVALID_RESPONSE");
   }

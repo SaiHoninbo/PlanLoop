@@ -370,8 +370,8 @@ describe("live authority local E2E runtime", () => {
     };
     const reader = new CloudEngineeringWorkStatusReader(acquire, baseQuery);
     const delegate = new (class extends FailClosedAdmission {
-      released = false;
-      async releaseAfterTerminal() { this.released = true; }
+      terminalRecorded = false;
+      async recordTerminalAfterTurn() { this.terminalRecorded = true; }
     })();
     const workspaceProvider = new GitIsolatedWorkspaceProvider(fixture.path, tmpdir());
     const live = createLiveManagedCodexExecutionIngress({
@@ -411,8 +411,8 @@ describe("live authority local E2E runtime", () => {
         expect(proof?.status).toBe("interrupted");
         expect(proof?.threadId).toBe(host.currentBinding.threadId);
         expect(proof?.turnId).toBe(turnId);
-        await host.releaseAfterTerminal(proof);
-        expect(delegate.released).toBe(true);
+        await host.recordTerminalAfterTurn(proof);
+        expect(delegate.terminalRecorded).toBe(true);
       });
       after = execFileSync("git", ["status", "--porcelain=v2", "--untracked-files=all"], { cwd: fixture.path, encoding: "utf8" });
       expect(after).toBe(before);

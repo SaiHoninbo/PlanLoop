@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { PrismaClient } from "@prisma/client";
-import { engineeringIntentDigest, parseEngineeringIntent } from "@planloop/shared-contracts";
+import { EXECUTION_COMPANION_BRIDGE_CONTRACT_VERSION, engineeringIntentDigest, parseEngineeringIntent } from "@planloop/shared-contracts";
+import type { WriterLeaseLedgerEvent } from "../src/writerLeaseRecoveryService.js";
 import {
   bindEngineeringExecutionJobToAdmission,
   claimPendingEngineeringExecutionJob,
@@ -535,7 +536,7 @@ describe("EngineeringExecutionJob persistence", () => {
       .rejects.toMatchObject({ code: "EXECUTION_JOB_RUN_REBIND_REJECTED" });
   });
 
-  it("persists terminal status only when the same released lease proof carries that status", async () => {
+  it("persists terminal status only when the exact active WriterLease terminal record carries that status", async () => {
     const startedAt = new Date("2026-09-30T00:00:00.000Z");
     const terminalAt = "2026-09-30T00:01:00.000Z";
     const testSummary = "Observed 1 test command completion(s): 1 exit 0, 0 non-zero or failed, 0 without an exit code.";
@@ -553,9 +554,46 @@ describe("EngineeringExecutionJob persistence", () => {
       startedAt,
       terminalResult: null,
     };
-    const event = {
-      action: "WRITER_LEASE_RELEASED",
-      lease: { leaseId: writerLeaseId, executionRunId },
+    const lease = {
+      contractVersion: EXECUTION_COMPANION_BRIDGE_CONTRACT_VERSION,
+      messageType: "writer.lease" as const,
+      leaseId: writerLeaseId,
+      ownerId: deviceId,
+      repositoryBindingId,
+      executionRunId,
+      scopeDigest: "e".repeat(64),
+      expectedHead: head,
+      allowedRelativePaths: requestedPaths,
+      issuedAt: "2026-09-30T00:00:00.000Z",
+      expiresAt: "2026-09-30T00:10:00.000Z",
+      renewBy: "2026-09-30T00:05:00.000Z",
+      epoch: 1,
+      fencingToken: 1,
+    };
+    const issuedEvent: WriterLeaseLedgerEvent = {
+      action: "WRITER_LEASE_ISSUED",
+      organizationId,
+      workspaceId,
+      repositoryBindingId,
+      lease,
+      occurredAt: lease.issuedAt,
+      actorUserId: null,
+      currentEpoch: lease.epoch,
+      currentFencingToken: lease.fencingToken,
+      recovery: null,
+      terminal: null,
+    };
+    const event: WriterLeaseLedgerEvent = {
+      action: "WRITER_LEASE_TERMINAL_RECORDED",
+      organizationId,
+      workspaceId,
+      repositoryBindingId,
+      lease,
+      occurredAt: terminalAt,
+      actorUserId: null,
+      currentEpoch: lease.epoch,
+      currentFencingToken: lease.fencingToken,
+      recovery: null,
       terminal: {
         terminalProofDigest,
         canonicalHead: head,
@@ -578,7 +616,11 @@ describe("EngineeringExecutionJob persistence", () => {
       },
     };
     const prisma = { $transaction: async (work: (value: unknown) => Promise<unknown>) => work(tx) } as unknown as PrismaClient;
-    const writerLeaseCustody = { listEvents: async () => [event] };
+    const events: WriterLeaseLedgerEvent[] = [issuedEvent, event];
+    const writerLeaseCustody = {
+      listEvents: async () => events,
+      appendEvent: async () => undefined,
+    };
     const input = {
       prisma,
       writerLeaseCustody,
@@ -603,7 +645,10 @@ describe("EngineeringExecutionJob persistence", () => {
 
     await expect(persistEngineeringExecutionTerminalResult({
       ...input,
-      writerLeaseCustody: { listEvents: async () => [{ ...event, terminal: { ...event.terminal, executionStatus: "failed" } }] },
+      writerLeaseCustody: {
+        listEvents: async () => [issuedEvent, { ...event, terminal: { ...event.terminal!, executionStatus: "failed" } }],
+        appendEvent: async () => undefined,
+      },
     })).rejects.toMatchObject({ code: "EXECUTION_JOB_TERMINAL_PROOF_UNPROVEN" });
     await expect(persistEngineeringExecutionTerminalResult({
       ...input,

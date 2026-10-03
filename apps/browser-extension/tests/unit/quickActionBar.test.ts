@@ -253,7 +253,7 @@ describe("quick action composer insertion", () => {
     const execCommand = installNativeContenteditableEditor(dom, composer);
     const prompt = "這改動的效果是？";
 
-    expect(fillQuickActionComposerWithResult(dom.window.document, prompt, null, composer)).toEqual({ status: "FILLED" });
+    await expect(fillQuickActionComposerWithResult(dom.window.document, prompt, null, composer)).resolves.toEqual({ status: "FILLED" });
     expect(execCommand.mock.calls).toEqual([["insertText", false, prompt]]);
     await flushQuickActionCaretFrame(dom);
     expect(execCommand.mock.calls).toEqual([
@@ -283,7 +283,7 @@ describe("quick action composer insertion", () => {
       }),
     });
 
-    expect(fillQuickActionComposerWithResult(dom.window.document, prompt, null, composer)).toEqual({ status: "FILLED" });
+    await expect(fillQuickActionComposerWithResult(dom.window.document, prompt, null, composer)).resolves.toEqual({ status: "FILLED" });
     expect(composer.isConnected).toBe(false);
     expect(replacement).not.toBeNull();
     expect(execCommand.mock.calls).toEqual([["insertText", false, prompt]]);
@@ -308,7 +308,7 @@ describe("quick action composer insertion", () => {
     const execCommand = installNativeContenteditableEditor(dom, composer, { lineBreakAsSpaces: true });
     const prompt = "空白輸入框中的完整提示詞";
 
-    expect(fillQuickActionComposerWithResult(dom.window.document, prompt, null, composer)).toEqual({ status: "FILLED" });
+    await expect(fillQuickActionComposerWithResult(dom.window.document, prompt, null, composer)).resolves.toEqual({ status: "FILLED" });
     await flushQuickActionCaretFrame(dom);
     expect(execCommand.mock.calls).toEqual([
       ["insertText", false, prompt],
@@ -323,7 +323,7 @@ describe("quick action composer insertion", () => {
     dom.window.close();
   });
 
-  it("does not add a caret line break to a replacement composer in another form", async () => {
+  it("does not accept a replacement composer in another form or add a caret line break", async () => {
     const dom = createDom(`
       <main>
         <form id="original-form"><div id="prompt-textarea" contenteditable="true"></div></form>
@@ -341,7 +341,8 @@ describe("quick action composer insertion", () => {
       value: vi.fn(() => replaceContentEditableComposer(dom, composer, otherForm)),
     });
 
-    expect(fillQuickActionComposerWithResult(dom.window.document, prompt, null, composer)).toEqual({ status: "FILLED" });
+    await expect(fillQuickActionComposerWithResult(dom.window.document, prompt, null, composer))
+      .resolves.toEqual({ status: "BLOCKED", reason: "COMPOSER_REPLACED" });
     await flushQuickActionCaretFrame(dom);
     expect(execCommand.mock.calls).toEqual([["insertText", false, prompt]]);
     expect(otherForm.querySelector("#prompt-textarea")?.textContent).toBe(prompt);
@@ -360,7 +361,7 @@ describe("quick action composer insertion", () => {
       value: vi.fn(() => dom.window.history.pushState({}, "", "/c/B")),
     });
 
-    expect(fillQuickActionComposerWithResult(dom.window.document, prompt, null, composer)).toEqual({ status: "FILLED" });
+    await expect(fillQuickActionComposerWithResult(dom.window.document, prompt, null, composer)).resolves.toEqual({ status: "FILLED" });
     await flushQuickActionCaretFrame(dom);
     expect(execCommand.mock.calls).toEqual([["insertText", false, prompt]]);
     expect(composer.textContent).toBe(prompt);
@@ -378,7 +379,7 @@ describe("quick action composer insertion", () => {
     });
     const prompt = "空輸入框中的完整提示詞";
 
-    expect(fillQuickActionComposerWithResult(dom.window.document, prompt, null, composer)).toEqual({ status: "FILLED" });
+    await expect(fillQuickActionComposerWithResult(dom.window.document, prompt, null, composer)).resolves.toEqual({ status: "FILLED" });
     await flushQuickActionCaretFrame(dom);
     expect(execCommand.mock.calls).toEqual([
       ["insertText", false, prompt],
@@ -404,7 +405,7 @@ describe("quick action composer insertion", () => {
     const execCommand = installNativeContenteditableEditor(dom, composer);
     const prompt = "保持使用者目前焦點的提示詞";
 
-    expect(fillQuickActionComposerWithResult(dom.window.document, prompt, null, composer)).toEqual({ status: "FILLED" });
+    await expect(fillQuickActionComposerWithResult(dom.window.document, prompt, null, composer)).resolves.toEqual({ status: "FILLED" });
     otherComposer.focus();
     await flushQuickActionCaretFrame(dom);
 
@@ -413,14 +414,105 @@ describe("quick action composer insertion", () => {
     dom.window.close();
   });
 
-  it("does not add a second caret line break when the prompt already ends with one", () => {
+  it("recovers an empty-composer native rollback once and reports filled only after the host render keeps the prompt", async () => {
+    const dom = createDom(`<main><form id="composer-form"><div id="prompt-textarea" contenteditable="true"></div></form></main>`);
+    const form = dom.window.document.querySelector<HTMLElement>("#composer-form")!;
+    const composer = dom.window.document.querySelector<HTMLElement>("#prompt-textarea")!;
+    Object.defineProperty(composer, "isContentEditable", { value: true });
+    composer.focus();
+    const execCommand = installNativeContenteditableEditor(dom, composer);
+    const nativeImplementation = execCommand.getMockImplementation()!;
+    let currentComposer = composer;
+    const prompt = "經過宿主回繪後保留的提示詞";
+    execCommand.mockImplementation((command, showUi, value) => {
+      const result = nativeImplementation(command, showUi, value);
+      if (command === "insertText") {
+        dom.window.setTimeout(() => {
+          currentComposer = replaceContentEditableComposer(dom, currentComposer, form);
+          currentComposer.innerHTML = "<p data-empty-paragraph=\"true\"><br></p>";
+        }, 0);
+      }
+      return result;
+    });
+
+    await expect(fillQuickActionComposerWithResult(dom.window.document, prompt, null, composer))
+      .resolves.toEqual({ status: "FILLED" });
+    expect(currentComposer.textContent).toBe(prompt);
+    expect(execCommand.mock.calls).toEqual([["insertText", false, prompt]]);
+    await flushQuickActionCaretFrame(dom);
+    expect(currentComposer.innerHTML).toBe(`${prompt}<br>`);
+    dom.window.close();
+  });
+
+  it("notifies the host editor when execCommand mutates content without emitting an input event", async () => {
+    const dom = createDom(`<main><form id="composer-form"><div id="prompt-textarea" contenteditable="true"></div></form></main>`);
+    const composer = dom.window.document.querySelector<HTMLElement>("#prompt-textarea")!;
+    Object.defineProperty(composer, "isContentEditable", { value: true });
+    composer.focus();
+    installNativeContenteditableEditor(dom, composer);
+    const prompt = "宿主收到輸入事件後保留這段文字";
+    let hostOwnedText = "";
+    composer.addEventListener("input", event => {
+      const input = event as InputEvent;
+      if (!input.isTrusted && input.inputType === "insertText" && input.data === prompt) {
+        hostOwnedText = composer.textContent ?? "";
+        dom.window.setTimeout(() => {
+          if (composer.isConnected && hostOwnedText === prompt) {
+            composer.innerHTML = `<p>${hostOwnedText}</p>`;
+          }
+        }, 0);
+      }
+    });
+
+    await expect(fillQuickActionComposerWithResult(dom.window.document, prompt, null, composer))
+      .resolves.toEqual({ status: "FILLED" });
+    expect(hostOwnedText).toBe(prompt);
+    expect(composer.innerHTML).toBe(`<p>${prompt}</p>`);
+    dom.window.close();
+  });
+
+  it("does not report FILLED when the host re-renders and rolls back both bounded insertion attempts", async () => {
+    const dom = createDom(`<main><form id="composer-form"><div id="prompt-textarea" contenteditable="true"></div></form></main>`);
+    const form = dom.window.document.querySelector<HTMLElement>("#composer-form")!;
+    const composer = dom.window.document.querySelector<HTMLElement>("#prompt-textarea")!;
+    Object.defineProperty(composer, "isContentEditable", { value: true });
+    composer.focus();
+    const execCommand = installNativeContenteditableEditor(dom, composer);
+    const nativeImplementation = execCommand.getMockImplementation()!;
+    let currentComposer = composer;
+    const resetToHostEmptyState = (editedComposer: HTMLElement): void => {
+      if (!editedComposer.isConnected) return;
+      currentComposer = replaceContentEditableComposer(dom, editedComposer, form);
+      currentComposer.innerHTML = "<p data-empty-paragraph=\"true\"><br></p>";
+    };
+    execCommand.mockImplementation((command, showUi, value) => {
+      const result = nativeImplementation(command, showUi, value);
+      if (command === "insertText") dom.window.setTimeout(() => resetToHostEmptyState(currentComposer), 0);
+      return result;
+    });
+    form.addEventListener("input", event => {
+      const target = event.target;
+      if (target instanceof dom.window.HTMLElement && target.isContentEditable) {
+        dom.window.setTimeout(() => resetToHostEmptyState(target), 0);
+      }
+    }, true);
+    const prompt = "不得將同步 DOM 插入誤報為已填入";
+
+    await expect(fillQuickActionComposerWithResult(dom.window.document, prompt, null, composer))
+      .resolves.toEqual({ status: "BLOCKED", reason: "HOST_COMMIT_NOT_PERSISTED" });
+    expect(currentComposer.textContent).toBe("");
+    expect(currentComposer.textContent).not.toContain(prompt);
+    dom.window.close();
+  });
+
+  it("does not add a second caret line break when the prompt already ends with one", async () => {
     const dom = createDom(`<main><div id="prompt-textarea" contenteditable="true"></div></main>`);
     const composer = dom.window.document.querySelector<HTMLElement>("#prompt-textarea")!;
     Object.defineProperty(composer, "isContentEditable", { value: true });
     composer.focus();
     const execCommand = installNativeContenteditableEditor(dom, composer);
 
-    expect(fillQuickActionComposerWithResult(dom.window.document, "第一行\n", null, composer)).toEqual({ status: "FILLED" });
+    await expect(fillQuickActionComposerWithResult(dom.window.document, "第一行\n", null, composer)).resolves.toEqual({ status: "FILLED" });
     expect(execCommand.mock.calls).toEqual([[
       "insertHTML",
       false,
@@ -696,6 +788,7 @@ describe("quick action composer insertion", () => {
     const initialSelection = dom.window.document.getSelection()!;
     initialSelection.removeAllRanges();
     initialSelection.addRange(initialRange);
+    const savedSelection = { composer, range: initialRange.cloneRange() };
     const execCommand = vi.fn((command: string, _showUi?: boolean, value?: string) => {
       const selection = dom.window.document.getSelection()!;
       const range = selection.getRangeAt(0);
@@ -724,7 +817,7 @@ describe("quick action composer insertion", () => {
     });
     Object.defineProperty(dom.window.document, "execCommand", { configurable: true, value: execCommand });
 
-    expect(fillComposer(dom.window.document, "第一行\n第二行")).toBe(true);
+    expect(fillComposer(dom.window.document, "第一行\n第二行", savedSelection, composer)).toBe(true);
     expect(composer.innerHTML).toBe("第一行<br>第二行");
     expect(execCommand).toHaveBeenCalledWith("insertHTML", false, "第一行<br>第二行");
   });

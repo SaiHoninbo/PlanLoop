@@ -744,7 +744,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
     func admitCurrentExecution(
         for ownerBinding: DesktopCompanionOwnerBinding,
         localObservation: EngineeringRepositoryObservation,
-    ) async throws -> ExecutionAdmissionCloudReadback {
+    ) async throws -> DesktopExecutionAdmissionReceipt {
         func ownerMatches(_ authority: DesktopIdentityAuthority) -> Bool {
             authority.deviceId == ownerBinding.deviceId
                 && authority.sessionId == ownerBinding.sessionId
@@ -801,7 +801,10 @@ final class DesktopIdentityLifecycleService: ObservableObject {
                     throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
                 }
                 pendingExecutionAdmission = nil
-                return result
+                return DesktopExecutionAdmissionReceipt(
+                    cloudReadback: result,
+                    repositoryObservation: pending.preparedRequest.repositoryObservation,
+                )
             } catch {
                 if let cloudError = error as? CloudDeviceClientError, cloudError.statusCode != nil {
                     pendingExecutionAdmission = nil
@@ -879,7 +882,10 @@ final class DesktopIdentityLifecycleService: ObservableObject {
                 throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
             }
             pendingExecutionAdmission = nil
-            return result
+            return DesktopExecutionAdmissionReceipt(
+                cloudReadback: result,
+                repositoryObservation: prepared.repositoryObservation,
+            )
         } catch {
             if let cloudError = error as? CloudDeviceClientError, cloudError.statusCode != nil {
                 pendingExecutionAdmission = nil
@@ -1051,11 +1057,10 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         return readback
     }
 
-    /// Releases only the exact active lease accepted for the current Desktop
-    /// owner/admission. The terminal path/head/scope digests are supplied by
-    /// the Companion after its post-turn lease check; Cloud validates the
-    /// lease digest again and appends the authoritative release transition.
-    func releaseWriterLeaseAfterVerifiedTerminal(
+    /// Records terminal facts and the exact Job result while preserving the
+    /// active lease for commit, push, and integration custody. This transition
+    /// never releases or advances the WriterLease fencing counters.
+    func recordVerifiedTerminalResultWhileLeaseActive(
         for ownerBinding: DesktopCompanionOwnerBinding,
         admission: DesktopExecutionAdmissionBinding,
         localObservation: EngineeringRepositoryObservation,
@@ -1063,6 +1068,126 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         now: Date = Date(),
     ) async throws -> DesktopWriterLeaseCustodyReadback {
         guard admission.matches(ownerBinding: ownerBinding),
+              terminalProof.canonicalHead.caseInsensitiveCompare(admission.writerLease.expectedHead) == .orderedSame,
+              let authority = activeAuthority,
+              authority.organizationId == ownerBinding.organizationId,
+              authority.workspaceId == ownerBinding.workspaceId,
+              authority.sessionId == ownerBinding.sessionId,
+              authority.deviceId == ownerBinding.deviceId,
+              authority.authorityRevision == ownerBinding.authorityRevision,
+              let credential = activeCredential,
+              credential.isReusable(),
+              let configuration = activeLifecycleConfiguration,
+              configuration.workspaceId == ownerBinding.workspaceId,
+              let cloud = activeCloud as? any DesktopWriterLeaseAuthorityCloudAPI else {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
+
+        let custody = try await fetchWriterLeaseCustodyReadback(for: ownerBinding, localObservation: localObservation, now: now)
+        guard custody.resolutionStatus == .active,
+              custody.writerAuthority == .active,
+              let lease = custody.lease,
+              lease.leaseId == admission.writerLease.leaseId,
+              lease.ownerId == admission.writerLease.ownerId,
+              lease.executionRunId == admission.writerLease.executionRunId,
+              lease.repositoryBindingId == admission.writerLease.repositoryBindingId,
+              lease.scopeDigest == admission.writerLease.scopeDigest,
+              lease.expectedHead.caseInsensitiveCompare(admission.writerLease.expectedHead) == .orderedSame,
+              lease.allowedRelativePaths == admission.writerLease.allowedRelativePaths,
+              lease.epoch == admission.writerLease.epoch,
+              lease.fencingToken == admission.writerLease.fencingToken,
+              lease.expiresAtDate > now,
+              activeAuthority == authority,
+              activeCredential?.tokens.accessToken == credential.tokens.accessToken else {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
+
+        let recorded = try await cloud.recordWriterLeaseTerminal(
+            accessToken: credential.tokens.accessToken,
+            workspaceId: ownerBinding.workspaceId,
+            repositoryBindingId: ownerBinding.goalRepoBindingId,
+            leaseId: lease.leaseId,
+            expectedEpoch: lease.epoch,
+            expectedFencingToken: lease.fencingToken,
+            expectedLeaseDigest: terminalProof.expectedLeaseDigest,
+            terminalProofDigest: terminalProof.terminalProofDigest,
+            candidateContentDigest: terminalProof.candidateContentDigest,
+            canonicalHead: terminalProof.canonicalHead,
+            changedPathsDigest: terminalProof.changedPathsDigest,
+            executionStatus: terminalProof.status,
+            testSummary: terminalProof.testSummary,
+            buildSummary: terminalProof.buildSummary,
+        )
+        guard activeAuthority == authority,
+              activeCredential?.tokens.accessToken == credential.tokens.accessToken,
+              activeLifecycleConfiguration?.workspaceId == ownerBinding.workspaceId,
+              recorded.authorityScope == "CUSTODY_LEDGER_ONLY",
+              recorded.repositoryBindingId == ownerBinding.goalRepoBindingId,
+              recorded.resolutionStatus == .active,
+              recorded.writerAuthority == .active,
+              recorded.lease?.leaseId == lease.leaseId,
+              recorded.lease?.epoch == lease.epoch,
+              recorded.lease?.fencingToken == lease.fencingToken,
+              recorded.currentEpoch == lease.epoch,
+              recorded.currentFencingToken == lease.fencingToken else {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
+
+        if let jobId = admission.engineeringExecutionJobId {
+            guard let resultCloud = activeCloud as? any DesktopEngineeringExecutionJobCloudAPI else {
+                throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+            }
+            let terminalStatus = terminalProof.status.uppercased()
+            guard ["COMPLETED", "FAILED", "INTERRUPTED", "CANCELLED"].contains(terminalStatus) else {
+                throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+            }
+            let result = try await resultCloud.persistEngineeringExecutionJobResult(
+                accessToken: credential.tokens.accessToken,
+                jobId: jobId,
+                workspaceId: ownerBinding.workspaceId,
+                deviceId: ownerBinding.deviceId,
+                repositoryBindingId: ownerBinding.goalRepoBindingId,
+                executionRunId: admission.writerLease.executionRunId,
+                writerLeaseId: lease.leaseId,
+                status: terminalStatus,
+                finalHead: terminalProof.canonicalHead,
+                changedPathsDigest: terminalProof.changedPathsDigest,
+                terminalProofDigest: terminalProof.terminalProofDigest,
+                candidateContentDigest: terminalProof.candidateContentDigest,
+                testSummary: terminalProof.testSummary,
+                buildSummary: terminalProof.buildSummary,
+                failureReason: terminalStatus == "COMPLETED" ? nil : terminalProof.status,
+            )
+            guard activeAuthority == authority,
+                  activeCredential?.tokens.accessToken == credential.tokens.accessToken,
+                  activeLifecycleConfiguration?.workspaceId == ownerBinding.workspaceId,
+                  result.jobId == jobId,
+                  result.executionRunId == admission.writerLease.executionRunId,
+                  result.status == terminalStatus else {
+                throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+            }
+        }
+        return recorded
+    }
+
+    /// Releases only after Cloud has a current exact custody revision proving
+    /// integration. Cloud revalidates that revision and terminal identity
+    /// before advancing the WriterLease fencing counters.
+    func releaseWriterLeaseAfterVerifiedTerminal(
+        for ownerBinding: DesktopCompanionOwnerBinding,
+        admission: DesktopExecutionAdmissionBinding,
+        localObservation: EngineeringRepositoryObservation,
+        terminalProof: DesktopExecutionOwnerProtocolV2.TerminalProof,
+        integrationCustodyRevision: Int,
+        now: Date = Date(),
+    ) async throws -> DesktopWriterLeaseCustodyReadback {
+        guard admission.matches(ownerBinding: ownerBinding),
+              let jobId = admission.engineeringExecutionJobId,
+              UUID(uuidString: jobId) != nil,
+              UUID(uuidString: admission.writerLease.executionRunId) != nil,
+              terminalProof.status == "completed",
+              let candidateContentDigest = terminalProof.candidateContentDigest,
+              candidateContentDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
               terminalProof.canonicalHead.caseInsensitiveCompare(admission.writerLease.expectedHead) == .orderedSame,
               let authority = activeAuthority,
               authority.organizationId == ownerBinding.organizationId,
@@ -1104,17 +1229,22 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         let released = try await cloud.releaseWriterLease(
             accessToken: credential.tokens.accessToken,
             workspaceId: ownerBinding.workspaceId,
+            goalId: ownerBinding.goalId,
+            jobId: jobId,
+            executionRunId: admission.writerLease.executionRunId,
             repositoryBindingId: ownerBinding.goalRepoBindingId,
             leaseId: lease.leaseId,
             expectedEpoch: lease.epoch,
             expectedFencingToken: lease.fencingToken,
             expectedLeaseDigest: terminalProof.expectedLeaseDigest,
             terminalProofDigest: terminalProof.terminalProofDigest,
+            candidateContentDigest: candidateContentDigest.lowercased(),
             canonicalHead: terminalProof.canonicalHead,
             changedPathsDigest: terminalProof.changedPathsDigest,
             executionStatus: terminalProof.status,
             testSummary: terminalProof.testSummary,
             buildSummary: terminalProof.buildSummary,
+            integrationCustodyRevision: integrationCustodyRevision,
         )
         guard activeAuthority == authority,
               activeCredential?.tokens.accessToken == credential.tokens.accessToken,
@@ -1130,40 +1260,399 @@ final class DesktopIdentityLifecycleService: ObservableObject {
               (released.currentFencingToken ?? 0) > lease.fencingToken else {
             throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
         }
-        if let jobId = admission.engineeringExecutionJobId {
-            guard let resultCloud = activeCloud as? any DesktopEngineeringExecutionJobCloudAPI else {
-                throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
-            }
-            let terminalStatus = terminalProof.status.uppercased()
-            guard ["COMPLETED", "FAILED", "INTERRUPTED", "CANCELLED"].contains(terminalStatus) else {
-                throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
-            }
-            let result = try await resultCloud.persistEngineeringExecutionJobResult(
-                accessToken: credential.tokens.accessToken,
-                jobId: jobId,
-                workspaceId: ownerBinding.workspaceId,
-                deviceId: ownerBinding.deviceId,
-                repositoryBindingId: ownerBinding.goalRepoBindingId,
-                executionRunId: admission.writerLease.executionRunId,
-                writerLeaseId: lease.leaseId,
-                status: terminalStatus,
-                finalHead: terminalProof.canonicalHead,
-                changedPathsDigest: terminalProof.changedPathsDigest,
-                terminalProofDigest: terminalProof.terminalProofDigest,
-                testSummary: terminalProof.testSummary,
-                buildSummary: terminalProof.buildSummary,
-                failureReason: terminalStatus == "COMPLETED" ? nil : terminalProof.status,
-            )
-            guard activeAuthority == authority,
-                  activeCredential?.tokens.accessToken == credential.tokens.accessToken,
-                  activeLifecycleConfiguration?.workspaceId == ownerBinding.workspaceId,
-                  result.jobId == jobId,
-                  result.executionRunId == admission.writerLease.executionRunId,
-                  result.status == terminalStatus else {
-                throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
-            }
-        }
         return released
+    }
+
+    /// Performs only the owner/admin PM acceptance readback for a retained,
+    /// already completed Job. This is a trigger/readback boundary: it never
+    /// signs or submits custody facts and does not treat EngineeringWorkStatus
+    /// as execution authority.
+    func fetchEngineeringExecutionPmAcceptance(
+        for terminalContext: DesktopVerifiedTerminalExecutionContext,
+    ) async throws -> EngineeringExecutionPmAcceptanceReadback? {
+        guard terminalContext.isValid,
+              terminalContext.terminalStatus == "COMPLETED",
+              terminalContext.canonicalHead.caseInsensitiveCompare(terminalContext.expectedHead) == .orderedSame,
+              let authority = activeAuthority,
+              authority.organizationId == terminalContext.organizationId,
+              authority.workspaceId == terminalContext.workspaceId,
+              authority.sessionId == terminalContext.sessionId,
+              authority.membershipId == terminalContext.membershipId,
+              authority.deviceId == terminalContext.deviceId,
+              authority.repositoryId == terminalContext.repositoryId,
+              authority.goalId == terminalContext.goalId,
+              authority.goalVersionId == terminalContext.goalVersionId,
+              authority.goalRepoBindingId == terminalContext.repositoryBindingId,
+              authority.authorityRevision == terminalContext.authorityRevision,
+              authority.deviceStatus == "ACTIVE",
+              let credential = activeCredential,
+              credential.isReusable(),
+              let configuration = activeLifecycleConfiguration,
+              configuration.workspaceId == terminalContext.workspaceId,
+              let cloud = activeCloud as? any DesktopEngineeringExecutionJobCloudAPI else {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
+
+        let readback = try await cloud.fetchEngineeringExecutionPmAcceptance(
+            accessToken: credential.tokens.accessToken,
+            workspaceId: terminalContext.workspaceId,
+            jobId: terminalContext.engineeringExecutionJobId,
+            executionRunId: terminalContext.executionRunId,
+        )
+        guard activeAuthority == authority,
+              activeCredential?.tokens.accessToken == credential.tokens.accessToken,
+              activeLifecycleConfiguration?.workspaceId == terminalContext.workspaceId else {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
+        guard let readback else { return nil }
+        let digestPattern = "^[a-f0-9]{64}$"
+        let candidateDigests = [readback.reviewedCandidate.diffSha256,
+                                readback.reviewedCandidate.changedPathsDigest,
+                                readback.terminalProofDigest,
+                                readback.decisionDigest]
+        let candidateIdentityMatchesTerminal: Bool
+        switch (readback.reviewedCandidate.escrowDigest, readback.reviewedCandidate.candidateContentDigest) {
+        case (.some, .none):
+            // Legacy V1 is readable but cannot authorize V2 escrow composition.
+            candidateIdentityMatchesTerminal = true
+        case (.none, let .some(candidateDigest)):
+            candidateIdentityMatchesTerminal = terminalContext.candidateContentDigest?.caseInsensitiveCompare(candidateDigest) == .orderedSame
+        default:
+            candidateIdentityMatchesTerminal = false
+        }
+        let fractionalTimestamp = ISO8601DateFormatter()
+        fractionalTimestamp.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let decidedAtIsValid = fractionalTimestamp.date(from: readback.decidedAt) != nil
+            || ISO8601DateFormatter().date(from: readback.decidedAt) != nil
+        guard UUID(uuidString: readback.id) != nil,
+              UUID(uuidString: readback.auditEventId) != nil,
+              ["ACCEPTED", "ACCEPTED_WITH_DECLARED_LIMITS", "NOT_ACCEPTED"].contains(readback.decision),
+              candidateIdentityMatchesTerminal,
+              candidateDigests.allSatisfy({ $0.lowercased().range(of: digestPattern, options: .regularExpression) != nil }),
+              readback.reviewedCandidate.custodyRevision > 0,
+              decidedAtIsValid,
+              readback.organizationId == terminalContext.organizationId,
+              readback.workspaceId == terminalContext.workspaceId,
+              readback.goalId == terminalContext.goalId,
+              readback.jobId == terminalContext.engineeringExecutionJobId,
+              readback.goalVersionId == terminalContext.goalVersionId,
+              readback.repositoryBindingId == terminalContext.repositoryBindingId,
+              readback.repositoryId == terminalContext.repositoryId,
+              readback.deviceId == terminalContext.deviceId,
+              readback.executionRunId == terminalContext.executionRunId,
+              readback.terminalProofDigest.lowercased() == terminalContext.terminalProofDigest.lowercased(),
+              readback.reviewedCandidate.baselineCommit.caseInsensitiveCompare(terminalContext.expectedHead) == .orderedSame,
+              readback.reviewedCandidate.changedPathsDigest.lowercased() == terminalContext.changedPathsDigest.lowercased() else {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
+        return readback
+    }
+
+    /// Rebuilds the accepted escrow metadata only after re-reading the exact
+    /// PM authority and matching it to the retained terminal context and the
+    /// locally persisted E1 byte projection. The request contains file hashes
+    /// and lengths only; candidate bytes remain in the private local sink.
+    func composeAcceptedCandidateEscrowAuthority(
+        for terminalContext: DesktopVerifiedTerminalExecutionContext,
+        localCandidate: AcceptedCandidateEscrowLocalCandidateV1,
+    ) async throws -> AcceptedCandidateEscrowAuthorityReadback {
+        guard terminalContext.isValid,
+              terminalContext.terminalStatus == "COMPLETED",
+              terminalContext.canonicalHead.caseInsensitiveCompare(terminalContext.expectedHead) == .orderedSame,
+              localCandidate.candidateContentDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
+              localCandidate.acceptedDiffSha256.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
+              localCandidate.changedPathsDigest.caseInsensitiveCompare(terminalContext.changedPathsDigest) == .orderedSame,
+              localCandidate.candidateContentDigest.caseInsensitiveCompare(terminalContext.candidateContentDigest ?? "") == .orderedSame,
+              !localCandidate.changedPaths.isEmpty,
+              localCandidate.changedPaths.count == localCandidate.files.count,
+              let authority = activeAuthority,
+              authority.organizationId == terminalContext.organizationId,
+              authority.workspaceId == terminalContext.workspaceId,
+              authority.sessionId == terminalContext.sessionId,
+              authority.membershipId == terminalContext.membershipId,
+              authority.deviceId == terminalContext.deviceId,
+              authority.repositoryId == terminalContext.repositoryId,
+              authority.goalId == terminalContext.goalId,
+              authority.goalVersionId == terminalContext.goalVersionId,
+              authority.goalRepoBindingId == terminalContext.repositoryBindingId,
+              authority.authorityRevision == terminalContext.authorityRevision,
+              authority.deviceStatus == "ACTIVE",
+              let credential = activeCredential,
+              credential.isReusable(),
+              let configuration = activeLifecycleConfiguration,
+              configuration.workspaceId == terminalContext.workspaceId,
+              let cloud = activeCloud as? any DesktopEngineeringExecutionJobCloudAPI else {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
+
+        guard let acceptance = try await fetchEngineeringExecutionPmAcceptance(for: terminalContext),
+              ["ACCEPTED", "ACCEPTED_WITH_DECLARED_LIMITS"].contains(acceptance.decision),
+              acceptance.reviewedCandidate.escrowDigest == nil,
+              let reviewedCandidateDigest = acceptance.reviewedCandidate.candidateContentDigest,
+              reviewedCandidateDigest.caseInsensitiveCompare(localCandidate.candidateContentDigest) == .orderedSame,
+              acceptance.reviewedCandidate.diffSha256.caseInsensitiveCompare(localCandidate.acceptedDiffSha256) == .orderedSame,
+              acceptance.reviewedCandidate.changedPathsDigest.caseInsensitiveCompare(localCandidate.changedPathsDigest) == .orderedSame,
+              acceptance.reviewedCandidate.baselineCommit.caseInsensitiveCompare(terminalContext.expectedHead) == .orderedSame else {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
+        guard activeAuthority == authority,
+              activeCredential?.tokens.accessToken == credential.tokens.accessToken,
+              activeLifecycleConfiguration?.workspaceId == terminalContext.workspaceId else {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
+
+        let idempotencyKey = "accepted-escrow-v1:\(terminalContext.engineeringExecutionJobId.lowercased()):\(terminalContext.executionRunId.lowercased())"
+        let composed = try await cloud.composeAcceptedCandidateEscrowAuthority(
+            accessToken: credential.tokens.accessToken,
+            workspaceId: terminalContext.workspaceId,
+            jobId: terminalContext.engineeringExecutionJobId,
+            executionRunId: terminalContext.executionRunId,
+            terminalProofDigest: terminalContext.terminalProofDigest,
+            changedPaths: localCandidate.changedPaths,
+            files: localCandidate.files,
+            idempotencyKey: idempotencyKey,
+        )
+        guard activeAuthority == authority,
+              activeCredential?.tokens.accessToken == credential.tokens.accessToken,
+              activeLifecycleConfiguration?.workspaceId == terminalContext.workspaceId,
+              Self.acceptedEscrowAuthority(
+                  composed,
+                  matches: terminalContext,
+                  acceptance: acceptance,
+                  localCandidate: localCandidate,
+              ) else {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
+
+        guard let persisted = try await cloud.fetchAcceptedCandidateEscrowAuthority(
+            accessToken: credential.tokens.accessToken,
+            workspaceId: terminalContext.workspaceId,
+            jobId: terminalContext.engineeringExecutionJobId,
+            executionRunId: terminalContext.executionRunId,
+        ),
+              activeAuthority == authority,
+              activeCredential?.tokens.accessToken == credential.tokens.accessToken,
+              activeLifecycleConfiguration?.workspaceId == terminalContext.workspaceId,
+              persisted == composed,
+              Self.acceptedEscrowAuthority(
+                  persisted,
+                  matches: terminalContext,
+                  acceptance: acceptance,
+                  localCandidate: localCandidate,
+              ) else {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
+        return persisted
+    }
+
+    /// Reads the separate 0032 external-durability authority for the exact
+    /// terminal Job/Run. The returned wrapper exists only after authenticated
+    /// Cloud transport and exact accepted-authority / WriterLease binding; this
+    /// method does not sign or submit custody facts.
+    func fetchExternalDurableEscrowAdmission(
+        for terminalContext: DesktopVerifiedTerminalExecutionContext,
+        acceptedAuthority: AcceptedCandidateEscrowAuthorityReadback,
+    ) async throws -> CloudVerifiedExternalDurableEscrowAdmissionV1? {
+        guard terminalContext.isValid,
+              terminalContext.terminalStatus == "COMPLETED",
+              let authority = activeAuthority,
+              authority.organizationId == terminalContext.organizationId,
+              authority.workspaceId == terminalContext.workspaceId,
+              authority.sessionId == terminalContext.sessionId,
+              authority.membershipId == terminalContext.membershipId,
+              authority.deviceId == terminalContext.deviceId,
+              authority.repositoryId == terminalContext.repositoryId,
+              authority.goalId == terminalContext.goalId,
+              authority.goalVersionId == terminalContext.goalVersionId,
+              authority.goalRepoBindingId == terminalContext.repositoryBindingId,
+              authority.authorityRevision == terminalContext.authorityRevision,
+              authority.deviceStatus == "ACTIVE",
+              acceptedAuthority.organizationId == terminalContext.organizationId,
+              acceptedAuthority.workspaceId == terminalContext.workspaceId,
+              acceptedAuthority.goalId == terminalContext.goalId,
+              acceptedAuthority.goalVersionId == terminalContext.goalVersionId,
+              acceptedAuthority.repositoryBindingId == terminalContext.repositoryBindingId,
+              acceptedAuthority.repositoryId == terminalContext.repositoryId,
+              acceptedAuthority.deviceId == terminalContext.deviceId,
+              acceptedAuthority.jobId == terminalContext.engineeringExecutionJobId,
+              acceptedAuthority.executionRunId == terminalContext.executionRunId,
+              acceptedAuthority.durableEscrowProven == false,
+              acceptedAuthority.manifest.durableEscrowProven == false,
+              let credential = activeCredential,
+              credential.isReusable(),
+              let configuration = activeLifecycleConfiguration,
+              configuration.workspaceId == terminalContext.workspaceId,
+              let cloud = activeCloud as? any DesktopEngineeringExecutionJobCloudAPI else {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
+
+        let readback = try await cloud.fetchExternalDurableEscrowAdmission(
+            accessToken: credential.tokens.accessToken,
+            workspaceId: terminalContext.workspaceId,
+            jobId: terminalContext.engineeringExecutionJobId,
+            executionRunId: terminalContext.executionRunId,
+            acceptedAuthority: acceptedAuthority,
+            terminalContext: terminalContext,
+        )
+        guard activeAuthority == authority,
+              activeCredential?.tokens.accessToken == credential.tokens.accessToken,
+              activeLifecycleConfiguration?.workspaceId == terminalContext.workspaceId else {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
+        guard let readback else { return nil }
+        guard readback.matches(acceptedAuthority: acceptedAuthority, terminalContext: terminalContext) else {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
+        return readback
+    }
+
+    /// Device-signs custody only after the authenticated 0032 admission and
+    /// all retained Job/Run authority facts still match this active Desktop.
+    /// The caller must persist the returned exact request before submitting it.
+    func prepareGoalGitCustodyObservation(
+        facts: GoalGitCustodyObservationV1Facts,
+        acceptedAuthority: AcceptedCandidateEscrowAuthorityReadback,
+        externalDurableAdmission: CloudVerifiedExternalDurableEscrowAdmissionV1,
+        terminalContext: DesktopVerifiedTerminalExecutionContext,
+    ) async throws -> PreparedGoalGitCustodyObservationRequest {
+        guard terminalContext.isValid,
+              let authority = activeAuthority,
+              Self.custodyAuthority(authority, matches: terminalContext),
+              Self.custodyAcceptedAuthority(acceptedAuthority, matches: terminalContext),
+              externalDurableAdmission.matches(
+                acceptedAuthority: acceptedAuthority,
+                terminalContext: terminalContext,
+              ),
+              externalDurableAdmission.authorizes(
+                facts: facts,
+                acceptedAuthority: acceptedAuthority,
+                terminalContext: terminalContext,
+              ),
+              let cloud = activeCloud as? any DesktopEngineeringExecutionJobCloudAPI else {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
+
+        let prepared = try await cloud.prepareGoalGitCustodyObservation(
+            facts: facts,
+            acceptedAuthority: acceptedAuthority,
+            externalDurableAdmission: externalDurableAdmission,
+            terminalContext: terminalContext,
+        )
+        guard activeAuthority == authority,
+              Self.custodyAuthority(authority, matches: terminalContext),
+              prepared.matches(
+                facts: facts,
+                acceptedAuthority: acceptedAuthority,
+                externalDurableAdmission: externalDurableAdmission,
+                terminalContext: terminalContext,
+              ) else {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
+        return prepared
+    }
+
+    /// Submits only a previously prepared exact device-signed request. This
+    /// wrapper re-joins the current Desktop authority before the network call
+    /// and after its response; an authority change keeps the request pending so
+    /// the same requestId/nonce/signature/body can be retried idempotently.
+    func submitGoalGitCustodyObservation(
+        _ preparedRequest: PreparedGoalGitCustodyObservationRequest,
+        facts: GoalGitCustodyObservationV1Facts,
+        acceptedAuthority: AcceptedCandidateEscrowAuthorityReadback,
+        externalDurableAdmission: CloudVerifiedExternalDurableEscrowAdmissionV1,
+        terminalContext: DesktopVerifiedTerminalExecutionContext,
+    ) async throws -> GoalGitCustodyObservationCloudReadback {
+        guard terminalContext.isValid,
+              let authority = activeAuthority,
+              Self.custodyAuthority(authority, matches: terminalContext),
+              Self.custodyAcceptedAuthority(acceptedAuthority, matches: terminalContext),
+              preparedRequest.matches(
+                facts: facts,
+                acceptedAuthority: acceptedAuthority,
+                externalDurableAdmission: externalDurableAdmission,
+                terminalContext: terminalContext,
+              ),
+              let cloud = activeCloud as? any DesktopEngineeringExecutionJobCloudAPI else {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
+
+        let receipt = try await cloud.submitGoalGitCustodyObservation(preparedRequest)
+        guard activeAuthority == authority,
+              Self.custodyAuthority(authority, matches: terminalContext),
+              receipt.revision > 0,
+              UUID(uuidString: receipt.custodyId) != nil,
+              UUID(uuidString: receipt.revisionId) != nil,
+              receipt.decisionDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil else {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
+        return receipt
+    }
+
+    private static func custodyAuthority(
+        _ authority: DesktopIdentityAuthority,
+        matches context: DesktopVerifiedTerminalExecutionContext,
+    ) -> Bool {
+        authority.organizationId == context.organizationId
+            && authority.workspaceId == context.workspaceId
+            && authority.sessionId == context.sessionId
+            && authority.membershipId == context.membershipId
+            && authority.deviceId == context.deviceId
+            && authority.repositoryId == context.repositoryId
+            && authority.goalId == context.goalId
+            && authority.goalVersionId == context.goalVersionId
+            && authority.goalRepoBindingId == context.repositoryBindingId
+            && authority.authorityRevision == context.authorityRevision
+            && authority.deviceStatus == "ACTIVE"
+    }
+
+    private static func custodyAcceptedAuthority(
+        _ accepted: AcceptedCandidateEscrowAuthorityReadback,
+        matches context: DesktopVerifiedTerminalExecutionContext,
+    ) -> Bool {
+        accepted.organizationId == context.organizationId
+            && accepted.workspaceId == context.workspaceId
+            && accepted.goalId == context.goalId
+            && accepted.goalVersionId == context.goalVersionId
+            && accepted.repositoryBindingId == context.repositoryBindingId
+            && accepted.repositoryId == context.repositoryId
+            && accepted.deviceId == context.deviceId
+            && accepted.jobId == context.engineeringExecutionJobId
+            && accepted.executionRunId == context.executionRunId
+            && accepted.terminalProofDigest.caseInsensitiveCompare(context.terminalProofDigest) == .orderedSame
+            && accepted.candidateContentDigest.caseInsensitiveCompare(context.candidateContentDigest ?? "") == .orderedSame
+            && accepted.durableEscrowProven == false
+            && accepted.manifest.durableEscrowProven == false
+    }
+
+    private static func acceptedEscrowAuthority(
+        _ readback: AcceptedCandidateEscrowAuthorityReadback,
+        matches context: DesktopVerifiedTerminalExecutionContext,
+        acceptance: EngineeringExecutionPmAcceptanceReadback,
+        localCandidate: AcceptedCandidateEscrowLocalCandidateV1,
+    ) -> Bool {
+        readback.organizationId == context.organizationId
+            && readback.workspaceId == context.workspaceId
+            && readback.goalId == context.goalId
+            && readback.goalVersionId == context.goalVersionId
+            && readback.repositoryBindingId == context.repositoryBindingId
+            && readback.repositoryId == context.repositoryId
+            && readback.deviceId == context.deviceId
+            && readback.jobId == context.engineeringExecutionJobId
+            && readback.executionRunId == context.executionRunId
+            && readback.pmAcceptanceId == acceptance.id
+            && readback.terminalProofDigest.caseInsensitiveCompare(context.terminalProofDigest) == .orderedSame
+            && readback.candidateContentDigest.caseInsensitiveCompare(context.candidateContentDigest ?? "") == .orderedSame
+            && readback.custodyRevision == acceptance.reviewedCandidate.custodyRevision
+            && readback.baselineCommit.caseInsensitiveCompare(acceptance.reviewedCandidate.baselineCommit) == .orderedSame
+            && readback.acceptedDiffSha256.caseInsensitiveCompare(acceptance.reviewedCandidate.diffSha256) == .orderedSame
+            && readback.changedPathsDigest.caseInsensitiveCompare(acceptance.reviewedCandidate.changedPathsDigest) == .orderedSame
+            && readback.pmAcceptanceDigest.caseInsensitiveCompare(acceptance.decisionDigest) == .orderedSame
+            && readback.manifest.candidateContentDigest.caseInsensitiveCompare(readback.candidateContentDigest) == .orderedSame
+            && readback.manifest.changedPaths == localCandidate.changedPaths
+            && readback.manifest.files == localCandidate.files
+            && readback.acceptedEscrowDigest.caseInsensitiveCompare(readback.manifest.escrowDigest) == .orderedSame
+            && !readback.durableEscrowProven
+            && !readback.manifest.durableEscrowProven
     }
 
     /// Builds V2 input only from a validated active Goal chain, its exact

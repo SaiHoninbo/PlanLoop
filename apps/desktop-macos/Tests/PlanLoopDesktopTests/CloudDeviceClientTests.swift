@@ -87,6 +87,83 @@ struct CloudDeviceClientTests {
     }
 
     @Test
+    func custodySigningFailsBeforeDeviceSignerWithoutOpaqueCloudDurabilityReadback() async throws {
+        let signer = RecordingDeviceIdentity()
+        let client = CloudDeviceClient(baseURL: URL(string: "https://cloud.example")!, identity: signer)
+        let digest = String(repeating: "a", count: 64)
+        let head = String(repeating: "b", count: 40)
+        let worktree = ExecutionAdmissionObservationV1WorktreeIdentity(
+            pathDigest: digest,
+            device: "1",
+            inode: "2",
+            locationRevision: 1,
+        )
+        let facts = GoalGitCustodyObservationV1Facts(
+            organizationId: "00000000-0000-4000-8000-000000000001",
+            workspaceId: "00000000-0000-4000-8000-000000000002",
+            sessionId: "00000000-0000-4000-8000-000000000003",
+            deviceId: "00000000-0000-4000-8000-000000000004",
+            intentId: "intent-1",
+            repositoryId: "00000000-0000-4000-8000-000000000005",
+            goalId: "00000000-0000-4000-8000-000000000006",
+            goalVersionId: "00000000-0000-4000-8000-000000000007",
+            repositoryBindingId: "00000000-0000-4000-8000-000000000008",
+            branch: "main",
+            head: head,
+            statusDigest: digest,
+            worktreeIdentity: worktree,
+            requestId: "00000000-0000-4000-8000-000000000009",
+            nonce: "nonce-12345678",
+            issuedAt: "2026-10-03T00:00:00.000Z",
+            engineeringExecutionJobId: "00000000-0000-4000-8000-000000000010",
+            executionRunId: "00000000-0000-4000-8000-000000000011",
+            writerLeaseId: "lease-epoch-3",
+            terminalProofDigest: digest,
+            custodyRevision: 1,
+            baselineCommit: head,
+            escrowDigest: digest,
+            diffSha256: digest,
+            changedPathsDigest: digest,
+            observation: GoalGitCustodyObservationV1Observation(
+                branchRef: "refs/heads/main",
+                worktreeStatusDigest: digest,
+                worktreeState: "CLEAN",
+                indexState: "CLEAN",
+                currentHead: head,
+                canonicalHead: head,
+                remoteHead: nil,
+                committedSha: nil,
+                commitTree: nil,
+                expectedParent: nil,
+                canonicalAncestors: [],
+                remoteAncestors: [],
+                uniqueCommits: [],
+                changedPaths: ["src/main.ts"],
+                changedPathsDigest: digest,
+                currentCandidateBytesDigest: digest,
+                escrowBytesDigest: digest,
+                escrowStorageClass: "EXTERNAL_DURABLE",
+                escrowManifestDigest: digest,
+                remoteObservedAt: nil,
+                integrationContainment: "EXACT",
+                remoteContainment: "EXACT",
+                retirementObservedAt: nil,
+                retirementReferenceDigest: nil,
+            ),
+        )
+
+        await expectInvalidResponse {
+            _ = try await client.prepareGoalGitCustodyObservation(
+                facts: facts,
+                acceptedAuthority: nil,
+                externalDurableAdmission: nil,
+                terminalContext: nil,
+            )
+        }
+        #expect(signer.signedBytes.isEmpty)
+    }
+
+    @Test
     func asyncEnrollmentAndHeartbeatBuildersUseAsyncSigner() async throws {
         let identity = AsyncCloudIdentity()
         let client = CloudDeviceClient(
@@ -523,6 +600,271 @@ struct CloudDeviceClientTests {
         #expect(bodyObject["sessionId"] as? String == "99999999-9999-4999-8999-999999999999")
         #expect(bodyObject["deviceId"] as? String == "77777777-7777-4777-8777-777777777777")
         #expect(String(decoding: body, as: UTF8.self).contains(accessToken) == false)
+    }
+
+    @Test
+    func readsOnlyTheExactJobRunPmAcceptanceWithoutMutatingCloud() async throws {
+        let accessToken = "PM_ACCEPTANCE_BEARER_CANARY_0123456789"
+        let workspaceId = "22222222-2222-4222-8222-222222222222"
+        let jobId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        let executionRunId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+        let payload: [String: Any] = [
+            "id": "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+            "organizationId": "11111111-1111-4111-8111-111111111111",
+            "workspaceId": workspaceId,
+            "goalId": "33333333-3333-4333-8333-333333333333",
+            "jobId": jobId,
+            "goalVersionId": "44444444-4444-4444-8444-444444444444",
+            "repositoryBindingId": "55555555-5555-4555-8555-555555555555",
+            "repositoryId": "66666666-6666-4666-8666-666666666666",
+            "deviceId": "77777777-7777-4777-8777-777777777777",
+            "executionRunId": executionRunId,
+            "terminalProofDigest": String(repeating: "a", count: 64),
+            "reviewedCandidate": [
+                "custodyRevision": 3,
+                "baselineCommit": String(repeating: "b", count: 40),
+                "escrowDigest": String(repeating: "c", count: 64),
+                "diffSha256": String(repeating: "d", count: 64),
+                "changedPathsDigest": String(repeating: "e", count: 64),
+            ],
+            "decision": "ACCEPTED",
+            "decisionDigest": String(repeating: "f", count: 64),
+            "auditEventId": "88888888-8888-4888-8888-888888888888",
+            "decidedAt": "2026-10-03T00:00:00.000Z",
+        ]
+        TraceURLProtocol.reset(statusCode: 200, payload: try JSONSerialization.data(withJSONObject: payload))
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [TraceURLProtocol.self]
+        let client = CloudDeviceClient(
+            baseURL: URL(string: "https://cloud.example")!,
+            session: URLSession(configuration: configuration),
+            identity: AsyncCloudIdentity(),
+        )
+
+        let acceptance = try await client.fetchEngineeringExecutionPmAcceptance(
+            accessToken: accessToken,
+            workspaceId: workspaceId,
+            jobId: jobId,
+            executionRunId: executionRunId,
+        )
+
+        #expect(acceptance?.jobId == jobId)
+        #expect(acceptance?.executionRunId == executionRunId)
+        #expect(acceptance?.decision == "ACCEPTED")
+        #expect(acceptance?.reviewedCandidate.custodyRevision == 3)
+        #expect(TraceURLProtocol.requestCount == 1)
+        let request = try #require(TraceURLProtocol.lastRequest)
+        #expect(request.httpMethod == "GET")
+        #expect(request.url?.path == "/v1/engineering-execution-jobs/\(jobId)/pm-acceptance")
+        let query = URLComponents(url: try #require(request.url), resolvingAgainstBaseURL: false)?.queryItems ?? []
+        #expect(Dictionary(uniqueKeysWithValues: query.map { ($0.name, $0.value ?? "") }) == [
+            "workspaceId": workspaceId,
+            "executionRunId": executionRunId,
+        ])
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer \(accessToken)")
+        #expect(request.value(forHTTPHeaderField: "Cache-Control") == "no-store")
+        #expect(TraceURLProtocol.lastRequestBody == nil)
+        #expect(request.url?.absoluteString.contains(accessToken) == false)
+    }
+
+    @Test
+    func acceptedEscrowComposeSendsMetadataOnlyAndRequiresExactAuthorityReadback() async throws {
+        let accessToken = "ACCEPTED_ESCROW_BEARER_CANARY_0123456789"
+        let workspaceId = "22222222-2222-4222-8222-222222222222"
+        let jobId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        let executionRunId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+        let payload = Self.acceptedEscrowAuthorityObject()
+        let payloadData = try JSONSerialization.data(withJSONObject: payload)
+        TraceURLProtocol.reset(statusCode: 201, payload: payloadData)
+        let client = traceClient(collector: LockedTraceCollector())
+        let file = AcceptedCandidateEscrowFileIdentityV1(
+            path: "Sources/example.swift",
+            byteLength: 12,
+            sha256: String(repeating: "f", count: 64),
+        )
+        let composed = try await client.composeAcceptedCandidateEscrowAuthority(
+            accessToken: accessToken,
+            workspaceId: workspaceId,
+            jobId: jobId,
+            executionRunId: executionRunId,
+            terminalProofDigest: String(repeating: "a", count: 64),
+            changedPaths: [file.path],
+            files: [file],
+            idempotencyKey: "accepted-escrow-v1:\(jobId):\(executionRunId)",
+        )
+
+        #expect(composed.durableEscrowProven == false)
+        #expect(composed.candidateContentDigest == String(repeating: "c", count: 64))
+        #expect(TraceURLProtocol.requestCount == 1)
+        let postRequest = try #require(TraceURLProtocol.lastRequest)
+        #expect(postRequest.httpMethod == "POST")
+        #expect(postRequest.url?.path == "/v1/engineering-execution-jobs/\(jobId)/accepted-candidate-escrow")
+        #expect(postRequest.value(forHTTPHeaderField: "Authorization") == "Bearer \(accessToken)")
+        #expect(postRequest.value(forHTTPHeaderField: "Cache-Control") == "no-store")
+        let body = try #require(TraceURLProtocol.lastRequestBody)
+        let bodyObject = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        #expect(Set(bodyObject.keys) == Set(["workspaceId", "executionRunId", "terminalProofDigest", "changedPaths", "files", "idempotencyKey"]))
+        let bodyFiles = try #require(bodyObject["files"] as? [[String: Any]])
+        let bodyFile = try #require(bodyFiles.first)
+        #expect(bodyFiles.count == 1)
+        #expect(bodyFile["path"] as? String == file.path)
+        #expect(bodyFile["byteLength"] as? Int == file.byteLength)
+        #expect(bodyFile["sha256"] as? String == file.sha256)
+        #expect(String(decoding: body, as: UTF8.self).contains(accessToken) == false)
+        #expect(String(decoding: body, as: UTF8.self).contains("binaryPatch") == false)
+        #expect(String(decoding: body, as: UTF8.self).contains("fileBytes") == false)
+        #expect(postRequest.url?.absoluteString.contains(accessToken) == false)
+
+        TraceURLProtocol.reset(statusCode: 200, payload: payloadData)
+        let readback = try await client.fetchAcceptedCandidateEscrowAuthority(
+            accessToken: accessToken,
+            workspaceId: workspaceId,
+            jobId: jobId,
+            executionRunId: executionRunId,
+        )
+        #expect(readback == composed)
+        #expect(TraceURLProtocol.requestCount == 1)
+        let getRequest = try #require(TraceURLProtocol.lastRequest)
+        #expect(getRequest.httpMethod == "GET")
+        #expect(getRequest.url?.path == "/v1/engineering-execution-jobs/\(jobId)/accepted-candidate-escrow")
+        let query = URLComponents(url: try #require(getRequest.url), resolvingAgainstBaseURL: false)?.queryItems ?? []
+        #expect(Dictionary(uniqueKeysWithValues: query.map { ($0.name, $0.value ?? "") }) == [
+            "workspaceId": workspaceId,
+            "executionRunId": executionRunId,
+        ])
+        #expect(getRequest.value(forHTTPHeaderField: "Cache-Control") == "no-store")
+        #expect(getRequest.url?.absoluteString.contains(accessToken) == false)
+    }
+
+    @Test
+    func externalDurableAdmissionReadbackUsesExactAuthenticatedNoStoreGet() async throws {
+        let accessToken = "EXTERNAL_ADMISSION_BEARER_CANARY_0123456789"
+        let authority = try JSONDecoder().decode(
+            AcceptedCandidateEscrowAuthorityReadback.self,
+            from: JSONSerialization.data(withJSONObject: Self.acceptedEscrowAuthorityObject()),
+        )
+        let context = Self.externalDurableTerminalContext()
+        let payload = try JSONSerialization.data(withJSONObject: Self.externalDurableEscrowAdmissionObject())
+        let projection = try JSONDecoder().decode(ExternalDurableEscrowAdmissionV1Readback.self, from: payload)
+        #expect(projection.schemaVersion == 1)
+        #expect(projection.purpose == "EXTERNAL_DURABLE_ESCROW_ADMISSION")
+        #expect(projection.organizationId == context.organizationId)
+        #expect(projection.workspaceId == context.workspaceId)
+        #expect(projection.goalId == context.goalId)
+        #expect(projection.goalVersionId == context.goalVersionId)
+        #expect(projection.repositoryBindingId == context.repositoryBindingId)
+        #expect(projection.repositoryId == context.repositoryId)
+        #expect(projection.deviceId == context.deviceId)
+        #expect(projection.jobId == context.engineeringExecutionJobId)
+        #expect(projection.executionRunId == context.executionRunId)
+        #expect(projection.writerLeaseId == context.writerLeaseId)
+        #expect(projection.writerEpoch == context.writerEpoch)
+        #expect(projection.writerFencingToken == context.writerFencingToken)
+        #expect(projection.terminalProofDigest == context.terminalProofDigest)
+        #expect(projection.candidateContentDigest == context.candidateContentDigest)
+        #expect(projection.baselineCommit == context.expectedHead)
+        #expect(projection.custodyRevision == authority.custodyRevision)
+        #expect(projection.acceptedDiffSha256 == authority.acceptedDiffSha256)
+        #expect(projection.changedPathsDigest == authority.changedPathsDigest)
+        #expect(projection.acceptedEscrowDigest == authority.acceptedEscrowDigest)
+        #expect(projection.manifestDigest == authority.manifest.escrowDigest)
+        #expect(projection.files == authority.manifest.files)
+        #expect(projection.writeObjectBytesDigest == projection.readbackObjectBytesDigest)
+        let externalDigests = [
+            projection.terminalProofDigest, projection.candidateContentDigest, projection.acceptedDiffSha256,
+            projection.changedPathsDigest, projection.acceptedEscrowDigest, projection.manifestDigest,
+            projection.providerAccountScopeDigest, projection.objectIdentityDigest, projection.objectVersionDigest,
+            projection.writeAcknowledgementDigest, projection.writeObjectBytesDigest,
+            projection.independentReadbackDigest, projection.readbackObjectBytesDigest,
+            projection.durabilityProvenanceDigest,
+        ]
+        let externalUUIDs = [
+            projection.organizationId, projection.workspaceId, projection.goalId, projection.goalVersionId,
+            projection.repositoryBindingId, projection.repositoryId, projection.deviceId, projection.jobId,
+            projection.executionRunId,
+        ]
+        let verifiedAtFormatter = ISO8601DateFormatter()
+        verifiedAtFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let remainingChecks: [String: Bool] = [
+            "all external digests are canonical": externalDigests.allSatisfy { $0.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil },
+            "all external identities are UUIDs": externalUUIDs.allSatisfy { UUID(uuidString: $0) != nil },
+            "baseline commit is canonical": projection.baselineCommit.range(of: "^(?:[a-f0-9]{40}|[a-f0-9]{64})$", options: .regularExpression) != nil,
+            "verifiedAt is ISO-8601": verifiedAtFormatter.date(from: projection.verifiedAt) != nil,
+            "PM acceptance id is bounded UUID shape": authority.pmAcceptanceId.range(of: "^[0-9a-fA-F-]{36}$", options: .regularExpression) != nil,
+            "accepted authority and audit identities are UUIDs": UUID(uuidString: authority.id) != nil && UUID(uuidString: authority.auditEventId) != nil,
+            "accepted authority request digest is canonical": authority.requestDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
+            "manifest is candidate-only and accepted": authority.manifest.durableEscrowProven == false && authority.manifest.schemaVersion == 2 && authority.manifest.status == "ACCEPTED" && authority.manifest.candidateIdentityPreserved && authority.manifest.exactBytesRecovered,
+            "manifest evidence digests remain joined": authority.manifest.reviewEvidenceSetDigest == authority.reviewEvidenceSetDigest && authority.manifest.verifierEvidenceDigest == authority.verifierEvidenceDigest && authority.manifest.pmAcceptanceDigest == authority.pmAcceptanceDigest,
+            "manifest path and file counts agree": authority.manifest.changedPaths.count == authority.manifest.files.count && authority.manifest.files.count <= 2_048,
+        ]
+        #expect(remainingChecks.values.allSatisfy { $0 }, "Failed 0032 admission checks: \(remainingChecks.filter { !$0.value }.map(\.key).sorted())")
+        #expect(projection.matches(acceptedAuthority: authority, terminalContext: context))
+        TraceURLProtocol.reset(statusCode: 200, payload: payload)
+        let client = traceClient(collector: LockedTraceCollector())
+
+        let readback = try await client.fetchExternalDurableEscrowAdmission(
+            accessToken: accessToken,
+            workspaceId: context.workspaceId,
+            jobId: context.engineeringExecutionJobId,
+            executionRunId: context.executionRunId,
+            acceptedAuthority: authority,
+            terminalContext: context,
+        )
+
+        #expect(readback?.matches(acceptedAuthority: authority, terminalContext: context) == true)
+        #expect(TraceURLProtocol.requestCount == 1)
+        let request = try #require(TraceURLProtocol.lastRequest)
+        #expect(request.httpMethod == "GET")
+        #expect(request.url?.path == "/v1/engineering-execution-jobs/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/external-durable-escrow-admission")
+        let query = URLComponents(url: try #require(request.url), resolvingAgainstBaseURL: false)?.queryItems ?? []
+        #expect(Dictionary(uniqueKeysWithValues: query.map { ($0.name, $0.value ?? "") }) == [
+            "workspaceId": context.workspaceId,
+            "executionRunId": context.executionRunId,
+        ])
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer \(accessToken)")
+        #expect(request.value(forHTTPHeaderField: "Cache-Control") == "no-store")
+        #expect(TraceURLProtocol.lastRequestBody == nil)
+        #expect(request.url?.absoluteString.contains(accessToken) == false)
+    }
+
+    @Test
+    func externalDurableAdmissionNotFoundIsNilAndMismatchedReadbackFailsClosed() async throws {
+        let accessToken = "EXTERNAL_ADMISSION_BEARER_CANARY_0123456789"
+        let authority = try JSONDecoder().decode(
+            AcceptedCandidateEscrowAuthorityReadback.self,
+            from: JSONSerialization.data(withJSONObject: Self.acceptedEscrowAuthorityObject()),
+        )
+        let context = Self.externalDurableTerminalContext()
+        let client = traceClient(collector: LockedTraceCollector())
+
+        TraceURLProtocol.reset(statusCode: 404, payload: Data("{\"error\":\"EXTERNAL_DURABLE_ESCROW_ADMISSION_NOT_FOUND\"}".utf8))
+        let absent = try await client.fetchExternalDurableEscrowAdmission(
+            accessToken: accessToken,
+            workspaceId: context.workspaceId,
+            jobId: context.engineeringExecutionJobId,
+            executionRunId: context.executionRunId,
+            acceptedAuthority: authority,
+            terminalContext: context,
+        )
+        #expect(absent == nil)
+        #expect(TraceURLProtocol.requestCount == 1)
+
+        var mismatched = Self.externalDurableEscrowAdmissionObject()
+        mismatched["goalId"] = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        TraceURLProtocol.reset(statusCode: 200, payload: try JSONSerialization.data(withJSONObject: mismatched))
+        do {
+            _ = try await client.fetchExternalDurableEscrowAdmission(
+                accessToken: accessToken,
+                workspaceId: context.workspaceId,
+                jobId: context.engineeringExecutionJobId,
+                executionRunId: context.executionRunId,
+                acceptedAuthority: authority,
+                terminalContext: context,
+            )
+            Issue.record("A mismatched 0032 admission readback must be rejected.")
+        } catch CloudDeviceClientError.invalidResponse {
+            #expect(TraceURLProtocol.requestCount == 1)
+        }
     }
 
     @Test
@@ -1239,6 +1581,155 @@ struct CloudDeviceClientTests {
         )
         client.setTraceHandler { event in collector.append(event) }
         return client
+    }
+
+    private static func acceptedEscrowAuthorityObject() -> [String: Any] {
+        let organizationId = "11111111-1111-4111-8111-111111111111"
+        let workspaceId = "22222222-2222-4222-8222-222222222222"
+        let goalId = "33333333-3333-4333-8333-333333333333"
+        let goalVersionId = "44444444-4444-4444-8444-444444444444"
+        let repositoryBindingId = "55555555-5555-4555-8555-555555555555"
+        let repositoryId = "66666666-6666-4666-8666-666666666666"
+        let deviceId = "77777777-7777-4777-8777-777777777777"
+        let jobId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        let executionRunId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+        let pmAcceptanceId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+        let terminal = String(repeating: "a", count: 64)
+        let candidate = String(repeating: "c", count: 64)
+        let diff = String(repeating: "d", count: 64)
+        let paths = String(repeating: "e", count: 64)
+        let review = String(repeating: "1", count: 64)
+        let verifier = String(repeating: "2", count: 64)
+        let pm = String(repeating: "3", count: 64)
+        let escrow = String(repeating: "4", count: 64)
+        let file = ["path": "Sources/example.swift", "byteLength": 12, "sha256": String(repeating: "f", count: 64)] as [String: Any]
+        let manifest: [String: Any] = [
+            "schemaVersion": 2,
+            "status": "ACCEPTED",
+            "organizationId": organizationId,
+            "workspaceId": workspaceId,
+            "goalId": goalId,
+            "goalVersionId": goalVersionId,
+            "repositoryBindingId": repositoryBindingId,
+            "repositoryId": repositoryId,
+            "deviceId": deviceId,
+            "jobId": jobId,
+            "executionRunId": executionRunId,
+            "terminalProofDigest": terminal,
+            "candidateContentDigest": candidate,
+            "custodyRevision": 3,
+            "baselineCommit": String(repeating: "b", count: 40),
+            "acceptedDiffSha256": diff,
+            "changedPathsDigest": paths,
+            "changedPaths": ["Sources/example.swift"],
+            "files": [file],
+            "reviewEvidenceSetDigest": review,
+            "verifierEvidenceDigest": verifier,
+            "pmAcceptanceDigest": pm,
+            "candidateIdentityPreserved": true,
+            "exactBytesRecovered": true,
+            "durableEscrowProven": false,
+            "escrowDigest": escrow,
+        ]
+        return [
+            "id": "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+            "organizationId": organizationId,
+            "workspaceId": workspaceId,
+            "goalId": goalId,
+            "goalVersionId": goalVersionId,
+            "repositoryBindingId": repositoryBindingId,
+            "repositoryId": repositoryId,
+            "deviceId": deviceId,
+            "jobId": jobId,
+            "executionRunId": executionRunId,
+            "pmAcceptanceId": pmAcceptanceId,
+            "terminalProofDigest": terminal,
+            "candidateContentDigest": candidate,
+            "custodyRevision": 3,
+            "baselineCommit": String(repeating: "b", count: 40),
+            "acceptedDiffSha256": diff,
+            "changedPathsDigest": paths,
+            "reviewEvidenceSetDigest": review,
+            "verifierEvidenceDigest": verifier,
+            "pmAcceptanceDigest": pm,
+            "acceptedEscrowDigest": escrow,
+            "durableEscrowProven": false,
+            "manifest": manifest,
+            "requestDigest": String(repeating: "5", count: 64),
+            "auditEventId": "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+            "createdAt": "2026-10-03T00:00:00.000Z",
+        ]
+    }
+
+    private static func externalDurableEscrowAdmissionObject() -> [String: Any] {
+        let identity = acceptedEscrowAuthorityObject()
+        let files = identity["manifest"].flatMap { $0 as? [String: Any] }?["files"] as? [[String: Any]] ?? []
+        let terminal = String(repeating: "a", count: 64)
+        let candidate = String(repeating: "c", count: 64)
+        let escrow = String(repeating: "4", count: 64)
+        return [
+            "schemaVersion": 1,
+            "purpose": "EXTERNAL_DURABLE_ESCROW_ADMISSION",
+            "organizationId": identity["organizationId"]!,
+            "workspaceId": identity["workspaceId"]!,
+            "goalId": identity["goalId"]!,
+            "goalVersionId": identity["goalVersionId"]!,
+            "repositoryBindingId": identity["repositoryBindingId"]!,
+            "repositoryId": identity["repositoryId"]!,
+            "deviceId": identity["deviceId"]!,
+            "jobId": identity["jobId"]!,
+            "executionRunId": identity["executionRunId"]!,
+            "writerLeaseId": "writer-lease-01",
+            "writerEpoch": 2,
+            "writerFencingToken": 3,
+            "terminalProofDigest": terminal,
+            "custodyRevision": 3,
+            "baselineCommit": String(repeating: "b", count: 40),
+            "candidateContentDigest": candidate,
+            "acceptedDiffSha256": String(repeating: "d", count: 64),
+            "changedPathsDigest": String(repeating: "e", count: 64),
+            "acceptedEscrowDigest": escrow,
+            "manifestDigest": escrow,
+            "files": files,
+            "providerAccountScopeDigest": String(repeating: "6", count: 64),
+            "objectIdentityDigest": String(repeating: "7", count: 64),
+            "objectVersionDigest": String(repeating: "8", count: 64),
+            "writeAcknowledgementDigest": String(repeating: "9", count: 64),
+            "writeObjectBytesDigest": candidate,
+            "independentReadbackDigest": String(repeating: "a", count: 64),
+            "readbackObjectBytesDigest": candidate,
+            "durabilityProvenanceDigest": String(repeating: "b", count: 64),
+            "verifiedAt": "2026-10-03T00:00:00.000Z",
+            "durableEscrowProven": true,
+        ]
+    }
+
+    private static func externalDurableTerminalContext() -> DesktopVerifiedTerminalExecutionContext {
+        DesktopVerifiedTerminalExecutionContext(
+            organizationId: "11111111-1111-4111-8111-111111111111",
+            workspaceId: "22222222-2222-4222-8222-222222222222",
+            sessionId: "00000000-0000-4000-8000-000000000001",
+            membershipId: "00000000-0000-4000-8000-000000000002",
+            deviceId: "77777777-7777-4777-8777-777777777777",
+            intentId: "intent-1",
+            repositoryId: "66666666-6666-4666-8666-666666666666",
+            goalId: "33333333-3333-4333-8333-333333333333",
+            goalVersionId: "44444444-4444-4444-8444-444444444444",
+            repositoryBindingId: "55555555-5555-4555-8555-555555555555",
+            authorityRevision: 1,
+            engineeringExecutionJobId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            executionRunId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+            writerLeaseId: "writer-lease-01",
+            writerEpoch: 2,
+            writerFencingToken: 3,
+            expectedHead: String(repeating: "b", count: 40),
+            terminalProofDigest: String(repeating: "a", count: 64),
+            terminalStatus: "COMPLETED",
+            canonicalHead: String(repeating: "b", count: 40),
+            changedPathsDigest: String(repeating: "e", count: 64),
+            candidateContentDigest: String(repeating: "c", count: 64),
+            retainedAt: "2026-10-03T00:00:00.000Z",
+        )
     }
 
     private static func freshSessionWorkContextObject() -> [String: Any] {

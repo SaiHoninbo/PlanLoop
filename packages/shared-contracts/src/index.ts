@@ -50,3 +50,4 @@ export * from "./semanticEvent.js";
 export * from "./resourceLedger.js";
 export * from "./ownerCapabilityProtocolV1.js";
 export * from "./executionOwnerProtocolV2.js";
+export * from "./externalDurableEscrowAdmissionV1.js";

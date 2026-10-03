@@ -40,6 +40,7 @@ import {
   type ClipboardActivation,
   type ComposerSelection,
   type ExpectedComposer,
+  type QuickActionCommandOutcome,
   type QuickActionCommandResult,
   type QuickActionPriorityUiState,
   type QuickActionUiHandle,
@@ -1000,16 +1001,19 @@ export function executeQuickAction(
   selection: ComposerSelection | null,
   streaming: boolean,
   expectedComposer?: ExpectedComposer,
-): QuickActionCommandResult {
+): QuickActionCommandOutcome {
   const health = inspectSelectorHealth(document);
   const currentlyStreaming = streaming || health.messages.some(message => message.dataset.messageStreaming === "true");
   if (health.health !== "HEALTHY") return { status: "BLOCKED", reason: "SELECTOR_UNHEALTHY" };
   if (mode === "send" && currentlyStreaming) return { status: "BLOCKED", reason: "STREAMING" };
-  const fillResult = mode === "fill"
-    ? fillQuickActionComposerWithResult(document, action.prompt, selection, expectedComposer)
-    : fillComposerWithResult(document, action.prompt, selection, expectedComposer);
+  if (mode === "fill") {
+    return fillQuickActionComposerWithResult(document, action.prompt, selection, expectedComposer)
+      .then(fillResult => fillResult.status === "BLOCKED"
+        ? { status: "BLOCKED", reason: fillResult.reason }
+        : { status: "FILLED" });
+  }
+  const fillResult = fillComposerWithResult(document, action.prompt, selection, expectedComposer);
   if (fillResult.status === "BLOCKED") return { status: "BLOCKED", reason: fillResult.reason };
-  if (mode === "fill") return { status: "FILLED" };
   return submitComposer(document, expectedComposer) ? { status: "SENT" } : { status: "BLOCKED", reason: "SEND_UNAVAILABLE" };
 }
 
@@ -1025,6 +1029,7 @@ function quickActionResultMessage(result: QuickActionCommandResult): { message: 
     case "INSERT_REJECTED": return { message: "ChatGPT 暫時未接受這次插入。", tone: "error" };
     case "INSERT_FAILED": return { message: "這次插入狀態無法確認，請先檢查輸入框再重試。", tone: "error" };
     case "PARTIAL_INSERT_ABORTED": return { message: "內容未完整插入，已停止以避免重複。", tone: "error" };
+    case "HOST_COMMIT_NOT_PERSISTED": return { message: "ChatGPT 尚未保留這段提示詞；未送出，請檢查輸入框後再試。", tone: "error" };
     case "STREAMING": return { message: "回答串流中，暫時不能送出。", tone: "error" };
     case "SEND_UNAVAILABLE": return { message: "已插入，但目前無法自動送出。", tone: "error" };
     case "CLIPBOARD_UNAVAILABLE": return { message: "無法讀取剪貼簿，請確認權限後再試。", tone: "error" };

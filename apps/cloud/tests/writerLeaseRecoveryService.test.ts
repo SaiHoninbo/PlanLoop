@@ -6,6 +6,7 @@ import {
   issueWriterLeaseWithinLockedTransaction,
   recoverOrphanedWriter,
   recordWriterLease,
+  recordWriterLeaseTerminal,
   recordWriterLeaseWithinLockedTransaction,
   releaseWriterLease,
   readWriterLeaseCustody,
@@ -20,7 +21,7 @@ const lease = {
   leaseId: "lease-0809",
   ownerId: "writer-0809",
   repositoryBindingId,
-  executionRunId: "run-0809",
+  executionRunId: "99999999-9999-4999-8999-999999999999",
   scopeDigest: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
   expectedHead: "596d4c567197159cf66e525292a3c659f05e0871",
   allowedRelativePaths: ["apps/browser-extension/src", "apps/cloud/src", "packages/shared-contracts"],
@@ -44,6 +45,66 @@ const baseRequest = {
   overlappingPaths: ["apps/browser-extension/src/content/chatgpt/quickActionBar.ts"],
   idempotencyKey: "recovery-idempotency-0809",
 };
+
+const terminalFacts = {
+  terminalProofDigest: "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+  canonicalHead: lease.expectedHead,
+  changedPathsDigest: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+  candidateContentDigest: "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+  executionStatus: "completed" as const,
+};
+
+function integrationProofRequest(forLease = lease) {
+  return {
+    organizationId,
+    workspaceId,
+    repositoryBindingId,
+    goalId: "33333333-3333-4333-8333-333333333333",
+    jobId: "44444444-4444-4444-8444-444444444444",
+    executionRunId: forLease.executionRunId,
+    leaseId: forLease.leaseId,
+    expectedEpoch: forLease.epoch,
+    expectedFencingToken: forLease.fencingToken,
+    expectedLeaseDigest: computeWriterLeaseDigest(forLease),
+    terminalProofDigest: terminalFacts.terminalProofDigest,
+    candidateContentDigest: terminalFacts.candidateContentDigest,
+    integrationCustodyRevision: 1,
+  };
+}
+
+function setIntegrationProof(store: InMemoryWriterLeaseCustodyStore, request = integrationProofRequest(), now = Date.parse("2026-08-27T00:30:00.000Z")) {
+  store.setIntegrationProofForTests({
+    organizationId: request.organizationId,
+    workspaceId: request.workspaceId,
+    repositoryBindingId: request.repositoryBindingId,
+    goalId: request.goalId,
+    jobId: request.jobId,
+    executionRunId: request.executionRunId,
+    writerLeaseId: request.leaseId,
+    writerEpoch: request.expectedEpoch,
+    writerFencingToken: request.expectedFencingToken,
+    terminalProofDigest: request.terminalProofDigest,
+    candidateContentDigest: request.candidateContentDigest,
+    custodyId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    revision: request.integrationCustodyRevision,
+    decisionDigest: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    observedAt: new Date(now - 1_000).toISOString(),
+  });
+}
+
+async function recordTerminal(store: InMemoryWriterLeaseCustodyStore, now = Date.parse("2026-08-27T00:29:00.000Z")) {
+  return recordWriterLeaseTerminal(store, {
+    organizationId,
+    workspaceId,
+    repositoryBindingId,
+    leaseId: lease.leaseId,
+    expectedEpoch: lease.epoch,
+    expectedFencingToken: lease.fencingToken,
+    expectedLeaseDigest: computeWriterLeaseDigest(lease),
+    ...terminalFacts,
+    now,
+  });
+}
 
 describe("Writer lease orphan recovery authority", () => {
   it("allocates admission lease counters from the ledger and recovers the exact request receipt", async () => {
@@ -383,6 +444,9 @@ describe("Writer lease orphan recovery authority", () => {
     const store = new InMemoryWriterLeaseCustodyStore();
     store.seedLease({ organizationId, workspaceId, lease });
     const now = Date.parse("2026-08-27T00:30:00.000Z");
+    await recordTerminal(store);
+    const integration = integrationProofRequest();
+    setIntegrationProof(store, integration, now);
     const released = await releaseWriterLease(store, {
       organizationId,
       workspaceId,
@@ -391,25 +455,79 @@ describe("Writer lease orphan recovery authority", () => {
       expectedEpoch: lease.epoch,
       expectedFencingToken: lease.fencingToken,
       expectedLeaseDigest: computeWriterLeaseDigest(lease),
-      terminalProofDigest: "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
-      canonicalHead: lease.expectedHead,
-      changedPathsDigest: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
-      executionStatus: "completed",
+      ...terminalFacts,
+      integrationProofRequest: integration,
       now,
     });
     expect(released).toMatchObject({ resolutionStatus: "FENCED", writerAuthority: "RELEASED", reason: "LEASE_RELEASED", nextGoalAdmission: "ALLOWED_AFTER_FRESH_BASELINE" });
     await expect(store.listEvents({ organizationId, workspaceId, repositoryBindingId })).resolves.toContainEqual(expect.objectContaining({
       action: "WRITER_LEASE_RELEASED",
       terminal: expect.objectContaining({ executionStatus: "completed" }),
+      integrationProof: expect.objectContaining({ custodyId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", revision: 1 }),
     }));
     const successor = { ...lease, leaseId: "lease-successor-managed", ownerId: "writer-successor-managed", epoch: 5, fencingToken: 9, issuedAt: "2026-08-27T00:31:00.000Z", expiresAt: "2026-08-27T01:31:00.000Z", renewBy: "2026-08-27T01:21:00.000Z" };
     await store.appendEvent({ action: "WRITER_LEASE_ISSUED", organizationId, workspaceId, repositoryBindingId, lease: successor, occurredAt: successor.issuedAt, actorUserId: null, currentEpoch: 5, currentFencingToken: 9, recovery: null, terminal: null });
     await expect(readWriterLeaseCustody(store, { organizationId, workspaceId, repositoryBindingId }, now)).resolves.toMatchObject({ resolutionStatus: "ACTIVE", writerAuthority: "ACTIVE", lease: successor });
   });
 
+  it("keeps the exact terminal WriterLease active until Cloud proves the exact integration revision", async () => {
+    const store = new InMemoryWriterLeaseCustodyStore();
+    store.seedLease({ organizationId, workspaceId, lease });
+    const now = Date.parse("2026-08-27T00:30:00.000Z");
+    const terminal = await recordTerminal(store, now - 2_000);
+    expect(terminal).toMatchObject({ resolutionStatus: "ACTIVE", writerAuthority: "ACTIVE", lease: { leaseId: lease.leaseId, epoch: lease.epoch, fencingToken: lease.fencingToken } });
+
+    const releaseInput = {
+      organizationId,
+      workspaceId,
+      repositoryBindingId,
+      leaseId: lease.leaseId,
+      expectedEpoch: lease.epoch,
+      expectedFencingToken: lease.fencingToken,
+      expectedLeaseDigest: computeWriterLeaseDigest(lease),
+      ...terminalFacts,
+      now,
+    };
+    await expect(releaseWriterLease(store, releaseInput))
+      .rejects.toMatchObject({ code: "WRITER_LEASE_INTEGRATION_CUSTODY_REQUIRED" });
+    await expect(readWriterLeaseCustody(store, { organizationId, workspaceId, repositoryBindingId }, now))
+      .resolves.toMatchObject({ resolutionStatus: "ACTIVE", writerAuthority: "ACTIVE", lease: { leaseId: lease.leaseId } });
+
+    const exactIntegrationRequest = integrationProofRequest();
+    setIntegrationProof(store, {
+      ...exactIntegrationRequest,
+      candidateContentDigest: "0".repeat(64),
+    }, now);
+    await expect(releaseWriterLease(store, {
+      ...releaseInput,
+      integrationProofRequest: exactIntegrationRequest,
+    })).rejects.toMatchObject({ code: "WRITER_LEASE_INTEGRATION_CUSTODY_NOT_PROVEN" });
+    await expect(readWriterLeaseCustody(store, { organizationId, workspaceId, repositoryBindingId }, now))
+      .resolves.toMatchObject({ resolutionStatus: "ACTIVE", writerAuthority: "ACTIVE", lease: { leaseId: lease.leaseId } });
+    await expect(store.listEvents({ organizationId, workspaceId, repositoryBindingId }))
+      .resolves.not.toContainEqual(expect.objectContaining({ action: "WRITER_LEASE_RELEASED" }));
+  });
+
   it("records bounded verification summaries in the existing terminal release ledger", async () => {
     const store = new InMemoryWriterLeaseCustodyStore();
     store.seedLease({ organizationId, workspaceId, lease });
+    const now = Date.parse("2026-08-27T00:30:00.000Z");
+    const testSummary = "Observed 1 test command completion(s): 1 exit 0, 0 non-zero or failed, 0 without an exit code.";
+    await recordWriterLeaseTerminal(store, {
+      organizationId,
+      workspaceId,
+      repositoryBindingId,
+      leaseId: lease.leaseId,
+      expectedEpoch: lease.epoch,
+      expectedFencingToken: lease.fencingToken,
+      expectedLeaseDigest: computeWriterLeaseDigest(lease),
+      ...terminalFacts,
+      testSummary,
+      buildSummary: null,
+      now: now - 1_000,
+    });
+    const integration = integrationProofRequest();
+    setIntegrationProof(store, integration, now);
     await releaseWriterLease(store, {
       organizationId,
       workspaceId,
@@ -418,13 +536,11 @@ describe("Writer lease orphan recovery authority", () => {
       expectedEpoch: lease.epoch,
       expectedFencingToken: lease.fencingToken,
       expectedLeaseDigest: computeWriterLeaseDigest(lease),
-      terminalProofDigest: "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
-      canonicalHead: lease.expectedHead,
-      changedPathsDigest: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
-      executionStatus: "completed",
-      testSummary: "Observed 1 test command completion(s): 1 exit 0, 0 non-zero or failed, 0 without an exit code.",
+      ...terminalFacts,
+      integrationProofRequest: integration,
+      testSummary,
       buildSummary: null,
-      now: Date.parse("2026-08-27T00:30:00.000Z"),
+      now,
     });
     await expect(store.listEvents({ organizationId, workspaceId, repositoryBindingId })).resolves.toContainEqual(expect.objectContaining({
       action: "WRITER_LEASE_RELEASED",

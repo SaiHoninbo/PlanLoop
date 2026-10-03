@@ -13,6 +13,7 @@ export const EXECUTION_OWNER_PROTOCOL_V2 = 2 as const;
 export const EXECUTION_OWNER_V2_OPERATIONS = [
   "execution.runtime-context.read",
   "execution.authority.read",
+  "execution.authority.terminal",
   "execution.authority.release",
 ] as const;
 export type ExecutionOwnerV2Operation = typeof EXECUTION_OWNER_V2_OPERATIONS[number];
@@ -27,6 +28,7 @@ export const EXECUTION_OWNER_V2_REJECTIONS = [
   "OWNER_NOT_READY",
   "AUTHORITY_STALE",
   "LEASE_NOT_ACTIVE",
+  "TERMINAL_REJECTED",
   "RELEASE_REJECTED",
 ] as const;
 export type ExecutionOwnerV2Rejection = typeof EXECUTION_OWNER_V2_REJECTIONS[number];
@@ -60,21 +62,42 @@ export interface ExecutionOwnerV2RequestBase {
   readonly identity: ExecutionOwnerV2Identity;
 }
 
+export interface ExecutionOwnerV2WorkspaceObservation {
+  readonly branchRef: string | null;
+  readonly worktreeStatusDigest: string | null;
+  readonly worktreeState: "CLEAN" | "DIRTY";
+  readonly indexState: "EMPTY" | "CONTAMINATED" | "UNKNOWN";
+  readonly currentHead: string;
+  readonly workspaceIdentity: { readonly pathDigest: string; readonly device: string; readonly inode: string } | null;
+}
+
 export type ExecutionOwnerV2Request =
   | (ExecutionOwnerV2RequestBase & { readonly operation: "execution.runtime-context.read"; readonly requestedPaths: readonly string[] })
   | (ExecutionOwnerV2RequestBase & { readonly operation: "execution.authority.read" })
   | (ExecutionOwnerV2RequestBase & {
+      readonly operation: "execution.authority.terminal";
+      readonly terminalProof: ExecutionOwnerV2TerminalProof;
+    })
+  | (ExecutionOwnerV2RequestBase & {
       readonly operation: "execution.authority.release";
-      readonly terminalProof: {
-        readonly threadId: string;
-        readonly turnId: string;
-        readonly status: "completed" | "interrupted" | "failed" | "cancelled";
-        readonly expectedLeaseDigest: string;
-        readonly terminalProofDigest: string;
-        readonly canonicalHead: string;
-        readonly changedPathsDigest: string;
-      };
+      readonly terminalProof: ExecutionOwnerV2TerminalProof & { readonly integrationCustodyRevision: number };
     });
+
+export interface ExecutionOwnerV2TerminalProof {
+  readonly threadId: string;
+  readonly turnId: string;
+  readonly status: "completed" | "interrupted" | "failed" | "cancelled";
+  readonly expectedLeaseDigest: string;
+  readonly terminalProofDigest: string;
+  readonly canonicalHead: string;
+  readonly changedPathsDigest: string;
+  readonly testSummary?: string | null;
+  readonly buildSummary?: string | null;
+  /** Exact candidate identity persisted by the local sink before terminal recording. */
+  readonly candidateContentDigest?: string;
+  /** Bounded metadata read from the exact isolated workspace before terminal recording. */
+  readonly workspaceObservation?: ExecutionOwnerV2WorkspaceObservation;
+}
 
 const IDENTIFIER = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u;
 const DIGEST = /^[a-f0-9]{64}$/u;
@@ -85,7 +108,14 @@ const IDENTITY_KEYS = new Set([
   "bindingId", "admissionRequestId", "workspaceId", "sessionId", "repositoryId", "goalId", "authorityRevision",
   "deviceId", "executionRunId", "goalVersionId", "planVersionId", "repositoryBindingId", "leaseId", "scopeDigest", "expectedHead", "epoch", "fencingToken",
 ]);
-const TERMINAL_KEYS = new Set(["threadId", "turnId", "status", "expectedLeaseDigest", "terminalProofDigest", "canonicalHead", "changedPathsDigest"]);
+const TERMINAL_KEYS = new Set(["threadId", "turnId", "status", "expectedLeaseDigest", "terminalProofDigest", "canonicalHead", "changedPathsDigest", "testSummary", "buildSummary"]);
+const TERMINAL_KEYS_WITH_CANDIDATE = new Set([...TERMINAL_KEYS, "candidateContentDigest"]);
+const TERMINAL_KEYS_WITH_WORKSPACE = new Set([...TERMINAL_KEYS, "workspaceObservation"]);
+const TERMINAL_KEYS_WITH_CANDIDATE_AND_WORKSPACE = new Set([...TERMINAL_KEYS, "candidateContentDigest", "workspaceObservation"]);
+const RELEASE_TERMINAL_KEYS = new Set([...TERMINAL_KEYS, "integrationCustodyRevision"]);
+const RELEASE_TERMINAL_KEYS_WITH_CANDIDATE = new Set([...TERMINAL_KEYS_WITH_CANDIDATE, "integrationCustodyRevision"]);
+const RELEASE_TERMINAL_KEYS_WITH_WORKSPACE = new Set([...TERMINAL_KEYS_WITH_WORKSPACE, "integrationCustodyRevision"]);
+const RELEASE_TERMINAL_KEYS_WITH_CANDIDATE_AND_WORKSPACE = new Set([...TERMINAL_KEYS_WITH_CANDIDATE_AND_WORKSPACE, "integrationCustodyRevision"]);
 
 function record(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST");
@@ -114,6 +144,29 @@ function positive(value: unknown): number {
 function digest(value: unknown): string {
   if (typeof value !== "string" || !DIGEST.test(value)) throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST");
   return value;
+}
+
+function workspaceObservation(value: unknown): ExecutionOwnerV2WorkspaceObservation {
+  const root = record(value);
+  exactKeys(root, new Set(["branchRef", "worktreeStatusDigest", "worktreeState", "indexState", "currentHead", "workspaceIdentity"]));
+  const branchRef = root.branchRef === null
+    ? null
+    : typeof root.branchRef === "string" && /^[A-Za-z0-9._/-]{1,255}$/u.test(root.branchRef) && !root.branchRef.includes("..")
+      ? root.branchRef
+      : (() => { throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST"); })();
+  const worktreeStatusDigest = root.worktreeStatusDigest === null ? null : digest(root.worktreeStatusDigest);
+  if (root.worktreeState !== "CLEAN" && root.worktreeState !== "DIRTY") throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST");
+  if (root.indexState !== "EMPTY" && root.indexState !== "CONTAMINATED" && root.indexState !== "UNKNOWN") throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST");
+  const currentHead = typeof root.currentHead === "string" && HEAD.test(root.currentHead) ? root.currentHead.toLowerCase() : (() => { throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST"); })();
+  let isolatedWorkspaceIdentity: ExecutionOwnerV2WorkspaceObservation["workspaceIdentity"] = null;
+  if (root.workspaceIdentity !== null) {
+    const identity = record(root.workspaceIdentity);
+    exactKeys(identity, new Set(["pathDigest", "device", "inode"]));
+    if (typeof identity.device !== "string" || !/^\d{1,32}$/u.test(identity.device)
+      || typeof identity.inode !== "string" || !/^\d{1,32}$/u.test(identity.inode)) throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST");
+    isolatedWorkspaceIdentity = { pathDigest: digest(identity.pathDigest), device: identity.device, inode: identity.inode };
+  }
+  return { branchRef, worktreeStatusDigest, worktreeState: root.worktreeState, indexState: root.indexState, currentHead, workspaceIdentity: isolatedWorkspaceIdentity };
 }
 
 export function parseExecutionOwnerV2Request(input: unknown, now = Date.now()): ExecutionOwnerV2Request {
@@ -159,20 +212,53 @@ export function parseExecutionOwnerV2Request(input: unknown, now = Date.now()): 
     if (Object.keys(value).length !== REQUEST_KEYS.size - 2 || "requestedPaths" in value || "terminalProof" in value) throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST");
     return { protocolVersion: 2, requestId, operation: value.operation, requestedAt, requestExpiresAt, identity };
   }
-  if (value.operation !== "execution.authority.release") throw new Error("EXECUTION_OWNER_V2_UNSUPPORTED_OPERATION");
+  if (value.operation !== "execution.authority.terminal" && value.operation !== "execution.authority.release") throw new Error("EXECUTION_OWNER_V2_UNSUPPORTED_OPERATION");
   if (Object.keys(value).length !== REQUEST_KEYS.size - 1 || "requestedPaths" in value) throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST");
   const proof = record(value.terminalProof);
-  exactKeys(proof, TERMINAL_KEYS);
   if (!(proof.status === "completed" || proof.status === "interrupted" || proof.status === "failed" || proof.status === "cancelled")) throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST");
+  const terminalStatus = proof.status as ExecutionOwnerV2TerminalProof["status"];
+  const isRelease = value.operation === "execution.authority.release";
+  const proofKeySets = isRelease
+    ? [RELEASE_TERMINAL_KEYS, RELEASE_TERMINAL_KEYS_WITH_CANDIDATE, RELEASE_TERMINAL_KEYS_WITH_WORKSPACE, RELEASE_TERMINAL_KEYS_WITH_CANDIDATE_AND_WORKSPACE]
+    : [TERMINAL_KEYS, TERMINAL_KEYS_WITH_CANDIDATE, TERMINAL_KEYS_WITH_WORKSPACE, TERMINAL_KEYS_WITH_CANDIDATE_AND_WORKSPACE];
+  const proofKeys = proofKeySets.find(keys => Object.keys(proof).length === keys.size && Object.keys(proof).every(key => keys.has(key)));
+  if (!proofKeys) {
+    throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST");
+  }
+  const hasCandidateContentDigest = Object.prototype.hasOwnProperty.call(proof, "candidateContentDigest");
+  const hasWorkspaceObservation = Object.prototype.hasOwnProperty.call(proof, "workspaceObservation");
+  exactKeys(proof, proofKeys);
   const canonicalHead = typeof proof.canonicalHead === "string" && HEAD.test(proof.canonicalHead) ? proof.canonicalHead.toLowerCase() : (() => { throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST"); })();
-  const operation = value.operation;
+  const candidateContentDigest = hasCandidateContentDigest ? digest(proof.candidateContentDigest) : undefined;
+  const summary = (key: "testSummary" | "buildSummary"): string | null | undefined => {
+    if (!(key in proof)) return undefined;
+    const value = proof[key];
+    if (value === null) return null;
+    if (typeof value !== "string" || value.length === 0 || value.length > 512) throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST");
+    return value;
+  };
+  const testSummary = summary("testSummary");
+  const buildSummary = summary("buildSummary");
+  const isolatedWorkspaceObservation = hasWorkspaceObservation ? workspaceObservation(proof.workspaceObservation) : undefined;
+  if (isolatedWorkspaceObservation && isolatedWorkspaceObservation.currentHead !== canonicalHead) throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST");
+  const terminalProofBase = {
+    threadId: identifier(proof.threadId), turnId: identifier(proof.turnId), status: terminalStatus,
+    expectedLeaseDigest: digest(proof.expectedLeaseDigest), terminalProofDigest: digest(proof.terminalProofDigest),
+    canonicalHead, changedPathsDigest: digest(proof.changedPathsDigest),
+    ...(testSummary !== undefined ? { testSummary } : {}),
+    ...(buildSummary !== undefined ? { buildSummary } : {}),
+    ...(candidateContentDigest ? { candidateContentDigest } : {}),
+    ...(isolatedWorkspaceObservation ? { workspaceObservation: isolatedWorkspaceObservation } : {}),
+  };
+  if (isRelease) {
+    return {
+      protocolVersion: 2, requestId, operation: "execution.authority.release", requestedAt, requestExpiresAt, identity,
+      terminalProof: { ...terminalProofBase, integrationCustodyRevision: positive(proof.integrationCustodyRevision) },
+    };
+  }
   return {
-    protocolVersion: 2, requestId, operation, requestedAt, requestExpiresAt, identity,
-    terminalProof: {
-      threadId: identifier(proof.threadId), turnId: identifier(proof.turnId), status: proof.status,
-      expectedLeaseDigest: digest(proof.expectedLeaseDigest), terminalProofDigest: digest(proof.terminalProofDigest),
-      canonicalHead, changedPathsDigest: digest(proof.changedPathsDigest),
-    },
+    protocolVersion: 2, requestId, operation: "execution.authority.terminal", requestedAt, requestExpiresAt, identity,
+    terminalProof: terminalProofBase,
   };
 }
 

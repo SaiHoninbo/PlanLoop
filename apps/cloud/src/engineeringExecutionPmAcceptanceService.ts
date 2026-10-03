@@ -21,7 +21,8 @@ export interface RecordEngineeringExecutionPmAcceptanceInput {
   reviewedCandidate: {
     custodyRevision: number;
     baselineCommit: string;
-    escrowDigest: string;
+    escrowDigest?: string;
+    candidateContentDigest?: string;
     diffSha256: string;
     changedPathsDigest: string;
   };
@@ -48,6 +49,36 @@ export interface EngineeringExecutionPmAcceptanceReadback extends RecordEngineer
   auditEventId: string;
   decidedAt: string;
   createdAt: string;
+}
+
+export function canonicalEngineeringExecutionPmAcceptanceDecisionV2Bytes(input: {
+  acceptanceId: string;
+  jobId: string;
+  executionRunId: string;
+  terminalProofDigest: string;
+  decision: string;
+  reviewedCustodyRevision: number;
+  reviewedBaselineCommit: string;
+  reviewedCandidateContentDigest: string;
+  reviewedDiffSha256: string;
+  reviewedChangedPathsDigest: string;
+  acceptedClaimCeiling: string | null;
+  verificationId: string;
+  evidenceDigest: string;
+  actorUserId: string;
+  decidedAt: string;
+}): Uint8Array {
+  return canonicalContractBytes("ENGINEERING_EXECUTION_PM_ACCEPTANCE_DECISION_V2", [
+    ["acceptance_id", input.acceptanceId], ["job_id", input.jobId], ["execution_run_id", input.executionRunId],
+    ["terminal_proof_digest", input.terminalProofDigest.toLowerCase()], ["decision", input.decision],
+    ["reviewed_custody_revision", String(input.reviewedCustodyRevision)],
+    ["reviewed_baseline_commit", input.reviewedBaselineCommit.toLowerCase()],
+    ["reviewed_candidate_content_digest", input.reviewedCandidateContentDigest.toLowerCase()],
+    ["reviewed_diff_sha256", input.reviewedDiffSha256.toLowerCase()],
+    ["reviewed_changed_paths_digest", input.reviewedChangedPathsDigest.toLowerCase()],
+    ["accepted_claim_ceiling", input.acceptedClaimCeiling ?? "null"], ["verification_id", input.verificationId],
+    ["evidence_digest", input.evidenceDigest.toLowerCase()], ["actor_user_id", input.actorUserId], ["decided_at", input.decidedAt],
+  ]);
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -87,9 +118,13 @@ function parseInput(input: RecordEngineeringExecutionPmAcceptanceInput): RecordE
     fail("EXECUTION_PM_ACCEPTANCE_REQUEST_INVALID", "accepting decisions require a supported acceptedClaimCeiling", 400);
   }
   if (!accepting && input.acceptedClaimCeiling !== null) fail("EXECUTION_PM_ACCEPTANCE_REQUEST_INVALID", "NOT_ACCEPTED cannot carry an acceptedClaimCeiling", 400);
+  const hasLegacyEscrowIdentity = typeof input.reviewedCandidate?.escrowDigest === "string";
+  const hasCandidateContentIdentity = typeof input.reviewedCandidate?.candidateContentDigest === "string";
   if (!Number.isSafeInteger(input.reviewedCandidate?.custodyRevision) || input.reviewedCandidate.custodyRevision < 1
     || !COMMIT.test(input.reviewedCandidate?.baselineCommit ?? "")
-    || !DIGEST.test(input.reviewedCandidate?.escrowDigest ?? "")
+    || hasLegacyEscrowIdentity === hasCandidateContentIdentity
+    || (hasLegacyEscrowIdentity && !DIGEST.test(input.reviewedCandidate?.escrowDigest ?? ""))
+    || (hasCandidateContentIdentity && !DIGEST.test(input.reviewedCandidate?.candidateContentDigest ?? ""))
     || !DIGEST.test(input.reviewedCandidate?.diffSha256 ?? "")
     || !DIGEST.test(input.reviewedCandidate?.changedPathsDigest ?? "")) {
     fail("EXECUTION_PM_ACCEPTANCE_REQUEST_INVALID", "reviewed candidate identity must be complete and bounded", 400);
@@ -103,7 +138,8 @@ function parseInput(input: RecordEngineeringExecutionPmAcceptanceInput): RecordE
     reviewedCandidate: {
       custodyRevision: input.reviewedCandidate.custodyRevision,
       baselineCommit: input.reviewedCandidate.baselineCommit.toLowerCase(),
-      escrowDigest: input.reviewedCandidate.escrowDigest.toLowerCase(),
+      ...(input.reviewedCandidate.escrowDigest ? { escrowDigest: input.reviewedCandidate.escrowDigest.toLowerCase() } : {}),
+      ...(input.reviewedCandidate.candidateContentDigest ? { candidateContentDigest: input.reviewedCandidate.candidateContentDigest.toLowerCase() } : {}),
       diffSha256: input.reviewedCandidate.diffSha256.toLowerCase(),
       changedPathsDigest: input.reviewedCandidate.changedPathsDigest.toLowerCase(),
     },
@@ -127,12 +163,21 @@ function evidenceScopeMatches(
     && value.terminalProofDigest === terminalProofDigest
     && value.custodyRevision === reviewedCandidate.custodyRevision
     && value.baselineCommit === reviewedCandidate.baselineCommit
-    && value.escrowDigest === reviewedCandidate.escrowDigest
+    && (reviewedCandidate.candidateContentDigest
+      ? value.candidateContentDigest === reviewedCandidate.candidateContentDigest
+      : value.escrowDigest === reviewedCandidate.escrowDigest)
     && value.diffSha256 === reviewedCandidate.diffSha256
     && value.changedPathsDigest === reviewedCandidate.changedPathsDigest;
 }
 
 function readback(row: any): EngineeringExecutionPmAcceptanceReadback {
+  const schemaVersion = row.reviewedCandidateSchemaVersion ?? 1;
+  if ((schemaVersion === 2 && (typeof row.reviewedCandidateContentDigest !== "string" || !DIGEST.test(row.reviewedCandidateContentDigest)
+      || row.reviewedEscrowDigest !== null))
+    || (schemaVersion === 1 && (typeof row.reviewedEscrowDigest !== "string" || !DIGEST.test(row.reviewedEscrowDigest)
+      || row.reviewedCandidateContentDigest !== null))) {
+    fail("EXECUTION_PM_ACCEPTANCE_LEDGER_INTEGRITY_FAILURE", "persisted PM candidate identity is inconsistent", 500);
+  }
   return {
     id: row.id,
     organizationId: row.organizationId,
@@ -148,7 +193,9 @@ function readback(row: any): EngineeringExecutionPmAcceptanceReadback {
     reviewedCandidate: {
       custodyRevision: row.reviewedCustodyRevision,
       baselineCommit: row.reviewedBaselineCommit,
-      escrowDigest: row.reviewedEscrowDigest,
+      ...(schemaVersion === 2
+        ? { candidateContentDigest: row.reviewedCandidateContentDigest }
+        : { escrowDigest: row.reviewedEscrowDigest }),
       diffSha256: row.reviewedDiffSha256,
       changedPathsDigest: row.reviewedChangedPathsDigest,
     },
@@ -169,17 +216,53 @@ function readback(row: any): EngineeringExecutionPmAcceptanceReadback {
   };
 }
 
+/** Rebuild V2 PM evidence bytes from one persisted authoritative decision row. */
+export function materializeEngineeringExecutionPmAcceptanceV2Evidence(row: Record<string, any>): Uint8Array {
+  if (row.reviewedCandidateSchemaVersion !== 2
+    || typeof row.reviewedCandidateContentDigest !== "string"
+    || !DIGEST.test(row.reviewedCandidateContentDigest)
+    || row.reviewedEscrowDigest !== null
+    || typeof row.decisionDigest !== "string" || !DIGEST.test(row.decisionDigest)) {
+    fail("EXECUTION_PM_ACCEPTANCE_V2_REQUIRED", "a persisted V2 candidate-bound PM decision is required");
+  }
+  const bytes = canonicalEngineeringExecutionPmAcceptanceDecisionV2Bytes({
+    acceptanceId: row.id,
+    jobId: row.jobId,
+    executionRunId: row.executionRunId,
+    terminalProofDigest: row.terminalProofDigest,
+    decision: row.decision,
+    reviewedCustodyRevision: row.reviewedCustodyRevision,
+    reviewedBaselineCommit: row.reviewedBaselineCommit,
+    reviewedCandidateContentDigest: row.reviewedCandidateContentDigest,
+    reviewedDiffSha256: row.reviewedDiffSha256,
+    reviewedChangedPathsDigest: row.reviewedChangedPathsDigest,
+    acceptedClaimCeiling: row.acceptedClaimCeiling,
+    verificationId: row.verificationId,
+    evidenceDigest: row.evidenceDigest,
+    actorUserId: row.actorUserId,
+    decidedAt: new Date(row.decidedAt).toISOString(),
+  });
+  if (sha256(bytes) !== row.decisionDigest.toLowerCase()) {
+    fail("EXECUTION_PM_ACCEPTANCE_DECISION_DIGEST_MISMATCH", "persisted PM decision digest does not match its canonical V2 evidence", 500);
+  }
+  return bytes;
+}
+
 export async function recordEngineeringExecutionPmAcceptance(
   prisma: PrismaClient,
   rawInput: RecordEngineeringExecutionPmAcceptanceInput,
 ): Promise<EngineeringExecutionPmAcceptanceReadback> {
   const input = parseInput(rawInput);
   const now = input.now ?? new Date();
-  const requestDigest = canonicalDigest("ENGINEERING_EXECUTION_PM_ACCEPTANCE_REQUEST_V1", [
+  const candidateSchemaVersion = input.reviewedCandidate.candidateContentDigest ? 2 : 1;
+  const requestDigest = canonicalDigest(candidateSchemaVersion === 2 ? "ENGINEERING_EXECUTION_PM_ACCEPTANCE_REQUEST_V2" : "ENGINEERING_EXECUTION_PM_ACCEPTANCE_REQUEST_V1", [
     ["organization_id", input.organizationId], ["workspace_id", input.workspaceId], ["goal_id", input.goalId],
     ["job_id", input.jobId], ["execution_run_id", input.executionRunId], ["terminal_proof_digest", input.terminalProofDigest],
     ["reviewed_custody_revision", String(input.reviewedCandidate.custodyRevision)],
-    ["reviewed_baseline_commit", input.reviewedCandidate.baselineCommit], ["reviewed_escrow_digest", input.reviewedCandidate.escrowDigest],
+    ["reviewed_baseline_commit", input.reviewedCandidate.baselineCommit],
+    ...(candidateSchemaVersion === 2
+      ? [["reviewed_candidate_content_digest", input.reviewedCandidate.candidateContentDigest!] as const]
+      : [["reviewed_escrow_digest", input.reviewedCandidate.escrowDigest!] as const]),
     ["reviewed_diff_sha256", input.reviewedCandidate.diffSha256], ["reviewed_changed_paths_digest", input.reviewedCandidate.changedPathsDigest],
     ["decision", input.decision], ["accepted_claim_ceiling", input.acceptedClaimCeiling ?? "null"], ["verification_id", input.verificationId],
     ["evidence_item_ids", JSON.stringify(input.evidenceItemIds)], ["actor_user_id", input.actorUserId],
@@ -197,7 +280,9 @@ export async function recordEngineeringExecutionPmAcceptance(
     const job = await tx.engineeringExecutionJob.findUnique({ where: { id: input.jobId } });
     if (!job || job.organizationId !== input.organizationId || job.workspaceId !== input.workspaceId || job.goalId !== input.goalId) fail("EXECUTION_JOB_NOT_FOUND", "the execution job is outside the PM acceptance scope", 404);
     const terminal = job.terminalResult as Record<string, unknown> | null;
-    if (job.status !== "COMPLETED" || !terminal || job.executionRunId !== input.executionRunId || terminal.executionRunId !== input.executionRunId || terminal.terminalProofDigest !== input.terminalProofDigest) {
+    if (job.status !== "COMPLETED" || !terminal || job.executionRunId !== input.executionRunId || terminal.executionRunId !== input.executionRunId || terminal.terminalProofDigest !== input.terminalProofDigest
+      || (candidateSchemaVersion === 2 && (typeof terminal.candidateContentDigest !== "string"
+        || terminal.candidateContentDigest.toLowerCase() !== input.reviewedCandidate.candidateContentDigest))) {
       fail("EXECUTION_PM_ACCEPTANCE_TERMINAL_MISMATCH", "PM decision must bind the exact persisted completed terminal result");
     }
 
@@ -248,15 +333,28 @@ export async function recordEngineeringExecutionPmAcceptance(
     const acceptanceId = randomUUID();
     const auditEventId = randomUUID();
     const decidedAt = now;
-    const decisionDigest = canonicalDigest("ENGINEERING_EXECUTION_PM_ACCEPTANCE_DECISION_V1", [
+    const decisionEntries: readonly (readonly [string, string])[] = [
       ["acceptance_id", acceptanceId], ["job_id", job.id], ["execution_run_id", input.executionRunId],
       ["terminal_proof_digest", input.terminalProofDigest], ["decision", input.decision],
       ["reviewed_custody_revision", String(input.reviewedCandidate.custodyRevision)],
-      ["reviewed_baseline_commit", input.reviewedCandidate.baselineCommit], ["reviewed_escrow_digest", input.reviewedCandidate.escrowDigest],
+      ["reviewed_baseline_commit", input.reviewedCandidate.baselineCommit],
+      ...(candidateSchemaVersion === 2
+        ? [["reviewed_candidate_content_digest", input.reviewedCandidate.candidateContentDigest!] as const]
+        : [["reviewed_escrow_digest", input.reviewedCandidate.escrowDigest!] as const]),
       ["reviewed_diff_sha256", input.reviewedCandidate.diffSha256], ["reviewed_changed_paths_digest", input.reviewedCandidate.changedPathsDigest],
       ["accepted_claim_ceiling", input.acceptedClaimCeiling ?? "null"], ["verification_id", verification.id],
       ["evidence_digest", evidenceDigest], ["actor_user_id", input.actorUserId], ["decided_at", decidedAt.toISOString()],
-    ]);
+    ];
+    const decisionDigest = candidateSchemaVersion === 2
+      ? sha256(canonicalEngineeringExecutionPmAcceptanceDecisionV2Bytes({
+          acceptanceId, jobId: job.id, executionRunId: input.executionRunId, terminalProofDigest: input.terminalProofDigest,
+          decision: input.decision, reviewedCustodyRevision: input.reviewedCandidate.custodyRevision,
+          reviewedBaselineCommit: input.reviewedCandidate.baselineCommit, reviewedCandidateContentDigest: input.reviewedCandidate.candidateContentDigest!,
+          reviewedDiffSha256: input.reviewedCandidate.diffSha256, reviewedChangedPathsDigest: input.reviewedCandidate.changedPathsDigest,
+          acceptedClaimCeiling: input.acceptedClaimCeiling, verificationId: verification.id, evidenceDigest, actorUserId: input.actorUserId,
+          decidedAt: decidedAt.toISOString(),
+        }))
+      : canonicalDigest("ENGINEERING_EXECUTION_PM_ACCEPTANCE_DECISION_V1", decisionEntries);
     await tx.auditEvent.create({ data: {
       id: auditEventId,
       organizationId: input.organizationId,
@@ -290,9 +388,11 @@ export async function recordEngineeringExecutionPmAcceptance(
       deviceId: job.targetDeviceId,
       executionRunId: input.executionRunId,
       terminalProofDigest: input.terminalProofDigest,
+      reviewedCandidateSchemaVersion: candidateSchemaVersion,
       reviewedCustodyRevision: input.reviewedCandidate.custodyRevision,
       reviewedBaselineCommit: input.reviewedCandidate.baselineCommit,
-      reviewedEscrowDigest: input.reviewedCandidate.escrowDigest,
+      reviewedEscrowDigest: input.reviewedCandidate.escrowDigest ?? null,
+      reviewedCandidateContentDigest: input.reviewedCandidate.candidateContentDigest ?? null,
       reviewedDiffSha256: input.reviewedCandidate.diffSha256,
       reviewedChangedPathsDigest: input.reviewedCandidate.changedPathsDigest,
       decision: input.decision,

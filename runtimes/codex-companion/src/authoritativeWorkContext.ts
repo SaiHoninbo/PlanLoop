@@ -8,7 +8,7 @@ import {
 } from "./admission.js";
 import { assertBindingIntegrity, type CodexExecutionBinding } from "./executionBinding.js";
 
-export type AuthoritativeWorkContextOperation = "TURN_START" | "INTERRUPT" | "REPLACEMENT" | "RELEASE";
+export type AuthoritativeWorkContextOperation = "TURN_START" | "INTERRUPT" | "REPLACEMENT" | "TERMINAL_RESULT" | "RELEASE";
 export type AuthoritativeWorkContextStatus = "PROVEN" | "NOT_PROVEN" | "MISMATCH" | "UNAVAILABLE";
 
 /** The reader is an injected capability; it owns authentication and Cloud transport. */
@@ -327,7 +327,7 @@ export function projectAuthoritativeWorkContext(
     common.binding = { coherence: common.status, reason: common.reason };
     return common;
   }
-  if (operation === "TURN_START" && writer.status !== "ACTIVE") {
+  if ((operation === "TURN_START" || operation === "TERMINAL_RESULT") && writer.status !== "ACTIVE") {
     common.status = "NOT_PROVEN";
     common.reason = "turn start requires ACTIVE writer custody.";
     common.binding = { coherence: common.status, reason: common.reason };
@@ -376,9 +376,9 @@ export class AuthoritativeWorkContextAdmission implements CodexExecutionAdmissio
     await this.delegate.admitReplacement(request);
   }
 
-  async releaseAfterTerminal(binding: CodexExecutionBinding, proof: TerminalReleaseProof): Promise<void> {
-    await this.require(binding, "RELEASE");
-    await this.delegate.releaseAfterTerminal?.(binding, proof);
+  async recordTerminalAfterTurn(binding: CodexExecutionBinding, proof: TerminalReleaseProof): Promise<void> {
+    await this.require(binding, "TERMINAL_RESULT");
+    await this.delegate.recordTerminalAfterTurn?.(binding, proof);
   }
 
   fence(): void { (this.delegate as unknown as { fence?: () => void }).fence?.(); }

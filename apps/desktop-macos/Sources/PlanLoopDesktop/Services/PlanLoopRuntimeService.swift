@@ -247,11 +247,13 @@ final class PlanLoopRuntimeService: ObservableObject {
         }
         let workspaceRoot: URL
         let codexHomeRoot: URL
+        let candidateBytesRoot: URL
         do {
             workspaceRoot = try companionWorkspaceRoot.prepare()
             codexHomeRoot = try companionWorkspaceRoot.prepareCodexHome()
+            candidateBytesRoot = try companionWorkspaceRoot.prepareCandidateBytesRoot()
         } catch {
-            fail("Desktop 管理的 Companion workspace／Codex home 無法安全初始化：\(error.localizedDescription)")
+            fail("Desktop 管理的 Companion workspace／Codex home／candidate bytes store 無法安全初始化：\(error.localizedDescription)")
             return false
         }
         do {
@@ -267,6 +269,7 @@ final class PlanLoopRuntimeService: ObservableObject {
                     canonicalRepositoryPath: canonicalRepositoryPath,
                     isolatedWorkspaceRoot: workspaceRoot.path,
                     runtimeDirectory: runtimeDirectory.path,
+                    candidateBytesRoot: candidateBytesRoot.path,
                     ownerCapabilitySocketPath: (ownerCapabilitySocketPath ?? OwnerCapabilitySocketAdapter.defaultSocketPath()).path,
                 ),
                 currentDirectoryURL: workspaceRoot,
@@ -295,6 +298,7 @@ final class PlanLoopRuntimeService: ObservableObject {
         canonicalRepositoryPath: String? = nil,
         isolatedWorkspaceRoot: String? = nil,
         runtimeDirectory: String? = nil,
+        candidateBytesRoot: String? = nil,
         ownerCapabilitySocketPath: String? = nil,
     ) -> [String: String] {
         var environment = [
@@ -307,6 +311,7 @@ final class PlanLoopRuntimeService: ObservableObject {
         if let canonicalRepositoryPath { environment["PLANLOOP_CANONICAL_REPOSITORY_PATH"] = canonicalRepositoryPath }
         if let isolatedWorkspaceRoot { environment["PLANLOOP_ISOLATED_WORKSPACE_ROOT"] = isolatedWorkspaceRoot }
         if let runtimeDirectory { environment["PLANLOOP_RUNTIME_DIRECTORY"] = runtimeDirectory }
+        if let candidateBytesRoot { environment["PLANLOOP_CANDIDATE_BYTES_ROOT"] = candidateBytesRoot }
         if let ownerCapabilitySocketPath { environment["PLANLOOP_OWNER_CAPABILITY_SOCKET"] = ownerCapabilitySocketPath }
         return environment
     }
