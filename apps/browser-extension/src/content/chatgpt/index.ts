@@ -1004,7 +1004,10 @@ export function executeQuickAction(
   const currentlyStreaming = streaming || health.messages.some(message => message.dataset.messageStreaming === "true");
   if (health.health !== "HEALTHY") return { status: "BLOCKED", reason: "SELECTOR_UNHEALTHY" };
   if (mode === "send" && currentlyStreaming) return { status: "BLOCKED", reason: "STREAMING" };
-  const fillResult = fillComposerWithResult(document, action.prompt, selection, expectedComposer);
+  const insertionText = mode === "fill"
+    ? `${action.prompt.replace(/(?:\r?\n)+$/, "")}\n`
+    : action.prompt;
+  const fillResult = fillComposerWithResult(document, insertionText, selection, expectedComposer);
   if (fillResult.status === "BLOCKED") return { status: "BLOCKED", reason: fillResult.reason };
   if (mode === "fill") return { status: "FILLED" };
   return submitComposer(document, expectedComposer) ? { status: "SENT" } : { status: "BLOCKED", reason: "SEND_UNAVAILABLE" };
