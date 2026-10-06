@@ -6,12 +6,19 @@ WORKDIR /app
 # the package's local file: dependencies resolve exactly as they do in the repo.
 COPY . .
 
-RUN npm ci --prefix packages/shared-contracts \
-  && npm run build --prefix packages/shared-contracts \
-  && npm ci --prefix packages/planloop-review-skills \
-  && npm run build --prefix packages/planloop-review-skills \
-  && npm ci --prefix components/planloop-mcp \
-  && npm run build --prefix components/planloop-mcp
+RUN for file in \
+    packages/shared-contracts/package-lock.json \
+    packages/planloop-review-skills/package-lock.json \
+    components/planloop-mcp/package-lock.json; do \
+      test -f "$file" || { echo "Missing build input: $file"; exit 1; }; \
+    done
+
+RUN npm ci --prefix packages/shared-contracts
+RUN npm run build --prefix packages/shared-contracts
+RUN npm ci --prefix packages/planloop-review-skills
+RUN npm run build --prefix packages/planloop-review-skills
+RUN npm ci --prefix components/planloop-mcp
+RUN npm run build --prefix components/planloop-mcp
 
 ENV NODE_ENV=production
 
