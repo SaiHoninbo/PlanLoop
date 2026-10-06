@@ -12,6 +12,12 @@ output
 apps/browser-extension
 apps/desktop-macos
 components
+!components/
+!components/planloop-mcp/
+!components/planloop-mcp/**
+components/planloop-mcp/**/node_modules
+components/planloop-mcp/**/dist
+components/planloop-mcp/**/.build
 docs
 migration
 *.log
