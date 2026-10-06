@@ -60,11 +60,10 @@ const NATIVE_TEXT_SEND_TIMEOUT_MS = 15_000;
 const NATIVE_PASTED_TEXT_SEND_TIMEOUT_MS = 60_000;
 const NATIVE_TEXT_RECEIPT_TTL_MS = 30_000;
 // ChatGPT can return false from execCommand("paste") immediately and only
-// commit its native image tile after several React/render cycles. Keep this
-// image-only grace bounded but long enough to consume a late native tile before
-// compatibility file-input fallback;
-// text/card acceptance paths do not pay this delay.
-const NATIVE_IMAGE_RECHECK_GRACE_MS = 45_000;
+// commit its native image tile after several React/render cycles. Preserve the
+// verified 5.5-second late-tile window, then allow the compatibility file
+// input fallback; text/card acceptance paths do not pay this delay.
+const NATIVE_IMAGE_RECHECK_GRACE_MS = 6_000;
 const NATIVE_IMAGE_MIXED_RECHECK_GRACE_MS = 6_000;
 // An explicit native acceptance with no classified mutation remains
 // fail-closed. A shorter discovery window still covers hosts that materialize
@@ -84,6 +83,10 @@ const REJECTED_NATIVE_TEXT_CARD_RECHECK_MS = 1_200;
 // by the host paste/card pipeline; silently inserting the full string would
 // recreate the 1.0.2 renderer freeze when the native route is unavailable.
 const MAX_CUSTOM_TEXT_FALLBACK_LENGTH = 32 * 1024;
+const ATTACHMENT_NATIVE_SEND_TARGET_OPTIONS: NativeComposerSendTargetOptions = {
+  allowUnscopedNativeFallback: true,
+  allowButtonReplacement: true,
+};
 const RICH_HANDOFF_INDICATOR_SELECTOR = [
   "[data-attachment-id]",
   "[data-file-id]",
@@ -706,13 +709,15 @@ async function finishNativeMutation(
   if (!isComposerActivationCurrent(document, binding)) {
     return finishResult(options.diagnostics, { status: "BLOCKED", reason: "SEND_UNAVAILABLE" });
   }
-  const longTextDeadlineApplies = mode === "send"
+  const attachmentSendTargetApplies = mode === "send"
+    && (mutation.kind === "PASTED_TEXT_CARD" || mutation.kind === "IMAGE_ATTACHMENT");
+  const longTextDeadlineApplies = attachmentSendTargetApplies
     && mutation.kind === "PASTED_TEXT_CARD";
   const sendWaitTimeoutMs = longTextDeadlineApplies
     ? remainingNativePastedTextSendMs(transactionStartedAt ?? Date.now(), options)
     : options.sendTimeoutMs ?? NATIVE_TEXT_SEND_TIMEOUT_MS;
-  const sendTargetOptions: NativeComposerSendTargetOptions | undefined = longTextDeadlineApplies
-    ? { allowUnscopedNativeFallback: true, allowButtonReplacement: true }
+  const sendTargetOptions: NativeComposerSendTargetOptions | undefined = attachmentSendTargetApplies
+    ? ATTACHMENT_NATIVE_SEND_TARGET_OPTIONS
     : undefined;
   if (longTextDeadlineApplies && sendWaitTimeoutMs <= 0) {
     if (nativeAttachmentObservation

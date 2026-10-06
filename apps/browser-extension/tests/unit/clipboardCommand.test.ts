@@ -908,6 +908,27 @@ describe("one-click clipboard image command", () => {
     ]));
   });
 
+  it("sends an accepted image through a unique host send button outside the composer shell", async () => {
+    const fixture = commandFixture();
+    const composerForm = fixture.composer.closest("form")!;
+    composerForm.after(fixture.send);
+    const host = installReadyAttachmentHost(fixture, 10);
+    const sendClick = vi.fn();
+    fixture.send.addEventListener("click", sendClick);
+    const read = vi.fn(async () => [imageItem(fixture.dom)]);
+
+    const result = await executeClipboardCommand(fixture.dom.window.document, "send", null, false, { read }, {
+      attachmentTimeoutMs: 500,
+      sendTimeoutMs: 500,
+    });
+
+    expect(result).toEqual({ status: "SENT" });
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(host.changeCount()).toBe(1);
+    expect(fixture.assignedFiles).toHaveLength(1);
+    expect(sendClick).toHaveBeenCalledTimes(1);
+  });
+
   it("sends a positively accepted image while upload is still busy", async () => {
     const fixture = commandFixture();
     fixture.send.disabled = false;

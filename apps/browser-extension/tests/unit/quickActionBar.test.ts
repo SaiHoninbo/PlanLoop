@@ -1304,6 +1304,33 @@ describe("quick action composer insertion", () => {
     dom.window.close();
   });
 
+  it("accepts a React-replaced host send button during attachment readiness", async () => {
+    vi.useFakeTimers();
+    const dom = createDom(`
+      <form>
+        <textarea aria-label="Message"></textarea>
+        <button type="button" data-testid="send-button">original</button>
+      </form>
+    `);
+    const composer = dom.window.document.querySelector<HTMLTextAreaElement>("textarea")!;
+    const original = dom.window.document.querySelector<HTMLButtonElement>("[data-testid='send-button']")!;
+    markRendered(original);
+    const options = { allowButtonReplacement: true };
+    const pending = waitForNativeComposerSendTarget(dom.window.document, composer, 200, options);
+
+    const replacement = original.cloneNode(true) as HTMLButtonElement;
+    markRendered(replacement);
+    const clicked = vi.fn();
+    replacement.addEventListener("click", clicked);
+    original.replaceWith(replacement);
+
+    const target = await pending;
+    expect(target?.button).toBe(original);
+    expect(submitNativeComposerTarget(dom.window.document, target!, options)).toBe(true);
+    expect(clicked).toHaveBeenCalledTimes(1);
+    dom.window.close();
+  });
+
   it("abandons a connected composer when a replacement becomes authoritative", async () => {
     vi.useFakeTimers();
     const dom = createDom(`

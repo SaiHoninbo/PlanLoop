@@ -2316,7 +2316,7 @@ export async function waitForNativeComposerSendTarget(
       frame = null;
       if (settled) return;
       const target = resolveNativeComposerSendTarget(document, composer, options);
-      if (target && previousButton === target.button) {
+      if (target && (options.allowButtonReplacement || previousButton === target.button)) {
         finish(target);
         return;
       }
