@@ -63,6 +63,7 @@ import {
   changeNativeHumanPassword,
   completeNativeHumanToken,
   normalizeCanonicalHumanEmail,
+  readNativeHumanAuthorizationServerMetadata,
   readNativeHumanProviderMetadata,
   requestNativeHumanVerificationCode,
   resolveNativeHumanPrincipalByEmail,
@@ -124,6 +125,7 @@ const humanAuthorizationQuerySchema = z.object({
   redirect_uri: z.string(),
   scope: z.string(),
   audience: z.string().optional(),
+  resource: z.string().max(2_048).optional(),
   state: z.string(),
   code_challenge: z.string(),
   code_challenge_method: z.string(),
@@ -135,7 +137,8 @@ const humanTokenSchema = z.object({
   code: z.string(),
   redirect_uri: z.string(),
   code_verifier: z.string(),
-  state: z.string(),
+  state: z.string().optional(),
+  resource: z.string().max(2_048).optional(),
 }).strict();
 
 const nativeHumanVerificationQuerySchema = z.object({
@@ -1040,6 +1043,17 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
     }
   });
 
+  app.get("/.well-known/oauth-authorization-server", async (_request, reply) => {
+    reply.header("cache-control", "no-store");
+    if (!dependencies.nativeHumanAuth) return reply.code(503).send({ error: "OAUTH_NOT_CONFIGURED" });
+    try {
+      return reply.send(readNativeHumanAuthorizationServerMetadata(dependencies.nativeHumanAuth));
+    } catch (error) {
+      const domain = asCloudError(error, "OAUTH_NOT_CONFIGURED", 503);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
   /** Product OAuth always uses PlanLoop native identity and the existing PKCE contract. */
   app.get("/v1/auth/human/authorize", async (request, reply) => {
     try {
@@ -1052,6 +1066,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
         redirectUri: query.redirect_uri,
         scope: query.scope,
         audience: query.audience,
+        resource: query.resource,
         state: query.state,
         codeChallenge: query.code_challenge,
         codeChallengeMethod: query.code_challenge_method,
@@ -1074,7 +1089,8 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
         code: parsed.code,
         redirectUri: parsed.redirect_uri,
         codeVerifier: parsed.code_verifier,
-        state: parsed.state,
+        ...(parsed.state !== undefined ? { state: parsed.state } : {}),
+        resource: parsed.resource,
       } satisfies NativeHumanTokenRequest));
     } catch (error) {
       const domain = asCloudError(error, "HUMAN_AUTH_TOKEN_REJECTED", 400);

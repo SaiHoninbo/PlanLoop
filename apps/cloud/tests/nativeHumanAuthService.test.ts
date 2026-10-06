@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { decodeJwt } from "jose";
 import { describe, expect, it } from "vitest";
 import {
   completeNativeHumanToken,
@@ -7,6 +8,7 @@ import {
   normalizeCanonicalHumanEmail,
   PLANLOOP_NATIVE_HUMAN_AUTH_PROVIDER_ID,
   requestNativeHumanVerificationCode,
+  readNativeHumanAuthorizationServerMetadata,
   resolveNativeHumanOperatorPrincipal,
   startNativeHumanAuthorization,
   validateNativePlanLoopHumanBearer,
@@ -65,6 +67,62 @@ async function begin(runtimeValue: NativeHumanAuthRuntime) {
 }
 
 describe("PlanLoop-native human auth state machine", () => {
+  it("publishes conservative OAuth discovery and binds the configured ChatGPT client to its exact MCP resource", async () => {
+    const resource = "https://planloop-staging.up.railway.app/mcp";
+    const clientId = "chatgpt-staging-test-client";
+    const redirectUri = "https://chatgpt.com/connector/oauth/test-callback-id";
+    const service = runtime();
+    service.config = { ...service.config, audience: resource, chatgptMcpClient: { clientId, redirectUri } };
+
+    expect(readNativeHumanAuthorizationServerMetadata(service)).toEqual({
+      issuer,
+      authorization_endpoint: `${issuer}/v1/auth/human/authorize`,
+      token_endpoint: `${issuer}/v1/auth/human/token`,
+      response_types_supported: ["code"],
+      grant_types_supported: ["authorization_code"],
+      token_endpoint_auth_methods_supported: ["none"],
+      code_challenge_methods_supported: ["S256"],
+      scopes_supported: ["openid", "profile"],
+    });
+    const metadata = readNativeHumanAuthorizationServerMetadata(service);
+    expect(metadata).not.toHaveProperty("authorization_response_iss_parameter_supported");
+    expect(metadata).not.toHaveProperty("client_id_metadata_document_supported");
+    expect(metadata).not.toHaveProperty("registration_endpoint");
+
+    const request = {
+      responseType: "code",
+      clientId,
+      redirectUri,
+      scope: "openid profile",
+      resource,
+      state: "chatgpt-staging-state",
+      codeChallenge: challenge,
+      codeChallengeMethod: "S256",
+    };
+    await expect(startNativeHumanAuthorization(service, { ...request, resource: "https://production.example/mcp" }))
+      .rejects.toMatchObject({ code: "HUMAN_AUTH_REQUEST_INVALID" });
+    await expect(startNativeHumanAuthorization(service, { ...request, resource: undefined }))
+      .rejects.toMatchObject({ code: "HUMAN_AUTH_REQUEST_INVALID" });
+    await expect(startNativeHumanAuthorization(service, { ...request, redirectUri: "https://chatgpt.com/connector/oauth/other-callback" }))
+      .rejects.toMatchObject({ code: "HUMAN_AUTH_REQUEST_INVALID" });
+
+    const started = await startNativeHumanAuthorization(service, request);
+    await requestNativeHumanVerificationCode(service, { transactionId: started.transactionId, state: started.state, email });
+    const verified = await verifyNativeHumanChallenge(service, { transactionId: started.transactionId, state: started.state, email, code: "123456" });
+    await expect(completeNativeHumanToken(service, {
+      grantType: "authorization_code", clientId, code: verified.code, redirectUri, codeVerifier: verifier, state: verified.state,
+      resource: "https://production.example/mcp",
+    })).rejects.toMatchObject({ code: "HUMAN_AUTH_TOKEN_REQUEST_INVALID" });
+    await expect(completeNativeHumanToken(service, {
+      grantType: "authorization_code", clientId, code: verified.code, redirectUri, codeVerifier: verifier, state: "wrong-state", resource,
+    })).rejects.toMatchObject({ code: "HUMAN_AUTH_STATE_INVALID" });
+    const token = await completeNativeHumanToken(service, {
+      grantType: "authorization_code", clientId, code: verified.code, redirectUri, codeVerifier: verifier, resource,
+    });
+    expect(decodeJwt(token.access_token).aud).toBe(resource);
+    await expect(validateNativePlanLoopHumanBearer(token.access_token, service)).resolves.toMatchObject({ organizationId });
+  });
+
   it("normalizes canonical email, sends a bounded code, consumes it once, and issues a native bearer", async () => {
     const messages: Array<{ recipientEmail: string; code: string; expiresAt: string }> = [];
     const service = runtime({ delivery: { sendVerificationCode: async (input) => { messages.push(input); } } });

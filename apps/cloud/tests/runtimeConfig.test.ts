@@ -60,6 +60,35 @@ describe("cloud runtime configuration", () => {
     expect(runtime.delivery?.constructor.name).toBe("CloudflareEmailVerificationDelivery");
   });
 
+  it("loads only an exact ChatGPT callback-ID client pair for the native MCP OAuth adapter", () => {
+    const base = {
+      NODE_ENV: "staging",
+      DATABASE_URL: "postgresql://staging",
+      SUBJECT_HASH_SECRET_V1: "12345678901234567890123456789012",
+      PLANLOOP_NATIVE_HUMAN_AUTH_ENABLED: "true",
+      PLANLOOP_NATIVE_HUMAN_AUTH_ISSUER: "https://planloop-staging.up.railway.app",
+      PLANLOOP_NATIVE_HUMAN_AUTH_AUDIENCE: "https://planloop-staging.up.railway.app/mcp",
+      PLANLOOP_NATIVE_HUMAN_AUTH_ORGANIZATION_ID: "00000000-0000-4000-8000-000000000001",
+      PLANLOOP_NATIVE_HUMAN_AUTH_SIGNING_SECRET_V1: "native-signing-secret-32-bytes-long!",
+      PLANLOOP_CLOUDFLARE_EMAIL_ACCOUNT_ID: "account-1",
+      PLANLOOP_NATIVE_HUMAN_AUTH_FROM_ADDRESS: "no-reply@example.test",
+      PLANLOOP_NATIVE_HUMAN_AUTH_MCP_CLIENT_ID: "chatgpt-staging-test-client",
+      PLANLOOP_NATIVE_HUMAN_AUTH_MCP_REDIRECT_URI: "https://chatgpt.com/connector/oauth/test-callback-id",
+    };
+
+    expect(loadRuntimeConfig(base).nativeHumanAuth).toMatchObject({
+      audience: "https://planloop-staging.up.railway.app/mcp",
+      chatgptMcpClient: {
+        clientId: "chatgpt-staging-test-client",
+        redirectUri: "https://chatgpt.com/connector/oauth/test-callback-id",
+      },
+    });
+    expect(() => loadRuntimeConfig({ ...base, PLANLOOP_NATIVE_HUMAN_AUTH_MCP_REDIRECT_URI: "https://attacker.example/callback" }))
+      .toThrowError("must be the exact ChatGPT callback-ID redirect URI");
+    expect(() => loadRuntimeConfig({ ...base, PLANLOOP_NATIVE_HUMAN_AUTH_MCP_CLIENT_ID: "" }))
+      .toThrowError("must be configured together");
+  });
+
   it("loads password authentication only as an explicit native-auth factor", () => {
     const config = loadRuntimeConfig({
       NODE_ENV: "test",

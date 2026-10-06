@@ -173,6 +173,8 @@ export interface NativeHumanAuthConfig {
   issuer: string;
   audience: string;
   organizationId: string;
+  /** Optional single, preconfigured ChatGPT staging MCP OAuth client. */
+  chatgptMcpClient?: { clientId: string; redirectUri: string };
   /** Retained for surrounding runtime compatibility; native lookup never derives it. */
   subjectHashSecret: string;
   signingSecret: string;
@@ -212,6 +214,21 @@ export function readNativeHumanProviderMetadata(runtime: NativeHumanAuthRuntime)
   };
 }
 
+/** Standard OAuth authorization-server discovery over the existing native auth issuer. */
+export function readNativeHumanAuthorizationServerMetadata(runtime: NativeHumanAuthRuntime): Record<string, unknown> {
+  assertConfigured(runtime);
+  return {
+    issuer: runtime.config.issuer,
+    authorization_endpoint: new URL("/v1/auth/human/authorize", runtime.config.issuer).toString(),
+    token_endpoint: new URL("/v1/auth/human/token", runtime.config.issuer).toString(),
+    response_types_supported: ["code"],
+    grant_types_supported: ["authorization_code"],
+    token_endpoint_auth_methods_supported: ["none"],
+    code_challenge_methods_supported: ["S256"],
+    scopes_supported: ["openid", "profile"],
+  };
+}
+
 export interface NativeHumanAuthMembershipResolver {
   resolveMembership(identity: ValidatedCloudIdentity, workspaceId: string): Promise<{
     membershipActive: boolean;
@@ -226,6 +243,7 @@ export interface NativeHumanAuthorizationRequest {
   redirectUri: string;
   scope: string;
   audience?: string;
+  resource?: string;
   state: string;
   codeChallenge: string;
   codeChallengeMethod: string;
@@ -282,7 +300,9 @@ export interface NativeHumanTokenRequest {
   code: string;
   redirectUri: string;
   codeVerifier: string;
-  state: string;
+  /** Authorization response state is already bound into the one-time code. */
+  state?: string;
+  resource?: string;
 }
 export interface NativeHumanTokenResponse {
   access_token: string;
@@ -392,21 +412,30 @@ function nativeWebRedirectUri(runtime: NativeHumanAuthRuntime): string {
 }
 function isNativeClientRedirect(runtime: NativeHumanAuthRuntime, clientId: string, redirectUri: string): boolean {
   return (clientId === PLANLOOP_NATIVE_HUMAN_AUTH_CLIENT_ID && redirectUri === PLANLOOP_NATIVE_HUMAN_AUTH_REDIRECT_URI)
-    || (clientId === PLANLOOP_NATIVE_HUMAN_AUTH_WEB_CLIENT_ID && redirectUri === nativeWebRedirectUri(runtime));
+    || (clientId === PLANLOOP_NATIVE_HUMAN_AUTH_WEB_CLIENT_ID && redirectUri === nativeWebRedirectUri(runtime))
+    || (clientId === runtime.config.chatgptMcpClient?.clientId && redirectUri === runtime.config.chatgptMcpClient.redirectUri);
+}
+function assertOAuthResource(clientId: string, resource: string | undefined, runtime: NativeHumanAuthRuntime, errorCode: string): void {
+  const isConfiguredMcpClient = clientId === runtime.config.chatgptMcpClient?.clientId;
+  if ((isConfiguredMcpClient && resource !== runtime.config.audience) || (resource !== undefined && resource !== runtime.config.audience)) {
+    throw new CloudDomainError(errorCode, "the OAuth resource is invalid", 400);
+  }
 }
 function assertAuthorizationRequest(request: NativeHumanAuthorizationRequest, runtime: NativeHumanAuthRuntime): void {
   if (request.responseType !== "code" || !isNativeClientRedirect(runtime, request.clientId, request.redirectUri) || request.codeChallengeMethod !== "S256" || (request.audience !== undefined && request.audience !== runtime.config.audience)) {
     throw new CloudDomainError("HUMAN_AUTH_REQUEST_INVALID", "the native OAuth contract is invalid", 400);
   }
+  assertOAuthResource(request.clientId, request.resource, runtime, "HUMAN_AUTH_REQUEST_INVALID");
   assertSafeText(request.state, "state", STATE_MAX_BYTES);
   assertSafeText(request.codeChallenge, "code_challenge", 128);
   if (!/^[A-Za-z0-9_-]{43,128}$/u.test(request.codeChallenge) || !request.scope.split(/\s+/u).includes("openid")) throw new CloudDomainError("HUMAN_AUTH_REQUEST_INVALID", "the native OAuth contract is invalid", 400);
 }
 function assertTokenRequest(request: NativeHumanTokenRequest, runtime: NativeHumanAuthRuntime): void {
   if (request.grantType !== "authorization_code" || !isNativeClientRedirect(runtime, request.clientId, request.redirectUri)) throw new CloudDomainError("HUMAN_AUTH_TOKEN_REQUEST_INVALID", "the native token contract is invalid", 400);
+  assertOAuthResource(request.clientId, request.resource, runtime, "HUMAN_AUTH_TOKEN_REQUEST_INVALID");
   assertSafeText(request.code, "code", 4_096);
   assertSafeText(request.codeVerifier, "code_verifier", CODE_VERIFIER_MAX_BYTES);
-  assertSafeText(request.state, "state", STATE_MAX_BYTES);
+  if (request.state !== undefined) assertSafeText(request.state, "state", STATE_MAX_BYTES);
 }
 
 /** Canonical email policy: NFKC, trim, lowercase, no provider-specific rewriting. */
@@ -776,7 +805,9 @@ export async function completeNativeHumanToken(runtime: NativeHumanAuthRuntime, 
   assertConfigured(runtime);
   assertTokenRequest(request, runtime);
   const claims = await decodeNativeAuthorizationCode(runtime, request.code);
-  if (!timingSafeStringEqual(claims.state_hash, stateHash(runtime, request.state))) throw new CloudDomainError("HUMAN_AUTH_STATE_INVALID", "human auth state is invalid", 401);
+  if (request.state !== undefined && !timingSafeStringEqual(claims.state_hash, stateHash(runtime, request.state))) {
+    throw new CloudDomainError("HUMAN_AUTH_STATE_INVALID", "human auth state is invalid", 401);
+  }
   assertPkce(request.codeVerifier, claims.code_challenge);
   const now = nowMs(runtime);
   const challenge = await runtime.store.consumeAuthorizationCode({ authorizationCodeHash: authorizationCodeHash(runtime, request.code), now });

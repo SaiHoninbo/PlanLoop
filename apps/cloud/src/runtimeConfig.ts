@@ -291,6 +291,26 @@ function loadNativeHumanAuthConfig(
   const signingSecret = requiredEnv(env, "PLANLOOP_NATIVE_HUMAN_AUTH_SIGNING_SECRET_V1", gate);
   if (Buffer.byteLength(signingSecret, "utf8") < 32) throw new Error("PLANLOOP_NATIVE_HUMAN_AUTH_SIGNING_SECRET_V1 must contain at least 256 bits");
   if (!subjectHashSecret) throw new Error(`${gate} requires SUBJECT_HASH_SECRET_V1`);
+  const chatgptClientId = env.PLANLOOP_NATIVE_HUMAN_AUTH_MCP_CLIENT_ID?.trim() || undefined;
+  const chatgptRedirectUri = env.PLANLOOP_NATIVE_HUMAN_AUTH_MCP_REDIRECT_URI?.trim() || undefined;
+  if (Boolean(chatgptClientId) !== Boolean(chatgptRedirectUri)) {
+    throw new Error("PLANLOOP_NATIVE_HUMAN_AUTH_MCP_CLIENT_ID and PLANLOOP_NATIVE_HUMAN_AUTH_MCP_REDIRECT_URI must be configured together");
+  }
+  let chatgptMcpClient: NativeHumanAuthConfig["chatgptMcpClient"];
+  if (chatgptClientId && chatgptRedirectUri) {
+    if (Buffer.byteLength(chatgptClientId, "utf8") > 2_048 || /[\u0000-\u001f\u007f]/u.test(chatgptClientId)) {
+      throw new Error("PLANLOOP_NATIVE_HUMAN_AUTH_MCP_CLIENT_ID is invalid");
+    }
+    try {
+      const callback = new URL(chatgptRedirectUri);
+      if (callback.protocol !== "https:" || callback.hostname !== "chatgpt.com" || callback.username || callback.password || callback.search || callback.hash || !/^\/connector\/oauth\/[^/]+$/u.test(callback.pathname) || callback.toString() !== chatgptRedirectUri) {
+        throw new Error("unsafe callback");
+      }
+    } catch {
+      throw new Error("PLANLOOP_NATIVE_HUMAN_AUTH_MCP_REDIRECT_URI must be the exact ChatGPT callback-ID redirect URI");
+    }
+    chatgptMcpClient = { clientId: chatgptClientId, redirectUri: chatgptRedirectUri };
+  }
   const deliveryKind = (env.PLANLOOP_NATIVE_HUMAN_AUTH_DELIVERY ?? "CLOUDFLARE_EMAIL_SERVICE_REST_V1").trim().toUpperCase();
   if (deliveryKind !== "CLOUDFLARE_EMAIL_SERVICE_REST_V1") throw new Error("PLANLOOP_NATIVE_HUMAN_AUTH_DELIVERY must be CLOUDFLARE_EMAIL_SERVICE_REST_V1");
   const accountId = requiredEnv(env, "PLANLOOP_CLOUDFLARE_EMAIL_ACCOUNT_ID", gate).trim();
@@ -306,6 +326,7 @@ function loadNativeHumanAuthConfig(
       issuer,
       audience,
       organizationId,
+      ...(chatgptMcpClient ? { chatgptMcpClient } : {}),
       subjectHashSecret,
       signingSecret,
     },

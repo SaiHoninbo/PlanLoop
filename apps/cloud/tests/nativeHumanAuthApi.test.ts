@@ -6,7 +6,10 @@ import { InMemoryProviderCandidateStore } from "../src/providerBinding.js";
 import {
   InMemoryNativeHumanAuthIdentityStore,
   InMemoryNativeHumanAuthStore,
+  requestNativeHumanVerificationCode,
+  startNativeHumanAuthorization,
   type NativeHumanAuthRuntime,
+  verifyNativeHumanChallenge,
 } from "../src/nativeHumanAuthService.js";
 import { InMemoryPasswordCredentialLifecycleStore, verifyPlanLoopPassword } from "../src/passwordAuthService.js";
 
@@ -42,6 +45,98 @@ function runtime(nowRef: { value: number } = { value: 1_700_000_000_000 }): Nati
 }
 
 describe("native human auth HTTP seam", () => {
+  it("exposes standard OAuth authorization-server metadata and enforces MCP resource on the authorization endpoint", async () => {
+    const native = runtime();
+    const resource = "https://planloop-staging.up.railway.app/mcp";
+    const clientId = "chatgpt-staging-test-client";
+    const redirectUri = "https://chatgpt.com/connector/oauth/test-callback-id";
+    native.config = { ...native.config, audience: resource, chatgptMcpClient: { clientId, redirectUri } };
+    const app = buildCloudApp({
+      providerStore: new InMemoryProviderCandidateStore([]),
+      deviceStore: new InMemoryDeviceStore(),
+      projectsMcpPublicOrigin: "https://planloop-staging.up.railway.app",
+      nativeHumanAuth: native,
+      resolveMembership: async () => ({ membershipActive: true, role: "workspace_owner", userId }),
+    });
+    expect(() => buildCloudApp({
+      providerStore: new InMemoryProviderCandidateStore([]),
+      deviceStore: new InMemoryDeviceStore(),
+      projectsMcpPublicOrigin: "https://planloop-staging.up.railway.app",
+      nativeHumanAuth: { ...native, config: { ...native.config, audience: "https://wrong-resource.example/mcp" } },
+      resolveMembership: async () => ({ membershipActive: true, role: "workspace_owner", userId }),
+    })).toThrowError("ChatGPT MCP OAuth audience must equal the published MCP resource URI");
+    try {
+      const discovery = await app.inject({ method: "GET", url: "/.well-known/oauth-authorization-server" });
+      expect(discovery.statusCode).toBe(200);
+      expect(discovery.json()).toEqual({
+        issuer,
+        authorization_endpoint: `${issuer}/v1/auth/human/authorize`,
+        token_endpoint: `${issuer}/v1/auth/human/token`,
+        response_types_supported: ["code"],
+        grant_types_supported: ["authorization_code"],
+        token_endpoint_auth_methods_supported: ["none"],
+        code_challenge_methods_supported: ["S256"],
+        scopes_supported: ["openid", "profile"],
+      });
+
+      const params = new URLSearchParams({
+        response_type: "code",
+        client_id: clientId,
+        redirect_uri: redirectUri,
+        scope: "openid profile",
+        resource,
+        state: "staging-state",
+        code_challenge: createHash("sha256").update("A".repeat(43), "ascii").digest("base64url"),
+        code_challenge_method: "S256",
+      });
+      const authorized = await app.inject({ method: "GET", url: `/v1/auth/human/authorize?${params.toString()}` });
+      expect(authorized.statusCode).toBe(302);
+      expect(authorized.headers.location).toContain("/v1/auth/human/verify?");
+
+      params.set("resource", "https://production.example/mcp");
+      const wrongResource = await app.inject({ method: "GET", url: `/v1/auth/human/authorize?${params.toString()}` });
+      expect(wrongResource.statusCode).toBe(400);
+      expect(wrongResource.json()).toEqual({ error: "HUMAN_AUTH_REQUEST_INVALID" });
+
+      const codeVerifier = "C".repeat(43);
+      const authorization = await startNativeHumanAuthorization(native, {
+        responseType: "code",
+        clientId,
+        redirectUri,
+        scope: "openid profile",
+        resource,
+        state: "token-exchange-state",
+        codeChallenge: createHash("sha256").update(codeVerifier, "ascii").digest("base64url"),
+        codeChallengeMethod: "S256",
+      });
+      await requestNativeHumanVerificationCode(native, { transactionId: authorization.transactionId, state: authorization.state, email });
+      const verified = await verifyNativeHumanChallenge(native, {
+        transactionId: authorization.transactionId,
+        state: authorization.state,
+        email,
+        code: "123456",
+      });
+      const tokenResponse = await app.inject({
+        method: "POST",
+        url: "/v1/auth/human/token",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        payload: new URLSearchParams({
+          grant_type: "authorization_code",
+          client_id: clientId,
+          code: verified.code,
+          redirect_uri: redirectUri,
+          code_verifier: codeVerifier,
+          resource,
+        }).toString(),
+      });
+      expect(tokenResponse.statusCode).toBe(200);
+      expect(tokenResponse.json()).toMatchObject({ token_type: "Bearer", expires_in: expect.any(Number) });
+      expect(tokenResponse.json().access_token).toEqual(expect.any(String));
+    } finally {
+      await app.close();
+    }
+  });
+
   it("writes only bounded password-auth rejection diagnostics", async () => {
     const native = runtime();
     native.passwordAuth = { config: { enabled: true }, store: new InMemoryPasswordCredentialLifecycleStore() };

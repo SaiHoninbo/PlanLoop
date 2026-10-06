@@ -374,6 +374,14 @@ export function registerProjectsMcpRoutes(
   dependencies: ProjectsMcpDependencies,
   authenticateHumanBearer: (request: FastifyRequest) => Promise<ValidatedCloudIdentity>,
 ): void {
+  const configuredMcpClient = dependencies.nativeHumanAuth?.config.chatgptMcpClient;
+  if (configuredMcpClient) {
+    const publicOrigin = normalizedOrigin(dependencies.projectsMcpPublicOrigin);
+    const expectedResource = publicOrigin ? `${publicOrigin}${MCP_PATH}` : undefined;
+    if (!expectedResource || dependencies.nativeHumanAuth?.config.audience !== expectedResource) {
+      throw new Error("ChatGPT MCP OAuth audience must equal the published MCP resource URI");
+    }
+  }
   const metadata = authorizationMetadata(dependencies);
   const allowedHosts = allowedHostnames(dependencies, normalizedOrigin(dependencies.projectsMcpPublicOrigin));
   let activeRequests = 0;
