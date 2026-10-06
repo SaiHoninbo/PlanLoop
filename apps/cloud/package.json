@@ -23,6 +23,7 @@
     "test:integration": "vitest run tests/prismaDeviceLifecycle.integration.test.ts tests/prismaProviderMembership.integration.test.ts tests/prismaStores.integration.test.ts tests/prismaAuthoritySnapshot.integration.test.ts"
   },
   "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.29.0",
     "@planloop/shared-contracts": "file:../../packages/shared-contracts",
     "@prisma/client": "^6.15.0",
     "fastify": "^5.4.0",

@@ -266,6 +266,13 @@ export async function createProductionServer(
     engineeringIntentPrisma: prisma,
     materialAuthorizationPrisma: prisma,
     projectsPrisma: prisma,
+    projectsMcpPublicOrigin: env.PLANLOOP_PROJECTS_PUBLIC_ORIGIN?.trim()
+      || (env.RAILWAY_PUBLIC_DOMAIN?.trim() ? `https://${env.RAILWAY_PUBLIC_DOMAIN.trim()}` : undefined),
+    projectsMcpAllowedHosts: [
+      ...((env.PLANLOOP_PROJECTS_ALLOWED_HOSTS ?? "").split(",").map(value => value.trim()).filter(Boolean)),
+      ...(env.RAILWAY_PUBLIC_DOMAIN?.trim() ? [env.RAILWAY_PUBLIC_DOMAIN.trim()] : []),
+    ],
+    projectsMcpOauthScopes: (env.PLANLOOP_PROJECTS_OAUTH_SCOPES ?? "openid profile").split(/\s+/u).filter(Boolean),
     cloudAdministrationPrisma: prisma,
     deploymentCustody,
     runtimeBuildIdentity: await readRuntimeBuildIdentityArtifact(new URL("./runtime-build-identity.json", import.meta.url)),

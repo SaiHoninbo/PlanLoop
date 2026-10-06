@@ -82,6 +82,7 @@ import { readDeploymentCustody, type DeploymentCustodyStore } from "./deployment
 import type { NativeIdentityStateReader } from "./nativeIdentityStateService.js";
 import type { FirstUserEligibilityReader } from "./firstUserEligibilityService.js";
 import { parseRuntimeBuildIdentityArtifact } from "./runtimeBuildIdentity.js";
+import { registerProjectsMcpRoutes } from "./projectsMcpAdapter.js";
 
 const uuid = z.string().uuid();
 const enrollmentSchema = z.object({
@@ -666,6 +667,10 @@ export interface CloudAppDependencies {
   engineeringIntentPrisma?: PrismaClient;
   materialAuthorizationPrisma?: PrismaClient;
   projectsPrisma?: PrismaClient;
+  /** Public endpoint metadata and host allowlist for the in-process Projects MCP adapter. */
+  projectsMcpPublicOrigin?: string;
+  projectsMcpAllowedHosts?: string[];
+  projectsMcpOauthScopes?: string[];
   /** Existing identity/authority models used by the Cloud administration product surface. */
   cloudAdministrationPrisma?: PrismaClient;
   /** Read-only deployment provenance projection; writes stay in deployment-owned integration code. */
@@ -3675,6 +3680,8 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       return reply.code(domain.httpStatus).send({ error: domain.code });
     }
   });
+
+  registerProjectsMcpRoutes(app, dependencies, request => validateHumanBearer(request, dependencies));
 
   return app;
 }

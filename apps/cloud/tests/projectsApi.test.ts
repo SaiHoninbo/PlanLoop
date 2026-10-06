@@ -1,6 +1,8 @@
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { createNativeApiTestRuntime, issueNativeApiTestBearer } from "./helpers/nativeApiAuthFixture.js";
 import { createSecretKey } from "node:crypto";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { buildCloudApp } from "../src/app.js";
 import { InMemoryDeviceStore } from "../src/deviceService.js";
 import { InMemoryProviderCandidateStore, type ProviderCandidate } from "../src/providerBinding.js";
@@ -72,13 +74,14 @@ function makeDb() {
   return { db, state };
 }
 
-function makeApp(db: any) {
+function makeApp(db: any, membershipActive = true) {
   return buildCloudApp({
     nativeHumanAuth: createNativeApiTestRuntime(provider.organizationId),
-      providerStore: new InMemoryProviderCandidateStore([provider]),
+    providerStore: new InMemoryProviderCandidateStore([provider]),
     deviceStore: new InMemoryDeviceStore(),
     projectsPrisma: db,
-    resolveMembership: async () => ({ membershipActive: true, role: "workspace_owner", userId: ownerUserId }),
+    projectsMcpPublicOrigin: "https://cloud.example.test",
+    resolveMembership: async () => ({ membershipActive, role: "workspace_owner", userId: membershipActive ? ownerUserId : undefined }),
   });
 }
 
@@ -138,5 +141,130 @@ describe("Projects Cloud HTTP API", () => {
     expect(duplicate.statusCode).toBe(400);
     expect(duplicate.json()).toEqual({ error: "INVALID_REQUEST" });
     await app.close();
+  });
+
+  it("preserves OAuth metadata and the unauthenticated challenge on the in-process MCP route", async () => {
+    const { db } = makeDb();
+    const app = makeApp(db);
+    const standardMetadata = await app.inject({ method: "GET", url: "/.well-known/oauth-protected-resource" });
+    const mcpMetadata = await app.inject({ method: "GET", url: "/.well-known/oauth-protected-resource/mcp" });
+    expect(standardMetadata.statusCode).toBe(200);
+    expect(mcpMetadata.statusCode).toBe(200);
+    expect(mcpMetadata.json()).toEqual({
+      resource: "https://cloud.example.test/mcp",
+      authorization_servers: ["https://planloop.example.test"],
+      scopes_supported: ["openid", "profile"],
+      bearer_methods_supported: ["header"],
+    });
+    expect(standardMetadata.json()).toEqual(mcpMetadata.json());
+
+    const unauthorized = await app.inject({
+      method: "POST",
+      url: "/mcp",
+      payload: { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "test", version: "1" } } },
+    });
+    expect(unauthorized.statusCode).toBe(401);
+    expect(unauthorized.headers["www-authenticate"]).toBe('Bearer realm="planloop-projects", resource_metadata="https://cloud.example.test/.well-known/oauth-protected-resource/mcp"');
+    expect(unauthorized.json()).toEqual({ error: "AUTH_REQUIRED" });
+    expect((await app.inject({ method: "GET", url: "/mcp" })).statusCode).toBe(405);
+    expect((await app.inject({ method: "DELETE", url: "/mcp" })).statusCode).toBe(405);
+    await app.close();
+  });
+
+  it("serves all five Projects tools through shared Cloud auth and operations with REST-parity readbacks", async () => {
+    const { db } = makeDb();
+    const app = makeApp(db);
+    const authorization = `Bearer ${await token()}`;
+    const originalFetch = globalThis.fetch.bind(globalThis);
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => originalFetch(input, init));
+    const address = await app.listen({ host: "127.0.0.1", port: 0 });
+    const client = new Client({ name: "projects-mcp-test", version: "1.0.0" });
+    const transport = new StreamableHTTPClientTransport(new URL(`${address}/mcp`), {
+      requestInit: { headers: { authorization } },
+      fetch: originalFetch,
+    });
+    try {
+      await client.connect(transport);
+      const tools = await client.listTools();
+      expect(tools.tools.map(tool => tool.name)).toEqual([
+        "projects_list",
+        "project_create",
+        "project_cards_list",
+        "project_card_create",
+        "project_cards_batch_delete",
+      ]);
+      const wireList = await originalFetch(`${address}/mcp`, {
+        method: "POST",
+        headers: { authorization, accept: "application/json, text/event-stream", "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: "wire-tools-list", method: "tools/list", params: {} }),
+      });
+      expect(wireList.status).toBe(200);
+      const wireBody = await wireList.text();
+      const wireDataLine = wireBody.split(/\r?\n/u).find(line => line.startsWith("data:"));
+      const wirePayload = JSON.parse(wireDataLine ? wireDataLine.slice("data:".length).trim() : wireBody) as { result: { tools: Array<{ securitySchemes?: unknown }> } };
+      expect(wirePayload.result.tools).toHaveLength(5);
+      for (const tool of wirePayload.result.tools) expect(tool.securitySchemes).toEqual([{ type: "oauth2", scopes: ["openid", "profile"] }]);
+
+      const listed = await client.callTool({ name: "projects_list", arguments: { workspaceId, limit: 20 } });
+      expect(listed.isError).not.toBe(true);
+      expect(listed.structuredContent).toEqual({ projects: [] });
+
+      const created = await client.callTool({ name: "project_create", arguments: { workspaceId, name: "MCP parity" } });
+      const project = (created.structuredContent as { project: { id: string } }).project;
+      const restProjects = await app.inject({ method: "GET", url: `/v1/projects?workspaceId=${workspaceId}`, headers: { authorization } });
+      expect(restProjects.statusCode).toBe(200);
+      expect((restProjects.json().projects as Array<{ id: string }>).find(item => item.id === project.id)).toEqual(project);
+
+      const emptyCards = await client.callTool({ name: "project_cards_list", arguments: { projectId: project.id, workspaceId } });
+      expect(emptyCards.structuredContent).toEqual({ cards: [] });
+      const cardCreated = await client.callTool({ name: "project_card_create", arguments: { projectId: project.id, workspaceId, title: "MCP card" } });
+      const card = (cardCreated.structuredContent as { card: { id: string; title: string } }).card;
+      const restCards = await app.inject({ method: "GET", url: `/v1/projects/${project.id}/cards?workspaceId=${workspaceId}`, headers: { authorization } });
+      expect(restCards.statusCode).toBe(200);
+      expect(restCards.json().cards).toEqual([card]);
+
+      const deleted = await client.callTool({ name: "project_cards_batch_delete", arguments: { projectId: project.id, workspaceId, cardIds: [card.id] } });
+      expect(deleted.structuredContent).toEqual({ projectId: project.id, workspaceId, deletedCount: 1, cardIds: [card.id] });
+      const restDelete = await app.inject({ method: "POST", url: `/v1/projects/${project.id}/cards/batch-delete`, headers: { authorization }, payload: { workspaceId, cardIds: [card.id] } });
+      // The REST route observes the already deleted card and reports its canonical conflict.
+      expect(restDelete.statusCode).toBe(404);
+      expect(restDelete.json()).toEqual({ error: "PROJECT_CARD_NOT_FOUND" });
+      const restCardCreated = await app.inject({ method: "POST", url: `/v1/projects/${project.id}/cards`, headers: { authorization }, payload: { workspaceId, title: "REST parity card" } });
+      expect(restCardCreated.statusCode).toBe(201);
+      const restCard = restCardCreated.json();
+      const restSuccessfulDelete = await app.inject({ method: "POST", url: `/v1/projects/${project.id}/cards/batch-delete`, headers: { authorization }, payload: { workspaceId, cardIds: [restCard.id] } });
+      expect(restSuccessfulDelete.statusCode).toBe(200);
+      expect(restSuccessfulDelete.json()).toEqual({ projectId: project.id, workspaceId, deletedCount: 1, cardIds: [restCard.id] });
+      const afterDelete = await client.callTool({ name: "project_cards_list", arguments: { projectId: project.id, workspaceId } });
+      expect(afterDelete.structuredContent).toEqual({ cards: [] });
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      await client.close();
+      fetchSpy.mockRestore();
+      await app.close();
+    }
+  });
+
+  it("keeps Cloud membership rejection aligned with the REST authorization result", async () => {
+    const { db } = makeDb();
+    const app = makeApp(db, false);
+    const authorization = `Bearer ${await token()}`;
+    const address = await app.listen({ host: "127.0.0.1", port: 0 });
+    const client = new Client({ name: "projects-mcp-denied-test", version: "1.0.0" });
+    const transport = new StreamableHTTPClientTransport(new URL(`${address}/mcp`), {
+      requestInit: { headers: { authorization } },
+    });
+    try {
+      await client.connect(transport);
+      const result = await client.callTool({ name: "projects_list", arguments: { workspaceId } });
+      expect(result.isError).toBe(true);
+      expect(result.content).toContainEqual({ type: "text", text: JSON.stringify({ error: "FORBIDDEN" }) });
+      const rest = await app.inject({ method: "GET", url: `/v1/projects?workspaceId=${workspaceId}`, headers: { authorization } });
+      expect(rest.statusCode).toBe(403);
+      expect(rest.json()).toEqual({ error: "MEMBERSHIP_NOT_AUTHORIZED" });
+    } finally {
+      await client.close();
+      await app.close();
+    }
   });
 });
