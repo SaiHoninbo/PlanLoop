@@ -347,15 +347,21 @@ function hostHeaderError(host: string | string[] | undefined, allowedHosts: stri
   return allowedHosts.includes(hostname) ? undefined : "Invalid Host";
 }
 
-function authorizationMetadata(dependencies: ProjectsMcpDependencies): { issuer?: string; resource?: string; metadataUri?: string; scopes: string[] } {
+function authorizationMetadata(dependencies: ProjectsMcpDependencies): { issuer: string; resource: string; metadataUri: string; scopes: string[] } | undefined {
   const issuer = safeIssuer(dependencies.nativeHumanAuth?.config.issuer);
   const publicOrigin = normalizedOrigin(dependencies.projectsMcpPublicOrigin);
+  if (!issuer || !publicOrigin) return undefined;
   return {
     issuer,
-    resource: publicOrigin ? `${publicOrigin}${MCP_PATH}` : undefined,
-    metadataUri: publicOrigin ? `${publicOrigin}${RESOURCE_METADATA_PATH}` : undefined,
+    resource: `${publicOrigin}${MCP_PATH}`,
+    metadataUri: `${publicOrigin}${RESOURCE_METADATA_PATH}`,
     scopes: dependencies.projectsMcpOauthScopes?.length ? dependencies.projectsMcpOauthScopes : ["openid", "profile"],
   };
+}
+
+function wwwAuthenticateChallenge(metadata: ReturnType<typeof authorizationMetadata>): string {
+  if (!metadata) return 'Bearer realm="planloop-projects"';
+  return `Bearer realm="planloop-projects", resource_metadata="${metadata.metadataUri}"`;
 }
 
 function transportError(error: unknown): { status: number; code: string } {
@@ -373,7 +379,7 @@ export function registerProjectsMcpRoutes(
   let activeRequests = 0;
 
   const protectedResourceMetadata = async (_request: unknown, reply: { code(status: number): any; send(payload: unknown): any }) => {
-    if (!metadata.issuer || !metadata.resource) return reply.code(503).send({ error: "OAUTH_NOT_CONFIGURED" });
+    if (!metadata) return reply.code(503).send({ error: "OAUTH_NOT_CONFIGURED" });
     return reply.send({
       resource: metadata.resource,
       authorization_servers: [metadata.issuer],
@@ -404,8 +410,8 @@ export function registerProjectsMcpRoutes(
     } catch (error) {
       activeRequests -= 1;
       const mapped = transportError(error);
-      if (mapped.code === "AUTH_REQUIRED" && metadata.metadataUri) {
-        reply.header("www-authenticate", `Bearer realm="planloop-projects", resource_metadata="${metadata.metadataUri}"`);
+      if (mapped.code === "AUTH_REQUIRED") {
+        reply.header("www-authenticate", wwwAuthenticateChallenge(metadata));
       }
       return reply.code(mapped.status).send({ error: mapped.code });
     }
@@ -447,8 +453,8 @@ export function registerProjectsMcpRoutes(
         const mapped = transportError(error);
         rawResponse.statusCode = mapped.status;
         rawResponse.setHeader("content-type", "application/json; charset=utf-8");
-        if (mapped.code === "AUTH_REQUIRED" && metadata.metadataUri) {
-          rawResponse.setHeader("www-authenticate", `Bearer realm="planloop-projects", resource_metadata="${metadata.metadataUri}"`);
+        if (mapped.code === "AUTH_REQUIRED") {
+          rawResponse.setHeader("www-authenticate", wwwAuthenticateChallenge(metadata));
         }
         rawResponse.end(JSON.stringify({ error: mapped.code }));
       }

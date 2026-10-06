@@ -74,9 +74,11 @@ function makeDb() {
   return { db, state };
 }
 
-function makeApp(db: any, membershipActive = true) {
+function makeApp(db: any, membershipActive = true, oauthConfigured = true) {
+  const nativeHumanAuth = createNativeApiTestRuntime(provider.organizationId);
+  if (!oauthConfigured) nativeHumanAuth.config.issuer = "";
   return buildCloudApp({
-    nativeHumanAuth: createNativeApiTestRuntime(provider.organizationId),
+    nativeHumanAuth,
     providerStore: new InMemoryProviderCandidateStore([provider]),
     deviceStore: new InMemoryDeviceStore(),
     projectsPrisma: db,
@@ -168,6 +170,29 @@ describe("Projects Cloud HTTP API", () => {
     expect(unauthorized.json()).toEqual({ error: "AUTH_REQUIRED" });
     expect((await app.inject({ method: "GET", url: "/mcp" })).statusCode).toBe(405);
     expect((await app.inject({ method: "DELETE", url: "/mcp" })).statusCode).toBe(405);
+    await app.close();
+  });
+
+  it("does not advertise protected-resource metadata when OAuth is not configured", async () => {
+    const { db } = makeDb();
+    const app = makeApp(db, true, false);
+    const standardMetadata = await app.inject({ method: "GET", url: "/.well-known/oauth-protected-resource" });
+    const mcpMetadata = await app.inject({ method: "GET", url: "/.well-known/oauth-protected-resource/mcp" });
+    expect(standardMetadata.statusCode).toBe(503);
+    expect(standardMetadata.json()).toEqual({ error: "OAUTH_NOT_CONFIGURED" });
+    expect(mcpMetadata.statusCode).toBe(503);
+    expect(mcpMetadata.json()).toEqual({ error: "OAUTH_NOT_CONFIGURED" });
+
+    const unauthorized = await app.inject({
+      method: "POST",
+      url: "/mcp",
+      payload: { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "test", version: "1" } } },
+    });
+    expect(unauthorized.statusCode).toBe(401);
+    expect(unauthorized.json()).toEqual({ error: "AUTH_REQUIRED" });
+    expect(unauthorized.headers["www-authenticate"]).toBe('Bearer realm="planloop-projects"');
+    expect(unauthorized.headers["www-authenticate"]).not.toContain("resource_metadata");
+    expect((await app.inject({ method: "GET", url: "/mcp" })).statusCode).toBe(405);
     await app.close();
   });
 
