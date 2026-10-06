@@ -1,5 +1,6 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { createNativeApiTestRuntime, issueNativeApiTestBearer } from "./helpers/nativeApiAuthFixture.js";
 import { createSecretKey } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
@@ -193,6 +194,43 @@ describe("Projects Cloud HTTP API", () => {
     expect(unauthorized.headers["www-authenticate"]).not.toContain("resource_metadata");
     expect((await app.inject({ method: "GET", url: "/mcp" })).statusCode).toBe(405);
     await app.close();
+  });
+
+  it("releases the MCP request slot and contains setup failures", async () => {
+    const { db } = makeDb();
+    const app = makeApp(db);
+    const authorization = `Bearer ${await token()}`;
+    const registerResource = vi.spyOn(McpServer.prototype, "registerResource");
+    registerResource.mockImplementation(() => { throw new Error("injected MCP setup failure"); });
+
+    try {
+      for (let attempt = 0; attempt < 32; attempt += 1) {
+        const failedSetup = await app.inject({
+          method: "POST",
+          url: "/mcp",
+          headers: { authorization },
+          payload: { jsonrpc: "2.0", id: `setup-${attempt}`, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "setup-failure-test", version: "1" } } },
+        });
+        expect(failedSetup.statusCode).toBe(500);
+        expect(failedSetup.json()).toEqual({ error: "PROJECTS_MCP_UNAVAILABLE" });
+      }
+    } finally {
+      registerResource.mockRestore();
+    }
+
+    const address = await app.listen({ host: "127.0.0.1", port: 0 });
+    const client = new Client({ name: "projects-mcp-after-setup-failure", version: "1.0.0" });
+    const transport = new StreamableHTTPClientTransport(new URL(`${address}/mcp`), {
+      requestInit: { headers: { authorization } },
+    });
+    try {
+      await client.connect(transport);
+      expect((await client.listTools()).tools).toHaveLength(5);
+      expect((await app.inject({ method: "GET", url: "/healthz" })).statusCode).toBe(200);
+    } finally {
+      await client.close();
+      await app.close();
+    }
   });
 
   it("serves all five Projects tools through shared Cloud auth and operations with REST-parity readbacks", async () => {

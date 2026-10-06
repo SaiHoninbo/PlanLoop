@@ -411,55 +411,62 @@ export function registerProjectsMcpRoutes(
     }
 
     activeRequests += 1;
-    let identity: ValidatedCloudIdentity;
+    const rawRequest: IncomingMessage = request.raw;
+    const rawResponse = reply.raw;
+    let server: McpServer | undefined;
+    let transport: StreamableHTTPServerTransport | undefined;
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    let hijacked = false;
+    let closePromise: Promise<void> | undefined;
+    const closeMcp = (): Promise<void> => {
+      if (closePromise) return closePromise;
+      closePromise = Promise.allSettled([
+        Promise.resolve().then(() => transport?.close()),
+        Promise.resolve().then(() => server?.close()),
+      ]).then(() => undefined);
+      return closePromise;
+    };
+
     try {
       parseBearer(request.headers.authorization);
       const expectedAudience = configuredMcpClient?.resource ?? dependencies.nativeHumanAuth?.config.audience;
-      identity = await authenticateHumanBearer(request, expectedAudience);
+      const identity = await authenticateHumanBearer(request, expectedAudience);
+
+      const mcpServer = new McpServer({ name: "planloop-projects", version: "1.0.0" }, { capabilities: { logging: {} } });
+      server = mcpServer;
+      registerProjectsResource(mcpServer);
+      registerProjectsTools(mcpServer, identity, dependencies);
+      const mcpTransport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+      transport = mcpTransport;
+      rawResponse.once("close", () => { void closeMcp(); });
+      rawRequest.once("aborted", () => { void closeMcp(); });
+
+      // Keep Fastify's normal error response available until setup succeeds.
+      reply.hijack();
+      hijacked = true;
+      timeout = setTimeout(() => {
+        if (rawResponse.writableEnded || rawResponse.destroyed) return;
+        if (!rawResponse.headersSent) {
+          rawResponse.statusCode = 503;
+          rawResponse.setHeader("content-type", "application/json; charset=utf-8");
+          rawResponse.end(JSON.stringify({ error: "CLOUD_TIMEOUT" }));
+        } else {
+          rawResponse.destroy();
+        }
+        void closeMcp();
+      }, MCP_REQUEST_TIMEOUT_MS);
+      timeout.unref?.();
+
+      await mcpServer.connect(mcpTransport);
+      await withNormalizedToolsListResponse(request.body, rawResponse, () => mcpTransport.handleRequest(rawRequest, rawResponse, request.body));
     } catch (error) {
-      activeRequests -= 1;
       const mapped = transportError(error);
-      if (mapped.code === "AUTH_REQUIRED") {
-        reply.header("www-authenticate", wwwAuthenticateChallenge(metadata));
-      }
-      return reply.code(mapped.status).send({ error: mapped.code });
-    }
-
-    reply.hijack();
-    const rawRequest: IncomingMessage = request.raw;
-    const rawResponse = reply.raw;
-    const server = new McpServer({ name: "planloop-projects", version: "1.0.0" }, { capabilities: { logging: {} } });
-    registerProjectsResource(server);
-    registerProjectsTools(server, identity, dependencies);
-    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
-    let closed = false;
-    const closeMcp = async () => {
-      if (closed) return;
-      closed = true;
-      await Promise.allSettled([transport.close(), server.close()]);
-    };
-    rawResponse.once("close", () => { void closeMcp(); });
-    rawRequest.once("aborted", () => { void closeMcp(); });
-
-    const timeout = setTimeout(() => {
-      if (rawResponse.writableEnded || rawResponse.destroyed) return;
-      if (!rawResponse.headersSent) {
-        rawResponse.statusCode = 503;
-        rawResponse.setHeader("content-type", "application/json; charset=utf-8");
-        rawResponse.end(JSON.stringify({ error: "CLOUD_TIMEOUT" }));
-      } else {
-        rawResponse.destroy();
-      }
-      void closeMcp();
-    }, MCP_REQUEST_TIMEOUT_MS);
-    timeout.unref?.();
-
-    try {
-      await server.connect(transport);
-      await withNormalizedToolsListResponse(request.body, rawResponse, () => transport.handleRequest(rawRequest, rawResponse, request.body));
-    } catch (error) {
-      if (!rawResponse.headersSent && !rawResponse.writableEnded) {
-        const mapped = transportError(error);
+      if (!hijacked) {
+        if (mapped.code === "AUTH_REQUIRED") {
+          reply.header("www-authenticate", wwwAuthenticateChallenge(metadata));
+        }
+        reply.code(mapped.status).send({ error: mapped.code });
+      } else if (!rawResponse.headersSent && !rawResponse.writableEnded) {
         rawResponse.statusCode = mapped.status;
         rawResponse.setHeader("content-type", "application/json; charset=utf-8");
         if (mapped.code === "AUTH_REQUIRED") {
@@ -468,7 +475,7 @@ export function registerProjectsMcpRoutes(
         rawResponse.end(JSON.stringify({ error: mapped.code }));
       }
     } finally {
-      clearTimeout(timeout);
+      if (timeout) clearTimeout(timeout);
       activeRequests -= 1;
       await closeMcp();
     }
