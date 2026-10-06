@@ -372,14 +372,14 @@ function transportError(error: unknown): { status: number; code: string } {
 export function registerProjectsMcpRoutes(
   app: FastifyInstance,
   dependencies: ProjectsMcpDependencies,
-  authenticateHumanBearer: (request: FastifyRequest) => Promise<ValidatedCloudIdentity>,
+  authenticateHumanBearer: (request: FastifyRequest, expectedAudience?: string) => Promise<ValidatedCloudIdentity>,
 ): void {
   const configuredMcpClient = dependencies.nativeHumanAuth?.config.chatgptMcpClient;
   if (configuredMcpClient) {
     const publicOrigin = normalizedOrigin(dependencies.projectsMcpPublicOrigin);
     const expectedResource = publicOrigin ? `${publicOrigin}${MCP_PATH}` : undefined;
-    if (!expectedResource || dependencies.nativeHumanAuth?.config.audience !== expectedResource) {
-      throw new Error("ChatGPT MCP OAuth audience must equal the published MCP resource URI");
+    if (!expectedResource || configuredMcpClient.resource !== expectedResource) {
+      throw new Error("ChatGPT MCP OAuth resource must equal the published MCP resource URI");
     }
   }
   const metadata = authorizationMetadata(dependencies);
@@ -414,7 +414,8 @@ export function registerProjectsMcpRoutes(
     let identity: ValidatedCloudIdentity;
     try {
       parseBearer(request.headers.authorization);
-      identity = await authenticateHumanBearer(request);
+      const expectedAudience = configuredMcpClient?.resource ?? dependencies.nativeHumanAuth?.config.audience;
+      identity = await authenticateHumanBearer(request, expectedAudience);
     } catch (error) {
       activeRequests -= 1;
       const mapped = transportError(error);

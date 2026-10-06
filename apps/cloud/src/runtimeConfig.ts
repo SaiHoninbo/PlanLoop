@@ -2,6 +2,10 @@ import type { OwnerSubjectReadbackConfig, OwnerSubjectRebindConfig } from "./own
 import type { PlatformBootstrapConfig } from "./platformBootstrapService.js";
 import type { BootstrapOauthConfig } from "./bootstrapOauthService.js";
 import type { ProviderBindingReconciliationConfig } from "./providerBindingReconciliationService.js";
+import {
+  PLANLOOP_NATIVE_HUMAN_AUTH_CLIENT_ID,
+  PLANLOOP_NATIVE_HUMAN_AUTH_WEB_CLIENT_ID,
+} from "./nativeHumanAuthService.js";
 import type { NativeHumanAuthConfig } from "./nativeHumanAuthService.js";
 import type { PasswordAuthConfig } from "./passwordAuthService.js";
 import type { CloudflareEmailVerificationDeliveryConfig } from "./cloudflareEmailVerificationDelivery.js";
@@ -296,6 +300,9 @@ function loadNativeHumanAuthConfig(
   if (Boolean(chatgptClientId) !== Boolean(chatgptRedirectUri)) {
     throw new Error("PLANLOOP_NATIVE_HUMAN_AUTH_MCP_CLIENT_ID and PLANLOOP_NATIVE_HUMAN_AUTH_MCP_REDIRECT_URI must be configured together");
   }
+  if (chatgptClientId === PLANLOOP_NATIVE_HUMAN_AUTH_CLIENT_ID || chatgptClientId === PLANLOOP_NATIVE_HUMAN_AUTH_WEB_CLIENT_ID) {
+    throw new Error("PLANLOOP_NATIVE_HUMAN_AUTH_MCP_CLIENT_ID must be distinct from built-in native auth clients");
+  }
   let chatgptMcpClient: NativeHumanAuthConfig["chatgptMcpClient"];
   if (chatgptClientId && chatgptRedirectUri) {
     if (Buffer.byteLength(chatgptClientId, "utf8") > 2_048 || /[\u0000-\u001f\u007f]/u.test(chatgptClientId)) {
@@ -309,7 +316,16 @@ function loadNativeHumanAuthConfig(
     } catch {
       throw new Error("PLANLOOP_NATIVE_HUMAN_AUTH_MCP_REDIRECT_URI must be the exact ChatGPT callback-ID redirect URI");
     }
-    chatgptMcpClient = { clientId: chatgptClientId, redirectUri: chatgptRedirectUri };
+    const chatgptResource = requiredEnv(env, "PLANLOOP_NATIVE_HUMAN_AUTH_MCP_RESOURCE", gate).trim();
+    try {
+      const resource = new URL(chatgptResource);
+      if (resource.protocol !== "https:" || resource.username || resource.password || resource.search || resource.hash || resource.toString() !== chatgptResource) {
+        throw new Error("unsafe resource");
+      }
+    } catch {
+      throw new Error("PLANLOOP_NATIVE_HUMAN_AUTH_MCP_RESOURCE must be a canonical HTTPS resource URI");
+    }
+    chatgptMcpClient = { clientId: chatgptClientId, redirectUri: chatgptRedirectUri, resource: chatgptResource };
   }
   const deliveryKind = (env.PLANLOOP_NATIVE_HUMAN_AUTH_DELIVERY ?? "CLOUDFLARE_EMAIL_SERVICE_REST_V1").trim().toUpperCase();
   if (deliveryKind !== "CLOUDFLARE_EMAIL_SERVICE_REST_V1") throw new Error("PLANLOOP_NATIVE_HUMAN_AUTH_DELIVERY must be CLOUDFLARE_EMAIL_SERVICE_REST_V1");

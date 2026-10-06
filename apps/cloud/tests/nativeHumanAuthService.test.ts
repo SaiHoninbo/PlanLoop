@@ -72,7 +72,7 @@ describe("PlanLoop-native human auth state machine", () => {
     const clientId = "chatgpt-staging-test-client";
     const redirectUri = "https://chatgpt.com/connector/oauth/test-callback-id";
     const service = runtime();
-    service.config = { ...service.config, audience: resource, chatgptMcpClient: { clientId, redirectUri } };
+    service.config = { ...service.config, chatgptMcpClient: { clientId, redirectUri, resource } };
 
     expect(readNativeHumanAuthorizationServerMetadata(service)).toEqual({
       issuer,
@@ -120,7 +120,19 @@ describe("PlanLoop-native human auth state machine", () => {
       grantType: "authorization_code", clientId, code: verified.code, redirectUri, codeVerifier: verifier, resource,
     });
     expect(decodeJwt(token.access_token).aud).toBe(resource);
-    await expect(validateNativePlanLoopHumanBearer(token.access_token, service)).resolves.toMatchObject({ organizationId });
+    await expect(validateNativePlanLoopHumanBearer(token.access_token, service, resource)).resolves.toMatchObject({ organizationId });
+    await expect(validateNativePlanLoopHumanBearer(token.access_token, service)).rejects.toMatchObject({ code: "ACCESS_TOKEN_NOT_AUTHORIZED" });
+
+    const desktopStarted = await begin(service);
+    await requestNativeHumanVerificationCode(service, { transactionId: desktopStarted.transactionId, state: desktopStarted.state, email });
+    const desktopVerified = await verifyNativeHumanChallenge(service, { transactionId: desktopStarted.transactionId, state: desktopStarted.state, email, code: "123456" });
+    const desktopToken = await completeNativeHumanToken(service, {
+      grantType: "authorization_code", clientId: "planloop-desktop", code: desktopVerified.code,
+      redirectUri: desktopVerified.redirectUri, codeVerifier: verifier, state: desktopVerified.state,
+    });
+    expect(decodeJwt(desktopToken.access_token).aud).toBe(audience);
+    await expect(validateNativePlanLoopHumanBearer(desktopToken.access_token, service)).resolves.toMatchObject({ organizationId });
+    await expect(validateNativePlanLoopHumanBearer(desktopToken.access_token, service, resource)).rejects.toMatchObject({ code: "ACCESS_TOKEN_NOT_AUTHORIZED" });
   });
 
   it("normalizes canonical email, sends a bounded code, consumes it once, and issues a native bearer", async () => {

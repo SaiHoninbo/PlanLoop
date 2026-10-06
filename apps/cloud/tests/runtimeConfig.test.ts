@@ -67,26 +67,37 @@ describe("cloud runtime configuration", () => {
       SUBJECT_HASH_SECRET_V1: "12345678901234567890123456789012",
       PLANLOOP_NATIVE_HUMAN_AUTH_ENABLED: "true",
       PLANLOOP_NATIVE_HUMAN_AUTH_ISSUER: "https://planloop-staging.up.railway.app",
-      PLANLOOP_NATIVE_HUMAN_AUTH_AUDIENCE: "https://planloop-staging.up.railway.app/mcp",
+      PLANLOOP_NATIVE_HUMAN_AUTH_AUDIENCE: "planloop-desktop",
       PLANLOOP_NATIVE_HUMAN_AUTH_ORGANIZATION_ID: "00000000-0000-4000-8000-000000000001",
       PLANLOOP_NATIVE_HUMAN_AUTH_SIGNING_SECRET_V1: "native-signing-secret-32-bytes-long!",
       PLANLOOP_CLOUDFLARE_EMAIL_ACCOUNT_ID: "account-1",
       PLANLOOP_NATIVE_HUMAN_AUTH_FROM_ADDRESS: "no-reply@example.test",
       PLANLOOP_NATIVE_HUMAN_AUTH_MCP_CLIENT_ID: "chatgpt-staging-test-client",
       PLANLOOP_NATIVE_HUMAN_AUTH_MCP_REDIRECT_URI: "https://chatgpt.com/connector/oauth/test-callback-id",
+      PLANLOOP_NATIVE_HUMAN_AUTH_MCP_RESOURCE: "https://planloop-staging.up.railway.app/mcp",
     };
 
     expect(loadRuntimeConfig(base).nativeHumanAuth).toMatchObject({
-      audience: "https://planloop-staging.up.railway.app/mcp",
+      audience: "planloop-desktop",
       chatgptMcpClient: {
         clientId: "chatgpt-staging-test-client",
         redirectUri: "https://chatgpt.com/connector/oauth/test-callback-id",
+        resource: "https://planloop-staging.up.railway.app/mcp",
       },
     });
     expect(() => loadRuntimeConfig({ ...base, PLANLOOP_NATIVE_HUMAN_AUTH_MCP_REDIRECT_URI: "https://attacker.example/callback" }))
       .toThrowError("must be the exact ChatGPT callback-ID redirect URI");
     expect(() => loadRuntimeConfig({ ...base, PLANLOOP_NATIVE_HUMAN_AUTH_MCP_CLIENT_ID: "" }))
       .toThrowError("must be configured together");
+    expect(() => loadRuntimeConfig({ ...base, PLANLOOP_NATIVE_HUMAN_AUTH_MCP_CLIENT_ID: "planloop-desktop" }))
+      .toThrowError("must be distinct from built-in native auth clients");
+    expect(() => loadRuntimeConfig({ ...base, PLANLOOP_NATIVE_HUMAN_AUTH_MCP_CLIENT_ID: "planloop-cloud-admin" }))
+      .toThrowError("must be distinct from built-in native auth clients");
+    expect(() => loadRuntimeConfig({ ...base, PLANLOOP_NATIVE_HUMAN_AUTH_MCP_RESOURCE: "https://user:pass@production.example/mcp" }))
+      .toThrowError("must be a canonical HTTPS resource URI");
+    const missingResource = { ...base };
+    delete (missingResource as Partial<typeof base>).PLANLOOP_NATIVE_HUMAN_AUTH_MCP_RESOURCE;
+    expect(() => loadRuntimeConfig(missingResource)).toThrowError("PLANLOOP_NATIVE_HUMAN_AUTH_MCP_RESOURCE is required");
   });
 
   it("loads password authentication only as an explicit native-auth factor", () => {

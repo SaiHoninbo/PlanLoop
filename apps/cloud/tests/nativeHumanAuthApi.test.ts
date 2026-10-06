@@ -50,7 +50,7 @@ describe("native human auth HTTP seam", () => {
     const resource = "https://planloop-staging.up.railway.app/mcp";
     const clientId = "chatgpt-staging-test-client";
     const redirectUri = "https://chatgpt.com/connector/oauth/test-callback-id";
-    native.config = { ...native.config, audience: resource, chatgptMcpClient: { clientId, redirectUri } };
+    native.config = { ...native.config, chatgptMcpClient: { clientId, redirectUri, resource } };
     const app = buildCloudApp({
       providerStore: new InMemoryProviderCandidateStore([]),
       deviceStore: new InMemoryDeviceStore(),
@@ -62,9 +62,9 @@ describe("native human auth HTTP seam", () => {
       providerStore: new InMemoryProviderCandidateStore([]),
       deviceStore: new InMemoryDeviceStore(),
       projectsMcpPublicOrigin: "https://planloop-staging.up.railway.app",
-      nativeHumanAuth: { ...native, config: { ...native.config, audience: "https://wrong-resource.example/mcp" } },
+      nativeHumanAuth: { ...native, config: { ...native.config, chatgptMcpClient: { ...native.config.chatgptMcpClient!, resource: "https://wrong-resource.example/mcp" } } },
       resolveMembership: async () => ({ membershipActive: true, role: "workspace_owner", userId }),
-    })).toThrowError("ChatGPT MCP OAuth audience must equal the published MCP resource URI");
+    })).toThrowError("ChatGPT MCP OAuth resource must equal the published MCP resource URI");
     try {
       const discovery = await app.inject({ method: "GET", url: "/.well-known/oauth-authorization-server" });
       expect(discovery.statusCode).toBe(200);

@@ -49,13 +49,19 @@ export async function issueNativeApiTestBearer(
   organizationId: string,
   subject = NATIVE_API_TEST_USER_ID,
   principal: { membershipId?: string; email?: string } = {},
+  oauthClient?: { clientId: string; redirectUri: string; resource: string },
 ): Promise<string> {
   const runtime = createNativeApiTestRuntime(organizationId, { ...principal, userId: subject });
+  if (oauthClient) runtime.config.chatgptMcpClient = oauthClient;
   const verifier = "native-api-test-pkce-verifier-".padEnd(43, "A");
+  const clientId = oauthClient?.clientId ?? "planloop-desktop";
+  const redirectUri = oauthClient?.redirectUri ?? "com.planloop.desktop://oauth/callback";
+  const resource = oauthClient?.resource;
   const authorization = await startNativeHumanAuthorization(runtime, {
-    responseType: "code", clientId: "planloop-desktop", redirectUri: "com.planloop.desktop://oauth/callback",
+    responseType: "code", clientId, redirectUri,
     scope: "openid", state: "native-api-test-state", codeChallengeMethod: "S256",
     codeChallenge: createHash("sha256").update(verifier).digest("base64url"),
+    ...(resource ? { resource } : {}),
   });
   const url = new URL(authorization.authorizationUrl);
   const transactionId = url.searchParams.get("transaction_id")!;
@@ -64,7 +70,8 @@ export async function issueNativeApiTestBearer(
   await requestNativeHumanVerificationCode(runtime, { transactionId, state, email, sourceKey: "native-api-fixture" });
   const code = await verifyNativeHumanChallenge(runtime, { transactionId, state, email, code: "123456" });
   return (await completeNativeHumanToken(runtime, {
-    grantType: "authorization_code", clientId: "planloop-desktop", redirectUri: code.redirectUri,
+    grantType: "authorization_code", clientId, redirectUri: code.redirectUri,
     code: code.code, state: code.state, codeVerifier: verifier,
+    ...(resource ? { resource } : {}),
   })).access_token;
 }

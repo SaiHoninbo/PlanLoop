@@ -721,12 +721,13 @@ export interface DeviceRevokedTransportInput {
 async function validateHumanBearer(
   request: { headers: { authorization?: unknown } },
   dependencies: Pick<CloudAppDependencies, "nativeHumanAuth">,
+  expectedAudience?: string,
 ): Promise<ValidatedCloudIdentity> {
   const token = bearer(request);
   if (!dependencies.nativeHumanAuth) {
     throw new CloudDomainError("HUMAN_AUTH_NATIVE_REQUIRED", "PlanLoop native human authentication is required", 503);
   }
-  return validateNativePlanLoopHumanBearer(token, dependencies.nativeHumanAuth);
+  return validateNativePlanLoopHumanBearer(token, dependencies.nativeHumanAuth, expectedAudience ?? dependencies.nativeHumanAuth.config.audience);
 }
 
 function assertCloudAdministrationMutationOrigin(request: { headers: Record<string, unknown>; protocol?: string }): void {
@@ -3697,7 +3698,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
     }
   });
 
-  registerProjectsMcpRoutes(app, dependencies, request => validateHumanBearer(request, dependencies));
+  registerProjectsMcpRoutes(app, dependencies, (request, expectedAudience) => validateHumanBearer(request, dependencies, expectedAudience));
 
   return app;
 }

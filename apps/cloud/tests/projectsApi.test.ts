@@ -74,8 +74,7 @@ function makeDb() {
   return { db, state };
 }
 
-function makeApp(db: any, membershipActive = true, oauthConfigured = true) {
-  const nativeHumanAuth = createNativeApiTestRuntime(provider.organizationId);
+function makeApp(db: any, membershipActive = true, oauthConfigured = true, nativeHumanAuth = createNativeApiTestRuntime(provider.organizationId)) {
   if (!oauthConfigured) nativeHumanAuth.config.issuer = "";
   return buildCloudApp({
     nativeHumanAuth,
@@ -266,6 +265,52 @@ describe("Projects Cloud HTTP API", () => {
     } finally {
       await client.close();
       fetchSpy.mockRestore();
+      await app.close();
+    }
+  });
+
+  it("isolates the ChatGPT MCP resource audience from the existing Desktop audience", async () => {
+    const { db, state } = makeDb();
+    const resource = "https://cloud.example.test/mcp";
+    const mcpClient = {
+      clientId: "chatgpt-staging-test-client",
+      redirectUri: "https://chatgpt.com/connector/oauth/test-callback-id",
+      resource,
+    };
+    const nativeHumanAuth = createNativeApiTestRuntime(provider.organizationId);
+    nativeHumanAuth.config.chatgptMcpClient = mcpClient;
+    const app = makeApp(db, true, true, nativeHumanAuth);
+    const mcpToken = await issueNativeApiTestBearer(provider.organizationId, "human-subject", {}, mcpClient);
+    const desktopToken = await token();
+
+    const mcpRestRequest = await app.inject({
+      method: "POST", url: "/v1/projects", headers: { authorization: `Bearer ${mcpToken}` },
+      payload: { workspaceId, name: "must not be created by an MCP-only token" },
+    });
+    expect(mcpRestRequest.statusCode).toBe(401);
+    expect(state.projects).toHaveLength(0);
+
+    const desktopRestRequest = await app.inject({
+      method: "POST", url: "/v1/projects", headers: { authorization: `Bearer ${desktopToken}` },
+      payload: { workspaceId, name: "Desktop audience remains valid" },
+    });
+    expect(desktopRestRequest.statusCode).toBe(201);
+
+    const address = await app.listen({ host: "127.0.0.1", port: 0 });
+    const acceptedClient = new Client({ name: "mcp-audience-test", version: "1.0.0" });
+    const acceptedTransport = new StreamableHTTPClientTransport(new URL(`${address}/mcp`), {
+      requestInit: { headers: { authorization: `Bearer ${mcpToken}` } },
+    });
+    const rejectedClient = new Client({ name: "desktop-audience-rejection-test", version: "1.0.0" });
+    const rejectedTransport = new StreamableHTTPClientTransport(new URL(`${address}/mcp`), {
+      requestInit: { headers: { authorization: `Bearer ${desktopToken}` } },
+    });
+    try {
+      await acceptedClient.connect(acceptedTransport);
+      expect((await acceptedClient.listTools()).tools).toHaveLength(5);
+      await expect(rejectedClient.connect(rejectedTransport)).rejects.toThrow();
+    } finally {
+      await Promise.allSettled([acceptedClient.close(), rejectedClient.close()]);
       await app.close();
     }
   });
