@@ -6,6 +6,7 @@ import { PrismaDeviceStore } from "./stores/prismaDeviceStore.js";
 import { PrismaMembershipStore } from "./stores/prismaMembershipStore.js";
 import { PrismaProviderCandidateStore } from "./stores/prismaProviderCandidateStore.js";
 import { PrismaControlPlaneStore } from "./stores/prismaControlPlaneStore.js";
+import { PrismaSourcesRuntimeV1 } from "./prismaSourcesRuntime.js";
 import { PrismaAuthoritySnapshotStore } from "./stores/prismaAuthoritySnapshotStore.js";
 import { PrismaDesktopConcurrencyStore } from "./stores/prismaDesktopConcurrencyStore.js";
 import { loadRuntimeConfig } from "./runtimeConfig.js";
@@ -156,6 +157,8 @@ export async function createProductionServer(
     maxResponseBytes: config.jwksMaxResponseBytes,
   });
   const providerStore = new PrismaProviderCandidateStore(prisma, jwks);
+  const controlPlaneStore = new PrismaControlPlaneStore(prisma);
+  const sourcesRuntime = new PrismaSourcesRuntimeV1(prisma, controlPlaneStore);
   // Previous-secret compatibility remains read-only unless an explicit runtime
   // gate is enabled. The production wiring only rehydrates authority from the
   // append-only AuditEvent ledger; external authority remains responsible for
@@ -261,7 +264,8 @@ export async function createProductionServer(
   const app = buildCloudApp({
     providerStore,
     deviceStore: new PrismaDeviceStore(prisma),
-    controlPlaneStore: new PrismaControlPlaneStore(prisma),
+    controlPlaneStore,
+    sourcesRuntime,
     goalBindingPrisma: prisma,
     engineeringIntentPrisma: prisma,
     materialAuthorizationPrisma: prisma,

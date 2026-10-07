@@ -86,8 +86,15 @@ import { readDeploymentCustody, type DeploymentCustodyStore } from "./deployment
 import type { NativeIdentityStateReader } from "./nativeIdentityStateService.js";
 import type { FirstUserEligibilityReader } from "./firstUserEligibilityService.js";
 import { parseRuntimeBuildIdentityArtifact } from "./runtimeBuildIdentity.js";
+import { readCloudSourcesProjectionV1, type CloudSourcesRuntimeV1 } from "./sourcesService.js";
 
 const uuid = z.string().uuid();
+const sourcesProjectionQuerySchema = z.object({
+  workspaceId: uuid,
+  sessionId: uuid,
+  surface: z.enum(["CLOUD_ADMIN", "WEB_PM"]),
+  q: z.string().trim().max(160).optional(),
+}).strict();
 const enrollmentSchema = z.object({
   deviceId: uuid,
   organizationId: uuid,
@@ -676,6 +683,8 @@ export interface CloudAppDependencies {
   deploymentCustody?: DeploymentCustodyStore;
   /** Read-only build identity loaded from the immutable runtime image artifact. */
   runtimeBuildIdentity?: unknown;
+  /** Optional read path backed by existing source state and authority providers. */
+  sourcesRuntime?: CloudSourcesRuntimeV1;
   /** Fixed-scope, redacted native identity readback behind the existing operator trust root. */
   nativeIdentityState?: NativeIdentityStateReader;
   /** Fixed-scope, redacted first-user graph eligibility readback. */
@@ -3659,6 +3668,36 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       return reply.send({ projects: await listProjects(dependencies.projectsPrisma, { organizationId: identity.organizationId, workspaceId: query.workspaceId, actorUserId: membership.userId, limit: query.limit }) });
     } catch (error) {
       const domain = asCloudError(error, "PROJECT_LIST_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.get("/v1/sources/projection", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      const query = sourcesProjectionQuerySchema.parse(request.query);
+      const identity = await validateHumanBearer(request, dependencies);
+      const membership = await dependencies.resolveMembership(identity, query.workspaceId);
+      if (!dependencies.sourcesRuntime) {
+        throw new CloudDomainError("SOURCES_RUNTIME_NOT_READY", "Cloud Sources read path is not configured", 503);
+      }
+      const projection = await readCloudSourcesProjectionV1({
+        runtime: dependencies.sourcesRuntime,
+        identity,
+        workspaceId: query.workspaceId,
+        membership: {
+          active: membership.membershipActive,
+          membershipId: membership.membershipId ?? null,
+          userId: membership.userId ?? null,
+          role: membership.role,
+        },
+        sessionId: query.sessionId,
+        surface: query.surface,
+        query: query.q,
+      });
+      return reply.send({ projection });
+    } catch (error) {
+      const domain = asCloudError(error, "SOURCE_PROJECTION_REJECTED", 400);
       return reply.code(domain.httpStatus).send({ error: domain.code });
     }
   });
