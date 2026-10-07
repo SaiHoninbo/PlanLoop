@@ -12,6 +12,10 @@ import { recordEngineeringExecutionPmAcceptance, readEngineeringExecutionPmAccep
 import { composeAcceptedCandidateEscrowAuthority, readAcceptedCandidateEscrowAuthority } from "./acceptedCandidateEscrowAuthorityService.js";
 import { composeExternalDurableEscrowAdmission, readExternalDurableEscrowAdmission, type ExternalDurableEscrowProviderVerifier } from "./externalDurableEscrowAdmissionService.js";
 import { readGoalGitCustodyObservationReceipt, recordGoalGitCustodyObservation } from "./goalGitCustodyObservationService.js";
+import {
+  expectedCommitTreeAuthorityMatchesFacts,
+  readExpectedCommitTreeAuthority,
+} from "./expectedCommitTreeAuthorityService.js";
 import { attestProviderGoalBinding } from "./providerGoalBindingAttestationService.js";
 import { adoptGenericProviderGoal, adoptProviderGoal } from "./lifecycleResolverService.js";
 import { validateCloudflareAccessAssertion, type ProviderCandidateStore, type ValidatedCloudIdentity } from "./providerBinding.js";
@@ -3179,7 +3183,37 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       const identity = await validateHumanBearer(request, dependencies);
       const membership = await dependencies.resolveMembership(identity, query.workspaceId);
       if (!membership.membershipActive) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active membership is required", 403);
-      return reply.send(await readGoalGitCustody(dependencies.goalBindingPrisma, { organizationId: identity.organizationId, workspaceId: query.workspaceId, goalId: params.goalId, custodyId: query.custodyId, revision: query.revision }));
+      const readback = await readGoalGitCustody(dependencies.goalBindingPrisma, {
+        organizationId: identity.organizationId,
+        workspaceId: query.workspaceId,
+        goalId: params.goalId,
+        custodyId: query.custodyId,
+        revision: query.revision,
+      });
+      let expectedCommitTreeOid: string | null = null;
+      if (readback.currentState === "COMMIT_ELIGIBLE" && readback.decision.state === "COMMIT_ELIGIBLE") {
+        const facts = readback.signedObservationBinding?.signedObservation.facts;
+        const authority = facts ? await readExpectedCommitTreeAuthority(dependencies.goalBindingPrisma, {
+          jobId: facts.engineeringExecutionJobId,
+          executionRunId: facts.executionRunId,
+        }) : null;
+        const acceptedAuthority = facts ? await readAcceptedCandidateEscrowAuthority(dependencies.goalBindingPrisma, {
+          organizationId: identity.organizationId,
+          workspaceId: query.workspaceId,
+          jobId: facts.engineeringExecutionJobId,
+          executionRunId: facts.executionRunId,
+        }) : null;
+        if (!facts || !acceptedAuthority || !expectedCommitTreeAuthorityMatchesFacts(
+          authority,
+          facts,
+          undefined,
+          acceptedAuthority.id,
+        )) {
+          throw new CloudDomainError("EXPECTED_COMMIT_TREE_AUTHORITY_NOT_FOUND", "the exact immutable expected tree authority is not available for this commit-eligible revision", 409);
+        }
+        expectedCommitTreeOid = authority.expectedCommitTreeOid;
+      }
+      return reply.send({ ...readback, expectedCommitTreeOid });
     } catch (error) {
       const domain = asCloudError(error, "GOAL_GIT_CUSTODY_READ_REJECTED", 400);
       return reply.code(domain.httpStatus).send({ error: domain.code });

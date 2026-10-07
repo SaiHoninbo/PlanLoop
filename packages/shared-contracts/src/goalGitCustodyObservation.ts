@@ -39,6 +39,8 @@ export interface GoalGitCustodyObservationV1Facts {
   terminalProofDigest: string;
   custodyRevision: number;
   baselineCommit: string;
+  /** Git tree OID derived from the exact pre-commit candidate index replay. */
+  expectedCommitTreeOid: string;
   escrowDigest: string;
   diffSha256: string;
   changedPathsDigest: string;
@@ -153,7 +155,7 @@ export function parseGoalGitCustodyObservationV1(value: unknown): GoalGitCustody
   const factsRoot = object(root.facts, "facts", [
     "organizationId", "workspaceId", "sessionId", "deviceId", "intentId", "repositoryId", "goalId", "goalVersionId", "repositoryBindingId",
     "branch", "head", "statusDigest", "worktreeIdentity", "requestId", "nonce", "issuedAt", "engineeringExecutionJobId", "executionRunId",
-    "writerLeaseId", "terminalProofDigest", "custodyRevision", "baselineCommit", "escrowDigest", "diffSha256", "changedPathsDigest", "observation",
+    "writerLeaseId", "terminalProofDigest", "custodyRevision", "baselineCommit", "expectedCommitTreeOid", "escrowDigest", "diffSha256", "changedPathsDigest", "observation",
   ]);
   const worktreeRoot = object(factsRoot.worktreeIdentity, "facts.worktreeIdentity", ["pathDigest", "device", "inode", "locationRevision"]);
   const observationRoot = object(factsRoot.observation, "facts.observation", [
@@ -190,6 +192,7 @@ export function parseGoalGitCustodyObservationV1(value: unknown): GoalGitCustody
     terminalProofDigest: string(factsRoot.terminalProofDigest, "facts.terminalProofDigest", SHA256, 64).toLowerCase(),
     custodyRevision: integer(factsRoot.custodyRevision, "facts.custodyRevision"),
     baselineCommit: string(factsRoot.baselineCommit, "facts.baselineCommit", COMMIT, 64).toLowerCase(),
+    expectedCommitTreeOid: string(factsRoot.expectedCommitTreeOid, "facts.expectedCommitTreeOid", COMMIT, 64).toLowerCase(),
     escrowDigest: string(factsRoot.escrowDigest, "facts.escrowDigest", SHA256, 64).toLowerCase(),
     diffSha256: string(factsRoot.diffSha256, "facts.diffSha256", SHA256, 64).toLowerCase(),
     changedPathsDigest: string(factsRoot.changedPathsDigest, "facts.changedPathsDigest", SHA256, 64).toLowerCase(),
@@ -253,7 +256,8 @@ export function canonicalGoalGitCustodyObservationV1Bytes(value: GoalGitCustodyO
     ["request_id", facts.requestId], ["nonce", facts.nonce], ["issued_at", facts.issuedAt],
     ["engineering_execution_job_id", facts.engineeringExecutionJobId], ["execution_run_id", facts.executionRunId],
     ["writer_lease_id", facts.writerLeaseId], ["terminal_proof_digest", facts.terminalProofDigest], ["custody_revision", String(facts.custodyRevision)],
-    ["baseline_commit", facts.baselineCommit], ["escrow_digest", facts.escrowDigest], ["diff_sha256", facts.diffSha256], ["changed_paths_digest", facts.changedPathsDigest],
+    ["baseline_commit", facts.baselineCommit], ["expected_commit_tree_oid", facts.expectedCommitTreeOid],
+    ["escrow_digest", facts.escrowDigest], ["diff_sha256", facts.diffSha256], ["changed_paths_digest", facts.changedPathsDigest],
     ["branch_ref", observation.branchRef ?? "null"], ["worktree_status_digest", observation.worktreeStatusDigest ?? "null"],
     ["worktree_state", observation.worktreeState], ["index_state", observation.indexState], ["current_head", observation.currentHead ?? "null"],
     ["canonical_head", observation.canonicalHead ?? "null"], ["remote_head", observation.remoteHead ?? "null"],

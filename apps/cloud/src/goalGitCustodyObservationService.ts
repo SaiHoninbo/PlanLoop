@@ -16,6 +16,11 @@ import {
 import { CloudDomainError } from "./errors.js";
 import { readAcceptedCandidateEscrowAuthority } from "./acceptedCandidateEscrowAuthorityService.js";
 import { readExternalDurableEscrowAdmission, type ExternalDurableEscrowAdmissionReadback } from "./externalDurableEscrowAdmissionService.js";
+import {
+  expectedCommitTreeAuthorityMatchesFacts,
+  persistExpectedCommitTreeAuthority,
+  readExpectedCommitTreeAuthority,
+} from "./expectedCommitTreeAuthorityService.js";
 import { materializeEngineeringExecutionPmAcceptanceV2Evidence } from "./engineeringExecutionPmAcceptanceService.js";
 import { recordGoalGitCustodyRevision } from "./goalGitCustodyService.js";
 import { readWriterLeaseCustody, type WriterLeaseCustodyScope, type WriterLeaseCustodyStore } from "./writerLeaseRecoveryService.js";
@@ -99,6 +104,26 @@ export function deriveGoalGitCustodyExternalDurableAdmissionProof(input: {
   externalAdmissionDurableEscrowProven: unknown;
 }): boolean {
   return input.signedObservationProof && input.externalAdmissionDurableEscrowProven === true;
+}
+
+export function deriveGoalGitCustodyCommitProofs(
+  facts: Pick<GoalGitCustodyObservationV1Facts, "baselineCommit" | "observation" | "expectedCommitTreeOid">,
+  expectedCommitTreeOid: string | null = null,
+): { matchingCommitObserved: boolean; expectedParentMatches: boolean; commitTreeMatchesAcceptedRevision: boolean } {
+  const observation = facts.observation;
+  const matchingCommitObserved = observation.committedSha !== null
+    && (observation.committedSha === observation.canonicalHead || observation.canonicalAncestors.includes(observation.committedSha));
+  return {
+    matchingCommitObserved,
+    expectedParentMatches: observation.expectedParent === facts.baselineCommit,
+    // Compare the post-commit observation only with the previously persisted
+    // immutable pre-commit authority. The device-signed facts alone are not
+    // treated as the expected value.
+    commitTreeMatchesAcceptedRevision: expectedCommitTreeOid !== null
+      && expectedCommitTreeOid === facts.expectedCommitTreeOid
+      && observation.commitTree !== null
+      && observation.commitTree === expectedCommitTreeOid,
+  };
 }
 
 function sameStrings(left: readonly string[], right: readonly string[]): boolean {
@@ -370,7 +395,7 @@ export async function recordGoalGitCustodyObservation(input: {
     reject("GOAL_GIT_CUSTODY_TERMINAL_BINDING_MISMATCH", "the signed observation does not match the persisted terminal proof", 409);
   }
 
-  const [version, binding, acceptanceRow, escrowAuthority, externalDurableAdmission] = await Promise.all([
+  const [version, binding, acceptanceRow, escrowAuthority, externalDurableAdmission, expectedTreeAuthority] = await Promise.all([
     prisma.goalVersion.findUnique({ where: { id: job.goalVersionId } }),
     prisma.goalRepoBinding.findUnique({ where: { id: job.repositoryBindingId } }),
     prisma.engineeringExecutionPmAcceptance.findFirst({ where: {
@@ -389,6 +414,10 @@ export async function recordGoalGitCustodyObservation(input: {
     readExternalDurableEscrowAdmission(prisma, {
       organizationId: facts.organizationId,
       workspaceId: facts.workspaceId,
+      jobId: job.id,
+      executionRunId: facts.executionRunId,
+    }),
+    readExpectedCommitTreeAuthority(prisma, {
       jobId: job.id,
       executionRunId: facts.executionRunId,
     }),
@@ -554,8 +583,16 @@ export async function recordGoalGitCustodyObservation(input: {
     signedObservationProof: escrowProofs.durableEscrowVerified,
     externalAdmissionDurableEscrowProven: externalAdmissionMatches && externalDurableAdmission?.durableEscrowProven === true,
   });
-  const matchingCommitObserved = facts.observation.committedSha !== null
-    && (facts.observation.committedSha === facts.observation.canonicalHead || facts.observation.canonicalAncestors.includes(facts.observation.committedSha));
+  const expectedTreeAuthorityMatches = expectedCommitTreeAuthorityMatchesFacts(expectedTreeAuthority, facts, {
+    leaseId: terminalEvent.lease.leaseId,
+    epoch: terminalEvent.lease.epoch,
+    fencingToken: terminalEvent.lease.fencingToken,
+  }, (escrowAuthority as unknown as JsonRecord).id);
+  const commitProofs = deriveGoalGitCustodyCommitProofs(
+    facts,
+    expectedTreeAuthorityMatches ? expectedTreeAuthority.expectedCommitTreeOid : null,
+  );
+  const matchingCommitObserved = commitProofs.matchingCommitObserved;
   const remoteFresh = facts.observation.remoteObservedAt !== null
     && Date.parse(facts.observation.remoteObservedAt) <= now
     && now - Date.parse(facts.observation.remoteObservedAt) <= MAX_REMOTE_READBACK_AGE_MS
@@ -621,8 +658,8 @@ export async function recordGoalGitCustodyObservation(input: {
       canonicalAncestryAdmissible: facts.observation.canonicalAncestors.includes(facts.baselineCommit)
         || facts.observation.canonicalHead === facts.baselineCommit,
       matchingCommitObserved,
-      commitTreeMatchesAcceptedRevision: false,
-      expectedParentMatches: facts.observation.expectedParent === facts.baselineCommit,
+      commitTreeMatchesAcceptedRevision: commitProofs.commitTreeMatchesAcceptedRevision,
+      expectedParentMatches: commitProofs.expectedParentMatches,
       extraLocalCommits: facts.observation.uniqueCommits.length > 1,
       freshRemoteReadback: remoteFresh,
       remoteContainsMatchingCommit: remoteContainsCommit,
@@ -643,6 +680,23 @@ export async function recordGoalGitCustodyObservation(input: {
     deviceAttestation: input.envelope,
   };
   const decision = evaluateGoalGitCustody(evaluation);
+  if (decision.state === "COMMIT_ELIGIBLE"
+    && facts.observation.committedSha === null
+    && facts.observation.commitTree === null
+    && facts.observation.expectedParent === null) {
+    await persistExpectedCommitTreeAuthority(input.prisma, {
+      facts,
+      acceptedAuthority: escrowAuthority as unknown as JsonRecord,
+      writerLease: {
+        leaseId: terminalEvent.lease.leaseId,
+        epoch: terminalEvent.lease.epoch,
+        fencingToken: terminalEvent.lease.fencingToken,
+      },
+      eligibilityDecisionDigest: jsonDigest(decision),
+      requestDigest: createHash("sha256").update(canonicalGoalGitCustodyObservationV1Bytes(facts)).digest("hex"),
+      observedAt: new Date(now),
+    });
+  }
   const readback = await recordGoalGitCustodyRevision(input.prisma, {
     organizationId: facts.organizationId,
     workspaceId: facts.workspaceId,

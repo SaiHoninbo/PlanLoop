@@ -61,7 +61,10 @@ function fakePrisma(actorUserId = ids.actorUserId) {
       create: async ({ data }: any) => { state.threads.set(data.providerThreadId, data); return data; },
       update: async ({ where, data }: any) => { const row = state.threads.get(where.providerThreadId); Object.assign(row, data); return row; },
     },
-    auditEvent: { create: async ({ data }: any) => { state.audits.push(data); return data; } },
+    auditEvent: {
+      create: async ({ data }: any) => { state.audits.push(data); return data; },
+      findUnique: async ({ where }: any) => state.audits.find((event: any) => event.id === where.id) ?? null,
+    },
   };
   tx._state = state;
   return tx;
@@ -82,8 +85,21 @@ function seedNoSourceCustody(prisma: any) {
   const identityDigest = custodyDigest({ domain: "GOAL_GIT_CUSTODY_NO_SOURCE_CHANGE", mode: evaluation.mode, repositoryBindingId: evaluation.repositoryBindingId, goalId: evaluation.goalId, goalVersionId: evaluation.goalVersionId, explicitTerminalProof: true });
   const custodyId = "99999999-9999-4999-8999-999999999999";
   const revisionId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
-  prisma._state.custody = { id: custodyId, organizationId: ids.organizationId, workspaceId: ids.workspaceId, goalId: ids.goalId, repositoryId: ids.repositoryId, repositoryBindingId: ids.repositoryId, goalVersionId: ids.goalId, mode: "NO_SOURCE_CHANGE", custodyRevision: null, acceptedIdentity: null, identityDigest, currentRevision: 1, currentState: "WORKING", currentDecisionDigest: custodyDigest(decision) };
-  prisma._state.custodyRevision = { id: revisionId, custodyId, organizationId: ids.organizationId, workspaceId: ids.workspaceId, goalId: ids.goalId, revision: 1, mode: "NO_SOURCE_CHANGE", identityDigest, evaluation, evaluationDigest: custodyDigest(evaluation), state: "WORKING", decision, decisionDigest: custodyDigest(decision), auditEventId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", writerLeaseAuditEventId: null, recordedByUserId: null, observedAt: new Date(), createdAt: new Date() };
+  const evaluationDigest = custodyDigest(evaluation);
+  const decisionDigest = custodyDigest(decision);
+  const requestDigest = custodyDigest({ evaluation, writerLeaseAuditEventId: null });
+  const auditEventId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  prisma._state.custody = { id: custodyId, organizationId: ids.organizationId, workspaceId: ids.workspaceId, goalId: ids.goalId, repositoryId: ids.repositoryId, repositoryBindingId: ids.repositoryId, goalVersionId: ids.goalId, mode: "NO_SOURCE_CHANGE", custodyRevision: null, acceptedIdentity: null, identityDigest, currentRevision: 1, currentState: "WORKING", currentDecisionDigest: decisionDigest };
+  prisma._state.custodyRevision = { id: revisionId, custodyId, organizationId: ids.organizationId, workspaceId: ids.workspaceId, goalId: ids.goalId, revision: 1, mode: "NO_SOURCE_CHANGE", identityDigest, evaluation, evaluationDigest, state: "WORKING", decision, decisionDigest, requestDigest, auditEventId, writerLeaseAuditEventId: null, recordedByUserId: null, observedAt: new Date(), createdAt: new Date() };
+  prisma._state.audits.push({
+    id: auditEventId,
+    organizationId: ids.organizationId,
+    resourceType: "GOAL_GIT_CUSTODY",
+    resourceId: custodyId,
+    action: "GOAL_GIT_CUSTODY_REVISION_RECORDED",
+    actorUserId: null,
+    metadata: { custodyId, goalId: ids.goalId, mode: "NO_SOURCE_CHANGE", revision: 1, identityDigest, state: "WORKING", decisionDigest, evaluationDigest, requestDigest, writerLeaseAuditEventId: null },
+  });
   return { goalGitCustodyId: custodyId, goalGitCustodyRevision: 1, goalGitCustodyIdentityDigest: identityDigest };
 }
 

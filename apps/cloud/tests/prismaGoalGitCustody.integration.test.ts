@@ -212,6 +212,7 @@ describe.skipIf(!databaseUrl)("Prisma Goal Git custody reconciliation", () => {
   it("persists latest Phase A payloads, supports idempotency/concurrency, and enforces immutability", async () => {
     const ids = await setup();
     const writerAuditEventId = randomUUID();
+    const leaseIssuedAt = new Date(Date.now() - 30_000).toISOString();
     const lease: WriterLease = {
       contractVersion: 1,
       messageType: "writer.lease",
@@ -222,9 +223,9 @@ describe.skipIf(!databaseUrl)("Prisma Goal Git custody reconciliation", () => {
       scopeDigest: HASH,
       expectedHead: BASELINE,
       allowedRelativePaths: ["packages/shared-contracts"],
-      issuedAt: "2026-09-04T00:00:00.000Z",
-      expiresAt: "2026-09-07T00:00:00.000Z",
-      renewBy: "2026-09-06T00:00:00.000Z",
+      issuedAt: leaseIssuedAt,
+      expiresAt: new Date(Date.now() + 60 * 60_000).toISOString(),
+      renewBy: new Date(Date.now() + 30 * 60_000).toISOString(),
       epoch: 1,
       fencingToken: 1,
     };

@@ -463,7 +463,16 @@ describe("Writer lease orphan recovery authority", () => {
     await expect(store.listEvents({ organizationId, workspaceId, repositoryBindingId })).resolves.toContainEqual(expect.objectContaining({
       action: "WRITER_LEASE_RELEASED",
       terminal: expect.objectContaining({ executionStatus: "completed" }),
-      integrationProof: expect.objectContaining({ custodyId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", revision: 1 }),
+      integrationProof: expect.objectContaining({
+        custodyId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        revision: 1,
+        decisionDigest: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        writerLeaseId: lease.leaseId,
+        writerEpoch: lease.epoch,
+        writerFencingToken: lease.fencingToken,
+        terminalProofDigest: terminalFacts.terminalProofDigest,
+        candidateContentDigest: terminalFacts.candidateContentDigest,
+      }),
     }));
     const successor = { ...lease, leaseId: "lease-successor-managed", ownerId: "writer-successor-managed", epoch: 5, fencingToken: 9, issuedAt: "2026-08-27T00:31:00.000Z", expiresAt: "2026-08-27T01:31:00.000Z", renewBy: "2026-08-27T01:21:00.000Z" };
     await store.appendEvent({ action: "WRITER_LEASE_ISSUED", organizationId, workspaceId, repositoryBindingId, lease: successor, occurredAt: successor.issuedAt, actorUserId: null, currentEpoch: 5, currentFencingToken: 9, recovery: null, terminal: null });
@@ -506,6 +515,50 @@ describe("Writer lease orphan recovery authority", () => {
       .resolves.toMatchObject({ resolutionStatus: "ACTIVE", writerAuthority: "ACTIVE", lease: { leaseId: lease.leaseId } });
     await expect(store.listEvents({ organizationId, workspaceId, repositoryBindingId }))
       .resolves.not.toContainEqual(expect.objectContaining({ action: "WRITER_LEASE_RELEASED" }));
+  });
+
+  it("does not release a lease for a different Goal, Job, or integration revision", async () => {
+    const mismatches = [
+      { request: { ...integrationProofRequest(), organizationId: "org-other" }, code: "WRITER_LEASE_INTEGRATION_CUSTODY_MISMATCH" },
+      { request: { ...integrationProofRequest(), workspaceId: "workspace-other" }, code: "WRITER_LEASE_INTEGRATION_CUSTODY_MISMATCH" },
+      { request: { ...integrationProofRequest(), repositoryBindingId: "binding-other" }, code: "WRITER_LEASE_INTEGRATION_CUSTODY_MISMATCH" },
+      { request: { ...integrationProofRequest(), goalId: "33333333-3333-4333-8333-333333333334" }, code: "WRITER_LEASE_INTEGRATION_CUSTODY_NOT_PROVEN" },
+      { request: { ...integrationProofRequest(), jobId: "44444444-4444-4444-8444-444444444445" }, code: "WRITER_LEASE_INTEGRATION_CUSTODY_NOT_PROVEN" },
+      { request: { ...integrationProofRequest(), executionRunId: "55555555-5555-4555-8555-555555555556" }, code: "WRITER_LEASE_INTEGRATION_CUSTODY_MISMATCH" },
+      { request: { ...integrationProofRequest(), leaseId: "lease-other" }, code: "WRITER_LEASE_INTEGRATION_CUSTODY_MISMATCH" },
+      { request: { ...integrationProofRequest(), expectedEpoch: lease.epoch + 1 }, code: "WRITER_LEASE_INTEGRATION_CUSTODY_MISMATCH" },
+      { request: { ...integrationProofRequest(), expectedFencingToken: lease.fencingToken + 1 }, code: "WRITER_LEASE_INTEGRATION_CUSTODY_MISMATCH" },
+      { request: { ...integrationProofRequest(), expectedLeaseDigest: "0".repeat(64) }, code: "WRITER_LEASE_INTEGRATION_CUSTODY_MISMATCH" },
+      { request: { ...integrationProofRequest(), terminalProofDigest: "0".repeat(64) }, code: "WRITER_LEASE_INTEGRATION_CUSTODY_MISMATCH" },
+      { request: { ...integrationProofRequest(), candidateContentDigest: "0".repeat(64) }, code: "WRITER_LEASE_INTEGRATION_CUSTODY_MISMATCH" },
+      { request: { ...integrationProofRequest(), integrationCustodyRevision: 2 }, code: "WRITER_LEASE_INTEGRATION_CUSTODY_NOT_PROVEN" },
+    ];
+
+    for (const { request: integration, code } of mismatches) {
+      const store = new InMemoryWriterLeaseCustodyStore();
+      store.seedLease({ organizationId, workspaceId, lease });
+      const now = Date.parse("2026-08-27T00:30:00.000Z");
+      await recordTerminal(store, now - 2_000);
+      setIntegrationProof(store, integrationProofRequest(), now);
+
+      await expect(releaseWriterLease(store, {
+        organizationId,
+        workspaceId,
+        repositoryBindingId,
+        leaseId: lease.leaseId,
+        expectedEpoch: lease.epoch,
+        expectedFencingToken: lease.fencingToken,
+        expectedLeaseDigest: computeWriterLeaseDigest(lease),
+        ...terminalFacts,
+        integrationProofRequest: integration,
+        now,
+      })).rejects.toMatchObject({ code });
+
+      await expect(readWriterLeaseCustody(store, { organizationId, workspaceId, repositoryBindingId }, now))
+        .resolves.toMatchObject({ resolutionStatus: "ACTIVE", writerAuthority: "ACTIVE", lease: { leaseId: lease.leaseId } });
+      await expect(store.listEvents({ organizationId, workspaceId, repositoryBindingId }))
+        .resolves.not.toContainEqual(expect.objectContaining({ action: "WRITER_LEASE_RELEASED" }));
+    }
   });
 
   it("records bounded verification summaries in the existing terminal release ledger", async () => {

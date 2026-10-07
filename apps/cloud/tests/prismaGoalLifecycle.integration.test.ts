@@ -63,6 +63,40 @@ describe.skipIf(!databaseUrl)("Prisma Goal lifecycle durability", () => {
     } finally { await cleanup(state); }
   });
 
+  it("restores canonical Goal, thread fence, disposition, and audit after a fresh runtime client restart", async () => {
+    const state = await setup();
+    try {
+      await terminalizeBlockedGoal(prisma!, state.fixture.userId, state.goalId, {
+        workspaceId: state.fixture.workspaceId,
+        sessionId: state.sessionId,
+        deviceId: state.deviceId,
+        membershipId: state.fixture.membershipId,
+        repositoryId: state.repositoryId,
+        expectedAuthorityRevision: state.expectedAuthorityRevision,
+        expectedHead: state.expectedHead,
+        providerGoalId: state.providerGoalId,
+        providerThreadId: "provider-thread-runtime-restart",
+        providerState: "BLOCKED",
+        reason: "restart durability proof",
+        idempotencyKey: "runtime-restart-once",
+      });
+
+      await prisma!.$disconnect();
+      prisma = new PrismaClient({ datasources: { db: { url: databaseUrl! } } });
+
+      const [goal, disposition, thread, audit] = await Promise.all([
+        prisma.goal.findUnique({ where: { id: state.goalId } }),
+        prisma.goalLifecycleDisposition.findUnique({ where: { goalId_organizationId_workspaceId: { goalId: state.goalId, organizationId: state.fixture.organizationId, workspaceId: state.fixture.workspaceId } } }),
+        prisma.providerThreadBinding.findUnique({ where: { providerThreadId: "provider-thread-runtime-restart" } }),
+        prisma.auditEvent.findFirst({ where: { organizationId: state.fixture.organizationId, resourceType: "GOAL", resourceId: state.goalId, action: "GOAL_TERMINALIZED_BLOCKED" } }),
+      ]);
+      expect(goal).toMatchObject({ id: state.goalId, status: "BLOCKED", runtimeDisposition: "BLOCKED_MATERIAL" });
+      expect(disposition).toMatchObject({ goalId: state.goalId, disposition: "BLOCKED_MATERIAL", providerState: "BLOCKED", providerThreadReusable: false, idempotencyKey: "runtime-restart-once" });
+      expect(thread).toMatchObject({ goalId: state.goalId, providerGoalId: state.providerGoalId, reusable: false, terminalDisposition: "BLOCKED_MATERIAL" });
+      expect(audit).toMatchObject({ resourceId: state.goalId, action: "GOAL_TERMINALIZED_BLOCKED" });
+    } finally { await cleanup(state); }
+  });
+
   it("serializes concurrent terminalization and keeps one immutable disposition", async () => {
     const state = await setup();
     try {
