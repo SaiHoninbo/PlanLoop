@@ -52,6 +52,13 @@ struct PlanLoopDesktopApp: App {
         MenuBarExtra("PlanLoop", systemImage: "lock.shield") {
             MenuBarView(store: store)
         }
+
+        Window("Codex 執行追蹤", id: "codex-hud") {
+            FloatingCodexHUDView(store: store)
+                .padding(8)
+                .background(.regularMaterial)
+        }
+        .windowResizability(.contentSize)
     }
 }
 
